@@ -18,7 +18,8 @@ Two names are recognised, in English and Persian projects alike:
 
 A program `name.salam` that has a golden output file beside it (`name.out`, see
 [Golden files](#golden-files)) is a test too, unless its name starts with `_`.
-This is how the example programs under `tests/` are found.
+This is how the example programs under `tests/` are found. Such a file is run
+as a program even when it also has `test_` functions.
 
 Directories named `.git`, `node_modules`, `build`, `out`, `target`, `dist`,
 `vendor`, `bin` and `obj` are skipped. Files are sorted and de-duplicated, so
@@ -203,7 +204,7 @@ test can rewrite its own golden files. Read the diff before you commit it.
 | `--cover-out=FILE` | With `--cover`, also write an lcov file |
 | `--timeout=MS` | Deadline for each test file: starting the compiler and running the file, in milliseconds (default: no limit) |
 | `--report=FILE` | Write a machine-readable summary to FILE (one tab-separated line per file) |
-| `--backend=NAME` | `native`, `llvm` or `c` compile the tests (the default is the same as `salam build`: native where it supports the target); `vm` or `tree` interpret them |
+| `--backend=NAME` | `native`, `llvm` or `c` compile the tests (the default is the same as `salam build`: native where it supports the target); `vm` or `tree` interpret them; `js` does not run unit tests |
 
 ## What a run prints
 

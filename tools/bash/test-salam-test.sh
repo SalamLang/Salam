@@ -101,6 +101,15 @@ printf 'report: '
 cat "$work/report.tsv"
 step test expect --list
 step test expect/out.test.salam --jobs=1
+mkdir subs
+{
+    printf 'func test_parent():\n    testing.Run("one", ():\n        testing.AssertEqInt(1, 1)\n    end)\n'
+    printf '    testing.Run("two", ():\n        testing.AssertEqInt(1, 2)\n    end)\nend\n\n'
+    printf 'func test_other():\n    testing.Run("fine", ():\n        testing.AssertEqInt(1, 1)\n    end)\nend\n'
+} >subs/sub_test.salam
+step test subs
+step test subs --run=test_parent/one
+step test subs --run=other/fine --format=teamcity
 mkdir golden
 printf 'func main:\n    println "one"\n    printerrln "two"\nend\n' >golden/hello.salam
 printf 'one\ntwo\n' >golden/hello.out
@@ -116,6 +125,8 @@ printf 'kept\n' >golden/_helper.out
     printf 'func main:\n    println WORD, LEVEL\nend\n'
 } >golden/defs.salam
 printf 'extra 4\n' >golden/defs.out
+printf 'func test_two():\n    testing.AssertEqInt(1 + 1, 2)\nend\n\nfunc main:\n    println "program"\nend\n' >golden/both.salam
+printf 'program\n' >golden/both.out
 step test golden
 mkdir drift
 printf 'func main:\n    println "one"\n    println "three"\nend\n' >drift/lines.salam

@@ -271,6 +271,10 @@ lighter worker. Those snapshots answer references, rename, call hierarchy,
 code lens and workspace symbols for files that are not open. Saving a file
 queues the index again.
 
+In a page project, a view is checked for its names and types without being
+placed in a page first: the rules that only the generated page knows, such as
+which values may be an address, are reported by `salam check`.
+
 A file inside a folder package (`pkg/pkg.salam` plus siblings) is analyzed
 together with its whole package, the way the compiler sees it on import.
 

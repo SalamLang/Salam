@@ -3511,6 +3511,20 @@ function Overview({ s }: { s: AdminSummary }) {
           <Tile label={t("خطاهای API در ۲۴ ساعت", "API errors in 24 hours")} value={s.api_errors_24h} sub={t(`${fmtNum(apiErrRate)}٪ از درخواست‌ها`, `${fmtNum(apiErrRate)}% of requests`)} tone={s.api_errors_24h > 0 ? "danger" : undefined} />
         </div>
       </section>
+      {s.memory && (
+        <section className="admin-group" aria-label={t("حافظه سرویس", "Service memory")}>
+          <h3 className="admin-group-title">{t("حافظه سرویس", "Service memory")}</h3>
+          <div className="tiles tiles-3">
+            <Tile label={t("حافظه فعلی (مگابایت)", "Memory now (MB)")} value={s.memory.rss_mb} />
+            <Tile label={t("راه‌اندازی دوباره در ۲۴ ساعت", "Restarts in 24 hours")} value={s.memory.restarts_24h} tone={s.memory.restarts_24h > 0 ? "danger" : undefined} />
+            <Tile
+              label={t("حافظه در آخرین راه‌اندازی دوباره (مگابایت)", "Memory at the last restart (MB)")}
+              value={s.memory.recent.length > 0 ? s.memory.recent[s.memory.recent.length - 1].rss_mb : 0}
+              sub={t(`${fmtNum(s.memory.restarts_logged)} راه‌اندازی دوباره ثبت شده`, `${fmtNum(s.memory.restarts_logged)} restarts logged`)}
+            />
+          </div>
+        </section>
+      )}
       {s.usage && s.usage.length > 0 && (
         <section className="admin-group" aria-label={t("مصرف", "Usage")}>
           <h3 className="admin-group-title">{t("مصرف", "Usage")}</h3>

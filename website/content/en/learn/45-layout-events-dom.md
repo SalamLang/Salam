@@ -35,7 +35,7 @@ With a handle you can read and write. `dom.SetText(el, "...")` and `dom.GetText(
 
 {{example.web-dom-charcount}}
 
-The count comes from `dom.GetNum(field, "textLength")`, a property the browser keeps for a text area, and not from `text.len()`. In the browser a Salam string counts UTF-8 bytes, so the Persian word `سلام` would count as 8. `GetNum`, `GetStr`, `GetBool` and `GetProp` read any property of an element, and they are how you reach whatever the other helpers do not cover.
+The count comes from `dom.GetNum(field, "textLength")`, a property the browser keeps for a text area, and not from `text.Len()`. In the browser a Salam string counts UTF-8 bytes, so the Persian word `سلام` would count as 8. `GetNum`, `GetStr`, `GetBool` and `GetProp` read any property of an element, and they are how you reach whatever the other helpers do not cover.
 
 A live filter needs no loop over elements, because the list is drawn from a vector and the search text, so the rows that match are the rows that exist. The input handler writes the text into a variable. An `each` over the books, with an `if` inside it, lets through only the titles that contain the text, a small function counts them, and a message appears when the count is zero.
 
@@ -236,7 +236,7 @@ The pattern for every page in this lesson is the same. Decide what the page must
 - **"Cannot read properties of null".** An id or selector matched nothing. Compare it with the page, and remember that IDs built at runtime are not checked by the compiler.
 - **The page changes, then changes back.** A form was sent. Call `dom.PreventDefault(e)` in its `submit` handler.
 - **A list is out of date.** A `QueryAll` result is a snapshot. Ask again after you add or remove elements.
-- **Persian text is counted wrong.** `str.len()` counts bytes in the browser. For what the reader sees use `textLength` as above.
+- **Persian text is counted wrong.** `str.Len()` counts bytes in the browser. For what the reader sees use `textLength` as above.
 
 ```salam
 mut clicks := 0

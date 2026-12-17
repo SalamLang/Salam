@@ -69,10 +69,10 @@ page NotesPage(items: Vector<Note>, problem: str):
 end
 
 func text_problem(text: str): str:
-    if text.len() == 0:
+    if text.Len() == 0:
         ret "write something first"
     end
-    if text.len() > 140:
+    if text.Len() > 140:
         ret "keep it under 140 characters"
     end
     ret ""
@@ -145,10 +145,10 @@ A server-rendered page with forms is already a complete application, and for man
 import dom
 
 func title_problem(title: str): str:
-    if title.len() == 0:
+    if title.Len() == 0:
         ret "write something first"
     end
-    if title.len() > 140:
+    if title.Len() > 140:
         ret "keep it under 140 characters"
     end
     ret ""
@@ -201,10 +201,10 @@ The shared file is plain Salam:
 package rules
 
 pub func TitleProblem(title: str): str:
-    if title.len() == 0:
+    if title.Len() == 0:
         ret "a title is required"
     end
-    if title.len() > 80:
+    if title.Len() > 80:
         ret "keep the title under 80 characters"
     end
     ret ""

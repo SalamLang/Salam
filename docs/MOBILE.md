@@ -21,8 +21,8 @@ Where those stubs come from, first match wins:
    release, `compiler/mobile/android-sysroot` in a source checkout, or the
    cache folder `~/.cache/salam/android-sysroot`.
 3. With the NDK installed and none of those present, the build script makes
-   the Android 4.0 stubs from the NDK once, into that cache folder (a few
-   seconds), so no setting is needed.
+   the Android 4.0 stubs from the NDK once, into that cache folder (under a
+   minute), so no setting is needed.
 
 Without any of them, `salam build` warns that it links against the NDK stubs,
 which start at level 21.
@@ -62,7 +62,7 @@ copy `app.apk` to the phone and open it to install it.
 With `--native` no NDK is needed when the release folder has
 `mobile/android-sysroot` (or `SALAM_ANDROID_SYSROOT` names such a folder): it
 holds the C library stubs, start files, compiler runtime, prebuilt host
-objects and SQLite, about 8 MB. `tools/bash/stage-android-sysroot.sh OUT [NDK]`
+objects and SQLite, about 10 MB. `tools/bash/stage-android-sysroot.sh OUT [NDK]`
 makes it from an NDK (`--no-sqlite` leaves SQLite out; with it, SQLite is
 downloaded once from sqlite.org). An app that uses `db.sqlite` builds from
 it with no NDK. The x86 ABI still needs the NDK unless `--min-sdk` and

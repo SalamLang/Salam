@@ -13,6 +13,7 @@ Language support for [Salam](https://github.com/SalamLang/Salam), in English and
   - signature help, quick fixes (did-you-mean, remove `mut`), and formatting through the compiler's formatter
 - **Where am I**: the status bar shows the blocks around the cursor (for example `page › box › button`, or `func main › if true`), the lines that open and close the innermost block are highlighted, and `Salam: Show Blocks Around the Cursor` lists them to jump to one
 - **Projects made by `salam init`**: a rocket in the status bar shows the platform that Run and Build use (web, `android`, `ios`, `linux`, `macos`, windows). Click it to switch. In such a project Run is `salam run --platform=...` and Build is `salam build --platform=...` from the project folder; other folders keep running the current file. `Salam: New Project` runs the `salam init` questions in the terminal
+- **Tests**: Run test and Run benchmark above each `test_` and `bench_` function, and the tests in VS Code's Testing view
 - **Debugging** with `salam dap`: press F5 in a Salam file to build it with debug information and debug it with gdb or lldb, with breakpoints, stepping and locals in the Salam source
 - **Rich syntax highlighting** for `.salam` (English & Persian): keywords, types, built-ins, annotations, strings (including guillemets/text blocks), layout elements, operators, and TODO/FIXME markers
 - **Comprehensive snippets** for declarations, control flow, loops, imports/exports, collections, I/O and docs with English and Persian triggers
@@ -38,6 +39,12 @@ Getting `Could not create SSL/TLS secure channel` from the PowerShell command (c
 ## Running a program
 
 `Salam: Run File` is `salam run`: the program is compiled to machine code and started. Since Salam 0.7.4 the default generator is the native one, and the compiler falls back to LLVM or C for what native cannot build. `Salam: Run with Interpreter` runs the file with `salam run --backend=vm` instead, and `salam.run.backend` can make that, or a particular backend, the default for Run File. The old `salam.run.command` value `exec` still selects the interpreter.
+
+## Running tests
+
+Functions named `test_...` and `bench_...` (Persian: `آزمون...` and `محک...`) with no parameters and no result are tests and benchmarks, in a `*_test.salam` file or in the program file itself. The language server puts **Run test** or **Run benchmark** above each one; it runs `salam test <file> --run=^<name>$` (with `--bench` for a benchmark) in the terminal. `Salam: Run Tests in File` and `Salam: Run Benchmarks in File` run all of them.
+
+The Testing view lists the tests of open Salam files and of the `*_test.salam` files in the workspace. Running them from there uses `salam test --format=teamcity` and shows each result, with the failure message on the test's line.
 
 ## Format on save
 

@@ -26,6 +26,34 @@ Directories named `.git`, `node_modules`, `build`, `out`, `target`, `dist`,
 the output is stable. `salam test --list` prints the discovered files without
 running anything.
 
+## Project settings: `[test]` in salam.toml
+
+A project can pin where its tests live. When `salam test` is started with no
+path in a folder whose `salam.toml` has a `[test]` table, it scans what the
+table names instead of the whole folder:
+
+```toml
+[test]
+dirs = ["tests", "src"]
+exclude = ["tests/slow", "*_wip_test.salam"]
+backend = "vm"
+flags = ["--ownership=error"]
+```
+
+| Key | Meaning |
+| --- | --- |
+| `dirs` | Directories or files to scan, relative to the project folder (default: the whole folder) |
+| `exclude` | Paths or glob patterns to leave out. A pattern with a `/` is matched against the path from the project folder, and also leaves out everything under it; a pattern without one is matched against every directory name and filename. `*` and `?` stay within one name, `**` crosses directories |
+| `backend` | The backend to use when the command line gives no `--backend` |
+| `flags` | Compiler options for every test file, as on the command line |
+
+`dirs` and `exclude` apply when no path is given: `salam test tests/unit`,
+`salam test app_test.salam:12` and `--rerun-failed` test what they name.
+`backend` and `flags` apply to every run started in the project folder, and a
+`--backend` on the command line wins. Without a `[test]` table nothing changes.
+`--list` shows which files the table selects. Key names are English, as in the
+rest of the project file.
+
 ## Three kinds of test file
 
 ### 1. Unit tests: `test_` functions
@@ -207,6 +235,7 @@ test can rewrite its own golden files. Read the diff before you commit it.
 | `--skip=NAME` | Leave out the tests that `--run=NAME` would pick |
 | `FILE:LINE` | Run the test whose function holds that line |
 | `--rerun-failed` | Run only the tests that failed in the last run started from this directory |
+| `--watch` | Run the tests, then run the affected test files again whenever a `.salam` file changes (see Watch mode) |
 | `--shuffle[=SEED]` | Run files and tests in a random order; the seed is printed |
 | `--count=N` | Run every test N times |
 | `--format=pretty\|teamcity\|json\|junit` | Human output (default), TeamCity service messages, JSON events or JUnit XML (see Reporting) |
@@ -294,6 +323,28 @@ row, to catch a flaky test or warm a cache. With `--count` above 1, a test that
 crashes the program ends that file's run: it is reported as failed and the tests
 after it do not run.
 
+## Watch mode
+
+`salam test --watch` runs the tests once and then waits. When a `.salam` file
+under the scanned paths changes, or a file that a test file pulls in with
+`include` (followed recursively), it runs the test files that the change
+affects: the test file itself, or the test files whose includes reach the
+changed file. A change to a `.salam` file that no test file includes (a package
+reached through `import`, a new file) runs every test file. Each round prints
+which file changed and how many test files run:
+
+```text
+salam test: watching for changes; press Ctrl+C to stop
+
+salam test: src/calc.salam changed, running 1 test file(s)
+ok   tests/calc_test.salam: 3 tests passed (210.4ms)
+PASS: 3 tests in 1 files
+```
+
+It checks the modification time and size of the files about twice a second, so
+it works the same on every system. Ctrl+C stops it; a round that is running
+stops starting new files.
+
 ## Assertions
 
 Every assertion counts a pass or records a failure and lets the test go on. The
@@ -356,14 +407,35 @@ end
 
 An assertion that fails records the failure and lets the test go on, so one run
 shows every broken check. Under `salam test` the failure is printed at once,
-under the test it belongs to, with the test file and the line of the test
-function:
+under the test it belongs to, with the test file and the line of the call
+that failed, inside a `testing.Run` lambda or a `try testing.Require...` too:
 
 ```text
 === RUN   test_broken
-    math_test.salam:24: ints differ: got 4 want 5
+    math_test.salam:25: ints differ: got 4 want 5
 --- FAIL: test_broken
 ```
+
+Every assertion, `Fail`, `Fatal` and `Require` function takes a last
+`line: int = 0` parameter marked `@caller_line "line"`: the compiler fills a
+call that leaves it out with the line of the call. A helper that checks on
+behalf of its caller can take the line itself and pass it on, so the failure
+points at the helper's caller:
+
+```salam fragment
+func check_sorted(v: Vector<int>, line: int):
+    repeat v.Len() - 1 in i:
+        testing.AssertLe(v.Get(i), v.Get(i + 1), "", line)
+    end
+end
+```
+
+An error that the harness catches from a `throw` test (one that no `Require`
+or `Fatal` raised) has no call line, so it is shown at the line of the test
+function. `@caller_line` (Persian `@خط‌فراخوان`) works on any package-level
+function, not on methods: it names an `int` parameter with a default, and
+every parameter between the last argument given and that one needs a literal
+default.
 
 A program that calls the assertions from its own `main` (outside
 `testing.Begin` and `testing.End`) still gets `FAIL: message` on standard error.
@@ -377,6 +449,9 @@ A program that calls the assertions from its own `main` (outside
 | `testing.RequireEq(got, want)`, `RequireNe(got, other)` | `الزام برابری`, `الزام نابرابری` | for any `Equatable` type (numbers, `str`, `bool`); stop the test on failure |
 | `testing.Skipped()`, `SkipReason()` | `رد شده`, `دلیل رد شدن` | whether the current test called `Skip`, and why |
 | `testing.FailErr(e)` | `شکست با خطا` | fail the test with `unexpected error: ...`; the runner calls it |
+| `testing.AssertThrows(fn)` | `ادعای بروز خطا` | the `throw` lambda `fn` throws an error |
+| `testing.AssertThrowsCode(fn, code)` | `ادعای بروز خطا با کد` | `fn` throws an error whose `code` is `code` |
+| `testing.AssertNoThrow(fn)` | `ادعای نبود خطا` | `fn` returns without throwing; a failure prints the error |
 
 `Fatal`, `Skip` and the `Require` functions stop the test by throwing, so a
 test that uses them is declared `throw` and marks each call with `try`. The
@@ -401,6 +476,20 @@ end
 Use `Assert*` for checks that can all fail independently, and `Require*` or
 `Fatal` when the rest of the test makes no sense after the failure (a file that
 did not open, a value that the next steps index into).
+
+`AssertThrows`, `AssertThrowsCode` and `AssertNoThrow` take a lambda declared
+`throw` (or one with no `throw`, which never throws) and an optional label.
+The lambda runs once; the test goes on either way. A `Require` or `Fatal` that
+fails inside the lambda has already reported its failure, so it counts neither
+as the expected error nor as an unexpected one, and only the lambda stops.
+
+```salam fragment
+func test_parse_errors():
+    testing.AssertThrows((): _n := try parse("") end)
+    testing.AssertThrowsCode((): _n := try parse("x") end, "bad_number")
+    testing.AssertNoThrow((): _n := try parse("42") end, "plain number")
+end
+```
 
 ## Helpers: `Log`, `TempDir`, `Cleanup` and subtests
 

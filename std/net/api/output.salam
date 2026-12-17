@@ -18,6 +18,7 @@ import encoding.json
 import str
 import mem
 import sync
+import compress
 
 const _RATE_SHIFT := 1048576 as i64
 
@@ -25,32 +26,55 @@ mut _rate := HashMap {} as HashMap<str, i64>
 
 mut _rate_mu := sync.NewMutex()
 
-func _accepts_json(h: i64): bool:
-    acc := http.Header(h, "Accept")
-    if acc.Len() == 0: ret true end
-    if str.Contains(acc, "json") or str.Contains(acc, "*/*") or str.Contains(acc, "application/*"): ret true end
-    ret false
-end
-
-func _shape(c: _Call*, body: str): str:
+func _rekeyed(body: str): str:
     camel := _cfg.output.keys == "camel"
-    mut cur := body
-    mut fresh := false
     if camel or _cfg.output.omit_empty:
         mut mode := 0
         if camel: mode = 1 end
-        cur = _rekey(body, mode, _cfg.output.omit_empty)
-        fresh = true
+        ret _rekey(body, mode, _cfg.output.omit_empty)
     end
+    ret str.Clone(body)
+end
+
+func _page_at(s: str, item &: int, next &: int, total &: int): bool:
+    n := s.Len()
+    p := _ws(s, n, 0)
+    if p >= n or _byte(s, p) != 123: ret false end
+    ks := _keys_at(s, n, p)
+    defer ks.Free()
+    if ks.Len() != 3: ret false end
+    item = _find(s, n, p, "items")
+    next = _find(s, n, p, "next")
+    total = _find(s, n, p, "total")
+    ret item >= 0 and next >= 0 and total >= 0 and _byte(s, item) == 91
+end
+
+func _shape(c: _Call*, cur: str): str:
     if _cfg.output.envelope != "data":
-        if fresh: ret cur end
         ret str.Clone(cur)
     end
     mut b := str.NewBuilder()
     defer str.BufFree(b)
+    mut item := -1
+    mut next := -1
+    mut total := -1
+    page := _page_at(cur, item, next, total)
+    n := cur.Len()
     str.BufAppend(b, "{\"data\":")
-    str.BufAppend(b, cur)
+    if page:
+        _span_into(b, cur, item, _val_end(cur, n, item, 0))
+    else:
+        str.BufAppend(b, cur)
+    end
     str.BufAppend(b, ",\"meta\":{")
+    if page:
+        _jkey(b, "next")
+        _span_into(b, cur, next, _val_end(cur, n, next, 0))
+        str.BufAppendChar(b, 44)
+        _jkey(b, "total")
+        _span_into(b, cur, total, _val_end(cur, n, total, 0))
+        str.BufAppendChar(b, 44)
+    end
     if c.id.Len() > 0:
         _jkey(b, "request_id")
         _jstr(b, c.id)
@@ -59,7 +83,6 @@ func _shape(c: _Call*, body: str): str:
     _jkey(b, "lang")
     _jstr(b, c.lang)
     str.BufAppend(b, "}}")
-    if fresh: mem.Free(cur as void*) end
     ret str.BufStr(b)
 end
 
@@ -92,18 +115,49 @@ end
 @fa "فرستادن"
 pub func Send<T>(req: Request, v: T):
     c := req.st as _Call*
-    if not _accepts_json(req.h):
+    if _late(c):
+        _answer_fail(req, 504, "timeout")
+        ret
+    end
+    fmt := _out_format(req.h)
+    if fmt == _F_NONE:
         _answer_fail(req, 406, "not_acceptable")
         ret
     end
     raw := json.Marshal(v)
-    body := _shape(c, raw)
+    cur := _rekeyed(raw)
     mem.Free(raw as void*)
     mut status := 200
     if c.status > 0: status = c.status end
+    if fmt == _F_CSV:
+        mut ok := false
+        text := _to_csv(cur, ok)
+        mem.Free(cur as void*)
+        if not ok:
+            _answer_fail(req, 406, "not_acceptable")
+            ret
+        end
+        http.SetStatus(req.h, status)
+        _finish(c)
+        _deliver(c, status, text as void*, text.Len(), _fmt_mime(fmt))
+        mem.Free(text as void*)
+        ret
+    end
+    body := _shape(c, cur)
+    mem.Free(cur as void*)
     http.SetStatus(req.h, status)
     _finish(c)
-    http.Json(req.h, body)
+    if fmt == _F_MSGPACK:
+        mut buf := _to_msgpack(body)
+        _deliver(c, status, buf.data, buf.len, _fmt_mime(fmt))
+        compress.BufFree(buf)
+    else fmt == _F_XML:
+        text := _to_xml(body)
+        _deliver(c, status, text as void*, text.Len(), _fmt_mime(fmt))
+        mem.Free(text as void*)
+    else:
+        _deliver(c, status, body as void*, body.Len(), _fmt_mime(fmt))
+    end
     mem.Free(body as void*)
 end
 
@@ -111,6 +165,10 @@ end
 @fa "فرستادن بدون بدنه"
 pub func SendNone(req: Request):
     c := req.st as _Call*
+    if _late(c):
+        _answer_fail(req, 504, "timeout")
+        ret
+    end
     mut status := 204
     if c.status > 0: status = c.status end
     http.SetStatus(req.h, status)

@@ -77,6 +77,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A fresh container whose elements are owned (the pieces of `str.Split`) that is never freed or handed on, or whose backing array is freed while one piece is handed out, is reported as W344 with a fix (#5509). `@leak "reason"` (Persian `@نشت`) before a function opts out of the leak reports for that function.
 - Temporary text is now freed in more places (#4453): nested calls such as `try f(try g(s))` and `dg(lit_or(s))`, `try f(s) catch fallback`, `d = try f(s)` in a `try:` block when `d` is declared after `s` in the same block or inside it, a temporary passed to a function that may return it (`size(dg("x" + i))`), and the second temporary in `size(a) + size(b)`.
 - A temporary string is no longer created ahead of an earlier read that the call producing it can change, so `p.n + size(mk())` reads `p.n` first again when `p` is a reference parameter or a pointer, or when a method in the temporary changes the value being read. The member case was new since 0.7.5; a plain `&` parameter (`k + size(mk())`) was already wrong in 0.7.5.
 - `salam check` and the language server report an attribute that is not allowed on an element (`E113`) and an invalid literal value (`E018`) inside a component body, including a component no page uses; before, only `salam build` reported them. A value that depends on a parameter or other name is still checked when the page is built.

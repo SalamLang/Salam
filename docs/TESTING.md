@@ -236,6 +236,7 @@ test can rewrite its own golden files. Read the diff before you commit it.
 | `FILE:LINE` | Run the test whose function holds that line |
 | `--rerun-failed` | Run only the tests that failed in the last run started from this directory |
 | `--watch` | Run the tests, then run the affected test files again whenever a `.salam` file changes (see Watch mode) |
+| `--leaks` | Build unit test files with AddressSanitizer and fail every test whose allocations leak (see Leak checks) |
 | `--shuffle[=SEED]` | Run files and tests in a random order; the seed is printed |
 | `--count=N` | Run every test N times |
 | `--format=pretty\|teamcity\|json\|junit` | Human output (default), TeamCity service messages, JSON events or JUnit XML (see Reporting) |
@@ -452,6 +453,7 @@ A program that calls the assertions from its own `main` (outside
 | `testing.AssertThrows(fn)` | `ادعای بروز خطا` | the `throw` lambda `fn` throws an error |
 | `testing.AssertThrowsCode(fn, code)` | `ادعای بروز خطا با کد` | `fn` throws an error whose `code` is `code` |
 | `testing.AssertNoThrow(fn)` | `ادعای نبود خطا` | `fn` returns without throwing; a failure prints the error |
+| `testing.ExpectPanic()` | `انتظار خطای مرگبار` | the rest of the test must crash the program (see below) |
 
 `Fatal`, `Skip` and the `Require` functions stop the test by throwing, so a
 test that uses them is declared `throw` and marks each call with `try`. The
@@ -488,6 +490,24 @@ func test_parse_errors():
     testing.AssertThrows((): _n := try parse("") end)
     testing.AssertThrowsCode((): _n := try parse("x") end, "bad_number")
     testing.AssertNoThrow((): _n := try parse("42") end, "plain number")
+end
+```
+
+A test that checks a crash (an index out of range, a `Pop` on an empty
+`Vector`, a failed `rule`) calls `testing.ExpectPanic()` first. It prints a
+`--- EXPECT PANIC: name` line; when the program then crashes in that test,
+`salam test` reports the test as passed and goes on with the next one, on every
+backend. A test that returns normally after `ExpectPanic` fails with
+`expected a panic`. Call it in the test function itself, not in a subtest. With
+`--count` above 1, the first repetition runs to the end and the file's run stops
+when the same test panics again in the next one.
+
+```salam fragment
+func test_pop_empty():
+    testing.ExpectPanic()
+    mut v := Vector {} as Vector<int>
+    defer v.Free()
+    _x := v.Pop()
 end
 ```
 
@@ -604,6 +624,7 @@ A missing file fails the test with a hint to run with `--update`.
 | `testing.GenInt(lo, hi)`, `GenInt64(lo, hi)` | a number in `lo..hi` (both ends included) |
 | `testing.GenBool()` | `true` or `false` |
 | `testing.GenStr(maxlen)` | a string of at most `maxlen` printable ASCII characters |
+| `testing.GenChar()`, `GenFaChar()` | one character as a `str`: printable ASCII from the `GenStr` set, or a Persian letter |
 | `testing.GenText(maxlen)` | a string of at most `maxlen` characters mixing ASCII, Persian letters and digits, ZWNJ, punctuation, other scripts and emoji |
 | `testing.GenF64(lo, hi)` | a float in `lo..hi` (`hi` excluded) |
 | `testing.GenPick(v)` | one item of a non-empty `Vector<T>` |
@@ -732,6 +753,29 @@ default backend.
 `.salam` file under the given directories, runs `salam format -r` twice, and
 fails when the second pass changes anything or when a pass drops or edits a
 comment line. All 8573 files under `tests` and `examples` pass.
+
+## Leak checks: `--leaks`
+
+`salam test --leaks` builds each unit test file with AddressSanitizer and debug
+information, through the C compiler (gcc or clang; tcc has no sanitizer), and
+runs it with leak detection on. When the program ends, LeakSanitizer lists the
+blocks that nothing points to any more, with the call stack that allocated
+them. Each block is charged to the test whose function is on that stack, and
+the test fails with a summary under it:
+
+```text
+=== RUN   test_parse
+    parse_test.salam:12: leaked 96 byte(s) in 2 allocation(s), allocated at line 15
+--- FAIL: test_parse (3.1ms)
+```
+
+The line is the first one in the test file on the allocation stack: the call in
+the test, or a line of a helper in the same file. Memory allocated outside any
+test (in `setup`, `teardown` or global values) and memory that the `testing`
+package keeps for its own messages are not counted. Whole-program and
+compile-check files run as usual. `--leaks` works on Linux only and needs a
+compiled backend; it is refused with `--backend=vm` and `tree`. Run it without
+a virtual memory limit (`ulimit -v`), which AddressSanitizer cannot start under.
 
 ## Sanitizers
 

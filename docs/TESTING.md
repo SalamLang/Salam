@@ -418,9 +418,14 @@ that failed, inside a `testing.Run` lambda or a `try testing.Require...` too:
 --- FAIL: test_broken
 ```
 
-Every assertion, `Fail`, `Fatal` and `Require` function takes a last
+Every assertion, `Fail`, `Fatal` and `Require` function takes a
 `line: int = 0` parameter marked `@caller_line "line"`: the compiler fills a
-call that leaves it out with the line of the call. A helper that checks on
+call that leaves it out with the line of the call. The `file: str = ""`
+parameter after it is marked `@caller_file "file"`: when the call sits in a
+file pulled in with `include`, the compiler fills it with that file's path,
+so a check inside a shared helper file is reported at the helper file and
+its line. In the test file itself it stays empty and the test file's name is
+shown. A helper that checks on
 behalf of its caller can take the line itself and pass it on, so the failure
 points at the helper's caller:
 
@@ -437,7 +442,10 @@ or `Fatal` raised) has no call line, so it is shown at the line of the test
 function. `@caller_line` (Persian `@خط‌فراخوان`) works on any package-level
 function, not on methods: it names an `int` parameter with a default, and
 every parameter between the last argument given and that one needs a literal
-default.
+default. `@caller_file` (Persian `@پرونده‌فراخوان`) names a `str` parameter
+right after that one. It is filled only when the line is filled at the same
+call and the call is in another file than the program's entry file, so a
+helper that passes a line on keeps the test file's name.
 
 A program that calls the assertions from its own `main` (outside
 `testing.Begin` and `testing.End`) still gets `FAIL: message` on standard error.

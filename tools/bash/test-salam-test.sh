@@ -324,3 +324,28 @@ stepb test bench --bench
 cd "$work" || exit 1
 mkdir empty
 step test empty
+mkdir inc
+cat >inc/_checks.salam <<'EOT'
+package checks
+
+import testing
+
+pub func positive(n: int):
+    testing.AssertTrue(n > 0)
+end
+
+pub func positive_at(n: int, line: int):
+    testing.AssertTrue(n > 0, line)
+end
+EOT
+cat >inc/inc_test.salam <<'EOT'
+include checks "_checks.salam"
+
+func test_helper_file():
+    checks.positive(1)
+    checks.positive(-1)
+    checks.positive_at(-2, 6)
+    testing.AssertEq(1, 2)
+end
+EOT
+step test inc

@@ -86,6 +86,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - A fresh container whose elements are owned (the pieces of `str.Split`) that is never freed or handed on, or whose backing array is freed while one piece is handed out, is reported as W344 with a fix (#5509). `@leak "reason"` (Persian `@نشت`) before a function opts out of the leak reports for that function.
 - In user code, a function that returns its `str` parameter on some paths and a new string on the others now returns a copy on the parameter paths, so callers free both the argument and the result instead of leaking the new half (#4453). A `str` parameter that a function returns on every path is unchanged.
+- A `str.Split` container whose piece is handed out, and an owned-element container that is never freed or handed on, are now E345 in the default ownership mode (W344 under `--ownership=warn`) for your own code (#5509). `@leak "reason"` before a function keeps the leak on purpose; copy the piece you keep with `str.Clone` and call `FreeAll()` to fix it.
 - The pieces of `str.Split` are now freed together with the container when an `each` loop only reads them, when they go through `str.Trim` and similar string results, or when they are passed to a function that only reads them (#5509). The leaks that W344 found in `ai/backend`, `sandbox`, some tests and some site examples are fixed.
 - Temporary text is now freed in more places (#4453): nested calls such as `try f(try g(s))` and `dg(lit_or(s))`, `try f(s) catch fallback`, `d = try f(s)` in a `try:` block when `d` is declared after `s` in the same block or inside it, a temporary passed to a function that may return it (`size(dg("x" + i))`), and the second temporary in `size(a) + size(b)`.
 - A temporary string is no longer created ahead of an earlier read that the call producing it can change, so `p.n + size(mk())` reads `p.n` first again when `p` is a reference parameter or a pointer, or when a method in the temporary changes the value being read. The member case was new since 0.7.5; a plain `&` parameter (`k + size(mk())`) was already wrong in 0.7.5.
@@ -176,6 +177,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - The language server shows the `W319` and `W320` warnings `salam check` gives for server calls and browser calls made while a view renders. `salam check` no longer counts the hidden head markers of a route in its `W321` and `W326` element counts, and knows a component whose name contains a zero width non-joiner when it counts components (#5455).
 - A constant given with `-d` or in `salam.cfg` is no longer reported as a bare word in a style value (#5455).
 - The style records of the layout check are cleared before each snippet of the REPL, each input of a page build and each extra target of a language server request (#5447).
+- `salam check` reports a bare colour such as `#251d3a` in a style value that an `if` in the same view changes (#5398).
 
 ### Behaviour changes
 

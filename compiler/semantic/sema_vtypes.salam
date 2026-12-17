@@ -1,0 +1,1502 @@
+package semantic
+
+import str
+import regex
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include i18 "../i18n.salam"
+include lp "../langpack.salam"
+include tok "../token.salam"
+
+const VT_IND := "    "
+const VT_DEPTH := 8
+
+pub struct VtRule:
+    pub kind: str = ""
+    pub lo: str = ""
+    pub hi: str = ""
+    pub lo_v: f64 = 0.0
+    pub hi_v: f64 = 0.0
+    pub text: str = ""
+    pub codes: Vector<str> = Vector {}
+    pub plain: Vector<str> = Vector {}
+    pub ctx: str = ""
+end
+
+func vt_esc(v: str): str:
+    a1 := str.Replace(v, "\\", "\\\\")
+    a2 := str.Replace(a1, ";", "\\;")
+    ret str.Replace(a2, "=", "\\=")
+end
+
+func vt_settings(s &: Sema, a &: at.Ast, dsym: int): Vector<int>:
+    if dsym == 0:
+        ret Vector {}
+    end
+    d := sym_at(s, dsym).decl
+    if d == 0 or at.KindOf(a, d) != at.AST_TYPE_ALIAS:
+        ret Vector {}
+    end
+    ret at.Rules(a, at.Get(a, d).ext)
+end
+
+func vt_fn_void_throw(a &: at.Ast, d: int): bool:
+    if d == 0:
+        ret false
+    end
+    n := at.Get(a, d)
+    if not n.is_throws or n.ty == 0:
+        ret false
+    end
+    tn := at.Get(a, n.ty)
+    ret tn.list.Len() == 1 and at.Get(a, tn.list.Get(0)).synthetic
+end
+
+func vt_check_fn(s &: Sema, a &: at.Ast, dsym: int): int:
+    mut cands := Vector {} as Vector<int>
+    defer cands.Free()
+    distinct_candidates(s, dsym, "check", cands)
+    distinct_candidates(s, dsym, "بررسی", cands)
+    repeat cands.Len() in i:
+        c := cands.Get(i)
+        sg := sig_at(s, sym_at(s, c).overloads.Get(0))
+        if sg.params.Len() == 1 and vt_fn_void_throw(a, sg.decl):
+            ret c
+        end
+    end
+    ret 0
+end
+
+func vt_is_validated(s &: Sema, a &: at.Ast, dsym: int): bool:
+    if dsym == 0:
+        ret false
+    end
+    if s.vt_state.Has(dsym):
+        ret s.vt_state.Get(dsym) == 1
+    end
+    yes := vt_settings(s, a, dsym).Len() > 0 or vt_check_fn(s, a, dsym) != 0
+    s.vt_state.Put(dsym, yes ? 1 : 2)
+    ret yes
+end
+
+func vt_struct_check(s &: Sema, a &: at.Ast, sym: int): int:
+    mut sid := derive_method_sig(s, sym, "check", 0)
+    if sid == 0:
+        sid = derive_method_sig(s, sym, "بررسی", 0)
+    end
+    if sid != 0 and vt_fn_void_throw(a, sig_at(s, sid).decl):
+        ret sid
+    end
+    ret 0
+end
+
+func vt_num_text(cv &: ConstVal): str:
+    if cv.kind == CV_INT:
+        ret "" + cv.i
+    end
+    text := "" + cv.f
+    if str.Contains(text, ".") or str.Contains(text, "e") or str.Contains(text, "n"):
+        ret text
+    end
+    ret text + ".0"
+end
+
+func vt_err(s &: Sema, sp: co.SrcSpan, msg: str):
+    serr(s, 369, sp, msg)
+end
+
+func vt_bounds(
+    s &: Sema, a &: at.Ast, st: int, ints: bool, nonneg: bool, report: bool, r &: VtRule
+): bool:
+    sn := at.Get(a, st)
+    v := sn.a
+    sp := span_of(a, st)
+    mut ok := v != 0 and sn.list.Len() == 1 and at.KindOf(a, v) == at.AST_BINARY
+    if ok:
+        ok = at.Get(a, v).op == tok.TK_KW_TO and at.Get(a, v).c == 0
+    end
+    mut lo := ConstVal {}
+    mut hi := ConstVal {}
+    if ok:
+        ok = const_eval(s, a, at.Get(a, v).a, lo, 0) and const_eval(s, a, at.Get(a, v).b, hi, 0)
+    end
+    if ok:
+        ok = (lo.kind == CV_INT or lo.kind == CV_FLOAT) and
+            (hi.kind == CV_INT or hi.kind == CV_FLOAT)
+    end
+    if ok and ints:
+        ok = lo.kind == CV_INT and hi.kind == CV_INT
+    end
+    if not ok:
+        if report:
+            vt_err(
+                s,
+                sp,
+                co.Format1(
+                    i18.Tr(
+                        "'%s' takes a range of constant numbers, such as 1 to 80, of the type's own kind"
+                    ),
+                    co.ArgStr(r.kind)
+                )
+            )
+        end
+        ret false
+    end
+    r.lo = vt_num_text(lo)
+    r.hi = vt_num_text(hi)
+    r.lo_v = cv_as_flt(lo)
+    r.hi_v = cv_as_flt(hi)
+    if nonneg and r.lo_v < 0.0:
+        if report:
+            vt_err(s, sp, i18.Tr("'length' counts characters, so it cannot be negative"))
+        end
+        ret false
+    end
+    if r.lo_v > r.hi_v:
+        if report:
+            vt_err(
+                s,
+                sp,
+                co.Format3(
+                    i18.Tr("the range of '%s' is empty: %s is more than %s"),
+                    co.ArgStr(r.kind),
+                    co.ArgStr(r.lo),
+                    co.ArgStr(r.hi)
+                )
+            )
+        end
+        ret false
+    end
+    r.ctx = "min=" + r.lo + ";max=" + r.hi
+    ret true
+end
+
+func vt_text_value(s &: Sema, a &: at.Ast, st: int, report: bool, r &: VtRule): bool:
+    sn := at.Get(a, st)
+    lit := sn.list.Len() == 1 ? str_lit_node(s, a, sn.a) : 0
+    if lit == 0:
+        if report:
+            vt_err(
+                s,
+                span_of(a, st),
+                co.Format1(i18.Tr("'%s' takes a text in quotes"), co.ArgStr(r.kind))
+            )
+        end
+        ret false
+    end
+    r.text = at.Get(a, lit).value_str
+    ret true
+end
+
+func vt_values(s &: Sema, a &: at.Ast, st: int, is_str: bool, report: bool, r &: VtRule): bool:
+    sn := at.Get(a, st)
+    mut ctx := "values="
+    repeat sn.list.Len() in i:
+        item := sn.list.Get(i)
+        mut ok := false
+        if is_str:
+            lit := str_lit_node(s, a, item)
+            if lit != 0:
+                text := at.Get(a, lit).value_str
+                r.codes.Push(jd_quote(text))
+                r.plain.Push(text)
+                ok = true
+            end
+        else:
+            mut cv := ConstVal {}
+            if const_eval(s, a, item, cv, 0) and cv.kind == CV_INT:
+                r.codes.Push("" + cv.i)
+                r.plain.Push("" + cv.i)
+                ok = true
+            end
+        end
+        if not ok:
+            if report:
+                vt_err(
+                    s,
+                    span_of(a, item),
+                    i18.Tr(
+                        "'values' takes constant texts or whole numbers, such as \"user\", \"admin\""
+                    )
+                )
+            end
+            ret false
+        end
+        ctx = ctx + (i > 0 ? "," : "") + vt_esc(r.plain.Get(i))
+    end
+    r.ctx = ctx
+    ret true
+end
+
+func vt_not_for(s &: Sema, a &: at.Ast, st: int, name: str, base: int, report: bool): bool:
+    if report:
+        vt_err(
+            s,
+            span_of(a, st),
+            co.Format2(
+                i18.Tr("'%s' does not apply to type %s"),
+                co.ArgStr(name),
+                co.ArgStr(type_disp(s, base))
+            )
+        )
+    end
+    ret false
+end
+
+func vt_read(
+    s &: Sema, a &: at.Ast, dsym: int, report: bool, out &: Vector<VtRule>, msg &: str
+): bool:
+    sets := vt_settings(s, a, dsym)
+    base := type_undistinct(s, sym_at(s, dsym).ty)
+    if base < 0 or type_is_error(s, base):
+        ret false
+    end
+    bk := ty_at(s, base).kind
+    is_str := bk == TY_STR
+    is_num := type_is_numeric(s, base)
+    mut seen := Vector {} as Vector<str>
+    defer seen.Free()
+    mut all_ok := true
+    repeat sets.Len() in i:
+        st := sets.Get(i)
+        sn := at.Get(a, st)
+        name := lp.SettingCanon(sn.name)
+        sp := span_of(a, st)
+        if str.Len(name) == 0:
+            if report:
+                vt_err(
+                    s,
+                    sp,
+                    co.Format1(
+                        i18.Tr(
+                            "unknown setting '%s'; a type body takes length, range, format, pattern, values and message"
+                        ),
+                        co.ArgStr(sn.name)
+                    )
+                )
+            end
+            all_ok = false
+            continue
+        end
+        mut dup := false
+        repeat seen.Len() in j:
+            if str.Equals(seen.Get(j), name):
+                dup = true
+            end
+        end
+        if dup:
+            if report:
+                vt_err(s, sp, co.Format1(i18.Tr("'%s' is set twice"), co.ArgStr(sn.name)))
+            end
+            all_ok = false
+            continue
+        end
+        seen.Push(name)
+        mut r := VtRule { kind = name }
+        mut ok := true
+        if str.Equals(name, "message"):
+            ok = vt_text_value(s, a, st, report, r)
+            if ok:
+                msg = r.text
+            end
+            continue
+        else str.Equals(name, "length"):
+            if is_str:
+                ok = vt_bounds(s, a, st, true, true, report, r)
+            else:
+                ok = vt_not_for(s, a, st, sn.name, base, report)
+            end
+        else str.Equals(name, "range"):
+            if is_num:
+                ok = vt_bounds(s, a, st, type_is_integer(s, base), false, report, r)
+            else:
+                ok = vt_not_for(s, a, st, sn.name, base, report)
+            end
+        else str.Equals(name, "format"):
+            if is_str:
+                ok = vt_text_value(s, a, st, report, r)
+            else:
+                ok = vt_not_for(s, a, st, sn.name, base, report)
+            end
+            if ok and not core._vt_format_known(r.text):
+                if report:
+                    vt_err(
+                        s,
+                        sp,
+                        co.Format1(
+                            i18.Tr(
+                                "unknown format '%s'; the formats are email, url, uuid, date, datetime, time, phone, ip, hostname, slug, national_id_ir, mobile_ir, iban_ir and postal_code_ir"
+                            ),
+                            co.ArgStr(r.text)
+                        )
+                    )
+                end
+                ok = false
+            end
+            r.ctx = "format=" + r.text
+        else str.Equals(name, "pattern"):
+            if is_str:
+                ok = vt_text_value(s, a, st, report, r)
+            else:
+                ok = vt_not_for(s, a, st, sn.name, base, report)
+            end
+            if ok and not regex.IsValid(r.text):
+                if report:
+                    vt_err(
+                        s, sp, co.Format1(i18.Tr("pattern does not compile: %s"), co.ArgStr(r.text))
+                    )
+                end
+                ok = false
+            end
+            r.ctx = "pattern=" + vt_esc(r.text)
+        else is_str or type_is_integer(s, base):
+            ok = vt_values(s, a, st, is_str, report, r)
+        else:
+            ok = vt_not_for(s, a, st, sn.name, base, report)
+        end
+        if ok:
+            out.Push(r)
+        else:
+            all_ok = false
+        end
+    end
+    if all_ok and out.Len() == 0 and sets.Len() > 0 and vt_check_fn(s, a, dsym) == 0:
+        if report:
+            vt_err(
+                s,
+                span_of(a, sets.Get(0)),
+                i18.Tr(
+                    "a 'message' alone checks nothing; add length, range, format, pattern, values or a check"
+                )
+            )
+        end
+        all_ok = false
+    end
+    ret all_ok
+end
+
+func vt_fail_cond(r: VtRule, sexpr: str, rx: str): str:
+    if str.Equals(r.kind, "length"):
+        ret sexpr + ".CharCount() < " + r.lo + " or " + sexpr + ".CharCount() > " + r.hi
+    end
+    if str.Equals(r.kind, "range"):
+        ret sexpr + " < " + r.lo + " or " + sexpr + " > " + r.hi
+    end
+    if str.Equals(r.kind, "format"):
+        ret "not core._vt_format(" + jd_quote(r.text) + ", " + sexpr + ")"
+    end
+    if str.Equals(r.kind, "pattern"):
+        ret "not " + rx + ".Match(" + rx + ".Regex { pattern = " + jd_quote(r.text) + " }, " +
+            sexpr + ")"
+    end
+    mut alts := ""
+    repeat r.codes.Len() in i:
+        alts = alts + (i > 0 ? " or " : "") + sexpr + " == " + r.codes.Get(i)
+    end
+    ret "not (" + alts + ")"
+end
+
+func vt_pass_str(r: VtRule, v: str): bool:
+    if str.Equals(r.kind, "length"):
+        n := str.CharCount(v) as f64
+        ret n >= r.lo_v and n <= r.hi_v
+    end
+    if str.Equals(r.kind, "format"):
+        ret core._vt_format(r.text, v)
+    end
+    if str.Equals(r.kind, "pattern"):
+        ret regex.Match(regex.Regex { pattern = r.text }, v)
+    end
+    if str.Equals(r.kind, "values"):
+        repeat r.plain.Len() in i:
+            if str.Equals(r.plain.Get(i), v):
+                ret true
+            end
+        end
+        ret false
+    end
+    ret true
+end
+
+func vt_pass_num(r: VtRule, cv &: ConstVal): bool:
+    if str.Equals(r.kind, "range"):
+        x := cv_as_flt(cv)
+        ret x >= r.lo_v and x <= r.hi_v
+    end
+    if str.Equals(r.kind, "values"):
+        repeat r.plain.Len() in i:
+            if str.Equals(r.plain.Get(i), "" + cv.i):
+                ret true
+            end
+        end
+        ret false
+    end
+    ret true
+end
+
+func vt_eval_const(s &: Sema, a &: at.Ast, dsym: int, nid: int, sp: co.SrcSpan): int:
+    base := type_undistinct(s, sym_at(s, dsym).ty)
+    is_str := ty_at(s, base).kind == TY_STR
+    mut shown := ""
+    mut cv := ConstVal {}
+    mut text := ""
+    if is_str:
+        lit := str_lit_node(s, a, nid)
+        if lit == 0:
+            ret -1
+        end
+        text = at.Get(a, lit).value_str
+        if str.Len(text) == 0:
+            ret 2
+        end
+        shown = jd_quote(text)
+    else:
+        if not type_is_numeric(s, base) or not const_eval(s, a, nid, cv, 0):
+            ret -1
+        end
+        if cv.kind != CV_INT and cv.kind != CV_FLOAT:
+            ret -1
+        end
+        if cv_as_flt(cv) == 0.0:
+            ret 2
+        end
+        shown = vt_num_text(cv)
+    end
+    mut rules := Vector {} as Vector<VtRule>
+    defer rules.Free()
+    mut msg := ""
+    if not vt_read(s, a, dsym, false, rules, msg):
+        ret -1
+    end
+    repeat rules.Len() in i:
+        r := rules.Get(i)
+        pass := is_str ? vt_pass_str(r, text) : vt_pass_num(r, cv)
+        if not pass:
+            vt_err(
+                s,
+                sp,
+                co.Format3(
+                    i18.Tr("%s is not a valid '%s': it fails %s"),
+                    co.ArgStr(shown),
+                    co.ArgStr(sym_at(s, dsym).name),
+                    co.ArgStr(r.kind + " " + r.ctx)
+                )
+            )
+            ret 0
+        end
+    end
+    ret 1
+end
+
+func vt_regex_alias(s &: Sema): str:
+    syms := scope_at(s, s.global).symbols
+    repeat syms.Len() in i:
+        pk := syms.Get(i)
+        pv := sym_at(s, pk)
+        if pv.kind == SYM_PACKAGE and pv.members != 0 and str.Equals(pv.pkgname, "regex"):
+            mut pm := sym_at(s, pk)
+            pm.used = true
+            sym_put(s, pk, pm)
+            ret derive_hidden_pkg(s, pk)
+        end
+    end
+    ret ""
+end
+
+func vt_install(s &: Sema, a &: at.Ast, text: str, fname: str): bool:
+    if derive_registry_find(s, fname) != 0:
+        ret true
+    end
+    if scope_lookup_local(s, s.global, fname) != 0:
+        ret false
+    end
+    derive_registry_claim(s, fname)
+    if str.Len(derive_json_finish(s, a, text, fname, 0)) == 0:
+        ret false
+    end
+    fsym := scope_lookup_local(s, s.global, fname)
+    if fsym != 0:
+        mut fv := sym_at(s, fsym)
+        fv.is_pub = true
+        fv.pkgname = s.pkg
+        sym_put(s, fsym, fv)
+    end
+    ret true
+end
+
+func vt_gen_type(s &: Sema, a &: at.Ast, dsym: int, rules: Vector<VtRule>, msg: str, chk: int):
+    vn := derive_ident(sym_at(s, dsym).name)
+    base := type_undistinct(s, sym_at(s, dsym).ty)
+    bsp := derive_type_spelling(s, base)
+    if str.Len(bsp) == 0:
+        ret
+    end
+    mut rx := ""
+    repeat rules.Len() in i:
+        if str.Equals(rules.Get(i).kind, "pattern") and str.Len(rx) == 0:
+            rx = vt_regex_alias(s)
+            if str.Len(rx) == 0:
+                ret
+            end
+        end
+    end
+    qmsg := jd_quote(msg)
+    vcheck := "__" + vn + "__vcheck"
+    mut t1 := "pub func " + vcheck + "(_v: " + vn + ", _p: str, _o &: Vector<Error>):\n"
+    if rules.Len() > 0:
+        t1 = t1 + VT_IND + "_s := _v as " + bsp + "\n"
+    end
+    repeat rules.Len() in j:
+        r := rules.Get(j)
+        t1 = t1 + VT_IND + "if " + vt_fail_cond(r, "_s", rx) + ":\n"
+        t1 = t1 + VT_IND + VT_IND + "core._vt_fail(_o, _p, " + jd_quote(r.kind) + ", " +
+            jd_quote(r.ctx) + ", " + qmsg + ")\n"
+        t1 = t1 + VT_IND + VT_IND + "ret\n" + VT_IND + "end\n"
+    end
+    if chk != 0:
+        t1 = t1 + VT_IND + "try:\n" + VT_IND + VT_IND + derive_ident(sym_at(s, chk).name) + "(_v)\n"
+        t1 = t1 + VT_IND + "catch _e:\n" + VT_IND + VT_IND + "core._vt_caught(_o, _p, _e, " + qmsg +
+            ")\n" + VT_IND + "end\n"
+    end
+    t1 += "end\n"
+    if not vt_install(s, a, t1, vcheck):
+        ret
+    end
+    vcast := "__" + vn + "__vcast"
+    mut t2 := "pub func " + vcast + "(_x: " + bsp + "): " + vn + " throw:\n"
+    repeat rules.Len() in k:
+        r2 := rules.Get(k)
+        mut text := "" + msg
+        if str.Len(text) == 0:
+            text = "not a valid " + vn + ": " + r2.kind + " " + r2.ctx
+        end
+        t2 = t2 + VT_IND + "if " + vt_fail_cond(r2, "_x", rx) + ":\n"
+        t2 = t2 + VT_IND + VT_IND + "throw core._vt_error(" + jd_quote(r2.kind) + ", " + jd_quote(r2.ctx) + ", " +
+            jd_quote(text) + ")\n"
+        t2 = t2 + VT_IND + "end\n"
+    end
+    if chk != 0:
+        dflt := str.Len(msg) > 0 ? msg : "not a valid " + vn
+        t2 = t2 + VT_IND + "try:\n" + VT_IND + VT_IND + derive_ident(sym_at(s, chk).name) + "(_x as " + vn + ")\n"
+        t2 = t2 + VT_IND + "catch _e:\n" + VT_IND + VT_IND + "throw core._vt_rethrow(_e, " + jd_quote(dflt) +
+            ")\n" + VT_IND + "end\n"
+    end
+    t2 = t2 + VT_IND + "ret _x as " + vn + "\nend\n"
+    _ok := vt_install(s, a, t2, vcast)
+end
+
+func vt_generate(s &: Sema, a &: at.Ast, program: int):
+    save_file := s.file
+    repeat at.ChildCount(a, program) in i:
+        did := at.Child(a, program, i)
+        d := at.Get(a, did)
+        if d.kind != at.AST_TYPE_ALIAS or d.synthetic or d.op != tok.TK_COLON:
+            continue
+        end
+        if at.Typarams(a, d.ext).Len() > 0:
+            continue
+        end
+        dsym := scope_lookup_local(s, s.global, d.name)
+        if dsym == 0 or sym_at(s, dsym).decl != did or type_distinct_sym(
+            s, sym_at(s, dsym).ty
+        ) == 0:
+            continue
+        end
+        if not vt_is_validated(s, a, dsym):
+            continue
+        end
+        _sf := sema_use_decl_file(s, a, did)
+        mut rules := Vector {} as Vector<VtRule>
+        mut msg := ""
+        if vt_read(s, a, dsym, true, rules, msg):
+            vt_gen_type(s, a, dsym, rules, msg, vt_check_fn(s, a, dsym))
+        end
+        rules.Free()
+    end
+    s.file = save_file
+end
+
+func vt_inject_regex(s &: Sema, a &: at.Ast, program: int):
+    mut need := false
+    repeat at.ChildCount(a, program) in i:
+        d := at.Get(a, at.Child(a, program, i))
+        if d.kind == at.AST_TYPE_ALIAS and d.op == tok.TK_COLON:
+            sets := at.Rules(a, d.ext)
+            repeat sets.Len() in j:
+                if str.Equals(lp.SettingCanon(at.Get(a, sets.Get(j)).name), "pattern"):
+                    need = true
+                end
+            end
+        end
+    end
+    if not need:
+        ret
+    end
+    if srv_has_import(a, program, "regex", "regex") or srv_has_import(
+        a, program, "عبارت باقاعده", "عبارت باقاعده"
+    ):
+        ret
+    end
+    fa := not str.Equals(s.lang, "en")
+    id := at.NewNode(a, at.AST_IMPORT)
+    at.SetName(a, id, fa ? "عبارت باقاعده" : "regex")
+    mut iv := at.Get(a, id)
+    iv.synthetic = true
+    at.Put(a, id, iv)
+    mut pn := at.Get(a, program)
+    mut merged := Vector {} as Vector<int>
+    merged.Push(id)
+    repeat pn.list.Len() in m:
+        merged.Push(pn.list.Get(m))
+    end
+    pn.list = merged
+    at.Put(a, program, pn)
+end
+
+func vt_unchecked_here(s &: Sema, a &: at.Ast, dsym: int): bool:
+    if s.cur_func == 0:
+        ret false
+    end
+    d := sig_at(s, s.cur_func).decl
+    if d == 0:
+        ret false
+    end
+    nm := at.Get(a, d).name
+    ret str.StartsWith(nm, "__" + derive_ident(sym_at(s, dsym).name) + "__") or str.StartsWith(
+        nm, "_jsondec_"
+    )
+end
+
+func vt_vec_elem(s &: Sema, t: int): int:
+    if t < 0:
+        ret TYPE_NONE
+    end
+    v := ty_at(s, t)
+    if v.kind == TY_VEC:
+        ret v.elem
+    end
+    if v.kind != TY_STRUCT or v.decl == 0 or v.distinct != 0:
+        ret TYPE_NONE
+    end
+    sv := sym_at(s, v.decl)
+    if not str.Equals(sv.generic_base, "Vector") or sv.generic_args.Len() != 1:
+        ret TYPE_NONE
+    end
+    ret sv.generic_args.Get(0)
+end
+
+func vt_key(s &: Sema, t: int): str:
+    if t < 0:
+        ret ""
+    end
+    v := ty_at(s, t)
+    if v.distinct != 0:
+        ret sym_at(s, v.distinct).name + "_" + v.distinct
+    end
+    ve := vt_vec_elem(s, t)
+    if ve != TYPE_NONE:
+        ret "Vector<" + vt_key(s, ve) + ">"
+    end
+    if v.kind == TY_MAP:
+        ret "HashMap<" + vt_key(s, v.key) + "," + vt_key(s, v.elem) + ">"
+    end
+    if v.kind == TY_ARRAY:
+        ret vt_key(s, v.elem) + "[" + v.length + "]"
+    end
+    ret type_to_string(s, t)
+end
+
+func vt_field_key(s &: Sema, a &: at.Ast, f: int, sp: co.SrcSpan): str:
+    fa := jd_attr_of(s, a, f, sp)
+    if fa.ok and not fa.skip and str.Len(fa.name) > 0:
+        ret fa.name
+    end
+    ret sym_at(s, f).name
+end
+
+func vt_needs(s &: Sema, a &: at.Ast, t: int, depth: int): bool:
+    if t < 0 or depth > VT_DEPTH:
+        ret false
+    end
+    dsym := type_distinct_sym(s, t)
+    if dsym != 0:
+        ret vt_is_validated(s, a, dsym)
+    end
+    opt := opt_inner(s, t)
+    if opt != TYPE_NONE:
+        ret vt_needs(s, a, opt, depth + 1)
+    end
+    ve := vt_vec_elem(s, t)
+    if ve != TYPE_NONE:
+        ret vt_needs(s, a, ve, depth + 1)
+    end
+    v := ty_at(s, t)
+    if v.kind != TY_STRUCT or v.decl == 0:
+        ret false
+    end
+    sym := v.decl
+    decl := sym_at(s, sym).decl
+    if decl != 0 and at.KindOf(a, decl) == at.AST_STRUCT_DEF and at.Rules(
+        a, at.Get(a, decl).ext
+    ).Len() > 0:
+        ret true
+    end
+    if vt_struct_check(s, a, sym) != 0:
+        ret true
+    end
+    if sym_at(s, sym).members == 0:
+        ret false
+    end
+    fields := scope_at(s, sym_at(s, sym).members).symbols
+    repeat fields.Len() in i:
+        fv := sym_at(s, fields.Get(i))
+        if fv.kind == SYM_FIELD and vt_needs(s, a, fv.ty, depth + 1):
+            ret true
+        end
+    end
+    ret false
+end
+
+func vt_vcheck_ref(s &: Sema, dsym: int): str:
+    fname := "__" + derive_ident(sym_at(s, dsym).name) + "__vcheck"
+    home := distinct_home(s, dsym)
+    if scope_lookup_local(s, home, fname) == 0:
+        ret ""
+    end
+    if home == s.global:
+        ret fname
+    end
+    syms := scope_at(s, s.global).symbols
+    repeat syms.Len() in i:
+        pk := syms.Get(i)
+        pv := sym_at(s, pk)
+        if pv.kind == SYM_PACKAGE and pv.members == home:
+            ret derive_hidden_pkg(s, pk) + "." + fname
+        end
+    end
+    ret ""
+end
+
+func vt_walk(
+    s &: Sema,
+    a &: at.Ast,
+    t: int,
+    expr: str,
+    pathv: str,
+    ind: str,
+    ctr &: int,
+    depth: int,
+    sp: co.SrcSpan
+): str:
+    if t < 0 or depth > VT_DEPTH:
+        ret ""
+    end
+    dsym := type_distinct_sym(s, t)
+    if dsym != 0:
+        if not vt_is_validated(s, a, dsym):
+            ret ""
+        end
+        callee := vt_vcheck_ref(s, dsym)
+        if str.Len(callee) == 0:
+            ret ""
+        end
+        ret ind + callee + "(" + expr + ", " + pathv + ", _o)\n"
+    end
+    opt := opt_inner(s, t)
+    if opt != TYPE_NONE:
+        inner := vt_walk(s, a, opt, expr + ".value", pathv, ind + VT_IND, ctr, depth + 1, sp)
+        if str.Len(inner) == 0:
+            ret ""
+        end
+        ret ind + "if " + expr + ".present:\n" + inner + ind + "end\n"
+    end
+    ve := vt_vec_elem(s, t)
+    if ve != TYPE_NONE:
+        if not vt_needs(s, a, ve, depth + 1):
+            ret ""
+        end
+        iv := jd_fresh(ctr, "i")
+        qv := jd_fresh(ctr, "q")
+        inner2 := vt_walk(s, a, ve, expr + ".Get(" + iv + ")", qv, ind + VT_IND, ctr, depth + 1, sp)
+        if str.Len(inner2) == 0:
+            ret ""
+        end
+        mut out := ind + "repeat " + expr + ".Len() in " + iv + ":\n"
+        out = out + ind + VT_IND + qv + " := core._vt_at(" + pathv + ", \"\", " + iv + ")\n"
+        out += inner2
+        ret out + ind + VT_IND + "core._vt_drop(" + qv + ")\n" + ind + "end\n"
+    end
+    v := ty_at(s, t)
+    if v.kind == TY_STRUCT:
+        if not vt_needs(s, a, t, depth):
+            ret ""
+        end
+        fn := vt_walker(s, a, t, sp)
+        if str.Len(fn) == 0:
+            ret ""
+        end
+        ret ind + fn + "(" + expr + ", " + pathv + ", _o)\n"
+    end
+    ret ""
+end
+
+func vt_set_test(s &: Sema, a &: at.Ast, ssym: int, f: int, fexpr: str): str:
+    fv := sym_at(s, f)
+    fd := fv.decl
+    if fd == 0 or at.Get(a, fd).a == 0:
+        ret ""
+    end
+    fty := fv.ty
+    if opt_inner(s, fty) != TYPE_NONE:
+        okey := rule_default_key(s, a, ssym, f, fty)
+        ret str.Equals(okey, "n") ? fexpr + ".present" : ""
+    end
+    if vt_vec_elem(s, fty) != TYPE_NONE:
+        ret fexpr + ".Len() > 0"
+    end
+    key := rule_default_key(s, a, ssym, f, fty)
+    if str.Len(key) == 0:
+        ret ""
+    end
+    base := type_undistinct(s, fty)
+    mut lhs := "" + fexpr
+    if type_distinct_sym(s, fty) != 0:
+        lhs = "(" + fexpr + " as " + derive_type_spelling(s, base) + ")"
+    end
+    ret lhs + " != " + rule_value_code(s, key, base)
+end
+
+func vt_fail_at(ind: str, ctr &: int, key: str, code: str, ctx: str): str:
+    rv := jd_fresh(ctr, "r")
+    mut out := ind + rv + " := core._vt_join(_p, " + jd_quote(key) + ")\n"
+    out = out + ind + "core._vt_fail(_o, " + rv + ", " + jd_quote(code) + ", " + jd_quote(ctx) +
+        ", \"\")\n"
+    ret out + ind + "core._vt_drop(" + rv + ")\n"
+end
+
+func vt_rules_code(s &: Sema, a &: at.Ast, sym: int, ctr &: int, sp: co.SrcSpan): str:
+    decl := sym_at(s, sym).decl
+    if decl == 0 or at.KindOf(a, decl) != at.AST_STRUCT_DEF:
+        ret ""
+    end
+    members := sym_at(s, sym).members
+    rules := at.Rules(a, at.Get(a, decl).ext)
+    mut out := ""
+    ind2 := VT_IND + VT_IND
+    repeat rules.Len() in i:
+        r := at.Get(a, rules.Get(i))
+        if str.Len(r.name) == 0 or r.list.Len() == 0:
+            continue
+        end
+        mut keys := Vector {} as Vector<str>
+        mut sets := Vector {} as Vector<str>
+        mut fids := Vector {} as Vector<int>
+        mut ok := true
+        repeat r.list.Len() in j:
+            nm := at.Get(a, r.list.Get(j)).name
+            f := scope_lookup_local(s, members, nm)
+            if f == 0 or sym_at(s, f).kind != SYM_FIELD:
+                ok = false
+                break
+            end
+            fids.Push(f)
+            keys.Push(vt_field_key(s, a, f, sp))
+            sets.Push(vt_set_test(s, a, sym, f, "_v." + derive_ident(sym_at(s, f).name)))
+        end
+        if ok and r.a != 0:
+            f0 := fids.Get(0)
+            fty := sym_at(s, f0).ty
+            want := rule_value_key(s, a, r.a, fty, false)
+            fld := "_v." + derive_ident(sym_at(s, f0).name)
+            opt := opt_inner(s, fty)
+            base := type_undistinct(s, fty)
+            mut lhs := "" + fld
+            if type_distinct_sym(s, fty) != 0:
+                lhs = "(" + fld + " as " + derive_type_spelling(s, base) + ")"
+            end
+            mut same := ""
+            if str.Equals(want, "n"):
+                same = fld + ".present == false"
+            else opt != TYPE_NONE and str.Len(want) > 0:
+                same = fld + ".present and " + fld + ".value == " + rule_value_code(s, want, opt)
+            else str.Len(want) > 0:
+                same = lhs + " == " + rule_value_code(s, want, base)
+            end
+            if str.Len(same) > 0:
+                mut k := 1
+                until k < keys.Len():
+                    if str.Len(sets.Get(k)) > 0:
+                        out = out + VT_IND + "if (" + same + ") and not (" + sets.Get(k) + "):\n"
+                        out += vt_fail_at(
+                            ind2,
+                            ctr,
+                            keys.Get(k),
+                            "needs",
+                            "field=" + vt_esc(keys.Get(0)) + ";value=" + vt_esc(rule_value_plain(want))
+                        )
+                        out = out + VT_IND + "end\n"
+                    end
+                    k++
+                end
+            end
+        else ok and rule_is_needs(r):
+            mut k2 := 1
+            until k2 < keys.Len():
+                if str.Len(sets.Get(k2)) > 0:
+                    mut cond := "not (" + sets.Get(k2) + ")"
+                    if str.Len(sets.Get(0)) > 0:
+                        cond = "(" + sets.Get(0) + ") and " + cond
+                    end
+                    out = out + VT_IND + "if " + cond + ":\n"
+                    out += vt_fail_at(ind2, ctr, keys.Get(k2), "needs", "field=" + vt_esc(keys.Get(0)))
+                    out = out + VT_IND + "end\n"
+                end
+                k2++
+            end
+        else ok:
+            mut count := ""
+            mut fixed := 0
+            mut names := ""
+            repeat keys.Len() in c:
+                names = names + (c > 0 ? "," : "") + keys.Get(c)
+                if str.Len(sets.Get(c)) == 0:
+                    fixed++
+                else:
+                    count = count + (str.Len(count) > 0 ? " + " : "") + "((" + sets.Get(c) +
+                        ") ? 1 : 0)"
+                end
+            end
+            if str.Len(count) == 0:
+                count = "0"
+            end
+            total := "(" + count + " + " + fixed + ")"
+            mut test := ""
+            if str.Equals(r.name, "allornone"):
+                test = total + " != 0 and " + total + " != " + keys.Len()
+            else str.Equals(r.name, "oneof"):
+                test = total + " != 1"
+            else str.Equals(r.name, "anyof"):
+                test = total + " == 0"
+            else:
+                test = total + " > 1"
+            end
+            out = out + VT_IND + "if " + test + ":\n"
+            out = out + ind2 + "core._vt_fail(_o, _p, " + jd_quote(r.name) + ", " + jd_quote(
+                "fields=" + names
+            ) + ", \"\")\n"
+            out = out + VT_IND + "end\n"
+        end
+        keys.Free()
+        sets.Free()
+        fids.Free()
+    end
+    ret out
+end
+
+func vt_walker_source(s &: Sema, a &: at.Ast, t: int, fname: str, sp: co.SrcSpan): str:
+    spelling := derive_type_spelling(s, t)
+    if str.Len(spelling) == 0:
+        ret ""
+    end
+    sym := ty_at(s, t).decl
+    chk := vt_struct_check(s, a, sym)
+    mut ctr := 0
+    mut body := ""
+    if chk != 0:
+        body = VT_IND + "_n := _o.Len()\n"
+    end
+    if sym_at(s, sym).members != 0:
+        fields := scope_at(s, sym_at(s, sym).members).symbols
+        repeat fields.Len() in i:
+            f := fields.Get(i)
+            fv := sym_at(s, f)
+            if fv.kind != SYM_FIELD or not vt_needs(s, a, fv.ty, 1):
+                continue
+            end
+            fexpr := "_v." + derive_ident(fv.name)
+            test := vt_set_test(s, a, sym, f, fexpr)
+            ind := str.Len(test) > 0 ? VT_IND + VT_IND : VT_IND
+            qv := jd_fresh(ctr, "q")
+            inner := vt_walk(s, a, fv.ty, fexpr, qv, ind, ctr, 1, sp)
+            if str.Len(inner) == 0:
+                continue
+            end
+            mut part := ind + qv + " := core._vt_join(_p, " + jd_quote(
+                vt_field_key(s, a, f, sp)
+            ) + ")\n"
+            part = part + inner + ind + "core._vt_drop(" + qv + ")\n"
+            if str.Len(test) > 0:
+                part = VT_IND + "if " + test + ":\n" + part + VT_IND + "end\n"
+            end
+            body += part
+        end
+    end
+    body += vt_rules_code(s, a, sym, ctr, sp)
+    if chk != 0:
+        mname := derive_ident(at.Get(a, sig_at(s, chk).decl).name)
+        body = body + VT_IND + "if _o.Len() == _n:\n" + VT_IND + VT_IND + "try:\n"
+        body = body + VT_IND + VT_IND + VT_IND + "_v." + mname + "()\n"
+        body = body + VT_IND + VT_IND + "catch _e:\n" + VT_IND + VT_IND + VT_IND +
+            "core._vt_caught(_o, _p, _e, \"\")\n"
+        body = body + VT_IND + VT_IND + "end\n" + VT_IND + "end\n"
+    end
+    ret "func " + fname + "(_v: " + spelling + ", _p: str, _o &: Vector<Error>):\n" + body + "end\n"
+end
+
+func vt_derive_one(s &: Sema, a &: at.Ast, fname: str, text: str): str:
+    if str.Len(text) == 0:
+        derive_registry_drop(s, derive_registry_find(s, fname))
+        ret ""
+    end
+    ret derive_json_finish(s, a, text, fname, 0)
+end
+
+func vt_walker(s &: Sema, a &: at.Ast, t: int, sp: co.SrcSpan): str:
+    fname := "_vtw_" + derive_key(vt_key(s, t))
+    if derive_registry_find(s, fname) != 0:
+        ret fname
+    end
+    if scope_lookup_local(s, s.global, fname) != 0:
+        ret ""
+    end
+    derive_registry_claim(s, fname)
+    ret vt_derive_one(s, a, fname, vt_walker_source(s, a, t, fname, sp))
+end
+
+func vt_validate_fn(s &: Sema, a &: at.Ast, t: int, sp: co.SrcSpan): str:
+    fname := "_vtv_" + derive_key(vt_key(s, t))
+    if derive_registry_find(s, fname) != 0:
+        ret fname
+    end
+    if scope_lookup_local(s, s.global, fname) != 0:
+        ret ""
+    end
+    spelling := derive_type_spelling(s, t)
+    if str.Len(spelling) == 0:
+        ret ""
+    end
+    derive_registry_claim(s, fname)
+    mut ctr := 0
+    walk := vt_walk(s, a, t, "_v", "\"\"", VT_IND, ctr, 0, sp)
+    mut text := "func " + fname + "(_v: " + spelling + "): Vector<Error>:\n"
+    if str.Len(walk) > 0:
+        text = text + VT_IND + "mut _o := Vector {} as Vector<Error>\n" + walk
+    else:
+        text = text + VT_IND + "_o := Vector {} as Vector<Error>\n"
+    end
+    text = text + VT_IND + "ret _o\nend\n"
+    ret vt_derive_one(s, a, fname, text)
+end
+
+func vt_has_default(a &: at.Ast, s &: Sema, f: int): bool:
+    fd := sym_at(s, f).decl
+    ret fd != 0 and at.Get(a, fd).a != 0
+end
+
+func vt_conv(
+    s &: Sema, a &: at.Ast, ts: int, td: int, expr: str, depth: int, sp: co.SrcSpan, may_throw &: bool
+): str:
+    if ts < 0 or td < 0 or depth > VT_DEPTH:
+        ret ""
+    end
+    if type_equiv(s, ts, td):
+        ret expr
+    end
+    ds := type_distinct_sym(s, ts)
+    dd := type_distinct_sym(s, td)
+    bs := type_undistinct(s, ts)
+    bd := type_undistinct(s, td)
+    if (ds != 0 or dd != 0) and type_equiv(s, bs, bd):
+        mut inner := "" + expr
+        if ds != 0:
+            inner = "(" + expr + " as " + derive_type_spelling(s, bs) + ")"
+        end
+        if dd == 0:
+            ret inner
+        end
+        vsp := derive_type_spelling(s, td)
+        if vt_is_validated(s, a, dd):
+            may_throw = true
+            ret "try " + inner + " as " + vsp
+        end
+        ret inner + " as " + vsp
+    end
+    es := vt_vec_elem(s, ts)
+    ed := vt_vec_elem(s, td)
+    if es != TYPE_NONE and ed != TYPE_NONE:
+        mut et := false
+        if str.Len(vt_conv(s, a, es, ed, "_x", depth + 1, sp, et)) == 0:
+            ret ""
+        end
+        if et:
+            may_throw = true
+            ret "try " + expr + " as " + derive_type_spelling(s, td)
+        end
+        ret expr + " as " + derive_type_spelling(s, td)
+    end
+    if es != TYPE_NONE or ed != TYPE_NONE:
+        ret ""
+    end
+    vs := ty_at(s, ts)
+    vd := ty_at(s, td)
+    if vs.kind == TY_STRUCT and vd.kind == TY_STRUCT and vs.distinct == 0 and vd.distinct == 0:
+        mut inner_throws := false
+        if not vt_copy_ok(s, a, ts, td, depth + 1, sp, false, inner_throws):
+            ret ""
+        end
+        if inner_throws:
+            may_throw = true
+            ret "try " + expr + " as " + derive_type_spelling(s, td)
+        end
+        ret expr + " as " + derive_type_spelling(s, td)
+    end
+    ret ""
+end
+
+func vt_copy_ok(
+    s &: Sema,
+    a &: at.Ast,
+    ts: int,
+    td: int,
+    depth: int,
+    sp: co.SrcSpan,
+    report: bool,
+    may_throw &: bool
+): bool:
+    if depth > VT_DEPTH:
+        ret false
+    end
+    vs := ty_at(s, ts)
+    vd := ty_at(s, td)
+    es := vt_vec_elem(s, ts)
+    ed := vt_vec_elem(s, td)
+    if es != TYPE_NONE or ed != TYPE_NONE:
+        ok := es != TYPE_NONE and ed != TYPE_NONE and str.Len(
+            vt_conv(s, a, es, ed, "_x", depth + 1, sp, may_throw)
+        ) > 0
+        if not ok and report:
+            serr(
+                s,
+                373,
+                sp,
+                co.Format2(
+                    i18.Tr("the items of '%s' cannot fill the items of '%s'"),
+                    co.ArgStr(type_disp(s, ts)),
+                    co.ArgStr(type_disp(s, td))
+                )
+            )
+        end
+        ret ok
+    end
+    if vs.decl == 0 or vd.decl == 0 or sym_at(s, vd.decl).members == 0 or
+        sym_at(s, vs.decl).members == 0:
+        ret false
+    end
+    smem := sym_at(s, vs.decl).members
+    dfields := scope_at(s, sym_at(s, vd.decl).members).symbols
+    mut ok2 := true
+    repeat dfields.Len() in i:
+        g := dfields.Get(i)
+        gv := sym_at(s, g)
+        if gv.kind != SYM_FIELD:
+            continue
+        end
+        f := scope_lookup_local(s, smem, gv.name)
+        if f == 0 or sym_at(s, f).kind != SYM_FIELD:
+            if vt_has_default(a, s, g):
+                continue
+            end
+            if report:
+                serr(
+                    s,
+                    373,
+                    sp,
+                    co.Format4(
+                        i18.Tr("'%s' has no field '%s' of type %s to fill '%s'"),
+                        co.ArgStr(type_disp(s, ts)),
+                        co.ArgStr(gv.name),
+                        co.ArgStr(type_disp(s, gv.ty)),
+                        co.ArgStr(sym_at(s, vd.decl).name + "." + gv.name)
+                    )
+                )
+            end
+            ok2 = false
+            continue
+        end
+        if str.Len(vt_conv(s, a, sym_at(s, f).ty, gv.ty, "_x", depth + 1, sp, may_throw)) == 0:
+            if report:
+                serr(
+                    s,
+                    373,
+                    sp,
+                    co.Format4(
+                        i18.Tr("field '%s' of '%s' is %s, which cannot fill '%s'"),
+                        co.ArgStr(gv.name),
+                        co.ArgStr(type_disp(s, ts)),
+                        co.ArgStr(type_disp(s, sym_at(s, f).ty)),
+                        co.ArgStr(
+                            sym_at(s, vd.decl).name + "." + gv.name + " (" + type_disp(s, gv.ty) +
+                                ")"
+                        )
+                    )
+                )
+            end
+            ok2 = false
+        end
+    end
+    ret ok2
+end
+
+func vt_copy_source(
+    s &: Sema, a &: at.Ast, ts: int, td: int, fname: str, may_throw: bool, sp: co.SrcSpan
+): str:
+    ssp := derive_type_spelling(s, ts)
+    dsp := derive_type_spelling(s, td)
+    if str.Len(ssp) == 0 or str.Len(dsp) == 0:
+        ret ""
+    end
+    head := "func " + fname + "(_v: " + ssp + "): " + dsp + (may_throw ? " throw" : "") + ":\n"
+    vs := ty_at(s, ts)
+    vd := ty_at(s, td)
+    mut dummy := false
+    es := vt_vec_elem(s, ts)
+    if es != TYPE_NONE:
+        conv := vt_conv(s, a, es, vt_vec_elem(s, td), "_v.Get(_i)", 1, sp, dummy)
+        mut out := head + VT_IND + "mut _r := Vector {} as " + dsp + "\n"
+        out = out + VT_IND + "repeat _v.Len() in _i:\n" + VT_IND + VT_IND + "_r.Push(" + conv +
+            ")\n"
+        ret out + VT_IND + "end\n" + VT_IND + "ret _r\nend\n"
+    end
+    smem := sym_at(s, vs.decl).members
+    dfields := scope_at(s, sym_at(s, vd.decl).members).symbols
+    mut parts := ""
+    repeat dfields.Len() in i:
+        g := dfields.Get(i)
+        gv := sym_at(s, g)
+        if gv.kind != SYM_FIELD:
+            continue
+        end
+        f := scope_lookup_local(s, smem, gv.name)
+        if f == 0 or sym_at(s, f).kind != SYM_FIELD:
+            continue
+        end
+        conv2 := vt_conv(
+            s, a, sym_at(s, f).ty, gv.ty, "_v." + derive_ident(sym_at(s, f).name), 1, sp, dummy
+        )
+        if str.Len(conv2) == 0:
+            ret ""
+        end
+        parts = parts + (str.Len(parts) > 0 ? ",\n" : "") + VT_IND + VT_IND + derive_ident(gv.name) +
+            " = " + conv2
+    end
+    if str.Len(parts) == 0:
+        ret head + VT_IND + "ret " + dsp + " {}\nend\n"
+    end
+    ret head + VT_IND + "ret " + dsp + " {\n" + parts + "\n" + VT_IND + "}\nend\n"
+end
+
+func vt_copy_fn(s &: Sema, a &: at.Ast, ts: int, td: int, may_throw: bool, sp: co.SrcSpan): str:
+    fname := "_vtcp_" + derive_key(vt_key(s, ts)) + "_to_" + derive_key(vt_key(s, td))
+    if derive_registry_find(s, fname) != 0:
+        ret fname
+    end
+    if scope_lookup_local(s, s.global, fname) != 0:
+        ret ""
+    end
+    derive_registry_claim(s, fname)
+    ret vt_derive_one(s, a, fname, vt_copy_source(s, a, ts, td, fname, may_throw, sp))
+end
+
+func vt_bind_local(s &: Sema, a &: at.Ast, nid: int, fname: str, inner: int, target: int): int:
+    sp := span_of(a, nid)
+    callee := new_node_at(a, at.AST_IDENTIFIER, sp)
+    mut kv := at.Get(a, nid)
+    kv.kind = at.AST_CALL
+    kv.a = callee
+    kv.b = 0
+    kv.c = 0
+    kv.op = 0
+    kv.ty = 0
+    kv.list = Vector {} as Vector<int>
+    kv.list.Push(inner)
+    at.Put(a, nid, kv)
+    rt := check_json_bind(s, a, nid, fname, target)
+    s.vt_casts.Put(nid, target)
+    ret th_call_result(s, a, nid, rt)
+end
+
+func vt_lower_as(s &: Sema, a &: at.Ast, nid: int, dsym: int, target: int, o3: int): int:
+    sp := span_of(a, nid)
+    base := type_undistinct(s, target)
+    home := distinct_home(s, dsym)
+    fname := "__" + derive_ident(sym_at(s, dsym).name) + "__vcast"
+    fsym := scope_lookup_local(s, home, fname)
+    if fsym == 0 or sym_at(s, fsym).overloads.Len() == 0:
+        ret TYPE_NONE
+    end
+    mut arg := at.Get(a, nid).a
+    if not type_equiv(s, o3, base):
+        box := new_node_at(a, at.AST_CAST, sp)
+        mut bv := at.Get(a, box)
+        bv.a = arg
+        bv.synthetic = true
+        bv.ty = preset_type_node(a, sp, base)
+        bv.type_str = type_to_string(s, base)
+        at.Put(a, box, bv)
+        _db := sema_decorate(s, a, box, base)
+        arg = box
+    end
+    rt := sig_at(s, sym_at(s, fsym).overloads.Get(0)).ret_type
+    fs := sym_at(s, fsym)
+    dce_note(s, a, str.Len(fs.pkgname) > 0 ? fs.pkgname : s.pkg, fname)
+    callee := distinct_callee(s, a, sp, dsym, fname)
+    mut kv := at.Get(a, nid)
+    kv.kind = at.AST_CALL
+    kv.a = callee
+    kv.b = 0
+    kv.c = 0
+    kv.op = 0
+    kv.ty = 0
+    kv.synthetic = true
+    kv.list = Vector {} as Vector<int>
+    kv.list.Push(arg)
+    at.Put(a, nid, kv)
+    _dc := sema_decorate(s, a, nid, rt)
+    s.vt_casts.Put(nid, target)
+    ret th_call_result(s, a, nid, rt)
+end
+
+func vt_expected(s &: Sema, a &: at.Ast, target: int): int:
+    dsym := type_distinct_sym(s, target)
+    if dsym != 0 and vt_is_validated(s, a, dsym) and not vt_unchecked_here(s, a, dsym):
+        ret type_undistinct(s, target)
+    end
+    ret target
+end
+
+func vt_cast(s &: Sema, a &: at.Ast, nid: int, target: int, o3: int): int:
+    n := at.Get(a, nid)
+    if n.synthetic or n.op == tok.TK_KW_IF or target < 0 or o3 < 0:
+        ret TYPE_NONE
+    end
+    if type_is_error(s, o3) or type_is_error(s, target) or type_equiv(s, target, o3):
+        ret TYPE_NONE
+    end
+    sp := span_of(a, nid)
+    dsym := type_distinct_sym(s, target)
+    if dsym != 0:
+        if not vt_is_validated(s, a, dsym) or vt_unchecked_here(s, a, dsym):
+            ret TYPE_NONE
+        end
+        if not type_castable(s, target, o3):
+            ret TYPE_NONE
+        end
+        cv := vt_eval_const(s, a, dsym, n.a, sp)
+        if cv == 0:
+            ret sema_decorate(s, a, nid, sema_err_ty(s))
+        end
+        if cv == 2:
+            ret TYPE_NONE
+        end
+        if cv == 1 and vt_check_fn(s, a, dsym) == 0:
+            ret TYPE_NONE
+        end
+        ret vt_lower_as(s, a, nid, dsym, target, o3)
+    end
+    tk := ty_at(s, target).kind
+    sk := ty_at(s, o3).kind
+    tvec := vt_vec_elem(s, target) != TYPE_NONE
+    svec := vt_vec_elem(s, o3) != TYPE_NONE
+    if tvec != svec or not ((tk == TY_STRUCT and sk == TY_STRUCT) or (tvec and svec)):
+        ret TYPE_NONE
+    end
+    if type_castable(s, target, o3) or type_assignable(s, target, o3):
+        ret TYPE_NONE
+    end
+    mut may_throw := false
+    if not vt_copy_ok(s, a, o3, target, 0, sp, true, may_throw):
+        ret sema_decorate(s, a, nid, sema_err_ty(s))
+    end
+    fname := vt_copy_fn(s, a, o3, target, may_throw, sp)
+    if str.Len(fname) == 0:
+        ret TYPE_NONE
+    end
+    ret vt_bind_local(s, a, nid, fname, n.a, target)
+end
+
+func vt_check_validate(s &: Sema, a &: at.Ast, n: int, argtypes: Vector<int>, sp: co.SrcSpan): int:
+    if argtypes.Len() != 1:
+        serr(s, 12, sp, i18.Tr("Validate takes one value"))
+        ret sema_decorate(s, a, n, sema_err_ty(s))
+    end
+    t := argtypes.Get(0)
+    if t < 0 or type_is_error(s, t):
+        ret sema_decorate(s, a, n, sema_err_ty(s))
+    end
+    fname := vt_validate_fn(s, a, t, sp)
+    if str.Len(fname) == 0:
+        serr(
+            s,
+            2,
+            sp,
+            co.Format1(i18.Tr("cannot validate a value of type '%s'"), co.ArgStr(type_disp(s, t)))
+        )
+        ret sema_decorate(s, a, n, sema_err_ty(s))
+    end
+    ret check_json_bind(s, a, n, fname, sema_err_ty(s))
+end
+
+func vt_cast_hint(s &: Sema, nid: int): str:
+    if not s.vt_casts.Has(nid):
+        ret ""
+    end
+    t := s.vt_casts.Get(nid)
+    ret co.Format2(
+        i18.Tr(
+            "'as %s' checks a validated type and can fail: write 'try x as %s', or handle the error in 'try: ... catch'"
+        ),
+        co.ArgStr(type_disp(s, t)),
+        co.ArgStr(type_disp(s, t))
+    )
+end
+
+func vt_schema_extra(s &: Sema, a &: at.Ast, t: int, plain: str): str:
+    dsym := type_distinct_sym(s, t)
+    if dsym == 0 or not vt_is_validated(s, a, dsym) or not str.EndsWith(plain, "}"):
+        ret plain
+    end
+    mut rules := Vector {} as Vector<VtRule>
+    defer rules.Free()
+    mut msg := ""
+    _ok := vt_read(s, a, dsym, false, rules, msg)
+    mut body := str.Substr(plain, 0, str.Len(plain) - 1)
+    mut extra := ""
+    repeat rules.Len() in i:
+        r := rules.Get(i)
+        if str.Equals(r.kind, "length"):
+            extra = extra + ",\"minLength\":" + r.lo + ",\"maxLength\":" + r.hi
+        else str.Equals(r.kind, "range"):
+            body = str.Replace(body, ",\"minimum\":0", "")
+            extra = extra + ",\"minimum\":" + r.lo + ",\"maximum\":" + r.hi
+        else str.Equals(r.kind, "pattern"):
+            extra = extra + ",\"pattern\":" + js_qs(r.text)
+        else str.Equals(r.kind, "format"):
+            mut f := r.text
+            if str.Equals(f, "url"):
+                f = "uri"
+            else str.Equals(f, "datetime"):
+                f = "date-time"
+            end
+            extra = extra + ",\"format\":" + js_qs(f)
+        else str.Equals(r.kind, "values"):
+            mut items := ""
+            repeat r.codes.Len() in j:
+                q := str.StartsWith(r.codes.Get(j), "\"") ? js_qs(r.plain.Get(j)) : r.plain.Get(j)
+                items = items + (j > 0 ? "," : "") + q
+            end
+            extra = extra + ",\"enum\":[" + items + "]"
+        end
+    end
+    ret body + extra + "}"
+end

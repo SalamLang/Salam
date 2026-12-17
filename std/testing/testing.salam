@@ -39,10 +39,24 @@ mut _bn := 0 as i64
 mut _bi := 0 as i64
 mut _bstart := 0 as i64
 mut _cov := Vector {} as Vector<int>
+mut _tstart := 0 as i64
+mut _tsuite := 0 as i64
+mut _tskips := 0
 mut _tline := 0
 mut _tskipped := false
 mut _tskip_reason := ""
 mut _tthrown := 0
+mut _tdepth := 0
+mut _tcleanups := Vector {} as Vector<func ()>
+mut _ttemps := Vector {} as Vector<str>
+mut _ttemp_n := 0
+mut _lon := false
+mut _ldone := false
+mut _ln := 0 as i64
+mut _li := 0 as i64
+mut _lstart := 0 as i64
+mut _biter := 0 as i64
+mut _breset := false
 
 
 func where_at(): str:
@@ -55,14 +69,23 @@ func where_at(): str:
     ret _tfile + ": "
 end
 
+func indent(depth: int): str:
+    mut out := ""
+    repeat depth:
+        out += "    "
+    end
+    ret out
+end
+
 func show_fail(msg: str):
+    pad := indent(_tdepth + 1)
     lines := str.Split(msg, "\n")
     defer lines.Free()
     each i, ln in lines:
         if i == 0:
-            println "    " + where_at() + ln
+            println pad + where_at() + ln
         else:
-            println "        " + ln
+            println pad + "    " + ln
         end
     end
     io.Flush()
@@ -208,9 +231,106 @@ end
 
 func reset_test(line: int):
     _tline = line
+    _lon = false
+    _ldone = false
+    _breset = false
+    _biter = 0
     _tskipped = false
     _tskip_reason = ""
     _tthrown = 0
+end
+
+func run_cleanups(from: int, temps_from: int):
+    until _tcleanups.Len() > from:
+        fn := _tcleanups.Pop()
+        fn()
+    end
+    until _ttemps.Len() > temps_from:
+        dir := _ttemps.Pop()
+        _r := os.RemoveAll(dir)
+    end
+end
+
+func temp_name(base: str, k: int): str:
+    mut name := base + "/salam-test-" + conv.FormatInt(os.Pid() as i64) + "-" + conv.FormatInt(
+        _ttemp_n as i64
+    )
+    if k > 0:
+        name += "-" + conv.FormatInt(k as i64)
+    end
+    ret name
+end
+
+func bench_tick(): bool:
+    if _breset:
+        _biter = time.MonoNanos()
+    end
+    if _ldone:
+        _ldone = false
+        ret true
+    end
+    ret false
+end
+
+func grow_runs(n: i64, elapsed: i64): i64:
+    mut next := n * 2
+    if elapsed > 0:
+        want := n * 120000000 / elapsed
+        if want > next:
+            next = want
+        end
+        if next > n * 100:
+            next = n * 100
+        end
+    end
+    ret next
+end
+
+func golden_path(name: str): str:
+    mut cut := -1
+    repeat str.Len(_tfile) in i:
+        c := _tfile[i] as int
+        if c == 47 or c == 92:
+            cut = i
+        end
+    end
+    dir := cut >= 0 ? _tfile.Substr(0, cut) : "."
+    ret dir + "/testdata/" + name + ".golden"
+end
+
+func filter_part(depth: int): str:
+    if not str.Contains(_tfilter, "/"):
+        ret depth == 0 ? _tfilter : ""
+    end
+    parts := str.Split(_tfilter, "/")
+    defer parts.Free()
+    if depth < parts.Len():
+        ret str.Clone(parts.Get(depth))
+    end
+    ret ""
+end
+
+func name_matches(name: str, pattern: str): bool:
+    if str.Len(pattern) == 0:
+        ret true
+    end
+    mut f := pattern
+    at_start := str.StartsWith(f, "^")
+    if at_start:
+        f = f.Substr(1, str.Len(f) - 1)
+    end
+    at_end := str.EndsWith(f, "$")
+    if at_end:
+        f = f.Substr(0, str.Len(f) - 1)
+    end
+    if at_start and at_end:
+        ret str.Equals(name, f)
+    else at_start:
+        ret str.StartsWith(name, f)
+    else at_end:
+        ret str.EndsWith(name, f)
+    end
+    ret str.Contains(name, f)
 end
 
 func tc_escape(s: str): str:
@@ -224,6 +344,18 @@ end
 
 func fail_pair(label: str, got: str, want: str):
     report(label + got + " want " + want)
+end
+
+func dur_text(nanos: i64): str:
+    if nanos >= 1000000000:
+        hundredths := nanos / 10000000
+        cents := hundredths % 100
+        ret conv.FormatInt(hundredths / 100) + "." + (cents < 10 ? "0" : "") + conv.FormatInt(
+            cents
+        ) + "s"
+    end
+    tenths := nanos / 100000
+    ret conv.FormatInt(tenths / 10) + "." + conv.FormatInt(tenths % 10) + "ms"
 end
 
 func bench_report(n: i64, elapsed: i64):
@@ -493,6 +625,85 @@ pub func AssertNotContains(hay: str, needle: str, msg: str = ""):
     report(with_label(msg, "string contains " + quote(needle) + ": got " + quote(hay)))
 end
 
+@en "Loop"
+@fa "حلقه محک"
+pub func Loop(): bool:
+    if not _lon:
+        _lon = true
+        _ldone = false
+        _ln = 1
+        _li = 0
+        _lstart = time.MonoNanos()
+    end
+    if _li < _ln:
+        _li++
+        ret true
+    end
+    elapsed := time.MonoNanos() - _lstart
+    if elapsed >= 100000000 or _ln >= 1000000000:
+        bench_report(_ln, elapsed)
+        _lon = false
+        _ldone = true
+        ret false
+    end
+    _ln = grow_runs(_ln, elapsed)
+    _li = 1
+    _lstart = time.MonoNanos()
+    ret true
+end
+
+@en "BenchReset"
+@fa "بازنشانی زمان محک"
+pub func BenchReset():
+    now := time.MonoNanos()
+    if _lon:
+        _lstart = now
+        ret
+    end
+    _breset = true
+    if _biter > 0:
+        _bstart += now - _biter
+    else:
+        _bstart = now
+    end
+    _biter = now
+end
+
+@en "AssertGolden"
+@fa "ادعای خروجی مرجع"
+pub func AssertGolden(name: str, got: str):
+    path := golden_path(name)
+    if str.Equals(os.Env("SALAM_TEST_UPDATE"), "1"):
+        mut cut := 0
+        repeat str.Len(path) in i:
+            if path[i] as int == 47:
+                cut = i
+            end
+        end
+        _m := os.MkdirAll(path.Substr(0, cut))
+        if os.WriteFile(path, got) >= 0:
+            _tpass++
+        else:
+            report("golden " + path + ": cannot write the file")
+        end
+        ret
+    end
+    if not os.Exists(path):
+        report("golden " + path + " is missing; run salam test --update to create it")
+        ret
+    end
+    want := os.ReadFile(path)
+    if got == want:
+        _tpass++
+        ret
+    end
+    if str.Contains(got, "\n") or str.Contains(want, "\n"):
+        report(line_diff("golden " + path + " differs", got, want))
+        ret
+    end
+    report("golden " + path + " differs: got " + quote(got) + " want " + quote(want))
+end
+
 @en "Fail"
 @fa "ثبت شکست"
 pub func Fail(msg: str):
@@ -583,6 +794,100 @@ pub func RequireNe<T: Equatable>(got: T, other: T) throw:
     try Fatal("values are equal: " + show_value("${{got}}"))
 end
 
+@en "Log"
+@fa "ثبت گزارش"
+pub func Log(msg: str):
+    if str.Len(_tname) == 0 or _tformat == 1:
+        println msg
+        ret
+    end
+    pad := indent(_tdepth + 1)
+    lines := str.Split(msg, "\n")
+    defer lines.Free()
+    each i, ln in lines:
+        if i == 0:
+            println pad + where_at() + ln
+        else:
+            println pad + "    " + ln
+        end
+    end
+    io.Flush()
+end
+
+@en "TempDir"
+@fa "پوشه موقت آزمون"
+pub func TempDir(): str:
+    mut base := os.TempDir()
+    until str.Len(base) > 1 and str.EndsWith(base, "/"):
+        base = base.Substr(0, str.Len(base) - 1)
+    end
+    _ttemp_n++
+    mut k := 0
+    mut dir := temp_name(base, k)
+    until os.Mkdir(dir) != 0:
+        k++
+        if k > 100:
+            report("TempDir: cannot create a directory under " + base)
+            ret dir
+        end
+        dir = temp_name(base, k)
+    end
+    _ttemps.Push(dir)
+    ret dir
+end
+
+@en "Cleanup"
+@fa "پاک سازی"
+pub func Cleanup(fn: func ()):
+    _tcleanups.Push(fn)
+end
+
+@en "Run"
+@fa "اجرای زیرآزمون"
+pub func Run(name: str, fn: func () throw): bool:
+    depth := _tdepth + 1
+    if not name_matches(name, filter_part(depth)):
+        ret true
+    end
+    parent := _tname
+    full := str.Len(parent) > 0 ? parent + "/" + name : name
+    parent_skipped := _tskipped
+    parent_reason := _tskip_reason
+    parent_thrown := _tthrown
+    fail_at := _tfail
+    cleanups_at := _tcleanups.Len()
+    temps_at := _ttemps.Len()
+    pad := indent(depth)
+    _tname = full
+    _tdepth = depth
+    _tskipped = false
+    _tskip_reason = ""
+    _tthrown = 0
+    println pad + "=== RUN   " + full
+    io.Flush()
+    try:
+        fn()
+    catch e:
+        FailErr(e)
+    end
+    run_cleanups(cleanups_at, temps_at)
+    failed := _tfail > fail_at
+    if failed:
+        println pad + "--- FAIL: " + full
+    else _tskipped:
+        println pad + "--- SKIP: " + full + " (" + _tskip_reason + ")"
+    else:
+        println pad + "--- PASS: " + full
+    end
+    io.Flush()
+    _tname = parent
+    _tdepth = depth - 1
+    _tskipped = parent_skipped
+    _tskip_reason = parent_reason
+    _tthrown = parent_thrown
+    ret not failed
+end
+
 @en "Reset"
 @fa "بازنشانی"
 pub func Reset():
@@ -634,7 +939,7 @@ pub func Selected(name: str): bool:
     if str.Len(_tfilter) == 0:
         ret true
     end
-    mut f := _tfilter
+    mut f := filter_part(0)
     at_start := str.StartsWith(f, "^")
     if at_start:
         f = f.Substr(1, str.Len(f) - 1)
@@ -658,8 +963,10 @@ end
 pub func SuiteStart(file: str):
     _tfile = file
     _tcount = 0
+    _tskips = 0
     _tbad = 0
     _tafter = os.Env("SALAM_TEST_AFTER")
+    _tsuite = conv.ParseIntOr(os.Env("SALAM_TEST_T0"), 0)
     prior := os.Env("SALAM_TEST_PRIOR")
     if str.Len(prior) > 0:
         parts := str.Split(prior, " ")
@@ -690,25 +997,43 @@ pub func Begin(name: str, line: int):
         println "=== RUN   " + name
     end
     io.Flush()
+    _tstart = time.MonoNanos()
 end
 
 @en "End"
 @fa "اتمام آزمون"
 pub func End():
+    run_cleanups(0, 0)
+    ns := time.MonoNanos() - _tstart
     _tcount++
     failed := _tfail > _tfail_at
+    skipped := _tskipped and not failed
     if failed:
         _tbad++
+    end
+    if skipped:
+        _tskips++
     end
     if _tformat == 1:
         if failed:
             println "##teamcity[testFailed name='" + tc_escape(_tname) + "' message='" +
                 tc_escape(_tlast) + "']"
+        else skipped:
+            println "##teamcity[testIgnored name='" + tc_escape(_tname) + "' message='" +
+                tc_escape(_tskip_reason) + "']"
         end
-        println "##teamcity[testFinished name='" + tc_escape(_tname) + "']"
+        if _tsuite > 0:
+            println "##teamcity[testFinished name='" + tc_escape(_tname) + "' duration='" +
+                conv.FormatInt(ns / 1000000) + "']"
+        else:
+            println "##teamcity[testFinished name='" + tc_escape(_tname) + "']"
+        end
+    else skipped:
+        why := str.Len(_tskip_reason) > 0 ? " (" + _tskip_reason + ")" : ""
+        println "--- SKIP: " + _tname + why
     else:
         verdict := failed ? "--- FAIL: " : "--- PASS: "
-        println verdict + _tname
+        println verdict + _tname + (_tsuite > 0 ? " (" + dur_text(ns) + ")" : "")
     end
     _tname = ""
 end
@@ -719,14 +1044,17 @@ pub func Finish():
     if _tformat == 1:
         println "##teamcity[testSuiteFinished name='" + tc_escape(_tfile) + "']"
     else:
+        total := _tsuite > 0 ? " (" + dur_text((time.NowMicros() - _tsuite) * 1000) + ")" : ""
         if _tbad > 0:
             println "FAIL " + _tfile + ": " + conv.FormatInt(
                 _tbad as i64
             ) + " of " + conv.FormatInt(
                 _tcount as i64
-            ) + " tests failed"
+            ) + " tests failed" + total
         else:
-            println "ok   " + _tfile + ": " + conv.FormatInt(_tcount as i64) + " tests passed"
+            skips := _tskips > 0 ? ", " + conv.FormatInt(_tskips as i64) + " skipped" : ""
+            passed := conv.FormatInt((_tcount - _tskips) as i64)
+            println "ok   " + _tfile + ": " + passed + " tests passed" + skips + total
         end
     end
     if _tbad > 0:
@@ -745,6 +1073,9 @@ end
 @en "BenchMore"
 @fa "محک ادامه دارد"
 pub func BenchMore(): bool:
+    if bench_tick():
+        ret false
+    end
     if _bi < _bn:
         _bi++
         ret true

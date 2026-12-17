@@ -1,0 +1,1260 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package layout
+
+import str
+import os
+import io
+
+include pth "../sal_path.salam"
+include co "../sal_core.salam"
+include lg "../logger.salam"
+include i18 "../i18n.salam"
+include src "../source.salam"
+include lp "../langpack.salam"
+include at "../ast.salam"
+include cc "../condcomp.salam"
+include lx "../lexer/lexer.salam"
+
+struct LoClDecl:
+    pub name: str = ""
+    pub kind: int = 0
+    pub base: str = ""
+    pub params: str = ""
+    pub lines: Vector<str> = Vector {}
+    pub used: bool = false
+end
+
+struct LoClField:
+    pub name: str = ""
+    pub ty: str = ""
+    pub key: str = ""
+    pub has_default: bool = false
+    pub skip: bool = false
+end
+
+struct LoClGen:
+    pub fa: bool = false
+    pub camel: bool = false
+    pub envelope: bool = false
+    pub decls: Vector<LoClDecl> = Vector {}
+    pub fnames: Vector<str> = Vector {}
+    pub zeros: Vector<int> = Vector {}
+    pub need_value: bool = false
+    pub need_path: bool = false
+    pub need_query: bool = false
+    pub need_body: bool = false
+    pub need_rpc: bool = false
+    pub need_decode: bool = false
+    pub need_encoding: bool = false
+end
+
+func lo_cl_indent(line: str): int:
+    mut n := 0
+    until n < line.Len() and (byte_at(line, n) == 32 or byte_at(line, n) == 9):
+        n++
+    end
+    ret n
+end
+
+func lo_cl_is_end(t: str): bool:
+    ret str.Equals(t, "end") or str.Equals(t, "پایان")
+end
+
+func lo_cl_strip_pub(t: str): str:
+    if str.StartsWith(t, "pub "):
+        ret str.Trim(str.Substr(t, 4, t.Len() - 4))
+    end
+    if str.StartsWith(t, "همگانی "):
+        n := str.Len("همگانی ")
+        ret str.Trim(str.Substr(t, n, t.Len() - n))
+    end
+    ret t
+end
+
+func lo_cl_after(t: str, word: str): str:
+    if str.StartsWith(t, word + " "):
+        n := word.Len() + 1
+        ret str.Trim(str.Substr(t, n, t.Len() - n))
+    end
+    ret ""
+end
+
+func lo_cl_cut(t: str, stops: str): int:
+    repeat t.Len() in i:
+        c := byte_at(t, i)
+        repeat stops.Len() in j:
+            if c == byte_at(stops, j):
+                ret i
+            end
+        end
+    end
+    ret t.Len()
+end
+
+func lo_cl_header(line: str, kind &: int, name &: str, base &: str, params &: str): bool:
+    if line.Len() == 0 or lo_cl_indent(line) > 0:
+        ret false
+    end
+    t := lo_cl_strip_pub(str.Trim(line))
+    mut rest := lo_cl_after(t, "struct")
+    if rest.Len() == 0:
+        rest = lo_cl_after(t, "ساختار")
+    end
+    if rest.Len() > 0:
+        kind = 1
+        cut := lo_cl_cut(rest, ":<")
+        name = str.Trim(str.Substr(rest, 0, cut))
+        if cut < rest.Len() and byte_at(rest, cut) == 60:
+            close := str.IndexOf(rest, ">")
+            if close > cut:
+                params = str.Substr(rest, cut + 1, close - cut - 1)
+            end
+        end
+        ret name.Len() > 0
+    end
+    rest = lo_cl_after(t, "enum")
+    if rest.Len() == 0:
+        rest = lo_cl_after(t, "جداشمار")
+    end
+    if rest.Len() > 0:
+        kind = 4
+        name = str.Trim(str.Substr(rest, 0, lo_cl_cut(rest, ":")))
+        ret name.Len() > 0
+    end
+    rest = lo_cl_after(t, "type")
+    if rest.Len() == 0:
+        rest = lo_cl_after(t, "گونه")
+    end
+    if rest.Len() == 0:
+        ret false
+    end
+    cut := lo_cl_cut(rest, ":=")
+    if cut >= rest.Len():
+        ret false
+    end
+    name = str.Trim(str.Substr(rest, 0, cut))
+    kind = byte_at(rest, cut) == 61 ? 2 : 3
+    base = str.Trim(str.Substr(rest, cut + 1, rest.Len() - cut - 1))
+    ret name.Len() > 0 and base.Len() > 0
+end
+
+func lo_cl_scan_file(g &: LoClGen, text: str):
+    lines := str.Split(text, "\n")
+    mut i := 0
+    until i < lines.Len():
+        line := str.TrimRight(lines.Get(i))
+        mut kind := 0
+        mut name := ""
+        mut base := ""
+        mut params := ""
+        if not lo_cl_header(line, kind, name, base, params):
+            i++
+            continue
+        end
+        mut d := LoClDecl { name = name, kind = kind, base = base, params = params }
+        mut first := i
+        until first > 0 and str.StartsWith(str.Trim(lines.Get(first - 1)), "@") and lo_cl_indent(lines.Get(first - 1)) == 0:
+            first--
+        end
+        repeat i - first in k:
+            d.lines.Push(str.TrimRight(lines.Get(first + k)))
+        end
+        d.lines.Push(line)
+        t := str.Trim(line)
+        one := str.EndsWith(t, " end") or str.EndsWith(t, " پایان")
+        mut j := i + 1
+        mut block := not one and str.EndsWith(t, ":")
+        if not one and not block:
+            mut k2 := j
+            until k2 < lines.Len() and str.Trim(lines.Get(k2)).Len() == 0:
+                k2++
+            end
+            block = k2 < lines.Len() and lo_cl_indent(lines.Get(k2)) > 0
+        end
+        if block:
+            until j < lines.Len():
+                l2 := str.TrimRight(lines.Get(j))
+                if str.Trim(l2).Len() > 0:
+                    d.lines.Push(l2)
+                end
+                j++
+                if lo_cl_indent(l2) == 0 and lo_cl_is_end(str.Trim(l2)):
+                    break
+                end
+            end
+        end
+        if kind == 3 and str.EndsWith(d.base, ":"):
+            d.base = str.Trim(str.Substr(d.base, 0, d.base.Len() - 1))
+        end
+        g.decls.Push(d)
+        i = j
+    end
+end
+
+func lo_cl_find(g &: LoClGen, name: str): int:
+    repeat g.decls.Len() in i:
+        if lp.IdentEqual(g.decls.Get(i).name, name):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func lo_cl_ident_byte(c: int): bool:
+    ret c == 95 or c >= 128 or (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+end
+
+func lo_cl_mentions(text: str, name: str): bool:
+    mut from := 0
+    until from < text.Len():
+        at_i := str.IndexFrom(text, name, from)
+        if at_i < 0:
+            ret false
+        end
+        e := at_i + name.Len()
+        before := at_i == 0 or (not lo_cl_ident_byte(byte_at(text, at_i - 1)) and byte_at(text, at_i - 1) != 46)
+        after := e >= text.Len() or not lo_cl_ident_byte(byte_at(text, e))
+        if before and after:
+            ret true
+        end
+        from = at_i + 1
+    end
+    ret false
+end
+
+func lo_cl_use(g &: LoClGen, text: str):
+    mut grew := true
+    repeat g.decls.Len() in i:
+        if lo_cl_mentions(text, g.decls.Get(i).name):
+            mut d := g.decls.Get(i)
+            d.used = true
+            g.decls.Set(i, d)
+        end
+    end
+    until grew:
+        grew = false
+        repeat g.decls.Len() in i2:
+            d2 := g.decls.Get(i2)
+            if not d2.used:
+                continue
+            end
+            body := str.Join(d2.lines, "\n") + "\n" + d2.base
+            repeat g.decls.Len() in k:
+                if not g.decls.Get(k).used and k != i2 and lo_cl_mentions(body, g.decls.Get(k).name):
+                    mut dk := g.decls.Get(k)
+                    dk.used = true
+                    g.decls.Set(k, dk)
+                    grew = true
+                end
+            end
+        end
+    end
+end
+
+func lo_cl_is_func_line(t: str): bool:
+    each w in ["func ", "pub func ", "static ", "pub static ", "inline ", "pub inline ", "noinline ", "pub noinline ",
+        "mut func ", "pub mut ", "pure ", "pub pure ", "تابع ", "همگانی تابع ", "ایستا ", "همگانی ایستا ", "درخط ",
+        "همگانی درخط ", "ناپایا تابع ", "همگانی ناپایا ", "ناب ", "همگانی ناب "]:
+        if str.StartsWith(t, w):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_cl_embed_of(t: str): str:
+    s := lo_cl_strip_pub(t)
+    mut rest := lo_cl_after(s, "use")
+    if rest.Len() == 0:
+        rest = lo_cl_after(s, "شامل")
+    end
+    ret rest
+end
+
+func lo_cl_is_paging(name: str): bool:
+    ret str.Equals(name, "api.Paging") or str.Equals(name, "رابط‌برنامه.برگه‌بندی") or
+        str.Equals(name, "رابط‌برنامه.برگه بندی")
+end
+
+func lo_cl_word_at(text: str, at_i: int, n: int): bool:
+    before := at_i == 0 or not lo_cl_ident_byte(byte_at(text, at_i - 1))
+    after := at_i + n >= text.Len() or not lo_cl_ident_byte(byte_at(text, at_i + n))
+    ret before and after
+end
+
+func lo_cl_respell_one(text: str, spaced: str, name: str): str:
+    mut out := ""
+    mut from := 0
+    until from < text.Len():
+        at_i := str.IndexFrom(text, spaced, from)
+        if at_i < 0:
+            break
+        end
+        out += str.Substr(text, from, at_i - from)
+        out += lo_cl_word_at(text, at_i, spaced.Len()) ? name : spaced
+        from = at_i + spaced.Len()
+    end
+    ret out + str.Substr(text, from, text.Len() - from)
+end
+
+func lo_cl_respell(g &: LoClGen, ty: str): str:
+    mut out := str.Replace(ty, "رابط برنامه.", "رابط‌برنامه.")
+    mut done := Vector {} as Vector<bool>
+    repeat g.decls.Len() in i:
+        done.Push(not str.Contains(g.decls.Get(i).name, "‌"))
+    end
+    until true:
+        mut best := -1
+        repeat g.decls.Len() in j:
+            if not done.Get(j) and (best < 0 or g.decls.Get(j).name.Len() > g.decls.Get(best).name.Len()):
+                best = j
+            end
+        end
+        if best < 0:
+            break
+        end
+        done.Set(best, true)
+        name := g.decls.Get(best).name
+        out = lo_cl_respell_one(out, str.Replace(name, "‌", " "), name)
+    end
+    done.Free()
+    ret out
+end
+
+func lo_cl_fix_types(line: str): str:
+    mut out := str.Replace(line, "api.Page<", "Page<")
+    out = str.Replace(out, "رابط‌برنامه.برگه<", "برگه<")
+    ret out
+end
+
+func lo_cl_field_lines(g &: LoClGen, idx: int, depth: int, out &: Vector<str>):
+    d := g.decls.Get(idx)
+    mut skip_to := -1
+    repeat d.lines.Len() in i:
+        line := d.lines.Get(i)
+        ind := lo_cl_indent(line)
+        t := str.Trim(line)
+        if i == 0 or ind == 0:
+            continue
+        end
+        if skip_to >= 0:
+            if ind == skip_to and lo_cl_is_end(t):
+                skip_to = -1
+            end
+            continue
+        end
+        if lo_cl_is_func_line(t):
+            if not lo_cl_is_end(t) and not str.EndsWith(t, " end") and not str.EndsWith(t, " پایان"):
+                skip_to = ind
+            end
+            continue
+        end
+        emb := lo_cl_embed_of(t)
+        if emb.Len() > 0:
+            if lo_cl_is_paging(emb):
+                each pl in lo_cl_rt_paging(g.fa):
+                    out.Push(pl)
+                end
+            else depth < 8 and lo_cl_find(g, emb) >= 0:
+                lo_cl_field_lines(g, lo_cl_find(g, emb), depth + 1, out)
+            end
+            continue
+        end
+        out.Push("    " + lo_cl_fix_types(t))
+    end
+end
+
+func lo_cl_camel(s: str): str:
+    mut out := ""
+    mut up := false
+    repeat s.Len() in i:
+        c := byte_at(s, i)
+        if c == 95 and i > 0:
+            up = true
+        else up and c >= 97 and c <= 122:
+            out += str.Upper(str.Substr(s, i, 1))
+            up = false
+        else:
+            out += str.Substr(s, i, 1)
+            up = false
+        end
+    end
+    ret out
+end
+
+func lo_cl_unquote(s: str): str:
+    t := str.Trim(s)
+    if t.Len() >= 2 and byte_at(t, 0) == 34:
+        e := str.IndexFrom(t, "\"", 1)
+        if e > 0:
+            ret str.Substr(t, 1, e - 1)
+        end
+    end
+    ret ""
+end
+
+func lo_cl_parse_field(line: str, attrs: Vector<str>, camel: bool): LoClField:
+    t := lo_cl_strip_pub(str.Trim(line))
+    colon := str.IndexOf(t, ":")
+    mut f := LoClField {}
+    if colon <= 0:
+        f.skip = true
+        ret f
+    end
+    f.name = str.Trim(str.Substr(t, 0, colon))
+    rest := str.Substr(t, colon + 1, t.Len() - colon - 1)
+    eqp := str.IndexOf(rest, " = ")
+    f.has_default = eqp >= 0
+    f.ty = str.Trim(eqp >= 0 ? str.Substr(rest, 0, eqp) : rest)
+    f.key = api_fa_name(f.name)
+    each a in attrs:
+        if str.StartsWith(a, "@json ") or str.StartsWith(a, "@جیسون "):
+            sp := str.IndexOf(a, " ")
+            vals := str.Substr(a, sp + 1, a.Len() - sp - 1)
+            v := lo_cl_unquote(vals)
+            if str.Equals(v, "-"):
+                f.skip = true
+            else v.Len() > 0:
+                f.key = v
+            end
+            if str.Contains(vals, "\"optional\"") or str.Contains(vals, "\"omitempty\""):
+                f.has_default = true
+            end
+        end
+    end
+    if str.EndsWith(f.ty, "?"):
+        f.has_default = true
+    end
+    if camel:
+        f.key = lo_cl_camel(f.key)
+    end
+    ret f
+end
+
+func lo_cl_fields(g &: LoClGen, idx: int): Vector<LoClField>:
+    mut out := Vector {} as Vector<LoClField>
+    mut lines := Vector {} as Vector<str>
+    defer lines.Free()
+    lo_cl_field_lines(g, idx, 0, lines)
+    mut attrs := Vector {} as Vector<str>
+    defer attrs.Free()
+    each line in lines:
+        t := str.Trim(line)
+        if str.StartsWith(t, "@"):
+            attrs.Push(t)
+            continue
+        end
+        if lo_cl_is_field(t):
+            out.Push(lo_cl_parse_field(t, attrs, g.camel))
+        end
+        attrs.Clear()
+    end
+    ret out
+end
+
+func lo_cl_is_field(t: str): bool:
+    s := lo_cl_strip_pub(t)
+    colon := str.IndexOf(s, ":")
+    if colon <= 0 or str.StartsWith(s, "rule ") or str.StartsWith(s, "قاعده ") or str.StartsWith(s, "const ") or
+        str.StartsWith(s, "پایا "):
+        ret false
+    end
+    ret not str.Contains(str.Substr(s, 0, colon), "(")
+end
+
+func lo_cl_struct_text(g &: LoClGen, idx: int): str:
+    d := g.decls.Get(idx)
+    mut out := ""
+    mut k := 0
+    until k < d.lines.Len() and lo_cl_indent(d.lines.Get(k)) == 0 and str.StartsWith(str.Trim(d.lines.Get(k)), "@"):
+        out += d.lines.Get(k) + "\n"
+        k++
+    end
+    out += lo_cl_fix_types(d.lines.Get(k)) + "\n"
+    mut body := Vector {} as Vector<str>
+    defer body.Free()
+    lo_cl_field_lines(g, idx, 0, body)
+    mut has_attr := false
+    each line in body:
+        t := str.Trim(line)
+        if str.StartsWith(t, "@json ") or str.StartsWith(t, "@جیسون "):
+            has_attr = true
+        else not str.StartsWith(t, "@"):
+            if g.camel and not has_attr and lo_cl_is_field(t):
+                empty := Vector {} as Vector<str>
+                f := lo_cl_parse_field(t, empty, false)
+                ck := lo_cl_camel(f.key)
+                if not str.Equals(ck, f.key):
+                    out += (g.fa ? "    @جیسون " : "    @json ") + api_q(ck) + "\n"
+                end
+            end
+            has_attr = false
+        end
+        out += line + "\n"
+    end
+    out += (g.fa ? "پایان" : "end") + "\n\n"
+    ret out
+end
+
+func lo_cl_decls_text(g &: LoClGen): str:
+    mut out := ""
+    repeat g.decls.Len() in i:
+        d := g.decls.Get(i)
+        if not d.used:
+            continue
+        end
+        if d.kind == 1:
+            out += lo_cl_struct_text(g, i)
+        else d.kind == 3:
+            each line in d.lines:
+                if lo_cl_indent(line) == 0 and str.StartsWith(str.Trim(line), "@"):
+                    out += line + "\n"
+                end
+            end
+            base := str.Trim(str.TrimSuffix(str.TrimSuffix(str.Trim(d.base), " end"), " پایان"))
+            out += (g.fa ? "همگانی گونه " : "pub type ") + d.name + ": " + lo_cl_fix_types(base) + (g.fa ? " پایان\n\n" : " end\n\n")
+        else:
+            each line in d.lines:
+                out += lo_cl_fix_types(line) + "\n"
+            end
+            out += "\n"
+        end
+    end
+    ret out
+end
+
+func lo_cl_en_scalar(t: str): str:
+    ret api_en_type(t)
+end
+
+func lo_cl_zero(g &: LoClGen, ty: str, depth: int): str:
+    t := str.Trim(ty)
+    if str.EndsWith(t, "?"):
+        ret g.fa ? "پوچ" : "null"
+    end
+    e := lo_cl_en_scalar(t)
+    if str.Equals(e, "str"):
+        ret "\"\""
+    end
+    if str.Equals(e, "bool"):
+        ret g.fa ? "نادرست" : "false"
+    end
+    if str.Equals(e, "f64") or str.Equals(e, "f32") or str.Equals(e, "float"):
+        ret "0.0"
+    end
+    if api_scalar(e):
+        ret "0"
+    end
+    h := lo_cl_en_scalar(api_head(t))
+    cast := g.fa ? " برگردان " : " as "
+    if str.Equals(h, "Vector") or str.Equals(h, "HashMap") or str.Equals(h, "Page") or str.Equals(h, "برگه"):
+        ret api_head(t) + " {}" + cast + t
+    end
+    idx := lo_cl_find(g, t)
+    if idx < 0 or depth > 8:
+        ret t + " {}"
+    end
+    d := g.decls.Get(idx)
+    if d.kind == 2:
+        ret lo_cl_zero(g, d.base, depth + 1)
+    end
+    if d.kind == 3:
+        if not lo_cl_has_int(g.zeros, idx):
+            g.zeros.Push(idx)
+        end
+        ret "_z" + str.FromInt(idx as i64) + "()" + cast + t
+    end
+    if d.kind == 4:
+        ret t + "." + lo_cl_first_member(d)
+    end
+    fields := lo_cl_fields(g, idx)
+    mut parts := ""
+    each f in fields:
+        if f.skip or f.has_default:
+            continue
+        end
+        parts += (parts.Len() > 0 ? (g.fa ? "، " : ", ") : "") + f.name + " = " + lo_cl_zero(g, f.ty, depth + 1)
+    end
+    ret parts.Len() > 0 ? t + " { " + parts + " }" : t + " {}"
+end
+
+func lo_cl_has_int(v: Vector<int>, x: int): bool:
+    each y in v:
+        if y == x:
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_cl_joined(d: LoClDecl): str:
+    mut sb := str.NewBuilder()
+    repeat d.lines.Len() in i:
+        line := d.lines.Get(i)
+        if lo_cl_indent(line) == 0 and str.StartsWith(str.Trim(line), "@"):
+            continue
+        end
+        str.BufAppend(sb, " ")
+        str.BufAppend(sb, str.Trim(line))
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func lo_cl_first_member(d: LoClDecl): str:
+    text := lo_cl_joined(d)
+    colon := str.IndexOf(text, ":")
+    mut rest := colon >= 0 ? str.Substr(text, colon + 1, text.Len() - colon - 1) : text
+    rest = str.Trim(rest)
+    mut cut := 0
+    until cut < rest.Len() and byte_at(rest, cut) != 44 and byte_at(rest, cut) != 40 and byte_at(rest, cut) != 61 and
+        not str.StartsWith(str.Substr(rest, cut, rest.Len() - cut), "،"):
+        cut++
+    end
+    mut name := str.Trim(str.Substr(rest, 0, cut))
+    if str.EndsWith(name, " end"):
+        name = str.Trim(str.Substr(name, 0, name.Len() - 4))
+    end
+    ret name
+end
+
+func lo_cl_words(text: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    mut cur := ""
+    repeat text.Len() in i:
+        c := byte_at(text, i)
+        if c == 45 or c == 95 or c == 46 or c == 32:
+            if cur.Len() > 0:
+                out.Push(cur)
+            end
+            cur = ""
+        else:
+            cur += str.Substr(text, i, 1)
+        end
+    end
+    if cur.Len() > 0:
+        out.Push(cur)
+    end
+    ret out
+end
+
+func lo_cl_pascal(w: str): str:
+    if w.Len() == 0:
+        ret w
+    end
+    c := byte_at(w, 0)
+    if c >= 97 and c <= 122:
+        ret str.Upper(str.Substr(w, 0, 1)) + str.Substr(w, 1, w.Len() - 1)
+    end
+    ret w
+end
+
+func lo_cl_verb(method: str, fa: bool): str:
+    if fa:
+        if str.Equals(method, "GET"):
+            ret "دریافت"
+        else str.Equals(method, "POST"):
+            ret "ارسال"
+        else str.Equals(method, "PUT"):
+            ret "قراردادن"
+        else str.Equals(method, "PATCH"):
+            ret "وصله"
+        end
+        ret "حذف"
+    end
+    ret str.Substr(method, 0, 1) + str.Lower(str.Substr(method, 1, method.Len() - 1))
+end
+
+func lo_cl_route_name(c: LoApiCall, fa: bool): str:
+    mut words := Vector {} as Vector<str>
+    defer words.Free()
+    words.Push(lo_cl_verb(c.method, fa))
+    mut any := false
+    each seg in str.Split(c.path, "/"):
+        if seg.Len() == 0:
+            continue
+        end
+        any = true
+        if str.StartsWith(seg, ":") or str.StartsWith(seg, "*"):
+            mut nm := str.Substr(seg, 1, seg.Len() - 1)
+            if str.EndsWith(nm, "?"):
+                nm = str.Substr(nm, 0, nm.Len() - 1)
+            end
+            words.Push(fa ? "با" : "By")
+            each w in lo_cl_words(nm):
+                words.Push(fa ? w : lo_cl_pascal(w))
+            end
+        else:
+            each w2 in lo_cl_words(seg):
+                words.Push(fa ? w2 : lo_cl_pascal(w2))
+            end
+        end
+    end
+    if not any:
+        words.Push(fa ? "نمایه" : "Index")
+    end
+    ret str.Join(words, fa ? " " : "")
+end
+
+func lo_cl_rpc_names(c: LoApiCall, svc &: str, method &: str):
+    dot := str.IndexOf(c.shown, ".")
+    svc = dot > 0 ? str.Substr(c.shown, 0, dot) : c.shown
+    suffix := lo_hp_suffix(c.file)
+    method = str.EndsWith(c.fn, suffix) ? str.Substr(c.fn, 0, c.fn.Len() - suffix.Len()) : c.fn
+end
+
+func lo_cl_taken(g &: LoClGen, name: str): bool:
+    each n in g.fnames:
+        if lp.IdentEqual(n, name):
+            ret true
+        end
+    end
+    ret lo_cl_find(g, name) >= 0
+end
+
+func lo_cl_rt_names(g &: LoClGen):
+    if g.fa:
+        each n in ["اتصال", "تنظیم زبان", "تنظیم سرصفحه", "تنظیم توکن", "وضعیت خطا", "مشکل خطا", "برگه", "مشکل", "مشکل‌فیلد"]:
+            g.fnames.Push(n)
+        end
+    else:
+        each n2 in ["Connect", "SetLang", "SetHeader", "SetToken", "StatusOf", "ProblemOf", "Page", "Problem", "FieldProblem"]:
+            g.fnames.Push(n2)
+        end
+    end
+end
+
+func lo_cl_call_names(p &: LoApiProj, g &: LoClGen): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    repeat p.calls.Len() in i:
+        c := p.calls.Get(i)
+        if str.Equals(c.method, "rpc"):
+            out.Push("")
+            continue
+        end
+        mut nm := lo_cl_route_name(c, g.fa)
+        if lo_cl_taken(g, nm):
+            nm += g.fa ? " " + str.FromInt((i + 1) as i64) : str.FromInt((i + 1) as i64)
+        end
+        g.fnames.Push(nm)
+        out.Push(nm)
+    end
+    repeat p.calls.Len() in i2:
+        c2 := p.calls.Get(i2)
+        if not str.Equals(c2.method, "rpc"):
+            continue
+        end
+        mut svc := ""
+        mut m := ""
+        lo_cl_rpc_names(c2, svc, m)
+        mut clash := lo_cl_taken(g, m)
+        repeat p.calls.Len() in k:
+            ck := p.calls.Get(k)
+            if k != i2 and str.Equals(ck.method, "rpc"):
+                mut s2 := ""
+                mut m2 := ""
+                lo_cl_rpc_names(ck, s2, m2)
+                if lp.IdentEqual(m2, m):
+                    clash = true
+                end
+            end
+        end
+        mut nm2 := clash ? (g.fa ? svc + " " + m : svc + lo_cl_pascal(m)) : m
+        if lo_cl_taken(g, nm2):
+            nm2 += g.fa ? " " + str.FromInt((i2 + 1) as i64) : str.FromInt((i2 + 1) as i64)
+        end
+        g.fnames.Push(nm2)
+        out.Set(i2, nm2)
+    end
+    ret out
+end
+
+func lo_cl_form(form: str, camel: bool): str:
+    if not camel:
+        ret form
+    end
+    mut parts := Vector {} as Vector<str>
+    defer parts.Free()
+    each seg in str.Split(form, "/"):
+        if str.StartsWith(seg, ":") or str.StartsWith(seg, "*"):
+            parts.Push(str.Substr(seg, 0, 1) + lo_cl_camel(str.Substr(seg, 1, seg.Len() - 1)))
+        else:
+            parts.Push(seg)
+        end
+    end
+    ret str.Join(parts, "/")
+end
+
+func lo_cl_call_keys(g &: LoClGen, c &: LoApiCall):
+    if not g.camel:
+        ret
+    end
+    repeat c.segs.Len() in i:
+        c.segs.Set(i, lo_cl_camel(c.segs.Get(i)))
+    end
+    repeat c.forms.Len() in k:
+        c.forms.Set(k, lo_cl_form(c.forms.Get(k), true))
+    end
+end
+
+func lo_cl_salam_call(g &: LoClGen, c: LoApiCall, name: str): str:
+    fa := g.fa
+    arg := fa ? "داده‌ها" : "args"
+    in_ty := lo_cl_fix_types(c.input)
+    out_ty := lo_cl_fix_types(c.output)
+    mut text := (fa ? "همگانی تابع " : "pub func ") + name + "("
+    if in_ty.Len() > 0:
+        text += arg + ": " + in_ty
+    end
+    text += ")"
+    if c.has_result:
+        text += ": " + out_ty
+    end
+    text += fa ? " پرتاب خطا:\n" : " throw:\n"
+    marshal := fa ? "جیسون.سریال سازی(" : "json.Marshal("
+    js := fa ? "جس" : "js"
+    sep := fa ? "، " : ", "
+    mut call := ""
+    if str.Equals(c.method, "rpc"):
+        g.need_rpc = true
+        params := in_ty.Len() > 0 ? marshal + arg + ")" : "\"{}\""
+        call = (fa ? "_آر پی سی(" : "_rpc(") + api_q(c.shown) + sep + params + ")"
+    else:
+        has_body := str.Equals(c.method, "POST") or str.Equals(c.method, "PUT") or str.Equals(c.method, "PATCH")
+        mut skip := ","
+        each s in c.segs:
+            skip += s + ","
+        end
+        needs_js := in_ty.Len() > 0 and (c.segs.Len() > 0 or not has_body)
+        if needs_js:
+            text += "    " + js + " := " + marshal + arg + ")\n"
+        end
+        mut url := ""
+        if c.segs.Len() > 0:
+            g.need_path = true
+            g.need_value = true
+            g.need_encoding = true
+            url = (fa ? "_مسیر(" : "_path(") + js + sep + api_q(str.Join(c.forms, "\n")) + ")"
+        else:
+            url = api_q(c.forms.Len() > 0 ? c.forms.Get(0) : "/")
+        end
+        mut body := "\"\""
+        if in_ty.Len() > 0 and has_body:
+            if c.segs.Len() > 0:
+                g.need_body = true
+                body = (fa ? "_بدنه(" : "_body(") + js + sep + api_q(skip) + ")"
+            else:
+                body = marshal + arg + ")"
+            end
+        else in_ty.Len() > 0:
+            g.need_query = true
+            g.need_value = true
+            g.need_encoding = true
+            url += " + " + (fa ? "_پرسش(" : "_query(") + js + sep + api_q(skip) + ")"
+        end
+        call = (fa ? "_تماس(" : "_call(") + api_q(c.method) + sep + url + sep + body + ")"
+    end
+    if c.has_result:
+        g.need_decode = true
+        if fa:
+            text += "    متن := تلاش " + call + "\n"
+            text += "    ناپایا خروجی := " + lo_cl_zero(g, out_ty, 0) + "\n"
+            text += "    تلاش _خواندن(متن، خروجی)\n    برگشت خروجی\nپایان\n\n"
+        else:
+            text += "    text := try " + call + "\n"
+            text += "    mut out := " + lo_cl_zero(g, out_ty, 0) + "\n"
+            text += "    try _decode(text, out)\n    ret out\nend\n\n"
+        end
+    else:
+        if fa:
+            text += "    پاسخ := تلاش " + call + "\n    حافظه.آزادسازی(پاسخ برگردان تهی*)\nپایان\n\n"
+        else:
+            text += "    gone := try " + call + "\n    mem.Free(gone as void*)\nend\n\n"
+        end
+    end
+    ret text
+end
+
+func lo_cl_pkg_name(title: str): str:
+    mut out := ""
+    repeat title.Len() in i:
+        c := byte_at(title, i)
+        out += lo_cl_ident_byte(c) ? str.Substr(title, i, 1) : "_"
+    end
+    if out.Len() == 0 or (byte_at(out, 0) >= 48 and byte_at(out, 0) <= 57):
+        out = "api" + out
+    end
+    ret out
+end
+
+func lo_cl_uploads(g &: LoClGen, name: str): bool:
+    at_i := lo_cl_find(g, str.Trim(name))
+    if at_i < 0:
+        ret false
+    end
+    each line in g.decls.Get(at_i).lines:
+        if str.Contains(line, "api.Upload") or str.Contains(line, "رابط‌برنامه.بارگذاری"):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_cl_rpc_ok(p &: LoApiProj, g &: LoClGen, c: LoApiCall): bool:
+    if lo_cl_uploads(g, c.input):
+        ret false
+    end
+    ret not str.Equals(c.method, "rpc") or (p.rpc_jsonrpc and p.schema.Len() > 0)
+end
+
+func lo_cl_salam(p &: LoApiProj, g &: LoClGen, pkg: str): str:
+    names := lo_cl_call_names(p, g)
+    mut calls := ""
+    repeat p.calls.Len() in i:
+        c := p.calls.Get(i)
+        if lo_cl_rpc_ok(p, g, c):
+            mut cc2 := c
+            cc2.segs = c.segs.Copy()
+            cc2.forms = c.forms.Copy()
+            lo_cl_call_keys(g, cc2)
+            calls += lo_cl_salam_call(g, cc2, names.Get(i))
+        end
+    end
+    fa := g.fa
+    mut text := fa ? "// زبان: فارسی\n" : ""
+    text += (fa ? "بسته " : "package ") + pkg + "\n\n"
+    if fa:
+        text += "واردسازی رشته\nواردسازی حافظه\n"
+        text += g.need_encoding ? "واردسازی کدگذاری\n" : ""
+        text += "واردسازی کدگذاری.جیسون\nواردسازی شبکه.اچ تی تی پی\n\n"
+    else:
+        text += "import str\nimport mem\n"
+        text += g.need_encoding ? "import encoding\n" : ""
+        text += "import encoding.json\nimport net.http\n\n"
+    end
+    text += lo_cl_rt_globals(fa)
+    text += lo_cl_rt_types(fa)
+    text += lo_cl_decls_text(g)
+    text += lo_cl_rt_base(fa, g.envelope)
+    if g.need_rpc:
+        text += str.Replace(lo_cl_rt_rpc(fa), "__RPC__", api_q(p.rpc_path))
+    end
+    text += g.need_value ? lo_cl_rt_value(fa) : ""
+    text += g.need_path ? lo_cl_rt_path(fa) : ""
+    text += g.need_query ? lo_cl_rt_query(fa) : ""
+    text += g.need_body ? lo_cl_rt_body(fa) : ""
+    text += g.need_decode ? lo_cl_rt_decode(fa) : ""
+    mut zi := 0
+    until zi < g.zeros.Len():
+        idx := g.zeros.Get(zi)
+        d := g.decls.Get(idx)
+        z := lo_cl_zero(g, d.base, 1)
+        text += (fa ? "تابع _z" : "func _z") + str.FromInt(idx as i64) + "(): " + d.base + ":\n"
+        text += (fa ? "    برگشت " : "    ret ") + z + "\n" + (fa ? "پایان\n\n" : "end\n\n")
+        zi++
+    end
+    text += lo_cl_rt_pub(fa)
+    text += calls
+    ret str.TrimRight(text) + "\n"
+end
+
+func lo_cl_ts_ident(s: str): bool:
+    if s.Len() == 0:
+        ret false
+    end
+    repeat s.Len() in i:
+        c := byte_at(s, i)
+        ok := c == 95 or c == 36 or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (i > 0 and c >= 48 and c <= 57)
+        if not ok:
+            ret false
+        end
+    end
+    ret true
+end
+
+func lo_cl_ts_name(s: str): str:
+    ret str.Replace(str.Replace(s, " ", "_"), ".", "_")
+end
+
+func lo_cl_ts_type(g &: LoClGen, ty: str, params: str): str:
+    t := str.Trim(ty)
+    if str.EndsWith(t, "?"):
+        ret lo_cl_ts_type(g, str.Substr(t, 0, t.Len() - 1), params) + " | null"
+    end
+    e := lo_cl_en_scalar(t)
+    if str.Equals(e, "str") or str.Equals(e, "char"):
+        ret "string"
+    end
+    if str.Equals(e, "bool"):
+        ret "boolean"
+    end
+    if api_scalar(e):
+        ret "number"
+    end
+    h := lo_cl_en_scalar(api_head(t))
+    inner := api_arg(t)
+    if str.Equals(h, "Vector"):
+        it := lo_cl_ts_type(g, inner, params)
+        ret str.Contains(it, " ") ? "(" + it + ")[]" : it + "[]"
+    end
+    if str.Equals(h, "HashMap"):
+        comma := str.IndexOf(inner, ",")
+        v := comma >= 0 ? str.Substr(inner, comma + 1, inner.Len() - comma - 1) : inner
+        ret "Record<string, " + lo_cl_ts_type(g, v, params) + ">"
+    end
+    if str.Equals(h, "Page") or str.Equals(h, "برگه") or str.Equals(h, "api.Page") or str.Equals(h, "رابط‌برنامه.برگه"):
+        ret "Page<" + lo_cl_ts_type(g, inner, params) + ">"
+    end
+    each pn in str.Split(params, ","):
+        if str.Equals(str.Trim(pn), t):
+            ret t
+        end
+    end
+    idx := lo_cl_find(g, api_head(t))
+    if idx >= 0:
+        ret inner.Len() > 0 ? lo_cl_ts_name(g.decls.Get(idx).name) + "<" + lo_cl_ts_type(g, inner, params) + ">" : lo_cl_ts_name(g.decls.Get(idx).name)
+    end
+    ret "unknown"
+end
+
+func lo_cl_ts_decls(g &: LoClGen): str:
+    mut out := ""
+    repeat g.decls.Len() in i:
+        d := g.decls.Get(i)
+        if not d.used:
+            continue
+        end
+        nm := lo_cl_ts_name(d.name)
+        if d.kind == 2:
+            out += "export type " + nm + " = " + lo_cl_ts_type(g, d.base, "") + ";\n\n"
+        else d.kind == 3:
+            mut rules := ""
+            repeat d.lines.Len() - 1 in k:
+                l := str.Trim(d.lines.Get(k + 1))
+                if l.Len() > 0 and not lo_cl_is_end(l) and not str.StartsWith(l, "@"):
+                    rules += (rules.Len() > 0 ? "; " : "") + str.Replace(l, "*/", "* /")
+                end
+            end
+            if rules.Len() > 0:
+                out += "/** " + rules + " */\n"
+            end
+            out += "export type " + nm + " = " + lo_cl_ts_type(g, d.base, "") + ";\n\n"
+        else d.kind == 4:
+            out += "export type " + nm + " = " + lo_cl_ts_enum(d) + ";\n\n"
+        else:
+            out += "export interface " + nm + (d.params.Len() > 0 ? "<" + d.params + ">" : "") + " {\n"
+            each f in lo_cl_fields(g, i):
+                if f.skip:
+                    continue
+                end
+                key := lo_cl_ts_ident(f.key) ? f.key : api_q(f.key)
+                out += "  " + key + (f.has_default ? "?: " : ": ") + lo_cl_ts_type(g, f.ty, d.params) + ";\n"
+            end
+            out += "}\n\n"
+        end
+    end
+    ret out
+end
+
+func lo_cl_ts_enum(d: LoClDecl): str:
+    text := lo_cl_joined(d)
+    colon := str.IndexOf(text, ":")
+    mut rest := colon >= 0 ? str.Substr(text, colon + 1, text.Len() - colon - 1) : text
+    rest = str.Replace(str.Replace(rest, "،", ","), " end", "")
+    rest = str.Replace(rest, " پایان", "")
+    if str.Contains(rest, "("):
+        ret "unknown"
+    end
+    mut out := ""
+    each m in str.Split(rest, ","):
+        eqp := str.IndexOf(m, "=")
+        nm := str.Trim(eqp >= 0 ? str.Substr(m, 0, eqp) : m)
+        if nm.Len() > 0 and not str.StartsWith(nm, "@"):
+            out += (out.Len() > 0 ? " | " : "") + api_q(nm)
+        end
+    end
+    ret out.Len() > 0 ? out : "string"
+end
+
+func lo_cl_ts_lower(s: str): str:
+    if s.Len() == 0:
+        ret s
+    end
+    c := byte_at(s, 0)
+    if c >= 65 and c <= 90:
+        ret str.Lower(str.Substr(s, 0, 1)) + str.Substr(s, 1, s.Len() - 1)
+    end
+    ret s
+end
+
+func lo_cl_ts_list(v: Vector<str>): str:
+    mut out := "["
+    repeat v.Len() in i:
+        out += (i > 0 ? ", " : "") + api_q(v.Get(i))
+    end
+    ret out + "]"
+end
+
+func lo_cl_ts_call(g &: LoClGen, c: LoApiCall, name: str): str:
+    in_ty := c.input.Len() > 0 ? lo_cl_ts_type(g, lo_cl_fix_types(c.input), "") : ""
+    out_ty := c.has_result ? lo_cl_ts_type(g, lo_cl_fix_types(c.output), "") : "void"
+    mut text := "  async " + lo_cl_ts_name(lo_cl_ts_lower(name)) + "(" + (in_ty.Len() > 0 ? "input: " + in_ty : "")
+    text += "): Promise<" + out_ty + "> {\n"
+    mut call := ""
+    if str.Equals(c.method, "rpc"):
+        call = "this.rpc(" + api_q(c.shown) + ", " + (in_ty.Len() > 0 ? "input" : "{}") + ")"
+    else:
+        has_body := str.Equals(c.method, "POST") or str.Equals(c.method, "PUT") or str.Equals(c.method, "PATCH")
+        if in_ty.Len() > 0:
+            text += "    const i = input as unknown as Json;\n"
+        end
+        mut url := ""
+        if c.segs.Len() > 0:
+            url = "pathOf(i, " + lo_cl_ts_list(c.forms) + ")"
+        else:
+            url = api_q(c.forms.Len() > 0 ? c.forms.Get(0) : "/")
+        end
+        mut body := ""
+        if in_ty.Len() > 0 and has_body:
+            body = ", bodyOf(i, " + lo_cl_ts_list(c.segs) + ")"
+        else in_ty.Len() > 0:
+            url += " + queryOf(i, " + lo_cl_ts_list(c.segs) + ")"
+        end
+        call = "this.call(" + api_q(c.method) + ", " + url + body + ")"
+    end
+    if c.has_result:
+        text += "    return (await " + call + ") as " + out_ty + ";\n"
+    else:
+        text += "    await " + call + ";\n"
+    end
+    ret text + "  }\n\n"
+end
+
+func lo_cl_ts(p &: LoApiProj, g &: LoClGen): str:
+    names := lo_cl_call_names(p, g)
+    mut text := "// Generated by salam build --client=ts from " + p.title + ". Do not edit; build again.\n\n"
+    text += lo_cl_ts_decls(g)
+    text += lo_cl_ts_runtime(g.envelope)
+    text += lo_cl_ts_class_head(p.rpc_path, g.envelope)
+    repeat p.calls.Len() in i:
+        c := p.calls.Get(i)
+        if lo_cl_rpc_ok(p, g, c):
+            mut cc2 := c
+            cc2.segs = c.segs.Copy()
+            cc2.forms = c.forms.Copy()
+            lo_cl_call_keys(g, cc2)
+            text += lo_cl_ts_call(g, cc2, names.Get(i))
+        end
+    end
+    text = str.TrimRight(text) + "\n}\n\n"
+    text += "export function connect(base: string, options: ClientOptions = {}): Client {\n  return new Client(base, options);\n}\n"
+    ret text
+end
+
+func lo_cl_setting(p &: LoApiProj, field: str, val: str): bool:
+    each s in p.sets:
+        if str.Equals(s, "s\t" + field + "\t" + val):
+            ret true
+        end
+    end
+    ret false
+end
+
+pub func ApiClient(log: lg.Logger, dir: str, spec: str): int:
+    colon := str.IndexOf(spec, ":")
+    kind := colon > 0 ? str.Substr(spec, 0, colon) : ""
+    out_dir := colon > 0 ? str.Substr(spec, colon + 1, spec.Len() - colon - 1) : ""
+    if not (str.Equals(kind, "salam") or str.Equals(kind, "ts")) or out_dir.Len() == 0:
+        io.EPrintln(co.Format1(i18.Tr("salam: --client takes salam:DIR or ts:DIR (got '%s')"), co.ArgStr(spec)))
+        ret 2
+    end
+    d := dir.Len() == 0 ? "." : dir
+    if api_project_kind(d) == 0:
+        io.EPrintln(
+            co.Format1(
+                i18.Tr("salam: --client needs an API project, and '%s' is not one; write type = \"api\" in [project] of salam.toml"),
+                co.ArgStr(d)
+            )
+        )
+        ret 2
+    end
+    main_file := pth.PathJoin(d, "main.salam")
+    mut pack := lp.Load("en")
+    mut sf := src.New()
+    if src.Load(main_file, sf):
+        pack = lx.Detect(sf, pack)
+        src.Free(sf)
+    end
+    mut a := at.NewAst()
+    defer at.FreeAst(a)
+    root := at.NewNode(a, at.AST_PROGRAM)
+    saved_root := g_lo_root_file
+    saved_dir := g_lo_proj_dir
+    g_lo_root_file = main_file.Copy()
+    g_lo_proj_dir = d
+    lo_hp_enter(a, root)
+    ct := cc.TableBuild("", Vector {} as Vector<str>)
+    mut p := LoApiProj { log = log, pack = pack, ct = ct, dir = d, main_file = main_file.Copy() }
+    p.fa = pack == lp.LP_FA
+    p.ex = LoExpand { log = log, pack = pack, cctab = ct }
+    mprog := lo_pg_load(log, pack, ct, a, main_file)
+    if mprog != 0:
+        api_main_hooks(p, a, mprog)
+    end
+    api_collect(p, a, root)
+    g_lo_root_file = saved_root
+    g_lo_proj_dir = saved_dir
+    if p.errors > 0:
+        ret 1
+    end
+    mut g := LoClGen { fa = p.fa }
+    g.camel = lo_cl_setting(p, "output.keys", "camel")
+    g.envelope = lo_cl_setting(p, "output.envelope", "data")
+    each folder in ["types", "inputs", "outputs", "models"]:
+        mut files := Vector {} as Vector<str>
+        if api_list(p, folder, files):
+            each rel in files:
+                lo_cl_scan_file(g, io.ReadFile(pth.PathJoin(d, rel)))
+            end
+        end
+        files.Free()
+    end
+    repeat p.calls.Len() in ci:
+        mut cv := p.calls.Get(ci)
+        cv.input = lo_cl_respell(g, cv.input)
+        cv.output = lo_cl_respell(g, cv.output)
+        p.calls.Set(ci, cv)
+    end
+    mut sig := ""
+    each c in p.calls:
+        if lo_cl_rpc_ok(p, g, c):
+            sig += " " + c.input + " " + c.output
+        end
+    end
+    lo_cl_use(g, sig)
+    lo_cl_rt_names(g)
+    pkg := lo_cl_pkg_name(p.title)
+    ts := str.Equals(kind, "ts")
+    text := ts ? lo_cl_ts(p, g) : lo_cl_salam(p, g, pkg)
+    target := pth.PathJoin(out_dir, ts ? "client.ts" : pkg + ".salam")
+    _mk := os.MkdirAll(out_dir)
+    if io.WriteFile(target, text) < 0:
+        io.EPrintln(co.Format1(i18.Tr("salam: cannot write %s"), co.ArgStr(target)))
+        ret 2
+    end
+    println co.Format1(i18.Tr("wrote the client %s"), co.ArgStr(target))
+    ret 0
+end

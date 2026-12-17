@@ -156,6 +156,29 @@ $cerrs"
                 rm -rf "$jobdir"
                 return
             fi
+            if [ -f "${fabs}.use.salam" ]; then
+                usedir="$jobdir.use"
+                mkdir -p "$usedir"
+                cp "${fabs}.use.salam" "$usedir/use.salam"
+                if ! (cd "$jobdir" && "$SALAM_ABS" check . --no-color --lang="$lang" --client=salam:"$usedir/client" --client=ts:"$usedir/ts") >"$jobdir/client.log" 2>&1 ||
+                    ! (cd "$usedir" && "$SALAM_ABS" check use.salam --no-color --lang="$lang") >>"$jobdir/client.log" 2>&1 ||
+                    { command -v tsc >/dev/null 2>&1 && ! tsc --noEmit --strict --target es2022 --module esnext "$usedir/ts/client.ts" >>"$jobdir/client.log" 2>&1; }; then
+                    echo "FAIL $label (the generated client does not compile)"
+                    head -12 "$jobdir/client.log" | sed 's/^/  /'
+                    rm -rf "$jobdir" "$usedir"
+                    return
+                fi
+                bad=$( (cd "$jobdir" && "$SALAM_ABS" check . --no-color --lang="$lang" --client=bogus) 2>&1) && bad=""
+                rm -rf "$usedir"
+                case "$bad" in
+                *bogus*salam:DIR* | *salam:DIR*bogus*) ;;
+                *)
+                    echo "FAIL $label (--client=bogus is not refused with its message)"
+                    rm -rf "$jobdir"
+                    return
+                    ;;
+                esac
+            fi
             rm -rf "$jobdir"
             wk_check "$expabs" "$got"
             return

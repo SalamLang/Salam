@@ -1311,7 +1311,7 @@ languages, and tests in English and Persian.
 
 The package is `std/net/api` (`api.salam`, `state.salam`, `messages.salam`,
 `errors.salam`, `input.salam`, `output.salam`, `edge.salam`, `formats.salam`,
-`upload.salam`, `ops.salam`). What the generated code calls:
+`upload.salam`, `ops.salam`, `public.salam`). What the generated code calls:
 
 ```salam
 api.Configure(s: api.Settings)
@@ -1337,8 +1337,23 @@ api.FieldError(field: str, code: str): Error
 api.Invalid(code: str): Error
 api.With(e: Error, name: str, value: str): Error
 api.StatusOf(e: Error): int
+api.MountPublic(r &: router.Router, dir: str)
 ```
 
+- When the project has `public/`, the generated registration ends with
+  `api.MountPublic(r, "public")` instead of `router.SetFallback(r,
+  api.NotFound)`. A GET or HEAD that no route takes is answered from the
+  folder (a folder answers with its `index.html`), and anything else is
+  `api.NotFound`. Names that start with `.`, `..`, `\`, `:` and `%00` are
+  refused, and the file must stay inside the folder after links are
+  followed. `public/` is read from the working directory of the server.
+- `salam build` writes `.br` (Brotli 11), `.zst` (Zstandard 19) and `.gz`
+  copies next to each text file of `public/` (HTML, CSS, JavaScript, JSON, SVG,
+  Wasm, fonts and the like, 256 bytes or more), and only when the copy is
+  smaller. A copy newer than its file is not written again. `MountPublic`
+  sends the copy that `Accept-Encoding` prefers among the fresh copies that
+  exist, with `Content-Encoding` and `Vary: Accept-Encoding`, and the type of
+  the original file; with none it sends the file.
 - `Settings` has one field per key of `[api]`, `[api.errors]`,
   `[api.i18n]`, `[api.output]`, `[api.rate_limit]` and `[api.compression]`,
   with the same names; sizes and durations stay strings (`"1mb"`, `"30s"`).
@@ -1610,6 +1625,81 @@ api.CallRpc(method: str, params: str, lang: str): api.CallResult
   `NNN_name.down.sql` the down step. `store.Migrate()` in the starter runs
   them through `std/db/migrate`; `salam migrate up`, `down` and `status` run
   them from the command line.
+
+### Clients (as built)
+
+`salam build --client=salam:DIR` and `--client=ts:DIR` (also `salam check`,
+and the flag may be given more than once) write a client after the project
+is checked. They read the project the way `salam routes` does, so a client
+can be written without building the server.
+
+The Salam client is one file, `DIR/<package>.salam`, where `<package>` is
+`name` of `[package]`. A program includes it (`include shop
+"client/shop.salam"`); it needs only `net/http` and `encoding/json` from std.
+
+```salam
+include shop "client/shop.salam"
+
+func main:
+    shop.Connect("http://127.0.0.1:8080")
+    shop.SetLang("fa")
+    shop.SetToken(token)
+    try:
+        u := shop.PostUsers(shop.CreateUser { name = "Sara" as shop.Name, email = "sara@example.com" as shop.Email })
+        page := shop.GetUsers(shop.SearchUsers { limit = 10 })
+        found := shop.Find(shop.UserRef { id = u.id })
+        shop.DeleteUsersById(shop.UserRef { id = u.id })
+    catch e:
+        p := shop.ProblemOf(e)
+        println shop.StatusOf(e), e.code, e.message, p.fields.Len()
+    end
+end
+```
+
+- Settings are package state: `Connect(base)`, `SetLang(lang)` (sent as
+  `Accept-Language`), `SetHeader(name, value)` and `SetToken(token)`
+  (`Authorization: Bearer`). Persian: `اتصال`, `تنظیم زبان`,
+  `تنظیم سرصفحه`, `تنظیم توکن`.
+- One function per route: the method word, then the path in PascalCase,
+  with `By<Param>` for a parameter (`GET /users/:id` is `GetUsersById`,
+  `/` is `Index`). Persian uses the method word (`دریافت`, `ارسال`,
+  `قراردادن`, `وصله`, `حذف`), the path words and `با <param>`
+  (`دریافت users با id`). One function per rpc method, named as the source
+  names it (`Find`, `یافتن`); when two services share a method name, the
+  service is put in front (`UsersFind`). A name that meets a helper of the
+  client gets a number.
+- A call takes the input struct, or nothing when the route has no input,
+  and returns the output, or nothing for a call without a result. Path
+  fields go in the path (an optional segment is left out when its field is
+  empty), GET and DELETE send the rest in the query (arrays as repeated keys),
+  and POST, PUT and PATCH send it as JSON. An rpc call is a JSON-RPC 2.0
+  request to `[rpc] path`.
+- The client declares only what its calls use: the inputs, the outputs, the
+  types they mention and `Page<T>`. Embedded structs are written out flat,
+  because the server reads them flat. Validated types stay distinct types
+  with their base, without the settings: the server checks them. With
+  `output.keys = "camel"` the fields get `@json` names, and with
+  `output.envelope` the answer's `data` is unwrapped.
+- An error is a thrown `Error` with `code` and `message` from the answer, the
+  HTTP status in `column` (`StatusOf(e)`) and the whole error object as JSON
+  in `context`. `ProblemOf(e)` reads it into a `Problem` (`status`, `code`,
+  `message`, `lang`, `request_id`, `fields`). A server that cannot be reached
+  gives status 0 and code `unavailable`. The error kind follows the status:
+  0, 429 and 503 are `Unavailable`, 404 `NotFound`, 409 `AlreadyExists`, 401
+  and 403 `PermissionDenied`, 504 `Timeout`, other 5xx `Internal` and other
+  4xx `InvalidArgument`.
+- In a Persian project the client is Persian: the keywords, the std names
+  and the names of the source as they are written.
+- Upload inputs (`api.Upload`) are not supported by the client yet; such a
+  call is left out.
+
+`--client=ts:DIR` writes `DIR/client.ts`: an interface per struct, a union
+of strings per enum, a type per alias, `Page<T>`, an `ApiError` class
+(`status`, `code`, `lang`, `requestId`, `fields`, `body`, `field(name)`) and
+a `Client` class with one async method per call (the Salam name with a
+lower first letter: `getUsersById`). `connect(base, { lang, token, headers,
+fetch })` makes a client. It uses `fetch` and nothing else, and passes
+`tsc --strict`.
 
 ## 14. Tools
 

@@ -9,8 +9,8 @@ pkg.intro <<
 <p><code>Summary</code> returns the number of failures, and returning it from <code>main</code> makes the program end with a non-zero code when something failed, which is what turns a CI job red. For checks inside the program itself, conditions that must never be false in production code, use <code>Assert</code> from <a href="/std/debug/">debug</a> instead, which stops the program. To time code, see <a href="/std/debug/">debug</a> and <a href="/std/time/">time</a>.</p>
 <p>The things people get wrong:</p>
 <ul>
-<li>A failure line says what differed, not where. In a loop over cases, use <code>AssertMsg</code> and put the case name in the message (see <a href="#guide-labels">below</a>).</li>
-<li>Strings are printed without quotes, so a stray space is invisible in <code>got hello  want hello</code>. Put brackets around values in your own messages.</li>
+<li>A failure line says what differed and, under <code>salam test</code>, the file and line of the test function, but not the line of the assertion. In a loop over cases, use <code>AssertMsg</code> and put the case name in the message (see <a href="#guide-labels">below</a>).</li>
+<li>Generic assertions such as <code>AssertEq</code> build their message with string interpolation, so they do not take enums; compare those with <code>AssertTrue(a == b)</code>.</li>
 <li>An exit code only has 8 bits, so 256 failures read as exit code 0. A suite that can have that many should return <code>failures &gt; 0 ? 1 : 0</code>.</li>
 <li>The counters are plain globals with no lock: call the assertions from the main thread only.</li>
 </ul>
@@ -24,6 +24,11 @@ salam test '--run=^test_add$'   # exactly test_add (^ and $ anchor the name)
 salam test --backend=vm             # on the interpreter, no C compiler needed</code></pre>
 <p>Passing tests are quiet: a file whose tests all pass prints one line with the test count and its time, and a failing test prints its whole block: the <code>=== RUN</code> line, everything the test printed, and the verdict with its time, as in <code>--- FAIL: test_add (0.1ms)</code>. A program with its own <code>main</code> shows its output only when it fails. <code>--verbose</code> prints everything, the <code>--- PASS</code> lines included. The last line counts tests, not only files: <code>FAIL: 1 of 5 tests failed in 1 of 3 files</code>. When a test file does not compile, the compiler errors are printed once, with the test file's own name and line numbers. In the directive comments at the top of a file, the words of a multi-word Persian directive can be separated by a space, a hyphen or a zero-width non-joiner: <code>انتظار نه</code> and <code>انتظار-نه</code> are the same.</p>
 <p>Each file runs in its own process, so a crash fails that file and the others still run. The command ends with exit code 1 when any test failed, when a test file does not compile, and when <code>--run</code> matches no test at all. <code>--format=teamcity</code> prints TeamCity service messages instead of plain lines, which is what the JetBrains plugin reads to show the test tree; a file that has its own <code>main</code> and no <code>test_</code> functions is run as one test that passes when it exits with 0.</p>
+
+<h2 id="guide-inline">Tests in the same file</h2>
+<p>A one-file program can keep its tests next to its code. Write <code>test_</code> and <code>bench_</code> functions in the file that has <code>main</code>. A function with that name, no parameters and no result (<code>throw</code> is allowed) is not reported as an unused function (E066) by <code>salam build</code>, <code>salam run</code>, <code>salam check</code> or the editor, and neither are the helpers that only tests call. <code>main</code> never calls the tests, so the native and C backends leave them, and code that only they reach, out of the executable. A <code>test_</code> function that takes parameters or returns a value is an ordinary function, and is still E066 when nothing calls it.</p>
+<pre class="code" dir="ltr"><code>salam run app.salam      # the program; the tests are left out
+salam test app.salam     # the test_ functions of the same file</code></pre>
 
 <h2 id="guide-table">Table driven tests</h2>
 <p>When one function has to give the right answer for many inputs, put the inputs and the expected answers in an array of small structs and loop over it. Adding a case is then one line, and every case runs even when an earlier one fails.</p>
@@ -45,8 +50,23 @@ echo $?</code></pre>
 <p>The code that runs when something goes wrong is the code that is run least, so test it on purpose. For a function that reports problems through an <code>err &amp;:</code> out parameter, call it with bad input and check both the result and the message. <code>AssertContains</code> checks for a key word, so the test keeps passing when the wording around it is improved.</p>
 {{example.testing-guide-errors}}
 
+<h2 id="guide-stop">Stopping a test: Fatal, Require and Skip</h2>
+<p>Assertions let the test go on after a failure. When the rest of the test makes no sense after a failed check (a file that did not open, a list the next lines index into), use <code>RequireTrue</code>, <code>RequireFalse</code>, <code>RequireEq</code> or <code>RequireNe</code>, or call <code>Fatal</code> with your own message: they record the failure and then stop the test. <code>Skip</code> stops it too, but reports it as skipped, for a test that cannot run here. All of them stop the test by throwing, so the test function is declared <code>throw</code> and each call is marked with <code>try</code>. <code>salam test</code> catches what the test throws; any error other than the ones these functions throw fails the test with <code>unexpected error: ...</code>. <code>Fail</code> records a failure with your message and lets the test go on.</p>
+<pre class="code" dir="ltr"><code>func test_config() throw:
+    if not os.Exists("app.toml"):
+        try testing.Skip("no app.toml in this checkout")
+    end
+    text := os.ReadFile("app.toml")
+    try testing.RequireTrue(text.Len() &gt; 0)
+    testing.AssertContains(text, "port")
+end</code></pre>
+<p>Under <code>salam test</code> each failure is printed at once, indented under the test it belongs to and prefixed with the test file and the line of the test function:</p>
+<pre class="code" dir="ltr"><code>=== RUN   test_broken
+    math_test.salam:24: ints differ: got 4 want 5
+--- FAIL: test_broken</code></pre>
+
 <h2 id="guide-failure">What a failure looks like</h2>
-<p>A failed assertion prints a <code>FAIL:</code> line with what it got and what it wanted, and the program carries on with the next check. The failure lines go to standard error and the summary to standard output, so a CI log shows both but a pipe can separate them.</p>
+<p>In a program with its own <code>main</code>, a failed assertion prints a <code>FAIL:</code> line with what it got and what it wanted, and the program carries on with the next check. The failure lines go to standard error and the summary to standard output, so a CI log shows both but a pipe can separate them.</p>
 {{example.testing-guide-failure}}
 <p>This example prints the failure count instead of returning it, so the page can show its output. A real test file ends with <code>ret testing.Summary()</code>, and the non-zero exit code is what makes the CI job fail.</p>
 
@@ -55,7 +75,12 @@ echo $?</code></pre>
 <thead><tr><th>You are checking</th><th>Use</th><th>Why</th></tr></thead>
 <tbody>
 <tr><td>Two whole numbers</td><td><code>AssertEqInt</code>, <code>AssertEqInt64</code></td><td>The message shows both values</td></tr>
-<tr><td>Two strings</td><td><code>AssertEqStr</code></td><td>The message shows both strings</td></tr>
+<tr><td>Two values of any simple type</td><td><code>AssertEq</code>, <code>AssertNe</code></td><td>One call for numbers of every width, strings and bools; takes a label</td></tr>
+<tr><td>Order</td><td><code>AssertLt</code>, <code>AssertLe</code>, <code>AssertGt</code>, <code>AssertGe</code></td><td>The message shows both sides</td></tr>
+<tr><td>Two strings</td><td><code>AssertEqStr</code></td><td>Quoted values, and a line diff for text of several lines</td></tr>
+<tr><td>Two vectors</td><td><code>AssertEqVector</code>, <code>AssertLen</code></td><td>Names the first differing index and both lengths</td></tr>
+<tr><td>The start or end of a text</td><td><code>AssertStartsWith</code>, <code>AssertEndsWith</code>, <code>AssertNotContains</code></td><td>Shows the text that did not match</td></tr>
+<tr><td>Floats, without picking a scale</td><td><code>AssertNear</code></td><td>The tolerance is absolute and relative, and NaN is handled</td></tr>
 <tr><td>Floats</td><td><code>AssertEqFloat</code> with a small tolerance</td><td>Rounding makes <code>==</code> unreliable</td></tr>
 <tr><td>Part of a longer text</td><td><code>AssertContains</code></td><td>Survives changes to the rest of the text</td></tr>
 <tr><td>That something changed</td><td><code>AssertNeInt</code>, <code>AssertNeStr</code></td><td>For ids, tokens and hashes</td></tr>
@@ -73,13 +98,35 @@ doc.AssertFalse = The condition has to be false.
 doc.AssertEqInt = Two whole numbers have to be equal; on failure both values are printed.
 doc.AssertEqInt64 = Two 64-bit whole numbers have to be equal.
 doc.AssertEqFloat = Two decimal numbers may differ by at most <code>eps</code>. Never compare decimals with <code>==</code>.
-doc.AssertContains = The first string has to contain the second; on failure both are printed.
-doc.AssertEqStr = Two strings have to be equal; on failure both are printed, without quotes.
+doc.AssertContains = The first string has to contain the second; on failure both are printed in quotes.
+doc.AssertEqStr = Two strings have to be equal. On failure both are printed in quotes with control characters escaped; for text of several lines it prints the first differing line instead, as <code>-want</code> and <code>+got</code> with a line of context on each side.
 doc.AssertEqBool = Two booleans have to be equal. The failure message does not show the values.
 doc.AssertNeInt = Two whole numbers have to differ. The failure message does not show the value.
 doc.AssertNeStr = Two strings have to differ. The failure message does not show the value.
 doc.AssertNil = The pointer has to be null.
 doc.AssertNotNil = The pointer must not be null.
+doc.AssertEq = Two values of any <code>Equatable</code> type (numbers, strings, chars, bools) have to be equal; on failure both are printed. The optional last argument is a label printed before the message. Strings of several lines get a line diff.
+doc.AssertNe = Two values of any <code>Equatable</code> type have to differ. Takes an optional label.
+doc.AssertLt = The first value has to be smaller than the second, for any <code>Ordered</code> type. Takes an optional label.
+doc.AssertLe = The first value has to be smaller than or equal to the second. Takes an optional label.
+doc.AssertGt = The first value has to be greater than the second. Takes an optional label.
+doc.AssertGe = The first value has to be greater than or equal to the second. Takes an optional label.
+doc.AssertNear = Two floats have to differ by at most <code>tol</code>, either absolutely or relative to the larger of the two. Two NaNs count as near; a NaN and a number, or an infinity and a finite number, do not. Takes an optional label.
+doc.AssertEqVector = Two vectors have to have the same length and equal items; a failure names the first differing index, both items and both lengths. Takes an optional label.
+doc.AssertLen = The vector has to have exactly <code>n</code> items. Takes an optional label.
+doc.AssertStartsWith = The string has to start with the prefix. Takes an optional label.
+doc.AssertEndsWith = The string has to end with the suffix. Takes an optional label.
+doc.AssertNotContains = The first string must not contain the second. Takes an optional label.
+doc.Fail = Records a failure with your message and lets the test go on.
+doc.Fatal = Records a failure with your message, then stops the test by throwing. Mark the call with <code>try</code> in a <code>throw</code> test.
+doc.Skip = Stops the test by throwing and reports it as skipped with the reason, not as failed.
+doc.Skipped = Whether the current test called <code>Skip</code>.
+doc.SkipReason = The reason the current test gave to <code>Skip</code>, or an empty string.
+doc.FailErr = Fails the current test with <code>unexpected error: ...</code> for an error it threw. The errors thrown by <code>Fatal</code> and <code>Skip</code> are recognised and not reported again. <code>salam test</code> calls it for you.
+doc.RequireTrue = Like <code>AssertTrue</code>, but stops the test when the condition is false.
+doc.RequireFalse = Like <code>AssertFalse</code>, but stops the test when the condition is true.
+doc.RequireEq = Two values of any <code>Equatable</code> type (numbers, strings, bools) have to be equal; on failure both are printed and the test stops.
+doc.RequireNe = Two values of any <code>Equatable</code> type have to differ; on failure the test stops.
 doc.Reset = Sets the counters back to zero.
 doc.Passed = The number of assertions that passed.
 doc.Failed = The number of assertions that failed.

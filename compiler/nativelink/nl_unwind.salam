@@ -111,12 +111,128 @@ func eh_cie_enc(p: u8*, cie: i64): int:
     ret 0
 end
 
+func mo_cu_dwarf(l &: Nl): i64:
+    ret l.mach == EM_X86_64 ? (0x04000000 as i64) : (0x03000000 as i64)
+end
+
+func mo_is_cu(l &: Nl, s: int): bool:
+    ret str.Equals(name_of(l, l.s_name[s]), "__LD,__compact_unwind")
+end
+
+func mo_cu_rel(l &: Nl, s: int, off: i64): int:
+    r0 := l.s_rel0[s]
+    repeat l.s_nrel[s] in k:
+        if l.r_off[r0 + k] == off:
+            ret r0 + k
+        end
+    end
+    ret -1
+end
+
+func mo_cu_scan(l &: Nl, t &: Mo):
+    repeat l.s_obj.Len() in s:
+        if l.s_drop[s] or not mo_is_cu(l, s):
+            continue
+        end
+        p := fptr(l, l.o_file[l.s_obj[s]])
+        repeat (l.s_size[s] / (32 as i64)) as int in e:
+            enc := rd32(p, l.s_off[s] + ((32 * e + 12) as i64))
+            if (enc & (0x0F000000 as i64)) != mo_cu_dwarf(l):
+                t.cu_n++
+            end
+        end
+        r0 := l.s_rel0[s]
+        repeat l.s_nrel[s] in k:
+            r := r0 + k
+            q := l.r_off[r] % (32 as i64)
+            if q == (24 as i64):
+                t.cu_lsda++
+            end
+            if q != (16 as i64):
+                continue
+            end
+            key := mo_got_key(l, l.r_sym[r])
+            mut have := false
+            each pk in t.cu_pers:
+                if pk == key:
+                    have = true
+                end
+            end
+            if not have:
+                if t.cu_pers.Len() >= 3:
+                    nl_fail(l, "more than three personality functions in compact unwind info")
+                    ret
+                end
+                t.cu_pers.Push(key)
+            end
+            if not t.got_of.Has(key):
+                t.got_of.Put(key, t.got_k.Len())
+                t.got_k.Push(key)
+            end
+        end
+    end
+end
+
+func mo_cu_live(l &: Nl, os: int): bool:
+    g := l.os_glob[os]
+    mut s := l.os_sec[os]
+    if g >= 0:
+        s = l.g_state[g] == SY_DEF ? l.g_sec[g] : -1
+    end
+    ret s >= 0 and l.s_live[s]
+end
+
+func mo_cu_collect(
+    l &: Nl, t &: Mo, fs &: Vector<i64>, fe &: Vector<i64>, fo &: Vector<i64>, fl &: Vector<i64>
+):
+    repeat l.s_obj.Len() in s:
+        if l.s_drop[s] or not mo_is_cu(l, s):
+            continue
+        end
+        p := fptr(l, l.o_file[l.s_obj[s]])
+        repeat (l.s_size[s] / (32 as i64)) as int in e:
+            eo := (32 * e) as i64
+            mut enc := rd32(p, l.s_off[s] + eo + (12 as i64))
+            if (enc & (0x0F000000 as i64)) == mo_cu_dwarf(l):
+                continue
+            end
+            rf := mo_cu_rel(l, s, eo)
+            if rf < 0 or not mo_cu_live(l, l.r_sym[rf]):
+                continue
+            end
+            start := mo_sym(l, l.r_sym[rf]) + l.r_add[rf] - t.base
+            ln := rd32(p, l.s_off[s] + eo + (8 as i64))
+            rp := mo_cu_rel(l, s, eo + (16 as i64))
+            if rp >= 0:
+                key := mo_got_key(l, l.r_sym[rp])
+                repeat t.cu_pers.Len() in pi:
+                    if t.cu_pers[pi] == key:
+                        enc = (enc & (0xCFFFFFFF as i64)) | (((pi + 1) as i64) << (28 as i64))
+                    end
+                end
+            end
+            mut lsda := 0 as i64
+            rl := mo_cu_rel(l, s, eo + (24 as i64))
+            if rl >= 0:
+                lsda = mo_sym(l, l.r_sym[rl]) + l.r_add[rl] - t.base
+                enc |= (0x40000000 as i64)
+            end
+            fs.Push(start)
+            fe.Push(start + ln)
+            fo.Push(enc)
+            fl.Push(lsda)
+        end
+    end
+end
+
 func mo_unwind(l &: Nl, t &: Mo, buf: u8*):
     eh := t.fpos[MO_EH]
     ehva := t.addr[MO_EH]
     mut fs := Vector {} as Vector<i64>
     mut fe := Vector {} as Vector<i64>
     mut fo := Vector {} as Vector<i64>
+    mut fl := Vector {} as Vector<i64>
+    mode := (l.mach == EM_X86_64 ? 0x04000000 : 0x03000000) as i64
     mut at := 0 as i64
     until at + (8 as i64) <= t.size[MO_EH]:
         ln := rd32(buf, eh + at)
@@ -133,15 +249,18 @@ func mo_unwind(l &: Nl, t &: Mo, buf: u8*):
             if pc > (0 as i64) and rng > (0 as i64):
                 fs.Push(pc - t.base)
                 fe.Push(pc - t.base + rng)
-                fo.Push(at)
+                fo.Push(mode | (at & (0xFFFFFF as i64)))
+                fl.Push(0 as i64)
             end
         end
         at = at + (4 as i64) + ln
     end
+    mo_cu_collect(l, t, fs, fe, fo, fl)
     mut ord := key_order(fs)
-    mode := (l.mach == EM_X86_64 ? 0x04000000 : 0x03000000) as i64
     mut ef := Vector {} as Vector<i64>
     mut en := Vector {} as Vector<i64>
+    mut lf := Vector {} as Vector<i64>
+    mut lo := Vector {} as Vector<i64>
     mut prev := -1 as i64
     each i in ord:
         if fs[i] == prev:
@@ -153,7 +272,11 @@ func mo_unwind(l &: Nl, t &: Mo, buf: u8*):
             _p2 := en.Pop()
         end
         ef.Push(fs[i])
-        en.Push(mode | (fo[i] & (0xFFFFFF as i64)))
+        en.Push(fo[i])
+        if fl[i] != (0 as i64):
+            lf.Push(fs[i])
+            lo.Push(fl[i])
+        end
         ef.Push(fe[i])
         en.Push(0 as i64)
     end
@@ -164,28 +287,40 @@ func mo_unwind(l &: Nl, t &: Mo, buf: u8*):
         _p4 := en.Pop()
     end
     n := ef.Len()
+    np := t.cu_pers.Len()
     pages := n == 0 ? 0 : (n + UNW_PAGE - 1) / UNW_PAGE
     mut u := Vector {} as Vector<u8>
     tb_le(u, 1 as i64, 4)
     tb_le(u, 28 as i64, 4)
     tb_le(u, 0 as i64, 4)
     tb_le(u, 28 as i64, 4)
-    tb_le(u, 0 as i64, 4)
-    tb_le(u, 28 as i64, 4)
+    tb_le(u, np as i64, 4)
+    tb_le(u, (28 + 4 * np) as i64, 4)
     tb_le(u, (pages + 1) as i64, 4)
-    lsda := 28 + 12 * (pages + 1)
-    mut pg := lsda
+    each pk in t.cu_pers:
+        tb_le(u, mo_got_addr(t, pk) - t.base, 4)
+    end
+    lsda := 28 + 4 * np + 12 * (pages + 1)
+    mut pg := lsda + 8 * lf.Len()
+    mut li := 0
     repeat pages in pi:
         first := pi * UNW_PAGE
         tb_le(u, ef[first], 4)
         tb_le(u, pg as i64, 4)
-        tb_le(u, lsda as i64, 4)
+        until li < lf.Len() and lf[li] < ef[first]:
+            li++
+        end
+        tb_le(u, (lsda + 8 * li) as i64, 4)
         cnt := n - first < UNW_PAGE ? n - first : UNW_PAGE
         pg = pg + 8 + 8 * cnt
     end
     tb_le(u, last_end, 4)
     tb_le(u, 0 as i64, 4)
-    tb_le(u, lsda as i64, 4)
+    tb_le(u, (lsda + 8 * lf.Len()) as i64, 4)
+    repeat lf.Len() in lk:
+        tb_le(u, lf[lk], 4)
+        tb_le(u, lo[lk], 4)
+    end
     repeat pages in pj:
         first2 := pj * UNW_PAGE
         cnt2 := n - first2 < UNW_PAGE ? n - first2 : UNW_PAGE
@@ -207,8 +342,11 @@ func mo_unwind(l &: Nl, t &: Mo, buf: u8*):
     fs.Free()
     fe.Free()
     fo.Free()
+    fl.Free()
     ord.Free()
     ef.Free()
     en.Free()
+    lf.Free()
+    lo.Free()
     u.Free()
 end

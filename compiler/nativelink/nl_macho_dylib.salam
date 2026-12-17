@@ -43,20 +43,143 @@ func mo_ncmds_size(l &: Nl, t &: Mo, nsect: int): i64:
 end
 
 func mo_dylib_list(l &: Nl): Vector<str>:
-    mut v := Vector {} as Vector<str>
-    v.Push("/usr/lib/libSystem.B.dylib")
-    each dn in l.dy_name:
-        mut seen := false
-        each e in v:
-            if str.Equals(e, dn):
-                seen = true
-            end
-        end
-        if not seen:
-            v.Push(dn)
+    mut used := Vector {} as Vector<bool>
+    repeat l.dy_name.Len():
+        used.Push(false)
+    end
+    repeat l.g_name.Len() in g:
+        if l.g_state[g] == SY_UNDEF and l.g_common[g] == (0 as i64) and l.dy_sym.Has(l.g_name[g]):
+            used[l.dy_sym.Get(l.g_name[g])] = true
         end
     end
+    mut v := Vector {} as Vector<str>
+    v.Push("/usr/lib/libSystem.B.dylib")
+    repeat 2 in pass:
+        repeat l.dy_name.Len() in i:
+            imp := i < l.dy_implicit.Len() and l.dy_implicit[i]
+            if (pass == 0 and imp) or (pass == 1 and (not imp or not used[i])):
+                continue
+            end
+            dn := l.dy_name[i]
+            mut seen := false
+            each e in v:
+                if str.Equals(e, dn):
+                    seen = true
+                end
+            end
+            if not seen:
+                v.Push(dn)
+            end
+        end
+    end
+    used.Free()
     ret v
+end
+
+func mo_sdk_version(l &: Nl): i64:
+    if str.Len(l.sysroot) == 0:
+        ret l.mo_minos
+    end
+    path := l.sysroot + "/SDKSettings.json"
+    if not nl_exists(path):
+        ret l.mo_minos
+    end
+    f := read_file(l, path)
+    if f < 0:
+        ret l.mo_minos
+    end
+    p := fptr(l, f)
+    n := l.f_size[f]
+    mut at := 0 as i64
+    until at < n:
+        if tbd_starts(p, at, n, "\"Version\""):
+            mut q := at + (9 as i64)
+            until q < n and p[q] != (34 as u8):
+                if p[q] != (32 as u8) and p[q] != (58 as u8) and p[q] != (9 as u8) and p[q] != (10 as u8):
+                    ret l.mo_minos
+                end
+                q++
+            end
+            v := json_str(p, q, n)
+            ver := tbd_version(v)
+            ret ver > l.mo_minos ? ver : l.mo_minos
+        end
+        at++
+    end
+    ret l.mo_minos
+end
+
+func dy_public(path: str): bool:
+    if str.StartsWith(path, "/usr/lib/"):
+        ret str.Find(str.Substr(path, 9, str.Len(path) - 9), "/") < 0
+    end
+    fw := "/System/Library/Frameworks/"
+    if not str.StartsWith(path, fw):
+        ret false
+    end
+    rest := str.Substr(path, str.Len(fw), str.Len(path) - str.Len(fw))
+    dot := str.Find(rest, ".framework/")
+    if dot <= 0:
+        ret false
+    end
+    name := str.Substr(rest, 0, dot)
+    tail := str.Substr(rest, dot + 11, str.Len(rest) - dot - 11)
+    ret str.Equals(tail, name) or str.Equals(tail, "Versions/A/" + name)
+end
+
+func mo_check_imports(l &: Nl):
+    if l.dy_flat:
+        ret
+    end
+    mut sys := false
+    each dn in l.dy_name:
+        if str.Equals(dn, "/usr/lib/libSystem.B.dylib"):
+            sys = true
+        end
+    end
+    if not sys:
+        ret
+    end
+    mut missing := ""
+    mut nmiss := 0
+    repeat l.g_name.Len() in g:
+        if l.g_state[g] != SY_UNDEF or l.g_common[g] > (0 as i64) or not l.g_strongref[g]:
+            continue
+        end
+        if l.dy_sym.Has(l.g_name[g]):
+            continue
+        end
+        if nmiss < 12:
+            missing += "\n  undefined symbol '" + name_of(l, l.g_name[g]) + "'" + refs_of(l, g)
+        end
+        nmiss++
+    end
+    if nmiss > 0:
+        mut more := ""
+        if nmiss > 12:
+            more = "\n  and " + str.FromInt((nmiss - 12) as i64) + " more"
+        end
+        nl_fail(
+            l,
+            "cannot link: " + str.FromInt(nmiss as i64) + " symbol" + (nmiss == 1 ? "" : "s") +
+                " not found in the linked libraries" + missing + more
+        )
+    end
+end
+
+func mo_dylib_ver(l &: Nl, name: str, cur: bool): i64:
+    repeat l.dy_name.Len() in i:
+        if str.Equals(l.dy_name[i], name) and i < l.dy_cur.Len():
+            v := cur ? l.dy_cur[i] : l.dy_compat[i]
+            if v >= (0 as i64):
+                ret v
+            end
+        end
+    end
+    if cur and str.Equals(name, "/usr/lib/libSystem.B.dylib"):
+        ret 0x05270000
+    end
+    ret 0x00010000
 end
 
 func mo_ordinal(l &: Nl, g: int, dl: Vector<str>): int:
@@ -77,15 +200,77 @@ func is_tbd(p: u8*, n: i64): bool:
         p[4] == (33 as u8) and p[5] == (116 as u8)
 end
 
+func is_tbd_json(p: u8*, n: i64): bool:
+    mut at := 0 as i64
+    until at < n and (p[at] == (32 as u8) or p[at] == (10 as u8) or p[at] == (13 as u8) or p[at] == (9 as u8)):
+        at++
+    end
+    if at >= n or p[at] != (123 as u8):
+        ret false
+    end
+    w := "tapi_tbd_version"
+    k := str.Len(w)
+    mut q := at
+    until q + (k as i64) <= n:
+        if tbd_starts(p, q, n, w):
+            ret true
+        end
+        q++
+    end
+    ret false
+end
+
+func dy_push(l &: Nl, name: str, cur: i64, compat: i64): int:
+    until l.dy_cur.Len() < l.dy_name.Len():
+        l.dy_cur.Push(-1 as i64)
+        l.dy_compat.Push(-1 as i64)
+        l.dy_implicit.Push(false)
+    end
+    l.dy_name.Push(name)
+    l.dy_cur.Push(cur)
+    l.dy_compat.Push(compat)
+    l.dy_implicit.Push(false)
+    ret l.dy_name.Len() - 1
+end
+
+func dy_implicit_of(l &: Nl, name: str, umbrella: int): int:
+    if not dy_public(name):
+        ret umbrella
+    end
+    repeat l.dy_name.Len() in i:
+        if str.Equals(l.dy_name[i], name):
+            ret i
+        end
+    end
+    k := dy_push(l, name.Copy(), -1 as i64, -1 as i64)
+    l.dy_implicit[k] = true
+    ret k
+end
+
+func tbd_version(s: str): i64:
+    p := (s as void*) as u8*
+    mut part := [0 as i64, 0 as i64, 0 as i64]
+    mut idx := 0
+    repeat str.Len(s) in i:
+        c := p[i] as int
+        if c >= 48 and c <= 57 and idx < 3:
+            part[idx] = part[idx] * (10 as i64) + ((c - 48) as i64)
+        else c == 46:
+            idx++
+        end
+    end
+    ret ((part[0] & (0xFFFF as i64)) << (16 as i64)) | ((part[1] & (255 as i64)) << (8 as i64)) | (part[2] & (255 as i64))
+end
+
 func tbd_word(p: u8*, at &: i64, n: i64): str:
     until at < n and
         (p[at] == (32 as u8) or p[at] == (39 as u8) or p[at] == (34 as u8) or p[at] == (44 as u8) or
-            p[at] == (10 as u8) or p[at] == (13 as u8)):
+            p[at] == (10 as u8) or p[at] == (13 as u8) or p[at] == (9 as u8)):
         at++
     end
     mut b := str.NewBuilder()
     until at < n and p[at] != (39 as u8) and p[at] != (34 as u8) and p[at] != (44 as u8) and
-        p[at] != (93 as u8) and p[at] != (10 as u8) and p[at] != (32 as u8):
+        p[at] != (93 as u8) and p[at] != (10 as u8) and p[at] != (32 as u8) and p[at] != (13 as u8):
         str.BufAppendChar(b, p[at] as int)
         at++
     end
@@ -108,43 +293,198 @@ func tbd_starts(p: u8*, at: i64, n: i64, w: str): bool:
     ret true
 end
 
+func tbd_sym(l &: Nl, w: str, idx: int, kind: int):
+    if str.Len(w) == 0:
+        ret
+    end
+    if kind == 1:
+        l.dy_sym.Put(name_id(l, "_OBJC_CLASS_$_" + w), idx)
+        l.dy_sym.Put(name_id(l, "_OBJC_METACLASS_$_" + w), idx)
+    else kind == 2:
+        l.dy_sym.Put(name_id(l, "_OBJC_EHTYPE_$_" + w), idx)
+    else kind == 3:
+        l.dy_sym.Put(name_id(l, "_OBJC_IVAR_$_" + w), idx)
+    else:
+        l.dy_sym.Put(name_id(l, w), idx)
+    end
+end
+
+func tbd_list_kind(p: u8*, ls: i64, n: i64): int:
+    mut at := ls
+    if tbd_starts(p, at, n, "- "):
+        at += (2 as i64)
+    end
+    each w in ["symbols:", "weak-symbols:", "thread-local-symbols:"]:
+        if tbd_starts(p, at, n, w):
+            ret 0
+        end
+    end
+    if tbd_starts(p, at, n, "objc-classes:"):
+        ret 1
+    end
+    if tbd_starts(p, at, n, "objc-eh-types:"):
+        ret 2
+    end
+    if tbd_starts(p, at, n, "objc-ivars:"):
+        ret 3
+    end
+    ret -1
+end
+
 func add_tbd(l &: Nl, f: int):
+    add_tbd_into(l, f, -1, 0)
+end
+
+func tbd_reexport_path(l &: Nl, path: str): str:
+    if str.Len(l.sysroot) == 0:
+        ret ""
+    end
+    mut base := path
+    if str.EndsWith(base, ".dylib"):
+        base = str.Substr(base, 0, str.Len(base) - 6)
+    end
+    cand := l.sysroot + base + ".tbd"
+    if nl_exists(cand):
+        ret cand
+    end
+    ret ""
+end
+
+func tbd_follow(l &: Nl, reex: Vector<str>, seen: Vector<str>, idx: int, depth: int):
+    if idx < 0 or depth > 8:
+        ret
+    end
+    each r in reex:
+        mut done := false
+        each sn in seen:
+            if str.Equals(sn, r):
+                done = true
+            end
+        end
+        repeat l.dy_loaded.Len() in li:
+            if str.Equals(l.dy_loaded[li], r):
+                done = true
+            end
+        end
+        repeat l.dy_name.Len() in di:
+            if str.Equals(l.dy_name[di], r) and (di >= l.dy_implicit.Len() or not l.dy_implicit[di]):
+                done = true
+            end
+        end
+        if done:
+            continue
+        end
+        l.dy_loaded.Push(r.Copy())
+        path := tbd_reexport_path(l, r)
+        if str.Len(path) == 0:
+            continue
+        end
+        f := read_file(l, path)
+        if f < 0:
+            ret
+        end
+        p := fptr(l, f)
+        into := dy_implicit_of(l, r, idx)
+        if is_tbd(p, l.f_size[f]):
+            add_tbd_into(l, f, into, depth + 1)
+        else is_tbd_json(p, l.f_size[f]):
+            add_tbd_json_into(l, f, into, depth + 1)
+        end
+    end
+end
+
+func tbd_list(p: u8*, at &: i64, n: i64, out &: Vector<str>):
+    until at < n and p[at] != (91 as u8):
+        at++
+    end
+    at++
+    until at < n and p[at] != (93 as u8):
+        w := tbd_word(p, at, n)
+        if str.Len(w) > 0:
+            out.Push(w)
+        end
+        until at < n and
+            (p[at] == (44 as u8) or p[at] == (32 as u8) or p[at] == (10 as u8) or
+                p[at] == (13 as u8) or p[at] == (39 as u8) or p[at] == (34 as u8)):
+            at++
+        end
+    end
+end
+
+func add_tbd_into(l &: Nl, f: int, into: int, depth: int):
     p := fptr(l, f)
     n := l.f_size[f]
     l.macho = true
-    mut idx := -1
+    mut idx := into
+    mut cidx := into
     mut in_exp := false
+    mut in_re := false
+    mut v3 := false
+    mut reex := Vector {} as Vector<str>
+    mut seen := Vector {} as Vector<str>
     mut at := 0 as i64
     until at < n:
         mut ls := at
         until ls < n and (p[ls] == (32 as u8)):
             ls++
         end
-        if tbd_starts(p, ls, n, "install-name:") and idx < 0:
+        kind := tbd_list_kind(p, ls, n)
+        if ls == at and p[ls] != (45 as u8) and p[ls] != (10 as u8):
+            in_re = false
+        end
+        if tbd_starts(p, ls, n, "--- !tapi-tbd"):
+            v3 = tbd_starts(p, ls, n, "--- !tapi-tbd-v")
+            in_exp = false
+        else tbd_starts(p, ls, n, "install-name:"):
             mut q := ls + (13 as i64)
             nm := tbd_word(p, q, n)
-            idx = l.dy_name.Len()
-            l.dy_name.Push(nm)
+            if idx < 0:
+                idx = dy_push(l, nm.Copy(), -1 as i64, -1 as i64)
+                cidx = idx
+            else seen.Len() > 0 or into >= 0:
+                cidx = dy_implicit_of(l, nm, idx)
+            end
+            seen.Push(nm)
+        else tbd_starts(p, ls, n, "reexported-libraries:"):
+            in_re = true
+        else (in_re and (tbd_starts(p, ls, n, "libraries:") or tbd_starts(p, ls, n, "- libraries:"))) or tbd_starts(p, ls, n, "re-exports:"):
+            mut q4 := ls
+            tbd_list(p, q4, n, reex)
+            at = q4
+        else (tbd_starts(p, ls, n, "current-version:") or tbd_starts(p, ls, n, "compatibility-version:")) and cidx >= 0:
+            mut q3 := ls
+            until q3 < n and p[q3] != (58 as u8):
+                q3++
+            end
+            q3++
+            v := tbd_version(tbd_word(p, q3, n))
+            if p[ls + (1 as i64)] == (117 as u8):
+                if l.dy_cur[cidx] < (0 as i64):
+                    l.dy_cur[cidx] = v
+                end
+            else l.dy_compat[cidx] < (0 as i64):
+                l.dy_compat[cidx] = v
+            end
         else tbd_starts(p, ls, n, "exports:") or tbd_starts(p, ls, n, "reexports:"):
             in_exp = true
+            in_re = false
         else tbd_starts(p, ls, n, "undefineds:"):
             in_exp = false
-        else in_exp and idx >= 0 and (tbd_starts(p, ls, n, "symbols:") or tbd_starts(
-            p, ls, n, "weak-symbols:"
-        ) or tbd_starts(p, ls, n, "- symbols:")):
+        else in_exp and cidx >= 0 and kind >= 0:
             mut q2 := ls
             until q2 < n and p[q2] != (91 as u8):
                 q2++
             end
             q2++
             until q2 < n and p[q2] != (93 as u8):
-                w := tbd_word(p, q2, n)
-                if str.Len(w) > 0:
-                    l.dy_sym.Put(name_id(l, w), idx)
+                mut w := tbd_word(p, q2, n)
+                if v3 and kind > 0 and str.StartsWith(w, "_"):
+                    w = str.Substr(w, 1, str.Len(w) - 1)
                 end
+                tbd_sym(l, w, cidx, kind)
                 until q2 < n and
                     (p[q2] == (44 as u8) or p[q2] == (32 as u8) or p[q2] == (10 as u8) or
-                        p[q2] == (13 as u8) or p[q2] == (39 as u8)):
+                        p[q2] == (13 as u8) or p[q2] == (39 as u8) or p[q2] == (34 as u8)):
                     q2++
                 end
             end
@@ -155,6 +495,124 @@ func add_tbd(l &: Nl, f: int):
         end
         at++
     end
+    tbd_follow(l, reex, seen, idx, depth)
+    reex.Free()
+    seen.Free()
+end
+
+func json_str(p: u8*, at &: i64, n: i64): str:
+    mut b := str.NewBuilder()
+    at++
+    until at < n and p[at] != (34 as u8):
+        if p[at] == (92 as u8) and at + (1 as i64) < n:
+            at++
+        end
+        str.BufAppendChar(b, p[at] as int)
+        at++
+    end
+    at++
+    r := str.BufStr(b)
+    str.BufFree(b)
+    ret r
+end
+
+func add_tbd_json(l &: Nl, f: int):
+    add_tbd_json_into(l, f, -1, 0)
+end
+
+func add_tbd_json_into(l &: Nl, f: int, into: int, depth: int):
+    p := fptr(l, f)
+    n := l.f_size[f]
+    l.macho = true
+    mut idx := into
+    mut reex := Vector {} as Vector<str>
+    mut seen := Vector {} as Vector<str>
+    mut cur := -1 as i64
+    mut compat := -1 as i64
+    repeat 2 in pass:
+        if pass == 1 and idx >= 0:
+            if l.dy_cur[idx] < (0 as i64):
+                l.dy_cur[idx] = cur
+            end
+            if l.dy_compat[idx] < (0 as i64):
+                l.dy_compat[idx] = compat
+            end
+        end
+        mut mode := 0
+        mut key := ""
+        mut top := ""
+        mut kind := -1
+        mut vk := 0
+        mut depth := 0
+        mut at := 0 as i64
+        until at < n:
+            c := p[at] as int
+            if c == 34:
+                s := json_str(p, at, n)
+                mut q := at
+                until q < n and (p[q] == (32 as u8) or p[q] == (10 as u8) or p[q] == (13 as u8) or p[q] == (9 as u8)):
+                    q++
+                end
+                if q < n and p[q] == (58 as u8):
+                    if str.Equals(s, "current_versions"):
+                        vk = 1
+                    else str.Equals(s, "compatibility_versions"):
+                        vk = 2
+                    end
+                    if str.Equals(s, "exported_symbols") or str.Equals(s, "reexported_symbols"):
+                        mode = 1
+                    else str.Equals(s, "undefined_symbols") or str.Equals(s, "install_names") or str.Equals(s, "reexported_libraries"):
+                        mode = 0
+                    end
+                    kind = -1
+                    if mode == 1:
+                        if str.Equals(s, "global") or str.Equals(s, "weak") or str.Equals(s, "thread_local"):
+                            kind = 0
+                        else str.Equals(s, "objc_class"):
+                            kind = 1
+                        else str.Equals(s, "objc_eh_type"):
+                            kind = 2
+                        else str.Equals(s, "objc_ivar"):
+                            kind = 3
+                        end
+                    end
+                    if depth == 1:
+                        top = s.Copy()
+                    end
+                    key = s
+                else pass == 0 and str.Equals(top, "main_library"):
+                    if str.Equals(key, "name") and idx < 0:
+                        idx = dy_push(l, s, -1 as i64, -1 as i64)
+                    else str.Equals(key, "version"):
+                        if vk == 1 and cur < (0 as i64):
+                            cur = tbd_version(s)
+                        else vk == 2 and compat < (0 as i64):
+                            compat = tbd_version(s)
+                        end
+                    end
+                else pass == 1 and str.Equals(key, "name"):
+                    seen.Push(s)
+                else pass == 1 and str.Equals(key, "names"):
+                    reex.Push(s)
+                else pass == 1 and kind >= 0 and idx >= 0:
+                    tbd_sym(l, s, idx, kind)
+                end
+                continue
+            end
+            if c == 123 or c == 91:
+                depth++
+            else c == 125 or c == 93:
+                depth--
+                if c == 93:
+                    kind = -1
+                end
+            end
+            at++
+        end
+    end
+    tbd_follow(l, reex, seen, idx, depth)
+    reex.Free()
+    seen.Free()
 end
 
 func trie_walk(l &: Nl, p: u8*, start: i64, node: i64, prefix: str, idx: int, depth: int):
@@ -196,9 +654,11 @@ func add_dylib(l &: Nl, f: int, base: i64):
         cmd := rd32(p, lc)
         csz := rd32(p, lc + (4 as i64))
         if cmd == (0xD as i64):
-            idx = l.dy_name.Len()
-            l.dy_name.Push(
-                mstr(p, lc + rd32(p, lc + (8 as i64)), (csz - rd32(p, lc + (8 as i64))) as int)
+            idx = dy_push(
+                l,
+                mstr(p, lc + rd32(p, lc + (8 as i64)), (csz - rd32(p, lc + (8 as i64))) as int),
+                rd32(p, lc + (16 as i64)),
+                rd32(p, lc + (20 as i64))
             )
         else cmd == (0x80000022 as i64) or cmd == (0x22 as i64):
             eoff = rd32(p, lc + (40 as i64))

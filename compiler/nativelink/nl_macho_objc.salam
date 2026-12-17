@@ -1,0 +1,206 @@
+package nativelink
+
+const SYN_OBJC := -40
+const MO_OBJC_SEND := "_objc_msgSend$"
+
+func mo_entry(l &: Nl): str:
+    ret l.entry_set ? l.entry_name : "_main"
+end
+
+func mo_named(t &: Mo, key: str, seg: int, flags: i64): int:
+    repeat t.nm_key.Len() in i:
+        if str.Equals(t.nm_key[i], key):
+            ret MO_COUNT + i
+        end
+    end
+    t.nm_key.Push(key)
+    t.nm_seg.Push(seg)
+    ty := flags & (255 as i64)
+    mut fl := flags & (0xFFFFF8FF as i64)
+    if ty == (6 as i64) or ty == (7 as i64) or ty == (8 as i64):
+        fl &= (0xFFFFFF00 as i64)
+    end
+    t.nm_flags.Push(fl)
+    t.nm_syn.Push(0 as i64)
+    t.nm_salign.Push(1 as i64)
+    t.nm_synat.Push(0 as i64)
+    t.addr.Push(0 as i64)
+    t.size.Push(0 as i64)
+    t.fpos.Push(0 as i64)
+    t.align.Push(1 as i64)
+    ret MO_COUNT + t.nm_key.Len() - 1
+end
+
+func mo_named_seg(t &: Mo, seg: int): Vector<int>:
+    mut v := Vector {} as Vector<int>
+    repeat t.nm_key.Len() in i:
+        if t.nm_seg[i] == seg:
+            v.Push(MO_COUNT + i)
+        end
+    end
+    ret v
+end
+
+func mo_place_named(l &: Nl, t &: Mo, seg: int, pos &: i64):
+    repeat t.nm_key.Len() in i:
+        if t.nm_seg[i] != seg:
+            continue
+        end
+        k := MO_COUNT + i
+        mo_place_class(l, t, k, pos)
+        if t.nm_syn[i] > (0 as i64):
+            al := t.nm_salign[i]
+            pos = align_to(pos, al)
+            if t.size[k] == (0 as i64):
+                t.addr[k] = t.base + pos
+                t.fpos[k] = pos
+                t.align[k] = al
+            else t.align[k] < al:
+                t.align[k] = al
+            end
+            t.nm_synat[i] = t.base + pos
+            pos += t.nm_syn[i]
+            t.size[k] = t.base + pos - t.addr[k]
+        end
+    end
+end
+
+func mo_sectcreate(l &: Nl, t &: Mo):
+    repeat l.sc_name.Len() in i:
+        key := l.sc_name[i]
+        mut seg := 2
+        if str.StartsWith(key, "__TEXT,"):
+            seg = 0
+        else str.StartsWith(key, "__DATA_CONST,"):
+            seg = 1
+        end
+        f := read_file(l, l.sc_path[i])
+        if f < 0:
+            ret
+        end
+        k := mo_named(t, key, seg, 0 as i64)
+        t.sc_k.Push(k)
+        t.sc_f.Push(f)
+        t.sc_off.Push(t.nm_syn[k - MO_COUNT])
+        t.nm_syn[k - MO_COUNT] += l.f_size[f]
+    end
+end
+
+func mo_sc_write(l &: Nl, t &: Mo, buf: u8*):
+    repeat t.sc_k.Len() in i:
+        k := t.sc_k[i]
+        f := t.sc_f[i]
+        copy_at(buf, t.nm_synat[k - MO_COUNT] - t.base + t.sc_off[i], fptr(l, f), 0 as i64, l.f_size[f])
+    end
+end
+
+func mo_objc_sel(l &: Nl, g: int): bool:
+    nm := name_of(l, l.g_name[g])
+    ret str.Len(nm) > str.Len(MO_OBJC_SEND) and str.StartsWith(nm, MO_OBJC_SEND)
+end
+
+func mo_objc_add(l &: Nl, t &: Mo, g: int):
+    l.g_state[g] = SY_ABS
+    l.g_sec[g] = SYN_OBJC
+    t.oc_g.Push(g)
+end
+
+func mo_objc_stub_size(l &: Nl): i64:
+    ret l.mach == EM_X86_64 ? (16 as i64) : (32 as i64)
+end
+
+func mo_objc_finish(l &: Nl, t &: Mo):
+    if t.oc_g.Len() == 0:
+        ret
+    end
+    t.oc_meth = mo_named(t, "__TEXT,__objc_methname", 0, 2 as i64)
+    t.oc_stub = mo_named(t, "__TEXT,__objc_stubs", 0, 0x80000400 as i64)
+    t.oc_sel = mo_named(t, "__DATA,__objc_selrefs", 2, 0x10000005 as i64)
+    skip := str.Len(MO_OBJC_SEND)
+    mut total := 0 as i64
+    each g in t.oc_g:
+        t.oc_str.Push(total)
+        total += (str.Len(name_of(l, l.g_name[g])) - skip + 1) as i64
+    end
+    n := t.oc_g.Len() as i64
+    t.nm_syn[t.oc_meth - MO_COUNT] = total
+    t.nm_syn[t.oc_sel - MO_COUNT] = (8 as i64) * n
+    t.nm_salign[t.oc_sel - MO_COUNT] = 8 as i64
+    t.nm_syn[t.oc_stub - MO_COUNT] = mo_objc_stub_size(l) * n
+    t.nm_salign[t.oc_stub - MO_COUNT] = mo_objc_stub_size(l)
+    send := glob_of(l, name_id(l, "_objc_msgSend"))
+    if l.g_state[send] == SY_UNDEF:
+        l.g_strongref[send] = true
+    end
+    t.oc_send = send
+    if not t.got_of.Has(send):
+        t.got_of.Put(send, t.got_k.Len())
+        t.got_k.Push(send)
+    end
+end
+
+func mo_objc_place(l &: Nl, t &: Mo):
+    if t.oc_g.Len() == 0:
+        ret
+    end
+    at := t.nm_synat[t.oc_stub - MO_COUNT]
+    repeat t.oc_g.Len() in i:
+        l.g_val[t.oc_g[i]] = at + mo_objc_stub_size(l) * (i as i64)
+    end
+end
+
+func mo_adrp(reg: int, pc: i64, tgt: i64): i64:
+    pg := (page4k(tgt) - page4k(pc)) >> (12 as i64)
+    ret (0x90000000 as i64) | (reg as i64) | ((pg & (3 as i64)) << (29 as i64)) | (((pg >> (2 as i64)) & (0x7FFFF as i64)) << (5 as i64))
+end
+
+func mo_ldr_lo(reg: int, tgt: i64): i64:
+    ret (0xF9400000 as i64) | (reg as i64) | ((reg as i64) << (5 as i64)) | (((tgt & (0xFFF as i64)) >> (3 as i64)) << (10 as i64))
+end
+
+func mo_objc_write(l &: Nl, t &: Mo, buf: u8*):
+    if t.oc_g.Len() == 0:
+        ret
+    end
+    skip := str.Len(MO_OBJC_SEND)
+    meth := t.nm_synat[t.oc_meth - MO_COUNT]
+    sels := t.nm_synat[t.oc_sel - MO_COUNT]
+    stubs := t.nm_synat[t.oc_stub - MO_COUNT]
+    ga := mo_got_addr(t, t.oc_send)
+    ssz := mo_objc_stub_size(l)
+    repeat t.oc_g.Len() in i:
+        nm := name_of(l, l.g_name[t.oc_g[i]])
+        np := (nm as void*) as u8*
+        sa := meth + t.oc_str[i]
+        repeat str.Len(nm) - skip in c:
+            buf[sa - t.base + (c as i64)] = np[skip + c]
+        end
+        buf[sa - t.base + ((str.Len(nm) - skip) as i64)] = 0 as u8
+        ra := sels + ((8 * i) as i64)
+        wr64(buf, ra - t.base, sa)
+        t.rebase.Push(ra)
+        at := stubs + ssz * (i as i64)
+        f := at - t.base
+        if l.mach == EM_X86_64:
+            buf[f] = 0x48 as u8
+            buf[f + (1 as i64)] = 0x8B as u8
+            buf[f + (2 as i64)] = 0x35 as u8
+            wr32(buf, f + (3 as i64), ra - (at + (7 as i64)))
+            buf[f + (7 as i64)] = 0xFF as u8
+            buf[f + (8 as i64)] = 0x25 as u8
+            wr32(buf, f + (9 as i64), ga - (at + (13 as i64)))
+            repeat 3 in q:
+                buf[f + ((13 + q) as i64)] = 0xCC as u8
+            end
+        else:
+            wr32(buf, f, mo_adrp(1, at, ra))
+            wr32(buf, f + (4 as i64), mo_ldr_lo(1, ra))
+            wr32(buf, f + (8 as i64), mo_adrp(16, at + (8 as i64), ga))
+            wr32(buf, f + (12 as i64), mo_ldr_lo(16, ga))
+            wr32(buf, f + (16 as i64), 0xD61F0200 as i64)
+            repeat 3 in q:
+                wr32(buf, f + ((20 + 4 * q) as i64), 0xD4200020 as i64)
+            end
+        end
+    end
+end

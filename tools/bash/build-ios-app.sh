@@ -7,14 +7,16 @@
 #       [--version NAME] [--build NUMBER] [--min-ios VERSION]
 #       [--orientation portrait|landscape|auto] [--category NAME] [--config FILE]
 #       [--ipa] [--team TEAM_ID] [--profile FILE.mobileprovision] [--sign-identity NAME]
-#       [--permission NAME]... [--scheme NAME]... [--native]
+#       [--permission NAME]... [--scheme NAME]... [--native] [--linker builtin|system]
 #
 # Salam emits C for arm64, clang builds it with the host shim in
 # compiler/mobile/host/ios, and DIR/App.app is the result. The default target is the
 # simulator; --device builds for a phone and still needs signing in Xcode.
 #
 # --native compiles the program with Salam's native backend instead of C; Xcode's
-# clang still builds the host and links the app.
+# clang still builds the host and links the app. With --native, --linker builtin
+# links the app with Salam's own Mach-O linker against the SDK's .tbd files
+# instead of Xcode's ld; --linker system (the default) keeps Xcode's ld.
 #
 # --icon ICON.png (one square PNG, 1024 pixels is best) becomes the app icon.
 # It goes through an asset catalog compiled with actool; without actool the
@@ -98,6 +100,7 @@ CATEGORY=
 CONFIG=
 DRY=0
 NATIVE=0
+LINKER=system
 TEAM=
 PROFILE=
 IDENTITY=
@@ -114,6 +117,14 @@ while [ $# -gt 0 ]; do
         ;;
     --native)
         NATIVE=1
+        shift
+        ;;
+    --linker)
+        LINKER=$2
+        shift 2
+        ;;
+    --linker=*)
+        LINKER=${1#--linker=}
         shift
         ;;
     --device)
@@ -210,6 +221,19 @@ done
     echo "build-ios-app: no such file: $APP" >&2
     exit 2
 }
+case $LINKER in
+system) ;;
+builtin)
+    [ "$NATIVE" = 1 ] || {
+        echo "build-ios-app: --linker builtin needs --native" >&2
+        exit 2
+    }
+    ;;
+*)
+    echo "build-ios-app: --linker wants builtin or system, not '$LINKER'" >&2
+    exit 2
+    ;;
+esac
 if [ -z "$CONFIG" ] && [ -f "$(dirname "$APP")/salam.toml" ]; then
     CONFIG=$(dirname "$APP")/salam.toml
 fi
@@ -387,17 +411,20 @@ wants_permission() {
 }
 HOST_DEFS=
 HOST_LIBS=
+HOST_FWS=
 CONTACTS=0
 BLUETOOTH=0
 if uses_host_call salam_host_contacts || wants_permission contacts; then
     CONTACTS=1
     HOST_DEFS="$HOST_DEFS -DSALAM_HOST_CONTACTS=1"
     HOST_LIBS="$HOST_LIBS -framework Contacts"
+    HOST_FWS="$HOST_FWS Contacts"
 fi
 if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan || wants_permission bluetooth; then
     BLUETOOTH=1
     HOST_DEFS="$HOST_DEFS -DSALAM_HOST_BLUETOOTH=1"
     HOST_LIBS="$HOST_LIBS -framework CoreBluetooth"
+    HOST_FWS="$HOST_FWS CoreBluetooth"
 fi
 # shellcheck disable=SC2086
 $CC -O2 -fobjc-arc -Werror=unguarded-availability-new $HOST_DEFS $NATIVE_DEFS -c "$MOBILE/host/ios/salam_host.m" -o "$work/obj/salam_host_ios.o"
@@ -414,10 +441,34 @@ if [ "$DEVICE" = 0 ] && uses_host_call salam_host_secure_set; then
 PLIST
     SIM_ENT="-Wl,-sectcreate,__TEXT,__entitlements,$work/entitlements.plist"
 fi
-$CC -o "$OUT/App.app/App" "$work"/obj/*.o -lm \
-    -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore \
-    -framework AVFoundation -framework AudioToolbox -framework CoreLocation -framework PhotosUI \
-    -framework UserNotifications -framework Security -framework Network -framework LocalAuthentication $HOST_LIBS $SIM_ENT $NATIVE_LINK
+if [ "$LINKER" = builtin ]; then
+    set --
+    for obj in "$work"/obj/*.o; do
+        [ "$obj" = "$work/obj/salam_app.o" ] || set -- "$@" "--link-object=$obj"
+    done
+    for fw in UIKit Foundation CoreGraphics QuartzCore AVFoundation AudioToolbox CoreLocation PhotosUI \
+        UserNotifications Security Network LocalAuthentication $HOST_FWS; do
+        set -- "$@" "--link-object=$SYSROOT/System/Library/Frameworks/$fw.framework/$fw.tbd"
+    done
+    set -- "$@" "--link-object=$SYSROOT/usr/lib/libobjc.tbd" "--link-object=$SYSROOT/usr/lib/libSystem.tbd"
+    if [ "$DEVICE" = 1 ]; then
+        rt=$($CC -print-resource-dir)/lib/darwin/libclang_rt.ios.a
+    else
+        rt=$($CC -print-resource-dir)/lib/darwin/libclang_rt.iossim.a
+    fi
+    [ ! -f "$rt" ] || set -- "$@" "--link-object=$rt"
+    [ -z "$SIM_ENT" ] || set -- "$@" "--sectcreate=__TEXT,__entitlements,$work/entitlements.plist"
+    (
+        cd "$work"
+        SDKROOT=$SYSROOT "$SALAM" build "$APP" --ui=native --backend=native --target="$TRIPLE" \
+            --linker=builtin --entry=_salam_host_main --output="$OUT/App.app/App" --log-level=warn "$@"
+    )
+else
+    $CC -o "$OUT/App.app/App" "$work"/obj/*.o -lm \
+        -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore \
+        -framework AVFoundation -framework AudioToolbox -framework CoreLocation -framework PhotosUI \
+        -framework UserNotifications -framework Security -framework Network -framework LocalAuthentication $HOST_LIBS $SIM_ENT $NATIVE_LINK
+fi
 
 USAGE_KEYS=
 add_usage() {

@@ -43,6 +43,7 @@ struct TestFn:
     pub name: str = ""
     pub line: int = 0
     pub end_line: int = 0
+    pub throws: bool = false
 end
 
 struct TestFile:
@@ -54,6 +55,10 @@ struct TestFile:
     pub others: Vector<TestFn> = Vector {}
     pub bench: bool = false
     pub has_main: bool = false
+    pub main_at: int = -1
+    pub main_name: str = ""
+    pub setup: str = ""
+    pub teardown: str = ""
     pub has_testing: bool = false
     pub insert_at: int = 0
     pub parsed: bool = true
@@ -141,14 +146,6 @@ struct CaseRun:
     pub output: str = ""
 end
 
-func is_test_name(name: str): bool:
-    ret str.StartsWith(name, "test_") or str.StartsWith(name, "آزمون")
-end
-
-func is_bench_name(name: str): bool:
-    ret str.StartsWith(name, "bench_") or str.StartsWith(name, "محک")
-end
-
 func is_test_file_name(name: str): bool:
     ret str.EndsWith(name, "_test.salam") or str.EndsWith(name, ".test.salam")
 end
@@ -208,6 +205,22 @@ func dedupe_paths(sorted: Vector<str>): Vector<str>:
     ret out
 end
 
+func is_setup_name(name: str): bool:
+    ret str.Equals(name, "setup") or lp.IdentEqual(name, "آماده سازی")
+end
+
+func is_teardown_name(name: str): bool:
+    ret str.Equals(name, "teardown") or lp.IdentEqual(name, "پاک سازی")
+end
+
+func name_offset(text: str, from: int, name: str): int:
+    k := str.IndexFrom(text, name, from)
+    if k < 0 or k > from + 400:
+        ret -1
+    end
+    ret k
+end
+
 func param_count(a &: at.Ast, nid: int): int:
     mut n := 0
     each c in at.Get(a, nid).list:
@@ -254,11 +267,22 @@ func discover_tests(path: str, tf &: TestFile): bool:
         else n.kind == at.AST_FUNC_DEF:
             if str.Equals(n.name, "main") or lp.IdentEqual(n.name, entry):
                 tf.has_main = true
-            else is_test_name(n.name) and param_count(a, nid) == 0 and n.ty == 0:
+                tf.main_at = name_offset(tf.text, n.begin_index as int, n.name)
+                tf.main_name = n.name
+            else at.TestFuncKind(a, nid) == 1:
                 tf.fns.Push(
-                    TestFn { name = n.name, line = n.begin_line as int, end_line = n.end_line as int }
+                    TestFn {
+                        name = n.name,
+                        line = n.begin_line as int,
+                        end_line = n.end_line as int,
+                        throws = n.ty != 0
+                    }
                 )
-            else is_bench_name(n.name) and param_count(a, nid) == 0 and n.ty == 0:
+            else is_setup_name(n.name) and param_count(a, nid) == 0 and n.ty == 0:
+                tf.setup = n.name
+            else is_teardown_name(n.name) and param_count(a, nid) == 0 and n.ty == 0:
+                tf.teardown = n.name
+            else at.TestFuncKind(a, nid) == 2 and n.ty == 0:
                 tf.benches.Push(
                     TestFn { name = n.name, line = n.begin_line as int, end_line = n.end_line as int }
                 )
@@ -695,6 +719,12 @@ func test_harness(
     pk := tname(fa, "testing", "آزمایش") + "."
     imp := lp.Spelling(p, tok.TK_KW_IMPORT)
     mut text := tf.text
+    if tf.has_main and tf.main_at >= 0:
+        after := tf.main_at + str.Len(tf.main_name)
+        text = str.Substr(text, 0, tf.main_at) + "_salam_user_main" + str.Substr(
+            text, after, str.Len(text) - after
+        )
+    end
     if not tf.has_testing:
         word := imp + " " + tname(fa, "testing", "آزمایش") + " "
         at_i := test_line_start(text, tf.insert_at)
@@ -736,12 +766,26 @@ func test_harness(
         )
     end
     if_kw := lp.Spelling(p, tok.TK_KW_IF)
+    if str.Len(tf.setup) > 0:
+        str.BufAppend(b, "    " + tf.setup + "()\n")
+    end
     if tf.others.Len() > 0:
         str.BufAppend(
             b, "    " + if_kw + " " + pk + tname(fa, "BenchSkipped", "محک نادیده") + "():\n"
         )
         each o in tf.others:
-            str.BufAppend(b, "        " + o.name + "()\n")
+            if o.throws:
+                str.BufAppend(b, "        " + lp.Spelling(p, tok.TK_KW_TRY) + ":\n")
+                str.BufAppend(b, "            " + o.name + "()\n")
+                str.BufAppend(b, "        " + lp.Spelling(p, tok.TK_KW_CATCH) + " _salam_err:\n")
+                str.BufAppend(
+                    b,
+                    "            " + pk + tname(fa, "FailErr", "شکست با خطا") + "(_salam_err)\n"
+                )
+                str.BufAppend(b, "        " + lp.EndSpelling(p) + "\n")
+            else:
+                str.BufAppend(b, "        " + o.name + "()\n")
+            end
         end
         str.BufAppend(b, "    " + lp.EndSpelling(p) + "\n")
     end
@@ -778,6 +822,17 @@ func test_harness(
             )
             str.BufAppend(b, ind + "        " + f.name + "()\n")
             str.BufAppend(b, ind + "    " + lp.EndSpelling(p) + "\n")
+        else f.throws:
+            str.BufAppend(b, ind + "    " + lp.Spelling(p, tok.TK_KW_TRY) + ":\n")
+            str.BufAppend(b, ind + "        " + f.name + "()\n")
+            str.BufAppend(b, ind + "    " + lp.Spelling(p, tok.TK_KW_CATCH) + " _salam_err:\n")
+            str.BufAppend(
+                b,
+                ind + "        " + pk + tname(
+                    fa, "FailErr", "شکست با خطا"
+                ) + "(_salam_err)\n"
+            )
+            str.BufAppend(b, ind + "    " + lp.EndSpelling(p) + "\n")
         else:
             str.BufAppend(b, ind + "    " + f.name + "()\n")
         end
@@ -794,6 +849,9 @@ func test_harness(
                 fa, "CoverDump", "ذخیره پوشش"
             ) + "(" + salam_quote(cover_dump) + ")\n"
         )
+    end
+    if str.Len(tf.teardown) > 0:
+        str.BufAppend(b, "    " + tf.teardown + "()\n")
     end
     str.BufAppend(
         b,
@@ -2029,6 +2087,11 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
                 str.BufAppend(all_out, "--- FAIL: " + name + " (" + why + ")\n")
             end
             crashed++
+            if count > 1:
+                prior_bad++
+                resuming = false
+                continue
+            end
             each f in tf.fns:
                 if test_ended(opt.test_format, res.stdout, f.name):
                     prior_count++
@@ -2877,8 +2940,9 @@ pub func TestOne(opt &: Dr): int:
         write_report(opt, "fail", 0, 0, 1, "the file does not parse")
         ret brc != 0 ? brc : 1
     end
+    inline_ok := tf.main_at >= 0 and not has_golden(path)
     if opt.test_bench:
-        if tf.benches.Len() == 0 or tf.has_main:
+        if tf.benches.Len() == 0 or (tf.has_main and not inline_ok):
             write_report(opt, "nomatch", 0, 0, 0, "no benchmarks")
             ret 0
         end
@@ -2888,7 +2952,10 @@ pub func TestOne(opt &: Dr): int:
         ret run_unit_file(opt, path, tf, ex)
     end
     tf.others = tf.benches
-    if tf.fns.Len() > 0 and not (tf.has_main and has_golden(path)):
+    if tf.fns.Len() > 0 and (not tf.has_main or inline_ok):
+        ret run_unit_file(opt, path, tf, ex)
+    end
+    if tf.fns.Len() > 0 and not has_golden(path):
         if tf.has_main:
             io.EPrintln(
                 co.Format1(

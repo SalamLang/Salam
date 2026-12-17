@@ -26,8 +26,10 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
         }
         density = resources.displayMetrics.density
         applySavedBackground()
-        window.statusBarColor = Color.TRANSPARENT
-        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= 21) {
+            window.statusBarColor = Color.TRANSPARENT
+            window.navigationBarColor = Color.TRANSPARENT
+        }
         if (Build.VERSION.SDK_INT >= 28) {
             val lp = window.attributes
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -35,9 +37,11 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
         }
         view =SalamView(this)
         view.holder.addCallback(this)
-        view.setOnApplyWindowInsetsListener { _, insets ->
-            sendInsets(insets)
-            insets
+        if (Build.VERSION.SDK_INT >= 21) {
+            watchInsets()
+        } else {
+            Host.nativeInsets(0f, 0f, 0f, 0f, 0f)
+            watchKeyboard()
         }
         setContentView(view)
         showLastCrash()
@@ -138,6 +142,14 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
 
     @Suppress("DEPRECATION")
     private fun pushBars() {
+        if (Build.VERSION.SDK_INT < 16) {
+            if (immersive) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            }
+            return
+        }
         var flags =
             View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
                 View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
@@ -147,7 +159,8 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
         if (top && Build.VERSION.SDK_INT >= 23) flags = flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
         if (bottom && Build.VERSION.SDK_INT >= 26) flags = flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         if (immersive) {
-            flags = flags or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            flags = flags or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_FULLSCREEN
+            if (Build.VERSION.SDK_INT >= 19) flags = flags or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
         }
         window.decorView.systemUiVisibility = flags
     }
@@ -155,6 +168,26 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
     private fun isDark(c: Configuration): Boolean =
         (c.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 
+    private fun watchKeyboard() {
+        val root = window.decorView
+        root.viewTreeObserver.addOnGlobalLayoutListener {
+            val visible = android.graphics.Rect()
+            root.getWindowVisibleDisplayFrame(visible)
+            val covered = maxOf(0, root.height - visible.bottom)
+            val keyboard = if (covered > 100 * density) covered else 0
+            Host.nativeInsets(0f, 0f, 0f, 0f, keyboard.toFloat())
+        }
+    }
+
+    @android.annotation.TargetApi(21)
+    private fun watchInsets() {
+        view.setOnApplyWindowInsetsListener { _, insets ->
+            sendInsets(insets)
+            insets
+        }
+    }
+
+    @android.annotation.TargetApi(21)
     @Suppress("DEPRECATION")
     private fun sendInsets(insets: WindowInsets) {
         var top: Int

@@ -91,7 +91,9 @@ if [ "${1:-}" = "--worker" ]; then
 $cerrs"
         cfail=""
         jerrs=$(grep -c '"level":"error"' "$jobdir/j.err")
-        if [ "$jrc" != "$crc" ]; then
+        if grep -q '\]\[CODEGEN\]\[ERROR\]' "$jobdir/c.err"; then
+            cfail="a code generation error without a position"
+        elif [ "$jrc" != "$crc" ]; then
             cfail="json mode exits $jrc, plain mode $crc"
         elif [ "$crc" = 0 ] && [ "$jerrs" != 0 ]; then
             cfail="exit 0 with $jerrs errors in json"

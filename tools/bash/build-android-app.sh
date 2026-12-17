@@ -32,7 +32,7 @@
 # next launch, so a dark page does not start with a white frame.
 #
 # --version NAME and --build NUMBER set versionName and versionCode (1.0 and
-# 1 by default). --min-sdk (24 by default, 21 or more, the NDK floor) and --target-sdk (35 by
+# 1 by default). --min-sdk (24 by default, 14 (Android 4.0) or more) and --target-sdk (35 by
 # default) set the API levels. --orientation locks the screen to portrait or
 # landscape; auto, the default, follows the sensor. --category (game, social,
 # productivity, music, video, photo, news or maps; the other names are for iOS)
@@ -340,8 +340,8 @@ if [ -n "$BUILDNUM" ]; then
 fi
 if [ -n "$MINSDK" ]; then
     app_check_int --min-sdk "$MINSDK" build-android-app || exit 2
-    [ "$MINSDK" -ge 21 ] || {
-        echo "build-android-app: --min-sdk must be 21 or more" >&2
+    [ "$MINSDK" -ge 14 ] || {
+        echo "build-android-app: --min-sdk must be 14 (Android 4.0) or more" >&2
         exit 2
     }
 fi
@@ -425,6 +425,9 @@ if [ ! -d "$NDK" ] && [ "$NATIVE" = 1 ] && [ -n "$PACK" ]; then
     export SALAM_ANDROID_SYSROOT=$PACK
 fi
 [ -z "$PACK" ] || [ "$NATIVE" = 1 ] || [ -d "$NDK" ] || PACK=
+if [ "$NATIVE" = 1 ] && [ -n "$PACK" ] && [ "${MINSDK:-24}" -lt 21 ]; then
+    export SALAM_ANDROID_SYSROOT=$PACK
+fi
 [ -d "$NDK" ] || [ -n "$PACK" ] || {
     echo "build-android-app: no Android NDK; unpack one and set ANDROID_NDK_HOME, or install it in $SDK/ndk (sdkmanager \"ndk;28.2.13676358\")" >&2
     exit 1
@@ -570,7 +573,7 @@ XML
     </item>
 </layer-list>
 XML
-    for sf in values values-night; do
+    for sf in values-v21 values-night-v21; do
         sed -i.bak 's|</style>|        <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_icon</item>\
     </style>|' "$RES/$sf/styles.xml"
         rm -f "$RES/$sf/styles.xml.bak"
@@ -625,13 +628,23 @@ for abi in $ABIS; do
     )
     CC=$BIN/$clang-clang
     native=$NATIVE
-    if [ "$abi" = x86 ] && [ "$native" = 1 ] && [ ! -d "$NDK" ]; then
-        echo "build-android-app: the x86 ABI needs the NDK; drop it from --abis or install the NDK" >&2
-        exit 1
-    fi
+    tapi=${MINSDK:-24}
+    case $abi in
+    arm64-v8a | x86_64) [ "$tapi" -ge 21 ] || tapi=21 ;;
+    esac
     if [ "$abi" = x86 ] && [ "$native" = 1 ]; then
-        echo "build-android-app: --native does not build x86 yet; using the NDK compiler for it" >&2
-        native=0
+        if [ "${TARGETSDK:-35}" -ge 23 ] || [ "$tapi" -ge 23 ]; then
+            if [ ! -d "$NDK" ]; then
+                echo "build-android-app: the x86 ABI needs the NDK unless both --min-sdk and --target-sdk are below 23; drop it from --abi or install the NDK" >&2
+                exit 1
+            fi
+            if [ "$tapi" -lt 21 ]; then
+                echo "build-android-app: the NDK compiler cannot build x86 for Android before 5.0 with a --target-sdk of 23 or more; lower --target-sdk below 23" >&2
+                exit 1
+            fi
+            echo "build-android-app: --native builds x86 only when --min-sdk and --target-sdk are below 23 (it needs text relocations); using the NDK compiler for it" >&2
+            native=0
+        fi
     fi
     lib="$OUT/project/app/src/main/jniLibs/$abi"
     mkdir -p "$lib"
@@ -654,10 +667,20 @@ for abi in $ABIS; do
             exit 1
         }
         cp "$PACK/host/$abi/salam_host.o" "$PACK/host/$abi/salam_host_common.o" "$work/obj/"
+        if [ "${MINSDK:-24}" -lt 21 ] && [ -f "$PACK/host/$abi/salam_compat.o" ]; then
+            cp "$PACK/host/$abi/salam_compat.o" "$work/obj/"
+        fi
     else
-        "$CC" $OPT -fPIC $entry -c "$MOBILE/host/android/salam_host.c" -o "$work/obj/salam_host.o"
-        "$CC" $OPT -fPIC -c "$MOBILE/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
+        hostapi=21
+        case $abi in
+        armeabi-v7a | x86) [ "$native" = 0 ] || [ "${MINSDK:-24}" -ge 21 ] || hostapi=14 ;;
+        esac
+        "$CC" --target="${triple}$hostapi" $OPT -fPIC $entry -c "$MOBILE/host/android/salam_host.c" -o "$work/obj/salam_host.o"
+        "$CC" --target="${triple}$hostapi" $OPT -fPIC -c "$MOBILE/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
+        [ "$hostapi" = 21 ] || "$CC" --target="${triple}$hostapi" $OPT -fPIC -c "$MOBILE/host/android/salam_compat.c" -o "$work/obj/salam_compat.o"
     fi
+    compat=
+    [ ! -f "$work/obj/salam_compat.o" ] || compat=--link-object=$work/obj/salam_compat.o
     if [ "$native" = 0 ]; then
         "$CC" -shared -o "$lib/libsalamapp.so" "$work"/obj/*.o -landroid -llog -lm -ldl \
             -Wl,--gc-sections -Wl,-z,max-page-size=16384 $LDOPT
@@ -665,8 +688,8 @@ for abi in $ABIS; do
         (
             cd "$work"
             "$SALAM" build "$APP" --ui=native --backend=native --linker=builtin --lib \
-                --target="$triple${MINSDK:-24}" \
-                --link-object="$work/obj/salam_host.o" --link-object="$work/obj/salam_host_common.o" --output="$lib/libsalamapp.so" --log-level=warn
+                --target="$triple$tapi" \
+                --link-object="$work/obj/salam_host.o" --link-object="$work/obj/salam_host_common.o" $compat --output="$lib/libsalamapp.so" --log-level=warn
         )
         rm -f "$lib"/*.h
         [ "$STRIP" = 0 ] || [ ! -d "$NDK" ] || "$BIN/llvm-strip" --strip-unneeded "$lib/libsalamapp.so"

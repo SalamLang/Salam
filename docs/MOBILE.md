@@ -113,7 +113,7 @@ and `--size` one APK holds all three libraries and is 3,354,466 bytes; with
 | --- | --- | --- |
 | `--version 1.2.0` | `versionName` | `CFBundleShortVersionString` |
 | `--build 7` | `versionCode` | `CFBundleVersion` |
-| `--min-sdk 26` / `--min-ios 16.0` | `minSdk` (24 by default, 14 or more: Android 4.0 and later) | `MinimumOSVersion` and the compile target (15.0) |
+| `--min-sdk 26` / `--min-ios 16.0` | `minSdk` (24 by default, 14 or more: Android 4.0 and later) | `MinimumOSVersion` and the compile target (15.0 by default, 12.0 or more) |
 | `--target-sdk 35` | `targetSdk` | |
 | `--orientation portrait\|landscape\|auto` | `screenOrientation` | supported orientations |
 | `--category productivity` | `appCategory` (game, social, productivity, music, video, photo, news, maps) | `LSApplicationCategoryType` (also utilities, education, finance, health, lifestyle, travel, weather, business, entertainment, sports, books, food, reference) |
@@ -205,6 +205,24 @@ AppIcon asset catalog with actool, or written as loose PNG files when actool is 
 `--splash-color` and `--splash-icon` fill the `UILaunchScreen` dictionary through the same
 catalog; without them the launch screen is the system background.
 Needs a compiler built from the current tree.
+
+### Older iOS versions
+
+`--min-ios VERSION` takes 12.0 or newer; 12.0 is the oldest iOS that current
+Xcode builds for. Below 14.0 the launch screen is a small storyboard that
+ibtool compiles from `--splash-color` and `--splash-icon` (the
+`UILaunchScreen` dictionary only exists from iOS 14), and below 13.0 the app
+leaves out the scene manifest and runs from its app delegate, which is how
+iOS 12 starts every app. The host checks each newer call at runtime and
+falls back on older systems: the photo picker becomes `UIImagePickerController`
+before iOS 14, location and Bluetooth permission use the older status calls,
+the default background is white or black before iOS 13, and hardware key codes
+are not reported before iOS 13.4. The host is compiled with
+`-Werror=unguarded-availability-new`, so an unchecked newer call stops the
+build. The Arm simulator starts at iOS 14, so a simulator build always gets
+14.0 as its compile target. CI builds the smoke page for iOS 12.0 and runs it on
+the current simulator, which takes the app delegate path; no iOS 12 or 13
+system was run.
 
 ### Running on a phone
 

@@ -86,6 +86,7 @@ MOBILE=$ROOT/compiler/mobile
 [ -d "$MOBILE" ] || MOBILE=$ROOT/mobile
 . "$MOBILE/host/common/icons.sh"
 . "$MOBILE/host/common/app_config.sh"
+. "$MOBILE/host/android/sqlite.sh"
 
 : "${SALAM:=salam}"
 APP=
@@ -428,6 +429,25 @@ fi
 if [ "$NATIVE" = 1 ] && [ -n "$PACK" ] && [ "${MINSDK:-24}" -lt 21 ]; then
     export SALAM_ANDROID_SYSROOT=$PACK
 fi
+LEGACY=${SALAM_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}}/salam/android-sysroot
+STAGER=$ROOT/tools/bash/stage-android-sysroot.sh
+if [ "$NATIVE" = 1 ] && [ "${MINSDK:-24}" -lt 21 ] && [ -d "$NDK" ] && [ -z "${SALAM_ANDROID_SYSROOT:-}" ] &&
+    [ -f "$STAGER" ] && [ -f "$MOBILE/android/legacy-arm.syms" ]; then
+    key="$(cat "$STAGER" "$MOBILE"/android/legacy-*.syms | cksum | cut -d' ' -f1) $NDK"
+    if [ "$(cat "$LEGACY/stamp" 2>/dev/null)" != "$key" ]; then
+        echo "build-android-app: making the Android 4.0 C library stubs once, in $LEGACY" >&2
+        rm -rf "$LEGACY.new.$$"
+        sh "$STAGER" --no-sqlite "$LEGACY.new.$$" "$NDK" >/dev/null
+        printf '%s\n' "$key" >"$LEGACY.new.$$/stamp"
+        if [ "$(cat "$LEGACY/stamp" 2>/dev/null)" = "$key" ]; then
+            rm -rf "$LEGACY.new.$$"
+        else
+            [ ! -d "$LEGACY" ] || mv "$LEGACY" "$LEGACY.old.$$"
+            mv "$LEGACY.new.$$" "$LEGACY"
+            rm -rf "$LEGACY.old.$$"
+        fi
+    fi
+fi
 [ -d "$NDK" ] || [ -n "$PACK" ] || {
     echo "build-android-app: no Android NDK; unpack one and set ANDROID_NDK_HOME, or install it in $SDK/ndk (sdkmanager \"ndk;28.2.13676358\")" >&2
     exit 1
@@ -478,27 +498,6 @@ OUT=$(cd "$OUT" && pwd)
 base=$(basename "$APP" .salam)
 [ -n "$ID" ] || ID=app.salam.$(printf %s "$base" | tr -c 'A-Za-z0-9\n' '_' | tr '[:upper:]' '[:lower:]')
 [ -n "$NAME" ] || NAME=$base
-
-SQLITE_VERSION=3500400
-SQLITE_SHA256=1d3049dd0f830a025a53105fc79fd2ab9431aea99e137809d064d8ee8356b032
-
-fetch_sqlite() {
-    cache=${XDG_CACHE_HOME:-$HOME/.cache}/salam/sqlite-$SQLITE_VERSION
-    if [ ! -f "$cache/sqlite3.c" ]; then
-        mkdir -p "$cache"
-        zip=$cache/sqlite.zip
-        curl -fsSL -o "$zip" "https://www.sqlite.org/2025/sqlite-amalgamation-$SQLITE_VERSION.zip"
-        got=$(shasum -a 256 "$zip" | cut -d' ' -f1)
-        [ "$got" = "$SQLITE_SHA256" ] || {
-            echo "build-android-app: sqlite download does not match its checksum" >&2
-            rm -f "$zip"
-            exit 1
-        }
-        unzip -q -o -j "$zip" "sqlite-amalgamation-$SQLITE_VERSION/sqlite3.c" "sqlite-amalgamation-$SQLITE_VERSION/sqlite3.h" -d "$cache"
-        rm -f "$zip"
-    fi
-    echo "$cache"
-}
 
 rm -rf "$OUT/project"
 mkdir -p "$OUT/project"
@@ -627,6 +626,8 @@ for abi in $ABIS; do
             --output="$work/app" --log-level=warn
     )
     CC=$BIN/$clang-clang
+    xf=
+    [ "$abi" != x86 ] || [ "${MINSDK:-24}" -ge 24 ] || xf=-mstackrealign
     native=$NATIVE
     tapi=${MINSDK:-24}
     case $abi in
@@ -636,14 +637,14 @@ for abi in $ABIS; do
     mkdir -p "$lib"
     if [ "$native" = 0 ]; then
         for f in "$work"/.salam-build/*.c; do
-            "$CC" $OPT -w -fPIC -fno-strict-aliasing -ffunction-sections -fdata-sections \
+            "$CC" $OPT $xf -w -fPIC -fno-strict-aliasing -ffunction-sections -fdata-sections \
                 -Dmain=salam_app_main -I"$work/.salam-build" -c "$f" -o "$work/obj/$(basename "$f").o"
         done
     fi
     if [ "$native" = 0 ] && grep -q 'sqlite3_open' "$work"/.salam-build/*.c 2>/dev/null; then
-        sqlite_dir=$(fetch_sqlite)
-        "$CC" $OPT -fPIC -w -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -c \
-            "$sqlite_dir/sqlite3.c" -o "$work/obj/sqlite3.o"
+        sqlite_dir=$(fetch_sqlite build-android-app)
+        # shellcheck disable=SC2086
+        "$CC" $OPT $xf -fPIC -w $SQLITE_CFLAGS -c "$sqlite_dir/sqlite3.c" -o "$work/obj/sqlite3.o"
     fi
     entry=
     [ "$native" = 0 ] || entry=-Dsalam_app_main=main
@@ -653,6 +654,12 @@ for abi in $ABIS; do
             exit 1
         }
         cp "$PACK/host/$abi/salam_host.o" "$PACK/host/$abi/salam_host_common.o" "$work/obj/"
+        systri=${triple#armv7a-}
+        [ "$systri" = "$triple" ] || systri=arm-$systri
+        if grep -q 'sqlite3_open' "$work"/.salam-build/*.c 2>/dev/null && [ ! -f "$PACK/sysroot/usr/lib/$systri/libsqlite3.a" ]; then
+            echo "build-android-app: $PACK has no SQLite for $abi; make it again with tools/bash/stage-android-sysroot.sh, or install the NDK" >&2
+            exit 1
+        fi
         if [ "${MINSDK:-24}" -lt 21 ] && [ -f "$PACK/host/$abi/salam_compat.o" ]; then
             cp "$PACK/host/$abi/salam_compat.o" "$work/obj/"
         fi
@@ -661,9 +668,9 @@ for abi in $ABIS; do
         case $abi in
         armeabi-v7a | x86) [ "$native" = 0 ] || [ "${MINSDK:-24}" -ge 21 ] || hostapi=14 ;;
         esac
-        "$CC" --target="${triple}$hostapi" $OPT -fPIC $entry -c "$MOBILE/host/android/salam_host.c" -o "$work/obj/salam_host.o"
-        "$CC" --target="${triple}$hostapi" $OPT -fPIC -c "$MOBILE/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
-        [ "$hostapi" = 21 ] || "$CC" --target="${triple}$hostapi" $OPT -fPIC -c "$MOBILE/host/android/salam_compat.c" -o "$work/obj/salam_compat.o"
+        "$CC" --target="${triple}$hostapi" $OPT $xf -fPIC $entry -c "$MOBILE/host/android/salam_host.c" -o "$work/obj/salam_host.o"
+        "$CC" --target="${triple}$hostapi" $OPT $xf -fPIC -c "$MOBILE/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
+        [ "$hostapi" = 21 ] || "$CC" --target="${triple}$hostapi" $OPT $xf -fPIC -c "$MOBILE/host/android/salam_compat.c" -o "$work/obj/salam_compat.o"
     fi
     compat=
     [ ! -f "$work/obj/salam_compat.o" ] || compat=--link-object=$work/obj/salam_compat.o

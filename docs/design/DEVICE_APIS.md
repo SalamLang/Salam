@@ -125,6 +125,15 @@ compiler/mobile/host/ios/feature_<name>.m
   same system API again in each package.
 - A desktop target with no backend yet uses `none.salam` and reports
   `IsSupported() == false`.
+- When most of the desktop code is the same on the three systems, put the
+  `_os_*` functions in one `desktop.salam` and let `linux.salam`,
+  `windows.salam` and `macos.salam` define only small private helpers it
+  calls (`std/gui/device` does this with `_dk_*`).
+- `gui/device` is linked into every native page app, so a desktop backend
+  keeps its imports inside the platform `if` and adds no `link` line that a
+  minimal system lacks: the C backend links every `link` of every imported
+  package, used or not. Load optional system libraries at run time
+  (`LoadLibraryW`, `dlopen`) or run a system tool instead.
 
 ## Permissions
 

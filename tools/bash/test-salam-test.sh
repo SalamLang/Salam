@@ -227,9 +227,9 @@ cat cover.lcov
 step test cover --cover --backend=vm
 step test cover --cover --bench
 mkdir -p proj/tests/slow
-printf '[test]\ndirs = ["tests", "extra_test.salam"]\nexclude = ["tests/slow", "*_wip_test.salam"]\nbackend = "vm"\n' >proj/salam.toml
+printf '[test]\ndirs = ["tests", "extra_test.salam"]\nexclude = ["tests/slow", "*_wip_test.salam"]\nbackend = "vm"\nflags = ["--define=EXTRA"]\n' >proj/salam.toml
 printf 'func test_a():\n    testing.AssertEqInt(1, 1)\nend\n' >proj/tests/a_test.salam
-printf 'func test_slow():\n    testing.AssertEqInt(1, 2)\nend\n' >proj/tests/slow/b_test.salam
+printf 'if EXTRA:\n    const W := "extra"\nelse:\n    const W := "plain"\nend\n\nfunc test_slow():\n    testing.AssertEqStr(W, "plain")\nend\n' >proj/tests/slow/b_test.salam
 printf 'func test_wip():\n    testing.AssertEqInt(1, 2)\nend\n' >proj/tests/c_wip_test.salam
 printf 'func test_other():\n    testing.AssertEqInt(1, 2)\nend\n' >proj/other_test.salam
 printf 'func test_extra():\n    testing.AssertEqInt(2, 2)\nend\n' >proj/extra_test.salam
@@ -238,6 +238,7 @@ printf 'func test_extra():\n    testing.AssertEqInt(2, 2)\nend\n' >proj/extra_te
     step test --list
     step test
     step test other_test.salam --list
+    step test tests/slow/b_test.salam
     printf '[test]\nbackend = "bogus"\n' >salam.toml
     step test
 )

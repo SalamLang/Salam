@@ -47,9 +47,12 @@ flags = ["--ownership=error"]
 | `backend` | The backend to use when the command line gives no `--backend` |
 | `flags` | Compiler options for every test file, as on the command line |
 
-Without a `[test]` table, or when paths are given (`salam test tests/unit`),
-nothing changes. `--list` shows which files the table selects. Key names are
-English, as in the rest of the project file.
+`dirs` and `exclude` apply when no path is given: `salam test tests/unit`,
+`salam test app_test.salam:12` and `--rerun-failed` test what they name.
+`backend` and `flags` apply to every run started in the project folder, and a
+`--backend` on the command line wins. Without a `[test]` table nothing changes.
+`--list` shows which files the table selects. Key names are English, as in the
+rest of the project file.
 
 ## Three kinds of test file
 

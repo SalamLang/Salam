@@ -333,13 +333,48 @@ bench bench_add: 12.4 ns/op (8388608 runs)
 --- PASS: bench_add
 ```
 
-The whole body runs on every iteration, setup included, so keep the body to the
-work you want to time. `--run=NAME` picks benchmarks by name and
+Without help the whole body runs on every iteration, setup included. Two
+functions keep setup out of the measurement:
+
+- `testing.Loop()` (Persian `حلقه محک`): write the setup first, then
+  `until testing.Loop():` around the work. The body then runs once, and only the
+  loop is timed; `Loop` grows the count itself and prints the `bench` line.
+- `testing.BenchReset()` (Persian `بازنشانی زمان محک`): call it after the setup
+  in a body without `Loop`, and the time spent so far in that iteration is not
+  counted.
+
+```salam fragment
+func bench_sum():
+    v := make_numbers(10000)
+    defer v.Free()
+    until testing.Loop():
+        testing.AssertTrue(sum(v) > 0)
+    end
+end
+```
+
+`--run=NAME` picks benchmarks by name and
 `--format=teamcity` also emits a `buildStatisticValue` message per benchmark.
 Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
 (`vm`, `tree`) run the same code much slower.
 
-## Properties: `testing.Property`
+## Golden files: `testing.AssertGolden`
+
+`testing.AssertGolden(name, got)` (Persian `ادعای خروجی مرجع`) compares `got`
+with the file `testdata/<name>.golden` in the directory of the test file, and
+prints a line diff when they differ. Run the tests with `SALAM_TEST_UPDATE=1`
+(what `salam test --update` sets) to write the files instead; review the
+change with `git diff` and commit the files with the test.
+
+```salam fragment
+func test_render_report():
+    testing.AssertGolden("report", render(sample_rows()))
+end
+```
+
+A missing file fails the test with a hint to run with `--update`.
+
+## Properties: `testing.Property` and shrinking
 
 `testing` has a small seeded generator and a property runner that need no
 `Option` or `Result`:
@@ -350,8 +385,14 @@ Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
 | `testing.GenInt(lo, hi)`, `GenInt64(lo, hi)` | a number in `lo..hi` (both ends included) |
 | `testing.GenBool()` | `true` or `false` |
 | `testing.GenStr(maxlen)` | a string of at most `maxlen` printable ASCII characters |
+| `testing.GenText(maxlen)` | a string of at most `maxlen` characters mixing ASCII, Persian letters and digits, ZWNJ, punctuation, other scripts and emoji |
+| `testing.GenF64(lo, hi)` | a float in `lo..hi` (`hi` excluded) |
+| `testing.GenPick(v)` | one item of a non-empty `Vector<T>` |
 | `testing.GenInts(maxlen, lo, hi)` | a `Vector<int>` of at most `maxlen` numbers; the caller frees it |
 | `testing.Property(name, runs, prop)` | call `prop(case)` `runs` times, each time with a fresh seed derived from a base seed; the first `false` fails the test and names the case |
+| `testing.PropertyInt(name, runs, lo, hi, prop)` | call `prop(x)` with numbers in `lo..hi`; a failing number is shrunk toward the value of the range nearest 0 |
+| `testing.PropertyStr(name, runs, maxlen, prop)` | call `prop(s)` with `GenStr` strings; a failing string is shrunk by dropping characters and turning the rest into `a` |
+| `testing.PropertyInts(name, runs, maxlen, lo, hi, prop)` | call `prop(v)` with `GenInts` vectors; a failing vector is shrunk by removing items and then shrinking each number |
 
 ```salam fragment
 func test_reverse_twice():
@@ -364,7 +405,24 @@ end
 ```
 
 A failure prints the base seed. Set `SALAM_TEST_SEED=<n>` to run the same cases
-again. There is no shrinking: the failing case is not reduced.
+again. `Property` only knows the case number, because its function makes its
+own input. The typed variants generate the input themselves, so when a case
+fails they shrink it to a small input that still fails and print both:
+
+```text
+    sort_test.salam:9: property sum stays small falsified by [52, 98] (shrunk from [23, -35, 87, 75, -2, 28, 14, 63, 98]) at case 4 (rerun with SALAM_TEST_SEED=20260101)
+```
+
+```salam fragment
+func test_abs():
+    testing.PropertyInt("abs is never negative", 500, -1000, 1000, (x: int):
+        ret (x < 0 ? -x : x) >= 0
+    end)
+end
+```
+
+Shrinking calls the property again up to 2000 times. A `PropertyInts` property
+gets its own copy of each vector and may free it.
 
 ## Coverage: `--cover`
 

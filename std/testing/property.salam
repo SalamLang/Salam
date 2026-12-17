@@ -20,9 +20,14 @@ import str
 const _P_MOD := 2147483647 as i64
 const _P_MUL := 48271 as i64
 const _P_ALPHABET := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-.,:/"
+const _P_FA_LETTERS := "ابپتثجچحخدذرزژسشصضطظعغفقکگلمنوهیآأئؤءة"
+const _P_FA_DIGITS := "۰۱۲۳۴۵۶۷۸۹"
+const _P_OTHER := " .,،؛؟!«»-\u200c\n\téüßñ中文😀"
+const _P_SHRINK_BUDGET := 2000
 
 mut _pstate := 1 as i64
 mut _pbase := 20260101 as i64
+mut _pbudget := 0
 
 func gen_next(): i64:
     _pstate = _pstate * _P_MUL % _P_MOD
@@ -35,6 +40,168 @@ func gen_clamp_seed(seed: i64): i64:
         s = -s
     end
     ret s + 1
+end
+
+func prop_base(): i64:
+    env := os.Env("SALAM_TEST_SEED")
+    if str.Len(env) > 0:
+        ret conv.ParseIntOr(env, _pbase)
+    end
+    ret _pbase
+end
+
+func prop_fail(name: str, shown: str, first: str, k: int, base: i64):
+    mut msg := "property " + name + " falsified by " + shown
+    if not str.Equals(shown, first):
+        msg += " (shrunk from " + first + ")"
+    end
+    msg += " at case " + conv.FormatInt(k as i64) + " (rerun with SALAM_TEST_SEED=" +
+        conv.FormatInt(base) + ")"
+    report(msg)
+end
+
+func int_target(lo: int, hi: int): int:
+    if lo <= 0 and hi >= 0:
+        ret 0
+    end
+    ret lo > 0 ? lo : hi
+end
+
+func shrink_int(x: int, lo: int, hi: int, prop: func (int) bool): int:
+    target := int_target(lo, hi) as i64
+    mut cur := x as i64
+    mut budget := _P_SHRINK_BUDGET
+    mut progress := true
+    until progress and budget > 0:
+        progress = false
+        mut delta := cur - target
+        until delta != 0 and budget > 0 and not progress:
+            budget--
+            cand := cur - delta
+            if not prop(cand as int):
+                cur = cand
+                progress = true
+            else:
+                delta /= 2
+            end
+        end
+    end
+    ret cur as int
+end
+
+func pick_char(set: str): str:
+    ret set.CharAt(GenInt(0, set.CharCount() - 1))
+end
+
+func ints_without(v: Vector<int>, start: int, n: int): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    repeat v.Len() in i:
+        if i < start or i >= start + n:
+            out.Push(v.Get(i))
+        end
+    end
+    ret out
+end
+
+func ints_with(v: Vector<int>, at: int, x: int): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    repeat v.Len() in i:
+        out.Push(i == at ? x : v.Get(i))
+    end
+    ret out
+end
+
+func ints_copy(v: Vector<int>): Vector<int>:
+    ret ints_without(v, 0, 0)
+end
+
+func show_ints(v: Vector<int>): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, "[")
+    repeat v.Len() in i:
+        if i > 0:
+            str.BufAppend(b, ", ")
+        end
+        str.BufAppend(b, conv.FormatInt(v.Get(i) as i64))
+    end
+    str.BufAppend(b, "]")
+    ret str.BufStr(b)
+end
+
+func drop_chunks(start_v: Vector<int>, test: func (Vector<int>) bool): Vector<int>:
+    mut cur := ints_copy(start_v)
+    mut chunk := cur.Len() / 2
+    if chunk < 1:
+        chunk = 1
+    end
+    until chunk >= 1 and cur.Len() > 0 and _pbudget > 0:
+        mut removed := false
+        mut at := 0
+        until at + chunk <= cur.Len() and _pbudget > 0:
+            _pbudget--
+            cand := ints_without(cur, at, chunk)
+            if not test(cand.Copy()):
+                cur.Free()
+                cur = cand
+                removed = true
+            else:
+                cand.Free()
+                at += chunk
+            end
+        end
+        if not removed:
+            chunk /= 2
+        end
+    end
+    ret cur
+end
+
+func shrink_text(s: str, prop: func (str) bool): str:
+    cps := str.CodePoints(s)
+    _pbudget = _P_SHRINK_BUDGET
+    test := (v: Vector<int>):
+        ret prop(str.FromCodePoints(v))
+    end
+    mut cur := drop_chunks(cps, test)
+    cps.Free()
+    repeat cur.Len() in i:
+        if _pbudget > 0 and cur.Get(i) != 97:
+            _pbudget--
+            cand := ints_with(cur, i, 97)
+            if not test(cand.Copy()):
+                cur.Free()
+                cur = cand
+            else:
+                cand.Free()
+            end
+        end
+    end
+    out := str.FromCodePoints(cur)
+    cur.Free()
+    ret out
+end
+
+func shrink_ints(v: Vector<int>, lo: int, hi: int, prop: func (Vector<int>) bool): Vector<int>:
+    _pbudget = _P_SHRINK_BUDGET
+    mut cur := drop_chunks(v, prop)
+    target := int_target(lo, hi) as i64
+    repeat cur.Len() in i:
+        mut delta := (cur.Get(i) as i64) - target
+        until delta != 0 and _pbudget > 0:
+            _pbudget--
+            cand := ints_with(cur, i, ((cur.Get(i) as i64) - delta) as int)
+            if not prop(cand.Copy()):
+                cur.Free()
+                cur = cand
+                delta = (cur.Get(i) as i64) - target
+            else:
+                cand.Free()
+                delta /= 2
+            end
+        end
+    end
+    ret cur
 end
 
 @en "Seed"
@@ -112,6 +279,98 @@ pub func Property(name: str, runs: int, prop: func (int) bool):
             )
             ret
         end
+    end
+    _tpass++
+end
+
+@en "GenText"
+@fa "تولید متن"
+pub func GenText(maxlen: int): str:
+    n := GenInt(0, maxlen)
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    repeat n:
+        kind := GenInt(0, 9)
+        if kind < 3:
+            str.BufAppend(b, str.Substr(_P_ALPHABET, GenInt(0, str.Len(_P_ALPHABET) - 1), 1))
+        else kind < 7:
+            str.BufAppend(b, pick_char(_P_FA_LETTERS))
+        else kind == 7:
+            str.BufAppend(b, pick_char(_P_FA_DIGITS))
+        else kind == 8:
+            str.BufAppend(b, "\u200c")
+        else:
+            str.BufAppend(b, pick_char(_P_OTHER))
+        end
+    end
+    ret str.BufStr(b)
+end
+
+@en "GenF64"
+@fa "تولید اعشار"
+pub func GenF64(lo: f64, hi: f64): f64:
+    if hi <= lo:
+        ret lo
+    end
+    r := (gen_next() - 1) as f64 / ((_P_MOD - 1) as f64)
+    ret lo + (hi - lo) * r
+end
+
+@en "GenPick"
+@fa "انتخاب تصادفی"
+pub func GenPick<T>(v: Vector<T>): T:
+    ret v.Get(GenInt(0, v.Len() - 1))
+end
+
+@en "PropertyInt"
+@fa "ویژگی عدد"
+pub func PropertyInt(name: str, runs: int, lo: int, hi: int, prop: func (int) bool):
+    base := prop_base()
+    repeat runs in k:
+        Seed(base + (k as i64) * 7919)
+        x := GenInt(lo, hi)
+        if not prop(x):
+            small := shrink_int(x, lo, hi, prop)
+            prop_fail(name, conv.FormatInt(small as i64), conv.FormatInt(x as i64), k, base)
+            ret
+        end
+    end
+    _tpass++
+end
+
+@en "PropertyStr"
+@fa "ویژگی رشته"
+pub func PropertyStr(name: str, runs: int, maxlen: int, prop: func (str) bool):
+    base := prop_base()
+    repeat runs in k:
+        Seed(base + (k as i64) * 7919)
+        s := GenStr(maxlen)
+        if not prop(s):
+            small := shrink_text(s, prop)
+            prop_fail(name, quote(small), quote(s), k, base)
+            ret
+        end
+    end
+    _tpass++
+end
+
+@en "PropertyInts"
+@fa "ویژگی عددها"
+pub func PropertyInts(
+    name: str, runs: int, maxlen: int, lo: int, hi: int, prop: func (Vector<int>) bool
+):
+    base := prop_base()
+    repeat runs in k:
+        Seed(base + (k as i64) * 7919)
+        mut v := GenInts(maxlen, lo, hi)
+        if not prop(v.Copy()):
+            mut small := shrink_ints(v, lo, hi, prop)
+            prop_fail(name, show_ints(small), show_ints(v), k, base)
+            small.Free()
+            v.Free()
+            ret
+        end
+        v.Free()
     end
     _tpass++
 end

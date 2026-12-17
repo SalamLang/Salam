@@ -43,7 +43,12 @@ end
 ```
 
 - A test function takes no parameters and returns nothing.
-- A unit test file must not define `main`; the runner writes its own.
+- A unit test file may define `main` (see [Tests in the same file](#tests-in-the-same-file));
+  the runner renames it in the copy it compiles and calls the tests from its own.
+- A test may be declared `throw`; an error it throws fails it (see Failures).
+- Functions named `setup` and `teardown` (Persian: `آماده سازی`, `پاک سازی`), with no
+  parameters and no result, run once before the first test of the file and once
+  after the last.
 - `salam test --run=part` keeps the tests whose name contains `part`;
   `--run=^name$` matches exactly. See [Selecting tests](#selecting-tests).
 
@@ -107,7 +112,9 @@ end
   tests call are not reported either.
 - `main` never calls the tests, so the native and C backends leave them, and
   code that only they reach, out of the executable.
-- `salam test app.salam` runs them.
+- `salam test app.salam` runs them: it compiles a copy of the file in which
+  `main` is renamed, so the program's own `main` does not run. A file that also
+  has a golden `app.out` beside it is run as a program instead.
 - A `test_` function that takes parameters or returns a value is an ordinary
   function: when nothing calls it, it is still E066.
 
@@ -166,6 +173,9 @@ after the program:
 | `name.timeout` | Deadline in seconds, when there is no `TIMEOUT` directive |
 | `name.network`, `name.interactive` | Skip the test unless `SALAM_TEST_NETWORK=1` or `SALAM_TEST_INTERACTIVE=1` |
 | `name.posix` | Skip the test on Windows |
+| `name.redis` | Skip the test unless `SALAM_TEST_REDIS=1` (or `REDIS_OK=1`, which `run-tests.sh` sets when a Redis server answers on port 6379) |
+| `name.ipv6` | Skip the test when the host has no IPv6 loopback (`::1`) |
+| `name.x11` | Skip the test unless it runs on Linux with `DISPLAY` set |
 
 Before the comparison, carriage returns and trailing newlines are dropped from
 both sides and the version in a `<meta name="generator" content="Salam/...">`
@@ -278,7 +288,9 @@ salam test: shuffle seed 482913007
 
 `--shuffle=482913007` repeats that order, which is how a test that only fails
 after another one is found. `--count=N` runs the tests of each file N times in a
-row, to catch a flaky test or warm a cache.
+row, to catch a flaky test or warm a cache. With `--count` above 1, a test that
+crashes the program ends that file's run: it is reported as failed and the tests
+after it do not run.
 
 ## Assertions
 

@@ -130,6 +130,28 @@ step test subs --run=test_parent/one
 step test subs --run=other/fine --format=teamcity
 step test subs --skip=test_parent/two --verbose
 step test subs --skip=parent
+mkdir inline
+{
+    printf 'import testing\n\nfunc double(x: int): int:\n    ret x * 2\nend\n\n'
+    printf 'func setup():\n    println "setup ran"\nend\n\nfunc teardown():\n    println "teardown ran"\nend\n\n'
+    printf 'func test_double():\n    testing.AssertEqInt(double(4), 8)\nend\n\n'
+    printf 'func test_require() throw:\n    try testing.RequireTrue(double(1) == 3)\n    println "not reached"\nend\n\n'
+    printf 'func banner(): str:\n    ret "app"\nend\n\nfunc main:\n    println banner(), double(5)\nend\n'
+} >inline/app.salam
+step test inline/app.salam
+step test inline/app.salam --verbose
+step test inline/app.salam --backend=vm --run=double
+mkdir markers
+printf 'func main:\n    println "never"\nend\n' >markers/cache.salam
+printf 'never\n' >markers/cache.out
+: >markers/cache.redis
+printf 'func main:\n    println "never"\nend\n' >markers/window.salam
+printf 'never\n' >markers/window.out
+: >markers/window.x11
+(
+    unset REDIS_OK SALAM_TEST_REDIS DISPLAY
+    step test markers
+)
 mkdir golden
 printf 'func main:\n    println "one"\n    printerrln "two"\nend\n' >golden/hello.salam
 printf 'one\ntwo\n' >golden/hello.out
@@ -204,6 +226,10 @@ cd "$work/fa" || exit 1
 step test
 step test math_test.salam --format=json
 step test math_test.salam --skip=جمع
+mkdir inline
+cp "$root/tests/fa/basics/inline_tests.salam" inline/برنامه.salam
+printf '\nتابع آماده سازی():\n    سرچاپ "آماده"\nپایان\n' >>inline/برنامه.salam
+step test inline/برنامه.salam --verbose
 mkdir -p exp
 printf '// انتظار: سلام\nfunc main:\n    println "سلام"\nend\n' >exp/fa_expect.test.salam
 step test exp

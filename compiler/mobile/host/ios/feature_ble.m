@@ -376,9 +376,6 @@ int salam_host_ble_connect(const char *id)
             r = 1;
             return;
         }
-        if (old.peripheral != nil) {
-            [g_central cancelPeripheralConnection:old.peripheral];
-        }
         SalamBleLink *link = [SalamBleLink new];
         link.key = key;
         link.state = 1;

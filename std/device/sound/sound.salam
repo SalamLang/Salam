@@ -1,0 +1,506 @@
+@en "sound"
+@fa "صوت"
+package sound
+
+import audio
+import audio.wav
+import gui.device
+import math
+
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "Chunk"
+@fa "تکه"
+pub const Chunk := 4096
+
+mut _listening := false
+mut _voice := false
+mut _hook := (_s: Vector<i16>): ret end
+mut _hook_set := false
+mut _route_hook := (_r: Route): ret end
+mut _route_hook_set := false
+mut _route_seen := 0
+mut _interrupt_hook := (_down: bool): ret end
+mut _interrupt_hook_set := false
+mut _interrupt_seen := 0
+mut _last := Vector {} as Vector<i16>
+mut _buf := Vector {} as Vector<i16>
+mut _level := 0.0
+mut _rate := 0
+mut _channels := 0
+mut _recording := false
+mut _rec_path := ""
+mut _rec := Vector {} as Vector<i16>
+
+@en "State"
+@fa "وضعیت"
+pub enum State:
+    @en "Idle"
+    @fa "بیکار"
+    Idle, @en "Waiting"
+    @fa "منتظر"
+    Waiting, @en "Ready"
+    @fa "آماده"
+    Ready, @en "Denied"
+    @fa "رد شده"
+    Denied, @en "Failed"
+    @fa "ناموفق"
+    Failed
+end
+
+@en "Route"
+@fa "مسیر"
+pub enum Route:
+    @en "Default"
+    @fa "پیش‌فرض"
+    Default, @en "Speaker"
+    @fa "بلندگو"
+    Speaker, @en "Earpiece"
+    @fa "گوشی"
+    Earpiece, @en "Headset"
+    @fa "هدست"
+    Headset, @en "Bluetooth"
+    @fa "بلوتوث"
+    Bluetooth
+end
+
+func _state(n: int): State:
+    ret match n:
+        1: State.Waiting end
+        2: State.Ready end
+        3: State.Denied end
+        4: State.Failed end
+        else: State.Idle end
+    end
+end
+
+func _route(n: int): Route:
+    ret match n:
+        1: Route.Speaker end
+        2: Route.Earpiece end
+        3: Route.Headset end
+        4: Route.Bluetooth end
+        else: Route.Default end
+    end
+end
+
+func _route_code(r: Route): int:
+    ret match r:
+        Route.Speaker: 1 end
+        Route.Earpiece: 2 end
+        Route.Headset: 3 end
+        Route.Bluetooth: 4 end
+        else: 0 end
+    end
+end
+
+func _deliver(samples: Vector<i16>):
+    if samples.Len() == 0:
+        ret
+    end
+    _level = LevelOf(samples)
+    _last.Clear()
+    each s in samples:
+        _last.Push(s)
+    end
+    if _recording:
+        each s in samples:
+            _rec.Push(s)
+        end
+    end
+    if _hook_set:
+        _hook(samples)
+    end
+end
+
+func _on_host():
+    until _os_capture_read(_buf) > 0:
+        _deliver(_buf)
+    end
+    rs := _os_info(3)
+    if rs != _route_seen:
+        _route_seen = rs
+        if _route_hook_set:
+            _route_hook(_route(_os_info(2)))
+        end
+    end
+    is := _os_info(8)
+    if is != _interrupt_seen:
+        _interrupt_seen = is
+        if _interrupt_hook_set:
+            _interrupt_hook(_os_info(4) != 0)
+        end
+    end
+end
+
+func _listen():
+    if _listening:
+        ret
+    end
+    _listening = true
+    _route_seen = _os_info(3)
+    _interrupt_seen = _os_info(8)
+    device.Listen((): _on_host() end)
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می‌شود"
+pub func IsSupported(): bool:
+    ret _os_supported()
+end
+
+@en "SetVoiceMode"
+@fa "تنظیم حالت گفتگو"
+pub func SetVoiceMode(enabled: bool):
+    _voice = enabled
+end
+
+@en "VoiceMode"
+@fa "حالت گفتگو"
+pub func VoiceMode(): bool:
+    ret _voice
+end
+
+@en "StartCapture"
+@fa "شروع ضبط"
+pub func StartCapture(rate: int, channels: int): bool:
+    if rate < 8000 or rate > 48000 or channels < 1 or channels > 2:
+        ret false
+    end
+    _listen()
+    _rate = rate
+    _channels = channels
+    _level = 0.0
+    ret _os_capture_start(rate, channels, _voice)
+end
+
+@en "StopCapture"
+@fa "توقف ضبط"
+pub func StopCapture():
+    _s := _os_capture_stop()
+    _level = 0.0
+end
+
+@en "CaptureState"
+@fa "وضعیت ضبط"
+pub func CaptureState(): State:
+    ret _state(_os_info(0))
+end
+
+@en "IsCapturing"
+@fa "مشغول ضبط"
+pub func IsCapturing(): bool:
+    ret _os_info(0) == 2
+end
+
+@en "OnSamples"
+@fa "هنگام نمونه ها"
+pub func OnSamples(hook: func (Vector<i16>)):
+    _hook = hook
+    _hook_set = true
+    _listen()
+end
+
+@en "LastSamples"
+@fa "آخرین نمونه ها"
+pub func LastSamples(): Vector<i16>:
+    mut out := Vector {} as Vector<i16>
+    each s in _last:
+        out.Push(s)
+    end
+    ret out
+end
+
+@en "Level"
+@fa "سطح"
+pub func Level(): f64:
+    ret _level
+end
+
+@en "StartPlayback"
+@fa "شروع پخش"
+pub func StartPlayback(rate: int, channels: int): bool:
+    if rate < 8000 or rate > 48000 or channels < 1 or channels > 2:
+        ret false
+    end
+    _listen()
+    ret _os_play_start(rate, channels, _voice)
+end
+
+@en "Write"
+@fa "نوشتن"
+pub func Write(samples: Vector<i16>): int:
+    ret _os_play_write(samples)
+end
+
+@en "Buffered"
+@fa "بافر شده"
+pub func Buffered(): int:
+    ret _os_info(5)
+end
+
+@en "StopPlayback"
+@fa "توقف پخش"
+pub func StopPlayback():
+    _s := _os_play_stop()
+end
+
+@en "PlaybackState"
+@fa "وضعیت پخش"
+pub func PlaybackState(): State:
+    ret _state(_os_info(1))
+end
+
+@en "IsPlaying"
+@fa "مشغول پخش"
+pub func IsPlaying(): bool:
+    ret _os_info(1) == 2
+end
+
+@en "Underruns"
+@fa "کمبودها"
+pub func Underruns(): int:
+    ret _os_info(7)
+end
+
+@en "Dropped"
+@fa "دورریخته ها"
+pub func Dropped(): int:
+    ret _os_info(6)
+end
+
+@en "SetRoute"
+@fa "تنظیم مسیر"
+pub func SetRoute(r: Route): bool:
+    ret _os_route(_route_code(r))
+end
+
+@en "CurrentRoute"
+@fa "مسیر کنونی"
+pub func CurrentRoute(): Route:
+    ret _route(_os_info(2))
+end
+
+@en "OnRouteChange"
+@fa "هنگام تغییر مسیر"
+pub func OnRouteChange(hook: func (Route)):
+    _route_hook = hook
+    _route_hook_set = true
+    _listen()
+end
+
+@en "IsInterrupted"
+@fa "قطع شده"
+pub func IsInterrupted(): bool:
+    ret _os_info(4) != 0
+end
+
+@en "OnInterrupt"
+@fa "هنگام قطع"
+pub func OnInterrupt(hook: func (bool)):
+    _interrupt_hook = hook
+    _interrupt_hook_set = true
+    _listen()
+end
+
+@en "Feed"
+@fa "خوراندن"
+pub func Feed(samples: Vector<i16>):
+    _deliver(samples)
+end
+
+@en "StartRecording"
+@fa "شروع ضبط پرونده"
+pub func StartRecording(path: str, rate: int, channels: int): bool:
+    if path.Len() == 0:
+        ret false
+    end
+    _rec.Clear()
+    _rec_path = path
+    _recording = true
+    _rate = rate
+    _channels = channels
+    if not _os_supported():
+        ret true
+    end
+    if StartCapture(rate, channels):
+        ret true
+    end
+    _recording = false
+    ret false
+end
+
+@en "IsRecording"
+@fa "مشغول ضبط پرونده"
+pub func IsRecording(): bool:
+    ret _recording
+end
+
+@en "StopRecording"
+@fa "توقف ضبط پرونده"
+pub func StopRecording(): bool:
+    if not _recording:
+        ret false
+    end
+    _recording = false
+    if _os_supported():
+        _on_host()
+        StopCapture()
+    end
+    ok := SaveWav(_rec, _rate, _channels, _rec_path)
+    _rec.Clear()
+    ret ok
+end
+
+@en "RecordedSamples"
+@fa "نمونه های ضبط شده"
+pub func RecordedSamples(): int:
+    ret _rec.Len()
+end
+
+@en "LevelOf"
+@fa "سطح نمونه ها"
+pub func LevelOf(samples: Vector<i16>): f64:
+    n := samples.Len()
+    if n == 0:
+        ret 0.0
+    end
+    mut sum := 0.0
+    each s in samples:
+        v := (s as f64) / 32768.0
+        sum += v * v
+    end
+    ret math.Sqrt(sum / (n as f64))
+end
+
+@en "PeakOf"
+@fa "قله نمونه ها"
+pub func PeakOf(samples: Vector<i16>): f64:
+    mut peak := 0
+    each s in samples:
+        a := if s < 0: -(s as int) else: s as int end
+        if a > peak:
+            peak = a
+        end
+    end
+    ret (peak as f64) / 32768.0
+end
+
+@en "Resample"
+@fa "بازنمونه برداری"
+pub func Resample(samples: Vector<i16>, channels: int, from_rate: int, to_rate: int): Vector<i16>:
+    mut out := Vector {} as Vector<i16>
+    if channels < 1 or from_rate <= 0 or to_rate <= 0:
+        ret out
+    end
+    frames := samples.Len() / channels
+    if frames == 0:
+        ret out
+    end
+    if from_rate == to_rate:
+        repeat frames * channels in i:
+            out.Push(samples.Get(i))
+        end
+        ret out
+    end
+    count := ((frames as i64) * (to_rate as i64) / (from_rate as i64)) as int
+    step := (from_rate as f64) / (to_rate as f64)
+    repeat count in k:
+        pos := (k as f64) * step
+        mut i := pos as int
+        if i >= frames - 1:
+            i = frames - 1
+        end
+        frac := pos - (i as f64)
+        j := if i + 1 < frames: i + 1 else: i end
+        repeat channels in c:
+            a := samples.Get(i * channels + c) as f64
+            b := samples.Get(j * channels + c) as f64
+            v := a + (b - a) * frac
+            out.Push(math.Round(v) as i16)
+        end
+    end
+    ret out
+end
+
+@en "ToMono"
+@fa "به تک کاناله"
+pub func ToMono(samples: Vector<i16>, channels: int): Vector<i16>:
+    mut out := Vector {} as Vector<i16>
+    if channels < 1:
+        ret out
+    end
+    frames := samples.Len() / channels
+    repeat frames in f:
+        mut sum := 0
+        repeat channels in c:
+            sum += samples.Get(f * channels + c) as int
+        end
+        out.Push((sum / channels) as i16)
+    end
+    ret out
+end
+
+@en "ToClip"
+@fa "به قطعه"
+pub func ToClip(samples: Vector<i16>, rate: int, channels: int): audio.Clip:
+    if channels < 1:
+        ret audio.Clip {}
+    end
+    frames := samples.Len() / channels
+    mut c := audio.New(rate, channels, frames)
+    if audio.IsEmpty(c):
+        ret c
+    end
+    repeat frames in f:
+        repeat channels in ch:
+            audio.SetSample(c, f, ch, (samples.Get(f * channels + ch) as f64) / 32768.0)
+        end
+    end
+    ret c
+end
+
+@en "FromClip"
+@fa "از قطعه"
+pub func FromClip(c: audio.Clip): Vector<i16>:
+    mut out := Vector {} as Vector<i16>
+    if audio.IsEmpty(c):
+        ret out
+    end
+    repeat c.frames in f:
+        repeat c.channels in ch:
+            mut v := audio.Sample(c, f, ch) * 32768.0
+            if v > 32767.0:
+                v = 32767.0
+            end
+            if v < -32768.0:
+                v = -32768.0
+            end
+            out.Push(math.Round(v) as i16)
+        end
+    end
+    ret out
+end
+
+@en "SaveWav"
+@fa "ذخیره ویو"
+pub func SaveWav(samples: Vector<i16>, rate: int, channels: int, path: str): bool:
+    if rate <= 0 or channels < 1 or path.Len() == 0:
+        ret false
+    end
+    mut c := ToClip(samples, rate, channels)
+    ok := wav.SaveWAV(c, path)
+    audio.Free(c)
+    ret ok
+end

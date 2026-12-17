@@ -33,32 +33,63 @@ rm -rf "$OUT"
 mkdir -p "$OUT"
 for spec in aarch64:aarch64-linux-android:aarch64-linux-android:arm64-v8a \
     arm:arm-linux-androideabi:armv7a-linux-androideabi:armeabi-v7a \
-    x86_64:x86_64-linux-android:x86_64-linux-android:x86_64; do
+    x86_64:x86_64-linux-android:x86_64-linux-android:x86_64 \
+    i686:i686-linux-android:i686-linux-android:x86; do
     arch=${spec%%:*}
     rest=${spec#*:}
     tri=${rest%%:*}
     rest=${rest#*:}
     cc=${rest%%:*}
     abi=${rest#*:}
-    src=$LLVM/sysroot/usr/lib/$tri/$API
-    dst=$OUT/sysroot/usr/lib/$tri/$API
-    mkdir -p "$dst"
-    for f in libc.so libm.so libdl.so liblog.so libandroid.so \
-        crtbegin_so.o crtend_so.o crtbegin_dynamic.o crtend_android.o; do
-        cp "$src/$f" "$dst/"
+    for api in 21 $API; do
+        src=$LLVM/sysroot/usr/lib/$tri/$api
+        dst=$OUT/sysroot/usr/lib/$tri/$api
+        mkdir -p "$dst"
+        for f in libc.so libm.so libdl.so liblog.so libandroid.so \
+            crtbegin_so.o crtend_so.o crtbegin_dynamic.o crtend_android.o; do
+            cp "$src/$f" "$dst/"
+        done
     done
     for ver in "$LLVM"/lib/clang/*; do
         v=$(basename "$ver")
         lin=$OUT/lib/clang/$v/lib/linux
-        mkdir -p "$lin/$arch"
+        udir=$arch
+        [ "$arch" != i686 ] || udir=i386
+        mkdir -p "$lin/$udir"
         cp "$ver/lib/linux/libclang_rt.builtins-$arch-android.a" "$lin/"
-        cp "$ver/lib/linux/$arch/libunwind.a" "$lin/$arch/"
+        cp "$ver/lib/linux/$udir/libunwind.a" "$lin/$udir/"
     done
     host=$OUT/host/$abi
     mkdir -p "$host"
     CC=$LLVM/bin/${cc}$API-clang
-    "$CC" -O2 -fPIC -Dsalam_app_main=main -c "$MOBILE/host/android/salam_host.c" -o "$host/salam_host.o"
-    "$CC" -O2 -fPIC -c "$MOBILE/host/common/salam_host_common.c" -o "$host/salam_host_common.o"
+    hostapi=21
+    case $arch in arm | i686) hostapi=14 ;; esac
+    "$CC" --target="${cc}$hostapi" -O2 -fPIC -Dsalam_app_main=main -c "$MOBILE/host/android/salam_host.c" -o "$host/salam_host.o"
+    "$CC" --target="${cc}$hostapi" -O2 -fPIC -c "$MOBILE/host/common/salam_host_common.c" -o "$host/salam_host_common.o"
+    case $arch in
+    arm | i686)
+        "$CC" --target="${cc}14" -O2 -fPIC -c "$MOBILE/host/android/salam_compat.c" -o "$host/salam_compat.o"
+        list=$MOBILE/android/legacy-arm.syms
+        [ "$arch" != i686 ] || list=$MOBILE/android/legacy-x86.syms
+        old=$OUT/sysroot/usr/lib/$tri/14
+        mkdir -p "$old" "$OUT/work"
+        : >"$OUT/work/empty.c"
+        for crt in crtbegin_so.o crtend_so.o crtbegin_dynamic.o crtend_android.o; do
+            "$CC" --target="${cc}14" -c "$OUT/work/empty.c" -o "$old/$crt"
+        done
+        for lib in libc libm libdl liblog libandroid; do
+            awk -v lib="$lib" '$1 == lib {
+                size = $4 < 1 ? 1 : $4
+                if ($2 == "F") printf "void %s(void) {}\n", $3
+                else if ($2 == "o") printf "__attribute__((weak)) char %s[%d] = {1};\n", $3, size
+                else printf "char %s[%d] = {1};\n", $3, size
+            }' "$list" >"$OUT/work/$lib.c"
+            "$CC" --target="${cc}14" -shared -nostdlib -fno-builtin -w -fPIC \
+                -Wl,-soname,"$lib.so" -Wl,--hash-style=both -o "$old/$lib.so" "$OUT/work/$lib.c"
+        done
+        ;;
+    esac
 done
+rm -rf "$OUT/work"
 cp "$LLVM/NOTICE" "$OUT/NOTICE" 2>/dev/null || cp "$NDK/NOTICE" "$OUT/NOTICE" 2>/dev/null || true
 echo "staged $OUT ($(du -sk "$OUT" | cut -f1) KiB)"

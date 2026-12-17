@@ -1312,6 +1312,16 @@ static void photo_finish(NSString *path)
     salam_host_post(SALAM_EV_DEVICE, 3, 0, 0, 0, 0, NULL);
 }
 
+static void photo_dismissed(void)
+{
+    pthread_mutex_lock(&g_dev_mu);
+    int pending = g_photo_state == 1;
+    pthread_mutex_unlock(&g_dev_mu);
+    if (pending) {
+        photo_finish(nil);
+    }
+}
+
 static NSString *save_jpeg(UIImage *img, NSString *prefix)
 {
     NSData *d = img != nil ? UIImageJPEGRepresentation(img, 0.92) : nil;
@@ -1335,7 +1345,7 @@ static CLAuthorizationStatus location_status(CLLocationManager *m)
 #pragma clang diagnostic pop
 }
 
-@interface SalamDevice : NSObject <CLLocationManagerDelegate, UNUserNotificationCenterDelegate, PHPickerViewControllerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate>
+@interface SalamDevice : NSObject <CLLocationManagerDelegate, UNUserNotificationCenterDelegate, PHPickerViewControllerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate, UIPopoverPresentationControllerDelegate>
 @property(strong, nonatomic) CLLocationManager *lm;
 @end
 
@@ -1420,6 +1430,16 @@ static SalamDevice *g_dev;
     [picker dismissViewControllerAnimated:YES completion:nil];
     UIImage *img = info[UIImagePickerControllerOriginalImage];
     photo_finish(save_jpeg(img, picker.sourceType == UIImagePickerControllerSourceTypeCamera ? @"cap" : @"pick"));
+}
+
+- (void)popoverPresentationControllerDidDismissPopover:(UIPopoverPresentationController *)popover
+{
+    photo_dismissed();
+}
+
+- (void)presentationControllerDidDismiss:(UIPresentationController *)controller
+{
+    photo_dismissed();
 }
 
 - (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker
@@ -1587,6 +1607,11 @@ static int bt_auth_state(void)
     case CBPeripheralManagerAuthorizationStatusDenied:
     case CBPeripheralManagerAuthorizationStatusRestricted:
         return 2;
+    case CBPeripheralManagerAuthorizationStatusNotDetermined:
+        if (@available(iOS 13.0, *)) {
+            return 0;
+        }
+        return 1;
     default:
         return 1;
     }
@@ -1870,6 +1895,7 @@ int salam_host_photo_request(int camera)
                 p.popoverPresentationController.sourceView = top.view;
                 p.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(top.view.bounds), CGRectGetMidY(top.view.bounds), 1, 1);
                 p.popoverPresentationController.permittedArrowDirections = 0;
+                p.popoverPresentationController.delegate = g_dev;
             }
             [top presentViewController:p animated:YES completion:nil];
         }

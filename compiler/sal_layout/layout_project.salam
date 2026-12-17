@@ -24,6 +24,8 @@ include src "../source.salam"
 include at "../ast.salam"
 include sm "../semantic/semantic.salam"
 include tok "../token.salam"
+include lx "../lexer/lexer.salam"
+include lp "../langpack.salam"
 
 mut g_lo_project := false
 mut g_lo_proj_dir := ""
@@ -618,6 +620,48 @@ func lo_proj_import(ex &: LoExpand, a &: at.Ast, base_dir: str):
     sm.LayoutSetOutsideComponents(outside)
 end
 
+func lo_proj_changes(next: str): bool:
+    ret str.Equals(next, "=") or str.Equals(next, "+=") or str.Equals(next, "-=") or
+        str.Equals(next, "*=") or str.Equals(next, "/=") or str.Equals(next, "%=") or
+        str.Equals(next, "&=") or str.Equals(next, "|=") or str.Equals(next, "^=") or
+        str.Equals(next, "<<=") or str.Equals(next, ">>=") or str.Equals(next, "++") or
+        str.Equals(next, "--") or str.Equals(next, ".") or str.Equals(next, "[")
+end
+
+// Takes out of `names` every one that `path` may change: assigned, grown,
+// indexed, passed by reference or bound to an input.
+func lo_proj_drop_changed(path: str, names &: Vector<str>):
+    mut sf := src.New()
+    base := lp.Load("en")
+    if base == lp.LP_NONE or not src.Load(path, sf):
+        ret
+    end
+    quiet := lg.New(lg.LOG_OFF, false)
+    mut toks := tok.StreamNew(path)
+    was := lg.PauseRecord()
+    _ok := lx.Run(quiet, lx.Detect(sf, base), sf, toks)
+    lg.ResumeRecord(was)
+    mut words := Vector {} as Vector<str>
+    defer words.Free()
+    each t in toks.toks:
+        words.Push(t.lexeme)
+    end
+    tok.StreamFree(toks)
+    repeat words.Len() in i:
+        mut k := names.Len() - 1
+        until k >= 0:
+            if str.Equals(words.Get(i), names.Get(k)) and
+                ((i + 1 < words.Len() and lo_proj_changes(words.Get(i + 1))) or
+                (i > 0 and str.Equals(words.Get(i - 1), "&")) or
+                (i > 1 and str.Equals(words.Get(i - 1), "=") and
+                (str.Equals(words.Get(i - 2), "bind") or str.Equals(words.Get(i - 2), "پیوند")))):
+                names.Set(k, "")
+            end
+            k--
+        end
+    end
+end
+
 pub func ProjectComponentNames(base_dir: str):
     if not lo_proj_shaped(base_dir):
         ret
@@ -655,6 +699,60 @@ end
 
 pub func SetSingleFile(enabled: bool):
     g_lo_single_file = enabled
+end
+
+// The page state of main.salam that nothing in the project ever changes. A
+// build reads it as a constant, so a component cannot use it.
+pub func ProjectFixedState(root: str, out &: Vector<str>):
+    mut a := at.NewAst()
+    defer at.FreeAst(a)
+    mut prog := 0
+    was := lg.PauseRecord()
+    _pack := lo_focus_parse(a, pth.PathNormalize(pth.PathJoin(root, "main.salam")), prog)
+    lg.ResumeRecord(was)
+    if prog == 0:
+        ret
+    end
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Get(a, at.Child(a, prog, i))
+        if d.kind != at.AST_LAYOUT_BLOCK:
+            continue
+        end
+        repeat at.ChildCount(a, at.Child(a, prog, i)) in j:
+            v := at.Get(a, at.Child(a, at.Child(a, prog, i), j))
+            if v.kind == at.AST_VAR_DECL and v.is_mut:
+                out.Push(str.Clone(v.name))
+            end
+        end
+    end
+    if out.Len() == 0:
+        ret
+    end
+    g_lo_proj_seen.Clear()
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    lo_proj_list(root, "", 0, files)
+    each role in ["components", "pages", "server", "stores"]:
+        dir := pth.PathJoin(root, role)
+        if os.IsDir(dir):
+            lo_proj_list(dir, role + "/", 0, files)
+        end
+    end
+    files.Push("main.salam")
+    each rel in files:
+        lo_proj_drop_changed(sm.ResolveImport(root, rel), out)
+    end
+    mut kept := Vector {} as Vector<str>
+    defer kept.Free()
+    each n in out:
+        if str.Len(n) > 0:
+            kept.Push(n)
+        end
+    end
+    out.Clear()
+    each n in kept:
+        out.Push(n)
+    end
 end
 
 pub func ProjectSharedNames(root: str, target: str, out &: Vector<str>):

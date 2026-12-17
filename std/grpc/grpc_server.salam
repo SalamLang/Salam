@@ -138,6 +138,34 @@ func _send_trailers(slot: i64):
     http2.SendTrailers(_conn, c.stream_id, hl)
 end
 
+func _next_call(last: int): int:
+    mut guard := 0
+    until guard < GRPC_MAX_FRAMES:
+        mut next := 0
+        each st in _conn.streams.items:
+            if st.got_headers and st.id > last and (next == 0 or st.id < next): next = st.id end
+        end
+        if next > 0: ret next end
+        if _conn.goaway: ret http2.H2_POLL_ERROR end
+        if http2.Poll(_conn) == http2.H2_POLL_ERROR: ret http2.H2_POLL_ERROR end
+        guard++
+    end
+    ret http2.H2_POLL_ERROR
+end
+
+func _drop_streams(last: int):
+    mut i := 0
+    until i < _conn.streams.items.Len():
+        st := _conn.streams.items.Get(i)
+        if st.id <= last:
+            compress.BufFree(st.data)
+            _gone := _conn.streams.items.RemoveAt(i)
+        else:
+            i++
+        end
+    end
+end
+
 @en "NewServer"
 @fa "سرور جدید"
 pub func NewServer(port: int): Server:
@@ -325,10 +353,12 @@ pub func ServeConn(fd: i64): int:
         ret 0
     end
     mut handled := 0
+    mut last := 0
     mut guard := 0
     until guard < GRPC_MAX_FRAMES:
-        sid := http2.AwaitAnyHeaders(_conn, GRPC_MAX_FRAMES)
+        sid := _next_call(last)
         if sid == http2.H2_POLL_ERROR: break end
+        last = sid
         st := http2.StreamAt(_conn, sid)
         path := http2.HeadersGet(st.headers, ":path")
         slot := _alloc_call()
@@ -346,6 +376,7 @@ pub func ServeConn(fd: i64): int:
         end
         _send_trailers(slot as i64)
         _release_call(slot)
+        _drop_streams(last)
         handled++
         if _conn.goaway: break end
         guard++

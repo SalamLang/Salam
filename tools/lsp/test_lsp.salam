@@ -167,6 +167,51 @@ func main:
 end
 `
 
+const LENS_SRC := `import testing
+
+func double(x: int): int:
+    ret x * 2
+end
+
+func test_double():
+    testing.AssertEqInt(double(2), 4)
+end
+
+func test_throws() throw:
+    testing.AssertEqInt(double(1), 2)
+end
+
+func bench_double():
+    _x := double(3)
+end
+
+func test_helper(n: int): int:
+    ret n
+end
+
+func main:
+    println double(5)
+    println test_helper(1)
+end
+`
+
+const LENS_FA_SRC := `تابع دوبرابر(x: صحیح): صحیح:
+    برگشت x * 2
+پایان
+
+تابع آزمون دوبرابر():
+    سرچاپ دوبرابر(2)
+پایان
+
+تابع محک دوبرابر():
+    _x := دوبرابر(3)
+پایان
+
+تابع ریشه:
+    سرچاپ دوبرابر(5)
+پایان
+`
+
 const FA_EQ_SRC := `تابع ریشه:
     ن := 1
     اگر ن == 1:
@@ -3009,6 +3054,73 @@ func router_files(s: Server):
     s.notify("textDocument/didClose", doc_id(xuri))
 end
 
+func run_lenses(s: Server, uri: str, path: str): Vector<str>:
+    lens := res(s.request("textDocument/codeLens", doc_id(uri)))
+    mut out := Vector {} as Vector<str>
+    repeat jlen(lens) in i:
+        c := jget(jidx(lens, i), "command")
+        cmd := jstr(jget(c, "command"))
+        if cmd == "":
+            continue
+        end
+        args := jget(c, "arguments")
+        mut item := jstr(jget(c, "title")) + " " + cmd
+        if jlen(args) > 0:
+            item = item + " " + jstr(jidx(args, 1))
+            if jstr(jidx(args, 0)) != path:
+                item = item + " wrong path " + jstr(jidx(args, 0))
+            end
+        end
+        out.Push(item)
+    end
+    ret out
+end
+
+func code_lenses(exe: str):
+    mut s := start_std(exe)
+    _i := initialize(
+        s,
+        json.Str(uri_of(g_root)),
+        "{}",
+        `"clientInfo":{"name":"Visual Studio Code"},"initializationOptions":{"testLenses":true}`
+    )
+    path := g_root + "/tests/lsp/qf/inline_lenses.salam"
+    uri := uri_of(path)
+    did_open(s, uri, LENS_SRC)
+    d := jget(s.diagnostics(uri), "diagnostics")
+    check("lens: inline test functions are not unused", jlen(d) == 0, dump(d))
+    mut want := Vector {} as Vector<str>
+    want.Push("Run test salam.runTest test_double")
+    want.Push("Run test salam.runTest test_throws")
+    want.Push("Run benchmark salam.runBenchmark bench_double")
+    want.Push("Run salam.run")
+    got := run_lenses(s, uri, path)
+    check("lens: run lenses on tests, benchmarks and main", joined(got) == joined(want), joined(got))
+    s.notify("textDocument/didClose", doc_id(uri))
+
+    fpath := g_root + "/tests/lsp/qf/inline_lenses_fa.salam"
+    furi := uri_of(fpath)
+    did_open(s, furi, LENS_FA_SRC)
+    fd := jget(s.diagnostics(furi), "diagnostics")
+    check("lens: Persian inline tests are not unused", jlen(fd) == 0, dump(fd))
+    mut fwant := Vector {} as Vector<str>
+    fwant.Push("Run test salam.runTest آزمون دوبرابر")
+    fwant.Push("Run benchmark salam.runBenchmark محک دوبرابر")
+    fwant.Push("Run salam.run")
+    fgot := run_lenses(s, furi, fpath)
+    check("lens: Persian test and benchmark lenses", joined(fgot) == joined(fwant), joined(fgot))
+    s.notify("textDocument/didClose", doc_id(furi))
+    _c := s.stop()
+
+    mut o := start_std(exe)
+    _oi := initialize(o, json.Str(uri_of(g_root)), "{}", `"clientInfo":{"name":"Visual Studio Code"}`)
+    did_open(o, uri, LENS_SRC)
+    _od := o.diagnostics(uri)
+    ogot := run_lenses(o, uri, path)
+    check("lens: no test lenses unless the client asks", joined(ogot) == "[Run salam.run]", joined(ogot))
+    _oc := o.stop()
+end
+
 func main:
     g_root = find_root()
     g_std = g_root + "/std"
@@ -3061,6 +3173,7 @@ func main:
 
     switch_lint(exe)
     project(exe)
+    code_lenses(exe)
     component_diagnostics(exe)
     memory_stays_flat(exe)
     pull_and_colors(exe)

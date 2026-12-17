@@ -19,6 +19,7 @@ import str
 include lg "../logger.salam"
 include co "../sal_core.salam"
 include pth "../sal_path.salam"
+include sm "../semantic/semantic.salam"
 include lv "../llvmgen/llvmgen.salam"
 include nl "../nativelink/nativelink.salam"
 
@@ -112,14 +113,58 @@ func android_newest_ndk(sdk: str, arch: str): str:
     ret android_sysroot_of(base + "/" + best, arch)
 end
 
+func android_legacy_arch(arch: str): bool:
+    ret str.Equals(arch, "arm") or str.Equals(arch, "i686")
+end
+
+func android_dir_api(dir: str): int:
+    ret pth.PathBase(dir).ToInt()
+end
+
+func android_packs(): Vector<str>:
+    mut v := Vector {} as Vector<str>
+    each root in [os.Env("SALAM_MOBILE_ROOT"), sm.GetStdlibRoot()]:
+        if str.Len(root) > 0:
+            v.Push(root + "/mobile/android-sysroot")
+            v.Push(root + "/compiler/mobile/android-sysroot")
+        end
+    end
+    v.Push(cache_root() + "/salam/android-sysroot")
+    ret v
+end
+
 func android_sysroot(o: lv.Options, arch: str): str:
+    ret android_sysroot_for(o, arch, 21)
+end
+
+func android_sysroot_for(o: lv.Options, arch: str, api: int): str:
     if str.Len(o.sysroot) > 0:
         r := android_sysroot_of(o.sysroot, arch)
         if str.Len(r) > 0:
             ret r
         end
     end
-    each name in ["SALAM_ANDROID_SYSROOT", "SALAM_ANDROID_NDK", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "ANDROID_NDK"]:
+    pinned := os.Env("SALAM_ANDROID_SYSROOT")
+    if str.Len(pinned) > 0:
+        r1 := android_sysroot_of(pinned, arch)
+        if str.Len(r1) > 0:
+            ret r1
+        end
+    end
+    packs := android_packs()
+    defer packs.Free()
+    if api < 21 and android_legacy_arch(arch):
+        each pk in packs:
+            r4 := android_sysroot_of(pk, arch)
+            if str.Len(r4) > 0:
+                d4 := android_lib_dir(r4, arch, api)
+                if str.Len(d4) > 0 and android_dir_api(d4) < 21:
+                    ret r4
+                end
+            end
+        end
+    end
+    each name in ["SALAM_ANDROID_NDK", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "ANDROID_NDK"]:
         env := os.Env(name)
         if str.Len(env) > 0:
             r2 := android_sysroot_of(env, arch)
@@ -147,7 +192,26 @@ func android_sysroot(o: lv.Options, arch: str): str:
             ret r3
         end
     end
+    each pk2 in packs:
+        r5 := android_sysroot_of(pk2, arch)
+        if str.Len(r5) > 0:
+            ret r5
+        end
+    end
     ret ""
+end
+
+func android_prebuilt(triple: str, spec: str): str:
+    if not str.Contains(triple, "linux-android"):
+        ret ""
+    end
+    arch := tri_arch(triple)
+    sr := android_sysroot_for(lv.Options {}, arch, android_api(triple))
+    if str.Len(sr) == 0:
+        ret ""
+    end
+    p := sr + "/usr/lib/" + android_tri(arch) + "/lib" + spec + ".a"
+    ret os.Exists(p) ? p : ""
 end
 
 func android_lib_dir(sr: str, arch: str, api: int): str:
@@ -240,11 +304,7 @@ func android_link_check(triple: str, o: lv.Options, shared: bool, why &: str): b
         )
         ret false
     end
-    if shared and str.Equals(arch, "i686") and android_api(triple) >= 23:
-        why = "the built-in linker cannot build an Android shared library for 32-bit x86 yet: it would need text relocations, which Android refuses to load"
-        ret false
-    end
-    sr := android_sysroot(o, arch)
+    sr := android_sysroot_for(o, arch, android_api(triple))
     if str.Len(sr) == 0:
         why = "the built-in linker needs the Android NDK (set ANDROID_NDK_HOME or SALAM_ANDROID_NDK, or pass --sysroot), and none was found"
         ret false
@@ -278,7 +338,10 @@ func android_link_check(triple: str, o: lv.Options, shared: bool, why &: str): b
             kind = o.link_kinds.Get(i)
         end
         if str.Len(glibc_lib(dirs, spec, kind)) == 0:
-            why = co.Format1("the built-in linker could not find library '%s'", co.ArgStr(spec))
+            why = co.Format1(
+                "the built-in linker could not find library '%s' for Android; the folder made by tools/bash/stage-android-sysroot.sh carries SQLite",
+                co.ArgStr(spec)
+            )
             ret false
         end
     end
@@ -293,10 +356,19 @@ func native_link_android_as(
     lgr: lg.Logger, obj: str, out: str, o: lv.Options, triple: str, shared: bool
 ): int:
     arch := tri_arch(triple)
-    sr := android_sysroot(o, arch)
+    sr := android_sysroot_for(o, arch, android_api(triple))
     dir := android_lib_dir(sr, arch, android_api(triple))
     dirs := android_dirs(o, dir, sr, arch)
     defer dirs.Free()
+    lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "Android C library: " + dir)
+    if android_api(triple) < 21 and android_legacy_arch(arch) and android_dir_api(dir) >= 21:
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_WARN,
+            "no Android 4.0 C library stubs were found, so calls to functions older phones lack are not caught; make them with tools/bash/stage-android-sysroot.sh DIR and set SALAM_ANDROID_SYSROOT=DIR"
+        )
+    end
     mut l := nl.New()
     if g_icf:
         nl.SetIcf(l)
@@ -310,6 +382,7 @@ func native_link_android_as(
         nl.SetDynamic(l, android_interp(arch))
         nl.SetPie(l)
     end
+    nl.CtorsAsInitArray(l)
     nl.SetRelroPad(l)
     nl.SetMinPageSize(l, ANDROID_PAGE)
     if android_api(triple) < 23:

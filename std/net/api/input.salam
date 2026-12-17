@@ -284,6 +284,16 @@ func _raw_is(s: str, a: int, e: int, lit: str): bool:
     ret true
 end
 
+func _num_is(s: str, n: int, p: int, lit: str): bool:
+    if p < 0: ret false end
+    e := _num_end(s, n, p)
+    if e - p != lit.Len(): ret false end
+    repeat lit.Len() in i:
+        if _byte(s, p + i) != _byte(lit, i): ret false end
+    end
+    ret true
+end
+
 func _find(s: str, n: int, p: int, key: str): int:
     if p < 0 or p >= n or _byte(s, p) != 123: ret -1 end
     mut i := _ws(s, n, p + 1)
@@ -413,12 +423,14 @@ func _parse_node(sc &: _Schema, s: str, n: int, p: int): int:
         te := _str_end(s, n, t)
         if _raw_is(s, t, te, "string"):
             nd.kind = _K_STR
-            if _find(s, n, p, "maxLength") >= 0: nd.kind = _K_CHAR end
+            if _num_is(s, n, _find(s, n, p, "maxLength"), "1") and _num_is(s, n, _find(s, n, p, "minLength"), "1"):
+                nd.kind = _K_CHAR
+            end
         else _raw_is(s, t, te, "integer"):
             nd.kind = _K_INT
             f := _find(s, n, p, "format")
             if f >= 0 and _raw_is(s, f, _str_end(s, n, f), "int64"): nd.wide = true end
-            if _find(s, n, p, "minimum") >= 0: nd.unsigned = true end
+            if _num_is(s, n, _find(s, n, p, "minimum"), "0"): nd.unsigned = true end
         else _raw_is(s, t, te, "number"):
             nd.kind = _K_NUM
         else _raw_is(s, t, te, "boolean"):
@@ -851,7 +863,7 @@ func _check_val(c: _Call*, sc: _Schema*, ni: int, s: str, a: int, e: int, path: 
         mem.Free(np2 as void*)
         its.Free()
     else k == _K_MAP or k == _K_OBJ:
-        if ch != 123:
+        if ch != 123 or (k == _K_OBJ and not c.in_part and _up_def(sc, nd.def)):
             _fault(c, path, "type", "")
             ret
         end
@@ -900,7 +912,9 @@ func _check_obj(c: _Call*, sc: _Schema*, di: int, mems &: Vector<_Mem>, path: st
             if not m.bad:
                 f := _path_join(path, pr.name)
                 n2 := _path_join(np, pr.name)
+                c.in_part = m.from == _FROM_PART
                 _check_val(c, sc, pr.node, m.text, m.a, m.b, f, n2, req, 1)
+                c.in_part = false
                 mem.Free(f as void*)
                 mem.Free(n2 as void*)
             end
@@ -921,7 +935,9 @@ func _check_obj(c: _Call*, sc: _Schema*, di: int, mems &: Vector<_Mem>, path: st
             inner_present.Push(ep.name + "." + ip.name)
             if not m.bad:
                 n2 := ep.name + "." + ip.name
+                c.in_part = m.from == _FROM_PART
                 _check_val(c, sc, ip.node, m.text, m.a, m.b, ip.name, n2, req, 1)
+                c.in_part = false
                 mem.Free(n2 as void*)
             end
             continue
@@ -1114,7 +1130,17 @@ func _read_pairs(c: _Call*, sc: _Schema*, d: _Def, raw: str, from: int, mems &: 
     defer _free_strs(keys)
     mut vals := Vector {} as Vector<str>
     defer _free_strs(vals)
+    mut raws := Vector {} as Vector<bool>
+    defer raws.Free()
     _pairs(raw, keys, vals)
+    ret _read_kv(c, sc, d, keys, vals, raws, from, mems)
+end
+
+func _is_raw(raws: Vector<bool>, i: int): bool:
+    ret i < raws.Len() and raws.Get(i)
+end
+
+func _read_kv(c: _Call*, sc: _Schema*, d: _Def, keys: Vector<str>, vals: Vector<str>, raws: Vector<bool>, from: int, mems &: Vector<_Mem>): str:
     repeat keys.Len() in i:
         key := keys.Get(i)
         mut first := true
@@ -1123,10 +1149,10 @@ func _read_pairs(c: _Call*, sc: _Schema*, d: _Def, raw: str, from: int, mems &: 
         end
         if not first or (from == _FROM_QUERY and _is_lang_key(key)): continue end
         if _taken(mems, key): ret "duplicate_key" end
-        mut group := Vector {} as Vector<str>
+        mut group := Vector {} as Vector<int>
         mut j := i
         until j < keys.Len():
-            if keys.Get(j) == key: group.Push(vals.Get(j)) end
+            if keys.Get(j) == key: group.Push(j) end
             j++
         end
         ni := _node_for(c, sc, d, key)
@@ -1137,7 +1163,13 @@ func _read_pairs(c: _Call*, sc: _Schema*, d: _Def, raw: str, from: int, mems &: 
         if is_arr:
             str.BufAppendChar(b, 91)
             repeat group.Len() in g:
-                piece := _coerce(sc, sc.nodes.Get(ni).item, group.Get(g), ok)
+                gi := group.Get(g)
+                mut piece := ""
+                if _is_raw(raws, gi):
+                    piece = str.Clone(vals.Get(gi))
+                else:
+                    piece = _coerce(sc, sc.nodes.Get(ni).item, vals.Get(gi), ok)
+                end
                 if ok:
                     if g > 0: str.BufAppendChar(b, 44) end
                     str.BufAppend(b, piece)
@@ -1149,8 +1181,10 @@ func _read_pairs(c: _Call*, sc: _Schema*, d: _Def, raw: str, from: int, mems &: 
         else group.Len() > 1:
             _fault(c, key, "duplicate", "")
             ok = false
+        else _is_raw(raws, group.Get(0)):
+            str.BufAppend(b, vals.Get(group.Get(0)))
         else:
-            piece := _coerce(sc, ni, group.Get(0), ok)
+            piece := _coerce(sc, ni, vals.Get(group.Get(0)), ok)
             str.BufAppend(b, piece)
             mem.Free(piece as void*)
         end
@@ -1175,21 +1209,6 @@ func _has_fault(c: _Call*, field: str): bool:
     ret false
 end
 
-func _media(ct: str): int:
-    n := ct.Len()
-    a := _ws(ct, n, 0)
-    mut e := a
-    until e < n and _byte(ct, e) != 59 and _byte(ct, e) != 32:
-        e++
-    end
-    if e == a: ret 1 end
-    t := str.Lower(ct.Substr(a, e - a))
-    defer mem.Free(t as void*)
-    if t == "application/json" or t.EndsWith("+json"): ret 1 end
-    if t == "application/x-www-form-urlencoded": ret 2 end
-    ret 0
-end
-
 func _form_on(): bool:
     each f in _cfg.formats:
         if f == "form": ret true end
@@ -1199,19 +1218,49 @@ end
 
 func _read_body(c: _Call*, sc: _Schema*, d: _Def, mems &: Vector<_Mem>): str:
     h := c.h
+    kind := _media(http.Header(h, "Content-Type"))
+    mut limit := _body_limit
+    if kind == _MT_MULTIPART:
+        limit = _body_limit + _upload_limit
+        if limit < 0: limit = 2147483647 end
+    end
+    if http.BodyLen(h) > limit: ret "body_too_large" end
+    dec := http.DecodeBody(h, limit)
+    if dec == 413: ret "body_too_large" end
+    if dec != 0: ret "unsupported_media_type" end
     n := http.BodyLen(h)
-    if n > _body_limit: ret "body_too_large" end
     if n == 0: ret "" end
+    if kind == _MT_MULTIPART and _form_on():
+        ret _read_parts(c, sc, d, mems)
+    end
+    if kind == _MT_MSGPACK and _fmt_on("msgpack"):
+        mut ok := false
+        text := _from_msgpack(http.BodyBytes(h), n, ok)
+        if not ok: ret "malformed_body" end
+        ret _read_json(_own(c, text), mems)
+    end
     body := http.Body(h)
     p := _ws(body, n, 0)
     if p >= n: ret "" end
-    kind := _media(http.Header(h, "Content-Type"))
-    if kind == 2 and _form_on():
+    if kind == _MT_FORM and _form_on():
         raw := body.Substr(p, n - p)
         defer mem.Free(raw as void*)
         ret _read_pairs(c, sc, d, raw, _FROM_BODY, mems)
     end
-    if kind != 1: ret "unsupported_media_type" end
+    if kind == _MT_XML and _fmt_on("xml"):
+        mut ok := false
+        text := _from_xml(c, sc, body, ok)
+        if not ok: ret "malformed_body" end
+        ret _read_json(_own(c, text), mems)
+    end
+    if kind != _MT_JSON: ret "unsupported_media_type" end
+    ret _read_json(body, mems)
+end
+
+func _read_json(body: str, mems &: Vector<_Mem>): str:
+    n := body.Len()
+    p := _ws(body, n, 0)
+    if p >= n: ret "" end
     if _byte(body, p) != 123: ret "malformed_body" end
     mut got := Vector {} as Vector<_Mem>
     e := _members(body, n, p, got)
@@ -1395,13 +1444,14 @@ func _is_rule_code(code: str): bool:
 end
 
 func _validate<T>(_v: T): Vector<Error>:
-    ret Vector {}
+    ret Validate(_v)
 end
 
 @en "Read"
 @fa "خواندن ورودی"
 pub func Read<T>(req: Request, out &: T, required: str) throw:
     c := req.st as _Call*
+    if _late(c): throw Fail(504, "timeout") end
     sc := _schema_for(json.SchemaEnvelope(out))
     root := sc.nodes.Get(sc.root)
     if root.kind != _K_OBJ or root.def < 0:

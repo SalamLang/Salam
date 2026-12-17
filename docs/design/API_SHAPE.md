@@ -246,8 +246,8 @@ The file path is the URL; the function name is the HTTP method.
 | `routes/users/index.salam`              | `/users`                  |
 | `routes/users/[id].salam`               | `/users/:id`              |
 | `routes/users/[id]/posts.salam`         | `/users/:id/posts`        |
-| `routes/news/[[category]]/[slug].salam` | `/news/:category?/:slug`  |
-| `routes/docs/[[topic]].salam`           | `/docs/:topic?`           |
+| `routes/news/([category])/[slug].salam` | `/news/:category?/:slug`  |
+| `routes/docs/([topic]).salam`           | `/docs/:topic?`           |
 | `routes/files/[...path].salam`          | `/files/*path`            |
 | `routes/v2/users/index.salam`           | `/v2/users`               |
 
@@ -271,13 +271,13 @@ as in `pages/`, so each file can have its own `Get`.
 
 ### Optional segments
 
-`[[name]]` makes a segment optional, as a filename or as a folder name, so it
+`([name])` makes a segment optional, as a filename or as a folder name, so it
 can sit in the middle of a path. The compiler registers one concrete route for
 each form, so the router itself does not change and matching stays a table
 lookup:
 
 ```
-routes/news/[[category]]/[slug].salam
+routes/news/([category])/[slug].salam
     /news/:category/:slug
     /news/:slug
 ```
@@ -288,7 +288,12 @@ routes/news/[[category]]/[slug].salam
 - A fixed file wins over a parameter: `routes/news/latest.salam` answers
   `/news/latest`.
 - Two forms that match the same addresses are E368, as in
-  `/[[a]]/[[b]]/[slug]`, where `/x/hello` could mean either.
+  `/([a])/([b])/[slug]`, where `/x/hello` could mean either.
+- `([name])` is the only optional form, in `routes/` and in `pages/`; a
+  file or folder named `[[name]]` is an invalid name (E284). `([...rest])` is
+  an optional rest: the route also answers without it.
+- Windows, macOS and Linux all allow `(`, `)`, `[` and `]` in filenames;
+  quote such paths in a shell: `salam new route 'news/([category])'`.
 
 ### The rest of the path
 
@@ -583,10 +588,20 @@ fail, so it is written with `try`:
 email := try text as Email
 ```
 
-A `as` to a validated type without `try` is E139 (an unmarked throwing call),
+A `as` to a validated type without `try` is E155 (an unmarked throwing call),
 with a hint that names the type. Inside the type's own body `as` does not
 check, so its methods can build values. So a function that takes an `Email`
 can trust it; the check is part of the type, not only of the edge of the API.
+
+A constant that passes needs no `try` (`"a@b.co" as Email`), and a constant
+that fails is E369 at build time. A struct literal does not convert a plain
+value on its own: a validated field is filled with `as`, like any distinct
+type. `Validate(v)` checks a whole value (a validated type, a struct, a
+`Vector` of them) and returns every failure as a `Vector<Error>`; the API
+layer uses it after decoding. It has no record of which keys were sent, so it
+treats a field as set when it differs from its default; the layer that decodes
+the body applies the "key present" rule below. See
+[VALIDATED_TYPES.md](VALIDATED_TYPES.md).
 
 ### Several fields: the input
 
@@ -998,11 +1013,15 @@ changes, so the numbers are kept in `rpc.lock`, written by the compiler and
 committed:
 
 ```
-CreateUser.name = 1
-CreateUser.email = 2
-CreateUser.age = 3
-CreateUser.password = 4
+CreateUser.name = 1 string
+CreateUser.email = 2 string
+CreateUser.age = 3 int32
+CreateUser.tags = 4 string repeated
+CreateUser.password = 5 string reserved
 ```
+
+Each line keeps the field's protobuf type too, so a type change can be found
+without the old source.
 
 - A new field gets the next free number.
 - A removed field's number is kept as `reserved` and is never given again.
@@ -1206,6 +1225,81 @@ with `http.Own`. Messages come from the built-in table and are not copied.
 invalid inputs, three languages, JSON and gRPC) and fails when the resident
 set grows by more than 1 MB.
 
+What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
+
+- The generated code is one virtual file, `.salam-api.salam` next to
+  `main.salam`. `salam routes --source` prints it, and `SALAM_API_DUMP=1`
+  prints it during a check or build. Diagnostics in it point at that file.
+- `try req.Input() as T` becomes a call to a helper per input type,
+  `__api_in_N(req)`, which builds `T {}` and calls
+  `api.Read(req, v, "<required>")`. `req.Auth() as T` becomes
+  `__api_au_N(req)`, which calls `api.AuthGet`. The helpers are compiler
+  written, so E028 and the struct rules do not apply to their `T {}`.
+- The required list holds the JSON key of every field with no default that is
+  not optional, `+Name` for every `use` embed, and nested keys as
+  `address.city` and `items[].qty`.
+- `__api_w_N(ctx)` is the wrapper of one handler and method; `__api_g_N` runs
+  a Guard and `__api_f_N` writes a Problem, both only when something in the
+  chain can throw.
+- When `main.salam` has no `main`, a `main` is generated, in this order:
+  `api.Configure` with salam.toml; the `--openapi`/`--proto` writer (below);
+  `log.StartAsync` when `access_log` is on; `Config` from the environment;
+  `locales/`; `Start()`; the router with `__salam_api_register(r)`,
+  `api.TrailingSlash(r)`, `api.MountOps(r, (): ret Ready() end)` (or
+  `(): ret true end`), `api.MountJsonRpc(r, jsonrpc_path)` and
+  `api.MountDocs(r, docs, __salam_api_spec())`; `api.UseProto` when gRPC is
+  on; `HOST` and `PORT`; `api.RunGrpc` (port from `[rpc] port`, or
+  `GRPC_PORT`); then `Stop()` and `log.StopAsync()` on SIGINT or SIGTERM.
+  Persian hook names are `آغاز`, `آمادگی` and `توقف`.
+- `salam run` and `salam build` with no file find the generated `main`:
+  an API project's `main.salam` needs no `main` of its own.
+- The prefix is joined into each route when it is compiled, by the rule of
+  `api.JoinPrefix` (one slash between them), since it comes from salam.toml.
+- `config.salam` with `pub struct Config` (Persian `پیکربندی`) becomes the
+  global `config` (Persian `تنظیمات`), filled by
+  `api.ConfigFromEnv(env_prefix, config, "<required>")` with the required
+  list of `api.Read`. A missing or wrong variable stops the start with
+  `salam: configuration is not valid: ...`, exit 1. With your own `main`,
+  call it yourself.
+- `rpc/<file>.salam` is the service named after the file (`users` is
+  `Users`, `user_accounts` is `UserAccounts`); each `pub func` taking
+  `req: Request` is a method `Service.Method` (a space in a Persian name
+  becomes `_`). Its wrapper is the HTTP one with
+  `api.BeginRpc(ctx, "Service.Method")`, registered with `api.RpcMethod`.
+  `"rpc:Service"` and `"rpc:Service.Method"` keys of `[middleware]` apply,
+  after `"*"`. `salam routes` lists the methods as `rpc` rows after the
+  routes.
+- `[rpc]`: `transports` (default `["jsonrpc"]`), `jsonrpc_path` (default
+  `/rpc`), `port` (default 50051) and `package`. The schema text of section
+  9 is written from the inputs and outputs (`str` string, `int` int32,
+  `i64` int64, `f64` double, `bool`, `Vector` repeated, `HashMap` map, a
+  struct a message, `api.Page<T>` a message `TPage`, a field with a default
+  or `T?` optional, no input or no result `Empty`), merged with `rpc.lock`
+  by the rules of `api.LockMerge`, and kept as `__API_SCHEMA` and
+  `__API_LOCK`. A check or a build writes `rpc.lock` back when gRPC is on or
+  the file exists. An incompatible change, and with gRPC on a type with no
+  protobuf form (a `Vector` of `Vector`s), is E375.
+- `__salam_api_spec()` builds the OpenAPI document with `api.NewDoc` (the
+  package name and version) and one `api.DocRoute` per route form, or
+  `swagger.Route` with `DocInput`, `DocOutput`, `DocNoResult` and
+  `DocErrors` when a handler has no input or no result. The required
+  string is the one given to `api.Read`; a Guard adds 401 and 403 and
+  `rate_limit` 429 to the errors. `[api] docs = ""` leaves `/_docs` out.
+- `salam build --openapi=FILE --proto=FILE` builds, then runs the program
+  once with `SALAM_API_OPENAPI` and `SALAM_API_PROTO` set; the generated
+  `main` writes the files and exits before it reads `Config` or listens.
+  It needs a build for the computer it runs on.
+- In a Persian project the generated code calls the Persian names of
+  `net/api`, `net/router`, `net/http`, `net/http/swagger`, `os`,
+  `os/signal`, `time`, `conv`, `io` and `log`.
+- Not yet: freeing the decoded input when the call ends. The handler gets
+  the decoded strings and may keep them (in `store/`, in a cache, in its
+  result), so freeing them at `End` is not safe without knowing that
+  nothing kept them.
+- The access log writes an rpc call as one line with `method=RPC`, the
+  method name and its protocol, in place of the local path:
+  `method=RPC rpc=Users.GetUser protocol=grpc status=200 ms=0 lang=en`.
+
 The runtime part is a new std package `net/api` (Persian `رابط‌برنامه`, one
 word with a half space, as `وب‌سوکت`): `Request`, `Response`, `Problem`,
 `Page`, `Paging`, `Upload`, `File`, `Fail`, `FieldError`, `Invalid`, the
@@ -1216,7 +1310,8 @@ languages, and tests in English and Persian.
 ### The runtime: `net/api` as built
 
 The package is `std/net/api` (`api.salam`, `state.salam`, `messages.salam`,
-`errors.salam`, `input.salam`, `output.salam`). What the generated code calls:
+`errors.salam`, `input.salam`, `output.salam`, `edge.salam`, `formats.salam`,
+`upload.salam`, `ops.salam`). What the generated code calls:
 
 ```salam
 api.Configure(s: api.Settings)
@@ -1277,8 +1372,207 @@ api.StatusOf(e: Error): int
 - `std/i18n` gained `PluralCategory(lang, n)`, `Negotiate(header,
   available)` and `NativeDigits(s, lang)`; the router's `*name` captures
   the rest of the path, and swagger writes it as `{name}`.
-- Not done yet: `access_log`, `timeout`, `etag`, `upload_limit` and
-  `[api.compression]` are read into `Settings` but have no effect yet.
+
+#### Settings at work
+
+`edge.salam`, `formats.salam`, `upload.salam` and `ops.salam` make every
+field of `Settings` do something. New calls for the generated `main` and
+for handlers:
+
+```salam
+req.Context(): ctx.Context
+api.JoinPrefix(prefix: str, pattern: str): str
+api.TrailingSlash(r &: router.Router)
+api.MountDocs(r &: router.Router, path: str, spec: str)
+api.MountOps(r &: router.Router, ready: func () bool)
+api.MetricsText(): str
+api.ConfigFromEnv<T>(prefix: str, out &: T, required: str) throw
+```
+
+- `Settings.ops` (`[api.ops]`) holds `health` (`/_health`), `ready`
+  (`/_ready`) and `metrics` (empty, so off). The generated `main` should
+  call `api.Configure` first, then register the routes with
+  `api.JoinPrefix(prefix, pattern)`, then call `api.TrailingSlash(r)`,
+  `api.MountOps(r, (): ret Ready() end)` (or `(): ret true end` when the
+  project has no `Ready`) and `api.MountDocs(r, docs, spec)`. Today it
+  calls only `api.Configure`; making these calls, and reading the
+  `ops.*` keys of `salam.toml`, is still to do in the compiler.
+- `access_log` writes one line per call with `log.InfoKV("api", ...)`:
+  method, path, status, ms, id and lang. The line goes through `std/log`,
+  so a server should call `log.StartAsync` to keep the write off the call.
+- `timeout` sets a deadline at `Begin`. The handler cannot be interrupted;
+  `req.Context()` is cancelled at the deadline (built on the first call,
+  freed by `End`), and `Read`, `Send` and `SendNone` answer 504 `timeout`
+  once it has passed. An error thrown after the deadline keeps its own
+  status.
+- `etag` gives a 200 answer to GET or HEAD a weak `W/"<len>-<fnv>"` tag of
+  the encoded body (before compression). `If-None-Match` with a list, `*`
+  or `W/` tags gets 304 with no body.
+- `[api.compression]` compresses answers with `http.CompressBody`: the
+  offer is `encodings` (empty means br, zstd, gzip, deflate), `min_size`
+  is parsed as a size, and `skip` matches a path exactly or as a prefix
+  when it ends with `*`. Types that do not compress well (MessagePack) are
+  sent as they are. Error answers are compressed too. A request body with
+  `Content-Encoding` is decoded by `http.DecodeBody` before it is read,
+  and `body_limit` counts the decoded size (413 above it, 415 for an
+  unknown encoding).
+- Formats. Input: JSON always; `form` adds urlencoded and multipart,
+  `msgpack` and `xml` add those. Anything else is 415. Output follows
+  `Accept` with q values and specificity, ties go to JSON: JSON always,
+  and MessagePack, XML and CSV when listed in `formats`; 406 when nothing
+  fits. The converters work on the marshalled JSON in one pass: XML has a
+  `<response>` root with `<item>` for array members; CSV takes an array of
+  flat objects or the items of a `Page`, quotes `,`, `"`, CR and LF, and
+  guards a leading `=`, `+`, `-` or `@`; a value that is not flat is 406.
+  XML input is read by the input's schema (repeated elements become an
+  array, leaves are converted by the field's type), MessagePack input is
+  turned into JSON. Errors are always JSON.
+- `upload_limit` and `api.Upload`. A multipart body may be as large as
+  `body_limit + upload_limit`. A file part for a field of type
+  `api.Upload` larger than `upload_limit` is a `too_large` field error
+  with `max`; other parts are read as text, like a urlencoded form. An
+  `Upload` field can only be filled from a file part: the same shape sent
+  as JSON is a `type` error, because `data` is an address. `data` and
+  `Bytes()` are valid until `End`; `Text()` copies and `Save(path)`
+  writes the file.
+- `[api.output]`: `keys = "camel"` renames keys on the way out and in;
+  `envelope = "data"` puts a `Page`'s `next` and `total` in `meta` with
+  `data` set to its items; `omit_empty` drops empty values.
+- `trailing_slash`: literal routes are matched by exact hash, so
+  `TrailingSlash` (called after the routes) registers the slashed twin:
+  the same handler for `ignore`, a 308 redirect that keeps the query for
+  `redirect`. A dynamic route already accepts a trailing slash, under both
+  settings.
+- Metrics (when `ops.metrics` names a path) are kept per method, route
+  pattern (`unmatched` for none) and status: `api_requests_total`,
+  `api_errors_total` (5xx only) and `api_request_duration_seconds` with
+  buckets from 5 ms to 10 s.
+- `ConfigFromEnv` names the variable `prefix` + the JSON key in capitals,
+  with a space, `.` or `-` turned into `_` (`SHOP_DATABASE_URL`). A list
+  is split by commas unless it starts with `[`, objects and maps are read
+  as JSON. It throws one `InvalidArgument` error that names every variable
+  of the wrong type and every required one that is missing: `configuration
+  is not valid: SHOP_PORT has the wrong type; SHOP_SECRET is required`.
+
+Cost on a 10189 byte JSON answer (140 rows), microseconds per call, the
+lowest of 8 runs of 300 rounds each. The host had a load average near 39,
+so treat these as rough; the best single run had marshal at 109 and
+MessagePack at 79.
+
+| Step | µs |
+| --- | --- |
+| marshal to JSON | 172 |
+| JSON to MessagePack (7827 bytes) | 178 |
+| JSON to XML | 133 |
+| JSON to CSV | 162 |
+| MessagePack to JSON (input) | 130 |
+| ETag hash | 12 |
+| gzip | 327 |
+| br, level 4 | 226 |
+| zstd, level 3 | 534 |
+
+The first versions went through `serde` and `value` and took about 1900 µs
+for XML and 3300 µs for MessagePack, and the MessagePack reader leaked
+strings; the converters above replaced them.
+
+### Protocols, documents and a test client (as built)
+
+Files: `rpc.salam` (the rpc start and the status table), `jsonrpc.salam`,
+`grpc.salam` (the transcoder and the gRPC server), `rpcschema.salam` (the
+schema text, `rpc.lock` and `.proto` writing; it imports only `str` and
+`mem`, so the compiler can reuse it), `docs.salam` (OpenAPI) and
+`testclient.salam`.
+
+```salam
+api.RpcMethod(name: str, fn: i64)
+api.BeginRpc(ctx: i64, method: str): api.Request
+api.GrpcCode(status: int): int
+api.JsonRpcCode(status: int): int
+api.JsonRpcAnswer(body: str, lang: str): str
+api.MountJsonRpc(r &: router.Router, path: str)
+api.ProtoToJson(schema: str, message: str, data: compress.ByteBuf): str throw
+api.JsonToProto(schema: str, message: str, text: str): compress.ByteBuf throw
+api.UseProto(schema: str): str
+api.RunGrpc(port: int): int
+api.LockMerge(lock: str, schema: str): api.LockResult
+api.ProtoFile(schema: str, lock: str): str
+api.NewDoc(title: str, version: str): swagger.Doc
+api.DocInput<In>(d &: swagger.Doc, method: str, required: str, sample: In)
+api.DocOutput<Out>(d &: swagger.Doc, status: int, sample: Out)
+api.DocNoResult(d &: swagger.Doc, status: int)
+api.DocErrors(d &: swagger.Doc, statuses: str)
+api.DocRoute<In, Out>(d &: swagger.Doc, method: str, pattern: str, required: str,
+    sample_in: In, sample_out: Out, status: int, errors: str, summary: str,
+    is_deprecated: bool)
+api.UseRouter(r: router.Router)
+api.Call(method: str, path: str, body: str, lang: str): api.CallResult
+api.CallRpc(method: str, params: str, lang: str): api.CallResult
+```
+
+- An rpc wrapper is the HTTP wrapper with `api.BeginRpc(ctx, "Svc.Method")`
+  in place of `api.Begin`, registered with `api.RpcMethod("Svc.Method",
+  __api_w_n)`. The ctx it gets is a local request of `net/http`
+  (`NewLocal`, `DispatchLocal`, new in `std/net/http/local.salam`): a POST
+  with the params as a JSON body, the rpc metadata as headers, and
+  `Accept-Language` set. So `Read`, `Send`, guards and `WriteProblem` work
+  unchanged; `WriteProblem` hands the problem to the rpc layer, and the
+  `{"data": ...}` envelope is taken off the result. `req.Protocol()` is
+  `grpc` or `jsonrpc`.
+- JSON-RPC: one call or a batch, notifications get no answer (204 over HTTP
+  when nothing is left), -32700 for a body that is not JSON, -32600 for a
+  call that is not valid (also `[]`), -32601 for an unknown method and
+  -32602 for params that are not an object. `error.data` is the error
+  object of section 7.
+- gRPC: the server of `std/grpc` (sequential), one path
+  `/package.Service/Method` per `rpc` line of the schema. The status message
+  is the translated message, and `grpc-status-details-bin` is a
+  `google.rpc.Status` holding `BadRequest` (one violation per field),
+  `ErrorInfo` (reason = code, domain = the package, metadata lang, status and
+  request id) and `LocalizedMessage`. `std/grpc` gained `SetTrailer`,
+  `SetTrailerBinary` and `CallCtx.trailers`.
+- The schema text, written by the compiler:
+
+  ```
+  package shop.v1
+  service Users
+  rpc GetUser UserRef UserView
+  message UserRef
+  field id = 1 int64
+  field tags = 4 string repeated
+  field age = 3 int32 optional
+  field counts = 6 map<string,int32>
+  field address = 5 Address optional
+  ```
+
+  A number of 0 means not given yet (`LockMerge` fills it). Types are the
+  protobuf scalars, a message name, or `map<K,V>`. An embedded struct must
+  be written flat. Lines starting with `#` are skipped.
+- Presence: a field marked `optional` (it has a default) is left out when
+  absent; any other field is written as its zero value (`""`, 0, false, `[]`,
+  `{}`, an empty message) when the protobuf message does not carry it, as
+  proto3 does not tell absent from zero. So over gRPC a missing required
+  scalar is not reported as `required`.
+- `LockMerge`: kept fields keep their number, a new field gets the next free
+  number of its message (19000 to 19999 are skipped), a removed field is
+  kept as `reserved`, and a field added again with a compatible type gets
+  its old number back. Compatible groups: int32, int64, uint32, uint64 and
+  bool; sint32 and sint64; fixed32 and sfixed32; fixed64 and sfixed64;
+  string and bytes; a message and another message or bytes; maps by key and
+  value; repeated and single only for length-delimited types. Other changes
+  are listed in `problems` (E375 in the compiler).
+- `.proto`: a field name that is not an identifier becomes `field_<n>` with
+  `json_name`, and a message name that is not one becomes `Message<i>` with
+  the real name in a comment.
+- OpenAPI: `DocRoute` adds the route and calls `DocInput`, `DocOutput` or
+  `DocNoResult`, and `DocErrors` with 400, the validation status, 413 and
+  415 for a body, the given statuses and 500. Path parameters get their
+  type, GET and DELETE inputs become query parameters (an embedded struct
+  flat), and a body's `required` follows the `required` text, not json's
+  schema (which lists every field). json's schema does not carry
+  `minLength`, `maxLength`, `pattern`, `format` or `enum`, so those rules
+  are not in the document yet, and `camel` keys are not applied to it.
+- `Call` and `CallRpc` run in the process without a socket and read the
+  error in both formats; `CallResult.Field(name)` gives one field's problem.
 
 ## 13. Documents, clients, tests and migrations
 
@@ -1361,7 +1655,7 @@ The codes below were free on main on 2026-12-17. Check again with
 
 | code | kind    | message                                                                              |
 | ---- | ------- | ------------------------------------------------------------------------------------ |
-| E360 | error   | `'%s' has no handler; add pub func Get, Post, Put, Patch or Delete`                  |
+| E360 | error   | `'%s' has no handler; add pub func Get, Post, Put, Patch or Delete` / `'%s' has no method; add a pub func that takes req: Request` |
 | E361 | error   | `a handler takes one parameter, req: Request`                                        |
 | E362 | error   | `input '%s' has no field for the path segment '%s'` / `path field '%s' must be int or str` |
 | E363 | error   | `'%s' cannot be a result; return a type of outputs/`                                 |
@@ -1376,7 +1670,7 @@ The codes below were free on main on 2026-12-17. Check again with
 | E372 | error   | `req.Input() reads a type of inputs/; '%s' is not one`                               |
 | E373 | error   | `'%s' has no field '%s' of type %s to fill '%s.%s'`                                  |
 | E374 | error   | `middleware '%s' does not exist` / `'%s' in [middleware] matches no route or service` |
-| E375 | error   | `field '%s' changed type; protobuf clients would read it wrong`                      |
+| E375 | error   | `field '%s' changed type; protobuf clients would read it wrong` / `'%s' has no protobuf form` |
 | W360 | warning | `'%s' belongs in routes/`                                                            |
 | W361 | warning | `'%s' uses '%s'; data access belongs in store/`                                      |
 | W362 | warning | `services/ uses '%s'; protocols belong in routes/ and rpc/`                          |
@@ -1392,7 +1686,7 @@ The codes below were free on main on 2026-12-17. Check again with
 | W372 | warning | `message '%s' is never used`                                                         |
 | W373 | warning | `output '%s' has a field '%s'; outputs are sent to clients`                          |
 
-An `as` to a validated type without `try` reuses E139, with a hint that names
+An `as` to a validated type without `try` reuses E155, with a hint that names
 the type. Each message has a Persian text in `compiler/i18n.salam` and an
 error fixture with its Persian twin.
 
@@ -1614,7 +1908,7 @@ three violations in its `BadRequest` details.
 
 | batch | content |
 | ----- | ------- |
-| 1 | `type = "api"`, project mode, the `routes/` walk with `[[opt]]` anywhere, `[...rest]` capture in the router, `trailing_slash`, `Request` with `Header`, `Cookie`, `Raw`, generated `main` and registration, HEAD, OPTIONS and 405, `middleware/` with `Guard`, `Before`, `After` and the `[middleware]` table, `salam routes`, `salam init --type=api`, `salam new route`; E360, E361, E364, E365, E366, E368, E374 |
+| 1 | `type = "api"`, project mode, the `routes/` walk with `([opt])` anywhere, `[...rest]` capture in the router, `trailing_slash`, `Request` with `Header`, `Cookie`, `Raw`, generated `main` and registration, HEAD, OPTIONS and 405, `middleware/` with `Guard`, `Before`, `After` and the `[middleware]` table, `salam routes`, `salam init --type=api`, `salam new route`; E360, E361, E364, E365, E366, E368, E374 |
 | 2 | inputs and outputs: `inputs/`, `outputs/`, `models/`, `req.Input()` from path, query and JSON body, output encoding, `as` from model to output, `api.Page`, `api.Paging`, `[api.output]`, the status table, the error answer, `api.Fail`, `OnError`, `[api.errors]`, `net/api`; E362, E363, E367, E372, E373, W373; the RSS check |
 | 3 | validated types (compiler: settings in a type body, `check`, `as` that checks and needs `try`), `types/`, struct `rule`s at decode time, every failure collected, `api.FieldError`, `api.Invalid`; E369 |
 | 4 | languages: `[api.i18n]`, `detect`, `locales/`, built-in English, Persian and Arabic texts, plural rules in `std/i18n`, native digits, `req.T`, `salam new locale`; E370, E371, W371, W372 |

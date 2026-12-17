@@ -1,0 +1,694 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package api
+
+import grpc
+import encoding
+import encoding.protobuf
+import compress
+import conv
+import str
+import mem
+
+const _MAX_PB_DEPTH := 32
+
+mut _gproto := _PSchema {}
+
+mut _gproto_set := false
+
+mut _gsrv := grpc.Server {}
+
+mut _glast := 0 as i64
+
+func _pb_err(what: str): Error:
+    ret Error.New(ErrorKind.Syntax, what)
+end
+
+func _sub_reader(r &: compress.ByteReader): compress.ByteReader throw:
+    n := try protobuf.ReadVarint(r)
+    if n > (compress.RdLeft(r) as u64):
+        throw _pb_err("a length runs past the end of the message")
+    end
+    sub := compress.NewByteReader(((r.data as i64) + (r.pos as i64)) as void*, n as int)
+    r.pos += n as int
+    ret sub
+end
+
+func _field_at(m: _PMsg, num: int): int:
+    repeat m.fields.Len() in i:
+        if m.fields.Get(i).num == num: ret i end
+    end
+    ret -1
+end
+
+func _is_packable(kind: int): bool:
+    ret kind != _PK_STRING and kind != _PK_BYTES and kind != _PK_MSG and kind != _PK_MAP
+end
+
+func _wire_of(kind: int): int:
+    if kind == _PK_FIXED32 or kind == _PK_SFIXED32 or kind == _PK_FLOAT: ret protobuf.WT_FIXED32 end
+    if kind == _PK_FIXED64 or kind == _PK_SFIXED64 or kind == _PK_DOUBLE: ret protobuf.WT_FIXED64 end
+    if kind == _PK_STRING or kind == _PK_BYTES or kind == _PK_MSG or kind == _PK_MAP: ret protobuf.WT_LEN end
+    ret protobuf.WT_VARINT
+end
+
+func _num_text(x: f64): str:
+    if x != x or x > 1.7976931348623157e308 or x < -1.7976931348623157e308: ret str.Clone("0") end
+    ret str.FromFloat(x)
+end
+
+func _scalar_json(kind: int, r &: compress.ByteReader, b &: str.StringBuilder) throw:
+    if kind == _PK_STRING:
+        s := try protobuf.ReadLenPrefixedStr(r)
+        _jstr(b, s)
+        mem.Free(s as void*)
+        ret
+    end
+    if kind == _PK_BYTES:
+        sub := try _sub_reader(r)
+        enc := encoding.Base64EncodeBytes(sub.data, sub.len)
+        _jstr(b, enc)
+        mem.Free(enc as void*)
+        ret
+    end
+    if kind == _PK_FLOAT or kind == _PK_DOUBLE:
+        mut x := 0.0
+        if kind == _PK_FLOAT:
+            x = try protobuf.ReadFloat(r)
+        else:
+            x = try protobuf.ReadDouble(r)
+        end
+        t := _num_text(x)
+        str.BufAppend(b, t)
+        mem.Free(t as void*)
+        ret
+    end
+    if kind == _PK_FIXED32 or kind == _PK_SFIXED32:
+        v := try protobuf.ReadFixed32(r)
+        if kind == _PK_FIXED32:
+            str.BufAppendInt(b, v as i64)
+        else:
+            str.BufAppendInt(b, (v as i32) as i64)
+        end
+        ret
+    end
+    if kind == _PK_FIXED64 or kind == _PK_SFIXED64:
+        v := try protobuf.ReadFixed64(r)
+        if kind == _PK_FIXED64:
+            t := conv.FormatUint(v)
+            str.BufAppend(b, t)
+            mem.Free(t as void*)
+        else:
+            str.BufAppendInt(b, v as i64)
+        end
+        ret
+    end
+    v := try protobuf.ReadVarint(r)
+    if kind == _PK_BOOL:
+        if v != (0 as u64): str.BufAppend(b, "true") else: str.BufAppend(b, "false") end
+    else kind == _PK_INT32:
+        str.BufAppendInt(b, ((v as i64) as i32) as i64)
+    else kind == _PK_UINT32:
+        str.BufAppendInt(b, (v & (4294967295 as u64)) as i64)
+    else kind == _PK_UINT64:
+        t := conv.FormatUint(v)
+        str.BufAppend(b, t)
+        mem.Free(t as void*)
+    else kind == _PK_SINT32 or kind == _PK_SINT64:
+        str.BufAppendInt(b, protobuf.ZigZagDecode64(v))
+    else:
+        str.BufAppendInt(b, v as i64)
+    end
+end
+
+func _zero_json(sc: _PSchema, f: _PField, b &: str.StringBuilder, depth: int) throw:
+    if f.kind == _PK_MAP:
+        str.BufAppend(b, "{}")
+    else f.repeated:
+        str.BufAppend(b, "[]")
+    else f.kind == _PK_MSG:
+        mut empty := compress.NewByteReader(null, 0)
+        try _pb_json(sc, f.msg, empty, b, depth + 1)
+    else f.kind == _PK_STRING or f.kind == _PK_BYTES:
+        str.BufAppend(b, "\"\"")
+    else f.kind == _PK_BOOL:
+        str.BufAppend(b, "false")
+    else:
+        str.BufAppendChar(b, 48)
+    end
+end
+
+func _map_entry_json(sc: _PSchema, f: _PField, r &: compress.ByteReader, b &: str.StringBuilder, depth: int) throw:
+    mut sub := try _sub_reader(r)
+    mut key := str.NewBuilder()
+    defer str.BufFree(key)
+    mut val := str.NewBuilder()
+    defer str.BufFree(val)
+    mut has_key := false
+    mut has_val := false
+    until compress.RdLeft(sub) > 0:
+        mut num := 0
+        mut wt := 0
+        try protobuf.ReadTag(sub, num, wt)
+        if num == 1:
+            str.BufReset(key)
+            try _scalar_json(f.key_kind, sub, key)
+            has_key = true
+        else num == 2:
+            str.BufReset(val)
+            if f.val_kind == _PK_MSG:
+                mut inner := try _sub_reader(sub)
+                try _pb_json(sc, f.val_msg, inner, val, depth + 1)
+            else:
+                try _scalar_json(f.val_kind, sub, val)
+            end
+            has_val = true
+        else:
+            try protobuf.SkipFieldFor(sub, num, wt)
+        end
+    end
+    kt := str.BufStr(key)
+    defer mem.Free(kt as void*)
+    if f.key_kind == _PK_STRING:
+        if has_key: str.BufAppend(b, kt) else: str.BufAppend(b, "\"\"") end
+    else:
+        str.BufAppendChar(b, 34)
+        if has_key: str.BufAppend(b, kt) else: str.BufAppend(b, "0") end
+        str.BufAppendChar(b, 34)
+    end
+    str.BufAppendChar(b, 58)
+    if has_val:
+        vt := str.BufStr(val)
+        str.BufAppend(b, vt)
+        mem.Free(vt as void*)
+    else:
+        try _zero_json(sc, _PField { kind = f.val_kind, msg = f.val_msg }, b, depth)
+    end
+end
+
+func _pb_json(sc: _PSchema, mi: int, r &: compress.ByteReader, b &: str.StringBuilder, depth: int) throw:
+    if depth > _MAX_PB_DEPTH: throw _pb_err("messages are nested too deep") end
+    m := sc.msgs.Get(mi)
+    mut texts := Vector {} as Vector<str>
+    mut owners := Vector {} as Vector<int>
+    defer _free_strs(texts)
+    defer owners.Free()
+    mut one := str.NewBuilder()
+    defer str.BufFree(one)
+    until compress.RdLeft(r) > 0:
+        mut num := 0
+        mut wt := 0
+        try protobuf.ReadTag(r, num, wt)
+        fi := _field_at(m, num)
+        if fi < 0:
+            try protobuf.SkipFieldFor(r, num, wt)
+            continue
+        end
+        f := m.fields.Get(fi)
+        if f.kind == _PK_MAP:
+            if wt != protobuf.WT_LEN: throw _pb_err("a map entry has the wrong wire type") end
+            str.BufReset(one)
+            try _map_entry_json(sc, f, r, one, depth)
+            texts.Push(str.BufStr(one))
+            owners.Push(fi)
+        else f.kind == _PK_MSG:
+            if wt != protobuf.WT_LEN: throw _pb_err("a message field has the wrong wire type") end
+            mut sub := try _sub_reader(r)
+            str.BufReset(one)
+            try _pb_json(sc, f.msg, sub, one, depth + 1)
+            texts.Push(str.BufStr(one))
+            owners.Push(fi)
+        else wt == protobuf.WT_LEN and _is_packable(f.kind):
+            mut sub := try _sub_reader(r)
+            until compress.RdLeft(sub) > 0:
+                str.BufReset(one)
+                try _scalar_json(f.kind, sub, one)
+                texts.Push(str.BufStr(one))
+                owners.Push(fi)
+            end
+        else:
+            if wt != _wire_of(f.kind): throw _pb_err("a field has the wrong wire type") end
+            str.BufReset(one)
+            try _scalar_json(f.kind, r, one)
+            texts.Push(str.BufStr(one))
+            owners.Push(fi)
+        end
+    end
+    str.BufAppendChar(b, 123)
+    mut first := true
+    repeat m.fields.Len() in fi:
+        f := m.fields.Get(fi)
+        mut count := 0
+        mut last := -1
+        repeat owners.Len() in k:
+            if owners.Get(k) == fi:
+                count++
+                last = k
+            end
+        end
+        if count == 0 and f.optional: continue end
+        if not first: str.BufAppendChar(b, 44) end
+        first = false
+        _jkey(b, f.name)
+        if count == 0:
+            try _zero_json(sc, f, b, depth)
+        else f.kind == _PK_MAP or f.repeated:
+            if f.kind == _PK_MAP: str.BufAppendChar(b, 123) else: str.BufAppendChar(b, 91) end
+            mut n := 0
+            repeat owners.Len() in k:
+                if owners.Get(k) == fi:
+                    if n > 0: str.BufAppendChar(b, 44) end
+                    str.BufAppend(b, texts.Get(k))
+                    n++
+                end
+            end
+            if f.kind == _PK_MAP: str.BufAppendChar(b, 125) else: str.BufAppendChar(b, 93) end
+        else:
+            str.BufAppend(b, texts.Get(last))
+        end
+    end
+    str.BufAppendChar(b, 125)
+end
+
+func _parse_u64(t: str, neg &: bool, ok &: bool): u64:
+    n := t.Len()
+    mut i := 0
+    neg = false
+    ok = false
+    if n > 0 and _byte(t, 0) == 45:
+        neg = true
+        i = 1
+    end
+    if i >= n: ret 0 end
+    mut v := 0 as u64
+    until i < n:
+        c := _byte(t, i)
+        if c == 46:
+            mut j := i + 1
+            until j < n and _byte(t, j) == 48:
+                j++
+            end
+            if j != n: ret 0 end
+            break
+        end
+        if c < 48 or c > 57: ret 0 end
+        v = v * (10 as u64) + ((c - 48) as u64)
+        i++
+    end
+    ok = true
+    ret v
+end
+
+func _value_text(s: str, a: int, e: int): str:
+    if _byte(s, a) == 34: ret _unq(s, a, e) end
+    ret s.Substr(a, e - a)
+end
+
+func _put_scalar(out &: compress.ByteBuf, kind: int, num: int, tag: bool, s: str, a: int, e: int, skip_zero: bool) throw:
+    if kind == _PK_STRING:
+        if _byte(s, a) != 34: throw _pb_err("a string field holds another type") end
+        t := _unq(s, a, e)
+        defer mem.Free(t as void*)
+        if skip_zero and t.Len() == 0: ret end
+        if tag: protobuf.WriteTag(out, num, protobuf.WT_LEN) end
+        protobuf.WriteLenPrefixedStr(out, t)
+        ret
+    end
+    if kind == _PK_BYTES:
+        if _byte(s, a) != 34: throw _pb_err("a bytes field holds another type") end
+        t := _unq(s, a, e)
+        defer mem.Free(t as void*)
+        if skip_zero and t.Len() == 0: ret end
+        cap := t.Len() + 4
+        buf := mem.Allocate(cap as u64)
+        defer mem.Free(buf)
+        n := try encoding.Base64DecodeBytes(t, buf, cap)
+        if tag: protobuf.WriteTag(out, num, protobuf.WT_LEN) end
+        protobuf.WriteLenPrefixedBytes(out, buf, n)
+        ret
+    end
+    if kind == _PK_BOOL:
+        yes := _raw_is_lit(s, a, e, "true")
+        if not yes and not _raw_is_lit(s, a, e, "false"): throw _pb_err("a bool field holds another type") end
+        if skip_zero and not yes: ret end
+        if tag: protobuf.WriteTag(out, num, protobuf.WT_VARINT) end
+        if yes: protobuf.WriteVarint(out, 1 as u64) else: protobuf.WriteVarint(out, 0 as u64) end
+        ret
+    end
+    t := _value_text(s, a, e)
+    defer mem.Free(t as void*)
+    if kind == _PK_FLOAT or kind == _PK_DOUBLE:
+        x := t.ToFloat()
+        if skip_zero and x == 0.0: ret end
+        if kind == _PK_FLOAT:
+            if tag: protobuf.WriteTag(out, num, protobuf.WT_FIXED32) end
+            protobuf.WriteFloat(out, x)
+        else:
+            if tag: protobuf.WriteTag(out, num, protobuf.WT_FIXED64) end
+            protobuf.WriteDouble(out, x)
+        end
+        ret
+    end
+    mut neg := false
+    mut ok := false
+    mag := _parse_u64(t, neg, ok)
+    if not ok: throw _pb_err("a number field holds another type") end
+    if skip_zero and mag == (0 as u64): ret end
+    mut sv := mag as i64
+    if neg: sv = -sv end
+    if kind == _PK_FIXED32 or kind == _PK_SFIXED32:
+        if tag: protobuf.WriteTag(out, num, protobuf.WT_FIXED32) end
+        protobuf.WriteFixed32(out, sv as u32)
+        ret
+    end
+    if kind == _PK_FIXED64 or kind == _PK_SFIXED64:
+        if tag: protobuf.WriteTag(out, num, protobuf.WT_FIXED64) end
+        if neg: protobuf.WriteFixed64(out, sv as u64) else: protobuf.WriteFixed64(out, mag) end
+        ret
+    end
+    if tag: protobuf.WriteTag(out, num, protobuf.WT_VARINT) end
+    if kind == _PK_SINT32 or kind == _PK_SINT64:
+        protobuf.WriteVarint(out, protobuf.ZigZagEncode64(sv))
+    else kind == _PK_UINT64 and not neg:
+        protobuf.WriteVarint(out, mag)
+    else kind == _PK_UINT32:
+        protobuf.WriteVarint(out, (sv as u64) & (4294967295 as u64))
+    else:
+        protobuf.WriteVarint(out, sv as u64)
+    end
+end
+
+func _put_len(out &: compress.ByteBuf, num: int, inner: compress.ByteBuf):
+    protobuf.WriteTag(out, num, protobuf.WT_LEN)
+    protobuf.WriteLenPrefixedBytes(out, inner.data, inner.len)
+end
+
+func _key_matches(key: str, name: str): bool:
+    if key == name: ret true end
+    ret _snake_eq(key, name)
+end
+
+func _put_value(sc: _PSchema, kind: int, msg: int, out &: compress.ByteBuf, num: int, s: str, a: int, e: int, skip_zero: bool, depth: int) throw:
+    if kind == _PK_MSG:
+        mut inner := compress.NewByteBuf()
+        defer compress.BufFree(inner)
+        try _json_pb(sc, msg, s, e, a, inner, depth + 1)
+        _put_len(out, num, inner)
+        ret
+    end
+    try _put_scalar(out, kind, num, true, s, a, e, skip_zero)
+end
+
+func _json_pb(sc: _PSchema, mi: int, s: str, n: int, p: int, out &: compress.ByteBuf, depth: int) throw:
+    if depth > _MAX_PB_DEPTH: throw _pb_err("messages are nested too deep") end
+    if p >= n or _byte(s, p) != 123: throw _pb_err("a message must be a JSON object") end
+    m := sc.msgs.Get(mi)
+    mut mems := Vector {} as Vector<_Mem>
+    defer _free_mems(mems)
+    if _members(s, n, p, mems) < 0: throw _pb_err("the JSON text is not valid") end
+    each fd in m.fields:
+        mut at := -1
+        repeat mems.Len() in k:
+            if _key_matches(mems.Get(k).key, fd.name): at = k end
+        end
+        if at < 0: continue end
+        mv := mems.Get(at)
+        if _raw_is_lit(s, mv.a, mv.b, "null"): continue end
+        if fd.kind == _PK_MAP:
+            if _byte(s, mv.a) != 123: throw _pb_err("a map field must be a JSON object") end
+            mut ents := Vector {} as Vector<_Mem>
+            defer _free_mems(ents)
+            if _members(s, n, mv.a, ents) < 0: throw _pb_err("the JSON text is not valid") end
+            each en in ents:
+                mut entry := compress.NewByteBuf()
+                defer compress.BufFree(entry)
+                if fd.key_kind == _PK_STRING:
+                    protobuf.WriteTag(entry, 1, protobuf.WT_LEN)
+                    protobuf.WriteLenPrefixedStr(entry, en.key)
+                else:
+                    kq := "\"" + en.key + "\""
+                    defer mem.Free(kq as void*)
+                    try _put_scalar(entry, fd.key_kind, 1, true, kq, 0, kq.Len(), false)
+                end
+                try _put_value(sc, fd.val_kind, fd.val_msg, entry, 2, s, en.a, en.b, false, depth)
+                _put_len(out, fd.num, entry)
+            end
+        else fd.repeated:
+            if _byte(s, mv.a) != 91: throw _pb_err("a repeated field must be a JSON array") end
+            items := _items(s, n, mv.a)
+            defer items.Free()
+            if _is_packable(fd.kind):
+                mut packed := compress.NewByteBuf()
+                defer compress.BufFree(packed)
+                each ip in items:
+                    try _put_scalar(packed, fd.kind, fd.num, false, s, ip, _val_end(s, n, ip, 0), false)
+                end
+                if items.Len() > 0: _put_len(out, fd.num, packed) end
+            else:
+                each ip in items:
+                    try _put_value(sc, fd.kind, fd.msg, out, fd.num, s, ip, _val_end(s, n, ip, 0), false, depth)
+                end
+            end
+        else:
+            try _put_value(sc, fd.kind, fd.msg, out, fd.num, s, mv.a, mv.b, not fd.optional, depth)
+        end
+    end
+end
+
+func _any(out &: compress.ByteBuf, type_name: str, inner: compress.ByteBuf):
+    mut a := compress.NewByteBuf()
+    defer compress.BufFree(a)
+    protobuf.WriteTag(a, 1, protobuf.WT_LEN)
+    protobuf.WriteLenPrefixedStr(a, "type.googleapis.com/google.rpc." + type_name)
+    _put_len(a, 2, inner)
+    _put_len(out, 3, a)
+end
+
+func _put_str(out &: compress.ByteBuf, num: int, s: str):
+    if s.Len() == 0: ret end
+    protobuf.WriteTag(out, num, protobuf.WT_LEN)
+    protobuf.WriteLenPrefixedStr(out, s)
+end
+
+func _meta_entry(out &: compress.ByteBuf, key: str, value: str):
+    if value.Len() == 0: ret end
+    mut e := compress.NewByteBuf()
+    defer compress.BufFree(e)
+    _put_str(e, 1, key)
+    _put_str(e, 2, value)
+    _put_len(out, 3, e)
+end
+
+func _status_details(rp: _Rpc*, code: int, domain: str): compress.ByteBuf:
+    mut st := compress.NewByteBuf()
+    protobuf.WriteTag(st, 1, protobuf.WT_VARINT)
+    protobuf.WriteVarint(st, code as u64)
+    _put_str(st, 2, rp.message)
+    if rp.fields.Len() > 0:
+        mut br := compress.NewByteBuf()
+        defer compress.BufFree(br)
+        each f in rp.fields:
+            mut v := compress.NewByteBuf()
+            _put_str(v, 1, f.field)
+            _put_str(v, 2, f.message)
+            _put_str(v, 3, f.code)
+            _put_len(br, 1, v)
+            compress.BufFree(v)
+        end
+        _any(st, "BadRequest", br)
+    end
+    mut info := compress.NewByteBuf()
+    defer compress.BufFree(info)
+    _put_str(info, 1, rp.code)
+    _put_str(info, 2, domain)
+    _meta_entry(info, "lang", rp.lang)
+    status_text := str.FromInt(rp.status as i64)
+    _meta_entry(info, "status", status_text)
+    mem.Free(status_text as void*)
+    _meta_entry(info, "request_id", rp.request_id)
+    _any(st, "ErrorInfo", info)
+    mut lm := compress.NewByteBuf()
+    defer compress.BufFree(lm)
+    _put_str(lm, 1, rp.lang)
+    _put_str(lm, 2, rp.message)
+    _any(st, "LocalizedMessage", lm)
+    ret st
+end
+
+func _rpc_path(sc: _PSchema, r: _PRpc): str:
+    if sc.package.Len() == 0: ret "/" + r.service + "/" + r.method end
+    ret "/" + sc.package + "." + r.service + "/" + r.method
+end
+
+func _find_rpc(path: str): int:
+    repeat _gproto.rpcs.Len() in i:
+        p := _rpc_path(_gproto, _gproto.rpcs.Get(i))
+        hit := p == path
+        mem.Free(p as void*)
+        if hit: ret i end
+    end
+    ret -1
+end
+
+func _grpc_entry(slot: i64):
+    if _glast != 0:
+        _rpc_free((_glast as void*) as _Rpc*)
+        _glast = 0
+    end
+    ri := _find_rpc(grpc.CallPath(slot))
+    if ri < 0:
+        grpc.SetStatus(slot, grpc.GRPC_UNIMPLEMENTED, "unknown method")
+        ret
+    end
+    rc := _gproto.rpcs.Get(ri)
+    name := rc.service + "." + rc.method
+    defer mem.Free(name as void*)
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut vals := Vector {} as Vector<str>
+    defer vals.Free()
+    md := grpc.CallMetadata(slot)
+    each e in md.items:
+        if not e.binary:
+            names.Push(e.key)
+            vals.Push(e.value)
+        end
+    end
+    mut ok := false
+    mut msg := grpc.Recv(slot, ok)
+    defer compress.BufFree(msg)
+    mut r := compress.ReaderFromBuf(msg)
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut bad := false
+    try:
+        _pb_json(_gproto, rc.in_msg, r, b, 0)
+    catch _e:
+        bad = true
+    end
+    fn := _rpc_fn(name)
+    mut rp := _rpc_new("grpc")
+    if bad:
+        _rpc_free(rp)
+        rp = _rpc_fail("grpc", 0, name, names, vals, 400, "malformed_body")
+    else fn == 0:
+        _rpc_free(rp)
+        rp = _rpc_fail("grpc", 0, name, names, vals, 501, "unsupported")
+    else:
+        params := str.BufStr(b)
+        _rpc_run(fn, rp, 0, name, params, names, vals)
+        mem.Free(params as void*)
+    end
+    _glast = (rp as void*) as i64
+    repeat rp.hnames.Len() in i:
+        grpc.SetTrailer(slot, rp.hnames.Get(i), rp.hvals.Get(i))
+    end
+    if rp.failed:
+        code := GrpcCode(rp.status)
+        grpc.SetStatus(slot, code, rp.message)
+        mut domain := _gproto.package
+        if domain.Len() == 0: domain = "api" end
+        mut det := _status_details(rp, code, domain)
+        grpc.SetTrailerBinary(slot, "grpc-status-details-bin", det)
+        compress.BufFree(det)
+        ret
+    end
+    mut reply := compress.NewByteBuf()
+    defer compress.BufFree(reply)
+    mut failed := false
+    if rp.result.Len() > 0:
+        try:
+            _json_pb(_gproto, rc.out_msg, rp.result, rp.result.Len(), _ws(rp.result, rp.result.Len(), 0), reply, 0)
+        catch _e2:
+            failed = true
+        end
+    end
+    if failed:
+        grpc.SetStatus(slot, grpc.GRPC_INTERNAL, "the answer does not fit its message")
+        ret
+    end
+    grpc.Send(slot, reply)
+end
+
+func _grpc_loop():
+    grpc.Serve(_gsrv)
+end
+
+@en "ProtoToJson"
+@fa "پروتو به جیسون"
+pub func ProtoToJson(schema: str, message: str, data: compress.ByteBuf): str throw:
+    mut sc := _parse_proto(schema)
+    defer _free_proto(sc)
+    if sc.err.Len() > 0: throw Error.New(ErrorKind.InvalidArgument, sc.err + "") end
+    mi := _msg_index(sc, message)
+    if mi < 0: throw Error.New(ErrorKind.NotFound, "no message " + message) end
+    mut r := compress.ReaderFromBuf(data)
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    try _pb_json(sc, mi, r, b, 0)
+    ret str.BufStr(b)
+end
+
+@en "JsonToProto"
+@fa "جیسون به پروتو"
+pub func JsonToProto(schema: str, message: str, text: str): compress.ByteBuf throw:
+    mut sc := _parse_proto(schema)
+    defer _free_proto(sc)
+    if sc.err.Len() > 0: throw Error.New(ErrorKind.InvalidArgument, sc.err + "") end
+    mi := _msg_index(sc, message)
+    if mi < 0: throw Error.New(ErrorKind.NotFound, "no message " + message) end
+    mut out := compress.NewByteBuf()
+    n := text.Len()
+    mut failed := false
+    mut why := Error {}
+    try:
+        _json_pb(sc, mi, text, n, _ws(text, n, 0), out, 0)
+    catch e:
+        failed = true
+        why = e
+    end
+    if failed:
+        compress.BufFree(out)
+        throw why
+    end
+    ret out
+end
+
+@en "UseProto"
+@fa "به کارگیری پروتو"
+pub func UseProto(schema: str): str:
+    mut sc := _parse_proto(schema)
+    if sc.err.Len() > 0:
+        err := str.Clone(sc.err)
+        _free_proto(sc)
+        ret err
+    end
+    if _gproto_set: _free_proto(_gproto) end
+    _gproto = sc
+    _gproto_set = true
+    each r in sc.rpcs:
+        p := _rpc_path(sc, r)
+        grpc.RegisterMethod(p, _grpc_entry)
+    end
+    ret ""
+end
+
+@en "RunGrpc"
+@fa "اجرای جی آر پی سی"
+pub func RunGrpc(port: int): int:
+    _gsrv = grpc.NewServer(port)
+    if not grpc.Listen(_gsrv): ret 0 end
+    _t := spawn(_grpc_loop)
+    ret grpc.Port(_gsrv)
+end

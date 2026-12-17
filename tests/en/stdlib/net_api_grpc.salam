@@ -1,0 +1,292 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import net.api
+import grpc
+import compress
+import encoding.protobuf
+import mem
+
+const SCHEMA := `package shop.v1
+service Users
+rpc GetUser UserRef UserView
+rpc CreateUser CreateUser UserView
+message UserRef
+field id = 1 int64
+message Address
+field city = 1 string
+field zip = 2 string optional
+message CreateUser
+field name = 1 string
+field email = 2 string
+field age = 3 int32 optional
+field tags = 4 string repeated
+field address = 5 Address optional
+message UserView
+field id = 1 int64
+field name = 2 string
+field email = 3 string
+field score = 4 double
+field ok = 5 bool
+field counts = 6 map<string,int32>
+field nums = 7 sint32 repeated
+`
+
+struct UserRef:
+    pub id: i64
+end
+
+struct Address:
+    pub city: str
+    pub zip: str = ""
+end
+
+struct CreateUser:
+    pub name: str
+    pub email: str
+    pub age: int = 18
+    pub tags: Vector<str> = Vector {}
+    pub address: Address = Address { city = "" }
+end
+
+struct UserView:
+    pub id: i64
+    pub name: str
+    pub email: str
+    pub score: f64 = 0.0
+    pub ok: bool = false
+    pub counts: HashMap<str, int> = HashMap {}
+    pub nums: Vector<int> = Vector {}
+end
+
+func get_user(req: api.Request): UserView throw:
+    mut args := UserRef { id = 0 }
+    try api.Read(req, args, "id")
+    if args.id == 404:
+        throw Error.New(ErrorKind.NotFound, "no such user")
+    end
+    req.SetHeader("X-Protocol", req.Protocol())
+    mut v := UserView { id = args.id, name = "Sara", email = req.Header("X-Who"), score = 2.5, ok = true }
+    v.counts.Put("a", 3)
+    v.nums.Push(-2)
+    v.nums.Push(7)
+    ret v
+end
+
+func create_user(req: api.Request): UserView throw:
+    mut args := CreateUser { name = "", email = "" }
+    try api.Read(req, args, "name,email")
+    if args.name.Len() == 0:
+        throw api.FieldError("name", "required")
+    end
+    if args.email == "taken@example.com":
+        throw api.FieldError("email", "taken")
+    end
+    ret UserView { id = args.age as i64, name = args.name + "/" + args.address.city, email = args.email }
+end
+
+func w_get_user(ctx: i64):
+    req := api.BeginRpc(ctx, "Users.GetUser")
+    try:
+        r := get_user(req)
+        if not api.IsRaw(req): api.Send(req, r) end
+    catch e:
+        p := api.ProblemOf(req, e, false)
+        api.WriteProblem(req, p)
+    end
+    api.End(req)
+end
+
+func w_create_user(ctx: i64):
+    req := api.BeginRpc(ctx, "Users.CreateUser")
+    try:
+        r := create_user(req)
+        if not api.IsRaw(req): api.Send(req, r) end
+    catch e:
+        p := api.ProblemOf(req, e, false)
+        api.WriteProblem(req, p)
+    end
+    api.End(req)
+end
+
+func read_str(r &: compress.ByteReader): str throw:
+    ret try protobuf.ReadLenPrefixedStr(r)
+end
+
+func show_any(r &: compress.ByteReader) throw:
+    mut type_url := ""
+    mut inner := compress.NewByteBuf()
+    until compress.RdLeft(r) > 0:
+        mut num := 0
+        mut wt := 0
+        try protobuf.ReadTag(r, num, wt)
+        if num == 1:
+            type_url = try read_str(r)
+        else:
+            compress.BufFree(inner)
+            inner = try protobuf.ReadLenPrefixedBuf(r)
+        end
+    end
+    println "  detail", type_url
+    mut ir := compress.ReaderFromBuf(inner)
+    until compress.RdLeft(ir) > 0:
+        mut num := 0
+        mut wt := 0
+        try protobuf.ReadTag(ir, num, wt)
+        if wt == protobuf.WT_LEN:
+            mut sub := try protobuf.ReadLenPrefixedBuf(ir)
+            if type_url.EndsWith("BadRequest") or (type_url.EndsWith("ErrorInfo") and num == 3):
+                mut sr := compress.ReaderFromBuf(sub)
+                mut parts := ""
+                until compress.RdLeft(sr) > 0:
+                    mut n2 := 0
+                    mut w2 := 0
+                    try protobuf.ReadTag(sr, n2, w2)
+                    parts = parts + " " + n2 + "=" + (try read_str(sr))
+                end
+                println "    ", num, parts
+            else:
+                println "    ", num, compress.BufToStrUnsafe(sub)
+            end
+            compress.BufFree(sub)
+        else:
+            try protobuf.SkipFieldFor(ir, num, wt)
+        end
+    end
+    compress.BufFree(inner)
+end
+
+func show_details(text: str) throw:
+    mut r := compress.NewByteReader(text as void*, text.Len())
+    until compress.RdLeft(r) > 0:
+        mut num := 0
+        mut wt := 0
+        try protobuf.ReadTag(r, num, wt)
+        if num == 1:
+            println "  code", try protobuf.ReadVarint(r)
+        else num == 2:
+            println "  message", try read_str(r)
+        else:
+            mut sub := try protobuf.ReadLenPrefixedBuf(r)
+            mut sr := compress.ReaderFromBuf(sub)
+            try show_any(sr)
+            compress.BufFree(sub)
+        end
+    end
+end
+
+func call(ch &: grpc.Channel, path: str, json: str, lang: str, msg_in: str):
+    mut md := grpc.NewMetadata()
+    if lang.Len() > 0: grpc.MDAdd(md, "accept-language", lang) end
+    grpc.MDAdd(md, "x-who", "sara@example.com")
+    mut body := compress.NewByteBuf()
+    try:
+        body = api.JsonToProto(SCHEMA, msg_in, json)
+    catch e:
+        println "encode failed:", e.message
+    end
+    sid := grpc.StartCall(ch, path, md)
+    grpc.SendMessage(ch, sid, body, true)
+    mut ok := false
+    mut reply := grpc.RecvMessage(ch, sid, ok)
+    st := grpc.FinishCall(ch, sid)
+    println path, lang, st.code, grpc.StatusName(st.code), st.message
+    if ok and st.code == 0:
+        try:
+            println "  reply", api.ProtoToJson(SCHEMA, "UserView", reply)
+        catch e:
+            println "decode failed:", e.message
+        end
+    end
+    mut tr := grpc.CallTrailers(ch, sid)
+    if grpc.MDCount(tr) == 0: tr = grpc.CallHeaders(ch, sid) end
+    println "  x-protocol", grpc.MDGet(tr, "x-protocol"), grpc.MDGet(tr, "content-language")
+    det := grpc.MDGet(tr, "grpc-status-details-bin")
+    if det.Len() > 0:
+        try:
+            show_details(det)
+        catch e:
+            println "details failed:", e.message
+        end
+    end
+    compress.BufFree(body)
+    compress.BufFree(reply)
+end
+
+func round(msg: str, json: str):
+    try:
+        mut b := api.JsonToProto(SCHEMA, msg, json)
+        back := api.ProtoToJson(SCHEMA, msg, b)
+        println msg, compress.BufLen(b), back
+        compress.BufFree(b)
+        mem.Free(back as void*)
+    catch e:
+        println msg, "failed:", e.message
+    end
+end
+
+func main:
+    mut s := api.Settings { request_id = false, access_log = false }
+    s.i18n.languages.Push("en")
+    s.i18n.languages.Push("fa")
+    s.errors.log = false
+    api.Configure(s)
+    api.AddMessage("fa", "taken", "{label} قبلاً ثبت شده است")
+    api.AddLabel("fa", "CreateUser.email", "ایمیل")
+    api.AddLabel("fa", "CreateUser.name", "نام")
+    round("UserRef", `{"id": 12}`)
+    round("CreateUser", `{"name": "Sara", "email": "s@x.io", "tags": ["a", "b"], "address": {"city": "Tehran"}}`)
+    round("CreateUser", `{}`)
+    round("UserView", `{"id": -5, "name": "", "email": "e", "score": 1.5, "ok": false, "counts": {"x": 2, "y": -1}, "nums": [-1, 0, 300]}`)
+    round("UserView", `{"id": "big"}`)
+    round("Nope", `{}`)
+    lk := api.LockMerge("", SCHEMA)
+    println lk.problems.Len()
+    print lk.lock
+    old := `CreateUser.name = 1 string
+CreateUser.email = 2 string
+CreateUser.phone = 3 string
+CreateUser.age = 4 string
+UserRef.id = 1 int32
+`
+    mid := `message CreateUser
+field email = 0 string
+field age = 0 int32 optional
+field nick = 0 string
+field name = 0 bytes
+message UserRef
+field id = 0 sint64
+`
+    lk2 := api.LockMerge(old, mid)
+    each p in lk2.problems:
+        println "problem:", p
+    end
+    print lk2.lock
+    print lk2.schema
+    print api.ProtoFile(SCHEMA, lk.lock)
+    print api.ProtoFile(lk2.schema, lk2.lock)
+    println api.UseProto("message A\nfield x = 1 Nope\n")
+    println api.UseProto(SCHEMA).Len()
+    api.RpcMethod("Users.GetUser", w_get_user)
+    api.RpcMethod("Users.CreateUser", w_create_user)
+    port := api.RunGrpc(0)
+    println port > 0
+    mut ch := grpc.Dial("127.0.0.1", port)
+    call(ch, "/shop.v1.Users/GetUser", `{"id": 7}`, "en", "UserRef")
+    call(ch, "/shop.v1.Users/GetUser", `{"id": 404}`, "fa", "UserRef")
+    call(ch, "/shop.v1.Users/CreateUser", `{"name": "Ali", "address": {"city": "Shiraz"}}`, "en", "CreateUser")
+    call(ch, "/shop.v1.Users/CreateUser", `{"name": "", "email": "taken@example.com"}`, "fa", "CreateUser")
+    grpc.CloseChannel(ch)
+end

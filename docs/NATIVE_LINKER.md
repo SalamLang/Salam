@@ -286,7 +286,7 @@ entry point, plus part files named after it:
 | `nl_dynout.salam` | `_needs` what a symbol needs, `_tables` table helpers, `_scan` relocation scan, `_place` section placement, `_apply` relocations and PLT, `_write` table writers                                                         |
 | `nl_pe.salam`     | `_items` section items, `_layout` classification and placement, `_reloc` relocations, `_write` image writer                                                                                                              |
 | `nl_pdb.salam`    | `_util` streams and strings, `_module` module streams, `_msf` symbol index and MSF container, `_types` type streams, `_dbi` info, publics and DBI                                                                        |
-| `nl_macho.salam`  | `_input` object reader, `_scan` section classes and relocation scan, `_dylib` dylibs and `.tbd`, `_reloc` stubs, GOT and relocations, `_dyld` rebase and bind opcodes, `_cmds` load commands, `_write` executable writer |
+| `nl_macho.salam`  | `_input` object reader, `_scan` section classes and relocation scan, `_dylib` dylibs and `.tbd`, `_objc` sections kept by name, `-sectcreate` and Objective-C selector stubs, `_reloc` stubs, GOT and relocations, `_dyld` rebase and bind opcodes, `_cmds` load commands, `_write` executable writer |
 
 ## Testing
 
@@ -715,7 +715,7 @@ reads whatever the LLVM backend produces, so `--linker=builtin` works with
 | `i686-w64-windows-gnu` | PE32 | mingw-w64 |
 | `aarch64-w64-windows-gnu` | PE32+ (ARM64) | llvm-mingw (UCRT) |
 | `x86_64-apple-macos`, `arm64-apple-macos` | Mach-O PIE, ad-hoc signed | `libSystem` |
-| `arm64-apple-ios<ver>`, `arm64-apple-ios<ver>-simulator`, `x86_64-apple-ios-simulator` | Mach-O with the iOS or iOS simulator platform in `LC_BUILD_VERSION` (minimum 14.0, 15.0 by default) | `libSystem`, SDK `.tbd` files |
+| `arm64-apple-ios<ver>`, `arm64-apple-ios<ver>-simulator`, `x86_64-apple-ios-simulator` | Mach-O with the iOS or iOS simulator platform in `LC_BUILD_VERSION` (minimum 12.0, 14.0 for the arm64 simulator, 15.0 by default; below 13.4 the classic `LC_DYLD_INFO_ONLY` binds and rebases instead of chained fixups) | `libSystem`, SDK `.tbd` files |
 | `x86_64-unknown-freebsd`, `aarch64-unknown-freebsd` | dynamic ELF64 PIE, `EI_OSABI` FreeBSD | FreeBSD base `libc.so.7` (sysroot) |
 | `x86_64-unknown-openbsd`, `aarch64-unknown-openbsd` | dynamic ELF64 PIE, `EI_OSABI` OpenBSD | OpenBSD base `libc.so.<major>.<minor>` (sysroot) |
 | `x86_64-unknown-netbsd` | dynamic ELF64 PIE, `EI_OSABI` NetBSD | NetBSD base `libc.so.12` (sysroot) |
@@ -984,7 +984,7 @@ template, its `__tlv_bootstrap` word is bound like any import, and the code
 that loads a descriptor is relaxed to address it directly (`movq` to `leaq`
 on x86-64, `ldr` to `add` on arm64), as ld64 does for local variables. A
 thread-local from a dylib is an error.
-`__compact_unwind` is dropped; `__eh_frame` is kept and relocated. The
+`__eh_frame` is kept and relocated. The
 `__DWARF` sections of every object that has `__debug_info`, archive members
 included, are concatenated into a `__DWARF` segment between `__DATA` and
 `__LINKEDIT`, with their address relocations applied. Mach-O objects carry
@@ -1002,17 +1002,35 @@ more than one object contributes, since its tables cannot be concatenated
 (lldb builds its own index of the units). The executable gets an
 `__unwind_info` section (`nl_unwind.salam`) in which every function with an
 FDE uses the DWARF encoding (`UNWIND_X86_64_MODE_DWARF` or
-`UNWIND_ARM64_MODE_DWARF` plus the FDE's offset in `__eh_frame`), and the
-code between FDEs gets encoding 0, so the system unwinder finds each frame
-through `__eh_frame` without guessing. Entries sit in regular second-level
-pages of up to 511, behind an index whose last entry marks the end of the
-code.
+`UNWIND_ARM64_MODE_DWARF` plus the FDE's offset in `__eh_frame`), every
+`__compact_unwind` entry clang wrote keeps its compact encoding (those that
+say DWARF are left to their FDE), with its personality (at most three, each
+read through a `__got` slot) and its LSDA in the LSDA index, and the code
+between functions gets encoding 0, so the system unwinder finds each frame
+without guessing. Entries sit in regular second-level pages of up to 511,
+behind an index whose last entry marks the end of the code.
+
+Sections the linker has no fixed place for keep their segment, name and
+type as output sections of their own: Objective-C metadata
+(`__objc_classlist`, `__objc_catlist`, `__objc_protolist`, `__objc_selrefs`,
+`__objc_classrefs`, `__objc_superrefs`, `__objc_const`, `__objc_data`,
+`__objc_ivar`, `__cfstring`, and in `__TEXT` the `__objc_methname`,
+`__objc_classname` and `__objc_methtype` strings), which the runtime finds by
+name, and anything else in `__TEXT`, `__DATA` or `__DATA_CONST`. The
+`__objc_imageinfo` of the first object that has one is kept and the rest are
+dropped, so the image has exactly one. A call to an undefined
+`_objc_msgSend$<selector>` (the selector stubs clang emits for recent
+deployment targets) gets a stub in `__TEXT,__objc_stubs`, as ld64 writes
+them: it loads a selector reference the linker adds to `__objc_selrefs`
+(pointing at the selector name it adds to `__objc_methname`) and jumps to
+`_objc_msgSend` through its `__got` slot.
 
 The output is a PIE `MH_EXECUTE`:
 
-- `__PAGEZERO`, `__TEXT` (`__text`, `__stubs`, `__cstring`, `__const`,
-  `__eh_frame`, `__unwind_info`), `__DATA_CONST` (`__got`, `__mod_init_func`, `__const`),
-  `__DATA` (`__data`, `__bss`) and `__LINKEDIT`.
+- `__PAGEZERO`, `__TEXT` (`__text`, `__stubs`, the sections kept by name,
+  `__cstring`, `__const`, `__eh_frame`, `__unwind_info`), `__DATA_CONST`
+  (`__got`, `__mod_init_func`, `__const`, the sections kept by name),
+  `__DATA` (`__data`, the sections kept by name, `__bss`) and `__LINKEDIT`.
 - Calls to imported functions go through a stub that jumps through a
   non-lazy `__got` slot; there is no lazy binding. GOT loads of local
   symbols point at a rebased slot.
@@ -1022,10 +1040,22 @@ The output is a PIE `MH_EXECUTE`:
   macOS 12 and later, or the rebase and bind opcodes of
   `LC_DYLD_INFO_ONLY` for older systems. `libSystem` is
   always ordinal 1; every other library the program links becomes its own
-  `LC_LOAD_DYLIB`, read from a text stub (`.tbd`, including multi-document
-  stubs with reexported libraries) or a real dylib (its install name from
-  `LC_ID_DYLIB` and its exports from the exports trie). Each import binds
-  to the library that exports it, and anything no input lists binds to
+  `LC_LOAD_DYLIB` with the library's current and compatibility versions,
+  read from a text stub (`.tbd` version 3 and 4 YAML or version 5 JSON,
+  including multi-document stubs) or a real dylib (its install name and
+  versions from `LC_ID_DYLIB` and its exports from the exports trie). A
+  stub's `objc-classes` stand for the `_OBJC_CLASS_$_` and
+  `_OBJC_METACLASS_$_` symbols, `objc-eh-types` for `_OBJC_EHTYPE_$_` and
+  `objc-ivars` for `_OBJC_IVAR_$_`. With a sysroot (the SDK), the stubs of
+  reexported libraries are read too: a public one (directly in `/usr/lib`, or
+  a framework in `/System/Library/Frameworks`) becomes its own
+  `LC_LOAD_DYLIB` after the others when the program uses it, as ld64 links
+  `CoreFoundation` and `libobjc` for `Foundation`, and the symbols of a
+  private one bind to the library that reexports it. Each import binds to the
+  library that exports it; an undefined reference that is weak in every
+  object (`N_WEAK_REF`, as for a class newer than the deployment target)
+  becomes a weak bind. Once the link has `libSystem`'s own stub, an import
+  that no library exports is an error, as with ld64; otherwise it binds to
   `libSystem`. The driver finds `lib<name>.tbd` or `.dylib` on the library
   paths and in the SDK (`SDKROOT`, or the Xcode command-line tools and Xcode
   locations), and frameworks as `<name>.framework/<name>.tbd` there.
@@ -1041,9 +1071,15 @@ The output is a PIE `MH_EXECUTE`:
   resolve a symbol are loaded.
 - `LC_SYMTAB`, `LC_DYSYMTAB` with the indirect symbol table for the stubs
   and GOT, `LC_LOAD_DYLINKER`, `LC_UUID`, `LC_BUILD_VERSION` (the
-  deployment target as both the minimum OS and the SDK version),
-  `LC_MAIN`, `LC_LOAD_DYLIB`, `LC_DATA_IN_CODE` (jump tables inside
-  `__text`) and `LC_CODE_SIGNATURE`.
+  deployment target as the minimum OS; the SDK version is the `Version` in
+  the sysroot's `SDKSettings.json`, or the deployment target without one),
+  `LC_MAIN` (`_main`, or the symbol `--entry` names, like ld's `-e`),
+  `LC_LOAD_DYLIB`, `LC_DATA_IN_CODE` (jump tables inside `__text`) and
+  `LC_CODE_SIGNATURE`.
+- `--sectcreate=SEG,SECT,FILE` puts a file into a section of its own, like
+  ld's `-sectcreate` (the simulator's `__TEXT,__entitlements`, for one).
+- A universal (fat) input, such as clang's `libclang_rt.iossim.a`, gives the
+  slice for the link's architecture.
 - An ad-hoc, linker-signed code signature: a SuperBlob with one
   CodeDirectory (version `0x20400`, SHA-256 of every 4 KiB page up to the
   signature, the executable segment marked as the main binary), which
@@ -1158,15 +1194,31 @@ in the linker's relocation loop).
 - Every Android link aligns loadable segments to 16 KiB or more.
 - `--lib --backend=native` with an Android target builds a shared object
   (`crtbegin_so.o`, `crtend_so.o`, `libunwind.a`, and `libandroid.so` and
-  `liblog.so` when the program uses them) on aarch64, x86_64 and armv7. It is
-  refused on i686, where it would need text relocations.
+  `liblog.so` when the program uses them) on aarch64, x86_64, armv7 and
+  i686, at any API level.
   `tools/bash/build-android-app.sh --native` uses it for the app library. Such
-  an app ran on the x86_64 Android 7.0 (API 24) emulator; aarch64 and armv7
-  were checked by structure only.
-- i686 code is not position independent, so the executable has text
-  relocations (`DT_TEXTREL`, text segment `RWE`). The Android 6 linker
-  accepts that and warns; newer releases refuse text relocations in
-  some situations, which is why this is only checked on API 23.
+  an app ran on the x86_64 Android 7.0 (API 24) emulator, for x86_64 and for
+  x86 (32-bit, `--target-sdk 35`); aarch64 and armv7 were checked by
+  structure only.
+- i686 code is position independent on Android too (see "Position
+  independence" below), so neither the executable nor the library has text
+  relocations: the text segment is `R E` and there is no `DT_TEXTREL`. Before,
+  i686 output had text relocations, which Android refuses in the libraries of
+  an app with a `targetSdkVersion` of 23 or more.
+- `--lib --backend=llvm` with an Android target links the same way, from an
+  object written by the in-process LLVM or by `clang -c` (which needs no
+  NDK). This is the default for Android libraries; `--linker=system` keeps
+  the `clang -shared` link. Compiler runtime calls (`__udivti3`, `__aeabi_*`
+  and the like) come from `libclang_rt.builtins-<arch>-android.a`, or from
+  `libc.so` where the stubs of an old level export them. Below API 24 Android
+  keeps the x86 stack only 4-byte aligned, so the IR for those i686 targets
+  carries the `override-stack-alignment` module flag (4), which makes LLVM
+  realign frames that hold 16-byte SSE values, as the NDK's `-mstackrealign`
+  does. The in-process LLVM puts a library's initializer in `.ctors` (the C
+  API cannot ask for `.init_array`); Android links turn `.ctors` and `.dtors`
+  input sections into `.init_array` and `.fini_array`, since bionic runs only
+  the arrays. `tools/bash/build-android-app.sh --llvm` uses it for the app
+  library.
 
 Status, stated plainly:
 
@@ -1197,7 +1249,7 @@ Status, stated plainly:
   the 64-bit output would have crashed too.
 - Not done: `.note.android.ident` from `crtbegin_dynamic.o` is not copied into
   a `PT_NOTE`, the x86_64 output is aligned to 4 KiB pages (aarch64 uses
-  64 KiB, which also suits 16 KiB devices), and i686 has text relocations.
+  64 KiB, which also suits 16 KiB devices).
 
 ## Static PIE
 
@@ -1301,11 +1353,14 @@ libraries; executables keep their absolute addressing.
   in its function and the object writer creates a local `.Lsalam.pcrel<N>`
   label for it after dead-code removal, which moves functions but never
   splits them. The RVC pass leaves both instructions 4 bytes long.
-- i686 code keeps absolute addresses, so an i686 library has text
-  relocations (`R_386_RELATIVE` and `R_386_32` in `.text`), `DT_TEXTREL`,
-  and a writable text segment, which is what lets musl, which ignores
-  `DT_TEXTREL`, apply them too. Its PLT stub finds its GOT slot with
-  `call`/`pop ecx`, since nothing sets up `ebx`.
+- i686 forms an address with `call` to the next instruction, `pop r` and
+  `lea r, [r + disp32]`: an `R_386_PC32` from the popped address for a symbol
+  of the object, or an `R_386_GOTPC` to the GOT followed by a load of the
+  symbol's slot (`R_386_GOT32X`) for any other. Nothing holds the GOT in
+  `ebx`, so the PLT stub finds its GOT slot with `call`/`pop ecx`. The
+  library has no text relocations, only `R_386_RELATIVE`, `R_386_GLOB_DAT`
+  and `R_386_JUMP_SLOT` (and `R_386_32` against a symbol in a writable or
+  `RELRO` section), and its text segment is not writable.
 
 ### Mach-O dylibs
 

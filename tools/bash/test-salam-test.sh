@@ -18,7 +18,7 @@ step() {
     echo "== $*"
     "$salam" "$@" >"$work/out.txt" 2>&1
     rc=$?
-    sed -e "s|$real/||g" -e "s|$work/||g" -e 's/^\[[0-9: -]*\]//' "$work/out.txt"
+    sed -e "s|$real/||g" -e "s|$work/||g" -e 's/^\[[0-9: -]*\]//' -e 's/ ([0-9][0-9.]*m\{0,1\}s)/ (T)/g' -e "s/ duration='[0-9]*'/ duration='N'/g" "$work/out.txt"
     echo "exit $rc"
 }
 
@@ -26,12 +26,15 @@ stepb() {
     echo "== $*"
     "$salam" "$@" >"$work/out.txt" 2>&1
     rc=$?
-    sed -e "s|$real/||g" -e "s|$work/||g" -e 's/^\[[0-9: -]*\]//' -e 's/[0-9][0-9.]* ns\/op ([0-9]* runs)/N ns\/op (R runs)/' "$work/out.txt"
+    sed -e "s|$real/||g" -e "s|$work/||g" -e 's/^\[[0-9: -]*\]//' \
+        -e 's/[0-9][0-9.]* ns\/op ([0-9]* runs)/N ns\/op (R runs)/' \
+        -e 's/ ([0-9][0-9.]*m\{0,1\}s)/ (T)/g' -e "s/ duration='[0-9]*'/ duration='N'/g" "$work/out.txt"
     echo "exit $rc"
 }
 
 cd "$work/en" || exit 1
 step test
+step test math_test.salam --verbose
 step test math_test.salam --run=negative
 step test lib --format=teamcity
 step test lib/strings_test.salam --backend=vm
@@ -68,6 +71,18 @@ cat "$work/crashexit.tsv"
 mkdir noeol
 printf 'func test_quiet():\n    print "hello"\n    testing.AssertEqInt(1, 1)\nend\n' >noeol/print_test.salam
 step test noeol
+step test noeol --verbose
+mkdir skipped
+{
+    printf 'func test_later():\n    try:\n        testing.Skip("not ready")\n    catch e:\n'
+    printf '        testing.FailErr(e)\n    end\nend\n\nfunc test_now():\n    testing.AssertEqInt(1, 1)\nend\n'
+} >skipped/skip_test.salam
+step test skipped
+step test skipped --format=teamcity
+mkdir buildfail
+printf 'func test_types():\n    testing.AssertEqInt(1, "one")\nend\n' >buildfail/types_test.salam
+printf 'func main:\n    println missing_name\nend\n' >buildfail/script_test.salam
+step test buildfail
 mkdir -p expect
 printf '// EXPECT: hello\n// EXPECT-NOT: goodbye\n// EXPECT-EXIT: 0\nfunc main:\n    println "hello"\nend\n' >expect/out.test.salam
 step test expect/out.test.salam
@@ -86,8 +101,47 @@ printf 'report: '
 cat "$work/report.tsv"
 step test expect --list
 step test expect/out.test.salam --jobs=1
+mkdir subs
+{
+    printf 'func test_parent():\n    testing.Run("one", ():\n        testing.AssertEqInt(1, 1)\n    end)\n'
+    printf '    testing.Run("two", ():\n        testing.AssertEqInt(1, 2)\n    end)\nend\n\n'
+    printf 'func test_other():\n    testing.Run("fine", ():\n        testing.AssertEqInt(1, 1)\n    end)\nend\n'
+} >subs/sub_test.salam
+step test subs
+step test subs --run=test_parent/one
+step test subs --run=other/fine --format=teamcity
+mkdir golden
+printf 'func main:\n    println "one"\n    printerrln "two"\nend\n' >golden/hello.salam
+printf 'one\ntwo\n' >golden/hello.out
+printf 'func main: int:\n    line := input ""\n    println "got " + line\n    ret 3\nend\n' >golden/echo.salam
+printf 'hello\n' >golden/echo.in
+printf 'got hello\n' >golden/echo.out
+printf '3\n' >golden/echo.exit
+printf 'func main:\n    println "kept"\nend\n' >golden/_helper.salam
+printf 'kept\n' >golden/_helper.out
+{
+    printf '// DEFINE: EXTRA\n// CONST: LEVEL=4\n// FLAGS: --log-level=error\n'
+    printf 'if EXTRA:\n    const WORD := "extra"\nelse:\n    const WORD := "plain"\nend\n\n'
+    printf 'func main:\n    println WORD, LEVEL\nend\n'
+} >golden/defs.salam
+printf 'extra 4\n' >golden/defs.out
+printf 'import testing\n\nfunc test_two():\n    testing.AssertEqInt(1 + 1, 2)\nend\n\nfunc main:\n    println "program"\nend\n' >golden/both.salam
+printf 'program\n' >golden/both.out
+step test golden
+mkdir drift
+printf 'func main:\n    println "one"\n    println "three"\nend\n' >drift/lines.salam
+printf 'one\ntwo\n' >drift/lines.out
+printf '// EXPECT: old\nfunc main:\n    println "new"\n    println ""\n    println "end"\nend\n' >drift/expect.test.salam
+step test drift
+step test drift --update
+echo "== drift files"
+cat drift/lines.out drift/expect.test.salam
+step test drift
 mkdir bench
-printf 'func bench_add():\n    mut s := 0\n    repeat 50 in i:\n        s += i\n    end\n    testing.AssertTrue(s > 0)\nend\n\nfunc test_one():\n    testing.AssertEqInt(1, 1)\nend\n' >bench/add_test.salam
+{
+    printf 'func bench_add():\n    mut s := 0\n    repeat 50 in i:\n        s += i\n    end\n'
+    printf '    testing.AssertTrue(s > 0)\nend\n\nfunc test_one():\n    testing.AssertEqInt(1, 1)\nend\n'
+} >bench/add_test.salam
 step test bench
 stepb test bench --bench
 stepb test bench --bench --run=nothing_like_this
@@ -136,6 +190,14 @@ printf '// انتظار نه: بدرود\nfunc main:\n    println "سلام"\nen
 step test expnot/ok.test.salam
 printf '// انتظار نه: سلام\nfunc main:\n    println "سلام"\nend\n' >expnot/bad.test.salam
 step test expnot/bad.test.salam
+printf '// انتظار-نه: بدرود\n// توقع-خط: سلام\nfunc main:\n    println "سلام"\nend\n' >expnot/hyphen.test.salam
+step test expnot/hyphen.test.salam
+printf '// انتظار-نه: سلام\nfunc main:\n    println "سلام"\nend\n' >expnot/hyphenbad.test.salam
+step test expnot/hyphenbad.test.salam
+mkdir gold
+printf '// تعریف: EXTRA\n// ثابت: LEVEL=4\n// پرچم: --log-level=error\nfunc main:\n    println LEVEL\nend\n' >gold/level.salam
+printf '4\n' >gold/level.out
+step test gold
 mkdir cover
 cat >cover/calc.salam <<'EOT'
 // زبان: فارسی

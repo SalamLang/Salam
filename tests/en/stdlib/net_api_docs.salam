@@ -1,0 +1,154 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import net.api
+import net.router
+import net.http.swagger
+import testing
+
+struct Address:
+    pub city: str
+    pub zip: str = ""
+end
+
+struct UserRef:
+    pub id: int
+end
+
+struct CreateUser:
+    pub name: str
+    pub email: str
+    pub age: int = 18
+    pub address: Address = Address { city = "" }
+end
+
+struct SearchUsers:
+    pub use api.Paging
+    pub name: str = ""
+end
+
+struct UserView:
+    pub id: int
+    pub name: str
+    pub email: str
+end
+
+func get_user(req: api.Request): UserView throw:
+    mut args := UserRef { id = 0 }
+    try api.Read(req, args, "id")
+    if args.id == 404:
+        throw Error.New(ErrorKind.NotFound, "no such user")
+    end
+    ret UserView { id = args.id, name = "Sara", email = "sara@example.com" }
+end
+
+func create_user(req: api.Request): UserView throw:
+    mut args := CreateUser { name = "", email = "" }
+    try api.Read(req, args, "name,email,address.city")
+    req.SetStatus(201)
+    ret UserView { id = args.age, name = args.name, email = args.email }
+end
+
+func w_get_user(ctx: i64):
+    req := api.Begin(ctx, "GET", "/users/:id")
+    try:
+        r := get_user(req)
+        if not api.IsRaw(req): api.Send(req, r) end
+    catch e:
+        p := api.ProblemOf(req, e, false)
+        api.WriteProblem(req, p)
+    end
+    api.End(req)
+end
+
+func w_create_user(ctx: i64):
+    req := api.Begin(ctx, "POST", "/users")
+    try:
+        r := create_user(req)
+        if not api.IsRaw(req): api.Send(req, r) end
+    catch e:
+        p := api.ProblemOf(req, e, false)
+        api.WriteProblem(req, p)
+    end
+    api.End(req)
+end
+
+func w_get_user_rpc(ctx: i64):
+    req := api.BeginRpc(ctx, "Users.GetUser")
+    try:
+        r := get_user(req)
+        if not api.IsRaw(req): api.Send(req, r) end
+    catch e:
+        p := api.ProblemOf(req, e, false)
+        api.WriteProblem(req, p)
+    end
+    api.End(req)
+end
+
+func main:
+    mut s := api.Settings { request_id = false, access_log = false }
+    s.i18n.languages.Push("en")
+    s.i18n.languages.Push("fa")
+    s.errors.log = false
+    api.Configure(s)
+    api.AddLabel("fa", "CreateUser.name", "نام")
+    mut d := api.NewDoc("Shop", "1.0.0")
+    api.DocRoute(d, "GET", "/users/:id", "id", UserRef { id = 0 }, UserView { id = 0, name = "", email = "" }, 200, "404", "Get a user", false)
+    api.DocRoute(d, "POST", "/users", "name,email,address.city", CreateUser { name = "", email = "" }, UserView { id = 0, name = "", email = "" }, 201, "409", "Create a user", false)
+    _r1 := swagger.Route(d, "GET", "/users")
+    api.DocInput(d, "GET", "+Paging", SearchUsers {})
+    api.DocOutput(d, 200, api.Page<UserView> {})
+    api.DocErrors(d, "400,422,500")
+    _r2 := swagger.Route(d, "DELETE", "/users/:id")
+    swagger.Deprecated(d)
+    api.DocInput(d, "DELETE", "id", UserRef { id = 0 })
+    api.DocNoResult(d, 204)
+    println swagger.SpecIndent(d)
+    each p in swagger.Problems(d):
+        println "problem:", p
+    end
+    mut r := router.NewRouter()
+    router.Get(r, "/users/:id", w_get_user)
+    router.Post(r, "/users", w_create_user)
+    api.UseRouter(r)
+    api.RpcMethod("Users.GetUser", w_get_user_rpc)
+    mut a := api.Call("GET", "/users/12", "", "en")
+    testing.AssertEqInt(a.status, 200)
+    println a.status, a.Header("Content-Language"), a.Header("Content-Type"), a.body
+    a.Free()
+    mut b := api.Call("POST", "/users", `{"age": "x", "address": {}}`, "fa")
+    testing.AssertEqInt(b.status, 422)
+    testing.AssertEqStr(b.Field("age").code, "type")
+    println b.status, b.code, b.lang, b.message
+    each f in b.fields:
+        println "  ", f.field, f.code, f.message
+    end
+    b.Free()
+    mut c := api.Call("GET", "/users/404", "", "fa")
+    println c.status, c.code, c.message
+    c.Free()
+    mut e := api.Call("GET", "/nope", "", "en")
+    println e.status, e.body
+    e.Free()
+    mut g := api.CallRpc("Users.GetUser", `{"id": 1}`, "en")
+    testing.AssertEqInt(g.status, 200)
+    println g.status, g.rpc_code, g.body
+    g.Free()
+    mut h := api.CallRpc("Users.GetUser", `{"id": "x"}`, "fa")
+    testing.AssertEqStr(h.Field("id").code, "type")
+    println h.status, h.rpc_code, h.code, h.message, h.Field("id").message
+    h.Free()
+    ret testing.Summary()
+end

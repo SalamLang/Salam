@@ -1,0 +1,732 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package api
+
+import str
+import mem
+
+const _PK_DOUBLE := 1
+
+const _PK_FLOAT := 2
+
+const _PK_INT32 := 3
+
+const _PK_INT64 := 4
+
+const _PK_UINT32 := 5
+
+const _PK_UINT64 := 6
+
+const _PK_SINT32 := 7
+
+const _PK_SINT64 := 8
+
+const _PK_FIXED32 := 9
+
+const _PK_FIXED64 := 10
+
+const _PK_SFIXED32 := 11
+
+const _PK_SFIXED64 := 12
+
+const _PK_BOOL := 13
+
+const _PK_STRING := 14
+
+const _PK_BYTES := 15
+
+const _PK_MSG := 16
+
+const _PK_MAP := 17
+
+struct _PField:
+    pub name: str = ""
+    pub num: int = 0
+    pub type_name: str = ""
+    pub repeated: bool = false
+    pub optional: bool = false
+    pub kind: int = 0
+    pub msg: int = -1
+    pub key_kind: int = 0
+    pub val_kind: int = 0
+    pub val_msg: int = -1
+    pub val_name: str = ""
+end
+
+struct _PMsg:
+    pub name: str = ""
+    pub fields: Vector<_PField> = Vector {}
+end
+
+struct _PRpc:
+    pub service: str = ""
+    pub method: str = ""
+    pub input: str = ""
+    pub output: str = ""
+    pub in_msg: int = -1
+    pub out_msg: int = -1
+end
+
+struct _PSchema:
+    pub package: str = ""
+    pub msgs: Vector<_PMsg> = Vector {}
+    pub rpcs: Vector<_PRpc> = Vector {}
+    pub services: Vector<str> = Vector {}
+    pub err: str = ""
+    pub owned: Vector<i64> = Vector {}
+end
+
+struct _LockEntry:
+    pub msg: str = ""
+    pub field: str = ""
+    pub num: int = 0
+    pub type_name: str = ""
+    pub repeated: bool = false
+    pub reserved: bool = false
+end
+
+@en "LockResult"
+@fa "نتیجه‌قفل"
+pub struct LockResult:
+    @en "lock"
+    @fa "قفل"
+    pub lock: str = ""
+    @en "schema"
+    @fa "طرح"
+    pub schema: str = ""
+    @en "problems"
+    @fa "مشکلات"
+    pub problems: Vector<str> = Vector {}
+end
+
+func _sc_own(sc &: _PSchema, s: str): str:
+    sc.owned.Push((s as void*) as i64)
+    ret s
+end
+
+func _scalar_kind(t: str): int:
+    ret match t:
+        "double": _PK_DOUBLE end
+        "float": _PK_FLOAT end
+        "int32": _PK_INT32 end
+        "int64": _PK_INT64 end
+        "uint32": _PK_UINT32 end
+        "uint64": _PK_UINT64 end
+        "sint32": _PK_SINT32 end
+        "sint64": _PK_SINT64 end
+        "fixed32": _PK_FIXED32 end
+        "fixed64": _PK_FIXED64 end
+        "sfixed32": _PK_SFIXED32 end
+        "sfixed64": _PK_SFIXED64 end
+        "bool": _PK_BOOL end
+        "string": _PK_STRING end
+        "bytes": _PK_BYTES end
+        else: 0 end
+    end
+end
+
+func _msg_index(sc: _PSchema, name: str): int:
+    repeat sc.msgs.Len() in i:
+        if sc.msgs.Get(i).name == name: ret i end
+    end
+    ret -1
+end
+
+func _words(s: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    n := s.Len()
+    mut i := 0
+    until i < n:
+        until i < n and (_byte(s, i) == 32 or _byte(s, i) == 9):
+            i++
+        end
+        if i >= n: break end
+        a := i
+        until i < n and _byte(s, i) != 32 and _byte(s, i) != 9:
+            i++
+        end
+        out.Push(s.Substr(a, i - a))
+    end
+    ret out
+end
+
+func _atoi(s: str): int:
+    mut v := 0
+    repeat s.Len() in i:
+        c := _byte(s, i)
+        if c < 48 or c > 57: ret -1 end
+        v = v * 10 + (c - 48)
+        if v > 536870911: ret -1 end
+    end
+    if s.Len() == 0: ret -1 end
+    ret v
+end
+
+func _starts_word(line: str, w: str): bool:
+    ret line.StartsWith(w) and line.Len() > w.Len() and _byte(line, w.Len()) == 32
+end
+
+func _rest(line: str, w: str): str:
+    ret str.Trim(line.Substr(w.Len(), line.Len() - w.Len()))
+end
+
+func _parse_field_line(sc &: _PSchema, body: str, f &: _PField): str:
+    eqp := body.Find(" = ")
+    if eqp <= 0: ret "a field needs 'name = number type': " + body end
+    nm := body.Substr(0, eqp)
+    f.name = _sc_own(sc, str.Trim(nm))
+    mem.Free(nm as void*)
+    tail := body.Substr(eqp + 3, body.Len() - eqp - 3)
+    defer mem.Free(tail as void*)
+    mut ws := _words(tail)
+    defer _free_strs(ws)
+    if ws.Len() < 2: ret "a field needs a number and a type: " + body end
+    f.num = _atoi(ws.Get(0))
+    if f.num < 0: ret "a field number is not valid: " + body end
+    f.type_name = _sc_own(sc, str.Clone(ws.Get(1)))
+    repeat ws.Len() - 2 in k:
+        w := ws.Get(k + 2)
+        if w == "repeated": f.repeated = true
+        else w == "optional": f.optional = true
+        else w == "reserved": f.optional = false
+        else:
+            ret "unknown word '" + w + "' in: " + body
+        end
+    end
+    ret ""
+end
+
+func _split_map(t: str, k &: str, v &: str): bool:
+    if not t.StartsWith("map<") or not t.EndsWith(">"): ret false end
+    inner := t.Substr(4, t.Len() - 5)
+    defer mem.Free(inner as void*)
+    c := inner.Find(",")
+    if c <= 0: ret false end
+    a := inner.Substr(0, c)
+    b := inner.Substr(c + 1, inner.Len() - c - 1)
+    k = str.Trim(a)
+    v = str.Trim(b)
+    mem.Free(a as void*)
+    mem.Free(b as void*)
+    ret true
+end
+
+func _resolve(sc &: _PSchema): str:
+    repeat sc.msgs.Len() in mi:
+        mut m := sc.msgs.Get(mi)
+        repeat m.fields.Len() in fi:
+            mut f := m.fields.Get(fi)
+            mut mk := ""
+            mut mv := ""
+            if _split_map(f.type_name, mk, mv):
+                f.kind = _PK_MAP
+                f.key_kind = _scalar_kind(mk)
+                f.val_kind = _scalar_kind(mv)
+                f.val_name = _sc_own(sc, mv)
+                if f.val_kind == 0:
+                    f.val_msg = _msg_index(sc, mv)
+                    f.val_kind = _PK_MSG
+                end
+                bad_key := f.key_kind == 0 or f.key_kind == _PK_DOUBLE or f.key_kind == _PK_FLOAT or f.key_kind == _PK_BYTES
+                mem.Free(mk as void*)
+                if bad_key or (f.val_kind == _PK_MSG and f.val_msg < 0):
+                    ret "a map type is not valid: " + m.name + "." + f.name + " " + f.type_name
+                end
+            else:
+                f.kind = _scalar_kind(f.type_name)
+                if f.kind == 0:
+                    f.msg = _msg_index(sc, f.type_name)
+                    if f.msg < 0: ret "unknown type " + f.type_name + " in " + m.name + "." + f.name end
+                    f.kind = _PK_MSG
+                end
+            end
+            m.fields.Set(fi, f)
+        end
+        sc.msgs.Set(mi, m)
+    end
+    repeat sc.rpcs.Len() in ri:
+        mut r := sc.rpcs.Get(ri)
+        r.in_msg = _msg_index(sc, r.input)
+        r.out_msg = _msg_index(sc, r.output)
+        if r.in_msg < 0 or r.out_msg < 0:
+            ret "unknown message in rpc " + r.service + "." + r.method
+        end
+        sc.rpcs.Set(ri, r)
+    end
+    ret ""
+end
+
+func _parse_proto(text: str): _PSchema:
+    mut sc := _PSchema {}
+    mut lines := text.Split("\n")
+    defer _free_strs(lines)
+    mut service := ""
+    mut err := ""
+    each raw in lines:
+        line := str.Trim(raw)
+        _sc_own(sc, line)
+        if line.Len() == 0 or _byte(line, 0) == 35: continue end
+        if _starts_word(line, "package"):
+            sc.package = _sc_own(sc, _rest(line, "package"))
+        else _starts_word(line, "message"):
+            sc.msgs.Push(_PMsg { name = _sc_own(sc, _rest(line, "message")) })
+        else _starts_word(line, "service"):
+            service = _sc_own(sc, _rest(line, "service"))
+            sc.services.Push(service)
+        else _starts_word(line, "rpc"):
+            r := _rest(line, "rpc")
+            mut ws := _words(r)
+            mem.Free(r as void*)
+            if ws.Len() != 3 or service.Len() == 0:
+                _free_strs(ws)
+                err = "an rpc needs a service and 'rpc Method Input Output': " + line
+                break
+            end
+            sc.rpcs.Push(_PRpc { service = service, method = _sc_own(sc, str.Clone(ws.Get(0))), input = _sc_own(sc, str.Clone(ws.Get(1))), output = _sc_own(sc, str.Clone(ws.Get(2))) })
+            _free_strs(ws)
+        else _starts_word(line, "field"):
+            if sc.msgs.Len() == 0:
+                err = "a field outside a message: " + line
+                break
+            end
+            body := _rest(line, "field")
+            mut f := _PField {}
+            err = _parse_field_line(sc, body, f)
+            mem.Free(body as void*)
+            if err.Len() > 0: break end
+            mut m := sc.msgs.Get(sc.msgs.Len() - 1)
+            m.fields.Push(f)
+            sc.msgs.Set(sc.msgs.Len() - 1, m)
+        else:
+            err = "unknown line: " + line
+            break
+        end
+    end
+    if err.Len() == 0: err = _resolve(sc) end
+    if err.Len() > 0: sc.err = _sc_own(sc, err) end
+    ret sc
+end
+
+func _free_proto(sc &: _PSchema):
+    each p in sc.owned:
+        mem.Free(p as void*)
+    end
+    sc.owned.Free()
+    each m in sc.msgs:
+        mut fs := m.fields
+        fs.Free()
+    end
+    sc.msgs.Free()
+    sc.rpcs.Free()
+    sc.services.Free()
+end
+
+func _schema_text(sc: _PSchema): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    if sc.package.Len() > 0:
+        str.BufAppend(b, "package ")
+        str.BufAppend(b, sc.package)
+        str.BufAppendChar(b, 10)
+    end
+    each svc in sc.services:
+        str.BufAppend(b, "service ")
+        str.BufAppend(b, svc)
+        str.BufAppendChar(b, 10)
+        each r in sc.rpcs:
+            if r.service == svc:
+                str.BufAppend(b, "rpc ")
+                str.BufAppend(b, r.method)
+                str.BufAppendChar(b, 32)
+                str.BufAppend(b, r.input)
+                str.BufAppendChar(b, 32)
+                str.BufAppend(b, r.output)
+                str.BufAppendChar(b, 10)
+            end
+        end
+    end
+    each m in sc.msgs:
+        str.BufAppend(b, "message ")
+        str.BufAppend(b, m.name)
+        str.BufAppendChar(b, 10)
+        each f in m.fields:
+            str.BufAppend(b, "field ")
+            str.BufAppend(b, f.name)
+            str.BufAppend(b, " = ")
+            str.BufAppendInt(b, f.num as i64)
+            str.BufAppendChar(b, 32)
+            str.BufAppend(b, f.type_name)
+            if f.repeated: str.BufAppend(b, " repeated") end
+            if f.optional: str.BufAppend(b, " optional") end
+            str.BufAppendChar(b, 10)
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func _is_ident(s: str): bool:
+    n := s.Len()
+    if n == 0: ret false end
+    repeat n in i:
+        c := _byte(s, i)
+        alpha := (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+        if not alpha and not (i > 0 and c >= 48 and c <= 57): ret false end
+    end
+    ret true
+end
+
+func _proto_msg_name(sc: _PSchema, name: str): str:
+    if _is_ident(name): ret str.Clone(name) end
+    i := _msg_index(sc, name)
+    ret "Message" + str.FromInt((i + 1) as i64)
+end
+
+func _proto_type(sc: _PSchema, t: str): str:
+    if _scalar_kind(t) > 0: ret str.Clone(t) end
+    ret _proto_msg_name(sc, t)
+end
+
+func _lock_parse(text: str): Vector<_LockEntry>:
+    mut out := Vector {} as Vector<_LockEntry>
+    mut lines := text.Split("\n")
+    defer _free_strs(lines)
+    each raw in lines:
+        line := str.Trim(raw)
+        dot := line.Find(".")
+        eqp := line.Find(" = ")
+        if line.Len() == 0 or _byte(line, 0) == 35 or dot <= 0 or eqp <= dot:
+            mem.Free(line as void*)
+            continue
+        end
+        tail := line.Substr(eqp + 3, line.Len() - eqp - 3)
+        mut ws := _words(tail)
+        mem.Free(tail as void*)
+        if ws.Len() >= 2 and _atoi(ws.Get(0)) > 0:
+            fname := line.Substr(dot + 1, eqp - dot - 1)
+            mut e := _LockEntry { msg = line.Substr(0, dot), field = str.Trim(fname), num = _atoi(ws.Get(0)), type_name = str.Clone(ws.Get(1)) }
+            mem.Free(fname as void*)
+            repeat ws.Len() - 2 in k:
+                w := ws.Get(k + 2)
+                if w == "repeated": e.repeated = true end
+                if w == "reserved": e.reserved = true end
+            end
+            out.Push(e)
+        end
+        _free_strs(ws)
+        mem.Free(line as void*)
+    end
+    ret out
+end
+
+func _lock_free(v &: Vector<_LockEntry>):
+    each e in v:
+        mem.Free(e.msg as void*)
+        mem.Free(e.field as void*)
+        mem.Free(e.type_name as void*)
+    end
+    v.Free()
+end
+
+func _wire_group(t: str): int:
+    k := _scalar_kind(t)
+    if k == _PK_INT32 or k == _PK_INT64 or k == _PK_UINT32 or k == _PK_UINT64 or k == _PK_BOOL: ret 1 end
+    if k == _PK_SINT32 or k == _PK_SINT64: ret 2 end
+    if k == _PK_FIXED32 or k == _PK_SFIXED32: ret 3 end
+    if k == _PK_FIXED64 or k == _PK_SFIXED64: ret 4 end
+    if k == _PK_STRING or k == _PK_BYTES: ret 5 end
+    if k == _PK_FLOAT: ret 6 end
+    if k == _PK_DOUBLE: ret 7 end
+    if t.StartsWith("map<"): ret 8 end
+    ret 9
+end
+
+func _compatible(old_t: str, old_rep: bool, new_t: str, new_rep: bool): bool:
+    if old_t == new_t and old_rep == new_rep: ret true end
+    og := _wire_group(old_t)
+    ng := _wire_group(new_t)
+    if og == 8 or ng == 8:
+        if og != ng: ret false end
+        mut ok1 := ""
+        mut ov1 := ""
+        mut nk1 := ""
+        mut nv1 := ""
+        _split_map(old_t, ok1, ov1)
+        _split_map(new_t, nk1, nv1)
+        same := _compatible(ok1, false, nk1, false) and _compatible(ov1, false, nv1, false)
+        mem.Free(ok1 as void*)
+        mem.Free(ov1 as void*)
+        mem.Free(nk1 as void*)
+        mem.Free(nv1 as void*)
+        ret same
+    end
+    len_like := (og == 5 or og == 9) and (ng == 5 or ng == 9)
+    if old_rep != new_rep and not len_like: ret false end
+    if og == ng: ret true end
+    ret (og == 9 and ng == 5 and new_t == "bytes") or (ng == 9 and og == 5 and old_t == "bytes")
+end
+
+func _lock_find(v: Vector<_LockEntry>, msg: str, field: str): int:
+    repeat v.Len() in i:
+        e := v.Get(i)
+        if e.msg == msg and e.field == field: ret i end
+    end
+    ret -1
+end
+
+func _num_taken(v: Vector<_LockEntry>, msg: str, num: int): bool:
+    each e in v:
+        if e.msg == msg and e.num == num: ret true end
+    end
+    ret false
+end
+
+func _next_num(v: Vector<_LockEntry>, msg: str): int:
+    mut top := 0
+    each e in v:
+        if e.msg == msg and e.num > top: top = e.num end
+    end
+    mut n := top + 1
+    if n >= 19000 and n <= 19999: n = 20000 end
+    ret n
+end
+
+func _lock_text(v: Vector<_LockEntry>, order: Vector<str>): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    each m in order:
+        mut nums := Vector {} as Vector<int>
+        each e in v:
+            if e.msg == m: nums.Push(e.num) end
+        end
+        repeat nums.Len() in i:
+            mut j := i
+            until j > 0 and nums.Get(j - 1) > nums.Get(j):
+                t := nums.Get(j)
+                nums.Set(j, nums.Get(j - 1))
+                nums.Set(j - 1, t)
+                j--
+            end
+        end
+        each num in nums:
+            each e in v:
+                if e.msg == m and e.num == num:
+                    str.BufAppend(b, e.msg)
+                    str.BufAppendChar(b, 46)
+                    str.BufAppend(b, e.field)
+                    str.BufAppend(b, " = ")
+                    str.BufAppendInt(b, e.num as i64)
+                    str.BufAppendChar(b, 32)
+                    str.BufAppend(b, e.type_name)
+                    if e.repeated: str.BufAppend(b, " repeated") end
+                    if e.reserved: str.BufAppend(b, " reserved") end
+                    str.BufAppendChar(b, 10)
+                end
+            end
+        end
+        nums.Free()
+    end
+    ret str.BufStr(b)
+end
+
+@en "LockMerge"
+@fa "ادغام قفل"
+pub func LockMerge(lock: str, schema: str): LockResult:
+    mut res := LockResult {}
+    mut sc := _parse_proto(schema)
+    defer _free_proto(sc)
+    if sc.err.Len() > 0:
+        res.problems.Push(str.Clone(sc.err))
+        res.lock = str.Clone(lock)
+        res.schema = str.Clone(schema)
+        ret res
+    end
+    mut entries := _lock_parse(lock)
+    defer _lock_free(entries)
+    mut order := Vector {} as Vector<str>
+    defer order.Free()
+    each m in sc.msgs:
+        order.Push(m.name)
+    end
+    each e in entries:
+        if not _has_str(order, e.msg): order.Push(e.msg) end
+    end
+    repeat sc.msgs.Len() in mi:
+        mut m := sc.msgs.Get(mi)
+        repeat m.fields.Len() in fi:
+            mut f := m.fields.Get(fi)
+            at := _lock_find(entries, m.name, f.name)
+            if at >= 0:
+                mut e := entries.Get(at)
+                if not _compatible(e.type_name, e.repeated, f.type_name, f.repeated):
+                    mut was := e.type_name
+                    if e.repeated: was = "repeated " + e.type_name end
+                    mut now := f.type_name
+                    if f.repeated: now = "repeated " + f.type_name end
+                    res.problems.Push(m.name + "." + f.name + ": " + was + " -> " + now + " is not wire compatible")
+                else:
+                    mem.Free(e.type_name as void*)
+                    e.type_name = str.Clone(f.type_name)
+                    e.repeated = f.repeated
+                    e.reserved = false
+                    entries.Set(at, e)
+                end
+                f.num = e.num
+            else:
+                mut num := f.num
+                if num <= 0 or _num_taken(entries, m.name, num): num = _next_num(entries, m.name) end
+                f.num = num
+                entries.Push(_LockEntry { msg = str.Clone(m.name), field = str.Clone(f.name), num = num, type_name = str.Clone(f.type_name), repeated = f.repeated })
+            end
+            m.fields.Set(fi, f)
+        end
+        sc.msgs.Set(mi, m)
+    end
+    repeat entries.Len() in i:
+        mut e := entries.Get(i)
+        mi := _msg_index(sc, e.msg)
+        mut alive := false
+        if mi >= 0:
+            each f in sc.msgs.Get(mi).fields:
+                if f.name == e.field: alive = true end
+            end
+        end
+        if not alive and not e.reserved:
+            e.reserved = true
+            entries.Set(i, e)
+        end
+    end
+    res.lock = _lock_text(entries, order)
+    res.schema = _schema_text(sc)
+    ret res
+end
+
+@en "ProtoFile"
+@fa "پرونده پروتو"
+pub func ProtoFile(schema: str, lock: str): str:
+    mut sc := _parse_proto(schema)
+    defer _free_proto(sc)
+    if sc.err.Len() > 0: ret "" end
+    mut entries := _lock_parse(lock)
+    defer _lock_free(entries)
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, "syntax = \"proto3\";\n")
+    if sc.package.Len() > 0:
+        str.BufAppend(b, "\npackage ")
+        str.BufAppend(b, sc.package)
+        str.BufAppend(b, ";\n")
+    end
+    each svc in sc.services:
+        str.BufAppend(b, "\nservice ")
+        str.BufAppend(b, svc)
+        str.BufAppend(b, " {\n")
+        each r in sc.rpcs:
+            if r.service == svc:
+                in_type := _proto_type(sc, r.input)
+                out_type := _proto_type(sc, r.output)
+                str.BufAppend(b, "  rpc ")
+                str.BufAppend(b, r.method)
+                str.BufAppendChar(b, 40)
+                str.BufAppend(b, in_type)
+                str.BufAppend(b, ") returns (")
+                str.BufAppend(b, out_type)
+                str.BufAppend(b, ");\n")
+                mem.Free(in_type as void*)
+                mem.Free(out_type as void*)
+            end
+        end
+        str.BufAppend(b, "}\n")
+    end
+    each m in sc.msgs:
+        mn := _proto_msg_name(sc, m.name)
+        str.BufAppend(b, "\nmessage ")
+        str.BufAppend(b, mn)
+        str.BufAppend(b, " {\n")
+        if mn != m.name:
+            str.BufAppend(b, "  // ")
+            str.BufAppend(b, m.name)
+            str.BufAppendChar(b, 10)
+        end
+        mem.Free(mn as void*)
+        each f in m.fields:
+            str.BufAppend(b, "  ")
+            if f.kind == _PK_MAP:
+                mut mk := ""
+                mut mv := ""
+                _split_map(f.type_name, mk, mv)
+                vt := _proto_type(sc, mv)
+                str.BufAppend(b, "map<")
+                str.BufAppend(b, mk)
+                str.BufAppend(b, ", ")
+                str.BufAppend(b, vt)
+                str.BufAppendChar(b, 62)
+                mem.Free(mk as void*)
+                mem.Free(mv as void*)
+                mem.Free(vt as void*)
+            else:
+                if f.repeated:
+                    str.BufAppend(b, "repeated ")
+                else f.optional and f.kind != _PK_MSG:
+                    str.BufAppend(b, "optional ")
+                end
+                t := _proto_type(sc, f.type_name)
+                str.BufAppend(b, t)
+                mem.Free(t as void*)
+            end
+            str.BufAppendChar(b, 32)
+            if _is_ident(f.name):
+                str.BufAppend(b, f.name)
+            else:
+                str.BufAppend(b, "field_")
+                str.BufAppendInt(b, f.num as i64)
+            end
+            str.BufAppend(b, " = ")
+            str.BufAppendInt(b, f.num as i64)
+            if not _is_ident(f.name):
+                str.BufAppend(b, " [json_name = ")
+                _jstr(b, f.name)
+                str.BufAppendChar(b, 93)
+            end
+            str.BufAppend(b, ";\n")
+        end
+        mut rnums := Vector {} as Vector<int>
+        mut rnames := Vector {} as Vector<str>
+        each e in entries:
+            if e.msg == m.name and e.reserved:
+                rnums.Push(e.num)
+                if _is_ident(e.field): rnames.Push(e.field) end
+            end
+        end
+        if rnums.Len() > 0:
+            str.BufAppend(b, "  reserved ")
+            repeat rnums.Len() in i:
+                if i > 0: str.BufAppend(b, ", ") end
+                str.BufAppendInt(b, rnums.Get(i) as i64)
+            end
+            str.BufAppend(b, ";\n")
+        end
+        if rnames.Len() > 0:
+            str.BufAppend(b, "  reserved ")
+            repeat rnames.Len() in i:
+                if i > 0: str.BufAppend(b, ", ") end
+                _jstr(b, rnames.Get(i))
+            end
+            str.BufAppend(b, ";\n")
+        end
+        rnums.Free()
+        rnames.Free()
+        str.BufAppend(b, "}\n")
+    end
+    ret str.BufStr(b)
+end

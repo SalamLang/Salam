@@ -439,6 +439,32 @@ jobs:
             fi
           fi
           rm -f smoke.salam smoke_exe smoke_musl smoke.exe smoke_a64 smoke_i686 smoke_armhf smoke.o salam_mod_*.c salam_mod_*.h
+      - name: Smoke-test Android libraries through the in-process LLVM
+        continue-on-error: true
+        run: |
+          set -eu
+          export SALAM_STD="$PWD/std"
+          pack="$RUNNER_TEMP/android-sysroot"
+          sh tools/bash/stage-android-sysroot.sh --no-sqlite "$pack" "$ANDROID_NDK_HOME"
+          for spec in x86_64-linux-android21:x86_64 i686-linux-android15:x86; do
+            tri=${spec%%:*}
+            abi=${spec##*:}
+            host="$pack/host/$abi"
+            set --
+            [ ! -f "$host/salam_compat.o" ] || set -- "--link-object=$host/salam_compat.o"
+            lib="$RUNNER_TEMP/android-llvm/$tri/libsalamapp.so"
+            mkdir -p "$RUNNER_TEMP/android-llvm/$tri"
+            env -u ANDROID_NDK_HOME -u ANDROID_NDK_ROOT -u ANDROID_NDK -u ANDROID_HOME -u ANDROID_SDK_ROOT \
+              PATH=/usr/bin:/bin SALAM_ANDROID_SYSROOT="$pack" \
+              ./salam build compiler/mobile/host/ios/smoke.salam --ui=native --backend=llvm --linker=builtin \
+              --lib --target="$tri" --link-object="$host/salam_host.o" \
+              --link-object="$host/salam_host_common.o" "$@" --output="$lib" --log-level=warn
+            readelf -d "$lib" | grep -q INIT_ARRAY
+            if readelf -d "$lib" | grep -q TEXTREL || readelf -S "$lib" | grep -q '\.ctors'; then
+              echo "::error::$lib has text relocations or a .ctors section"
+              exit 1
+            fi
+          done
       - name: Set up pinned tcc
         if: env.RELEASE_TESTS == 'true' && (startsWith(github.event.head_commit.message, 'release:') || (github.event_name == 'workflow_dispatch' && inputs.nightly))
         uses: ./.github/actions/setup-tcc # zizmor: ignore[self-repository]

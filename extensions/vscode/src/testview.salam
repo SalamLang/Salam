@@ -1,0 +1,202 @@
+/*
+ * Salam Programming Language - VS Code Test Explorer for `salam test`.
+ *
+ * Finds the test_ and bench_ functions (Persian: آزمون and محک) of open
+ * Salam files and of *_test.salam files in the workspace, and runs them with
+ * `salam test --format=teamcity`, reading the result of each test from the
+ * TeamCity messages. Written as JavaScript through the same Function bridge
+ * as editor.salam, because it is made of vscode objects and callbacks.
+ */
+
+package testview
+
+import node
+
+const TESTS_JS := `
+return function (api) {
+  const vscode = api.vscode;
+  const context = api.context;
+  const cp = api.cp;
+  const path = api.path;
+  if (!vscode.tests || typeof vscode.tests.createTestController !== "function") return {};
+  const cfg = () => vscode.workspace.getConfiguration("salam");
+  const ctrl = vscode.tests.createTestController("salam", "Salam");
+  context.subscriptions.push(ctrl);
+
+  const HEAD = /^(?:func|\u062a\u0627\u0628\u0639)[ \t]+((?:test_|bench_|\u0622\u0632\u0645\u0648\u0646|\u0645\u062d\u06a9)[^():\/]*?)[ \t]*(?:\([ \t]*\))?[ \t]*(?:throw|\u067e\u0631\u062a\u0627\u0628[ \t]+\u062e\u0637\u0627)?[ \t]*:[ \t]*(?:\/\/.*)?$/;
+  const isBench = (name) => name.startsWith("bench_") || name.startsWith("\u0645\u062d\u06a9");
+  const isSalam = (uri) => uri && uri.scheme === "file" && /\.salam$/i.test(uri.fsPath);
+  const meta = new WeakMap();
+
+  const parse = (text) => {
+    const out = [];
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const m = HEAD.exec(lines[i]);
+      if (m) out.push({ name: m[1].trim(), line: i, end: lines[i].length });
+    }
+    return out;
+  };
+
+  const update = (uri, text) => {
+    if (!isSalam(uri)) return;
+    const id = uri.toString();
+    const found = parse(text);
+    if (found.length === 0) {
+      ctrl.items.delete(id);
+      return;
+    }
+    let file = ctrl.items.get(id);
+    if (!file) {
+      file = ctrl.createTestItem(id, path.basename(uri.fsPath), uri);
+      meta.set(file, { file: uri.fsPath });
+      ctrl.items.add(file);
+    }
+    const kids = found.map((t) => {
+      const item = ctrl.createTestItem(id + "#" + t.name, t.name, uri);
+      item.range = new vscode.Range(t.line, 0, t.line, t.end);
+      meta.set(item, { file: uri.fsPath, name: t.name, bench: isBench(t.name) });
+      return item;
+    });
+    file.children.replace(kids);
+  };
+
+  const fromDoc = (doc) => { if (doc && doc.languageId === "salam") update(doc.uri, doc.getText()); };
+  const fromDisk = (uri) => Promise.resolve(vscode.workspace.fs.readFile(uri))
+    .then((bytes) => update(uri, Buffer.from(bytes).toString("utf8")))
+    .catch(() => undefined);
+
+  ctrl.resolveHandler = (item) => {
+    if (item) return undefined;
+    return Promise.resolve(vscode.workspace.findFiles("**/*{_test,.test}.salam", "**/{node_modules,.git,build,out,target,dist,vendor}/**", 2000))
+      .then((uris) => Promise.all((uris || []).map(fromDisk)))
+      .catch(() => undefined);
+  };
+  for (const doc of vscode.workspace.textDocuments || []) fromDoc(doc);
+  const sub = (d) => { if (d) context.subscriptions.push(d); };
+  sub(vscode.workspace.onDidOpenTextDocument(fromDoc));
+  sub(vscode.workspace.onDidChangeTextDocument((e) => fromDoc(e.document)));
+
+  const unescape = (v) => v.replace(/\|(.)/g, (_m, c) => (c === "n" ? "\n" : c === "r" ? "\r" : c));
+  const message = (line) => {
+    const m = /^##teamcity\[(\w+)((?:\s+\w+='(?:[^'|]|\|.)*')*)\s*\]/.exec(line.trim());
+    if (!m) return null;
+    const attrs = {};
+    const re = /(\w+)='((?:[^'|]|\|.)*)'/g;
+    let a;
+    while ((a = re.exec(m[2]))) attrs[a[1]] = unescape(a[2]);
+    return { kind: m[1], attrs };
+  };
+
+  const argsFor = (file, name, bench) => {
+    const c = cfg();
+    const args = ["test", file, "--format=teamcity"];
+    if (bench) args.push("--bench");
+    if (name) args.push("--run=^" + name + "$");
+    const gen = c.get("run.backend", "auto");
+    if (["native", "llvm", "c", "vm", "tree"].includes(gen)) args.push("--backend=" + gen);
+    const lang = c.get("languagePack", "auto");
+    if (lang === "en" || lang === "fa") args.push("--lang=" + lang);
+    const std = c.get("stdlibPath", "");
+    if (std) args.push("--stdlib-path=" + std);
+    return args;
+  };
+
+  const runOne = (run, token, job) => new Promise((resolve) => {
+    const byName = new Map(job.items.map((it) => [meta.get(it).name, it]));
+    for (const it of job.items) run.started(it);
+    const done = new Set();
+    const failed = new Map();
+    const child = cp.execFile(
+      cfg().get("compilerPath", "salam"),
+      argsFor(job.file, job.name, job.bench),
+      { cwd: path.dirname(job.file), maxBuffer: 64 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const text = String(stdout || "");
+        let whole = "";
+        for (const line of text.split(/\r?\n/)) {
+          const msg = message(line);
+          if (!msg) {
+            if (line !== "") run.appendOutput(line + "\r\n");
+            continue;
+          }
+          const item = byName.get(msg.attrs.name);
+          if (msg.kind === "testFailed") {
+            const why = [msg.attrs.message, msg.attrs.details].filter(Boolean).join("\n");
+            if (item) failed.set(item, why);
+            else whole = why || "failed";
+          } else if (msg.kind === "testIgnored" && item) {
+            run.skipped(item);
+            done.add(item);
+          } else if (msg.kind === "testFinished" && item && !done.has(item)) {
+            done.add(item);
+            const ms = Number(msg.attrs.duration);
+            const t = Number.isFinite(ms) ? ms : undefined;
+            if (failed.has(item)) {
+              const tm = new vscode.TestMessage(failed.get(item) || "failed");
+              if (item.uri && item.range) tm.location = new vscode.Location(item.uri, item.range);
+              run.failed(item, tm, t);
+            } else {
+              run.passed(item, t);
+            }
+          }
+        }
+        const errText = String(stderr || "").trim();
+        if (errText) run.appendOutput(errText.replace(/\r?\n/g, "\r\n") + "\r\n");
+        for (const it of job.items) {
+          if (done.has(it)) continue;
+          if (token.isCancellationRequested) run.skipped(it);
+          else if (err && err.code === "ENOENT") run.errored(it, new vscode.TestMessage("could not run '" + cfg().get("compilerPath", "salam") + "'; set salam.compilerPath"));
+          else if (failed.has(it) || whole || err) run.failed(it, new vscode.TestMessage(failed.get(it) || whole || errText || "failed"));
+          else run.skipped(it);
+        }
+        resolve();
+      },
+    );
+    const stop = token.onCancellationRequested(() => { try { child.kill(); } catch (e) {} });
+    child.on("close", () => stop.dispose());
+  });
+
+  const handler = (request, token) => {
+    const run = ctrl.createTestRun(request);
+    const skip = new Set(request.exclude || []);
+    const jobs = [];
+    const add = (item) => {
+      if (skip.has(item)) return;
+      const m = meta.get(item);
+      if (!m) return;
+      if (m.name) {
+        jobs.push({ file: m.file, name: m.name, bench: m.bench, items: [item] });
+        return;
+      }
+      const tests = [];
+      const benches = [];
+      item.children.forEach((k) => { if (!skip.has(k)) (meta.get(k).bench ? benches : tests).push(k); });
+      if (tests.length > 0) jobs.push({ file: m.file, name: "", bench: false, items: tests });
+      benches.forEach(add);
+    };
+    if (request.include) request.include.forEach(add);
+    else ctrl.items.forEach(add);
+    const chain = jobs.reduce((p, job) => p.then(() => (token.isCancellationRequested ? undefined : runOne(run, token, job))), Promise.resolve());
+    return chain.then(() => run.end(), () => run.end());
+  };
+  ctrl.createRunProfile("Run", 1, handler, true);
+  return { controller: ctrl, parse, message };
+};
+`
+
+func jsstr(s: str): i64:
+    holder := node.NewObject()
+    node.SetStr(holder, "v", s)
+    ret node.GetProp(holder, "v")
+end
+
+pub func Start(vsc: i64, context: i64): i64:
+    api := node.NewObject()
+    node.SetProp(api, "vscode", vsc)
+    node.SetProp(api, "context", context)
+    node.SetProp(api, "cp", node.Require("child_process"))
+    node.SetProp(api, "path", node.Require("path"))
+    factory := node.Invoke0(node.New1(node.Global("Function"), jsstr(TESTS_JS)))
+    ret node.Invoke1(factory, api)
+end

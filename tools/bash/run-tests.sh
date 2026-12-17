@@ -144,6 +144,46 @@ $cerrs"
         wk_check "$expabs" "$got"
     }
 
+    wk_api() {
+        jobdir="$WORK/apijob_${jobid}_$$"
+        mkdir -p "$jobdir"
+        cp -R "$fabs/." "$jobdir/"
+        if [ "$exp" != - ]; then
+            got=$( (cd "$jobdir" && "$SALAM_ABS" routes --no-color --lang="$lang") 2>&1 | tr -d '\r')
+            if [ -d std/net/api ] && ! (cd "$jobdir" && "$SALAM_ABS" check . --no-color --lang="$lang") >"$jobdir/check.log" 2>&1; then
+                echo "FAIL $label (salam check fails)"
+                head -12 "$jobdir/check.log" | sed 's/^/  /'
+                rm -rf "$jobdir"
+                return
+            fi
+            rm -rf "$jobdir"
+            wk_check "$expabs" "$got"
+            return
+        fi
+        acode=$(directive "$jobdir/main.salam" 'EXPECT|انتظار|توقع' | head -1 | cut -d' ' -f1)
+        out=$( (cd "$jobdir" && "$SALAM_ABS" check main.salam --no-color --lang="$lang") 2>&1 | tr -d '\r')
+        afail=""
+        msgs=$(directive "$jobdir/main.salam" 'EXPECT-MSG|انتظار پیام')
+        while IFS= read -r want_msg; do
+            [ -n "$want_msg" ] || continue
+            printf '%s\n' "$out" | grep -qF -- "$want_msg" || afail="want message '$want_msg'"
+        done <<EOF_AMSGS
+$msgs
+EOF_AMSGS
+        acode_fa=$(printf '%s' "${acode#?}" | sed 's/0/۰/g; s/1/۱/g; s/2/۲/g; s/3/۳/g; s/4/۴/g; s/5/۵/g; s/6/۶/g; s/7/۷/g; s/8/۸/g; s/9/۹/g')
+        printf '%s\n' "$out" | grep -qF -e "$acode" -e "خطا$acode_fa" || afail="want $acode"
+        (cd "$jobdir" && "$SALAM_ABS" routes --no-color --lang="$lang") >/dev/null 2>&1 && afail="salam routes exited 0 despite $acode"
+        rm -rf "$jobdir"
+        if [ -z "$acode" ]; then
+            echo "FAIL $label (no // EXPECT: line in main.salam)"
+        elif [ -n "$afail" ]; then
+            echo "FAIL $label ($afail)"
+            printf '%s\n' "$out" | head -8 | sed 's/^/  /'
+        else
+            echo "PASS $label ($acode)"
+        fi
+    }
+
     wk_lib() {
         name=$(basename "$fabs")
         jobdir="$WORK/libjob_${jobid}_$$"
@@ -190,6 +230,7 @@ $cerrs"
         case "$name" in
         cli) flags="--type=cli --platforms=all" ;;
         http) flags="--type=http --platforms=linux,macos,windows" ;;
+        api) flags="--type=api --platforms=linux,macos,windows" ;;
         static) flags="--type=dsl --platforms=web,linux --web=static --design=shadcn" ;;
         spa) flags="--type=dsl --platforms=web,android --web=spa --design=shadcn" ;;
         ssr) flags="--type=dsl --platforms=web --web=ssr --design=none" ;;
@@ -236,9 +277,23 @@ $cerrs"
             [ -x "$jobdir/a.exe" ] && (cd "$proj" && "$SALAM_ABS" test --no-color) >>"$buildlog" 2>&1
             ok=$?
             ;;
-        http)
-            (cd "$proj" && "$SALAM_ABS" check main.salam --no-color) >>"$buildlog" 2>&1
-            ok=$?
+        http | api)
+            if [ -d std/net/api ] && [ "$name" = api ]; then
+                (cd "$proj" && "$SALAM_ABS" check . --no-color) >>"$buildlog" 2>&1
+                ok=$?
+                if [ "$ok" = 0 ] && [ "$HOST_OS" = linux ]; then
+                    (cd "$proj" && "$SALAM_ABS" build --output="$jobdir/api.exe" --no-color --log-level=error) >>"$buildlog" 2>&1
+                    ok=$?
+                    [ "$ok" = 0 ] && [ -x "$jobdir/api.exe" ] || ok=1
+                fi
+            elif [ -d std/net/api ]; then
+                (cd "$proj" && "$SALAM_ABS" check main.salam --no-color) >>"$buildlog" 2>&1
+                ok=$?
+            else
+                (cd "$proj" && "$SALAM_ABS" routes --no-color) >>"$buildlog" 2>&1
+                ok=$?
+            fi
+            [ "$ok" = 0 ] && grep -q '^type = "api"' "$proj/salam.toml" && [ -d "$proj/routes" ] || ok=1
             ;;
         modes)
             ok=0
@@ -839,6 +894,7 @@ EOF_LAYOUT_NOT
         new) wk_new ;;
         init) wk_init ;;
         project) wk_project ;;
+        api) wk_api ;;
         checkcmd) wk_checkcmd ;;
         checkfix) wk_checkfix ;;
         lib) wk_lib ;;
@@ -1101,6 +1157,19 @@ if want project; then
             name=$(basename "$f" .out)
             [ -d "tests/$lang/project/$name" ] || continue
             add_job project "project/$lang/$name" "tests/$lang/project/$name" "$lang" "$f"
+        done
+    done
+fi
+
+if want api; then
+    for lang in $LANGS; do
+        for d in tests/"$lang"/api/*/; do
+            [ -f "${d}salam.toml" ] || continue
+            name=$(basename "$d")
+            case "$name" in _*) continue ;; esac
+            exp=-
+            [ -f "tests/$lang/api/$name.out" ] && exp="tests/$lang/api/$name.out"
+            add_job api "api/$lang/$name" "tests/$lang/api/$name" "$lang" "$exp"
         done
     done
 fi

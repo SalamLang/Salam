@@ -1,11 +1,11 @@
 #!/bin/sh
 # Builds the mobile engine for this machine and runs its C API test.
 #
-# Usage: mobile/engine/test/run.sh
+# Usage: compiler/mobile/engine/test/run.sh
 
 set -eu
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-ROOT=$(cd "$HERE/../.." && pwd)
+ROOT=$(cd "$HERE/../../.." && pwd)
 BUILD="$HERE/build"
 
 sh "$ROOT/tools/bash/build-mobile-engine.sh" --out "$BUILD"

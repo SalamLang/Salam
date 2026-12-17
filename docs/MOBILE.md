@@ -165,7 +165,7 @@ Without the extra the host reads the system property `debug.salam.script`
 (`adb shell setprop debug.salam.script 'tap 100,200'`, 91 characters at most)
 and then the file `files/salam-script` in the app directory
 (`adb shell run-as PKG sh -c 'cat > files/salam-script'`). The script runs once
-per process. The parser is in `mobile/host/common/salam_host_common.c`.
+per process. The parser is in `compiler/mobile/host/common/salam_host_common.c`.
 
 ## iOS
 
@@ -246,7 +246,7 @@ not be tapped with it, and `xcrun simctl privacy` can grant location and photos
 but not notifications. Read a page's `println` output with `xcrun simctl launch
 --console-pty`; a plain `--console` pipe buffers it. The CI job builds the
 compiler from the checkout (a release compiler may predate the iOS target),
-builds `mobile/host/ios/smoke.salam` and taps it with `-salam-script` on a
+builds `compiler/mobile/host/ios/smoke.salam` and taps it with `-salam-script` on a
 simulator.
 
 ## Crashes

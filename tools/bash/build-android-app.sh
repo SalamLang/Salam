@@ -13,8 +13,8 @@
 #       [--link-host HOST]... [--no-apk] [--run] [--key KEY.pem --cert CERT.pem]
 #       [--gradle] [--native]
 #
-# The APK is written and signed by the packager in mobile/apk, from the
-# prebuilt shell in mobile/host/android/dex, so no JDK, Gradle or SDK build
+# The APK is written and signed by the packager in compiler/mobile/apk, from the
+# prebuilt shell in compiler/mobile/host/android/dex, so no JDK, Gradle or SDK build
 # tools are needed; only the NDK is. A debug key is made once and kept in
 # ~/.salam/android. --key and --cert (PEM files, an RSA or P-256 key) sign
 # with your own key. Gradle is used instead with --gradle, --aab, --keystore,
@@ -77,13 +77,15 @@
 # device.OnOpenURL.
 #
 # Salam emits C for each ABI, the NDK compiles it with the host shim in
-# mobile/host/android into libsalamapp.so, and a prebuilt Gradle project
+# compiler/mobile/host/android into libsalamapp.so, and a prebuilt Gradle project
 # packages the library with the Kotlin shell. DIR/app.apk is the result.
 
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-. "$ROOT/mobile/host/common/icons.sh"
-. "$ROOT/mobile/host/common/app_config.sh"
+MOBILE=$ROOT/compiler/mobile
+[ -d "$MOBILE" ] || MOBILE=$ROOT/mobile
+. "$MOBILE/host/common/icons.sh"
+. "$MOBILE/host/common/app_config.sh"
 
 : "${SALAM:=salam}"
 APP=
@@ -392,7 +394,7 @@ if [ -n "$KEYPEM$CERTPEM" ]; then
     KEYPEM=$(cd "$(dirname "$KEYPEM")" && pwd)/$(basename "$KEYPEM")
     CERTPEM=$(cd "$(dirname "$CERTPEM")" && pwd)/$(basename "$CERTPEM")
 fi
-DEX=$ROOT/mobile/host/android/dex
+DEX=$MOBILE/host/android/dex
 why=
 [ -f "$DEX/classes.dex" ] || why="there is no prebuilt shell in $DEX"
 [ "${MINSDK:-24}" -ge 24 ] || why="--min-sdk is below 24"
@@ -491,7 +493,7 @@ fetch_sqlite() {
 
 rm -rf "$OUT/project"
 mkdir -p "$OUT/project"
-cp -R "$ROOT/mobile/host/android/project/." "$OUT/project/"
+cp -R "$MOBILE/host/android/project/." "$OUT/project/"
 chmod -R u+w "$OUT/project"
 if [ -n "$ICON" ]; then
     icon_check "$ICON" build-android-app || exit 2
@@ -636,8 +638,8 @@ for abi in $ABIS; do
     fi
     entry=
     [ "$native" = 0 ] || entry=-Dsalam_app_main=main
-    "$CC" $OPT -fPIC $entry -c "$ROOT/mobile/host/android/salam_host.c" -o "$work/obj/salam_host.o"
-    "$CC" $OPT -fPIC -c "$ROOT/mobile/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
+    "$CC" $OPT -fPIC $entry -c "$MOBILE/host/android/salam_host.c" -o "$work/obj/salam_host.o"
+    "$CC" $OPT -fPIC -c "$MOBILE/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
     if [ "$native" = 0 ]; then
         "$CC" -shared -o "$lib/libsalamapp.so" "$work"/obj/*.o -landroid -llog -lm -ldl \
             -Wl,--gc-sections -Wl,-z,max-page-size=16384 $LDOPT
@@ -784,7 +786,7 @@ if [ "$GRADLE" = 0 ]; then
     mkdir -p "$OUT/work/packager"
     (
         cd "$OUT/work/packager"
-        "$SALAM" build "$ROOT/mobile/apk/main.salam" --output="$packager" --log-level=warn
+        "$SALAM" build "$MOBILE/apk/main.salam" --output="$packager" --log-level=warn
     )
     set --
     [ "$BUILD" != assembleDebug ] || set -- --debuggable

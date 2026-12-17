@@ -196,7 +196,7 @@ android {
 
     externalNativeBuild {
         cmake {
-            path = repoRoot.resolve("mobile/engine/CMakeLists.txt")
+            path = repoRoot.resolve("compiler/mobile/engine/CMakeLists.txt")
             version = "4.1.2"
         }
     }

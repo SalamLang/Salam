@@ -9,7 +9,7 @@ offline.
 ```
 android/ (Kotlin, framework Views)      ios/ (Swift, UIKit)
             |  JNI                            |  C
-            +---------- mobile/engine --------+
+            +---------- compiler/mobile/engine --------+
                  salam_engine.c / salam_engine.h
                             |
           compiler/mobile_main.salam  ->  emitted C
@@ -23,7 +23,7 @@ android/ (Kotlin, framework Views)      ios/ (Swift, UIKit)
   `salam_m_stop`.
 - `tools/bash/build-mobile-engine.sh` emits that entry as C for one target
   triple and stages a minified `std/`.
-- `mobile/engine/` wraps the emitted C: `salam_engine.c` boots the module
+- `compiler/mobile/engine/` wraps the emitted C: `salam_engine.c` boots the module
   initializers once, `salam_jni.c` is the Android bridge (it converts Java
   strings to real UTF-8), and `android_compat.c` / `ios_compat.c` fill the
   few libc gaps of each platform.
@@ -69,7 +69,7 @@ TestFlight need the team's Apple developer account.
 ## Testing the engine on a desktop
 
 ```
-mobile/engine/test/run.sh
+compiler/mobile/engine/test/run.sh
 ```
 
 builds the engine for the host and checks tokens, diagnostics, stdin, exit

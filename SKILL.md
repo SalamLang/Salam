@@ -3388,7 +3388,7 @@ Before calling anything impossible, look in `tests/`, `std/` and `docs/`:
 - Beyond the terminal: `gui.webview` for desktop apps (`docs/DESKTOP.md`,
   `salam new name --desktop`, installers with `salam bundle`),
   `std/gui/raylib` for games, the layout DSL (`salam build --platform=web`), the
-  `android/`, `ios/` and `mobile/` projects.
+  `android/`, `ios/` and `compiler/mobile/` projects.
 - Servers: `net/http` + `net/router`, middleware, cookies, sessions, swagger,
   validation, `net.ssr` (server functions at `POST /_salam/fn/<Name>` with
   origin and token checks, `ssr.Request()`, a page renderer hook), `salam serve --config` (virtual hosts, redirects, FastCGI PHP

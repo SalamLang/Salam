@@ -10,7 +10,7 @@
 #       [--permission NAME]... [--scheme NAME]...
 #
 # Salam emits C for arm64, clang builds it with the host shim in
-# mobile/host/ios, and DIR/App.app is the result. The default target is the
+# compiler/mobile/host/ios, and DIR/App.app is the result. The default target is the
 # simulator; --device builds for a phone and still needs signing in Xcode.
 #
 # --icon ICON.png (one square PNG, 1024 pixels is best) becomes the app icon.
@@ -69,8 +69,10 @@
 
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-. "$ROOT/mobile/host/common/icons.sh"
-. "$ROOT/mobile/host/common/app_config.sh"
+MOBILE=$ROOT/compiler/mobile
+[ -d "$MOBILE" ] || MOBILE=$ROOT/mobile
+. "$MOBILE/host/common/icons.sh"
+. "$MOBILE/host/common/app_config.sh"
 
 : "${SALAM:=salam}"
 APP=
@@ -365,8 +367,8 @@ if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan || wa
     HOST_LIBS="$HOST_LIBS -framework CoreBluetooth"
 fi
 # shellcheck disable=SC2086
-$CC -O2 -fobjc-arc $HOST_DEFS -c "$ROOT/mobile/host/ios/salam_host.m" -o "$work/obj/salam_host_ios.o"
-$CC -O2 -c "$ROOT/mobile/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
+$CC -O2 -fobjc-arc $HOST_DEFS -c "$MOBILE/host/ios/salam_host.m" -o "$work/obj/salam_host_ios.o"
+$CC -O2 -c "$MOBILE/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
 SIM_ENT=
 if [ "$DEVICE" = 0 ] && uses_host_call salam_host_secure_set; then
     cat >"$work/entitlements.plist" <<PLIST
@@ -548,7 +550,7 @@ if [ -n "$ICON" ] || [ -n "$SPLASH_COLOR" ] || [ -n "$SPLASH_ICON" ]; then
         /usr/libexec/PlistBuddy -c "Delete :UILaunchScreen" -c "Add :UILaunchScreen dict" "$OUT/App.app/Info.plist"
     fi
 fi
-if [ -d "$ROOT/mobile/host/fonts" ]; then
+if [ -d "$MOBILE/host/fonts" ]; then
     mkdir -p "$OUT/App.app/fonts"
     cp "$ROOT"/mobile/host/fonts/* "$OUT/App.app/fonts/" 2>/dev/null || true
 fi

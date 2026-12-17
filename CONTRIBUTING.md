@@ -86,26 +86,26 @@ in all the relevant sections so maintainers can triage your report quickly.
 Most changes touch `compiler/`, `std/`, `tests/` and `docs/`. The other
 directories are separate products that live in the same repository.
 
-| Directory                            | What is in it                                                                                                                                                                   |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `compiler/`                          | The self-hosted compiler, written in Salam: lexer, parser, semantic analysis, the native, LLVM, C and JavaScript backends, the interpreters, the driver and the language server |
-| `std/`                               | The standard library, one directory per package (see [docs/STD_TIERS.md](docs/STD_TIERS.md))                                                                                    |
-| `tests/`                             | Test programs and expected output, in `en/` and `fa/` twins, plus `fixtures/`, `kernel/` and `lsp/`                                                                             |
-| `tools/`                             | Test runners and checks (`bash/`), fuzzers, interop harnesses, the MCP server, Salam tools written in Salam (`salam/`) and CI helpers                                           |
-| `docs/`                              | Language, platform and design documents; `docs/design/` holds the design notes and `docs/rfcs/` the proposals                                                                   |
-| `website/`                           | The source of the Salam site (generator in Salam, content in English and Persian)                                                                                               |
-| `books/`                             | The books, as LaTeX, in English and Persian                                                                                                                                     |
-| `editor/`                            | The browser playground, the compiler built to WebAssembly                                                                                                                       |
-| `extensions/`                        | Editor support: Visual Studio Code, JetBrains, Sublime Text, Emacs, Geany and others                                                                                            |
-| `ai/`                                | The Salam AI assistant: web frontend, Salam backend and speech to text                                                                                                          |
-| `agent/`                             | The desktop agent app                                                                                                                                                           |
-| `android/`, `ios/`, `mobile/`        | The native mobile apps and the engine they embed                                                                                                                                |
-| `kids/`                              | A browser app for children, written in Salam                                                                                                                                    |
-| `examples/`                          | Larger example programs (native desktop, UI, terminal, VPN)                                                                                                                     |
-| `benchmark/`                         | Benchmark programs and runners                                                                                                                                                  |
-| `packaging/`, `docker/`, `registry/` | Release packaging for package managers, the Docker image, and the package registry index                                                                                        |
-| `runner/`, `sandbox/`                | The code runner service and the sandbox image                                                                                                                                   |
-| `design/`, `presentations/`          | Logos, posters and talks                                                                                                                                                        |
+| Directory                              | What is in it                                                                                                                                                                   |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `compiler/`                            | The self-hosted compiler, written in Salam: lexer, parser, semantic analysis, the native, LLVM, C and JavaScript backends, the interpreters, the driver and the language server |
+| `std/`                                 | The standard library, one directory per package (see [docs/STD_TIERS.md](docs/STD_TIERS.md))                                                                                    |
+| `tests/`                               | Test programs and expected output, in `en/` and `fa/` twins, plus `fixtures/`, `kernel/` and `lsp/`                                                                             |
+| `tools/`                               | Test runners and checks (`bash/`), fuzzers, interop harnesses, the MCP server, Salam tools written in Salam (`salam/`) and CI helpers                                           |
+| `docs/`                                | Language, platform and design documents; `docs/design/` holds the design notes and `docs/rfcs/` the proposals                                                                   |
+| `website/`                             | The source of the Salam site (generator in Salam, content in English and Persian)                                                                                               |
+| `books/`                               | The books, as LaTeX, in English and Persian                                                                                                                                     |
+| `editor/`                              | The browser playground, the compiler built to WebAssembly                                                                                                                       |
+| `extensions/`                          | Editor support: Visual Studio Code, JetBrains, Sublime Text, Emacs, Geany and others                                                                                            |
+| `ai/`                                  | The Salam AI assistant: web frontend, Salam backend and speech to text                                                                                                          |
+| `agent/`                               | The desktop agent app                                                                                                                                                           |
+| `android/`, `ios/`, `compiler/mobile/` | The native mobile apps and the engine they embed                                                                                                                                |
+| `kids/`                                | A browser app for children, written in Salam                                                                                                                                    |
+| `examples/`                            | Larger example programs (native desktop, UI, terminal, VPN)                                                                                                                     |
+| `benchmark/`                           | Benchmark programs and runners                                                                                                                                                  |
+| `packaging/`, `docker/`, `registry/`   | Release packaging for package managers, the Docker image, and the package registry index                                                                                        |
+| `runner/`, `sandbox/`                  | The code runner service and the sandbox image                                                                                                                                   |
+| `design/`, `presentations/`            | Logos, posters and talks                                                                                                                                                        |
 
 `.github/CODEOWNERS` assigns every path to the maintainers team; the commit
 history shows the same single maintainer for every directory, so no finer split

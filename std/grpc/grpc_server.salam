@@ -16,12 +16,20 @@ package grpc
 import mem
 import compress
 import encoding
+import str
+import sync
 import net.http2
 import net.internal.rawsock
 
+const _IDLE_POLL_MS := 100
+
+const _STOP_CALL := -2
+
 mut _methods := MethodTable {}
-mut _calls := CallTable {}
-mut _conn := http2.Conn {}
+
+mut _methods_mu := sync.NewMutex()
+
+mut _fallback := 0 as i64
 
 @en "Server"
 @fa "سرور جی آر پی سی"
@@ -38,6 +46,61 @@ pub struct Server:
     @en "served"
     @fa "شمار اتصال پاسخ‌داده"
     pub served: int = 0
+    @en "max_conns"
+    @fa "بیشینه اتصال‌ها"
+    pub max_conns: int = 1024
+    @en "state"
+    @fa "حالت درونی"
+    pub state: i64 = 0
+end
+
+struct _GState:
+    pub stop: i64* = null
+    pub serving: i64* = null
+    pub live: i64* = null
+    pub served: i64* = null
+    pub forced: i64* = null
+    pub grace: i64 = 0
+    pub listen_fd: i64 = -1
+    pub max_conns: int = 1024
+    pub mu: sync.Mutex = sync.Mutex {}
+    pub jobs: Vector<i64> = Vector {}
+    pub loop: i64 = 0
+end
+
+struct _GJob:
+    pub fd: i64 = -1
+    pub handle: i64 = 0
+    pub done: bool = false
+    pub st: _GState* = null
+end
+
+struct _GConn:
+    pub conn: http2.Conn = http2.Conn {}
+    pub stop: i64* = null
+end
+
+struct _GCall:
+    pub call: CallCtx = CallCtx {}
+    pub gc: _GConn* = null
+end
+
+func _cell(): i64*:
+    ret mem.AllocateZeroed(8 as u64) as i64*
+end
+
+func _lookup(path: str, fn &: i64): bool:
+    sync.Lock(_methods_mu)
+    mut hit := false
+    each m in _methods.items:
+        if m.path == path:
+            fn = m.fn
+            hit = true
+            break
+        end
+    end
+    sync.Unlock(_methods_mu)
+    ret hit
 end
 
 func _find_method(path: str): int:
@@ -49,121 +112,297 @@ func _find_method(path: str): int:
     ret -1
 end
 
-func _alloc_call(): int:
-    mut i := 0
-    until i < _calls.items.Len():
-        if not _calls.items.Get(i).busy:
-            mut c := CallCtx {}
-            c.busy = true
-            c.recv = compress.NewByteBuf()
-            _calls.items.Set(i, c)
-            ret i
-        end
-        i++
-    end
-    mut c := CallCtx {}
-    c.busy = true
-    c.recv = compress.NewByteBuf()
-    _calls.items.Push(c)
-    ret _calls.items.Len() - 1
+func _slot(slot: i64): _GCall*:
+    ret (slot as void*) as _GCall*
 end
 
-func _call_at(slot: i64): CallCtx:
-    i := slot as int
-    if i < 0 or i >= _calls.items.Len(): ret CallCtx {} end
-    ret _calls.items.Get(i)
-end
-
-func _call_store(slot: i64, c: CallCtx):
-    i := slot as int
-    if i < 0 or i >= _calls.items.Len(): ret end
-    _calls.items.Set(i, c)
-end
-
-func _release_call(slot: int):
-    if slot < 0 or slot >= _calls.items.Len(): ret end
-    c := _calls.items.Get(slot)
-    compress.BufFree(c.recv)
-    mut tr := c.trailers.items
+func _release(cp: _GCall*):
+    compress.BufFree(cp.call.recv)
+    mut tr := cp.call.trailers.items
     each e in tr:
         mem.Free(e.key as void*)
-        if e.binary: mem.Free(e.value as void*) end
+        mem.Free(e.value as void*)
     end
     tr.Free()
-    _calls.items.Set(slot, CallCtx {})
+    mem.Free(cp.call.status.message as void*)
+    mem.Free(cp as void*)
 end
 
-func _sync_recv(slot: i64):
-    mut c := _call_at(slot)
-    s := http2.StreamAt(_conn, c.stream_id)
-    have := compress.BufLen(c.recv)
+func _sync_recv(cp: _GCall*):
+    s := http2.StreamAt(cp.gc.conn, cp.call.stream_id)
+    have := compress.BufLen(cp.call.recv)
     total := compress.BufLen(s.data)
     if total > have:
         mut i := have
         until i < total:
-            compress.BufPush(c.recv, compress.BufGet(s.data, i))
+            compress.BufPush(cp.call.recv, compress.BufGet(s.data, i))
             i++
         end
     end
-    if s.end_stream: c.client_done = true end
-    _call_store(slot, c)
+    if s.end_stream: cp.call.client_done = true end
 end
 
-func _send_response_headers(slot: i64):
-    mut c := _call_at(slot)
-    if c.sent_headers: ret end
+func _set_status(cp: _GCall*, code: int, message: str):
+    mem.Free(cp.call.status.message as void*)
+    cp.call.status = Status { code = code, message = str.Clone(message) }
+end
+
+func _send_response_headers(cp: _GCall*):
+    if cp.call.sent_headers: ret end
     mut hl := http2.HeaderList {}
     http2.HeadersAdd(hl, ":status", "200")
     http2.HeadersAdd(hl, "content-type", GRPC_CONTENT_TYPE_PROTO)
     http2.HeadersAdd(hl, "grpc-accept-encoding", "identity,gzip")
-    http2.SendHeaders(_conn, c.stream_id, hl, false)
-    c.sent_headers = true
-    _call_store(slot, c)
+    http2.SendHeaders(cp.gc.conn, cp.call.stream_id, hl, false)
+    hl.items.Free()
+    cp.call.sent_headers = true
 end
 
-func _send_trailers(slot: i64):
-    c := _call_at(slot)
+func _send_trailers(cp: _GCall*):
     mut hl := http2.HeaderList {}
-    if not c.sent_headers:
+    if not cp.call.sent_headers:
         http2.HeadersAdd(hl, ":status", "200")
         http2.HeadersAdd(hl, "content-type", GRPC_CONTENT_TYPE_PROTO)
     end
-    http2.HeadersAdd(hl, "grpc-status", FormatStatusCode(c.status.code))
-    if c.status.message != "":
-        http2.HeadersAdd(hl, "grpc-message", EncodeStatusMessage(c.status.message))
+    code := FormatStatusCode(cp.call.status.code)
+    http2.HeadersAdd(hl, "grpc-status", code)
+    mut msg := ""
+    if cp.call.status.message.Len() > 0:
+        msg = EncodeStatusMessage(cp.call.status.message)
+        http2.HeadersAdd(hl, "grpc-message", msg)
     end
-    each e in c.trailers.items:
+    each e in cp.call.trailers.items:
         http2.HeadersAdd(hl, e.key, e.value)
     end
-    http2.SendTrailers(_conn, c.stream_id, hl)
+    http2.SendTrailers(cp.gc.conn, cp.call.stream_id, hl)
+    hl.items.Free()
+    mem.Free(code as void*)
+    if msg.Len() > 0: mem.Free(msg as void*) end
 end
 
-func _next_call(last: int): int:
+func _idle_stop(gc: _GConn*): bool:
+    if gc.stop == null: ret false end
+    sock := rawsock.FromFd(gc.conn.tx.fd)
+    until not rawsock.WaitReadable(sock, _IDLE_POLL_MS):
+        if atomic_load(gc.stop) != 0: ret true end
+    end
+    ret false
+end
+
+func _next_call(gc: _GConn*, last: int): int:
     mut guard := 0
     until guard < GRPC_MAX_FRAMES:
         mut next := 0
-        each st in _conn.streams.items:
+        each st in gc.conn.streams.items:
             if st.got_headers and st.id > last and (next == 0 or st.id < next): next = st.id end
         end
         if next > 0: ret next end
-        if _conn.goaway: ret http2.H2_POLL_ERROR end
-        if http2.Poll(_conn) == http2.H2_POLL_ERROR: ret http2.H2_POLL_ERROR end
+        if gc.conn.goaway: ret http2.H2_POLL_ERROR end
+        if _idle_stop(gc): ret _STOP_CALL end
+        if http2.Poll(gc.conn) == http2.H2_POLL_ERROR: ret http2.H2_POLL_ERROR end
         guard++
     end
     ret http2.H2_POLL_ERROR
 end
 
-func _drop_streams(last: int):
+func _drop_streams(gc: _GConn*, last: int):
+    mut ids := Vector {} as Vector<int>
+    each st in gc.conn.streams.items:
+        if st.id <= last: ids.Push(st.id) end
+    end
+    each id in ids:
+        http2.ReleaseStream(gc.conn, id)
+    end
+    ids.Free()
+end
+
+func _serve_call(gc: _GConn*, sid: int):
+    st := http2.StreamAt(gc.conn, sid)
+    path := http2.HeadersGet(st.headers, ":path")
+    cp := mem.AllocateZeroed(size(_GCall) as u64) as _GCall*
+    cp[0] = _GCall { gc = gc }
+    cp.call.stream_id = sid
+    cp.call.method = path
+    cp.call.headers = st.headers
+    cp.call.recv = compress.NewByteBuf()
+    cp.call.busy = true
+    cp.call.status = Status { code = GRPC_OK, message = str.Clone("") }
+    slot := (cp as void*) as i64
+    mut fn := 0 as i64
+    if _lookup(path, fn):
+        callhandler(fn, slot)
+    else:
+        why := "unknown method " + path
+        _set_status(cp, GRPC_UNIMPLEMENTED, why)
+        mem.Free(why as void*)
+        if _fallback != 0: callhandler(_fallback, slot) end
+    end
+    _send_trailers(cp)
+    _release(cp)
+end
+
+func _serve_fd(fd: i64, stop: i64*, job: _GJob*): int:
+    rawsock.SetNoDelay(rawsock.FromFd(fd), true)
+    gc := mem.AllocateZeroed(size(_GConn) as u64) as _GConn*
+    gc[0] = _GConn { conn = http2.NewConn(http2.PlainTransport(fd), true), stop = stop }
+    mut handled := 0
+    if http2.ServerHandshake(gc.conn):
+        mut last := 0
+        until true:
+            sid := _next_call(gc, last)
+            if sid == _STOP_CALL:
+                http2.SendGoAway(gc.conn, http2.H2_NO_ERROR, "")
+                break
+            end
+            if sid == http2.H2_POLL_ERROR: break end
+            last = sid
+            _serve_call(gc, sid)
+            _drop_streams(gc, last)
+            handled++
+            if gc.conn.goaway: break end
+        end
+    end
+    if job != null:
+        sync.Lock(job.st.mu)
+        http2.CloseConn(gc.conn)
+        job.done = true
+        sync.Unlock(job.st.mu)
+    else:
+        http2.CloseConn(gc.conn)
+    end
+    mem.Free(gc as void*)
+    ret handled
+end
+
+func _conn_main(job: _GJob*):
+    _serve_fd(job.fd, job.st.stop, job)
+end
+
+func _state_new(fd: i64, max_conns: int): _GState*:
+    st := mem.AllocateZeroed(size(_GState) as u64) as _GState*
+    st[0] = _GState {
+        stop = _cell(),
+        serving = _cell(),
+        live = _cell(),
+        served = _cell(),
+        forced = _cell(),
+        listen_fd = fd,
+        max_conns = max_conns,
+        mu = sync.NewMutex()
+    }
+    ret st
+end
+
+func _state_free(st: _GState*):
+    mem.Free(st.stop as void*)
+    mem.Free(st.serving as void*)
+    mem.Free(st.live as void*)
+    mem.Free(st.served as void*)
+    mem.Free(st.forced as void*)
+    st.jobs.Free()
+    sync.Destroy(st.mu)
+    mem.Free(st as void*)
+end
+
+func _start_conn(st: _GState*, fd: i64):
+    if atomic_load(st.live) >= (st.max_conns as i64):
+        rawsock.Close(rawsock.FromFd(fd))
+        ret
+    end
+    job := mem.AllocateZeroed(size(_GJob) as u64) as _GJob*
+    job[0] = _GJob { fd = fd, st = st }
+    _l := atomic_add(st.live, 1 as i64)
+    sync.Lock(st.mu)
+    st.jobs.Push((job as void*) as i64)
+    sync.Unlock(st.mu)
+    h := spawn(_conn_main, job)
+    if h == 0:
+        sync.Lock(st.mu)
+        mut i := 0
+        until i < st.jobs.Len():
+            if st.jobs.Get(i) == (job as void*) as i64:
+                _gone := st.jobs.RemoveAt(i)
+                break
+            end
+            i++
+        end
+        sync.Unlock(st.mu)
+        rawsock.Close(rawsock.FromFd(fd))
+        mem.Free(job as void*)
+        _d := atomic_add(st.live, -1 as i64)
+        ret
+    end
+    job.handle = h
+    _s := atomic_add(st.served, 1 as i64)
+end
+
+func _reap(st: _GState*, all: bool):
+    mut gone := Vector {} as Vector<i64>
+    sync.Lock(st.mu)
     mut i := 0
-    until i < _conn.streams.items.Len():
-        st := _conn.streams.items.Get(i)
-        if st.id <= last:
-            compress.BufFree(st.data)
-            _gone := _conn.streams.items.RemoveAt(i)
+    until i < st.jobs.Len():
+        jp := (st.jobs.Get(i) as void*) as _GJob*
+        if all or jp.done:
+            gone.Push(st.jobs.Get(i))
+            _r := st.jobs.RemoveAt(i)
         else:
             i++
         end
     end
+    sync.Unlock(st.mu)
+    each g in gone:
+        jp := (g as void*) as _GJob*
+        join(jp.handle)
+        mem.Free(jp as void*)
+        _d := atomic_add(st.live, -1 as i64)
+    end
+    gone.Free()
+end
+
+func _drain(st: _GState*):
+    deadline := sync.NowMs() + st.grace
+    _reap(st, false)
+    until atomic_load(st.live) > 0 and sync.NowMs() < deadline:
+        sync.SleepMs(10)
+        _reap(st, false)
+    end
+    if atomic_load(st.live) > 0:
+        atomic_store(st.forced, 1 as i64)
+        sync.Lock(st.mu)
+        each j in st.jobs:
+            jp := (j as void*) as _GJob*
+            if not jp.done: rawsock.Shutdown(rawsock.FromFd(jp.fd)) end
+        end
+        sync.Unlock(st.mu)
+    end
+    _reap(st, true)
+end
+
+func _accept_loop(st: _GState*): int:
+    lsock := rawsock.FromFd(st.listen_fd)
+    until atomic_load(st.stop) == 0:
+        if rawsock.WaitReadable(lsock, _IDLE_POLL_MS) and atomic_load(st.stop) == 0:
+            c := rawsock.Accept(lsock)
+            if rawsock.Ok(c): _start_conn(st, c.fd) end
+        end
+        _reap(st, false)
+    end
+    _drain(st)
+    n := atomic_load(st.served) as int
+    atomic_store(st.serving, 0 as i64)
+    ret n
+end
+
+func _loop_main(st: _GState*):
+    _n := _accept_loop(st)
+end
+
+func _warm():
+    mut empty := compress.NewByteBuf()
+    mut ok := false
+    mut out := http2.HuffmanDecodeBuf(empty, ok)
+    compress.BufFree(out)
+    compress.BufFree(empty)
 end
 
 @en "NewServer"
@@ -177,88 +416,117 @@ end
 @en "RegisterMethod"
 @fa "ثبت متد"
 pub func RegisterMethod(path: str, fn: i64):
+    sync.Lock(_methods_mu)
     idx := _find_method(path)
     mut m := MethodDesc {}
     m.path = path
     m.fn = fn
     if idx >= 0:
         _methods.items.Set(idx, m)
-        ret
+    else:
+        _methods.items.Push(m)
     end
-    _methods.items.Push(m)
+    sync.Unlock(_methods_mu)
 end
 
 @en "RegisterStreamMethod"
 @fa "ثبت متد جریانی"
 pub func RegisterStreamMethod(path: str, fn: i64, client_stream: bool, server_stream: bool):
     RegisterMethod(path, fn)
+    sync.Lock(_methods_mu)
     idx := _find_method(path)
-    if idx < 0: ret end
-    mut m := _methods.items.Get(idx)
-    m.client_stream = client_stream
-    m.server_stream = server_stream
-    _methods.items.Set(idx, m)
+    if idx >= 0:
+        mut m := _methods.items.Get(idx)
+        m.client_stream = client_stream
+        m.server_stream = server_stream
+        _methods.items.Set(idx, m)
+    end
+    sync.Unlock(_methods_mu)
+end
+
+@en "RegisterFallback"
+@fa "ثبت متد پیش‌فرض"
+pub func RegisterFallback(fn: i64):
+    _fallback = fn
 end
 
 @en "MethodCount"
 @fa "تعداد متدها"
 pub func MethodCount(): int:
-    ret _methods.items.Len()
+    sync.Lock(_methods_mu)
+    n := _methods.items.Len()
+    sync.Unlock(_methods_mu)
+    ret n
 end
 
 @en "HasMethod"
 @fa "متد دارد"
 pub func HasMethod(path: str): bool:
-    ret _find_method(path) >= 0
+    mut fn := 0 as i64
+    ret _lookup(path, fn)
 end
 
 @en "ResetMethods"
 @fa "بازنشانی متدها"
 pub func ResetMethods():
+    sync.Lock(_methods_mu)
+    _methods.items.Free()
     _methods = MethodTable {}
+    sync.Unlock(_methods_mu)
+    _fallback = 0
 end
 
 @en "CallPath"
 @fa "مسیر فراخوان"
 pub func CallPath(slot: i64): str:
-    ret _call_at(slot).method
+    if slot == 0: ret "" end
+    ret _slot(slot).call.method
 end
 
 @en "CallMetadata"
 @fa "فراداده فراخوان"
 pub func CallMetadata(slot: i64): Metadata:
-    ret MDFromHeaders(_call_at(slot).headers)
+    if slot == 0: ret Metadata {} end
+    ret MDFromHeaders(_slot(slot).call.headers)
+end
+
+@en "CallStatus"
+@fa "وضعیت فراخوان"
+pub func CallStatus(slot: i64): Status:
+    if slot == 0: ret Status {} end
+    ret _slot(slot).call.status
 end
 
 @en "Recv"
 @fa "دریافت"
 pub func Recv(slot: i64, ok &: bool): compress.ByteBuf:
+    ok = false
+    if slot == 0: ret compress.NewByteBuf() end
+    cp := _slot(slot)
     mut guard := 0
     until guard < GRPC_MAX_FRAMES:
-        _sync_recv(slot)
-        mut c := _call_at(slot)
-        if HasMessage(c.recv, c.recv_pos):
-            mut pos := c.recv_pos
+        _sync_recv(cp)
+        if HasMessage(cp.call.recv, cp.call.recv_pos):
+            mut pos := cp.call.recv_pos
             mut mok := false
-            msg := NextMessage(c.recv, pos, mok)
-            c.recv_pos = pos
-            _call_store(slot, c)
+            msg := NextMessage(cp.call.recv, pos, mok)
+            cp.call.recv_pos = pos
             ok = mok
             ret msg
         end
-        if c.client_done:
-            ok = false
+        if cp.call.client_done:
+            if compress.BufLen(cp.call.recv) > cp.call.recv_pos and not cp.call.failed:
+                cp.call.failed = true
+                _set_status(cp, GRPC_INTERNAL, "the request ended in the middle of a message")
+            end
             ret compress.NewByteBuf()
         end
-        if http2.Poll(_conn) == http2.H2_POLL_ERROR:
-            c.failed = true
-            _call_store(slot, c)
-            ok = false
+        if http2.Poll(cp.gc.conn) == http2.H2_POLL_ERROR:
+            cp.call.failed = true
             ret compress.NewByteBuf()
         end
         guard++
     end
-    ok = false
     ret compress.NewByteBuf()
 end
 
@@ -274,10 +542,11 @@ end
 @en "Send"
 @fa "ارسال"
 pub func Send(slot: i64, msg: compress.ByteBuf): bool:
-    _send_response_headers(slot)
-    c := _call_at(slot)
+    if slot == 0: ret false end
+    cp := _slot(slot)
+    _send_response_headers(cp)
     mut framed := FrameMessage(msg, false)
-    ok := http2.SendData(_conn, c.stream_id, framed, false)
+    ok := http2.SendData(cp.gc.conn, cp.call.stream_id, framed, false)
     compress.BufFree(framed)
     ret ok
 end
@@ -294,9 +563,8 @@ end
 @en "SetStatus"
 @fa "تنظیم وضعیت"
 pub func SetStatus(slot: i64, code: int, message: str):
-    mut c := _call_at(slot)
-    c.status = NewStatus(code, message)
-    _call_store(slot, c)
+    if slot == 0: ret end
+    _set_status(_slot(slot), code, message)
 end
 
 @en "Fail"
@@ -308,22 +576,30 @@ end
 @en "SetTrailer"
 @fa "تنظیم دنباله"
 pub func SetTrailer(slot: i64, key: str, value: str): bool:
+    if slot == 0: ret false end
     k := _lower(key)
-    if not _valid_key(k) or not _valid_text(value) or _is_reserved(k) or _ends_bin(k): ret false end
-    mut c := _call_at(slot)
-    c.trailers.items.Push(MDEntry { key = k, value = value })
-    _call_store(slot, c)
+    if not _valid_key(k) or not _valid_text(value) or _is_reserved(k) or _ends_bin(k):
+        mem.Free(k as void*)
+        ret false
+    end
+    cp := _slot(slot)
+    cp.call.trailers.items.Push(MDEntry { key = k, value = str.Clone(value) })
     ret true
 end
 
 @en "SetTrailerBinary"
 @fa "تنظیم دنباله دودویی"
 pub func SetTrailerBinary(slot: i64, key: str, data: compress.ByteBuf): bool:
+    if slot == 0: ret false end
     k := _lower(key)
-    if not _valid_key(k) or _is_reserved(k) or not _ends_bin(k): ret false end
-    mut c := _call_at(slot)
-    c.trailers.items.Push(MDEntry { key = k, value = encoding.Base64EncodeBytes(data.data, data.len), binary = true })
-    _call_store(slot, c)
+    if not _valid_key(k) or _is_reserved(k) or not _ends_bin(k):
+        mem.Free(k as void*)
+        ret false
+    end
+    cp := _slot(slot)
+    cp.call.trailers.items.Push(
+        MDEntry { key = k, value = encoding.Base64EncodeBytes(data.data, data.len), binary = true }
+    )
     ret true
 end
 
@@ -332,9 +608,13 @@ end
 pub func Listen(s &: Server): bool:
     sock := rawsock.Listen(s.port)
     if not rawsock.Ok(sock): ret false end
+    _warm()
     s.listen_fd = sock.fd
     s.port = rawsock.LocalPort(sock)
     s.running = true
+    if s.state == 0:
+        s.state = (_state_new(sock.fd, s.max_conns) as void*) as i64
+    end
     ret true
 end
 
@@ -347,42 +627,7 @@ end
 @en "ServeConn"
 @fa "خدمت به اتصال"
 pub func ServeConn(fd: i64): int:
-    _conn = http2.NewConn(http2.PlainTransport(fd), true)
-    if not http2.ServerHandshake(_conn):
-        http2.CloseConn(_conn)
-        ret 0
-    end
-    mut handled := 0
-    mut last := 0
-    mut guard := 0
-    until guard < GRPC_MAX_FRAMES:
-        sid := _next_call(last)
-        if sid == http2.H2_POLL_ERROR: break end
-        last = sid
-        st := http2.StreamAt(_conn, sid)
-        path := http2.HeadersGet(st.headers, ":path")
-        slot := _alloc_call()
-        mut c := _calls.items.Get(slot)
-        c.stream_id = sid
-        c.method = path
-        c.headers = st.headers
-        _calls.items.Set(slot, c)
-        idx := _find_method(path)
-        if idx < 0:
-            SetStatus(slot as i64, GRPC_UNIMPLEMENTED, "unknown method " + path)
-        else:
-            fn := _methods.items.Get(idx).fn
-            callhandler(fn, slot as i64)
-        end
-        _send_trailers(slot as i64)
-        _release_call(slot)
-        _drop_streams(last)
-        handled++
-        if _conn.goaway: break end
-        guard++
-    end
-    http2.CloseConn(_conn)
-    ret handled
+    ret _serve_fd(fd, null, null)
 end
 
 @en "ServeCount"
@@ -408,20 +653,59 @@ pub func Serve(s &: Server):
     if not s.running:
         if not Listen(s): ret end
     end
-    until s.running:
-        c := rawsock.Accept(rawsock.FromFd(s.listen_fd))
-        if not rawsock.Ok(c): continue end
-        ServeConn(c.fd)
-        s.served++
+    st := (s.state as void*) as _GState*
+    atomic_store(st.serving, 1 as i64)
+    s.served += _accept_loop(st)
+end
+
+@en "ServeBackground"
+@fa "خدمت در پس‌زمینه"
+pub func ServeBackground(s &: Server): bool:
+    if not s.running:
+        if not Listen(s): ret false end
     end
+    st := (s.state as void*) as _GState*
+    if atomic_load(st.serving) != 0: ret true end
+    atomic_store(st.serving, 1 as i64)
+    h := spawn(_loop_main, st)
+    if h == 0:
+        atomic_store(st.serving, 0 as i64)
+        ret false
+    end
+    st.loop = h
+    ret true
+end
+
+@en "Shutdown"
+@fa "خاموش کردن سرور"
+pub func Shutdown(s &: Server, wait_ms: int): bool:
+    s.running = false
+    mut clean := true
+    if s.state != 0:
+        st := (s.state as void*) as _GState*
+        st.grace = wait_ms as i64
+        atomic_store(st.stop, 1 as i64)
+        if st.loop != 0:
+            join(st.loop)
+            st.loop = 0
+        else:
+            until atomic_load(st.serving) != 0:
+                sync.SleepMs(5)
+            end
+        end
+        clean = atomic_load(st.forced) == 0
+        _state_free(st)
+        s.state = 0
+    end
+    if s.listen_fd >= 0:
+        rawsock.Close(rawsock.FromFd(s.listen_fd))
+        s.listen_fd = -1
+    end
+    ret clean
 end
 
 @en "StopServer"
 @fa "توقف سرور"
 pub func StopServer(s &: Server):
-    s.running = false
-    if s.listen_fd >= 0:
-        rawsock.Close(rawsock.FromFd(s.listen_fd))
-        s.listen_fd = -1
-    end
+    _ok := Shutdown(s, 0)
 end

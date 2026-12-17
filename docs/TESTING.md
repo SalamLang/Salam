@@ -43,7 +43,7 @@ flags = ["--ownership=error"]
 | Key | Meaning |
 | --- | --- |
 | `dirs` | Directories or files to scan, relative to the project folder (default: the whole folder) |
-| `exclude` | Paths or glob patterns to leave out. A pattern with a `/` is matched against the path from the project folder, and also leaves out everything under it; a pattern without one is matched against every directory and file name. `*` and `?` stay within one name, `**` crosses directories |
+| `exclude` | Paths or glob patterns to leave out. A pattern with a `/` is matched against the path from the project folder, and also leaves out everything under it; a pattern without one is matched against every directory name and filename. `*` and `?` stay within one name, `**` crosses directories |
 | `backend` | The backend to use when the command line gives no `--backend` |
 | `flags` | Compiler options for every test file, as on the command line |
 

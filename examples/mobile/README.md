@@ -1,6 +1,6 @@
 # Phone example apps
 
-Seven small apps written in Salam that run on Android and iOS. Each one is a
+Small apps written in Salam that run on Android and iOS. Each one is a
 single `page:` file next to a `salam.toml`.
 
 | App                                   | What it shows                                                                                 | Permissions asked on Android                    |
@@ -12,6 +12,7 @@ single `page:` file next to a `salam.toml`.
 | [permissions](permissions/main.salam) | asking for permissions, location, notifications, camera                                       | camera, microphone, location, notifications     |
 | [contacts](contacts/main.salam)       | reading and searching the contact list, copy, share                                           | contacts                                        |
 | [bluetooth](bluetooth/main.salam)     | Bluetooth state, scanning for Low Energy devices, paired devices                              | Bluetooth, and location on Android 11 and older |
+| [camera](camera/main.salam)           | live camera frames: back and front camera, frame size and rate, torch                         | camera                                          |
 
 ## Run one
 
@@ -34,7 +35,7 @@ salam run main.salam --ui=native
 
 ## Build for a desktop
 
-All seven apps also build as desktop programs for Linux, Windows and macOS:
+All the apps also build as desktop programs for Linux, Windows and macOS:
 
 ```sh
 salam build --ui=native main.salam --output=app
@@ -61,6 +62,7 @@ salam build --platform=web main.salam --output=index.html
 | files       | Works as on a phone, on files kept in the browser.                                                               |
 | device_info | Shows what the browser tells a page. The model is the browser name, and there is no app version.                 |
 | permissions | Camera, microphone, location and notifications use the browser's own prompts. There is no settings page to open. |
+| camera      | Builds, but shows "No camera here": live frames in a browser are not there yet.                                 |
 | vault       | Does not build. A page has no keychain and no fingerprint prompt of its own.                                     |
 | contacts    | Does not build. A page cannot read the contact list.                                                             |
 | bluetooth   | Does not build. A page cannot scan for Bluetooth devices.                                                        |

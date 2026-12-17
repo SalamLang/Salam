@@ -20,7 +20,7 @@ cp "$ROOT/android/gradlew" "$work/gradlew"
 chmod +x "$work/gradlew"
 (
     cd "$work"
-    ./gradlew --no-daemon -q assembleRelease -PminSdkVersion=24
+    ./gradlew --no-daemon -q assembleRelease -PminSdkVersion=21
 )
 apk=$(find "$work/app/build/outputs/apk/release" -name '*.apk' | head -n 1)
 [ -n "$apk" ] || {

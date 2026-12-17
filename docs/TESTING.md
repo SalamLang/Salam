@@ -80,24 +80,28 @@ comment inside a function body is not a directive.
 | Directive (English / Persian) | Meaning |
 | --- | --- |
 | `EXPECT` / `انتظار` / `توقع` | Standard output must contain this text |
-| `EXPECT-NOT` / `انتظار-نه` / `توقع-نه` | Standard output must not contain this text |
-| `EXPECT-LINE` / `انتظار-خط` / `توقع-خط` | Some line of standard output must equal this text |
-| `EXPECT-STDERR` / `انتظار-خطا` / `توقع-خطا` | Standard error must contain this text |
-| `EXPECT-STDERR-NOT` / `انتظار-خطا-نه` / `توقع-خطا-نه` | Standard error must not contain this text |
-| `EXPECT-EXIT` / `انتظار-کد` / `توقع-کد` | Exit code must be this number |
-| `EXPECT-CODE` / `انتظار-کد-خطا` / `توقع-کد-خطا` | The compiler must report this diagnostic code (check mode) |
-| `EXPECT-ERROR` / `انتظار-خطا-کد` / `توقع-خطا-کد` | Alias of `EXPECT-CODE` |
-| `EXPECT-MSG` / `انتظار-پیام` / `توقع-پیام` | The compiler output must contain this text (check mode) |
-| `EXPECT-WARNINGS` / `انتظار-هشدارها` / `توقع-هشدارها` | Exact number of compiler warnings (check mode) |
-| `EXPECT-FIXES` / `انتظار-اصلاحها` / `توقع-اصلاحها` | Exact number of suggested fixes (check mode) |
-| `EXPECT-FILE` / `انتظار-پرونده` / `توقع-پرونده` | Standard output must equal the contents of this file (path relative to the test file) |
-| `SKIP` / `رد شدن` / `ردشدن` | Skip this file; the value is the reason |
-| `ONLY-OS` / `فقط-سیستم` / `فقط سیستم` | Run only on this OS (`linux`, `mac`, `windows`, ...) |
-| `SKIP-OS` / `رد-سیستم` / `رد سیستم` | Skip on this OS |
-| `ONLY-ARCH` / `فقط-معماری` / `فقط معماری` | Run only on this architecture (`x64`, `arm64`, ...) |
-| `SKIP-ARCH` / `رد-معماری` / `رد معماری` | Skip on this architecture |
+| `EXPECT-NOT` / `انتظار نه` / `توقع نه` | Standard output must not contain this text |
+| `EXPECT-LINE` / `انتظار خط` / `توقع خط` | Some line of standard output must equal this text |
+| `EXPECT-STDERR` / `انتظار خطا` / `توقع خطا` | Standard error must contain this text |
+| `EXPECT-STDERR-NOT` / `انتظار خطا نه` / `توقع خطا نه` | Standard error must not contain this text |
+| `EXPECT-EXIT` / `انتظار کد` / `توقع کد` | Exit code must be this number |
+| `EXPECT-CODE` / `انتظار کد خطا` / `توقع کد خطا` | The compiler must report this diagnostic code (check mode) |
+| `EXPECT-ERROR` / `انتظار خطا کد` / `توقع خطا کد` | Alias of `EXPECT-CODE` |
+| `EXPECT-MSG` / `انتظار پیام` / `توقع پیام` | The compiler output must contain this text (check mode) |
+| `EXPECT-WARNINGS` / `انتظار هشدارها` / `توقع هشدارها` | Exact number of compiler warnings (check mode) |
+| `EXPECT-FIXES` / `انتظار اصلاحها` / `توقع اصلاحها` | Exact number of suggested fixes (check mode) |
+| `EXPECT-FILE` / `انتظار پرونده` / `توقع پرونده` | Standard output must equal the contents of this file (path relative to the test file) |
+| `SKIP` / `رد شدن` | Skip this file; the value is the reason |
+| `ONLY-OS` / `فقط سیستم` | Run only on this OS (`linux`, `mac`, `windows`, ...) |
+| `SKIP-OS` / `رد سیستم` | Skip on this OS |
+| `ONLY-ARCH` / `فقط معماری` | Run only on this architecture (`x64`, `arm64`, ...) |
+| `SKIP-ARCH` / `رد معماری` | Skip on this architecture |
 | `TIMEOUT` / `مهلت` | Deadline for running the file, in milliseconds (compilation gets up to five extra minutes) |
-| `ARGS` / `آرگومانها` / `آرگومان ها` | Extra arguments for the compiler in check mode |
+| `ARGS` / `آرگومانها` | Extra arguments for the compiler in check mode |
+
+The words of a Persian directive may be separated by a space, a hyphen, a
+zero-width non-joiner or nothing, so `انتظار نه`, `انتظار-نه` and `انتظارنه`
+are the same directive, and Arabic `ي` and `ك` match Persian `ی` and `ک`.
 
 Persian digits are accepted in numeric values, so `// انتظار-کد: ۰` and
 `// EXPECT-EXIT: 0` are the same.
@@ -112,13 +116,38 @@ Persian digits are accepted in numeric values, so `// انتظار-کد: ۰` and
 | `--no-parallel` | Run one file at a time |
 | `--fail-fast` | Stop starting new files after the first failure |
 | `--list` | Print the discovered files and exit |
-| `--verbose` | Print the output of passing tests too |
+| `--verbose` | Also print the `=== RUN` and `--- PASS` lines and the output of passing tests and programs |
 | `--bench` | Run the `bench_` functions instead of the tests and print `ns/op` for each (see Benchmarks) |
 | `--cover` | Count how often each statement line of the included source files runs and print the lines that never did (see Coverage) |
 | `--cover-out=FILE` | With `--cover`, also write an lcov file |
 | `--timeout=MS` | Deadline for each test file: starting the compiler and running the file, in milliseconds (default: no limit) |
 | `--report=FILE` | Write a machine-readable summary to FILE (one tab-separated line per file) |
 | `--backend=NAME` | `native`, `llvm` or `c` compile the tests (the default is the same as `salam build`: native where it supports the target); `vm` or `tree` interpret them |
+
+## What a run prints
+
+Passing tests are quiet. A unit test file that passes prints one line with its
+test count and its time; a failing test prints its whole block: the
+`=== RUN` line, everything the test printed, and the verdict with its time.
+
+```
+=== RUN   test_broken
+    math_test.salam:12: ints differ: got 4 want 5
+--- FAIL: test_broken (0.1ms)
+FAIL math_test.salam: 1 of 3 tests failed (2.3ms)
+ok   lib/strings_test.salam: 1 tests passed (1.9ms)
+ok   lib/whole_test.salam (210.4ms)
+FAIL: 1 of 5 tests failed in 1 of 3 files
+```
+
+A whole-program or compile-check file counts as one test. Its output is shown
+only when it fails, under `--- output ---`. `--verbose` prints everything, the
+`--- PASS` lines included, and `--bench` always prints the benchmark lines.
+Times under a second are shown in milliseconds, longer ones in seconds; a whole
+program's time includes building it.
+
+When a test file does not build, the compiler errors are printed once, with the
+test file's own name and line numbers, followed by `FAIL file: build failed`.
 
 Parallel runs are deterministic: each file's output is printed in sorted file
 order after it finishes, so two runs produce the same text. Each test file is
@@ -202,7 +231,9 @@ and `--bench` are refused.
 ## Reporting
 
 `--format=teamcity` emits `testSuiteStarted`, `testStarted`, `testFailed`,
-`testFinished` and `testIgnored` messages for editors and CI. `--report=FILE`
+`testFinished` (with the test's `duration` in milliseconds) and `testIgnored`
+messages for editors and CI. TeamCity output is never shortened: passing tests
+are reported too. `--report=FILE`
 writes one tab-separated line per file: status (`pass`/`fail`/`skip`/`nomatch`/
 `notrun`), path, test count, passed, failed, and a reason. It is useful from
 scripts that need a summary without parsing text. A single-file run (`--one`)

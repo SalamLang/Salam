@@ -246,8 +246,8 @@ The file path is the URL; the function name is the HTTP method.
 | `routes/users/index.salam`              | `/users`                  |
 | `routes/users/[id].salam`               | `/users/:id`              |
 | `routes/users/[id]/posts.salam`         | `/users/:id/posts`        |
-| `routes/news/[[category]]/[slug].salam` | `/news/:category?/:slug`  |
-| `routes/docs/[[topic]].salam`           | `/docs/:topic?`           |
+| `routes/news/([category])/[slug].salam` | `/news/:category?/:slug`  |
+| `routes/docs/([topic]).salam`           | `/docs/:topic?`           |
 | `routes/files/[...path].salam`          | `/files/*path`            |
 | `routes/v2/users/index.salam`           | `/v2/users`               |
 
@@ -271,13 +271,13 @@ as in `pages/`, so each file can have its own `Get`.
 
 ### Optional segments
 
-`[[name]]` makes a segment optional, as a filename or as a folder name, so it
+`([name])` makes a segment optional, as a filename or as a folder name, so it
 can sit in the middle of a path. The compiler registers one concrete route for
 each form, so the router itself does not change and matching stays a table
 lookup:
 
 ```
-routes/news/[[category]]/[slug].salam
+routes/news/([category])/[slug].salam
     /news/:category/:slug
     /news/:slug
 ```
@@ -288,7 +288,12 @@ routes/news/[[category]]/[slug].salam
 - A fixed file wins over a parameter: `routes/news/latest.salam` answers
   `/news/latest`.
 - Two forms that match the same addresses are E368, as in
-  `/[[a]]/[[b]]/[slug]`, where `/x/hello` could mean either.
+  `/([a])/([b])/[slug]`, where `/x/hello` could mean either.
+- `([name])` is the only optional form, in `routes/` and in `pages/`; a
+  file or folder named `[[name]]` is an invalid name (E284). `([...rest])` is
+  an optional rest: the route also answers without it.
+- Windows, macOS and Linux all allow `(`, `)`, `[` and `]` in filenames;
+  quote such paths in a shell: `salam new route 'news/([category])'`.
 
 ### The rest of the path
 
@@ -715,7 +720,7 @@ throw api.Invalid("reserved")
 | `api.Fail(status, code)`      | that status and code                           | `error.<code>`                                  |
 | `api.FieldError(field, code)` | 422, one entry for the field                   | `<Input>.<field>.<code>`, then `<code>`         |
 | `api.Invalid(code)`           | in a type's `check`: a field error for the field holding it | `<Type>.<code>`                    |
-| `.With(name, value)`          | fills `{name}` in the message                  |                                                 |
+| `.With(name, value)`          | fills `{name}` in the message (`api.With(e, name, value)` is the same; Persian `با`) |                    |
 
 No handler writes the text of an error. The code names it and `locales/`
 holds its words (section 8). The compiler checks that each literal code has a
@@ -1060,7 +1065,7 @@ env_prefix = "SHOP_"
 [api.rate_limit]
 requests = 60
 per = "1m"
-by = "client"                # or "user": the Guard result's id
+by = "client"                # or "user": one count per Authorization value
 
 [api.compression]
 encodings = ["br", "zstd", "gzip"]   # [] turns compression off
@@ -1206,12 +1211,103 @@ with `http.Own`. Messages come from the built-in table and are not copied.
 invalid inputs, three languages, JSON and gRPC) and fails when the resident
 set grows by more than 1 MB.
 
+What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
+
+- The generated code is one virtual file, `.salam-api.salam` next to
+  `main.salam`. `salam routes --source` prints it, and `SALAM_API_DUMP=1`
+  prints it during a check or build. Diagnostics in it point at that file.
+- `try req.Input() as T` becomes a call to a helper per input type,
+  `__api_in_N(req)`, which builds `T {}` and calls
+  `api.Read(req, v, "<required>")`. `req.Auth() as T` becomes
+  `__api_au_N(req)`, which calls `api.AuthGet`. The helpers are compiler
+  written, so E028 and the struct rules do not apply to their `T {}`.
+- The required list holds the JSON key of every field with no default that is
+  not optional, `+Name` for every `use` embed, and nested keys as
+  `address.city` and `items[].qty`.
+- `__api_w_N(ctx)` is the wrapper of one handler and method; `__api_g_N` runs
+  a Guard and `__api_f_N` writes a Problem, both only when something in the
+  chain can throw.
+- When `main.salam` has no `main`, a `main` is generated: `api.Configure` with
+  salam.toml, `locales/`, `Start()`, the router, `HOST` and `PORT`, then
+  `Stop()` on SIGINT or SIGTERM. Persian names are `آغاز` and `توقف`.
+- In a Persian project the generated code calls the Persian names of
+  `net/api`, `net/router`, `net/http`, `os`, `os/signal`, `time` and `conv`.
+- Not yet: freeing the decoded input when the call ends, `Ready()` and the
+  `/_health` endpoints, `config.salam`, and `rpc/` and `rpc:` keys (ignored).
+
 The runtime part is a new std package `net/api` (Persian `رابط‌برنامه`, one
 word with a half space, as `وب‌سوکت`): `Request`, `Response`, `Problem`,
 `Page`, `Paging`, `Upload`, `File`, `Fail`, `FieldError`, `Invalid`, the
 status tables, the codecs' glue, language detection, `rate_limit` and the test
 client. Each pub symbol has an `@fa` name, `doc.` and `ex.` keys in both site
 languages, and tests in English and Persian.
+
+### The runtime: `net/api` as built
+
+The package is `std/net/api` (`api.salam`, `state.salam`, `messages.salam`,
+`errors.salam`, `input.salam`, `output.salam`). What the generated code calls:
+
+```salam
+api.Configure(s: api.Settings)
+api.AddMessage(lang: str, key: str, text: str)
+api.AddLabel(lang: str, key: str, text: str)
+api.Begin(ctx: i64, method: str, pattern: str): api.Request
+api.End(req: api.Request)
+api.IsRaw(req: api.Request): bool
+api.Read<T>(req: api.Request, out &: T, required: str) throw
+api.Send<T>(req: api.Request, v: T)
+api.SendNone(req: api.Request)
+api.AuthPut<T>(req: api.Request, key: str, v: T)
+api.AuthGet<T>(req: api.Request, key: str, out &: T): bool
+api.ProblemOf(req: api.Request, e: Error, from_guard: bool): api.Problem
+api.WriteProblem(req: api.Request, p: api.Problem)
+api.ResponseOf(req: api.Request): api.Response
+api.Allow(ctx: i64, allow: str)
+api.MethodNotAllowed(ctx: i64, allow: str)
+api.NotFound(ctx: i64)
+api.RateLimit(req: api.Request) throw
+api.Fail(status: int, code: str): Error
+api.FieldError(field: str, code: str): Error
+api.Invalid(code: str): Error
+api.With(e: Error, name: str, value: str): Error
+api.StatusOf(e: Error): int
+```
+
+- `Settings` has one field per key of `[api]`, `[api.errors]`,
+  `[api.i18n]`, `[api.output]`, `[api.rate_limit]` and `[api.compression]`,
+  with the same names; sizes and durations stay strings (`"1mb"`, `"30s"`).
+  An empty `languages` means only `default`; an empty `detect` means the
+  order of section 8.
+- `Read` gets the struct with its defaults already in it and fills only the
+  keys the client sent. `required` is written by the compiler: the JSON keys
+  of the fields that have no default, dotted for nested ones
+  (`address.city`, `items[].qty`), and `+name` for each embedded struct
+  (`+Paging`; in Persian `+برگه بندی`), whose fields are read flat; an
+  embed without its `+` entry is read as a nested object. This
+  exists because json's schema and strict decode count every field without
+  `optional` as required, also a field with a default.
+- `try req.Input() as T` becomes `mut in := T { <fields without a default> =
+  <zero> }` and `try api.Read(req, in, "<required>")`. The wrapper frees the
+  decoded strings when the call ends.
+- Read checks, all collected: `unknown`, `type`, `duplicate`, `values`,
+  `required` and the struct rules (`anyof`, `oneof`, `atmostone`,
+  `allornone`, `needs`), then calls the validation hook
+  (`_validate<T>` in `input.salam`, replaced by the compiler's `Validate`).
+  Query values are converted by the field's type, and Persian and Arabic
+  digits are accepted.
+- An error from `Fail`, `FieldError` and `Invalid` is a core `Error` with a
+  marker in `line`; the status of a `Fail` is in `column`, the field of a
+  `FieldError` in `path`, and the placeholders in `context` as `k=v;k=v`
+  (with `\` before `;`, `=` and `\` in a value). The keys `min`, `max`,
+  `values` and `format` also become members of the field's entry. `Validate`
+  writes the same shape.
+- Message and label keys turn a half space into a space, as the JSON codec does in
+  names, so `ساخت‌کاربر.email` finds the input `ساخت‌کاربر`.
+- `std/i18n` gained `PluralCategory(lang, n)`, `Negotiate(header,
+  available)` and `NativeDigits(s, lang)`; the router's `*name` captures
+  the rest of the path, and swagger writes it as `{name}`.
+- Not done yet: `access_log`, `timeout`, `etag`, `upload_limit` and
+  `[api.compression]` are read into `Settings` but have no effect yet.
 
 ## 13. Documents, clients, tests and migrations
 
@@ -1547,7 +1643,7 @@ three violations in its `BadRequest` details.
 
 | batch | content |
 | ----- | ------- |
-| 1 | `type = "api"`, project mode, the `routes/` walk with `[[opt]]` anywhere, `[...rest]` capture in the router, `trailing_slash`, `Request` with `Header`, `Cookie`, `Raw`, generated `main` and registration, HEAD, OPTIONS and 405, `middleware/` with `Guard`, `Before`, `After` and the `[middleware]` table, `salam routes`, `salam init --type=api`, `salam new route`; E360, E361, E364, E365, E366, E368, E374 |
+| 1 | `type = "api"`, project mode, the `routes/` walk with `([opt])` anywhere, `[...rest]` capture in the router, `trailing_slash`, `Request` with `Header`, `Cookie`, `Raw`, generated `main` and registration, HEAD, OPTIONS and 405, `middleware/` with `Guard`, `Before`, `After` and the `[middleware]` table, `salam routes`, `salam init --type=api`, `salam new route`; E360, E361, E364, E365, E366, E368, E374 |
 | 2 | inputs and outputs: `inputs/`, `outputs/`, `models/`, `req.Input()` from path, query and JSON body, output encoding, `as` from model to output, `api.Page`, `api.Paging`, `[api.output]`, the status table, the error answer, `api.Fail`, `OnError`, `[api.errors]`, `net/api`; E362, E363, E367, E372, E373, W373; the RSS check |
 | 3 | validated types (compiler: settings in a type body, `check`, `as` that checks and needs `try`), `types/`, struct `rule`s at decode time, every failure collected, `api.FieldError`, `api.Invalid`; E369 |
 | 4 | languages: `[api.i18n]`, `detect`, `locales/`, built-in English, Persian and Arabic texts, plural rules in `std/i18n`, native digits, `req.T`, `salam new locale`; E370, E371, W371, W372 |

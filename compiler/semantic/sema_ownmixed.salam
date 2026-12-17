@@ -1,0 +1,117 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package semantic
+
+import str
+
+include at "../ast.salam"
+include tok "../token.salam"
+
+func om_param_ret(a &: at.Ast, fnid: int, e: int): bool:
+    if e == 0 or at.KindOf(a, e) != at.AST_IDENTIFIER or not str.Equals(at.At(a, e).type_str, "str"):
+        ret false
+    end
+    slot := su_slot_of(a, fnid, e)
+    if slot < 1:
+        ret false
+    end
+    par := at.Child(a, fnid, slot - 1)
+    ret par != 0 and not at.At(a, par).is_ref and not at.At(a, par).is_mut
+end
+
+func om_fresh_ret(a &: at.Ast, e: int): bool:
+    if e == 0 or not str.Equals(at.At(a, e).type_str, "str"):
+        ret false
+    end
+    if sf_is_concat(a, e):
+        ret true
+    end
+    if at.KindOf(a, e) != at.AST_CALL:
+        ret false
+    end
+    callee := at.At(a, e).a
+    if callee == 0 or at.KindOf(a, callee) != at.AST_MEMBER:
+        ret false
+    end
+    recv := at.At(a, callee).a
+    ret recv != 0 and str.Equals(at.At(a, recv).type_str, "str") and
+        sf_fresh_str_method(su_method_key(at.At(a, callee).name))
+end
+
+func om_holder(a &: at.Ast, fnid: int, r: int): int:
+    if not at.At(a, fnid).is_throws:
+        ret r
+    end
+    mut cur := at.At(a, r).a
+    until cur != 0 and (at.KindOf(a, cur) == at.AST_CAST or at.KindOf(a, cur) == at.AST_VARIANT_BOX):
+        cur = at.At(a, cur).a
+    end
+    if cur == 0 or at.KindOf(a, cur) != at.AST_STRUCT_LIT or at.ChildCount(a, cur) != 1:
+        ret 0
+    end
+    f := at.Child(a, cur, 0)
+    if f == 0 or at.KindOf(a, f) != at.AST_FIELD_INIT:
+        ret 0
+    end
+    ret f
+end
+
+func om_rewrite_fn(a &: at.Ast, fnid: int):
+    body := at.At(a, fnid).a
+    if body == 0:
+        ret
+    end
+    mut rets := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_RETURN, rets)
+    mut holders := Vector {} as Vector<int>
+    mut params := 0
+    mut fresh := 0
+    mut other := false
+    each r in rets:
+        if at.At(a, fnid).is_throws and at.At(a, r).is_throws:
+            continue
+        end
+        h := om_holder(a, fnid, r)
+        if h == 0:
+            other = true
+            continue
+        end
+        e := at.At(a, h).a
+        if om_param_ret(a, fnid, e):
+            params++
+            holders.Push(h)
+        else om_fresh_ret(a, e):
+            fresh++
+        else:
+            other = true
+        end
+    end
+    if params > 0 and fresh > 0 and not other:
+        each h2 in holders:
+            mut hn := at.Get(a, h2)
+            hn.a = of_copy(a, hn.a)
+            at.Put(a, h2, hn)
+        end
+    end
+    holders.Free()
+    rets.Free()
+end
+
+func om_rewrite(s &: Sema, a &: at.Ast, start: int):
+    repeat s.own_fns.Len() - start in k:
+        if of_std(s.own_file.Get(start + k)):
+            continue
+        end
+        om_rewrite_fn(a, s.own_fns.Get(start + k))
+    end
+end

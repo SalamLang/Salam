@@ -31,9 +31,9 @@ Limits:
 
 - The 64-bit ABIs only exist from level 21, so they are built for 21 or
   higher whatever `--min-sdk` says.
-- x86 is built natively only when both `--min-sdk` and `--target-sdk` are
-  below 23, since it needs text relocations; otherwise the NDK compiler builds
-  it, and that is not possible below level 21.
+- x86 is built natively at every level: its code is position independent,
+  so the library has no text relocations, which Android refuses when
+  `--target-sdk` is 23 or more.
 - Before Android 5.0 the keyboard height is not reported to the page, because
   the host window does not resize.
 
@@ -65,8 +65,7 @@ holds the C library stubs, start files, compiler runtime, prebuilt host
 objects and SQLite, about 10 MB. `tools/bash/stage-android-sysroot.sh OUT [NDK]`
 makes it from an NDK (`--no-sqlite` leaves SQLite out; with it, SQLite is
 downloaded once from sqlite.org). An app that uses `db.sqlite` builds from
-it with no NDK. The x86 ABI still needs the NDK unless `--min-sdk` and
-`--target-sdk` are both below 23.
+it with no NDK.
 
 A debug key is made on the first build and kept in `~/.salam/android`. Keep it:
 a phone only updates an app that is signed with the same key. `--key KEY.pem
@@ -118,7 +117,7 @@ emulator and starts it. Other options:
 | `--release --keystore my.jks --keystore-pass P --key-alias A` | release APK signed with a Java keystore (Gradle) |
 | `--gradle` | build with Gradle instead of the Salam packager |
 | `--aab` | App Bundle for Google Play |
-| `--native` | build the program's code with Salam's native backend and built-in linker; the C host and the stubs come from the NDK or from `mobile/android-sysroot` (arm64-v8a, armeabi-v7a, x86_64; x86 keeps the NDK compiler unless `--min-sdk` and `--target-sdk` are below 23) |
+| `--native` | build the program's code with Salam's native backend and built-in linker; the C host and the stubs come from the NDK or from `mobile/android-sysroot` (arm64-v8a, armeabi-v7a, x86_64 and x86) |
 
 Ready made apps that use the camera, files, biometrics, permissions and device
 details are in [examples/mobile](../examples/mobile/README.md).

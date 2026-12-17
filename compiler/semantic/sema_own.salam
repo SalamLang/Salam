@@ -91,6 +91,8 @@ pub struct Ow:
     pub in_defer: bool = false
     pub report: bool = false
     pub mode: int = 1
+    pub lsn: int = 0
+    pub lsk: int = -1
 end
 
 func ow_has(v: Vector<int>, x: int): bool:
@@ -670,12 +672,17 @@ func ow_st_join(o &: Ow, dst &: OwSt, src &: OwSt): bool:
     repeat src.pk.Len() in sk:
         kk := src.pk.Get(sk)
         if kk != lastk:
-            ow_materialize(o, dst, kk)
+            if not str.Equals(o.kname.Get(kk), "[]"):
+                ow_materialize(o, dst, kk)
+            end
             lastk = kk
         end
     end
     repeat only_dst.Len() in q:
         k2 := only_dst.Get(q)
+        if str.Equals(o.kname.Get(k2), "[]"):
+            continue
+        end
         mut ts := Vector {} as Vector<int>
         ow_toks(o, src, k2, ts)
         repeat ts.Len() in ti:
@@ -931,6 +938,9 @@ func ow_report_use(
         ret
     end
     if flag == OW_MOVED and o.mode < 2:
+        ret
+    end
+    if str.Equals(o.kname.Get(key), "[]") and (flag != OW_MOVED or not ow_key_explicit(st, key)):
         ret
     end
     o.rep.Push(t)
@@ -1562,30 +1572,38 @@ func ow_copy_sub(o &: Ow, st &: OwSt, a &: at.Ast, rhs: int, key: int):
     end
     r := ow_path(o, a, rhs)
     if r >= 0:
-        if r == key:
-            ret
-        end
-        mut nk := Vector {} as Vector<int>
-        mut nt := Vector {} as Vector<int>
-        mut nf := Vector {} as Vector<int>
-        repeat st.pk.Len() in i:
-            if ow_under(o, st.pk.Get(i), r):
-                nk.Push(st.pk.Get(i))
-                nt.Push(st.pt.Get(i))
-                nf.Push(st.pf.Get(i))
-            end
-        end
-        repeat nk.Len() in j:
-            _c := ow_pair_add(st, ow_rebase(o, nk.Get(j), r, key), nt.Get(j), nf.Get(j))
-        end
-        nk.Free()
-        nt.Free()
-        nf.Free()
+        ow_copy_sub_key(o, st, r, key)
         ret
     end
     if at.KindOf(a, rhs) != at.AST_STRUCT_LIT:
         ret
     end
+    ow_copy_sub_lit(o, st, a, rhs, key)
+end
+
+func ow_copy_sub_key(o &: Ow, st &: OwSt, r: int, key: int):
+    if r == key or not ow_rel(o, key):
+        ret
+    end
+    mut nk := Vector {} as Vector<int>
+    mut nt := Vector {} as Vector<int>
+    mut nf := Vector {} as Vector<int>
+    repeat st.pk.Len() in i:
+        if ow_under(o, st.pk.Get(i), r):
+            nk.Push(st.pk.Get(i))
+            nt.Push(st.pt.Get(i))
+            nf.Push(st.pf.Get(i))
+        end
+    end
+    repeat nk.Len() in j:
+        _c := ow_pair_add(st, ow_rebase(o, nk.Get(j), r, key), nt.Get(j), nf.Get(j))
+    end
+    nk.Free()
+    nt.Free()
+    nf.Free()
+end
+
+func ow_copy_sub_lit(o &: Ow, st &: OwSt, a &: at.Ast, rhs: int, key: int):
     repeat at.ChildCount(a, rhs) in f:
         fi := at.Child(a, rhs, f)
         if fi != 0 and at.KindOf(a, fi) == at.AST_FIELD_INIT:
@@ -2004,6 +2022,18 @@ func ow_alias_result(
     if key < 0 or not ow_rel(o, key):
         ret
     end
+    if not ow_is_container(at.At(a, call).type_str):
+        mut spath := key
+        if str.Len(chain) > 0:
+            mut snames := str.Split(chain, ".")
+            repeat snames.Len() in sni:
+                spath = ow_key(o, spath, co.Share(snames.Get(sni)))
+            end
+            snames.Free()
+        end
+        o.lsn = call
+        o.lsk = spath
+    end
     if ow_is_container(at.At(a, call).type_str) and str.Len(chain) > 0:
         mut path := str.Split(chain, ".")
         repeat path.Len() in pi:
@@ -2176,6 +2206,72 @@ func ow_args(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
     end
 end
 
+func ow_elem_drop(st &: OwSt, ek: int, flag: int):
+    mut i := ow_lb(st, ek)
+    until i < st.pk.Len() and st.pk.Get(i) == ek:
+        if flag < 0 or st.pf.Get(i) == flag:
+            _ka := st.pk.RemoveAt(i)
+            _ta := st.pt.RemoveAt(i)
+            _fa := st.pf.RemoveAt(i)
+        else:
+            i++
+        end
+    end
+end
+
+func ow_elem_pairs(st &: OwSt, ek: int, ts &: Vector<int>, fs &: Vector<int>):
+    mut i := ow_lb(st, ek)
+    until i < st.pk.Len() and st.pk.Get(i) == ek:
+        ts.Push(st.pt.Get(i))
+        fs.Push(st.pf.Get(i))
+        i++
+    end
+end
+
+func ow_elem_bind(
+    s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int, rkey: int, out &: Vector<int>
+):
+    ek := ow_key(o, rkey, "[]")
+    if not ow_rel(o, ek):
+        ret
+    end
+    ow_check_key(s, o, a, st, nid, ek)
+    mut bufs := Vector {} as Vector<int>
+    ow_toks(o, st, rkey, bufs)
+    nm := "[]@" + nid
+    repeat bufs.Len() in i:
+        t := bufs.Get(i)
+        if o.tkind.Get(t) == OW_TK_NULL:
+            continue
+        end
+        e := ow_tok(o, OW_TK_FIELD, t, nm)
+        ow_del(st.fr, e)
+        ow_del(st.fm, e)
+        _p := ow_pair_add(st, ek, e, 0)
+        _o := ow_add(out, e)
+    end
+    bufs.Free()
+end
+
+func ow_elem_store(o &: Ow, a &: at.Ast, st &: OwSt, rkey: int, val: int, replace: bool):
+    ek := ow_key(o, rkey, "[]")
+    if not ow_rel(o, ek):
+        ret
+    end
+    if replace:
+        ow_elem_drop(st, ek, OW_MOVED)
+    end
+    if val == 0 or not ow_is_container(at.At(a, val).type_str) or
+        str.EndsWith(at.At(a, val).type_str, "*"):
+        ret
+    end
+    mut vt := ow_peek(o, st, a, val)
+    repeat vt.Len() in i:
+        _p := ow_pair_add(st, ek, vt.Get(i), 0)
+    end
+    vt.Free()
+end
+
 func ow_call(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>:
     mut out := Vector {} as Vector<int>
     callee := at.At(a, nid).a
@@ -2234,8 +2330,34 @@ func ow_call(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>
     ow_use(s, o, a, st, obj, rkey)
     ow_args(s, o, a, st, nid)
     if cont:
+        direct := not str.EndsWith(rts, "*")
+        mkey := su_method_key(mname)
         if ow_is_grow(mname, rts):
+            ek := ow_key(o, rkey, "[]")
+            mut kt := Vector {} as Vector<int>
+            mut kf := Vector {} as Vector<int>
+            if direct:
+                ow_elem_pairs(st, ek, kt, kf)
+            end
             ow_move(o, st, nid, eff)
+            repeat kt.Len() in ki:
+                _kp := ow_pair_add(st, ek, kt.Get(ki), kf.Get(ki))
+            end
+            kt.Free()
+            kf.Free()
+            if direct and argc > 0 and
+                (str.Equals(mkey, "push") or str.Equals(mkey, "insert") or str.Equals(mkey, "put")):
+                ow_elem_store(o, a, st, rkey, at.Child(a, nid, argc - 1), str.Equals(mkey, "put") or (str.Equals(mkey, "insert") and not ow_is_vec(rts)))
+            end
+        else direct and (str.Equals(mkey, "set") or str.Equals(mkey, "put")) and argc > 1:
+            ow_elem_store(o, a, st, rkey, at.Child(a, nid, argc - 1), true)
+        else direct and ow_is_vec(rts) and
+            (str.Equals(mkey, "pop") or str.Equals(mkey, "clear") or str.Equals(mkey, "remove_at") or
+                str.Equals(mkey, "truncate")):
+            ow_elem_drop(st, ow_key(o, rkey, "[]"), -1)
+        else direct and su_elem_getter(mkey) and ow_is_container(at.At(a, nid).type_str) and
+            not str.EndsWith(at.At(a, nid).type_str, "*"):
+            ow_elem_bind(s, o, a, st, nid, rkey, out)
         else str.Equals(su_method_key(mname), "iter"):
             ow_toks(o, st, eff, out)
         else str.Equals(su_method_key(mname), "ref"):
@@ -2407,6 +2529,14 @@ func ow_expr(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int): Vector<int>
     ta.Free()
     mut tb := ow_expr(s, o, a, st, nb)
     tb.Free()
+    if k == at.AST_INDEX and na != 0 and ow_is_container(at.At(a, na).type_str) and
+        not str.EndsWith(at.At(a, na).type_str, "*") and
+        ow_is_container(n.type_str) and not str.EndsWith(n.type_str, "*"):
+        bkey := ow_path(o, a, na)
+        if bkey >= 0:
+            ow_elem_bind(s, o, a, st, nid, bkey, out)
+        end
+    end
     mut tcc := ow_expr(s, o, a, st, nc)
     tcc.Free()
     mut td := ow_expr(s, o, a, st, nd)
@@ -2457,6 +2587,9 @@ func ow_decl(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
     end
     ts.Free()
     ow_copy_sub(o, st, a, init, key)
+    if o.lsn != 0 and o.lsn == ow_strip_cast(a, init) and o.lsk >= 0:
+        ow_copy_sub_key(o, st, o.lsk, key)
+    end
     ow_own_set(o, st, key, ow_owned_init(s, a, name, init))
 end
 
@@ -2466,6 +2599,21 @@ func ow_assign(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
     op := at.At(a, nid).op
     mut ts := ow_expr(s, o, a, st, rhs)
     key := ow_path(o, a, lhs)
+    if key < 0 and at.KindOf(a, lhs) == at.AST_INDEX and not at.At(a, lhs).user_index:
+        lb := at.At(a, lhs).a
+        bk := lb == 0 ? -1 : ow_path(o, a, lb)
+        if bk >= 0 and ow_is_container(at.At(a, lb).type_str) and
+            not str.EndsWith(at.At(a, lb).type_str, "*"):
+            mut ti := ow_expr(s, o, a, st, at.At(a, lhs).b)
+            ti.Free()
+            ow_use(s, o, a, st, lb, bk)
+            if op == tok.TK_ASSIGN:
+                ow_elem_store(o, a, st, bk, rhs, true)
+            end
+            ts.Free()
+            ret
+        end
+    end
     if key < 0 or at.KindOf(a, lhs) == at.AST_CAST:
         mut tl := ow_expr(s, o, a, st, lhs)
         tl.Free()
@@ -2502,6 +2650,9 @@ func ow_assign(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, nid: int):
     ts.Free()
     if op == tok.TK_ASSIGN:
         ow_copy_sub(o, st, a, rhs, key)
+        if o.lsn != 0 and o.lsn == ow_strip_cast(a, rhs) and o.lsk >= 0:
+            ow_copy_sub_key(o, st, o.lsk, key)
+        end
         if o.kpar.Get(key) < 0:
             ow_own_set(o, st, key, ow_owned_init(s, a, o.kname.Get(key), rhs))
         end
@@ -3067,10 +3218,23 @@ func ow_rhs_roots(s &: Sema, a &: at.Ast, nid: int, out &: Vector<str>):
         end
         ret
     end
+    if k == at.AST_INDEX and not at.At(a, nid).user_index:
+        ir := ow_path_root(a, at.At(a, nid).a)
+        if str.Len(ir) > 0:
+            out.Push(ir)
+        end
+        ret
+    end
     if k == at.AST_CALL:
         cal := at.At(a, nid).a
         if cal != 0 and at.KindOf(a, cal) == at.AST_MEMBER:
             mn := at.At(a, cal).name
+            if su_elem_getter(su_method_key(mn)) and ow_is_container(at.At(a, nid).type_str):
+                gr := ow_path_root(a, at.At(a, cal).a)
+                if str.Len(gr) > 0:
+                    out.Push(gr)
+                end
+            end
             if str.Equals(su_method_key(mn), "ref") or str.Equals(su_method_key(mn), "iter"):
                 rr := ow_path_root(a, at.At(a, cal).a)
                 if str.Len(rr) > 0:

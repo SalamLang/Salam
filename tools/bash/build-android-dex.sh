@@ -1,18 +1,18 @@
 #!/bin/sh
-# Compiles the Android shell (mobile/host/android/project) into classes*.dex.
+# Compiles the Android shell (compiler/mobile/host/android/project) into classes*.dex.
 # The shell is the same for every app, so a release builds it once and users
 # need no JDK or Gradle. Needs a JDK 21 and the Android SDK.
 #
 # Usage: tools/bash/build-android-dex.sh [OUTDIR]
-#        (default: mobile/host/android/dex, where build-android-app.sh looks)
+#        (default: compiler/mobile/host/android/dex, where build-android-app.sh looks)
 
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-OUT=${1:-$ROOT/mobile/host/android/dex}
+OUT=${1:-$ROOT/compiler/mobile/host/android/dex}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-cp -R "$ROOT/mobile/host/android/project/." "$work/"
+cp -R "$ROOT/compiler/mobile/host/android/project/." "$work/"
 chmod -R u+w "$work"
 mkdir -p "$work/gradle/wrapper"
 cp "$ROOT/android/gradle/wrapper/gradle-wrapper.jar" "$ROOT/android/gradle/wrapper/gradle-wrapper.properties" "$work/gradle/wrapper/"

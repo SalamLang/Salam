@@ -10,6 +10,6 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 DIST=$1
 mkdir -p "$DIST/tools/bash" "$DIST/mobile/host" "$DIST/android"
 cp "$ROOT/tools/bash/build-android-app.sh" "$ROOT/tools/bash/build-ios-app.sh" "$DIST/tools/bash/"
-cp -R "$ROOT/mobile/host/android" "$ROOT/mobile/host/common" "$ROOT/mobile/host/ios" "$DIST/mobile/host/"
+cp -R "$ROOT/compiler/mobile/host/android" "$ROOT/compiler/mobile/host/common" "$ROOT/compiler/mobile/host/ios" "$DIST/mobile/host/"
 cp -R "$ROOT/android/gradle" "$ROOT/android/gradlew" "$DIST/android/"
-cp -R "$ROOT/mobile/apk" "$DIST/mobile/"
+cp -R "$ROOT/compiler/mobile/apk" "$DIST/mobile/"

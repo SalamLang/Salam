@@ -65,7 +65,10 @@ app_cfg_check() {
     awk -v platform="$2" -v file="$1" '
         function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
         BEGIN {
-            n = split("id name version build description author publisher icon icon_bg splash_color splash_icon orientation category permissions permission main assets engine runtime copyright fonts scheme link_host min_sdk target_sdk abi keystore key_alias min_ios team profile sign_identity ipa", k, " ")
+            n = split("id name version build description author publisher icon icon_bg splash_color " \
+                "splash_icon orientation category permissions permission main assets engine runtime " \
+                "copyright fonts scheme link_host min_sdk target_sdk abi keystore key_alias min_ios " \
+                "team profile sign_identity ipa", k, " ")
             for (i = 1; i <= n; i++) known[k[i]] = 1
             split("keystore_pass keystore_password key_pass key_password password storepass", sec, " ")
             for (i in sec) secret[sec[i]] = 1

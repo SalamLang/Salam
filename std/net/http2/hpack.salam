@@ -14,6 +14,8 @@
 package http2
 
 import compress
+import mem
+import str
 
 const _STATIC := [
     ":authority", ""
@@ -102,17 +104,52 @@ func _dyn_compact(t &: DynTable):
         fresh.Push(t.items.Get(i))
         i++
     end
+    t.items.Free()
     t.items = fresh
     t.head = 0
+end
+
+func _hdr_drop(h: Header):
+    mem.Free(h.name as void*)
+    mem.Free(h.value as void*)
+end
+
+func _hdr_clone(h: Header): Header:
+    ret Header { name = str.Clone(h.name), value = str.Clone(h.value), sensitive = h.sensitive }
 end
 
 func _dyn_evict_to(t &: DynTable, limit: int):
     until t.size > limit and _dyn_count(t) > 0:
         oldest := t.items.Get(t.head)
         t.size -= _entry_size(oldest)
+        if t.owns: _hdr_drop(oldest) end
         t.head++
     end
     _dyn_compact(t)
+end
+
+func _dyn_free(t &: DynTable):
+    if t.owns:
+        mut i := t.head
+        until i < t.items.Len():
+            _hdr_drop(t.items.Get(i))
+            i++
+        end
+    end
+    t.items.Free()
+    t.items = Vector {} as Vector<Header>
+    t.head = 0
+    t.size = 0
+end
+
+func _hl_free(hl &: HeaderList, owned: bool):
+    if owned:
+        each h in hl.items:
+            _hdr_drop(h)
+        end
+    end
+    hl.items.Free()
+    hl.items = Vector {} as Vector<Header>
 end
 
 func _enc_int(out &: compress.ByteBuf, mask: int, prefix_bits: int, value: int):
@@ -251,7 +288,11 @@ pub func DynInsert(t &: DynTable, h: Header):
         ret
     end
     _dyn_evict_to(t, t.max_size - sz)
-    t.items.Push(h)
+    if t.owns:
+        t.items.Push(_hdr_clone(h))
+    else:
+        t.items.Push(h)
+    end
     t.size += sz
 end
 
@@ -381,7 +422,11 @@ pub func DecodeHeaderList(t &: DynTable, block: compress.ByteBuf, ok &: bool): H
                 ok = false
                 ret out
             end
-            out.items.Push(h)
+            if t.owns:
+                out.items.Push(_hdr_clone(h))
+            else:
+                out.items.Push(h)
+            end
             continue
         end
         if (b & 64) != 0:
@@ -406,10 +451,12 @@ pub func DecodeHeaderList(t &: DynTable, block: compress.ByteBuf, ok &: bool): H
                     ok = false
                     ret out
                 end
+                if t.owns: h.name = str.Clone(h.name) end
             end
             mut vok := false
             h.value = _dec_string(block, pos, vok)
             if not vok:
+                if t.owns: mem.Free(h.name as void*) end
                 ok = false
                 ret out
             end
@@ -450,10 +497,12 @@ pub func DecodeHeaderList(t &: DynTable, block: compress.ByteBuf, ok &: bool): H
                 ok = false
                 ret out
             end
+            if t.owns: h.name = str.Clone(h.name) end
         end
         mut vok := false
         h.value = _dec_string(block, pos, vok)
         if not vok:
+            if t.owns: mem.Free(h.name as void*) end
             ok = false
             ret out
         end

@@ -11,9 +11,10 @@ pkg.intro <<
 <p>Choose gRPC when the other side already speaks it, or when you want typed messages and streams between services. For a simpler protocol that also works over plain TCP, standard input and output or an HTTP route, see <a href="/std/rpc/">rpc</a> (JSON-RPC and MessagePack-RPC).</p>
 <div class="note"><p>Limits of the server side to know before you build on it:</p>
 <ul>
-<li>The server handles one connection at a time, and on that connection one call at a time: each method runs to the end before the next stream is read. A long streaming call holds up every other caller. That suits internal tools, tests and light services.</li>
+<li><code>Serve</code> and <code>ServeBackground</code> give each connection its own thread, up to <code>max_conns</code> connections at once (1024 by default; a connection over the cap is closed at once). On one connection the calls still run one after another: each method runs to the end before the next stream is read, so a long streaming call holds up the calls behind it on the same connection, but not other clients.</li>
 <li>The server speaks plaintext HTTP/2 (h2c) only. To accept TLS, put a proxy such as nginx or Envoy in front. The client can use TLS with <code>DialTLS</code>.</li>
-<li>The connection state lives in one global, so <code>ServeConn</code> must not run in several threads at once.</li>
+<li>Register the methods before the server starts; the method routines of different connections run at the same time, so the state they share needs a lock.</li>
+<li><code>Shutdown</code> stops the server gracefully: it stops accepting, lets the calls in flight finish, sends GOAWAY to idle connections, and after the wait it cuts the connections that are still busy.</li>
 </ul></div>
 <h2 id="guide-protobuf">A unary call with protobuf messages</h2>
 <p>Real gRPC services exchange protobuf messages, not plain strings. A message is a list of fields, each written as a tag (field number and wire type) followed by the value; <a href="/std/encoding/protobuf/">encoding.protobuf</a> writes and reads them. The example defines a <code>Users.Get</code> method that takes a message with the user id in field 1 and answers with a user message: the id in field 1 and the name in field 2. Server and client run in one program, with the server on a port the system picks.</p>
@@ -160,6 +161,8 @@ doc.Server.port = The port.
 doc.Server.listen_fd = The listening socket.
 doc.Server.running = It is running.
 doc.Server.served = The number of connections answered.
+doc.Server.max_conns = The most connections served at once; a connection over the cap is closed at once.
+doc.Server.state = The internal state of a started server, or 0. Do not change it.
 doc.NewServer = A new server; port zero means a free port.
 doc.RegisterMethod = Registers a routine for a plain method.
 doc.RegisterStreamMethod = Registers a routine for a streaming method and says which side streams.
@@ -168,20 +171,24 @@ doc.HasMethod = The method is registered.
 doc.ResetMethods = Removes every method.
 doc.CallPath = The method path of the current call.
 doc.CallMetadata = The metadata the client sent.
-doc.Recv = Reads the client's next message.
+doc.Recv = Reads the client's next message. When the client ends its stream in the middle of a message, it fails and the call status becomes INTERNAL.
 doc.RecvStr = The next message as text.
 doc.Send = Sends a message to the client; in a streaming method, several times.
 doc.SendStr = Sends a text message.
 doc.SetStatus = Sets the final status of the call.
-doc.SetTrailer = Adds a text trailer to the end of the call. It refuses a reserved key, a <code>-bin</code> key or text that is not printable ASCII. The value must live until the call ends.
+doc.SetTrailer = Adds a text trailer to the end of the call. It refuses a reserved key, a <code>-bin</code> key or text that is not printable ASCII. The value is copied.
 doc.SetTrailerBinary = Adds a binary trailer, whose key must end in <code>-bin</code>; the bytes are sent in base64.
 doc.Fail = Ends the call with an error code and message.
 doc.Listen = Starts listening.
 doc.Port = The port actually taken.
 doc.ServeConn = Answers the calls on one connection, one after another, until the client closes it or sends GOAWAY.
 doc.ServeCount = Answers n connections, one after another, and returns the total served. It calls <code>Listen</code> first if needed.
-doc.Serve = Answers connections one at a time until <code>StopServer</code> is called.
-doc.StopServer = Stops the server.
+doc.Serve = Accepts connections until <code>Shutdown</code> or <code>StopServer</code> is called, each on its own thread. It returns when the server has stopped.
+doc.StopServer = Stops the server at once, like <code>Shutdown</code> with no wait.
+doc.RegisterFallback = Registers a routine that runs for a path no method is registered for. The call status is already UNIMPLEMENTED when it runs; it may log the call or change the status.
+doc.CallStatus = The status the call will end with so far.
+doc.ServeBackground = Starts listening if needed and accepts connections on a thread of its own, then returns. Returns false when it cannot listen or start the thread.
+doc.Shutdown = Stops accepting, waits up to <code>wait_ms</code> milliseconds for the calls in flight, sends GOAWAY to idle connections, cuts the connections still open after the wait, and closes the listening socket. Returns true when every connection ended within the wait.
 
 ex.Channel = grpc-Calls
 ex.Channel.conn = grpc-Calls
@@ -252,6 +259,8 @@ ex.Server.port = grpc-Calls
 ex.Server.listen_fd = grpc-Calls
 ex.Server.running = grpc-Calls
 ex.Server.served = grpc-Calls
+ex.Server.max_conns = grpc-Background
+ex.Server.state = grpc-Background
 ex.NewServer = grpc-Calls
 ex.RegisterMethod = grpc-Calls
 ex.RegisterStreamMethod = grpc-Calls
@@ -273,6 +282,10 @@ ex.Port = grpc-Calls
 ex.ServeCount = grpc-Calls
 ex.Serve = grpc-Calls
 ex.StopServer = grpc-Calls
+ex.RegisterFallback = grpc-Background
+ex.CallStatus = grpc-Background
+ex.ServeBackground = grpc-Background
+ex.Shutdown = grpc-Background
 ex.GRPC_CANCELLED = grpc-Wire
 ex.GRPC_UNKNOWN = grpc-Wire
 ex.GRPC_INVALID_ARGUMENT = grpc-Wire

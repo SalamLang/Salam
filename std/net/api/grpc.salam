@@ -29,7 +29,7 @@ mut _gproto_set := false
 
 mut _gsrv := grpc.Server {}
 
-mut _glast := 0 as i64
+mut _grunning := false
 
 func _pb_err(what: str): Error:
     ret Error.New(ErrorKind.Syntax, what)
@@ -541,23 +541,7 @@ func _find_rpc(path: str): int:
     ret -1
 end
 
-func _grpc_entry(slot: i64):
-    if _glast != 0:
-        _rpc_free((_glast as void*) as _Rpc*)
-        _glast = 0
-    end
-    ri := _find_rpc(grpc.CallPath(slot))
-    if ri < 0:
-        grpc.SetStatus(slot, grpc.GRPC_UNIMPLEMENTED, "unknown method")
-        ret
-    end
-    rc := _gproto.rpcs.Get(ri)
-    name := rc.service + "." + rc.method
-    defer mem.Free(name as void*)
-    mut names := Vector {} as Vector<str>
-    defer names.Free()
-    mut vals := Vector {} as Vector<str>
-    defer vals.Free()
+func _grpc_names(slot: i64, names &: Vector<str>, vals &: Vector<str>): grpc.Metadata:
     md := grpc.CallMetadata(slot)
     each e in md.items:
         if not e.binary:
@@ -565,9 +549,45 @@ func _grpc_entry(slot: i64):
             vals.Push(e.value)
         end
     end
+    ret md
+end
+
+func _grpc_log_only(slot: i64, name: str, status: int, code: str):
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut vals := Vector {} as Vector<str>
+    defer vals.Free()
+    mut md := _grpc_names(slot, names, vals)
+    defer md.items.Free()
+    rp := _rpc_fail("grpc", 0, name, names, vals, status, code)
+    _rpc_free(rp)
+end
+
+func _grpc_entry(slot: i64):
+    ri := _find_rpc(grpc.CallPath(slot))
+    if ri < 0:
+        _grpc_log_only(slot, "", 404, "method_not_found")
+        ret
+    end
+    rc := _gproto.rpcs.Get(ri)
+    name := rc.service + "." + rc.method
+    defer mem.Free(name as void*)
     mut ok := false
     mut msg := grpc.Recv(slot, ok)
     defer compress.BufFree(msg)
+    if not ok:
+        if grpc.CallStatus(slot).code == grpc.GRPC_OK:
+            grpc.SetStatus(slot, grpc.GRPC_UNIMPLEMENTED, "the method takes exactly one request")
+        end
+        _grpc_log_only(slot, name, 400, "malformed_body")
+        ret
+    end
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut vals := Vector {} as Vector<str>
+    defer vals.Free()
+    mut md := _grpc_names(slot, names, vals)
+    defer md.items.Free()
     mut r := compress.ReaderFromBuf(msg)
     mut b := str.NewBuilder()
     defer str.BufFree(b)
@@ -590,7 +610,7 @@ func _grpc_entry(slot: i64):
         _rpc_run(fn, rp, 0, name, params, names, vals)
         mem.Free(params as void*)
     end
-    _glast = (rp as void*) as i64
+    defer _rpc_free(rp)
     repeat rp.hnames.Len() in i:
         grpc.SetTrailer(slot, rp.hnames.Get(i), rp.hvals.Get(i))
     end
@@ -619,10 +639,6 @@ func _grpc_entry(slot: i64):
         ret
     end
     grpc.Send(slot, reply)
-end
-
-func _grpc_loop():
-    grpc.Serve(_gsrv)
 end
 
 @en "ProtoToJson"
@@ -668,6 +684,7 @@ end
 @en "UseProto"
 @fa "به کارگیری پروتو"
 pub func UseProto(schema: str): str:
+    if _grunning: ret str.Clone("stop the gRPC server before changing its schema") end
     mut sc := _parse_proto(schema)
     if sc.err.Len() > 0:
         err := str.Clone(sc.err)
@@ -681,14 +698,25 @@ pub func UseProto(schema: str): str:
         p := _rpc_path(sc, r)
         grpc.RegisterMethod(p, _grpc_entry)
     end
+    grpc.RegisterFallback(_grpc_entry)
     ret ""
 end
 
 @en "RunGrpc"
 @fa "اجرای جی آر پی سی"
 pub func RunGrpc(port: int): int:
+    if _grunning: ret grpc.Port(_gsrv) end
     _gsrv = grpc.NewServer(port)
-    if not grpc.Listen(_gsrv): ret 0 end
-    _t := spawn(_grpc_loop)
+    if not grpc.ServeBackground(_gsrv): ret 0 end
+    _grunning = true
     ret grpc.Port(_gsrv)
+end
+
+@en "StopGrpc"
+@fa "توقف جی آر پی سی"
+pub func StopGrpc(wait_ms: int): bool:
+    if not _grunning: ret true end
+    clean := grpc.Shutdown(_gsrv, wait_ms)
+    _grunning = false
+    ret clean
 end

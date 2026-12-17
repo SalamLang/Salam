@@ -344,6 +344,18 @@ native two --force
 [ ! -e "$stale.o" ] && [ ! -e "$stale.sum" ] && echo "old objects dropped"
 [ "$(objects)" -ge "$before" ] && echo "new objects kept"
 unset SALAM_PKG_CACHE_MAX_MB
+stamp="$SALAM_CACHE/salam/pkgcache/.trimmed"
+native two --force
+[ -e "$stamp" ] && echo "trim stamp written"
+touch -d '-100 seconds' "$stamp"
+touch -d '-50 seconds' "$work/trim-ref"
+rm -f two/app
+native two
+[ "$stamp" -nt "$work/trim-ref" ] && echo "warm build walked the cache" || echo "warm build skips the cache walk"
+touch -d '-1000 seconds' "$stamp"
+rm -f two/app
+native two
+[ "$stamp" -nt "$work/trim-ref" ] && echo "old stamp walks the cache again"
 run two | head -n 1
 echo "== unusable cache"
 echo file >"$work/not-a-dir"

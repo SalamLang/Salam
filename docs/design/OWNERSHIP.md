@@ -399,7 +399,7 @@ nowhere, are:
 - `FreeAll()` (new on `Vector` and `HashMap`, Persian `آزادسازی همه`),
   which frees every element and then the container;
 - freeing the elements by hand in a loop: `mem.Free(parts.Get(i) as
-  void*)` or `mem.Free(parts[i] as void*)`, an `each` loop that frees
+void*)` or `mem.Free(parts[i] as void*)`, an `each` loop that frees
   its loop variable (directly or through a callee that frees its
   parameter), a temporary taken from `Get(i)`/`parts[i]` and then freed
   in the loop, or `Get(i).Free()` in a loop for elements with a `Free`

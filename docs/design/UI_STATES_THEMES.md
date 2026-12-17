@@ -247,7 +247,7 @@ end
 means `hover background = navy`, `hover padding = 12` and
 `focus within border = 2, solid, red`. Every state of the prefix table
 (`hover`, `focus`, `focus within`, `active`, `disabled`, `checked`, `invalid`,
-`placeholder`, `selection`, and the Persian names written with spaces) works as
+`placeholder`, `selection`, `open`, and the Persian names written with spaces) works as
 a block name. The parser rewrites the block into prefixed attributes, so the
 web sheet and the native state patches are the ones the prefixed form makes.
 Inside a conditional block the cascade stays base, conditional blocks in source
@@ -289,6 +289,9 @@ generated classes, so every use of a component gets its own marker. A style
 attribute may start with `group` or `peer` (`گروه`, `همتا`) followed by any
 state except `placeholder` and `selection`, in the same language as the state
 word, and the block form (`group hover:`) works like the other state blocks.
+`open` (Persian `باز`) is the state of a `details` or `dialog` that has its `open`
+attribute, so `group open` lets a child follow the open state of its ancestor
+(a plus and a minus icon in a summary, for example) and emits `[open]`.
 `group` emits `.marker:hover .child{...}` for every enclosing element with
 `group = true` (any of them lights the child, as in Tailwind). `peer` emits
 `.marker:checked ~ .child{...}` for every earlier sibling with `peer = true`.

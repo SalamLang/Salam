@@ -141,6 +141,17 @@ mkdir inline
 step test inline/app.salam
 step test inline/app.salam --verbose
 step test inline/app.salam --backend=vm --run=double
+mkdir markers
+printf 'func main:\n    println "never"\nend\n' >markers/cache.salam
+printf 'never\n' >markers/cache.out
+: >markers/cache.redis
+printf 'func main:\n    println "never"\nend\n' >markers/window.salam
+printf 'never\n' >markers/window.out
+: >markers/window.x11
+(
+    unset REDIS_OK SALAM_TEST_REDIS DISPLAY
+    step test markers
+)
 mkdir golden
 printf 'func main:\n    println "one"\n    printerrln "two"\nend\n' >golden/hello.salam
 printf 'one\ntwo\n' >golden/hello.out

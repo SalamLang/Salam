@@ -1163,6 +1163,17 @@ in the linker's relocation loop).
   `tools/bash/build-android-app.sh --native` uses it for the app library. Such
   an app ran on the x86_64 Android 7.0 (API 24) emulator; aarch64 and armv7
   were checked by structure only.
+- `--lib --backend=llvm` with an Android target links the same way, from an
+  object written by the in-process LLVM or by `clang -c` (which needs no
+  NDK). This is the default for Android libraries; `--linker=system` keeps
+  the `clang -shared` link. LLVM's i686 code is position independent, so i686
+  libraries link at every API level. Compiler runtime calls (`__udivti3`,
+  `__aeabi_*` and the like) come from `libclang_rt.builtins-<arch>-android.a`.
+  The in-process LLVM puts a library's initializer in `.ctors` (the C API
+  cannot ask for `.init_array`); Android links turn `.ctors` and `.dtors`
+  input sections into `.init_array` and `.fini_array`, since bionic runs only
+  the arrays. `tools/bash/build-android-app.sh --llvm` uses it for the app
+  library.
 - i686 code is not position independent, so the executable has text
   relocations (`DT_TEXTREL`, text segment `RWE`). The Android 6 linker
   accepts that and warns; newer releases refuse text relocations in

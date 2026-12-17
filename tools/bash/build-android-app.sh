@@ -11,7 +11,7 @@
 #       [--aab] [--keystore FILE --keystore-pass P --key-alias A --key-pass P]
 #       [--fonts DIR] [--assets DIR] [--permission NAME]... [--scheme NAME]...
 #       [--link-host HOST]... [--no-apk] [--run] [--key KEY.pem --cert CERT.pem]
-#       [--gradle] [--native]
+#       [--gradle] [--native] [--llvm]
 #
 # The APK is written and signed by the packager in compiler/mobile/apk, from the
 # prebuilt shell in compiler/mobile/host/android/dex, so no JDK, Gradle or SDK build
@@ -125,6 +125,7 @@ KEYPEM=
 CERTPEM=
 GRADLE=0
 NATIVE=0
+NBACKEND=native
 while [ $# -gt 0 ]; do
     case $1 in
     --out)
@@ -238,6 +239,11 @@ while [ $# -gt 0 ]; do
         ;;
     --native)
         NATIVE=1
+        shift
+        ;;
+    --llvm)
+        NATIVE=1
+        NBACKEND=llvm
         shift
         ;;
     --gradle)
@@ -632,7 +638,7 @@ for abi in $ABIS; do
     case $abi in
     arm64-v8a | x86_64) [ "$tapi" -ge 21 ] || tapi=21 ;;
     esac
-    if [ "$abi" = x86 ] && [ "$native" = 1 ]; then
+    if [ "$abi" = x86 ] && [ "$native" = 1 ] && [ "$NBACKEND" = native ]; then
         if [ "${TARGETSDK:-35}" -ge 23 ] || [ "$tapi" -ge 23 ]; then
             if [ ! -d "$NDK" ]; then
                 echo "build-android-app: the x86 ABI needs the NDK unless both --min-sdk and --target-sdk are below 23; drop it from --abi or install the NDK" >&2
@@ -687,7 +693,7 @@ for abi in $ABIS; do
     else
         (
             cd "$work"
-            "$SALAM" build "$APP" --ui=native --backend=native --linker=builtin --lib \
+            "$SALAM" build "$APP" --ui=native --backend="$NBACKEND" --linker=builtin --lib \
                 --target="$triple$tapi" \
                 --link-object="$work/obj/salam_host.o" --link-object="$work/obj/salam_host_common.o" $compat --output="$lib/libsalamapp.so" --log-level=warn
         )

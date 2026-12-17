@@ -25,6 +25,8 @@ jobs:
         compiler/mobile/android/*
         compiler/nativelink/*
         compiler/driver/driver_native*
+        compiler/driver/driver_lib.salam
+        compiler/driver/driver_api_llvm.salam
         .github/workflows/_changes.yml
         .github/workflows/app-native-android-build.yml
   build:
@@ -158,6 +160,29 @@ jobs:
             --out "$RUNNER_TEMP/smoke-nondk" --abi x86_64 --id app.salam.smokenondk
           test -s "$RUNNER_TEMP/smoke-nondk/app.apk"
 
+      - name: Build the smoke page with LLVM and no NDK
+        env:
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          for spec in 24:x86_64:llvm 15:x86:llvm15; do
+            api=${spec%%:*}
+            rest=${spec#*:}
+            abi=${rest%%:*}
+            tag=${rest#*:}
+            env -u ANDROID_NDK_HOME -u ANDROID_NDK_ROOT -u ANDROID_NDK -u ANDROID_SDK_ROOT \
+              ANDROID_HOME="$RUNNER_TEMP/nohome" HOME="$RUNNER_TEMP/nohome" \
+              SALAM="$RUNNER_TEMP/salam-head" SALAM_ANDROID_SYSROOT="$RUNNER_TEMP/android-sysroot" \
+              sh tools/bash/build-android-app.sh compiler/mobile/host/ios/smoke.salam --llvm \
+              --out "$RUNNER_TEMP/smoke-$tag" --abi "$abi" --min-sdk "$api" --target-sdk "$api" --id "app.salam.smoke$tag"
+            lib="$RUNNER_TEMP/smoke-$tag/project/app/src/main/jniLibs/$abi/libsalamapp.so"
+            readelf -d "$lib" | grep -q INIT_ARRAY
+            if readelf -d "$lib" | grep -q TEXTREL; then
+              echo "text relocations in $lib" >&2
+              exit 1
+            fi
+          done
+
       - name: Build the smoke page for Android 4.0 and 5.0
         env:
           SALAM_STD: ${{ github.workspace }}/std
@@ -188,6 +213,7 @@ jobs:
           SMOKE_OUT: ${{ runner.temp }}/smoke-result
           NATIVE_APK: ${{ runner.temp }}/smoke-native/app.apk
           NONDK_APK: ${{ runner.temp }}/smoke-nondk/app.apk
+          LLVM_APK: ${{ runner.temp }}/smoke-llvm/app.apk
         with:
           api-level: 34
           arch: x86_64
@@ -197,18 +223,22 @@ jobs:
             sh tools/bash/android-smoke.sh "$SMOKE_APK" app.salam.smoke "$SMOKE_OUT"
             sh tools/bash/android-smoke.sh "$NATIVE_APK" app.salam.smokenative "$SMOKE_OUT-native"
             sh tools/bash/android-smoke.sh "$NONDK_APK" app.salam.smokenondk "$SMOKE_OUT-nondk"
+            sh tools/bash/android-smoke.sh "$LLVM_APK" app.salam.smokellvm "$SMOKE_OUT-llvm"
 
       - name: Tap the page on Android 4.0
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         env:
           OLD_APK: ${{ runner.temp }}/smoke-api15/app.apk
           OLD_OUT: ${{ runner.temp }}/smoke-result-api15
+          LLVM_APK: ${{ runner.temp }}/smoke-llvm15/app.apk
         with:
           api-level: 15
           arch: x86
           target: default
           disable-animations: false
-          script: sh tools/bash/android-smoke.sh "$OLD_APK" app.salam.smoke15 "$OLD_OUT"
+          script: |
+            sh tools/bash/android-smoke.sh "$OLD_APK" app.salam.smoke15 "$OLD_OUT"
+            sh tools/bash/android-smoke.sh "$LLVM_APK" app.salam.smokellvm15 "$OLD_OUT-llvm"
 
       - name: Tap the page on Android 5.0
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
@@ -231,6 +261,8 @@ jobs:
             ${{ runner.temp }}/smoke-result
             ${{ runner.temp }}/smoke-result-native
             ${{ runner.temp }}/smoke-result-nondk
+            ${{ runner.temp }}/smoke-result-llvm
+            ${{ runner.temp }}/smoke-result-api15-llvm
             ${{ runner.temp }}/smoke-result-api15
             ${{ runner.temp }}/smoke-result-api21
           if-no-files-found: ignore

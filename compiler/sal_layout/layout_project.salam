@@ -697,6 +697,30 @@ func lo_proj_file_has_id(path: str, id: str): bool:
     ret false
 end
 
+func lo_proj_word_byte(c: int): bool:
+    ret (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c >= 128
+end
+
+func lo_proj_uses_name(text: str, name: str): bool:
+    mut from := 0
+    until from < str.Len(text):
+        hit := str.IndexFrom(text, name, from)
+        if hit < 0:
+            ret false
+        end
+        mut j := hit + str.Len(name)
+        until j < str.Len(text) and (byte_at(text, j) == 32 or byte_at(text, j) == 9):
+            j++
+        end
+        if (hit == 0 or not lo_proj_word_byte(byte_at(text, hit - 1))) and j < str.Len(text) and
+            byte_at(text, j) == 58:
+            ret true
+        end
+        from = hit + 1
+    end
+    ret false
+end
+
 func lo_proj_dir_done():
     g_lo_proj_dir = ""
 end
@@ -790,6 +814,82 @@ pub func ProjectFixedState(root: str, out &: Vector<str>):
     each n in kept:
         out.Push(n)
     end
+end
+
+pub func ProjectUsedComponents(root: str, target: str, a &: at.Ast, prog: int, out &: Vector<str>):
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Get(a, at.Child(a, prog, i))
+        if d.kind == at.AST_LAYOUT_COMPONENT and not d.synthetic and d.name.Len() > 0:
+            names.Push(d.name)
+        end
+    end
+    if names.Len() == 0:
+        ret
+    end
+    if str.Contains(target, "/pages/") or str.Equals(pth.PathBase(target), "main.salam"):
+        each n in names:
+            out.Push(str.Clone(n))
+        end
+        ret
+    end
+    g_lo_proj_seen.Clear()
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    files.Push("main.salam")
+    each role in ["components", "pages", "stores"]:
+        dir := pth.PathJoin(root, role)
+        if os.IsDir(dir):
+            lo_proj_list(dir, role + "/", 0, files)
+        end
+    end
+    lo_proj_list(root, "", 0, files)
+    each rel in files:
+        path := pth.PathNormalize(sm.ResolveImport(root, rel))
+        if str.Equals(path, target):
+            continue
+        end
+        text := os.ReadFile(path)
+        each n in names:
+            if lo_proj_uses_name(text, n):
+                out.Push(str.Clone(n))
+            end
+        end
+    end
+end
+
+pub func ProjectServerFuncs(root: str, out &: Vector<str>): bool:
+    mut page_server := false
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    files.Push("main.salam")
+    each role in ["server", "stores"]:
+        dir := pth.PathJoin(root, role)
+        if os.IsDir(dir):
+            lo_proj_list(dir, role + "/", 0, files)
+        end
+    end
+    each rel in files:
+        mut a := at.NewAst()
+        mut prog := 0
+        was := lg.PauseRecord()
+        _pack := lo_focus_parse(a, pth.PathNormalize(sm.ResolveImport(root, rel)), prog)
+        lg.ResumeRecord(was)
+        if prog != 0:
+            repeat at.ChildCount(a, prog) in i:
+                d := at.Get(a, at.Child(a, prog, i))
+                if d.kind == at.AST_FUNC_DEF and d.is_server and d.name.Len() > 0:
+                    out.Push(str.Clone(d.name))
+                end
+            end
+            if str.Equals(rel, "main.salam") and PageServerSetting(a, prog):
+                page_server = true
+            end
+        end
+        at.FreeAst(a)
+    end
+    ret page_server
 end
 
 pub func ProjectSharedNames(root: str, target: str, out &: Vector<str>):

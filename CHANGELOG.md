@@ -164,6 +164,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - The style records of the analysis can be cleared with `StyleReset`; the language server clears them before each analysis (#5447).
 - `salam check` of a loose page file is checked as a web page, like `salam build`, unless `--backend` is given, so a bad style value passed to a component parameter is reported by `check` too and the two agree (#5426).
 - A bad style value in a component with parameters no longer prints a second `[CODEGEN][ERROR]` line without a position beside the real diagnostic (#5426).
+- The language server reports page state that nothing changes at every place a component reads it, not only at the first (#5440).
+- The language server shows the `W319` and `W320` warnings and the `E289` error `salam check` gives for server calls and browser calls made while a view renders, and for a server function used from a component of a static build. `salam check` no longer counts the hidden head markers of a route in its `W321` and `W326` element counts, and knows a component whose name contains a zero width non-joiner when it counts components (#5455).
+- A constant given with `-d` or in `salam.cfg` is no longer reported as a bare word in a style value (#5455).
+- The style records of the layout check are cleared before each snippet of the REPL, each input of a page build and each extra target of a language server request (#5447).
 
 ### Behaviour changes
 

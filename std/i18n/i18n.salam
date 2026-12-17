@@ -18,6 +18,7 @@ package i18n
 import str
 import env
 import config
+import mem
 
 @en "Catalog"
 @fa "فهرست ترجمه"
@@ -52,6 +53,83 @@ func _normalize_locale(v: str): str:
     dash := s.Find("-")
     if dash >= 0: s = s.Substr(0, dash) end
     ret str.Lower(s)
+end
+
+func _lb(s: str, i: int): int:
+    p := s as u8*
+    mut c := p[i] as int
+    if c >= 65 and c <= 90: c += 32 end
+    ret c
+end
+
+func _base_len(lang: str): int:
+    n := lang.Len()
+    mut i := 0
+    until i < n:
+        c := _lb(lang, i)
+        if c == 45 or c == 95: ret i end
+        i++
+    end
+    ret n
+end
+
+func _base_is(lang: str, want: str): bool:
+    n := _base_len(lang)
+    if n != want.Len(): ret false end
+    repeat n in i:
+        if _lb(lang, i) != _lb(want, i): ret false end
+    end
+    ret true
+end
+
+func _span_fits(h: str, a: int, b: int, tag: str): bool:
+    rn := b - a
+    tn := tag.Len()
+    mut m := rn
+    if tn < m: m = tn end
+    repeat m in i:
+        if _lb(h, a + i) != _lb(tag, i): ret false end
+    end
+    if rn == tn: ret true end
+    if rn > tn: ret _lb(h, a + tn) == 45 end
+    ret _lb(tag, rn) == 45
+end
+
+func _q_of(h: str, a: int, b: int): int:
+    mut i := a
+    until i < b and _lb(h, i) == 32:
+        i++
+    end
+    if i + 1 >= b or _lb(h, i) != 113 or _lb(h, i + 1) != 61: ret 1000 end
+    i += 2
+    mut whole := 0
+    mut frac := 0
+    mut scale := 100
+    mut dot := false
+    mut digits := 0
+    until i < b:
+        c := _lb(h, i)
+        if c == 46 and not dot:
+            dot = true
+        else c >= 48 and c <= 57:
+            digits++
+            if dot:
+                frac += (c - 48) * scale
+                scale /= 10
+            else:
+                whole = whole * 10 + (c - 48)
+            end
+        else c == 32:
+            break
+        else:
+            ret 0
+        end
+        i++
+    end
+    if digits == 0: ret 0 end
+    q := whole * 1000 + frac
+    if q > 1000: ret 1000 end
+    ret q
 end
 
 @en "New"
@@ -153,4 +231,99 @@ end
 pub func Free(c &: Catalog):
     c.keys.Free()
     c.vals.Free()
+end
+
+@en "PluralCategory"
+@fa "دسته جمع"
+pub func PluralCategory(lang: str, n: i64): str:
+    mut v := n
+    if v < 0: v = -v end
+    m10 := v % 10
+    m100 := v % 100
+    if _base_is(lang, "ar"):
+        if v == 0: ret "zero" end
+        if v == 1: ret "one" end
+        if v == 2: ret "two" end
+        if m100 >= 3 and m100 <= 10: ret "few" end
+        if m100 >= 11: ret "many" end
+        ret "other"
+    end
+    if _base_is(lang, "fa") or _base_is(lang, "hi") or _base_is(lang, "bn"):
+        if v == 0 or v == 1: ret "one" end
+        ret "other"
+    end
+    if _base_is(lang, "fr"):
+        if v == 0 or v == 1: ret "one" end
+        if v % 1000000 == 0: ret "many" end
+        ret "other"
+    end
+    if _base_is(lang, "ru") or _base_is(lang, "uk") or _base_is(lang, "be"):
+        if m10 == 1 and m100 != 11: ret "one" end
+        if m10 >= 2 and m10 <= 4 and (m100 < 12 or m100 > 14): ret "few" end
+        ret "many"
+    end
+    if _base_is(lang, "es") or _base_is(lang, "it") or _base_is(lang, "pt"):
+        if v == 1: ret "one" end
+        if v != 0 and v % 1000000 == 0: ret "many" end
+        ret "other"
+    end
+    if _base_is(lang, "ja") or _base_is(lang, "zh") or _base_is(lang, "ko") or _base_is(lang, "th"):
+        ret "other"
+    end
+    if v == 1: ret "one" end
+    ret "other"
+end
+
+@en "Negotiate"
+@fa "گزینش زبان"
+pub func Negotiate(header: str, available: Vector<str>): str:
+    if available.Len() == 0: ret "" end
+    n := header.Len()
+    mut best := ""
+    mut best_q := 0
+    mut start := 0
+    until start < n:
+        mut stop := start
+        until stop < n and _lb(header, stop) != 44:
+            stop++
+        end
+        mut a := start
+        until a < stop and _lb(header, a) == 32:
+            a++
+        end
+        mut semi := a
+        until semi < stop and _lb(header, semi) != 59:
+            semi++
+        end
+        mut b := semi
+        until b > a and _lb(header, b - 1) == 32:
+            b--
+        end
+        mut q := 1000
+        if semi < stop: q = _q_of(header, semi + 1, stop) end
+        if b > a and q > best_q:
+            if b - a == 1 and _lb(header, a) == 42:
+                best = available.Get(0)
+                best_q = q
+            else:
+                each want in available:
+                    if _span_fits(header, a, b, want):
+                        best = want
+                        best_q = q
+                        break
+                    end
+                end
+            end
+        end
+        start = stop + 1
+    end
+    ret best
+end
+
+@en "NativeDigits"
+@fa "رقم های زبان"
+pub func NativeDigits(s: str, lang: str): str:
+    if _base_is(lang, "fa") or _base_is(lang, "ur"): ret str.ToPersianDigits(s) end
+    if _base_is(lang, "ar"): ret str.ToArabicDigits(s) end
+    ret str.Clone(s)
 end

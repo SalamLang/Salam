@@ -1,0 +1,399 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package api
+
+import net.http.swagger
+import net.mime
+import encoding.json
+import str
+import mem
+
+const _ERR_REF := "{\"$ref\":\"#/components/schemas/Error\"}"
+
+const _FIELD_ERR := "{\"type\":\"object\",\"properties\":{\"field\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"min\":{\"type\":\"number\"},\"max\":{\"type\":\"number\"},\"values\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"format\":{\"type\":\"string\"}},\"required\":[\"field\",\"code\",\"message\"]}"
+
+const _ERR_SALAM := "{\"type\":\"object\",\"properties\":{\"error\":{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"integer\"},\"code\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\"},\"fields\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/components/schemas/FieldError\"}}},\"required\":[\"status\",\"code\",\"lang\",\"message\"]}},\"required\":[\"error\"]}"
+
+const _ERR_PROBLEM := "{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"status\":{\"type\":\"integer\"},\"detail\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\"},\"errors\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/components/schemas/FieldError\"}}},\"required\":[\"type\",\"title\",\"status\",\"code\"]}"
+
+func _reref_text(s: str): str:
+    ret str.Replace(s, "#/$defs/", "#/components/schemas/")
+end
+
+func _put_def(d &: swagger.Doc, def_name: str, def_body: str):
+    mut x := swagger.Definition {}
+    x.name = str.Clone(def_name)
+    x.body = def_body
+    repeat d.defs.Len() in i:
+        if d.defs.Get(i).name == def_name:
+            d.defs.Set(i, x)
+            ret
+        end
+    end
+    d.defs.Push(x)
+end
+
+func _has_def(d: swagger.Doc, name: str): bool:
+    each x in d.defs:
+        if x.name == name: ret true end
+    end
+    ret false
+end
+
+func _ensure_error_defs(d &: swagger.Doc):
+    _put_def(d, "FieldError", _FIELD_ERR)
+    if _cfg.errors.format == "problem":
+        _put_def(d, "Error", _ERR_PROBLEM)
+    else:
+        _put_def(d, "Error", _ERR_SALAM)
+    end
+end
+
+func _span(s: str, n: int, p: int): str:
+    e := _val_end(s, n, p, 0)
+    if e < 0: ret str.Clone("") end
+    ret s.Substr(p, e - p)
+end
+
+func _ref_at(s: str, n: int, p: int): str:
+    if p < 0 or p >= n or _byte(s, p) != 123: ret str.Clone("") end
+    mut r := _find(s, n, p, "$ref")
+    if r < 0:
+        it := _find(s, n, p, "items")
+        if it < 0: ret str.Clone("") end
+        r = _find(s, n, it, "$ref")
+        if r < 0: ret str.Clone("") end
+    end
+    full := _str_at(s, n, r)
+    defer mem.Free(full as void*)
+    prefix := "#/$defs/"
+    if not full.StartsWith(prefix): ret str.Clone("") end
+    ret full.Substr(prefix.Len(), full.Len() - prefix.Len())
+end
+
+func _absorb_all(d &: swagger.Doc, env: str, skip: str):
+    n := env.Len()
+    defs := _find(env, n, 0, "defs")
+    if defs < 0: ret end
+    ks := _keys_at(env, n, defs)
+    defer ks.Free()
+    each k in ks:
+        name := _str_at(env, n, k)
+        if name != skip and not _has_def(d, name):
+            body := _span(env, n, _value_after_key(env, n, k))
+            d.defs.Push(swagger.Definition { name = name, body = _reref_text(body) })
+            mem.Free(body as void*)
+        else:
+            mem.Free(name as void*)
+        end
+    end
+end
+
+func _sub_keys(keys: Vector<str>, prop: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    a := prop + "."
+    b := prop + "[]."
+    defer mem.Free(a as void*)
+    defer mem.Free(b as void*)
+    each k in keys:
+        if k.StartsWith(a):
+            out.Push(k.Substr(a.Len(), k.Len() - a.Len()))
+        else k.StartsWith(b):
+            out.Push(k.Substr(b.Len(), k.Len() - b.Len()))
+        end
+    end
+    ret out
+end
+
+func _required_json(b &: str.StringBuilder, keys: Vector<str>, present: Vector<str>):
+    str.BufAppend(b, ",\"required\":[")
+    mut first := true
+    each k in keys:
+        if k.Find(".") < 0 and _has_str(present, k):
+            if not first: str.BufAppendChar(b, 44) end
+            first = false
+            _jstr(b, k)
+        end
+    end
+    str.BufAppendChar(b, 93)
+end
+
+func _nested_required(d &: swagger.Doc, env: str, n: int, defs: int, name: str, keys: Vector<str>, depth: int):
+    if depth > 16: ret end
+    body := _find(env, n, defs, name)
+    if body < 0: ret end
+    props := _find(env, n, body, "properties")
+    mut present := Vector {} as Vector<str>
+    defer _free_strs(present)
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppendChar(b, 123)
+    bk := _keys_at(env, n, body)
+    defer bk.Free()
+    mut first := true
+    each k in bk:
+        kn := _str_at(env, n, k)
+        if kn != "required":
+            if not first: str.BufAppendChar(b, 44) end
+            first = false
+            _jkey(b, kn)
+            v := _span(env, n, _value_after_key(env, n, k))
+            str.BufAppend(b, v)
+            mem.Free(v as void*)
+        end
+        mem.Free(kn as void*)
+    end
+    pk := _keys_at(env, n, props)
+    defer pk.Free()
+    each k in pk:
+        present.Push(_str_at(env, n, k))
+    end
+    _required_json(b, keys, present)
+    str.BufAppendChar(b, 125)
+    text := str.BufStr(b)
+    _put_def(d, name, _reref_text(text))
+    mem.Free(text as void*)
+    each k in pk:
+        pn := _str_at(env, n, k)
+        ref := _ref_at(env, n, _value_after_key(env, n, k))
+        if ref.Len() > 0:
+            sub := _sub_keys(keys, pn)
+            _nested_required(d, env, n, defs, ref, sub, depth + 1)
+            mut sv := sub
+            _free_strs(sv)
+        end
+        mem.Free(ref as void*)
+        mem.Free(pn as void*)
+    end
+end
+
+func _is_query_method(m: str): bool:
+    ret m == "GET" or m == "DELETE" or m == "HEAD"
+end
+
+func _cur_op(d: swagger.Doc): int:
+    if d.cur < 0 or d.cur >= d.ops.Len(): ret -1 end
+    ret d.cur
+end
+
+func _push_prop(names &: Vector<str>, schemas &: Vector<str>, name: str, schema: str):
+    names.Push(name)
+    schemas.Push(schema)
+end
+
+func _flat_props(env: str, n: int, defs: int, body: str, embeds: Vector<str>, names &: Vector<str>, schemas &: Vector<str>):
+    root := _find(env, n, defs, body)
+    props := _find(env, n, root, "properties")
+    pk := _keys_at(env, n, props)
+    defer pk.Free()
+    each k in pk:
+        pn := _str_at(env, n, k)
+        v := _value_after_key(env, n, k)
+        if _has_str(embeds, pn):
+            ref := _ref_at(env, n, v)
+            inner := _find(env, n, defs, ref)
+            ip := _find(env, n, inner, "properties")
+            ik := _keys_at(env, n, ip)
+            each x in ik:
+                _push_prop(names, schemas, _str_at(env, n, x), _span(env, n, _value_after_key(env, n, x)))
+            end
+            ik.Free()
+            mem.Free(ref as void*)
+            mem.Free(pn as void*)
+        else:
+            _push_prop(names, schemas, pn, _span(env, n, v))
+        end
+    end
+end
+
+@en "NewDoc"
+@fa "سند جدید"
+pub func NewDoc(title: str, version: str): swagger.Doc:
+    mut d := swagger.New(title, version)
+    _ensure_error_defs(d)
+    ret d
+end
+
+@en "DocInput"
+@fa "سند ورودی"
+pub func DocInput<In>(d &: swagger.Doc, method: str, required: str, sample: In):
+    oi := _cur_op(d)
+    if oi < 0: ret end
+    env := json.SchemaEnvelope(sample)
+    n := env.Len()
+    defs := _find(env, n, 0, "defs")
+    root_name := _ref_at(env, n, _find(env, n, 0, "schema"))
+    defer mem.Free(root_name as void*)
+    if root_name.Len() == 0 or defs < 0: ret end
+    mut all := _split_required(required)
+    defer _free_strs(all)
+    mut keys := Vector {} as Vector<str>
+    defer keys.Free()
+    mut embeds := Vector {} as Vector<str>
+    each k in all:
+        if _byte(k, 0) == 43:
+            embeds.Push(k.Substr(1, k.Len() - 1))
+        else:
+            keys.Push(k)
+        end
+    end
+    defer _free_strs(embeds)
+    _absorb_all(d, env, root_name)
+    mut names := Vector {} as Vector<str>
+    defer _free_strs(names)
+    mut schemas := Vector {} as Vector<str>
+    defer _free_strs(schemas)
+    _flat_props(env, n, defs, root_name, embeds, names, schemas)
+    mut o := d.ops.Get(oi)
+    mut path_names := Vector {} as Vector<str>
+    defer path_names.Free()
+    repeat o.params.Len() in i:
+        mut p := o.params.Get(i)
+        if p.loc == "path":
+            path_names.Push(p.name)
+            repeat names.Len() in j:
+                if names.Get(j) == p.name:
+                    p.schema = _reref_text(schemas.Get(j))
+                    o.params.Set(i, p)
+                end
+            end
+        end
+    end
+    verb := str.Upper(method)
+    defer mem.Free(verb as void*)
+    if _is_query_method(verb):
+        repeat names.Len() in j:
+            nm := names.Get(j)
+            if not _has_str(path_names, nm):
+                o.params.Push(swagger.Param { name = str.Clone(nm), loc = "query", required = _has_str(keys, nm), schema = _reref_text(schemas.Get(j)) })
+            end
+        end
+        d.ops.Set(oi, o)
+    else:
+        mut b := str.NewBuilder()
+        defer str.BufFree(b)
+        str.BufAppend(b, "{\"title\":")
+        tp := _find(env, n, _find(env, n, defs, root_name), "title")
+        if tp >= 0 and _byte(env, tp) == 34:
+            t := _str_at(env, n, tp)
+            _jstr(b, t)
+            mem.Free(t as void*)
+        else:
+            _jstr(b, root_name)
+        end
+        str.BufAppend(b, ",\"type\":\"object\",\"properties\":{")
+        mut first := true
+        mut present := Vector {} as Vector<str>
+        defer present.Free()
+        repeat names.Len() in j:
+            nm := names.Get(j)
+            if not _has_str(path_names, nm):
+                if not first: str.BufAppendChar(b, 44) end
+                first = false
+                _jkey(b, nm)
+                str.BufAppend(b, schemas.Get(j))
+                present.Push(nm)
+            end
+        end
+        str.BufAppendChar(b, 125)
+        _required_json(b, keys, present)
+        str.BufAppend(b, ",\"additionalProperties\":false}")
+        text := str.BufStr(b)
+        _put_def(d, root_name, _reref_text(text))
+        mem.Free(text as void*)
+        o.body_schema = "{\"$ref\":\"#/components/schemas/" + root_name + "\"}"
+        o.body_required = keys.Len() > 0
+        o.body_content_type = swagger.JSON_TYPE
+        d.ops.Set(oi, o)
+    end
+    root := _find(env, n, defs, root_name)
+    props := _find(env, n, root, "properties")
+    pk := _keys_at(env, n, props)
+    defer pk.Free()
+    each k in pk:
+        pn := _str_at(env, n, k)
+        ref := _ref_at(env, n, _value_after_key(env, n, k))
+        if ref.Len() > 0 and not _has_str(embeds, pn):
+            mut sub := _sub_keys(keys, pn)
+            _nested_required(d, env, n, defs, ref, sub, 1)
+            _free_strs(sub)
+        end
+        mem.Free(ref as void*)
+        mem.Free(pn as void*)
+    end
+end
+
+@en "DocOutput"
+@fa "سند خروجی"
+pub func DocOutput<Out>(d &: swagger.Doc, status: int, sample: Out):
+    if _cur_op(d) < 0: ret end
+    env := json.SchemaEnvelope(sample)
+    n := env.Len()
+    _absorb_all(d, env, "")
+    raw := _span(env, n, _find(env, n, 0, "schema"))
+    mut schema := _reref_text(raw)
+    mem.Free(raw as void*)
+    if _cfg.output.envelope == "data":
+        schema = "{\"type\":\"object\",\"properties\":{\"data\":" + schema + ",\"meta\":{\"type\":\"object\",\"properties\":{\"request_id\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"}}}},\"required\":[\"data\"]}"
+    end
+    swagger.ReturnsRaw(d, status, mime.StatusText(status), swagger.JSON_TYPE, schema)
+end
+
+@en "DocNoResult"
+@fa "سند بدون نتیجه"
+pub func DocNoResult(d &: swagger.Doc, status: int):
+    swagger.ReturnsNothing(d, status, mime.StatusText(status))
+end
+
+@en "DocErrors"
+@fa "سند خطاها"
+pub func DocErrors(d &: swagger.Doc, statuses: str):
+    if _cur_op(d) < 0: ret end
+    _ensure_error_defs(d)
+    mut ct := swagger.JSON_TYPE
+    if _cfg.errors.format == "problem": ct = "application/problem+json" end
+    parts := statuses.Split(",")
+    each p in parts:
+        t := str.Trim(p)
+        code := _atoi(t)
+        if code >= 400 and code <= 599:
+            swagger.ReturnsRaw(d, code, mime.StatusText(code), ct, _ERR_REF)
+        end
+        mem.Free(t as void*)
+        mem.Free(p as void*)
+    end
+    mut pv := parts
+    pv.Free()
+end
+
+@en "DocRoute"
+@fa "سند مسیر"
+pub func DocRoute<In, Out>(d &: swagger.Doc, method: str, pattern: str, required: str, sample_in: In, sample_out: Out, status: int, errors: str, summary: str, is_deprecated: bool):
+    _op := swagger.Route(d, method, pattern)
+    if summary.Len() > 0: swagger.Summary(d, summary) end
+    if is_deprecated: swagger.Deprecated(d) end
+    DocInput(d, method, required, sample_in)
+    if status == 204:
+        DocNoResult(d, status)
+    else:
+        DocOutput(d, status, sample_out)
+    end
+    verb := str.Upper(method)
+    mut list := "400," + str.FromInt(_cfg.errors.validation_status as i64)
+    if not _is_query_method(verb): list += ",413,415" end
+    if errors.Len() > 0: list += "," + errors end
+    list += ",500"
+    DocErrors(d, list)
+    mem.Free(verb as void*)
+end

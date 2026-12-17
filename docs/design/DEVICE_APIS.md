@@ -73,8 +73,9 @@ compiler/mobile/host/android/project/app/src/main/java/ir/salamlang/host/<Name>.
 - Add `#include "feature_<name>.c"` to `compiler/mobile/host/android/features.c`.
   The feature file is compiled as part of `salam_host.c`, so the release pack
   and every build script pick it up with no change.
-- Prefix every function and global in the C file with `<name>_` or make it
-  `static`; it shares one translation unit with the host and other features.
+- Prefix every function, global, type and macro in the C file with `<name>_`,
+  `static` ones too: every feature shares one translation unit with the host
+  and the other features, so two `static void init(void)` would clash.
 - Use the helpers in `salam_host_jni.h`: `salam_jni_env` / `salam_jni_done`
   around every call from a Salam thread, `salam_jni_class(env,
   "ir.salamlang.host.<Name>")` once to get the Kotlin object (plain

@@ -25,8 +25,10 @@ done
 sleep 1
 "$ADB" exec-out screencap -p >"$OUT/smoke.png" || true
 "$ADB" logcat -d -s salam >"$OUT/logcat.txt" || true
+"$ADB" logcat -d >"$OUT/logcat-all.txt" || true
 if [ $ok -ne 1 ]; then
     tail -40 "$OUT/logcat.txt"
+    grep -E '(DEBUG|libc|AndroidRuntime)' "$OUT/logcat-all.txt" | tail -60
     echo "android-smoke: the page did not record a tap" >&2
     exit 1
 fi

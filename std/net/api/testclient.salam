@@ -1,0 +1,254 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package api
+
+import net.http
+import net.router
+import str
+import mem
+
+mut _test_router := router.Router {}
+
+mut _test_router_set := false
+
+@en "CallResult"
+@fa "نتیجه‌تماس"
+pub struct CallResult:
+    @en "status"
+    @fa "وضعیت"
+    pub status: int = 0
+    @en "body"
+    @fa "بدنه"
+    pub body: str = ""
+    @en "code"
+    @fa "کد"
+    pub code: str = ""
+    @en "message"
+    @fa "پیام"
+    pub message: str = ""
+    @en "lang"
+    @fa "زبان"
+    pub lang: str = ""
+    @en "rpc_code"
+    @fa "کد آر پی سی"
+    pub rpc_code: int = 0
+    @en "fields"
+    @fa "فیلدها"
+    pub fields: Vector<FieldProblem> = Vector {}
+    @en "header_names"
+    @fa "نام سرصفحه ها"
+    pub header_names: Vector<str> = Vector {}
+    @en "header_values"
+    @fa "مقدار سرصفحه ها"
+    pub header_values: Vector<str> = Vector {}
+
+    @en "Header"
+    @fa "سرصفحه"
+    pub func Header(name: str): str:
+        repeat this.header_names.Len() in i:
+            if str.EqualFold(this.header_names.Get(i), name): ret this.header_values.Get(i) end
+        end
+        ret ""
+    end
+
+    @en "Field"
+    @fa "فیلد"
+    pub func Field(name: str): FieldProblem:
+        each f in this.fields:
+            if f.field == name: ret f end
+        end
+        ret FieldProblem {}
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        mem.Free(this.body as void*)
+        mem.Free(this.code as void*)
+        mem.Free(this.message as void*)
+        mem.Free(this.lang as void*)
+        each f in this.fields:
+            mem.Free(f.field as void*)
+            mem.Free(f.code as void*)
+            mem.Free(f.message as void*)
+            mut m := f.params
+            each k, v in m:
+                mem.Free(k as void*)
+                mem.Free(v as void*)
+            end
+            m.Free()
+        end
+        mut fv := this.fields
+        fv.Free()
+        each s in this.header_names:
+            mem.Free(s as void*)
+        end
+        mut hn := this.header_names
+        hn.Free()
+        each s in this.header_values:
+            mem.Free(s as void*)
+        end
+        mut hv := this.header_values
+        hv.Free()
+    end
+end
+
+func _member_text(s: str, n: int, p: int, key: str): str:
+    v := _find(s, n, p, key)
+    if v < 0: ret str.Clone("") end
+    e := _val_end(s, n, v, 0)
+    if e < 0: ret str.Clone("") end
+    if _byte(s, v) == 34: ret _unq(s, v, e) end
+    ret s.Substr(v, e - v)
+end
+
+func _read_fields(r &: CallResult, s: str, n: int, at: int):
+    if at < 0: ret end
+    items := _items(s, n, at)
+    defer items.Free()
+    each ip in items:
+        mut mems := Vector {} as Vector<_Mem>
+        if _byte(s, ip) == 123 and _members(s, n, ip, mems) > 0:
+            mut fp := FieldProblem { field = str.Clone(""), code = str.Clone(""), message = str.Clone("") }
+            mut params := HashMap {} as HashMap<str, str>
+            each m in mems:
+                mut val := ""
+                if _byte(s, m.a) == 34:
+                    val = _unq(s, m.a, m.b)
+                else:
+                    val = s.Substr(m.a, m.b - m.a)
+                end
+                if m.key == "field":
+                    mem.Free(fp.field as void*)
+                    fp.field = val
+                else m.key == "code":
+                    mem.Free(fp.code as void*)
+                    fp.code = val
+                else m.key == "message":
+                    mem.Free(fp.message as void*)
+                    fp.message = val
+                else:
+                    params.Put(str.Clone(m.key), val)
+                end
+            end
+            fp.params = params
+            r.fields.Push(fp)
+        end
+        _free_mems(mems)
+    end
+end
+
+func _read_error(r &: CallResult, s: str):
+    n := s.Len()
+    p := _ws(s, n, 0)
+    if p >= n or _byte(s, p) != 123: ret end
+    mut obj := _find(s, n, p, "error")
+    mut msg_key := "message"
+    mut fields_key := "fields"
+    if obj < 0:
+        obj = p
+        msg_key = "detail"
+        fields_key = "errors"
+    end
+    if _byte(s, obj) != 123: ret end
+    mem.Free(r.code as void*)
+    r.code = _member_text(s, n, obj, "code")
+    mem.Free(r.message as void*)
+    r.message = _member_text(s, n, obj, msg_key)
+    mem.Free(r.lang as void*)
+    r.lang = _member_text(s, n, obj, "lang")
+    _read_fields(r, s, n, _find(s, n, obj, fields_key))
+end
+
+func _new_result(): CallResult:
+    ret CallResult { body = str.Clone(""), code = str.Clone(""), message = str.Clone(""), lang = str.Clone("") }
+end
+
+@en "UseRouter"
+@fa "به کارگیری مسیریاب"
+pub func UseRouter(r: router.Router):
+    _test_router = r
+    _test_router_set = true
+end
+
+@en "Call"
+@fa "تماس"
+pub func Call(method: str, path: str, body: str, lang: str): CallResult:
+    mut r := _new_result()
+    h := http.NewLocal(str.Upper(method), path, body)
+    if lang.Len() > 0: http.LocalHeader(h, "Accept-Language", lang) end
+    if body.Len() > 0: http.LocalHeader(h, "Content-Type", "application/json") end
+    if _test_router_set:
+        http.DispatchLocal(_test_router, h)
+    else:
+        http.SetStatus(h, 404)
+    end
+    r.status = http.Status(h)
+    mem.Free(r.body as void*)
+    r.body = str.Clone(http.LocalBody(h))
+    repeat http.LocalHeaderCount(h) in i:
+        r.header_names.Push(str.Clone(http.LocalHeaderName(h, i)))
+        r.header_values.Push(str.Clone(http.LocalHeaderValue(h, i)))
+    end
+    ct := http.LocalType(h)
+    if ct.Len() > 0:
+        r.header_names.Push(str.Clone("Content-Type"))
+        r.header_values.Push(str.Clone(ct))
+    end
+    if r.status >= 400: _read_error(r, r.body) end
+    http.FreeLocal(h)
+    ret r
+end
+
+@en "CallRpc"
+@fa "تماس آر پی سی"
+pub func CallRpc(method: str, params: str, lang: str): CallResult:
+    mut r := _new_result()
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut vals := Vector {} as Vector<str>
+    defer vals.Free()
+    if lang.Len() > 0:
+        names.Push("Accept-Language")
+        vals.Push(lang)
+    end
+    fn := _rpc_fn(method)
+    mut rp := _rpc_new("jsonrpc")
+    if fn == 0:
+        _rpc_free(rp)
+        rp = _rpc_fail("jsonrpc", 0, names, vals, 404, "method_not_found")
+        r.rpc_code = -32601
+    else:
+        mut text := params
+        if text.Len() == 0: text = "{}" end
+        _rpc_run(fn, rp, 0, method, text, names, vals)
+        r.rpc_code = JsonRpcCode(rp.status)
+    end
+    r.status = rp.status
+    mem.Free(r.body as void*)
+    if rp.failed:
+        r.body = str.Clone(rp.data)
+        wrapped := "{\"error\":" + rp.data + "}"
+        _read_error(r, wrapped)
+        mem.Free(wrapped as void*)
+    else:
+        r.body = str.Clone(rp.result)
+    end
+    repeat rp.hnames.Len() in i:
+        r.header_names.Push(str.Clone(rp.hnames.Get(i)))
+        r.header_values.Push(str.Clone(rp.hvals.Get(i)))
+    end
+    _rpc_free(rp)
+    ret r
+end

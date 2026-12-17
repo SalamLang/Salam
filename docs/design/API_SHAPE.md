@@ -1013,11 +1013,15 @@ changes, so the numbers are kept in `rpc.lock`, written by the compiler and
 committed:
 
 ```
-CreateUser.name = 1
-CreateUser.email = 2
-CreateUser.age = 3
-CreateUser.password = 4
+CreateUser.name = 1 string
+CreateUser.email = 2 string
+CreateUser.age = 3 int32
+CreateUser.tags = 4 string repeated
+CreateUser.password = 5 string reserved
 ```
+
+Each line keeps the field's protobuf type too, so a type change can be found
+without the old source.
 
 - A new field gets the next free number.
 - A removed field's number is kept as `reserved` and is never given again.
@@ -1419,6 +1423,105 @@ MessagePack at 79.
 The first versions went through `serde` and `value` and took about 1900 µs
 for XML and 3300 µs for MessagePack, and the MessagePack reader leaked
 strings; the converters above replaced them.
+
+### Protocols, documents and a test client (as built)
+
+Files: `rpc.salam` (the rpc start and the status table), `jsonrpc.salam`,
+`grpc.salam` (the transcoder and the gRPC server), `rpcschema.salam` (the
+schema text, `rpc.lock` and `.proto` writing; it imports only `str` and
+`mem`, so the compiler can reuse it), `docs.salam` (OpenAPI) and
+`testclient.salam`.
+
+```salam
+api.RpcMethod(name: str, fn: i64)
+api.BeginRpc(ctx: i64, method: str): api.Request
+api.GrpcCode(status: int): int
+api.JsonRpcCode(status: int): int
+api.JsonRpcAnswer(body: str, lang: str): str
+api.MountJsonRpc(r &: router.Router, path: str)
+api.ProtoToJson(schema: str, message: str, data: compress.ByteBuf): str throw
+api.JsonToProto(schema: str, message: str, text: str): compress.ByteBuf throw
+api.UseProto(schema: str): str
+api.RunGrpc(port: int): int
+api.LockMerge(lock: str, schema: str): api.LockResult
+api.ProtoFile(schema: str, lock: str): str
+api.NewDoc(title: str, version: str): swagger.Doc
+api.DocInput<In>(d &: swagger.Doc, method: str, required: str, sample: In)
+api.DocOutput<Out>(d &: swagger.Doc, status: int, sample: Out)
+api.DocNoResult(d &: swagger.Doc, status: int)
+api.DocErrors(d &: swagger.Doc, statuses: str)
+api.DocRoute<In, Out>(d &: swagger.Doc, method: str, pattern: str, required: str,
+    sample_in: In, sample_out: Out, status: int, errors: str, summary: str,
+    is_deprecated: bool)
+api.UseRouter(r: router.Router)
+api.Call(method: str, path: str, body: str, lang: str): api.CallResult
+api.CallRpc(method: str, params: str, lang: str): api.CallResult
+```
+
+- An rpc wrapper is the HTTP wrapper with `api.BeginRpc(ctx, "Svc.Method")`
+  in place of `api.Begin`, registered with `api.RpcMethod("Svc.Method",
+  __api_w_n)`. The ctx it gets is a local request of `net/http`
+  (`NewLocal`, `DispatchLocal`, new in `std/net/http/local.salam`): a POST
+  with the params as a JSON body, the rpc metadata as headers, and
+  `Accept-Language` set. So `Read`, `Send`, guards and `WriteProblem` work
+  unchanged; `WriteProblem` hands the problem to the rpc layer, and the
+  `{"data": ...}` envelope is taken off the result. `req.Protocol()` is
+  `grpc` or `jsonrpc`.
+- JSON-RPC: one call or a batch, notifications get no answer (204 over HTTP
+  when nothing is left), -32700 for a body that is not JSON, -32600 for a
+  call that is not valid (also `[]`), -32601 for an unknown method and
+  -32602 for params that are not an object. `error.data` is the error
+  object of section 7.
+- gRPC: the server of `std/grpc` (sequential), one path
+  `/package.Service/Method` per `rpc` line of the schema. The status message
+  is the translated message, and `grpc-status-details-bin` is a
+  `google.rpc.Status` holding `BadRequest` (one violation per field),
+  `ErrorInfo` (reason = code, domain = the package, metadata lang, status and
+  request id) and `LocalizedMessage`. `std/grpc` gained `SetTrailer`,
+  `SetTrailerBinary` and `CallCtx.trailers`.
+- The schema text, written by the compiler:
+
+  ```
+  package shop.v1
+  service Users
+  rpc GetUser UserRef UserView
+  message UserRef
+  field id = 1 int64
+  field tags = 4 string repeated
+  field age = 3 int32 optional
+  field counts = 6 map<string,int32>
+  field address = 5 Address optional
+  ```
+
+  A number of 0 means not given yet (`LockMerge` fills it). Types are the
+  protobuf scalars, a message name, or `map<K,V>`. An embedded struct must
+  be written flat. Lines starting with `#` are skipped.
+- Presence: a field marked `optional` (it has a default) is left out when
+  absent; any other field is written as its zero value (`""`, 0, false, `[]`,
+  `{}`, an empty message) when the protobuf message does not carry it, as
+  proto3 does not tell absent from zero. So over gRPC a missing required
+  scalar is not reported as `required`.
+- `LockMerge`: kept fields keep their number, a new field gets the next free
+  number of its message (19000 to 19999 are skipped), a removed field is
+  kept as `reserved`, and a field added again with a compatible type gets
+  its old number back. Compatible groups: int32, int64, uint32, uint64 and
+  bool; sint32 and sint64; fixed32 and sfixed32; fixed64 and sfixed64;
+  string and bytes; a message and another message or bytes; maps by key and
+  value; repeated and single only for length-delimited types. Other changes
+  are listed in `problems` (E375 in the compiler).
+- `.proto`: a field name that is not an identifier becomes `field_<n>` with
+  `json_name`, and a message name that is not one becomes `Message<i>` with
+  the real name in a comment.
+- OpenAPI: `DocRoute` adds the route and calls `DocInput`, `DocOutput` or
+  `DocNoResult`, and `DocErrors` with 400, the validation status, 413 and
+  415 for a body, the given statuses and 500. Path parameters get their
+  type, GET and DELETE inputs become query parameters (an embedded struct
+  flat), and a body's `required` follows the `required` text, not json's
+  schema (which lists every field). json's schema does not carry
+  `minLength`, `maxLength`, `pattern`, `format` or `enum`, so those rules
+  are not in the document yet, and `camel` keys are not applied to it.
+- `Call` and `CallRpc` run in the process without a socket and read the
+  error in both formats; `CallResult.Field(name)` gives one field's problem.
 
 ## 13. Documents, clients, tests and migrations
 

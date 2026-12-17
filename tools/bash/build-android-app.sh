@@ -762,6 +762,10 @@ fi
 if uses_host_call salam_host_contacts; then
     declare_permission READ_CONTACTS
 fi
+if uses_host_call salam_host_sensor_start; then
+    declare_permission ACTIVITY_RECOGNITION
+    declare_permission HIGH_SAMPLING_RATE_SENSORS
+fi
 for name in $PERMS; do
     case $name in
     contacts) declare_permission READ_CONTACTS ;;

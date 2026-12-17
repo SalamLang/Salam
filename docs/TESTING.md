@@ -129,6 +129,56 @@ signal) is reported as `--- FAIL: name` with the panic text, and the tests
 after it in the same file still run. With `--backend=vm` or `tree` the crash fails the file,
 but the remaining tests in that file do not run.
 
+## Failures: `Fail`, `Fatal`, `Skip` and `Require`
+
+An assertion that fails records the failure and lets the test go on, so one run
+shows every broken check. Under `salam test` the failure is printed at once,
+under the test it belongs to, with the test file and the line of the test
+function:
+
+```text
+=== RUN   test_broken
+    math_test.salam:24: ints differ: got 4 want 5
+--- FAIL: test_broken
+```
+
+A program that calls the assertions from its own `main` (outside
+`testing.Begin` and `testing.End`) still gets `FAIL: message` on standard error.
+
+| Function | Persian | Meaning |
+| --- | --- | --- |
+| `testing.Fail(msg)` | `ثبت شکست` | record a failure with your message and go on |
+| `testing.Fatal(msg)` | `شکست قطعی` | record a failure and stop the test |
+| `testing.Skip(reason)` | `رد کردن آزمون` | stop the test and report it as skipped, not failed |
+| `testing.RequireTrue(cond)`, `RequireFalse(cond)` | `الزام درستی`, `الزام نادرستی` | like `AssertTrue`/`AssertFalse`, but stop the test on failure |
+| `testing.RequireEq(got, want)`, `RequireNe(got, other)` | `الزام برابری`, `الزام نابرابری` | for any `Equatable` type (numbers, `str`, `bool`); stop the test on failure |
+| `testing.Skipped()`, `SkipReason()` | `رد شده`, `دلیل رد شدن` | whether the current test called `Skip`, and why |
+| `testing.FailErr(e)` | `شکست با خطا` | fail the test with `unexpected error: ...`; the runner calls it |
+
+`Fatal`, `Skip` and the `Require` functions stop the test by throwing, so a
+test that uses them is declared `throw` and marks each call with `try`. The
+runner catches what the test throws: the errors thrown by `Fatal` and `Skip` are
+recognised and not reported twice, and any other error fails the test with
+`unexpected error: <message>`.
+
+```salam fragment
+import os
+import testing
+
+func test_config() throw:
+    if not os.Exists("app.toml"):
+        try testing.Skip("no app.toml in this checkout")
+    end
+    text := os.ReadFile("app.toml")
+    try testing.RequireTrue(text.Len() > 0)
+    testing.AssertContains(text, "port")
+end
+```
+
+Use `Assert*` for checks that can all fail independently, and `Require*` or
+`Fatal` when the rest of the test makes no sense after the failure (a file that
+did not open, a value that the next steps index into).
+
 ## Benchmarks: `bench_` functions
 
 A function named `bench_...` (Persian: a name starting with `محک`) with no

@@ -1,0 +1,1383 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package cli
+
+import os
+import io
+import str
+
+include i18 "../i18n.salam"
+include co "../sal_core.salam"
+include pth "../sal_path.salam"
+include lg "../logger.salam"
+include lx "../lexer/lexer.salam"
+include src "../source.salam"
+include sf "../sal_fmt.salam"
+include at "../ast.salam"
+include ps "../parser/parser.salam"
+include tok "../token.salam"
+include lp "../langpack.salam"
+
+const AF_EN_METHODS := "Get|GET;Post|POST;Put|PUT;Patch|PATCH;Delete|DELETE;Head|HEAD;Options|OPTIONS;Method|*;Group|+"
+const AF_FA_METHODS := "دریافت|GET;ارسال|POST;قراردادن|PUT;وصله|PATCH;حذف|DELETE;سر|HEAD;گزینه ها|OPTIONS;روش|*;گروه|+"
+const AF_KEEP := "Static;SetFallback;SpaFallback;EnableListing;ایستا;تنظیم مدیر پیش‌فرض;تنظیم پرونده پشتیبان;فعال سازی فهرست پوشه"
+const AF_RESERVED := "in;to;by;on;type;each;repeat;until;match;switch;layout;component;impl;export;input;eq;neq;lt;gt;lte;gte;and;or;not;try;catch;throw;func;ret;if;else;end;mut;const;struct;enum;import;include;package;pub;true;false;null;this;defer;break;continue;as;use;go;spawn;operator;static;dynamic;framework"
+
+struct AfFile:
+    pub path: str = ""
+    pub text: str = ""
+    pub pack: int = 0
+    pub fa: bool = false
+    pub a: at.Ast = at.Ast {}
+    pub prog: int = 0
+end
+
+struct AfReg:
+    pub method: str = ""
+    pub path: str = ""
+    pub handler: str = ""
+    pub target: str = ""
+    pub start: int = 0
+    pub begin: int = 0
+    pub stop: int = 0
+    pub why: str = ""
+    pub shown: str = ""
+end
+
+struct AfField:
+    pub env: str = ""
+    pub name: str = ""
+    pub value: str = ""
+    pub fresh: bool = false
+end
+
+struct AfEdit:
+    pub start: int = 0
+    pub stop: int = 0
+    pub text: str = ""
+end
+
+func af_has_str(v: Vector<str>, s: str): bool:
+    each x in v:
+        if str.Equals(x, s):
+            ret true
+        end
+    end
+    ret false
+end
+
+func af_norm(s: str): str:
+    ret str.Replace(str.Replace(str.Replace(s, "\u200c", " "), "ي", "ی"), "ك", "ک")
+end
+
+func af_parse(path: str, text: str, f &: AfFile): bool:
+    f.path = path
+    f.text = text
+    sfile := src.SourceFile { path = path, text = text, len = text.Len() }
+    f.pack = lx.Detect(sfile, 0)
+    f.fa = f.pack == lp.LP_FA
+    lgr := lg.New(lg.LOG_OFF, false)
+    mut toks := tok.StreamNew(path)
+    if not lx.Run(lgr, f.pack, sfile, toks):
+        ret false
+    end
+    f.a = at.NewAst()
+    mut program := 0
+    if not ps.Run(lgr, toks, f.a, program) or program == 0:
+        ret false
+    end
+    f.prog = program
+    ret true
+end
+
+func af_count(a &: at.Ast, nid: int, counts &: HashMap<str, int>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if (n.kind == at.AST_IDENTIFIER or n.kind == at.AST_FUNC_ADDR) and n.name.Len() > 0:
+        key := af_norm(n.name)
+        counts.Put(key, (counts.Has(key) ? counts.Get(key) : 0) + 1)
+    end
+    af_count(a, n.a, counts)
+    af_count(a, n.b, counts)
+    af_count(a, n.c, counts)
+    af_count(a, n.d, counts)
+    each ch in n.list:
+        af_count(a, ch, counts)
+    end
+end
+
+func af_refs(counts: HashMap<str, int>, name: str): int:
+    key := af_norm(name)
+    ret counts.Has(key) ? counts.Get(key) : 0
+end
+
+func af_has_kind(a &: at.Ast, nid: int, kinds: Vector<int>): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    each k in kinds:
+        if n.kind == k:
+            ret true
+        end
+    end
+    if af_has_kind(a, n.a, kinds) or af_has_kind(a, n.b, kinds) or af_has_kind(a, n.c, kinds) or
+        af_has_kind(a, n.d, kinds):
+        ret true
+    end
+    each ch in n.list:
+        if af_has_kind(a, ch, kinds):
+            ret true
+        end
+    end
+    ret false
+end
+
+func af_str_lit(a &: at.Ast, nid: int, out &: str): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind != at.AST_LITERAL or n.value_kind != tok.TV_STRING:
+        ret false
+    end
+    out = n.value_str
+    ret true
+end
+
+func af_ident(a &: at.Ast, nid: int): str:
+    if nid == 0:
+        ret ""
+    end
+    n := at.Get(a, nid)
+    ret n.kind == at.AST_IDENTIFIER ? n.name : ""
+end
+
+func af_call_of(a &: at.Ast, nid: int): int:
+    if nid == 0:
+        ret 0
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_EXPR_STMT:
+        ret af_call_of(a, n.a)
+    end
+    ret n.kind == at.AST_CALL ? nid : 0
+end
+
+func af_member_call(a &: at.Ast, call: int, alias: str, member &: str): bool:
+    if call == 0 or alias.Len() == 0:
+        ret false
+    end
+    c := at.Get(a, call)
+    if c.a == 0:
+        ret false
+    end
+    m := at.Get(a, c.a)
+    if m.kind != at.AST_MEMBER or not lp.IdentEqual(af_ident(a, m.a), alias):
+        ret false
+    end
+    member = m.name
+    ret true
+end
+
+func af_word_is(word: str, en: str, fa: str): bool:
+    ret lp.IdentEqual(word, en) or lp.IdentEqual(word, fa)
+end
+
+func af_router_kind(member: str): str:
+    each item in str.Split(AF_EN_METHODS + ";" + AF_FA_METHODS, ";"):
+        parts := str.Split(item, "|")
+        if lp.IdentEqual(parts.Get(0), member):
+            ret parts.Get(1)
+        end
+    end
+    each k in str.Split(AF_KEEP, ";"):
+        if lp.IdentEqual(k, member):
+            ret "-"
+        end
+    end
+    ret ""
+end
+
+func af_method_func(method: str, fa: bool): str:
+    each item in str.Split(fa ? AF_FA_METHODS : AF_EN_METHODS, ";"):
+        parts := str.Split(item, "|")
+        if str.Equals(parts.Get(1), method):
+            ret parts.Get(0)
+        end
+    end
+    ret ""
+end
+
+func af_seg_ok(s: str): bool:
+    if s.Len() == 0:
+        ret false
+    end
+    repeat s.Len() in i:
+        c := co.ByteAt(s, i)
+        ok := (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 95
+        if not ok:
+            ret false
+        end
+    end
+    ret true
+end
+
+func af_target(path: str, why &: str): str:
+    if not str.StartsWith(path, "/"):
+        why = co.Format1(i18.Tr("'%s' does not start with '/'"), co.ArgStr(path))
+        ret ""
+    end
+    parts := str.Split(path, "/")
+    mut segs := Vector {} as Vector<str>
+    defer segs.Free()
+    each p in parts:
+        if p.Len() > 0:
+            segs.Push(p)
+        end
+    end
+    if segs.Len() == 0:
+        ret "routes/index.salam"
+    end
+    mut out := "routes"
+    repeat segs.Len() in i:
+        s := segs.Get(i)
+        last := i == segs.Len() - 1
+        mut piece := ""
+        if str.StartsWith(s, ":"):
+            name := str.Substr(s, 1, s.Len() - 1)
+            if af_seg_ok(name):
+                piece = "[" + name + "]"
+            end
+        else str.StartsWith(s, "*") and last:
+            name2 := s.Len() > 1 ? str.Substr(s, 1, s.Len() - 1) : "rest"
+            if af_seg_ok(name2):
+                piece = "[..." + name2 + "]"
+            end
+        else af_seg_ok(s) and not str.Equals(s, "index"):
+            piece = s
+            if not last and (str.Equals(s, "tests") or str.Equals(s, "test") or str.Equals(s, "build") or
+                str.Equals(s, "dist") or str.Equals(s, "out") or str.Equals(s, "target") or str.Equals(s, "vendor") or
+                str.Equals(s, "node_modules")):
+                piece = ""
+            end
+        end
+        if piece.Len() == 0:
+            why = co.Format1(i18.Tr("'%s' cannot be the name of a route file or folder"), co.ArgStr(s))
+            ret ""
+        end
+        out += "/" + piece
+    end
+    ret out + ".salam"
+end
+
+func af_line_start(text: str, at_i: int): int:
+    mut i := at_i
+    until i > 0 and co.ByteAt(text, i - 1) != 10:
+        i--
+    end
+    ret i
+end
+
+func af_line_stop(text: str, at_i: int): int:
+    mut i := at_i
+    until i < text.Len() and co.ByteAt(text, i) != 10:
+        i++
+    end
+    ret i < text.Len() ? i + 1 : i
+end
+
+func af_span_text(f: AfFile, nid: int): str:
+    n := at.Get(f.a, nid)
+    b := n.begin_index as int
+    e := n.end_index as int
+    if e <= b or e > f.text.Len():
+        ret ""
+    end
+    ret str.Substr(f.text, b, e - b)
+end
+
+func af_find_span(spans: Vector<sf.TopSpan>, kind: int, name: str): int:
+    repeat spans.Len() in i:
+        s := spans.Get(i)
+        if s.kind == kind and lp.IdentEqual(s.name, name):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func af_find_func(f &: AfFile, name: str): int:
+    repeat at.ChildCount(f.a, f.prog) in i:
+        id := at.Child(f.a, f.prog, i)
+        d := at.Get(f.a, id)
+        if d.kind == at.AST_FUNC_DEF and lp.IdentEqual(d.name, name):
+            ret id
+        end
+    end
+    ret 0
+end
+
+func af_type_name(a &: at.Ast, tid: int): str:
+    ret tid == 0 ? "" : at.Get(a, tid).name
+end
+
+func af_is_i64(t: str): bool:
+    ret str.Equals(t, "i64") or lp.IdentEqual(t, "صحیح۶۴") or lp.IdentEqual(t, "صحیح64")
+end
+
+func af_is_str(t: str): bool:
+    ret str.Equals(t, "str") or lp.IdentEqual(t, "رشته")
+end
+
+func af_handler_ok(f &: AfFile, fid: int): bool:
+    if fid == 0:
+        ret false
+    end
+    d := at.Get(f.a, fid)
+    if d.a == 0 or d.is_throws or d.ty != 0 or at.ChildCount(f.a, fid) != 1:
+        ret false
+    end
+    pnode := at.Get(f.a, at.Child(f.a, fid, 0))
+    ret not pnode.is_ref and af_is_i64(af_type_name(f.a, pnode.ty))
+end
+
+func af_alias_of(spans: Vector<sf.TopSpan>, en: str, fa: str): str:
+    each s in spans:
+        if s.kind != at.AST_IMPORT or s.path.Len() > 0:
+            continue
+        end
+        if lp.IdentEqual(s.name, en) or lp.IdentEqual(s.name, fa):
+            ret fix_tail(s.name)
+        end
+    end
+    ret ""
+end
+
+func af_include_line(text: str, s: sf.TopSpan): str:
+    line := str.Substr(text, s.head, s.stop - s.head)
+    spec := s.path
+    if spec.Len() == 0 or str.StartsWith(spec, "@/") or pth.PathIsAbs(spec) or not str.Contains(spec, ".salam"):
+        ret line
+    end
+    ret str.Replace(line, "\"" + spec + "\"", "\"@/" + pth.PathNormalize(spec) + "\"")
+end
+
+func af_prune_imports(f &: AfFile, spans: Vector<sf.TopSpan>, dropped &: int): str:
+    mut counts := HashMap {} as HashMap<str, int>
+    defer counts.Free()
+    repeat at.ChildCount(f.a, f.prog) in i:
+        id := at.Child(f.a, f.prog, i)
+        if at.Get(f.a, id).kind != at.AST_IMPORT:
+            af_count(f.a, id, counts)
+        end
+    end
+    mut drop := Vector {} as Vector<int>
+    defer drop.Free()
+    each s in spans:
+        mut d := 0
+        if s.kind == at.AST_IMPORT and s.lead and af_refs(counts, fix_alias(s)) == 0:
+            d = 1
+            dropped++
+        end
+        drop.Push(d)
+    end
+    ret dropped > 0 ? fix_without(f.text, spans, drop) : f.text
+end
+
+func af_spans(path: str, text: str, out &: Vector<sf.TopSpan>): bool:
+    sfile := src.SourceFile { path = path, text = text, len = text.Len() }
+    lgr := lg.New(lg.LOG_OFF, false)
+    ret sf.TopSpans(lgr, lx.Detect(sfile, 0), sfile, out)
+end
+
+func af_tidy_file(path: str, text: str): str:
+    mut f := AfFile {}
+    if not af_parse(path, text, f):
+        ret text
+    end
+    mut spans := Vector {} as Vector<sf.TopSpan>
+    defer spans.Free()
+    if not af_spans(path, text, spans):
+        ret text
+    end
+    mut dropped := 0
+    ret af_prune_imports(f, spans, dropped)
+end
+
+func af_toml_set(text: str, table: str, key: str, value: str, only_missing: bool): str:
+    lines := str.Split(text, "\n")
+    mut out := Vector {} as Vector<str>
+    defer out.Free()
+    mut in_table := false
+    mut found_table := false
+    mut done := false
+    repeat lines.Len() in i:
+        l := lines.Get(i)
+        t := str.Trim(l)
+        if str.StartsWith(t, "["):
+            if in_table and not done:
+                mut kb := out.Len()
+                until kb > 0 and str.Trim(out.Get(kb - 1)).Len() == 0:
+                    kb--
+                end
+                out.Insert(kb, key + " = " + value)
+                done = true
+            end
+            in_table = str.Equals(t, "[" + table + "]")
+            found_table = found_table or in_table
+        else in_table and not done and (str.StartsWith(t, key + " ") or str.StartsWith(t, key + "=")):
+            done = true
+            if not only_missing:
+                out.Push(key + " = " + value)
+                continue
+            end
+        end
+        out.Push(l)
+    end
+    if in_table and not done:
+        mut k := out.Len()
+        until k > 0 and str.Trim(out.Get(k - 1)).Len() == 0:
+            k--
+        end
+        out.Insert(k, key + " = " + value)
+        done = true
+    end
+    mut res := str.Join(out, "\n")
+    if not found_table:
+        block := "[" + table + "]\n" + key + " = " + value + "\n"
+        if str.Equals(table, "project"):
+            res = block + (res.Len() > 0 ? "\n" + res : "")
+        else:
+            res = str.TrimRight(res) + "\n\n" + block
+        end
+    end
+    ret res
+end
+
+func af_toml_value(text: str, table: str, key: str): str:
+    mut in_table := false
+    each l in str.Split(text, "\n"):
+        t := str.Trim(l)
+        if str.StartsWith(t, "["):
+            in_table = str.Equals(t, "[" + table + "]")
+        else in_table and (str.StartsWith(t, key + " ") or str.StartsWith(t, key + "=")):
+            eq_at := str.IndexOf(t, "=")
+            if eq_at > 0:
+                v := str.Trim(str.Substr(t, eq_at + 1, t.Len() - eq_at - 1))
+                ret str.Trim(str.Replace(v, "\"", ""))
+            end
+        end
+    end
+    ret ""
+end
+
+func af_is_api(entry: str): bool:
+    if os.Exists("salam.toml"):
+        text := io.ReadFile("salam.toml")
+        kind := af_toml_value(text, "project", "type")
+        if str.Equals(kind, "api") or str.Equals(kind, "http"):
+            ret true
+        end
+        if kind.Len() > 0:
+            ret false
+        end
+    end
+    if str.Contains(entry, "page:") or str.Contains(entry, "صفحه:"):
+        ret false
+    end
+    ret str.Contains(entry, "net.router") or str.Contains(entry, "شبکه.مسیریاب")
+end
+
+func af_say_kept(r: AfReg):
+    println co.Format3(
+        i18.Tr("kept %s %s in main.salam: %s"), co.ArgStr(r.method), co.ArgStr(r.shown), co.ArgStr(r.why)
+    )
+end
+
+func af_env_name_ok(name: str): bool:
+    if name.Len() == 0:
+        ret false
+    end
+    repeat name.Len() in i:
+        c := co.ByteAt(name, i)
+        ok := (c >= 48 and c <= 57 and i > 0) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+        if not ok:
+            ret false
+        end
+    end
+    each w in str.Split(AF_RESERVED, ";"):
+        if str.Equals(w, str.Lower(name)):
+            ret false
+        end
+    end
+    ret true
+end
+
+func af_env_helper(f &: AfFile, fid: int, os_alias: str, kind &: int): bool:
+    d := at.Get(f.a, fid)
+    n := at.ChildCount(f.a, fid)
+    if d.a == 0 or n < 1 or n > 2 or not af_is_str(af_type_name(f.a, d.ty)):
+        ret false
+    end
+    p0 := at.Get(f.a, at.Child(f.a, fid, 0))
+    if not af_is_str(af_type_name(f.a, p0.ty)):
+        ret false
+    end
+    if n == 2 and not af_is_str(af_type_name(f.a, at.Get(f.a, at.Child(f.a, fid, 1)).ty)):
+        ret false
+    end
+    if not af_reads_param(f, d.a, os_alias, p0.name):
+        ret false
+    end
+    kind = n
+    ret true
+end
+
+func af_reads_param(f &: AfFile, nid: int, os_alias: str, param: str): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(f.a, nid)
+    if n.kind == at.AST_CALL:
+        mut member := ""
+        if af_member_call(f.a, nid, os_alias, member) and af_word_is(member, "Env", "متغیر محیطی") and
+            n.list.Len() == 1 and lp.IdentEqual(af_ident(f.a, n.list.Get(0)), param):
+            ret true
+        end
+    end
+    if af_reads_param(f, n.a, os_alias, param) or af_reads_param(f, n.b, os_alias, param) or
+        af_reads_param(f, n.c, os_alias, param) or af_reads_param(f, n.d, os_alias, param):
+        ret true
+    end
+    each ch in n.list:
+        if af_reads_param(f, ch, os_alias, param):
+            ret true
+        end
+    end
+    ret false
+end
+
+func af_add_field(fields &: Vector<AfField>, env: str, value: str, prefix: str, why &: str): str:
+    if prefix.Len() > 0 and not str.StartsWith(env, prefix):
+        why = co.Format1(i18.Tr("it does not start with env_prefix '%s'"), co.ArgStr(prefix))
+        ret ""
+    end
+    base := str.Substr(env, prefix.Len(), env.Len() - prefix.Len())
+    if not af_env_name_ok(base):
+        why = i18.Tr("a Config field cannot be named after it")
+        ret ""
+    end
+    name := str.Lower(base)
+    each fl in fields:
+        if str.Equals(fl.name, name):
+            if fl.fresh and not str.Equals(fl.value, value):
+                why = i18.Tr("another read of it has a different default")
+                ret ""
+            end
+            ret name
+        end
+    end
+    fields.Push(AfField { env = env, name = name, value = value, fresh = true })
+    ret name
+end
+
+func af_env_scan(
+    f &: AfFile,
+    nid: int,
+    os_alias: str,
+    helpers: HashMap<str, int>,
+    fields &: Vector<AfField>,
+    prefix: str,
+    glob: str,
+    edits &: Vector<AfEdit>
+):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(f.a, nid)
+    if n.kind == at.AST_CALL and n.a != 0:
+        mut env := ""
+        mut value := "\"\""
+        mut hit := false
+        mut member := ""
+        if af_member_call(f.a, nid, os_alias, member) and af_word_is(member, "Env", "متغیر محیطی") and
+            n.list.Len() == 1 and af_str_lit(f.a, n.list.Get(0), env):
+            hit = true
+        else at.Get(f.a, n.a).kind == at.AST_IDENTIFIER:
+            hname := af_norm(at.Get(f.a, n.a).name)
+            if helpers.Has(hname) and n.list.Len() == helpers.Get(hname) and af_str_lit(f.a, n.list.Get(0), env):
+                hit = true
+                if n.list.Len() == 2:
+                    dflt := af_span_text(f, n.list.Get(1))
+                    mut plain := ""
+                    if not af_str_lit(f.a, n.list.Get(1), plain) or dflt.Len() < 2:
+                        hit = false
+                    end
+                    value = dflt
+                end
+            end
+        end
+        whole := af_span_text(f, nid)
+        if hit and str.EndsWith(str.TrimRight(whole), ")"):
+            mut why := ""
+            name := af_add_field(fields, env, value, prefix, why)
+            if name.Len() > 0:
+                edits.Push(AfEdit {
+                    start = n.begin_index as int,
+                    stop = n.end_index as int,
+                    text = glob + "." + name
+                })
+                println co.Format3(
+                    i18.Tr("read %s from the Config field '%s' in %s"),
+                    co.ArgStr(env),
+                    co.ArgStr(name),
+                    co.ArgStr(f.path)
+                )
+            else:
+                println co.Format3(
+                    i18.Tr("left the read of %s in %s: %s"), co.ArgStr(env), co.ArgStr(f.path), co.ArgStr(why)
+                )
+            end
+            ret
+        end
+    end
+    af_env_scan(f, n.a, os_alias, helpers, fields, prefix, glob, edits)
+    af_env_scan(f, n.b, os_alias, helpers, fields, prefix, glob, edits)
+    af_env_scan(f, n.c, os_alias, helpers, fields, prefix, glob, edits)
+    af_env_scan(f, n.d, os_alias, helpers, fields, prefix, glob, edits)
+    each ch in n.list:
+        af_env_scan(f, ch, os_alias, helpers, fields, prefix, glob, edits)
+    end
+end
+
+func af_apply(text: str, edits: Vector<AfEdit>): str:
+    mut sorted := Vector {} as Vector<AfEdit>
+    defer sorted.Free()
+    each e in edits:
+        mut k := sorted.Len()
+        until k > 0 and sorted.Get(k - 1).start > e.start:
+            k--
+        end
+        sorted.Insert(k, e)
+    end
+    mut out := ""
+    mut pos := 0
+    each e2 in sorted:
+        if e2.start < pos:
+            continue
+        end
+        out += str.Substr(text, pos, e2.start - pos) + e2.text
+        pos = e2.stop
+    end
+    ret out + str.Substr(text, pos, text.Len() - pos)
+end
+
+func af_config_fields(text: str, have &: Vector<str>, glob &: str):
+    mut f := AfFile {}
+    if not af_parse("config.salam", text, f):
+        ret
+    end
+    repeat at.ChildCount(f.a, f.prog) in i:
+        id := at.Child(f.a, f.prog, i)
+        d := at.Get(f.a, id)
+        if d.kind == at.AST_STRUCT_DEF and (lp.IdentEqual(d.name, "Config") or lp.IdentEqual(d.name, "پیکربندی")):
+            glob = lp.IdentEqual(d.name, "Config") ? "config" : "تنظیمات"
+            each fid in d.list:
+                fd := at.Get(f.a, fid)
+                if fd.kind == at.AST_FIELD:
+                    have.Push(fd.name)
+                end
+            end
+        end
+    end
+end
+
+func af_write_config(fields: Vector<AfField>, fa: bool): bool:
+    mut lines := ""
+    each fl in fields:
+        if fl.fresh:
+            lines += (fa ? "    همگانی " : "    pub ") + fl.name + (fa ? ": رشته = " : ": str = ") + fl.value + "\n"
+        end
+    end
+    if lines.Len() == 0:
+        ret true
+    end
+    mut text := ""
+    if os.Exists("config.salam"):
+        old := io.ReadFile("config.salam")
+        mut f := AfFile {}
+        if not af_parse("config.salam", old, f):
+            ret false
+        end
+        mut at_end := -1
+        repeat at.ChildCount(f.a, f.prog) in i:
+            d := at.Get(f.a, at.Child(f.a, f.prog, i))
+            if d.kind == at.AST_STRUCT_DEF and (lp.IdentEqual(d.name, "Config") or lp.IdentEqual(d.name, "پیکربندی")):
+                at_end = af_line_start(old, (d.end_index as int) - 1)
+            end
+        end
+        if at_end < 0:
+            ret false
+        end
+        text = str.Substr(old, 0, at_end) + lines + str.Substr(old, at_end, old.Len() - at_end)
+    else fa:
+        text = "// زبان: فارسی\nهمگانی ساختار پیکربندی:\n" + lines + "پایان\n"
+    else:
+        text = "pub struct Config:\n" + lines + "end\n"
+    end
+    ret io.WriteFile("config.salam", text) >= 0
+end
+
+func af_env_pass(fa: bool, prefix: str): int:
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    fix_list(".", "", 0, files)
+    mut parsed := Vector {} as Vector<AfFile>
+    defer parsed.Free()
+    mut main_helpers := HashMap {} as HashMap<str, int>
+    defer main_helpers.Free()
+    each rel in files:
+        if str.StartsWith(rel, "tests/") or str.EndsWith(rel, "_test.salam") or str.Equals(rel, "config.salam"):
+            continue
+        end
+        mut f := AfFile {}
+        if not af_parse(rel, io.ReadFile(rel), f):
+            continue
+        end
+        parsed.Push(f)
+        if str.Equals(rel, "main.salam"):
+            mut sp := Vector {} as Vector<sf.TopSpan>
+            if af_spans(rel, f.text, sp):
+                alias := af_alias_of(sp, "os", "سیستم عامل")
+                repeat at.ChildCount(f.a, f.prog) in i:
+                    id := at.Child(f.a, f.prog, i)
+                    mut kind := 0
+                    if at.Get(f.a, id).kind == at.AST_FUNC_DEF and af_env_helper(f, id, alias, kind):
+                        main_helpers.Put(af_norm(at.Get(f.a, id).name), kind)
+                    end
+                end
+            end
+            sp.Free()
+        end
+    end
+    mut have := Vector {} as Vector<str>
+    defer have.Free()
+    mut glob := fa ? "تنظیمات" : "config"
+    if os.Exists("config.salam"):
+        af_config_fields(io.ReadFile("config.salam"), have, glob)
+    end
+    mut fields := Vector {} as Vector<AfField>
+    defer fields.Free()
+    each h in have:
+        fields.Push(AfField { name = h })
+    end
+    mut changed := 0
+    repeat parsed.Len() in pi:
+        mut f2 := parsed.Get(pi)
+        mut sp2 := Vector {} as Vector<sf.TopSpan>
+        if not af_spans(f2.path, f2.text, sp2):
+            continue
+        end
+        alias2 := af_alias_of(sp2, "os", "سیستم عامل")
+        mut helpers := main_helpers.Copy()
+        if not str.Equals(f2.path, "main.salam"):
+            repeat at.ChildCount(f2.a, f2.prog) in j:
+                id2 := at.Child(f2.a, f2.prog, j)
+                mut kind2 := 0
+                if at.Get(f2.a, id2).kind == at.AST_FUNC_DEF and af_env_helper(f2, id2, alias2, kind2):
+                    helpers.Put(af_norm(at.Get(f2.a, id2).name), kind2)
+                end
+            end
+        end
+        mut edits := Vector {} as Vector<AfEdit>
+        repeat at.ChildCount(f2.a, f2.prog) in k:
+            id3 := at.Child(f2.a, f2.prog, k)
+            d3 := at.Get(f2.a, id3)
+            if d3.kind == at.AST_FUNC_DEF and not helpers.Has(af_norm(d3.name)):
+                af_env_scan(f2, d3.a, alias2, helpers, fields, prefix, glob, edits)
+            end
+        end
+        if edits.Len() > 0:
+            out := af_tidy_file(f2.path, af_apply(f2.text, edits))
+            if io.WriteFile(f2.path, out) < 0:
+                io.EPrintln(co.Format1(i18.Tr("salam: cannot write '%s'"), co.ArgStr(f2.path)))
+                ret -1
+            end
+            changed += edits.Len()
+        end
+        edits.Free()
+        helpers.Free()
+        sp2.Free()
+    end
+    if changed > 0 and not af_write_config(fields, fa):
+        io.EPrintln(co.Format1(i18.Tr("salam: cannot write '%s'"), co.ArgStr("config.salam")))
+        ret -1
+    end
+    ret changed
+end
+
+func af_others_counts(counts &: HashMap<str, int>):
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    fix_list(".", "", 0, files)
+    each rel in files:
+        if str.Equals(rel, "main.salam"):
+            continue
+        end
+        mut f := AfFile {}
+        if af_parse(rel, io.ReadFile(rel), f):
+            af_count(f.a, f.prog, counts)
+        end
+    end
+end
+
+func af_prune_main(text0: str, orig &: HashMap<str, int>): str:
+    mut text := text0
+    mut others := HashMap {} as HashMap<str, int>
+    defer others.Free()
+    af_others_counts(others)
+    repeat 8:
+        mut f := AfFile {}
+        if not af_parse("main.salam", text, f):
+            ret text
+        end
+        mut spans := Vector {} as Vector<sf.TopSpan>
+        if not af_spans("main.salam", text, spans):
+            ret text
+        end
+        mut counts := HashMap {} as HashMap<str, int>
+        repeat at.ChildCount(f.a, f.prog) in i:
+            id := at.Child(f.a, f.prog, i)
+            if at.Get(f.a, id).kind != at.AST_IMPORT:
+                af_count(f.a, id, counts)
+            end
+        end
+        mut drop := Vector {} as Vector<int>
+        mut dropped := 0
+        each s in spans:
+            mut d := 0
+            if s.kind == at.AST_IMPORT and s.lead and af_refs(counts, fix_alias(s)) == 0:
+                d = 1
+            else (s.kind == at.AST_FUNC_DEF or s.kind == at.AST_CONST_DECL or s.kind == at.AST_VAR_DECL) and
+                not s.is_pub and not str.StartsWith(s.name, "_") and af_refs(orig, s.name) > 0 and
+                af_refs(counts, s.name) + af_refs(others, s.name) == 0 and not af_hook_name(s.name):
+                d = 1
+                println co.Format1(i18.Tr("removed '%s' from main.salam; nothing uses it any more"), co.ArgStr(s.name))
+            end
+            dropped += d
+            drop.Push(d)
+        end
+        if dropped == 0:
+            ret text
+        end
+        text = fix_without(text, spans, drop)
+        spans.Free()
+        counts.Free()
+        drop.Free()
+    end
+    ret text
+end
+
+func af_hook_name(name: str): bool:
+    ret af_word_is(name, "main", "ریشه") or af_word_is(name, "Start", "آغاز") or af_word_is(name, "Stop", "توقف") or
+        af_word_is(name, "Ready", "آمادگی")
+end
+
+func af_has_method(path: str, method: str): bool:
+    if not os.Exists(path):
+        ret false
+    end
+    mut f := AfFile {}
+    if not af_parse(path, io.ReadFile(path), f):
+        ret true
+    end
+    en := af_method_func(method, false)
+    fan := af_method_func(method, true)
+    repeat at.ChildCount(f.a, f.prog) in i:
+        d := at.Get(f.a, at.Child(f.a, f.prog, i))
+        if d.kind == at.AST_FUNC_DEF and af_word_is(d.name, en, fan):
+            ret true
+        end
+    end
+    ret false
+end
+
+func af_handler_text(f &: AfFile, spans: Vector<sf.TopSpan>, r: AfReg, fid: int, moved: bool): str:
+    fa := f.fa
+    mfunc := af_method_func(r.method, fa)
+    pnode := at.Get(f.a, at.Child(f.a, fid, 0))
+    mut rp := fa ? "ری" : "req"
+    if lp.IdentEqual(pnode.name, rp):
+        rp = fa ? "ری دوم" : "request"
+    end
+    head := (fa ? "همگانی تابع " : "pub func ") + mfunc + "(" + rp + (fa ? ": درخواست):\n" : ": Request):\n")
+    raw := rp + (fa ? ".خام()" : ".Raw()")
+    if not moved:
+        ret head + "    " + r.handler + "(" + raw + ")\n" + (fa ? "پایان" : "end")
+    end
+    si := af_find_span(spans, at.AST_FUNC_DEF, r.handler)
+    s := spans.Get(si)
+    lead := str.Substr(f.text, s.start, s.head - s.start)
+    full := str.Substr(f.text, s.head, s.stop - s.head)
+    nl := str.IndexOf(full, "\n")
+    last_nl := str.LastIndex(full, "\n")
+    body := str.Substr(full, nl + 1, last_nl - nl)
+    tail := str.Trim(str.Substr(full, last_nl + 1, full.Len() - last_nl - 1))
+    ret lead + head + "    " + pnode.name + " := " + raw + "\n" + body + tail
+end
+
+func af_can_move_body(f &: AfFile, spans: Vector<sf.TopSpan>, name: str): bool:
+    si := af_find_span(spans, at.AST_FUNC_DEF, name)
+    if si < 0:
+        ret false
+    end
+    s := spans.Get(si)
+    full := str.Substr(f.text, s.head, s.stop - s.head)
+    nl := str.IndexOf(full, "\n")
+    last_nl := str.LastIndex(full, "\n")
+    if nl < 0 or last_nl <= nl:
+        ret false
+    end
+    tail := str.Trim(str.Substr(full, last_nl + 1, full.Len() - last_nl - 1))
+    ret str.Equals(tail, "end") or str.Equals(tail, "پایان")
+end
+
+func af_reg_of(f &: AfFile, stmt: int, ralias: str, out &: AfReg): bool:
+    call := af_call_of(f.a, stmt)
+    mut member := ""
+    if not af_member_call(f.a, call, ralias, member):
+        ret false
+    end
+    kind := af_router_kind(member)
+    if kind.Len() == 0:
+        ret false
+    end
+    c := at.Get(f.a, call)
+    n := at.Get(f.a, stmt)
+    out.begin = n.begin_index as int
+    out.start = af_line_start(f.text, out.begin)
+    out.stop = af_line_stop(f.text, (n.end_index as int) - 1)
+    out.method = member
+    each arg in c.list:
+        mut lit := ""
+        if out.shown.Len() == 0 and af_str_lit(f.a, arg, lit):
+            out.shown = lit
+        end
+    end
+    if str.Equals(kind, "-"):
+        out.why = co.Format1(i18.Tr("'%s' has no route file form"), co.ArgStr(member))
+        ret true
+    end
+    mut at_path := 1
+    mut path := ""
+    mut method := kind
+    if str.Equals(kind, "*") or str.Equals(kind, "+"):
+        at_path = str.Equals(kind, "*") ? 2 : 3
+        mut m := ""
+        if c.list.Len() != at_path + 2 or not af_str_lit(f.a, c.list.Get(at_path - 1), m):
+            out.why = i18.Tr("its method is not written as text")
+            ret true
+        end
+        method = str.Upper(m)
+        if str.Equals(kind, "+"):
+            mut prefix := ""
+            if not af_str_lit(f.a, c.list.Get(1), prefix):
+                out.why = i18.Tr("its path is not written as text")
+                ret true
+            end
+            path = prefix
+        end
+    end
+    out.method = method
+    if c.list.Len() != at_path + 2:
+        out.why = i18.Tr("its path is not written as text")
+        ret true
+    end
+    mut tail := ""
+    if not af_str_lit(f.a, c.list.Get(at_path), tail):
+        out.why = i18.Tr("its path is not written as text")
+        ret true
+    end
+    path += tail
+    out.path = path
+    out.shown = path
+    if str.Equals(method, "HEAD") or str.Equals(method, "OPTIONS"):
+        out.why = i18.Tr("HEAD and OPTIONS are answered for each route file")
+        ret true
+    end
+    if af_method_func(method, false).Len() == 0:
+        out.why = co.Format1(i18.Tr("'%s' is not GET, POST, PUT, PATCH or DELETE"), co.ArgStr(method))
+        ret true
+    end
+    out.handler = af_ident(f.a, c.list.Get(at_path + 1))
+    if out.handler.Len() == 0 or af_find_func(f, out.handler) == 0:
+        out.why = i18.Tr("its handler is not a func of main.salam")
+        ret true
+    end
+    if not af_handler_ok(f, af_find_func(f, out.handler)):
+        out.why = co.Format1(
+            i18.Tr("'%s' does not take one i64 and return nothing"), co.ArgStr(out.handler)
+        )
+        ret true
+    end
+    mut why := ""
+    out.target = af_target(str.Equals(path, "/") ? path : str.TrimSuffix(path, "/"), why)
+    if out.target.Len() == 0:
+        out.why = why
+    end
+    ret true
+end
+
+func af_set_toml(port: int): bool:
+    mut text := os.Exists("salam.toml") ? io.ReadFile("salam.toml") : ""
+    before := text
+    if not str.Equals(af_toml_value(text, "project", "type"), "api"):
+        text = af_toml_set(text, "project", "type", "\"api\"", false)
+        println i18.Tr("set [project] type = \"api\" in salam.toml")
+    end
+    if port > 0 and port != 8080 and af_toml_value(text, "api", "port").Len() == 0:
+        text = af_toml_set(text, "api", "port", str.FromInt(port as i64), true)
+        println co.Format1(i18.Tr("set [api] port = %s in salam.toml"), co.ArgStr(str.FromInt(port as i64)))
+    end
+    if str.Equals(before, text):
+        ret true
+    end
+    if not str.EndsWith(text, "\n"):
+        text += "\n"
+    end
+    ret io.WriteFile("salam.toml", text) >= 0
+end
+
+func af_int_lit(f &: AfFile, nid: int, out &: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(f.a, nid)
+    if n.kind == at.AST_LITERAL and n.value_kind == tok.TV_INT:
+        out = n.value_int as int
+        ret true
+    end
+    if n.kind == at.AST_IDENTIFIER:
+        repeat at.ChildCount(f.a, f.prog) in i:
+            d := at.Get(f.a, at.Child(f.a, f.prog, i))
+            if d.kind == at.AST_CONST_DECL and lp.IdentEqual(d.name, n.name) and d.a != 0:
+                ret af_int_lit(f, d.a, out)
+            end
+        end
+    end
+    ret false
+end
+
+func af_mentions(f &: AfFile, nid: int, names: Vector<str>): bool:
+    mut counts := HashMap {} as HashMap<str, int>
+    defer counts.Free()
+    af_count(f.a, nid, counts)
+    each nm in names:
+        if nm.Len() > 0 and af_refs(counts, nm) > 0:
+            ret true
+        end
+    end
+    ret false
+end
+
+func fix_api_structure(): int:
+    entry := io.ReadFile("main.salam")
+    mut f := AfFile {}
+    if not af_parse("main.salam", entry, f):
+        io.EPrintln(
+            co.Format1(i18.Tr("salam: '%s' does not parse; run 'salam check' on it first"), co.ArgStr("main.salam"))
+        )
+        ret 1
+    end
+    fa := f.fa
+    mut spans := Vector {} as Vector<sf.TopSpan>
+    defer spans.Free()
+    if not af_spans("main.salam", entry, spans):
+        ret 1
+    end
+    ralias := af_alias_of(spans, "net.router", "شبکه.مسیریاب")
+    halias := af_alias_of(spans, "net.http", "شبکه.اچ تی تی پی")
+    mut orig := HashMap {} as HashMap<str, int>
+    defer orig.Free()
+    af_count(f.a, f.prog, orig)
+    af_others_counts(orig)
+    mut main_id := af_find_func(f, "main")
+    if main_id == 0:
+        main_id = af_find_func(f, "ریشه")
+    end
+    mut regs := Vector {} as Vector<AfReg>
+    defer regs.Free()
+    mut rvar := ""
+    mut svar := ""
+    mut port := 0
+    mut keep_main := false
+    mut keep_why := ""
+    mut setup := Vector {} as Vector<int>
+    defer setup.Free()
+    repeat at.ChildCount(f.a, f.prog) in fi:
+        fid := at.Child(f.a, f.prog, fi)
+        fd := at.Get(f.a, fid)
+        if fd.kind != at.AST_FUNC_DEF or fid == main_id or fd.a == 0:
+            continue
+        end
+        each st in at.Get(f.a, fd.a).list:
+            mut other := AfReg {}
+            if af_reg_of(f, st, ralias, other):
+                other.why = co.Format1(i18.Tr("it is registered in '%s', not in main"), co.ArgStr(fd.name))
+                af_say_kept(other)
+            end
+        end
+    end
+    mut stmts := Vector {} as Vector<int>
+    if main_id != 0 and at.Get(f.a, main_id).a != 0:
+        stmts = at.Get(f.a, at.Get(f.a, main_id).a).list
+    end
+    if main_id != 0:
+        repeat stmts.Len() in si:
+            st := stmts.Get(si)
+            sn := at.Get(f.a, st)
+            mut r := AfReg {}
+            mut kind := 0
+            if af_reg_of(f, st, ralias, r):
+                regs.Push(r)
+                kind = 1
+            else sn.kind == at.AST_VAR_DECL and sn.a != 0:
+                mut member := ""
+                vcall := af_call_of(f.a, sn.a)
+                if af_member_call(f.a, vcall, ralias, member) and af_word_is(member, "NewRouter", "مسیریاب جدید"):
+                    rvar = sn.name
+                    kind = 2
+                else af_member_call(f.a, vcall, halias, member) and af_word_is(member, "NewServer", "سرور جدید"):
+                    svar = sn.name
+                    kind = 2
+                    vc := at.Get(f.a, vcall)
+                    if vc.list.Len() != 1 or not af_int_lit(f, vc.list.Get(0), port):
+                        keep_main = true
+                        keep_why = i18.Tr("its server port is not a number")
+                    end
+                end
+            else sn.kind == at.AST_RETURN and si == stmts.Len() - 1:
+                kind = 2
+            else:
+                mut member2 := ""
+                c2 := af_call_of(f.a, st)
+                if af_member_call(f.a, c2, halias, member2) and
+                    (af_word_is(member2, "Use", "استفاده") or af_word_is(member2, "Run", "اجرا")):
+                    kind = 2
+                end
+            end
+            if kind == 0:
+                setup.Push(st)
+            end
+        end
+    end
+    mut stop_kinds := Vector {} as Vector<int>
+    defer stop_kinds.Free()
+    stop_kinds.Push(at.AST_RETURN)
+    stop_kinds.Push(at.AST_DEFER)
+    stop_kinds.Push(at.AST_TRY_PREFIX)
+    stop_kinds.Push(at.AST_THROW)
+    mut vars := Vector {} as Vector<str>
+    defer vars.Free()
+    vars.Push(rvar)
+    vars.Push(svar)
+    each st2 in setup:
+        if af_mentions(f, st2, vars) or af_has_kind(f.a, st2, stop_kinds):
+            keep_main = true
+            keep_why = i18.Tr("it does more than set up the router and the server")
+        end
+    end
+    if af_find_func(f, "Start") != 0 or af_find_func(f, "آغاز") != 0:
+        if setup.Len() > 0:
+            keep_main = true
+            keep_why = i18.Tr("main.salam already has a Start")
+        end
+    end
+    if keep_main and rvar.Len() == 0:
+        repeat regs.Len() in ki:
+            mut rk := regs.Get(ki)
+            if rk.why.Len() == 0:
+                rk.why = i18.Tr("func main stays, and it does not make the router itself")
+                regs.Set(ki, rk)
+            end
+        end
+    end
+    mut taken := Vector {} as Vector<str>
+    defer taken.Free()
+    repeat regs.Len() in ri:
+        mut r2 := regs.Get(ri)
+        if r2.why.Len() == 0:
+            key := r2.method + " " + r2.target
+            if af_has_str(taken, key) or af_has_method(r2.target, r2.method):
+                r2.why = co.Format1(i18.Tr("%s already answers it"), co.ArgStr(r2.target))
+            else:
+                taken.Push(key)
+            end
+            regs.Set(ri, r2)
+        end
+        if r2.why.Len() > 0:
+            af_say_kept(r2)
+            keep_main = true
+            if keep_why.Len() == 0:
+                keep_why = i18.Tr("some routes stay in it")
+            end
+        end
+    end
+    mut moves := Vector {} as Vector<FixMove>
+    defer moves.Free()
+    mut moved_funcs := Vector {} as Vector<str>
+    defer moved_funcs.Free()
+    mut moved := 0
+    each r3 in regs:
+        if r3.why.Len() > 0:
+            continue
+        end
+        fid := af_find_func(f, r3.handler)
+        whole := af_refs(orig, r3.handler) == 1 and af_can_move_body(f, spans, r3.handler)
+        body := af_handler_text(f, spans, r3, fid, whole)
+        if whole:
+            moved_funcs.Push(r3.handler)
+        else:
+            println co.Format2(
+                i18.Tr("kept '%s' in main.salam, since more than one place uses it; %s calls it with the raw request"),
+                co.ArgStr(r3.handler),
+                co.ArgStr(r3.target)
+            )
+        end
+        mut nb := str.NewBuilder()
+        each s in spans:
+            if s.kind == at.AST_IMPORT and s.lead and fix_uses(body, fix_alias(s)):
+                str.BufAppend(nb, af_include_line(entry, s))
+                str.BufAppend(nb, "\n")
+            end
+        end
+        needs := str.BufStr(nb)
+        str.BufFree(nb)
+        moves.Push(FixMove { target = r3.target, body = body, kind = at.AST_FUNC_DEF, name = r3.handler, origin = "main.salam", needs = needs })
+        println co.Format3(
+            i18.Tr("moved %s %s to %s"), co.ArgStr(r3.method), co.ArgStr(r3.shown), co.ArgStr(r3.target)
+        )
+        moved++
+    end
+    if moved > 0:
+        mut done := Vector {} as Vector<str>
+        defer done.Free()
+        each m in moves:
+            if af_has_str(done, m.target):
+                continue
+            end
+            done.Push(m.target)
+            if not fix_write_target(m.target, moves, fa):
+                ret 1
+            end
+            tidy := af_tidy_file(m.target, io.ReadFile(m.target))
+            if io.WriteFile(m.target, tidy) < 0:
+                ret 1
+            end
+        end
+    end
+    mut cut := Vector {} as Vector<AfEdit>
+    defer cut.Free()
+    mut main_gone := main_id == 0
+    if main_id != 0 and moved > 0:
+        ms := spans.Get(af_find_span(spans, at.AST_FUNC_DEF, at.Get(f.a, main_id).name))
+        if not keep_main and regs.Len() == moved:
+            mut start_text := ""
+            each st3 in setup:
+                sn3 := at.Get(f.a, st3)
+                b3 := af_line_start(entry, sn3.begin_index as int)
+                start_text += str.Substr(entry, b3, af_line_stop(entry, (sn3.end_index as int) - 1) - b3)
+            end
+            mut repl := ""
+            if start_text.Len() > 0:
+                repl = (fa ? "همگانی تابع آغاز():\n" : "pub func Start():\n") + start_text + (fa ? "پایان" : "end")
+                println i18.Tr("moved the setup lines of func main into Start")
+            end
+            cut.Push(AfEdit { start = ms.head, stop = ms.stop, text = repl })
+            main_gone = true
+            println i18.Tr("removed func main: the generated main reads salam.toml and serves the routes")
+        else:
+            mut first := true
+            each r4 in regs:
+                if r4.why.Len() > 0:
+                    continue
+                end
+                mut t4 := ""
+                if first and rvar.Len() > 0:
+                    t4 = str.Substr(entry, r4.start, r4.begin - r4.start) + "__salam_api_register(" + rvar + ")\n"
+                    first = false
+                end
+                cut.Push(AfEdit { start = r4.start, stop = r4.stop, text = t4 })
+            end
+            println co.Format2(
+                i18.Tr("kept func main because %s; it now calls __salam_api_register(%s)"),
+                co.ArgStr(keep_why.Len() > 0 ? keep_why : i18.Tr("some routes stay in it")),
+                co.ArgStr(rvar)
+            )
+        end
+        each nm in moved_funcs:
+            s5 := spans.Get(af_find_span(spans, at.AST_FUNC_DEF, nm))
+            cut.Push(AfEdit { start = s5.start, stop = s5.stop, text = "" })
+        end
+    end
+    mut new_main := entry
+    if cut.Len() > 0:
+        new_main = af_prune_main(af_squeeze(af_apply(entry, cut)), orig)
+        if io.WriteFile("main.salam", new_main) < 0:
+            io.EPrintln(co.Format1(i18.Tr("salam: cannot write '%s'"), co.ArgStr("main.salam")))
+            ret 1
+        end
+    end
+    if moved > 0:
+        println i18.Tr("the funcs and consts that the handlers use stay in main.salam; route files reach them by name")
+    end
+    toml_before := os.Exists("salam.toml") ? io.ReadFile("salam.toml") : ""
+    if not af_set_toml(main_gone ? port : 0):
+        io.EPrintln(co.Format1(i18.Tr("salam: cannot write '%s'"), co.ArgStr("salam.toml")))
+        ret 1
+    end
+    toml_now := os.Exists("salam.toml") ? io.ReadFile("salam.toml") : ""
+    mut env_moved := 0
+    if main_gone:
+        prefix := af_toml_value(toml_now, "api", "env_prefix")
+        env_moved = af_env_pass(fa, prefix)
+        if env_moved < 0:
+            ret 1
+        end
+        if env_moved > 0 and os.Exists("main.salam"):
+            pruned := af_prune_main(io.ReadFile("main.salam"), orig)
+            if io.WriteFile("main.salam", pruned) < 0:
+                ret 1
+            end
+        end
+    else str.Contains(entry, "Env("):
+        println i18.Tr("left the environment reads where they are: Config is filled only by the generated main")
+    end
+    if moved == 0 and env_moved == 0 and str.Equals(toml_before, toml_now):
+        println i18.Tr("nothing to move: routes and settings are already in their folders")
+        ret 0
+    end
+    println i18.Tr("run 'salam check .' to confirm the project still builds")
+    ret 0
+end
+
+func af_squeeze(text: str): str:
+    mut out := text
+    until str.Contains(out, "\n\n\n"):
+        out = str.Replace(out, "\n\n\n", "\n\n")
+    end
+    ret str.TrimRight(out) + "\n"
+end

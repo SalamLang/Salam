@@ -756,7 +756,7 @@ if uses_host_call salam_host_notify; then
     declare_permission POST_NOTIFICATIONS
 fi
 BLUETOOTH=0
-if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan; then
+if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan || uses_host_call salam_host_ble_connect; then
     BLUETOOTH=1
 fi
 if uses_host_call salam_host_contacts; then

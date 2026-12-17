@@ -11,6 +11,7 @@
  *
  */
 
+
 package dbus
 
 import mem
@@ -86,561 +87,564 @@ pub struct Bus:
         ret this.queue.Len()
     end
 
-    mut func _closed(): Error: if this.fd >= 0:
-        _closed := _os_close(this.fd)
-        this.fd = -1
+    mut func _closed(): Error:
+        if this.fd >= 0:
+            _closed := _os_close(this.fd)
+            this.fd = -1
+        end
+        ret Error.New(ErrorKind.Unavailable, "the bus connection is closed").Wrap("dbus")
     end
-    ret Error.New(ErrorKind.Unavailable, "the bus connection is closed").Wrap("dbus")
-end
 
-mut func _fill(timeout_ms: int): bool throw:
-    if this.fd < 0:
-        throw this._closed()
+    mut func _fill(timeout_ms: int): bool throw:
+        if this.fd < 0:
+            throw this._closed()
+        end
+        if this.rpos > 0 and this.rpos == this.rbuf.Len():
+            this.rbuf.Clear()
+            this.rpos = 0
+        else this.rpos > 65536:
+            mut rest := Vector {} as Vector<u8>
+            repeat this.rbuf.Len() - this.rpos in i:
+                rest.Push(this.rbuf.Get(this.rpos + i))
+            end
+            this.rbuf.Free()
+            this.rbuf = rest
+            this.rpos = 0
+        end
+        got := _os_read(this.fd, this.rbuf, timeout_ms)
+        if got < 0:
+            throw this._closed()
+        end
+        ret got > 0
     end
-    if this.rpos > 0 and this.rpos == this.rbuf.Len():
+
+    mut func _take(): Message throw:
+        size := _frame_size(this.rbuf, this.rpos)
+        if size < 0:
+            _bad := this._closed()
+            throw _data_error("the bus sent data that is not a D-Bus message")
+        end
+        if size == 0 or this.rbuf.Len() - this.rpos < size:
+            ret Message {}
+        end
+        at := this.rpos
+        this.rpos += size
+        ret try _decode_at(this.rbuf, at, size)
+    end
+
+    mut func _write(data: Vector<u8>) throw:
+        if this.fd < 0 or not _os_write(this.fd, data):
+            throw this._closed()
+        end
+    end
+
+    mut func _line(timeout_ms: int): str throw:
+        deadline := time.NowMillis() + (timeout_ms as i64)
+        until true:
+            mut i := this.rpos
+            until i + 1 < this.rbuf.Len():
+                if this.rbuf.Get(i) == (13 as u8) and this.rbuf.Get(i + 1) == (10 as u8):
+                    mut sb := str.NewBuilder()
+                    repeat i - this.rpos in k:
+                        str.BufAppendChar(sb, this.rbuf.Get(this.rpos + k) as int)
+                    end
+                    this.rpos = i + 2
+                    out := str.BufStr(sb)
+                    str.BufFree(sb)
+                    ret out
+                end
+                i++
+            end
+            left := deadline - time.NowMillis()
+            if left <= 0:
+                throw Error.New(ErrorKind.Timeout, "the bus did not answer the login").Wrap("dbus")
+            end
+            _got := try this._fill(left as int)
+        end
+        ret ""
+    end
+
+    mut func _auth() throw:
+        uid := str.FromInt(_os_uid() as i64)
+        defer mem.Free(uid as void*)
+        mut out := Vector {} as Vector<u8>
+        defer out.Free()
+        out.Push(0 as u8)
+        _push_text(out, "AUTH EXTERNAL ")
+        digits := "0123456789abcdef"
+        repeat uid.Len() in i:
+            c := (uid[i] as u8) as int
+            out.Push(digits[c >> 4] as u8)
+            out.Push(digits[c & 15] as u8)
+        end
+        _push_text(out, "\r\n")
+        try this._write(out)
+        answer := try this._line(this.timeout_ms)
+        defer mem.Free(answer as void*)
+        if not answer.StartsWith("OK "):
+            throw Error.New(
+                ErrorKind.PermissionDenied, "the bus refused the login: " + answer
+            ).OwnMessage().Wrap("dbus")
+        end
+        this.guid = answer.Substr(3, answer.Len() - 3)
+        out.Clear()
+        _push_text(out, "BEGIN\r\n")
+        try this._write(out)
+    end
+
+    mut func _next_serial(): u32:
+        this.serial++
+        if this.serial == (0 as u32):
+            this.serial = 1
+        end
+        ret this.serial
+    end
+
+    mut func _reply(call: Message, reply: Reply) throw:
+        if call.NoReplyExpected():
+            ret
+        end
+        mut m := Message {
+            kind = MessageKind.MethodReturn, reply_serial = call.serial, destination = call.sender
+        }
+        if reply.error_name != "":
+            m.kind = MessageKind.ErrorReply
+            m.error_name = reply.error_name
+            if reply.error_message != "":
+                m.body.Push(Value { sig = "s", s = reply.error_message })
+            end
+        else:
+            m.body = reply.values
+        end
+        m.serial = this._next_serial()
+        mut data := Vector {} as Vector<u8>
+        try:
+            data = try EncodeMessage(m)
+        catch e:
+            m.kind = MessageKind.ErrorReply
+            m.error_name = "org.freedesktop.DBus.Error.Failed"
+            m.body = Vector {} as Vector<Value>
+            m.body.Push(Value { sig = "s", s = e.message })
+            data = try EncodeMessage(m)
+        end
+        defer data.Free()
+        try this._write(data)
+    end
+
+    mut func _introspect(path: str): str:
+        mut sb := str.NewBuilder()
+        str.BufAppend(
+            sb,
+            "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n<node>\n"
+        )
+        mut ifaces := Vector {} as Vector<str>
+        defer ifaces.Free()
+        mut children := Vector {} as Vector<str>
+        defer children.Free()
+        prefix := path == "/" ? "/" : path + "/"
+        each ex in this.exports:
+            if ex.path == path:
+                mut seen := false
+                each name in ifaces:
+                    if name == ex.iface:
+                        seen = true
+                    end
+                end
+                if not seen:
+                    ifaces.Push(ex.iface)
+                end
+            else ex.path.StartsWith(prefix):
+                rest := ex.path.Substr(prefix.Len(), ex.path.Len() - prefix.Len())
+                cut := rest.Find("/")
+                child := cut < 0 ? rest : rest.Substr(0, cut)
+                mut seen := false
+                each name in children:
+                    if name == child:
+                        seen = true
+                    end
+                end
+                if not seen:
+                    children.Push(child)
+                end
+            end
+        end
+        str.BufAppend(
+            sb,
+            "  <interface name=\"org.freedesktop.DBus.Introspectable\">\n    <method name=\"Introspect\">\n      <arg name=\"xml_data\" type=\"s\" direction=\"out\"/>\n    </method>\n  </interface>\n  <interface name=\"org.freedesktop.DBus.Peer\">\n    <method name=\"Ping\"/>\n  </interface>\n"
+        )
+        each name in ifaces:
+            str.BufAppend(sb, "  <interface name=\"" + name + "\">\n")
+            each ex in this.exports:
+                if ex.path == path and ex.iface == name:
+                    str.BufAppend(sb, "    <method name=\"" + ex.member + "\"/>\n")
+                end
+            end
+            str.BufAppend(sb, "  </interface>\n")
+        end
+        each child in children:
+            str.BufAppend(sb, "  <node name=\"" + child + "\"/>\n")
+        end
+        str.BufAppend(sb, "</node>\n")
+        out := str.BufStr(sb)
+        str.BufFree(sb)
+        ret out
+    end
+
+    mut func _handle_call(m: Message) throw:
+        if m.iface == peer_interface and m.member == "Ping":
+            try this._reply(m, Reply {})
+            ret
+        end
+        if m.iface == introspectable_interface and m.member == "Introspect":
+            xml := this._introspect(m.path)
+            mut r := Reply {}
+            r.values.Push(Value { sig = "s", s = xml })
+            try this._reply(m, r)
+            r.values.Free()
+            mem.Free(xml as void*)
+            ret
+        end
+        mut known_path := false
+        each ex in this.exports:
+            if ex.path == m.path:
+                known_path = true
+                if ex.member == m.member and (m.iface == "" or m.iface == ex.iface):
+                    try this._reply(m, ex.handler(m))
+                    ret
+                end
+            end
+        end
+        if known_path:
+            try this._reply(
+                m,
+                Fail(
+                    "org.freedesktop.DBus.Error.UnknownMethod",
+                    "no method " + m.member + " on interface " + m.iface
+                )
+            )
+        else:
+            try this._reply(
+                m, Fail("org.freedesktop.DBus.Error.UnknownObject", "no object at path " + m.path)
+            )
+        end
+    end
+
+    mut func _incoming(timeout_ms: int, want_reply: u32): Message throw:
+        if this.fd < 0:
+            throw this._closed()
+        end
+        deadline := time.NowMillis() + (timeout_ms as i64)
+        until true:
+            mut m := try this._take()
+            if m.kind == MessageKind.Invalid:
+                left := deadline - time.NowMillis()
+                if left <= 0 and timeout_ms >= 0:
+                    ret m
+                end
+                wait := timeout_ms < 0 ? -1 : left as int
+                _got := try this._fill(wait)
+                continue
+            end
+            switch m.kind:
+                MessageKind.MethodCall:
+                    try this._handle_call(m)
+                    FreeMessage(m)
+                    break
+                end
+                MessageKind.Signal:
+                    if want_reply == (0 as u32):
+                        ret m
+                    end
+                    this.queue.Push(m)
+                    break
+                end
+                else:
+                    if want_reply != (0 as u32) and m.reply_serial == want_reply:
+                        ret m
+                    end
+                    FreeMessage(m)
+                end
+            end
+        end
+        ret Message {}
+    end
+
+    @en "Dial"
+    @fa "اتصال"
+    pub static func Dial(address: Address): Bus throw:
+        if not _os_supported():
+            throw Error.New(
+                ErrorKind.Unsupported, "D-Bus is only available on Linux desktops"
+            ).WithCode("dbus.unsupported").Wrap("dbus")
+        end
+        if address.transport != "unix" or (address.path == "" and address.abstract == ""):
+            throw Error.New(
+                ErrorKind.Unsupported, "unsupported transport '" + address.transport + "'"
+            ).OwnMessage().Wrap("dbus")
+        end
+        abstract := address.path == ""
+        name := abstract ? address.abstract : address.path
+        fd := _os_connect(name, abstract)
+        if fd < 0:
+            throw Error.New(
+                ErrorKind.Unavailable, "cannot connect to " + (abstract ? "@" + name : name)
+            ).OwnMessage().Wrap("dbus")
+        end
+        mut bus := Bus { fd = fd }
+        try:
+            try bus._auth()
+            out := try bus.Call(bus_name, bus_path, bus_name, "Hello", Vector {} as Vector<Value>)
+            if out.Len() == 1 and out.Get(0).sig == "s":
+                bus.unique_name = out.Get(0).s
+            end
+        catch e:
+            bus.Close()
+            throw e
+        end
+        ret bus
+    end
+
+    @en "Close"
+    @fa "بستن"
+    pub mut func Close():
+        if this.fd >= 0:
+            _closed := _os_close(this.fd)
+            this.fd = -1
+        end
+        repeat this.queue.Len() in i:
+            mut m := this.queue.Get(i)
+            FreeMessage(m)
+        end
+        this.queue.Clear()
         this.rbuf.Clear()
         this.rpos = 0
-    else this.rpos > 65536:
-        mut rest := Vector {} as Vector<u8>
-        repeat this.rbuf.Len() - this.rpos in i:
-            rest.Push(this.rbuf.Get(this.rpos + i))
+    end
+
+    @en "Send"
+    @fa "فرستادن"
+    pub mut func Send(m: Message): u32 throw:
+        mut out := m
+        out.serial = this._next_serial()
+        data := try EncodeMessage(out)
+        defer data.Free()
+        try this._write(data)
+        ret out.serial
+    end
+
+    @en "CallMessage"
+    @fa "ارسال با انتظار پاسخ"
+    pub mut func CallMessage(m: Message, timeout_ms: int): Message throw:
+        serial := try this.Send(m)
+        if m.NoReplyExpected():
+            ret Message {}
         end
-        this.rbuf.Free()
-        this.rbuf = rest
-        this.rpos = 0
-    end
-    got := _os_read(this.fd, this.rbuf, timeout_ms)
-    if got < 0:
-        throw this._closed()
-    end
-    ret got > 0
-end
-
-mut func _take(): Message throw:
-    size := _frame_size(this.rbuf, this.rpos)
-    if size < 0:
-        _bad := this._closed()
-        throw _data_error("the bus sent data that is not a D-Bus message")
-    end
-    if size == 0 or this.rbuf.Len() - this.rpos < size:
-        ret Message {}
-    end
-    at := this.rpos
-    this.rpos += size
-    ret try _decode_at(this.rbuf, at, size)
-end
-
-mut func _write(data: Vector<u8>) throw:
-    if this.fd < 0 or not _os_write(this.fd, data):
-        throw this._closed()
-    end
-end
-
-mut func _line(timeout_ms: int): str throw:
-    deadline := time.NowMillis() + (timeout_ms as i64)
-    until true:
-        mut i := this.rpos
-        until i + 1 < this.rbuf.Len():
-            if this.rbuf.Get(i) == (13 as u8) and this.rbuf.Get(i + 1) == (10 as u8):
-                mut sb := str.NewBuilder()
-                repeat i - this.rpos in k:
-                    str.BufAppendChar(sb, this.rbuf.Get(this.rpos + k) as int)
-                end
-                this.rpos = i + 2
-                out := str.BufStr(sb)
-                str.BufFree(sb)
-                ret out
+        reply := try this._incoming(timeout_ms, serial)
+        if reply.kind == MessageKind.Invalid:
+            throw Error.New(
+                ErrorKind.Timeout, "no reply to " + m.iface + "." + m.member + " in time"
+            ).OwnMessage().WithCode("org.freedesktop.DBus.Error.NoReply").Wrap("dbus")
+        end
+        if reply.kind == MessageKind.ErrorReply:
+            mut text := reply.error_name
+            if reply.body.Len() > 0 and reply.body.Get(0).sig == "s":
+                text = reply.body.Get(0).s
             end
-            i++
-        end
-        left := deadline - time.NowMillis()
-        if left <= 0:
-            throw Error.New(ErrorKind.Timeout, "the bus did not answer the login").Wrap("dbus")
-        end
-        _got := try this._fill(left as int)
-    end
-    ret ""
-end
-
-mut func _auth() throw:
-    uid := str.FromInt(_os_uid() as i64)
-    defer mem.Free(uid as void*)
-    mut out := Vector {} as Vector<u8>
-    defer out.Free()
-    out.Push(0 as u8)
-    _push_text(out, "AUTH EXTERNAL ")
-    digits := "0123456789abcdef"
-    repeat uid.Len() in i:
-        c := (uid[i] as u8) as int
-        out.Push(digits[c >> 4] as u8)
-        out.Push(digits[c & 15] as u8)
-    end
-    _push_text(out, "\r\n")
-    try this._write(out)
-    answer := try this._line(this.timeout_ms)
-    defer mem.Free(answer as void*)
-    if not answer.StartsWith("OK "):
-        throw Error.New(
-            ErrorKind.PermissionDenied, "the bus refused the login: " + answer
-        ).OwnMessage().Wrap("dbus")
-    end
-    this.guid = answer.Substr(3, answer.Len() - 3)
-    out.Clear()
-    _push_text(out, "BEGIN\r\n")
-    try this._write(out)
-end
-
-mut func _next_serial(): u32: this.serial++
-if this.serial == (0 as u32):
-    this.serial = 1
-end
-ret this.serial
-end
-
-mut func _reply(call: Message, reply: Reply) throw:
-    if call.NoReplyExpected():
-        ret
-    end
-    mut m := Message {
-        kind = MessageKind.MethodReturn, reply_serial = call.serial, destination = call.sender
-    }
-    if reply.error_name != "":
-        m.kind = MessageKind.ErrorReply
-        m.error_name = reply.error_name
-        if reply.error_message != "":
-            m.body.Push(Value { sig = "s", s = reply.error_message })
-        end
-    else:
-        m.body = reply.values
-    end
-    m.serial = this._next_serial()
-    mut data := Vector {} as Vector<u8>
-    try:
-        data = try EncodeMessage(m)
-    catch e:
-        m.kind = MessageKind.ErrorReply
-        m.error_name = "org.freedesktop.DBus.Error.Failed"
-        m.body = Vector {} as Vector<Value>
-        m.body.Push(Value { sig = "s", s = e.message })
-        data = try EncodeMessage(m)
-    end
-    defer data.Free()
-    try this._write(data)
-end
-
-mut func _introspect(path: str): str: mut sb := str.NewBuilder()
-str.BufAppend(
-    sb,
-    "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n<node>\n"
-)
-mut ifaces := Vector {} as Vector<str>
-defer ifaces.Free()
-mut children := Vector {} as Vector<str>
-defer children.Free()
-prefix := path == "/" ? "/" : path + "/"
-each ex in this.exports:
-    if ex.path == path:
-        mut seen := false
-        each name in ifaces:
-            if name == ex.iface:
-                seen = true
-            end
-        end
-        if not seen:
-            ifaces.Push(ex.iface)
-        end
-    else ex.path.StartsWith(prefix):
-        rest := ex.path.Substr(prefix.Len(), ex.path.Len() - prefix.Len())
-        cut := rest.Find("/")
-        child := cut < 0 ? rest : rest.Substr(0, cut)
-        mut seen := false
-        each name in children:
-            if name == child:
-                seen = true
-            end
-        end
-        if not seen:
-            children.Push(child)
-        end
-    end
-end
-str.BufAppend(
-    sb,
-    "  <interface name=\"org.freedesktop.DBus.Introspectable\">\n    <method name=\"Introspect\">\n      <arg name=\"xml_data\" type=\"s\" direction=\"out\"/>\n    </method>\n  </interface>\n  <interface name=\"org.freedesktop.DBus.Peer\">\n    <method name=\"Ping\"/>\n  </interface>\n"
-)
-each name in ifaces:
-    str.BufAppend(sb, "  <interface name=\"" + name + "\">\n")
-    each ex in this.exports:
-        if ex.path == path and ex.iface == name:
-            str.BufAppend(sb, "    <method name=\"" + ex.member + "\"/>\n")
-        end
-    end
-    str.BufAppend(sb, "  </interface>\n")
-end
-each child in children:
-    str.BufAppend(sb, "  <node name=\"" + child + "\"/>\n")
-end
-str.BufAppend(sb, "</node>\n")
-out := str.BufStr(sb)
-str.BufFree(sb)
-ret out
-end
-
-mut func _handle_call(m: Message) throw:
-    if m.iface == peer_interface and m.member == "Ping":
-        try this._reply(m, Reply {})
-        ret
-    end
-    if m.iface == introspectable_interface and m.member == "Introspect":
-        xml := this._introspect(m.path)
-        mut r := Reply {}
-        r.values.Push(Value { sig = "s", s = xml })
-        try this._reply(m, r)
-        r.values.Free()
-        mem.Free(xml as void*)
-        ret
-    end
-    mut known_path := false
-    each ex in this.exports:
-        if ex.path == m.path:
-            known_path = true
-            if ex.member == m.member and (m.iface == "" or m.iface == ex.iface):
-                try this._reply(m, ex.handler(m))
-                ret
-            end
-        end
-    end
-    if known_path:
-        try this._reply(
-            m,
-            Fail(
-                "org.freedesktop.DBus.Error.UnknownMethod",
-                "no method " + m.member + " on interface " + m.iface
+            throw Error.New(_error_kind(reply.error_name), text).WithCode(reply.error_name).Wrap(
+                "dbus"
             )
-        )
-    else:
-        try this._reply(
-            m, Fail("org.freedesktop.DBus.Error.UnknownObject", "no object at path " + m.path)
-        )
-    end
-end
-
-mut func _incoming(timeout_ms: int, want_reply: u32): Message throw:
-    deadline := time.NowMillis() + (timeout_ms as i64)
-    until true:
-        mut m := try this._take()
-        if m.kind == MessageKind.Invalid:
-            left := deadline - time.NowMillis()
-            if left <= 0 and timeout_ms >= 0:
-                ret m
-            end
-            wait := timeout_ms < 0 ? -1 : left as int
-            _got := try this._fill(wait)
-            continue
         end
-        switch m.kind:
-            MessageKind.MethodCall:
-                try this._handle_call(m)
-                FreeMessage(m)
-                break
-            end
-            MessageKind.Signal:
-                if want_reply == (0 as u32):
-                    ret m
-                end
-                this.queue.Push(m)
-                break
-            end
-            else:
-                if want_reply != (0 as u32) and m.reply_serial == want_reply:
-                    ret m
-                end
-                FreeMessage(m)
-            end
-        end
+        ret reply
     end
-    ret Message {}
-end
 
-@en "Dial"
-@fa "اتصال"
-pub static func Dial(address: Address): Bus throw:
-    if not _os_supported():
-        throw Error.New(
-            ErrorKind.Unsupported, "D-Bus is only available on Linux desktops"
-        ).WithCode("dbus.unsupported").Wrap("dbus")
-    end
-    if address.transport != "unix" or (address.path == "" and address.abstract == ""):
-        throw Error.New(
-            ErrorKind.Unsupported, "unsupported transport '" + address.transport + "'"
-        ).OwnMessage().Wrap("dbus")
-    end
-    abstract := address.path == ""
-    name := abstract ? address.abstract : address.path
-    fd := _os_connect(name, abstract)
-    if fd < 0:
-        throw Error.New(
-            ErrorKind.Unavailable, "cannot connect to " + (abstract ? "@" + name : name)
-        ).OwnMessage().Wrap("dbus")
-    end
-    mut bus := Bus { fd = fd }
-    try:
-        try bus._auth()
-        out := try bus.Call(bus_name, bus_path, bus_name, "Hello", Vector {} as Vector<Value>)
-        if out.Len() == 1 and out.Get(0).sig == "s":
-            bus.unique_name = out.Get(0).s
-        end
-    catch e:
-        bus.Close()
-        throw e
-    end
-    ret bus
-end
-
-@en "Close"
-@fa "بستن"
-pub mut func Close(): if this.fd >= 0:
-    _closed := _os_close(this.fd)
-    this.fd = -1
-end
-repeat this.queue.Len() in i:
-    mut m := this.queue.Get(i)
-    FreeMessage(m)
-end
-this.queue.Clear()
-this.rbuf.Clear()
-this.rpos = 0
-end
-
-@en "Send"
-@fa "فرستادن"
-pub mut func Send(m: Message): u32 throw:
-    mut out := m
-    out.serial = this._next_serial()
-    data := try EncodeMessage(out)
-    defer data.Free()
-    try this._write(data)
-    ret out.serial
-end
-
-@en "CallMessage"
-@fa "ارسال با انتظار پاسخ"
-pub mut func CallMessage(m: Message, timeout_ms: int): Message throw:
-    serial := try this.Send(m)
-    if m.NoReplyExpected():
-        ret Message {}
-    end
-    reply := try this._incoming(timeout_ms, serial)
-    if reply.kind == MessageKind.Invalid:
-        throw Error.New(
-            ErrorKind.Timeout, "no reply to " + m.iface + "." + m.member + " in time"
-        ).OwnMessage().WithCode("org.freedesktop.DBus.Error.NoReply").Wrap("dbus")
-    end
-    if reply.kind == MessageKind.ErrorReply:
-        mut text := reply.error_name
-        if reply.body.Len() > 0 and reply.body.Get(0).sig == "s":
-            text = reply.body.Get(0).s
-        end
-        throw Error.New(_error_kind(reply.error_name), text).WithCode(reply.error_name).Wrap(
-            "dbus"
-        )
-    end
-    ret reply
-end
-
-@en "Call"
-@fa "فراخوان متد"
-pub mut func Call(
-    destination: str, path: str, iface: str, member: str, args: Vector<Value>
-): Vector<Value> throw:
-    m := Message {
-        kind = MessageKind.MethodCall,
-        destination = destination,
-        path = path,
-        iface = iface,
-        member = member,
-        body = args
-    }
-    mut reply := try this.CallMessage(m, this.timeout_ms)
-    body := reply.body
-    reply.body = Vector {} as Vector<Value>
-    FreeMessage(reply)
-    ret body
-end
-
-@en "Emit"
-@fa "انتشار"
-pub mut func Emit(path: str, iface: str, member: str, args: Vector<Value>) throw:
-    m := Message {
-        kind = MessageKind.Signal,
-        path = path,
-        iface = iface,
-        member = member,
-        body = args
-    }
-    _serial := try this.Send(m)
-end
-
-@en "GetProperty"
-@fa "خواندن ویژگی"
-pub mut func GetProperty(destination: str, path: str, iface: str, name: str): Value throw:
-    args := _pair(Value { sig = "s", s = iface }, Value { sig = "s", s = name })
-    defer args.Free()
-    out := try this.Call(destination, path, properties_interface, "Get", args)
-    if out.Len() != 1 or out.Get(0).sig != "v":
-        throw _mismatch("variant reply", SignatureOf(out))
-    end
-    ret out.Get(0).items.Get(0)
-end
-
-@en "GetAllProperties"
-@fa "خواندن همه ویژگی ها"
-pub mut func GetAllProperties(destination: str, path: str, iface: str): Value throw:
-    args := _one(Value { sig = "s", s = iface })
-    defer args.Free()
-    out := try this.Call(destination, path, properties_interface, "GetAll", args)
-    if out.Len() != 1 or out.Get(0).sig != "a{sv}":
-        throw _mismatch("a{sv} reply", SignatureOf(out))
-    end
-    ret out.Get(0)
-end
-
-@en "SetProperty"
-@fa "نوشتن ویژگی"
-pub mut func SetProperty(
-    destination: str, path: str, iface: str, name: str, value: Value
-) throw:
-    mut args := _pair(Value { sig = "s", s = iface }, Value { sig = "s", s = name })
-    defer args.Free()
-    args.Push(Variant(value))
-    _out := try this.Call(destination, path, properties_interface, "Set", args)
-end
-
-@en "AddMatch"
-@fa "افزودن قاعده"
-pub mut func AddMatch(rule: str) throw:
-    args := _one(Value { sig = "s", s = rule })
-    defer args.Free()
-    _out := try this.Call(bus_name, bus_path, bus_name, "AddMatch", args)
-end
-
-@en "RemoveMatch"
-@fa "حذف قاعده"
-pub mut func RemoveMatch(rule: str) throw:
-    args := _one(Value { sig = "s", s = rule })
-    defer args.Free()
-    _out := try this.Call(bus_name, bus_path, bus_name, "RemoveMatch", args)
-end
-
-@en "RequestName"
-@fa "درخواست نام"
-pub mut func RequestName(name: str, flags: int): int throw:
-    args := _pair(Value { sig = "s", s = name }, Uint32(flags as u32))
-    defer args.Free()
-    out := try this.Call(bus_name, bus_path, bus_name, "RequestName", args)
-    if out.Len() != 1:
-        throw _mismatch("uint32 reply", SignatureOf(out))
-    end
-    ret (try out.Get(0).Int()) as int
-end
-
-@en "ReleaseName"
-@fa "رها کردن نام"
-pub mut func ReleaseName(name: str): int throw:
-    args := _one(Value { sig = "s", s = name })
-    defer args.Free()
-    out := try this.Call(bus_name, bus_path, bus_name, "ReleaseName", args)
-    if out.Len() != 1:
-        throw _mismatch("uint32 reply", SignatureOf(out))
-    end
-    ret (try out.Get(0).Int()) as int
-end
-
-@en "ListNames"
-@fa "فهرست نام ها"
-pub mut func ListNames(): Vector<str> throw:
-    out := try this.Call(bus_name, bus_path, bus_name, "ListNames", Vector {} as Vector<Value>)
-    if out.Len() != 1 or out.Get(0).sig != "as":
-        throw _mismatch("as reply", SignatureOf(out))
-    end
-    ret out.Get(0).Strings()
-end
-
-@en "Export"
-@fa "صادر کردن"
-pub mut func Export(path: str, iface: str, member: str, handler: func (Message) Reply) throw:
-    if not ValidObjectPath(path) or not ValidInterface(iface) or not ValidMember(member):
-        throw Error.New(
-            ErrorKind.InvalidArgument,
-            "cannot export " + path + " " + iface + "." + member + ": bad name"
-        ).OwnMessage().Wrap("dbus")
-    end
-    this.exports.Push(
-        _Export {
-            path = str.Clone(path),
-            iface = str.Clone(iface),
-            member = str.Clone(member),
-            handler = handler
+    @en "Call"
+    @fa "فراخوان متد"
+    pub mut func Call(
+        destination: str, path: str, iface: str, member: str, args: Vector<Value>
+    ): Vector<Value> throw:
+        m := Message {
+            kind = MessageKind.MethodCall,
+            destination = destination,
+            path = path,
+            iface = iface,
+            member = member,
+            body = args
         }
-    )
-end
-
-@en "Unexport"
-@fa "لغو صادر کردن"
-pub mut func Unexport(path: str): int: mut removed := 0
-
-mut i := 0
-until i < this.exports.Len():
-    if this.exports.Get(i).path == path:
-        this.exports.RemoveAt(i)
-        removed++
-    else:
-        i++
+        mut reply := try this.CallMessage(m, this.timeout_ms)
+        body := reply.body
+        reply.body = Vector {} as Vector<Value>
+        FreeMessage(reply)
+        ret body
     end
-end
-ret removed
-end
 
-@en "OnSignal"
-@fa "هنگام سیگنال"
-pub mut func OnSignal(iface: str, member: str, handler: func (Message)): this.subs.Push(
-    _Sub { iface = str.Clone(iface), member = str.Clone(member), handler = handler }
-)
-end
-
-@en "Next"
-@fa "پیام بعدی"
-pub mut func Next(timeout_ms: int): Message throw:
-    if this.queue.Len() > 0:
-        m := this.queue.Get(0)
-        this.queue.RemoveAt(0)
-        ret m
+    @en "Emit"
+    @fa "انتشار"
+    pub mut func Emit(path: str, iface: str, member: str, args: Vector<Value>) throw:
+        m := Message {
+            kind = MessageKind.Signal, path = path, iface = iface, member = member, body = args
+        }
+        _serial := try this.Send(m)
     end
-    ret try this._incoming(timeout_ms, 0)
-end
 
-@en "Dispatch"
-@fa "پخش"
-pub mut func Dispatch(timeout_ms: int): int throw:
-    mut count := 0
-    mut wait := timeout_ms
-    until true:
-        mut m := try this.Next(wait)
-        if m.kind == MessageKind.Invalid:
-            break
+    @en "GetProperty"
+    @fa "خواندن ویژگی"
+    pub mut func GetProperty(destination: str, path: str, iface: str, name: str): Value throw:
+        args := _pair(Value { sig = "s", s = iface }, Value { sig = "s", s = name })
+        defer args.Free()
+        out := try this.Call(destination, path, properties_interface, "Get", args)
+        if out.Len() != 1 or out.Get(0).sig != "v":
+            throw _mismatch("variant reply", SignatureOf(out))
         end
-        each sub in this.subs:
-            if (sub.iface == "" or sub.iface == m.iface) and
-                (sub.member == "" or sub.member == m.member):
-                sub.handler(m)
-                count++
+        ret out.Get(0).items.Get(0)
+    end
+
+    @en "GetAllProperties"
+    @fa "خواندن همه ویژگی ها"
+    pub mut func GetAllProperties(destination: str, path: str, iface: str): Value throw:
+        args := _one(Value { sig = "s", s = iface })
+        defer args.Free()
+        out := try this.Call(destination, path, properties_interface, "GetAll", args)
+        if out.Len() != 1 or out.Get(0).sig != "a{sv}":
+            throw _mismatch("a{sv} reply", SignatureOf(out))
+        end
+        ret out.Get(0)
+    end
+
+    @en "SetProperty"
+    @fa "نوشتن ویژگی"
+    pub mut func SetProperty(
+        destination: str, path: str, iface: str, name: str, value: Value
+    ) throw:
+        mut args := _pair(Value { sig = "s", s = iface }, Value { sig = "s", s = name })
+        defer args.Free()
+        args.Push(Variant(value))
+        _out := try this.Call(destination, path, properties_interface, "Set", args)
+    end
+
+    @en "AddMatch"
+    @fa "افزودن قاعده"
+    pub mut func AddMatch(rule: str) throw:
+        args := _one(Value { sig = "s", s = rule })
+        defer args.Free()
+        _out := try this.Call(bus_name, bus_path, bus_name, "AddMatch", args)
+    end
+
+    @en "RemoveMatch"
+    @fa "حذف قاعده"
+    pub mut func RemoveMatch(rule: str) throw:
+        args := _one(Value { sig = "s", s = rule })
+        defer args.Free()
+        _out := try this.Call(bus_name, bus_path, bus_name, "RemoveMatch", args)
+    end
+
+    @en "RequestName"
+    @fa "درخواست نام"
+    pub mut func RequestName(name: str, flags: int): int throw:
+        args := _pair(Value { sig = "s", s = name }, Uint32(flags as u32))
+        defer args.Free()
+        out := try this.Call(bus_name, bus_path, bus_name, "RequestName", args)
+        if out.Len() != 1:
+            throw _mismatch("uint32 reply", SignatureOf(out))
+        end
+        ret (try out.Get(0).Int()) as int
+    end
+
+    @en "ReleaseName"
+    @fa "رها کردن نام"
+    pub mut func ReleaseName(name: str): int throw:
+        args := _one(Value { sig = "s", s = name })
+        defer args.Free()
+        out := try this.Call(bus_name, bus_path, bus_name, "ReleaseName", args)
+        if out.Len() != 1:
+            throw _mismatch("uint32 reply", SignatureOf(out))
+        end
+        ret (try out.Get(0).Int()) as int
+    end
+
+    @en "ListNames"
+    @fa "فهرست نام ها"
+    pub mut func ListNames(): Vector<str> throw:
+        out := try this.Call(bus_name, bus_path, bus_name, "ListNames", Vector {} as Vector<Value>)
+        if out.Len() != 1 or out.Get(0).sig != "as":
+            throw _mismatch("as reply", SignatureOf(out))
+        end
+        ret out.Get(0).Strings()
+    end
+
+    @en "Export"
+    @fa "صادر کردن"
+    pub mut func Export(path: str, iface: str, member: str, handler: func (Message) Reply) throw:
+        if not ValidObjectPath(path) or not ValidInterface(iface) or not ValidMember(member):
+            throw Error.New(
+                ErrorKind.InvalidArgument,
+                "cannot export " + path + " " + iface + "." + member + ": bad name"
+            ).OwnMessage().Wrap("dbus")
+        end
+        this.exports.Push(
+            _Export {
+                path = str.Clone(path),
+                iface = str.Clone(iface),
+                member = str.Clone(member),
+                handler = handler
+            }
+        )
+    end
+
+    @en "Unexport"
+    @fa "لغو صادر کردن"
+    pub mut func Unexport(path: str): int:
+        mut removed := 0
+        mut i := 0
+        until i < this.exports.Len():
+            if this.exports.Get(i).path == path:
+                this.exports.RemoveAt(i)
+                removed++
+            else:
+                i++
             end
         end
-        FreeMessage(m)
-        wait = 0
+        ret removed
     end
-    ret count
-end
+
+    @en "OnSignal"
+    @fa "هنگام سیگنال"
+    pub mut func OnSignal(iface: str, member: str, handler: func (Message)):
+        this.subs.Push(
+            _Sub { iface = str.Clone(iface), member = str.Clone(member), handler = handler }
+        )
+    end
+
+    @en "Next"
+    @fa "پیام بعدی"
+    pub mut func Next(timeout_ms: int): Message throw:
+        if this.queue.Len() > 0:
+            m := this.queue.Get(0)
+            this.queue.RemoveAt(0)
+            ret m
+        end
+        ret try this._incoming(timeout_ms, 0)
+    end
+
+    @en "Dispatch"
+    @fa "پخش"
+    pub mut func Dispatch(timeout_ms: int): int throw:
+        mut count := 0
+        mut wait := timeout_ms
+        until true:
+            mut m := try this.Next(wait)
+            if m.kind == MessageKind.Invalid:
+                break
+            end
+            each sub in this.subs:
+                if (sub.iface == "" or sub.iface == m.iface) and (sub.member == "" or sub.member == m.member):
+                    sub.handler(m)
+                    count++
+                end
+            end
+            FreeMessage(m)
+            wait = 0
+        end
+        ret count
+    end
 end
 
 func _push_text(out &: Vector<u8>, text: str):
@@ -731,9 +735,7 @@ func _open(addresses: Vector<Address>, what: str): Bus throw:
             last = e.message
         end
     end
-    throw Error.New(
-        ErrorKind.Unavailable, "cannot open the " + what + " bus: " + last
-    ).OwnMessage().Wrap(
+    throw Error.New(ErrorKind.Unavailable, "cannot open the " + what + " bus: " + last).OwnMessage().Wrap(
         "dbus"
     )
 end

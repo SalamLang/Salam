@@ -29,6 +29,8 @@ const SRV_MODE_NATIVE := 2
 
 mut g_srv_mode := 0
 
+mut g_srv_prog := 0
+
 mut g_srv_ssr := "ssr"
 
 mut g_srv_json := "json"
@@ -379,34 +381,173 @@ func srv_lit_field(a &: at.Ast, lit: int, name: str): int:
     ret 0
 end
 
+func srv_find_plain(a &: at.Ast, name: str): int:
+    mut found := 0
+    mut count := 0
+    repeat at.ChildCount(a, g_srv_prog) in i:
+        did := at.Child(a, g_srv_prog, i)
+        d := at.Get(a, did)
+        if d.kind == at.AST_FUNC_DEF and str.Equals(d.name, name):
+            count++
+            found = did
+        end
+    end
+    if count != 1 or at.At(a, found).a == 0 or at.At(a, found).is_extern or at.TyparamCount(a, found) > 0:
+        ret 0
+    end
+    ret found
+end
+
+func srv_local_lit(a &: at.Ast, body: int, name: str, names: Vector<str>): int:
+    mut decl := 0
+    mut count := 0
+    mut decls := Vector {} as Vector<int>
+    defer decls.Free()
+    srv_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    repeat decls.Len() in i:
+        if str.Equals(at.At(a, decls.Get(i)).name, name):
+            count++
+            decl = decls.Get(i)
+        end
+    end
+    if count != 1:
+        ret 0
+    end
+    mut init := at.At(a, decl).a
+    if init != 0 and at.KindOf(a, init) == at.AST_CAST:
+        init = at.At(a, init).a
+    end
+    if init == 0 or at.KindOf(a, init) != at.AST_STRUCT_LIT:
+        ret 0
+    end
+    mut pm := HashMap {} as HashMap<int, int>
+    defer pm.Free()
+    su_par_build(a, body, 0, pm)
+    mut refs := Vector {} as Vector<int>
+    defer refs.Free()
+    su_collect_refs(a, body, name, refs)
+    repeat refs.Len() in i:
+        r := refs.Get(i)
+        if su_in_lambda(a, pm, r):
+            ret 0
+        end
+        q := su_parent(pm, r)
+        if q == 0:
+            ret 0
+        end
+        if at.KindOf(a, q) == at.AST_RETURN:
+            continue
+        end
+        if at.KindOf(a, q) != at.AST_MEMBER or at.At(a, q).a != r:
+            ret 0
+        end
+        mut is_str := false
+        repeat names.Len() in k:
+            if str.Equals(names.Get(k), at.At(a, q).name):
+                is_str = true
+            end
+        end
+        if is_str and not srv_field_use_ok(a, pm, q):
+            ret 0
+        end
+    end
+    ret init
+end
+
+func srv_collect_kind(a &: at.Ast, nid: int, kind: int, out &: Vector<int>):
+    if nid == 0:
+        ret
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_LAMBDA or n.kind == at.AST_FUNC_DEF:
+        ret
+    end
+    if n.kind == kind:
+        out.Push(nid)
+    end
+    srv_collect_kind(a, n.a, kind, out)
+    srv_collect_kind(a, n.b, kind, out)
+    srv_collect_kind(a, n.c, kind, out)
+    srv_collect_kind(a, n.d, kind, out)
+    repeat n.list.Len() in i:
+        srv_collect_kind(a, n.list.Get(i), kind, out)
+    end
+end
+
+func srv_value_fields(
+    s &: Sema, a &: at.Ast, body: int, v: int, names: Vector<str>, depth: int, out &: Vector<bool>
+): bool:
+    if v == 0:
+        ret false
+    end
+    n := at.At(a, v)
+    mut lit := 0
+    if n.kind == at.AST_STRUCT_LIT:
+        lit = v
+    else n.kind == at.AST_IDENTIFIER:
+        lit = srv_local_lit(a, body, n.name, names)
+    else n.kind == at.AST_CALL and depth < 4:
+        callee := n.a
+        if callee == 0 or at.KindOf(a, callee) != at.AST_IDENTIFIER:
+            ret false
+        end
+        f := srv_find_plain(a, at.At(a, callee).name)
+        if f == 0:
+            ret false
+        end
+        ret srv_ret_fields(s, a, at.At(a, f).a, names, depth + 1, out)
+    end
+    if lit == 0:
+        ret false
+    end
+    repeat names.Len() in k:
+        out.Push(srv_fresh_text(a, srv_lit_field(a, lit, names.Get(k))))
+    end
+    ret true
+end
+
+func srv_ret_fields(
+    s &: Sema, a &: at.Ast, body: int, names: Vector<str>, depth: int, fresh &: Vector<bool>
+): bool:
+    mut rets := Vector {} as Vector<int>
+    defer rets.Free()
+    mut ok := true
+    srv_collect_returns(a, body, rets, ok)
+    if rets.Len() == 0:
+        ret false
+    end
+    fresh.Clear()
+    repeat names.Len():
+        fresh.Push(true)
+    end
+    repeat rets.Len() in i:
+        mut one := Vector {} as Vector<bool>
+        defer one.Free()
+        if not srv_value_fields(s, a, body, at.At(a, rets.Get(i)).a, names, depth, one) or one.Len() != names.Len():
+            ret false
+        end
+        repeat names.Len() in k:
+            if not one.Get(k):
+                fresh.Set(k, false)
+            end
+        end
+    end
+    ret true
+end
+
 func srv_result_fresh_fields(s &: Sema, a &: at.Ast, body: int, rtype: int, out &: Vector<str>):
     mut names := Vector {} as Vector<str>
     defer names.Free()
     if not srv_flat_str_fields(s, rtype, names):
         ret
     end
-    mut rets := Vector {} as Vector<int>
-    defer rets.Free()
-    mut ok := true
-    srv_collect_returns(a, body, rets, ok)
-    if rets.Len() == 0:
+    mut fresh := Vector {} as Vector<bool>
+    defer fresh.Free()
+    if not srv_ret_fields(s, a, body, names, 0, fresh):
         ret
     end
-    repeat rets.Len() in i:
-        v := at.At(a, rets.Get(i)).a
-        if v == 0 or at.KindOf(a, v) != at.AST_STRUCT_LIT:
-            ret
-        end
-    end
     repeat names.Len() in k:
-        mut fresh := true
-        repeat rets.Len() in j:
-            lit := at.At(a, rets.Get(j)).a
-            if not srv_fresh_text(a, srv_lit_field(a, lit, names.Get(k))):
-                fresh = false
-            end
-        end
-        if fresh:
+        if fresh.Get(k):
             out.Push(names.Get(k))
         end
     end
@@ -443,7 +584,36 @@ func srv_field_use_ok(a &: at.Ast, pm &: HashMap<int, int>, m: int): bool:
     ret false
 end
 
-func srv_struct_param_read_only(a &: at.Ast, body: int, name: str, strs: Vector<str>): bool:
+func srv_param_forwarded(a &: at.Ast, call: int, arg: int, strs: Vector<str>, depth: int): bool:
+    if depth >= 3:
+        ret false
+    end
+    callee := at.At(a, call).a
+    if callee == 0 or at.KindOf(a, callee) != at.AST_IDENTIFIER:
+        ret false
+    end
+    f := srv_find_plain(a, at.At(a, callee).name)
+    if f == 0:
+        ret false
+    end
+    mut j := -1
+    repeat at.ChildCount(a, call) in i:
+        if at.Child(a, call, i) == arg:
+            j = i
+        end
+    end
+    fv := at.At(a, f)
+    if j < 0 or at.ChildCount(a, call) != fv.list.Len():
+        ret false
+    end
+    pn := at.At(a, fv.list.Get(j))
+    if pn.is_ref or pn.is_variadic:
+        ret false
+    end
+    ret srv_struct_param_read_only(a, fv.a, pn.name, strs, depth + 1)
+end
+
+func srv_struct_param_read_only(a &: at.Ast, body: int, name: str, strs: Vector<str>, depth: int): bool:
     if body == 0:
         ret false
     end
@@ -459,6 +629,12 @@ func srv_struct_param_read_only(a &: at.Ast, body: int, name: str, strs: Vector<
             ret false
         end
         m := su_parent(pm, r)
+        if m != 0 and at.KindOf(a, m) == at.AST_CALL and at.At(a, m).a != r:
+            if srv_param_forwarded(a, m, r, strs, depth):
+                continue
+            end
+            ret false
+        end
         if m == 0 or at.KindOf(a, m) != at.AST_MEMBER or at.At(a, m).a != r:
             ret false
         end
@@ -566,7 +742,7 @@ func srv_wrapper_source(s &: Sema, a &: at.Ast, fid: int, idx: int): str:
         mut squal := false
         if not text and not optext and not listed and not srv_param_default_present(s, sg.params.Get(i)):
             squal = srv_flat_str_fields(s, sg.params.Get(i), sfields) and srv_struct_param_read_only(
-                a, fn.a, pn, sfields
+                a, fn.a, pn, sfields, 0
             )
         end
         if squal:
@@ -1186,6 +1362,7 @@ func server_funcs_generate(s &: Sema, a &: at.Ast, program: int):
     if s.in_pkg:
         ret
     end
+    g_srv_prog = program
     funcs := srv_top_funcs(a, program)
     if funcs.Len() == 0:
         ret

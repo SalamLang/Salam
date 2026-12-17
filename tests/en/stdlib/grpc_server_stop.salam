@@ -1,0 +1,108 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import grpc
+import net.http2
+import compress
+import mem
+
+mut fell := 0
+
+mut fell_code := 0
+
+func echo(c: i64):
+    mut ok := false
+    text := grpc.RecvStr(c, ok)
+    reply := "echo " + text
+    grpc.SendStr(c, reply)
+    mem.Free(reply as void*)
+    mem.Free(text as void*)
+end
+
+func fallback(c: i64):
+    fell++
+    fell_code = grpc.CallStatus(c).code
+end
+
+func slow(c: i64):
+    mut ok := true
+    until ok:
+        mut m := grpc.Recv(c, ok)
+        compress.BufFree(m)
+    end
+    grpc.SetStatus(c, grpc.GRPC_ABORTED, "the stream was cut")
+end
+
+func show(label: str, ch &: grpc.Channel, path: str, text: str):
+    mut st := grpc.Status {}
+    answer := grpc.UnaryCallStr(ch, path, text, st)
+    println label, "->", answer, "|", st.code, st.message
+end
+
+func main:
+    grpc.RegisterMethod("/t.S/Echo", echo)
+    grpc.RegisterStreamMethod("/t.S/Slow", slow, true, false)
+    grpc.RegisterFallback(fallback)
+    mut s := grpc.NewServer(0)
+    s.max_conns = 1
+    println "background:", grpc.ServeBackground(s), s.state != 0, s.running
+    println "again:", grpc.ServeBackground(s)
+    mut ch1 := grpc.Dial("127.0.0.1", grpc.Port(s))
+    grpc.SetTimeout(ch1, 5000)
+    show("one", ch1, "/t.S/Echo", "first")
+    mut ch2 := grpc.Dial("127.0.0.1", grpc.Port(s))
+    grpc.SetTimeout(ch2, 5000)
+    mut st2 := grpc.Status {}
+    _ := grpc.UnaryCallStr(ch2, "/t.S/Echo", "second", st2)
+    println "over the cap:", st2.code == grpc.GRPC_UNAVAILABLE
+    grpc.CloseChannel(ch2)
+    show("missing", ch1, "/t.S/Missing", "x")
+    println "fallback runs:", fell, "it saw code", fell_code
+    show("two", ch1, "/t.S/Echo", "again")
+    println "graceful stop:", grpc.Shutdown(s, 3000), s.state == 0, s.running
+    mut st3 := grpc.Status {}
+    _ := grpc.UnaryCallStr(ch1, "/t.S/Echo", "late", st3)
+    println "after stop:", st3.code == grpc.GRPC_UNAVAILABLE
+    grpc.CloseChannel(ch1)
+
+    mut s2 := grpc.NewServer(0)
+    println "second server:", grpc.ServeBackground(s2)
+    mut ch3 := grpc.Dial("127.0.0.1", grpc.Port(s2))
+    grpc.SetTimeout(ch3, 5000)
+    sid := grpc.StartCall(ch3, "/t.S/Slow", grpc.NewMetadata())
+    mut part := compress.BufFromStr("part")
+    println "sent part:", grpc.SendMessage(ch3, sid, part, false)
+    compress.BufFree(part)
+    println "forced stop is not clean:", grpc.Shutdown(s2, 300) == false
+    println "stream ends with:", grpc.FinishCall(ch3, sid).code == grpc.GRPC_UNAVAILABLE
+    grpc.CloseChannel(ch3)
+    println "stop twice:", grpc.Shutdown(s2, 0)
+
+    table := http2.NewDynTable(4096)
+    println "plain table owns its strings:", table.owns
+    mut conn := http2.NewConn(http2.PlainTransport(-1), false)
+    println "connection tables own their strings:", conn.enc.owns, conn.dec.owns
+    one := http2.NextStreamId(conn)
+    two := http2.NextStreamId(conn)
+    println "streams:", http2.StreamCount(conn)
+    println "release:",
+        http2.ReleaseStream(conn, one),
+        http2.ReleaseStream(conn, one),
+        http2.StreamCount(conn)
+    println "left:", http2.StreamAt(conn, two).id == two
+    http2.CloseConn(conn)
+    println "after close:", http2.StreamCount(conn)
+    grpc.ResetMethods()
+end

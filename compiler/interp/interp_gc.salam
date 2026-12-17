@@ -15,54 +15,73 @@ package interp
 
 func gc_st_put(ip &: Interp, s: SStruct): int:
     ip.gc_new++
+    ip.gc_serial++
+    mut s2 := s
+    s2.gen = ip.gc_serial
     if ip.sts_free.Len() > 0:
         id := ip.sts_free.Pop()
-        ip.sts.Set(id, s)
+        ip.sts.Set(id, s2)
         ret id
     end
-    ip.sts.Push(s)
+    ip.sts.Push(s2)
     ret ip.sts.Len() - 1
 end
 
 func gc_arr_put(ip &: Interp, ar: Arr): int:
     ip.gc_new++
+    ip.gc_serial++
+    mut ar2 := ar
+    ar2.gen = ip.gc_serial
     if ip.arrs_free.Len() > 0:
         id := ip.arrs_free.Pop()
-        ip.arrs.Set(id, ar)
+        ip.arrs.Set(id, ar2)
         ret id
     end
-    ip.arrs.Push(ar)
+    ip.arrs.Push(ar2)
     ret ip.arrs.Len() - 1
 end
 
 func gc_map_put(ip &: Interp, m: SMap): int:
     ip.gc_new++
+    ip.gc_serial++
+    mut m2 := m
+    m2.gen = ip.gc_serial
     if ip.maps_free.Len() > 0:
         id := ip.maps_free.Pop()
-        ip.maps.Set(id, m)
+        ip.maps.Set(id, m2)
         ret id
     end
-    ip.maps.Push(m)
+    ip.maps.Push(m2)
     ret ip.maps.Len() - 1
 end
 
 func gc_var_put(ip &: Interp, v: SVariant): int:
     ip.gc_new++
+    ip.gc_serial++
+    mut v2 := v
+    v2.gen = ip.gc_serial
     if ip.vars_free.Len() > 0:
         id := ip.vars_free.Pop()
-        ip.variants.Set(id, v)
+        ip.variants.Set(id, v2)
         ret id
     end
-    ip.variants.Push(v)
+    ip.variants.Push(v2)
     ret ip.variants.Len() - 1
 end
 
 func gc_safe(ip &: Interp): bool:
-    ret ip.tw_depth == 0
+    if ip.tw_depth != 0:
+        ret false
+    end
+    ret not (g_threads_on and ip.tree_live > 0)
 end
 
 func vm_tw_leave(ip &: Interp):
     ip.tw_depth--
+end
+
+func tree_leave(ip &: Interp):
+    ip.tree_live--
 end
 
 func gc_flags(n: int): Vector<bool>:
@@ -86,6 +105,45 @@ func gc_push_all(work &: Vector<Value>, vals: Vector<Value>):
     end
 end
 
+func gc_push_old(
+    ip &: Interp,
+    work &: Vector<Value>,
+    fs: Vector<bool>,
+    fa: Vector<bool>,
+    fm: Vector<bool>,
+    fv: Vector<bool>,
+    lowgen: int
+):
+    mut i := 1
+    until i < ip.sts.Len():
+        if not fs.Get(i) and ip.sts.Ref(i).gen < lowgen:
+            work.Push(Value { kind = VAL_STRUCT, id = i })
+        end
+        i++
+    end
+    i = 1
+    until i < ip.arrs.Len():
+        if not fa.Get(i) and ip.arrs.Ref(i).gen < lowgen:
+            work.Push(Value { kind = VAL_ARRAY, id = i })
+        end
+        i++
+    end
+    i = 1
+    until i < ip.maps.Len():
+        if not fm.Get(i) and ip.maps.Ref(i).gen < lowgen:
+            work.Push(Value { kind = VAL_MAP, id = i })
+        end
+        i++
+    end
+    i = 1
+    until i < ip.variants.Len():
+        if not fv.Get(i) and ip.variants.Ref(i).gen < lowgen:
+            work.Push(Value { kind = VAL_VARIANT, id = i })
+        end
+        i++
+    end
+end
+
 func gc_collect(ip &: Interp):
     mut ms := gc_flags(ip.sts.Len())
     mut ma := gc_flags(ip.arrs.Len())
@@ -97,6 +155,30 @@ func gc_collect(ip &: Interp):
     defer mv.Free()
     mut work := Vector {} as Vector<Value>
     defer work.Free()
+    mut fs := gc_flags(ip.sts.Len())
+    mut fa := gc_flags(ip.arrs.Len())
+    mut fm := gc_flags(ip.maps.Len())
+    mut fv := gc_flags(ip.variants.Len())
+    defer fs.Free()
+    defer fa.Free()
+    defer fm.Free()
+    defer fv.Free()
+    repeat ip.sts_free.Len() in q0:
+        fs.Set(ip.sts_free.Get(q0), true)
+    end
+    repeat ip.arrs_free.Len() in q1:
+        fa.Set(ip.arrs_free.Get(q1), true)
+    end
+    repeat ip.maps_free.Len() in q2:
+        fm.Set(ip.maps_free.Get(q2), true)
+    end
+    repeat ip.vars_free.Len() in q3:
+        fv.Set(ip.vars_free.Get(q3), true)
+    end
+    lowgen := ip.gc_floor
+    if lowgen > 0:
+        gc_push_old(ip, work, fs, fa, fm, fv, lowgen)
+    end
     repeat ip.envs.Len() in ei:
         gc_push_all(work, ip.envs.Ref(ei).vals)
     end
@@ -156,11 +238,6 @@ func gc_collect(ip &: Interp):
             end
         end
     end
-    mut fs := gc_flags(ip.sts.Len())
-    defer fs.Free()
-    repeat ip.sts_free.Len() in q0:
-        fs.Set(ip.sts_free.Get(q0), true)
-    end
     mut live := 0
     mut si := 1
     until si < ip.sts.Len():
@@ -175,11 +252,6 @@ func gc_collect(ip &: Interp):
         end
         si++
     end
-    mut fa := gc_flags(ip.arrs.Len())
-    defer fa.Free()
-    repeat ip.arrs_free.Len() in q1:
-        fa.Set(ip.arrs_free.Get(q1), true)
-    end
     mut ai := 1
     until ai < ip.arrs.Len():
         if ma.Get(ai):
@@ -191,11 +263,6 @@ func gc_collect(ip &: Interp):
             ip.arrs_free.Push(ai)
         end
         ai++
-    end
-    mut fm := gc_flags(ip.maps.Len())
-    defer fm.Free()
-    repeat ip.maps_free.Len() in q2:
-        fm.Set(ip.maps_free.Get(q2), true)
     end
     mut mi := 1
     until mi < ip.maps.Len():
@@ -211,11 +278,6 @@ func gc_collect(ip &: Interp):
             ip.maps_free.Push(mi)
         end
         mi++
-    end
-    mut fv := gc_flags(ip.variants.Len())
-    defer fv.Free()
-    repeat ip.vars_free.Len() in q3:
-        fv.Set(ip.vars_free.Get(q3), true)
     end
     mut vi := 1
     until vi < ip.variants.Len():

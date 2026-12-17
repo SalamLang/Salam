@@ -161,7 +161,10 @@ $cerrs"
             return
         fi
         acode=$(directive "$jobdir/main.salam" 'EXPECT|انتظار|توقع' | head -1 | cut -d' ' -f1)
-        out=$( (cd "$jobdir" && "$SALAM_ABS" check main.salam --no-color --lang="$lang" 2>&1; echo "salam-check-rc=$?") | tr -d '\r')
+        out=$( (
+            cd "$jobdir" && "$SALAM_ABS" check main.salam --no-color --lang="$lang" 2>&1
+            echo "salam-check-rc=$?"
+        ) | tr -d '\r')
         arc=$(printf '%s\n' "$out" | sed -n 's/^salam-check-rc=//p' | tail -1)
         afail=""
         msgs=$(directive "$jobdir/main.salam" 'EXPECT-MSG|انتظار پیام')

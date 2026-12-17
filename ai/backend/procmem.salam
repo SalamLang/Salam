@@ -1,0 +1,159 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package aiprocmem
+
+import io
+import mem
+import os
+import str
+import time
+import encoding.json
+
+const LOG_FILE := "/tmp/salam-ai-memory.log"
+const PART_FILE := "/tmp/salam-ai-memory.log.tmp"
+const KEEP := 100
+const DAY := 86400
+
+func free_str(s: str):
+    if s.Len() > 0:
+        mem.Free(s as void*)
+    end
+end
+
+func free_all(items: Vector<str>):
+    each s in items:
+        free_str(s)
+    end
+    items.Free()
+end
+
+func entry_json(f: Vector<str>): str:
+    mut e := Vector {} as Vector<str>
+    e.Push(json.MemberInt("at", f.Get(0).ToInt() as i64))
+    e.Push(json.MemberInt("rss_mb", f.Get(1).ToInt() as i64))
+    e.Push(json.MemberInt("requests", f.Get(2).ToInt() as i64))
+    e.Push(json.MemberInt("turns", f.Get(3).ToInt() as i64))
+    out := json.Object(e)
+    free_all(e)
+    ret out
+end
+
+pub func RssMb(): int:
+    data := io.ReadFile("/proc/self/status")
+    if data.Len() == 0:
+        ret 0
+    end
+    at := data.Find("VmRSS:")
+    mut mb := 0
+    if at >= 0:
+        rest := data.Substr(at + 6, data.Len() - at - 6)
+        nl := rest.Find("\n")
+        stop := nl >= 0 ? nl : rest.Len()
+        line := rest.Substr(0, stop)
+        trimmed := str.Trim(line)
+        num := str.Trim(str.TrimSuffix(trimmed, "kB"))
+        mb = num.ToInt() / 1024
+        free_str(num)
+        free_str(trimmed)
+        free_str(line)
+        free_str(rest)
+    end
+    free_str(data)
+    ret mb
+end
+
+pub func Record(mb: int, requests: int, turns: int):
+    old := io.ReadFile(LOG_FILE)
+    mut b := str.NewBuilder()
+    if old.Len() > 0:
+        lines := old.Split("\n")
+        mut first := lines.Len() - (KEEP - 1)
+        if first < 0:
+            first = 0
+        end
+        mut i := first
+        until i < lines.Len():
+            line := lines.Get(i)
+            if line.Len() > 0:
+                str.BufAppend(b, line)
+                str.BufAppendChar(b, 10)
+            end
+            i++
+        end
+        free_all(lines)
+        free_str(old)
+    end
+    str.BufAppendInt(b, time.Now())
+    str.BufAppendChar(b, 32)
+    str.BufAppendInt(b, mb as i64)
+    str.BufAppendChar(b, 32)
+    str.BufAppendInt(b, requests as i64)
+    str.BufAppendChar(b, 32)
+    str.BufAppendInt(b, turns as i64)
+    str.BufAppendChar(b, 10)
+    whole := str.BufStr(b)
+    if io.WriteFile(PART_FILE, whole) == whole.Len():
+        _m := os.Move(PART_FILE, LOG_FILE)
+    end
+    free_str(whole)
+    str.BufFree(b)
+end
+
+pub func Json(): str:
+    now := time.Now() as int
+    data := io.ReadFile(LOG_FILE)
+    mut day := 0
+    mut total := 0
+    mut recent := Vector {} as Vector<str>
+    if data.Len() > 0:
+        lines := data.Split("\n")
+        each line in lines:
+            if line.Len() == 0:
+                continue
+            end
+            f := line.Split(" ")
+            if f.Len() >= 4:
+                total++
+                if now - f.Get(0).ToInt() < DAY:
+                    day++
+                end
+                recent.Push(entry_json(f))
+            end
+            free_all(f)
+        end
+        free_all(lines)
+        free_str(data)
+    end
+    mut shown := Vector {} as Vector<str>
+    mut i := recent.Len() - 10
+    if i < 0:
+        i = 0
+    end
+    until i < recent.Len():
+        shown.Push(recent.Get(i))
+        i++
+    end
+    arr := json.Array(shown)
+    shown.Free()
+    mut m := Vector {} as Vector<str>
+    m.Push(json.MemberInt("rss_mb", RssMb() as i64))
+    m.Push(json.MemberInt("restarts_24h", day as i64))
+    m.Push(json.MemberInt("restarts_logged", total as i64))
+    m.Push(json.MemberRaw("recent", arr))
+    out := json.Object(m)
+    free_all(m)
+    free_str(arr)
+    free_all(recent)
+    ret out
+end

@@ -24,6 +24,7 @@ work=$(mktemp -d)
 pid=""
 cleanup() {
     [ -z "$pid" ] || kill "$pid" 2>/dev/null
+    [ -z "${SALAM_KEEP:-}" ] || cp "$work"/vg*.log "$SALAM_KEEP" 2>/dev/null
     rm -rf "$work"
 }
 trap cleanup EXIT INT TERM
@@ -40,11 +41,17 @@ if [ "$lang" = fa ]; then
     call_weigh='وییگه {"args":{"پ":{"نام":"abc","اگی":2}}}'
     call_pick='پیکک {"args":{"وورد":"w","یکسترا":"e"}}'
     call_pick_one='پیکک {"args":{"وورد":"w"}}'
+    call_local='لوکال {"args":{"ن":3}}'
+    call_chain='کهاین {"args":{"ن":3}}'
+    call_forward='پیشرو {"args":{"پ":{"نام":"abc","اگی":2}}}'
 else
     call_make='Make {"args":{"n":3}}'
     call_weigh='Weigh {"args":{"p":{"name":"abc","age":2}}}'
     call_pick='Pick {"args":{"word":"w","extra":"e"}}'
     call_pick_one='Pick {"args":{"word":"w"}}'
+    call_local='Local {"args":{"n":3}}'
+    call_chain='Chain {"args":{"n":3}}'
+    call_forward='Forward {"args":{"p":{"name":"abc","age":2}}}'
 fi
 
 lost() {
@@ -67,7 +74,7 @@ lost() {
     i=0
     while [ "$i" -lt "$count" ]; do
         curl -s -m 20 -o /dev/null "http://127.0.0.1:$port/"
-        for call in "$call_make" "$call_weigh" "$call_pick" "$call_pick_one"; do
+        for call in "$call_make" "$call_weigh" "$call_pick" "$call_pick_one" "$call_local" "$call_chain" "$call_forward"; do
             curl -s -m 20 -o /dev/null -H "X-Salam-Token: $token" -H "Content-Type: application/json" \
                 --data "${call#* }" "http://127.0.0.1:$port/_salam/fn/${call%% *}"
         done

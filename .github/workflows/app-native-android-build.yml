@@ -25,6 +25,13 @@ jobs:
         compiler/mobile/android/*
         compiler/nativelink/*
         compiler/driver/driver_native*
+        compiler/driver/driver_lib.salam
+        compiler/driver/driver_api_llvm.salam
+        compiler/llvmgen/llvm_debug.salam
+        compiler/driver/driver_link.salam
+        std/db/sqlite/*
+        tests/en/ui/android_sqlite.salam
+        tools/bash/stage-mobile.sh
         .github/workflows/_changes.yml
         .github/workflows/app-native-android-build.yml
   build:
@@ -158,6 +165,29 @@ jobs:
             --out "$RUNNER_TEMP/smoke-nondk" --abi x86_64 --id app.salam.smokenondk
           test -s "$RUNNER_TEMP/smoke-nondk/app.apk"
 
+      - name: Build the smoke page with LLVM and no NDK
+        env:
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          for spec in 24:x86_64:llvm 15:x86:llvm15; do
+            api=${spec%%:*}
+            rest=${spec#*:}
+            abi=${rest%%:*}
+            tag=${rest#*:}
+            env -u ANDROID_NDK_HOME -u ANDROID_NDK_ROOT -u ANDROID_NDK -u ANDROID_SDK_ROOT \
+              ANDROID_HOME="$RUNNER_TEMP/nohome" HOME="$RUNNER_TEMP/nohome" \
+              SALAM="$RUNNER_TEMP/salam-head" SALAM_ANDROID_SYSROOT="$RUNNER_TEMP/android-sysroot" \
+              sh tools/bash/build-android-app.sh compiler/mobile/host/ios/smoke.salam --llvm \
+              --out "$RUNNER_TEMP/smoke-$tag" --abi "$abi" --min-sdk "$api" --target-sdk "$api" --id "app.salam.smoke$tag"
+            lib="$RUNNER_TEMP/smoke-$tag/project/app/src/main/jniLibs/$abi/libsalamapp.so"
+            readelf -d "$lib" | grep -q INIT_ARRAY
+            if readelf -d "$lib" | grep -q TEXTREL; then
+              echo "text relocations in $lib" >&2
+              exit 1
+            fi
+          done
+
       - name: Build the smoke page for Android 4.0 and 5.0
         env:
           SALAM_STD: ${{ github.workspace }}/std
@@ -174,6 +204,33 @@ jobs:
             test -s "$RUNNER_TEMP/smoke-api$api/app.apk"
           done
 
+      - name: Build the SQLite page with no NDK
+        env:
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          for spec in 15:x86 21:x86_64; do
+            api=${spec%%:*}
+            abi=${spec##*:}
+            env -u ANDROID_NDK_HOME -u ANDROID_NDK_ROOT -u ANDROID_NDK -u ANDROID_SDK_ROOT \
+              ANDROID_HOME="$RUNNER_TEMP/nohome" HOME="$RUNNER_TEMP/nohome" \
+              SALAM="$RUNNER_TEMP/salam-head" SALAM_ANDROID_SYSROOT="$RUNNER_TEMP/android-sysroot" \
+              sh tools/bash/build-android-app.sh tests/en/ui/android_sqlite.salam --native \
+              --out "$RUNNER_TEMP/sqlite-api$api" --abi "$abi" --min-sdk "$api" --target-sdk "$api" --id "app.salam.sqlite$api"
+            test -s "$RUNNER_TEMP/sqlite-api$api/app.apk"
+          done
+
+      - name: Build the SQLite page for Android 4.0 on ARM with the NDK
+        env:
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          SALAM="$RUNNER_TEMP/salam-head" XDG_CACHE_HOME="$RUNNER_TEMP/cache" \
+            sh tools/bash/build-android-app.sh tests/en/ui/android_sqlite.salam --native \
+            --out "$RUNNER_TEMP/sqlite-arm15" --abi armeabi-v7a --min-sdk 15 --target-sdk 15 --id app.salam.sqlitearm
+          test -s "$RUNNER_TEMP/sqlite-arm15/app.apk"
+          test -d "$RUNNER_TEMP/cache/salam/android-sysroot/sysroot/usr/lib/arm-linux-androideabi/14"
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
@@ -188,6 +245,7 @@ jobs:
           SMOKE_OUT: ${{ runner.temp }}/smoke-result
           NATIVE_APK: ${{ runner.temp }}/smoke-native/app.apk
           NONDK_APK: ${{ runner.temp }}/smoke-nondk/app.apk
+          LLVM_APK: ${{ runner.temp }}/smoke-llvm/app.apk
         with:
           api-level: 34
           arch: x86_64
@@ -197,30 +255,39 @@ jobs:
             sh tools/bash/android-smoke.sh "$SMOKE_APK" app.salam.smoke "$SMOKE_OUT"
             sh tools/bash/android-smoke.sh "$NATIVE_APK" app.salam.smokenative "$SMOKE_OUT-native"
             sh tools/bash/android-smoke.sh "$NONDK_APK" app.salam.smokenondk "$SMOKE_OUT-nondk"
+            sh tools/bash/android-smoke.sh "$LLVM_APK" app.salam.smokellvm "$SMOKE_OUT-llvm"
 
       - name: Tap the page on Android 4.0
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         env:
           OLD_APK: ${{ runner.temp }}/smoke-api15/app.apk
           OLD_OUT: ${{ runner.temp }}/smoke-result-api15
+          LLVM_APK: ${{ runner.temp }}/smoke-llvm15/app.apk
+          SQLITE_APK: ${{ runner.temp }}/sqlite-api15/app.apk
         with:
           api-level: 15
           arch: x86
           target: default
           disable-animations: false
-          script: sh tools/bash/android-smoke.sh "$OLD_APK" app.salam.smoke15 "$OLD_OUT"
+          script: |
+            sh tools/bash/android-smoke.sh "$OLD_APK" app.salam.smoke15 "$OLD_OUT"
+            sh tools/bash/android-smoke.sh "$LLVM_APK" app.salam.smokellvm15 "$OLD_OUT-llvm"
+            sh tools/bash/android-smoke.sh "$SQLITE_APK" app.salam.sqlite15 "$OLD_OUT-sqlite"
 
       - name: Tap the page on Android 5.0
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         env:
           OLD_APK: ${{ runner.temp }}/smoke-api21/app.apk
           OLD_OUT: ${{ runner.temp }}/smoke-result-api21
+          SQLITE_APK: ${{ runner.temp }}/sqlite-api21/app.apk
         with:
           api-level: 21
           arch: x86_64
           target: default
           disable-animations: true
-          script: sh tools/bash/android-smoke.sh "$OLD_APK" app.salam.smoke21 "$OLD_OUT"
+          script: |
+            sh tools/bash/android-smoke.sh "$OLD_APK" app.salam.smoke21 "$OLD_OUT"
+            sh tools/bash/android-smoke.sh "$SQLITE_APK" app.salam.sqlite21 "$OLD_OUT-sqlite"
 
       - name: Upload the screenshot
         if: always()
@@ -231,6 +298,10 @@ jobs:
             ${{ runner.temp }}/smoke-result
             ${{ runner.temp }}/smoke-result-native
             ${{ runner.temp }}/smoke-result-nondk
+            ${{ runner.temp }}/smoke-result-llvm
+            ${{ runner.temp }}/smoke-result-api15-llvm
             ${{ runner.temp }}/smoke-result-api15
             ${{ runner.temp }}/smoke-result-api21
+            ${{ runner.temp }}/smoke-result-api15-sqlite
+            ${{ runner.temp }}/smoke-result-api21-sqlite
           if-no-files-found: ignore

@@ -14,6 +14,7 @@
 package testing
 
 import conv
+import mem
 import os
 import str
 
@@ -50,14 +51,15 @@ func prop_base(): i64:
     ret _pbase
 end
 
-func prop_fail(name: str, shown: str, first: str, k: int, base: i64):
+func prop_fail(name: str, shown: str, first: str, k: int, base: i64, line: int):
     mut msg := "property " + name + " falsified by " + shown
     if not str.Equals(shown, first):
         msg += " (shrunk from " + first + ")"
     end
     msg += " at case " + conv.FormatInt(k as i64) + " (rerun with SALAM_TEST_SEED=" +
         conv.FormatInt(base) + ")"
-    report(msg)
+    report_at(msg, line)
+    mem.Free(msg as void*)
 end
 
 func int_target(lo: int, hi: int): int:
@@ -161,7 +163,11 @@ func shrink_text(s: str, prop: func (str) bool): str:
     cps := str.CodePoints(s)
     _pbudget = _P_SHRINK_BUDGET
     test := (v: Vector<int>):
-        ret prop(str.FromCodePoints(v))
+        text := str.FromCodePoints(v)
+        v.Free()
+        ok := prop(text)
+        mem.Free(text as void*)
+        ret ok
     end
     mut cur := drop_chunks(cps, test)
     cps.Free()
@@ -263,7 +269,8 @@ end
 
 @en "Property"
 @fa "ویژگی"
-pub func Property(name: str, runs: int, prop: func (int) bool):
+@caller_line "line"
+pub func Property(name: str, runs: int, prop: func (int) bool, line: int = 0):
     mut base := _pbase
     env := os.Env("SALAM_TEST_SEED")
     if str.Len(env) > 0:
@@ -273,10 +280,10 @@ pub func Property(name: str, runs: int, prop: func (int) bool):
         seed := base + (k as i64) * 7919
         Seed(seed)
         if not prop(k):
-            report(
-                "property " + name + " falsified at case " + conv.FormatInt(k as i64) +
-                    " (rerun with SALAM_TEST_SEED=" + conv.FormatInt(base) + ")"
-            )
+            msg := "property " + name + " falsified at case " + conv.FormatInt(k as i64) +
+                " (rerun with SALAM_TEST_SEED=" + conv.FormatInt(base) + ")"
+            report_at(msg, line)
+            mem.Free(msg as void*)
             ret
         end
     end
@@ -293,14 +300,13 @@ pub func GenText(maxlen: int): str:
         kind := GenInt(0, 9)
         if kind < 3:
             str.BufAppend(b, str.Substr(_P_ALPHABET, GenInt(0, str.Len(_P_ALPHABET) - 1), 1))
-        else kind < 7:
-            str.BufAppend(b, pick_char(_P_FA_LETTERS))
-        else kind == 7:
-            str.BufAppend(b, pick_char(_P_FA_DIGITS))
         else kind == 8:
             str.BufAppend(b, "\u200c")
         else:
-            str.BufAppend(b, pick_char(_P_OTHER))
+            set := kind < 7 ? _P_FA_LETTERS : (kind == 7 ? _P_FA_DIGITS : _P_OTHER)
+            c := pick_char(set)
+            str.BufAppend(b, c)
+            mem.Free(c as void*)
         end
     end
     ret str.BufStr(b)
@@ -324,14 +330,21 @@ end
 
 @en "PropertyInt"
 @fa "ویژگی عدد"
-pub func PropertyInt(name: str, runs: int, lo: int, hi: int, prop: func (int) bool):
+@caller_line "line"
+pub func PropertyInt(
+    name: str, runs: int, lo: int, hi: int, prop: func (int) bool, line: int = 0
+):
     base := prop_base()
     repeat runs in k:
         Seed(base + (k as i64) * 7919)
         x := GenInt(lo, hi)
         if not prop(x):
             small := shrink_int(x, lo, hi, prop)
-            prop_fail(name, conv.FormatInt(small as i64), conv.FormatInt(x as i64), k, base)
+            shown := conv.FormatInt(small as i64)
+            first := conv.FormatInt(x as i64)
+            prop_fail(name, shown, first, k, base, line)
+            mem.Free(shown as void*)
+            mem.Free(first as void*)
             ret
         end
     end
@@ -340,24 +353,34 @@ end
 
 @en "PropertyStr"
 @fa "ویژگی رشته"
-pub func PropertyStr(name: str, runs: int, maxlen: int, prop: func (str) bool):
+@caller_line "line"
+pub func PropertyStr(name: str, runs: int, maxlen: int, prop: func (str) bool, line: int = 0):
     base := prop_base()
     repeat runs in k:
         Seed(base + (k as i64) * 7919)
         s := GenStr(maxlen)
         if not prop(s):
             small := shrink_text(s, prop)
-            prop_fail(name, quote(small), quote(s), k, base)
+            shown := quote(small)
+            first := quote(s)
+            prop_fail(name, shown, first, k, base, line)
+            mem.Free(shown as void*)
+            mem.Free(first as void*)
+            mem.Free(small as void*)
+            mem.Free(s as void*)
             ret
         end
+        mem.Free(s as void*)
     end
     _tpass++
 end
 
 @en "PropertyInts"
 @fa "ویژگی عددها"
+@caller_line "line"
 pub func PropertyInts(
-    name: str, runs: int, maxlen: int, lo: int, hi: int, prop: func (Vector<int>) bool
+    name: str, runs: int, maxlen: int, lo: int, hi: int, prop: func (Vector<int>) bool,
+    line: int = 0
 ):
     base := prop_base()
     repeat runs in k:
@@ -365,7 +388,11 @@ pub func PropertyInts(
         mut v := GenInts(maxlen, lo, hi)
         if not prop(v.Copy()):
             mut small := shrink_ints(v, lo, hi, prop)
-            prop_fail(name, show_ints(small), show_ints(v), k, base)
+            shown := show_ints(small)
+            first := show_ints(v)
+            prop_fail(name, shown, first, k, base, line)
+            mem.Free(shown as void*)
+            mem.Free(first as void*)
             small.Free()
             v.Free()
             ret

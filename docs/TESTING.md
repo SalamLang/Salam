@@ -43,9 +43,14 @@ end
 ```
 
 - A test function takes no parameters and returns nothing.
-- A unit test file must not define `main`; the runner writes its own.
+- A unit test file may define `main` (see [Tests in the same file](#tests-in-the-same-file));
+  the runner renames it in the copy it compiles and calls the tests from its own.
+- A test may be declared `throw`; an error it throws fails it (see Failures).
+- Functions named `setup` and `teardown` (Persian: `آماده سازی`, `پاک سازی`), with no
+  parameters and no result, run once before the first test of the file and once
+  after the last.
 - `salam test --run=part` keeps the tests whose name contains `part`;
-  `--run=^name$` matches exactly.
+  `--run=^name$` matches exactly. See [Selecting tests](#selecting-tests).
 
 ### 2. Whole-program tests: `func main`
 
@@ -107,7 +112,9 @@ end
   tests call are not reported either.
 - `main` never calls the tests, so the native and C backends leave them, and
   code that only they reach, out of the executable.
-- `salam test app.salam` runs them.
+- `salam test app.salam` runs them: it compiles a copy of the file in which
+  `main` is renamed, so the program's own `main` does not run. A file that also
+  has a golden `app.out` beside it is run as a program instead.
 - A `test_` function that takes parameters or returns a value is an ordinary
   function: when nothing calls it, it is still E066.
 
@@ -191,8 +198,13 @@ test can rewrite its own golden files. Read the diff before you commit it.
 
 | Option | Effect |
 | --- | --- |
-| `--run=NAME` | Run only tests whose name contains `NAME`; `^name$` matches exactly |
-| `--format=pretty\|teamcity` | Human output (default) or TeamCity service messages |
+| `--run=NAME` | Run only tests whose name contains `NAME`; `^name$` matches exactly, `a\|b` either, `parent/sub` a subtest |
+| `--skip=NAME` | Leave out the tests that `--run=NAME` would pick |
+| `FILE:LINE` | Run the test whose function holds that line |
+| `--rerun-failed` | Run only the tests that failed in the last run started from this directory |
+| `--shuffle[=SEED]` | Run files and tests in a random order; the seed is printed |
+| `--count=N` | Run every test N times |
+| `--format=pretty\|teamcity\|json\|junit` | Human output (default), TeamCity service messages, JSON events or JUnit XML (see Reporting) |
 | `--jobs=N` | Run at most N files at once (default: one per CPU core, at most 256) |
 | `--no-parallel` | Run one file at a time |
 | `--fail-fast` | Stop starting new files after the first failure |
@@ -240,8 +252,42 @@ compiled into its own temporary directory, so parallel builds never share state.
 
 A test that crashes the program (a panic, an out of range index, a fatal
 signal) is reported as `--- FAIL: name` with the panic text, and the tests
-after it in the same file still run. With `--backend=vm` or `tree` the crash fails the file,
-but the remaining tests in that file do not run.
+after it in the same file still run. This holds for every backend, the
+interpreters (`--backend=vm`, `tree`) included: the runner starts the file again
+after the test that crashed.
+
+## Selecting tests
+
+`--run=NAME` keeps the tests whose name contains `NAME`. `^` and `$` anchor it
+to the start and the end of the name, and `|` separates alternatives, so
+`--run='^test_add$|parse'` runs `test_add` and every test with `parse` in its
+name. A `/` matches the levels of a subtest name one by one: `--run=test_x/case_1`
+runs `test_x` and, inside it, only the subtests whose name contains `case_1`.
+`--skip=NAME` takes the same patterns and leaves out what they match; a pattern
+with a `/` skips only the subtests, never the parent.
+
+`salam test math_test.salam:23` runs the test whose function holds line 23, which
+is what an editor sends for "run the test under the cursor".
+
+Every run remembers its failures, per working directory, in a small file under
+the system temporary directory. `salam test --rerun-failed` runs only those
+tests, and says so when the last run had none.
+
+## Order and repetition
+
+Files and the tests in a file run in a fixed order: files sorted by path, tests
+in the order they are written. `--shuffle` puts both in a random order and
+prints the seed:
+
+```
+salam test: shuffle seed 482913007
+```
+
+`--shuffle=482913007` repeats that order, which is how a test that only fails
+after another one is found. `--count=N` runs the tests of each file N times in a
+row, to catch a flaky test or warm a cache. With `--count` above 1, a test that
+crashes the program ends that file's run: it is reported as failed and the tests
+after it do not run.
 
 ## Assertions
 
@@ -528,6 +574,28 @@ and `--bench` are refused.
   test functions and `main`, an unknown `--format`)
 
 ## Reporting
+
+`--format=json` prints one JSON object per line, in file order:
+
+| `event` | Fields |
+| --- | --- |
+| `file_start` | `file` |
+| `start` | `file`, `test`, `line` |
+| `output` | `file`, `test` (or `stream`: `stdout`/`stderr` for output outside a test), `text` |
+| `pass` | `file`, `test`, `ms` |
+| `fail` | `file`, `test`, `line`, `message`, `details`, `ms` |
+| `skip` | `file`, `test`, `reason` |
+| `file_end` | `file`, `status`, `tests`, `passed`, `failed`, `skipped`, `ms`, `reason` |
+| `summary` | `files`, `failed_files`, `tests`, `failed`, `skipped` (the last line) |
+
+A whole-program or compile-check file is one test named after the file.
+`--format=junit` prints a JUnit XML report on standard output, one
+`<testsuite>` per file and one `<testcase>` per test with its `file` and
+`line`, which the test report actions of GitHub and GitLab read:
+
+```sh
+salam test --format=junit > report.xml
+```
 
 `--format=teamcity` emits `testSuiteStarted`, `testStarted`, `testFailed`,
 `testFinished` (with the test's `duration` in milliseconds) and `testIgnored`

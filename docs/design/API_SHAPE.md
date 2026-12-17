@@ -1267,7 +1267,7 @@ api.StatusOf(e: Error): int
   (with `\` before `;`, `=` and `\` in a value). The keys `min`, `max`,
   `values` and `format` also become members of the field's entry. `Validate`
   writes the same shape.
-- Message and label keys turn a half space into a space, as json does in
+- Message and label keys turn a half space into a space, as the JSON codec does in
   names, so `ساخت‌کاربر.email` finds the input `ساخت‌کاربر`.
 - `std/i18n` gained `PluralCategory(lang, n)`, `Negotiate(header,
   available)` and `NativeDigits(s, lang)`; the router's `*name` captures

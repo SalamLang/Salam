@@ -345,7 +345,7 @@ mkdir -p "$work/obj" "$OUT/App.app"
 if [ "$NATIVE" = 1 ]; then
     (
         cd "$work"
-        "$SALAM" build "$APP" --ui=native --backend=native --emit-obj --target="$TRIPLE" \
+        "$SALAM" llvm "$APP" --ui=native --backend=native --emit-obj --target="$TRIPLE" \
             --output="$work/obj/salam_app.o" --log-level=warn
     )
     NATIVE_DEFS=-DSALAM_NATIVE_PROGRAM=1

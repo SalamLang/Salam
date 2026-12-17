@@ -1158,15 +1158,17 @@ in the linker's relocation loop).
 - Every Android link aligns loadable segments to 16 KiB or more.
 - `--lib --backend=native` with an Android target builds a shared object
   (`crtbegin_so.o`, `crtend_so.o`, `libunwind.a`, and `libandroid.so` and
-  `liblog.so` when the program uses them) on aarch64, x86_64 and armv7. It is
-  refused on i686, where it would need text relocations.
+  `liblog.so` when the program uses them) on aarch64, x86_64, armv7 and
+  i686, at any API level.
   `tools/bash/build-android-app.sh --native` uses it for the app library. Such
-  an app ran on the x86_64 Android 7.0 (API 24) emulator; aarch64 and armv7
-  were checked by structure only.
-- i686 code is not position independent, so the executable has text
-  relocations (`DT_TEXTREL`, text segment `RWE`). The Android 6 linker
-  accepts that and warns; newer releases refuse text relocations in
-  some situations, which is why this is only checked on API 23.
+  an app ran on the x86_64 Android 7.0 (API 24) emulator, for x86_64 and for
+  x86 (32-bit, `--target-sdk 35`); aarch64 and armv7 were checked by
+  structure only.
+- i686 code is position independent on Android too (see "Position
+  independence" below), so neither the executable nor the library has text
+  relocations: the text segment is `R E` and there is no `DT_TEXTREL`. Before,
+  i686 output had text relocations, which Android refuses in the libraries of
+  an app with a `targetSdkVersion` of 23 or more.
 
 Status, stated plainly:
 
@@ -1197,7 +1199,7 @@ Status, stated plainly:
   the 64-bit output would have crashed too.
 - Not done: `.note.android.ident` from `crtbegin_dynamic.o` is not copied into
   a `PT_NOTE`, the x86_64 output is aligned to 4 KiB pages (aarch64 uses
-  64 KiB, which also suits 16 KiB devices), and i686 has text relocations.
+  64 KiB, which also suits 16 KiB devices).
 
 ## Static PIE
 
@@ -1301,11 +1303,14 @@ libraries; executables keep their absolute addressing.
   in its function and the object writer creates a local `.Lsalam.pcrel<N>`
   label for it after dead-code removal, which moves functions but never
   splits them. The RVC pass leaves both instructions 4 bytes long.
-- i686 code keeps absolute addresses, so an i686 library has text
-  relocations (`R_386_RELATIVE` and `R_386_32` in `.text`), `DT_TEXTREL`,
-  and a writable text segment, which is what lets musl, which ignores
-  `DT_TEXTREL`, apply them too. Its PLT stub finds its GOT slot with
-  `call`/`pop ecx`, since nothing sets up `ebx`.
+- i686 forms an address with `call` to the next instruction, `pop r` and
+  `lea r, [r + disp32]`: an `R_386_PC32` from the popped address for a symbol
+  of the object, or an `R_386_GOTPC` to the GOT followed by a load of the
+  symbol's slot (`R_386_GOT32X`) for any other. Nothing holds the GOT in
+  `ebx`, so the PLT stub finds its GOT slot with `call`/`pop ecx`. The
+  library has no text relocations, only `R_386_RELATIVE`, `R_386_GLOB_DAT`
+  and `R_386_JUMP_SLOT` (and `R_386_32` against a symbol in a writable or
+  `RELRO` section), and its text segment is not writable.
 
 ### Mach-O dylibs
 

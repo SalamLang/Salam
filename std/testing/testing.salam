@@ -38,6 +38,9 @@ mut _tbad := 0
 mut _tfilter := ""
 mut _tskip := ""
 mut _tafter := ""
+mut _tafter_owned := false
+mut _tfatal := ""
+mut _tfatal_owned := false
 mut _bn := 0 as i64
 mut _bi := 0 as i64
 mut _bstart := 0 as i64
@@ -162,6 +165,23 @@ func err_text(e: Error): str:
     ret text
 end
 
+func keep_fatal(head: str, text: str): str:
+    if _tfatal_owned:
+        mem.Free(_tfatal as void*)
+    end
+    _tfatal = head + text
+    _tfatal_owned = true
+    ret _tfatal
+end
+
+func drop_after():
+    if _tafter_owned:
+        mem.Free(_tafter as void*)
+    end
+    _tafter = ""
+    _tafter_owned = false
+end
+
 func hex_digit(n: int): str:
     ret str.Substr("0123456789abcdef", n, 1)
 end
@@ -217,18 +237,20 @@ func show_value(s: str): str:
     ret plain_value(s) ? s : quote(s)
 end
 
-func with_label(msg: str, text: str): str:
+func fail_label(msg: str, text: str, line: int):
     if str.Len(msg) == 0:
-        ret text
+        report_at(text, line)
+        ret
     end
-    ret msg + ": " + text
+    full := msg + ": " + text
+    report_at(full, line)
 end
 
 func line_diff(head: str, got: str, want: str): str:
     gl := str.Split(got, "\n")
-    defer gl.Free()
+    defer gl.FreeAll()
     wl := str.Split(want, "\n")
-    defer wl.Free()
+    defer wl.FreeAll()
     gn := gl.Len()
     wn := wl.Len()
     mut at := 0
@@ -348,14 +370,14 @@ end
 
 func filter_part(depth: int): str:
     if not str.Contains(_tfilter, "/"):
-        ret depth == 0 ? _tfilter : ""
+        ret str.Clone(depth == 0 ? _tfilter : "")
     end
     parts := str.Split(_tfilter, "/")
-    defer parts.Free()
+    defer parts.FreeAll()
     if depth < parts.Len():
         ret str.Clone(parts.Get(depth))
     end
-    ret ""
+    ret str.Clone("")
 end
 
 func one_matches(name: str, pattern: str): bool:
@@ -383,7 +405,7 @@ func name_matches(name: str, pattern: str): bool:
         ret true
     end
     alts := str.Split(pattern, "|")
-    defer alts.Free()
+    defer alts.FreeAll()
     each a in alts:
         if one_matches(name, a):
             ret true
@@ -397,9 +419,9 @@ func skip_hit(full: str): bool:
         ret false
     end
     ps := str.Split(_tskip, "/")
-    defer ps.Free()
+    defer ps.FreeAll()
     ns := str.Split(full, "/")
-    defer ns.Free()
+    defer ns.FreeAll()
     if ps.Len() != ns.Len():
         ret false
     end
@@ -418,6 +440,19 @@ func tc_escape(s: str): str:
     out = str.Replace(out, "\r", "|r")
     out = str.Replace(out, "[", "|[")
     ret str.Replace(out, "]", "|]")
+end
+
+func fail_cmp(msg: str, a: str, op: str, b: str, line: int):
+    fail_label(msg, "expected " + show_value(a) + " " + op + " " + show_value(b), line)
+end
+
+func fail_index(msg: str, at: int, g: str, w: str, lens: str, line: int):
+    fail_label(
+        msg,
+        "vectors differ at index " + conv.FormatInt(at as i64) + ": got " + show_value(g) + " want " +
+            show_value(w) + lens,
+        line
+    )
 end
 
 func fail_pair(label: str, got: str, want: str, line: int):
@@ -562,7 +597,7 @@ pub func AssertEq<T: Equatable>(got: T, want: T, msg: str = "", line: int = 0):
         _tpass++
         ret
     end
-    report_at(with_label(msg, values_differ("values differ", "${{got}}", "${{want}}")), line)
+    fail_label(msg, values_differ("values differ", "${{got}}", "${{want}}"), line)
 end
 
 @en "AssertNe"
@@ -573,7 +608,7 @@ pub func AssertNe<T: Equatable>(got: T, other: T, msg: str = "", line: int = 0):
         _tpass++
         ret
     end
-    report_at(with_label(msg, "values are equal: " + show_value("${{got}}")), line)
+    fail_label(msg, "values are equal: " + show_value("${{got}}"), line)
 end
 
 @en "AssertLt"
@@ -584,9 +619,7 @@ pub func AssertLt<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0):
         _tpass++
         ret
     end
-    report_at(
-        with_label(msg, "expected " + show_value("${{a}}") + " < " + show_value("${{b}}")), line
-    )
+    fail_cmp(msg, "${{a}}", "<", "${{b}}", line)
 end
 
 @en "AssertLe"
@@ -597,9 +630,7 @@ pub func AssertLe<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0):
         _tpass++
         ret
     end
-    report_at(
-        with_label(msg, "expected " + show_value("${{a}}") + " <= " + show_value("${{b}}")), line
-    )
+    fail_cmp(msg, "${{a}}", "<=", "${{b}}", line)
 end
 
 @en "AssertGt"
@@ -610,9 +641,7 @@ pub func AssertGt<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0):
         _tpass++
         ret
     end
-    report_at(
-        with_label(msg, "expected " + show_value("${{a}}") + " > " + show_value("${{b}}")), line
-    )
+    fail_cmp(msg, "${{a}}", ">", "${{b}}", line)
 end
 
 @en "AssertGe"
@@ -623,9 +652,7 @@ pub func AssertGe<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0):
         _tpass++
         ret
     end
-    report_at(
-        with_label(msg, "expected " + show_value("${{a}}") + " >= " + show_value("${{b}}")), line
-    )
+    fail_cmp(msg, "${{a}}", ">=", "${{b}}", line)
 end
 
 @en "AssertNear"
@@ -649,13 +676,10 @@ pub func AssertNear(got: f64, want: f64, tol: f64, msg: str = "", line: int = 0)
         _tpass++
         ret
     end
-    report_at(
-        with_label(
-            msg,
-            "floats not near: got " + conv.FormatFloat(got) + " want " + conv.FormatFloat(
-                want
-            ) + " (tolerance " + conv.FormatFloat(tol) + ")"
-        ),
+    fail_label(
+        msg,
+        "floats not near: got " + conv.FormatFloat(got) + " want " + conv.FormatFloat(want) +
+            " (tolerance " + conv.FormatFloat(tol) + ")",
         line
     )
 end
@@ -678,17 +702,10 @@ pub func AssertEqVector<T: Equatable>(got: Vector<T>, want: Vector<T>, msg: str 
     if at < gn and at < wn:
         g := got.Get(at)
         w := want.Get(at)
-        report_at(
-            with_label(
-                msg,
-                "vectors differ at index " + conv.FormatInt(at as i64) + ": got " +
-                    show_value("${{g}}") + " want " + show_value("${{w}}") + lens
-            ),
-            line
-        )
+        fail_index(msg, at, "${{g}}", "${{w}}", lens, line)
         ret
     end
-    report_at(with_label(msg, "vectors differ in length" + lens), line)
+    fail_label(msg, "vectors differ in length" + lens, line)
 end
 
 @en "AssertLen"
@@ -699,13 +716,10 @@ pub func AssertLen<T>(v: Vector<T>, n: int, msg: str = "", line: int = 0):
         _tpass++
         ret
     end
-    report_at(
-        with_label(
-            msg,
-            "length differs: got " + conv.FormatInt(v.Len() as i64) + " want " + conv.FormatInt(
-                n as i64
-            )
-        ),
+    fail_label(
+        msg,
+        "length differs: got " + conv.FormatInt(v.Len() as i64) + " want " +
+            conv.FormatInt(n as i64),
         line
     )
 end
@@ -718,9 +732,7 @@ pub func AssertStartsWith(s: str, prefix: str, msg: str = "", line: int = 0):
         _tpass++
         ret
     end
-    report_at(
-        with_label(msg, "string does not start with " + quote(prefix) + ": got " + quote(s)), line
-    )
+    fail_label(msg, "string does not start with " + quote(prefix) + ": got " + quote(s), line)
 end
 
 @en "AssertEndsWith"
@@ -731,9 +743,7 @@ pub func AssertEndsWith(s: str, suffix: str, msg: str = "", line: int = 0):
         _tpass++
         ret
     end
-    report_at(
-        with_label(msg, "string does not end with " + quote(suffix) + ": got " + quote(s)), line
-    )
+    fail_label(msg, "string does not end with " + quote(suffix) + ": got " + quote(s), line)
 end
 
 @en "AssertNotContains"
@@ -744,7 +754,7 @@ pub func AssertNotContains(hay: str, needle: str, msg: str = "", line: int = 0):
         _tpass++
         ret
     end
-    report_at(with_label(msg, "string contains " + quote(needle) + ": got " + quote(hay)), line)
+    fail_label(msg, "string contains " + quote(needle) + ": got " + quote(hay), line)
 end
 
 @en "Loop"
@@ -816,6 +826,7 @@ pub func AssertGolden(name: str, got: str, line: int = 0):
         ret
     end
     want := os.ReadFile(path)
+    defer mem.Free(want as void*)
     if got == want:
         _tpass++
         ret
@@ -840,7 +851,7 @@ end
 pub func Fatal(msg: str, line: int = 0) throw:
     report_at(msg, line)
     _tthrown = 1
-    throw Error { code = _T_FATAL, message = msg }
+    throw Error { code = _T_FATAL, message = keep_fatal("", msg) }
 end
 
 @en "Skip"
@@ -849,7 +860,7 @@ pub func Skip(reason: str) throw:
     _tskipped = true
     _tskip_reason = reason
     _tthrown = 2
-    throw Error { code = _T_SKIP, message = "skipped: " + reason }
+    throw Error { code = _T_SKIP, message = keep_fatal("skipped: ", reason) }
 end
 
 @en "Skipped"
@@ -881,7 +892,7 @@ pub func AssertThrows(fn: func () throw, msg: str = "", line: int = 0):
         end
         ret
     end
-    report_at(with_label(msg, "expected an error, none was thrown"), line)
+    fail_label(msg, "expected an error, none was thrown", line)
 end
 
 @en "AssertThrowsCode"
@@ -897,16 +908,11 @@ pub func AssertThrowsCode(fn: func () throw, code: str, msg: str = "", line: int
         if e.code == code:
             _tpass++
         else:
-            report_at(
-                with_label(msg, "error code differs: got " + quote(e.code) + " want " + quote(code)),
-                line
-            )
+            fail_label(msg, "error code differs: got " + quote(e.code) + " want " + quote(code), line)
         end
         ret
     end
-    report_at(
-        with_label(msg, "expected an error with code " + quote(code) + ", none was thrown"), line
-    )
+    fail_label(msg, "expected an error with code " + quote(code) + ", none was thrown", line)
 end
 
 @en "AssertNoThrow"
@@ -917,7 +923,7 @@ pub func AssertNoThrow(fn: func () throw, msg: str = "", line: int = 0):
         fn()
     catch e:
         if not control_err(e):
-            report_at(with_label(msg, "unexpected error: " + err_text(e)), line)
+            fail_label(msg, "unexpected error: " + err_text(e), line)
         end
         ret
     end
@@ -1014,7 +1020,7 @@ pub func Run(name: str, fn: func () throw): bool:
         ret true
     end
     parent := _tname
-    full := str.Len(parent) > 0 ? parent + "/" + name : name
+    full := str.Len(parent) > 0 ? parent + "/" + name : str.Clone(name)
     if skip_hit(full):
         ret true
     end
@@ -1025,7 +1031,7 @@ pub func Run(name: str, fn: func () throw): bool:
     cleanups_at := _tcleanups.Len()
     temps_at := _ttemps.Len()
     pad := indent(depth)
-    _tname = full
+    _tname = str.Clone(full)
     _tdepth = depth
     _tskipped = false
     _tskip_reason = ""
@@ -1047,6 +1053,7 @@ pub func Run(name: str, fn: func () throw): bool:
         println pad + "--- PASS: " + full
     end
     io.Flush()
+    mem.Free(_tname as void*)
     _tname = parent
     _tdepth = depth - 1
     _tskipped = parent_skipped
@@ -1106,7 +1113,7 @@ end
 pub func Selected(name: str): bool:
     if str.Len(_tafter) > 0:
         if str.Equals(name, _tafter):
-            _tafter = ""
+            drop_after()
         end
         ret false
     end
@@ -1123,7 +1130,9 @@ pub func SuiteStart(file: str):
     _tcount = 0
     _tskips = 0
     _tbad = 0
+    drop_after()
     _tafter = os.Env("SALAM_TEST_AFTER")
+    _tafter_owned = true
     t0 := os.Env("SALAM_TEST_T0")
     _tsuite = conv.ParseIntOr(t0, 0)
     mem.Free(t0 as void*)

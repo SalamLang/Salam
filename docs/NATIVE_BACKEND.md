@@ -226,7 +226,8 @@ The `i686` targets reuse the x86-64 pipeline with three additions.
   instruction whose spilled operands need a second scratch register borrows
   `esi`, `ebx` or `ebp`: one that holds no live value at that point is used
   as is, otherwise it is saved to a frame slot around the instruction. The encoder
-  drops REX prefixes, addresses globals with absolute 32-bit relocations, and
+  drops REX prefixes, addresses globals with absolute 32-bit relocations
+  (except in position-independent code, below), and
   wraps a byte instruction whose operand sits in `ebp`, `esi` or `edi` (no
   8-bit form on i386) in a pair of `xchg`s with a free low register.
   Divisions by a constant use a 32-bit `mul` for the magic number.
@@ -257,7 +258,25 @@ The `i686` targets reuse the x86-64 pipeline with three additions.
   inner index becomes a pointer increment as it does on x86-64 (`x86inv`).
 
 On Linux the object is ELF32 with `REL` relocations (addends stored in the
-code). On Windows it is an i386 COFF object: every symbol gets the `_`
+code).
+
+Shared libraries (`--lib`) and Android programs are position independent on
+i686, because Android refuses text relocations in the libraries of an app
+that targets API 23 or later. Every use of a global's or constant's address
+loads it into a register first, with an `M_LDGOT` that the encoder writes as
+`call` to the next instruction, `pop r` and `lea r, [r + disp32]`. For a
+symbol defined in the object the displacement is an `R_386_PC32` relocation
+from the popped address (addend `d + 3`); for any other symbol it is an
+`R_386_GOTPC` to `_GLOBAL_OFFSET_TABLE_`, followed by `mov r, [r + sym@GOT]`
+(`R_386_GOT32X`). None of these touch the flags, and the register allocator
+sees an ordinary load into a fresh register. The rewrite happens in
+instruction selection (`pic_mem` in `ng_isel_value.salam`), so memory
+operands after it are plain base-register addresses, and the encoder fails
+the build if an absolute address reaches it in such code. Each access costs
+a `call` and two more instructions; a per-function GOT register would be
+cheaper, but would have to be threaded through the allocator.
+`SALAM_NG_PIC=1` turns this on for any build, which is how the test sections
+are run through it as static i686 executables. On Windows it is an i386 COFF object: every symbol gets the `_`
 prefix, and a Win32 function the frontend marks `x86_stdcallcc` is named
 `_Name@N`; it pops its own arguments, so the caller subtracts `N` from
 `esp` right after the call to keep its fixed argument area in place.
@@ -1713,6 +1732,8 @@ ret end` at the top of a recursive AST walk) tests that parameter before
   with `hotpath` show where a callee was split for partial inlining, and
   `spromo` the loops whose fields were promoted.
   `SALAM_NG_INL_MAX=n` overrides the base inline limit for experiments.
+- `SALAM_NG_PIC=1` builds position-independent code even for an
+  executable (see "32-bit x86" for what that changes on i686).
 - `SALAM_NG_VERIFY=1` checks after optimization that every instruction's
   operands are defined in a block that dominates it, and fails the build
   naming the function and block when one is not. Run it whenever a pass

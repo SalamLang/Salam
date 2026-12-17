@@ -47,6 +47,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Changed
 
+- Minified web builds leave the style runtime's transition property table out unless a dynamic style uses `transition property`, and the colour name table unless a dynamic style can take a colour. On the 44 sample projects the summed output is 4.6% smaller (3.7% with gzip -9).
 - A build with the package cache copies the generated code into its per-package units in whole runs, not one byte at a time, which makes it slightly faster (#5160).
 - Smaller JavaScript from `--platform=js` and web builds (#4796): a string that is extended in a loop or a view (`s += part`) is written as one append instead of a temporary and an assignment. Over the example page projects, built minified, the scripts are 1.7% smaller and 2.3% smaller gzipped. The output of a program is unchanged.
 - Smaller JavaScript for web apps that repeat markup (#5034, #4796): in a minified web build (the default), markup that appears in more than one place, such as a shared component or a stateless layout wrapped around every route, is written once and the view code refers to it. The rendered HTML is unchanged. On a generated app with 17 routes whose layout holds a 400 line footer, `index.js` goes from 790 KB to 94 KB (304 KB to 32 KB gzipped). Apps with little repeated markup, such as the example projects, stay within a few hundred bytes of their old size.

@@ -500866,14 +500866,9 @@ repeat runs in k:
 seed := base + (k as i64) * 7919
 Seed(seed)
 if not prop(k):
-_tfail++
-_tlast = "property " + name + " falsified at case " + conv.FormatInt(k as i64) + " (rerun with SALAM_TEST_SEED=" + conv.FormatInt(base) + ")"
-printerr "FAIL: "
-if str.Len(_tname) > 0:
-printerr _tname
-printerr ": "
-end
-printerrln _tlast
+report(
+"property " + name + " falsified at case " + conv.FormatInt(k as i64) + " (rerun with SALAM_TEST_SEED=" + conv.FormatInt(base) + ")"
+)
 ret
 end
 end
@@ -500887,6 +500882,8 @@ import io
 import os
 import str
 import time
+const _T_FATAL := "salam.testing.fatal"
+const _T_SKIP := "salam.testing.skip"
 mut _tpass := 0
 mut _tfail := 0
 mut _tformat := 0
@@ -500902,12 +500899,38 @@ mut _bn := 0 as i64
 mut _bi := 0 as i64
 mut _bstart := 0 as i64
 mut _cov := Vector {} as Vector<int>
-func record(cond: bool, msg: str):
-if cond:
-_tpass++
+mut _tline := 0
+mut _tskipped := false
+mut _tskip_reason := ""
+mut _tthrown := 0
+func where_at(): str:
+if str.Len(_tfile) == 0:
+ret ""
+end
+if _tline > 0:
+ret _tfile + ":" + conv.FormatInt(_tline as i64) + ": "
+end
+ret _tfile + ": "
+end
+func show_fail(msg: str):
+lines := str.Split(msg, "\n")
+defer lines.Free()
+each i, ln in lines:
+if i == 0:
+println "    " + where_at() + ln
 else:
+println "        " + ln
+end
+end
+io.Flush()
+end
+func report(msg: str):
 _tfail++
 _tlast = msg
+if _tformat == 0 and str.Len(_tname) > 0:
+show_fail(msg)
+ret
+end
 printerr "FAIL: "
 if str.Len(_tname) > 0:
 printerr _tname
@@ -500915,6 +500938,18 @@ printerr ": "
 end
 printerrln msg
 end
+func record(cond: bool, msg: str):
+if cond:
+_tpass++
+else:
+report(msg)
+end
+end
+func reset_test(line: int):
+_tline = line
+_tskipped = false
+_tskip_reason = ""
+_tthrown = 0
 end
 func tc_escape(s: str): str:
 mut out := str.Replace(s, "|", "||")
@@ -500925,17 +500960,7 @@ out = str.Replace(out, "[", "|[")
 ret str.Replace(out, "]", "|]")
 end
 func fail_pair(label: str, got: str, want: str):
-_tfail++
-_tlast = label + got + " want " + want
-printerr "FAIL: "
-if str.Len(_tname) > 0:
-printerr _tname
-printerr ": "
-end
-printerr label
-printerr got
-printerr " want "
-printerrln want
+report(label + got + " want " + want)
 end
 func bench_report(n: i64, elapsed: i64):
 tenths := elapsed * 10 / n
@@ -501025,6 +501050,86 @@ pub func AssertNil(p: void*): record(p == null, "expected nil") end
 @en "AssertNotNil"
 @fa "ادعای خالی نبودن"
 pub func AssertNotNil(p: void*): record((p == null) == false, "expected non-nil") end
+@en "Fail"
+@fa "ثبت شکست"
+pub func Fail(msg: str):
+report(msg)
+end
+@en "Fatal"
+@fa "شکست قطعی"
+pub func Fatal(msg: str) throw:
+report(msg)
+_tthrown = 1
+throw Error { code = _T_FATAL, message = msg }
+end
+@en "Skip"
+@fa "رد کردن آزمون"
+pub func Skip(reason: str) throw:
+_tskipped = true
+_tskip_reason = reason
+_tthrown = 2
+throw Error { code = _T_SKIP, message = "skipped: " + reason }
+end
+@en "Skipped"
+@fa "رد شده"
+pub func Skipped(): bool: ret _tskipped end
+@en "SkipReason"
+@fa "دلیل رد شدن"
+pub func SkipReason(): str: ret _tskip_reason end
+@en "FailErr"
+@fa "شکست با خطا"
+pub func FailErr(e: Error):
+if _tthrown == 1 and e.code == _T_FATAL:
+ret
+end
+if _tthrown == 2 and _tskipped and e.code == _T_SKIP:
+ret
+end
+mut text := e.message
+if str.Len(e.context) > 0:
+text = e.context + ": " + text
+end
+if str.Len(text) == 0:
+text = e.code
+end
+report("unexpected error: " + text)
+end
+@en "RequireTrue"
+@fa "الزام درستی"
+pub func RequireTrue(cond: bool) throw:
+if cond:
+_tpass++
+ret
+end
+try Fatal("expected true")
+end
+@en "RequireFalse"
+@fa "الزام نادرستی"
+pub func RequireFalse(cond: bool) throw:
+if not cond:
+_tpass++
+ret
+end
+try Fatal("expected false")
+end
+@en "RequireEq"
+@fa "الزام برابری"
+pub func RequireEq<T: Equatable>(got: T, want: T) throw:
+if got == want:
+_tpass++
+ret
+end
+try Fatal("values differ: got ${{got}} want ${{want}}")
+end
+@en "RequireNe"
+@fa "الزام نابرابری"
+pub func RequireNe<T: Equatable>(got: T, other: T) throw:
+if got != other:
+_tpass++
+ret
+end
+try Fatal("values unexpectedly equal: ${{got}}")
+end
 @en "Reset"
 @fa "بازنشانی"
 pub func Reset():
@@ -501112,6 +501217,7 @@ end
 @fa "شروع آزمون"
 pub func Begin(name: str, line: int):
 _tname = name
+reset_test(line)
 _tfail_at = _tfail
 _tlast = ""
 if _tformat == 1:

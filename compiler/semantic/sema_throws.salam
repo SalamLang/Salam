@@ -917,10 +917,94 @@ func th_wrap_variant(s &: Sema, a &: at.Ast, call: int, callee: int, m: int): st
     end
     chained := th_core_wrap(s, a, at.At(a, callee).a)
     arg := at.Get(a, at.Child(a, call, 0))
-    if arg.kind == at.AST_BINARY and arg.op == tok.TK_PLUS and str.Equals(arg.type_str, "str"):
+    joined := arg.kind == at.AST_BINARY and arg.op == tok.TK_PLUS and str.Equals(arg.type_str, "str")
+    if not chained and s.wrap_gate.Has(callee):
+        ret joined ? "_WrapPassOwn" : "_WrapPass"
+    end
+    if joined:
         ret chained ? "_WrapNextOwn" : "_WrapOwn"
     end
     ret chained ? "_WrapNext" : ""
+end
+
+func th_scan_clean(a &: at.Ast, nid: int, name: str): bool:
+    if nid == 0:
+        ret true
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_TRY or n.kind == at.AST_TRY_PREFIX or n.kind == at.AST_TRY_BLOCK or
+        n.kind == at.AST_THROW or n.kind == at.AST_LAMBDA:
+        ret false
+    end
+    if n.kind == at.AST_IDENTIFIER and su_ident_eq(n.name, name):
+        ret false
+    end
+    if not (th_scan_clean(a, n.a, name) and th_scan_clean(a, n.b, name) and th_scan_clean(
+        a, n.c, name
+    ) and th_scan_clean(a, n.d, name)):
+        ret false
+    end
+    repeat n.list.Len() in i:
+        if not th_scan_clean(a, n.list.Get(i), name):
+            ret false
+        end
+    end
+    ret true
+end
+
+func th_rethrow_expr(a &: at.Ast, nid: int, name: str): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_IDENTIFIER:
+        ret su_ident_eq(n.name, name)
+    end
+    if n.kind != at.AST_CALL or at.ChildCount(a, nid) != 1 or n.a == 0 or
+        at.KindOf(a, n.a) != at.AST_MEMBER:
+        ret false
+    end
+    if not th_err_name_is(at.At(a, n.a).name, "Wrap", "بپیچ"):
+        ret false
+    end
+    if not th_scan_clean(a, at.Child(a, nid, 0), name):
+        ret false
+    end
+    ret th_rethrow_expr(a, at.At(a, n.a).a, name)
+end
+
+func th_wrap_base(a &: at.Ast, nid: int): int:
+    n := at.Get(a, nid)
+    if n.kind != at.AST_CALL or n.a == 0 or at.KindOf(a, n.a) != at.AST_MEMBER:
+        ret 0
+    end
+    recv := at.At(a, n.a).a
+    if recv != 0 and at.KindOf(a, recv) == at.AST_CALL:
+        ret th_wrap_base(a, recv)
+    end
+    ret nid
+end
+
+func th_catch_rethrow(a &: at.Ast, nid: int): bool:
+    n := at.Get(a, nid)
+    if n.kind != at.AST_TRY_BLOCK or str.Len(n.name) == 0 or n.a == 0 or n.b == 0:
+        ret false
+    end
+    cnt := at.ChildCount(a, n.b)
+    if cnt == 0:
+        ret false
+    end
+    last := at.Child(a, n.b, cnt - 1)
+    if at.KindOf(a, last) != at.AST_THROW or not th_rethrow_expr(a, at.At(a, last).a, n.name):
+        ret false
+    end
+    mut uses := 0
+    repeat cnt - 1 in i:
+        if not th_err_stays(a, at.Child(a, n.b, i), n.name, uses):
+            ret false
+        end
+    end
+    ret true
 end
 
 func th_releasable_callee(s &: Sema, a &: at.Ast, call: int): bool:
@@ -983,6 +1067,9 @@ func th_throws_own_text(a &: at.Ast, nid: int, pass: bool): bool:
     if n.kind == at.AST_TRY_PREFIX and pass and n.b == 0:
         ret th_throws_own_text(a, n.a, pass)
     end
+    if n.kind == at.AST_TRY_BLOCK and pass and th_catch_rethrow(a, nid):
+        ret th_throws_own_text(a, n.a, pass)
+    end
     if n.kind == at.AST_TRY or n.kind == at.AST_TRY_PREFIX or n.kind == at.AST_TRY_BLOCK:
         ret false
     end
@@ -1021,6 +1108,9 @@ func th_count_prefix(a &: at.Ast, nid: int): int:
         ret 0
     end
     n := at.Get(a, nid)
+    if n.kind == at.AST_TRY_BLOCK:
+        ret 0
+    end
     mut total := n.kind == at.AST_TRY_PREFIX ? 1 : 0
     total += th_count_prefix(a, n.a) + th_count_prefix(a, n.b) + th_count_prefix(a, n.c) +
         th_count_prefix(a, n.d)
@@ -1321,6 +1411,42 @@ func th_release_after_catch(s &: Sema, a &: at.Ast, body: int, name: str): int:
     ret es
 end
 
+func th_note_rethrow(s &: Sema, a &: at.Ast, n: at.Node, sp: co.SrcSpan, ctx: TryCtx):
+    clean := ctx.owned_errs and not ctx.other_errs
+    if s.lam.Len() == 0 and s.pass_throwers.Has(s.cur_func):
+        fnid := s.pass_throwers.Get(s.cur_func)
+        mut k := 0
+        if clean:
+            repeat ctx.user_calls.Len() in i:
+                s.pass_from.Push(fnid)
+                s.pass_to.Push(ctx.user_calls.Get(i))
+                k++
+            end
+        else:
+            s.pass_from.Push(fnid)
+            s.pass_to.Push(0)
+            k = 1
+        end
+        s.pass_expect.Put(fnid, (s.pass_expect.Has(fnid) ? s.pass_expect.Get(fnid) : 0) + k)
+    end
+    if not clean:
+        ret
+    end
+    last := at.Child(a, n.b, at.ChildCount(a, n.b) - 1)
+    base := th_wrap_base(a, at.At(a, last).a)
+    if base == 0:
+        ret
+    end
+    flag := sf_bool_lit(s, a, false, sp)
+    s.rel_flags.Push(flag)
+    s.rel_decls.Push(0)
+    repeat ctx.user_calls.Len() in i:
+        s.rel_flags.Push(flag)
+        s.rel_decls.Push(ctx.user_calls.Get(i))
+    end
+    s.wrap_gate.Put(at.At(a, base).a, flag)
+end
+
 func th_check_try_block(s &: Sema, a &: at.Ast, nid: int):
     n := at.Get(a, nid)
     sp := span_of(a, nid)
@@ -1349,6 +1475,7 @@ func th_check_try_block(s &: Sema, a &: at.Ast, nid: int):
         ret
     end
     sema_load_err_prelude(s, a)
+    rethrow := th_catch_rethrow(a, nid)
     tag := str.FromInt(nid as i64)
     fail := "__tf" + tag
     mut errv := ""
@@ -1379,6 +1506,9 @@ func th_check_try_block(s &: Sema, a &: at.Ast, nid: int):
     check_stmt(s, a, loop)
     ctx := s.try_ctx.Pop()
     s.pre_stmts.Push(loop)
+    if rethrow:
+        th_note_rethrow(s, a, n, sp, ctx)
+    end
     if ctx.owned_errs and not ctx.other_errs and not n.view_glue:
         released := th_release_after_catch(s, a, n.b, n.name)
         if released != 0:

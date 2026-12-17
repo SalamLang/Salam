@@ -27,8 +27,10 @@
 # behind the next launch, so a dark page does not start with a white frame.
 #
 # --version NAME and --build NUMBER set CFBundleShortVersionString and
-# CFBundleVersion (1.0 and 1 by default). --min-ios VERSION (15.0 by default)
-# is both MinimumOSVersion and the deployment target of the compile.
+# CFBundleVersion (1.0 and 1 by default). --min-ios VERSION (15.0 by default,
+# 12.0 at the lowest) is both MinimumOSVersion and the deployment target of the
+# compile. Below 14.0 the launch screen is a storyboard compiled with ibtool,
+# and below 13.0 the app runs without scenes, from the app delegate.
 # --orientation portrait or landscape limits the supported orientations; auto,
 # the default, allows portrait and both landscapes. --category (game, social,
 # productivity, utilities, education, finance, health, lifestyle, music, news,
@@ -246,6 +248,11 @@ case $MINIOS in
     ;;
 esac
 [ -n "$MINIOS" ] || MINIOS=15.0
+MINMAJOR=${MINIOS%%.*}
+if [ "$MINMAJOR" -lt 12 ]; then
+    echo "build-ios-app: --min-ios must be 12.0 or newer, the oldest iOS that Xcode still builds for, not '$MINIOS'" >&2
+    exit 2
+fi
 app_check_orientation "$ORIENT" build-ios-app || exit 2
 app_category_known "$CATEGORY" build-ios-app || exit 2
 if [ -n "$ICON" ]; then
@@ -318,7 +325,9 @@ if [ "$DEVICE" = 1 ]; then
 else
     SDK=iphonesimulator
     PLATFORM=iPhoneSimulator
-    TRIPLE=arm64-apple-ios$MINIOS-simulator
+    SIMMIN=$MINIOS
+    [ "$MINMAJOR" -ge 14 ] || SIMMIN=14.0
+    TRIPLE=arm64-apple-ios$SIMMIN-simulator
 fi
 if [ "$DRY" = 1 ]; then
     for kv in "id=$ID" "name=$NAME" "version=$VERSION" "build=$BUILDNUM" "icon=$ICON" \
@@ -391,7 +400,7 @@ if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan || wa
     HOST_LIBS="$HOST_LIBS -framework CoreBluetooth"
 fi
 # shellcheck disable=SC2086
-$CC -O2 -fobjc-arc $HOST_DEFS $NATIVE_DEFS -c "$MOBILE/host/ios/salam_host.m" -o "$work/obj/salam_host_ios.o"
+$CC -O2 -fobjc-arc -Werror=unguarded-availability-new $HOST_DEFS $NATIVE_DEFS -c "$MOBILE/host/ios/salam_host.m" -o "$work/obj/salam_host_ios.o"
 $CC -O2 -c "$MOBILE/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
 SIM_ENT=
 if [ "$DEVICE" = 0 ] && uses_host_call salam_host_secure_set; then
@@ -487,20 +496,67 @@ maps) add_category navigation ;;
 *) add_category "$CATEGORY" ;;
 esac
 
-cat >"$OUT/App.app/Info.plist" <<PLIST
+LAUNCH_KEYS="<key>UILaunchScreen</key><dict>$LAUNCH</dict>"
+if [ "$MINMAJOR" -lt 14 ]; then
+    BOARD_COLOR='<color key="backgroundColor" white="1" alpha="1" colorSpace="custom" customColorSpace="genericGamma22GrayColorSpace"/>'
+    if [ -n "$SPLASH_COLOR" ]; then
+        BOARD_COLOR="<color key=\"backgroundColor\" $(printf %s "$SPLASH_COMPONENTS" | sed 's/"\([a-z]*\)":"\([0-9.]*\)"/\1="\2"/g; s/,/ /g') colorSpace=\"custom\" customColorSpace=\"sRGB\"/>"
+    fi
+    BOARD_ICON=
+    BOARD_ICON_FIX=
+    BOARD_ICON_RES=
+    if [ -n "$SPLASH_ICON" ]; then
+        BOARD_ICON='<subviews><imageView userInteractionEnabled="NO" contentMode="center" image="SplashIcon"
+                            translatesAutoresizingMaskIntoConstraints="NO" id="sl-im-age"/></subviews>'
+        BOARD_ICON_FIX='<constraints>
+                            <constraint firstItem="sl-im-age" firstAttribute="centerX" secondItem="sl-vi-ew0" secondAttribute="centerX" id="sl-cx-000"/>
+                            <constraint firstItem="sl-im-age" firstAttribute="centerY" secondItem="sl-vi-ew0" secondAttribute="centerY" id="sl-cy-000"/>
+                        </constraints>'
+        BOARD_ICON_RES='<resources><image name="SplashIcon" width="120" height="120"/></resources>'
+    fi
+    mkdir -p "$work/launch"
+    cat >"$work/launch/LaunchScreen.storyboard" <<BOARD
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleExecutable</key><string>App</string>
-    <key>CFBundleIdentifier</key><string>$ID</string>
-    <key>CFBundleName</key><string>$NAME</string>
-    <key>CFBundleDisplayName</key><string>$NAME</string>
-    <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>${VERSION:-1.0}</string>
-    <key>CFBundleVersion</key><string>${BUILDNUM:-1}</string>
-    <key>MinimumOSVersion</key><string>$MINIOS</string>
-    <key>UILaunchScreen</key><dict>$LAUNCH</dict>$USAGE_KEYS$URL_TYPES
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" toolsVersion="21701"
+    targetRuntime="iOS.CocoaTouch" propertyAccessControl="none" useAutolayout="YES" launchScreen="YES"
+    useTraitCollections="YES" useSafeAreas="YES" colorMatched="YES" initialViewController="sl-vc-000">
+    <dependencies>
+        <plugIn identifier="com.apple.InterfaceBuilder.IBCocoaTouchPlugin" version="21679"/>
+        <capability name="Safe area layout guides" minToolsVersion="9.0"/>
+        <capability name="documents saved in the Xcode 8 format" minToolsVersion="8.0"/>
+    </dependencies>
+    <scenes>
+        <scene sceneID="sl-sc-000">
+            <objects>
+                <viewController id="sl-vc-000" sceneMemberID="viewController">
+                    <view key="view" contentMode="scaleToFill" id="sl-vi-ew0">
+                        <rect key="frame" x="0.0" y="0.0" width="390" height="844"/>
+                        <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                        $BOARD_ICON
+                        <viewLayoutGuide key="safeArea" id="sl-sa-000"/>
+                        $BOARD_COLOR
+                        $BOARD_ICON_FIX
+                    </view>
+                </viewController>
+                <placeholder placeholderIdentifier="IBFirstResponder" id="sl-fr-000" userLabel="First Responder" sceneMemberID="firstResponder"/>
+            </objects>
+        </scene>
+    </scenes>
+    $BOARD_ICON_RES
+</document>
+BOARD
+    if xcrun ibtool --compile "$OUT/App.app/LaunchScreen.storyboardc" "$work/launch/LaunchScreen.storyboard" \
+        --minimum-deployment-target "$MINIOS" --target-device iphone --target-device ipad \
+        >"$work/launch/ibtool.log" 2>&1 && [ -d "$OUT/App.app/LaunchScreen.storyboardc" ]; then
+        LAUNCH_KEYS="<key>UILaunchStoryboardName</key><string>LaunchScreen</string>"
+    else
+        cat "$work/launch/ibtool.log" >&2
+        echo "build-ios-app: ibtool failed; iOS 12 and 13 will show the app in a letterbox" >&2
+    fi
+fi
+SCENE_KEYS=
+if [ "$MINMAJOR" -ge 13 ]; then
+    SCENE_KEYS='
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationSupportsMultipleScenes</key><false/>
@@ -514,7 +570,22 @@ cat >"$OUT/App.app/Info.plist" <<PLIST
                 </dict>
             </array>
         </dict>
-    </dict>
+    </dict>'
+fi
+cat >"$OUT/App.app/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>App</string>
+    <key>CFBundleIdentifier</key><string>$ID</string>
+    <key>CFBundleName</key><string>$NAME</string>
+    <key>CFBundleDisplayName</key><string>$NAME</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>${VERSION:-1.0}</string>
+    <key>CFBundleVersion</key><string>${BUILDNUM:-1}</string>
+    <key>MinimumOSVersion</key><string>$MINIOS</string>
+    $LAUNCH_KEYS$USAGE_KEYS$URL_TYPES$SCENE_KEYS
     <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
     <key>CFBundleSupportedPlatforms</key><array><string>$PLATFORM</string></array>
     <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
@@ -571,7 +642,9 @@ if [ -n "$ICON" ] || [ -n "$SPLASH_COLOR" ] || [ -n "$SPLASH_ICON" ]; then
             "$OUT/App.app/Info.plist"
     else
         echo "build-ios-app: actool failed, the launch screen has no colour or image" >&2
-        /usr/libexec/PlistBuddy -c "Delete :UILaunchScreen" -c "Add :UILaunchScreen dict" "$OUT/App.app/Info.plist"
+        if [ "$MINMAJOR" -ge 14 ]; then
+            /usr/libexec/PlistBuddy -c "Delete :UILaunchScreen" -c "Add :UILaunchScreen dict" "$OUT/App.app/Info.plist"
+        fi
     fi
 fi
 if [ -d "$MOBILE/host/fonts" ]; then

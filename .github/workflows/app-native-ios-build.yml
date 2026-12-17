@@ -139,3 +139,77 @@ jobs:
           xcrun simctl spawn "$dev" log show --last 3m --style compact --predicate 'process == "App"' | tail -40 || true
           xcrun simctl shutdown "$dev" || true
           test -f "$data/Documents/tapped.txt"
+
+      - name: Build for iOS 12.0
+        env:
+          SALAM: ${{ steps.tree.outputs.salam }}
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -target arm64-apple-ios12.0 -isysroot "$sdk" -fobjc-arc \
+            -Werror=unguarded-availability-new -DSALAM_HOST_CONTACTS=1 -DSALAM_HOST_BLUETOOTH=1 \
+            -DSALAM_NATIVE_PROGRAM=1 -fsyntax-only compiler/mobile/host/ios/salam_host.m
+          sh tools/bash/build-ios-app.sh compiler/mobile/host/ios/smoke.salam --native --device \
+            --min-ios 12.0 --splash-color "#204060" --out "$RUNNER_TEMP/ios12-device"
+          app="$RUNNER_TEMP/ios12-device/App.app"
+          otool -l "$RUNNER_TEMP/ios12-device/work/obj/salam_app.o" | grep -A4 LC_BUILD_VERSION | tee "$RUNNER_TEMP/obj-ver.txt"
+          grep -q 'minos 12.0' "$RUNNER_TEMP/obj-ver.txt"
+          otool -l "$app/App" | grep -A4 LC_BUILD_VERSION | grep -q 'minos 12.0'
+          test -d "$app/LaunchScreen.storyboardc"
+          /usr/libexec/PlistBuddy -c "Print :UILaunchStoryboardName" "$app/Info.plist"
+          if /usr/libexec/PlistBuddy -c "Print :UIApplicationSceneManifest" "$app/Info.plist" 2>/dev/null; then
+            echo "the iOS 12 app must not have a scene manifest" >&2
+            exit 1
+          fi
+
+      - name: Run the iOS 12.0 smoke page on the simulator
+        env:
+          SALAM: ${{ steps.tree.outputs.salam }}
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          sh tools/bash/build-ios-app.sh compiler/mobile/host/ios/smoke.salam --native --min-ios 12.0 \
+            --splash-color "#204060" --out "$RUNNER_TEMP/smoke-ios12" --id app.salam.smoke12
+          dev=$(xcrun simctl list devices available | grep -m1 'iPhone' | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
+          test -n "$dev"
+          xcrun simctl boot "$dev"
+          xcrun simctl bootstatus "$dev" -b
+          xcrun simctl install "$dev" "$RUNNER_TEMP/smoke-ios12/App.app"
+          data=$(xcrun simctl get_app_container "$dev" app.salam.smoke12 data)
+          xcrun simctl launch "$dev" app.salam.smoke12 \
+            -salam-script "wait 4000;tap 200,300;wait 4000;tap 200,300;wait 4000;tap 200,300;wait 4000;tap 200,300;wait 4000;tap 200,300"
+          i=0
+          while [ $i -lt 90 ]; do
+            test -f "$data/Documents/tapped.txt" && break
+            sleep 2
+            i=$((i + 1))
+          done
+          xcrun simctl io "$dev" screenshot "$RUNNER_TEMP/smoke-ios12.png" || true
+          xcrun simctl spawn "$dev" log show --last 3m --style compact --predicate 'process == "App"' | tail -40 || true
+          xcrun simctl shutdown "$dev" || true
+          test -f "$data/Documents/tapped.txt"
+
+      - name: Link plain programs for iOS with the built-in linker
+        env:
+          SALAM: ${{ steps.tree.outputs.salam }}
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/plain"
+          cd "$RUNNER_TEMP/plain"
+          printf 'func main:\n    println "salam", 6 * 7\nend\n' >hello.salam
+          SDKROOT=$(xcrun --sdk iphoneos --show-sdk-path) "$SALAM" build hello.salam --backend=native \
+            --linker=builtin --target=arm64-apple-ios12.0 --output=hello12
+          otool -l hello12 | grep -A4 LC_BUILD_VERSION | grep -q 'minos 12.0'
+          otool -l hello12 | grep -q LC_DYLD_INFO_ONLY
+          SDKROOT=$(xcrun --sdk iphonesimulator --show-sdk-path) "$SALAM" build hello.salam --backend=native \
+            --linker=builtin --target=arm64-apple-ios14.0-simulator --output=hellosim
+          otool -l hellosim | grep -A4 LC_BUILD_VERSION
+          dev=$(xcrun simctl list devices available | grep -m1 'iPhone' | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
+          xcrun simctl boot "$dev"
+          xcrun simctl bootstatus "$dev" -b
+          out=$(xcrun simctl spawn "$dev" "$PWD/hellosim")
+          xcrun simctl shutdown "$dev" || true
+          echo "$out"
+          test "$out" = "salam 42"

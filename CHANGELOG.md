@@ -177,6 +177,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - The language server shows the `W319` and `W320` warnings `salam check` gives for server calls and browser calls made while a view renders. `salam check` no longer counts the hidden head markers of a route in its `W321` and `W326` element counts, and knows a component whose name contains a zero width non-joiner when it counts components (#5455).
 - A constant given with `-d` or in `salam.cfg` is no longer reported as a bare word in a style value (#5455).
 - The style records of the layout check are cleared before each snippet of the REPL, each input of a page build and each extra target of a language server request (#5447).
+- `salam check` reports a bare colour such as `#251d3a` in a style value that an `if` in the same view changes (#5398).
 
 ### Behaviour changes
 

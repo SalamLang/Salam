@@ -26,6 +26,31 @@ Directories named `.git`, `node_modules`, `build`, `out`, `target`, `dist`,
 the output is stable. `salam test --list` prints the discovered files without
 running anything.
 
+## Project settings: `[test]` in salam.toml
+
+A project can pin where its tests live. When `salam test` is started with no
+path in a folder whose `salam.toml` has a `[test]` table, it scans what the
+table names instead of the whole folder:
+
+```toml
+[test]
+dirs = ["tests", "src"]
+exclude = ["tests/slow", "*_wip_test.salam"]
+backend = "vm"
+flags = ["--ownership=error"]
+```
+
+| Key | Meaning |
+| --- | --- |
+| `dirs` | Directories or files to scan, relative to the project folder (default: the whole folder) |
+| `exclude` | Paths or glob patterns to leave out. A pattern with a `/` is matched against the path from the project folder, and also leaves out everything under it; a pattern without one is matched against every directory and file name. `*` and `?` stay within one name, `**` crosses directories |
+| `backend` | The backend to use when the command line gives no `--backend` |
+| `flags` | Compiler options for every test file, as on the command line |
+
+Without a `[test]` table, or when paths are given (`salam test tests/unit`),
+nothing changes. `--list` shows which files the table selects. Key names are
+English, as in the rest of the project file.
+
 ## Three kinds of test file
 
 ### 1. Unit tests: `test_` functions

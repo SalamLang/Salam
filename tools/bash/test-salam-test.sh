@@ -226,6 +226,21 @@ echo "== lcov"
 cat cover.lcov
 step test cover --cover --backend=vm
 step test cover --cover --bench
+mkdir -p proj/tests/slow
+printf '[test]\ndirs = ["tests", "extra_test.salam"]\nexclude = ["tests/slow", "*_wip_test.salam"]\nbackend = "vm"\n' >proj/salam.toml
+printf 'func test_a():\n    testing.AssertEqInt(1, 1)\nend\n' >proj/tests/a_test.salam
+printf 'func test_slow():\n    testing.AssertEqInt(1, 2)\nend\n' >proj/tests/slow/b_test.salam
+printf 'func test_wip():\n    testing.AssertEqInt(1, 2)\nend\n' >proj/tests/c_wip_test.salam
+printf 'func test_other():\n    testing.AssertEqInt(1, 2)\nend\n' >proj/other_test.salam
+printf 'func test_extra():\n    testing.AssertEqInt(2, 2)\nend\n' >proj/extra_test.salam
+(
+    cd proj || exit 1
+    step test --list
+    step test
+    step test other_test.salam --list
+    printf '[test]\nbackend = "bogus"\n' >salam.toml
+    step test
+)
 cd "$work/fa" || exit 1
 step test
 step test math_test.salam --format=json

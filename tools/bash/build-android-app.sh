@@ -762,6 +762,16 @@ fi
 if uses_host_call salam_host_contacts; then
     declare_permission READ_CONTACTS
 fi
+if uses_host_call salam_host_camera_open; then
+    declare_permission CAMERA
+    grep -q 'android.hardware.camera"' "$MANIFEST" || {
+        awk '{ print } /android.permission.CAMERA"/ && !done {
+            print "    <uses-feature android:name=\"android.hardware.camera\" android:required=\"false\" />"
+            done = 1
+        }' "$MANIFEST" >"$MANIFEST.new"
+        mv "$MANIFEST.new" "$MANIFEST"
+    }
+fi
 for name in $PERMS; do
     case $name in
     contacts) declare_permission READ_CONTACTS ;;

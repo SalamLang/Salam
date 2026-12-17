@@ -439,8 +439,13 @@ if [ "$NATIVE" = 1 ] && [ "${MINSDK:-24}" -lt 21 ] && [ -d "$NDK" ] && [ -z "${S
         rm -rf "$LEGACY.new.$$"
         sh "$STAGER" --no-sqlite "$LEGACY.new.$$" "$NDK" >/dev/null
         printf '%s\n' "$key" >"$LEGACY.new.$$/stamp"
-        rm -rf "$LEGACY"
-        mv "$LEGACY.new.$$" "$LEGACY"
+        if [ "$(cat "$LEGACY/stamp" 2>/dev/null)" = "$key" ]; then
+            rm -rf "$LEGACY.new.$$"
+        else
+            [ ! -d "$LEGACY" ] || mv "$LEGACY" "$LEGACY.old.$$"
+            mv "$LEGACY.new.$$" "$LEGACY"
+            rm -rf "$LEGACY.old.$$"
+        fi
     fi
 fi
 [ -d "$NDK" ] || [ -n "$PACK" ] || {

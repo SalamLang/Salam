@@ -41,8 +41,8 @@ SQLite works at every level and with no NDK: the staged folder carries it,
 compiled once per ABI for the lowest level that ABI runs on (14 for
 armeabi-v7a and x86, 21 for the 64-bit ABIs), with no text relocations and
 checked against the C library of that level. The one call it needs that
-Android 4.0 lacks, `mmap64`, comes from the small compatibility object linked
-into every app below level 21. SQLite is the only standard package with C
+Android 4.0 lacks, `mmap64`, is a small member of the 32-bit archives that
+calls the older `mmap`. SQLite is the only standard package with C
 sources that runs on Android; the others link desktop system libraries.
 
 Checked on emulators for Android 4.0.4 (API 15, x86) and 5.0 (API 21,
@@ -63,8 +63,8 @@ With `--native` no NDK is needed when the release folder has
 `mobile/android-sysroot` (or `SALAM_ANDROID_SYSROOT` names such a folder): it
 holds the C library stubs, start files, compiler runtime, prebuilt host
 objects and SQLite, about 10 MB. `tools/bash/stage-android-sysroot.sh OUT [NDK]`
-makes it from an NDK (`--no-sqlite` leaves SQLite out; with it, SQLite is
-downloaded once from sqlite.org). An app that uses `db.sqlite` builds from
+makes it from an NDK; it downloads SQLite once from sqlite.org, and
+`--no-sqlite` leaves SQLite out. An app that uses `db.sqlite` builds from
 it with no NDK.
 
 A debug key is made on the first build and kept in `~/.salam/android`. Keep it:

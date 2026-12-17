@@ -6,7 +6,8 @@
 # ABI too, for the lowest level that ABI runs on (14 for armeabi-v7a and x86,
 # 21 for the 64-bit ones), into sysroot/usr/lib/<triple>/libsqlite3.a, where
 # the built-in linker finds it for a program that imports db.sqlite. Every
-# function it calls is checked against the C library of that level.
+# function it calls is checked against the C library of that level; the one
+# Android 4.0 lacks, mmap64, is a member of the 32-bit archives.
 #
 # Usage: tools/bash/stage-android-sysroot.sh [--no-sqlite] OUT [NDK]
 #   OUT  the folder to create (for a release: <release>/mobile/android-sysroot)
@@ -107,13 +108,14 @@ for spec in aarch64:aarch64-linux-android:aarch64-linux-android:arm64-v8a \
     if [ -n "$SQLITE_DIR" ]; then
         floor=21
         compat=
+        mkdir -p "$OUT/work"
         case $arch in
         arm | i686)
             floor=14
-            compat=$host/salam_compat.o
+            compat=$OUT/work/salam_mmap64.o
+            "$CC" --target="${cc}14" -O2 -fPIC -c "$MOBILE/host/android/salam_mmap64.c" -o "$compat"
             ;;
         esac
-        mkdir -p "$OUT/work"
         # shellcheck disable=SC2086
         "$CC" --target="${cc}$floor" -O2 -fPIC -w $SQLITE_CFLAGS -c "$SQLITE_DIR/sqlite3.c" -o "$OUT/work/sqlite3.o"
         lib=$OUT/sysroot/usr/lib/$tri
@@ -131,7 +133,8 @@ for spec in aarch64:aarch64-linux-android:aarch64-linux-android:arm64-v8a \
             exit 1
         }
         rm -f "$lib/libsqlite3.a"
-        "$LLVM/bin/llvm-ar" rcs "$lib/libsqlite3.a" "$OUT/work/sqlite3.o"
+        # shellcheck disable=SC2086
+        "$LLVM/bin/llvm-ar" rcs "$lib/libsqlite3.a" "$OUT/work/sqlite3.o" $compat
     fi
 done
 rm -rf "$OUT/work"

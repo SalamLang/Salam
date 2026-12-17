@@ -519,9 +519,20 @@ func sf_elem_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, e: int, depth: 
             end
             if su_call_decl(s, p) != 0 and su_arg_ret_only(s, p, ai + 1) and
                 str.Equals(at.At(a, p).type_str, "str"):
-                vgp := su_parent(pm, p)
-                ret vgp != 0 and at.KindOf(a, vgp) == at.AST_BINARY and
-                    at.At(a, vgp).op == tok.TK_PLUS and str.Equals(at.At(a, vgp).type_str, "str")
+                cur = p
+                continue
+            end
+            if su_call_decl(s, p) != 0 and su_classify(s, a, pm, cur) == SU_READ:
+                ret true
+            end
+            mcal := at.At(a, p).a
+            if mcal != 0 and at.KindOf(a, mcal) == at.AST_MEMBER and
+                ow_is_container(at.At(a, at.At(a, mcal).a).type_str):
+                mkey := su_method_key(at.At(a, mcal).name)
+                if str.Equals(mkey, "has") or str.Equals(mkey, "get") or str.Equals(mkey, "remove") or
+                    str.Equals(mkey, "contains"):
+                    ret true
+                end
             end
             ret su_call_decl(s, p) == 0 and sf_str_builtin(s, a, p)
         end
@@ -556,6 +567,35 @@ func sf_elem_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, e: int, depth: 
     ret false
 end
 
+func sf_each_piece_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, lnid: int): bool:
+    lname := at.At(a, lnid).name
+    body := at.At(a, lnid).b
+    if str.Len(lname) == 0 or body == 0:
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, lname, refs)
+    mut ok := true
+    repeat refs.Len() in i:
+        r := refs.Get(i)
+        if su_in_lambda(a, pm, r):
+            ok = false
+            break
+        end
+        rp := su_parent(pm, r)
+        if rp != 0 and at.KindOf(a, rp) == at.AST_ASSIGN and at.At(a, rp).a == r:
+            ok = false
+            break
+        end
+        if not sf_elem_ok(s, a, pm, r, 0):
+            ok = false
+            break
+        end
+    end
+    refs.Free()
+    ret ok
+end
+
 func sf_split_use_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
     p := su_parent(pm, r)
     if p == 0 or su_in_lambda(a, pm, r) or at.At(a, r).ref_arg or at.At(a, r).ref_arg_ptr:
@@ -576,6 +616,9 @@ func sf_split_use_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): b
     end
     if k == at.AST_INDEX:
         ret pn.a == r and sf_elem_ok(s, a, pm, p, 0)
+    end
+    if k == at.AST_EACH:
+        ret pn.a == r and sf_each_piece_ok(s, a, pm, p)
     end
     if k == at.AST_CALL and pn.a != r:
         if ow_reader_call(s, a, p):
@@ -3125,6 +3168,46 @@ func sf_report_shallow_frees(s &: Sema, a &: at.Ast, fnid: int, body: int):
     decls.Free()
 end
 
+func sf_param_frees(s &: Sema, a &: at.Ast, call: int, arg: int): bool:
+    if not s.sum_ready:
+        ret false
+    end
+    fi := su_fn_idx(s, su_call_decl(s, call))
+    if fi < 0:
+        ret false
+    end
+    mut slot := -1
+    repeat at.ChildCount(a, call) in i:
+        if at.Child(a, call, i) == arg:
+            slot = i + 1
+        end
+    end
+    if slot < 1 or slot >= su_np(s, fi):
+        ret false
+    end
+    idx := s.sum_off.Get(fi) + slot
+    ret s.sp_free.Get(idx) or s.sp_mfree.Get(idx)
+end
+
+func sf_user_frees(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str): bool:
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut hit := false
+    repeat refs.Len() in i:
+        r := refs.Get(i)
+        p := su_parent(pm, r)
+        if p != 0 and at.KindOf(a, p) == at.AST_CALL and at.At(a, p).a != r and
+            su_call_decl(s, p) != 0:
+            if su_classify(s, a, pm, r) == SU_FREE or sf_param_frees(s, a, p, r):
+                hit = true
+                break
+            end
+        end
+    end
+    refs.Free()
+    ret hit
+end
+
 func sf_report_handed_out(s &: Sema, a &: at.Ast, fnid: int, c: SfCand):
     if pkg_in_stdlib(s.file) or sf_in_compiler_tree(s.file) or has_marker(a, fnid, "leak") or
         c.dup or c.moved:
@@ -3169,7 +3252,8 @@ func sf_report_unfreed(s &: Sema, a &: at.Ast, fnid: int, body: int):
             not lk_acc_managed(a, decls, d) and not su_in_lambda(a, pm, d) and sf_cont_elems_owning(s, a, init, kind) and
             sf_shallow_init_owned(s, a, body, init):
             sc := sf_scan_container(s, a, pm, body, name, init, kind)
-            if sc.shallow == 0 and not sc.full and not sc.efreed and not sc.handed and sc.owned:
+            if sc.shallow == 0 and not sc.full and not sc.efreed and not sc.handed and sc.owned and
+                not sf_user_frees(s, a, pm, body, name):
                 msg := co.Format1(
                     i18.Tr(
                         "'%s' holds owned elements and is never freed or handed on, so the container and its elements leak"
@@ -3953,7 +4037,8 @@ func sf_run(s &: Sema, a &: at.Ast, fnid: int, owner: int, body: int):
             if c.ok and c.kind == 4 and not sf_split_strict(s, a, pm, body, c.name):
                 sc := sf_scan_container(s, a, pm, body, c.name, at.At(a, c.decl).a, 4)
                 c.kind = 1
-                if sc.shallow == 0 and not sc.full and not sc.efreed:
+                if sc.shallow == 0 and not sc.full and not sc.efreed and
+                    moves == 0 and not sf_user_frees(s, a, pm, body, c.name):
                     sf_report_handed_out(s, a, fnid, c)
                 end
             else c.ok and c.kind == 1 and sf_server_list(s, a, pm, fnid, body, c):

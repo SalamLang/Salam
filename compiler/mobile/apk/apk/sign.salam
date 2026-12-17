@@ -155,7 +155,17 @@ func sign_data(key_pem: str, data: compress.ByteBuf, algo &: int): compress.Byte
     ret out
 end
 
-func new_debug_key(path: str):
+func write_key_file(path: str, content: str): bool:
+    partial := path + ".partial"
+    if os.WriteFile(partial, content) < 0 or os.FileSize(partial) != content.Len() as i64 or
+        os.Move(partial, path) != 0:
+        _gone := os.Remove(partial)
+        ret false
+    end
+    ret true
+end
+
+func new_debug_key(path: str): bool:
     mut priv := ""
     mut public := ""
     if not tls.EcdhP256Generate(priv, public):
@@ -192,35 +202,31 @@ func new_debug_key(path: str):
     signature := sign_data(key_pem, tbs, algo)
     cert := der_join(0x30, [tbs, algorithm, bit_string(signature)])
     content := key_pem + pem("CERTIFICATE", cert)
-    partial := path + ".partial"
-    if os.WriteFile(partial, content) < 0 or os.FileSize(partial) != content.Len() as i64 or
-        os.Move(partial, path) != 0:
-        _gone := os.Remove(partial)
-        Fail("cannot write " + path)
-    end
+    ret write_key_file(path, content)
 end
 
-func create_debug_key(dir: str, path: str, rsa: bool):
-    lock := dir + "/debug.lock"
+func create_debug_key(path: str, rsa: bool):
+    lock := path + ".lock"
+    limit := rsa ? 3000 : 300
     mut waited := 0
     until os.Mkdir(lock) != 0:
         if os.Exists(path):
             ret
         end
-        if waited >= 300:
+        if waited >= limit:
             Fail("another build holds " + lock + "; delete it if none is running")
         end
         time.Sleep(100)
         waited++
     end
+    mut made := true
     if not os.Exists(path):
-        if rsa:
-            new_rsa_debug_key(path)
-        else:
-            new_debug_key(path)
-        end
+        made = rsa ? new_rsa_debug_key(path) : new_debug_key(path)
     end
     _gone := os.Rmdir(lock)
+    if not made:
+        Fail("cannot write " + path)
+    end
 end
 
 func DebugSigner(rsa: bool): Signer:
@@ -232,7 +238,7 @@ func DebugSigner(rsa: bool): Signer:
     path := dir + (rsa ? "/debug-rsa.pem" : "/debug.pem")
     if not os.Exists(path):
         os.MkdirAll(dir)
-        create_debug_key(dir, path, rsa)
+        create_debug_key(path, rsa)
     end
     ret LoadSigner(path, path)
 end

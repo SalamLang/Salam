@@ -67,6 +67,7 @@ object Audio {
     fun captureStart(rate: Int, channels: Int, voice: Int): Int {
         synchronized(lock) {
             stopCapture()
+            if (Build.VERSION.SDK_INT < 21) return 0
             if (!granted()) return -1
             val am = manager() ?: return 0
             val format = AudioFormat.ENCODING_PCM_16BIT
@@ -149,6 +150,7 @@ object Audio {
     fun playStart(rate: Int, channels: Int, voice: Int): Int {
         synchronized(lock) {
             stopPlay()
+            if (Build.VERSION.SDK_INT < 21) return 0
             val am = manager() ?: return 0
             val format = AudioFormat.ENCODING_PCM_16BIT
             val min = AudioTrack.getMinBufferSize(rate, channelOut(channels), format)

@@ -176,7 +176,10 @@ ok   lib/whole_test.salam (210.4ms)
 FAIL: 1 of 5 tests failed in 1 of 3 files
 ```
 
-A whole-program or compile-check file counts as one test. Its output is shown
+A test that calls `testing.Skip` prints one `--- SKIP: name (reason)` line,
+the file line counts it (`2 tests passed, 1 skipped`), and the summary adds
+`SKIP: 1 tests`. In `--format=teamcity` a skipped test is a `testIgnored`
+message. A whole-program or compile-check file counts as one test. Its output is shown
 only when it fails, under `--- output ---`. `--verbose` prints everything, the
 `--- PASS` lines included, and `--bench` always prints the benchmark lines.
 Times under a second are shown in milliseconds, longer ones in seconds; a whole

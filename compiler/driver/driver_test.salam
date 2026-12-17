@@ -1428,21 +1428,7 @@ func run_unit_file(opt &: Dr, path: str, tf: TestFile, ex: Expectations): int:
         child.inputs = Vector {} as Vector<str>
         child.inputs.Push(vpath)
         child.command = CMD_RUN
-        rc := Exec(child)
-        if str.Len(opt.test_report) > 0:
-            write_report_n(
-                opt,
-                rc == 0 ? "pass" : "fail",
-                selected,
-                rc == 0 ? selected : 0,
-                rc == 0 ? 0 : 1,
-                "",
-                selected,
-                rc == 0 ? 0 : 1,
-                0
-            )
-        end
-        ret rc
+        ret Exec(child)
     end
     exe := build_test_exe(opt, vpath)
     if str.Len(exe) == 0:
@@ -1743,6 +1729,9 @@ func run_worker():
             if str.Equals(status, "fail") and r.failed == 0:
                 r.failed = 1
             end
+            if r.units == 0 and (str.Equals(status, "fail") or str.Equals(status, "pass")):
+                units_from_output(r, str.Equals(g_rt_opt.test_format, "teamcity"))
+            end
             res.Free()
             sync.Lock(g_rt_mu)
             g_rt_results.Set(idx, r)
@@ -1779,6 +1768,41 @@ func run_line_name(line: str): str:
         ret ""
     end
     ret str.Substr(line, str.Len(head), str.Len(line) - str.Len(head))
+end
+
+func count_marked(out: str, head: str): int:
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    mut n := 0
+    each line in lines:
+        if str.StartsWith(line, head):
+            rest := str.Substr(line, str.Len(head), str.Len(line) - str.Len(head))
+            cut := str.IndexOf(rest, "'")
+            name := cut >= 0 ? str.Substr(rest, 0, cut) : rest
+            if not str.Contains(name, "/"):
+                n++
+            end
+        end
+    end
+    ret n
+end
+
+func units_from_output(r &: JobResult, teamcity: bool):
+    run_head := teamcity ? "##teamcity[testStarted name='" : "=== RUN   "
+    fail_head := teamcity ? "##teamcity[testFailed name='" : "--- FAIL: "
+    skip_head := teamcity ? "##teamcity[testIgnored name='" : "--- SKIP: "
+    r.units = count_marked(r.out, run_head)
+    r.bad_units = count_marked(r.out, fail_head)
+    r.skipped_units = count_marked(r.out, skip_head)
+    if str.Equals(r.status, "fail") and r.bad_units == 0:
+        r.bad_units = 1
+    end
+    if r.units < r.bad_units + r.skipped_units:
+        r.units = r.bad_units + r.skipped_units
+    end
+    if r.units == 0:
+        r.units = 1
+    end
 end
 
 func flush_block(b &: str.StringBuilder, blk &: str.StringBuilder):
@@ -2134,7 +2158,9 @@ pub func Test(opt &: Dr): int:
             )
         else:
             println co.Format2(
-                i18.Tr("PASS: %d tests in %d files"), co.ArgInt(units as i64), co.ArgInt(ran as i64)
+                i18.Tr("PASS: %d tests in %d files"),
+                co.ArgInt((units - skipped_units) as i64),
+                co.ArgInt(ran as i64)
             )
         end
         if skipped_units > 0:

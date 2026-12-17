@@ -70,6 +70,10 @@ mkdir noeol
 printf 'func test_quiet():\n    print "hello"\n    testing.AssertEqInt(1, 1)\nend\n' >noeol/print_test.salam
 step test noeol
 step test noeol --verbose
+mkdir skipped
+printf 'func test_later():\n    try:\n        testing.Skip("not ready")\n    catch e:\n        testing.FailErr(e)\n    end\nend\n\nfunc test_now():\n    testing.AssertEqInt(1, 1)\nend\n' >skipped/skip_test.salam
+step test skipped
+step test skipped --format=teamcity
 mkdir buildfail
 printf 'func test_types():\n    testing.AssertEqInt(1, "one")\nend\n' >buildfail/types_test.salam
 printf 'func main:\n    println missing_name\nend\n' >buildfail/script_test.salam

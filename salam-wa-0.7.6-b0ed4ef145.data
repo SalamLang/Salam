@@ -162166,6 +162166,32 @@ http2.HeadersAdd(hl, e.key, e.value)
 end
 http2.SendTrailers(_conn, c.stream_id, hl)
 end
+func _next_call(last: int): int:
+mut guard := 0
+until guard < GRPC_MAX_FRAMES:
+mut next := 0
+each st in _conn.streams.items:
+if st.got_headers and st.id > last and (next == 0 or st.id < next): next = st.id end
+end
+if next > 0: ret next end
+if _conn.goaway: ret http2.H2_POLL_ERROR end
+if http2.Poll(_conn) == http2.H2_POLL_ERROR: ret http2.H2_POLL_ERROR end
+guard++
+end
+ret http2.H2_POLL_ERROR
+end
+func _drop_streams(last: int):
+mut i := 0
+until i < _conn.streams.items.Len():
+st := _conn.streams.items.Get(i)
+if st.id <= last:
+compress.BufFree(st.data)
+_gone := _conn.streams.items.RemoveAt(i)
+else:
+i++
+end
+end
+end
 @en "NewServer"
 @fa "سرور جدید"
 pub func NewServer(port: int): Server:
@@ -162335,10 +162361,12 @@ http2.CloseConn(_conn)
 ret 0
 end
 mut handled := 0
+mut last := 0
 mut guard := 0
 until guard < GRPC_MAX_FRAMES:
-sid := http2.AwaitAnyHeaders(_conn, GRPC_MAX_FRAMES)
+sid := _next_call(last)
 if sid == http2.H2_POLL_ERROR: break end
+last = sid
 st := http2.StreamAt(_conn, sid)
 path := http2.HeadersGet(st.headers, ":path")
 slot := _alloc_call()
@@ -162356,6 +162384,7 @@ callhandler(fn, slot as i64)
 end
 _send_trailers(slot as i64)
 _release_call(slot)
+_drop_streams(last)
 handled++
 if _conn.goaway: break end
 guard++
@@ -405050,10 +405079,21 @@ st := str.FromInt(status as i64)
 defer mem.Free(st as void*)
 du := str.FromInt(ms)
 defer mem.Free(du as void*)
+if c.rpc != 0:
+keys.Push("method")
+vals.Push("RPC")
+if c.pattern.Len() > 0:
+keys.Push("rpc")
+vals.Push(c.pattern)
+end
+keys.Push("protocol")
+vals.Push(_protocol(c))
+else:
 keys.Push("method")
 vals.Push(http.Method(c.h))
 keys.Push("path")
 vals.Push(http.Path(c.h))
+end
 keys.Push("status")
 vals.Push(st)
 keys.Push("ms")
@@ -407002,10 +407042,10 @@ fn := _rpc_fn(name)
 mut rp := _rpc_new("grpc")
 if bad:
 _rpc_free(rp)
-rp = _rpc_fail("grpc", 0, names, vals, 400, "malformed_body")
+rp = _rpc_fail("grpc", 0, name, names, vals, 400, "malformed_body")
 else fn == 0:
 _rpc_free(rp)
-rp = _rpc_fail("grpc", 0, names, vals, 501, "unsupported")
+rp = _rpc_fail("grpc", 0, name, names, vals, 501, "unsupported")
 else:
 params := str.BufStr(b)
 _rpc_run(fn, rp, 0, name, params, names, vals)
@@ -408552,8 +408592,8 @@ str.BufAppend(b, id)
 end
 str.BufAppendChar(b, 125)
 end
-func _jr_fail(b &: str.StringBuilder, outer: i64, names: Vector<str>, vals: Vector<str>, status: int, code: str, rpc_code: int, id: str):
-rp := _rpc_fail("jsonrpc", outer, names, vals, status, code)
+func _jr_fail(b &: str.StringBuilder, outer: i64, method: str, names: Vector<str>, vals: Vector<str>, status: int, code: str, rpc_code: int, id: str):
+rp := _rpc_fail("jsonrpc", outer, method, names, vals, status, code)
 _jr_reply(b, rp, rpc_code, id)
 _rpc_free(rp)
 end
@@ -408571,7 +408611,7 @@ ret true
 end
 func _jr_one(b &: str.StringBuilder, outer: i64, s: str, n: int, p: int, names: Vector<str>, vals: Vector<str>): bool:
 if p >= n or _byte(s, p) != 123:
-_jr_fail(b, outer, names, vals, 400, "invalid_request", -32600, "")
+_jr_fail(b, outer, "", names, vals, 400, "invalid_request", -32600, "")
 ret true
 end
 ip := _find(s, n, p, "id")
@@ -408579,7 +408619,7 @@ mut ie := -1
 if ip >= 0:
 ie = _val_end(s, n, ip, 0)
 if ie < 0 or not _jr_id_ok(s, ip, ie):
-_jr_fail(b, outer, names, vals, 400, "invalid_request", -32600, "")
+_jr_fail(b, outer, "", names, vals, 400, "invalid_request", -32600, "")
 ret true
 end
 end
@@ -408599,7 +408639,7 @@ ve := _str_end(s, n, vp)
 ok = ve > 0 and _raw_is(s, vp, ve, "2.0")
 end
 if not ok:
-_jr_fail(b, outer, names, vals, 400, "invalid_request", -32600, id)
+_jr_fail(b, outer, "", names, vals, 400, "invalid_request", -32600, id)
 ret true
 end
 method := _unq(s, mp, _str_end(s, n, mp))
@@ -408611,7 +408651,7 @@ pe := _val_end(s, n, pp, 0)
 c := _byte(s, pp)
 if c == 91 or c != 123:
 if not has_id: ret false end
-_jr_fail(b, outer, names, vals, 400, "invalid_params", -32602, id)
+_jr_fail(b, outer, method, names, vals, 400, "invalid_params", -32602, id)
 ret true
 end
 params = s.Substr(pp, pe - pp)
@@ -408622,7 +408662,7 @@ defer mem.Free(params as void*)
 fn := _rpc_fn(method)
 if fn == 0:
 if not has_id: ret false end
-_jr_fail(b, outer, names, vals, 404, "method_not_found", -32601, id)
+_jr_fail(b, outer, method, names, vals, 404, "method_not_found", -32601, id)
 ret true
 end
 rp := _rpc_new("jsonrpc")
@@ -408640,11 +408680,11 @@ defer str.BufFree(b)
 p := _ws(body, n, 0)
 e := _val_end(body, n, p, 0)
 if p >= n or e < 0 or _ws(body, n, e) != n:
-_jr_fail(b, outer, names, vals, 400, "malformed_body", -32700, "")
+_jr_fail(b, outer, "", names, vals, 400, "malformed_body", -32700, "")
 ret str.BufStr(b)
 end
 if n > _body_limit:
-_jr_fail(b, outer, names, vals, 413, "body_too_large", 0, "")
+_jr_fail(b, outer, "", names, vals, 413, "body_too_large", 0, "")
 ret str.BufStr(b)
 end
 if _byte(body, p) != 91:
@@ -408654,7 +408694,7 @@ end
 items := _items(body, n, p)
 defer items.Free()
 if items.Len() == 0:
-_jr_fail(b, outer, names, vals, 400, "invalid_request", -32600, "")
+_jr_fail(b, outer, "", names, vals, 400, "invalid_request", -32600, "")
 ret str.BufStr(b)
 end
 str.BufAppendChar(b, 91)
@@ -409641,7 +409681,16 @@ end
 http.FreeLocal(h)
 end
 func _rpc_fail_w(ctx: i64):
-req := BeginRpc(ctx, "")
+path := http.Path(ctx)
+mut from := 0
+if path.Len() > 0: from = 1 end
+mut name := path.Substr(from, path.Len() - from)
+if _rpc_fn(name) == 0:
+mem.Free(name as void*)
+name = str.Clone("")
+end
+defer mem.Free(name as void*)
+req := BeginRpc(ctx, name)
 c := req.st as _Call*
 if c.rpc != 0:
 rp := c.rpc as _Rpc*
@@ -409650,11 +409699,11 @@ WriteProblem(req, p)
 end
 End(req)
 end
-func _rpc_fail(proto: str, outer: i64, names: Vector<str>, vals: Vector<str>, status: int, code: str): _Rpc*:
+func _rpc_fail(proto: str, outer: i64, method: str, names: Vector<str>, vals: Vector<str>, status: int, code: str): _Rpc*:
 rp := _rpc_new(proto)
 rp.want_status = status
 rp.want_code = code
-_rpc_run(_rpc_fail_w, rp, outer, "", "", names, vals)
+_rpc_run(_rpc_fail_w, rp, outer, method, "", names, vals)
 ret rp
 end
 func _rpc_fn(name: str): i64:
@@ -410994,7 +411043,7 @@ fn := _rpc_fn(method)
 mut rp := _rpc_new("jsonrpc")
 if fn == 0:
 _rpc_free(rp)
-rp = _rpc_fail("jsonrpc", 0, names, vals, 404, "method_not_found")
+rp = _rpc_fail("jsonrpc", 0, method, names, vals, 404, "method_not_found")
 r.rpc_code = -32601
 else:
 mut text := params
@@ -424783,6 +424832,7 @@ c.local = DefaultSettings()
 c.remote = DefaultSettings()
 c.pending_block = compress.NewByteBuf()
 if is_server:
+c.local.enable_push = 0
 c.next_id = 2
 else:
 c.next_id = 1
@@ -506722,6 +506772,7 @@ mut _tlast := ""
 mut _tcount := 0
 mut _tbad := 0
 mut _tfilter := ""
+mut _tskip := ""
 mut _tafter := ""
 mut _bn := 0 as i64
 mut _bi := 0 as i64
@@ -506973,10 +507024,7 @@ ret str.Clone(parts.Get(depth))
 end
 ret ""
 end
-func name_matches(name: str, pattern: str): bool:
-if str.Len(pattern) == 0:
-ret true
-end
+func one_matches(name: str, pattern: str): bool:
 mut f := pattern
 at_start := str.StartsWith(f, "^")
 if at_start:
@@ -506994,6 +507042,37 @@ else at_end:
 ret str.EndsWith(name, f)
 end
 ret str.Contains(name, f)
+end
+func name_matches(name: str, pattern: str): bool:
+if str.Len(pattern) == 0:
+ret true
+end
+alts := str.Split(pattern, "|")
+defer alts.Free()
+each a in alts:
+if one_matches(name, a):
+ret true
+end
+end
+ret false
+end
+func skip_hit(full: str): bool:
+if str.Len(_tskip) == 0:
+ret false
+end
+ps := str.Split(_tskip, "/")
+defer ps.Free()
+ns := str.Split(full, "/")
+defer ns.Free()
+if ps.Len() != ns.Len():
+ret false
+end
+repeat ns.Len() in i:
+if not name_matches(ns.Get(i), ps.Get(i)):
+ret false
+end
+end
+ret true
 end
 func tc_escape(s: str): str:
 mut out := str.Replace(s, "|", "||")
@@ -507468,6 +507547,9 @@ ret true
 end
 parent := _tname
 full := str.Len(parent) > 0 ? parent + "/" + name : name
+if skip_hit(full):
+ret true
+end
 parent_skipped := _tskipped
 parent_reason := _tskip_reason
 parent_thrown := _tthrown
@@ -507537,6 +507619,11 @@ end
 pub func SetFilter(part: str):
 _tfilter = part
 end
+@en "SetSkip"
+@fa "پالایه رد"
+pub func SetSkip(part: str):
+_tskip = part
+end
 @en "Selected"
 @fa "انتخاب شده"
 pub func Selected(name: str): bool:
@@ -507546,26 +507633,10 @@ _tafter = ""
 end
 ret false
 end
-if str.Len(_tfilter) == 0:
-ret true
+if skip_hit(name):
+ret false
 end
-mut f := filter_part(0)
-at_start := str.StartsWith(f, "^")
-if at_start:
-f = f.Substr(1, str.Len(f) - 1)
-end
-at_end := str.EndsWith(f, "$")
-if at_end:
-f = f.Substr(0, str.Len(f) - 1)
-end
-if at_start and at_end:
-ret str.Equals(name, f)
-else at_start:
-ret str.StartsWith(name, f)
-else at_end:
-ret str.EndsWith(name, f)
-end
-ret str.Contains(name, f)
+ret name_matches(name, filter_part(0))
 end
 @en "SuiteStart"
 @fa "شروع مجموعه"

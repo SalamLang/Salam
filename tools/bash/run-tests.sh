@@ -150,8 +150,8 @@ $cerrs"
         cp -R "$fabs/." "$jobdir/"
         if [ "$exp" != - ]; then
             got=$( (cd "$jobdir" && "$SALAM_ABS" routes --no-color --lang="$lang") 2>&1 | tr -d '\r')
-            if [ -d std/net/api ] && ! (cd "$jobdir" && "$SALAM_ABS" check main.salam --no-color --lang="$lang") >"$jobdir/check.log" 2>&1; then
-                echo "FAIL $label (salam check main.salam fails)"
+            if [ -d std/net/api ] && ! (cd "$jobdir" && "$SALAM_ABS" check . --no-color --lang="$lang") >"$jobdir/check.log" 2>&1; then
+                echo "FAIL $label (salam check fails)"
                 head -12 "$jobdir/check.log" | sed 's/^/  /'
                 rm -rf "$jobdir"
                 return
@@ -278,7 +278,15 @@ EOF_AMSGS
             ok=$?
             ;;
         http | api)
-            if [ -d std/net/api ]; then
+            if [ -d std/net/api ] && [ "$name" = api ]; then
+                (cd "$proj" && "$SALAM_ABS" check . --no-color) >>"$buildlog" 2>&1
+                ok=$?
+                if [ "$ok" = 0 ] && [ "$HOST_OS" = linux ]; then
+                    (cd "$proj" && "$SALAM_ABS" build --output="$jobdir/api.exe" --no-color --log-level=error) >>"$buildlog" 2>&1
+                    ok=$?
+                    [ "$ok" = 0 ] && [ -x "$jobdir/api.exe" ] || ok=1
+                fi
+            elif [ -d std/net/api ]; then
                 (cd "$proj" && "$SALAM_ABS" check main.salam --no-color) >>"$buildlog" 2>&1
                 ok=$?
             else

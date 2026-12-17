@@ -1295,8 +1295,10 @@ What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
 - Not yet: freeing the decoded input when the call ends. The handler gets
   the decoded strings and may keep them (in `store/`, in a cache, in its
   result), so freeing them at `End` is not safe without knowing that
-  nothing kept them. The access log names an rpc call by its local path
-  (`/Users.GetUser`).
+  nothing kept them.
+- The access log writes an rpc call as one line with `method=RPC`, the
+  method name and its protocol, in place of the local path:
+  `method=RPC rpc=Users.GetUser protocol=grpc status=200 ms=0 lang=en`.
 
 The runtime part is a new std package `net/api` (Persian `رابط‌برنامه`, one
 word with a half space, as `وب‌سوکت`): `Request`, `Response`, `Problem`,

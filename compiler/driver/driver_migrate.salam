@@ -1,0 +1,341 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package driver
+
+import io
+import os
+import str
+import conv
+import mem
+import os.process
+
+include pth "../sal_path.salam"
+include i18 "../i18n.salam"
+include co "../sal_core.salam"
+include src "../source.salam"
+include lo "../sal_layout/sal_layout.salam"
+
+struct MigStep:
+    pub version: int = 0
+    pub name: str = ""
+    pub label: str = ""
+    pub up: str = ""
+    pub down: str = ""
+end
+
+func api_test_entry(path: str): bool:
+    ret lo.ApiTestProject(path)
+end
+
+func mig_q(s: str): str:
+    mut b := str.NewBuilder()
+    str.BufAppend(b, "\"")
+    repeat s.Len() in i:
+        c := byte_at(s, i)
+        if c == 92:
+            str.BufAppend(b, "\\\\")
+        else c == 34:
+            str.BufAppend(b, "\\\"")
+        else c == 10:
+            str.BufAppend(b, "\\n")
+        else c == 13:
+            str.BufAppend(b, "\\r")
+        else c == 9:
+            str.BufAppend(b, "\\t")
+        else:
+            str.BufAppendChar(b, c)
+        end
+    end
+    str.BufAppend(b, "\"")
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret out
+end
+
+func mig_err(text: str): int:
+    io.EPrintln(text)
+    ret 1
+end
+
+func mig_number(file: str, version &: int, name &: str): bool:
+    if not str.EndsWith(file, ".sql") or str.EndsWith(file, ".down.sql"):
+        ret false
+    end
+    stem := str.Substr(file, 0, file.Len() - 4)
+    mut i := 0
+    until i < stem.Len() and byte_at(stem, i) >= 48 and byte_at(stem, i) <= 57:
+        i++
+    end
+    if i == 0 or i + 1 >= stem.Len() or byte_at(stem, i) != 95:
+        ret false
+    end
+    version = conv.ParseIntOr(str.Substr(stem, 0, i), 0) as int
+    name = str.Substr(stem, i + 1, stem.Len() - i - 1)
+    ret version > 0
+end
+
+func mig_steps(dir: str, steps &: Vector<MigStep>): bool:
+    mdir := pth.PathJoin(dir, "migrations")
+    if not os.IsDir(mdir):
+        io.EPrintln(co.Format1(i18.Tr("salam migrate: '%s' has no migrations/ folder"), co.ArgStr(dir)))
+        ret false
+    end
+    entries := os.ListDir(mdir)
+    defer entries.Free()
+    each e in entries:
+        if not str.EndsWith(e, ".sql") or str.EndsWith(e, ".down.sql"):
+            continue
+        end
+        mut version := 0
+        mut name := ""
+        if not mig_number(e, version, name):
+            io.EPrintln(
+                co.Format1(i18.Tr("salam migrate: '%s' is not named like 001_name.sql"), co.ArgStr("migrations/" + e))
+            )
+            ret false
+        end
+        label := str.Substr(e, 0, e.Len() - 4)
+        mut at_i := steps.Len()
+        repeat steps.Len() in k:
+            if steps.Get(k).version == version:
+                io.EPrintln(
+                    co.Format2(
+                        i18.Tr("salam migrate: '%s' and '%s' have the same number"),
+                        co.ArgStr(steps.Get(k).label),
+                        co.ArgStr(label)
+                    )
+                )
+                ret false
+            end
+        end
+        until at_i > 0 and steps.Get(at_i - 1).version > version:
+            at_i--
+        end
+        down_path := pth.PathJoin(mdir, label + ".down.sql")
+        steps.Insert(at_i, MigStep {
+            version = version,
+            name = name,
+            label = label,
+            up = io.ReadFile(pth.PathJoin(mdir, e)),
+            down = os.Exists(down_path) ? io.ReadFile(down_path) : ""
+        })
+    end
+    ret true
+end
+
+func mig_url(opt &: Dr, dir: str, var_name &: str): str:
+    var_name = lo.ApiEnvPrefix(dir) + "DATABASE_URL"
+    if opt.migrate_db.Len() > 0:
+        ret opt.migrate_db
+    end
+    from_env := os.Env(var_name)
+    if from_env.Len() > 0:
+        ret from_env
+    end
+    ret lo.ApiConfigDefault(dir, "database_url")
+end
+
+func mig_kind(url: str, dir: str, target &: str): str:
+    if str.StartsWith(url, "postgres://") or str.StartsWith(url, "postgresql://"):
+        target = url
+        ret "postgres"
+    end
+    mut skip := -1
+    if str.StartsWith(url, "sqlite://"):
+        skip = 9
+    else str.StartsWith(url, "sqlite:"):
+        skip = 7
+    else str.EndsWith(url, ".db") or str.EndsWith(url, ".sqlite") or str.EndsWith(url, ".sqlite3"):
+        skip = 0
+    end
+    if skip < 0 or skip >= url.Len():
+        ret ""
+    end
+    rest := str.Substr(url, skip, url.Len() - skip)
+    defer mem.Free(rest as void*)
+    target = pth.PathIsAbs(rest) or str.Equals(rest, ":memory:") ? rest.Copy() : pth.PathJoin(dir, rest)
+    ret "sqlite"
+end
+
+func mig_program(kind: str, target: str, action: str, steps: Vector<MigStep>): str:
+    mut t := "import db\nimport db." + kind + "\nimport str\n\nfunc main:\n"
+    t += "    d := " + kind + ".Open(" + mig_q(target) + ")\n"
+    t += "    if not " + kind + ".Ok(d):\n        println \"O\"\n        ret 2\n    end\n"
+    t += "    c := " + kind + ".Conn(d)\n    mut m := db.NewMigrator()\n"
+    each s in steps:
+        t += "    db.AddMigration(m, " + str.FromInt(s.version as i64) + ", " + mig_q(s.name) + ", " + mig_q(s.up)
+        t += ", " + mig_q(s.down) + ")\n"
+    end
+    t += str.Equals(action, "status") ? "    rc := 0\n" : "    mut rc := 0\n"
+    if str.Equals(action, "status"):
+        t += "    repeat m.items.Len() in i:\n"
+        t += "        mark := db.IsApplied(m, c, m.items.Get(i).version) ? \"A \" : \"P \"\n"
+        t += "        println mark + str.FromInt(i as i64)\n    end\n"
+    else str.Equals(action, "up"):
+        t += "    repeat m.items.Len() in i:\n        step := m.items.Get(i)\n"
+        t += "        if rc == 0 and not db.IsApplied(m, c, step.version):\n"
+        t += "            if step.version < db.SchemaVersion(m, c):\n"
+        t += "                println \"S \" + str.FromInt(i as i64)\n            else:\n"
+        t += "                mut one := db.NewMigrator()\n"
+        t += "                db.AddMigration(one, step.version, step.name, step.up, step.down)\n"
+        t += "                if db.MigrateUp(one, c) == 1:\n                    println \"R \" + str.FromInt(i as i64)\n"
+        t += "                else:\n                    println \"E \" + str.FromInt(i as i64) + \" \" + c.Error()\n"
+        t += "                    rc = 1\n                end\n                db.FreeMigrator(one)\n            end\n        end\n    end\n"
+    else:
+        t += "    at := db.SchemaVersion(m, c)\n    mut idx := -1\n"
+        t += "    repeat m.items.Len() in i:\n        if m.items.Get(i).version == at:\n            idx = i\n        end\n    end\n"
+        t += "    if at == 0:\n        println \"N\"\n    else idx < 0:\n        println \"M \" + str.FromInt(at as i64)\n        rc = 1\n"
+        t += "    else m.items.Get(idx).down == \"\":\n        println \"X \" + str.FromInt(idx as i64)\n        rc = 1\n"
+        t += "    else db.Rollback(m, c):\n        println \"U \" + str.FromInt(idx as i64)\n"
+        t += "    else:\n        println \"E \" + str.FromInt(idx as i64) + \" \" + c.Error()\n        rc = 1\n    end\n"
+    end
+    t += "    db.FreeMigrator(m)\n    " + kind + ".Close(d)\n    ret rc\nend\n"
+    ret t
+end
+
+func mig_line_index(line: str): int:
+    rest := str.Substr(line, 2, line.Len() - 2)
+    sp := str.IndexOf(rest, " ")
+    ret conv.ParseIntOr(sp < 0 ? rest : str.Substr(rest, 0, sp), -1) as int
+end
+
+func mig_label(steps: Vector<MigStep>, idx: int): str:
+    ret idx >= 0 and idx < steps.Len() ? steps.Get(idx).label : "?"
+end
+
+func mig_report(action: str, out: str, steps: Vector<MigStep>, shown_url: str): int:
+    mut applied := 0
+    mut pending := 0
+    mut ran := 0
+    mut rc := 0
+    each line in str.Split(out, "\n"):
+        if line.Len() == 0:
+            continue
+        end
+        tag := str.Substr(line, 0, 1)
+        idx := mig_line_index(line)
+        label := mig_label(steps, idx)
+        if str.Equals(tag, "A"):
+            applied++
+            println co.Format1(i18.Tr("applied: %s"), co.ArgStr(label))
+        else str.Equals(tag, "P"):
+            pending++
+            println co.Format1(i18.Tr("pending: %s"), co.ArgStr(label))
+        else str.Equals(tag, "R"):
+            ran++
+            println co.Format1(i18.Tr("ran %s"), co.ArgStr(label))
+        else str.Equals(tag, "S"):
+            println co.Format1(i18.Tr("skipped %s: its number is below the last applied step"), co.ArgStr(label))
+        else str.Equals(tag, "U"):
+            println co.Format1(i18.Tr("undone %s"), co.ArgStr(label))
+        else str.Equals(tag, "N"):
+            println i18.Tr("salam migrate: nothing to undo")
+        else str.Equals(tag, "X"):
+            rc = mig_err(co.Format2(
+                i18.Tr("salam migrate: %s has no down step; write migrations/%s.down.sql"),
+                co.ArgStr(label),
+                co.ArgStr(label)
+            ))
+        else str.Equals(tag, "M"):
+            rc = mig_err(co.Format1(
+                i18.Tr("salam migrate: version %s is applied but has no file in migrations/"),
+                co.ArgStr(str.Substr(line, 2, line.Len() - 2))
+            ))
+        else str.Equals(tag, "E"):
+            sp := str.IndexFrom(line, " ", 2)
+            why := sp < 0 ? "" : str.Substr(line, sp + 1, line.Len() - sp - 1)
+            rc = mig_err(co.Format2(i18.Tr("salam migrate: %s failed: %s"), co.ArgStr(label), co.ArgStr(why)))
+        else str.Equals(tag, "O"):
+            rc = mig_err(co.Format1(i18.Tr("salam migrate: cannot open the database '%s'"), co.ArgStr(shown_url)))
+        end
+    end
+    if str.Equals(action, "status"):
+        println co.Format2(i18.Tr("salam migrate: %d applied, %d pending"), co.ArgInt(applied as i64), co.ArgInt(pending as i64))
+    else str.Equals(action, "up") and rc == 0:
+        if ran == 0:
+            println i18.Tr("salam migrate: nothing to apply")
+        else:
+            println co.Format1(i18.Tr("salam migrate: applied %d step(s)"), co.ArgInt(ran as i64))
+        end
+    end
+    ret rc
+end
+
+pub func Migrate(opt &: Dr): int:
+    action := opt.inputs.Len() > 0 ? opt.inputs.Get(0) : ""
+    if not str.Equals(action, "up") and not str.Equals(action, "down") and not str.Equals(action, "status"):
+        ret mig_err(i18.Tr("salam migrate: say what to do: up, down or status"))
+    end
+    mut dir := opt.inputs.Len() > 1 ? opt.inputs.Get(1) : "."
+    if dir.Len() == 0:
+        dir = "."
+    end
+    mut steps := Vector {} as Vector<MigStep>
+    defer steps.Free()
+    if not mig_steps(dir, steps):
+        ret 1
+    end
+    mut var_name := ""
+    url := mig_url(opt, dir, var_name)
+    if url.Len() == 0:
+        ret mig_err(co.Format1(
+            i18.Tr("salam migrate: no database; set %s, give database_url a default in config.salam, or pass --database=URL"),
+            co.ArgStr(var_name)
+        ))
+    end
+    mut target := ""
+    kind := mig_kind(url, dir, target)
+    if kind.Len() == 0:
+        ret mig_err(co.Format1(
+            i18.Tr("salam migrate: '%s' is not a database address salam migrate knows; use sqlite:FILE or postgres://..."),
+            co.ArgStr(url)
+        ))
+    end
+    if steps.Len() == 0 and not str.Equals(action, "down"):
+        println i18.Tr("salam migrate: migrations/ is empty")
+        ret 0
+    end
+    vpath := test_temp(".salam")
+    src.SetOverlay(vpath, mig_program(kind, target, action, steps))
+    exe := test_temp(SALAM_OS_WINDOWS ? ".exe" : "")
+    defer mem.Free(exe as void*)
+    mut child := opt
+    child.lang = "en"
+    if child.log_level == 2:
+        child.log_level = 3
+    end
+    child.input = vpath.Copy()
+    child.inputs = Vector {} as Vector<str>
+    child.inputs.Push(vpath)
+    child.output = exe.Copy()
+    child.command = CMD_BUILD
+    child.check_only = false
+    if Build(child) != 0:
+        ret mig_err(i18.Tr("salam migrate: the migration program did not build"))
+    end
+    built := child.exe_path.Len() > 0 ? child.exe_path : exe
+    mut cmd := process.NewCommand(built)
+    r := process.RunCommand(cmd, "", -1)
+    cmd.Free()
+    _rm := os.Remove(built)
+    if not r.started:
+        ret mig_err(i18.Tr("salam migrate: the migration program did not build"))
+    end
+    rc := mig_report(action, r.stdout, steps, url)
+    if rc == 0 and (r.status.signaled or r.status.code != 0):
+        io.EPrint(r.stderr)
+        ret 1
+    end
+    ret rc
+end

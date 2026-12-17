@@ -231,6 +231,7 @@ EOF_AMSGS
         cli) flags="--type=cli --platforms=all" ;;
         http) flags="--type=http --platforms=linux,macos,windows" ;;
         api) flags="--type=api --platforms=linux,macos,windows" ;;
+        apirpc) flags="--type=api --rpc --platforms=linux,macos,windows" ;;
         static) flags="--type=dsl --platforms=web,linux --web=static --design=shadcn" ;;
         spa) flags="--type=dsl --platforms=web,android --web=spa --design=shadcn" ;;
         ssr) flags="--type=dsl --platforms=web --web=ssr --design=none" ;;
@@ -277,10 +278,11 @@ EOF_AMSGS
             [ -x "$jobdir/a.exe" ] && (cd "$proj" && "$SALAM_ABS" test --no-color) >>"$buildlog" 2>&1
             ok=$?
             ;;
-        http | api)
-            if [ -d std/net/api ] && [ "$name" = api ]; then
+        http | api | apirpc)
+            if [ -d std/net/api ] && [ "$name" != http ]; then
                 (cd "$proj" && "$SALAM_ABS" check . --no-color) >>"$buildlog" 2>&1
                 ok=$?
+                [ "$ok" = 0 ] && { (cd "$proj" && "$SALAM_ABS" test --no-color) >>"$buildlog" 2>&1 || ok=1; }
                 if [ "$ok" = 0 ] && [ "$HOST_OS" = linux ]; then
                     (cd "$proj" && "$SALAM_ABS" build --output="$jobdir/api.exe" --no-color --log-level=error) >>"$buildlog" 2>&1
                     ok=$?
@@ -1171,6 +1173,7 @@ if want api; then
             [ -f "tests/$lang/api/$name.out" ] && exp="tests/$lang/api/$name.out"
             add_job api "api/$lang/$name" "tests/$lang/api/$name" "$lang" "$exp"
         done
+        [ -d std/net/api ] && add_job script "api/$lang/tools" "tools/bash/test-api-tools.sh" "$lang" "tests/$lang/api/tools.out"
     done
 fi
 

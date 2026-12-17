@@ -19,8 +19,13 @@ if not SALAM_OS_WINDOWS and not SALAM_OS_WASM:
 end
 
 include at "../ast.salam"
+include i18 "../i18n.salam"
 
 if SALAM_OS_WINDOWS or SALAM_OS_WASM:
+    func signal_poll(_ip &: Interp, _a &: at.Ast):
+        g_sig_any = 0
+    end
+
     func host_signals_hold(): void*:
         ret null
     end
@@ -34,7 +39,12 @@ if SALAM_OS_WINDOWS or SALAM_OS_WASM:
     end
 
     func signal_extern(
-        _ip &: Interp, _a &: at.Ast, _name: str, _args: Vector<Value>, done &: bool
+        _ip &: Interp,
+        _a &: at.Ast,
+        _call: int,
+        _name: str,
+        _args: Vector<Value>,
+        done &: bool
     ): Value:
         done = false
         ret val_null()
@@ -46,14 +56,35 @@ else:
         func sigfillset(set: void*): int
         func sigdelset(set: void*, sig: int): int
     end
+    if not SALAM_OS_LINUX:
+        extern:
+            func signal(signum: int, handler: void*): void*
+            func raise(sig: int): int
+        end
+    end
 
     const SIG_TABLE_SIZE := 128
     const SIG_SET_BYTES := 128
 
     mut g_sig_funcs := null as i64*
+    mut g_sig_pending := null as i64*
+    mut g_sig_running := false
 
     func interp_noop_handler(sig: int):
         _ := sig
+    end
+
+    func interp_pending_handler(sig: int):
+        if sig < 0 or sig >= SIG_TABLE_SIZE or g_sig_pending == null:
+            ret
+        end
+        if g_sig_pending[sig] != (0 as i64) and (sig == 2 or sig == 3 or sig == 15):
+            _d := signal(sig, null)
+            _r := raise(sig)
+            ret
+        end
+        g_sig_pending[sig] = 1 as i64
+        g_sig_any = 1
     end
 
     func host_signals_hold(): void*:
@@ -125,10 +156,121 @@ else:
         ret true
     end
 
+    func sig_tables(): bool:
+        if g_sig_funcs == null:
+            g_sig_funcs = mem.AllocateZeroed((SIG_TABLE_SIZE * 8) as u64) as i64*
+        end
+        if g_sig_pending == null:
+            g_sig_pending = mem.AllocateZeroed((SIG_TABLE_SIZE * 8) as u64) as i64*
+        end
+        ret g_sig_funcs != null and g_sig_pending != null
+    end
+
+    func sig_is_fault(sig: int): bool:
+        ret sig == 4 or sig == 8 or sig == 11 or sig == (SALAM_OS_LINUX ? 7 : 10)
+    end
+
+    func sig_stub_for(
+        ip &: Interp, a &: at.Ast, call: int, sig: int, fid: int, ok &: bool
+    ): i64:
+        ok = true
+        if fn_is_noop(ip, a, fid):
+            ret (&interp_noop_handler) as i64
+        end
+        if sig_is_fault(sig):
+            rt_error(
+                ip,
+                a,
+                call,
+                i18.Tr(
+                    "a handler for a fault signal must be empty on the interpreters; build the program to run it natively"
+                )
+            )
+            ok = false
+            ret 0
+        end
+        ret (&interp_pending_handler) as i64
+    end
+
+    func sig_is_stub(addr: i64): bool:
+        ret addr == ((&interp_noop_handler) as i64) or
+            addr == ((&interp_pending_handler) as i64)
+    end
+
+    func signal_run(ip &: Interp, a &: at.Ast, sig: int, box: i64):
+        fid := fn_id_of(val_int(box))
+        if fid < 0 or fid >= ip.closures.Len():
+            ret
+        end
+        cl := ip.closures.Get(fid)
+        mut targs := Vector {} as Vector<Value>
+        if at.ChildCount(a, cl.fn) > 0:
+            targs.Push(val_int(sig as i64))
+        end
+        ip.tw_depth++
+        _r := call_func(ip, a, cl.fn, cl.env, false, val_null(), targs)
+        ip.tw_depth--
+        targs.Free()
+    end
+
+    func signal_poll(ip &: Interp, a &: at.Ast):
+        if g_sig_any == 0 or g_sig_running or ip.failed:
+            ret
+        end
+        g_sig_any = 0
+        g_sig_running = true
+        repeat SIG_TABLE_SIZE in sig:
+            if g_sig_pending[sig] == (0 as i64):
+                continue
+            end
+            g_sig_pending[sig] = 0 as i64
+            box := g_sig_funcs[sig]
+            if box != (0 as i64) and not ip.failed:
+                signal_run(ip, a, sig, box)
+            end
+        end
+        g_sig_running = false
+    end
+
+    func signal_install(
+        ip &: Interp, a &: at.Ast, call: int, args: Vector<Value>, done &: bool
+    ): Value:
+        sig := to_int(args.Get(0)) as int
+        if sig < 0 or sig >= SIG_TABLE_SIZE or not sig_tables():
+            ret val_null()
+        end
+        fid := fn_id_of(args.Get(1))
+        if fid < 0 and not is_address(args.Get(1)):
+            ret val_null()
+        end
+        done = true
+        mut func_box := 0 as i64
+        mut handler := to_int(args.Get(1))
+        if fid >= 0:
+            mut ok := true
+            func_box = handler
+            handler = sig_stub_for(ip, a, call, sig, fid, ok)
+            if not ok:
+                ret val_null()
+            end
+        end
+        before := g_sig_funcs[sig]
+        g_sig_funcs[sig] = func_box
+        prev := signal(sig, handler as void*) as i64
+        if prev == -1 as i64:
+            g_sig_funcs[sig] = before
+            ret val_ptr(prev, PTR_OPAQUE)
+        end
+        ret val_ptr(sig_is_stub(prev) ? before : prev, PTR_OPAQUE)
+    end
+
     func signal_extern(
-        ip &: Interp, a &: at.Ast, name: str, args: Vector<Value>, done &: bool
+        ip &: Interp, a &: at.Ast, call: int, name: str, args: Vector<Value>, done &: bool
     ): Value:
         done = false
+        if str.Equals(name, "signal") and args.Len() == 2:
+            ret signal_install(ip, a, call, args, done)
+        end
         if not str.Equals(name, "sigaction") or args.Len() != 3:
             ret val_null()
         end
@@ -137,29 +279,36 @@ else:
             not is_address(args.Get(2)):
             ret val_null()
         end
-        if g_sig_funcs == null:
-            g_sig_funcs = mem.AllocateZeroed((SIG_TABLE_SIZE * 8) as u64) as i64*
-            if g_sig_funcs == null:
-                ret val_null()
-            end
+        if not sig_tables():
+            ret val_null()
         end
         done = true
         act := marshal_arg(ip, args.Get(1)) as i64*
         old := marshal_arg(ip, args.Get(2)) as i64*
         w := sig_handler_word()
-        stub := (&interp_noop_handler) as i64
         prev := g_sig_funcs[sig]
         mut func_box := 0 as i64
-        if act != null and fn_is_noop(ip, a, fn_id_of(val_int(act[w]))):
-            func_box = act[w]
-            act[w] = stub
+        if act != null:
+            fid := fn_id_of(val_int(act[w]))
+            if fid >= 0:
+                mut ok := true
+                stub := sig_stub_for(ip, a, call, sig, fid, ok)
+                if not ok:
+                    ret val_null()
+                end
+                func_box = act[w]
+                g_sig_funcs[sig] = func_box
+                act[w] = stub
+            end
         end
         rc := sigaction(sig, act as void*, old as void*)
         if func_box != 0 and (rc != 0 or act != old):
             act[w] = func_box
         end
-        if rc == 0:
-            if old != null and old[w] == stub:
+        if rc != 0:
+            g_sig_funcs[sig] = prev
+        else:
+            if old != null and sig_is_stub(old[w]):
                 old[w] = prev
             end
             if act != null:

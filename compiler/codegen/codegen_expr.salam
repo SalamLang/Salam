@@ -409,13 +409,54 @@ func cg_op(k: int): str:
     ret "?"
 end
 
+func cg_after_package_name(ts: str, pn: str): int:
+    n := str.Len(pn)
+    if n == 0 or str.Len(ts) <= n or not str.StartsWith(ts, pn):
+        ret -1
+    end
+    sep := str.Substr(ts, n, 1)
+    if not str.Equals(sep, "_") and not str.Equals(sep, "."):
+        ret -1
+    end
+    ret n + 1
+end
+
 func cg_ts_is_string_enum(s &: sm.Sema, ts: str): bool:
     if str.Len(ts) == 0:
         ret false
     end
-    esym := sm.LookupLocal(s, s.global, ts)
+    mut esym := sm.LookupLocal(s, s.global, ts)
+    if esym == 0 and (str.IndexOf(ts, "_") >= 0 or str.IndexOf(ts, ".") >= 0):
+        mut p := 0
+        until esym == 0 and p < sm.PackageCount(s):
+            pk := sm.PackageAt(s, p)
+            p++
+            if pk == 0:
+                continue
+            end
+            sy := sm.SymAt(s, pk)
+            if sy.kind != sm.SYM_PACKAGE or sy.members == 0:
+                continue
+            end
+            pn := str.Len(sy.pkgname) > 0 ? sy.pkgname : sy.name
+            cut := cg_after_package_name(ts, pn)
+            if cut >= 0:
+                esym = sm.LookupLocal(s, sy.members, str.Substr(ts, cut, str.Len(ts) - cut))
+            end
+        end
+    end
     ret esym != 0 and sm.SymAt(s, esym).kind == sm.SYM_ENUM and
         sm.SymAt(s, esym).enum_val_kind == tok.TV_STRING
+end
+
+func cg_pf_str_enums(s &: sm.Sema, a &: at.Ast, segs &: Vector<PfSeg>):
+    repeat segs.Len() in i:
+        mut sg := segs.Get(i)
+        if sg.kind != PF_LIT and sg.expr != 0 and cg_ts_is_string_enum(s, at.Get(a, sg.expr).type_str):
+            sg.kind = PF_STR
+            segs.Set(i, sg)
+        end
+    end
 end
 
 func cg_str_text(e: str): str:
@@ -499,8 +540,8 @@ func cg_binary_needs_order(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): bool:
         (cg_is_str_ts(s, an.type_str) or cg_is_str_ts(s, at.Get(a, nn.b).type_str)):
         ret false
     end
-    ret (arg_has_effect(a, nn.b, 0) and arg_reads_state(a, nn.a, 0)) or
-        (arg_has_effect(a, nn.a, 0) and arg_reads_state(a, nn.b, 0))
+    ret (arg_has_effect(s, a, nn.b, 0) and arg_reads_state(a, nn.a, 0)) or
+        (arg_has_effect(s, a, nn.a, 0) and arg_reads_state(a, nn.b, 0))
 end
 
 func cg_binary_ordered(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
@@ -523,7 +564,7 @@ func cg_concat_chain(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
     mut parts := Vector {} as Vector<int>
     cg_concat_parts(s, a, nn.a, parts)
     cg_concat_parts(s, a, nn.b, parts)
-    upto := cg_order_upto(a, parts)
+    upto := cg_order_upto(s, a, parts)
     if upto >= 0 and not g.arg_ovr.Has(parts.Get(0)):
         mut pre := ""
         repeat upto + 1 in i:
@@ -1950,7 +1991,7 @@ func cg_expr(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int): str:
             end
             if str.EndsWith(objts, "]") and not cg_is_slice_ts(objts):
                 count := co.I64Toa(array_size_of(objts))
-                if arg_has_effect(a, nn.a, 0):
+                if arg_has_effect(s, a, nn.a, 0):
                     ret "((void)(" + recv + "), " + count + ")"
                 end
                 ret count

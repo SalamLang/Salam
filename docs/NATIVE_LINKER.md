@@ -1154,6 +1154,14 @@ in the linker's relocation loop).
   compiler-rt routines in `libclang_rt.builtins-arm-android.a`. The code is
   position independent (the `pic` mode of nativegen), so there are no text
   relocations.
+- Every Android link aligns loadable segments to 16 KiB or more.
+- `--lib --backend=native` with an Android target builds a shared object
+  (`crtbegin_so.o`, `crtend_so.o`, `libunwind.a`, and `libandroid.so` and
+  `liblog.so` when the program uses them) on aarch64, x86_64 and armv7. It is
+  refused on i686, where it would need text relocations.
+  `tools/bash/build-android-app.sh --native` uses it for the app library. Such
+  an app ran on the x86_64 Android 7.0 (API 24) emulator; aarch64 and armv7
+  were checked by structure only.
 - i686 code is not position independent, so the executable has text
   relocations (`DT_TEXTREL`, text segment `RWE`). The Android 6 linker
   accepts that and warns; newer releases refuse text relocations in

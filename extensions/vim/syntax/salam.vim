@@ -48,7 +48,7 @@ syn match salamFloat  "\<[0-9\u0660-\u0669\u06f0-\u06f9][0-9\u0660-\u0669\u06f0-
 syn match salamFloat  "\<[0-9\u0660-\u0669\u06f0-\u06f9][0-9\u0660-\u0669\u06f0-\u06f9_]*\.[0-9\u0660-\u0669\u06f0-\u06f9][0-9\u0660-\u0669\u06f0-\u06f9_]*\%([eE][+-]\=[0-9\u0660-\u0669\u06f0-\u06f9][0-9\u0660-\u0669\u06f0-\u06f9_]*\)\=f\=\>"
 
 syn match salamColor "#\%(\x\{8}\|\x\{6}\|\x\{3,4}\)\>"
-syn match salamDimension "\<[0-9\u0660-\u0669\u06f0-\u06f9][0-9\u0660-\u0669\u06f0-\u06f9_]*\%(\.[0-9\u0660-\u0669\u06f0-\u06f9][0-9\u0660-\u0669\u06f0-\u06f9_]*\)\=\%(vmin\|vmax\|turn\|rem\|deg\|rad\|px\|em\|vw\|vh\|fr\|ms\|s\)\>"
+syn match salamDimension "\<[0-9\u0660-\u0669\u06f0-\u06f9][0-9\u0660-\u0669\u06f0-\u06f9_]*\%(\.[0-9\u0660-\u0669\u06f0-\u06f9][0-9\u0660-\u0669\u06f0-\u06f9_]*\)\=\%(vmin\|vmax\|turn\|rem\|deg\|rad\|dvw\|dvh\|svw\|svh\|lvw\|lvh\|px\|em\|vw\|vh\|fr\|ms\|s\)\>"
 syn match salamPercent "\<[0-9\u0660-\u0669\u06f0-\u06f9][0-9\u0660-\u0669\u06f0-\u06f9_]*\%(\.[0-9\u0660-\u0669\u06f0-\u06f9][0-9\u0660-\u0669\u06f0-\u06f9_]*\)\=[%\u066a]\ze\%(\s\|[,)\]}\u060c]\|$\)"
 
 syn match salamAnnotation "@[A-Za-z_]\k*"

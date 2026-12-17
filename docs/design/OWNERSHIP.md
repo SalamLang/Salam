@@ -159,11 +159,30 @@ and after `RemoveAt` it reads the shifted elements. JavaScript emits a `Vector`
 as a plain array and a `HashMap` as a `Map`, which have one length, so there the
 original sees the new one.
 
-Not covered: an element bound to a name (`row := grid.Get(i)`), an `each`
-variable, and the result of a function that hands back a struct are not tied to
-their source, so growth through them is reported only when the temporary rule
-above applies. Growth through a function value or a `dyn` call is not
-summarized.
+An element of a `Vector` or `HashMap` that is itself a `Vector` or `HashMap` is
+tracked the same way. `row := grid.Get(i)`, `row := grid[i]`, `First`, `Last`,
+`GetOr` and the variable of `each row in grid` bind `row` to that element, with
+one token per binding site. Growing `row` leaves the element in the outer
+container pointing at the old storage, so a later read of the container's
+elements (`grid.Get(j)`, `grid[j]`, `each`) is E258, and so is returning from a
+function that got the container through `this`, a `&:` parameter, a by-value
+parameter or a global. Writing the grown row back with `grid.Set(i, row)`,
+`grid[i] = row` or `m.Put(k, row)` clears it; `Pop`, `Clear`, `RemoveAt` and
+`Truncate` clear it too. Growing the outer container (`grid.Push(other)`) keeps
+the state, because the new storage copies the stale headers. A row stored with
+`Push`, `Insert`, `Set` or `Put` is tied to its slot, so growing the row after
+storing it is reported at the next read of the container. The tracking is per
+site, not per index, so it can say that some element is stale without saying
+which, and `Free` or `Get` in a loop over different elements is never reported.
+Elements that are not containers, struct elements and pointer receivers are not
+tracked.
+
+The result of a function or method that hands back a struct value (`ret
+this.cfg`) is a copy of the source struct: growing `c.items` afterwards is
+reported when `shelf.cfg.items` is read, like the container results above.
+
+Not covered: growth through a function value or a `dyn` call is not summarized,
+because the callee is not known, so passing a row to one is treated as a read.
 
 E176 covers user code only (not `std/`). `input`, `trim`, `upper`, `lower`,
 `repeat`, `substr` and `concat` count as returning a new string, so
@@ -640,6 +659,21 @@ runtime are marked with `OwnMessage()`, so `e.Release()` frees them too. An
 only a text it built itself is marked and a literal one is never freed. The
 messages of `json`, `query`, `envfile` and `regex` are literals.
 
+A function of your own whose only `try:` blocks are of this shape also counts as one that passes
+errors on: the block holds calls to functions of your own that pass on or throw fresh text (or to
+the std functions listed above) and `throw` statements of text, and its `catch e:` body ends in
+`throw e` or `throw e.Wrap(...)` (also chained) where the `Wrap` texts do not mention `e` and hold no
+`try`, `throw` or lambda, and the statements before it only read `e` the way the auto release
+above allows. So `catch e: throw e.Wrap("loading " + name)` through any number of functions leaves
+one error that the outermost `catch` releases. In that shape the first `Wrap` on `e` also frees the
+context that `e` carried, but only when every call in the `try:` block is proven fresh, because `e`
+dies at the `throw`. If any call can hand back a stored `Error` (or comes from a `dyn` value, a
+function value or a generic function) nothing is freed there and the old contexts leak.
+
+Throwing a stored `Error` (`throw held`) is never released and never cloned: the texts belong to
+`held`, whoever caught a copy must not free them, and every context that is built on the way
+(`over: ...`) stays allocated. Pass such errors up and call `Release()` once on the original.
+
 Still not freed: errors that pass through your own functions that do not meet the conditions above (a stored `Error`, a `try:` block, a call on a `dyn` value or through a function value, a generic function).
 
 ### Parameter returned as is
@@ -701,6 +735,12 @@ Vector<str>`) lives in a global that every request assigns again. The generated
 code frees what the last request left there: before each assignment it asks the
 page runtime whether the old value is still marked as owned, and a function that
 runs after the response frees what is still marked.
+A function in user code that returns a by-value `str` parameter on some paths
+and a new string (`s + "!"`, `s.Trim()`, `s.Upper()`) on all the others makes
+a copy on the parameter paths (`ret s + ""`), so every result is a new string
+and the caller frees both the argument and the result; before, the new half was
+never owned by anyone. A function with any other kind of `ret` (a literal, a
+global, a call) is left alone, and `std/` is not rewritten.
 
 The runtime marks a state when the compiler proves that the assigned value is
 new: a `str` that is a new string or a `Vector` that is a new container.

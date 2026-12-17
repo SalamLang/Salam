@@ -1,0 +1,178 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import str
+import compress
+import net.http
+import net.router
+
+mut base_port := 0
+
+func report(): str:
+    mut b := str.NewBuilder()
+    str.BufAppend(b, "[")
+    repeat 120 in i:
+        if i > 0:
+            str.BufAppend(b, ",")
+        end
+        str.BufAppend(
+            b,
+            "{\"id\":" + i + ",\"name\":\"user " + i + "\",\"active\":true,\"tags\":[\"a\",\"b\"]}"
+        )
+    end
+    str.BufAppend(b, "]")
+    out := str.BufStr(b)
+    ret out
+end
+
+func data(ctx: i64):
+    http.Json(ctx, report())
+    _enc := http.CompressBody(ctx, http.DefaultEncodings, 0)
+end
+
+func small(ctx: i64):
+    http.Json(ctx, "{\"ok\":true}")
+    _enc := http.CompressBody(ctx, http.DefaultEncodings, 0)
+end
+
+func gzip_only(ctx: i64):
+    http.Text(ctx, str.Repeat("salam ", 400))
+    _enc := http.CompressBody(ctx, "gzip", 0)
+end
+
+func image(ctx: i64):
+    body := str.Repeat("x", 5000)
+    http.Bytes(ctx, "image/png", body as void*, body.Len())
+    _enc := http.CompressBody(ctx, http.DefaultEncodings, 0)
+end
+
+func echo(ctx: i64):
+    st := http.DecodeBody(ctx, 20000)
+    if st != 0:
+        http.SetStatus(ctx, st)
+        http.Text(ctx, "rejected")
+        ret
+    end
+    http.Text(ctx, "got " + http.BodyLen(ctx) + " " + http.Header(ctx, "Content-Encoding"))
+end
+
+func choose(accept: str, offered: str):
+    got := http.ChooseEncoding(accept, offered)
+    println "[" + accept + "] of [" + offered + "] ->", got == "" ? "identity" : got
+end
+
+func header_of(head: str, name: str): str:
+    lines := str.Split(head, "\r\n")
+    each line in lines:
+        if str.StartsWith(str.Lower(line), str.Lower(name) + ":"):
+            ret str.Trim(str.Substr(line, name.Len() + 1, line.Len() - name.Len() - 1))
+        end
+    end
+    ret ""
+end
+
+func get(path: str, accept: str): str:
+    ep := http.ParseEndpoint("http://127.0.0.1:" + base_port)
+    mut head := "GET " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+    if accept.Len() > 0:
+        head = head + accept + "\r\n"
+    end
+    mut r := http.SendRaw(ep, head + "\r\n", null, 0)
+    enc := header_of(r.head, "Content-Encoding")
+    mut ok := true
+    mut body := compress.NewByteBuf()
+    if enc == "br":
+        body = compress.BrotliDecompress(r.data, r.len, ok)
+    else enc == "zstd":
+        body = compress.ZstdDecompress(r.data, r.len, ok)
+    else enc == "gzip":
+        body = compress.GzipDecompress(r.data, r.len, ok)
+    else:
+        compress.BufPushBytes(body, r.data, r.len)
+    end
+    want := path == "/data" ? report() : ""
+    same := path != "/data" or (body.len == want.Len() and compress.BufToStrUnsafe(body) == want)
+    out := r.status + " " + (enc == "" ? "identity" : enc) + " vary=" + header_of(
+        r.head, "Vary"
+    ) + " decoded=" + ok + " same=" + same
+    http.FreeRaw(r)
+    compress.BufFree(body)
+    ret out
+end
+
+func post(coding: str, payload: compress.ByteBuf): str:
+    ep := http.ParseEndpoint("http://127.0.0.1:" + base_port)
+    head := "POST /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Encoding: " +
+        coding + "\r\nContent-Length: " + payload.len + "\r\n\r\n"
+    mut r := http.SendRaw(ep, head, payload.data, payload.len)
+    out := r.status + " " + http.RawText(r)
+    http.FreeRaw(r)
+    ret out
+end
+
+func main:
+    println "== choosing an encoding =="
+    all := http.DefaultEncodings
+    choose("gzip, deflate, br, zstd", all)
+    choose("gzip, deflate", all)
+    choose("gzip;q=1.0, br;q=0.5", all)
+    choose("br;q=0, gzip", all)
+    choose("*", all)
+    choose("*;q=0.5, gzip;q=0.6", all)
+    choose("identity", all)
+    choose("", all)
+    choose("zstd, gzip", "gzip, zstd")
+    choose("BR", all)
+    choose("x-gzip", all)
+    choose("gzip;q=0.5, identity;q=1", all)
+    choose("*;q=0", all)
+    choose("br ; q = 0.8 , zstd;q=0.9", all)
+    choose("gzip;q=0.001", all)
+    choose("br, gzip", "")
+    choose("br;q=0.", all)
+
+    mut r := router.NewRouter()
+    router.Get(r, "/data", data)
+    router.Get(r, "/small", small)
+    router.Get(r, "/text", gzip_only)
+    router.Get(r, "/image", image)
+    router.Post(r, "/echo", echo)
+    mut s := http.NewServer(0)
+    http.Use(s, r)
+    base_port = http.RunBackgroundPort(s)
+
+    println "== compressed answers =="
+    println "br first:", get("/data", "Accept-Encoding: gzip, deflate, br, zstd")
+    println "zstd:", get("/data", "Accept-Encoding: zstd, gzip;q=0.5")
+    println "gzip:", get("/data", "Accept-Encoding: gzip")
+    println "no header:", get("/data", "")
+    println "range:", get("/data", "Accept-Encoding: br\r\nRange: bytes=0-10")
+    println "too small:", get("/small", "Accept-Encoding: br")
+    println "gzip only:", get("/text", "Accept-Encoding: br, gzip")
+    println "image:", get("/image", "Accept-Encoding: br")
+
+    println "== compressed requests =="
+    text := str.Repeat("compressed request body ", 500)
+    raw := compress.BufFromStr(text)
+    println "br:", post("br", compress.BrotliCompressBuf(raw))
+    println "zstd:", post("zstd", compress.ZstdCompressBuf(raw))
+    println "gzip:", post("gzip", compress.GzipCompressBuf(raw))
+    println "identity:", post("identity", raw)
+    println "unknown:", post("compress", raw)
+    big := compress.BufFromStr(str.Repeat("x", 30000))
+    println "over the limit:", post("br", compress.BrotliCompressBuf(big))
+    println "corrupt:", post("br", compress.BufFromStr("not brotli at all"))
+    ret 0
+end

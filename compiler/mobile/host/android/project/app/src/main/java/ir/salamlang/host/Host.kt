@@ -112,7 +112,9 @@ object Host {
         }
     }
 
+    @android.annotation.TargetApi(23)
     private fun secureKey(): javax.crypto.SecretKey {
+        if (android.os.Build.VERSION.SDK_INT < 23) throw UnsupportedOperationException("secure storage needs Android 6.0")
         val ks = java.security.KeyStore.getInstance("AndroidKeyStore")
         ks.load(null)
         val existing = ks.getKey("salam_secure", null)
@@ -198,12 +200,12 @@ object Host {
                 }
                 "os" -> "Android"
                 "os_version" -> android.os.Build.VERSION.RELEASE ?: ""
-                "language" -> java.util.Locale.getDefault().toLanguageTag()
+                "language" -> languageTag(java.util.Locale.getDefault())
                 "languages" -> if (android.os.Build.VERSION.SDK_INT >= 24) {
                     val l = a.resources.configuration.locales
-                    (0 until l.size()).joinToString(",") { l.get(it).toLanguageTag() }
+                    (0 until l.size()).joinToString(",") { languageTag(l.get(it)) }
                 } else {
-                    java.util.Locale.getDefault().toLanguageTag()
+                    languageTag(java.util.Locale.getDefault())
                 }
                 "timezone" -> java.util.TimeZone.getDefault().id
                 "density" -> a.resources.displayMetrics.density.toString()
@@ -243,24 +245,7 @@ object Host {
             val cm = a.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return 0
             if (!netWatching) {
                 netWatching = true
-                val watcher = object : android.net.ConnectivityManager.NetworkCallback() {
-                    override fun onAvailable(network: android.net.Network) {
-                        nativeDevice(4)
-                    }
-
-                    override fun onLost(network: android.net.Network) {
-                        nativeDevice(4)
-                    }
-
-                    override fun onCapabilitiesChanged(network: android.net.Network, caps: android.net.NetworkCapabilities) {
-                        nativeDevice(4)
-                    }
-                }
-                if (android.os.Build.VERSION.SDK_INT >= 24) {
-                    cm.registerDefaultNetworkCallback(watcher)
-                } else {
-                    cm.registerNetworkCallback(android.net.NetworkRequest.Builder().build(), watcher)
-                }
+                if (android.os.Build.VERSION.SDK_INT >= 21) watchNetwork(cm) else watchNetworkLegacy(a)
             }
             if (android.os.Build.VERSION.SDK_INT < 23) return olderNetwork(cm)
             val n = cm.activeNetwork ?: return 0
@@ -273,6 +258,52 @@ object Host {
             }
         } catch (e: Exception) {
             0
+        }
+    }
+
+    private inline fun <R> android.database.Cursor.useCursor(block: (android.database.Cursor) -> R): R {
+        try {
+            return block(this)
+        } finally {
+            close()
+        }
+    }
+
+    private fun languageTag(l: java.util.Locale): String {
+        if (android.os.Build.VERSION.SDK_INT >= 21) return l.toLanguageTag()
+        return if (l.country.isEmpty()) l.language else l.language + "-" + l.country
+    }
+
+    private fun watchNetworkLegacy(a: Activity) {
+        a.applicationContext.registerReceiver(
+            object : android.content.BroadcastReceiver() {
+                override fun onReceive(context: android.content.Context, intent: android.content.Intent) {
+                    nativeDevice(4)
+                }
+            },
+            android.content.IntentFilter("android.net.conn.CONNECTIVITY_CHANGE"),
+        )
+    }
+
+    @android.annotation.TargetApi(21)
+    private fun watchNetwork(cm: android.net.ConnectivityManager) {
+        val watcher = object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) {
+                nativeDevice(4)
+            }
+
+            override fun onLost(network: android.net.Network) {
+                nativeDevice(4)
+            }
+
+            override fun onCapabilitiesChanged(network: android.net.Network, caps: android.net.NetworkCapabilities) {
+                nativeDevice(4)
+            }
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 24) {
+            cm.registerDefaultNetworkCallback(watcher)
+        } else {
+            cm.registerNetworkCallback(android.net.NetworkRequest.Builder().build(), watcher)
         }
     }
 
@@ -332,7 +363,12 @@ object Host {
     @JvmStatic
     fun authRequest(reason: String): Boolean {
         val a = activity ?: return false
-        if (!authAvailable()) return false
+        if (android.os.Build.VERSION.SDK_INT < 29 || !authAvailable()) return false
+        return promptAuth(a, reason)
+    }
+
+    @android.annotation.TargetApi(29)
+    private fun promptAuth(a: Activity, reason: String): Boolean {
         return try {
             a.runOnUiThread {
                 try {
@@ -503,6 +539,11 @@ object Host {
             val nm = c.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
             return nm.areNotificationsEnabled()
         }
+        return if (android.os.Build.VERSION.SDK_INT >= 19) appOpsAllowed(c) else true
+    }
+
+    @android.annotation.TargetApi(19)
+    private fun appOpsAllowed(c: android.content.Context): Boolean {
         return try {
             val ops = c.getSystemService(android.content.Context.APP_OPS_SERVICE) as android.app.AppOpsManager
             val cls = android.app.AppOpsManager::class.java
@@ -546,7 +587,9 @@ object Host {
             android.app.Notification.Builder(c)
         }
         b.setSmallIcon(icon).setContentTitle(title).setContentText(body).setContentIntent(tap).setAutoCancel(true)
-        nm.notify(id, b.build())
+        @Suppress("DEPRECATION")
+        val built = if (android.os.Build.VERSION.SDK_INT >= 16) b.build() else b.notification
+        nm.notify(id, built)
         return true
     }
 
@@ -637,7 +680,7 @@ object Host {
                 android.provider.ContactsContract.Data.MIMETYPE + " IN (?, ?, ?)",
                 arrayOf(nameType, phoneType, emailType),
                 android.provider.ContactsContract.Data.DISPLAY_NAME_PRIMARY + " COLLATE LOCALIZED ASC"
-            )?.use { c ->
+            )?.useCursor { c ->
                 while (c.moveToNext() && people.size < 5000) {
                     val person = people.getOrPut(c.getLong(0)) { arrayOf(field(c.getString(1)), "", "") }
                     val slot = when (c.getString(2)) {
@@ -657,10 +700,17 @@ object Host {
     private class Found(var name: String, var signal: Int, var paired: Boolean)
 
     private val found = LinkedHashMap<String, Found>()
-    private var scanCallback: android.bluetooth.le.ScanCallback? = null
+    private var scanCallback: Any? = null
     private var scanRound = 0
 
-    private fun adapter(a: Activity): android.bluetooth.BluetoothAdapter? =
+    @Suppress("DEPRECATION")
+    private fun adapter(a: Activity): android.bluetooth.BluetoothAdapter? {
+        if (android.os.Build.VERSION.SDK_INT < 18) return android.bluetooth.BluetoothAdapter.getDefaultAdapter()
+        return managerAdapter(a)
+    }
+
+    @android.annotation.TargetApi(18)
+    private fun managerAdapter(a: Activity): android.bluetooth.BluetoothAdapter? =
         (a.getSystemService(android.content.Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager)?.adapter
 
     @JvmStatic
@@ -693,7 +743,13 @@ object Host {
     @Synchronized
     fun btScan(seconds: Int): Boolean {
         val a = activity ?: return false
+        if (android.os.Build.VERSION.SDK_INT < 21) return false
         if (!granted(a, androidPermissions("bluetooth"))) return false
+        return scanLe(a, seconds)
+    }
+
+    @android.annotation.TargetApi(21)
+    private fun scanLe(a: Activity, seconds: Int): Boolean {
         return try {
             val ad = adapter(a) ?: return false
             if (!ad.isEnabled) return false
@@ -727,16 +783,21 @@ object Host {
         }
     }
 
+    @android.annotation.TargetApi(21)
+    private fun stopLe(a: Activity, callback: Any) {
+        try {
+            adapter(a)?.bluetoothLeScanner?.stopScan(callback as android.bluetooth.le.ScanCallback)
+        } catch (e: Exception) {
+        }
+    }
+
     @JvmStatic
     @Synchronized
     fun btStop(): Boolean {
         val a = activity ?: return false
         val callback = scanCallback ?: return false
         scanCallback = null
-        try {
-            adapter(a)?.bluetoothLeScanner?.stopScan(callback)
-        } catch (e: Exception) {
-        }
+        if (android.os.Build.VERSION.SDK_INT >= 21) stopLe(a, callback)
         nativeDevice(7)
         return true
     }
@@ -865,7 +926,7 @@ object Host {
     fun onExit() {
         val a = activity ?: return
         a.runOnUiThread {
-            a.finishAndRemoveTask()
+            if (android.os.Build.VERSION.SDK_INT >= 21) a.finishAndRemoveTask() else a.finish()
             android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                 android.os.Process.killProcess(android.os.Process.myPid())
             }, 200)

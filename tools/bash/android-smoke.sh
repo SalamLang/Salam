@@ -15,7 +15,7 @@ mkdir -p "$OUT"
 i=0
 ok=0
 while [ $i -lt 45 ]; do
-    if "$ADB" shell "run-as $PKG cat files/tapped.txt" 2>/dev/null | grep -q tapped; then
+    if "$ADB" shell "run-as $PKG cat files/tapped.txt" 2>/dev/null | tr -d '\r' | grep -qx tapped; then
         ok=1
         break
     fi

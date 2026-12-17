@@ -445,7 +445,10 @@ static int hid_to_key(UIKeyboardHIDUsage u)
 - (void)sendPresses:(NSSet<UIPress *> *)presses down:(int)down
 {
     for (UIPress *p in presses) {
-        int code = p.key != nil ? hid_to_key(p.key.keyCode) : 0;
+        int code = 0;
+        if (@available(iOS 13.4, *)) {
+            code = p.key != nil ? hid_to_key(p.key.keyCode) : 0;
+        }
         if (code != 0) {
             salam_host_post(SALAM_EV_KEY, down, code, 0, 0, 0, NULL);
         }
@@ -766,7 +769,10 @@ static UIColor *salam_saved_background(UIUserInterfaceStyle style)
 {
     NSNumber *n = [NSUserDefaults.standardUserDefaults objectForKey:salam_background_key(style)];
     if (n == nil) {
-        return UIColor.systemBackgroundColor;
+        if (@available(iOS 13.0, *)) {
+            return UIColor.systemBackgroundColor;
+        }
+        return style == UIUserInterfaceStyleDark ? UIColor.blackColor : UIColor.whiteColor;
     }
     uint32_t p = n.unsignedIntValue;
     return [UIColor colorWithRed:((p >> 16) & 0xFF) / 255.0 green:((p >> 8) & 0xFF) / 255.0 blue:(p & 0xFF) / 255.0 alpha:1];
@@ -821,7 +827,9 @@ static __weak UIViewController *g_controller;
         return UIStatusBarStyleLightContent;
     }
     if (g_bar_style == 2) {
-        return UIStatusBarStyleDarkContent;
+        if (@available(iOS 13.0, *)) {
+            return UIStatusBarStyleDarkContent;
+        }
     }
     return UIStatusBarStyleDefault;
 }
@@ -914,6 +922,7 @@ static void url_store(NSURL *u, int launch)
     }
 }
 
+API_AVAILABLE(ios(13.0))
 @interface SalamSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property(strong, nonatomic) UIWindow *window;
 @end
@@ -1097,6 +1106,7 @@ static void crash_show_last(NSString *docs)
 }
 
 @interface SalamDelegate : UIResponder <UIApplicationDelegate>
+@property(strong, nonatomic) UIWindow *window;
 @end
 
 @implementation SalamDelegate
@@ -1111,10 +1121,34 @@ static void crash_show_last(NSString *docs)
     crash_install(docs);
     crash_show_last(docs);
     salam_device_init();
+    if (NSBundle.mainBundle.infoDictionary[@"UIApplicationSceneManifest"] == nil) {
+        NSURL *u = options[UIApplicationLaunchOptionsURLKey];
+        if (u != nil) {
+            url_store(u, 1);
+        }
+        self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+        self.window.rootViewController = [SalamController new];
+        [self.window makeKeyAndVisible];
+    }
     return YES;
 }
 
-- (UISceneConfiguration *)application:(UIApplication *)application configurationForConnectingSceneSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options
+- (BOOL)application:(UIApplication *)application openURL:(NSURL *)url options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options
+{
+    url_store(url, 0);
+    return YES;
+}
+
+- (BOOL)application:(UIApplication *)application continueUserActivity:(NSUserActivity *)activity restorationHandler:(void (^)(NSArray<id<UIUserActivityRestoring>> *))handler
+{
+    if (![activity.activityType isEqualToString:NSUserActivityTypeBrowsingWeb]) {
+        return NO;
+    }
+    url_store(activity.webpageURL, 0);
+    return YES;
+}
+
+- (UISceneConfiguration *)application:(UIApplication *)application configurationForConnectingSceneSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options API_AVAILABLE(ios(13.0))
 {
     UISceneConfiguration *c = [[UISceneConfiguration alloc] initWithName:@"Default" sessionRole:session.role];
     c.delegateClass = SalamSceneDelegate.class;
@@ -1282,6 +1316,17 @@ static NSString *save_jpeg(UIImage *img, NSString *prefix)
     return [d writeToFile:path atomically:YES] ? path : nil;
 }
 
+static CLAuthorizationStatus location_status(CLLocationManager *m)
+{
+    if (@available(iOS 14.0, *)) {
+        return m.authorizationStatus;
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return CLLocationManager.authorizationStatus;
+#pragma clang diagnostic pop
+}
+
 @interface SalamDevice : NSObject <CLLocationManagerDelegate, UNUserNotificationCenterDelegate, PHPickerViewControllerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate>
 @property(strong, nonatomic) CLLocationManager *lm;
 @end
@@ -1302,7 +1347,17 @@ static SalamDevice *g_dev;
 
 - (void)locationManagerDidChangeAuthorization:(CLLocationManager *)manager
 {
-    if (manager.authorizationStatus != kCLAuthorizationStatusNotDetermined) {
+    if (location_status(manager) != kCLAuthorizationStatusNotDetermined) {
+        salam_host_post(SALAM_EV_DEVICE, 1, 0, 0, 0, 0, NULL);
+    }
+}
+
+- (void)locationManager:(CLLocationManager *)manager didChangeAuthorizationStatus:(CLAuthorizationStatus)status
+{
+    if (@available(iOS 14.0, *)) {
+        return;
+    }
+    if (status != kCLAuthorizationStatusNotDetermined) {
         salam_host_post(SALAM_EV_DEVICE, 1, 0, 0, 0, 0, NULL);
     }
 }
@@ -1329,10 +1384,17 @@ static SalamDevice *g_dev;
 
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)notification withCompletionHandler:(void (^)(UNNotificationPresentationOptions))handler
 {
-    handler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList | UNNotificationPresentationOptionSound);
+    if (@available(iOS 14.0, *)) {
+        handler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList | UNNotificationPresentationOptionSound);
+        return;
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    handler(UNNotificationPresentationOptionAlert | UNNotificationPresentationOptionSound);
+#pragma clang diagnostic pop
 }
 
-- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results
+- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results API_AVAILABLE(ios(14.0))
 {
     [picker dismissViewControllerAnimated:YES completion:nil];
     PHPickerResult *r = results.firstObject;
@@ -1349,7 +1411,7 @@ static SalamDevice *g_dev;
 {
     [picker dismissViewControllerAnimated:YES completion:nil];
     UIImage *img = info[UIImagePickerControllerOriginalImage];
-    photo_finish(save_jpeg(img, @"cap"));
+    photo_finish(save_jpeg(img, picker.sourceType == UIImagePickerControllerSourceTypeCamera ? @"cap" : @"pick"));
 }
 
 - (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker
@@ -1501,14 +1563,27 @@ static void bt_open(void)
 
 static int bt_auth_state(void)
 {
-    switch (CBManager.authorization) {
-    case CBManagerAuthorizationNotDetermined:
+    if (@available(iOS 13.1, *)) {
+        switch (CBManager.authorization) {
+        case CBManagerAuthorizationNotDetermined:
+            return 0;
+        case CBManagerAuthorizationAllowedAlways:
+            return 1;
+        default:
+            return 2;
+        }
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    switch (CBPeripheralManager.authorizationStatus) {
+    case CBPeripheralManagerAuthorizationStatusNotDetermined:
         return 0;
-    case CBManagerAuthorizationAllowedAlways:
+    case CBPeripheralManagerAuthorizationStatusAuthorized:
         return 1;
     default:
         return 2;
     }
+#pragma clang diagnostic pop
 }
 #endif
 
@@ -1628,7 +1703,7 @@ static int location_auth_state(void)
 {
     __block int r = 0;
     run_main_sync(^{
-        switch ([g_dev manager].authorizationStatus) {
+        switch (location_status([g_dev manager])) {
         case kCLAuthorizationStatusNotDetermined:
             r = 0;
             break;
@@ -1772,11 +1847,16 @@ int salam_host_photo_request(int camera)
             p.sourceType = UIImagePickerControllerSourceTypeCamera;
             p.delegate = g_dev;
             [top presentViewController:p animated:YES completion:nil];
-        } else {
+        } else if (@available(iOS 14.0, *)) {
             PHPickerConfiguration *cfg = [PHPickerConfiguration new];
             cfg.filter = [PHPickerFilter imagesFilter];
             cfg.selectionLimit = 1;
             PHPickerViewController *p = [[PHPickerViewController alloc] initWithConfiguration:cfg];
+            p.delegate = g_dev;
+            [top presentViewController:p animated:YES completion:nil];
+        } else {
+            UIImagePickerController *p = [UIImagePickerController new];
+            p.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
             p.delegate = g_dev;
             [top presentViewController:p animated:YES completion:nil];
         }

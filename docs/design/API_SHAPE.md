@@ -588,10 +588,20 @@ fail, so it is written with `try`:
 email := try text as Email
 ```
 
-A `as` to a validated type without `try` is E139 (an unmarked throwing call),
+A `as` to a validated type without `try` is E155 (an unmarked throwing call),
 with a hint that names the type. Inside the type's own body `as` does not
 check, so its methods can build values. So a function that takes an `Email`
 can trust it; the check is part of the type, not only of the edge of the API.
+
+A constant that passes needs no `try` (`"a@b.co" as Email`), and a constant
+that fails is E369 at build time. A struct literal does not convert a plain
+value on its own: a validated field is filled with `as`, like any distinct
+type. `Validate(v)` checks a whole value (a validated type, a struct, a
+`Vector` of them) and returns every failure as a `Vector<Error>`; the API
+layer uses it after decoding. It has no record of which keys were sent, so it
+treats a field as set when it differs from its default; the layer that decodes
+the body applies the "key present" rule below. See
+[VALIDATED_TYPES.md](VALIDATED_TYPES.md).
 
 ### Several fields: the input
 
@@ -1421,7 +1431,7 @@ The codes below were free on main on 2026-12-17. Check again with
 | W372 | warning | `message '%s' is never used`                                                         |
 | W373 | warning | `output '%s' has a field '%s'; outputs are sent to clients`                          |
 
-An `as` to a validated type without `try` reuses E139, with a hint that names
+An `as` to a validated type without `try` reuses E155, with a hint that names
 the type. Each message has a Persian text in `compiler/i18n.salam` and an
 error fixture with its Persian twin.
 

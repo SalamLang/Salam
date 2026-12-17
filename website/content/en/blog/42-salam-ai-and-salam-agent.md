@@ -117,7 +117,7 @@ import os
 
 func main:
     key := os.Env("SALAM_AI_KEY")
-    if key.len() == 0:
+    if key.Len() == 0:
         println "set SALAM_AI_KEY to a key from the keys page of Salam AI"
         ret 1
     end
@@ -128,7 +128,7 @@ func main:
     headers.Insert("Authorization", "Bearer " + key)
     headers.Insert("Content-Type", "application/json")
     res := http.PostWith("https://ai-api.salamlang.ir/chat/completions", body, headers)
-    if res.err.len() > 0:
+    if res.err.Len() > 0:
         println "request failed:", res.err
         ret 1
     end

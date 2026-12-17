@@ -66,7 +66,7 @@ end
 
 func main:
     body := "hello from a release file"
-    a := Artifact { file = "notes.txt", size = body.len(), sha256 = crypto.Sha256Hex(body) }
+    a := Artifact { file = "notes.txt", size = body.Len(), sha256 = crypto.Sha256Hex(body) }
     println json.Marshal(a)
 end
 ```

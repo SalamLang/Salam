@@ -381,9 +381,10 @@ end
 
 An error that the harness catches from a `throw` test (one that no `Require`
 or `Fatal` raised) has no call line, so it is shown at the line of the test
-function. `@caller_line` (Persian `@خط‌فراخوان`) works on any function: it
-names an `int` parameter with a default, and every parameter between the
-last argument given and that one needs a literal default.
+function. `@caller_line` (Persian `@خط‌فراخوان`) works on any package-level
+function, not on methods: it names an `int` parameter with a default, and
+every parameter between the last argument given and that one needs a literal
+default.
 
 A program that calls the assertions from its own `main` (outside
 `testing.Begin` and `testing.End`) still gets `FAIL: message` on standard error.

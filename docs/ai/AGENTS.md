@@ -881,9 +881,10 @@ end
   returns the value. The second argument is a sample that fixes the type.
 - `@must_use "reason"` before a function warns (W334) when a caller drops the
   result; write `_ := f()` to ignore it on purpose.
-- `@caller_line "line"` (Persian `@خط‌فراخوان`) before a function names an
-  `int` parameter with a default; a call that leaves it out gets the line of
-  the call there. The `testing` assertions use it to report the failing line.
+- `@caller_line "line"` (Persian `@خط‌فراخوان`) before a package-level
+  function names an `int` parameter with a default; a call that leaves it out
+  gets the line of the call there. The `testing` assertions use it to report
+  the failing line.
 
 ## Changing the standard library
 

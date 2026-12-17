@@ -546,7 +546,7 @@ a loop-local binding landed in the function epilogue where that binding is out
 of scope. 20-line repro:
 
 ```salam fragment
-repeat bases.len() in bi:
+repeat bases.Len() in bi:
     entries := os.ListDir(bases.Get(bi))
     defer entries.Free()          // <- epilogue cannot see `entries`
     ...

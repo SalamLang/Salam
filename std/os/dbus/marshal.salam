@@ -1,0 +1,731 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package dbus
+
+import mem
+import str
+
+const _MaxArray := 67108864
+const _MaxMessage := 134217728
+
+struct _Enc:
+    pub buf: Vector<u8> = Vector {}
+    pub big: bool = false
+    pub err: str = ""
+end
+
+struct _Dec:
+    pub data: Vector<u8> = Vector {}
+    pub base: int = 0
+    pub pos: int = 0
+    pub stop: int = 0
+    pub big: bool = false
+    pub err: str = ""
+end
+
+func _fail(e &: _Enc, msg: str):
+    if e.err == "":
+        e.err = msg
+    end
+end
+
+func _pad(e &: _Enc, align: int):
+    until e.buf.Len() % align != 0:
+        e.buf.Push(0 as u8)
+    end
+end
+
+func _put_uint(e &: _Enc, v: u64, size: int):
+    _pad(e, size)
+    repeat size in i:
+        shift := e.big ? (size - 1 - i) * 8 : i * 8
+        e.buf.Push(((v >> (shift as u64)) & (0xFF as u64)) as u8)
+    end
+end
+
+func _put_text(e &: _Enc, s: str, short: bool):
+    n := s.Len()
+    if short:
+        if n > 255:
+            _fail(e, "signature is longer than 255 bytes")
+            ret
+        end
+        e.buf.Push(n as u8)
+    else:
+        _put_uint(e, n as u64, 4)
+    end
+    repeat n in i:
+        e.buf.Push(s[i] as u8)
+    end
+    e.buf.Push(0 as u8)
+end
+
+func _f64_bits(f: f64): u64:
+    p := mem.AllocateZeroed(8 as u64)
+    (p as f64*)[0] = f
+    out := (p as u64*)[0]
+    mem.Free(p)
+    ret out
+end
+
+func _bits_f64(b: u64): f64:
+    p := mem.AllocateZeroed(8 as u64)
+    (p as u64*)[0] = b
+    out := (p as f64*)[0]
+    mem.Free(p)
+    ret out
+end
+
+func _put(e &: _Enc, v: Value, depth: int):
+    if e.err != "":
+        ret
+    end
+    if depth > 64:
+        _fail(e, "values are nested deeper than 64 levels")
+        ret
+    end
+    c := _sig_char(v.sig, 0)
+    switch c:
+        121:
+            e.buf.Push((v.n & 0xFF) as u8)
+            break
+        end
+        98:
+            _put_uint(e, v.n != 0 ? 1 as u64 : 0 as u64, 4)
+            break
+        end
+        110, 113:
+            _put_uint(e, (v.n as u64) & (0xFFFF as u64), 2)
+            break
+        end
+        105, 117, 104:
+            _put_uint(e, (v.n as u64) & (0xFFFFFFFF as u64), 4)
+            break
+        end
+        120, 116:
+            _put_uint(e, v.n as u64, 8)
+            break
+        end
+        100:
+            _put_uint(e, _f64_bits(v.f), 8)
+            break
+        end
+        115, 111:
+            if c == 111 and not ValidObjectPath(v.s):
+                _fail(e, "'" + v.s + "' is not a valid object path")
+                ret
+            end
+            _put_text(e, v.s, false)
+            break
+        end
+        103:
+            if not ValidSignature(v.s):
+                _fail(e, "'" + v.s + "' is not a valid signature")
+                ret
+            end
+            _put_text(e, v.s, true)
+            break
+        end
+        118:
+            if v.items.Len() != 1:
+                _fail(e, "a variant must hold exactly one value")
+                ret
+            end
+            inner := v.items.Get(0)
+            if SignatureTypes(inner.sig).Len() != 1 or not ValidSignature(inner.sig):
+                _fail(e, "a variant holds a value with the bad signature '" + inner.sig + "'")
+                ret
+            end
+            _put_text(e, inner.sig, true)
+            _put(e, inner, depth + 1)
+            break
+        end
+        97:
+            elem := v.sig.Substr(1, v.sig.Len() - 1)
+            defer mem.Free(elem as void*)
+            _pad(e, 4)
+            at := e.buf.Len()
+            _put_uint(e, 0 as u64, 4)
+            _pad(e, _align(_sig_char(elem, 0)))
+            start := e.buf.Len()
+            each item in v.items:
+                if item.sig != elem:
+                    _fail(e, "an array of '" + elem + "' holds a '" + item.sig + "'")
+                    ret
+                end
+                _put(e, item, depth + 1)
+            end
+            n := e.buf.Len() - start
+            if n > _MaxArray:
+                _fail(e, "an array is larger than 64 MiB")
+                ret
+            end
+            repeat 4 in i:
+                shift := e.big ? (3 - i) * 8 : i * 8
+                e.buf.Set(at + i, ((n >> shift) & 0xFF) as u8)
+            end
+            break
+        end
+        40, 123:
+            _pad(e, 8)
+            mut sb := str.NewBuilder()
+            str.BufAppendChar(sb, c)
+            each item in v.items:
+                str.BufAppend(sb, item.sig)
+            end
+            str.BufAppendChar(sb, c == 40 ? 41 : 125)
+            got := str.BufStr(sb)
+            str.BufFree(sb)
+            defer mem.Free(got as void*)
+            if got != v.sig:
+                _fail(e, "a container of '" + v.sig + "' holds '" + got + "'")
+                ret
+            end
+            each item in v.items:
+                _put(e, item, depth + 1)
+            end
+            break
+        end
+        else:
+            _fail(e, "a value has the bad signature '" + v.sig + "'")
+        end
+    end
+end
+
+func _dfail(d &: _Dec, msg: str):
+    if d.err == "":
+        d.err = msg
+    end
+end
+
+func _dpad(d &: _Dec, align: int):
+    until (d.pos - d.base) % align != 0:
+        if d.pos >= d.stop:
+            _dfail(d, "the data ends inside padding")
+            ret
+        end
+        if d.data.Get(d.pos) != (0 as u8):
+            _dfail(d, "padding bytes are not zero")
+            ret
+        end
+        d.pos++
+    end
+end
+
+func _get_uint(d &: _Dec, size: int): u64:
+    _dpad(d, size)
+    if d.err != "":
+        ret 0
+    end
+    if d.pos + size > d.stop:
+        _dfail(d, "the data ends inside a value")
+        ret 0
+    end
+    mut v := 0 as u64
+    repeat size in i:
+        b := d.data.Get(d.pos + i) as u64
+        shift := d.big ? (size - 1 - i) * 8 : i * 8
+        v |= b << (shift as u64)
+    end
+    d.pos += size
+    ret v
+end
+
+func _get_text(d &: _Dec, n: int): str:
+    if n < 0 or d.pos + n + 1 > d.stop:
+        _dfail(d, "the data ends inside a string")
+        ret ""
+    end
+    mut sb := str.NewBuilder()
+    repeat n in i:
+        b := d.data.Get(d.pos + i)
+        if b == (0 as u8):
+            str.BufFree(sb)
+            _dfail(d, "a string holds a zero byte")
+            ret ""
+        end
+        str.BufAppendChar(sb, b as int)
+    end
+    if d.data.Get(d.pos + n) != (0 as u8):
+        str.BufFree(sb)
+        _dfail(d, "a string is not followed by a zero byte")
+        ret ""
+    end
+    d.pos += n + 1
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _get(d &: _Dec, sig: str, depth: int): Value:
+    if d.err != "":
+        ret Value {}
+    end
+    if depth > 64:
+        _dfail(d, "values are nested deeper than 64 levels")
+        ret Value {}
+    end
+    c := _sig_char(sig, 0)
+    switch c:
+        121:
+            if d.pos >= d.stop:
+                _dfail(d, "the data ends inside a byte")
+                ret Value {}
+            end
+            b := d.data.Get(d.pos)
+            d.pos++
+            ret Value { sig = "y", n = b as i64 }
+        end
+        98:
+            u := _get_uint(d, 4)
+            if u > (1 as u64):
+                _dfail(d, "a boolean is not 0 or 1")
+            end
+            ret Value { sig = "b", n = u as i64 }
+        end
+        110:
+            u := _get_uint(d, 2)
+            ret Value { sig = "n", n = ((u as u16) as i16) as i64 }
+        end
+        113:
+            ret Value { sig = "q", n = _get_uint(d, 2) as i64 }
+        end
+        105:
+            u := _get_uint(d, 4)
+            ret Value { sig = "i", n = ((u as u32) as i32) as i64 }
+        end
+        117, 104:
+            ret Value { sig = _basic_sig(c), n = _get_uint(d, 4) as i64 }
+        end
+        120, 116:
+            ret Value { sig = _basic_sig(c), n = _get_uint(d, 8) as i64 }
+        end
+        100:
+            ret Value { sig = "d", f = _bits_f64(_get_uint(d, 8)) }
+        end
+        115, 111:
+            n := _get_uint(d, 4)
+            if d.err != "":
+                ret Value {}
+            end
+            if n > (_MaxMessage as u64):
+                _dfail(d, "a string is too long")
+                ret Value {}
+            end
+            s := _get_text(d, n as int)
+            if d.err != "":
+                ret Value {}
+            end
+            if c == 111 and not ValidObjectPath(s):
+                mem.Free(s as void*)
+                _dfail(d, "an object path is not valid")
+                ret Value {}
+            end
+            ret Value { sig = _basic_sig(c), s = s }
+        end
+        103, 118:
+            if d.pos >= d.stop:
+                _dfail(d, "the data ends inside a signature")
+                ret Value {}
+            end
+            n := d.data.Get(d.pos) as int
+            d.pos++
+            s := _get_text(d, n)
+            if d.err != "":
+                ret Value {}
+            end
+            if not ValidSignature(s):
+                mem.Free(s as void*)
+                _dfail(d, "a signature is not valid")
+                ret Value {}
+            end
+            if c == 103:
+                ret Value { sig = "g", s = s }
+            end
+            inner_sig := _intern(s)
+            mem.Free(s as void*)
+            if SignatureTypes(inner_sig).Len() != 1:
+                _dfail(d, "a variant signature is not one complete type")
+                ret Value {}
+            end
+            inner := _get(d, inner_sig, depth + 1)
+            ret Value { sig = "v", items = _one(inner) }
+        end
+        97:
+            n := _get_uint(d, 4)
+            if d.err != "":
+                ret Value {}
+            end
+            if n > (_MaxArray as u64):
+                _dfail(d, "an array is larger than 64 MiB")
+                ret Value {}
+            end
+            elem := _intern(sig.Substr(1, sig.Len() - 1))
+            _dpad(d, _align(_sig_char(elem, 0)))
+            start := d.pos
+            stop := start + (n as int)
+            if stop > d.stop:
+                _dfail(d, "the data ends inside an array")
+                ret Value {}
+            end
+            mut out := Value { sig = _intern(sig) }
+            until d.pos < stop and d.err == "":
+                out.items.Push(_get(d, elem, depth + 1))
+            end
+            if d.err == "" and d.pos != stop:
+                _dfail(d, "an array element runs past the array length")
+            end
+            ret out
+        end
+        40, 123:
+            _dpad(d, 8)
+            mut out := Value { sig = _intern(sig) }
+            mut p := 1
+            until p < sig.Len() - 1 and d.err == "":
+                q := _skip(sig, p, 0, 0)
+                if q < 0:
+                    _dfail(d, "a signature is not valid")
+                    break
+                end
+                part := _intern(sig.Substr(p, q - p))
+                out.items.Push(_get(d, part, depth + 1))
+                p = q
+            end
+            ret out
+        end
+        else:
+            _dfail(d, "unknown type code in signature '" + sig + "'")
+        end
+    end
+    ret Value {}
+end
+
+func _decode_values(d &: _Dec, signature: str): Vector<Value>:
+    mut out := Vector {} as Vector<Value>
+    types := SignatureTypes(signature)
+    each t in types:
+        out.Push(_get(d, t, 0))
+        if d.err != "":
+            break
+        end
+    end
+    ret out
+end
+
+func _header_field(code: int, v: Value): Value:
+    ret Struct(_pair(Byte(code as u8), Variant(v)))
+end
+
+func _kind_code(kind: MessageKind): int:
+    ret match kind:
+        MessageKind.MethodCall: 1 end
+        MessageKind.MethodReturn: 2 end
+        MessageKind.ErrorReply: 3 end
+        MessageKind.Signal: 4 end
+        MessageKind.Invalid: 0 end
+    end
+end
+
+func _kind_of(code: int): MessageKind:
+    ret match code:
+        1: MessageKind.MethodCall end
+        2: MessageKind.MethodReturn end
+        3: MessageKind.ErrorReply end
+        4: MessageKind.Signal end
+        else: MessageKind.Invalid end
+    end
+end
+
+func _check_message(m: Message): str:
+    if m.kind == MessageKind.Invalid:
+        ret "the message has no kind"
+    end
+    if m.path != "" and not ValidObjectPath(m.path):
+        ret "'" + m.path + "' is not a valid object path"
+    end
+    if m.iface != "" and not ValidInterface(m.iface):
+        ret "'" + m.iface + "' is not a valid interface name"
+    end
+    if m.member != "" and not ValidMember(m.member):
+        ret "'" + m.member + "' is not a valid member name"
+    end
+    if m.error_name != "" and not ValidInterface(m.error_name):
+        ret "'" + m.error_name + "' is not a valid error name"
+    end
+    if m.destination != "" and not ValidBusName(m.destination):
+        ret "'" + m.destination + "' is not a valid bus name"
+    end
+    if m.sender != "" and not ValidBusName(m.sender):
+        ret "'" + m.sender + "' is not a valid bus name"
+    end
+    if m.kind == MessageKind.MethodCall and (m.path == "" or m.member == ""):
+        ret "a method call needs a path and a member"
+    end
+    if m.kind == MessageKind.Signal and (m.path == "" or m.iface == "" or m.member == ""):
+        ret "a signal needs a path, an interface and a member"
+    end
+    if m.kind == MessageKind.ErrorReply and m.error_name == "":
+        ret "an error reply needs an error name"
+    end
+    if (m.kind == MessageKind.ErrorReply or m.kind == MessageKind.MethodReturn) and
+        m.reply_serial == (0 as u32):
+        ret "a reply needs the serial of the call it answers"
+    end
+    ret ""
+end
+
+func _codec_error(msg: str): Error:
+    ret Error.New(ErrorKind.InvalidArgument, msg).OwnMessage().Wrap("dbus")
+end
+
+func _data_error(msg: str): Error:
+    ret Error.New(ErrorKind.Syntax, msg).Wrap("dbus")
+end
+
+func _frame_size(data: Vector<u8>, at: int): int:
+    if data.Len() - at < 16:
+        ret 0
+    end
+    e := data.Get(at) as int
+    if e != 108 and e != 66:
+        ret -1
+    end
+    mut d := _Dec {
+        data = data,
+        base = at,
+        pos = at + 4,
+        stop = at + 16,
+        big = e == 66
+    }
+    body := _get_uint(d, 4)
+    _serial := _get_uint(d, 4)
+    fields := _get_uint(d, 4)
+    if body > (_MaxMessage as u64) or fields > (_MaxArray as u64):
+        ret -1
+    end
+    head := 16 + (fields as int)
+    head_padded := head + ((8 - head % 8) % 8)
+    total := head_padded + (body as int)
+    if total > _MaxMessage:
+        ret -1
+    end
+    ret total
+end
+
+func _decode_at(data: Vector<u8>, at: int, n: int): Message throw:
+    if n < 16:
+        throw _data_error("a message is shorter than its 16 byte header")
+    end
+    e := data.Get(at) as int
+    if e != 108 and e != 66:
+        throw _data_error("a message starts with an unknown byte order mark")
+    end
+    mut d := _Dec {
+        data = data,
+        base = at,
+        pos = at + 1,
+        stop = at + n,
+        big = e == 66
+    }
+    kind_code := data.Get(at + 1) as int
+    flags := data.Get(at + 2) as int
+    if data.Get(at + 3) != (1 as u8):
+        throw _data_error("a message has an unknown protocol version")
+    end
+    d.pos = at + 4
+    body_len := _get_uint(d, 4)
+    serial := _get_uint(d, 4)
+    fields := _get(d, "a(yv)", 0)
+    _dpad(d, 8)
+    if d.err != "":
+        throw _data_error(d.err)
+    end
+    if (d.stop - d.pos) as u64 != body_len:
+        throw _data_error("a message body length does not match its header")
+    end
+    if serial == (0 as u64):
+        throw _data_error("a message has serial 0")
+    end
+    mut m := Message {
+        kind = _kind_of(kind_code),
+        flags = flags,
+        serial = serial as u32,
+        big_endian = e == 66
+    }
+    each f in fields.items:
+        code := f.items.Get(0).n
+        inner := f.items.Get(1).items.Get(0)
+        want := match code:
+            1: "o" end
+            2, 3, 4, 6, 7: "s" end
+            5, 9: "u" end
+            8: "g" end
+            else: "" end
+        end
+        if want != "" and inner.sig != want:
+            throw _data_error("a header field has the wrong type")
+        end
+        switch code:
+            1: m.path = inner.s break end
+            2: m.iface = inner.s break end
+            3: m.member = inner.s break end
+            4: m.error_name = inner.s break end
+            5: m.reply_serial = inner.n as u32 break end
+            6: m.destination = inner.s break end
+            7: m.sender = inner.s break end
+            8:
+                m.signature = _intern(inner.s)
+                mem.Free(inner.s as void*)
+                break
+            end
+            9: m.unix_fds = inner.n as int break end
+            else:
+                mut skip := inner
+                FreeValue(skip)
+            end
+        end
+    end
+    if m.kind != MessageKind.Invalid:
+        problem := _check_message(m)
+        if problem != "":
+            throw _codec_error(problem)
+        end
+    end
+    d.base = d.pos
+    m.body = _decode_values(d, m.signature)
+    if d.err == "" and d.pos != d.stop:
+        d.err = "a message body is longer than its signature"
+    end
+    if d.err != "":
+        throw _data_error(d.err)
+    end
+    ret m
+end
+
+@en "EncodeBody"
+@fa "رمزگذاری بدنه"
+pub func EncodeBody(values: Vector<Value>, big_endian: bool): Vector<u8> throw:
+    mut e := _Enc { big = big_endian }
+    each v in values:
+        _put(e, v, 0)
+    end
+    if e.err != "":
+        e.buf.Free()
+        throw _codec_error(e.err)
+    end
+    ret e.buf
+end
+
+@en "DecodeBody"
+@fa "رمزگشایی بدنه"
+pub func DecodeBody(signature: str, data: Vector<u8>, big_endian: bool): Vector<Value> throw:
+    if not ValidSignature(signature):
+        throw _codec_error("'" + signature + "' is not a valid signature")
+    end
+    mut d := _Dec { data = data, stop = data.Len(), big = big_endian }
+    out := _decode_values(d, signature)
+    if d.err == "" and d.pos != d.stop:
+        d.err = "there are bytes left after the last value"
+    end
+    if d.err != "":
+        throw _data_error(d.err)
+    end
+    ret out
+end
+
+@en "EncodeMessage"
+@fa "رمزگذاری پیام"
+pub func EncodeMessage(m: Message): Vector<u8> throw:
+    problem := _check_message(m)
+    if problem != "":
+        throw _codec_error(problem)
+    end
+    if m.serial == (0 as u32):
+        throw _codec_error("a message needs a serial other than 0")
+    end
+    body := try EncodeBody(m.body, m.big_endian)
+    defer body.Free()
+    sig := SignatureOf(m.body)
+    defer mem.Free(sig as void*)
+    mut fields := Array("(yv)", Vector {} as Vector<Value>)
+    if m.path != "":
+        fields.Push(_header_field(1, Value { sig = "o", s = m.path }))
+    end
+    if m.iface != "":
+        fields.Push(_header_field(2, Value { sig = "s", s = m.iface }))
+    end
+    if m.member != "":
+        fields.Push(_header_field(3, Value { sig = "s", s = m.member }))
+    end
+    if m.error_name != "":
+        fields.Push(_header_field(4, Value { sig = "s", s = m.error_name }))
+    end
+    if m.reply_serial != (0 as u32):
+        fields.Push(_header_field(5, Uint32(m.reply_serial)))
+    end
+    if m.destination != "":
+        fields.Push(_header_field(6, Value { sig = "s", s = m.destination }))
+    end
+    if m.sender != "":
+        fields.Push(_header_field(7, Value { sig = "s", s = m.sender }))
+    end
+    if sig != "":
+        fields.Push(_header_field(8, Value { sig = "g", s = sig }))
+    end
+    if m.unix_fds > 0:
+        fields.Push(_header_field(9, Uint32(m.unix_fds as u32)))
+    end
+    mut e := _Enc { big = m.big_endian }
+    e.buf.Push((m.big_endian ? 66 : 108) as u8)
+    e.buf.Push(_kind_code(m.kind) as u8)
+    e.buf.Push((m.flags & 0xFF) as u8)
+    e.buf.Push(1 as u8)
+    _put_uint(e, body.Len() as u64, 4)
+    _put_uint(e, m.serial as u64, 4)
+    _put(e, fields, 0)
+    each f in fields.items:
+        f.items.Get(1).items.Free()
+        f.items.Free()
+    end
+    fields.items.Free()
+    _pad(e, 8)
+    each b in body:
+        e.buf.Push(b)
+    end
+    if e.err != "":
+        e.buf.Free()
+        throw _codec_error(e.err)
+    end
+    if e.buf.Len() > _MaxMessage:
+        e.buf.Free()
+        throw _codec_error("a message is larger than 128 MiB")
+    end
+    ret e.buf
+end
+
+@en "DecodeMessage"
+@fa "رمزگشایی پیام"
+pub func DecodeMessage(data: Vector<u8>): Message throw:
+    size := _frame_size(data, 0)
+    if size < 0:
+        throw _data_error("the data does not start with a valid message header")
+    end
+    if size == 0 or size > data.Len():
+        throw Error.New(ErrorKind.UnexpectedEnd, "the message is cut short").Wrap("dbus")
+    end
+    if size != data.Len():
+        throw _data_error("there are bytes left after the message")
+    end
+    ret try _decode_at(data, 0, size)
+end

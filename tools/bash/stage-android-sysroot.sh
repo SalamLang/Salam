@@ -78,13 +78,15 @@ for spec in aarch64:aarch64-linux-android:aarch64-linux-android:arm64-v8a \
     host=$OUT/host/$abi
     mkdir -p "$host"
     CC=$LLVM/bin/${cc}$API-clang
+    xf=
+    [ "$arch" != i686 ] || xf=-mstackrealign
     hostapi=21
     case $arch in arm | i686) hostapi=14 ;; esac
-    "$CC" --target="${cc}$hostapi" -O2 -fPIC -Dsalam_app_main=main -c "$MOBILE/host/android/salam_host.c" -o "$host/salam_host.o"
-    "$CC" --target="${cc}$hostapi" -O2 -fPIC -c "$MOBILE/host/common/salam_host_common.c" -o "$host/salam_host_common.o"
+    "$CC" --target="${cc}$hostapi" -O2 -fPIC $xf -Dsalam_app_main=main -c "$MOBILE/host/android/salam_host.c" -o "$host/salam_host.o"
+    "$CC" --target="${cc}$hostapi" -O2 -fPIC $xf -c "$MOBILE/host/common/salam_host_common.c" -o "$host/salam_host_common.o"
     case $arch in
     arm | i686)
-        "$CC" --target="${cc}14" -O2 -fPIC -c "$MOBILE/host/android/salam_compat.c" -o "$host/salam_compat.o"
+        "$CC" --target="${cc}14" -O2 -fPIC $xf -c "$MOBILE/host/android/salam_compat.c" -o "$host/salam_compat.o"
         list=$MOBILE/android/legacy-arm.syms
         [ "$arch" != i686 ] || list=$MOBILE/android/legacy-x86.syms
         old=$OUT/sysroot/usr/lib/$tri/14
@@ -113,11 +115,11 @@ for spec in aarch64:aarch64-linux-android:aarch64-linux-android:arm64-v8a \
         arm | i686)
             floor=14
             compat=$OUT/work/salam_mmap64.o
-            "$CC" --target="${cc}14" -O2 -fPIC -c "$MOBILE/host/android/salam_mmap64.c" -o "$compat"
+            "$CC" --target="${cc}14" -O2 -fPIC $xf -c "$MOBILE/host/android/salam_mmap64.c" -o "$compat"
             ;;
         esac
         # shellcheck disable=SC2086
-        "$CC" --target="${cc}$floor" -O2 -fPIC -w $SQLITE_CFLAGS -c "$SQLITE_DIR/sqlite3.c" -o "$OUT/work/sqlite3.o"
+        "$CC" --target="${cc}$floor" -O2 -fPIC -w $xf $SQLITE_CFLAGS -c "$SQLITE_DIR/sqlite3.c" -o "$OUT/work/sqlite3.o"
         lib=$OUT/sysroot/usr/lib/$tri
         {
             for so in libc.so libm.so libdl.so liblog.so; do

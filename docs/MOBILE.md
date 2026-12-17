@@ -42,7 +42,9 @@ compiled once per ABI for the lowest level that ABI runs on (14 for
 armeabi-v7a and x86, 21 for the 64-bit ABIs), with no text relocations and
 checked against the C library of that level. The one call it needs that
 Android 4.0 lacks, `mmap64`, is a small member of the 32-bit archives that
-calls the older `mmap`. SQLite is the only standard package with C
+calls the older `mmap`. The x86 C code (SQLite and the host) is compiled with
+`-mstackrealign` below level 24, as the NDK does, because older Android does
+not keep the stack 16-byte aligned and SSE code would crash on a real CPU. SQLite is the only standard package with C
 sources that runs on Android; the others link desktop system libraries.
 
 Checked on emulators for Android 4.0.4 (API 15, x86) and 5.0 (API 21,

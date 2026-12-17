@@ -626,6 +626,8 @@ for abi in $ABIS; do
             --output="$work/app" --log-level=warn
     )
     CC=$BIN/$clang-clang
+    xf=
+    [ "$abi" != x86 ] || [ "${MINSDK:-24}" -ge 24 ] || xf=-mstackrealign
     native=$NATIVE
     tapi=${MINSDK:-24}
     case $abi in
@@ -635,14 +637,14 @@ for abi in $ABIS; do
     mkdir -p "$lib"
     if [ "$native" = 0 ]; then
         for f in "$work"/.salam-build/*.c; do
-            "$CC" $OPT -w -fPIC -fno-strict-aliasing -ffunction-sections -fdata-sections \
+            "$CC" $OPT $xf -w -fPIC -fno-strict-aliasing -ffunction-sections -fdata-sections \
                 -Dmain=salam_app_main -I"$work/.salam-build" -c "$f" -o "$work/obj/$(basename "$f").o"
         done
     fi
     if [ "$native" = 0 ] && grep -q 'sqlite3_open' "$work"/.salam-build/*.c 2>/dev/null; then
         sqlite_dir=$(fetch_sqlite build-android-app)
         # shellcheck disable=SC2086
-        "$CC" $OPT -fPIC -w $SQLITE_CFLAGS -c "$sqlite_dir/sqlite3.c" -o "$work/obj/sqlite3.o"
+        "$CC" $OPT $xf -fPIC -w $SQLITE_CFLAGS -c "$sqlite_dir/sqlite3.c" -o "$work/obj/sqlite3.o"
     fi
     entry=
     [ "$native" = 0 ] || entry=-Dsalam_app_main=main
@@ -666,9 +668,9 @@ for abi in $ABIS; do
         case $abi in
         armeabi-v7a | x86) [ "$native" = 0 ] || [ "${MINSDK:-24}" -ge 21 ] || hostapi=14 ;;
         esac
-        "$CC" --target="${triple}$hostapi" $OPT -fPIC $entry -c "$MOBILE/host/android/salam_host.c" -o "$work/obj/salam_host.o"
-        "$CC" --target="${triple}$hostapi" $OPT -fPIC -c "$MOBILE/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
-        [ "$hostapi" = 21 ] || "$CC" --target="${triple}$hostapi" $OPT -fPIC -c "$MOBILE/host/android/salam_compat.c" -o "$work/obj/salam_compat.o"
+        "$CC" --target="${triple}$hostapi" $OPT $xf -fPIC $entry -c "$MOBILE/host/android/salam_host.c" -o "$work/obj/salam_host.o"
+        "$CC" --target="${triple}$hostapi" $OPT $xf -fPIC -c "$MOBILE/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
+        [ "$hostapi" = 21 ] || "$CC" --target="${triple}$hostapi" $OPT $xf -fPIC -c "$MOBILE/host/android/salam_compat.c" -o "$work/obj/salam_compat.o"
     fi
     compat=
     [ ! -f "$work/obj/salam_compat.o" ] || compat=--link-object=$work/obj/salam_compat.o

@@ -129,6 +129,64 @@ signal) is reported as `--- FAIL: name` with the panic text, and the tests
 after it in the same file still run. With `--backend=vm` or `tree` the crash fails the file,
 but the remaining tests in that file do not run.
 
+## Assertions
+
+Every assertion counts a pass or records a failure and lets the test go on. The
+generic ones take any type their bound allows and print both values on failure,
+and each takes an optional last argument, a label that is printed before the
+message (`testing.AssertEq(got, want, "empty input")`).
+
+| Function | Persian | Passes when |
+| --- | --- | --- |
+| `AssertEq(got, want)` | `ادعای برابری` | `got == want`, for any `Equatable` type: numbers, `str`, `char`, `bool` |
+| `AssertNe(got, other)` | `ادعای نابرابری` | `got != other` |
+| `AssertLt(a, b)`, `AssertLe`, `AssertGt`, `AssertGe` | `ادعای کمتر بودن`, `ادعای بیشتر نبودن`, `ادعای بیشتر بودن`, `ادعای کمتر نبودن` | `a < b`, `a <= b`, `a > b`, `a >= b`, for any `Ordered` type |
+| `AssertNear(got, want, tol)` | `ادعای نزدیکی` | the floats differ by at most `tol`, or by at most `tol` times the larger of the two (so `tol` works as an absolute and a relative tolerance); two NaNs count as near, a NaN and a number do not |
+| `AssertEqVector(got, want)` | `ادعای برابری وکتور` | two `Vector<T>` have the same length and items; a failure names the first differing index and both lengths |
+| `AssertLen(v, n)` | `ادعای تعداد عضوها` | `v.Len() == n` |
+| `AssertStartsWith(s, prefix)`, `AssertEndsWith(s, suffix)` | `ادعای شروع شدن با`, `ادعای ختم شدن با` | the string starts or ends with the other one |
+| `AssertNotContains(hay, needle)` | `ادعای شامل نبودن` | `needle` does not occur in `hay` |
+
+The older typed assertions (`AssertEqInt`, `AssertEqInt64`, `AssertEqStr`,
+`AssertEqFloat`, `AssertContains`, `AssertTrue`, ...) stay as they were.
+
+Strings are shown in quotes with `\n`, `\t` and other control characters
+escaped, so a stray space or newline is visible. When either string has more
+than one line, `AssertEqStr` and `AssertEq` print the first line that differs
+instead, with the line before and after it for context:
+
+```text
+    report_test.salam:12: strings differ at line 2 (-want +got; got 3 lines, want 3)
+          "name: salam"
+        - "version: 0.7"
+        + "version: 0.8"
+          "license: MIT"
+```
+
+`AssertEq` and the other generic assertions build their message with string
+interpolation, so they do not accept enums; compare those with
+`AssertTrue(a == b)`. `AssertEq` on strings quotes them only when they are empty
+or contain spaces, quotes or control characters; `AssertEqStr` always quotes.
+
+```salam
+import testing
+
+func double(n: int): int:
+    ret n * 2
+end
+
+func main:
+    testing.AssertEq(double(2), 4)
+    testing.AssertEq(double(0), 0, "zero")
+    testing.AssertLt(double(1), 3)
+    testing.AssertNear(1.0 / 3.0, 0.3333, 0.001)
+    words := ["a", "b"]
+    testing.AssertEq(words.Len(), 2)
+    testing.AssertStartsWith("salam.toml", "salam")
+    ret testing.Summary()
+end
+```
+
 ## Failures: `Fail`, `Fatal`, `Skip` and `Require`
 
 An assertion that fails records the failure and lets the test go on, so one run

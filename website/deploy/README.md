@@ -63,6 +63,21 @@ from the footer.
 `server-deploy.sh` checks every page without a path parameter, taken from
 `website/app/pages` when the release is built.
 
+## Contributor avatars
+
+The `/contributors/` page points its pictures at `/avatars/u/<id>` on the same
+host (`SITE_AVATARS`, `/avatars` in `compose.yml`; empty means the GitHub
+address). Each nginx file has a location for it that fetches a fixed 104 pixel
+picture from avatars.githubusercontent.com by numeric id only, keeps it in a
+32 MB cache zone for 30 days, serves it with `Cache-Control: public,
+max-age=2592000, immutable`, and answers a failed fetch with a redirect to the
+GitHub picture. Buffers are small (no temp files), so a picture larger than
+about 144 KB is passed through without being cached. The cache folders
+`/var/cache/nginx/salam_avatars_en` and `..._fa` are created by nginx; they
+live in the nginx container, so a container rebuild empties them. The server
+that lists the contributors needs `SITE_GITHUB_TOKEN` in `/opt/salam-site/env`
+to stay clear of the anonymous rate limit.
+
 ## Moved addresses
 
 Lessons that changed their address are listed in `website/content/moved.tsv`.

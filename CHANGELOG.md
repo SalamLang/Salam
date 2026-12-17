@@ -158,6 +158,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - A `*`, `[]`, `?` or `|` written after a type that ends in `>>`, such as `Vector<Vector<int>>*`, now applies to the outer type instead of the inner one.
 - The C backend now evaluates a temporary or a pointer passed to a reference parameter, and the index of a referenced element, before the arguments that follow it, as native does.
 - JS: a pointer taken from `Vector.data` now reads and writes the right element when indexed through a field or a call, method calls through a `Vector<T>*` or `HashMap<K, V>*` act on the element, and `.len` reads a struct field through such a pointer.
+- `salam check` of a loose page file is checked as a web page, like `salam build`, unless `--backend` is given, so a bad style value passed to a component parameter is reported by `check` too and the two agree (#5426).
 - A bad style value in a component with parameters no longer prints a second `[CODEGEN][ERROR]` line without a position beside the real diagnostic (#5426).
 
 ### Behaviour changes

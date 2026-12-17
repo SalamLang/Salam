@@ -54,7 +54,7 @@ Already built and kept as they are:
 ```
 salam.toml        web mode, router, base, server address, lint limits
 main.salam        the app shell: page: settings, chrome around Outlet
-pages/            one route per file ([id], [[opt]], [...rest], _layout, _404)
+pages/            one route per file ([id], ([opt]), [...rest], _layout, _404)
 components/       one pub component per file, file name = component name
 server/           server funcs and the types they return, one topic per file
 stores/           state shared by several components, and the funcs that change it

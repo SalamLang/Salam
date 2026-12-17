@@ -246,8 +246,8 @@ The file path is the URL; the function name is the HTTP method.
 | `routes/users/index.salam`              | `/users`                  |
 | `routes/users/[id].salam`               | `/users/:id`              |
 | `routes/users/[id]/posts.salam`         | `/users/:id/posts`        |
-| `routes/news/[[category]]/[slug].salam` | `/news/:category?/:slug`  |
-| `routes/docs/[[topic]].salam`           | `/docs/:topic?`           |
+| `routes/news/([category])/[slug].salam` | `/news/:category?/:slug`  |
+| `routes/docs/([topic]).salam`           | `/docs/:topic?`           |
 | `routes/files/[...path].salam`          | `/files/*path`            |
 | `routes/v2/users/index.salam`           | `/v2/users`               |
 
@@ -271,13 +271,13 @@ as in `pages/`, so each file can have its own `Get`.
 
 ### Optional segments
 
-`[[name]]` makes a segment optional, as a filename or as a folder name, so it
+`([name])` makes a segment optional, as a filename or as a folder name, so it
 can sit in the middle of a path. The compiler registers one concrete route for
 each form, so the router itself does not change and matching stays a table
 lookup:
 
 ```
-routes/news/[[category]]/[slug].salam
+routes/news/([category])/[slug].salam
     /news/:category/:slug
     /news/:slug
 ```
@@ -288,7 +288,12 @@ routes/news/[[category]]/[slug].salam
 - A fixed file wins over a parameter: `routes/news/latest.salam` answers
   `/news/latest`.
 - Two forms that match the same addresses are E368, as in
-  `/[[a]]/[[b]]/[slug]`, where `/x/hello` could mean either.
+  `/([a])/([b])/[slug]`, where `/x/hello` could mean either.
+- `([name])` is the only optional form, in `routes/` and in `pages/`; a
+  file or folder named `[[name]]` is an invalid name (E284). `([...rest])` is
+  an optional rest: the route also answers without it.
+- Windows, macOS and Linux all allow `(`, `)`, `[` and `]` in filenames;
+  quote such paths in a shell: `salam new route 'news/([category])'`.
 
 ### The rest of the path
 
@@ -1216,6 +1221,30 @@ with `http.Own`. Messages come from the built-in table and are not copied.
 invalid inputs, three languages, JSON and gRPC) and fails when the resident
 set grows by more than 1 MB.
 
+What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
+
+- The generated code is one virtual file, `.salam-api.salam` next to
+  `main.salam`. `salam routes --source` prints it, and `SALAM_API_DUMP=1`
+  prints it during a check or build. Diagnostics in it point at that file.
+- `try req.Input() as T` becomes a call to a helper per input type,
+  `__api_in_N(req)`, which builds `T {}` and calls
+  `api.Read(req, v, "<required>")`. `req.Auth() as T` becomes
+  `__api_au_N(req)`, which calls `api.AuthGet`. The helpers are compiler
+  written, so E028 and the struct rules do not apply to their `T {}`.
+- The required list holds the JSON key of every field with no default that is
+  not optional, `+Name` for every `use` embed, and nested keys as
+  `address.city` and `items[].qty`.
+- `__api_w_N(ctx)` is the wrapper of one handler and method; `__api_g_N` runs
+  a Guard and `__api_f_N` writes a Problem, both only when something in the
+  chain can throw.
+- When `main.salam` has no `main`, a `main` is generated: `api.Configure` with
+  salam.toml, `locales/`, `Start()`, the router, `HOST` and `PORT`, then
+  `Stop()` on SIGINT or SIGTERM. Persian names are `آغاز` and `توقف`.
+- In a Persian project the generated code calls the Persian names of
+  `net/api`, `net/router`, `net/http`, `os`, `os/signal`, `time` and `conv`.
+- Not yet: freeing the decoded input when the call ends, `Ready()` and the
+  `/_health` endpoints, `config.salam`, and `rpc/` and `rpc:` keys (ignored).
+
 The runtime part is a new std package `net/api` (Persian `رابط‌برنامه`, one
 word with a half space, as `وب‌سوکت`): `Request`, `Response`, `Problem`,
 `Page`, `Paging`, `Upload`, `File`, `Fail`, `FieldError`, `Invalid`, the
@@ -1624,7 +1653,7 @@ three violations in its `BadRequest` details.
 
 | batch | content |
 | ----- | ------- |
-| 1 | `type = "api"`, project mode, the `routes/` walk with `[[opt]]` anywhere, `[...rest]` capture in the router, `trailing_slash`, `Request` with `Header`, `Cookie`, `Raw`, generated `main` and registration, HEAD, OPTIONS and 405, `middleware/` with `Guard`, `Before`, `After` and the `[middleware]` table, `salam routes`, `salam init --type=api`, `salam new route`; E360, E361, E364, E365, E366, E368, E374 |
+| 1 | `type = "api"`, project mode, the `routes/` walk with `([opt])` anywhere, `[...rest]` capture in the router, `trailing_slash`, `Request` with `Header`, `Cookie`, `Raw`, generated `main` and registration, HEAD, OPTIONS and 405, `middleware/` with `Guard`, `Before`, `After` and the `[middleware]` table, `salam routes`, `salam init --type=api`, `salam new route`; E360, E361, E364, E365, E366, E368, E374 |
 | 2 | inputs and outputs: `inputs/`, `outputs/`, `models/`, `req.Input()` from path, query and JSON body, output encoding, `as` from model to output, `api.Page`, `api.Paging`, `[api.output]`, the status table, the error answer, `api.Fail`, `OnError`, `[api.errors]`, `net/api`; E362, E363, E367, E372, E373, W373; the RSS check |
 | 3 | validated types (compiler: settings in a type body, `check`, `as` that checks and needs `try`), `types/`, struct `rule`s at decode time, every failure collected, `api.FieldError`, `api.Invalid`; E369 |
 | 4 | languages: `[api.i18n]`, `detect`, `locales/`, built-in English, Persian and Arabic texts, plural rules in `std/i18n`, native digits, `req.T`, `salam new locale`; E370, E371, W371, W372 |

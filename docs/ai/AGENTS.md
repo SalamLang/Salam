@@ -719,7 +719,7 @@ end
 
 With a `main.salam` entry, the `pages/` folder next to it is the route table.
 One file per route with exactly one `pub component` (E282): `index.salam` is the
-folder, `[id].salam` a parameter, `[[id]].salam` an optional one,
+folder, `[id].salam` a parameter, `([id]).salam` an optional one,
 `[...rest].salam` the remaining path, `_404.salam` the fallback, `_layout.salam`
 a component with an `Outlet` wrapping its folder (E283 without one). A guard
 is the first line of the body, `page.Guard(condition)` (`guard = x` is E268),

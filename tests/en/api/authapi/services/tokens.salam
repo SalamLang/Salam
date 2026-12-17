@@ -1,0 +1,90 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+import str
+import jwt
+import crypto
+
+const ACCESS_TTL := 900
+const REFRESH_TTL := 604800
+
+func guard(): jwt.Guard:
+    mut g := jwt.NewGuard(config.jwt_secret)
+    g.opts.issuer = config.issuer
+    g.opts.alg = jwt.JWT_HS256
+    g.opts.leeway = 30 as i64
+    g.opts.require_exp = true
+    ret g
+end
+
+func issue(sub: str, kind: str, scope: str, ttl: int): str throw:
+    mut c := jwt.NewClaims()
+    c.sub = sub
+    jwt.SetStr(c, "kind", kind)
+    if kind == "access":
+        jwt.SetStr(c, "scope", scope)
+    end
+    mut token := ""
+    try:
+        token = try jwt.Issue(guard(), c, ttl as i64)
+    catch:
+        throw api.Fail(500, "token_failed")
+    end
+    ret token
+end
+
+func scope_of(user: str): str:
+    mut a := Account {}
+    if store.Find(user, a):
+        ret a.scope
+    end
+    ret ""
+end
+
+pub func SignIn(args: Login): Tokens throw:
+    mut a := Account {}
+    if not store.Find(args.user, a) or not crypto.VerifyPassword(args.pass, a.hash):
+        throw api.Fail(401, "invalid_credentials")
+    end
+    access := try issue(a.user, "access", a.scope, ACCESS_TTL)
+    refresh := try issue(a.user, "refresh", "", REFRESH_TTL)
+    ret Tokens { access = access, refresh = refresh, expires_in = ACCESS_TTL }
+end
+
+pub func Refresh(c: Caller): Access throw:
+    if c.kind != "refresh":
+        throw api.Fail(403, "not_refresh_token")
+    end
+    access := try issue(c.sub, "access", scope_of(c.sub), ACCESS_TTL)
+    ret Access { access = access, expires_in = ACCESS_TTL }
+end
+
+pub func CallerFrom(header: str): Caller throw:
+    g := guard()
+    t := try jwt.Verify(jwt.ParseBearer(header), g.secret, g.opts)
+    ret Caller { sub = t.claims.sub, scope = jwt.Str(t, "scope"), kind = jwt.Str(t, "kind") }
+end
+
+pub func Greeting(header: str): Hello:
+    mut name := "stranger"
+    try:
+        c := try CallerFrom(header)
+        name = c.sub
+    catch:
+        name = "stranger"
+    end
+    ret Hello { hello = name }
+end
+
+pub func HasScope(c: Caller, scope: str): bool:
+    ret str.Contains(" " + c.scope + " ", " " + scope + " ")
+end

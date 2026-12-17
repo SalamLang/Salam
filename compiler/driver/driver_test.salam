@@ -1273,9 +1273,19 @@ func build_test_exe(opt &: Dr, path: str): str:
 end
 
 func run_test_exe(
-    exe: str, timeout_ms: int, after: str, prior: str, t0: i64, update: bool, leaks: bool
+    exe: str,
+    timeout_ms: int,
+    after: str,
+    prior: str,
+    t0: i64,
+    update: bool,
+    leaks: bool,
+    benchtime: i64
 ): process.RunResult:
     mut cmd := process.NewCommand(exe)
+    if benchtime > 0:
+        cmd.Env("SALAM_TEST_BENCHTIME", conv.FormatInt(benchtime))
+    end
     if leaks:
         mut asan := "detect_leaks=1:exitcode=23:malloc_context_size=40:abort_on_error=0"
         user := os.Env("ASAN_OPTIONS")
@@ -1384,6 +1394,38 @@ func crashed_test(tf: TestFile, format: str, out: str): str:
     ret last
 end
 
+func panic_expected(tf: TestFile, format: str, out: str, name: str): bool:
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    mut from := -1
+    repeat lines.Len() in i:
+        if begun_in_line(format, lines.Get(i), name):
+            from = i
+        end
+    end
+    if from < 0:
+        ret false
+    end
+    mut mark := "--- EXPECT PANIC: "
+    if str.Equals(format, "teamcity"):
+        mark = "##teamcity[message text='expect panic']"
+    end
+    mut k := from + 1
+    until k < lines.Len():
+        line := lines.Get(k)
+        if str.StartsWith(line, mark):
+            ret true
+        end
+        each f in tf.fns:
+            if begun_in_line(format, line, f.name):
+                ret false
+            end
+        end
+        k++
+    end
+    ret false
+end
+
 func crash_text(r: process.RunResult): str:
     lines := str.Split(r.stderr, "\n")
     defer lines.Free()
@@ -1472,6 +1514,9 @@ func forward_args(cmd &: process.Command, o: Dr):
     if o.test_leaks:
         cmd.Arg("--leaks")
     end
+    if o.test_benchtime > 0:
+        cmd.Arg("--benchtime=" + conv.FormatInt(o.test_benchtime) + "ns")
+    end
     if o.test_update:
         cmd.Arg("--update")
         cmd.Env("SALAM_TEST_UPDATE", "1")
@@ -1482,7 +1527,9 @@ func run_round(
     opt &: Dr, exe: str, path: str, timeout_ms: int, after: str, prior: str, t0: i64
 ): process.RunResult:
     if str.Len(exe) > 0:
-        ret run_test_exe(exe, timeout_ms, after, prior, t0, opt.test_update, opt.test_leaks)
+        ret run_test_exe(
+            exe, timeout_ms, after, prior, t0, opt.test_update, opt.test_leaks, opt.test_benchtime
+        )
     end
     mut cmd := process.NewCommand(test_self_exe())
     cmd.Arg("test")
@@ -1506,6 +1553,9 @@ func run_round(
     cmd.Env("SALAM_TEST_T0", t0 > 0 ? conv.FormatInt(t0) : "")
     if opt.test_update:
         cmd.Env("SALAM_TEST_UPDATE", "1")
+    end
+    if opt.test_benchtime > 0:
+        cmd.Env("SALAM_TEST_BENCHTIME", conv.FormatInt(opt.test_benchtime))
     end
     r := process.RunCommand(cmd, "", parent_timeout(timeout_ms))
     cmd.Free()
@@ -2475,6 +2525,8 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
     mut crashed := 0
     mut rounds := 0
     mut out_of_time := false
+    mut cut_short := false
+    mut panic_stop := false
     begun := time.NowMicros()
     mut res := run_round(opt, exe, path, timeout, "", "", begun)
     mut resuming := true
@@ -2485,23 +2537,41 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
             tf, opt.test_format, res.stdout
         )
         rounds++
-        if str.Len(name) == 0 or str.Equals(name, after) or rounds > tf.fns.Len() * count:
+        again := str.Len(name) > 0 and str.Equals(name, after)
+        expected := str.Len(name) > 0 and panic_expected(tf, opt.test_format, res.stdout, name)
+        if str.Len(name) == 0 or (again and not expected) or rounds > tf.fns.Len() * count:
             resuming = false
         else:
             why := crash_text(res)
-            if teamcity:
-                str.BufAppend(
-                    all_out,
-                    "##teamcity[testFailed name='" + tc_value(name) + "' message='" +
-                        tc_value(why) + "']\n"
-                )
-                str.BufAppend(all_out, "##teamcity[testFinished name='" + tc_value(name) + "']\n")
+            if expected:
+                if teamcity:
+                    str.BufAppend(
+                        all_out, "##teamcity[testFinished name='" + tc_value(name) + "']\n"
+                    )
+                else:
+                    str.BufAppend(all_out, "--- PASS: " + name + "\n")
+                end
             else:
-                str.BufAppend(all_out, "--- FAIL: " + name + " (" + why + ")\n")
+                if teamcity:
+                    str.BufAppend(
+                        all_out,
+                        "##teamcity[testFailed name='" + tc_value(name) + "' message='" +
+                            tc_value(why) + "']\n"
+                    )
+                    str.BufAppend(
+                        all_out, "##teamcity[testFinished name='" + tc_value(name) + "']\n"
+                    )
+                else:
+                    str.BufAppend(all_out, "--- FAIL: " + name + " (" + why + ")\n")
+                end
+                crashed++
             end
-            crashed++
-            if count > 1:
-                prior_bad++
+            if count > 1 and (again or not expected):
+                if not expected:
+                    prior_bad++
+                end
+                panic_stop = expected
+                cut_short = true
                 resuming = false
                 continue
             end
@@ -2514,7 +2584,9 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
                 end
             end
             prior_count++
-            prior_bad++
+            if not expected:
+                prior_bad++
+            end
             after = name
             mut left := timeout
             if timeout > 0:
@@ -2599,7 +2671,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
             file_failed = true
             reason = status_reason(res.status)
         end
-    else res.status.signaled and crashed == 0:
+    else res.status.signaled and crashed == 0 and not panic_stop:
         file_failed = true
         reason = status_reason(res.status)
     else res.status.code != 0 and bad_tests == 0:
@@ -2636,7 +2708,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
         end
     end
     mut ran_units := selected * count
-    if count > 1 and (crashed > 0 or timed_out or not res.started):
+    if count > 1 and (cut_short or timed_out or not res.started):
         run_head := teamcity ? "##teamcity[testStarted name='" : "=== RUN   "
         begun_n := count_marked(out_text, run_head)
         if begun_n < ran_units:

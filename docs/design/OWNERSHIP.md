@@ -159,11 +159,30 @@ and after `RemoveAt` it reads the shifted elements. JavaScript emits a `Vector`
 as a plain array and a `HashMap` as a `Map`, which have one length, so there the
 original sees the new one.
 
-Not covered: an element bound to a name (`row := grid.Get(i)`), an `each`
-variable, and the result of a function that hands back a struct are not tied to
-their source, so growth through them is reported only when the temporary rule
-above applies. Growth through a function value or a `dyn` call is not
-summarized.
+An element of a `Vector` or `HashMap` that is itself a `Vector` or `HashMap` is
+tracked the same way. `row := grid.Get(i)`, `row := grid[i]`, `First`, `Last`,
+`GetOr` and the variable of `each row in grid` bind `row` to that element, with
+one token per binding site. Growing `row` leaves the element in the outer
+container pointing at the old storage, so a later read of the container's
+elements (`grid.Get(j)`, `grid[j]`, `each`) is E258, and so is returning from a
+function that got the container through `this`, a `&:` parameter, a by-value
+parameter or a global. Writing the grown row back with `grid.Set(i, row)`,
+`grid[i] = row` or `m.Put(k, row)` clears it; `Pop`, `Clear`, `RemoveAt` and
+`Truncate` clear it too. Growing the outer container (`grid.Push(other)`) keeps
+the state, because the new storage copies the stale headers. A row stored with
+`Push`, `Insert`, `Set` or `Put` is tied to its slot, so growing the row after
+storing it is reported at the next read of the container. The tracking is per
+site, not per index, so it can say that some element is stale without saying
+which, and `Free` or `Get` in a loop over different elements is never reported.
+Elements that are not containers, struct elements and pointer receivers are not
+tracked.
+
+The result of a function or method that hands back a struct value (`ret
+this.cfg`) is a copy of the source struct: growing `c.items` afterwards is
+reported when `shelf.cfg.items` is read, like the container results above.
+
+Not covered: growth through a function value or a `dyn` call is not summarized,
+because the callee is not known, so passing a row to one is treated as a read.
 
 E176 covers user code only (not `std/`). `input`, `trim`, `upper`, `lower`,
 `repeat`, `substr` and `concat` count as returning a new string, so

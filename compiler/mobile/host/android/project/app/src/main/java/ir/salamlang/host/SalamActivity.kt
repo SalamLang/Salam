@@ -41,6 +41,7 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
             watchInsets()
         } else {
             Host.nativeInsets(0f, 0f, 0f, 0f, 0f)
+            watchKeyboard()
         }
         setContentView(view)
         showLastCrash()
@@ -141,7 +142,14 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
 
     @Suppress("DEPRECATION")
     private fun pushBars() {
-        if (Build.VERSION.SDK_INT < 16) return
+        if (Build.VERSION.SDK_INT < 16) {
+            if (immersive) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            }
+            return
+        }
         var flags =
             View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
                 View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
@@ -159,6 +167,17 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
 
     private fun isDark(c: Configuration): Boolean =
         (c.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    private fun watchKeyboard() {
+        val root = window.decorView
+        root.viewTreeObserver.addOnGlobalLayoutListener {
+            val visible = android.graphics.Rect()
+            root.getWindowVisibleDisplayFrame(visible)
+            val covered = maxOf(0, root.height - visible.bottom)
+            val keyboard = if (covered > 100 * density) covered else 0
+            Host.nativeInsets(0f, 0f, 0f, 0f, keyboard.toFloat())
+        }
+    }
 
     @android.annotation.TargetApi(21)
     private fun watchInsets() {

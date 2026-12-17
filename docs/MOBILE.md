@@ -209,7 +209,7 @@ Needs a compiler built from the current tree.
 
 ### Running on a phone
 
-`--native` compiles the program with Salam's native backend (`--emit-obj` for the iOS triple) and lets Xcode's clang build the host and link the app; the host's `main` is renamed so the program's own `main` becomes the thread entry. The built-in linker writes the iOS platform and version for plain programs, but it does not carry Objective-C sections yet, so it cannot link the UIKit host itself.
+`--native` compiles the program with Salam's native backend (`--emit-obj` for the iOS triple) and lets Xcode's clang build the host and link the app; the host's `main` is renamed so the program's own `main` becomes the thread entry. With `--linker builtin` as well, Salam's own Mach-O linker links the app instead of Xcode's ld: the program, the Objective-C host, clang's `libclang_rt` for `@available`, and the SDK's `.tbd` stubs for the frameworks, `libobjc` and `libSystem`, with `_salam_host_main` as the entry. Xcode's clang still compiles the host, and `codesign` still signs the bundle.
 
 `--device` builds the arm64 slice against the iphoneos SDK, with no bitcode (Xcode no longer
 accepts it). `vtool -show-build App.app/App` reports `platform IOS`. A phone only runs an app that

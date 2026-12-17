@@ -604,6 +604,7 @@ A missing file fails the test with a hint to run with `--update`.
 | `testing.GenInt(lo, hi)`, `GenInt64(lo, hi)` | a number in `lo..hi` (both ends included) |
 | `testing.GenBool()` | `true` or `false` |
 | `testing.GenStr(maxlen)` | a string of at most `maxlen` printable ASCII characters |
+| `testing.GenChar()`, `GenFaChar()` | one character as a `str`: printable ASCII from the `GenStr` set, or a Persian letter |
 | `testing.GenText(maxlen)` | a string of at most `maxlen` characters mixing ASCII, Persian letters and digits, ZWNJ, punctuation, other scripts and emoji |
 | `testing.GenF64(lo, hi)` | a float in `lo..hi` (`hi` excluded) |
 | `testing.GenPick(v)` | one item of a non-empty `Vector<T>` |

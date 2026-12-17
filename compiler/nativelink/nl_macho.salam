@@ -49,6 +49,24 @@ pub struct Mo:
     pub unw_n: int = 0
     pub seg0: int = 1
     pub ord: Vector<int> = Vector {}
+    pub nm_key: Vector<str> = Vector {}
+    pub nm_seg: Vector<int> = Vector {}
+    pub nm_flags: Vector<i64> = Vector {}
+    pub nm_syn: Vector<i64> = Vector {}
+    pub nm_salign: Vector<i64> = Vector {}
+    pub nm_synat: Vector<i64> = Vector {}
+    pub oc_g: Vector<int> = Vector {}
+    pub oc_str: Vector<i64> = Vector {}
+    pub oc_meth: int = -1
+    pub oc_sel: int = -1
+    pub oc_stub: int = -1
+    pub oc_send: int = -1
+    pub sc_k: Vector<int> = Vector {}
+    pub sc_f: Vector<int> = Vector {}
+    pub sc_off: Vector<i64> = Vector {}
+    pub cu_n: int = 0
+    pub cu_lsda: int = 0
+    pub cu_pers: Vector<int> = Vector {}
 end
 
 func is_macho(p: u8*, base: i64): bool:
@@ -65,14 +83,18 @@ func macho_link(l &: Nl, out: str):
         icf_run(l)
     end
     t.ord = sec_order(l)
-    repeat l.s_obj.Len() in s:
-        t.out_k.Push(l.s_drop[s] ? MO_DROP : mo_class(l, s))
-    end
     repeat MO_COUNT:
         t.addr.Push(0 as i64)
         t.size.Push(0 as i64)
         t.fpos.Push(0 as i64)
         t.align.Push(1 as i64)
+    end
+    repeat l.s_obj.Len() in s:
+        t.out_k.Push(l.s_drop[s] ? MO_DROP : mo_class(l, t, s))
+    end
+    mo_sectcreate(l, t)
+    if not l.ok:
+        ret
     end
     if l.shared:
         t.base = 0 as i64
@@ -87,15 +109,16 @@ func macho_link(l &: Nl, out: str):
         end
     end
     mo_scan(l, t)
+    mo_check_imports(l)
     if not l.ok:
         ret
     end
-    t.unw_n = mo_fde_count(l, t)
+    t.unw_n = mo_fde_count(l, t) + t.cu_n
     if not l.strip:
         dbg_collect_mo(l)
     end
     mut nsect := 0
-    repeat MO_COUNT in k0:
+    repeat t.addr.Len() in k0:
         if mo_has(l, t, k0):
             nsect++
         end
@@ -127,6 +150,8 @@ func macho_link(l &: Nl, out: str):
         copy_at(buf, dst, p, l.s_off[s2], l.s_size[s2])
     end
     mo_write_stubs(l, t, buf)
+    mo_objc_write(l, t, buf)
+    mo_sc_write(l, t, buf)
     mo_th_write(l, t, buf)
     mo_relocs(l, t, buf)
     if not l.ok:
@@ -142,9 +167,9 @@ func macho_link(l &: Nl, out: str):
             buf[t.dw_off + (dq as i64)] = l.dg_bytes[dq]
         end
     end
-    ent := glob_find(l, "_main")
+    ent := glob_find(l, mo_entry(l))
     if not l.shared and (ent < 0 or l.g_state[ent] != SY_DEF):
-        nl_fail(l, "cannot link: no '_main' function")
+        nl_fail(l, "cannot link: no '" + mo_entry(l) + "' function")
         ret
     end
     mo_write(l, t, buf, out)
@@ -159,6 +184,7 @@ func mo_layout(l &: Nl, t &: Mo):
     t.size[MO_STUBS] = mo_stub_size(l) * (t.stub_g.Len() as i64)
     t.align[MO_STUBS] = 4 as i64
     pos += t.size[MO_STUBS]
+    mo_place_named(l, t, 0, pos)
     mo_place_class(l, t, MO_CSTR, pos)
     mo_place_class(l, t, MO_TCONST, pos)
     mo_place_class(l, t, MO_EH, pos)
@@ -166,6 +192,9 @@ func mo_layout(l &: Nl, t &: Mo):
     t.addr[MO_UNW] = t.base + pos
     t.fpos[MO_UNW] = pos
     t.size[MO_UNW] = mo_unw_size(t.unw_n)
+    if t.unw_n > 0:
+        t.size[MO_UNW] += ((4 * t.cu_pers.Len() + 8 * t.cu_lsda) as i64)
+    end
     t.align[MO_UNW] = 4 as i64
     pos += t.size[MO_UNW]
     t.text_end = align_to(pos, t.page)
@@ -179,10 +208,12 @@ func mo_layout(l &: Nl, t &: Mo):
     pos += t.size[MO_GOT]
     mo_place_class(l, t, MO_INIT, pos)
     mo_place_class(l, t, MO_CONST, pos)
+    mo_place_named(l, t, 1, pos)
     t.dc_end = align_to(pos, t.page)
     pos = t.dc_end
     t.d_start = pos
     mo_place_class(l, t, MO_DATA, pos)
+    mo_place_named(l, t, 2, pos)
     mo_place_class(l, t, MO_TVARS, pos)
     mo_place_class(l, t, MO_TDATA, pos)
     t.d_fend = pos
@@ -213,4 +244,5 @@ func mo_layout(l &: Nl, t &: Mo):
     if t.d_end == t.d_start:
         t.d_end = t.d_start + t.page
     end
+    mo_objc_place(l, t)
 end

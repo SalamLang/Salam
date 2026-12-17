@@ -18,7 +18,7 @@
 # tools are needed; only the NDK is. A debug key is made once and kept in
 # ~/.salam/android. --key and --cert (PEM files, an RSA or P-256 key) sign
 # with your own key. Gradle is used instead with --gradle, --aab, --keystore,
-# a --min-sdk below 24, or when there is no prebuilt dex (a source checkout
+# or when there is no prebuilt dex (a source checkout
 # before tools/bash/build-android-dex.sh has run).
 #
 # --icon ICON.png (one square PNG, 1024 pixels is best) becomes the adaptive
@@ -397,7 +397,6 @@ fi
 DEX=$MOBILE/host/android/dex
 why=
 [ -f "$DEX/classes.dex" ] || why="there is no prebuilt shell in $DEX"
-[ "${MINSDK:-24}" -ge 24 ] || why="--min-sdk is below 24"
 [ -z "$KS" ] || why="a Java keystore was given"
 [ "$AAB" = 0 ] || why="--aab was asked for"
 if [ -n "$why" ] && [ "$GRADLE" = 0 ]; then

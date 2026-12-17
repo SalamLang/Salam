@@ -17,6 +17,7 @@ package testing
 
 import conv
 import io
+import mem
 import os
 import str
 import time
@@ -31,6 +32,7 @@ mut _tname := ""
 mut _tfile := ""
 mut _tfail_at := 0
 mut _tlast := ""
+mut _tlast_owned := false
 mut _tcount := 0
 mut _tbad := 0
 mut _tfilter := ""
@@ -44,6 +46,7 @@ mut _tstart := 0 as i64
 mut _tsuite := 0 as i64
 mut _tskips := 0
 mut _tline := 0
+mut _tat := 0
 mut _tskipped := false
 mut _tskip_reason := ""
 mut _tthrown := 0
@@ -59,42 +62,54 @@ mut _lstart := 0 as i64
 mut _biter := 0 as i64
 mut _breset := false
 
-
 func where_at(): str:
     if str.Len(_tfile) == 0:
-        ret ""
+        ret str.Clone("")
     end
-    if _tline > 0:
-        ret _tfile + ":" + conv.FormatInt(_tline as i64) + ": "
+    line := _tat > 0 ? _tat : _tline
+    if line > 0:
+        ret _tfile + ":" + conv.FormatInt(line as i64) + ": "
     end
     ret _tfile + ": "
 end
 
 func indent(depth: int): str:
-    mut out := ""
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
     repeat depth:
-        out += "    "
+        str.BufAppend(b, "    ")
     end
-    ret out
+    ret str.BufStr(b)
 end
 
 func show_fail(msg: str):
     pad := indent(_tdepth + 1)
+    at := where_at()
     lines := str.Split(msg, "\n")
-    defer lines.Free()
+    defer lines.FreeAll()
     each i, ln in lines:
         if i == 0:
-            println pad + where_at() + ln
+            println pad + at + ln
         else:
             println pad + "    " + ln
         end
     end
+    mem.Free(at as void*)
+    mem.Free(pad as void*)
     io.Flush()
+end
+
+func set_last(msg: str):
+    if _tlast_owned:
+        mem.Free(_tlast as void*)
+    end
+    _tlast = str.Clone(msg)
+    _tlast_owned = true
 end
 
 func report(msg: str):
     _tfail++
-    _tlast = msg
+    set_last(msg)
     if _tformat == 0 and str.Len(_tname) > 0:
         show_fail(msg)
         ret
@@ -113,6 +128,38 @@ func record(cond: bool, msg: str):
     else:
         report(msg)
     end
+end
+
+func report_at(msg: str, line: int):
+    _tat = line
+    report(msg)
+    _tat = 0
+end
+
+func record_at(cond: bool, msg: str, line: int):
+    if cond:
+        _tpass++
+    else:
+        report_at(msg, line)
+    end
+end
+
+func control_err(e: Error): bool:
+    if _tthrown == 1 and e.code == _T_FATAL:
+        ret true
+    end
+    ret _tthrown == 2 and _tskipped and e.code == _T_SKIP
+end
+
+func err_text(e: Error): str:
+    mut text := e.message
+    if str.Len(e.context) > 0:
+        text = e.context + ": " + text
+    end
+    if str.Len(text) == 0:
+        text = e.code
+    end
+    ret text
 end
 
 func hex_digit(n: int): str:
@@ -373,8 +420,8 @@ func tc_escape(s: str): str:
     ret str.Replace(out, "]", "|]")
 end
 
-func fail_pair(label: str, got: str, want: str):
-    report(label + got + " want " + want)
+func fail_pair(label: str, got: str, want: str, line: int):
+    report_at(label + got + " want " + want, line)
 end
 
 func dur_text(nanos: i64): str:
@@ -401,161 +448,190 @@ end
 
 @en "Assert"
 @fa "ادعا"
-pub func Assert(cond: bool): record(cond, "assertion failed") end
+@caller_line "line"
+pub func Assert(cond: bool, line: int = 0): record_at(cond, "assertion failed", line) end
 
 @en "AssertMsg"
 @fa "ادعا با پیام"
-pub func AssertMsg(cond: bool, msg: str): record(cond, msg) end
+@caller_line "line"
+pub func AssertMsg(cond: bool, msg: str, line: int = 0): record_at(cond, msg, line) end
 
 @en "AssertTrue"
 @fa "ادعای درستی"
-pub func AssertTrue(cond: bool): record(cond, "expected true") end
+@caller_line "line"
+pub func AssertTrue(cond: bool, line: int = 0): record_at(cond, "expected true", line) end
 
 @en "AssertFalse"
 @fa "ادعای نادرستی"
-pub func AssertFalse(cond: bool): record(cond == false, "expected false") end
+@caller_line "line"
+pub func AssertFalse(cond: bool, line: int = 0): record_at(cond == false, "expected false", line) end
 
 @en "AssertEqInt"
 @fa "ادعای برابری عدد"
-pub func AssertEqInt(got: int, want: int):
+@caller_line "line"
+pub func AssertEqInt(got: int, want: int, line: int = 0):
     if got == want:
         _tpass++
         ret
     end
-    fail_pair("ints differ: got ", conv.FormatInt(got as i64), conv.FormatInt(want as i64))
+    fail_pair("ints differ: got ", conv.FormatInt(got as i64), conv.FormatInt(want as i64), line)
 end
 
 @en "AssertEqInt64"
 @fa "ادعای برابری عدد۶۴"
-pub func AssertEqInt64(got: i64, want: i64):
+@caller_line "line"
+pub func AssertEqInt64(got: i64, want: i64, line: int = 0):
     if got == want:
         _tpass++
         ret
     end
-    fail_pair("ints differ: got ", conv.FormatInt(got), conv.FormatInt(want))
+    fail_pair("ints differ: got ", conv.FormatInt(got), conv.FormatInt(want), line)
 end
 
 @en "AssertEqFloat"
 @fa "ادعای برابری اعشار"
-pub func AssertEqFloat(got: f64, want: f64, eps: f64):
+@caller_line "line"
+pub func AssertEqFloat(got: f64, want: f64, eps: f64, line: int = 0):
     mut diff := got - want
     if diff < 0.0: diff = -diff end
     if diff <= eps:
         _tpass++
         ret
     end
-    fail_pair("floats differ: got ", conv.FormatFloat(got), conv.FormatFloat(want))
+    fail_pair("floats differ: got ", conv.FormatFloat(got), conv.FormatFloat(want), line)
 end
 
 @en "AssertContains"
 @fa "ادعای شامل بودن"
-pub func AssertContains(hay: str, needle: str):
+@caller_line "line"
+pub func AssertContains(hay: str, needle: str, line: int = 0):
     if hay.Find(needle) >= 0:
         _tpass++
         ret
     end
-    fail_pair("string does not contain: got ", quote(hay), quote(needle))
+    fail_pair("string does not contain: got ", quote(hay), quote(needle), line)
 end
 
 @en "AssertEqStr"
 @fa "ادعای برابری رشته"
-pub func AssertEqStr(got: str, want: str):
+@caller_line "line"
+pub func AssertEqStr(got: str, want: str, line: int = 0):
     if got == want:
         _tpass++
         ret
     end
-    report(strings_differ(got, want))
+    report_at(strings_differ(got, want), line)
 end
 
 @en "AssertEqBool"
 @fa "ادعای برابری منطقی"
-pub func AssertEqBool(got: bool, want: bool):
-    record(got == want, "bools differ")
+@caller_line "line"
+pub func AssertEqBool(got: bool, want: bool, line: int = 0):
+    record_at(got == want, "bools differ", line)
 end
 
 @en "AssertNeInt"
 @fa "ادعای نابرابری عدد"
-pub func AssertNeInt(a: int, b: int):
-    record(a != b, "ints unexpectedly equal")
+@caller_line "line"
+pub func AssertNeInt(a: int, b: int, line: int = 0):
+    record_at(a != b, "ints unexpectedly equal", line)
 end
 
 @en "AssertNeStr"
 @fa "ادعای نابرابری رشته"
-pub func AssertNeStr(a: str, b: str):
-    record((a == b) == false, "strings unexpectedly equal")
+@caller_line "line"
+pub func AssertNeStr(a: str, b: str, line: int = 0):
+    record_at((a == b) == false, "strings unexpectedly equal", line)
 end
 
 @en "AssertNil"
 @fa "ادعای خالی بودن"
-pub func AssertNil(p: void*): record(p == null, "expected nil") end
+@caller_line "line"
+pub func AssertNil(p: void*, line: int = 0): record_at(p == null, "expected nil", line) end
 
 @en "AssertNotNil"
 @fa "ادعای خالی نبودن"
-pub func AssertNotNil(p: void*): record((p == null) == false, "expected non-nil") end
+@caller_line "line"
+pub func AssertNotNil(p: void*, line: int = 0): record_at((p == null) == false, "expected non-nil", line) end
 
 @en "AssertEq"
 @fa "ادعای برابری"
-pub func AssertEq<T: Equatable>(got: T, want: T, msg: str = ""):
+@caller_line "line"
+pub func AssertEq<T: Equatable>(got: T, want: T, msg: str = "", line: int = 0):
     if got == want:
         _tpass++
         ret
     end
-    report(with_label(msg, values_differ("values differ", "${{got}}", "${{want}}")))
+    report_at(with_label(msg, values_differ("values differ", "${{got}}", "${{want}}")), line)
 end
 
 @en "AssertNe"
 @fa "ادعای نابرابری"
-pub func AssertNe<T: Equatable>(got: T, other: T, msg: str = ""):
+@caller_line "line"
+pub func AssertNe<T: Equatable>(got: T, other: T, msg: str = "", line: int = 0):
     if got != other:
         _tpass++
         ret
     end
-    report(with_label(msg, "values are equal: " + show_value("${{got}}")))
+    report_at(with_label(msg, "values are equal: " + show_value("${{got}}")), line)
 end
 
 @en "AssertLt"
 @fa "ادعای کمتر بودن"
-pub func AssertLt<T: Ordered>(a: T, b: T, msg: str = ""):
+@caller_line "line"
+pub func AssertLt<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0):
     if a < b:
         _tpass++
         ret
     end
-    report(with_label(msg, "expected " + show_value("${{a}}") + " < " + show_value("${{b}}")))
+    report_at(
+        with_label(msg, "expected " + show_value("${{a}}") + " < " + show_value("${{b}}")), line
+    )
 end
 
 @en "AssertLe"
 @fa "ادعای بیشتر نبودن"
-pub func AssertLe<T: Ordered>(a: T, b: T, msg: str = ""):
+@caller_line "line"
+pub func AssertLe<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0):
     if a <= b:
         _tpass++
         ret
     end
-    report(with_label(msg, "expected " + show_value("${{a}}") + " <= " + show_value("${{b}}")))
+    report_at(
+        with_label(msg, "expected " + show_value("${{a}}") + " <= " + show_value("${{b}}")), line
+    )
 end
 
 @en "AssertGt"
 @fa "ادعای بیشتر بودن"
-pub func AssertGt<T: Ordered>(a: T, b: T, msg: str = ""):
+@caller_line "line"
+pub func AssertGt<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0):
     if a > b:
         _tpass++
         ret
     end
-    report(with_label(msg, "expected " + show_value("${{a}}") + " > " + show_value("${{b}}")))
+    report_at(
+        with_label(msg, "expected " + show_value("${{a}}") + " > " + show_value("${{b}}")), line
+    )
 end
 
 @en "AssertGe"
 @fa "ادعای کمتر نبودن"
-pub func AssertGe<T: Ordered>(a: T, b: T, msg: str = ""):
+@caller_line "line"
+pub func AssertGe<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0):
     if a >= b:
         _tpass++
         ret
     end
-    report(with_label(msg, "expected " + show_value("${{a}}") + " >= " + show_value("${{b}}")))
+    report_at(
+        with_label(msg, "expected " + show_value("${{a}}") + " >= " + show_value("${{b}}")), line
+    )
 end
 
 @en "AssertNear"
 @fa "ادعای نزدیکی"
-pub func AssertNear(got: f64, want: f64, tol: f64, msg: str = ""):
+@caller_line "line"
+pub func AssertNear(got: f64, want: f64, tol: f64, msg: str = "", line: int = 0):
     mut ok := false
     if got != got or want != want:
         ok = got != got and want != want
@@ -573,18 +649,21 @@ pub func AssertNear(got: f64, want: f64, tol: f64, msg: str = ""):
         _tpass++
         ret
     end
-    report(
+    report_at(
         with_label(
-            msg, "floats not near: got " + conv.FormatFloat(got) + " want " + conv.FormatFloat(
+            msg,
+            "floats not near: got " + conv.FormatFloat(got) + " want " + conv.FormatFloat(
                 want
             ) + " (tolerance " + conv.FormatFloat(tol) + ")"
-        )
+        ),
+        line
     )
 end
 
 @en "AssertEqVector"
 @fa "ادعای برابری وکتور"
-pub func AssertEqVector<T: Equatable>(got: Vector<T>, want: Vector<T>, msg: str = ""):
+@caller_line "line"
+pub func AssertEqVector<T: Equatable>(got: Vector<T>, want: Vector<T>, msg: str = "", line: int = 0):
     gn := got.Len()
     wn := want.Len()
     mut at := 0
@@ -599,61 +678,73 @@ pub func AssertEqVector<T: Equatable>(got: Vector<T>, want: Vector<T>, msg: str 
     if at < gn and at < wn:
         g := got.Get(at)
         w := want.Get(at)
-        report(
+        report_at(
             with_label(
-                msg, "vectors differ at index " + conv.FormatInt(at as i64) + ": got " +
+                msg,
+                "vectors differ at index " + conv.FormatInt(at as i64) + ": got " +
                     show_value("${{g}}") + " want " + show_value("${{w}}") + lens
-            )
+            ),
+            line
         )
         ret
     end
-    report(with_label(msg, "vectors differ in length" + lens))
+    report_at(with_label(msg, "vectors differ in length" + lens), line)
 end
 
 @en "AssertLen"
 @fa "ادعای تعداد عضوها"
-pub func AssertLen<T>(v: Vector<T>, n: int, msg: str = ""):
+@caller_line "line"
+pub func AssertLen<T>(v: Vector<T>, n: int, msg: str = "", line: int = 0):
     if v.Len() == n:
         _tpass++
         ret
     end
-    report(
+    report_at(
         with_label(
-            msg, "length differs: got " + conv.FormatInt(v.Len() as i64) + " want " + conv.FormatInt(
+            msg,
+            "length differs: got " + conv.FormatInt(v.Len() as i64) + " want " + conv.FormatInt(
                 n as i64
             )
-        )
+        ),
+        line
     )
 end
 
 @en "AssertStartsWith"
 @fa "ادعای شروع شدن با"
-pub func AssertStartsWith(s: str, prefix: str, msg: str = ""):
+@caller_line "line"
+pub func AssertStartsWith(s: str, prefix: str, msg: str = "", line: int = 0):
     if str.StartsWith(s, prefix):
         _tpass++
         ret
     end
-    report(with_label(msg, "string does not start with " + quote(prefix) + ": got " + quote(s)))
+    report_at(
+        with_label(msg, "string does not start with " + quote(prefix) + ": got " + quote(s)), line
+    )
 end
 
 @en "AssertEndsWith"
 @fa "ادعای ختم شدن با"
-pub func AssertEndsWith(s: str, suffix: str, msg: str = ""):
+@caller_line "line"
+pub func AssertEndsWith(s: str, suffix: str, msg: str = "", line: int = 0):
     if str.EndsWith(s, suffix):
         _tpass++
         ret
     end
-    report(with_label(msg, "string does not end with " + quote(suffix) + ": got " + quote(s)))
+    report_at(
+        with_label(msg, "string does not end with " + quote(suffix) + ": got " + quote(s)), line
+    )
 end
 
 @en "AssertNotContains"
 @fa "ادعای شامل نبودن"
-pub func AssertNotContains(hay: str, needle: str, msg: str = ""):
+@caller_line "line"
+pub func AssertNotContains(hay: str, needle: str, msg: str = "", line: int = 0):
     if hay.Find(needle) < 0:
         _tpass++
         ret
     end
-    report(with_label(msg, "string contains " + quote(needle) + ": got " + quote(hay)))
+    report_at(with_label(msg, "string contains " + quote(needle) + ": got " + quote(hay)), line)
 end
 
 @en "Loop"
@@ -702,7 +793,8 @@ end
 
 @en "AssertGolden"
 @fa "ادعای خروجی مرجع"
-pub func AssertGolden(name: str, got: str):
+@caller_line "line"
+pub func AssertGolden(name: str, got: str, line: int = 0):
     path := golden_path(name)
     if str.Equals(os.Env("SALAM_TEST_UPDATE"), "1"):
         mut cut := 0
@@ -715,12 +807,12 @@ pub func AssertGolden(name: str, got: str):
         if os.WriteFile(path, got) >= 0:
             _tpass++
         else:
-            report("golden " + path + ": cannot write the file")
+            report_at("golden " + path + ": cannot write the file", line)
         end
         ret
     end
     if not os.Exists(path):
-        report("golden " + path + " is missing; run salam test --update to create it")
+        report_at("golden " + path + " is missing; run salam test --update to create it", line)
         ret
     end
     want := os.ReadFile(path)
@@ -729,22 +821,24 @@ pub func AssertGolden(name: str, got: str):
         ret
     end
     if str.Contains(got, "\n") or str.Contains(want, "\n"):
-        report(line_diff("golden " + path + " differs", got, want))
+        report_at(line_diff("golden " + path + " differs", got, want), line)
         ret
     end
-    report("golden " + path + " differs: got " + quote(got) + " want " + quote(want))
+    report_at("golden " + path + " differs: got " + quote(got) + " want " + quote(want), line)
 end
 
 @en "Fail"
 @fa "ثبت شکست"
-pub func Fail(msg: str):
-    report(msg)
+@caller_line "line"
+pub func Fail(msg: str, line: int = 0):
+    report_at(msg, line)
 end
 
 @en "Fatal"
 @fa "شکست قطعی"
-pub func Fatal(msg: str) throw:
-    report(msg)
+@caller_line "line"
+pub func Fatal(msg: str, line: int = 0) throw:
+    report_at(msg, line)
     _tthrown = 1
     throw Error { code = _T_FATAL, message = msg }
 end
@@ -769,60 +863,109 @@ pub func SkipReason(): str: ret _tskip_reason end
 @en "FailErr"
 @fa "شکست با خطا"
 pub func FailErr(e: Error):
-    if _tthrown == 1 and e.code == _T_FATAL:
+    if control_err(e):
         ret
     end
-    if _tthrown == 2 and _tskipped and e.code == _T_SKIP:
+    report("unexpected error: " + err_text(e))
+end
+
+@en "AssertThrows"
+@fa "ادعای بروز خطا"
+@caller_line "line"
+pub func AssertThrows(fn: func () throw, msg: str = "", line: int = 0):
+    try:
+        fn()
+    catch e:
+        if not control_err(e):
+            _tpass++
+        end
         ret
     end
-    mut text := e.message
-    if str.Len(e.context) > 0:
-        text = e.context + ": " + text
+    report_at(with_label(msg, "expected an error, none was thrown"), line)
+end
+
+@en "AssertThrowsCode"
+@fa "ادعای بروز خطا با کد"
+@caller_line "line"
+pub func AssertThrowsCode(fn: func () throw, code: str, msg: str = "", line: int = 0):
+    try:
+        fn()
+    catch e:
+        if control_err(e):
+            ret
+        end
+        if e.code == code:
+            _tpass++
+        else:
+            report_at(
+                with_label(msg, "error code differs: got " + quote(e.code) + " want " + quote(code)),
+                line
+            )
+        end
+        ret
     end
-    if str.Len(text) == 0:
-        text = e.code
+    report_at(
+        with_label(msg, "expected an error with code " + quote(code) + ", none was thrown"), line
+    )
+end
+
+@en "AssertNoThrow"
+@fa "ادعای نبود خطا"
+@caller_line "line"
+pub func AssertNoThrow(fn: func () throw, msg: str = "", line: int = 0):
+    try:
+        fn()
+    catch e:
+        if not control_err(e):
+            report_at(with_label(msg, "unexpected error: " + err_text(e)), line)
+        end
+        ret
     end
-    report("unexpected error: " + text)
+    _tpass++
 end
 
 @en "RequireTrue"
 @fa "الزام درستی"
-pub func RequireTrue(cond: bool) throw:
+@caller_line "line"
+pub func RequireTrue(cond: bool, line: int = 0) throw:
     if cond:
         _tpass++
         ret
     end
-    try Fatal("expected true")
+    try Fatal("expected true", line)
 end
 
 @en "RequireFalse"
 @fa "الزام نادرستی"
-pub func RequireFalse(cond: bool) throw:
+@caller_line "line"
+pub func RequireFalse(cond: bool, line: int = 0) throw:
     if not cond:
         _tpass++
         ret
     end
-    try Fatal("expected false")
+    try Fatal("expected false", line)
 end
 
 @en "RequireEq"
 @fa "الزام برابری"
-pub func RequireEq<T: Equatable>(got: T, want: T) throw:
+@caller_line "line"
+pub func RequireEq<T: Equatable>(got: T, want: T, line: int = 0) throw:
     if got == want:
         _tpass++
         ret
     end
-    try Fatal(values_differ("values differ", "${{got}}", "${{want}}"))
+    try Fatal(values_differ("values differ", "${{got}}", "${{want}}"), line)
 end
 
 @en "RequireNe"
 @fa "الزام نابرابری"
-pub func RequireNe<T: Equatable>(got: T, other: T) throw:
+@caller_line "line"
+pub func RequireNe<T: Equatable>(got: T, other: T, line: int = 0) throw:
     if got != other:
         _tpass++
         ret
     end
-    try Fatal("values are equal: " + show_value("${{got}}"))
+    try Fatal("values are equal: " + show_value("${{got}}"), line)
 end
 
 @en "Log"
@@ -832,17 +975,7 @@ pub func Log(msg: str):
         println msg
         ret
     end
-    pad := indent(_tdepth + 1)
-    lines := str.Split(msg, "\n")
-    defer lines.Free()
-    each i, ln in lines:
-        if i == 0:
-            println pad + where_at() + ln
-        else:
-            println pad + "    " + ln
-        end
-    end
-    io.Flush()
+    show_fail(msg)
 end
 
 @en "TempDir"
@@ -919,6 +1052,7 @@ pub func Run(name: str, fn: func () throw): bool:
     _tskipped = parent_skipped
     _tskip_reason = parent_reason
     _tthrown = parent_thrown
+    mem.Free(pad as void*)
     ret not failed
 end
 
@@ -990,16 +1124,19 @@ pub func SuiteStart(file: str):
     _tskips = 0
     _tbad = 0
     _tafter = os.Env("SALAM_TEST_AFTER")
-    _tsuite = conv.ParseIntOr(os.Env("SALAM_TEST_T0"), 0)
+    t0 := os.Env("SALAM_TEST_T0")
+    _tsuite = conv.ParseIntOr(t0, 0)
+    mem.Free(t0 as void*)
     prior := os.Env("SALAM_TEST_PRIOR")
     if str.Len(prior) > 0:
         parts := str.Split(prior, " ")
-        defer parts.Free()
+        defer parts.FreeAll()
         if parts.Len() == 2:
             _tcount = conv.ParseIntOr(parts.Get(0), 0) as int
             _tbad = conv.ParseIntOr(parts.Get(1), 0) as int
         end
     end
+    mem.Free(prior as void*)
     if _tformat == 1 and str.Len(_tafter) == 0:
         println "##teamcity[testSuiteStarted name='" + tc_escape(file) +
             "' locationHint='salam://" + tc_escape(file) + "']"
@@ -1012,7 +1149,7 @@ pub func Begin(name: str, line: int):
     _tname = name
     reset_test(line)
     _tfail_at = _tfail
-    _tlast = ""
+    set_last("")
     if _tformat == 1:
         println "##teamcity[testStarted name='" + tc_escape(name) + "' locationHint='salam://" +
             tc_escape(_tfile) + ":" + conv.FormatInt(line as i64) +

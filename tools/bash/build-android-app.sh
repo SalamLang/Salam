@@ -742,7 +742,7 @@ uses_host_call() {
 if uses_host_call salam_host_vibrate; then
     declare_permission VIBRATE
 fi
-if uses_host_call salam_host_location_request; then
+if uses_host_call salam_host_location_request || uses_host_call salam_host_location_watch; then
     declare_permission ACCESS_FINE_LOCATION
     declare_permission ACCESS_COARSE_LOCATION
 fi

@@ -3,6 +3,7 @@
 package device
 
 import conv
+import math
 import str
 
 /*
@@ -23,6 +24,16 @@ mut _hook_set := false
 mut _url_hook := (_url: str): ret end
 mut _url_hook_set := false
 mut _listeners := Vector {} as Vector<func ()>
+mut _watch_hook := (_fix: Location): ret end
+mut _watch_hook_set := false
+mut _watch_seen := 0
+mut _watch_fix := Location {}
+mut _watch_min_distance := 0.0
+mut _watch_min_interval := 0
+mut _heading_hook := (_h: CompassHeading): ret end
+mut _heading_hook_set := false
+mut _heading_seen := 0
+mut _heading_last := CompassHeading {}
 
 @en "Permission"
 @fa "مجوز"
@@ -94,6 +105,53 @@ pub struct Location:
     @en "accuracy"
     @fa "دقت"
     pub accuracy: f64 = 0.0
+    @en "altitude"
+    @fa "ارتفاع"
+    pub altitude: f64 = 0.0
+    @en "altitude_accuracy"
+    @fa "دقت ارتفاع"
+    pub altitude_accuracy: f64 = -1.0
+    @en "speed"
+    @fa "سرعت"
+    pub speed: f64 = -1.0
+    @en "bearing"
+    @fa "جهت حرکت"
+    pub bearing: f64 = -1.0
+    @en "timestamp"
+    @fa "زمان"
+    pub timestamp: i64 = 0
+    @en "provider"
+    @fa "منبع"
+    pub provider: str = ""
+end
+
+@en "LocationAccuracy"
+@fa "دقت‌مکان"
+pub enum LocationAccuracy:
+    @en "High"
+    @fa "زیاد"
+    High, @en "Balanced"
+    @fa "متوسط"
+    Balanced, @en "Low"
+    @fa "کم"
+    Low
+end
+
+@en "CompassHeading"
+@fa "خوانش‌قطب‌نما"
+pub struct CompassHeading:
+    @en "magnetic"
+    @fa "مغناطیسی"
+    pub magnetic: f64 = -1.0
+    @en "true_north"
+    @fa "شمال جغرافیایی"
+    pub true_north: f64 = -1.0
+    @en "accuracy"
+    @fa "دقت"
+    pub accuracy: f64 = -1.0
+    @en "timestamp"
+    @fa "زمان"
+    pub timestamp: i64 = 0
 end
 
 @en "HapticKind"
@@ -207,6 +265,57 @@ pub struct BluetoothDevice:
     @en "paired"
     @fa "جفت شده"
     pub paired: bool = false
+end
+
+func _provider_name(code: int): str:
+    ret match code:
+        1: "gps" end
+        2: "network" end
+        3: "fused" end
+        4: "passive" end
+        else: "" end
+    end
+end
+
+func _watch_accept(fix: Location): bool:
+    if _watch_fix.timestamp == 0:
+        ret true
+    end
+    if _watch_min_interval > 0 and fix.timestamp - _watch_fix.timestamp < _watch_min_interval as i64:
+        ret false
+    end
+    if _watch_min_distance > 0.0 and DistanceBetween(_watch_fix, fix) < _watch_min_distance:
+        ret false
+    end
+    ret true
+end
+
+func _watch_poll():
+    seq := _os_watch_seq()
+    if seq == _watch_seen:
+        ret
+    end
+    _watch_seen = seq
+    fix := _os_watch_fix()
+    if not _watch_accept(fix):
+        ret
+    end
+    _watch_fix = fix
+    if _watch_hook_set:
+        _watch_hook(fix)
+    end
+end
+
+func _heading_poll():
+    seq := _os_heading_seq()
+    if seq == _heading_seen:
+        ret
+    end
+    _heading_seen = seq
+    _heading_last = _os_heading()
+    if _heading_hook_set:
+        _heading_hook(_heading_last)
+    end
 end
 
 func _perm_name(p: Permission): str:
@@ -529,6 +638,8 @@ end
 @en "Notify"
 @fa "آگاه کردن"
 pub func Notify():
+    _watch_poll()
+    _heading_poll()
     if _hook_set:
         _hook()
     end
@@ -607,6 +718,129 @@ end
 @fa "آخرین مکان"
 pub func LastLocation(): Location:
     ret _os_location()
+end
+
+@en "CanWatchLocation"
+@fa "قابل پاییدن مکان"
+pub func CanWatchLocation(): bool:
+    ret _os_watch_supported()
+end
+
+@en "WatchLocation"
+@fa "پاییدن مکان"
+pub func WatchLocation(accuracy: LocationAccuracy, min_distance_m: f64, min_interval_ms: int): bool:
+    code := match accuracy:
+        LocationAccuracy.High: 0 end
+        LocationAccuracy.Balanced: 1 end
+        else: 2 end
+    end
+    _watch_min_distance = min_distance_m < 0.0 ? 0.0 : min_distance_m
+    _watch_min_interval = min_interval_ms < 0 ? 0 : min_interval_ms
+    _watch_fix = Location {}
+    _watch_seen = _os_watch_seq()
+    ret _os_watch_start(code, _watch_min_distance, _watch_min_interval)
+end
+
+@en "StopWatch"
+@fa "توقف پاییدن مکان"
+pub func StopWatch(): bool:
+    ret _os_watch_stop()
+end
+
+@en "IsWatching"
+@fa "در حال پاییدن مکان"
+pub func IsWatching(): bool:
+    s := _os_watch_state()
+    ret s == 1 or s == 2
+end
+
+@en "WatchStatus"
+@fa "وضعیت پاییدن مکان"
+pub func WatchStatus(): LocationState:
+    ret match _os_watch_state():
+        1: LocationState.Pending end
+        2: LocationState.Ready end
+        3: LocationState.Failed end
+        else: LocationState.Idle end
+    end
+end
+
+@en "WatchedLocation"
+@fa "مکان پاییده شده"
+pub func WatchedLocation(): Location:
+    _watch_poll()
+    ret _watch_fix
+end
+
+@en "OnLocation"
+@fa "هنگام تغییر مکان"
+pub func OnLocation(hook: func (Location)):
+    _watch_hook = hook
+    _watch_hook_set = true
+end
+
+@en "DistanceBetween"
+@fa "فاصله دو مکان"
+pub func DistanceBetween(a: Location, b: Location): f64:
+    lat1 := math.Radians(a.latitude)
+    lat2 := math.Radians(b.latitude)
+    dlat := lat2 - lat1
+    dlon := math.Radians(b.longitude - a.longitude)
+    sa := math.Sin(dlat / 2.0)
+    so := math.Sin(dlon / 2.0)
+    h := sa * sa + math.Cos(lat1) * math.Cos(lat2) * so * so
+    ret 2.0 * 6371008.8 * math.Atan2(math.Sqrt(h), math.Sqrt(1.0 - h))
+end
+
+@en "BearingBetween"
+@fa "سمت دو مکان"
+pub func BearingBetween(a: Location, b: Location): f64:
+    lat1 := math.Radians(a.latitude)
+    lat2 := math.Radians(b.latitude)
+    dlon := math.Radians(b.longitude - a.longitude)
+    y := math.Sin(dlon) * math.Cos(lat2)
+    x := math.Cos(lat1) * math.Sin(lat2) - math.Sin(lat1) * math.Cos(lat2) * math.Cos(dlon)
+    deg := math.Mod(math.Degrees(math.Atan2(y, x)) + 360.0, 360.0)
+    ret deg
+end
+
+@en "CanWatchHeading"
+@fa "قابل پاییدن جهت"
+pub func CanWatchHeading(): bool:
+    ret _os_heading_supported()
+end
+
+@en "WatchHeading"
+@fa "پاییدن جهت"
+pub func WatchHeading(min_degrees: f64): bool:
+    _heading_seen = _os_heading_seq()
+    ret _os_heading_start(min_degrees < 0.0 ? 0.0 : min_degrees)
+end
+
+@en "StopHeading"
+@fa "توقف پاییدن جهت"
+pub func StopHeading(): bool:
+    ret _os_heading_stop()
+end
+
+@en "IsWatchingHeading"
+@fa "در حال پاییدن جهت"
+pub func IsWatchingHeading(): bool:
+    ret _os_heading_running()
+end
+
+@en "Heading"
+@fa "جهت قطب نما"
+pub func Heading(): CompassHeading:
+    _heading_poll()
+    ret _heading_last
+end
+
+@en "OnHeading"
+@fa "هنگام تغییر جهت"
+pub func OnHeading(hook: func (CompassHeading)):
+    _heading_hook = hook
+    _heading_hook_set = true
 end
 
 @en "PickPhoto"

@@ -1,0 +1,186 @@
+/* location: continuous location and compass heading (see docs/design/DEVICE_APIS.md).
+ * The Kotlin side is LocationWatch.kt. Event kinds: 130 fix, 131 failed, 132 heading. */
+
+static pthread_mutex_t location_mu = PTHREAD_MUTEX_INITIALIZER;
+static jclass location_cls;
+static int location_state;
+static int location_posted;
+static double location_fix[10];
+static int heading_running;
+static int heading_posted;
+static double heading_val[5];
+
+static jclass location_class(JNIEnv *env)
+{
+    if (location_cls == NULL) {
+        location_cls = salam_jni_class(env, "ir.salamlang.host.LocationWatch");
+    }
+    return location_cls;
+}
+
+/* kind 0: ()Z, 1: (D)Z with d, 2: (IDI)Z with i, d, j */
+static int location_call(const char *name, int kind, int i, double d, int j)
+{
+    static const char *sigs[] = {"()Z", "(D)Z", "(IDI)Z"};
+    int attached;
+    int r = 0;
+    JNIEnv *env = salam_jni_env(&attached);
+    if (env == NULL) {
+        return 0;
+    }
+    jclass cls = location_class(env);
+    jmethodID mid = cls != NULL ? (*env)->GetStaticMethodID(env, cls, name, sigs[kind]) : NULL;
+    if (mid != NULL) {
+        if (kind == 0) {
+            r = (*env)->CallStaticBooleanMethod(env, cls, mid) ? 1 : 0;
+        } else if (kind == 1) {
+            r = (*env)->CallStaticBooleanMethod(env, cls, mid, (jdouble)d) ? 1 : 0;
+        } else {
+            r = (*env)->CallStaticBooleanMethod(env, cls, mid, (jint)i, (jdouble)d, (jint)j) ? 1 : 0;
+        }
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        r = 0;
+    }
+    salam_jni_done(attached);
+    return r;
+}
+
+int salam_host_location_watch(int accuracy, double min_distance, int min_interval_ms)
+{
+    if (accuracy < 0 || accuracy > 2) {
+        return 0;
+    }
+    pthread_mutex_lock(&location_mu);
+    location_state = 1;
+    pthread_mutex_unlock(&location_mu);
+    int r = location_call("start", 2, accuracy, min_distance, min_interval_ms);
+    if (!r) {
+        pthread_mutex_lock(&location_mu);
+        location_state = 3;
+        pthread_mutex_unlock(&location_mu);
+    }
+    return r;
+}
+
+int salam_host_location_unwatch(void)
+{
+    int was;
+    pthread_mutex_lock(&location_mu);
+    was = location_state == 1 || location_state == 2;
+    if (was) {
+        location_state = 0;
+    }
+    pthread_mutex_unlock(&location_mu);
+    location_call("stop", 0, 0, 0, 0);
+    return was;
+}
+
+int salam_host_location_watch_get(double *out)
+{
+    pthread_mutex_lock(&location_mu);
+    int s = location_state;
+    memcpy(out, location_fix, sizeof location_fix);
+    location_posted = 0;
+    pthread_mutex_unlock(&location_mu);
+    return s;
+}
+
+int salam_host_heading_available(void)
+{
+    return location_call("headingAvailable", 0, 0, 0, 0);
+}
+
+int salam_host_heading_watch(double min_degrees)
+{
+    pthread_mutex_lock(&location_mu);
+    heading_running = 1;
+    pthread_mutex_unlock(&location_mu);
+    int r = location_call("headingStart", 1, 0, min_degrees, 0);
+    if (!r) {
+        pthread_mutex_lock(&location_mu);
+        heading_running = 0;
+        pthread_mutex_unlock(&location_mu);
+    }
+    return r;
+}
+
+int salam_host_heading_unwatch(void)
+{
+    int was;
+    pthread_mutex_lock(&location_mu);
+    was = heading_running;
+    heading_running = 0;
+    pthread_mutex_unlock(&location_mu);
+    location_call("headingStop", 0, 0, 0, 0);
+    return was;
+}
+
+int salam_host_heading_get(double *out)
+{
+    pthread_mutex_lock(&location_mu);
+    int s = heading_running;
+    memcpy(out, heading_val, sizeof heading_val);
+    heading_posted = 0;
+    pthread_mutex_unlock(&location_mu);
+    return s;
+}
+
+JNIEXPORT void JNICALL Java_ir_salamlang_host_LocationWatch_nativeFix(JNIEnv *env, jclass cls, jdoubleArray values)
+{
+    (void)cls;
+    double v[9];
+    if (values == NULL || (*env)->GetArrayLength(env, values) < 9) {
+        return;
+    }
+    (*env)->GetDoubleArrayRegion(env, values, 0, 9, v);
+    int post;
+    pthread_mutex_lock(&location_mu);
+    if (location_state != 1 && location_state != 2) {
+        pthread_mutex_unlock(&location_mu);
+        return;
+    }
+    location_fix[0] += 1;
+    memcpy(&location_fix[1], v, sizeof v);
+    location_state = 2;
+    post = !location_posted;
+    location_posted = 1;
+    pthread_mutex_unlock(&location_mu);
+    if (post) {
+        salam_host_device_changed(130);
+    }
+}
+
+JNIEXPORT void JNICALL Java_ir_salamlang_host_LocationWatch_nativeFailed(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    pthread_mutex_lock(&location_mu);
+    location_state = 3;
+    pthread_mutex_unlock(&location_mu);
+    salam_host_device_changed(131);
+}
+
+JNIEXPORT void JNICALL Java_ir_salamlang_host_LocationWatch_nativeHeading(JNIEnv *env, jclass cls, jdouble magnetic, jdouble true_north, jdouble accuracy, jdouble time)
+{
+    (void)env;
+    (void)cls;
+    int post;
+    pthread_mutex_lock(&location_mu);
+    if (!heading_running) {
+        pthread_mutex_unlock(&location_mu);
+        return;
+    }
+    heading_val[0] += 1;
+    heading_val[1] = magnetic;
+    heading_val[2] = true_north;
+    heading_val[3] = accuracy;
+    heading_val[4] = time;
+    post = !heading_posted;
+    heading_posted = 1;
+    pthread_mutex_unlock(&location_mu);
+    if (post) {
+        salam_host_device_changed(132);
+    }
+}

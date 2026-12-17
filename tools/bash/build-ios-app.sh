@@ -478,7 +478,7 @@ add_usage() {
     USAGE_KEYS="$USAGE_KEYS
     <key>$1</key><string>$2</string>"
 }
-if uses_host_call salam_host_location_request; then
+if uses_host_call salam_host_location_request || uses_host_call salam_host_location_watch; then
     add_usage NSLocationWhenInUseUsageDescription "$NAME uses your location."
 fi
 if uses_host_call salam_host_photo_request; then

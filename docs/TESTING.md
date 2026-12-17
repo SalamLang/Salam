@@ -178,7 +178,7 @@ comment inside a function body is not a directive.
 | `ARGS` / `آرگومانها` | Extra arguments for the compiler in check mode |
 | `FLAGS` / `پرچم` | Compiler options for this file, as on the command line (`--ownership=error`, `--backend=vm`); only the first one counts |
 | `DEFINE` / `تعریف` | Define a name for conditional compilation, like `-DNAME` |
-| `CONST` / `ثابت` | Define a constant, like `-dNAME=VALUE` |
+| `CONST` / `ثابت` | Define a constant, like `-dNAME=VALUE`; the name is written in ASCII capitals, digits and `_` (`LIMIT=۴۲` is fine in a Persian file) |
 | `EXPECT-BASE` / `انتظار پایه` | Same as `EXPECT` for a program (`run-tests.sh` uses it to check the whole page of a web test) |
 
 The words of a Persian directive may be separated by a space, a hyphen, a
@@ -418,9 +418,14 @@ that failed, inside a `testing.Run` lambda or a `try testing.Require...` too:
 --- FAIL: test_broken
 ```
 
-Every assertion, `Fail`, `Fatal` and `Require` function takes a last
+Every assertion, `Fail`, `Fatal` and `Require` function takes a
 `line: int = 0` parameter marked `@caller_line "line"`: the compiler fills a
-call that leaves it out with the line of the call. A helper that checks on
+call that leaves it out with the line of the call. The `file: str = ""`
+parameter after it is marked `@caller_file "file"`: when the call sits in a
+file pulled in with `include`, the compiler fills it with that file's path,
+so a check inside a shared helper file is reported at the helper file and
+its line. In the test file itself it stays empty and the test file's name is
+shown. A helper that checks on
 behalf of its caller can take the line itself and pass it on, so the failure
 points at the helper's caller:
 
@@ -437,7 +442,10 @@ or `Fatal` raised) has no call line, so it is shown at the line of the test
 function. `@caller_line` (Persian `@خط‌فراخوان`) works on any package-level
 function, not on methods: it names an `int` parameter with a default, and
 every parameter between the last argument given and that one needs a literal
-default.
+default. `@caller_file` (Persian `@پرونده‌فراخوان`) names a `str` parameter
+right after that one. It is filled only when the line is filled at the same
+call and the call is in another file than the program's entry file, so a
+helper that passes a line on keeps the test file's name.
 
 A program that calls the assertions from its own `main` (outside
 `testing.Begin` and `testing.End`) still gets `FAIL: message` on standard error.
@@ -606,7 +614,9 @@ Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
 `testing.AssertGolden(name, got)` (Persian `ادعای خروجی مرجع`) compares `got`
 with the file `testdata/<name>.golden` in the directory of the test file, and
 prints a line diff when they differ. `name` may contain `/` to use
-subdirectories of `testdata`. Run the tests with `SALAM_TEST_UPDATE=1`
+subdirectories of `testdata`. A name that starts with `/`, has a `..` part,
+or contains `\` or `:` is a failure, so a test never reads or writes a file
+outside `testdata`. Run the tests with `SALAM_TEST_UPDATE=1`
 (what `salam test --update` sets) to write the files instead; review the
 change with `git diff` and commit the files with the test.
 
@@ -693,8 +703,8 @@ and `--bench` are refused.
 
 - `0`: every selected test passed (skipped files do not fail the run)
 - `1`: at least one test failed, or `--run` matched nothing
-- `2`: the command itself is wrong (a file cannot be read, a test file has both
-  test functions and `main`, an unknown `--format`)
+- `2`: the command itself is wrong (a file cannot be read, an unknown
+  `--format`, a `FILE:LINE` that no test function holds)
 
 ## Reporting
 

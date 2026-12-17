@@ -884,7 +884,9 @@ end
 - `@caller_line "line"` (Persian `@خط‌فراخوان`) before a package-level
   function names an `int` parameter with a default; a call that leaves it out
   gets the line of the call there. The `testing` assertions use it to report
-  the failing line.
+  the failing line. `@caller_file "file"` (Persian `@پرونده‌فراخوان`) names a
+  `str` parameter right after it; a call in an included file (not the entry
+  file) gets that file's path there, filled only together with the line.
 
 ## Changing the standard library
 

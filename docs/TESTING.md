@@ -173,6 +173,9 @@ after the program:
 | `name.timeout` | Deadline in seconds, when there is no `TIMEOUT` directive |
 | `name.network`, `name.interactive` | Skip the test unless `SALAM_TEST_NETWORK=1` or `SALAM_TEST_INTERACTIVE=1` |
 | `name.posix` | Skip the test on Windows |
+| `name.redis` | Skip the test unless `SALAM_TEST_REDIS=1` (or `REDIS_OK=1`, which `run-tests.sh` sets when a Redis server answers on port 6379) |
+| `name.ipv6` | Skip the test when the host has no IPv6 loopback (`::1`) |
+| `name.x11` | Skip the test unless it runs on Linux with `DISPLAY` set |
 
 Before the comparison, carriage returns and trailing newlines are dropped from
 both sides and the version in a `<meta name="generator" content="Salam/...">`

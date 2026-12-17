@@ -83,7 +83,7 @@ printf 'crash count report: '
 cat "$work/crash3.tsv"
 mkdir panics
 {
-    printf 'func test_index():\n    testing.ExpectPanic()\n    a := [1, 2, 3]\n    mut i := 2\n    i += 3\n    println a[i]\nend\n'
+    printf 'func test_pop():\n    testing.ExpectPanic()\n    mut v := Vector {} as Vector<int>\n    defer v.Free()\n    testing.AssertEqInt(v.Pop(), 0)\nend\n'
     printf 'func test_returns():\n    testing.ExpectPanic()\n    testing.AssertEqInt(1, 1)\nend\n'
     printf 'func test_after():\n    testing.AssertEqInt(2, 2)\nend\n'
 } >panics/panic_test.salam
@@ -91,6 +91,7 @@ step test panics
 step test panics --verbose
 step test panics --format=teamcity
 step test panics --backend=vm
+step test panics --count=2 --verbose
 mkdir crashexit
 {
     printf '// EXPECT-EXIT: 0\n'

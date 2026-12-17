@@ -499,7 +499,8 @@ A test that checks a crash (an index out of range, a `Pop` on an empty
 `salam test` reports the test as passed and goes on with the next one, on every
 backend. A test that returns normally after `ExpectPanic` fails with
 `expected a panic`. Call it in the test function itself, not in a subtest. With
-`--count` above 1, the file's run ends at the first expected panic.
+`--count` above 1, the first repetition runs to the end and the file's run stops
+when the same test panics again in the next one.
 
 ```salam fragment
 func test_pop_empty():

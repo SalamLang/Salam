@@ -70,6 +70,42 @@ end
 
 `// EXPECT: E059` (a bare diagnostic code) also selects check mode.
 
+## Tests in the same file
+
+A one-file program can keep its tests next to its code. Write `test_` and
+`bench_` functions (Persian: names that start with `آزمون` or `محک`) in the
+file that has `main`:
+
+```salam
+import testing
+
+func double(x: int): int:
+    ret x * 2
+end
+
+func test_double():
+    testing.AssertEqInt(double(4), 8)
+end
+
+func main:
+    println double(5)
+end
+```
+
+```output
+10
+```
+
+- A function with the test shape (a `test_` or `bench_` name, no parameters
+  and no result; `throw` is allowed) is not reported as unused (E066) by
+  `salam build`, `salam run`, `salam check` or the editor. Helpers that only
+  tests call are not reported either.
+- `main` never calls the tests, so the native and C backends leave them, and
+  code that only they reach, out of the executable.
+- `salam test app.salam` runs them.
+- A `test_` function that takes parameters or returns a value is an ordinary
+  function: when nothing calls it, it is still E066.
+
 ## Directives
 
 Directives are comments at the top of the file, one per line, before any code
@@ -236,6 +272,53 @@ end
 Use `Assert*` for checks that can all fail independently, and `Require*` or
 `Fatal` when the rest of the test makes no sense after the failure (a file that
 did not open, a value that the next steps index into).
+
+## Helpers: `Log`, `TempDir`, `Cleanup` and subtests
+
+| Function | Persian | Meaning |
+| --- | --- | --- |
+| `testing.Log(msg)` | `ثبت گزارش` | print a note at once, indented under the test like a failure |
+| `testing.TempDir()` | `پوشه موقت آزمون` | create a new, empty directory under the system temp directory; every call gives a different one, and it is removed when the test ends |
+| `testing.Cleanup(fn)` | `پاک سازی` | run `fn` when the test (or subtest) ends; functions run in reverse order of registration |
+| `testing.Run(name, fn)` | `اجرای زیرآزمون` | run `fn` as a subtest named `parent/name`, with its own verdict; returns `true` when it passed |
+
+A subtest prints its own `=== RUN` and `--- PASS`/`--- FAIL` lines, indented
+under its parent, and a failing subtest also fails its parent. `fn` may be a
+`throw` lambda, so `Require`, `Fatal` and `Skip` stop only that subtest; a
+skipped subtest prints `--- SKIP: name (reason)`. Subtests nest, which makes
+table-driven tests report each row by name:
+
+```salam fragment
+struct Case:
+    pub input: str = ""
+    pub want: str = ""
+end
+
+func test_slug():
+    cases := [
+        Case { input = "Hello World", want = "hello-world" },
+        Case { input = "Salam", want = "salam" }
+    ]
+    each c in cases:
+        testing.Run(c.input, ():
+            testing.AssertEq(slug(c.input), c.want)
+        end)
+    end
+end
+```
+
+```text
+=== RUN   test_slug
+    === RUN   test_slug/Hello World
+    --- PASS: test_slug/Hello World
+    === RUN   test_slug/Salam
+    --- PASS: test_slug/Salam
+--- PASS: test_slug
+```
+
+`--run=test_slug/Salam` selects subtests: the filter is split at `/`, and each
+part is matched against the name at that level (`^` and `$` anchor each part,
+as for test names). Levels with no part of their own run everything.
 
 ## Benchmarks: `bench_` functions
 

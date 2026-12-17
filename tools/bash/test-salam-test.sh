@@ -10,6 +10,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT INT TERM
 real=$(cd "$work" && pwd -P)
 export SALAM_STD="$root/std"
+mkdir -p "$work/tmp"
+TMPDIR="$work/tmp"
+export TMPDIR
 mkdir -p "$work/en" "$work/fa"
 cp -R "$root/tests/en/testcmd/." "$work/en/"
 cp -R "$root/tests/fa/testcmd/." "$work/fa/"
@@ -18,7 +21,9 @@ step() {
     echo "== $*"
     "$salam" "$@" >"$work/out.txt" 2>&1
     rc=$?
-    sed -e "s|$real/||g" -e "s|$work/||g" -e 's/^\[[0-9: -]*\]//' -e 's/ ([0-9][0-9.]*m\{0,1\}s)/ (T)/g' -e "s/ duration='[0-9]*'/ duration='N'/g" "$work/out.txt"
+    sed -e "s|$real/||g" -e "s|$work/||g" -e 's/^\[[0-9: -]*\]//' \
+        -e 's/ ([0-9][0-9.]*m\{0,1\}s)/ (T)/g' -e "s/ duration='[0-9]*'/ duration='N'/g" \
+        -e 's/"ms":[0-9]*/"ms":N/g' -e 's/ time="[0-9.]*"/ time="T"/g' "$work/out.txt"
     echo "exit $rc"
 }
 
@@ -39,6 +44,18 @@ step test math_test.salam --run=negative
 step test lib --format=teamcity
 step test lib/strings_test.salam --backend=vm
 step test math_test.salam '--run=^test_add$'
+step test math_test.salam '--run=^test_add$|broken' --verbose
+step test math_test.salam --skip=negative --verbose
+step test math_test.salam:23 --verbose
+step test math_test.salam:15
+step test math_test.salam --run=negative --count=2 --verbose
+step test math_test.salam --shuffle=7 --verbose
+step test math_test.salam --format=json
+step test math_test.salam lib/whole_test.salam --format=junit
+step test math_test.salam
+step test --rerun-failed --verbose
+step test math_test.salam --run=^test_add$
+step test --rerun-failed
 step test --run=no_such_test
 mkdir broken
 printf 'func test_bad():\n    testing.AssertTrue(\nend\n' >broken/bad_test.salam
@@ -56,6 +73,7 @@ mkdir crash
 } >crash/panic_test.salam
 step test crash
 step test crash --format=teamcity
+step test crash --backend=vm
 "$salam" test crash --report="$work/crash.tsv" >/dev/null 2>&1
 printf 'crash report: '
 cat "$work/crash.tsv"
@@ -110,6 +128,8 @@ mkdir subs
 step test subs
 step test subs --run=test_parent/one
 step test subs --run=other/fine --format=teamcity
+step test subs --skip=test_parent/two --verbose
+step test subs --skip=parent
 mkdir golden
 printf 'func main:\n    println "one"\n    printerrln "two"\nend\n' >golden/hello.salam
 printf 'one\ntwo\n' >golden/hello.out
@@ -182,6 +202,8 @@ step test cover --cover --backend=vm
 step test cover --cover --bench
 cd "$work/fa" || exit 1
 step test
+step test math_test.salam --format=json
+step test math_test.salam --skip=جمع
 mkdir -p exp
 printf '// انتظار: سلام\nfunc main:\n    println "سلام"\nend\n' >exp/fa_expect.test.salam
 step test exp

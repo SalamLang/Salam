@@ -408,7 +408,7 @@ static void run_script(id view, NSString *script, CGFloat scale);
     return nil;
 }
 
-static int hid_to_key(UIKeyboardHIDUsage u)
+static int hid_to_key(UIKeyboardHIDUsage u) API_AVAILABLE(ios(13.4))
 {
     switch (u) {
     case UIKeyboardHIDUsageKeyboardReturnOrEnter:

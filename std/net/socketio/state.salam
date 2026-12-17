@@ -15,6 +15,7 @@ package socketio
 
 import net.websocket
 import mem
+import sync
 
 @en "TransportAuto"
 @fa "حمل‌ونقل خودکار"
@@ -121,6 +122,14 @@ const ST_CLOSED := 0
 const ST_OPEN := 1
 
 const ST_WAITING := 2
+
+mut _cells_mu := sync.NewMutex()
+mut _cells := null as void*
+
+struct Cell:
+    pub state: void* = null
+    pub next: void* = null
+end
 
 struct Handler:
     pub name: str = ""
@@ -319,16 +328,44 @@ pub struct Ack:
     pub bins: Vector<Bytes> = Vector {}
 end
 
+func _state_of(handle: void*): void*:
+    if handle == null:
+        ret null
+    end
+    cell := handle as Cell*
+    ret cell[0].state
+end
+
+func _new_cell(state: void*): void*:
+    raw := mem.AllocateZeroed(size(Cell) as u64)
+    if raw == null:
+        mem.Free(state)
+        ret null
+    end
+    mut cell := raw as Cell*
+    sync.Lock(_cells_mu)
+    cell[0] = Cell { state = state, next = _cells }
+    _cells = raw
+    sync.Unlock(_cells_mu)
+    ret raw
+end
+
+func _drop_state(handle: void*):
+    mut cell := handle as Cell*
+    mem.Free(cell[0].state)
+    cell[0].state = null
+end
+
 func _sock(c: Client): SockState*:
-    ret c.p as SockState*
+    ret _state_of(c.p) as SockState*
 end
 
 func _mgr(m: Manager): MgrState*:
-    ret m.p as MgrState*
+    ret _state_of(m.p) as MgrState*
 end
 
 func _mgr_of(c: Client): MgrState*:
-    ret _sock(c)[0].mgr as MgrState*
+    ret _state_of(_sock(c)[0].mgr) as MgrState*
 end
 
 func _new_sock(mgr: void*, nsp: str): Client:
@@ -338,7 +375,7 @@ func _new_sock(mgr: void*, nsp: str): Client:
     end
     mut sp := raw as SockState*
     sp[0] = SockState { mgr = mgr, nsp = nsp }
-    ret Client { p = raw }
+    ret Client { p = _new_cell(raw) }
 end
 
 func _new_mgr(ep: Endpoint, opts: Options): Manager:
@@ -348,7 +385,7 @@ func _new_mgr(ep: Endpoint, opts: Options): Manager:
     end
     mut mp := raw as MgrState*
     mp[0] = MgrState { ep = ep, opts = opts }
-    ret Manager { p = raw }
+    ret Manager { p = _new_cell(raw) }
 end
 
 func _free_bins(v &: Vector<Bytes>):

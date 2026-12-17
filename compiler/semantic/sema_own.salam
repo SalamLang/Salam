@@ -81,6 +81,9 @@ pub struct Ow:
     pub krel: Vector<int> = Vector {}
     pub rel: Vector<str> = Vector {}
     pub mvrep: Vector<int> = Vector {}
+    pub names: HashMap<str, int> = HashMap {}
+    pub kix: HashMap<i64, int> = HashMap {}
+    pub tix: HashMap<i64, int> = HashMap {}
     pub body: int = 0
     pub pm: HashMap<int, int> = HashMap {}
     pub pm_ready: bool = false
@@ -222,12 +225,23 @@ func ow_same(a: Vector<int>, b: Vector<int>): bool:
     ret true
 end
 
-func ow_key(o &: Ow, par: int, name: str): int:
-    repeat o.kpar.Len() in i:
-        if o.kpar.Get(i) == par and str.Equals(o.kname.Get(i), name):
-            ret i
-        end
+func ow_name_id(o &: Ow, name: str): int:
+    found := o.names.GetOr(name, -1)
+    if found >= 0:
+        ret found
     end
+    id := o.names.Size()
+    o.names.Put(name, id)
+    ret id
+end
+
+func ow_key(o &: Ow, par: int, name: str): int:
+    at_key := (((par + 1) as i64) << (32 as i64)) | (ow_name_id(o, name) as i64)
+    found := o.kix.GetOr(at_key, -1)
+    if found >= 0:
+        ret found
+    end
+    o.kix.Put(at_key, o.kpar.Len())
     o.kpar.Push(par)
     o.kname.Push(name)
     o.krel.Push(-1)
@@ -305,11 +319,13 @@ func ow_rebase(o &: Ow, k: int, orig: int, dest: int): int:
 end
 
 func ow_tok(o &: Ow, kind: int, arg: int, name: str): int:
-    repeat o.tkind.Len() in i:
-        if o.tkind.Get(i) == kind and o.targ.Get(i) == arg and str.Equals(o.tname.Get(i), name):
-            ret i
-        end
+    nid := ow_name_id(o, name) as i64
+    at_tok := ((arg as i64) << (32 as i64)) | ((kind as i64) << (24 as i64)) | nid
+    found := o.tix.GetOr(at_tok, -1)
+    if found >= 0:
+        ret found
     end
+    o.tix.Put(at_tok, o.tkind.Len())
     o.tkind.Push(kind)
     o.targ.Push(arg)
     o.tname.Push(name)
@@ -329,6 +345,17 @@ func ow_tok_under(o &: Ow, t: int, base: int): bool:
         end
     end
     ret false
+end
+
+func ow_tok_within(o &: Ow, t: int, bases: Vector<int>): bool:
+    mut p := t
+    until not ow_has(bases, p):
+        if o.tkind.Get(p) != OW_TK_FIELD:
+            ret false
+        end
+        p = o.targ.Get(p)
+    end
+    ret true
 end
 
 func ow_tok_summary(o &: Ow, t: int): bool:
@@ -1604,13 +1631,9 @@ func ow_move_deep(o &: Ow, st &: OwSt, nid: int, key: int, self_too: bool):
         if not self_too and (pk == key or ow_under(o, pk, key)):
             continue
         end
-        repeat base.Len() in j:
-            b := base.Get(j)
-            if t == b or ow_tok_under(o, t, b):
-                hit.Push(t)
-                weak.Push(ow_tok_summary(o, b) or base.Len() > 1)
-                break
-            end
+        if ow_tok_within(o, t, base):
+            hit.Push(t)
+            weak.Push(base.Len() > 1 or ow_tok_summary(o, base.Get(0)))
         end
     end
     repeat hit.Len() in k:
@@ -3228,6 +3251,9 @@ func ow_free_ctx(o &: Ow):
     o.mvrep.Free()
     o.pm.Free()
     o.lesc.Free()
+    o.names.Free()
+    o.kix.Free()
+    o.tix.Free()
 end
 
 pub func SemaCheckOwnership(s &: Sema, a &: at.Ast, fnid: int):

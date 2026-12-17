@@ -490,6 +490,9 @@ add_category() {
     USAGE_KEYS="$USAGE_KEYS
     <key>LSApplicationCategoryType</key><string>public.app-category.$1</string>"
 }
+if uses_host_call salam_host_audio_capture_start; then
+    add_usage NSMicrophoneUsageDescription "$NAME uses the microphone."
+fi
 if uses_host_call salam_host_auth_request; then
     add_usage NSFaceIDUsageDescription "$NAME uses Face ID to confirm it is you."
 fi

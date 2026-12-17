@@ -762,6 +762,12 @@ fi
 if uses_host_call salam_host_contacts; then
     declare_permission READ_CONTACTS
 fi
+if uses_host_call salam_host_audio_capture_start; then
+    declare_permission RECORD_AUDIO
+fi
+if uses_host_call salam_host_audio_capture_start || uses_host_call salam_host_audio_play_start; then
+    declare_permission MODIFY_AUDIO_SETTINGS
+fi
 for name in $PERMS; do
     case $name in
     contacts) declare_permission READ_CONTACTS ;;

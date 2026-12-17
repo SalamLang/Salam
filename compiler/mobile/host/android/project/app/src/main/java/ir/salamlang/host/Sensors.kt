@@ -129,7 +129,7 @@ object Sensors : SensorEventListener {
         rates[kind] = hz.coerceIn(1, 1000)
         if (kind == STEPS) stepBase = -1.0
         if (kind == 6) altitudeBase = Double.NaN
-        if (kind == STEPS && !stepsAllowed(a)) {
+        if (kind == STEPS && android.os.Build.VERSION.SDK_INT >= 29 && !stepsAllowed(a)) {
             a.runOnUiThread { a.requestPermissions(arrayOf(STEP_PERMISSION), 4243) }
             return true
         }

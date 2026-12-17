@@ -803,6 +803,19 @@ func th_wrap_return(s &: Sema, a &: at.Ast, nid: int):
     at.Put(a, nid, nv)
 end
 
+func th_verify_clone_throw(s &: Sema, a &: at.Ast, expr: int):
+    if not s.pass_throwers.Has(s.cur_func):
+        ret
+    end
+    if s.lam.Len() == 0 and th_clone_base(s, a, expr):
+        ret
+    end
+    fnid := s.pass_throwers.Get(s.cur_func)
+    s.pass_from.Push(fnid)
+    s.pass_to.Push(0)
+    s.pass_expect.Put(fnid, (s.pass_expect.Has(fnid) ? s.pass_expect.Get(fnid) : 0) + 1)
+end
+
 func th_check_throw(s &: Sema, a &: at.Ast, nid: int):
     n := at.Get(a, nid)
     sp := span_of(a, nid)
@@ -827,9 +840,13 @@ func th_check_throw(s &: Sema, a &: at.Ast, nid: int):
     end
     tag := str.FromInt(nid as i64)
     tmp := "__th" + tag
+    clone_shape := th_clone_shape(a, n.a)
     et := sema_check_expr(s, a, n.a)
     if type_is_error(s, et):
         ret
+    end
+    if clone_shape:
+        th_verify_clone_throw(s, a, n.a)
     end
     errt := th_error_type(s)
     mut val := 0
@@ -909,13 +926,35 @@ func th_core_wrap(s &: Sema, a &: at.Ast, call: int): bool:
     ret str.Equals(name, "Wrap") or str.StartsWith(name, "_Wrap")
 end
 
+func th_core_clone(s &: Sema, a &: at.Ast, call: int): bool:
+    if call == 0 or at.KindOf(a, call) != at.AST_CALL or not s.call_decl.Has(call):
+        ret false
+    end
+    d := s.call_decl.Get(call)
+    if d <= 0 or not str.Contains(at.At(a, d).src_file, "std/core/core.salam"):
+        ret false
+    end
+    ret str.Equals(at.At(a, d).name, "Clone")
+end
+
+func th_clone_base(s &: Sema, a &: at.Ast, nid: int): bool:
+    n := at.Get(a, nid)
+    if n.kind != at.AST_CALL or n.a == 0 or at.KindOf(a, n.a) != at.AST_MEMBER:
+        ret false
+    end
+    if th_core_clone(s, a, nid):
+        ret true
+    end
+    ret th_core_wrap(s, a, nid) and th_clone_base(s, a, at.At(a, n.a).a)
+end
+
 func th_wrap_variant(s &: Sema, a &: at.Ast, call: int, callee: int, m: int): str:
     d := sym_at(s, m).decl
     if d <= 0 or at.ChildCount(a, call) != 1 or not str.Equals(at.At(a, d).name, "Wrap") or
         not str.Contains(at.At(a, d).src_file, "std/core/core.salam"):
         ret ""
     end
-    chained := th_core_wrap(s, a, at.At(a, callee).a)
+    chained := th_core_wrap(s, a, at.At(a, callee).a) or th_core_clone(s, a, at.At(a, callee).a)
     arg := at.Get(a, at.Child(a, call, 0))
     joined := arg.kind == at.AST_BINARY and arg.op == tok.TK_PLUS and str.Equals(arg.type_str, "str")
     if not chained and s.wrap_gate.Has(callee):
@@ -936,7 +975,7 @@ func th_scan_clean(a &: at.Ast, nid: int, name: str): bool:
         n.kind == at.AST_THROW or n.kind == at.AST_LAMBDA:
         ret false
     end
-    if n.kind == at.AST_IDENTIFIER and su_ident_eq(n.name, name):
+    if n.kind == at.AST_IDENTIFIER and str.Len(name) > 0 and su_ident_eq(n.name, name):
         ret false
     end
     if not (th_scan_clean(a, n.a, name) and th_scan_clean(a, n.b, name) and th_scan_clean(
@@ -950,6 +989,24 @@ func th_scan_clean(a &: at.Ast, nid: int, name: str): bool:
         end
     end
     ret true
+end
+
+func th_clone_shape(a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind != at.AST_CALL or n.a == 0 or at.KindOf(a, n.a) != at.AST_MEMBER:
+        ret false
+    end
+    m := at.At(a, n.a)
+    if th_err_name_is(m.name, "Clone", "همسان") and at.ChildCount(a, nid) == 0:
+        ret th_scan_clean(a, m.a, "")
+    end
+    if th_err_name_is(m.name, "Wrap", "بپیچ") and at.ChildCount(a, nid) == 1:
+        ret th_scan_clean(a, at.Child(a, nid, 0), "") and th_clone_shape(a, m.a)
+    end
+    ret false
 end
 
 func th_rethrow_expr(a &: at.Ast, nid: int, name: str): bool:
@@ -1021,7 +1078,7 @@ func th_releasable_callee(s &: Sema, a &: at.Ast, call: int): bool:
     end
     each dir in [
         "std/encoding/binary/", "std/npy/", "std/data/", "std/ai/gguf/", "std/ai/tensor/",
-        "std/ai/nn/", "std/jwt/"
+        "std/ai/nn/", "std/jwt/", "std/time/", "std/conv/", "std/encoding/url/"
     ]:
         if str.Contains(path, dir):
             ret true
@@ -1074,7 +1131,7 @@ func th_throws_own_text(a &: at.Ast, nid: int, pass: bool): bool:
         ret false
     end
     if n.kind == at.AST_THROW and not th_leftmost_text(a, n.a):
-        ret false
+        ret pass and th_clone_shape(a, n.a)
     end
     if not (th_throws_own_text(a, n.a, pass) and th_throws_own_text(a, n.b, pass) and th_throws_own_text(
         a, n.c, pass

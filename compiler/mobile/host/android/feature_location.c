@@ -6,9 +6,9 @@ static jclass location_cls;
 static int location_state;
 static int location_posted;
 static double location_fix[10];
-static int heading_running;
-static int heading_posted;
-static double heading_val[5];
+static int location_heading_running;
+static int location_heading_posted;
+static double location_heading_val[5];
 
 static jclass location_class(JNIEnv *env)
 {
@@ -95,12 +95,12 @@ int salam_host_heading_available(void)
 int salam_host_heading_watch(double min_degrees)
 {
     pthread_mutex_lock(&location_mu);
-    heading_running = 1;
+    location_heading_running = 1;
     pthread_mutex_unlock(&location_mu);
     int r = location_call("headingStart", 1, 0, min_degrees, 0);
     if (!r) {
         pthread_mutex_lock(&location_mu);
-        heading_running = 0;
+        location_heading_running = 0;
         pthread_mutex_unlock(&location_mu);
     }
     return r;
@@ -110,8 +110,8 @@ int salam_host_heading_unwatch(void)
 {
     int was;
     pthread_mutex_lock(&location_mu);
-    was = heading_running;
-    heading_running = 0;
+    was = location_heading_running;
+    location_heading_running = 0;
     pthread_mutex_unlock(&location_mu);
     location_call("headingStop", 0, 0, 0, 0);
     return was;
@@ -120,9 +120,9 @@ int salam_host_heading_unwatch(void)
 int salam_host_heading_get(double *out)
 {
     pthread_mutex_lock(&location_mu);
-    int s = heading_running;
-    memcpy(out, heading_val, sizeof heading_val);
-    heading_posted = 0;
+    int s = location_heading_running;
+    memcpy(out, location_heading_val, sizeof location_heading_val);
+    location_heading_posted = 0;
     pthread_mutex_unlock(&location_mu);
     return s;
 }
@@ -168,17 +168,17 @@ JNIEXPORT void JNICALL Java_ir_salamlang_host_LocationWatch_nativeHeading(JNIEnv
     (void)cls;
     int post;
     pthread_mutex_lock(&location_mu);
-    if (!heading_running) {
+    if (!location_heading_running) {
         pthread_mutex_unlock(&location_mu);
         return;
     }
-    heading_val[0] += 1;
-    heading_val[1] = magnetic;
-    heading_val[2] = true_north;
-    heading_val[3] = accuracy;
-    heading_val[4] = time;
-    post = !heading_posted;
-    heading_posted = 1;
+    location_heading_val[0] += 1;
+    location_heading_val[1] = magnetic;
+    location_heading_val[2] = true_north;
+    location_heading_val[3] = accuracy;
+    location_heading_val[4] = time;
+    post = !location_heading_posted;
+    location_heading_posted = 1;
     pthread_mutex_unlock(&location_mu);
     if (post) {
         salam_host_device_changed(132);

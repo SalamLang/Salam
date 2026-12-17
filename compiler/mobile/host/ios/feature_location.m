@@ -7,9 +7,9 @@ static int location_posted;
 static double location_fix[10];
 static double location_min_interval;
 static double location_last_time;
-static int heading_running;
-static int heading_posted;
-static double heading_val[5];
+static int location_heading_running;
+static int location_heading_posted;
+static double location_heading_val[5];
 
 @interface SalamLocationWatch : NSObject <CLLocationManagerDelegate>
 @property(strong, nonatomic) CLLocationManager *manager;
@@ -65,14 +65,14 @@ static SalamLocationWatch *location_watch;
 {
     int post = 0;
     pthread_mutex_lock(&location_mu);
-    if (heading_running) {
-        heading_val[0] += 1;
-        heading_val[1] = h.magneticHeading;
-        heading_val[2] = h.trueHeading >= 0 ? h.trueHeading : -1;
-        heading_val[3] = h.headingAccuracy >= 0 ? h.headingAccuracy : -1;
-        heading_val[4] = h.timestamp.timeIntervalSince1970 * 1000.0;
-        post = !heading_posted;
-        heading_posted = 1;
+    if (location_heading_running) {
+        location_heading_val[0] += 1;
+        location_heading_val[1] = h.magneticHeading;
+        location_heading_val[2] = h.trueHeading >= 0 ? h.trueHeading : -1;
+        location_heading_val[3] = h.headingAccuracy >= 0 ? h.headingAccuracy : -1;
+        location_heading_val[4] = h.timestamp.timeIntervalSince1970 * 1000.0;
+        post = !location_heading_posted;
+        location_heading_posted = 1;
     }
     pthread_mutex_unlock(&location_mu);
     if (post) {
@@ -190,7 +190,7 @@ int salam_host_heading_watch(double min_degrees)
         return 0;
     }
     pthread_mutex_lock(&location_mu);
-    heading_running = 1;
+    location_heading_running = 1;
     pthread_mutex_unlock(&location_mu);
     dispatch_async(dispatch_get_main_queue(), ^{
         SalamLocationWatch *w = location_object();
@@ -206,8 +206,8 @@ int salam_host_heading_unwatch(void)
 {
     int was;
     pthread_mutex_lock(&location_mu);
-    was = heading_running;
-    heading_running = 0;
+    was = location_heading_running;
+    location_heading_running = 0;
     pthread_mutex_unlock(&location_mu);
     dispatch_async(dispatch_get_main_queue(), ^{
         SalamLocationWatch *w = location_object();
@@ -220,9 +220,9 @@ int salam_host_heading_unwatch(void)
 int salam_host_heading_get(double *out)
 {
     pthread_mutex_lock(&location_mu);
-    int s = heading_running;
-    memcpy(out, heading_val, sizeof heading_val);
-    heading_posted = 0;
+    int s = location_heading_running;
+    memcpy(out, location_heading_val, sizeof location_heading_val);
+    location_heading_posted = 0;
     pthread_mutex_unlock(&location_mu);
     return s;
 }

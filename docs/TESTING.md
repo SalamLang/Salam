@@ -273,6 +273,53 @@ Use `Assert*` for checks that can all fail independently, and `Require*` or
 `Fatal` when the rest of the test makes no sense after the failure (a file that
 did not open, a value that the next steps index into).
 
+## Helpers: `Log`, `TempDir`, `Cleanup` and subtests
+
+| Function | Persian | Meaning |
+| --- | --- | --- |
+| `testing.Log(msg)` | `ثبت گزارش` | print a note at once, indented under the test like a failure |
+| `testing.TempDir()` | `پوشه موقت آزمون` | create a new, empty directory under the system temp directory; every call gives a different one, and it is removed when the test ends |
+| `testing.Cleanup(fn)` | `پاک سازی` | run `fn` when the test (or subtest) ends; functions run in reverse order of registration |
+| `testing.Run(name, fn)` | `اجرای زیرآزمون` | run `fn` as a subtest named `parent/name`, with its own verdict; returns `true` when it passed |
+
+A subtest prints its own `=== RUN` and `--- PASS`/`--- FAIL` lines, indented
+under its parent, and a failing subtest also fails its parent. `fn` may be a
+`throw` lambda, so `Require`, `Fatal` and `Skip` stop only that subtest; a
+skipped subtest prints `--- SKIP: name (reason)`. Subtests nest, which makes
+table-driven tests report each row by name:
+
+```salam fragment
+struct Case:
+    pub input: str = ""
+    pub want: str = ""
+end
+
+func test_slug():
+    cases := [
+        Case { input = "Hello World", want = "hello-world" },
+        Case { input = "Salam", want = "salam" }
+    ]
+    each c in cases:
+        testing.Run(c.input, ():
+            testing.AssertEq(slug(c.input), c.want)
+        end)
+    end
+end
+```
+
+```text
+=== RUN   test_slug
+    === RUN   test_slug/Hello World
+    --- PASS: test_slug/Hello World
+    === RUN   test_slug/Salam
+    --- PASS: test_slug/Salam
+--- PASS: test_slug
+```
+
+`--run=test_slug/Salam` selects subtests: the filter is split at `/`, and each
+part is matched against the name at that level (`^` and `$` anchor each part,
+as for test names). Levels with no part of their own run everything.
+
 ## Benchmarks: `bench_` functions
 
 A function named `bench_...` (Persian: a name starting with `محک`) with no

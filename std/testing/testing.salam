@@ -39,6 +39,9 @@ mut _bn := 0 as i64
 mut _bi := 0 as i64
 mut _bstart := 0 as i64
 mut _cov := Vector {} as Vector<int>
+mut _tstart := 0 as i64
+mut _tsuite := 0 as i64
+mut _tskips := 0
 mut _tline := 0
 mut _tskipped := false
 mut _tskip_reason := ""
@@ -341,6 +344,18 @@ end
 
 func fail_pair(label: str, got: str, want: str):
     report(label + got + " want " + want)
+end
+
+func dur_text(nanos: i64): str:
+    if nanos >= 1000000000:
+        hundredths := nanos / 10000000
+        cents := hundredths % 100
+        ret conv.FormatInt(hundredths / 100) + "." + (cents < 10 ? "0" : "") + conv.FormatInt(
+            cents
+        ) + "s"
+    end
+    tenths := nanos / 100000
+    ret conv.FormatInt(tenths / 10) + "." + conv.FormatInt(tenths % 10) + "ms"
 end
 
 func bench_report(n: i64, elapsed: i64):
@@ -941,8 +956,10 @@ end
 pub func SuiteStart(file: str):
     _tfile = file
     _tcount = 0
+    _tskips = 0
     _tbad = 0
     _tafter = os.Env("SALAM_TEST_AFTER")
+    _tsuite = conv.ParseIntOr(os.Env("SALAM_TEST_T0"), 0)
     prior := os.Env("SALAM_TEST_PRIOR")
     if str.Len(prior) > 0:
         parts := str.Split(prior, " ")
@@ -973,26 +990,43 @@ pub func Begin(name: str, line: int):
         println "=== RUN   " + name
     end
     io.Flush()
+    _tstart = time.MonoNanos()
 end
 
 @en "End"
 @fa "اتمام آزمون"
 pub func End():
     run_cleanups(0, 0)
+    ns := time.MonoNanos() - _tstart
     _tcount++
     failed := _tfail > _tfail_at
+    skipped := _tskipped and not failed
     if failed:
         _tbad++
+    end
+    if skipped:
+        _tskips++
     end
     if _tformat == 1:
         if failed:
             println "##teamcity[testFailed name='" + tc_escape(_tname) + "' message='" +
                 tc_escape(_tlast) + "']"
+        else skipped:
+            println "##teamcity[testIgnored name='" + tc_escape(_tname) + "' message='" +
+                tc_escape(_tskip_reason) + "']"
         end
-        println "##teamcity[testFinished name='" + tc_escape(_tname) + "']"
+        if _tsuite > 0:
+            println "##teamcity[testFinished name='" + tc_escape(_tname) + "' duration='" +
+                conv.FormatInt(ns / 1000000) + "']"
+        else:
+            println "##teamcity[testFinished name='" + tc_escape(_tname) + "']"
+        end
+    else skipped:
+        why := str.Len(_tskip_reason) > 0 ? " (" + _tskip_reason + ")" : ""
+        println "--- SKIP: " + _tname + why
     else:
         verdict := failed ? "--- FAIL: " : "--- PASS: "
-        println verdict + _tname
+        println verdict + _tname + (_tsuite > 0 ? " (" + dur_text(ns) + ")" : "")
     end
     _tname = ""
 end
@@ -1003,14 +1037,17 @@ pub func Finish():
     if _tformat == 1:
         println "##teamcity[testSuiteFinished name='" + tc_escape(_tfile) + "']"
     else:
+        total := _tsuite > 0 ? " (" + dur_text((time.NowMicros() - _tsuite) * 1000) + ")" : ""
         if _tbad > 0:
             println "FAIL " + _tfile + ": " + conv.FormatInt(
                 _tbad as i64
             ) + " of " + conv.FormatInt(
                 _tcount as i64
-            ) + " tests failed"
+            ) + " tests failed" + total
         else:
-            println "ok   " + _tfile + ": " + conv.FormatInt(_tcount as i64) + " tests passed"
+            skips := _tskips > 0 ? ", " + conv.FormatInt(_tskips as i64) + " skipped" : ""
+            passed := conv.FormatInt((_tcount - _tskips) as i64)
+            println "ok   " + _tfile + ": " + passed + " tests passed" + skips + total
         end
     end
     if _tbad > 0:

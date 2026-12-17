@@ -213,3 +213,78 @@ jobs:
           xcrun simctl shutdown "$dev" || true
           echo "$out"
           test "$out" = "salam 42"
+
+      - name: Run the smoke page linked by the built-in linker on the simulator
+        env:
+          SALAM: ${{ steps.tree.outputs.salam }}
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          sh tools/bash/build-ios-app.sh compiler/mobile/host/ios/smoke.salam --native --linker builtin \
+            --out "$RUNNER_TEMP/smoke-ios-builtin" --id app.salam.smokebuiltin
+          app="$RUNNER_TEMP/smoke-ios-builtin/App.app/App"
+          otool -l "$app" | grep -A5 LC_BUILD_VERSION
+          otool -L "$app"
+          codesign --verify --verbose "$RUNNER_TEMP/smoke-ios-builtin/App.app"
+          xcrun dyld_info -fixups "$app" | head -20 || true
+          dev=$(xcrun simctl list devices available | grep -m1 'iPhone' | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
+          test -n "$dev"
+          xcrun simctl boot "$dev"
+          xcrun simctl bootstatus "$dev" -b
+          xcrun simctl install "$dev" "$RUNNER_TEMP/smoke-ios-builtin/App.app"
+          data=$(xcrun simctl get_app_container "$dev" app.salam.smokebuiltin data)
+          xcrun simctl launch "$dev" app.salam.smokebuiltin \
+            -salam-script "wait 4000;tap 200,300;wait 4000;tap 200,300;wait 4000;tap 200,300;wait 4000;tap 200,300;wait 4000;tap 200,300"
+          i=0
+          while [ $i -lt 90 ]; do
+            test -f "$data/Documents/tapped.txt" && break
+            sleep 2
+            i=$((i + 1))
+          done
+          xcrun simctl io "$dev" screenshot "$RUNNER_TEMP/smoke-builtin.png" || true
+          find "$data" -maxdepth 2 | head -30
+          xcrun simctl spawn "$dev" log show --last 3m --style compact --predicate 'process == "App"' | tail -40 || true
+          xcrun simctl shutdown "$dev" || true
+          test -f "$data/Documents/tapped.txt"
+          cat "$data/Documents/tapped.txt"
+
+      - name: Link a device build with the built-in linker
+        env:
+          SALAM: ${{ steps.tree.outputs.salam }}
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          sh tools/bash/build-ios-app.sh compiler/mobile/host/ios/smoke.salam --native --linker builtin --device \
+            --out "$RUNNER_TEMP/smoke-ios-builtin-dev" --id app.salam.smokebuiltin
+          app="$RUNNER_TEMP/smoke-ios-builtin-dev/App.app/App"
+          otool -l "$app" | grep -A5 LC_BUILD_VERSION
+          otool -L "$app"
+          codesign --verify --verbose "$RUNNER_TEMP/smoke-ios-builtin-dev/App.app"
+
+      - name: Link an iOS 12.0 device build with the built-in linker
+        env:
+          SALAM: ${{ steps.tree.outputs.salam }}
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          sh tools/bash/build-ios-app.sh compiler/mobile/host/ios/smoke.salam --native --linker builtin --device \
+            --min-ios 12.0 --out "$RUNNER_TEMP/smoke-ios12-builtin" --id app.salam.smokebuiltin12
+          app="$RUNNER_TEMP/smoke-ios12-builtin/App.app/App"
+          otool -l "$app" | grep -A4 LC_BUILD_VERSION | grep -q 'minos 12.0'
+          otool -l "$app" | grep -q LC_DYLD_INFO_ONLY
+          if otool -l "$app" | grep -q LC_DYLD_CHAINED_FIXUPS; then
+            echo "an iOS 12.0 app must use classic binds" >&2
+            exit 1
+          fi
+          xcrun dyld_info -fixups "$app" | grep -E 'weak|UIScene|PHPicker' | head -20 || true
+          codesign --verify --verbose "$RUNNER_TEMP/smoke-ios12-builtin/App.app"
+
+      - name: Upload the app linked by the built-in linker
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-builtin-link
+          path: |
+            ${{ runner.temp }}/smoke-ios-builtin/App.app/App
+            ${{ runner.temp }}/smoke-builtin.png
+          retention-days: 7

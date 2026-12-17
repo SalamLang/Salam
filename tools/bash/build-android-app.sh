@@ -419,7 +419,14 @@ NDK=${ANDROID_NDK_HOME:-}
 if [ -z "$NDK" ]; then
     NDK=$(find "$SDK/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort | tail -n 1)
 fi
-[ -d "$NDK" ] || {
+PACK=${SALAM_ANDROID_SYSROOT:-$MOBILE/android-sysroot}
+[ -d "$PACK/host" ] || PACK=
+if [ ! -d "$NDK" ] && [ "$NATIVE" = 1 ] && [ -n "$PACK" ]; then
+    NDK=
+    export SALAM_ANDROID_SYSROOT=$PACK
+fi
+[ -z "$PACK" ] || [ "$NATIVE" = 1 ] || [ -d "$NDK" ] || PACK=
+[ -d "$NDK" ] || [ -n "$PACK" ] || {
     echo "build-android-app: no Android NDK; unpack one and set ANDROID_NDK_HOME, or install it in $SDK/ndk (sdkmanager \"ndk;28.2.13676358\")" >&2
     exit 1
 }
@@ -619,6 +626,10 @@ for abi in $ABIS; do
     )
     CC=$BIN/$clang-clang
     native=$NATIVE
+    if [ "$abi" = x86 ] && [ "$native" = 1 ] && [ ! -d "$NDK" ]; then
+        echo "build-android-app: the x86 ABI needs the NDK; drop it from --abis or install the NDK" >&2
+        exit 1
+    fi
     if [ "$abi" = x86 ] && [ "$native" = 1 ]; then
         echo "build-android-app: --native does not build x86 yet; using the NDK compiler for it" >&2
         native=0
@@ -638,8 +649,16 @@ for abi in $ABIS; do
     fi
     entry=
     [ "$native" = 0 ] || entry=-Dsalam_app_main=main
-    "$CC" $OPT -fPIC $entry -c "$MOBILE/host/android/salam_host.c" -o "$work/obj/salam_host.o"
-    "$CC" $OPT -fPIC -c "$MOBILE/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
+    if [ ! -d "$NDK" ]; then
+        [ -f "$PACK/host/$abi/salam_host.o" ] || {
+            echo "build-android-app: $PACK has no host objects for $abi" >&2
+            exit 1
+        }
+        cp "$PACK/host/$abi/salam_host.o" "$PACK/host/$abi/salam_host_common.o" "$work/obj/"
+    else
+        "$CC" $OPT -fPIC $entry -c "$MOBILE/host/android/salam_host.c" -o "$work/obj/salam_host.o"
+        "$CC" $OPT -fPIC -c "$MOBILE/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
+    fi
     if [ "$native" = 0 ]; then
         "$CC" -shared -o "$lib/libsalamapp.so" "$work"/obj/*.o -landroid -llog -lm -ldl \
             -Wl,--gc-sections -Wl,-z,max-page-size=16384 $LDOPT
@@ -651,7 +670,7 @@ for abi in $ABIS; do
                 --link-object="$work/obj/salam_host.o" --link-object="$work/obj/salam_host_common.o" --output="$lib/libsalamapp.so" --log-level=warn
         )
         rm -f "$lib"/*.h
-        [ "$STRIP" = 0 ] || "$BIN/llvm-strip" --strip-unneeded "$lib/libsalamapp.so"
+        [ "$STRIP" = 0 ] || [ ! -d "$NDK" ] || "$BIN/llvm-strip" --strip-unneeded "$lib/libsalamapp.so"
     fi
     echo "built $lib/libsalamapp.so ($(wc -c <"$lib/libsalamapp.so" | tr -d ' ') bytes)"
     IFS=,

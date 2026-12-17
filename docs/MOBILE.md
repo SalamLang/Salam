@@ -15,6 +15,13 @@ in `ANDROID_HOME`, `ANDROID_SDK_ROOT` or the folder Android Studio uses. An
 unpacked NDK download with `ANDROID_NDK_HOME` set is enough. Without `adb`,
 copy `app.apk` to the phone and open it to install it.
 
+With `--native` no NDK is needed when the release folder has
+`mobile/android-sysroot` (or `SALAM_ANDROID_SYSROOT` names such a folder): it
+holds the C library stubs, start files, compiler runtime and prebuilt host
+objects, about 2.5 MB. `tools/bash/stage-android-sysroot.sh OUT [NDK]` makes it
+from an NDK. Apps that use SQLite or another C package, and the x86 ABI, still
+need the NDK.
+
 A debug key is made on the first build and kept in `~/.salam/android`. Keep it:
 a phone only updates an app that is signed with the same key. `--key KEY.pem
 --cert CERT.pem` sign with your own key (RSA or P-256, not encrypted). Such a
@@ -65,7 +72,7 @@ emulator and starts it. Other options:
 | `--release --keystore my.jks --keystore-pass P --key-alias A` | release APK signed with a Java keystore (Gradle) |
 | `--gradle` | build with Gradle instead of the Salam packager |
 | `--aab` | App Bundle for Google Play |
-| `--native` | build the program's code with Salam's native backend and built-in linker; the NDK still compiles the C host and provides the stubs (arm64-v8a, armeabi-v7a, x86_64; x86 keeps the NDK compiler) |
+| `--native` | build the program's code with Salam's native backend and built-in linker; the C host and the stubs come from the NDK or from `mobile/android-sysroot` (arm64-v8a, armeabi-v7a, x86_64; x86 keeps the NDK compiler) |
 
 Ready made apps that use the camera, files, biometrics, permissions and device
 details are in [examples/mobile](../examples/mobile/README.md).

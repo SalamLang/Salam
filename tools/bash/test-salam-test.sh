@@ -138,6 +138,10 @@ mkdir multi
 printf '// EXPECT: alpha\n// EXPECT: beta\nfunc main:\n    println "x"\nend\n' >multi/two.test.salam
 step test multi --format=json
 step test multi --format=teamcity
+mkdir big
+printf 'func test_big():\n    repeat 40000 in i:\n        println "line ", i\n    end\n    testing.AssertEqInt(1, 1)\nend\n' >big/big_test.salam
+"$salam" test big --format=json >"$work/big.json" 2>&1
+printf 'big json: exit %s, %s events, %s bytes of output\n' "$?" "$(grep -c '"event"' "$work/big.json")" "$(grep '"event":"output"' "$work/big.json" | wc -c | tr -d ' ')"
 mkdir subs
 {
     printf 'func test_parent():\n    testing.Run("one", ():\n        testing.AssertEqInt(1, 1)\n    end)\n'

@@ -47,6 +47,13 @@ mut _tdepth := 0
 mut _tcleanups := Vector {} as Vector<func ()>
 mut _ttemps := Vector {} as Vector<str>
 mut _ttemp_n := 0
+mut _lon := false
+mut _ldone := false
+mut _ln := 0 as i64
+mut _li := 0 as i64
+mut _lstart := 0 as i64
+mut _biter := 0 as i64
+mut _breset := false
 
 
 func where_at(): str:
@@ -221,6 +228,10 @@ end
 
 func reset_test(line: int):
     _tline = line
+    _lon = false
+    _ldone = false
+    _breset = false
+    _biter = 0
     _tskipped = false
     _tskip_reason = ""
     _tthrown = 0
@@ -245,6 +256,43 @@ func temp_name(base: str, k: int): str:
         name += "-" + conv.FormatInt(k as i64)
     end
     ret name
+end
+
+func bench_tick(): bool:
+    if _breset:
+        _biter = time.MonoNanos()
+    end
+    if _ldone:
+        _ldone = false
+        ret true
+    end
+    ret false
+end
+
+func grow_runs(n: i64, elapsed: i64): i64:
+    mut next := n * 2
+    if elapsed > 0:
+        want := n * 120000000 / elapsed
+        if want > next:
+            next = want
+        end
+        if next > n * 100:
+            next = n * 100
+        end
+    end
+    ret next
+end
+
+func golden_path(name: str): str:
+    mut cut := -1
+    repeat str.Len(_tfile) in i:
+        c := _tfile[i] as int
+        if c == 47 or c == 92:
+            cut = i
+        end
+    end
+    dir := cut >= 0 ? _tfile.Substr(0, cut) : "."
+    ret dir + "/testdata/" + name + ".golden"
 end
 
 func filter_part(depth: int): str:
@@ -560,6 +608,78 @@ pub func AssertNotContains(hay: str, needle: str, msg: str = ""):
         ret
     end
     report(with_label(msg, "string contains " + quote(needle) + ": got " + quote(hay)))
+end
+
+@en "Loop"
+@fa "حلقه محک"
+pub func Loop(): bool:
+    if not _lon:
+        _lon = true
+        _ldone = false
+        _ln = 1
+        _li = 0
+        _lstart = time.MonoNanos()
+    end
+    if _li < _ln:
+        _li++
+        ret true
+    end
+    elapsed := time.MonoNanos() - _lstart
+    if elapsed >= 100000000 or _ln >= 1000000000:
+        bench_report(_ln, elapsed)
+        _lon = false
+        _ldone = true
+        ret false
+    end
+    _ln = grow_runs(_ln, elapsed)
+    _li = 1
+    _lstart = time.MonoNanos()
+    ret true
+end
+
+@en "BenchReset"
+@fa "بازنشانی زمان محک"
+pub func BenchReset():
+    now := time.MonoNanos()
+    if _lon:
+        _lstart = now
+        ret
+    end
+    _breset = true
+    if _biter > 0:
+        _bstart += now - _biter
+    end
+    _biter = now
+end
+
+@en "AssertGolden"
+@fa "ادعای خروجی مرجع"
+pub func AssertGolden(name: str, got: str):
+    path := golden_path(name)
+    if str.Equals(os.Env("SALAM_TEST_UPDATE"), "1"):
+        dir := path.Substr(0, str.Len(path) - str.Len(name) - 8)
+        _m := os.MkdirAll(dir)
+        if os.WriteFile(path, got) >= 0:
+            _tpass++
+        else:
+            report("golden " + path + ": cannot write the file")
+        end
+        ret
+    end
+    if not os.Exists(path):
+        report("golden " + path + " is missing; run salam test --update to create it")
+        ret
+    end
+    want := os.ReadFile(path)
+    if got == want:
+        _tpass++
+        ret
+    end
+    if str.Contains(got, "\n") or str.Contains(want, "\n"):
+        report(line_diff("golden " + path + " differs", got, want))
+        ret
+    end
+    report("golden " + path + " differs: got " + quote(got) + " want " + quote(want))
 end
 
 @en "Fail"
@@ -909,6 +1029,9 @@ end
 @en "BenchMore"
 @fa "محک ادامه دارد"
 pub func BenchMore(): bool:
+    if bench_tick():
+        ret false
+    end
     if _bi < _bn:
         _bi++
         ret true

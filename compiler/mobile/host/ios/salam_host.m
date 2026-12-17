@@ -25,7 +25,11 @@
 
 #include "../common/salam_host_common.h"
 
+#ifdef SALAM_NATIVE_PROGRAM
+extern int salam_app_main(int argc, char **argv) __asm__("_main");
+#else
 extern int salam_app_main(int argc, char **argv);
+#endif
 
 @class SalamView;
 
@@ -2254,7 +2258,11 @@ const char *salam_host_clip_get(void)
     return buf;
 }
 
+#ifdef SALAM_NATIVE_PROGRAM
+int salam_host_main(int argc, char *argv[])
+#else
 int main(int argc, char *argv[])
+#endif
 {
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([SalamDelegate class]));

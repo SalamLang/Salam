@@ -45,8 +45,11 @@ With `--spelling=warn` the same finding is the warning W175 and the call still
 compiles. E175 is not used for this: it already means a layout `if` that mixes
 style attributes with elements.
 
-Methods the compiler builds in, such as `len` and `trim` on a `str`, keep their
-own lowercase names and are not reported.
+The methods the compiler builds in on `str`, arrays and slices (`len`, `trim`,
+`to_int`, `starts_with` and the rest) are reported too when written in
+snake_case. They are always the warning W175, never an error, so programs that
+used them keep building; `salam check --fix` renames them and `--spelling=off`
+silences them. A method of your own with the same name is not reported.
 
 `--spelling=MODE` controls it:
 

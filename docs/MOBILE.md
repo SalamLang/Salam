@@ -12,10 +12,41 @@ so the first such build makes `~/.salam/android/debug-rsa.pem` (about a
 minute). With `--native` the program is linked against C library stubs for the
 lowest level you ask for, so a function that did not exist yet on that Android
 version is reported at build time instead of crashing the app on the phone;
-levels 14 to 20 use the Android 4.0 set (`compiler/mobile/android`). With the NDK installed this check needs the staged folder: run `tools/bash/stage-android-sysroot.sh DIR [NDK_FOLDER]` once and set `SALAM_ANDROID_SYSROOT=DIR` (a release folder already has `mobile/android-sysroot`, which is picked up). Without it the NDK stubs are used, which start at level 21. x86 is built natively only when both `--min-sdk` and `--target-sdk` are below 23, since it needs text relocations; otherwise the NDK compiler builds it, and that is not possible below level 21. Before Android 5.0 the keyboard height is not reported to the page, because the host window does not resize. The
-64-bit ABIs only exist from level 21, and they are built for 21 or higher
-whatever `--min-sdk` says. Checked on emulators for Android 4.0.4 (API 15,
-x86) and 5.0 (API 21, x86_64); ARM phones before 7.0 were not tried.
+levels 14 to 20 use the Android 4.0 set (`compiler/mobile/android`).
+
+Where those stubs come from, first match wins:
+
+1. `SALAM_ANDROID_SYSROOT`, when it is set.
+2. A staged folder next to the compiler: `mobile/android-sysroot` in a
+   release, `compiler/mobile/android-sysroot` in a source checkout, or the
+   cache folder `~/.cache/salam/android-sysroot`.
+3. With the NDK installed and none of those present, the build script makes
+   the Android 4.0 stubs from the NDK once, into that cache folder (a few
+   seconds), so no setting is needed.
+
+Without any of them, `salam build` warns that it links against the NDK stubs,
+which start at level 21.
+
+Limits:
+
+- The 64-bit ABIs only exist from level 21, so they are built for 21 or
+  higher whatever `--min-sdk` says.
+- x86 is built natively only when both `--min-sdk` and `--target-sdk` are
+  below 23, since it needs text relocations; otherwise the NDK compiler builds
+  it, and that is not possible below level 21.
+- Before Android 5.0 the keyboard height is not reported to the page, because
+  the host window does not resize.
+
+SQLite works at every level and with no NDK: the staged folder carries it,
+compiled once per ABI for the lowest level that ABI runs on (14 for
+armeabi-v7a and x86, 21 for the 64-bit ABIs), with no text relocations and
+checked against the C library of that level. The one call it needs that
+Android 4.0 lacks, `mmap64`, comes from the small compatibility object linked
+into every app below level 21. SQLite is the only standard package with C
+sources that runs on Android; the others link desktop system libraries.
+
+Checked on emulators for Android 4.0.4 (API 15, x86) and 5.0 (API 21,
+x86_64); ARM phones before 7.0 were not tried.
 
 ## Build and run
 
@@ -30,10 +61,12 @@ copy `app.apk` to the phone and open it to install it.
 
 With `--native` no NDK is needed when the release folder has
 `mobile/android-sysroot` (or `SALAM_ANDROID_SYSROOT` names such a folder): it
-holds the C library stubs, start files, compiler runtime and prebuilt host
-objects, about 2.5 MB. `tools/bash/stage-android-sysroot.sh OUT [NDK]` makes it
-from an NDK. Apps that use SQLite or another C package, and the x86 ABI, still
-need the NDK.
+holds the C library stubs, start files, compiler runtime, prebuilt host
+objects and SQLite, about 8 MB. `tools/bash/stage-android-sysroot.sh OUT [NDK]`
+makes it from an NDK (`--no-sqlite` leaves SQLite out; with it, SQLite is
+downloaded once from sqlite.org). An app that uses `db.sqlite` builds from
+it with no NDK. The x86 ABI still needs the NDK unless `--min-sdk` and
+`--target-sdk` are both below 23.
 
 A debug key is made on the first build and kept in `~/.salam/android`. Keep it:
 a phone only updates an app that is signed with the same key. `--key KEY.pem

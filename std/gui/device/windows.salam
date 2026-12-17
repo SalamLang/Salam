@@ -1,0 +1,364 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package device
+
+if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
+    import gui.notify
+    import mem
+    import str
+
+    extern:
+        func LoadLibraryW(name: void*): void*
+        func GetProcAddress(module: void*, name: str): void*
+        func MultiByteToWideChar(
+            code_page: u32, flags: u32, text: str, length: i32, wide: void*, wide_len: i32
+        ): i32
+        func WideCharToMultiByte(
+            code_page: u32,
+            flags: u32,
+            wide: void*,
+            wide_len: i32,
+            out: void*,
+            out_len: i32,
+            def: void*,
+            used: void*
+        ): i32
+    end
+
+    func _w_wide(text: str): void*:
+        n := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, null, 0 as i32)
+        buf := mem.AllocateZeroed(((n + 1) * 2) as u64)
+        _w := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, buf, n + 1)
+        ret buf
+    end
+
+    func _w_utf8(wide: void*): str:
+        if wide == null:
+            ret ""
+        end
+        n := WideCharToMultiByte(65001 as u32, 0 as u32, wide, -1 as i32, null, 0 as i32, null, null)
+        if n <= 1:
+            ret ""
+        end
+        buf := mem.AllocateZeroed((n + 1) as u64)
+        _w := WideCharToMultiByte(65001 as u32, 0 as u32, wide, -1 as i32, buf, n, null, null)
+        ret buf as str
+    end
+
+    func _w_proc(library: str, name: str): void*:
+        wide := _w_wide(library)
+        module := LoadLibraryW(wide)
+        mem.Free(wide)
+        if module == null:
+            ret null
+        end
+        ret GetProcAddress(module, name)
+    end
+
+    func _w_hkey(local_machine: bool): void*:
+        ret (local_machine ? -2147483646 as i64 : -2147483647 as i64) as void*
+    end
+
+    func _w_reg_text(local_machine: bool, path: str, name: str): str:
+        p := _w_proc("advapi32.dll", "RegGetValueW")
+        if p == null:
+            ret ""
+        end
+        f := p as extern stdcall func (void*, void*, void*, u32, void*, void*, u32*) i32
+        key := _w_wide(path)
+        value := _w_wide(name)
+        buf := mem.AllocateZeroed(1026 as u64)
+        size_cell := mem.AllocateZeroed(4 as u64) as u32*
+        size_cell[0] = 1024 as u32
+        rc := f(_w_hkey(local_machine), key, value, 0x2 as u32, null, buf, size_cell)
+        out := rc == 0 ? _w_utf8(buf) : ""
+        mem.Free(key)
+        mem.Free(value)
+        mem.Free(buf)
+        mem.Free(size_cell as void*)
+        ret out
+    end
+
+    func _w_reg_dword(path: str, name: str, fallback: int): int:
+        p := _w_proc("advapi32.dll", "RegGetValueW")
+        if p == null:
+            ret fallback
+        end
+        f := p as extern stdcall func (void*, void*, void*, u32, void*, void*, u32*) i32
+        key := _w_wide(path)
+        value := _w_wide(name)
+        cell := mem.AllocateZeroed(8 as u64) as u32*
+        size_cell := mem.AllocateZeroed(4 as u64) as u32*
+        size_cell[0] = 4 as u32
+        rc := f(_w_hkey(false), key, value, 0x10 as u32, null, cell as void*, size_cell)
+        out := rc == 0 ? cell[0] as int : fallback
+        mem.Free(key)
+        mem.Free(value)
+        mem.Free(cell as void*)
+        mem.Free(size_cell as void*)
+        ret out
+    end
+
+    func _w_version(): str:
+        p := _w_proc("ntdll.dll", "RtlGetVersion")
+        if p == null:
+            ret ""
+        end
+        f := p as extern stdcall func (void*) i32
+        info := mem.AllocateZeroed(284 as u64) as u32*
+        info[0] = 276 as u32
+        mut out := ""
+        if f(info as void*) == 0:
+            out = str.FromInt(info[1] as i64) + "." + str.FromInt(info[2] as i64) + "." +
+                str.FromInt(info[3] as i64)
+        end
+        mem.Free(info as void*)
+        ret out
+    end
+
+    func _w_language(): str:
+        p := _w_proc("kernel32.dll", "GetUserDefaultLocaleName")
+        if p == null:
+            ret "en"
+        end
+        f := p as extern stdcall func (void*, i32) i32
+        buf := mem.AllocateZeroed(256 as u64)
+        n := f(buf, 85 as i32)
+        out := n > 0 ? _w_utf8(buf) : "en"
+        mem.Free(buf)
+        ret out
+    end
+
+    func _w_languages(): str:
+        p := _w_proc("kernel32.dll", "GetUserPreferredUILanguages")
+        if p == null:
+            ret _w_language()
+        end
+        f := p as extern stdcall func (u32, u32*, void*, u32*) i32
+        count := mem.AllocateZeroed(4 as u64) as u32*
+        room := mem.AllocateZeroed(4 as u64) as u32*
+        room[0] = 1024 as u32
+        buf := mem.AllocateZeroed(2056 as u64)
+        mut out := Vector {} as Vector<str>
+        if f(0x8 as u32, count, buf, room) != 0:
+            mut at := buf as i64
+            until (at as u16*)[0] != (0 as u16):
+                one := _w_utf8(at as void*)
+                if one.Len() == 0:
+                    break
+                end
+                out.Push(one)
+                until (at as u16*)[0] != (0 as u16):
+                    at += 2 as i64
+                end
+                at += 2 as i64
+            end
+        end
+        mem.Free(buf)
+        mem.Free(count as void*)
+        mem.Free(room as void*)
+        if out.Len() == 0:
+            out.Free()
+            ret _w_language()
+        end
+        joined := str.Join(out, ",")
+        out.Free()
+        ret joined
+    end
+
+    func _w_timezone(): str:
+        icu := _w_proc("icu.dll", "ucal_getDefaultTimeZone")
+        if icu != null:
+            f := icu as extern func (void*, i32, i32*) i32
+            buf := mem.AllocateZeroed(260 as u64)
+            status := mem.AllocateZeroed(4 as u64) as i32*
+            n := f(buf, 128 as i32, status)
+            ok := n > 0 and status[0] <= (0 as i32)
+            out := ok ? _w_utf8(buf) : ""
+            mem.Free(buf)
+            mem.Free(status as void*)
+            if out.Len() > 0:
+                ret out
+            end
+        end
+        p := _w_proc("kernel32.dll", "GetDynamicTimeZoneInformation")
+        if p == null:
+            ret "UTC"
+        end
+        g := p as extern stdcall func (void*) u32
+        info := mem.AllocateZeroed(448 as u64)
+        rc := g(info)
+        name := rc != (0xFFFFFFFF as u32) ? _w_utf8(((info as i64) + (172 as i64)) as void*) : ""
+        mem.Free(info)
+        ret name.Len() > 0 ? name : "UTC"
+    end
+
+    func _w_density(): str:
+        p := _w_proc("user32.dll", "GetDpiForSystem")
+        if p == null:
+            ret "1"
+        end
+        f := p as extern stdcall func () u32
+        dpi := f() as int
+        if dpi <= 0:
+            ret "1"
+        end
+        ret str.FromFloat(dpi as f64 / 96.0)
+    end
+
+    func _w_power(): u8*:
+        status := mem.AllocateZeroed(16 as u64) as u8*
+        p := _w_proc("kernel32.dll", "GetSystemPowerStatus")
+        if p == null:
+            status[1] = 255 as u8
+            ret status
+        end
+        f := p as extern stdcall func (void*) i32
+        if f(status as void*) == 0:
+            status[1] = 255 as u8
+        end
+        ret status
+    end
+
+    func _w_consent(store: str): int:
+        base := "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\" + store
+        if _w_reg_text(true, base, "Value") == "Deny" or _w_reg_text(false, base, "Value") == "Deny" or
+            _w_reg_text(false, base + "\\NonPackaged", "Value") == "Deny":
+            ret 2
+        end
+        ret 1
+    end
+
+    func _dk_platform(): str:
+        ret "windows"
+    end
+
+    func _dk_info(key: str): str:
+        if key == "os":
+            ret "Windows"
+        end
+        if key == "os_version":
+            ret _w_version()
+        end
+        if key == "model":
+            ret _w_reg_text(true, "HARDWARE\\DESCRIPTION\\System\\BIOS", "SystemProductName")
+        end
+        if key == "language":
+            ret _w_language()
+        end
+        if key == "languages":
+            ret _w_languages()
+        end
+        if key == "timezone":
+            ret _w_timezone()
+        end
+        if key == "density":
+            ret _w_density()
+        end
+        ret ""
+    end
+
+    func _dk_live_info(key: str): str:
+        if key == "dark":
+            light := _w_reg_dword(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme", 1
+            )
+            ret light == 0 ? "1" : "0"
+        end
+        status := _w_power()
+        flag := status[1] as int
+        percent := status[2] as int
+        line := status[0] as int
+        mem.Free(status as void*)
+        has_battery := flag != 128 and flag != 255 and percent != 255
+        if key == "battery":
+            ret has_battery ? str.FromInt(percent as i64) : "-1"
+        end
+        ret has_battery and line == 1 ? "1" : "0"
+    end
+
+    func _dk_network(): int:
+        best := _w_proc("iphlpapi.dll", "GetBestInterface")
+        entry := _w_proc("iphlpapi.dll", "GetIfEntry")
+        if best == null or entry == null:
+            ret 4
+        end
+        pick := best as extern stdcall func (u32, u32*) u32
+        read := entry as extern stdcall func (void*) u32
+        index := mem.AllocateZeroed(4 as u64) as u32*
+        if pick(0x08080808 as u32, index) != (0 as u32):
+            mem.Free(index as void*)
+            ret 0
+        end
+        row := mem.AllocateZeroed(1024 as u64) as u32*
+        row[128] = index[0]
+        mem.Free(index as void*)
+        mut kind := 4
+        if read(row as void*) == (0 as u32):
+            iftype := row[129] as int
+            if iftype == 71:
+                kind = 1
+            else iftype == 243 or iftype == 244:
+                kind = 2
+            else iftype == 6:
+                kind = 3
+            end
+        end
+        mem.Free(row as void*)
+        ret kind
+    end
+
+    func _dk_notify_show(id: int, title: str, body: str): bool:
+        mut note := notify.Text(title, body)
+        note.id = "device-" + str.FromInt(id as i64)
+        shown := notify.Show(note)
+        ret shown.Len() > 0
+    end
+
+    func _dk_notify_close(id: int): bool:
+        ret notify.Close("device-" + str.FromInt(id as i64))
+    end
+
+    func _dk_open(url: str): bool:
+        p := _w_proc("shell32.dll", "ShellExecuteW")
+        if p == null:
+            ret false
+        end
+        f := p as extern stdcall func (void*, void*, void*, void*, void*, i32) void*
+        verb := _w_wide("open")
+        target := _w_wide(url)
+        result := f(null, verb, target, null, null, 1 as i32)
+        mem.Free(verb)
+        mem.Free(target)
+        ret (result as i64) > (32 as i64)
+    end
+
+    func _dk_settings(): bool:
+        ret _dk_open("ms-settings:")
+    end
+
+    func _dk_keep_awake(enable: bool): bool:
+        p := _w_proc("kernel32.dll", "SetThreadExecutionState")
+        if p == null:
+            ret false
+        end
+        f := p as extern stdcall func (u32) u32
+        flags := enable ? 0x80000003 as u32 : 0x80000000 as u32
+        ret f(flags) != (0 as u32)
+    end
+
+    func _dk_media_permission(camera: bool): int:
+        ret _w_consent(camera ? "webcam" : "microphone")
+    end
+end

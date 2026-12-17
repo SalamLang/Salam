@@ -1,0 +1,350 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package device
+
+if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM_OS_WINDOWS or (SALAM_OS_MAC and not defined(SALAM_OS_IOS))):
+    import filepath
+    import mem
+    import os
+    import os.desktop.paths
+    import os.process
+    import os.secret
+    import str
+    import sync
+
+    mut _dk_lock := sync.Mutex {}
+    mut _dk_jobs := HashMap {} as HashMap<int, i64>
+    mut _dk_info_cache := HashMap {} as HashMap<str, str>
+    mut _dk_app := ""
+    mut _dk_asked_location := false
+    mut _dk_asked_photo := false
+
+    struct _DkJob:
+        pub id: int = 0
+        pub ms: int = 0
+        pub cancel: i64* = null
+        pub title: str = ""
+        pub body: str = ""
+    end
+
+    func _dk_app_id(): str:
+        if _dk_app.Len() > 0:
+            ret _dk_app
+        end
+        args := os.Args()
+        mut name := "salam-app"
+        if args.Len() > 0 and args.Get(0).Len() > 0:
+            base := filepath.Base(args.Get(0))
+            if base.Len() > 4 and str.EndsWith(str.Lower(base), ".exe"):
+                name = base.Substr(0, base.Len() - 4)
+            else base.Len() > 0:
+                name = base
+            end
+            if name.StartsWith("salam-run-"):
+                name = "salam-run"
+            end
+        end
+        args.Free()
+        _dk_app = str.Clone(name)
+        ret _dk_app
+    end
+
+    func _dk_run(cmd: str, args: Vector<str>): int:
+        mut p := process.StartCaptured(cmd, args)
+        if p.pid <= 0:
+            process.Cleanup(p)
+            ret -1
+        end
+        code := process.Wait(p)
+        process.Cleanup(p)
+        ret code
+    end
+
+    func _dk_output(cmd: str, args: Vector<str>): str:
+        mut p := process.StartCaptured(cmd, args)
+        if p.pid <= 0:
+            process.Cleanup(p)
+            ret ""
+        end
+        code := process.Wait(p)
+        out := process.ReadStdout(p)
+        process.Cleanup(p)
+        if code != 0:
+            ret ""
+        end
+        ret out
+    end
+
+    func _dk_ensure(path: str): str:
+        if path.Len() > 0 and not os.IsDir(path):
+            _made := os.MkdirAll(path)
+        end
+        ret path
+    end
+
+    func _dk_locked():
+        if _dk_lock.handle == null:
+            _dk_lock = sync.NewMutex()
+        end
+    end
+
+    func _dk_job_run(job: _DkJob*):
+        j := job[0]
+        mut left := j.ms
+        until left > 0 and atomic_load(j.cancel) == 0:
+            step := left > 500 ? 500 : left
+            sync.SleepMs(step)
+            left -= step
+        end
+        if atomic_load(j.cancel) == 0:
+            _shown := _dk_notify_show(j.id, j.title, j.body)
+        end
+        mem.Free(j.title as void*)
+        mem.Free(j.body as void*)
+        mem.Free(job as void*)
+    end
+
+    func _dk_cancel_job(id: int): bool:
+        _dk_locked()
+        sync.Lock(_dk_lock)
+        mut found := false
+        if _dk_jobs.Has(id):
+            cell := _dk_jobs.Get(id) as i64*
+            atomic_store(cell, 1 as i64)
+            _gone := _dk_jobs.Remove(id)
+            found = true
+        end
+        sync.Unlock(_dk_lock)
+        ret found
+    end
+
+    func _dk_schedule(id: int, title: str, body: str, ms: int): bool:
+        _cancelled := _dk_cancel_job(id)
+        cell := mem.AllocateZeroed(8 as u64) as i64*
+        job := mem.AllocateZeroed(size(_DkJob) as u64) as _DkJob*
+        job[0] = _DkJob {
+            id = id,
+            ms = ms,
+            cancel = cell,
+            title = str.Clone(title),
+            body = str.Clone(body)
+        }
+        sync.Lock(_dk_lock)
+        _dk_jobs.Put(id, cell as i64)
+        sync.Unlock(_dk_lock)
+        t := spawn(_dk_job_run, job)
+        if t == 0:
+            _again := _dk_cancel_job(id)
+            ret false
+        end
+        ret true
+    end
+
+    func _dk_pct(text: str): str:
+        hex := "0123456789ABCDEF"
+        mut b := str.NewBuilder()
+        bytes := text as u8*
+        repeat text.Len() in i:
+            c := bytes[i] as int
+            plain := (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or
+                c == 46 or c == 95 or c == 126
+            if plain:
+                str.BufAppendChar(b, c)
+            else:
+                str.BufAppendChar(b, 37)
+                str.BufAppendChar(b, (hex as u8*)[c / 16] as int)
+                str.BufAppendChar(b, (hex as u8*)[c % 16] as int)
+            end
+        end
+        out := str.BufStr(b)
+        str.BufFree(b)
+        ret out
+    end
+
+    func _os_platform(): str:
+        ret _dk_platform()
+    end
+
+    func _os_can_share(): bool:
+        ret true
+    end
+
+    func _os_share(text: str, url: str): bool:
+        if url.Len() > 0:
+            ret _dk_open(url)
+        end
+        ret _dk_open("mailto:?body=" + _dk_pct(text))
+    end
+
+    func _os_can_vibrate(): bool:
+        ret false
+    end
+
+    func _os_vibrate(_ms: int): bool:
+        ret false
+    end
+
+    func _os_haptic(_kind: int): bool:
+        ret false
+    end
+
+    func _os_path(kind: int): str:
+        ret match kind:
+            0: _dk_ensure(paths.AppDataDir(_dk_app_id())) end
+            1: _dk_ensure(paths.AppCacheDir(_dk_app_id())) end
+            2: paths.DocumentsDir() end
+            else: os.TempDir() end
+        end
+    end
+
+    func _os_secure_set(key: str, value: str): bool:
+        ret secret.Set(_dk_app_id(), key, value)
+    end
+
+    func _os_secure_get(key: str): str:
+        ret secret.Get(_dk_app_id(), key)
+    end
+
+    func _os_secure_delete(key: str): bool:
+        ret secret.Delete(_dk_app_id(), key)
+    end
+
+    func _os_info(key: str): str:
+        if key == "dark" or key == "battery" or key == "charging":
+            ret _dk_live_info(key)
+        end
+        if key == "app_version" or key == "build":
+            ret ""
+        end
+        if _dk_info_cache.Has(key):
+            ret _dk_info_cache.Get(key)
+        end
+        value := _dk_info(key)
+        _dk_info_cache.Put(str.Clone(key), value)
+        ret value
+    end
+
+    func _os_network(): int:
+        ret _dk_network()
+    end
+
+    func _os_launch_url(): str:
+        ret ""
+    end
+
+    func _os_take_url(): str:
+        ret ""
+    end
+
+    func _os_open_settings(): bool:
+        ret _dk_settings()
+    end
+
+    func _os_screen(what: int, value: int): int:
+        if what == 0:
+            ret _dk_keep_awake(value != 0) ? 1 : 0
+        end
+        ret -1
+    end
+
+    func _os_auth_available(): bool:
+        ret false
+    end
+
+    func _os_auth_request(_reason: str): bool:
+        ret false
+    end
+
+    func _os_auth_state(): int:
+        ret 0
+    end
+
+    func _os_perm_state(name: str): int:
+        if name == "notifications":
+            ret 1
+        end
+        if name == "camera" or name == "microphone":
+            ret _dk_media_permission(name == "camera")
+        end
+        ret 2
+    end
+
+    func _os_perm_request(name: str): bool:
+        ret _os_perm_state(name) == 1
+    end
+
+    func _os_notify(id: int, title: str, body: str, delay_ms: int): bool:
+        if delay_ms <= 0:
+            ret _dk_notify_show(id, title, body)
+        end
+        _dk_locked()
+        ret _dk_schedule(id, title, body, delay_ms)
+    end
+
+    func _os_notify_cancel(id: int): bool:
+        pending := _dk_cancel_job(id)
+        closed := _dk_notify_close(id)
+        ret pending or closed
+    end
+
+    func _os_location_request(): bool:
+        _dk_asked_location = true
+        ret false
+    end
+
+    func _os_location_state(): int:
+        ret _dk_asked_location ? 3 : 0
+    end
+
+    func _os_location(): Location:
+        ret Location {}
+    end
+
+    func _os_photo_request(_camera: bool): bool:
+        _dk_asked_photo = true
+        ret false
+    end
+
+    func _os_photo_state(): int:
+        ret _dk_asked_photo ? 3 : 0
+    end
+
+    func _os_photo_path(): str:
+        ret ""
+    end
+
+    func _os_contacts(): str:
+        ret ""
+    end
+
+    func _os_bt_state(): int:
+        ret 1
+    end
+
+    func _os_bt_scan(_seconds: int): bool:
+        ret false
+    end
+
+    func _os_bt_stop(): bool:
+        ret false
+    end
+
+    func _os_bt_scanning(): bool:
+        ret false
+    end
+
+    func _os_bt_devices(): str:
+        ret ""
+    end
+end

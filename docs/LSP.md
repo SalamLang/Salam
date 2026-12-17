@@ -59,9 +59,13 @@ supported yet and is refused.
 
 While the server is still indexing the workspace, rename is refused, because it
 could not yet see every use. With `index` set to `false`, or in a workspace with
-more than `indexMaxFiles` Salam files, only the open files and the files they
-include are renamed, so open every file that uses the symbol first and check the
-project afterwards.
+more than `indexMaxFiles` Salam files, there is no index, so rename reads the
+workspace when you ask for it: every closed file that mentions the name is
+analyzed before the edit is built. It is refused, with the reason, when more
+than 40 closed files mention the name, when the workspace has more than 20000
+Salam files, or when one of those files cannot be analyzed. Variables declared
+inside a function need no search, and for a declaration without `pub` only its
+own folder is read.
 
 ### Extract function
 

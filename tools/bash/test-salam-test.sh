@@ -253,6 +253,7 @@ printf 'func test_extra():\n    testing.AssertEqInt(2, 2)\nend\n' >proj/extra_te
 (
     cd proj || exit 1
     step test --list
+    step test --list --format=teamcity
     step test
     step test other_test.salam --list
     step test tests/slow/b_test.salam

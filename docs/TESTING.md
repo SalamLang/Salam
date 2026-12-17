@@ -247,6 +247,7 @@ test can rewrite its own golden files. Read the diff before you commit it.
 | `--update` | Rewrite `.out`, `.err` and `// EXPECT:` lines from the actual output (see Golden files) |
 | `--verbose` | Also print the `=== RUN` and `--- PASS` lines and the output of passing tests and programs |
 | `--bench` | Run the `bench_` functions instead of the tests and print `ns/op` for each (see Benchmarks) |
+| `--benchtime=DURATION` | With `--bench`, run each benchmark for about this long (`2s`, `500ms`, `1.5s`; default `100ms`) |
 | `--cover` | Count how often each statement line of the included source files runs and print the lines that never did (see Coverage) |
 | `--cover-out=FILE` | With `--cover`, also write an lcov file |
 | `--timeout=MS` | Deadline for each test file: starting the compiler and running the file, in milliseconds (default: no limit) |
@@ -591,7 +592,11 @@ func bench_sum():
 end
 ```
 
-`--run=NAME` picks benchmarks by name and
+`--benchtime=2s` makes each benchmark run for about two seconds instead of
+100 ms, which steadies the numbers of fast functions; it takes `ns`, `us`, `ms`,
+`s` and `m`, with a fraction if needed (`1.5s`). `--count=N` measures every
+benchmark N times in a row and prints a line for each run, so the spread is
+visible. `--run=NAME` picks benchmarks by name and
 `--format=teamcity` also emits a `buildStatisticValue` message per benchmark.
 Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
 (`vm`, `tree`) run the same code much slower.

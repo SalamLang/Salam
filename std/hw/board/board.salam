@@ -111,6 +111,14 @@ if not SALAM_FREESTANDING:
     mut _dht_q := Vector {} as Vector<int>
     mut _dht_pos := 0
     mut _links := HashMap {} as HashMap<int, int>
+    mut _hw_mode := -1
+    mut _gpio_be := 0
+    mut _err := ""
+    mut _uart_be := HashMap {} as HashMap<int, int>
+    mut _watch := HashMap {} as HashMap<int, int>
+    mut _events := Vector {} as Vector<int>
+    mut _event_ns := Vector {} as Vector<u64>
+    mut _edge_ns := 0 as u64
 end
 
 func _fit(pin: int): bool:
@@ -131,6 +139,130 @@ func _ensure():
         until _levels.Len() < MAX_PINS:
             _levels.Push(0)
             _modes.Push(0)
+        end
+    end
+    ret
+end
+
+func _note(text: str):
+    if not SALAM_FREESTANDING:
+        _err = text
+    end
+    ret
+end
+
+func _mode(): int:
+    if SALAM_FREESTANDING:
+        ret 2
+    else:
+        if _hw_mode < 0:
+            v := _os_env("SALAM_HW_SIM")
+            if v == "1":
+                _hw_mode = 1
+            else v == "0":
+                _hw_mode = 2
+            else:
+                _hw_mode = 0
+            end
+        end
+        ret _hw_mode
+    end
+end
+
+func _pick(r: int): int:
+    if r == 0:
+        ret 2
+    end
+    if r == 1 and _mode() == 0:
+        ret 1
+    end
+    if not SALAM_FREESTANDING:
+        _os_say(_err)
+    end
+    ret 3
+end
+
+func _gpio_use(): int:
+    if SALAM_FREESTANDING:
+        ret 2
+    else:
+        if _gpio_be == 0:
+            if _mode() == 1:
+                _gpio_be = 1
+            else:
+                _gpio_be = _pick(_os_gpio_open())
+            end
+        end
+        ret _gpio_be
+    end
+end
+
+func _line_ok(pin: int): bool:
+    lines := _os_gpio_lines()
+    if pin >= 0 and pin < lines:
+        ret true
+    end
+    _os_say(_os_line_range(pin, lines))
+    ret false
+end
+
+func _uart_use(port: int, baud: int): int:
+    if SALAM_FREESTANDING:
+        ret 2
+    else:
+        if _uart_be.Has(port) and baud <= 0:
+            ret _uart_be.Get(port)
+        end
+        mut b := 1
+        if _mode() != 1:
+            b = _pick(_os_uart_open(port, baud > 0 ? baud : 115200))
+        end
+        _uart_be.Put(port, b)
+        ret b
+    end
+end
+
+func _real_wait(us: u64):
+    target := time.MonoMicros() + us as i64
+    if us > 3000 as u64:
+        time.Sleep(((us - 2000 as u64) / 1000 as u64) as int)
+    end
+    until time.MonoMicros() < target:
+        continue
+    end
+end
+
+func _real_pulse(pin: int, level: int, timeout_us: u64): u64:
+    start := time.MonoMicros()
+    limit := timeout_us as i64
+    want := level != 0 ? 1 : 0
+    until _os_gpio_read(pin) == want:
+        if time.MonoMicros() - start > limit:
+            ret 0
+        end
+    end
+    until _os_gpio_read(pin) != want:
+        if time.MonoMicros() - start > limit:
+            ret 0
+        end
+    end
+    began := time.MonoMicros()
+    until _os_gpio_read(pin) == want:
+        if time.MonoMicros() - start > limit:
+            ret 0
+        end
+    end
+    ret (time.MonoMicros() - began) as u64
+end
+
+func _sim_edge(pin: int, before: int, after: int):
+    if not SALAM_FREESTANDING:
+        if before != after and _watch.Has(pin):
+            kind := after != 0 ? 1 : 2
+            if (_watch.Get(pin) & kind) != 0:
+                _events.Push(pin * 4 + kind)
+                _event_ns.Push(Micros() * 1000 as u64)
+            end
         end
     end
     ret
@@ -418,58 +550,144 @@ func _wire(pin: int):
     ret
 end
 
+@en "UseSimulator"
+@fa "استفاده از شبیه‌ساز"
+pub func UseSimulator():
+    if not SALAM_FREESTANDING:
+        _os_gpio_reset()
+        _os_uart_reset()
+        _hw_mode = 1
+        _gpio_be = 1
+        _uart_be.Free()
+        _uart_be = HashMap {} as HashMap<int, int>
+        _err = ""
+    end
+    ret
+end
+
+@en "UseDevice"
+@fa "استفاده از سخت‌افزار"
+pub func UseDevice():
+    if not SALAM_FREESTANDING:
+        _hw_mode = 2
+        _gpio_be = 0
+        _uart_be.Free()
+        _uart_be = HashMap {} as HashMap<int, int>
+    end
+    ret
+end
+
+@en "LastError"
+@fa "آخرین خطا"
+pub func LastError(): str:
+    if SALAM_FREESTANDING:
+        ret ""
+    else:
+        ret _err
+    end
+end
+
 @en "Simulated"
 @fa "شبیه‌سازی شده"
 pub func Simulated(): bool:
+    ret _gpio_use() == 1
+end
+
+@en "SetGpioChip"
+@fa "انتخاب تراشه پایه"
+pub func SetGpioChip(name: str): bool:
     if SALAM_FREESTANDING:
         ret false
     else:
-        ret true
+        _os_gpio_reset()
+        if _mode() != 1:
+            _gpio_be = 0
+        end
+        ret _os_gpio_set_chip(name)
+    end
+end
+
+@en "GpioChip"
+@fa "تراشه پایه"
+pub func GpioChip(): str:
+    if SALAM_FREESTANDING:
+        ret ""
+    else:
+        ret _os_gpio_chip()
     end
 end
 
 @en "GpioMode"
 @fa "حالت پایه"
 pub func GpioMode(pin: int, mode: int):
-    if not _fit(pin):
-        ret
-    end
     if SALAM_FREESTANDING:
-        salam_rt_gpio_mode(pin, mode)
-    else:
-        _ensure()
-        _modes.Set(pin, mode)
-        if mode == 2:
-            _levels.Set(pin, 1)
+        if _fit(pin):
+            salam_rt_gpio_mode(pin, mode)
         end
-        _wire(pin)
+    else:
+        b := _gpio_use()
+        if b == 2:
+            if _line_ok(pin):
+                _os_gpio_mode(pin, mode)
+            end
+        else b == 1 and _fit(pin):
+            _ensure()
+            before := _levels.Get(pin)
+            _modes.Set(pin, mode)
+            if mode == 2:
+                _levels.Set(pin, 1)
+            else mode == 3:
+                _levels.Set(pin, 0)
+            end
+            _sim_edge(pin, before, _levels.Get(pin))
+            _wire(pin)
+        end
     end
 end
 
 @en "GpioWrite"
 @fa "نوشتن پایه"
 pub func GpioWrite(pin: int, level: int):
-    if not _fit(pin):
-        ret
-    end
     if SALAM_FREESTANDING:
-        salam_rt_gpio_write(pin, level)
+        if _fit(pin):
+            salam_rt_gpio_write(pin, level)
+        end
     else:
-        _ensure()
-        _levels.Set(pin, level != 0 ? 1 : 0)
-        _wire(pin)
+        b := _gpio_use()
+        if b == 2:
+            if _line_ok(pin):
+                _os_gpio_write(pin, level != 0 ? 1 : 0)
+            end
+        else b == 1 and _fit(pin):
+            _ensure()
+            before := _levels.Get(pin)
+            _levels.Set(pin, level != 0 ? 1 : 0)
+            _sim_edge(pin, before, _levels.Get(pin))
+            _wire(pin)
+        end
     end
 end
 
 @en "GpioRead"
 @fa "خواندن پایه"
 pub func GpioRead(pin: int): int:
-    if not _fit(pin):
-        ret 0
-    end
     if SALAM_FREESTANDING:
+        if not _fit(pin):
+            ret 0
+        end
         ret salam_rt_gpio_read(pin)
     else:
+        b := _gpio_use()
+        if b == 2:
+            if not _line_ok(pin):
+                ret 0
+            end
+            r := _os_gpio_read(pin)
+            ret r < 0 ? 0 : r
+        end
+        if b != 1 or not _fit(pin):
+            ret 0
+        end
         _ensure()
         if pin == _ow_pin:
             ret _ow_level()
@@ -481,12 +699,94 @@ pub func GpioRead(pin: int): int:
     end
 end
 
+@en "GpioWaitEdge"
+@fa "انتظار لبه پایه"
+pub func GpioWaitEdge(pin: int, edges: int, timeout_ms: int): int:
+    if SALAM_FREESTANDING:
+        if not _fit(pin) or (edges & 3) == 0:
+            ret -1
+        end
+        t0 := salam_rt_micros()
+        limit := ((timeout_ms < 0 ? 0 : timeout_ms) as u64) * (1000 as u64)
+        mut last := salam_rt_gpio_read(pin)
+        until true:
+            v := salam_rt_gpio_read(pin)
+            if v != last:
+                last = v
+                kind := v != 0 ? 1 : 2
+                if (edges & kind) != 0:
+                    ret kind
+                end
+            end
+            if timeout_ms >= 0 and salam_rt_micros() - t0 >= limit:
+                ret 0
+            end
+        end
+    else:
+        if (edges & 3) == 0:
+            ret -1
+        end
+        b := _gpio_use()
+        if b == 2:
+            if not _line_ok(pin):
+                ret -1
+            end
+            ret _os_gpio_wait(pin, edges & 3, timeout_ms)
+        end
+        if b != 1 or not _fit(pin):
+            ret -1
+        end
+        _watch.Put(pin, edges & 3)
+        repeat _events.Len() in i:
+            e := _events.Get(i)
+            if e / 4 == pin:
+                _events.RemoveAt(i)
+                _edge_ns = _event_ns.RemoveAt(i)
+                ret e % 4
+            end
+        end
+        if timeout_ms > 0:
+            _clock += (timeout_ms as u64) * (1000 as u64)
+        end
+        ret 0
+    end
+end
+
+@en "GpioEdgeNanos"
+@fa "زمان لبه پایه"
+pub func GpioEdgeNanos(): u64:
+    if SALAM_FREESTANDING:
+        ret salam_rt_micros() * 1000 as u64
+    else:
+        if _gpio_be == 2:
+            ret _os_gpio_edge_ns()
+        end
+        ret _edge_ns
+    end
+end
+
+@en "GpioRelease"
+@fa "رها کردن پایه"
+pub func GpioRelease(pin: int):
+    if not SALAM_FREESTANDING:
+        if _gpio_be == 2:
+            _os_gpio_release(pin)
+        else:
+            _watch.Remove(pin)
+        end
+    end
+    ret
+end
+
 @en "Micros"
 @fa "میکروثانیه"
 pub func Micros(): u64:
     if SALAM_FREESTANDING:
         ret salam_rt_micros()
     else:
+        if _gpio_use() >= 2:
+            ret time.MonoMicros() as u64
+        end
         ret _clock + time.MonoMicros() as u64
     end
 end
@@ -500,7 +800,11 @@ pub func DelayUs(us: u64):
             continue
         end
     else:
-        _clock += us
+        if _gpio_use() >= 2:
+            _real_wait(us)
+        else:
+            _clock += us
+        end
     end
 end
 
@@ -510,6 +814,16 @@ pub func PulseIn(pin: int, level: int, timeout_us: u64): u64:
     if SALAM_FREESTANDING:
         ret salam_rt_pulse_in(pin, level, timeout_us)
     else:
+        b := _gpio_use()
+        if b == 2:
+            if not _line_ok(pin):
+                ret 0
+            end
+            ret _real_pulse(pin, level, timeout_us)
+        end
+        if b != 1:
+            ret 0
+        end
         if pin == _dht_pin:
             ret _dht_pulse(level, timeout_us)
         end
@@ -558,13 +872,25 @@ pub func I2cRead(bus: int, addr: int, reg: int): int:
     end
 end
 
+@en "SetUartPath"
+@fa "انتخاب مسیر یوآرت"
+pub func SetUartPath(port: int, path: str):
+    if not SALAM_FREESTANDING:
+        _os_uart_set_path(port, path)
+        _uart_be.Remove(port)
+    end
+    ret
+end
+
 @en "UartConfig"
 @fa "پیکربندی یوآرت"
 pub func UartConfig(port: int, baud: int):
     if SALAM_FREESTANDING:
         salam_rt_uart_config(port, baud)
     else:
-        _baud = baud
+        if _uart_use(port, baud) == 1:
+            _baud = baud
+        end
     end
 end
 
@@ -574,7 +900,12 @@ pub func UartWrite(port: int, value: int):
     if SALAM_FREESTANDING:
         salam_rt_uart_write(port, value)
     else:
-        _tx.Push(port * 256 + (value & 255))
+        b := _uart_use(port, 0)
+        if b == 2:
+            _os_uart_write(port, value & 255)
+        else b == 1:
+            _tx.Push(port * 256 + (value & 255))
+        end
     end
 end
 
@@ -584,6 +915,13 @@ pub func UartRead(port: int): int:
     if SALAM_FREESTANDING:
         ret salam_rt_uart_read(port)
     else:
+        b := _uart_use(port, 0)
+        if b == 2:
+            ret _os_uart_read(port)
+        end
+        if b != 1:
+            ret -1
+        end
         i := _find(_rx, port)
         if i < 0:
             ret -1
@@ -598,7 +936,11 @@ pub func UartPeek(port: int): bool:
     if SALAM_FREESTANDING:
         ret salam_rt_uart_peek(port) != 0
     else:
-        ret _find(_rx, port) >= 0
+        b := _uart_use(port, 0)
+        if b == 2:
+            ret _os_uart_peek(port)
+        end
+        ret b == 1 and _find(_rx, port) >= 0
     end
 end
 

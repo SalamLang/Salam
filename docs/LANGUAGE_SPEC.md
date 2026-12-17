@@ -58,7 +58,7 @@ IdentStart ::= "A".."Z" | "a".."z" | "_" | (* any byte of 128 or more, so any no
 Digit      ::= "0".."9" | Persian digit | Arabic-Indic digit
 ```
 
-In English files a name is one word and several words are joined with `_` (a space in an English name is error E234). In Persian files a name may contain spaces and ZWNJ (U+200C); a space and a ZWNJ are the same inside a name, and Arabic `ي` and `ك` equal Persian `ی` and `ک`. A reserved word cannot be a name. A name that starts with `_` marks a value as deliberately unused. The standard library names its functions and methods in PascalCase, and a call that writes one in the old snake_case spelling (`parse_header` for `ParseHeader`) is error E349; `--spelling=warn` makes it the warning W175 and `--spelling=off` silences it.
+In English files a name is one word and several words are joined with `_` (a space in an English name is error E234). In Persian files a name may contain spaces and ZWNJ (U+200C); a space and a ZWNJ are the same inside a name, and Arabic `ي` and `ك` equal Persian `ی` and `ک`. A reserved word cannot be a name. A name that starts with `_` marks a value as deliberately unused. The standard library names its functions and methods in PascalCase, and a call that writes one in the old snake_case spelling (`parse_header` for `ParseHeader`) is error E349; `--spelling=warn` makes it the warning W175 and `--spelling=off` silences it. The methods built into `str`, arrays and slices (`len`, `to_int` and the rest) only ever warn (W175) when written in snake_case.
 
 ### 2.5 Keywords
 

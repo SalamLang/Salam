@@ -326,7 +326,7 @@ index, an `i64` count an `i64` one; bounds that mix signed and unsigned, or a
 count that is not an integer at all, fall back to `i32`.
 
 ```salam
-repeat v.len() in i:      // len() is i32, so i is i32
+repeat v.Len() in i:      // len() is i32, so i is i32
     print v.Get(i)
 end
 
@@ -459,7 +459,7 @@ an unmarked call is `E155`. The error is always the built-in `Error`
 ```salam
 func parse_port(text: str): int throw:
     if text == "": throw Error.New(ErrorKind.InvalidArgument, "empty port") end
-    ret text.to_int()
+    ret text.ToInt()
 end
 
 func main:
@@ -488,7 +488,7 @@ are `شروع با`, `ختم با` and `دربردارد`.
 
 `len`, `s[i]`, `substr` and `find` work in bytes. The `char_*` methods are
 their UTF-8 counterparts: they count and index code points, so
-`"سلام".len()` is 8 but `"سلام".CharCount()` is 4, and `char_at(1)` returns
+`"سلام".Len()` is 8 but `"سلام".CharCount()` is 4, and `char_at(1)` returns
 `"ل"` as a `str`. An out-of-range `char_at` returns `""`, and `char_find`
 returns -1 when the substring is missing. Every backend counts the same way,
 the JS one included: `len`, `s[i]`, `substr` and `find` are byte based there

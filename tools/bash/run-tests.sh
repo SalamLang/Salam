@@ -150,6 +150,12 @@ $cerrs"
         cp -R "$fabs/." "$jobdir/"
         if [ "$exp" != - ]; then
             got=$( (cd "$jobdir" && "$SALAM_ABS" routes --no-color --lang="$lang") 2>&1 | tr -d '\r')
+            if [ -d std/net/api ] && ! (cd "$jobdir" && "$SALAM_ABS" check main.salam --no-color --lang="$lang") >"$jobdir/check.log" 2>&1; then
+                echo "FAIL $label (salam check main.salam fails)"
+                head -12 "$jobdir/check.log" | sed 's/^/  /'
+                rm -rf "$jobdir"
+                return
+            fi
             rm -rf "$jobdir"
             wk_check "$expabs" "$got"
             return

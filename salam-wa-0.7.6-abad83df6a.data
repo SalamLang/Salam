@@ -161580,6 +161580,9 @@ pub busy: bool = false
 @en "failed"
 @fa "شکست‌خورده"
 pub failed: bool = false
+@en "trailers"
+@fa "دنباله‌ها"
+pub trailers: Metadata = Metadata {}
 end
 @en "CallTable"
 @fa "جدول فراخوان‌ها"
@@ -162049,7 +162052,9 @@ end
 ret n
 end
 package grpc
+import mem
 import compress
+import encoding
 import net.http2
 import net.internal.rawsock
 mut _methods := MethodTable {}
@@ -162111,6 +162116,12 @@ func _release_call(slot: int):
 if slot < 0 or slot >= _calls.items.Len(): ret end
 c := _calls.items.Get(slot)
 compress.BufFree(c.recv)
+mut tr := c.trailers.items
+each e in tr:
+mem.Free(e.key as void*)
+if e.binary: mem.Free(e.value as void*) end
+end
+tr.Free()
 _calls.items.Set(slot, CallCtx {})
 end
 func _sync_recv(slot: i64):
@@ -162149,6 +162160,9 @@ end
 http2.HeadersAdd(hl, "grpc-status", FormatStatusCode(c.status.code))
 if c.status.message != "":
 http2.HeadersAdd(hl, "grpc-message", EncodeStatusMessage(c.status.message))
+end
+each e in c.trailers.items:
+http2.HeadersAdd(hl, e.key, e.value)
 end
 http2.SendTrailers(_conn, c.stream_id, hl)
 end
@@ -162276,6 +162290,26 @@ end
 @fa "شکست"
 pub func Fail(slot: i64, code: int, message: str):
 SetStatus(slot, code, message)
+end
+@en "SetTrailer"
+@fa "تنظیم دنباله"
+pub func SetTrailer(slot: i64, key: str, value: str): bool:
+k := _lower(key)
+if not _valid_key(k) or not _valid_text(value) or _is_reserved(k) or _ends_bin(k): ret false end
+mut c := _call_at(slot)
+c.trailers.items.Push(MDEntry { key = k, value = value })
+_call_store(slot, c)
+ret true
+end
+@en "SetTrailerBinary"
+@fa "تنظیم دنباله دودویی"
+pub func SetTrailerBinary(slot: i64, key: str, data: compress.ByteBuf): bool:
+k := _lower(key)
+if not _valid_key(k) or _is_reserved(k) or not _ends_bin(k): ret false end
+mut c := _call_at(slot)
+c.trailers.items.Push(MDEntry { key = k, value = encoding.Base64EncodeBytes(data.data, data.len), binary = true })
+_call_store(slot, c)
+ret true
 end
 @en "Listen"
 @fa "گوش دادن"
@@ -404289,7 +404323,7 @@ pub func Id(): str: ret (this.st as _Call*)[0].id end
 pub func Lang(): str: ret (this.st as _Call*)[0].lang end
 @en "Protocol"
 @fa "پروتکل"
-pub func Protocol(): str: ret "http" end
+pub func Protocol(): str: ret _protocol(this.st as _Call*) end
 @en "Context"
 @fa "زمینه"
 pub func Context(): ctx.Context: ret _context(this.st as _Call*) end
@@ -404341,6 +404375,367 @@ impl Placeholders on Error:
 func With(name: str, value: str): Error:
 ret _with(this, name, value)
 end
+end
+package api
+import net.http.swagger
+import net.mime
+import encoding.json
+import str
+import mem
+const _ERR_REF := "{\"$ref\":\"#/components/schemas/Error\"}"
+const _FIELD_ERR := "{\"type\":\"object\",\"properties\":{\"field\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"min\":{\"type\":\"number\"},\"max\":{\"type\":\"number\"},\"values\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"format\":{\"type\":\"string\"}},\"required\":[\"field\",\"code\",\"message\"]}"
+const _ERR_SALAM := "{\"type\":\"object\",\"properties\":{\"error\":{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"integer\"},\"code\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\"},\"fields\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/components/schemas/FieldError\"}}},\"required\":[\"status\",\"code\",\"lang\",\"message\"]}},\"required\":[\"error\"]}"
+const _ERR_PROBLEM := "{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"status\":{\"type\":\"integer\"},\"detail\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\"},\"errors\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/components/schemas/FieldError\"}}},\"required\":[\"type\",\"title\",\"status\",\"code\"]}"
+func _reref_text(s: str): str:
+ret str.Replace(s, "#/$defs/", "#/components/schemas/")
+end
+func _put_def(d &: swagger.Doc, def_name: str, def_body: str):
+mut x := swagger.Definition {}
+x.name = str.Clone(def_name)
+x.body = def_body
+repeat d.defs.Len() in i:
+if d.defs.Get(i).name == def_name:
+d.defs.Set(i, x)
+ret
+end
+end
+d.defs.Push(x)
+end
+func _has_def(d: swagger.Doc, name: str): bool:
+each x in d.defs:
+if x.name == name: ret true end
+end
+ret false
+end
+func _ensure_error_defs(d &: swagger.Doc):
+_put_def(d, "FieldError", _FIELD_ERR)
+if _cfg.errors.format == "problem":
+_put_def(d, "Error", _ERR_PROBLEM)
+else:
+_put_def(d, "Error", _ERR_SALAM)
+end
+end
+func _span(s: str, n: int, p: int): str:
+e := _val_end(s, n, p, 0)
+if e < 0: ret str.Clone("") end
+ret s.Substr(p, e - p)
+end
+func _ref_at(s: str, n: int, p: int): str:
+if p < 0 or p >= n or _byte(s, p) != 123: ret str.Clone("") end
+mut r := _find(s, n, p, "$ref")
+if r < 0:
+it := _find(s, n, p, "items")
+if it < 0: ret str.Clone("") end
+r = _find(s, n, it, "$ref")
+if r < 0: ret str.Clone("") end
+end
+full := _str_at(s, n, r)
+defer mem.Free(full as void*)
+prefix := "#/$defs/"
+if not full.StartsWith(prefix): ret str.Clone("") end
+ret full.Substr(prefix.Len(), full.Len() - prefix.Len())
+end
+func _absorb_all(d &: swagger.Doc, env: str, skip: str):
+n := env.Len()
+defs := _find(env, n, 0, "defs")
+if defs < 0: ret end
+ks := _keys_at(env, n, defs)
+defer ks.Free()
+each k in ks:
+name := _str_at(env, n, k)
+if name != skip and not _has_def(d, name):
+body := _span(env, n, _value_after_key(env, n, k))
+d.defs.Push(swagger.Definition { name = name, body = _reref_text(body) })
+mem.Free(body as void*)
+else:
+mem.Free(name as void*)
+end
+end
+end
+func _sub_keys(keys: Vector<str>, prop: str): Vector<str>:
+mut out := Vector {} as Vector<str>
+a := prop + "."
+b := prop + "[]."
+defer mem.Free(a as void*)
+defer mem.Free(b as void*)
+each k in keys:
+if k.StartsWith(a):
+out.Push(k.Substr(a.Len(), k.Len() - a.Len()))
+else k.StartsWith(b):
+out.Push(k.Substr(b.Len(), k.Len() - b.Len()))
+end
+end
+ret out
+end
+func _required_json(b &: str.StringBuilder, keys: Vector<str>, present: Vector<str>):
+str.BufAppend(b, ",\"required\":[")
+mut first := true
+each k in keys:
+if k.Find(".") < 0 and _has_str(present, k):
+if not first: str.BufAppendChar(b, 44) end
+first = false
+_jstr(b, k)
+end
+end
+str.BufAppendChar(b, 93)
+end
+func _nested_required(d &: swagger.Doc, env: str, n: int, defs: int, name: str, keys: Vector<str>, depth: int):
+if depth > 16: ret end
+body := _find(env, n, defs, name)
+if body < 0: ret end
+props := _find(env, n, body, "properties")
+mut present := Vector {} as Vector<str>
+defer _free_strs(present)
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+str.BufAppendChar(b, 123)
+bk := _keys_at(env, n, body)
+defer bk.Free()
+mut first := true
+each k in bk:
+kn := _str_at(env, n, k)
+if kn != "required":
+if not first: str.BufAppendChar(b, 44) end
+first = false
+_jkey(b, kn)
+v := _span(env, n, _value_after_key(env, n, k))
+str.BufAppend(b, v)
+mem.Free(v as void*)
+end
+mem.Free(kn as void*)
+end
+pk := _keys_at(env, n, props)
+defer pk.Free()
+each k in pk:
+present.Push(_str_at(env, n, k))
+end
+_required_json(b, keys, present)
+str.BufAppendChar(b, 125)
+text := str.BufStr(b)
+_put_def(d, name, _reref_text(text))
+mem.Free(text as void*)
+each k in pk:
+pn := _str_at(env, n, k)
+ref := _ref_at(env, n, _value_after_key(env, n, k))
+if ref.Len() > 0:
+sub := _sub_keys(keys, pn)
+_nested_required(d, env, n, defs, ref, sub, depth + 1)
+mut sv := sub
+_free_strs(sv)
+end
+mem.Free(ref as void*)
+mem.Free(pn as void*)
+end
+end
+func _is_query_method(m: str): bool:
+ret m == "GET" or m == "DELETE" or m == "HEAD"
+end
+func _cur_op(d: swagger.Doc): int:
+if d.cur < 0 or d.cur >= d.ops.Len(): ret -1 end
+ret d.cur
+end
+func _push_prop(names &: Vector<str>, schemas &: Vector<str>, name: str, schema: str):
+names.Push(name)
+schemas.Push(schema)
+end
+func _flat_props(env: str, n: int, defs: int, body: str, embeds: Vector<str>, names &: Vector<str>, schemas &: Vector<str>):
+root := _find(env, n, defs, body)
+props := _find(env, n, root, "properties")
+pk := _keys_at(env, n, props)
+defer pk.Free()
+each k in pk:
+pn := _str_at(env, n, k)
+v := _value_after_key(env, n, k)
+if _has_str(embeds, pn):
+ref := _ref_at(env, n, v)
+inner := _find(env, n, defs, ref)
+ip := _find(env, n, inner, "properties")
+ik := _keys_at(env, n, ip)
+each x in ik:
+_push_prop(names, schemas, _str_at(env, n, x), _span(env, n, _value_after_key(env, n, x)))
+end
+ik.Free()
+mem.Free(ref as void*)
+mem.Free(pn as void*)
+else:
+_push_prop(names, schemas, pn, _span(env, n, v))
+end
+end
+end
+@en "NewDoc"
+@fa "سند جدید"
+pub func NewDoc(title: str, version: str): swagger.Doc:
+mut d := swagger.New(title, version)
+_ensure_error_defs(d)
+ret d
+end
+@en "DocInput"
+@fa "سند ورودی"
+pub func DocInput<In>(d &: swagger.Doc, method: str, required: str, sample: In):
+oi := _cur_op(d)
+if oi < 0: ret end
+env := json.SchemaEnvelope(sample)
+n := env.Len()
+defs := _find(env, n, 0, "defs")
+root_name := _ref_at(env, n, _find(env, n, 0, "schema"))
+defer mem.Free(root_name as void*)
+if root_name.Len() == 0 or defs < 0: ret end
+mut all := _split_required(required)
+defer _free_strs(all)
+mut keys := Vector {} as Vector<str>
+defer keys.Free()
+mut embeds := Vector {} as Vector<str>
+each k in all:
+if _byte(k, 0) == 43:
+embeds.Push(k.Substr(1, k.Len() - 1))
+else:
+keys.Push(k)
+end
+end
+defer _free_strs(embeds)
+_absorb_all(d, env, root_name)
+mut names := Vector {} as Vector<str>
+defer _free_strs(names)
+mut schemas := Vector {} as Vector<str>
+defer _free_strs(schemas)
+_flat_props(env, n, defs, root_name, embeds, names, schemas)
+mut o := d.ops.Get(oi)
+mut path_names := Vector {} as Vector<str>
+defer path_names.Free()
+repeat o.params.Len() in i:
+mut p := o.params.Get(i)
+if p.loc == "path":
+path_names.Push(p.name)
+repeat names.Len() in j:
+if names.Get(j) == p.name:
+p.schema = _reref_text(schemas.Get(j))
+o.params.Set(i, p)
+end
+end
+end
+end
+verb := str.Upper(method)
+defer mem.Free(verb as void*)
+if _is_query_method(verb):
+repeat names.Len() in j:
+nm := names.Get(j)
+if not _has_str(path_names, nm):
+o.params.Push(swagger.Param { name = str.Clone(nm), loc = "query", required = _has_str(keys, nm), schema = _reref_text(schemas.Get(j)) })
+end
+end
+d.ops.Set(oi, o)
+else:
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+str.BufAppend(b, "{\"title\":")
+tp := _find(env, n, _find(env, n, defs, root_name), "title")
+if tp >= 0 and _byte(env, tp) == 34:
+t := _str_at(env, n, tp)
+_jstr(b, t)
+mem.Free(t as void*)
+else:
+_jstr(b, root_name)
+end
+str.BufAppend(b, ",\"type\":\"object\",\"properties\":{")
+mut first := true
+mut present := Vector {} as Vector<str>
+defer present.Free()
+repeat names.Len() in j:
+nm := names.Get(j)
+if not _has_str(path_names, nm):
+if not first: str.BufAppendChar(b, 44) end
+first = false
+_jkey(b, nm)
+str.BufAppend(b, schemas.Get(j))
+present.Push(nm)
+end
+end
+str.BufAppendChar(b, 125)
+_required_json(b, keys, present)
+str.BufAppend(b, ",\"additionalProperties\":false}")
+text := str.BufStr(b)
+_put_def(d, root_name, _reref_text(text))
+mem.Free(text as void*)
+o.body_schema = "{\"$ref\":\"#/components/schemas/" + root_name + "\"}"
+o.body_required = keys.Len() > 0
+o.body_content_type = swagger.JSON_TYPE
+d.ops.Set(oi, o)
+end
+root := _find(env, n, defs, root_name)
+props := _find(env, n, root, "properties")
+pk := _keys_at(env, n, props)
+defer pk.Free()
+each k in pk:
+pn := _str_at(env, n, k)
+ref := _ref_at(env, n, _value_after_key(env, n, k))
+if ref.Len() > 0 and not _has_str(embeds, pn):
+mut sub := _sub_keys(keys, pn)
+_nested_required(d, env, n, defs, ref, sub, 1)
+_free_strs(sub)
+end
+mem.Free(ref as void*)
+mem.Free(pn as void*)
+end
+end
+@en "DocOutput"
+@fa "سند خروجی"
+pub func DocOutput<Out>(d &: swagger.Doc, status: int, sample: Out):
+if _cur_op(d) < 0: ret end
+env := json.SchemaEnvelope(sample)
+n := env.Len()
+_absorb_all(d, env, "")
+raw := _span(env, n, _find(env, n, 0, "schema"))
+mut schema := _reref_text(raw)
+mem.Free(raw as void*)
+if _cfg.output.envelope == "data":
+schema = "{\"type\":\"object\",\"properties\":{\"data\":" + schema + ",\"meta\":{\"type\":\"object\",\"properties\":{\"request_id\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"}}}},\"required\":[\"data\"]}"
+end
+swagger.ReturnsRaw(d, status, mime.StatusText(status), swagger.JSON_TYPE, schema)
+end
+@en "DocNoResult"
+@fa "سند بدون نتیجه"
+pub func DocNoResult(d &: swagger.Doc, status: int):
+swagger.ReturnsNothing(d, status, mime.StatusText(status))
+end
+@en "DocErrors"
+@fa "سند خطاها"
+pub func DocErrors(d &: swagger.Doc, statuses: str):
+if _cur_op(d) < 0: ret end
+_ensure_error_defs(d)
+mut ct := swagger.JSON_TYPE
+if _cfg.errors.format == "problem": ct = "application/problem+json" end
+parts := statuses.Split(",")
+each p in parts:
+t := str.Trim(p)
+code := _atoi(t)
+if code >= 400 and code <= 599:
+swagger.ReturnsRaw(d, code, mime.StatusText(code), ct, _ERR_REF)
+end
+mem.Free(t as void*)
+mem.Free(p as void*)
+end
+mut pv := parts
+pv.Free()
+end
+@en "DocRoute"
+@fa "سند مسیر"
+pub func DocRoute<In, Out>(d &: swagger.Doc, method: str, pattern: str, required: str, sample_in: In, sample_out: Out, status: int, errors: str, summary: str, is_deprecated: bool):
+_op := swagger.Route(d, method, pattern)
+if summary.Len() > 0: swagger.Summary(d, summary) end
+if is_deprecated: swagger.Deprecated(d) end
+DocInput(d, method, required, sample_in)
+if status == 204:
+DocNoResult(d, status)
+else:
+DocOutput(d, status, sample_out)
+end
+verb := str.Upper(method)
+mut list := "400," + str.FromInt(_cfg.errors.validation_status as i64)
+if not _is_query_method(verb): list += ",413,415" end
+if errors.Len() > 0: list += "," + errors end
+list += ",500"
+DocErrors(d, list)
+mem.Free(verb as void*)
 end
 package api
 import ctx
@@ -405159,6 +405554,7 @@ end
 @fa "نوشتن مشکل"
 pub func WriteProblem(req: Request, p: Problem):
 c := req.st as _Call*
+if c.rpc != 0: _rpc_keep(c, p) end
 h := req.h
 body := _problem_json(c, p)
 http.SetStatus(h, p.status)
@@ -406051,6 +406447,666 @@ catch _e:
 ok = false
 end
 ret out
+end
+package api
+import grpc
+import encoding
+import encoding.protobuf
+import compress
+import conv
+import str
+import mem
+const _MAX_PB_DEPTH := 32
+mut _gproto := _PSchema {}
+mut _gproto_set := false
+mut _gsrv := grpc.Server {}
+mut _glast := 0 as i64
+func _pb_err(what: str): Error:
+ret Error.New(ErrorKind.Syntax, what)
+end
+func _sub_reader(r &: compress.ByteReader): compress.ByteReader throw:
+n := try protobuf.ReadVarint(r)
+if n > (compress.RdLeft(r) as u64):
+throw _pb_err("a length runs past the end of the message")
+end
+sub := compress.NewByteReader(((r.data as i64) + (r.pos as i64)) as void*, n as int)
+r.pos += n as int
+ret sub
+end
+func _field_at(m: _PMsg, num: int): int:
+repeat m.fields.Len() in i:
+if m.fields.Get(i).num == num: ret i end
+end
+ret -1
+end
+func _is_packable(kind: int): bool:
+ret kind != _PK_STRING and kind != _PK_BYTES and kind != _PK_MSG and kind != _PK_MAP
+end
+func _wire_of(kind: int): int:
+if kind == _PK_FIXED32 or kind == _PK_SFIXED32 or kind == _PK_FLOAT: ret protobuf.WT_FIXED32 end
+if kind == _PK_FIXED64 or kind == _PK_SFIXED64 or kind == _PK_DOUBLE: ret protobuf.WT_FIXED64 end
+if kind == _PK_STRING or kind == _PK_BYTES or kind == _PK_MSG or kind == _PK_MAP: ret protobuf.WT_LEN end
+ret protobuf.WT_VARINT
+end
+func _num_text(x: f64): str:
+if x != x or x > 1.7976931348623157e308 or x < -1.7976931348623157e308: ret str.Clone("0") end
+ret str.FromFloat(x)
+end
+func _scalar_json(kind: int, r &: compress.ByteReader, b &: str.StringBuilder) throw:
+if kind == _PK_STRING:
+s := try protobuf.ReadLenPrefixedStr(r)
+_jstr(b, s)
+mem.Free(s as void*)
+ret
+end
+if kind == _PK_BYTES:
+sub := try _sub_reader(r)
+enc := encoding.Base64EncodeBytes(sub.data, sub.len)
+_jstr(b, enc)
+mem.Free(enc as void*)
+ret
+end
+if kind == _PK_FLOAT or kind == _PK_DOUBLE:
+mut x := 0.0
+if kind == _PK_FLOAT:
+x = try protobuf.ReadFloat(r)
+else:
+x = try protobuf.ReadDouble(r)
+end
+t := _num_text(x)
+str.BufAppend(b, t)
+mem.Free(t as void*)
+ret
+end
+if kind == _PK_FIXED32 or kind == _PK_SFIXED32:
+v := try protobuf.ReadFixed32(r)
+if kind == _PK_FIXED32:
+str.BufAppendInt(b, v as i64)
+else:
+str.BufAppendInt(b, (v as i32) as i64)
+end
+ret
+end
+if kind == _PK_FIXED64 or kind == _PK_SFIXED64:
+v := try protobuf.ReadFixed64(r)
+if kind == _PK_FIXED64:
+t := conv.FormatUint(v)
+str.BufAppend(b, t)
+mem.Free(t as void*)
+else:
+str.BufAppendInt(b, v as i64)
+end
+ret
+end
+v := try protobuf.ReadVarint(r)
+if kind == _PK_BOOL:
+if v != (0 as u64): str.BufAppend(b, "true") else:
+str.BufAppend(b, "false")
+end
+else kind == _PK_INT32:
+str.BufAppendInt(b, ((v as i64) as i32) as i64)
+else kind == _PK_UINT32:
+str.BufAppendInt(b, (v & (4294967295 as u64)) as i64)
+else kind == _PK_UINT64:
+t := conv.FormatUint(v)
+str.BufAppend(b, t)
+mem.Free(t as void*)
+else kind == _PK_SINT32 or kind == _PK_SINT64:
+str.BufAppendInt(b, protobuf.ZigZagDecode64(v))
+else:
+str.BufAppendInt(b, v as i64)
+end
+end
+func _zero_json(sc: _PSchema, f: _PField, b &: str.StringBuilder, depth: int) throw:
+if f.kind == _PK_MAP:
+str.BufAppend(b, "{}")
+else f.repeated:
+str.BufAppend(b, "[]")
+else f.kind == _PK_MSG:
+mut empty := compress.NewByteReader(null, 0)
+try _pb_json(sc, f.msg, empty, b, depth + 1)
+else f.kind == _PK_STRING or f.kind == _PK_BYTES:
+str.BufAppend(b, "\"\"")
+else f.kind == _PK_BOOL:
+str.BufAppend(b, "false")
+else:
+str.BufAppendChar(b, 48)
+end
+end
+func _map_entry_json(sc: _PSchema, f: _PField, r &: compress.ByteReader, b &: str.StringBuilder, depth: int) throw:
+mut sub := try _sub_reader(r)
+mut key := str.NewBuilder()
+defer str.BufFree(key)
+mut val := str.NewBuilder()
+defer str.BufFree(val)
+mut has_key := false
+mut has_val := false
+until compress.RdLeft(sub) > 0:
+mut num := 0
+mut wt := 0
+try protobuf.ReadTag(sub, num, wt)
+if num == 1:
+str.BufReset(key)
+try _scalar_json(f.key_kind, sub, key)
+has_key = true
+else num == 2:
+str.BufReset(val)
+if f.val_kind == _PK_MSG:
+mut inner := try _sub_reader(sub)
+try _pb_json(sc, f.val_msg, inner, val, depth + 1)
+else:
+try _scalar_json(f.val_kind, sub, val)
+end
+has_val = true
+else:
+try protobuf.SkipFieldFor(sub, num, wt)
+end
+end
+kt := str.BufStr(key)
+defer mem.Free(kt as void*)
+if f.key_kind == _PK_STRING:
+if has_key: str.BufAppend(b, kt) else:
+str.BufAppend(b, "\"\"")
+end
+else:
+str.BufAppendChar(b, 34)
+if has_key: str.BufAppend(b, kt) else:
+str.BufAppend(b, "0")
+end
+str.BufAppendChar(b, 34)
+end
+str.BufAppendChar(b, 58)
+if has_val:
+vt := str.BufStr(val)
+str.BufAppend(b, vt)
+mem.Free(vt as void*)
+else:
+try _zero_json(sc, _PField { kind = f.val_kind, msg = f.val_msg }, b, depth)
+end
+end
+func _pb_json(sc: _PSchema, mi: int, r &: compress.ByteReader, b &: str.StringBuilder, depth: int) throw:
+if depth > _MAX_PB_DEPTH: throw _pb_err("messages are nested too deep") end
+m := sc.msgs.Get(mi)
+mut texts := Vector {} as Vector<str>
+mut owners := Vector {} as Vector<int>
+defer _free_strs(texts)
+defer owners.Free()
+mut one := str.NewBuilder()
+defer str.BufFree(one)
+until compress.RdLeft(r) > 0:
+mut num := 0
+mut wt := 0
+try protobuf.ReadTag(r, num, wt)
+fi := _field_at(m, num)
+if fi < 0:
+try protobuf.SkipFieldFor(r, num, wt)
+continue
+end
+f := m.fields.Get(fi)
+if f.kind == _PK_MAP:
+if wt != protobuf.WT_LEN: throw _pb_err("a map entry has the wrong wire type") end
+str.BufReset(one)
+try _map_entry_json(sc, f, r, one, depth)
+texts.Push(str.BufStr(one))
+owners.Push(fi)
+else f.kind == _PK_MSG:
+if wt != protobuf.WT_LEN: throw _pb_err("a message field has the wrong wire type") end
+mut sub := try _sub_reader(r)
+str.BufReset(one)
+try _pb_json(sc, f.msg, sub, one, depth + 1)
+texts.Push(str.BufStr(one))
+owners.Push(fi)
+else wt == protobuf.WT_LEN and _is_packable(f.kind):
+mut sub := try _sub_reader(r)
+until compress.RdLeft(sub) > 0:
+str.BufReset(one)
+try _scalar_json(f.kind, sub, one)
+texts.Push(str.BufStr(one))
+owners.Push(fi)
+end
+else:
+if wt != _wire_of(f.kind): throw _pb_err("a field has the wrong wire type") end
+str.BufReset(one)
+try _scalar_json(f.kind, r, one)
+texts.Push(str.BufStr(one))
+owners.Push(fi)
+end
+end
+str.BufAppendChar(b, 123)
+mut first := true
+repeat m.fields.Len() in fi:
+f := m.fields.Get(fi)
+mut count := 0
+mut last := -1
+repeat owners.Len() in k:
+if owners.Get(k) == fi:
+count++
+last = k
+end
+end
+if count == 0 and f.optional: continue end
+if not first: str.BufAppendChar(b, 44) end
+first = false
+_jkey(b, f.name)
+if count == 0:
+try _zero_json(sc, f, b, depth)
+else f.kind == _PK_MAP or f.repeated:
+if f.kind == _PK_MAP: str.BufAppendChar(b, 123) else:
+str.BufAppendChar(b, 91)
+end
+mut n := 0
+repeat owners.Len() in k:
+if owners.Get(k) == fi:
+if n > 0: str.BufAppendChar(b, 44) end
+str.BufAppend(b, texts.Get(k))
+n++
+end
+end
+if f.kind == _PK_MAP: str.BufAppendChar(b, 125) else:
+str.BufAppendChar(b, 93)
+end
+else:
+str.BufAppend(b, texts.Get(last))
+end
+end
+str.BufAppendChar(b, 125)
+end
+func _parse_u64(t: str, neg &: bool, ok &: bool): u64:
+n := t.Len()
+mut i := 0
+neg = false
+ok = false
+if n > 0 and _byte(t, 0) == 45:
+neg = true
+i = 1
+end
+if i >= n: ret 0 end
+mut v := 0 as u64
+until i < n:
+c := _byte(t, i)
+if c == 46:
+mut j := i + 1
+until j < n and _byte(t, j) == 48:
+j++
+end
+if j != n: ret 0 end
+break
+end
+if c < 48 or c > 57: ret 0 end
+v = v * (10 as u64) + ((c - 48) as u64)
+i++
+end
+ok = true
+ret v
+end
+func _value_text(s: str, a: int, e: int): str:
+if _byte(s, a) == 34: ret _unq(s, a, e) end
+ret s.Substr(a, e - a)
+end
+func _put_scalar(out &: compress.ByteBuf, kind: int, num: int, tag: bool, s: str, a: int, e: int, skip_zero: bool) throw:
+if kind == _PK_STRING:
+if _byte(s, a) != 34: throw _pb_err("a string field holds another type") end
+t := _unq(s, a, e)
+defer mem.Free(t as void*)
+if skip_zero and t.Len() == 0: ret end
+if tag: protobuf.WriteTag(out, num, protobuf.WT_LEN) end
+protobuf.WriteLenPrefixedStr(out, t)
+ret
+end
+if kind == _PK_BYTES:
+if _byte(s, a) != 34: throw _pb_err("a bytes field holds another type") end
+t := _unq(s, a, e)
+defer mem.Free(t as void*)
+if skip_zero and t.Len() == 0: ret end
+cap := t.Len() + 4
+buf := mem.Allocate(cap as u64)
+defer mem.Free(buf)
+n := try encoding.Base64DecodeBytes(t, buf, cap)
+if tag: protobuf.WriteTag(out, num, protobuf.WT_LEN) end
+protobuf.WriteLenPrefixedBytes(out, buf, n)
+ret
+end
+if kind == _PK_BOOL:
+yes := _raw_is_lit(s, a, e, "true")
+if not yes and not _raw_is_lit(s, a, e, "false"): throw _pb_err("a bool field holds another type") end
+if skip_zero and not yes: ret end
+if tag: protobuf.WriteTag(out, num, protobuf.WT_VARINT) end
+if yes: protobuf.WriteVarint(out, 1 as u64) else:
+protobuf.WriteVarint(out, 0 as u64)
+end
+ret
+end
+t := _value_text(s, a, e)
+defer mem.Free(t as void*)
+if kind == _PK_FLOAT or kind == _PK_DOUBLE:
+x := t.ToFloat()
+if skip_zero and x == 0.0: ret end
+if kind == _PK_FLOAT:
+if tag: protobuf.WriteTag(out, num, protobuf.WT_FIXED32) end
+protobuf.WriteFloat(out, x)
+else:
+if tag: protobuf.WriteTag(out, num, protobuf.WT_FIXED64) end
+protobuf.WriteDouble(out, x)
+end
+ret
+end
+mut neg := false
+mut ok := false
+mag := _parse_u64(t, neg, ok)
+if not ok: throw _pb_err("a number field holds another type") end
+if skip_zero and mag == (0 as u64): ret end
+mut sv := mag as i64
+if neg: sv = -sv end
+if kind == _PK_FIXED32 or kind == _PK_SFIXED32:
+if tag: protobuf.WriteTag(out, num, protobuf.WT_FIXED32) end
+protobuf.WriteFixed32(out, sv as u32)
+ret
+end
+if kind == _PK_FIXED64 or kind == _PK_SFIXED64:
+if tag: protobuf.WriteTag(out, num, protobuf.WT_FIXED64) end
+if neg: protobuf.WriteFixed64(out, sv as u64) else:
+protobuf.WriteFixed64(out, mag)
+end
+ret
+end
+if tag: protobuf.WriteTag(out, num, protobuf.WT_VARINT) end
+if kind == _PK_SINT32 or kind == _PK_SINT64:
+protobuf.WriteVarint(out, protobuf.ZigZagEncode64(sv))
+else kind == _PK_UINT64 and not neg:
+protobuf.WriteVarint(out, mag)
+else kind == _PK_UINT32:
+protobuf.WriteVarint(out, (sv as u64) & (4294967295 as u64))
+else:
+protobuf.WriteVarint(out, sv as u64)
+end
+end
+func _put_len(out &: compress.ByteBuf, num: int, inner: compress.ByteBuf):
+protobuf.WriteTag(out, num, protobuf.WT_LEN)
+protobuf.WriteLenPrefixedBytes(out, inner.data, inner.len)
+end
+func _key_matches(key: str, name: str): bool:
+if key == name: ret true end
+ret _snake_eq(key, name)
+end
+func _put_value(sc: _PSchema, kind: int, msg: int, out &: compress.ByteBuf, num: int, s: str, a: int, e: int, skip_zero: bool, depth: int) throw:
+if kind == _PK_MSG:
+mut inner := compress.NewByteBuf()
+defer compress.BufFree(inner)
+try _json_pb(sc, msg, s, e, a, inner, depth + 1)
+_put_len(out, num, inner)
+ret
+end
+try _put_scalar(out, kind, num, true, s, a, e, skip_zero)
+end
+func _json_pb(sc: _PSchema, mi: int, s: str, n: int, p: int, out &: compress.ByteBuf, depth: int) throw:
+if depth > _MAX_PB_DEPTH: throw _pb_err("messages are nested too deep") end
+if p >= n or _byte(s, p) != 123: throw _pb_err("a message must be a JSON object") end
+m := sc.msgs.Get(mi)
+mut mems := Vector {} as Vector<_Mem>
+defer _free_mems(mems)
+if _members(s, n, p, mems) < 0: throw _pb_err("the JSON text is not valid") end
+each fd in m.fields:
+mut at := -1
+repeat mems.Len() in k:
+if _key_matches(mems.Get(k).key, fd.name): at = k end
+end
+if at < 0: continue end
+mv := mems.Get(at)
+if _raw_is_lit(s, mv.a, mv.b, "null"): continue end
+if fd.kind == _PK_MAP:
+if _byte(s, mv.a) != 123: throw _pb_err("a map field must be a JSON object") end
+mut ents := Vector {} as Vector<_Mem>
+defer _free_mems(ents)
+if _members(s, n, mv.a, ents) < 0: throw _pb_err("the JSON text is not valid") end
+each en in ents:
+mut entry := compress.NewByteBuf()
+defer compress.BufFree(entry)
+if fd.key_kind == _PK_STRING:
+protobuf.WriteTag(entry, 1, protobuf.WT_LEN)
+protobuf.WriteLenPrefixedStr(entry, en.key)
+else:
+kq := "\"" + en.key + "\""
+defer mem.Free(kq as void*)
+try _put_scalar(entry, fd.key_kind, 1, true, kq, 0, kq.Len(), false)
+end
+try _put_value(sc, fd.val_kind, fd.val_msg, entry, 2, s, en.a, en.b, false, depth)
+_put_len(out, fd.num, entry)
+end
+else fd.repeated:
+if _byte(s, mv.a) != 91: throw _pb_err("a repeated field must be a JSON array") end
+items := _items(s, n, mv.a)
+defer items.Free()
+if _is_packable(fd.kind):
+mut packed := compress.NewByteBuf()
+defer compress.BufFree(packed)
+each ip in items:
+try _put_scalar(packed, fd.kind, fd.num, false, s, ip, _val_end(s, n, ip, 0), false)
+end
+if items.Len() > 0: _put_len(out, fd.num, packed) end
+else:
+each ip in items:
+try _put_value(sc, fd.kind, fd.msg, out, fd.num, s, ip, _val_end(s, n, ip, 0), false, depth)
+end
+end
+else:
+try _put_value(sc, fd.kind, fd.msg, out, fd.num, s, mv.a, mv.b, not fd.optional, depth)
+end
+end
+end
+func _any(out &: compress.ByteBuf, type_name: str, inner: compress.ByteBuf):
+mut a := compress.NewByteBuf()
+defer compress.BufFree(a)
+protobuf.WriteTag(a, 1, protobuf.WT_LEN)
+protobuf.WriteLenPrefixedStr(a, "type.googleapis.com/google.rpc." + type_name)
+_put_len(a, 2, inner)
+_put_len(out, 3, a)
+end
+func _put_str(out &: compress.ByteBuf, num: int, s: str):
+if s.Len() == 0: ret end
+protobuf.WriteTag(out, num, protobuf.WT_LEN)
+protobuf.WriteLenPrefixedStr(out, s)
+end
+func _meta_entry(out &: compress.ByteBuf, key: str, value: str):
+if value.Len() == 0: ret end
+mut e := compress.NewByteBuf()
+defer compress.BufFree(e)
+_put_str(e, 1, key)
+_put_str(e, 2, value)
+_put_len(out, 3, e)
+end
+func _status_details(rp: _Rpc*, code: int, domain: str): compress.ByteBuf:
+mut st := compress.NewByteBuf()
+protobuf.WriteTag(st, 1, protobuf.WT_VARINT)
+protobuf.WriteVarint(st, code as u64)
+_put_str(st, 2, rp.message)
+if rp.fields.Len() > 0:
+mut br := compress.NewByteBuf()
+defer compress.BufFree(br)
+each f in rp.fields:
+mut v := compress.NewByteBuf()
+_put_str(v, 1, f.field)
+_put_str(v, 2, f.message)
+_put_str(v, 3, f.code)
+_put_len(br, 1, v)
+compress.BufFree(v)
+end
+_any(st, "BadRequest", br)
+end
+mut info := compress.NewByteBuf()
+defer compress.BufFree(info)
+_put_str(info, 1, rp.code)
+_put_str(info, 2, domain)
+_meta_entry(info, "lang", rp.lang)
+status_text := str.FromInt(rp.status as i64)
+_meta_entry(info, "status", status_text)
+mem.Free(status_text as void*)
+_meta_entry(info, "request_id", rp.request_id)
+_any(st, "ErrorInfo", info)
+mut lm := compress.NewByteBuf()
+defer compress.BufFree(lm)
+_put_str(lm, 1, rp.lang)
+_put_str(lm, 2, rp.message)
+_any(st, "LocalizedMessage", lm)
+ret st
+end
+func _rpc_path(sc: _PSchema, r: _PRpc): str:
+if sc.package.Len() == 0: ret "/" + r.service + "/" + r.method end
+ret "/" + sc.package + "." + r.service + "/" + r.method
+end
+func _find_rpc(path: str): int:
+repeat _gproto.rpcs.Len() in i:
+p := _rpc_path(_gproto, _gproto.rpcs.Get(i))
+hit := p == path
+mem.Free(p as void*)
+if hit: ret i end
+end
+ret -1
+end
+func _grpc_entry(slot: i64):
+if _glast != 0:
+_rpc_free((_glast as void*) as _Rpc*)
+_glast = 0
+end
+ri := _find_rpc(grpc.CallPath(slot))
+if ri < 0:
+grpc.SetStatus(slot, grpc.GRPC_UNIMPLEMENTED, "unknown method")
+ret
+end
+rc := _gproto.rpcs.Get(ri)
+name := rc.service + "." + rc.method
+defer mem.Free(name as void*)
+mut names := Vector {} as Vector<str>
+defer names.Free()
+mut vals := Vector {} as Vector<str>
+defer vals.Free()
+md := grpc.CallMetadata(slot)
+each e in md.items:
+if not e.binary:
+names.Push(e.key)
+vals.Push(e.value)
+end
+end
+mut ok := false
+mut msg := grpc.Recv(slot, ok)
+defer compress.BufFree(msg)
+mut r := compress.ReaderFromBuf(msg)
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+mut bad := false
+try:
+_pb_json(_gproto, rc.in_msg, r, b, 0)
+catch _e:
+bad = true
+end
+fn := _rpc_fn(name)
+mut rp := _rpc_new("grpc")
+if bad:
+_rpc_free(rp)
+rp = _rpc_fail("grpc", 0, names, vals, 400, "malformed_body")
+else fn == 0:
+_rpc_free(rp)
+rp = _rpc_fail("grpc", 0, names, vals, 501, "unsupported")
+else:
+params := str.BufStr(b)
+_rpc_run(fn, rp, 0, name, params, names, vals)
+mem.Free(params as void*)
+end
+_glast = (rp as void*) as i64
+repeat rp.hnames.Len() in i:
+grpc.SetTrailer(slot, rp.hnames.Get(i), rp.hvals.Get(i))
+end
+if rp.failed:
+code := GrpcCode(rp.status)
+grpc.SetStatus(slot, code, rp.message)
+mut domain := _gproto.package
+if domain.Len() == 0: domain = "api" end
+mut det := _status_details(rp, code, domain)
+grpc.SetTrailerBinary(slot, "grpc-status-details-bin", det)
+compress.BufFree(det)
+ret
+end
+mut reply := compress.NewByteBuf()
+defer compress.BufFree(reply)
+mut failed := false
+if rp.result.Len() > 0:
+try:
+_json_pb(_gproto, rc.out_msg, rp.result, rp.result.Len(), _ws(rp.result, rp.result.Len(), 0), reply, 0)
+catch _e2:
+failed = true
+end
+end
+if failed:
+grpc.SetStatus(slot, grpc.GRPC_INTERNAL, "the answer does not fit its message")
+ret
+end
+grpc.Send(slot, reply)
+end
+func _grpc_loop():
+grpc.Serve(_gsrv)
+end
+@en "ProtoToJson"
+@fa "پروتو به جیسون"
+pub func ProtoToJson(schema: str, message: str, data: compress.ByteBuf): str throw:
+mut sc := _parse_proto(schema)
+defer _free_proto(sc)
+if sc.err.Len() > 0: throw Error.New(ErrorKind.InvalidArgument, sc.err + "") end
+mi := _msg_index(sc, message)
+if mi < 0: throw Error.New(ErrorKind.NotFound, "no message " + message) end
+mut r := compress.ReaderFromBuf(data)
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+try _pb_json(sc, mi, r, b, 0)
+ret str.BufStr(b)
+end
+@en "JsonToProto"
+@fa "جیسون به پروتو"
+pub func JsonToProto(schema: str, message: str, text: str): compress.ByteBuf throw:
+mut sc := _parse_proto(schema)
+defer _free_proto(sc)
+if sc.err.Len() > 0: throw Error.New(ErrorKind.InvalidArgument, sc.err + "") end
+mi := _msg_index(sc, message)
+if mi < 0: throw Error.New(ErrorKind.NotFound, "no message " + message) end
+mut out := compress.NewByteBuf()
+n := text.Len()
+mut failed := false
+mut why := Error {}
+try:
+_json_pb(sc, mi, text, n, _ws(text, n, 0), out, 0)
+catch e:
+failed = true
+why = e
+end
+if failed:
+compress.BufFree(out)
+throw why
+end
+ret out
+end
+@en "UseProto"
+@fa "به کارگیری پروتو"
+pub func UseProto(schema: str): str:
+mut sc := _parse_proto(schema)
+if sc.err.Len() > 0:
+err := str.Clone(sc.err)
+_free_proto(sc)
+ret err
+end
+if _gproto_set: _free_proto(_gproto) end
+_gproto = sc
+_gproto_set = true
+each r in sc.rpcs:
+p := _rpc_path(sc, r)
+grpc.RegisterMethod(p, _grpc_entry)
+end
+ret ""
+end
+@en "RunGrpc"
+@fa "اجرای جی آر پی سی"
+pub func RunGrpc(port: int): int:
+_gsrv = grpc.NewServer(port)
+if not grpc.Listen(_gsrv): ret 0 end
+_t := spawn(_grpc_loop)
+ret grpc.Port(_gsrv)
 end
 package api
 import net.http
@@ -407464,6 +408520,194 @@ throw _validation()
 end
 end
 package api
+import net.http
+import net.router
+import str
+import mem
+func _jr_reply(b &: str.StringBuilder, rp: _Rpc*, code: int, id: str):
+str.BufAppend(b, "{\"jsonrpc\":\"2.0\",")
+if rp.failed:
+str.BufAppend(b, "\"error\":{\"code\":")
+mut c := code
+if c == 0: c = JsonRpcCode(rp.status) end
+str.BufAppendInt(b, c as i64)
+str.BufAppend(b, ",\"message\":")
+_jstr(b, rp.message)
+str.BufAppend(b, ",\"data\":")
+str.BufAppend(b, rp.data)
+str.BufAppendChar(b, 125)
+else:
+str.BufAppend(b, "\"result\":")
+if rp.result.Len() == 0:
+str.BufAppend(b, "null")
+else:
+str.BufAppend(b, rp.result)
+end
+end
+str.BufAppend(b, ",\"id\":")
+if id.Len() == 0:
+str.BufAppend(b, "null")
+else:
+str.BufAppend(b, id)
+end
+str.BufAppendChar(b, 125)
+end
+func _jr_fail(b &: str.StringBuilder, outer: i64, names: Vector<str>, vals: Vector<str>, status: int, code: str, rpc_code: int, id: str):
+rp := _rpc_fail("jsonrpc", outer, names, vals, status, code)
+_jr_reply(b, rp, rpc_code, id)
+_rpc_free(rp)
+end
+func _jr_id_ok(s: str, a: int, e: int): bool:
+c := _byte(s, a)
+if c == 34 or c == 45 or (c >= 48 and c <= 57): ret true end
+ret _raw_is_lit(s, a, e, "null")
+end
+func _raw_is_lit(s: str, a: int, e: int, lit: str): bool:
+if e - a != lit.Len(): ret false end
+repeat lit.Len() in i:
+if _byte(s, a + i) != _byte(lit, i): ret false end
+end
+ret true
+end
+func _jr_one(b &: str.StringBuilder, outer: i64, s: str, n: int, p: int, names: Vector<str>, vals: Vector<str>): bool:
+if p >= n or _byte(s, p) != 123:
+_jr_fail(b, outer, names, vals, 400, "invalid_request", -32600, "")
+ret true
+end
+ip := _find(s, n, p, "id")
+mut ie := -1
+if ip >= 0:
+ie = _val_end(s, n, ip, 0)
+if ie < 0 or not _jr_id_ok(s, ip, ie):
+_jr_fail(b, outer, names, vals, 400, "invalid_request", -32600, "")
+ret true
+end
+end
+has_id := ip >= 0
+mut id := ""
+if has_id:
+id = s.Substr(ip, ie - ip)
+else:
+id = str.Clone("")
+end
+defer mem.Free(id as void*)
+vp := _find(s, n, p, "jsonrpc")
+mp := _find(s, n, p, "method")
+mut ok := vp >= 0 and mp >= 0 and _byte(s, mp) == 34
+if ok:
+ve := _str_end(s, n, vp)
+ok = ve > 0 and _raw_is(s, vp, ve, "2.0")
+end
+if not ok:
+_jr_fail(b, outer, names, vals, 400, "invalid_request", -32600, id)
+ret true
+end
+method := _unq(s, mp, _str_end(s, n, mp))
+defer mem.Free(method as void*)
+mut params := ""
+pp := _find(s, n, p, "params")
+if pp >= 0:
+pe := _val_end(s, n, pp, 0)
+c := _byte(s, pp)
+if c == 91 or c != 123:
+if not has_id: ret false end
+_jr_fail(b, outer, names, vals, 400, "invalid_params", -32602, id)
+ret true
+end
+params = s.Substr(pp, pe - pp)
+else:
+params = str.Clone("{}")
+end
+defer mem.Free(params as void*)
+fn := _rpc_fn(method)
+if fn == 0:
+if not has_id: ret false end
+_jr_fail(b, outer, names, vals, 404, "method_not_found", -32601, id)
+ret true
+end
+rp := _rpc_new("jsonrpc")
+_rpc_run(fn, rp, outer, method, params, names, vals)
+if has_id:
+_jr_reply(b, rp, 0, id)
+end
+_rpc_free(rp)
+ret has_id
+end
+func _jr_answer(outer: i64, body: str, names: Vector<str>, vals: Vector<str>): str:
+n := body.Len()
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+p := _ws(body, n, 0)
+e := _val_end(body, n, p, 0)
+if p >= n or e < 0 or _ws(body, n, e) != n:
+_jr_fail(b, outer, names, vals, 400, "malformed_body", -32700, "")
+ret str.BufStr(b)
+end
+if n > _body_limit:
+_jr_fail(b, outer, names, vals, 413, "body_too_large", 0, "")
+ret str.BufStr(b)
+end
+if _byte(body, p) != 91:
+_jr_one(b, outer, body, n, p, names, vals)
+ret str.BufStr(b)
+end
+items := _items(body, n, p)
+defer items.Free()
+if items.Len() == 0:
+_jr_fail(b, outer, names, vals, 400, "invalid_request", -32600, "")
+ret str.BufStr(b)
+end
+str.BufAppendChar(b, 91)
+mut any := false
+mut one := str.NewBuilder()
+defer str.BufFree(one)
+each at in items:
+str.BufReset(one)
+if _jr_one(one, outer, body, n, at, names, vals):
+if any: str.BufAppendChar(b, 44) end
+piece := str.BufStr(one)
+str.BufAppend(b, piece)
+mem.Free(piece as void*)
+any = true
+end
+end
+if not any: ret str.Clone("") end
+str.BufAppendChar(b, 93)
+ret str.BufStr(b)
+end
+func _jr_entry(ctx: i64):
+mut names := Vector {} as Vector<str>
+defer names.Free()
+mut vals := Vector {} as Vector<str>
+defer vals.Free()
+text := _jr_answer(ctx, http.Body(ctx), names, vals)
+if text.Len() == 0:
+http.SetStatus(ctx, 204)
+else:
+http.SetStatus(ctx, 200)
+http.Json(ctx, text)
+end
+mem.Free(text as void*)
+end
+@en "JsonRpcAnswer"
+@fa "پاسخ جیسون آر پی سی"
+pub func JsonRpcAnswer(body: str, lang: str): str:
+mut names := Vector {} as Vector<str>
+defer names.Free()
+mut vals := Vector {} as Vector<str>
+defer vals.Free()
+if lang.Len() > 0:
+names.Push("Accept-Language")
+vals.Push(lang)
+end
+ret _jr_answer(0, body, names, vals)
+end
+@en "MountJsonRpc"
+@fa "نصب جیسون آر پی سی"
+pub func MountJsonRpc(r &: router.Router, path: str):
+router.Post(r, path, _jr_entry)
+end
+package api
 import i18n
 import str
 import mem
@@ -407515,6 +408759,9 @@ ret match key:
 "already_exists": "This already exists" end
 "unavailable": "The service is not available right now" end
 "unsupported": "This is not supported" end
+"invalid_request": "The request is not a valid call" end
+"method_not_found": "This method does not exist" end
+"invalid_params": "The parameters must be an object" end
 "error": "The request could not be completed" end
 else: "" end
 end
@@ -407567,6 +408814,9 @@ ret match key:
 "already_exists": "این مورد از قبل وجود دارد" end
 "unavailable": "سرویس اکنون در دسترس نیست" end
 "unsupported": "این کار پشتیبانی نمی‌شود" end
+"invalid_request": "درخواست یک فراخوانی معتبر نیست" end
+"method_not_found": "این متد وجود ندارد" end
+"invalid_params": "پارامترها باید یک شیء باشند" end
 "error": "درخواست انجام نشد" end
 else: "" end
 end
@@ -407623,6 +408873,9 @@ ret match key:
 "already_exists": "هذا موجود مسبقًا" end
 "unavailable": "الخدمة غير متاحة الآن" end
 "unsupported": "هذا غير مدعوم" end
+"invalid_request": "الطلب ليس استدعاءً صالحًا" end
+"method_not_found": "هذه الطريقة غير موجودة" end
+"invalid_params": "يجب أن تكون المعاملات كائنًا" end
 "error": "تعذّر إتمام الطلب" end
 else: "" end
 end
@@ -408243,6 +409496,895 @@ end
 end
 package api
 import net.http
+import str
+import mem
+import sync
+mut _rpc_fns := HashMap {} as HashMap<str, i64>
+mut _rpc_live := HashMap {} as HashMap<i64, i64>
+mut _rpc_mu := sync.NewMutex()
+struct _RpcField:
+pub field: str = ""
+pub code: str = ""
+pub message: str = ""
+end
+struct _Rpc:
+pub proto: str = ""
+pub failed: bool = false
+pub status: int = 200
+pub code: str = ""
+pub message: str = ""
+pub lang: str = ""
+pub request_id: str = ""
+pub data: str = ""
+pub result: str = ""
+pub fields: Vector<_RpcField> = Vector {}
+pub hnames: Vector<str> = Vector {}
+pub hvals: Vector<str> = Vector {}
+pub want_status: int = 0
+pub want_code: str = ""
+end
+func _protocol(c: _Call*): str:
+if c.rpc == 0: ret "http" end
+ret (c.rpc as _Rpc*).proto
+end
+func _rpc_new(proto: str): _Rpc*:
+rp := mem.AllocateZeroed(size(_Rpc)) as _Rpc*
+rp[0] = _Rpc { proto = proto, code = str.Clone(""), message = str.Clone(""), lang = str.Clone(""), request_id = str.Clone(""), data = str.Clone(""), result = str.Clone("") }
+ret rp
+end
+func _rpc_free(rp: _Rpc*):
+if rp == null: ret end
+mem.Free(rp.code as void*)
+mem.Free(rp.message as void*)
+mem.Free(rp.lang as void*)
+mem.Free(rp.request_id as void*)
+mem.Free(rp.data as void*)
+mem.Free(rp.result as void*)
+each f in rp.fields:
+mem.Free(f.field as void*)
+mem.Free(f.code as void*)
+mem.Free(f.message as void*)
+end
+rp.fields.Free()
+each s in rp.hnames:
+mem.Free(s as void*)
+end
+rp.hnames.Free()
+each s in rp.hvals:
+mem.Free(s as void*)
+end
+rp.hvals.Free()
+mem.Free(rp as void*)
+end
+func _error_object(p: Problem): str:
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+str.BufAppend(b, "{\"status\":")
+str.BufAppendInt(b, p.status as i64)
+str.BufAppend(b, ",\"code\":")
+_jstr(b, p.code)
+str.BufAppend(b, ",\"lang\":")
+_jstr(b, p.lang)
+str.BufAppend(b, ",\"message\":")
+_jstr(b, p.message)
+if p.request_id.Len() > 0:
+str.BufAppend(b, ",\"request_id\":")
+_jstr(b, p.request_id)
+end
+if p.fields.Len() > 0:
+str.BufAppend(b, ",\"fields\":")
+_jfields(b, p)
+end
+_jextras(b, p)
+str.BufAppendChar(b, 125)
+ret str.BufStr(b)
+end
+func _rpc_keep(c: _Call*, p: Problem):
+rp := c.rpc as _Rpc*
+rp.failed = true
+rp.status = p.status
+mem.Free(rp.code as void*)
+rp.code = str.Clone(p.code)
+mem.Free(rp.message as void*)
+rp.message = str.Clone(p.message)
+mem.Free(rp.lang as void*)
+rp.lang = str.Clone(p.lang)
+mem.Free(rp.request_id as void*)
+rp.request_id = str.Clone(p.request_id)
+mem.Free(rp.data as void*)
+rp.data = _error_object(p)
+each f in p.fields:
+rp.fields.Push(_RpcField { field = str.Clone(f.field), code = str.Clone(f.code), message = str.Clone(f.message) })
+end
+end
+func _rpc_skip_header(name: str): bool:
+ret str.EqualFold(name, "Content-Type") or str.EqualFold(name, "Content-Length") or str.EqualFold(name, "X-Content-Type-Options") or str.EqualFold(name, "X-Frame-Options") or str.EqualFold(name, "Referrer-Policy") or str.EqualFold(name, "Vary") or str.EqualFold(name, "Access-Control-Allow-Origin")
+end
+func _unwrap_data(body: str): str:
+n := body.Len()
+if _cfg.output.envelope != "data": ret str.Clone(body) end
+p := _ws(body, n, 0)
+v := _find(body, n, p, "data")
+if v < 0: ret str.Clone(body) end
+e := _val_end(body, n, v, 0)
+if e < 0: ret str.Clone(body) end
+ret body.Substr(v, e - v)
+end
+func _rpc_run(fn: i64, rp: _Rpc*, outer: i64, method: str, params: str, names: Vector<str>, vals: Vector<str>):
+target := "/" + method
+h := http.NewLocal("POST", target, params)
+mem.Free(target as void*)
+if outer != 0: http.LocalInherit(h, outer) end
+http.LocalHeader(h, "Content-Type", "application/json")
+repeat names.Len() in i:
+http.LocalHeader(h, names.Get(i), vals.Get(i))
+end
+sync.Lock(_rpc_mu)
+_rpc_live.Put(h, (rp as void*) as i64)
+sync.Unlock(_rpc_mu)
+callhandler(fn, h)
+sync.Lock(_rpc_mu)
+_rpc_live.Remove(h)
+sync.Unlock(_rpc_mu)
+if not rp.failed:
+rp.status = http.Status(h)
+mem.Free(rp.result as void*)
+rp.result = _unwrap_data(http.LocalBody(h))
+end
+repeat http.LocalHeaderCount(h) in i:
+k := http.LocalHeaderName(h, i)
+if not _rpc_skip_header(k):
+rp.hnames.Push(str.Lower(k))
+rp.hvals.Push(str.Clone(http.LocalHeaderValue(h, i)))
+end
+end
+http.FreeLocal(h)
+end
+func _rpc_fail_w(ctx: i64):
+req := BeginRpc(ctx, "")
+c := req.st as _Call*
+if c.rpc != 0:
+rp := c.rpc as _Rpc*
+p := ProblemOf(req, Fail(rp.want_status, rp.want_code), false)
+WriteProblem(req, p)
+end
+End(req)
+end
+func _rpc_fail(proto: str, outer: i64, names: Vector<str>, vals: Vector<str>, status: int, code: str): _Rpc*:
+rp := _rpc_new(proto)
+rp.want_status = status
+rp.want_code = code
+_rpc_run(_rpc_fail_w, rp, outer, "", "", names, vals)
+ret rp
+end
+func _rpc_fn(name: str): i64:
+if _rpc_fns.Has(name): ret _rpc_fns.Get(name) end
+ret 0
+end
+@en "RpcMethod"
+@fa "متد آر پی سی"
+pub func RpcMethod(name: str, fn: i64):
+if _rpc_fns.Has(name):
+_rpc_fns.Put(name, fn)
+ret
+end
+_rpc_fns.Put(str.Clone(name), fn)
+end
+@en "BeginRpc"
+@fa "آغاز آر پی سی"
+pub func BeginRpc(ctx: i64, method: str): Request:
+req := Begin(ctx, "POST", method)
+c := req.st as _Call*
+sync.Lock(_rpc_mu)
+if _rpc_live.Has(ctx):
+c.rpc = _rpc_live.Get(ctx)
+end
+sync.Unlock(_rpc_mu)
+ret req
+end
+@en "GrpcCode"
+@fa "کد جی آر پی سی"
+pub func GrpcCode(status: int): int:
+if status < 400: ret 0 end
+if status == 400 or status == 422: ret 3 end
+if status == 401: ret 16 end
+if status == 403: ret 7 end
+if status == 404: ret 5 end
+if status == 409: ret 6 end
+if status == 413 or status == 429: ret 8 end
+if status == 501: ret 12 end
+if status == 503: ret 14 end
+if status == 504: ret 4 end
+if status < 500: ret 9 end
+ret 13
+end
+@en "JsonRpcCode"
+@fa "کد جیسون آر پی سی"
+pub func JsonRpcCode(status: int): int:
+if status < 400: ret 0 end
+if status == 400 or status == 422: ret -32602 end
+if status == 401: ret -32001 end
+if status == 403: ret -32003 end
+if status == 404: ret -32004 end
+if status == 409: ret -32009 end
+if status == 413 or status == 429: ret -32029 end
+if status == 501: ret -32601 end
+if status == 503: ret -32050 end
+if status == 504: ret -32040 end
+if status < 500: ret -32000 end
+ret -32603
+end
+package api
+import str
+import mem
+const _PK_DOUBLE := 1
+const _PK_FLOAT := 2
+const _PK_INT32 := 3
+const _PK_INT64 := 4
+const _PK_UINT32 := 5
+const _PK_UINT64 := 6
+const _PK_SINT32 := 7
+const _PK_SINT64 := 8
+const _PK_FIXED32 := 9
+const _PK_FIXED64 := 10
+const _PK_SFIXED32 := 11
+const _PK_SFIXED64 := 12
+const _PK_BOOL := 13
+const _PK_STRING := 14
+const _PK_BYTES := 15
+const _PK_MSG := 16
+const _PK_MAP := 17
+struct _PField:
+pub name: str = ""
+pub num: int = 0
+pub type_name: str = ""
+pub repeated: bool = false
+pub optional: bool = false
+pub kind: int = 0
+pub msg: int = -1
+pub key_kind: int = 0
+pub val_kind: int = 0
+pub val_msg: int = -1
+pub val_name: str = ""
+end
+struct _PMsg:
+pub name: str = ""
+pub fields: Vector<_PField> = Vector {}
+end
+struct _PRpc:
+pub service: str = ""
+pub method: str = ""
+pub input: str = ""
+pub output: str = ""
+pub in_msg: int = -1
+pub out_msg: int = -1
+end
+struct _PSchema:
+pub package: str = ""
+pub msgs: Vector<_PMsg> = Vector {}
+pub rpcs: Vector<_PRpc> = Vector {}
+pub services: Vector<str> = Vector {}
+pub err: str = ""
+pub owned: Vector<i64> = Vector {}
+end
+struct _LockEntry:
+pub msg: str = ""
+pub field: str = ""
+pub num: int = 0
+pub type_name: str = ""
+pub repeated: bool = false
+pub reserved: bool = false
+end
+@en "LockResult"
+@fa "نتیجه‌قفل"
+pub struct LockResult:
+@en "lock"
+@fa "قفل"
+pub lock: str = ""
+@en "schema"
+@fa "طرح"
+pub schema: str = ""
+@en "problems"
+@fa "مشکلات"
+pub problems: Vector<str> = Vector {}
+end
+func _sc_own(sc &: _PSchema, s: str): str:
+sc.owned.Push((s as void*) as i64)
+ret s
+end
+func _scalar_kind(t: str): int:
+ret match t:
+"double": _PK_DOUBLE end
+"float": _PK_FLOAT end
+"int32": _PK_INT32 end
+"int64": _PK_INT64 end
+"uint32": _PK_UINT32 end
+"uint64": _PK_UINT64 end
+"sint32": _PK_SINT32 end
+"sint64": _PK_SINT64 end
+"fixed32": _PK_FIXED32 end
+"fixed64": _PK_FIXED64 end
+"sfixed32": _PK_SFIXED32 end
+"sfixed64": _PK_SFIXED64 end
+"bool": _PK_BOOL end
+"string": _PK_STRING end
+"bytes": _PK_BYTES end
+else: 0 end
+end
+end
+func _msg_index(sc: _PSchema, name: str): int:
+repeat sc.msgs.Len() in i:
+if sc.msgs.Get(i).name == name: ret i end
+end
+ret -1
+end
+func _words(s: str): Vector<str>:
+mut out := Vector {} as Vector<str>
+n := s.Len()
+mut i := 0
+until i < n:
+until i < n and (_byte(s, i) == 32 or _byte(s, i) == 9):
+i++
+end
+if i >= n: break end
+a := i
+until i < n and _byte(s, i) != 32 and _byte(s, i) != 9:
+i++
+end
+out.Push(s.Substr(a, i - a))
+end
+ret out
+end
+func _atoi(s: str): int:
+mut v := 0
+repeat s.Len() in i:
+c := _byte(s, i)
+if c < 48 or c > 57: ret -1 end
+v = v * 10 + (c - 48)
+if v > 536870911: ret -1 end
+end
+if s.Len() == 0: ret -1 end
+ret v
+end
+func _starts_word(line: str, w: str): bool:
+ret line.StartsWith(w) and line.Len() > w.Len() and _byte(line, w.Len()) == 32
+end
+func _rest(line: str, w: str): str:
+ret str.Trim(line.Substr(w.Len(), line.Len() - w.Len()))
+end
+func _parse_field_line(sc &: _PSchema, body: str, f &: _PField): str:
+eqp := body.Find(" = ")
+if eqp <= 0: ret "a field needs 'name = number type': " + body end
+nm := body.Substr(0, eqp)
+f.name = _sc_own(sc, str.Trim(nm))
+mem.Free(nm as void*)
+tail := body.Substr(eqp + 3, body.Len() - eqp - 3)
+defer mem.Free(tail as void*)
+mut ws := _words(tail)
+defer _free_strs(ws)
+if ws.Len() < 2: ret "a field needs a number and a type: " + body end
+f.num = _atoi(ws.Get(0))
+if f.num < 0: ret "a field number is not valid: " + body end
+f.type_name = _sc_own(sc, str.Clone(ws.Get(1)))
+repeat ws.Len() - 2 in k:
+w := ws.Get(k + 2)
+if w == "repeated": f.repeated = true
+else w == "optional": f.optional = true
+else w == "reserved": f.optional = false
+else:
+ret "unknown word '" + w + "' in: " + body
+end
+end
+ret ""
+end
+func _split_map(t: str, k &: str, v &: str): bool:
+if not t.StartsWith("map<") or not t.EndsWith(">"): ret false end
+inner := t.Substr(4, t.Len() - 5)
+defer mem.Free(inner as void*)
+c := inner.Find(",")
+if c <= 0: ret false end
+a := inner.Substr(0, c)
+b := inner.Substr(c + 1, inner.Len() - c - 1)
+k = str.Trim(a)
+v = str.Trim(b)
+mem.Free(a as void*)
+mem.Free(b as void*)
+ret true
+end
+func _resolve(sc &: _PSchema): str:
+repeat sc.msgs.Len() in mi:
+mut m := sc.msgs.Get(mi)
+repeat m.fields.Len() in fi:
+mut f := m.fields.Get(fi)
+mut mk := ""
+mut mv := ""
+if _split_map(f.type_name, mk, mv):
+f.kind = _PK_MAP
+f.key_kind = _scalar_kind(mk)
+f.val_kind = _scalar_kind(mv)
+f.val_name = _sc_own(sc, mv)
+if f.val_kind == 0:
+f.val_msg = _msg_index(sc, mv)
+f.val_kind = _PK_MSG
+end
+bad_key := f.key_kind == 0 or f.key_kind == _PK_DOUBLE or f.key_kind == _PK_FLOAT or f.key_kind == _PK_BYTES
+mem.Free(mk as void*)
+if bad_key or (f.val_kind == _PK_MSG and f.val_msg < 0):
+ret "a map type is not valid: " + m.name + "." + f.name + " " + f.type_name
+end
+else:
+f.kind = _scalar_kind(f.type_name)
+if f.kind == 0:
+f.msg = _msg_index(sc, f.type_name)
+if f.msg < 0: ret "unknown type " + f.type_name + " in " + m.name + "." + f.name end
+f.kind = _PK_MSG
+end
+end
+m.fields.Set(fi, f)
+end
+sc.msgs.Set(mi, m)
+end
+repeat sc.rpcs.Len() in ri:
+mut r := sc.rpcs.Get(ri)
+r.in_msg = _msg_index(sc, r.input)
+r.out_msg = _msg_index(sc, r.output)
+if r.in_msg < 0 or r.out_msg < 0:
+ret "unknown message in rpc " + r.service + "." + r.method
+end
+sc.rpcs.Set(ri, r)
+end
+ret ""
+end
+func _parse_proto(text: str): _PSchema:
+mut sc := _PSchema {}
+mut lines := text.Split("\n")
+defer _free_strs(lines)
+mut service := ""
+mut err := ""
+each raw in lines:
+line := str.Trim(raw)
+_sc_own(sc, line)
+if line.Len() == 0 or _byte(line, 0) == 35: continue end
+if _starts_word(line, "package"):
+sc.package = _sc_own(sc, _rest(line, "package"))
+else _starts_word(line, "message"):
+sc.msgs.Push(_PMsg { name = _sc_own(sc, _rest(line, "message")) })
+else _starts_word(line, "service"):
+service = _sc_own(sc, _rest(line, "service"))
+sc.services.Push(service)
+else _starts_word(line, "rpc"):
+r := _rest(line, "rpc")
+mut ws := _words(r)
+mem.Free(r as void*)
+if ws.Len() != 3 or service.Len() == 0:
+_free_strs(ws)
+err = "an rpc needs a service and 'rpc Method Input Output': " + line
+break
+end
+sc.rpcs.Push(_PRpc { service = service, method = _sc_own(sc, str.Clone(ws.Get(0))), input = _sc_own(sc, str.Clone(ws.Get(1))), output = _sc_own(sc, str.Clone(ws.Get(2))) })
+_free_strs(ws)
+else _starts_word(line, "field"):
+if sc.msgs.Len() == 0:
+err = "a field outside a message: " + line
+break
+end
+body := _rest(line, "field")
+mut f := _PField {}
+err = _parse_field_line(sc, body, f)
+mem.Free(body as void*)
+if err.Len() > 0: break end
+mut m := sc.msgs.Get(sc.msgs.Len() - 1)
+m.fields.Push(f)
+sc.msgs.Set(sc.msgs.Len() - 1, m)
+else:
+err = "unknown line: " + line
+break
+end
+end
+if err.Len() == 0: err = _resolve(sc) end
+if err.Len() > 0: sc.err = _sc_own(sc, err) end
+ret sc
+end
+func _free_proto(sc &: _PSchema):
+each p in sc.owned:
+mem.Free(p as void*)
+end
+sc.owned.Free()
+each m in sc.msgs:
+mut fs := m.fields
+fs.Free()
+end
+sc.msgs.Free()
+sc.rpcs.Free()
+sc.services.Free()
+end
+func _schema_text(sc: _PSchema): str:
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+if sc.package.Len() > 0:
+str.BufAppend(b, "package ")
+str.BufAppend(b, sc.package)
+str.BufAppendChar(b, 10)
+end
+each svc in sc.services:
+str.BufAppend(b, "service ")
+str.BufAppend(b, svc)
+str.BufAppendChar(b, 10)
+each r in sc.rpcs:
+if r.service == svc:
+str.BufAppend(b, "rpc ")
+str.BufAppend(b, r.method)
+str.BufAppendChar(b, 32)
+str.BufAppend(b, r.input)
+str.BufAppendChar(b, 32)
+str.BufAppend(b, r.output)
+str.BufAppendChar(b, 10)
+end
+end
+end
+each m in sc.msgs:
+str.BufAppend(b, "message ")
+str.BufAppend(b, m.name)
+str.BufAppendChar(b, 10)
+each f in m.fields:
+str.BufAppend(b, "field ")
+str.BufAppend(b, f.name)
+str.BufAppend(b, " = ")
+str.BufAppendInt(b, f.num as i64)
+str.BufAppendChar(b, 32)
+str.BufAppend(b, f.type_name)
+if f.repeated: str.BufAppend(b, " repeated") end
+if f.optional: str.BufAppend(b, " optional") end
+str.BufAppendChar(b, 10)
+end
+end
+ret str.BufStr(b)
+end
+func _is_ident(s: str): bool:
+n := s.Len()
+if n == 0: ret false end
+repeat n in i:
+c := _byte(s, i)
+alpha := (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+if not alpha and not (i > 0 and c >= 48 and c <= 57): ret false end
+end
+ret true
+end
+func _proto_msg_name(sc: _PSchema, name: str): str:
+if _is_ident(name): ret str.Clone(name) end
+i := _msg_index(sc, name)
+ret "Message" + str.FromInt((i + 1) as i64)
+end
+func _proto_type(sc: _PSchema, t: str): str:
+if _scalar_kind(t) > 0: ret str.Clone(t) end
+ret _proto_msg_name(sc, t)
+end
+func _lock_parse(text: str): Vector<_LockEntry>:
+mut out := Vector {} as Vector<_LockEntry>
+mut lines := text.Split("\n")
+defer _free_strs(lines)
+each raw in lines:
+line := str.Trim(raw)
+dot := line.Find(".")
+eqp := line.Find(" = ")
+if line.Len() == 0 or _byte(line, 0) == 35 or dot <= 0 or eqp <= dot:
+mem.Free(line as void*)
+continue
+end
+tail := line.Substr(eqp + 3, line.Len() - eqp - 3)
+mut ws := _words(tail)
+mem.Free(tail as void*)
+if ws.Len() >= 2 and _atoi(ws.Get(0)) > 0:
+fname := line.Substr(dot + 1, eqp - dot - 1)
+mut e := _LockEntry { msg = line.Substr(0, dot), field = str.Trim(fname), num = _atoi(ws.Get(0)), type_name = str.Clone(ws.Get(1)) }
+mem.Free(fname as void*)
+repeat ws.Len() - 2 in k:
+w := ws.Get(k + 2)
+if w == "repeated": e.repeated = true end
+if w == "reserved": e.reserved = true end
+end
+out.Push(e)
+end
+_free_strs(ws)
+mem.Free(line as void*)
+end
+ret out
+end
+func _lock_free(v &: Vector<_LockEntry>):
+each e in v:
+mem.Free(e.msg as void*)
+mem.Free(e.field as void*)
+mem.Free(e.type_name as void*)
+end
+v.Free()
+end
+func _wire_group(t: str): int:
+k := _scalar_kind(t)
+if k == _PK_INT32 or k == _PK_INT64 or k == _PK_UINT32 or k == _PK_UINT64 or k == _PK_BOOL: ret 1 end
+if k == _PK_SINT32 or k == _PK_SINT64: ret 2 end
+if k == _PK_FIXED32 or k == _PK_SFIXED32: ret 3 end
+if k == _PK_FIXED64 or k == _PK_SFIXED64: ret 4 end
+if k == _PK_STRING or k == _PK_BYTES: ret 5 end
+if k == _PK_FLOAT: ret 6 end
+if k == _PK_DOUBLE: ret 7 end
+if t.StartsWith("map<"): ret 8 end
+ret 9
+end
+func _compatible(old_t: str, old_rep: bool, new_t: str, new_rep: bool): bool:
+if old_t == new_t and old_rep == new_rep: ret true end
+og := _wire_group(old_t)
+ng := _wire_group(new_t)
+if og == 8 or ng == 8:
+if og != ng: ret false end
+mut ok1 := ""
+mut ov1 := ""
+mut nk1 := ""
+mut nv1 := ""
+_split_map(old_t, ok1, ov1)
+_split_map(new_t, nk1, nv1)
+same := _compatible(ok1, false, nk1, false) and _compatible(ov1, false, nv1, false)
+mem.Free(ok1 as void*)
+mem.Free(ov1 as void*)
+mem.Free(nk1 as void*)
+mem.Free(nv1 as void*)
+ret same
+end
+len_like := (og == 5 or og == 9) and (ng == 5 or ng == 9)
+if old_rep != new_rep and not len_like: ret false end
+if og == ng: ret true end
+ret (og == 9 and ng == 5 and new_t == "bytes") or (ng == 9 and og == 5 and old_t == "bytes")
+end
+func _lock_find(v: Vector<_LockEntry>, msg: str, field: str): int:
+repeat v.Len() in i:
+e := v.Get(i)
+if e.msg == msg and e.field == field: ret i end
+end
+ret -1
+end
+func _num_taken(v: Vector<_LockEntry>, msg: str, num: int): bool:
+each e in v:
+if e.msg == msg and e.num == num: ret true end
+end
+ret false
+end
+func _next_num(v: Vector<_LockEntry>, msg: str): int:
+mut top := 0
+each e in v:
+if e.msg == msg and e.num > top: top = e.num end
+end
+mut n := top + 1
+if n >= 19000 and n <= 19999: n = 20000 end
+ret n
+end
+func _lock_text(v: Vector<_LockEntry>, order: Vector<str>): str:
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+each m in order:
+mut nums := Vector {} as Vector<int>
+each e in v:
+if e.msg == m: nums.Push(e.num) end
+end
+repeat nums.Len() in i:
+mut j := i
+until j > 0 and nums.Get(j - 1) > nums.Get(j):
+t := nums.Get(j)
+nums.Set(j, nums.Get(j - 1))
+nums.Set(j - 1, t)
+j--
+end
+end
+each num in nums:
+each e in v:
+if e.msg == m and e.num == num:
+str.BufAppend(b, e.msg)
+str.BufAppendChar(b, 46)
+str.BufAppend(b, e.field)
+str.BufAppend(b, " = ")
+str.BufAppendInt(b, e.num as i64)
+str.BufAppendChar(b, 32)
+str.BufAppend(b, e.type_name)
+if e.repeated: str.BufAppend(b, " repeated") end
+if e.reserved: str.BufAppend(b, " reserved") end
+str.BufAppendChar(b, 10)
+end
+end
+end
+nums.Free()
+end
+ret str.BufStr(b)
+end
+@en "LockMerge"
+@fa "ادغام قفل"
+pub func LockMerge(lock: str, schema: str): LockResult:
+mut res := LockResult {}
+mut sc := _parse_proto(schema)
+defer _free_proto(sc)
+if sc.err.Len() > 0:
+res.problems.Push(str.Clone(sc.err))
+res.lock = str.Clone(lock)
+res.schema = str.Clone(schema)
+ret res
+end
+mut entries := _lock_parse(lock)
+defer _lock_free(entries)
+mut order := Vector {} as Vector<str>
+defer order.Free()
+each m in sc.msgs:
+order.Push(m.name)
+end
+each e in entries:
+if not _has_str(order, e.msg): order.Push(e.msg) end
+end
+repeat sc.msgs.Len() in mi:
+mut m := sc.msgs.Get(mi)
+repeat m.fields.Len() in fi:
+mut f := m.fields.Get(fi)
+at := _lock_find(entries, m.name, f.name)
+if at >= 0:
+mut e := entries.Get(at)
+if not _compatible(e.type_name, e.repeated, f.type_name, f.repeated):
+mut was := e.type_name
+if e.repeated: was = "repeated " + e.type_name end
+mut now := f.type_name
+if f.repeated: now = "repeated " + f.type_name end
+res.problems.Push(m.name + "." + f.name + ": " + was + " -> " + now + " is not wire compatible")
+else:
+mem.Free(e.type_name as void*)
+e.type_name = str.Clone(f.type_name)
+e.repeated = f.repeated
+e.reserved = false
+entries.Set(at, e)
+end
+f.num = e.num
+else:
+mut num := f.num
+if num <= 0 or _num_taken(entries, m.name, num): num = _next_num(entries, m.name) end
+f.num = num
+entries.Push(_LockEntry { msg = str.Clone(m.name), field = str.Clone(f.name), num = num, type_name = str.Clone(f.type_name), repeated = f.repeated })
+end
+m.fields.Set(fi, f)
+end
+sc.msgs.Set(mi, m)
+end
+repeat entries.Len() in i:
+mut e := entries.Get(i)
+mi := _msg_index(sc, e.msg)
+mut alive := false
+if mi >= 0:
+each f in sc.msgs.Get(mi).fields:
+if f.name == e.field: alive = true end
+end
+end
+if not alive and not e.reserved:
+e.reserved = true
+entries.Set(i, e)
+end
+end
+res.lock = _lock_text(entries, order)
+res.schema = _schema_text(sc)
+ret res
+end
+@en "ProtoFile"
+@fa "پرونده پروتو"
+pub func ProtoFile(schema: str, lock: str): str:
+mut sc := _parse_proto(schema)
+defer _free_proto(sc)
+if sc.err.Len() > 0: ret "" end
+mut entries := _lock_parse(lock)
+defer _lock_free(entries)
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+str.BufAppend(b, "syntax = \"proto3\";\n")
+if sc.package.Len() > 0:
+str.BufAppend(b, "\npackage ")
+str.BufAppend(b, sc.package)
+str.BufAppend(b, ";\n")
+end
+each svc in sc.services:
+str.BufAppend(b, "\nservice ")
+str.BufAppend(b, svc)
+str.BufAppend(b, " {\n")
+each r in sc.rpcs:
+if r.service == svc:
+in_type := _proto_type(sc, r.input)
+out_type := _proto_type(sc, r.output)
+str.BufAppend(b, "  rpc ")
+str.BufAppend(b, r.method)
+str.BufAppendChar(b, 40)
+str.BufAppend(b, in_type)
+str.BufAppend(b, ") returns (")
+str.BufAppend(b, out_type)
+str.BufAppend(b, ");\n")
+mem.Free(in_type as void*)
+mem.Free(out_type as void*)
+end
+end
+str.BufAppend(b, "}\n")
+end
+each m in sc.msgs:
+mn := _proto_msg_name(sc, m.name)
+str.BufAppend(b, "\nmessage ")
+str.BufAppend(b, mn)
+str.BufAppend(b, " {\n")
+if mn != m.name:
+str.BufAppend(b, "  // ")
+str.BufAppend(b, m.name)
+str.BufAppendChar(b, 10)
+end
+mem.Free(mn as void*)
+each f in m.fields:
+str.BufAppend(b, "  ")
+if f.kind == _PK_MAP:
+mut mk := ""
+mut mv := ""
+_split_map(f.type_name, mk, mv)
+vt := _proto_type(sc, mv)
+str.BufAppend(b, "map<")
+str.BufAppend(b, mk)
+str.BufAppend(b, ", ")
+str.BufAppend(b, vt)
+str.BufAppendChar(b, 62)
+mem.Free(mk as void*)
+mem.Free(mv as void*)
+mem.Free(vt as void*)
+else:
+if f.repeated:
+str.BufAppend(b, "repeated ")
+else f.optional and f.kind != _PK_MSG:
+str.BufAppend(b, "optional ")
+end
+t := _proto_type(sc, f.type_name)
+str.BufAppend(b, t)
+mem.Free(t as void*)
+end
+str.BufAppendChar(b, 32)
+if _is_ident(f.name):
+str.BufAppend(b, f.name)
+else:
+str.BufAppend(b, "field_")
+str.BufAppendInt(b, f.num as i64)
+end
+str.BufAppend(b, " = ")
+str.BufAppendInt(b, f.num as i64)
+if not _is_ident(f.name):
+str.BufAppend(b, " [json_name = ")
+_jstr(b, f.name)
+str.BufAppendChar(b, 93)
+end
+str.BufAppend(b, ";\n")
+end
+mut rnums := Vector {} as Vector<int>
+mut rnames := Vector {} as Vector<str>
+each e in entries:
+if e.msg == m.name and e.reserved:
+rnums.Push(e.num)
+if _is_ident(e.field): rnames.Push(e.field) end
+end
+end
+if rnums.Len() > 0:
+str.BufAppend(b, "  reserved ")
+repeat rnums.Len() in i:
+if i > 0: str.BufAppend(b, ", ") end
+str.BufAppendInt(b, rnums.Get(i) as i64)
+end
+str.BufAppend(b, ";\n")
+end
+if rnames.Len() > 0:
+str.BufAppend(b, "  reserved ")
+repeat rnames.Len() in i:
+if i > 0: str.BufAppend(b, ", ") end
+_jstr(b, rnames.Get(i))
+end
+str.BufAppend(b, ";\n")
+end
+rnums.Free()
+rnames.Free()
+str.BufAppend(b, "}\n")
+end
+ret str.BufStr(b)
+end
+package api
+import net.http
 import i18n
 import str
 import mem
@@ -408293,6 +410435,7 @@ pub auth_keys: Vector<str> = Vector {}
 pub auth_boxes: Vector<i64> = Vector {}
 pub owned: Vector<i64> = Vector {}
 pub answered: bool = false
+pub rpc: i64 = 0
 pub start: i64 = 0
 pub deadline: i64 = 0
 pub cx: i64 = 0
@@ -408648,6 +410791,233 @@ ret true
 end
 end
 ret false
+end
+package api
+import net.http
+import net.router
+import str
+import mem
+mut _test_router := router.Router {}
+mut _test_router_set := false
+@en "CallResult"
+@fa "نتیجه‌تماس"
+pub struct CallResult:
+@en "status"
+@fa "وضعیت"
+pub status: int = 0
+@en "body"
+@fa "بدنه"
+pub body: str = ""
+@en "code"
+@fa "کد"
+pub code: str = ""
+@en "message"
+@fa "پیام"
+pub message: str = ""
+@en "lang"
+@fa "زبان"
+pub lang: str = ""
+@en "rpc_code"
+@fa "کد آر پی سی"
+pub rpc_code: int = 0
+@en "fields"
+@fa "فیلدها"
+pub fields: Vector<FieldProblem> = Vector {}
+@en "header_names"
+@fa "نام سرصفحه ها"
+pub header_names: Vector<str> = Vector {}
+@en "header_values"
+@fa "مقدار سرصفحه ها"
+pub header_values: Vector<str> = Vector {}
+@en "Header"
+@fa "سرصفحه"
+pub func Header(name: str): str:
+repeat this.header_names.Len() in i:
+if str.EqualFold(this.header_names.Get(i), name): ret this.header_values.Get(i) end
+end
+ret ""
+end
+@en "Field"
+@fa "فیلد"
+pub func Field(name: str): FieldProblem:
+each f in this.fields:
+if f.field == name: ret f end
+end
+ret FieldProblem {}
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+mem.Free(this.body as void*)
+mem.Free(this.code as void*)
+mem.Free(this.message as void*)
+mem.Free(this.lang as void*)
+each f in this.fields:
+mem.Free(f.field as void*)
+mem.Free(f.code as void*)
+mem.Free(f.message as void*)
+mut m := f.params
+each k, v in m:
+mem.Free(k as void*)
+mem.Free(v as void*)
+end
+m.Free()
+end
+mut fv := this.fields
+fv.Free()
+each s in this.header_names:
+mem.Free(s as void*)
+end
+mut hn := this.header_names
+hn.Free()
+each s in this.header_values:
+mem.Free(s as void*)
+end
+mut hv := this.header_values
+hv.Free()
+end
+end
+func _member_text(s: str, n: int, p: int, key: str): str:
+v := _find(s, n, p, key)
+if v < 0: ret str.Clone("") end
+e := _val_end(s, n, v, 0)
+if e < 0: ret str.Clone("") end
+if _byte(s, v) == 34: ret _unq(s, v, e) end
+ret s.Substr(v, e - v)
+end
+func _read_fields(r &: CallResult, s: str, n: int, at: int):
+if at < 0: ret end
+items := _items(s, n, at)
+defer items.Free()
+each ip in items:
+mut mems := Vector {} as Vector<_Mem>
+if _byte(s, ip) == 123 and _members(s, n, ip, mems) > 0:
+mut fp := FieldProblem { field = str.Clone(""), code = str.Clone(""), message = str.Clone("") }
+mut params := HashMap {} as HashMap<str, str>
+each m in mems:
+mut val := ""
+if _byte(s, m.a) == 34:
+val = _unq(s, m.a, m.b)
+else:
+val = s.Substr(m.a, m.b - m.a)
+end
+if m.key == "field":
+mem.Free(fp.field as void*)
+fp.field = val
+else m.key == "code":
+mem.Free(fp.code as void*)
+fp.code = val
+else m.key == "message":
+mem.Free(fp.message as void*)
+fp.message = val
+else:
+params.Put(str.Clone(m.key), val)
+end
+end
+fp.params = params
+r.fields.Push(fp)
+end
+_free_mems(mems)
+end
+end
+func _read_error(r &: CallResult, s: str):
+n := s.Len()
+p := _ws(s, n, 0)
+if p >= n or _byte(s, p) != 123: ret end
+mut obj := _find(s, n, p, "error")
+mut msg_key := "message"
+mut fields_key := "fields"
+if obj < 0:
+obj = p
+msg_key = "detail"
+fields_key = "errors"
+end
+if _byte(s, obj) != 123: ret end
+mem.Free(r.code as void*)
+r.code = _member_text(s, n, obj, "code")
+mem.Free(r.message as void*)
+r.message = _member_text(s, n, obj, msg_key)
+mem.Free(r.lang as void*)
+r.lang = _member_text(s, n, obj, "lang")
+_read_fields(r, s, n, _find(s, n, obj, fields_key))
+end
+func _new_result(): CallResult:
+ret CallResult { body = str.Clone(""), code = str.Clone(""), message = str.Clone(""), lang = str.Clone("") }
+end
+@en "UseRouter"
+@fa "به کارگیری مسیریاب"
+pub func UseRouter(r: router.Router):
+_test_router = r
+_test_router_set = true
+end
+@en "Call"
+@fa "تماس"
+pub func Call(method: str, path: str, body: str, lang: str): CallResult:
+mut r := _new_result()
+h := http.NewLocal(str.Upper(method), path, body)
+if lang.Len() > 0: http.LocalHeader(h, "Accept-Language", lang) end
+if body.Len() > 0: http.LocalHeader(h, "Content-Type", "application/json") end
+if _test_router_set:
+http.DispatchLocal(_test_router, h)
+else:
+http.SetStatus(h, 404)
+end
+r.status = http.Status(h)
+mem.Free(r.body as void*)
+r.body = str.Clone(http.LocalBody(h))
+repeat http.LocalHeaderCount(h) in i:
+r.header_names.Push(str.Clone(http.LocalHeaderName(h, i)))
+r.header_values.Push(str.Clone(http.LocalHeaderValue(h, i)))
+end
+ct := http.LocalType(h)
+if ct.Len() > 0:
+r.header_names.Push(str.Clone("Content-Type"))
+r.header_values.Push(str.Clone(ct))
+end
+if r.status >= 400: _read_error(r, r.body) end
+http.FreeLocal(h)
+ret r
+end
+@en "CallRpc"
+@fa "تماس آر پی سی"
+pub func CallRpc(method: str, params: str, lang: str): CallResult:
+mut r := _new_result()
+mut names := Vector {} as Vector<str>
+defer names.Free()
+mut vals := Vector {} as Vector<str>
+defer vals.Free()
+if lang.Len() > 0:
+names.Push("Accept-Language")
+vals.Push(lang)
+end
+fn := _rpc_fn(method)
+mut rp := _rpc_new("jsonrpc")
+if fn == 0:
+_rpc_free(rp)
+rp = _rpc_fail("jsonrpc", 0, names, vals, 404, "method_not_found")
+r.rpc_code = -32601
+else:
+mut text := params
+if text.Len() == 0: text = "{}" end
+_rpc_run(fn, rp, 0, method, text, names, vals)
+r.rpc_code = JsonRpcCode(rp.status)
+end
+r.status = rp.status
+mem.Free(r.body as void*)
+if rp.failed:
+r.body = str.Clone(rp.data)
+wrapped := "{\"error\":" + rp.data + "}"
+_read_error(r, wrapped)
+mem.Free(wrapped as void*)
+else:
+r.body = str.Clone(rp.result)
+end
+repeat rp.hnames.Len() in i:
+r.header_names.Push(str.Clone(rp.hnames.Get(i)))
+r.header_values.Push(str.Clone(rp.hvals.Get(i)))
+end
+_rpc_free(rp)
+ret r
 end
 package api
 import net.http
@@ -414211,7 +416581,9 @@ else:
 @en "ClientAddr"
 @fa "نشانی کارخواه"
 pub func ClientAddr(h: i64): str:
-ret _ctx_own(h, rawsock.PeerHost(rawsock.FromFd(_rc(h).fd)))
+a := rawsock.PeerHost(rawsock.FromFd(_rc(h).fd))
+if a.Len() == 0: ret "" end
+ret _ctx_own(h, a)
 end
 end
 @en "Own"
@@ -418270,6 +420642,102 @@ end
 @fa "کارخواه جدید"
 pub func NewClient(): Client:
 ret Client { mu = sync.NewMutex() }
+end
+package http
+import str
+import net.router
+@en "NewLocal"
+@fa "زمینه محلی"
+pub func NewLocal(method: str, target: str, body: str): i64:
+h := salam_ctx_new(-1)
+c := _rc(h)
+c.method = _ctx_own(h, str.Clone(method))
+q := target.Find("?")
+if q >= 0:
+c.path = _ctx_own(h, target.Substr(0, q))
+c.query = _ctx_own(h, target.Substr(q + 1, target.Len() - q - 1))
+else:
+c.path = _ctx_own(h, str.Clone(target))
+c.query = ""
+end
+c.body = _ctx_own(h, str.Clone(body))
+c.body_len = body.Len()
+c.keep_alive = false
+ret h
+end
+@en "LocalInherit"
+@fa "ارث بری محلی"
+pub func LocalInherit(h: i64, outer: i64):
+c := _rc(h)
+o := _rc(outer)
+c.fd = o.fd
+c.raw = o.raw
+c.hdr_pos = o.hdr_pos
+c.hdr_end = o.hdr_end
+each kv in o.req_hdrs:
+c.req_hdrs.Push(kv)
+end
+end
+@en "LocalHeader"
+@fa "سرصفحه محلی"
+pub func LocalHeader(h: i64, name: str, value: str):
+c := _rc(h)
+k := _ctx_own(h, str.Clone(name))
+v := _ctx_own(h, str.Clone(value))
+repeat c.req_hdrs.Len() in i:
+if str.EqualFold(c.req_hdrs.Get(i).k, name):
+c.req_hdrs.Set(i, _KV { k = k, v = v })
+ret
+end
+end
+c.req_hdrs.Push(_KV { k = k, v = v })
+end
+@en "DispatchLocal"
+@fa "فرستادن محلی"
+pub func DispatchLocal(r: router.Router, h: i64): bool:
+if _dispatch(r, h): ret true end
+salam_ctx_set_status(h, 404)
+salam_ctx_set(h, 4, "text/plain; charset=utf-8")
+salam_ctx_set(h, 5, "404 Not Found")
+ret false
+end
+@en "LocalBody"
+@fa "بدنه پاسخ محلی"
+pub func LocalBody(h: i64): str:
+ret salam_ctx_get(h, 5)
+end
+@en "LocalType"
+@fa "نوع پاسخ محلی"
+pub func LocalType(h: i64): str:
+c := _rc(h)
+ct := _kvl_get_field(c.resp_hdrs, "Content-Type")
+if ct.Len() > 0: ret ct end
+ret c.resp_ct
+end
+@en "LocalHeaderCount"
+@fa "شمار سرصفحه های پاسخ محلی"
+pub func LocalHeaderCount(h: i64): int:
+ret _rc(h).resp_hdrs.Len()
+end
+@en "LocalHeaderName"
+@fa "نام سرصفحه پاسخ محلی"
+pub func LocalHeaderName(h: i64, i: int): str:
+c := _rc(h)
+if i < 0 or i >= c.resp_hdrs.Len(): ret "" end
+ret c.resp_hdrs.Get(i).k
+end
+@en "LocalHeaderValue"
+@fa "مقدار سرصفحه پاسخ محلی"
+pub func LocalHeaderValue(h: i64, i: int): str:
+c := _rc(h)
+if i < 0 or i >= c.resp_hdrs.Len(): ret "" end
+ret c.resp_hdrs.Get(i).v
+end
+@en "FreeLocal"
+@fa "آزادسازی محلی"
+pub func FreeLocal(h: i64):
+if h == 0: ret end
+salam_ctx_free(h)
 end
 @en "middleware"
 @fa "میان افزار"

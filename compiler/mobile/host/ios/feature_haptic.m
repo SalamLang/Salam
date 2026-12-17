@@ -4,33 +4,48 @@
 #if SALAM_HOST_HAPTICS
 #import <CoreHaptics/CoreHaptics.h>
 
-static CHHapticEngine *haptic_engine;
-static id<CHHapticAdvancedPatternPlayer> haptic_player;
+/* CHHapticEngine and its player, kept as id: Core Haptics needs iOS 13. */
+static id haptic_engine;
+static id haptic_player;
 
 static int haptic_rich(void)
 {
-    return CHHapticEngine.capabilitiesForHardware.supportsHaptics ? 1 : 0;
+    if (@available(iOS 13.0, *)) {
+        return CHHapticEngine.capabilitiesForHardware.supportsHaptics ? 1 : 0;
+    }
+    return 0;
 }
 
-static CHHapticEngine *haptic_start_engine(void)
+static CHHapticEngine *haptic_start_engine(void) API_AVAILABLE(ios(13.0))
 {
     if (haptic_engine == nil) {
         NSError *err = nil;
-        haptic_engine = [[CHHapticEngine alloc] initAndReturnError:&err];
-        if (haptic_engine == nil) {
+        CHHapticEngine *e = [[CHHapticEngine alloc] initAndReturnError:&err];
+        if (e == nil) {
             return nil;
         }
-        haptic_engine.playsHapticsOnly = YES;
-        haptic_engine.autoShutdownEnabled = YES;
-        haptic_engine.resetHandler = ^{
+        e.playsHapticsOnly = YES;
+        e.autoShutdownEnabled = YES;
+        e.resetHandler = ^{
             haptic_player = nil;
-            [haptic_engine startAndReturnError:nil];
+            [(CHHapticEngine *)haptic_engine startAndReturnError:nil];
         };
+        haptic_engine = e;
     }
-    if (![haptic_engine startAndReturnError:nil]) {
+    CHHapticEngine *engine = haptic_engine;
+    if (![engine startAndReturnError:nil]) {
         return nil;
     }
-    return haptic_engine;
+    return engine;
+}
+
+static void haptic_stop_player(void) API_AVAILABLE(ios(13.0))
+{
+    id<CHHapticAdvancedPatternPlayer> p = haptic_player;
+    if (p != nil) {
+        [p stopAtTime:CHHapticTimeImmediate error:nil];
+    }
+    haptic_player = nil;
 }
 #else
 static int haptic_rich(void)
@@ -50,50 +65,54 @@ int salam_host_haptic_play(const double *values, int count, int looped)
         return 0;
     }
 #if SALAM_HOST_HAPTICS
-    if (haptic_rich()) {
-        NSMutableArray<CHHapticEvent *> *events = [NSMutableArray array];
-        double t = 0;
-        for (int i = 0; i < count; i++) {
-            double ms = values[i * 3];
-            double level = values[i * 3 + 1];
-            double sharp = values[i * 3 + 2];
-            if (ms <= 0) {
-                continue;
+    if (@available(iOS 13.0, *)) {
+        if (haptic_rich()) {
+            NSMutableArray<CHHapticEvent *> *events = [NSMutableArray array];
+            double t = 0;
+            for (int i = 0; i < count; i++) {
+                double ms = values[i * 3];
+                double level = values[i * 3 + 1];
+                double sharp = values[i * 3 + 2];
+                if (ms <= 0) {
+                    continue;
+                }
+                if (level > 0) {
+                    CHHapticEventParameter *pi = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:(float)level];
+                    CHHapticEventParameter *ps = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:(float)sharp];
+                    [events addObject:[[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
+                                                                   parameters:@[ pi, ps ]
+                                                                 relativeTime:t / 1000.0
+                                                                     duration:ms / 1000.0]];
+                }
+                t += ms;
             }
-            if (level > 0) {
-                CHHapticEventParameter *pi = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:(float)level];
-                CHHapticEventParameter *ps = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:(float)sharp];
-                [events addObject:[[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
-                                                               parameters:@[ pi, ps ]
-                                                             relativeTime:t / 1000.0
-                                                                 duration:ms / 1000.0]];
+            if (events.count == 0) {
+                return 0;
             }
-            t += ms;
+            double total = t / 1000.0;
+            BOOL loop = looped != 0;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                CHHapticEngine *engine = haptic_start_engine();
+                if (engine == nil) {
+                    return;
+                }
+                NSError *err = nil;
+                CHHapticPattern *pattern = [[CHHapticPattern alloc] initWithEvents:events parameters:@[] error:&err];
+                if (pattern == nil) {
+                    return;
+                }
+                haptic_stop_player();
+                id<CHHapticAdvancedPatternPlayer> player = [engine createAdvancedPlayerWithPattern:pattern error:&err];
+                if (player == nil) {
+                    return;
+                }
+                player.loopEnabled = loop;
+                player.loopEnd = total;
+                [player startAtTime:CHHapticTimeImmediate error:nil];
+                haptic_player = player;
+            });
+            return 1;
         }
-        if (events.count == 0) {
-            return 0;
-        }
-        double total = t / 1000.0;
-        BOOL loop = looped != 0;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            CHHapticEngine *engine = haptic_start_engine();
-            if (engine == nil) {
-                return;
-            }
-            NSError *err = nil;
-            CHHapticPattern *pattern = [[CHHapticPattern alloc] initWithEvents:events parameters:@[] error:&err];
-            if (pattern == nil) {
-                return;
-            }
-            if (haptic_player != nil) {
-                [haptic_player stopAtTime:CHHapticTimeImmediate error:nil];
-            }
-            haptic_player = [engine createAdvancedPlayerWithPattern:pattern error:&err];
-            haptic_player.loopEnabled = loop;
-            haptic_player.loopEnd = total;
-            [haptic_player startAtTime:CHHapticTimeImmediate error:nil];
-        });
-        return 1;
     }
 #endif
     int strong = 0;
@@ -116,12 +135,11 @@ int salam_host_haptic_play(const double *values, int count, int looped)
 int salam_host_haptic_stop(void)
 {
 #if SALAM_HOST_HAPTICS
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (haptic_player != nil) {
-            [haptic_player stopAtTime:CHHapticTimeImmediate error:nil];
-            haptic_player = nil;
-        }
-    });
+    if (@available(iOS 13.0, *)) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            haptic_stop_player();
+        });
+    }
 #endif
     return 1;
 }

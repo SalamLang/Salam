@@ -1,0 +1,60 @@
+import compress
+import net.http
+import net.router
+
+func report(ctx: i64):
+    mut rows := "["
+    repeat 80 in i:
+        if i > 0:
+            rows += ","
+        end
+        rows += `{"id":` + i + `,"name":"item ` + i + `"}`
+    end
+    http.Json(ctx, rows + "]")
+    _used := http.CompressBody(ctx, http.DefaultEncodings, 0)
+end
+
+func upload(ctx: i64):
+    status := http.DecodeBody(ctx, 1048576)
+    if status != 0:
+        http.SetStatus(ctx, status)
+        http.Text(ctx, "refused")
+        ret
+    end
+    http.Text(ctx, "received " + http.BodyLen(ctx) + " bytes")
+end
+
+func main:
+    println http.ChooseEncoding("gzip, deflate, br, zstd", http.DefaultEncodings)
+    println http.ChooseEncoding("gzip;q=1.0, br;q=0.5", http.DefaultEncodings)
+    println "[" + http.ChooseEncoding("br;q=0, zstd", "br, gzip") + "] means no encoding"
+    text := "salam salam salam salam salam salam"
+    packed := http.EncodeBytes("br", text as void*, text.Len())
+    mut ok := false
+    back := compress.BrotliDecompressBuf(packed, ok)
+    println "br bytes:", ok, back.len
+
+    mut r := router.NewRouter()
+    router.Get(r, "/report", report)
+    router.Post(r, "/upload", upload)
+    mut s := http.NewServer(0)
+    http.Use(s, r)
+    port := http.RunBackgroundPort(s)
+    ep := http.ParseEndpoint("http://127.0.0.1:" + port)
+    mut a := http.SendRaw(
+        ep,
+        "GET /report HTTP/1.1\r\nHost: x\r\nAccept-Encoding: br, gzip\r\nConnection: close\r\n\r\n",
+        null,
+        0
+    )
+    plain := compress.BrotliDecompress(a.data, a.len, ok)
+    println "report:", a.status, a.len < plain.len, ok
+    http.FreeRaw(a)
+
+    body := compress.BrotliCompressStr("a compressed upload, a compressed upload")
+    head := "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Encoding: br\r\nContent-Length: " +
+        body.len + "\r\nConnection: close\r\n\r\n"
+    mut b := http.SendRaw(ep, head, body.data, body.len)
+    println "upload:", b.status, http.RawText(b)
+    http.FreeRaw(b)
+end

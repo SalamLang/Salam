@@ -1,0 +1,362 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package http
+
+import compress
+import mem
+
+const _ENC_NONE := 0
+const _ENC_BR := 1
+const _ENC_ZSTD := 2
+const _ENC_GZIP := 3
+const _ENC_IDENTITY := 4
+const _ENC_STAR := 5
+const _ENC_LEVEL_BR := 4
+const _ENC_LEVEL_ZSTD := 3
+
+@en "DefaultEncodings"
+@fa "رمزگذاری‌های‌پیش‌فرض"
+pub const DefaultEncodings := "br, zstd, gzip"
+
+func _enc_ws(c: int): bool:
+    ret c == 32 or c == 9
+end
+
+func _enc_id(p: u8 *, s: int, e: int): int:
+    if _tok_is(p, s, e, "br"):
+        ret _ENC_BR
+    end
+    if _tok_is(p, s, e, "zstd"):
+        ret _ENC_ZSTD
+    end
+    if _tok_is(p, s, e, "gzip") or _tok_is(p, s, e, "x-gzip"):
+        ret _ENC_GZIP
+    end
+    if _tok_is(p, s, e, "identity"):
+        ret _ENC_IDENTITY
+    end
+    if _tok_is(p, s, e, "*"):
+        ret _ENC_STAR
+    end
+    ret _ENC_NONE
+end
+
+func _enc_name(id: int): str:
+    if id == _ENC_BR:
+        ret "br"
+    end
+    if id == _ENC_ZSTD:
+        ret "zstd"
+    end
+    if id == _ENC_GZIP:
+        ret "gzip"
+    end
+    ret ""
+end
+
+func _enc_qvalue(p: u8 *, s: int, e: int): int:
+    mut i := s
+    until i < e and (p[i] as int) != 59:
+        i++
+    end
+    until i < e:
+        i++
+        until i < e and _enc_ws(p[i] as int):
+            i++
+        end
+        if i + 1 < e and _lc(p[i] as int) == 113:
+            mut k := i + 1
+            until k < e and _enc_ws(p[k] as int):
+                k++
+            end
+            if k < e and (p[k] as int) == 61:
+                k++
+                until k < e and _enc_ws(p[k] as int):
+                    k++
+                end
+                if k >= e:
+                    ret 0
+                end
+                first := p[k] as int
+                if first != 48 and first != 49:
+                    ret 0
+                end
+                mut q := (first - 48) * 1000
+                k++
+                if k < e and (p[k] as int) == 46:
+                    k++
+                    mut scale := 100
+                    until k < e and scale > 0 and (p[k] as int) >= 48 and (p[k] as int) <= 57:
+                        q += ((p[k] as int) - 48) * scale
+                        scale /= 10
+                        k++
+                    end
+                end
+                ret q > 1000 ? 1000 : q
+            end
+        end
+        until i < e and (p[i] as int) != 59:
+            i++
+        end
+    end
+    ret 1000
+end
+
+func _enc_accept(v: str, qs: int*):
+    repeat 6 in k:
+        qs[k] = -1
+    end
+    n := v.Len()
+    p := v as u8 *
+    mut i := 0
+    until i < n:
+        mut s := i
+        until s < n and _enc_ws(p[s] as int):
+            s++
+        end
+        mut e := s
+        until e < n and (p[e] as int) != 44:
+            e++
+        end
+        mut ne := s
+        until ne < e and (p[ne] as int) != 59 and not _enc_ws(p[ne] as int):
+            ne++
+        end
+        id := _enc_id(p, s, ne)
+        if id != _ENC_NONE and qs[id] < 0:
+            qs[id] = _enc_qvalue(p, ne, e)
+        end
+        i = e + 1
+    end
+end
+
+func _enc_choose(accept: str, offered: str): int:
+    if accept.Len() == 0:
+        ret _ENC_NONE
+    end
+    qs := mem.Allocate((6 * 4) as u64) as int*
+    _enc_accept(accept, qs)
+    mut best := _ENC_NONE
+    mut bestq := 0
+    n := offered.Len()
+    p := offered as u8 *
+    mut i := 0
+    until i < n:
+        mut s := i
+        until s < n and (_enc_ws(p[s] as int) or (p[s] as int) == 44):
+            s++
+        end
+        mut e := s
+        until e < n and (p[e] as int) != 44 and not _enc_ws(p[e] as int):
+            e++
+        end
+        if e > s:
+            id := _enc_id(p, s, e)
+            if id >= _ENC_BR and id <= _ENC_GZIP:
+                mut q := qs[id]
+                if q < 0:
+                    q = qs[_ENC_STAR] < 0 ? 0 : qs[_ENC_STAR]
+                end
+                if q > bestq:
+                    bestq = q
+                    best = id
+                end
+            end
+        end
+        i = e
+    end
+    if best != _ENC_NONE and qs[_ENC_IDENTITY] > bestq:
+        best = _ENC_NONE
+    end
+    mem.Free(qs as void*)
+    ret best
+end
+
+func _enc_encode(id: int, p: void *, n: int): compress.ByteBuf:
+    if id == _ENC_BR:
+        ret compress.BrotliCompressLevel(p, n, _ENC_LEVEL_BR)
+    end
+    if id == _ENC_ZSTD:
+        ret compress.ZstdCompressLevel(p, n, _ENC_LEVEL_ZSTD)
+    end
+    ret compress.GzipCompress(p, n)
+end
+
+func _enc_decode(id: int, p: void *, n: int, max: int, status &: int): compress.ByteBuf:
+    status = 400
+    mut out := compress.NewByteBuf()
+    if id == _ENC_BR:
+        mut st := 0
+        out = compress.BrotliDecompressEx(p, n, max, st)
+        if st == compress.BrotliOk:
+            status = 0
+        else st == compress.BrotliErrTooBig:
+            status = 413
+        end
+    else id == _ENC_ZSTD:
+        mut st := 0
+        out = compress.ZstdDecompressEx(p, n, max, null, 0, st)
+        if st == compress.ZstdOk:
+            status = 0
+        else st == compress.ZstdErrTooBig:
+            status = 413
+        end
+    else:
+        mut why := 0
+        out = compress.GzipDecompressWhy(p, n, max, why)
+        if why == compress.DecodeOk:
+            status = 0
+        else why == compress.DecodeTooBig:
+            status = 413
+        end
+    end
+    if status != 0:
+        compress.BufFree(out)
+        ret compress.NewByteBuf()
+    end
+    ret out
+end
+
+@en "ChooseEncoding"
+@fa "انتخاب رمزگذاری"
+pub func ChooseEncoding(accept: str, offered: str): str:
+    ret _enc_name(_enc_choose(accept, offered))
+end
+
+@en "NegotiateEncoding"
+@fa "توافق رمزگذاری"
+pub func NegotiateEncoding(h: i64, offered: str): str:
+    if salam_ctx_kv_get(h, 0, "Range").Len() > 0:
+        ret ""
+    end
+    ret ChooseEncoding(salam_ctx_kv_get(h, 0, "Accept-Encoding"), offered)
+end
+
+@en "EncodeBytes"
+@fa "رمزگذاری بایت‌ها"
+pub func EncodeBytes(coding: str, p: void *, n: int): compress.ByteBuf:
+    id := _enc_id(coding as u8 *, 0, coding.Len())
+    if id < _ENC_BR or id > _ENC_GZIP:
+        ret compress.NewByteBuf()
+    end
+    ret _enc_encode(id, p, n)
+end
+
+@en "CompressBody"
+@fa "فشرده سازی پاسخ"
+pub func CompressBody(h: i64, offered: str, min: int): str:
+    ct := salam_ctx_get(h, 4)
+    if not Compressible(ct):
+        ret ""
+    end
+    if salam_ctx_kv_get(h, 2, "Content-Encoding").Len() > 0:
+        ret ""
+    end
+    VaryAcceptEncoding(h)
+    c := _rc(h)
+    if not _gzip_status_ok(c.status) or c.resp_file_len >= 0:
+        ret ""
+    end
+    id := _enc_choose(
+        salam_ctx_kv_get(h, 0, "Range").Len() > 0 ? "" : salam_ctx_kv_get(h, 0, "Accept-Encoding"),
+        offered
+    )
+    if id == _ENC_NONE:
+        ret ""
+    end
+    limit := min <= 0 ? _GZIP_DEFAULT_MIN : min
+    src := salam_ctx_get(h, 5) as void *
+    mut n := c.resp_body.Len()
+    if c.resp_len >= 0:
+        n = c.resp_len
+    end
+    if n < limit:
+        ret ""
+    end
+    mut out := _enc_encode(id, src, n)
+    if out.len <= 0 or out.len >= n:
+        compress.BufFree(out)
+        ret ""
+    end
+    Bytes(h, ct, out.data, out.len)
+    compress.BufFree(out)
+    name := _enc_name(id)
+    salam_ctx_kv_add(h, 2, "Content-Encoding", name)
+    ret name
+end
+
+@en "DecodeBody"
+@fa "کدگشایی بدنه"
+pub func DecodeBody(h: i64, limit: int): int:
+    ce := salam_ctx_kv_get(h, 0, "Content-Encoding")
+    if ce.Len() == 0:
+        ret 0
+    end
+    max := limit > 0 ? limit : _max_body_bytes
+    c := _rc(h)
+    p := ce as u8 *
+    mut e := ce.Len()
+    mut data := compress.NewByteBuf()
+    mut have := false
+    mut status := 0
+    until e > 0 and status == 0:
+        mut s := e
+        until s > 0 and (p[s - 1] as int) != 44:
+            s--
+        end
+        mut ts := s
+        until ts < e and _enc_ws(p[ts] as int):
+            ts++
+        end
+        mut te := e
+        until te > ts and _enc_ws(p[te - 1] as int):
+            te--
+        end
+        if te > ts:
+            id := _enc_id(p, ts, te)
+            if id == _ENC_NONE or id == _ENC_STAR:
+                status = 415
+            else id != _ENC_IDENTITY:
+                mut src := c.body as void *
+                mut sn := c.body_len
+                if have:
+                    src = data.data
+                    sn = data.len
+                end
+                mut st := 0
+                next := _enc_decode(id, src, sn, max, st)
+                if have:
+                    compress.BufFree(data)
+                end
+                data = next
+                have = true
+                status = st
+            end
+        end
+        e = s - 1
+    end
+    if status != 0:
+        if have:
+            compress.BufFree(data)
+        end
+        ret status
+    end
+    if have:
+        c.body = _ctx_own(h, _str_of(data.data, data.len))
+        c.body_len = data.len
+        compress.BufFree(data)
+    end
+    salam_ctx_kv_add(h, 0, "Content-Encoding", "identity")
+    ret 0
+end

@@ -13,3 +13,6 @@ cp "$ROOT/tools/bash/build-android-app.sh" "$ROOT/tools/bash/build-ios-app.sh" "
 cp -R "$ROOT/compiler/mobile/host/android" "$ROOT/compiler/mobile/host/common" "$ROOT/compiler/mobile/host/ios" "$DIST/mobile/host/"
 cp -R "$ROOT/android/gradle" "$ROOT/android/gradlew" "$DIST/android/"
 cp -R "$ROOT/compiler/mobile/apk" "$DIST/mobile/"
+if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "$ANDROID_NDK_HOME" ]; then
+    sh "$ROOT/tools/bash/stage-android-sysroot.sh" "$DIST/mobile/android-sysroot" "$ANDROID_NDK_HOME"
+fi

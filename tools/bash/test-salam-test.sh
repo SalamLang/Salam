@@ -21,7 +21,7 @@ step() {
     echo "== $*"
     "$salam" "$@" >"$work/out.txt" 2>&1
     rc=$?
-    sed -e "s|$real/||g" -e "s|$work/||g" -e 's/^\[[0-9: -]*\]//' \
+    sed -e "s|$real/||g" -e "s|$work/||g" -e "s|$root/||g" -e 's/^\[[0-9: -]*\]//' \
         -e 's/ ([0-9][0-9.]*m\{0,1\}s)/ (T)/g' -e "s/ duration='[0-9]*'/ duration='N'/g" \
         -e 's/"ms":[0-9]*/"ms":N/g' -e 's/ time="[0-9.]*"/ time="T"/g' "$work/out.txt"
     echo "exit $rc"

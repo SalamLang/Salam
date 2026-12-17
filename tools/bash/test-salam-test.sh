@@ -92,6 +92,13 @@ step test panics --verbose
 step test panics --format=teamcity
 step test panics --backend=vm
 step test panics --count=2 --verbose
+mkdir partial
+{
+    printf 'func test_pop():\n    print "about to pop"\n    testing.ExpectPanic()\n'
+    printf '    mut v := Vector {} as Vector<int>\n    defer v.Free()\n    testing.AssertEqInt(v.Pop(), 0)\nend\n'
+} >partial/pop_test.salam
+step test partial
+step test partial --format=teamcity
 mkdir crashexit
 {
     printf '// EXPECT-EXIT: 0\n'

@@ -614,7 +614,9 @@ Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
 `testing.AssertGolden(name, got)` (Persian `ادعای خروجی مرجع`) compares `got`
 with the file `testdata/<name>.golden` in the directory of the test file, and
 prints a line diff when they differ. `name` may contain `/` to use
-subdirectories of `testdata`. Run the tests with `SALAM_TEST_UPDATE=1`
+subdirectories of `testdata`. A name that starts with `/`, has a `..` part,
+or contains `\` or `:` is a failure, so a test never reads or writes a file
+outside `testdata`. Run the tests with `SALAM_TEST_UPDATE=1`
 (what `salam test --update` sets) to write the files instead; review the
 change with `git diff` and commit the files with the test.
 

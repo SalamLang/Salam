@@ -7,11 +7,14 @@
 #       [--version NAME] [--build NUMBER] [--min-ios VERSION]
 #       [--orientation portrait|landscape|auto] [--category NAME] [--config FILE]
 #       [--ipa] [--team TEAM_ID] [--profile FILE.mobileprovision] [--sign-identity NAME]
-#       [--permission NAME]... [--scheme NAME]...
+#       [--permission NAME]... [--scheme NAME]... [--native]
 #
 # Salam emits C for arm64, clang builds it with the host shim in
 # compiler/mobile/host/ios, and DIR/App.app is the result. The default target is the
 # simulator; --device builds for a phone and still needs signing in Xcode.
+#
+# --native compiles the program with Salam's native backend instead of C; Xcode's
+# clang still builds the host and links the app.
 #
 # --icon ICON.png (one square PNG, 1024 pixels is best) becomes the app icon.
 # It goes through an asset catalog compiled with actool; without actool the
@@ -92,6 +95,7 @@ ORIENT=
 CATEGORY=
 CONFIG=
 DRY=0
+NATIVE=0
 TEAM=
 PROFILE=
 IDENTITY=
@@ -104,6 +108,10 @@ while [ $# -gt 0 ]; do
         ;;
     --dry-run)
         DRY=1
+        shift
+        ;;
+    --native)
+        NATIVE=1
         shift
         ;;
     --device)
@@ -334,17 +342,33 @@ CC="xcrun --sdk $SDK clang -target $TRIPLE -isysroot $SYSROOT"
 work="$OUT/work"
 rm -rf "$work" "$OUT/App.app"
 mkdir -p "$work/obj" "$OUT/App.app"
-(
-    cd "$work"
-    "$SALAM" build "$APP" --ui=native --backend=c --emit-c --target="$TRIPLE" \
-        --output="$work/app" --log-level=warn
-)
-for f in "$work"/.salam-build/*.c; do
-    $CC -O2 -w -fno-strict-aliasing -fno-finite-loops -Dmain=salam_app_main \
-        -I"$work/.salam-build" -c "$f" -o "$work/obj/$(basename "$f").o"
-done
+if [ "$NATIVE" = 1 ]; then
+    (
+        cd "$work"
+        "$SALAM" llvm "$APP" --ui=native --backend=native --emit-obj --target="$TRIPLE" \
+            --output="$work/obj/salam_app.o" --log-level=warn
+    )
+    NATIVE_DEFS=-DSALAM_NATIVE_PROGRAM=1
+    NATIVE_LINK="-Wl,-e,_salam_host_main"
+else
+    (
+        cd "$work"
+        "$SALAM" build "$APP" --ui=native --backend=c --emit-c --target="$TRIPLE" \
+            --output="$work/app" --log-level=warn
+    )
+    for f in "$work"/.salam-build/*.c; do
+        $CC -O2 -w -fno-strict-aliasing -fno-finite-loops -Dmain=salam_app_main \
+            -I"$work/.salam-build" -c "$f" -o "$work/obj/$(basename "$f").o"
+    done
+    NATIVE_DEFS=
+    NATIVE_LINK=
+fi
 uses_host_call() {
-    grep -qsw "$1" "$work"/.salam-build/*.c
+    if [ "$NATIVE" = 1 ]; then
+        grep -qsa "_$1" "$work/obj/salam_app.o"
+    else
+        grep -qsw "$1" "$work"/.salam-build/*.c
+    fi
 }
 wants_permission() {
     for wanted in $PERMS; do
@@ -367,7 +391,7 @@ if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan || wa
     HOST_LIBS="$HOST_LIBS -framework CoreBluetooth"
 fi
 # shellcheck disable=SC2086
-$CC -O2 -fobjc-arc $HOST_DEFS -c "$MOBILE/host/ios/salam_host.m" -o "$work/obj/salam_host_ios.o"
+$CC -O2 -fobjc-arc $HOST_DEFS $NATIVE_DEFS -c "$MOBILE/host/ios/salam_host.m" -o "$work/obj/salam_host_ios.o"
 $CC -O2 -c "$MOBILE/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
 SIM_ENT=
 if [ "$DEVICE" = 0 ] && uses_host_call salam_host_secure_set; then
@@ -384,7 +408,7 @@ fi
 $CC -o "$OUT/App.app/App" "$work"/obj/*.o -lm \
     -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore \
     -framework AVFoundation -framework AudioToolbox -framework CoreLocation -framework PhotosUI \
-    -framework UserNotifications -framework Security -framework Network -framework LocalAuthentication $HOST_LIBS $SIM_ENT
+    -framework UserNotifications -framework Security -framework Network -framework LocalAuthentication $HOST_LIBS $SIM_ENT $NATIVE_LINK
 
 USAGE_KEYS=
 add_usage() {

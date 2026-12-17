@@ -715,6 +715,7 @@ reads whatever the LLVM backend produces, so `--linker=builtin` works with
 | `i686-w64-windows-gnu` | PE32 | mingw-w64 |
 | `aarch64-w64-windows-gnu` | PE32+ (ARM64) | llvm-mingw (UCRT) |
 | `x86_64-apple-macos`, `arm64-apple-macos` | Mach-O PIE, ad-hoc signed | `libSystem` |
+| `arm64-apple-ios<ver>`, `arm64-apple-ios<ver>-simulator`, `x86_64-apple-ios-simulator` | Mach-O with the iOS or iOS simulator platform in `LC_BUILD_VERSION` (minimum 14.0, 15.0 by default) | `libSystem`, SDK `.tbd` files |
 | `x86_64-unknown-freebsd`, `aarch64-unknown-freebsd` | dynamic ELF64 PIE, `EI_OSABI` FreeBSD | FreeBSD base `libc.so.7` (sysroot) |
 | `x86_64-unknown-openbsd`, `aarch64-unknown-openbsd` | dynamic ELF64 PIE, `EI_OSABI` OpenBSD | OpenBSD base `libc.so.<major>.<minor>` (sysroot) |
 | `x86_64-unknown-netbsd` | dynamic ELF64 PIE, `EI_OSABI` NetBSD | NetBSD base `libc.so.12` (sysroot) |

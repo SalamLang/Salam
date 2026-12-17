@@ -641,7 +641,10 @@ end
 ```
 
 Shrinking calls the property again up to 2000 times. A `PropertyInts` property
-gets its own copy of each vector and may free it.
+owns each vector it gets, since passing a `Vector` moves it, so it frees it:
+start the lambda with `defer v.Free()`. A `PropertyStr` property only borrows
+its string; `testing` frees it after the call, so keep a `str.Clone` if you
+need it later. A property failure points at the line of the `Property*` call.
 
 ## Coverage: `--cover`
 

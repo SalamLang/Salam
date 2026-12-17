@@ -17,6 +17,7 @@ package testing
 
 import conv
 import io
+import mem
 import os
 import str
 import time
@@ -31,6 +32,7 @@ mut _tname := ""
 mut _tfile := ""
 mut _tfail_at := 0
 mut _tlast := ""
+mut _tlast_owned := false
 mut _tcount := 0
 mut _tbad := 0
 mut _tfilter := ""
@@ -62,7 +64,7 @@ mut _breset := false
 
 func where_at(): str:
     if str.Len(_tfile) == 0:
-        ret ""
+        ret str.Clone("")
     end
     line := _tat > 0 ? _tat : _tline
     if line > 0:
@@ -72,30 +74,42 @@ func where_at(): str:
 end
 
 func indent(depth: int): str:
-    mut out := ""
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
     repeat depth:
-        out += "    "
+        str.BufAppend(b, "    ")
     end
-    ret out
+    ret str.BufStr(b)
 end
 
 func show_fail(msg: str):
     pad := indent(_tdepth + 1)
+    at := where_at()
     lines := str.Split(msg, "\n")
-    defer lines.Free()
+    defer lines.FreeAll()
     each i, ln in lines:
         if i == 0:
-            println pad + where_at() + ln
+            println pad + at + ln
         else:
             println pad + "    " + ln
         end
     end
+    mem.Free(at as void*)
+    mem.Free(pad as void*)
     io.Flush()
+end
+
+func set_last(msg: str):
+    if _tlast_owned:
+        mem.Free(_tlast as void*)
+    end
+    _tlast = str.Clone(msg)
+    _tlast_owned = true
 end
 
 func report(msg: str):
     _tfail++
-    _tlast = msg
+    set_last(msg)
     if _tformat == 0 and str.Len(_tname) > 0:
         show_fail(msg)
         ret
@@ -961,17 +975,7 @@ pub func Log(msg: str):
         println msg
         ret
     end
-    pad := indent(_tdepth + 1)
-    lines := str.Split(msg, "\n")
-    defer lines.Free()
-    each i, ln in lines:
-        if i == 0:
-            println pad + where_at() + ln
-        else:
-            println pad + "    " + ln
-        end
-    end
-    io.Flush()
+    show_fail(msg)
 end
 
 @en "TempDir"
@@ -1048,6 +1052,7 @@ pub func Run(name: str, fn: func () throw): bool:
     _tskipped = parent_skipped
     _tskip_reason = parent_reason
     _tthrown = parent_thrown
+    mem.Free(pad as void*)
     ret not failed
 end
 
@@ -1119,16 +1124,19 @@ pub func SuiteStart(file: str):
     _tskips = 0
     _tbad = 0
     _tafter = os.Env("SALAM_TEST_AFTER")
-    _tsuite = conv.ParseIntOr(os.Env("SALAM_TEST_T0"), 0)
+    t0 := os.Env("SALAM_TEST_T0")
+    _tsuite = conv.ParseIntOr(t0, 0)
+    mem.Free(t0 as void*)
     prior := os.Env("SALAM_TEST_PRIOR")
     if str.Len(prior) > 0:
         parts := str.Split(prior, " ")
-        defer parts.Free()
+        defer parts.FreeAll()
         if parts.Len() == 2:
             _tcount = conv.ParseIntOr(parts.Get(0), 0) as int
             _tbad = conv.ParseIntOr(parts.Get(1), 0) as int
         end
     end
+    mem.Free(prior as void*)
     if _tformat == 1 and str.Len(_tafter) == 0:
         println "##teamcity[testSuiteStarted name='" + tc_escape(file) +
             "' locationHint='salam://" + tc_escape(file) + "']"
@@ -1141,7 +1149,7 @@ pub func Begin(name: str, line: int):
     _tname = name
     reset_test(line)
     _tfail_at = _tfail
-    _tlast = ""
+    set_last("")
     if _tformat == 1:
         println "##teamcity[testStarted name='" + tc_escape(name) + "' locationHint='salam://" +
             tc_escape(_tfile) + ":" + conv.FormatInt(line as i64) +

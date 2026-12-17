@@ -19,6 +19,7 @@ except `--sign`, which also reads the `salam.toml` next to that file.
 | `[lint]`                     | `max_elements`, `max_depth`, `max_handler`, `max_props`                                                     | page builds of a project folder                                       |
 | `[design]`                   | `design`                                                                                                    | page builds                                                           |
 | `[format]`                   | `line-width`                                                                                                | `salam format` and editor formatting                                  |
+| `[test]`                     | `dirs`, `exclude`, `backend`, `flags`                                                                       | `salam test` with no path; see [TESTING.md](TESTING.md)               |
 | `[dependencies]`, `[native]` | see [PACKAGES.md](PACKAGES.md)                                                                              | the package manager                                                   |
 
 ## [project] web and [web]

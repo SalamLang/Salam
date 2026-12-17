@@ -22,6 +22,7 @@ include lx "../lexer/lexer.salam"
 include ps "../parser/parser.salam"
 include sm "../semantic/semantic.salam"
 include pth "../sal_path.salam"
+include pm "../pkgmgr/pkgmgr.salam"
 
 const kTestTimeoutSlackMs := 300000
 const kTestOutputClip := 4000
@@ -32,6 +33,7 @@ mut g_rt_reports := Vector {} as Vector<str>
 mut g_rt_builds := Vector {} as Vector<str>
 mut g_rt_covers := Vector {} as Vector<str>
 mut g_rt_runs := Vector {} as Vector<str>
+mut g_rt_extra := Vector {} as Vector<str>
 mut g_rt_results := Vector {} as Vector<JobResult>
 mut g_rt_next := 0
 mut g_rt_mu := sync.Mutex {}
@@ -179,6 +181,85 @@ func test_files_under(dir: str, out &: Vector<str>):
             out.Push(full)
         end
     end
+end
+
+func glob_at(p: str, pi: int, s: str, si: int): bool:
+    np := str.Len(p)
+    ns := str.Len(s)
+    if pi >= np:
+        ret si >= ns
+    end
+    c := co.ByteAt(p, pi)
+    if c == 42:
+        if pi + 1 < np and co.ByteAt(p, pi + 1) == 42:
+            rest := pi + 2
+            if rest < np and co.ByteAt(p, rest) == 47 and glob_at(p, rest + 1, s, si):
+                ret true
+            end
+            mut k := si
+            until k <= ns:
+                if glob_at(p, rest, s, k):
+                    ret true
+                end
+                k++
+            end
+            ret false
+        end
+        mut j := si
+        until j <= ns:
+            if glob_at(p, pi + 1, s, j):
+                ret true
+            end
+            if j < ns and co.ByteAt(s, j) == 47:
+                ret false
+            end
+            j++
+        end
+        ret false
+    end
+    if si >= ns:
+        ret false
+    end
+    b := co.ByteAt(s, si)
+    if c == 63:
+        ret b != 47 and glob_at(p, pi + 1, s, si + 1)
+    end
+    ret b == c and glob_at(p, pi + 1, s, si + 1)
+end
+
+func clean_rel(path: str): str:
+    mut rel := str.Replace(path, "\\", "/")
+    until str.StartsWith(rel, "./"):
+        rel = str.Substr(rel, 2, str.Len(rel) - 2)
+    end
+    until str.Len(rel) > 1 and str.EndsWith(rel, "/"):
+        rel = str.Substr(rel, 0, str.Len(rel) - 1)
+    end
+    ret rel
+end
+
+func test_excluded(path: str, pats: Vector<str>): bool:
+    rel := clean_rel(path)
+    each raw in pats:
+        p := clean_rel(str.Trim(raw))
+        if str.Len(p) == 0:
+            continue
+        end
+        if str.Contains(p, "/"):
+            if glob_at(p, 0, rel, 0) or glob_at(p + "/**", 0, rel, 0):
+                ret true
+            end
+        else:
+            segs := str.Split(rel, "/")
+            defer segs.Free()
+            each seg in segs:
+                if glob_at(p, 0, seg, 0):
+                    ret true
+                end
+            end
+        end
+    end
+    ret false
 end
 
 func sort_paths(v &: Vector<str>):
@@ -2336,6 +2417,9 @@ func run_worker():
             if str.Len(run) > 0:
                 cmd.Arg("--run=" + run)
             end
+            each xa in g_rt_extra:
+                cmd.Arg(xa)
+            end
             if g_rt_opt.test_cover:
                 cmd.Arg("--cover")
                 cmd.Arg("--cover-data=" + g_rt_covers.Get(idx))
@@ -3042,6 +3126,48 @@ pub func Test(opt0 &: Dr): int:
     mut roots := Vector {} as Vector<str>
     defer roots.Free()
     mut runs := HashMap {} as HashMap<str, str>
+    mut excludes := Vector {} as Vector<str>
+    defer excludes.Free()
+    mut extra := Vector {} as Vector<str>
+    mut proj_dirs := Vector {} as Vector<str>
+    defer proj_dirs.Free()
+    mut proj_exclude := Vector {} as Vector<str>
+    defer proj_exclude.Free()
+    mut backend := ""
+    mut flag_items := Vector {} as Vector<str>
+    defer flag_items.Free()
+    if pm.ReadTestSection(".", proj_dirs, proj_exclude, backend, flag_items):
+        warn_project(opt, ".")
+        if str.Len(backend) > 0:
+            known := "auto native llvm c vm tree "
+            if not str.Contains(" " + known, " " + backend + " "):
+                io.EPrintln(
+                    co.Format3(
+                        i18.Tr("salam.toml: '%s' in [%s] must be one of %s"),
+                        co.ArgStr("backend"),
+                        co.ArgStr("test"),
+                        co.ArgStr("auto, native, llvm, c, vm, tree")
+                    )
+                )
+                ret 2
+            end
+            if str.Equals(opt.backend, "auto") and not opt.interp:
+                if str.Equals(backend, "vm") or str.Equals(backend, "tree"):
+                    opt.interp = true
+                    opt.interp_engine = backend
+                else:
+                    opt.backend = backend
+                end
+            end
+        end
+        each fi in flag_items:
+            parts := split_args(fi)
+            each fp in parts:
+                extra.Push(fp)
+            end
+            parts.Free()
+        end
+    end
     if opt.test_rerun:
         state := rerun_state_path()
         if not os.Exists(state):
@@ -3067,6 +3193,14 @@ pub func Test(opt0 &: Dr): int:
     else:
         each given in opt.inputs:
             roots.Push(given)
+        end
+        if roots.Len() == 0:
+            each d in proj_dirs:
+                roots.Push(d)
+            end
+            each x in proj_exclude:
+                excludes.Push(x)
+            end
         end
         if roots.Len() == 0:
             roots.Push(".")
@@ -3128,8 +3262,15 @@ pub func Test(opt0 &: Dr): int:
             end
         end
     end
-    sort_paths(raw)
-    mut files := dedupe_paths(raw)
+    mut picked := Vector {} as Vector<str>
+    defer picked.Free()
+    each rp in raw:
+        if excludes.Len() == 0 or not test_excluded(rp, excludes):
+            picked.Push(rp)
+        end
+    end
+    sort_paths(picked)
+    mut files := dedupe_paths(picked)
     defer files.Free()
     if opt.test_shuffle:
         shuffle_paths(files, opt.test_seed)
@@ -3189,6 +3330,7 @@ pub func Test(opt0 &: Dr): int:
         g_rt_covers.Push(test_temp(".covdata"))
     end
     g_rt_runs = Vector {} as Vector<str>
+    g_rt_extra = extra
     each fp in g_rt_paths:
         g_rt_runs.Push(file_runs.Has(fp) ? file_runs.Get(fp) : opt.test_run)
     end

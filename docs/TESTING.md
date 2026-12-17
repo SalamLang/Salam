@@ -70,6 +70,42 @@ end
 
 `// EXPECT: E059` (a bare diagnostic code) also selects check mode.
 
+## Tests in the same file
+
+A one-file program can keep its tests next to its code. Write `test_` and
+`bench_` functions (Persian: names that start with `آزمون` or `محک`) in the
+file that has `main`:
+
+```salam
+import testing
+
+func double(x: int): int:
+    ret x * 2
+end
+
+func test_double():
+    testing.AssertEqInt(double(4), 8)
+end
+
+func main:
+    println double(5)
+end
+```
+
+```output
+10
+```
+
+- A function with the test shape (a `test_` or `bench_` name, no parameters
+  and no result; `throw` is allowed) is not reported as unused (E066) by
+  `salam build`, `salam run`, `salam check` or the editor. Helpers that only
+  tests call are not reported either.
+- `main` never calls the tests, so the native and C backends leave them, and
+  code that only they reach, out of the executable.
+- `salam test app.salam` runs them.
+- A `test_` function that takes parameters or returns a value is an ordinary
+  function: when nothing calls it, it is still E066.
+
 ## Directives
 
 Directives are comments at the top of the file, one per line, before any code

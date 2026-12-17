@@ -132,7 +132,7 @@ compiler/mobile/host/ios/feature_<name>.m
 - `gui/device` is linked into every native page app, so a desktop backend
   keeps its imports inside the platform `if` and adds no `link` line that a
   minimal system lacks: the C backend links every `link` of every imported
-  package, used or not. Load optional system libraries at run time
+  package, used or not. Load optional system libraries at runtime
   (`LoadLibraryW`, `dlopen`) or run a system tool instead.
 
 ## Permissions

@@ -1,0 +1,151 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package api
+
+import net.http
+import net.mime
+import compress
+import str
+import mem
+
+const _FROM_PART := 4
+
+@en "Upload"
+@fa "بارگذاری"
+pub struct Upload:
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "filename"
+    @fa "نام پرونده"
+    pub filename: str = ""
+    @en "content_type"
+    @fa "نوع محتوا"
+    pub content_type: str = ""
+    @en "size"
+    @fa "اندازه"
+    pub size: int = 0
+    @en "data"
+    @fa "داده"
+    pub data: i64 = 0
+
+    @en "Bytes"
+    @fa "بایت ها"
+    pub func Bytes(): void*: ret this.data as void* end
+
+    @en "Text"
+    @fa "متن"
+    pub func Text(): str:
+        if this.data == 0: ret str.Clone("") end
+        ret _up_copy(this.data as void*, this.size)
+    end
+
+    @en "Save"
+    @fa "ذخیره"
+    pub func Save(path: str): bool:
+        mut sink := compress.SinkOpen(path, this.size as i64)
+        mut ok := not sink.failed
+        if ok and this.size > 0 and this.data != 0:
+            ok = compress.SinkWrite(sink, this.data as void*, this.size)
+        end
+        closed := compress.SinkClose(sink)
+        ret ok and closed
+    end
+end
+
+func _up_def(sc: _Schema*, di: int): bool:
+    if di < 0: ret false end
+    d := sc.defs.Get(di)
+    if d.name != "api_dUpload": ret false end
+    each p in d.props:
+        if p.name == "data": ret true end
+    end
+    ret false
+end
+
+func _up_node(sc: _Schema*, ni: int): bool:
+    if ni < 0: ret false end
+    nd := sc.nodes.Get(ni)
+    if nd.kind == _K_ARR: ret _up_node(sc, nd.item) end
+    ret nd.kind == _K_OBJ and _up_def(sc, nd.def)
+end
+
+func _up_copy(p: void*, n: int): str:
+    r := mem.Allocate((n + 1) as u64)
+    if n > 0: mem.Copy(r, p, n as u64) end
+    (r as u8*)[n] = 0 as u8
+    ret r as str
+end
+
+func _up_json(part: mime.MultipartPart): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, "{\"name\":")
+    _jstr(b, part.name)
+    str.BufAppend(b, ",\"filename\":")
+    _jstr(b, part.filename)
+    str.BufAppend(b, ",\"content_type\":")
+    _jstr(b, part.content_type)
+    str.BufAppend(b, ",\"size\":")
+    str.BufAppendInt(b, part.body.len as i64)
+    str.BufAppend(b, ",\"data\":")
+    str.BufAppendInt(b, (part.body.data as i64))
+    str.BufAppendChar(b, 125)
+    ret str.BufStr(b)
+end
+
+func _parts_free(c: _Call*):
+    if c.parts == 0: ret end
+    box := (c.parts as void*) as mime.MultipartParts*
+    mime.FreeMultipart(box[0])
+    mem.Free(box as void*)
+    c.parts = 0
+end
+
+func _read_parts(c: _Call*, sc: _Schema*, d: _Def, mems &: Vector<_Mem>): str:
+    box := mem.AllocateZeroed(size(mime.MultipartParts)) as mime.MultipartParts*
+    box[0] = http.Multipart(c.h)
+    c.parts = (box as void*) as i64
+    parts := box[0]
+    if parts.items.Len() == 0: ret "malformed_body" end
+    mut keys := Vector {} as Vector<str>
+    defer _free_strs(keys)
+    mut vals := Vector {} as Vector<str>
+    defer _free_strs(vals)
+    mut raws := Vector {} as Vector<bool>
+    defer raws.Free()
+    each part in parts.items:
+        if part.name.Len() == 0: continue end
+        ni := _node_for(c, sc, d, part.name)
+        if part.filename.Len() > 0 and _up_node(sc, ni):
+            if part.body.len > _upload_limit:
+                if not _has_fault(c, part.name):
+                    lim := str.FromInt(_upload_limit as i64)
+                    _fault(c, part.name, "too_large", _own(c, "max=" + lim))
+                    mem.Free(lim as void*)
+                    mems.Push(_Mem { key = str.Clone(part.name), text = "null", a = 0, b = 4, from = _FROM_PART, bad = true })
+                end
+                continue
+            end
+            keys.Push(str.Clone(part.name))
+            vals.Push(_up_json(part))
+            raws.Push(true)
+        else:
+            keys.Push(str.Clone(part.name))
+            vals.Push(_up_copy(part.body.data, part.body.len))
+            raws.Push(false)
+        end
+    end
+    ret _read_kv(c, sc, d, keys, vals, raws, _FROM_PART, mems)
+end

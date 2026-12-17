@@ -1255,7 +1255,8 @@ languages, and tests in English and Persian.
 ### The runtime: `net/api` as built
 
 The package is `std/net/api` (`api.salam`, `state.salam`, `messages.salam`,
-`errors.salam`, `input.salam`, `output.salam`). What the generated code calls:
+`errors.salam`, `input.salam`, `output.salam`, `edge.salam`, `formats.salam`,
+`upload.salam`, `ops.salam`). What the generated code calls:
 
 ```salam
 api.Configure(s: api.Settings)
@@ -1316,8 +1317,108 @@ api.StatusOf(e: Error): int
 - `std/i18n` gained `PluralCategory(lang, n)`, `Negotiate(header,
   available)` and `NativeDigits(s, lang)`; the router's `*name` captures
   the rest of the path, and swagger writes it as `{name}`.
-- Not done yet: `access_log`, `timeout`, `etag`, `upload_limit` and
-  `[api.compression]` are read into `Settings` but have no effect yet.
+
+#### Settings at work
+
+`edge.salam`, `formats.salam`, `upload.salam` and `ops.salam` make every
+field of `Settings` do something. New calls for the generated `main` and
+for handlers:
+
+```salam
+req.Context(): ctx.Context
+api.JoinPrefix(prefix: str, pattern: str): str
+api.TrailingSlash(r &: router.Router)
+api.MountDocs(r &: router.Router, path: str, spec: str)
+api.MountOps(r &: router.Router, ready: func () bool)
+api.MetricsText(): str
+api.ConfigFromEnv<T>(prefix: str, out &: T, required: str) throw
+```
+
+- `Settings.ops` (`[api.ops]`) holds `health` (`/_health`), `ready`
+  (`/_ready`) and `metrics` (empty, so off). The generated `main` should
+  call `api.Configure` first, then register the routes with
+  `api.JoinPrefix(prefix, pattern)`, then call `api.TrailingSlash(r)`,
+  `api.MountOps(r, (): ret Ready() end)` (or `(): ret true end` when the
+  project has no `Ready`) and `api.MountDocs(r, docs, spec)`. Today it
+  calls only `api.Configure`; making these calls, and reading the
+  `ops.*` keys of `salam.toml`, is still to do in the compiler.
+- `access_log` writes one line per call with `log.InfoKV("api", ...)`:
+  method, path, status, ms, id and lang. The line goes through `std/log`,
+  so a server should call `log.StartAsync` to keep the write off the call.
+- `timeout` sets a deadline at `Begin`. The handler cannot be interrupted;
+  `req.Context()` is cancelled at the deadline (built on the first call,
+  freed by `End`), and `Read`, `Send` and `SendNone` answer 504 `timeout`
+  once it has passed. An error thrown after the deadline keeps its own
+  status.
+- `etag` gives a 200 answer to GET or HEAD a weak `W/"<len>-<fnv>"` tag of
+  the encoded body (before compression). `If-None-Match` with a list, `*`
+  or `W/` tags gets 304 with no body.
+- `[api.compression]` compresses answers with `http.CompressBody`: the
+  offer is `encodings` (empty means br, zstd, gzip, deflate), `min_size`
+  is parsed as a size, and `skip` matches a path exactly or as a prefix
+  when it ends with `*`. Types that do not compress well (MessagePack) are
+  sent as they are. Error answers are compressed too. A request body with
+  `Content-Encoding` is decoded by `http.DecodeBody` before it is read,
+  and `body_limit` counts the decoded size (413 above it, 415 for an
+  unknown encoding).
+- Formats. Input: JSON always; `form` adds urlencoded and multipart,
+  `msgpack` and `xml` add those. Anything else is 415. Output follows
+  `Accept` with q values and specificity, ties go to JSON: JSON always,
+  and MessagePack, XML and CSV when listed in `formats`; 406 when nothing
+  fits. The converters work on the marshalled JSON in one pass: XML has a
+  `<response>` root with `<item>` for array members; CSV takes an array of
+  flat objects or the items of a `Page`, quotes `,`, `"`, CR and LF, and
+  guards a leading `=`, `+`, `-` or `@`; a value that is not flat is 406.
+  XML input is read by the input's schema (repeated elements become an
+  array, leaves are converted by the field's type), MessagePack input is
+  turned into JSON. Errors are always JSON.
+- `upload_limit` and `api.Upload`. A multipart body may be as large as
+  `body_limit + upload_limit`. A file part for a field of type
+  `api.Upload` larger than `upload_limit` is a `too_large` field error
+  with `max`; other parts are read as text, like a urlencoded form. An
+  `Upload` field can only be filled from a file part: the same shape sent
+  as JSON is a `type` error, because `data` is an address. `data` and
+  `Bytes()` are valid until `End`; `Text()` copies and `Save(path)`
+  writes the file.
+- `[api.output]`: `keys = "camel"` renames keys on the way out and in;
+  `envelope = "data"` puts a `Page`'s `next` and `total` in `meta` with
+  `data` set to its items; `omit_empty` drops empty values.
+- `trailing_slash`: literal routes are matched by exact hash, so
+  `TrailingSlash` (called after the routes) registers the slashed twin:
+  the same handler for `ignore`, a 308 redirect that keeps the query for
+  `redirect`. A dynamic route already accepts a trailing slash, under both
+  settings.
+- Metrics (when `ops.metrics` names a path) are kept per method, route
+  pattern (`unmatched` for none) and status: `api_requests_total`,
+  `api_errors_total` (5xx only) and `api_request_duration_seconds` with
+  buckets from 5 ms to 10 s.
+- `ConfigFromEnv` names the variable `prefix` + the JSON key in capitals,
+  with a space, `.` or `-` turned into `_` (`SHOP_DATABASE_URL`). A list
+  is split by commas unless it starts with `[`, objects and maps are read
+  as JSON. It throws one `InvalidArgument` error that names every variable
+  of the wrong type and every required one that is missing: `configuration
+  is not valid: SHOP_PORT has the wrong type; SHOP_SECRET is required`.
+
+Cost on a 10189 byte JSON answer (140 rows), microseconds per call, the
+lowest of 8 runs of 300 rounds each. The host had a load average near 39,
+so treat these as rough; the best single run had marshal at 109 and
+MessagePack at 79.
+
+| Step | µs |
+| --- | --- |
+| marshal to JSON | 172 |
+| JSON to MessagePack (7827 bytes) | 178 |
+| JSON to XML | 133 |
+| JSON to CSV | 162 |
+| MessagePack to JSON (input) | 130 |
+| ETag hash | 12 |
+| gzip | 327 |
+| br, level 4 | 226 |
+| zstd, level 3 | 534 |
+
+The first versions went through `serde` and `value` and took about 1900 µs
+for XML and 3300 µs for MessagePack, and the MessagePack reader leaked
+strings; the converters above replaced them.
 
 ## 13. Documents, clients, tests and migrations
 

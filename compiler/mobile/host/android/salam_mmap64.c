@@ -1,0 +1,9 @@
+#include <errno.h>
+#include <sys/mman.h>
+
+extern void *__salam_mmap(void *, size_t, int, int, int, long) __asm__("mmap");
+
+__attribute__((visibility("hidden"))) void *mmap64(void *addr, size_t size, int prot, int flags, int fd, off64_t offset) {
+    if (offset < 0 || offset > 0x7fffffff) { errno = EOVERFLOW; return MAP_FAILED; }
+    return __salam_mmap(addr, size, prot, flags, fd, (long)offset);
+}

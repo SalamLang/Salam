@@ -98,7 +98,7 @@ static SalamLocationWatch *location_watch;
 
 - (void)locationManagerDidChangeAuthorization:(CLLocationManager *)manager
 {
-    CLAuthorizationStatus s = manager.authorizationStatus;
+    CLAuthorizationStatus s = location_status(manager);
     if (self.updating && (s == kCLAuthorizationStatusDenied || s == kCLAuthorizationStatusRestricted)) {
         [manager stopUpdatingLocation];
         self.updating = NO;

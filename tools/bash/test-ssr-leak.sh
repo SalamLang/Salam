@@ -1,5 +1,5 @@
 #!/bin/sh
-# Opt in leak check for the generated SSR server: builds tests/en/ssr/own with
+# Opt in leak check for the generated SSR server: builds tests/<lang>/ssr/own with
 # the C backend, runs it under valgrind, and compares what is definitely lost
 # after a few requests with what is lost after many. The page keeps a new string
 # and a new Vector from server functions in component state, so a state that is
@@ -9,6 +9,7 @@
 set -u
 
 salam=${1:-}
+lang=${SALAM_TEST_LANG:-en}
 requests=${2:-100}
 limit=${3:-64}
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -28,11 +29,23 @@ cleanup() {
 trap cleanup EXIT INT TERM
 export SALAM_STD="$root/std"
 cd "$work" || exit 1
-cp -R "$root/tests/en/ssr/own" site
-"$salam" build site --platform=web --ssr="$work/dist" --no-color --log-level=error -g --backend=c >build.log 2>&1 || {
+cp -R "$root/tests/$lang/ssr/own" site
+"$salam" build site --platform=web --ssr="$work/dist" --no-color --log-level=error -g --backend=c --lang="$lang" >build.log 2>&1 || {
     cat build.log
     exit 1
 }
+
+if [ "$lang" = fa ]; then
+    call_make='بساز {"args":{"ن":3}}'
+    call_weigh='وییگه {"args":{"پ":{"نام":"abc","اگی":2}}}'
+    call_pick='پیکک {"args":{"وورد":"w","یکسترا":"e"}}'
+    call_pick_one='پیکک {"args":{"وورد":"w"}}'
+else
+    call_make='Make {"args":{"n":3}}'
+    call_weigh='Weigh {"args":{"p":{"name":"abc","age":2}}}'
+    call_pick='Pick {"args":{"word":"w","extra":"e"}}'
+    call_pick_one='Pick {"args":{"word":"w"}}'
+fi
 
 lost() {
     round=$1
@@ -54,7 +67,7 @@ lost() {
     i=0
     while [ "$i" -lt "$count" ]; do
         curl -s -m 20 -o /dev/null "http://127.0.0.1:$port/"
-        for call in 'Make {"args":{"n":3}}' 'Weigh {"args":{"p":{"name":"abc","age":2}}}' 'Pick {"args":{"word":"w","extra":"e"}}' 'Pick {"args":{"word":"w"}}'; do
+        for call in "$call_make" "$call_weigh" "$call_pick" "$call_pick_one"; do
             curl -s -m 20 -o /dev/null -H "X-Salam-Token: $token" -H "Content-Type: application/json" \
                 --data "${call#* }" "http://127.0.0.1:$port/_salam/fn/${call%% *}"
         done

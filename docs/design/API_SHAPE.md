@@ -715,7 +715,7 @@ throw api.Invalid("reserved")
 | `api.Fail(status, code)`      | that status and code                           | `error.<code>`                                  |
 | `api.FieldError(field, code)` | 422, one entry for the field                   | `<Input>.<field>.<code>`, then `<code>`         |
 | `api.Invalid(code)`           | in a type's `check`: a field error for the field holding it | `<Type>.<code>`                    |
-| `.With(name, value)`          | fills `{name}` in the message                  |                                                 |
+| `.With(name, value)`          | fills `{name}` in the message (`api.With(e, name, value)` is the same; Persian `با`) |                    |
 
 No handler writes the text of an error. The code names it and `locales/`
 holds its words (section 8). The compiler checks that each literal code has a
@@ -1060,7 +1060,7 @@ env_prefix = "SHOP_"
 [api.rate_limit]
 requests = 60
 per = "1m"
-by = "client"                # or "user": the Guard result's id
+by = "client"                # or "user": one count per Authorization value
 
 [api.compression]
 encodings = ["br", "zstd", "gzip"]   # [] turns compression off
@@ -1208,6 +1208,72 @@ word with a half space, as `وب‌سوکت`): `Request`, `Response`, `Problem`,
 status tables, the codecs' glue, language detection, `rate_limit` and the test
 client. Each pub symbol has an `@fa` name, `doc.` and `ex.` keys in both site
 languages, and tests in English and Persian.
+
+### The runtime: `net/api` as built
+
+The package is `std/net/api` (`api.salam`, `state.salam`, `messages.salam`,
+`errors.salam`, `input.salam`, `output.salam`). What the generated code calls:
+
+```salam
+api.Configure(s: api.Settings)
+api.AddMessage(lang: str, key: str, text: str)
+api.AddLabel(lang: str, key: str, text: str)
+api.Begin(ctx: i64, method: str, pattern: str): api.Request
+api.End(req: api.Request)
+api.IsRaw(req: api.Request): bool
+api.Read<T>(req: api.Request, out &: T, required: str) throw
+api.Send<T>(req: api.Request, v: T)
+api.SendNone(req: api.Request)
+api.AuthPut<T>(req: api.Request, key: str, v: T)
+api.AuthGet<T>(req: api.Request, key: str, out &: T): bool
+api.ProblemOf(req: api.Request, e: Error, from_guard: bool): api.Problem
+api.WriteProblem(req: api.Request, p: api.Problem)
+api.ResponseOf(req: api.Request): api.Response
+api.Allow(ctx: i64, allow: str)
+api.MethodNotAllowed(ctx: i64, allow: str)
+api.NotFound(ctx: i64)
+api.RateLimit(req: api.Request) throw
+api.Fail(status: int, code: str): Error
+api.FieldError(field: str, code: str): Error
+api.Invalid(code: str): Error
+api.With(e: Error, name: str, value: str): Error
+api.StatusOf(e: Error): int
+```
+
+- `Settings` has one field per key of `[api]`, `[api.errors]`,
+  `[api.i18n]`, `[api.output]`, `[api.rate_limit]` and `[api.compression]`,
+  with the same names; sizes and durations stay strings (`"1mb"`, `"30s"`).
+  An empty `languages` means only `default`; an empty `detect` means the
+  order of section 8.
+- `Read` gets the struct with its defaults already in it and fills only the
+  keys the client sent. `required` is written by the compiler: the JSON keys
+  of the fields that have no default, dotted for nested ones
+  (`address.city`, `items[].qty`), and `+name` for each embedded struct
+  (`+Paging`; in Persian `+برگه بندی`), whose fields are read flat. This
+  exists because json's schema and strict decode count every field without
+  `optional` as required, also a field with a default.
+- `try req.Input() as T` becomes `mut in := T { <fields without a default> =
+  <zero> }` and `try api.Read(req, in, "<required>")`. The wrapper frees the
+  decoded strings when the call ends.
+- Read checks, all collected: `unknown`, `type`, `duplicate`, `values`,
+  `required` and the struct rules (`anyof`, `oneof`, `atmostone`,
+  `allornone`, `needs`), then calls the validation hook
+  (`_validate<T>` in `input.salam`, replaced by the compiler's `Validate`).
+  Query values are converted by the field's type, and Persian and Arabic
+  digits are accepted.
+- An error from `Fail`, `FieldError` and `Invalid` is a core `Error` with a
+  marker in `line`; the status of a `Fail` is in `column`, the field of a
+  `FieldError` in `path`, and the placeholders in `context` as `k=v;k=v`
+  (with `\` before `;`, `=` and `\` in a value). The keys `min`, `max`,
+  `values` and `format` also become members of the field's entry. `Validate`
+  writes the same shape.
+- Message and label keys turn a half space into a space, as json does in
+  names, so `ساخت‌کاربر.email` finds the input `ساخت‌کاربر`.
+- `std/i18n` gained `PluralCategory(lang, n)`, `Negotiate(header,
+  available)` and `NativeDigits(s, lang)`; the router's `*name` captures
+  the rest of the path, and swagger writes it as `{name}`.
+- Not done yet: `access_log`, `timeout`, `etag`, `upload_limit` and
+  `[api.compression]` are read into `Settings` but have no effect yet.
 
 ## 13. Documents, clients, tests and migrations
 

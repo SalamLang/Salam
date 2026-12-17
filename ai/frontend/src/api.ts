@@ -733,6 +733,12 @@ export type AdminSummary = {
     tokens_cache?: number;
   }[];
   usage: UsagePeriod[];
+  memory?: {
+    rss_mb: number;
+    restarts_24h: number;
+    restarts_logged: number;
+    recent: { at: number; rss_mb: number; requests: number; turns: number }[];
+  };
 };
 export type AdminUser = {
   id: number;

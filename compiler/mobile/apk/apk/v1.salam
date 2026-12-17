@@ -1,0 +1,132 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package apk
+
+import compress
+import encoding
+import str
+import tls
+
+const OID_SIGNED_DATA := "2a864886f70d010702"
+const OID_DATA := "2a864886f70d010701"
+const OID_SHA256 := "608648016503040201"
+const OID_RSA := "2a864886f70d010101"
+const OID_ECDSA_SHA256 := "2a8648ce3d040302"
+
+func b64(b: compress.ByteBuf): str:
+    ret encoding.Base64EncodeBytes(b.data, b.len)
+end
+
+func wrap_line(line: str): str:
+    mut out := ""
+    mut at := 0
+    mut first := true
+    until at < line.Len():
+        room := first ? 70 : 69
+        take := line.Len() - at > room ? room : line.Len() - at
+        if not first:
+            out += " "
+        end
+        out += line.Substr(at, take) + "\r\n"
+        at += take
+        first = false
+    end
+    ret out
+end
+
+func v1_section(name: str, digest: str): str:
+    ret wrap_line("Name: " + name) + "SHA-256-Digest: " + digest + "\r\n\r\n"
+end
+
+func issuer_and_serial(cert: compress.ByteBuf): compress.ByteBuf:
+    mut at := 0
+    element_size(cert, 0, at)
+    mut field := 0
+    element_size(cert, at, field)
+    mut inner := 0
+    if At(cert, field) == 0xa0:
+        field += element_size(cert, field, inner)
+    end
+    serial_at := field
+    serial_size := element_size(cert, field, inner)
+    field += serial_size
+    field += element_size(cert, field, inner)
+    issuer_size := element_size(cert, field, inner)
+    mut content := Slice(cert, field, issuer_size)
+    PutBuf(content, Slice(cert, serial_at, serial_size))
+    ret der(0x30, content)
+end
+
+func pkcs7(signer: Signer, sf: compress.ByteBuf): compress.ByteBuf:
+    mut algo := 0
+    signature := sign_data(signer.key_pem, sf, algo)
+    sha256 := der_join(0x30, [der(0x06, from_hex(OID_SHA256)), der(0x05, compress.NewByteBufCap(1))])
+    mut sig_alg := der_join(0x30, [der(0x06, from_hex(OID_RSA)), der(0x05, compress.NewByteBufCap(1))])
+    if algo == ALGO_ECDSA_SHA256:
+        sig_alg = der(0x30, der(0x06, from_hex(OID_ECDSA_SHA256)))
+    end
+    info := der_join(
+        0x30,
+        [
+            der(0x02, byte_buf(1)), issuer_and_serial(signer.cert), sha256, sig_alg, der(
+                0x04, signature
+            )
+        ]
+    )
+    signed := der_join(
+        0x30,
+        [
+            der(0x02, byte_buf(1)), der(0x31, sha256), der(0x30, der(0x06, from_hex(OID_DATA))), der(
+                0xa0, signer.cert
+            ), der(0x31, info)
+        ]
+    )
+    ret der_join(0x30, [der(0x06, from_hex(OID_SIGNED_DATA)), der(0xa0, signed)])
+end
+
+func AddV1Signature(z &: Zip, signer: Signer, also_v2: bool):
+    mut manifest := "Manifest-Version: 1.0\r\nCreated-By: Salam\r\n\r\n"
+    mut sections := Vector {} as Vector<str>
+    defer sections.Free()
+    repeat z.names.Len() in i:
+        s := v1_section(z.names.Get(i), z.digests.Get(i))
+        sections.Push(s)
+        manifest += s
+    end
+    manifest_buf := text_buf(manifest)
+    mut sf := "Signature-Version: 1.0\r\nCreated-By: Salam\r\nSHA-256-Digest-Manifest: " + b64(
+        Sha256(manifest_buf)
+    ) + "\r\n"
+    if also_v2:
+        sf += "X-Android-APK-Signed: 2\r\n"
+    end
+    sf += "\r\n"
+    repeat z.names.Len() in k:
+        sf += wrap_line("Name: " + z.names.Get(k)) + "SHA-256-Digest: " + b64(
+            Sha256(text_buf(sections.Get(k)))
+        ) + "\r\n\r\n"
+    end
+    sf_buf := text_buf(sf)
+    block := pkcs7(signer, sf_buf)
+    ext := signer_extension(signer)
+    z.v1 = false
+    ZipAdd(z, "META-INF/MANIFEST.MF", manifest_buf, true)
+    ZipAdd(z, "META-INF/CERT.SF", sf_buf, true)
+    ZipAdd(z, "META-INF/CERT." + ext, block, true)
+end
+
+func signer_extension(signer: Signer): str:
+    key := tls.ParsePrivateKeyPEM(signer.key_pem)
+    ret key.pk_alg == 1 ? "RSA" : "EC"
+end

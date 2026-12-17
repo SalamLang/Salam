@@ -275,7 +275,7 @@ object Host {
     }
 
     private fun watchNetworkLegacy(a: Activity) {
-        a.registerReceiver(
+        a.applicationContext.registerReceiver(
             object : android.content.BroadcastReceiver() {
                 override fun onReceive(context: android.content.Context, intent: android.content.Intent) {
                     nativeDevice(4)

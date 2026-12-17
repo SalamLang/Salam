@@ -640,6 +640,21 @@ runtime are marked with `OwnMessage()`, so `e.Release()` frees them too. An
 only a text it built itself is marked and a literal one is never freed. The
 messages of `json`, `query`, `envfile` and `regex` are literals.
 
+A function of your own whose only `try:` blocks are of this shape also counts as one that passes
+errors on: the block holds calls to functions of your own that pass on or throw fresh text (or to
+the std functions listed above) and `throw` statements of text, and its `catch e:` body ends in
+`throw e` or `throw e.Wrap(...)` (also chained) where the `Wrap` texts do not mention `e` and hold no
+`try`, `throw` or lambda, and the statements before it only read `e` the way the auto release
+above allows. So `catch e: throw e.Wrap("loading " + name)` through any number of functions leaves
+one error that the outermost `catch` releases. In that shape the first `Wrap` on `e` also frees the
+context that `e` carried, but only when every call in the `try:` block is proven fresh, because `e`
+dies at the `throw`. If any call can hand back a stored `Error` (or comes from a `dyn` value, a
+function value or a generic function) nothing is freed there and the old contexts leak.
+
+Throwing a stored `Error` (`throw held`) is never released and never cloned: the texts belong to
+`held`, whoever caught a copy must not free them, and every context that is built on the way
+(`over: ...`) stays allocated. Pass such errors up and call `Release()` once on the original.
+
 Still not freed: errors that pass through your own functions that do not meet the conditions above (a stored `Error`, a `try:` block, a call on a `dyn` value or through a function value, a generic function).
 
 ### Parameter returned as is

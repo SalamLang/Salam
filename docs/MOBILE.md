@@ -12,7 +12,7 @@ so the first such build makes `~/.salam/android/debug-rsa.pem` (about a
 minute). With `--native` the program is linked against C library stubs for the
 lowest level you ask for, so a function that did not exist yet on that Android
 version is reported at build time instead of crashing the app on the phone;
-levels 14 to 20 use the Android 4.0 set (`compiler/mobile/android`). The
+levels 14 to 20 use the Android 4.0 set (`compiler/mobile/android`). With the NDK installed this check needs the staged folder: run `tools/bash/stage-android-sysroot.sh DIR` once and set `SALAM_ANDROID_SYSROOT=DIR` (a release folder already has `mobile/android-sysroot`, which is picked up). Without it the NDK stubs are used, which start at level 21. x86 is built natively only for apps that target Android 5.1 or older (`--target-sdk 22` or lower), since it needs text relocations; otherwise the NDK compiler builds it. The
 64-bit ABIs only exist from level 21, and they are built for 21 or higher
 whatever `--min-sdk` says. Checked on emulators for Android 4.0.4 (API 15,
 x86) and 5.0 (API 21, x86_64); ARM phones before 7.0 were not tried.
@@ -85,7 +85,7 @@ emulator and starts it. Other options:
 | `--release --keystore my.jks --keystore-pass P --key-alias A` | release APK signed with a Java keystore (Gradle) |
 | `--gradle` | build with Gradle instead of the Salam packager |
 | `--aab` | App Bundle for Google Play |
-| `--native` | build the program's code with Salam's native backend and built-in linker; the C host and the stubs come from the NDK or from `mobile/android-sysroot` (arm64-v8a, armeabi-v7a, x86_64; x86 keeps the NDK compiler) |
+| `--native` | build the program's code with Salam's native backend and built-in linker; the C host and the stubs come from the NDK or from `mobile/android-sysroot` (arm64-v8a, armeabi-v7a, x86_64; x86 keeps the NDK compiler unless `--target-sdk` is below 23) |
 
 Ready made apps that use the camera, files, biometrics, permissions and device
 details are in [examples/mobile](../examples/mobile/README.md).

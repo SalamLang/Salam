@@ -109,7 +109,9 @@ end
 - A function with the test shape (a `test_` or `bench_` name, no parameters
   and no result; `throw` is allowed) is not reported as unused (E066) by
   `salam build`, `salam run`, `salam check` or the editor. Helpers that only
-  tests call are not reported either.
+  tests call are not reported either. The same goes for `setup` and
+  `teardown` (Persian `آماده سازی`, `پاک سازی`) with no parameters and no
+  result.
 - `main` never calls the tests, so the native and C backends leave them, and
   code that only they reach, out of the executable.
 - `salam test app.salam` runs them: it compiles a copy of the file in which

@@ -18,6 +18,7 @@ import os
 
 include co "../sal_core.salam"
 include at "../ast.salam"
+include tok "../token.salam"
 include i18 "../i18n.salam"
 
 const SRV_MODE_SERVER := 0
@@ -281,6 +282,234 @@ func srv_drop_list(name: str): str:
     ret out + "end\n" + name + ".Clear()\n"
 end
 
+func srv_struct_decl(s &: Sema, t: int): int:
+    mut base := t
+    mut guard := 0
+    until ty_at(s, base).distinct != 0 and guard < 8:
+        base = ty_at(s, base).base
+        guard++
+    end
+    tv := ty_at(s, base)
+    if tv.kind != TY_STRUCT or tv.decl == 0 or sym_at(s, tv.decl).members == 0:
+        ret 0
+    end
+    ret tv.decl
+end
+
+func srv_scalar_kind(k: int): bool:
+    ret k == TY_BOOL or (k >= TY_I8 and k <= TY_F64)
+end
+
+func srv_flat_str_fields(s &: Sema, t: int, out &: Vector<str>): bool:
+    decl := srv_struct_decl(s, t)
+    if decl == 0:
+        ret false
+    end
+    syms := scope_at(s, sym_at(s, decl).members).symbols
+    repeat syms.Len() in i:
+        f := sym_at(s, syms.Get(i))
+        if f.kind != SYM_FIELD:
+            continue
+        end
+        mut fb := f.ty
+        mut guard := 0
+        until ty_at(s, fb).distinct != 0 and guard < 8:
+            fb = ty_at(s, fb).base
+            guard++
+        end
+        fk := ty_at(s, fb).kind
+        if fk == TY_STR:
+            out.Push(f.name)
+        else not srv_scalar_kind(fk):
+            ret false
+        end
+    end
+    ret out.Len() > 0
+end
+
+func srv_const_text(a &: at.Ast, e: int): bool:
+    if e == 0:
+        ret false
+    end
+    n := at.At(a, e)
+    if n.kind == at.AST_LITERAL:
+        ret n.op == tok.TK_STRING
+    end
+    if n.kind == at.AST_BINARY and n.op == tok.TK_PLUS:
+        ret srv_const_text(a, n.a) and srv_const_text(a, n.b)
+    end
+    ret false
+end
+
+func srv_fresh_text(a &: at.Ast, e: int): bool:
+    if e == 0:
+        ret false
+    end
+    n := at.At(a, e)
+    ret n.kind == at.AST_BINARY and n.op == tok.TK_PLUS and not srv_const_text(a, e)
+end
+
+func srv_collect_returns(a &: at.Ast, nid: int, out &: Vector<int>, ok &: bool):
+    if nid == 0:
+        ret
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_LAMBDA or n.kind == at.AST_FUNC_DEF:
+        ret
+    end
+    if n.kind == at.AST_RETURN:
+        out.Push(nid)
+    end
+    srv_collect_returns(a, n.a, out, ok)
+    srv_collect_returns(a, n.b, out, ok)
+    srv_collect_returns(a, n.c, out, ok)
+    srv_collect_returns(a, n.d, out, ok)
+    repeat n.list.Len() in i:
+        srv_collect_returns(a, n.list.Get(i), out, ok)
+    end
+end
+
+func srv_lit_field(a &: at.Ast, lit: int, name: str): int:
+    repeat at.ChildCount(a, lit) in i:
+        fld := at.Child(a, lit, i)
+        if fld != 0 and at.KindOf(a, fld) == at.AST_FIELD_INIT and str.Equals(at.At(a, fld).name, name):
+            ret at.At(a, fld).a
+        end
+    end
+    ret 0
+end
+
+func srv_result_fresh_fields(s &: Sema, a &: at.Ast, body: int, rtype: int, out &: Vector<str>):
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    if not srv_flat_str_fields(s, rtype, names):
+        ret
+    end
+    mut rets := Vector {} as Vector<int>
+    defer rets.Free()
+    mut ok := true
+    srv_collect_returns(a, body, rets, ok)
+    if rets.Len() == 0:
+        ret
+    end
+    repeat rets.Len() in i:
+        v := at.At(a, rets.Get(i)).a
+        if v == 0 or at.KindOf(a, v) != at.AST_STRUCT_LIT:
+            ret
+        end
+    end
+    repeat names.Len() in k:
+        mut fresh := true
+        repeat rets.Len() in j:
+            lit := at.At(a, rets.Get(j)).a
+            if not srv_fresh_text(a, srv_lit_field(a, lit, names.Get(k))):
+                fresh = false
+            end
+        end
+        if fresh:
+            out.Push(names.Get(k))
+        end
+    end
+end
+
+func srv_read_method(name: str): bool:
+    key := su_method_key(name)
+    ret str.Equals(key, "len") or str.Equals(key, "starts_with") or str.Equals(
+        key, "ends_with"
+    ) or str.Equals(key, "contains") or str.Equals(key, "includes") or str.Equals(key, "find") or str.Equals(key, "equals")
+end
+
+func srv_field_use_ok(a &: at.Ast, pm &: HashMap<int, int>, m: int): bool:
+    q := su_parent(pm, m)
+    if q == 0:
+        ret false
+    end
+    qn := at.At(a, q)
+    if qn.kind == at.AST_MEMBER and qn.a == m:
+        c := su_parent(pm, q)
+        ret c != 0 and at.KindOf(a, c) == at.AST_CALL and at.At(a, c).a == q and srv_read_method(qn.name)
+    end
+    if qn.kind == at.AST_BINARY:
+        ret qn.op == tok.TK_PLUS or qn.op == tok.TK_EQ or qn.op == tok.TK_NE or qn.op == tok.TK_LT or
+            qn.op == tok.TK_GT or qn.op == tok.TK_LE or qn.op == tok.TK_GE
+    end
+    if qn.kind == at.AST_CALL and qn.a != m:
+        callee := at.At(a, q).a
+        if callee != 0 and at.KindOf(a, callee) == at.AST_IDENTIFIER:
+            nm := at.At(a, callee).name
+            ret str.Equals(nm, "print") or str.Equals(nm, "println")
+        end
+    end
+    ret false
+end
+
+func srv_struct_param_read_only(a &: at.Ast, body: int, name: str, strs: Vector<str>): bool:
+    if body == 0:
+        ret false
+    end
+    mut pm := HashMap {} as HashMap<int, int>
+    defer pm.Free()
+    su_par_build(a, body, 0, pm)
+    mut refs := Vector {} as Vector<int>
+    defer refs.Free()
+    su_collect_refs(a, body, name, refs)
+    repeat refs.Len() in i:
+        r := refs.Get(i)
+        if su_in_lambda(a, pm, r):
+            ret false
+        end
+        m := su_parent(pm, r)
+        if m == 0 or at.KindOf(a, m) != at.AST_MEMBER or at.At(a, m).a != r:
+            ret false
+        end
+        fname := at.At(a, m).name
+        mut is_str := false
+        repeat strs.Len() in k:
+            if str.Equals(strs.Get(k), fname):
+                is_str = true
+            end
+        end
+        if is_str and not srv_field_use_ok(a, pm, m):
+            ret false
+        end
+    end
+    ret true
+end
+
+func srv_unwrap_or_params(a &: at.Ast, body: int, opt: str, fallback: str): bool:
+    mut rets := Vector {} as Vector<int>
+    defer rets.Free()
+    mut ok := true
+    srv_collect_returns(a, body, rets, ok)
+    if rets.Len() != 1:
+        ret false
+    end
+    call := at.At(a, rets.Get(0)).a
+    if call == 0 or at.KindOf(a, call) != at.AST_CALL or at.ChildCount(a, call) != 1:
+        ret false
+    end
+    callee := at.At(a, call).a
+    if callee == 0 or at.KindOf(a, callee) != at.AST_MEMBER or not str.Equals(
+        su_method_key(at.At(a, callee).name), "unwrap_or"
+    ):
+        ret false
+    end
+    recv := at.At(a, callee).a
+    arg := at.Child(a, call, 0)
+    if recv == 0 or arg == 0 or at.KindOf(a, recv) != at.AST_IDENTIFIER or at.KindOf(
+        a, arg
+    ) != at.AST_IDENTIFIER or not str.Equals(at.At(a, recv).name, opt) or not str.Equals(
+        at.At(a, arg).name, fallback
+    ):
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    defer refs.Free()
+    su_collect_refs(a, body, opt, refs)
+    su_collect_refs(a, body, fallback, refs)
+    ret refs.Len() == 2
+end
+
 func srv_wrapper_source(s &: Sema, a &: at.Ast, fid: int, idx: int): str:
     fn := at.Get(a, fid)
     sigid := srv_find_sig(s, fid, fn.name)
@@ -294,6 +523,7 @@ func srv_wrapper_source(s &: Sema, a &: at.Ast, fid: int, idx: int): str:
     mut texts := ""
     mut lists := ""
     mut optlist := Vector {} as Vector<int>
+    mut argdrops := ""
     mut nopt := 0
     repeat fn.list.Len() in oi:
         if oi < sg.params.Len() and str.Equals(srv_spell(s, sg.params.Get(oi)), "str?"):
@@ -333,6 +563,19 @@ func srv_wrapper_source(s &: Sema, a &: at.Ast, fid: int, idx: int): str:
             texts += "    __p" + i + " := " + g_srv_pg + ".PageArgFrom(__t" + i + ", __z" + i + ")\n"
         end
         listed := srv_is_str_list(sp)
+        mut sfields := Vector {} as Vector<str>
+        defer sfields.Free()
+        mut squal := false
+        if not text and not optext and not listed and not srv_param_default_present(s, sg.params.Get(i)):
+            squal = srv_flat_str_fields(s, sg.params.Get(i), sfields) and srv_struct_param_read_only(
+                a, fn.a, pn, sfields
+            )
+        end
+        if squal:
+            repeat sfields.Len() in sk:
+                out += "    __zs" + i + "_" + sk + " := __p" + i + "." + sfields.Get(sk) + "\n"
+            end
+        end
         if optext:
             raw := "__w" + i
             out += "    " + raw + " := " + g_srv_json + ".GetRaw(__a, " + key + ")\n"
@@ -389,11 +632,26 @@ func srv_wrapper_source(s &: Sema, a &: at.Ast, fid: int, idx: int): str:
             if text:
                 out += "        " + g_srv_pg + ".PageDropFrom(" + slot + ", __z" + i + ")\n"
             end
+            if squal:
+                repeat sfields.Len() in sk:
+                    out += "        " + g_srv_pg + ".PageDropFrom(__p" + i + "." + sfields.Get(sk) + ", __zs" + i +
+                        "_" + sk + ")\n"
+                end
+            end
             out += "        " + g_srv_pg + ".PageDropFrom(" + raw + ", \"\")\n"
             out += "        " + g_srv_ssr + ".Reject(c, 400, \"bad arguments\")\n"
             out += "        ret\n"
             out += "    end\n"
             out += "    " + g_srv_pg + ".PageDropFrom(" + raw + ", \"\")\n"
+            if squal:
+                repeat sfields.Len() in sk:
+                    lists += g_srv_pg + ".PageDropFrom(__p" + i + "." + sfields.Get(sk) + ", __zs" + i + "_" + sk +
+                        ")\n"
+                    texts += "    __p" + i + "." + sfields.Get(sk) + " = " + g_srv_pg + ".PageArgFrom(__p" + i + "." +
+                        sfields.Get(sk) + ", __zs" + i + "_" + sk + ")\n"
+                    argdrops += g_srv_pg + ".PageDropFrom(__p" + i + "." + sfields.Get(sk) + ", \"\")\n"
+                end
+            end
             if listed:
                 lists += srv_drop_list(slot)
             end
@@ -409,11 +667,30 @@ func srv_wrapper_source(s &: Sema, a &: at.Ast, fid: int, idx: int): str:
     call += ")"
     out += texts
     rtype := srv_result_type(s, sg.ret_type)
+    if fn.list.Len() == 2 and sg.params.Len() == 2 and str.Equals(srv_spell(s, rtype), "str"):
+        s0 := srv_spell(s, sg.params.Get(0))
+        s1 := srv_spell(s, sg.params.Get(1))
+        mut ti := -1
+        if str.Equals(s0, "str") and str.Equals(s1, "str?"):
+            ti = 0
+        else str.Equals(s0, "str?") and str.Equals(s1, "str"):
+            ti = 1
+        end
+        if ti >= 0:
+            pt := at.Get(a, fn.list.Get(ti)).name
+            po := at.Get(a, fn.list.Get(1 - ti)).name
+            if srv_unwrap_or_params(a, fn.a, po, pt):
+                argdrops += g_srv_pg + ".PageDropFrom(__p" + ti + ", \"\")\n"
+                argdrops += g_srv_pg + ".PageDropOpt(__p" + (1 - ti) + ")\n"
+            end
+        end
+    end
     is_void := srv_is_void(s, rtype)
     mut inner := ""
     if is_void:
         inner = call + "\n"
         inner += "" + g_srv_ssr + ".Ok(c, \"null\")\n"
+        inner += argdrops
     else:
         inner = "__r := " + call + "\n"
         rin := opt_inner(s, rtype)
@@ -428,7 +705,14 @@ func srv_wrapper_source(s &: Sema, a &: at.Ast, fid: int, idx: int): str:
             inner += "end\n"
         else:
             inner += "" + g_srv_ssr + ".Ok(c, " + g_srv_json + ".Marshal(__r))\n"
+            mut rfresh := Vector {} as Vector<str>
+            defer rfresh.Free()
+            srv_result_fresh_fields(s, a, fn.a, rtype, rfresh)
+            repeat rfresh.Len() in rk:
+                inner += g_srv_pg + ".PageDropFrom(__r." + rfresh.Get(rk) + ", \"\")\n"
+            end
         end
+        inner += argdrops
     end
     mut tail := ""
     if fn.is_throws:
@@ -438,6 +722,7 @@ func srv_wrapper_source(s &: Sema, a &: at.Ast, fid: int, idx: int): str:
         tail += "        println \"server func " + str.Replace(
             fn.name, "\"", ""
         ) + " failed: \" + __e.message\n"
+        tail += srv_indent(argdrops, "        ")
         tail += "        " + g_srv_ssr + ".Fail(c, \"server function failed\")\n"
         tail += "    end\n"
     else:

@@ -50,9 +50,14 @@ lost() {
         sleep 0.2
     done
     port=$(sed -n 's/.*127.0.0.1:\([0-9]*\).*/\1/p' "$work/srv$round.log" | head -1)
+    token=$(curl -s -m 20 "http://127.0.0.1:$port/_salam/session" | sed 's/.*"token":"\([^"]*\)".*/\1/')
     i=0
     while [ "$i" -lt "$count" ]; do
         curl -s -m 20 -o /dev/null "http://127.0.0.1:$port/"
+        for call in 'Make {"args":{"n":3}}' 'Weigh {"args":{"p":{"name":"abc","age":2}}}' 'Pick {"args":{"word":"w","extra":"e"}}' 'Pick {"args":{"word":"w"}}'; do
+            curl -s -m 20 -o /dev/null -H "X-Salam-Token: $token" -H "Content-Type: application/json" \
+                --data "${call#* }" "http://127.0.0.1:$port/_salam/fn/${call%% *}"
+        done
         i=$((i + 1))
     done
     kill "$pid"

@@ -61,13 +61,16 @@ in `ANDROID_HOME`, `ANDROID_SDK_ROOT` or the folder Android Studio uses. An
 unpacked NDK download with `ANDROID_NDK_HOME` set is enough. Without `adb`,
 copy `app.apk` to the phone and open it to install it.
 
-With `--native` no NDK is needed when the release folder has
+With `--native` or `--llvm` no NDK is needed when the release folder has
 `mobile/android-sysroot` (or `SALAM_ANDROID_SYSROOT` names such a folder): it
 holds the C library stubs, start files, compiler runtime, prebuilt host
 objects and SQLite, about 10 MB. `tools/bash/stage-android-sysroot.sh OUT [NDK]`
 makes it from an NDK; it downloads SQLite once from sqlite.org, and
 `--no-sqlite` leaves SQLite out. An app that uses `db.sqlite` builds from
 it with no NDK.
+`--llvm` needs the in-process LLVM of a release compiler, or a `clang` on the
+`PATH` that reads the LLVM IR Salam writes (`clang-22` is tried first). It
+only compiles the IR to an object, so it needs no Android files of its own.
 
 A debug key is made on the first build and kept in `~/.salam/android`. Keep it:
 a phone only updates an app that is signed with the same key. `--key KEY.pem
@@ -120,6 +123,7 @@ emulator and starts it. Other options:
 | `--gradle` | build with Gradle instead of the Salam packager |
 | `--aab` | App Bundle for Google Play |
 | `--native` | build the program's code with Salam's native backend and built-in linker; the C host and the stubs come from the NDK or from `mobile/android-sysroot` (arm64-v8a, armeabi-v7a, x86_64 and x86) |
+| `--llvm` | like `--native`, but the program's code comes from the LLVM backend; the built-in linker still links it |
 
 Ready made apps that use the camera, files, biometrics, permissions and device
 details are in [examples/mobile](../examples/mobile/README.md).

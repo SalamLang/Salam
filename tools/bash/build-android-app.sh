@@ -11,7 +11,7 @@
 #       [--aab] [--keystore FILE --keystore-pass P --key-alias A --key-pass P]
 #       [--fonts DIR] [--assets DIR] [--permission NAME]... [--scheme NAME]...
 #       [--link-host HOST]... [--no-apk] [--run] [--key KEY.pem --cert CERT.pem]
-#       [--gradle] [--native]
+#       [--gradle] [--native] [--llvm]
 #
 # The APK is written and signed by the packager in compiler/mobile/apk, from the
 # prebuilt shell in compiler/mobile/host/android/dex, so no JDK, Gradle or SDK build
@@ -126,6 +126,7 @@ KEYPEM=
 CERTPEM=
 GRADLE=0
 NATIVE=0
+NBACKEND=native
 while [ $# -gt 0 ]; do
     case $1 in
     --out)
@@ -239,6 +240,11 @@ while [ $# -gt 0 ]; do
         ;;
     --native)
         NATIVE=1
+        shift
+        ;;
+    --llvm)
+        NATIVE=1
+        NBACKEND=llvm
         shift
         ;;
     --gradle)
@@ -680,7 +686,7 @@ for abi in $ABIS; do
     else
         (
             cd "$work"
-            "$SALAM" build "$APP" --ui=native --backend=native --linker=builtin --lib \
+            "$SALAM" build "$APP" --ui=native --backend="$NBACKEND" --linker=builtin --lib \
                 --target="$triple$tapi" \
                 --link-object="$work/obj/salam_host.o" --link-object="$work/obj/salam_host_common.o" $compat --output="$lib/libsalamapp.so" --log-level=warn
         )

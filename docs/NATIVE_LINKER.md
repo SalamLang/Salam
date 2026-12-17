@@ -1205,6 +1205,20 @@ in the linker's relocation loop).
   relocations: the text segment is `R E` and there is no `DT_TEXTREL`. Before,
   i686 output had text relocations, which Android refuses in the libraries of
   an app with a `targetSdkVersion` of 23 or more.
+- `--lib --backend=llvm` with an Android target links the same way, from an
+  object written by the in-process LLVM or by `clang -c` (which needs no
+  NDK). This is the default for Android libraries; `--linker=system` keeps
+  the `clang -shared` link. Compiler runtime calls (`__udivti3`, `__aeabi_*`
+  and the like) come from `libclang_rt.builtins-<arch>-android.a`, or from
+  `libc.so` where the stubs of an old level export them. Below API 24 Android
+  keeps the x86 stack only 4-byte aligned, so the IR for those i686 targets
+  carries the `override-stack-alignment` module flag (4), which makes LLVM
+  realign frames that hold 16-byte SSE values, as the NDK's `-mstackrealign`
+  does. The in-process LLVM puts a library's initializer in `.ctors` (the C
+  API cannot ask for `.init_array`); Android links turn `.ctors` and `.dtors`
+  input sections into `.init_array` and `.fini_array`, since bionic runs only
+  the arrays. `tools/bash/build-android-app.sh --llvm` uses it for the app
+  library.
 
 Status, stated plainly:
 

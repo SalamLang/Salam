@@ -66,7 +66,7 @@ Nothing in `compiler/` or `std/` may rely on this fallback until a release
 that contains it is the seed, so the call sites inside those two trees are
 migrated to PascalCase first and the snake_case twins are removed last.
 
-## State of the snake_case built in methods (#5510)
+## State of the snake_case built-in methods (#5510)
 
 The 18 old method spellings on `str`, arrays and slices (`len`, `substr`,
 `concat`, `find`, `split`, `trim`, `lower`, `upper`, `repeat`, `to_int`,
@@ -82,7 +82,7 @@ Order for the removal, each step needs a release before the next:
 
 1. Warning (W175, done) and the migration tool (`check --fix`, done).
 2. Make the warning an error by default (E349 already covers PascalCase twins of
-   user and std functions; the built in methods join it), and keep
+   user and std functions; the built-in methods join it), and keep
    `--spelling=warn` for a cycle.
 3. Remove the snake_case names from `k_sm_intr_methods`, then make `str.Len`
    count bytes on the JS backend and retire `str.ByteLen`.

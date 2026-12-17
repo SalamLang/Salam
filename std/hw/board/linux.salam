@@ -1,0 +1,397 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package board
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
+    import hw.internal.linuxabi
+    import hw.serial
+    import mem
+    import os.internal.fdio
+    import str
+
+    extern:
+        func open(path: str, flags: int, ...): int
+        func close(fd: int): int
+        func ioctl(fd: int, req: usize, ...): int
+        func access(path: str, mode: int): int
+        func getenv(name: str): void*
+        func __errno_location(): void*
+    end
+
+    mut _chip_fd := -1
+    mut _chip_path := ""
+    mut _chip_lines := 0
+    mut _line_fd := HashMap {} as HashMap<int, int>
+    mut _line_cfg := HashMap {} as HashMap<int, int>
+    mut _line_want := HashMap {} as HashMap<int, int>
+    mut _line_edge_ns := 0 as u64
+    mut _said := Vector {} as Vector<str>
+    mut _ports := HashMap {} as HashMap<int, serial.Port>
+    mut _port_paths := HashMap {} as HashMap<int, str>
+
+    func _errno(): int:
+        ret (__errno_location() as i32*)[0]
+    end
+
+    func _os_env(name: str): str:
+        v := getenv(name)
+        if v == null:
+            ret ""
+        end
+        ret v as str
+    end
+
+    func _os_say(text: str):
+        _note(text)
+        if text.Len() == 0:
+            ret
+        end
+        each s in _said:
+            if s == text:
+                ret
+            end
+        end
+        _said.Push(text)
+        msg := "hw: " + text + "\n"
+        fdio.WriteAll(2 as i64, msg as void*, msg.Len())
+    end
+
+    func _why(path: str, e: int, group: str, kind: str): str:
+        if e == 2:
+            ret path + " was not found"
+        else e == 13 or e == 1:
+            ret path + ": permission denied; add your user to the " + group + " group (sudo usermod -aG " + group + " $USER, then log in again), or set SALAM_HW_SIM=1 to use the simulator"
+        else e == 16:
+            ret path + " is busy: a kernel driver or another program is using it"
+        else e == 25 or e == 22:
+            ret path + " is not " + kind
+        end
+        ret path + ": system error " + str.FromInt(e)
+    end
+
+    func _chip_info(fd: int): void*:
+        info := mem.AllocateZeroed(linuxabi.CHIP_INFO_SIZE as u64)
+        if ioctl(fd, linuxabi.ChipInfoRequest(), info) < 0:
+            mem.Free(info)
+            ret null
+        end
+        ret info
+    end
+
+    func _chip_by_label(label: str): str:
+        repeat 64 in i:
+            path := "/dev/gpiochip" + str.FromInt(i)
+            fd := open(path, 0x80000)
+            if fd >= 0:
+                info := _chip_info(fd)
+                close(fd)
+                if info != null:
+                    name := linuxabi.ChipText(info, true)
+                    mem.Free(info)
+                    if name == label:
+                        ret path
+                    end
+                end
+            end
+        end
+        ret ""
+    end
+
+    func _chip_name(name: str): str:
+        if name.StartsWith("/"):
+            ret name
+        end
+        if name.StartsWith("gpiochip"):
+            ret "/dev/" + name
+        end
+        mut digits := name.Len() > 0
+        repeat name.Len() in i:
+            c := name[i] as int
+            if c < 48 or c > 57:
+                digits = false
+            end
+        end
+        if digits:
+            ret "/dev/gpiochip" + name
+        end
+        ret _chip_by_label(name)
+    end
+
+    func _default_chip(): str:
+        env := _os_env("SALAM_GPIO_CHIP")
+        if env.Len() > 0:
+            ret _chip_name(env)
+        end
+        rp1 := _chip_by_label("pinctrl-rp1")
+        if rp1.Len() > 0:
+            ret rp1
+        end
+        ret "/dev/gpiochip0"
+    end
+
+    func _os_gpio_set_chip(name: str): bool:
+        path := _chip_name(name)
+        if path.Len() == 0:
+            _note("no GPIO chip is named or labelled " + name)
+            ret false
+        end
+        _chip_path = path
+        ret true
+    end
+
+    func _os_gpio_chip(): str:
+        if _chip_path.Len() == 0:
+            _chip_path = _default_chip()
+        end
+        ret _chip_path
+    end
+
+    func _os_gpio_open(): int:
+        path := _os_gpio_chip()
+        fd := open(path, 2 | 0x80000)
+        if fd < 0:
+            e := _errno()
+            _note(_why(path, e, "gpio", "a GPIO chip"))
+            ret e == 2 ? 1 : 2
+        end
+        info := _chip_info(fd)
+        if info == null:
+            e := _errno()
+            close(fd)
+            _note(_why(path, e == 0 ? 25 : e, "gpio", "a GPIO chip"))
+            ret 2
+        end
+        _chip_lines = linuxabi.ChipLines(info)
+        mem.Free(info)
+        _chip_fd = fd
+        ret 0
+    end
+
+    func _os_gpio_lines(): int:
+        ret _chip_lines
+    end
+
+    func _os_num(n: int): str:
+        ret str.FromInt(n)
+    end
+
+    func _os_line_range(pin: int, lines: int): str:
+        ret "pin " + str.FromInt(pin) + " is not a line of " + _chip_path + ", which has lines 0 to " + str.FromInt(
+            lines - 1
+        )
+    end
+
+    func _line_fail(pin: int, what: str): int:
+        e := _errno()
+        line := _chip_path + " line " + str.FromInt(pin)
+        _os_say(_why(line, e, "gpio", what))
+        ret -1
+    end
+
+    func _line_apply(pin: int, mode: int, edges: int): int:
+        if _line_fd.Has(pin) and _line_cfg.Get(pin) == (mode + 1) * 4 + edges:
+            ret 0
+        end
+        flags := linuxabi.LineFlags(mode, edges)
+        level := _line_want.Has(pin) ? _line_want.Get(pin) : 0
+        if _line_fd.Has(pin):
+            cfg := mem.AllocateZeroed(linuxabi.LINE_CONFIG_SIZE as u64)
+            defer mem.Free(cfg)
+            linuxabi.PutLineConfig(cfg, flags, level)
+            if ioctl(_line_fd.Get(pin), linuxabi.LineSetConfig(), cfg) < 0:
+                ret _line_fail(pin, "able to use this mode")
+            end
+        else:
+            req := mem.AllocateZeroed(linuxabi.LINE_REQUEST_SIZE as u64)
+            defer mem.Free(req)
+            linuxabi.PutLineRequest(req, pin, flags, level, "salam")
+            if ioctl(_chip_fd, linuxabi.LineRequest(), req) < 0:
+                ret _line_fail(pin, "able to use this mode")
+            end
+            _line_fd.Put(pin, linuxabi.RequestFd(req))
+        end
+        _line_cfg.Put(pin, (mode + 1) * 4 + edges)
+        ret 0
+    end
+
+    func _os_gpio_mode(pin: int, mode: int): int:
+        ret _line_apply(pin, mode, 0)
+    end
+
+    func _os_gpio_write(pin: int, level: int): int:
+        _line_want.Put(pin, level)
+        if not _line_fd.Has(pin) or _line_cfg.Get(pin) / 4 != 2:
+            ret 0
+        end
+        vals := mem.AllocateZeroed(linuxabi.LINE_VALUES_SIZE as u64)
+        defer mem.Free(vals)
+        linuxabi.PutValues(vals, level as u64, 1 as u64)
+        if ioctl(_line_fd.Get(pin), linuxabi.LineSetValues(), vals) < 0:
+            ret _line_fail(pin, "an output")
+        end
+        ret 0
+    end
+
+    func _os_gpio_read(pin: int): int:
+        if not _line_fd.Has(pin):
+            if _line_apply(pin, -1, 0) < 0:
+                ret -1
+            end
+        end
+        vals := mem.AllocateZeroed(linuxabi.LINE_VALUES_SIZE as u64)
+        defer mem.Free(vals)
+        linuxabi.PutValues(vals, 0 as u64, 1 as u64)
+        if ioctl(_line_fd.Get(pin), linuxabi.LineGetValues(), vals) < 0:
+            ret _line_fail(pin, "readable")
+        end
+        ret (linuxabi.ReadU64(vals, 0) & 1 as u64) as int
+    end
+
+    func _os_gpio_wait(pin: int, edges: int, timeout_ms: int): int:
+        mut mode := -1
+        if _line_fd.Has(pin):
+            m := _line_cfg.Get(pin) / 4 - 1
+            if m != 1:
+                mode = m
+            end
+        end
+        if _line_apply(pin, mode, edges) < 0:
+            ret -1
+        end
+        fd := _line_fd.Get(pin) as i64
+        if fdio.PollRead(fd, timeout_ms) <= 0:
+            ret 0
+        end
+        ev := mem.AllocateZeroed(linuxabi.LINE_EVENT_SIZE as u64)
+        defer mem.Free(ev)
+        if fdio.ReadRaw(fd, ev, linuxabi.LINE_EVENT_SIZE) != linuxabi.LINE_EVENT_SIZE:
+            ret _line_fail(pin, "able to report edges")
+        end
+        _line_edge_ns = linuxabi.EventNanos(ev)
+        ret linuxabi.EventKind(ev)
+    end
+
+    func _os_gpio_edge_ns(): u64:
+        ret _line_edge_ns
+    end
+
+    func _os_gpio_release(pin: int): int:
+        if _line_fd.Has(pin):
+            close(_line_fd.Get(pin))
+            _line_fd.Remove(pin)
+            _line_cfg.Remove(pin)
+        end
+        _line_want.Remove(pin)
+        ret 0
+    end
+
+    func _os_gpio_reset(): int:
+        each _, fd in _line_fd:
+            close(fd)
+        end
+        _line_fd.Free()
+        _line_cfg.Free()
+        _line_want.Free()
+        _line_fd = HashMap {} as HashMap<int, int>
+        _line_cfg = HashMap {} as HashMap<int, int>
+        _line_want = HashMap {} as HashMap<int, int>
+        if _chip_fd >= 0:
+            close(_chip_fd)
+            _chip_fd = -1
+        end
+        _chip_lines = 0
+        ret 0
+    end
+
+    func _uart_path(port: int): str:
+        if _port_paths.Has(port):
+            ret _port_paths.Get(port)
+        end
+        path := "/dev/serial" + str.FromInt(port)
+        if access(path, 0) == 0:
+            ret path
+        end
+        ret ""
+    end
+
+    func _os_uart_has_path(port: int): bool:
+        ret _port_paths.Has(port)
+    end
+
+    func _os_uart_set_path(port: int, path: str): int:
+        if _ports.Has(port):
+            mut p := _ports.Get(port)
+            serial.Close(p)
+            _ports.Remove(port)
+        end
+        _port_paths.Put(port, path)
+        ret 0
+    end
+
+    func _os_uart_open(port: int, baud: int): int:
+        path := _uart_path(port)
+        if path.Len() == 0:
+            _note(
+                "no serial port for UART " + str.FromInt(port) + " (/dev/serial" + str.FromInt(
+                    port
+                ) + " does not exist); pick one with board.SetUartPath"
+            )
+            ret 1
+        end
+        if _ports.Has(port):
+            mut old := _ports.Get(port)
+            serial.Close(old)
+            _ports.Remove(port)
+        end
+        p := serial.Open(path, baud)
+        if not p.ok:
+            e := _errno()
+            _note(_why(path, e, "dialout", "a serial port"))
+            ret e == 2 ? 1 : 2
+        end
+        _ports.Put(port, p)
+        ret 0
+    end
+
+    func _os_uart_reset(): int:
+        each _, p in _ports:
+            mut q := p
+            serial.Close(q)
+        end
+        _ports.Free()
+        _ports = HashMap {} as HashMap<int, serial.Port>
+        ret 0
+    end
+
+    func _os_uart_write(port: int, value: int): int:
+        if _ports.Has(port) and serial.WriteByte(_ports.Get(port), value):
+            ret 0
+        end
+        ret -1
+    end
+
+    func _os_uart_read(port: int): int:
+        if not _ports.Has(port):
+            ret -1
+        end
+        ret serial.ReadByte(_ports.Get(port), 0)
+    end
+
+    func _os_uart_peek(port: int): bool:
+        if not _ports.Has(port):
+            ret false
+        end
+        ret fdio.PollRead(_ports.Get(port).handle, 0) > 0
+    end
+end

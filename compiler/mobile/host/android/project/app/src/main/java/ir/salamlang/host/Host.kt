@@ -243,9 +243,9 @@ object Host {
         val a = activity ?: return 0
         return try {
             val cm = a.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return 0
-            if (android.os.Build.VERSION.SDK_INT >= 21 && !netWatching) {
+            if (!netWatching) {
                 netWatching = true
-                watchNetwork(cm)
+                if (android.os.Build.VERSION.SDK_INT >= 21) watchNetwork(cm) else watchNetworkLegacy(a)
             }
             if (android.os.Build.VERSION.SDK_INT < 23) return olderNetwork(cm)
             val n = cm.activeNetwork ?: return 0
@@ -272,6 +272,17 @@ object Host {
     private fun languageTag(l: java.util.Locale): String {
         if (android.os.Build.VERSION.SDK_INT >= 21) return l.toLanguageTag()
         return if (l.country.isEmpty()) l.language else l.language + "-" + l.country
+    }
+
+    private fun watchNetworkLegacy(a: Activity) {
+        a.registerReceiver(
+            object : android.content.BroadcastReceiver() {
+                override fun onReceive(context: android.content.Context, intent: android.content.Intent) {
+                    nativeDevice(4)
+                }
+            },
+            android.content.IntentFilter("android.net.conn.CONNECTIVITY_CHANGE"),
+        )
     }
 
     @android.annotation.TargetApi(21)

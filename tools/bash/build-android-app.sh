@@ -425,6 +425,9 @@ if [ ! -d "$NDK" ] && [ "$NATIVE" = 1 ] && [ -n "$PACK" ]; then
     export SALAM_ANDROID_SYSROOT=$PACK
 fi
 [ -z "$PACK" ] || [ "$NATIVE" = 1 ] || [ -d "$NDK" ] || PACK=
+if [ "$NATIVE" = 1 ] && [ -n "$PACK" ] && [ "${MINSDK:-24}" -lt 21 ]; then
+    export SALAM_ANDROID_SYSROOT=$PACK
+fi
 [ -d "$NDK" ] || [ -n "$PACK" ] || {
     echo "build-android-app: no Android NDK; unpack one and set ANDROID_NDK_HOME, or install it in $SDK/ndk (sdkmanager \"ndk;28.2.13676358\")" >&2
     exit 1
@@ -629,14 +632,14 @@ for abi in $ABIS; do
     case $abi in
     arm64-v8a | x86_64) [ "$tapi" -ge 21 ] || tapi=21 ;;
     esac
-    if [ "$abi" = x86 ] && [ "$native" = 1 ] && [ "${MINSDK:-24}" -lt 23 ]; then
+    if [ "$abi" = x86 ] && [ "$native" = 1 ] && [ "${TARGETSDK:-35}" -lt 23 ]; then
         :
     elif [ "$abi" = x86 ] && [ "$native" = 1 ] && [ ! -d "$NDK" ]; then
         echo "build-android-app: the x86 ABI needs the NDK; drop it from --abis or install the NDK" >&2
         exit 1
     fi
-    if [ "$abi" = x86 ] && [ "$native" = 1 ] && [ "${MINSDK:-24}" -ge 23 ]; then
-        echo "build-android-app: --native does not build x86 for Android 6.0 or later (it would need text relocations); using the NDK compiler for it" >&2
+    if [ "$abi" = x86 ] && [ "$native" = 1 ] && [ "${TARGETSDK:-35}" -ge 23 ]; then
+        echo "build-android-app: --native builds x86 only for apps that target Android 5.1 or older (--target-sdk below 23), because it needs text relocations; using the NDK compiler for it" >&2
         native=0
     fi
     lib="$OUT/project/app/src/main/jniLibs/$abi"
@@ -660,11 +663,13 @@ for abi in $ABIS; do
             exit 1
         }
         cp "$PACK/host/$abi/salam_host.o" "$PACK/host/$abi/salam_host_common.o" "$work/obj/"
-        [ ! -f "$PACK/host/$abi/salam_compat.o" ] || cp "$PACK/host/$abi/salam_compat.o" "$work/obj/"
+        if [ "${MINSDK:-24}" -lt 21 ] && [ -f "$PACK/host/$abi/salam_compat.o" ]; then
+            cp "$PACK/host/$abi/salam_compat.o" "$work/obj/"
+        fi
     else
         hostapi=21
         case $abi in
-        armeabi-v7a | x86) [ "${MINSDK:-24}" -ge 21 ] || hostapi=14 ;;
+        armeabi-v7a | x86) [ "$native" = 0 ] || [ "${MINSDK:-24}" -ge 21 ] || hostapi=14 ;;
         esac
         "$CC" --target="${triple}$hostapi" $OPT -fPIC $entry -c "$MOBILE/host/android/salam_host.c" -o "$work/obj/salam_host.o"
         "$CC" --target="${triple}$hostapi" $OPT -fPIC -c "$MOBILE/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"

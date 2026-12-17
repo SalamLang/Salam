@@ -1,0 +1,930 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package api
+
+import net.http
+import encoding.xml
+import encoding.binary
+import compress
+import conv
+import str
+import mem
+
+const _F_NONE := 0
+
+const _F_JSON := 1
+
+const _F_MSGPACK := 2
+
+const _F_XML := 3
+
+const _F_CSV := 4
+
+const _MT_OTHER := 0
+
+const _MT_JSON := 1
+
+const _MT_FORM := 2
+
+const _MT_MULTIPART := 3
+
+const _MT_MSGPACK := 4
+
+const _MT_XML := 5
+
+func _fmt_on(name: str): bool:
+    each f in _cfg.formats:
+        if str.EqualFold(f, name): ret true end
+    end
+    ret false
+end
+
+func _fmt_types(f: int): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    if f == _F_JSON:
+        out.Push("application/json")
+    else f == _F_MSGPACK:
+        out.Push("application/msgpack")
+        out.Push("application/x-msgpack")
+        out.Push("application/vnd.msgpack")
+    else f == _F_XML:
+        out.Push("application/xml")
+        out.Push("text/xml")
+    else f == _F_CSV:
+        out.Push("text/csv")
+    end
+    ret out
+end
+
+func _fmt_enabled(f: int): bool:
+    if f == _F_JSON: ret true end
+    if f == _F_MSGPACK: ret _fmt_on("msgpack") end
+    if f == _F_XML: ret _fmt_on("xml") end
+    if f == _F_CSV: ret _fmt_on("csv") end
+    ret false
+end
+
+func _fmt_mime(f: int): str:
+    if f == _F_MSGPACK: ret "application/msgpack" end
+    if f == _F_XML: ret "application/xml; charset=utf-8" end
+    if f == _F_CSV: ret "text/csv; charset=utf-8" end
+    ret "application/json"
+end
+
+func _fmt_spec(media: str, f: int): int:
+    if media == "*/*": ret 1 end
+    types := _fmt_types(f)
+    defer types.Free()
+    mut best := 0
+    each t in types:
+        if str.EqualFold(media, t): ret 3 end
+        slash := t.Find("/")
+        if media.Len() == slash + 2 and media.EndsWith("/*"):
+            mut same := true
+            repeat slash in i:
+                if _lower(_byte(media, i)) != _byte(t, i):
+                    same = false
+                    break
+                end
+            end
+            if same: best = 2 end
+        end
+    end
+    ret best
+end
+
+func _fmt_q(s: str, a: int, e: int): int:
+    mut i := a
+    until i < e and _byte(s, i) == 32:
+        i++
+    end
+    if i + 1 >= e or _lower(_byte(s, i)) != 113 or _byte(s, i + 1) != 61: ret -1 end
+    i += 2
+    mut whole := 0
+    until i < e and _byte(s, i) >= 48 and _byte(s, i) <= 57:
+        whole = whole * 10 + (_byte(s, i) - 48)
+        i++
+    end
+    mut frac := 0
+    mut digits := 0
+    if i < e and _byte(s, i) == 46:
+        i++
+        until i < e and _byte(s, i) >= 48 and _byte(s, i) <= 57:
+            if digits < 3:
+                frac = frac * 10 + (_byte(s, i) - 48)
+                digits++
+            end
+            i++
+        end
+    end
+    until digits < 3:
+        frac *= 10
+        digits++
+    end
+    mut q := whole * 1000 + frac
+    if q > 1000: q = 1000 end
+    ret q
+end
+
+func _out_format(h: i64): int:
+    acc := http.Header(h, "Accept")
+    n := acc.Len()
+    if n == 0: ret _F_JSON end
+    mut spec := [0, 0, 0, 0, 0]
+    mut qs := [0, 0, 0, 0, 0]
+    mut start := 0
+    until start < n:
+        mut stop := start
+        until stop < n and _byte(acc, stop) != 44:
+            stop++
+        end
+        mut a := start
+        until a < stop and (_byte(acc, a) == 32 or _byte(acc, a) == 9):
+            a++
+        end
+        mut me := a
+        until me < stop and _byte(acc, me) != 59 and _byte(acc, me) != 32:
+            me++
+        end
+        mut q := 1000
+        mut p := me
+        until p < stop:
+            if _byte(acc, p) == 59:
+                got := _fmt_q(acc, p + 1, stop)
+                if got >= 0: q = got end
+            end
+            p++
+        end
+        if me > a:
+            media := acc.Substr(a, me - a)
+            mut f := 1
+            until f <= 4:
+                if _fmt_enabled(f):
+                    sp := _fmt_spec(media, f)
+                    if sp > spec[f]:
+                        spec[f] = sp
+                        qs[f] = q
+                    end
+                end
+                f++
+            end
+            mem.Free(media as void*)
+        end
+        start = stop + 1
+    end
+    mut best := _F_NONE
+    mut best_q := 0
+    mut f := 1
+    until f <= 4:
+        if qs[f] > best_q:
+            best = f
+            best_q = qs[f]
+        end
+        f++
+    end
+    ret best
+end
+
+func _media(ct: str): int:
+    n := ct.Len()
+    a := _ws(ct, n, 0)
+    mut e := a
+    until e < n and _byte(ct, e) != 59 and _byte(ct, e) != 32:
+        e++
+    end
+    if e == a: ret _MT_JSON end
+    t := str.Lower(ct.Substr(a, e - a))
+    defer mem.Free(t as void*)
+    if t == "application/json" or t.EndsWith("+json"): ret _MT_JSON end
+    if t == "application/x-www-form-urlencoded": ret _MT_FORM end
+    if t == "multipart/form-data": ret _MT_MULTIPART end
+    if t == "application/msgpack" or t == "application/x-msgpack" or t == "application/vnd.msgpack": ret _MT_MSGPACK end
+    if t == "application/xml" or t == "text/xml" or t.EndsWith("+xml"): ret _MT_XML end
+    ret _MT_OTHER
+end
+
+func _j_str_end(s: str, n: int, i: int, esc &: bool): int:
+    esc = false
+    mut k := i + 1
+    until k < n:
+        c := _byte(s, k)
+        if c == 92:
+            esc = true
+            k += 2
+        else c == 34:
+            ret k + 1
+        else:
+            k++
+        end
+    end
+    ret n
+end
+
+func _j_skip(s: str, n: int, i: int): int:
+    c := _byte(s, i)
+    if c == 34:
+        mut esc := false
+        ret _j_str_end(s, n, i, esc)
+    end
+    if c == 123 or c == 91:
+        mut depth := 0
+        mut k := i
+        until k < n:
+            x := _byte(s, k)
+            if x == 34:
+                mut esc := false
+                k = _j_str_end(s, n, k, esc)
+                continue
+            end
+            if x == 123 or x == 91: depth++ end
+            if x == 125 or x == 93:
+                depth--
+                if depth == 0: ret k + 1 end
+            end
+            k++
+        end
+        ret n
+    end
+    mut k := i
+    until k < n:
+        x := _byte(s, k)
+        if x == 44 or x == 125 or x == 93 or x == 32 or x == 10 or x == 13 or x == 9: ret k end
+        k++
+    end
+    ret n
+end
+
+func _j_count(s: str, n: int, i: int): int:
+    obj := _byte(s, i) == 123
+    mut k := _ws(s, n, i + 1)
+    if k < n and (_byte(s, k) == 125 or _byte(s, k) == 93): ret 0 end
+    mut count := 0
+    until k < n:
+        if obj:
+            k = _ws(s, n, _j_skip(s, n, k))
+            k = _ws(s, n, k + 1)
+        end
+        k = _ws(s, n, _j_skip(s, n, k))
+        count++
+        if k < n and _byte(s, k) == 44:
+            k = _ws(s, n, k + 1)
+        else:
+            ret count
+        end
+    end
+    ret count
+end
+
+func _j_key(s: str, n: int, i: int, a &: int, e &: int): str:
+    mut esc := false
+    end_at := _j_str_end(s, n, i, esc)
+    a = i + 1
+    e = end_at - 1
+    if esc: ret _unq(s, i, end_at) end
+    ret ""
+end
+
+func _x_name_span(b &: str.StringBuilder, s: str, a: int, e: int):
+    if e <= a:
+        str.BufAppend(b, "item")
+        ret
+    end
+    c0 := _byte(s, a)
+    if (c0 >= 48 and c0 <= 57) or c0 == 45 or c0 == 46: str.BufAppendChar(b, 95) end
+    mut i := a
+    until i < e:
+        c := _byte(s, i)
+        ok := c >= 128 or (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 45 or c == 46
+        if ok:
+            str.BufAppendChar(b, c)
+        else:
+            str.BufAppendChar(b, 95)
+        end
+        i++
+    end
+end
+
+func _x_text_span(b &: str.StringBuilder, s: str, a: int, e: int):
+    mut i := a
+    until i < e:
+        c := _byte(s, i)
+        if c == 38:
+            str.BufAppend(b, "&amp;")
+        else c == 60:
+            str.BufAppend(b, "&lt;")
+        else c == 62:
+            str.BufAppend(b, "&gt;")
+        else c < 32 and c != 9 and c != 10 and c != 13:
+            str.BufAppendChar(b, 32)
+        else:
+            str.BufAppendChar(b, c)
+        end
+        i++
+    end
+end
+
+func _x_emit(b &: str.StringBuilder, ns: str, na: int, ne: int, s: str, n: int, i: int, depth: int): int:
+    c := _byte(s, i)
+    if c == 110:
+        str.BufAppendChar(b, 60)
+        _x_name_span(b, ns, na, ne)
+        str.BufAppend(b, "/>")
+        ret i + 4
+    end
+    str.BufAppendChar(b, 60)
+    _x_name_span(b, ns, na, ne)
+    str.BufAppendChar(b, 62)
+    mut k := i
+    if c == 123 and depth < _MAX_DEPTH:
+        k = _ws(s, n, i + 1)
+        until k < n and _byte(s, k) != 125:
+            mut ka := 0
+            mut ke := 0
+            key := _j_key(s, n, k, ka, ke)
+            vs := _ws(s, n, _ws(s, n, ke + 1) + 1)
+            if key.Len() > 0:
+                k = _x_emit(b, key, 0, key.Len(), s, n, vs, depth + 1)
+                mem.Free(key as void*)
+            else:
+                k = _x_emit(b, s, ka, ke, s, n, vs, depth + 1)
+            end
+            k = _ws(s, n, k)
+            if k < n and _byte(s, k) == 44: k = _ws(s, n, k + 1) end
+        end
+        k++
+    else c == 91 and depth < _MAX_DEPTH:
+        k = _ws(s, n, i + 1)
+        until k < n and _byte(s, k) != 93:
+            k = _x_emit(b, "item", 0, 4, s, n, k, depth + 1)
+            k = _ws(s, n, k)
+            if k < n and _byte(s, k) == 44: k = _ws(s, n, k + 1) end
+        end
+        k++
+    else c == 34:
+        mut esc := false
+        k = _j_str_end(s, n, i, esc)
+        if esc:
+            v := _unq(s, i, k)
+            _x_text_span(b, v, 0, v.Len())
+            mem.Free(v as void*)
+        else:
+            _x_text_span(b, s, i + 1, k - 1)
+        end
+    else:
+        k = _j_skip(s, n, i)
+        _span_into(b, s, i, k)
+    end
+    str.BufAppend(b, "</")
+    _x_name_span(b, ns, na, ne)
+    str.BufAppendChar(b, 62)
+    ret k
+end
+
+func _to_xml(s: str): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    n := s.Len()
+    p := _ws(s, n, 0)
+    if p >= n: ret str.BufStr(b) end
+    c := _byte(s, p)
+    if c == 123:
+        str.BufAppend(b, "<response>")
+        mut k := _ws(s, n, p + 1)
+        until k < n and _byte(s, k) != 125:
+            mut ka := 0
+            mut ke := 0
+            key := _j_key(s, n, k, ka, ke)
+            vs := _ws(s, n, _ws(s, n, ke + 1) + 1)
+            if key.Len() > 0:
+                k = _x_emit(b, key, 0, key.Len(), s, n, vs, 1)
+                mem.Free(key as void*)
+            else:
+                k = _x_emit(b, s, ka, ke, s, n, vs, 1)
+            end
+            k = _ws(s, n, k)
+            if k < n and _byte(s, k) == 44: k = _ws(s, n, k + 1) end
+        end
+        str.BufAppend(b, "</response>")
+    else c == 91:
+        str.BufAppend(b, "<response>")
+        mut k := _ws(s, n, p + 1)
+        until k < n and _byte(s, k) != 93:
+            k = _x_emit(b, "item", 0, 4, s, n, k, 1)
+            k = _ws(s, n, k)
+            if k < n and _byte(s, k) == 44: k = _ws(s, n, k + 1) end
+        end
+        str.BufAppend(b, "</response>")
+    else:
+        _ := _x_emit(b, "response", 0, 8, s, n, p, 0)
+    end
+    ret str.BufStr(b)
+end
+
+func _csv_text(b &: str.StringBuilder, v: str, a: int, e: int):
+    mut quote := false
+    mut i := a
+    until i < e:
+        x := _byte(v, i)
+        if x == 44 or x == 34 or x == 10 or x == 13: quote = true end
+        i++
+    end
+    if e > a:
+        x0 := _byte(v, a)
+        if x0 == 61 or x0 == 43 or x0 == 45 or x0 == 64: quote = true end
+    end
+    if not quote:
+        _span_into(b, v, a, e)
+        ret
+    end
+    str.BufAppendChar(b, 34)
+    i = a
+    until i < e:
+        x := _byte(v, i)
+        if x == 34: str.BufAppendChar(b, 34) end
+        str.BufAppendChar(b, x)
+        i++
+    end
+    str.BufAppendChar(b, 34)
+end
+
+func _csv_cell(b &: str.StringBuilder, s: str, a: int, e: int):
+    c := _byte(s, a)
+    if c == 110: ret end
+    if c != 34:
+        _span_into(b, s, a, e)
+        ret
+    end
+    mut esc := false
+    _ := _j_str_end(s, e, a, esc)
+    if esc:
+        v := _unq(s, a, e)
+        _csv_text(b, v, 0, v.Len())
+        mem.Free(v as void*)
+    else:
+        _csv_text(b, s, a + 1, e - 1)
+    end
+end
+
+func _to_csv(s: str, ok &: bool): str:
+    ok = false
+    n := s.Len()
+    mut p := _ws(s, n, 0)
+    if p < n and _byte(s, p) == 123:
+        p = _find(s, n, p, "items")
+    end
+    if p < 0 or p >= n or _byte(s, p) != 91: ret "" end
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut head := Vector {} as Vector<str>
+    defer _free_strs(head)
+    mut k := _ws(s, n, p + 1)
+    if k < n and _byte(s, k) == 123:
+        mut q := _ws(s, n, k + 1)
+        until q < n and _byte(s, q) != 125:
+            mut esc := false
+            ke := _j_str_end(s, n, q, esc)
+            head.Push(_unq(s, q, ke))
+            q = _ws(s, n, _ws(s, n, ke) + 1)
+            q = _ws(s, n, _j_skip(s, n, q))
+            if q < n and _byte(s, q) == 44: q = _ws(s, n, q + 1) end
+        end
+    end
+    repeat head.Len() in i:
+        if i > 0: str.BufAppendChar(b, 44) end
+        h := head.Get(i)
+        _csv_text(b, h, 0, h.Len())
+    end
+    str.BufAppend(b, "\r\n")
+    until k < n and _byte(s, k) != 93:
+        if _byte(s, k) != 123: ret "" end
+        re := _j_skip(s, n, k)
+        mut q := _ws(s, n, k + 1)
+        mut col := 0
+        mut in_order := true
+        until q < re - 1 and in_order:
+            mut esc := false
+            ke := _j_str_end(s, n, q, esc)
+            if col >= head.Len() or not _raw_is(s, q, ke, head.Get(col)): in_order = false end
+            vs := _ws(s, n, _ws(s, n, ke) + 1)
+            ve := _j_skip(s, n, vs)
+            if in_order:
+                c := _byte(s, vs)
+                if c == 123 or c == 91: ret "" end
+                if col > 0: str.BufAppendChar(b, 44) end
+                _csv_cell(b, s, vs, ve)
+                col++
+            end
+            q = _ws(s, n, ve)
+            if q < n and _byte(s, q) == 44: q = _ws(s, n, q + 1) end
+        end
+        if not in_order or col < head.Len():
+            mut i := col
+            until i < head.Len():
+                if i > 0: str.BufAppendChar(b, 44) end
+                v := _find(s, re, k, head.Get(i))
+                if v >= 0:
+                    c := _byte(s, v)
+                    if c == 123 or c == 91: ret "" end
+                    _csv_cell(b, s, v, _j_skip(s, re, v))
+                end
+                i++
+            end
+        end
+        str.BufAppend(b, "\r\n")
+        k = _ws(s, n, re)
+        if k < n and _byte(s, k) == 44: k = _ws(s, n, k + 1) end
+    end
+    ok = true
+    ret str.BufStr(b)
+end
+
+func _mp_len(b &: compress.ByteBuf, n: int, fix: int, fix_max: int, c16: int, c32: int):
+    if n <= fix_max:
+        binary.WriteU8(b, fix | n)
+    else n <= 65535:
+        binary.WriteU8(b, c16)
+        binary.WriteU16BE(b, n)
+    else:
+        binary.WriteU8(b, c32)
+        binary.WriteU32BE(b, n)
+    end
+end
+
+func _mp_str_head(b &: compress.ByteBuf, n: int):
+    if n <= 31:
+        binary.WriteU8(b, 160 | n)
+    else n <= 255:
+        binary.WriteU8(b, 217)
+        binary.WriteU8(b, n)
+    else n <= 65535:
+        binary.WriteU8(b, 218)
+        binary.WriteU16BE(b, n)
+    else:
+        binary.WriteU8(b, 219)
+        binary.WriteU32BE(b, n)
+    end
+end
+
+func _mp_str_at(b &: compress.ByteBuf, s: str, n: int, i: int): int:
+    mut esc := false
+    e := _j_str_end(s, n, i, esc)
+    if esc:
+        v := _unq(s, i, e)
+        _mp_str_head(b, v.Len())
+        compress.BufPushBytes(b, v as void*, v.Len())
+        mem.Free(v as void*)
+    else:
+        _mp_str_head(b, e - i - 2)
+        compress.BufPushBytes(b, (((s as void*) as i64) + ((i + 1) as i64)) as void*, e - i - 2)
+    end
+    ret e
+end
+
+func _mp_int(b &: compress.ByteBuf, v: i64):
+    if v >= 0 and v <= 127:
+        binary.WriteU8(b, v as int)
+    else v < 0 and v >= -32:
+        binary.WriteU8(b, (v as int) & 255)
+    else v >= -2147483648 and v <= 2147483647:
+        binary.WriteU8(b, 210)
+        binary.WriteU32BE(b, v as int)
+    else:
+        binary.WriteU8(b, 211)
+        binary.WriteI64BE(b, v)
+    end
+end
+
+func _mp_num(b &: compress.ByteBuf, s: str, a: int, e: int):
+    mut i := a
+    neg := _byte(s, i) == 45
+    if neg: i++ end
+    mut whole := e - i <= 18
+    mut v := 0 as i64
+    until i < e and whole:
+        c := _byte(s, i)
+        if c < 48 or c > 57:
+            whole = false
+        else:
+            v = v * 10 + ((c - 48) as i64)
+        end
+        i++
+    end
+    if whole:
+        if neg: v = -v end
+        _mp_int(b, v)
+        ret
+    end
+    t := s.Substr(a, e - a)
+    binary.WriteU8(b, 203)
+    binary.WriteF64(b, conv.ParseFloatOr(t, 0.0), true)
+    mem.Free(t as void*)
+end
+
+func _mp_emit(b &: compress.ByteBuf, s: str, n: int, i: int, depth: int): int:
+    c := _byte(s, i)
+    if c == 110:
+        binary.WriteU8(b, 192)
+        ret i + 4
+    end
+    if c == 116:
+        binary.WriteU8(b, 195)
+        ret i + 4
+    end
+    if c == 102:
+        binary.WriteU8(b, 194)
+        ret i + 5
+    end
+    if c == 34: ret _mp_str_at(b, s, n, i) end
+    if (c == 123 or c == 91) and depth < _MAX_DEPTH:
+        obj := c == 123
+        close := if obj: 125 else: 93 end
+        if obj:
+            _mp_len(b, _j_count(s, n, i), 128, 15, 222, 223)
+        else:
+            _mp_len(b, _j_count(s, n, i), 144, 15, 220, 221)
+        end
+        mut k := _ws(s, n, i + 1)
+        until k < n and _byte(s, k) != close:
+            if obj:
+                k = _mp_str_at(b, s, n, k)
+                k = _ws(s, n, _ws(s, n, k) + 1)
+            end
+            k = _ws(s, n, _mp_emit(b, s, n, k, depth + 1))
+            if k < n and _byte(s, k) == 44: k = _ws(s, n, k + 1) end
+        end
+        ret k + 1
+    end
+    e := _j_skip(s, n, i)
+    _mp_num(b, s, i, e)
+    ret e
+end
+
+func _to_msgpack(s: str): compress.ByteBuf:
+    mut b := compress.NewByteBufCap(s.Len())
+    n := s.Len()
+    p := _ws(s, n, 0)
+    if p < n: _ := _mp_emit(b, s, n, p, 0) end
+    ret b
+end
+
+func _mp_be(p: u8*, at: int, k: int): i64:
+    mut v := 0 as i64
+    repeat k in j:
+        v = v * 256 + (p[at + j] as i64)
+    end
+    ret v
+end
+
+func _mp_float(p: u8*, at: int, k: int): f64:
+    box := mem.AllocateZeroed(8 as u64) as u8*
+    repeat k in j:
+        box[k - 1 - j] = p[at + j]
+    end
+    mut f := 0.0
+    if k == 4:
+        f = ((box as void*) as f32*)[0] as f64
+    else:
+        f = ((box as void*) as f64*)[0]
+    end
+    mem.Free(box as void*)
+    ret f
+end
+
+func _mp_json(b &: str.StringBuilder, p: u8*, n: int, i &: int, depth: int): bool:
+    if i >= n or depth > _MAX_DEPTH: ret false end
+    t := p[i] as int
+    i++
+    mut count := -1
+    mut is_map := false
+    mut slen := -1
+    if t <= 127:
+        str.BufAppendInt(b, t as i64)
+        ret true
+    end
+    if t >= 224:
+        str.BufAppendInt(b, (t - 256) as i64)
+        ret true
+    end
+    if t >= 128 and t <= 143:
+        count = t & 15
+        is_map = true
+    else t >= 144 and t <= 159:
+        count = t & 15
+    else t >= 160 and t <= 191:
+        slen = t & 31
+    else t == 192:
+        str.BufAppend(b, "null")
+        ret true
+    else t == 194:
+        str.BufAppend(b, "false")
+        ret true
+    else t == 195:
+        str.BufAppend(b, "true")
+        ret true
+    else t == 202 or t == 203:
+        k := if t == 202: 4 else: 8 end
+        if i + k > n: ret false end
+        f := _mp_float(p, i, k)
+        i += k
+        if f != f: ret false end
+        fs := str.FromFloat(f)
+        str.BufAppend(b, fs)
+        mem.Free(fs as void*)
+        ret true
+    else t >= 204 and t <= 211:
+        k := match t:
+            204, 208: 1 end
+            205, 209: 2 end
+            206, 210: 4 end
+            else: 8 end
+        end
+        if i + k > n: ret false end
+        mut v := _mp_be(p, i, k)
+        i += k
+        if t >= 208 and k < 8:
+            limit := (1 as i64) << ((k * 8 - 1) as i64)
+            if v >= limit: v -= limit * 2 end
+        end
+        if t == 207 and v < 0: ret false end
+        str.BufAppendInt(b, v)
+        ret true
+    else t == 217 or t == 218 or t == 219:
+        k := if t == 217: 1 else: if t == 218: 2 else: 4 end end
+        if i + k > n: ret false end
+        slen = _mp_be(p, i, k) as int
+        i += k
+    else t == 220 or t == 221:
+        k := if t == 220: 2 else: 4 end
+        if i + k > n: ret false end
+        count = _mp_be(p, i, k) as int
+        i += k
+    else t == 222 or t == 223:
+        k := if t == 222: 2 else: 4 end
+        if i + k > n: ret false end
+        count = _mp_be(p, i, k) as int
+        is_map = true
+        i += k
+    else:
+        ret false
+    end
+    if slen >= 0:
+        if slen > n - i: ret false end
+        v := _up_copy(((p as i64) + (i as i64)) as void*, slen)
+        ok := v.Len() == slen
+        if ok: _jstr(b, v) end
+        mem.Free(v as void*)
+        i += slen
+        ret ok
+    end
+    if count < 0 or count > n - i: ret false end
+    if is_map:
+        str.BufAppendChar(b, 123)
+        repeat count in j:
+            if j > 0: str.BufAppendChar(b, 44) end
+            if i >= n: ret false end
+            kt := p[i] as int
+            if not ((kt >= 160 and kt <= 191) or kt == 217 or kt == 218 or kt == 219): ret false end
+            if not _mp_json(b, p, n, i, depth + 1): ret false end
+            str.BufAppendChar(b, 58)
+            if not _mp_json(b, p, n, i, depth + 1): ret false end
+        end
+        str.BufAppendChar(b, 125)
+        ret true
+    end
+    str.BufAppendChar(b, 91)
+    repeat count in j:
+        if j > 0: str.BufAppendChar(b, 44) end
+        if not _mp_json(b, p, n, i, depth + 1): ret false end
+    end
+    str.BufAppendChar(b, 93)
+    ret true
+end
+
+func _from_msgpack(p: void*, n: int, ok &: bool): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut i := 0
+    ok = _mp_json(b, p as u8*, n, i, 0) and i == n
+    if not ok: ret "" end
+    ret str.BufStr(b)
+end
+
+func _xml_scalar(b &: str.StringBuilder, sc: _Schema*, ni: int, text: str):
+    mut ok := true
+    piece := _coerce(sc, ni, text, ok)
+    if ok:
+        str.BufAppend(b, piece)
+    else:
+        _jstr(b, text)
+    end
+    mem.Free(piece as void*)
+end
+
+func _xml_into(b &: str.StringBuilder, c: _Call*, sc: _Schema*, ni: int, doc: xml.Document, el: int, root: bool, depth: int):
+    mut kind := _K_ANY
+    if ni >= 0: kind = sc.nodes.Get(ni).kind end
+    if depth > _MAX_DEPTH or (kind != _K_OBJ and kind != _K_ARR and kind != _K_MAP):
+        t := xml.Text(doc, el)
+        _xml_scalar(b, sc, ni, t)
+        mem.Free(t as void*)
+        ret
+    end
+    mut kids := xml.Elements(doc, el)
+    defer xml.FreeList(kids)
+    if kind == _K_ARR:
+        str.BufAppendChar(b, 91)
+        repeat kids.items.Len() in i:
+            if i > 0: str.BufAppendChar(b, 44) end
+            _xml_into(b, c, sc, sc.nodes.Get(ni).item, doc, kids.items.Get(i), false, depth + 1)
+        end
+        str.BufAppendChar(b, 93)
+        ret
+    end
+    nd := sc.nodes.Get(ni)
+    str.BufAppendChar(b, 123)
+    mut done := Vector {} as Vector<str>
+    defer done.Free()
+    mut first := true
+    each k in kids.items:
+        name := xml.Name(doc, k)
+        if _has_str(done, name): continue end
+        done.Push(name)
+        mut child := -1
+        if kind == _K_MAP:
+            child = nd.item
+        else root:
+            child = _node_for(c, sc, sc.defs.Get(nd.def), name)
+        else:
+            pi := _prop_index(sc.defs.Get(nd.def), name)
+            if pi >= 0: child = sc.defs.Get(nd.def).props.Get(pi).node end
+        end
+        if not first: str.BufAppendChar(b, 44) end
+        first = false
+        _jkey(b, name)
+        mut same := Vector {} as Vector<int>
+        each k2 in kids.items:
+            if xml.Name(doc, k2) == name: same.Push(k2) end
+        end
+        is_arr := child >= 0 and sc.nodes.Get(child).kind == _K_ARR
+        mut wrapped := false
+        if is_arr and same.Len() == 1:
+            mut inner := xml.Elements(doc, same.Get(0))
+            wrapped = inner.items.Len() > 0
+            xml.FreeList(inner)
+        end
+        if wrapped:
+            _xml_into(b, c, sc, child, doc, same.Get(0), false, depth + 1)
+        else is_arr:
+            str.BufAppendChar(b, 91)
+            repeat same.Len() in i:
+                if i > 0: str.BufAppendChar(b, 44) end
+                _xml_into(b, c, sc, sc.nodes.Get(child).item, doc, same.Get(i), false, depth + 1)
+            end
+            str.BufAppendChar(b, 93)
+        else:
+            _xml_into(b, c, sc, child, doc, same.Get(0), false, depth + 1)
+            if same.Len() > 1:
+                str.BufAppendChar(b, 44)
+                _jkey(b, name)
+                str.BufAppend(b, "null")
+            end
+        end
+        same.Free()
+    end
+    str.BufAppendChar(b, 125)
+end
+
+func _from_xml(c: _Call*, sc: _Schema*, text: str, ok &: bool): str:
+    ok = false
+    mut out := ""
+    mut opts := xml.DefaultOptions()
+    opts.keep_comments = false
+    opts.keep_instructions = false
+    try:
+        mut doc := xml.ParseWith(text, opts)
+        root := xml.Root(doc)
+        if root >= 0:
+            mut b := str.NewBuilder()
+            _xml_into(b, c, sc, sc.root, doc, root, true, 0)
+            out = str.BufStr(b)
+            str.BufFree(b)
+            ok = true
+        end
+        xml.Free(doc)
+    catch _e:
+        ok = false
+    end
+    ret out
+end

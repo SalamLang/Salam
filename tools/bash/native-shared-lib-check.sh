@@ -309,7 +309,7 @@ check_shape() {
         fail=1
         ;;
     esac
-    if [ "$ARCH" != i686 ] && printf '%s\n' "$dyn" | grep -q TEXTREL; then
+    if printf '%s\n' "$dyn" | grep -q TEXTREL; then
         echo "FAIL $TRIPLE: $name has text relocations"
         fail=1
     fi

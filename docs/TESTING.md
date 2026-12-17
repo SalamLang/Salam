@@ -235,6 +235,7 @@ test can rewrite its own golden files. Read the diff before you commit it.
 | `--skip=NAME` | Leave out the tests that `--run=NAME` would pick |
 | `FILE:LINE` | Run the test whose function holds that line |
 | `--rerun-failed` | Run only the tests that failed in the last run started from this directory |
+| `--watch` | Run the tests, then run the affected test files again whenever a `.salam` file changes (see Watch mode) |
 | `--shuffle[=SEED]` | Run files and tests in a random order; the seed is printed |
 | `--count=N` | Run every test N times |
 | `--format=pretty\|teamcity\|json\|junit` | Human output (default), TeamCity service messages, JSON events or JUnit XML (see Reporting) |
@@ -321,6 +322,28 @@ after another one is found. `--count=N` runs the tests of each file N times in a
 row, to catch a flaky test or warm a cache. With `--count` above 1, a test that
 crashes the program ends that file's run: it is reported as failed and the tests
 after it do not run.
+
+## Watch mode
+
+`salam test --watch` runs the tests once and then waits. When a `.salam` file
+under the scanned paths changes, or a file that a test file pulls in with
+`include` (followed recursively), it runs the test files that the change
+affects: the test file itself, or the test files whose includes reach the
+changed file. A change to a `.salam` file that no test file includes (a package
+reached through `import`, a new file) runs every test file. Each round prints
+which file changed and how many test files run:
+
+```text
+salam test: watching for changes; press Ctrl+C to stop
+
+salam test: src/calc.salam changed, running 1 test file(s)
+ok   tests/calc_test.salam: 3 tests passed (210.4ms)
+PASS: 3 tests in 1 files
+```
+
+It checks the modification time and size of the files about twice a second, so
+it works the same on every system. Ctrl+C stops it; a round that is running
+stops starting new files.
 
 ## Assertions
 

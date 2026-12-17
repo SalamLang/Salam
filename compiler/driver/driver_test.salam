@@ -10,6 +10,7 @@ import sync
 import thread
 import os.process
 import os.platform
+import fs
 
 include lg "../logger.salam"
 include i18 "../i18n.salam"
@@ -2390,7 +2391,7 @@ func run_worker():
     until running:
         sync.Lock(g_rt_mu)
         mut idx := -1
-        if not g_rt_stop and g_rt_next < g_rt_paths.Len():
+        if not g_rt_stop and not dev_stopped() and g_rt_next < g_rt_paths.Len():
             idx = g_rt_next
             g_rt_next++
         end
@@ -3022,6 +3023,433 @@ func add_run(runs &: HashMap<str, str>, path: str, name: str):
     end
 end
 
+func has_path(v: Vector<str>, p: str): bool:
+    each x in v:
+        if str.Equals(x, p):
+            ret true
+        end
+    end
+    ret false
+end
+
+func watch_stamp(path: str, paths &: Vector<str>, stamps &: HashMap<str, i64>):
+    key := pth.PathNormalize(path)
+    if stamps.Has(key):
+        ret
+    end
+    paths.Push(key)
+    stamps.Put(key, fs.ModTime(path) * 1000003 + os.FileSize(path))
+end
+
+func watch_walk(dir: str, paths &: Vector<str>, stamps &: HashMap<str, i64>):
+    mut names := os.ListDir(dir)
+    defer names.Free()
+    each n in names:
+        if skip_dir(n):
+            continue
+        end
+        full := str.Equals(dir, ".") ? n : pth.PathJoin(dir, n)
+        if os.IsDir(full):
+            watch_walk(full, paths, stamps)
+        else str.EndsWith(n, ".salam"):
+            watch_stamp(full, paths, stamps)
+        end
+    end
+end
+
+func test_closure(path: str): str:
+    mut done := Vector {} as Vector<str>
+    defer done.Free()
+    mut todo := Vector {} as Vector<str>
+    defer todo.Free()
+    todo.Push(pth.PathNormalize(path))
+    mut guard := 0
+    until todo.Len() > 0 and guard < kCoverMaxFiles:
+        guard++
+        cur := todo.Pop()
+        mut seen := false
+        each d in done:
+            if str.Equals(d, cur):
+                seen = true
+            end
+        end
+        if not seen and os.Exists(cur):
+            done.Push(cur)
+            cover_scan_includes(cur, todo)
+        end
+    end
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, "\n")
+    each d in done:
+        str.BufAppend(b, d + "\n")
+    end
+    ret str.BufStr(b)
+end
+
+func watch_files(roots: Vector<str>, excludes: Vector<str>): Vector<str>:
+    mut raw := Vector {} as Vector<str>
+    defer raw.Free()
+    each r in roots:
+        mut ref_path := ""
+        mut ref_line := 0
+        if os.IsDir(r):
+            test_files_under(r, raw)
+        else os.Exists(r):
+            raw.Push(r)
+        else split_line_ref(r, ref_path, ref_line) and os.Exists(ref_path):
+            raw.Push(ref_path)
+        end
+    end
+    mut picked := Vector {} as Vector<str>
+    defer picked.Free()
+    each rp in raw:
+        if excludes.Len() == 0 or not test_excluded(rp, excludes):
+            picked.Push(rp)
+        end
+    end
+    sort_paths(picked)
+    ret dedupe_paths(picked)
+end
+
+func watch_snapshot(
+    roots: Vector<str>, closures: Vector<str>, paths &: Vector<str>, stamps &: HashMap<str, i64>
+):
+    each r in roots:
+        mut ref_path := ""
+        mut ref_line := 0
+        if os.IsDir(r):
+            watch_walk(r, paths, stamps)
+        else os.Exists(r):
+            watch_stamp(r, paths, stamps)
+        else split_line_ref(r, ref_path, ref_line) and os.Exists(ref_path):
+            watch_stamp(ref_path, paths, stamps)
+        end
+    end
+    each c in closures:
+        parts := str.Split(c, "\n")
+        each part in parts:
+            if str.Len(part) > 0 and os.Exists(part):
+                watch_stamp(part, paths, stamps)
+            end
+        end
+        parts.Free()
+    end
+end
+
+func watch_tests(
+    opt &: Dr,
+    roots: Vector<str>,
+    excludes: Vector<str>,
+    file_runs: HashMap<str, str>,
+    machine: bool
+): int:
+    mut files := watch_files(roots, excludes)
+    mut closures := Vector {} as Vector<str>
+    each f in files:
+        closures.Push(test_closure(f))
+    end
+    mut paths := Vector {} as Vector<str>
+    mut stamps := HashMap {} as HashMap<str, i64>
+    watch_snapshot(roots, closures, paths, stamps)
+    println i18.Tr("salam test: watching for changes; press Ctrl+C to stop")
+    io.Flush()
+    until not dev_stopped():
+        time.Sleep(400)
+        if dev_stopped():
+            break
+        end
+        mut now_paths := Vector {} as Vector<str>
+        mut now := HashMap {} as HashMap<str, i64>
+        watch_snapshot(roots, closures, now_paths, now)
+        mut changed := Vector {} as Vector<str>
+        each np in now_paths:
+            if not stamps.Has(np) or stamps.Get(np) != now.Get(np):
+                changed.Push(np)
+            end
+        end
+        each op in paths:
+            if not now.Has(op):
+                changed.Push(op)
+            end
+        end
+        paths.Free()
+        paths = now_paths
+        stamps.Free()
+        stamps = now
+        if changed.Len() == 0:
+            changed.Free()
+            continue
+        end
+        time.Sleep(150)
+        files.Free()
+        files = watch_files(roots, excludes)
+        closures.Free()
+        closures = Vector {} as Vector<str>
+        each f in files:
+            closures.Push(test_closure(f))
+        end
+        mut affected := Vector {} as Vector<str>
+        mut unknown := false
+        each c in changed:
+            mut hit := false
+            repeat files.Len() in fi:
+                if str.Contains(closures.Get(fi), "\n" + c + "\n"):
+                    hit = true
+                    if not has_path(affected, files.Get(fi)):
+                        affected.Push(files.Get(fi))
+                    end
+                end
+            end
+            if not hit and os.Exists(c):
+                unknown = true
+            end
+        end
+        if unknown:
+            affected.Free()
+            affected = Vector {} as Vector<str>
+            each f in files:
+                affected.Push(f)
+            end
+        end
+        sort_paths(affected)
+        if affected.Len() > 0:
+            println ""
+            println co.Format2(
+                i18.Tr("salam test: %s changed, running %d test file(s)"),
+                co.ArgStr(changed.Get(0)),
+                co.ArgInt(affected.Len() as i64)
+            )
+            io.Flush()
+            _rc := run_test_files(opt, affected, file_runs, machine)
+            io.Flush()
+            mut fresh_paths := Vector {} as Vector<str>
+            mut fresh := HashMap {} as HashMap<str, i64>
+            watch_snapshot(roots, closures, fresh_paths, fresh)
+            paths.Free()
+            paths = fresh_paths
+            stamps.Free()
+            stamps = fresh
+        end
+        affected.Free()
+        changed.Free()
+    end
+    files.Free()
+    closures.Free()
+    paths.Free()
+    stamps.Free()
+    ret 0
+end
+
+func run_test_files(
+    opt &: Dr, files: Vector<str>, file_runs: HashMap<str, str>, machine: bool
+): int:
+    mut jobs := opt.test_jobs
+    if opt.test_no_parallel:
+        jobs = 1
+    else jobs == 0:
+        jobs = platform.CpuCount()
+    end
+    if jobs < 1:
+        jobs = 1
+    end
+    if jobs > kTestMaxJobs:
+        jobs = kTestMaxJobs
+    end
+    if jobs > files.Len():
+        jobs = files.Len()
+    end
+    nfiles := files.Len()
+    g_rt_paths = files.Copy()
+    g_rt_opt = opt
+    g_rt_next = 0
+    g_rt_stop = false
+    g_rt_mu = sync.NewMutex()
+    g_rt_results = Vector {} as Vector<JobResult>
+    repeat nfiles:
+        g_rt_results.Push(JobResult {})
+    end
+    g_rt_reports = Vector {} as Vector<str>
+    repeat nfiles:
+        g_rt_reports.Push(test_temp(".report"))
+    end
+    g_rt_builds = Vector {} as Vector<str>
+    repeat nfiles:
+        g_rt_builds.Push(test_temp(".build"))
+    end
+    g_rt_covers = Vector {} as Vector<str>
+    repeat nfiles:
+        g_rt_covers.Push(test_temp(".covdata"))
+    end
+    g_rt_runs = Vector {} as Vector<str>
+    each fp in g_rt_paths:
+        g_rt_runs.Push(file_runs.Has(fp) ? file_runs.Get(fp) : opt.test_run)
+    end
+    mut threads := Vector {} as Vector<thread.Thread>
+    repeat jobs:
+        threads.Push(thread.New(spawn(run_worker)))
+    end
+    thread.JoinAll(threads)
+    threads.Free()
+    teamcity := str.Equals(opt.test_format, "teamcity")
+    quiet := not teamcity and not opt.test_verbose and not opt.test_bench
+    mut counts := Vector {} as Vector<int>
+    defer counts.Free()
+    counts.Push(0)
+    counts.Push(0)
+    counts.Push(0)
+    mut xml := str.NewBuilder()
+    defer str.BufFree(xml)
+    mut failed := 0
+    mut passed := 0
+    mut skipped := 0
+    mut unmatched := 0
+    mut not_run := 0
+    mut units := 0
+    mut bad_units := 0
+    mut skipped_units := 0
+    repeat nfiles in i:
+        r := g_rt_results.Get(i)
+        if machine:
+            if str.Equals(opt.test_format, "json"):
+                print_json_file(g_rt_paths.Get(i), r, counts)
+            else:
+                junit_suite(g_rt_paths.Get(i), r, xml, counts)
+            end
+        end
+        if str.Len(r.status) == 0:
+            not_run++
+            if not teamcity and not machine and not dev_stopped():
+                println "?    " + g_rt_paths.Get(i) + ": not run"
+            end
+        else machine:
+            if str.Equals(r.status, "pass"):
+                passed++
+            else str.Equals(r.status, "fail"):
+                failed++
+            else str.Equals(r.status, "skip"):
+                skipped++
+            else str.Equals(r.status, "nomatch"):
+                unmatched++
+            end
+        else:
+            is_fail := str.Equals(r.status, "fail")
+            if is_fail and str.Equals(r.reason, "build failed") and str.Len(r.err) > 0:
+                io.Flush()
+                printerr r.err
+            end
+            if str.Len(r.out) > 0:
+                if quiet:
+                    shown := quiet_output(r.out)
+                    print shown
+                    mem.Free(shown as void*)
+                else:
+                    print r.out
+                end
+            end
+            if str.Len(r.err) > 0 and (not quiet or is_fail) and not str.Equals(
+                r.reason, "build failed"
+            ):
+                printerr r.err
+            end
+            units += r.units
+            bad_units += r.bad_units
+            skipped_units += r.skipped_units
+            if str.Equals(r.status, "pass"):
+                passed++
+            else is_fail:
+                failed++
+            else str.Equals(r.status, "skip"):
+                skipped++
+            else str.Equals(r.status, "nomatch"):
+                unmatched++
+            end
+        end
+        if str.Len(r.out) > 0:
+            mem.Free(r.out as void*)
+        end
+        if str.Len(r.err) > 0:
+            mem.Free(r.err as void*)
+        end
+        _rm := os.Remove(g_rt_reports.Get(i))
+        _rmb := os.RemoveAll(g_rt_builds.Get(i))
+    end
+    if str.Len(opt.test_report) > 0:
+        write_aggregate_report(opt, g_rt_paths, g_rt_results)
+    end
+    if not opt.test_bench and not dev_stopped():
+        write_rerun_state(g_rt_paths, g_rt_results)
+    end
+    if opt.test_cover:
+        cover_report(opt, g_rt_covers)
+        repeat g_rt_covers.Len() in ci:
+            _rmc := os.Remove(g_rt_covers.Get(ci))
+        end
+    end
+    g_rt_results.Free()
+    g_rt_reports.Free()
+    g_rt_builds.Free()
+    g_rt_paths.Free()
+    ran := nfiles - skipped - unmatched - not_run
+    if str.Equals(opt.test_format, "json"):
+        println "{\"event\":\"summary\",\"files\":" + conv.FormatInt(ran as i64) +
+            ",\"failed_files\":" + conv.FormatInt(failed as i64) + ",\"tests\":" + conv.FormatInt(
+            counts.Get(0) as i64
+        ) + ",\"failed\":" + conv.FormatInt(counts.Get(1) as i64) + ",\"skipped\":" + conv.FormatInt(
+            counts.Get(2) as i64
+        ) + "}"
+    else str.Equals(opt.test_format, "junit"):
+        println "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        println "<testsuites name=\"salam test\" tests=\"" + conv.FormatInt(counts.Get(0) as i64) +
+            "\" failures=\"" + conv.FormatInt(counts.Get(1) as i64) + "\" errors=\"0\" skipped=\"" +
+            conv.FormatInt(counts.Get(2) as i64) + "\">"
+        print str.BufStr(xml)
+        println "</testsuites>"
+    end
+    if str.Len(opt.test_run) > 0 and ran == 0:
+        io.EPrintln(
+            co.Format1(i18.Tr("salam test: no test matches --run=%s"), co.ArgStr(opt.test_run))
+        )
+        ret 1
+    end
+    if opt.test_bench and ran == 0 and str.Len(opt.test_run) == 0:
+        if not machine:
+            println i18.Tr("salam test: no bench_ functions found")
+        end
+        ret 0
+    end
+    if not teamcity and not machine:
+        if failed > 0:
+            println co.Format4(
+                i18.Tr("FAIL: %d of %d tests failed in %d of %d files"),
+                co.ArgInt(bad_units as i64),
+                co.ArgInt(units as i64),
+                co.ArgInt(failed as i64),
+                co.ArgInt(ran as i64)
+            )
+        else:
+            println co.Format2(
+                i18.Tr("PASS: %d tests in %d files"),
+                co.ArgInt((units - skipped_units) as i64),
+                co.ArgInt(ran as i64)
+            )
+        end
+        if skipped_units > 0:
+            println co.Format1(i18.Tr("SKIP: %d tests"), co.ArgInt(skipped_units as i64))
+        end
+        if skipped > 0:
+            println co.Format1(i18.Tr("SKIP: %d test files"), co.ArgInt(skipped as i64))
+        end
+        if not_run > 0 and not dev_stopped():
+            println co.Format1(
+                i18.Tr("salam test: %d file(s) were not run (--fail-fast)"),
+                co.ArgInt(not_run as i64)
+            )
+        end
+    end
+    ret failed > 0 ? 1 : 0
+end
+
 pub func TestOne(opt &: Dr): int:
     path := opt.input
     mut tf := TestFile {}
@@ -3288,212 +3716,20 @@ pub func Test(opt0 &: Dr): int:
         end
         ret 0
     end
-    if files.Len() == 0:
+    if files.Len() == 0 and not opt.test_watch:
         println i18.Tr("salam test: no *_test.salam or *.test.salam files found")
         ret 0
     end
-    mut jobs := opt.test_jobs
-    if opt.test_no_parallel:
-        jobs = 1
-    else jobs == 0:
-        jobs = platform.CpuCount()
-    end
-    if jobs < 1:
-        jobs = 1
-    end
-    if jobs > kTestMaxJobs:
-        jobs = kTestMaxJobs
-    end
-    if jobs > files.Len():
-        jobs = files.Len()
-    end
-    nfiles := files.Len()
-    g_rt_paths = files
-    g_rt_opt = opt
-    g_rt_next = 0
-    g_rt_stop = false
-    g_rt_mu = sync.NewMutex()
-    g_rt_results = Vector {} as Vector<JobResult>
-    repeat nfiles:
-        g_rt_results.Push(JobResult {})
-    end
-    g_rt_reports = Vector {} as Vector<str>
-    repeat nfiles:
-        g_rt_reports.Push(test_temp(".report"))
-    end
-    g_rt_builds = Vector {} as Vector<str>
-    repeat nfiles:
-        g_rt_builds.Push(test_temp(".build"))
-    end
-    g_rt_covers = Vector {} as Vector<str>
-    repeat nfiles:
-        g_rt_covers.Push(test_temp(".covdata"))
-    end
-    g_rt_runs = Vector {} as Vector<str>
     g_rt_extra = extra
-    each fp in g_rt_paths:
-        g_rt_runs.Push(file_runs.Has(fp) ? file_runs.Get(fp) : opt.test_run)
+    mut rc := 0
+    if opt.test_watch:
+        dev_signals()
     end
-    mut threads := Vector {} as Vector<thread.Thread>
-    repeat jobs:
-        threads.Push(thread.New(spawn(run_worker)))
+    if files.Len() > 0:
+        rc = run_test_files(opt, files, file_runs, machine)
     end
-    thread.JoinAll(threads)
-    threads.Free()
-    teamcity := str.Equals(opt.test_format, "teamcity")
-    quiet := not teamcity and not opt.test_verbose and not opt.test_bench
-    mut counts := Vector {} as Vector<int>
-    defer counts.Free()
-    counts.Push(0)
-    counts.Push(0)
-    counts.Push(0)
-    mut xml := str.NewBuilder()
-    defer str.BufFree(xml)
-    mut failed := 0
-    mut passed := 0
-    mut skipped := 0
-    mut unmatched := 0
-    mut not_run := 0
-    mut units := 0
-    mut bad_units := 0
-    mut skipped_units := 0
-    repeat nfiles in i:
-        r := g_rt_results.Get(i)
-        if machine:
-            if str.Equals(opt.test_format, "json"):
-                print_json_file(g_rt_paths.Get(i), r, counts)
-            else:
-                junit_suite(g_rt_paths.Get(i), r, xml, counts)
-            end
-        end
-        if str.Len(r.status) == 0:
-            not_run++
-            if not teamcity and not machine:
-                println "?    " + g_rt_paths.Get(i) + ": not run"
-            end
-        else machine:
-            if str.Equals(r.status, "pass"):
-                passed++
-            else str.Equals(r.status, "fail"):
-                failed++
-            else str.Equals(r.status, "skip"):
-                skipped++
-            else str.Equals(r.status, "nomatch"):
-                unmatched++
-            end
-        else:
-            is_fail := str.Equals(r.status, "fail")
-            if is_fail and str.Equals(r.reason, "build failed") and str.Len(r.err) > 0:
-                io.Flush()
-                printerr r.err
-            end
-            if str.Len(r.out) > 0:
-                if quiet:
-                    shown := quiet_output(r.out)
-                    print shown
-                    mem.Free(shown as void*)
-                else:
-                    print r.out
-                end
-            end
-            if str.Len(r.err) > 0 and (not quiet or is_fail) and not str.Equals(
-                r.reason, "build failed"
-            ):
-                printerr r.err
-            end
-            units += r.units
-            bad_units += r.bad_units
-            skipped_units += r.skipped_units
-            if str.Equals(r.status, "pass"):
-                passed++
-            else is_fail:
-                failed++
-            else str.Equals(r.status, "skip"):
-                skipped++
-            else str.Equals(r.status, "nomatch"):
-                unmatched++
-            end
-        end
-        if str.Len(r.out) > 0:
-            mem.Free(r.out as void*)
-        end
-        if str.Len(r.err) > 0:
-            mem.Free(r.err as void*)
-        end
-        _rm := os.Remove(g_rt_reports.Get(i))
-        _rmb := os.RemoveAll(g_rt_builds.Get(i))
+    if not opt.test_watch:
+        ret rc
     end
-    if str.Len(opt.test_report) > 0:
-        write_aggregate_report(opt, g_rt_paths, g_rt_results)
-    end
-    if not opt.test_bench:
-        write_rerun_state(g_rt_paths, g_rt_results)
-    end
-    if opt.test_cover:
-        cover_report(opt, g_rt_covers)
-        repeat g_rt_covers.Len() in ci:
-            _rmc := os.Remove(g_rt_covers.Get(ci))
-        end
-    end
-    g_rt_results.Free()
-    g_rt_reports.Free()
-    g_rt_builds.Free()
-    ran := nfiles - skipped - unmatched - not_run
-    if str.Equals(opt.test_format, "json"):
-        println "{\"event\":\"summary\",\"files\":" + conv.FormatInt(ran as i64) +
-            ",\"failed_files\":" + conv.FormatInt(failed as i64) + ",\"tests\":" + conv.FormatInt(
-            counts.Get(0) as i64
-        ) + ",\"failed\":" + conv.FormatInt(counts.Get(1) as i64) + ",\"skipped\":" + conv.FormatInt(
-            counts.Get(2) as i64
-        ) + "}"
-    else str.Equals(opt.test_format, "junit"):
-        println "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-        println "<testsuites name=\"salam test\" tests=\"" + conv.FormatInt(counts.Get(0) as i64) +
-            "\" failures=\"" + conv.FormatInt(counts.Get(1) as i64) + "\" errors=\"0\" skipped=\"" +
-            conv.FormatInt(counts.Get(2) as i64) + "\">"
-        print str.BufStr(xml)
-        println "</testsuites>"
-    end
-    if str.Len(opt.test_run) > 0 and ran == 0:
-        io.EPrintln(
-            co.Format1(i18.Tr("salam test: no test matches --run=%s"), co.ArgStr(opt.test_run))
-        )
-        ret 1
-    end
-    if opt.test_bench and ran == 0 and str.Len(opt.test_run) == 0:
-        if not machine:
-            println i18.Tr("salam test: no bench_ functions found")
-        end
-        ret 0
-    end
-    if not teamcity and not machine:
-        if failed > 0:
-            println co.Format4(
-                i18.Tr("FAIL: %d of %d tests failed in %d of %d files"),
-                co.ArgInt(bad_units as i64),
-                co.ArgInt(units as i64),
-                co.ArgInt(failed as i64),
-                co.ArgInt(ran as i64)
-            )
-        else:
-            println co.Format2(
-                i18.Tr("PASS: %d tests in %d files"),
-                co.ArgInt((units - skipped_units) as i64),
-                co.ArgInt(ran as i64)
-            )
-        end
-        if skipped_units > 0:
-            println co.Format1(i18.Tr("SKIP: %d tests"), co.ArgInt(skipped_units as i64))
-        end
-        if skipped > 0:
-            println co.Format1(i18.Tr("SKIP: %d test files"), co.ArgInt(skipped as i64))
-        end
-        if not_run > 0:
-            println co.Format1(
-                i18.Tr("salam test: %d file(s) were not run (--fail-fast)"),
-                co.ArgInt(not_run as i64)
-            )
-        end
-    end
-    ret failed > 0 ? 1 : 0
+    ret watch_tests(opt, roots, excludes, file_runs, machine)
 end

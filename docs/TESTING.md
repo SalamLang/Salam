@@ -342,8 +342,10 @@ PASS: 3 tests in 1 files
 ```
 
 It checks the modification time and size of the files about twice a second, so
-it works the same on every system. Ctrl+C stops it; a round that is running stops starting new files.
+it works the same on every system. Ctrl+C stops it; a round that is running
+stops starting new files.
 
+## Assertions
 
 Every assertion counts a pass or records a failure and lets the test go on. The
 generic ones take any type their bound allows and print both values on failure,

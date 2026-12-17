@@ -236,6 +236,7 @@ test can rewrite its own golden files. Read the diff before you commit it.
 | `FILE:LINE` | Run the test whose function holds that line |
 | `--rerun-failed` | Run only the tests that failed in the last run started from this directory |
 | `--watch` | Run the tests, then run the affected test files again whenever a `.salam` file changes (see Watch mode) |
+| `--leaks` | Build unit test files with AddressSanitizer and fail every test whose allocations leak (see Leak checks) |
 | `--shuffle[=SEED]` | Run files and tests in a random order; the seed is printed |
 | `--count=N` | Run every test N times |
 | `--format=pretty\|teamcity\|json\|junit` | Human output (default), TeamCity service messages, JSON events or JUnit XML (see Reporting) |
@@ -246,6 +247,7 @@ test can rewrite its own golden files. Read the diff before you commit it.
 | `--update` | Rewrite `.out`, `.err` and `// EXPECT:` lines from the actual output (see Golden files) |
 | `--verbose` | Also print the `=== RUN` and `--- PASS` lines and the output of passing tests and programs |
 | `--bench` | Run the `bench_` functions instead of the tests and print `ns/op` for each (see Benchmarks) |
+| `--benchtime=DURATION` | With `--bench`, run each benchmark for about this long (`2s`, `500ms`, `1.5s`; default `100ms`) |
 | `--cover` | Count how often each statement line of the included source files runs and print the lines that never did (see Coverage) |
 | `--cover-out=FILE` | With `--cover`, also write an lcov file |
 | `--timeout=MS` | Deadline for each test file: starting the compiler and running the file, in milliseconds (default: no limit) |
@@ -452,6 +454,7 @@ A program that calls the assertions from its own `main` (outside
 | `testing.AssertThrows(fn)` | `ادعای بروز خطا` | the `throw` lambda `fn` throws an error |
 | `testing.AssertThrowsCode(fn, code)` | `ادعای بروز خطا با کد` | `fn` throws an error whose `code` is `code` |
 | `testing.AssertNoThrow(fn)` | `ادعای نبود خطا` | `fn` returns without throwing; a failure prints the error |
+| `testing.ExpectPanic()` | `انتظار خطای مرگبار` | the rest of the test must crash the program (see below) |
 
 `Fatal`, `Skip` and the `Require` functions stop the test by throwing, so a
 test that uses them is declared `throw` and marks each call with `try`. The
@@ -488,6 +491,24 @@ func test_parse_errors():
     testing.AssertThrows((): _n := try parse("") end)
     testing.AssertThrowsCode((): _n := try parse("x") end, "bad_number")
     testing.AssertNoThrow((): _n := try parse("42") end, "plain number")
+end
+```
+
+A test that checks a crash (an index out of range, a `Pop` on an empty
+`Vector`, a failed `rule`) calls `testing.ExpectPanic()` first. It prints a
+`--- EXPECT PANIC: name` line; when the program then crashes in that test,
+`salam test` reports the test as passed and goes on with the next one, on every
+backend. A test that returns normally after `ExpectPanic` fails with
+`expected a panic`. Call it in the test function itself, not in a subtest. With
+`--count` above 1, the first repetition runs to the end and the file's run stops
+when the same test panics again in the next one.
+
+```salam fragment
+func test_pop_empty():
+    testing.ExpectPanic()
+    mut v := Vector {} as Vector<int>
+    defer v.Free()
+    _x := v.Pop()
 end
 ```
 
@@ -571,7 +592,11 @@ func bench_sum():
 end
 ```
 
-`--run=NAME` picks benchmarks by name and
+`--benchtime=2s` makes each benchmark run for about two seconds instead of
+100 ms, which steadies the numbers of fast functions; it takes `ns`, `us`, `ms`,
+`s` and `m`, with a fraction if needed (`1.5s`). `--count=N` measures every
+benchmark N times in a row and prints a line for each run, so the spread is
+visible. `--run=NAME` picks benchmarks by name and
 `--format=teamcity` also emits a `buildStatisticValue` message per benchmark.
 Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
 (`vm`, `tree`) run the same code much slower.
@@ -733,6 +758,29 @@ default backend.
 `.salam` file under the given directories, runs `salam format -r` twice, and
 fails when the second pass changes anything or when a pass drops or edits a
 comment line. All 8573 files under `tests` and `examples` pass.
+
+## Leak checks: `--leaks`
+
+`salam test --leaks` builds each unit test file with AddressSanitizer and debug
+information, through the C compiler (gcc or clang; tcc has no sanitizer), and
+runs it with leak detection on. When the program ends, LeakSanitizer lists the
+blocks that nothing points to any more, with the call stack that allocated
+them. Each block is charged to the test whose function is on that stack, and
+the test fails with a summary under it:
+
+```text
+=== RUN   test_parse
+    parse_test.salam:12: leaked 96 byte(s) in 2 allocation(s), allocated at line 15
+--- FAIL: test_parse (3.1ms)
+```
+
+The line is the first one in the test file on the allocation stack: the call in
+the test, or a line of a helper in the same file. Memory allocated outside any
+test (in `setup`, `teardown` or global values) and memory that the `testing`
+package keeps for its own messages are not counted. Whole-program and
+compile-check files run as usual. `--leaks` works on Linux only and needs a
+compiled backend; it is refused with `--backend=vm` and `tree`. Run it without
+a virtual memory limit (`ulimit -v`), which AddressSanitizer cannot start under.
 
 ## Sanitizers
 

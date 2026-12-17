@@ -1273,9 +1273,27 @@ func build_test_exe(opt &: Dr, path: str): str:
 end
 
 func run_test_exe(
-    exe: str, timeout_ms: int, after: str, prior: str, t0: i64, update: bool
+    exe: str,
+    timeout_ms: int,
+    after: str,
+    prior: str,
+    t0: i64,
+    update: bool,
+    leaks: bool,
+    benchtime: i64
 ): process.RunResult:
     mut cmd := process.NewCommand(exe)
+    if benchtime > 0:
+        cmd.Env("SALAM_TEST_BENCHTIME", conv.FormatInt(benchtime))
+    end
+    if leaks:
+        mut asan := "detect_leaks=1:exitcode=23:malloc_context_size=40:abort_on_error=0"
+        user := os.Env("ASAN_OPTIONS")
+        if str.Len(user) > 0:
+            asan = asan + ":" + user
+        end
+        cmd.Env("ASAN_OPTIONS", asan)
+    end
     cmd.Env("SALAM_TEST_AFTER", after)
     cmd.Env("SALAM_TEST_PRIOR", prior)
     cmd.Env("SALAM_TEST_T0", t0 > 0 ? conv.FormatInt(t0) : "")
@@ -1376,6 +1394,38 @@ func crashed_test(tf: TestFile, format: str, out: str): str:
     ret last
 end
 
+func panic_expected(tf: TestFile, format: str, out: str, name: str): bool:
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    mut from := -1
+    repeat lines.Len() in i:
+        if begun_in_line(format, lines.Get(i), name):
+            from = i
+        end
+    end
+    if from < 0:
+        ret false
+    end
+    mut mark := "--- EXPECT PANIC: "
+    if str.Equals(format, "teamcity"):
+        mark = "##teamcity[message text='expect panic']"
+    end
+    mut k := from + 1
+    until k < lines.Len():
+        line := lines.Get(k)
+        if str.StartsWith(line, mark):
+            ret true
+        end
+        each f in tf.fns:
+            if begun_in_line(format, line, f.name):
+                ret false
+            end
+        end
+        k++
+    end
+    ret false
+end
+
 func crash_text(r: process.RunResult): str:
     lines := str.Split(r.stderr, "\n")
     defer lines.Free()
@@ -1461,6 +1511,12 @@ func forward_args(cmd &: process.Command, o: Dr):
     each c in o.consts:
         cmd.Arg("--const=" + c)
     end
+    if o.test_leaks:
+        cmd.Arg("--leaks")
+    end
+    if o.test_benchtime > 0:
+        cmd.Arg("--benchtime=" + conv.FormatInt(o.test_benchtime) + "ns")
+    end
     if o.test_update:
         cmd.Arg("--update")
         cmd.Env("SALAM_TEST_UPDATE", "1")
@@ -1471,7 +1527,9 @@ func run_round(
     opt &: Dr, exe: str, path: str, timeout_ms: int, after: str, prior: str, t0: i64
 ): process.RunResult:
     if str.Len(exe) > 0:
-        ret run_test_exe(exe, timeout_ms, after, prior, t0, opt.test_update)
+        ret run_test_exe(
+            exe, timeout_ms, after, prior, t0, opt.test_update, opt.test_leaks, opt.test_benchtime
+        )
     end
     mut cmd := process.NewCommand(test_self_exe())
     cmd.Arg("test")
@@ -1495,6 +1553,9 @@ func run_round(
     cmd.Env("SALAM_TEST_T0", t0 > 0 ? conv.FormatInt(t0) : "")
     if opt.test_update:
         cmd.Env("SALAM_TEST_UPDATE", "1")
+    end
+    if opt.test_benchtime > 0:
+        cmd.Env("SALAM_TEST_BENCHTIME", conv.FormatInt(opt.test_benchtime))
     end
     r := process.RunCommand(cmd, "", parent_timeout(timeout_ms))
     cmd.Free()
@@ -2099,6 +2160,289 @@ func run_check_file(opt &: Dr, path: str, ex: Expectations): int:
     ret failed > 0 ? 1 : 0
 end
 
+func leak_frame(line: str, name &: str, file &: str, at_line &: int): bool:
+    t := str.Trim(line)
+    if not str.StartsWith(t, "#"):
+        ret false
+    end
+    i := str.IndexOf(t, " in ")
+    if i < 0:
+        ret false
+    end
+    rest := str.Substr(t, i + 4, str.Len(t) - i - 4)
+    sp := str.IndexOf(rest, " ")
+    if sp < 0:
+        name = rest
+        ret true
+    end
+    name = str.Substr(rest, 0, sp)
+    loc := str.Trim(str.Substr(rest, sp + 1, str.Len(rest) - sp - 1))
+    parts := str.Split(loc, ":")
+    defer parts.Free()
+    if parts.Len() >= 3 and is_int_text(parts.Get(parts.Len() - 2)):
+        at_line = parse_int_text(parts.Get(parts.Len() - 2))
+        file = str.Substr(
+            loc, 0, str.Len(loc) - str.Len(parts.Get(parts.Len() - 1)) - str.Len(
+                parts.Get(parts.Len() - 2)
+            ) - 2
+        )
+    end
+    ret true
+end
+
+func leak_test_at(tf: TestFile, line: int): int:
+    repeat tf.fns.Len() in i:
+        f := tf.fns.Get(i)
+        if line >= f.line and line <= f.end_line:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func leak_number(head: str, after: str): str:
+    i := str.IndexOf(head, after)
+    if i < 0:
+        ret "0"
+    end
+    rest := str.Substr(head, i + str.Len(after), str.Len(head) - i - str.Len(after))
+    sp := str.IndexOf(rest, " ")
+    ret sp < 0 ? rest : str.Substr(rest, 0, sp)
+end
+
+func leak_block_owner(
+    tf: TestFile, ov: str, frames: Vector<str>, where &: int
+): int:
+    mut first_testing := -1
+    mut first_user := -1
+    mut owner := -1
+    repeat frames.Len() in k:
+        mut name := ""
+        mut file := ""
+        mut at_line := 0
+        if leak_frame(frames.Get(k), name, file, at_line):
+            in_file := str.Len(file) > 0 and (str.Equals(file, ov) or str.EndsWith(file, "/" + ov))
+            if str.StartsWith(name, "_Salam_testing_") and first_testing < 0:
+                first_testing = k
+            end
+            if in_file or str.StartsWith(name, "_Salam_lambda_"):
+                if first_user < 0:
+                    first_user = k
+                    where = at_line
+                end
+            end
+            if in_file and owner < 0:
+                owner = leak_test_at(tf, at_line)
+            end
+        end
+    end
+    if owner < 0 or first_user < 0:
+        ret -1
+    end
+    if first_testing >= 0 and first_testing < first_user:
+        ret -1
+    end
+    ret owner
+end
+
+func leak_verdict(
+    out: str, format: str, name: str, note: str, failed &: bool
+): str:
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut done := false
+    repeat lines.Len() in i:
+        line := lines.Get(i)
+        if not done:
+            if str.Equals(format, "teamcity"):
+                if str.StartsWith(line, "##teamcity[testFailed name='" + tc_value(name) + "'"):
+                    failed = true
+                end
+                if str.StartsWith(line, "##teamcity[testFinished name='" + tc_value(name) + "'"):
+                    if not failed:
+                        str.BufAppend(
+                            b,
+                            "##teamcity[testFailed name='" + tc_value(name) + "' message='" +
+                                tc_value(str.Trim(note)) + "']\n"
+                        )
+                    end
+                    done = true
+                end
+            else marker_in_line(line, "--- PASS: " + name):
+                str.BufAppend(b, note)
+                str.BufAppend(
+                    b,
+                    "--- FAIL: " + str.Substr(line, 10, str.Len(line) - 10) + (
+                        i + 1 < lines.Len() ? "\n" : ""
+                    )
+                )
+                done = true
+                continue
+            else marker_in_line(line, "--- FAIL: " + name):
+                str.BufAppend(b, note)
+                failed = true
+                done = true
+            end
+        end
+        str.BufAppend(b, line)
+        if i + 1 < lines.Len():
+            str.BufAppend(b, "\n")
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func leak_file_line(out: str, path: str, newly: int): str:
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    ok_head := "ok   " + path + ": "
+    fail_head := "FAIL " + path + ": "
+    repeat lines.Len() in i:
+        mut line := lines.Get(i)
+        if str.StartsWith(line, ok_head) and str.Contains(line, " tests passed"):
+            rest := str.Substr(line, str.Len(ok_head), str.Len(line) - str.Len(ok_head))
+            sp := str.IndexOf(rest, " ")
+            cut := str.IndexOf(rest, " tests passed")
+            if sp > 0 and cut == sp:
+                tail := str.Substr(rest, cut + 13, str.Len(rest) - cut - 13)
+                line = fail_head + conv.FormatInt(newly as i64) + " of " + str.Substr(
+                    rest, 0, sp
+                ) + " tests failed" + tail
+            end
+        else str.StartsWith(line, fail_head) and str.Contains(line, " tests failed"):
+            rest := str.Substr(line, str.Len(fail_head), str.Len(line) - str.Len(fail_head))
+            sp := str.IndexOf(rest, " of ")
+            if sp > 0 and is_int_text(str.Substr(rest, 0, sp)):
+                bad := parse_int_text(str.Substr(rest, 0, sp)) + newly
+                line = fail_head + conv.FormatInt(bad as i64) + str.Substr(
+                    rest, sp, str.Len(rest) - sp
+                )
+            end
+        end
+        str.BufAppend(b, line)
+        if i + 1 < lines.Len():
+            str.BufAppend(b, "\n")
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func apply_leaks(
+    tf: TestFile,
+    path: str,
+    format: str,
+    out_b &: str.StringBuilder,
+    err_b &: str.StringBuilder,
+    seen &: bool
+): int:
+    ov := overlay_name(path)
+    err := str.BufStr(err_b)
+    defer mem.Free(err as void*)
+    lines := str.Split(err, "\n")
+    defer lines.Free()
+    mut kept := str.NewBuilder()
+    defer str.BufFree(kept)
+    mut bytes := Vector {} as Vector<i64>
+    defer bytes.Free()
+    mut allocs := Vector {} as Vector<i64>
+    defer allocs.Free()
+    mut sites := Vector {} as Vector<str>
+    defer sites.Free()
+    repeat tf.fns.Len():
+        bytes.Push(0 as i64)
+        allocs.Push(0 as i64)
+        sites.Push("")
+    end
+    mut in_report := false
+    mut head := ""
+    mut frames := Vector {} as Vector<str>
+    defer frames.Free()
+    mut i := 0
+    until i < lines.Len():
+        line := lines.Get(i)
+        if not in_report:
+            if str.StartsWith(line, "=====") and i + 1 < lines.Len() and str.Contains(
+                lines.Get(i + 1), "ERROR: LeakSanitizer"
+            ):
+                in_report = true
+                seen = true
+            else str.Contains(line, "ERROR: LeakSanitizer"):
+                in_report = true
+                seen = true
+            else:
+                str.BufAppend(kept, line)
+                if i + 1 < lines.Len():
+                    str.BufAppend(kept, "\n")
+                end
+            end
+            i++
+            continue
+        end
+        if str.StartsWith(line, "Direct leak of ") or str.StartsWith(line, "Indirect leak of "):
+            head = line
+            frames.Clear()
+        else str.StartsWith(str.Trim(line), "#"):
+            frames.Push(line)
+        else str.Len(str.Trim(line)) == 0 and str.Len(head) > 0:
+            mut where := 0
+            owner := leak_block_owner(tf, ov, frames, where)
+            if owner >= 0:
+                bytes.Set(owner, bytes.Get(owner) + conv.ParseIntOr(leak_number(head, " of "), 0))
+                allocs.Set(owner, allocs.Get(owner) + conv.ParseIntOr(leak_number(head, " in "), 0))
+                if str.Len(sites.Get(owner)) == 0:
+                    sites.Set(owner, conv.FormatInt(where as i64))
+                end
+            end
+            head = ""
+        else str.StartsWith(line, "SUMMARY: AddressSanitizer"):
+            in_report = false
+        end
+        i++
+    end
+    if not seen:
+        ret 0
+    end
+    rest := str.BufStr(kept)
+    str.BufReset(err_b)
+    if str.Len(str.Trim(rest)) > 0:
+        str.BufAppend(err_b, rest)
+    end
+    mem.Free(rest as void*)
+    mut out := str.BufStr(out_b)
+    mut newly := 0
+    repeat tf.fns.Len() in k:
+        if bytes.Get(k) > 0:
+            f := tf.fns.Get(k)
+            note := "    " + path + ":" + conv.FormatInt(f.line as i64) + ": " + co.Format3(
+                i18.Tr("leaked %s byte(s) in %s allocation(s), allocated at line %s"),
+                co.ArgStr(conv.FormatInt(bytes.Get(k))),
+                co.ArgStr(conv.FormatInt(allocs.Get(k))),
+                co.ArgStr(sites.Get(k))
+            ) + "\n"
+            mut was_failed := false
+            next := leak_verdict(out, format, f.name, note, was_failed)
+            mem.Free(out as void*)
+            out = next
+            if not was_failed:
+                newly++
+            end
+        end
+    end
+    if newly > 0 and not str.Equals(format, "teamcity"):
+        fixed := leak_file_line(out, path, newly)
+        mem.Free(out as void*)
+        out = fixed
+    end
+    str.BufReset(out_b)
+    str.BufAppend(out_b, out)
+    mem.Free(out as void*)
+    ret newly
+end
+
 func overlay_name(path: str): str:
     stem := pth.PathBase(path)
     mut base := ""
@@ -2154,7 +2498,12 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
         child.command = CMD_RUN
         ret Exec(child)
     end
-    exe := opt.interp ? "" : build_test_exe(opt, vpath)
+    mut bopt := opt
+    if opt.test_leaks:
+        bopt.asan = true
+        bopt.debug_info = true
+    end
+    exe := opt.interp ? "" : build_test_exe(bopt, vpath)
     if not opt.interp and str.Len(exe) == 0:
         if str.Equals(opt.test_format, "teamcity"):
             print_teamcity_fail(path, pth.PathBase(path), "build failed", "")
@@ -2176,6 +2525,8 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
     mut crashed := 0
     mut rounds := 0
     mut out_of_time := false
+    mut cut_short := false
+    mut panic_stop := false
     begun := time.NowMicros()
     mut res := run_round(opt, exe, path, timeout, "", "", begun)
     mut resuming := true
@@ -2186,23 +2537,41 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
             tf, opt.test_format, res.stdout
         )
         rounds++
-        if str.Len(name) == 0 or str.Equals(name, after) or rounds > tf.fns.Len() * count:
+        again := str.Len(name) > 0 and str.Equals(name, after)
+        expected := str.Len(name) > 0 and panic_expected(tf, opt.test_format, res.stdout, name)
+        if str.Len(name) == 0 or (again and not expected) or rounds > tf.fns.Len() * count:
             resuming = false
         else:
             why := crash_text(res)
-            if teamcity:
-                str.BufAppend(
-                    all_out,
-                    "##teamcity[testFailed name='" + tc_value(name) + "' message='" +
-                        tc_value(why) + "']\n"
-                )
-                str.BufAppend(all_out, "##teamcity[testFinished name='" + tc_value(name) + "']\n")
+            if expected:
+                if teamcity:
+                    str.BufAppend(
+                        all_out, "##teamcity[testFinished name='" + tc_value(name) + "']\n"
+                    )
+                else:
+                    str.BufAppend(all_out, "--- PASS: " + name + "\n")
+                end
             else:
-                str.BufAppend(all_out, "--- FAIL: " + name + " (" + why + ")\n")
+                if teamcity:
+                    str.BufAppend(
+                        all_out,
+                        "##teamcity[testFailed name='" + tc_value(name) + "' message='" +
+                            tc_value(why) + "']\n"
+                    )
+                    str.BufAppend(
+                        all_out, "##teamcity[testFinished name='" + tc_value(name) + "']\n"
+                    )
+                else:
+                    str.BufAppend(all_out, "--- FAIL: " + name + " (" + why + ")\n")
+                end
+                crashed++
             end
-            crashed++
-            if count > 1:
-                prior_bad++
+            if count > 1 and (again or not expected):
+                if not expected:
+                    prior_bad++
+                end
+                panic_stop = expected
+                cut_short = true
                 resuming = false
                 continue
             end
@@ -2215,7 +2584,9 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
                 end
             end
             prior_count++
-            prior_bad++
+            if not expected:
+                prior_bad++
+            end
             after = name
             mut left := timeout
             if timeout > 0:
@@ -2272,6 +2643,13 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
             end
         end
     end
+    if opt.test_leaks and not opt.interp:
+        mut leak_seen := false
+        bad_tests += apply_leaks(tf, path, opt.test_format, all_out, all_err, leak_seen)
+        if leak_seen and not res.status.signaled and res.status.code == 23:
+            res.status.code = bad_tests > 0 ? 1 : 0
+        end
+    end
     out_text := str.BufStr(all_out)
     err_text := str.BufStr(all_err)
     c := check_script_output(ex, path, out_text, err_text)
@@ -2293,7 +2671,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
             file_failed = true
             reason = status_reason(res.status)
         end
-    else res.status.signaled and crashed == 0:
+    else res.status.signaled and crashed == 0 and not panic_stop:
         file_failed = true
         reason = status_reason(res.status)
     else res.status.code != 0 and bad_tests == 0:
@@ -2330,7 +2708,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
         end
     end
     mut ran_units := selected * count
-    if count > 1 and (crashed > 0 or timed_out or not res.started):
+    if count > 1 and (cut_short or timed_out or not res.started):
         run_head := teamcity ? "##teamcity[testStarted name='" : "=== RUN   "
         begun_n := count_marked(out_text, run_head)
         if begun_n < ran_units:
@@ -3662,6 +4040,16 @@ pub func Test(opt0 &: Dr): int:
     end
     if opt.test_cover and opt.interp:
         io.EPrintln(i18.Tr("salam test: --cover needs a compiled backend, not vm or tree"))
+        ret 2
+    end
+    if opt.test_leaks and opt.interp:
+        io.EPrintln(i18.Tr("salam test: --leaks needs a compiled backend, not vm or tree"))
+        ret 2
+    end
+    if opt.test_leaks and not SALAM_OS_LINUX:
+        io.EPrintln(
+            i18.Tr("salam test: --leaks needs LeakSanitizer, which salam test uses on Linux only")
+        )
         ret 2
     end
     if opt.test_cover and opt.test_bench:

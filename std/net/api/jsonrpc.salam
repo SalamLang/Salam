@@ -1,0 +1,211 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package api
+
+import net.http
+import net.router
+import str
+import mem
+
+func _jr_reply(b &: str.StringBuilder, rp: _Rpc*, code: int, id: str):
+    str.BufAppend(b, "{\"jsonrpc\":\"2.0\",")
+    if rp.failed:
+        str.BufAppend(b, "\"error\":{\"code\":")
+        mut c := code
+        if c == 0: c = JsonRpcCode(rp.status) end
+        str.BufAppendInt(b, c as i64)
+        str.BufAppend(b, ",\"message\":")
+        _jstr(b, rp.message)
+        str.BufAppend(b, ",\"data\":")
+        str.BufAppend(b, rp.data)
+        str.BufAppendChar(b, 125)
+    else:
+        str.BufAppend(b, "\"result\":")
+        if rp.result.Len() == 0:
+            str.BufAppend(b, "null")
+        else:
+            str.BufAppend(b, rp.result)
+        end
+    end
+    str.BufAppend(b, ",\"id\":")
+    if id.Len() == 0:
+        str.BufAppend(b, "null")
+    else:
+        str.BufAppend(b, id)
+    end
+    str.BufAppendChar(b, 125)
+end
+
+func _jr_fail(b &: str.StringBuilder, outer: i64, names: Vector<str>, vals: Vector<str>, status: int, code: str, rpc_code: int, id: str):
+    rp := _rpc_fail("jsonrpc", outer, names, vals, status, code)
+    _jr_reply(b, rp, rpc_code, id)
+    _rpc_free(rp)
+end
+
+func _jr_id_ok(s: str, a: int, e: int): bool:
+    c := _byte(s, a)
+    if c == 34 or c == 45 or (c >= 48 and c <= 57): ret true end
+    ret _raw_is_lit(s, a, e, "null")
+end
+
+func _raw_is_lit(s: str, a: int, e: int, lit: str): bool:
+    if e - a != lit.Len(): ret false end
+    repeat lit.Len() in i:
+        if _byte(s, a + i) != _byte(lit, i): ret false end
+    end
+    ret true
+end
+
+func _jr_one(b &: str.StringBuilder, outer: i64, s: str, n: int, p: int, names: Vector<str>, vals: Vector<str>): bool:
+    if p >= n or _byte(s, p) != 123:
+        _jr_fail(b, outer, names, vals, 400, "invalid_request", -32600, "")
+        ret true
+    end
+    ip := _find(s, n, p, "id")
+    mut ie := -1
+    if ip >= 0:
+        ie = _val_end(s, n, ip, 0)
+        if ie < 0 or not _jr_id_ok(s, ip, ie):
+            _jr_fail(b, outer, names, vals, 400, "invalid_request", -32600, "")
+            ret true
+        end
+    end
+    has_id := ip >= 0
+    mut id := ""
+    if has_id:
+        id = s.Substr(ip, ie - ip)
+    else:
+        id = str.Clone("")
+    end
+    defer mem.Free(id as void*)
+    vp := _find(s, n, p, "jsonrpc")
+    mp := _find(s, n, p, "method")
+    mut ok := vp >= 0 and mp >= 0 and _byte(s, mp) == 34
+    if ok:
+        ve := _str_end(s, n, vp)
+        ok = ve > 0 and _raw_is(s, vp, ve, "2.0")
+    end
+    if not ok:
+        _jr_fail(b, outer, names, vals, 400, "invalid_request", -32600, id)
+        ret true
+    end
+    method := _unq(s, mp, _str_end(s, n, mp))
+    defer mem.Free(method as void*)
+    mut params := ""
+    pp := _find(s, n, p, "params")
+    if pp >= 0:
+        pe := _val_end(s, n, pp, 0)
+        c := _byte(s, pp)
+        if c == 91 or c != 123:
+            if not has_id: ret false end
+            _jr_fail(b, outer, names, vals, 400, "invalid_params", -32602, id)
+            ret true
+        end
+        params = s.Substr(pp, pe - pp)
+    else:
+        params = str.Clone("{}")
+    end
+    defer mem.Free(params as void*)
+    fn := _rpc_fn(method)
+    if fn == 0:
+        if not has_id: ret false end
+        _jr_fail(b, outer, names, vals, 404, "method_not_found", -32601, id)
+        ret true
+    end
+    rp := _rpc_new("jsonrpc")
+    _rpc_run(fn, rp, outer, method, params, names, vals)
+    if has_id:
+        _jr_reply(b, rp, 0, id)
+    end
+    _rpc_free(rp)
+    ret has_id
+end
+
+func _jr_answer(outer: i64, body: str, names: Vector<str>, vals: Vector<str>): str:
+    n := body.Len()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    p := _ws(body, n, 0)
+    e := _val_end(body, n, p, 0)
+    if p >= n or e < 0 or _ws(body, n, e) != n:
+        _jr_fail(b, outer, names, vals, 400, "malformed_body", -32700, "")
+        ret str.BufStr(b)
+    end
+    if n > _body_limit:
+        _jr_fail(b, outer, names, vals, 413, "body_too_large", 0, "")
+        ret str.BufStr(b)
+    end
+    if _byte(body, p) != 91:
+        _jr_one(b, outer, body, n, p, names, vals)
+        ret str.BufStr(b)
+    end
+    items := _items(body, n, p)
+    defer items.Free()
+    if items.Len() == 0:
+        _jr_fail(b, outer, names, vals, 400, "invalid_request", -32600, "")
+        ret str.BufStr(b)
+    end
+    str.BufAppendChar(b, 91)
+    mut any := false
+    mut one := str.NewBuilder()
+    defer str.BufFree(one)
+    each at in items:
+        str.BufReset(one)
+        if _jr_one(one, outer, body, n, at, names, vals):
+            if any: str.BufAppendChar(b, 44) end
+            piece := str.BufStr(one)
+            str.BufAppend(b, piece)
+            mem.Free(piece as void*)
+            any = true
+        end
+    end
+    if not any: ret str.Clone("") end
+    str.BufAppendChar(b, 93)
+    ret str.BufStr(b)
+end
+
+func _jr_entry(ctx: i64):
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut vals := Vector {} as Vector<str>
+    defer vals.Free()
+    text := _jr_answer(ctx, http.Body(ctx), names, vals)
+    if text.Len() == 0:
+        http.SetStatus(ctx, 204)
+    else:
+        http.SetStatus(ctx, 200)
+        http.Json(ctx, text)
+    end
+    mem.Free(text as void*)
+end
+
+@en "JsonRpcAnswer"
+@fa "پاسخ جیسون آر پی سی"
+pub func JsonRpcAnswer(body: str, lang: str): str:
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut vals := Vector {} as Vector<str>
+    defer vals.Free()
+    if lang.Len() > 0:
+        names.Push("Accept-Language")
+        vals.Push(lang)
+    end
+    ret _jr_answer(0, body, names, vals)
+end
+
+@en "MountJsonRpc"
+@fa "نصب جیسون آر پی سی"
+pub func MountJsonRpc(r &: router.Router, path: str):
+    router.Post(r, path, _jr_entry)
+end

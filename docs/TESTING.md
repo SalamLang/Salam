@@ -365,11 +365,46 @@ bench bench_add: 12.4 ns/op (8388608 runs)
 --- PASS: bench_add
 ```
 
-The whole body runs on every iteration, setup included, so keep the body to the
-work you want to time. `--run=NAME` picks benchmarks by name and
+Without help the whole body runs on every iteration, setup included. Two
+functions keep setup out of the measurement:
+
+- `testing.Loop()` (Persian `حلقه محک`): write the setup first, then
+  `until testing.Loop():` around the work. The body then runs once, and only the
+  loop is timed; `Loop` grows the count itself and prints the `bench` line.
+- `testing.BenchReset()` (Persian `بازنشانی زمان محک`): call it after the setup
+  in a body without `Loop`, and the time spent so far in that iteration is not
+  counted.
+
+```salam fragment
+func bench_sum():
+    v := make_numbers(10000)
+    defer v.Free()
+    until testing.Loop():
+        testing.AssertTrue(sum(v) > 0)
+    end
+end
+```
+
+`--run=NAME` picks benchmarks by name and
 `--format=teamcity` also emits a `buildStatisticValue` message per benchmark.
 Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
 (`vm`, `tree`) run the same code much slower.
+
+## Golden files: `testing.AssertGolden`
+
+`testing.AssertGolden(name, got)` (Persian `ادعای خروجی مرجع`) compares `got`
+with the file `testdata/<name>.golden` in the directory of the test file, and
+prints a line diff when they differ. Run the tests with `SALAM_TEST_UPDATE=1`
+(what `salam test --update` sets) to write the files instead; review the
+change with `git diff` and commit the files with the test.
+
+```salam fragment
+func test_render_report():
+    testing.AssertGolden("report", render(sample_rows()))
+end
+```
+
+A missing file fails the test with a hint to run with `--update`.
 
 ## Properties: `testing.Property` and shrinking
 

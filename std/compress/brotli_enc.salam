@@ -1,0 +1,1057 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package compress
+
+import mem
+
+const _BENC_MB := 1048576
+const _BENC_CELL := [128, 192, 384, 256, 320, 512, 448, 576, 640]
+const _BENC_CLC_SYM := [0, 7, 3, 2, 1, 15]
+const _BENC_CLC_BITS := [2, 4, 3, 2, 2, 4]
+
+struct _BencW:
+    pub buf: ByteBuf
+    pub acc: u64
+    pub nb: int
+end
+
+struct _BencT:
+    pub lens: int*
+    pub codes: int*
+end
+
+struct _BEnc:
+    pub src: u8*
+    pub n: int
+    pub level: int
+    pub wmax: int
+    pub head: int*
+    pub hbits: int
+    pub prev: int*
+    pub depth: int
+    pub lazy: bool
+    pub nice: int
+    pub ci: int*
+    pub cc: int*
+    pub cd: int*
+    pub ncmd: int
+    pub ccap: int
+    pub d0: int
+    pub d1: int
+    pub d2: int
+    pub d3: int
+    pub hl: int*
+    pub hc: int*
+    pub hd: int*
+    pub tl: _BencT
+    pub tc: _BencT
+    pub td: _BencT
+    pub sw: i64*
+    pub sp: int*
+    pub si: int*
+    pub st: int*
+    pub tok: int*
+    pub xh: int*
+    pub xl: int*
+    pub xc: int*
+    pub hi: int
+    pub tex: int*
+    pub w: _BencW
+end
+
+func _benc_tree(n: int): _BencT:
+    ret _BencT {
+        lens = mem.AllocateZeroed((n * 4) as u64) as int*,
+        codes = mem.AllocateZeroed((n * 4) as u64) as int*
+    }
+end
+
+func _benc_tree_free(t &: _BencT):
+    mem.Free(t.lens as void*)
+    mem.Free(t.codes as void*)
+end
+
+func _benc_log2(x: int): int:
+    mut v := x
+    mut r := 0
+    until v > 1:
+        v >>= 1
+        r++
+    end
+    ret r
+end
+
+func _benc_wbits(n: int): int:
+    if n == 0:
+        ret 16
+    end
+    mut w := 10
+    until w < 24 and (1 << w) - 16 < n:
+        w++
+    end
+    ret w
+end
+
+func _benc_new(p: void*, n: int, level: int): _BEnc:
+    mut hb := 10
+    until hb < 17 and (1 << hb) < n:
+        hb++
+    end
+    if level >= 5 and hb < 18 and n > (1 << 17):
+        hb = 18
+    end
+    mut depth := 1
+    if level >= 2:
+        depth = 1 << (level - 1)
+    end
+    if level >= 10:
+        depth = 1024
+    end
+    mut chain := null as int*
+    if level >= 2 and n > 0:
+        chain = mem.Allocate((n * 4) as u64) as int*
+    end
+    mut cap := n / 6 + 16
+    if cap > _BENC_MB / 2 + 16:
+        cap = _BENC_MB / 2 + 16
+    end
+    ret _BEnc {
+        src = p as u8*,
+        n = n,
+        level = level
+        wmax = (1 << _benc_wbits(n)) - 16
+        head = mem.AllocateZeroed(
+            ((1 << hb) * 4) as u64
+        ) as int*,
+        hbits = hb
+        prev = chain,
+        depth = depth,
+        lazy = level >= 4,
+        nice = level >= 10 ? 258 : 32 + level * 16
+        ci = mem.Allocate(
+            (cap * 4) as u64
+        ) as int*
+        cc = mem.Allocate(
+            (cap * 4) as u64
+        ) as int*
+        cd = mem.Allocate((cap * 4) as u64) as int*,
+        ncmd = 0,
+        ccap = cap
+        d0 = 4,
+        d1 = 11,
+        d2 = 15,
+        d3 = 16
+        hl = mem.Allocate(
+            (256 * 4) as u64
+        ) as int*
+        hc = mem.Allocate(
+            (704 * 4) as u64
+        ) as int*
+        hd = mem.Allocate((64 * 4) as u64) as int*
+        tl = _benc_tree(256),
+        tc = _benc_tree(704),
+        td = _benc_tree(64)
+        sw = mem.Allocate(
+            (1408 * 8) as u64
+        ) as i64*
+        sp = mem.Allocate(
+            (1408 * 4) as u64
+        ) as int*
+        si = mem.Allocate(
+            (1408 * 4) as u64
+        ) as int*
+        st = mem.Allocate(
+            (1408 * 4) as u64
+        ) as int*
+        tok = mem.Allocate(
+            (720 * 4) as u64
+        ) as int*
+        xh = mem.Allocate(
+            (18 * 4) as u64
+        ) as int*
+        xl = mem.Allocate(
+            (18 * 4) as u64
+        ) as int*
+        xc = mem.Allocate((18 * 4) as u64) as int*,
+        hi = 0
+        tex = mem.Allocate((720 * 4) as u64) as int*
+        w = _BencW {
+            buf = NewByteBufCap(n / 2 + 64), acc = 0 as u64, nb = 0
+        }
+    }
+end
+
+func _benc_free(e &: _BEnc):
+    mem.Free(e.head as void*)
+    if e.prev != null:
+        mem.Free(e.prev as void*)
+    end
+    mem.Free(e.ci as void*)
+    mem.Free(e.cc as void*)
+    mem.Free(e.cd as void*)
+    mem.Free(e.hl as void*)
+    mem.Free(e.hc as void*)
+    mem.Free(e.hd as void*)
+    _benc_tree_free(e.tl)
+    _benc_tree_free(e.tc)
+    _benc_tree_free(e.td)
+    mem.Free(e.sw as void*)
+    mem.Free(e.sp as void*)
+    mem.Free(e.si as void*)
+    mem.Free(e.st as void*)
+    mem.Free(e.tok as void*)
+    mem.Free(e.xh as void*)
+    mem.Free(e.xl as void*)
+    mem.Free(e.xc as void*)
+    mem.Free(e.tex as void*)
+end
+
+func _benc_spill(w &: _BencW):
+    _buf_grow(w.buf, 8)
+    o := w.buf.data as u8*
+    mut at := w.buf.len
+    until w.nb >= 8:
+        o[at] = (w.acc & (255 as u64)) as u8
+        at++
+        w.acc >>= 8 as u64
+        w.nb -= 8
+    end
+    w.buf.len = at
+end
+
+inline func _benc_put(w &: _BencW, v: int, n: int):
+    w.acc |= (v as u64) << (w.nb as u64)
+    w.nb += n
+    if w.nb >= 32:
+        _benc_spill(w)
+    end
+end
+
+func _benc_flush(w &: _BencW):
+    _benc_spill(w)
+    if w.nb > 0:
+        BufPush(w.buf, (w.acc & (255 as u64)) as int)
+        w.acc = 0 as u64
+        w.nb = 0
+    end
+end
+
+func _benc_inscode(len: int): int:
+    if len < 6:
+        ret len
+    end
+    if len < 130:
+        nb := _benc_log2(len - 2) - 1
+        ret (nb << 1) + ((len - 2) >> nb) + 2
+    end
+    if len < 2114:
+        ret _benc_log2(len - 66) + 10
+    end
+    if len < 6210:
+        ret 21
+    end
+    if len < 22594:
+        ret 22
+    end
+    ret 23
+end
+
+func _benc_copycode(len: int): int:
+    if len < 10:
+        ret len - 2
+    end
+    if len < 134:
+        nb := _benc_log2(len - 6) - 1
+        ret (nb << 1) + ((len - 6) >> nb) + 4
+    end
+    if len < 2118:
+        ret _benc_log2(len - 70) + 12
+    end
+    ret 23
+end
+
+func _benc_cmd(ic: int, cc: int, implicit: bool): int:
+    low := ((ic & 7) << 3) | (cc & 7)
+    if implicit and ic < 8 and cc < 16:
+        ret (cc < 8 ? 0 : 64) + low
+    end
+    ret _BENC_CELL[(ic >> 3) * 3 + (cc >> 3)] + low
+end
+
+func _benc_msort(e &: _BEnc, m: int):
+    mut src := e.si
+    mut dst := e.st
+    mut width := 1
+    until width < m:
+        mut lo := 0
+        until lo < m:
+            mut mid := lo + width
+            if mid > m:
+                mid = m
+            end
+            mut hi := lo + 2 * width
+            if hi > m:
+                hi = m
+            end
+            mut a := lo
+            mut b := mid
+            mut k := lo
+            until k < hi:
+                if a < mid and (b >= hi or e.sw[src[a]] <= e.sw[src[b]]):
+                    dst[k] = src[a]
+                    a++
+                else:
+                    dst[k] = src[b]
+                    b++
+                end
+                k++
+            end
+            lo = hi
+        end
+        tmp := src
+        src = dst
+        dst = tmp
+        width *= 2
+    end
+    if src != e.si:
+        repeat m in k:
+            e.si[k] = src[k]
+        end
+    end
+end
+
+func _benc_lengths(e &: _BEnc, hist: int*, n: int, limit: int, lens: int*):
+    mut m := 0
+    mut only := 0
+    repeat n in s:
+        lens[s] = 0
+        if hist[s] > 0:
+            m++
+            only = s
+        end
+    end
+    if m == 0:
+        ret
+    end
+    if m == 1:
+        lens[only] = 1
+        ret
+    end
+    mut floor := 1 as i64
+    until true:
+        mut k := 0
+        repeat n in s:
+            if hist[s] > 0:
+                h := hist[s] as i64
+                e.sw[k] = h < floor ? floor : h
+                e.sp[k] = s
+                e.si[k] = k
+                k++
+            end
+        end
+        _benc_msort(e, m)
+        mut li := 0
+        mut ni := m
+        mut nn := m
+        repeat m - 1:
+            mut pick := 0
+            repeat 2 in t:
+                mut take := 0
+                if li < m and (ni >= nn or e.sw[e.si[li]] <= e.sw[ni]):
+                    take = e.si[li]
+                    li++
+                else:
+                    take = ni
+                    ni++
+                end
+                if t == 0:
+                    pick = take
+                else:
+                    e.sw[nn] = e.sw[pick] + e.sw[take]
+                    e.st[pick] = nn
+                    e.st[take] = nn
+                end
+            end
+            nn++
+        end
+        e.st[nn - 1] = -1
+        e.si[nn - 1] = 0
+        mut deepest := 0
+        mut j := nn - 2
+        until j >= 0:
+            dep := e.si[e.st[j]] + 1
+            e.si[j] = dep
+            if j < m:
+                if dep > deepest:
+                    deepest = dep
+                end
+            end
+            j--
+        end
+        if deepest <= limit:
+            repeat m in q:
+                lens[e.sp[q]] = e.si[q]
+            end
+            ret
+        end
+        floor *= 2 as i64
+    end
+end
+
+func _benc_codes(lens: int*, n: int, codes: int*):
+    mut count := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut next := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    repeat n in s:
+        if lens[s] > 0:
+            count[lens[s]]++
+        end
+    end
+    mut code := 0
+    mut b := 1
+    until b < 16:
+        code = (code + count[b - 1]) << 1
+        next[b] = code
+        b++
+    end
+    repeat n in s:
+        l := lens[s]
+        if l > 0:
+            c := next[l]
+            next[l]++
+            mut r := 0
+            mut v := c
+            repeat l:
+                r = (r << 1) | (v & 1)
+                v >>= 1
+            end
+            codes[s] = r
+        else:
+            codes[s] = 0
+        end
+    end
+end
+
+func _benc_rle_zero(e &: _BEnc, nt &: int, reps0: int):
+    mut reps := reps0
+    if reps == 11:
+        e.tok[nt] = 0
+        e.tex[nt] = 0
+        nt++
+        reps--
+    end
+    if reps < 3:
+        repeat reps:
+            e.tok[nt] = 0
+            e.tex[nt] = 0
+            nt++
+        end
+        ret
+    end
+    reps -= 3
+    start := nt
+    until true:
+        e.tok[nt] = 17
+        e.tex[nt] = reps & 7
+        nt++
+        reps >>= 3
+        if reps == 0:
+            break
+        end
+        reps--
+    end
+    _benc_rev_tokens(e, start, nt)
+end
+
+func _benc_rev_tokens(e &: _BEnc, a: int, b: int):
+    mut i := a
+    mut j := b - 1
+    until i < j:
+        t := e.tok[i]
+        e.tok[i] = e.tok[j]
+        e.tok[j] = t
+        x := e.tex[i]
+        e.tex[i] = e.tex[j]
+        e.tex[j] = x
+        i++
+        j--
+    end
+end
+
+func _benc_rle_val(e &: _BEnc, nt &: int, prev: int, value: int, reps0: int):
+    mut reps := reps0
+    if prev != value:
+        e.tok[nt] = value
+        e.tex[nt] = 0
+        nt++
+        reps--
+    end
+    if reps == 7:
+        e.tok[nt] = value
+        e.tex[nt] = 0
+        nt++
+        reps--
+    end
+    if reps < 3:
+        repeat reps:
+            e.tok[nt] = value
+            e.tex[nt] = 0
+            nt++
+        end
+        ret
+    end
+    reps -= 3
+    start := nt
+    until true:
+        e.tok[nt] = 16
+        e.tex[nt] = reps & 3
+        nt++
+        reps >>= 2
+        if reps == 0:
+            break
+        end
+        reps--
+    end
+    _benc_rev_tokens(e, start, nt)
+end
+
+func _benc_store(e &: _BEnc, hist: int*, n: int, ab: int, t &: _BencT):
+    mut used := 0
+    mut s0 := 0
+    mut s1 := 0
+    mut s2 := 0
+    mut s3 := 0
+    repeat n in s:
+        if hist[s] > 0:
+            if used == 0:
+                s0 = s
+            else used == 1:
+                s1 = s
+            else used == 2:
+                s2 = s
+            else used == 3:
+                s3 = s
+            end
+            used++
+        end
+    end
+    if used <= 1:
+        repeat n in s:
+            t.lens[s] = 0
+            t.codes[s] = 0
+        end
+        _benc_put(e.w, 1, 2)
+        _benc_put(e.w, 0, 2)
+        _benc_put(e.w, s0, ab)
+        ret
+    end
+    _benc_lengths(e, hist, n, 15, t.lens)
+    _benc_codes(t.lens, n, t.codes)
+    if used <= 4:
+        _benc_put(e.w, 1, 2)
+        _benc_put(e.w, used - 1, 2)
+        mut order := [s0, s1, s2, s3]
+        repeat used in a:
+            mut b := a + 1
+            until b < used:
+                if t.lens[order[b]] < t.lens[order[a]]:
+                    x := order[a]
+                    order[a] = order[b]
+                    order[b] = x
+                end
+                b++
+            end
+        end
+        repeat used in a:
+            _benc_put(e.w, order[a], ab)
+        end
+        if used == 4:
+            _benc_put(e.w, t.lens[order[0]] == 1 ? 1 : 0, 1)
+        end
+        ret
+    end
+    mut last := n
+    until last > 0 and t.lens[last - 1] == 0:
+        last--
+    end
+    mut nt := 0
+    mut prev := 8
+    mut i := 0
+    until i < last:
+        v := t.lens[i]
+        mut reps := 1
+        until i + reps < last and t.lens[i + reps] == v:
+            reps++
+        end
+        if v == 0:
+            _benc_rle_zero(e, nt, reps)
+        else:
+            _benc_rle_val(e, nt, prev, v, reps)
+            prev = v
+        end
+        i += reps
+    end
+    ch := e.xh
+    cl := e.xl
+    cc := e.xc
+    repeat 18 in k:
+        ch[k] = 0
+    end
+    repeat nt in k:
+        ch[e.tok[k]]++
+    end
+    _benc_lengths(e, ch, 18, 5, cl)
+    _benc_codes(cl, 18, cc)
+    mut ncodes := 0
+    repeat 18 in k:
+        if cl[k] > 0:
+            ncodes++
+        end
+    end
+    mut skip := 0
+    if cl[_BR_CLC_ORDER[0]] == 0 and cl[_BR_CLC_ORDER[1]] == 0:
+        skip = 2
+        if cl[_BR_CLC_ORDER[2]] == 0:
+            skip = 3
+        end
+    end
+    mut store := 18
+    if ncodes > 1:
+        until store > 0 and cl[_BR_CLC_ORDER[store - 1]] == 0:
+            store--
+        end
+    end
+    _benc_put(e.w, skip, 2)
+    mut k := skip
+    until k < store:
+        v := cl[_BR_CLC_ORDER[k]]
+        _benc_put(e.w, _BENC_CLC_SYM[v], _BENC_CLC_BITS[v])
+        k++
+    end
+    repeat nt in q:
+        tk := e.tok[q]
+        if ncodes > 1:
+            _benc_put(e.w, cc[tk], cl[tk])
+        end
+        if tk == 16:
+            _benc_put(e.w, e.tex[q], 2)
+        else tk == 17:
+            _benc_put(e.w, e.tex[q], 3)
+        end
+    end
+end
+
+inline func _benc_rd32(p: u8*, i: int): u32:
+    ret (p[i] as u32) | ((p[i + 1] as u32) << 8) | ((p[i + 2] as u32) << 16) | ((p[i +
+        3] as u32) << 24)
+end
+
+inline func _benc_hash(p: u8*, i: int, hb: int): int:
+    v := (_benc_rd32(p, i) as u64) * (0x1E35A7BD as u64)
+    ret ((v & (0xFFFFFFFF as u64)) >> ((32 - hb) as u64)) as int
+end
+
+inline func _benc_ext(p: u8*, a: int, b: int, from: int, limit: int): int:
+    mut l := from
+    until b + l < limit and p[a + l] == p[b + l]:
+        l++
+    end
+    ret l
+end
+
+func _benc_addcmd(e &: _BEnc, ins: int, ncopy: int, dist: int):
+    if e.ncmd >= e.ccap:
+        nc := e.ccap * 2
+        e.ci = mem.Reallocate(e.ci as void*, (nc * 4) as u64) as int*
+        e.cc = mem.Reallocate(e.cc as void*, (nc * 4) as u64) as int*
+        e.cd = mem.Reallocate(e.cd as void*, (nc * 4) as u64) as int*
+        e.ccap = nc
+    end
+    e.ci[e.ncmd] = ins
+    e.cc[e.ncmd] = ncopy
+    e.cd[e.ncmd] = dist
+    e.ncmd++
+end
+
+inline func _benc_insert(e &: _BEnc, i: int):
+    if i < e.hi:
+        ret
+    end
+    e.hi = i + 1
+    h := _benc_hash(e.src, i, e.hbits)
+    if e.prev != null:
+        e.prev[i] = e.head[h]
+    end
+    e.head[h] = i + 1
+end
+
+func _benc_score(len: int, dist: int, rep: bool): int:
+    if rep:
+        ret len * 6 - 4
+    end
+    ret len * 6 - 8 - _benc_log2(dist)
+end
+
+func _benc_find(e &: _BEnc, i: int, be: int, mlen &: int, mdist &: int): int:
+    p := e.src
+    mlen = 0
+    mdist = 0
+    mut best := 0
+    reps := [e.d0, e.d1, e.d2, e.d3]
+    repeat 4 in r:
+        d := reps[r]
+        if d <= i and d <= e.wmax:
+            if (r == 0 or d != reps[0]) and p[i] == p[i - d] and p[i + 1] == p[i + 1 - d]:
+                l := _benc_ext(p, i - d, i, 2, be)
+                if l >= 4 or (r == 0 and l >= 2 and e.level >= 4 and l >= 3):
+                    sc := _benc_score(l, d, true) - r
+                    if sc > best:
+                        best = sc
+                        mlen = l
+                        mdist = d
+                    end
+                end
+            end
+        end
+    end
+    h := _benc_hash(p, i, e.hbits)
+    mut cand := e.head[h] - 1
+    mut chain := e.depth
+    cur := _benc_rd32(p, i)
+    until cand >= 0 and chain > 0:
+        d := i - cand
+        if d > e.wmax:
+            break
+        end
+        if _benc_rd32(p, cand) == cur and
+            (mlen < 4 or (i + mlen < be and p[cand + mlen] == p[i + mlen])):
+            l := _benc_ext(p, cand, i, 4, be)
+            sc := _benc_score(l, d, false)
+            if sc > best:
+                best = sc
+                mlen = l
+                mdist = d
+                if l >= e.nice:
+                    break
+                end
+            end
+        end
+        if e.prev == null:
+            break
+        end
+        cand = e.prev[cand] - 1
+        chain--
+    end
+    if i >= e.hi:
+        e.hi = i + 1
+        if e.prev != null:
+            e.prev[i] = e.head[h]
+        end
+        e.head[h] = i + 1
+    end
+    ret best
+end
+
+func _benc_parse(e &: _BEnc, bs: int, be: int):
+    e.ncmd = 0
+    mut i := bs
+    mut anchor := bs
+    mut miss := 0
+    until i + 8 <= be:
+        mut ml := 0
+        mut md := 0
+        sc := _benc_find(e, i, be, ml, md)
+        if sc <= 0:
+            miss++
+            if e.level < 2:
+                i += 1 + (miss >> 5)
+            else:
+                i++
+            end
+            continue
+        end
+        if e.lazy:
+            mut at := i
+            mut bsc := sc
+            until at + 9 <= be:
+                mut ml2 := 0
+                mut md2 := 0
+                sc2 := _benc_find(e, at + 1, be, ml2, md2)
+                if sc2 > bsc + 4:
+                    at++
+                    ml = ml2
+                    md = md2
+                    bsc = sc2
+                else:
+                    break
+                end
+            end
+            i = at
+        end
+        _benc_addcmd(e, i - anchor, ml, md)
+        mut code := -1
+        if md == e.d0:
+            code = 0
+        else md == e.d1:
+            code = 1
+        else md == e.d2:
+            code = 2
+        else md == e.d3:
+            code = 3
+        end
+        if code != 0:
+            e.d3 = e.d2
+            e.d2 = e.d1
+            e.d1 = e.d0
+            e.d0 = md
+        end
+        mut j := i + 1
+        stop := i + ml
+        if e.level >= 4 or ml < 16:
+            mut lim := stop
+            if lim > be - 8:
+                lim = be - 8
+            end
+            until j < lim:
+                _benc_insert(e, j)
+                j++
+            end
+        else:
+            if stop - 2 > i and stop + 2 <= be:
+                _benc_insert(e, stop - 2)
+            end
+        end
+        i = stop
+        anchor = i
+        miss = 0
+    end
+    if be > anchor:
+        _benc_addcmd(e, be - anchor, 0, 0)
+    end
+end
+
+func _benc_header(e &: _BEnc, mlen: int, raw: bool):
+    _benc_put(e.w, 0, 1)
+    v := mlen - 1
+    mut nib := 4
+    if v >= (1 << 20):
+        nib = 6
+    else v >= (1 << 16):
+        nib = 5
+    end
+    _benc_put(e.w, nib - 4, 2)
+    repeat nib in k:
+        _benc_put(e.w, (v >> (4 * k)) & 15, 4)
+    end
+    _benc_put(e.w, raw ? 1 : 0, 1)
+end
+
+func _benc_raw(e &: _BEnc, bs: int, be: int):
+    _benc_header(e, be - bs, true)
+    _benc_flush(e.w)
+    BufPushBytes(e.w.buf, ((e.src as i64) + (bs as i64)) as void*, be - bs)
+end
+
+func _benc_block(e &: _BEnc, bs: int, be: int):
+    saved_len := e.w.buf.len
+    saved_acc := e.w.acc
+    saved_nb := e.w.nb
+    r0 := e.d0
+    r1 := e.d1
+    r2 := e.d2
+    r3 := e.d3
+    _benc_parse(e, bs, be)
+    repeat 256 in k:
+        e.hl[k] = 0
+    end
+    repeat 704 in k:
+        e.hc[k] = 0
+    end
+    repeat 64 in k:
+        e.hd[k] = 0
+    end
+    p := e.src
+    mut pos := bs
+    mut a0 := r0
+    mut a1 := r1
+    mut a2 := r2
+    mut a3 := r3
+    repeat e.ncmd in c:
+        ins := e.ci[c]
+        ncopy := e.cc[c]
+        dist := e.cd[c]
+        repeat ins in k:
+            e.hl[p[pos + k] as int]++
+        end
+        pos += ins + ncopy
+        ic := _benc_inscode(ins)
+        if ncopy == 0:
+            e.hc[_benc_cmd(ic, 0, true)]++
+            continue
+        end
+        cc := _benc_copycode(ncopy)
+        mut dc := -1
+        if dist == a0:
+            dc = 0
+        else dist == a1:
+            dc = 1
+        else dist == a2:
+            dc = 2
+        else dist == a3:
+            dc = 3
+        end
+        cmd := _benc_cmd(ic, cc, dc == 0)
+        e.hc[cmd]++
+        if cmd >= 128:
+            if dc < 0:
+                x := dist + 3
+                nb := _benc_log2(x) - 1
+                e.hd[16 + 2 * (nb - 1) + ((x >> nb) & 1)]++
+            else:
+                e.hd[dc]++
+            end
+        end
+        if dc != 0:
+            a3 = a2
+            a2 = a1
+            a1 = a0
+            a0 = dist
+        end
+    end
+    _benc_header(e, be - bs, false)
+    _benc_put(e.w, 0, 1)
+    _benc_put(e.w, 0, 1)
+    _benc_put(e.w, 0, 1)
+    _benc_put(e.w, 0, 2)
+    _benc_put(e.w, 0, 4)
+    _benc_put(e.w, 0, 2)
+    _benc_put(e.w, 0, 1)
+    _benc_put(e.w, 0, 1)
+    _benc_store(e, e.hl, 256, 8, e.tl)
+    _benc_store(e, e.hc, 704, 10, e.tc)
+    _benc_store(e, e.hd, 64, 6, e.td)
+    ll := e.tl.lens
+    lc := e.tl.codes
+    cl := e.tc.lens
+    ccd := e.tc.codes
+    dl := e.td.lens
+    dcd := e.td.codes
+    pos = bs
+    a0 = r0
+    a1 = r1
+    a2 = r2
+    a3 = r3
+    repeat e.ncmd in c:
+        ins := e.ci[c]
+        ncopy := e.cc[c]
+        dist := e.cd[c]
+        ic := _benc_inscode(ins)
+        mut cc := 0
+        mut dc := -1
+        if ncopy > 0:
+            cc = _benc_copycode(ncopy)
+            if dist == a0:
+                dc = 0
+            else dist == a1:
+                dc = 1
+            else dist == a2:
+                dc = 2
+            else dist == a3:
+                dc = 3
+            end
+        end
+        cmd := _benc_cmd(ic, cc, ncopy == 0 or dc == 0)
+        _benc_put(e.w, ccd[cmd], cl[cmd])
+        _benc_put(e.w, ins - _BR_INS_BASE[ic], _BR_INS_EXTRA[ic])
+        if ncopy > 0:
+            _benc_put(e.w, ncopy - _BR_COPY_BASE[cc], _BR_COPY_EXTRA[cc])
+        end
+        repeat ins in k:
+            b := p[pos + k] as int
+            _benc_put(e.w, lc[b], ll[b])
+        end
+        pos += ins + ncopy
+        if ncopy == 0:
+            continue
+        end
+        if cmd >= 128:
+            if dc < 0:
+                x := dist + 3
+                nb := _benc_log2(x) - 1
+                sym := 16 + 2 * (nb - 1) + ((x >> nb) & 1)
+                _benc_put(e.w, dcd[sym], dl[sym])
+                _benc_put(e.w, x & ((1 << nb) - 1), nb)
+            else:
+                _benc_put(e.w, dcd[dc], dl[dc])
+            end
+        end
+        if dc != 0:
+            a3 = a2
+            a2 = a1
+            a1 = a0
+            a0 = dist
+        end
+    end
+    bits := ((e.w.buf.len - saved_len) as i64) * 8 + (e.w.nb as i64) - (saved_nb as i64)
+    if bits > ((be - bs) as i64) * 8 + 64:
+        e.w.buf.len = saved_len
+        e.w.acc = saved_acc
+        e.w.nb = saved_nb
+        e.d0 = r0
+        e.d1 = r1
+        e.d2 = r2
+        e.d3 = r3
+        _benc_raw(e, bs, be)
+    end
+end
+
+func _br_encode(p: void*, n: int, level0: int): ByteBuf:
+    mut level := level0
+    if level < 0:
+        level = 0
+    end
+    if level > 11:
+        level = 11
+    end
+    mut e := _benc_new(p, n, level)
+    wb := _benc_wbits(n)
+    if wb == 16:
+        _benc_put(e.w, 0, 1)
+    else wb == 17:
+        _benc_put(e.w, 1, 7)
+    else wb > 17:
+        _benc_put(e.w, 1 | ((wb - 17) << 1), 4)
+    else:
+        _benc_put(e.w, 1 | ((wb - 8) << 4), 7)
+    end
+    mut at := 0
+    until at < n:
+        mut end_ := at + _BENC_MB
+        if end_ > n:
+            end_ = n
+        end
+        if end_ - at < 16:
+            _benc_raw(e, at, end_)
+        else:
+            _benc_block(e, at, end_)
+        end
+        at = end_
+    end
+    _benc_put(e.w, 1, 1)
+    _benc_put(e.w, 1, 1)
+    _benc_flush(e.w)
+    out := e.w.buf
+    e.w.buf = NewByteBuf()
+    _benc_free(e)
+    ret out
+end

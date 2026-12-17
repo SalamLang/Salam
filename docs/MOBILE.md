@@ -4,6 +4,19 @@ The page you write for the web and the desktop (`salam run page.salam --ui=nativ
 runs unchanged on Android. The window layer draws the same pixels and the
 phone only shows them and sends touch, keyboard and lifecycle events.
 
+## Older Android versions
+
+`--min-sdk N` takes any level from 14 (Android 4.0) up. Below 24 the APK also
+gets a v1 (JAR) signature; below 18 that signature uses SHA-1 and an RSA key,
+so the first such build makes `~/.salam/android/debug-rsa.pem` (about a
+minute). With `--native` the program is linked against C library stubs for the
+lowest level you ask for, so a function that did not exist yet on that Android
+version is reported at build time instead of crashing the app on the phone;
+levels 14 to 20 use the Android 4.0 set (`compiler/mobile/android`). With the NDK installed this check needs the staged folder: run `tools/bash/stage-android-sysroot.sh DIR [NDK_FOLDER]` once and set `SALAM_ANDROID_SYSROOT=DIR` (a release folder already has `mobile/android-sysroot`, which is picked up). Without it the NDK stubs are used, which start at level 21. x86 is built natively only when both `--min-sdk` and `--target-sdk` are below 23, since it needs text relocations; otherwise the NDK compiler builds it, and that is not possible below level 21. Before Android 5.0 the keyboard height is not reported to the page, because the host window does not resize. The
+64-bit ABIs only exist from level 21, and they are built for 21 or higher
+whatever `--min-sdk` says. Checked on emulators for Android 4.0.4 (API 15,
+x86) and 5.0 (API 21, x86_64); ARM phones before 7.0 were not tried.
+
 ## Build and run
 
 You need a `salam` compiler and the Android NDK. A release archive or a binary
@@ -31,7 +44,7 @@ pair is made with:
 openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 10000 -subj /CN=Me
 ```
 
-Gradle is still used for `--aab`, `--keystore`, `--min-sdk` below 24, and with
+Gradle is still used for `--aab`, `--keystore`, and with
 `--gradle`. It needs the Android SDK and a JDK 21. When `JAVA_HOME` is not set
 the build looks for a JDK 21 from the system, Homebrew or Android Studio before
 trying `java` on the `PATH`. A source checkout, and a package built from source
@@ -72,7 +85,7 @@ emulator and starts it. Other options:
 | `--release --keystore my.jks --keystore-pass P --key-alias A` | release APK signed with a Java keystore (Gradle) |
 | `--gradle` | build with Gradle instead of the Salam packager |
 | `--aab` | App Bundle for Google Play |
-| `--native` | build the program's code with Salam's native backend and built-in linker; the C host and the stubs come from the NDK or from `mobile/android-sysroot` (arm64-v8a, armeabi-v7a, x86_64; x86 keeps the NDK compiler) |
+| `--native` | build the program's code with Salam's native backend and built-in linker; the C host and the stubs come from the NDK or from `mobile/android-sysroot` (arm64-v8a, armeabi-v7a, x86_64; x86 keeps the NDK compiler unless `--min-sdk` and `--target-sdk` are below 23) |
 
 Ready made apps that use the camera, files, biometrics, permissions and device
 details are in [examples/mobile](../examples/mobile/README.md).
@@ -101,7 +114,7 @@ and `--size` one APK holds all three libraries and is 3,354,466 bytes; with
 | --- | --- | --- |
 | `--version 1.2.0` | `versionName` | `CFBundleShortVersionString` |
 | `--build 7` | `versionCode` | `CFBundleVersion` |
-| `--min-sdk 26` / `--min-ios 16.0` | `minSdk` (24 by default, 21 or more) | `MinimumOSVersion` and the compile target (15.0) |
+| `--min-sdk 26` / `--min-ios 16.0` | `minSdk` (24 by default, 14 or more: Android 4.0 and later) | `MinimumOSVersion` and the compile target (15.0) |
 | `--target-sdk 35` | `targetSdk` | |
 | `--orientation portrait\|landscape\|auto` | `screenOrientation` | supported orientations |
 | `--category productivity` | `appCategory` (game, social, productivity, music, video, photo, news, maps) | `LSApplicationCategoryType` (also utilities, education, finance, health, lifestyle, travel, weather, business, entertainment, sports, books, food, reference) |

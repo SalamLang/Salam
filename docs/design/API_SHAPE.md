@@ -1103,9 +1103,13 @@ Compression is on by default, with Brotli, Zstandard and gzip:
 - gRPC uses its own per message compression (`grpc-encoding: gzip`), already
   in `std/grpc`.
 
-`std/compress` has gzip and Zstandard encoders and decoders today; a Brotli
-encoder and decoder are new std work (batch 6). Until then `br` is skipped and
-the next encoding in the list is used.
+`std/compress` has Brotli, Zstandard and gzip encoders and decoders
+(`BrotliCompressLevel`, `BrotliDecompressMax`). `std/net/http` has the pieces
+the framework calls: `ChooseEncoding` and `NegotiateEncoding` pick the
+encoding, `CompressBody` compresses an answer and sets `Content-Encoding` and
+`Vary`, and `DecodeBody` decodes a request body under a size cap (413 over it,
+415 for an unknown encoding). The Brotli writer has no context modeling, so
+level 11 is close to level 9; level 4 is the per call level above.
 
 ### `config.salam`
 

@@ -45,8 +45,8 @@ func wrap_line(line: str): str:
     ret out
 end
 
-func v1_section(name: str, digest: str): str:
-    ret wrap_line("Name: " + name) + "SHA-256-Digest: " + digest + "\r\n\r\n"
+func v1_section(name: str, digest: str, label: str): str:
+    ret wrap_line("Name: " + name) + label + "-Digest: " + digest + "\r\n\r\n"
 end
 
 func issuer_and_serial(cert: compress.ByteBuf): compress.ByteBuf:
@@ -68,10 +68,17 @@ func issuer_and_serial(cert: compress.ByteBuf): compress.ByteBuf:
     ret der(0x30, content)
 end
 
-func pkcs7(signer: Signer, sf: compress.ByteBuf): compress.ByteBuf:
-    mut algo := 0
-    signature := sign_data(signer.key_pem, sf, algo)
-    sha256 := der_join(0x30, [der(0x06, from_hex(OID_SHA256)), der(0x05, compress.NewByteBufCap(1))])
+func pkcs7(signer: Signer, sf: compress.ByteBuf, sha1: bool): compress.ByteBuf:
+    mut algo := ALGO_RSA_SHA256
+    mut signature := compress.ByteBuf {}
+    if sha1:
+        signature = rsa_sign_sha1(signer.key_pem, sf)
+    else:
+        signature = sign_data(signer.key_pem, sf, algo)
+    end
+    sha256 := der_join(
+        0x30, [der(0x06, from_hex(sha1 ? OID_SHA1 : OID_SHA256)), der(0x05, compress.NewByteBufCap(1))]
+    )
     mut sig_alg := der_join(0x30, [der(0x06, from_hex(OID_RSA)), der(0x05, compress.NewByteBufCap(1))])
     if algo == ALGO_ECDSA_SHA256:
         sig_alg = der(0x30, der(0x06, from_hex(OID_ECDSA_SHA256)))
@@ -96,29 +103,30 @@ func pkcs7(signer: Signer, sf: compress.ByteBuf): compress.ByteBuf:
 end
 
 func AddV1Signature(z &: Zip, signer: Signer, also_v2: bool):
+    label := z.sha1 ? "SHA1" : "SHA-256"
     mut manifest := "Manifest-Version: 1.0\r\nCreated-By: Salam\r\n\r\n"
     mut sections := Vector {} as Vector<str>
     defer sections.Free()
     repeat z.names.Len() in i:
-        s := v1_section(z.names.Get(i), z.digests.Get(i))
+        s := v1_section(z.names.Get(i), z.digests.Get(i), label)
         sections.Push(s)
         manifest += s
     end
     manifest_buf := text_buf(manifest)
-    mut sf := "Signature-Version: 1.0\r\nCreated-By: Salam\r\nSHA-256-Digest-Manifest: " + b64(
-        Sha256(manifest_buf)
+    mut sf := "Signature-Version: 1.0\r\nCreated-By: Salam\r\n" + label + "-Digest-Manifest: " + b64(
+        z.sha1 ? sha1_of(manifest_buf) : Sha256(manifest_buf)
     ) + "\r\n"
     if also_v2:
         sf += "X-Android-APK-Signed: 2\r\n"
     end
     sf += "\r\n"
     repeat z.names.Len() in k:
-        sf += wrap_line("Name: " + z.names.Get(k)) + "SHA-256-Digest: " + b64(
-            Sha256(text_buf(sections.Get(k)))
+        sf += wrap_line("Name: " + z.names.Get(k)) + label + "-Digest: " + b64(
+            z.sha1 ? sha1_of(text_buf(sections.Get(k))) : Sha256(text_buf(sections.Get(k)))
         ) + "\r\n\r\n"
     end
     sf_buf := text_buf(sf)
-    block := pkcs7(signer, sf_buf)
+    block := pkcs7(signer, sf_buf, z.sha1)
     ext := signer_extension(signer)
     z.v1 = false
     ZipAdd(z, "META-INF/MANIFEST.MF", manifest_buf, true)

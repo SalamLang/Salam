@@ -134,6 +134,10 @@ printf 'report: '
 cat "$work/report.tsv"
 step test expect --list
 step test expect/out.test.salam --jobs=1
+mkdir multi
+printf '// EXPECT: alpha\n// EXPECT: beta\nfunc main:\n    println "x"\nend\n' >multi/two.test.salam
+step test multi --format=json
+step test multi --format=teamcity
 mkdir subs
 {
     printf 'func test_parent():\n    testing.Run("one", ():\n        testing.AssertEqInt(1, 1)\n    end)\n'

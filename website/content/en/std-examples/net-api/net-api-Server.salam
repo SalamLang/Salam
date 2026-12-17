@@ -1,0 +1,132 @@
+import net.api
+import net.http
+import net.router
+
+struct NewNote:
+    pub title: str
+    pub tags: Vector<str> = Vector {}
+end
+
+struct ListNotes:
+    pub use api.Paging
+    pub tag: str = ""
+end
+
+struct Note:
+    pub id: int
+    pub title: str
+end
+
+struct Session:
+    pub user: int = 0
+end
+
+func guard(req: api.Request): Session throw:
+    if req.Header("Authorization") != "Bearer good":
+        throw Error.New(ErrorKind.InvalidArgument, "bad token")
+    end
+    ret Session { user = 7 }
+end
+
+func create_note(req: api.Request): Note throw:
+    mut data := NewNote { title = "" }
+    try api.Read(req, data, "title")
+    mut who := Session {}
+    if not api.AuthGet(req, "Session", who): throw api.Fail(500, "internal") end
+    if data.title == "taken":
+        throw api.FieldError("title", "taken")
+    end
+    req.SetStatus(201)
+    req.SetHeader("Location", "/notes/1")
+    ret Note { id = who.user, title = data.title }
+end
+
+func list_notes(req: api.Request): api.Page<Note> throw:
+    mut data := ListNotes {}
+    try api.Read(req, data, "+Paging")
+    mut page := api.Page<Note> { total = 1 }
+    page.items.Push(Note { id = data.limit, title = data.tag })
+    ret page
+end
+
+func w_create(ctx: i64):
+    req := api.Begin(ctx, "POST", "/notes")
+    mut from_guard := true
+    try:
+        g := guard(req)
+        api.AuthPut(req, "Session", g)
+        from_guard = false
+        try api.RateLimit(req)
+        r := create_note(req)
+        if not api.IsRaw(req): api.Send(req, r) end
+    catch e:
+        mut p := api.ProblemOf(req, e, from_guard)
+        p.Set("help", "https://example.com/errors/" + p.code)
+        api.WriteProblem(req, p)
+    end
+    res := api.ResponseOf(req)
+    if res.Status() >= 400: res.SetHeader("Cache-Control", "no-store") end
+    api.End(req)
+end
+
+func w_list(ctx: i64):
+    req := api.Begin(ctx, "GET", "/notes")
+    try:
+        r := list_notes(req)
+        if not api.IsRaw(req): api.Send(req, r) end
+    catch e:
+        api.WriteProblem(req, api.ProblemOf(req, e, false))
+    end
+    api.End(req)
+end
+
+func w_options(ctx: i64):
+    api.Allow(ctx, "GET, POST, OPTIONS")
+end
+
+func w_405(ctx: i64):
+    api.MethodNotAllowed(ctx, "GET, POST, OPTIONS")
+end
+
+func w_not_found(ctx: i64):
+    api.NotFound(ctx)
+end
+
+func call(port: int, method: str, path: str, lang: str, body: str):
+    mut headers := http.NewHeaders()
+    headers.Put("Accept-Language", lang)
+    headers.Put("Authorization", "Bearer good")
+    if body.Len() > 0: headers.Put("Content-Type", "application/json") end
+    r := http.Request(method, "http://127.0.0.1:" + port + path, headers, body)
+    println method, path, http.Status(r), http.Body(r)
+    http.FreeResponse(r)
+    headers.Free()
+end
+
+func main:
+    mut s := api.Settings { request_id = false }
+    s.i18n.languages.Push("en")
+    s.i18n.languages.Push("fa")
+    s.errors.log = false
+    s.rate_limit.requests = 3
+    api.Configure(s)
+    api.AddLabel("fa", "NewNote.title", "عنوان")
+    mut r := router.NewRouter()
+    router.Post(r, "/notes", w_create)
+    router.Get(r, "/notes", w_list)
+    router.Options(r, "/notes", w_options)
+    router.Put(r, "/notes", w_405)
+    router.SetFallback(r, w_not_found)
+    mut srv := http.NewServer(0)
+    http.Use(srv, r)
+    port := http.RunBackgroundPort(srv)
+    call(port, "POST", "/notes", "en", `{"title": "Buy bread", "tags": ["home"]}`)
+    call(port, "POST", "/notes", "fa", `{"tags": "home", "color": 1}`)
+    call(port, "POST", "/notes", "en", `{"title": "taken"}`)
+    call(port, "POST", "/notes", "en", `{"title": "x"}`)
+    call(port, "GET", "/notes?limit=5&tag=home", "en", "")
+    call(port, "GET", "/notes?limit=many", "fa", "")
+    call(port, "OPTIONS", "/notes", "en", "")
+    call(port, "PUT", "/notes", "en", "")
+    call(port, "GET", "/nothing", "fa", "")
+end

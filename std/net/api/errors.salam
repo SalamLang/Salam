@@ -1,0 +1,540 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package api
+
+import net.http
+import net.mime
+import str
+import mem
+
+func _kind_of_status(status: int): ErrorKind:
+    if status == 404: ret ErrorKind.NotFound end
+    if status == 409: ret ErrorKind.AlreadyExists end
+    if status == 401 or status == 403: ret ErrorKind.PermissionDenied end
+    if status == 504: ret ErrorKind.Timeout end
+    if status == 503 or status == 429: ret ErrorKind.Unavailable end
+    if status == 501: ret ErrorKind.Unsupported end
+    if status >= 500: ret ErrorKind.Internal end
+    if status >= 400: ret ErrorKind.InvalidArgument end
+    ret ErrorKind.Other
+end
+
+func _status_of_kind(kind: ErrorKind): int:
+    ret match kind:
+        ErrorKind.NotFound: 404 end
+        ErrorKind.AlreadyExists: 409 end
+        ErrorKind.PermissionDenied: 403 end
+        ErrorKind.InvalidArgument, ErrorKind.MissingKey, ErrorKind.TypeMismatch, ErrorKind.Syntax: 400 end
+        ErrorKind.OutOfRange, ErrorKind.UnexpectedEnd, ErrorKind.InvalidUtf8: 400 end
+        ErrorKind.Timeout: 504 end
+        ErrorKind.Unavailable: 503 end
+        ErrorKind.Unsupported: 501 end
+        else: 500 end
+    end
+end
+
+func _code_of_kind(kind: ErrorKind): str:
+    ret match kind:
+        ErrorKind.NotFound: "not_found" end
+        ErrorKind.AlreadyExists: "already_exists" end
+        ErrorKind.PermissionDenied: "forbidden" end
+        ErrorKind.Timeout: "timeout" end
+        ErrorKind.Unavailable: "unavailable" end
+        ErrorKind.Unsupported: "unsupported" end
+        ErrorKind.InvalidArgument, ErrorKind.MissingKey, ErrorKind.TypeMismatch, ErrorKind.Syntax: "invalid_argument" end
+        ErrorKind.OutOfRange, ErrorKind.UnexpectedEnd, ErrorKind.InvalidUtf8: "invalid_argument" end
+        else: "internal" end
+    end
+end
+
+func _is_ours(e: Error): bool:
+    ret e.line == _L_FAIL or e.line == _L_FIELD or e.line == _L_INVALID or e.line == _L_VALID
+end
+
+func _esc_into(b &: str.StringBuilder, s: str):
+    repeat s.Len() in i:
+        c := _byte(s, i)
+        if c == 59 or c == 61 or c == 92:
+            str.BufAppendChar(b, 92)
+        end
+        str.BufAppendChar(b, c)
+    end
+end
+
+func _with(e: Error, name: str, value: str): Error:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    if e.context.Len() > 0:
+        str.BufAppend(b, e.context)
+        str.BufAppend(b, ";")
+    end
+    _esc_into(b, name)
+    str.BufAppend(b, "=")
+    _esc_into(b, value)
+    mut out := e
+    if _is_ours(e) and e.context.Len() > 0:
+        mem.Free(e.context as void*)
+    end
+    out.context = str.BufStr(b)
+    ret out
+end
+
+func _params(c: _Call*, ctx: str, names &: Vector<str>, vals &: Vector<str>):
+    n := ctx.Len()
+    mut key := str.NewBuilder()
+    defer str.BufFree(key)
+    mut val := str.NewBuilder()
+    defer str.BufFree(val)
+    mut in_val := false
+    mut i := 0
+    until i <= n:
+        mut c0 := 59
+        if i < n: c0 = _byte(ctx, i) end
+        if c0 == 92 and i + 1 < n:
+            if in_val:
+                str.BufAppendChar(val, _byte(ctx, i + 1))
+            else:
+                str.BufAppendChar(key, _byte(ctx, i + 1))
+            end
+            i += 2
+            continue
+        end
+        if c0 == 59:
+            if str.BufLen(key) > 0:
+                names.Push(_own(c, str.BufStr(key)))
+                vals.Push(_own(c, str.BufStr(val)))
+            end
+            str.BufReset(key)
+            str.BufReset(val)
+            in_val = false
+        else c0 == 61 and not in_val:
+            in_val = true
+        else in_val:
+            str.BufAppendChar(val, c0)
+        else:
+            str.BufAppendChar(key, c0)
+        end
+        i++
+    end
+end
+
+func _param_of(names: Vector<str>, vals: Vector<str>, name: str): str:
+    repeat names.Len() in i:
+        if names.Get(i) == name: ret vals.Get(i) end
+    end
+    ret ""
+end
+
+func _join_values(c: _Call*, v: str): str:
+    if _same_base(c.lang, "fa") or _same_base(c.lang, "ar"):
+        ret _own(c, str.Replace(v, ",", "، "))
+    end
+    ret _own(c, str.Replace(v, ",", ", "))
+end
+
+func _with_native(c: _Call*, vals: Vector<str>): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    each v in vals:
+        out.Push(_native(c, v))
+    end
+    ret out
+end
+
+func _fail_text(c: _Call*, code: str, ctx: str): str:
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut vals := Vector {} as Vector<str>
+    defer vals.Free()
+    _params(c, ctx, names, vals)
+    ek := "error." + code
+    mut tpl := _project(_msgs, c.lang, ek)
+    if tpl.Len() == 0: tpl = _builtin(c.lang, code) end
+    if tpl.Len() == 0: tpl = _project(_msgs, _cfg.i18n.default, ek) end
+    if tpl.Len() == 0: tpl = _builtin(_cfg.i18n.default, code) end
+    if tpl.Len() == 0: tpl = _builtin(c.lang, "error") end
+    if tpl.Len() == 0: tpl = _en("error") end
+    mem.Free(ek as void*)
+    shown := _with_native(c, vals)
+    defer shown.Free()
+    ret _fill(c, tpl, names, shown)
+end
+
+func _field_template(c: _Call*, lang: str, f: _Fault, kp: str, fmt: str, custom: bool): str:
+    k1 := c.input + "." + kp + "." + f.code
+    mut tpl := _project(_msgs, lang, k1)
+    mem.Free(k1 as void*)
+    if tpl.Len() > 0: ret tpl end
+    if f.type_name.Len() > 0:
+        k2 := f.type_name + "." + f.code
+        tpl = _project(_msgs, lang, k2)
+        mem.Free(k2 as void*)
+        if tpl.Len() > 0: ret tpl end
+    end
+    if custom and f.message.Len() > 0: ret f.message end
+    tpl = _project(_msgs, lang, f.code)
+    if tpl.Len() > 0: ret tpl end
+    if fmt.Len() > 0:
+        k3 := "format." + fmt
+        tpl = _builtin(lang, k3)
+        mem.Free(k3 as void*)
+        if tpl.Len() > 0: ret tpl end
+    end
+    ret _builtin(lang, f.code)
+end
+
+func _client_path(c: _Call*, field: str): str:
+    if _cfg.output.keys != "camel": ret field end
+    ret _own(c, _camel(field))
+end
+
+func _field_problem(c: _Call*, f: _Fault): FieldProblem:
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut vals := Vector {} as Vector<str>
+    defer vals.Free()
+    _params(c, f.context, names, vals)
+    mut fp := FieldProblem { field = _client_path(c, f.field), code = f.code }
+    mut params := HashMap {} as HashMap<str, str>
+    repeat names.Len() in i:
+        if names.Get(i) != "type":
+            params.Put(names.Get(i), vals.Get(i))
+        end
+    end
+    fp.params = params
+    kp := _key_path(f.field)
+    fmt := _param_of(names, vals, "format")
+    deflang := _cfg.i18n.default
+    mut tpl := _field_template(c, c.lang, f, kp, fmt, c.lang == deflang)
+    if tpl.Len() == 0 and c.lang != deflang:
+        tpl = _field_template(c, deflang, f, kp, fmt, true)
+    end
+    if tpl.Len() == 0: tpl = _builtin(c.lang, "invalid") end
+    if tpl.Len() == 0: tpl = _en("invalid") end
+    mem.Free(kp as void*)
+    mut shown := _with_native(c, vals)
+    defer shown.Free()
+    repeat names.Len() in i:
+        if names.Get(i) == "values":
+            shown.Set(i, _join_values(c, shown.Get(i)))
+        end
+    end
+    names.Push("label")
+    shown.Push(_label(c, f.field))
+    names.Push("field")
+    shown.Push(fp.field)
+    fp.message = _fill(c, tpl, names, shown)
+    ret fp
+end
+
+func _count_text(c: _Call*, count: int): str:
+    cat := i18n.PluralCategory(c.lang, count as i64)
+    k := "validation_failed." + cat
+    mut tpl := _message(c.lang, k)
+    if tpl.Len() == 0: tpl = _message(c.lang, "validation_failed.other") end
+    if tpl.Len() == 0: tpl = _message(_cfg.i18n.default, "validation_failed.other") end
+    if tpl.Len() == 0: tpl = _en("validation_failed.other") end
+    mem.Free(k as void*)
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut vals := Vector {} as Vector<str>
+    defer vals.Free()
+    names.Push("count")
+    n := str.FromInt(count as i64)
+    vals.Push(_native(c, _own(c, n)))
+    ret _fill(c, tpl, names, vals)
+end
+
+func _is_number(s: str): bool:
+    n := s.Len()
+    if n == 0 or n > 24: ret false end
+    mut i := 0
+    if _byte(s, 0) == 45: i = 1 end
+    if i >= n: ret false end
+    mut dot := false
+    until i < n:
+        c := _byte(s, i)
+        if c == 46 and not dot:
+            dot = true
+        else c < 48 or c > 57:
+            ret false
+        end
+        i++
+    end
+    ret _byte(s, n - 1) != 46
+end
+
+func _jstr(b &: str.StringBuilder, s: str):
+    hexd := "0123456789abcdef"
+    str.BufAppendChar(b, 34)
+    repeat s.Len() in i:
+        c := _byte(s, i)
+        if c == 34 or c == 92:
+            str.BufAppendChar(b, 92)
+            str.BufAppendChar(b, c)
+        else c == 10:
+            str.BufAppend(b, "\\n")
+        else c == 13:
+            str.BufAppend(b, "\\r")
+        else c == 9:
+            str.BufAppend(b, "\\t")
+        else c < 32:
+            str.BufAppend(b, "\\u00")
+            str.BufAppendChar(b, _byte(hexd, c / 16))
+            str.BufAppendChar(b, _byte(hexd, c % 16))
+        else:
+            str.BufAppendChar(b, c)
+        end
+    end
+    str.BufAppendChar(b, 34)
+end
+
+func _jkey(b &: str.StringBuilder, name: str):
+    _jstr(b, name)
+    str.BufAppendChar(b, 58)
+end
+
+func _jparam(b &: str.StringBuilder, name: str, v: str):
+    str.BufAppendChar(b, 44)
+    _jkey(b, name)
+    if name == "values":
+        str.BufAppendChar(b, 91)
+        parts := v.Split(",")
+        repeat parts.Len() in i:
+            if i > 0: str.BufAppendChar(b, 44) end
+            _jstr(b, parts.Get(i))
+            mem.Free(parts.Get(i) as void*)
+        end
+        parts.Free()
+        str.BufAppendChar(b, 93)
+    else _is_number(v):
+        str.BufAppend(b, v)
+    else:
+        _jstr(b, v)
+    end
+end
+
+func _jfield(b &: str.StringBuilder, f: FieldProblem):
+    str.BufAppend(b, "{\"field\":")
+    _jstr(b, f.field)
+    str.BufAppend(b, ",\"code\":")
+    _jstr(b, f.code)
+    str.BufAppend(b, ",\"message\":")
+    _jstr(b, f.message)
+    order := ["min", "max", "values", "format"]
+    each k in order:
+        if f.params.Has(k): _jparam(b, k, f.params.Get(k)) end
+    end
+    each k, v in f.params:
+        if k != "min" and k != "max" and k != "values" and k != "format":
+            _jparam(b, k, v)
+        end
+    end
+    str.BufAppendChar(b, 125)
+end
+
+func _jfields(b &: str.StringBuilder, p: Problem):
+    str.BufAppendChar(b, 91)
+    repeat p.fields.Len() in i:
+        if i > 0: str.BufAppendChar(b, 44) end
+        _jfield(b, p.fields.Get(i))
+    end
+    str.BufAppendChar(b, 93)
+end
+
+func _jextras(b &: str.StringBuilder, p: Problem):
+    repeat p.extra_names.Len() in i:
+        str.BufAppendChar(b, 44)
+        _jkey(b, p.extra_names.Get(i))
+        _jstr(b, p.extra_values.Get(i))
+    end
+end
+
+func _problem_json(c: _Call*, p: Problem): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    if _cfg.errors.format == "problem":
+        str.BufAppend(b, "{\"type\":\"about:blank\",\"title\":")
+        _jstr(b, mime.StatusText(p.status))
+        str.BufAppend(b, ",\"status\":")
+        str.BufAppendInt(b, p.status as i64)
+        str.BufAppend(b, ",\"detail\":")
+        _jstr(b, p.message)
+        if c.pattern.Len() > 0:
+            str.BufAppend(b, ",\"instance\":")
+            _jstr(b, c.pattern)
+        end
+        str.BufAppend(b, ",\"code\":")
+        _jstr(b, p.code)
+        str.BufAppend(b, ",\"lang\":")
+        _jstr(b, p.lang)
+        if p.request_id.Len() > 0:
+            str.BufAppend(b, ",\"request_id\":")
+            _jstr(b, p.request_id)
+        end
+        if p.fields.Len() > 0:
+            str.BufAppend(b, ",\"errors\":")
+            _jfields(b, p)
+        end
+        _jextras(b, p)
+        str.BufAppendChar(b, 125)
+        ret str.BufStr(b)
+    end
+    str.BufAppend(b, "{\"error\":{\"status\":")
+    str.BufAppendInt(b, p.status as i64)
+    str.BufAppend(b, ",\"code\":")
+    _jstr(b, p.code)
+    str.BufAppend(b, ",\"lang\":")
+    _jstr(b, p.lang)
+    str.BufAppend(b, ",\"message\":")
+    _jstr(b, p.message)
+    if p.request_id.Len() > 0:
+        str.BufAppend(b, ",\"request_id\":")
+        _jstr(b, p.request_id)
+    end
+    if p.fields.Len() > 0:
+        str.BufAppend(b, ",\"fields\":")
+        _jfields(b, p)
+    end
+    _jextras(b, p)
+    str.BufAppend(b, "}}")
+    ret str.BufStr(b)
+end
+
+func _finish(c: _Call*):
+    h := c.h
+    if c.lang.Len() > 0:
+        http.SetHeader(h, "Content-Language", c.lang)
+    end
+    if c.lang_header:
+        http.AddHeader(h, "Vary", "Accept-Language")
+    end
+    if _cfg.secure_headers:
+        http.SetHeader(h, "X-Content-Type-Options", "nosniff")
+        http.SetHeader(h, "X-Frame-Options", "DENY")
+        http.SetHeader(h, "Referrer-Policy", "no-referrer")
+    end
+    c.answered = true
+end
+
+@en "Fail"
+@fa "شکست"
+pub func Fail(status: int, code: str): Error:
+    ret Error { kind = _kind_of_status(status), code = code, message = code, line = _L_FAIL, column = status }
+end
+
+@en "FieldError"
+@fa "خطای فیلد"
+pub func FieldError(field: str, code: str): Error:
+    ret Error { kind = ErrorKind.InvalidArgument, code = code, path = field, line = _L_FIELD }
+end
+
+@en "Invalid"
+@fa "نامعتبر"
+pub func Invalid(code: str): Error:
+    ret Error { kind = ErrorKind.InvalidArgument, code = code, line = _L_INVALID }
+end
+
+@en "With"
+@fa "با"
+pub func With(e: Error, name: str, value: str): Error:
+    ret _with(e, name, value)
+end
+
+@en "StatusOf"
+@fa "وضعیت خطا"
+pub func StatusOf(e: Error): int:
+    if e.line == _L_FAIL: ret e.column end
+    if e.line == _L_FIELD or e.line == _L_INVALID or e.line == _L_VALID: ret _cfg.errors.validation_status end
+    ret _status_of_kind(e.kind)
+end
+
+@en "ProblemOf"
+@fa "مشکل خطا"
+pub func ProblemOf(req: Request, e: Error, from_guard: bool): Problem:
+    c := req.st as _Call*
+    mut p := Problem { lang = c.lang, request_id = c.id }
+    field_kind := e.line == _L_FIELD or e.line == _L_INVALID
+    if e.line == _L_FAIL:
+        p.status = e.column
+        p.code = e.code
+        p.message = _fail_text(c, e.code, e.context)
+    else e.line == _L_VALID or (field_kind and not from_guard):
+        if field_kind:
+            c.faults.Push(_Fault { field = e.path, code = e.code, context = e.context, message = e.message })
+        end
+        p.status = _cfg.errors.validation_status
+        p.code = "validation_failed"
+        mut fields := Vector {} as Vector<FieldProblem>
+        each f in c.faults:
+            fields.Push(_field_problem(c, f))
+        end
+        p.message = _count_text(c, fields.Len())
+        p.fields = fields
+    else from_guard:
+        if e.kind == ErrorKind.PermissionDenied:
+            p.status = 403
+            p.code = "forbidden"
+        else:
+            p.status = 401
+            p.code = "unauthorized"
+        end
+        p.message = _fail_text(c, p.code, "")
+    else:
+        p.status = _status_of_kind(e.kind)
+        if p.status == 500:
+            p.code = "internal"
+            if _cfg.errors.details == "dev" and e.message.Len() > 0:
+                p.message = _own(c, e.message + "")
+            else:
+                p.message = _fail_text(c, "internal", "")
+            end
+            if _cfg.errors.log:
+                printerrln "api: request", c.id, "failed:", e.message
+            end
+        else:
+            p.code = e.code
+            if p.code.Len() == 0: p.code = _code_of_kind(e.kind) end
+            p.message = _fail_text(c, p.code, "")
+        end
+    end
+    if _is_ours(e) and e.context.Len() > 0:
+        _own(c, e.context)
+    end
+    ret p
+end
+
+@en "WriteProblem"
+@fa "نوشتن مشکل"
+pub func WriteProblem(req: Request, p: Problem):
+    c := req.st as _Call*
+    h := req.h
+    body := _problem_json(c, p)
+    http.SetStatus(h, p.status)
+    _finish(c)
+    http.Json(h, body)
+    if _cfg.errors.format == "problem":
+        http.SetHeader(h, "Content-Type", "application/problem+json")
+    end
+    mem.Free(body as void*)
+    each f in p.fields:
+        mut m := f.params
+        m.Free()
+    end
+    mut fv := p.fields
+    fv.Free()
+    mut en := p.extra_names
+    en.Free()
+    mut ev := p.extra_values
+    ev.Free()
+end

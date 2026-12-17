@@ -176,7 +176,8 @@ TypeParam    ::= Name [ ":" Name { "+" Name } ]
 
 ConstDecl    ::= CONST Name ":=" Expr TERM
 TypeAlias    ::= TYPE Name "=" Type TERM
-               | TYPE Name ":" Type TERM { FuncDecl } END   (* distinct type with methods *)
+               | TYPE Name ":" Type TERM { Setting | FuncDecl } END   (* distinct type *)
+Setting      ::= Name "=" Expr { "," Expr } TERM            (* length = 1 to 80, see below *)
 
 EnumDecl     ::= ENUM Name [ TypeParams ] ":" NL*
                  { Metas EnumMember ( "," | TERM ) } { Metas { FnMod } FuncDecl } END
@@ -197,6 +198,7 @@ ImplDecl     ::= IMPL DottedName ON Type ":" NL* { FuncDecl } END
 
 Notes.
 
+- A distinct type with settings (`length`, `range`, `format`, `pattern`, `values`, `message`) or a `func check() throw` is a validated type: `as` to it checks the value and is written with `try`, and `Validate(v)` checks a whole value. `as` from one struct to another copies the fields with the same name. See [design/VALIDATED_TYPES.md](design/VALIDATED_TYPES.md).
 - A typed declaration of a variable (`x: int = 1`) was removed. `name: Type = value` exists only for struct fields and parameters (a parameter has no `=` value in a declaration that is a method of an interface).
 - A parameter without a type makes a top-level function generic (each such parameter gets its own type parameter). Methods and interface parameters must be typed.
 - `&` after a parameter name marks it a reference parameter: `func bump(c &: Counter)`.

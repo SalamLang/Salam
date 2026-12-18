@@ -392,6 +392,29 @@ func shape_note(a &: at.Ast, nid: int, text: str): str:
     ret why + "\t" + conv.FormatInt(n.begin_line as i64) + "\t" + n.name
 end
 
+func note_uses(a &: at.Ast, id: int, uses &: Vector<str>):
+    if id == 0:
+        ret
+    end
+    n := at.Get(a, id)
+    if (n.kind == at.AST_IDENTIFIER or n.kind == at.AST_MEMBER) and
+        (at.IsTestName(n.name) or at.IsFuzzName(n.name) or at.IsBenchName(n.name)):
+        owner := n.kind == at.AST_MEMBER ? at.Get(a, n.a).name : ""
+        uses.Push(owner + "\t" + n.name)
+    end
+    note_uses(a, n.ty, uses)
+    note_uses(a, n.a, uses)
+    note_uses(a, n.b, uses)
+    note_uses(a, n.c, uses)
+    note_uses(a, n.d, uses)
+    repeat at.ChildCount(a, id) in i:
+        note_uses(a, at.Child(a, id, i), uses)
+    end
+    repeat at.DimCount(a, id) in di:
+        note_uses(a, at.Dim(a, id, di), uses)
+    end
+end
+
 func discover_for(path: str, tf &: TestFile, target: str): bool:
     mut sf := src.New()
     if not src.Load(path, sf):
@@ -435,7 +458,8 @@ func discover_for(path: str, tf &: TestFile, target: str): bool:
                 tf.has_testing = true
             end
             if n.value_kind == tok.TV_STRING and not n.is_extern:
-                tf.includes.Push(str.Clone(spec))
+                alias := str.Len(n.name) > 0 ? n.name : pth.PathStem(spec)
+                tf.includes.Push(alias + "\t" + spec)
             end
         else n.kind == at.AST_FUNC_DEF:
             if str.Equals(n.name, "main") or lp.IdentEqual(n.name, entry):
@@ -468,13 +492,7 @@ func discover_for(path: str, tf &: TestFile, target: str): bool:
             end
         end
     end
-    repeat a.total in id:
-        n := at.Get(a, id)
-        if (n.kind == at.AST_IDENTIFIER or n.kind == at.AST_MEMBER) and
-            (at.IsTestName(n.name) or at.IsFuzzName(n.name) or at.IsBenchName(n.name)):
-            tf.uses.Push(str.Clone(n.name))
-        end
-    end
+    note_uses(a, prog, tf.uses)
     at.FreeAst(a)
     if first >= 0:
         tf.insert_at = first
@@ -1204,10 +1222,35 @@ func include_path(root: str, dir: str, spec: str): str:
     ret pth.PathNormalize(pth.PathFrom(dir, full))
 end
 
+func half_of(s: str, second: bool): str:
+    k := str.IndexOf(s, "\t")
+    ret second ? str.Substr(s, k + 1, str.Len(s) - k - 1) : str.Substr(s, 0, k)
+end
+
+func uses_test(g: TestFile, root: str, key: str, name: str): bool:
+    each use in g.uses:
+        if not str.Equals(half_of(use, true), name):
+            continue
+        end
+        owner := half_of(use, false)
+        if str.Len(owner) == 0 and str.Equals(path_key(g.path), key):
+            ret true
+        end
+        each inc in g.includes:
+            if str.Len(owner) > 0 and lp.IdentEqual(half_of(inc, false), owner) and
+                str.Equals(path_key(include_path(root, pth.PathDir(g.path), half_of(inc, true))), key):
+                ret true
+            end
+        end
+    end
+    ret false
+end
+
 func hidden_tests(tf: TestFile, bench: bool, notes &: Vector<str>):
     if tf.includes.Len() == 0:
         ret
     end
+    root := pth.PathDir(tf.path)
     mut seen := HashMap {} as HashMap<str, int>
     defer seen.Free()
     seen.Put(path_key(tf.path), 1)
@@ -1217,8 +1260,8 @@ func hidden_tests(tf: TestFile, bench: bool, notes &: Vector<str>):
     mut i := 0
     until i < found.Len():
         from := found.Get(i)
-        each spec in from.includes:
-            inc := include_path(pth.PathDir(tf.path), pth.PathDir(from.path), spec)
+        each item in from.includes:
+            inc := include_path(root, pth.PathDir(from.path), half_of(item, true))
             key := path_key(inc)
             if seen.Has(key) or outside_project(inc) or not os.Exists(inc):
                 continue
@@ -1238,7 +1281,7 @@ func hidden_tests(tf: TestFile, bench: bool, notes &: Vector<str>):
         each t in tests:
             mut used := false
             each g in found:
-                used = used or has_path(g.uses, t.name)
+                used = used or uses_test(g, root, path_key(f.path), t.name)
             end
             if not used:
                 notes.Push("hidden\t" + conv.FormatInt(t.line as i64) + "\t" + t.name + "\t" + f.path)
@@ -1353,7 +1396,7 @@ func note_text(path: str, note: str): str:
             co.ArgInt(conv.ParseIntOr(parts.Get(1), 0)),
             co.ArgStr(parts.Get(2)),
             co.ArgStr(path)
-        ) + " " + fuzz_shell_word(parts.Get(3))
+        ) + " " + fuzz_shell_word(parts.Get(3)) + (at.IsBenchName(parts.Get(2)) ? " --bench" : "")
     end
     mut text := "salam test: warning: %s:%d: '%s' is generic, so it is not run"
     if str.Equals(kind, "params"):
@@ -2382,10 +2425,27 @@ func take_failed(path: str, pid: int): bool:
     lines := str.Split(os.ReadFile(path), "\n")
     defer lines.Free()
     _rm := os.Remove(path)
+    mut failed := Vector {} as Vector<int>
+    defer failed.Free()
     each raw in lines:
         line := str.Trim(raw)
-        who := conv.ParseIntOr(str.Replace(line, "failed", "").Trim(), 0) as int
-        if str.Len(line) > 0 and (pid <= 0 or who <= 0 or who == pid):
+        back := str.StartsWith(line, "reset ")
+        who := conv.ParseIntOr(str.Replace(line, back ? "reset" : "failed", "").Trim(), 0) as int
+        if str.Len(line) == 0 or (pid > 0 and who > 0 and who != pid):
+            continue
+        end
+        if not back:
+            failed.Push(who)
+            continue
+        end
+        repeat failed.Len() in i:
+            if failed.Get(i) == who:
+                failed.Set(i, -1)
+            end
+        end
+    end
+    each who in failed:
+        if who >= 0:
             ret true
         end
     end
@@ -5315,7 +5375,7 @@ func run_test_files(
         mut problem := ""
         if rc != 0 and failed == 0:
             problem = co.Format1(why, arg)
-        else rc == 0 and g_write_failed:
+        else g_write_failed:
             problem = "salam test: a report file could not be written"
         end
         print_summary(opt.test_format, ran, failed, counts, str.BufStr(xml), problem)

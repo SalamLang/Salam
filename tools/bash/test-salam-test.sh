@@ -1081,7 +1081,21 @@ cat >inc/fa_test.salam <<'EOT'
     آزمایش.ادعای برابری عدد(ابزار.دوبرابر(۲)، ۴)
 پایان
 EOT
+printf 'import testing\n\npub func test_by_hand():\n    testing.AssertEqInt(1, 2)\nend\n' >inc/lib/twin.salam
+cat >inc/c_test.salam <<'EOT'
+include h "lib/h.salam"
+include twin "lib/twin.salam"
+
+func test_one_of_two():
+    h.test_by_hand()
+    if SALAM_OS_WASM:
+        h.test_hidden()
+        twin.test_by_hand()
+    end
+end
+EOT
 step test inc/a_test.salam inc/b_test.salam
+step test inc/c_test.salam
 step test inc/a_test.salam --backend=vm --run=test_hidden
 step test inc/a_test.salam inc/lib/h.salam
 step test inc/b_test.salam --bench
@@ -1175,6 +1189,7 @@ EOT
 step test sub/fa_test.salam --error-lang=fa
 printf 'pub func Two(): int:\n    ret 2\nend\n' >none/two_test.salam
 printf 'func test_one():\n    testing.AssertEqInt(1, 1)\nend\n' >none/one_test.salam
+step test inc/lib/h.salam --format=json --report=no/such/dir.tsv
 for k in json junit; do
     step test none/two_test.salam "--format=$k"
     step test none/one_test.salam "--format=$k" --run=nosuch

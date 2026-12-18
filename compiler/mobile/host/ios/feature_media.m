@@ -1,4 +1,7 @@
 /* media: the page's video and audio elements through AVPlayer. See docs/design/DEVICE_APIS.md. */
+
+#include "salam_host_ios.h"
+
 #if SALAM_HOST_MEDIA
 #include "../common/media_frames.h"
 

@@ -4,6 +4,8 @@
  * build-ios-app.sh sets SALAM_HOST_SENSOR and links CoreMotion when the app
  * calls these functions. */
 
+#include "salam_host_ios.h"
+
 #if SALAM_HOST_SENSOR
 #import <CoreMotion/CoreMotion.h>
 

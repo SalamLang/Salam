@@ -1,0 +1,146 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package app
+
+import net.http
+import os
+import str
+
+func adhoc(bundle: str):
+    _run := Capture("codesign", Args(["--force", "--sign", "-", bundle]))
+end
+
+func profile_rights(job: Job, work: str, bundle: str): str:
+    profile := Local(job.Get("profile"))
+    CopyFile(profile, bundle + "/embedded.mobileprovision")
+    read := Capture("security", Args(["cms", "-D", "-i", profile]))
+    if not read.started or not read.status.Success():
+        Stop(1, "cannot read the provisioning profile " + profile)
+    end
+    Write(work + "/profile.plist", read.stdout)
+    rights := Capture(
+        "/usr/libexec/PlistBuddy",
+        Args(["-x", "-c", "Print :Entitlements", work + "/profile.plist"])
+    )
+    if not rights.started or not rights.status.Success():
+        Stop(1, "no entitlements in the provisioning profile " + profile)
+    end
+    ret rights.stdout
+end
+
+func team_rights(job: Job): str:
+    team := job.Get("team")
+    ret Entitlements(
+        "<key>application-identifier</key><string>" + team + "." + PlistText(
+            job.Get("id")
+        ) + "</string>\n<key>com.apple.developer.team-identifier</key><string>" + team +
+            "</string>\n<key>get-task-allow</key><true/>\n"
+    )
+end
+
+func apple_job(job: Job, bundle: str): apk.AppleJob:
+    ret apk.AppleJob {
+        bundle = bundle,
+        program = "App",
+        id = job.Get("id"),
+        key = Local(job.Get("key")),
+        cert = Local(job.Get("cert")),
+        profile = Local(job.Get("profile")),
+        chain = Local(job.Get("chain"))
+    }
+end
+
+func fetch_issuer(url: str): str:
+    name := str.Substr(url, str.LastIndex(url, "/") + 1, url.Len())
+    dir := cache_dir() + "/salam/ios"
+    path := dir + "/" + name
+    if IsFile(path):
+        ret path
+    end
+    MakeDir(dir)
+    Say("getting Apple's intermediate certificate once from " + url)
+    answer := http.GetBytesWith(url, http.NewHeaders())
+    if answer.status != 200 or answer.body.len == 0:
+        Stop(
+            1,
+            "cannot get " + url + " " + answer.err +
+                "; download it yourself and pass it with --chain FILE"
+        )
+    end
+    apk.SaveBytes(path, answer.body)
+    ret path
+end
+
+func CheckSigning(job &: Job):
+    if not job.Has("key"):
+        ret
+    end
+    issuer := apk.CheckApple(apple_job(job, ""))
+    if issuer.Len() == 0:
+        ret
+    end
+    if str.Equals(issuer, "?"):
+        Stop(
+            1,
+            "the certificate does not say who issued it; get the matching WWDR certificate from https://www.apple.com/certificateauthority/ and pass it with --chain FILE"
+        )
+    end
+    job.Set("chain", fetch_issuer(issuer))
+    _again := apk.CheckApple(apple_job(job, ""))
+end
+
+func SignApp(c: Apple, job: Job, work: str, bundle: str):
+    if job.Has("key"):
+        apk.SignApple(apple_job(job, bundle))
+        ret
+    end
+    wanted := job.Has("team") or job.Has("profile")
+    if not c.xcode:
+        apk.SealApple(apk.AppleJob { bundle = bundle, program = "App", id = job.Get("id") })
+        if job.Has("device"):
+            Say(
+                wanted ? "--team and --profile need Xcode, so the app is not signed for a phone" : "the app is not signed for a phone; sign it with --key, --cert and --profile (see docs/MOBILE.md)"
+            )
+        end
+        ret
+    end
+    if not job.Has("device") or not wanted:
+        adhoc(bundle)
+        if job.Has("device"):
+            Say(
+                "the device build is signed ad hoc and a phone will not run it; pass --team and --profile, or sign it in Xcode"
+            )
+        end
+        ret
+    end
+    rights := work + "/device-entitlements.plist"
+    Write(rights, job.Has("profile") ? profile_rights(job, work, bundle) : team_rights(job))
+    who := job.Has("sign-identity") ? job.Get("sign-identity") : "Apple Development"
+    run := Capture("codesign", Args(["--force", "--sign", who, "--entitlements", rights, bundle]))
+    if not run.started or not run.status.Success():
+        Say(str.Trim(run.stderr))
+        Stop(
+            1,
+            "codesign failed; check that the identity is in your keychain (security find-identity -v -p codesigning)"
+        )
+    end
+end
+
+func MakeIpa(out: str):
+    Drop(out + "/App.ipa")
+    apk.ZipFolder(out + "/App.app", "Payload/App.app/", "Payload/App.app/App", out + "/App.ipa")
+    if not os.Exists(out + "/App.ipa"):
+        Stop(1, "cannot write " + out + "/App.ipa")
+    end
+end

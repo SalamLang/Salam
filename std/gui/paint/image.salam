@@ -16,6 +16,8 @@ package paint
 import mem
 import math
 
+const _LANE_HALF := 140737488388096 as u64
+
 func _taps(src_n: int, dst_n: int, v0: int, vn: int, st: int*, cnt: int*, wts: int*, maxt: int):
     s := src_n as i64
     d := dst_n as i64
@@ -77,19 +79,22 @@ func _taps(src_n: int, dst_n: int, v0: int, vn: int, st: int*, cnt: int*, wts: i
     end
 end
 
-inline func _acc_px(p: u32, w: int, acc: int[]):
-    acc[0] += (((p >> 24) & (255 as u32)) as int) * w
-    acc[1] += (((p >> 16) & (255 as u32)) as int) * w
-    acc[2] += (((p >> 8) & (255 as u32)) as int) * w
-    acc[3] += ((p & (255 as u32)) as int) * w
+inline func _lane_gb(p: u32): u64:
+    ret (((p & (65280 as u32)) as u64) << 24) | ((p & (255 as u32)) as u64)
 end
 
-inline func _pack_acc(acc: int[4]): u32:
-    a := _clamp255((acc[0] + 32768) >> 16)
-    r := _mini((acc[1] + 32768) >> 16, a)
-    g := _mini((acc[2] + 32768) >> 16, a)
-    b := _mini((acc[3] + 32768) >> 16, a)
-    ret ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+inline func _lane_ar(p: u32): u64:
+    ret (((p >> 24) as u64) << 32) | (((p >> 16) & (255 as u32)) as u64)
+end
+
+inline func _pack_lanes(ar: u64, gb: u64): u32:
+    hi := (ar + _LANE_HALF) >> 16
+    lo := (gb + _LANE_HALF) >> 16
+    a := (hi >> 32) as u32
+    r := (hi as u32) & (255 as u32)
+    g := (lo >> 32) as u32
+    b := (lo as u32) & (255 as u32)
+    ret (a << 24) | ((r < a ? r : a) << 16) | ((g < a ? g : a) << 8) | (b < a ? b : a)
 end
 
 func _resample(
@@ -124,34 +129,44 @@ func _resample(
     end
     nr := r1 - r0
     hb := mem.AllocateZeroed((nr * vw * 4) as u64) as u32*
-    mut acc := [0, 0, 0, 0]
     repeat nr in rr:
         srow := (r0 + rr) * sspx
         hrow := rr * vw
         repeat vw in i:
-            acc[0] = 0
-            acc[1] = 0
-            acc[2] = 0
-            acc[3] = 0
-            s0 := xs[i]
+            from := srow + xs[i]
+            base := i * mxt
+            mut ar := 0 as u64
+            mut gb := 0 as u64
             repeat xc[i] in t:
-                _acc_px(src[srow + s0 + t], xw[i * mxt + t], acc)
+                p := src[from + t]
+                w := xw[base + t] as u64
+                ar += _lane_ar(p) * w
+                gb += _lane_gb(p) * w
             end
-            hb[hrow + i] = _pack_acc(acc)
+            hb[hrow + i] = _pack_lanes(ar, gb)
         end
     end
     repeat vh in j:
         orow := j * ospx
-        s0 := ys[j] - r0
-        repeat vw in i:
-            acc[0] = 0
-            acc[1] = 0
-            acc[2] = 0
-            acc[3] = 0
-            repeat yc[j] in t:
-                _acc_px(hb[(s0 + t) * vw + i], yw[j * myt + t], acc)
+        from := (ys[j] - r0) * vw
+        taps := yc[j]
+        base := j * myt
+        if taps == 1:
+            repeat vw in i:
+                out[orow + i] = hb[from + i]
             end
-            out[orow + i] = _pack_acc(acc)
+            continue
+        end
+        repeat vw in i:
+            mut ar := 0 as u64
+            mut gb := 0 as u64
+            repeat taps in t:
+                p := hb[from + t * vw + i]
+                w := yw[base + t] as u64
+                ar += _lane_ar(p) * w
+                gb += _lane_gb(p) * w
+            end
+            out[orow + i] = _pack_lanes(ar, gb)
         end
     end
     mem.Free(hb as void*)

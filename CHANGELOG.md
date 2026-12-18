@@ -90,6 +90,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam build --emit-c` no longer looks for, downloads or compiles the C libraries a program links, since it only writes C files. This stopped an Android app with SQLite from building on Windows.
 - `archive`, `compress` and `image` open files with Persian or other non-ANSI names on Windows; before, reading `نشان.png` failed there.
 - Growing a `Vector` or `HashMap` inside a callback that is passed as a parameter (`run(fill, row)`) or kept in a field of a local struct (`b.f(row, 1000)`) is seen by the ownership check when every lambda it can be is known: using the old row afterwards is E258 instead of reading freed storage. A callback that only reads its argument no longer counts as moving it there, which was a false E259. Part of #5391.
 - `try f() catch fallback` and a `catch:` without a name now release the error they drop, and a `catch e:` releases it before a `ret`, `break` or `continue` and on a path that does not rethrow. This needs the same proof as the release at the end of a `catch`: a call that can throw a stored `Error`, or goes through a `dyn` or function value, leaves the error alone as before. Part of #4452.

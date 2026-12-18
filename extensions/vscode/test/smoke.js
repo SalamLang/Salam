@@ -9,6 +9,7 @@
 // so needs the unbundled `salam build --platform=js` output, not the packaged one.
 
 const assert = require("node:assert");
+const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -83,6 +84,7 @@ process.on("unhandledRejection", (e) => failures.push(e));
 const messages = [];
 const commands = new Map();
 const sentText = [];
+const ran = [];
 const outputLines = [];
 let formatter = null;
 let debugFactory = null;
@@ -228,13 +230,6 @@ const vscodeStub = {
       show() {},
       dispose() {},
     }),
-    createTerminal: () => ({
-      exitStatus: undefined,
-      show() {},
-      sendText: (t) => sentText.push(t),
-      dispose() {},
-    }),
-    onDidCloseTerminal: () => disposable(),
     get activeTextEditor() {
       return activeEditor;
     },
@@ -271,6 +266,35 @@ const vscodeStub = {
     textDocuments: [],
     findFiles: () => Promise.resolve([]),
     workspaceFolders: undefined,
+  },
+  ProcessExecution: class {
+    constructor(process, args, options) {
+      Object.assign(this, { process, args, options });
+    }
+  },
+  Task: class {
+    constructor(definition, scope, name, source, execution, problemMatchers) {
+      Object.assign(this, {
+        definition,
+        scope,
+        name,
+        source,
+        execution,
+        problemMatchers,
+      });
+    }
+  },
+  TaskScope: { Global: 1, Workspace: 2 },
+  TaskRevealKind: { Always: 1 },
+  TaskPanelKind: { Shared: 1 },
+  tasks: {
+    executeTask: (task) => {
+      const { process: program, args, options } = task.execution;
+      ran.push({ task, program, args: [...args], cwd: options.cwd });
+      if (options.cwd) sentText.push(`cd ${q(options.cwd)}`);
+      sentText.push([program, ...args].map(q).join(" "));
+      return Promise.resolve({ task });
+    },
   },
   commands: {
     registerCommand: (id, cb) => {
@@ -355,7 +379,7 @@ async function runCommand(id, doc, expectLast) {
   activeEditor = doc ? { document: doc } : undefined;
   sentText.length = 0;
   commands.get(id)();
-  await waitFor(() => sentText.length >= 2, `${id} sends to the terminal`);
+  await waitFor(() => sentText.length >= 2, `${id} starts a task`);
   assert.strictEqual(sentText[0], `cd ${q(work)}`);
   assert.strictEqual(sentText[1], expectLast);
 }
@@ -553,10 +577,7 @@ async function main() {
     activeEditor = undefined;
     sentText.length = 0;
     commands.get(id)(en.uri.fsPath, name);
-    await waitFor(
-      () => sentText.length >= 2,
-      `${id} lens sends to the terminal`,
-    );
+    await waitFor(() => sentText.length >= 2, `${id} lens starts a task`);
     assert.strictEqual(sentText[0], `cd ${q(work)}`);
     assert.strictEqual(sentText[1], expectLast);
   };
@@ -670,19 +691,13 @@ async function main() {
     };
     sentText.length = 0;
     commands.get("salam.run")();
-    await waitFor(
-      () => sentText.length >= 2,
-      "project run sends to the terminal",
-    );
+    await waitFor(() => sentText.length >= 2, "project run starts a task");
     assert.strictEqual(sentText[0], `cd ${q(proj)}`);
     assert.strictEqual(sentText[1], `${fc} run ${q("--platform=web")}`);
     await commands.get("salam.selectPlatform")();
     sentText.length = 0;
     commands.get("salam.build")();
-    await waitFor(
-      () => sentText.length >= 2,
-      "project build sends to the terminal",
-    );
+    await waitFor(() => sentText.length >= 2, "project build starts a task");
     assert.strictEqual(sentText[1], `${fc} build ${q("--platform=web")}`);
   }
 
@@ -775,6 +790,43 @@ async function main() {
     ]);
   }
 
+  {
+    const quote = process.platform === "win32" ? "" : '"';
+    const name = `a b's ${quote}c${quote} $(touch ran) \`touch ran\` %PATH% & \u0633\u0644\u0627\u0645.salam`;
+    const dir = path.join(work, "odd $(touch ran) dir");
+    fs.mkdirSync(dir);
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, "func main:\nend\n");
+    const odd = { ...makeDoc("odd.salam", "func main:\nend\n") };
+    odd.uri = { fsPath: file };
+    for (const id of ["salam.run", "salam.build", "salam.runTest"]) {
+      ran.length = 0;
+      activeEditor = { document: odd };
+      commands.get(id)();
+      await waitFor(() => ran.length > 0, `${id} starts a task`);
+      const one = ran[0];
+      assert.strictEqual(one.program, fakeCompiler);
+      assert.strictEqual(one.args[1], file);
+      assert.strictEqual(one.cwd, dir);
+      assert.strictEqual(one.task.presentationOptions.reveal, 1);
+      const before = calls(one.args[0]).length;
+      spawnSync(one.program, one.args, { cwd: one.cwd });
+      const seen = calls(one.args[0]);
+      assert.strictEqual(seen.length, before + 1);
+      assert.deepStrictEqual(seen[before], one.args);
+    }
+    assert.deepStrictEqual(fs.readdirSync(dir), [name]);
+
+    ran.length = 0;
+    messages.length = 0;
+    odd.uri = { fsPath: path.join(work, "${command:x}.salam") };
+    commands.get("salam.run")();
+    await waitFor(() => messages.length > 0, "a task variable is refused");
+    assert.ok(messages[0].startsWith("error: Salam: VS Code cannot run"));
+    assert.strictEqual(ran.length, 0);
+    activeEditor = undefined;
+  }
+
   sentText.length = 0;
   commands.get("salam.newProject")();
   await waitFor(() => sentText.length >= 1, "salam.newProject runs");
@@ -794,7 +846,7 @@ main()
   .finally(() => {
     fs.rmSync(work, { recursive: true, force: true });
     if (failures.length > 0) {
-      for (const f of failures) console.error(f && f.stack ? f.stack : f);
+      for (const f of failures) console.error(f?.stack ? f.stack : f);
       console.error(`FAIL: ${failures.length} error(s) in ${extPath}`);
       process.exit(1);
     }

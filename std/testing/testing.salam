@@ -48,6 +48,9 @@ mut _cov := Vector {} as Vector<int>
 mut _tstart := 0 as i64
 mut _tsuite := 0 as i64
 mut _tskips := 0
+mut _tlimit := 0
+mut _tdone := ""
+mut _tdone_owned := false
 mut _tline := 0
 mut _tat := 0
 mut _tat_file := ""
@@ -72,6 +75,18 @@ mut _ballocs := 0 as i64
 mut _bbytes := 0 as i64
 mut _biter_allocs := 0 as i64
 mut _biter_bytes := 0 as i64
+mut _tfailed_all := 0
+mut _tin := false
+mut _tsuite_on := false
+mut _tstarted := false
+mut _tloose := 0
+mut _tloose_any := false
+mut _tsetup_bad := false
+mut _tbench := false
+mut _tpanic_on := false
+mut _tnoted := false
+mut _tseen := Vector {} as Vector<str>
+mut _tseen_n := Vector {} as Vector<int>
 
 func drop_strs(v: Vector<str>):
     repeat v.Len() in i:
@@ -138,6 +153,14 @@ func first_line(s: str): str:
     ret nl < 0 ? str.Clone(s) : str.Substr(s, 0, nl)
 end
 
+func tell_failure(msg: str, full: str):
+    head := first_line(msg)
+    println "##teamcity[message text='assertion' message='" + tc_escape(head) + "' details='" +
+        tc_escape(full) + "']"
+    mem.Free(head as void*)
+    io.Flush()
+end
+
 func keep_fail(msg: str):
     if _tfails.Len() == 0:
         head := first_line(msg)
@@ -146,17 +169,110 @@ func keep_fail(msg: str):
     end
     at := where_at()
     sub := _tdepth > 0 ? _tname + ": " : str.Clone("")
-    _tfails.Push(at + sub + str.Replace(msg, "\n", "\n    "))
+    kept := at + sub + str.Replace(msg, "\n", "\n    ")
+    _tfails.Push(kept)
+    if _tformat == 1 and str.Len(_tdone) > 0:
+        tell_failure(msg, kept)
+    end
     mem.Free(sub as void*)
     mem.Free(at as void*)
 end
 
+func seen_before(msg: str): bool:
+    at := where_at()
+    key := _tat > 0 ? str.Clone(at) : at + msg + ": "
+    mem.Free(at as void*)
+    repeat _tseen.Len() in i:
+        if _tseen.Get(i) == key:
+            _tseen_n.Set(i, _tseen_n.Get(i) + 1)
+            mem.Free(key as void*)
+            ret true
+        end
+    end
+    _tseen.Push(key)
+    _tseen_n.Push(1)
+    ret false
+end
+
+func tell_repeats():
+    repeat _tseen.Len() in i:
+        key := _tseen.Get(i)
+        n := _tseen_n.Get(i)
+        if n > 1:
+            text := key + "failed " + conv.FormatInt(n as i64) + " times"
+            if _tformat == 1:
+                _tfails.Push(text)
+            else:
+                println "    " + text
+                mem.Free(text as void*)
+            end
+        end
+        mem.Free(key as void*)
+    end
+    _tseen.Clear()
+    _tseen_n.Clear()
+end
+
+func bench_failed(): bool:
+    ret _tin and _tfailed_all > _tfail_at
+end
+
+func note_failure():
+    if _tnoted:
+        ret
+    end
+    _tnoted = true
+    path := os.Env("SALAM_TEST_FAILED")
+    defer mem.Free(path as void*)
+    if str.Len(path) > 0 and os.WriteFile(path, "failed\n") < 0:
+        printerrln "salam test: cannot record the failure in " + path
+        io.Flush()
+        os.Exit(1)
+    end
+end
+
+func forget_failures():
+    if not _tnoted or _tin:
+        ret
+    end
+    path := os.Env("SALAM_TEST_FAILED")
+    defer mem.Free(path as void*)
+    if str.Len(path) == 0 or os.WriteFile(path, "") >= 0:
+        _tnoted = false
+    end
+end
+
+func panic_off():
+    if not _tpanic_on:
+        ret
+    end
+    _tpanic_on = false
+    if _tformat == 1:
+        println "##teamcity[message text='expect panic off']"
+    else:
+        println "--- EXPECT PANIC OFF: " + _tname
+    end
+    io.Flush()
+end
+
 func report(msg: str):
     _tfail++
-    if _tformat == 1 and str.Len(_tname) > 0:
+    _tfailed_all++
+    note_failure()
+    panic_off()
+    if _tbench and seen_before(msg):
+        ret
+    end
+    loose := _tsuite_on and not _tin
+    if loose:
+        _tloose++
+    end
+    placed := loose or str.Len(_tname) > 0
+    early := not placed and not _tsuite_on and _tfails.Len() == 0
+    if early or (_tformat == 1 and placed):
         keep_fail(msg)
     end
-    if _tformat == 0 and str.Len(_tname) > 0:
+    if _tformat == 0 and placed:
         show_fail(msg)
         ret
     end
@@ -221,6 +337,16 @@ func drop_after():
     end
     _tafter = ""
     _tafter_owned = false
+end
+
+func mark_done():
+    if str.Len(_tdone) == 0:
+        ret
+    end
+    line := conv.FormatInt(_tcount as i64) + " " + conv.FormatInt(_tbad as i64) + " " +
+        conv.FormatInt(_tskips as i64) + "\n"
+    _w := io.WriteFile(_tdone, line)
+    mem.Free(line as void*)
 end
 
 func hex_code(n: int): int:
@@ -333,6 +459,37 @@ end
 
 func abs_f64(x: f64): f64:
     ret x < 0.0 ? -x : x
+end
+
+func flush_loose(name: str):
+    if _tloose == 0:
+        ret
+    end
+    _tloose = 0
+    _tloose_any = true
+    if _tformat == 1:
+        details := str.Join(_tfails, "\n")
+        println "##teamcity[testStarted name='" + name + "' locationHint='salam://" +
+            tc_escape(_tfile) + ":1' captureStandardOutput='true']"
+        println "##teamcity[testFailed name='" + name + "' message='" + tc_escape(_tlast) +
+            "' details='" + tc_escape(details) + "']"
+        println "##teamcity[testFinished name='" + name + "' duration='0']"
+        mem.Free(details as void*)
+        clear_fails()
+    else:
+        println "--- FAIL: " + name
+    end
+    io.Flush()
+end
+
+func loose_note(late: bool): str:
+    if not _tloose_any:
+        ret ""
+    end
+    if _tsetup_bad:
+        ret ", setup failed"
+    end
+    ret late ? ", teardown failed" : ", a check outside the tests failed"
 end
 
 func reset_test(line: int):
@@ -898,8 +1055,11 @@ pub func Loop(): bool:
         ret true
     end
     elapsed := time.MonoNanos() - _lstart
-    if elapsed >= _bgoal or _ln >= 1000000000:
-        bench_report(_ln, elapsed)
+    failed := bench_failed()
+    if failed or elapsed >= _bgoal or _ln >= 1000000000:
+        if not failed:
+            bench_report(_ln, elapsed)
+        end
         _lon = false
         _ldone = true
         ret false
@@ -1037,10 +1197,14 @@ pub func SkipReason(): str: ret _tskip_reason end
 pub func ExpectPanic(line: int = 0, file: str = ""):
     _texpect_line = line
     _texpect_file = file
+    if _tfailed_all > _tfail_at:
+        ret
+    end
+    _tpanic_on = true
     if _tformat == 1:
-        println "##teamcity[message text='expect panic']"
+        println "##teamcity[message text='expect panic only']"
     else:
-        println "--- EXPECT PANIC: " + _tname
+        println "--- EXPECT PANIC ONLY: " + _tname
     end
     io.Flush()
 end
@@ -1164,13 +1328,19 @@ end
 @caller_line "line"
 @caller_file "file"
 pub func Log(msg: str, line: int = 0, file: str = ""):
-    if str.Len(_tname) == 0 or _tformat == 1:
+    if str.Len(_tname) == 0:
         println msg
         ret
     end
     _tat = line
     _tat_file = file
-    show_fail(msg)
+    if _tformat == 1:
+        at := where_at()
+        println at + msg
+        mem.Free(at as void*)
+    else:
+        show_fail(msg)
+    end
     _tat = 0
     _tat_file = ""
 end
@@ -1220,7 +1390,7 @@ pub func Run(name: str, fn: func () throw): bool:
     parent_skipped := _tskipped
     parent_reason := _tskip_reason
     parent_thrown := _tthrown
-    fail_at := _tfail
+    fail_at := _tfailed_all
     cleanups_at := _tcleanups.Len()
     temps_at := _ttemps.Len()
     pad := indent(depth)
@@ -1237,7 +1407,7 @@ pub func Run(name: str, fn: func () throw): bool:
         FailErr(e)
     end
     run_cleanups(cleanups_at, temps_at)
-    failed := _tfail > fail_at
+    failed := _tfailed_all > fail_at
     if failed:
         println pad + "--- FAIL: " + full
     else _tskipped:
@@ -1261,6 +1431,7 @@ end
 pub func Reset():
     _tpass = 0
     _tfail = 0
+    forget_failures()
 end
 
 @en "Passed"
@@ -1304,10 +1475,21 @@ end
 @en "Selected"
 @fa "انتخاب شده"
 pub func Selected(name: str): bool:
+    if not _tstarted:
+        _tstarted = true
+        _tsetup_bad = _tloose > 0
+        flush_loose("setup")
+    end
+    if _tsetup_bad:
+        ret false
+    end
     if str.Len(_tafter) > 0:
         if str.Equals(name, _tafter):
             drop_after()
         end
+        ret false
+    end
+    if _tlimit > 0 and _tcount >= _tlimit:
         ret false
     end
     if skip_hit(name):
@@ -1320,6 +1502,10 @@ end
 @fa "شروع مجموعه"
 pub func SuiteStart(file: str):
     _tfile = file
+    if not _tsuite_on:
+        _tloose = _tfailed_all
+    end
+    _tsuite_on = true
     _tcount = 0
     _tskips = 0
     _tbad = 0
@@ -1348,6 +1534,14 @@ pub func SuiteStart(file: str):
     skips := os.Env("SALAM_TEST_PRIOR_SKIPS")
     _tskips = conv.ParseIntOr(skips, 0) as int
     mem.Free(skips as void*)
+    limit := os.Env("SALAM_TEST_LIMIT")
+    _tlimit = conv.ParseIntOr(limit, 0) as int
+    mem.Free(limit as void*)
+    if _tdone_owned:
+        mem.Free(_tdone as void*)
+    end
+    _tdone = os.Env("SALAM_TEST_DONE")
+    _tdone_owned = true
     if _tformat == 1 and str.Len(_tafter) == 0:
         println "##teamcity[testSuiteStarted name='" + tc_escape(file) +
             "' locationHint='salam://" + tc_escape(file) + "']"
@@ -1357,9 +1551,12 @@ end
 @en "Begin"
 @fa "شروع آزمون"
 pub func Begin(name: str, line: int):
+    flush_loose(_tstarted ? "outside a test" : "setup")
+    _tstarted = true
+    _tin = true
     _tname = name
     reset_test(line)
-    _tfail_at = _tfail
+    _tfail_at = _tfailed_all
     set_last("")
     clear_fails()
     if _tformat == 1:
@@ -1377,6 +1574,7 @@ end
 @fa "اتمام آزمون"
 pub func End():
     run_cleanups(0, 0)
+    _tpanic_on = false
     if _texpect_line >= 0:
         at := _texpect_line
         _texpect_line = -1
@@ -1385,7 +1583,11 @@ pub func End():
     end
     ns := time.MonoNanos() - _tstart
     _tcount++
-    failed := _tfail > _tfail_at
+    if _tbench:
+        tell_repeats()
+        _tbench = false
+    end
+    failed := _tfailed_all > _tfail_at
     skipped := _tskipped and not failed
     if failed:
         _tbad++
@@ -1417,11 +1619,17 @@ pub func End():
         println verdict + _tname + (_tsuite > 0 ? " (" + dur_text(ns) + ")" : "")
     end
     _tname = ""
+    _tline = 0
+    _tin = false
+    clear_fails()
 end
 
 @en "Finish"
 @fa "جمع‌بندی آزمون‌ها"
 pub func Finish():
+    mark_done()
+    late := _tloose > 0
+    flush_loose("teardown")
     if _tformat == 1:
         println "##teamcity[testSuiteFinished name='" + tc_escape(_tfile) + "']"
     else:
@@ -1431,14 +1639,20 @@ pub func Finish():
                 _tbad as i64
             ) + " of " + conv.FormatInt(
                 _tcount as i64
-            ) + " tests failed" + total
+            ) + " tests failed" + loose_note(late) + total
+        else _tsetup_bad:
+            rest := _tcount > 0 ? "the rest of the tests did not run" : "no test ran"
+            println "FAIL " + _tfile + ": setup failed, " + rest + total
+        else _tloose_any:
+            println "FAIL " + _tfile + ": " + conv.FormatInt((_tcount - _tskips) as i64) +
+                " tests passed" + loose_note(late) + total
         else:
             skips := _tskips > 0 ? ", " + conv.FormatInt(_tskips as i64) + " skipped" : ""
             passed := conv.FormatInt((_tcount - _tskips) as i64)
             println "ok   " + _tfile + ": " + passed + " tests passed" + skips + total
         end
     end
-    if _tbad > 0:
+    if _tbad > 0 or _tloose_any:
         os.Exit(1)
     end
 end
@@ -1446,6 +1660,7 @@ end
 @en "BenchStart"
 @fa "شروع محک"
 pub func BenchStart():
+    _tbench = true
     _bn = 1
     _bi = 0
     bench_mark()
@@ -1463,6 +1678,9 @@ pub func BenchMore(): bool:
         ret true
     end
     elapsed := time.MonoNanos() - _bstart
+    if bench_failed():
+        ret false
+    end
     if elapsed >= _bgoal or _bn >= 1000000000:
         bench_report(_bn, elapsed)
         ret false

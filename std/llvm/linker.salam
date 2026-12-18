@@ -234,9 +234,10 @@ func _on_path(name: str): bool:
     ret false
 end
 
-func _cross_linker(opts: Options): str:
+func _cross_linker(opts: Options): Vector<str>:
     t := opts.target_triple
-    host := resolve_linker()
+    mut host := Vector {} as Vector<str>
+    host.Push(resolve_linker())
     if str.Len(t) == 0:
         ret host
     end
@@ -267,20 +268,26 @@ func _cross_linker(opts: Options): str:
         end
         mingw := arch + "-w64-mingw32-gcc"
         if _on_path(mingw):
-            ret mingw
+            host.Set(0, mingw)
+            ret host
         end
     end
     if _on_path("clang"):
-        mut c := "clang --target=" + t
+        host.Set(0, "clang")
+        host.Push("--target=" + t)
         if _on_path("ld.lld"):
-            c += " -fuse-ld=lld"
+            host.Push("-fuse-ld=lld")
         end
         if str.Len(opts.sysroot) > 0:
-            c = c + ` --sysroot="` + opts.sysroot + `"`
+            host.Push("--sysroot=" + opts.sysroot)
         end
-        ret c
     end
     ret host
+end
+
+func _run_linker(program: str, args: Vector<str>): bool:
+    mut p := process.Start(program, args)
+    ret p.pid > 0 and process.Wait(p) == 0
 end
 
 func _host_arch(): str:
@@ -330,22 +337,20 @@ end
 @en "LinkExternal"
 @fa "پیوند خارجی"
 pub func LinkExternal(obj: str, out_path: str, opts: Options): LinkResult:
-    linker := _cross_linker(opts)
+    mut args := _cross_linker(opts)
+    linker := args.Get(0)
     if not SALAM_OS_WINDOWS and str.Equals(linker, "cc") and not _on_path(linker):
         ret LinkResult { ok = false, err = "external link failed: 'cc' was not found on PATH" }
     end
-    mut cmd := ""
-    if str.Contains(linker, " "):
-        cmd = linker + ` "` + obj + `"`
-    else:
-        cmd = `"` + linker + `" "` + obj + `"`
+    args.RemoveAt(0)
+    args.Push(str.StartsWith(obj, "-") ? "./" + obj : obj)
+    each extra in opts.extra_objects:
+        args.Push(extra)
     end
-    repeat opts.extra_objects.Len() in xo:
-        cmd += ` "` + opts.extra_objects.Get(xo) + `"`
-    end
-    cmd += ` -o "` + out_path + `"`
-    repeat opts.lib_paths.Len() in i:
-        cmd += ` -L"` + opts.lib_paths.Get(i) + `"`
+    args.Push("-o")
+    args.Push(out_path)
+    each folder in opts.lib_paths:
+        args.Push("-L" + folder)
     end
     darwin := _target_is_darwin(opts)
     repeat opts.link_libs.Len() in i:
@@ -359,7 +364,7 @@ pub func LinkExternal(obj: str, out_path: str, opts: Options): LinkResult:
             }
         end
         if str.StartsWith(spec, "-") or _lib_spec_is_file(spec):
-            cmd += ` "` + spec + `"`
+            args.Push(spec)
             continue
         end
         mut kind := ""
@@ -368,25 +373,38 @@ pub func LinkExternal(obj: str, out_path: str, opts: Options): LinkResult:
         end
         if str.Equals(kind, "framework"):
             if darwin:
-                cmd += " -framework " + spec
+                args.Push("-framework")
+                args.Push(spec)
             end
             continue
         end
         if str.Equals(kind, "static") and not darwin:
-            cmd += " -Wl,-Bstatic -l" + spec + " -Wl,-Bdynamic"
+            args.Push("-Wl,-Bstatic")
+            args.Push("-l" + spec)
+            args.Push("-Wl,-Bdynamic")
             continue
         end
-        cmd += " -l" + spec
+        args.Push("-l" + spec)
     end
-    cmd += " -lm"
+    args.Push("-lm")
     if opts.win_gui:
-        cmd += " -mwindows"
+        args.Push("-mwindows")
     end
-    compress := opts.debug_info and linux_output(opts)
-    if (compress and os.Run(cmd + " -Wl,--compress-debug-sections=zlib") == 0) or os.Run(cmd) == 0:
+    if opts.debug_info and linux_output(opts):
+        args.Push("-Wl,--compress-debug-sections=zlib")
+        if _run_linker(linker, args):
+            ret LinkResult { ok = true }
+        end
+        _last := args.Pop()
+    end
+    if _run_linker(linker, args):
         ret LinkResult { ok = true }
     end
-    ret LinkResult { ok = false, err = "external link failed: " + cmd }
+    mut line := linker
+    each a in args:
+        line += " " + a
+    end
+    ret LinkResult { ok = false, err = "external link failed: " + line }
 end
 
 @en "HostLinkTriple"

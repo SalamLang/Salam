@@ -16,15 +16,18 @@ package layout
 import str
 import os
 import io
+import encoding.value
 
 include pth "../sal_path.salam"
 include co "../sal_core.salam"
 include i18 "../i18n.salam"
+include src "../source.salam"
 include lp "../langpack.salam"
 include at "../ast.salam"
 include sm "../semantic/semantic.salam"
 
-const K_API_PB_SCALAR := "str|string;bool|bool;int|int32;i32|int32;i8|int32;i16|int32;char|int32;i64|int64;uint|uint32;u32|uint32;u8|uint32;u16|uint32;u64|uint64;f32|float;float|double;f64|double"
+const K_API_PB_SCALAR := "str|string;bool|bool;int|int32;i32|int32;i8|int32;i16|int32;char|string;i64|int64;uint|uint32;u32|uint32;u8|uint32;u16|uint32;u64|uint64;f32|float;float|double;f64|double"
+const K_API_FORMATS := ["json", "msgpack", "xml", "form", "csv", "protobuf"]
 const K_API_EN_TYPE := "رشته|str;صحیح|int;منطقی|bool;صحیح۶۴|i64;صحیح۳۲|i32;صحیح۸|i8;صحیح۱۶|i16;طبیعی|uint;طبیعی۸|u8;طبیعی۱۶|u16;طبیعی۶۴|u64;اعشار|float;اعشار۳۲|f32;اعشار۶۴|f64;نویسه|char;وکتور|Vector;نگاشت|HashMap"
 
 func api_en_type(name: str): str:
@@ -267,6 +270,10 @@ func api_pb_page(p &: LoApiProj, inner: str, depth: int): str:
     mut opt := false
     item := api_pb_type(p, inner, rep, opt, depth + 1)
     name := api_pb_msg_name(str.Replace(item, ".", "_")) + "Page"
+    if rep or str.StartsWith(item, "map<") or api_struct_index(p, name) >= 0:
+        p.pb_bad.Push("api.Page<" + inner + ">")
+        ret api_pb_empty(p)
+    end
     if api_pb_index(p, name) >= 0:
         ret name
     end
@@ -345,7 +352,7 @@ func api_pb_type(p &: LoApiProj, ty: str, rep &: bool, opt &: bool, depth: int):
     if api_is_vector(t):
         rep = true
         inner := api_arg(t)
-        if api_is_vector(inner):
+        if api_is_vector(inner) or api_is_map(inner):
             p.pb_bad.Push(ty)
             ret "string"
         end
@@ -365,7 +372,7 @@ func api_pb_type(p &: LoApiProj, ty: str, rep &: bool, opt &: bool, depth: int):
         mut r4 := false
         mut o4 := false
         vt := api_pb_type(p, parts.Get(1), r4, o4, depth + 1)
-        if r3 or r4 or str.Equals(kt, "double") or str.Equals(kt, "float") or api_pb_index(p, kt) >= 0:
+        if r3 or r4 or str.StartsWith(vt, "map<") or str.Equals(kt, "double") or str.Equals(kt, "float") or api_pb_index(p, kt) >= 0:
             p.pb_bad.Push(ty)
         end
         ret "map<" + kt + "," + vt + ">"
@@ -386,10 +393,17 @@ func api_pb_type(p &: LoApiProj, ty: str, rep &: bool, opt &: bool, depth: int):
     if st >= 0:
         ret api_pb_struct(p, st, depth)
     end
+    if not api_has(p.enums, t):
+        p.pb_bad.Push(ty)
+    end
     ret "string"
 end
 
 func api_pb_empty(p &: LoApiProj): str:
+    own := api_struct_index(p, "Empty")
+    if own >= 0:
+        ret api_pb_struct(p, own, 0)
+    end
     if api_pb_index(p, "Empty") < 0:
         p.pb_names.Push("Empty")
         p.pb_fields.Push(Vector {} as Vector<str>)
@@ -409,6 +423,177 @@ func api_pb_message_of(p &: LoApiProj, ty: str): str:
         ret api_pb_empty(p)
     end
     ret t
+end
+
+func api_pb_wrap(p &: LoApiProj, ty: str, name: str, field: str): str:
+    if api_struct_index(p, name) >= 0:
+        p.pb_bad.Push(ty)
+        ret "-"
+    end
+    if api_pb_index(p, name) < 0:
+        mut fields := Vector {} as Vector<str>
+        fields.Push(field)
+        p.pb_names.Push(name)
+        p.pb_fields.Push(fields)
+    end
+    ret name
+end
+
+func api_pb_has_upload(p &: LoApiProj, st: int, depth: int): bool:
+    if depth > 8:
+        ret false
+    end
+    mut all := Vector {} as Vector<str>
+    defer all.Free()
+    each f in p.st_ftypes.Get(st):
+        all.Push(f)
+    end
+    each e in p.st_embeds.Get(st):
+        all.Push(e)
+    end
+    each ft in all:
+        bare := str.TrimSuffix(ft, "?")
+        t := api_is_vector(bare) ? api_arg(bare) : bare
+        if lp.IdentEqual(api_short(t), "Upload") or lp.IdentEqual(api_short(t), "بارگذاری"):
+            ret true
+        end
+        sub := api_struct_index(p, t)
+        if sub >= 0 and sub != st and api_pb_has_upload(p, sub, depth + 1):
+            ret true
+        end
+    end
+    ret false
+end
+
+func api_pb_route_in(p &: LoApiProj, c: LoApiCall): str:
+    st := api_struct_index(p, c.input)
+    body := str.Equals(c.method, "POST") or str.Equals(c.method, "PUT") or str.Equals(c.method, "PATCH")
+    if not body or st < 0 or api_pb_has_upload(p, st, 0):
+        ret "-"
+    end
+    ret api_pb_struct(p, st, 0)
+end
+
+func api_pb_route_out(p &: LoApiProj, c: LoApiCall): str:
+    if not c.has_result or api_is_file(c.output):
+        ret "-"
+    end
+    mut rep := false
+    mut opt := false
+    t := api_pb_type(p, c.output, rep, opt, 0)
+    if p.pb_bad.Len() > 0:
+        ret "-"
+    end
+    if str.StartsWith(t, "map<"):
+        p.pb_bad.Push(c.output)
+        ret "-"
+    end
+    message := api_pb_index(p, t) >= 0
+    head := message ? t : str.Upper(str.Substr(t, 0, 1)) + str.Substr(t, 1, t.Len() - 1)
+    if rep:
+        ret api_pb_wrap(p, c.output, head + "List", api_pb_field("items", t, true, false))
+    end
+    if message:
+        ret t
+    end
+    ret api_pb_wrap(p, c.output, head + "Value", api_pb_field("value", t, false, false))
+end
+
+func api_pb_bad_errors(p &: LoApiProj, file: str, line: int, col: int, help: str):
+    each bad in p.pb_bad:
+        api_err(p, file, line, col, help, co.Format1(i18.Tr("E375: '%s' has no protobuf form"), co.ArgStr(bad)))
+    end
+    p.pb_bad.Clear()
+end
+
+func api_pb_routes(p &: LoApiProj):
+    repeat p.calls.Len() in i:
+        c := p.calls.Get(i)
+        if str.Equals(c.method, "rpc") or c.fn.Len() == 0:
+            continue
+        end
+        p.rpc_in.Set(i, api_pb_route_in(p, c))
+        p.rpc_out.Set(i, api_pb_route_out(p, c))
+        api_pb_bad_errors(
+            p,
+            c.file,
+            c.line,
+            c.col,
+            i18.Tr("protobuf carries scalars, structs, Vectors and HashMaps with a scalar key; change the type or take protobuf out of formats in [api]")
+        )
+    end
+end
+
+func api_pb_mount(p &: LoApiProj): str:
+    if not p.pb_http or p.schema.Len() == 0:
+        ret ""
+    end
+    mut text := "    proto_err := api.UseProto(__API_SCHEMA)\n    if proto_err != \"\":\n"
+    text += "        printerrln \"salam: protobuf schema: \" + proto_err\n    end\n"
+    ret text
+end
+
+func api_formats(p &: LoApiProj, v: value.Value):
+    mut items := ""
+    repeat value.ArrayLen(v) in i:
+        e := value.ArrayGet(v, i)
+        if not value.IsString(e):
+            continue
+        end
+        name := str.Lower(value.AsString(e))
+        mut known := false
+        each f in K_API_FORMATS:
+            known = known or str.Equals(f, name)
+        end
+        if not known:
+            api_err(
+                p,
+                api_toml_path(p),
+                api_toml_line(p, "api", "formats"),
+                1,
+                i18.Tr("the formats are json, msgpack, xml, form, csv and protobuf"),
+                co.Format1(i18.Tr("E376: [api] formats has no format named '%s'"), co.ArgStr(value.AsString(e)))
+            )
+            continue
+        end
+        p.pb_http = p.pb_http or str.Equals(name, "protobuf")
+        items += "\t" + name
+    end
+    p.sets.Push("l\tformats" + items)
+end
+
+func api_check_services(p &: LoApiProj):
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut rels := Vector {} as Vector<str>
+    defer rels.Free()
+    each c in p.calls:
+        if not str.Equals(c.method, "rpc") or api_has(rels, c.rel):
+            continue
+        end
+        svc := str.Substr(c.path, 0, str.IndexOf(c.path, "."))
+        repeat names.Len() in i:
+            if str.Equals(names.Get(i), svc):
+                api_err(
+                    p,
+                    c.file,
+                    1,
+                    1,
+                    i18.Tr("an rpc file is one service, named after the file whatever its folder; rename one of the two files or join them"),
+                    co.Format4(
+                        i18.Tr("E364: '%s %s' is answered by both '%s' and '%s'"),
+                        co.ArgStr("rpc"),
+                        co.ArgStr(svc),
+                        co.ArgStr(rels.Get(i)),
+                        co.ArgStr(c.rel)
+                    )
+                )
+                break
+            end
+        end
+        names.Push(svc)
+        rels.Push(c.rel)
+    end
 end
 
 func api_pb_words(s: str): Vector<str>:
@@ -690,6 +875,13 @@ func api_schema_text(p &: LoApiProj): str:
             end
         end
     end
+    repeat p.calls.Len() in ri:
+        r := p.calls.Get(ri)
+        routed := str.Len(p.rpc_in.Get(ri)) > 1 or str.Len(p.rpc_out.Get(ri)) > 1
+        if routed and not str.Equals(r.method, "rpc"):
+            out += "route " + r.method + " " + p.rpc_in.Get(ri) + " " + p.rpc_out.Get(ri) + " " + r.shown + "\n"
+        end
+    end
     repeat p.pb_names.Len() in m:
         out += "message " + p.pb_names.Get(m) + "\n"
         each fl in p.pb_fields.Get(m):
@@ -703,24 +895,37 @@ func api_schema_text(p &: LoApiProj): str:
 end
 
 func api_rpc_schema(p &: LoApiProj):
-    mut has_rpc := false
     each c in p.calls:
         if str.Equals(c.method, "rpc"):
-            has_rpc = true
+            p.has_rpc = true
         end
     end
-    if not has_rpc:
+    if not p.has_rpc and not p.pb_http:
         ret
     end
+    errs0 := p.errors
     repeat p.calls.Len() in i:
         c2 := p.calls.Get(i)
         if str.Equals(c2.method, "rpc"):
             p.rpc_in.Push(api_pb_message_of(p, c2.input))
             p.rpc_out.Push(api_pb_message_of(p, c2.output))
         else:
-            p.rpc_in.Push("")
-            p.rpc_out.Push("")
+            p.rpc_in.Push("-")
+            p.rpc_out.Push("-")
         end
+    end
+    if not p.rpc_grpc:
+        p.pb_bad.Clear()
+    end
+    api_pb_bad_errors(
+        p,
+        pth.PathJoin(p.dir, "salam.toml"),
+        1,
+        1,
+        i18.Tr("gRPC carries scalars, structs, Vectors and HashMaps with a scalar key; change the type or turn grpc off in [rpc] transports")
+    )
+    if p.pb_http:
+        api_pb_routes(p)
     end
     lpath := pth.PathJoin(p.dir, "rpc.lock")
     mut old := ""
@@ -728,23 +933,10 @@ func api_rpc_schema(p &: LoApiProj):
         old = io.ReadFile(lpath)
         api_lock_parse(p, old)
     end
-    errs0 := p.errors
     api_lock_merge(p, lpath)
     p.schema = api_schema_text(p)
-    each bad in p.pb_bad:
-        if not p.rpc_grpc:
-            break
-        end
-        api_err(
-            p,
-            pth.PathJoin(p.dir, "salam.toml"),
-            1,
-            1,
-            i18.Tr("gRPC carries scalars, structs, Vectors and HashMaps with a scalar key; change the type or turn grpc off in [rpc] transports"),
-            co.Format1(i18.Tr("E375: '%s' has no protobuf form"), co.ArgStr(bad))
-        )
-    end
-    if p.build and p.errors == errs0 and (p.rpc_grpc or old.Len() > 0) and not str.Equals(old, p.lock):
+    keep := p.build and p.errors == errs0 and not src.AnyOverlay()
+    if keep and (p.rpc_grpc or p.pb_http or old.Len() > 0) and not str.Equals(old, p.lock):
         if io.WriteFile(lpath, p.lock) < 0:
             api_err(p, lpath, 1, 1, "", co.Format1(i18.Tr("cannot write %s"), co.ArgStr(lpath)))
         end

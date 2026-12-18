@@ -23,6 +23,7 @@ import crypto
 import tls
 import time
 
+const _READ_SIZE := 16384
 const WS_GUID := "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 @en "NONE"
@@ -197,19 +198,7 @@ func _pow2(n: int): i64:
 end
 
 func _xor8(a0: int, b0: int): int:
-    mut a := a0
-    mut b := b0
-    mut r := 0
-    mut p := 1
-    repeat 8:
-        if a % 2 != b % 2:
-            r += p
-        end
-        a /= 2
-        b /= 2
-        p *= 2
-    end
-    ret r
+    ret a0 ^ b0
 end
 
 func _bget(p: void*, i: int): int:
@@ -286,9 +275,12 @@ func _fill(c &: Conn): int:
     if c.bcap - c.blen < 1024:
         _ensure(c, c.bcap + 4096)
     end
-    space := c.bcap - c.blen
+    mut space := c.bcap - c.blen
     if space <= 0:
         ret -1
+    end
+    if space > _READ_SIZE:
+        space = _READ_SIZE
     end
     dst := ((c.buf as i64) + (c.blen as i64)) as void*
     mut n := 0
@@ -474,8 +466,8 @@ func _payload_str(c &: Conn, off: int, plen: int, masked: bool, moff: int): str:
     ret result
 end
 
-func _find_hdr_end(c &: Conn): int:
-    mut i := 0
+func _find_hdr_end(c &: Conn, from: int): int:
+    mut i := from
     until i + 3 < c.blen:
         if _bget(c.buf, i) == 13 and _bget(
             c.buf, i + 1
@@ -490,8 +482,9 @@ end
 func _read_headers(c &: Conn): str:
     mut hdr := ""
     mut going := true
+    mut from := 0
     until going:
-        e := _find_hdr_end(c)
+        e := _find_hdr_end(c, from)
         if e >= 0:
             hdr = _payload_str(c, 0, e + 4, false, 0)
             _consume(c, e + 4)
@@ -500,6 +493,7 @@ func _read_headers(c &: Conn): str:
             if c.blen > 65536:
                 going = false
             else:
+                from = c.blen > 3 ? c.blen - 3 : 0
                 n := _fill(c)
                 if n <= 0:
                     going = false
@@ -530,7 +524,14 @@ func _frame_size(c &: Conn): int:
     if not c.client and masked == 0:
         ret -1
     end
-    if b0 % 16 >= 8 and (b0 / 128 == 0 or plen > 125):
+    opcode := b0 % 16
+    if (b0 & 112) != 0 or (opcode > 2 and opcode < 8) or opcode > 10:
+        ret -1
+    end
+    if opcode >= 8 and (b0 / 128 == 0 or plen > 125):
+        ret -1
+    end
+    if opcode < 8 and (opcode == 0) != c.fragmented:
         ret -1
     end
     if plen == 126:
@@ -546,9 +547,9 @@ func _frame_size(c &: Conn): int:
         mut v := 0 as i64
         repeat 8 in k:
             v = v * 256 + (_bget(c.buf, 2 + k) as i64)
-        end
-        if v < (0 as i64) or v > (c.max_message as i64):
-            ret -1
+            if v > (c.max_message as i64):
+                ret -1
+            end
         end
         plen = v
         hlen = 10
@@ -906,6 +907,7 @@ pub func Poll(c &: Conn, timeout_ms: int): Message:
         ret msg
     end
     start := time.MonoMillis()
+    mut pinged := false
     mut going := true
     until going:
         fsize := _frame_size(c)
@@ -914,14 +916,16 @@ pub func Poll(c &: Conn, timeout_ms: int): Message:
             going = false
         else fsize == 0:
             mut remaining := timeout_ms
+            mut late := false
             if timeout_ms >= 0:
                 spent := (time.MonoMillis() - start) as int
+                late = pinged and spent > timeout_ms
                 remaining = timeout_ms - spent
                 if remaining < 0:
                     remaining = 0
                 end
             end
-            if not _readable(c, remaining):
+            if late or not _readable(c, remaining):
                 msg = Message { kind = TIMEOUT, text = "" }
                 going = false
             else:
@@ -956,10 +960,15 @@ pub func Poll(c &: Conn, timeout_ms: int): Message:
                 hlen += 4
             end
             if opcode == 9:
-                payload := _payload_str(c, hlen, plen, masked, moff)
+                echo := mem.Allocate((plen + 1) as u64)
+                repeat plen in i:
+                    b := _bget(c.buf, hlen + i)
+                    _bput(echo, i, masked ? _xor8(b, _bget(c.buf, moff + (i % 4))) : b)
+                end
                 _consume(c, fsize)
-                _send_frame(c, 10, payload)
-                mem.Free(payload as void*)
+                _send_frame_raw(c, 10, echo, plen)
+                mem.Free(echo)
+                pinged = true
             else opcode == 10:
                 payload := _payload_str(c, hlen, plen, masked, moff)
                 _consume(c, fsize)
@@ -1001,6 +1010,7 @@ pub func Poll(c &: Conn, timeout_ms: int): Message:
                 end
                 _bin_append(c, hlen, plen, masked, moff)
                 _consume(c, fsize)
+                c.fragmented = fin == 0
                 if fin == 1:
                     if c.acc_kind == 2:
                         msg = Message {

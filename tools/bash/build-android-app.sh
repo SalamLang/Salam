@@ -792,6 +792,13 @@ fi
 if uses_host_call salam_host_audio_capture_start || uses_host_call salam_host_audio_play_start; then
     declare_permission MODIFY_AUDIO_SETTINGS
 fi
+if uses_host_call salam_host_files_gallery && ! grep -q 'permission.WRITE_EXTERNAL_STORAGE"' "$MANIFEST"; then
+    awk '{ print } /android.permission.INTERNET/ && !done {
+        print "    <uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" android:maxSdkVersion=\"28\" />"
+        done = 1
+    }' "$MANIFEST" >"$MANIFEST.new"
+    mv "$MANIFEST.new" "$MANIFEST"
+fi
 for name in $PERMS; do
     case $name in
     contacts) declare_permission READ_CONTACTS ;;

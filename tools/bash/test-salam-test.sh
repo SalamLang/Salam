@@ -245,6 +245,17 @@ step test fuzz --fuzz=fuzz_
 step test fuzz --fuzz=nothing_like_this
 step test fuzz --fuzz=fuzz_len --bench
 step test fuzz --fuzztime=soon
+step test fuzz --fuzztime=9999999999999999m
+mkdir fuzzmain
+printf 'func fuzz_any(s: str):\n    testing.AssertTrue(s.Len() >= 0)\nend\n\nfunc fuzz_parts(v: str[]):\n    println v.Len()\nend\n\nfunc main:\n    fuzz_parts(["a"])\nend\n' >fuzzmain/app.salam
+echo 1 >fuzzmain/app.out
+step test fuzzmain/app.salam
+step test fuzzmain/app.salam --fuzz=fuzz_any --fuzztime=10ms
+rm fuzzmain/app.out
+export SALAM_TEST_SEED=9223372036854775807
+"$salam" test fuzzmain/app.salam --fuzz=fuzz_any --fuzztime=0.12345678901234s --verbose >"$work/out.txt" 2>&1
+echo "exit $?"
+grep -o 'seed .*' "$work/out.txt"
 unset SALAM_TEST_SEED
 mkdir cover
 cat >cover/calc.salam <<'EOT'

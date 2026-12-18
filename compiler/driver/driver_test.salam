@@ -1341,18 +1341,18 @@ func fuzz_shell_word(s: str): str:
     ret "'" + str.Replace(s, "'", "'\\''") + "'"
 end
 
-func fuzz_save_input(path: str, name: str, input_file: str, timed_out: bool, out &: str.StringBuilder):
+func fuzz_save_input(path: str, name: str, input_file: str, timed_out: bool, out &: str.StringBuilder): bool:
     if str.Len(input_file) == 0 or not os.Exists(input_file):
-        ret
+        ret true
     end
     raw := os.ReadFile(input_file)
     nl := str.IndexOf(raw, "\n")
     if nl <= 0:
-        ret
+        ret true
     end
     want := parse_int_text(str.Substr(raw, 0, nl))
     if want < 0 or nl + 1 + want > str.Len(raw):
-        ret
+        ret true
     end
     data := str.Substr(raw, nl + 1, want)
     hash := fuzz_hash(data)
@@ -1361,13 +1361,22 @@ func fuzz_save_input(path: str, name: str, input_file: str, timed_out: bool, out
     target_dir := pth.PathJoin(pth.PathJoin(base, "fuzz"), name)
     _mk := os.MkdirAll(target_dir)
     saved := pth.PathJoin(target_dir, hash)
-    if os.WriteFile(saved, data) < 0:
-        ret
+    if os.WriteFile(saved, data) != str.Len(data) or os.FileSize(saved) != str.Len(data) as i64:
+        str.BufAppend(
+            out,
+            "    " + co.Format2(
+                i18.Tr("fuzz: cannot save the failing input as %s; it is kept in %s"),
+                co.ArgStr(saved),
+                co.ArgStr(input_file)
+            ) + "\n"
+        )
+        ret false
     end
     head := timed_out ? "fuzz: the input that timed out is saved as %s" : "fuzz: the input that crashed is saved as %s"
     str.BufAppend(out, "    " + co.Format1(i18.Tr(head), co.ArgStr(saved)) + "\n")
     cmd := "salam test " + fuzz_shell_word(path) + " " + fuzz_shell_word("--run=" + name + "/" + hash)
     str.BufAppend(out, "    " + co.Format1(i18.Tr("fuzz: rerun it with: %s"), co.ArgStr(cmd)) + "\n")
+    ret true
 end
 
 func run_test_exe(
@@ -2602,6 +2611,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
     )
     src.SetOverlay(vpath, harness)
     fuzzing := str.Len(opt.test_fuzz) > 0
+    mut input_saved := true
     mut timeout := ex.timeout_ms > 0 ? ex.timeout_ms : opt.timeout_ms
     if fuzzing:
         timeout = (fuzz_time_ns(opt) / 1000000) as int + (opt.timeout_ms > 0 ? opt.timeout_ms : 60000)
@@ -2746,7 +2756,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
             gone := crashed_test(tf, opt.test_format, res.stdout)
             if str.Len(gone) > 0:
                 why := crash_text(res)
-                fuzz_save_input(path, gone, opt.test_fuzz_input, false, all_out)
+                input_saved = fuzz_save_input(path, gone, opt.test_fuzz_input, false, all_out)
                 if teamcity:
                     str.BufAppend(
                         all_out,
@@ -2768,7 +2778,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
             if str.Len(still) > 0:
                 why := timed_out ? "timed out" : "could not start"
                 if fuzzing and timed_out:
-                    fuzz_save_input(path, still, opt.test_fuzz_input, true, all_out)
+                    input_saved = fuzz_save_input(path, still, opt.test_fuzz_input, true, all_out)
                 end
                 if teamcity:
                     str.BufAppend(
@@ -2793,7 +2803,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
             res.status.code = bad_tests > 0 ? 1 : 0
         end
     end
-    if fuzzing:
+    if fuzzing and input_saved:
         _rmf := os.Remove(opt.test_fuzz_input)
     end
     out_text := str.BufStr(all_out)
@@ -2958,7 +2968,11 @@ func run_worker():
                 cmd.Arg(fl)
             end
             flags.Free()
-            res := process.RunCommand(cmd, "", parent_timeout(g_rt_opt.timeout_ms))
+            mut limit := g_rt_opt.timeout_ms
+            if limit > 0 and str.Len(g_rt_opt.test_fuzz) > 0:
+                limit += (fuzz_time_ns(g_rt_opt) / 1000000) as int
+            end
+            res := process.RunCommand(cmd, "", parent_timeout(limit))
             cmd.Free()
             rep := read_report(report)
             mut status := rep.status
@@ -4109,9 +4123,21 @@ pub func TestOne(opt &: Dr): int:
         each bf in tf.benches:
             rest.Push(bf)
         end
-        if target.Len() == 0 or (tf.has_main and not inline_ok):
+        if target.Len() == 0:
             write_report(opt, "nomatch", 0, 0, 0, "no fuzz function")
             ret 0
+        end
+        if tf.has_main and not inline_ok:
+            io.EPrintln(
+                co.Format1(
+                    i18.Tr(
+                        "salam test: %s is run as a program with a golden file, so its fuzz functions cannot run"
+                    ),
+                    co.ArgStr(path)
+                )
+            )
+            write_report(opt, "fail", 0, 0, 1, "a fuzz function in a program with a golden file")
+            ret 2
         end
         tf.fns = target
         tf.others = rest

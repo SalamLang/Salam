@@ -684,8 +684,10 @@ fuzz fuzz_parse_number: 11235 inputs, 2 seed files, seed 482913007
 ```
 
 Commit the file with the fix: from then on a plain `salam test` runs it with
-the other seeds. The seed is printed so that `SALAM_TEST_SEED=<n>` repeats the
-same inputs. A fuzz function that calls `testing.Skip` rejects that input: it
+the other seeds. To repeat a failure, use the printed
+command. `SALAM_TEST_SEED=<n>` with the printed seed generates the same inputs
+again only while the files in the corpus are the same, because they are what
+gets mutated. A fuzz function that calls `testing.Skip` rejects that input: it
 is counted as skipped in the last line and the run goes on.
 `--format=json`, `junit` and `teamcity` report a fuzz test like any other test,
 and `teamcity` adds a `buildStatisticValue` with the number of inputs.

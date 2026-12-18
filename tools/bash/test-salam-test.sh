@@ -222,6 +222,55 @@ step test bench --bench --benchtime=soon
 mkdir prop
 printf 'func test_prop():\n    testing.Property("always false", 20, (_k: int):\n        ret testing.GenInt(0, 9) > 100\n    end)\nend\n' >prop/prop_test.salam
 step test prop
+mkdir -p fuzz/testdata/fuzz/fuzz_len
+{
+    printf 'func test_plain():\n    testing.AssertTrue(true)\nend\n\n'
+    printf 'func fuzz_len(s: str):\n    testing.AssertTrue(s.Len() < 12)\nend\n'
+} >fuzz/len_test.salam
+printf 'abc' >fuzz/testdata/fuzz/fuzz_len/short
+printf 'func fuzz_pop(s: str):\n    mut v := Vector {} as Vector<int>\n    defer v.Free()\n    if s.Len() > 3:\n        _x := v.Pop()\n    end\nend\n' >fuzz/pop_test.salam
+step test fuzz
+step test fuzz/len_test.salam --verbose
+export SALAM_TEST_SEED=42
+step test fuzz --fuzz=fuzz_len --fuzztime=60s
+step test fuzz/len_test.salam --verbose
+step test fuzz/len_test.salam --run=fuzz_len/short
+step test fuzz/len_test.salam --format=json
+step test fuzz/len_test.salam --backend=vm
+step test fuzz --fuzz=fuzz_pop --fuzztime=60s
+step test fuzz/pop_test.salam
+step test fuzz --fuzz=fuzz_pop --fuzztime=60s --backend=vm
+ls fuzz/testdata/fuzz/fuzz_pop
+step test fuzz --fuzz=fuzz_
+step test fuzz --fuzz=nothing_like_this
+step test fuzz --fuzz=fuzz_len --bench
+step test fuzz --fuzztime=soon
+step test fuzz --fuzztime=9999999999999999m
+mkdir fuzzmain
+cat >fuzzmain/app.salam <<'EOT'
+import testing
+
+func fuzz_any(s: str):
+    testing.AssertTrue(s.Len() >= 0)
+end
+
+func fuzz_parts(v: str[]):
+    println v.Len()
+end
+
+func main:
+    fuzz_parts(["a"])
+end
+EOT
+echo 1 >fuzzmain/app.out
+step test fuzzmain/app.salam
+step test fuzzmain/app.salam --fuzz=fuzz_any --fuzztime=10ms
+rm fuzzmain/app.out
+export SALAM_TEST_SEED=9223372036854775807
+"$salam" test fuzzmain/app.salam --fuzz=fuzz_any --fuzztime=0.12345678901234s --verbose >"$work/out.txt" 2>&1
+echo "exit $?"
+grep -o 'seed .*' "$work/out.txt"
+unset SALAM_TEST_SEED
 mkdir cover
 cat >cover/calc.salam <<'EOT'
 pub func clamp(x: int, lo: int, hi: int): int:
@@ -337,6 +386,20 @@ cat >bench/جمع_test.salam <<'EOT'
 پایان
 EOT
 stepb test bench --bench
+mkdir -p fuzz/testdata/fuzz/فازینگ\ طول
+cat >fuzz/طول_test.salam <<'EOT'
+// زبان: فارسی
+تابع فازینگ طول(م: رشته):
+    آزمایش.ادعای درستی(م.طول() کوچکتر 12)
+پایان
+EOT
+printf 'سلام' >'fuzz/testdata/fuzz/فازینگ طول/سلام'
+step test fuzz --verbose
+export SALAM_TEST_SEED=42
+step test fuzz '--fuzz=فازینگ طول' --fuzztime=60s
+unset SALAM_TEST_SEED
+ls 'fuzz/testdata/fuzz/فازینگ طول'
+step test fuzz
 cd "$work" || exit 1
 mkdir empty
 step test empty

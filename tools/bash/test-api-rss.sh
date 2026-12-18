@@ -197,6 +197,13 @@ expect='"field":"by"'
 kind "embedded field missing" 422 POST /trips "{$trip}"
 expect='"field":"days[0].leg.city"'
 kind "nested field missing" 422 POST /trips '{"by":"n","first":{"city":"c"},"days":[{"leg":{}}]}'
+loads='"loads":["Empty",{"Box":{"label":"a","marks":["x","y"]}}],"by_door":{"left":{"Box":{"label":"b","marks":[]}}}'
+expect='"none seen, empty, a x+y+seen, left b seen"'
+kind "enum payloads" 200 POST /trips "{\"by\":\"n\",\"first\":{\"city\":\"c\"},$loads}"
+expect='"c x+seen, empty, a x+y+seen, left b seen"'
+kind "enum payload replaces a default" 200 POST /trips "{\"by\":\"n\",\"first\":{\"city\":\"c\"},\"cargo\":{\"Box\":{\"label\":\"c\",\"marks\":[\"x\"]}},$loads}"
+expect='"field":"loads[0].Box.marks"'
+kind "enum payload not complete" 422 POST /trips '{"by":"n","first":{"city":"c"},"loads":[{"Box":{"label":"a"}}]}'
 expect='"field":"days[0].Origin"'
 kind "nested embed missing" 422 POST /trips '{"by":"n","first":{"city":"c"},"days":[{"leg":{"city":"c"}}]}'
 stop

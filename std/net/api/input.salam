@@ -39,6 +39,8 @@ const _K_ENUM := 8
 
 const _K_CHAR := 9
 
+const _K_CASE := 10
+
 const _FROM_PATH := 1
 
 const _FROM_QUERY := 2
@@ -76,6 +78,7 @@ struct _Def:
     pub props: Vector<_Prop> = Vector {}
     pub vals: Vector<str> = Vector {}
     pub is_enum: bool = false
+    pub is_case: bool = false
     pub rules: Vector<_Rule> = Vector {}
 end
 
@@ -406,6 +409,7 @@ func _parse_node(sc &: _Schema, s: str, n: int, p: int): int:
             nd.def = d
             nd.kind = _K_OBJ
             if sc.defs.Get(d).is_enum: nd.kind = _K_ENUM end
+            if sc.defs.Get(d).is_case: nd.kind = _K_CASE end
         end
         ret _push_node(sc, nd)
     end
@@ -514,10 +518,7 @@ func _parse_rules(d &: _Def, s: str, n: int, p: int):
     end
 end
 
-func _parse_def(sc &: _Schema, di: int, s: str, n: int, p: int):
-    mut d := sc.defs.Get(di)
-    d.title = _str_at(s, n, _find(s, n, p, "title"))
-    if d.title.Len() == 0: d.title = d.name end
+func _parse_members(sc &: _Schema, d &: _Def, s: str, n: int, p: int):
     en := _find(s, n, p, "enum")
     if en >= 0:
         its := _items(s, n, en)
@@ -536,6 +537,20 @@ func _parse_def(sc &: _Schema, di: int, s: str, n: int, p: int):
         end
         ks.Free()
     end
+end
+
+func _parse_def(sc &: _Schema, di: int, s: str, n: int, p: int):
+    mut d := sc.defs.Get(di)
+    d.title = _str_at(s, n, _find(s, n, p, "title"))
+    if d.title.Len() == 0: d.title = d.name end
+    _parse_members(sc, d, s, n, p)
+    if d.is_case:
+        arms := _items(s, n, _find(s, n, p, "oneOf"))
+        each arm in arms:
+            _parse_members(sc, d, s, n, arm)
+        end
+        arms.Free()
+    end
     _parse_rules(d, s, n, p)
     sc.defs.Set(di, d)
 end
@@ -548,7 +563,7 @@ func _parse_schema(env: str): _Schema:
     defer ks.Free()
     each k in ks:
         body := _value_after_key(env, n, k)
-        sc.defs.Push(_Def { name = _str_at(env, n, k), is_enum = _find(env, n, body, "enum") >= 0 })
+        sc.defs.Push(_Def { name = _str_at(env, n, k), is_enum = _find(env, n, body, "enum") >= 0, is_case = _find(env, n, body, "oneOf") >= 0 })
     end
     repeat ks.Len() in i:
         _parse_def(sc, i, env, n, _value_after_key(env, n, ks.Get(i)))
@@ -801,6 +816,41 @@ func _free_mems(v &: Vector<_Mem>):
     v.Free()
 end
 
+func _check_case(c: _Call*, sc: _Schema*, di: int, s: str, a: int, e: int, path: str, np: str, req: Vector<str>, depth: int):
+    d := sc.defs.Get(di)
+    mut mems := Vector {} as Vector<_Mem>
+    defer _free_mems(mems)
+    if _members(s, e, a, mems) < 0 or mems.Len() != 1:
+        _fault(c, path, "type", "")
+        ret
+    end
+    m := mems.Get(0)
+    pi := _prop_index(d, m.key)
+    if pi < 0:
+        f := _path_join(path, m.key)
+        _fault(c, f, "unknown", "")
+        mem.Free(f as void*)
+        ret
+    end
+    pr := d.props.Get(pi)
+    f := _path_join(path, pr.name)
+    n2 := _path_join(np, pr.name)
+    mut need := req.Copy()
+    mut own := Vector {} as Vector<str>
+    each ip in sc.defs.Get(sc.nodes.Get(pr.node).def).props:
+        if not sc.nodes.Get(ip.node).nullable:
+            key := _path_join(n2, ip.name)
+            own.Push(key)
+            need.Push(key)
+        end
+    end
+    _check_val(c, sc, pr.node, s, m.a, m.b, f, n2, need, depth + 1)
+    need.Free()
+    _free_strs(own)
+    mem.Free(f as void*)
+    mem.Free(n2 as void*)
+end
+
 func _check_val(c: _Call*, sc: _Schema*, ni: int, s: str, a: int, e: int, path: str, np: str, req: Vector<str>, depth: int):
     nd := sc.nodes.Get(ni)
     ch := _byte(s, a)
@@ -829,7 +879,9 @@ func _check_val(c: _Call*, sc: _Schema*, ni: int, s: str, a: int, e: int, path: 
         if ch != 45 and (ch < 48 or ch > 57): _fault(c, path, "type", "") end
     else k == _K_BOOL:
         if ch != 116 and ch != 102: _fault(c, path, "type", "") end
-    else k == _K_ENUM:
+    else k == _K_CASE and ch == 123:
+        _check_case(c, sc, nd.def, s, a, e, path, np, req, depth)
+    else k == _K_ENUM or k == _K_CASE:
         if ch != 34:
             _fault(c, path, "type", "")
         else:
@@ -1037,7 +1089,7 @@ func _coerce(sc: _Schema*, ni: int, v: str, ok &: bool): str:
     if ni < 0: ret _quote(v) end
     nd := sc.nodes.Get(ni)
     k := nd.kind
-    if k == _K_STR or k == _K_CHAR or k == _K_ENUM or k == _K_ANY: ret _quote(v) end
+    if k == _K_STR or k == _K_CHAR or k == _K_ENUM or k == _K_CASE or k == _K_ANY: ret _quote(v) end
     if k == _K_INT or k == _K_NUM:
         t := str.ToEnglishDigits(v)
         n := t.Len()
@@ -1307,10 +1359,14 @@ func _item_node(sc: _Schema*, ni: int): int:
     ret nd.kind == _K_ARR or nd.kind == _K_MAP ? nd.item : -1
 end
 
+func _has_props(nd: _Node): bool:
+    ret nd.def >= 0 and (nd.kind == _K_OBJ or nd.kind == _K_CASE)
+end
+
 func _key_node(sc: _Schema*, ni: int, key: str): int:
     if ni < 0: ret -1 end
     nd := sc.nodes.Get(ni)
-    if nd.kind != _K_OBJ or nd.def < 0: ret -1 end
+    if not _has_props(nd): ret -1 end
     pi := _prop_index(sc.defs.Get(nd.def), key)
     ret pi < 0 ? -1 : sc.defs.Get(nd.def).props.Get(pi).node
 end
@@ -1401,7 +1457,7 @@ func _named_into(b &: str.StringBuilder, sc: _Schema*, ni: int, s: str, a: int, 
         str.BufAppendChar(b, 93)
         ret
     end
-    if c != 123 or (nd.kind != _K_MAP and (nd.kind != _K_OBJ or nd.def < 0)):
+    if c != 123 or (nd.kind != _K_MAP and not _has_props(nd)):
         _span_into(b, s, a, e)
         ret
     end
@@ -1413,7 +1469,7 @@ func _named_into(b &: str.StringBuilder, sc: _Schema*, ni: int, s: str, a: int, 
         ve := _val_end(s, e, vs, depth + 1)
         if i > 0: str.BufAppendChar(b, 44) end
         key := _unq(s, k, _str_end(s, e, k))
-        pi := nd.kind == _K_OBJ ? _prop_index(sc.defs.Get(nd.def), key) : -1
+        pi := _has_props(nd) ? _prop_index(sc.defs.Get(nd.def), key) : -1
         if pi >= 0:
             pr := sc.defs.Get(nd.def).props.Get(pi)
             _jkey(b, pr.name)

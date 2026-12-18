@@ -247,6 +247,10 @@ omit_empty = false
   code keeps `snake_case` and a JavaScript client gets `camelCase`. Only
   struct fields are renamed; the keys of a `HashMap` are data and stay as
   they are.
+- An enum that carries data is written as `encoding/json` writes it, the case
+  name with its fields (`{"Rect": {"w": 2, "h": 3}}`) or only the name of a
+  case without fields (`"Dot"`). It may be a field of an input or an output,
+  and the OpenAPI document lists its cases under `oneOf`.
 - Errors have their own fixed shape (section 7), whatever the envelope.
 
 ## 3. Routes

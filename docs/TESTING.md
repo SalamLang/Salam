@@ -614,7 +614,9 @@ Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
 `testing.AssertGolden(name, got)` (Persian `ادعای خروجی مرجع`) compares `got`
 with the file `testdata/<name>.golden` in the directory of the test file, and
 prints a line diff when they differ. `name` may contain `/` to use
-subdirectories of `testdata`. Run the tests with `SALAM_TEST_UPDATE=1`
+subdirectories of `testdata`. A name that starts with `/`, has a `..` part,
+or contains `\` or `:` is a failure, so a test never reads or writes a file
+outside `testdata`. Run the tests with `SALAM_TEST_UPDATE=1`
 (what `salam test --update` sets) to write the files instead; review the
 change with `git diff` and commit the files with the test.
 
@@ -803,6 +805,8 @@ KEEP=1 sh tools/ci/sanitize.sh --salam ./salam          # keep the build folders
 ```
 
 Programs in `tools/ci/sanitize-clean.txt` must report nothing, leaks included.
+Their stdout and stderr together must match the `.out` file, as in
+`run-tests.sh`; sanitizer reports go to a separate log.
 Programs in `tools/ci/sanitize-leaky.txt` leak today, so they run with leak
 detection off and still fail on a memory error or a wrong output; when one is
 fixed it moves to the clean list. To reproduce a single failure, build the

@@ -17,6 +17,12 @@ import image
 import math
 import mem
 
+const _ALL_PAIRS := 48
+
+const _NEAREST := 24
+
+const _MOST_CENTERS := 1024
+
 struct _Center:
     pub x: f64 = 0.0
     pub y: f64 = 0.0
@@ -57,6 +63,13 @@ struct _Fit:
     pub bx: f64 = 0.0
     pub by: f64 = 0.0
     pub score: f64 = 9999.0
+end
+
+struct _Pick:
+    pub i: int = -1
+    pub j: int = -1
+    pub k: int = -1
+    pub score: f64 = -1.0
 end
 
 inline func _bin(s &: _Scan, x: int, y: int): bool:
@@ -901,6 +914,80 @@ func _try_triple(s &: _Scan, a: _Center, b: _Center, c: _Center, out &: Decoded)
     ret done
 end
 
+func _consider(s &: _Scan, p &: _Pick, i: int, j: int, k: int):
+    sc := _triple_score(s.centers.Get(i), s.centers.Get(j), s.centers.Get(k))
+    if sc >= 0.0 and (p.score < 0.0 or sc < p.score):
+        p.score = sc
+        p.i = i
+        p.j = j
+        p.k = k
+    end
+end
+
+func _nearest(s &: _Scan, ids &: Vector<int>, at: int, near &: Vector<int>, dist &: Vector<f64>):
+    near.Clear()
+    dist.Clear()
+    mut farthest := 1.0e300
+    c := s.centers.Get(at)
+    each id in ids:
+        o := s.centers.Get(id)
+        alike := o.size <= c.size * 2.5 and c.size <= o.size * 2.5
+        d := (o.x - c.x) * (o.x - c.x) + (o.y - c.y) * (o.y - c.y)
+        full := near.Len() >= _NEAREST
+        if id != at and alike and d < farthest:
+            if not full:
+                near.Push(id)
+                dist.Push(d)
+            end
+            mut q := near.Len() - 1
+            until q > 0 and dist.Get(q - 1) > d:
+                near.Set(q, near.Get(q - 1))
+                dist.Set(q, dist.Get(q - 1))
+                q--
+            end
+            near.Set(q, id)
+            dist.Set(q, d)
+            if near.Len() >= _NEAREST: farthest = dist.Get(dist.Len() - 1) end
+        end
+    end
+end
+
+func _best_triple(s &: _Scan, ids &: Vector<int>): _Pick:
+    mut p := _Pick {}
+    n := ids.Len()
+    if n <= _ALL_PAIRS:
+        repeat n in i:
+            mut j := i + 1
+            until j < n:
+                mut k := j + 1
+                until k < n:
+                    _consider(s, p, ids.Get(i), ids.Get(j), ids.Get(k))
+                    k++
+                end
+                j++
+            end
+        end
+        ret p
+    end
+    mut near := Vector {} as Vector<int>
+    mut dist := Vector {} as Vector<f64>
+    repeat n in i:
+        id := ids.Get(i)
+        _nearest(s, ids, id, near, dist)
+        m := near.Len()
+        repeat m in a:
+            mut b := a + 1
+            until b < m:
+                _consider(s, p, id, near.Get(a), near.Get(b))
+                b++
+            end
+        end
+    end
+    near.Free()
+    dist.Free()
+    ret p
+end
+
 func _detect(s &: _Scan, out &: Decoded): bool:
     _find_centers(s)
     n := s.centers.Len()
@@ -909,46 +996,26 @@ func _detect(s &: _Scan, out &: Decoded): bool:
     repeat n in i:
         if s.centers.Get(i).count >= 2: strong++ end
     end
-    mut min_count := 1
-    if strong >= 3: min_count = 2 end
+    min_count := strong >= 3 ? 2 : 1
+    mut ids := Vector {} as Vector<int>
+    mut found := false
     repeat 3:
-        mut bi := -1
-        mut bj := -1
-        mut bk := -1
-        mut best := -1.0
+        ids.Clear()
         repeat n in i:
-            ci := s.centers.Get(i)
-            if ci.count >= min_count:
-                mut j := i + 1
-                until j < n:
-                    cj := s.centers.Get(j)
-                    if cj.count >= min_count:
-                        mut k := j + 1
-                        until k < n:
-                            ck := s.centers.Get(k)
-                            if ck.count >= min_count:
-                                sc := _triple_score(ci, cj, ck)
-                                if sc >= 0.0 and (best < 0.0 or sc < best):
-                                    best = sc
-                                    bi = i
-                                    bj = j
-                                    bk = k
-                                end
-                            end
-                            k++
-                        end
-                    end
-                    j++
-                end
-            end
+            if s.centers.Get(i).count >= min_count and ids.Len() < _MOST_CENTERS: ids.Push(i) end
         end
-        if best < 0.0 or bi < 0 or bj < 0 or bk < 0: ret false end
-        if _try_triple(s, s.centers.Get(bi), s.centers.Get(bj), s.centers.Get(bk), out): ret true end
-        mut c := s.centers.Get(bi)
+        p := _best_triple(s, ids)
+        if p.score < 0.0 or p.i < 0 or p.j < 0 or p.k < 0: break end
+        if _try_triple(s, s.centers.Get(p.i), s.centers.Get(p.j), s.centers.Get(p.k), out):
+            found = true
+            break
+        end
+        mut c := s.centers.Get(p.i)
         c.count = -1
-        s.centers.Set(bi, c)
+        s.centers.Set(p.i, c)
     end
-    ret false
+    ids.Free()
+    ret found
 end
 
 func _scan_free(s &: _Scan):

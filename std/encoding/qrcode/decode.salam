@@ -15,6 +15,14 @@ package qrcode
 
 import str
 
+const _ANY := 0
+
+const _LATIN := 1
+
+const _UTF8 := 2
+
+const _OTHER := 3
+
 @en "Point"
 @fa "نقطه"
 pub struct Point:
@@ -64,6 +72,7 @@ end
 struct _Bits:
     pub data: Vector<int> = Vector {}
     pub pos: int = 0
+    pub over: bool = false
 end
 
 func _bits_left(r &: _Bits): int:
@@ -78,6 +87,7 @@ func _bits_read(r &: _Bits, n: int): int:
             v = (v << 1) | bit
         else:
             v <<= 1
+            r.over = true
         end
         r.pos++
     end
@@ -251,6 +261,13 @@ func _utf8_valid(b &: Vector<u8>): bool:
             ret false
         end
         if i + extra >= n and extra > 0: ret false end
+        if extra > 1:
+            second := b.Get(i + 1) as int
+            if c == 0xE0 and second < 0xA0: ret false end
+            if c == 0xED and second > 0x9F: ret false end
+            if c == 0xF0 and second < 0x90: ret false end
+            if c == 0xF4 and second > 0x8F: ret false end
+        end
         repeat extra in q:
             if ((b.Get(i + 1 + q) as int) & 0xC0) != 0x80: ret false end
         end
@@ -259,10 +276,47 @@ func _utf8_valid(b &: Vector<u8>): bool:
     ret true
 end
 
-func _flush_bytes(sb &: str.StringBuilder, b &: Vector<u8>, latin: bool):
+func _charset(eci: int): int:
+    if eci == 1 or eci == 3: ret _LATIN end
+    if eci == 26 or eci == 27 or eci == 170: ret _UTF8 end
+    ret _OTHER
+end
+
+func _split_fields(b &: Vector<u8>, start: int):
     n := b.Len()
-    if n == 0: ret end
-    if latin or not _utf8_valid(b):
+    mut from_at := start
+    mut to_at := start
+    until from_at < n:
+        mut c := b.Get(from_at)
+        if c == (37 as u8):
+            if from_at + 1 < n and b.Get(from_at + 1) == (37 as u8):
+                from_at++
+            else:
+                c = 29 as u8
+            end
+        end
+        b.Set(to_at, c)
+        from_at++
+        to_at++
+    end
+    until b.Len() > to_at:
+        _last := b.Pop()
+    end
+end
+
+func _flush_bytes(sb &: str.StringBuilder, b &: Vector<u8>, charset: int): bool:
+    n := b.Len()
+    if n == 0: ret true end
+    mut ascii := true
+    repeat n in i:
+        c := b.Get(i) as int
+        if c == 0: ret false end
+        if c > 127: ascii = false end
+    end
+    if charset == _OTHER and not ascii: ret false end
+    valid := ascii or (charset != _LATIN and _utf8_valid(b))
+    if charset == _UTF8 and not valid: ret false end
+    if not valid:
         repeat n in i:
             str.BufAppendCp(sb, b.Get(i) as int)
         end
@@ -289,6 +343,7 @@ func _flush_bytes(sb &: str.StringBuilder, b &: Vector<u8>, latin: bool):
         end
     end
     b.Clear()
+    ret true
 end
 
 func _parse_data(data &: Vector<int>, version: int, text &: str): bool:
@@ -296,7 +351,8 @@ func _parse_data(data &: Vector<int>, version: int, text &: str): bool:
     r.data = data.Copy()
     mut sb := str.NewBuilder()
     mut bytes := Vector {} as Vector<u8>
-    mut latin := false
+    mut charset := _ANY
+    mut fnc1 := false
     mut ok := true
     mut done := false
     until not done and _bits_left(r) >= 4:
@@ -329,6 +385,7 @@ func _parse_data(data &: Vector<int>, version: int, text &: str): bool:
                 break
             end
             2:
+                start := bytes.Len()
                 mut n := _bits_read(r, _count_bits(2, version))
                 until n >= 2:
                     v := _bits_read(r, 11)
@@ -342,18 +399,22 @@ func _parse_data(data &: Vector<int>, version: int, text &: str): bool:
                     if v >= 45: ok = false end
                     bytes.Push(_ALNUM[v % 45] as u8)
                 end
+                if fnc1: _split_fields(bytes, start) end
                 break
             end
             4:
                 n := _bits_read(r, _count_bits(4, version))
-                if n * 8 > _bits_left(r): ok = false end
+                if n * 8 > _bits_left(r):
+                    ok = false
+                    break
+                end
                 repeat n:
                     bytes.Push(_bits_read(r, 8) as u8)
                 end
                 break
             end
             7:
-                _flush_bytes(sb, bytes, latin)
+                ok = _flush_bytes(sb, bytes, charset)
                 first := _bits_read(r, 8)
                 mut eci := first
                 if (first & 0x80) == 0:
@@ -363,7 +424,7 @@ func _parse_data(data &: Vector<int>, version: int, text &: str): bool:
                 else:
                     eci = ((first & 0x1F) << 16) | _bits_read(r, 16)
                 end
-                latin = eci == 1 or eci == 3
+                charset = _charset(eci)
                 break
             end
             8:
@@ -371,7 +432,7 @@ func _parse_data(data &: Vector<int>, version: int, text &: str): bool:
                 if version >= 10: cc = 10 end
                 if version >= 27: cc = 12 end
                 n := _bits_read(r, cc)
-                _flush_bytes(sb, bytes, latin)
+                ok = _flush_bytes(sb, bytes, charset)
                 repeat n:
                     _kanji := _bits_read(r, 13)
                     str.BufAppendCp(sb, 0xFFFD)
@@ -383,10 +444,12 @@ func _parse_data(data &: Vector<int>, version: int, text &: str): bool:
                 break
             end
             5:
+                fnc1 = true
                 break
             end
             9:
                 _app := _bits_read(r, 8)
+                fnc1 = true
                 break
             end
             else:
@@ -394,9 +457,10 @@ func _parse_data(data &: Vector<int>, version: int, text &: str): bool:
                 done = true
             end
         end
+        if r.over: ok = false end
         if not ok: done = true end
     end
-    _flush_bytes(sb, bytes, latin)
+    if ok: ok = _flush_bytes(sb, bytes, charset) end
     bytes.Free()
     r.data.Free()
     if ok:
@@ -458,7 +522,7 @@ pub func DecodeCode(code: Code): Decoded:
     if s <= 0 or code.modules.Len() != s * s: ret out end
     mut g := _grid_new(s)
     repeat s * s in i:
-        g.mods.Set(i, code.modules.Get(i))
+        g.mods.Set(i, code.modules.Get(i) == (0 as u8) ? 0 as u8 : 1 as u8)
     end
     _decode_grid(g, out)
     g.mods.Free()

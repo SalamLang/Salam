@@ -1,5 +1,6 @@
 const path = require("node:path");
 const stub = require(path.join(__dirname, "dom_stub.js"));
+require(path.join(__dirname, "camera_stub.js"));
 
 delete globalThis.EventSource;
 globalThis.WebSocket = class extends EventTarget {

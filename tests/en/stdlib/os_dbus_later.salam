@@ -1,0 +1,444 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import os.dbus
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import mem
+    import os
+    import str
+    import thread
+    import time
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func socket(domain: int, kind: int, protocol: int): int
+        func bind(fd: int, addr: void*, size: u32): int
+        func listen(fd: int, backlog: int): int
+        func accept(fd: int, addr: void*, size: void*): int
+        func shutdown(fd: int, side: int): int
+        func close(fd: int): int
+        func read(fd: int, buf: void*, n: u64): i64
+        func write(fd: int, buf: void*, n: u64): i64
+    end
+end
+
+mut passed := 0
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    mut listener := -1
+    mut bus := dbus.Bus {}
+    mut seen := Vector {} as Vector<int>
+    mut ended := 0 as i64
+    mut again := 0
+    mut rounds := 0
+    mut enough := false
+end
+
+func check(name: str, ok: bool):
+    if ok:
+        passed++
+    else:
+        println "FAIL", name
+    end
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    func read_bytes(fd: int, n: int, out &: Vector<u8>): bool:
+        buf := mem.MustAllocateZeroed(1 as u64) as u8*
+        defer mem.Free(buf as void*)
+        repeat n:
+            if read(fd, buf as void*, 1 as u64) != 1:
+                ret false
+            end
+            out.Push(buf[0])
+        end
+        ret true
+    end
+
+    func read_line(fd: int): bool:
+        mut line := Vector {} as Vector<u8>
+        defer line.Free()
+        until read_bytes(fd, 1, line):
+            if line.Get(line.Len() - 1) == (10 as u8):
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func word(v: Vector<u8>, at: int): int:
+        a := v.Get(at) as int
+        b := v.Get(at + 1) as int
+        ret a + b * 256
+    end
+
+    func send(fd: int, m &: dbus.Message):
+        m.serial = 9 as u32
+        try:
+            data := try dbus.EncodeMessage(m)
+            defer data.Free()
+            n := data.Len()
+            buf := mem.MustAllocateZeroed(n as u64) as u8*
+            defer mem.Free(buf as void*)
+            repeat n in i:
+                buf[i] = data.Get(i)
+            end
+            _n := write(fd, buf as void*, n as u64)
+        catch e:
+            println "FAIL encode", e.message
+        end
+        dbus.FreeMessage(m)
+    end
+
+    func say(fd: int, serial: u32, text: str, sender: str):
+        mut m := dbus.Message { kind = dbus.MessageKind.MethodReturn, reply_serial = serial }
+        if sender != "":
+            m.sender = str.Clone(sender)
+        end
+        m.body.Push(dbus.String(text))
+        send(fd, m)
+    end
+
+    func refuse(fd: int, serial: u32, name: str):
+        mut m := dbus.Message { kind = dbus.MessageKind.ErrorReply, reply_serial = serial }
+        m.error_name = str.Clone(name)
+        m.body.Push(dbus.String("not for you"))
+        send(fd, m)
+    end
+
+    func answer(fd: int, m: dbus.Message, held &: Vector<u32>): bool:
+        switch m.member:
+            "Hello": say(fd, m.serial, ":1.7", "") break end
+            "Boom": refuse(fd, m.serial, "org.freedesktop.DBus.Error.AccessDenied") break end
+            "Gone": refuse(fd, m.serial, "org.freedesktop.DBus.Error.NoReply") break end
+            "Hold": held.Push(m.serial) break end
+            "Release":
+                repeat held.Len() in i:
+                    say(fd, held.Get(held.Len() - 1 - i), "late", "")
+                    mut tick := dbus.NewSignal("/a", "a.b", "Tick")
+                    send(fd, tick)
+                end
+                held.Clear()
+                say(fd, m.serial, "released", "")
+                break
+            end
+            "Liar":
+                say(fd, m.serial, "from a stranger", ":1.66")
+                say(fd, m.serial, "from the owner", ":1.9")
+                say(fd, m.serial, "once more", ":1.9")
+                break
+            end
+            "Bye": ret false end
+            else: say(fd, m.serial, "one text", "") end
+        end
+        ret true
+    end
+
+    func talk(fd: int):
+        mut held := Vector {} as Vector<u32>
+        mut going := read_line(fd)
+        if going:
+            _n := write(fd, "OK 1234\r\n" as void*, 9 as u64)
+            going = read_line(fd)
+        end
+        until going:
+            mut data := Vector {} as Vector<u8>
+            going = read_bytes(fd, 16, data)
+            if going:
+                going = read_bytes(fd, (word(data, 12) + 7) / 8 * 8 + word(data, 4), data)
+            end
+            if going:
+                try:
+                    mut m := try dbus.DecodeMessage(data)
+                    going = answer(fd, m, held)
+                    dbus.FreeMessage(m)
+                catch e:
+                    println "FAIL decode", e.message
+                end
+            end
+            data.Free()
+        end
+        held.Free()
+        close(fd)
+    end
+
+    func serve():
+        until true:
+            fd := accept(listener, null, null)
+            if fd < 0:
+                ret
+            end
+            talk(fd)
+        end
+    end
+
+    func how(a: dbus.Answer): int:
+        if a.ok:
+            ret a.values.Len() == 1 and a.error_name == "" ? 1 : 9
+        end
+        if a.error_name != "":
+            ret 2
+        end
+        ret a.kind == ErrorKind.Timeout ? 3 : (a.kind == ErrorKind.Unavailable ? 4 : 9)
+    end
+
+    func note(a: dbus.Answer):
+        seen.Push(how(a))
+        ended = time.MonoMillis()
+    end
+
+    func later(member: str, limit: int): u32 throw:
+        ret try bus.CallLater(
+            "a.b", "/a", "a.b", member, Vector {} as Vector<dbus.Value>, limit, (a: dbus.Answer): note(a) end
+        )
+    end
+
+    func ask(member: str): str throw:
+        out := try bus.Call("a.b", "/a", "a.b", member, Vector {} as Vector<dbus.Value>)
+        text := str.Clone(try out.Get(0).Str())
+        dbus.FreeValues(out)
+        ret text
+    end
+
+    func settle() throw:
+        mut turns := 0
+        until turns < 100 and bus.OpenCalls() > 0:
+            _n := try bus.Dispatch(50)
+            turns++
+        end
+    end
+
+    func saw(want: int[]): bool:
+        mut same := seen.Len() == want.Len()
+        each i, v in want:
+            if same and seen.Get(i) != v:
+                same = false
+            end
+        end
+        seen.Clear()
+        ret same
+    end
+
+    func chain(a: dbus.Answer):
+        note(a)
+        again++
+        if again < 3:
+            try:
+                _s := try bus.CallLater(
+                    "a.b", "/a", "a.b", "Echo", Vector {} as Vector<dbus.Value>, 2000, (b: dbus.Answer): chain(b) end
+                )
+            catch e:
+                println "FAIL chain", e.message
+            end
+        end
+    end
+
+    func endless(a: dbus.Answer):
+        rounds += a.ok ? 1 : 0
+        if rounds < 100000 and not enough:
+            try:
+                _s := try bus.CallLater(
+                    "a.b", "/a", "a.b", "Echo", Vector {} as Vector<dbus.Value>, 2000, (b: dbus.Answer): endless(b) end
+                )
+            catch e:
+                println "FAIL endless", e.message
+            end
+        end
+    end
+
+    func busy() throw:
+        endless(dbus.Answer {})
+        m := try bus.Next(20)
+        check("a chain cannot hold next", m.kind == dbus.MessageKind.Invalid and rounds >= 1 and rounds < 100000)
+        enough = true
+        try settle()
+        check("chain ended", bus.OpenCalls() == 0)
+    end
+
+    func answers() throw:
+        _a := try later("Echo", 2000)
+        check("nothing before dispatch", seen.Len() == 0 and bus.OpenCalls() == 1)
+        _b := try later("Boom", 2000)
+        _c := try later("Gone", 2000)
+        try settle()
+        check("answer, error, error of the same name as a time limit", saw([1, 2, 2]))
+        text := try ask("Echo")
+        check("call", text == "one text")
+        mem.Free(text as void*)
+    end
+
+    func limits() throw:
+        begun := time.MonoMillis()
+        _a := try later("Hold", 60)
+        _b := try later("Hold", -1)
+        m := try bus.Next(1200)
+        check("nothing came", m.kind == dbus.MessageKind.Invalid)
+        check("next keeps its own time", time.MonoMillis() - begun >= 1200)
+        check("limit in time", ended - begun >= 60 and ended - begun < 900)
+        check("only one limit", saw([3]) and bus.OpenCalls() == 1)
+        text := try ask("Release")
+        check("late", text == "released" and bus.Pending() == 3)
+        mem.Free(text as void*)
+        _n := try bus.Dispatch(0)
+        check("late answer dropped", saw([1]) and bus.OpenCalls() == 0)
+    end
+
+    func mixed() throw:
+        a := try later("Hold", 2000)
+        b := try later("Hold", 2000)
+        check("serials", a != b)
+        text := try ask("Release")
+        mem.Free(text as void*)
+        check("queued in order", bus.Pending() == 4 and seen.Len() == 0)
+        mut m := try bus.Next(0)
+        check("answer before its signal", m.member == "Tick" and seen.Len() == 1)
+        dbus.FreeMessage(m)
+        m = try bus.Next(0)
+        check("second", m.member == "Tick" and saw([1, 1]))
+        dbus.FreeMessage(m)
+    end
+
+    func strangers() throw:
+        _s := try bus.CallLater(
+            ":1.9",
+            "/a",
+            "a.b",
+            "Liar",
+            Vector {} as Vector<dbus.Value>,
+            2000,
+            (a: dbus.Answer): check("sender", a.ok and a.values.Get(0).s == "from the owner") end
+        )
+        try settle()
+        _n := try bus.Dispatch(50)
+        check("one answer", bus.OpenCalls() == 0)
+    end
+
+    func inside() throw:
+        chain(dbus.Answer {})
+        try settle()
+        check("calls from a handler", again == 3 and saw([9, 1, 1]))
+        _a := try bus.CallLater(
+            "a.b",
+            "/a",
+            "a.b",
+            "Echo",
+            Vector {} as Vector<dbus.Value>,
+            2000,
+            (a: dbus.Answer): bus.Close() note(a) end
+        )
+        _b := try later("Hold", 2000)
+        _n := try bus.Dispatch(2000)
+        check("close from a handler", saw([4, 1]) and not bus.IsOpen())
+    end
+
+    func full() throw:
+        repeat dbus.max_open_calls:
+            _s := try later("Hold", 2000)
+        end
+        try:
+            _s := try later("Hold", 2000)
+            println "FAIL no limit"
+        catch e:
+            check("limit", e.kind == ErrorKind.Unavailable and e.code == "dbus.open_calls")
+            e.Release()
+        end
+        bus.Close()
+        mut closed := 0
+        each v in seen:
+            closed += v == 4 ? 1 : 0
+        end
+        check("closed", closed == dbus.max_open_calls and seen.Len() == closed and bus.OpenCalls() == 0)
+        seen.Clear()
+        bus.Close()
+        check("once", seen.Len() == 0)
+        try:
+            _s := try later("Echo", 2000)
+            println "FAIL closed bus"
+        catch e:
+            check("closed bus", e.kind == ErrorKind.Unavailable and bus.OpenCalls() == 0)
+            e.Release()
+        end
+    end
+
+    func lost() throw:
+        _a := try later("Hold", 2000)
+        _b := try later("Bye", 2000)
+        try:
+            repeat 20:
+                _n := try bus.Dispatch(100)
+            end
+            println "FAIL lost"
+        catch e:
+            check("lost", e.kind == ErrorKind.Unavailable and saw([4, 4]))
+            e.Release()
+        end
+        bus.Close()
+        check("lost once", seen.Len() == 0)
+    end
+
+    func start_bus(): str:
+        pid := str.FromInt(os.Pid())
+        name := "salam-later-" + pid
+        mem.Free(pid as void*)
+        addr := mem.MustAllocateZeroed(110 as u64) as u8*
+        defer mem.Free(addr as void*)
+        addr[0] = 1 as u8
+        repeat name.Len() in i:
+            addr[3 + i] = name[i] as u8
+        end
+        listener = socket(1, 1, 0)
+        check("bind", bind(listener, addr as void*, (3 + name.Len()) as u32) == 0)
+        check("listen", listen(listener, 4) == 0)
+        address := "unix:abstract=" + name
+        mem.Free(name as void*)
+        ret address
+    end
+
+    func run_all(address: str) throw:
+        bus = try dbus.Open(address)
+        try answers()
+        try limits()
+        try mixed()
+        try strangers()
+        try busy()
+        try inside()
+        bus = try dbus.Open(address)
+        try full()
+        bus = try dbus.Open(address)
+        try lost()
+    end
+end
+
+func main:
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        address := start_bus()
+        server := thread.New(spawn(serve))
+        try:
+            try run_all(address)
+        catch e:
+            println "FAIL", e.message
+        end
+        shutdown(listener, 2)
+        thread.Join(server)
+        close(listener)
+        mem.Free(address as void*)
+        seen.Free()
+        check("count", passed == 27)
+    end
+    check("limit is known", dbus.max_open_calls == 256)
+    println passed > 0 ? "later ok" : "nothing ran"
+end

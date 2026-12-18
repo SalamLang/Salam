@@ -1042,7 +1042,7 @@ mkdir inc inc/lib kid sub none
 cat >inc/lib/h.salam <<'EOT'
 import testing
 
-include deep "deep.salam"
+include deep "@/lib/deep.salam"
 
 pub func Half(n: int): int:
     ret deep.Twice(n) / 4
@@ -1062,7 +1062,7 @@ end
 EOT
 printf 'import testing\n\npub func Twice(n: int): int:\n    ret n * 2\nend\n\npub func test_deep():\n    testing.AssertEqInt(Twice(1), 2)\nend\n' >inc/lib/deep.salam
 printf 'include h "lib/h.salam"\n\nfunc test_half():\n    testing.AssertEqInt(h.Half(8), 4)\n    h.test_by_hand()\nend\n' >inc/a_test.salam
-printf 'include h "lib/h.salam"\n\nfunc test_again():\n    testing.AssertEqInt(h.Half(4), 2)\nend\n' >inc/b_test.salam
+printf 'include h "lib/h"\n\nfunc test_again():\n    testing.AssertEqInt(h.Half(4), 2)\nend\n' >inc/b_test.salam
 cat >inc/lib/fa.salam <<'EOT'
 واردسازی آزمایش
 

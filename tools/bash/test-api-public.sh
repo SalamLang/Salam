@@ -85,7 +85,7 @@ ask "folder" /docs
 ask "folder page" /docs/
 body public/docs/index.html
 ask "missing" /none.svg
-cat "$work/body"
+sed 's/,"request_id":"[^"]*"//' "$work/body"
 echo
 ask "above the folder" /../salam.toml
 ask "encoded dots" /%2e%2e/salam.toml

@@ -162,7 +162,7 @@ $cerrs"
                 cp "${fabs}.use.salam" "$usedir/use.salam"
                 if ! (cd "$jobdir" && "$SALAM_ABS" check . --no-color --lang="$lang" --client=salam:"$usedir/client" --client=ts:"$usedir/ts") >"$jobdir/client.log" 2>&1 ||
                     ! (cd "$usedir" && "$SALAM_ABS" check use.salam --no-color --lang="$lang") >>"$jobdir/client.log" 2>&1 ||
-                    { command -v tsc >/dev/null 2>&1 && ! tsc --noEmit --strict --target es2022 --module esnext "$usedir/ts/client.ts" >>"$jobdir/client.log" 2>&1; }; then
+                    { command -v tsc >/dev/null 2>&1 && ! (cd "$usedir/ts" && tsc --noEmit --strict --target es2022 --module esnext client.ts) >>"$jobdir/client.log" 2>&1; }; then
                     echo "FAIL $label (the generated client does not compile)"
                     head -12 "$jobdir/client.log" | sed 's/^/  /'
                     rm -rf "$jobdir" "$usedir"

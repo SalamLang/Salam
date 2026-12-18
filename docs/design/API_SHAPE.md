@@ -1261,8 +1261,12 @@ What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
   global `config` (Persian `تنظیمات`), filled by
   `api.ConfigFromEnv(env_prefix, config, "<required>")` with the required
   list of `api.Read`. A missing or wrong variable stops the start with
-  `salam: configuration is not valid: ...`, exit 1. With your own `main`,
-  call it yourself.
+  `salam: configuration is not valid: ...`, exit 1. With your own `main`
+  it is filled too, before `main` runs: the global is initialized by a
+  generated `__api_cfg_load()` that calls `api.ConfigFromEnv` the same way
+  and stops with the same message and exit 1. It is left at its defaults
+  when `SALAM_API_OPENAPI` or `SALAM_API_PROTO` is set, so `--openapi` and
+  `--proto` still run without the variables.
 - `rpc/<file>.salam` is the service named after the file (`users` is
   `Users`, `user_accounts` is `UserAccounts`); each `pub func` taking
   `req: Request` is a method `Service.Method` (a space in a Persian name
@@ -1287,6 +1291,23 @@ What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
   `DocErrors` when a handler has no input or no result. The required
   string is the one given to `api.Read`; a Guard adds 401 and 403 and
   `rate_limit` 429 to the errors. `[api] docs = ""` leaves `/_docs` out.
+- The comment right above a handler, `//` lines or one `/* */` block, is
+  its OpenAPI summary: the `summary` of `DocRoute`, or `swagger.Summary`
+  after `swagger.Route`. Lines that are a language line (`// زبان: فارسی`)
+  or a test directive are left out, and the lines are joined with spaces.
+- `salam test` in an API project (`compiler/sal_layout/layout_apitest.salam`):
+  a test file under the project (`tests/users_test.salam`) is built with
+  the whole project, as `main.salam` would be: the folders, `main.salam`
+  (a `main` of its own is renamed and not called) and the generated code.
+  In place of the generated `main` the generated code has
+  `__salam_api_test_begin()`: the settings of salam.toml with `access_log`
+  turned off, `locales/`, `Start()` (a failure prints
+  `salam: Start failed: ...` and exits 1), the router as the generated
+  `main` builds it (routes, rpc methods, ops, JSON-RPC, docs), then
+  `api.UseRouter(r)`; and `__salam_api_test_end()`, which calls `Stop()`.
+  The test harness calls the first before the tests and the second after
+  them, so `api.Call` and `api.CallRpc` reach the project with no port.
+  `config` is filled as with your own `main`.
 - `salam build --openapi=FILE --proto=FILE` builds, then runs the program
   once with `SALAM_API_OPENAPI` and `SALAM_API_PROTO` set; the generated
   `main` writes the files and exits before it reads `Config` or listens.
@@ -1602,35 +1623,70 @@ api.CallRpc(method: str, params: str, lang: str): api.CallResult
 - **Tests.** `tests/*_test.salam` call the API in process, with no port:
 
   ```salam
-  func TestNewUserTooYoung():
+  func test_new_user_too_young():
       res := api.Call("POST", "/users", `{"name": "Sara", "age": 9}`, "fa")
       testing.AssertEqInt(res.status, 422)
       testing.AssertEqStr(res.Field("age").code, "range")
   end
 
-  func TestGetUserRpc():
+  func test_get_user_rpc():
       res := api.CallRpc("Users.GetUser", `{"id": 1}`, "en")
       testing.AssertEqInt(res.status, 200)
   end
   ```
 
-  The last argument is the language. `salam test` runs the tests with the
-  project's `Start` and `Stop`.
+  The last argument is the language. A test is a func whose name starts
+  with `test_` (Persian `آزمون`), as everywhere in `salam test`.
+  `salam test` runs the tests with the project's `Start` and `Stop`, its
+  settings, `locales/` and `config`, and with the access log off (section
+  12). The starter has `tests/users_test.salam`.
 - **Migrations.** `migrations/NNN_name.sql` is the up step and
-  `NNN_name.down.sql` the down step. `store.Migrate()` in the starter runs
-  them through `std/db/migrate`; `salam migrate up`, `down` and `status` run
-  them from the command line.
+  `NNN_name.down.sql` the down step. `salam migrate up` applies every
+  pending step, each in its own transaction, `down` undoes the last applied
+  one and `status` lists the applied and the pending steps; they run in the
+  project folder or take it as an argument (`salam migrate status shop`).
+  The steps are recorded by `std/db/migrate` in `schema_migrations`.
+  `salam new migration add_invoices` writes the next numbered pair
+  (`002_add_invoices.sql` and `002_add_invoices.down.sql`).
+  - The database is `--database=URL`, else the variable that fills the
+    `database_url` field of `Config` (`env_prefix` + `DATABASE_URL`, so
+    `SHOP_DATABASE_URL`, or `DATABASE_URL` with no prefix), else the
+    default of that field in `config.salam`. `sqlite:FILE` (also
+    `sqlite://FILE` or a path ending in `.db`, `.sqlite` or `.sqlite3`;
+    a relative path is taken from the project folder) and
+    `postgres://user:pass@host/db` are understood.
+  - The compiler does not link a database driver: `salam migrate` writes a
+    small program that imports `db` and `db.sqlite` or `db.postgres`, holds
+    the SQL of each step, and calls `db.AddMigration`, `db.IsApplied`,
+    `db.MigrateUp` and `db.Rollback`. It builds and runs that program once
+    and prints its report in the language of the command line. The database
+    address is passed to it in the environment (`SALAM_MIGRATE_TARGET`), never
+    written into the program, and a password in it is shown as `***`. sqlite
+    needs `libsqlite3` where it is built, as any program using `db.sqlite`.
+  - A step numbered below the last applied one is reported as skipped, as
+    `db.MigrateUp` skips it. A down without its `.down.sql` file is refused.
+  - The starter's store keeps its data in memory, so it has no `Migrate`
+    and the starter builds with no database or driver. A store on a
+    database runs the same files in `Start` with `std/db/migrate`
+    (`db.AddMigration` for each pair, then `db.MigrateUp`); the starter's
+    `migrations/001_users.sql` creates the table of its `User` model.
 
 ## 14. Tools
 
 - `salam init --type=api` writes the example of section 17, in English or
-  Persian; `--rpc` adds `rpc/` and `[rpc]`. `--type=http` is still read, with a
-  note that says to write `api`.
+  Persian, with `migrations/001_users.sql` and `tests/users_test.salam`;
+  `--rpc` adds `rpc/users.salam` and `[rpc]` (the package from the project
+  name, `transports = ["jsonrpc", "grpc"]`) and an rpc test. Without `--rpc`
+  there is no `rpc/`. `--type=http` is still read, with a note that says
+  to write `api`.
 - `salam new route users/[id]`, `salam new rpc Users`, `salam new input
   CreateUser`, `salam new output UserView`, `salam new type Email`,
   `salam new model User`, `salam new middleware auth`, `salam new service
   billing`, `salam new migration add_invoices`, `salam new locale ar`: write the
   file in the right folder with a starter body, in the project's language.
+  `salam new rpc Users` writes `rpc/users.salam` with a `Ping` method that
+  takes no input and returns nothing, so it is served over gRPC too.
+- `salam migrate up|down|status [dir] [--database=URL]` (section 13).
 - `salam routes`: every call with its input, output and middleware chain
   (section 5).
 - `salam fix --structure` on an API project:

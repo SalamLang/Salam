@@ -15,129 +15,128 @@ package api
 
 import net.http
 import net.router
-import net.mime
 import filepath
 import os
-import fs
 import str
 import mem
 
 mut _public_root := ""
 
-func _public_hidden(rel: str): bool:
-    if str.Contains(rel, "\\") or str.Contains(rel, ":"):
-        ret true
-    end
-    parts := str.Split(rel, "/")
-    mut bad := false
-    each part in parts:
-        if str.StartsWith(part, "."):
-            bad = true
-        end
-    end
-    parts.FreeAll()
-    ret bad
-end
+mut _public_keys := Vector {} as Vector<str>
 
-func _public_real(path: str): str:
-    got := os.RealPath(path)
-    if SALAM_OS_WINDOWS:
-        out := str.Replace(got, "\\", "/")
-        mem.Free(got as void *)
-        ret out
-    end
-    ret got
-end
+mut _public_fns := Vector {} as Vector<i64>
 
-func _public_within(target: str): bool:
-    root := _public_real(_public_root)
-    full := _public_real(target)
-    mut ok := false
-    if root.Len() > 0 and full.Len() > 0:
-        with_slash := str.EndsWith(root, "/") ? str.Clone(root) : root + "/"
-        ok = str.StartsWith(full, with_slash)
-        mem.Free(with_slash as void *)
-    end
-    mem.Free(root as void *)
-    mem.Free(full as void *)
-    ret ok
-end
-
-func _public_fresh(target: str, suffix: str, stamp: i64): bool:
-    alt := target + suffix
-    ok := os.Exists(alt) and not os.IsDir(alt) and fs.ModTime(alt) >= stamp
-    mem.Free(alt as void *)
-    ret ok
-end
-
-func _public_offered(target: str): str:
-    stamp := fs.ModTime(target)
-    mut sb := str.NewBuilder()
-    if _public_fresh(target, ".br", stamp): str.BufAppend(sb, "br,") end
-    if _public_fresh(target, ".zst", stamp): str.BufAppend(sb, "zstd,") end
-    if _public_fresh(target, ".gz", stamp): str.BufAppend(sb, "gzip,") end
-    out := str.BufStr(sb)
-    str.BufFree(sb)
-    ret out
-end
-
-func _public_target(raw: str): str:
-    if not str.StartsWith(raw, "/") or str.Contains(raw, "%00"):
+func _public_find(h: i64, rel &: str, slash &: bool): str:
+    raw := http.Path(h)
+    if _public_root.Len() == 0 or not str.StartsWith(raw, "/") or str.Contains(raw, "%00"):
         ret str.Clone("")
     end
     tail := raw.Substr(1, raw.Len() - 1)
-    rel := http.UrlDecode(tail)
+    path := http.UrlDecode(tail)
     mem.Free(tail as void *)
-    if _public_hidden(rel):
-        mem.Free(rel as void *)
-        ret str.Clone("")
-    end
-    mut target := filepath.Join(_public_root, rel)
+    ends := path.Len() == 0 or str.EndsWith(path, "/")
     mem.Free(rel as void *)
-    if os.IsDir(target):
-        index := filepath.Join(target, "index.html")
-        mem.Free(target as void *)
-        target = index
+    rel = path.Len() > 0 and ends ? path.Substr(0, path.Len() - 1) : str.Clone(path)
+    root := path.Len() == 0
+    mem.Free(path as void *)
+    target := root ? str.Clone(_public_root) : _file_join(_public_root, rel)
+    if target.Len() == 0:
+        ret target
     end
-    if not os.Exists(target) or os.IsDir(target) or not _public_within(target):
-        mem.Free(target as void *)
+    if not os.IsDir(target):
+        if ends:
+            mem.Free(target as void *)
+            ret str.Clone("")
+        end
+        ret target
+    end
+    index := filepath.Join(target, "index.html")
+    mem.Free(target as void *)
+    if not os.Exists(index) or os.IsDir(index) or not _file_within(_public_root, index):
+        mem.Free(index as void *)
         ret str.Clone("")
     end
-    ret target
+    slash = not ends
+    ret index
 end
 
-func _public_serve(ctx: i64):
-    m := http.Method(ctx)
-    if _public_root.Len() == 0 or (m != "GET" and m != "HEAD"):
-        NotFound(ctx)
-        ret
+func _public_covers(key: str, rel: str): bool:
+    n := key.Len()
+    if n == 0: ret true end
+    if rel.Len() < n or (rel.Len() > n and _byte(rel, n) != 47): ret false end
+    repeat n in i:
+        if _lower(_byte(key, i)) != _lower(_byte(rel, i)): ret false end
     end
-    target := _public_target(http.Path(ctx))
-    defer mem.Free(target as void *)
-    if target.Len() == 0:
-        NotFound(ctx)
-        ret
-    end
-    ct := mime.MimeType(target)
-    offered := _public_offered(target)
-    defer mem.Free(offered as void *)
-    if offered.Len() > 0:
-        http.VaryAcceptEncoding(ctx)
-        coding := http.NegotiateEncoding(ctx, offered)
-        if coding.Len() > 0:
-            suffix := coding == "br" ? ".br" : coding == "zstd" ? ".zst" : ".gz"
-            alt := target + suffix
-            sent := http.File(ctx, alt, ct)
-            mem.Free(alt as void *)
-            if sent:
-                http.SetHeader(ctx, "Content-Encoding", coding)
-                ret
-            end
+    ret true
+end
+
+func _public_fn(rel: str): i64:
+    mut best := -1
+    mut fn := 0 as i64
+    repeat _public_keys.Len() in i:
+        key := _public_keys.Get(i)
+        if key.Len() > best and _public_covers(key, rel):
+            best = key.Len()
+            fn = _public_fns.Get(i)
         end
     end
-    if not http.File(ctx, target, ct):
-        NotFound(ctx)
+    ret fn
+end
+
+func _public_serve(h: i64):
+    m := http.Method(h)
+    mut rel := str.Clone("")
+    mut slash := false
+    mut fn := 0 as i64
+    mut found := false
+    if m == "GET" or m == "HEAD":
+        target := _public_find(h, rel, slash)
+        found = target.Len() > 0
+        mem.Free(target as void *)
+        if found: fn = _public_fn(rel) end
     end
+    mem.Free(rel as void *)
+    if not found:
+        NotFound(h)
+        ret
+    end
+    if fn != 0:
+        callhandler(fn, h)
+        ret
+    end
+    req := Begin(h, "GET", "/*public")
+    SendPublic(req)
+    End(req)
+end
+
+@en "SendPublic"
+@fa "فرستادن پرونده عمومی"
+pub func SendPublic(req: Request):
+    c := req.st as _Call*
+    if _late(c):
+        _answer_fail(req, 504, "timeout")
+        ret
+    end
+    mut rel := str.Clone("")
+    mut slash := false
+    target := _public_find(req.h, rel, slash)
+    mem.Free(rel as void *)
+    defer mem.Free(target as void *)
+    if target.Len() == 0:
+        _answer_fail(req, 404, "not_found")
+        ret
+    end
+    if slash:
+        q := http.RawQuery(req.h)
+        loc := http.Path(req.h) + (q.Len() > 0 ? "/?" : "/") + q
+        http.SetHeader(req.h, "Location", loc)
+        mem.Free(loc as void *)
+        http.SetStatus(req.h, 308)
+        _seal(c)
+        ret
+    end
+    http.SetHeader(req.h, "Cache-Control", "no-cache")
+    _file_send(c, target, "", "")
 end
 
 @en "MountPublic"
@@ -147,5 +146,15 @@ pub func MountPublic(r &: router.Router, dir: str):
         mem.Free(_public_root as void *)
     end
     _public_root = str.Clone(dir)
+    _public_keys.Clear()
+    _public_fns.Clear()
     router.SetFallback(r, _public_serve)
+end
+
+@en "RoutePublic"
+@fa "مسیر پوشه عمومی"
+pub func RoutePublic(prefix: str, fn: i64):
+    key := str.TrimSuffix(str.TrimPrefix(prefix, "/"), "/")
+    _public_keys.Push(key)
+    _public_fns.Push(fn)
 end

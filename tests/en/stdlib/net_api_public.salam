@@ -47,6 +47,44 @@ func raw(port: int, method: str, path: str, coding: str):
     println method, path, coding, line, str.Contains(got, "Content-Encoding: br"), str.Contains(got, "Content-Encoding: zstd"), str.Contains(got, "Content-Encoding: gzip")
 end
 
+func ask(port: int, label: str, method: str, path: str, extra: str): str:
+    c := tcp.Dial("127.0.0.1", port)
+    _w := tcp.Write(c, method + " " + path + " HTTP/1.1\r\nHost: x\r\n" + extra + "Connection: close\r\n\r\n")
+    mut got := ""
+    mut part := tcp.Read(c, 4096)
+    until part.Len() > 0:
+        got += part
+        part = tcp.Read(c, 4096)
+    end
+    tcp.Close(c)
+    cut := str.IndexOf(got, "\r\n\r\n")
+    head := str.Substr(got, 0, cut)
+    mut tag := ""
+    print label, method, path, str.Substr(head, 9, 3)
+    lines := str.Split(head, "\r\n")
+    each line in lines:
+        if str.StartsWith(line, "ETag: "):
+            tag = str.Substr(line, 6, line.Len() - 6)
+        end
+        if str.StartsWith(line, "Cache-Control: ") or str.StartsWith(line, "Content-Range: ") or str.StartsWith(line, "Location: ") or str.StartsWith(line, "Accept-Ranges: ") or str.StartsWith(line, "X-Guard: "):
+            print " |", line
+        end
+    end
+    println " |", tag.Len() > 0, "[" + str.Substr(got, cut + 4, got.Len() - cut - 4) + "]"
+    ret tag
+end
+
+func docs_guard(h: i64):
+    req := api.Begin(h, "GET", "/docs")
+    req.SetHeader("X-Guard", "docs")
+    if req.Header("X-Key") == "k":
+        api.SendPublic(req)
+    else:
+        api.WriteProblem(req, api.ProblemOf(req, api.Fail(401, "unauthorized"), true))
+    end
+    api.End(req)
+end
+
 func put_copy(path: str, data: compress.ByteBuf):
     if not archive.WriteBinaryFileBuf(path, data):
         println "cannot write", path
@@ -87,5 +125,22 @@ func main:
     raw(port, "GET", "/app.js", "identity")
     raw(port, "HEAD", "/app.js", "br")
     raw(port, "POST", "/app.js", "br")
+    tag := ask(port, "plain", "GET", "/app.js", "")
+    br := ask(port, "br", "HEAD", "/app.js", "Accept-Encoding: br\r\n")
+    println "tags differ", tag != br
+    _t1 := ask(port, "same", "GET", "/app.js", "If-None-Match: " + tag + "\r\n")
+    _t2 := ask(port, "weak", "GET", "/app.js", "If-None-Match: W/" + tag + "\r\n")
+    _t3 := ask(port, "other coding", "HEAD", "/app.js", "Accept-Encoding: br\r\nIf-None-Match: " + tag + "\r\n")
+    _t4 := ask(port, "range", "GET", "/app.js", "Accept-Encoding: br\r\nRange: bytes=0-6\r\n")
+    _t5 := ask(port, "tail", "GET", "/app.js", "Range: bytes=-3\r\n")
+    _t6 := ask(port, "past end", "GET", "/app.js", "Range: bytes=900-\r\n")
+    _t7 := ask(port, "stale range", "GET", "/app.js", "Range: bytes=0-6\r\nIf-Range: \"old\"\r\n")
+    _t8 := ask(port, "folder", "GET", "/docs?a=1", "")
+    api.RoutePublic("/docs", docs_guard)
+    _t9 := ask(port, "guarded", "GET", "/docs/", "")
+    _t10 := ask(port, "guarded", "GET", "/%64ocs/", "")
+    _t11 := ask(port, "opened", "GET", "/docs/", "X-Key: k\r\n")
+    _t12 := ask(port, "outside", "HEAD", "/app.js", "")
+    _t13 := ask(port, "nothing there", "HEAD", "/docs/none", "")
     _done := os.RemoveAll(root)
 end

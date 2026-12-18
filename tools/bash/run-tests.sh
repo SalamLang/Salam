@@ -1194,6 +1194,11 @@ if want api; then
             [ -f "tests/$lang/api/$name.out" ] && exp="tests/$lang/api/$name.out"
             add_job api "api/$lang/$name" "tests/$lang/api/$name" "$lang" "$exp"
         done
+        if command -v curl >/dev/null 2>&1; then
+            case "$(uname -s 2>/dev/null)" in
+            Linux | Darwin) add_job script "api/$lang/public-flow" "tools/bash/test-api-public.sh" "$lang" "tests/$lang/api/public_flow.out" ;;
+            esac
+        fi
     done
 fi
 

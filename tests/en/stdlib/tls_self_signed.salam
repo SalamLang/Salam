@@ -1,0 +1,145 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import crypto
+import str
+import tls
+
+func copy(data: Vector<u8>, start: int, stop: int): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    repeat stop - start in i:
+        out.Push(data.Get(start + i))
+    end
+    ret out
+end
+
+func part_end(data: Vector<u8>, at: int): int:
+    first := data.Get(at + 1) as int
+    if first < 128:
+        ret at + 2 + first
+    end
+    if first == 0x81:
+        ret at + 3 + (data.Get(at + 2) as int)
+    end
+    ret at + 4 + (data.Get(at + 2) as int) * 256 + (data.Get(at + 3) as int)
+end
+
+func hex(data: Vector<u8>): str:
+    digits := "0123456789abcdef"
+    mut out := str.NewBuilder()
+    repeat data.Len() in i:
+        b := data.Get(i) as int
+        str.BufAppendChar(out, digits[b >> 4] as int)
+        str.BufAppendChar(out, digits[b & 15] as int)
+    end
+    text := str.BufStr(out)
+    str.BufFree(out)
+    ret text
+end
+
+func digest(data: Vector<u8>): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    out.Alloc(32)
+    crypto.Sha256Bytes(data.data as void*, data.Len(), out.data as void*)
+    ret out
+end
+
+func same(a: Vector<u8>, b: Vector<u8>): bool:
+    if a.Len() != b.Len():
+        ret false
+    end
+    repeat a.Len() in i:
+        if a.Get(i) != b.Get(i):
+            ret false
+        end
+    end
+    ret true
+end
+
+func signature_ok(id &: tls.Identity, flip: int): bool:
+    stop := part_end(id.cert, 4)
+    mut body := copy(id.cert, 4, stop)
+    if flip >= 0:
+        body.Set(flip, body.Get(flip) ^ (1 as u8))
+    end
+    bits := part_end(id.cert, stop)
+    mut sig := copy(id.cert, bits + 3, id.cert.Len())
+    mut hash := digest(body)
+    mut hash_buf := tls.HexDecodeBuf(hex(hash))
+    mut sig_buf := tls.HexDecodeBuf(hex(sig))
+    ok := tls.VerifyECDSADERWithKey(id.key, hash_buf, sig_buf)
+    tls.FreeBuf(hash_buf)
+    tls.FreeBuf(sig_buf)
+    body.Free()
+    sig.Free()
+    hash.Free()
+    ret ok
+end
+
+func refused(name: str, days: int):
+    try:
+        mut id := try tls.SelfSigned(name, days)
+        println "accepted", id.cert.Len() > 0
+        id.Free()
+    catch e:
+        println e.kind, e.message
+    end
+end
+
+func check() throw:
+    mut id := try tls.SelfSigned("salam", 30)
+    mut der := tls.HexDecodeBuf(hex(id.cert))
+    println "valid", tls.CertIsValid(der), "name", tls.CertSubjectCN(der)
+    println "signature", signature_ok(id, -1), "changed", signature_ok(id, 20)
+    mut mark := id.Fingerprint()
+    mut hash := digest(id.cert)
+    println "fingerprint", mark.Len(), same(mark, hash)
+    mut other := try tls.SelfSigned("salam", 30)
+    mut other_print := other.Fingerprint()
+    println "same as another", same(mark, other_print)
+    other_print.Free()
+    other.Free()
+    hash.Free()
+    mark.Free()
+    tls.FreeBuf(der)
+    id.Free()
+end
+
+func many() throw:
+    mut good := 0
+    each days in [1, 365, 36500]:
+        repeat 12:
+            mut id := try tls.SelfSigned(
+                "0123456789012345678901234567890123456789012345678901234567890123", days
+            )
+            mut der := tls.HexDecodeBuf(hex(id.cert))
+            good += tls.CertIsValid(der) and signature_ok(id, -1) ? 1 : 0
+            tls.FreeBuf(der)
+            id.Free()
+        end
+    end
+    println "good", good
+end
+
+func main:
+    try:
+        try check()
+        try many()
+    catch e:
+        println "failed", e.kind, e.message
+    end
+    refused("", 30)
+    refused("01234567890123456789012345678901234567890123456789012345678901234", 30)
+    refused("salam", 0)
+    refused("salam", 36501)
+end

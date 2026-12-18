@@ -1,0 +1,638 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package opus
+
+import math
+
+const _TRANSIENT := [
+    255, 255, 156, 110, 86, 70, 59, 51, 45, 40, 37, 33, 31, 28, 26, 25, 23, 22, 21, 20, 19, 18, 17,
+    16, 16, 15, 15, 14, 13, 13, 12, 12, 12, 12, 11, 11, 11, 10, 10, 10, 9, 9, 9, 9, 9, 9, 8, 8, 8,
+    8, 8, 7, 7, 7, 7, 7, 7, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 5,
+    5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2
+]
+const _SECOND_CHECK := [0, 0, 3, 2, 3, 2, 5, 2, 3, 2, 3, 2, 5, 2, 3, 2]
+
+struct _CeltEnc:
+    pub core: _Celt = _Celt {}
+    pub band: _Band = _Band {}
+    pub complexity: int = 9
+    pub bitrate: int = -1
+    pub vbr: bool = false
+    pub constrained: bool = true
+    pub loss: int = 0
+    pub force_intra: bool = false
+    pub plain: bool = false
+    pub spread: int = 2
+    pub delayed: f64 = 1.0
+    pub tonal: int = 256
+    pub last_bands: int = 0
+    pub hf: int = 0
+    pub tapset: int = 0
+    pub pf_period: int = 0
+    pub pf_gain: f64 = 0.0
+    pub pf_tapset: int = 0
+    pub transients: int = 0
+    pub pre0: f64 = 0.0
+    pub pre1: f64 = 0.0
+    pub reservoir: int = 0
+    pub drift: int = 0
+    pub offset: int = 0
+    pub count: int = 0
+    pub peak: f64 = 0.0
+    pub saving: f64 = 0.0
+    pub intensity: int = 0
+    pub average: f64 = 0.0
+    pub weak: bool = false
+    pub chan: int = 0
+    pub estimate: f64 = 0.0
+    pub boost: int = 0
+    pub pitch: int = 15
+    pub gain: f64 = 0.0
+    pub quant: int = 0
+    pub best: int* = null
+    pub weight: int* = null
+    pub value: int* = null
+    pub paths: int* = null
+    pub spare: u8* = null
+    pub history: f64* = null
+    pub edge: f64* = null
+    pub input: f64* = null
+    pub past: f64* = null
+    pub freq: f64* = null
+    pub turn: f64* = null
+    pub power: f64* = null
+    pub log: f64* = null
+    pub long: f64* = null
+    pub error: f64* = null
+    pub residue: f64* = null
+    pub trial: f64* = null
+    pub tmp: f64* = null
+end
+
+func _floor(v: f64): int:
+    ret math.Floor(v) as int
+end
+
+func _log2(v: f64): f64:
+    ret 1.4426950408889634 * math.Log(v)
+end
+
+func _transient(e &: _CeltEnc, len: int, channels: int, weak: bool): bool:
+    half := len / 2
+    decay := weak ? 0.03125 : 0.0625
+    tmp := e.tmp
+    mut metric := 0
+    e.weak = false
+    e.chan = 0
+    repeat channels in c:
+        mut mem0 := 0.0
+        mut mem1 := 0.0
+        repeat len in i:
+            x := e.input[c * len + i]
+            y := mem0 + x
+            mem0 = mem1 + y - 2.0 * x
+            mem1 = x - 0.5 * y
+            tmp[i] = y
+        end
+        _fill(tmp, 0, 12, 0.0)
+        mut mean := 0.0
+        mem0 = 0.0
+        repeat half in i:
+            v := tmp[2 * i] * tmp[2 * i] + tmp[2 * i + 1] * tmp[2 * i + 1]
+            mean += v
+            mem0 += decay * (v - mem0)
+            tmp[i] = mem0
+        end
+        mem0 = 0.0
+        mut top := 0.0
+        mut i := half - 1
+        until i >= 0:
+            mem0 += 0.125 * (tmp[i] - mem0)
+            tmp[i] = mem0
+            top = math.Max(top, mem0)
+            i--
+        end
+        mean = math.Sqrt(mean * top * 0.5 * (half as f64))
+        norm := (half as f64) / (1.0e-15 + mean)
+        mut sum := 0
+        i = 12
+        until i < half - 5:
+            at := math.Max(0.0, math.Min(127.0, math.Floor(64.0 * norm * (tmp[i] + 1.0e-15))))
+            sum += _TRANSIENT[at as int]
+            i += 4
+        end
+        sum = (256 * sum) / (6 * (half - 17))
+        if sum > metric:
+            e.chan = c
+            metric = sum
+        end
+    end
+    mut hit := metric > 200
+    if weak and hit and metric < 600:
+        hit = false
+        e.weak = true
+    end
+    most := math.Max(0.0, math.Sqrt(27.0 * (metric as f64)) - 42.0)
+    e.estimate = math.Sqrt(math.Max(0.0, 0.0069 * math.Min(163.0, most) - 0.139))
+    ret hit
+end
+
+func _transient_late(e &: _CeltEnc, ch: int): bool:
+    start := e.core.start
+    stop := e.core.end_band
+    old := e.core.energy
+    f := e.tmp
+    repeat start to stop - 1 in i:
+        mut v := old[i]
+        if ch == 2:
+            v = math.Max(v, old[21 + i])
+        end
+        f[i] = i == start ? v : math.Max(f[i - 1] - 1.0, v)
+    end
+    mut i := stop - 2
+    until i >= start:
+        f[i] = math.Max(f[i], f[i + 1] - 1.0)
+        i--
+    end
+    first := _imax(2, start)
+    mut sum := 0.0
+    repeat ch in c:
+        repeat first to stop - 2 in k:
+            x := math.Max(0.0, e.log[c * 21 + k])
+            sum += math.Max(0.0, x - math.Max(0.0, f[k]))
+        end
+    end
+    ret sum / ((ch * (stop - 1 - first)) as f64) > 1.0
+end
+
+func _remove_doubling(x: f64*, n: int, found: int, last: int, last_gain: f64, yy: f64*, gain &: f64): int:
+    at := 512
+    half := n / 2
+    prev := last / 2
+    t0 := _imin(found / 2, 511)
+    mut t := t0
+    xx := _inner(x, at, x, at, half)
+    mut xy := _inner(x, at, x, at - t0, half)
+    yy[0] = xx
+    mut sum := xx
+    repeat 1 to 512 in i:
+        sum += x[at - i] * x[at - i] - x[at + half - i] * x[at + half - i]
+        yy[i] = math.Max(0.0, sum)
+    end
+    mut best_xy := xy
+    mut best_yy := yy[t0]
+    g0 := xy / math.Sqrt(1.0 + xx * best_yy)
+    mut g := g0
+    repeat 2 to 15 in k:
+        t1 := (2 * t0 + k) / (2 * k)
+        if t1 < 7:
+            break
+        end
+        mut t2 := (2 * _SECOND_CHECK[k] * t0 + k) / (2 * k)
+        if k == 2:
+            t2 = t1 + t0 > 512 ? t0 : t0 + t1
+        end
+        xy = 0.5 * (_inner(x, at, x, at - t1, half) + _inner(x, at, x, at - t2, half))
+        energy := 0.5 * (yy[t1] + yy[t2])
+        g1 := xy / math.Sqrt(1.0 + xx * energy)
+        near := _iabs(t1 - prev)
+        mut bonus := 0.0
+        if near <= 1:
+            bonus = last_gain
+        else near <= 2 and 5 * k * k < t0:
+            bonus = 0.5 * last_gain
+        end
+        mut limit := math.Max(0.3, 0.7 * g0 - bonus)
+        if t1 < 21:
+            limit = math.Max(0.4, 0.85 * g0 - bonus)
+        end
+        if g1 > limit:
+            best_xy = xy
+            best_yy = energy
+            t = t1
+            g = g1
+        end
+    end
+    best_xy = math.Max(0.0, best_xy)
+    p := best_yy <= best_xy ? 1.0 : best_xy / (best_yy + 1.0)
+    a := _inner(x, at, x, at - t + 1, half)
+    b := _inner(x, at, x, at - t, half)
+    c := _inner(x, at, x, at - t - 1, half)
+    mut step := 0
+    if c - a > 0.7 * (b - a):
+        step = 1
+    else a - c > 0.7 * (b - c):
+        step = -1
+    end
+    gain = math.Min(p, g)
+    ret _imax(15, 2 * t + step)
+end
+
+func _prefilter(e &: _CeltEnc, w &: _Work, n: int, enabled: bool, bytes: int): bool:
+    channels := e.core.channels
+    size := n + 120
+    total := n + 1024
+    repeat channels in c:
+        _copy(e.history, c * 1024, e.past, c * total, 1024)
+        _copy(e.input, c * size + 120, e.past, c * total + 1024, n)
+    end
+    mut gain := 0.0
+    mut pitch := 15
+    if enabled:
+        _pitch_lowpass(e.past, 0, channels, total, w.s1, total, w.s3, w.freq)
+        found := _pitch_search(w.s1, 512, w.s1, n, 979, w.s2, w.s3, w.freq, e.best)
+        pitch = _remove_doubling(w.s1, n, 1024 - found, e.pf_period, e.pf_gain, w.s2, gain)
+        pitch = _imin(pitch, 1022)
+        gain *= 0.7
+        if e.loss > 2:
+            gain *= 0.5
+        end
+        if e.loss > 4:
+            gain *= 0.5
+        end
+        if e.loss > 8:
+            gain = 0.0
+        end
+    end
+    mut limit := 0.2
+    if _iabs(pitch - e.pf_period) * 10 > pitch:
+        limit += 0.2
+    end
+    if bytes < 25:
+        limit += 0.1
+    end
+    if bytes < 35:
+        limit += 0.1
+    end
+    if e.pf_gain > 0.4:
+        limit -= 0.1
+    end
+    if e.pf_gain > 0.55:
+        limit -= 0.1
+    end
+    hit := gain >= math.Max(limit, 0.2)
+    e.quant = 0
+    if hit:
+        if math.Abs(gain - e.pf_gain) < 0.1:
+            gain = e.pf_gain
+        end
+        e.quant = _iclamp(_floor(0.5 + gain * 32.0 / 3.0) - 1, 0, 7)
+        gain = 0.09375 * ((e.quant + 1) as f64)
+    else:
+        gain = 0.0
+    end
+    e.pf_period = _imax(e.pf_period, 15)
+    repeat channels in c:
+        _copy(e.edge, c * 120, e.input, c * size, 120)
+        _comb(e.input, c * size + 120, e.past, c * total + 1024, e.pf_period, pitch, n, -e.pf_gain, -gain, e.pf_tapset, e.tapset, 120)
+        _copy(e.input, c * size + n, e.edge, c * 120, 120)
+        _copy(e.past, c * total + n, e.history, c * 1024, 1024)
+    end
+    e.gain = gain
+    e.pitch = pitch
+    ret hit
+end
+
+func _flatness(tmp: f64*, at: int, n: int, weight: f64): f64:
+    mut sum := 0.0
+    repeat n in i:
+        sum += math.Abs(tmp[at + i])
+    end
+    ret sum + weight * sum
+end
+
+func _tf_metric(e &: _CeltEnc, x: f64*, i: int, transient: bool, lm: int, bias: f64): int:
+    n := _width(i) << lm
+    narrow := _width(i) == 1
+    from := (e.chan * 120 + _BANDS[i]) << lm
+    tmp := e.tmp
+    _copy(x, from, tmp, 0, n)
+    mut best := _flatness(tmp, 0, n, transient ? (lm as f64) * bias : 0.0)
+    mut level := 0
+    if transient and not narrow:
+        _copy(tmp, 0, tmp, 200, n)
+        _haar(tmp, 200, n >> lm, 1 << lm)
+        v := _flatness(tmp, 200, n, ((lm + 1) as f64) * bias)
+        if v < best:
+            best = v
+            level = -1
+        end
+    end
+    repeat lm + (transient or narrow ? 0 : 1) in k:
+        _haar(tmp, 0, n >> k, 1 << k)
+        b := transient ? lm - k - 1 : k + 1
+        v := _flatness(tmp, 0, n, (b as f64) * bias)
+        if v < best:
+            best = v
+            level = k + 1
+        end
+    end
+    mut metric := transient ? 2 * level : -2 * level
+    if narrow and (metric == 0 or metric == -2 * lm):
+        metric--
+    end
+    ret metric
+end
+
+func _tf_analysis(e &: _CeltEnc, x: f64*, tf: int*, transient: bool, lambda: int, lm: int): int:
+    len := e.core.end_band
+    bias := 0.04 * math.Max(-0.25, 0.5 - e.estimate)
+    repeat len in i:
+        e.paths[i] = _tf_metric(e, x, i, transient, lm, bias)
+    end
+    row := lm * 8 + (transient ? 4 : 0)
+    mut select := 0
+    mut first := 0
+    repeat 3 in pass:
+        sel := pass == 2 ? select : pass
+        a := 2 * _TF_SELECT[row + 2 * sel]
+        b := 2 * _TF_SELECT[row + 2 * sel + 1]
+        mut cost0 := 0
+        mut cost1 := transient ? 0 : lambda
+        repeat len in i:
+            if i > 0:
+                e.paths[21 + i] = cost0 < cost1 + lambda ? 0 : 1
+                e.paths[42 + i] = cost0 + lambda < cost1 ? 0 : 1
+                next := _imin(cost0, cost1 + lambda)
+                cost1 = _imin(cost0 + lambda, cost1)
+                cost0 = next
+            end
+            cost0 += e.value[i] * _iabs(e.paths[i] - a)
+            cost1 += e.value[i] * _iabs(e.paths[i] - b)
+        end
+        least := _imin(cost0, cost1)
+        if pass == 0:
+            first = least
+        else pass == 1:
+            select = least < first and transient ? 1 : 0
+        else:
+            tf[len - 1] = cost0 < cost1 ? 0 : 1
+        end
+    end
+    mut i := len - 2
+    until i >= 0:
+        tf[i] = e.paths[(tf[i + 1] == 1 ? 42 : 21) + i + 1]
+        i--
+    end
+    ret select
+end
+
+func _median3(p: f64*, at: int): f64:
+    lo := math.Min(p[at], p[at + 1])
+    hi := math.Max(p[at], p[at + 1])
+    ret math.Max(lo, math.Min(hi, p[at + 2]))
+end
+
+func _median5(p: f64*, at: int): f64:
+    a := math.Min(p[at], p[at + 1])
+    b := math.Max(p[at], p[at + 1])
+    c := math.Min(p[at + 3], p[at + 4])
+    d := math.Max(p[at + 3], p[at + 4])
+    lo := math.Max(a, c)
+    hi := math.Min(b, d)
+    least := math.Min(lo, hi)
+    most := math.Max(lo, hi)
+    ret math.Max(least, math.Min(most, p[at + 2]))
+end
+
+func _follow(e &: _CeltEnc, f: f64*, noise: int, at: int, last &: int):
+    p := e.long
+    stop := e.core.end_band
+    f[at] = p[at]
+    repeat 1 to stop - 1 in i:
+        if p[at + i] > p[at + i - 1] + 0.5:
+            last = i
+        end
+        f[at + i] = math.Min(f[at + i - 1] + 1.5, p[at + i])
+    end
+    mut k := last - 1
+    until k >= 0:
+        f[at + k] = math.Min(f[at + k], math.Min(f[at + k + 1] + 2.0, p[at + k]))
+        k--
+    end
+    repeat 2 to stop - 3 in i:
+        f[at + i] = math.Max(f[at + i], _median5(p, at + i - 2) - 1.0)
+    end
+    low := _median3(p, at) - 1.0
+    f[at] = math.Max(f[at], low)
+    f[at + 1] = math.Max(f[at + 1], low)
+    high := _median3(p, at + stop - 3) - 1.0
+    f[at + stop - 2] = math.Max(f[at + stop - 2], high)
+    f[at + stop - 1] = math.Max(f[at + stop - 1], high)
+    repeat stop in i:
+        f[at + i] = math.Max(f[at + i], f[noise + i])
+    end
+end
+
+func _dynalloc(e &: _CeltEnc, offsets: int*, transient: bool, bytes: int, ch: int, lm: int): f64:
+    start := e.core.start
+    stop := e.core.end_band
+    f := e.tmp
+    noise := 60
+    mask := 90
+    sig := 120
+    mut depth := -31.9
+    repeat stop in i:
+        offsets[i] = 0
+        f[noise + i] = 0.0625 * (_LOG_N[i] as f64) - 6.5 - _ENERGY_MEAN[i] + 0.0062 * (((i + 5) * (i + 5)) as f64)
+        mut v := e.log[i] - f[noise + i]
+        if ch == 2:
+            v = math.Max(v, e.log[21 + i] - f[noise + i])
+        end
+        depth = math.Max(depth, v)
+        f[sig + i] = v
+        f[mask + i] = i > 0 ? math.Max(v, f[mask + i - 1] - 2.0) : v
+    end
+    mut k := stop - 2
+    until k >= 0:
+        f[mask + k] = math.Max(f[mask + k], f[mask + k + 1] - 3.0)
+        k--
+    end
+    repeat stop in i:
+        ratio := f[sig + i] - math.Max(math.Max(0.0, depth - 12.0), f[mask + i])
+        e.weight[i] = 32 >> _iclamp(-_floor(0.5 + ratio), 0, 5)
+    end
+    e.boost = 0
+    if bytes <= 50 or lm < 1:
+        repeat stop in i:
+            e.value[i] = 13
+        end
+        ret depth
+    end
+    mut last := 0
+    repeat ch in c:
+        _follow(e, f, noise, c * 21, last)
+    end
+    halve := (not e.vbr or e.constrained) and not transient
+    strict := not e.vbr or (e.constrained and not transient)
+    cap := ((2 * bytes) / 3) << 6
+    mut full := false
+    repeat start to stop - 1 in i:
+        mut v := 0.0
+        if ch == 2:
+            r := math.Max(f[21 + i], f[i] - 4.0)
+            l := math.Max(f[i], r - 4.0)
+            v = 0.5 * (math.Max(0.0, e.log[i] - l) + math.Max(0.0, e.log[21 + i] - r))
+        else:
+            v = math.Max(0.0, e.log[i] - f[i])
+        end
+        e.value[i] = _floor(0.5 + 13.0 * _exp2(math.Min(v, 4.0)))
+        if halve:
+            v *= 0.5
+        end
+        if i < 8:
+            v *= 2.0
+        end
+        if i >= 12:
+            v *= 0.5
+        end
+        v = math.Min(v, 4.0) + 1.0e-9
+        width := (ch * _width(i)) << lm
+        mut boost := 0
+        mut bits := 0
+        if width < 6:
+            boost = v as int
+            bits = (boost * width) << 3
+        else width > 48:
+            boost = (v * 8.0) as int
+            bits = ((boost * width) << 3) / 8
+        else:
+            boost = (v * (width as f64) / 6.0) as int
+            bits = (boost * 6) << 3
+        end
+        if not full:
+            if strict and ((e.boost + bits) >> 6) > (2 * bytes) / 3:
+                offsets[i] = cap - e.boost
+                e.boost = cap
+                full = true
+            else:
+                offsets[i] = boost
+                e.boost += bits
+            end
+        end
+    end
+    ret depth
+end
+
+func _spreading(e &: _CeltEnc, x: f64*, update: bool, ch: int, lm: int): int:
+    stop := e.core.end_band
+    if (_width(stop - 1) << lm) <= 8:
+        ret 0
+    end
+    mut sum := 0
+    mut bands := 0
+    mut high := 0
+    repeat ch in c:
+        repeat stop in i:
+            n := _width(i) << lm
+            if n > 8:
+                at := (c * 120 + _BANDS[i]) << lm
+                mut t0 := 0
+                mut t1 := 0
+                mut t2 := 0
+                repeat n in j:
+                    v := x[at + j] * x[at + j] * (n as f64)
+                    if v < 0.25:
+                        t0++
+                        if v < 0.0625:
+                            t1++
+                            if v < 0.015625:
+                                t2++
+                            end
+                        end
+                    end
+                end
+                if i > 17:
+                    high += (32 * (t1 + t0)) / n
+                end
+                score := (2 * t2 >= n ? 1 : 0) + (2 * t1 >= n ? 1 : 0) + (2 * t0 >= n ? 1 : 0)
+                sum += score * e.weight[i]
+                bands += e.weight[i]
+            end
+        end
+    end
+    if update:
+        if high > 0:
+            high /= ch * (stop - 17)
+        end
+        e.hf = (e.hf + high) >> 1
+        level := e.hf + (e.tapset == 2 ? 4 : (e.tapset == 0 ? -4 : 0))
+        e.tapset = level > 22 ? 2 : (level > 18 ? 1 : 0)
+    end
+    sum = ((sum << 8) / bands + e.tonal) >> 1
+    e.tonal = sum
+    sum = (3 * sum + ((3 - e.spread) << 7) + 66) >> 2
+    if sum < 80:
+        ret 3
+    end
+    if sum < 256:
+        ret 2
+    end
+    ret sum < 384 ? 1 : 0
+end
+
+func _alloc_trim(e &: _CeltEnc, x: f64*, rate: int, ch: int, lm: int): int:
+    stop := e.core.end_band
+    mut trim := 5.0
+    if rate < 64000:
+        trim = 4.0
+    else rate < 80000:
+        trim = 4.0 + (((rate - 64000) >> 10) as f64) / 16.0
+    end
+    if ch == 2:
+        n := 120 << lm
+        mut sum := 0.0
+        mut least := 0.0
+        repeat _imax(8, e.intensity) in i:
+            at := _BANDS[i] << lm
+            v := _inner(x, at, x, n + at, _width(i) << lm)
+            if i < 8:
+                sum += v
+                least = math.Min(1.0, math.Abs(0.125 * sum))
+            else:
+                least = math.Min(least, math.Abs(v))
+            end
+        end
+        sum = math.Min(1.0, math.Abs(0.125 * sum))
+        a := _log2(1.001 - sum * sum)
+        b := math.Max(0.5 * a, _log2(1.001 - least * least))
+        trim += math.Max(-4.0, 0.75 * a)
+        e.saving = math.Min(e.saving + 0.25, -(0.5 * b))
+    end
+    mut diff := 0.0
+    repeat ch in c:
+        repeat stop - 1 in i:
+            diff += e.log[c * 21 + i] * ((2 + 2 * i - stop) as f64)
+        end
+    end
+    diff /= (ch * (stop - 1)) as f64
+    trim -= math.Max(-2.0, math.Min(2.0, (diff + 1.0) / 6.0))
+    trim -= 2.0 * e.estimate
+    ret _iclamp(_floor(0.5 + trim), 0, 10)
+end
+
+func _dual_better(x: f64*, lm: int): bool:
+    mut lr := 1.0e-15
+    mut ms := 1.0e-15
+    n := 120 << lm
+    repeat _BANDS[13] << lm in j:
+        l := x[j]
+        r := x[n + j]
+        lr += math.Abs(l) + math.Abs(r)
+        ms += math.Abs(l + r) + math.Abs(l - r)
+    end
+    bins := _BANDS[13] << (lm + 1)
+    ret ((bins + (lm <= 1 ? 5 : 13)) as f64) * 0.707107 * ms > (bins as f64) * lr
+end

@@ -1,10 +1,13 @@
+import conv
 import env
 import fs
 import fs.dir
 import io
 import os
 import os.power
+import os.process
 import str
+import time
 
 func show(name: str, text: str):
     st := power.ParsePmset(text)
@@ -16,29 +19,57 @@ func same(st: power.PowerStatus): bool:
         power.IsCharging() == st.charging and power.IsOnBattery() == (st.has_battery and not st.on_ac)
 end
 
+func stub(folder: str, name: str, body: str):
+    path := folder + "/" + name
+    _n := io.WriteFile(path, "#!/bin/sh\n" + body + "\n")
+    _c := fs.Chmod(path, 493)
+end
+
+func helper(folder: str): int:
+    mut tries := 0
+    until not io.ReadFile(folder + "/pid").EndsWith("\n") and tries < 250:
+        time.Sleep(20)
+        tries++
+    end
+    ret conv.AtoiOr(io.ReadFile(folder + "/pid").Trim(), 0)
+end
+
 func inhibit():
     if SALAM_OS_LINUX:
         folder := os.TempDir() + "/salam-power-" + str.FromInt(os.Pid() as i64)
         _made := os.MkdirAll(folder)
-        each name in ["systemd-inhibit", "pkill"]:
-            path := folder + "/" + name
-            _n := io.WriteFile(path, "#!/bin/sh\nexit 0\n")
-            _c := fs.Chmod(path, 493)
-        end
+        stub(folder, "pkill", "exit 0")
+        stub(folder, "sleep", "echo $$ > '" + folder + "/pid'; exec /bin/sleep 60")
         real := env.Get("PATH")
         set := env.Set("PATH", folder)
         if not set or env.Get("PATH") != folder:
             println "cannot set PATH"
             ret
         end
+        if power.BeginPreventSleep() or power.IsSleepPrevented() or power.LastError().Len() == 0:
+            println "wrong without a helper"
+        end
+        stub(folder, "systemd-inhibit", "exit 1")
+        if power.PreventSleep() or power.IsSleepPrevented():
+            println "wrong with a refusing helper"
+        end
+        stub(folder, "systemd-inhibit", "echo \"$1 $2\" > '" + folder + "/args'; shift 2; exec \"$@\"")
         if not power.BeginPreventSleep() or not power.BeginPreventSleep() or not power.IsSleepPrevented():
             println "wrong begin"
         end
+        pid := helper(folder)
+        held := process.Alive(pid)
         if not power.EndPreventSleep() or not power.IsSleepPrevented() or not power.RefreshInhibitState():
             println "wrong nested end"
         end
         if not power.EndPreventSleep() or power.IsSleepPrevented():
             println "wrong end"
+        end
+        if io.ReadFile(folder + "/args").Trim() != "--what=idle:sleep --why=Salam power inhibit":
+            println "wrong arguments"
+        end
+        if pid <= 0 or not held or process.Alive(pid):
+            println "wrong helper process", pid, held
         end
         _back := env.Set("PATH", real)
         _gone := dir.RemoveAll(folder)

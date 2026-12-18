@@ -19,7 +19,7 @@ import mem
 import str
 import os
 import io
-import os.shell
+import os.internal.tool
 import filepath
 
 // Drag-source initiation abstractions (best-effort).
@@ -86,28 +86,6 @@ func _ok(): bool:
     ret true
 end
 
-func _quote_sh(s: str): str:
-    if s.Len() == 0: ret str.Clone("''") end
-    mut sb := str.NewBuilder()
-    str.BufAppendChar(sb, 39)
-    n := s.Len()
-    mut i := 0
-    until i < n:
-        ch := s.Substr(i, 1)
-        if ch == "'":
-            str.BufAppend(sb, "'\\''")
-        else:
-            str.BufAppend(sb, ch)
-        end
-        mem.Free(ch as void*)
-        i++
-    end
-    str.BufAppendChar(sb, 39)
-    out := str.BufStr(sb)
-    str.BufFree(sb)
-    ret out
-end
-
 func _temp_dir(): str:
     t := os.TempDir()
     if t.Len() == 0:
@@ -127,23 +105,6 @@ func _stage_path(prefix: str, suffix: str): str:
     ret out
 end
 
-func _has_cmd(name: str): bool:
-    mut sb := str.NewBuilder()
-    str.BufAppend(sb, "command -v ")
-    q := str.Replace(name, "'", "'\\''")
-    str.BufAppend(sb, "'")
-    str.BufAppend(sb, q)
-    str.BufAppend(sb, "' >/dev/null 2>&1")
-    mem.Free(q as void*)
-    cmd := str.BufStr(sb)
-    str.BufFree(sb)
-    r := shell.Exec(cmd)
-    mem.Free(cmd as void*)
-    mem.Free(r.out as void*)
-    mem.Free(r.err as void*)
-    ret r.code == 0
-end
-
 @en "LastError"
 @fa "آخرین خطا"
 pub func LastError(): str:
@@ -154,7 +115,7 @@ end
 @fa "پشتیبانی‌شده"
 pub func Supported(): bool:
     if SALAM_OS_LINUX or SALAM_OS_BSD:
-        ret _has_cmd("dragon") or _has_cmd("dragon-drop") or _has_cmd("ripdrag")
+        ret tool.Has("dragon") or tool.Has("dragon-drop") or tool.Has("ripdrag")
     else:
         ret false
     end
@@ -296,34 +257,33 @@ pub func StartDrag(_native: void*, payload: DragPayload, _options: DragOptions =
 
     if SALAM_OS_LINUX or SALAM_OS_BSD:
         // Best-effort: delegate to external drag helpers (dragon/ripdrag) when available.
-        mut cmd := ""
-        if _has_cmd("dragon"):
-            cmd = "dragon --and-exit"
-        else _has_cmd("dragon-drop"):
-            cmd = "dragon-drop --and-exit"
-        else _has_cmd("ripdrag"):
-            cmd = "ripdrag -a -s 48"
+        mut helper := ""
+        mut args := Vector {} as Vector<str>
+        defer args.Free()
+        if tool.Has("dragon"):
+            helper = "dragon"
+            args.Push("--and-exit")
+        else tool.Has("dragon-drop"):
+            helper = "dragon-drop"
+            args.Push("--and-exit")
+        else tool.Has("ripdrag"):
+            helper = "ripdrag"
+            args.Push("-a")
+            args.Push("-s")
+            args.Push("48")
         end
-        if cmd.Len() == 0:
+        if helper.Len() == 0:
             _set_error("No drag helper available (install dragon or ripdrag)")
             ret false
         end
-        mut sb := str.NewBuilder()
-        str.BufAppend(sb, cmd)
         mut staged := Vector {} as Vector<str>
         mut added := 0
         if (payload.kind & SOURCE_IMAGE_PATH) != 0 and payload.image_path.Len() > 0:
-            q := _quote_sh(payload.image_path)
-            str.BufAppend(sb, " ")
-            str.BufAppend(sb, q)
-            mem.Free(q as void*)
+            args.Push(payload.image_path)
             added++
         end
         repeat payload.files.Len() in i:
-            q := _quote_sh(payload.files.Get(i))
-            str.BufAppend(sb, " ")
-            str.BufAppend(sb, q)
-            mem.Free(q as void*)
+            args.Push(payload.files.Get(i))
             added++
         end
         // Best-effort fallback for text/URI payloads: stage content as a temporary file.
@@ -332,12 +292,8 @@ pub func StartDrag(_native: void*, payload: DragPayload, _options: DragOptions =
         if added == 0 and (payload.kind & SOURCE_URI) != 0 and payload.uri.Len() > 0:
             path := _stage_path("salam-drag-uri-", ".txt")
             _w := io.WriteFile(path, payload.uri)
-            staged.Push(str.Clone(path))
-            q := _quote_sh(path)
-            str.BufAppend(sb, " ")
-            str.BufAppend(sb, q)
-            mem.Free(q as void*)
-            mem.Free(path as void*)
+            staged.Push(path)
+            args.Push(path)
             added++
             _set_error(
                 "Text/URI drag-source uses file-staging fallback on Linux (temp file cleanup is best-effort)"
@@ -346,12 +302,8 @@ pub func StartDrag(_native: void*, payload: DragPayload, _options: DragOptions =
         if added == 0 and (payload.kind & SOURCE_TEXT) != 0 and payload.text.Len() > 0:
             path := _stage_path("salam-drag-text-", ".txt")
             _w := io.WriteFile(path, payload.text)
-            staged.Push(str.Clone(path))
-            q := _quote_sh(path)
-            str.BufAppend(sb, " ")
-            str.BufAppend(sb, q)
-            mem.Free(q as void*)
-            mem.Free(path as void*)
+            staged.Push(path)
+            args.Push(path)
             added++
             _set_error(
                 "Text drag-source uses file-staging fallback on Linux (temp file cleanup is best-effort)"
@@ -362,11 +314,7 @@ pub func StartDrag(_native: void*, payload: DragPayload, _options: DragOptions =
             _set_error("Unsupported or empty drag payload for Linux helper fallback")
             ret false
         end
-        str.BufAppend(sb, " >/dev/null 2>&1 &")
-        final := str.BufStr(sb)
-        str.BufFree(sb)
-        ok := shell.System(final) == 0
-        mem.Free(final as void*)
+        ok := tool.Detach(helper, args)
         if not ok:
             repeat staged.Len() in si:
                 mem.Free(staged.Get(si) as void*)

@@ -1,0 +1,116 @@
+import env
+import fs
+import fs.dir
+import io
+import os
+import os.desktop.associations
+import os.desktop.launch
+import str
+import time
+
+func check(name: str, got: str, want: str):
+    if got != want:
+        println "wrong", name
+        println "  got ", got
+        println "  want", want
+    end
+end
+
+func yes(value: bool): str:
+    ret value ? "yes" : "no"
+end
+
+func stub(folder: str, name: str, body: str):
+    path := folder + "/bin/" + name
+    log := "{ printf '%s' '" + name + "'; for a in \"$@\"; do printf ' [%s]' \"$a\"; done; echo; } >> '" + folder + "/log'\n"
+    _n := io.WriteFile(path, "#!/bin/sh\n" + log + body + "\n")
+    _c := fs.Chmod(path, 493)
+end
+
+func calls(folder: str): str:
+    mut tries := 0
+    until not io.ReadFile(folder + "/log").EndsWith("\n") and tries < 250:
+        time.Sleep(20)
+        tries++
+    end
+    text := io.ReadFile(folder + "/log").Trim()
+    _r := os.Remove(folder + "/log")
+    ret text
+end
+
+func test_open(folder: str, odd: str):
+    stub(folder, "xdg-open", "exit 3")
+    stub(folder, "gio", "exit 0")
+    url := "https://example.com/?q=a b&c='$(id)';`id`\"d\""
+    check("url", yes(launch.OpenURL(url)), "yes")
+    check("url calls", calls(folder), "xdg-open [" + url + "]\ngio [open] [" + url + "]")
+    stub(folder, "xdg-open", "exit 0")
+    check("mail", yes(launch.OpenMail("ali@example.com") and launch.OpenMail("mailto:sara@example.com")), "yes")
+    check("mail calls", calls(folder), "xdg-open [mailto:ali@example.com]\nxdg-open [mailto:sara@example.com]")
+    check("path", yes(launch.OpenPath(odd)), "yes")
+    check("path call", calls(folder), "xdg-open [" + odd + "]")
+    check("missing path", yes(launch.OpenPath(odd + "x")), "no")
+    check("option as url", yes(launch.OpenURL("--help")), "no")
+    check("empty", yes(launch.OpenURL("") or launch.OpenPath("") or launch.OpenMail("") or launch.Reveal("")), "no")
+    check("nothing ran", yes(os.Exists(folder + "/log")), "no")
+    stub(folder, "nautilus", "exit 1")
+    stub(folder, "dolphin", "exit 0")
+    check("reveal", yes(launch.Reveal(odd)), "yes")
+    check("reveal calls", calls(folder), "nautilus [--select] [" + odd + "]\ndolphin [--select] [" + odd + "]")
+    stub(folder, "nohup", "exit 0")
+    check("detached", yes(launch.RunDetached("demo one 'two three'")), "yes")
+    check("detached call", calls(folder), "nohup [demo] [one] [two three]")
+    check("supported", yes(launch.IsSupported()) + launch.SessionKind(), "yesheadless-or-unknown")
+end
+
+func test_associations(folder: str, odd: str):
+    stub(folder, "xdg-mime", "[ \"$1 $2\" = 'query default' ] && echo viewer.desktop; exit 0")
+    check("extension", associations.NormalizeExtension("TXT") + associations.MimeForExtension("txt"), ".txttext/plain")
+    check("by extension", associations.QueryDefaultForExtension("txt"), "viewer.desktop")
+    mime := "text/x; touch bad"
+    check("by type", associations.QueryDefaultForMime(mime), "viewer.desktop")
+    check("query calls", calls(folder), "xdg-mime [query] [default] [text/plain]\nxdg-mime [query] [default] [" + mime + "]")
+    check("set", yes(associations.SetDefaultForMimeLinux(mime, "a b.desktop")), "yes")
+    check("set call", calls(folder), "xdg-mime [default] [a b.desktop] [" + mime + "]")
+    check("info", associations.InfoForExtension("txt").handler, "viewer.desktop")
+    entry := folder + "/.local/share/applications/demo.desktop"
+    check("entry", yes(associations.RegisterDesktopEntryLinux("demo", "Demo", "demo %f") and os.Exists(entry)), "yes")
+    made := associations.RegisterFileAssociation("txt", "demo", "Demo", "demo %f")
+    check("register", yes(made.supported) + made.handler, "yesviewer.desktop")
+    _rest := calls(folder)
+    stub(folder, "my viewer", "exit 0")
+    stub(folder, "viewer", "exit 0")
+    check("program with a space", yes(associations.OpenWith("my viewer", odd)), "yes")
+    check("its call", calls(folder), "my viewer [" + odd + "]")
+    check("with options", yes(associations.OpenWith("viewer --title 'a b' \"c;d\"", odd)), "yes")
+    check("options call", calls(folder), "viewer [--title] [a b] [c;d] [" + odd + "]")
+    check("no such program", yes(associations.OpenWith("viewer;touch bad", odd)), "no")
+    check("nothing", yes(associations.OpenWith("", odd) or associations.OpenWith("viewer", "")), "no")
+    check("note", yes(associations.Note().Len() > 0), "yes")
+    check("no command ran", yes(os.Exists("bad") or os.Exists(folder + "/bad")), "no")
+end
+
+func main:
+    if SALAM_OS_LINUX:
+        folder := os.RealPath(os.TempDir()) + "/salam-launch-" + str.FromInt(os.Pid() as i64)
+        _bin := os.MkdirAll(folder + "/bin")
+        each name in ["DISPLAY", "WAYLAND_DISPLAY", "XDG_DATA_HOME"]:
+            _u := env.Unset(name)
+        end
+        real := env.Get("PATH")
+        set := env.Set("PATH", folder + "/bin")
+        _h := env.Set("HOME", folder)
+        if not set or env.Get("PATH") != folder + "/bin" or env.Get("HOME") != folder:
+            println "cannot set PATH"
+            ret 1
+        end
+        odd := folder + "/x'y;$(touch bad) \"z\".txt"
+        _n := io.WriteFile(odd, "x")
+        test_open(folder, odd)
+        test_associations(folder, odd)
+        _back := env.Set("PATH", real)
+        _gone := dir.RemoveAll(folder)
+    end
+    println "launch commands checked"
+    ret 0
+end

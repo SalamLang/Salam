@@ -1,0 +1,496 @@
+@en "ble"
+@fa "بلوتوث"
+package ble
+
+import conv
+import gui.device
+import str
+
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "prop_broadcast"
+@fa "ویژگی‌پخش"
+pub const prop_broadcast := 1
+
+@en "prop_read"
+@fa "ویژگی‌خواندنی"
+pub const prop_read := 2
+
+@en "prop_write_no_response"
+@fa "ویژگی‌نوشتن‌بی‌پاسخ"
+pub const prop_write_no_response := 4
+
+@en "prop_write"
+@fa "ویژگی‌نوشتنی"
+pub const prop_write := 8
+
+@en "prop_notify"
+@fa "ویژگی‌اعلان"
+pub const prop_notify := 16
+
+@en "prop_indicate"
+@fa "ویژگی‌اعلان‌تاییدی"
+pub const prop_indicate := 32
+
+@en "prop_signed_write"
+@fa "ویژگی‌نوشتن‌امضاشده"
+pub const prop_signed_write := 64
+
+@en "prop_extended"
+@fa "ویژگی‌گسترده"
+pub const prop_extended := 128
+
+@en "max_value"
+@fa "بیشینه‌مقدار"
+pub const max_value := 512
+
+@en "heart_rate_service"
+@fa "سرویس‌ضربان‌قلب"
+pub const heart_rate_service := "0000180d-0000-1000-8000-00805f9b34fb"
+
+@en "heart_rate_measurement"
+@fa "اندازه‌ضربان‌قلب"
+pub const heart_rate_measurement := "00002a37-0000-1000-8000-00805f9b34fb"
+
+mut _listening := false
+mut _sub_keys := Vector {} as Vector<str>
+mut _sub_hooks := Vector {} as Vector<func (Vector<u8>)>
+
+@en "ConnectionState"
+@fa "وضعیت‌اتصال"
+pub enum ConnectionState:
+    @en "Disconnected"
+    @fa "قطع شده"
+    Disconnected, @en "Connecting"
+    @fa "وصل شونده"
+    Connecting, @en "Connected"
+    @fa "وصل شده"
+    Connected, @en "Failed"
+    @fa "ناموفق"
+    Failed
+end
+
+@en "OperationState"
+@fa "وضعیت‌عملیات"
+pub enum OperationState:
+    @en "Idle"
+    @fa "بیکار"
+    Idle, @en "Waiting"
+    @fa "منتظر"
+    Waiting, @en "Ready"
+    @fa "آماده"
+    Ready, @en "Denied"
+    @fa "رد شده"
+    Denied, @en "Failed"
+    @fa "ناموفق"
+    Failed
+end
+
+@en "Characteristic"
+@fa "مشخصه"
+pub struct Characteristic:
+    @en "uuid"
+    @fa "شناسه یکتا"
+    pub uuid: str = ""
+    @en "properties"
+    @fa "ویژگی ها"
+    pub properties: int = 0
+
+    @en "CanRead"
+    @fa "خواندنی است"
+    pub func CanRead(): bool:
+        ret (this.properties & prop_read) != 0
+    end
+
+    @en "CanWrite"
+    @fa "نوشتنی است"
+    pub func CanWrite(): bool:
+        ret (this.properties & (prop_write | prop_write_no_response)) != 0
+    end
+
+    @en "CanNotify"
+    @fa "اعلان دارد"
+    pub func CanNotify(): bool:
+        ret (this.properties & (prop_notify | prop_indicate)) != 0
+    end
+end
+
+@en "Service"
+@fa "سرویس"
+pub struct Service:
+    @en "uuid"
+    @fa "شناسه یکتا"
+    pub uuid: str = ""
+    @en "characteristics"
+    @fa "مشخصه ها"
+    pub characteristics: Vector<Characteristic> = Vector {}
+end
+
+@en "HeartRate"
+@fa "ضربان‌قلب"
+pub struct HeartRate:
+    @en "bpm"
+    @fa "ضربان"
+    pub bpm: int = 0
+    @en "contact"
+    @fa "تماس"
+    pub contact: bool = true
+    @en "energy"
+    @fa "انرژی"
+    pub energy: int = -1
+    @en "intervals"
+    @fa "فاصله ها"
+    pub intervals: Vector<int> = Vector {}
+end
+
+func _hex_value(c: int): int:
+    if c >= 48 and c <= 57:
+        ret c - 48
+    end
+    if c >= 97 and c <= 102:
+        ret c - 87
+    end
+    if c >= 65 and c <= 70:
+        ret c - 55
+    end
+    ret -1
+end
+
+func _hex(data: Vector<u8>): str:
+    digits := "0123456789abcdef" as u8*
+    mut b := str.NewBuilder()
+    each x in data:
+        v := x as int
+        str.BufAppendChar(b, digits[v >> 4] as int)
+        str.BufAppendChar(b, digits[v & 15] as int)
+    end
+    out := str.Clone(str.BufStr(b))
+    str.BufFree(b)
+    ret out
+end
+
+func _unhex(text: str): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    n := text.Len()
+    raw := text as u8*
+    mut i := 0
+    until i + 1 < n:
+        hi := _hex_value(raw[i] as int)
+        lo := _hex_value(raw[i + 1] as int)
+        if hi < 0 or lo < 0:
+            ret out
+        end
+        out.Push(((hi << 4) | lo) as u8)
+        i += 2
+    end
+    ret out
+end
+
+func _key(id: str, service: str, characteristic: str): str:
+    ret id + "|" + FullUuid(service) + "|" + FullUuid(characteristic)
+end
+
+func _op_state(code: int): OperationState:
+    ret match code:
+        1: OperationState.Waiting end
+        2: OperationState.Ready end
+        3: OperationState.Denied end
+        4: OperationState.Failed end
+        else: OperationState.Idle end
+    end
+end
+
+func _drain():
+    all := _os_take()
+    if all.Len() == 0:
+        ret
+    end
+    records := all.Split("\x1e")
+    defer records.Free()
+    each record in records:
+        fields := record.Split("\x1f")
+        if fields.Len() == 4:
+            k := _key(fields[0], fields[1], fields[2])
+            each i, sk in _sub_keys:
+                if sk == k:
+                    hook := _sub_hooks.Get(i)
+                    hook(_unhex(fields[3]))
+                end
+            end
+        end
+        fields.Free()
+    end
+end
+
+func _listen():
+    if not _listening:
+        _listening = true
+        device.Listen((): _drain() end)
+    end
+end
+
+@en "ValidUuid"
+@fa "شناسه یکتای معتبر"
+pub func ValidUuid(uuid: str): bool:
+    n := uuid.Len()
+    if n != 4 and n != 8 and n != 36:
+        ret false
+    end
+    raw := uuid as u8*
+    repeat n in i:
+        c := raw[i] as int
+        if n == 36 and (i == 8 or i == 13 or i == 18 or i == 23):
+            if c != 45:
+                ret false
+            end
+        else _hex_value(c) < 0:
+            ret false
+        end
+    end
+    ret true
+end
+
+@en "FullUuid"
+@fa "شناسه یکتای کامل"
+pub func FullUuid(uuid: str): str:
+    if not ValidUuid(uuid):
+        ret ""
+    end
+    low := str.Lower(uuid)
+    if uuid.Len() == 4:
+        ret "0000" + low + "-0000-1000-8000-00805f9b34fb"
+    end
+    if uuid.Len() == 8:
+        ret low + "-0000-1000-8000-00805f9b34fb"
+    end
+    ret low
+end
+
+@en "SameUuid"
+@fa "شناسه یکتای یکسان"
+pub func SameUuid(a: str, b: str): bool:
+    fa := FullUuid(a)
+    ret fa.Len() > 0 and fa == FullUuid(b)
+end
+
+@en "ParseHeartRate"
+@fa "تجزیه ضربان قلب"
+pub func ParseHeartRate(data: Vector<u8>): HeartRate:
+    mut out := HeartRate {}
+    n := data.Len()
+    if n < 2:
+        ret out
+    end
+    flags := data.Get(0) as int
+    mut at := 2
+    if (flags & 1) != 0:
+        if n < 3:
+            ret out
+        end
+        out.bpm = (data.Get(1) as int) | ((data.Get(2) as int) << 8)
+        at = 3
+    else:
+        out.bpm = data.Get(1) as int
+    end
+    out.contact = (flags & 4) == 0 or (flags & 2) != 0
+    if (flags & 8) != 0:
+        if at + 1 < n:
+            out.energy = (data.Get(at) as int) | ((data.Get(at + 1) as int) << 8)
+        end
+        at += 2
+    end
+    if (flags & 16) != 0:
+        until at + 1 < n:
+            raw := (data.Get(at) as int) | ((data.Get(at + 1) as int) << 8)
+            out.intervals.Push((raw * 1000 + 512) / 1024)
+            at += 2
+        end
+    end
+    ret out
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+    ret _os_supported()
+end
+
+@en "Connect"
+@fa "وصل کردن"
+pub func Connect(id: str): bool:
+    if id.Len() == 0:
+        ret false
+    end
+    _listen()
+    ret _os_connect(id)
+end
+
+@en "Disconnect"
+@fa "قطع کردن"
+pub func Disconnect(id: str): bool:
+    if id.Len() == 0:
+        ret false
+    end
+    ret _os_disconnect(id)
+end
+
+@en "State"
+@fa "وضعیت"
+pub func State(id: str): ConnectionState:
+    ret match _os_state(id):
+        1: ConnectionState.Connecting end
+        2: ConnectionState.Connected end
+        3: ConnectionState.Failed end
+        else: ConnectionState.Disconnected end
+    end
+end
+
+@en "Services"
+@fa "سرویس ها"
+pub func Services(id: str): Vector<Service>:
+    mut out := Vector {} as Vector<Service>
+    all := _os_services(id)
+    if all.Len() == 0:
+        ret out
+    end
+    records := all.Split("\x1e")
+    defer records.Free()
+    each record in records:
+        fields := record.Split("\x1f")
+        if fields.Len() == 3:
+            su := FullUuid(fields[0])
+            if out.Len() == 0 or out.Get(out.Len() - 1).uuid != su:
+                out.Push(Service { uuid = su })
+            end
+            if fields[1].Len() > 0:
+                mut last := out.Get(out.Len() - 1)
+                last.characteristics.Push(Characteristic {
+                    uuid = FullUuid(fields[1]),
+                    properties = conv.AtoiOr(fields[2], 0)
+                })
+                out.Set(out.Len() - 1, last)
+            end
+        end
+        fields.Free()
+    end
+    ret out
+end
+
+@en "Read"
+@fa "خواندن"
+pub func Read(id: str, service: str, characteristic: str): bool:
+    if id.Len() == 0 or not ValidUuid(service) or not ValidUuid(characteristic):
+        ret false
+    end
+    _listen()
+    ret _os_read(id, FullUuid(service), FullUuid(characteristic))
+end
+
+@en "ReadStatus"
+@fa "وضعیت خواندن"
+pub func ReadStatus(id: str, service: str, characteristic: str): OperationState:
+    ret _op_state(_os_op_state(id, FullUuid(service), FullUuid(characteristic), 0))
+end
+
+@en "Value"
+@fa "مقدار"
+pub func Value(id: str, service: str, characteristic: str): Vector<u8>:
+    ret _unhex(_os_value(id, FullUuid(service), FullUuid(characteristic)))
+end
+
+@en "Write"
+@fa "نوشتن"
+pub func Write(id: str, service: str, characteristic: str, data: Vector<u8>, with_response: bool): bool:
+    if id.Len() == 0 or not ValidUuid(service) or not ValidUuid(characteristic):
+        ret false
+    end
+    if data.Len() > max_value:
+        ret false
+    end
+    _listen()
+    ret _os_write(id, FullUuid(service), FullUuid(characteristic), _hex(data), with_response)
+end
+
+@en "WriteStatus"
+@fa "وضعیت نوشتن"
+pub func WriteStatus(id: str, service: str, characteristic: str): OperationState:
+    ret _op_state(_os_op_state(id, FullUuid(service), FullUuid(characteristic), 1))
+end
+
+@en "Subscribe"
+@fa "مشترک شدن"
+pub func Subscribe(id: str, service: str, characteristic: str, hook: func (Vector<u8>)): bool:
+    if id.Len() == 0 or not ValidUuid(service) or not ValidUuid(characteristic):
+        ret false
+    end
+    _listen()
+    k := _key(id, service, characteristic)
+    mut found := false
+    each i, sk in _sub_keys:
+        if sk == k:
+            _sub_hooks.Set(i, hook)
+            found = true
+        end
+    end
+    if not found:
+        _sub_keys.Push(k)
+        _sub_hooks.Push(hook)
+    end
+    ret _os_subscribe(id, FullUuid(service), FullUuid(characteristic), true)
+end
+
+@en "Unsubscribe"
+@fa "لغو اشتراک"
+pub func Unsubscribe(id: str, service: str, characteristic: str): bool:
+    k := _key(id, service, characteristic)
+    each i, sk in _sub_keys:
+        if sk == k:
+            _sub_keys.Set(i, "")
+        end
+    end
+    if id.Len() == 0 or not ValidUuid(service) or not ValidUuid(characteristic):
+        ret false
+    end
+    ret _os_subscribe(id, FullUuid(service), FullUuid(characteristic), false)
+end
+
+@en "RequestMtu"
+@fa "درخواست اندازه انتقال"
+pub func RequestMtu(id: str, size: int): bool:
+    if id.Len() == 0 or size < 23 or size > 517:
+        ret false
+    end
+    ret _os_request_mtu(id, size)
+end
+
+@en "Mtu"
+@fa "اندازه انتقال"
+pub func Mtu(id: str): int:
+    ret _os_mtu(id)
+end
+
+@en "RequestRssi"
+@fa "درخواست توان نشانه"
+pub func RequestRssi(id: str): bool:
+    if id.Len() == 0:
+        ret false
+    end
+    ret _os_request_rssi(id)
+end
+
+@en "Rssi"
+@fa "توان نشانه"
+pub func Rssi(id: str): int:
+    ret _os_rssi(id)
+end

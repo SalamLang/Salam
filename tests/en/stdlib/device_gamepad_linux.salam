@@ -1,0 +1,164 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import conv
+import device.gamepad
+import env
+import filepath
+import fs
+import gui.device
+import mem
+import os
+import str
+
+extern:
+    func mkfifo(path: str, mode: u32): int
+    func open(path: str, flags: int, ...): int
+    func write(fd: int, from: void*, count: usize): size
+    func close(fd: int): int
+end
+
+const PAD_KEYS := "130 131 133 134 136 137 13a 13b 13c 13d 13e"
+const PAD_AXES := "0 1 2 3 4 5 10 11"
+
+mut root := ""
+
+func caps(list: str, top: int): str:
+    codes := list.Split(" ")
+    defer codes.FreeAll()
+    mut word := 64
+    if SALAM_ARCH_X86 or SALAM_ARCH_ARM:
+        word = 32
+    end
+    digits := "0123456789abcdef" as u8*
+    mut b := str.NewBuilder()
+    mut words := top / word
+    until words >= 0:
+        repeat word / 4 to 1 in n:
+            mut v := 0
+            each text in codes:
+                c := conv.ParseHexOr(text, -1) as int
+                if c >= 0 and c / word == words and (c % word) / 4 == n - 1:
+                    v |= 1 << (c % 4)
+                end
+            end
+            str.BufAppendChar(b, digits[v] as int)
+        end
+        str.BufAppendChar(b, words > 0 ? 32 : 10)
+        words--
+    end
+    out := str.Clone(str.BufStr(b))
+    str.BufFree(b)
+    ret out
+end
+
+func put(path: str, text: str):
+    _ok := fs.WriteBytes(path, text)
+end
+
+func plug(n: int, name: str, ids: str, driver: str, keys: str, axes: str):
+    base := root + "/sys/class/input/event" + str.FromInt(n) + "/device"
+    _a := os.MkdirAll(base + "/capabilities")
+    _b := os.MkdirAll(base + "/id")
+    _c := os.MkdirAll(base + "/device")
+    put(base + "/name", name + "\n")
+    put(base + "/id/vendor", ids.Substr(0, 4) + "\n")
+    put(base + "/id/product", ids.Substr(5, 4) + "\n")
+    put(base + "/device/uevent", "SUBSYSTEM=test\nDRIVER=" + driver + "\n")
+    put(base + "/capabilities/key", caps(keys, 767))
+    put(base + "/capabilities/abs", caps(axes, 63))
+    put(base + "/capabilities/ff", "0\n")
+    _d := mkfifo(root + "/dev/input/event" + str.FromInt(n), 384 as u32)
+end
+
+func send(n: int, data: u8*, size: int):
+    fd := open(root + "/dev/input/event" + str.FromInt(n), 0x801)
+    _sent := write(fd, data as void*, size as usize)
+    _closed := close(fd)
+end
+
+func event(n: int, kind: int, code: int, value: int):
+    mut at := 16
+    if SALAM_ARCH_X86 or SALAM_ARCH_ARM:
+        at = 8
+    end
+    raw := mem.AllocateZeroed(24 as u64) as u8*
+    raw[at] = kind as u8
+    raw[at + 2] = (code & 255) as u8
+    raw[at + 3] = (code >> 8) as u8
+    repeat 4 in i:
+        raw[at + 4 + i] = ((value >> (i * 8)) & 255) as u8
+    end
+    send(n, raw, at + 8)
+    mem.Free(raw as void*)
+end
+
+func show():
+    each p in gamepad.Pads():
+        println "pad", p.id, p.name, p.vendor, p.product, p.standard, p.rumble, p.raw_buttons, p.raw_axes
+    end
+end
+
+func main:
+    root = filepath.Join(os.TempDir(), "salam_gamepad_test")
+    _old := os.RemoveAll(root)
+    _a := os.MkdirAll(root + "/dev/input")
+    _b := os.MkdirAll(root + "/sys/class/input")
+    _c := env.Set("SALAM_GAMEPAD", root)
+    gamepad.OnConnect((p: gamepad.Pad): println "connect", p.id, p.name end)
+    gamepad.OnDisconnect((p: gamepad.Pad): println "disconnect", p.id, p.name end)
+    gamepad.OnButton((id: int, b: gamepad.Button, down: bool): println "button", id, b as int, down end)
+
+    plug(0, "Keyboard", "1111 0001", "hid-generic", "1e 1f 20 120", "")
+    plug(1, "Mouse", "1111 0002", "hid-generic", "110 111 120", "")
+    plug(2, "Xbox Pad", "045e 028e", "xpad", PAD_KEYS, PAD_AXES)
+    println "start", gamepad.Start(), gamepad.IsRunning(), device.WatchInterval()
+    show()
+    println "quiet", gamepad.Update()
+
+    event(2, 1, 0x133, 1)
+    event(2, 3, 0, 32767)
+    event(2, 3, 1, -32768)
+    event(2, 3, 5, 255)
+    event(2, 3, 17, -1)
+    event(2, 0, 0, 0)
+    println "ready", device.WatchReady()
+    device.Notify()
+    println gamepad.IsDown(0, gamepad.Button.West), gamepad.IsDown(0, gamepad.Button.North)
+    println gamepad.AxisValue(0, gamepad.Axis.LeftX), gamepad.AxisValue(0, gamepad.Axis.LeftY)
+    println gamepad.Value(0, gamepad.Button.RightTrigger), gamepad.IsDown(0, gamepad.Button.Up)
+    println "raw", gamepad.RawButton(0, 2), gamepad.RawAxis(0, 5)
+
+    plug(7, "Sony Pad", "054c 0ce6", "playstation", PAD_KEYS + " 138 139", PAD_AXES)
+    println "hotplug", gamepad.Update()
+    event(7, 1, 0x133, 1)
+    event(7, 3, 2, 128)
+    println "sony", gamepad.Update(), gamepad.IsDown(1, gamepad.Button.North), gamepad.IsDown(1, gamepad.Button.LeftTrigger)
+
+    plug(9, "Wheel", "0eb7 0001", "hid-generic", "120 121 122 2c0", "0 1 2")
+    event(2, 1, 0x3ff, 1)
+    event(2, 3, 0x3f, 9)
+    event(2, 0, 3, 0)
+    event(2, 1, 0x130, 1)
+    event(2, 0, 0, 0)
+    send(2, "short" as u8*, 5)
+    println "wheel", gamepad.Update(), gamepad.IsDown(0, gamepad.Button.South)
+    show()
+
+    _e := os.Remove(root + "/dev/input/event2")
+    println "gone", gamepad.Update(), gamepad.IsConnected(0), gamepad.IsConnected(1)
+    println "rumble", gamepad.Rumble(1, 1.0, 0.5, 100), gamepad.Rumble(0, 1.0, 1.0, 100)
+    gamepad.Stop()
+    println "stopped", gamepad.IsRunning(), gamepad.Pads().Len(), device.WatchInterval(), gamepad.Update()
+    _f := os.RemoveAll(root)
+end

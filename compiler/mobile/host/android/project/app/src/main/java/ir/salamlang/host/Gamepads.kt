@@ -62,8 +62,11 @@ object Gamepads : InputManager.InputDeviceListener {
     @Volatile
     private var session = 0
 
-    @Volatile
-    private var running = false
+    private var running: Boolean
+        get() = Host.gamepads
+        set(value) {
+            Host.gamepads = value
+        }
 
     private fun manager(a: Activity): InputManager? =
         a.getSystemService(android.content.Context.INPUT_SERVICE) as? InputManager
@@ -211,6 +214,7 @@ object Gamepads : InputManager.InputDeviceListener {
         val mine = ++session
         main.post {
             if (mine == session) {
+                for (pad in pads.values) quiet(pad.device)
                 pads.clear()
                 im.unregisterInputDeviceListener(this)
                 im.registerInputDeviceListener(this, main)

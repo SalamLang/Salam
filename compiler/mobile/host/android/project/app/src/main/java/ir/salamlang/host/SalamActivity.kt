@@ -239,10 +239,11 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
         Host.nativeScheme(if (isDark(newConfig)) 1 else 0)
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean = Gamepads.onKey(event) || super.dispatchKeyEvent(event)
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        (Host.gamepads && Gamepads.onKey(event)) || super.dispatchKeyEvent(event)
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
-        Gamepads.onMotion(event) || super.dispatchGenericMotionEvent(event)
+        (Host.gamepads && Gamepads.onMotion(event)) || super.dispatchGenericMotionEvent(event)
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         Host.nativeKey(1, keyCode, event.metaState)
@@ -273,7 +274,7 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
     override fun onPause() {
         Host.resumed = false
         super.onPause()
-        Gamepads.release()
+        if (Host.gamepads) Gamepads.release()
         Host.nativeLifecycle(0)
     }
 

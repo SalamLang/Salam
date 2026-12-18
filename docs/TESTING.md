@@ -97,7 +97,11 @@ end
 ### 2. Whole-program tests: `func main`
 
 A file with `main` and no test functions is run as a program. Its exit code is
-the test result (0 = pass), and `// EXPECT` directives check its output.
+the test result (0 = pass), and `// EXPECT` directives check its output. A failed
+`testing` assertion fails the file even when the program ends with 0, unless the
+file has an expected output file (`.out`), expects an exit code other than 0, or
+the program called `testing.Reset()` after the failure. `salam run` ends with the
+program's own exit code.
 
 ```salam
 // EXPECT: hello
@@ -545,9 +549,11 @@ end
 
 A test that checks a crash (an index out of range, a `Pop` on an empty
 `Vector`, a failed `rule`) calls `testing.ExpectPanic()` first. It prints a
-`--- EXPECT PANIC: name` line; when the program then crashes in that test,
+`--- EXPECT PANIC ONLY: name` line; when the program then crashes in that test,
 `salam test` reports the test as passed and goes on with the next one, on every
-backend. A test that returns normally after `ExpectPanic` fails with
+backend. The test passes only if the crash came and nothing else failed: a failed
+assertion or subtest, before or after `ExpectPanic`, still fails it. Only a panic
+or a fatal signal counts as a crash; a call to `os.Exit` does not. A test that returns normally after `ExpectPanic` fails with
 `expected a panic`. Call it in the test function itself, not in a subtest. With
 `--count=N` the test has to panic in every repetition.
 
@@ -632,9 +638,9 @@ functions keep setup out of the measurement:
   counted. The setup itself still runs again on every iteration, so a slow
   setup makes the benchmark slow to finish; use `Loop` when the setup is heavy.
 
-A benchmark whose assertion fails stops early and prints no timing. An assertion
-that fails several times on the same line is printed once, with a count at the
-end: `add_test.salam:5: failed 100 times`.
+A benchmark whose assertion fails during the timed work stops early and prints no
+timing. An assertion that fails several times on the same line is printed once,
+with a count at the end: `add_test.salam:5: failed 100 times`.
 
 ```salam fragment
 func bench_sum():

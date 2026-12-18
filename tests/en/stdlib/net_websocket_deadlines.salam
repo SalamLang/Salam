@@ -1,0 +1,173 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import net.websocket
+import net.internal.rawsock
+import time
+import tls
+
+const LIMIT := 250
+const LATE := 2500
+const REQUEST := "GET /room HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+
+mut stop := false
+mut first := websocket.Client {}
+mut second := websocket.Client {}
+mut second_events := 0
+mut server_port := 0
+mut peer := rawsock.Socket {}
+
+func report(name: str, opened: bool, start: i64):
+    spent := time.MonoMillis() - start
+    println name, "open:", opened, "in time:", spent < (LATE as i64)
+end
+
+func trickle():
+    slow := rawsock.Connect("127.0.0.1", server_port)
+    repeat 100:
+        if stop or rawsock.Send(slow, "x") <= 0:
+            break
+        end
+        time.Sleep(50)
+    end
+    rawsock.Close(slow)
+end
+
+func quiet_tls():
+    mut cfg := tls.NewConfig("localhost")
+    cfg.insecure_skip_verify = true
+    mut secure := tls.Dial("127.0.0.1", server_port, cfg)
+    _ := tls.Write(secure, "GET / HTTP/1.1\r\n")
+    until not stop:
+        time.Sleep(20)
+    end
+    tls.Close(secure)
+end
+
+func accepting():
+    mut srv := websocket.Listen(0)
+    srv.handshake_timeout_ms = LIMIT
+    port := websocket.Port(srv)
+    server_port = port
+
+    silent := rawsock.Connect("127.0.0.1", port)
+    mut start := time.MonoMillis()
+    mut c := websocket.Accept(srv)
+    report("Accept", websocket.IsOpen(c), start)
+    rawsock.Close(silent)
+
+    again := rawsock.Connect("127.0.0.1", port)
+    taken := rawsock.Accept(rawsock.FromFd(srv.fd))
+    start = time.MonoMillis()
+    c = websocket.AcceptConn(taken.fd, LIMIT)
+    report("AcceptConn", websocket.IsOpen(c), start)
+    rawsock.Close(again)
+
+    slow := spawn(trickle)
+    start = time.MonoMillis()
+    c = websocket.Accept(srv)
+    report("Accept, one byte at a time", websocket.IsOpen(c), start)
+    stop = true
+    join(slow)
+    stop = false
+
+    websocket.LoadWSSConfig("tests/fixtures/ssl/server.crt", "tests/fixtures/ssl/server.key")
+    secure := spawn(quiet_tls)
+    start = time.MonoMillis()
+    c = websocket.AcceptWSS(srv)
+    report("AcceptWSS", websocket.IsOpen(c), start)
+    stop = true
+    join(secure)
+    websocket.CloseServer(srv)
+end
+
+func dialing():
+    quiet := rawsock.Listen(0)
+    port := rawsock.LocalPort(quiet)
+    mut start := time.MonoMillis()
+    mut c := websocket.Dial("127.0.0.1", port, "/", LIMIT)
+    report("Dial", websocket.IsOpen(c), start)
+    start = time.MonoMillis()
+    c = websocket.DialWSSUnverified("127.0.0.1", port, "/", "", LIMIT)
+    report("DialWSSUnverified", websocket.IsOpen(c), start)
+    rawsock.Close(quiet)
+end
+
+func flood():
+    mut part := "\x89\xfd1234"
+    repeat 125:
+        part += "p"
+    end
+    repeat 9:
+        part += part
+    end
+    repeat 400:
+        if rawsock.SendBytes(peer, part as void*, part.Len()) != part.Len():
+            break
+        end
+    end
+    _ := rawsock.Send(peer, "\x81\x82\x01\x01\x01\x01ih")
+end
+
+func ponging():
+    srv := websocket.Listen(0)
+    peer = rawsock.Connect("127.0.0.1", websocket.Port(srv))
+    _ := rawsock.Send(peer, REQUEST)
+    mut c := websocket.Accept(srv)
+    println "path", c.path
+    sender := spawn(flood)
+    m := websocket.Receive(c)
+    println "after the pings:", m.text, websocket.IsOpen(c)
+    join(sender)
+    start := time.MonoMillis()
+    websocket.Close(c)
+    report("Close", websocket.IsOpen(c), start)
+    rawsock.Close(peer)
+    websocket.CloseServer(srv)
+end
+
+func on_first_close(code: int):
+    println "first closed", code
+    second = websocket.Connect("ws://127.0.0.1:1/b")
+    websocket.OnClose(second, (_code: int, _why: str): second_events++ end)
+end
+
+func slots():
+    a := websocket.Connect("ws://127.0.0.1:1/")
+    websocket.Disconnect(a, 1000, "")
+    first = websocket.Connect("ws://127.0.0.1:1/a")
+    println "slot used again:", a.id == first.id, a.round == first.round
+    websocket.Disconnect(a, 1000, "")
+    println "old handle:",
+        websocket.State(a) == websocket.ClientState.Closed,
+        websocket.Pump(a, 0),
+        websocket.Send(a, "x")
+    println "new handle:", websocket.State(first) == websocket.ClientState.Connecting
+    websocket.OnClose(first, (code: int, _why: str): on_first_close(code) end)
+    println "pump", websocket.Pump(first, 0)
+    println "second:",
+        second.id == first.id,
+        websocket.State(second) == websocket.ClientState.Connecting,
+        second_events
+    websocket.Disconnect(second, 1000, "")
+    println "second closed:", second_events
+end
+
+func main:
+    accepting()
+    dialing()
+    ponging()
+    slots()
+end

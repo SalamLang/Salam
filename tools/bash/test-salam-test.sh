@@ -33,6 +33,7 @@ stepb() {
     rc=$?
     sed -e "s|$real/||g" -e "s|$work/||g" -e 's/^\[[0-9: -]*\]//' \
         -e 's/[0-9][0-9.]* ns\/op ([0-9]* runs)/N ns\/op (R runs)/' \
+        -e "s/ ns\/op' value='[0-9.]*'/ ns\/op' value='N'/" \
         -e 's/ ([0-9][0-9.]*m\{0,1\}s)/ (T)/g' -e "s/ duration='[0-9]*'/ duration='N'/g" "$work/out.txt"
     echo "exit $rc"
 }

@@ -873,7 +873,8 @@ and `--bench` are refused.
 - `0`: every selected test passed. Skipped files and tests do not fail the run,
   and a run in which all of them were skipped says so without a `PASS` line.
   `salam test` without arguments in a directory without test files says that it
-  found none and also ends with `0`.
+  found none and also ends with `0`. So does `salam test` without a path or a
+  filter when every test is in a platform `if` that is not active here.
 - `1`: at least one test failed, a file named by `--report` or `--cover-out`
   could not be written, or there was nothing to run: a named file or directory
   holds no test, `--run` (`--run=parent/sub` included), `--fuzz`, `--bench` or

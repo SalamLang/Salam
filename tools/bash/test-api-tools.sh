@@ -4,7 +4,8 @@
 # their files, 'salam migrate' applies and undoes migrations/ on sqlite, a
 # project with its own main gets its config filled, and a doc comment above
 # a handler is its OpenAPI summary (checked by one of the tests), and a
-# project with gRPC on exits 0 on SIGTERM with its gRPC port closed.
+# project with gRPC on closes its gRPC port before Stop() and exits 0 on
+# SIGTERM.
 
 set -u
 
@@ -97,10 +98,13 @@ fi
 kill -TERM "$gpid" 2>/dev/null
 (sleep 30 && kill -KILL "$gpid" 2>/dev/null) &
 guard=$!
+while kill -0 "$gpid" 2>/dev/null && ! grep -q '^stopping' "$work/grpc.log"; do
+    sleep 0.1
+done
+if [ -n "$gport" ]; then
+    curl -s -o /dev/null --max-time 5 "http://127.0.0.1:$gport/" 2>/dev/null
+    [ "$?" -eq 7 ] && kill -0 "$gpid" 2>/dev/null && echo "grpc port closed before Stop ends"
+fi
 wait "$gpid"
 echo "exit $?"
 kill "$guard" 2>/dev/null
-if [ -n "$gport" ]; then
-    curl -s -o /dev/null --max-time 5 "http://127.0.0.1:$gport/" 2>/dev/null
-    [ "$?" -eq 7 ] && echo "grpc port closed"
-fi

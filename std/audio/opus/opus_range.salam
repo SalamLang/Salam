@@ -1,0 +1,279 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package opus
+
+const _EC_TOP_MASK := 2147483647 as u32
+const _EC_BOTTOM := 8388608 as u32
+const _EC_CORRECTION := [35733, 38967, 42495, 46340, 50535, 55109, 60097, 65535]
+
+struct _RangeCoder:
+    pub buf: u8* = null
+    pub base: int = 0
+    pub storage: int = 0
+    pub offs: int = 0
+    pub end_offs: int = 0
+    pub end_window: u32 = 0 as u32
+    pub end_bits: int = 0
+    pub total: int = 0
+    pub rng: u32 = 0 as u32
+    pub val: u32 = 0 as u32
+    pub ext: u32 = 0 as u32
+    pub rem: int = 0
+    pub failed: bool = false
+end
+
+func _imin(a: int, b: int): int:
+    ret a < b ? a : b
+end
+
+func _imax(a: int, b: int): int:
+    ret a > b ? a : b
+end
+
+func _iabs(a: int): int:
+    ret a < 0 ? -a : a
+end
+
+func _iclamp(v: int, lo: int, hi: int): int:
+    if v < lo:
+        ret lo
+    end
+    ret v > hi ? hi : v
+end
+
+func _ilog(v: u32): int:
+    mut x := v
+    mut r := 0
+    if x >= (65536 as u32):
+        x >>= 16
+        r = 16
+    end
+    if x >= (256 as u32):
+        x >>= 8
+        r += 8
+    end
+    if x >= (16 as u32):
+        x >>= 4
+        r += 4
+    end
+    if x >= (4 as u32):
+        x >>= 2
+        r += 2
+    end
+    if x >= (2 as u32):
+        ret r + 2
+    end
+    ret r + (x as int)
+end
+
+func _ec_tell(ec &: _RangeCoder): int:
+    ret ec.total - _ilog(ec.rng)
+end
+
+func _ec_tell_frac(ec &: _RangeCoder): int:
+    l := _ilog(ec.rng)
+    r := (ec.rng >> (l - 16)) as int
+    mut b := (r >> 12) - 8
+    if r > _EC_CORRECTION[b]:
+        b++
+    end
+    ret (ec.total << 3) - ((l << 3) + b)
+end
+
+func _ec_byte(ec &: _RangeCoder): int:
+    if ec.offs < ec.storage:
+        v := ec.buf[ec.base + ec.offs] as int
+        ec.offs++
+        ret v
+    end
+    ret 0
+end
+
+func _ec_byte_end(ec &: _RangeCoder): int:
+    if ec.end_offs < ec.storage:
+        ec.end_offs++
+        ret ec.buf[ec.base + ec.storage - ec.end_offs] as int
+    end
+    ret 0
+end
+
+func _ec_normalize(ec &: _RangeCoder):
+    until ec.rng <= _EC_BOTTOM:
+        ec.total += 8
+        ec.rng <<= 8
+        last := ec.rem
+        ec.rem = _ec_byte(ec)
+        sym := (((last << 8) | ec.rem) >> 1) & 255
+        ec.val = ((ec.val << 8) + ((255 - sym) as u32)) & _EC_TOP_MASK
+    end
+end
+
+func _ec_dec_init(ec &: _RangeCoder, buf: u8*, base: int, size: int):
+    ec.buf = buf
+    ec.base = base
+    ec.storage = size
+    ec.offs = 0
+    ec.end_offs = 0
+    ec.end_window = 0 as u32
+    ec.end_bits = 0
+    ec.total = 9
+    ec.ext = 0 as u32
+    ec.failed = false
+    ec.rng = 128 as u32
+    ec.rem = _ec_byte(ec)
+    ec.val = (127 - (ec.rem >> 1)) as u32
+    _ec_normalize(ec)
+end
+
+func _ec_decode(ec &: _RangeCoder, ft: int): int:
+    ec.ext = ec.rng / (ft as u32)
+    s := ec.val / ec.ext
+    if s >= ((ft - 1) as u32):
+        ret 0
+    end
+    ret ft - 1 - (s as int)
+end
+
+func _ec_decode_bin(ec &: _RangeCoder, bits: int): int:
+    ec.ext = ec.rng >> bits
+    ft := 1 << bits
+    s := ec.val / ec.ext
+    if s >= ((ft - 1) as u32):
+        ret 0
+    end
+    ret ft - 1 - (s as int)
+end
+
+func _ec_update(ec &: _RangeCoder, fl: int, fh: int, ft: int):
+    s := ec.ext * ((ft - fh) as u32)
+    ec.val -= s
+    if fl > 0:
+        ec.rng = ec.ext * ((fh - fl) as u32)
+    else:
+        ec.rng -= s
+    end
+    _ec_normalize(ec)
+end
+
+func _ec_bit(ec &: _RangeCoder, logp: int): bool:
+    s := ec.rng >> logp
+    hit := ec.val < s
+    if hit:
+        ec.rng = s
+    else:
+        ec.val -= s
+        ec.rng -= s
+    end
+    _ec_normalize(ec)
+    ret hit
+end
+
+func _ec_split(ec &: _RangeCoder, p: int): bool:
+    s := (ec.rng >> 8) * (p as u32)
+    hit := ec.val < s
+    if hit:
+        ec.rng = s
+    else:
+        ec.val -= s
+        ec.rng -= s
+    end
+    _ec_normalize(ec)
+    ret hit
+end
+
+func _ec_icdf(ec &: _RangeCoder, table: int[], at: int, ftb: int): int:
+    r := ec.rng >> ftb
+    mut s := ec.rng
+    mut t := s
+    mut k := -1
+    until true:
+        t = s
+        k++
+        s = r * (table[at + k] as u32)
+        if ec.val >= s:
+            break
+        end
+    end
+    ec.val -= s
+    ec.rng = t - s
+    _ec_normalize(ec)
+    ret k
+end
+
+func _ec_bits(ec &: _RangeCoder, bits: int): int:
+    mut window := ec.end_window
+    mut available := ec.end_bits
+    if available < bits:
+        until available <= 24:
+            window |= ((_ec_byte_end(ec) as u32) << available)
+            available += 8
+        end
+    end
+    v := (window & (((1 as u32) << bits) - (1 as u32))) as int
+    ec.end_window = window >> bits
+    ec.end_bits = available - bits
+    ec.total += bits
+    ret v
+end
+
+func _ec_uint(ec &: _RangeCoder, total: u32): u32:
+    top := total - (1 as u32)
+    mut ftb := _ilog(top)
+    if ftb > 8:
+        ftb -= 8
+        ft := ((top >> ftb) as int) + 1
+        s := _ec_decode(ec, ft)
+        _ec_update(ec, s, s + 1, ft)
+        t := ((s as u32) << ftb) | (_ec_bits(ec, ftb) as u32)
+        if t <= top:
+            ret t
+        end
+        ec.failed = true
+        ret top
+    end
+    ft := total as int
+    s := _ec_decode(ec, ft)
+    _ec_update(ec, s, s + 1, ft)
+    ret s as u32
+end
+
+func _ec_laplace(ec &: _RangeCoder, first: int, decay: int): int:
+    mut fs := first
+    mut val := 0
+    mut fl := 0
+    fm := _ec_decode_bin(ec, 15)
+    if fm >= fs:
+        val = 1
+        fl = fs
+        fs = (((32768 - 32 - fs) * (16384 - decay)) >> 15) + 1
+        until fs > 1 and fm >= fl + 2 * fs:
+            fs *= 2
+            fl += fs
+            fs = (((fs - 2) * decay) >> 15) + 1
+            val++
+        end
+        if fs <= 1:
+            di := (fm - fl) >> 1
+            val += di
+            fl += 2 * di
+        end
+        if fm < fl + fs:
+            val = -val
+        else:
+            fl += fs
+        end
+    end
+    _ec_update(ec, fl, _imin(fl + fs, 32768), 32768)
+    ret val
+end

@@ -19,7 +19,7 @@ import os
 import mem
 import str
 import filepath
-import os.process
+import os.internal.tool
 
 mut _open_last_error := ""
 
@@ -43,79 +43,12 @@ pub struct TrashMetadata:
     pub note: str = ""
 end
 
-func _system(cmd: str): int:
-    if SALAM_OS_WINDOWS:
-        mut args := Vector {} as Vector<str>
-        args.Push("/c")
-        args.Push(cmd)
-        mut p := process.Start("cmd.exe", args)
-        args.Free()
-        if p.pid <= 0:
-            ret 127
-        end
-        ret process.Wait(p)
-    else:
-        mut args := Vector {} as Vector<str>
-        args.Push("-c")
-        args.Push(cmd)
-        mut p := process.Start("/bin/sh", args)
-        args.Free()
-        if p.pid <= 0:
-            ret 127
-        end
-        ret process.Wait(p)
-    end
-end
-
 func _set_err(msg: str):
     _open_last_error = str.Clone(msg)
 end
 
 func _clear_err():
     _open_last_error = ""
-end
-
-func _quote_sh(s: str): str:
-    if s.Len() == 0: ret str.Clone("''") end
-    mut sb := str.NewBuilder()
-    str.BufAppendChar(sb, 39)
-    n := s.Len()
-    mut i := 0
-    until i < n:
-        ch := s.Substr(i, 1)
-        if ch == "'":
-            str.BufAppend(sb, "'\\''")
-        else:
-            str.BufAppend(sb, ch)
-        end
-        mem.Free(ch as void*)
-        i++
-    end
-    str.BufAppendChar(sb, 39)
-    out := str.BufStr(sb)
-    str.BufFree(sb)
-    ret out
-end
-
-func _quote_cmd(s: str): str:
-    mut sb := str.NewBuilder()
-    str.BufAppendChar(sb, 34)
-    n := s.Len()
-    mut i := 0
-    until i < n:
-        ch := s.Substr(i, 1)
-        if ch == "\"":
-            str.BufAppend(sb, "\"\"")
-        else:
-            str.BufAppend(sb, ch)
-        end
-        mem.Free(ch as void*)
-        i++
-    end
-    str.BufAppendChar(sb, 34)
-    out := str.BufStr(sb)
-    str.BufFree(sb)
-    ret out
 end
 
 @en "LastError"
@@ -141,84 +74,35 @@ pub func OpenPath(path: str): bool:
             ret false
         end
     end
-    if SALAM_OS_WINDOWS:
-        q := _quote_cmd(path)
-        cmd := "cmd /c start \"\" ".Concat(q)
-        defer mem.Free(q as void*)
-        defer mem.Free(cmd as void*)
-        ok := _system(cmd) == 0
-        if ok:
-            _clear_err()
-        else:
-            _set_err("failed to open path")
-        end
-        ret ok
-    else SALAM_OS_MAC:
-        q := _quote_sh(path)
-        cmd := "open ".Concat(q)
-        defer mem.Free(q as void*)
-        defer mem.Free(cmd as void*)
-        ok := _system(cmd) == 0
-        if ok:
-            _clear_err()
-        else:
-            _set_err("failed to open path")
-        end
-        ret ok
+    target := os.Exists(path) ? tool.Local(path) : str.Clone(path)
+    defer mem.Free(target as void*)
+    ok := tool.Open(target)
+    if ok:
+        _clear_err()
     else:
-        q := _quote_sh(path)
-        cmd := "xdg-open ".Concat(q).Concat(" >/dev/null 2>&1 || gio open ").Concat(q).Concat(
-            " >/dev/null 2>&1 || sensible-browser "
-        ).Concat(q).Concat(" >/dev/null 2>&1")
-        defer mem.Free(q as void*)
-        defer mem.Free(cmd as void*)
-        ok := _system(cmd) == 0
-        if ok:
-            _clear_err()
-        else:
-            _set_err("failed to open path")
-        end
-        ret ok
+        _set_err("failed to open path")
     end
+    ret ok
 end
 
 @en "OpenWith"
 @fa "باز کردن با"
 pub func OpenWith(app: str, path: str): bool:
     if app.Len() == 0 or path.Len() == 0: ret false end
+    item := tool.Local(path)
+    defer mem.Free(item as void*)
     if SALAM_OS_WINDOWS:
-        qa := _quote_cmd(app)
-        qp := _quote_cmd(path)
-        cmd := "cmd /c start \"\" ".Concat(qa).Concat(" ").Concat(qp)
-        defer mem.Free(qa as void*)
-        defer mem.Free(qp as void*)
-        defer mem.Free(cmd as void*)
-        ret _system(cmd) == 0
-    else SALAM_OS_MAC:
-        qa := _quote_sh(app)
-        qp := _quote_sh(path)
-        cmd := "open -a ".Concat(qa).Concat(" ").Concat(qp).Concat(" >/dev/null 2>&1")
-        defer mem.Free(qa as void*)
-        defer mem.Free(qp as void*)
-        defer mem.Free(cmd as void*)
-        if _system(cmd) == 0: ret true end
-        // Fallback: treat app as executable path/name
-        qa2 := _quote_sh(app)
-        qp2 := _quote_sh(path)
-        cmd2 := qa2.Concat(" ").Concat(qp2).Concat(" >/dev/null 2>&1 &")
-        defer mem.Free(qa2 as void*)
-        defer mem.Free(qp2 as void*)
-        defer mem.Free(cmd2 as void*)
-        ret _system(cmd2) == 0
+        params := tool.Quoted(item)
+        defer mem.Free(params as void*)
+        ret tool.ShellOpen(app, params)
     else:
-        qa := _quote_sh(app)
-        qp := _quote_sh(path)
-        // Try executable-style first, then gio open with app context is not standard; best-effort direct launch.
-        cmd := qa.Concat(" ").Concat(qp).Concat(" >/dev/null 2>&1 &")
-        defer mem.Free(qa as void*)
-        defer mem.Free(qp as void*)
-        defer mem.Free(cmd as void*)
-        ret _system(cmd) == 0
+        if SALAM_OS_MAC:
+            if tool.Code("open", ["-a", app, item]) == 0: ret true end
+        end
+        mut args := Vector {} as Vector<str>
+        defer args.Free()
+        args.Push(item)
+        ret tool.Detach(app, args)
     end
 end
 
@@ -252,29 +136,10 @@ pub func Reveal(path: str): bool:
         end
         ret false
     end
-    if SALAM_OS_WINDOWS:
-        q := _quote_cmd(path)
-        cmd := "explorer /select,".Concat(q)
-        defer mem.Free(q as void*)
-        defer mem.Free(cmd as void*)
-        _r := _system(cmd)
-        // explorer often returns a non-zero status even on success.
-        ret true
-    else SALAM_OS_MAC:
-        q := _quote_sh(path)
-        cmd := "open -R ".Concat(q)
-        defer mem.Free(q as void*)
-        defer mem.Free(cmd as void*)
-        ret _system(cmd) == 0
+    if tool.Select(path): ret true end
+    if SALAM_OS_WINDOWS or SALAM_OS_MAC:
+        ret false
     else:
-        // Best-effort: try common file managers with selection, then fall back to opening folder.
-        q := _quote_sh(path)
-        sel := "nautilus --select ".Concat(q).Concat(
-            " >/dev/null 2>&1 || dolphin --select "
-        ).Concat(q).Concat(" >/dev/null 2>&1 || nemo ").Concat(q).Concat(" >/dev/null 2>&1")
-        defer mem.Free(q as void*)
-        defer mem.Free(sel as void*)
-        if _system(sel) == 0: ret true end
         ret OpenFolder(path)
     end
 end
@@ -363,48 +228,7 @@ end
 @fa "انتقال به سطل زباله"
 pub func Trash(path: str): bool:
     if path.Len() == 0 or not os.Exists(path): ret false end
-    if SALAM_OS_WINDOWS:
-        // Best-effort: PowerShell recycle bin (may prompt depending on host policy).
-        q := _quote_cmd(path)
-        cmd := "powershell -NoProfile -Command \"Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile(".Concat(
-            q
-        ).Concat(
-            ", 'OnlyErrorDialogs', 'SendToRecycleBin')\""
-        )
-        defer mem.Free(q as void*)
-        defer mem.Free(cmd as void*)
-        if _system(cmd) == 0: ret true end
-        // Fallback for directories or hosts without VB FileIO assembly behavior
-        cmd2 := "powershell -NoProfile -Command \"Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory(".Concat(
-            q
-        ).Concat(
-            ", 'OnlyErrorDialogs', 'SendToRecycleBin')\""
-        )
-        defer mem.Free(cmd2 as void*)
-        ret _system(cmd2) == 0
-    else SALAM_OS_MAC:
-        // osascript move to trash
-        esc := str.Replace(path, "\\", "\\\\")
-        defer mem.Free(esc as void*)
-        esc2 := str.Replace(esc, "\"", "\\\"")
-        defer mem.Free(esc2 as void*)
-        cmd := "osascript -e 'tell application \"Finder\" to delete POSIX file \"".Concat(
-            esc2
-        ).Concat(
-            "\"' >/dev/null 2>&1"
-        )
-        defer mem.Free(cmd as void*)
-        ret _system(cmd) == 0
-    else:
-        // Prefer gio if available, fallback to trash-put/kioclient5, otherwise fail (no silent hard-delete).
-        q := _quote_sh(path)
-        cmd := "gio trash ".Concat(q).Concat(" >/dev/null 2>&1 || trash-put ").Concat(q).Concat(
-            " >/dev/null 2>&1 || kioclient5 move "
-        ).Concat(q).Concat(" trash:/ >/dev/null 2>&1")
-        defer mem.Free(q as void*)
-        defer mem.Free(cmd as void*)
-        ret _system(cmd) == 0
-    end
+    ret tool.Recycle(path)
 end
 
 @en "MoveToTrash"

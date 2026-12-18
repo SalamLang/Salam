@@ -1,0 +1,381 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "os/internal/tool"
+@fa "ابزار سامانه"
+package tool
+
+import filepath
+import mem
+import os
+import os.shell
+import str
+
+if SALAM_OS_WINDOWS:
+    link dynamic "shell32"
+    extern:
+        func MultiByteToWideChar(
+            code_page: u32, flags: u32, mb_str: str, mb_len: i32, wide_buf: void*, wide_len: i32
+        ): i32
+        func ShellExecuteW(
+            window: void*, verb: void*, file: void*, params: void*, folder: void*, show: int
+        ): void*
+        func LoadLibraryW(name: void*): void*
+        func GetProcAddress(module: void*, name: str): void*
+    end
+
+    func _wide(s: str): void*:
+        needed := MultiByteToWideChar(65001 as u32, 0 as u32, s, -1, null, 0)
+        buf := mem.AllocateZeroed(((needed + 1) as u64) * (2 as u64))
+        _n := MultiByteToWideChar(65001 as u32, 0 as u32, s, -1, buf, needed + 1)
+        ret buf
+    end
+
+    func _recycle(path: str): bool:
+        lib := _wide("shell32.dll")
+        module := LoadLibraryW(lib)
+        mem.Free(lib)
+        if module == null:
+            ret false
+        end
+        found := GetProcAddress(module, "SHFileOperationW")
+        if found == null:
+            ret false
+        end
+        run := found as extern stdcall func (void*) int
+        wide64 := size(void*) == 8
+        from := _wide(path)
+        op := mem.AllocateZeroed(64 as u64)
+        at := op as i64
+        kind := (at + (wide64 ? 8 as i64 : 4 as i64)) as u32*
+        kind[0] = 3 as u32
+        source := (at + (wide64 ? 16 as i64 : 8 as i64)) as void**
+        source[0] = from
+        flags := (at + (wide64 ? 32 as i64 : 16 as i64)) as u16*
+        flags[0] = 0x4054 as u16
+        code := run(op)
+        stopped := (at + (wide64 ? 36 as i64 : 18 as i64)) as u8*
+        kept := stopped[0] != (0 as u8)
+        mem.Free(from)
+        mem.Free(op)
+        ret code == 0 and not kept
+    end
+end
+
+@en "ReadList"
+@fa "خواندن با فهرست"
+pub func ReadList(program: str, args: Vector<str>): str:
+    r := shell.Run(program, args)
+    out := r.code == 0 ? str.Trim(r.out) : str.Clone("")
+    mem.Free(r.out as void*)
+    mem.Free(r.err as void*)
+    ret out
+end
+
+@en "Read"
+@fa "خواندن"
+pub func Read(program: str, args: str[]): str:
+    mut list := Vector {} as Vector<str>
+    defer list.Free()
+    each a in args:
+        list.Push(a)
+    end
+    ret ReadList(program, list)
+end
+
+@en "Code"
+@fa "کد خروج"
+pub func Code(program: str, args: str[]): int:
+    mut list := Vector {} as Vector<str>
+    defer list.Free()
+    each a in args:
+        list.Push(a)
+    end
+    r := shell.Run(program, list)
+    mem.Free(r.out as void*)
+    mem.Free(r.err as void*)
+    ret r.code
+end
+
+@en "Matching"
+@fa "خط های دارای"
+pub func Matching(text: str, part: str, max: int): str:
+    lines := text.Split("\n")
+    defer lines.Free()
+    mut b := str.NewBuilder()
+    mut n := 0
+    each line in lines:
+        if n < max and (part.Len() == 0 or str.Contains(line, part)):
+            if n > 0:
+                str.BufAppendChar(b, 10)
+            end
+            str.BufAppend(b, line)
+            n++
+        end
+    end
+    joined := str.BufStr(b)
+    str.BufFree(b)
+    defer mem.Free(joined as void*)
+    ret str.Trim(joined)
+end
+
+@en "RegistryValue"
+@fa "مقدار رجیستری"
+pub func RegistryValue(text: str): str:
+    at := str.IndexOf(text, "REG_")
+    if at < 0:
+        ret str.Clone("")
+    end
+    rest := text.Substr(at, text.Len() - at)
+    defer mem.Free(rest as void*)
+    line := Matching(rest, "", 1)
+    defer mem.Free(line as void*)
+    gap := str.IndexOf(line, " ")
+    if gap < 0:
+        ret str.Clone("")
+    end
+    tail := line.Substr(gap, line.Len() - gap)
+    defer mem.Free(tail as void*)
+    ret str.Trim(tail)
+end
+
+@en "Script"
+@fa "اجرای متن ثابت"
+pub func Script(text: str, args: str[]): shell.CmdResult:
+    mut list := Vector {} as Vector<str>
+    defer list.Free()
+    list.Push("-c")
+    list.Push(text)
+    list.Push("sh")
+    each a in args:
+        list.Push(a)
+    end
+    ret shell.Run("/bin/sh", list)
+end
+
+@en "Has"
+@fa "یافت شدن"
+pub func Has(program: str): bool:
+    if program.Len() == 0:
+        ret false
+    end
+    if str.Contains(program, "/"):
+        ret os.Exists(program) and not os.IsDir(program)
+    end
+    path := os.Env("PATH")
+    defer mem.Free(path as void*)
+    folders := path.Split(SALAM_OS_WINDOWS ? ";" : ":")
+    defer folders.Free()
+    mut found := false
+    each folder in folders:
+        if folder.Len() > 0 and not found:
+            full := folder + "/" + program
+            found = os.Exists(full) and not os.IsDir(full)
+            mem.Free(full as void*)
+        end
+        mem.Free(folder as void*)
+    end
+    ret found
+end
+
+@en "Detach"
+@fa "اجرای جدا"
+pub func Detach(program: str, args: Vector<str>): bool:
+    if not Has(program):
+        ret false
+    end
+    mut list := Vector {} as Vector<str>
+    defer list.Free()
+    list.Push("-c")
+    list.Push("\"$0\" \"$@\" >/dev/null 2>&1 </dev/null &")
+    list.Push(program)
+    each a in args:
+        list.Push(a)
+    end
+    r := shell.Run("/bin/sh", list)
+    mem.Free(r.out as void*)
+    mem.Free(r.err as void*)
+    ret r.code == 0
+end
+
+@en "Words"
+@fa "واژه های فرمان"
+pub func Words(command: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    mut b := str.NewBuilder()
+    mut quote := 0
+    mut open := false
+    bytes := command as u8*
+    n := command.Len()
+    mut i := 0
+    until i < n:
+        c := bytes[i] as int
+        if quote != 0:
+            if c == quote:
+                quote = 0
+            else c == 92 and quote == 34 and i + 1 < n:
+                i++
+                str.BufAppendChar(b, bytes[i] as int)
+            else:
+                str.BufAppendChar(b, c)
+            end
+        else c == 34 or c == 39:
+            quote = c
+            open = true
+        else c == 92 and i + 1 < n:
+            i++
+            str.BufAppendChar(b, bytes[i] as int)
+            open = true
+        else c == 32 or c == 9:
+            if open:
+                out.Push(str.BufStr(b))
+                str.BufReset(b)
+                open = false
+            end
+        else:
+            str.BufAppendChar(b, c)
+            open = true
+        end
+        i++
+    end
+    if open:
+        out.Push(str.BufStr(b))
+    end
+    str.BufFree(b)
+    ret out
+end
+
+@en "ShellOpen"
+@fa "گشودن با پوسته ویندوز"
+pub func ShellOpen(file: str, params: str): bool:
+    if SALAM_OS_WINDOWS:
+        verb := _wide("open")
+        name := _wide(file)
+        line := _wide(params)
+        done := ShellExecuteW(null, verb, name, line, null, 1)
+        mem.Free(verb)
+        mem.Free(name)
+        mem.Free(line)
+        ret (done as i64) > (32 as i64)
+    else:
+        ret file.Len() < 0 and params.Len() < 0
+    end
+end
+
+@en "Quoted"
+@fa "آرگومان ویندوز"
+pub func Quoted(value: str): str:
+    mut b := str.NewBuilder()
+    str.BufAppendChar(b, 34)
+    bytes := value as u8*
+    mut slashes := 0
+    repeat value.Len() in i:
+        c := bytes[i] as int
+        if c == 92:
+            slashes++
+        else:
+            if c == 34:
+                repeat slashes + 1:
+                    str.BufAppendChar(b, 92)
+                end
+            end
+            slashes = 0
+        end
+        str.BufAppendChar(b, c)
+    end
+    repeat slashes:
+        str.BufAppendChar(b, 92)
+    end
+    str.BufAppendChar(b, 34)
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret out
+end
+
+@en "Local"
+@fa "مسیر بی گزینه"
+pub func Local(path: str): str:
+    ret str.StartsWith(path, "-") ? "./" + path : str.Clone(path)
+end
+
+@en "Open"
+@fa "گشودن نشانی"
+pub func Open(target: str): bool:
+    if target.Len() == 0 or str.StartsWith(target, "-"):
+        ret false
+    end
+    if SALAM_OS_WINDOWS:
+        ret ShellOpen(target, "")
+    else SALAM_OS_MAC:
+        ret Code("open", [target]) == 0
+    else:
+        ret Code("xdg-open", [target]) == 0 or Code("gio", ["open", target]) == 0 or
+            Code("sensible-browser", [target]) == 0
+    end
+end
+
+@en "Select"
+@fa "برگزیدن در پوشه"
+pub func Select(path: str): bool:
+    item := Local(path)
+    defer mem.Free(item as void*)
+    if SALAM_OS_WINDOWS:
+        if str.Contains(item, "\""):
+            ret false
+        end
+        native := str.Replace(item, "/", "\\")
+        params := "/select,\"" + native + "\""
+        ok := ShellOpen("explorer.exe", params)
+        mem.Free(native as void*)
+        mem.Free(params as void*)
+        ret ok
+    else SALAM_OS_MAC:
+        ret Code("open", ["-R", item]) == 0
+    else:
+        ret Code("nautilus", ["--select", item]) == 0 or Code("dolphin", ["--select", item]) == 0 or
+            Code("nemo", [item]) == 0
+    end
+end
+
+@en "Recycle"
+@fa "دور انداختن"
+pub func Recycle(path: str): bool:
+    if not filepath.IsAbs(path):
+        cwd := os.Cwd()
+        if cwd.Len() == 0:
+            ret false
+        end
+        joined := cwd + "/" + path
+        done := Recycle(joined)
+        mem.Free(cwd as void*)
+        mem.Free(joined as void*)
+        ret done
+    end
+    if SALAM_OS_WINDOWS:
+        if str.Contains(path, "*") or str.Contains(path, "?") or str.Contains(path, "\""):
+            ret false
+        end
+        native := str.Replace(path, "/", "\\")
+        ok := _recycle(native)
+        mem.Free(native as void*)
+        ret ok
+    else SALAM_OS_MAC:
+        ret Code("osascript", [
+            "-e", "on run argv", "-e", "set theItem to POSIX file (item 1 of argv)", "-e",
+            "tell application \"Finder\" to delete theItem", "-e", "end run", path
+        ]) == 0
+    else:
+        ret Code("gio", ["trash", path]) == 0 or Code("trash-put", [path]) == 0 or
+            Code("kioclient5", ["move", path, "trash:/"]) == 0
+    end
+end

@@ -1,0 +1,353 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package midiport
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import env
+    import gui.device
+    import mem
+    import str
+    import time
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func open(path: str, flags: int, ...): int
+        func close(fd: int): int
+        func read(fd: int, out: void*, count: usize): size
+        func write(fd: int, from: void*, count: usize): size
+        func inotify_init1(flags: int): int
+        func inotify_add_watch(fd: int, path: str, mask: u32): int
+        func __errno_location(): void*
+    end
+
+    mut _raw_root := ""
+    mut _raw_ports := ""
+    mut _raw_flags := 0
+    mut _raw_watch := 0
+    mut _raw_notify := -1
+    mut _raw_watched := false
+    mut _raw_wait := 0
+    mut _raw_buf := null as u8*
+    mut _raw_files := Vector {} as Vector<_File>
+
+    struct _File:
+        pub id: str = ""
+        pub path: str = ""
+        pub fd: int = -1
+        pub rest: Vector<u8> = Vector {}
+        pub sent: int = 0
+        pub parser: Parser = Parser {}
+        pub ready: Vector<Message> = Vector {}
+    end
+
+    func _errno(): int:
+        ret (__errno_location() as int*)[0]
+    end
+
+    func _root(tail: str): str:
+        ret _raw_root + tail
+    end
+
+    func _small(path: str): str:
+        fd := open(path, 0x80000)
+        if fd < 0:
+            ret ""
+        end
+        n := read(fd, _raw_buf as void*, 4095 as usize) as int
+        close(fd)
+        _raw_buf[n > 0 ? n : 0] = 0 as u8
+        ret _raw_buf as str
+    end
+
+    func _row(id: str, name: str, incoming: bool): str:
+        ret id + "\x1f" + name + "\x1f" + (incoming ? "1" : "0")
+    end
+
+    func _scan(): str:
+        mut out := ""
+        repeat 32 in card:
+            repeat 8 in dev:
+                info := _small(_root("/proc/asound/card" + str.FromInt(card) + "/midi" + str.FromInt(dev)))
+                if info.Len() > 0:
+                    lines := info.Split("\n")
+                    name := str.Trim(lines[0])
+                    base := "C" + str.FromInt(card) + "D" + str.FromInt(dev)
+                    each line in lines:
+                        mut row := ""
+                        if line.StartsWith("Input 0"):
+                            row = _row("in:" + base, name, true)
+                        else line.StartsWith("Output 0"):
+                            row = _row("out:" + base, name, false)
+                        end
+                        if row.Len() > 0:
+                            out += (out.Len() > 0 ? "\x1e" : "") + row
+                        end
+                    end
+                    lines.FreeAll()
+                end
+            end
+        end
+        ret out
+    end
+
+    func _refresh():
+        now := _scan()
+        if now != _raw_ports:
+            _raw_ports = now
+            _raw_flags |= 2
+        end
+    end
+
+    func _hotplug():
+        if not _raw_watched:
+            _raw_wait--
+            if _raw_wait > 0:
+                ret
+            end
+            _raw_wait = 200
+            _raw_watched = inotify_add_watch(_raw_notify, _root("/dev/snd"), 0x3c4 as u32) >= 0
+            if _raw_watched:
+                _refresh()
+            end
+            ret
+        end
+        mut news := false
+        repeat 16:
+            got := read(_raw_notify, _raw_buf as void*, 4096 as usize) as int
+            if got <= 0:
+                break
+            end
+            news = true
+            mut at := 0
+            until at + 16 <= got:
+                head := ((_raw_buf as i64) + (at as i64)) as int*
+                if (head[1] & 0x8000) != 0:
+                    _raw_watched = false
+                    _raw_wait = 1
+                end
+                at += 16 + head[3]
+            end
+        end
+        if news:
+            _refresh()
+        end
+    end
+
+    func _find(id: str): int:
+        repeat _raw_files.Len() in i:
+            if _raw_files[i].id == id:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _drop(i: int):
+        close(_raw_files[i].fd)
+        _raw_files.RemoveAt(i)
+        _raw_flags |= 2
+    end
+
+    func _hear(i: int): bool:
+        mut f := _raw_files.Get(i)
+        mut alive := true
+        repeat 16:
+            got := read(f.fd, _raw_buf as void*, 4096 as usize) as int
+            if got < 0:
+                alive = _errno() == 11 or _errno() == 4
+                break
+            end
+            if got == 0:
+                break
+            end
+            now := (time.MonoMicros() as f64) / 1000000.0
+            repeat got in k:
+                _feed(f.parser, _raw_buf[k] as int, f.id, now, f.ready)
+            end
+        end
+        if f.ready.Len() > 0:
+            _raw_flags |= 1
+        end
+        _raw_files.Set(i, f)
+        ret alive
+    end
+
+    func _say(i: int): bool:
+        mut f := _raw_files.Get(i)
+        mut alive := true
+        until f.sent < f.rest.Len():
+            mut n := f.rest.Len() - f.sent
+            if n > 4096:
+                n = 4096
+            end
+            repeat n in k:
+                _raw_buf[k] = f.rest[f.sent + k]
+            end
+            put := write(f.fd, _raw_buf as void*, n as usize) as int
+            if put < 0:
+                alive = _errno() == 11 or _errno() == 4
+                break
+            end
+            if put == 0:
+                break
+            end
+            f.sent += put
+        end
+        if f.sent >= f.rest.Len():
+            f.rest.Clear()
+            f.sent = 0
+        end
+        _raw_files.Set(i, f)
+        ret alive
+    end
+
+    func _pump():
+        _hotplug()
+        mut i := _raw_files.Len() - 1
+        until i >= 0:
+            if not (_raw_files[i].id.StartsWith("in:") ? _hear(i) : _say(i)):
+                _drop(i)
+            end
+            i--
+        end
+    end
+
+    func _os_supported(): bool:
+        ret true
+    end
+
+    func _os_request(_long: bool): int:
+        if _raw_buf == null:
+            _raw_buf = mem.AllocateZeroed(4096 as u64) as u8*
+        end
+        if _raw_notify < 0:
+            _raw_notify = inotify_init1(0x80800)
+            if _raw_notify < 0:
+                ret 4
+            end
+            _raw_watched = false
+            _raw_wait = 0
+            _raw_ports = ""
+            _raw_root = env.Get("SALAM_MIDI")
+            _refresh()
+            _raw_watch = device.Watch(4, ():
+                _pump()
+                ret _raw_flags != 0
+            end)
+        end
+        ret 2
+    end
+
+    func _os_state(): int:
+        ret _raw_notify >= 0 ? 2 : 0
+    end
+
+    func _os_end():
+        if _raw_watch != 0:
+            device.Unwatch(_raw_watch)
+            _raw_watch = 0
+        end
+        until _raw_files.Len() > 0:
+            _drop(_raw_files.Len() - 1)
+        end
+        if _raw_notify >= 0:
+            close(_raw_notify)
+            _raw_notify = -1
+        end
+        _raw_flags = 0
+    end
+
+    func _os_poll(): int:
+        if _raw_notify < 0:
+            ret 0
+        end
+        _pump()
+        flags := _raw_flags
+        _raw_flags = 0
+        ret flags
+    end
+
+    func _os_ports(): str:
+        ret _raw_ports
+    end
+
+    func _os_open(id: str): bool:
+        if _find(id) >= 0:
+            ret true
+        end
+        if not ("\x1e" + _raw_ports).Includes("\x1e" + id + "\x1f"):
+            ret false
+        end
+        incoming := id.StartsWith("in:")
+        skip := incoming ? 3 : 4
+        path := _root("/dev/snd/midi" + id.Substr(skip, id.Len() - skip))
+        fd := open(path, incoming ? 0x80800 : 0x80801)
+        if fd < 0:
+            ret false
+        end
+        _raw_files.Push(_File { id = id, path = path, fd = fd })
+        ret true
+    end
+
+    func _os_close(id: str):
+        i := _find(id)
+        if i >= 0:
+            if not id.StartsWith("in:"):
+                _last := _say(i)
+            end
+            flags := _raw_flags
+            _drop(i)
+            _raw_flags = flags
+        end
+    end
+
+    func _os_is_open(id: str): bool:
+        ret _find(id) >= 0
+    end
+
+    func _os_take(): Vector<Message>:
+        mut out := Vector {} as Vector<Message>
+        repeat _raw_files.Len() in i:
+            mut f := _raw_files.Get(i)
+            each m in f.ready:
+                out.Push(m)
+            end
+            f.ready.Clear()
+            _raw_files.Set(i, f)
+        end
+        ret out
+    end
+
+    func _os_send(id: str, bytes: Vector<u8>): bool:
+        i := _find(id)
+        if i < 0:
+            ret false
+        end
+        mut f := _raw_files.Get(i)
+        if f.rest.Len() - f.sent + bytes.Len() > _LIMIT * 2:
+            ret false
+        end
+        each x in bytes:
+            f.rest.Push(x)
+        end
+        _raw_files.Set(i, f)
+        if not _say(i):
+            _drop(i)
+            ret false
+        end
+        ret true
+    end
+end

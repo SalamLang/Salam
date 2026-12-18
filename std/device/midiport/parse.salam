@@ -1,0 +1,135 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package midiport
+
+const _LIMIT := 1048576
+
+@en "Parser"
+@fa "تجزیه‌گر"
+pub struct Parser:
+    pub _status: int = 0
+    pub _need: int = 0
+    pub _first: int = -1
+    pub _long: bool = false
+    pub _lost: bool = false
+    pub _data: Vector<u8> = Vector {}
+end
+
+func _length(status: int): int:
+    kind := status & 0xf0
+    if status < 0xf0:
+        ret kind == 0xc0 or kind == 0xd0 ? 1 : 2
+    end
+    if status == 0xf2:
+        ret 2
+    end
+    ret status == 0xf1 or status == 0xf3 ? 1 : 0
+end
+
+func _whole(bytes: Vector<u8>): bool:
+    mut at := 0
+    until at < bytes.Len():
+        s := bytes[at] as int
+        at++
+        if s < 0x80 or s == 0xf4 or s == 0xf5 or s == 0xf7 or s == 0xf9 or s == 0xfd:
+            ret false
+        end
+        if s == 0xf0:
+            until at < bytes.Len() and ((bytes[at] as int) < 0x80 or (bytes[at] as int) >= 0xf8):
+                at++
+            end
+            if at >= bytes.Len() or (bytes[at] as int) != 0xf7:
+                ret false
+            end
+            at++
+        else s < 0xf8:
+            repeat _length(s):
+                if at >= bytes.Len() or (bytes[at] as int) >= 0x80:
+                    ret false
+                end
+                at++
+            end
+        end
+    end
+    ret bytes.Len() > 0
+end
+
+func _short(port: str, time: f64, status: int, a: int, b: int): Message:
+    mut e := midi.Event { status = status, data1 = a, data2 = b }
+    if status < 0xf0:
+        e.status = status & 0xf0
+        e.channel = status & 15
+        if e.status == midi.NoteOn and b == 0:
+            e.status = midi.NoteOff
+        end
+    end
+    ret Message { port = port, event = e, time = time }
+end
+
+func _long_done(p &: Parser, port: str, time: f64, out &: Vector<Message>):
+    mut bytes := Vector {} as Vector<u8>
+    bytes.Push(0xf0 as u8)
+    each x in p._data:
+        bytes.Push(x)
+    end
+    bytes.Push(0xf7 as u8)
+    out.Push(Message { port = port, event = midi.Event { status = SystemExclusive }, data = bytes, time = time })
+end
+
+func _feed(p &: Parser, byte: int, port: str, time: f64, out &: Vector<Message>):
+    if byte >= 0xf8:
+        if byte != 0xf9 and byte != 0xfd:
+            out.Push(_short(port, time, byte, 0, 0))
+        end
+        ret
+    end
+    if byte >= 0x80:
+        if p._long and byte == 0xf7 and not p._lost:
+            _long_done(p, port, time, out)
+        end
+        p._long = byte == 0xf0
+        p._lost = false
+        p._data.Clear()
+        p._first = -1
+        p._status = byte < 0xf0 or byte == 0xf1 or byte == 0xf2 or byte == 0xf3 ? byte : 0
+        p._need = _length(byte)
+        if byte == 0xf6:
+            out.Push(_short(port, time, byte, 0, 0))
+        end
+        ret
+    end
+    if p._long:
+        if p._data.Len() >= _LIMIT:
+            p._lost = true
+        else:
+            p._data.Push(byte as u8)
+        end
+        ret
+    end
+    if p._status == 0:
+        ret
+    end
+    if p._need == 2 and p._first < 0:
+        p._first = byte
+        ret
+    end
+    a := p._need == 2 ? p._first : byte
+    b := p._need == 2 ? byte : 0
+    out.Push(_short(port, time, p._status, a, b))
+    p._first = -1
+    if p._status >= 0xf0:
+        p._status = 0
+    end
+end

@@ -118193,6 +118193,7 @@ end
 package ble
 import conv
 import gui.device
+import mem
 import str
 @en "prop_broadcast"
 @fa "ویژگی‌پخش"
@@ -118367,19 +118368,21 @@ if all.Len() == 0:
 ret
 end
 records := all.Split("\x1e")
-defer records.Free()
+mem.Free(all as void*)
+defer records.FreeAll()
 each record in records:
 fields := record.Split("\x1f")
 if fields.Len() == 4:
-k := _key(fields[0], fields[1], fields[2])
+k := fields[0] + "|" + fields[1] + "|" + fields[2]
 each i, sk in _sub_keys:
 if sk == k:
 hook := _sub_hooks.Get(i)
 hook(_unhex(fields[3]))
 end
 end
+mem.Free(k as void*)
 end
-fields.Free()
+fields.FreeAll()
 end
 end
 func _listen():
@@ -118484,6 +118487,13 @@ pub func Disconnect(id: str): bool:
 if id.Len() == 0:
 ret false
 end
+prefix := id + "|"
+each i, sk in _sub_keys:
+if sk.StartsWith(prefix):
+_sub_keys.Set(i, "")
+end
+end
+mem.Free(prefix as void*)
 ret _os_disconnect(id)
 end
 @en "State"
@@ -118505,13 +118515,13 @@ if all.Len() == 0:
 ret out
 end
 records := all.Split("\x1e")
-defer records.Free()
+mem.Free(all as void*)
+defer records.FreeAll()
 each record in records:
 fields := record.Split("\x1f")
 if fields.Len() == 3:
-su := FullUuid(fields[0])
-if out.Len() == 0 or out.Get(out.Len() - 1).uuid != su:
-out.Push(Service { uuid = su })
+if out.Len() == 0 or out.Get(out.Len() - 1).uuid != fields[0]:
+out.Push(Service { uuid = FullUuid(fields[0]) })
 end
 if fields[1].Len() > 0:
 mut last := out.Get(out.Len() - 1)
@@ -118521,7 +118531,7 @@ uuid = FullUuid(fields[1]), properties = conv.AtoiOr(fields[2], 0)
 out.Set(out.Len() - 1, last)
 end
 end
-fields.Free()
+fields.FreeAll()
 end
 ret out
 end
@@ -118542,7 +118552,12 @@ end
 @en "Value"
 @fa "مقدار"
 pub func Value(id: str, service: str, characteristic: str): Vector<u8>:
-ret _unhex(_os_value(id, FullUuid(service), FullUuid(characteristic)))
+text := _os_value(id, FullUuid(service), FullUuid(characteristic))
+out := _unhex(text)
+if text.Len() > 0:
+mem.Free(text as void*)
+end
+ret out
 end
 @en "Write"
 @fa "نوشتن"
@@ -118572,6 +118587,13 @@ k := _key(id, service, characteristic)
 mut found := false
 each i, sk in _sub_keys:
 if sk == k:
+_sub_hooks.Set(i, hook)
+found = true
+end
+end
+each i, sk in _sub_keys:
+if not found and sk.Len() == 0:
+_sub_keys.Set(i, k)
 _sub_hooks.Set(i, hook)
 found = true
 end
@@ -118642,6 +118664,9 @@ func salam_host_ble_mtu(id: str): int
 func salam_host_ble_request_rssi(id: str): int
 func salam_host_ble_rssi(id: str): int
 end
+func _keep(s: str): str:
+ret s.Len() == 0 ? "" : str.Clone(s)
+end
 func _os_supported(): bool:
 ret salam_host_ble_supported() != 0
 end
@@ -118655,7 +118680,7 @@ func _os_state(id: str): int:
 ret salam_host_ble_state(id)
 end
 func _os_services(id: str): str:
-ret str.Clone(salam_host_ble_services(id))
+ret _keep(salam_host_ble_services(id))
 end
 func _os_read(id: str, service: str, characteristic: str): bool:
 ret salam_host_ble_read(id, service, characteristic) != 0
@@ -118667,13 +118692,13 @@ func _os_op_state(id: str, service: str, characteristic: str, kind: int): int:
 ret salam_host_ble_op_state(id, service, characteristic, kind)
 end
 func _os_value(id: str, service: str, characteristic: str): str:
-ret str.Clone(salam_host_ble_value(id, service, characteristic))
+ret _keep(salam_host_ble_value(id, service, characteristic))
 end
 func _os_subscribe(id: str, service: str, characteristic: str, enable: bool): bool:
 ret salam_host_ble_subscribe(id, service, characteristic, enable ? 1 : 0) != 0
 end
 func _os_take(): str:
-ret str.Clone(salam_host_ble_take())
+ret _keep(salam_host_ble_take())
 end
 func _os_request_mtu(id: str, size: int): bool:
 ret salam_host_ble_request_mtu(id, size) != 0
@@ -120584,6 +120609,7 @@ func salam_host_audio_route(route: int): int
 func salam_host_audio_info(what: int): int
 end
 mut _io := null as i16*
+mut _budget := 0
 func _io_buf(): i16*:
 if _io == null:
 _io = mem.AllocateZeroed((Chunk * 2) as u64) as i16*
@@ -120601,8 +120627,12 @@ ret salam_host_audio_capture_stop() != 0
 end
 func _os_capture_read(out &: Vector<i16>): int:
 out.Clear()
+if _budget <= 0:
+ret 0
+end
 p := _io_buf()
-n := salam_host_audio_capture_read(p, Chunk)
+n := salam_host_audio_capture_read(p, _budget < Chunk ? _budget : Chunk)
+_budget -= n
 repeat n in i:
 out.Push(p[i])
 end
@@ -120638,7 +120668,8 @@ func _os_route(r: int): bool:
 ret salam_host_audio_route(r) != 0
 end
 func _os_tick(): bool:
-ret false
+_budget = salam_host_audio_info(9)
+ret _budget > 0
 end
 func _os_info(what: int): int:
 ret salam_host_audio_info(what)

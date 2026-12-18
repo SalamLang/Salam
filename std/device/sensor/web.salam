@@ -1,0 +1,216 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package sensor
+
+if defined(SALAM_JS):
+    import dom
+
+    extern:
+        func salam_js_is_nullish(value: i64): bool
+        func salam_js_typeof(value: i64): str
+        func salam_js_to_str(value: i64): str
+        func salam_js_call(obj: i64, method: str, ...): i64
+    end
+
+    mut _web_vals := Vector {} as Vector<Reading>
+    mut _web_counts := Vector {} as Vector<int>
+    mut _web_motion := false
+    mut _web_orient := false
+    mut _web_frame := false
+    mut _web_motion_asked := false
+    mut _web_orient_asked := false
+
+    func _web_init():
+        if _web_vals.Len() > 0:
+            ret
+        end
+        repeat 10:
+            _web_vals.Push(Reading {})
+            _web_counts.Push(0)
+        end
+    end
+
+    func _web_has(name: str): bool:
+        ret not salam_js_is_nullish(dom.Global(name))
+    end
+
+    func _web_flush(_t: f64):
+        _web_frame = false
+        _on_host()
+        win := dom.Window()
+        if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+            _r := dom.Call0(win, "__salam_invalidate")
+        end
+    end
+
+    func _web_put(kind: int, r: Reading):
+        if not _running.Get(kind):
+            ret
+        end
+        _web_vals.Set(kind, r)
+        _web_counts.Set(kind, _web_counts.Get(kind) + 1)
+        if not _web_frame:
+            _web_frame = true
+            dom.RequestFrame((t: f64): _web_flush(t) end)
+        end
+    end
+
+    func _web_full(v: i64, a: str, b: str, c: str): bool:
+        if salam_js_is_nullish(v) or salam_js_is_nullish(dom.GetProp(v, a)):
+            ret false
+        end
+        ret not salam_js_is_nullish(dom.GetProp(v, b)) and not salam_js_is_nullish(dom.GetProp(v, c))
+    end
+
+    func _web_vec(v: i64, scale: f64, t: f64): Reading:
+        ret Reading {
+            x = dom.GetNum(v, "x") * scale,
+            y = dom.GetNum(v, "y") * scale,
+            z = dom.GetNum(v, "z") * scale,
+            accuracy = 3,
+            timestamp = t
+        }
+    end
+
+    func _web_on_motion(ev: i64):
+        t := dom.GetNum(ev, "timeStamp") / 1000.0
+        all := dom.GetProp(ev, "accelerationIncludingGravity")
+        lin := dom.GetProp(ev, "acceleration")
+        has_all := _web_full(all, "x", "y", "z")
+        has_lin := _web_full(lin, "x", "y", "z")
+        if has_all:
+            _web_put(0, _web_vec(all, 1.0, t))
+        end
+        if has_lin:
+            _web_put(4, _web_vec(lin, 1.0, t))
+        end
+        if has_all and has_lin:
+            a := _web_vec(all, 1.0, t)
+            l := _web_vec(lin, 1.0, t)
+            _web_put(3, Reading { x = a.x - l.x, y = a.y - l.y, z = a.z - l.z, accuracy = 3, timestamp = t })
+        end
+        rate := dom.GetProp(ev, "rotationRate")
+        if _web_full(rate, "alpha", "beta", "gamma"):
+            rad := math.PI / 180.0
+            _web_put(1, Reading {
+                x = dom.GetNum(rate, "beta") * rad,
+                y = dom.GetNum(rate, "gamma") * rad,
+                z = dom.GetNum(rate, "alpha") * rad,
+                accuracy = 3,
+                timestamp = t
+            })
+        end
+    end
+
+    func _web_on_orient(ev: i64):
+        if not _web_full(ev, "alpha", "beta", "gamma"):
+            ret
+        end
+        mut alpha := dom.GetNum(ev, "alpha")
+        mut accuracy := 0
+        if dom.GetBool(ev, "absolute"):
+            accuracy = 3
+        else not salam_js_is_nullish(dom.GetProp(ev, "webkitCompassHeading")) and dom.GetNum(ev, "webkitCompassAccuracy") >= 0.0:
+            alpha = 360.0 - dom.GetNum(ev, "webkitCompassHeading")
+            accuracy = 2
+        end
+        mut r := FromOrientation(alpha, dom.GetNum(ev, "beta"), dom.GetNum(ev, "gamma"))
+        r.accuracy = accuracy
+        r.timestamp = dom.GetNum(ev, "timeStamp") / 1000.0
+        _web_put(5, r)
+    end
+
+    func _web_retry(motion: bool):
+        if motion:
+            _web_motion_asked = false
+        else:
+            _web_orient_asked = false
+        end
+    end
+
+    func _web_ask(name: str, motion: bool):
+        api := dom.Global(name)
+        if salam_js_is_nullish(api):
+            ret
+        end
+        if salam_js_typeof(dom.GetProp(api, "requestPermission")) == "function":
+            p := dom.Call0(api, "requestPermission")
+            _q := salam_js_call(p, "then", (v: i64):
+                if salam_js_to_str(v) != "granted":
+                    _web_retry(motion)
+                end
+            end, (_e: i64): _web_retry(motion) end)
+        end
+    end
+
+    func _os_supported(): bool:
+        ret _web_has("DeviceMotionEvent") or _web_has("DeviceOrientationEvent")
+    end
+
+    func _os_available(kind: int): bool:
+        if kind == 5:
+            ret _web_has("DeviceOrientationEvent")
+        end
+        if kind == 0 or kind == 1 or kind == 3 or kind == 4:
+            ret _web_has("DeviceMotionEvent")
+        end
+        ret false
+    end
+
+    func _os_start(kind: int, _hz: int): bool:
+        if not _os_available(kind):
+            ret false
+        end
+        _web_init()
+        if kind == 5:
+            if not _web_orient_asked:
+                _web_orient_asked = true
+                _web_ask("DeviceOrientationEvent", false)
+            end
+            if not _web_orient:
+                _web_orient = true
+                win := dom.Window()
+                if salam_js_typeof(dom.GetProp(win, "ondeviceorientationabsolute")) != "undefined":
+                    dom.OnWindowE("deviceorientationabsolute", (ev: i64): _web_on_orient(ev) end)
+                else:
+                    dom.OnWindowE("deviceorientation", (ev: i64): _web_on_orient(ev) end)
+                end
+            end
+        else:
+            if not _web_motion_asked:
+                _web_motion_asked = true
+                _web_ask("DeviceMotionEvent", true)
+            end
+            if not _web_motion:
+                _web_motion = true
+                dom.OnWindowE("devicemotion", (ev: i64): _web_on_motion(ev) end)
+            end
+        end
+        ret true
+    end
+
+    func _os_stop(_kind: int): bool:
+        ret true
+    end
+
+    func _os_count(kind: int): int:
+        _web_init()
+        ret _web_counts.Get(kind)
+    end
+
+    func _os_read(kind: int): Reading:
+        _web_init()
+        ret _web_vals.Get(kind)
+    end
+end

@@ -112,9 +112,11 @@ if [ "$ABI" = armeabi-v7a ] && command -v qemu-arm-static >/dev/null 2>&1; then
     cp "$(command -v qemu-arm-static)" "$ROOTFS/data/qemu"
     QEMU=/data/qemu
 fi
+# The programs get Android's PATH, which does not have chroot.
+CHROOT=$(command -v chroot)
 droid() {
     timeout 120 env -i PATH=/system/bin ANDROID_ROOT=/system ANDROID_DATA=/data HOME=/data/tmp TMPDIR=/data/tmp \
-        chroot "$ROOTFS" $QEMU /data/loader "$@"
+        "$CHROOT" "$ROOTFS" $QEMU /data/loader "$@"
 }
 grep -E '^ro\.build\.version\.(release|sdk)=|^ro\.product\.cpu\.abi=' "$ROOTFS/system/build.prop" || true
 bad=0

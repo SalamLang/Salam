@@ -119,7 +119,7 @@ Each failure is one `Error`, of kind `InvalidArgument`:
 | --------- | ------------------------------------------------------------------- |
 | `path`    | the field path, `address.city`, `items[2].qty`; `""` for the value  |
 | `code`    | `length`, `range`, `format`, `pattern`, `values`, a rule name, `needs`, or the code thrown by a `check` (`check` when empty) |
-| `context` | `min=1;max=80`, `values=a,b`, `format=email`, `fields=a,b` for a group rule, `field=a` (and `;value=x`) for `needs` |
+| `context` | `min=1;max=80`, `values=a,b`, `format=email`, `fields=a,b` for a group rule, `field=a` (and `;value=x`) for `needs`; `Validate` adds `;type=Name` after a rule of a validated type, which `net.api` uses to find the message `Name.length` |
 | `message` | the type's `message` setting, the message thrown by a `check`, or `""` |
 
 - A field that still holds its default is treated as not given: its own

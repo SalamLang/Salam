@@ -1166,7 +1166,12 @@ end
 - A field keeps its default when the variable is not set.
 - The checks run once at start. A failure stops the server with a message that
   names the variables.
-- The value is the global `config`, read only, visible in every folder.
+- The value is the global `config`, read only, visible in `main.salam` and in
+  every folder that joins the program. A file that is included, as those of
+  `lib/` are, does not see it: give it the value as a parameter.
+- With a `func main` of its own, `config` is filled before `main` runs; without
+  one, right before `Start`. A global outside a func is set earlier, so it
+  cannot read `config`.
 
 ### `main.salam`
 
@@ -1235,15 +1240,35 @@ metrics = ""             # "" turns it off; off by default outside salam run
   `compiler/sal_layout/layout_pages.salam`; attaching folders and the
   placement checks reuse `layout_project.salam`.
 
-Memory: a backend runs for months, so the wrapper has to free what it decodes
-and what it encodes when the call ends. Strings given to a header are handed
-over with `http.Own`. Messages come from the built-in table and are not copied.
-Today the wrapper frees the encoded answer, the request's own strings and the
-parts of an upload, but not the strings and lists that `req.Input()` decodes: a
-handler may have stored one of them, and nothing tells. So each call that sends
-text in its input keeps that text in memory, about 900 kB for a 900 kB field.
-A `tools/bash/test-api-rss.sh` that sends 20,000 calls and fails when the
-resident set grows by more than 1 MB comes with that fix.
+Memory: a backend runs for months, so a call frees what it made when it ends:
+the decoded input, the encoded answer, the request's own strings and the parts
+of an upload. Strings given to a header are handed over with `http.Own`.
+Messages come from the built-in table and are not copied.
+
+**An input lives as long as its call.** A handler reads it, passes it on and
+returns it in its output. A text that has to live longer (in `store/`, in a
+cache, in a thread that outlives the call) is copied first, like a header or a
+path parameter: `User { name = str.Clone(name) }`. Binding it to a query of
+`std/db` needs no copy.
+
+How it works:
+
+- `Read` hands each string and each list buffer that the decoder made to the
+  call (`json._claim`, a function per type that the compiler derives next to
+  the decoder), also when it refuses the input. A field that keeps its default
+  is left alone.
+- The handler gets the lists of its input lent: `Push`, `Put` and `Reserve`
+  copy a lent list first, and `Free` on it does nothing. So a handler may
+  change its copy of the input in any way. A list that it grew is its own:
+  `defer args.sizes.Free()` is right whether the list grew or not. It must not
+  call `mem.Free` or `FreeAll` on the texts.
+- Not yet: a list that a handler makes and returns in its output stays in
+  memory, about 100 bytes for a short list on each call. The wrapper cannot
+  free it by itself, because `store/` may still hold the same list.
+- `tools/bash/test-api-rss.sh` builds the starter and
+  `tests/en/api/input_memory`, sends thousands of valid, refused and large
+  inputs and fails when the resident set grows. `ASAN=1` runs the same calls
+  with the address sanitizer.
 
 What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
 
@@ -1334,10 +1359,6 @@ What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
 - In a Persian project the generated code calls the Persian names of
   `net/api`, `net/router`, `net/http`, `net/http/swagger`, `os`,
   `os/signal`, `time`, `conv`, `io` and `log`.
-- Not yet: freeing the decoded input when the call ends. The handler gets
-  the decoded strings and may keep them (in `store/`, in a cache, in its
-  result), so freeing them at `End` is not safe without knowing that
-  nothing kept them.
 - The access log writes an rpc call as one line with `method=RPC`, the
   method name and its protocol, in place of the local path:
   `method=RPC rpc=Users.GetUser protocol=grpc status=200 ms=0 lang=en`.
@@ -1822,7 +1843,11 @@ fetch })` makes a client. It uses `fetch` and nothing else, and passes
     `h` moved in as a `Get` that calls `req.Raw()`. That move is always
     possible, so an old backend moves mechanically and gets typed one handler
     at a time;
-  - turns each `os.Env("NAME")` read into a `Config` field;
+  - turns each `os.Env("NAME")` read into a `Config` field, also when a
+    `func main` stays. A read stays, with its reason, in `config.salam`
+    itself, in an included file, outside a func, when the program changes the
+    environment after `Config` is filled (`env.LoadDotEnv`, `env.Set` and the
+    like), and when `config` or `Config` is already a name in the project;
   - fixes W360 and W367.
 - The language server lists the routes and services of a project, goes from a
   URL to its file, and from a message code to its `locales/` entries.
@@ -1855,20 +1880,29 @@ stays quiet. `salam check` and `salam build` print the W codes and still exit
 
 Folders are named by the first part of the path: `routes/`, `rpc/`,
 `middleware/`, `services/`, `store/`, the data folders `types/`, `inputs/`,
-`outputs/` and `models/`, plus `main.salam` and `config.salam`. `lib/` is not
-checked. An import is judged by its std path, so a Persian import
-(`واردسازی دیتابیس`) counts as `db`.
+`outputs/` and `models/`, plus `main.salam`, `config.salam` and `lib/`. An
+import is judged by its std path, so a Persian import (`واردسازی دیتابیس`)
+counts as `db`.
+
+`lib/` holds plain helpers, so only the rules that name the one place of a
+thing apply to it: W361 (the database belongs in `store/`), W366 (shared state
+belongs in `store/`) and W367 (the environment is read in `config.salam`).
+Which protocol a helper knows, how long it is and what it returns are its own
+business: W360, W362 to W365, W368 to W370 and W373 say nothing there, and
+E371 does not look for the text of a code written there. All files of `lib/`
+are read, included or not; a file that does not parse is left to the compiler,
+which reports it where it is included.
 
 | code | fires when |
 | ---- | ---------- |
 | W360 | a func of `main.salam` takes a `Request`; or a func named like a handler (`Get`, `Post`, `Put`, `Patch`, `Delete`, or the Persian names) that takes a `Request` sits in `services/`, `store/`, `config.salam` or a data folder |
-| W361 | a file of `routes/`, `rpc/`, `middleware/` or `services/` imports `db` or a package under it (`db.postgres`, `db.redis`, `db.sqlite`, ...): store/ is the only code that touches the database |
+| W361 | a file of `routes/`, `rpc/`, `middleware/`, `services/` or `lib/` imports `db` or a package under it (`db.postgres`, `db.redis`, `db.sqlite`, ...): store/ is the only code that touches the database |
 | W362 | a file of `services/` imports a protocol package (`net.http` and the packages under it, `net.router`, `net.websocket`, `net.socketio`, `web`, `grpc`, `rpc`, `graphql`), or a func of it takes a `Request` or a `Response`. `net.api` is not a protocol here: services throw `api.Fail` and build `api.Page` |
 | W363 | a file of a data folder imports a package that does I/O (the protocol packages, `db`, `os`, `io`, `fs`, `log`, any `net.*` but `net.api`), names `store.` or `services.`, or has a func that takes a `Request` |
 | W364 | the W362 rule, for `store/` |
 | W365 | in `routes/` or `rpc/`, a `ret`, or an argument of a call named `Send`, `Text`, `Json` or `Write` (and the like) in those folders and `middleware/`, is a `+` chain with at least one value that is not a literal and a literal holding `{"` or `":` |
-| W366 | a top level `mut` outside `store/`, `main.salam` included; `const` and plain `:=` globals are fine |
-| W367 | `os.Env`, the built-in `env` or `getenv`, or a call of the `env` package, anywhere but `config.salam` |
+| W366 | a top level `mut` outside `store/`, `main.salam` and `lib/` included; `const` and plain `:=` globals are fine |
+| W367 | `os.Env`, the built-in `env` or `getenv`, or a call of the `env` package, anywhere but `config.salam`, `lib/` included |
 | W368 | a handler has more than `max_handler` statements. Every statement of a block counts, those inside an `if`, a loop or a lambda too. A handler is a `pub` func of `routes/` named after a method whose first parameter is a `Request`, or a `pub` func of `rpc/` whose first parameter is a `Request` |
 | W369 | a file of `routes/` or `rpc/` has more than `max_routes` handlers. A route file has at most five, so at the default it fires only for `rpc/` |
 | W370 | a func of `services/` or `store/`, private ones too, has more than `max_func` statements, counted as for W368 |
@@ -1919,7 +1953,8 @@ The codes below were free on main on 2026-12-17. Check again with
 
 An `as` to a validated type without `try` reuses E155, with a hint that names
 the type. Each message has a Persian text in `compiler/i18n.salam` and an
-error fixture with its Persian twin.
+error fixture with its Persian twin. `salam explain` has a text with a wrong and
+a right example for each code (`compiler/cli/cli_explain.salam`).
 
 ## 17. A complete example
 
@@ -2154,11 +2189,9 @@ three violations in its `BadRequest` details.
 
 Batches 1 to 9 are merged, except for these points:
 
-- batch 2: decoded input is not freed and there is no memory check (section 12);
+- batch 2: a list that a handler makes and returns is not freed (section 12);
 - batch 6: `protobuf` bodies over plain HTTP (`formats` accepts the name, and it
   has no effect);
-- batch 9: `salam fix --structure` leaves `os.Env` reads where they are when
-  `main.salam` stays;
 - batch 10: `ai/backend` and the change from warnings to errors wait for a
   release.
 

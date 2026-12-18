@@ -101,7 +101,7 @@ looks impossible, the answer is usually already in `tests/`, `std/` or `docs/`.
 - **Tests are the living feature index**: `tests/en/apps` (21 projects such as
   `httpbench`, `crawler`, `blogapi`, `jsonapi`, `swaggerapi` and the four
   Workers apps, plus about 40 standalone programs),
-  `tests/en/{basics,features,types,stdlib,interop,data,db,games,cross,llvm,llvmapi,js,page,desktop,opencv,raylib,ssh,ssl,tls,packages,project,new,fmt,lint,errors,exec,repl,testcmd,translate,switch,match,webframework,webview_cef,editor-selected,general,check}`,
+  `tests/en/{basics,features,types,stdlib,interop,data,db,games,cross,llvm,llvmapi,js,page,desktop,opencv,raylib,ssh,ssl,tls,packages,project,new,fmt,lint,errors,exec,repl,testcmd,translate,switch,match,api,webview_cef,editor-selected,general,check}`,
   plus `tests/kernel`, `tests/lsp` and `tests/fixtures`. `tests/fa` mirrors them
   in Persian. Search these before telling anyone a capability is missing.
 

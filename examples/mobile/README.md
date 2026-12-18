@@ -1,17 +1,18 @@
 # Phone example apps
 
-Seven small apps written in Salam that run on Android and iOS. Each one is a
+Eight small apps written in Salam that run on Android and iOS. Each one is a
 single `page:` file next to a `salam.toml`.
 
-| App                                   | What it shows                                                                                 | Permissions asked on Android                    |
-| ------------------------------------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| [gallery](gallery/main.salam)         | camera app, photo picker, saving photos, grid, share, delete                                  | none                                            |
-| [files](files/main.salam)             | folders and text files: create, edit, rename, delete                                          | none                                            |
-| [device_info](device_info/main.salam) | model, system, language, battery, network, clipboard, share, vibration, keeping the screen on | network state, vibrate                          |
-| [vault](vault/main.salam)             | fingerprint or face prompt, encrypted storage                                                 | biometric                                       |
-| [permissions](permissions/main.salam) | asking for permissions, location, notifications, camera                                       | camera, microphone, location, notifications     |
-| [contacts](contacts/main.salam)       | reading and searching the contact list, copy, share                                           | contacts                                        |
-| [bluetooth](bluetooth/main.salam)     | Bluetooth state, scanning for Low Energy devices, paired devices                              | Bluetooth, and location on Android 11 and older |
+| App                                   | What it shows                                                                                  | Permissions asked on Android                    |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| [gallery](gallery/main.salam)         | camera app, photo picker, saving photos, grid, share, delete                                   | none                                            |
+| [files](files/main.salam)             | folders and text files: create, edit, rename, delete                                           | none                                            |
+| [device_info](device_info/main.salam) | model, system, language, battery, network, clipboard, share, vibration, keeping the screen on  | network state, vibrate                          |
+| [vault](vault/main.salam)             | fingerprint or face prompt, encrypted storage                                                  | biometric                                       |
+| [permissions](permissions/main.salam) | asking for permissions, location, notifications, camera                                        | camera, microphone, location, notifications     |
+| [contacts](contacts/main.salam)       | reading and searching the contact list, copy, share                                            | contacts                                        |
+| [bluetooth](bluetooth/main.salam)     | Bluetooth state, scanning for Low Energy devices, paired devices                               | Bluetooth, and location on Android 11 and older |
+| [recorder](recorder/main.salam)       | microphone level meter, recording a wav file, playing it back, loopback with echo cancellation | microphone, audio settings                      |
 
 ## Run one
 
@@ -34,7 +35,7 @@ salam run main.salam --ui=native
 
 ## Build for a desktop
 
-All seven apps also build as desktop programs for Linux, Windows and macOS:
+All eight apps also build as desktop programs for Linux, Windows and macOS:
 
 ```sh
 salam build --ui=native main.salam --output=app

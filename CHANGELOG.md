@@ -111,6 +111,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `sqlite.Open` on a file that cannot be opened gives a database that is not `Ok`, with the reason in `Error`; before, it looked fine and every later call failed quietly. `Ping` now runs `SELECT 1`. `Open` waits up to 5 seconds for a lock held by another connection (change it with `SetBusyTimeout`), so a second writer no longer fails at once with "database is locked". New `Failed(rows)` tells a failed step of `Next` from the last row. Part of #5902; the same call for the other drivers and WAL and foreign key options are not done yet.
 - A text constant given with `-d` or `--const` works as the value of a style property, such as `direction = SITE_DIR`. Before, only an expression with it was accepted, and the plain name was an error.
 - JavaScript output keeps the parentheses around an operand that is itself an expression: the shift count in `v >> (c ? 1 : 2)` and `v <<= c ? 1 : 2`, a 64-bit remainder in `w * (w % 7)`, a ternary that is cast to `bool` or from a `bool` or `uchar`, a 64-bit loop step, the argument of `concat`, and the operands of host calls such as `strcmp`. Before, these gave wrong results with no error (`1000 >> (n == 2 ? 1 : 2)` gave 2, not 250) or stopped the script.
 - `salam build --emit-c` no longer looks for, downloads or compiles the C libraries a program links, since it only writes C files. This stopped an Android app with SQLite from building on Windows.

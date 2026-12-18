@@ -186,6 +186,14 @@ const watch = () => {
     );
     const after = [await box(page, "preview"), await box(page, "turned")];
     check(
+      "the picture stays inside its element",
+      await page.evaluate(
+        () =>
+          getComputedStyle(document.getElementById("preview")).overflowX ===
+          "clip",
+      ),
+    );
+    check(
       "elements have the size the page gives",
       String(after) === "1280,200,60,80",
       after,

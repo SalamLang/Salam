@@ -1,0 +1,312 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed factor Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package opus
+
+import math
+
+func _sine_window(out: f64*, dst: int, x: f64*, from: int, rising: bool, n: int):
+    freq := 3.1415926536 / ((n + 1) as f64)
+    c := 2.0 - freq * freq
+    mut s0 := rising ? 0.0 : 1.0
+    mut s1 := rising ? freq : 0.5 * c
+    mut k := 0
+    until k < n:
+        out[dst + k] = x[from + k] * 0.5 * (s0 + s1)
+        out[dst + k + 1] = x[from + k + 1] * s1
+        s0 = c * s1 - s0
+        out[dst + k + 2] = x[from + k + 2] * 0.5 * (s1 + s0)
+        out[dst + k + 3] = x[from + k + 3] * s0
+        s1 = c * s0 - s1
+        k += 4
+    end
+end
+
+func _correlate(out: f64*, x: f64*, n: int, count: int):
+    repeat count in i:
+        out[i] = _product(x, 0, x, i, n - i)
+    end
+end
+
+func _reflect(b &: _Bench, order: int): f64:
+    c := b.fore
+    d := b.back
+    repeat order + 1 in k:
+        c[k] = b.corr[k]
+        d[k] = b.corr[k]
+    end
+    repeat order in k:
+        rc := -c[k + 1] / math.Max(d[0], 1.0e-9)
+        b.refl[k] = rc
+        repeat order - k in n:
+            x := c[n + k + 1]
+            y := d[n]
+            c[n + k + 1] = x + y * rc
+            d[n] = y + x * rc
+        end
+    end
+    ret d[0]
+end
+
+func _step_up(a: f64*, at: int, rc: f64*, order: int):
+    repeat order in k:
+        r := rc[k]
+        repeat (k + 1) >> 1 in n:
+            x := a[at + n]
+            y := a[at + k - n - 1]
+            a[at + n] = x + y * r
+            a[at + k - n - 1] = y + x * r
+        end
+        a[at + k] = -r
+    end
+end
+
+func _chirp(a: f64*, at: int, n: int, factor: f64):
+    mut c := factor
+    repeat n - 1 in i:
+        a[at + i] *= c
+        c *= factor
+    end
+    a[at + n - 1] *= c
+end
+
+func _residue(out: f64*, a: f64*, ao: int, x: f64*, from: int, n: int, order: int):
+    _fill(out, 0, order, 0.0)
+    mut i := order
+    until i < n:
+        mut sum := x[from + i - 1] * a[ao]
+        mut j := 1
+        until j < order:
+            sum += x[from + i - 1 - j] * a[ao + j]
+            j++
+        end
+        out[i] = x[from + i] - sum
+        i++
+    end
+end
+
+func _pitch_lags(v &: _Speech, b &: _Bench):
+    total := v.history + v.frame + 2 * v.fs
+    ahead := 2 * v.fs
+    order := v.pitch_order
+    from := total - v.pitch_span
+    flat := v.pitch_span - 2 * ahead
+    _sine_window(b.win, 0, v.x, from, true, ahead)
+    repeat flat in i:
+        b.win[ahead + i] = v.x[from + ahead + i]
+    end
+    _sine_window(b.win, ahead + flat, v.x, from + ahead + flat, false, ahead)
+    _correlate(b.corr, b.win, v.pitch_span, order + 1)
+    b.corr[0] += b.corr[0] * 0.001 + 1.0
+    left := _reflect(b, order)
+    b.pred_gain = b.corr[0] / math.Max(left, 1.0)
+    _step_up(b.poly, 0, b.refl, order)
+    _chirp(b.poly, 0, order, 0.99)
+    _residue(b.res, b.poly, 0, v.x, 0, total, order)
+    if v.index[_I_KIND] == 0 or v.fresh:
+        _pitch_quiet(v, b)
+        ret
+    end
+    mut limit := 0.6
+    limit -= 0.004 * (order as f64)
+    limit -= 0.1 * (v.activity as f64) * 0.00390625
+    limit -= 0.15 * ((v.last_kind >> 1) as f64)
+    limit -= 0.1 * (v.tilt as f64) * 0.000030517578125
+    v.index[_I_KIND] = _pitch_find(v, b, limit) ? 2 : 1
+end
+
+func _warped_gain(a: f64*, at: int, factor: f64, order: int): f64:
+    mut g := a[at + order - 1]
+    repeat order - 2 to 0 in i:
+        g = -factor * g + a[at + i]
+    end
+    ret 1.0 / (1.0 + factor * g)
+end
+
+func _warp_in(a: f64*, at: int, factor: f64, order: int): f64:
+    repeat order - 1 to 1 in i:
+        a[at + i - 1] -= factor * a[at + i]
+    end
+    g := (1.0 - factor * factor) / (1.0 + factor * a[at])
+    repeat order in i:
+        a[at + i] *= g
+    end
+    ret g
+end
+
+func _tame(a: f64*, at: int, factor: f64, order: int):
+    mut gain := factor > 0.0 ? _warp_in(a, at, factor, order) : 1.0
+    repeat 10 in round:
+        mut top := -1.0
+        mut where := 0
+        repeat order in i:
+            x := math.Abs(a[at + i])
+            if x > top:
+                top = x
+                where = i
+            end
+        end
+        if top <= 3.999:
+            ret
+        end
+        if factor > 0.0:
+            repeat 1 to order - 1 in i:
+                a[at + i - 1] += factor * a[at + i]
+            end
+            gain = 1.0 / gain
+            repeat order in i:
+                a[at + i] *= gain
+            end
+        end
+        _chirp(a, at, order, 0.99 - ((0.8 + 0.1 * (round as f64)) * (top - 3.999)) / (top * ((where + 1) as f64)))
+        if factor > 0.0:
+            gain = _warp_in(a, at, factor, order)
+        end
+    end
+end
+
+func _correlate_warped(b &: _Bench, factor: f64, n: int, order: int):
+    s := b.state
+    c := b.acc
+    _fill(s, 0, order + 1, 0.0)
+    _fill(c, 0, order + 1, 0.0)
+    repeat n in k:
+        mut x := b.win[k]
+        mut i := 0
+        until i < order:
+            y := s[i] + factor * (s[i + 1] - x)
+            s[i] = x
+            c[i] += s[0] * x
+            x = s[i + 1] + factor * (s[i + 2] - y)
+            s[i + 1] = y
+            c[i + 1] += s[0] * y
+            i += 2
+        end
+        s[order] = x
+        c[order] += s[0] * x
+    end
+    repeat order + 1 in i:
+        b.corr[i] = c[i]
+    end
+end
+
+func _pick_offset(v &: _Speech, b &: _Bench):
+    v.index[_I_OFFSET] = 0
+    if v.index[_I_KIND] == 2:
+        ret
+    end
+    n := 2 * v.fs
+    parts := (5 * v.subframes) / 2
+    mut change := 0.0
+    mut before := 0.0
+    repeat parts in k:
+        e := _tens((n as f64) + _strength(b.res, v.history + k * n, n))
+        if k > 0:
+            change += math.Abs(e - before)
+        end
+        before = e
+    end
+    if change <= 0.6 * ((parts - 1) as f64):
+        v.index[_I_OFFSET] = 1
+    end
+end
+
+func _shape_filters(v &: _Speech, b &: _Bench):
+    strength := 0.001 * b.pred_gain
+    expand := 0.94 / (1.0 + strength * strength)
+    factor := (v.warp as f64) / 65536.0 + 0.01 * b.coding_quality
+    flat := 3 * v.fs
+    slope := (v.shape_span - flat) / 2
+    mut from := v.history - v.ahead
+    repeat v.subframes in k:
+        at := k * 24
+        _sine_window(b.win, 0, v.x, from, true, slope)
+        repeat flat in i:
+            b.win[slope + i] = v.x[from + slope + i]
+        end
+        _sine_window(b.win, slope + flat, v.x, from + slope + flat, false, slope)
+        from += v.sub
+        if v.warp > 0:
+            _correlate_warped(b, factor, v.shape_span, v.shaping)
+        else:
+            _correlate(b.corr, b.win, v.shape_span, v.shaping + 1)
+        end
+        b.corr[0] += b.corr[0] * 0.00003 + 1.0
+        e := _reflect(b, v.shaping)
+        _step_up(b.ar, at, b.refl, v.shaping)
+        b.gain[k] = math.Sqrt(e)
+        if v.warp > 0:
+            b.gain[k] *= _warped_gain(b.ar, at, factor, v.shaping)
+        end
+        _chirp(b.ar, at, v.shaping, expand)
+        _tame(b.ar, at, v.warp > 0 ? factor : 0.0, v.shaping)
+    end
+end
+
+func _shape_low(v &: _Speech, b &: _Bench): f64:
+    activity := (v.activity as f64) * 0.00390625
+    mut strength := 4.0 * (1.0 + 0.5 * ((v.quality[0] as f64) * 0.000030517578125 - 1.0))
+    strength *= activity
+    fs := v.fs as f64
+    if v.index[_I_KIND] == 2:
+        repeat v.subframes in k:
+            c := 0.2 / fs + 3.0 / (b.pitch[k] as f64)
+            b.ma[k] = -1.0 + c
+            b.lf[k] = 1.0 - c - c * strength
+        end
+        ret -0.25 - 0.75 * 0.35 * (v.activity as f64) * 0.00390625
+    end
+    c := 1.3 / fs
+    repeat v.subframes in k:
+        b.ma[k] = -1.0 + c
+        b.lf[k] = 1.0 - c - c * strength * 0.6
+    end
+    ret -0.25
+end
+
+func _shape(v &: _Speech, b &: _Bench):
+    voiced := v.index[_I_KIND] == 2
+    mut snr := (v.snr as f64) * 0.0078125
+    b.input_quality = 0.5 * ((v.quality[0] + v.quality[1]) as f64) * 0.000030517578125
+    b.coding_quality = 1.0 / (1.0 + math.Exp(-(0.25 * (snr - 20.0))))
+    if not v.steady:
+        quiet := 1.0 - (v.activity as f64) * 0.00390625
+        snr -= 2.0 * b.coding_quality * (0.5 + 0.5 * b.input_quality) * quiet * quiet
+    end
+    if voiced:
+        snr += 2.0 * v.match_gain
+    else:
+        snr += (-0.4 * (v.snr as f64) * 0.0078125 + 6.0) * (1.0 - b.input_quality)
+    end
+    _pick_offset(v, b)
+    _shape_filters(v, b)
+    times := math.Pow(2.0, -0.16 * snr)
+    plus := math.Pow(2.0, 0.32)
+    repeat v.subframes in k:
+        b.gain[k] *= times
+        b.gain[k] += plus
+    end
+    tilt := _shape_low(v, b)
+    mut harm := 0.0
+    if voiced:
+        harm = 0.3 + 0.2 * (1.0 - (1.0 - b.coding_quality) * b.input_quality)
+        harm *= math.Sqrt(v.match_gain)
+    end
+    repeat v.subframes in k:
+        v.harmonic += 0.4 * (harm - v.harmonic)
+        b.harm[k] = v.harmonic
+        v.slope += 0.4 * (tilt - v.slope)
+        b.tilt[k] = v.slope
+    end
+end

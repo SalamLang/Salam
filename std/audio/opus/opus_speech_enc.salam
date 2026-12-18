@@ -1,0 +1,669 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed factor Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package opus
+
+struct _SilkEnc:
+    pub mid: _Speech = _Speech {}
+    pub side: _Speech = _Speech {}
+    pub b: _Bench = _Bench {}
+    pub keep: int* = null
+    pub amp: int* = null
+    pub picks: int* = null
+    pub alone: int* = null
+    pub pred0: int = 0
+    pub pred1: int = 0
+    pub last_width: int = 0
+    pub smooth: int = 0
+    pub silent: int = 0
+    pub rate0: int = 0
+    pub rate1: int = 0
+    pub over: int = 0
+    pub since: int = 0
+    pub allow: bool = false
+    pub lonely: bool = false
+    pub coded: int = 1
+    pub before: int = 1
+    pub was: int = 1
+    pub channels: int = 1
+    pub api: int = 0
+    pub most_fs: int = 16
+    pub least_fs: int = 8
+    pub want_fs: int = 16
+    pub ms: int = 20
+    pub bitrate: int = 25000
+    pub loss: int = 0
+    pub complexity: int = 9
+    pub rest: bool = false
+    pub spare: bool = false
+    pub steady: bool = false
+    pub room: int = 0
+    pub can_switch: bool = false
+    pub ready: bool = false
+    pub mono: bool = false
+    pub wide: bool = false
+    pub allowed: bool = false
+    pub width: int = 0
+    pub fs: int = 0
+end
+
+func _silk_enc_reset(s &: _SilkEnc):
+    _speech_init(s.mid)
+    _speech_init(s.side)
+    _zero(s.keep, 0, 4)
+    _zero(s.amp, 0, 4)
+    _zero(s.picks, 0, 18)
+    _zero(s.alone, 0, 3)
+    s.pred0 = 0
+    s.pred1 = 0
+    s.last_width = 0
+    s.smooth = 0
+    s.silent = 0
+    s.over = 0
+    s.since = 0
+    s.allow = false
+    s.lonely = false
+    s.coded = 1
+    s.before = 0
+    s.was = 1
+end
+
+func _silk_enc_init(s &: _SilkEnc):
+    _speech_alloc(s.mid)
+    _speech_alloc(s.side)
+    _bench_alloc(s.b)
+    s.keep = _ints(4)
+    s.amp = _ints(4)
+    s.picks = _ints(18)
+    s.alone = _ints(3)
+    _silk_enc_reset(s)
+end
+
+func _silk_enc_free(s &: _SilkEnc):
+    _speech_free(s.mid)
+    _speech_free(s.side)
+    _bench_free(s.b)
+    _release_ints(s.keep)
+    _release_ints(s.amp)
+    _release_ints(s.picks)
+    _release_ints(s.alone)
+end
+
+func _side_pred(x: int*, y: int*, amp: int*, at: int, n: int, smooth: int, ratio &: int): int:
+    sx := _energy_scale(x, 0, n)
+    sy := _energy_scale(y, 0, n)
+    mut scale := _imax(sx, sy)
+    scale += scale & 1
+    ex := _imax((_energy_shift(x, 0, n, sx) as int) >> (scale - sx), 1)
+    mut ey := (_energy_shift(y, 0, n, sy) as int) >> (scale - sy)
+    mut cross := 0
+    repeat n in i:
+        cross = _add(cross, (x[i] * y[i]) >> scale)
+    end
+    pred := _iclamp(_divide(cross, ex, 13), -16384, 16384)
+    square := _mulwb(pred, pred)
+    factor := _imax(smooth, _iabs(square))
+    half := scale >> 1
+    amp[at] = _macwb(amp[at], _sub(_shl(_sqrt_approx(ex), half), amp[at]), factor)
+    ey = _sub(ey, _shl(_mulwb(cross, pred), 4))
+    ey = _add(ey, _shl(_mulwb(ex, square), 6))
+    amp[at + 1] = _macwb(amp[at + 1], _sub(_shl(_sqrt_approx(ey), half), amp[at + 1]), factor)
+    ratio = _iclamp(_divide(amp[at + 1], _imax(amp[at], 1), 14), 0, 32767)
+    ret pred
+end
+
+func _side_level(pick: int*, at: int, pred: int): int:
+    mut least := 2147483647
+    mut level := 0
+    repeat 75 in k:
+        i := k / 5
+        low := _STEREO_PRED[i]
+        step := _mulwb(_STEREO_PRED[i + 1] - low, 6554)
+        here := low + step * (2 * (k % 5) + 1)
+        e := _iabs(pred - here)
+        if e >= least:
+            break
+        end
+        least = e
+        level = here
+        pick[at] = i % 3
+        pick[at + 1] = k % 5
+        pick[at + 2] = i / 3
+    end
+    ret level
+end
+
+func _side_filter(x: int*, low: int*, high: int*, n: int):
+    repeat n in i:
+        s := _round_shift(x[i] + x[i + 2] + (x[i + 1] << 1), 2)
+        low[i] = s
+        high[i] = _short(x[i + 1] - s)
+    end
+end
+
+func _side_rates(s &: _SilkEnc, total: int, frac: int, fs: int): int:
+    least := 2000 + fs * 600
+    s.rate0 = _divide(total, 851968 + 3 * frac, 19)
+    if s.rate0 >= least:
+        s.rate1 = total - s.rate0
+        ret 16384
+    end
+    s.rate0 = least
+    s.rate1 = total - least
+    ret _iclamp(_divide((s.rate1 << 1) - least, _mulwb(65536 + 3 * frac, least), 16), 0, 16384)
+end
+
+func _side_mix(s &: _SilkEnc, side: int*, n: int, pred0: int, pred1: int, width: int):
+    fs := s.mid.fs
+    mid := s.mid.input
+    ramp := 8 * fs
+    share := 65536 / ramp
+    step0 := -_round_shift(_short(pred0 - s.pred0) * share, 16)
+    step1 := -_round_shift(_short(pred1 - s.pred1) * share, 16)
+    step2 := _shl(_mulwb(width - s.last_width, share), 10)
+    mut p0 := -s.pred0
+    mut p1 := -s.pred1
+    mut w := s.last_width << 10
+    repeat n in i:
+        if i < ramp:
+            p0 += step0
+            p1 += step1
+            w += step2
+        else i == ramp:
+            p0 = -pred0
+            p1 = -pred1
+            w = width << 10
+        end
+        around := _shl(mid[i] + mid[i + 2] + (mid[i + 1] << 1), 9)
+        mut v := _macwb(_mulwb(w, side[i + 1]), around, p0)
+        v = _macwb(v, mid[i + 1] << 11, p1)
+        s.side.input[i + 1] = _sat16(_round_shift(v, 8))
+    end
+    s.pred0 = pred0
+    s.pred1 = pred1
+    s.last_width = width
+end
+
+func _side_split(s &: _SilkEnc, at: int, rate: int):
+    n := s.mid.frame
+    fs := s.mid.fs
+    mid := s.mid.input
+    side := s.b.wide
+    repeat n + 2 in i:
+        l := mid[i]
+        r := s.side.input[i]
+        mid[i] = _round_shift(l + r, 1)
+        side[i] = _sat16(_round_shift(l - r, 1))
+    end
+    repeat 2 in i:
+        mid[i] = s.keep[i]
+        side[i] = s.keep[2 + i]
+        s.keep[i] = mid[n + i]
+        s.keep[2 + i] = side[n + i]
+    end
+    short := s.mid.subframes == 2
+    act := s.mid.activity
+    smooth := _mulwb(act * act, short ? 328 : 655)
+    _side_filter(mid, s.b.flat, s.b.long, n)
+    _side_filter(side, s.b.half, s.b.short, n)
+    mut low := 0
+    mut high := 0
+    mut pred0 := _side_pred(s.b.flat, s.b.half, s.amp, 0, n, smooth, low)
+    mut pred1 := _side_pred(s.b.long, s.b.short, s.amp, 2, n, smooth, high)
+    frac := _imin(high + 3 * low, 65536)
+    total := _imax(rate - (short ? 1200 : 600), 1)
+    least := 2000 + fs * 600
+    mut width := _side_rates(s, total, frac, fs)
+    s.smooth = _short(_macwb(s.smooth, width - s.smooth, smooth))
+    s.alone[at] = 0
+    weight := _mulwb(frac, s.smooth)
+    mut blank := s.mono
+    if not s.mono:
+        closing := s.last_width == 0 and (8 * total < 13 * least or weight < 819)
+        fading := s.last_width != 0 and (8 * total < 11 * least or weight < 328)
+        if closing or fading or s.smooth <= 15565:
+            pred0 = (_short(s.smooth) * _short(pred0)) >> 14
+            pred1 = (_short(s.smooth) * _short(pred1)) >> 14
+            width = s.smooth
+        else:
+            width = 16384
+        end
+        blank = closing or fading
+        if closing:
+            s.rate0 = total
+            s.rate1 = 0
+            s.alone[at] = 1
+        end
+    else:
+        pred0 = 0
+        pred1 = 0
+    end
+    pred1 = _side_level(s.picks, at * 6 + 3, pred1)
+    pred0 = _side_level(s.picks, at * 6, pred0) - pred1
+    if blank:
+        width = 0
+        pred0 = 0
+        pred1 = 0
+    end
+    if s.alone[at] == 1:
+        s.silent += n - 8 * fs
+        if s.silent < 5 * fs:
+            s.alone[at] = 0
+        else:
+            s.silent = 10000
+        end
+    else:
+        s.silent = 0
+    end
+    if s.alone[at] == 0 and s.rate1 < 1:
+        s.rate1 = 1
+        s.rate0 = _imax(1, total - 1)
+    end
+    _side_mix(s, side, n, pred0, pred1, width)
+end
+
+func _side_put(s &: _SilkEnc, ec &: _RangeCoder, at: int):
+    p := at * 6
+    _ec_put_icdf(ec, 5 * s.picks[p + 2] + s.picks[p + 5], _STEREO_ICDF, 0, 8)
+    repeat 2 in i:
+        _ec_put_icdf(ec, s.picks[p + 3 * i], _UNIFORM3, 0, 8)
+        _ec_put_icdf(ec, s.picks[p + 3 * i + 1], _UNIFORM5, 0, 8)
+    end
+end
+
+func _silk_enc_fs(s &: _SilkEnc, v &: _Speech): int:
+    old := v.fs == 0 ? v.low_fs : v.fs
+    api := s.api / 1000
+    if old == 0:
+        ret _imin(s.want_fs, api)
+    end
+    if old > api or old > s.most_fs or old < s.least_fs:
+        ret _imax(_imin(api, s.most_fs), s.least_fs)
+    end
+    if v.low_frame >= 256:
+        v.low_mode = 0
+    end
+    if not s.allow and not s.can_switch:
+        ret old
+    end
+    if old > s.want_fs:
+        if v.low_mode == 0:
+            v.low_frame = 256
+            v.low0 = 0
+            v.low1 = 0
+        end
+        if s.can_switch:
+            v.low_mode = 0
+            ret old == 16 ? 12 : 8
+        end
+        if v.low_frame <= 0:
+            s.ready = true
+            s.room -= (s.room * 5) / (s.ms + 5)
+        else:
+            v.low_mode = -2
+        end
+    else old < s.want_fs:
+        if s.can_switch:
+            v.low_frame = 0
+            v.low0 = 0
+            v.low1 = 0
+            v.low_mode = 1
+            ret old == 8 ? 12 : 16
+        end
+        if v.low_mode == 0:
+            s.ready = true
+            s.room -= (s.room * 5) / (s.ms + 5)
+        else:
+            v.low_mode = 1
+        end
+    else v.low_mode < 0:
+        v.low_mode = 1
+    end
+    ret old
+end
+
+func _silk_enc_control(s &: _SilkEnc, v &: _Speech, force: int, complexity: int, ms: int):
+    v.can_rest = s.rest
+    v.steady = s.steady
+    if v.controlled and not v.priming:
+        ret
+    end
+    mut fs := _silk_enc_fs(s, v)
+    if force > 0:
+        fs = force
+    end
+    _speech_resample(v, s.b, fs, s.api)
+    _speech_shape(v, fs, ms)
+    _speech_level(v, complexity)
+    v.loss = s.loss
+    had := v.spare
+    v.spare = s.spare
+    if v.spare:
+        v.spare_boost = had ? _imax(7 - _mulwb(v.loss, 26214), 2) : 7
+    end
+    v.controlled = true
+end
+
+func _silk_enc_open(s &: _SilkEnc, v &: _Speech, force: int, complexity: int, ms: int, fresh: bool):
+    _silk_enc_control(s, v, force, complexity, ms)
+    if v.fresh or fresh:
+        _zero(v.spares, 0, s.mid.frames)
+    end
+    v.resting = v.can_rest
+end
+
+func _spare_put(s &: _SilkEnc, v &: _Speech, ec &: _RangeCoder, i: int):
+    if v.spares[i] == 0:
+        ret
+    end
+    coding := i > 0 and v.spares[i - 1] != 0 ? 2 : 0
+    o := i * _INDICES
+    _indices_put(v, s.b, ec, v.spare_index, o, true, coding)
+    _pulses_put(s.b, ec, v.spare_index[o + _I_KIND], v.spare_index[o + _I_OFFSET], v.spare_pulses, i * 336, v.frame)
+end
+
+func _spare_flags(v &: _Speech, ec &: _RangeCoder):
+    mut flags := 0
+    repeat v.frames in i:
+        flags |= v.spares[i] << i
+    end
+    v.spare_flag = flags > 0
+    if flags > 0 and v.frames == 2:
+        _ec_put_icdf(ec, flags - 1, _LBRR2_ICDF, 0, 8)
+    else flags > 0 and v.frames == 3:
+        _ec_put_icdf(ec, flags - 1, _LBRR3_ICDF, 0, 8)
+    end
+end
+
+func _silk_enc_head(s &: _SilkEnc, ec &: _RangeCoder): int:
+    stereo := s.coded == 2
+    _ec_put_split(ec, 256 - (256 >> ((s.mid.frames + 1) * s.coded)), false)
+    _spare_flags(s.mid, ec)
+    if stereo:
+        _spare_flags(s.side, ec)
+    end
+    repeat s.mid.frames in i:
+        if stereo and s.mid.spares[i] != 0:
+            _side_put(s, ec, i)
+            if s.side.spares[i] == 0:
+                _ec_put_icdf(ec, s.alone[i], _MID_ICDF, 0, 8)
+            end
+        end
+        _spare_put(s, s.mid, ec, i)
+        if stereo:
+            _spare_put(s, s.side, ec, i)
+        end
+    end
+    _zero(s.mid.spares, 0, 3)
+    if stereo:
+        _zero(s.side.spares, 0, 3)
+    end
+    ret _ec_tell(ec)
+end
+
+func _silk_enc_fill(s &: _SilkEnc, src: int*, from: int, n: int, take: int):
+    pcm := s.b.api
+    both := s.channels == 2
+    first := s.mid.done == 0
+    repeat n in i:
+        if not both:
+            pcm[i] = src[from + i]
+        else s.coded == 2:
+            pcm[i] = src[from + 2 * i]
+        else:
+            pcm[i] = _round_shift(src[from + 2 * i] + src[from + 2 * i + 1], 1)
+        end
+    end
+    if both and s.coded == 2 and s.before == 1 and first:
+        _resampler_clone(s.side.rs, s.mid.rs)
+    end
+    at := s.mid.filled + 2
+    _resample(s.mid.rs, s.mid.input, at, pcm, 0, n)
+    if both and s.coded == 2:
+        repeat n in i:
+            pcm[i] = src[from + 2 * i + 1]
+        end
+        _resample(s.side.rs, s.side.input, s.side.filled + 2, pcm, 0, n)
+        s.side.filled += _imin(s.side.frame - s.side.filled, take)
+    else both and s.before == 2 and first:
+        _resample(s.side.rs, s.side.input, s.side.filled + 2, pcm, 0, n)
+        repeat s.mid.frame in i:
+            s.mid.input[at + i] = (s.mid.input[at + i] + s.side.input[s.side.filled + 2 + i]) >> 1
+        end
+    end
+    s.mid.filled += take
+end
+
+func _silk_enc_rate(s &: _SilkEnc, ec &: _RangeCoder, prime: bool, used: int, ms: int): int:
+    bits := ((s.bitrate * ms) / 1000 - (prime ? 0 : used)) / s.mid.frames
+    mut rate := _short(bits) * (ms == 10 ? 100 : 50)
+    rate -= (s.over * 1000) / 500
+    if not prime and s.mid.done > 0:
+        balance := _ec_tell(ec) - used - bits * s.mid.done
+        rate -= (balance * 1000) / 500
+    end
+    ret s.bitrate > 5000 ? _iclamp(rate, 5000, s.bitrate) : _iclamp(rate, s.bitrate, 5000)
+end
+
+func _silk_enc_split(s &: _SilkEnc, ec &: _RangeCoder, rate: int, prime: bool):
+    at := s.mid.done
+    if s.coded != 2:
+        repeat 2 in i:
+            s.mid.input[i] = s.keep[i]
+            s.keep[i] = s.mid.input[s.mid.frame + i]
+        end
+        ret
+    end
+    _side_split(s, at, rate)
+    if s.alone[at] == 0:
+        if s.lonely:
+            _speech_clear(s.side)
+        end
+        _speech_listen(s.side, s.b)
+    else:
+        s.side.active[at] = 0
+    end
+    if not prime:
+        _side_put(s, ec, at)
+        if s.side.active[at] == 0:
+            _ec_put_icdf(ec, s.alone[at], _MID_ICDF, 0, 8)
+        end
+    end
+end
+
+func _silk_enc_room(s &: _SilkEnc, block: int, blocks: int): int:
+    if blocks == 2 and block == 0:
+        ret (s.room * 3) / 5
+    end
+    if blocks == 3 and block == 0:
+        ret (s.room * 2) / 5
+    end
+    if blocks == 3 and block == 1:
+        ret (s.room * 3) / 4
+    end
+    ret s.room
+end
+
+func _silk_enc_voices(s &: _SilkEnc, ec &: _RangeCoder, rate: int, block: int, blocks: int): int:
+    mut bytes := 0
+    repeat s.coded in n:
+        mut room := _silk_enc_room(s, block, blocks)
+        mut steady := s.steady and block == blocks - 1
+        mut share := rate
+        if s.coded == 2:
+            share = n == 0 ? s.rate0 : s.rate1
+            if n == 0 and s.rate1 > 0:
+                steady = false
+                room -= s.room / (blocks * 2)
+            end
+        end
+        if n == 0:
+            if share > 0:
+                _speech_snr(s.mid, share)
+                bytes = _speech_frame(s.mid, s.b, ec, s.mid.done == 0 ? 0 : 2, room, steady)
+            end
+            s.mid.controlled = false
+            s.mid.filled = 0
+            s.mid.done++
+        else:
+            if share > 0:
+                _speech_snr(s.side, share)
+                coding := s.mid.done <= 1 ? 0 : (s.lonely ? 1 : 2)
+                bytes = _speech_frame(s.side, s.b, ec, coding, room, steady)
+            end
+            s.side.controlled = false
+            s.side.filled = 0
+            s.side.done++
+        end
+    end
+    s.lonely = s.alone[s.mid.done - 1] != 0
+    ret bytes
+end
+
+func _silk_enc_close(s &: _SilkEnc, ec &: _RangeCoder, size: int, prime: bool, ms: int): int:
+    mut flags := 0
+    repeat s.coded in n:
+        repeat s.mid.frames in i:
+            flags = (flags << 1) | (n == 0 ? s.mid.active[i] : s.side.active[i])
+        end
+        flag := n == 0 ? s.mid.spare_flag : s.side.spare_flag
+        flags = (flags << 1) | (flag ? 1 : 0)
+    end
+    if not prime:
+        _ec_patch(ec, flags, (s.mid.frames + 1) * s.coded)
+    end
+    rest := s.mid.resting and (s.coded == 1 or s.side.resting)
+    bytes := rest ? 0 : size
+    s.over += bytes * 8 - (s.bitrate * ms) / 1000
+    s.over = _iclamp(s.over, 0, 10000)
+    if s.mid.activity < _macwb(13, 3188, _short(s.since)):
+        s.allow = true
+        s.since = 0
+    else:
+        s.allow = false
+        s.since += ms
+    end
+    ret bytes
+end
+
+func _silk_enc_widen(s &: _SilkEnc, coded: int):
+    _speech_init(s.side)
+    s.pred0 = 0
+    s.pred1 = 0
+    s.keep[2] = 0
+    s.keep[3] = 0
+    s.amp[0] = 0
+    s.amp[1] = 1
+    s.amp[2] = 0
+    s.amp[3] = 1
+    s.last_width = 0
+    s.smooth = 16384
+    if coded == 2:
+        _resampler_clone(s.side.rs, s.mid.rs)
+    end
+end
+
+func _silk_enc_prime(s &: _SilkEnc, switching: bool):
+    fs := s.mid.fs
+    low0 := s.mid.low0
+    low1 := s.mid.low1
+    frame := s.mid.low_frame
+    mode := s.mid.low_mode
+    _speech_init(s.mid)
+    if s.coded == 2:
+        _speech_init(s.side)
+        s.side.priming = true
+    end
+    s.mid.priming = true
+    if switching:
+        s.mid.low0 = low0
+        s.mid.low1 = low1
+        s.mid.low_frame = frame
+        s.mid.low_mode = mode
+        s.mid.low_fs = fs
+        if s.coded == 2:
+            s.side.low0 = low0
+            s.side.low1 = low1
+            s.side.low_frame = frame
+            s.side.low_mode = mode
+            s.side.low_fs = fs
+        end
+    end
+end
+
+func _silk_encode(s &: _SilkEnc, ec &: _RangeCoder, coded: int, src: int*, count: int, prime: int): int:
+    s.mid.done = 0
+    s.side.done = 0
+    s.ready = false
+    if coded > s.coded:
+        _silk_enc_widen(s, s.was)
+    end
+    fresh := s.ms != s.mid.ms or s.coded != coded
+    s.was = s.channels
+    s.coded = coded
+    tens := (100 * count) / s.api
+    blocks := tens > 1 ? tens >> 1 : 1
+    if prime > 0:
+        _silk_enc_prime(s, prime == 2)
+    end
+    ms := prime > 0 ? 10 : s.ms
+    level := prime > 0 ? 0 : s.complexity
+    _silk_enc_open(s, s.mid, 0, level, ms, fresh)
+    if coded == 2:
+        _silk_enc_open(s, s.side, s.mid.fs, level, ms, fresh)
+    end
+    mut left := count
+    mut from := 0
+    mut block := 0
+    mut used := 0
+    mut bytes := 0
+    until true:
+        take := _imin(s.mid.frame - s.mid.filled, 10 * tens * s.mid.fs)
+        n := (take * s.api) / (s.mid.fs * 1000)
+        _silk_enc_fill(s, src, from, n, take)
+        from += n * s.channels
+        left -= n
+        s.allow = false
+        if s.mid.filled < s.mid.frame:
+            break
+        end
+        if s.mid.done == 0 and prime == 0:
+            used = _silk_enc_head(s, ec)
+        end
+        _track_cutoff(s.mid)
+        rate := _silk_enc_rate(s, ec, prime > 0, used, ms)
+        _silk_enc_split(s, ec, rate, prime > 0)
+        _speech_listen(s.mid, s.b)
+        bytes = _silk_enc_voices(s, ec, rate, block, blocks)
+        if bytes > 0 and s.mid.done == s.mid.frames:
+            bytes = _silk_enc_close(s, ec, bytes, prime > 0, ms)
+        end
+        if left == 0:
+            break
+        end
+        block++
+    end
+    s.before = coded
+    s.allowed = s.allow
+    s.wide = s.mid.fs == 16 and s.mid.low_mode == 0
+    s.fs = s.mid.fs
+    s.width = s.mono ? 0 : s.smooth
+    if prime > 0:
+        s.mid.controlled = false
+        s.mid.priming = false
+        s.side.controlled = false
+        s.side.priming = false
+    end
+    ret bytes
+end

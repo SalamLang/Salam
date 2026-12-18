@@ -1,0 +1,317 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "barcode"
+@fa "بارکد"
+package barcode
+
+import str
+
+@en "Format"
+@fa "قالب"
+pub enum Format:
+    @en "Code128"
+    @fa "کد۱۲۸"
+    Code128, @en "Code39"
+    @fa "کد۳۹"
+    Code39, @en "EAN13"
+    @fa "ای‌ای‌ان۱۳"
+    EAN13, @en "EAN8"
+    @fa "ای‌ای‌ان۸"
+    EAN8, @en "UPCA"
+    @fa "یو‌پی‌سی"
+    UPCA
+end
+
+@en "Code"
+@fa "کد"
+pub struct Code:
+    @en "format"
+    @fa "قالب"
+    pub format: Format = Format.Code128
+    @en "text"
+    @fa "متن"
+    pub text: str = ""
+    @en "width"
+    @fa "عرض"
+    pub width: int = 0
+    @en "modules"
+    @fa "ماژول‌ها"
+    pub modules: Vector<int> = Vector {}
+
+    @en "Get"
+    @fa "تیره است"
+    pub func Get(x: int): bool:
+        if x < 0 or x >= this.width: ret false end
+        ret this.modules.Get(x) == 1
+    end
+end
+
+func _fail(msg: str): Error:
+    ret Error.New(ErrorKind.InvalidArgument, msg).Wrap("barcode")
+end
+
+func _push(mods &: Vector<int>, pattern: int, count: int, dark: bool):
+    mut div := 1
+    repeat count - 1:
+        div *= 10
+    end
+    mut bit := dark ? 1 : 0
+    until div > 0:
+        repeat (pattern / div) % 10:
+            mods.Push(bit)
+        end
+        bit = 1 - bit
+        div /= 10
+    end
+end
+
+func _is_digit(c: int): bool:
+    ret c >= 48 and c <= 57
+end
+
+func _digit_sum(text: str, n: int): int:
+    mut sum := 0
+    mut weight := 3
+    mut i := n - 1
+    until i >= 0:
+        sum += ((text[i] as int) - 48) * weight
+        weight = 4 - weight
+        i--
+    end
+    ret (10 - sum % 10) % 10
+end
+
+func _fits(c: int, state: int): bool:
+    if state == 0: ret c < 96 end
+    ret c >= 32
+end
+
+func _value(c: int, state: int): int:
+    if state == 0 and c < 32: ret c + 64 end
+    ret c - 32
+end
+
+func _symbols(text: str): Vector<int>:
+    n := text.Len()
+    mut direct := Vector {} as Vector<int>
+    mut best := Vector {} as Vector<int>
+    defer direct.Free()
+    defer best.Free()
+    repeat (n + 2) * 3:
+        direct.Push(0)
+        best.Push(0)
+    end
+    mut i := n - 1
+    until i >= 0:
+        c := text[i] as int
+        mut low := 1 << 29
+        repeat 3 in s:
+            mut cost := 1 << 29
+            if s < 2:
+                cost = best.Get((i + 1) * 3 + s) + (_fits(c, s) ? 1 : 2)
+            else i + 1 < n and _is_digit(c) and _is_digit(text[i + 1] as int):
+                cost = best.Get((i + 2) * 3 + 2) + 1
+            end
+            direct.Set(i * 3 + s, cost)
+            if cost < low: low = cost end
+        end
+        repeat 3 in s:
+            own := direct.Get(i * 3 + s)
+            best.Set(i * 3 + s, own <= low ? own : low + 1)
+        end
+        i--
+    end
+    mut state := 1
+    if direct.Get(2) <= direct.Get(1) and direct.Get(2) <= direct.Get(0):
+        state = 2
+    else direct.Get(0) < direct.Get(1):
+        state = 0
+    end
+    mut out := Vector {} as Vector<int>
+    out.Push(103 + state)
+    i = 0
+    until i < n:
+        if direct.Get(i * 3 + state) != best.Get(i * 3 + state):
+            mut next := 0
+            if direct.Get(i * 3 + 1) < direct.Get(i * 3): next = 1 end
+            if direct.Get(i * 3 + 2) < direct.Get(i * 3 + next): next = 2 end
+            out.Push(101 - next)
+            state = next
+        end
+        c := text[i] as int
+        if state == 2:
+            out.Push((c - 48) * 10 + (text[i + 1] as int) - 48)
+            i += 2
+        else:
+            if _fits(c, state):
+                out.Push(_value(c, state))
+            else:
+                out.Push(98)
+                out.Push(_value(c, 1 - state))
+            end
+            i++
+        end
+    end
+    mut sum := out.Get(0)
+    each k, v in out:
+        sum = (sum + k * v) % 103
+    end
+    out.Push(sum)
+    ret out
+end
+
+func _code128(text: str): Vector<int> throw:
+    repeat text.Len() in i:
+        if (text[i] as int) > 127:
+            throw _fail("Code 128 holds ASCII text only")
+        end
+    end
+    syms := _symbols(text)
+    defer syms.Free()
+    mut mods := Vector {} as Vector<int>
+    each v in syms:
+        _push(mods, _CODE128[v], 6, true)
+    end
+    _push(mods, _CODE128[106], 6, true)
+    _push(mods, 2, 1, true)
+    ret mods
+end
+
+func _code39_index(c: int): int:
+    repeat 43 in i:
+        if (_CODE39_CHARS[i] as int) == c: ret i end
+    end
+    ret -1
+end
+
+func _push39(mods &: Vector<int>, index: int):
+    p := _CODE39[index]
+    repeat 9 in k:
+        repeat ((p >> (8 - k)) & 1) + 1:
+            mods.Push(1 - k % 2)
+        end
+    end
+end
+
+func _code39(text: str): Vector<int> throw:
+    repeat text.Len() in i:
+        if _code39_index(text[i] as int) < 0:
+            throw _fail("Code 39 holds digits, capitals, space and - . $ / + % only")
+        end
+    end
+    mut mods := Vector {} as Vector<int>
+    _push39(mods, 43)
+    mods.Push(0)
+    repeat text.Len() in i:
+        _push39(mods, _code39_index(text[i] as int))
+        mods.Push(0)
+    end
+    _push39(mods, 43)
+    ret mods
+end
+
+func _ean(digits: str, half: int): Vector<int>:
+    mut mods := Vector {} as Vector<int>
+    first := digits.Len() - half * 2
+    mut parity := 0
+    if first == 1:
+        parity = _EAN_PARITY[(digits[0] as int) - 48]
+    end
+    _push(mods, 111, 3, true)
+    repeat half in i:
+        p := _EAN[(digits[first + i] as int) - 48]
+        if ((parity >> (half - 1 - i)) & 1) == 1:
+            r := (p % 10) * 1000 + ((p / 10) % 10) * 100 + ((p / 100) % 10) * 10 + p / 1000
+            _push(mods, r, 4, false)
+        else:
+            _push(mods, p, 4, false)
+        end
+    end
+    _push(mods, 11111, 5, false)
+    repeat half in i:
+        _push(mods, _EAN[(digits[first + half + i] as int) - 48], 4, true)
+    end
+    _push(mods, 111, 3, true)
+    ret mods
+end
+
+func _full_digits(text: str, size: int): str throw:
+    n := text.Len()
+    if n != size and n != size - 1:
+        throw _fail(
+            "needs " + str.FromInt(size - 1) + " digits, or " + str.FromInt(size) +
+                " with the check digit"
+        )
+    end
+    check := try CheckDigit(n == size ? str.Substr(text, 0, size - 1) : text)
+    if n == size - 1:
+        ret text + str.FromInt(check)
+    end
+    if not _is_digit(text[n - 1] as int) or (text[n - 1] as int) - 48 != check:
+        throw _fail("the check digit must be " + str.FromInt(check))
+    end
+    ret text
+end
+
+@en "CheckDigit"
+@fa "رقم کنترل"
+pub func CheckDigit(digits: str): int throw:
+    n := digits.Len()
+    if n == 0:
+        throw _fail("no digits")
+    end
+    repeat n in i:
+        if not _is_digit(digits[i] as int):
+            throw _fail("only digits are allowed")
+        end
+    end
+    ret _digit_sum(digits, n)
+end
+
+@en "Encode"
+@fa "کدگذاری"
+pub func Encode(text: str, format: Format): Code throw:
+    if text.Len() == 0:
+        throw _fail("no text")
+    end
+    mut full := text
+    mut mods := Vector {} as Vector<int>
+    if format == Format.Code128:
+        mods = try _code128(text)
+    else format == Format.Code39:
+        mods = try _code39(text)
+    else format == Format.EAN8:
+        full = try _full_digits(text, 8)
+        mods = _ean(full, 4)
+    else format == Format.UPCA:
+        full = try _full_digits(text, 12)
+        mods = _ean("0" + full, 6)
+    else:
+        full = try _full_digits(text, 13)
+        mods = _ean(full, 6)
+    end
+    ret Code {
+        format = format,
+        text = full,
+        width = mods.Len(),
+        modules = mods
+    }
+end
+
+@en "Free"
+@fa "آزادسازی"
+pub func Free(code &: Code):
+    code.modules.Free()
+    code.width = 0
+end

@@ -157290,7 +157290,7 @@ defer mem.Free(quoted as void*)
 mut cb := str.NewBuilder()
 str.BufAppend(cb, "stat -f ")
 str.BufAppend(cb, fmt)
-str.BufAppend(cb, " ")
+str.BufAppend(cb, " -- ")
 str.BufAppend(cb, quoted)
 str.BufAppend(cb, " 2>/dev/null")
 cmd := str.BufStr(cb)
@@ -157372,13 +157372,24 @@ end
 @en "meta"
 @fa "فراداده"
 package meta
+import fs
 import os
-import io
 import mem
 import str
-import conv
 import filepath
-import os.shell
+if SALAM_OS_WINDOWS:
+extern:
+func GetFileAttributesW(path: void*): int
+func MultiByteToWideChar(
+codepage: u32, flags: u32, src: str, srclen: i32, dst: void*, dstlen: i32
+): i32
+end
+else not defined(SALAM_JS):
+extern:
+func access(path: str, mode: int): int
+func readlink(path: str, buf: void*, sz: usize): int
+end
+end
 @en "FileMeta"
 @fa "فراداده پرونده"
 pub struct FileMeta:
@@ -157416,45 +157427,27 @@ pub writable: bool = false
 @fa "اجراپذیر"
 pub executable: bool = false
 end
-func _quote_sh(s: str): str:
-if str.Len(s) == 0:
-ret str.Clone("''")
+if SALAM_OS_WINDOWS:
+func _is_link(path: str): bool:
+n := MultiByteToWideChar(65001 as u32, 0 as u32, path, -1, null, 0)
+wide := mem.MustAllocateZeroed(((n + 1) as u64) * (2 as u64))
+_n := MultiByteToWideChar(65001 as u32, 0 as u32, path, -1, wide, n)
+attr := GetFileAttributesW(wide)
+mem.Free(wide)
+ret attr != -1 and (attr & 0x400) != 0
 end
-mut sb := str.NewBuilder()
-str.BufAppendChar(sb, 39)
-n := str.Len(s)
-mut i := 0
-until i < n:
-ch := str.Substr(s, i, 1)
-if ch == "'":
-str.BufAppend(sb, "'\\''")
+func _allowed(path: str, _mode: int): bool: ret os.Exists(path) end
+else defined(SALAM_JS):
+func _is_link(_path: str): bool: ret false end
+func _allowed(path: str, _mode: int): bool: ret os.Exists(path) end
 else:
-str.BufAppend(sb, ch)
+func _is_link(path: str): bool:
+buf := mem.MustAllocateZeroed(8 as u64)
+n := readlink(path, buf, 8 as usize)
+mem.Free(buf)
+ret n >= 0
 end
-mem.Free(ch as void*)
-i++
-end
-str.BufAppendChar(sb, 39)
-out := str.BufStr(sb)
-str.BufFree(sb)
-ret out
-end
-func _parse_octal_u32(s: str): u32:
-mut v := 0 as u32
-n := str.Len(s)
-mut i := 0
-until i < n:
-ch := str.Substr(s, i, 1)
-if str.Len(ch) > 0:
-c := ch[0] as u32
-if c >= 48 and c <= 55:
-v = (v * 8) + (c - 48)
-end
-end
-mem.Free(ch as void*)
-i++
-end
-ret v
+func _allowed(path: str, mode: int): bool: ret access(path, mode) == 0 end
 end
 @en "Exists"
 @fa "وجود دارد"
@@ -157474,31 +157467,7 @@ end
 @en "IsLink"
 @fa "پیوند است"
 pub func IsLink(path: str): bool:
-if SALAM_OS_WINDOWS:
-q := "\"" + path + "\""
-cmd := "cmd /c fsutil reparsepoint query " + q + " >nul 2>&1 && echo 1 || echo 0"
-r := shell.ExecShell(cmd)
-mem.Free(q as void*)
-mem.Free(cmd as void*)
-out := str.Trim(r.out)
-ok := out == "1"
-mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret ok
-else:
-q := _quote_sh(path)
-cmd := "test -L " + q + " >/dev/null 2>&1; echo $?"
-mem.Free(q as void*)
-r := shell.ExecShell(cmd)
-mem.Free(cmd as void*)
-out := str.Trim(r.out)
-ok := out == "0"
-mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret ok
-end
+ret _is_link(path)
 end
 @en "IsSymlink"
 @fa "پیوند نمادین است"
@@ -157513,40 +157482,12 @@ end
 @en "CanRead"
 @fa "قابل خواندن"
 pub func CanRead(path: str): bool:
-if SALAM_OS_WINDOWS:
-ret os.Exists(path)
-else:
-q := _quote_sh(path)
-cmd := "test -r " + q + " >/dev/null 2>&1; echo $?"
-mem.Free(q as void*)
-r := shell.ExecShell(cmd)
-mem.Free(cmd as void*)
-out := str.Trim(r.out)
-ok := out == "0"
-mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret ok
-end
+ret _allowed(path, 4)
 end
 @en "CanWrite"
 @fa "قابل نوشتن"
 pub func CanWrite(path: str): bool:
-if SALAM_OS_WINDOWS:
-ret os.Exists(path)
-else:
-q := _quote_sh(path)
-cmd := "test -w " + q + " >/dev/null 2>&1; echo $?"
-mem.Free(q as void*)
-r := shell.ExecShell(cmd)
-mem.Free(cmd as void*)
-out := str.Trim(r.out)
-ok := out == "0"
-mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret ok
-end
+ret _allowed(path, 2)
 end
 @en "CanExecute"
 @fa "قابل اجرا"
@@ -157557,17 +157498,7 @@ ok := ext == ".exe" or ext == ".cmd" or ext == ".bat" or ext == ".com"
 mem.Free(ext as void*)
 ret ok
 else:
-q := _quote_sh(path)
-cmd := "test -x " + q + " >/dev/null 2>&1; echo $?"
-mem.Free(q as void*)
-r := shell.ExecShell(cmd)
-mem.Free(cmd as void*)
-out := str.Trim(r.out)
-ok := out == "0"
-mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret ok
+ret _allowed(path, 1)
 end
 end
 @en "Mode"
@@ -157582,20 +157513,8 @@ ret 0o666
 end
 ret 0
 else:
-q := _quote_sh(path)
-cmd := "stat -c '%a' " + q + " 2>/dev/null || stat -f '%Lp' " + q + " 2>/dev/null"
-mem.Free(q as void*)
-r := shell.ExecShell(cmd)
-mem.Free(cmd as void*)
-out := str.Trim(r.out)
-mut mode := 0 as u32
-if str.Len(out) > 0:
-mode = _parse_octal_u32(out)
-end
-mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret mode
+mode := fs.Permissions(path)
+ret mode < 0 ? 0 as u32 : mode as u32
 end
 end
 @en "SetMode"
@@ -157604,19 +157523,7 @@ pub func SetMode(path: str, mode: u32): bool:
 if SALAM_OS_WINDOWS:
 ret os.Exists(path)
 else:
-mstr := FormatMode(mode)
-q := _quote_sh(path)
-cmd := "chmod " + mstr + " " + q + " >/dev/null 2>&1; echo $?"
-mem.Free(mstr as void*)
-mem.Free(q as void*)
-r := shell.ExecShell(cmd)
-mem.Free(cmd as void*)
-out := str.Trim(r.out)
-ok := out == "0"
-mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret ok
+ret fs.Chmod(path, mode as int) == 0
 end
 end
 @en "MakeReadable"
@@ -157649,24 +157556,8 @@ end
 @en "ModTime"
 @fa "زمان تغییر"
 pub func ModTime(path: str): i64:
-if SALAM_OS_WINDOWS:
-ret 0
-else:
-q := _quote_sh(path)
-cmd := "stat -c '%Y' " + q + " 2>/dev/null || stat -f '%m' " + q + " 2>/dev/null"
-mem.Free(q as void*)
-r := shell.ExecShell(cmd)
-mem.Free(cmd as void*)
-out := str.Trim(r.out)
-mut val := 0 as i64
-if str.Len(out) > 0:
-val = conv.ParseIntOr(out, 0)
-end
-mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret val
-end
+at := fs.ModTime(path)
+ret at < (0 as i64) ? 0 as i64 : at
 end
 @en "SetExecutable"
 @fa "تنظیم اجراپذیر"

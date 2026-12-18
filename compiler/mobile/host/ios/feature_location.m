@@ -3,18 +3,32 @@
 
 static pthread_mutex_t location_mu = PTHREAD_MUTEX_INITIALIZER;
 static int location_state;
+static int location_gen;
 static int location_posted;
 static double location_fix[10];
 static double location_min_interval;
 static double location_last_time;
 static int location_heading_running;
+static int location_heading_gen;
 static int location_heading_posted;
 static double location_heading_val[5];
+
+/* A full event queue refuses the event; then the next reading posts again. */
+static void location_tell(int kind, int *posted)
+{
+    if (!salam_host_post(SALAM_EV_DEVICE, kind, 0, 0, 0, 0, NULL)) {
+        pthread_mutex_lock(&location_mu);
+        *posted = 0;
+        pthread_mutex_unlock(&location_mu);
+    }
+}
 
 @interface SalamLocationWatch : NSObject <CLLocationManagerDelegate>
 @property(strong, nonatomic) CLLocationManager *manager;
 @property(assign, nonatomic) BOOL updating;
 @property(assign, nonatomic) BOOL heading;
+@property(assign, nonatomic) int gen;
+@property(assign, nonatomic) int headingGen;
 @end
 
 static SalamLocationWatch *location_watch;
@@ -26,8 +40,24 @@ static SalamLocationWatch *location_watch;
     if (self.manager == nil) {
         self.manager = [CLLocationManager new];
         self.manager.delegate = self;
+        self.manager.pausesLocationUpdatesAutomatically = NO;
     }
     return self.manager;
+}
+
+- (void)denied
+{
+    [self.manager stopUpdatingLocation];
+    self.updating = NO;
+    pthread_mutex_lock(&location_mu);
+    int was = self.gen == location_gen && (location_state == 1 || location_state == 2);
+    if (was) {
+        location_state = 3;
+    }
+    pthread_mutex_unlock(&location_mu);
+    if (was) {
+        salam_host_post(SALAM_EV_DEVICE, 131, 0, 0, 0, 0, NULL);
+    }
 }
 
 - (void)locationManager:(CLLocationManager *)manager didUpdateLocations:(NSArray<CLLocation *> *)locations
@@ -39,7 +69,7 @@ static SalamLocationWatch *location_watch;
     double t = l.timestamp.timeIntervalSince1970 * 1000.0;
     int post = 0;
     pthread_mutex_lock(&location_mu);
-    if ((location_state == 1 || location_state == 2) && (location_last_time == 0 || t - location_last_time >= location_min_interval)) {
+    if (self.gen == location_gen && (location_state == 1 || location_state == 2) && (location_last_time == 0 || t - location_last_time >= location_min_interval)) {
         location_last_time = t;
         location_fix[0] += 1;
         location_fix[1] = l.coordinate.latitude;
@@ -57,55 +87,44 @@ static SalamLocationWatch *location_watch;
     }
     pthread_mutex_unlock(&location_mu);
     if (post) {
-        salam_host_post(SALAM_EV_DEVICE, 130, 0, 0, 0, 0, NULL);
+        location_tell(130, &location_posted);
     }
 }
 
 - (void)locationManager:(CLLocationManager *)manager didUpdateHeading:(CLHeading *)h
 {
+    if (h.headingAccuracy < 0) {
+        return;
+    }
     int post = 0;
     pthread_mutex_lock(&location_mu);
-    if (location_heading_running) {
+    if (self.headingGen == location_heading_gen && location_heading_running) {
         location_heading_val[0] += 1;
         location_heading_val[1] = h.magneticHeading;
         location_heading_val[2] = h.trueHeading >= 0 ? h.trueHeading : -1;
-        location_heading_val[3] = h.headingAccuracy >= 0 ? h.headingAccuracy : -1;
+        location_heading_val[3] = h.headingAccuracy;
         location_heading_val[4] = h.timestamp.timeIntervalSince1970 * 1000.0;
         post = !location_heading_posted;
         location_heading_posted = 1;
     }
     pthread_mutex_unlock(&location_mu);
     if (post) {
-        salam_host_post(SALAM_EV_DEVICE, 132, 0, 0, 0, 0, NULL);
+        location_tell(132, &location_heading_posted);
     }
 }
 
 - (void)locationManager:(CLLocationManager *)manager didFailWithError:(NSError *)error
 {
-    if (error.code == kCLErrorLocationUnknown || error.code == kCLErrorHeadingFailure) {
-        return;
+    if (error.code == kCLErrorDenied) {
+        [self denied];
     }
-    if (error.code != kCLErrorDenied) {
-        return;
-    }
-    [manager stopUpdatingLocation];
-    self.updating = NO;
-    pthread_mutex_lock(&location_mu);
-    location_state = 3;
-    pthread_mutex_unlock(&location_mu);
-    salam_host_post(SALAM_EV_DEVICE, 131, 0, 0, 0, 0, NULL);
 }
 
 - (void)locationManagerDidChangeAuthorization:(CLLocationManager *)manager
 {
     CLAuthorizationStatus s = location_status(manager);
     if (self.updating && (s == kCLAuthorizationStatusDenied || s == kCLAuthorizationStatusRestricted)) {
-        [manager stopUpdatingLocation];
-        self.updating = NO;
-        pthread_mutex_lock(&location_mu);
-        location_state = 3;
-        pthread_mutex_unlock(&location_mu);
-        salam_host_post(SALAM_EV_DEVICE, 131, 0, 0, 0, 0, NULL);
+        [self denied];
     }
 }
 
@@ -142,6 +161,7 @@ int salam_host_location_watch(int accuracy, double min_distance, int min_interva
     }
     pthread_mutex_lock(&location_mu);
     location_state = 1;
+    int gen = ++location_gen;
     location_min_interval = min_interval_ms > 0 ? min_interval_ms : 0;
     location_last_time = 0;
     pthread_mutex_unlock(&location_mu);
@@ -157,6 +177,7 @@ int salam_host_location_watch(int accuracy, double min_distance, int min_interva
         }
         m.distanceFilter = min_distance > 0 ? min_distance : kCLDistanceFilterNone;
         [m stopUpdatingLocation];
+        w.gen = gen;
         [m startUpdatingLocation];
         w.updating = YES;
     });
@@ -202,11 +223,14 @@ int salam_host_heading_watch(double min_degrees)
     }
     pthread_mutex_lock(&location_mu);
     location_heading_running = 1;
+    int gen = ++location_heading_gen;
     pthread_mutex_unlock(&location_mu);
     dispatch_async(dispatch_get_main_queue(), ^{
         SalamLocationWatch *w = location_object();
         CLLocationManager *m = [w lm];
         m.headingFilter = min_degrees > 0 ? min_degrees : kCLHeadingFilterNone;
+        [m stopUpdatingHeading];
+        w.headingGen = gen;
         [m startUpdatingHeading];
         w.heading = YES;
     });

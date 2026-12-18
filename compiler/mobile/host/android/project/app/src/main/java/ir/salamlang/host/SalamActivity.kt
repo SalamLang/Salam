@@ -265,12 +265,14 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onPause() {
+        Host.resumed = false
         super.onPause()
         Host.nativeLifecycle(0)
     }
 
     override fun onResume() {
         super.onResume()
+        Host.resumed = true
         Host.nativeLifecycle(1)
     }
 

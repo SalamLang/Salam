@@ -24,7 +24,7 @@ static int surf_h;
 static double surf_density = 1.0;
 static char cur_text[SALAM_HOST_TCAP];
 
-void salam_host_post(double kind, double a, double b, double c, double d, double e, const char *text)
+int salam_host_post(double kind, double a, double b, double c, double d, double e, const char *text)
 {
     Ev ev;
     memset(&ev, 0, sizeof ev);
@@ -41,7 +41,7 @@ void salam_host_post(double kind, double a, double b, double c, double d, double
     int n = (qt + 1) % QCAP;
     if (n == qh) {
         pthread_mutex_unlock(&mu);
-        return;
+        return 0;
     }
     if (kind == SALAM_EV_POINTER && a == 2 && qh != qt) {
         Ev *last = &q[(qt + QCAP - 1) % QCAP];
@@ -49,13 +49,14 @@ void salam_host_post(double kind, double a, double b, double c, double d, double
             *last = ev;
             pthread_cond_signal(&cv);
             pthread_mutex_unlock(&mu);
-            return;
+            return 1;
         }
     }
     q[qt] = ev;
     qt = n;
     pthread_cond_signal(&cv);
     pthread_mutex_unlock(&mu);
+    return 1;
 }
 
 void salam_host_set_surface(int w, int h, double density)

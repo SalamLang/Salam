@@ -8,6 +8,6 @@ void salam_jni_done(int attached);
 jclass salam_jni_class(JNIEnv *env, const char *name);
 jstring salam_jni_str(JNIEnv *env, const char *s);
 char *salam_jni_utf8(JNIEnv *env, jstring s);
-void salam_host_device_changed(int kind);
+int salam_host_device_changed(int kind);
 
 #endif

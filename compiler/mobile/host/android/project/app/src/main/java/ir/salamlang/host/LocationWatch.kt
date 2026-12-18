@@ -10,13 +10,16 @@ import android.location.LocationListener
 import android.location.LocationManager
 
 object LocationWatch {
-    @JvmStatic external fun nativeFix(values: DoubleArray)
+    @JvmStatic external fun nativeFix(gen: Int, values: DoubleArray)
 
-    @JvmStatic external fun nativeFailed()
+    @JvmStatic external fun nativeFailed(gen: Int)
 
-    @JvmStatic external fun nativeHeading(magnetic: Double, trueNorth: Double, accuracy: Double, time: Double)
+    @JvmStatic external fun nativeHeadingFailed(gen: Int)
+
+    @JvmStatic external fun nativeHeading(gen: Int, magnetic: Double, trueNorth: Double, accuracy: Double, time: Double)
 
     private var watching = false
+    private var watchGen = 0
     private var accuracy = 0
     private var minDistance = 0f
     private var minInterval = 0L
@@ -24,6 +27,7 @@ object LocationWatch {
     private var listener: LocationListener? = null
 
     private var heading = false
+    private var headingGen = 0
     private var headingMin = 0.0
     private var headingLast = -1.0
     private var gravity: FloatArray? = null
@@ -86,6 +90,7 @@ object LocationWatch {
         last = l
         val vertical = if (android.os.Build.VERSION.SDK_INT >= 26 && l.hasVerticalAccuracy()) l.verticalAccuracyMeters.toDouble() else -1.0
         nativeFix(
+            watchGen,
             doubleArrayOf(
                 l.latitude,
                 l.longitude,
@@ -149,9 +154,12 @@ object LocationWatch {
                 if (act !== Host.activity) return
                 if (watching && listener == null && (!allowed(act) || !resume(act))) {
                     watching = false
-                    nativeFailed()
+                    nativeFailed(watchGen)
                 }
-                if (heading && sensorListener == null) sensorResume(act)
+                if (heading && sensorListener == null && !sensorResume(act)) {
+                    heading = false
+                    nativeHeadingFailed(headingGen)
+                }
             }
 
             override fun onActivityPaused(act: Activity) {
@@ -179,28 +187,45 @@ object LocationWatch {
         lifecycle = cb
     }
 
-    @JvmStatic
-    fun start(acc: Int, distance: Double, interval: Int): Boolean {
-        val a = Host.activity ?: return false
-        if (!allowed(a)) return false
+    // Runs a start on the UI thread. One that comes too late is not run, and one
+    // that ends after the wait is undone, so the answer always matches the listeners.
+    private fun startOnUi(a: Activity, begin: () -> Boolean, undo: () -> Unit): Boolean {
+        val state = java.util.concurrent.atomic.AtomicInteger(0)
         val done = java.util.concurrent.CountDownLatch(1)
-        var ok = false
         a.runOnUiThread {
             try {
-                pause(a)
-                accuracy = acc
-                minDistance = if (distance > 0) distance.toFloat() else 0f
-                minInterval = if (interval > 0) interval.toLong() else 0L
-                last = null
-                watching = resume(a)
-                ok = watching
-                if (ok) follow(a)
+                if (state.get() == 0) {
+                    val ok = begin()
+                    if (!state.compareAndSet(0, if (ok) 1 else 2) && ok) undo()
+                }
             } finally {
                 done.countDown()
             }
         }
         done.await(5, java.util.concurrent.TimeUnit.SECONDS)
-        return ok
+        state.compareAndSet(0, 2)
+        return state.get() == 1
+    }
+
+    @JvmStatic
+    fun start(gen: Int, acc: Int, distance: Double, interval: Int): Boolean {
+        val a = Host.activity ?: return false
+        if (!allowed(a)) return false
+        return startOnUi(a, {
+            pause(a)
+            watchGen = gen
+            accuracy = acc
+            minDistance = if (distance > 0) distance.toFloat() else 0f
+            minInterval = if (interval > 0) interval.toLong() else 0L
+            last = null
+            follow(a)
+            // While the activity is paused, onActivityResumed starts the updates.
+            watching = !Host.resumed || resume(a)
+            watching
+        }, {
+            watching = false
+            pause(a)
+        })
     }
 
     @JvmStatic
@@ -256,7 +281,7 @@ object LocationWatch {
             val g = android.hardware.GeomagneticField(l.latitude.toFloat(), l.longitude.toFloat(), l.altitude.toFloat(), now)
             trueNorth = (magnetic + g.declination + 360.0) % 360.0
         }
-        nativeHeading(magnetic, trueNorth, accuracy, now.toDouble())
+        nativeHeading(headingGen, magnetic, trueNorth, accuracy, now.toDouble())
     }
 
     private fun sensorResume(a: Activity): Boolean {
@@ -308,27 +333,23 @@ object LocationWatch {
     }
 
     @JvmStatic
-    fun headingStart(minDegrees: Double): Boolean {
+    fun headingStart(gen: Int, minDegrees: Double): Boolean {
         val a = Host.activity ?: return false
-        val done = java.util.concurrent.CountDownLatch(1)
-        var ok = false
-        a.runOnUiThread {
-            try {
-                sensorPause(a)
-                headingMin = if (minDegrees > 0) minDegrees else 0.0
-                headingLast = -1.0
-                gravity = null
-                field = null
-                heading = true
-                ok = sensorResume(a)
-                heading = ok
-                if (ok) follow(a)
-            } finally {
-                done.countDown()
-            }
-        }
-        done.await(5, java.util.concurrent.TimeUnit.SECONDS)
-        return ok
+        if (!headingAvailable()) return false
+        return startOnUi(a, {
+            sensorPause(a)
+            headingGen = gen
+            headingMin = if (minDegrees > 0) minDegrees else 0.0
+            headingLast = -1.0
+            gravity = null
+            field = null
+            follow(a)
+            heading = !Host.resumed || sensorResume(a)
+            heading
+        }, {
+            heading = false
+            sensorPause(a)
+        })
     }
 
     @JvmStatic

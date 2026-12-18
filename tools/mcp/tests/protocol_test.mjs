@@ -1231,7 +1231,7 @@ async function testLongOutput() {
     "func main:",
     '    mut line := "abcdefgh"',
     "    repeat 17:",
-    "        line = line + line",
+    "        line += line",
     "    end",
     "    repeat 6:",
     "        println line",

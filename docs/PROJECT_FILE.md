@@ -122,21 +122,21 @@ the limit stays on one line.
 
 ## [app]: the identity every platform shares
 
-| key                                                                                                                  | meaning                                                                     |
-| -------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| `id`                                                                                                                 | reverse domain identifier, `com.example.notes`; `salam bundle` needs it     |
-| `name`                                                                                                               | name people see; the Windows product name                                   |
-| `version`                                                                                                            | `1.2.0`                                                                     |
-| `build`                                                                                                              | build number of a phone app                                                 |
-| `description`                                                                                                        | Windows file description, package description                               |
-| `author`, `publisher`                                                                                                | Windows company, maintainer of the `.deb`                                   |
-| `copyright`                                                                                                          | copyright line                                                              |
-| `icon`                                                                                                               | a `.png` or `.ico` file; Windows builds embed either, bundles convert a PNG |
-| `main`                                                                                                               | entry file for `salam bundle`, `main.salam` by default                      |
-| `assets`                                                                                                             | folder packed into a desktop bundle                                         |
-| `category`                                                                                                           | desktop menu category, or a phone store category                            |
-| `engine`, `runtime`                                                                                                  | web view engine of a desktop bundle, see [DESKTOP.md](DESKTOP.md)           |
-| `icon_bg`, `splash_color`, `splash_icon`, `orientation`, `permissions`, `permission`, `fonts`, `scheme`, `link_host` | phone apps, see [MOBILE.md](MOBILE.md)                                      |
+| key                                                                                                                                 | meaning                                                                     |
+| ----------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| `id`                                                                                                                                | reverse domain identifier, `com.example.notes`; `salam bundle` needs it     |
+| `name`                                                                                                                              | name people see; the Windows product name                                   |
+| `version`                                                                                                                           | `1.2.0`                                                                     |
+| `build`                                                                                                                             | build number of a phone app                                                 |
+| `description`                                                                                                                       | Windows file description, package description                               |
+| `author`, `publisher`                                                                                                               | Windows company, maintainer of the `.deb`                                   |
+| `copyright`                                                                                                                         | copyright line                                                              |
+| `icon`                                                                                                                              | a `.png` or `.ico` file; Windows builds embed either, bundles convert a PNG |
+| `main`                                                                                                                              | entry file for `salam bundle`, `main.salam` by default                      |
+| `assets`                                                                                                                            | folder packed into a desktop bundle                                         |
+| `category`                                                                                                                          | desktop menu category, or a phone store category                            |
+| `engine`, `runtime`                                                                                                                 | web view engine of a desktop bundle, see [DESKTOP.md](DESKTOP.md)           |
+| `icon_bg`, `splash_color`, `splash_icon`, `orientation`, `permissions`, `permission`, `fonts`, `scheme`, `link_host`, `share_types` | phone apps, see [MOBILE.md](MOBILE.md)                                      |
 
 ## [windows]
 

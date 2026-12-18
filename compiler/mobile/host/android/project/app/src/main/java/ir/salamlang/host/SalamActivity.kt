@@ -222,11 +222,13 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
         intent?.getStringExtra("salam-script")?.let { Host.nativeScript(it) }
         intent?.data?.let { Host.nativeUrl(0, it.toString()) }
         Host.nativeStart(filesDir.absolutePath, cacheDir.absolutePath)
+        Launcher.onIntent(this, intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         intent.data?.let { Host.nativeUrl(1, it.toString()) }
+        Launcher.onIntent(this, intent)
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {

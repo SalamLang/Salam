@@ -3,7 +3,8 @@
 # project's Start and Stop, 'salam new rpc' and 'salam new migration' write
 # their files, 'salam migrate' applies and undoes migrations/ on sqlite, a
 # project with its own main gets its config filled, and a doc comment above
-# a handler is its OpenAPI summary (checked by one of the tests).
+# a handler is its OpenAPI summary (checked by one of the tests), and a
+# project with gRPC on exits 0 on SIGTERM with its gRPC port closed.
 
 set -u
 
@@ -69,3 +70,37 @@ DEMO_GREETING=salam DEMO_RETRIES=5 "$work/own.exe"
 echo "exit $?"
 DEMO_RETRIES=many "$work/own.exe" 2>&1
 echo "exit $?"
+
+cp -R "$root/tests/$lang/api/rpc" "$work/grpc"
+cd "$work/grpc" || exit 1
+echo "== grpc stop on SIGTERM"
+"$salam" build --output="$work/grpc.exe" --no-color --log-level=error >"$work/build.txt" 2>&1 || cat "$work/build.txt"
+: >"$work/grpc.log"
+env PORT=0 GRPC_PORT=0 SECRET=s 'رمز=s' "$work/grpc.exe" >"$work/grpc.log" 2>&1 &
+gpid=$!
+gport=""
+i=0
+while [ "$i" -lt 300 ]; do
+    gport=$(sed -n 's/^grpc listening on port \([0-9][0-9]*\).*/\1/p' "$work/grpc.log")
+    [ -n "$gport" ] && break
+    sleep 0.1
+    i=$((i + 1))
+done
+if [ -n "$gport" ]; then
+    echo "grpc listening"
+    curl -s -o /dev/null --max-time 5 "http://127.0.0.1:$gport/" 2>/dev/null
+    [ "$?" -ne 7 ] && echo "grpc port open"
+else
+    echo "grpc did not start"
+    cat "$work/grpc.log"
+fi
+kill -TERM "$gpid" 2>/dev/null
+(sleep 30 && kill -KILL "$gpid" 2>/dev/null) &
+guard=$!
+wait "$gpid"
+echo "exit $?"
+kill "$guard" 2>/dev/null
+if [ -n "$gport" ]; then
+    curl -s -o /dev/null --max-time 5 "http://127.0.0.1:$gport/" 2>/dev/null
+    [ "$?" -eq 7 ] && echo "grpc port closed"
+fi

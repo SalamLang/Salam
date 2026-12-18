@@ -1,0 +1,109 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import net.api
+import net.http
+import net.router
+import net.tcp
+import compress
+import archive
+import filepath
+import os
+import str
+
+mut root := ""
+
+func ask(port: int, label: str, path: str, extra: str): str:
+    c := tcp.Dial("127.0.0.1", port)
+    _w := tcp.Write(c, "GET " + path + " HTTP/1.1\r\nHost: x\r\n" + extra + "Connection: close\r\n\r\n")
+    mut got := ""
+    mut part := tcp.Read(c, 4096)
+    until part.Len() > 0:
+        got += part
+        part = tcp.Read(c, 4096)
+    end
+    tcp.Close(c)
+    cut := str.IndexOf(got, "\r\n\r\n")
+    mut tag := ""
+    println label, str.Substr(got, 9, 3)
+    lines := str.Split(str.Substr(got, 0, cut), "\r\n")
+    each line in lines:
+        if str.StartsWith(line, "ETag: "):
+            tag = str.Substr(line, 6, line.Len() - 6)
+        else str.StartsWith(line, "Content-") or str.StartsWith(line, "Vary: "):
+            println "   ", line
+        end
+    end
+    if not str.Contains(got, "Content-Encoding: "):
+        println "   ", str.Substr(got, cut + 4, got.Len() - cut - 4)
+    end
+    ret tag
+end
+
+func pick(name: str): api.FileResponse throw:
+    if name == "report":
+        ret api.FileResponse { path = filepath.Join(root, "report.txt"), content_type = "text/csv", name = "گزارش \"1\".csv" }
+    end
+    if name == "direct":
+        ret try api.File(filepath.Join(root, "notes.txt"))
+    end
+    if name == "folder":
+        ret try api.File(root)
+    end
+    ret try api.FileIn(root, name)
+end
+
+func serve(h: i64):
+    req := api.Begin(h, "GET", "/files")
+    try:
+        f := try pick(http.Query(h, "name"))
+        api.SendFile(req, f)
+    catch e:
+        api.WriteProblem(req, api.ProblemOf(req, e, false))
+    end
+    api.End(req)
+end
+
+func main:
+    root = filepath.Join(os.TempDir(), "salam_api_file_" + os.Pid())
+    _gone := os.RemoveAll(root)
+    _made := os.MkdirAll(filepath.Join(root, "sub"))
+    text := "0123456789 notes"
+    _a := os.WriteFile(filepath.Join(root, "notes.txt"), text)
+    _b := os.WriteFile(filepath.Join(root, "report.txt"), "a,b")
+    _c := os.WriteFile(filepath.Join(root, "sub/page.html"), "<p>page</p>")
+    _d := archive.WriteBinaryFileBuf(filepath.Join(root, "notes.txt.br"), compress.BrotliCompressLevel(text as void *, text.Len(), 11))
+    mut s := api.Settings { request_id = false, access_log = false }
+    s.errors.log = false
+    api.Configure(s)
+    mut r := router.NewRouter()
+    router.Method(r, "GET", "/files", serve)
+    router.SetFallback(r, api.NotFound)
+    mut srv := http.NewServer(0)
+    http.Use(srv, r)
+    port := http.RunBackgroundPort(srv)
+    tag := ask(port, "direct", "/files?name=direct", "")
+    _t1 := ask(port, "same", "/files?name=direct", "If-None-Match: " + tag + "\r\n")
+    _t2 := ask(port, "range", "/files?name=direct", "Range: bytes=2-4\r\n")
+    _t3 := ask(port, "fresh range", "/files?name=direct", "Range: bytes=10-\r\nIf-Range: " + tag + "\r\n")
+    _t4 := ask(port, "compressed", "/files?name=direct", "Accept-Encoding: br\r\n")
+    _t5 := ask(port, "download", "/files?name=report", "")
+    _t6 := ask(port, "inside", "/files?name=sub/page.html", "")
+    _t7 := ask(port, "missing", "/files?name=none.txt", "")
+    _t8 := ask(port, "outside", "/files?name=../" + filepath.Base(root) + "/notes.txt", "")
+    _t9 := ask(port, "absolute", "/files?name=/etc/hostname", "")
+    _t10 := ask(port, "a folder", "/files?name=folder", "")
+    _done := os.RemoveAll(root)
+end

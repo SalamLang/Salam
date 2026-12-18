@@ -1,0 +1,497 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package lsp
+
+import str
+import io
+import os
+import encoding.json
+import encoding.value
+import os.process
+
+include pth "../sal_path.salam"
+include lo "../sal_layout/sal_layout.salam"
+
+const API_ROUTES_TIMEOUT_MS := 20000
+const API_METHODS := "GET POST PUT PATCH DELETE"
+
+mut g_api_roots := Vector {} as Vector<str>
+mut g_api_tables := Vector {} as Vector<value.Value>
+mut g_api_empty := value.NewValueArray()
+
+func api_json_list(items: Vector<str>): str:
+    mut out := Vector {} as Vector<str>
+    each it in items:
+        out.Push(jq(it))
+    end
+    text := "[" + str.Join(out, ",") + "]"
+    out.FreeAll()
+    ret text
+end
+
+func api_abs(dir: str): str:
+    if pth.PathIsAbs(dir):
+        ret pth.PathNormalize(dir)
+    end
+    ret pth.PathNormalize(pth.PathJoin(os.Cwd(), dir))
+end
+
+func api_is_project(dir: str): bool:
+    path := pth.PathJoin(dir, "salam.toml")
+    if not os.Exists(path) or os.IsDir(path):
+        ret false
+    end
+    text := io.ReadFile(path)
+    if str.Contains(text, "\"api\""):
+        ret true
+    end
+    ret str.Contains(text, "\"http\"") and os.IsDir(pth.PathJoin(dir, "routes"))
+end
+
+func api_root_of(path: str): str:
+    mut dir := pth.PathDir(path)
+    repeat 10:
+        if dir.Len() == 0:
+            ret ""
+        end
+        if os.Exists(pth.PathJoin(dir, "main.salam")) and api_is_project(dir):
+            ret dir
+        end
+        up := pth.PathDir(dir)
+        if str.Equals(up, dir) or up.Len() == 0:
+            ret ""
+        end
+        dir = up
+    end
+    ret ""
+end
+
+func api_forget():
+    each t in g_api_tables:
+        if not value.IsNull(t):
+            drop_json(t)
+        end
+    end
+    g_api_roots.Clear()
+    g_api_tables.Clear()
+end
+
+func api_table(root: str): value.Value:
+    repeat g_api_roots.Len() in i:
+        if str.Equals(g_api_roots.Get(i), root):
+            ret g_api_tables.Get(i)
+        end
+    end
+    mut args := Vector {} as Vector<str>
+    args.Push("lsp")
+    args.Push("--api-routes")
+    args.Push(root)
+    run := process.RunTimeout(g_exe, args, "", API_ROUTES_TIMEOUT_MS)
+    args.Free()
+    mut table := value.ValueNull()
+    if run.stdout.Len() > 0:
+        table = try json.Decode(run.stdout) catch value.ValueNull()
+    end
+    if not value.IsObject(table):
+        table = value.NewValueObject()
+    end
+    g_api_roots.Push(root.Copy())
+    g_api_tables.Push(table)
+    ret table
+end
+
+func api_rows_of(root: str): value.Value:
+    t := api_table(root)
+    rows := obj(t, "rows")
+    if value.IsArray(rows):
+        ret rows
+    end
+    ret g_api_empty
+end
+
+func api_strs(v: value.Value, key: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    arr := obj(v, key)
+    if value.IsArray(arr):
+        repeat value.ArrayLen(arr) in i:
+            it := value.ArrayGet(arr, i)
+            if value.IsString(it):
+                out.Push(value.AsString(it))
+            end
+        end
+    end
+    ret out
+end
+
+func api_same_file(a: str, b: str): bool:
+    ret str.Equals(pth.PathNormalize(a), pth.PathNormalize(b))
+end
+
+func api_hover_md(path: str, line: int): str:
+    root := api_root_of(path)
+    if root.Len() == 0:
+        ret ""
+    end
+    rows := api_rows_of(root)
+    fa := str.Equals(g_messages, "fa")
+    repeat value.ArrayLen(rows) in i:
+        r := value.ArrayGet(rows, i)
+        if vint(r, "line", 0) - 1 != line or not api_same_file(vstr(r, "file"), path):
+            continue
+        end
+        method := vstr(r, "method")
+        mut head := method + " " + vstr(r, "path")
+        if str.Equals(method, "rpc"):
+            head = "rpc " + vstr(r, "path")
+        end
+        in_ty := vstr(r, "input")
+        output := vstr(r, "output")
+        chain := api_strs(r, "chain")
+        none := fa ? "هیچ" : "none"
+        mut md := "**" + head + "**\n\n"
+        md += (fa ? "ورودی: " : "input: ") + (in_ty.Len() > 0 ? "`" + in_ty + "`" : none) + "\n\n"
+        md += (fa ? "خروجی: " : "output: ") + (output.Len() > 0 ? "`" + output + "`" : none) + "\n\n"
+        md += (fa ? "میان‌افزار: " : "middleware: ") + (chain.Len() > 0 ? str.Join(chain, ", ") : none)
+        chain.Free()
+        ret md
+    end
+    ret ""
+end
+
+func api_literal_at(text: str, off: int): str:
+    mut i := 0
+    n := text.Len()
+    until i < n:
+        c := byte_at(text, i)
+        if c == 47 and i + 1 < n and byte_at(text, i + 1) == 47:
+            ret ""
+        end
+        if c == 34 or c == 96:
+            mut j := i + 1
+            until j < n and byte_at(text, j) != c:
+                if c == 34 and byte_at(text, j) == 92:
+                    j++
+                end
+                j++
+            end
+            if off > i and off <= j:
+                ret str.Substr(text, i + 1, (j < n ? j : n) - i - 1)
+            end
+            i = j + 1
+            continue
+        end
+        i++
+    end
+    ret ""
+end
+
+func api_segs(path: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    mut parts := str.Split(path, "/")
+    defer parts.FreeAll()
+    each s in parts:
+        if s.Len() > 0:
+            out.Push(s.Copy())
+        end
+    end
+    ret out
+end
+
+func api_match_score(url: Vector<str>, form: str): int:
+    fs := api_segs(form)
+    defer fs.FreeAll()
+    mut score := 1
+    repeat fs.Len() in i:
+        f := fs.Get(i)
+        if str.StartsWith(f, "*"):
+            ret i < url.Len() ? score : -1
+        end
+        if i >= url.Len():
+            ret -1
+        end
+        if str.StartsWith(f, ":"):
+            score++
+        else str.Equals(f, url.Get(i)):
+            score += 3
+        else:
+            ret -1
+        end
+    end
+    ret fs.Len() == url.Len() ? score : -1
+end
+
+func api_loc(file: str, line: int, c1: int, c2: int): str:
+    l := line < 0 ? 0 : line
+    ret "{\"uri\":" + jq(path_to_uri(file)) + ",\"range\":" + range_json(l, c1, l, c2) + "}"
+end
+
+func api_url_location(root: str, url0: str, around: str): str:
+    mut url := url0
+    q := str.IndexOf(url, "?")
+    if q >= 0:
+        url = str.Substr(url, 0, q)
+    end
+    h := str.IndexOf(url, "#")
+    if h >= 0:
+        url = str.Substr(url, 0, h)
+    end
+    rows := api_rows_of(root)
+    mut want := ""
+    mut methods := str.Split(API_METHODS, " ")
+    defer methods.FreeAll()
+    each m in methods:
+        if str.Contains(around, "\"" + m + "\""):
+            want = m.Copy()
+        end
+    end
+    mut best := -1
+    mut best_file := ""
+    repeat value.ArrayLen(rows) in i:
+        r := value.ArrayGet(rows, i)
+        if str.Equals(vstr(r, "method"), "rpc"):
+            continue
+        end
+        prefix := vstr(r, "prefix")
+        mut full := url
+        if prefix.Len() > 0 and not str.StartsWith(url, prefix):
+            full = prefix + url
+        end
+        segs := api_segs(full)
+        forms := api_strs(r, "forms")
+        each f in forms:
+            s := api_match_score(segs, f)
+            if s > best:
+                best = s
+                best_file = vstr(r, "file")
+            end
+        end
+        forms.Free()
+        segs.FreeAll()
+    end
+    if best < 0:
+        ret ""
+    end
+    mut line := -1
+    mut fallback := -1
+    repeat value.ArrayLen(rows) in k:
+        r2 := value.ArrayGet(rows, k)
+        if not str.Equals(vstr(r2, "file"), best_file):
+            continue
+        end
+        l := vint(r2, "line", 1) - 1
+        if fallback < 0 or l < fallback:
+            fallback = l
+        end
+        if want.Len() > 0 and str.Equals(vstr(r2, "method"), want):
+            line = l
+        end
+    end
+    ret api_loc(best_file, line >= 0 ? line : fallback, 0, 0)
+end
+
+func api_code_ok(s: str): bool:
+    if s.Len() == 0:
+        ret false
+    end
+    repeat s.Len() in i:
+        c := byte_at(s, i)
+        ok := (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 45 or
+            c == 46
+        if not ok:
+            ret false
+        end
+    end
+    ret true
+end
+
+func api_key_matches(key: str, code: str): bool:
+    if str.Equals(key, code) or str.Equals(key, "error." + code):
+        ret true
+    end
+    ret str.EndsWith(key, "." + code) or str.StartsWith(key, code + ".")
+end
+
+func api_unquote(s0: str): str:
+    s := str.Trim(s0)
+    if s.Len() >= 2 and str.StartsWith(s, "\"") and str.EndsWith(s, "\""):
+        ret str.Substr(s, 1, s.Len() - 2)
+    end
+    ret s
+end
+
+func api_locale_hits(path: str, code: str, out &: Vector<str>):
+    text := io.ReadFile(path)
+    mut table := ""
+    mut ln := 0
+    mut lines := str.Split(text, "\n")
+    defer lines.FreeAll()
+    each raw in lines:
+        line := str.TrimRight(raw)
+        t := str.Trim(line)
+        if str.StartsWith(t, "[") and str.EndsWith(t, "]"):
+            table = str.Trim(str.Substr(t, 1, t.Len() - 2))
+        else t.Len() > 0 and not str.StartsWith(t, "#"):
+            eq_at := str.IndexOf(line, "=")
+            in_msgs := str.Equals(table, "messages") or str.StartsWith(table, "messages.")
+            if eq_at > 0 and in_msgs:
+                kpart := str.Substr(line, 0, eq_at)
+                mut key := api_unquote(kpart)
+                if str.StartsWith(table, "messages."):
+                    key = str.Substr(table, 9, table.Len() - 9) + "." + key
+                end
+                if api_key_matches(key, code):
+                    lead := kpart.Len() - str.TrimLeft(kpart).Len()
+                    c1 := utf16_units(line, 0, lead)
+                    c2 := utf16_units(line, 0, str.TrimRight(kpart).Len())
+                    out.Push(api_loc(path, ln, c1, c2))
+                end
+            end
+        end
+        ln++
+    end
+end
+
+func api_code_locations(root: str, code: str): str:
+    if not api_code_ok(code):
+        ret ""
+    end
+    ldir := pth.PathJoin(root, "locales")
+    if not os.IsDir(ldir):
+        ret ""
+    end
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    each e in os.ListDir(ldir):
+        if str.EndsWith(e, ".toml"):
+            mut at_i := names.Len()
+            until at_i > 0 and str.Compare(names.Get(at_i - 1), e) > 0:
+                at_i--
+            end
+            names.Insert(at_i, e)
+        end
+    end
+    mut hits := Vector {} as Vector<str>
+    defer hits.Free()
+    each nm in names:
+        api_locale_hits(pth.PathJoin(ldir, nm), code, hits)
+    end
+    if hits.Len() == 0:
+        ret ""
+    end
+    ret "[" + str.Join(hits, ",") + "]"
+end
+
+func api_definition(d: Doc, line: int, ch: int): str:
+    root := api_root_of(d.path)
+    if root.Len() == 0:
+        ret ""
+    end
+    ltext := line_text(d.text, line)
+    li := line_index(ltext)
+    off := li_offset(li, 0, ch)
+    mut l2 := li
+    li_free(l2)
+    lit := api_literal_at(ltext, off)
+    if lit.Len() == 0:
+        ret ""
+    end
+    if str.StartsWith(lit, "/"):
+        ret api_url_location(root, lit, ltext)
+    end
+    ret api_code_locations(root, lit)
+end
+
+func api_note_root(roots &: Vector<str>, path: str, is_dir: bool):
+    root := is_dir ? (api_is_project(path) ? path : "") : api_root_of(path)
+    if root.Len() == 0:
+        ret
+    end
+    each r in roots:
+        if str.Equals(r, root):
+            ret
+        end
+    end
+    roots.Push(root)
+end
+
+func api_symbols(q: str, items &: Vector<str>):
+    mut roots := Vector {} as Vector<str>
+    defer roots.Free()
+    each d in g_docs:
+        api_note_root(roots, d.path, false)
+    end
+    each wr in g_roots:
+        api_note_root(roots, wr, true)
+    end
+    each root in roots:
+        rows := api_rows_of(root)
+        mut services := Vector {} as Vector<str>
+        repeat value.ArrayLen(rows) in i:
+            r := value.ArrayGet(rows, i)
+            method := vstr(r, "method")
+            path := vstr(r, "path")
+            file := vstr(r, "file")
+            l := vint(r, "line", 1) - 1
+            mut name := method + " " + path
+            mut container := "routes"
+            if str.Equals(method, "rpc"):
+                name = "rpc " + path
+                dot := str.IndexOf(path, ".")
+                service := dot > 0 ? str.Substr(path, 0, dot) : path
+                container = "rpc " + service
+                mut seen := false
+                each s in services:
+                    if str.Equals(s, service):
+                        seen = true
+                    end
+                end
+                if not seen:
+                    services.Push(service)
+                    sname := "rpc " + service
+                    if q.Len() == 0 or str.Contains(str.Lower(sname), q):
+                        items.Push(
+                            "{\"name\":" + jq(sname) + ",\"kind\":11,\"location\":" + api_loc(file, 0, 0, 0) + "}"
+                        )
+                    end
+                end
+            end
+            if q.Len() > 0 and not str.Contains(str.Lower(name), q):
+                continue
+            end
+            items.Push(
+                "{\"name\":" + jq(name) + ",\"kind\":6,\"containerName\":" + jq(container) + ",\"location\":" +
+                    api_loc(file, l, 0, 0) + "}"
+            )
+        end
+        services.Free()
+    end
+end
+
+func ApiRoutesMain(dir: str): int:
+    root := api_abs(dir)
+    rows := lo.ApiRouteRows(root)
+    mut items := Vector {} as Vector<str>
+    mut prefix := ""
+    each r in rows:
+        prefix = r.prefix
+        mut row := "{\"method\":" + jq(r.method) + ",\"path\":" + jq(r.path) + ",\"file\":" + jq(r.file)
+        row += ",\"line\":" + str.FromInt(r.line as i64) + ",\"col\":" + str.FromInt(r.col as i64)
+        row += ",\"input\":" + jq(r.input) + ",\"output\":" + jq(r.output)
+        row += ",\"prefix\":" + jq(r.prefix) + ",\"chain\":" + api_json_list(r.chain)
+        row += ",\"forms\":" + api_json_list(r.forms) + "}"
+        items.Push(row)
+    end
+    println "{\"root\":" + jq(root) + ",\"prefix\":" + jq(prefix) + ",\"rows\":[" + str.Join(items, ",") + "]}"
+    ret 0
+end

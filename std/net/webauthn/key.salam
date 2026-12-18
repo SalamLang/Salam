@@ -1,0 +1,146 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package webauthn
+
+import crypto
+import tls
+
+const _ES256 := -7
+const _EDDSA := -8
+const _RS256 := -257
+const _RSA_MIN := 256
+const _RSA_MAX := 512
+
+struct Key:
+    pub kty: i64 = 0
+    pub alg: i64 = 0
+    pub crv: i64 = 0
+    pub x: Span = Span {}
+    pub y: Span = Span {}
+    pub n: Span = Span {}
+    pub e: Span = Span {}
+end
+
+func _place(data: Vector<u8>, at: int): void*:
+    ret ((data.data as i64) + (at as i64)) as void*
+end
+
+func _room(n: int): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    out.Alloc(n)
+    ret out
+end
+
+func _key_member(c &: Cbor, k &: Key, label: i64):
+    if label == 1:
+        k.kty = _cbor_int(c)
+    else label == 3:
+        k.alg = _cbor_int(c)
+    else label == -1 and k.kty == 3:
+        k.n = _cbor_span(c, 2)
+    else label == -1:
+        k.crv = _cbor_int(c)
+    else label == -2 and k.kty == 3:
+        k.e = _cbor_span(c, 2)
+    else label == -2:
+        k.x = _cbor_span(c, 2)
+    else label == -3 and k.kty == 2:
+        k.y = _cbor_span(c, 2)
+    else:
+        c.bad = true
+    end
+end
+
+func _key_ok(data: Vector<u8>, k: Key): bool:
+    if k.alg == _ES256:
+        ret k.kty == 2 and k.crv == 1 and k.x.n == 32 and k.y.n == 32
+    end
+    if k.alg == _EDDSA:
+        ret k.kty == 1 and k.crv == 6 and k.x.n == 32
+    end
+    if k.alg == _RS256:
+        if k.kty != 3 or k.n.n < _RSA_MIN or k.n.n > _RSA_MAX or k.e.n < 1 or k.e.n > 4:
+            ret false
+        end
+        odd := (data.Get(k.n.at + k.n.n - 1) & data.Get(k.e.at + k.e.n - 1) & (1 as u8)) == (1 as u8)
+        small := k.e.n == 1 and data.Get(k.e.at) < (3 as u8)
+        top := data.Get(k.n.at)
+        long := k.n.n > _RSA_MIN ? top != (0 as u8) : top >= (128 as u8)
+        ret odd and not small and long and data.Get(k.e.at) != (0 as u8)
+    end
+    ret false
+end
+
+func _seen(labels: Vector<i64>, label: i64): bool:
+    each one in labels:
+        if one == label:
+            ret true
+        end
+    end
+    ret false
+end
+
+func _read_key(c &: Cbor): Key:
+    mut k := Key {}
+    mut seen := Vector {} as Vector<i64>
+    count := _cbor_map(c)
+    repeat count:
+        label := _cbor_int(c)
+        if c.bad or _seen(seen, label):
+            c.bad = true
+            break
+        end
+        seen.Push(label)
+        _key_member(c, k, label)
+    end
+    seen.Free()
+    if not c.bad and not _key_ok(c.data, k):
+        c.bad = true
+    end
+    ret k
+end
+
+func _signed(data: Vector<u8>, k: Key, message: Vector<u8>, sig: Vector<u8>): bool:
+    if k.alg == _EDDSA:
+        ret sig.Len() == 64 and tls.Ed25519VerifyStrict(
+            _place(data, k.x.at), message.data as void*, message.Len(), sig.data as void*
+        )
+    end
+    mut digest := _room(32)
+    defer digest.Free()
+    crypto.Sha256Bytes(message.data as void*, message.Len(), digest.data as void*)
+    if k.alg == _ES256:
+        mut point := Vector {} as Vector<u8>
+        defer point.Free()
+        point.Push(4 as u8)
+        repeat 32 in i:
+            point.Push(data.Get(k.x.at + i))
+        end
+        repeat 32 in i:
+            point.Push(data.Get(k.y.at + i))
+        end
+        ret tls.P256VerifyDer(
+            point.data as void*, 65, digest.data as void*, sig.data as void*, sig.Len()
+        )
+    end
+    ret k.alg == _RS256 and tls.RsaVerifyPkcs1Sha256(
+        _place(data, k.n.at),
+        k.n.n,
+        _place(data, k.e.at),
+        k.e.n,
+        digest.data as void*,
+        sig.data as void*,
+        sig.Len()
+    )
+end

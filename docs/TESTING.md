@@ -881,8 +881,9 @@ salam test --format=junit > report.xml
 messages for editors and CI. TeamCity output is never shortened: passing tests
 are reported too. `--report=FILE`
 writes one tab-separated line per file: status (`pass`/`fail`/`skip`/`nomatch`/
-`notrun`), path, test count, passed, failed, and a reason. It is useful from
-scripts that need a summary without parsing text. A single-file run (`--one`)
+`notrun`), path, test count, passed, failed, and a reason. Skipped tests are in
+the count but not in `passed`. It is useful from scripts that need a summary
+without parsing text. A single-file run (`--one`)
 writes the same information in the older three-line form instead.
 
 ## Backend conformance

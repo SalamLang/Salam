@@ -102,6 +102,19 @@ step test panics --verbose
 step test panics --format=teamcity
 step test panics --backend=vm
 step test panics --count=2 --verbose
+mkdir skipcrash
+{
+    printf 'func test_ok():\n    testing.AssertEqInt(1, 1)\nend\nfunc test_skip() throw:\n    try testing.Skip("later")\nend\n'
+    printf 'func test_boom():\n    printerrln "before the panic"\n    testing.ExpectPanic()\n    mut v := Vector {} as Vector<int>\n'
+    printf '    defer v.Free()\n    testing.AssertEqInt(v.Pop(), 0)\nend\nfunc test_end():\n    testing.AssertEqInt(1, 1)\nend\n'
+    printf 'func far(n: int): int:\n    ret n * 3\nend\nfunc test_index():\n    testing.ExpectPanic()\n    v := [1, 2]\n'
+    printf '    testing.AssertEqInt(v[far(2)], 0)\nend\n'
+} >skipcrash/skip_test.salam
+step test skipcrash
+step test skipcrash --verbose --report=skipcrash.tsv
+printf 'skip and crash report: '
+cat skipcrash.tsv
+step test skipcrash --verbose --backend=vm
 mkdir partial
 {
     printf 'func test_pop():\n    print "about to pop"\n    testing.ExpectPanic()\n'
@@ -413,6 +426,7 @@ end
 EOT
 step test coverlines
 step test coverlines --cover
+step test coverlines --backend=vm
 mkdir coverabs "$work/elsewhere"
 printf 'pub func half(n: int): int:\n    if n == 0: ret 0 end\n    a := [1, 2]\n    ret a[n * 3]\nend\n' >"$work/elsewhere/half.salam"
 printf 'include half "%s/elsewhere/half.salam"\n\nfunc test_half():\n    testing.AssertEqInt(half.half(0), 0)\n    testing.AssertEqInt(half.half(1), 0)\nend\n' \

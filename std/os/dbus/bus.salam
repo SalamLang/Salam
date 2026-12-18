@@ -19,6 +19,8 @@ import os
 import str
 import time
 
+const _MAX_QUEUED := 1024
+
 @en "Address"
 @fa "نشانی"
 pub struct Address:
@@ -337,6 +339,10 @@ pub struct Bus:
         mut looked := false
         until true:
             mut m := try this._take()
+            if m.kind == MessageKind.Invalid and m.serial != (0 as u32):
+                FreeMessage(m)
+                continue
+            end
             if m.kind == MessageKind.Invalid:
                 left := deadline - time.NowMillis()
                 if left <= 0 and timeout_ms >= 0 and looked:
@@ -356,6 +362,11 @@ pub struct Bus:
                 MessageKind.Signal:
                     if want_reply == (0 as u32):
                         ret m
+                    end
+                    if this.queue.Len() >= _MAX_QUEUED:
+                        mut oldest := this.queue.Get(0)
+                        this.queue.RemoveAt(0)
+                        FreeMessage(oldest)
                     end
                     this.queue.Push(m)
                     break
@@ -388,8 +399,9 @@ pub struct Bus:
         name := abstract ? address.abstract : address.path
         fd := _os_connect(name, abstract)
         if fd < 0:
+            mark := abstract ? "@" : ""
             throw Error.New(
-                ErrorKind.Unavailable, "cannot connect to " + (abstract ? "@" + name : name)
+                ErrorKind.Unavailable, "cannot connect to " + mark + name
             ).OwnMessage().Wrap("dbus")
         end
         mut bus := Bus { fd = fd }
@@ -397,9 +409,9 @@ pub struct Bus:
             try bus._auth()
             out := try bus.Call(bus_name, bus_path, bus_name, "Hello", Vector {} as Vector<Value>)
             if out.Len() == 1 and out.Get(0).sig == "s":
-                bus.unique_name = out.Get(0).s
+                bus.unique_name = str.Clone(out.Get(0).s)
             end
-            out.Free()
+            FreeValues(out)
             if bus.unique_name == "":
                 throw Error.New(ErrorKind.Unavailable, "the bus did not answer Hello").Wrap("dbus")
             end
@@ -426,6 +438,14 @@ pub struct Bus:
         this.rbuf.Free()
         this.rbuf = Vector {} as Vector<u8>
         this.rpos = 0
+        if this.unique_name != "":
+            mem.Free(this.unique_name as void*)
+            this.unique_name = ""
+        end
+        if this.guid != "":
+            mem.Free(this.guid as void*)
+            this.guid = ""
+        end
     end
 
     @en "Send"
@@ -446,7 +466,7 @@ pub struct Bus:
         if m.NoReplyExpected():
             ret Message {}
         end
-        reply := try this._incoming(timeout_ms, serial)
+        mut reply := try this._incoming(timeout_ms, serial)
         if reply.kind == MessageKind.Invalid:
             throw Error.New(
                 ErrorKind.Timeout, "no reply to " + m.iface + "." + m.member + " in time"
@@ -457,9 +477,14 @@ pub struct Bus:
             if reply.body.Len() > 0 and reply.body.Get(0).sig == "s":
                 text = reply.body.Get(0).s
             end
-            throw Error.New(_error_kind(reply.error_name), text).WithCode(reply.error_name).Wrap(
-                "dbus"
-            )
+            kind := _error_kind(reply.error_name)
+            mut code := _intern_read(reply.error_name, _MAX_READ_SIGS)
+            if code == "":
+                code = "org.freedesktop.DBus.Error.Failed"
+            end
+            shown := str.Clone(text)
+            FreeMessage(reply)
+            throw Error.New(kind, shown).OwnMessage().WithCode(code).Wrap("dbus")
         end
         ret reply
     end
@@ -500,7 +525,7 @@ pub struct Bus:
         defer args.Free()
         out := try this.Call(destination, path, properties_interface, "Get", args)
         if out.Len() != 1 or out.Get(0).sig != "v":
-            throw _mismatch("variant reply", SignatureOf(out))
+            throw _unexpected("variant reply", out)
         end
         inner := out.Get(0).items.Get(0)
         out.Get(0).items.Free()
@@ -515,7 +540,7 @@ pub struct Bus:
         defer args.Free()
         out := try this.Call(destination, path, properties_interface, "GetAll", args)
         if out.Len() != 1 or out.Get(0).sig != "a{sv}":
-            throw _mismatch("a{sv} reply", SignatureOf(out))
+            throw _unexpected("a{sv} reply", out)
         end
         dict := out.Get(0)
         out.Free()
@@ -529,9 +554,11 @@ pub struct Bus:
     ) throw:
         mut args := _pair(Value { sig = "s", s = iface }, Value { sig = "s", s = name })
         defer args.Free()
-        args.Push(Variant(value))
+        wrapped := Variant(value)
+        defer wrapped.items.Free()
+        args.Push(wrapped)
         out := try this.Call(destination, path, properties_interface, "Set", args)
-        _free_values(out)
+        FreeValues(out)
     end
 
     @en "AddMatch"
@@ -540,7 +567,7 @@ pub struct Bus:
         args := _one(Value { sig = "s", s = rule })
         defer args.Free()
         out := try this.Call(bus_name, bus_path, bus_name, "AddMatch", args)
-        _free_values(out)
+        FreeValues(out)
     end
 
     @en "RemoveMatch"
@@ -549,7 +576,7 @@ pub struct Bus:
         args := _one(Value { sig = "s", s = rule })
         defer args.Free()
         out := try this.Call(bus_name, bus_path, bus_name, "RemoveMatch", args)
-        _free_values(out)
+        FreeValues(out)
     end
 
     @en "RequestName"
@@ -558,11 +585,11 @@ pub struct Bus:
         args := _pair(Value { sig = "s", s = name }, Uint32(flags as u32))
         defer args.Free()
         out := try this.Call(bus_name, bus_path, bus_name, "RequestName", args)
-        if out.Len() != 1:
-            throw _mismatch("uint32 reply", SignatureOf(out))
+        if out.Len() != 1 or not out.Get(0).IsInteger():
+            throw _unexpected("uint32 reply", out)
         end
         code := (try out.Get(0).Int()) as int
-        _free_values(out)
+        FreeValues(out)
         ret code
     end
 
@@ -572,11 +599,11 @@ pub struct Bus:
         args := _one(Value { sig = "s", s = name })
         defer args.Free()
         out := try this.Call(bus_name, bus_path, bus_name, "ReleaseName", args)
-        if out.Len() != 1:
-            throw _mismatch("uint32 reply", SignatureOf(out))
+        if out.Len() != 1 or not out.Get(0).IsInteger():
+            throw _unexpected("uint32 reply", out)
         end
         code := (try out.Get(0).Int()) as int
-        _free_values(out)
+        FreeValues(out)
         ret code
     end
 
@@ -585,7 +612,7 @@ pub struct Bus:
     pub mut func ListNames(): Vector<str> throw:
         out := try this.Call(bus_name, bus_path, bus_name, "ListNames", Vector {} as Vector<Value>)
         if out.Len() != 1 or out.Get(0).sig != "as":
-            throw _mismatch("as reply", SignatureOf(out))
+            throw _unexpected("as reply", out)
         end
         names := out.Get(0).Strings()
         out.Get(0).items.Free()
@@ -670,12 +697,12 @@ pub struct Bus:
     end
 end
 
-func _free_values(values: Vector<Value>):
-    repeat values.Len() in i:
-        mut v := values.Get(i)
-        FreeValue(v)
-    end
-    values.Free()
+func _unexpected(want: str, out: Vector<Value>): Error:
+    got := SignatureOf(out)
+    FreeValues(out)
+    e := _mismatch(want, got)
+    mem.Free(got as void*)
+    ret e
 end
 
 func _push_text(out &: Vector<u8>, text: str):
@@ -758,17 +785,20 @@ func _open(addresses: Vector<Address>, what: str): Bus throw:
     if addresses.Len() == 0:
         throw Error.New(ErrorKind.NotFound, "no " + what + " bus address").OwnMessage().Wrap("dbus")
     end
-    mut last := ""
-    each a in addresses:
+    head := "cannot open the " + what + " bus: "
+    repeat addresses.Len() in i:
         try:
-            ret try Bus.Dial(a)
+            ret try Bus.Dial(addresses.Get(i))
         catch e:
-            last = e.message
+            if i == addresses.Len() - 1:
+                text := head + e.message
+                e.Release()
+                throw Error.New(ErrorKind.Unavailable, text).OwnMessage().Wrap("dbus")
+            end
+            e.Release()
         end
     end
-    throw Error.New(ErrorKind.Unavailable, "cannot open the " + what + " bus: " + last).OwnMessage().Wrap(
-        "dbus"
-    )
+    throw Error.New(ErrorKind.Unavailable, "no " + what + " bus answered").OwnMessage().Wrap("dbus")
 end
 
 func _open_text(text: str, what: str, owned: bool): Bus throw:

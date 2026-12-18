@@ -1,0 +1,138 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import compress
+import mem
+import net.dns
+import net.mdns
+import str
+
+func put(b &: compress.ByteBuf, bytes: int[]):
+    each v in bytes:
+        compress.BufPush(b, v)
+    end
+end
+
+func head(questions: int, records: int): compress.ByteBuf:
+    mut b := compress.NewByteBuf()
+    put(b, [0, 0, 132, 0, 0, questions, 0, records, 0, 0, 0, 0])
+    ret b
+end
+
+func read(label: str, b &: compress.ByteBuf):
+    try:
+        mut p := try mdns.Decode(b.data, b.len)
+        println label, p.response, p.questions.Len(), p.records.Len()
+        each r in p.records:
+            println "  ", r.rtype, r.ttl, r.flush, r.port, r.address, r.name.Len(), r.target.Len(), r.text.Len()
+        end
+        mdns.FreePacket(p)
+    catch e:
+        println label, e.kind, e.message
+    end
+    compress.BufFree(b)
+end
+
+func round_trip():
+    mut p := mdns.Packet { response = true }
+    p.records.Push(mdns.Record {
+        name = str.Split("_http._tcp.local", "."),
+        rtype = dns.TypePTR,
+        ttl = 4500,
+        target = str.Split("Ali's box 2.0|_http|_tcp|local", "|")
+    })
+    p.records.Push(mdns.Record {
+        name = str.Split("Ali's box 2.0|_http|_tcp|local", "|"),
+        rtype = mdns.TypeSRV,
+        ttl = 120,
+        flush = true,
+        port = 8080,
+        target = str.Split("box.local", ".")
+    })
+    p.records.Push(mdns.Record {
+        name = str.Split("box.local", "."),
+        rtype = dns.TypeA,
+        ttl = 120,
+        flush = true,
+        address = str.Clone("192.0.2.7")
+    })
+    mut t := mdns.Record { name = str.Split("box.local", "."), rtype = dns.TypeTXT, ttl = 120 }
+    println "text", mdns.AddText(t.text, "Path", "/a=b"), mdns.AddText(t.text, "", "x"), mdns.AddText(t.text, "a=b", "x")
+    p.records.Push(t)
+    try:
+        mut b := try mdns.Encode(p)
+        mut q := try mdns.Decode(b.data, b.len)
+        println "instance", q.records.Get(0).target.Get(0)
+        mut found := false
+        mut missing := false
+        path := mdns.GetText(q.records.Get(3).text, "path", found)
+        other := mdns.GetText(q.records.Get(3).text, "pat", missing)
+        println "path", path, found, other.Len(), missing
+        mem.Free(path as void*)
+        mdns.FreePacket(q)
+        read("round trip", b)
+    catch e:
+        println e.kind, e.message
+    end
+    mdns.FreePacket(p)
+end
+
+func refused(label: str, record: mdns.Record):
+    mut p := mdns.Packet {}
+    p.records.Push(record)
+    try:
+        mut b := try mdns.Encode(p)
+        println label, "encoded", b.len
+        compress.BufFree(b)
+    catch e:
+        println label, e.kind
+    end
+    mdns.FreePacket(p)
+end
+
+func main:
+    round_trip()
+
+    mut b := head(0, 1)
+    put(b, [1, 97, 0, 0, 1, 128, 1, 255, 255, 255, 255, 0, 4, 192, 0, 2, 7])
+    read("largest time to live", b)
+    b = head(0, 1)
+    put(b, [192, 12, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 1, 2, 3, 4])
+    read("pointer to itself", b)
+    b = head(0, 1)
+    put(b, [1, 97, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 5, 1, 2, 3, 4, 5])
+    read("address of five bytes", b)
+    b = head(0, 1)
+    put(b, [1, 97, 0, 0, 33, 0, 1, 0, 0, 0, 1, 0, 3, 0, 0, 0])
+    read("short service record", b)
+    b = head(0, 1)
+    put(b, [1, 97, 0, 0, 12, 0, 1, 0, 0, 0, 1, 0, 4, 1, 98, 0, 9])
+    read("bytes after the target", b)
+    b = head(0, 1)
+    put(b, [1, 97, 0, 0, 16, 0, 1, 0, 0, 0, 1, 255, 255, 1])
+    read("data past the end", b)
+    b = head(200, 200)
+    read("too many records", b)
+    b = head(1, 0)
+    put(b, [1, 97])
+    read("cut question", b)
+    b = compress.NewByteBuf()
+    put(b, [0, 0])
+    read("short header", b)
+
+    refused("bad address", mdns.Record { name = str.Split("a", "."), rtype = dns.TypeA, address = str.Clone("1.2.3.400") })
+    refused("empty name part", mdns.Record { name = str.Split("a..b", "."), rtype = dns.TypeTXT })
+    refused("empty text", mdns.Record { name = str.Split("a", "."), rtype = dns.TypeTXT })
+end

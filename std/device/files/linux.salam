@@ -35,6 +35,12 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     mut _lx_store_path := ""
     mut _lx_source := ""
 
+    func _lx_drop(text: str):
+        if text != "":
+            mem.Free(text as void*)
+        end
+    end
+
     func _lx_live(): bool:
         if _lx_bus.IsOpen():
             ret true
@@ -42,9 +48,14 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         try:
             _lx_bus = try dbus.SessionBus()
             _lx_bus.timeout_ms = 5000
+            rule := dbus.SignalRule(_PORTAL, "", _REQUEST, "Response")
+            defer mem.Free(rule as void*)
+            try _lx_bus.AddMatch(rule)
             _lx_bus.OnSignal(_REQUEST, "Response", (m: dbus.Message): _lx_response(m) end)
             ret true
-        catch _e:
+        catch e:
+            e.Release()
+            _lx_bus.Close()
             ret false
         end
     end
@@ -54,9 +65,12 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             ret false
         end
         try:
-            v := try _lx_bus.GetProperty(_PORTAL, _PORTAL_PATH, _CHOOSER, "version")
-            ret v.IsInteger()
-        catch _e:
+            mut v := try _lx_bus.GetProperty(_PORTAL, _PORTAL_PATH, _CHOOSER, "version")
+            found := v.IsInteger()
+            dbus.FreeValue(v)
+            ret found
+        catch e:
+            e.Release()
             ret false
         end
     end
@@ -102,12 +116,14 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
                 if inner.Kind() == "v":
                     inner = try inner.Inner()
                 end
-                each uri in inner.Strings():
+                uris := inner.Strings()
+                defer uris.Free()
+                each uri in uris:
                     out.Push(_lx_path(uri))
                 end
             end
-        catch _e:
-            out.Clear()
+        catch e:
+            e.Release()
         end
         ret out
     end
@@ -115,7 +131,8 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     func _lx_code(m: dbus.Message): int:
         try:
             ret (try (try m.Arg(0)).Int()) as int
-        catch _e:
+        catch e:
+            e.Release()
             ret 2
         end
     end
@@ -130,6 +147,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             record := p + "\x1f" + p + "\x1f" + mime.MimeType(p) + "\x1f" + fs.Size(p)
             all = i == 0 ? record : all + "\x1e" + record
         end
+        _lx_drop(_lx_records)
         _lx_records = all
         ret paths.Len() > 0
     end
@@ -137,10 +155,13 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     func _lx_copy(source: str, target: str): bool:
         old := os.Exists(target)
         place := old ? os.RealPath(target) : str.Clone(target)
+        defer _lx_drop(place)
         if old and place == os.RealPath(source):
             ret true
         end
-        part := filepath.Dir(place) + "/.salam-" + os.Pid() + "-" + _lx_token + ".part"
+        folder := filepath.Dir(place)
+        defer _lx_drop(folder)
+        part := folder + "/.salam-" + os.Pid() + "-" + _lx_token + ".part"
         if os.Exists(part):
             ret false
         end
@@ -158,12 +179,11 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
 
     func _lx_response(m: dbus.Message):
         code := _lx_code(m)
+        paths := _lx_uris(m)
         if _lx_pick == 1 and m.path == _lx_pick_path:
-            paths := _lx_uris(m)
             _lx_pick = code == 1 ? 3 : (code == 0 and _lx_take(paths) ? 2 : 5)
             _lx_news = true
         else _lx_store == 1 and m.path == _lx_store_path:
-            paths := _lx_uris(m)
             if code == 1:
                 _lx_store = 3
             else:
@@ -172,6 +192,10 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             end
             _lx_news = true
         end
+        each p in paths:
+            _lx_drop(p)
+        end
+        paths.Free()
         _lx_follow()
     end
 
@@ -179,7 +203,8 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         _lx_news = false
         try:
             _n := try _lx_bus.Dispatch(0)
-        catch _e:
+        catch e:
+            e.Release()
             _lx_bus.Close()
             if _lx_pick == 1:
                 _lx_pick = 5
@@ -231,21 +256,25 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         end
         sender := str.Replace(_lx_bus.unique_name.Substr(1, _lx_bus.unique_name.Len() - 1), ".", "_")
         path := _PORTAL_PATH + "/request/" + sender + "/" + token
+        args := dbus.Values([dbus.String(""), dbus.String(title), options])
+        defer dbus.FreeValues(args)
         try:
-            try _lx_bus.AddMatch(dbus.SignalRule(_PORTAL, path, _REQUEST, "Response"))
-            args := dbus.Values([dbus.String(""), dbus.String(title), options])
-            _out := try _lx_bus.Call(_PORTAL, _PORTAL_PATH, _CHOOSER, member, args)
+            dbus.FreeValues(try _lx_bus.Call(_PORTAL, _PORTAL_PATH, _CHOOSER, member, args))
             ret path
-        catch _e:
+        catch e:
+            e.Release()
+            _lx_drop(path)
             ret ""
         end
     end
 
     func _lx_close(path: str):
         try:
-            _out := try _lx_bus.Call(_PORTAL, path, _REQUEST, "Close", Vector {} as Vector<dbus.Value>)
-        catch _e:
-            ret
+            dbus.FreeValues(
+                try _lx_bus.Call(_PORTAL, path, _REQUEST, "Close", Vector {} as Vector<dbus.Value>)
+            )
+        catch e:
+            e.Release()
         end
     end
 
@@ -270,7 +299,9 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
 
     func _os_open(types: str, multiple: bool, _media: bool): bool:
         path := _lx_ask("OpenFile", "", types, multiple, "")
+        _lx_drop(_lx_records)
         _lx_records = ""
+        _lx_drop(_lx_pick_path)
         _lx_pick_path = path
         _lx_pick = path == "" ? 5 : 1
         _lx_follow()
@@ -287,7 +318,9 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
 
     func _os_save(path: str, name: str, _mime: str): bool:
         asked := _lx_ask("SaveFile", "", "", false, name)
+        _lx_drop(_lx_source)
         _lx_source = str.Clone(path)
+        _lx_drop(_lx_store_path)
         _lx_store_path = asked
         _lx_store = asked == "" ? 5 : 1
         _lx_follow()
@@ -320,6 +353,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             ret false
         end
         _lx_pick = 0
+        _lx_drop(_lx_records)
         _lx_records = ""
         ret true
     end

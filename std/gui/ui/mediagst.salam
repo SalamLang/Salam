@@ -1,0 +1,390 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import gui.device
+    import math
+    import mem
+    import os.dl
+    import str
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    const _GST_NULL := 1
+    const _GST_PAUSED := 3
+    const _GST_PLAYING := 4
+    const _GST_LIVE := 3
+    const _GST_EOS := 1
+    const _GST_ERROR := 2
+    const _GST_DONE := 1 << 21
+    const _GST_NS := 1.0e9
+    const _GST_SINK := "videoconvert ! videoscale ! appsink name=pic max-buffers=1 drop=true caps=\\\"video/x-raw,format=RGBA,width=[1,1280],height=[1,1280],pixel-aspect-ratio=1/1\\\""
+
+    mut _gst_lib := null as void*
+    mut _gst_cell := null as void*
+    mut _gst_tried := false
+    mut _gst_watch := 0
+    mut _gst_last := 0
+    mut _gst_all := Vector {} as Vector<_Gst>
+
+    struct _Gst:
+        pub number: int = 0
+        pub pipe: void* = null
+        pub bus: void* = null
+        pub sink: void* = null
+        pub sample: void* = null
+        pub state: int = 1
+        pub playing: bool = false
+        pub finished: bool = false
+        pub seeking: bool = false
+        pub loop: bool = false
+        pub ends: int = 0
+        pub seeks: int = 0
+        pub pictures: int = 0
+        pub width: int = 0
+        pub height: int = 0
+        pub start: f64 = -1.0
+        pub duration: f64 = 0.0
+        pub time: f64 = 0.0
+    end
+
+    func _gst_room(): void*:
+        if _gst_cell == null:
+            _gst_cell = mem.AllocateZeroed(8 as u64)
+        end
+        (_gst_cell as i64*)[0] = 0
+        ret _gst_cell
+    end
+
+    func _gst(name: str): void*:
+        ret dl.Sym(_gst_lib, name)
+    end
+
+    func _gst_ready(): bool:
+        if not _gst_tried:
+            _gst_tried = true
+            lib := dl.Open("libgstapp-1.0.so.0")
+            if lib != null:
+                init := dl.Sym(lib, "gst_init_check") as extern func (void*, void*, void*) int
+                if init(null, null, null) != 0:
+                    _gst_lib = lib
+                end
+            end
+        end
+        ret _gst_lib != null
+    end
+
+    func _gst_unref(object: void*):
+        if object != null:
+            f := _gst("gst_object_unref") as extern func (void*)
+            f(object)
+        end
+    end
+
+    func _gst_release(sample: void*):
+        if sample != null:
+            f := _gst("gst_mini_object_unref") as extern func (void*)
+            f(sample)
+        end
+    end
+
+    func _gst_state(pipe: void*, state: int): int:
+        f := _gst("gst_element_set_state") as extern func (void*, int) int
+        ret f(pipe, state)
+    end
+
+    func _gst_arg(pipe: void*, name: str, value: str):
+        f := _gst("gst_util_set_object_arg") as extern func (void*, str, str)
+        f(pipe, name, value)
+    end
+
+    func _gst_seek(pipe: void*, seconds: f64):
+        f := _gst("gst_element_seek_simple") as extern func (void*, int, int, i64) int
+        _r := f(pipe, 3, 3, (seconds * _GST_NS) as i64)
+    end
+
+    func _gst_clock(pipe: void*, query: str): f64:
+        at := _gst_room() as i64*
+        f := _gst(query) as extern func (void*, int, i64*) int
+        if f(pipe, 3, at) == 0 or at[0] < 0:
+            ret -1.0
+        end
+        ret at[0] as f64 / _GST_NS
+    end
+
+    func _gst_uri(src: str): void*:
+        if src.Includes("://"):
+            f := _gst("g_strdup") as extern func (str) void*
+            ret f(src)
+        end
+        f := _gst("gst_filename_to_uri") as extern func (str, void*) void*
+        ret f(src, null)
+    end
+
+    func _gst_at(number: int): int:
+        repeat _gst_all.Len() in i:
+            if _gst_all[i].number == number:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _gst_fail(i: int):
+        mut g := _gst_all.Ref(i)
+        g.state = _MD_FAILED
+        g.playing = false
+        _r := _gst_state(g.pipe, _GST_NULL)
+    end
+
+    func _gst_apply(i: int):
+        mut g := _gst_all.Ref(i)
+        if g.state != _MD_READY:
+            ret
+        end
+        if g.playing and g.finished:
+            g.finished = false
+            _gst_seek(g.pipe, 0.0)
+        end
+        _r := _gst_state(g.pipe, g.playing ? _GST_PLAYING : _GST_PAUSED)
+    end
+
+    func _gst_loaded(i: int):
+        mut g := _gst_all.Ref(i)
+        named := _gst("gst_bin_get_by_name") as extern func (void*, str) void*
+        g.state = _MD_READY
+        g.sink = named(g.pipe, "pic")
+        g.duration = math.Max(_gst_clock(g.pipe, "gst_element_query_duration"), 0.0)
+        if g.start >= 0.0:
+            g.seeking = true
+            g.time = g.start
+            _gst_seek(g.pipe, g.start)
+        end
+        _gst_apply(i)
+    end
+
+    func _gst_message(i: int): int:
+        pop := _gst("gst_bus_timed_pop_filtered") as extern func (void*, u64, int) void*
+        m := pop(_gst_all[i].bus, 0 as u64, _GST_EOS | _GST_ERROR | _GST_DONE)
+        if m == null:
+            ret 0
+        end
+        wide := SALAM_ARCH_X64 or SALAM_ARCH_ARM64 or SALAM_ARCH_RISCV64
+        kind := (m as int*)[wide ? 16 : 9]
+        _gst_release(m)
+        ret kind
+    end
+
+    func _gst_news(i: int):
+        mut kind := _gst_message(i)
+        until kind != 0 and _gst_all[i].state != _MD_FAILED:
+            mut g := _gst_all.Ref(i)
+            if kind == _GST_ERROR:
+                _gst_fail(i)
+            else kind == _GST_EOS:
+                if g.loop:
+                    _gst_seek(g.pipe, 0.0)
+                else:
+                    g.playing = false
+                    g.finished = true
+                    g.ends++
+                    g.time = g.duration > 0.0 ? g.duration : g.time
+                end
+            else g.state != _MD_READY:
+                _gst_loaded(i)
+            else g.seeking:
+                g.seeking = false
+                g.seeks++
+            end
+            kind = _gst_message(i)
+        end
+    end
+
+    func _gst_side(shape: void*, name: str): int:
+        v := _gst_room() as int*
+        f := _gst("gst_structure_get_int") as extern func (void*, str, int*) int
+        _r := f(shape, name, v)
+        ret v[0]
+    end
+
+    func _gst_look(i: int):
+        mut g := _gst_all.Ref(i)
+        if g.sink == null:
+            ret
+        end
+        pull := _gst(g.playing ? "gst_app_sink_try_pull_sample" : "gst_app_sink_try_pull_preroll") as extern func (void*, u64) void*
+        sample := pull(g.sink, 0 as u64)
+        if sample == null:
+            ret
+        end
+        _gst_release(g.sample)
+        g.sample = sample
+        caps := _gst("gst_sample_get_caps") as extern func (void*) void*
+        first := _gst("gst_caps_get_structure") as extern func (void*, int) void*
+        shape := first(caps(sample), 0)
+        g.width = _gst_side(shape, "width")
+        g.height = _gst_side(shape, "height")
+        g.pictures++
+    end
+
+    func _gst_tick(): bool:
+        repeat _gst_all.Len() in i:
+            if _gst_all[i].state != _MD_FAILED:
+                _gst_news(i)
+                _gst_look(i)
+                mut g := _gst_all.Ref(i)
+                if g.state == _MD_READY and not g.seeking and not g.finished:
+                    at := _gst_clock(g.pipe, "gst_element_query_position")
+                    if at >= 0.0 and math.Abs(at - g.time) >= 0.25:
+                        g.time = at
+                    end
+                end
+            end
+        end
+        _md_poll()
+        ret false
+    end
+
+    func _media_open(src: str, video: bool): int:
+        if not _gst_ready():
+            ret 0
+        end
+        parse := _gst("gst_parse_launch") as extern func (str, void*) void*
+        line := video ? "playbin video-sink=\"" + _GST_SINK + "\"" : "playbin flags=audio+soft-volume"
+        pipe := parse(line, null)
+        if pipe == null:
+            ret 0
+        end
+        uri := _gst_uri(src)
+        if uri == null:
+            _gst_unref(pipe)
+            ret 0
+        end
+        _gst_arg(pipe, "uri", uri as str)
+        free := _gst("g_free") as extern func (void*)
+        free(uri)
+        bus := _gst("gst_element_get_bus") as extern func (void*) void*
+        _gst_last++
+        _gst_all.Push(
+            _Gst {
+                number = _gst_last,
+                pipe = pipe,
+                bus = bus(pipe)
+            }
+        )
+        moved := _gst_state(pipe, _GST_PAUSED)
+        if moved == 0:
+            _media_close(_gst_last)
+            ret 0
+        end
+        if moved == _GST_LIVE:
+            _gst_loaded(_gst_all.Len() - 1)
+        end
+        if _gst_watch == 0:
+            _gst_watch = device.Watch(15, (): ret _gst_tick() end)
+        end
+        ret _gst_last
+    end
+
+    func _media_close(number: int):
+        i := _gst_at(number)
+        if i < 0:
+            ret
+        end
+        g := _gst_all[i]
+        _r := _gst_state(g.pipe, _GST_NULL)
+        _gst_release(g.sample)
+        _gst_unref(g.sink)
+        _gst_unref(g.bus)
+        _gst_unref(g.pipe)
+        _gst_all.RemoveAt(i)
+        if _gst_all.Len() == 0 and _gst_watch != 0:
+            device.Unwatch(_gst_watch)
+            _gst_watch = 0
+        end
+    end
+
+    func _media_play(number: int, is_on: bool):
+        i := _gst_at(number)
+        if i >= 0 and _gst_all[i].state != _MD_FAILED and _gst_all[i].playing != is_on:
+            mut g := _gst_all.Ref(i)
+            g.playing = is_on
+            _gst_apply(i)
+        end
+    end
+
+    func _media_seek(number: int, seconds: f64):
+        i := _gst_at(number)
+        if i < 0:
+            ret
+        end
+        mut g := _gst_all.Ref(i)
+        if g.state == _MD_READY:
+            g.finished = false
+            g.seeking = true
+            g.time = seconds
+            _gst_seek(g.pipe, seconds)
+        else:
+            g.start = seconds
+        end
+    end
+
+    func _media_set(number: int, volume: f64, loop: bool):
+        i := _gst_at(number)
+        if i >= 0:
+            mut g := _gst_all.Ref(i)
+            g.loop = loop
+            level := str.FromFloat(volume)
+            _gst_arg(g.pipe, "volume", level)
+            _sfree(level)
+        end
+    end
+
+    func _media_info(number: int, out: f64*): bool:
+        i := _gst_at(number)
+        if i < 0:
+            ret false
+        end
+        g := _gst_all[i]
+        out[0] = g.state as f64
+        out[1] = g.playing ? 1.0 : 0.0
+        out[2] = g.ends as f64
+        out[3] = g.seeks as f64
+        out[4] = g.duration
+        out[5] = g.time
+        out[6] = g.width as f64
+        out[7] = g.height as f64
+        out[8] = g.pictures as f64
+        ret true
+    end
+
+    func _media_read(number: int, out: u8*, cap: int, info: f64*): int:
+        i := _gst_at(number)
+        if i < 0 or _gst_all[i].sample == null:
+            ret 0
+        end
+        g := _gst_all[i]
+        need := g.width * g.height * 4
+        info[0] = g.width as f64
+        info[1] = g.height as f64
+        if out == null or cap < need:
+            ret -need
+        end
+        buffer := _gst("gst_sample_get_buffer") as extern func (void*) void*
+        copy := _gst("gst_buffer_extract") as extern func (void*, size, void*, size) size
+        got := copy(buffer(g.sample), 0 as size, out as void*, need as size)
+        ret got == (need as size) ? need : 0
+    end
+end

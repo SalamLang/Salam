@@ -61,7 +61,9 @@ You need a Salam release folder and nothing else: no Android Studio, SDK, NDK,
 JDK or Gradle. The Java side of the app is compiled when Salam is released, the
 folder `mobile/android-sysroot` holds the C library stubs, start files, compiler
 runtime, prebuilt host objects and SQLite (about 10 MB), and Salam compiles,
-links, packages and signs the app itself. Without `adb`, copy `app.apk` to the
+links, packages and signs the app itself. This works the same on Linux, macOS and
+Windows (`salam.exe build --platform=android app.salam -o out`), in folders with
+spaces or Persian letters too. Without `adb`, copy `app.apk` to the
 phone and open it to install it.
 
 With an NDK installed, the program goes through C and the NDK's clang unless

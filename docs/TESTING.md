@@ -81,10 +81,13 @@ end
   and `salam test` prints a warning with its name, file, line and the reason.
 - A test inside a top-level platform `if` (`if SALAM_OS_LINUX:`) runs when that
   branch is the one being compiled.
-- Only the tests written in the test file itself run. A `test_` function in a file
-  that it pulls in with `include` is not run, and `salam test` prints nothing about
-  it. Keep tests in their own `*_test.salam` file, or name the included file on the
-  command line: `salam test helper.salam`.
+- Only the tests written in the test file itself run. A `test_` or `fuzz_` function
+  in a file that it pulls in with `include` (or, under `--bench`, a `bench_`
+  function) is not run. `salam test` prints a warning with its name, file and line
+  and the command that runs it: `salam test helper.salam`. There is no warning when
+  that file is part of the same run, when the tests call the function themselves, or
+  when the file belongs to the standard library or an installed package. The warning
+  goes to standard error and does not change the exit code.
 - A unit test file may define `main` (see [Tests in the same file](#tests-in-the-same-file));
   the runner renames it in the copy it compiles and calls the tests from its own.
 - A test may be declared `throw`; an error it throws fails it (see Failures).
@@ -104,8 +107,9 @@ A file with `main` and no test functions is run as a program. Its exit code is
 the test result (0 = pass), and `// EXPECT` directives check its output. A failed
 `testing` assertion fails the file even when the program ends with 0, unless the
 file has an expected output file (`.out`), expects an exit code other than 0, or
-the program called `testing.Reset()` after the failure. `salam run` ends with the
-program's own exit code.
+the program called `testing.Reset()` after the failure. Only the program itself
+counts: an assertion that fails in another program it starts does not fail it.
+`salam run` ends with the program's own exit code.
 
 ```salam
 // EXPECT: hello
@@ -560,8 +564,8 @@ with the next one, on every backend. The test passes only if the crash came and
 nothing else failed: a failed assertion or subtest, before or after
 `ExpectPanic`, still fails it. Only a panic or a fatal signal counts as a crash;
 a call to `os.Exit` does not. A test that returns normally after `ExpectPanic`
-fails with `expected a panic`. Call it in the test function itself, not in a
-subtest. With `--count=N` the test has to panic in every repetition.
+fails with `expected a panic`. Call it in the test function itself: a crash ends
+the whole test, subtests included, so a call in a subtest fails the test. With `--count=N` the test has to panic in every repetition.
 
 ```salam fragment
 func test_pop_empty():
@@ -909,7 +913,8 @@ ended before its tests finished`.
 | `fail` | `file`, `test`, `line`, `message`, `details`, `ms` |
 | `skip` | `file`, `test`, `reason` |
 | `file_end` | `file`, `status`, `tests`, `passed`, `failed`, `skipped`, `ms`, `reason` |
-| `summary` | `files`, `failed_files`, `tests`, `failed`, `skipped` (the last line) |
+| `error` | `message`: why the run ends with exit code 1 although no test failed |
+| `summary` | `files`, `failed_files`, `tests`, `failed`, `skipped`, `errors` (the last line) |
 
 In `fail`, `message` is the first line of the first failure of the test, and
 `details` lists every failure as `file:line: message`, one after the other; a
@@ -917,6 +922,10 @@ failure in a subtest has the subtest's name before the message. When the test
 then crashed or ran out of time, that is the last line. `line` is the line of
 the test function. JUnit puts the same text in `<failure>`, and TeamCity in the
 `details` attribute of `testFailed`.
+
+When nothing ran, or a file named by `--report` or `--cover-out` could not be
+written, `errors` is 1 and the `error` line before the summary says why. JUnit
+then has `errors="1"` and a test case named `run` with an `<error>`.
 
 JSON and JUnit output is always valid UTF-8: a byte that is not becomes U+FFFD,
 and so does a NUL byte. In JUnit other control characters become `?`.

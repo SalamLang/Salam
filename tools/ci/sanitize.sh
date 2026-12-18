@@ -25,10 +25,11 @@ if [ "${1:-}" = "--one" ]; then
     fi
     (
         cd "$d" || exit 1
-        ASAN_OPTIONS="detect_leaks=$leaks:abort_on_error=0:symbolize=1" \
+        ASAN_OPTIONS="detect_leaks=$leaks:abort_on_error=0:symbolize=1:log_path=$d/asan" \
             LSAN_OPTIONS="suppressions=$ROOT/tools/lsan.supp:print_suppressions=0" \
-            timeout 120 "$d/prog" >"$d/run.out" 2>"$d/run.err" </dev/null
+            timeout 120 "$d/prog" >"$d/run.out" 2>&1 </dev/null
     )
+    cat "$d"/asan.* >"$d/run.err" 2>/dev/null
     if grep -q 'Sanitizer' "$d/run.err"; then
         kind=$(grep -o 'ERROR: [A-Za-z]*Sanitizer: [a-zA-Z-]*' "$d/run.err" | sed 1q)
         echo "FAIL  $name: $kind"
@@ -62,8 +63,8 @@ tools/ci/sanitize-leaky.txt (paths under tests/en, without .salam) with
 `salam build --asan` and runs it.
 
 clean   AddressSanitizer and LeakSanitizer: any report fails, and so does an
-        output that differs from the program's .out file. These programs are
-        leak free today and must stay so.
+        output (stdout and stderr together) that differs from the program's
+        .out file. These programs are leak free today and must stay so.
 leaky   AddressSanitizer only (detect_leaks=0): memory errors and wrong
         output fail, leaks do not. These programs leak today; when one is
         fixed, move it to the clean list.

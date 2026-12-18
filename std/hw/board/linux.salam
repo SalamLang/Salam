@@ -31,6 +31,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
 
     mut _chip_fd := -1
     mut _chip_path := ""
+    mut _chip_set := false
     mut _chip_lines := 0
     mut _line_fd := HashMap {} as HashMap<int, int>
     mut _line_cfg := HashMap {} as HashMap<int, int>
@@ -84,6 +85,10 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
         ret path + ": system error " + str.FromInt(e)
     end
 
+    func _turn_on(what: str, part: str): str:
+        ret what + "; turn on " + part + " in raspi-config (Interface Options) or with a dtoverlay, or set SALAM_HW_SIM=1 to use the simulator"
+    end
+
     func _chip_info(fd: int): void*:
         info := mem.AllocateZeroed(linuxabi.CHIP_INFO_SIZE as u64)
         if ioctl(fd, linuxabi.ChipInfoRequest(), info) < 0:
@@ -135,7 +140,8 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
     func _default_chip(): str:
         env := _os_env("SALAM_GPIO_CHIP")
         if env.Len() > 0:
-            ret _chip_name(env)
+            path := _chip_name(env)
+            ret path.Len() > 0 ? path : env
         end
         rp1 := _chip_by_label("pinctrl-rp1")
         if rp1.Len() > 0:
@@ -146,7 +152,9 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
 
     func _os_gpio_set_chip(name: str): bool:
         path := _chip_name(name)
+        _chip_set = true
         if path.Len() == 0:
+            _chip_path = name
             _note("no GPIO chip is named or labelled " + name)
             ret false
         end
@@ -161,8 +169,20 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
         ret _chip_path
     end
 
+    func _os_gpio_has_chip(): bool:
+        ret _chip_set or _os_env("SALAM_GPIO_CHIP").Len() > 0
+    end
+
+    func _os_gpio_present(): bool:
+        ret access(_os_gpio_chip(), 0) == 0
+    end
+
     func _os_gpio_open(): int:
         path := _os_gpio_chip()
+        if not path.StartsWith("/"):
+            _note("no GPIO chip is named or labelled " + path)
+            ret 1
+        end
         fd := open(path, 2 | 0x80000)
         if fd < 0:
             e := _errno()
@@ -346,11 +366,9 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
     func _os_uart_open(port: int, baud: int): int:
         path := _uart_path(port)
         if path.Len() == 0:
-            _note(
-                "no serial port for UART " + str.FromInt(port) + " (/dev/serial" + str.FromInt(
-                    port
-                ) + " does not exist); pick one with board.SetUartPath"
-            )
+            n := str.FromInt(port)
+            what := "no serial port for UART " + n + " (/dev/serial" + n + " does not exist); pick one with board.SetUartPath"
+            _note(_turn_on(what, "the serial port"))
             ret 1
         end
         if _ports.Has(port):
@@ -453,7 +471,8 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
         fd := open(path, 2 | 0x80000)
         if fd < 0:
             e := _errno()
-            _note(_why(path, e, "i2c", "an I2C bus"))
+            why := _why(path, e, "i2c", "an I2C bus")
+            _note(e == 2 and not _i2c_paths.Has(bus) ? _turn_on(why, "I2C") : why)
             ret e == 2 ? 1 : 2
         end
         funcs := mem.AllocateZeroed(8 as u64)
@@ -625,7 +644,8 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
         fd := open(path, 2 | 0x80000)
         if fd < 0:
             e := _errno()
-            _note(_why(path, e, "spi", "an SPI device"))
+            why := _why(path, e, "spi", "an SPI device")
+            _note(e == 2 ? _turn_on(why, "SPI") : why)
             ret e == 2 ? -1 : -2
         end
         arg := mem.AllocateZeroed(8 as u64)
@@ -706,7 +726,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
     func _os_pwm_open(chip: int, channel: int): int:
         base := "/sys/class/pwm/pwmchip" + str.FromInt(chip)
         if access(base, 0) != 0:
-            _note(base + " was not found; enable a PWM overlay first (dtoverlay=pwm on a Raspberry Pi)")
+            _note(base + " was not found; enable a PWM overlay first (dtoverlay=pwm on a Raspberry Pi), or set SALAM_HW_SIM=1 to use the simulator")
             ret 1
         end
         enable := _pwm_dir(chip, channel) + "/enable"

@@ -1,6 +1,24 @@
 const path = require("node:path");
 const stub = require(path.join(__dirname, "dom_stub.js"));
 
+delete globalThis.EventSource;
+if (typeof globalThis.WebSocket === "undefined") {
+  globalThis.WebSocket = class extends EventTarget {
+    constructor() {
+      super();
+      this.readyState = 0;
+      setTimeout(() => {
+        this.readyState = 3;
+        this.dispatchEvent(new Event("error"));
+        this.dispatchEvent(
+          Object.assign(new Event("close"), { code: 1006, reason: "" }),
+        );
+      }, 1);
+    }
+    close() {}
+  };
+}
+
 const bundlePath = process.argv[2];
 if (!bundlePath) {
   console.error("usage: node run_bundle.js <bundle.js>");

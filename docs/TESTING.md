@@ -58,9 +58,9 @@ rest of the project file.
 
 ### 1. Unit tests: `test_` functions
 
-A file of `test_` functions (Persian: `آزمون_...` or the Persian test prefix)
-is compiled together with a generated `main` that runs every test through the
-`testing` package.
+A file of `test_` functions (Persian: the word `آزمون`, alone or followed by a
+space or `_`, as in `آزمون جمع`) is compiled together with a generated `main`
+that runs every test through the `testing` package.
 
 ```salam fragment
 import testing
@@ -111,7 +111,7 @@ end
 ## Tests in the same file
 
 A one-file program can keep its tests next to its code. Write `test_` and
-`bench_` functions (Persian: names that start with `آزمون` or `محک`) in the
+`bench_` functions (Persian: names whose first word is `آزمون` or `محک`) in the
 file that has `main`:
 
 ```salam

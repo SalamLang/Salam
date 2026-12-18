@@ -1,0 +1,517 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package device
+
+if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
+    import conv
+    import io
+    import mem
+    import os
+    import os.power
+    import os.process
+    import str
+    import sync
+    import time
+
+    mut _lx_ids := HashMap {} as HashMap<int, i64>
+    mut _lx_has_settings := -1
+    mut _lx_awake := process.Process {}
+    mut _lx_dark := false
+    mut _lx_dark_at := 0 as i64
+    mut _lx_net := 0
+    mut _lx_net_at := 0 as i64
+    mut _lx_level := -1
+    mut _lx_charging := false
+    mut _lx_power_at := 0 as i64
+
+    func _lx_read(path: str): str:
+        if not os.Exists(path):
+            ret str.Clone("")
+        end
+        raw := io.ReadFile(path)
+        out := str.Trim(raw)
+        mem.Free(raw as void*)
+        ret out
+    end
+
+    func _lx_os_release(field: str): str:
+        data := io.ReadFile("/etc/os-release")
+        lines := data.Split("\n")
+        mem.Free(data as void*)
+        prefix := field + "="
+        mut out := str.Clone("")
+        each line in lines:
+            if line.StartsWith(prefix):
+                raw := line.Substr(prefix.Len(), line.Len() - prefix.Len())
+                v := str.Trim(raw)
+                mem.Free(raw as void*)
+                mem.Free(out as void*)
+                if v.Len() >= 2 and (v.StartsWith("\"") or v.StartsWith("'")):
+                    out = v.Substr(1, v.Len() - 2)
+                    mem.Free(v as void*)
+                else:
+                    out = v
+                end
+                break
+            end
+        end
+        mem.Free(prefix as void*)
+        _dk_free_all(lines)
+        ret out
+    end
+
+    func _lx_locale_tag(raw: str): str:
+        mut v := raw
+        dot := str.IndexOf(v, ".")
+        if dot >= 0:
+            v = v.Substr(0, dot)
+        end
+        at := str.IndexOf(v, "@")
+        if at >= 0:
+            v = v.Substr(0, at)
+        end
+        if v.Len() == 0 or v == "C" or v == "POSIX":
+            ret "en"
+        end
+        ret str.Replace(v, "_", "-")
+    end
+
+    func _lx_language(): str:
+        each name in ["LC_ALL", "LC_MESSAGES", "LANG"]:
+            v := os.Env(name)
+            if v.Len() > 0:
+                ret _lx_locale_tag(v)
+            end
+        end
+        ret "en"
+    end
+
+    func _lx_languages(): str:
+        list := os.Env("LANGUAGE")
+        if list.Len() == 0:
+            ret _lx_language()
+        end
+        mut out := Vector {} as Vector<str>
+        parts := list.Split(":")
+        defer parts.Free()
+        each part in parts:
+            if part.Len() > 0:
+                out.Push(_lx_locale_tag(part))
+            end
+        end
+        if out.Len() == 0:
+            out.Free()
+            ret _lx_language()
+        end
+        joined := str.Join(out, ",")
+        out.Free()
+        ret joined
+    end
+
+    func _lx_zone_from_path(path: str): str:
+        at := str.LastIndex(path, "zoneinfo/")
+        if at < 0:
+            ret ""
+        end
+        ret path.Substr(at + 9, path.Len() - at - 9)
+    end
+
+    func _lx_timezone(): str:
+        mut tz := os.Env("TZ")
+        if tz.StartsWith(":"):
+            tz = tz.Substr(1, tz.Len() - 1)
+        end
+        if tz.Len() > 0:
+            if tz.StartsWith("/"):
+                ret _lx_zone_from_path(tz)
+            end
+            ret tz
+        end
+        named := _lx_read("/etc/timezone")
+        if named.Len() > 0:
+            ret named
+        end
+        if os.Exists("/etc/localtime"):
+            zone := _lx_zone_from_path(os.RealPath("/etc/localtime"))
+            if zone.Len() > 0:
+                ret zone
+            end
+        end
+        ret "UTC"
+    end
+
+    func _lx_model(): str:
+        name := _lx_read("/sys/class/dmi/id/product_name")
+        if name.Len() > 0 and not str.Contains(name, "O.E.M.") and name != "System Product Name":
+            ret name
+        end
+        tree := _lx_read("/proc/device-tree/model")
+        if tree.Len() > 0:
+            ret str.Replace(tree, "\x00", "")
+        end
+        board := _lx_read("/sys/class/dmi/id/board_name")
+        if board.Len() > 0:
+            ret board
+        end
+        ret name
+    end
+
+    func _lx_density(): str:
+        each name in ["GDK_SCALE", "QT_SCALE_FACTOR"]:
+            v := os.Env(name)
+            if conv.ParseFloatOr(v, 0.0) > 0.0:
+                ret v
+            end
+        end
+        ret "1"
+    end
+
+    func _lx_dark_now(): bool:
+        theme := os.Env("GTK_THEME")
+        if str.Contains(str.Lower(theme), "dark"):
+            ret true
+        end
+        mut args := Vector {} as Vector<str>
+        args.Push("get")
+        args.Push("org.gnome.desktop.interface")
+        args.Push("color-scheme")
+        scheme := _dk_output("gsettings", args)
+        args.Free()
+        if str.Contains(scheme, "prefer-dark"):
+            ret true
+        end
+        if str.Contains(scheme, "prefer-light"):
+            ret false
+        end
+        mut args2 := Vector {} as Vector<str>
+        args2.Push("get")
+        args2.Push("org.gnome.desktop.interface")
+        args2.Push("gtk-theme")
+        gtk := _dk_output("gsettings", args2)
+        args2.Free()
+        if str.Contains(str.Lower(gtk), "dark"):
+            ret true
+        end
+        home := os.Env("HOME")
+        if home.Len() > 0:
+            kde := io.ReadFile(home + "/.config/kdeglobals")
+            each line in kde.Split("\n"):
+                if line.StartsWith("ColorScheme=") and str.Contains(str.Lower(line), "dark"):
+                    ret true
+                end
+            end
+        end
+        ret false
+    end
+
+    func _lx_route_iface(path: str, dest_col: int, dest: str, iface_col: int): str:
+        data := io.ReadFile(path)
+        lines := data.Split("\n")
+        mem.Free(data as void*)
+        mut out := str.Clone("")
+        each line in lines:
+            cols := str.Fields(line)
+            if cols.Len() > iface_col and cols.Len() > dest_col and cols[dest_col] == dest and
+                cols[iface_col] != "lo" and (dest_col == 1 or cols[1] == "00"):
+                mem.Free(out as void*)
+                out = str.Clone(cols[iface_col])
+            end
+            _dk_free_all(cols)
+            if out.Len() > 0:
+                break
+            end
+        end
+        _dk_free_all(lines)
+        ret out
+    end
+
+    func _lx_default_iface(): str:
+        v4 := _lx_route_iface("/proc/net/route", 1, "00000000", 0)
+        if v4.Len() > 0:
+            ret v4
+        end
+        mem.Free(v4 as void*)
+        ret _lx_route_iface("/proc/net/ipv6_route", 0, "00000000000000000000000000000000", 9)
+    end
+
+    func _lx_network_now(): int:
+        iface := _lx_default_iface()
+        if iface.Len() == 0:
+            mem.Free(iface as void*)
+            ret 0
+        end
+        base := "/sys/class/net/" + iface
+        mem.Free(iface as void*)
+        wireless := base + "/wireless"
+        phy := base + "/phy80211"
+        device := base + "/device"
+        uevent_path := base + "/uevent"
+        uevent := _lx_read(uevent_path)
+        mut kind := 4
+        if os.Exists(wireless) or os.Exists(phy):
+            kind = 1
+        else str.Contains(uevent, "DEVTYPE=wwan"):
+            kind = 2
+        else os.Exists(device):
+            kind = 3
+        end
+        mem.Free(base as void*)
+        mem.Free(wireless as void*)
+        mem.Free(phy as void*)
+        mem.Free(device as void*)
+        mem.Free(uevent as void*)
+        mem.Free(uevent_path as void*)
+        ret kind
+    end
+
+    func _lx_read_power():
+        now := time.Now()
+        if _lx_power_at != 0 as i64 and now - _lx_power_at <= 5 as i64:
+            ret
+        end
+        _lx_power_at = now
+        st := power.Status()
+        _lx_level = st.has_battery ? st.percent : -1
+        _lx_charging = st.has_battery and (st.charging or st.on_ac)
+        if st.status_text.Len() > 0:
+            mem.Free(st.status_text as void*)
+        end
+    end
+
+    func _dk_platform(): str:
+        ret "linux"
+    end
+
+    func _dk_info(key: str): str:
+        if key == "os":
+            name := _lx_os_release("NAME")
+            ret name.Len() > 0 ? name : "Linux"
+        end
+        if key == "os_version":
+            version := _lx_os_release("VERSION_ID")
+            ret version.Len() > 0 ? version : _lx_read("/proc/sys/kernel/osrelease")
+        end
+        if key == "model":
+            ret _lx_model()
+        end
+        if key == "language":
+            ret _lx_language()
+        end
+        if key == "languages":
+            ret _lx_languages()
+        end
+        if key == "timezone":
+            ret _lx_timezone()
+        end
+        if key == "density":
+            ret _lx_density()
+        end
+        ret ""
+    end
+
+    func _dk_live_info(key: str): str:
+        if key == "dark":
+            now := time.Now()
+            if _lx_dark_at == 0 as i64 or now - _lx_dark_at > 30 as i64:
+                _lx_dark = _lx_dark_now()
+                _lx_dark_at = now
+            end
+            ret _lx_dark ? "1" : "0"
+        end
+        _lx_read_power()
+        if key == "battery":
+            ret str.FromInt(_lx_level as i64)
+        end
+        ret _lx_charging ? "1" : "0"
+    end
+
+    func _dk_network(): int:
+        now := time.Now()
+        if _lx_net_at == 0 as i64 or now - _lx_net_at > 3 as i64:
+            _lx_net = _lx_network_now()
+            _lx_net_at = now
+        end
+        ret _lx_net
+    end
+
+    func _lx_quote(text: str): str:
+        mut b := str.NewBuilder()
+        str.BufAppendChar(b, 34)
+        bytes := text as u8*
+        repeat text.Len() in i:
+            c := bytes[i] as int
+            if c == 34 or c == 92:
+                str.BufAppendChar(b, 92)
+                str.BufAppendChar(b, c)
+            else c == 10:
+                str.BufAppend(b, "\\n")
+            else c < 32:
+                str.BufAppendChar(b, 32)
+            else:
+                str.BufAppendChar(b, c)
+            end
+        end
+        str.BufAppendChar(b, 34)
+        out := str.BufStr(b)
+        str.BufFree(b)
+        ret out
+    end
+
+    func _lx_bus_args(method: str): Vector<str>:
+        mut args := Vector {} as Vector<str>
+        args.Push("call")
+        args.Push("--session")
+        args.Push("--timeout=3")
+        args.Push("--dest=org.freedesktop.Notifications")
+        args.Push("--object-path=/org/freedesktop/Notifications")
+        args.Push("--method=org.freedesktop.Notifications." + method)
+        ret args
+    end
+
+    func _lx_native_id(id: int): i64:
+        _dk_locked()
+        sync.Lock(_dk_lock)
+        mut native := 0 as i64
+        if _lx_ids.Has(id):
+            native = _lx_ids.Get(id)
+        end
+        sync.Unlock(_dk_lock)
+        ret native
+    end
+
+    func _dk_notify_show(id: int, title: str, body: str): bool:
+        mut args := _lx_bus_args("Notify")
+        args.Push(_lx_quote(_dk_app_id()))
+        args.Push("uint32 " + str.FromInt(_lx_native_id(id)))
+        args.Push("\"\"")
+        args.Push(_lx_quote(title))
+        args.Push(_lx_quote(body))
+        args.Push("@as []")
+        args.Push("@a{sv} {}")
+        args.Push("int32 -1")
+        reply := _dk_output("gdbus", args)
+        args.Free()
+        if reply.StartsWith("(uint32 "):
+            end_at := str.IndexOf(reply, ",")
+            if end_at > 8:
+                native := conv.AtoiOr(reply.Substr(8, end_at - 8), 0) as i64
+                sync.Lock(_dk_lock)
+                _lx_ids.Put(id, native)
+                sync.Unlock(_dk_lock)
+            end
+            ret true
+        end
+        mut send := Vector {} as Vector<str>
+        send.Push("--app-name=" + _dk_app_id())
+        send.Push("--")
+        send.Push(title)
+        send.Push(body)
+        code := _dk_run("notify-send", send)
+        send.Free()
+        ret code == 0
+    end
+
+    func _dk_notify_close(id: int): bool:
+        native := _lx_native_id(id)
+        if native == 0 as i64:
+            ret false
+        end
+        sync.Lock(_dk_lock)
+        _gone := _lx_ids.Remove(id)
+        sync.Unlock(_dk_lock)
+        mut args := _lx_bus_args("CloseNotification")
+        args.Push("uint32 " + str.FromInt(native))
+        code := _dk_run("gdbus", args)
+        args.Free()
+        ret code == 0
+    end
+
+    func _dk_open(url: str): bool:
+        mut gio := Vector {} as Vector<str>
+        gio.Push("open")
+        gio.Push(url)
+        code := _dk_run("gio", gio)
+        gio.Free()
+        if code == 0:
+            ret true
+        end
+        mut args := Vector {} as Vector<str>
+        args.Push("-c")
+        args.Push("command -v xdg-open >/dev/null 2>&1 || exit 1; xdg-open \"$1\" >/dev/null 2>&1 & exit 0")
+        args.Push("sh")
+        args.Push(url)
+        launched := _dk_run("/bin/sh", args)
+        args.Free()
+        ret launched == 0
+    end
+
+    func _lx_settings_run(action: str): bool:
+        apps := "gnome-control-center systemsettings systemsettings5 xfce4-settings-manager cinnamon-settings mate-control-center lxqt-config"
+        mut args := Vector {} as Vector<str>
+        args.Push("-c")
+        args.Push("for c in " + apps + "; do if command -v \"$c\" >/dev/null 2>&1; then " + action + " exit 0; fi; done; exit 1")
+        code := _dk_run("/bin/sh", args)
+        args.Free()
+        ret code == 0
+    end
+
+    func _dk_has_settings(): bool:
+        if _lx_has_settings < 0:
+            _lx_has_settings = _lx_settings_run("") ? 1 : 0
+        end
+        ret _lx_has_settings == 1
+    end
+
+    func _dk_settings(): bool:
+        ret _lx_settings_run("\"$c\" >/dev/null 2>&1 &")
+    end
+
+    func _dk_keep_awake(enable: bool): bool:
+        if not enable:
+            if _lx_awake.pid > 0:
+                _stopped := process.Terminate(_lx_awake)
+                _code := process.Wait(_lx_awake)
+                process.Cleanup(_lx_awake)
+                _lx_awake = process.Process {}
+            end
+            ret true
+        end
+        if _lx_awake.pid > 0:
+            ret true
+        end
+        if not os.Exists("/run/dbus/system_bus_socket") and not os.Exists("/var/run/dbus/system_bus_socket"):
+            ret false
+        end
+        mut args := Vector {} as Vector<str>
+        args.Push("--what=idle:sleep")
+        args.Push("--who=" + _dk_app_id())
+        args.Push("--why=Keeping the screen on")
+        args.Push("tail")
+        args.Push("--pid=" + str.FromInt(os.Pid() as i64))
+        args.Push("-f")
+        args.Push("/dev/null")
+        _lx_awake = process.StartCaptured("systemd-inhibit", args)
+        args.Free()
+        if _lx_awake.pid <= 0:
+            process.Cleanup(_lx_awake)
+            _lx_awake = process.Process {}
+            ret false
+        end
+        ret true
+    end
+
+    func _dk_media_permission(_camera: bool): int:
+        ret 1
+    end
+end

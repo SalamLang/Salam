@@ -218,12 +218,15 @@ pub struct Bus:
         mut m := Message {
             kind = MessageKind.MethodReturn, reply_serial = call.serial, destination = call.sender
         }
+        mut reason := Vector {} as Vector<Value>
+        defer reason.Free()
         if reply.error_name != "":
             m.kind = MessageKind.ErrorReply
             m.error_name = reply.error_name
             if reply.error_message != "":
-                m.body.Push(Value { sig = "s", s = reply.error_message })
+                reason.Push(Value { sig = "s", s = reply.error_message })
             end
+            m.body = reason
         else:
             m.body = reply.values
         end
@@ -234,8 +237,11 @@ pub struct Bus:
         catch e:
             m.kind = MessageKind.ErrorReply
             m.error_name = "org.freedesktop.DBus.Error.Failed"
-            m.body = Vector {} as Vector<Value>
-            m.body.Push(Value { sig = "s", s = e.message })
+            defer e.Release()
+            mut failed := Vector {} as Vector<Value>
+            defer failed.Free()
+            failed.Push(Value { sig = "s", s = e.message })
+            m.body = failed
             data = try EncodeMessage(m)
         end
         defer data.Free()
@@ -252,7 +258,7 @@ pub struct Bus:
         defer ifaces.Free()
         mut children := Vector {} as Vector<str>
         defer children.Free()
-        prefix := path == "/" ? "/" : path + "/"
+        below := path == "/" ? 1 : path.Len() + 1
         each ex in this.exports:
             if ex.path == path:
                 mut seen := false
@@ -264,17 +270,21 @@ pub struct Bus:
                 if not seen:
                     ifaces.Push(ex.iface)
                 end
-            else ex.path.StartsWith(prefix):
-                rest := ex.path.Substr(prefix.Len(), ex.path.Len() - prefix.Len())
-                cut := rest.Find("/")
-                child := cut < 0 ? rest : rest.Substr(0, cut)
+            else ex.path.StartsWith(path) and (path == "/" or (ex.path.Len() > below and ex.path[below - 1] == '/')):
+                mut stop := below
+                until stop < ex.path.Len() and ex.path[stop] != '/':
+                    stop++
+                end
+                child := ex.path.Substr(below, stop - below)
                 mut seen := false
                 each name in children:
                     if name == child:
                         seen = true
                     end
                 end
-                if not seen:
+                if seen:
+                    mem.Free(child as void*)
+                else:
                     children.Push(child)
                 end
             end
@@ -284,21 +294,36 @@ pub struct Bus:
             "  <interface name=\"org.freedesktop.DBus.Introspectable\">\n    <method name=\"Introspect\">\n      <arg name=\"xml_data\" type=\"s\" direction=\"out\"/>\n    </method>\n  </interface>\n  <interface name=\"org.freedesktop.DBus.Peer\">\n    <method name=\"Ping\"/>\n  </interface>\n"
         )
         each name in ifaces:
-            str.BufAppend(sb, "  <interface name=\"" + name + "\">\n")
+            str.BufAppend(sb, "  <interface name=\"")
+            str.BufAppend(sb, name)
+            str.BufAppend(sb, "\">\n")
             each ex in this.exports:
                 if ex.path == path and ex.iface == name:
-                    str.BufAppend(sb, "    <method name=\"" + ex.member + "\"/>\n")
+                    str.BufAppend(sb, "    <method name=\"")
+                    str.BufAppend(sb, ex.member)
+                    str.BufAppend(sb, "\"/>\n")
                 end
             end
             str.BufAppend(sb, "  </interface>\n")
         end
         each child in children:
-            str.BufAppend(sb, "  <node name=\"" + child + "\"/>\n")
+            str.BufAppend(sb, "  <node name=\"")
+            str.BufAppend(sb, child)
+            str.BufAppend(sb, "\"/>\n")
+            mem.Free(child as void*)
         end
         str.BufAppend(sb, "</node>\n")
         out := str.BufStr(sb)
         str.BufFree(sb)
         ret out
+    end
+
+    mut func _drop_export(i: int):
+        ex := this.exports.Get(i)
+        this.exports.RemoveAt(i)
+        mem.Free(ex.path as void*)
+        mem.Free(ex.iface as void*)
+        mem.Free(ex.member as void*)
     end
 
     mut func _handle_call(m: Message) throw:
@@ -308,11 +333,11 @@ pub struct Bus:
         end
         if m.iface == introspectable_interface and m.member == "Introspect":
             xml := this._introspect(m.path)
+            defer mem.Free(xml as void*)
             mut r := Reply {}
+            defer r.values.Free()
             r.values.Push(Value { sig = "s", s = xml })
             try this._reply(m, r)
-            r.values.Free()
-            mem.Free(xml as void*)
             ret
         end
         mut known_path := false
@@ -325,19 +350,21 @@ pub struct Bus:
                 end
             end
         end
+        mut sb := str.NewBuilder()
         if known_path:
-            try this._reply(
-                m,
-                Fail(
-                    "org.freedesktop.DBus.Error.UnknownMethod",
-                    "no method " + m.member + " on interface " + m.iface
-                )
-            )
+            str.BufAppend(sb, "no method ")
+            str.BufAppend(sb, m.member)
+            str.BufAppend(sb, " on interface ")
+            str.BufAppend(sb, m.iface)
         else:
-            try this._reply(
-                m, Fail("org.freedesktop.DBus.Error.UnknownObject", "no object at path " + m.path)
-            )
+            str.BufAppend(sb, "no object at path ")
+            str.BufAppend(sb, m.path)
         end
+        text := str.BufStr(sb)
+        str.BufFree(sb)
+        defer mem.Free(text as void*)
+        name := known_path ? "org.freedesktop.DBus.Error.UnknownMethod" : "org.freedesktop.DBus.Error.UnknownObject"
+        try this._reply(m, Reply { error_name = name, error_message = text })
     end
 
     mut func _incoming(timeout_ms: int, want_reply: u32): Message throw:
@@ -364,7 +391,12 @@ pub struct Bus:
             end
             switch m.kind:
                 MessageKind.MethodCall:
-                    try this._handle_call(m)
+                    try:
+                        try this._handle_call(m)
+                    catch e:
+                        FreeMessage(m)
+                        throw e
+                    end
                     FreeMessage(m)
                     break
                 end
@@ -569,6 +601,18 @@ pub struct Bus:
             mem.Free(this.guid as void*)
             this.guid = ""
         end
+        until this.exports.Len() > 0:
+            this._drop_export(0)
+        end
+        this.exports.Free()
+        this.exports = Vector {} as Vector<_Export>
+        repeat this.subs.Len() in i:
+            sub := this.subs.Get(i)
+            mem.Free(sub.iface as void*)
+            mem.Free(sub.member as void*)
+        end
+        this.subs.Free()
+        this.subs = Vector {} as Vector<_Sub>
         this._abandon()
     end
 
@@ -813,7 +857,7 @@ pub struct Bus:
         mut i := 0
         until i < this.exports.Len():
             if this.exports.Get(i).path == path:
-                this.exports.RemoveAt(i)
+                this._drop_export(i)
                 removed++
             else:
                 i++
@@ -889,7 +933,10 @@ pub struct Bus:
             if m.kind == MessageKind.Invalid:
                 break
             end
-            each sub in this.subs:
+            mut i := 0
+            until i < this.subs.Len():
+                sub := this.subs.Get(i)
+                i++
                 if (sub.iface == "" or sub.iface == m.iface) and (sub.member == "" or sub.member == m.member):
                     sub.handler(m)
                     count++

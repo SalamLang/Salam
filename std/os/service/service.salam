@@ -22,15 +22,19 @@ import str
 import filepath
 import os.internal.tool
 import os.process
-import os.shell
 import os.user
+import os.winreg
+
+if SALAM_OS_WINDOWS:
+    const _RUN_KEY := "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+end
 
 // Behavior notes:
 // - UserAgent: user-session agent (macOS LaunchAgent plist in ~/Library/LaunchAgents,
 //   Linux systemd --user unit in ~/.config/systemd/user, Windows HKCU Run entry).
 //   User agents may interact with the user's desktop/session.
 // - SystemService: system-wide daemon (macOS LaunchDaemon in /Library/LaunchDaemons,
-//   Linux system unit in /etc/systemd/system, Windows SCM service via sc.exe).
+//   Linux system unit in /etc/systemd/system, Windows SCM service).
 //   System services typically run without GUI access (Windows Session 0 isolation)
 //   and often require administrative privileges to install/start/stop.
 // Platform support is best-effort and shell-command based where native APIs are absent.
@@ -84,86 +88,34 @@ func _mkdirs(path: str):
     os.Mkdir(path)
 end
 
-func _quote_sh(s: str): str:
-    if s.Len() == 0: ret str.Clone("''") end
-    mut sb := str.NewBuilder()
-    str.BufAppendChar(sb, 39)
-    n := s.Len()
-    mut i := 0
-    until i < n:
-        ch := s.Substr(i, 1)
-        if ch == "'":
-            str.BufAppend(sb, "'\\''")
-        else:
-            str.BufAppend(sb, ch)
+func _good_id(id: str): bool:
+    if id.Len() == 0:
+        ret false
+    end
+    if SALAM_OS_WINDOWS:
+        ret true
+    end
+    bytes := id as u8*
+    repeat id.Len() in i:
+        c := bytes[i] as int
+        if c < 32 or c == 47 or c == 127:
+            ret false
         end
-        mem.Free(ch as void*)
-        i++
-    end
-    str.BufAppendChar(sb, 39)
-    out := str.BufStr(sb)
-    str.BufFree(sb)
-    ret out
-end
-
-func _join_exec_sh(exec_path: str, args: Vector<str>): str:
-    mut sb := str.NewBuilder()
-    q0 := _quote_sh(exec_path)
-    str.BufAppend(sb, q0)
-    mem.Free(q0 as void*)
-    n := args.Len()
-    mut i := 0
-    until i < n:
-        str.BufAppendChar(sb, 32)
-        qa := _quote_sh(args.Get(i))
-        str.BufAppend(sb, qa)
-        mem.Free(qa as void*)
-        i++
-    end
-    out := str.BufStr(sb)
-    str.BufFree(sb)
-    ret out
-end
-
-func _quote_cmd_arg(s: str): str:
-    // Best-effort quoting for Windows cmd/sc/reg command lines.
-    mut sb := str.NewBuilder()
-    str.BufAppendChar(sb, 34)
-    n := s.Len()
-    mut i := 0
-    until i < n:
-        ch := s.Substr(i, 1)
-        if ch == "\"":
-            str.BufAppend(sb, "\"\"")
-        else:
-            str.BufAppend(sb, ch)
+        if SALAM_OS_LINUX and (c == 42 or c == 63 or c == 91):
+            ret false
         end
-        mem.Free(ch as void*)
-        i++
     end
-    str.BufAppendChar(sb, 34)
-    out := str.BufStr(sb)
-    str.BufFree(sb)
-    ret out
+    ret true
 end
 
-func _join_exec_cmd(exec_path: str, args: Vector<str>): str:
-    mut sb := str.NewBuilder()
-    q0 := _quote_cmd_arg(exec_path)
-    str.BufAppend(sb, q0)
-    mem.Free(q0 as void*)
-    n := args.Len()
-    mut i := 0
-    until i < n:
-        str.BufAppendChar(sb, 32)
-        qa := _quote_cmd_arg(args.Get(i))
-        str.BufAppend(sb, qa)
-        mem.Free(qa as void*)
-        i++
+if SALAM_OS_WINDOWS:
+    func _command_line(exec_path: str, args: Vector<str>): str:
+        mut out := tool.Quoted(exec_path)
+        each a in args:
+            out += " " + tool.Quoted(a)
+        end
+        ret out
     end
-    out := str.BufStr(sb)
-    str.BufFree(sb)
-    ret out
 end
 
 if SALAM_OS_MAC:
@@ -249,9 +201,7 @@ if SALAM_OS_MAC:
     end
 
     func _launchctl(sub: str, path: str): int:
-        cmd := "launchctl ".Concat(sub).Concat(" ").Concat(_quote_sh(path))
-        defer mem.Free(cmd as void*)
-        ret shell.System(cmd)
+        ret tool.Code("launchctl", [sub, path])
     end
 end
 
@@ -289,31 +239,85 @@ if SALAM_OS_LINUX:
         ret filepath.Join(dir, name)
     end
 
+    func _unit_text(text: str): str:
+        mut sb := str.NewBuilder()
+        bytes := text as u8*
+        mut slashes := 0
+        repeat text.Len() in i:
+            c := bytes[i] as int
+            slashes = c == 92 ? slashes + 1 : 0
+            if c == 37:
+                str.BufAppendChar(sb, 37)
+            end
+            str.BufAppendChar(sb, c < 32 ? 32 : c)
+        end
+        if slashes % 2 == 1:
+            str.BufAppendChar(sb, 32)
+        end
+        out := str.BufStr(sb)
+        str.BufFree(sb)
+        ret out
+    end
+
+    func _unit_word(word: str, first: bool): str:
+        digits := "0123456789abcdef" as u8*
+        mut sb := str.NewBuilder()
+        bytes := word as u8*
+        str.BufAppendChar(sb, 34)
+        repeat word.Len() in i:
+            c := bytes[i] as int
+            if c < 32:
+                str.BufAppend(sb, "\\x")
+                str.BufAppendChar(sb, digits[c / 16] as int)
+                str.BufAppendChar(sb, digits[c % 16] as int)
+                continue
+            end
+            if c == 34 or c == 92:
+                str.BufAppendChar(sb, 92)
+            else c == 37 or (c == 36 and not first):
+                str.BufAppendChar(sb, c)
+            end
+            str.BufAppendChar(sb, c)
+        end
+        str.BufAppendChar(sb, 34)
+        out := str.BufStr(sb)
+        str.BufFree(sb)
+        ret out
+    end
+
+    func _unit_exec(exec_path: str, args: Vector<str>): str:
+        mut out := _unit_word(exec_path, true)
+        each a in args:
+            out += " " + _unit_word(a, false)
+        end
+        ret out
+    end
+
     func _build_unit(spec: Spec): str:
         mut sb := str.NewBuilder()
         str.BufAppend(sb, "[Unit]\n")
         if spec.description.Len() > 0:
             str.BufAppend(sb, "Description=")
-            str.BufAppend(sb, spec.description)
+            str.BufAppend(sb, _unit_text(spec.description))
             str.BufAppend(sb, "\n")
         else spec.name.Len() > 0:
             str.BufAppend(sb, "Description=")
-            str.BufAppend(sb, spec.name)
+            str.BufAppend(sb, _unit_text(spec.name))
             str.BufAppend(sb, "\n")
         else:
             str.BufAppend(sb, "Description=")
-            str.BufAppend(sb, spec.id)
+            str.BufAppend(sb, _unit_text(spec.id))
             str.BufAppend(sb, "\n")
         end
         str.BufAppend(sb, "\n[Service]\n")
         str.BufAppend(sb, "Type=simple\n")
         if spec.working_dir.Len() > 0:
             str.BufAppend(sb, "WorkingDirectory=")
-            str.BufAppend(sb, spec.working_dir)
+            str.BufAppend(sb, _unit_text(spec.working_dir))
             str.BufAppend(sb, "\n")
         end
         str.BufAppend(sb, "ExecStart=")
-        ex := _join_exec_sh(spec.exec, spec.args)
+        ex := _unit_exec(spec.exec, spec.args)
         str.BufAppend(sb, ex)
         mem.Free(ex as void*)
         str.BufAppend(sb, "\n")
@@ -389,7 +393,7 @@ end
 @en "Install"
 @fa "نصب"
 pub func Install(spec: Spec): bool:
-    if spec.id.Len() == 0 or spec.exec.Len() == 0: ret false end
+    if not _good_id(spec.id) or spec.exec.Len() == 0: ret false end
     if SALAM_OS_MAC:
         dir := _plist_dir(spec.kind)
         _mkdirs(dir)
@@ -417,30 +421,12 @@ pub func Install(spec: Spec): bool:
         end
         ret true
     else SALAM_OS_WINDOWS:
-        // Windows Services (SCM) run in Session 0 and cannot show GUI.
-        // For UserAgent (GUI-session context), prefer HKCU Run autostart entry.
+        line := _command_line(spec.exec, spec.args)
+        defer mem.Free(line as void*)
         if spec.kind == Kind.UserAgent:
-            cmdline := _join_exec_cmd(spec.exec, spec.args)
-            defer mem.Free(cmdline as void*)
-            // Use reg.exe for simplicity/best-effort (cmd-style quoting).
-            cmd := "reg add HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v ".Concat(
-                _quote_cmd_arg(spec.id)
-            ).Concat(" /t REG_SZ /d ").Concat(_quote_cmd_arg(cmdline)).Concat(" /f")
-            defer mem.Free(cmd as void*)
-            ret shell.System(cmd) == 0
-        else:
-            // System service via sc.exe (requires privileges). Runs in Session 0 - no GUI.
-            bin := _join_exec_cmd(spec.exec, spec.args)
-            defer mem.Free(bin as void*)
-            // sc create expects binPath= "..."
-            sid := _quote_cmd_arg(spec.id)
-            cmd := "sc create ".Concat(sid).Concat(" binPath= ").Concat(
-                _quote_cmd_arg(bin)
-            ).Concat(" start= auto")
-            mem.Free(sid as void*)
-            defer mem.Free(cmd as void*)
-            ret shell.System(cmd) == 0
+            ret winreg.SetStringPath(winreg.HKCU, _RUN_KEY, spec.id, line)
         end
+        ret _scm_create(spec.id, line)
     else:
         ret false
     end
@@ -449,7 +435,7 @@ end
 @en "Uninstall"
 @fa "حذف نصب"
 pub func Uninstall(id: str, kind: Kind): bool:
-    if id.Len() == 0: ret false end
+    if not _good_id(id): ret false end
     if SALAM_OS_MAC:
         path := _plist_path(id, kind)
         defer mem.Free(path as void*)
@@ -468,20 +454,11 @@ pub func Uninstall(id: str, kind: Kind): bool:
         ret true
     else SALAM_OS_WINDOWS:
         if kind == Kind.UserAgent:
-            cmd := "reg delete HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v ".Concat(
-                _quote_cmd_arg(id)
-            ).Concat(" /f")
-            defer mem.Free(cmd as void*)
-            _ := shell.System(cmd)
+            _ := winreg.DeleteValuePath(winreg.HKCU, _RUN_KEY, id)
             ret true
-        else:
-            _ := Stop(id, kind)
-            sid := _quote_cmd_arg(id)
-            cmd := "sc delete ".Concat(sid)
-            mem.Free(sid as void*)
-            defer mem.Free(cmd as void*)
-            ret shell.System(cmd) == 0
         end
+        _ := Stop(id, kind)
+        ret _scm_delete(id)
     else:
         ret false
     end
@@ -490,7 +467,7 @@ end
 @en "Start"
 @fa "شروع"
 pub func Start(id: str, kind: Kind): bool:
-    if id.Len() == 0: ret false end
+    if not _good_id(id): ret false end
     if SALAM_OS_MAC:
         path := _plist_path(id, kind)
         defer mem.Free(path as void*)
@@ -498,16 +475,7 @@ pub func Start(id: str, kind: Kind): bool:
     else SALAM_OS_LINUX:
         ret _systemctl(kind, "start", id) == 0
     else SALAM_OS_WINDOWS:
-        if kind == Kind.UserAgent:
-            // No persistent daemon process guaranteed; user agents run at login.
-            ret false
-        else:
-            sid := _quote_cmd_arg(id)
-            cmd := "sc start ".Concat(sid)
-            mem.Free(sid as void*)
-            defer mem.Free(cmd as void*)
-            ret shell.System(cmd) == 0
-        end
+        ret kind == Kind.SystemService and _scm_start(id)
     else:
         ret false
     end
@@ -516,7 +484,7 @@ end
 @en "Stop"
 @fa "توقف"
 pub func Stop(id: str, kind: Kind): bool:
-    if id.Len() == 0: ret false end
+    if not _good_id(id): ret false end
     if SALAM_OS_MAC:
         path := _plist_path(id, kind)
         defer mem.Free(path as void*)
@@ -524,15 +492,7 @@ pub func Stop(id: str, kind: Kind): bool:
     else SALAM_OS_LINUX:
         ret _systemctl(kind, "stop", id) == 0
     else SALAM_OS_WINDOWS:
-        if kind == Kind.UserAgent:
-            ret false
-        else:
-            sid := _quote_cmd_arg(id)
-            cmd := "sc stop ".Concat(sid)
-            mem.Free(sid as void*)
-            defer mem.Free(cmd as void*)
-            ret shell.System(cmd) == 0
-        end
+        ret kind == Kind.SystemService and _scm_stop(id)
     else:
         ret false
     end
@@ -541,6 +501,7 @@ end
 @en "Restart"
 @fa "راه‌اندازی مجدد"
 pub func Restart(id: str, kind: Kind): bool:
+    if not _good_id(id): ret false end
     if SALAM_OS_LINUX:
         ret _systemctl(kind, "restart", id) == 0
     else:
@@ -552,7 +513,7 @@ end
 @en "IsInstalled"
 @fa "نصب شده"
 pub func IsInstalled(id: str, kind: Kind): bool:
-    if id.Len() == 0: ret false end
+    if not _good_id(id): ret false end
     if SALAM_OS_MAC:
         path := _plist_path(id, kind)
         defer mem.Free(path as void*)
@@ -563,12 +524,12 @@ pub func IsInstalled(id: str, kind: Kind): bool:
         ret os.Exists(path)
     else SALAM_OS_WINDOWS:
         if kind == Kind.UserAgent:
-            ret tool.Code("reg", [
-                "query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", id
-            ]) == 0
-        else:
-            ret tool.Code("sc", ["query", id]) == 0
+            mut key := winreg.OpenKey(winreg.HKCU, _RUN_KEY, winreg.KEY_READ)
+            found := winreg.ValueExists(key, id)
+            winreg.Close(key)
+            ret found
         end
+        ret _scm_state(id) >= 0
     else:
         ret false
     end
@@ -588,13 +549,11 @@ pub func Status(id: str, kind: Kind): str:
         ret "installed"
     else SALAM_OS_WINDOWS:
         if kind == Kind.SystemService:
-            text := tool.Read("sc", ["query", id])
-            mut st := "installed"
-            if str.Contains(text, "RUNNING"): st = "running" end
-            if str.Contains(text, "STOPPED"): st = "stopped" end
-            if str.Contains(text, "START_PENDING") or str.Contains(text, "STOP_PENDING"): st = "pending" end
-            mem.Free(text as void*)
-            ret st
+            state := _scm_state(id)
+            if state == 4: ret "running" end
+            if state == 1: ret "stopped" end
+            if state == 2 or state == 3: ret "pending" end
+            ret "installed"
         end
         // UserAgent is a Run entry; treat presence as enabled-at-login.
         ret "enabled"
@@ -606,7 +565,7 @@ end
 @en "ConfigPath"
 @fa "مسیر پیکربندی"
 pub func ConfigPath(id: str, kind: Kind): str:
-    if id.Len() == 0: ret "" end
+    if not _good_id(id): ret "" end
     if SALAM_OS_MAC:
         ret _plist_path(id, kind)
     else SALAM_OS_LINUX:

@@ -48,7 +48,7 @@ func test_service(folder: str):
     check("not yet", service.Status(id, agent.kind) + yes(service.IsInstalled(id, agent.kind)), "not-installedno")
     check("install", yes(service.Install(agent)), "yes")
     check("install calls", calls(folder), "systemctl [--user] [daemon-reload]\nsystemctl [--user] [enable] " + unit)
-    check("file", yes(str.Contains(io.ReadFile(service.ConfigPath(id, agent.kind)), "ExecStart='/opt/demo app' 'a b'")), "yes")
+    check("file", yes(str.Contains(io.ReadFile(service.ConfigPath(id, agent.kind)), "ExecStart=\"/opt/demo app\" \"a b\"\n")), "yes")
     check("status", service.Status(id, agent.kind) + yes(service.IsInstalled(id, agent.kind)), "stoppedyes")
     check("status call", calls(folder), "systemctl [--user] [is-active] " + unit)
     check("start", yes(service.Start(id, agent.kind) and service.Stop(id, agent.kind) and service.Restart(id, agent.kind)), "yes")
@@ -65,7 +65,45 @@ func test_service(folder: str):
     check("no command ran", yes(os.Exists("bad")), "no")
 end
 
+func test_unit(folder: str):
+    stub(folder, "systemctl", "")
+    mut args := Vector {} as Vector<str>
+    args.Push("it's 50% $HOME")
+    args.Push("a\"b\\c\nExecStart=/bin/bad")
+    args.Push("")
+    mut spec := service.NewUserAgent("odd", "/opt/$a/50%/x", args)
+    spec.description = "first 10%\nExecStart=/bin/bad\\"
+    spec.working_dir = "/srv/50%\nExecStart=/bin/bad"
+    check("odd install", yes(service.Install(spec)), "yes")
+    unit := io.ReadFile(service.ConfigPath("odd", spec.kind))
+    check("one command", yes(str.Contains(unit, "\nExecStart=/")) + str.FromInt(unit.Split("\nExecStart=").Len() as i64), "no2")
+    check("command", yes(str.Contains(unit, "\nExecStart=\"/opt/$a/50%%/x\" \"it's 50%% $$HOME\" \"a\\\"b\\\\c\\x0aExecStart=/bin/bad\" \"\"\n")), "yes")
+    check("description", yes(str.Contains(unit, "\nDescription=first 10%% ExecStart=/bin/bad\\ \n")), "yes")
+    check("folder", yes(str.Contains(unit, "\nWorkingDirectory=/srv/50%% ExecStart=/bin/bad\n")), "yes")
+    _seen := calls(folder)
+end
+
+func test_names(folder: str):
+    args := Vector {} as Vector<str>
+    each id in ["", "../demo", "a/b", "a\nb", "*", "a?", "[ab]"]:
+        spec := service.NewUserAgent(id, "/opt/demo", args.Copy())
+        check("refused " + id, yes(service.Install(spec)) + yes(service.Start(id, spec.kind)) + yes(service.Stop(id, spec.kind)) + yes(service.Restart(id, spec.kind)) + yes(service.Uninstall(id, spec.kind)), "nonononono")
+        check("no file " + id, service.ConfigPath(id, spec.kind) + service.Status(id, spec.kind), "not-installed")
+    end
+    check("no call", yes(os.Exists(folder + "/log")), "no")
+end
+
+func test_windows():
+    missing := "salam-no-such-service-%PATH%&\""
+    check("agent", service.Status(missing, service.Kind.UserAgent), "not-installed")
+    check("service", service.Status(missing, service.Kind.SystemService), "not-installed")
+    check("actions", yes(service.Start(missing, service.Kind.SystemService)) + yes(service.Stop(missing, service.Kind.SystemService)), "nono")
+end
+
 func main:
+    if SALAM_OS_WINDOWS:
+        test_windows()
+    end
     if SALAM_OS_LINUX:
         folder := os.RealPath(os.TempDir()) + "/salam-service-" + str.FromInt(os.Pid() as i64)
         _bin := os.MkdirAll(folder + "/bin")
@@ -80,6 +118,8 @@ func main:
             ret 1
         end
         test_service(folder)
+        test_unit(folder)
+        test_names(folder)
         _back := env.Set("PATH", real)
         _gone := dir.RemoveAll(folder)
     end

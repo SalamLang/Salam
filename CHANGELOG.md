@@ -113,6 +113,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The C backend builds an array literal of enum values with data when it is an argument, as in `run("a", [T("x"), T("y")])` (#5889).
 - A `not try f(x) or y` is an error that asks for parentheses. `try` takes everything to its right, so `y` was inside the `not`: write `not (try f(x)) or y` or `not try (f(x) or y)` (#5879).
 - On the vm and tree backends, a list made by `Split` can be put into another `Vector` or `HashMap`, and has `Set`. Before, it was empty in the container and `Set` stopped the program (#5951).
 - On the vm backend, an assignment to a reference parameter is kept when the same variable is also passed by value in the call, as in `grow(n, n)` with `func grow(out &: int, part: int)`. Before, the value parameter wrote the old value back over it (#5950).

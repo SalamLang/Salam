@@ -611,7 +611,8 @@ yields a value is the value of that arm and is not counted.
 Still not freed: results of a `throw` function that returns a borrowed string on
 some path, calls through function values that are parameters, fields or
 reassigned, a partly new `match` whose local is also stored or returned, and a `str` passed by
-reference to a function that does not assign it first on every path. A function
+reference to a function that does not assign it first on every path, unless that function is in the
+"owned in, owned out" class (see "Out parameters"). A function
 assigns it first when the first statement that names it is a plain assignment of
 a new string, or an `if` chain with an `else` where every branch does that, with
 no `ret` before it and no condition reading it.
@@ -637,7 +638,46 @@ function (not `throw`) whose first use of the parameter is an unconditional
 strings to it afterwards. A local or a parameter does not count as a new string
 here, even when it holds one. The call must be a statement of its own that names
 the local once. The caller frees the old value before the call and owns the new
-one after it. Any other callee keeps today's behavior.
+one after it.
+
+A callee that reads the old value, or assigns the parameter on some paths only,
+belongs to a second class, "owned in, owned out" (`sema_ownio.salam`). The
+caller always hands over a buffer it owns and owns whatever comes back:
+
+```
+if not __own12: s = s + "" end
+maybe_set(s, i)
+__own12 = true
+```
+
+and the callee frees the old buffer at each assignment, after the new value is
+built, and copies a value it only borrows (a literal, another parameter, a
+global, a field):
+
+```
+__io40 := out + "." + i
+free(out)
+out = __io40
+```
+
+The contract only holds when every call site follows it, so a function joins
+the class only when all of these are proven, and otherwise nothing changes:
+
+- it is a private function of user code, not a method, `throw`, server or
+  generic function, and its name appears nowhere except as the callee of calls
+  the compiler resolved (no `&name`, no function value, no generic body);
+- in the callee, the parameter is only read, assigned in a plain statement, or
+  passed on to a function of the same class. Copying it to another name,
+  storing or returning it, capturing it, or an `each`, `switch` or `match` over
+  it turns the class off, and so does assigning another local to it;
+- each call is a statement of its own that names the argument once, outside
+  lambdas and `match` arms, and the argument is a managed `mut` local (see
+  "Reassigned string locals") or the caller's own parameter of this class.
+
+One call site that passes a global, a field or an element keeps the function on
+the old behavior. The pass runs after all other rewrites and removes functions
+from the class until nothing changes, so recursion is handled. Any other callee
+keeps today's behavior.
 
 ### Errors caught from std
 
@@ -674,9 +714,9 @@ step, when both of these are proven:
 Anything else leaves the error as it is, including any other method call on one of
 its strings such as `e.message.Trim()`: copying or passing on `e`, storing one
 of its strings, freeing one by hand, calling `Release()` yourself, `throw`,
-`match`, `switch`, `each`, `defer` or a lambda. A body that always ends in
-`ret`, `break`, `continue` or `throw` is also left alone, and a path that
-leaves the body early skips the release.
+`match`, `switch`, `each`, `defer` or a lambda. A path that leaves the body with
+`ret`, `break` or `continue` releases the error just before it, as described
+below.
 
 `throw "a" + b` (a `str` made by a join) builds its `Error` with `OwnMessage()`,
 so the message is heap text that `e.Release()` frees. After `Release()` the
@@ -717,7 +757,7 @@ counts in the outer block as a call to the functions of the inner one. Functions
 themselves or each other count too. The compiler starts from every function of this shape and drops
 the ones with a call it cannot prove, and the functions that call those, until nothing changes. An
 error always starts at some `throw`, so a group of functions that is left over only throws fresh
-errors. A catch body that drops the error on a path without a `throw` still leaks it there.
+errors.
 
 An error also counts as built where it is thrown, so a function that throws only such errors is
 fresh, when the compiler can see after type checking that the thrown expression is one of these:
@@ -734,9 +774,18 @@ fresh, when the compiler can see after type checking that the thrown expression 
 
 A `throw` of this kind inside a `try:` block also lets the `catch` of that block release it. A
 function may also hold a `try:` block whose `catch` throws nothing, or a `try f() catch fallback`:
-their errors stop there and say nothing about what the function throws. The error that a fallback
-drops is itself still not freed. The message of `throw Error.New(kind, "a" + b)` without
+their errors stop there and say nothing about what the function throws. The message of `throw Error.New(kind, "a" + b)` without
 `OwnMessage()` is not owned, so it leaks as before.
+
+An error that nobody sees is released too. `try f() catch fallback`, and a `try:` block whose
+`catch:` has no name, release the error where the failed call hands it over, when every call in the
+tried code is proven to throw fresh errors by the rules above. One call that can throw a stored
+`Error`, a `dyn` value or a function value there turns the release off for the whole expression.
+
+In a named `catch e:` the release runs before each `ret`, `break` or `continue` that ends the body
+or a branch of an `if` in it, and at the end of the body when that is reached, also in a body that
+rethrows on its other paths. A `ret` that reads `e` itself (`ret e.message.Len()`) is left alone and
+still leaks on that path, and so is a body that declares another variable with the name of the error.
 
 Throwing any other stored `Error` (`throw held`) is never released and never cloned by the compiler: the
 texts belong to `held`, whoever caught a copy must not free them, and every context that is built

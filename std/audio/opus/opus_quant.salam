@@ -1,0 +1,494 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed factor Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package opus
+
+const _D_RAND := 96
+const _D_LEVEL := 136
+const _D_OUT := 176
+const _D_PRED := 216
+const _D_SHAPE := 256
+const _D_AR := 296
+const _D_LF := 320
+const _D_DIFF := 321
+const _D_SEED := 322
+const _D_INIT := 323
+const _D_COST := 324
+const _PATH := 325
+
+struct _Part:
+    pub voiced: bool = false
+    pub lag: int = 0
+    pub lpc: int = 0
+    pub ltp: int = 0
+    pub ar: int = 0
+    pub harm_low: int = 0
+    pub harm_high: int = 0
+    pub tilt: int = 0
+    pub lf: int = 0
+    pub ma: int = 0
+    pub gain: int = 0
+    pub scale: int = 0
+    pub lambda: int = 0
+    pub offset: int = 0
+    pub rewhite: bool = false
+    pub delay: int = 0
+    pub slot: int = 0
+    pub shape_at: int = 0
+    pub long_at: int = 0
+    pub q1: int = 0
+    pub q2: int = 0
+    pub cost1: int = 0
+    pub cost2: int = 0
+    pub pred: int = 0
+    pub harm: int = 0
+end
+
+func _levels(s &: _Part, r: int):
+    q := r - s.offset
+    mut level := q >> 10
+    if s.lambda > 2048:
+        dead := s.lambda / 2 - 512
+        if q > dead:
+            level = (q - dead) >> 10
+        else q < -dead:
+            level = (q + dead) >> 10
+        else:
+            level = q < 0 ? -1 : 0
+        end
+    end
+    mut q1 := s.offset
+    mut q2 := s.offset + 944
+    mut c1 := q1
+    mut c2 := q2
+    if level > 0:
+        q1 = (level << 10) - 80 + s.offset
+        q2 = q1 + 1024
+        c1 = q1
+        c2 = q2
+    else level == -1:
+        q2 = s.offset
+        q1 = q2 - 944
+        c1 = -q1
+        c2 = q2
+    else level < -1:
+        q1 = (level << 10) + 80 + s.offset
+        q2 = q1 + 1024
+        c1 = -q1
+        c2 = -q2
+    end
+    e1 := _short(r - q1)
+    e2 := _short(r - q2)
+    lambda := _short(s.lambda)
+    s.q1 = q1
+    s.q2 = q2
+    s.cost1 = _add(_short(c1) * lambda, e1 * e1)
+    s.cost2 = _add(_short(c2) * lambda, e2 * e2)
+end
+
+func _pitch_taps(s &: _Part, b &: _Bench): int:
+    if not s.voiced:
+        ret 0
+    end
+    at := s.long_at - s.lag + 2
+    mut p := 2
+    repeat 5 in j:
+        p = _macwb(p, b.long[at - j], b.ltp[s.ltp + j])
+    end
+    ret p
+end
+
+func _pitch_noise(s &: _Part, q: int*): int:
+    at := _Q_SHAPE + s.shape_at - s.lag + 1
+    ret _macwb(_mulwb(_add(q[at], q[at - 2]), s.harm_low), q[at - 1], s.harm_high)
+end
+
+func _shape_feedback(ar: int*, at: int, coef: int*, from: int, first: int, order: int): int:
+    mut y := first
+    mut x := ar[at]
+    ar[at] = y
+    mut sum := _macwb(order >> 1, y, coef[from])
+    mut j := 2
+    until j < order:
+        y = ar[at + j - 1]
+        ar[at + j - 1] = x
+        sum = _macwb(sum, x, coef[from + j - 1])
+        x = ar[at + j]
+        ar[at + j] = y
+        sum = _macwb(sum, y, coef[from + j])
+        j += 2
+    end
+    ar[at + order - 1] = x
+    ret _shl(_macwb(sum, x, coef[from + order - 1]), 1)
+end
+
+func _quant_part(v &: _Speech, b &: _Bench, s &: _Part, q: int*, pulses: int*, po: int, out: int):
+    gain := s.gain >> 6
+    repeat v.sub in i:
+        seed := _rand(b.seed)
+        pred := _predict(q, _Q_LPC + 16 + i, b.lpc, s.lpc, v.order)
+        pitch := _pitch_taps(s, b)
+        mut ar := _shape_feedback(q, _Q_AR, b.ar_fix, s.ar, q[_Q_DIFF], v.shaping)
+        ar = _macwb(ar, q[_Q_LF], s.tilt)
+        mut lf := _mulwb(q[_Q_SHAPE + s.shape_at - 1], s.ma)
+        lf = _macwb(lf, q[_Q_LF], s.lf)
+        mut t := _sub(_sub(_shl(pred, 2), ar), lf)
+        if s.lag > 0:
+            t = _add(_sub(pitch, _shl(_pitch_noise(s, q), 1)), _shl(t, 1))
+            t = _round_shift(t, 3)
+        else:
+            t = _round_shift(t, 2)
+        end
+        mut r := _sub(b.scaled[i], t)
+        if seed < 0:
+            r = _sub(0, r)
+        end
+        _levels(s, _iclamp(r, -31744, 30720))
+        level := s.cost2 < s.cost1 ? s.q2 : s.q1
+        pulse := _round_shift(level, 10)
+        pulses[po + i] = pulse
+        exc := _add(seed < 0 ? -(level << 4) : level << 4, _shl(pitch, 1))
+        x := _add(exc, _shl(pred, 4))
+        q[out + i] = _sat16(_round_shift(_mulww(x, gain), 8))
+        q[_Q_LPC + 16 + i] = x
+        diff := _sub(x, _shl(b.scaled[i], 4))
+        q[_Q_DIFF] = diff
+        left := _sub(diff, _shl(ar, 2))
+        q[_Q_LF] = left
+        q[_Q_SHAPE + s.shape_at] = _sub(left, _shl(lf, 2))
+        b.long[s.long_at] = _shl(exc, 1)
+        s.shape_at++
+        s.long_at++
+        b.seed = _add(seed, pulse)
+    end
+    _copy(q, _Q_LPC, q, _Q_LPC + v.sub, 16)
+end
+
+func _path_filter(v &: _Speech, b &: _Bench, d: int*, o: int, s &: _Part): int:
+    a := o + _D_AR
+    coef := b.ar_fix
+    from := s.ar
+    warp := v.warp
+    mut y := _macwb(d[o + _D_DIFF], d[a], warp)
+    mut x := _macwb(d[a], _sub(d[a + 1], y), warp)
+    d[a] = y
+    mut sum := _macwb(v.shaping >> 1, y, coef[from])
+    mut j := 2
+    until j < v.shaping:
+        y = _macwb(d[a + j - 1], _sub(d[a + j], x), warp)
+        d[a + j - 1] = x
+        sum = _macwb(sum, x, coef[from + j - 1])
+        x = _macwb(d[a + j], _sub(d[a + j + 1], y), warp)
+        d[a + j] = y
+        sum = _macwb(sum, y, coef[from + j])
+        j += 2
+    end
+    d[a + v.shaping - 1] = x
+    sum = _shl(_macwb(sum, x, coef[from + v.shaping - 1]), 1)
+    ret _shl(_macwb(sum, d[o + _D_LF], s.tilt), 2)
+end
+
+func _path_store(m: int*, at: int, level: int, seed: int, pitch: int, pred: int, want: int, ar: int, lf: int):
+    exc := _add(seed < 0 ? -(level << 4) : level << 4, pitch)
+    x := _add(exc, pred)
+    diff := _sub(x, _shl(want, 4))
+    left := _sub(diff, ar)
+    m[at] = level
+    m[at + 2] = x
+    m[at + 3] = left
+    m[at + 4] = diff
+    m[at + 5] = _sub(left, lf)
+    m[at + 6] = exc
+end
+
+func _path_try(v &: _Speech, b &: _Bench, s &: _Part, k: int, i: int):
+    d := b.paths
+    o := k * _PATH
+    m := b.samples
+    at := k * 14
+    seed := _rand(d[o + _D_SEED])
+    d[o + _D_SEED] = seed
+    pred := _shl(_predict(d, o + 16 + i, b.lpc, s.lpc, v.order), 4)
+    ar := _path_filter(v, b, d, o, s)
+    mut lf := _mulwb(d[o + _D_SHAPE + s.slot], s.ma)
+    lf = _shl(_macwb(lf, d[o + _D_LF], s.lf), 2)
+    t := _round_shift(_sub(_add(s.harm, pred), _add(ar, lf)), 4)
+    mut r := _sub(b.scaled[i], t)
+    if seed < 0:
+        r = _sub(0, r)
+    end
+    _levels(s, _iclamp(r, -31744, 30720))
+    c1 := s.cost1 >> 10
+    c2 := s.cost2 >> 10
+    base := d[o + _D_COST]
+    swap := c1 >= c2
+    m[at + 1] = _add(base, swap ? c2 : c1)
+    m[at + 8] = _add(base, swap ? c1 : c2)
+    _path_store(m, at, swap ? s.q2 : s.q1, seed, s.pred, pred, b.scaled[i], ar, lf)
+    _path_store(m, at + 7, swap ? s.q1 : s.q2, seed, s.pred, pred, b.scaled[i], ar, lf)
+end
+
+func _path_prune(v &: _Speech, b &: _Bench, last: int, i: int): int:
+    d := b.paths
+    m := b.samples
+    mut win := 0
+    repeat v.states in k:
+        if m[k * 14 + 1] < m[win * 14 + 1]:
+            win = k
+        end
+    end
+    state := d[win * _PATH + _D_RAND + last]
+    repeat v.states in k:
+        if d[k * _PATH + _D_RAND + last] != state:
+            m[k * 14 + 1] = _add(m[k * 14 + 1], 134217727)
+            m[k * 14 + 8] = _add(m[k * 14 + 8], 134217727)
+        end
+    end
+    mut most := 0
+    mut least := 0
+    repeat v.states in k:
+        if m[k * 14 + 1] > m[most * 14 + 1]:
+            most = k
+        end
+        if m[k * 14 + 8] < m[least * 14 + 8]:
+            least = k
+        end
+    end
+    if m[least * 14 + 8] < m[most * 14 + 1]:
+        _copy(d, most * _PATH + i, d, least * _PATH + i, _PATH - i)
+        _copy(m, most * 14, m, least * 14 + 7, 7)
+    end
+    ret win
+end
+
+func _path_part(v &: _Speech, b &: _Bench, s &: _Part, q: int*, pulses: int*, po: int, out: int, early: bool):
+    d := b.paths
+    m := b.samples
+    repeat v.sub in i:
+        s.pred = _shl(_pitch_taps(s, b), 1)
+        s.harm = s.lag > 0 ? _sub(s.pred, _shl(_pitch_noise(s, q), 2)) : 0
+        repeat v.states in k:
+            _path_try(v, b, s, k, i)
+        end
+        s.slot = s.slot == 0 ? 39 : s.slot - 1
+        last := (s.slot + s.delay) % 40
+        win := _path_prune(v, b, last, i) * _PATH
+        if not early or i >= s.delay:
+            at := i - s.delay
+            pulses[po + at] = _round_shift(d[win + _D_LEVEL + last], 10)
+            q[out + at] = _sat16(_round_shift(_mulww(d[win + _D_OUT + last], b.delayed[last]), 8))
+            q[_Q_SHAPE + s.shape_at - s.delay] = d[win + _D_SHAPE + last]
+            b.long[s.long_at - s.delay] = d[win + _D_PRED + last]
+        end
+        s.shape_at++
+        s.long_at++
+        repeat v.states in k:
+            o := k * _PATH
+            at := k * 14
+            d[o + _D_LF] = m[at + 3]
+            d[o + _D_DIFF] = m[at + 4]
+            d[o + 16 + i] = m[at + 2]
+            d[o + _D_OUT + s.slot] = m[at + 2]
+            d[o + _D_LEVEL + s.slot] = m[at]
+            d[o + _D_PRED + s.slot] = _shl(m[at + 6], 1)
+            d[o + _D_SHAPE + s.slot] = m[at + 5]
+            d[o + _D_SEED] = _add(d[o + _D_SEED], _round_shift(m[at], 10))
+            d[o + _D_RAND + s.slot] = d[o + _D_SEED]
+            d[o + _D_COST] = m[at + 1]
+        end
+        b.delayed[s.slot] = s.gain >> 6
+    end
+    repeat v.states in k:
+        _copy(d, k * _PATH, d, k * _PATH + v.sub, 16)
+    end
+end
+
+func _rescale(p: int*, at: int, n: int, factor: int):
+    repeat n in i:
+        p[at + i] = _mulww(factor, p[at + i])
+    end
+end
+
+func _quant_scale(v &: _Speech, b &: _Bench, s &: _Part, q: int*, k: int, paths: int):
+    mut inv := _inverse(_imax(s.gain, 1), 47)
+    fine := _round_shift(inv, 5)
+    repeat v.sub in i:
+        b.scaled[i] = _mulww(b.input[k * v.sub + i], fine)
+    end
+    from := s.long_at - s.lag - 2
+    if s.rewhite:
+        if k == 0:
+            inv = _shl(_mulwb(inv, s.scale), 2)
+        end
+        repeat s.lag + 2 in i:
+            b.long[from + i] = _mulwb(inv, b.flat[from + i])
+        end
+    end
+    if s.gain == q[_Q_GAIN]:
+        ret
+    end
+    factor := _divide(q[_Q_GAIN], s.gain, 16)
+    _rescale(q, _Q_SHAPE + s.shape_at - v.history, v.history, factor)
+    if s.voiced and not s.rewhite:
+        _rescale(b.long, from, s.lag + 2 - s.delay, factor)
+    end
+    if paths == 0:
+        _rescale(q, _Q_LPC, 16, factor)
+        _rescale(q, _Q_AR, 26, factor)
+    end
+    repeat paths in i:
+        o := i * _PATH
+        _rescale(b.paths, o + _D_LF, 2, factor)
+        _rescale(b.paths, o, 16, factor)
+        _rescale(b.paths, o + _D_AR, 24, factor)
+        _rescale(b.paths, o + _D_PRED, 80, factor)
+    end
+    q[_Q_GAIN] = s.gain
+end
+
+func _path_best(v &: _Speech, d: int*): int:
+    mut win := 0
+    repeat v.states in k:
+        if d[k * _PATH + _D_COST] < d[win * _PATH + _D_COST]:
+            win = k
+        end
+    end
+    ret win
+end
+
+func _path_flush(b &: _Bench, s &: _Part, q: int*, win: int, pulses: int*, po: int, out: int, gain: int, shift: int):
+    d := b.paths
+    o := win * _PATH
+    mut last := s.slot + s.delay
+    repeat s.delay in i:
+        last = (last + 39) % 40
+        pulses[po + i - s.delay] = _round_shift(d[o + _D_LEVEL + last], 10)
+        q[out + i - s.delay] = _sat16(_round_shift(_mulww(d[o + _D_OUT + last], gain), shift))
+        q[_Q_SHAPE + s.shape_at - s.delay + i] = d[o + _D_SHAPE + last]
+    end
+end
+
+func _paths_open(v &: _Speech, b &: _Bench, s &: _Part, q: int*, seed: int):
+    d := b.paths
+    _zero(d, 0, _PATH * 4)
+    repeat v.states in k:
+        o := k * _PATH
+        d[o + _D_SEED] = (k + seed) & 3
+        d[o + _D_INIT] = d[o + _D_SEED]
+        d[o + _D_LF] = q[_Q_LF]
+        d[o + _D_DIFF] = q[_Q_DIFF]
+        d[o + _D_SHAPE] = q[_Q_SHAPE + v.history - 1]
+        _copy(d, o, q, _Q_LPC, 16)
+        _copy(d, o + _D_AR, q, _Q_AR, 24)
+    end
+    s.delay = _imin(40, v.sub)
+    if s.voiced:
+        repeat v.subframes in k:
+            s.delay = _imin(s.delay, b.pitch[k] - 3)
+        end
+    else s.lag > 0:
+        s.delay = _imin(s.delay, s.lag - 3)
+    end
+end
+
+func _quant_part_open(b &: _Bench, s &: _Part, k: int, mixed: bool):
+    s.lpc = mixed and k < 2 ? 0 : 16
+    s.ltp = 5 * k
+    s.ar = 24 * k
+    s.harm_low = b.harm_fix[k] >> 2
+    s.harm_high = b.harm_fix[k] >> 1
+    s.tilt = b.tilt_fix[k]
+    s.lf = b.lf_fix[k]
+    s.ma = b.ma_fix[k]
+    s.gain = b.gain_fix[k]
+    s.rewhite = false
+end
+
+func _quant_run(v &: _Speech, b &: _Bench, index: int*, io: int, q: int*, pulses: int*, po: int):
+    kind := index[io + _I_KIND]
+    mixed := index[io + _I_INTERP] < 4
+    many := v.states > 1 or v.warp > 0
+    mut s := _Part {}
+    s.voiced = kind == 2
+    s.lag = q[_Q_LAG]
+    s.offset = _QUANT_OFFSET[(kind >> 1) * 2 + index[io + _I_OFFSET]]
+    s.lambda = _near(b.lambda * 1024.0)
+    s.scale = s.voiced ? _LTP_SCALE[index[io + _I_SCALE]] : 0
+    s.shape_at = v.history
+    s.long_at = v.history
+    if many:
+        _paths_open(v, b, s, q, index[io + _I_SEED])
+    end
+    b.seed = index[io + _I_SEED]
+    mut early := true
+    repeat v.subframes in k:
+        _quant_part_open(b, s, k, mixed)
+        p := po + k * v.sub
+        out := v.history + k * v.sub
+        if s.voiced:
+            s.lag = b.pitch[k]
+            if k == 0 or k == 2 and mixed:
+                if many and k == 2:
+                    win := _path_best(v, b.paths)
+                    repeat v.states in i:
+                        if i != win:
+                            b.paths[i * _PATH + _D_COST] = _add(b.paths[i * _PATH + _D_COST], 134217727)
+                        end
+                    end
+                    _path_flush(b, s, q, win, pulses, p, out, b.gain_fix[1], 14)
+                    early = true
+                end
+                _analysis(b.flat, q, k * v.sub, v.history - s.lag - v.order - 2, v.history, b.lpc, s.lpc, v.order)
+                s.long_at = v.history
+                s.rewhite = true
+            end
+        end
+        _quant_scale(v, b, s, q, k, many ? v.states : 0)
+        if many:
+            _path_part(v, b, s, q, pulses, p, out, early)
+        else:
+            _quant_part(v, b, s, q, pulses, p, out)
+        end
+        early = false
+    end
+    if many:
+        win := _path_best(v, b.paths)
+        d := b.paths
+        o := win * _PATH
+        index[io + _I_SEED] = d[o + _D_INIT]
+        _path_flush(b, s, q, win, pulses, po + v.frame, v.history + v.frame, s.gain >> 6, 8)
+        _copy(q, _Q_LPC, d, o, 16)
+        _copy(q, _Q_AR, d, o + _D_AR, 24)
+        q[_Q_LF] = d[o + _D_LF]
+        q[_Q_DIFF] = d[o + _D_DIFF]
+    end
+    q[_Q_LAG] = b.pitch[v.subframes - 1]
+    _copy(q, 0, q, v.frame, v.history)
+    _copy(q, _Q_SHAPE, q, _Q_SHAPE + v.frame, v.history)
+end
+
+func _quant_inputs(v &: _Speech, b &: _Bench):
+    repeat v.frame in i:
+        b.input[i] = _short(_near(v.x[v.history + i]))
+    end
+    repeat v.subframes in k:
+        repeat v.shaping in j:
+            b.ar_fix[k * 24 + j] = _short(_near(b.ar[k * 24 + j] * 8192.0))
+        end
+        b.lf_fix[k] = _short(_near(b.lf[k] * 16384.0))
+        b.ma_fix[k] = _short(_near(b.ma[k] * 16384.0))
+        b.tilt_fix[k] = _near(b.tilt[k] * 16384.0)
+        b.harm_fix[k] = _near(b.harm[k] * 16384.0)
+    end
+end

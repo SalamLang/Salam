@@ -19,8 +19,9 @@ if SALAM_OS_WINDOWS:
         func CreatePipe(rd: void*, wr: void*, attr: void*, size: u32): int
         func SetHandleInformation(h: void*, mask: u32, flags: u32): int
         func GetStdHandle(which: i32): void*
-        func SetEnvironmentVariableA(name: str, value: void*): int
-        func GetEnvironmentVariableA(name: str, buf: void*, size: u32): u32
+        func SetEnvironmentVariableW(name: void*, value: void*): int
+        func GetEnvironmentVariableW(name: void*, buf: void*, size: u32): u32
+        func salam_env(name: str): str
         func Sleep(ms: int)
     end
 else:
@@ -102,6 +103,9 @@ pub struct Command:
     @en "new_group"
     @fa "گروه تازه"
     pub new_group: bool = false
+    @en "max_output"
+    @fa "بیشترین خروجی"
+    pub max_output: int = 0
 
     @en "Arg"
     @fa "افزودن آرگومان"
@@ -215,6 +219,9 @@ pub struct RunResult:
     @en "timed_out"
     @fa "مهلت تمام شد"
     pub timed_out: bool = false
+    @en "truncated"
+    @fa "بریده شد"
+    pub truncated: bool = false
 
     @en "Free"
     @fa "آزادسازی"
@@ -479,6 +486,19 @@ func _read_avail(b &: fdio.Buf, h: i64, ms: int): Chunk:
     ret _take_all(b, false)
 end
 
+func _drain(b &: fdio.Buf, h: i64):
+    stop := b.len + 1048576
+    until b.len < stop and fdio.Fill(b, h, 0) > 0:
+        continue
+    end
+end
+
+func _cut(b &: fdio.Buf, limit: int): bool:
+    if limit <= 0 or b.len <= limit: ret false end
+    b.len = limit
+    ret true
+end
+
 func _read_line(b &: fdio.Buf, h: i64, ms: int): Chunk:
     deadline := _now() + (ms as i64)
     mut out := Chunk {}
@@ -702,36 +722,44 @@ if SALAM_OS_WINDOWS:
         ret block as void*
     end
 
+    func _win_env_set(name: str, value: str, present: bool):
+        key := _spawn_wide(name)
+        if present:
+            wide := _spawn_wide(value)
+            SetEnvironmentVariableW(key, wide)
+            mem.Free(wide)
+        else:
+            SetEnvironmentVariableW(key, null)
+        end
+        mem.Free(key)
+    end
+
+    func _win_env_save(saved &: Vector<str>, name: str):
+        key := _spawn_wide(name)
+        present := GetEnvironmentVariableW(key, null, 0 as u32) > (0 as u32)
+        mem.Free(key)
+        saved.Push(name)
+        saved.Push(salam_env(name))
+        saved.Push(present ? "1" : "0")
+    end
+
     func _win_env_apply(c: Command): Vector<str>:
         mut saved := Vector {} as Vector<str>
-        buf := mem.AllocateZeroed(32768 as u64)
         each name, value in c.env:
-            n := GetEnvironmentVariableA(name, buf, 32767 as u32)
-            saved.Push(name)
-            saved.Push(n > (0 as u32) ? str.Clone(buf as str) : "")
-            saved.Push(n > (0 as u32) ? "1" : "0")
-            _s := SetEnvironmentVariableA(name, value as void*)
+            _win_env_save(saved, name)
+            _win_env_set(name, value, true)
         end
         each name in c.unset_env:
-            n := GetEnvironmentVariableA(name, buf, 32767 as u32)
-            saved.Push(name)
-            saved.Push(n > (0 as u32) ? str.Clone(buf as str) : "")
-            saved.Push(n > (0 as u32) ? "1" : "0")
-            _u := SetEnvironmentVariableA(name, null)
+            _win_env_save(saved, name)
+            _win_env_set(name, "", false)
         end
-        mem.Free(buf)
         ret saved
     end
 
     func _win_env_restore(saved: Vector<str>):
         mut i := 0
         until i + 2 < saved.Len():
-            name := saved.Get(i)
-            if saved.Get(i + 2) == "1":
-                _r := SetEnvironmentVariableA(name, saved.Get(i + 1) as void*)
-            else:
-                _r2 := SetEnvironmentVariableA(name, null)
-            end
+            _win_env_set(saved.Get(i), saved.Get(i + 1), saved.Get(i + 2) == "1")
             i += 3
         end
     end
@@ -998,6 +1026,7 @@ pub func RunCommand(c: Command, text: str, timeout_ms: int): RunResult:
     mut out_eof := ch.h_out < 0
     mut err_eof := ch.h_err < 0
     mut timed_out := false
+    mut truncated := false
     if in_len == 0: ch.CloseStdin() end
     until true:
         if ch.h_in >= 0:
@@ -1027,6 +1056,8 @@ pub func RunCommand(c: Command, text: str, timeout_ms: int): RunResult:
         if mask < 0: break end
         if (mask & 1) != 0 and fdio.Fill(ch.out_buf, ch.h_out, 0) < 0: out_eof = true end
         if (mask & 2) != 0 and fdio.Fill(ch.err_buf, ch.h_err, 0) < 0: err_eof = true end
+        if _cut(ch.out_buf, c.max_output): truncated = true end
+        if _cut(ch.err_buf, c.max_output): truncated = true end
     end
     if not timed_out:
         st := ch.Wait(_left(deadline, timeout_ms))
@@ -1036,14 +1067,10 @@ pub func RunCommand(c: Command, text: str, timeout_ms: int): RunResult:
         _k := ch.KillGroup()
         _k2 := ch.Kill()
         _st := ch.Wait(-1)
-        mut more := true
-        until more:
-            more = fdio.Fill(ch.out_buf, ch.h_out, 0) > 0
-        end
-        more = true
-        until more:
-            more = fdio.Fill(ch.err_buf, ch.h_err, 0) > 0
-        end
+        _drain(ch.out_buf, ch.h_out)
+        _drain(ch.err_buf, ch.h_err)
+        if _cut(ch.out_buf, c.max_output): truncated = true end
+        if _cut(ch.err_buf, c.max_output): truncated = true end
     end
     mut status := ch.status
     status.timed_out = timed_out
@@ -1055,7 +1082,8 @@ pub func RunCommand(c: Command, text: str, timeout_ms: int): RunResult:
         status = status,
         stdout = out.data,
         stderr = err.data,
-        timed_out = timed_out
+        timed_out = timed_out,
+        truncated = truncated
     }
 end
 

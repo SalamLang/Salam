@@ -81,6 +81,15 @@ cat "$work/crash.tsv"
 "$salam" test crash --count=3 --report="$work/crash3.tsv" >/dev/null 2>&1
 printf 'crash count report: '
 cat "$work/crash3.tsv"
+mkdir repeat
+{
+    printf 'func test_bad():\n    testing.AssertEqInt(1, 2)\nend\nfunc test_ok():\n    testing.AssertEqInt(1, 1)\nend\n'
+    printf 'func test_skip() throw:\n    try testing.Skip("later")\nend\n'
+} >repeat/repeat_test.salam
+step test repeat --count=3
+"$salam" test repeat --count=3 --format=json --report="$work/repeat.tsv" >/dev/null 2>&1
+printf 'repeat report: '
+cat "$work/repeat.tsv"
 mkdir panics
 {
     printf 'func test_pop():\n    testing.ExpectPanic()\n    mut v := Vector {} as Vector<int>\n    defer v.Free()\n    testing.AssertEqInt(v.Pop(), 0)\nend\n'
@@ -209,6 +218,14 @@ step test drift --update
 echo "== drift files"
 cat drift/lines.out drift/expect.test.salam
 step test drift
+mkdir nodrift
+printf 'import io\nimport time\n\nfunc main:\n    println "part"\n    io.Flush()\n    time.Sleep(60000)\nend\n' >nodrift/slow.salam
+printf 'part\nrest\n' >nodrift/slow.out
+printf '2\n' >nodrift/slow.timeout
+printf '// EXPECT: whole\nfunc main: int:\n    println "half"\n    ret 4\nend\n' >nodrift/exit.test.salam
+step test nodrift --update
+echo "== nodrift files"
+cat nodrift/slow.out nodrift/exit.test.salam
 mkdir bench
 {
     printf 'func bench_add():\n    mut s := 0\n    repeat 50 in i:\n        s += i\n    end\n'
@@ -404,6 +421,34 @@ step test fuzz
 cd "$work" || exit 1
 mkdir empty
 step test empty
+echo "== empty reports on standard output"
+"$salam" test empty --format=json 2>/dev/null
+"$salam" test empty --format=junit 2>/dev/null
+"$salam" test --rerun-failed --format=junit 2>/dev/null
+mkdir hang "$work/hangtmp"
+cat >hang/hang_test.salam <<'EOT'
+import os
+import str
+import time
+
+func test_hang():
+    _w := os.WriteFile("hang.pid", str.FromInt(os.Pid() as i64))
+    time.Sleep(60000)
+end
+EOT
+TMPDIR="$work/hangtmp" "$salam" test hang >"$work/out.txt" 2>&1 &
+runner=$!
+tries=0
+while [ ! -s hang.pid ] && [ "$tries" -lt 600 ]; do
+    sleep 0.2
+    tries=$((tries + 1))
+done
+kill -TERM "$runner"
+wait "$runner"
+echo "== stopped run: exit $?"
+cat "$work/out.txt"
+kill -0 "$(cat hang.pid)" 2>/dev/null && echo "the test is still running"
+ls "$work/hangtmp"
 mkdir inc
 cat >inc/_checks.salam <<'EOT'
 package checks

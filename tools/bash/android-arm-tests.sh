@@ -69,6 +69,10 @@ if [ "$MODE" = build ]; then
             for f in "$ROOT/tests/en/$d"/*.salam; do
                 # It expects SALAM_OS to be "linux" whenever the Linux flag is on; on Android it is "android".
                 [ "$d/${f##*/}" != switch/compile_time_values.salam ] || continue
+                # These expect a 64-bit usize.
+                case "$ABI:$d/${f##*/}" in
+                armeabi-v7a:types/size_type.salam | armeabi-v7a:features/const_u64_high_bit.salam) continue ;;
+                esac
                 [ ! -f "${f%.salam}.out" ] || [ -f "${f%.salam}.in" ] || echo "$f"
             done
         done | xargs -P "$JOBS" -n 1 sh "$ROOT/tools/bash/android-arm-tests.sh" build-one

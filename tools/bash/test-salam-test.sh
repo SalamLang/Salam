@@ -219,6 +219,44 @@ stepb test bench --bench
 stepb test bench --bench --run=nothing_like_this
 stepb test bench --bench --benchtime=20ms --count=2
 step test bench --bench --benchtime=soon
+mkdir benchmem
+cat >benchmem/mem_test.salam <<'EOT'
+import mem
+
+func take(size: int):
+    p := mem.MustAllocate(size as u64)
+    mem.Free(p)
+end
+
+func bench_none():
+    until testing.Loop():
+        testing.AssertTrue(testing.BenchSkipped() == false)
+    end
+end
+
+func bench_two():
+    take(16)
+    take(48)
+end
+
+func bench_loop():
+    take(4096)
+    until testing.Loop():
+        take(24)
+    end
+end
+
+func bench_reset():
+    take(4096)
+    testing.BenchReset()
+    take(40)
+end
+EOT
+stepb test benchmem --benchmem --benchtime=5ms
+stepb test benchmem --benchmem --benchtime=5ms --backend=c
+stepb test benchmem --benchmem --benchtime=5ms --run=bench_two --format=teamcity
+step test benchmem --benchmem --backend=vm
+step test benchmem --benchmem --leaks
 mkdir prop
 printf 'func test_prop():\n    testing.Property("always false", 20, (_k: int):\n        ret testing.GenInt(0, 9) > 100\n    end)\nend\n' >prop/prop_test.salam
 step test prop

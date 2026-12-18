@@ -96,17 +96,31 @@ compiler/mobile/host/android/project/app/src/main/java/ir/salamlang/host/<Name>.
 compiler/mobile/host/ios/feature_<name>.m
 ```
 
-- Add `#include "feature_<name>.m"` to `compiler/mobile/host/ios/features.m`.
-  It is compiled as part of `salam_host.m` (ARC on), so it can use the
-  host's static helpers such as `top_controller()`.
+- Start the file with `#include "salam_host_ios.h"` and put the rest behind
+  `#if SALAM_HOST_<NAME>`. The header declares the shared helpers, such as
+  `top_controller()`.
+- Add `#include "feature_<name>.m"` to `compiler/mobile/host/ios/features.m`,
+  inside the `#if !SALAM_HOST_SPLIT` block. With Xcode the file is compiled as
+  part of `salam_host.m` (ARC on). For apps built without Xcode it becomes an
+  object of its own.
 - Prefix every function, global and class with `<name>_` / `Salam<Name>`.
 - Post `salam_host_post(SALAM_EV_DEVICE, kind, 0, 0, 0, 0, NULL)` with the same
   kind as on Android.
-- Frameworks and `Info.plist` usage strings go in `tools/bash/build-ios-app.sh`,
-  behind `uses_host_call salam_host_<name>_...` the way Contacts and
-  CoreBluetooth are added. This machine cannot compile the iOS host; the CI
-  job "Build a page as an iOS app" is the only check, so a PR that touches it
-  waits for that job.
+- In `compiler/mobile/tool/app/ios_code.salam`, add the name to `FEATURES`, its
+  host calls to `feature_calls` and its frameworks to `feature_frameworks`. An
+  app gets the feature only when it makes one of these calls.
+- In `tools/bash/build-ios-pack.sh`, add `<name>:<NAME>` to `FEATURES` and a new
+  framework to `FRAMEWORKS`.
+- List every new system symbol in `compiler/mobile/ios/pack.syms`, and a new
+  framework with a `lib` line. On a Mac, `build-ios-pack.sh --refresh` writes
+  the file. Without one, add the lines by hand: the CI job "Build the files for
+  iOS apps made without Xcode" prints the missing ones and notes a symbol listed
+  under the wrong library.
+- Add an app that uses the feature to `examples/mobile`. CI builds those apps
+  with and without Xcode, so a forgotten step shows up there and not at a user.
+- `tools/bash/build-ios-app.sh` only starts the tool; nothing is added to it.
+- Only the Mac jobs of "Native UI - Build (iOS)" can compile the iOS host, so a
+  PR that touches it waits for them.
 
 ## Web
 
@@ -141,12 +155,12 @@ compiler/mobile/host/ios/feature_<name>.m
 
 ## Permissions
 
-- Android: a `uses_host_call salam_host_<name>_...` block in
-  `tools/bash/build-android-app.sh` adds the `uses-permission` and
+- Android: a `calls.Uses("<name>_...")` block in
+  `compiler/mobile/tool/app/manifest.salam` adds the `uses-permission` and
   `uses-feature` lines, and the runtime permission name goes into the
   `permRequest` / `permState` mapping in `Host.kt`.
-- iOS: an `add_usage` line behind the same kind of check in
-  `tools/bash/build-ios-app.sh`.
+- iOS: a `p.Ask("NS...UsageDescription", ...)` line behind the same kind of
+  check in `compiler/mobile/tool/app/ios_plist.salam`.
 - Only apps that call the feature get the permission.
 
 ## Event kinds
@@ -165,5 +179,7 @@ compiler/mobile/host/ios/feature_<name>.m
 | video and audio elements (`std/gui/ui`, `salam_host_media_*`) | 180 to 189 |
 | gamepad | 190 to 199 |
 | speech | 210 to 219 |
+| system | 220 to 229 |
 | launcher | 230 to 239 |
+| media session | 240 to 249 |
 | next feature | take the next free block of ten and add it here |

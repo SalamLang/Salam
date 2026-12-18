@@ -2,7 +2,7 @@
 title: Best practices
 part: Reference
 summary: Check the standard library first, then design with structs, enums, interfaces and generics, keep functions small, and split a program into files
-seo_title: Best practices for writing Salam code | Lesson 46 of the Salam course
+seo_title: Best practices for writing Salam code | Salam course
 description: How to write good Salam: look in the standard library before writing a helper (conv.ParseHex instead of a hand-made hex loop), model data with structs and enums, share behaviour with interfaces and generics, report failure with throw and try, keep functions small, split a project into files and packages, and check the result with salam check, salam format and salam test.
 keywords:
 lead: A program that compiles is only the start. This lesson is the checklist to run before you write code, and again before you call it done. The same rules are given to the Salam AI assistant, so what it writes for you follows them too.
@@ -75,7 +75,7 @@ colourtool/
   parse_test.salam   test_ functions for parse.salam
 ```
 
-[Packages](/learn/packages/) shows how files include each other and how a folder becomes a package. `salam new name` creates the starting layout. Tests sit next to the code in files ending in `_test.salam` and run with `salam test`.
+[Packages](/learn/packages/) shows how files include each other and how a folder becomes a package. `salam new name` creates the starting layout. Tests sit next to the code in files ending in `_test.salam` and run with `salam test`; the [testing lessons](/learn/testing/) show how.
 
 ## 5. Write Salam, not a translation {#language}
 

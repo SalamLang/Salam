@@ -1,0 +1,1205 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import net.webrtc.sctp
+import time
+
+struct Parcel:
+    pub at: i64 = 0
+    pub to_b: bool = true
+    pub data: Vector<u8> = Vector {}
+end
+
+struct Road:
+    pub now: i64 = 1000
+    pub delay: int = 20
+    pub sent: int = 0
+    pub lost_at: int = -1
+    pub lost: int = 0
+    pub twice: bool = false
+    pub swap: bool = false
+    pub cut_a: bool = false
+    pub cut_b: bool = false
+    pub chance: int = 0
+    pub seed: int = 1
+    pub deaf: bool = false
+    pub way: Vector<Parcel> = Vector {}
+    pub heard_a: Vector<sctp.Event> = Vector {}
+    pub heard_b: Vector<sctp.Event> = Vector {}
+
+    pub func Free():
+        repeat this.way.Len() in i:
+            mut one := this.way.Get(i)
+            one.data.Free()
+        end
+        forget(this.heard_a)
+        forget(this.heard_b)
+        this.way.Free()
+        this.heard_a.Free()
+        this.heard_b.Free()
+    end
+end
+
+struct Bench:
+    pub b: sctp.Association = sctp.Association {}
+    pub tag: i64 = 0
+    pub tsn: i64 = 0
+    pub now: i64 = 1000
+    pub room: int = 65536
+
+    pub func Open() throw:
+        mut a := try sctp.NewAssociation(sctp.Settings {})
+        this.b = try sctp.NewAssociation(
+            sctp.Settings { max_message = 30000, receive_buffer = this.room }
+        )
+        try a.Connect(this.now)
+        mut init := a.Poll()
+        this.tsn = number(init, 28, 4)
+        this.b.Feed(init, this.now)
+        mut answer := this.b.Poll()
+        a.Feed(answer, this.now)
+        mut echo := a.Poll()
+        this.tag = number(echo, 4, 4)
+        this.b.Feed(echo, this.now)
+        init.Free()
+        answer.Free()
+        echo.Free()
+        a.Free()
+        this.Drain()
+    end
+
+    pub func Drain(): int:
+        mut biggest := 0
+        mut one := this.b.Poll()
+        until one.Len() > 0:
+            biggest = one.Len() > biggest ? one.Len() : biggest
+            one.Free()
+            one = this.b.Poll()
+        end
+        ret biggest
+    end
+
+    pub func Packed(chunk &: Vector<u8>): Vector<u8>:
+        mut d := Vector {} as Vector<u8>
+        put(d, 5000 as i64, 2)
+        put(d, 5000 as i64, 2)
+        put(d, this.tag, 4)
+        put(d, 0 as i64, 4)
+        each x in chunk:
+            d.Push(x)
+        end
+        until d.Len() % 4 != 0:
+            d.Push(0 as u8)
+        end
+        sign(d)
+        chunk.Free()
+        ret d
+    end
+
+    pub func Give(chunk &: Vector<u8>):
+        mut d := this.Packed(chunk)
+        this.b.Feed(d, this.now)
+        d.Free()
+    end
+
+    pub func Data(offset: int, flags: int, stream: int, ssn: int, size: int):
+        mut e := Vector {} as Vector<u8>
+        put(e, 0 as i64, 1)
+        put(e, flags as i64, 1)
+        put(e, (16 + size) as i64, 2)
+        put(e, (this.tsn + (offset as i64)) & (0xFFFFFFFF as i64), 4)
+        put(e, stream as i64, 2)
+        put(e, ssn as i64, 2)
+        put(e, 53 as i64, 4)
+        repeat size in i:
+            e.Push(i as u8)
+        end
+        this.Give(e)
+    end
+end
+
+func forget(list &: Vector<sctp.Event>):
+    repeat list.Len() in i:
+        mut one := list.Get(i)
+        one.Free()
+    end
+    list.Clear()
+end
+
+func checksum(d: Vector<u8>, skip: bool): i64:
+    mut c := 0xFFFFFFFF as i64
+    repeat d.Len() in i:
+        c ^= (skip and i >= 8 and i < 12 ? 0 as i64 : d.Get(i) as i64)
+        repeat 8:
+            c = (c & (1 as i64)) != 0 ? (c >> 1) ^ (0x82F63B78 as i64) : c >> 1
+        end
+    end
+    ret c ^ (0xFFFFFFFF as i64)
+end
+
+func stored(d: Vector<u8>): i64:
+    mut out := 0 as i64
+    repeat 4 in i:
+        out |= ((d.Get(8 + i) as i64) << (i * 8))
+    end
+    ret out
+end
+
+func sign(d &: Vector<u8>):
+    c := checksum(d, true)
+    repeat 4 in i:
+        d.Set(8 + i, ((c >> (i * 8)) & (255 as i64)) as u8)
+    end
+end
+
+func number(d: Vector<u8>, at: int, n: int): i64:
+    mut out := 0 as i64
+    repeat n in i:
+        out = (out << 8) | (d.Get(at + i) as i64)
+    end
+    ret out
+end
+
+func put(d &: Vector<u8>, value: i64, n: int):
+    repeat n in i:
+        d.Push(((value >> ((n - 1 - i) * 8)) & (255 as i64)) as u8)
+    end
+end
+
+func digit(c: int): int:
+    ret c >= 97 ? c - 87 : c - 48
+end
+
+func unhex(text: str): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    repeat text.Len() / 2 in i:
+        out.Push((digit(text[i * 2] as int) * 16 + digit(text[i * 2 + 1] as int)) as u8)
+    end
+    ret out
+end
+
+func filled(n: int, mark: int): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    out.Reserve(n)
+    repeat n in i:
+        out.Push(((i * 7 + mark) % 251) as u8)
+    end
+    ret out
+end
+
+func is_filled(d: Vector<u8>, n: int, mark: int): bool:
+    if d.Len() != n:
+        ret false
+    end
+    repeat n in i:
+        if d.Get(i) as int != (i * 7 + mark) % 251:
+            ret false
+        end
+    end
+    ret true
+end
+
+func roll(road &: Road, sides: int): int:
+    road.seed = (road.seed * 1103 + 12345) % 1000003
+    ret road.seed / 7 % sides
+end
+
+func load(road &: Road, src &: sctp.Association, to_b: bool):
+    mut one := src.Poll()
+    until one.Len() > 0:
+        road.sent++
+        cut := to_b ? road.cut_a : road.cut_b
+        unlucky := road.chance > 0 and roll(road, 100) < road.chance
+        if cut or unlucky or road.sent == road.lost_at:
+            road.lost++
+            one.Free()
+        else:
+            late := road.swap and road.sent % 3 == 0 ? 35 : 0
+            if road.twice:
+                road.way.Push(
+                    Parcel {
+                        at = road.now + ((road.delay + 7) as i64), to_b = to_b, data = one.Copy()
+                    }
+                )
+            end
+            road.way.Push(
+                Parcel { at = road.now + ((road.delay + late) as i64), to_b = to_b, data = one }
+            )
+        end
+        one = src.Poll()
+    end
+end
+
+func listen(src &: sctp.Association, heard &: Vector<sctp.Event>):
+    mut one := src.Read()
+    until one.kind != sctp.EventKind.Nothing:
+        heard.Push(one)
+        one = src.Read()
+    end
+end
+
+func sooner(a: i64, b: i64): i64:
+    ret a < 0 or (b >= 0 and b < a) ? b : a
+end
+
+func travel(
+    a &: sctp.Association,
+    b &: sctp.Association,
+    road &: Road,
+    millis: int,
+    want_a: int,
+    want_b: int
+):
+    last := road.now + (millis as i64)
+    mut going := true
+    until going:
+        load(road, a, true)
+        load(road, b, false)
+        if not road.deaf:
+            listen(a, road.heard_a)
+            listen(b, road.heard_b)
+            load(road, a, true)
+            load(road, b, false)
+        end
+        if want_a + want_b > 0 and road.heard_a.Len() >= want_a and road.heard_b.Len() >= want_b:
+            ret
+        end
+        mut next := sooner(a.Deadline(), b.Deadline())
+        repeat road.way.Len() in i:
+            next = sooner(next, road.way.Get(i).at)
+        end
+        if next < 0 or next > last:
+            road.now = last
+            going = false
+        else next > road.now:
+            road.now = next
+        end
+        mut i := 0
+        until i < road.way.Len():
+            if road.way.Get(i).at <= road.now:
+                mut p := road.way.RemoveAt(i)
+                if p.to_b:
+                    b.Feed(p.data, road.now)
+                else:
+                    a.Feed(p.data, road.now)
+                end
+                p.data.Free()
+            else:
+                i++
+            end
+        end
+        a.Tick(road.now)
+        b.Tick(road.now)
+    end
+end
+
+func is_up(a: sctp.Association, b: sctp.Association): bool:
+    ret a.Status() == sctp.State.Connected and b.Status() == sctp.State.Connected
+end
+
+func join(a &: sctp.Association, b &: sctp.Association, road &: Road, both: bool): bool throw:
+    try a.Connect(road.now)
+    if both:
+        try b.Connect(road.now)
+    end
+    mut turns := 0
+    until turns < 2000 and not is_up(a, b):
+        turns++
+        travel(a, b, road, 100, 0, 0)
+    end
+    ret is_up(a, b)
+end
+
+func say(
+    from &: sctp.Association, road: Road, stream: int, size: int, mark: int, ordered: bool
+) throw:
+    mut d := filled(size, mark)
+    defer d.Free()
+    try from.Send(stream, 53 as u32, d, sctp.Delivery { ordered = ordered }, road.now)
+end
+
+func vectors():
+    mut zeros := Vector {} as Vector<u8>
+    mut ones := Vector {} as Vector<u8>
+    mut up := Vector {} as Vector<u8>
+    mut down := Vector {} as Vector<u8>
+    repeat 32 in i:
+        zeros.Push(0 as u8)
+        ones.Push(255 as u8)
+        up.Push(i as u8)
+        down.Push((31 - i) as u8)
+    end
+    println "crc32c",
+        checksum(zeros, false) == 0x8A9136AA as i64,
+        checksum(ones, false) == 0x62A8AB43 as i64,
+        checksum(up, false) == 0x46DD794E as i64,
+        checksum(down, false) == 0x113FDB5C as i64
+    zeros.Free()
+    ones.Free()
+    up.Free()
+    down.Free()
+end
+
+func published(): Vector<u8>:
+    ret unhex(
+        "138813880000000081469dfc0100005655b964a50002000004000800e86d1030c000000480080009c00fc18082000000800200249febbb5c50c9bf759cb12c574fa45a51ba60177827945c31e65d5b0947e2220680040006000100008003000680c10000"
+    )
+end
+
+func packet() throw:
+    mut b := try sctp.NewAssociation(sctp.Settings {})
+    mut init := published()
+    println "published packet", init.Len(), checksum(init, true) == stored(init)
+    b.Feed(init, 1000 as i64)
+    mut one := b.Poll()
+    println "answer",
+        one.Get(12),
+        number(one, 4, 4) == 0x55B964A5 as i64,
+        number(one, 0, 2),
+        number(one, 2, 2),
+        checksum(one, true) == stored(one),
+        b.Status()
+    one.Free()
+    init.Set(50, ((init.Get(50) as int) ^ 1) as u8)
+    b.Feed(init, 1000 as i64)
+    one = b.Poll()
+    println "wrong checksum", one.Len()
+    one.Free()
+    init.Free()
+    b.Free()
+end
+
+func opening() throw:
+    repeat 2 in k:
+        mut a := try sctp.NewAssociation(sctp.Settings {})
+        mut b := try sctp.NewAssociation(sctp.Settings { streams = 16 })
+        mut road := Road {}
+        up := try join(a, b, road, k == 1)
+        println k == 1 ? "both start" : "one starts", up, a.Streams(), b.Streams(), road.sent
+        road.Free()
+        a.Free()
+        b.Free()
+    end
+end
+
+func opening_lost() throw:
+    mut good := 0
+    mut tries := 0
+    repeat 2 in both:
+        steps := both == 1 ? 8 : 4
+        repeat 1 to steps in k:
+            mut a := try sctp.NewAssociation(sctp.Settings {})
+            mut b := try sctp.NewAssociation(sctp.Settings {})
+            mut road := Road { lost_at = k }
+            if try join(a, b, road, both == 1):
+                good += road.lost
+            end
+            tries++
+            road.Free()
+            a.Free()
+            b.Free()
+        end
+    end
+    println "a lost opening packet", good == tries, tries
+    mut a := try sctp.NewAssociation(sctp.Settings {})
+    mut b := try sctp.NewAssociation(sctp.Settings {})
+    mut road := Road { cut_b = true }
+    try a.Connect(road.now)
+    travel(a, b, road, 600000, 0, 0)
+    println "nobody there", a.Status(), a.Reason(), a.Deadline(), b.Status()
+    road.Free()
+    a.Free()
+    b.Free()
+end
+
+func never_good() throw:
+    mut a := try sctp.NewAssociation(sctp.Settings {})
+    mut b := try sctp.NewAssociation(sctp.Settings {})
+    mut now := 1000 as i64
+    mut rounds := 0
+    try a.Connect(now)
+    until rounds < 50 and a.Status() == sctp.State.Connecting:
+        rounds++
+        repeat 2 in late:
+            now += (late * 62000) as i64
+            mut ask := a.Poll()
+            b.Feed(ask, now)
+            mut answer := b.Poll()
+            a.Feed(answer, now)
+            ask.Free()
+            answer.Free()
+        end
+    end
+    println "cookies that are always old", rounds, a.Status(), a.Reason(), b.Status()
+    a.Free()
+    b.Free()
+end
+
+func cookies() throw:
+    mut a := try sctp.NewAssociation(sctp.Settings {})
+    mut b := try sctp.NewAssociation(sctp.Settings {})
+    try a.Connect(1000 as i64)
+    mut init := a.Poll()
+    b.Feed(init, 1000 as i64)
+    mut answer := b.Poll()
+    a.Feed(answer, 1000 as i64)
+    mut echo := a.Poll()
+    println "cookie", echo.Get(12), echo.Len()
+    mut refused := 0
+    repeat echo.Len() - 16 in i:
+        at := 16 + i
+        echo.Set(at, ((echo.Get(at) as int) ^ 4) as u8)
+        sign(echo)
+        b.Feed(echo, 1000 as i64)
+        if b.Status() == sctp.State.New:
+            refused++
+        end
+        echo.Set(at, ((echo.Get(at) as int) ^ 4) as u8)
+    end
+    sign(echo)
+    println "changed cookies refused", refused == echo.Len() - 16
+    b.Feed(echo, 62000 as i64)
+    mut late := b.Poll()
+    println "old cookie", b.Status(), late.Get(12), late.Get(17)
+    a.Feed(late, 62000 as i64)
+    mut again := a.Poll()
+    println "asks again", again.Get(12), a.Status()
+    b.Feed(echo, 2000 as i64)
+    mut ack := b.Poll()
+    println "good cookie", b.Status(), ack.Get(12)
+    b.Feed(echo, 3000 as i64)
+    mut second := b.Poll()
+    println "cookie again", b.Status(), second.Get(12)
+    second.Free()
+    ack.Free()
+    again.Free()
+    late.Free()
+    echo.Free()
+    answer.Free()
+    init.Free()
+    a.Free()
+    b.Free()
+    try never_good()
+end
+
+func sizes() throw:
+    mut a := try sctp.NewAssociation(sctp.Settings {})
+    mut b := try sctp.NewAssociation(sctp.Settings {})
+    mut road := Road {}
+    up := try join(a, b, road, true)
+    mut good := 0
+    each k, n in [1, 2, 3, 4, 1123, 1124, 1125, 2248, 2249, 5000, 70001, 262144]:
+        try say(a, road, k, n, k, k % 2 == 0)
+        try say(b, road, k, n, k + 50, true)
+        travel(a, b, road, 60000, 1, 1)
+        if road.heard_a.Len() == 1 and road.heard_b.Len() == 1:
+            x := road.heard_b.Get(0)
+            y := road.heard_a.Get(0)
+            if x.stream == k and x.ordered == (k % 2 == 0) and is_filled(
+                x.data, n, k
+            ) and y.ordered and y.protocol == 53 as u32 and is_filled(
+                y.data, n, k + 50
+            ):
+                good++
+            end
+        end
+        forget(road.heard_a)
+        forget(road.heard_b)
+    end
+    travel(a, b, road, 1000, 0, 0)
+    println "sizes", up, good, a.Queued(), b.Queued()
+    mut big := filled(262145, 1)
+    try:
+        try a.Send(1, 53 as u32, big, sctp.Delivery {}, road.now)
+    catch e:
+        println "too large", e.kind
+    end
+    big.Free()
+    try:
+        try say(a, road, 1024, 5, 1, true)
+    catch e:
+        println "no such stream", e.kind
+    end
+    road.Free()
+    a.Free()
+    b.Free()
+end
+
+func traffic(road &: Road, count: int): bool throw:
+    mut a := try sctp.NewAssociation(sctp.Settings {})
+    mut b := try sctp.NewAssociation(sctp.Settings {})
+    defer a.Free()
+    defer b.Free()
+    if not (try join(a, b, road, true)):
+        ret false
+    end
+    repeat count in i:
+        try say(a, road, i % 3, 1 + i * 397 % 4000, i, true)
+        try say(b, road, 7, 1 + i * 211 % 1500, i, false)
+    end
+    travel(a, b, road, 900000, count, count)
+    if road.heard_b.Len() != count or road.heard_a.Len() != count:
+        ret false
+    end
+    mut next := Vector {} as Vector<int>
+    defer next.Free()
+    repeat 3 in i:
+        next.Push(i)
+    end
+    repeat count in k:
+        one := road.heard_b.Get(k)
+        i := next.Get(one.stream)
+        if not is_filled(one.data, 1 + i * 397 % 4000, i):
+            ret false
+        end
+        next.Set(one.stream, i + 3)
+    end
+    mut found := 0
+    repeat count in i:
+        repeat count in k:
+            if is_filled(road.heard_a.Get(k).data, 1 + i * 211 % 1500, i):
+                found++
+                break
+            end
+        end
+    end
+    travel(a, b, road, 5000, 0, 0)
+    ret found == count and is_up(a, b) and a.Queued() == 0 and b.Queued() == 0 and
+        road.heard_a.Len() == count and road.heard_b.Len() == count
+end
+
+func weather() throw:
+    mut clean := Road {}
+    println "clean", try traffic(clean, 12), clean.sent > 40
+    mut good := 0
+    repeat 1 to clean.sent in k:
+        mut road := Road { lost_at = k }
+        if try traffic(road, 12):
+            good += road.lost
+        end
+        road.Free()
+    end
+    println "each packet lost once", good == clean.sent
+    clean.Free()
+    mut doubled := Road { twice = true }
+    println "every packet twice", try traffic(doubled, 30)
+    doubled.Free()
+    mut mixed := Road { swap = true }
+    println "out of order", try traffic(mixed, 30)
+    mixed.Free()
+    mut far := Road { delay = 1500 }
+    println "3 seconds round trip", try traffic(far, 30)
+    far.Free()
+    mut storms := 0
+    mut slowest := 0 as i64
+    repeat 8 in k:
+        mut road := Road {
+            chance = 5 + k * 4,
+            seed = 11 + k,
+            swap = true,
+            twice = k % 2 == 0
+        }
+        if try traffic(road, 30):
+            storms++
+        end
+        slowest = road.now > slowest ? road.now : slowest
+        road.Free()
+    end
+    println "random loss up to 33 percent", storms, slowest < 120000
+end
+
+func partial() throw:
+    mut a := try sctp.NewAssociation(sctp.Settings {})
+    mut b := try sctp.NewAssociation(sctp.Settings {})
+    mut road := Road {}
+    up := try join(a, b, road, true)
+    mut d := filled(3000, 9)
+    road.cut_a = true
+    try a.Send(1, 53 as u32, d, sctp.Delivery { retransmits = 0 }, road.now)
+    try a.Send(2, 53 as u32, d, sctp.Delivery { ordered = false, lifetime = 500 }, road.now)
+    travel(a, b, road, 300, 0, 0)
+    road.cut_a = false
+    try a.Send(1, 53 as u32, d, sctp.Delivery {}, road.now)
+    travel(a, b, road, 30000, 0, 1)
+    travel(a, b, road, 1000, 0, 0)
+    println "given up", up, road.heard_b.Len(), road.heard_b.Get(0).stream, a.Queued()
+    forget(road.heard_b)
+    mut big := filled(200000, 4)
+    try a.Send(1, 53 as u32, big, sctp.Delivery { lifetime = 60 }, road.now)
+    try say(a, road, 1, 10, 3, true)
+    travel(a, b, road, 30000, 0, 1)
+    travel(a, b, road, 5000, 0, 0)
+    println "half sent and given up",
+        road.heard_b.Len(),
+        is_filled(road.heard_b.Get(0).data, 10, 3),
+        a.Queued(),
+        is_up(a, b)
+    forget(road.heard_b)
+    road.chance = 20
+    repeat 60 in i:
+        try a.Send(
+            i % 4, 53 as u32, d, sctp.Delivery { ordered = i % 2 == 0, retransmits = 0 }, road.now
+        )
+        travel(a, b, road, 40, 0, 0)
+    end
+    travel(a, b, road, 120000, 0, 0)
+    road.chance = 0
+    travel(a, b, road, 60000, 0, 0)
+    arrived := road.heard_b.Len()
+    lost := 60 - arrived
+    mut whole := 0
+    repeat arrived in i:
+        if is_filled(road.heard_b.Get(i).data, 3000, 9):
+            whole++
+        end
+    end
+    println "sent once", arrived > 5, lost > 5, whole == arrived, a.Queued(), is_up(a, b)
+    big.Free()
+    d.Free()
+    road.Free()
+    a.Free()
+    b.Free()
+end
+
+func resets() throw:
+    mut clean := Road {}
+    println "reset", try reset_run(clean)
+    mut good := 0
+    repeat 1 to clean.sent in k:
+        mut road := Road { lost_at = k }
+        if try reset_run(road):
+            good += road.lost
+        end
+        road.Free()
+    end
+    println "reset with each packet lost once", good == clean.sent
+    clean.Free()
+end
+
+func reset_run(road &: Road): bool throw:
+    mut a := try sctp.NewAssociation(sctp.Settings {})
+    mut b := try sctp.NewAssociation(sctp.Settings {})
+    defer a.Free()
+    defer b.Free()
+    if not (try join(a, b, road, false)):
+        ret false
+    end
+    repeat 3 in i:
+        try say(a, road, 5, 2500, i, true)
+    end
+    try a.ResetStream(5, road.now)
+    mut closed := false
+    try:
+        try say(a, road, 5, 5, 1, true)
+    catch e:
+        closed = e.kind == ErrorKind.Unavailable
+    end
+    travel(a, b, road, 60000, 1, 4)
+    if road.heard_a.Len() != 1 or road.heard_b.Len() != 4 or
+        road.heard_a.Get(0).kind != sctp.EventKind.ResetDone or
+        road.heard_b.Get(3).kind != sctp.EventKind.PeerReset or road.heard_b.Get(3).stream != 5:
+        ret false
+    end
+    try say(a, road, 5, 40, 8, true)
+    travel(a, b, road, 60000, 1, 5)
+    ret closed and road.heard_b.Len() == 5 and is_filled(road.heard_b.Get(4).data, 40, 8)
+end
+
+func slow_reader() throw:
+    mut a := try sctp.NewAssociation(sctp.Settings { send_buffer = 4194304 })
+    mut b := try sctp.NewAssociation(sctp.Settings { max_message = 30000, receive_buffer = 65536 })
+    mut road := Road {}
+    up := try join(a, b, road, true)
+    road.deaf = true
+    repeat 10 in i:
+        try say(a, road, 1, 30000, i, true)
+    end
+    travel(a, b, road, 200000, 0, 0)
+    left := a.Queued()
+    println "nobody reads", up, left > 200000, left < 300000, is_up(a, b)
+    road.deaf = false
+    travel(a, b, road, 200000, 0, 10)
+    mut good := 0
+    repeat road.heard_b.Len() in i:
+        if is_filled(road.heard_b.Get(i).data, 30000, i):
+            good++
+        end
+    end
+    travel(a, b, road, 1000, 0, 0)
+    println "reads again", good, a.Queued()
+    road.cut_a = true
+    mut accepted := 0
+    try:
+        repeat 1000 in i:
+            try say(a, road, 1, 100000, i, true)
+            accepted++
+        end
+    catch e:
+        println "full", accepted, e.kind
+    end
+    road.Free()
+    a.Free()
+    b.Free()
+end
+
+func idle() throw:
+    mut a := try sctp.NewAssociation(sctp.Settings {})
+    mut b := try sctp.NewAssociation(sctp.Settings {})
+    mut road := Road {}
+    up := try join(a, b, road, true)
+    before := road.sent
+    travel(a, b, road, 600000, 0, 0)
+    println "ten quiet minutes", up, is_up(a, b), road.sent - before > 30, road.sent - before < 100
+    road.cut_b = true
+    travel(a, b, road, 1200000, 0, 0)
+    println "answers stop", a.Status(), a.Reason()
+    road.Free()
+    a.Free()
+    b.Free()
+end
+
+func leave_run(road &: Road, both: bool): bool throw:
+    mut a := try sctp.NewAssociation(sctp.Settings {})
+    mut b := try sctp.NewAssociation(sctp.Settings {})
+    defer a.Free()
+    defer b.Free()
+    if not (try join(a, b, road, false)):
+        ret false
+    end
+    repeat 3 in i:
+        try say(a, road, 1, 4000, i, true)
+        try say(b, road, 1, 4000, i, true)
+    end
+    a.Shutdown(road.now)
+    if both:
+        b.Shutdown(road.now)
+    end
+    mut refused := false
+    try:
+        try say(a, road, 1, 5, 1, true)
+    catch e:
+        refused = e.kind == ErrorKind.Unavailable
+    end
+    travel(a, b, road, 900000, 0, 0)
+    ret refused and road.heard_a.Len() == 3 and road.heard_b.Len() == 3 and
+        a.Status() == sctp.State.Closed and b.Status() == sctp.State.Closed and a.Deadline() < 0 and
+        b.Deadline() < 0
+end
+
+func leaving() throw:
+    repeat 2 in both:
+        mut clean := Road {}
+        println "shutdown", try leave_run(clean, both == 1)
+        mut good := 0
+        repeat 1 to clean.sent in k:
+            mut road := Road { lost_at = k }
+            if try leave_run(road, both == 1):
+                good += road.lost
+            end
+            road.Free()
+        end
+        println "shutdown with each packet lost once", good == clean.sent
+        clean.Free()
+    end
+    mut a := try sctp.NewAssociation(sctp.Settings {})
+    mut b := try sctp.NewAssociation(sctp.Settings {})
+    mut road := Road {}
+    up := try join(a, b, road, true)
+    try say(a, road, 1, 100000, 1, true)
+    a.Abort()
+    travel(a, b, road, 1000, 0, 0)
+    println "abort", up, a.Status(), b.Status(), b.Reason(), a.Queued()
+    road.Free()
+    a.Free()
+    b.Free()
+end
+
+func last_packet(t &: Bench): Vector<u8>:
+    mut keep := Vector {} as Vector<u8>
+    mut one := t.b.Poll()
+    until one.Len() > 0:
+        keep.Free()
+        keep = one
+        one = t.b.Poll()
+    end
+    ret keep
+end
+
+func hostile() throw:
+    mut t := Bench {}
+    try t.Open()
+    t.Data(0, 3, 1, 0, 10)
+    t.Data(2, 3, 1, 2, 10)
+    mut ack := last_packet(t)
+    println "gap answer",
+        ack.Get(12),
+        number(ack, 16, 4) == t.tsn,
+        number(ack, 24, 2),
+        number(ack, 28, 2),
+        number(ack, 30, 2)
+    ack.Free()
+    t.Data(9000, 3, 1, 3, 10)
+    t.Data(3, 3, 5000, 0, 10)
+    mut refusal := last_packet(t)
+    println "no such stream", refusal.Get(12), number(refusal, 16, 2), number(refusal, 20, 2)
+    refusal.Free()
+    repeat 3000 in i:
+        t.Data(10 + i * 2, 7, 1, 0, 1)
+    end
+    println "gaps stay small", t.Drain() <= sctp.PACKET_SIZE, t.b.Status()
+    t.b.Free()
+
+    try t.Open()
+    repeat 40 in i:
+        t.Data(i, i == 0 ? 2 : 0, 1, 0, 1000)
+    end
+    println "message without end", t.b.Status(), t.b.Reason()
+    t.b.Free()
+
+    try t.Open()
+    repeat 3000 in i:
+        t.Data(i, 2, 1, i, 100)
+    end
+    mut window := last_packet(t)
+    println "pieces that never end", t.b.Status(), number(window, 20, 4)
+    window.Free()
+    t.b.Free()
+
+    try t.Open()
+    t.Data(0, 3, 1, 0, 0)
+    println "no data inside", t.b.Status(), t.b.Reason()
+    t.b.Free()
+
+    try t.Open()
+    repeat 5000:
+        mut beat := unhex("0400000c0001000801020304")
+        t.Give(beat)
+    end
+    mut kept := 0
+    mut one := t.b.Poll()
+    until one.Len() > 0:
+        kept++
+        one.Free()
+        one = t.b.Poll()
+    end
+    println "heartbeats nobody sends", kept <= 1200, t.b.Status()
+    mut odd := unhex("3f000004")
+    t.Give(odd)
+    println "unknown chunk", t.Drain()
+    mut told := unhex("ff00000801020304")
+    t.Give(told)
+    mut report := last_packet(t)
+    println "unknown chunk reported", report.Get(12), number(report, 16, 2), report.Len()
+    report.Free()
+    repeat 6000 in i:
+        mut r := unhex("82000016000d0012")
+        put(r, (t.tsn + (i as i64)) & (0xFFFFFFFF as i64), 4)
+        put(r, 0 as i64, 4)
+        put(r, (t.tsn + (0xFFFFFFFF as i64)) & (0xFFFFFFFF as i64), 4)
+        put(r, 3 as i64, 2)
+        t.Give(r)
+        t.Drain()
+    end
+    mut count := 0
+    mut seen := t.b.Read()
+    until seen.kind != sctp.EventKind.Nothing:
+        count++
+        seen = t.b.Read()
+    end
+    println "resets without end", count, t.b.Status()
+    t.b.Free()
+end
+
+func announce(t &: Bench, offset: int, streams: int[], numbers: int[]):
+    mut e := Vector {} as Vector<u8>
+    put(e, 192 as i64, 1)
+    put(e, 0 as i64, 1)
+    put(e, (8 + streams.Len() * 4) as i64, 2)
+    put(e, (t.tsn + (offset as i64)) & (0xFFFFFFFF as i64), 4)
+    each i, stream in streams:
+        put(e, stream as i64, 2)
+        put(e, numbers[i] as i64, 2)
+    end
+    t.Give(e)
+end
+
+func sizes_read(t &: Bench, stream: int): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    mut one := t.b.Read()
+    until one.kind != sctp.EventKind.Nothing:
+        if one.kind == sctp.EventKind.Message:
+            out.Push(one.stream == stream or stream < 0 ? one.data.Len() : -1)
+        end
+        one.Free()
+        one = t.b.Read()
+    end
+    ret out
+end
+
+func falls(list &: Vector<int>, first: int, n: int): bool:
+    mut good := list.Len() >= first + n
+    repeat n in i:
+        good = good and (i == 0 or list.Get(first + i) == list.Get(first + i - 1) - 3)
+    end
+    ret good
+end
+
+func scattered() throw:
+    mut t := Bench {}
+    try t.Open()
+    repeat 30 in i:
+        t.Data(30 - i, 3, 1 + i % 3, 10 - i / 3, 10 + i)
+    end
+    t.Data(31, 3, 1, 5, 99)
+    mut none := sizes_read(t, -1)
+    announce(t, 0, [1, 2], [4, 0])
+    mut two := sizes_read(t, -1)
+    t.Data(32, 3, 3, 0, 42)
+    mut third := sizes_read(t, 3)
+    println "numbers backwards",
+        none.Len(),
+        two.Len(),
+        falls(two, 0, 10),
+        falls(two, 10, 10),
+        third.Len(),
+        falls(third, 0, 11)
+    none.Free()
+    two.Free()
+    third.Free()
+    repeat 60 in i:
+        at := i * 37 % 60
+        t.Data(33 + at, at == 0 ? 2 : (at == 59 ? 1 : 0), 4, 0, 100)
+    end
+    mut whole := sizes_read(t, 4)
+    println "pieces in any order", whole.Len(), whole.Get(0)
+    whole.Free()
+    repeat 7 in i:
+        t.Data(100 - i, 0, 4, 1, 100)
+    end
+    announce(t, 97, [4], [1])
+    t.Data(101, 1, 4, 1, 100)
+    repeat 3 in i:
+        t.Data(104 - i, i == 2 ? 2 : (i == 0 ? 1 : 0), 4, 2, 50)
+    end
+    mut after := sizes_read(t, 4)
+    println "cut message", after.Len(), after.Get(0), t.b.Status()
+    after.Free()
+    t.b.Free()
+end
+
+func quickest(t &: Bench): i64:
+    mut best := -1 as i64
+    repeat 5 in i:
+        mut e := Vector {} as Vector<u8>
+        put(e, 130 as i64, 1)
+        put(e, 0 as i64, 1)
+        put(e, 1940 as i64, 2)
+        put(e, 13 as i64, 2)
+        put(e, 1936 as i64, 2)
+        put(e, (t.tsn + (i as i64)) & (0xFFFFFFFF as i64), 4)
+        put(e, 0 as i64, 4)
+        put(e, t.tsn, 4)
+        repeat 960:
+            put(e, 9 as i64, 2)
+        end
+        mut d := t.Packed(e)
+        begun := time.MonoMicros()
+        t.b.Feed(d, t.now)
+        took := time.MonoMicros() - begun
+        best = best < 0 or took < best ? took : best
+        d.Free()
+        t.Drain()
+        mut heard := sizes_read(t, -1)
+        heard.Free()
+    end
+    ret best
+end
+
+func work() throw:
+    mut empty := Bench { room = 1048576 }
+    try empty.Open()
+    empty.Data(0, 3, 1, 1, 1)
+    mut full := Bench { room = 1048576 }
+    try full.Open()
+    repeat 8000 in i:
+        full.Data(i, 3, 1, i + 1, 1)
+        if i % 64 == 0:
+            full.Drain()
+        end
+    end
+    few := quickest(empty)
+    many := quickest(full)
+    println "work stays small", many < few * 30 + 20000, full.b.Status()
+    empty.b.Free()
+    full.b.Free()
+end
+
+func harm(x: int, way: int): int:
+    if way == 1:
+        ret 0
+    end
+    if way == 2:
+        ret 255
+    end
+    if way == 3:
+        ret x ^ 128
+    end
+    if way == 4:
+        ret (x + 4) & 255
+    end
+    ret way == 0 ? x ^ 1 : x
+end
+
+func damaged() throw:
+    mut kinds := Vector {} as Vector<str>
+    kinds.Push(
+        "00030018000000000001000000000035aabbccdd11223344"
+    )
+    kinds.Push("0300001c0000000000010000000200010001000200050009000000010000")
+    kinds.Push("0100002855b964a50002000004000800e86d1030c00000048008000682c0000000070008")
+    kinds.Push("c000001000000005000100030002000400")
+    kinds.Push("82000020000d00160000000100000000000000050001000200030010000c00000001")
+    kinds.Push("040000140001001001020304050607080910111213")
+    kinds.Push("07000008000000000a000010aabbccddeeff00112233")
+    kinds.Push("09000010000600080102030405060708")
+    mut fed := 0
+    each text in kinds:
+        mut base := unhex(text)
+        repeat base.Len() in at:
+            repeat 6 in way:
+                mut t := Bench {}
+                if at % 8 == 0 or way == 0:
+                    try t.Open()
+                else:
+                    continue
+                end
+                mut e := Vector {} as Vector<u8>
+                repeat way == 5 ? at : base.Len() in i:
+                    x := base.Get(i) as int
+                    e.Push((i == at ? harm(x, way) : x) as u8)
+                end
+                if e.Len() < 4:
+                    put(e, 0 as i64, 4)
+                end
+                t.Give(e)
+                fed++
+                t.Drain()
+                t.b.Tick(t.now + (70000 as i64))
+                t.Drain()
+                t.b.Free()
+            end
+        end
+        base.Free()
+    end
+    kinds.Free()
+    println "damaged chunks", fed > 300
+    mut a := try sctp.NewAssociation(sctp.Settings {})
+    mut init := published()
+    repeat init.Len() in n:
+        mut cut := Vector {} as Vector<u8>
+        repeat n in i:
+            cut.Push(init.Get(i))
+        end
+        if n >= 12:
+            sign(cut)
+        end
+        a.Feed(cut, 1000 as i64)
+        cut.Free()
+    end
+    init.Free()
+    println "cut packets", a.Status()
+    a.Free()
+end
+
+func settings():
+    mut refused := 0
+    repeat 8 in i:
+        mut s := sctp.Settings {}
+        if i == 0:
+            s.local_port = 0
+        else i == 1:
+            s.remote_port = 70000
+        else i == 2:
+            s.streams = 0
+        else i == 3:
+            s.streams = 65536
+        else i == 4:
+            s.max_message = 0
+        else i == 5:
+            s.max_message = 800000
+        else i == 6:
+            s.receive_buffer = 100
+        else:
+            s.send_buffer = 1000
+        end
+        try:
+            mut a := try sctp.NewAssociation(s)
+            a.Free()
+        catch e:
+            if e.kind == ErrorKind.InvalidArgument:
+                refused++
+            end
+        end
+    end
+    println "bad settings", refused
+end
+
+func early() throw:
+    mut a := try sctp.NewAssociation(sctp.Settings {})
+    mut road := Road {}
+    try:
+        try say(a, road, 1, 5, 1, true)
+    catch e:
+        println "send early", e.kind
+    end
+    try:
+        try a.ResetStream(1, road.now)
+    catch e:
+        println "reset early", e.kind
+    end
+    try a.Connect(road.now)
+    try:
+        try a.Connect(road.now)
+    catch e:
+        println "connect twice", e.kind
+    end
+    a.Shutdown(road.now)
+    println "shut early", a.Status(), a.Deadline()
+    road.Free()
+    a.Free()
+end
+
+func main:
+    try:
+        vectors()
+        try packet()
+        try opening()
+        try opening_lost()
+        try cookies()
+        try sizes()
+        try weather()
+        try partial()
+        try resets()
+        try slow_reader()
+        try idle()
+        try leaving()
+        try hostile()
+        try scattered()
+        try work()
+        try damaged()
+        settings()
+        try early()
+    catch e:
+        println "failed", e.kind, e.message
+    end
+end

@@ -113,6 +113,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `lang` and `dir` written in a route component now set `<html lang dir>` of that page in a server render, in a prerendered page and after a client navigation (and go back to the page values on the next route). They were accepted and dropped. Part of #5938.
 - The test client of an API project can send headers: `api.CallWith(method, path, body, lang, headers)` and `api.CallRpcWith(method, params, lang, headers)` take a list of names and values, so routes behind a guard can be tested with `Authorization` or any other header.
 - In an API project, a message written for a validated type, such as `"Price.range"` in `[messages]`, is used for every field of that type. Before, the key was accepted but never read.
 - A folder of `routes/` named `build`, `dist`, `out`, `target`, `vendor`, `test`, `tests` or `__tests__` is a route like any other, so `/vendor/items` answers and `"/vendor" = ["session"]` in `[middleware]` finds it. Before, such a folder was skipped without a message. Folders that start with a dot and `node_modules` are still skipped.

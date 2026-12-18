@@ -123,6 +123,10 @@ compiler/mobile/host/ios/feature_<name>.m
 - Reuse the shared bridges where they exist (`std/os/dbus` on Linux, the
   Objective-C runtime on macOS, Win32/WinRT on Windows) instead of binding the
   same system API again in each package.
+- Desktop systems post no host events. A backend that has to be read or fed
+  regularly calls `device.Watch(ms, ready)` while it runs and
+  `device.Unwatch(id)` when it stops; `gui.ui` then calls the listeners each
+  time `ready` returns true. See `std/device/sound/linux.salam`.
 - A desktop target with no backend yet uses `none.salam` and reports
   `IsSupported() == false`.
 - When most of the desktop code is the same on the three systems, put the

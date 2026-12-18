@@ -756,7 +756,7 @@ if uses_host_call salam_host_notify; then
     declare_permission POST_NOTIFICATIONS
 fi
 BLUETOOTH=0
-if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan; then
+if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan || uses_host_call salam_host_ble_connect; then
     BLUETOOTH=1
 fi
 if uses_host_call salam_host_contacts; then
@@ -765,6 +765,12 @@ fi
 if uses_host_call salam_host_sensor_start; then
     declare_permission ACTIVITY_RECOGNITION
     declare_permission HIGH_SAMPLING_RATE_SENSORS
+fi
+if uses_host_call salam_host_audio_capture_start; then
+    declare_permission RECORD_AUDIO
+fi
+if uses_host_call salam_host_audio_capture_start || uses_host_call salam_host_audio_play_start; then
+    declare_permission MODIFY_AUDIO_SETTINGS
 fi
 for name in $PERMS; do
     case $name in

@@ -420,7 +420,8 @@ if uses_host_call salam_host_contacts || wants_permission contacts; then
     HOST_LIBS="$HOST_LIBS -framework Contacts"
     HOST_FWS="$HOST_FWS Contacts"
 fi
-if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan || wants_permission bluetooth; then
+if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan || uses_host_call salam_host_ble_connect ||
+    wants_permission bluetooth; then
     BLUETOOTH=1
     HOST_DEFS="$HOST_DEFS -DSALAM_HOST_BLUETOOTH=1"
     HOST_LIBS="$HOST_LIBS -framework CoreBluetooth"
@@ -496,6 +497,9 @@ add_category() {
     USAGE_KEYS="$USAGE_KEYS
     <key>LSApplicationCategoryType</key><string>public.app-category.$1</string>"
 }
+if uses_host_call salam_host_audio_capture_start; then
+    add_usage NSMicrophoneUsageDescription "$NAME uses the microphone."
+fi
 if uses_host_call salam_host_auth_request; then
     add_usage NSFaceIDUsageDescription "$NAME uses Face ID to confirm it is you."
 fi
@@ -506,7 +510,7 @@ if [ "$SENSOR" = 1 ]; then
     add_usage NSMotionUsageDescription "$NAME reads the motion sensors and counts steps."
 fi
 if [ "$BLUETOOTH" = 1 ]; then
-    add_usage NSBluetoothAlwaysUsageDescription "$NAME uses Bluetooth to find nearby devices."
+    add_usage NSBluetoothAlwaysUsageDescription "$NAME uses Bluetooth to find and connect to nearby devices."
 fi
 for name in $PERMS; do
     case $name in

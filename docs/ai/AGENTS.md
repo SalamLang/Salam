@@ -789,6 +789,22 @@ header/title/content/footer`, `badge`, `alert`, `input`, `switch`, `select`,
 Docs: `docs/design/DESIGN_SYSTEMS.md`, `NATIVE_UI.md`, `MOBILE.md`, SKILL.md
 section 9.
 
+Phone apps need no Android Studio, SDK, NDK, JDK or Gradle: a Salam release folder
+is enough on Linux, macOS and Windows. `salam build --platform=android p.salam -o out`
+writes a signed `app.apk`; options come after `--` (`--abi`, `--min-sdk` 14 or newer,
+`--icon`, `--permission`, `--size`, `--aab --key K.pem --cert C.pem` for Google Play,
+`--new-key DIR` for a key, `--dry-run`) or in the `[app]`, `[android]` and `[ios]`
+tables of `salam.toml`. iOS: `salam build --platform=ios p.salam -o out -- --ipa`
+works without a Mac or Xcode (iOS 14 or newer, signing with `--key`, `--cert` and
+`--profile` from Apple's site, `--new-key DIR` for the key and the request); the
+simulator and the App Store need a Mac with Xcode. Phone features (share, haptics,
+permissions, notifications, location, photos, secure storage, links, biometrics,
+contacts, Bluetooth) are `import gui.device`; they return false or empty where a
+system lacks them. Lessons, English and Persian: `/learn/phone-apps/`,
+`/learn/phone-android/`, `/learn/phone-ios/`, `/learn/phone-ios-signing/`,
+`/learn/phone-settings/`, `/learn/phone-device/`, `/learn/phone-page/`,
+`/learn/phone-testing/`.
+
 Every row that an `each` renders in a `page:` or `component` needs `key = ...`
 (Persian `کلید`) built from the loop's item or index: on the row element or on
 the component use, in every `if`/`else` branch, for every row of a turn, and in

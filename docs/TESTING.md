@@ -253,6 +253,7 @@ files. Read the diff before you commit it.
 | `--update` | Rewrite `.out`, `.err` and `// EXPECT:` lines from the actual output (see Golden files) |
 | `--verbose` | Also print the `=== RUN` and `--- PASS` lines and the output of passing tests and programs |
 | `--bench` | Run the `bench_` functions instead of the tests and print `ns/op` for each (see Benchmarks) |
+| `--benchmem` | Run the benchmarks and also print bytes and allocations per op (see Benchmarks) |
 | `--benchtime=DURATION` | With `--bench`, run each benchmark for about this long (`2s`, `500ms`, `1.5s`; default `100ms`) |
 | `--fuzz=NAME` | Fuzz the one `fuzz_` function whose name matches `NAME` (same patterns as `--run`) with generated inputs (see Fuzz tests) |
 | `--fuzztime=DURATION` | With `--fuzz`, stop after about this long (default `10s`) |
@@ -619,6 +620,27 @@ visible. `--run=NAME` picks benchmarks by name and
 `--format=teamcity` also emits a `buildStatisticValue` message per benchmark.
 Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
 (`vm`, `tree`) run the same code much slower.
+
+`--benchmem` runs the benchmarks (it implies `--bench`) and adds the memory one
+iteration asks for, rounded down, to each line:
+
+```
+bench bench_join: 41.7 ns/op (2097152 runs), 64 B/op, 1 allocs/op
+```
+
+`Loop` and `BenchReset` leave the setup out of these numbers as well, and
+`--format=teamcity` emits them as two more `buildStatisticValue` messages.
+
+- The count is built into the test program only with `--benchmem`, so other runs
+  pay nothing. Compare times from runs without it.
+- It counts what goes through `std/mem`: strings, `new`, closures, `Vector`,
+  `HashMap` and calls such as `mem.Allocate`. Memory that a foreign C function
+  or an `extern` call to `malloc` takes is not seen.
+- A reallocation counts as one allocation of the new size, and memory that is
+  freed again still counts.
+- The counters are not atomic. In a benchmark that allocates on several threads
+  the numbers are approximate.
+- The interpreters (`--backend=vm` and `tree`) and `--leaks` refuse it.
 
 ## Fuzz tests: `fuzz_` functions
 

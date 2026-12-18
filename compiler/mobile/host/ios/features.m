@@ -11,6 +11,7 @@
 #include "feature_gamepad.m"
 #include "feature_haptic.m"
 #include "feature_media.m"
+#include "feature_nfc.m"
 #include "feature_sensor.m"
 #include "feature_session.m"
 #endif

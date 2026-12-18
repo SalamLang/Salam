@@ -165,7 +165,9 @@ if [ "$lang" = fa ]; then
     echo "ok"
     exit 0
 fi
-rich='"lines":[{"title":"a","unit":"box","extras":[{"key":"k","note":"n","marks":["m","o"]},{"key":""}]},{"title":"b"}],"tags":["x","","z"],"sizes":[1,2,3,4,5,6],"labels":{"a":"1","b":""},"places":{"home":{"city":"Yazd"},"work":{}},"address":{"street":"s"},"comment":"c","other":{"city":"Qom"}'
+rich='"lines":[{"title":"a","unit":"box","extras":[{"key":"k","note":"n","marks":["m","o"]},{"key":""}]},{"title":"b"}],'
+rich=$rich'"tags":["x","","z"],"sizes":[1,2,3,4,5,6],"labels":{"a":"1","b":""},'
+rich=$rich'"places":{"home":{"city":"Yazd"},"work":{}},"address":{"street":"s"},"comment":"c","other":{"city":"Qom"}'
 expect='"lines":2,"units":"box kg ","tags":["x","","z"],"sizes":6,"labels":2,"city":"Tehran","comment":"c"'
 kind "rich" 200 POST /orders "{\"name\":\"n\",$rich}"
 expect='"name":"grown","lines":2,"units":"box kg ","tags":["x","","z","more"],"sizes":7,"labels":3'

@@ -28,8 +28,10 @@ static CHHapticEngine *haptic_start_engine(void)
         e.playsHapticsOnly = YES;
         e.autoShutdownEnabled = YES;
         e.resetHandler = ^{
-            haptic_player = nil;
-            [(CHHapticEngine *)haptic_engine startAndReturnError:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                haptic_player = nil;
+                [(CHHapticEngine *)haptic_engine startAndReturnError:nil];
+            });
         };
         haptic_engine = e;
     }
@@ -158,7 +160,7 @@ static void haptic_impact(UIImpactFeedbackStyle style, double delay)
 
 int salam_host_haptic_effect(int kind)
 {
-    if (salam_host_haptic_caps() == 0) {
+    if (!salam_host_haptic_stop()) {
         return 0;
     }
     switch (kind) {

@@ -20,6 +20,7 @@ object Haptic {
         VibrationEffect.Composition.PRIMITIVE_THUD
     )
 
+    @Volatile
     private var looping = false
     private var lifecycle: android.app.Application.ActivityLifecycleCallbacks? = null
 

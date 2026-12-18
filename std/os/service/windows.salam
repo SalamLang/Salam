@@ -1,0 +1,171 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package service
+
+import mem
+
+if SALAM_OS_WINDOWS:
+    extern:
+        func LoadLibraryW(name: void*): void*
+        func GetProcAddress(module: void*, name: str): void*
+        func MultiByteToWideChar(
+            code_page: u32, flags: u32, mb_str: str, mb_len: i32, wide_buf: void*, wide_len: i32
+        ): i32
+    end
+
+    mut _scm_library := null as void*
+
+    func _scm_wide(text: str): void*:
+        n := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1, null, 0)
+        buf := mem.MustAllocateZeroed(((n + 1) as u64) * (2 as u64))
+        _n := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1, buf, n)
+        ret buf
+    end
+
+    func _scm_call(name: str): void*:
+        if _scm_library == null:
+            file := _scm_wide("advapi32.dll")
+            _scm_library = LoadLibraryW(file)
+            mem.Free(file)
+        end
+        if _scm_library == null:
+            ret null
+        end
+        ret GetProcAddress(_scm_library, name)
+    end
+
+    func _scm_close(handle: void*):
+        if handle != null:
+            run := _scm_call("CloseServiceHandle") as extern stdcall func (void*) int
+            _r := run(handle)
+        end
+    end
+
+    func _scm_manager(access: u32): void*:
+        found := _scm_call("OpenSCManagerW")
+        if found == null:
+            ret null
+        end
+        run := found as extern stdcall func (void*, void*, u32) void*
+        ret run(null, null, access)
+    end
+
+    func _scm_open(id: str, access: u32): void*:
+        manager := _scm_manager(1 as u32)
+        if manager == null:
+            ret null
+        end
+        name := _scm_wide(id)
+        run := _scm_call("OpenServiceW") as extern stdcall func (void*, void*, u32) void*
+        service := run(manager, name, access)
+        mem.Free(name)
+        _scm_close(manager)
+        ret service
+    end
+
+    func _scm_create(id: str, line: str): bool:
+        manager := _scm_manager(2 as u32)
+        if manager == null:
+            ret false
+        end
+        name := _scm_wide(id)
+        command := _scm_wide(line)
+        run := _scm_call("CreateServiceW") as extern stdcall func (
+            void*,
+            void*,
+            void*,
+            u32,
+            u32,
+            u32,
+            u32,
+            void*,
+            void*,
+            void*,
+            void*,
+            void*,
+            void*
+        ) void*
+        service := run(
+            manager,
+            name,
+            name,
+            0xF01FF as u32,
+            16 as u32,
+            2 as u32,
+            1 as u32,
+            command,
+            null,
+            null,
+            null,
+            null,
+            null
+        )
+        mem.Free(name)
+        mem.Free(command)
+        _scm_close(service)
+        _scm_close(manager)
+        ret service != null
+    end
+
+    func _scm_delete(id: str): bool:
+        service := _scm_open(id, 0x10000 as u32)
+        if service == null:
+            ret false
+        end
+        run := _scm_call("DeleteService") as extern stdcall func (void*) int
+        done := run(service) != 0
+        _scm_close(service)
+        ret done
+    end
+
+    func _scm_start(id: str): bool:
+        service := _scm_open(id, 16 as u32)
+        if service == null:
+            ret false
+        end
+        run := _scm_call("StartServiceW") as extern stdcall func (void*, u32, void*) int
+        done := run(service, 0 as u32, null) != 0
+        _scm_close(service)
+        ret done
+    end
+
+    func _scm_stop(id: str): bool:
+        service := _scm_open(id, 32 as u32)
+        if service == null:
+            ret false
+        end
+        report := mem.MustAllocateZeroed(64 as u64)
+        run := _scm_call("ControlService") as extern stdcall func (void*, u32, void*) int
+        done := run(service, 1 as u32, report) != 0
+        mem.Free(report)
+        _scm_close(service)
+        ret done
+    end
+
+    func _scm_state(id: str): int:
+        service := _scm_open(id, 4 as u32)
+        if service == null:
+            ret -1
+        end
+        report := mem.MustAllocateZeroed(64 as u64)
+        run := _scm_call("QueryServiceStatus") as extern stdcall func (void*, void*) int
+        mut state := 0
+        if run(service, report) != 0:
+            state = (report as u32*)[1] as int
+        end
+        mem.Free(report)
+        _scm_close(service)
+        ret state
+    end
+end

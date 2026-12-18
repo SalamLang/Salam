@@ -575,6 +575,15 @@ mkdir want
 printf '// EXPECT-CODE: E060\nfunc main:\n    unused := 1\nend\n' >want/code_test.salam
 printf '// EXPECT-EXIT: 2\nfunc main:\n    ret 3\nend\n' >want/exit_test.salam
 step test want
+mkdir tr
+printf 'import testing\n\nfunc test_sum():\n    testing.AssertEqInt(1 + 1, 2)\nend\n' >tr/sum_test.salam
+printf 'func helper(): int:\n    ret 1\nend\n' >tr/helper.salam
+step translate fa tr/sum_test.salam
+cat tr/sum_test.fa.salam
+step check tr/sum_test.fa.salam
+step test tr/sum_test.fa.salam --verbose
+step check tr/helper.salam
+step run tr/sum_test.fa.salam
 echo "== test --help"
 "$salam" test --help >"$work/out.txt" 2>&1
 echo "exit $?"

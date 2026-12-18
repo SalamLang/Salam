@@ -21,6 +21,7 @@ import env
 import fs.dir
 import fs
 import fs.path
+import os.process
 import os.temp
 import chan
 
@@ -52,52 +53,17 @@ func _is_unsafe(a: str): bool:
     ret false
 end
 
-func _quote(a: str): str:
-    ret "\"".Concat(a).Concat("\"")
-end
-
-if SALAM_OS_WINDOWS:
-    func _shell_wrap(line: str): str: ret "\"".Concat(line).Concat("\"") end
-    func _cd_prefix(dir_path: str): str: ret "cd /d ".Concat(_quote(dir_path)).Concat(" && ") end
-else:
-    func _shell_wrap(line: str): str: ret line end
-    func _cd_prefix(dir_path: str): str: ret "cd ".Concat(_quote(dir_path)).Concat(" && ") end
-end
-
-func _cmdline(
-    work: str, exe: str, args: Vector<str>, in_path: str, out_path: str, err_path: str, limit_s: int
-): str:
-    mut sb := str.NewBuilder()
-    defer str.BufFree(sb)
-    if work.Len() > 0 and SafeArg(work): str.BufAppend(sb, _cd_prefix(work)) end
-    if not SALAM_OS_WINDOWS and env.GetOr("SALAM_STD", "").Len() == 0:
+func _command(work: str, exe: str, args: Vector<str>): process.Command:
+    mut c := process.NewCommand(exe)
+    if work.Len() > 0 and SafeArg(work): c.cwd = work end
+    if env.GetOr("SALAM_STD", "").Len() == 0:
         std_dir := StdRoot()
-        if os.IsDir(std_dir) and SafeArg(std_dir):
-            str.BufAppend(sb, "SALAM_STD=")
-            str.BufAppend(sb, _quote(std_dir))
-            str.BufAppend(sb, " ")
-        end
+        if os.IsDir(std_dir) and SafeArg(std_dir): c.Env("SALAM_STD", std_dir) end
     end
-    if limit_s > 0 and not SALAM_OS_WINDOWS:
-        str.BufAppend(sb, "timeout -k 5 ")
-        str.BufAppend(sb, str.FromInt(limit_s))
-        str.BufAppend(sb, " ")
+    each a in args:
+        c.Arg(a)
     end
-    str.BufAppend(sb, _quote(exe))
-    mut i := 0
-    until i < args.Len():
-        str.BufAppend(sb, " ")
-        str.BufAppend(sb, _quote(args.Get(i)))
-        i++
-    end
-    str.BufAppend(sb, " <")
-    str.BufAppend(sb, _quote(in_path))
-    str.BufAppend(sb, " >")
-    str.BufAppend(sb, _quote(out_path))
-    str.BufAppend(sb, " 2>")
-    str.BufAppend(sb, _quote(err_path))
-    line := str.BufStr(sb)
-    ret line
+    ret c
 end
 
 func _reject(reason: str): Outcome:
@@ -299,28 +265,20 @@ pub func RunWith(work: str, args: Vector<str>, input_text: str, limit_s: int): O
     end
 
     if g_hosted: g_slots.Send(1) end
-    in_path := temp.File()
-    fs.WriteText(in_path, input_text)
-    out_path := temp.File()
-    err_path := temp.File()
-    code := os.Run(_shell_wrap(_cmdline(work, exe, args, in_path, out_path, err_path, limit_s)))
+    mut c := _command(work, exe, args)
+    defer c.Free()
+    r := process.RunCommand(c, input_text, limit_s > 0 ? limit_s * 1000 : -1)
     if g_hosted:
         mut ok := false
         _t := g_slots.Recv(ok)
     end
-    out := fs.ReadText(out_path)
-    err := fs.ReadText(err_path)
-    temp.Remove(in_path)
-    temp.Remove(out_path)
-    temp.Remove(err_path)
-
-    timed_out := limit_s > 0 and (code == 124 or code == 137)
+    if not r.started: ret _reject("cannot start ".Concat(exe)) end
     ret Outcome {
-        code = code,
-        out = out,
-        err = err,
+        code = r.timed_out ? 124 : r.status.ReturnCode(),
+        out = r.stdout,
+        err = r.stderr,
         launched = true,
-        timed_out = timed_out
+        timed_out = r.timed_out
     }
 end
 

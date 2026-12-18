@@ -39,7 +39,7 @@ token handling, an authenticated or encrypted protocol, or request signing:
 `crypto`, `tls`, `ssl`, `ssh`, `sshd`, `sftpd`, `jwt`, `webpush`, `aws`,
 `os.secret`, and in `net` the packages `utls`, `reality`, `vless`, `vmess`,
 `trojan`, `shadowsocks`, `tunnel`, `transport`, `vpn`, `socks`, `tun`,
-`udprelay`, `doh`, `censor` and `httpproxy`. These stay experimental until a
+`udprelay`, `doh`, `censor`, `webrtc` and `httpproxy`. These stay experimental until a
 review is recorded, whatever their test count.
 
 The counts are of test programs, not of test cases, and only count programs
@@ -187,6 +187,7 @@ interface.
 | `net.vless`         | experimental | security-sensitive, not reviewed; added 2026-11-09                            |
 | `net.vmess`         | experimental | security-sensitive, not reviewed; added 2026-11-09                            |
 | `net.vpn`           | experimental | security-sensitive, not reviewed; added 2026-11-09                            |
+| `net.webrtc`        | experimental | security-sensitive, not reviewed; added 2026-12-18                            |
 | `net.websocket`     | stable       | 25 test programs, page, in the tree since 2026-08-06                          |
 | `net.wifi`          | experimental | 1 test program import it; added 2026-11-21                                    |
 | `os.applog`         | experimental | 0 test programs import it; no page on the site; added 2026-11-13              |
@@ -245,6 +246,7 @@ interface.
 | `audio.midi`        | experimental | added 2026-10-19                                                              |
 | `audio.mp3`         | experimental | added 2026-10-19                                                              |
 | `audio.music`       | experimental | added 2026-10-19                                                              |
+| `audio.opus`        | experimental | added 2026-12-18                                                              |
 | `audio.synth`       | experimental | added 2026-10-19                                                              |
 | `audio.tag`         | experimental | added 2026-10-19                                                              |
 | `audio.wav`         | experimental | added 2026-10-19                                                              |

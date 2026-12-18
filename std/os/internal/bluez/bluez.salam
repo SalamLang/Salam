@@ -43,6 +43,8 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     const _op_ms := 35000
     const _connect_ms := 60000
     const _idle_ms := 10000
+    const _turn_ms := 8
+    const _gap_ms := 4
 
     const _read := 0
     const _write := 1
@@ -54,6 +56,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     mut _refused := false
     mut _retry := 0 as i64
     mut _used := 0 as i64
+    mut _pumped := 0 as i64
     mut _changed := false
     mut _scan_until := 0 as i64
     mut _scan_serial := 0 as u32
@@ -135,6 +138,16 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         end
     end
 
+    func _copy(s: str): str:
+        ret s == "" ? "" : str.Clone(s)
+    end
+
+    func _finished(b &: str.StringBuilder): str:
+        out := _copy(str.BufStr(b))
+        str.BufFree(b)
+        ret out
+    end
+
     func _none(): Vector<dbus.Value>:
         ret Vector {}
     end
@@ -146,9 +159,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         str.BufAppend(b, svc)
         str.BufAppend(b, "\x1f")
         str.BufAppend(b, chr)
-        out := str.Clone(str.BufStr(b))
-        str.BufFree(b)
-        ret out
+        ret _finished(b)
     end
 
     func _within(path: str, root: str): bool:
@@ -171,9 +182,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
                 str.BufAppendChar(b, raw[i] as int)
             end
         end
-        out := str.Clone(str.BufStr(b))
-        str.BufFree(b)
-        ret out
+        ret _finished(b)
     end
 
     func _hex_char(c: int): bool:
@@ -239,9 +248,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             str.BufAppendChar(b, digits[n >> 4] as int)
             str.BufAppendChar(b, digits[n & 15] as int)
         end
-        out := str.Clone(str.BufStr(b))
-        str.BufFree(b)
-        ret out
+        ret _finished(b)
     end
 
     func _nibble(c: int): int:
@@ -968,7 +975,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
                 if wanted:
                     if l.busy != (0 as u32) and l.now.kind == _read and l.now.key == key:
                         if l.held.Len() < _max_inbox:
-                            l.held.Push(str.Clone(hex))
+                            l.held.Push(_copy(hex))
                             _links.Set(i, l)
                         end
                     else:
@@ -1100,8 +1107,9 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         if not _bus.IsOpen():
             ret
         end
+        begun := time.MonoMillis()
         try:
-            repeat 1024:
+            until time.MonoMillis() - begun < _turn_ms:
                 mut m := try _bus.Next(0)
                 if m.kind == dbus.MessageKind.Invalid:
                     break
@@ -1114,6 +1122,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             _shut()
         end
         now := time.MonoMillis()
+        _pumped = now
         if _scan_until != 0 and now >= _scan_until:
             _stop()
         end
@@ -1125,6 +1134,12 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
                 end
                 _lose(i)
             end
+        end
+    end
+
+    func _look():
+        if time.MonoMillis() - _pumped >= _gap_ms:
+            _pump()
         end
     end
 
@@ -1163,7 +1178,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     func _open(): bool:
         _used = time.MonoMillis()
         if _bus.IsOpen():
-            _pump()
+            _look()
             if _bus.IsOpen():
                 ret true
             end
@@ -1184,20 +1199,22 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             try _introduce()
         catch e:
             denied := e.kind == ErrorKind.PermissionDenied
-            if e.kind != ErrorKind.NotFound and not denied:
+            if e.kind == ErrorKind.Timeout:
+                _reload()
+            else e.kind != ErrorKind.NotFound and not denied:
                 _shut()
                 _retry = _used + 10000
             end
             _refused = denied
             e.Release()
         end
-        _pump()
+        _look()
         ret _bus.IsOpen()
     end
 
     func _enqueue(id: str, svc: str, chr: str, op: _Op): bool:
         _used = time.MonoMillis()
-        _pump()
+        _look()
         i := _link_of(id)
         if i < 0 or _links.Get(i).state != 2 or _links.Get(i).queue.Len() >= _max_waiting:
             ret false
@@ -1251,7 +1268,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         if not _open():
             ret _refused ? 0 : 1
         end
-        if _refused:
+        if _refused or (_owner != "" and not _loaded):
             ret 0
         end
         a := _adapter()
@@ -1308,7 +1325,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     @en "StopScan"
     @fa "توقف جستجو"
     pub func StopScan(): bool:
-        _pump()
+        _look()
         if _scan_until == 0:
             ret false
         end
@@ -1319,14 +1336,14 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     @en "Scanning"
     @fa "در حال جستجو"
     pub func Scanning(): bool:
-        _pump()
+        _look()
         ret _scan_until != 0
     end
 
     @en "Devices"
     @fa "دستگاه ها"
     pub func Devices(): str:
-        _pump()
+        _look()
         if _found.Len() == 0:
             ret ""
         end
@@ -1344,9 +1361,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             _drop(n)
             str.BufAppend(b, f.paired ? "\x1f1" : "\x1f0")
         end
-        out := str.Clone(str.BufStr(b))
-        str.BufFree(b)
-        ret out
+        ret _finished(b)
     end
 
     @en "Connect"
@@ -1391,7 +1406,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     @en "Disconnect"
     @fa "قطع اتصال"
     pub func Disconnect(id: str): bool:
-        _pump()
+        _look()
         i := _link_of(id)
         if i < 0 or (_links.Get(i).state != 1 and _links.Get(i).state != 2):
             ret false
@@ -1424,7 +1439,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     @en "LinkState"
     @fa "وضعیت اتصال"
     pub func LinkState(id: str): int:
-        _pump()
+        _look()
         i := _link_of(id)
         ret i < 0 ? 0 : _links.Get(i).state
     end
@@ -1432,7 +1447,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     @en "Services"
     @fa "سرویس ها"
     pub func Services(id: str): str:
-        _pump()
+        _look()
         i := _link_of(id)
         if i < 0 or _links.Get(i).state != 2:
             ret ""
@@ -1465,13 +1480,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
                 end
             end
         end
-        if first:
-            str.BufFree(b)
-            ret ""
-        end
-        out := str.Clone(str.BufStr(b))
-        str.BufFree(b)
-        ret out
+        ret _finished(b)
     end
 
     @en "Read"
@@ -1500,7 +1509,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     @en "OpState"
     @fa "وضعیت درخواست"
     pub func OpState(id: str, svc: str, chr: str, kind: int): int:
-        _pump()
+        _look()
         key := _key(id, svc, chr)
         at := _slot_at(key)
         _drop(key)
@@ -1513,7 +1522,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     @en "LastValue"
     @fa "آخرین مقدار"
     pub func LastValue(id: str, svc: str, chr: str): str:
-        _pump()
+        _look()
         key := _key(id, svc, chr)
         at := _slot_at(key)
         _drop(key)
@@ -1526,7 +1535,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     @en "Take"
     @fa "برداشتن"
     pub func Take(): str:
-        _pump()
+        _look()
         if _inbox.Len() == 0:
             ret ""
         end
@@ -1539,15 +1548,13 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             _drop(r)
         end
         _inbox.Clear()
-        out := str.Clone(str.BufStr(b))
-        str.BufFree(b)
-        ret out
+        ret _finished(b)
     end
 
     @en "Mtu"
     @fa "اندازه بسته"
     pub func Mtu(id: str): int:
-        _pump()
+        _look()
         i := _link_of(id)
         ret i < 0 or _links.Get(i).state != 2 ? 0 : _links.Get(i).mtu
     end
@@ -1555,7 +1562,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     @en "Rssi"
     @fa "قدرت سیگنال"
     pub func Rssi(id: str): int:
-        _pump()
+        _look()
         i := _link_of(id)
         ret i < 0 ? 0 : _links.Get(i).rssi
     end

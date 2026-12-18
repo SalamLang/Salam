@@ -234377,6 +234377,17 @@ ret str.Substr(t, 1, n - 2)
 end
 ret t
 end
+func _plain_id(id: str): bool:
+bytes := id as u8*
+repeat str.Len(id) in i:
+c := bytes[i] as int
+word := (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+if not word and c != 45 and c != 46 and c != 95:
+ret false
+end
+end
+ret true
+end
 func _slug(name: str): str:
 mut b := str.NewBuilder()
 lower := str.Lower(name)
@@ -234547,7 +234558,7 @@ mut out := "[Desktop Entry]\nType=Application\nName=" + _one_line(m.name) + "\nE
 if m.description.Len() > 0:
 out += "\nComment=" + _one_line(m.description)
 end
-ret out + "\nCategories=" + m.category + ";\nTerminal=false\nStartupWMClass=" + m.id + "\n"
+ret out + "\nCategories=" + _one_line(m.category) + ";\nTerminal=false\nStartupWMClass=" + m.id + "\n"
 end
 func _runtime_files(b: _Build): Vector<str>:
 mut out := Vector {} as Vector<str>
@@ -234639,6 +234650,9 @@ end
 func _rpm_text(text: str): str:
 ret str.Replace(_one_line(text), "%", "%%")
 end
+func _rpm_path(path: str): str:
+ret "'" + str.Replace(_rpm_text(path), "'", "'\\''") + "'"
+end
 func _package_rpm(b: _Build): bool:
 if not _on_path("rpmbuild"):
 _say("rpm needs rpmbuild, which is not installed")
@@ -234647,16 +234661,16 @@ end
 m := b.manifest
 root := filepath.Join(b.work, "rpm")
 _mk := os.MkdirAll(root)
-mut spec := "%global _build_id_links none\n%global __strip /bin/true\n%define debug_package %{nil}\nName: " + m.slug + "\nVersion: " + str.Replace(
-m.version, "-", "_"
+mut spec := "%global _build_id_links none\n%global __strip /bin/true\n%define debug_package %{nil}\nName: " + m.slug + "\nVersion: " + _rpm_text(
+str.Replace(m.version, "-", "_")
 ) + "\nRelease: 1\nSummary: " + _rpm_text(
 m.description.Len() > 0 ? m.description : m.name
 )
 spec += "\nLicense: Proprietary\nBuildArch: " + _rpm_arch(b.arch) + "\nAutoReqProv: no\nRequires: gtk3, webkit2gtk4.1\n\n%description\n" + _rpm_text(
 m.description.Len() > 0 ? m.description : m.name
 )
-spec += "\n\n%install\nmkdir -p %{buildroot}/usr/bin %{buildroot}/usr/share/applications\ncp " + b.exe + " %{buildroot}/usr/bin/" + m.slug + "\ncp " + filepath.Join(
-b.work, m.id + ".desktop"
+spec += "\n\n%install\nmkdir -p %{buildroot}/usr/bin %{buildroot}/usr/share/applications\ncp " + _rpm_path(b.exe) + " %{buildroot}/usr/bin/" + m.slug + "\ncp " + _rpm_path(
+filepath.Join(b.work, m.id + ".desktop")
 ) + " %{buildroot}/usr/share/applications/\n\n%files\n/usr/bin/" + m.slug + "\n/usr/share/applications/" + m.id + ".desktop\n"
 if not _write(
 filepath.Join(b.work, m.id + ".desktop"), _desktop_entry(b, "/usr/bin/" + m.slug, m.id)
@@ -234671,9 +234685,9 @@ mut args := Vector {} as Vector<str>
 defer args.Free()
 args.Push("-bb")
 args.Push("--define")
-args.Push("_topdir " + root)
+args.Push("_topdir " + _rpm_text(root))
 args.Push("--define")
-args.Push("_rpmdir " + b.output)
+args.Push("_rpmdir " + _rpm_text(b.output))
 args.Push("--define")
 args.Push("_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm")
 args.Push(spec_path)
@@ -234756,9 +234770,9 @@ end
 m := b.manifest
 name := _nsis(m.name)
 script := filepath.Join(b.work, "installer.nsi")
-mut text := "Unicode true\nName \"" + name + "\"\nOutFile \"" + filepath.Join(
-b.output, b.base + "-setup.exe"
-) + "\"\nInstallDir \"$LOCALAPPDATA\\Programs\\" + name + "\"\nRequestExecutionLevel user\nPage directory\nPage instfiles\nUninstPage uninstConfirm\nUninstPage instfiles\nSection\nSetOutPath \"$INSTDIR\"\nFile \"/oname=" + m.slug + ".exe\" \"" + b.exe + "\"\n"
+mut text := "Unicode true\nName \"" + name + "\"\nOutFile \"" + _nsis(
+filepath.Join(b.output, b.base + "-setup.exe")
+) + "\"\nInstallDir \"$LOCALAPPDATA\\Programs\\" + name + "\"\nRequestExecutionLevel user\nPage directory\nPage instfiles\nUninstPage uninstConfirm\nUninstPage instfiles\nSection\nSetOutPath \"$INSTDIR\"\nFile \"/oname=" + m.slug + ".exe\" \"" + _nsis(b.exe) + "\"\n"
 text += "WriteUninstaller \"$INSTDIR\\uninstall.exe\"\nCreateShortcut \"$SMPROGRAMS\\" + name + ".lnk\" \"$INSTDIR\\" + m.slug + ".exe\"\nSectionEnd\nSection Uninstall\nDelete \"$SMPROGRAMS\\" + name + ".lnk\"\nDelete \"$INSTDIR\\" + m.slug + ".exe\"\nDelete \"$INSTDIR\\uninstall.exe\"\nRMDir \"$INSTDIR\"\nSectionEnd\n"
 if not _write(script, text):
 ret false
@@ -235290,6 +235304,9 @@ ret _fail("no [app] table in " + filepath.Join(root, "salam.toml"))
 end
 if m.id.Len() == 0:
 ret _fail("[app] needs an id, for example id = \"com.example.notes\"")
+end
+if not _plain_id(m.id):
+ret _fail("[app] id can only have letters, digits, dots, - and _")
 end
 if m.icon.Len() > 0:
 m.icon = filepath.Join(root, m.icon)
@@ -414733,9 +414750,10 @@ end
 end
 ret false
 end
-func _cross_linker(opts: Options): str:
+func _cross_linker(opts: Options): Vector<str>:
 t := opts.target_triple
-host := resolve_linker()
+mut host := Vector {} as Vector<str>
+host.Push(resolve_linker())
 if str.Len(t) == 0:
 ret host
 end
@@ -414766,20 +414784,25 @@ arch = "aarch64"
 end
 mingw := arch + "-w64-mingw32-gcc"
 if _on_path(mingw):
-ret mingw
+host.Set(0, mingw)
+ret host
 end
 end
 if _on_path("clang"):
-mut c := "clang --target=" + t
+host.Set(0, "clang")
+host.Push("--target=" + t)
 if _on_path("ld.lld"):
-c += " -fuse-ld=lld"
+host.Push("-fuse-ld=lld")
 end
 if str.Len(opts.sysroot) > 0:
-c = c + ` --sysroot="` + opts.sysroot + `"`
+host.Push("--sysroot=" + opts.sysroot)
 end
-ret c
 end
 ret host
+end
+func _run_linker(program: str, args: Vector<str>): bool:
+mut p := process.Start(program, args)
+ret p.pid > 0 and process.Wait(p) == 0
 end
 func _host_arch(): str:
 if SALAM_ARCH_ARM64:
@@ -414824,22 +414847,20 @@ end
 @en "LinkExternal"
 @fa "پیوند خارجی"
 pub func LinkExternal(obj: str, out_path: str, opts: Options): LinkResult:
-linker := _cross_linker(opts)
+mut args := _cross_linker(opts)
+linker := args.Get(0)
 if not SALAM_OS_WINDOWS and str.Equals(linker, "cc") and not _on_path(linker):
 ret LinkResult { ok = false, err = "external link failed: 'cc' was not found on PATH" }
 end
-mut cmd := ""
-if str.Contains(linker, " "):
-cmd = linker + ` "` + obj + `"`
-else:
-cmd = `"` + linker + `" "` + obj + `"`
+args.RemoveAt(0)
+args.Push(str.StartsWith(obj, "-") ? "./" + obj : obj)
+each extra in opts.extra_objects:
+args.Push(extra)
 end
-repeat opts.extra_objects.Len() in xo:
-cmd += ` "` + opts.extra_objects.Get(xo) + `"`
-end
-cmd += ` -o "` + out_path + `"`
-repeat opts.lib_paths.Len() in i:
-cmd += ` -L"` + opts.lib_paths.Get(i) + `"`
+args.Push("-o")
+args.Push(out_path)
+each folder in opts.lib_paths:
+args.Push("-L" + folder)
 end
 darwin := _target_is_darwin(opts)
 repeat opts.link_libs.Len() in i:
@@ -414853,7 +414874,7 @@ ok = false, err = "the library name '" + spec + "' contains shell characters"
 }
 end
 if str.StartsWith(spec, "-") or _lib_spec_is_file(spec):
-cmd += ` "` + spec + `"`
+args.Push(spec)
 continue
 end
 mut kind := ""
@@ -414862,25 +414883,38 @@ kind = opts.link_kinds.Get(i)
 end
 if str.Equals(kind, "framework"):
 if darwin:
-cmd += " -framework " + spec
+args.Push("-framework")
+args.Push(spec)
 end
 continue
 end
 if str.Equals(kind, "static") and not darwin:
-cmd += " -Wl,-Bstatic -l" + spec + " -Wl,-Bdynamic"
+args.Push("-Wl,-Bstatic")
+args.Push("-l" + spec)
+args.Push("-Wl,-Bdynamic")
 continue
 end
-cmd += " -l" + spec
+args.Push("-l" + spec)
 end
-cmd += " -lm"
+args.Push("-lm")
 if opts.win_gui:
-cmd += " -mwindows"
+args.Push("-mwindows")
 end
-compress := opts.debug_info and linux_output(opts)
-if (compress and os.Run(cmd + " -Wl,--compress-debug-sections=zlib") == 0) or os.Run(cmd) == 0:
+if opts.debug_info and linux_output(opts):
+args.Push("-Wl,--compress-debug-sections=zlib")
+if _run_linker(linker, args):
 ret LinkResult { ok = true }
 end
-ret LinkResult { ok = false, err = "external link failed: " + cmd }
+_last := args.Pop()
+end
+if _run_linker(linker, args):
+ret LinkResult { ok = true }
+end
+mut line := linker
+each a in args:
+line += " " + a
+end
+ret LinkResult { ok = false, err = "external link failed: " + line }
 end
 @en "HostLinkTriple"
 @fa "سه‌تایی پیوند میزبان"
@@ -415212,6 +415246,7 @@ import str
 import os
 import mem
 import filepath
+import os.process
 @en "OPT_O0"
 @fa "بهینه‌سازی صفر"
 pub const OPT_O0 := 0
@@ -492479,6 +492514,7 @@ end
 package sdp
 import mem
 import str
+const _NO_RTPMAP := "a payload type has no usable rtpmap line"
 @en "Codec"
 @fa "رمزگذار"
 pub struct Codec:
@@ -492506,12 +492542,13 @@ pub _own: Vector<i64> = Vector {}
 pub func Param(name: str): str:
 mut at := 0
 text := this.params
-until at < text.Len():
-stop := _index(text, 59, at)
+n := text.Len()
+until at < n:
+stop := _index_in(text, 59, at, n)
 until at < stop and (text[at] as int) == _SPACE:
 at++
 end
-equal := _index(text, 61, at)
+equal := _index_in(text, 61, at, stop)
 if equal < stop and _same_piece(text, at, equal, name):
 ret text.Substr(equal + 1, stop - equal - 1)
 end
@@ -492608,7 +492645,7 @@ c.name = _keep(c._own, value, from, slash)
 c.clock_rate = rate as int
 ret true
 end
-func _read_codec(c &: Codec, items: Vector<Attribute>): bool:
+func _read_codec(c &: Codec, items: Vector<Attribute>): str:
 each a in items:
 wild := a.name == "rtcp-fb" and a.value.StartsWith("* ")
 rest := wild ? 2 : _payload_rest(a.value, c.payload)
@@ -492618,7 +492655,7 @@ end
 switch a.name:
 "rtpmap":
 if c.name == "" and not _read_rtpmap(c, a.value, rest):
-ret false
+ret _NO_RTPMAP
 end
 break
 end
@@ -492629,6 +492666,9 @@ end
 break
 end
 "rtcp-fb":
+if c.feedback.Len() >= _MAX_FEEDBACK:
+ret "a payload type has more than 64 rtcp-fb lines"
+end
 c.feedback.Push(_keep(c._own, a.value, rest, a.value.Len()))
 break
 end
@@ -492637,7 +492677,7 @@ end
 if c.name == "":
 _static_codec(c)
 end
-ret c.name != ""
+ret c.name == "" ? _NO_RTPMAP : ""
 end
 func _add_codec(out &: Vector<Codec>, items: Vector<Attribute>, format: str) throw:
 payload := _number(format, 127)
@@ -492650,9 +492690,10 @@ throw Error.New(ErrorKind.Syntax, "a payload type is listed twice")
 end
 end
 mut c := Codec { payload = payload as int }
-if not _read_codec(c, items):
+problem := _read_codec(c, items)
+if problem != "":
 c.Free()
-throw Error.New(ErrorKind.Syntax, "a payload type has no usable rtpmap line")
+throw Error.New(ErrorKind.Syntax, problem)
 end
 out.Push(c)
 end
@@ -492695,6 +492736,8 @@ import mem
 import str
 import crypto
 const _MAX_TEXT := 1048576
+const _MAX_MEDIA := 1024
+const _MAX_FEEDBACK := 64
 const _CR := 13
 const _LF := 10
 const _SPACE := 32
@@ -493098,17 +493141,19 @@ mem.Free(p as void*)
 end
 own.Free()
 end
-func _index(s: str, c: int, from: int): int:
-n := s.Len()
+func _index_in(s: str, c: int, from: int, stop: int): int:
 p := s as void* as u8*
 mut i := from
-until i < n:
+until i < stop:
 if (p[i] as int) == c:
 ret i
 end
 i++
 end
-ret n
+ret stop
+end
+func _index(s: str, c: int, from: int): int:
+ret _index_in(s, c, from, s.Len())
 end
 func _number_in(s: str, from: int, stop: int, max: i64): i64:
 if stop <= from or stop - from > 19:
@@ -493153,17 +493198,36 @@ end
 ret ""
 end
 func _read_group(media: Vector<Media>, value: str, out &: Vector<int>):
+if media.Len() == 0:
+ret
+end
+n := value.Len()
+mut first := HashMap {} as HashMap<str, int>
+mut next := Vector {} as Vector<int>
+repeat media.Len():
+next.Push(-1)
+end
+repeat media.Len() - 1 to 0 in i:
+mid := media.Get(i).Mid()
+next.Set(i, first.GetOr(mid, -1))
+first.Put(mid, i)
+end
 mut at := 7
-until at < value.Len():
-stop := _index(value, _SPACE, at)
-repeat media.Len() in i:
-if _same_piece(value, at, stop, media.Get(i).Mid()) and not _holds(out, i):
-out.Push(i)
-break
+until at < n:
+stop := _index_in(value, _SPACE, at, n)
+if stop > at:
+name := value.Substr(at, stop - at)
+found := first.GetOr(name, -1)
+mem.Free(name as void*)
+if found >= 0:
+out.Push(found)
+first.Put(media.Get(found).Mid(), next.Get(found))
 end
 end
 at = stop + 1
 end
+first.Free()
+next.Free()
 end
 func _same_piece(s: str, from: int, stop: int, want: str): bool:
 if want == "" or stop - from != want.Len():
@@ -493326,6 +493390,9 @@ end
 break
 end
 'm':
+if s.media.Len() >= _MAX_MEDIA:
+throw _fail("there are more than 1024 m= lines", line)
+end
 s.media.Push(try _read_media(p, at, stop, line))
 break
 end
@@ -493471,11 +493538,12 @@ pub _own: Vector<i64> = Vector {}
 @fa "افزوده"
 pub func Extra(name: str): str:
 text := this.extra
+n := text.Len()
 mut at := 0
-until at < text.Len():
-stop := _index(text, _SPACE, at)
-next := _index(text, _SPACE, stop + 1)
-if _same_piece(text, at, stop, name) and stop < text.Len():
+until at < n:
+stop := _index_in(text, _SPACE, at, n)
+next := _index_in(text, _SPACE, stop + 1, n)
+if _same_piece(text, at, stop, name) and stop < n:
 ret text.Substr(stop + 1, next - stop - 1)
 end
 at = next + 1
@@ -493730,7 +493798,7 @@ mut at := 0
 if text.StartsWith("a="):
 at = 2
 end
-if text.Substr(at, 10) != "candidate:":
+if text.Len() < at + 10 or not _same_piece(text, at, at + 10, "candidate:"):
 throw Error.New(ErrorKind.Syntax, "a candidate line does not start with candidate:")
 end
 ret try _read_candidate(text, at + 10)
@@ -495101,6 +495169,11 @@ func _slot_ok(c: Client): bool:
 ret c.id >= 0 and c.id < _clients.Len()
 end
 func _ws_split(url: str, host &: str, port &: int, path &: str, secure &: bool): bool:
+repeat url.Len() in i:
+if (url[i] as int) >= 0 and (url[i] as int) <= 32:
+ret false
+end
+end
 mut skip := 0
 if url.StartsWith("ws://"):
 secure = false
@@ -495389,6 +495462,10 @@ _clients.Set(id, now)
 if m.kind == TEXT or m.kind == BINARY:
 _ws_message(id, m)
 mem.Free(m.text as void*)
+now = _clients.Get(id)
+if now.state == 2 and time.MonoMillis() >= now.retry_at:
+_ws_finish(id, now.code, now.reason)
+end
 ret
 end
 if m.kind == PONG:
@@ -495616,6 +495693,7 @@ import encoding
 import crypto
 import tls
 import time
+const _READ_SIZE := 16384
 const WS_GUID := "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 @en "NONE"
 @fa "هیچ"
@@ -495769,19 +495847,7 @@ end
 ret r
 end
 func _xor8(a0: int, b0: int): int:
-mut a := a0
-mut b := b0
-mut r := 0
-mut p := 1
-repeat 8:
-if a % 2 != b % 2:
-r += p
-end
-a /= 2
-b /= 2
-p *= 2
-end
-ret r
+ret a0 ^ b0
 end
 func _bget(p: void*, i: int): int:
 bp := p as i8*
@@ -495849,9 +495915,12 @@ func _fill(c &: Conn): int:
 if c.bcap - c.blen < 1024:
 _ensure(c, c.bcap + 4096)
 end
-space := c.bcap - c.blen
+mut space := c.bcap - c.blen
 if space <= 0:
 ret -1
+end
+if space > _READ_SIZE:
+space = _READ_SIZE
 end
 dst := ((c.buf as i64) + (c.blen as i64)) as void*
 mut n := 0
@@ -496026,8 +496095,8 @@ end
 result := str.BufStr(sb)
 ret result
 end
-func _find_hdr_end(c &: Conn): int:
-mut i := 0
+func _find_hdr_end(c &: Conn, from: int): int:
+mut i := from
 until i + 3 < c.blen:
 if _bget(c.buf, i) == 13 and _bget(
 c.buf, i + 1
@@ -496041,8 +496110,9 @@ end
 func _read_headers(c &: Conn): str:
 mut hdr := ""
 mut going := true
+mut from := 0
 until going:
-e := _find_hdr_end(c)
+e := _find_hdr_end(c, from)
 if e >= 0:
 hdr = _payload_str(c, 0, e + 4, false, 0)
 _consume(c, e + 4)
@@ -496051,6 +496121,7 @@ else:
 if c.blen > 65536:
 going = false
 else:
+from = c.blen > 3 ? c.blen - 3 : 0
 n := _fill(c)
 if n <= 0:
 going = false
@@ -496079,7 +496150,14 @@ mut hlen := 2
 if not c.client and masked == 0:
 ret -1
 end
-if b0 % 16 >= 8 and (b0 / 128 == 0 or plen > 125):
+opcode := b0 % 16
+if (b0 & 112) != 0 or (opcode > 2 and opcode < 8) or opcode > 10:
+ret -1
+end
+if opcode >= 8 and (b0 / 128 == 0 or plen > 125):
+ret -1
+end
+if opcode < 8 and (opcode == 0) != c.fragmented:
 ret -1
 end
 if plen == 126:
@@ -496095,9 +496173,9 @@ end
 mut v := 0 as i64
 repeat 8 in k:
 v = v * 256 + (_bget(c.buf, 2 + k) as i64)
-end
-if v < (0 as i64) or v > (c.max_message as i64):
+if v > (c.max_message as i64):
 ret -1
+end
 end
 plen = v
 hlen = 10
@@ -496429,6 +496507,7 @@ if not c.open:
 ret msg
 end
 start := time.MonoMillis()
+mut pinged := false
 mut going := true
 until going:
 fsize := _frame_size(c)
@@ -496437,14 +496516,16 @@ Close(c)
 going = false
 else fsize == 0:
 mut remaining := timeout_ms
+mut late := false
 if timeout_ms >= 0:
 spent := (time.MonoMillis() - start) as int
+late = pinged and spent > timeout_ms
 remaining = timeout_ms - spent
 if remaining < 0:
 remaining = 0
 end
 end
-if not _readable(c, remaining):
+if late or not _readable(c, remaining):
 msg = Message { kind = TIMEOUT, text = "" }
 going = false
 else:
@@ -496479,10 +496560,15 @@ moff = hlen
 hlen += 4
 end
 if opcode == 9:
-payload := _payload_str(c, hlen, plen, masked, moff)
+echo := mem.Allocate((plen + 1) as u64)
+repeat plen in i:
+b := _bget(c.buf, hlen + i)
+_bput(echo, i, masked ? _xor8(b, _bget(c.buf, moff + (i % 4))) : b)
+end
 _consume(c, fsize)
-_send_frame(c, 10, payload)
-mem.Free(payload as void*)
+_send_frame_raw(c, 10, echo, plen)
+mem.Free(echo)
+pinged = true
 else opcode == 10:
 payload := _payload_str(c, hlen, plen, masked, moff)
 _consume(c, fsize)
@@ -496524,6 +496610,7 @@ ret msg
 end
 _bin_append(c, hlen, plen, masked, moff)
 _consume(c, fsize)
+c.fragmented = fin == 0
 if fin == 1:
 if c.acc_kind == 2:
 msg = Message {
@@ -573304,45 +573391,6 @@ if s.state != 2 and _events_wanted(s.names, name):
 s.hook(name, data)
 end
 end
-func _events_read(id: int, status: int, text: str):
-mut s := _event_slots.Get(id)
-if status == 200:
-s.state = 1
-_event_slots.Set(id, s)
-_events_deliver(id, "open", "")
-mut name := "message"
-mut data := ""
-mut held := false
-each raw in str.Split(str.Replace(text, "\r\n", "\n"), "\n"):
-if raw.Len() == 0:
-if held:
-_events_deliver(id, name, data)
-end
-name = "message"
-data = ""
-held = false
-else raw.StartsWith("event:"):
-name = str.Trim(raw.Substr(6, raw.Len() - 6))
-else raw.StartsWith("data:"):
-skip := raw.Len() > 5 and raw.Substr(5, 1) == " " ? 6 : 5
-if held:
-data += "\n"
-end
-data += raw.Substr(skip, raw.Len() - skip)
-held = true
-else raw.StartsWith("id:"):
-skip := raw.Len() > 3 and raw.Substr(3, 1) == " " ? 4 : 3
-mut now := _event_slots.Get(id)
-now.last_id = raw.Substr(skip, raw.Len() - skip)
-_event_slots.Set(id, now)
-end
-end
-end
-_events_deliver(id, "error", "")
-mut done := _event_slots.Get(id)
-done.state = 2
-_event_slots.Set(id, done)
-end
 @en "OpenEvents"
 @fa "گشودن رویدادها"
 pub func OpenEvents(url: str, names: str, event: func (str, str)): EventStream:
@@ -573382,7 +573430,90 @@ _events_close(s.id)
 end
 end
 package browser
+import mem
+import str
 if not defined(SALAM_JS):
+func _line_stop(text: str, from: int, n: int): int:
+p := text as void* as u8*
+mut i := from
+until i < n and (p[i] as int) != 10 and (p[i] as int) != 13:
+i++
+end
+ret i
+end
+func _field_at(text: str, from: int, stop: int, name: str): int:
+n := name.Len()
+if stop - from < n:
+ret -1
+end
+repeat n in i:
+if text[from + i] != name[i]:
+ret -1
+end
+end
+at := from + n
+if at == stop:
+ret at
+end
+if text[at] != ':':
+ret -1
+end
+ret at + 1 < stop and text[at + 1] == ' ' ? at + 2 : at + 1
+end
+func _events_text(id: int, text: str):
+n := text.Len()
+mut sb := str.NewBuilder()
+mut name := ""
+mut held := false
+mut at := text.StartsWith("\xEF\xBB\xBF") ? 3 : 0
+until at < n:
+stop := _line_stop(text, at, n)
+value := _field_at(text, at, stop, "data")
+named := _field_at(text, at, stop, "event")
+numbered := _field_at(text, at, stop, "id")
+if stop == at:
+if held:
+_events_deliver(id, name == "" ? "message" : name, str.BufStr(sb))
+end
+str.BufFree(sb)
+sb = str.NewBuilder()
+name = ""
+held = false
+else value >= 0:
+if held:
+str.BufAppendChar(sb, 10)
+end
+piece := text.Substr(value, stop - value)
+str.BufAppend(sb, piece)
+mem.Free(piece as void*)
+held = true
+else named >= 0:
+name = text.Substr(named, stop - named)
+else numbered >= 0:
+mut now := _event_slots.Get(id)
+now.last_id = text.Substr(numbered, stop - numbered)
+_event_slots.Set(id, now)
+end
+at = stop + 1
+if at < n and text[stop] == '\r' and text[at] == '\n':
+at++
+end
+end
+str.BufFree(sb)
+end
+func _events_read(id: int, status: int, text: str):
+mut s := _event_slots.Get(id)
+if status == 200:
+s.state = 1
+_event_slots.Set(id, s)
+_events_deliver(id, "open", "")
+_events_text(id, text)
+end
+_events_deliver(id, "error", "")
+mut done := _event_slots.Get(id)
+done.state = 2
+_event_slots.Set(id, done)
+end
 func _events_supported(): bool:
 ret true
 end

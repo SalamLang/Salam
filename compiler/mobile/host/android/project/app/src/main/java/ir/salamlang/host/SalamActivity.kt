@@ -264,11 +264,13 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
         if (requestCode == 4243) {
             Thread { Host.photoResult(resultCode, data) }.start()
         }
+        Files.result(requestCode, resultCode, data)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         Host.permResult()
+        Files.permission(requestCode, grantResults)
     }
 
     override fun onPause() {

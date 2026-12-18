@@ -109,6 +109,8 @@ object Audio {
             voiceCapture = voice != 0
             updateMode(am)
             listen(am)
+            // Without playback nobody holds a focus whose return would clear it.
+            if (focusListener == null) nativeInterrupted(0)
             val run = captureRun
             val t = Thread({
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)

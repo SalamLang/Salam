@@ -29,10 +29,12 @@ pkg.intro <<
 </table></div>
 <h2 id="guide-formats">Formats, compression and caching</h2>
 <p>A body may be JSON, or MessagePack, XML and form data when <code>formats</code> lists <code>msgpack</code>, <code>xml</code> and <code>form</code>; any other type is answered with 415. <code>Send</code> follows <code>Accept</code>: JSON, MessagePack, XML or CSV (a list of flat objects), and 406 when none of them is allowed. A body with <code>Content-Encoding</code> is decoded first, and <code>body_limit</code> counts the decoded size. Answers are compressed as <code>[api.compression]</code> says, a GET answer carries a weak <code>ETag</code> when <code>etag</code> is on, and a matching <code>If-None-Match</code> gets 304 with no body.</p>
+<h2 id="guide-files">Files</h2>
+<p>A handler answers with a file by returning <code>api.FileResponse</code>: <code>ret try api.File("data/report.csv")</code>. Set its <code>name</code> for a download. When the name comes from the client, <code>api.FileIn("data", name)</code> keeps it inside the folder. Files in the project's <code>public/</code> folder need no handler: they are served at <code>/</code> when no route matches, through the middleware of <code>[middleware]</code>.</p>
 <h2 id="guide-timeout">Time limit</h2>
 <p><code>timeout</code> gives each call a deadline. The handler is not stopped, but <code>req.Context()</code> is cancelled at the deadline so a long query can give up, and <code>Read</code>, <code>Send</code> and <code>SendNone</code> answer 504 <code>timeout</code> once it has passed.</p>
 <h2 id="guide-ops">Health, metrics and settings from the environment</h2>
-<p><code>MountOps</code> adds <code>/_health</code>, <code>/_ready</code> and, when <code>[api.ops] metrics</code> names a path, Prometheus metrics. <code>MountDocs</code> serves the API document, <code>TrailingSlash</code> applies <code>trailing_slash</code>, <code>JoinPrefix</code> puts <code>prefix</code> in front of a route, and <code>ConfigFromEnv</code> fills a struct from environment variables.</p>
+<p><code>MountOps</code> adds <code>/_health</code>, <code>/_ready</code> and, when <code>[api.ops] metrics</code> names a path, Prometheus metrics. <code>MountDocs</code> serves the API document, <code>TrailingSlash</code> applies <code>trailing_slash</code>, <code>JoinPrefix</code> puts <code>prefix</code> in front of a route, <code>ConfigFromEnv</code> fills a struct from environment variables, and <code>MountPublic</code> serves the files of <code>public/</code> with their compressed copies.</p>
 >>
 
 doc.FieldProblem = One field of an error answer: which field failed, why, and the message in the call's language.
@@ -141,7 +143,7 @@ doc.Configure = Applies the settings. Call it before the server starts; a later 
 doc.AddMessage = Records the text of a message key in a language, such as <code>error.email_taken</code> or <code>CreateUser.email.taken</code>.
 doc.AddLabel = Records the name of a field in a language, used as <code>{label}</code> in its messages. The key is <code>Input.field</code>.
 doc.Begin = Starts a call: creates its state, picks the language, and sets the request id and the CORS headers.
-doc.End = Ends a call and frees its state.
+doc.End = Ends a call and frees its state, with the input that <code>Read</code> decoded.
 doc.IsRaw = True when the handler called <code>Raw</code> and wrote the answer itself.
 doc.ResponseOf = The <code>Response</code> of the call, after the answer was written.
 doc.AuthPut = Keeps the result of a Guard for the rest of the call, under a key.
@@ -153,7 +155,7 @@ doc.With = Fills <code>{name}</code> in the error's message with the value; the 
 doc.StatusOf = The status an error is answered with.
 doc.ProblemOf = Turns an error into a <code>Problem</code> in the call's language. Pass true for <code>from_guard</code> when a Guard threw it.
 doc.WriteProblem = Writes the error answer in the format of the settings, with <code>Content-Language</code> and <code>Vary</code>.
-doc.Read = Fills <code>out</code> from the path parameters, then the query (GET, DELETE) or the body (POST, PUT, PATCH). <code>required</code> lists the keys that must be present, separated by commas, and <code>+Name</code> for each embedded struct. Every failure is collected before it throws.
+doc.Read = Fills <code>out</code> from the path parameters, then the query (GET, DELETE) or the body (POST, PUT, PATCH). <code>required</code> lists the keys that must be present, separated by commas, and <code>+Name</code> for each embedded struct. Every failure is collected before it throws. The texts and lists in <code>out</code> live until <code>End</code>: copy a text that has to live longer with <code>str.Clone</code>.
 doc.Send = Writes a result with status 200, or the status set by <code>SetStatus</code>, in the format <code>Accept</code> asks for: JSON, MessagePack, XML or CSV.
 doc.SendNone = Writes an answer without a body: 204, or the status set by <code>SetStatus</code>.
 doc.Allow = Answers <code>OPTIONS</code>: 204 with <code>Allow</code>, and the CORS headers when the origin is allowed.
@@ -203,6 +205,18 @@ doc.JoinPrefix = Joins a prefix and a route pattern with exactly one slash betwe
 doc.TrailingSlash = Applies <code>trailing_slash</code> to the routes registered so far; call it after them. A dynamic route already accepts a trailing slash.
 doc.MountDocs = Serves the API document: a browsable page at the path and the JSON at <code>path/openapi.json</code>. Does nothing when the path or the document is empty.
 doc.MountOps = Adds the routes of <code>[api.ops]</code>. The function is the ready check; it runs on each call to the ready path.
+doc.MountPublic = Sets the router's fallback to serve the files of a folder for GET and HEAD, with <code>index.html</code> for a folder. It sends the <code>.br</code>, <code>.zst</code> or <code>.gz</code> copy that the client accepts when one exists and is not older than the file; <code>salam build</code> writes those copies for <code>public/</code>. Answers carry an <code>ETag</code>, <code>Cache-Control: no-cache</code> and <code>Range</code> support, and go through the access log. A folder path without its last slash is redirected. Hidden names, <code>..</code> and paths that leave the folder are answered with <code>NotFound</code>; a folder is never listed. A relative folder is looked for in the working directory first and then next to the executable.
+doc.CheckPublic = Tells whether the folder of <code>MountPublic</code> is there. When it is not, it prints one line to standard error that names the two places it looked in. The generated main of an API project with <code>public/</code> calls it at start.
+doc.FileResponse = A file as the result of a handler, made by <code>File</code> or <code>FileIn</code>. A handler of an API project declares it as its result type and the generated code sends it with <code>SendFile</code>.
+doc.FileResponse.dir = The folder the path must stay in, or empty when the path is the server's own.
+doc.FileResponse.path = The path of the file, inside <code>dir</code> when that is set.
+doc.FileResponse.content_type = The content type to send; empty means the type of the file name.
+doc.FileResponse.name = A download name. When it is set the answer carries <code>Content-Disposition: attachment</code>.
+doc.File = The file at a path that the server chose, as the result of a handler. Throws a 404 <code>not_found</code> when the file is missing or is a folder. For a name that came from the client use <code>FileIn</code>.
+doc.FileIn = A file inside a folder, by a name that may come from the client. Throws a 404 <code>not_found</code> when the file is missing, is a folder, has a hidden or <code>..</code> part, is an absolute path, or leaves the folder through a link.
+doc.SendFile = Answers the call with a file: its content type, an <code>ETag</code> with 304 for <code>If-None-Match</code>, one <code>Range</code> with 206 or 416, and the <code>.br</code>, <code>.zst</code> or <code>.gz</code> copy next to it when the client accepts one and it is not older than the file.
+doc.SendPublic = Answers the call with the file of the <code>MountPublic</code> folder that the request path names, with <code>Cache-Control: no-cache</code>. Handlers given to <code>RoutePublic</code> call it once their checks pass.
+doc.RoutePublic = Sends the files below a path of the public folder through a handler, so a guard can stand in front of them. A part <code>:name</code> stands for any one name and a last part <code>*name</code> for one or more. The path with the most parts wins, then the one with the most plain names; <code>/</code> is the whole folder. A compressed copy such as <code>a.txt.br</code> goes the way of <code>a.txt</code>. Call it after <code>MountPublic</code>. The generated code of an API project does this for the paths of <code>[middleware]</code>.
 doc.MetricsText = The metrics in the Prometheus text format: calls, 5xx errors and a time histogram per method, route and status.
 doc.ConfigFromEnv = Fills a struct from environment variables named the prefix and the field in capitals, such as <code>SHOP_DATABASE_URL</code>. A list is split by commas. Throws one error that names every variable of the wrong type and every required one that is missing.
 
@@ -374,5 +388,17 @@ ex.JoinPrefix = net-api-Ops
 ex.TrailingSlash = net-api-Ops
 ex.MountDocs = net-api-Ops
 ex.MountOps = net-api-Ops
+ex.MountPublic = net-api-Public
+ex.CheckPublic = net-api-Public
+ex.FileResponse = net-api-Files
+ex.FileResponse.dir = net-api-Files
+ex.FileResponse.path = net-api-Files
+ex.FileResponse.content_type = net-api-Files
+ex.FileResponse.name = net-api-Files
+ex.File = net-api-Files
+ex.FileIn = net-api-Files
+ex.SendFile = net-api-Files
+ex.SendPublic = net-api-Files
+ex.RoutePublic = net-api-Files
 ex.MetricsText = net-api-Ops
 ex.ConfigFromEnv = net-api-Ops

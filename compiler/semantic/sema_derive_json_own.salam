@@ -1,0 +1,284 @@
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include dg "../diag.salam"
+include i18 "../i18n.salam"
+
+const JO_V := "_v"
+
+const JO_W := "_w"
+
+const JO_N := "_n"
+
+func jo_kind(s &: Sema, t: int): int:
+    ret ty_at(s, type_undistinct(s, t)).kind
+end
+
+func jo_is_list(s &: Sema, t: int): bool:
+    if t < 0 or ty_at(s, t).kind != TY_STRUCT:
+        ret false
+    end
+    ret derive_method_sig(s, ty_at(s, t).decl, "_lend", 0) != 0
+end
+
+func jo_is_map(s &: Sema, t: int): bool:
+    ret jo_is_list(s, t) and derive_map_cursor(s, ty_at(s, t).decl) != 0
+end
+
+func jo_flat(s &: Sema, t: int, depth: int): bool:
+    if t < 0:
+        ret true
+    end
+    if depth > 8 or jo_kind(s, t) == TY_STR or jo_is_list(s, t):
+        ret false
+    end
+    inner := opt_inner(s, t)
+    if inner != TYPE_NONE:
+        ret jo_flat(s, inner, depth + 1)
+    end
+    if ty_at(s, t).kind != TY_STRUCT:
+        ret true
+    end
+    sym := ty_at(s, t).decl
+    if sym == 0 or sym_at(s, sym).members == 0 or derive_method_sig(s, sym, "from_json", 1) != 0:
+        ret true
+    end
+    mems := scope_at(s, sym_at(s, sym).members).symbols
+    repeat mems.Len() in i:
+        fv := sym_at(s, mems.Get(i))
+        if fv.kind == SYM_FIELD and not jo_flat(s, fv.ty, depth + 1):
+            ret false
+        end
+    end
+    ret true
+end
+
+func jo_push(ind: str, ptr: str): str:
+    ret ind + JO_N + ".Push((" + ptr + " as void*) as i64)\n"
+end
+
+func jo_text(s &: Sema, t: int, v: str): str:
+    ret type_distinct_sym(s, t) != 0 ? "(" + v + " as str)" : v
+end
+
+func jo_value(
+    s &: Sema, a &: at.Ast, t: int, v: str, w: str, ind: str, home: int, sp: co.SrcSpan
+): str:
+    if jo_flat(s, t, 0):
+        ret ""
+    end
+    if jo_kind(s, t) == TY_STR:
+        tv := jo_text(s, t, v)
+        mut out := ind + "if (" + tv + " as void*) != (" + jo_text(s, t, w) + " as void*):\n"
+        out += jo_push(ind + JIND, tv)
+        ret out + ind + "end\n"
+    end
+    inner := opt_inner(s, t)
+    if inner != TYPE_NONE:
+        body := jo_value(s, a, inner, v + ".value", w + ".value", ind + JIND, home, sp)
+        if str.Len(body) == 0:
+            ret ""
+        end
+        ret ind + "if " + v + ".present:\n" + body + ind + "end\n"
+    end
+    fn := derive_json_own(s, a, t, home, sp)
+    if str.Len(fn) == 0:
+        ret ""
+    end
+    ret ind + fn + "(" + v + ", " + w + ", " + JO_N + ")\n"
+end
+
+func jo_sample(s &: Sema, t: int): str:
+    if opt_inner(s, t) != TYPE_NONE:
+        ret "null"
+    end
+    ret jo_is_list(s, t) and not jo_is_map(s, t) ? "[]" : "{}"
+end
+
+func jo_probe(
+    s &: Sema, a &: at.Ast, t: int, text: str, ind: str, home: int, sp: co.SrcSpan
+): str:
+    dec := derive_json_dec(s, a, t, home, sp)
+    spelling := derive_type_spelling(s, t)
+    if str.Len(dec) == 0 or str.Len(spelling) == 0:
+        ret ""
+    end
+    mut out := ind + "mut _p := " + spelling + " {}\n"
+    out = out + ind + "mut _pe := \"\"\n" + ind + "mut _pp := 0\n"
+    ret out + ind + "_pq := " + dec + "(" + jd_quote(text) + ", 0, _p, _pe, _pp, false)\n"
+end
+
+func jo_list_body(
+    s &: Sema, a &: at.Ast, t: int, home: int, sp: co.SrcSpan
+): str:
+    elem := derive_seq_elem(s, ty_at(s, t).decl)
+    i2 := JIND + JIND
+    i3 := i2 + JIND
+    i4 := i3 + JIND
+    mut items := ""
+    if elem >= 0 and jo_kind(s, elem) == TY_STR:
+        items = i2 + "repeat " + JO_V + ".Len() in _i:\n" + i3 + "if _i >= " + JO_W + ".Len():\n"
+        items = items + jo_push(i4, jo_text(s, elem, JO_V + ".Ref(_i)[0]")) + i3 + "end\n" + i2 + "end\n"
+    else elem >= 0 and not jo_flat(s, elem, 0):
+        probe := jo_probe(s, a, t, "[" + jo_sample(s, elem) + "]", i3, home, sp)
+        one := jo_value(s, a, elem, JO_V + ".Ref(_i)[0]", "_p.Ref(0)[0]", i4 + JIND + JIND, home, sp)
+        own := jo_value(s, a, elem, "_p.Ref(0)[0]", "_p.Ref(0)[0]", i4, home, sp)
+        if str.Len(probe) > 0 and str.Len(one) > 0:
+            items = i2 + "if " + JO_V + ".Len() > " + JO_W + ".Len():\n" + probe
+            items = items + i3 + "if _pq > 0:\n" + i4 + "repeat " + JO_V + ".Len() in _i:\n"
+            items = items + i4 + JIND + "if _i >= " + JO_W + ".Len():\n" + one
+            items = items + i4 + JIND + "end\n" + i4 + "end\n" + own + i3 + "end\n"
+            items = items + jo_push(i3, "_p.data") + i2 + "end\n"
+        end
+    end
+    out := JIND + "if " + JO_V + ".data != null:\n" + jo_push(i2, JO_V + ".data")
+    ret out + items + i2 + JO_V + "._lend()\n" + JIND + "end\n"
+end
+
+func jo_map_body(
+    s &: Sema, a &: at.Ast, t: int, home: int, sp: co.SrcSpan
+): str:
+    cur := derive_map_cursor(s, ty_at(s, t).decl)
+    kt := sig_at(s, derive_method_sig(s, cur, "key", 0)).ret_type
+    vt := sig_at(s, derive_method_sig(s, cur, "value", 0)).ret_type
+    i2 := JIND + JIND
+    i3 := i2 + JIND
+    i4 := i3 + JIND
+    i5 := i4 + JIND
+    i6 := i5 + JIND
+    used := ".state[_i] == (1 as i8):\n"
+    mut items := ""
+    if jo_kind(s, kt) == TY_STR:
+        items = i4 + "if " + JO_V + used + jo_push(i5, jo_text(s, kt, JO_V + ".keys[_i]"))
+        if jo_kind(s, vt) == TY_STR:
+            items += jo_push(i5, jo_text(s, vt, JO_V + ".vals[_i]"))
+        end
+        items = i3 + "repeat " + JO_V + ".cap in _i:\n" + items + i4 + "end\n" + i3 + "end\n"
+    end
+    if jo_kind(s, vt) != TY_STR and not jo_flat(s, vt, 0):
+        probe := jo_probe(s, a, t, "{\"\":" + jo_sample(s, vt) + "}", i3, home, sp)
+        one := jo_value(s, a, vt, JO_V + ".vals[_i]", "_p.vals[_j]", i6 + JIND + JIND, home, sp)
+        own := jo_value(s, a, vt, "_p.vals[_j]", "_p.vals[_j]", i6, home, sp)
+        if str.Len(probe) > 0 and str.Len(one) > 0:
+            items = items + probe + i3 + "if _pq > 0:\n" + i4 + "repeat _p.cap in _j:\n"
+            items = items + i5 + "if _p.state[_j] == (1 as i8):\n"
+            items = items + i6 + "repeat " + JO_V + ".cap in _i:\n" + i6 + JIND + "if " + JO_V + used + one
+            items = items + i6 + JIND + "end\n" + i6 + "end\n" + own
+            items = items + jo_push(i6, jo_text(s, kt, "_p.keys[_j]")) + i5 + "end\n" + i4 + "end\n" + i3 + "end\n"
+            items = items + i3 + "_p.Free()\n"
+        end
+    end
+    mut out := JIND + "if " + JO_V + ".cap > 0:\n"
+    if str.Len(items) > 0:
+        out = out + i2 + "if " + JO_W + ".count == 0:\n" + items + i2 + "end\n"
+    end
+    out = out + jo_push(i2, JO_V + ".keys") + jo_push(i2, JO_V + ".vals") + jo_push(i2, JO_V + ".state")
+    ret out + i2 + JO_N + ".Push(" + JO_V + "._lend())\n" + JIND + "end\n"
+end
+
+func jo_struct_body(
+    s &: Sema, a &: at.Ast, t: int, home: int, sp: co.SrcSpan
+): str:
+    mems := scope_at(s, sym_at(s, ty_at(s, t).decl).members).symbols
+    mut out := ""
+    repeat mems.Len() in i:
+        f := mems.Get(i)
+        fv := sym_at(s, f)
+        if fv.kind != SYM_FIELD or jd_attr_of(s, a, f, sp).skip:
+            continue
+        end
+        name := derive_ident(fv.name)
+        out += jo_value(s, a, fv.ty, JO_V + "." + name, JO_W + "." + name, JIND, home, sp)
+    end
+    ret out
+end
+
+func jo_source(
+    s &: Sema, a &: at.Ast, t: int, fname: str, home: int, sp: co.SrcSpan
+): str:
+    spelling := derive_type_spelling(s, t)
+    if str.Len(spelling) == 0:
+        ret ""
+    end
+    mut body := ""
+    if jo_is_map(s, t):
+        body = jo_map_body(s, a, t, home, sp)
+    else jo_is_list(s, t):
+        body = jo_list_body(s, a, t, home, sp)
+    else not jo_flat(s, t, 0) and ty_at(s, t).kind == TY_STRUCT:
+        body = jo_struct_body(s, a, t, home, sp)
+    end
+    if str.Len(body) == 0:
+        body = JIND + JO_N + ".Reserve(0)\n"
+    end
+    mut out := "func " + fname + "(" + JO_V + " &: " + spelling + ", " + JO_W + " &: " + spelling
+    out = out + ", " + JO_N + " &: Vector<i64>):\n" + body
+    ret out + JIND + "ret\nend\n"
+end
+
+func derive_json_own(s &: Sema, a &: at.Ast, t: int, home: int, sp: co.SrcSpan): str:
+    if t < 0 or s.program == 0:
+        ret ""
+    end
+    fname := derive_json_name(s, "_jsonown_", t)
+    if derive_registry_find(s, fname) != 0:
+        ret fname
+    end
+    if scope_lookup_local(s, s.global, fname) != 0:
+        ret ""
+    end
+    derive_registry_claim(s, fname)
+    ret derive_json_finish(s, a, jo_source(s, a, t, fname, home, sp), fname, home)
+end
+
+func check_json_own_builtin(s &: Sema, a &: at.Ast, n: int, sp: co.SrcSpan): int:
+    fallback := sema_ty(s, TY_VOID)
+    if at.ChildCount(a, n) != 3:
+        serr(
+            s,
+            12,
+            sp,
+            co.Format2(
+                i18.Tr("'%s' takes %zu arguments"), co.ArgStr("jsonown"), co.ArgUint(3 as u64)
+            )
+        )
+        ret sema_decorate(s, a, n, fallback)
+    end
+    argt := sema_check_expr(s, a, at.Child(a, n, 0))
+    _w := sema_check_expr(s, a, at.Child(a, n, 1))
+    _n := sema_check_expr(s, a, at.Child(a, n, 2))
+    home := derive_home_of(s, s.cur, "__jdgstr")
+    if home == 0:
+        serr(
+            s,
+            12,
+            sp,
+            co.Format2(
+                i18.Tr("'%s' is internal to std/encoding/json; use json.%s instead"),
+                co.ArgStr("jsonown"),
+                co.ArgStr("Unmarshal")
+            )
+        )
+        ret sema_decorate(s, a, n, fallback)
+    end
+    before := dg.ErrorCount(s.diag)
+    fname := derive_json_own(s, a, argt, home, sp)
+    if str.Len(fname) == 0:
+        if dg.ErrorCount(s.diag) == before:
+            serr(
+                s,
+                2,
+                sp,
+                co.Format1(
+                    i18.Tr("cannot decode a value of type '%s' as JSON"),
+                    co.ArgStr(type_disp(s, argt))
+                )
+            )
+        end
+        ret sema_decorate(s, a, n, fallback)
+    end
+    ret check_json_bind(s, a, n, fname, fallback)
+end

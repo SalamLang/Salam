@@ -1,6 +1,7 @@
 # One shape for every Salam backend
 
-Status: accepted design (2026-12-17), not implemented. Builds on
+Status: accepted design (2026-12-17), implemented on 2026-12-18 except for the
+points listed under "Not done yet" in section 18. Builds on
 `APP_SHAPE.md`, `ROUTING.md` and `SERVER.md`. `APP_SHAPE.md` covers front
 projects (`type = "dsl"`); this file covers back projects (`type = "api"`).
 The front stays a separate project, as `SERVER.md` says.
@@ -48,7 +49,7 @@ The test for the whole design:
 17. A complete example
 18. Order of work
 
-## Where things are (2026-12-17)
+## Where things were before this design (2026-12-17)
 
 - `salam init --type=http` writes one `main.salam` (`tpl_http_main` in
   `compiler/cli/cli_init.salam`).
@@ -56,7 +57,7 @@ The test for the whole design:
   is an `i64` (`std/net/router`). `ai/backend` has 149 such lines.
 - A handler takes the raw request id `ctx: i64` and builds its JSON by
   concatenation, as in ``send(ctx, 200, `{"sub":"` + t.claims.sub + `"}`)``
-  (`tests/en/webframework/authapi.salam`). A value with a quote in it breaks
+  (`tests/en/apps/auth/api_refresh.salam`). A value with a quote in it breaks
   the JSON.
 - Nothing separates what is stored from what is sent: a handler that returns a
   stored row sends every field of it.
@@ -119,6 +120,15 @@ Only `routes/` or `rpc/` is required; a folder that is not needed is left out.
   in these folders has no `package` line; the folder decides it. A func
   without `pub` is private to its folder.
 - Folder names stay ASCII in Persian projects, as `pages/` does.
+- Each source file is read in its own language: a `// زبان: فارسی` or
+  `// lang: en` line first, else the keywords it uses, as for a single file.
+  A file that does not show one takes the language of the project: that of
+  `main.salam`, else `--lang`, else the language most of the other files use,
+  else English. So a Persian project needs neither the line nor the flag, and
+  there is no key for it in `salam.toml`. This is about the source only; the
+  language of an answer is section 8.
+- A file may use another language than `main.salam`. It then writes the names
+  of its own language (`Request` and `config`, or `درخواست` and `تنظیمات`).
 
 ### Dependency direction
 
@@ -204,7 +214,7 @@ end
 ```
 
 - A handler's result is a type of `outputs/`, a `Vector` or `api.Page` of
-  one, a scalar (`str`, `int`, `bool`), `api.File`, or nothing (E363). A model
+  one, a scalar (`str`, `int`, `bool`), `api.FileResponse`, or nothing (E363). A model
   is never a result, so a stored field such as `password_hash` cannot reach a
   client by mistake.
 - `as` turns a model into an output by copying the fields of the same name:
@@ -931,6 +941,7 @@ missing key is a build message, not a surprise in production:
 - W371: a key that the `default` language has and another language lacks; that
   language shows the default text.
 - W372: a key that nothing uses.
+- How each of these four decides is in section 15, "How the checks decide".
 - `salam new locale ar` writes `locales/ar.toml` with every key the project
   uses, the default language text beside each, ready to translate.
 
@@ -953,19 +964,26 @@ formats = ["json", "msgpack", "form"]
 | `json`     | `application/json`                                             | `encoding/json`       | yes       | yes |
 | `msgpack`  | `application/msgpack`                                          | `encoding/msgpack`    | yes       | yes |
 | `xml`      | `application/xml`                                              | `encoding/xml`        | yes       | yes |
-| `protobuf` | `application/x-protobuf`                                       | `encoding/protobuf`   | yes       | yes |
 | `form`     | `application/x-www-form-urlencoded`, `multipart/form-data`     | `encoding/query`      | yes       | no  |
 | `csv`      | `text/csv`                                                     | `encoding/csv`        | no        | a `Vector` or `api.Page` of a flat output |
 
+- `protobuf` is served over gRPC (below), not over plain HTTP.
 - `json` is always on and is the default. The body is decoded by its
   `Content-Type` (415 for a format not listed), and the answer is encoded by
   `Accept` (406 when nothing listed fits).
 - An input field of type `api.Upload` takes a file of a multipart body:
   `name`, `type`, `size` and its bytes. `[api] upload_limit` caps one file;
   a file over it is a field error `too_large`.
-- A result of type `api.File` (a path or bytes, a content type and a download
-  name) is sent as a file, with `Range`, `ETag` and 304, through the existing
-  `http.File`.
+- A handler whose result type is `api.FileResponse` answers with a file:
+  `ret try api.File("data/report.csv")`. `File` is the built-in file type of
+  the language, so the result type has the longer name. The value holds a path,
+  a content type (empty means the type of the filename) and a download name.
+  A missing file is the normal 404 answer. `api.FileIn(dir, name)` takes a name
+  that came from the client and keeps it inside the folder. The file is sent
+  with `Range`, `ETag` and 304, and from its compressed copy when one exists.
+  The OpenAPI document lists it as a binary answer, the generated clients leave
+  the route out, and an `rpc/` method cannot return it (E363). Bytes made in
+  memory are sent with `req.Raw()`.
 
 ### gRPC and JSON-RPC: `rpc/`
 
@@ -1148,7 +1166,12 @@ end
 - A field keeps its default when the variable is not set.
 - The checks run once at start. A failure stops the server with a message that
   names the variables.
-- The value is the global `config`, read only, visible in every folder.
+- The value is the global `config`, read only, visible in `main.salam` and in
+  every folder that joins the program. A file that is included, as those of
+  `lib/` are, does not see it: give it the value as a parameter.
+- With a `func main` of its own, `config` is filled before `main` runs; without
+  one, right before `Start`. A global outside a func is set earlier, so it
+  cannot read `config`.
 
 ### `main.salam`
 
@@ -1217,13 +1240,35 @@ metrics = ""             # "" turns it off; off by default outside salam run
   `compiler/sal_layout/layout_pages.salam`; attaching folders and the
   placement checks reuse `layout_project.salam`.
 
-Memory: a backend runs for months. The wrapper frees what it decodes and what
-it encodes when the call ends, with a call scoped free list like
-`ssrpage.PageKeep` and `PageEnd`. Strings given to a header are handed over
-with `http.Own`. Messages come from the built-in table and are not copied.
-`tools/bash/test-api-rss.sh` builds the starter, sends 20,000 calls (valid and
-invalid inputs, three languages, JSON and gRPC) and fails when the resident
-set grows by more than 1 MB.
+Memory: a backend runs for months, so a call frees what it made when it ends:
+the decoded input, the encoded answer, the request's own strings and the parts
+of an upload. Strings given to a header are handed over with `http.Own`.
+Messages come from the built-in table and are not copied.
+
+**An input lives as long as its call.** A handler reads it, passes it on and
+returns it in its output. A text that has to live longer (in `store/`, in a
+cache, in a thread that outlives the call) is copied first, like a header or a
+path parameter: `User { name = str.Clone(name) }`. Binding it to a query of
+`std/db` needs no copy.
+
+How it works:
+
+- `Read` hands each string and each list buffer that the decoder made to the
+  call (`json._claim`, a function per type that the compiler derives next to
+  the decoder), also when it refuses the input. A field that keeps its default
+  is left alone.
+- The handler gets the lists of its input lent: `Push`, `Put` and `Reserve`
+  copy a lent list first, and `Free` on it does nothing. So a handler may
+  change its copy of the input in any way. A list that it grew is its own:
+  `defer args.sizes.Free()` is right whether the list grew or not. It must not
+  call `mem.Free` or `FreeAll` on the texts.
+- Not yet: a list that a handler makes and returns in its output stays in
+  memory, about 100 bytes for a short list on each call. The wrapper cannot
+  free it by itself, because `store/` may still hold the same list.
+- `tools/bash/test-api-rss.sh` builds the starter and
+  `tests/en/api/input_memory`, sends thousands of valid, refused and large
+  inputs and fails when the resident set grows. `ASAN=1` runs the same calls
+  with the address sanitizer.
 
 What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
 
@@ -1314,10 +1359,6 @@ What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
 - In a Persian project the generated code calls the Persian names of
   `net/api`, `net/router`, `net/http`, `net/http/swagger`, `os`,
   `os/signal`, `time`, `conv`, `io` and `log`.
-- Not yet: freeing the decoded input when the call ends. The handler gets
-  the decoded strings and may keep them (in `store/`, in a cache, in its
-  result), so freeing them at `End` is not safe without knowing that
-  nothing kept them.
 - The access log writes an rpc call as one line with `method=RPC`, the
   method name and its protocol, in place of the local path:
   `method=RPC rpc=Users.GetUser protocol=grpc status=200 ms=0 lang=en`.
@@ -1333,7 +1374,7 @@ languages, and tests in English and Persian.
 
 The package is `std/net/api` (`api.salam`, `state.salam`, `messages.salam`,
 `errors.salam`, `input.salam`, `output.salam`, `edge.salam`, `formats.salam`,
-`upload.salam`, `ops.salam`). What the generated code calls:
+`upload.salam`, `ops.salam`, `public.salam`). What the generated code calls:
 
 ```salam
 api.Configure(s: api.Settings)
@@ -1359,8 +1400,66 @@ api.FieldError(field: str, code: str): Error
 api.Invalid(code: str): Error
 api.With(e: Error, name: str, value: str): Error
 api.StatusOf(e: Error): int
+api.MountPublic(r &: router.Router, dir: str)
+api.RoutePublic(prefix: str, fn: i64)
+api.CheckPublic(): bool
+api.SendPublic(req: api.Request)
+api.File(path: str): api.FileResponse throw
+api.FileIn(dir: str, path: str): api.FileResponse throw
+api.SendFile(req: api.Request, f: api.FileResponse)
 ```
 
+- When the project has `public/`, the generated registration ends with
+  `api.MountPublic(r, "public")` instead of `router.SetFallback(r,
+  api.NotFound)`. A GET or HEAD that no route takes is answered from the
+  folder at `/`, without `[api] prefix`, so a route always wins over a file. A
+  folder answers with its `index.html` and is never listed; without the last
+  slash it redirects (308). Anything else is `api.NotFound`. Names that start with `.`, `..`, `\`, `:` and `%00` are
+  refused, and the file must stay inside the folder after links are
+  followed. The server looks for `public/` in its working directory first and
+  then next to its executable (links to the executable are followed). When
+  neither has it, the generated main prints one line at start, from
+  `api.CheckPublic()`, and the server goes on without the files.
+- The files go through `[middleware]` like routes. `"*"` covers them, a plain
+  key such as `"/private"` covers that folder, and in a pattern `:id` or
+  `[id]` is any one name and a last `*rest` or `[...rest]` is one name or more,
+  so `"/files/:id"` covers `files/plan.txt` and everything deeper. `:id?`,
+  `*rest?` and `([id])` may be absent. `"GET /x"` covers GET and HEAD, and
+  `"-name"` removes a name. A key with more parts is the more specific one; with
+  as many parts a plain name comes after `:id`, and `:id` after `*rest`. Case is
+  ignored for the letters A to Z.
+- A key is compared with the path of the file that would be sent, after
+  decoding: `/files/` is `files/index.html`, and `/notes.txt.br` is guarded like
+  `/notes.txt`, unless a key names the copy. A path with a doubled slash is 404.
+  On Windows and macOS, when a key other than `"*"` covers files, the path must
+  spell each name as the folder has it, so a short name or another spelling is
+  404 and cannot pass a guard.
+- A key written for a route also covers the files at that address: with
+  `"/:id" = ["auth"]` every file of `public/` needs `auth`. Give the open ones a
+  more specific key, such as `"/assets" = ["-auth"]`. The values of a pattern are
+  not set for a file.
+- A key that cannot be followed for files is E374 when the project has
+  `public/`: a part such as `*.txt`, or a `*rest` that is not last. So are keys
+  that overlap in more than 256 ways, and a key that matches no route, service
+  or file of `public/`.
+- The generated code registers one wrapper per key, and per overlap of two
+  keys, with `api.RoutePublic`; each wrapper runs its guards before
+  `api.SendPublic`. `salam routes` lists each one that has files as
+  `GET /files/:id/*  -> public/` with its middleware.
+- An answer from `public/` has the content type of its name, an `ETag` (with
+  `[api] etag`) and 304, one `Range` with 206 or 416, and
+  `Cache-Control: no-cache`, so a browser asks again and gets the 304. An
+  `After` middleware can set a longer life. It is in the access log and has the
+  secure headers; it has no `Content-Language`.
+- `salam test` mounts `public/` too, so `api.Call("GET", "/app.css", "", "en")`
+  finds the file, with its middleware, and `body` holds its text.
+- `salam build` writes `.br` (Brotli 11), `.zst` (Zstandard 19) and `.gz`
+  copies next to each text file of `public/` (HTML, CSS, JavaScript, JSON, SVG,
+  Wasm, fonts and the like, 256 bytes or more), and only when the copy is
+  smaller. A copy newer than its file is not written again. `MountPublic`
+  sends the copy that `Accept-Encoding` prefers among the fresh copies that
+  exist, with `Content-Encoding` and `Vary: Accept-Encoding`, and the type of
+  the original file; with none it sends the file.
 - `Settings` has one field per key of `[api]`, `[api.errors]`,
   `[api.i18n]`, `[api.output]`, `[api.rate_limit]` and `[api.compression]`,
   with the same names; sizes and durations stay strings (`"1mb"`, `"30s"`).
@@ -1670,6 +1769,81 @@ api.CallRpc(method: str, params: str, lang: str): api.CallResult
     (`db.AddMigration` for each pair, then `db.MigrateUp`); the starter's
     `migrations/001_users.sql` creates the table of its `User` model.
 
+### Clients (as built)
+
+`salam build --client=salam:DIR` and `--client=ts:DIR` (also `salam check`,
+and the flag may be given more than once) write a client after the project
+is checked. They read the project the way `salam routes` does, so a client
+can be written without building the server.
+
+The Salam client is one file, `DIR/<package>.salam`, where `<package>` is
+`name` of `[package]`. A program includes it (`include shop
+"client/shop.salam"`); it needs only `net/http` and `encoding/json` from std.
+
+```salam
+include shop "client/shop.salam"
+
+func main:
+    shop.Connect("http://127.0.0.1:8080")
+    shop.SetLang("fa")
+    shop.SetToken(token)
+    try:
+        u := shop.PostUsers(shop.CreateUser { name = "Sara" as shop.Name, email = "sara@example.com" as shop.Email })
+        page := shop.GetUsers(shop.SearchUsers { limit = 10 })
+        found := shop.Find(shop.UserRef { id = u.id })
+        shop.DeleteUsersById(shop.UserRef { id = u.id })
+    catch e:
+        p := shop.ProblemOf(e)
+        println shop.StatusOf(e), e.code, e.message, p.fields.Len()
+    end
+end
+```
+
+- Settings are package state: `Connect(base)`, `SetLang(lang)` (sent as
+  `Accept-Language`), `SetHeader(name, value)` and `SetToken(token)`
+  (`Authorization: Bearer`). Persian: `اتصال`, `تنظیم زبان`,
+  `تنظیم سرصفحه`, `تنظیم توکن`.
+- One function per route: the method word, then the path in PascalCase,
+  with `By<Param>` for a parameter (`GET /users/:id` is `GetUsersById`,
+  `/` is `Index`). Persian uses the method word (`دریافت`, `ارسال`,
+  `قراردادن`, `وصله`, `حذف`), the path words and `با <param>`
+  (`دریافت users با id`). One function per rpc method, named as the source
+  names it (`Find`, `یافتن`); when two services share a method name, the
+  service is put in front (`UsersFind`). A name that meets a helper of the
+  client gets a number.
+- A call takes the input struct, or nothing when the route has no input,
+  and returns the output, or nothing for a call without a result. Path
+  fields go in the path (an optional segment is left out when its field is
+  empty), GET and DELETE send the rest in the query (arrays as repeated keys),
+  and POST, PUT and PATCH send it as JSON. An rpc call is a JSON-RPC 2.0
+  request to `[rpc] path`.
+- The client declares only what its calls use: the inputs, the outputs, the
+  types they mention and `Page<T>`. Embedded structs are written out flat,
+  because the server reads them flat. Validated types stay distinct types
+  with their base, without the settings: the server checks them. With
+  `output.keys = "camel"` the fields get `@json` names, and with
+  `output.envelope` the answer's `data` is unwrapped.
+- An error is a thrown `Error` with `code` and `message` from the answer, the
+  HTTP status in `column` (`StatusOf(e)`) and the whole error object as JSON
+  in `context`. `ProblemOf(e)` reads it into a `Problem` (`status`, `code`,
+  `message`, `lang`, `request_id`, `fields`). A server that cannot be reached
+  gives status 0 and code `unavailable`. The error kind follows the status:
+  0, 429 and 503 are `Unavailable`, 404 `NotFound`, 409 `AlreadyExists`, 401
+  and 403 `PermissionDenied`, 504 `Timeout`, other 5xx `Internal` and other
+  4xx `InvalidArgument`.
+- In a Persian project the client is Persian: the keywords, the std names
+  and the names of the source as they are written.
+- Upload inputs (`api.Upload`) are not supported by the client yet; such a
+  call is left out.
+
+`--client=ts:DIR` writes `DIR/client.ts`: an interface per struct, a union
+of strings per enum, a type per alias, `Page<T>`, an `ApiError` class
+(`status`, `code`, `lang`, `requestId`, `fields`, `body`, `field(name)`) and
+a `Client` class with one async method per call (the Salam name with a
+lower first letter: `getUsersById`). `connect(base, { lang, token, headers,
+fetch })` makes a client. It uses `fetch` and nothing else, and passes
+`tsc --strict`.
+
 ## 14. Tools
 
 - `salam init --type=api` writes the example of section 17, in English or
@@ -1693,7 +1867,11 @@ api.CallRpc(method: str, params: str, lang: str): api.CallResult
     `h` moved in as a `Get` that calls `req.Raw()`. That move is always
     possible, so an old backend moves mechanically and gets typed one handler
     at a time;
-  - turns each `os.Env("NAME")` read into a `Config` field;
+  - turns each `os.Env("NAME")` read into a `Config` field, also when a
+    `func main` stays. A read stays, with its reason, in `config.salam`
+    itself, in an included file, outside a func, when the program changes the
+    environment after `Config` is filled (`env.LoadDotEnv`, `env.Set` and the
+    like), and when `config` or `Config` is already a name in the project;
   - fixes W360 and W367.
 - The language server lists the routes and services of a project, goes from a
   URL to its file, and from a message code to its `locales/` entries.
@@ -1711,6 +1889,52 @@ max_handler = 30     # statements in one handler
 max_routes = 5       # handlers in one route or rpc file
 max_func = 60        # statements in one func of services/ or store/
 ```
+
+A limit must be a whole number of 1 or more; `0`, a negative number or a
+value that is not a number is an error that names the key. A lower limit is
+allowed.
+
+### How the checks decide (as built)
+
+The checks live in `compiler/sal_layout/layout_apilint.salam`. They read each
+file of the project before it joins the program, so a file is judged by its own
+imports and declarations. The rule everywhere: when a check cannot be sure, it
+stays quiet. `salam check` and `salam build` print the W codes and still exit
+0; E370 and E371 fail them, and `salam routes` too.
+
+Folders are named by the first part of the path: `routes/`, `rpc/`,
+`middleware/`, `services/`, `store/`, the data folders `types/`, `inputs/`,
+`outputs/` and `models/`, plus `main.salam`, `config.salam` and `lib/`. An
+import is judged by its std path, so a Persian import (`واردسازی دیتابیس`)
+counts as `db`.
+
+`lib/` holds plain helpers, so only the rules that name the one place of a
+thing apply to it: W361 (the database belongs in `store/`), W366 (shared state
+belongs in `store/`) and W367 (the environment is read in `config.salam`).
+Which protocol a helper knows, how long it is and what it returns are its own
+business: W360, W362 to W365, W368 to W370 and W373 say nothing there, and
+E371 does not look for the text of a code written there. All files of `lib/`
+are read, included or not; a file that does not parse is left to the compiler,
+which reports it where it is included.
+
+| code | fires when |
+| ---- | ---------- |
+| W360 | a func of `main.salam` takes a `Request`; or a func named like a handler (`Get`, `Post`, `Put`, `Patch`, `Delete`, or the Persian names) that takes a `Request` sits in `services/`, `store/`, `config.salam` or a data folder |
+| W361 | a file of `routes/`, `rpc/`, `middleware/`, `services/` or `lib/` imports `db` or a package under it (`db.postgres`, `db.redis`, `db.sqlite`, ...): store/ is the only code that touches the database |
+| W362 | a file of `services/` imports a protocol package (`net.http` and the packages under it, `net.router`, `net.websocket`, `net.socketio`, `web`, `grpc`, `rpc`, `graphql`), or a func of it takes a `Request` or a `Response`. `net.api` is not a protocol here: services throw `api.Fail` and build `api.Page` |
+| W363 | a file of a data folder imports a package that does I/O (the protocol packages, `db`, `os`, `io`, `fs`, `log`, any `net.*` but `net.api`), names `store.` or `services.`, or has a func that takes a `Request` |
+| W364 | the W362 rule, for `store/` |
+| W365 | in `routes/` or `rpc/`, a `ret`, or an argument of a call named `Send`, `Text`, `Json` or `Write` (and the like) in those folders and `middleware/`, is a `+` chain with at least one value that is not a literal and a literal holding `{"` or `":` |
+| W366 | a top level `mut` outside `store/`, `main.salam` and `lib/` included; `const` and plain `:=` globals are fine |
+| W367 | `os.Env`, the built-in `env` or `getenv`, or a call of the `env` package, anywhere but `config.salam`, `lib/` included |
+| W368 | a handler has more than `max_handler` statements. Every statement of a block counts, those inside an `if`, a loop or a lambda too. A handler is a `pub` func of `routes/` named after a method whose first parameter is a `Request`, or a `pub` func of `rpc/` whose first parameter is a `Request` |
+| W369 | a file of `routes/` or `rpc/` has more than `max_routes` handlers. A route file has at most five, so at the default it fires only for `rpc/` |
+| W370 | a func of `services/` or `store/`, private ones too, has more than `max_func` statements, counted as for W368 |
+| W371 | a `[messages]` or `[labels]` key of the `default` language's file is missing from another file of `locales/`; only languages that have a file are compared, so `languages = ["ar"]` with no `ar.toml` says nothing |
+| W372 | a `[messages]` key is used by nothing (labels are not checked). A key is used when it, or the code after `error.`, is a built-in code; when its first part names a type, input, output or model (`Age.range`, `CreateUser.password.same_as_username`); when it or its code is written as a string literal in any `.salam` file of the project (`req.T("order_placed")`, `api.Fail(409, "email_taken")`); W372 says nothing at all when a project passes a code that is not a literal to `Fail`, `FieldError`, `Invalid` or `T` |
+| W373 | a field of a struct of `outputs/` is named `password`, `token`, `secret`, `hash` or `key`, or ends in one (`password_hash`, `api_key`, `apiKey`, Persian `گذرواژه`, `رمز`, `توکن`, `درهم`, `کلید`, `راز`). `token` and `key` are allowed in an output whose name says it carries a credential (it holds `Session`, `Token`, `Login`, `Auth` or `Credential`, Persian `نشست`, `توکن`, `ورود`, `هویت`): a login answers with a token on purpose, as `SessionView` of the starter does |
+| E370 | a `{name}` in a `[messages]` text is not one of `label`, `field`, `min`, `max`, `count`, `values`, is not a literal name given to `With` in the code, and is not written as a string literal in any `.salam` file. Text in braces with a space, a quote, a `:` or a `,` is not a placeholder. When a `With` name is not a literal, E370 says nothing |
+| E371 | the literal code of `api.Fail` has no `error.<code>` key in the `[messages]` of the `default` language, or the literal code of `api.FieldError` or `api.Invalid` has no key that is the code or ends in `.<code>` there; built-in codes (the ones `std/net/api/messages.salam` has a text for, `format.*` and `validation_failed.*` included) never need one |
 
 ## 16. Diagnostics
 
@@ -1753,7 +1977,8 @@ The codes below were free on main on 2026-12-17. Check again with
 
 An `as` to a validated type without `try` reuses E155, with a hint that names
 the type. Each message has a Persian text in `compiler/i18n.salam` and an
-error fixture with its Persian twin.
+error fixture with its Persian twin. `salam explain` has a text with a wrong and
+a right example for each code (`compiler/cli/cli_explain.salam`).
 
 ## 17. A complete example
 
@@ -1978,11 +2203,21 @@ three violations in its `BadRequest` details.
 | 3 | validated types (compiler: settings in a type body, `check`, `as` that checks and needs `try`), `types/`, struct `rule`s at decode time, every failure collected, `api.FieldError`, `api.Invalid`; E369 |
 | 4 | languages: `[api.i18n]`, `detect`, `locales/`, built-in English, Persian and Arabic texts, plural rules in `std/i18n`, native digits, `req.T`, `salam new locale`; E370, E371, W371, W372 |
 | 5 | layers: `services/`, `store/`, `config.salam`, `main.salam` hooks, timeouts and `req.Context()`, `[api]` safety settings, `rate_limit`, built-in operations; W360 to W367 |
-| 6 | formats (`msgpack`, `xml`, `protobuf`, `form`, `csv`), `api.Upload`, `api.File`, `etag`, `[api.compression]` with Zstandard and gzip, a Brotli encoder and decoder in `std/compress`, build-time compressed `public/` |
+| 6 | formats (`msgpack`, `xml`, `protobuf`, `form`, `csv`), `api.Upload`, `api.File` with `api.FileResponse`, `etag`, `[api.compression]` with Zstandard and gzip, a Brotli encoder and decoder in `std/compress`, build-time compressed `public/` |
 | 7 | `rpc/`: gRPC and JSON-RPC, `rpc.lock`, `--proto`, the error mapping, `api.CallRpc`; E375 |
 | 8 | OpenAPI at build time and `/_docs`, `--client=salam` and `--client=ts`, the in process test client, `migrations/` and `salam migrate` |
 | 9 | size rules W368 to W370, `salam fix --structure` for API projects, the language server |
-| 10 | `tests/en/webframework` moves to `tests/en/api/<name>/`; a part of `ai/backend` moves once a release ships batches 1 to 5; the warnings become errors in the next minor release |
+| 10 | the old web framework test programs move to `tests/en/api/<name>/`; a part of `ai/backend` moves once a release ships batches 1 to 5; the warnings become errors in the next minor release |
+
+### Not done yet
+
+Batches 1 to 9 are merged, except for these points:
+
+- batch 2: a list that a handler makes and returns is not freed (section 12);
+- batch 6: `protobuf` bodies over plain HTTP (`formats` accepts the name, and it
+  has no effect);
+- batch 10: `ai/backend` and the change from warnings to errors wait for a
+  release.
 
 New syntax (the settings in a type body, `as` that checks, `as` between
 structs) can be used by projects as soon as it is merged. Std, the site and

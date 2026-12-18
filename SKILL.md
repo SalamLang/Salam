@@ -44,7 +44,7 @@ example compiled and run), and a reference page for every std package under
 
 > **Source of truth.** When a detail is missing here, read real code:
 > `std/<pkg>/*.salam` for exact stdlib signatures, and
-> `tests/en/{apps,basics,data,features,games,interop,stdlib,types,webframework}/**`
+> `tests/en/{apps,basics,data,features,games,interop,stdlib,types,api}/**`
 > for idioms. Do **not** invent APIs.
 
 ## Contents
@@ -2222,7 +2222,7 @@ end
 ```
 
 Worked examples: `tests/en/apps/auth/` (seven programs), the five REST APIs in
-`tests/en/apps/*api/`, and `tests/en/webframework/authapi.salam`. Package
+`tests/en/apps/*api/`, and the API project `tests/en/api/authapi/`. Package
 tests: `tests/en/stdlib/jwt_demo.salam` and `jwt_errors_demo.salam` (one line per code).
 
 ### Databases (`import db`, `import db.<engine>`)
@@ -3403,7 +3403,7 @@ Before calling anything impossible, look in `tests/`, `std/` and `docs/`:
   `basics`, `features`, `types`, `stdlib`,
   `interop`, `data`, `db`, `games`, `cross`, `llvm`, `js`, `page`, `desktop`,
   `opencv`, `raylib`, `ssh`, `ssl`, `tls`, `packages`, `project`, `fmt`,
-  `lint`, `errors`, `repl`, `webframework`, `webview_cef`; also `tests/kernel`,
+  `lint`, `errors`, `repl`, `api`, `webview_cef`; also `tests/kernel`,
   `tests/lsp` and `tests/fixtures`.
 
 ### Packages from GitHub (the package manager)
@@ -3526,7 +3526,7 @@ Read the real code; it is the specification:
 
 - Idioms & complete programs: `tests/en/`
   (`basics/`, `features/`, `types/`, `stdlib/`, `interop/`, `apps/`,
-  `webframework/`, `games/`).
+  `api/`, `games/`).
 - Exact stdlib signatures & behavior: `std/<pkg>/*.salam`
   (`grep -rn "pub func" std/<pkg>`).
 - The precise semantic rules (what is and isn't allowed): the `.salam` cases in

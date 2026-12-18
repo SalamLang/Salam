@@ -1,0 +1,341 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import device.files
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import env
+    import gui.device
+    import mem
+    import os
+    import os.dbus
+    import str
+    import thread
+    import time
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func socket(domain: int, kind: int, protocol: int): int
+        func bind(fd: int, addr: void*, size: u32): int
+        func listen(fd: int, backlog: int): int
+        func accept(fd: int, addr: void*, size: void*): int
+        func shutdown(fd: int, how: int): int
+        func close(fd: int): int
+        func read(fd: int, buf: void*, n: u64): i64
+        func write(fd: int, buf: void*, n: u64): i64
+    end
+end
+
+mut passed := 0
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    mut listener := -1
+    mut folder := ""
+    mut rules := 0
+    mut serving := thread.Thread {}
+end
+
+func check(name: str, ok: bool):
+    if ok:
+        passed++
+    else:
+        println "FAIL", name
+    end
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    func read_bytes(fd: int, n: int, out &: Vector<u8>): bool:
+        buf := mem.MustAllocateZeroed(1 as u64) as u8*
+        defer mem.Free(buf as void*)
+        repeat n:
+            if read(fd, buf as void*, 1 as u64) != 1:
+                ret false
+            end
+            out.Push(buf[0])
+        end
+        ret true
+    end
+
+    func read_line(fd: int): bool:
+        mut line := Vector {} as Vector<u8>
+        defer line.Free()
+        until read_bytes(fd, 1, line):
+            if line.Get(line.Len() - 1) == (10 as u8):
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func send(fd: int, m &: dbus.Message, noise: bool = false):
+        m.serial = 9 as u32
+        try:
+            data := try dbus.EncodeMessage(m)
+            defer data.Free()
+            n := data.Len()
+            copies := noise ? 2 : 1
+            buf := mem.MustAllocateZeroed((n * copies) as u64) as u8*
+            defer mem.Free(buf as void*)
+            repeat n * copies in i:
+                buf[i] = data.Get(i % n)
+            end
+            if noise:
+                buf[1] = 9 as u8
+            end
+            _n := write(fd, buf as void*, (n * copies) as u64)
+        catch e:
+            println "FAIL encode", e.message
+        end
+        dbus.FreeMessage(m)
+    end
+
+    func word(v: Vector<u8>, at: int): int:
+        a := v.Get(at) as int
+        b := v.Get(at + 1) as int
+        ret a + b * 256
+    end
+
+    func answer(fd: int, m: dbus.Message):
+        mut reply := dbus.Message { kind = dbus.MessageKind.MethodReturn, reply_serial = m.serial }
+        mut name := ""
+        switch m.member:
+            "Hello":
+                reply.body.Push(dbus.String(":1.7"))
+                break
+            end
+            "AddMatch":
+                rules++
+                break
+            end
+            "Get":
+                reply.body.Push(dbus.Variant(dbus.Uint32(4 as u32)))
+                break
+            end
+            "Echo":
+                reply.body.Push(dbus.String("one text"))
+                break
+            end
+            "Noise":
+                send(fd, reply, true)
+                ret
+            end
+            "Flood":
+                repeat 1100 in i:
+                    mut tick := dbus.NewSignal("/a", "a.b", "Tick")
+                    tick.body.Push(dbus.Uint32(i as u32))
+                    send(fd, tick)
+                end
+                break
+            end
+            "GetAll":
+                reply.body.Push(dbus.String("not a dictionary"))
+                break
+            end
+            "Boom":
+                reply.kind = dbus.MessageKind.ErrorReply
+                reply.error_name = str.Clone("org.freedesktop.DBus.Error.AccessDenied")
+                reply.body.Push(dbus.String("not for you"))
+                break
+            end
+            "OpenFile":
+                name = "pick.txt"
+                break
+            end
+            "SaveFile":
+                name = "saved.txt"
+                break
+            end
+        end
+        if name == "":
+            send(fd, reply)
+            ret
+        end
+        mut token := ""
+        mut refuse := false
+        try:
+            options := try m.Arg(2)
+            token = try (try options.Get("handle_token")).Str()
+            if options.Has("current_name"):
+                refuse = (try (try options.Get("current_name")).Str()) == "refuse.txt"
+            end
+        catch e:
+            println "FAIL options", e.message
+        end
+        if refuse:
+            reply.kind = dbus.MessageKind.ErrorReply
+            reply.error_name = str.Clone("org.freedesktop.portal.Error.NotAllowed")
+            send(fd, reply)
+            ret
+        end
+        path := "/org/freedesktop/portal/desktop/request/1_7/" + token
+        reply.body.Push(dbus.ObjectPath(path))
+        send(fd, reply)
+        mut uris := Vector {} as Vector<dbus.Value>
+        uris.Push(dbus.String("file://" + folder + "/" + name))
+        mut results := dbus.Dict("s", "v")
+        results.Put(dbus.String("uris"), dbus.Variant(dbus.Array("s", uris)))
+        mut signal := dbus.NewSignal(path, "org.freedesktop.portal.Request", "Response")
+        signal.body.Push(dbus.Uint32(0 as u32))
+        signal.body.Push(results)
+        send(fd, signal)
+    end
+
+    func serve():
+        fd := accept(listener, null, null)
+        if fd < 0 or not read_line(fd):
+            ret
+        end
+        _n := write(fd, "OK 1234\r\n" as void*, 9 as u64)
+        mut going := read_line(fd)
+        until going:
+            mut data := Vector {} as Vector<u8>
+            going = read_bytes(fd, 16, data)
+            if going:
+                fields := word(data, 12)
+                going = read_bytes(fd, (fields + 7) / 8 * 8 + word(data, 4), data)
+            end
+            if going:
+                try:
+                    mut m := try dbus.DecodeMessage(data)
+                    answer(fd, m)
+                    dbus.FreeMessage(m)
+                catch e:
+                    println "FAIL decode", e.message
+                end
+            end
+            data.Free()
+        end
+        close(fd)
+    end
+
+    func start_bus(): thread.Thread:
+        name := "salam-portal-" + os.Pid()
+        addr := mem.MustAllocateZeroed(110 as u64) as u8*
+        defer mem.Free(addr as void*)
+        addr[0] = 1 as u8
+        repeat name.Len() in i:
+            addr[3 + i] = name[i] as u8
+        end
+        listener = socket(1, 1, 0)
+        check("bind", bind(listener, addr as void*, (3 + name.Len()) as u32) == 0)
+        check("listen", listen(listener, 1) == 0)
+        _s := env.Set("DBUS_SESSION_BUS_ADDRESS", "unix:abstract=" + name)
+        ret thread.New(spawn(serve))
+    end
+
+    func settle():
+        mut turns := 0
+        until turns < 200 and (files.PickState() == files.State.Waiting or files.SaveState() == files.State.Waiting):
+            time.Sleep(10)
+            if device.WatchReady():
+                device.Notify()
+            end
+            turns++
+        end
+    end
+
+    func errors():
+        try:
+            mut bus := try dbus.SessionBus()
+            repeat 3:
+                try:
+                    dbus.FreeValues(try bus.Call("a.b", "/a", "a.b", "Boom", Vector {} as Vector<dbus.Value>))
+                catch e:
+                    check("error text", e.message == "not for you")
+                    check("error code", e.code == "org.freedesktop.DBus.Error.AccessDenied")
+                    check("error kind", e.kind == ErrorKind.PermissionDenied)
+                    e.Release()
+                end
+                out := try bus.Call("a.b", "/a", "a.b", "Echo", Vector {} as Vector<dbus.Value>)
+                text := try out.Get(0).Str()
+                check("call", out.Len() == 1 and text == "one text")
+                dbus.FreeValues(out)
+                try bus.SetProperty("a.b", "/a", "a.b", "Level", dbus.Uint32(3 as u32))
+                mut v := try bus.GetProperty("a.b", "/a", "a.b", "Level")
+                check("property", v.IsInteger())
+                dbus.FreeValue(v)
+            end
+            bus.timeout_ms = 2000
+            try:
+                dbus.FreeValues(try bus.Call("a.b", "/a", "a.b", "Noise", Vector {} as Vector<dbus.Value>))
+                check("unknown kind", true)
+            catch e:
+                println "FAIL unknown kind", e.message
+            end
+            bus.timeout_ms = 25000
+            try:
+                mut all := try bus.GetAllProperties("a.b", "/a", "a.b")
+                dbus.FreeValue(all)
+                println "FAIL wrong reply"
+            catch e:
+                check("wrong reply", e.kind == ErrorKind.TypeMismatch)
+                e.Release()
+            end
+            dbus.FreeValues(try bus.Call("a.b", "/a", "a.b", "Flood", Vector {} as Vector<dbus.Value>))
+            check("queue limit", bus.Pending() == 1024)
+            mut first := try bus.Next(0)
+            check("oldest dropped", (try (try first.Arg(0)).Int()) == 76)
+            dbus.FreeMessage(first)
+            check("close", shutdown(bus.Fd(), 2) == 0)
+            bus.Close()
+        catch e:
+            println "FAIL bus", e.message
+        end
+    end
+
+    func portal():
+        check("supported", files.IsSupported())
+        before := rules
+        repeat 3:
+            check("open", files.RequestOpen("text/plain", true))
+            settle()
+            check("picked", files.PickState() == files.State.Ready)
+            check("save", files.RequestSave(folder + "/pick.txt", "saved.txt"))
+            settle()
+            check("saved", files.SaveState() == files.State.Ready)
+            check("size", os.FileSize(folder + "/saved.txt") == 5)
+            check("refused", not files.RequestSave(folder + "/pick.txt", "refuse.txt"))
+            check("failed", files.SaveState() == files.State.Failed)
+        end
+        check("one rule", rules == before and before == 1)
+        files.ClearPicked()
+        check("cleared", files.PickState() == files.State.Idle)
+    end
+
+    func run_portal():
+        folder = os.TempDir() + "/salam-portal-" + os.Pid()
+        _d := os.Mkdir(folder)
+        _w := os.WriteFile(folder + "/pick.txt", "hello")
+        portal()
+        _a := os.Remove(folder + "/pick.txt")
+        _b := os.Remove(folder + "/saved.txt")
+        _c := os.Rmdir(folder)
+    end
+end
+
+func main:
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        t := start_bus()
+        errors()
+        thread.Join(t)
+        close(listener)
+        serving = start_bus()
+        run_portal()
+        check("failures", passed == 48)
+    end
+    check("other systems", files.State.Idle != files.State.Ready)
+    println passed > 0 ? "portal ok" : "nothing ran"
+end

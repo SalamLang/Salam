@@ -92033,6 +92033,9 @@ _md5(data as void*, data.Len(), d)
 ret _hex_of(d, MD5_SIZE)
 end
 package crypto
+@en "RecommendedPasswordRounds"
+@fa "دورهای پیشنهادی گذرواژه"
+pub const RecommendedPasswordRounds := 600000
 func _free_all(parts &: Vector<str>):
 repeat parts.Len() in i:
 mem.Free(parts.Get(i) as void*)
@@ -92056,6 +92059,34 @@ salt := RandomHex(16)
 dk := Pbkdf2HmacSha256Hex(password, salt, PBKDF2_DEFAULT_ITERATIONS, 32)
 rounds := conv.FormatInt(PBKDF2_DEFAULT_ITERATIONS as i64)
 ret "pbkdf2-sha256$" + rounds + "$" + salt + "$" + dk
+end
+@en "HashPasswordRounds"
+@fa "درهم گذرواژه با دور"
+pub func HashPasswordRounds(password: str, rounds: int): str:
+if rounds < 1:
+ret HashPassword(password)
+end
+salt := RandomHex(16)
+dk := Pbkdf2HmacSha256Hex(password, salt, rounds, 32)
+ret "pbkdf2-sha256$" + conv.FormatInt(rounds as i64) + "$" + salt + "$" + dk
+end
+@en "PasswordRounds"
+@fa "دورهای گذرواژه"
+pub func PasswordRounds(encoded: str): int:
+mut parts := str.Split(encoded, "$")
+defer _free_all(parts)
+if parts.Len() != 4:
+ret 0
+end
+if parts.Get(0) != "pbkdf2-sha256":
+ret 0
+end
+ret conv.AtoiOr(parts.Get(1), 0)
+end
+@en "NeedsRehash"
+@fa "نیاز به درهم دوباره"
+pub func NeedsRehash(encoded: str): bool:
+ret PasswordRounds(encoded) < RecommendedPasswordRounds
 end
 @en "VerifyPassword"
 @fa "تایید گذرواژه"
@@ -101851,6 +101882,7 @@ const _MY_CLIENT_MULTI_RESULTS := 131072
 const _MY_CLIENT_PLUGIN_AUTH := 524288
 const _MY_CLIENT_PLUGIN_AUTH_LENENC := 2097152
 const _MY_MORE_RESULTS := 8
+const _MY_NO_BACKSLASH_ESCAPES := 512
 const _MY_MAX_PACKET := 16777215
 const _MY_CHARSET_UTF8MB4 := 45
 const _MY_READ_CHUNK := 16384
@@ -101878,6 +101910,7 @@ pub password: str = ""
 pub affected: i64 = 0
 pub insert_id: i64 = 0
 pub field_count: int = 0
+pub status: int = 0
 pub pending: void* = null
 end
 struct _MyRes:
@@ -102235,6 +102268,12 @@ ret false
 end
 head := _rd(p, 0)
 if head == 0:
+mut sat := 1 as i64
+_rd_lenenc(p, sat)
+_rd_lenenc(p, sat)
+if sat + 2 <= n:
+c[0].status = _rd_le(p, sat, 2) as int
+end
 ret true
 end
 if head == 255:
@@ -102482,6 +102521,7 @@ mut at := 1 as i64
 aff := _rd_lenenc(p, at)
 iid := _rd_lenenc(p, at)
 status := _rd_le(p, at, 2) as int
+c[0].status = status
 if keep:
 c[0].affected = aff
 c[0].insert_id = iid
@@ -102531,6 +102571,7 @@ q := pkt.p
 if _rd(q, 0) == 254 and pkt.len < 9:
 if pkt.len >= 5:
 status = _rd_le(q, 3, 2) as int
+c[0].status = status
 end
 break
 end
@@ -102709,10 +102750,23 @@ end
 func _my_rollback(conn: void*): bool:
 ret _my_command(conn as _MyConn*, 3, "ROLLBACK") != 0
 end
-func _my_real_escape_string(_conn: void*, dst: void*, from: str, length: u64): u64:
+func _my_real_escape_string(conn: void*, dst: void*, from: str, length: u64): u64:
 sp := from as void*
 dp := dst as u8*
 mut w := 0
+if conn != null and ((conn as _MyConn*)[0].status & _MY_NO_BACKSLASH_ESCAPES) != 0:
+repeat (length as int) in i:
+b := _rd(sp, i as i64)
+if b == 39:
+dp[w] = 39 as u8
+w++
+end
+dp[w] = b as u8
+w++
+end
+dp[w] = 0 as u8
+ret w as u64
+end
 repeat (length as int) in i:
 b := _rd(sp, i as i64)
 mut esc := 0
@@ -109634,6 +109688,23 @@ if whole != 0: ret whole end
 if conv.ParseIntOr(s, 1) == 0: ret 0 end
 ret conv.ParseFloatOr(s, 0.0) as i64
 end
+func _conn_value(v: str): str:
+mut sb := str.NewBuilder()
+str.BufAppend(sb, "'")
+mut i := 0
+until i < v.Len():
+c := v[i]
+if c == '\'' or c == '\\':
+str.BufAppend(sb, "\\")
+end
+str.BufAppendChar(sb, c as int)
+i++
+end
+str.BufAppend(sb, "'")
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
 @en "Available"
 @fa "در دسترس"
 pub func Available(): bool: ret true end
@@ -109658,19 +109729,23 @@ end
 pub func OpenFull(host: str, port: int, user: str, pass: str, dbname: str): Database:
 mut ci := ""
 if host != "":
-ci = ci + "host=" + host + " "
+q := _conn_value(host)
+ci = ci + "host=" + q + " "
 end
 if port > 0:
 ci = ci + "port=" + conv.FormatInt(port as i64) + " "
 end
 if user != "":
-ci = ci + "user=" + user + " "
+q := _conn_value(user)
+ci = ci + "user=" + q + " "
 end
 if pass != "":
-ci = ci + "password=" + pass + " "
+q := _conn_value(pass)
+ci = ci + "password=" + q + " "
 end
 if dbname != "":
-ci = ci + "dbname=" + dbname
+q := _conn_value(dbname)
+ci = ci + "dbname=" + q
 end
 ret Open(ci)
 end
@@ -114009,6 +114084,9 @@ str.BufAppend(sb, piece)
 mem.Free(piece as void*)
 end
 lit := arg_literal(a, marker_index(query, t, seq), d)
+if t.off > 0 and query[t.off - 1] == '-' and lit.Len() > 0 and lit[0] == '-':
+str.BufAppend(sb, " ")
+end
 str.BufAppend(sb, lit)
 mem.Free(lit as void*)
 pos = t.off + t.len
@@ -118649,8 +118727,13 @@ func sqlite3_last_insert_rowid(db: void*): i64
 func sqlite3_changes(db: void*): int
 func sqlite3_total_changes(db: void*): int
 func sqlite3_errmsg(db: void*): str
+func sqlite3_errcode(db: void*): int
+func sqlite3_db_handle(stmt: void*): void*
+func sqlite3_busy_timeout(db: void*, ms: int): int
 func sqlite3_libversion(): str
 end
+const _BUSY_MS := 5000
+mut _open_error := ""
 @en "Database"
 @fa "پایگاه داده"
 pub struct Database:
@@ -118665,7 +118748,20 @@ pub func Kind(): str: ret db.SQLITE end
 pub func Ok(): bool: ret this.handle != null end
 @en "Ping"
 @fa "پینگ"
-pub func Ping(): bool: ret this.handle != null end
+pub func Ping(): bool:
+if this.handle == null:
+ret false
+end
+ret sqlite3_exec(this.handle, "SELECT 1", null, null, null) == 0
+end
+@en "SetBusyTimeout"
+@fa "تنظیم زمان انتظار"
+pub func SetBusyTimeout(ms: int): int:
+if this.handle == null:
+ret -1
+end
+ret sqlite3_busy_timeout(this.handle, ms)
+end
 @en "Exec"
 @fa "اجرا"
 pub func Exec(sql: str): int:
@@ -118718,7 +118814,7 @@ end
 @fa "خطا"
 pub func Error(): str:
 if this.handle == null:
-ret "no database"
+ret _open_failure()
 end
 ret str.Clone(sqlite3_errmsg(this.handle))
 end
@@ -118750,6 +118846,15 @@ if this.handle == null:
 ret false
 end
 ret sqlite3_step(this.handle) == 100
+end
+@en "Failed"
+@fa "ناموفق"
+pub func Failed(): bool:
+if this.handle == null:
+ret false
+end
+rc := sqlite3_errcode(sqlite3_db_handle(this.handle))
+ret rc != 0 and rc != 100 and rc != 101
 end
 @en "ColumnCount"
 @fa "تعداد ستون"
@@ -118888,6 +118993,12 @@ end
 ret -1
 end
 end
+func _open_failure(): str:
+if _open_error == "":
+ret "no database"
+end
+ret str.Clone(_open_error)
+end
 @en "Conn"
 @fa "اتصال"
 pub func Conn(d: Database): dyn db.Connection:
@@ -118911,11 +119022,24 @@ if p == "":
 p = ":memory:"
 end
 mut db := null as void*
-sqlite3_open(p, db)
-if db == null:
+rc := sqlite3_open(p, db)
+if rc != 0:
+if db != null:
+_open_error = str.Clone(sqlite3_errmsg(db))
+sqlite3_close(db)
+else:
+_open_error = "out of memory"
+end
 ret Database { handle = null }
 end
+_open_error = ""
+sqlite3_busy_timeout(db, _BUSY_MS)
 ret Database { handle = db }
+end
+@en "SetBusyTimeout"
+@fa "تنظیم زمان انتظار"
+pub func SetBusyTimeout(db: Database, ms: int): int:
+ret db.SetBusyTimeout(ms)
 end
 @en "Ok"
 @fa "معتبر"
@@ -118945,7 +119069,7 @@ end
 @fa "خطا"
 pub func Error(db: Database): str:
 if db.handle == null:
-ret "no database"
+ret _open_failure()
 end
 ret str.Clone(sqlite3_errmsg(db.handle))
 end
@@ -119018,6 +119142,11 @@ if rows.handle == null:
 ret false
 end
 ret sqlite3_step(rows.handle) == 100
+end
+@en "Failed"
+@fa "ناموفق"
+pub func Failed(rows: Rows): bool:
+ret rows.Failed()
 end
 @en "Reset"
 @fa "بازنشانی"
@@ -269420,6 +269549,178 @@ end
 end
 ret true
 end
+func _bmp_decode(p: void*, n: int, limit: int, ok &: bool): Image:
+ok = false
+if n < 26:
+ret New(0, 0)
+end
+bp := p as u8*
+if (bp[0] as int) != 66 or (bp[1] as int) != 77:
+ret New(0, 0)
+end
+off := archive.LEGet32(p, 10)
+dib := archive.LEGet32(p, 14)
+mut width := 0
+mut height := 0
+mut bpp := 0
+mut comp := 0
+mut used := 0
+mut entry := 4
+if dib == 12:
+width = archive.LEGet16(p, 18)
+height = archive.LEGet16(p, 20)
+bpp = archive.LEGet16(p, 24)
+entry = 3
+else dib >= 16 and dib <= 124 and n >= 14 + dib:
+width = archive.LEGet32(p, 18)
+height = archive.LEGet32(p, 22)
+bpp = archive.LEGet16(p, 28)
+if dib >= 20:
+comp = archive.LEGet32(p, 30)
+end
+if dib >= 36:
+used = archive.LEGet32(p, 46)
+end
+if dib == 64 and (comp == 3 or comp == 4):
+ret New(0, 0)
+end
+else:
+ret New(0, 0)
+end
+if comp == 4 or comp == 5:
+if off <= 0 or off >= n:
+ret New(0, 0)
+end
+inner := ((p as i64) + (off as i64)) as void*
+ret comp == 4 ? _jd_decode_all(inner, n - off, limit, ok) : _png_decode(inner, n - off, limit, ok)
+end
+top_down := height < 0
+if top_down:
+height = -height
+end
+if not _fits(width, height, limit):
+ret New(0, 0)
+end
+if bpp != 1 and bpp != 2 and bpp != 4 and bpp != 8 and bpp != 16 and bpp != 24 and bpp != 32:
+ret New(0, 0)
+end
+if comp != 0 and comp != 1 and comp != 2 and comp != 3 and comp != 6:
+ret New(0, 0)
+end
+if (comp == 1 and bpp != 8) or (comp == 2 and bpp != 4) or ((comp == 3 or comp == 6) and bpp != 16 and bpp != 32):
+ret New(0, 0)
+end
+mut rmask := 0
+mut gmask := 0
+mut bmask := 0
+mut amask := 0
+mut explicit_alpha := false
+mut pal_at := 14 + dib
+if comp == 3 or comp == 6:
+mat := 54
+if dib == 40:
+pal_at += comp == 6 ? 16 : 12
+end
+if mat + 12 > n:
+ret New(0, 0)
+end
+rmask = archive.LEGet32(p, mat)
+gmask = archive.LEGet32(p, mat + 4)
+bmask = archive.LEGet32(p, mat + 8)
+if (comp == 6 or dib >= 56) and mat + 16 <= n:
+amask = archive.LEGet32(p, mat + 12)
+explicit_alpha = amask != 0
+end
+else bpp == 16:
+rmask = 31744
+gmask = 992
+bmask = 31
+else bpp == 32:
+rmask = 16711680
+gmask = 65280
+bmask = 255
+amask = -16777216
+end
+mut pal := Vector {} as Vector<int>
+if bpp <= 8:
+count := used > 0 and used < (1 << bpp) ? used : 1 << bpp
+repeat count in i:
+at := pal_at + i * entry
+if at + 3 <= n and (off <= 0 or at + 3 <= off or off < pal_at):
+pal.Push(((bp[at + 2] as int) << 16) | ((bp[at + 1] as int) << 8) | (bp[at] as int))
+end
+end
+end
+packed := comp == 1 or comp == 2
+stride64 := (((width as i64) * (bpp as i64) + (31 as i64)) / (32 as i64)) * (4 as i64)
+if off <= 0 or off >= n or (not packed and (off as i64) + stride64 * (height as i64) > (n as i64)):
+pal.Free()
+ret New(0, 0)
+end
+out := New(width, height)
+if out.pixels == null:
+pal.Free()
+ret New(0, 0)
+end
+dst := out.pixels as u8*
+mut good := true
+if packed:
+good = _bmp_rle(bp, off, n, comp == 2, width, height, top_down, pal, dst)
+else:
+stride := stride64 as int
+mut any_alpha := false
+repeat height in row:
+y := top_down ? row : height - 1 - row
+at := off + row * stride
+repeat width in x:
+o := (y * width + x) * 4
+if bpp <= 8:
+bit := x * bpp
+idx := ((bp[at + bit / 8] as int) >> (8 - bpp - bit % 8)) & ((1 << bpp) - 1)
+c := idx < pal.Len() ? pal.Get(idx) : 0
+dst[o] = ((c >> 16) & 255) as u8
+dst[o + 1] = ((c >> 8) & 255) as u8
+dst[o + 2] = (c & 255) as u8
+dst[o + 3] = 255 as u8
+else bpp == 24:
+q := at + x * 3
+dst[o] = bp[q + 2]
+dst[o + 1] = bp[q + 1]
+dst[o + 2] = bp[q]
+dst[o + 3] = 255 as u8
+else:
+mut v := 0
+if bpp == 16:
+v = archive.LEGet16(p, at + x * 2)
+else:
+v = archive.LEGet32(p, at + x * 4)
+end
+dst[o] = _bmp_channel(v, rmask) as u8
+dst[o + 1] = _bmp_channel(v, gmask) as u8
+dst[o + 2] = _bmp_channel(v, bmask) as u8
+a := amask != 0 ? _bmp_channel(v, amask) : 255
+if a != 0:
+any_alpha = true
+end
+dst[o + 3] = a as u8
+end
+end
+end
+if bpp == 32 and not explicit_alpha and not any_alpha:
+repeat width * height in i:
+dst[i * 4 + 3] = 255 as u8
+end
+end
+end
+pal.Free()
+if not good:
+mut bad := out
+Free(bad)
+ret New(0, 0)
+end
+ok = true
+ret out
+end
 @en "EncodeBMP"
 @fa "کدگذاری بی‌ام‌پی"
 pub func EncodeBMP(img: Image): compress.ByteBuf:
@@ -269484,175 +269785,7 @@ end
 @en "DecodeBMP"
 @fa "کدگشایی بی‌ام‌پی"
 pub func DecodeBMP(p: void*, n: int, ok &: bool): Image:
-ok = false
-if n < 26:
-ret New(0, 0)
-end
-bp := p as u8*
-if (bp[0] as int) != 66 or (bp[1] as int) != 77:
-ret New(0, 0)
-end
-off := archive.LEGet32(p, 10)
-dib := archive.LEGet32(p, 14)
-mut width := 0
-mut height := 0
-mut bpp := 0
-mut comp := 0
-mut used := 0
-mut entry := 4
-if dib == 12:
-width = archive.LEGet16(p, 18)
-height = archive.LEGet16(p, 20)
-bpp = archive.LEGet16(p, 24)
-entry = 3
-else dib >= 16 and dib <= 124 and n >= 14 + dib:
-width = archive.LEGet32(p, 18)
-height = archive.LEGet32(p, 22)
-bpp = archive.LEGet16(p, 28)
-if dib >= 20:
-comp = archive.LEGet32(p, 30)
-end
-if dib >= 36:
-used = archive.LEGet32(p, 46)
-end
-if dib == 64 and (comp == 3 or comp == 4):
-ret New(0, 0)
-end
-else:
-ret New(0, 0)
-end
-if comp == 4 or comp == 5:
-if off <= 0 or off >= n:
-ret New(0, 0)
-end
-inner := ((p as i64) + (off as i64)) as void*
-ret comp == 4 ? DecodeJPEG(inner, n - off, ok) : DecodePNG(inner, n - off, ok)
-end
-top_down := height < 0
-if top_down:
-height = -height
-end
-if width <= 0 or height <= 0 or (width as i64) * (height as i64) > (268435456 as i64):
-ret New(0, 0)
-end
-if bpp != 1 and bpp != 2 and bpp != 4 and bpp != 8 and bpp != 16 and bpp != 24 and bpp != 32:
-ret New(0, 0)
-end
-if comp != 0 and comp != 1 and comp != 2 and comp != 3 and comp != 6:
-ret New(0, 0)
-end
-if (comp == 1 and bpp != 8) or (comp == 2 and bpp != 4) or ((comp == 3 or comp == 6) and bpp != 16 and bpp != 32):
-ret New(0, 0)
-end
-mut rmask := 0
-mut gmask := 0
-mut bmask := 0
-mut amask := 0
-mut explicit_alpha := false
-mut pal_at := 14 + dib
-if comp == 3 or comp == 6:
-mat := 54
-if dib == 40:
-pal_at += comp == 6 ? 16 : 12
-end
-if mat + 12 > n:
-ret New(0, 0)
-end
-rmask = archive.LEGet32(p, mat)
-gmask = archive.LEGet32(p, mat + 4)
-bmask = archive.LEGet32(p, mat + 8)
-if (comp == 6 or dib >= 56) and mat + 16 <= n:
-amask = archive.LEGet32(p, mat + 12)
-explicit_alpha = amask != 0
-end
-else bpp == 16:
-rmask = 31744
-gmask = 992
-bmask = 31
-else bpp == 32:
-rmask = 16711680
-gmask = 65280
-bmask = 255
-amask = -16777216
-end
-mut pal := Vector {} as Vector<int>
-if bpp <= 8:
-count := used > 0 and used < (1 << bpp) ? used : 1 << bpp
-repeat count in i:
-at := pal_at + i * entry
-if at + 3 <= n and (off <= 0 or at + 3 <= off or off < pal_at):
-pal.Push(((bp[at + 2] as int) << 16) | ((bp[at + 1] as int) << 8) | (bp[at] as int))
-end
-end
-end
-if off <= 0 or off >= n:
-pal.Free()
-ret New(0, 0)
-end
-out := New(width, height)
-dst := out.pixels as u8*
-mut good := true
-if comp == 1 or comp == 2:
-good = _bmp_rle(bp, off, n, comp == 2, width, height, top_down, pal, dst)
-else:
-stride64 := (((width as i64) * (bpp as i64) + (31 as i64)) / (32 as i64)) * (4 as i64)
-if (off as i64) + stride64 * (height as i64) > (n as i64):
-good = false
-else:
-stride := stride64 as int
-mut any_alpha := false
-repeat height in row:
-y := top_down ? row : height - 1 - row
-at := off + row * stride
-repeat width in x:
-o := (y * width + x) * 4
-if bpp <= 8:
-bit := x * bpp
-idx := ((bp[at + bit / 8] as int) >> (8 - bpp - bit % 8)) & ((1 << bpp) - 1)
-c := idx < pal.Len() ? pal.Get(idx) : 0
-dst[o] = ((c >> 16) & 255) as u8
-dst[o + 1] = ((c >> 8) & 255) as u8
-dst[o + 2] = (c & 255) as u8
-dst[o + 3] = 255 as u8
-else bpp == 24:
-q := at + x * 3
-dst[o] = bp[q + 2]
-dst[o + 1] = bp[q + 1]
-dst[o + 2] = bp[q]
-dst[o + 3] = 255 as u8
-else:
-mut v := 0
-if bpp == 16:
-v = archive.LEGet16(p, at + x * 2)
-else:
-v = archive.LEGet32(p, at + x * 4)
-end
-dst[o] = _bmp_channel(v, rmask) as u8
-dst[o + 1] = _bmp_channel(v, gmask) as u8
-dst[o + 2] = _bmp_channel(v, bmask) as u8
-a := amask != 0 ? _bmp_channel(v, amask) : 255
-if a != 0:
-any_alpha = true
-end
-dst[o + 3] = a as u8
-end
-end
-end
-if bpp == 32 and not explicit_alpha and not any_alpha:
-repeat width * height in i:
-dst[i * 4 + 3] = 255 as u8
-end
-end
-end
-end
-pal.Free()
-if not good:
-mut bad := out
-Free(bad)
-ret New(0, 0)
-end
-ok = true
-ret out
+ret _bmp_decode(p, n, _READ_PIXELS, ok)
 end
 @en "OpenBMP"
 @fa "بازکردن بی‌ام‌پی"
@@ -269690,6 +269823,13 @@ pub const FormatWebP := 4
 @en "FormatGIF"
 @fa "قالب گیف"
 pub const FormatGIF := 5
+@en "ReadOptions"
+@fa "گزینه‌های خواندن"
+pub struct ReadOptions:
+@en "max_pixels"
+@fa "سقف پیکسل‌ها"
+pub max_pixels: int = _READ_PIXELS
+end
 @en "DetectFormat"
 @fa "شناسایی قالب"
 pub func DetectFormat(p: void*, n: int): int:
@@ -269728,25 +269868,36 @@ end
 @en "Decode"
 @fa "کدگشایی"
 pub func Decode(p: void*, n: int, ok &: bool): Image:
+ret DecodeOptions(p, n, ReadOptions {}, ok)
+end
+@en "DecodeOptions"
+@fa "کدگشایی با گزینه"
+pub func DecodeOptions(p: void*, n: int, opts: ReadOptions, ok &: bool): Image:
 fmt := DetectFormat(p, n)
-if fmt == FormatPNG: ret DecodePNG(p, n, ok) end
-if fmt == FormatBMP: ret DecodeBMP(p, n, ok) end
-if fmt == FormatJPEG: ret DecodeJPEG(p, n, ok) end
-if fmt == FormatWebP: ret DecodeWebP(p, n, ok) end
-if fmt == FormatGIF: ret DecodeGIF(p, n, ok) end
+most := opts.max_pixels
+if fmt == FormatPNG: ret _png_decode(p, n, most, ok) end
+if fmt == FormatBMP: ret _bmp_decode(p, n, most, ok) end
+if fmt == FormatJPEG: ret _jd_decode_all(p, n, most, ok) end
+if fmt == FormatWebP: ret _wpd_decode(p, n, most, ok) end
+if fmt == FormatGIF: ret _gif_decode(p, n, most, ok) end
 ok = false
 ret New(0, 0)
 end
 @en "Open"
 @fa "بازکردن"
 pub func Open(path: str, ok &: bool): Image:
+ret OpenOptions(path, ReadOptions {}, ok)
+end
+@en "OpenOptions"
+@fa "بازکردن با گزینه"
+pub func OpenOptions(path: str, opts: ReadOptions, ok &: bool): Image:
 mut read_ok := false
 mut buf := archive.ReadBinaryFile(path, read_ok)
 if not read_ok:
 ok = false
 ret New(0, 0)
 end
-out := Decode(buf.data, buf.len, ok)
+out := DecodeOptions(buf.data, buf.len, opts, ok)
 compress.BufFree(buf)
 ret out
 end
@@ -270497,18 +270648,7 @@ keys.Free()
 codes.Free()
 ret z.w.buf
 end
-@en "IsGIF"
-@fa "گیف است"
-pub func IsGIF(p: void*, n: int): bool:
-if n < 6:
-ret false
-end
-bp := p as u8*
-ret (bp[0] as int) == 71 and (bp[1] as int) == 73 and (bp[2] as int) == 70 and (bp[3] as int) == 56 and ((bp[4] as int) == 55 or (bp[4] as int) == 57) and (bp[5] as int) == 97
-end
-@en "DecodeGIF"
-@fa "کدگشایی گیف"
-pub func DecodeGIF(p: void*, n: int, ok &: bool): Image:
+func _gif_decode(p: void*, n: int, limit: int, ok &: bool): Image:
 ok = false
 if not IsGIF(p, n) or n < 13:
 ret New(0, 0)
@@ -270558,7 +270698,7 @@ ct = 1 << ((iflags & 7) + 1)
 ct_at = at
 at += ct * 3
 end
-if ct == 0 or at >= n or fw == 0 or fh == 0 or width == 0 or height == 0 or (width as i64) * (height as i64) > (268435456 as i64):
+if ct == 0 or at >= n or not _fits(width, height, limit) or not _fits(fw, fh, limit):
 ret New(0, 0)
 end
 min := bp[at] as int
@@ -270581,6 +270721,10 @@ idx.Free()
 ret New(0, 0)
 end
 img := New(width, height)
+if img.pixels == null:
+idx.Free()
+ret New(0, 0)
+end
 dst := img.pixels as u8*
 interlaced := (iflags & 64) != 0
 mut row := 0
@@ -270621,6 +270765,20 @@ ret New(0, 0)
 end
 end
 ret New(0, 0)
+end
+@en "IsGIF"
+@fa "گیف است"
+pub func IsGIF(p: void*, n: int): bool:
+if n < 6:
+ret false
+end
+bp := p as u8*
+ret (bp[0] as int) == 71 and (bp[1] as int) == 73 and (bp[2] as int) == 70 and (bp[3] as int) == 56 and ((bp[4] as int) == 55 or (bp[4] as int) == 57) and (bp[5] as int) == 97
+end
+@en "DecodeGIF"
+@fa "کدگشایی گیف"
+pub func DecodeGIF(p: void*, n: int, ok &: bool): Image:
+ret _gif_decode(p, n, _READ_PIXELS, ok)
 end
 @en "OpenGIF"
 @fa "بازکردن گیف"
@@ -270789,6 +270947,9 @@ end
 @fa "تصویر"
 package image
 import mem
+const _NEW_PIXELS := 536870912
+const _READ_PIXELS := 536870912
+const _READ_TOP := 268435456
 @en "Image"
 @fa "تصویر"
 pub struct Image:
@@ -270821,6 +270982,13 @@ end
 inline func _px_off(img: Image, x: int, y: int): int:
 ret (y * img.width + x) * 4
 end
+func _fits(width: int, height: int, limit: int): bool:
+if width <= 0 or height <= 0:
+ret false
+end
+pixels := (width as i64) * (height as i64)
+ret pixels <= (limit as i64) and pixels <= (_READ_TOP as i64)
+end
 @en "New"
 @fa "جدید"
 pub func New(width: int, height: int): Image:
@@ -270828,7 +270996,7 @@ if width <= 0 or height <= 0:
 ret Image { width = 0, height = 0 }
 end
 pixels := (width as i64) * (height as i64)
-if pixels > (536870912 as i64):
+if pixels > (_NEW_PIXELS as i64):
 ret Image { width = 0, height = 0 }
 end
 p := mem.AllocateZeroed((pixels * (4 as i64)) as u64)
@@ -271538,7 +271706,7 @@ end
 @en "DecodeJPEG"
 @fa "کدگشایی جی‌پگ"
 pub func DecodeJPEG(p: void*, n: int, ok &: bool): Image:
-ret _jd_decode_all(p, n, ok)
+ret _jd_decode_all(p, n, _READ_PIXELS, ok)
 end
 @en "OpenJPEG"
 @fa "بازکردن جی‌پگ"
@@ -271957,6 +272125,9 @@ ret v < lo ? lo : (v > hi ? hi : v)
 end
 func _jd_plane(cp: _JdComp, plane: u8*, sw: int, hx: int, vx: int, width: int, height: int): u8*:
 out := mem.AllocateZeroed((width * height) as u64) as u8*
+if out == null:
+ret out
+end
 dw := cp.dw
 dh := cp.dh
 if hx == 1 and vx == 1:
@@ -272057,7 +272228,7 @@ end
 func _jd_u16(bp: u8*, at: int): int:
 ret ((bp[at] as int) << 8) | (bp[at + 1] as int)
 end
-func _jd_decode_all(p: void*, n: int, ok &: bool): Image:
+func _jd_decode_all(p: void*, n: int, limit: int, ok &: bool): Image:
 ok = false
 bp := p as u8*
 if n < 4 or bp[0] as int != 255 or bp[1] as int != 216:
@@ -272179,7 +272350,7 @@ prog = marker == 194
 height = _jd_u16(bp, seg + 1)
 width = _jd_u16(bp, seg + 3)
 nc := bp[seg + 5] as int
-if width == 0 or height == 0 or (nc != 1 and nc != 3 and nc != 4) or len < 8 + nc * 3 or (width as i64) * (height as i64) > (268435456 as i64):
+if (nc != 1 and nc != 3 and nc != 4) or len < 8 + nc * 3 or not _fits(width, height, limit):
 bad = true
 break
 end
@@ -272217,8 +272388,14 @@ cp.bw = mcux * cp.h
 cp.bh = mcuy * cp.v
 cp.dw = (width * cp.h + hmax - 1) / hmax
 cp.dh = (height * cp.v + vmax - 1) / vmax
+if not bad:
 cp.coef = mem.AllocateZeroed((cp.bw * cp.bh * 64 * 4) as u64) as int*
+bad = cp.coef == null
+end
 comps.Set(i, cp)
+end
+if bad:
+break
 end
 frame = true
 else marker >= 195 and marker <= 207 and marker != 196 and marker != 200 and marker != 204:
@@ -272374,6 +272551,7 @@ ret New(0, 0)
 end
 nc := comps.Len()
 mut planes := Vector {} as Vector<i64>
+mut whole := true
 repeat nc in i:
 mut cp := comps.Get(i)
 if not cp.latched:
@@ -272385,6 +272563,10 @@ comps.Set(i, cp)
 end
 sw := cp.bw * 8
 plane := mem.AllocateZeroed((sw * cp.bh * 8) as u64) as u8*
+if plane == null:
+whole = false
+break
+end
 repeat cp.bh in yb:
 repeat cp.bw in bx:
 _jd_idct(cp.coef, (yb * cp.bw + bx) * 64, cp.q, plane, sw, bx * 8, yb * 8)
@@ -272392,9 +272574,27 @@ end
 end
 full := _jd_plane(cp, plane, sw, hmax / cp.h, vmax / cp.v, width, height)
 mem.Free(plane as void*)
+if full == null:
+whole = false
+break
+end
 planes.Push(full as i64)
 end
-img := New(width, height)
+img := New(whole ? width : 0, height)
+if img.pixels == null:
+repeat planes.Len() in i:
+mem.Free(planes.Get(i) as void*)
+end
+planes.Free()
+_jd_free_comps(comps)
+_jd_free_tables(tables)
+repeat 4 in i:
+mut q := qt.Get(i)
+q.Free()
+end
+qt.Free()
+ret img
+end
 dst := img.pixels as u8*
 p0 := planes.Get(0) as u8*
 total := width * height
@@ -273279,7 +273479,7 @@ adler := compress.Adler32(raw, raw_len)
 compress.BufPushU32(out, adler as int)
 ret out
 end
-func _zlib_unwrap(p: void*, n: int, expected_size: int, ok &: bool): compress.ByteBuf:
+func _zlib_unwrap(p: void*, n: int, expected_size: int, max: int, ok &: bool): compress.ByteBuf:
 ok = false
 if n < 6:
 ret compress.NewByteBuf()
@@ -273292,7 +273492,7 @@ end
 body := ((p as i64) + 2) as void*
 body_len := n - 6
 mut inflate_ok := false
-out := compress.RawInflate(body, body_len, expected_size, inflate_ok)
+out := compress.RawInflateMax(body, body_len, expected_size, max, inflate_ok)
 if not inflate_ok:
 ret out
 end
@@ -273347,6 +273547,9 @@ ret (v + 128) / 257
 end
 ret v * 255 / maxv
 end
+func _png_row_bytes(width: int, channels: int, bit_depth: int): i64:
+ret ((width as i64) * ((channels * bit_depth) as i64) + (7 as i64)) / (8 as i64)
+end
 func _png_unfilter(rp: u8*, at: int, stride: int, rows: int, bpp: int):
 repeat rows in y:
 row := at + y * (1 + stride)
@@ -273371,6 +273574,199 @@ end
 rp[cur + i] = (recon & 255) as u8
 end
 end
+end
+func _png_decode(p: void*, n: int, limit: int, ok &: bool): Image:
+ok = false
+if n < 8:
+ret New(0, 0)
+end
+bp := p as u8*
+if (bp[0] as int) != 137 or (bp[1] as int) != 80 or (bp[2] as int) != 78 or (bp[3] as int) != 71 or (bp[4] as int) != 13 or (bp[5] as int) != 10 or (bp[6] as int) != 26 or (bp[7] as int) != 10:
+ret New(0, 0)
+end
+mut width := 0
+mut height := 0
+mut bit_depth := 0
+mut color_type := -1
+mut have_ihdr := false
+mut png_interlace := 0
+mut idat := compress.NewByteBuf()
+mut palette := compress.NewByteBuf()
+mut trns := compress.NewByteBuf()
+mut pos := 8
+mut fatal := false
+until pos + 12 <= n and not fatal:
+chunk_len := _be_get32(p, pos)
+if chunk_len < 0 or pos + 12 + chunk_len > n:
+fatal = true
+break
+end
+chunk_type := _be_get32(p, pos + 4)
+data_off := pos + 8
+chunk_body := ((p as i64) + ((data_off - 4) as i64)) as void*
+expected_crc := _be_get32(p, data_off + chunk_len) as u32
+actual_crc := compress.CRC32(chunk_body, 4 + chunk_len)
+if actual_crc != expected_crc:
+fatal = true
+break
+end
+if chunk_type == _CT_IHDR:
+if chunk_len < 13:
+fatal = true
+break
+end
+width = _be_get32(p, data_off)
+height = _be_get32(p, data_off + 4)
+bit_depth = bp[data_off + 8] as int
+color_type = bp[data_off + 9] as int
+interlace := bp[data_off + 12] as int
+png_interlace = interlace
+if interlace > 1 or not _fits(width, height, limit):
+fatal = true
+break
+end
+if _channels_for(color_type) == 0 or not _png_depth_ok(color_type, bit_depth):
+fatal = true
+break
+end
+have_ihdr = true
+end
+if chunk_type == _CT_PLTE:
+src := ((p as i64) + (data_off as i64)) as void*
+compress.BufPushBytes(palette, src, chunk_len)
+end
+if chunk_type == _CT_TRNS:
+src := ((p as i64) + (data_off as i64)) as void*
+compress.BufPushBytes(trns, src, chunk_len)
+end
+if chunk_type == _CT_IDAT:
+src := ((p as i64) + (data_off as i64)) as void*
+compress.BufPushBytes(idat, src, chunk_len)
+end
+if chunk_type == _CT_IEND:
+pos = n
+break
+end
+pos = data_off + chunk_len + 4
+end
+if not have_ihdr or fatal:
+compress.BufFree(idat)
+compress.BufFree(palette)
+compress.BufFree(trns)
+ret New(0, 0)
+end
+channels := _channels_for(color_type)
+mut need := 0 as i64
+repeat png_interlace == 1 ? 7 : 1 in pass:
+pw := _png_pass_size(width, png_interlace, pass, true)
+ph := _png_pass_size(height, png_interlace, pass, false)
+if pw > 0 and ph > 0:
+need += (ph as i64) * (_png_row_bytes(pw, channels, bit_depth) + (1 as i64))
+end
+end
+if need > (2147418111 as i64):
+compress.BufFree(idat)
+compress.BufFree(palette)
+compress.BufFree(trns)
+ret New(0, 0)
+end
+expected_raw := need as int
+mut inflate_ok := false
+mut inflated := _zlib_unwrap(idat.data, idat.len, expected_raw, expected_raw + 65536, inflate_ok)
+compress.BufFree(idat)
+if not inflate_ok or inflated.len < expected_raw:
+compress.BufFree(inflated)
+compress.BufFree(palette)
+compress.BufFree(trns)
+ret New(0, 0)
+end
+mut key := [-1, -1, -1]
+if color_type == 0 and trns.len >= 2:
+key[0] = (compress.BufGet(trns, 0) << 8) | compress.BufGet(trns, 1)
+end
+if color_type == 2 and trns.len >= 6:
+repeat 3 in k:
+key[k] = (compress.BufGet(trns, k * 2) << 8) | compress.BufGet(trns, k * 2 + 1)
+end
+end
+maxv := (1 << bit_depth) - 1
+out := New(width, height)
+if out.pixels == null:
+compress.BufFree(inflated)
+compress.BufFree(palette)
+compress.BufFree(trns)
+ret New(0, 0)
+end
+dst := out.pixels as u8*
+rp := inflated.data as u8*
+mut at := 0
+repeat png_interlace == 1 ? 7 : 1 in pass:
+pw := _png_pass_size(width, png_interlace, pass, true)
+ph := _png_pass_size(height, png_interlace, pass, false)
+if pw > 0 and ph > 0:
+stride := _png_row_bytes(pw, channels, bit_depth) as int
+fbpp := (channels * bit_depth + 7) / 8
+_png_unfilter(rp, at, stride, ph, fbpp)
+x0 := png_interlace == 1 ? _ADAM7[pass * 4] : 0
+y0 := png_interlace == 1 ? _ADAM7[pass * 4 + 1] : 0
+dx := png_interlace == 1 ? _ADAM7[pass * 4 + 2] : 1
+dy := png_interlace == 1 ? _ADAM7[pass * 4 + 3] : 1
+repeat ph in py:
+row := at + py * (1 + stride) + 1
+repeat pw in px:
+mut vals := [0, 0, 0, 0]
+repeat channels in ch:
+vals[ch] = _png_sample(rp, row, px * channels + ch, bit_depth)
+end
+mut r := 0
+mut g := 0
+mut b := 0
+mut a := 255
+if color_type == 3:
+idx := vals[0]
+if idx * 3 + 2 < palette.len:
+r = compress.BufGet(palette, idx * 3)
+g = compress.BufGet(palette, idx * 3 + 1)
+b = compress.BufGet(palette, idx * 3 + 2)
+end
+if idx < trns.len:
+a = compress.BufGet(trns, idx)
+end
+else color_type == 0 or color_type == 4:
+v := _png_scale(vals[0], bit_depth, maxv)
+r = v
+g = v
+b = v
+if color_type == 4:
+a = _png_scale(vals[1], bit_depth, maxv)
+else vals[0] == key[0]:
+a = 0
+end
+else:
+r = _png_scale(vals[0], bit_depth, maxv)
+g = _png_scale(vals[1], bit_depth, maxv)
+b = _png_scale(vals[2], bit_depth, maxv)
+if color_type == 6:
+a = _png_scale(vals[3], bit_depth, maxv)
+else vals[0] == key[0] and vals[1] == key[1] and vals[2] == key[2]:
+a = 0
+end
+end
+o := ((y0 + py * dy) * width + x0 + px * dx) * 4
+dst[o] = r as u8
+dst[o + 1] = g as u8
+dst[o + 2] = b as u8
+dst[o + 3] = a as u8
+end
+end
+at += ph * (1 + stride)
+end
+end
+compress.BufFree(inflated)
+compress.BufFree(palette)
+compress.BufFree(trns)
+ok = true
+ret out
 end
 @en "EncodePNG"
 @fa "کدگذاری پی‌ان‌جی"
@@ -273497,184 +273893,7 @@ end
 @en "DecodePNG"
 @fa "کدگشایی پی‌ان‌جی"
 pub func DecodePNG(p: void*, n: int, ok &: bool): Image:
-ok = false
-if n < 8:
-ret New(0, 0)
-end
-bp := p as u8*
-if (bp[0] as int) != 137 or (bp[1] as int) != 80 or (bp[2] as int) != 78 or (bp[3] as int) != 71 or (bp[4] as int) != 13 or (bp[5] as int) != 10 or (bp[6] as int) != 26 or (bp[7] as int) != 10:
-ret New(0, 0)
-end
-mut width := 0
-mut height := 0
-mut bit_depth := 0
-mut color_type := -1
-mut have_ihdr := false
-mut png_interlace := 0
-mut idat := compress.NewByteBuf()
-mut palette := compress.NewByteBuf()
-mut trns := compress.NewByteBuf()
-mut pos := 8
-mut fatal := false
-until pos + 12 <= n and not fatal:
-chunk_len := _be_get32(p, pos)
-if chunk_len < 0 or pos + 12 + chunk_len > n:
-fatal = true
-break
-end
-chunk_type := _be_get32(p, pos + 4)
-data_off := pos + 8
-chunk_body := ((p as i64) + ((data_off - 4) as i64)) as void*
-expected_crc := _be_get32(p, data_off + chunk_len) as u32
-actual_crc := compress.CRC32(chunk_body, 4 + chunk_len)
-if actual_crc != expected_crc:
-fatal = true
-break
-end
-if chunk_type == _CT_IHDR:
-if chunk_len < 13:
-fatal = true
-break
-end
-width = _be_get32(p, data_off)
-height = _be_get32(p, data_off + 4)
-bit_depth = bp[data_off + 8] as int
-color_type = bp[data_off + 9] as int
-interlace := bp[data_off + 12] as int
-png_interlace = interlace
-if width <= 0 or height <= 0 or interlace > 1 or (width as i64) * (height as i64) > (268435456 as i64):
-fatal = true
-break
-end
-if _channels_for(color_type) == 0 or not _png_depth_ok(color_type, bit_depth):
-fatal = true
-break
-end
-have_ihdr = true
-end
-if chunk_type == _CT_PLTE:
-src := ((p as i64) + (data_off as i64)) as void*
-compress.BufPushBytes(palette, src, chunk_len)
-end
-if chunk_type == _CT_TRNS:
-src := ((p as i64) + (data_off as i64)) as void*
-compress.BufPushBytes(trns, src, chunk_len)
-end
-if chunk_type == _CT_IDAT:
-src := ((p as i64) + (data_off as i64)) as void*
-compress.BufPushBytes(idat, src, chunk_len)
-end
-if chunk_type == _CT_IEND:
-pos = n
-break
-end
-pos = data_off + chunk_len + 4
-end
-if not have_ihdr or fatal:
-compress.BufFree(idat)
-compress.BufFree(palette)
-compress.BufFree(trns)
-ret New(0, 0)
-end
-channels := _channels_for(color_type)
-mut expected_raw := 0
-repeat png_interlace == 1 ? 7 : 1 in pass:
-pw := _png_pass_size(width, png_interlace, pass, true)
-ph := _png_pass_size(height, png_interlace, pass, false)
-if pw > 0 and ph > 0:
-expected_raw += ph * (1 + (pw * channels * bit_depth + 7) / 8)
-end
-end
-mut inflate_ok := false
-mut inflated := _zlib_unwrap(idat.data, idat.len, expected_raw, inflate_ok)
-compress.BufFree(idat)
-if not inflate_ok or inflated.len < expected_raw:
-compress.BufFree(inflated)
-compress.BufFree(palette)
-compress.BufFree(trns)
-ret New(0, 0)
-end
-mut key := [-1, -1, -1]
-if color_type == 0 and trns.len >= 2:
-key[0] = (compress.BufGet(trns, 0) << 8) | compress.BufGet(trns, 1)
-end
-if color_type == 2 and trns.len >= 6:
-repeat 3 in k:
-key[k] = (compress.BufGet(trns, k * 2) << 8) | compress.BufGet(trns, k * 2 + 1)
-end
-end
-maxv := (1 << bit_depth) - 1
-out := New(width, height)
-dst := out.pixels as u8*
-rp := inflated.data as u8*
-mut at := 0
-repeat png_interlace == 1 ? 7 : 1 in pass:
-pw := _png_pass_size(width, png_interlace, pass, true)
-ph := _png_pass_size(height, png_interlace, pass, false)
-if pw > 0 and ph > 0:
-stride := (pw * channels * bit_depth + 7) / 8
-fbpp := (channels * bit_depth + 7) / 8
-_png_unfilter(rp, at, stride, ph, fbpp)
-x0 := png_interlace == 1 ? _ADAM7[pass * 4] : 0
-y0 := png_interlace == 1 ? _ADAM7[pass * 4 + 1] : 0
-dx := png_interlace == 1 ? _ADAM7[pass * 4 + 2] : 1
-dy := png_interlace == 1 ? _ADAM7[pass * 4 + 3] : 1
-repeat ph in py:
-row := at + py * (1 + stride) + 1
-repeat pw in px:
-mut vals := [0, 0, 0, 0]
-repeat channels in ch:
-vals[ch] = _png_sample(rp, row, px * channels + ch, bit_depth)
-end
-mut r := 0
-mut g := 0
-mut b := 0
-mut a := 255
-if color_type == 3:
-idx := vals[0]
-if idx * 3 + 2 < palette.len:
-r = compress.BufGet(palette, idx * 3)
-g = compress.BufGet(palette, idx * 3 + 1)
-b = compress.BufGet(palette, idx * 3 + 2)
-end
-if idx < trns.len:
-a = compress.BufGet(trns, idx)
-end
-else color_type == 0 or color_type == 4:
-v := _png_scale(vals[0], bit_depth, maxv)
-r = v
-g = v
-b = v
-if color_type == 4:
-a = _png_scale(vals[1], bit_depth, maxv)
-else vals[0] == key[0]:
-a = 0
-end
-else:
-r = _png_scale(vals[0], bit_depth, maxv)
-g = _png_scale(vals[1], bit_depth, maxv)
-b = _png_scale(vals[2], bit_depth, maxv)
-if color_type == 6:
-a = _png_scale(vals[3], bit_depth, maxv)
-else vals[0] == key[0] and vals[1] == key[1] and vals[2] == key[2]:
-a = 0
-end
-end
-o := ((y0 + py * dy) * width + x0 + px * dx) * 4
-dst[o] = r as u8
-dst[o + 1] = g as u8
-dst[o + 2] = b as u8
-dst[o + 3] = a as u8
-end
-end
-at += ph * (1 + stride)
-end
-end
-compress.BufFree(inflated)
-compress.BufFree(palette)
-compress.BufFree(trns)
-ok = true
-ret out
+ret _png_decode(p, n, _READ_PIXELS, ok)
 end
 @en "OpenPNG"
 @fa "بازکردن پی‌ان‌جی"
@@ -275439,7 +275658,7 @@ end
 _wpd_free_transforms(transforms)
 ret true
 end
-func _wpd_vp8l(p: void*, n: int, ok &: bool): Image:
+func _wpd_vp8l(p: void*, n: int, limit: int, ok &: bool): Image:
 ok = false
 mut r := compress.NewBitReader(p, n)
 if compress.BitReadBits(r, 8) != 47:
@@ -275448,7 +275667,7 @@ end
 width := compress.BitReadBits(r, 14) + 1
 height := compress.BitReadBits(r, 14) + 1
 _ := compress.BitReadBit(r)
-if compress.BitReadBits(r, 3) != 0:
+if compress.BitReadBits(r, 3) != 0 or not _fits(width, height, limit):
 ret New(0, 0)
 end
 mut px := Vector {} as Vector<i64>
@@ -275457,6 +275676,10 @@ px.Free()
 ret New(0, 0)
 end
 img := New(width, height)
+if img.pixels == null:
+px.Free()
+ret New(0, 0)
+end
 bp := img.pixels as u8*
 repeat width * height in i:
 v := px.Get(i)
@@ -275478,7 +275701,7 @@ end
 func _wpd_tag(bp: u8*, at: int, a: int, b: int, c: int, d: int): bool:
 ret bp[at] as int == a and bp[at + 1] as int == b and bp[at + 2] as int == c and bp[at + 3] as int == d
 end
-func _wpd_chunks(p: void*, start: int, stop: int, ok &: bool): Image:
+func _wpd_chunks(p: void*, start: int, stop: int, inner: bool, limit: int, ok &: bool): Image:
 ok = false
 bp := p as u8*
 mut alpha_at := -1
@@ -275493,12 +275716,12 @@ if size < 0 or body + size > stop:
 ret New(0, 0)
 end
 if _wpd_tag(bp, at, 86, 80, 56, 76):
-ret _wpd_vp8l(((p as i64) + (body as i64)) as void*, size, ok)
+ret _wpd_vp8l(((p as i64) + (body as i64)) as void*, size, limit, ok)
 end
 if _wpd_tag(bp, at, 86, 80, 56, 88) and size >= 10:
 canvas_w = _wpd_u24(bp, body + 4) + 1
 canvas_h = _wpd_u24(bp, body + 7) + 1
-if (canvas_w as i64) * (canvas_h as i64) > (268435456 as i64):
+if not _fits(canvas_w, canvas_h, limit):
 ret New(0, 0)
 end
 end
@@ -275507,7 +275730,7 @@ alpha_at = body
 alpha_size = size
 end
 if _wpd_tag(bp, at, 86, 80, 56, 32):
-mut img := _vp8_frame(bp, body, size, ok)
+mut img := _vp8_frame(bp, body, size, limit, ok)
 if ok and alpha_at >= 0 and not _vp8_alpha(
 img, ((p as i64) + (alpha_at as i64)) as void*, alpha_size
 ):
@@ -275517,10 +275740,13 @@ ret New(0, 0)
 end
 ret img
 end
+if inner and _wpd_tag(bp, at, 65, 78, 77, 70):
+ret New(0, 0)
+end
 if _wpd_tag(bp, at, 65, 78, 77, 70) and size >= 16:
 fx := _wpd_u24(bp, body) * 2
 fy := _wpd_u24(bp, body + 3) * 2
-mut frame := _wpd_chunks(p, body + 16, body + size, ok)
+mut frame := _wpd_chunks(p, body + 16, body + size, true, limit, ok)
 if not ok:
 ret New(0, 0)
 end
@@ -275533,6 +275759,11 @@ Free(frame)
 ret New(0, 0)
 end
 canvas := New(canvas_w, canvas_h)
+if canvas.pixels == null:
+ok = false
+Free(frame)
+ret New(0, 0)
+end
 dst := canvas.pixels as u8*
 src := frame.pixels as u8*
 repeat frame.height in y:
@@ -275547,14 +275778,17 @@ at = body + size + (size % 2)
 end
 ret New(0, 0)
 end
-@en "DecodeWebP"
-@fa "کدگشایی وب‌پی"
-pub func DecodeWebP(p: void*, n: int, ok &: bool): Image:
+func _wpd_decode(p: void*, n: int, limit: int, ok &: bool): Image:
 ok = false
 if not IsWebP(p, n):
 ret New(0, 0)
 end
-ret _wpd_chunks(p, 12, n, ok)
+ret _wpd_chunks(p, 12, n, false, limit, ok)
+end
+@en "DecodeWebP"
+@fa "کدگشایی وب‌پی"
+pub func DecodeWebP(p: void*, n: int, ok &: bool): Image:
+ret _wpd_decode(p, n, _READ_PIXELS, ok)
 end
 package image
 import compress
@@ -276241,12 +276475,12 @@ import video.vp8
 func _webp_clamp(v: int): int:
 ret v < 0 ? 0 : (v > 255 ? 255 : v)
 end
-func _vp8_frame(bp: u8*, start: int, n: int, ok &: bool): Image:
+func _vp8_frame(bp: u8*, start: int, n: int, limit: int, ok &: bool): Image:
 ok = false
 data := ((bp as i64) + (start as i64)) as void*
 mut w := 0
 mut h := 0
-if not vp8.StillSize(data, n, w, h):
+if not vp8.StillSize(data, n, w, h) or not _fits(w, h, limit):
 ret New(0, 0)
 end
 mut img := New(w, h)
@@ -328094,7 +328328,16 @@ std/filepath/filepath.salam15
 std/os/os.salam29
 std/gui/typeset/typeset.salam23
 std/video/vp8/vp8.salam2
-3115
+3417
+image__NEW_PIXELS37
+const image__NEW_PIXELS = 536870912;
+18
+image__READ_PIXELS38
+const image__READ_PIXELS = 536870912;
+15
+image__READ_TOP35
+const image__READ_TOP = 268435456;
+15
 image_FontWidth27
 const image_FontWidth = 5;
 16
@@ -328188,7 +328431,7 @@ const image__WPD_CLC_ORDER = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 
 image__WP_CLC_ORDER96
 const image__WP_CLC_ORDER = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 3
-32912
+33912
 __salz_Image78
 function __salz_Image() {
     return { width: 0, height: 0, pixels: null };
@@ -328203,6 +328446,15 @@ image__px_off158
 function image__px_off(img, x, y) {
     img = __salc_image_2eImage_953159192(img);
     return __sal_o32(__sal_o32(__sal_o32(y * img.width, 2) + x) * 4, 2);
+}
+11
+image__fits239
+function image__fits(width, height, limit) {
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+    let pixels = __sal_o64(BigInt(width) * BigInt(height), 2);
+    return (pixels <= BigInt(limit)) && (pixels <= 268435456n);
 }
 9
 image_New550
@@ -328749,6 +329001,182 @@ function image__bmp_rle(bp, off, n, four, width, height, top_down, pal, dst) {
     }
     return true;
 }
+17
+image__bmp_decode7137
+function image__bmp_decode(p, n, limit, ok) {
+    ok[0] = false;
+    if (n < 26) {
+        return image_New(0, 0);
+    }
+    let bp = p;
+    if (((bp[0]) | 0) !== 66 || ((bp[1]) | 0) !== 77) {
+        return image_New(0, 0);
+    }
+    let off = archive_LEGet32(p, 10);
+    let dib = archive_LEGet32(p, 14);
+    let width = 0;
+    let height = 0;
+    let bpp = 0;
+    let comp = 0;
+    let used = 0;
+    let entry = 4;
+    if (dib === 12) {
+        width = archive_LEGet16(p, 18);
+        height = archive_LEGet16(p, 20);
+        bpp = archive_LEGet16(p, 24);
+        entry = 3;
+    } else if (dib >= 16 && dib <= 124 && n >= __sal_o32(14 + dib)) {
+        width = archive_LEGet32(p, 18);
+        height = archive_LEGet32(p, 22);
+        bpp = archive_LEGet16(p, 28);
+        if (dib >= 20) {
+            comp = archive_LEGet32(p, 30);
+        }
+        if (dib >= 36) {
+            used = archive_LEGet32(p, 46);
+        }
+        if (dib === 64 && (comp === 3 || comp === 4)) {
+            return image_New(0, 0);
+        }
+    } else {
+        return image_New(0, 0);
+    }
+    if (comp === 4 || comp === 5) {
+        if (off <= 0 || off >= n) {
+            return image_New(0, 0);
+        }
+        let inner = __sal_ptradd(p, Number(BigInt(off)));
+        return comp === 4 ? (() => { const __a = __sal_o32(n - off, 1); const __ref = [ok[0]]; const __r = image__jd_decode_all(inner, __a, limit, __ref); ok[0] = __ref[0]; return __r; })() : (() => { const __a2 = __sal_o32(n - off, 1); const __ref2 = [ok[0]]; const __r2 = image__png_decode(inner, __a2, limit, __ref2); ok[0] = __ref2[0]; return __r2; })();
+    }
+    let top_down = height < 0;
+    if (top_down) {
+        height = __sal_o32(-height, 3);
+    }
+    if (!image__fits(width, height, limit)) {
+        return image_New(0, 0);
+    }
+    if (bpp !== 1 && bpp !== 2 && bpp !== 4 && bpp !== 8 && bpp !== 16 && bpp !== 24 && bpp !== 32) {
+        return image_New(0, 0);
+    }
+    if (comp !== 0 && comp !== 1 && comp !== 2 && comp !== 3 && comp !== 6) {
+        return image_New(0, 0);
+    }
+    if (comp === 1 && bpp !== 8 || comp === 2 && bpp !== 4 || (comp === 3 || comp === 6) && bpp !== 16 && bpp !== 32) {
+        return image_New(0, 0);
+    }
+    let rmask = 0;
+    let gmask = 0;
+    let bmask = 0;
+    let amask = 0;
+    let explicit_alpha = false;
+    let pal_at = __sal_o32(14 + dib);
+    if (comp === 3 || comp === 6) {
+        let mat = 54;
+        if (dib === 40) {
+            pal_at = __sal_o32(pal_at + (comp === 6 ? 16 : 12));
+        }
+        if (__sal_o32(mat + 12) > n) {
+            return image_New(0, 0);
+        }
+        rmask = archive_LEGet32(p, mat);
+        gmask = archive_LEGet32(p, __sal_o32(mat + 4));
+        bmask = archive_LEGet32(p, __sal_o32(mat + 8));
+        if ((comp === 6 || dib >= 56) && __sal_o32(mat + 16) <= n) {
+            amask = archive_LEGet32(p, __sal_o32(mat + 12));
+            explicit_alpha = amask !== 0;
+        }
+    } else if (bpp === 16) {
+        rmask = 31744;
+        gmask = 992;
+        bmask = 31;
+    } else {
+        if (bpp === 32) {
+            rmask = 16711680;
+            gmask = 65280;
+            bmask = 255;
+            amask = (-16777216);
+        }
+    }
+    let pal = [];
+    if (bpp <= 8) {
+        let count = used > 0 && used < ((1 << bpp) | 0) ? used : ((1 << bpp) | 0);
+        for (let i = 0; i < count; i++) {
+            let at = __sal_o32(pal_at + __sal_o32(i * entry, 2));
+            if (__sal_o32(at + 3) <= n && (off <= 0 || __sal_o32(at + 3) <= off || off < pal_at)) {
+                pal.push(((((((((bp[__sal_o32(at + 2)]) | 0) << 16) | 0) | ((((bp[__sal_o32(at + 1)]) | 0) << 8) | 0)) | 0) | ((bp[at]) | 0)) | 0));
+            }
+        }
+    }
+    let packed = comp === 1 || comp === 2;
+    let stride64 = __sal_o64(BigInt.asIntN(64, __sal_o64(__sal_o64(BigInt(width) * BigInt(bpp), 2) + 31n) / 32n) * 4n, 2);
+    if (off <= 0 || off >= n || !packed && (__sal_o64(BigInt(off) + __sal_o64(stride64 * BigInt(height), 2)) > BigInt(n))) {
+        pal, undefined;
+        return image_New(0, 0);
+    }
+    let out = __salc_image_2eImage_953159192(image_New(width, height));
+    if (out.pixels === null) {
+        pal, undefined;
+        return image_New(0, 0);
+    }
+    let dst = out.pixels;
+    let good = true;
+    if (packed) {
+        good = image__bmp_rle(bp, off, n, comp === 2, width, height, top_down, pal, dst);
+    } else {
+        let stride = Number(BigInt.asIntN(32, stride64));
+        let any_alpha = false;
+        for (let row = 0, count = height; row < count; row++) {
+            let y = top_down ? row : __sal_o32(__sal_o32(height - 1, 1) - row, 1);
+            let at = __sal_o32(off + __sal_o32(row * stride, 2));
+            for (let x = 0, count2 = width; x < count2; x++) {
+                let o = __sal_o32(__sal_o32(__sal_o32(y * width, 2) + x) * 4, 2);
+                if (bpp <= 8) {
+                    let bit = __sal_o32(x * bpp, 2);
+                    let idx = ((((((bp[__sal_o32(at + ((Math.trunc(bit / 8)) | 0))]) | 0) >> __sal_o32(__sal_o32(8 - bpp, 1) - ((bit % 8) | 0), 1)) | 0) & __sal_o32(((1 << bpp) | 0) - 1, 1)) | 0);
+                    let c = idx < __sal_len(pal) ? __sal_vget(pal, idx) : 0;
+                    dst[o] = ((((((c >> 16) | 0) & 255) | 0)) & 255);
+                    dst[__sal_o32(o + 1)] = ((((((c >> 8) | 0) & 255) | 0)) & 255);
+                    dst[__sal_o32(o + 2)] = ((((c & 255) | 0)) & 255);
+                    dst[__sal_o32(o + 3)] = 255;
+                } else if (bpp === 24) {
+                    let q = __sal_o32(at + __sal_o32(x * 3, 2));
+                    dst[o] = bp[__sal_o32(q + 2)];
+                    dst[__sal_o32(o + 1)] = bp[__sal_o32(q + 1)];
+                    dst[__sal_o32(o + 2)] = bp[q];
+                    dst[__sal_o32(o + 3)] = 255;
+                } else {
+                    let v = 0;
+                    if (bpp === 16) {
+                        v = archive_LEGet16(p, __sal_o32(at + __sal_o32(x * 2, 2)));
+                    } else {
+                        v = archive_LEGet32(p, __sal_o32(at + __sal_o32(x * 4, 2)));
+                    }
+                    dst[o] = ((image__bmp_channel(v, rmask)) & 255);
+                    dst[__sal_o32(o + 1)] = ((image__bmp_channel(v, gmask)) & 255);
+                    dst[__sal_o32(o + 2)] = ((image__bmp_channel(v, bmask)) & 255);
+                    let a = amask !== 0 ? image__bmp_channel(v, amask) : 255;
+                    if (a !== 0) {
+                        any_alpha = true;
+                    }
+                    dst[__sal_o32(o + 3)] = ((a) & 255);
+                }
+            }
+        }
+        if (bpp === 32 && !explicit_alpha && !any_alpha) {
+            for (let i = 0, count3 = __sal_o32(width * height, 2); i < count3; i++) {
+                dst[__sal_o32(__sal_o32(i * 4, 2) + 3)] = 255;
+            }
+        }
+    }
+    pal, undefined;
+    if (!good) {
+        let bad = __salc_image_2eImage_953159192(out);
+        (() => { const __ref3 = [bad]; const __r3 = image_Free(__ref3); bad = __ref3[0]; return __r3; })();
+        return image_New(0, 0);
+    }
+    ok[0] = true;
+    return out;
+}
 15
 image_EncodeBMP4210
 function image_EncodeBMP(img) {
@@ -328813,179 +329241,9 @@ function image_SaveBMP(img, path) {
     return ok;
 }
 15
-image_DecodeBMP7278
+image_DecodeBMP182
 function image_DecodeBMP(p, n, ok) {
-    ok[0] = false;
-    if (n < 26) {
-        return image_New(0, 0);
-    }
-    let bp = p;
-    if (((bp[0]) | 0) !== 66 || ((bp[1]) | 0) !== 77) {
-        return image_New(0, 0);
-    }
-    let off = archive_LEGet32(p, 10);
-    let dib = archive_LEGet32(p, 14);
-    let width = 0;
-    let height = 0;
-    let bpp = 0;
-    let comp = 0;
-    let used = 0;
-    let entry = 4;
-    if (dib === 12) {
-        width = archive_LEGet16(p, 18);
-        height = archive_LEGet16(p, 20);
-        bpp = archive_LEGet16(p, 24);
-        entry = 3;
-    } else if (dib >= 16 && dib <= 124 && n >= __sal_o32(14 + dib)) {
-        width = archive_LEGet32(p, 18);
-        height = archive_LEGet32(p, 22);
-        bpp = archive_LEGet16(p, 28);
-        if (dib >= 20) {
-            comp = archive_LEGet32(p, 30);
-        }
-        if (dib >= 36) {
-            used = archive_LEGet32(p, 46);
-        }
-        if (dib === 64 && (comp === 3 || comp === 4)) {
-            return image_New(0, 0);
-        }
-    } else {
-        return image_New(0, 0);
-    }
-    if (comp === 4 || comp === 5) {
-        if (off <= 0 || off >= n) {
-            return image_New(0, 0);
-        }
-        let inner = __sal_ptradd(p, Number(BigInt(off)));
-        return comp === 4 ? (() => { const __a = __sal_o32(n - off, 1); const __ref = [ok[0]]; const __r = image_DecodeJPEG(inner, __a, __ref); ok[0] = __ref[0]; return __r; })() : (() => { const __a2 = __sal_o32(n - off, 1); const __ref2 = [ok[0]]; const __r2 = image_DecodePNG(inner, __a2, __ref2); ok[0] = __ref2[0]; return __r2; })();
-    }
-    let top_down = height < 0;
-    if (top_down) {
-        height = __sal_o32(-height, 3);
-    }
-    if (width <= 0 || height <= 0 || (__sal_o64(BigInt(width) * BigInt(height), 2) > 268435456n)) {
-        return image_New(0, 0);
-    }
-    if (bpp !== 1 && bpp !== 2 && bpp !== 4 && bpp !== 8 && bpp !== 16 && bpp !== 24 && bpp !== 32) {
-        return image_New(0, 0);
-    }
-    if (comp !== 0 && comp !== 1 && comp !== 2 && comp !== 3 && comp !== 6) {
-        return image_New(0, 0);
-    }
-    if (comp === 1 && bpp !== 8 || comp === 2 && bpp !== 4 || (comp === 3 || comp === 6) && bpp !== 16 && bpp !== 32) {
-        return image_New(0, 0);
-    }
-    let rmask = 0;
-    let gmask = 0;
-    let bmask = 0;
-    let amask = 0;
-    let explicit_alpha = false;
-    let pal_at = __sal_o32(14 + dib);
-    if (comp === 3 || comp === 6) {
-        let mat = 54;
-        if (dib === 40) {
-            pal_at = __sal_o32(pal_at + (comp === 6 ? 16 : 12));
-        }
-        if (__sal_o32(mat + 12) > n) {
-            return image_New(0, 0);
-        }
-        rmask = archive_LEGet32(p, mat);
-        gmask = archive_LEGet32(p, __sal_o32(mat + 4));
-        bmask = archive_LEGet32(p, __sal_o32(mat + 8));
-        if ((comp === 6 || dib >= 56) && __sal_o32(mat + 16) <= n) {
-            amask = archive_LEGet32(p, __sal_o32(mat + 12));
-            explicit_alpha = amask !== 0;
-        }
-    } else if (bpp === 16) {
-        rmask = 31744;
-        gmask = 992;
-        bmask = 31;
-    } else {
-        if (bpp === 32) {
-            rmask = 16711680;
-            gmask = 65280;
-            bmask = 255;
-            amask = (-16777216);
-        }
-    }
-    let pal = [];
-    if (bpp <= 8) {
-        let count = used > 0 && used < ((1 << bpp) | 0) ? used : ((1 << bpp) | 0);
-        for (let i = 0; i < count; i++) {
-            let at = __sal_o32(pal_at + __sal_o32(i * entry, 2));
-            if (__sal_o32(at + 3) <= n && (off <= 0 || __sal_o32(at + 3) <= off || off < pal_at)) {
-                pal.push(((((((((bp[__sal_o32(at + 2)]) | 0) << 16) | 0) | ((((bp[__sal_o32(at + 1)]) | 0) << 8) | 0)) | 0) | ((bp[at]) | 0)) | 0));
-            }
-        }
-    }
-    if (off <= 0 || off >= n) {
-        pal, undefined;
-        return image_New(0, 0);
-    }
-    let out = __salc_image_2eImage_953159192(image_New(width, height));
-    let dst = out.pixels;
-    let good = true;
-    if (comp === 1 || comp === 2) {
-        good = image__bmp_rle(bp, off, n, comp === 2, width, height, top_down, pal, dst);
-    } else {
-        let stride64 = __sal_o64(BigInt.asIntN(64, __sal_o64(__sal_o64(BigInt(width) * BigInt(bpp), 2) + 31n) / 32n) * 4n, 2);
-        if ((__sal_o64(BigInt(off) + __sal_o64(stride64 * BigInt(height), 2)) > BigInt(n))) {
-            good = false;
-        } else {
-            let stride = Number(BigInt.asIntN(32, stride64));
-            let any_alpha = false;
-            for (let row = 0, count = height; row < count; row++) {
-                let y = top_down ? row : __sal_o32(__sal_o32(height - 1, 1) - row, 1);
-                let at = __sal_o32(off + __sal_o32(row * stride, 2));
-                for (let x = 0, count2 = width; x < count2; x++) {
-                    let o = __sal_o32(__sal_o32(__sal_o32(y * width, 2) + x) * 4, 2);
-                    if (bpp <= 8) {
-                        let bit = __sal_o32(x * bpp, 2);
-                        let idx = ((((((bp[__sal_o32(at + ((Math.trunc(bit / 8)) | 0))]) | 0) >> __sal_o32(__sal_o32(8 - bpp, 1) - ((bit % 8) | 0), 1)) | 0) & __sal_o32(((1 << bpp) | 0) - 1, 1)) | 0);
-                        let c = idx < __sal_len(pal) ? __sal_vget(pal, idx) : 0;
-                        dst[o] = ((((((c >> 16) | 0) & 255) | 0)) & 255);
-                        dst[__sal_o32(o + 1)] = ((((((c >> 8) | 0) & 255) | 0)) & 255);
-                        dst[__sal_o32(o + 2)] = ((((c & 255) | 0)) & 255);
-                        dst[__sal_o32(o + 3)] = 255;
-                    } else if (bpp === 24) {
-                        let q = __sal_o32(at + __sal_o32(x * 3, 2));
-                        dst[o] = bp[__sal_o32(q + 2)];
-                        dst[__sal_o32(o + 1)] = bp[__sal_o32(q + 1)];
-                        dst[__sal_o32(o + 2)] = bp[q];
-                        dst[__sal_o32(o + 3)] = 255;
-                    } else {
-                        let v = 0;
-                        if (bpp === 16) {
-                            v = archive_LEGet16(p, __sal_o32(at + __sal_o32(x * 2, 2)));
-                        } else {
-                            v = archive_LEGet32(p, __sal_o32(at + __sal_o32(x * 4, 2)));
-                        }
-                        dst[o] = ((image__bmp_channel(v, rmask)) & 255);
-                        dst[__sal_o32(o + 1)] = ((image__bmp_channel(v, gmask)) & 255);
-                        dst[__sal_o32(o + 2)] = ((image__bmp_channel(v, bmask)) & 255);
-                        let a = amask !== 0 ? image__bmp_channel(v, amask) : 255;
-                        if (a !== 0) {
-                            any_alpha = true;
-                        }
-                        dst[__sal_o32(o + 3)] = ((a) & 255);
-                    }
-                }
-            }
-            if (bpp === 32 && !explicit_alpha && !any_alpha) {
-                for (let i = 0, count3 = __sal_o32(width * height, 2); i < count3; i++) {
-                    dst[__sal_o32(__sal_o32(i * 4, 2) + 3)] = 255;
-                }
-            }
-        }
-    }
-    pal, undefined;
-    if (!good) {
-        let bad = __salc_image_2eImage_953159192(out);
-        (() => { const __ref3 = [bad]; const __r3 = image_Free(__ref3); bad = __ref3[0]; return __r3; })();
-        return image_New(0, 0);
-    }
-    ok[0] = true;
-    return out;
+    return (() => { const __ref = [ok[0]]; const __r = image__bmp_decode(p, n, image__READ_PIXELS, __ref); ok[0] = __ref[0]; return __r; })();
 }
 13
 image_OpenBMP615
@@ -328999,6 +329257,11 @@ function image_OpenBMP(path, ok) {
     let out = __salc_image_2eImage_953159192((() => { const __ref2 = [ok[0]]; const __r2 = image_DecodeBMP(buf.data, buf.len, __ref2); ok[0] = __ref2[0]; return __r2; })());
     (() => { const __ref3 = [buf]; const __r3 = compress_BufFree(__ref3); buf = __ref3[0]; return __r3; })();
     return out;
+}
+18
+__salz_ReadOptions82
+function __salz_ReadOptions() {
+    return { max__pixels: image__READ_PIXELS };
 }
 18
 image_DetectFormat798
@@ -329047,37 +329310,50 @@ function image_FormatFromExt(path) {
     return image_FormatUnknown;
 }
 12
-image_Decode977
+image_Decode215
 function image_Decode(p, n, ok) {
+    return (() => { const __a = { max__pixels: image__READ_PIXELS }; const __ref = [ok[0]]; const __r = image_DecodeOptions(p, n, __a, __ref); ok[0] = __ref[0]; return __r; })();
+}
+19
+image_DecodeOptions1120
+function image_DecodeOptions(p, n, opts, ok) {
+    opts = __salc_image_2eReadOptions_1351018064(opts);
     let fmt = image_DetectFormat(p, n);
+    let most = opts.max__pixels;
     if (fmt === image_FormatPNG) {
-        return (() => { const __ref = [ok[0]]; const __r = image_DecodePNG(p, n, __ref); ok[0] = __ref[0]; return __r; })();
+        return (() => { const __ref = [ok[0]]; const __r = image__png_decode(p, n, most, __ref); ok[0] = __ref[0]; return __r; })();
     }
     if (fmt === image_FormatBMP) {
-        return (() => { const __ref2 = [ok[0]]; const __r2 = image_DecodeBMP(p, n, __ref2); ok[0] = __ref2[0]; return __r2; })();
+        return (() => { const __ref2 = [ok[0]]; const __r2 = image__bmp_decode(p, n, most, __ref2); ok[0] = __ref2[0]; return __r2; })();
     }
     if (fmt === image_FormatJPEG) {
-        return (() => { const __ref3 = [ok[0]]; const __r3 = image_DecodeJPEG(p, n, __ref3); ok[0] = __ref3[0]; return __r3; })();
+        return (() => { const __ref3 = [ok[0]]; const __r3 = image__jd_decode_all(p, n, most, __ref3); ok[0] = __ref3[0]; return __r3; })();
     }
     if (fmt === image_FormatWebP) {
-        return (() => { const __ref4 = [ok[0]]; const __r4 = image_DecodeWebP(p, n, __ref4); ok[0] = __ref4[0]; return __r4; })();
+        return (() => { const __ref4 = [ok[0]]; const __r4 = image__wpd_decode(p, n, most, __ref4); ok[0] = __ref4[0]; return __r4; })();
     }
     if (fmt === image_FormatGIF) {
-        return (() => { const __ref5 = [ok[0]]; const __r5 = image_DecodeGIF(p, n, __ref5); ok[0] = __ref5[0]; return __r5; })();
+        return (() => { const __ref5 = [ok[0]]; const __r5 = image__gif_decode(p, n, most, __ref5); ok[0] = __ref5[0]; return __r5; })();
     }
     ok[0] = false;
     return image_New(0, 0);
 }
 10
-image_Open609
+image_Open211
 function image_Open(path, ok) {
+    return (() => { const __a = { max__pixels: image__READ_PIXELS }; const __ref = [ok[0]]; const __r = image_OpenOptions(path, __a, __ref); ok[0] = __ref[0]; return __r; })();
+}
+17
+image_OpenOptions691
+function image_OpenOptions(path, opts, ok) {
+    opts = __salc_image_2eReadOptions_1351018064(opts);
     let read_ok = false;
     let buf = __salc_compress_2eByteBuf_270625131((() => { const __ref = [read_ok]; const __r = archive_ReadBinaryFile(path, __ref); read_ok = __ref[0]; return __r; })());
     if (!read_ok) {
         ok[0] = false;
         return image_New(0, 0);
     }
-    let out = __salc_image_2eImage_953159192((() => { const __ref2 = [ok[0]]; const __r2 = image_Decode(buf.data, buf.len, __ref2); ok[0] = __ref2[0]; return __r2; })());
+    let out = __salc_image_2eImage_953159192((() => { const __ref2 = [ok[0]]; const __r2 = image_DecodeOptions(buf.data, buf.len, opts, __ref2); ok[0] = __ref2[0]; return __r2; })());
     (() => { const __ref3 = [buf]; const __r3 = compress_BufFree(__ref3); buf = __ref3[0]; return __r3; })();
     return out;
 }
@@ -329909,18 +330185,9 @@ function image__gif_lzw_encode(idx, min) {
     codes, undefined;
     return z.w.buf;
 }
-11
-image_IsGIF271
-function image_IsGIF(p, n) {
-    if (n < 6) {
-        return false;
-    }
-    let bp = p;
-    return ((bp[0]) | 0) === 71 && ((bp[1]) | 0) === 73 && ((bp[2]) | 0) === 70 && ((bp[3]) | 0) === 56 && (((bp[4]) | 0) === 55 || ((bp[4]) | 0) === 57) && ((bp[5]) | 0) === 97;
-}
-15
-image_DecodeGIF5205
-function image_DecodeGIF(p, n, ok) {
+17
+image__gif_decode5290
+function image__gif_decode(p, n, limit, ok) {
     ok[0] = false;
     if (!image_IsGIF(p, n) || n < 13) {
         return image_New(0, 0);
@@ -329970,7 +330237,7 @@ function image_DecodeGIF(p, n, ok) {
                 ct_at = at;
                 at = __sal_o32(at + __sal_o32(ct * 3, 2));
             }
-            if (ct === 0 || at >= n || fw === 0 || fh === 0 || width === 0 || height === 0 || (__sal_o64(BigInt(width) * BigInt(height), 2) > 268435456n)) {
+            if (ct === 0 || at >= n || !image__fits(width, height, limit) || !image__fits(fw, fh, limit)) {
                 return image_New(0, 0);
             }
             let min = ((bp[at]) | 0);
@@ -329993,6 +330260,10 @@ function image_DecodeGIF(p, n, ok) {
                 return image_New(0, 0);
             }
             let img = __salc_image_2eImage_953159192(image_New(width, height));
+            if (img.pixels === null) {
+                idx, undefined;
+                return image_New(0, 0);
+            }
             let dst = img.pixels;
             let interlaced = ((iflags & 64) | 0) !== 0;
             let row = 0;
@@ -330033,6 +330304,20 @@ function image_DecodeGIF(p, n, ok) {
         }
     }
     return image_New(0, 0);
+}
+11
+image_IsGIF271
+function image_IsGIF(p, n) {
+    if (n < 6) {
+        return false;
+    }
+    let bp = p;
+    return ((bp[0]) | 0) === 71 && ((bp[1]) | 0) === 73 && ((bp[2]) | 0) === 70 && ((bp[3]) | 0) === 56 && (((bp[4]) | 0) === 55 || ((bp[4]) | 0) === 57) && ((bp[5]) | 0) === 97;
+}
+15
+image_DecodeGIF182
+function image_DecodeGIF(p, n, ok) {
+    return (() => { const __ref = [ok[0]]; const __r = image__gif_decode(p, n, image__READ_PIXELS, __ref); ok[0] = __ref[0]; return __r; })();
 }
 13
 image_OpenGIF660
@@ -330956,9 +331241,9 @@ function image_SaveJPEG(img, path, quality) {
     return ok;
 }
 16
-image_DecodeJPEG166
+image_DecodeJPEG186
 function image_DecodeJPEG(p, n, ok) {
-    return (() => { const __ref = [ok[0]]; const __r = image__jd_decode_all(p, n, __ref); ok[0] = __ref[0]; return __r; })();
+    return (() => { const __ref = [ok[0]]; const __r = image__jd_decode_all(p, n, image__READ_PIXELS, __ref); ok[0] = __ref[0]; return __r; })();
 }
 14
 image_OpenJPEG617
@@ -331361,10 +331646,13 @@ function image__jd_clampi(v, lo, hi) {
     return v < lo ? lo : v > hi ? hi : v;
 }
 15
-image__jd_plane4117
+image__jd_plane4167
 function image__jd_plane(cp, plane, sw, hx, vx, width, height) {
     cp = __salc_image_2e__JdComp_1558820402(cp);
     let out = mem_AllocateZeroed(BigInt.asUintN(64, BigInt(__sal_o32(width * height, 2))));
+    if (out === null) {
+        return out;
+    }
     let dw = cp.dw;
     let dh = cp.dh;
     if (hx === 1 && vx === 1) {
@@ -331476,8 +331764,8 @@ function image__jd_u16(bp, at) {
     return ((((((bp[at]) | 0) << 8) | 0) | ((bp[__sal_o32(at + 1)]) | 0)) | 0);
 }
 20
-image__jd_decode_all19516
-function image__jd_decode_all(p, n, ok) {
+image__jd_decode_all20475
+function image__jd_decode_all(p, n, limit, ok) {
     ok[0] = false;
     let bp = p;
     if (n < 4 || ((bp[0]) | 0) !== 255 || ((bp[1]) | 0) !== 216) {
@@ -331601,7 +331889,7 @@ function image__jd_decode_all(p, n, ok) {
                     height = image__jd_u16(bp, __sal_o32(seg + 1));
                     width = image__jd_u16(bp, __sal_o32(seg + 3));
                     let nc = ((bp[__sal_o32(seg + 5)]) | 0);
-                    if (width === 0 || height === 0 || nc !== 1 && nc !== 3 && nc !== 4 || len < __sal_o32(8 + __sal_o32(nc * 3, 2)) || (__sal_o64(BigInt(width) * BigInt(height), 2) > 268435456n)) {
+                    if (nc !== 1 && nc !== 3 && nc !== 4 || len < __sal_o32(8 + __sal_o32(nc * 3, 2)) || !image__fits(width, height, limit)) {
                         bad = true;
                         break;
                     }
@@ -331634,8 +331922,14 @@ function image__jd_decode_all(p, n, ok) {
                         cp.bh = __sal_o32(mcuy * cp.v, 2);
                         cp.dw = __sal_o32(Math.trunc(__sal_o32(__sal_o32(__sal_o32(width * cp.h, 2) + hmax) - 1, 1) / __sal_nz(hmax, 0)), 4);
                         cp.dh = __sal_o32(Math.trunc(__sal_o32(__sal_o32(__sal_o32(height * cp.v, 2) + vmax) - 1, 1) / __sal_nz(vmax, 0)), 4);
-                        cp.coef = __sal_parr(mem_AllocateZeroed(BigInt.asUintN(64, BigInt(__sal_o32(__sal_o32(__sal_o32(cp.bw * cp.bh, 2) * 64, 2) * 4, 2)))), 4, 3);
+                        if (!bad) {
+                            cp.coef = __sal_parr(mem_AllocateZeroed(BigInt.asUintN(64, BigInt(__sal_o32(__sal_o32(__sal_o32(cp.bw * cp.bh, 2) * 64, 2) * 4, 2)))), 4, 3);
+                            bad = cp.coef === null;
+                        }
                         __sal_vput(comps, i, cp);
+                    }
+                    if (bad) {
+                        break;
                     }
                     frame = true;
                 } else if (marker >= 195 && marker <= 207 && marker !== 196 && marker !== 200 && marker !== 204) {
@@ -331781,6 +332075,7 @@ function image__jd_decode_all(p, n, ok) {
     }
     let nc = __sal_len(comps);
     let planes = [];
+    let whole = true;
     for (let i = 0; i < nc; i++) {
         let cp = __salc_image_2e__JdComp_1558820402(__sal_vget(comps, i));
         if (!cp.latched) {
@@ -331792,6 +332087,10 @@ function image__jd_decode_all(p, n, ok) {
         }
         let sw = __sal_o32(cp.bw * 8, 2);
         let plane = mem_AllocateZeroed(BigInt.asUintN(64, BigInt(__sal_o32(__sal_o32(sw * cp.bh, 2) * 8, 2))));
+        if (plane === null) {
+            whole = false;
+            break;
+        }
         for (let yb = 0, count7 = cp.bh; yb < count7; yb++) {
             for (let bx = 0, count8 = cp.bw; bx < count8; bx++) {
                 image__jd_idct(cp.coef, __sal_o32(__sal_o32(__sal_o32(yb * cp.bw, 2) + bx) * 64, 2), cp.q, plane, sw, __sal_o32(bx * 8, 2), __sal_o32(yb * 8, 2));
@@ -331799,9 +332098,27 @@ function image__jd_decode_all(p, n, ok) {
         }
         let full = image__jd_plane(cp, plane, sw, __sal_o32(Math.trunc(hmax / __sal_nz(cp.h, 0)), 4), __sal_o32(Math.trunc(vmax / __sal_nz(cp.v, 0)), 4), width, height);
         mem_Free(plane);
+        if (full === null) {
+            whole = false;
+            break;
+        }
         planes.push(__sal_hb(full));
     }
-    let img = __salc_image_2eImage_953159192(image_New(width, height));
+    let img = __salc_image_2eImage_953159192(image_New(whole ? width : 0, height));
+    if (img.pixels === null) {
+        for (let i = 0, count9 = __sal_len(planes); i < count9; i++) {
+            mem_Free(__sal_vget(planes, i));
+        }
+        planes, undefined;
+        (() => { const __ref11 = [comps]; const __r7 = image__jd_free_comps(__ref11); comps = __ref11[0]; return __r7; })();
+        (() => { const __ref12 = [tables]; const __r8 = image__jd_free_tables(__ref12); tables = __ref12[0]; return __r8; })();
+        for (let i = 0; i < 4; i++) {
+            let q = __sal_vget(qt, i);
+            q, undefined;
+        }
+        qt, undefined;
+        return img;
+    }
     let dst = img.pixels;
     let p0 = __sal_vget(planes, 0);
     let total = __sal_o32(width * height, 2);
@@ -331845,8 +332162,8 @@ function image__jd_decode_all(p, n, ok) {
         mem_Free(__sal_vget(planes, i));
     }
     planes, undefined;
-    (() => { const __ref11 = [comps]; const __r7 = image__jd_free_comps(__ref11); comps = __ref11[0]; return __r7; })();
-    (() => { const __ref12 = [tables]; const __r8 = image__jd_free_tables(__ref12); tables = __ref12[0]; return __r8; })();
+    (() => { const __ref13 = [comps]; const __r9 = image__jd_free_comps(__ref13); comps = __ref13[0]; return __r9; })();
+    (() => { const __ref14 = [tables]; const __r10 = image__jd_free_tables(__ref14); tables = __ref14[0]; return __r10; })();
     for (let i = 0; i < 4; i++) {
         let q = __sal_vget(qt, i);
         q, undefined;
@@ -332635,8 +332952,8 @@ function image__zlib_wrap(raw, raw_len) {
     return out;
 }
 18
-image__zlib_unwrap655
-function image__zlib_unwrap(p, n, expected_size, ok) {
+image__zlib_unwrap668
+function image__zlib_unwrap(p, n, expected_size, max, ok) {
     ok[0] = false;
     if (n < 6) {
         return compress_NewByteBuf();
@@ -332649,7 +332966,7 @@ function image__zlib_unwrap(p, n, expected_size, ok) {
     let body = __sal_ptradd(p, Number(2n));
     let body_len = __sal_o32(n - 6, 1);
     let inflate_ok = false;
-    let out = __salc_compress_2eByteBuf_270625131((() => { const __ref = [inflate_ok]; const __r = compress_RawInflate(body, body_len, expected_size, __ref); inflate_ok = __ref[0]; return __r; })());
+    let out = __salc_compress_2eByteBuf_270625131((() => { const __ref = [inflate_ok]; const __r = compress_RawInflateMax(body, body_len, expected_size, max, __ref); inflate_ok = __ref[0]; return __r; })());
     if (!inflate_ok) {
         return out;
     }
@@ -332724,6 +333041,11 @@ function image__png_scale(v, depth, maxv) {
     }
     return __sal_o32(Math.trunc(__sal_o32(v * 255, 2) / __sal_nz(maxv, 0)), 4);
 }
+20
+image__png_row_bytes187
+function image__png_row_bytes(width, channels, bit_depth) {
+    return BigInt.asIntN(64, __sal_o64(__sal_o64(BigInt(width) * BigInt(__sal_o32(channels * bit_depth, 2)), 2) + 7n) / 8n);
+}
 19
 image__png_unfilter1183
 function image__png_unfilter(rp, at, stride, rows, bpp) {
@@ -332752,6 +333074,201 @@ function image__png_unfilter(rp, at, stride, rows, bpp) {
             rp[__sal_o32(cur + i)] = ((((recon & 255) | 0)) & 255);
         }
     }
+}
+17
+image__png_decode10602
+function image__png_decode(p, n, limit, ok) {
+    ok[0] = false;
+    if (n < 8) {
+        return image_New(0, 0);
+    }
+    let bp = p;
+    if (((bp[0]) | 0) !== 137 || ((bp[1]) | 0) !== 80 || ((bp[2]) | 0) !== 78 || ((bp[3]) | 0) !== 71 || ((bp[4]) | 0) !== 13 || ((bp[5]) | 0) !== 10 || ((bp[6]) | 0) !== 26 || ((bp[7]) | 0) !== 10) {
+        return image_New(0, 0);
+    }
+    let width = 0;
+    let height = 0;
+    let bit_depth = 0;
+    let color_type = (-1);
+    let have_ihdr = false;
+    let png_interlace = 0;
+    let idat = __salc_compress_2eByteBuf_270625131(compress_NewByteBuf());
+    let palette = __salc_compress_2eByteBuf_270625131(compress_NewByteBuf());
+    let trns = __salc_compress_2eByteBuf_270625131(compress_NewByteBuf());
+    let pos = 8;
+    let fatal = false;
+    while (__sal_o32(pos + 12) <= n && !fatal) {
+        let chunk_len = image__be_get32(p, pos);
+        if (chunk_len < 0 || __sal_o32(__sal_o32(pos + 12) + chunk_len) > n) {
+            fatal = true;
+            break;
+        }
+        let chunk_type = image__be_get32(p, __sal_o32(pos + 4));
+        let data_off = __sal_o32(pos + 8);
+        let chunk_body = __sal_ptradd(p, Number(BigInt(__sal_o32(data_off - 4, 1))));
+        let expected_crc = ((image__be_get32(p, __sal_o32(data_off + chunk_len))) >>> 0);
+        let actual_crc = compress_CRC32(chunk_body, __sal_o32(4 + chunk_len));
+        if (actual_crc !== expected_crc) {
+            fatal = true;
+            break;
+        }
+        if (chunk_type === image__CT_IHDR) {
+            if (chunk_len < 13) {
+                fatal = true;
+                break;
+            }
+            width = image__be_get32(p, data_off);
+            height = image__be_get32(p, __sal_o32(data_off + 4));
+            bit_depth = ((bp[__sal_o32(data_off + 8)]) | 0);
+            color_type = ((bp[__sal_o32(data_off + 9)]) | 0);
+            let interlace = ((bp[__sal_o32(data_off + 12)]) | 0);
+            png_interlace = interlace;
+            if (interlace > 1 || !image__fits(width, height, limit)) {
+                fatal = true;
+                break;
+            }
+            if (image__channels_for(color_type) === 0 || !image__png_depth_ok(color_type, bit_depth)) {
+                fatal = true;
+                break;
+            }
+            have_ihdr = true;
+        }
+        if (chunk_type === image__CT_PLTE) {
+            let src = __sal_ptradd(p, Number(BigInt(data_off)));
+            (() => { const __ref = [palette]; const __r = compress_BufPushBytes(__ref, src, chunk_len); palette = __ref[0]; return __r; })();
+        }
+        if (chunk_type === image__CT_TRNS) {
+            let src = __sal_ptradd(p, Number(BigInt(data_off)));
+            (() => { const __ref2 = [trns]; const __r2 = compress_BufPushBytes(__ref2, src, chunk_len); trns = __ref2[0]; return __r2; })();
+        }
+        if (chunk_type === image__CT_IDAT) {
+            let src = __sal_ptradd(p, Number(BigInt(data_off)));
+            (() => { const __ref3 = [idat]; const __r3 = compress_BufPushBytes(__ref3, src, chunk_len); idat = __ref3[0]; return __r3; })();
+        }
+        if (chunk_type === image__CT_IEND) {
+            pos = n;
+            break;
+        }
+        pos = __sal_o32(__sal_o32(data_off + chunk_len) + 4);
+    }
+    if (!have_ihdr || fatal) {
+        (() => { const __ref4 = [idat]; const __r4 = compress_BufFree(__ref4); idat = __ref4[0]; return __r4; })();
+        (() => { const __ref5 = [palette]; const __r5 = compress_BufFree(__ref5); palette = __ref5[0]; return __r5; })();
+        (() => { const __ref6 = [trns]; const __r6 = compress_BufFree(__ref6); trns = __ref6[0]; return __r6; })();
+        return image_New(0, 0);
+    }
+    let channels = image__channels_for(color_type);
+    let need = 0n;
+    for (let pass = 0, count = (png_interlace === 1 ? 7 : 1); pass < count; pass++) {
+        let pw = image__png_pass_size(width, png_interlace, pass, true);
+        let ph = image__png_pass_size(height, png_interlace, pass, false);
+        if (pw > 0 && ph > 0) {
+            need = __sal_o64(need + __sal_o64(BigInt(ph) * __sal_o64(image__png_row_bytes(pw, channels, bit_depth) + 1n), 2));
+        }
+    }
+    if ((need > 2147418111n)) {
+        (() => { const __ref7 = [idat]; const __r7 = compress_BufFree(__ref7); idat = __ref7[0]; return __r7; })();
+        (() => { const __ref8 = [palette]; const __r8 = compress_BufFree(__ref8); palette = __ref8[0]; return __r8; })();
+        (() => { const __ref9 = [trns]; const __r9 = compress_BufFree(__ref9); trns = __ref9[0]; return __r9; })();
+        return image_New(0, 0);
+    }
+    let expected_raw = Number(BigInt.asIntN(32, need));
+    let inflate_ok = false;
+    let inflated = __salc_compress_2eByteBuf_270625131((() => { const __a = __sal_o32(expected_raw + 65536); const __ref10 = [inflate_ok]; const __r10 = image__zlib_unwrap(idat.data, idat.len, expected_raw, __a, __ref10); inflate_ok = __ref10[0]; return __r10; })());
+    (() => { const __ref11 = [idat]; const __r11 = compress_BufFree(__ref11); idat = __ref11[0]; return __r11; })();
+    if (!inflate_ok || inflated.len < expected_raw) {
+        (() => { const __ref12 = [inflated]; const __r12 = compress_BufFree(__ref12); inflated = __ref12[0]; return __r12; })();
+        (() => { const __ref13 = [palette]; const __r13 = compress_BufFree(__ref13); palette = __ref13[0]; return __r13; })();
+        (() => { const __ref14 = [trns]; const __r14 = compress_BufFree(__ref14); trns = __ref14[0]; return __r14; })();
+        return image_New(0, 0);
+    }
+    let key = [(-1), (-1), (-1)];
+    if (color_type === 0 && trns.len >= 2) {
+        key[0] = ((((compress_BufGet(trns, 0) << 8) | 0) | compress_BufGet(trns, 1)) | 0);
+    }
+    if (color_type === 2 && trns.len >= 6) {
+        for (let k = 0; k < 3; k++) {
+            key[k] = ((((compress_BufGet(trns, __sal_o32(k * 2, 2)) << 8) | 0) | compress_BufGet(trns, __sal_o32(__sal_o32(k * 2, 2) + 1))) | 0);
+        }
+    }
+    let maxv = __sal_o32(((1 << bit_depth) | 0) - 1, 1);
+    let out = __salc_image_2eImage_953159192(image_New(width, height));
+    if (out.pixels === null) {
+        (() => { const __ref15 = [inflated]; const __r15 = compress_BufFree(__ref15); inflated = __ref15[0]; return __r15; })();
+        (() => { const __ref16 = [palette]; const __r16 = compress_BufFree(__ref16); palette = __ref16[0]; return __r16; })();
+        (() => { const __ref17 = [trns]; const __r17 = compress_BufFree(__ref17); trns = __ref17[0]; return __r17; })();
+        return image_New(0, 0);
+    }
+    let dst = out.pixels;
+    let rp = inflated.data;
+    let at = 0;
+    for (let pass = 0, count2 = (png_interlace === 1 ? 7 : 1); pass < count2; pass++) {
+        let pw = image__png_pass_size(width, png_interlace, pass, true);
+        let ph = image__png_pass_size(height, png_interlace, pass, false);
+        if (pw > 0 && ph > 0) {
+            let stride = Number(BigInt.asIntN(32, image__png_row_bytes(pw, channels, bit_depth)));
+            let fbpp = ((Math.trunc(__sal_o32(__sal_o32(channels * bit_depth, 2) + 7) / 8)) | 0);
+            image__png_unfilter(rp, at, stride, ph, fbpp);
+            let x0 = png_interlace === 1 ? image__ADAM7[__sal_o32(pass * 4, 2)] : 0;
+            let y0 = png_interlace === 1 ? image__ADAM7[__sal_o32(__sal_o32(pass * 4, 2) + 1)] : 0;
+            let dx = png_interlace === 1 ? image__ADAM7[__sal_o32(__sal_o32(pass * 4, 2) + 2)] : 1;
+            let dy = png_interlace === 1 ? image__ADAM7[__sal_o32(__sal_o32(pass * 4, 2) + 3)] : 1;
+            for (let py = 0; py < ph; py++) {
+                let row = __sal_o32(__sal_o32(at + __sal_o32(py * __sal_o32(1 + stride), 2)) + 1);
+                for (let px = 0; px < pw; px++) {
+                    let vals = [0, 0, 0, 0];
+                    for (let ch = 0; ch < channels; ch++) {
+                        vals[ch] = image__png_sample(rp, row, __sal_o32(__sal_o32(px * channels, 2) + ch), bit_depth);
+                    }
+                    let r = 0;
+                    let g = 0;
+                    let b = 0;
+                    let a = 255;
+                    if (color_type === 3) {
+                        let idx = vals[0];
+                        if (__sal_o32(__sal_o32(idx * 3, 2) + 2) < palette.len) {
+                            r = compress_BufGet(palette, __sal_o32(idx * 3, 2));
+                            g = compress_BufGet(palette, __sal_o32(__sal_o32(idx * 3, 2) + 1));
+                            b = compress_BufGet(palette, __sal_o32(__sal_o32(idx * 3, 2) + 2));
+                        }
+                        if (idx < trns.len) {
+                            a = compress_BufGet(trns, idx);
+                        }
+                    } else if (color_type === 0 || color_type === 4) {
+                        let v = image__png_scale(vals[0], bit_depth, maxv);
+                        r = v;
+                        g = v;
+                        b = v;
+                        if (color_type === 4) {
+                            a = image__png_scale(vals[1], bit_depth, maxv);
+                        } else if (vals[0] === key[0]) {
+                            a = 0;
+                        }
+                    } else {
+                        r = image__png_scale(vals[0], bit_depth, maxv);
+                        g = image__png_scale(vals[1], bit_depth, maxv);
+                        b = image__png_scale(vals[2], bit_depth, maxv);
+                        if (color_type === 6) {
+                            a = image__png_scale(vals[3], bit_depth, maxv);
+                        } else if (vals[0] === key[0] && vals[1] === key[1] && vals[2] === key[2]) {
+                            a = 0;
+                        }
+                    }
+                    let o = __sal_o32(__sal_o32(__sal_o32(__sal_o32(__sal_o32(y0 + __sal_o32(py * dy, 2)) * width, 2) + x0) + __sal_o32(px * dx, 2)) * 4, 2);
+                    dst[o] = ((r) & 255);
+                    dst[__sal_o32(o + 1)] = ((g) & 255);
+                    dst[__sal_o32(o + 2)] = ((b) & 255);
+                    dst[__sal_o32(o + 3)] = ((a) & 255);
+                }
+            }
+            at = __sal_o32(at + __sal_o32(ph * __sal_o32(1 + stride), 2));
+        }
+    }
+    (() => { const __ref18 = [inflated]; const __r18 = compress_BufFree(__ref18); inflated = __ref18[0]; return __r18; })();
+    (() => { const __ref19 = [palette]; const __r19 = compress_BufFree(__ref19); palette = __ref19[0]; return __r19; })();
+    (() => { const __ref20 = [trns]; const __r20 = compress_BufFree(__ref20); trns = __ref20[0]; return __r20; })();
+    ok[0] = true;
+    return out;
 }
 15
 image_EncodePNG6178
@@ -332890,186 +333407,9 @@ function image_SavePNG(img, path) {
     return ok;
 }
 15
-image_DecodePNG9737
+image_DecodePNG182
 function image_DecodePNG(p, n, ok) {
-    ok[0] = false;
-    if (n < 8) {
-        return image_New(0, 0);
-    }
-    let bp = p;
-    if (((bp[0]) | 0) !== 137 || ((bp[1]) | 0) !== 80 || ((bp[2]) | 0) !== 78 || ((bp[3]) | 0) !== 71 || ((bp[4]) | 0) !== 13 || ((bp[5]) | 0) !== 10 || ((bp[6]) | 0) !== 26 || ((bp[7]) | 0) !== 10) {
-        return image_New(0, 0);
-    }
-    let width = 0;
-    let height = 0;
-    let bit_depth = 0;
-    let color_type = (-1);
-    let have_ihdr = false;
-    let png_interlace = 0;
-    let idat = __salc_compress_2eByteBuf_270625131(compress_NewByteBuf());
-    let palette = __salc_compress_2eByteBuf_270625131(compress_NewByteBuf());
-    let trns = __salc_compress_2eByteBuf_270625131(compress_NewByteBuf());
-    let pos = 8;
-    let fatal = false;
-    while (__sal_o32(pos + 12) <= n && !fatal) {
-        let chunk_len = image__be_get32(p, pos);
-        if (chunk_len < 0 || __sal_o32(__sal_o32(pos + 12) + chunk_len) > n) {
-            fatal = true;
-            break;
-        }
-        let chunk_type = image__be_get32(p, __sal_o32(pos + 4));
-        let data_off = __sal_o32(pos + 8);
-        let chunk_body = __sal_ptradd(p, Number(BigInt(__sal_o32(data_off - 4, 1))));
-        let expected_crc = ((image__be_get32(p, __sal_o32(data_off + chunk_len))) >>> 0);
-        let actual_crc = compress_CRC32(chunk_body, __sal_o32(4 + chunk_len));
-        if (actual_crc !== expected_crc) {
-            fatal = true;
-            break;
-        }
-        if (chunk_type === image__CT_IHDR) {
-            if (chunk_len < 13) {
-                fatal = true;
-                break;
-            }
-            width = image__be_get32(p, data_off);
-            height = image__be_get32(p, __sal_o32(data_off + 4));
-            bit_depth = ((bp[__sal_o32(data_off + 8)]) | 0);
-            color_type = ((bp[__sal_o32(data_off + 9)]) | 0);
-            let interlace = ((bp[__sal_o32(data_off + 12)]) | 0);
-            png_interlace = interlace;
-            if (width <= 0 || height <= 0 || interlace > 1 || (__sal_o64(BigInt(width) * BigInt(height), 2) > 268435456n)) {
-                fatal = true;
-                break;
-            }
-            if (image__channels_for(color_type) === 0 || !image__png_depth_ok(color_type, bit_depth)) {
-                fatal = true;
-                break;
-            }
-            have_ihdr = true;
-        }
-        if (chunk_type === image__CT_PLTE) {
-            let src = __sal_ptradd(p, Number(BigInt(data_off)));
-            (() => { const __ref = [palette]; const __r = compress_BufPushBytes(__ref, src, chunk_len); palette = __ref[0]; return __r; })();
-        }
-        if (chunk_type === image__CT_TRNS) {
-            let src = __sal_ptradd(p, Number(BigInt(data_off)));
-            (() => { const __ref2 = [trns]; const __r2 = compress_BufPushBytes(__ref2, src, chunk_len); trns = __ref2[0]; return __r2; })();
-        }
-        if (chunk_type === image__CT_IDAT) {
-            let src = __sal_ptradd(p, Number(BigInt(data_off)));
-            (() => { const __ref3 = [idat]; const __r3 = compress_BufPushBytes(__ref3, src, chunk_len); idat = __ref3[0]; return __r3; })();
-        }
-        if (chunk_type === image__CT_IEND) {
-            pos = n;
-            break;
-        }
-        pos = __sal_o32(__sal_o32(data_off + chunk_len) + 4);
-    }
-    if (!have_ihdr || fatal) {
-        (() => { const __ref4 = [idat]; const __r4 = compress_BufFree(__ref4); idat = __ref4[0]; return __r4; })();
-        (() => { const __ref5 = [palette]; const __r5 = compress_BufFree(__ref5); palette = __ref5[0]; return __r5; })();
-        (() => { const __ref6 = [trns]; const __r6 = compress_BufFree(__ref6); trns = __ref6[0]; return __r6; })();
-        return image_New(0, 0);
-    }
-    let channels = image__channels_for(color_type);
-    let expected_raw = 0;
-    for (let pass = 0, count = (png_interlace === 1 ? 7 : 1); pass < count; pass++) {
-        let pw = image__png_pass_size(width, png_interlace, pass, true);
-        let ph = image__png_pass_size(height, png_interlace, pass, false);
-        if (pw > 0 && ph > 0) {
-            expected_raw = __sal_o32(expected_raw + __sal_o32(ph * __sal_o32(1 + ((Math.trunc(__sal_o32(__sal_o32(__sal_o32(pw * channels, 2) * bit_depth, 2) + 7) / 8)) | 0)), 2));
-        }
-    }
-    let inflate_ok = false;
-    let inflated = __salc_compress_2eByteBuf_270625131((() => { const __ref7 = [inflate_ok]; const __r7 = image__zlib_unwrap(idat.data, idat.len, expected_raw, __ref7); inflate_ok = __ref7[0]; return __r7; })());
-    (() => { const __ref8 = [idat]; const __r8 = compress_BufFree(__ref8); idat = __ref8[0]; return __r8; })();
-    if (!inflate_ok || inflated.len < expected_raw) {
-        (() => { const __ref9 = [inflated]; const __r9 = compress_BufFree(__ref9); inflated = __ref9[0]; return __r9; })();
-        (() => { const __ref10 = [palette]; const __r10 = compress_BufFree(__ref10); palette = __ref10[0]; return __r10; })();
-        (() => { const __ref11 = [trns]; const __r11 = compress_BufFree(__ref11); trns = __ref11[0]; return __r11; })();
-        return image_New(0, 0);
-    }
-    let key = [(-1), (-1), (-1)];
-    if (color_type === 0 && trns.len >= 2) {
-        key[0] = ((((compress_BufGet(trns, 0) << 8) | 0) | compress_BufGet(trns, 1)) | 0);
-    }
-    if (color_type === 2 && trns.len >= 6) {
-        for (let k = 0; k < 3; k++) {
-            key[k] = ((((compress_BufGet(trns, __sal_o32(k * 2, 2)) << 8) | 0) | compress_BufGet(trns, __sal_o32(__sal_o32(k * 2, 2) + 1))) | 0);
-        }
-    }
-    let maxv = __sal_o32(((1 << bit_depth) | 0) - 1, 1);
-    let out = __salc_image_2eImage_953159192(image_New(width, height));
-    let dst = out.pixels;
-    let rp = inflated.data;
-    let at = 0;
-    for (let pass = 0, count2 = (png_interlace === 1 ? 7 : 1); pass < count2; pass++) {
-        let pw = image__png_pass_size(width, png_interlace, pass, true);
-        let ph = image__png_pass_size(height, png_interlace, pass, false);
-        if (pw > 0 && ph > 0) {
-            let stride = ((Math.trunc(__sal_o32(__sal_o32(__sal_o32(pw * channels, 2) * bit_depth, 2) + 7) / 8)) | 0);
-            let fbpp = ((Math.trunc(__sal_o32(__sal_o32(channels * bit_depth, 2) + 7) / 8)) | 0);
-            image__png_unfilter(rp, at, stride, ph, fbpp);
-            let x0 = png_interlace === 1 ? image__ADAM7[__sal_o32(pass * 4, 2)] : 0;
-            let y0 = png_interlace === 1 ? image__ADAM7[__sal_o32(__sal_o32(pass * 4, 2) + 1)] : 0;
-            let dx = png_interlace === 1 ? image__ADAM7[__sal_o32(__sal_o32(pass * 4, 2) + 2)] : 1;
-            let dy = png_interlace === 1 ? image__ADAM7[__sal_o32(__sal_o32(pass * 4, 2) + 3)] : 1;
-            for (let py = 0; py < ph; py++) {
-                let row = __sal_o32(__sal_o32(at + __sal_o32(py * __sal_o32(1 + stride), 2)) + 1);
-                for (let px = 0; px < pw; px++) {
-                    let vals = [0, 0, 0, 0];
-                    for (let ch = 0; ch < channels; ch++) {
-                        vals[ch] = image__png_sample(rp, row, __sal_o32(__sal_o32(px * channels, 2) + ch), bit_depth);
-                    }
-                    let r = 0;
-                    let g = 0;
-                    let b = 0;
-                    let a = 255;
-                    if (color_type === 3) {
-                        let idx = vals[0];
-                        if (__sal_o32(__sal_o32(idx * 3, 2) + 2) < palette.len) {
-                            r = compress_BufGet(palette, __sal_o32(idx * 3, 2));
-                            g = compress_BufGet(palette, __sal_o32(__sal_o32(idx * 3, 2) + 1));
-                            b = compress_BufGet(palette, __sal_o32(__sal_o32(idx * 3, 2) + 2));
-                        }
-                        if (idx < trns.len) {
-                            a = compress_BufGet(trns, idx);
-                        }
-                    } else if (color_type === 0 || color_type === 4) {
-                        let v = image__png_scale(vals[0], bit_depth, maxv);
-                        r = v;
-                        g = v;
-                        b = v;
-                        if (color_type === 4) {
-                            a = image__png_scale(vals[1], bit_depth, maxv);
-                        } else if (vals[0] === key[0]) {
-                            a = 0;
-                        }
-                    } else {
-                        r = image__png_scale(vals[0], bit_depth, maxv);
-                        g = image__png_scale(vals[1], bit_depth, maxv);
-                        b = image__png_scale(vals[2], bit_depth, maxv);
-                        if (color_type === 6) {
-                            a = image__png_scale(vals[3], bit_depth, maxv);
-                        } else if (vals[0] === key[0] && vals[1] === key[1] && vals[2] === key[2]) {
-                            a = 0;
-                        }
-                    }
-                    let o = __sal_o32(__sal_o32(__sal_o32(__sal_o32(__sal_o32(y0 + __sal_o32(py * dy, 2)) * width, 2) + x0) + __sal_o32(px * dx, 2)) * 4, 2);
-                    dst[o] = ((r) & 255);
-                    dst[__sal_o32(o + 1)] = ((g) & 255);
-                    dst[__sal_o32(o + 2)] = ((b) & 255);
-                    dst[__sal_o32(o + 3)] = ((a) & 255);
-                }
-            }
-            at = __sal_o32(at + __sal_o32(ph * __sal_o32(1 + stride), 2));
-        }
-    }
-    (() => { const __ref12 = [inflated]; const __r12 = compress_BufFree(__ref12); inflated = __ref12[0]; return __r12; })();
-    (() => { const __ref13 = [palette]; const __r13 = compress_BufFree(__ref13); palette = __ref13[0]; return __r13; })();
-    (() => { const __ref14 = [trns]; const __r14 = compress_BufFree(__ref14); trns = __ref14[0]; return __r14; })();
-    ok[0] = true;
-    return out;
+    return (() => { const __ref = [ok[0]]; const __r = image__png_decode(p, n, image__READ_PIXELS, __ref); ok[0] = __ref[0]; return __r; })();
 }
 13
 image_OpenPNG615
@@ -334817,8 +335157,8 @@ function image__wpd_stream(r, width, height, px) {
     return true;
 }
 15
-image__wpd_vp8l1685
-function image__wpd_vp8l(p, n, ok) {
+image__wpd_vp8l1822
+function image__wpd_vp8l(p, n, limit, ok) {
     ok[0] = false;
     let r = __salc_compress_2eBitReader_860431909(compress_NewBitReader(p, n));
     if ((() => { const __ref = [r]; const __r = compress_BitReadBits(__ref, 8); r = __ref[0]; return __r; })() !== 47) {
@@ -334827,7 +335167,7 @@ function image__wpd_vp8l(p, n, ok) {
     let width = __sal_o32((() => { const __ref2 = [r]; const __r2 = compress_BitReadBits(__ref2, 14); r = __ref2[0]; return __r2; })() + 1);
     let height = __sal_o32((() => { const __ref3 = [r]; const __r3 = compress_BitReadBits(__ref3, 14); r = __ref3[0]; return __r3; })() + 1);
     void ((() => { const __ref4 = [r]; const __r4 = compress_BitReadBit(__ref4); r = __ref4[0]; return __r4; })());
-    if ((() => { const __ref5 = [r]; const __r5 = compress_BitReadBits(__ref5, 3); r = __ref5[0]; return __r5; })() !== 0) {
+    if ((() => { const __ref5 = [r]; const __r5 = compress_BitReadBits(__ref5, 3); r = __ref5[0]; return __r5; })() !== 0 || !image__fits(width, height, limit)) {
         return image_New(0, 0);
     }
     let px = [];
@@ -334836,6 +335176,10 @@ function image__wpd_vp8l(p, n, ok) {
         return image_New(0, 0);
     }
     let img = __salc_image_2eImage_953159192(image_New(width, height));
+    if (img.pixels === null) {
+        px, undefined;
+        return image_New(0, 0);
+    }
     let bp = img.pixels;
     for (let i = 0, count = __sal_o32(width * height, 2); i < count; i++) {
         let v = __sal_vget(px, i);
@@ -334864,8 +335208,8 @@ function image__wpd_tag(bp, at, a, b, c, d) {
     return ((bp[at]) | 0) === a && ((bp[__sal_o32(at + 1)]) | 0) === b && ((bp[__sal_o32(at + 2)]) | 0) === c && ((bp[__sal_o32(at + 3)]) | 0) === d;
 }
 17
-image__wpd_chunks3583
-function image__wpd_chunks(p, start, stop, ok) {
+image__wpd_chunks3955
+function image__wpd_chunks(p, start, stop, inner, limit, ok) {
     ok[0] = false;
     let bp = p;
     let alpha_at = (-1);
@@ -334880,12 +335224,12 @@ function image__wpd_chunks(p, start, stop, ok) {
             return image_New(0, 0);
         }
         if (image__wpd_tag(bp, at, 86, 80, 56, 76)) {
-            return (() => { const __a = __sal_ptradd(p, Number(BigInt(body))); const __ref = [ok[0]]; const __r = image__wpd_vp8l(__a, size, __ref); ok[0] = __ref[0]; return __r; })();
+            return (() => { const __a = __sal_ptradd(p, Number(BigInt(body))); const __ref = [ok[0]]; const __r = image__wpd_vp8l(__a, size, limit, __ref); ok[0] = __ref[0]; return __r; })();
         }
         if (image__wpd_tag(bp, at, 86, 80, 56, 88) && size >= 10) {
             canvas_w = __sal_o32(image__wpd_u24(bp, __sal_o32(body + 4)) + 1);
             canvas_h = __sal_o32(image__wpd_u24(bp, __sal_o32(body + 7)) + 1);
-            if ((__sal_o64(BigInt(canvas_w) * BigInt(canvas_h), 2) > 268435456n)) {
+            if (!image__fits(canvas_w, canvas_h, limit)) {
                 return image_New(0, 0);
             }
         }
@@ -334894,7 +335238,7 @@ function image__wpd_chunks(p, start, stop, ok) {
             alpha_size = size;
         }
         if (image__wpd_tag(bp, at, 86, 80, 56, 32)) {
-            let img = __salc_image_2eImage_953159192((() => { const __ref2 = [ok[0]]; const __r2 = image__vp8_frame(bp, body, size, __ref2); ok[0] = __ref2[0]; return __r2; })());
+            let img = __salc_image_2eImage_953159192((() => { const __ref2 = [ok[0]]; const __r2 = image__vp8_frame(bp, body, size, limit, __ref2); ok[0] = __ref2[0]; return __r2; })());
             if (ok[0] && alpha_at >= 0 && !image__vp8_alpha(img, __sal_ptradd(p, Number(BigInt(alpha_at))), alpha_size)) {
                 ok[0] = false;
                 (() => { const __ref3 = [img]; const __r3 = image_Free(__ref3); img = __ref3[0]; return __r3; })();
@@ -334902,10 +335246,13 @@ function image__wpd_chunks(p, start, stop, ok) {
             }
             return img;
         }
+        if (inner && image__wpd_tag(bp, at, 65, 78, 77, 70)) {
+            return image_New(0, 0);
+        }
         if (image__wpd_tag(bp, at, 65, 78, 77, 70) && size >= 16) {
             let fx = __sal_o32(image__wpd_u24(bp, body) * 2, 2);
             let fy = __sal_o32(image__wpd_u24(bp, __sal_o32(body + 3)) * 2, 2);
-            let frame = __salc_image_2eImage_953159192((() => { const __a2 = __sal_o32(body + 16); const __a3 = __sal_o32(body + size); const __ref4 = [ok[0]]; const __r4 = image__wpd_chunks(p, __a2, __a3, __ref4); ok[0] = __ref4[0]; return __r4; })());
+            let frame = __salc_image_2eImage_953159192((() => { const __a2 = __sal_o32(body + 16); const __a3 = __sal_o32(body + size); const __ref4 = [ok[0]]; const __r4 = image__wpd_chunks(p, __a2, __a3, true, limit, __ref4); ok[0] = __ref4[0]; return __r4; })());
             if (!ok[0]) {
                 return image_New(0, 0);
             }
@@ -334918,6 +335265,11 @@ function image__wpd_chunks(p, start, stop, ok) {
                 return image_New(0, 0);
             }
             let canvas = __salc_image_2eImage_953159192(image_New(canvas_w, canvas_h));
+            if (canvas.pixels === null) {
+                ok[0] = false;
+                (() => { const __ref6 = [frame]; const __r6 = image_Free(__ref6); frame = __ref6[0]; return __r6; })();
+                return image_New(0, 0);
+            }
             let dst = canvas.pixels;
             let src = frame.pixels;
             for (let y = 0, count = frame.height; y < count; y++) {
@@ -334925,21 +335277,26 @@ function image__wpd_chunks(p, start, stop, ok) {
                     dst[__sal_o32(__sal_o32(__sal_o32(__sal_o32(__sal_o32(fy + y) * canvas_w, 2) + fx) * 4, 2) + k)] = src[__sal_o32(__sal_o32(__sal_o32(y * frame.width, 2) * 4, 2) + k)];
                 }
             }
-            (() => { const __ref6 = [frame]; const __r6 = image_Free(__ref6); frame = __ref6[0]; return __r6; })();
+            (() => { const __ref7 = [frame]; const __r7 = image_Free(__ref7); frame = __ref7[0]; return __r7; })();
             return canvas;
         }
         at = __sal_o32(__sal_o32(body + size) + ((size % 2) | 0));
     }
     return image_New(0, 0);
 }
-16
-image_DecodeWebP255
-function image_DecodeWebP(p, n, ok) {
+17
+image__wpd_decode277
+function image__wpd_decode(p, n, limit, ok) {
     ok[0] = false;
     if (!image_IsWebP(p, n)) {
         return image_New(0, 0);
     }
-    return (() => { const __ref = [ok[0]]; const __r = image__wpd_chunks(p, 12, n, __ref); ok[0] = __ref[0]; return __r; })();
+    return (() => { const __ref = [ok[0]]; const __r = image__wpd_chunks(p, 12, n, false, limit, __ref); ok[0] = __ref[0]; return __r; })();
+}
+16
+image_DecodeWebP183
+function image_DecodeWebP(p, n, ok) {
+    return (() => { const __ref = [ok[0]]; const __r = image__wpd_decode(p, n, image__READ_PIXELS, __ref); ok[0] = __ref[0]; return __r; })();
 }
 15
 image__wp_zeros121
@@ -335625,13 +335982,13 @@ function image__webp_clamp(v) {
     return v < 0 ? 0 : v > 255 ? 255 : v;
 }
 16
-image__vp8_frame678
-function image__vp8_frame(bp, start, n, ok) {
+image__vp8_frame714
+function image__vp8_frame(bp, start, n, limit, ok) {
     ok[0] = false;
     let data = __sal_ptradd(bp, Number(BigInt(start)));
     let w = 0;
     let h = 0;
-    if (!(() => { const __ref = [w]; const __ref2 = [h]; const __r = vp8_StillSize(data, n, __ref, __ref2); w = __ref[0]; h = __ref2[0]; return __r; })()) {
+    if (!(() => { const __ref = [w]; const __ref2 = [h]; const __r = vp8_StillSize(data, n, __ref, __ref2); w = __ref[0]; h = __ref2[0]; return __r; })() || !image__fits(w, h, limit)) {
         return image_New(0, 0);
     }
     let img = __salc_image_2eImage_953159192(image_New(w, h));
@@ -335729,6 +336086,11 @@ function __salc_image_2eColor_703796795(o) {
 __salc_compress_2eByteBuf_270625131105
 function __salc_compress_2eByteBuf_270625131(o) {
     return { data: o.data, len: o.len, cap: o.cap };
+}
+37
+__salc_image_2eReadOptions_135101806497
+function __salc_image_2eReadOptions_1351018064(o) {
+    return { max__pixels: o.max__pixels };
 }
 37
 __salc_compress_2eBitReader_860431909185
@@ -388241,7 +388603,7 @@ std/mem/mem.salam17
 std/str/str.salam19
 std/conv/conv.salam27
 std/encoding/encoding.salam2
-3111
+3211
 crypto_POW2285
 const crypto_POW2 = [1n, 2n, 4n, 8n, 16n, 32n, 64n, 128n, 256n, 512n, 1024n, 2048n, 4096n, 8192n, 16384n, 32768n, 65536n, 131072n, 262144n, 524288n, 1048576n, 2097152n, 4194304n, 8388608n, 16777216n, 33554432n, 67108864n, 134217728n, 268435456n, 536870912n, 1073741824n, 2147483648n];
 32
@@ -388304,6 +388666,9 @@ const crypto_MD5_S = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21]
 12
 crypto_MD5_K781
 const crypto_MD5_K = [3614090360, 3905402710, 606105819, 3250441966, 4118548399, 1200080426, 2821735955, 4249261313, 1770035416, 2336552879, 4294925233, 2304563134, 1804603682, 4254626195, 2792965006, 1236535329, 4129170786, 3225465664, 643717713, 3921069994, 3593408605, 38016083, 3634488961, 3889429448, 568446438, 3275163606, 4107603335, 1163531501, 2850285829, 4243563512, 1735328473, 2368359562, 4294588738, 2272392833, 1839030562, 4259657740, 2763975236, 1272893353, 4139469664, 3200236656, 681279174, 3936430074, 3572445317, 76029189, 3654602809, 3873151461, 530742520, 3299628645, 4096336452, 1126891415, 2878612391, 4237533241, 1700485571, 2399980690, 4293915773, 2240044497, 1873313359, 4264355552, 2734768916, 1309151649, 4149444226, 3174756917, 718787259, 3951481745];
+32
+crypto_RecommendedPasswordRounds49
+const crypto_RecommendedPasswordRounds = 600000;
 23
 crypto_SHA2_SHA256_SIZE36
 const crypto_SHA2_SHA256_SIZE = 32;
@@ -388335,7 +388700,7 @@ const crypto_SHA2_IV512 = [7640891576956012808n, 13503953896175478587n, 43546855
 crypto_SHA2_IV384208
 const crypto_SHA2_IV384 = [14680500436340154072n, 7105036623409894663n, 10473403895298186519n, 1526699215303891257n, 7436329637833083697n, 10282925794625328401n, 15784041429090275239n, 5167115440072839076n];
 3
-15114
+15414
 __salz_U64Pair61
 function __salz_U64Pair() {
     return { hi: 0n, lo: 0n };
@@ -389737,34 +390102,67 @@ function crypto_HashPassword(password) {
     let rounds = String(1000n);
     return `pbkdf2-sha256$${rounds}$${salt}$${dk}`;
 }
+25
+crypto_HashPasswordRounds305
+function crypto_HashPasswordRounds(password, rounds) {
+    if (rounds < 1) {
+        return crypto_HashPassword(password);
+    }
+    let salt = crypto_RandomHex(16);
+    let dk = crypto_Pbkdf2HmacSha256Hex(password, salt, rounds, 32);
+    return `pbkdf2-sha256$${String(BigInt(rounds))}$${salt}$${dk}`;
+}
+21
+crypto_PasswordRounds714
+function crypto_PasswordRounds(encoded) {
+    let parts = str_Split(encoded, "$");
+    if (__sal_len(parts) !== 4) {
+        const __retv13 = 0;
+        (() => { const __ref = [parts]; const __r = crypto__free_all(__ref); parts = __ref[0]; return __r; })();
+        return __retv13;
+    }
+    if (__sal_vget(parts, 0) !== "pbkdf2-sha256") {
+        const __retv14 = 0;
+        (() => { const __ref2 = [parts]; const __r2 = crypto__free_all(__ref2); parts = __ref2[0]; return __r2; })();
+        return __retv14;
+    }
+    const __retv15 = conv_AtoiOr(__sal_vget(parts, 1), 0);
+    (() => { const __ref3 = [parts]; const __r3 = crypto__free_all(__ref3); parts = __ref3[0]; return __r3; })();
+    return __retv15;
+}
+18
+crypto_NeedsRehash119
+function crypto_NeedsRehash(encoded) {
+    return crypto_PasswordRounds(encoded) < crypto_RecommendedPasswordRounds;
+}
 21
 crypto_VerifyPassword1241
 function crypto_VerifyPassword(password, encoded) {
     let parts = str_Split(encoded, "$");
     if (__sal_len(parts) !== 4) {
-        const __retv13 = false;
+        const __retv16 = false;
         (() => { const __ref = [parts]; const __r = crypto__free_all(__ref); parts = __ref[0]; return __r; })();
-        return __retv13;
+        return __retv16;
     }
     if (__sal_vget(parts, 0) !== "pbkdf2-sha256") {
-        const __retv14 = false;
+        const __retv17 = false;
         (() => { const __ref2 = [parts]; const __r2 = crypto__free_all(__ref2); parts = __ref2[0]; return __r2; })();
-        return __retv14;
+        return __retv17;
     }
     let iterations = conv_AtoiOr(__sal_vget(parts, 1), 0);
     if (iterations <= 0) {
-        const __retv15 = false;
+        const __retv18 = false;
         (() => { const __ref3 = [parts]; const __r3 = crypto__free_all(__ref3); parts = __ref3[0]; return __r3; })();
-        return __retv15;
+        return __retv18;
     }
     let salt = __sal_vget(parts, 2);
     let stored = __sal_vget(parts, 3);
     let keylen = ((Math.trunc(__sal_len(stored) / 2)) | 0);
     let computed = crypto_Pbkdf2HmacSha256Hex(password, salt, iterations, keylen);
     let same = crypto__consttime_eq(computed, stored);
-    const __retv16 = same;
+    const __retv19 = same;
     (() => { const __ref4 = [parts]; const __r4 = crypto__free_all(__ref4); parts = __ref4[0]; return __r4; })();
-    return __retv16;
+    return __retv19;
 }
 19
 crypto_SecretEquals78
@@ -389779,9 +390177,9 @@ function crypto_RandomHex(n) {
     }
     let buf = new Uint8Array(__sal_hn(BigInt.asUintN(64, BigInt(n))));
     crypto__os_random_fill(buf, n);
-    const __retv17 = crypto__hex_of(buf, n);
+    const __retv20 = crypto__hex_of(buf, n);
     mem_Free(buf);
-    return __retv17;
+    return __retv20;
 }
 18
 crypto_RandomToken67
@@ -389802,9 +390200,9 @@ function crypto_Sha1Hex(data) {
     let dlen = __sal_len(data);
     let out = new Uint8Array(__sal_hn(20n));
     crypto__sha1_core(__sal_bytes(data), dlen, out);
-    const __retv18 = crypto__hex_of(out, 20);
+    const __retv21 = crypto__hex_of(out, 20);
     mem_Free(out);
-    return __retv18;
+    return __retv21;
 }
 17
 crypto_Sha1Base64290
@@ -389813,9 +390211,9 @@ function crypto_Sha1Base64(data) {
     let out = new Uint8Array(__sal_hn(20n));
     crypto__sha1_core(__sal_bytes(data), dlen, out);
     let result = encoding_Base64EncodeBytes(out, 20);
-    const __retv19 = result;
+    const __retv22 = result;
     mem_Free(out);
-    return __retv19;
+    return __retv22;
 }
 16
 crypto_Sha1Bytes75
@@ -390171,9 +390569,9 @@ function crypto_Sha256Hex(data) {
     let dlen = __sal_len(data);
     let out = new Uint8Array(__sal_hn(32n));
     crypto__sha256_core(__sal_bytes(data), dlen, out);
-    const __retv20 = crypto__hex_of(out, 32);
+    const __retv23 = crypto__hex_of(out, 32);
     mem_Free(out);
-    return __retv20;
+    return __retv23;
 }
 16
 crypto_Sha512Hex254
@@ -390181,9 +390579,9 @@ function crypto_Sha512Hex(data) {
     let dlen = __sal_len(data);
     let out = new Uint8Array(__sal_hn(64n));
     crypto__sha512_core(__sal_bytes(data), dlen, out);
-    const __retv21 = crypto__hex_of(out, 64);
+    const __retv24 = crypto__hex_of(out, 64);
     mem_Free(out);
-    return __retv21;
+    return __retv24;
 }
 34
 __salc_crypto_2eU64Pair_163102304386
@@ -459817,6 +460215,27 @@ func _is_expired(s: Session, now: i64): bool:
 if s.max_age <= 0: ret false end
 ret (now - s.last_seen) > (s.max_age as i64)
 end
+func _copy_items(src: HashMap<str, str>): HashMap<str, str>:
+mut out := HashMap {} as HashMap<str, str>
+it := src.Iter()
+until it.HasNext():
+out.Put(it.Key(), it.Value())
+it.Next()
+end
+ret out
+end
+func _copy_session(s: Session): Session:
+mut c := s
+c.data = SessionData { items = _copy_items(s.data.items) }
+ret c
+end
+func _drop_stored(id: str):
+if _sessions.Has(id):
+old := _sessions.Get(id)
+old.data.items.Free()
+_sessions.Remove(id)
+end
+end
 func _ensure_mu():
 if _mu.handle == null:
 _mu = sync.NewMutex()
@@ -459825,13 +460244,15 @@ end
 func _store_put(id: str, s: Session):
 _ensure_mu()
 sync.Lock(_mu)
-_sessions.Put(id, s)
+c := _copy_session(s)
+_drop_stored(id)
+_sessions.Put(id, c)
 sync.Unlock(_mu)
 end
 func _store_delete(id: str):
 _ensure_mu()
 sync.Lock(_mu)
-_sessions.Remove(id)
+_drop_stored(id)
 sync.Unlock(_mu)
 end
 func _store_touch(id: str, ok &: bool): Session:
@@ -459843,11 +460264,13 @@ mut s := Session {}
 if found:
 s = _sessions.Get(id)
 if _is_expired(s, now):
-_sessions.Remove(id)
+_drop_stored(id)
 found = false
+s = Session {}
 else:
 s.last_seen = now
 _sessions.Put(id, s)
+s = _copy_session(s)
 end
 end
 sync.Unlock(_mu)
@@ -459868,7 +460291,7 @@ end
 it.Next()
 end
 repeat dead.Len() in i:
-_sessions.Remove(dead.Get(i))
+_drop_stored(dead.Get(i))
 end
 sync.Unlock(_mu)
 n := dead.Len()
@@ -459931,6 +460354,20 @@ pub func Save(s: Session): _store_put(s.id, s) end
 @en "Destroy"
 @fa "نابودسازی"
 pub func Destroy(id: str): _store_delete(id) end
+@en "StoreValue"
+@fa "ذخیره مقدار"
+pub func StoreValue(id: str, key: str, value: str): bool:
+_ensure_mu()
+sync.Lock(_mu)
+found := _sessions.Has(id)
+if found:
+mut s := _sessions.Get(id)
+s.data.items.Put(key, value)
+_sessions.Put(id, s)
+end
+sync.Unlock(_mu)
+ret found
+end
 @en "Value"
 @fa "مقدار"
 pub func Value(s: Session, key: str): str:
@@ -471957,6 +472394,30 @@ end
 end
 ret str.BufStr(sb)
 end
+func _pg_path_len(u: str): int:
+n := u.Len()
+mut i := 0
+until i < n and _pg_byte(u, i) != 63: i++ end
+ret i
+end
+func _pg_trim_slash(u: str, n: int): int:
+if n > 1 and _pg_byte(u, n - 1) == 47: ret n - 1 end
+ret n
+end
+func _pg_slash_only(src: str, dest: str): bool:
+fa := _pg_path_len(src)
+fb := _pg_path_len(dest)
+if fa == fb: ret false end
+la := _pg_trim_slash(src, fa)
+lb := _pg_trim_slash(dest, fb)
+if la != lb: ret false end
+mut i := 0
+until i < la:
+if _pg_byte(src, i) != _pg_byte(dest, i): ret false end
+i++
+end
+ret true
+end
 func _pg_encode(s: str): str:
 mut sb := str.NewBuilder()
 defer str.BufFree(sb)
@@ -472284,6 +472745,9 @@ router.Get(r, "/__salam_hmr", devreload.Handler)
 ssr.SetDevProxyFromEnv()
 end
 ssr.Mount(r)
+hdrs := filepath.Join(_pg_public_dir(), "_headers")
+ssr.LoadHeaders(hdrs)
+mem.Free(hdrs as void*)
 mut host := env.Get("HOST")
 if host.Len() == 0: host = "127.0.0.1" end
 port_text := env.Get("PORT")
@@ -472291,6 +472755,7 @@ mut want := 8080
 if port_text.Len() > 0: want = conv.ParseIntOr(port_text, 8080) as int end
 mut s := http.NewServer(want)
 http.SetHost(s, host)
+http.HideTokens(s)
 http.Use(s, r)
 mut workers := 1
 wtext := env.Get("SALAM_SSR_WORKERS")
@@ -472800,7 +473265,9 @@ ret
 end
 if _pg_write.Len() > 0:
 target := _pg_encode(_pg_base + _pg_write)
-ssr.Respond(c, 302, "", target)
+mut code := 302
+if _pg_slash_only(path, _pg_write): code = 301 end
+ssr.Respond(c, code, "", target)
 mem.Free(target as void*)
 ret
 end
@@ -487334,6 +487801,8 @@ mut _secret := ""
 mut _max_body := _DEFAULT_MAX_BODY
 mut _ttl := _DEFAULT_TTL
 mut _static_dir := ""
+mut _hdr_names := Vector {} as Vector<str>
+mut _hdr_values := Vector {} as Vector<str>
 mut _render_fn := 0 as i64
 mut _static_index := true
 mut _spa_shell := false
@@ -487658,7 +488127,7 @@ mut bad := false
 mut k := 0
 until k < segs.Len():
 s := segs.Get(k)
-if s == "..": bad = true end
+if s == ".." or s == "_headers": bad = true end
 if s.Len() > 0 and str.StartsWith(s, "."): bad = true end
 k++
 end
@@ -487899,6 +488368,46 @@ k--
 end
 ret false
 end
+func _is_hex(b: int): bool:
+ret (b >= 48 and b <= 57) or (b >= 97 and b <= 102) or (b >= 65 and b <= 70)
+end
+func _hashed_name(path: str): bool:
+p := (path as void*) as u8*
+n := path.Len()
+mut start := 0
+mut i := 0
+until i < n:
+if p[i] as int == 47: start = i + 1 end
+i++
+end
+mut seg := start
+mut first := true
+mut k := start
+until k <= n:
+if k == n or p[k] as int == 46:
+len := k - seg
+if not first and k < n and len >= 8 and len <= 64:
+mut hex := true
+mut digit := false
+mut j := seg
+until j < k:
+b := p[j] as int
+if not _is_hex(b): hex = false end
+if b >= 48 and b <= 57: digit = true end
+j++
+end
+if hex and digit: ret true end
+end
+first = false
+seg = k + 1
+end
+k++
+end
+ret false
+end
+func _long_lived(path: str): bool:
+ret str.StartsWith(path, "/assets/") or _hashed_name(path)
+end
 func _serve_static(c: i64): bool:
 if _static_dir.Len() == 0: ret false end
 path := http.Path(c)
@@ -487962,7 +488471,11 @@ etag = _etag_gz(plain)
 _free(plain)
 end
 http.SetHeader(c, "ETag", http.Own(c, etag))
+if _long_lived(path):
+http.SetHeader(c, "Cache-Control", "public, max-age=31536000, immutable")
+else:
 http.SetHeader(c, "Cache-Control", "public, max-age=0, must-revalidate")
+end
 if _etag_matches(http.Header(c, "If-None-Match"), etag):
 http.SetStatus(c, 304)
 http.Text(c, "")
@@ -488025,6 +488538,13 @@ else:
 _ok2 := http.ReverseProxy(c, target, path)
 end
 end
+func _apply_headers(c: i64):
+mut i := 0
+until i < _hdr_names.Len():
+http.SetHeader(c, _hdr_names.Get(i), _hdr_values.Get(i))
+i++
+end
+end
 func _fallback(c: i64):
 method := http.Method(c)
 path := http.Path(c)
@@ -488039,6 +488559,7 @@ http.Text(c, "not found")
 ret
 end
 if method == "GET" or method == "HEAD":
+_apply_headers(c)
 if _serve_static(c): ret end
 if _render_fn != (0 as i64):
 budget := rendergate.Budget()
@@ -488172,6 +488693,38 @@ end
 @fa "تنظیم عمر توکن"
 pub func SetTokenTtl(seconds: int):
 _ttl = seconds
+end
+@en "SetHeaders"
+@fa "تنظیم سرصفحه ها"
+pub func SetHeaders(text: str):
+mut lines := text.Split("\n")
+mut i := 0
+until i < lines.Len():
+line := lines.Get(i).Trim()
+at := line.Find(":")
+if line.Len() > 0 and not str.StartsWith(line, "#") and at > 0:
+name := line.Substr(0, at).Trim()
+value := line.Substr(at + 1, line.Len() - at - 1).Trim()
+if name.Len() > 0 and value.Len() > 0 and name.Find(" ") < 0:
+_hdr_names.Push(str.Clone(name))
+_hdr_values.Push(str.Clone(value))
+end
+_free(name)
+_free(value)
+end
+_free(line)
+i++
+end
+_free_all(lines)
+end
+@en "LoadHeaders"
+@fa "بارگذاری سرصفحه ها"
+pub func LoadHeaders(path: str): bool:
+if not os.Exists(path) or os.IsDir(path): ret false end
+text := io.ReadFile(path)
+SetHeaders(text)
+_free(text)
+ret true
 end
 @en "SetStaticDir"
 @fa "تنظیم پوشه ایستا"

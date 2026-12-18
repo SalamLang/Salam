@@ -1337,8 +1337,10 @@ What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
   `__api_au_N(req)`, which calls `api.AuthGet`. The helpers are compiler
   written, so E028 and the struct rules do not apply to their `T {}`.
 - The required list holds the JSON key of every field with no default that is
-  not optional, `+Name` for every `use` embed, and nested keys as
-  `address.city` and `items[].qty`.
+  not optional, `+Name` for every `use` embed, `Name.key` for every field of
+  that embed with no default, and nested keys as `address.city` and
+  `items[].qty`. The helper also builds a nested or embedded struct that has
+  a required field, so the defaults of its other fields are kept.
 - `__api_w_N(ctx)` is the wrapper of one handler and method; `__api_g_N` runs
   a Guard and `__api_f_N` writes a Problem, both only when something in the
   chain can throw.
@@ -1530,7 +1532,8 @@ api.SendFile(req: api.Request, f: api.FileResponse)
   keys the client sent. `required` is written by the compiler: the JSON keys
   of the fields that have no default, dotted for nested ones
   (`address.city`, `items[].qty`), and `+name` for each embedded struct
-  (`+Paging`; in Persian `+برگه بندی`), whose fields are read flat; an
+  (`+Paging`; in Persian `+برگه بندی`), whose fields are read flat and whose
+  own required keys follow as `Paging.page`; an
   embed without its `+` entry is read as a nested object. This
   exists because json's schema and strict decode count every field without
   `optional` as required, also a field with a default.

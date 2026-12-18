@@ -1,0 +1,582 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "net/webrtc/srtp"
+@fa "اس آر تی پی"
+package srtp
+
+import mem
+import crypto
+import tls
+import net.webrtc.rtp
+
+const _CM_TAG := 10
+const _AUTH_SIZE := 20
+const _WINDOW := 1024
+const _MAX_STREAMS := 1024
+const _MAX_PACKET := 65535
+const _MAX_ROLLOVER := 0xFFFFFFFF
+const _MAX_CONTROL := 0x7FFFFFFF
+
+@en "Profile"
+@fa "نمایه"
+pub enum Profile:
+    @en "Aes128CmSha1"
+    @fa "ای ای اس۱۲۸ با اچ مک"
+    Aes128CmSha1 = 1, @en "Aes128Gcm"
+    @fa "ای ای اس۱۲۸ جی سی ام"
+    Aes128Gcm = 7, @en "Aes256Gcm"
+    @fa "ای ای اس۲۵۶ جی سی ام"
+    Aes256Gcm = 8
+end
+
+struct Keys:
+    pub cipher: void* = null
+    pub salt: Vector<u8> = Vector {}
+    pub auth: Vector<u8> = Vector {}
+end
+
+struct Track:
+    pub ssrc: u32 = 0 as u32
+    pub highest: i64 = -1
+    pub seen: Vector<u64> = Vector {}
+end
+
+struct Context:
+    pub profile: Profile = Profile.Aes128CmSha1
+    pub media: Keys = Keys {}
+    pub control: Keys = Keys {}
+    pub media_tracks: Vector<Track> = Vector {}
+    pub control_tracks: Vector<Track> = Vector {}
+end
+
+@en "Sender"
+@fa "فرستنده"
+pub struct Sender:
+    pub _context: Context = Context {}
+
+    @en "Protect"
+    @fa "محافظت"
+    pub func Protect(packet: Vector<u8>): Vector<u8> throw:
+        start := try _header(packet, packet.Len())
+        ssrc := _get32(packet, 8)
+        at := try _track(this._context.media_tracks, ssrc)
+        index := _estimate(this._context.media_tracks.Get(at).highest, _get16(packet, 2))
+        try _refuse_replay(this._context.media_tracks.Get(at), index)
+        out := try _seal_media(this._context, packet, start, ssrc, index)
+        _mark(this._context.media_tracks, at, index)
+        ret out
+    end
+
+    @en "ProtectControl"
+    @fa "محافظت کنترل"
+    pub func ProtectControl(packet: Vector<u8>): Vector<u8> throw:
+        try _control_header(packet, packet.Len())
+        ssrc := _get32(packet, 4)
+        at := try _track(this._context.control_tracks, ssrc)
+        index := this._context.control_tracks.Get(at).highest + (1 as i64)
+        if index > (_MAX_CONTROL as i64):
+            throw Error.New(ErrorKind.OutOfRange, "the SRTCP key has protected its last packet")
+        end
+        out := try _seal_control(this._context, packet, ssrc, index)
+        _mark(this._context.control_tracks, at, index)
+        ret out
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        _free_context(this._context)
+    end
+end
+
+@en "Receiver"
+@fa "گیرنده"
+pub struct Receiver:
+    pub _context: Context = Context {}
+
+    @en "Open"
+    @fa "گشودن"
+    pub func Open(packet: Vector<u8>): Vector<u8> throw:
+        body := packet.Len() - _tag_size(this._context.profile)
+        start := try _header(packet, body)
+        ssrc := _get32(packet, 8)
+        known := _find(this._context.media_tracks, ssrc)
+        track := known < 0 ? Track {} : this._context.media_tracks.Get(known)
+        index := _estimate(track.highest, _get16(packet, 2))
+        try _refuse_replay(track, index)
+        mut out := try _open_media(this._context, packet, start, body, ssrc, index)
+        try:
+            at := try _track(this._context.media_tracks, ssrc)
+            _mark(this._context.media_tracks, at, index)
+        catch e:
+            out.Free()
+            throw e
+        end
+        ret out
+    end
+
+    @en "OpenControl"
+    @fa "گشودن کنترل"
+    pub func OpenControl(packet: Vector<u8>): Vector<u8> throw:
+        body := packet.Len() - _tag_size(this._context.profile) - 4
+        try _control_header(packet, body)
+        ssrc := _get32(packet, 4)
+        word := _get32(packet, _word_at(this._context.profile, packet.Len()))
+        index := (word & (_MAX_CONTROL as u32)) as i64
+        known := _find(this._context.control_tracks, ssrc)
+        track := known < 0 ? Track {} : this._context.control_tracks.Get(known)
+        try _refuse_replay(track, index)
+        mut out := try _open_control(this._context, packet, body, ssrc, word)
+        try:
+            at := try _track(this._context.control_tracks, ssrc)
+            _mark(this._context.control_tracks, at, index)
+        catch e:
+            out.Free()
+            throw e
+        end
+        ret out
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        _free_context(this._context)
+    end
+end
+
+func _get16(v: Vector<u8>, at: int): int:
+    ret ((v.Get(at) as int) << 8) | (v.Get(at + 1) as int)
+end
+
+func _get32(v: Vector<u8>, at: int): u32:
+    ret ((_get16(v, at) as u32) << (16 as u32)) | (_get16(v, at + 2) as u32)
+end
+
+func _set32(v &: Vector<u8>, at: int, n: u32):
+    repeat 4 in i:
+        v.Set(at + i, ((n >> ((24 - i * 8) as u32)) & (255 as u32)) as u8)
+    end
+end
+
+func _copy(out: void*, from: Vector<u8>, n: int):
+    if n > 0:
+        mem.Copy(out, from.data as void*, n as u64)
+    end
+end
+
+func _wipe(v &: Vector<u8>):
+    if v.Len() > 0:
+        mem.Set(v.data as void*, 0, v.Len() as u64)
+    end
+    v.Free()
+end
+
+func _is_gcm(profile: Profile): bool:
+    ret profile != Profile.Aes128CmSha1
+end
+
+func _tag_size(profile: Profile): int:
+    ret _is_gcm(profile) ? tls.AEAD_TAG_LEN : _CM_TAG
+end
+
+func _word_at(profile: Profile, n: int): int:
+    ret _is_gcm(profile) ? n - 4 : n - 4 - _CM_TAG
+end
+
+func _denied(): Error:
+    ret Error.New(ErrorKind.PermissionDenied, "the packet failed authentication")
+end
+
+func _header(packet: Vector<u8>, body: int): int throw:
+    if packet.Len() > _MAX_PACKET:
+        throw Error.New(ErrorKind.OutOfRange, "the packet is longer than 65535 bytes")
+    end
+    start := rtp.HeaderLength(packet)
+    if start < 0 or start > body:
+        throw Error.New(ErrorKind.Syntax, "the RTP packet is malformed")
+    end
+    ret start
+end
+
+func _control_header(packet: Vector<u8>, body: int) throw:
+    if packet.Len() > _MAX_PACKET:
+        throw Error.New(ErrorKind.OutOfRange, "the packet is longer than 65535 bytes")
+    end
+    if body < 8 or ((packet.Get(0) as int) >> 6) != 2:
+        throw Error.New(ErrorKind.Syntax, "the RTCP packet is malformed")
+    end
+end
+
+func _find(tracks: Vector<Track>, ssrc: u32): int:
+    repeat tracks.Len() in i:
+        if tracks.Get(i).ssrc == ssrc:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _track(tracks &: Vector<Track>, ssrc: u32): int throw:
+    at := _find(tracks, ssrc)
+    if at >= 0:
+        ret at
+    end
+    if tracks.Len() >= _MAX_STREAMS:
+        throw Error.New(ErrorKind.OutOfRange, "one key protects at most 1024 streams")
+    end
+    mut t := Track { ssrc = ssrc }
+    repeat _WINDOW / 64:
+        t.seen.Push(0 as u64)
+    end
+    tracks.Push(t)
+    ret tracks.Len() - 1
+end
+
+func _estimate(highest: i64, sequence: int): i64:
+    if highest < (0 as i64):
+        ret sequence
+    end
+    mut rollover := highest >> (16 as i64)
+    last := (highest & (0xFFFF as i64)) as int
+    if last < 32768:
+        if sequence - last > 32768:
+            rollover--
+        end
+    else last - 32768 > sequence:
+        rollover++
+    end
+    ret rollover * (65536 as i64) + (sequence as i64)
+end
+
+func _refuse_replay(track: Track, index: i64) throw:
+    if index < (0 as i64) or (index >> (16 as i64)) > _MAX_ROLLOVER:
+        throw Error.New(ErrorKind.OutOfRange, "the packet is outside the life of the key")
+    end
+    if index > track.highest:
+        ret
+    end
+    if track.highest - index >= (_WINDOW as i64):
+        throw Error.New(ErrorKind.OutOfRange, "the packet is too old to check for a replay")
+    end
+    bit := (index % (_WINDOW as i64)) as int
+    if ((track.seen.Get(bit / 64) >> ((bit % 64) as u64)) & (1 as u64)) != (0 as u64):
+        throw Error.New(ErrorKind.AlreadyExists, "the packet was seen before")
+    end
+end
+
+func _mark(tracks &: Vector<Track>, at: int, index: i64):
+    mut t := tracks.Get(at)
+    if index - t.highest >= (_WINDOW as i64):
+        repeat t.seen.Len() in i:
+            t.seen.Set(i, 0 as u64)
+        end
+    else:
+        mut i := t.highest + (1 as i64)
+        until i < index:
+            bit := (i % (_WINDOW as i64)) as int
+            word := t.seen.Get(bit / 64)
+            t.seen.Set(bit / 64, word & ~((1 as u64) << ((bit % 64) as u64)))
+            i++
+        end
+    end
+    bit := (index % (_WINDOW as i64)) as int
+    word := t.seen.Get(bit / 64)
+    t.seen.Set(bit / 64, word | ((1 as u64) << ((bit % 64) as u64)))
+    if index > t.highest:
+        t.highest = index
+    end
+    tracks.Set(at, t)
+end
+
+func _nonce(salt: Vector<u8>, size: int, ssrc: u32, ssrc_at: int, index: i64, index_at: int): Vector<u8>:
+    mut iv := Vector {} as Vector<u8>
+    repeat size in i:
+        iv.Push(i < salt.Len() ? salt.Get(i) : 0 as u8)
+    end
+    repeat 4 in i:
+        part := ((ssrc >> ((24 - i * 8) as u32)) & (255 as u32)) as u8
+        iv.Set(ssrc_at + i, iv.Get(ssrc_at + i) ^ part)
+    end
+    repeat 6 in i:
+        part := ((index >> ((40 - i * 8) as i64)) & (255 as i64)) as u8
+        iv.Set(index_at + i, iv.Get(index_at + i) ^ part)
+    end
+    ret iv
+end
+
+func _counter(keys: Keys, ssrc: u32, index: i64, data &: Vector<u8>, at: int, n: int):
+    mut iv := _nonce(keys.salt, 16, ssrc, 4, index, 8)
+    place := ((data.data as i64) + (at as i64)) as void*
+    tls.AesCtrXor(keys.cipher, iv.data as void*, place, place, n)
+    iv.Free()
+end
+
+func _sign(keys: Keys, data: Vector<u8>, n: int): Vector<u8>:
+    mut tag := Vector {} as Vector<u8>
+    tag.Alloc(_AUTH_SIZE)
+    crypto.HmacSha1Raw(
+        keys.auth.data as void*, keys.auth.Len(), data.data as void*, n, tag.data as void*
+    )
+    ret tag
+end
+
+func _verify(keys: Keys, data: Vector<u8>, n: int, packet: Vector<u8>, at: int): bool:
+    mut tag := _sign(keys, data, n)
+    mut different := 0
+    repeat _CM_TAG in i:
+        different |= (tag.Get(i) as int) ^ (packet.Get(at + i) as int)
+    end
+    tag.Free()
+    ret different == 0
+end
+
+func _seal_media(c: Context, packet: Vector<u8>, start: int, ssrc: u32, index: i64): Vector<u8> throw:
+    n := packet.Len()
+    size := n + _tag_size(c.profile)
+    if size > _MAX_PACKET:
+        throw Error.New(ErrorKind.OutOfRange, "the packet is longer than 65535 bytes")
+    end
+    mut out := Vector {} as Vector<u8>
+    out.Alloc(size)
+    _copy(out.data as void*, packet, n)
+    if _is_gcm(c.profile):
+        mut iv := _nonce(c.media.salt, 12, ssrc, 2, index, 6)
+        tls.AeadSeal(
+            c.media.cipher,
+            iv.data as void*,
+            out.data as void*,
+            start,
+            ((out.data as i64) + (start as i64)) as void*,
+            n - start,
+            ((out.data as i64) + (start as i64)) as void*
+        )
+        iv.Free()
+        ret out
+    end
+    _counter(c.media, ssrc, index, out, start, n - start)
+    _set32(out, n, (index >> (16 as i64)) as u32)
+    mut tag := _sign(c.media, out, n + 4)
+    _copy(((out.data as i64) + (n as i64)) as void*, tag, _CM_TAG)
+    tag.Free()
+    ret out
+end
+
+func _open_media(
+    c: Context, packet: Vector<u8>, start: int, body: int, ssrc: u32, index: i64
+): Vector<u8> throw:
+    mut out := Vector {} as Vector<u8>
+    out.Alloc(body + tls.AEAD_TAG_LEN)
+    _copy(out.data as void*, packet, body + _tag_size(c.profile))
+    if _is_gcm(c.profile):
+        mut iv := _nonce(c.media.salt, 12, ssrc, 2, index, 6)
+        good := tls.AeadOpen(
+            c.media.cipher,
+            iv.data as void*,
+            out.data as void*,
+            start,
+            ((out.data as i64) + (start as i64)) as void*,
+            body - start,
+            ((out.data as i64) + (start as i64)) as void*
+        )
+        iv.Free()
+        if not good:
+            _wipe(out)
+            throw _denied()
+        end
+    else:
+        _set32(out, body, (index >> (16 as i64)) as u32)
+        if not _verify(c.media, out, body + 4, packet, body):
+            out.Free()
+            throw _denied()
+        end
+        _counter(c.media, ssrc, index, out, start, body - start)
+    end
+    out.Alloc(body)
+    ret out
+end
+
+func _control_aad(packet: Vector<u8>, n: int, word: u32): Vector<u8>:
+    mut aad := Vector {} as Vector<u8>
+    aad.Alloc(n + 4)
+    _copy(aad.data as void*, packet, n)
+    _set32(aad, n, word)
+    ret aad
+end
+
+func _seal_control(c: Context, packet: Vector<u8>, ssrc: u32, index: i64): Vector<u8> throw:
+    n := packet.Len()
+    size := n + _tag_size(c.profile) + 4
+    if size > _MAX_PACKET:
+        throw Error.New(ErrorKind.OutOfRange, "the packet is longer than 65535 bytes")
+    end
+    word := (index as u32) | (0x80000000 as u32)
+    mut out := Vector {} as Vector<u8>
+    out.Alloc(size)
+    _copy(out.data as void*, packet, n)
+    if _is_gcm(c.profile):
+        mut iv := _nonce(c.control.salt, 12, ssrc, 2, index, 6)
+        mut aad := _control_aad(packet, 8, word)
+        tls.AeadSeal(
+            c.control.cipher,
+            iv.data as void*,
+            aad.data as void*,
+            12,
+            ((out.data as i64) + (8 as i64)) as void*,
+            n - 8,
+            ((out.data as i64) + (8 as i64)) as void*
+        )
+        iv.Free()
+        aad.Free()
+        _set32(out, size - 4, word)
+        ret out
+    end
+    _counter(c.control, ssrc, index, out, 8, n - 8)
+    _set32(out, n, word)
+    mut tag := _sign(c.control, out, n + 4)
+    _copy(((out.data as i64) + (n as i64) + (4 as i64)) as void*, tag, _CM_TAG)
+    tag.Free()
+    ret out
+end
+
+func _open_control(c: Context, packet: Vector<u8>, body: int, ssrc: u32, word: u32): Vector<u8> throw:
+    secret := (word >> (31 as u32)) == (1 as u32)
+    index := (word & (_MAX_CONTROL as u32)) as i64
+    mut out := Vector {} as Vector<u8>
+    out.Alloc(body + tls.AEAD_TAG_LEN)
+    _copy(out.data as void*, packet, body + _tag_size(c.profile))
+    if _is_gcm(c.profile):
+        clear := secret ? 8 : body
+        mut iv := _nonce(c.control.salt, 12, ssrc, 2, index, 6)
+        mut aad := _control_aad(packet, clear, word)
+        good := tls.AeadOpen(
+            c.control.cipher,
+            iv.data as void*,
+            aad.data as void*,
+            clear + 4,
+            ((out.data as i64) + (clear as i64)) as void*,
+            body - clear,
+            ((out.data as i64) + (clear as i64)) as void*
+        )
+        iv.Free()
+        aad.Free()
+        if not good:
+            _wipe(out)
+            throw _denied()
+        end
+    else:
+        _set32(out, body, word)
+        if not _verify(c.control, out, body + 4, packet, body + 4):
+            out.Free()
+            throw _denied()
+        end
+        if secret:
+            _counter(c.control, ssrc, index, out, 8, body - 8)
+        end
+    end
+    out.Alloc(body)
+    ret out
+end
+
+func _derive(master: void*, salt: Vector<u8>, label: int, n: int): Vector<u8>:
+    mut iv := Vector {} as Vector<u8>
+    repeat 16 in i:
+        iv.Push(i < salt.Len() ? salt.Get(i) : 0 as u8)
+    end
+    iv.Set(7, iv.Get(7) ^ (label as u8))
+    mut out := Vector {} as Vector<u8>
+    repeat n:
+        out.Push(0 as u8)
+    end
+    tls.AesCtrXor(master, iv.data as void*, out.data as void*, out.data as void*, n)
+    iv.Free()
+    ret out
+end
+
+func _new_keys(profile: Profile, master: void*, salt: Vector<u8>, label: int): Keys:
+    mut key := _derive(master, salt, label, KeyLength(profile))
+    mut keys := Keys { salt = _derive(master, salt, label + 2, SaltLength(profile)) }
+    if _is_gcm(profile):
+        kind := profile == Profile.Aes128Gcm ? tls.AEAD_AES_128_GCM : tls.AEAD_AES_256_GCM
+        keys.cipher = tls.AeadNew(kind, key.data as void*)
+    else:
+        keys.cipher = tls.AesCtrNew(key.data as void*, key.Len())
+        keys.auth = _derive(master, salt, label + 1, _AUTH_SIZE)
+    end
+    _wipe(key)
+    ret keys
+end
+
+func _new_context(profile: Profile, key: Vector<u8>, salt: Vector<u8>): Context throw:
+    if key.Len() != KeyLength(profile) or salt.Len() != SaltLength(profile):
+        throw Error.New(
+            ErrorKind.InvalidArgument, "the SRTP master key or salt has the wrong length"
+        )
+    end
+    master := tls.AesCtrNew(key.data as void*, key.Len())
+    mut c := Context { profile = profile }
+    c.media = _new_keys(profile, master, salt, 0)
+    c.control = _new_keys(profile, master, salt, 3)
+    tls.AesCtrFree(master)
+    ret c
+end
+
+func _free_keys(profile: Profile, keys &: Keys):
+    if _is_gcm(profile):
+        tls.AeadFree(keys.cipher)
+    else:
+        tls.AesCtrFree(keys.cipher)
+    end
+    keys.cipher = null
+    _wipe(keys.salt)
+    _wipe(keys.auth)
+end
+
+func _free_tracks(tracks &: Vector<Track>):
+    repeat tracks.Len() in i:
+        mut seen := tracks.Get(i).seen
+        seen.Free()
+    end
+    tracks.Free()
+end
+
+func _free_context(c &: Context):
+    _free_keys(c.profile, c.media)
+    _free_keys(c.profile, c.control)
+    _free_tracks(c.media_tracks)
+    _free_tracks(c.control_tracks)
+end
+
+@en "KeyLength"
+@fa "طول کلید"
+pub func KeyLength(profile: Profile): int:
+    ret profile == Profile.Aes256Gcm ? 32 : 16
+end
+
+@en "SaltLength"
+@fa "طول نمک"
+pub func SaltLength(profile: Profile): int:
+    ret _is_gcm(profile) ? 12 : 14
+end
+
+@en "NewSender"
+@fa "فرستنده تازه"
+pub func NewSender(profile: Profile, key: Vector<u8>, salt: Vector<u8>): Sender throw:
+    ret Sender { _context = try _new_context(profile, key, salt) }
+end
+
+@en "NewReceiver"
+@fa "گیرنده تازه"
+pub func NewReceiver(profile: Profile, key: Vector<u8>, salt: Vector<u8>): Receiver throw:
+    ret Receiver { _context = try _new_context(profile, key, salt) }
+end

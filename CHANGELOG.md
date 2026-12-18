@@ -16,6 +16,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
   - `device.files` (file and photo pickers, save as, the gallery) on Android, iOS, Linux and the web.
   - `device.gamepad` on every platform, `device.speech` (text to speech, and dictation where the browser has it) on the web, Linux, Windows and macOS.
   - `device.mediasession` (media keys and "now playing") on the web and Linux, `device.system` (sleep, power source, heat, displays, drives) on Linux, Windows and macOS.
+- Pen input on the pointer events of `gui.window`, `gui.ui` and `dom`: pressure, tilt, twist, hover, the eraser end and the points joined into one event, in web pages and on Linux (X11), Windows and macOS. Not yet tried with a real pen.
 - `gui.device` works on Windows, Linux and macOS desktops (notifications, secure storage, battery, keep awake, dark mode and more) and does more in the browser (secure storage, identity check, contacts). New calls: `WatchLocation` and `WatchHeading` for continuous location and compass, and `PlayPattern` and `PlayEffect` for haptics.
 - `video` and `audio` elements play in native pages on Android, iOS and Linux, and a native canvas can show live video frames.
 - WebRTC building blocks in pure Salam: `net.webrtc.stun`, `sdp`, `rtp`, `srtp`, `sctp` and `channel` (data channels), and DTLS 1.2 in `tls`. They have not been tried against a browser yet.

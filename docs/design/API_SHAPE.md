@@ -1250,7 +1250,8 @@ What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
   `(): ret true end`), `api.MountJsonRpc(r, jsonrpc_path)` and
   `api.MountDocs(r, docs, __salam_api_spec())`; `api.UseProto` when gRPC is
   on; `HOST` and `PORT`; `api.RunGrpc` (port from `[rpc] port`, or
-  `GRPC_PORT`); then `Stop()` and `log.StopAsync()` on SIGINT or SIGTERM.
+  `GRPC_PORT`); then, on SIGINT or SIGTERM, `api.StopGrpc(10000)` when gRPC
+  is on, `Stop()` and `log.StopAsync()`.
   Persian hook names are `آغاز`, `آمادگی` and `توقف`.
 - `salam run` and `salam build` with no file find the generated `main`:
   an API project's `main.salam` needs no `main` of its own.
@@ -1495,6 +1496,7 @@ api.ProtoToJson(schema: str, message: str, data: compress.ByteBuf): str throw
 api.JsonToProto(schema: str, message: str, text: str): compress.ByteBuf throw
 api.UseProto(schema: str): str
 api.RunGrpc(port: int): int
+api.StopGrpc(wait_ms: int): bool
 api.LockMerge(lock: str, schema: str): api.LockResult
 api.ProtoFile(schema: str, lock: str): str
 api.NewDoc(title: str, version: str): swagger.Doc
@@ -1524,8 +1526,15 @@ api.CallRpc(method: str, params: str, lang: str): api.CallResult
   call that is not valid (also `[]`), -32601 for an unknown method and
   -32602 for params that are not an object. `error.data` is the error
   object of section 7.
-- gRPC: the server of `std/grpc` (sequential), one path
-  `/package.Service/Method` per `rpc` line of the schema. The status message
+- gRPC: the server of `std/grpc`, one thread per connection (at most
+  `max_conns`, 1024 by default); calls on one connection run in order. One
+  path `/package.Service/Method` per `rpc` line of the schema. An unknown
+  path answers UNIMPLEMENTED and logs `method=RPC protocol=grpc status=404`
+  with no rpc name; a body that ends inside a message answers INTERNAL.
+  `api.StopGrpc(wait_ms)` stops taking connections, lets running calls
+  finish for up to `wait_ms`, then closes each connection with GOAWAY; it
+  returns false when calls had to be cut off. `api.RunGrpc` may be called
+  again after it. The status message
   is the translated message, and `grpc-status-details-bin` is a
   `google.rpc.Status` holding `BadRequest` (one violation per field),
   `ErrorInfo` (reason = code, domain = the package, metadata lang, status and

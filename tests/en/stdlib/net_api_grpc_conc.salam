@@ -1,0 +1,257 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import net.api
+import net.http2
+import net.tcp
+import compress
+import log
+import io
+import os
+import fs.path
+import str
+import mem
+
+const SCHEMA := `package shop.v1
+service Users
+rpc GetUser UserRef UserView
+message UserRef
+field id = 1 int64
+message UserView
+field id = 1 int64
+field name = 2 string
+`
+
+mut hits := 0
+
+struct UserRef:
+    pub id: i64
+end
+
+struct UserView:
+    pub id: i64
+    pub name: str
+end
+
+struct Client:
+    pub conn: tcp.Conn
+    pub t: http2.Transport
+    pub table: http2.DynTable
+end
+
+func get_user(req: api.Request): UserView throw:
+    mut args := UserRef { id = 0 }
+    try api.Read(req, args, "id")
+    hits++
+    ret UserView { id = args.id, name = "Sara" }
+end
+
+func w_get_user(ctx: i64):
+    req := api.BeginRpc(ctx, "Users.GetUser")
+    try:
+        r := get_user(req)
+        if not api.IsRaw(req): api.Send(req, r) end
+    catch e:
+        p := api.ProblemOf(req, e, false)
+        api.WriteProblem(req, p)
+    end
+    api.End(req)
+end
+
+func put_text(b &: compress.ByteBuf, s: str):
+    compress.BufPush(b, s.Len())
+    compress.BufPushBytes(b, s as void*, s.Len())
+end
+
+func put_field(b &: compress.ByteBuf, name: str, value: str):
+    compress.BufPush(b, 0)
+    put_text(b, name)
+    put_text(b, value)
+end
+
+func send(t &: http2.Transport, kind: int, flags: int, sid: int, payload: compress.ByteBuf):
+    mut f := http2.NewFrame(kind, flags, sid)
+    compress.BufPushBuf(f.payload, payload)
+    http2.WriteFrame(t, f)
+    http2.FreeFrame(f)
+end
+
+func send_window(t &: http2.Transport, sid: int, n: int):
+    mut f := http2.MakeWindowUpdate(sid, n)
+    http2.WriteFrame(t, f)
+    http2.FreeFrame(f)
+end
+
+func open(name: str, port: int): Client:
+    c := tcp.Dial("127.0.0.1", port)
+    tcp.SetReadDeadline(c, 5000)
+    mut t := http2.PlainTransport(c.fd)
+    http2.WritePreface(t)
+    mut settings := compress.NewByteBuf()
+    http2.PutSetting(settings, http2.H2_SETTINGS_INITIAL_WINDOW_SIZE, 10485760)
+    http2.PutSetting(settings, http2.H2_SETTINGS_ENABLE_PUSH, 0)
+    send(t, http2.H2_SETTINGS, 0, 0, settings)
+    compress.BufFree(settings)
+    send_window(t, 0, 1048510465)
+    println name, "connected"
+    ret Client { conn = c, t = t, table = http2.NewDynTable(4096) }
+end
+
+func request(cl &: Client, sid: int, path: str, end_headers: bool):
+    mut block := compress.NewByteBuf()
+    put_field(block, ":method", "POST")
+    put_field(block, ":scheme", "http")
+    put_field(block, ":authority", "127.0.0.1")
+    put_field(block, ":path", path)
+    put_field(block, "content-type", "application/grpc")
+    put_field(block, "te", "trailers")
+    mut flags := http2.H2_FLAG_END_HEADERS
+    if end_headers: flags |= http2.H2_FLAG_END_STREAM end
+    send(cl.t, http2.H2_HEADERS, flags, sid, block)
+    compress.BufFree(block)
+end
+
+func body(cl &: Client, sid: int, bytes: int[]):
+    mut b := compress.NewByteBuf()
+    each x in bytes:
+        compress.BufPush(b, x)
+    end
+    send(cl.t, http2.H2_DATA, http2.H2_FLAG_END_STREAM, sid, b)
+    compress.BufFree(b)
+end
+
+func answer(name: str, cl &: Client):
+    until true:
+        mut f := http2.ReadFrame(cl.t, 16384)
+        if not f.ok:
+            println name, "connection closed"
+            http2.FreeFrame(f)
+            ret
+        end
+        if f.kind == http2.H2_SETTINGS and not http2.FrameHasFlag(f, http2.H2_FLAG_ACK):
+            mut ack := http2.MakeSettingsAck()
+            http2.WriteFrame(cl.t, ack)
+            http2.FreeFrame(ack)
+        else f.kind == http2.H2_DATA:
+            n := compress.BufLen(f.payload)
+            mut ok := false
+            mut msg := http2.DataOf(f, ok)
+            mut shown := ""
+            repeat compress.BufLen(msg) in i:
+                shown = shown + " " + compress.BufGet(msg, i)
+            end
+            println name, "data on", f.stream_id, "message", shown
+            compress.BufFree(msg)
+            send_window(cl.t, f.stream_id, n)
+            send_window(cl.t, 0, n)
+        else f.kind == http2.H2_HEADERS:
+            mut ok := false
+            mut hb := http2.HeaderBlockOf(f, ok)
+            hl := http2.DecodeHeaderList(cl.table, hb, ok)
+            compress.BufFree(hb)
+            if http2.FrameHasFlag(f, http2.H2_FLAG_END_STREAM):
+                println name,
+                    "trailers on",
+                    f.stream_id,
+                    "grpc-status",
+                    http2.HeadersGet(hl, "grpc-status"),
+                    http2.HeadersGet(hl, "grpc-message")
+                http2.FreeFrame(f)
+                ret
+            end
+        else f.kind == http2.H2_GOAWAY:
+            println name, "goaway, error code", http2.ErrorCodeOf(f)
+        end
+        http2.FreeFrame(f)
+    end
+end
+
+func unary(name: str, cl &: Client, sid: int, path: str, id: int):
+    request(cl, sid, path, false)
+    body(cl, sid, [0, 0, 0, 0, 2, 8, id])
+    answer(name, cl)
+end
+
+func bye(cl &: Client):
+    mut b := compress.NewByteBuf()
+    repeat 8:
+        compress.BufPush(b, 0)
+    end
+    send(cl.t, http2.H2_GOAWAY, 0, 0, b)
+    compress.BufFree(b)
+    tcp.Close(cl.conn)
+end
+
+func strip_ms(line: str): str:
+    at := line.Find(" ms=")
+    if at < 0: ret str.Clone(line) end
+    mut e := at + 4
+    until e < line.Len() and line.Substr(e, 1) != " ":
+        e++
+    end
+    ret line.Substr(0, at) + line.Substr(e, line.Len() - e)
+end
+
+func main:
+    dir := path.Join(os.TempDir(), "salam_net_api_grpc_conc")
+    os.RemoveAll(dir)
+    os.MkdirAll(dir)
+    file := path.Join(dir, "access.log")
+    log.ShowTime(false)
+    println "log file:", log.ToFile(file) == 0
+    s := api.Settings { request_id = false }
+    api.Configure(s)
+    println "schema:", api.UseProto(SCHEMA).Len()
+    api.RpcMethod("Users.GetUser", w_get_user)
+    port := api.RunGrpc(0)
+    println "port:", port > 0
+    println "same port again:", api.RunGrpc(0) == port
+    mut a := open("a", port)
+    unary("a", a, 1, "/shop.v1.Users/GetUser", 7)
+    mut b := open("b", port)
+    unary("b", b, 1, "/shop.v1.Users/GetUser", 8)
+    unary("a", a, 3, "/shop.v1.Users/GetUser", 9)
+    request(b, 3, "/shop.v1.Users/GetUser", false)
+    body(b, 3, [0, 0, 0, 0, 2, 8])
+    answer("b", b)
+    request(b, 5, "/shop.v1.Users/GetUser", true)
+    answer("b", b)
+    unary("b", b, 7, "/shop.v1.Users/Nope", 1)
+    bye(b)
+    println "handler runs:", hits
+    println "stopped cleanly:", api.StopGrpc(3000)
+    answer("a", a)
+    tcp.Close(a.conn)
+    println "stop again:", api.StopGrpc(3000)
+    port2 := api.RunGrpc(0)
+    println "port after restart:", port2 > 0
+    mut c := open("c", port2)
+    unary("c", c, 1, "/shop.v1.Users/GetUser", 5)
+    bye(c)
+    println "stopped cleanly:", api.StopGrpc(3000)
+    println "handler runs:", hits
+    log.CloseFile()
+    text := io.ReadFile(file)
+    mut lines := text.Split("\n")
+    each line in lines:
+        if line.Len() > 0:
+            clean := strip_ms(line)
+            println clean
+            mem.Free(clean as void*)
+        end
+    end
+    lines.FreeAll()
+    os.RemoveAll(dir)
+end

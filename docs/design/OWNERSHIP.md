@@ -192,8 +192,25 @@ itself does not: a string passed to a `dyn` method is still treated as kept.
 Types converted to `dyn` after a package was analyzed are not seen inside that
 package, so a growth there can be missed.
 
-Not covered: growth through a function value is not summarized, because the
-callee is not known, so passing a row to one is treated as a read.
+A local callback has one known callee: a name bound once, without `mut`, to a
+lambda, and only ever called in the same function. Its calls use what the
+lambda body does (`sema_owncb.salam`):
+
+- growing a `Vector` or `HashMap` parameter counts as growth of the argument,
+  and a parameter that is only read does not move the argument;
+- a lambda captures by value, so a captured container is a copy of the header
+  made where the lambda is written. Growing it inside the lambda leaves the
+  outer name on the old storage, and a later use of the outer name is E258, as
+  is returning while `this`, a parameter or a global still names that storage.
+
+A parameter or capture that the lambda assigns, uses in a nested lambda or
+shadows is not followed, and neither is a captured struct that holds a
+container.
+
+Not covered: growth through any other function value (a parameter, a field, a
+`mut` or reassigned variable, a callback that is also passed on, `&name`) is
+not summarized, because the callee is not known, so passing a row to one is
+treated as a read.
 
 E176 covers user code only (not `std/`). `input`, `trim`, `upper`, `lower`,
 `repeat`, `substr` and `concat` count as returning a new string, so
@@ -1079,9 +1096,10 @@ W346 rather than E259.
 
 Each item below is a phase on the roadmap, or a deliberate limit:
 
-- **Globals and indirect calls.** Effects through global variables and function
-  values are not summarized. A `dyn` call is summarized for growth of its
-  container arguments only.
+- **Globals and indirect calls.** Effects through global variables are not
+  summarized, and neither are calls through a function value, except a local
+  callback with one known lambda. A `dyn` call is summarized for growth of its
+  container arguments and for arguments that are only read, not for frees.
 - **Element ownership.** Freeing a `Vector<str>` frees the buffer only, as
   today.
 - **Raw pointers from `mem.Allocate`/`extern`.** Tracked like any other token,

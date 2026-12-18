@@ -46,8 +46,8 @@ salam build --ui=native main.salam --target=aarch64-apple-darwin --output=app-ma
 
 Use `x86_64-apple-darwin` for an Intel Mac. The file manager works fully on a
 desktop and keeps its files under the system temporary folder. The other apps
-open, but camera, fingerprint, location, contacts, Bluetooth and device details
-are only there on a phone.
+open, but photos, fingerprint, location, contacts, Bluetooth and device details
+are only there on a phone. The camera app also shows a webcam's frames on Linux.
 
 ## Build for the web
 

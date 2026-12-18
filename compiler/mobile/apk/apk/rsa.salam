@@ -16,6 +16,7 @@ package apk
 import bigint
 import compress
 import crypto
+import fs
 import os
 import tls
 
@@ -50,7 +51,9 @@ func der_integer(x: bigint.Int): compress.ByteBuf:
 end
 
 func small_composite(n: bigint.Int): bool:
-    each p in [3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97]:
+    each p in [
+        3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97
+    ]:
         if bigint.Rem(n, bigint.FromInt(p as i64)).IsZero():
             ret true
         end
@@ -109,7 +112,7 @@ func random_prime(bits: int): bigint.Int:
     end
 end
 
-func new_rsa_debug_key(path: str): bool:
+func rsa_texts(owner: str, key_out &: str, cert_out &: str):
     p := random_prime(1024)
     mut q := random_prime(1024)
     until bigint.Cmp(p, q) == 0:
@@ -131,13 +134,17 @@ func new_rsa_debug_key(path: str): bool:
         [
             der(0x02, byte_buf(0)), der_integer(n), der_integer(e), der_integer(d), der_integer(
                 p
-            ), der_integer(q), der_integer(bigint.Rem(d, p1)), der_integer(bigint.Rem(d, q1)), der_integer(
+            ), der_integer(q), der_integer(
+                bigint.Rem(d, p1)
+            ), der_integer(bigint.Rem(d, q1)), der_integer(
                 inv
             )
         ]
     )
     key_pem := pem("RSA PRIVATE KEY", key)
-    algorithm := der_join(0x30, [der(0x06, from_hex(OID_RSA)), der(0x05, compress.NewByteBufCap(1))])
+    algorithm := der_join(
+        0x30, [der(0x06, from_hex(OID_RSA)), der(0x05, compress.NewByteBufCap(1))]
+    )
     spki := der_join(
         0x30, [algorithm, bit_string(der_join(0x30, [der_integer(n), der_integer(e)]))]
     )
@@ -145,7 +152,7 @@ func new_rsa_debug_key(path: str): bool:
         0x30, [der(0x06, from_hex(OID_RSA_SHA256)), der(0x05, compress.NewByteBufCap(1))]
     )
     attribute := der_join(
-        0x30, [der(0x06, from_hex("550403")), der(0x0c, text_buf("Salam Debug"))]
+        0x30, [der(0x06, from_hex("550403")), der(0x0c, text_buf(owner))]
     )
     name := der(0x30, der(0x31, attribute))
     validity := der_join(
@@ -162,8 +169,15 @@ func new_rsa_debug_key(path: str): bool:
     mut algo := 0
     signature := sign_data(key_pem, tbs, algo)
     cert := der_join(0x30, [tbs, sig_alg, bit_string(signature)])
-    content := key_pem + pem("CERTIFICATE", cert)
-    ret write_key_file(path, content)
+    key_out = key_pem
+    cert_out = pem("CERTIFICATE", cert)
+end
+
+func new_rsa_debug_key(path: str): bool:
+    mut key := ""
+    mut cert := ""
+    rsa_texts("Salam Debug", key, cert)
+    ret write_key_file(path, key + cert)
 end
 
 func sha1_of(data: compress.ByteBuf): compress.ByteBuf:
@@ -196,4 +210,23 @@ func rsa_sign_sha1(key_pem: str, data: compress.ByteBuf): compress.ByteBuf:
     n := bigint.FromBytes(key.rsa_n.p, klen)
     d := bigint.FromBytes(key.rsa_d.p, key.rsa_d.len)
     ret big_bytes(bigint.ModExp(m, d, n), klen)
+end
+
+pub func NewKey(dir: str, owner: str): bool:
+    key_path := dir + "/key.pem"
+    cert_path := dir + "/cert.pem"
+    if os.Exists(key_path) or os.Exists(cert_path):
+        Fail("there is already a key in " + dir)
+    end
+    if os.MkdirAll(dir) != 0:
+        Fail("cannot make the folder " + dir)
+    end
+    mut key := ""
+    mut cert := ""
+    rsa_texts(owner, key, cert)
+    if not write_key_file(key_path, key):
+        ret false
+    end
+    _mode := fs.Chmod(key_path, 384)
+    ret write_key_file(cert_path, cert)
 end

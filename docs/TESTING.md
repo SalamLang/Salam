@@ -225,9 +225,11 @@ FAIL drift/lines.salam: 1 check(s) failed (40.2ms)
 `salam test --update` rewrites what the program produced into the golden files
 instead of failing: every `.out` and `.err` file that differs, and the
 `// EXPECT:` lines of a program that has them, one line of output per comment,
-in the place of the old ones. Each file it changes is listed with `updated`.
-Unit test processes run with `SALAM_TEST_UPDATE=1` in their environment, so a
-test can rewrite its own golden files. Read the diff before you commit it.
+in the place of the old ones. A program that times out or ends with the wrong
+exit code is not updated, because its output may be cut short. Each file that
+changes is listed with `updated`. Unit test processes run with
+`SALAM_TEST_UPDATE=1` in their environment, so a test can rewrite its own golden
+files. Read the diff before you commit it.
 
 ## Options
 

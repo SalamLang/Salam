@@ -73,8 +73,10 @@ echo "== no language line, no --lang"
 "$salam" test --no-color --format=json >"$work/test.txt" 2>&1
 echo "exit $?"
 grep -oE '"event":"(pass|fail|skip)","file":"[^"]*","test":"[^"]*"' "$work/test.txt" | sed -E 's/"event":"([a-z]*)","file":"([^"]*)","test":"([^"]*)"/\1 \2 \3/'
-"$salam" migrate status --no-color 2>&1
-echo "exit $?"
+"$salam" migrate status --no-color >"$work/out.txt" 2>&1
+rc=$?
+grep -v '^\[' "$work/out.txt" | grep -v '^$'
+echo "exit $rc"
 
 cp -R "$root/tests/$lang/api/_ownmain" "$work/own"
 cd "$work/own" || exit 1

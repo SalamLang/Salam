@@ -42,6 +42,7 @@ end
 if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     const base := "-0000-1000-8000-00805f9b34fb"
     const root := "/org/bluez/hci0"
+    const spare := "/org/bluez/hci1"
     const strap := "AA:BB:CC:DD:EE:01"
     const strap_path := "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01"
     const other := "AA:BB:CC:DD:EE:02"
@@ -173,6 +174,12 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         signal(fd, "/", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded", owner, body)
     end
 
+    func removed(fd: int, path: str, iface: str):
+        mut body := one(dbus.ObjectPath(path))
+        body.Push(dbus.Array("s", one(dbus.String(iface))))
+        signal(fd, "/", "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved", owner, body)
+    end
+
     func adapter(lit: bool): dbus.Value:
         mut d := dbus.Dict("s", "v")
         prop(d, "Powered", dbus.Bool(lit))
@@ -279,6 +286,11 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
                 change(fd, strap_path, "org.bluez.Device1", "Connected", dbus.Bool(false), owner)
                 break
             end
+            "second":
+                added(fd, spare, "org.bluez.Adapter1", adapter(true))
+                reply(fd, m, none())
+                break
+            end
             "restart":
                 new_owner(fd, owner, "")
                 owner = ":1.6"
@@ -320,7 +332,16 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             "Hello": reply(fd, m, one(dbus.String(":1.7"))) break end
             "GetNameOwner": reply(fd, m, one(dbus.String(owner))) break end
             "GetManagedObjects": reply(fd, m, one(objects())) break end
-            "StartDiscovery": reply(fd, m, none()) discover(fd) break end
+            "StartDiscovery":
+                reply(fd, m, none())
+                if m.path == spare:
+                    change(fd, root, "org.bluez.Adapter1", "Powered", dbus.Bool(true), owner)
+                    removed(fd, spare, "org.bluez.Adapter1")
+                else:
+                    discover(fd)
+                end
+                break
+            end
             "Connect":
                 if m.path == strap_path:
                     open_strap(fd)
@@ -574,6 +595,21 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         check("service restart", put("restart", true) and linked(ble.ConnectionState.Disconnected))
         check("back", settle((): ret device.BluetoothStatus() == device.BluetoothState.On end))
         check("new owner", ble.Connect(strap) and linked(ble.ConnectionState.Connected))
+        check("second adapter", put("second", true) and settle((): ret ble.WriteStatus(strap, "180d", "2a39") == ble.OperationState.Ready end))
+        check("scan on the first", device.ScanBluetooth(30) and device.IsScanningBluetooth())
+        check("first goes off", put("off", true) and linked(ble.ConnectionState.Disconnected))
+        check("its scan ends", not device.IsScanningBluetooth() and device.BluetoothStatus() == device.BluetoothState.On)
+        check("scan on the second", device.ScanBluetooth(30))
+        check("second goes away", settle((): ret not device.IsScanningBluetooth() end))
+        check("first again", ble.Connect(strap) and linked(ble.ConnectionState.Connected))
+        _look := device.WatchReady()
+        time.Sleep(6)
+        _state := ble.State(strap)
+        shutdown(conn, 2)
+        asked := ble.Read(strap, "180d", "2a38")
+        check("bus breaks", linked(ble.ConnectionState.Disconnected))
+        check("read broken off", not asked or ble.ReadStatus(strap, "180d", "2a38") == ble.OperationState.Failed)
+        check("bus back", settle((): ret ble.Connect(strap) end) and linked(ble.ConnectionState.Connected))
         check("off", put("off", true) and linked(ble.ConnectionState.Disconnected))
         check("status off", device.BluetoothStatus() == device.BluetoothState.Off and ble.IsSupported())
         check("no scan when off", not device.ScanBluetooth(5) and not ble.Connect(strap))
@@ -597,7 +633,7 @@ func main:
         close(listener)
         check("bus lost", settle((): ret device.BluetoothStatus() == device.BluetoothState.Unsupported end))
         mem.Free(address as void*)
-        check("count", passed == 69)
+        check("count", passed == 79)
     end
     check("no such id", not ble.Connect("") and ble.State("x") == ble.ConnectionState.Disconnected)
     println passed > 0 ? "ble ok" : "nothing ran"

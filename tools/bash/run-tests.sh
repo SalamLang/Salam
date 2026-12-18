@@ -199,6 +199,13 @@ $cerrs"
                     ;;
                 esac
             fi
+            plain=$( (cd "$jobdir" && "$SALAM_ABS" routes --no-color) 2>&1 | tr -d '\r')
+            if [ "$plain" != "$got" ]; then
+                echo "FAIL $label (salam routes without --lang differs)"
+                printf '%s\n' "$plain" | head -12 | sed 's/^/  /'
+                rm -rf "$jobdir"
+                return
+            fi
             rm -rf "$jobdir"
             wk_check "$expabs" "$got"
             return
@@ -1235,13 +1242,13 @@ if want api; then
             Linux | Darwin) add_job script "api/$lang/public-flow" "tools/bash/test-api-public.sh" "$lang" "tests/$lang/api/public_flow.out" ;;
             esac
         fi
+        [ -d std/net/api ] && add_job script "api/$lang/tools" "tools/bash/test-api-tools.sh" "$lang" "tests/$lang/api/tools.out"
         for f in tests/"$lang"/api/fix/*.out; do
             [ -e "$f" ] || continue
             name=$(basename "$f" .out)
             [ -d "tests/$lang/api/fix/$name" ] || continue
             add_job apifix "api/fix/$lang/$name" "tests/$lang/api/fix/$name" "$lang" "$f"
         done
-        [ -d std/net/api ] && add_job script "api/$lang/tools" "tools/bash/test-api-tools.sh" "$lang" "tests/$lang/api/tools.out"
     done
 fi
 

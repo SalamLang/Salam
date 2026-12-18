@@ -1,0 +1,191 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package app
+
+import filepath
+import fs
+import image
+import os
+import str
+
+const XML_HEAD := `<?xml version="1.0" encoding="utf-8"?>` + "\n"
+const ANDROID_NS := `xmlns:android="http://schemas.android.com/apk/res/android"`
+
+func Folder(path: str): str:
+    ret filepath.Dir(path)
+end
+
+func CheckIcon(path: str):
+    if not IsFile(path):
+        Stop(2, "no such image: " + path)
+    end
+    bytes := fs.ReadAllBytes(path)
+    defer bytes.Free()
+    magic := [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    mut good := bytes.Len() >= 8
+    if good:
+        repeat 8 in i:
+            if bytes.Get(i) as int != magic[i]:
+                good = false
+            end
+        end
+    end
+    if not good:
+        Stop(2, "the image must be a PNG: " + path)
+    end
+end
+
+func ResizeIcon(path: str, size: int, out: str):
+    mut ok := false
+    mut picture := image.OpenPNG(path, ok)
+    if not ok:
+        Stop(2, "cannot read the image " + path)
+    end
+    mut small := image.ResizeArea(picture, size, size)
+    if not image.SavePNG(small, out):
+        Stop(1, "cannot write " + out)
+    end
+    image.Free(picture)
+    image.Free(small)
+end
+
+func color_ok(text: str): bool:
+    n := text.Len()
+    if not str.StartsWith(text, "#") or n != 4 and n != 7 and n != 9:
+        ret false
+    end
+    bytes := text as void* as u8*
+    repeat n - 1 in i:
+        c := bytes[i + 1] as int
+        if not (c >= 48 and c <= 57) and not ((c | 32) >= 97 and (c | 32) <= 102):
+            ret false
+        end
+    end
+    ret true
+end
+
+func CheckColor(option: str, text: str):
+    if not color_ok(text):
+        Stop(2, "--" + option + " wants #RGB, #RRGGBB or #AARRGGBB, not '" + text + "'")
+    end
+end
+
+func color_file(name: str, color: str): str:
+    ret XML_HEAD + "<resources>\n" + `    <color name="` + name + `">` + color +
+        "</color>\n</resources>\n"
+end
+
+func inset_file(drawable: str, inset: str): str:
+    ret XML_HEAD + "<inset " + ANDROID_NS + "\n" + `    android:drawable="@drawable/` + drawable +
+        `"` + "\n" + `    android:inset="` + inset + `" />` + "\n"
+end
+
+func adaptive_icon(): str:
+    ret XML_HEAD + "<adaptive-icon " + ANDROID_NS + ">\n" +
+        `    <background android:drawable="@color/ic_launcher_background" />` + "\n" +
+        `    <foreground android:drawable="@drawable/ic_launcher_foreground" />` + "\n" +
+        `    <monochrome android:drawable="@drawable/ic_launcher_foreground" />` +
+        "\n</adaptive-icon>\n"
+end
+
+func splash_window(): str:
+    ret XML_HEAD + "<layer-list " + ANDROID_NS + ">\n" +
+        `    <item android:drawable="@color/splash_background" />` + "\n    <item>\n" +
+        `        <bitmap android:src="@drawable/splash_art" android:gravity="center" />` +
+        "\n    </item>\n</layer-list>\n"
+end
+
+func ReplaceIn(path: str, from: str, dest: str):
+    Write(path, str.Replace(os.ReadFile(path), from, dest))
+end
+
+func AddIcon(job: Job, res: str, manifest: str):
+    icon := Local(job.Get("icon"))
+    CheckIcon(icon)
+    CheckColor("icon-bg", job.Get("icon-bg"))
+    each dir in ["drawable", "drawable-nodpi", "mipmap-anydpi-v26", "values"]:
+        MakeDir(res + "/" + dir)
+    end
+    ResizeIcon(icon, 432, res + "/drawable-nodpi/ic_launcher_art.png")
+    names := ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"]
+    sizes := [48, 72, 96, 144, 192]
+    repeat 5 in i:
+        dir := res + "/mipmap-" + names[i]
+        MakeDir(dir)
+        ResizeIcon(icon, sizes[i], dir + "/ic_launcher.png")
+    end
+    Write(res + "/drawable/ic_launcher_foreground.xml", inset_file("ic_launcher_art", "16.667%"))
+    Write(
+        res + "/values/ic_launcher_background.xml",
+        color_file("ic_launcher_background", job.Get("icon-bg"))
+    )
+    Write(res + "/mipmap-anydpi-v26/ic_launcher.xml", adaptive_icon())
+    ReplaceIn(
+        manifest,
+        `android:supportsRtl="true"`,
+        `android:supportsRtl="true" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher"`
+    )
+end
+
+func AddSplash(job: Job, res: str):
+    color := job.Get("splash-color")
+    if color.Len() > 0:
+        CheckColor("splash-color", color)
+        each dir in ["values", "values-night"]:
+            MakeDir(res + "/" + dir)
+            Write(res + "/" + dir + "/splash.xml", color_file("splash_background", color))
+        end
+    end
+    icon := Local(job.Has("splash-icon") ? job.Get("splash-icon") : job.Get("icon"))
+    if icon.Len() == 0:
+        ret
+    end
+    CheckIcon(icon)
+    MakeDir(res + "/drawable-nodpi")
+    ResizeIcon(icon, 288, res + "/drawable-nodpi/splash_art.png")
+    Write(res + "/drawable/splash_icon.xml", inset_file("splash_art", "25%"))
+    Write(res + "/drawable/splash_window.xml", splash_window())
+    each dir in ["values-v21", "values-night-v21"]:
+        ReplaceIn(
+            res + "/" + dir + "/styles.xml",
+            "</style>",
+            `        <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_icon</item>` +
+                "\n    </style>"
+        )
+    end
+end
+
+func AddFiles(job: Job, assets: str):
+    if job.Has("fonts"):
+        fonts := Local(job.Get("fonts"))
+        if not os.IsDir(fonts):
+            Stop(2, "no such fonts directory: " + fonts)
+        end
+        MakeDir(assets + "/fonts")
+        each name in os.ListDir(fonts):
+            if str.EndsWith(
+                name, ".ttf"
+            ) or str.EndsWith(name, ".otf") or str.EndsWith(name, ".ttc"):
+                CopyFile(fonts + "/" + name, assets + "/fonts/" + name)
+            end
+        end
+    end
+    if job.Has("assets"):
+        from := Local(job.Get("assets"))
+        if not os.IsDir(from):
+            Stop(2, "no such assets directory: " + from)
+        end
+        CopyDir(from, assets + "/assets")
+    end
+end

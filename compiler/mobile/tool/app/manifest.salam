@@ -1,0 +1,204 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package app
+
+import os
+import str
+
+const PERMISSION := "android.permission."
+
+struct Manifest:
+    pub lines: Vector<str> = Vector {}
+
+    pub func Has(text: str): bool:
+        each line in this.lines:
+            if str.Contains(line, text):
+                ret true
+            end
+        end
+        ret false
+    end
+
+    pub func Insert(mark: str, text: str, after: bool):
+        repeat this.lines.Len() in i:
+            if str.Contains(this.lines.Get(i), mark):
+                this.lines.Insert(after ? i + 1 : i, text)
+                ret
+            end
+        end
+    end
+
+    pub func Replace(from: str, dest: str):
+        repeat this.lines.Len() in i:
+            if str.Contains(this.lines.Get(i), from):
+                this.lines.Set(i, str.Replace(this.lines.Get(i), from, dest))
+            end
+        end
+    end
+end
+
+func permission_line(name: str, extra: str): str:
+    ret `    <uses-permission android:name="` + PERMISSION + name + `"` + extra + " />"
+end
+
+func feature_line(name: str): str:
+    ret `    <uses-feature android:name="android.hardware.` + name + `" android:required="false" />`
+end
+
+func declare(m &: Manifest, name: str, extra: str = ""):
+    if not m.Has("permission." + name + `"`):
+        m.Insert(PERMISSION + "INTERNET", permission_line(name, extra), true)
+    end
+end
+
+func declare_location(m &: Manifest):
+    declare(m, "ACCESS_FINE_LOCATION")
+    declare(m, "ACCESS_COARSE_LOCATION")
+end
+
+func declare_used(m &: Manifest, calls: Calls):
+    if calls.Uses("vibrate") or calls.Uses("haptic_play") or calls.Uses(
+        "haptic_effect"
+    ) or calls.Uses(
+        "gamepad_rumble"
+    ):
+        declare(m, "VIBRATE")
+    end
+    if calls.Uses("location_request") or calls.Uses("location_watch"):
+        declare_location(m)
+    end
+    if calls.Uses("auth_request"):
+        declare(m, "USE_BIOMETRIC")
+    end
+    if calls.Uses("network"):
+        declare(m, "ACCESS_NETWORK_STATE")
+    end
+    if calls.Uses("notify"):
+        declare(m, "POST_NOTIFICATIONS")
+    end
+    if calls.Uses("contacts"):
+        declare(m, "READ_CONTACTS")
+    end
+    if calls.Uses("sensor_start"):
+        declare(m, "ACTIVITY_RECOGNITION")
+        declare(m, "HIGH_SAMPLING_RATE_SENSORS")
+    end
+    if calls.Uses("camera_open"):
+        declare(m, "CAMERA")
+        if not m.Has(`android.hardware.camera"`):
+            m.Insert(PERMISSION + `CAMERA"`, feature_line("camera"), true)
+        end
+    end
+    if calls.Uses("audio_capture_start"):
+        declare(m, "RECORD_AUDIO")
+    end
+    if calls.Uses("audio_capture_start") or calls.Uses("audio_play_start"):
+        declare(m, "MODIFY_AUDIO_SETTINGS")
+    end
+    if calls.Uses("files_gallery"):
+        declare(m, "WRITE_EXTERNAL_STORAGE", ` android:maxSdkVersion="28"`)
+    end
+end
+
+func declare_asked(m &: Manifest, perms: Vector<str>):
+    each name in perms:
+        switch name:
+            "contacts": declare(m, "READ_CONTACTS") break end
+            "camera": declare(m, "CAMERA") break end
+            "microphone": declare(m, "RECORD_AUDIO") break end
+            "location": declare_location(m) break end
+            "notifications": declare(m, "POST_NOTIFICATIONS") break end
+            else: end
+        end
+    end
+end
+
+func declare_bluetooth(m &: Manifest):
+    mark := PERMISSION + "INTERNET"
+    old := ` android:maxSdkVersion="30"`
+    m.Insert(mark, feature_line("bluetooth_le"), true)
+    m.Insert(mark, permission_line("BLUETOOTH_CONNECT", ""), true)
+    m.Insert(
+        mark,
+        permission_line("BLUETOOTH_SCAN", ` android:usesPermissionFlags="neverForLocation"`),
+        true
+    )
+    m.Insert(mark, permission_line("BLUETOOTH_ADMIN", old), true)
+    m.Insert(mark, permission_line("BLUETOOTH", old), true)
+    declare(m, "ACCESS_FINE_LOCATION", old)
+end
+
+func store_category(name: str): str:
+    if str.Equals(name, "music"):
+        ret "audio"
+    end
+    if str.Equals(name, "photo"):
+        ret "image"
+    end
+    ret Listed("game social productivity news maps video", name) ? name : ""
+end
+
+func link_filter(open: str, data: str): str:
+    ret open + `<action android:name="android.intent.action.VIEW" />` +
+        `<category android:name="android.intent.category.DEFAULT" />` +
+        `<category android:name="android.intent.category.BROWSABLE" /><data android:scheme=` +
+        data + " /></intent-filter>"
+end
+
+func link_filters(job: Job): str:
+    mut out := ""
+    each name in job.schemes:
+        out += link_filter("<intent-filter>", `"` + name + `"`)
+    end
+    each host in job.hosts:
+        out += link_filter(
+            `<intent-filter android:autoVerify="true">`, `"https" android:host="` + host + `"`
+        )
+    end
+    ret out
+end
+
+func EditManifest(job: Job, path: str, calls: Calls):
+    mut m := Manifest { lines = str.Replace(os.ReadFile(path), "\r", "").Split("\n") }
+    orient := job.Get("orientation")
+    if Listed("portrait landscape", orient) and orient.Len() > 0:
+        m.Replace(
+            `android:launchMode="singleTask"`,
+            `android:launchMode="singleTask" android:screenOrientation="` + orient + `"`
+        )
+    end
+    category := store_category(job.Get("category"))
+    if category.Len() > 0:
+        m.Replace(
+            `android:label="@string/app_name"`,
+            `android:label="@string/app_name" android:appCategory="` + category + `"`
+        )
+    end
+    filters := link_filters(job)
+    if filters.Len() > 0:
+        m.Insert("</activity>", filters, false)
+    end
+    declare_used(m, calls)
+    declare_asked(m, job.perms)
+    mut bluetooth := calls.Uses("bt_state") or calls.Uses("bt_scan") or calls.Uses("ble_connect")
+    each name in job.perms:
+        if str.Equals(name, "bluetooth"):
+            bluetooth = true
+        end
+    end
+    if bluetooth:
+        declare_bluetooth(m)
+    end
+    Write(path, Text(m.lines, "\n"))
+end

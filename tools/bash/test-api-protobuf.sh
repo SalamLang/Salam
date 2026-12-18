@@ -14,6 +14,7 @@ case "$salam" in /* | [A-Za-z]:*) ;; *) salam="$root/$salam" ;; esac
 
 work=$(mktemp -d)
 pid=""
+# shellcheck disable=SC2329
 cleanup() {
     [ -z "$pid" ] || kill "$pid" 2>/dev/null
     [ -z "$pid" ] || wait "$pid" 2>/dev/null
@@ -83,6 +84,10 @@ ask GET /name "$pb"
 ask GET /name application/json
 printf '\012\003Ali' >"$work/send"
 ask POST /photo application/json
+
+printf '\012\003Ali\020\310\001\032\001A\040\373\377\377\377\377\377\377\377\377\001\051\000\000\000\000\000\000\004\100\060\001\072\006\012\002In\020\011' >"$work/send"
+ask POST /mix "$pb"
+ask POST /mix application/json
 
 echo "== the fields move and the numbers stay"
 cp rpc.lock "$work/old.lock"

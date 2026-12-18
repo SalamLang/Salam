@@ -1,0 +1,643 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package driver
+
+import crypto
+import encoding.json
+import fs
+import io
+import mem
+import os
+import sort
+import str
+import time
+
+include pth "../sal_path.salam"
+include lg "../logger.salam"
+include co "../sal_core.salam"
+include i18 "../i18n.salam"
+include lo "../sal_layout/sal_layout.salam"
+include mn "../minify.salam"
+include pm "../pkgmgr/pkgmgr.salam"
+
+const PWA_MARK := "// Written by salam for an installable web app."
+const PWA_ICON_MIN := 192
+
+const k_pwa_worker := `// Written by salam for an installable web app. The next build replaces this file.
+"use strict";
+const VERSION = @VERSION@;
+const FILES = @FILES@;
+const FALLBACK = @FALLBACK@;
+const OFFLINE = @OFFLINE@;
+const WAIT = 5000;
+const scope = self.registration.scope;
+const prefix = "salam-pwa " + scope + " ";
+const name = prefix + VERSION;
+const plain = function (path) {
+    return path.replace(/(^|\/)index\.html$/, "$1").replace(/(.)\/$/, "$1");
+};
+const keys = new Map();
+const pages = new Map();
+for (const [path, hash, page] of FILES) {
+    const url = new URL(path, scope);
+    const key = url.href + "?salam=" + hash;
+    keys.set(url.pathname, key);
+    if (page) pages.set(plain(url.pathname), key);
+}
+const fallback = FALLBACK === null ? "" : keys.get(new URL(FALLBACK, scope).pathname) || "";
+const offline = new Set();
+
+async function find(key) {
+    return key ? (await caches.open(name)).match(key, { ignoreVary: true }) : undefined;
+}
+
+async function save(cache, older, key) {
+    if (await cache.match(key, { ignoreVary: true })) return;
+    for (const box of older) {
+        const kept = await box.match(key, { ignoreVary: true });
+        if (kept) return cache.put(key, kept);
+    }
+    const res = await fetch(key, { cache: "reload", credentials: "same-origin" });
+    if (!res.ok && !(key === fallback && res.status === 404)) throw new Error("cannot save " + key + ": " + res.status);
+    return cache.put(key, new Response(await res.blob(), { status: 200, headers: res.headers }));
+}
+
+async function install() {
+    const cache = await caches.open(name);
+    const older = [];
+    for (const other of await caches.keys()) {
+        if (other.startsWith(prefix) && other !== name) older.push(await caches.open(other));
+    }
+    await Promise.all(Array.from(keys.values(), function (key) {
+        return save(cache, older, key);
+    }));
+}
+
+async function activate() {
+    for (const other of await caches.keys()) {
+        if (other.startsWith(prefix) && other !== name) await caches.delete(other);
+    }
+    await self.clients.claim();
+}
+
+async function page(event, path) {
+    const net = fetch(event.request);
+    net.catch(function () {});
+    const saved = await find(pages.get(plain(path))).catch(function () {});
+    let answer = null;
+    try {
+        answer = await (saved ? Promise.race([net, new Promise(function (done) {
+            setTimeout(done, WAIT, null);
+        })]) : net);
+    } catch (e) {
+        answer = null;
+    }
+    if (answer) return answer;
+    offline.add(event.resultingClientId);
+    const shell = saved || await find(fallback).catch(function () {});
+    return shell || new Response(OFFLINE, { status: 503, headers: { "content-type": "text/html; charset=utf-8" } });
+}
+
+async function file(event, key) {
+    if (offline.has(event.clientId)) {
+        const saved = await find(key).catch(function () {});
+        if (saved) return saved;
+    }
+    try {
+        return await fetch(event.request);
+    } catch (e) {
+        const saved = await find(key).catch(function () {});
+        if (saved) return saved;
+        throw e;
+    }
+}
+
+self.addEventListener("install", function (event) {
+    event.waitUntil(install());
+});
+self.addEventListener("activate", function (event) {
+    event.waitUntil(activate());
+});
+self.addEventListener("message", function (event) {
+    if (event.data && event.data.salam === "activate") self.skipWaiting();
+});
+self.addEventListener("fetch", function (event) {
+    const request = event.request;
+    const url = new URL(request.url);
+    if (request.method !== "GET" || url.origin !== self.location.origin || request.headers.has("range")) return;
+    if (request.mode === "navigate") event.respondWith(page(event, url.pathname));
+    else if (keys.has(url.pathname)) event.respondWith(file(event, keys.get(url.pathname)));
+});
+`
+
+const k_pwa_removal := `// Written by salam for an installable web app. The app is no longer installable:
+// this worker removes itself and the files an earlier version saved.
+"use strict";
+const prefix = "salam-pwa " + self.registration.scope + " ";
+self.addEventListener("install", function () {
+    self.skipWaiting();
+});
+self.addEventListener("activate", function (event) {
+    event.waitUntil((async function () {
+        for (const name of await caches.keys()) {
+            if (name.startsWith(prefix)) await caches.delete(name);
+        }
+        await self.registration.unregister();
+    })());
+});
+`
+
+const k_pwa_start := `(function () {
+    "use strict";
+    const worker = navigator.serviceWorker;
+    if (window.__salam_pwa || !worker || !window.isSecureContext) return;
+    const alone = window.matchMedia("(display-mode: browser)").matches === false || navigator.standalone === true;
+    const app = { ready: false, update: false, offer: false, installed: alone, answer: 0 };
+    window.__salam_pwa = app;
+    let offer = null;
+    let reg = null;
+    let checked = Date.now();
+    let moving = false;
+    const quiet = function () {};
+    const tell = function () {
+        window.dispatchEvent(new Event("salam-pwa"));
+    };
+    const found = function () {
+        app.update = true;
+        tell();
+    };
+    const follow = function (next) {
+        if (!next) return;
+        next.addEventListener("statechange", function () {
+            if (next.state === "installed" && reg.active) found();
+            if (next.state === "activated") {
+                app.ready = true;
+                app.update = Boolean(reg.waiting);
+                tell();
+            }
+        });
+    };
+    app.check = function () {
+        checked = Date.now();
+        if (reg) reg.update().catch(quiet);
+    };
+    app.apply = function () {
+        if (!reg || !reg.waiting) return;
+        moving = true;
+        reg.waiting.postMessage({ salam: "activate" });
+    };
+    app.ask = function () {
+        if (!offer) return;
+        const asked = offer;
+        offer = null;
+        app.offer = false;
+        app.answer = 1;
+        asked.prompt().then(function () {
+            return asked.userChoice;
+        }).then(function (choice) {
+            app.answer = choice && choice.outcome === "accepted" ? 2 : 3;
+            tell();
+        }, function () {
+            app.answer = 4;
+            tell();
+        });
+    };
+    app.remove = function () {
+        if (!reg) return;
+        const prefix = "salam-pwa " + reg.scope + " ";
+        app.ready = false;
+        app.update = false;
+        reg.unregister().then(function () {
+            return caches.keys();
+        }).then(function (names) {
+            return Promise.all(names.filter(function (name) {
+                return name.startsWith(prefix);
+            }).map(function (name) {
+                return caches.delete(name);
+            }));
+        }).then(tell, quiet);
+        reg = null;
+    };
+    window.addEventListener("beforeinstallprompt", function (event) {
+        @KEEP@
+        offer = event;
+        app.offer = true;
+        tell();
+    });
+    window.addEventListener("appinstalled", function () {
+        offer = null;
+        app.offer = false;
+        app.installed = true;
+        tell();
+    });
+    worker.addEventListener("controllerchange", function () {
+        if (!moving) return;
+        moving = false;
+        window.location.reload();
+    });
+    document.addEventListener("visibilitychange", function () {
+        if (document.visibilityState === "visible" && Date.now() - checked > 3600000) app.check();
+    });
+    const start = function () {
+        worker.register(@WORKER@, { updateViaCache: "none" }).then(function (made) {
+            reg = made;
+            app.ready = Boolean(reg.active);
+            follow(reg.installing);
+            reg.addEventListener("updatefound", function () {
+                follow(reg.installing);
+            });
+            if (reg.waiting && reg.active) found();
+            else tell();
+        }, quiet);
+    };
+    if (document.readyState === "complete") start();
+    else window.addEventListener("load", start);
+})();`
+
+mut g_pwa := pm.PwaInfo {}
+mut g_pwa_dir := ""
+
+struct PwaFile:
+    pub path: str = ""
+    pub url: str = ""
+    pub page: bool = false
+end
+
+func pwa_mode(opt: Dr, multi: bool): int:
+    if multi or opt.check_only or opt.embed or str.Len(os.Env("SALAM_DEV_HMR")) > 0:
+        ret 0
+    end
+    ret g_pwa.mode
+end
+
+func pwa_warn(lgr &: lg.Logger, text: str):
+    lg.Log(lgr, lg.PH_DRIVER, lg.LOG_WARN, text)
+end
+
+func pwa_history(): bool:
+    ret lo.RoutesActive() and not lo.RoutesHash()
+end
+
+func pwa_link(name: str): str:
+    if not pwa_history():
+        ret name
+    end
+    base := lo.RoutesBase()
+    ret str.EndsWith(base, "/") ? base + name : base + "/" + name
+end
+
+func pwa_icon_size(path: str): int:
+    head := fs.ReadAllBytes(path)
+    defer head.Free()
+    if head.Len() < 24 or head.Get(0) != (137 as u8) or head.Get(1) != (80 as u8):
+        ret 0
+    end
+    mut size := 0
+    repeat 2 in i:
+        at := 16 + i * 4
+        n := (head.Get(at + 2) as int) * 256 + (head.Get(at + 3) as int)
+        size = i == 0 or n < size ? n : size
+    end
+    ret size
+end
+
+func pwa_icon_name(): str:
+    lower := str.Lower(g_pwa.icon)
+    if str.EndsWith(lower, ".png"):
+        ret "app-icon.png"
+    end
+    if str.EndsWith(lower, ".svg"):
+        ret "app-icon.svg"
+    end
+    ret ""
+end
+
+func pwa_attr(text: str): str:
+    ret str.Replace(str.Replace(str.Replace(text, "&", "&amp;"), "<", "&lt;"), "\"", "&quot;")
+end
+
+func pwa_color(text: str, fallback: str): str:
+    ret str.Len(text) > 0 ? text : fallback
+end
+
+func pwa_page(r &: lo.Result, minify_ws: bool):
+    mut head := ""
+    if not str.Contains(r.head, `rel="manifest"`):
+        head += `<link rel="manifest" href="` + pwa_link("manifest.webmanifest") + `">`
+    end
+    if str.Len(g_pwa.theme_color) > 0 and not str.Contains(r.head, `name="theme-color"`):
+        head += `<meta name="theme-color" content="` + pwa_attr(g_pwa.theme_color) + `">`
+    end
+    if str.Equals(pwa_icon_name(), "app-icon.png") and not str.Contains(
+        r.head, `rel="apple-touch-icon"`
+    ):
+        head += `<link rel="apple-touch-icon" href="` + pwa_link("app-icon.png") + `">`
+    end
+    r.head += minify_ws ? head : str.Replace(head, "><", ">\n  <") + "\n"
+    keep := str.Contains(r.js, "__salam_pwa") ? "event.preventDefault();" : ""
+    text := str.Replace(
+        str.Replace(k_pwa_start, "@KEEP@", keep), "@WORKER@", json.Str(pwa_link("sw.js"))
+    )
+    defer mem.Free(text as void*)
+    if str.Len(r.js) > 0:
+        r.js += "\n"
+    end
+    r.js += minify_ws ? mn.Js(text) : text
+end
+
+func pwa_manifest(lgr &: lg.Logger, r: lo.Result, root: str): str:
+    mut name := g_pwa.name
+    if str.Len(name) == 0:
+        name = r.title
+    end
+    mut parts := Vector {} as Vector<str>
+    defer parts.Free()
+    parts.Push(json.Member("name", name))
+    parts.Push(json.Member("short_name", pwa_color(g_pwa.short_name, name)))
+    if str.Len(g_pwa.description) > 0:
+        parts.Push(json.Member("description", g_pwa.description))
+    end
+    parts.Push(json.Member("lang", r.lang))
+    parts.Push(json.Member("dir", r.dir))
+    parts.Push(json.Member("start_url", "./"))
+    parts.Push(json.Member("scope", "./"))
+    parts.Push(json.Member("display", pwa_color(g_pwa.display, "standalone")))
+    if str.Len(g_pwa.orientation) > 0:
+        parts.Push(json.Member("orientation", g_pwa.orientation))
+    end
+    if str.Len(g_pwa.theme_color) > 0:
+        parts.Push(json.Member("theme_color", g_pwa.theme_color))
+    end
+    if str.Len(g_pwa.background_color) > 0:
+        parts.Push(json.Member("background_color", g_pwa.background_color))
+    end
+    if str.Len(g_pwa.category) > 0:
+        parts.Push(json.MemberRaw("categories", "[" + json.Str(g_pwa.category) + "]"))
+    end
+    icon := pwa_icon_name()
+    if str.Len(icon) > 0:
+        size := co.I64Toa(pwa_icon_size(join_path2(root, icon)) as i64)
+        svg := str.EndsWith(icon, ".svg")
+        parts.Push(
+            json.MemberRaw(
+                "icons",
+                "[{" + json.Member("src", icon) + "," + json.Member(
+                    "sizes", svg ? "any" : size + "x" + size
+                ) + "," + json.Member("type", svg ? "image/svg+xml" : "image/png") + "}]"
+            )
+        )
+    end
+    if g_pwa.shortcut_names.Len() > 0:
+        mut items := Vector {} as Vector<str>
+        repeat g_pwa.shortcut_names.Len() in i:
+            items.Push(
+                "{" + json.Member("name", g_pwa.shortcut_names.Get(i)) + "," + json.Member(
+                    "url", pwa_under(g_pwa.shortcut_paths.Get(i))
+                ) + "}"
+            )
+        end
+        parts.Push(json.MemberRaw("shortcuts", json.Array(items)))
+        items.Free()
+    end
+    if str.Len(g_pwa.share_target) > 0:
+        parts.Push(
+            json.MemberRaw(
+                "share_target",
+                "{" + json.Member("action", pwa_under(g_pwa.share_target)) +
+                    `,"method":"GET","params":{"title":"title","text":"text","url":"url"}}`
+            )
+        )
+    end
+    if str.Len(name) == 0:
+        pwa_warn(lgr, i18.Tr("salam.toml: pwa = true needs a name in [app]"))
+    end
+    ret json.Object(parts) + "\n"
+end
+
+func pwa_under(path: str): str:
+    if str.StartsWith(path, "https://") or str.StartsWith(path, "http://"):
+        ret path
+    end
+    mut rest := path
+    until str.StartsWith(rest, "/"):
+        rest = str.Substr(rest, 1, str.Len(rest) - 1)
+    end
+    ret "./" + (lo.RoutesActive() and lo.RoutesHash() ? "#/" + rest : rest)
+end
+
+func pwa_digest(data: Vector<u8>): str:
+    raw := mem.Allocate(32 as u64)
+    defer mem.Free(raw)
+    crypto.Sha256Bytes(data.data as void*, data.Len(), raw)
+    bytes := raw as u8*
+    hex := "0123456789abcdef"
+    mut out := ""
+    repeat 8 in i:
+        out += str.Substr(hex, (bytes[i] as int) / 16, 1) + str.Substr(hex, (bytes[i] as int) % 16, 1)
+    end
+    ret out
+end
+
+func pwa_text_digest(text: str): str:
+    mut data := Vector {} as Vector<u8>
+    defer data.Free()
+    repeat str.Len(text) in i:
+        data.Push(byte_at(text, i) as u8)
+    end
+    ret pwa_digest(data)
+end
+
+func pwa_url_text(path: str): str:
+    ret str.Replace(str.Replace(str.Replace(path, "%", "%25"), "?", "%3F"), "#", "%23")
+end
+
+func pwa_add(files &: Vector<PwaFile>, path: str, url: str, page: bool):
+    if not os.Exists(path) or os.IsDir(path):
+        ret
+    end
+    each f in files:
+        if str.Equals(f.url, url):
+            ret
+        end
+    end
+    files.Push(PwaFile { path = path, url = url, page = page })
+end
+
+func pwa_add_tree(files &: Vector<PwaFile>, dir: str, url: str, depth: int):
+    mut names := os.ListDir(dir)
+    defer names.Free()
+    sort.SortBy(names, (a: str, b: str): ret str.Compare(a, b) < 0 end)
+    each name in names:
+        if depth > 12 or str.StartsWith(name, ".") or str.EndsWith(name, ".salam"):
+            continue
+        end
+        full := join_path2(dir, name)
+        place := url + "/" + pwa_url_text(name)
+        if os.IsDir(full):
+            pwa_add_tree(files, full, place, depth + 1)
+        else:
+            pwa_add(files, full, place, false)
+        end
+    end
+end
+
+func pwa_add_asked(lgr &: lg.Logger, files &: Vector<PwaFile>):
+    each asked in g_pwa.precache:
+        mut rel := asked
+        base := lo.RoutesBase()
+        if pwa_history() and str.Len(base) > 1 and str.StartsWith(rel, base + "/"):
+            rel = str.Substr(rel, str.Len(base), str.Len(rel) - str.Len(base))
+        end
+        until str.StartsWith(rel, "/"):
+            rel = str.Substr(rel, 1, str.Len(rel) - 1)
+        end
+        until str.EndsWith(rel, "/"):
+            rel = str.Substr(rel, 0, str.Len(rel) - 1)
+        end
+        safe := str.Len(rel) > 0 and not str.Contains("/" + rel + "/", "/../")
+        if safe and os.IsDir(rel):
+            pwa_add_tree(files, rel, pwa_url_text(rel), 0)
+        else safe and os.Exists(rel):
+            pwa_add(files, rel, pwa_url_text(rel), false)
+        else:
+            pwa_warn(
+                lgr,
+                co.Format1(
+                    i18.Tr("salam.toml: precache: '%s' is not a file or folder of this build"),
+                    co.ArgStr(asked)
+                )
+            )
+        end
+    end
+end
+
+func pwa_offline_page(lang: str): str:
+    fa := str.StartsWith(lang, "fa")
+    title := fa ? "اینترنت وصل نیست" : "You are offline"
+    body := fa ? "این صفحه برای استفاده بدون اینترنت ذخیره نشده است." : "This page was not saved for use without a connection."
+    again := fa ? "تلاش دوباره" : "Try again"
+    ret `<!doctype html><html lang="` + (fa ? "fa" : "en") + `" dir="` + (fa ? "rtl" : "ltr") +
+        `"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>` +
+        title + `</title><style>:root{color-scheme:light dark}body{font:16px/1.6 system-ui,sans-serif;display:grid;place-items:center;min-height:90vh;margin:0 24px;text-align:center}button{font:inherit;padding:8px 20px}</style></head><body><main><h1>` +
+        title + "</h1><p>" + body + `</p><button onclick="location.reload()">` + again +
+        "</button></main></body></html>"
+end
+
+func pwa_worker(lgr &: lg.Logger, opt: Dr, r: lo.Result, html_path: str, built: Vector<str>): str:
+    mut files := Vector {} as Vector<PwaFile>
+    defer files.Free()
+    mut back := "null"
+    home := str.Equals(base_name(html_path), "index.html") ? "./" : base_name(html_path)
+    if not opt.ssr:
+        pwa_add(files, html_path, home, true)
+        if pwa_history():
+            back = json.Str(home)
+            if os.Exists("404.html") and str.Contains(io.ReadFile("404.html"), co.ROUTER_HISTORY_META):
+                pwa_add(files, "404.html", "404.html", false)
+                back = json.Str("404.html")
+            end
+            each pattern in lo.RoutesStatic():
+                rel := str.Substr(pattern, 1, str.Len(pattern) - 1)
+                pwa_add(files, join_path2(rel, "index.html"), pwa_url_text(rel) + "/", true)
+            end
+        end
+    end
+    each one in built:
+        pwa_add(files, one, base_name(one), false)
+    end
+    pwa_add_asked(lgr, files)
+    mut list := ""
+    each f in files:
+        data := fs.ReadAllBytes(f.path)
+        list += (str.Len(list) > 0 ? ",\n    " : "\n    ") + "[" + json.Str(f.url) + ", \"" +
+            pwa_digest(data) + "\", " + (f.page ? "1" : "0") + "]"
+        data.Free()
+    end
+    if str.Len(g_pwa.offline) > 0:
+        place := str.Substr(pwa_under(g_pwa.offline), 2, str.Len(pwa_under(g_pwa.offline)) - 2)
+        back = json.Str(place)
+        known := str.Contains(list, "[" + json.Str(place) + ", ") or str.Contains(
+            list, "[" + json.Str(place + "/") + ", "
+        )
+        if known and not str.Contains(list, "[" + json.Str(place) + ", "):
+            back = json.Str(place + "/")
+        else not known:
+            list += (str.Len(list) > 0 ? ",\n    " : "\n    ") + "[" + json.Str(place) + ", \"" +
+                pwa_text_digest(list + co.I64Toa(time.NowNanos())) + "\", 1]"
+        end
+    end
+    mut text := str.Replace(k_pwa_worker, "@FILES@", "[" + list + (str.Len(list) > 0 ? "\n" : "") + "]")
+    text = str.Replace(text, "@FALLBACK@", back)
+    text = str.Replace(text, "@OFFLINE@", str.Replace(json.Str(pwa_offline_page(r.lang)), "</", "<\\/"))
+    ret str.Replace(text, "@VERSION@", "\"" + pwa_text_digest(text) + "\"")
+end
+
+func pwa_write(
+    lgr &: lg.Logger, opt: Dr, mode: int, r: lo.Result, html_path: str, root: str, built: Vector<str>
+): bool:
+    target := join_path2(root, "sw.js")
+    defer mem.Free(target as void*)
+    if os.Exists(target) and not str.StartsWith(io.ReadFile(target), PWA_MARK):
+        lg.Log(
+            lgr,
+            lg.PH_DRIVER,
+            lg.LOG_ERROR,
+            co.Format1(
+                i18.Tr("%s exists and was not written by salam; rename it, or take pwa out of salam.toml"),
+                co.ArgStr(target)
+            )
+        )
+        ret false
+    end
+    if mode == 2:
+        ret write_file(lgr, target, k_pwa_removal)
+    end
+    icon := pwa_icon_name()
+    if str.Len(icon) > 0:
+        from := pth.PathIsAbs(g_pwa.icon) ? g_pwa.icon : join_path2(g_pwa_dir, g_pwa.icon)
+        if os.Copy(from, join_path2(root, icon)) != 0:
+            lg.Log(
+                lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("cannot read '%s'"), co.ArgStr(from))
+            )
+            ret false
+        end
+    end
+    if not str.EndsWith(icon, ".svg") and (str.Len(icon) == 0 or pwa_icon_size(join_path2(root, icon)) < PWA_ICON_MIN):
+        pwa_warn(
+            lgr,
+            i18.Tr("salam.toml: browsers install an app only with an icon in [app]: a PNG of 512 by 512 pixels")
+        )
+    end
+    ret write_file(
+        lgr, join_path2(root, "manifest.webmanifest"), pwa_manifest(lgr, r, root)
+    ) and write_file(lgr, target, pwa_worker(lgr, opt, r, html_path, built))
+end
+
+func pwa_left_behind(lgr &: lg.Logger, opt: Dr):
+    if g_pwa.mode != 0 or opt.check_only or str.Len(os.Env("SALAM_DEV_HMR")) > 0:
+        ret
+    end
+    if os.Exists("sw.js") and str.StartsWith(io.ReadFile("sw.js"), PWA_MARK):
+        pwa_warn(
+            lgr,
+            i18.Tr("sw.js is left from a build with pwa = true, and browsers that installed the app keep using it; write pwa = false in [web] to remove it from them")
+        )
+    end
+end
+
+pub func ApplyProjectPwa(dir: str):
+    g_pwa = pm.PwaInfo {}
+    g_pwa_dir = abs_of(dir)
+    _ok := pm.ReadPwaInfo(dir, g_pwa)
+end

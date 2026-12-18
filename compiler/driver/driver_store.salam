@@ -1,0 +1,366 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package driver
+
+import str
+
+include mn "../minify.salam"
+
+const k_store_use := `function __sal_vfs_store() {
+    return window.__salam_store;
+}
+`
+
+const k_store_runtime := `(function () {
+    "use strict";
+    if (window.__salam_store) return;
+    const FILE = "salamfs:";
+    const MARK = "salamfs-idb:";
+    const LIMIT = 262144;
+    const OPEN_WAIT = 10000;
+    let local = null;
+    try {
+        local = window.localStorage;
+    } catch (e) {
+        local = null;
+    }
+    const big = new Map();
+    const fresh = new Set();
+    const locked = new Set();
+    const failed = new Set();
+    let wait = new Map();
+    let busy = null;
+    let room = Infinity;
+    let db = null;
+    let names = [];
+    let flushed = [];
+    let opened = false;
+    let starts = [];
+    const quiet = function () {};
+    const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("salam-fs");
+
+    const marks = function () {
+        const out = [];
+        for (let i = 0; local && i < local.length; i++) {
+            const key = local.key(i);
+            if (key && key.startsWith(MARK)) out.push(key.slice(MARK.length));
+        }
+        return out;
+    };
+    const owner = function (key) {
+        return local ? local.getItem(MARK + key) : null;
+    };
+    const mark = function (key, token) {
+        try {
+            if (local) local.setItem(MARK + key, token);
+        } catch (e) {
+            return;
+        }
+    };
+    const connect = function () {
+        return new Promise(function (done, fail) {
+            const asked = indexedDB.open("salam-fs", 1);
+            asked.onupgradeneeded = function () {
+                asked.result.createObjectStore("files");
+            };
+            asked.onsuccess = function () {
+                const made = asked.result;
+                made.onversionchange = function () {
+                    made.close();
+                    if (db === made) db = null;
+                };
+                made.onclose = function () {
+                    if (db === made) db = null;
+                };
+                done(made);
+            };
+            asked.onerror = function () {
+                fail(asked.error);
+            };
+        });
+    };
+    const measure = function () {
+        if (!navigator.storage || !navigator.storage.estimate) return Promise.resolve();
+        return navigator.storage.estimate().then(function (all) {
+            if (all.quota > 0) room = Math.max(0, all.quota - all.usage);
+        }).catch(quiet);
+    };
+    const load = function (made) {
+        return new Promise(function (done, fail) {
+            const files = made.transaction("files").objectStore("files");
+            const walk = files.openCursor();
+            walk.onsuccess = function () {
+                const at = walk.result;
+                if (!at) return done();
+                const here = local ? local.getItem(FILE + at.key) : null;
+                if (here !== null && owner(at.key) !== at.value.t) {
+                    wait.set(at.key, null);
+                } else {
+                    big.set(at.key, at.value.v);
+                    if (here !== null) local.removeItem(FILE + at.key);
+                    if (owner(at.key) === null) mark(at.key, at.value.t);
+                }
+                at.continue();
+            };
+            walk.onerror = function () {
+                fail(walk.error);
+            };
+        });
+    };
+    const commit = function (jobs) {
+        return (db ? Promise.resolve(db) : connect()).then(function (made) {
+            db = made;
+            return new Promise(function (done, fail) {
+                const work = made.transaction("files", "readwrite");
+                const files = work.objectStore("files");
+                for (const [key, job] of jobs) {
+                    if (job) {
+                        files.put(job, key);
+                        continue;
+                    }
+                    const asked = files.get(key);
+                    asked.onsuccess = function () {
+                        if (asked.result && asked.result.t !== owner(key)) files.delete(key);
+                    };
+                }
+                work.oncomplete = done;
+                work.onabort = work.onerror = function () {
+                    fail(work.error || new Error("the write was stopped"));
+                };
+            });
+        });
+    };
+    const changed = function () {
+        window.dispatchEvent(new Event("salam-store"));
+    };
+    const work = async function () {
+        let again = true;
+        while (wait.size) {
+            const jobs = wait;
+            wait = new Map();
+            try {
+                await commit(jobs);
+            } catch (e) {
+                for (const [key, job] of jobs) {
+                    if (!wait.has(key)) wait.set(key, job);
+                }
+                db = null;
+                if (again) {
+                    again = false;
+                    continue;
+                }
+                for (const [key, job] of wait) {
+                    if (job) failed.add(key);
+                }
+                if (failed.size) console.error("salam: could not save " + Array.from(failed, function (key) {
+                    return key.slice(2);
+                }).join(", ") + ": " + e);
+                changed();
+                return false;
+            }
+            for (const [key, job] of jobs) {
+                failed.delete(key);
+                if (!job || wait.has(key)) continue;
+                fresh.delete(key);
+                if (owner(key) === job.t) local.removeItem(FILE + key);
+            }
+            if (channel) channel.postMessage(Array.from(jobs.keys()));
+        }
+        await measure();
+        return true;
+    };
+    const pump = function () {
+        if (busy) return;
+        busy = Promise.resolve().then(work).then(function (good) {
+            busy = null;
+            const asked = flushed;
+            flushed = [];
+            asked.forEach(function (done) {
+                done(good);
+            });
+            changed();
+        });
+    };
+    const reload = function (key) {
+        if (!db || fresh.has(key)) return;
+        const asked = db.transaction("files").objectStore("files").get(key);
+        asked.onsuccess = function () {
+            if (fresh.has(key)) return;
+            if (asked.result === undefined) big.delete(key);
+            else big.set(key, asked.result.v);
+        };
+    };
+    if (channel) channel.onmessage = function (event) {
+        if (opened && Array.isArray(event.data)) event.data.forEach(reload);
+    };
+
+    const credit = function (key) {
+        if (big.has(key)) room += big.get(key).length;
+    };
+    const drop = function (key) {
+        credit(key);
+        big.delete(key);
+        fresh.delete(key);
+        failed.delete(key);
+        wait.set(key, null);
+        pump();
+    };
+
+    const box = {
+        getItem: function (name) {
+            const key = name.slice(FILE.length);
+            if (fresh.has(key)) return big.get(key);
+            const here = local ? local.getItem(name) : null;
+            if (here !== null) return here;
+            return big.has(key) ? big.get(key) : null;
+        },
+        setItem: function (name, value) {
+            const key = name.slice(FILE.length);
+            if (locked.has(key)) throw new Error("the saved file could not be read");
+            const here = !db || value.length <= LIMIT;
+            if (here && local) {
+                const before = owner(key);
+                try {
+                    if (before !== null) local.removeItem(MARK + key);
+                    local.setItem(name, value);
+                    if (before !== null || big.has(key)) drop(key);
+                    return;
+                } catch (e) {
+                    if (before !== null) mark(key, before);
+                    if (!db) throw e;
+                }
+            }
+            credit(key);
+            if (value.length > room) throw new Error("the browser has no room left");
+            room -= value.length;
+            const token = Date.now().toString(36) + Math.random().toString(36).slice(2);
+            mark(key, token);
+            big.set(key, value);
+            fresh.add(key);
+            wait.set(key, { v: value, t: token });
+            pump();
+        },
+        removeItem: function (name) {
+            const key = name.slice(FILE.length);
+            if (locked.has(key)) return;
+            if (local) local.removeItem(name);
+            if (owner(key) === null && !big.has(key)) return;
+            if (local) local.removeItem(MARK + key);
+            drop(key);
+        },
+        key: function (index) {
+            return names[index];
+        },
+        get length() {
+            const all = new Set();
+            for (let i = 0; local && i < local.length; i++) {
+                const name = local.key(i);
+                if (name && name.startsWith(FILE)) all.add(name);
+            }
+            for (const key of big.keys()) all.add(FILE + key);
+            names = Array.from(all);
+            return names.length;
+        },
+        pending: function () {
+            return wait.size + (busy ? 1 : 0);
+        },
+        failed: function () {
+            return failed.size;
+        },
+        flush: function (done) {
+            if (wait.size) pump();
+            if (busy) flushed.push(done);
+            else done(failed.size === 0);
+        },
+        open: function (start) {
+            if (opened) run(start);
+            else starts.push(start);
+        }
+    };
+    const run = function (start) {
+        const add = document.addEventListener;
+        if (document.readyState !== "loading") {
+            document.addEventListener = function (type, hook, options) {
+                if (type === "DOMContentLoaded") setTimeout(hook, 0, new Event(type));
+                else add.call(document, type, hook, options);
+            };
+        }
+        try {
+            start();
+        } finally {
+            if (document.addEventListener !== add) delete document.addEventListener;
+        }
+    };
+    const begin = function () {
+        if (opened) return;
+        opened = true;
+        const all = starts;
+        starts = [];
+        all.forEach(run);
+    };
+    const lock = function (e) {
+        big.clear();
+        marks().forEach(function (key) {
+            if (local.getItem(FILE + key) === null) locked.add(key);
+        });
+        if (locked.size) console.error("salam: the files in IndexedDB could not be read: " + e);
+        begin();
+    };
+    window.__salam_store = box;
+    window.addEventListener("pagehide", function () {
+        if (wait.size) pump();
+    });
+    if (typeof indexedDB === "undefined" || !indexedDB) return lock("not available");
+    const slow = setTimeout(lock, OPEN_WAIT, "the browser did not answer");
+    Promise.resolve().then(connect).then(function (made) {
+        return load(made).then(function () {
+            return made;
+        });
+    }).then(function (made) {
+        if (opened) return made.close();
+        clearTimeout(slow);
+        db = made;
+        if (wait.size) pump();
+        begin();
+        measure();
+    }).catch(function (e) {
+        clearTimeout(slow);
+        lock(e);
+    });
+})();`
+
+mut g_store_big := false
+
+func store_wanted(opt: Dr): bool:
+    ret g_store_big and not opt.embed
+end
+
+func store_browser_text(opt: Dr, at: int): str:
+    if store_wanted(opt) and str.Equals(k_dr_js_browser_names[at], "__sal_vfs_store"):
+        ret k_store_use
+    end
+    ret k_dr_js_browser_texts[at]
+end
+
+func store_wrap(opt: Dr, js: str, minify_ws: bool): str:
+    if not store_wanted(opt) or not str.Contains(js, "window.__salam_store"):
+        ret js
+    end
+    runtime := minify_ws ? mn.Js(k_store_runtime) : k_store_runtime
+    ret runtime + "\nwindow.__salam_store.open(function () {\n" + js + "\n});"
+end
+
+pub func ApplyProjectStorage(kind: str):
+    g_store_big = str.Equals(kind, "indexeddb")
+end

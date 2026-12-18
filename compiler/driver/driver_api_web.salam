@@ -198,6 +198,13 @@ func serve_index_wants_spa(dir: str): bool:
     ret str.Contains(text, co.ROUTER_HISTORY_META)
 end
 
+func page_html_path(opt: Dr, mod: str, multi: bool): str:
+    if opt.ssr:
+        ret k_ssr_shell
+    end
+    ret not multi and str.Len(opt.output) > 0 ? opt.output : mod + ".html"
+end
+
 pub func Js(opt &: Dr): int:
     mut lgr := lg.New(opt.log_level, resolve_color(opt.color))
     mut module := ""
@@ -211,8 +218,9 @@ pub func Js(opt &: Dr): int:
         output = module + ".js"
     end
     minify_ws := not opt.no_minify
+    wrapped := store_wrap(opt, text, minify_ws)
     if ends_with_ci(output, ".html") or ends_with_ci(output, ".htm"):
-        page := js_html_page(module, text, minify_ws)
+        page := js_html_page(module, wrapped, minify_ws)
         if not write_file(lgr, output, page):
             ret 2
         end
@@ -223,7 +231,7 @@ pub func Js(opt &: Dr): int:
             co.Format1(i18.Tr("built self-contained page: %s"), co.ArgStr(output))
         )
     else:
-        if not write_file(lgr, output, text):
+        if not write_file(lgr, output, wrapped):
             ret 2
         end
         lg.Log(
@@ -446,6 +454,7 @@ pub func LayoutBuild(opt &: Dr): int:
             end
             r.js = str.Len(r.js) > 0 ? r.js + "\n;" + k_embed_js : k_embed_js
         end
+        r.js = store_wrap(opt, r.js, minify_ws)
         modules.Push(page_stem_of(path))
         htmls.Push(r.html)
         csss.Push(r.css)
@@ -502,13 +511,14 @@ pub func LayoutBuild(opt &: Dr): int:
         r.viewport = viewports.Get(oi)
         r.body_attr = body_attrs.Get(oi)
         r.router = routers.Get(oi)
-        mut html_path := mod + ".html"
-        if not multi and str.Len(opt.output) > 0:
-            html_path = opt.output
+        html_path := page_html_path(opt, mod, multi)
+        pwa := pwa_mode(opt, multi)
+        if pwa == 1:
+            pwa_page(r, minify_ws)
         end
-        if opt.ssr:
-            html_path = k_ssr_shell
-        end
+        mut pwa_root := "."
+        mut pwa_built := Vector {} as Vector<str>
+        defer pwa_built.Free()
         if not multi and not opt.ssr and not write_spa_files(lgr, html_path):
             rc = 2
         end
@@ -558,6 +568,9 @@ pub func LayoutBuild(opt &: Dr): int:
                 if str.Len(asset_dir) > 0 and os.MkdirAll(asset_dir) != 0:
                     rc = 2
                 end
+                if str.Len(asset_dir) > 0:
+                    pwa_root = asset_dir
+                end
             end
             if not write_file(
                 lgr, html_path, lo.Document(r, false, doc_css, doc_js, minify_ws)
@@ -584,7 +597,13 @@ pub func LayoutBuild(opt &: Dr): int:
             ):
                 rc = 2
             end
+            each asset in [css_href, js_href]:
+                if str.Len(asset) > 0:
+                    pwa_built.Push(join_path2(pwa_root, asset))
+                end
+            end
             repeat chunk_names.Len() in ci2:
+                pwa_built.Push(join_path2(pwa_root, chunk_names.Get(ci2)))
                 if not write_file(
                     lgr, join_path2(str.Len(asset_dir) > 0 ? asset_dir : ".", chunk_names.Get(ci2)), chunk_texts.Get(ci2)
                 ):
@@ -598,6 +617,12 @@ pub func LayoutBuild(opt &: Dr): int:
                 write_route_pages(lgr, html_path)
             end
         end
+        if pwa != 0 and rc == 0 and not pwa_write(lgr, opt, pwa, r, html_path, pwa_root, pwa_built):
+            rc = 2
+        end
+    end
+    if not multi:
+        pwa_left_behind(lgr, opt)
     end
     if multi and not opt.inline_mode:
         if str.Len(mcss) > 0:
@@ -798,6 +823,7 @@ pub func Web(opt &: Dr): int:
         lo.Minify(r, true)
     end
     if rc == 0:
+        r.js = store_wrap(opt, r.js, minify_ws)
         mod := page_stem_of(path)
         mut html_path := opt.output
         if str.Len(html_path) == 0:

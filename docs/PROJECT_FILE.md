@@ -15,7 +15,7 @@ except `--sign`, which also reads the `salam.toml` next to that file.
 | `[package]`                  | `name`, `version`, `salam` (oldest compiler, such as `">=0.7.0"`), `kind` (`"lib"` builds a shared library) | the package manager and `salam build`; see [PACKAGES.md](PACKAGES.md) |
 | `[lib]`                      | `export_pub`                                                                                                | library builds                                                        |
 | `[project]`                  | `type` (`cli`, `http`, `dsl`), `platforms`, `web` (`static`, `spa`, `ssr`)                                  | `salam build`, `run` and `check`                                      |
-| `[web]`                      | `router` (`history`, `hash`), `base`, `server`                                                              | page builds of a project folder                                       |
+| `[web]`                      | `router` (`history`, `hash`), `base`, `server`, `storage`, `pwa` and its keys                               | page builds of a project folder                                       |
 | `[lint]`                     | `max_elements`, `max_depth`, `max_handler`, `max_props`                                                     | page builds of a project folder                                       |
 | `[design]`                   | `design`                                                                                                    | page builds                                                           |
 | `[format]`                   | `line-width`                                                                                                | `salam format` and editor formatting                                  |
@@ -43,6 +43,46 @@ value; see [design/APP_SHAPE.md](design/APP_SHAPE.md).
 
 `mode` and `base` in `page:` still work. When `page:` sets a `mode` that differs from
 `router`, the build stops with E264.
+
+### Files larger than localStorage
+
+`storage = "indexeddb"` lets the files under `/salamfs` grow past the roughly
+5 MB of `localStorage`: a file over 256 KB, or one that does not fit, goes to
+IndexedDB. Files that are already saved stay where they are until the program
+writes them again. The program starts after the stored files are in memory, and
+large files are written just after the call returns (`web.storage` has
+`Flush`). Without the key the output is the same as before. Taking the key away
+hides the files in IndexedDB but does not delete them.
+
+### An installable app
+
+`pwa = true` makes `salam build --platform=web` write `manifest.webmanifest`
+and the service worker `sw.js` next to the page. The name, icon, description,
+orientation and category come from `[app]`.
+
+| key                | meaning                                                                                |
+| ------------------ | -------------------------------------------------------------------------------------- |
+| `pwa`              | `true` writes the manifest and the worker, `false` removes them from browsers          |
+| `short_name`       | the name under the icon; the app name by default                                       |
+| `theme_color`      | the color of the window frame                                                          |
+| `background_color` | the color shown while the app starts; `splash_color` of `[app]` by default             |
+| `display`          | `standalone` (the default), `fullscreen`, `minimal-ui` or `browser`                    |
+| `shortcuts`        | a table of names and paths for the menu of the icon                                    |
+| `share_target`     | the path that receives a shared `title`, `text` and `url` as query parameters          |
+| `precache`         | more files or folders of the output to save for offline use                            |
+| `offline`          | a path to show when a page that was not saved is opened offline                        |
+
+The worker saves the pages, scripts and styles of the build. With a connection
+every page still comes from the network, so a visitor never gets an old page
+from a working server. Without one, or when the server takes over 5 seconds,
+the saved copy is shown. A new build is saved in the background and used once
+all tabs are closed, or at once through `web.pwa`. Server functions and other
+requests are never saved. The development server never installs a worker.
+
+To stop, write `pwa = false` and publish: `sw.js` then removes itself and the
+saved files from each browser that visits. Keep it published for some months.
+When only the key is taken out, browsers that have the app keep the old worker,
+and the build warns while `sw.js` is still in the folder.
 
 ## [lint]
 

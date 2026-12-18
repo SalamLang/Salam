@@ -1037,6 +1037,166 @@ step test prog/silent_test.salam --format=json
 echo "256 failures: exit $?"
 step test prog/reset_test.salam prog/wanted_test.salam prog/golden.salam --no-parallel
 step run prog/silent_test.salam
+mkdir "$work/more" && cd "$work/more" || exit 1
+mkdir inc inc/lib kid sub none
+cat >inc/lib/h.salam <<'EOT'
+import testing
+
+include deep "deep.salam"
+
+pub func Half(n: int): int:
+    ret deep.Twice(n) / 4
+end
+
+pub func test_hidden():
+    testing.AssertEqInt(1, 2)
+end
+
+pub func test_by_hand():
+    testing.AssertEqInt(1, 1)
+end
+
+pub func bench_hidden():
+    _x := Half(8)
+end
+EOT
+printf 'import testing\n\npub func Twice(n: int): int:\n    ret n * 2\nend\n\npub func test_deep():\n    testing.AssertEqInt(Twice(1), 2)\nend\n' >inc/lib/deep.salam
+printf 'include h "@/lib/h.salam"\n\nfunc test_half():\n    testing.AssertEqInt(h.Half(8), 4)\n    h.test_by_hand()\nend\n' >inc/a_test.salam
+printf 'include h "lib/h"\n\nfunc test_again():\n    testing.AssertEqInt(h.Half(4), 2)\nend\n' >inc/b_test.salam
+cat >inc/lib/fa.salam <<'EOT'
+واردسازی آزمایش
+
+همگانی تابع دوبرابر(ن: صحیح): صحیح:
+    برگشت ن * ۲
+پایان
+
+همگانی تابع آزمون پنهان():
+    آزمایش.ادعای برابری عدد(۱، ۲)
+پایان
+EOT
+cat >inc/fa_test.salam <<'EOT'
+فراخوانی ابزار "lib/fa.salam"
+
+تابع آزمون دوبرابر():
+    آزمایش.ادعای برابری عدد(ابزار.دوبرابر(۲)، ۴)
+پایان
+EOT
+printf 'import testing\n\npub func test_by_hand():\n    testing.AssertEqInt(1, 2)\nend\n' >inc/lib/twin.salam
+cat >inc/c_test.salam <<'EOT'
+include h "lib/h.salam"
+include twin "lib/twin.salam"
+
+func test_one_of_two():
+    h.test_by_hand()
+    if SALAM_OS_WASM:
+        h.test_hidden()
+        twin.test_by_hand()
+    end
+end
+EOT
+step test inc/a_test.salam inc/b_test.salam
+step test inc/c_test.salam
+step test inc/a_test.salam --backend=vm --run=test_hidden
+step test inc/a_test.salam inc/lib/h.salam
+step test inc/b_test.salam --bench
+step test inc/fa_test.salam --error-lang=fa
+for k in json junit teamcity; do
+    echo "== the warning beside $k"
+    "$salam" test inc/a_test.salam "--format=$k" 2>&1 >/dev/null | sed -e "s|$real/||g" -e "s|$work/||g"
+done
+printf 'import testing\n\nfunc main:\n    testing.AssertEq(1, 2)\n    testing.Reset()\n    testing.AssertEq(3, 4)\nend\n' >kid/kid.salam
+"$salam" build kid/kid.salam "--output=$work/more/kid/kid.exe" >/dev/null 2>&1
+KID="$work/more/kid/kid.exe"
+export KID
+cat >kid/parent_test.salam <<'EOT'
+import os
+import os.process
+
+func main:
+    mut cmd := process.NewCommand(os.Env("KID"))
+    r := process.RunCommand(cmd, "", 60000)
+    cmd.Free()
+    println r.stderr.Trim()
+end
+EOT
+cat >kid/both_test.salam <<'EOT'
+import os
+import os.process
+import testing
+
+func main:
+    testing.AssertEq(5, 6)
+    mut cmd := process.NewCommand(os.Env("KID"))
+    r := process.RunCommand(cmd, "", 60000)
+    cmd.Free()
+    println r.stderr.Trim()
+end
+EOT
+cat >kid/reset_test.salam <<'EOT'
+import os
+import os.process
+import testing
+
+func main:
+    mut cmd := process.NewCommand(os.Env("KID"))
+    r := process.RunCommand(cmd, "", 60000)
+    cmd.Free()
+    println r.stderr.Trim()
+    testing.AssertEq(5, 6)
+    testing.Reset()
+end
+EOT
+for b in native c vm tree; do
+    step test kid --verbose --no-parallel "--backend=$b"
+done
+cat >sub/sub_test.salam <<'EOT'
+import testing
+
+func pop_empty():
+    mut v := Vector {} as Vector<int>
+    defer v.Free()
+    _x := v.Pop()
+end
+
+func test_later_crash():
+    testing.Run("row", (): testing.ExpectPanic() end)
+    pop_empty()
+end
+
+func test_crash_inside():
+    testing.Run("row", ():
+        testing.ExpectPanic()
+        pop_empty()
+    end)
+    testing.AssertEqInt(1, 2)
+end
+
+func test_last():
+    testing.ExpectPanic()
+    testing.Run("row", (): pop_empty() end)
+end
+EOT
+for b in native c vm tree; do
+    step test sub --verbose "--backend=$b"
+done
+cat >sub/fa_test.salam <<'EOT'
+واردسازی آزمایش
+
+تابع آزمون زیر():
+    آزمایش.اجرای زیرآزمون("ردیف"، (): آزمایش.انتظار خطای مرگبار() پایان)
+پایان
+EOT
+step test sub/fa_test.salam --error-lang=fa
+printf 'pub func Two(): int:\n    ret 2\nend\n' >none/two_test.salam
+printf 'func test_one():\n    testing.AssertEqInt(1, 1)\nend\n' >none/one_test.salam
+step test inc/lib/h.salam --format=json --report=no/such/dir.tsv
+for k in json junit; do
+    step test none/two_test.salam "--format=$k"
+    step test none/one_test.salam "--format=$k" --run=nosuch
+    step test none/one_test.salam "--format=$k" --fuzz=nosuch
+    step test none/one_test.salam "--format=$k" --bench
+    step test none/one_test.salam "--format=$k" --report=no/such/dir.tsv
+done
 cd "$work" || exit 1
 echo "== test --help"
 "$salam" test --help >"$work/out.txt" 2>&1

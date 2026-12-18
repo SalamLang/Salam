@@ -1866,6 +1866,10 @@ func status_failed(st: process.Status): bool:
     ret st.signaled or st.code != 0
 end
 
+func ended_with(st: process.Status, want: int): bool:
+    ret (st.signaled ? 128 + st.signal : st.code) == want
+end
+
 func status_reason(st: process.Status): str:
     if st.signaled:
         ret "killed by signal " + conv.FormatInt(st.signal as i64)
@@ -2704,6 +2708,96 @@ func check_compile_output(ex: Expectations, text: str): CheckResult:
     ret r
 end
 
+func open_failures(out: str, first &: str): str:
+    mark := "##teamcity[message text='assertion' "
+    if not str.Contains(out, mark):
+        ret ""
+    end
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    mut found := ""
+    each line in lines:
+        if str.Contains(line, mark):
+            at := str.IndexOf(line, mark)
+            mut m := TcMsg {}
+            _ok := tc_parse(str.Substr(line, at, str.Len(line) - at), m)
+            if str.Len(found) == 0:
+                first = m.message
+            end
+            found = found + (str.Len(found) > 0 ? "\n" : "") + m.details
+        else str.Contains(line, "##teamcity[testStarted ") or str.Contains(line, "##teamcity[testFinished "):
+            found = ""
+            first = ""
+        end
+    end
+    ret found
+end
+
+func add_cut_test(teamcity: bool, name: str, why: str, out: str, b &: str.StringBuilder):
+    if not teamcity:
+        str.BufAppend(b, "--- FAIL: " + name + " (" + why + ")\n")
+        ret
+    end
+    mut first := ""
+    found := open_failures(out, first)
+    shown := str.Len(found) > 0 ? first : why
+    more := str.Len(found) > 0 ? "' details='" + tc_value(found + "\n" + why) : ""
+    str.BufAppend(
+        b,
+        "##teamcity[testFailed name='" + tc_value(name) + "' message='" + tc_value(shown) + more +
+            "']\n"
+    )
+    str.BufAppend(b, "##teamcity[testFinished name='" + tc_value(name) + "']\n")
+end
+
+func marker_at(line: str, teamcity: bool, tf: TestFile): int:
+    if teamcity:
+        each kind in ["assertion'", "expect panic'", "expect panic only'", "expect panic off'"]:
+            k := str.IndexOf(line, "##teamcity[message text='" + kind)
+            if k >= 0:
+                ret k
+            end
+        end
+        ret -1
+    end
+    each head in ["--- EXPECT PANIC ONLY: ", "--- EXPECT PANIC OFF: ", "--- EXPECT PANIC: "]:
+        k := str.IndexOf(line, head)
+        if k >= 0:
+            from := k + str.Len(head)
+            rest := str.TrimRight(str.Substr(line, from, str.Len(line) - from))
+            each f in tf.fns:
+                if str.Equals(rest, f.name) or str.StartsWith(rest, f.name + "/"):
+                    ret k
+                end
+            end
+        end
+    end
+    ret -1
+end
+
+func hide_markers(out: str, teamcity: bool, tf: TestFile): str:
+    if not str.Contains(out, teamcity ? "##teamcity[message text='" : "--- EXPECT PANIC"):
+        ret str.Clone(out)
+    end
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    repeat lines.Len() in i:
+        line := lines.Get(i)
+        k := marker_at(line, teamcity, tf)
+        if k >= 0:
+            str.BufAppend(b, str.Substr(line, 0, k))
+        else:
+            str.BufAppend(b, line)
+            if i + 1 < lines.Len():
+                str.BufAppend(b, "\n")
+            end
+        end
+    end
+    ret str.BufStr(b)
+end
+
 func print_teamcity_fail(path: str, name: str, reason: str, detail: str):
     println "##teamcity[testFailed name='" + tc_value(name) + "' message='" + tc_value(reason) +
         "' details='" + tc_value(detail) + "']"
@@ -2764,14 +2858,13 @@ func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
     asserted := fr.asserted and not golden_on and want <= 0
     mut ended_well := res.started and not res.timed_out
     if want >= 0:
-        ended_well = ended_well and not res.status.signaled and res.status.code == want
+        ended_well = ended_well and ended_with(res.status, want)
     else not golden_on:
         ended_well = ended_well and not status_failed(res.status)
     else:
         kept := os.ReadFile(golden) + (err_on ? os.ReadFile(err_file) : "")
-        crashed := res.status.signaled or
-            (status_failed(res.status) and records_crash(res.stdout + res.stderr))
-        bad_end = crashed and not records_crash(kept)
+        crashed := res.status.signaled or records_crash(res.stdout + res.stderr)
+        bad_end = status_failed(res.status) and not (crashed and records_crash(kept))
         ended_well = ended_well and not bad_end
     end
     update := opt.test_update and ended_well and not asserted
@@ -2827,13 +2920,18 @@ func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
         failed++
         reason = "could not start"
     else want >= 0:
-        if res.status.signaled or res.status.code != want:
+        if not ended_with(res.status, want):
             failed++
             reason = status_reason(res.status) + ", want " + conv.FormatInt(want as i64)
         end
     else bad_end or (not golden_on and status_failed(res.status)):
         failed++
         reason = status_reason(res.status)
+        if bad_end and not res.status.signaled:
+            code := conv.FormatInt(res.status.code as i64)
+            reason += ", want 0"
+            detail = detail + "  if " + code + " is right, write it in " + base_of(path) + ".exit\n"
+        end
     end
     if asserted and str.Len(reason) == 0:
         failed++
@@ -3385,18 +3483,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
                     str.BufAppend(all_out, "--- PASS: " + name + "\n")
                 end
             else:
-                if teamcity:
-                    str.BufAppend(
-                        all_out,
-                        "##teamcity[testFailed name='" + tc_value(name) + "' message='" +
-                            tc_value(why) + "']\n"
-                    )
-                    str.BufAppend(
-                        all_out, "##teamcity[testFinished name='" + tc_value(name) + "']\n"
-                    )
-                else:
-                    str.BufAppend(all_out, "--- FAIL: " + name + " (" + why + ")\n")
-                end
+                add_cut_test(teamcity, name, why, res.stdout, all_out)
                 crashed++
             end
             if count > 1 and not expected:
@@ -3454,18 +3541,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
             if str.Len(gone) > 0:
                 why := crash_text(res)
                 input_saved = fuzz_save_input(path, gone, opt.test_fuzz_input, false, all_out)
-                if teamcity:
-                    str.BufAppend(
-                        all_out,
-                        "##teamcity[testFailed name='" + tc_value(gone) + "' message='" +
-                            tc_value(why) + "']\n"
-                    )
-                    str.BufAppend(
-                        all_out, "##teamcity[testFinished name='" + tc_value(gone) + "']\n"
-                    )
-                else:
-                    str.BufAppend(all_out, "--- FAIL: " + gone + " (" + why + ")\n")
-                end
+                add_cut_test(teamcity, gone, why, res.stdout, all_out)
                 crashed++
                 bad_tests++
             end
@@ -3477,18 +3553,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
                 if fuzzing and timed_out and not dev_stopped():
                     input_saved = fuzz_save_input(path, still, opt.test_fuzz_input, true, all_out)
                 end
-                if teamcity:
-                    str.BufAppend(
-                        all_out,
-                        "##teamcity[testFailed name='" + tc_value(still) + "' message='" + why +
-                            "']\n"
-                    )
-                    str.BufAppend(
-                        all_out, "##teamcity[testFinished name='" + tc_value(still) + "']\n"
-                    )
-                else:
-                    str.BufAppend(all_out, "--- FAIL: " + still + " (" + why + ")\n")
-                end
+                add_cut_test(teamcity, still, why, res.stdout, all_out)
                 bad_tests++
             end
         end
@@ -3503,7 +3568,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
     if fuzzing and input_saved:
         _rmf := os.Remove(opt.test_fuzz_input)
     end
-    out_text := str.BufStr(all_out)
+    out_text := hide_markers(str.BufStr(all_out), teamcity, tf)
     err_text := str.BufStr(all_err)
     c := check_script_output(ex, path, out_text, err_text)
     want := expected_exit(ex)
@@ -3569,7 +3634,11 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
         if teamcity:
             named := file_failed and str.Equals(reason, "tests failed") and loose_failed(out_text)
             if not named and (file_failed or str.Len(c.detail) > 0 or (crashed == 0 and bad_tests == 0)):
-                print_teamcity_fail(path, pth.PathBase(path), reason, c.detail)
+                mut first := ""
+                found := open_failures(res.stdout, first)
+                lead := bad_tests == 0 ? found : ""
+                gap := str.Len(lead) > 0 and str.Len(c.detail) > 0 ? "\n" : ""
+                print_teamcity_fail(path, pth.PathBase(path), reason, lead + gap + c.detail)
             end
         else:
             if str.Len(c.detail) > 0:

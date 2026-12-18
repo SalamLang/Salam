@@ -1,6 +1,5 @@
 package ir.salamlang.host
 
-import android.app.Activity
 import android.content.pm.PackageManager
 import android.media.midi.MidiDevice
 import android.media.midi.MidiDeviceInfo

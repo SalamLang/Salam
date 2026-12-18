@@ -1,0 +1,271 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import audio.opus
+import math
+import mem
+import testing
+
+struct Heard:
+    pub pcm: Vector<i16> = Vector {}
+    pub bytes: int = 0
+    pub empty: int = 0
+    pub silk: int = 0
+    pub hybrid: int = 0
+    pub celt: int = 0
+end
+
+func voice(rate: int, channels: int, n: int): Vector<i16>:
+    mut out := Vector {} as Vector<i16>
+    mut a1 := 0.0
+    mut a2 := 0.0
+    mut b1 := 0.0
+    mut b2 := 0.0
+    mut phase := 0.0
+    f1 := 2.0 * math.Cos(2.0 * math.PI * 600.0 / (rate as f64)) * 0.97
+    f2 := 2.0 * math.Cos(2.0 * math.PI * 1700.0 / (rate as f64)) * 0.96
+    repeat n in i:
+        t := (i as f64) / (rate as f64)
+        phase += (120.0 + 15.0 * math.Sin(9.0 * t)) / (rate as f64)
+        mut x := 0.0
+        if phase >= 1.0:
+            phase--
+            x = 2400.0
+        end
+        a := x + f1 * a1 - 0.9409 * a2
+        a2 = a1
+        a1 = a
+        b := a + f2 * b1 - 0.9216 * b2
+        b2 = b1
+        b1 = b
+        repeat channels in c:
+            out.Push((b * (0.6 - 0.2 * (c as f64))) as i16)
+        end
+    end
+    ret out
+end
+
+func syllables(pcm &: Vector<i16>, size: int):
+    repeat pcm.Len() in i:
+        g := math.Sin(math.PI * ((i % size) as f64) / (size as f64))
+        pcm[i] = ((pcm[i] as f64) * g) as i16
+    end
+end
+
+func silence(n: int): Vector<i16>:
+    mut out := Vector {} as Vector<i16>
+    repeat n:
+        out.Push(0 as i16)
+    end
+    ret out
+end
+
+func part(all: Vector<i16>, at: int, n: int): Vector<i16>:
+    mut out := Vector {} as Vector<i16>
+    repeat n in i:
+        out.Push(all[at + i])
+    end
+    ret out
+end
+
+func quality(want: Vector<i16>, got: Vector<i16>, delay: int, first: int): f64:
+    mut signal := 0.0
+    mut error := 0.0
+    mut i := first
+    until i < want.Len() and i + delay < got.Len():
+        a := want[i] as f64
+        d := a - (got[i + delay] as f64)
+        signal += a * a
+        error += d * d
+        i++
+    end
+    ret 10.0 * math.Log10(signal / (error + 1.0))
+end
+
+func take(all &: Vector<i16>, some: Vector<i16>):
+    each s in some:
+        all.Push(s)
+    end
+    some.Free()
+end
+
+func count(h &: Heard, p: void*, n: int):
+    mut info := opus.PacketInfo {}
+    testing.AssertTrue(opus.ParsePacket(p, n, info))
+    if info.mode == opus.ModeSilk:
+        h.silk++
+    else info.mode == opus.ModeHybrid:
+        h.hybrid++
+    else:
+        h.celt++
+    end
+end
+
+func call(e &: opus.Encoder, pcm: Vector<i16>, lost: int, repair: bool): Heard:
+    mut h := Heard {}
+    mut d := opus.NewDecoder(e.rate, e.channels)
+    size := e.FrameSamples() * e.channels
+    mut missing := false
+    mut k := 0
+    until (k + 1) * size <= pcm.Len():
+        block := part(pcm, k * size, size)
+        mut ok := false
+        packet := e.Encode(block, ok)
+        testing.AssertTrue(ok)
+        count(h, packet.data, packet.len)
+        h.bytes += packet.len
+        if packet.len == 1:
+            h.empty++
+        end
+        gone := lost > 0 and k % lost == lost - 1
+        if missing:
+            if repair:
+                take(h.pcm, d.DecodeFEC(packet.data, packet.len, e.FrameSamples(), ok))
+            else:
+                take(h.pcm, d.DecodeLost(e.FrameSamples()))
+            end
+        end
+        if not gone:
+            take(h.pcm, d.Decode(packet.data, packet.len, ok))
+            testing.AssertTrue(ok)
+            if lost == 0:
+                testing.AssertTrue(d.FinalRange() == e.FinalRange())
+            end
+        end
+        missing = gone
+        mem.Free(packet.data)
+        block.Free()
+        k++
+    end
+    d.Free()
+    ret h
+end
+
+func shown(name: str, h: Heard, value: f64, least: f64):
+    testing.AssertMsg(value > least, name + " quality " + value)
+    println name, "silk", h.silk, "hybrid", h.hybrid, "celt", h.celt, value > least
+end
+
+func trip(name: str, rate: int, channels: int, bitrate: int, ms: f64, vbr: bool, least: f64):
+    mut e := opus.NewEncoder(rate, channels)
+    testing.AssertTrue(e.SetApplication(opus.AppVoice))
+    e.SetSignal(opus.SignalVoice)
+    testing.AssertTrue(e.SetFrame(ms))
+    e.SetBitrate(bitrate)
+    e.SetVBR(vbr)
+    pcm := voice(rate, channels, rate * 3 / 5)
+    mut h := call(e, pcm, 0, false)
+    size := e.FrameSamples() * channels
+    if not vbr:
+        testing.AssertEqInt(h.bytes % (pcm.Len() / size), 0)
+    end
+    shown(name, h, quality(pcm, h.pcm, e.Delay() * channels, rate / 10 * channels), least)
+    h.pcm.Free()
+    pcm.Free()
+    e.Free()
+end
+
+func main: int:
+    println "speech"
+    each rate in [8000, 12000, 16000]:
+        trip("at " + rate, rate, 1, 20000, 20.0, true, 5.0)
+    end
+    trip("stereo at 16000", 16000, 2, 36000, 20.0, true, 5.0)
+    trip("constant rate", 16000, 1, 20000, 20.0, false, 5.0)
+    each ms in [10.0, 40.0, 60.0]:
+        trip("" + ms + " ms", 16000, 1, 20000, ms, true, 5.0)
+    end
+
+    println "speech with the high notes"
+    trip("at 24000", 24000, 1, 28000, 20.0, true, 5.0)
+    trip("at 48000", 48000, 1, 32000, 20.0, true, 5.0)
+    trip("stereo at 48000", 48000, 2, 48000, 20.0, true, 5.0)
+    trip("40 ms", 48000, 1, 32000, 40.0, true, 5.0)
+    trip("constant rate 10 ms", 48000, 1, 32000, 10.0, false, 5.0)
+
+    println "what the sound is for"
+    pcm := voice(48000, 1, 28800)
+    mut e := opus.NewEncoder(48000, 1)
+    testing.AssertEqInt(e.Delay(), 312)
+    testing.AssertFalse(e.SetApplication(-1))
+    testing.AssertFalse(e.SetApplication(3))
+    testing.AssertTrue(e.SetApplication(opus.AppLowDelay))
+    testing.AssertEqInt(e.Delay(), 120)
+    e.SetBitrate(16000)
+    mut h := call(e, pcm, 0, false)
+    println "low delay", h.silk, h.hybrid, h.celt
+    testing.AssertFalse(e.SetApplication(opus.AppAudio))
+    testing.AssertTrue(e.SetApplication(opus.AppLowDelay))
+    e.Reset()
+    testing.AssertTrue(e.SetApplication(opus.AppAudio))
+    h.pcm.Free()
+    each kind in [opus.SignalAuto, opus.SignalVoice, opus.SignalMusic]:
+        e.Reset()
+        e.SetSignal(kind)
+        e.SetBitrate(32000)
+        h = call(e, pcm, 0, false)
+        println "signal", kind, h.silk, h.hybrid, h.celt
+        h.pcm.Free()
+    end
+    e.Free()
+
+    println "the bit rate changes the mode"
+    mut v := opus.NewEncoder(48000, 1)
+    v.SetApplication(opus.AppVoice)
+    each bitrate in [12000, 96000, 24000, 12000, 128000]:
+        v.SetBitrate(bitrate)
+        h = call(v, pcm, 0, false)
+        println bitrate, h.silk, h.hybrid, h.celt
+        h.pcm.Free()
+    end
+    v.Free()
+
+    println "lost packets"
+    mut talk := voice(16000, 1, 16000)
+    syllables(talk, 1777)
+    mut scores := Vector {} as Vector<f64>
+    each repair in [false, true]:
+        mut s := opus.NewEncoder(16000, 1)
+        s.SetApplication(opus.AppVoice)
+        s.SetBitrate(24000)
+        s.SetLoss(20)
+        s.SetFEC(true)
+        h = call(s, talk, 5, repair)
+        scores.Push(quality(talk, h.pcm, s.Delay(), 1600))
+        h.pcm.Free()
+        s.Free()
+    end
+    testing.AssertMsg(scores[1] > scores[0] + 2.0, "repair " + scores[0] + " " + scores[1])
+    println "the copies help", scores[1] > scores[0] + 2.0
+    scores.Free()
+
+    println "silence"
+    quiet := silence(32000)
+    each rest in [false, true]:
+        mut s := opus.NewEncoder(16000, 1)
+        s.SetApplication(opus.AppVoice)
+        s.SetDTX(rest)
+        s.SetBitrate(16000)
+        h = call(s, quiet, 0, false)
+        println "rests", rest, "empty packets", h.empty
+        h.pcm.Free()
+        s.Free()
+    end
+
+    each a in [pcm, talk, quiet]:
+        a.Free()
+    end
+    ret testing.Summary()
+end

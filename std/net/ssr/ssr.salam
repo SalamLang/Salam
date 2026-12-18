@@ -78,6 +78,8 @@ mut _max_body := _DEFAULT_MAX_BODY
 mut _ttl := _DEFAULT_TTL
 
 mut _static_dir := ""
+mut _hdr_names := Vector {} as Vector<str>
+mut _hdr_values := Vector {} as Vector<str>
 
 mut _render_fn := 0 as i64
 
@@ -439,7 +441,7 @@ func _hidden_or_bad(rel: str): bool:
     mut k := 0
     until k < segs.Len():
         s := segs.Get(k)
-        if s == "..": bad = true end
+        if s == ".." or s == "_headers": bad = true end
         if s.Len() > 0 and str.StartsWith(s, "."): bad = true end
         k++
     end
@@ -696,6 +698,49 @@ func _has_ext(path: str): bool:
     ret false
 end
 
+func _is_hex(b: int): bool:
+    ret (b >= 48 and b <= 57) or (b >= 97 and b <= 102) or (b >= 65 and b <= 70)
+end
+
+func _hashed_name(path: str): bool:
+    p := (path as void*) as u8*
+    n := path.Len()
+    mut start := 0
+    mut i := 0
+    until i < n:
+        if p[i] as int == 47: start = i + 1 end
+        i++
+    end
+    mut seg := start
+    mut first := true
+    mut k := start
+    until k <= n:
+        if k == n or p[k] as int == 46:
+            len := k - seg
+            if not first and k < n and len >= 8 and len <= 64:
+                mut hex := true
+                mut digit := false
+                mut j := seg
+                until j < k:
+                    b := p[j] as int
+                    if not _is_hex(b): hex = false end
+                    if b >= 48 and b <= 57: digit = true end
+                    j++
+                end
+                if hex and digit: ret true end
+            end
+            first = false
+            seg = k + 1
+        end
+        k++
+    end
+    ret false
+end
+
+func _long_lived(path: str): bool:
+    ret str.StartsWith(path, "/assets/") or _hashed_name(path)
+end
+
 func _serve_static(c: i64): bool:
     if _static_dir.Len() == 0: ret false end
     path := http.Path(c)
@@ -759,7 +804,11 @@ func _serve_static(c: i64): bool:
         _free(plain)
     end
     http.SetHeader(c, "ETag", http.Own(c, etag))
-    http.SetHeader(c, "Cache-Control", "public, max-age=0, must-revalidate")
+    if _long_lived(path):
+        http.SetHeader(c, "Cache-Control", "public, max-age=31536000, immutable")
+    else:
+        http.SetHeader(c, "Cache-Control", "public, max-age=0, must-revalidate")
+    end
     if _etag_matches(http.Header(c, "If-None-Match"), etag):
         http.SetStatus(c, 304)
         http.Text(c, "")
@@ -826,6 +875,14 @@ func _px_serve(c: i64, hit: int, path: str):
     end
 end
 
+func _apply_headers(c: i64):
+    mut i := 0
+    until i < _hdr_names.Len():
+        http.SetHeader(c, _hdr_names.Get(i), _hdr_values.Get(i))
+        i++
+    end
+end
+
 func _fallback(c: i64):
     method := http.Method(c)
     path := http.Path(c)
@@ -840,6 +897,7 @@ func _fallback(c: i64):
         ret
     end
     if method == "GET" or method == "HEAD":
+        _apply_headers(c)
         if _serve_static(c): ret end
         if _render_fn != (0 as i64):
             budget := rendergate.Budget()
@@ -988,6 +1046,40 @@ end
 @fa "تنظیم عمر توکن"
 pub func SetTokenTtl(seconds: int):
     _ttl = seconds
+end
+
+@en "SetHeaders"
+@fa "تنظیم سرصفحه ها"
+pub func SetHeaders(text: str):
+    mut lines := text.Split("\n")
+    mut i := 0
+    until i < lines.Len():
+        line := lines.Get(i).Trim()
+        at := line.Find(":")
+        if line.Len() > 0 and not str.StartsWith(line, "#") and at > 0:
+            name := line.Substr(0, at).Trim()
+            value := line.Substr(at + 1, line.Len() - at - 1).Trim()
+            if name.Len() > 0 and value.Len() > 0 and name.Find(" ") < 0:
+                _hdr_names.Push(str.Clone(name))
+                _hdr_values.Push(str.Clone(value))
+            end
+            _free(name)
+            _free(value)
+        end
+        _free(line)
+        i++
+    end
+    _free_all(lines)
+end
+
+@en "LoadHeaders"
+@fa "بارگذاری سرصفحه ها"
+pub func LoadHeaders(path: str): bool:
+    if not os.Exists(path) or os.IsDir(path): ret false end
+    text := io.ReadFile(path)
+    SetHeaders(text)
+    _free(text)
+    ret true
 end
 
 @en "SetStaticDir"

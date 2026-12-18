@@ -91,6 +91,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- JavaScript output keeps the parentheses around an operand that is itself an expression: the shift count in `v >> (c ? 1 : 2)` and `v <<= c ? 1 : 2`, a 64-bit remainder in `w * (w % 7)`, a ternary that is cast to `bool` or from a `bool` or `uchar`, a 64-bit loop step, the argument of `concat`, and the operands of host calls such as `strcmp`. Before, these gave wrong results with no error (`1000 >> (n == 2 ? 1 : 2)` gave 2, not 250) or stopped the script.
 - `salam build --emit-c` no longer looks for, downloads or compiles the C libraries a program links, since it only writes C files. This stopped an Android app with SQLite from building on Windows.
 - `archive`, `compress` and `image` open files with Persian or other non-ANSI names on Windows; before, reading `نشان.png` failed there.
 - A function that returns its `str` parameter on some paths and new text on the others counts as returning new text for its callers too: before, they did not free the result. A variable that is overwritten with new text and then passed to such a function can be E345 now, as it already was for functions that always return new text. Keep the new text in its own variable. Part of #4453.

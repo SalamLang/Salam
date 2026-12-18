@@ -1225,6 +1225,36 @@ async function testCompilerLimits() {
   }
 }
 
+async function testLongOutput() {
+  console.log("long program output");
+  const source = [
+    "func main:",
+    '    mut line := "abcdefgh"',
+    "    repeat 17:",
+    "        line += line",
+    "    end",
+    "    repeat 6:",
+    "        println line",
+    "    end",
+    "    ret 3",
+    "end",
+    "",
+  ].join("\n");
+  const { raw } = await converse([
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { _meta: meta, name: "salam_run", arguments: { source } },
+    },
+  ]);
+  const reply = parseLines(raw)[0];
+  const data = reply?.result?.structuredContent;
+  check("a program with long output runs to its end", data?.exitCode === 3, JSON.stringify(data?.exitCode));
+  check("long output says it is truncated", data?.stdout?.startsWith("abcdefgh") && data.stdout.includes("... [truncated, more than 4174304 more bytes]"), data?.stdout?.slice(-200));
+  check("the reply to long output stays small", raw.length < 100000, String(raw.length));
+}
+
 // --- runner ------------------------------------------------------------
 
 const suites = [
@@ -1235,6 +1265,7 @@ const suites = [
   testWorkspace,
   testArguments,
   testCompilerLimits,
+  testLongOutput,
   testResources,
   testKeywords,
   testAgentTools,

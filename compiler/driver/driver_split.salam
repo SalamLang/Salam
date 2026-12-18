@@ -1,0 +1,791 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package driver
+
+import mem
+import str
+
+include co "../sal_core.salam"
+include jg "../jsgen/jsgen.salam"
+include lg "../logger.salam"
+include lo "../sal_layout/sal_layout.salam"
+include mn "../minify.salam"
+
+const K_SPL_MIN_CHUNK := 1200
+const K_SPL_MIN_TOTAL := 8000
+const K_SPL_MIN_VIEWS := 3
+
+const K_SPL_WORD := 1
+const K_SPL_SLOT := 2
+const K_SPL_VALUE := 3
+const K_SPL_PUNCT := 4
+
+const K_SPL_FIXED := 1
+const K_SPL_CHANGES := 2
+
+mut g_dr_split_want := false
+mut g_dr_split_loader := ""
+mut g_dr_chunk_names := Vector {} as Vector<str>
+mut g_dr_chunk_texts := Vector {} as Vector<str>
+
+struct SplTok:
+    pub kind: int = 0
+    pub start: int = 0
+    pub stop: int = 0
+end
+
+struct SplView:
+    pub id: int = 0
+    pub fn_at: int = 0
+    pub needs: Vector<str> = Vector {}
+    pub slots: Vector<str> = Vector {}
+    pub shared: Vector<int> = Vector {}
+end
+
+func spl_begin(want: bool):
+    g_dr_chunk_names.Clear()
+    g_dr_chunk_texts.Clear()
+    g_dr_split_loader = ""
+    g_dr_split_want = want
+end
+
+func spl_with_loader(js: str): str:
+    head := "(function(){\"use strict\";"
+    n := str.Len(head)
+    ret head + g_dr_split_loader + js.Substr(n, str.Len(js) - n)
+end
+
+func spl_string_end(js: str, n: int, from: int): int:
+    q := byte_at(js, from)
+    mut i := from + 1
+    until i < n:
+        c := byte_at(js, i)
+        if c == 92:
+            i += 2
+            continue
+        end
+        if c == 10:
+            ret -1
+        end
+        if c == q:
+            ret i + 1
+        end
+        i++
+    end
+    ret -1
+end
+
+func spl_regex_end(js: str, n: int, from: int): int:
+    mut i := from + 1
+    mut inside := false
+    until i < n:
+        c := byte_at(js, i)
+        if c == 92:
+            i += 2
+            continue
+        end
+        if c == 10:
+            ret -1
+        end
+        if c == 91:
+            inside = true
+        else c == 93:
+            inside = false
+        else c == 47 and not inside:
+            i++
+            until i < n and is_alnum(byte_at(js, i)):
+                i++
+            end
+            ret i
+        end
+        i++
+    end
+    ret -1
+end
+
+func spl_template_text(js: str, n: int, from: int, closed &: bool): int:
+    mut i := from
+    closed = false
+    until i < n:
+        c := byte_at(js, i)
+        if c == 92:
+            i += 2
+            continue
+        end
+        if c == 96:
+            closed = true
+            ret i + 1
+        end
+        if c == 36 and i + 1 < n and byte_at(js, i + 1) == 123:
+            ret i + 2
+        end
+        i++
+    end
+    ret -1
+end
+
+func spl_tokens(js: str, toks &: Vector<SplTok>): bool:
+    n := str.Len(js)
+    mut holes := Vector {} as Vector<int>
+    defer holes.Free()
+    mut depth := 0
+    mut i := 0
+    until i < n:
+        c := byte_at(js, i)
+        if js_blank(c):
+            i++
+            continue
+        end
+        if c >= 128 or c == 2:
+            ret false
+        end
+        if c == 1 or js_word_byte(c):
+            start := c == 1 ? i + 1 : i
+            mut stop := start
+            until stop < n and js_word_byte(byte_at(js, stop)):
+                stop++
+            end
+            if stop == start:
+                ret false
+            end
+            first := byte_at(js, start)
+            digit := first >= 48 and first <= 57
+            toks.Push(
+                SplTok {
+                    kind = c == 1 ? K_SPL_SLOT : (digit ? K_SPL_VALUE : K_SPL_WORD),
+                    start = start,
+                    stop = stop
+                }
+            )
+            i = stop
+            continue
+        end
+        if c == 34 or c == 39:
+            stop := spl_string_end(js, n, i)
+            if stop < 0:
+                ret false
+            end
+            toks.Push(SplTok { kind = K_SPL_VALUE, start = i, stop = stop })
+            i = stop
+            continue
+        end
+        if c == 96 or (c == 125 and depth == 0 and holes.Len() > 0):
+            if c == 125:
+                toks.Push(SplTok { kind = K_SPL_PUNCT, start = i, stop = i + 1 })
+                depth = holes.Pop()
+            end
+            mut closed := false
+            stop := spl_template_text(js, n, i + 1, closed)
+            if stop < 0:
+                ret false
+            end
+            if closed:
+                toks.Push(SplTok { kind = K_SPL_VALUE, start = i, stop = stop })
+            else:
+                toks.Push(SplTok { kind = K_SPL_PUNCT, start = stop - 1, stop = stop })
+                holes.Push(depth)
+                depth = 0
+            end
+            i = stop
+            continue
+        end
+        if c == 47:
+            next := i + 1 < n ? byte_at(js, i + 1) : 0
+            if next == 47 or next == 42:
+                ret false
+            end
+            mut value := false
+            if toks.Len() > 0:
+                last := toks.Get(toks.Len() - 1)
+                lc := byte_at(js, last.start)
+                value = last.kind != K_SPL_PUNCT or lc == 41 or lc == 93 or lc == 125
+                if last.kind == K_SPL_WORD:
+                    w := js.Substr(last.start, last.stop - last.start)
+                    if jg.KnownWord(w) and not str.Equals(w, "this"):
+                        ret false
+                    end
+                end
+            end
+            if not value:
+                stop := spl_regex_end(js, n, i)
+                if stop < 0:
+                    ret false
+                end
+                toks.Push(SplTok { kind = K_SPL_VALUE, start = i, stop = stop })
+                i = stop
+                continue
+            end
+        end
+        if c == 123:
+            depth++
+        else c == 125:
+            depth--
+            if depth < 0:
+                ret false
+            end
+        end
+        toks.Push(SplTok { kind = K_SPL_PUNCT, start = i, stop = i + 1 })
+        i++
+    end
+    ret holes.Len() == 0 and depth == 0
+end
+
+func spl_ch(js: str, toks &: Vector<SplTok>, at_index: int): int:
+    if at_index < 0 or at_index >= toks.Len():
+        ret 0
+    end
+    t := toks.Get(at_index)
+    ret t.kind == K_SPL_PUNCT ? byte_at(js, t.start) : 0
+end
+
+func spl_text(js: str, toks &: Vector<SplTok>, at_index: int): str:
+    if at_index < 0 or at_index >= toks.Len() or toks.Get(at_index).kind != K_SPL_WORD:
+        ret ""
+    end
+    t := toks.Get(at_index)
+    ret js.Substr(t.start, t.stop - t.start)
+end
+
+func spl_is(js: str, toks &: Vector<SplTok>, at_index: int, word: str): bool:
+    if at_index < 0 or at_index >= toks.Len():
+        ret false
+    end
+    t := toks.Get(at_index)
+    n := str.Len(word)
+    if t.kind != K_SPL_WORD or t.stop - t.start != n:
+        ret false
+    end
+    repeat n in i:
+        if byte_at(js, t.start + i) != byte_at(word, i):
+            ret false
+        end
+    end
+    ret true
+end
+
+func spl_opens(c: int): bool:
+    ret c == 40 or c == 91 or c == 123
+end
+
+func spl_closes(c: int): bool:
+    ret c == 41 or c == 93 or c == 125
+end
+
+func spl_params(js: str, toks &: Vector<SplTok>, first: int, names &: HashMap<str, int>): bool:
+    mut depth := 0
+    mut i := first
+    until i < toks.Len():
+        c := spl_ch(js, toks, i)
+        if spl_opens(c):
+            if i > first and (spl_ch(js, toks, i - 1) == 40 or spl_ch(js, toks, i - 1) == 44) and
+                depth == 1 and c != 40:
+                ret false
+            end
+            depth++
+        else spl_closes(c):
+            depth--
+            if depth == 0:
+                ret true
+            end
+        else depth == 1 and toks.Get(i).kind == K_SPL_WORD:
+            before := spl_ch(js, toks, i - 1)
+            if before == 40 or before == 44 or before == 46:
+                names.Put(spl_text(js, toks, i), 1)
+            end
+        end
+        i++
+    end
+    ret false
+end
+
+func spl_declared(js: str, toks &: Vector<SplTok>, from: int, names &: HashMap<str, int>): bool:
+    mut depth := 0
+    mut fresh := true
+    mut i := from
+    until i < toks.Len():
+        t := toks.Get(i)
+        if fresh:
+            if t.kind != K_SPL_WORD:
+                ret false
+            end
+            names.Put(spl_text(js, toks, i), 1)
+            fresh = false
+            i++
+            continue
+        end
+        c := spl_ch(js, toks, i)
+        if spl_opens(c):
+            depth++
+        else spl_closes(c):
+            depth--
+            if depth < 0:
+                ret true
+            end
+        else depth == 0 and c == 59:
+            ret true
+        else depth == 0 and c == 44:
+            fresh = true
+        else depth == 0 and t.kind == K_SPL_WORD:
+            if spl_is(js, toks, i, "of") or spl_is(js, toks, i, "in"):
+                ret true
+            end
+        end
+        i++
+    end
+    ret false
+end
+
+func spl_locals(js: str, toks &: Vector<SplTok>, names &: HashMap<str, int>): bool:
+    repeat toks.Len() in i:
+        if toks.Get(i).kind == K_SPL_WORD and spl_ch(js, toks, i - 1) != 46:
+            if spl_is(js, toks, i, "let") or spl_is(js, toks, i, "const") or
+                spl_is(js, toks, i, "var"):
+                if not spl_declared(js, toks, i + 1, names):
+                    ret false
+                end
+            else spl_is(js, toks, i, "function"):
+                named := i + 1 < toks.Len() and toks.Get(i + 1).kind == K_SPL_WORD
+                if named:
+                    names.Put(spl_text(js, toks, i + 1), 1)
+                end
+                paren := named ? i + 2 : i + 1
+                if spl_ch(js, toks, paren) != 40 or not spl_params(js, toks, paren, names):
+                    ret false
+                end
+            else spl_is(js, toks, i, "catch") and spl_ch(js, toks, i + 1) == 40:
+                if not spl_params(js, toks, i + 1, names):
+                    ret false
+                end
+            end
+        end
+        if spl_ch(js, toks, i) == 61 and spl_ch(js, toks, i + 1) == 62 and
+            toks.Get(i + 1).start == toks.Get(i).stop:
+            if i > 0 and toks.Get(i - 1).kind == K_SPL_WORD:
+                names.Put(spl_text(js, toks, i - 1), 1)
+                continue
+            end
+            if spl_ch(js, toks, i - 1) != 41:
+                ret false
+            end
+            mut depth := 0
+            mut k := i - 1
+            until k >= 0:
+                if spl_closes(spl_ch(js, toks, k)):
+                    depth++
+                else spl_opens(spl_ch(js, toks, k)):
+                    depth--
+                    if depth == 0:
+                        break
+                    end
+                end
+                k--
+            end
+            if k < 0 or not spl_params(js, toks, k, names):
+                ret false
+            end
+        end
+    end
+    ret true
+end
+
+func spl_member(js: str, toks &: Vector<SplTok>, i: int): bool:
+    if spl_ch(js, toks, i - 1) != 46:
+        ret false
+    end
+    ret spl_ch(js, toks, i - 2) != 46
+end
+
+func spl_key_or_label(js: str, toks &: Vector<SplTok>, i: int): bool:
+    if spl_is(js, toks, i - 1, "break") or spl_is(js, toks, i - 1, "continue"):
+        ret true
+    end
+    if spl_ch(js, toks, i + 1) != 58:
+        ret false
+    end
+    before := spl_ch(js, toks, i - 1)
+    ret before == 123 or before == 44 or before == 59 or before == 125
+end
+
+func spl_shared_number(word: str): int:
+    if not str.StartsWith(word, "__sl_t") or str.Len(word) == 6:
+        ret -1
+    end
+    mut at_index := 6
+    until at_index < str.Len(word):
+        c := byte_at(word, at_index)
+        if c < 48 or c > 57:
+            ret -1
+        end
+        at_index++
+    end
+    ret word.Substr(6, str.Len(word) - 6).ToInt()
+end
+
+func spl_unfit(word: str): bool:
+    each w in [
+        "eval", "import", "export", "class", "super", "with", "debugger", "arguments", "await",
+        "yield", "this"
+    ]:
+        if str.Equals(w, word):
+            ret true
+        end
+    end
+    ret false
+end
+
+func spl_keep(list &: Vector<str>, word: str):
+    each held in list:
+        if str.Equals(held, word):
+            ret
+        end
+    end
+    list.Push(word.Copy())
+end
+
+func spl_needs(js: str, table &: HashMap<str, int>, nshared: int, view &: SplView): str:
+    mut toks := Vector {} as Vector<SplTok>
+    defer toks.Free()
+    mut names := HashMap {} as HashMap<str, int>
+    defer names.Free()
+    if not spl_tokens(js, toks) or not spl_locals(js, toks, names):
+        ret "?"
+    end
+    mut longest := 0
+    each t in toks:
+        if t.stop - t.start > longest and t.kind != K_SPL_VALUE:
+            longest = t.stop - t.start
+        end
+    end
+    buf := mem.MustAllocateZeroed((longest + 1) as u64)
+    defer mem.Free(buf)
+    repeat toks.Len() in i:
+        t := toks.Get(i)
+        if t.kind == K_SPL_SLOT:
+            spl_keep(view.slots, js_word_in(buf, js, t.start, t.stop - t.start))
+            continue
+        end
+        if t.kind != K_SPL_WORD or spl_member(js, toks, i) or spl_key_or_label(js, toks, i) or
+            spl_is(js, toks, i - 1, "function"):
+            continue
+        end
+        w := js_word_in(buf, js, t.start, t.stop - t.start)
+        if spl_unfit(w):
+            ret w.Copy()
+        end
+        num := spl_shared_number(w)
+        if num >= 0 and num < nshared:
+            mut seen := false
+            each held in view.shared:
+                if held == num:
+                    seen = true
+                end
+            end
+            if not seen:
+                view.shared.Push(num)
+            end
+            continue
+        end
+        if table.Has(w):
+            if table.Get(w) != K_SPL_FIXED:
+                ret w.Copy()
+            end
+            spl_keep(view.needs, w)
+            continue
+        end
+        if not names.Has(w) and not jg.KnownWord(w):
+            ret w.Copy()
+        end
+    end
+    ret ""
+end
+
+func spl_note(table &: HashMap<str, int>, name: str, fixed: bool):
+    if not fixed or (table.Has(name) and table.Get(name) == K_SPL_CHANGES):
+        table.Put(name, K_SPL_CHANGES)
+    else:
+        table.Put(name, K_SPL_FIXED)
+    end
+end
+
+func spl_defines(text: str, name: str): bool:
+    ret str.StartsWith(text, "function " + name + "(") or str.StartsWith(
+        text, "const " + name + " ="
+    ) or str.StartsWith(text, "const " + name + "=") or str.Contains(
+        text, "function " + name + "("
+    )
+end
+
+func spl_note_runtime(table &: HashMap<str, int>, runtime: str):
+    lines := str.Split(runtime, "\n")
+    defer lines.Free()
+    defer free_all(lines)
+    each line in lines:
+        fn := str.StartsWith(line, "function ")
+        if not fn and not str.StartsWith(line, "var "):
+            continue
+        end
+        from := fn ? 9 : 4
+        mut stop := from
+        until stop < str.Len(line) and js_word_byte(byte_at(line, stop)):
+            stop++
+        end
+        name := str.Substr(line, from, stop - from)
+        alias := str.StartsWith(line, "var salamWsArgB = salamWsArgS;")
+        spl_note(table, name, fn or alias)
+    end
+end
+
+func spl_table(
+    table &: HashMap<str, int>,
+    out &: jg.Output,
+    mods &: JsMods,
+    seg_names: Vector<str>,
+    seg_texts: Vector<str>,
+    runtime &: str.StringBuilder
+):
+    repeat out.fn_names.Len() in i:
+        spl_note(table, out.fn_names.Get(i), true)
+    end
+    repeat out.global_names.Len() in i:
+        spl_note(
+            table, out.global_names.Get(i), str.StartsWith(out.global_texts.Get(i), "const ")
+        )
+    end
+    repeat mods.global_names.Len() in i:
+        spl_note(
+            table, mods.global_names.Get(i), str.StartsWith(mods.global_texts.Get(i), "const ")
+        )
+    end
+    repeat seg_names.Len() in i:
+        spl_note(table, seg_names.Get(i), spl_defines(seg_texts.Get(i), seg_names.Get(i)))
+    end
+    rt := str.BufStr(runtime)
+    spl_note_runtime(table, rt)
+    mem.Free(rt as void*)
+end
+
+func spl_resolve(text: str, slots &: HashMap<str, int>): str:
+    n := str.Len(text)
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    mut i := 0
+    until i < n:
+        c := byte_at(text, i)
+        if c != 1 and c != 2:
+            str.BufAppendChar(out, c)
+            i++
+            continue
+        end
+        start := i + 1
+        i = start
+        until i < n and js_word_byte(byte_at(text, i)):
+            i++
+        end
+        name := text.Substr(start, i - start)
+        if slots.Has(name):
+            str.BufAppend(out, "$s[" + co.I64Toa(slots.Get(name) as i64) + "]")
+        else:
+            str.BufAppend(out, (c == 2 ? "let " : "") + name)
+        end
+    end
+    ret str.BufStr(out)
+end
+
+func spl_resolve_all(out &: jg.Output, slots &: HashMap<str, int>):
+    repeat out.fn_texts.Len() in i:
+        out.fn_texts.Set(i, spl_resolve(out.fn_texts.Get(i), slots))
+    end
+    out.globals_src = spl_resolve(out.globals_src, slots)
+    out.globals_rest = spl_resolve(out.globals_rest, slots)
+end
+
+func spl_shared_uses(text: str, uses &: Vector<int>, owner: int):
+    mut p := 0
+    until p >= 0:
+        q := str.IndexFrom(text, "__sl_t", p)
+        if q < 0:
+            break
+        end
+        mut stop := q + 6
+        until stop < str.Len(text) and byte_at(text, stop) >= 48 and byte_at(text, stop) <= 57:
+            stop++
+        end
+        p = stop
+        if stop == q + 6:
+            continue
+        end
+        num := text.Substr(q + 6, stop - q - 6).ToInt()
+        if num < uses.Len():
+            held := uses.Get(num)
+            uses.Set(num, held == -1 or held == owner ? owner : -2)
+        end
+    end
+end
+
+func spl_runtime(stem: str, hashes: Vector<str>, slots: int): str:
+    mut h := ""
+    repeat hashes.Len() in i:
+        h += (i > 0 ? "," : "") + "\"" + hashes.Get(i) + "\""
+    end
+    mut s := slots > 0 ? "const $s=[];" : ""
+    s += "var __salam_cf={},__salam_cw={},__salam_ch=[" + h + "]"
+    s += ",__salam_cb=typeof document!==\"undefined\"&&document.currentScript&&document.currentScript.src?document.currentScript.src.replace(/[^\\/]*$/,\"\"):\"\";"
+    s += "function __salam_cv(c,i,b){var f=__salam_cf[c];return f?f():(__salam_cload(c,i,b),\"\");}"
+    s += "function __salam_cload(c,i,b){if(__salam_cw[c]){return;}__salam_cw[c]=[i,b];var s=document.createElement(\"script\");s.async=true;s.onerror=function(){__salam_cfail(c);};s.onload=function(){if(!__salam_cf[c]){__salam_cfail(c);}};s.src=__salam_cb+\"" +
+        stem + ".r\"+c+\".js?h=\"+__salam_ch[c];document.head.appendChild(s);}"
+    s += "function __salam_cfail(c){delete __salam_cw[c];try{if(sessionStorage.getItem(\"__salam_cr\")===null){sessionStorage.setItem(\"__salam_cr\",String(c));location.reload();return;}}catch(x){}if(typeof console!==\"undefined\"&&console.error){console.error(\"salam: cannot load the code of this page\");}}"
+    s += "if(typeof window!==\"undefined\"){window.__salam_chunk=function(c,h,f){var w=__salam_cw[c];if(!w||__salam_ch[c]!==h){return;}try{__salam_cf[c]=w[1](f);}catch(x){return;}delete __salam_cw[c];try{if(sessionStorage.getItem(\"__salam_cr\")===String(c)){sessionStorage.removeItem(\"__salam_cr\");}}catch(x){}salamWsTouch(w[0]);};}"
+    ret s
+end
+
+func spl_chunk(
+    out &: jg.Output, view &: SplView, slots &: HashMap<str, int>, uses &: Vector<int>,
+    index: int, stem: str, hashes &: Vector<str>
+):
+    mut args := ""
+    if view.slots.Len() > 0:
+        args = "$s"
+    end
+    each need in view.needs:
+        args += (str.Len(args) > 0 ? "," : "") + need
+    end
+    mut own := ""
+    each num in view.shared:
+        name := "__sl_t" + co.I64Toa(num as i64)
+        if uses.Get(num) == index:
+            own += (str.Len(own) > 0 ? "," : "const ") + name + "=" + out.shared.Get(num)
+        else:
+            args += (str.Len(args) > 0 ? "," : "") + name
+        end
+    end
+    if str.Len(own) > 0:
+        own += ";"
+    end
+    body := mn.Js(
+        "function(" + args + "){\"use strict\";" + own + "return " + spl_resolve(
+            out.fn_texts.Get(view.fn_at), slots
+        ) + "}"
+    )
+    hash := lo.TextHash(body)
+    num := co.I64Toa(index as i64)
+    hashes.Push(hash)
+    g_dr_chunk_names.Push(stem + ".r" + num + ".js")
+    g_dr_chunk_texts.Push("__salam_chunk(" + num + ",\"" + hash + "\"," + body + ");\n")
+    out.fn_texts.Set(
+        view.fn_at,
+        "function " + out.fn_names.Get(view.fn_at) + "() {return __salam_cv(" + num + "," +
+            co.I64Toa(view.id as i64) + ",function(__salam_f) {return __salam_f(" + args +
+            ");});}\n"
+    )
+end
+
+func spl_plan(
+    lgr &: lg.Logger, out &: jg.Output, table &: HashMap<str, int>, stem: str
+): str:
+    mut views := Vector {} as Vector<SplView>
+    defer views.Free()
+    mut slots := HashMap {} as HashMap<str, int>
+    defer slots.Free()
+    mut ids := Vector {} as Vector<int>
+    defer ids.Free()
+    lo.RouteViewIds(ids)
+    mut seen := HashMap {} as HashMap<int, int>
+    defer seen.Free()
+    mut total := 0
+    each id in ids:
+        if seen.Has(id):
+            continue
+        end
+        seen.Put(id, 1)
+        name := jg.Ident("__salam_view_" + co.I64Toa(id as i64))
+        mut fn_at := -1
+        repeat out.fn_names.Len() in k:
+            if str.Equals(out.fn_names.Get(k), name):
+                fn_at = k
+            end
+        end
+        if fn_at < 0 or not str.StartsWith(out.fn_texts.Get(fn_at), "function " + name + "()"):
+            continue
+        end
+        size := str.Len(mn.Js(spl_resolve(out.fn_texts.Get(fn_at), slots)))
+        if size < K_SPL_MIN_CHUNK:
+            continue
+        end
+        mut view := SplView { id = id, fn_at = fn_at }
+        why := spl_needs(out.fn_texts.Get(fn_at), table, out.shared.Len(), view)
+        if str.Len(why) > 0:
+            lg.Log(
+                lgr,
+                lg.PH_DRIVER,
+                lg.LOG_INFO,
+                name + " stays in the main script because of '" + why + "'"
+            )
+            continue
+        end
+        views.Push(view)
+        total += size
+    end
+    if views.Len() < K_SPL_MIN_VIEWS or total < K_SPL_MIN_TOTAL:
+        spl_resolve_all(out, slots)
+        ret ""
+    end
+
+    repeat out.global_names.Len() in gi:
+        name := out.global_names.Get(gi)
+        mut used := false
+        each view in views:
+            each held in view.slots:
+                if str.Equals(held, name):
+                    used = true
+                end
+            end
+        end
+        if used and not slots.Has(name):
+            slots.Put(name, slots.Size() as int)
+        end
+    end
+
+    mut uses := Vector {} as Vector<int>
+    defer uses.Free()
+    repeat out.shared.Len():
+        uses.Push(-1)
+    end
+    spl_shared_uses(out.globals_rest, uses, -2)
+    repeat out.fn_texts.Len() in fi:
+        mut owner := -2
+        repeat views.Len() in vi:
+            if views.Get(vi).fn_at == fi:
+                owner = vi
+            end
+        end
+        spl_shared_uses(out.fn_texts.Get(fi), uses, owner)
+    end
+
+    mut hashes := Vector {} as Vector<str>
+    defer hashes.Free()
+    repeat views.Len() in ci:
+        mut view := views.Get(ci)
+        spl_chunk(out, view, slots, uses, ci, stem, hashes)
+    end
+    spl_resolve_all(out, slots)
+    mut kept := ""
+    repeat out.shared.Len() in si:
+        if uses.Get(si) < 0:
+            kept += (str.Len(kept) > 0 ? "," : "const ") + "__sl_t" + co.I64Toa(si as i64) + "=" +
+                out.shared.Get(si)
+        end
+    end
+    out.globals_src = kept + (str.Len(kept) > 0 ? ";\n" : "") + out.globals_rest
+    ret spl_runtime(stem, hashes, slots.Size() as int)
+end

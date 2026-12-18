@@ -101,9 +101,12 @@ function extract(archive, into, ext) {
           "-NoProfile",
           "-NonInteractive",
           "-Command",
-          `Expand-Archive -LiteralPath '${archive}' -DestinationPath '${into}' -Force`,
+          "Expand-Archive -LiteralPath $env:SALAM_ARCHIVE -DestinationPath $env:SALAM_INTO -Force",
         ],
-        { stdio: "inherit" },
+        {
+          stdio: "inherit",
+          env: { ...process.env, SALAM_ARCHIVE: archive, SALAM_INTO: into },
+        },
       );
     }
   } else {

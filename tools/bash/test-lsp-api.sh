@@ -44,7 +44,7 @@ for lang in en fa; do
             fail=1
         fi
     done
-    store=$(cd "$copy" && ls store/*.salam | head -1)
+    store=$(cd "$copy" && find store -name "*.salam" | sort | head -1)
     if [ "$lang" = fa ]; then
         printf '\nتابع زز_بد(): صحیح:\n    برگشت زز_ناشناس\nپایان\n' >>"$copy/$store"
     else

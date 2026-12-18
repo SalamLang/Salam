@@ -20,7 +20,7 @@ import io
 import mem
 import str
 import filepath
-import os.shell
+import os.internal.tool
 
 // Best-effort file association/default app registration and query helpers.
 // Registration APIs are intentionally conservative: they create user-level
@@ -46,28 +46,6 @@ pub struct AssociationInfo:
     @en "note"
     @fa "یادداشت"
     pub note: str = ""
-end
-
-func _quote_sh(s: str): str:
-    if s.Len() == 0: ret str.Clone("''") end
-    mut sb := str.NewBuilder()
-    str.BufAppendChar(sb, 39)
-    n := s.Len()
-    mut i := 0
-    until i < n:
-        ch := s.Substr(i, 1)
-        if ch == "'":
-            str.BufAppend(sb, "'\\''")
-        else:
-            str.BufAppend(sb, ch)
-        end
-        mem.Free(ch as void*)
-        i++
-    end
-    str.BufAppendChar(sb, 39)
-    out := str.BufStr(sb)
-    str.BufFree(sb)
-    ret out
 end
 
 func _trim_dot(ext: str): str:
@@ -102,6 +80,27 @@ func _desktop_sanitize(v: str): str:
     out := str.BufStr(sb)
     str.BufFree(sb)
     ret out
+end
+
+if not SALAM_OS_WINDOWS:
+    func _start_with(app_cmd: str, target: str): bool:
+        mut args := Vector {} as Vector<str>
+        defer args.Free()
+        if tool.Has(app_cmd):
+            args.Push(target)
+            ret tool.Detach(app_cmd, args)
+        end
+        words := tool.Words(app_cmd)
+        defer words.Free()
+        if words.Len() == 0:
+            ret false
+        end
+        repeat words.Len() - 1 in i:
+            args.Push(words[i + 1])
+        end
+        args.Push(target)
+        ret tool.Detach(words[0], args)
+    end
 end
 
 @en "NormalizeExtension"
@@ -147,18 +146,12 @@ pub func QueryDefaultForExtension(ext: str): str:
     e := NormalizeExtension(ext)
     defer mem.Free(e as void*)
     if SALAM_OS_WINDOWS:
-        // Best-effort: query HKCU/HKCR assoc via cmd assoc/ftype is limited; return empty when unknown.
-        q := "\"" + e + "\""
-        cmd := str.Concat("cmd /c assoc ", q)
-        mem.Free(q as void*)
-        r := shell.Exec(cmd)
-        mem.Free(cmd as void*)
-        out := str.Trim(r.out)
-        mem.Free(r.out as void*)
-        mem.Free(r.err as void*)
-        if out.Len() > 0: ret out end
+        key := "HKCR\\" + e
+        out := tool.Read("reg", ["query", key, "/ve"])
+        handler := tool.RegistryValue(out)
+        mem.Free(key as void*)
         mem.Free(out as void*)
-        ret str.Clone("")
+        ret handler
     else SALAM_OS_MAC:
         // Best-effort: LaunchServices API not exposed; return empty.
         ret str.Clone("")
@@ -166,19 +159,7 @@ pub func QueryDefaultForExtension(ext: str): str:
         // xdg-mime needs a mime type; map common extensions.
         mime := MimeForExtension(e)
         defer mem.Free(mime as void*)
-        q := _quote_sh(mime)
-        cmd := str.Concat("xdg-mime query default ", q)
-        cmd2 := str.Concat(cmd, " 2>/dev/null")
-        mem.Free(cmd as void*)
-        mem.Free(q as void*)
-        r := shell.Exec(cmd2)
-        mem.Free(cmd2 as void*)
-        out := str.Trim(r.out)
-        mem.Free(r.out as void*)
-        mem.Free(r.err as void*)
-        if out.Len() > 0: ret out end
-        mem.Free(out as void*)
-        ret str.Clone("")
+        ret tool.Read("xdg-mime", ["query", "default", mime])
     end
 end
 
@@ -187,19 +168,7 @@ end
 pub func QueryDefaultForMime(mime: str): str:
     if mime.Len() == 0: ret str.Clone("") end
     if SALAM_OS_LINUX or SALAM_OS_BSD:
-        q := _quote_sh(mime)
-        cmd := str.Concat("xdg-mime query default ", q)
-        cmd2 := str.Concat(cmd, " 2>/dev/null")
-        mem.Free(cmd as void*)
-        mem.Free(q as void*)
-        r := shell.Exec(cmd2)
-        mem.Free(cmd2 as void*)
-        out := str.Trim(r.out)
-        mem.Free(r.out as void*)
-        mem.Free(r.err as void*)
-        if out.Len() > 0: ret out end
-        mem.Free(out as void*)
-        ret str.Clone("")
+        ret tool.Read("xdg-mime", ["query", "default", mime])
     else:
         ret str.Clone("")
     end
@@ -291,19 +260,7 @@ end
 pub func SetDefaultForMimeLinux(mime: str, desktop_file: str): bool:
     if SALAM_OS_LINUX or SALAM_OS_BSD:
         if mime.Len() == 0 or desktop_file.Len() == 0: ret false end
-        q1 := _quote_sh(mime)
-        q2 := _quote_sh(desktop_file)
-        cmd := str.Concat("xdg-mime default ", q2)
-        cmd2 := str.Concat(cmd, " ")
-        cmd3 := str.Concat(cmd2, q1)
-        cmd4 := str.Concat(cmd3, " >/dev/null 2>&1")
-        mem.Free(cmd as void*)
-        mem.Free(cmd2 as void*)
-        mem.Free(cmd3 as void*)
-        defer mem.Free(q1 as void*)
-        defer mem.Free(q2 as void*)
-        defer mem.Free(cmd4 as void*)
-        ret shell.System(cmd4) == 0
+        ret tool.Code("xdg-mime", ["default", desktop_file, mime]) == 0
     else:
         ret false
     end
@@ -353,56 +310,16 @@ end
 pub func OpenWith(app_cmd: str, target: str): bool:
     if app_cmd.Len() == 0 or target.Len() == 0: ret false end
     if SALAM_OS_WINDOWS:
-        // Best-effort quoting for app command and target.
-        qa := str.Concat("\"", app_cmd)
-        qa2 := str.Concat(qa, "\"")
-        qt := str.Concat("\"", target)
-        qt2 := str.Concat(qt, "\"")
-        cmd := str.Concat("cmd /c start \"\" ", qa2)
-        cmd2 := str.Concat(cmd, " ")
-        cmd3 := str.Concat(cmd2, qt2)
-        mem.Free(qa as void*)
-        mem.Free(qa2 as void*)
-        mem.Free(qt as void*)
-        mem.Free(qt2 as void*)
-        mem.Free(cmd as void*)
-        mem.Free(cmd2 as void*)
-        defer mem.Free(cmd3 as void*)
-        ret shell.System(cmd3) == 0
+        if str.Contains(target, "\""):
+            ret false
+        end
+        params := "\"" + target + "\""
+        defer mem.Free(params as void*)
+        ret tool.ShellOpen(app_cmd, params)
     else SALAM_OS_MAC:
-        qapp := _quote_sh(app_cmd)
-        qt := _quote_sh(target)
-        cmd := str.Concat("open -a ", qapp)
-        cmd2 := str.Concat(cmd, " ")
-        cmd3 := str.Concat(cmd2, qt)
-        cmd4 := str.Concat(cmd3, " >/dev/null 2>&1")
-        mem.Free(cmd as void*)
-        mem.Free(cmd2 as void*)
-        mem.Free(cmd3 as void*)
-        defer mem.Free(qapp as void*)
-        defer mem.Free(qt as void*)
-        defer mem.Free(cmd4 as void*)
-        if shell.System(cmd4) == 0: ret true end
-        // Fallback: treat app_cmd as executable
-        qt2 := _quote_sh(target)
-        cmd5 := str.Concat(app_cmd, " ")
-        cmd6 := str.Concat(cmd5, qt2)
-        cmd7 := str.Concat(cmd6, " >/dev/null 2>&1 &")
-        mem.Free(cmd5 as void*)
-        mem.Free(cmd6 as void*)
-        defer mem.Free(qt2 as void*)
-        defer mem.Free(cmd7 as void*)
-        ret shell.System(cmd7) == 0
+        ret tool.Code("open", ["-a", app_cmd, target]) == 0 or _start_with(app_cmd, target)
     else:
-        qt := _quote_sh(target)
-        cmd := str.Concat(app_cmd, " ")
-        cmd2 := str.Concat(cmd, qt)
-        cmd3 := str.Concat(cmd2, " >/dev/null 2>&1 &")
-        mem.Free(cmd as void*)
-        mem.Free(cmd2 as void*)
-        defer mem.Free(qt as void*)
-        defer mem.Free(cmd3 as void*)
-        ret shell.System(cmd3) == 0
+        ret _start_with(app_cmd, target)
     end
 end
 

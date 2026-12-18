@@ -2,7 +2,7 @@
 title: Drag, touch, scroll and window
 part: Web pages
 summary: Drag and drop between lists, pointer and touch events, scroll and window events, and the load, error and abort events of images
-seo_title: Drag and drop, pointer, touch and scroll events in Salam pages | Lesson 41
+seo_title: Drag and drop, pointer, touch and scroll events in Salam pages | Salam course
 description: Drag and drop with drag start, drag over and drop, sortable lists and boards, pointer events with pointer capture, touch events and touch action, scroll and scroll end, window resize and the load, error and abort events of images, with a tested example for each.
 keywords:
 lead: A page often has to follow something that moves: a card carried across the screen, a finger on a phone, the scroll bar, the size of the window. This lesson covers the 27 events for that, shows each idea in a page you can run, and explains the traps that make drag and drop fail on the first try.

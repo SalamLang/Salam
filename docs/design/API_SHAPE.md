@@ -244,7 +244,15 @@ omit_empty = false
 - With `envelope = "data"` it is `{"data": {...}, "meta": {"request_id":
   "...", "lang": "fa"}}`, and a page puts `next` and `total` in `meta`.
 - `keys = "camel"` renames keys at the edge, for inputs and outputs, so Salam
-  code keeps `snake_case` and a JavaScript client gets `camelCase`.
+  code keeps `snake_case` and a JavaScript client gets `camelCase`. Only
+  struct fields are renamed; the keys of a `HashMap` and the case names of an
+  enum are data and stay as they are, also in the `field` of an error.
+- An enum that carries data is written as `encoding/json` writes it, the case
+  name with its fields (`{"Rect": {"w": 2, "h": 3}}`) or only the name of a
+  case without fields (`"Dot"`). It may be a field of an input or an output,
+  and the OpenAPI document lists its cases under `oneOf`. Every field of a
+  case is required unless it is optional, and a struct inside a case keeps
+  its defaults.
 - Errors have their own fixed shape (section 7), whatever the envelope.
 
 ## 3. Routes
@@ -1339,7 +1347,9 @@ What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
 - The required list holds the JSON key of every field with no default that is
   not optional, `+Name` for every `use` embed, `Name.key` for every field of
   that embed with no default, and nested keys as `address.city` and
-  `items[].qty`. The helper also builds a nested or embedded struct that has
+  `items[].qty`. A value of a map has the path of the map itself
+  (`by_label.city`), and a field of an enum case follows the case name
+  (`loads[].Box.label`). The helper also builds a nested or embedded struct that has
   a required field, so the defaults of its other fields are kept.
 - `__api_w_N(ctx)` is the wrapper of one handler and method; `__api_g_N` runs
   a Guard and `__api_f_N` writes a Problem, both only when something in the

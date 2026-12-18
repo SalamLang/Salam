@@ -2,7 +2,7 @@
 title: Design system: toast, pickers, calendar, carousel and charts
 part: Design system
 summary: The rest of the design system components: toast, command palette, combobox, select box, calendar and date picker (with the Jalali calendar), carousel, resizable panels, sidebar and charts, each with a live example of every variant
-seo_title: Toast, command, combobox, calendar, carousel, sidebar and charts in Salam | Lesson 56
+seo_title: Toast, command, combobox, calendar, carousel, sidebar and charts in Salam | Salam course
 description: Toast notifications, the command palette, combobox and select box, the calendar and date picker (Gregorian and Jalali), carousel, resizable panels, the sidebar and bar, line, area, pie and donut charts in Salam's page language, with a working example for each.
 keywords:
 lead: The page language ships with the shadcn look, and this lesson covers its larger components: the ones that pop up, pick a value, slide, resize or draw. All of them work without a line of JavaScript from you, the keyboard works as the reader expects, and every example below is live, so click and type in the previews.

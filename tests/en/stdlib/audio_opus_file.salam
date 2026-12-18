@@ -1,0 +1,154 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package main
+
+import audio
+import audio.codec
+import audio.opus
+import compress
+import filepath
+import math
+import mem
+import os
+import testing
+
+func tone(rate: int, channels: int, frames: int): audio.Clip:
+    mut c := audio.New(rate, channels, frames)
+    repeat frames in i:
+        repeat channels in k:
+            hz := 440.0 + 220.0 * (k as f64)
+            audio.SetSample(c, i, k, 0.4 * math.Sin(2.0 * math.PI * hz * (i as f64) / (rate as f64)))
+        end
+    end
+    ret c
+end
+
+func quality(want: audio.Clip, got: audio.Clip, channel: int): f64:
+    step := 48000 / want.rate
+    mut signal := 0.0
+    mut error := 0.0
+    mut i := want.rate / 20
+    until i < want.frames - want.rate / 20:
+        a := audio.Sample(want, i, channel)
+        d := a - audio.Sample(got, i * step, channel)
+        signal += a * a
+        error += d * d
+        i++
+    end
+    ret 10.0 * math.Log10(signal / (error + 0.000000001))
+end
+
+func trip(rate: int, channels: int, frames: int):
+    mut c := tone(rate, channels, frames)
+    mut file := opus.EncodeOpusBitrate(c, 64000 * channels)
+    testing.AssertTrue(opus.IsOpus(file.data, file.len))
+    testing.AssertEqInt(audio.DetectFormat(file.data, file.len), audio.FormatOpus)
+    mut ok := false
+    info := opus.ProbeOpus(file.data, file.len, ok)
+    testing.AssertTrue(ok)
+    testing.AssertEqInt(info.format, audio.FormatOpus)
+    testing.AssertEqInt(info.rate, 48000)
+    testing.AssertEqInt(info.channels, channels)
+    testing.AssertEqInt(info.frames, frames * (48000 / rate))
+    testing.AssertFalse(info.lossless)
+    mut back := opus.DecodeOpus(file.data, file.len, ok)
+    testing.AssertTrue(ok)
+    testing.AssertEqInt(back.frames, info.frames)
+    testing.AssertEqInt(back.channels, channels)
+    mut good := true
+    repeat channels in k:
+        q := quality(c, back, k)
+        testing.AssertMsg(q > 15.0, "quality " + q)
+        good = good and q > 15.0
+    end
+    println rate, channels, back.frames, good
+    audio.Free(back)
+    audio.Free(c)
+    compress.BufFree(file)
+end
+
+func refused(file: compress.ByteBuf, n: int): bool:
+    mut ok := true
+    mut c := opus.DecodeOpus(file.data, n, ok)
+    audio.Free(c)
+    ret not ok
+end
+
+func main: int:
+    println "round trips"
+    each rate in [8000, 12000, 16000, 24000, 48000]:
+        trip(rate, 1, rate / 2)
+    end
+    trip(48000, 2, 100001)
+
+    println "other rates are converted"
+    cd := tone(44100, 2, 132300)
+    mut file := opus.EncodeOpus(cd)
+    mut ok := false
+    back := opus.DecodeOpus(file.data, file.len, ok)
+    testing.AssertTrue(ok)
+    println back.rate, back.channels, math.AbsI(back.frames - 144000) <= 2
+
+    println "damaged files"
+    testing.AssertTrue(refused(file, 0))
+    testing.AssertTrue(refused(file, 40))
+    half := file.len / 2
+    mut part := opus.DecodeOpus(file.data, half, ok)
+    println "cut in half", ok, part.frames > 0, part.frames < back.frames
+    audio.Free(part)
+    compress.BufSet(file, half, compress.BufGet(file, half) ^ 255)
+    mut hurt := opus.DecodeOpus(file.data, file.len, ok)
+    println "one bad byte", ok, hurt.frames > 0
+    audio.Free(hurt)
+
+    println "an encoder of your own"
+    mut e := opus.NewEncoder(16000, 1)
+    e.SetApplication(opus.AppVoice)
+    e.SetFrame(60.0)
+    e.SetBitrate(16000)
+    talk := tone(16000, 1, 20000)
+    small := opus.EncodeOpusWith(talk, e)
+    info := opus.ProbeOpus(small.data, small.len, ok)
+    println ok, info.frames
+    wrong := opus.EncodeOpusWith(cd, e)
+    testing.AssertEqInt(wrong.len, 0)
+    e.Free()
+
+    println "saving and opening"
+    folder := os.TempDir()
+    path := filepath.Join(folder, "salam_audio_opus_test.opus")
+    testing.AssertTrue(codec.Save(talk, path))
+    mut saved := codec.Open(path, ok)
+    testing.AssertTrue(ok)
+    println saved.rate, saved.channels, saved.frames
+    testing.AssertTrue(opus.SaveOpus(talk, path))
+    audio.Free(saved)
+    saved = opus.OpenOpus(path, ok)
+    testing.AssertTrue(ok)
+    testing.AssertEqInt(opus.ProbeFileOpus(path, ok).frames, saved.frames)
+    testing.AssertFalse(opus.SaveOpusBitrate(audio.Clip {}, path, 32000))
+    mem.Free(path as void*)
+    mem.Free(folder as void*)
+
+    each c in [cd, back, talk, saved]:
+        mut clip := c
+        audio.Free(clip)
+    end
+    each b in [file, small, wrong]:
+        mut buf := b
+        compress.BufFree(buf)
+    end
+    ret testing.Summary()
+end

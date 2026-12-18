@@ -1,0 +1,276 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package sctp
+
+import mem
+import crypto
+
+const _POLY := 0x82F63B78
+const _MASK := 0xFFFFFFFF as i64
+const _HALF := 0x80000000 as i64
+const _COOKIE_BODY := 36
+const _TAG := 32
+
+func _crc_table(): Vector<u32>:
+    mut out := Vector {} as Vector<u32>
+    out.Reserve(256)
+    repeat 256 in i:
+        mut c := i as u32
+        repeat 8:
+            c = (c & (1 as u32)) != (0 as u32) ? (c >> 1) ^ (_POLY as u32) : c >> 1
+        end
+        out.Push(c)
+    end
+    ret out
+end
+
+func _crc(table: Vector<u32>, d: Vector<u8>): u32:
+    mut c := 0xFFFFFFFF as u32
+    repeat d.Len() in i:
+        b := i >= 8 and i < _HEADER ? 0 as u32 : d.Get(i) as u32
+        c = table.Get(((c ^ b) & (255 as u32)) as int) ^ (c >> 8)
+    end
+    ret c ^ (0xFFFFFFFF as u32)
+end
+
+func _seal(table: Vector<u32>, d &: Vector<u8>):
+    c := _crc(table, d)
+    repeat 4 in i:
+        d.Set(8 + i, ((c >> ((i * 8) as u32)) & (255 as u32)) as u8)
+    end
+end
+
+func _is_sound(table: Vector<u32>, d: Vector<u8>): bool:
+    c := _crc(table, d)
+    repeat 4 in i:
+        if d.Get(8 + i) != (((c >> ((i * 8) as u32)) & (255 as u32)) as u8):
+            ret false
+        end
+    end
+    ret true
+end
+
+func _get16(d: Vector<u8>, at: int): int:
+    ret ((d.Get(at) as int) << 8) | (d.Get(at + 1) as int)
+end
+
+func _get32(d: Vector<u8>, at: int): i64:
+    ret ((_get16(d, at) as i64) << 16) | (_get16(d, at + 2) as i64)
+end
+
+func _put16(out &: Vector<u8>, v: int):
+    out.Push(((v >> 8) & 255) as u8)
+    out.Push((v & 255) as u8)
+end
+
+func _put32(out &: Vector<u8>, v: i64):
+    _put16(out, ((v >> 16) & (0xFFFF as i64)) as int)
+    _put16(out, (v & (0xFFFF as i64)) as int)
+end
+
+func _set16(d &: Vector<u8>, at: int, v: int):
+    d.Set(at, ((v >> 8) & 255) as u8)
+    d.Set(at + 1, (v & 255) as u8)
+end
+
+func _pad(d &: Vector<u8>):
+    until d.Len() % 4 != 0:
+        d.Push(0 as u8)
+    end
+end
+
+func _padded(n: int): int:
+    ret (n + 3) / 4 * 4
+end
+
+func _add_bytes(out &: Vector<u8>, src: Vector<u8>, at: int, n: int):
+    out.Reserve(out.Len() + n)
+    repeat n in i:
+        out.Push(src.Get(at + i))
+    end
+end
+
+func _part_of(src: Vector<u8>, at: int, n: int): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    _add_bytes(out, src, at, n)
+    ret out
+end
+
+func _chunk(kind: int, flags: int): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    out.Push(kind as u8)
+    out.Push(flags as u8)
+    _put16(out, 4)
+    ret out
+end
+
+func _sized(d &: Vector<u8>):
+    _set16(d, 2, d.Len())
+    _pad(d)
+end
+
+func _plus(a: i64, n: i64): i64:
+    ret (a + n) & _MASK
+end
+
+func _ahead(a: i64, b: i64): i64:
+    ret (a - b) & _MASK
+end
+
+func _after(a: i64, b: i64): bool:
+    d := _ahead(a, b)
+    ret d > 0 and d < _HALF
+end
+
+func _random(n: int): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    raw := mem.AllocateZeroed(n as u64)
+    crypto.RandomBytes(raw, n)
+    bytes := raw as u8*
+    repeat n in i:
+        out.Push(bytes[i])
+    end
+    mem.Free(raw)
+    ret out
+end
+
+func _random32(): i64:
+    mut d := _random(4)
+    v := _get32(d, 0)
+    d.Free()
+    ret v
+end
+
+func _add_tag(d &: Vector<u8>, secret: Vector<u8>):
+    n := d.Len()
+    tag := mem.AllocateZeroed(_TAG as u64)
+    crypto.HmacSha256Raw(secret.data as void*, secret.Len(), d.data as void*, n, tag)
+    bytes := tag as u8*
+    repeat _TAG in i:
+        d.Push(bytes[i])
+    end
+    mem.Free(tag)
+end
+
+func _make_cookie(c: Core, p: Peer, now: i64): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    _put32(out, c.tag)
+    _put32(out, p.tag)
+    _put32(out, p.window)
+    _put32(out, p.tsn)
+    _put16(out, p.outs)
+    _put16(out, p.ins)
+    _put16(out, (p.skips ? 1 : 0) | (p.resets ? 2 : 0))
+    _put16(out, c.set.local_port)
+    _put32(out, (now >> 32) & _MASK)
+    _put32(out, now & _MASK)
+    _put32(out, _random32())
+    _add_tag(out, c.secret)
+    ret out
+end
+
+func _is_my_cookie(c: Core, d: Vector<u8>, at: int, n: int): bool:
+    if n != _COOKIE_BODY + _TAG:
+        ret false
+    end
+    mut body := _part_of(d, at, _COOKIE_BODY)
+    _add_tag(body, c.secret)
+    mut wrong := 0
+    repeat _TAG in i:
+        wrong |= ((body.Get(_COOKIE_BODY + i) as int) ^ (d.Get(
+            at + _COOKIE_BODY + i
+        ) as int))
+    end
+    body.Free()
+    ret wrong == 0
+end
+
+func _cookie_peer(d: Vector<u8>, at: int): Peer:
+    mut p := Peer {}
+    p.tag = _get32(d, at + 4)
+    p.window = _get32(d, at + 8)
+    p.tsn = _get32(d, at + 12)
+    p.outs = _get16(d, at + 16)
+    p.ins = _get16(d, at + 18)
+    marks := _get16(d, at + 20)
+    p.skips = (marks & 1) != 0
+    p.resets = (marks & 2) != 0
+    ret p
+end
+
+func _cookie_time(d: Vector<u8>, at: int): i64:
+    ret (_get32(d, at + 24) << 32) | _get32(d, at + 28)
+end
+
+func _begin(c: Core, tag: i64): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    out.Reserve(PACKET_SIZE)
+    _put16(out, c.set.local_port)
+    _put16(out, c.set.remote_port)
+    _put32(out, tag)
+    _put32(out, 0 as i64)
+    ret out
+end
+
+func _hand_over(c &: Core, packet &: Vector<u8>):
+    if c.out.Len() - c.out_at >= _MAX_OUT:
+        packet.Free()
+        ret
+    end
+    _seal(c.table, packet)
+    if c.out_at > 64 and c.out_at * 2 > c.out.Len():
+        left := c.out.Len() - c.out_at
+        repeat left in i:
+            c.out.Set(i, c.out.Get(c.out_at + i))
+        end
+        repeat c.out_at:
+            c.out.Pop()
+        end
+        c.out_at = 0
+    end
+    c.out.Push(packet)
+end
+
+func _emit(c &: Core, tag: i64, chunk &: Vector<u8>):
+    mut packet := _begin(c, tag)
+    _add_bytes(packet, chunk, 0, chunk.Len())
+    chunk.Free()
+    _hand_over(c, packet)
+end
+
+func _finish(c &: Core):
+    if c.packet.Len() == 0:
+        ret
+    end
+    mut done := c.packet
+    c.packet = Vector {} as Vector<u8>
+    _hand_over(c, done)
+end
+
+func _need(c &: Core, n: int):
+    if c.packet.Len() > 0 and c.packet.Len() + _padded(n) > PACKET_SIZE:
+        _finish(c)
+    end
+    if c.packet.Len() == 0:
+        c.packet = _begin(c, c.peer_tag)
+    end
+end
+
+func _tell(c &: Core, chunk &: Vector<u8>):
+    if c.control.Len() >= _MAX_CONTROL or chunk.Len() > PACKET_SIZE - _HEADER:
+        chunk.Free()
+        ret
+    end
+    c.control.Push(chunk)
+end

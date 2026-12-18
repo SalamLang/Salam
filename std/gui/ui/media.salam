@@ -1,0 +1,459 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import str
+import mem
+import math
+import gui.paint
+import gui.style
+import gui.window
+
+const _MD_FIRST := 180
+const _MD_LAST := 189
+const _MD_FAILED := 3
+const _MD_READY := 2
+
+mut _md_bytes := null as u8*
+mut _md_cap := 0
+mut _md_cells := null as f64*
+
+struct _Player:
+    pub uid: int = 0
+    pub number: int = 0
+    pub src: str = ""
+    pub state: int = 1
+    pub told: int = 1
+    pub playing: bool = false
+    pub ends: int = 0
+    pub seeks: int = 0
+    pub volume: f64 = 1.0
+    pub muted: bool = false
+    pub loop: bool = false
+    pub duration: f64 = 0.0
+    pub time: f64 = 0.0
+    pub seq: f64 = 0.0
+    pub width: int = 0
+    pub height: int = 0
+end
+
+func _md_is(node: int): bool:
+    if node < 0 or _e.dom.nodes[node].k != _K_MEDIA:
+        ret false
+    end
+    kind := _e.dom.nodes[node].kind
+    ret kind == "video" or kind == "audio"
+end
+
+func _md_src(node: int): str:
+    src := _attr(_e.dom, node, "src")
+    if src.Len() > 0:
+        ret src
+    end
+    each k in _e.dom.nodes[node].kids:
+        if _e.dom.nodes[k].kind == "source":
+            ret _attr(_e.dom, k, "src")
+        end
+    end
+    ret ""
+end
+
+func _md_of(uid: int): int:
+    repeat _e.players.Len() in i:
+        if _e.players[i].uid == uid:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _md_find(node: int): int:
+    if node < 0 or node >= _e.ctl.Len():
+        ret -1
+    end
+    ret _md_of(_e.ctl[node].uid)
+end
+
+func _md_node(uid: int): int:
+    repeat math.MinI(_e.dom.nodes.Len(), _e.ctl.Len()) in n:
+        if _e.ctl[n].uid == uid and _md_is(n) and _live(n):
+            ret n
+        end
+    end
+    ret -1
+end
+
+func _md_level(i: int):
+    p := _e.players[i]
+    if p.number > 0:
+        _media_set(p.number, p.muted ? 0.0 : p.volume, p.loop)
+    end
+end
+
+func _md_drop(i: int):
+    p := _e.players[i]
+    if p.number > 0:
+        _media_close(p.number)
+    end
+    _sfree(p.src)
+    _e.players.RemoveAt(i)
+end
+
+func _md_free():
+    until _e.players.Len() > 0:
+        _md_drop(_e.players.Len() - 1)
+    end
+    _e.players.Free()
+end
+
+func _md_open(node: int, src: str):
+    path := _file_of(src)
+    number := _media_open(path, _e.dom.nodes[node].kind == "video")
+    _sfree(path)
+    _e.players.Push(
+        _Player {
+            uid = _e.ctl[node].uid,
+            number = number,
+            src = str.Clone(src),
+            state = number > 0 ? 1 : _MD_FAILED,
+            muted = _has_attr(_e.dom, node, "muted"),
+            loop = _has_attr(_e.dom, node, "loop")
+        }
+    )
+    i := _e.players.Len() - 1
+    _md_level(i)
+    if number == 0:
+        window.Wake()
+    else _has_attr(_e.dom, node, "autoplay"):
+        _media_play(number, true)
+    end
+end
+
+func _md_sync():
+    mut i := _e.players.Len() - 1
+    until i >= 0:
+        n := _md_node(_e.players[i].uid)
+        if n < 0 or _md_src(n) != _e.players[i].src:
+            _md_drop(i)
+            if n >= 0:
+                _sf_clear(n)
+            end
+        end
+        i--
+    end
+    repeat math.MinI(_e.dom.nodes.Len(), _e.ctl.Len()) in n:
+        if _md_is(n) and _live(n):
+            at := _md_find(n)
+            src := _md_src(n)
+            if at < 0:
+                if src.Len() > 0:
+                    _md_open(n, src)
+                end
+            else _e.players[at].loop != _has_attr(_e.dom, n, "loop"):
+                mut p := _e.players.Ref(at)
+                p.loop = not p.loop
+                _md_level(at)
+            end
+        end
+    end
+end
+
+func _md_tell(uid: int, kind: str):
+    n := _md_node(uid)
+    if n >= 0:
+        _fire(n, kind, false)
+    end
+end
+
+func _md_numbers(): f64*:
+    if _md_cells == null:
+        _md_cells = mem.AllocateZeroed(72 as u64) as f64*
+    end
+    repeat 9 in k:
+        _md_cells[k] = 0.0
+    end
+    ret _md_cells
+end
+
+func _md_picture(i: int):
+    p := _e.players[i]
+    info := _md_numbers()
+    size := -_media_read(p.number, null, 0, info)
+    if size <= 0:
+        ret
+    end
+    if size > _md_cap:
+        mem.Free(_md_bytes as void*)
+        _md_bytes = mem.Allocate(size as u64) as u8*
+        _md_cap = _md_bytes == null ? 0 : size
+    end
+    if _md_cap >= size and _media_read(p.number, _md_bytes, _md_cap, info) > 0:
+        _s := _sf_put(
+            _md_node(p.uid),
+            VideoFrame {
+                pixels = _md_bytes,
+                width = info[0] as int,
+                height = info[1] as int,
+                format = (info[2] as int) == 1 ? FrameFormat.NV12 : FrameFormat.RGBA,
+                rotation = info[3] as int
+            }
+        )
+    end
+end
+
+func _md_news(i: int):
+    p := _e.players[i]
+    v := _md_numbers()
+    mut state := p.state
+    if p.number > 0 and _media_info(p.number, v):
+        state = v[0] as int
+    end
+    playing := v[1] > 0.5
+    ends := v[2] as int
+    seeks := v[3] as int
+    time := v[5]
+    seq := v[8]
+    mut r := _e.players.Ref(i)
+    r.state = state
+    r.told = state
+    r.playing = playing
+    r.ends = ends
+    r.seeks = seeks
+    r.duration = v[4]
+    r.time = time
+    r.seq = seq
+    grown := r.width != (v[6] as int) or r.height != (v[7] as int)
+    r.width = v[6] as int
+    r.height = v[7] as int
+    if grown:
+        _sf_measure(_md_node(p.uid))
+    end
+    if seq != p.seq:
+        _md_picture(i)
+    end
+    uid := p.uid
+    if state == _MD_READY and p.told != _MD_READY:
+        _md_tell(uid, "loadedmetadata")
+        _md_tell(uid, "loadeddata")
+        _md_tell(uid, "canplay")
+    end
+    if state == _MD_FAILED and p.told != _MD_FAILED:
+        _md_tell(uid, "error")
+        ret
+    end
+    if playing and not p.playing:
+        _md_tell(uid, "play")
+    end
+    if seeks != p.seeks:
+        _md_tell(uid, "seeked")
+    end
+    if time != p.time:
+        _md_tell(uid, "timeupdate")
+    end
+    if not playing and p.playing:
+        _md_tell(uid, "pause")
+    end
+    if ends != p.ends:
+        _md_tell(uid, "ended")
+    end
+end
+
+func _md_poll():
+    mut uids := Vector {} as Vector<int>
+    repeat _e.players.Len() in i:
+        uids.Push(_e.players[i].uid)
+    end
+    each uid in uids:
+        at := _md_of(uid)
+        if at >= 0:
+            _md_news(at)
+        end
+    end
+    uids.Free()
+end
+
+func _md_settle():
+    repeat _e.players.Len() in i:
+        if _e.players[i].told != _e.players[i].state:
+            _md_poll()
+            ret
+        end
+    end
+end
+
+func _md_player(node: int): _Player:
+    at := _md_find(node)
+    ret at < 0 ? _Player {} : _e.players[at]
+end
+
+func _md_play(node: int, is_on: bool):
+    p := _md_player(node)
+    if p.number > 0:
+        _media_play(p.number, is_on)
+    end
+end
+
+func _md_seek(node: int, seconds: f64):
+    p := _md_player(node)
+    if p.number > 0:
+        _media_seek(p.number, seconds < 0.0 ? 0.0 : seconds)
+    end
+end
+
+func _md_sound(at: int):
+    _md_level(at)
+    _md_tell(_e.players[at].uid, "volumechange")
+end
+
+func _md_volume(node: int, volume: f64):
+    at := _md_find(node)
+    if at >= 0 and _e.players[at].volume != volume:
+        mut p := _e.players.Ref(at)
+        p.volume = volume
+        _md_sound(at)
+    end
+end
+
+func _md_mute(node: int, is_on: bool):
+    at := _md_find(node)
+    if at >= 0 and _e.players[at].muted != is_on:
+        mut p := _e.players.Ref(at)
+        p.muted = is_on
+        _md_sound(at)
+    end
+end
+
+func _md_track(c: _Box): _Box:
+    ret _Box { x = c.x + 44.0, y = c.y + c.h - 40.0, w = math.Max(0.0, c.w - 60.0), h = 40.0 }
+end
+
+func _md_controls(node: int): bool:
+    ret _md_is(node) and _has_attr(_e.dom, node, "controls")
+end
+
+func _md_type(node: int, k: window.Key):
+    p := _md_player(node)
+    if p.number == 0 or p.state == _MD_FAILED:
+        ret
+    end
+    if k == window.Key.Space or k == window.Key.Enter:
+        _media_play(p.number, not p.playing)
+    else k == window.Key.Left or k == window.Key.Right:
+        at := math.Max(0.0, p.time + (k == window.Key.Right ? 5.0 : -5.0))
+        _media_seek(p.number, p.duration > 0.0 ? math.Min(at, p.duration) : at)
+    end
+end
+
+func _md_press(node: int):
+    p := _md_player(node)
+    if p.number == 0 or p.state == _MD_FAILED:
+        ret
+    end
+    t := _md_track(_content_box(node))
+    if _e.my >= t.y and _e.mx >= t.x and t.w > 0.0 and p.duration > 0.0:
+        _media_seek(p.number, math.Max(0.0, math.Min(1.0, (_e.mx - t.x) / t.w)) * p.duration)
+        ret
+    end
+    _media_play(p.number, not p.playing)
+end
+
+func _md_button(cv &: paint.Canvas, x: f64, y: f64, playing: bool, col: paint.Color):
+    if playing:
+        _fill_round(cv, x, y, 4.0, 14.0, 1.0, col)
+        _fill_round(cv, x + 8.0, y, 4.0, 14.0, 1.0, col)
+        ret
+    end
+    sc := _e.scale
+    mut p := paint.NewPath()
+    p.MoveTo(x * sc, y * sc)
+    p.LineTo((x + 12.0) * sc, (y + 7.0) * sc)
+    p.LineTo(x * sc, (y + 14.0) * sc)
+    p.Close()
+    cv.FillPath(p, paint.FillRule.NonZero, col)
+    p.Free()
+end
+
+func _md_bar(cv &: paint.Canvas, node: int):
+    p := _md_player(node)
+    c := _content_box(node)
+    t := _md_track(c)
+    white := _grey(255)
+    cv.FillRect(_rect(c.x, t.y, c.w, t.h), paint.Color { a = 160 })
+    if p.state == _MD_FAILED:
+        _fill_round(cv, c.x + 16.0, t.y + 18.0, 12.0, 4.0, 2.0, _grey(150))
+        ret
+    end
+    _md_button(cv, c.x + 16.0, t.y + 13.0, p.playing, white)
+    _fill_round(cv, t.x, t.y + 18.0, t.w, 4.0, 2.0, _grey(120))
+    if p.duration > 0.0:
+        at := math.Max(0.0, math.Min(1.0, p.time / p.duration))
+        _fill_round(cv, t.x, t.y + 18.0, t.w * at, 4.0, 2.0, white)
+    end
+end
+
+func _md_key(node: int): i64:
+    if not _md_is(node):
+        ret 0
+    end
+    p := _md_player(node)
+    mut h := _hstr(p.state as i64, _attr(_e.dom, node, "poster"))
+    if _has_attr(_e.dom, node, "controls"):
+        h = _hmix(_hf(_hmix(h, p.playing ? 1 : 2), p.time), 3)
+    end
+    ret h
+end
+
+func _md_paint(cv &: paint.Canvas, node: int, b: _Box, g: _Geo, s &: style.Style):
+    if not _md_is(node):
+        ret
+    end
+    poster := _attr(_e.dom, node, "poster")
+    if _sf_find(node) < 0 and poster.Len() > 0:
+        k := _image_index(poster)
+        if k >= 0 and _img_ok[k]:
+            _paint_fitted(cv, node, _img_canvas[k], b, g, s)
+        end
+    end
+    if _md_controls(node):
+        _md_bar(cv, node)
+    end
+end
+
+func _md_natural(node: int, w &: f64, h &: f64): bool:
+    if not _md_is(node):
+        ret false
+    end
+    p := _md_player(node)
+    if _e.dom.nodes[node].kind == "audio":
+        shown := _has_attr(_e.dom, node, "controls")
+        w = shown ? 300.0 : 0.0
+        h = shown ? 54.0 : 0.0
+        ret true
+    end
+    if p.width > 0 and p.height > 0:
+        w = p.width as f64
+        h = p.height as f64
+        ret true
+    end
+    poster := _attr(_e.dom, node, "poster")
+    if poster.Len() > 0:
+        k := _image_index(poster)
+        if k >= 0 and _img_ok[k]:
+            w = _img_canvas[k].width as f64
+            h = _img_canvas[k].height as f64
+            ret true
+        end
+    end
+    ret false
+end

@@ -1,0 +1,237 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import device.mediasession
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import env
+    import gui.device
+    import mem
+    import os
+    import os.dbus
+    import str
+    import thread
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func socket(domain: int, kind: int, protocol: int): int
+        func bind(fd: int, addr: void*, size: u32): int
+        func listen(fd: int, backlog: int): int
+        func accept(fd: int, addr: void*, size: void*): int
+        func close(fd: int): int
+        func recv(fd: int, buf: void*, n: u64, flags: int): i64
+        func write(fd: int, buf: void*, n: u64): i64
+    end
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    const PLAYER := "org.mpris.MediaPlayer2.Player"
+
+    mut listener := -1
+    mut peer := -1
+    mut names := ""
+
+    func read_bytes(n: int, flags: int, out &: Vector<u8>): bool:
+        buf := mem.MustAllocateZeroed(1 as u64) as u8*
+        defer mem.Free(buf as void*)
+        repeat n:
+            if recv(peer, buf as void*, 1 as u64, flags) != 1:
+                ret false
+            end
+            out.Push(buf[0])
+        end
+        ret true
+    end
+
+    func read_line():
+        mut line := Vector {} as Vector<u8>
+        mut going := true
+        until going:
+            going = read_bytes(1, 0, line) and line.Get(line.Len() - 1) != (10 as u8)
+        end
+        line.Free()
+    end
+
+    func word(v: Vector<u8>, at: int): int:
+        a := v.Get(at) as int
+        b := v.Get(at + 1) as int
+        ret a + b * 256
+    end
+
+    func send(m &: dbus.Message):
+        m.serial = 9 as u32
+        try:
+            data := try dbus.EncodeMessage(m)
+            defer data.Free()
+            buf := mem.MustAllocateZeroed(data.Len() as u64) as u8*
+            defer mem.Free(buf as void*)
+            repeat data.Len() in i:
+                buf[i] = data.Get(i)
+            end
+            _n := write(peer, buf as void*, data.Len() as u64)
+        catch e:
+            println "FAIL encode", e.message
+        end
+        dbus.FreeMessage(m)
+    end
+
+    func receive(flags: int): dbus.Message:
+        mut data := Vector {} as Vector<u8>
+        defer data.Free()
+        if read_bytes(1, flags, data) and read_bytes(15, 0, data) and read_bytes((word(data, 12) + 7) / 8 * 8 + word(data, 4), 0, data):
+            try:
+                ret try dbus.DecodeMessage(data)
+            catch e:
+                println "FAIL decode", e.message
+            end
+        end
+        ret dbus.Message {}
+    end
+
+    func serve():
+        peer = accept(listener, null, null)
+        read_line()
+        _n := write(peer, "OK 1234\r\n" as void*, 9 as u64)
+        read_line()
+        repeat 3 in i:
+            mut m := receive(0)
+            mut reply := dbus.Message { kind = dbus.MessageKind.MethodReturn, reply_serial = m.serial }
+            if i == 0:
+                reply.body.Push(dbus.String(":1.7"))
+            else:
+                names += m.body.Get(0).s + "|"
+                reply.body.Push(dbus.Uint32((i == 1 ? 3 : 1) as u32))
+            end
+            send(reply)
+            dbus.FreeMessage(m)
+        end
+    end
+
+    func start_bus(): thread.Thread:
+        name := "salam-mpris-" + os.Pid()
+        addr := mem.MustAllocateZeroed(110 as u64) as u8*
+        defer mem.Free(addr as void*)
+        addr[0] = 1 as u8
+        repeat name.Len() in i:
+            addr[3 + i] = name[i] as u8
+        end
+        listener = socket(1, 1, 0)
+        if bind(listener, addr as void*, (3 + name.Len()) as u32) != 0 or listen(listener, 1) != 0:
+            println "FAIL listen"
+        end
+        _s := env.Set("DBUS_SESSION_BUS_ADDRESS", "unix:abstract=" + name)
+        ret thread.New(spawn(serve))
+    end
+
+    func heard():
+        mut going := true
+        until going:
+            mut m := receive(64)
+            going = m.kind != dbus.MessageKind.Invalid
+            if m.kind == dbus.MessageKind.ErrorReply:
+                println "  error", m.error_name
+            else m.kind == dbus.MessageKind.Signal:
+                println "  signal", m.member, m.body.Get(m.body.Len() > 1 ? 1 : 0).Text()
+            else going:
+                println "  answer", m.body.Len() > 0 ? m.body.Get(0).Text() : ""
+            end
+            dbus.FreeMessage(m)
+        end
+    end
+
+    func ask(face: str, member: str, args: Vector<dbus.Value>):
+        println member
+        mut m := dbus.NewMethodCall("", "/org/mpris/MediaPlayer2", face, member)
+        m.body = args
+        send(m)
+        if device.WatchReady():
+            device.Notify()
+        end
+        heard()
+    end
+
+    func none(): Vector<dbus.Value>:
+        ret Vector {}
+    end
+
+    func run():
+        worker := start_bus()
+        mediasession.OnCommand((r: mediasession.Request):
+            println "  got", r.command as int, r.seconds
+            if r.command == mediasession.Command.SeekTo:
+                mediasession.SetPlayback(mediasession.CurrentPlayback(), r.seconds)
+            else r.command == mediasession.Command.Toggle:
+                mediasession.SetPlayback(mediasession.Playback.Stopped, 0.0)
+            else r.command == mediasession.Command.Next:
+                mediasession.SetInfo(mediasession.Info { artist = "Sara" })
+            end
+        end)
+        mediasession.SetInfo(mediasession.Info { title = "Première", artist = "Arash", album = "One", artwork = "/a b/é.png", duration = 60.0 })
+        println "start", mediasession.IsSupported(), mediasession.Start("7 Player!"), mediasession.Start("again")
+        thread.Join(worker)
+        println names.StartsWith("org.mpris.MediaPlayer2._7Player|org.mpris.MediaPlayer2._7Player.instance")
+        face := dbus.properties_interface
+        ask(face, "GetAll", dbus.Values([dbus.String("org.mpris.MediaPlayer2")]))
+        ask(face, "GetAll", dbus.Values([dbus.String(PLAYER)]))
+        ask(face, "Get", dbus.Values([dbus.String(PLAYER), dbus.String("PlaybackStatus")]))
+        ask(face, "Get", dbus.Values([dbus.String(PLAYER), dbus.String("Secret")]))
+        ask(face, "Get", none())
+        ask(face, "GetAll", dbus.Values([dbus.String("a.b")]))
+        ask(face, "Set", dbus.Values([dbus.String(PLAYER), dbus.String("Rate"), dbus.Variant(dbus.Double(9.0))]))
+        println "commands"
+        mediasession.SetCommands([mediasession.Command.Toggle, mediasession.Command.SeekTo, mediasession.Command.Next])
+        heard()
+        println "playback"
+        mediasession.SetPlayback(mediasession.Playback.Paused, 20.0, 1.5)
+        heard()
+        println "same again"
+        mediasession.SetPlayback(mediasession.Playback.Paused, 20.2, 1.5)
+        heard()
+        ask(PLAYER, "Seek", dbus.Values([dbus.Int64(10000000)]))
+        ask(PLAYER, "Seek", dbus.Values([dbus.Int64(-90000000)]))
+        ask(PLAYER, "Seek", dbus.Values([dbus.Double(1.0)]))
+        ask(PLAYER, "SetPosition", dbus.Values([dbus.ObjectPath("/org/salamlang/track/1"), dbus.Int64(5000000)]))
+        ask(PLAYER, "SetPosition", dbus.Values([dbus.ObjectPath("/other"), dbus.Int64(6000000)]))
+        ask(PLAYER, "SetPosition", dbus.Values([dbus.ObjectPath("/org/salamlang/track/1"), dbus.Int64(61000000)]))
+        ask(PLAYER, "SetPosition", dbus.Values([dbus.Int64(1)]))
+        ask(PLAYER, "Pause", none())
+        ask(PLAYER, "Previous", none())
+        ask(PLAYER, "OpenUri", dbus.Values([dbus.String("file:///etc/passwd")]))
+        ask("org.mpris.MediaPlayer2", "Quit", none())
+        ask(PLAYER, "PlayPause", none())
+        ask(PLAYER, "Seek", dbus.Values([dbus.Int64(70000000)]))
+        println "running", mediasession.IsRunning(), device.WatchInterval()
+        close(peer)
+        if device.WatchReady():
+            device.Notify()
+        end
+        println "bus gone", mediasession.IsRunning(), device.WatchInterval()
+        close(listener)
+        again := start_bus()
+        println "again", mediasession.Start("7 Player!"), mediasession.IsRunning()
+        thread.Join(again)
+        mediasession.Stop()
+        println "stopped", mediasession.IsRunning(), device.WatchInterval()
+        close(peer)
+        close(listener)
+    end
+else:
+    func run():
+        println "linux only", mediasession.Last().command == mediasession.Command.None
+    end
+end
+
+func main:
+    run()
+end

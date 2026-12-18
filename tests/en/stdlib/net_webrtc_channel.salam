@@ -1,0 +1,690 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import mem
+import net.webrtc.channel
+import net.webrtc.sctp
+
+struct Parcel:
+    pub at: i64 = 0
+    pub to_b: bool = true
+    pub data: Vector<u8> = Vector {}
+end
+
+struct Pair:
+    pub a: channel.Channels = channel.Channels {}
+    pub b: channel.Channels = channel.Channels {}
+    pub now: i64 = 1000
+    pub delay: int = 20
+    pub sent: int = 0
+    pub lost: int = 0
+    pub lost_at: int = -1
+    pub chance: int = 0
+    pub seed: int = 1
+    pub twice: bool = false
+    pub swap: bool = false
+    pub way: Vector<Parcel> = Vector {}
+    pub heard_a: Vector<channel.Event> = Vector {}
+    pub heard_b: Vector<channel.Event> = Vector {}
+
+    pub func Start(limit: int) throw:
+        this.a = try channel.NewChannels(channel.Settings { client = true })
+        this.b = try channel.NewChannels(channel.Settings { client = false, channels = limit })
+    end
+
+    pub func Forget():
+        forget(this.heard_a)
+        forget(this.heard_b)
+    end
+
+    pub func Free():
+        this.Forget()
+        repeat this.way.Len() in i:
+            mut one := this.way.Get(i)
+            one.data.Free()
+        end
+        this.way.Free()
+        this.heard_a.Free()
+        this.heard_b.Free()
+        this.a.Free()
+        this.b.Free()
+    end
+end
+
+struct Bare:
+    pub a: channel.Channels = channel.Channels {}
+    pub raw: sctp.Association = sctp.Association {}
+    pub now: i64 = 1000
+    pub narrow: bool = false
+
+    pub func Start(client: bool, limit: int) throw:
+        this.a = try channel.NewChannels(channel.Settings { client = client, channels = limit })
+        this.raw = try sctp.NewAssociation(sctp.Settings {})
+        try this.a.Connect(this.now)
+        this.Pump(10)
+    end
+
+    pub func Pump(turns: int):
+        repeat turns:
+            mut one := this.a.Poll()
+            until one.Len() > 0:
+                this.raw.Feed(one, this.now)
+                one.Free()
+                one = this.a.Poll()
+            end
+            one.Free()
+            one = this.raw.Poll()
+            until one.Len() > 0:
+                if this.narrow and one.Get(12) == 2 as u8:
+                    one.Set(26, 0 as u8)
+                    one.Set(27, 1 as u8)
+                    sign(one)
+                end
+                this.a.Feed(one, this.now)
+                one.Free()
+                one = this.raw.Poll()
+            end
+            one.Free()
+            this.now += 100 as i64
+            this.a.Tick(this.now)
+            this.raw.Tick(this.now)
+        end
+    end
+
+    pub func Say(stream: int, protocol: int, text: str) throw:
+        mut d := unhex(text)
+        defer d.Free()
+        try this.raw.Send(stream, protocol as u32, d, sctp.Delivery {}, this.now)
+        this.Pump(4)
+    end
+
+    pub func Hear(title: str):
+        mut e := this.raw.Read()
+        until e.kind != sctp.EventKind.Nothing:
+            line := hex(e.data)
+            println title, e.kind, e.stream, e.protocol, e.ordered, line
+            mem.Free(line as void*)
+            e.Free()
+            e = this.raw.Read()
+        end
+    end
+
+    pub func Events(title: str):
+        mut count := 0
+        mut e := this.a.Read(this.now)
+        until e.kind != channel.EventKind.Nothing:
+            count++
+            println title, e.kind, e.channel, e.data.Len()
+            e.Free()
+            e = this.a.Read(this.now)
+        end
+        if count == 0:
+            println title, "nothing"
+        end
+        this.Pump(4)
+    end
+
+    pub func Free():
+        this.a.Free()
+        this.raw.Free()
+    end
+end
+
+func forget(list &: Vector<channel.Event>):
+    repeat list.Len() in i:
+        mut one := list.Get(i)
+        one.Free()
+    end
+    list.Clear()
+end
+
+func checksum(d: Vector<u8>, skip: bool): i64:
+    mut c := 0xFFFFFFFF as i64
+    repeat d.Len() in i:
+        c ^= (skip and i >= 8 and i < 12 ? 0 as i64 : d.Get(i) as i64)
+        repeat 8:
+            c = (c & (1 as i64)) != 0 ? (c >> 1) ^ (0x82F63B78 as i64) : c >> 1
+        end
+    end
+    ret c ^ (0xFFFFFFFF as i64)
+end
+
+func sign(d &: Vector<u8>):
+    c := checksum(d, true)
+    repeat 4 in i:
+        d.Set(8 + i, ((c >> (i * 8)) & (255 as i64)) as u8)
+    end
+end
+
+func digit(c: int): int:
+    ret c <= 57 ? c - 48 : c - 87
+end
+
+func unhex(text: str): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    p := text as void* as u8*
+    repeat text.Len() / 2 in i:
+        out.Push((digit(p[i * 2] as int) * 16 + digit(p[i * 2 + 1] as int)) as u8)
+    end
+    ret out
+end
+
+func hex(d: Vector<u8>): str:
+    marks := "0123456789abcdef" as void* as u8*
+    raw := mem.AllocateZeroed((d.Len() * 2 + 1) as u64)
+    out := raw as u8*
+    repeat d.Len() in i:
+        out[i * 2] = marks[(d.Get(i) as int) >> 4]
+        out[i * 2 + 1] = marks[(d.Get(i) as int) & 15]
+    end
+    ret raw as str
+end
+
+func filled(n: int, mark: int): Vector<u8>:
+    mut d := Vector {} as Vector<u8>
+    repeat n in i:
+        d.Push(((i * 31 + mark * 17) & 255) as u8)
+    end
+    ret d
+end
+
+func is_filled(d: Vector<u8>, n: int, mark: int): bool:
+    if d.Len() != n:
+        ret false
+    end
+    repeat n in i:
+        if d.Get(i) as int != ((i * 31 + mark * 17) & 255):
+            ret false
+        end
+    end
+    ret true
+end
+
+func roll(p &: Pair, sides: int): int:
+    p.seed = (p.seed * 1103 + 12345) % 1000003
+    ret p.seed / 7 % sides
+end
+
+func load(p &: Pair, to_b: bool):
+    mut one := to_b ? p.a.Poll() : p.b.Poll()
+    until one.Len() > 0:
+        p.sent++
+        if (p.chance > 0 and roll(p, 100) < p.chance) or p.sent == p.lost_at:
+            p.lost++
+            one.Free()
+        else:
+            late := p.swap and p.sent % 3 == 0 ? 35 : 0
+            if p.twice:
+                p.way.Push(
+                    Parcel { at = p.now + ((p.delay + 7) as i64), to_b = to_b, data = one.Copy() }
+                )
+            end
+            p.way.Push(Parcel { at = p.now + ((p.delay + late) as i64), to_b = to_b, data = one })
+        end
+        one = to_b ? p.a.Poll() : p.b.Poll()
+    end
+    one.Free()
+end
+
+func sooner(a: i64, b: i64): i64:
+    ret a < 0 or (b >= 0 and b < a) ? b : a
+end
+
+func travel(p &: Pair, millis: int):
+    last := p.now + (millis as i64)
+    mut going := true
+    until going:
+        mut e := p.a.Read(p.now)
+        until e.kind != channel.EventKind.Nothing:
+            p.heard_a.Push(e)
+            e = p.a.Read(p.now)
+        end
+        e = p.b.Read(p.now)
+        until e.kind != channel.EventKind.Nothing:
+            p.heard_b.Push(e)
+            e = p.b.Read(p.now)
+        end
+        load(p, true)
+        load(p, false)
+        mut next := sooner(p.a.Deadline(), p.b.Deadline())
+        repeat p.way.Len() in i:
+            next = sooner(next, p.way.Get(i).at)
+        end
+        if next < 0 or next > last:
+            p.now = last
+            going = false
+        else next > p.now:
+            p.now = next
+        end
+        mut i := 0
+        until i < p.way.Len():
+            if p.way.Get(i).at <= p.now:
+                mut one := p.way.RemoveAt(i)
+                if one.to_b:
+                    p.b.Feed(one.data, p.now)
+                else:
+                    p.a.Feed(one.data, p.now)
+                end
+                one.data.Free()
+            else:
+                i++
+            end
+        end
+        p.a.Tick(p.now)
+        p.b.Tick(p.now)
+    end
+end
+
+func show(title: str, list &: Vector<channel.Event>):
+    repeat list.Len() in i:
+        e := list.Get(i)
+        println title, e.kind, e.channel, e.data.Len()
+    end
+    forget(list)
+end
+
+func wire() throw:
+    mut t := Bare {}
+    try t.Start(true, 8)
+    id := try t.a.Open(
+        channel.Channel {
+            label = "chat",
+            protocol = "p",
+            ordered = false,
+            retransmits = 3
+        }, t.now
+    )
+    timed := try t.a.Open(channel.Channel { lifetime = 70000 }, t.now)
+    println "numbers", id, timed, t.a.StateOf(id)
+    t.Pump(4)
+    t.Hear("open")
+    try t.Say(0, 50, "02")
+    try t.Say(2, 51, "6869")
+    t.Events("answer")
+    println "state", t.a.StateOf(id), t.a.StateOf(timed), t.a.StateOf(4)
+    try t.a.SendText(id, "سلام", t.now)
+    try t.a.SendText(id, "", t.now)
+    mut d := unhex("00ff")
+    try t.a.SendBytes(timed, d, t.now)
+    d.Clear()
+    try t.a.SendBytes(timed, d, t.now)
+    d.Free()
+    t.Pump(4)
+    t.Hear("sent")
+    try t.Say(0, 56, "00")
+    try t.Say(0, 57, "00")
+    try t.Say(0, 53, "010203")
+    try t.Say(0, 52, "010203")
+    try t.Say(0, 77, "010203")
+    try t.Say(6, 53, "010203")
+    t.Events("got")
+    try t.Say(1, 50, "0382010000001388000200016162ff")
+    t.Events("bad name")
+    t.Hear("refused")
+    try t.Say(3, 50, "038201000000138800020001616278")
+    t.Events("peer opens")
+    c := try t.a.Info(3)
+    println "peer's channel", c.label, c.protocol, c.ordered, c.retransmits, c.lifetime, c.id
+    t.Hear("acknowledged")
+    t.a.Close(3, t.now)
+    println "closing", t.a.StateOf(3)
+    t.Pump(4)
+    t.Hear("close")
+    t.Events("half closed")
+    try t.raw.ResetStream(3, t.now)
+    t.Pump(4)
+    t.Events("closed")
+    t.Free()
+end
+
+func refused(title: str, stream: int, text: str) throw:
+    mut t := Bare {}
+    try t.Start(true, 2)
+    try t.Say(stream, 50, text)
+    t.Events(title)
+    t.Pump(4)
+    mut reset := false
+    mut e := t.raw.Read()
+    until e.kind != sctp.EventKind.Nothing:
+        reset = reset or (e.kind == sctp.EventKind.PeerReset and e.stream == stream)
+        e.Free()
+        e = t.raw.Read()
+    end
+    println title, "reset", reset, t.a.Status()
+    t.Free()
+end
+
+func hostile() throw:
+    try refused("wrong number", 2, "030001000000000000000000")
+    try refused("too short", 1, "0300010000000000000000")
+    try refused("label too long", 1, "0300010000000000ffff0000")
+    try refused("extra bytes", 1, "03000100000000000000000000")
+    try refused("unknown type", 1, "030301000000000000000000")
+    try refused("zero in label", 1, "03000100000000000001000000")
+    try refused("surrogate", 1, "030001000000000000030000eda080")
+    try refused("overlong", 1, "030001000000000000020000c0af")
+    try refused("cut short", 1, "030001000000000000020000e282")
+    try refused("euro sign", 1, "030001000000000000030000e282ac")
+    try refused("acknowledge nothing", 1, "02")
+    try refused("unknown control", 1, "09")
+    mut t := Bare {}
+    try t.Start(false, 3)
+    repeat 5 in i:
+        try t.Say(i * 2, 50, "030001000000000000000000")
+    end
+    t.Events("no more than three")
+    try t.Say(0, 50, "030001000000000000000000")
+    t.Events("opened twice")
+    println "state", t.a.StateOf(0), t.a.StateOf(2), t.a.StateOf(6), t.a.Status()
+    t.Free()
+    mut all := Bare {}
+    try all.Start(false, 200)
+    repeat 400 in i:
+        mut d := unhex("030001000000000000000000")
+        try all.raw.Send(i * 2, 50 as u32, d, sctp.Delivery {}, all.now)
+        d.Free()
+    end
+    mut opened := 0
+    repeat 40:
+        mut e := all.a.Read(all.now)
+        until e.kind != channel.EventKind.Nothing:
+            opened += e.kind == channel.EventKind.Opened ? 1 : 0
+            e.Free()
+            e = all.a.Read(all.now)
+        end
+        all.Pump(1)
+    end
+    println "many", opened, all.a.Status()
+    all.Free()
+end
+
+func harm(x: int, way: int): int:
+    if way == 1:
+        ret 0
+    end
+    if way == 2:
+        ret 255
+    end
+    if way == 3:
+        ret x ^ 128
+    end
+    ret way == 0 ? x ^ 1 : (x + 4) & 255
+end
+
+func damaged() throw:
+    mut t := Bare {}
+    try t.Start(true, 256)
+    mut good := unhex("03820100000013880003000161c3a978")
+    mut stream := 1
+    repeat good.Len() * 5 in i:
+        mut d := good.Copy()
+        d.Set(i / 5, harm(d.Get(i / 5) as int, i % 5) as u8)
+        try t.raw.Send(stream, 50 as u32, d, sctp.Delivery {}, t.now)
+        d.Free()
+        stream += 2
+        t.Pump(2)
+    end
+    repeat good.Len() - 1:
+        good.Pop()
+        try t.raw.Send(stream, 50 as u32, good, sctp.Delivery {}, t.now)
+        stream += 2
+        t.Pump(2)
+    end
+    good.Free()
+    mut opened := 0
+    mut e := t.a.Read(t.now)
+    until e.kind != channel.EventKind.Nothing:
+        opened += e.kind == channel.EventKind.Opened ? 1 : 0
+        e.Free()
+        e = t.a.Read(t.now)
+    end
+    t.Pump(20)
+    println "damaged", stream / 2, opened, t.a.Status()
+    t.Free()
+end
+
+func lopsided() throw:
+    mut t := Bare { narrow = true }
+    try t.Start(true, 8)
+    try t.Say(3, 50, "030001000000000000000000")
+    try t.Say(2, 50, "030001000000000000000000")
+    try t.Say(3, 53, "0102")
+    t.Events("streams without a way back")
+    only := try t.a.Open(channel.Channel {}, t.now)
+    t.Pump(4)
+    println "one way", only, t.a.StateOf(3), t.a.StateOf(2), t.a.Queued(), t.a.Status()
+    try:
+        try t.a.Open(channel.Channel {}, t.now)
+    catch e:
+        println e.message
+    end
+    t.Free()
+end
+
+func hasty() throw:
+    mut p := Pair { delay = 300 }
+    try p.Start(8)
+    try p.a.Connect(p.now)
+    travel(p, 5000)
+    id := try p.a.Open(channel.Channel { label = "gone", lifetime = 0 }, p.now)
+    travel(p, 10)
+    p.a.Close(id, p.now)
+    println "closed before the answer", p.a.StateOf(id)
+    travel(p, 5000)
+    show("a", p.heard_a)
+    show("b", p.heard_b)
+    once := try p.b.Open(channel.Channel { label = "once", lifetime = 0 }, p.now)
+    travel(p, 3000)
+    p.Forget()
+    try p.a.SendText(once, "one try", p.now)
+    travel(p, 3000)
+    show("b hears", p.heard_b)
+    p.Free()
+end
+
+func both() throw:
+    mut p := Pair {}
+    try p.Start(8)
+    early := try p.a.Open(channel.Channel { label = "early" }, p.now)
+    fixed := try p.a.Open(channel.Channel { label = "fixed", negotiated = true, id = 100 }, p.now)
+    try p.b.Open(channel.Channel { label = "fixed", negotiated = true, id = 100 }, p.now)
+    println "before", p.a.StateOf(early), p.a.StateOf(fixed)
+    try p.a.Connect(p.now)
+    try p.b.Connect(p.now)
+    travel(p, 1000)
+    back := try p.b.Open(channel.Channel { label = "back", lifetime = 100 }, p.now)
+    travel(p, 1000)
+    println "ids", early, fixed, back
+    show("a", p.heard_a)
+    show("b", p.heard_b)
+    mut big := filled(60000, 3)
+    try p.a.SendBytes(early, big, p.now)
+    try p.b.SendBytes(early, big, p.now)
+    try p.a.SendText(fixed, "متن کوتاه", p.now)
+    travel(p, 2000)
+    println "big", is_filled(p.heard_a.Get(0).data, 60000, 3), p.a.Queued(), p.b.Queued()
+    repeat p.heard_b.Len() in i:
+        if p.heard_b.Get(i).kind == channel.EventKind.Text:
+            words := p.heard_b.Get(i).AsText()
+            println "text", words, p.heard_b.Get(i).channel
+            mem.Free(words as void*)
+        end
+    end
+    p.Forget()
+    try p.a.SendBytes(early, big, p.now)
+    p.a.Close(early, p.now)
+    p.b.Close(fixed, p.now)
+    p.a.Close(fixed, p.now)
+    travel(p, 2000)
+    show("a closed", p.heard_a)
+    show("b closed", p.heard_b)
+    again := try p.a.Open(channel.Channel { label = "again" }, p.now)
+    travel(p, 1000)
+    c := try p.b.Info(again)
+    println "again", again, c.label, p.a.StateOf(again), p.b.StateOf(again)
+    p.Forget()
+    p.a.Shutdown(p.now)
+    travel(p, 2000)
+    show("a ended", p.heard_a)
+    show("b ended", p.heard_b)
+    println "ended", p.a.Status(), p.b.Status(), p.b.StateOf(again)
+    big.Free()
+    p.Free()
+end
+
+func story(p &: Pair): bool throw:
+    try p.Start(8)
+    first := try p.a.Open(channel.Channel { label = "first" }, p.now)
+    try p.a.Connect(p.now)
+    try p.b.Connect(p.now)
+    mut turns := 0
+    until turns < 2000 and p.a.StateOf(first) != channel.State.Open:
+        turns++
+        travel(p, 100)
+    end
+    second := try p.b.Open(channel.Channel { label = "second", ordered = false }, p.now)
+    until turns < 2000 and
+        (p.b.StateOf(second) != channel.State.Open or p.a.StateOf(second) != channel.State.Open):
+        turns++
+        travel(p, 100)
+    end
+    p.Forget()
+    mut d := filled(2500, 1)
+    defer d.Free()
+    repeat 4:
+        try p.a.SendBytes(first, d, p.now)
+        try p.b.SendText(second, "x", p.now)
+        try p.b.SendText(second, "", p.now)
+    end
+    p.a.Close(first, p.now)
+    p.b.Close(second, p.now)
+    until turns < 2000 and (p.heard_b.Len() < 6 or p.heard_a.Len() < 10):
+        turns++
+        travel(p, 100)
+    end
+    travel(p, 5000)
+    if p.heard_b.Len() != 6 or p.heard_a.Len() != 10:
+        ret false
+    end
+    mut whole := 0
+    repeat 6 in i:
+        whole += is_filled(p.heard_b.Get(i).data, 2500, 1) ? 1 : 0
+    end
+    mut empty := 0
+    mut closed := 0
+    repeat 10 in i:
+        e := p.heard_a.Get(i)
+        empty += e.kind == channel.EventKind.Text and e.data.Len() == 0 ? 1 : 0
+        closed += e.kind == channel.EventKind.Closed ? 1 : 0
+    end
+    third := try p.a.Open(channel.Channel { label = "third" }, p.now)
+    until turns < 2000 and p.b.StateOf(third) != channel.State.Open:
+        turns++
+        travel(p, 100)
+    end
+    ret whole == 4 and empty == 4 and closed == 2 and third == first and
+        p.b.StateOf(third) == channel.State.Open and p.a.Status() == sctp.State.Connected
+end
+
+func weather() throw:
+    mut clean := Pair {}
+    println "clean", try story(clean)
+    mut good := 0
+    repeat 1 to clean.sent in k:
+        mut p := Pair { lost_at = k }
+        if try story(p):
+            good++
+        end
+        p.Free()
+    end
+    println "each packet lost once", good == clean.sent, clean.sent > 20
+    clean.Free()
+    mut twice := Pair { twice = true, swap = true }
+    println "twice and out of order", try story(twice)
+    twice.Free()
+    mut far := Pair { delay = 1500 }
+    println "3 seconds round trip", try story(far)
+    far.Free()
+    mut storms := 0
+    repeat 10 in k:
+        mut p := Pair {
+            chance = 4 + k * 2,
+            seed = 5 + k,
+            swap = true,
+            twice = k % 2 == 1
+        }
+        if try story(p):
+            storms++
+        end
+        p.Free()
+    end
+    println "random loss up to 22 percent", storms
+end
+
+func try_open(p &: Pair, c: channel.Channel): str:
+    try:
+        try p.a.Open(c, p.now)
+    catch e:
+        ret e.message
+    end
+    ret "opened"
+end
+
+func mistakes() throw:
+    mut p := Pair {}
+    try p.Start(8)
+    println try_open(p, channel.Channel { retransmits = 1, lifetime = 1 })
+    println try_open(p, channel.Channel { negotiated = true })
+    println try_open(p, channel.Channel { negotiated = true, id = 5000 })
+    println try_open(p, channel.Channel { negotiated = true, id = 5 })
+    println try_open(p, channel.Channel { negotiated = true, id = 5 })
+    try:
+        try p.a.SendText(5, "x", p.now)
+    catch e:
+        println e.message
+    end
+    p.a.Close(5, p.now)
+    p.a.Close(77, p.now)
+    e := p.a.Read(p.now)
+    println "closed early", e.kind, e.channel, p.a.StateOf(5)
+    mut count := 0
+    until try_open(p, channel.Channel {}) == "opened":
+        count++
+    end
+    println "most", count, try_open(p, channel.Channel {})
+    try:
+        mut none := try channel.NewChannels(channel.Settings { channels = 0 })
+        none.Free()
+    catch e:
+        println e.message
+    end
+    p.a.Abort()
+    println "aborted", p.a.Status(), p.a.Reason()
+    println try_open(p, channel.Channel {})
+    p.Free()
+end
+
+func main:
+    try:
+        try wire()
+        try hostile()
+        try damaged()
+        try lopsided()
+        try hasty()
+        try both()
+        try weather()
+        try mistakes()
+    catch e:
+        println "failed", e.message
+    end
+end

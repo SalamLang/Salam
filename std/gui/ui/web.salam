@@ -36,7 +36,13 @@ if SALAM_JS:
         func salam_js_call(obj: i64, method: str, ...): i64
         func salam_js_item_at(listobj: i64, idx: i64): i64
         func salam_js_count_of(listobj: i64): i64
+        func salam_js_new(ctor: i64, ...): i64
+        func salam_js_create(tag: str): i64
+        func salam_js_get_context(canvas: i64, kind: str): i64
     end
+
+    mut _web_spare := 0 as i64
+    mut _web_ruled := false
 
     func _web_live(): bool:
         if _e.ready:
@@ -243,6 +249,34 @@ if SALAM_JS:
         end
     end
 
+    func _web_num(id: str, key: str, name: str): f64:
+        el := _web_el(id, key)
+        if salam_js_is_nullish(el):
+            ret 0.0
+        end
+        v := salam_js_get_num(el, name)
+        ret v >= 0.0 ? v : 0.0
+    end
+
+    func _web_set_num(id: str, key: str, name: str, value: f64):
+        el := _web_el(id, key)
+        if not salam_js_is_nullish(el):
+            salam_js_set_prop(el, name, value)
+        end
+    end
+
+    func _web_flag(id: str, key: str, name: str): bool:
+        el := _web_el(id, key)
+        ret not salam_js_is_nullish(el) and salam_js_get_bool(el, name)
+    end
+
+    func _web_set_flag(id: str, key: str, name: str, is_on: bool):
+        el := _web_el(id, key)
+        if not salam_js_is_nullish(el):
+            salam_js_set_prop(el, name, is_on)
+        end
+    end
+
     func _web_reveal(el: i64):
         how := salam_js_obj0()
         salam_js_set_prop(how, "block", "nearest")
@@ -303,6 +337,139 @@ if SALAM_JS:
             width = salam_js_get_num(r, "width"),
             height = salam_js_get_num(r, "height")
         }
+    end
+
+    func _web_pixel(t: int): u8:
+        ret (t < 0 ? 0 : (t > 16777215 ? 255 : t >> 16)) as u8
+    end
+
+    func _web_nv12(f: VideoFrame, stride: int, out: u8*):
+        chroma := stride * f.height
+        step := math.MaxI(stride, ((f.width + 1) / 2) * 2)
+        repeat f.height in y:
+            uv := chroma + (y / 2) * step
+            repeat f.width in x:
+                k := uv + (x / 2) * 2
+                u := (f.pixels[k] as int) - 128
+                v := (f.pixels[k + 1] as int) - 128
+                base := ((f.pixels[y * stride + x] as int) << 16) + 32768
+                o := (y * f.width + x) * 4
+                out[o] = _web_pixel(base + 91881 * v)
+                out[o + 1] = _web_pixel(base - 22554 * u - 46802 * v)
+                out[o + 2] = _web_pixel(base + 116130 * u)
+                out[o + 3] = 255
+            end
+        end
+    end
+
+    func _web_picture(pen: i64, f: VideoFrame, stride: int): i64:
+        picture := salam_js_call(pen, "createImageData", f.width, f.height)
+        data := salam_js_get_prop(picture, "data")
+        if f.format == FrameFormat.NV12:
+            view := salam_js_new(salam_js_global("Uint8Array"), salam_js_get_prop(data, "buffer"))
+            _web_nv12(f, stride, (view as void*) as u8*)
+            ret picture
+        end
+        cut := salam_js_get_prop(salam_js_get_prop(salam_js_global("Uint8Array"), "prototype"), "subarray")
+        row := f.width * 4
+        rows := stride == row ? 1 : f.height
+        n := stride == row ? row * f.height : row
+        repeat rows in y:
+            part := salam_js_call(cut, "call", f.pixels as void*, y * stride, y * stride + n)
+            salam_js_call(data, "set", part, y * row)
+        end
+        ret picture
+    end
+
+    func _web_pin(el: i64, side: str):
+        was := salam_js_get_attr(el, side)
+        if was.Len() > 0 and salam_js_is_nullish(salam_js_get_prop(el, "__salam_frame")):
+            salam_js_call(salam_js_get_prop(el, "style"), "setProperty", "--salam-frame-" + side, was + "px")
+        end
+    end
+
+    func _web_rules():
+        if _web_ruled:
+            ret
+        end
+        _web_ruled = true
+        sheet := salam_js_create("style")
+        salam_js_set_prop(
+            sheet, "textContent",
+            ":where(canvas){width:var(--salam-frame-width,auto);height:var(--salam-frame-height,auto);overflow:clip}"
+        )
+        salam_js_call(salam_js_get_prop(salam_js_global("document"), "head"), "appendChild", sheet)
+    end
+
+    func _web_fit(el: i64, w: int, h: int):
+        if salam_js_get_num(el, "width") != w as f64 or salam_js_get_num(el, "height") != h as f64:
+            salam_js_set_prop(el, "width", w)
+            salam_js_set_prop(el, "height", h)
+        end
+    end
+
+    func _web_show_frame(id: str, key: str, f: VideoFrame): bool:
+        el := _web_el(id, key)
+        mut stride := 0
+        mut turn := 0
+        if salam_js_is_nullish(el) or _web_name(el) != "canvas" or not _sf_valid(f, stride, turn):
+            ret false
+        end
+        pen := salam_js_get_context(el, "2d")
+        if salam_js_is_nullish(pen):
+            ret false
+        end
+        _web_rules()
+        _web_pin(el, "width")
+        _web_pin(el, "height")
+        if salam_js_is_nullish(salam_js_get_prop(el, "__salam_frame")):
+            salam_js_set_prop(el, "__salam_wide", salam_js_get_num(el, "width"))
+            salam_js_set_prop(el, "__salam_high", salam_js_get_num(el, "height"))
+            salam_js_set_prop(el, "__salam_frame", true)
+        end
+        turned := turn == 90 or turn == 270
+        w := turned ? f.height : f.width
+        h := turned ? f.width : f.height
+        _web_fit(el, w, h)
+        if turn == 0 and not f.mirror:
+            salam_js_call(pen, "putImageData", _web_picture(pen, f, stride), 0, 0)
+            ret true
+        end
+        if _web_spare == 0:
+            _web_spare = salam_js_create("canvas")
+        end
+        _web_fit(_web_spare, f.width, f.height)
+        side := salam_js_get_context(_web_spare, "2d")
+        salam_js_call(side, "putImageData", _web_picture(side, f, stride), 0, 0)
+        mut a := turn == 0 ? 1 : (turn == 180 ? -1 : 0)
+        b := turn == 90 ? 1 : (turn == 270 ? -1 : 0)
+        mut c := -b
+        d := a
+        mut e := turn == 90 or turn == 180 ? w : 0
+        bottom := turn == 180 or turn == 270 ? h : 0
+        if f.mirror:
+            a = -a
+            c = -c
+            e = w - e
+        end
+        salam_js_set_prop(el, "width", w)
+        salam_js_set_prop(pen, "imageSmoothingEnabled", false)
+        salam_js_call(pen, "setTransform", a, b, c, d, e, bottom)
+        salam_js_call(pen, "drawImage", _web_spare, 0, 0)
+        salam_js_call(pen, "setTransform", 1, 0, 0, 1, 0, 0)
+        ret true
+    end
+
+    func _web_clear_frame(id: str, key: str):
+        el := _web_el(id, key)
+        if salam_js_is_nullish(el) or salam_js_is_nullish(salam_js_get_prop(el, "__salam_frame")):
+            ret
+        end
+        salam_js_set_prop(el, "width", salam_js_get_num(el, "__salam_wide"))
+        salam_js_set_prop(el, "height", salam_js_get_num(el, "__salam_high"))
+        if _web_spare != 0:
+            _web_fit(_web_spare, 0, 0)
+        end
     end
 
     func _web_runs(): int:
@@ -441,6 +608,22 @@ else:
         _n := _id.Len()
     end
 
+    func _web_num(_id: str, _key: str, _name: str): f64:
+        ret 0.0
+    end
+
+    func _web_set_num(_id: str, _key: str, _name: str, _value: f64):
+        _n := _id.Len()
+    end
+
+    func _web_flag(_id: str, _key: str, _name: str): bool:
+        ret false
+    end
+
+    func _web_set_flag(_id: str, _key: str, _name: str, _on: bool):
+        _n := _id.Len()
+    end
+
     func _web_focus(_id: str, _key: str):
         _n := _id.Len()
     end
@@ -467,6 +650,14 @@ else:
 
     func _web_event(): Event:
         ret Event {}
+    end
+
+    func _web_show_frame(_id: str, _key: str, _f: VideoFrame): bool:
+        ret false
+    end
+
+    func _web_clear_frame(_id: str, _key: str):
+        _n := 0
     end
 
     func _web_native_only(_name: str): bool:

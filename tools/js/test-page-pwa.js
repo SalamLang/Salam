@@ -118,7 +118,8 @@ function built() {
     "a build without the keys has no worker and no manifest",
     !fs.existsSync(path.join(root, "plain", "sw.js")) &&
       !fs.existsSync(path.join(root, "plain", "manifest.webmanifest")) &&
-      !/manifest|serviceWorker|__salam_store/.test(plain),
+      plain.length > 0 &&
+      !/rel="manifest"|serviceWorker|window\.__salam_store/.test(plain),
   );
   const manifest = JSON.parse(read("one", "manifest.webmanifest"));
   check(

@@ -95,6 +95,7 @@ func _quiet(c &: Core):
     c.sack_at = -1
     c.ask_at = -1
     c.beat_at = -1
+    c.probe_at = -1
     c.close_at = -1
     c.guard_at = -1
     repeat c.queue.Len() - c.queue_at in i:
@@ -276,6 +277,11 @@ end
 
 func _on_error(c &: Core, d: Vector<u8>, at: int, n: int, now: i64):
     if c.step == _AT_ECHOED and n >= 4 and _get16(d, at) == 3:
+        c.stale++
+        if c.stale > _TRIES_OPEN:
+            _fail(c, "the other side keeps refusing its own cookie")
+            ret
+        end
         c.step = _AT_WAIT
         _say_init(c, now)
     end
@@ -303,6 +309,11 @@ func _on_beat_ack(c &: Core, d: Vector<u8>, at: int, n: int, now: i64):
     _measure(c, now - c.beat_sent)
     c.beat_sent = -1
     c.errors = 0
+    c.probe_at = -1
+    soon := now + (c.rto as i64)
+    if c.data_at > soon:
+        c.data_at = soon
+    end
 end
 
 func _beat(c &: Core, now: i64):
@@ -313,6 +324,20 @@ func _beat(c &: Core, now: i64):
             ret
         end
     end
+    _ask_beat(c, now)
+end
+
+func _probe(c &: Core, now: i64):
+    if c.step >= _AT_SENT:
+        c.probe_at = -1
+        ret
+    end
+    c.probe_at = now + (c.probe_gap as i64)
+    c.probe_gap = c.probe_gap * 2 > _RTO_MOST ? _RTO_MOST : c.probe_gap * 2
+    _ask_beat(c, now)
+end
+
+func _ask_beat(c &: Core, now: i64):
     c.beat.Free()
     c.beat = _random(8)
     c.beat_sent = now
@@ -521,7 +546,8 @@ func _due(at: i64, now: i64): bool:
 end
 
 func _longer(c &: Core):
-    c.rto *= 2 > _RTO_MOST ? _RTO_MOST : c.rto * 2
+    twice := c.rto * 2
+    c.rto = twice > _RTO_MOST ? _RTO_MOST : twice
 end
 
 func _tick(c &: Core, now: i64):
@@ -562,6 +588,9 @@ func _tick(c &: Core, now: i64):
     if _due(c.beat_at, now):
         _beat(c, now)
     end
+    if _due(c.probe_at, now):
+        _probe(c, now)
+    end
     if _due(c.close_at, now):
         c.close_tries++
         if c.close_tries > _TRIES:
@@ -590,6 +619,7 @@ func _deadline(c: Core): i64:
     at = _earlier(at, c.sack_at)
     at = _earlier(at, c.ask_at)
     at = _earlier(at, c.beat_at)
+    at = _earlier(at, c.probe_at)
     at = _earlier(at, c.close_at)
     ret _earlier(at, c.guard_at)
 end

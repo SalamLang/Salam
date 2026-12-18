@@ -1,0 +1,162 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package api
+
+import net.http
+import net.router
+import filepath
+import os
+import str
+import mem
+
+mut _public_root := ""
+
+mut _public_keys := Vector {} as Vector<str>
+
+mut _public_fns := Vector {} as Vector<i64>
+
+func _public_find(h: i64, rel &: str, slash &: bool): str:
+    raw := http.Path(h)
+    if _public_root.Len() == 0 or not str.StartsWith(raw, "/") or str.Contains(raw, "%00"):
+        ret str.Clone("")
+    end
+    tail := raw.Substr(1, raw.Len() - 1)
+    kept := str.Replace(tail, "+", "%2B")
+    path := http.UrlDecode(kept)
+    mem.Free(kept as void *)
+    mem.Free(tail as void *)
+    ends := path.Len() == 0 or str.EndsWith(path, "/")
+    mem.Free(rel as void *)
+    rel = path.Len() > 0 and ends ? path.Substr(0, path.Len() - 1) : str.Clone(path)
+    root := path.Len() == 0
+    mem.Free(path as void *)
+    target := root ? str.Clone(_public_root) : _file_join(_public_root, rel)
+    if target.Len() == 0:
+        ret target
+    end
+    if not os.IsDir(target):
+        if ends:
+            mem.Free(target as void *)
+            ret str.Clone("")
+        end
+        ret target
+    end
+    index := filepath.Join(target, "index.html")
+    mem.Free(target as void *)
+    if not os.Exists(index) or os.IsDir(index) or not _file_within(_public_root, index):
+        mem.Free(index as void *)
+        ret str.Clone("")
+    end
+    slash = not ends
+    ret index
+end
+
+func _public_covers(key: str, rel: str): bool:
+    n := key.Len()
+    if n == 0: ret true end
+    if rel.Len() < n or (rel.Len() > n and _byte(rel, n) != 47): ret false end
+    repeat n in i:
+        if _lower(_byte(key, i)) != _lower(_byte(rel, i)): ret false end
+    end
+    ret true
+end
+
+func _public_fn(rel: str): i64:
+    mut best := -1
+    mut fn := 0 as i64
+    repeat _public_keys.Len() in i:
+        key := _public_keys.Get(i)
+        if key.Len() > best and _public_covers(key, rel):
+            best = key.Len()
+            fn = _public_fns.Get(i)
+        end
+    end
+    ret fn
+end
+
+func _public_serve(h: i64):
+    m := http.Method(h)
+    mut rel := str.Clone("")
+    mut slash := false
+    mut fn := 0 as i64
+    mut found := false
+    if m == "GET" or m == "HEAD":
+        target := _public_find(h, rel, slash)
+        found = target.Len() > 0
+        mem.Free(target as void *)
+        if found: fn = _public_fn(rel) end
+    end
+    mem.Free(rel as void *)
+    if not found:
+        NotFound(h)
+        ret
+    end
+    if fn != 0:
+        callhandler(fn, h)
+        ret
+    end
+    req := Begin(h, "GET", "/*public")
+    SendPublic(req)
+    End(req)
+end
+
+@en "SendPublic"
+@fa "فرستادن پرونده عمومی"
+pub func SendPublic(req: Request):
+    c := req.st as _Call*
+    if _late(c):
+        _answer_fail(req, 504, "timeout")
+        ret
+    end
+    mut rel := str.Clone("")
+    mut slash := false
+    target := _public_find(req.h, rel, slash)
+    mem.Free(rel as void *)
+    defer mem.Free(target as void *)
+    if target.Len() == 0:
+        _answer_fail(req, 404, "not_found")
+        ret
+    end
+    if slash:
+        q := http.RawQuery(req.h)
+        loc := http.Path(req.h) + (q.Len() > 0 ? "/?" : "/") + q
+        http.SetHeader(req.h, "Location", loc)
+        mem.Free(loc as void *)
+        http.SetStatus(req.h, 308)
+        _seal(c)
+        ret
+    end
+    http.SetHeader(req.h, "Cache-Control", "no-cache")
+    _file_send(c, target, "", "")
+end
+
+@en "MountPublic"
+@fa "نصب پوشه عمومی"
+pub func MountPublic(r &: router.Router, dir: str):
+    if _public_root.Len() > 0:
+        mem.Free(_public_root as void *)
+    end
+    _public_root = str.Clone(dir)
+    _public_keys.Clear()
+    _public_fns.Clear()
+    router.SetFallback(r, _public_serve)
+end
+
+@en "RoutePublic"
+@fa "مسیر پوشه عمومی"
+pub func RoutePublic(prefix: str, fn: i64):
+    key := str.TrimSuffix(str.TrimPrefix(prefix, "/"), "/")
+    _public_keys.Push(key)
+    _public_fns.Push(fn)
+end

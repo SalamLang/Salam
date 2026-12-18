@@ -1,0 +1,70 @@
+import tls
+
+func carry(src &: tls.Dtls, dst &: tls.Dtls, now: i64): bool:
+    mut moved := false
+    mut dg := src.Poll()
+    until dg.Len() > 0:
+        try:
+            try dst.Feed(dg, now)
+        catch e:
+            println "dropped a datagram:", e.message
+        end
+        dg.Free()
+        moved = true
+        dg = src.Poll()
+    end
+    dg.Free()
+    ret moved
+end
+
+func same(a: Vector<u8>, b: Vector<u8>): bool:
+    if a.Len() != b.Len() or a.Len() == 0:
+        ret false
+    end
+    repeat a.Len() in i:
+        if a.Get(i) != b.Get(i):
+            ret false
+        end
+    end
+    ret true
+end
+
+func main:
+    try:
+        mut id := try tls.SelfSigned("peer", 30)
+        mut mark := id.Fingerprint()
+        mut offer := Vector {} as Vector<int>
+        offer.Push(tls.SRTP_AEAD_AES_128_GCM)
+
+        mut client := try tls.NewDtlsClient(id, mark, offer, 0 as i64)
+        mut server := try tls.NewDtlsServer(id, mark, offer)
+        mut now := 0 as i64
+        mut rounds := 0
+        until rounds < 50 and not (client.Ready() and server.Ready()):
+            rounds++
+            mut moved := carry(client, server, now)
+            if carry(server, client, now):
+                moved = true
+            end
+            if not moved:
+                now += 1000
+                try client.Tick(now)
+                try server.Tick(now)
+            end
+        end
+
+        mut ours := try client.Keys()
+        mut theirs := try server.Keys()
+        println "profile", client.Profile(), "material", ours.Len(), "bytes"
+        println "both sides agree:", same(ours, theirs)
+        ours.Free()
+        theirs.Free()
+        client.Free()
+        server.Free()
+        offer.Free()
+        mark.Free()
+        id.Free()
+    catch e:
+        println e.message
+    end
+end

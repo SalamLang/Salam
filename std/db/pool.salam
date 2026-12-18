@@ -13,6 +13,8 @@
 
 package db
 
+import sync
+
 @en "NO_LEASE"
 @fa "بدون اجاره"
 pub const NO_LEASE := -1
@@ -29,30 +31,15 @@ pub struct Pool:
     @en "limit"
     @fa "حد"
     pub limit: int = 0
+    @en "lock"
+    @fa "قفل"
+    pub lock: sync.Mutex
+    @en "ready"
+    @fa "آماده"
+    pub ready: sync.CondVar
 end
 
-@en "NewPool"
-@fa "استخر جدید"
-pub func NewPool(limit: int): Pool:
-    ret Pool {
-        conns = Vector {} as Vector<dyn Connection> taken = Vector {} as Vector<int> limit = limit
-    }
-end
-
-@en "Add"
-@fa "افزودن"
-pub func Add(p &: Pool, c: dyn Connection): bool:
-    if p.limit > 0 and p.conns.Len() >= p.limit:
-        ret false
-    end
-    p.conns.Push(c)
-    p.taken.Push(0)
-    ret true
-end
-
-@en "Acquire"
-@fa "گرفتن"
-pub func Acquire(p &: Pool): int:
+func _TakeFree(p &: Pool): int:
     mut i := 0
     until i < p.conns.Len():
         if p.taken.Get(i) == 0:
@@ -62,6 +49,60 @@ pub func Acquire(p &: Pool): int:
         i++
     end
     ret NO_LEASE
+end
+
+@en "NewPool"
+@fa "استخر جدید"
+pub func NewPool(limit: int): Pool:
+    ret Pool {
+        conns = Vector {} as Vector<dyn Connection>
+        taken = Vector {} as Vector<int>
+        limit = limit
+        lock = sync.NewMutex()
+        ready = sync.NewCondVar()
+    }
+end
+
+@en "Add"
+@fa "افزودن"
+pub func Add(p &: Pool, c: dyn Connection): bool:
+    sync.Lock(p.lock)
+    if p.limit > 0 and p.conns.Len() >= p.limit:
+        sync.Unlock(p.lock)
+        ret false
+    end
+    p.conns.Push(c)
+    p.taken.Push(0)
+    sync.Signal(p.ready)
+    sync.Unlock(p.lock)
+    ret true
+end
+
+@en "Acquire"
+@fa "گرفتن"
+pub func Acquire(p &: Pool): int:
+    sync.Lock(p.lock)
+    lease := _TakeFree(p)
+    sync.Unlock(p.lock)
+    ret lease
+end
+
+@en "AcquireTimeout"
+@fa "گرفتن با مهلت"
+pub func AcquireTimeout(p &: Pool, ms: int): int:
+    deadline := sync.NowMs() + (ms as i64)
+    sync.Lock(p.lock)
+    mut lease := _TakeFree(p)
+    until lease == NO_LEASE:
+        left := deadline - sync.NowMs()
+        if left <= 0:
+            break
+        end
+        sync.WaitCondTimeout(p.ready, p.lock, left)
+        lease = _TakeFree(p)
+    end
+    sync.Unlock(p.lock)
+    ret lease
 end
 
 @en "Leased"
@@ -80,7 +121,10 @@ pub func Release(p &: Pool, lease: int):
     if lease < 0 or lease >= p.taken.Len():
         ret
     end
+    sync.Lock(p.lock)
     p.taken.Set(lease, 0)
+    sync.Signal(p.ready)
+    sync.Unlock(p.lock)
 end
 
 @en "Size"
@@ -108,6 +152,7 @@ pub func InUse(p: Pool): int: ret Size(p) - Idle(p) end
 @en "DropDead"
 @fa "حذف مرده ها"
 pub func DropDead(p &: Pool): int:
+    sync.Lock(p.lock)
     mut removed := 0
     mut i := 0
     until i < p.conns.Len():
@@ -120,12 +165,14 @@ pub func DropDead(p &: Pool): int:
             i++
         end
     end
+    sync.Unlock(p.lock)
     ret removed
 end
 
 @en "CloseAll"
 @fa "بستن همه"
 pub func CloseAll(p &: Pool):
+    sync.Lock(p.lock)
     mut i := 0
     until i < p.conns.Len():
         p.conns.Get(i).Close()
@@ -133,6 +180,7 @@ pub func CloseAll(p &: Pool):
     end
     p.conns.Clear()
     p.taken.Clear()
+    sync.Unlock(p.lock)
 end
 
 @en "Free"
@@ -141,4 +189,6 @@ pub func Free(p &: Pool):
     CloseAll(p)
     p.conns.Free()
     p.taken.Free()
+    sync.Destroy(p.lock)
+    sync.DestroyCondVar(p.ready)
 end

@@ -113,6 +113,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam sql generate` writes functions that `throw` when a query fails or `sql.Fill` refuses it, so a missing table or a lost connection is no longer the same as no rows, and the row structs are `pub`, which ends W333. With PostgreSQL, `$2` and `$1` give one parameter for each number in the order of the numbers, also when a number is used twice. Callers of generated functions now need `try`.
 - A page server (`web = "ssr"`) no longer names the compiler version in `Server` and `X-Powered-By` (both say `Salam`), and adds the headers listed in `public/_headers` (`Name: value` per line) to pages, static files and 404 answers, so a project can carry HSTS, CSP and the like. The file is not served. `net.ssr` has `SetHeaders` and `LoadHeaders` for the same. Part of #5934.
 - A page server (`web = "ssr"`) serves static files under `/assets/` and files with a content hash in the name (such as `index.1a2b3c4d5e.js`) with `Cache-Control: public, max-age=31536000, immutable`; other files still revalidate. Part of #5941.
 - A page server (`web = "ssr"`) answers the trailing slash redirect with `301` instead of `302`, in both modes of `trailing slash`, so search engines keep one address. Redirects that page code asks for stay `302`. Part of #5940.

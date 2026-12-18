@@ -5,52 +5,61 @@ import db
 import db.sql
 import mem
 
-struct GetUserRow:
+pub struct GetUserRow:
     pub id: i64 = 0 as i64
     pub email: str = ""
     pub name: str? = null
 end
 
-func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str:
+func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str throw:
     mut rep := sql.Report {}
     out := sql.Fill(raw, a, sql.DialectNamed(c.Kind()), rep)
+    if rep.errors > 0:
+        mem.Free(out as void*)
+        e := Error.New(ErrorKind.InvalidArgument, rep.items.Get(0).message).OwnMessage()
+        sql.FreeReport(rep)
+        throw e
+    end
     sql.FreeReport(rep)
     ret out
 end
 
-pub func GetUser(c: dyn db.Connection, email: str, ok &: bool): GetUserRow:
+pub func GetUser(c: dyn db.Connection, email: str, ok &: bool): GetUserRow throw:
     mut a := sql.NewArgs()
+    defer sql.FreeArgs(a)
     sql.AddText(a, email)
-    q := fill_query(c, "SELECT id, email, name FROM users WHERE email = ?", a)
-    sql.FreeArgs(a)
+    q := try fill_query(c, "SELECT id, email, name FROM users WHERE email = ?", a)
+    defer mem.Free(q as void*)
     mut out := GetUserRow {}
     ok = false
     r := c.Query(q)
-    if r.Ok():
-        if r.Next():
-            out.id = r.Int64(0)
-            out.email = r.Text(1)
-            if r.IsNull(2):
-                out.name = null
-            else:
-                out.name = r.Text(2)
-            end
-            ok = true
-        end
-        r.Close()
+    if not r.Ok():
+        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()
     end
-    mem.Free(q as void*)
+    if r.Next():
+        out.id = r.Int64(0)
+        out.email = r.Text(1)
+        if r.IsNull(2):
+            out.name = null
+        else:
+            out.name = r.Text(2)
+        end
+        ok = true
+    end
+    r.Close()
     ret out
 end
 
-pub func CreateUser(c: dyn db.Connection, email: str, name: str): bool:
+pub func CreateUser(c: dyn db.Connection, email: str, name: str): bool throw:
     mut a := sql.NewArgs()
+    defer sql.FreeArgs(a)
     sql.AddText(a, email)
     sql.AddText(a, name)
-    q := fill_query(c, "INSERT INTO users (email, name) VALUES (?, ?)", a)
-    sql.FreeArgs(a)
-    done := c.Exec(q) == 0
-    mem.Free(q as void*)
-    ret done
+    q := try fill_query(c, "INSERT INTO users (email, name) VALUES (?, ?)", a)
+    defer mem.Free(q as void*)
+    if c.Exec(q) != 0:
+        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()
+    end
+    ret true
 end
 

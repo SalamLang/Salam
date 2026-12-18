@@ -1,0 +1,546 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package camera
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import env
+    import gui.device
+    import mem
+    import str
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func open(path: str, flags: int, ...): int
+        func close(fd: int): int
+        func ioctl(fd: int, req: usize, ...): int
+        func mmap(addr: void*, len: usize, prot: int, flags: int, fd: int, offset: size): void*
+        func munmap(addr: void*, len: usize): int
+        func __errno_location(): void*
+    end
+
+    const _QUERYCAP := 0x80685600
+    const _ENUM_FMT := 0xc0405602
+    const _ENUM_SIZES := 0xc02c564a
+    const _ENUM_RATES := 0xc034564b
+    const _S_FMT := 0xc0d05605
+    const _SET_RATE := 0xc0cc5616
+    const _REQBUFS := 0xc0145608
+    const _QUERYBUF := 0xc0585609
+    const _QBUF := 0xc058560f
+    const _DQBUF := 0xc0585611
+    const _STREAMON := 0x40045612
+    const _STREAMOFF := 0x40045613
+    const _NV12 := 0x3231564e
+    const _YUYV := 0x56595559
+    const _BUFFERS := 4
+
+    mut _cam_found := -1
+    mut _cam_fd := -1
+    mut _cam_state := 0
+    mut _cam_watch := 0
+    mut _cam_news := false
+    mut _cam_maps := Vector {} as Vector<void*>
+    mut _cam_lens := Vector {} as Vector<int>
+    mut _cam_held := -1
+    mut _cam_seq := 0.0
+    mut _cam_time := 0.0
+    mut _cam_w := 0
+    mut _cam_h := 0
+    mut _cam_stride := 0
+    mut _cam_format := 0
+    mut _cam_full := false
+    mut _cam_luma := null as u8*
+    mut _cam_chroma := null as u8*
+    mut _cam_pack := null as u8*
+    mut _cam_pack_cap := 0
+
+    func _errno(): int:
+        ret (__errno_location() as int*)[0]
+    end
+
+    func _ask(fd: int, req: i64, arg: void*): bool:
+        repeat 8:
+            if ioctl(fd, req as usize, arg) >= 0:
+                ret true
+            end
+            if _errno() != 4:
+                ret false
+            end
+        end
+        ret false
+    end
+
+    func _words(bytes: int): int*:
+        ret mem.AllocateZeroed(bytes as u64) as int*
+    end
+
+    func _paths(): Vector<str>:
+        mut out := Vector {} as Vector<str>
+        if SALAM_ARCH_X86 or SALAM_ARCH_ARM:
+            ret out
+        end
+        one := env.Get("SALAM_CAMERA")
+        if one.Len() > 0:
+            out.Push(str.Clone(one))
+            ret out
+        end
+        repeat 64 in i:
+            out.Push("/dev/video" + str.FromInt(i))
+        end
+        ret out
+    end
+
+    func _open_camera(path: str): int:
+        fd := open(path, 0x80802)
+        if fd < 0:
+            ret -1
+        end
+        cap := _words(104)
+        ok := _ask(fd, _QUERYCAP, cap as void*)
+        all := cap[21] as u32
+        node := cap[22] as u32
+        mem.Free(cap as void*)
+        can := (all & (0x80000000 as u32)) != (0 as u32) ? node : all
+        need := 0x04000001 as u32
+        if not ok or (can & need) != need:
+            close(fd)
+            ret -1
+        end
+        ret fd
+    end
+
+    func _has_format(fd: int, format: int): bool:
+        desc := _words(64)
+        mut has := false
+        repeat 64 in i:
+            desc[0] = i
+            desc[1] = 1
+            if not _ask(fd, _ENUM_FMT, desc as void*):
+                break
+            end
+            if desc[11] == format:
+                has = true
+                break
+            end
+        end
+        mem.Free(desc as void*)
+        ret has
+    end
+
+    func _best_format(fd: int): int:
+        if _has_format(fd, _NV12):
+            ret _NV12
+        end
+        ret _has_format(fd, _YUYV) ? _YUYV : 0
+    end
+
+    func _first(): int:
+        mut refused := false
+        paths := _paths()
+        defer paths.FreeAll()
+        each path in paths:
+            fd := _open_camera(path)
+            if fd >= 0:
+                if _best_format(fd) != 0:
+                    ret fd
+                end
+                close(fd)
+            else _errno() == 13:
+                refused = true
+            end
+        end
+        ret refused ? -2 : -1
+    end
+
+    func _rates(fd: int, format: int, w: int, h: int, low &: int, high &: int):
+        ival := _words(52)
+        repeat 64 in i:
+            ival[0] = i
+            ival[1] = format
+            ival[2] = w
+            ival[3] = h
+            if not _ask(fd, _ENUM_RATES, ival as void*):
+                break
+            end
+            steps := ival[4] == 1 ? 1 : 2
+            repeat steps in k:
+                num := ival[5 + k * 2]
+                den := ival[6 + k * 2]
+                if num > 0 and den > 0:
+                    fps := (den + num / 2) / num
+                    if fps > high:
+                        high = fps
+                    end
+                    if fps > 0 and (low == 0 or fps < low):
+                        low = fps
+                    end
+                end
+            end
+            if steps == 2:
+                break
+            end
+        end
+        mem.Free(ival as void*)
+    end
+
+    func _describe(path: str, fd: int): str:
+        format := _best_format(fd)
+        if format == 0:
+            ret ""
+        end
+        mut sizes := ""
+        mut low := 0
+        mut high := 0
+        size := _words(44)
+        repeat 256 in i:
+            size[0] = i
+            size[1] = format
+            if not _ask(fd, _ENUM_SIZES, size as void*):
+                break
+            end
+            exact := size[2] == 1
+            w := exact ? size[3] : size[4]
+            h := exact ? size[4] : size[7]
+            if sizes.Len() > 0:
+                sizes += ","
+            end
+            sizes += str.FromInt(w) + "x" + str.FromInt(h)
+            _rates(fd, format, w, h, low, high)
+            if not exact:
+                break
+            end
+        end
+        mem.Free(size as void*)
+        ret path + "\x1f2\x1f" + sizes + "\x1f" + str.FromInt(low) + "\x1f" + str.FromInt(high)
+    end
+
+    func _follow():
+        if _cam_fd >= 0 and _cam_watch == 0:
+            _cam_watch = device.Watch(10, (): ret _due() end)
+        else _cam_fd < 0 and _cam_watch != 0:
+            device.Unwatch(_cam_watch)
+            _cam_watch = 0
+        end
+    end
+
+    func _stop(state: int):
+        if _cam_fd >= 0:
+            kind := _words(4)
+            kind[0] = 1
+            _off := _ask(_cam_fd, _STREAMOFF, kind as void*)
+            mem.Free(kind as void*)
+            each i, p in _cam_maps:
+                munmap(p, _cam_lens[i] as usize)
+            end
+            close(_cam_fd)
+        end
+        _cam_maps.Clear()
+        _cam_lens.Clear()
+        _cam_fd = -1
+        _cam_held = -1
+        _cam_state = state
+        if _cam_pack != null:
+            mem.Free(_cam_pack as void*)
+            _cam_pack = null
+            _cam_pack_cap = 0
+        end
+        _follow()
+    end
+
+    func _queue(fd: int, i: int): bool:
+        buf := _words(88)
+        buf[0] = i
+        buf[1] = 1
+        buf[15] = 1
+        ok := _ask(fd, _QBUF, buf as void*)
+        mem.Free(buf as void*)
+        ret ok
+    end
+
+    func _map(): bool:
+        req := _words(20)
+        req[0] = _BUFFERS
+        req[1] = 1
+        req[2] = 1
+        ok := _ask(_cam_fd, _REQBUFS, req as void*)
+        count := req[0]
+        mem.Free(req as void*)
+        if not ok or count < 2:
+            ret false
+        end
+        buf := _words(88)
+        defer mem.Free(buf as void*)
+        repeat count in i:
+            buf[0] = i
+            buf[1] = 1
+            buf[15] = 1
+            if not _ask(_cam_fd, _QUERYBUF, buf as void*):
+                ret false
+            end
+            len := buf[18]
+            p := mmap(null, len as usize, 3, 1, _cam_fd, buf[16] as size)
+            if p == null or p as size == -1:
+                ret false
+            end
+            _cam_maps.Push(p)
+            _cam_lens.Push(len)
+            if not _queue(_cam_fd, i):
+                ret false
+            end
+        end
+        ret true
+    end
+
+    func _stream(width: int, height: int, fps: int): bool:
+        format := _best_format(_cam_fd)
+        fmt := _words(208)
+        fmt[0] = 1
+        fmt[2] = width
+        fmt[3] = height
+        fmt[4] = format
+        fmt[5] = 1
+        ok := _ask(_cam_fd, _S_FMT, fmt as void*)
+        _cam_w = fmt[2]
+        _cam_h = fmt[3]
+        _cam_format = fmt[4]
+        _cam_stride = fmt[6]
+        _cam_full = fmt[12] == 1 or (fmt[12] == 0 and fmt[8] == 7)
+        mem.Free(fmt as void*)
+        least := _cam_format == _YUYV ? _cam_w * 2 : _cam_w
+        if _cam_stride < least:
+            _cam_stride = least
+        end
+        if not ok or _cam_format != format or _cam_w <= 0 or _cam_h <= 0 or _cam_w > 8192 or _cam_h > 8192:
+            ret false
+        end
+        if fps > 0:
+            rate := _words(204)
+            rate[0] = 1
+            rate[3] = 1
+            rate[4] = fps
+            _r := _ask(_cam_fd, _SET_RATE, rate as void*)
+            mem.Free(rate as void*)
+        end
+        if not _map():
+            ret false
+        end
+        kind := _words(4)
+        kind[0] = 1
+        started := _ask(_cam_fd, _STREAMON, kind as void*)
+        mem.Free(kind as void*)
+        ret started
+    end
+
+    func _pump():
+        if _cam_fd < 0:
+            ret
+        end
+        chroma := _cam_format == _NV12 ? _cam_stride * ((_cam_h + 1) / 2) : 0
+        least := _cam_stride * _cam_h + chroma
+        buf := _words(88)
+        mut failed := false
+        repeat _BUFFERS * 2:
+            buf[0] = 0
+            buf[1] = 1
+            buf[15] = 1
+            if not _ask(_cam_fd, _DQBUF, buf as void*):
+                failed = _errno() != 11
+                break
+            end
+            i := buf[0]
+            used := buf[2]
+            if (buf[3] & 0x40) != 0 or used < least or i >= _cam_maps.Len():
+                _again := _queue(_cam_fd, i)
+            else:
+                if _cam_held >= 0:
+                    _again := _queue(_cam_fd, _cam_held)
+                end
+                _cam_held = i
+                _cam_seq++
+                stamp := (buf as void*) as i64*
+                _cam_time = (stamp[3] * 1000000000 + stamp[4] * 1000) as f64
+                _cam_news = true
+                _cam_state = 2
+            end
+        end
+        mem.Free(buf as void*)
+        if failed:
+            _stop(4)
+            _cam_news = true
+        end
+    end
+
+    func _due(): bool:
+        _pump()
+        news := _cam_news
+        _cam_news = false
+        ret news
+    end
+
+    func _scale(v: int, middle: int, span: int, base: int): u8:
+        d := (v - middle) * 255
+        half := d < 0 ? -(span / 2) : span / 2
+        r := (d + half) / span + base
+        ret (r < 0 ? 0 : (r > 255 ? 255 : r)) as u8
+    end
+
+    func _levels():
+        if _cam_luma == null:
+            _cam_luma = mem.AllocateZeroed(256 as u64) as u8*
+            _cam_chroma = mem.AllocateZeroed(256 as u64) as u8*
+        end
+        repeat 256 in i:
+            _cam_luma[i] = _cam_full ? i as u8 : _scale(i, 16, 219, 0)
+            _cam_chroma[i] = _cam_full ? i as u8 : _scale(i, 128, 224, 128)
+        end
+    end
+
+    func _to_nv12(out: u8*):
+        src := _cam_maps[_cam_held] as u8*
+        row := ((_cam_w + 1) / 2) * 2
+        plane := _cam_w * _cam_h
+        packed := _cam_format == _YUYV
+        repeat _cam_h in j:
+            line := j * _cam_stride
+            repeat _cam_w in i:
+                out[j * _cam_w + i] = _cam_luma[src[line + (packed ? i * 2 : i)]]
+            end
+        end
+        repeat (_cam_h + 1) / 2 in j:
+            line := packed ? j * 2 * _cam_stride : (_cam_h + j) * _cam_stride
+            next := packed and j * 2 + 1 < _cam_h ? line + _cam_stride : line
+            repeat row / 2 in i:
+                o := plane + j * row + i * 2
+                if packed:
+                    u := (src[line + i * 4 + 1] as int + src[next + i * 4 + 1] as int + 1) / 2
+                    v := (src[line + i * 4 + 3] as int + src[next + i * 4 + 3] as int + 1) / 2
+                    out[o] = _cam_chroma[u]
+                    out[o + 1] = _cam_chroma[v]
+                else:
+                    out[o] = _cam_chroma[src[line + i * 2]]
+                    out[o + 1] = _cam_chroma[src[line + i * 2 + 1]]
+                end
+            end
+        end
+    end
+
+    func _os_supported(): bool:
+        if _cam_fd >= 0:
+            ret true
+        end
+        if _cam_found < 0:
+            fd := _first()
+            if fd >= 0:
+                close(fd)
+            end
+            _cam_found = fd == -1 ? 0 : 1
+        end
+        ret _cam_found == 1
+    end
+
+    func _os_asks(): bool:
+        ret false
+    end
+
+    func _os_list(): str:
+        mut out := ""
+        paths := _paths()
+        defer paths.FreeAll()
+        each path in paths:
+            fd := _open_camera(path)
+            if fd >= 0:
+                one := _describe(path, fd)
+                close(fd)
+                if one.Len() > 0:
+                    if out.Len() > 0:
+                        out += "\x1e"
+                    end
+                    out += one
+                    mem.Free(one as void*)
+                end
+            end
+        end
+        ret out
+    end
+
+    func _os_open(_facing: int, width: int, height: int, fps: int): bool:
+        _stop(0)
+        _cam_seq = 0.0
+        _cam_news = false
+        fd := _first()
+        if fd < 0:
+            _cam_state = fd == -2 ? 3 : 4
+            ret false
+        end
+        _cam_fd = fd
+        if not _stream(width, height, fps):
+            _stop(4)
+            ret false
+        end
+        _levels()
+        _cam_state = 1
+        _follow()
+        ret true
+    end
+
+    func _os_close(): bool:
+        was := _cam_fd >= 0
+        _stop(0)
+        _cam_seq = 0.0
+        ret was
+    end
+
+    func _os_state(): int:
+        _pump()
+        ret _cam_state
+    end
+
+    func _os_torch(_enabled: bool): bool:
+        ret false
+    end
+
+    func _os_seq(): f64:
+        ret _cam_held < 0 ? 0.0 : _cam_seq
+    end
+
+    func _os_read(out: u8*, cap: int, format: int, info: f64*): int:
+        if _cam_held < 0:
+            ret 0
+        end
+        yuv := _cam_w * _cam_h + ((_cam_w + 1) / 2) * 2 * ((_cam_h + 1) / 2)
+        need := format == 1 ? yuv : _cam_w * _cam_h * 4
+        if out == null or cap < need:
+            ret -need
+        end
+        if format == 1:
+            _to_nv12(out)
+        else:
+            if _cam_pack_cap < yuv:
+                _cam_pack = mem.Reallocate(_cam_pack as void*, yuv as u64) as u8*
+                _cam_pack_cap = yuv
+            end
+            _to_nv12(_cam_pack)
+            if not NV12ToRGBA(_cam_pack, _cam_w, _cam_h, out):
+                ret 0
+            end
+        end
+        info[0] = _cam_seq
+        info[1] = _cam_w as f64
+        info[2] = _cam_h as f64
+        info[3] = 0.0
+        info[4] = _cam_time
+        ret need
+    end
+end

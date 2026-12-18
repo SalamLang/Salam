@@ -122483,6 +122483,1033 @@ pub func TouchX(ev: i64): f64: ret salam_js_touch_x(ev) end
 @en "TouchY"
 @fa "لمس عمودی"
 pub func TouchY(ev: i64): f64: ret salam_js_touch_y(ev) end
+@en "barcode"
+@fa "بارکد"
+package barcode
+import mem
+import str
+const _NEVER := 1 << 29
+const _START := 103
+const _SHIFT := 98
+const _MODULUS := 103
+@en "Format"
+@fa "قالب"
+pub enum Format:
+@en "Code128"
+@fa "کد۱۲۸"
+Code128, @en "Code39"
+@fa "کد۳۹"
+Code39, @en "EAN13"
+@fa "ای‌ای‌ان۱۳"
+EAN13, @en "EAN8"
+@fa "ای‌ای‌ان۸"
+EAN8, @en "UPCA"
+@fa "یو‌پی‌سی"
+UPCA
+end
+@en "Code"
+@fa "کد"
+pub struct Code:
+@en "format"
+@fa "قالب"
+pub format: Format = Format.Code128
+@en "text"
+@fa "متن"
+pub text: str = ""
+@en "width"
+@fa "عرض"
+pub width: int = 0
+@en "modules"
+@fa "ماژول‌ها"
+pub modules: Vector<int> = Vector {}
+@en "Get"
+@fa "تیره است"
+pub func Get(x: int): bool:
+if x < 0 or x >= this.width: ret false end
+ret this.modules.Get(x) == 1
+end
+end
+func _fail(msg: str): Error:
+ret Error.New(ErrorKind.InvalidArgument, msg).Wrap("barcode")
+end
+func _push(mods &: Vector<int>, pattern: int, count: int, dark: bool):
+mut div := 1
+repeat count - 1:
+div *= 10
+end
+mut bit := dark ? 1 : 0
+until div > 0:
+repeat (pattern / div) % 10:
+mods.Push(bit)
+end
+bit = 1 - bit
+div /= 10
+end
+end
+func _is_digit(c: int): bool:
+ret c >= 48 and c <= 57
+end
+func _digit_sum(text: str, n: int): int:
+mut sum := 0
+mut weight := 3
+mut i := n - 1
+until i >= 0:
+sum += ((text[i] as int) - 48) * weight
+weight = 4 - weight
+i--
+end
+ret (10 - sum % 10) % 10
+end
+func _fits(c: int, state: int): bool:
+if state == 0: ret c < 96 end
+ret c >= 32
+end
+func _value(c: int, state: int): int:
+if state == 0 and c < 32: ret c + 64 end
+ret c - 32
+end
+func _fill_costs(text: str, direct &: Vector<int>, best &: Vector<int>):
+n := text.Len()
+repeat (n + 2) * 3:
+direct.Push(0)
+best.Push(0)
+end
+mut i := n - 1
+until i >= 0:
+c := text[i] as int
+mut low := _NEVER
+repeat 3 in s:
+mut cost := _NEVER
+if s < 2:
+cost = best.Get((i + 1) * 3 + s) + (_fits(c, s) ? 1 : 2)
+else i + 1 < n and _is_digit(c) and _is_digit(text[i + 1] as int):
+cost = best.Get((i + 2) * 3 + 2) + 1
+end
+direct.Set(i * 3 + s, cost)
+if cost < low: low = cost end
+end
+repeat 3 in s:
+own := direct.Get(i * 3 + s)
+best.Set(i * 3 + s, own <= low ? own : low + 1)
+end
+i--
+end
+end
+func _first_set(direct &: Vector<int>): int:
+a := direct.Get(0)
+b := direct.Get(1)
+c := direct.Get(2)
+if c <= a and c <= b: ret 2 end
+ret a < b ? 0 : 1
+end
+func _next_set(direct &: Vector<int>, i: int): int:
+mut next := 0
+if direct.Get(i * 3 + 1) < direct.Get(i * 3): next = 1 end
+if direct.Get(i * 3 + 2) < direct.Get(i * 3 + next): next = 2 end
+ret next
+end
+func _push_check(out &: Vector<int>):
+mut sum := out.Get(0)
+each k, v in out:
+sum = (sum + (k % _MODULUS) * v) % _MODULUS
+end
+out.Push(sum)
+end
+func _symbols(text: str): Vector<int>:
+n := text.Len()
+mut direct := Vector {} as Vector<int>
+mut best := Vector {} as Vector<int>
+defer direct.Free()
+defer best.Free()
+_fill_costs(text, direct, best)
+mut state := _first_set(direct)
+mut out := Vector {} as Vector<int>
+out.Push(_START + state)
+mut i := 0
+until i < n:
+if direct.Get(i * 3 + state) != best.Get(i * 3 + state):
+state = _next_set(direct, i)
+out.Push(101 - state)
+end
+c := text[i] as int
+if state == 2:
+out.Push((c - 48) * 10 + (text[i + 1] as int) - 48)
+i += 2
+else:
+if _fits(c, state):
+out.Push(_value(c, state))
+else:
+out.Push(_SHIFT)
+out.Push(_value(c, 1 - state))
+end
+i++
+end
+end
+_push_check(out)
+ret out
+end
+func _code128(text: str): Vector<int> throw:
+repeat text.Len() in i:
+if (text[i] as int) > 127:
+throw _fail("Code 128 holds ASCII text only")
+end
+end
+syms := _symbols(text)
+defer syms.Free()
+mut mods := Vector {} as Vector<int>
+each v in syms:
+_push(mods, _CODE128[v], 6, true)
+end
+_push(mods, _CODE128[106], 6, true)
+_push(mods, 2, 1, true)
+ret mods
+end
+func _code39_index(c: int): int:
+repeat 43 in i:
+if (_CODE39_CHARS[i] as int) == c: ret i end
+end
+ret -1
+end
+func _push39(mods &: Vector<int>, index: int):
+p := _CODE39[index]
+repeat 9 in k:
+repeat ((p >> (8 - k)) & 1) + 1:
+mods.Push(1 - k % 2)
+end
+end
+end
+func _code39(text: str): Vector<int> throw:
+repeat text.Len() in i:
+if _code39_index(text[i] as int) < 0:
+throw _fail("Code 39 holds digits, capitals, space and - . $ / + % only")
+end
+end
+mut mods := Vector {} as Vector<int>
+_push39(mods, 43)
+mods.Push(0)
+repeat text.Len() in i:
+_push39(mods, _code39_index(text[i] as int))
+mods.Push(0)
+end
+_push39(mods, 43)
+ret mods
+end
+func _ean(digits: str, half: int): Vector<int>:
+mut mods := Vector {} as Vector<int>
+first := digits.Len() - half * 2
+mut parity := 0
+if first == 1:
+parity = _EAN_PARITY[(digits[0] as int) - 48]
+end
+_push(mods, 111, 3, true)
+repeat half in i:
+p := _EAN[(digits[first + i] as int) - 48]
+if ((parity >> (half - 1 - i)) & 1) == 1:
+r := (p % 10) * 1000 + ((p / 10) % 10) * 100 + ((p / 100) % 10) * 10 + p / 1000
+_push(mods, r, 4, false)
+else:
+_push(mods, p, 4, false)
+end
+end
+_push(mods, 11111, 5, false)
+repeat half in i:
+_push(mods, _EAN[(digits[first + half + i] as int) - 48], 4, true)
+end
+_push(mods, 111, 3, true)
+ret mods
+end
+func _full_digits(text: str, size: int): str throw:
+n := text.Len()
+if n != size and n != size - 1:
+throw _fail(
+"needs " + str.FromInt(size - 1) + " digits, or " + str.FromInt(size) + " with the check digit"
+).OwnMessage()
+end
+check := try CheckDigit(n == size ? str.Substr(text, 0, size - 1) : text)
+if n == size - 1:
+ret text + str.FromInt(check)
+end
+if not _is_digit(text[n - 1] as int) or (text[n - 1] as int) - 48 != check:
+throw _fail("the check digit must be " + str.FromInt(check)).OwnMessage()
+end
+ret str.Clone(text)
+end
+@en "CheckDigit"
+@fa "رقم کنترل"
+pub func CheckDigit(digits: str): int throw:
+n := digits.Len()
+if n == 0:
+throw _fail("no digits")
+end
+repeat n in i:
+if not _is_digit(digits[i] as int):
+throw _fail("only digits are allowed")
+end
+end
+ret _digit_sum(digits, n)
+end
+@en "Encode"
+@fa "کدگذاری"
+pub func Encode(text: str, format: Format): Code throw:
+if text.Len() == 0:
+throw _fail("no text")
+end
+mut full := ""
+mut mods := Vector {} as Vector<int>
+if format == Format.Code128:
+mods = try _code128(text)
+full = str.Clone(text)
+else format == Format.Code39:
+mods = try _code39(text)
+full = str.Clone(text)
+else format == Format.EAN8:
+full = try _full_digits(text, 8)
+mods = _ean(full, 4)
+else format == Format.UPCA:
+full = try _full_digits(text, 12)
+mods = _ean("0" + full, 6)
+else:
+full = try _full_digits(text, 13)
+mods = _ean(full, 6)
+end
+ret Code {
+format = format,
+text = full,
+width = mods.Len(),
+modules = mods
+}
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free(code &: Code):
+code.modules.Free()
+if code.width > 0: mem.Free(code.text as void*) end
+code.text = ""
+code.width = 0
+end
+package barcode
+import str
+import image
+const _MOST_PIXELS := 536870911
+const _MOST_WIDTH := 9223372036854775807 as i64
+func _full_width(size: int, scale: int, border: int): i64:
+modules := (size as i64) + (border as i64) * 2
+ret modules > _MOST_WIDTH / (scale as i64) ? _MOST_WIDTH : modules * (scale as i64)
+end
+@en "ToSVG"
+@fa "به اس وی جی"
+pub func ToSVG(code: Code, scale: int, height: int, border: int): str:
+b := border < 0 ? 0 : border
+k := scale < 1 ? 1 : scale
+h := height < 1 ? 1 : height
+full := _full_width(code.width, 1, b)
+mut sb := str.NewBuilder()
+str.BufAppend(sb, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+str.BufAppendInt(sb, _full_width(code.width, k, b))
+str.BufAppend(sb, "\" height=\"")
+str.BufAppendInt(sb, h as i64)
+str.BufAppend(sb, "\" viewBox=\"0 0 ")
+str.BufAppendInt(sb, full)
+str.BufAppend(sb, " 1\" preserveAspectRatio=\"none\" shape-rendering=\"crispEdges\">")
+str.BufAppend(sb, "<rect width=\"100%\" height=\"100%\" fill=\"#fff\"/>")
+str.BufAppend(sb, "<path fill=\"#000\" d=\"")
+mut x := 0
+until x < code.width:
+if code.Get(x):
+mut e := x + 1
+until code.Get(e):
+e++
+end
+str.BufAppendChar(sb, 77)
+str.BufAppendInt(sb, (x as i64) + (b as i64))
+str.BufAppend(sb, " 0h")
+str.BufAppendInt(sb, (e - x) as i64)
+str.BufAppend(sb, "v1h-")
+str.BufAppendInt(sb, (e - x) as i64)
+str.BufAppendChar(sb, 122)
+x = e
+else:
+x++
+end
+end
+str.BufAppend(sb, "\"/></svg>")
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+@en "ToImage"
+@fa "به تصویر"
+pub func ToImage(code: Code, scale: int, height: int, border: int): image.Image:
+b := border < 0 ? 0 : border
+k := scale < 1 ? 1 : scale
+h := height < 1 ? 1 : height
+wide := _full_width(code.width, k, b)
+if wide > (_MOST_PIXELS / h) as i64: ret image.Image {} end
+full := wide as int
+img := image.NewFilled(full, h, image.Color { r = 255 as u8, g = 255 as u8, b = 255 as u8 })
+if image.IsEmpty(img): ret img end
+bp := img.pixels as u8*
+repeat code.width in x:
+if code.Get(x):
+repeat h in y:
+mut off := (y * full + (x + b) * k) * 4
+repeat k:
+bp[off] = 0 as u8
+bp[off + 1] = 0 as u8
+bp[off + 2] = 0 as u8
+off += 4
+end
+end
+end
+end
+ret img
+end
+package barcode
+import str
+import image
+import mem
+const _MOST_BYTES := 2147483647
+const _MOST_SIDE := 65535
+@en "Decoded"
+@fa "خوانده‌شده"
+pub struct Decoded:
+@en "found"
+@fa "یافت شد"
+pub found: bool = false
+@en "text"
+@fa "متن"
+pub text: str = ""
+@en "format"
+@fa "قالب"
+pub format: Format = Format.Code128
+@en "start_x"
+@fa "آغاز ایکس"
+pub start_x: int = 0
+@en "start_y"
+@fa "آغاز ایگرگ"
+pub start_y: int = 0
+@en "end_x"
+@fa "پایان ایکس"
+pub end_x: int = 0
+@en "end_y"
+@fa "پایان ایگرگ"
+pub end_y: int = 0
+end
+struct _Line:
+pub luma: Vector<int> = Vector {}
+pub low: int = 255
+pub high: int = 0
+pub edges: Vector<int> = Vector {}
+pub runs: Vector<int> = Vector {}
+pub syms: Vector<int> = Vector {}
+end
+struct _Hit:
+pub ok: bool = false
+pub text: str = ""
+pub format: Format = Format.Code128
+pub first: int = 0
+pub last: int = 0
+end
+func _free_line(l &: _Line):
+l.luma.Free()
+l.edges.Free()
+l.runs.Free()
+l.syms.Free()
+end
+func _load(l &: _Line, pixels: u8*, start: int, step: int, count: int, rgba: bool):
+until l.luma.Len() < count:
+l.luma.Push(0)
+end
+mut low := 255
+mut high := 0
+mut off := start
+repeat count in i:
+if i > 0: off += step end
+mut v := pixels[off] as int
+if rgba:
+v = (v * 77 + (pixels[off + 1] as int) * 150 + (pixels[off + 2] as int) * 29) >> 8
+a := pixels[off + 3] as int
+if a < 255: v = (v * a + 255 * (255 - a)) / 255 end
+end
+l.luma.Set(i, v)
+if v < low: low = v end
+if v > high: high = v end
+end
+l.low = low
+l.high = high
+end
+func _sharpen(l &: _Line, count: int):
+mut low := 1 << 20
+mut high := -low
+mut prev := l.luma.Get(0)
+repeat count - 1 in i:
+v := l.luma.Get(i)
+s := (v * 4 - prev - l.luma.Get(i + 1)) / 2
+prev = v
+l.luma.Set(i, s)
+if s < low: low = s end
+if s > high: high = s end
+end
+l.low = low
+l.high = high
+end
+func _cross(l &: _Line, from_pos: int, to_pos: int, mid: int): int:
+a := l.luma.Get(from_pos)
+mut i := from_pos + 1
+until i < to_pos and (l.luma.Get(i) > mid) == (a > mid):
+i++
+end
+prev := l.luma.Get(i - 1)
+next := l.luma.Get(i)
+if next == prev: ret i * 32 end
+ret (i - 1) * 32 + (prev - mid) * 32 / (prev - next) + 16
+end
+func _find_edges(l &: _Line, count: int, swing: int): bool:
+l.edges.Clear()
+l.edges.Push(0)
+mut dir := 0
+mut top := l.luma.Get(0)
+mut top_at := 0
+mut dip := top
+mut dip_at := 0
+mut last_at := 0
+mut last := 0
+repeat count in i:
+v := l.luma.Get(i)
+if v > top:
+top = v
+top_at = i
+end
+if v < dip:
+dip = v
+dip_at = i
+end
+if dir >= 0 and top - v > swing:
+if dir == 0:
+last = top
+else:
+l.edges.Push(_cross(l, last_at, top_at, (last + top) / 2))
+last = top
+end
+last_at = top_at
+dir = -1
+dip = v
+dip_at = i
+else dir <= 0 and v - dip > swing:
+if dir == 0:
+l.edges.Push(0)
+else:
+l.edges.Push(_cross(l, last_at, dip_at, (last + dip) / 2))
+end
+last = dip
+last_at = dip_at
+dir = 1
+top = v
+top_at = i
+end
+end
+if dir == 0: ret false end
+if dir > 0:
+l.edges.Push(_cross(l, last_at, top_at, (last + top) / 2))
+else:
+l.edges.Push(_cross(l, last_at, dip_at, (last + dip) / 2))
+l.edges.Push(count * 32)
+end
+l.edges.Push(count * 32)
+ret true
+end
+func _fill_runs(l &: _Line, reverse: bool):
+l.runs.Clear()
+n := l.edges.Len() - 1
+repeat n in i:
+k := reverse ? n - 1 - i : i
+l.runs.Push(l.edges.Get(k + 1) - l.edges.Get(k))
+end
+end
+func _sum(w &: Vector<int>, at: int, count: int): int:
+mut s := 0
+repeat count in i:
+s += w.Get(at + i)
+end
+ret s
+end
+func _quiet(w &: Vector<int>, at: int, module: int): bool:
+ret at == 0 or at == w.Len() - 1 or w.Get(at) >= module * 4
+end
+func _even(w &: Vector<int>, at: int, count: int, sum: int): bool:
+repeat count in i:
+v := w.Get(at + i) * count
+if v * 10 < sum * 3 or v * 10 > sum * 19: ret false end
+end
+ret true
+end
+func _near(a: int, b: int): bool:
+ret a * 4 >= b * 3 and a * 3 <= b * 4
+end
+inline func _run(w &: Vector<int>, at: int, spread: int): int:
+ret w.Get(at) + ((at & 1) == 1 ? -spread : spread)
+end
+func _digit(w &: Vector<int>, at: int, sum: int, spread: int, both: bool): int:
+mut best := sum * 2 + 1
+mut found := -1
+a := _run(w, at, spread) * 7
+b := _run(w, at + 1, spread) * 7
+c := _run(w, at + 2, spread) * 7
+d := _run(w, at + 3, spread) * 7
+repeat 10 in i:
+p := _EAN[i]
+p0 := (p / 1000) * sum
+p1 := ((p / 100) % 10) * sum
+p2 := ((p / 10) % 10) * sum
+p3 := (p % 10) * sum
+e := _abs(a - p0) + _abs(b - p1) + _abs(c - p2) + _abs(d - p3)
+if e < best:
+best = e
+found = i
+end
+if both:
+g := _abs(a - p3) + _abs(b - p2) + _abs(c - p1) + _abs(d - p0)
+if g < best:
+best = g
+found = i + 10
+end
+end
+end
+if found < 0: ret -1 end
+ret found + 100 * (best * 32 / sum)
+end
+func _guard_spread(w &: Vector<int>, at: int, half: int): int:
+mid := at + 3 + half * 4
+tail := mid + 5 + half * 4
+dark := w.Get(at) + w.Get(at + 2) + w.Get(mid + 1) + w.Get(mid + 3) + w.Get(tail) + w.Get(tail + 2)
+light := w.Get(at + 1) + w.Get(mid) + w.Get(mid + 2) + w.Get(mid + 4) + w.Get(tail + 1)
+ret (dark * 5 - light * 6) / 60
+end
+func _try_ean(l &: _Line, at: int, half: int): _Hit:
+total := half * 8 + 11
+if at + total >= l.runs.Len(): ret _Hit {} end
+guard := _sum(l.runs, at, 3)
+if not _even(l.runs, at, 3, guard) or not _quiet(l.runs, at - 1, guard / 3): ret _Hit {} end
+if not _quiet(l.runs, at + total, guard / 3): ret _Hit {} end
+spread := _guard_spread(l.runs, at, half)
+if spread * 5 > guard or spread * -5 > guard: ret _Hit {} end
+l.syms.Clear()
+l.syms.Push(0)
+mut errors := 0
+mut width := guard * 7 / 3
+mut parity := 0
+mut j := at + 3
+repeat half * 2 in i:
+if i == half:
+mid := _sum(l.runs, j, 5)
+if not _near(mid * 7, width * 5) or not _even(l.runs, j, 5, mid): ret _Hit {} end
+j += 5
+end
+sum := _sum(l.runs, j, 4)
+if not _near(sum, width): ret _Hit {} end
+match_at := _digit(l.runs, j, sum, spread, half == 6 and i < half)
+if match_at < 0: ret _Hit {} end
+errors += match_at / 100
+d := match_at % 100
+if i < half: parity = parity * 2 + d / 10 end
+l.syms.Push(d % 10)
+width = sum
+j += 4
+end
+if errors > half * 64 or not _even(l.runs, j, 3, _sum(l.runs, j, 3)): ret _Hit {} end
+mut lead := 0
+until lead < 10 and _EAN_PARITY[lead] != parity:
+lead++
+end
+if lead == 10: ret _Hit {} end
+l.syms.Set(0, lead)
+mut sum := 0
+n := l.syms.Len()
+repeat n in i:
+sum += l.syms.Get(i) * ((n - 1 - i) % 2 == 0 ? 1 : 3)
+end
+if sum % 10 != 0: ret _Hit {} end
+mut skip := 0
+mut format := Format.EAN13
+if half == 4:
+skip = 1
+format = Format.EAN8
+else lead == 0:
+skip = 1
+format = Format.UPCA
+end
+mut sb := str.NewBuilder()
+repeat skip to n - 1 in i:
+str.BufAppendChar(sb, 48 + l.syms.Get(i))
+end
+text := str.BufStr(sb)
+str.BufFree(sb)
+ret _Hit {
+ok = true,
+text = text,
+format = format,
+first = at,
+last = at + total - 1
+}
+end
+func _symbol(w &: Vector<int>, at: int, sum: int, spread: int, low: int, high: int): int:
+mut best := sum * 5 / 2 + 1
+mut found := -1
+repeat low to high in s:
+mut p := _CODE128[s]
+mut e := 0
+mut k := 5
+until k >= 0 and e < best:
+e += _abs(_run(w, at + k, spread) * 11 - (p % 10) * sum)
+p /= 10
+k--
+end
+if e < best:
+best = e
+found = s
+end
+end
+ret found
+end
+func _text128(syms &: Vector<int>, ok &: bool): str:
+mut sb := str.NewBuilder()
+mut state := syms.Get(0) - 103
+mut shift := false
+ok = true
+each i, v in syms:
+if i == 0: continue end
+if i == syms.Len() - 1: break end
+cur := shift ? 1 - state : state
+shift = false
+if v == 102:
+if i > 1: str.BufAppendChar(sb, 29) end
+else state == 2:
+if v < 100:
+str.BufAppendChar(sb, 48 + v / 10)
+str.BufAppendChar(sb, 48 + v % 10)
+else:
+state = 101 - v
+end
+else v < 96:
+if cur == 0 and v == 64:
+ok = false
+else:
+str.BufAppendChar(sb, cur == 0 and v > 64 ? v - 64 : v + 32)
+end
+else v == 98:
+shift = true
+else v == 99:
+state = 2
+else v == 101 - (1 - state):
+state = 1 - state
+else v > 99:
+ok = false
+end
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+func _try128(l &: _Line, at: int): _Hit:
+count := l.runs.Len()
+if at + 25 >= count: ret _Hit {} end
+mut width := _sum(l.runs, at, 6)
+if not _quiet(l.runs, at - 1, width / 11): ret _Hit {} end
+dark := l.runs.Get(at) + l.runs.Get(at + 2) + l.runs.Get(at + 4)
+mut spread := (dark * 11 - width * 4) / 33
+mut start := _symbol(l.runs, at, width, spread, 103, 104)
+if start < 0:
+spread = (dark * 11 - width * 6) / 33
+start = _symbol(l.runs, at, width, spread, 105, 105)
+end
+if start < 0 or spread * 18 > width or spread * -18 > width: ret _Hit {} end
+l.syms.Clear()
+l.syms.Push(start)
+mut sum := start
+mut j := at + 6
+until j + 7 < count:
+size := _sum(l.runs, j, 6)
+if not _near(size, width): ret _Hit {} end
+s := _symbol(l.runs, j, size, spread, 0, 106)
+if s < 0 or (s > 102 and s < 106): ret _Hit {} end
+if s == 106:
+n := l.syms.Len()
+if n < 3: ret _Hit {} end
+check := l.syms.Get(n - 1)
+if sum != n * check % 103: ret _Hit {} end
+bar := l.runs.Get(j + 6) * 11
+if bar < size or bar > size * 3 or not _quiet(l.runs, j + 7, size / 11): ret _Hit {} end
+mut ok := false
+text := _text128(l.syms, ok)
+if not ok or text.Len() == 0:
+mem.Free(text as void*)
+ret _Hit {}
+end
+ret _Hit {
+ok = true,
+text = text,
+format = Format.Code128,
+first = at,
+last = j + 6
+}
+end
+sum = (sum + l.syms.Len() * s) % 103
+l.syms.Push(s)
+width = size
+j += 6
+end
+ret _Hit {}
+end
+func _symbol39(w &: Vector<int>, at: int, spread: int): int:
+mut pattern := 0
+mut narrow := 0
+mut wide := 1 << 29
+repeat 3:
+mut top := -1
+mut top_at := 0
+repeat 9 in k:
+v := _run(w, at + k, spread)
+if v > top and ((pattern >> (8 - k)) & 1) == 0:
+top = v
+top_at = k
+end
+end
+pattern |= 1 << (8 - top_at)
+wide = top
+end
+repeat 9 in k:
+v := _run(w, at + k, spread)
+if ((pattern >> (8 - k)) & 1) == 0 and v > narrow: narrow = v end
+end
+if wide * 10 < narrow * 13: ret -1 end
+repeat 44 in i:
+if _CODE39[i] == pattern: ret i end
+end
+ret -1
+end
+func _try39(l &: _Line, at: int): _Hit:
+count := l.runs.Len()
+if at + 29 >= count: ret _Hit {} end
+dark := l.runs.Get(at) + l.runs.Get(at + 2) + l.runs.Get(at + 8)
+spread := (dark - l.runs.Get(at + 3) - l.runs.Get(at + 5) - l.runs.Get(at + 7)) / 6
+if _symbol39(l.runs, at, spread) != 43: ret _Hit {} end
+mut width := _sum(l.runs, at, 9)
+if not _quiet(l.runs, at - 1, width / 15): ret _Hit {} end
+l.syms.Clear()
+mut j := at + 10
+until j + 9 < count:
+size := _sum(l.runs, j, 9)
+if not _near(size, width) or l.runs.Get(j - 1) * 3 > size: ret _Hit {} end
+s := _symbol39(l.runs, j, spread)
+if s < 0: ret _Hit {} end
+if s == 43:
+if l.syms.Len() == 0 or not _quiet(l.runs, j + 9, size / 15): ret _Hit {} end
+mut sb := str.NewBuilder()
+each v in l.syms:
+str.BufAppendChar(sb, _CODE39_CHARS[v] as int)
+end
+text := str.BufStr(sb)
+str.BufFree(sb)
+ret _Hit {
+ok = true,
+text = text,
+format = Format.Code39,
+first = at,
+last = j + 8
+}
+end
+l.syms.Push(s)
+width = size
+j += 10
+end
+ret _Hit {}
+end
+func _find(l &: _Line): _Hit:
+mut i := 1
+until i + 25 < l.runs.Len():
+mut hit := _try128(l, i)
+if not hit.ok: hit = _try_ean(l, i, 6) end
+if not hit.ok: hit = _try_ean(l, i, 4) end
+if not hit.ok: hit = _try39(l, i) end
+if hit.ok: ret hit end
+i += 2
+end
+ret _Hit {}
+end
+func _read_line(l &: _Line, count: int): Decoded:
+if l.high - l.low < 24: ret Decoded {} end
+repeat 3 in pass:
+if pass == 2: _sharpen(l, count) end
+swing := (l.high - l.low) / (pass == 1 ? 9 : 4)
+if _find_edges(l, count, swing < 8 ? 8 : swing) and l.edges.Len() > 27:
+repeat 2 in turn:
+_fill_runs(l, turn == 1)
+hit := _find(l)
+if hit.ok:
+n := l.edges.Len() - 1
+a := turn == 0 ? hit.first : n - hit.first
+b := turn == 0 ? hit.last + 1 : n - hit.last - 1
+ret Decoded {
+found = true,
+text = hit.text,
+format = hit.format,
+start_x = l.edges.Get(a) / 32,
+end_x = l.edges.Get(b) / 32
+}
+end
+end
+end
+end
+ret Decoded {}
+end
+func _scan(pixels: u8*, width: int, height: int, stride: int, channels: int): Decoded:
+mut l := _Line {}
+defer _free_line(l)
+mut last := Decoded {}
+mut spare := Decoded {}
+repeat 4 in dir:
+span := dir == 0 ? height : (dir == 1 ? width : width + height - 1)
+lines := span < 64 ? span : 64
+repeat lines in t:
+half := (t + 1) / 2
+offset := span == lines ? half : half * span / (lines + 1)
+at := span / 2 + (t % 2 == 0 ? offset : -offset)
+mut x := 0
+mut y := at
+mut dx := 1
+mut dy := 0
+mut count := width
+if dir == 1:
+x = at
+y = 0
+dx = 0
+dy = 1
+count = height
+else dir == 2:
+x = at < height ? 0 : at - height + 1
+y = at < height ? height - 1 - at : 0
+dy = 1
+count = _min(width - x, height - y)
+else dir == 3:
+x = at < width ? at : width - 1
+y = at - x
+dx = -1
+dy = 1
+count = _min(x + 1, height - y)
+end
+if count >= 30:
+_load(
+l,
+pixels,
+y * stride + x * channels,
+dy * stride + dx * channels,
+count,
+channels == 4
+)
+mut hit := _read_line(l, count)
+if hit.found:
+a := hit.start_x
+b := hit.end_x
+hit.start_x = x + a * dx
+hit.start_y = y + a * dy
+hit.end_x = x + b * dx
+hit.end_y = y + b * dy
+if _same(last, hit) or _same(spare, hit):
+_drop(last)
+_drop(spare)
+ret hit
+end
+if last.format == Format.Code128 and not spare.found:
+spare = last
+else:
+_drop(last)
+end
+last = hit
+end
+end
+end
+end
+if last.found and last.format != Format.Code128 and height > 3:
+_drop(last)
+ret spare
+end
+_drop(spare)
+ret last
+end
+func _same(a: Decoded, b: Decoded): bool:
+ret a.found and a.format == b.format and a.text == b.text
+end
+func _drop(d: Decoded):
+if d.found: mem.Free(d.text as void*) end
+end
+func _abs(v: int): int:
+ret v < 0 ? -v : v
+end
+func _min(a: int, b: int): int:
+ret a < b ? a : b
+end
+func _side(n: int): bool:
+ret n > 0 and n <= _MOST_SIDE
+end
+@en "FreeDecoded"
+@fa "آزادسازی نتیجه"
+pub func FreeDecoded(d &: Decoded):
+if d.found: mem.Free(d.text as void*) end
+d = Decoded {}
+end
+@en "DecodeLine"
+@fa "خواندن خط"
+pub func DecodeLine(pixels: u8*, count: int, step: int): Decoded:
+if pixels == null or count < 30 or count > _MOST_SIDE or step == 0: ret Decoded {} end
+reach := ((count - 1) as i64) * (step as i64)
+if reach > (_MOST_BYTES as i64) or reach < -(_MOST_BYTES as i64): ret Decoded {} end
+mut l := _Line {}
+defer _free_line(l)
+_load(l, pixels, 0, step, count, false)
+ret _read_line(l, count)
+end
+@en "DecodeLuma"
+@fa "خواندن روشنایی"
+pub func DecodeLuma(pixels: u8*, width: int, height: int, stride: int): Decoded:
+if pixels == null or not _side(width) or not _side(height) or stride < width: ret Decoded {} end
+if stride > _MOST_BYTES / height: ret Decoded {} end
+ret _scan(pixels, width, height, stride, 1)
+end
+@en "DecodeRGBA"
+@fa "خواندن آر جی بی ای"
+pub func DecodeRGBA(pixels: u8*, width: int, height: int, stride: int): Decoded:
+if pixels == null or not _side(width) or not _side(height): ret Decoded {} end
+if stride < width * 4: ret Decoded {} end
+if stride > _MOST_BYTES / height: ret Decoded {} end
+ret _scan(pixels, width, height, stride, 4)
+end
+@en "Decode"
+@fa "خواندن"
+pub func Decode(img: image.Image): Decoded:
+if image.IsEmpty(img) or not _side(img.width): ret Decoded {} end
+ret DecodeRGBA(img.pixels as u8*, img.width, img.height, img.width * 4)
+end
+package barcode
+const _CODE128 := [
+212222, 222122, 222221, 121223, 121322, 131222, 122213, 122312, 132212, 221213, 221312
+231212, 112232, 122132, 122231, 113222, 123122, 123221, 223211, 221132, 221231, 213212
+223112, 312131, 311222, 321122, 321221, 312212, 322112, 322211, 212123, 212321, 232121
+111323, 131123, 131321, 112313, 132113, 132311, 211313, 231113, 231311, 112133, 112331
+132131, 113123, 113321, 133121, 313121, 211331, 231131, 213113, 213311, 213131, 311123
+311321, 331121, 312113, 312311, 332111, 314111, 221411, 431111, 111224, 111422, 121124
+121421, 141122, 141221, 112214, 112412, 122114, 122411, 142112, 142211, 241211, 221114
+413111, 241112, 134111, 111242, 121142, 121241, 114212, 124112, 124211, 411212, 421112
+421211, 212141, 214121, 412121, 111143, 111341, 131141, 114113, 114311, 411113, 411311
+113141, 114131, 311141, 411131, 211412, 211214, 211232, 233111
+]
+const _CODE39 := [
+52, 289, 97, 352, 49, 304, 112, 37, 292, 100, 265, 73, 328, 25, 280
+88, 13, 268, 76, 28, 259, 67, 322, 19, 274, 82, 7, 262, 70, 22
+385, 193, 448, 145, 400, 208, 133, 388, 196, 168, 162, 138, 42, 148
+]
+const _CODE39_CHARS := "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-. $/+%*"
+const _EAN := [3211, 2221, 2122, 1411, 1132, 1231, 1114, 1312, 1213, 3112]
+const _EAN_PARITY := [0, 11, 13, 14, 19, 25, 28, 21, 22, 26]
 @en "binary"
 @fa "دودویی"
 package binary
@@ -134843,6 +135870,7 @@ const _ANY := 0
 const _LATIN := 1
 const _UTF8 := 2
 const _OTHER := 3
+const _REFUSED := 4
 @en "Point"
 @fa "نقطه"
 pub struct Point:
@@ -135088,7 +136116,8 @@ end
 func _charset(eci: int): int:
 if eci == 1 or eci == 3: ret _LATIN end
 if eci == 26 or eci == 27 or eci == 170: ret _UTF8 end
-ret _OTHER
+if eci <= 24 or (eci >= 28 and eci <= 32): ret _OTHER end
+ret _REFUSED
 end
 func _split_fields(b &: Vector<u8>, start: int):
 n := b.Len()
@@ -135114,6 +136143,7 @@ end
 func _flush_bytes(sb &: str.StringBuilder, b &: Vector<u8>, charset: int): bool:
 n := b.Len()
 if n == 0: ret true end
+if charset == _REFUSED: ret false end
 mut ascii := true
 repeat n in i:
 c := b.Get(i) as int
@@ -135338,9 +136368,11 @@ import image
 import math
 import mem
 const _MOST_BYTES := 2147483647
+const _MOST_SIDE := 65535
 const _ALL_PAIRS := 48
 const _NEAREST := 24
 const _MOST_CENTERS := 1024
+const _MOST_SEEN := 4096
 struct _Center:
 pub x: f64 = 0.0
 pub y: f64 = 0.0
@@ -135603,6 +136635,7 @@ ret true
 end
 end
 end
+if s.centers.Len() >= _MOST_SEEN: ret false end
 s.centers.Push(_Center {
 x = cx2,
 y = cy,
@@ -136118,6 +137151,7 @@ p = a
 q = b
 end
 cross := (q.x - tl.x) * (p.y - tl.y) - (q.y - tl.y) * (p.x - tl.x)
+if _fabs(cross) * 10.0 <= _dist2(p, q): ret false end
 mut bl := p
 mut tr := q
 if cross < 0.0:
@@ -136319,17 +137353,27 @@ end
 _scan_free(s)
 ret out
 end
+func _side(n: int): bool:
+ret n >= 21 and n <= _MOST_SIDE
+end
+@en "FreeDecoded"
+@fa "آزادسازی نتیجه"
+pub func FreeDecoded(d &: Decoded):
+if d.found: mem.Free(d.text as void*) end
+d = Decoded {}
+end
 @en "DecodeLuma"
 @fa "خواندن روشنایی"
 pub func DecodeLuma(pixels: u8*, width: int, height: int, stride: int): Decoded:
-if pixels == null or width < 21 or height < 21 or stride < width: ret Decoded {} end
+if pixels == null or not _side(width) or not _side(height) or stride < width: ret Decoded {} end
 if stride > _MOST_BYTES / height: ret Decoded {} end
 ret _decode_luma(pixels, width, height, stride)
 end
 @en "DecodeRGBA"
 @fa "خواندن آر جی بی ای"
 pub func DecodeRGBA(pixels: u8*, width: int, height: int, stride: int): Decoded:
-if pixels == null or width < 21 or height < 21 or stride < width * 4: ret Decoded {} end
+if pixels == null or not _side(width) or not _side(height): ret Decoded {} end
+if stride < width * 4: ret Decoded {} end
 if stride > _MOST_BYTES / height: ret Decoded {} end
 n := width * height
 buf := mem.Allocate(n as u64)
@@ -136355,7 +137399,7 @@ end
 @en "Decode"
 @fa "خواندن"
 pub func Decode(img: image.Image): Decoded:
-if image.IsEmpty(img): ret Decoded {} end
+if image.IsEmpty(img) or not _side(img.width): ret Decoded {} end
 ret DecodeRGBA(img.pixels as u8*, img.width, img.height, img.width * 4)
 end
 @en "qrcode"
@@ -136658,6 +137702,12 @@ end
 package qrcode
 import str
 import image
+const _MOST_WIDE := 23170
+const _MOST_WIDTH := 9223372036854775807 as i64
+func _full_width(size: int, scale: int, border: int): i64:
+modules := (size as i64) + (border as i64) * 2
+ret modules > _MOST_WIDTH / (scale as i64) ? _MOST_WIDTH : modules * (scale as i64)
+end
 @en "ToSVG"
 @fa "به اس وی جی"
 pub func ToSVG(code: Code, scale: int, border: int): str:
@@ -136666,16 +137716,16 @@ mut b := border
 if b < 0: b = 0 end
 mut k := scale
 if k < 1: k = 1 end
-full := s + b * 2
+full := _full_width(s, 1, b)
 mut sb := str.NewBuilder()
 str.BufAppend(sb, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
-str.BufAppendInt(sb, (full * k) as i64)
+str.BufAppendInt(sb, _full_width(s, k, b))
 str.BufAppend(sb, "\" height=\"")
-str.BufAppendInt(sb, (full * k) as i64)
+str.BufAppendInt(sb, _full_width(s, k, b))
 str.BufAppend(sb, "\" viewBox=\"0 0 ")
-str.BufAppendInt(sb, full as i64)
+str.BufAppendInt(sb, full)
 str.BufAppendChar(sb, 32)
-str.BufAppendInt(sb, full as i64)
+str.BufAppendInt(sb, full)
 str.BufAppend(sb, "\" shape-rendering=\"crispEdges\">")
 str.BufAppend(sb, "<rect width=\"100%\" height=\"100%\" fill=\"#fff\"/>")
 str.BufAppend(sb, "<path fill=\"#000\" d=\"")
@@ -136688,9 +137738,9 @@ until e < s and code.Get(e, y):
 e++
 end
 str.BufAppendChar(sb, 77)
-str.BufAppendInt(sb, (x + b) as i64)
+str.BufAppendInt(sb, (x as i64) + (b as i64))
 str.BufAppendChar(sb, 32)
-str.BufAppendInt(sb, (y + b) as i64)
+str.BufAppendInt(sb, (y as i64) + (b as i64))
 str.BufAppendChar(sb, 104)
 str.BufAppendInt(sb, (e - x) as i64)
 str.BufAppend(sb, "v1h-")
@@ -136714,7 +137764,9 @@ mut b := border
 if b < 0: b = 0 end
 mut k := scale
 if k < 1: k = 1 end
-full := (code.size + b * 2) * k
+wide := _full_width(code.size, k, b)
+if wide > (_MOST_WIDE as i64): ret image.Image {} end
+full := wide as int
 img := image.NewFilled(full, full, image.Color { r = 255 as u8, g = 255 as u8, b = 255 as u8 })
 if image.IsEmpty(img): ret img end
 bp := img.pixels as u8*

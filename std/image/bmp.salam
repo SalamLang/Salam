@@ -119,6 +119,181 @@ func _bmp_rle(
     ret true
 end
 
+func _bmp_decode(p: void*, n: int, limit: int, ok &: bool): Image:
+    ok = false
+    if n < 26:
+        ret New(0, 0)
+    end
+    bp := p as u8*
+    if (bp[0] as int) != 66 or (bp[1] as int) != 77:
+        ret New(0, 0)
+    end
+    off := archive.LEGet32(p, 10)
+    dib := archive.LEGet32(p, 14)
+    mut width := 0
+    mut height := 0
+    mut bpp := 0
+    mut comp := 0
+    mut used := 0
+    mut entry := 4
+    if dib == 12:
+        width = archive.LEGet16(p, 18)
+        height = archive.LEGet16(p, 20)
+        bpp = archive.LEGet16(p, 24)
+        entry = 3
+    else dib >= 16 and dib <= 124 and n >= 14 + dib:
+        width = archive.LEGet32(p, 18)
+        height = archive.LEGet32(p, 22)
+        bpp = archive.LEGet16(p, 28)
+        if dib >= 20:
+            comp = archive.LEGet32(p, 30)
+        end
+        if dib >= 36:
+            used = archive.LEGet32(p, 46)
+        end
+        if dib == 64 and (comp == 3 or comp == 4):
+            ret New(0, 0)
+        end
+    else:
+        ret New(0, 0)
+    end
+    if comp == 4 or comp == 5:
+        if off <= 0 or off >= n:
+            ret New(0, 0)
+        end
+        inner := ((p as i64) + (off as i64)) as void*
+        ret comp == 4 ? _jd_decode_all(inner, n - off, limit, ok) : _png_decode(inner, n - off, limit, ok)
+    end
+    top_down := height < 0
+    if top_down:
+        height = -height
+    end
+    if not _fits(width, height, limit):
+        ret New(0, 0)
+    end
+    if bpp != 1 and bpp != 2 and bpp != 4 and bpp != 8 and bpp != 16 and bpp != 24 and bpp != 32:
+        ret New(0, 0)
+    end
+    if comp != 0 and comp != 1 and comp != 2 and comp != 3 and comp != 6:
+        ret New(0, 0)
+    end
+    if (comp == 1 and bpp != 8) or (comp == 2 and bpp != 4) or
+        ((comp == 3 or comp == 6) and bpp != 16 and bpp != 32):
+        ret New(0, 0)
+    end
+    mut rmask := 0
+    mut gmask := 0
+    mut bmask := 0
+    mut amask := 0
+    mut explicit_alpha := false
+    mut pal_at := 14 + dib
+    if comp == 3 or comp == 6:
+        mat := 54
+        if dib == 40:
+            pal_at += comp == 6 ? 16 : 12
+        end
+        if mat + 12 > n:
+            ret New(0, 0)
+        end
+        rmask = archive.LEGet32(p, mat)
+        gmask = archive.LEGet32(p, mat + 4)
+        bmask = archive.LEGet32(p, mat + 8)
+        if (comp == 6 or dib >= 56) and mat + 16 <= n:
+            amask = archive.LEGet32(p, mat + 12)
+            explicit_alpha = amask != 0
+        end
+    else bpp == 16:
+        rmask = 31744
+        gmask = 992
+        bmask = 31
+    else bpp == 32:
+        rmask = 16711680
+        gmask = 65280
+        bmask = 255
+        amask = -16777216
+    end
+    mut pal := Vector {} as Vector<int>
+    if bpp <= 8:
+        count := used > 0 and used < (1 << bpp) ? used : 1 << bpp
+        repeat count in i:
+            at := pal_at + i * entry
+            if at + 3 <= n and (off <= 0 or at + 3 <= off or off < pal_at):
+                pal.Push(((bp[at + 2] as int) << 16) | ((bp[at + 1] as int) << 8) | (bp[at] as int))
+            end
+        end
+    end
+    packed := comp == 1 or comp == 2
+    stride64 := (((width as i64) * (bpp as i64) + (31 as i64)) / (32 as i64)) * (4 as i64)
+    if off <= 0 or off >= n or
+        (not packed and (off as i64) + stride64 * (height as i64) > (n as i64)):
+        pal.Free()
+        ret New(0, 0)
+    end
+    out := New(width, height)
+    if out.pixels == null:
+        pal.Free()
+        ret New(0, 0)
+    end
+    dst := out.pixels as u8*
+    mut good := true
+    if packed:
+        good = _bmp_rle(bp, off, n, comp == 2, width, height, top_down, pal, dst)
+    else:
+        stride := stride64 as int
+        mut any_alpha := false
+        repeat height in row:
+            y := top_down ? row : height - 1 - row
+            at := off + row * stride
+            repeat width in x:
+                o := (y * width + x) * 4
+                if bpp <= 8:
+                    bit := x * bpp
+                    idx := ((bp[at + bit / 8] as int) >> (8 - bpp - bit % 8)) & ((1 << bpp) - 1)
+                    c := idx < pal.Len() ? pal.Get(idx) : 0
+                    dst[o] = ((c >> 16) & 255) as u8
+                    dst[o + 1] = ((c >> 8) & 255) as u8
+                    dst[o + 2] = (c & 255) as u8
+                    dst[o + 3] = 255 as u8
+                else bpp == 24:
+                    q := at + x * 3
+                    dst[o] = bp[q + 2]
+                    dst[o + 1] = bp[q + 1]
+                    dst[o + 2] = bp[q]
+                    dst[o + 3] = 255 as u8
+                else:
+                    mut v := 0
+                    if bpp == 16:
+                        v = archive.LEGet16(p, at + x * 2)
+                    else:
+                        v = archive.LEGet32(p, at + x * 4)
+                    end
+                    dst[o] = _bmp_channel(v, rmask) as u8
+                    dst[o + 1] = _bmp_channel(v, gmask) as u8
+                    dst[o + 2] = _bmp_channel(v, bmask) as u8
+                    a := amask != 0 ? _bmp_channel(v, amask) : 255
+                    if a != 0:
+                        any_alpha = true
+                    end
+                    dst[o + 3] = a as u8
+                end
+            end
+        end
+        if bpp == 32 and not explicit_alpha and not any_alpha:
+            repeat width * height in i:
+                dst[i * 4 + 3] = 255 as u8
+            end
+        end
+    end
+    pal.Free()
+    if not good:
+        mut bad := out
+        Free(bad)
+        ret New(0, 0)
+    end
+    ok = true
+    ret out
+end
+
 @en "EncodeBMP"
 @fa "کدگذاری بی‌ام‌پی"
 pub func EncodeBMP(img: Image): compress.ByteBuf:
@@ -188,176 +363,7 @@ end
 @en "DecodeBMP"
 @fa "کدگشایی بی‌ام‌پی"
 pub func DecodeBMP(p: void*, n: int, ok &: bool): Image:
-    ok = false
-    if n < 26:
-        ret New(0, 0)
-    end
-    bp := p as u8*
-    if (bp[0] as int) != 66 or (bp[1] as int) != 77:
-        ret New(0, 0)
-    end
-    off := archive.LEGet32(p, 10)
-    dib := archive.LEGet32(p, 14)
-    mut width := 0
-    mut height := 0
-    mut bpp := 0
-    mut comp := 0
-    mut used := 0
-    mut entry := 4
-    if dib == 12:
-        width = archive.LEGet16(p, 18)
-        height = archive.LEGet16(p, 20)
-        bpp = archive.LEGet16(p, 24)
-        entry = 3
-    else dib >= 16 and dib <= 124 and n >= 14 + dib:
-        width = archive.LEGet32(p, 18)
-        height = archive.LEGet32(p, 22)
-        bpp = archive.LEGet16(p, 28)
-        if dib >= 20:
-            comp = archive.LEGet32(p, 30)
-        end
-        if dib >= 36:
-            used = archive.LEGet32(p, 46)
-        end
-        if dib == 64 and (comp == 3 or comp == 4):
-            ret New(0, 0)
-        end
-    else:
-        ret New(0, 0)
-    end
-    if comp == 4 or comp == 5:
-        if off <= 0 or off >= n:
-            ret New(0, 0)
-        end
-        inner := ((p as i64) + (off as i64)) as void*
-        ret comp == 4 ? DecodeJPEG(inner, n - off, ok) : DecodePNG(inner, n - off, ok)
-    end
-    top_down := height < 0
-    if top_down:
-        height = -height
-    end
-    if width <= 0 or height <= 0 or (width as i64) * (height as i64) > (268435456 as i64):
-        ret New(0, 0)
-    end
-    if bpp != 1 and bpp != 2 and bpp != 4 and bpp != 8 and bpp != 16 and bpp != 24 and bpp != 32:
-        ret New(0, 0)
-    end
-    if comp != 0 and comp != 1 and comp != 2 and comp != 3 and comp != 6:
-        ret New(0, 0)
-    end
-    if (comp == 1 and bpp != 8) or (comp == 2 and bpp != 4) or
-        ((comp == 3 or comp == 6) and bpp != 16 and bpp != 32):
-        ret New(0, 0)
-    end
-    mut rmask := 0
-    mut gmask := 0
-    mut bmask := 0
-    mut amask := 0
-    mut explicit_alpha := false
-    mut pal_at := 14 + dib
-    if comp == 3 or comp == 6:
-        mat := 54
-        if dib == 40:
-            pal_at += comp == 6 ? 16 : 12
-        end
-        if mat + 12 > n:
-            ret New(0, 0)
-        end
-        rmask = archive.LEGet32(p, mat)
-        gmask = archive.LEGet32(p, mat + 4)
-        bmask = archive.LEGet32(p, mat + 8)
-        if (comp == 6 or dib >= 56) and mat + 16 <= n:
-            amask = archive.LEGet32(p, mat + 12)
-            explicit_alpha = amask != 0
-        end
-    else bpp == 16:
-        rmask = 31744
-        gmask = 992
-        bmask = 31
-    else bpp == 32:
-        rmask = 16711680
-        gmask = 65280
-        bmask = 255
-        amask = -16777216
-    end
-    mut pal := Vector {} as Vector<int>
-    if bpp <= 8:
-        count := used > 0 and used < (1 << bpp) ? used : 1 << bpp
-        repeat count in i:
-            at := pal_at + i * entry
-            if at + 3 <= n and (off <= 0 or at + 3 <= off or off < pal_at):
-                pal.Push(((bp[at + 2] as int) << 16) | ((bp[at + 1] as int) << 8) | (bp[at] as int))
-            end
-        end
-    end
-    if off <= 0 or off >= n:
-        pal.Free()
-        ret New(0, 0)
-    end
-    out := New(width, height)
-    dst := out.pixels as u8*
-    mut good := true
-    if comp == 1 or comp == 2:
-        good = _bmp_rle(bp, off, n, comp == 2, width, height, top_down, pal, dst)
-    else:
-        stride64 := (((width as i64) * (bpp as i64) + (31 as i64)) / (32 as i64)) * (4 as i64)
-        if (off as i64) + stride64 * (height as i64) > (n as i64):
-            good = false
-        else:
-            stride := stride64 as int
-            mut any_alpha := false
-            repeat height in row:
-                y := top_down ? row : height - 1 - row
-                at := off + row * stride
-                repeat width in x:
-                    o := (y * width + x) * 4
-                    if bpp <= 8:
-                        bit := x * bpp
-                        idx := ((bp[at + bit / 8] as int) >> (8 - bpp - bit % 8)) & ((1 << bpp) - 1)
-                        c := idx < pal.Len() ? pal.Get(idx) : 0
-                        dst[o] = ((c >> 16) & 255) as u8
-                        dst[o + 1] = ((c >> 8) & 255) as u8
-                        dst[o + 2] = (c & 255) as u8
-                        dst[o + 3] = 255 as u8
-                    else bpp == 24:
-                        q := at + x * 3
-                        dst[o] = bp[q + 2]
-                        dst[o + 1] = bp[q + 1]
-                        dst[o + 2] = bp[q]
-                        dst[o + 3] = 255 as u8
-                    else:
-                        mut v := 0
-                        if bpp == 16:
-                            v = archive.LEGet16(p, at + x * 2)
-                        else:
-                            v = archive.LEGet32(p, at + x * 4)
-                        end
-                        dst[o] = _bmp_channel(v, rmask) as u8
-                        dst[o + 1] = _bmp_channel(v, gmask) as u8
-                        dst[o + 2] = _bmp_channel(v, bmask) as u8
-                        a := amask != 0 ? _bmp_channel(v, amask) : 255
-                        if a != 0:
-                            any_alpha = true
-                        end
-                        dst[o + 3] = a as u8
-                    end
-                end
-            end
-            if bpp == 32 and not explicit_alpha and not any_alpha:
-                repeat width * height in i:
-                    dst[i * 4 + 3] = 255 as u8
-                end
-            end
-        end
-    end
-    pal.Free()
-    if not good:
-        mut bad := out
-        Free(bad)
-        ret New(0, 0)
-    end
-    ok = true
-    ret out
+    ret _bmp_decode(p, n, _READ_PIXELS, ok)
 end
 
 @en "OpenBMP"

@@ -60887,6 +60887,7 @@ this.back.Free()
 end
 end
 package collections
+const _LENT := 268435456
 @en "HashMap"
 @fa "نگاشت درهم"
 pub struct HashMap<K, V>:
@@ -60992,15 +60993,24 @@ nk[idx] = k
 nv[idx] = ovp[i]
 end
 end
+if this.used >= _LENT:
+this.zbuf = null
+else:
 if ok != null: mem.Free(ok as void*) end
 if ov != null: mem.Free(ov as void*) end
 if os != null: mem.Free(os as void*) end
+end
 this.keys = nk
 this.vals = nv
 this.state = ns
 this.cap = newcap
 this.mask = newcap - 1
 this.used = this.count
+end
+pub func _lend(): i64:
+if this.zbuf == null: this.zbuf = mem.MustAllocateZeroed(size(V)) as V* end
+this.used = _LENT
+ret (this.zbuf as void*) as i64
 end
 @en "Put"
 @fa "قراردادن"
@@ -61093,10 +61103,12 @@ end
 @en "Free"
 @fa "آزادسازی"
 pub func Free():
+if this.used < _LENT:
 if this.keys != null: mem.Free(this.keys as void*) end
 if this.vals != null: mem.Free(this.vals as void*) end
 if this.state != null: mem.Free(this.state as void*) end
 if this.zbuf != null: mem.Free(this.zbuf as void*) end
+end
 this.keys = null
 this.vals = null
 this.state = null
@@ -61714,8 +61726,17 @@ if c == 0: c = 4 end
 want := need as i64
 until c < want: c *= 2 end
 if c > 2147483647: c = 2147483647 end
+if this.capacity == 0 and this.data != null:
+lent := this.data
+this.data = mem.MustAllocate((c as u64) * size(T)) as T*
+mem.Copy(this.data as void*, lent as void*, (this.count as u64) * size(T))
+else:
 this.data = mem.MustReallocate(this.data as void*, (c as u64) * size(T)) as T*
+end
 this.capacity = c as int
+end
+pub func _lend():
+this.capacity = 0
 end
 @en "Push"
 @fa "افزودن"
@@ -61801,7 +61822,7 @@ this.count = 0
 ret
 end
 if this.capacity < n:
-if this.data != null: mem.Free(this.data as void*) end
+if this.capacity > 0: mem.Free(this.data as void*) end
 this.data = mem.MustAllocateZeroed((n as u64) * size(T)) as T*
 this.capacity = n
 else:
@@ -61817,7 +61838,7 @@ this.count = 0
 ret
 end
 if this.capacity < n:
-if this.data != null: mem.Free(this.data as void*) end
+if this.capacity > 0: mem.Free(this.data as void*) end
 this.data = mem.MustAllocate((n as u64) * size(T)) as T*
 this.capacity = n
 end
@@ -61902,7 +61923,7 @@ end
 @en "Free"
 @fa "آزادسازی" "آزاد"
 pub func Free():
-if this.data != null: mem.Free(this.data as void*) end
+if this.capacity > 0: mem.Free(this.data as void*) end
 this.data = null
 this.count = 0
 this.capacity = 0
@@ -119767,6 +119788,972 @@ end
 @en "device"
 @fa "دستگاه"
 package device
+@en "files"
+@fa "پرونده ها"
+package files
+import conv
+import gui.device
+import mem
+import net.mime
+import os
+import str
+mut _hook := (): ret end
+mut _hook_set := false
+mut _listening := false
+mut _pick_last := 0
+mut _save_last := 0
+@en "State"
+@fa "وضعیت‌درخواست"
+pub enum State:
+@en "Idle"
+@fa "بیکار"
+Idle, @en "Waiting"
+@fa "در انتظار"
+Waiting, @en "Ready"
+@fa "آماده"
+Ready, @en "Cancelled"
+@fa "لغو شده"
+Cancelled, @en "Denied"
+@fa "رد شده"
+Denied, @en "Failed"
+@fa "ناموفق"
+Failed
+end
+@en "Media"
+@fa "نوع‌رسانه"
+pub enum Media:
+@en "Images"
+@fa "تصویرها"
+Images, @en "Videos"
+@fa "ویدیوها"
+Videos, @en "Both"
+@fa "هردو"
+Both
+end
+@en "PickedFile"
+@fa "پرونده‌انتخابی"
+pub struct PickedFile:
+@en "path"
+@fa "مسیر"
+pub path: str = ""
+@en "name"
+@fa "نام"
+pub name: str = ""
+@en "mime"
+@fa "نوع محتوا"
+pub mime: str = ""
+@en "size"
+@fa "اندازه"
+pub size: i64 = 0
+end
+func _changed():
+p := _os_pick_state()
+s := _os_save_state()
+if p == _pick_last and s == _save_last:
+ret
+end
+_pick_last = p
+_save_last = s
+if _hook_set:
+_hook()
+end
+end
+func _listen():
+if not _listening:
+_listening = true
+device.Listen((): _changed() end)
+end
+end
+func _state_of(code: int): State:
+ret match code:
+1: State.Waiting end
+2: State.Ready end
+3: State.Cancelled end
+4: State.Denied end
+5: State.Failed end
+else: State.Idle end
+end
+end
+func _type_char(c: int): bool:
+if (c >= 97 and c <= 122) or (c >= 48 and c <= 57):
+ret true
+end
+ret c == 43 or c == 45 or c == 46 or c == 95
+end
+func _type_ok(t: str): bool:
+n := t.Len()
+if n < 3 or n > 127:
+ret false
+end
+mut slash := -1
+repeat n in i:
+c := (t[i] as u8) as int
+if c == 47:
+if slash >= 0 or i == 0 or i == n - 1:
+ret false
+end
+slash = i
+else c == 42:
+alone := (i == 0 and t == "*/*") or (slash == i - 1 and i == n - 1 and i > 0)
+if not alone:
+ret false
+end
+else not _type_char(c):
+ret false
+end
+end
+ret slash > 0
+end
+func _types(list: str): str:
+if list == "":
+ret str.Clone("*/*")
+end
+mut out := Vector {} as Vector<str>
+defer out.FreeAll()
+parts := list.Split(",")
+defer parts.FreeAll()
+each part in parts:
+bare := str.Trim(part)
+t := str.Lower(bare)
+mem.Free(bare as void*)
+if not _type_ok(t):
+mem.Free(t as void*)
+ret str.Clone("")
+end
+out.Push(t)
+end
+ret str.Join(out, ",")
+end
+func _mime_for(name: str, given: str): str:
+lower := str.Lower(given)
+if _type_ok(lower) and not str.Contains(lower, "*"):
+ret lower
+end
+mem.Free(lower as void*)
+found := mime.MimeType(name)
+semi := str.IndexOf(found, ";")
+if semi >= 0:
+ret found.Substr(0, semi)
+end
+ret str.Clone(found)
+end
+func _rune_len(s: str, i: int): int:
+c := (s[i] as u8) as int
+mut n := 0
+mut least := 0
+mut cp := 0
+if c < 0x80:
+ret 1
+else c >= 0xC2 and c <= 0xDF:
+n = 2
+least = 0x80
+cp = c & 0x1F
+else c >= 0xE0 and c <= 0xEF:
+n = 3
+least = 0x800
+cp = c & 0x0F
+else c >= 0xF0 and c <= 0xF4:
+n = 4
+least = 0x10000
+cp = c & 0x07
+else:
+ret 0
+end
+if i + n > s.Len():
+ret 0
+end
+repeat n - 1 in k:
+b := (s[i + k + 1] as u8) as int
+if b & 0xC0 != 0x80:
+ret 0
+end
+cp = cp * 64 + (b & 0x3F)
+end
+if cp < least or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF):
+ret 0
+end
+ret n
+end
+func _hidden_mark(s: str, i: int, n: int): bool:
+if n != 3 or (s[i] as u8) as int != 0xE2:
+ret false
+end
+b := (s[i + 1] as u8) as int
+c := (s[i + 2] as u8) as int
+ret (b == 0x80 and (c == 0x8E or c == 0x8F or (c >= 0xA8 and c <= 0xAE))) or (b == 0x81 and c >= 0xA6 and c <= 0xA9)
+end
+func _bad_char(c: int): bool:
+ret c == 34 or c == 42 or c == 58 or c == 60 or c == 62 or c == 63 or c == 124
+end
+func _reserved(name: str): bool:
+dot := str.IndexOf(name, ".")
+stem := dot >= 0 ? name.Substr(0, dot) : str.Clone(name)
+up := str.Upper(stem)
+mem.Free(stem as void*)
+mut hit := false
+each word in ["CON", "PRN", "AUX", "NUL"]:
+hit = hit or up == word
+end
+if up.Len() == 4 and (up.StartsWith("COM") or up.StartsWith("LPT")):
+d := (up[3] as u8) as int
+hit = hit or (d >= 48 and d <= 57)
+end
+mem.Free(up as void*)
+ret hit
+end
+func _cut(s: str, most: int): int:
+mut at := most
+until at > 0 and ((s[at] as u8) as int) & 0xC0 == 0x80:
+at--
+end
+ret at
+end
+func _shorten(name: str, most: int): str:
+if name.Len() <= most:
+ret str.Clone(name)
+end
+dot := str.LastIndex(name, ".")
+tail := name.Len() - dot
+if dot > 0 and tail <= 16:
+stem := name.Substr(0, _cut(name, most - tail))
+ext := name.Substr(dot, tail)
+out := str.Concat(stem, ext)
+mem.Free(stem as void*)
+mem.Free(ext as void*)
+ret out
+end
+ret name.Substr(0, _cut(name, most))
+end
+func _open(types: str, multiple: bool, media: bool): bool:
+if types == "" or not _os_supported():
+ret false
+end
+if _os_pick_state() == 1 and not _os_replaces():
+ret false
+end
+_listen()
+ok := _os_open(types, multiple, media)
+_pick_last = ok ? 1 : _os_pick_state()
+ret ok
+end
+func _can_save(path: str): bool:
+if not _os_supported() or _os_save_state() == 1 or not _os_readable(path):
+ret false
+end
+_listen()
+ret true
+end
+func _asked(ok: bool, name: str, kind: str): bool:
+_save_last = ok ? 1 : _os_save_state()
+mem.Free(name as void*)
+mem.Free(kind as void*)
+ret ok
+end
+@en "SafeName"
+@fa "نام امن"
+pub func SafeName(name: str): str:
+mut start := 0
+repeat name.Len() in i:
+if name[i] == '/' or name[i] == '\\':
+start = i + 1
+end
+end
+mut b := str.NewBuilder()
+mut i := start
+until i < name.Len():
+n := _rune_len(name, i)
+c := (name[i] as u8) as int
+if n == 0 or (n == 1 and _bad_char(c)):
+str.BufAppendChar(b, 95)
+else n == 1:
+if c >= 32 and c != 127:
+str.BufAppendChar(b, c)
+end
+else not _hidden_mark(name, i, n):
+repeat n in k:
+str.BufAppendChar(b, (name[i + k] as u8) as int)
+end
+end
+i += n == 0 ? 1 : n
+end
+all := str.BufStr(b)
+str.BufFree(b)
+mut first := 0
+mut last := all.Len()
+until first < last and (all[first] == ' ' or all[first] == '.'):
+first++
+end
+until last > first and (all[last - 1] == ' ' or all[last - 1] == '.'):
+last--
+end
+bare := all.Substr(first, last - first)
+mem.Free(all as void*)
+if bare.Len() == 0:
+mem.Free(bare as void*)
+ret str.Clone("file")
+end
+out := _shorten(bare, 120)
+mem.Free(bare as void*)
+if _reserved(out):
+marked := str.Concat("_", out)
+kept := _shorten(marked, 120)
+mem.Free(out as void*)
+mem.Free(marked as void*)
+ret kept
+end
+ret out
+end
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+ret _os_supported()
+end
+@en "HasGallery"
+@fa "گالری دارد"
+pub func HasGallery(): bool:
+ret _os_gallery()
+end
+@en "OnChange"
+@fa "هنگام تغییر"
+pub func OnChange(hook: func ()):
+_hook = hook
+_hook_set = true
+_listen()
+end
+@en "RequestOpen"
+@fa "درخواست باز کردن"
+pub func RequestOpen(types: str = "*/*", multiple: bool = false): bool:
+list := _types(types)
+ok := _open(list, multiple, false)
+mem.Free(list as void*)
+ret ok
+end
+@en "RequestMedia"
+@fa "درخواست رسانه"
+pub func RequestMedia(media: Media = Media.Both, multiple: bool = false): bool:
+types := match media:
+Media.Images: "image/*" end
+Media.Videos: "video/*" end
+else: "image/*,video/*" end
+end
+ret _open(types, multiple, true)
+end
+@en "PickState"
+@fa "وضعیت انتخاب"
+pub func PickState(): State:
+ret _state_of(_os_pick_state())
+end
+@en "Picked"
+@fa "انتخاب شده ها"
+pub func Picked(): Vector<PickedFile>:
+mut out := Vector {} as Vector<PickedFile>
+if _os_pick_state() != 2:
+ret out
+end
+all := _os_picked()
+records := all.Split("\x1e")
+mem.Free(all as void*)
+defer records.FreeAll()
+each record in records:
+fields := record.Split("\x1f")
+if fields.Len() == 4 and fields[0].Len() > 0:
+name := SafeName(fields[1])
+out.Push(PickedFile {
+path = str.Clone(fields[0]),
+name = name,
+mime = _mime_for(name, fields[2]),
+size = conv.ParseIntOr(fields[3], 0)
+})
+end
+fields.FreeAll()
+end
+ret out
+end
+@en "ClearPicked"
+@fa "پاک کردن انتخاب شده ها"
+pub func ClearPicked():
+_ok := _os_clear()
+_pick_last = _os_pick_state()
+end
+@en "RequestSave"
+@fa "درخواست ذخیره"
+pub func RequestSave(path: str, name: str, mime: str = ""): bool:
+if not _can_save(path):
+ret false
+end
+safe := SafeName(name)
+kind := _mime_for(safe, mime)
+ret _asked(_os_save(path, safe, kind), safe, kind)
+end
+@en "RequestSaveToGallery"
+@fa "درخواست ذخیره در گالری"
+pub func RequestSaveToGallery(path: str, name: str, mime: str = ""): bool:
+if not _os_gallery() or not _can_save(path):
+ret false
+end
+safe := SafeName(name)
+kind := _mime_for(safe, mime)
+picture := kind.StartsWith("image/") or kind.StartsWith("video/")
+ret _asked(picture and _os_store(path, safe, kind), safe, kind)
+end
+@en "SaveState"
+@fa "وضعیت ذخیره"
+pub func SaveState(): State:
+ret _state_of(_os_save_state())
+end
+@en "Cancel"
+@fa "لغو"
+pub func Cancel():
+_ok := _os_cancel()
+_pick_last = _os_pick_state()
+_save_last = _os_save_state()
+end
+package files
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+import filepath
+import fs
+import os.dbus
+const _PORTAL := "org.freedesktop.portal.Desktop"
+const _PORTAL_PATH := "/org/freedesktop/portal/desktop"
+const _CHOOSER := "org.freedesktop.portal.FileChooser"
+const _REQUEST := "org.freedesktop.portal.Request"
+mut _lx_bus := dbus.Bus {}
+mut _lx_found := -1
+mut _lx_watch := 0
+mut _lx_news := false
+mut _lx_token := 0
+mut _lx_pick := 0
+mut _lx_pick_path := ""
+mut _lx_records := ""
+mut _lx_store := 0
+mut _lx_store_path := ""
+mut _lx_source := ""
+func _lx_live(): bool:
+if _lx_bus.IsOpen():
+ret true
+end
+try:
+_lx_bus = try dbus.SessionBus()
+_lx_bus.timeout_ms = 5000
+_lx_bus.OnSignal(_REQUEST, "Response", (m: dbus.Message): _lx_response(m) end)
+ret true
+catch _e:
+ret false
+end
+end
+func _lx_probe(): bool:
+if not _lx_live():
+ret false
+end
+try:
+v := try _lx_bus.GetProperty(_PORTAL, _PORTAL_PATH, _CHOOSER, "version")
+ret v.IsInteger()
+catch _e:
+ret false
+end
+end
+func _lx_path(uri: str): str:
+if not uri.StartsWith("file://"):
+ret ""
+end
+rest := uri.Substr(7, uri.Len() - 7)
+slash := str.IndexOf(rest, "/")
+host := rest.Substr(0, slash > 0 ? slash : 0)
+if slash < 0 or (host != "" and host != "localhost"):
+ret ""
+end
+mut b := str.NewBuilder()
+mut i := slash
+until i < rest.Len():
+c := (rest[i] as u8) as int
+if c == 37:
+v := i + 2 < rest.Len() ? conv.ParseHexOr(rest.Substr(i + 1, 2), 0) : 0
+if v < 32:
+str.BufFree(b)
+ret ""
+end
+str.BufAppendChar(b, v as int)
+i += 3
+else:
+str.BufAppendChar(b, c)
+i++
+end
+end
+out := str.BufStr(b)
+str.BufFree(b)
+ret out
+end
+func _lx_uris(m: dbus.Message): Vector<str>:
+mut out := Vector {} as Vector<str>
+try:
+results := try m.Arg(1)
+if results.Has("uris"):
+mut inner := try results.Get("uris")
+if inner.Kind() == "v":
+inner = try inner.Inner()
+end
+each uri in inner.Strings():
+out.Push(_lx_path(uri))
+end
+end
+catch _e:
+out.Clear()
+end
+ret out
+end
+func _lx_code(m: dbus.Message): int:
+try:
+ret (try (try m.Arg(0)).Int()) as int
+catch _e:
+ret 2
+end
+end
+func _lx_take(paths: Vector<str>): bool:
+mut all := ""
+repeat paths.Len() in i:
+p := paths[i]
+if p == "" or not os.Exists(p) or os.IsDir(p):
+ret false
+end
+record := p + "\x1f" + p + "\x1f" + mime.MimeType(p) + "\x1f" + fs.Size(p)
+all = i == 0 ? record : all + "\x1e" + record
+end
+_lx_records = all
+ret paths.Len() > 0
+end
+func _lx_copy(source: str, target: str): bool:
+old := os.Exists(target)
+place := old ? os.RealPath(target) : str.Clone(target)
+if old and place == os.RealPath(source):
+ret true
+end
+part := filepath.Dir(place) + "/.salam-" + os.Pid() + "-" + _lx_token + ".part"
+if os.Exists(part):
+ret false
+end
+mode := old ? fs.Permissions(place) : -1
+mut ok := fs.Copy(source, part) == 0
+if ok and mode >= 0:
+_m := fs.Chmod(part, mode)
+end
+ok = ok and os.Move(part, place) == 0
+if not ok:
+_r := os.Remove(part)
+end
+ret ok
+end
+func _lx_response(m: dbus.Message):
+code := _lx_code(m)
+if _lx_pick == 1 and m.path == _lx_pick_path:
+paths := _lx_uris(m)
+_lx_pick = code == 1 ? 3 : (code == 0 and _lx_take(paths) ? 2 : 5)
+_lx_news = true
+else _lx_store == 1 and m.path == _lx_store_path:
+paths := _lx_uris(m)
+if code == 1:
+_lx_store = 3
+else:
+good := code == 0 and paths.Len() == 1 and paths[0] != ""
+_lx_store = good and _lx_copy(_lx_source, paths[0]) ? 2 : 5
+end
+_lx_news = true
+end
+_lx_follow()
+end
+func _lx_due(): bool:
+_lx_news = false
+try:
+_n := try _lx_bus.Dispatch(0)
+catch _e:
+_lx_bus.Close()
+if _lx_pick == 1:
+_lx_pick = 5
+end
+if _lx_store == 1:
+_lx_store = 5
+end
+_lx_news = true
+_lx_follow()
+end
+ret _lx_news
+end
+func _lx_follow():
+want := _lx_pick == 1 or _lx_store == 1
+if want and _lx_watch == 0:
+_lx_watch = device.Watch(100, (): ret _lx_due() end)
+else not want and _lx_watch != 0:
+device.Unwatch(_lx_watch)
+_lx_watch = 0
+end
+end
+func _lx_filters(types: str): dbus.Value:
+mut rules := Vector {} as Vector<dbus.Value>
+each t in types.Split(","):
+rules.Push(dbus.StructOf([dbus.Uint32(1 as u32), dbus.String(t)]))
+end
+one := dbus.StructOf([dbus.String(types), dbus.Array("(us)", rules)])
+ret dbus.ArrayOf("(sa(us))", [one])
+end
+func _lx_ask(member: str, title: str, types: str, multiple: bool, name: str): str:
+if not _lx_live():
+ret ""
+end
+_lx_token++
+token := "salam" + _lx_token
+mut options := dbus.Dict("s", "v")
+options.Put(dbus.String("handle_token"), dbus.Variant(dbus.String(token)))
+if multiple:
+options.Put(dbus.String("multiple"), dbus.Variant(dbus.Bool(true)))
+end
+if types != "" and types != "*/*":
+options.Put(dbus.String("filters"), dbus.Variant(_lx_filters(types)))
+end
+if name != "":
+options.Put(dbus.String("current_name"), dbus.Variant(dbus.String(name)))
+end
+sender := str.Replace(_lx_bus.unique_name.Substr(1, _lx_bus.unique_name.Len() - 1), ".", "_")
+path := _PORTAL_PATH + "/request/" + sender + "/" + token
+try:
+try _lx_bus.AddMatch(dbus.SignalRule(_PORTAL, path, _REQUEST, "Response"))
+args := dbus.Values([dbus.String(""), dbus.String(title), options])
+_out := try _lx_bus.Call(_PORTAL, _PORTAL_PATH, _CHOOSER, member, args)
+ret path
+catch _e:
+ret ""
+end
+end
+func _lx_close(path: str):
+try:
+_out := try _lx_bus.Call(_PORTAL, path, _REQUEST, "Close", Vector {} as Vector<dbus.Value>)
+catch _e:
+ret
+end
+end
+func _os_supported(): bool:
+if _lx_found < 0:
+_lx_found = _lx_probe() ? 1 : 0
+end
+ret _lx_found == 1
+end
+func _os_gallery(): bool:
+ret false
+end
+func _os_replaces(): bool:
+ret false
+end
+func _os_readable(path: str): bool:
+ret os.Exists(path) and not os.IsDir(path)
+end
+func _os_open(types: str, multiple: bool, _media: bool): bool:
+path := _lx_ask("OpenFile", "", types, multiple, "")
+_lx_records = ""
+_lx_pick_path = path
+_lx_pick = path == "" ? 5 : 1
+_lx_follow()
+ret path != ""
+end
+func _os_pick_state(): int:
+ret _lx_pick
+end
+func _os_picked(): str:
+ret str.Clone(_lx_records)
+end
+func _os_save(path: str, name: str, _mime: str): bool:
+asked := _lx_ask("SaveFile", "", "", false, name)
+_lx_source = str.Clone(path)
+_lx_store_path = asked
+_lx_store = asked == "" ? 5 : 1
+_lx_follow()
+ret asked != ""
+end
+func _os_store(_path: str, _name: str, _mime: str): bool:
+ret false
+end
+func _os_save_state(): int:
+ret _lx_store
+end
+func _os_cancel(): bool:
+if _lx_pick == 1:
+_lx_pick = 0
+_lx_close(_lx_pick_path)
+end
+if _lx_store == 1:
+_lx_store = 0
+_lx_close(_lx_store_path)
+end
+_lx_follow()
+ret true
+end
+func _os_clear(): bool:
+if _lx_pick == 1:
+ret false
+end
+_lx_pick = 0
+_lx_records = ""
+ret true
+end
+end
+package files
+if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
+extern:
+func salam_host_files_open(types: str, multiple: int, media: int): int
+func salam_host_files_pick_state(): int
+func salam_host_files_picked(): str
+func salam_host_files_save(path: str, name: str, mime: str): int
+func salam_host_files_gallery(path: str, name: str, mime: str): int
+func salam_host_files_save_state(): int
+func salam_host_files_cancel()
+func salam_host_files_clear()
+end
+func _os_supported(): bool:
+ret true
+end
+func _os_gallery(): bool:
+ret true
+end
+func _os_replaces(): bool:
+ret false
+end
+func _os_readable(path: str): bool:
+ret os.Exists(path) and not os.IsDir(path)
+end
+func _os_open(types: str, multiple: bool, media: bool): bool:
+ret salam_host_files_open(types, multiple ? 1 : 0, media ? 1 : 0) != 0
+end
+func _os_pick_state(): int:
+ret salam_host_files_pick_state()
+end
+func _os_picked(): str:
+ret str.Clone(salam_host_files_picked())
+end
+func _os_save(path: str, name: str, mime: str): bool:
+ret salam_host_files_save(path, name, mime) != 0
+end
+func _os_store(path: str, name: str, mime: str): bool:
+ret salam_host_files_gallery(path, name, mime) != 0
+end
+func _os_save_state(): int:
+ret salam_host_files_save_state()
+end
+func _os_cancel(): bool:
+salam_host_files_cancel()
+ret true
+end
+func _os_clear(): bool:
+salam_host_files_clear()
+ret true
+end
+end
+package files
+if not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not defined(SALAM_JS) and not SALAM_OS_LINUX:
+func _os_supported(): bool:
+ret false
+end
+func _os_gallery(): bool:
+ret false
+end
+func _os_replaces(): bool:
+ret false
+end
+func _os_readable(_path: str): bool:
+ret false
+end
+func _os_open(_list: str, _multiple: bool, _media: bool): bool:
+ret false
+end
+func _os_pick_state(): int:
+ret 0
+end
+func _os_picked(): str:
+ret str.Clone("")
+end
+func _os_save(_path: str, _name: str, _mime: str): bool:
+ret false
+end
+func _os_store(_path: str, _name: str, _mime: str): bool:
+ret false
+end
+func _os_save_state(): int:
+ret 0
+end
+func _os_cancel(): bool:
+ret false
+end
+func _os_clear(): bool:
+ret false
+end
+end
+package files
+if defined(SALAM_JS):
+import dom
+extern:
+func salam_js_new(ctor: i64, ...): i64
+func salam_js_call(obj: i64, method: str, ...): i64
+func salam_js_is_nullish(value: i64): bool
+func salam_js_array0(): i64
+func salam_js_obj0(): i64
+func salam_js_to_str(value: i64): str
+func salam_fs_load(path: str): int
+func salam_fs_byte(index: int): int
+end
+mut _web_gen := 0
+mut _web_state := 0
+mut _web_records := ""
+mut _web_urls := Vector {} as Vector<str>
+mut _web_gone := 0
+mut _web_save_state := 0
+func _web_finish(gen: int, state: int, records: str):
+if gen != _web_gen or _web_state != 1:
+ret
+end
+_web_state = state
+_web_records = records
+_web_wake()
+end
+func _web_wake():
+_changed()
+win := dom.Window()
+if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+_r := dom.Call0(win, "__salam_invalidate")
+end
+end
+func _web_plain(s: str): str:
+a := str.Replace(s, "\x1e", "")
+ret str.Replace(a, "\x1f", "")
+end
+func _web_take(gen: int, box: i64):
+if gen != _web_gen or _web_state != 1:
+ret
+end
+list := dom.GetProp(box, "files")
+count := salam_js_is_nullish(list) ? 0 : dom.GetNum(list, "length") as int
+if count == 0:
+_web_finish(gen, 3, "")
+ret
+end
+api := dom.Global("URL")
+mut out := ""
+repeat count in i:
+f := dom.Call1(list, "item", i as f64)
+url := salam_js_to_str(salam_js_call(api, "createObjectURL", f))
+_web_urls.Push(str.Clone(url))
+size := conv.FormatFloatPrec(dom.GetNum(f, "size"), 0)
+record := url + "\x1f" + _web_plain(dom.GetStr(f, "name")) + "\x1f" + _web_plain(dom.GetStr(f, "type")) + "\x1f" + size
+out = i == 0 ? record : out + "\x1e" + record
+end
+_web_finish(gen, 2, out)
+end
+func _os_supported(): bool:
+ret not salam_js_is_nullish(dom.Global("document")) and not salam_js_is_nullish(dom.Global("URL"))
+end
+func _os_gallery(): bool:
+ret false
+end
+func _os_replaces(): bool:
+ret true
+end
+func _os_readable(path: str): bool:
+repeat _web_gone in i:
+if _web_urls[i] == path:
+ret false
+end
+end
+ret path.StartsWith("blob:") or path.StartsWith("data:") or salam_fs_load(path) >= 0
+end
+func _os_open(types: str, multiple: bool, _media: bool): bool:
+_web_gen++
+_web_state = 1
+_web_records = ""
+gen := _web_gen
+box := dom.Create("input")
+dom.SetAttr(box, "type", "file")
+if types != "*/*":
+dom.SetAttr(box, "accept", types)
+end
+if multiple:
+dom.SetAttr(box, "multiple", "")
+end
+dom.OnEvent(box, "change", (): _web_take(gen, box) end)
+dom.OnEvent(box, "cancel", (): _web_finish(gen, 3, "") end)
+_r := dom.Call0(box, "click")
+ret true
+end
+func _os_pick_state(): int:
+ret _web_state
+end
+func _os_picked(): str:
+ret str.Clone(_web_records)
+end
+func _web_blob(path: str, mime: str): i64:
+n := salam_fs_load(path)
+bytes := salam_js_new(dom.Global("Uint8Array"), n)
+repeat n in i:
+_r := salam_js_call(bytes, "fill", salam_fs_byte(i), i, i + 1)
+end
+parts := salam_js_array0()
+_p := salam_js_call(parts, "push", bytes)
+options := salam_js_obj0()
+dom.SetStr(options, "type", mime)
+ret salam_js_new(dom.Global("Blob"), parts, options)
+end
+func _os_save(path: str, name: str, mime: str): bool:
+api := dom.Global("URL")
+mut url := str.Clone(path)
+own := not path.StartsWith("blob:") and not path.StartsWith("data:")
+if own:
+url = salam_js_to_str(salam_js_call(api, "createObjectURL", _web_blob(path, mime)))
+end
+link := dom.Create("a")
+dom.SetAttr(link, "href", url)
+dom.SetAttr(link, "download", name)
+dom.Append(dom.Body(), link)
+_r := dom.Call0(link, "click")
+dom.Remove(link)
+if own:
+_t := dom.SetTimeout((): _web_revoke(url) end, 60000)
+end
+_web_save_state = 1
+_s := dom.SetTimeout((): _web_saved() end, 0)
+ret true
+end
+func _web_saved():
+if _web_save_state == 1:
+_web_save_state = 2
+_web_wake()
+end
+end
+func _web_revoke(url: str):
+_r := dom.CallS1(dom.Global("URL"), "revokeObjectURL", url)
+end
+func _os_store(_path: str, _name: str, _mime: str): bool:
+ret false
+end
+func _os_save_state(): int:
+ret _web_save_state
+end
+func _os_cancel(): bool:
+if _web_state == 1:
+_web_gen++
+_web_state = 0
+end
+if _web_save_state == 1:
+_web_save_state = 0
+end
+ret true
+end
+func _os_clear(): bool:
+if _web_state == 1:
+ret false
+end
+_web_state = 0
+_web_records = ""
+until _web_gone < _web_urls.Len():
+_web_revoke(_web_urls[_web_gone])
+_web_gone++
+end
+ret true
+end
+end
 package sensor
 import mem
 if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
@@ -124101,6 +125088,10 @@ pub func EscapeText(s: str): str:
 mut t := str.Replace(s, "&", "&amp;")
 t = str.Replace(t, "<", "&lt;")
 ret str.Replace(t, ">", "&gt;")
+end
+package json
+pub func _claim<T>(v &: T, was &: T, own &: Vector<i64>):
+jsonown(v, was, own)
 end
 @en "json"
 @fa "جیسون"
@@ -374989,7 +375980,10 @@ std/collections/collections.salam0
 1
 117
 std/mem/mem.salam1
-02
+117
+collections__LENT37
+const collections__LENT = 268435456;
+2
 2017
 __salz_OrderedMap84
 function __salz_OrderedMap() {
@@ -425950,6 +426944,77 @@ mut ev := p.extra_values
 ev.Free()
 end
 package api
+import filepath
+import os
+import str
+import mem
+if SALAM_OS_WINDOWS:
+extern:
+func GetModuleFileNameW(module: void*, buf: void*, size: u32): u32
+func WideCharToMultiByte(
+code_page: u32,
+flags: u32,
+wide: void*,
+wide_len: i32,
+out: void*,
+out_len: i32,
+def: void*,
+used: void*
+): i32
+end
+func _exe_self(): str:
+wide := mem.AllocateZeroed(65536 as u64)
+n := GetModuleFileNameW(null, wide, 32000 as u32)
+if n == (0 as u32):
+mem.Free(wide)
+ret str.Clone("")
+end
+out := mem.AllocateZeroed(98304 as u64)
+_k := WideCharToMultiByte(65001 as u32, 0 as u32, wide, -1, out, 98303, null, null)
+mem.Free(wide)
+ret out as str
+end
+else SALAM_OS_MAC:
+extern:
+func _NSGetExecutablePath(buf: void*, size: void*): int
+end
+func _exe_self(): str:
+buf := mem.AllocateZeroed(4097 as u64)
+room := mem.AllocateZeroed(8 as u64) as u32*
+room[0] = 4096 as u32
+bad := _NSGetExecutablePath(buf, room as void*)
+mem.Free(room as void*)
+if bad != 0:
+mem.Free(buf)
+ret str.Clone("")
+end
+ret buf as str
+end
+else:
+func _exe_self(): str:
+ret str.Clone("/proc/self/exe")
+end
+end
+func _exe_dir(): str:
+told := _exe_self()
+mut real := _file_real(told)
+mem.Free(told as void*)
+if real.Len() == 0:
+mut args := os.Args()
+if args.Len() > 0 and str.Contains(args.Get(0), "/"):
+mem.Free(real as void*)
+real = _file_real(args.Get(0))
+end
+args.Free()
+end
+if real.Len() == 0:
+ret real
+end
+dir := filepath.Dir(real)
+mem.Free(real as void*)
+ret dir
+end
+package api
 import net.http
 import net.mime
 import encoding
@@ -427994,6 +429059,12 @@ v = v * 16 + d
 end
 ret v
 end
+func _cut(s: str, a: int, e: int): str:
+n := e > a ? e - a : 0
+r := mem.MustAllocateZeroed((n + 1) as u64)
+if n > 0: mem.Copy(r, ((s as void*) as i64 + (a as i64)) as void*, n as u64) end
+ret r as str
+end
 func _unq(s: str, a: int, e: int): str:
 mut plain := true
 mut i := a + 1
@@ -428004,7 +429075,7 @@ break
 end
 i++
 end
-if plain: ret s.Substr(a + 1, e - a - 2) end
+if plain: ret _cut(s, a + 1, e - 1) end
 mut b := str.NewBuilder()
 defer str.BufFree(b)
 i = a + 1
@@ -428605,8 +429676,12 @@ mut mems := Vector {} as Vector<_Mem>
 if _members(s, e, a, mems) < 0:
 _fault(c, path, "type", "")
 else k == _K_MAP:
+mut seen := HashMap {} as HashMap<str, bool>
+defer seen.Free()
 each m in mems:
 p2 := _path_join(path, m.key)
+if seen.Has(m.key): _fault(c, p2, "duplicate", "") end
+seen.Put(m.key, true)
 _check_val(c, sc, nd.item, s, m.a, m.b, p2, np, req, depth + 1)
 mem.Free(p2 as void*)
 end
@@ -428616,6 +429691,14 @@ end
 _free_mems(mems)
 end
 end
+func _repeated(c: _Call*, mems &: Vector<_Mem>, i: int, path: str):
+mut m := mems.Get(i)
+f := _path_join(path, m.key)
+_fault(c, f, "duplicate", "")
+mem.Free(f as void*)
+m.bad = true
+mems.Set(i, m)
+end
 func _check_obj(c: _Call*, sc: _Schema*, di: int, mems &: Vector<_Mem>, path: str, np: str, req: Vector<str>, root: bool):
 d := sc.defs.Get(di)
 mut present := Vector {} as Vector<str>
@@ -428624,21 +429707,13 @@ mut inner_present := Vector {} as Vector<str>
 defer _free_strs(inner_present)
 repeat mems.Len() in i:
 mut m := mems.Get(i)
-mut dup := false
-repeat i in j:
-if _name_is(m.key, mems.Get(j).key) or _name_is(mems.Get(j).key, m.key): dup = true end
-end
-if dup:
-f := _path_join(path, m.key)
-_fault(c, f, "duplicate", "")
-mem.Free(f as void*)
-m.bad = true
-mems.Set(i, m)
-continue
-end
 pi := _prop_index(d, m.key)
 if pi >= 0:
 pr := d.props.Get(pi)
+if _has_str(present, pr.name):
+_repeated(c, mems, i, path)
+continue
+end
 m.prop = pi
 mems.Set(i, m)
 present.Push(pr.name)
@@ -428662,6 +429737,13 @@ if ei >= 0:
 ep := d.props.Get(ei)
 ed := sc.defs.Get(sc.nodes.Get(ep.node).def)
 ip := ed.props.Get(inner)
+full := ep.name + "." + ip.name
+again := _has_str(inner_present, full)
+mem.Free(full as void*)
+if again:
+_repeated(c, mems, i, path)
+continue
+end
 m.embed = ep.name
 m.prop = inner
 mems.Set(i, m)
@@ -429196,12 +430278,14 @@ throw _validation()
 end
 text := _rebuild(sc, d, mems)
 defer mem.Free(text as void*)
+mut was := out
 mut failed := false
 try:
 json.UnmarshalLenient(text, out)
 catch _e:
 failed = true
 end
+json._claim(out, was, c.owned)
 if failed:
 _fault(c, "", "type", "")
 throw _validation()
@@ -430204,7 +431288,17 @@ import mem
 mut _public_root := ""
 mut _public_keys := Vector {} as Vector<str>
 mut _public_fns := Vector {} as Vector<i64>
-func _public_find(h: i64, rel &: str, slash &: bool): str:
+func _public_find(
+h: i64, rel &: str, slash &: bool
+): str:
+target := _public_target(h, rel, slash)
+if (SALAM_OS_WINDOWS or SALAM_OS_MAC) and target.Len() > 0 and _public_guarded() and not _public_spelled(rel):
+mem.Free(target as void *)
+ret str.Clone("")
+end
+ret target
+end
+func _public_target(h: i64, rel &: str, slash &: bool): str:
 raw := http.Path(h)
 if _public_root.Len() == 0 or not str.StartsWith(raw, "/") or str.Contains(raw, "%00"):
 ret str.Clone("")
@@ -430237,28 +431331,108 @@ mem.Free(index as void *)
 ret str.Clone("")
 end
 slash = not ends
+inside := root ? str.Clone("index.html") : rel + "/index.html"
+mem.Free(rel as void *)
+rel = inside
 ret index
 end
-func _public_covers(key: str, rel: str): bool:
-n := key.Len()
-if n == 0: ret true end
-if rel.Len() < n or (rel.Len() > n and _byte(rel, n) != 47): ret false end
-repeat n in i:
-if _lower(_byte(key, i)) != _lower(_byte(rel, i)): ret false end
+func _public_rank(key: str, rel: str): int:
+kn := key.Len()
+rn := rel.Len()
+mut k := 0
+mut r := 0
+mut rank := 0
+until k < kn:
+if r >= rn: ret -1 end
+first := _byte(key, k)
+if first == 58 or first == 42:
+until k < kn and _byte(key, k) != 47: k++ end
+start := r
+until r < rn and _byte(rel, r) != 47: r++ end
+if r == start: ret -1 end
+rank += 1000
+else:
+until k < kn and _byte(key, k) != 47:
+if r >= rn or _lower(_byte(key, k)) != _lower(_byte(rel, r)): ret -1 end
+k++
+r++
 end
-ret true
+if r < rn and _byte(rel, r) != 47: ret -1 end
+rank += 1001
+end
+k++
+r++
+end
+ret rank
+end
+func _public_best(rel: str): int:
+mut best := -1
+mut at := -1
+repeat _public_keys.Len() in i:
+rank := _public_rank(_public_keys.Get(i), rel)
+if rank > best:
+best = rank
+at = i
+end
+end
+ret at
+end
+func _public_names(key: str, rel: str): bool:
+cut := str.LastIndex(key, "/") + 1
+if cut >= key.Len() or _byte(key, cut) == 58 or _byte(key, cut) == 42:
+ret false
+end
+ret str.Count(key, "/") == str.Count(rel, "/")
+end
+func _public_base(rel: str): str:
+each suffix in [".br", ".gz", ".zst"]:
+if str.EndsWith(rel, suffix):
+base := rel.Substr(0, rel.Len() - suffix.Len())
+full := filepath.Join(_public_root, base)
+there := os.Exists(full) and not os.IsDir(full)
+mem.Free(full as void *)
+if there: ret base end
+mem.Free(base as void *)
+end
+end
+ret str.Clone("")
 end
 func _public_fn(rel: str): i64:
-mut best := -1
-mut fn := 0 as i64
-repeat _public_keys.Len() in i:
-key := _public_keys.Get(i)
-if key.Len() > best and _public_covers(key, rel):
-best = key.Len()
-fn = _public_fns.Get(i)
+mut at := _public_best(rel)
+if at < 0 or not _public_names(_public_keys.Get(at), rel):
+base := _public_base(rel)
+if base.Len() > 0:
+at = _public_best(base)
 end
+mem.Free(base as void *)
 end
-ret fn
+ret at < 0 ? 0 as i64 : _public_fns.Get(at)
+end
+func _public_guarded(): bool:
+each key in _public_keys:
+if key.Len() > 0: ret true end
+end
+ret false
+end
+func _public_spelled(rel: str): bool:
+mut dir := str.Clone(_public_root)
+parts := str.Split(rel, "/")
+mut ok := true
+each part in parts:
+if not ok: break end
+names := os.ListDir(dir)
+ok = false
+each name in names:
+if name == part: ok = true end
+end
+names.FreeAll()
+next := filepath.Join(dir, part)
+mem.Free(dir as void *)
+dir = next
+end
+mem.Free(dir as void *)
+parts.FreeAll()
+ret ok
 end
 func _public_serve(h: i64):
 m := http.Method(h)
@@ -430284,6 +431458,17 @@ end
 req := Begin(h, "GET", "/*public")
 SendPublic(req)
 End(req)
+end
+func _public_place(dir: str): str:
+if not os.IsDir(dir) and not filepath.IsAbs(dir):
+home := _exe_dir()
+near := filepath.Join(home, dir)
+there := home.Len() > 0 and os.IsDir(near)
+mem.Free(home as void *)
+if there: ret near end
+mem.Free(near as void *)
+end
+ret str.Clone(dir)
 end
 @en "SendPublic"
 @fa "فرستادن پرونده عمومی"
@@ -430320,10 +431505,23 @@ pub func MountPublic(r &: router.Router, dir: str):
 if _public_root.Len() > 0:
 mem.Free(_public_root as void *)
 end
-_public_root = str.Clone(dir)
+_public_root = _public_place(dir)
 _public_keys.Clear()
 _public_fns.Clear()
 router.SetFallback(r, _public_serve)
+end
+@en "CheckPublic"
+@fa "بررسی پوشه عمومی"
+pub func CheckPublic(): bool:
+if _public_root.Len() == 0 or os.IsDir(_public_root):
+ret true
+end
+here := os.Cwd()
+home := _exe_dir()
+printerrln "salam: no", _public_root, "folder in", here, "or next to the program in", home + "; its files are not served"
+mem.Free(here as void *)
+mem.Free(home as void *)
+ret false
 end
 @en "RoutePublic"
 @fa "مسیر پوشه عمومی"
@@ -500203,14 +501401,16 @@ if this.fd < 0:
 throw this._closed()
 end
 deadline := time.NowMillis() + (timeout_ms as i64)
+mut looked := false
 until true:
 mut m := try this._take()
 if m.kind == MessageKind.Invalid:
 left := deadline - time.NowMillis()
-if left <= 0 and timeout_ms >= 0:
+if left <= 0 and timeout_ms >= 0 and looked:
 ret m
 end
-wait := timeout_ms < 0 ? -1 : left as int
+looked = true
+wait := timeout_ms < 0 ? -1 : (left > 0 ? left as int : 0)
 _got := try this._fill(wait)
 continue
 end
@@ -508069,6 +509269,7 @@ func system(cmd: str): int
 func fgets(buf: void*, n: int, fp: void*): void*
 func fread(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
 func fwrite(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
+func ferror(fp: void*): int
 end
 if defined(SALAM_JS):
 extern:
@@ -508448,6 +509649,7 @@ end
 end
 end
 mem.Free(buf)
+if ferror(fin) != 0: failed = true end
 _a := fclose(fin)
 if fclose(fout) != 0: failed = true end
 if failed: ret -1 end
@@ -535525,6 +536727,12 @@ func first_line(s: str): str:
 nl := s.Find("\n")
 ret nl < 0 ? str.Clone(s) : str.Substr(s, 0, nl)
 end
+func tell_failure(msg: str, full: str):
+head := first_line(msg)
+println "##teamcity[message text='assertion' message='" + tc_escape(head) + "' details='" + tc_escape(full) + "']"
+mem.Free(head as void*)
+io.Flush()
+end
 func keep_fail(msg: str):
 if _tfails.Len() == 0:
 head := first_line(msg)
@@ -535533,7 +536741,11 @@ mem.Free(head as void*)
 end
 at := where_at()
 sub := _tdepth > 0 ? _tname + ": " : str.Clone("")
-_tfails.Push(at + sub + str.Replace(msg, "\n", "\n    "))
+kept := at + sub + str.Replace(msg, "\n", "\n    ")
+_tfails.Push(kept)
+if _tformat == 1 and str.Len(_tdone) > 0:
+tell_failure(msg, kept)
+end
 mem.Free(sub as void*)
 mem.Free(at as void*)
 end
@@ -573626,6 +574838,322 @@ end
 pub func PageStyle(b &: str.StringBuilder, prop: int, state: int, o: Length?):
 if o.present:
 PageStyle(b, prop, state, o.value)
+end
+end
+package passkey
+if not defined(SALAM_JS):
+func _os_supported(): bool:
+ret false
+end
+func _os_has_device(done: func (bool)):
+done(false)
+end
+func _os_ask(_create: bool, _options: str, done: func (Answer)):
+done(_refusal(Problem.Unsupported, "passkeys need a web build"))
+end
+func _os_cancel(): bool:
+ret false
+end
+end
+@en "web/passkey"
+@fa "ورود با گذرکلید"
+package passkey
+@en "Problem"
+@fa "مشکل"
+pub enum Problem:
+@en "None"
+@fa "بدون مشکل"
+None, @en "Unsupported"
+@fa "پشتیبانی نمی شود"
+Unsupported, @en "BadOptions"
+@fa "گزینه خراب"
+BadOptions, @en "Cancelled"
+@fa "لغو شده"
+Cancelled, @en "AlreadyRegistered"
+@fa "از قبل ثبت شده"
+AlreadyRegistered, @en "Forbidden"
+@fa "غیر مجاز"
+Forbidden, @en "Failed"
+@fa "ناموفق"
+Failed
+end
+@en "Answer"
+@fa "پاسخ"
+pub struct Answer:
+@en "ok"
+@fa "موفق"
+pub ok: bool = false
+@en "response"
+@fa "متن پاسخ"
+pub response: str = ""
+@en "problem"
+@fa "مشکل"
+pub problem: Problem = Problem.None
+@en "message"
+@fa "پیام"
+pub message: str = ""
+end
+func _problem_of(name: str): Problem:
+if name == "NotAllowedError" or name == "AbortError":
+ret Problem.Cancelled
+end
+if name == "InvalidStateError":
+ret Problem.AlreadyRegistered
+end
+if name == "SecurityError":
+ret Problem.Forbidden
+end
+if name == "NotSupportedError":
+ret Problem.Unsupported
+end
+if name == "TypeError":
+ret Problem.BadOptions
+end
+ret Problem.Failed
+end
+func _refusal(problem: Problem, message: str): Answer:
+ret Answer { problem = problem, message = message }
+end
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+ret _os_supported()
+end
+@en "HasDevice"
+@fa "بررسی دستگاه"
+pub func HasDevice(done: func (bool)):
+_os_has_device(done)
+end
+@en "Register"
+@fa "ثبت"
+pub func Register(options: str, done: func (Answer)):
+_os_ask(true, options, done)
+end
+@en "SignIn"
+@fa "ورود"
+pub func SignIn(options: str, done: func (Answer)):
+_os_ask(false, options, done)
+end
+@en "Cancel"
+@fa "لغو"
+pub func Cancel(): bool:
+ret _os_cancel()
+end
+package passkey
+if defined(SALAM_JS):
+import dom
+import encoding.json
+import str
+extern:
+func salam_js_new(ctor: i64, ...): i64
+func salam_js_call(obj: i64, method: str, ...): i64
+func salam_js_invoke(fn: i64, ...): i64
+func salam_js_is_nullish(v: i64): bool
+func salam_js_to_bool(v: i64): bool
+end
+const _DIGITS := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+mut _control := 0 as i64
+func _credentials(): i64:
+nav := dom.Global("navigator")
+if salam_js_is_nullish(nav) or salam_js_is_nullish(dom.Global("PublicKeyCredential")):
+ret 0
+end
+box := dom.GetProp(nav, "credentials")
+ret salam_js_is_nullish(box) ? 0 as i64 : box
+end
+func _os_supported(): bool:
+ret _credentials() != 0 and dom.GetBool(dom.Window(), "isSecureContext")
+end
+func _bound(hook: func (i64)): i64:
+binder := dom.Global("__salam_bind")
+if salam_js_is_nullish(binder):
+ret salam_js_invoke(dom.Global("Object"), hook)
+end
+ret salam_js_invoke(binder, hook)
+end
+func _then(promise: i64, good: func (i64), bad: func (i64)):
+_p := salam_js_call(promise, "then", _bound(good), _bound(bad))
+end
+func _os_has_device(done: func (bool)):
+kind := dom.Global("PublicKeyCredential")
+if not _os_supported() or salam_js_is_nullish(
+dom.GetProp(kind, "isUserVerifyingPlatformAuthenticatorAvailable")
+):
+done(false)
+ret
+end
+asked := dom.Call0(kind, "isUserVerifyingPlatformAuthenticatorAvailable")
+_then(asked, (yes: i64): done(salam_js_to_bool(yes)) end, (_e: i64): done(false) end)
+end
+func _digit(c: int): int:
+if c >= 65 and c <= 90:
+ret c - 65
+end
+if c >= 97 and c <= 122:
+ret c - 71
+end
+if c >= 48 and c <= 57:
+ret c + 4
+end
+if c == 45 or c == 43:
+ret 62
+end
+ret c == 95 or c == 47 ? 63 : -1
+end
+func _to_bytes(holder: i64, key: str): bool:
+text := dom.GetStr(holder, key)
+n := text.Len()
+if n == 0 or n % 4 == 1:
+ret false
+end
+out := salam_js_new(dom.Global("Uint8Array"), n * 3 / 4)
+mut bits := 0
+mut held := 0
+mut at := 0
+repeat n in i:
+d := _digit((text[i] as int) & 255)
+if d < 0:
+ret false
+end
+held = held * 64 + d
+bits += 6
+if bits >= 8:
+bits -= 8
+dom.SetNum(out, str.FromInt(at as i64), ((held >> bits) & 255) as f64)
+held &= (1 << bits) - 1
+at++
+end
+end
+dom.SetProp(holder, key, out)
+ret true
+end
+func _list_to_bytes(options: i64, key: str): bool:
+list := dom.GetProp(options, key)
+if salam_js_is_nullish(list):
+ret true
+end
+repeat dom.CountOf(list) as int in i:
+if not _to_bytes(dom.ItemAt(list, i as i64), "id"):
+ret false
+end
+end
+ret true
+end
+func _base64url(holder: i64, key: str): str:
+raw := dom.GetProp(holder, key)
+if salam_js_is_nullish(raw):
+ret ""
+end
+view := salam_js_new(dom.Global("Uint8Array"), raw)
+n := dom.GetNum(view, "length") as int
+mut out := ""
+mut bits := 0
+mut held := 0
+repeat n in i:
+held = held * 256 + (dom.GetNum(view, str.FromInt(i as i64)) as int)
+bits += 8
+until bits >= 6:
+bits -= 6
+out += str.Substr(_DIGITS, held >> bits, 1)
+held &= (1 << bits) - 1
+end
+end
+if bits > 0:
+out += str.Substr(_DIGITS, held << (6 - bits), 1)
+end
+ret out
+end
+func _transports(response: i64): str:
+if salam_js_is_nullish(dom.GetProp(response, "getTransports")):
+ret "[]"
+end
+list := dom.Call0(response, "getTransports")
+mut out := ""
+repeat dom.CountOf(list) as int in i:
+out += (i > 0 ? "," : "") + json.Str(dom.GetStr(list, str.FromInt(i as i64)))
+end
+ret "[" + out + "]"
+end
+func _describe(made: i64, create: bool): str:
+response := dom.GetProp(made, "response")
+mut parts := `"clientDataJSON":"` + _base64url(response, "clientDataJSON") + `"`
+if create:
+parts += `,"attestationObject":"` + _base64url(response, "attestationObject") + `","transports":` + _transports(response)
+else:
+parts += `,"authenticatorData":"` + _base64url(response, "authenticatorData") + `","signature":"` + _base64url(response, "signature") + `"`
+handle := _base64url(response, "userHandle")
+if handle.Len() > 0:
+parts += `,"userHandle":"` + handle + `"`
+end
+end
+id := _base64url(made, "rawId")
+ret `{"id":"` + id + `","rawId":"` + id + `","type":"public-key","response":{` + parts + "}}"
+end
+func _ready(options: i64, create: bool): bool:
+if salam_js_is_nullish(options) or not _to_bytes(options, "challenge"):
+ret false
+end
+if not create:
+ret _list_to_bytes(options, "allowCredentials")
+end
+user := dom.GetProp(options, "user")
+ret not salam_js_is_nullish(user) and _to_bytes(user, "id") and _list_to_bytes(options, "excludeCredentials")
+end
+func _os_ask(create: bool, options: str, done: func (Answer)):
+if not _os_supported():
+done(_refusal(Problem.Unsupported, "this browser has no passkeys"))
+ret
+end
+if json.Get(options, "challenge").Len() == 0:
+done(_refusal(Problem.BadOptions, "the options have no challenge"))
+ret
+end
+try:
+_doc := json.Decode(options)
+catch:
+done(_refusal(Problem.BadOptions, "the options are not JSON"))
+ret
+end
+parsed := dom.CallS1(dom.Global("JSON"), "parse", options)
+if not _ready(parsed, create):
+done(_refusal(Problem.BadOptions, "the options are not the JSON of a passkey request"))
+ret
+end
+_closed := _os_cancel()
+control := salam_js_new(dom.Global("AbortController"))
+_control = control
+request := salam_js_new(dom.Global("Object"))
+dom.SetProp(request, "publicKey", parsed)
+dom.SetProp(request, "signal", dom.GetProp(control, "signal"))
+asked := salam_js_call(_credentials(), create ? "create" : "get", request)
+_then(
+asked,
+(made: i64):
+if _control == control:
+_control = 0
+end
+if salam_js_is_nullish(made):
+done(_refusal(Problem.Cancelled, ""))
+ret
+end
+done(Answer { ok = true, response = _describe(made, create) })
+end,
+(e: i64):
+if _control == control:
+_control = 0
+end
+done(_refusal(_problem_of(dom.GetStr(e, "name")), dom.GetStr(e, "message")))
+end
+)
+end
+func _os_cancel(): bool:
+control := _control
+_control = 0
+if control == 0:
+ret false
+end
+_r := dom.Call0(control, "abort")
+ret true
 end
 end
 @en "svgsafe"

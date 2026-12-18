@@ -19,6 +19,8 @@ jobs:
         examples/mobile/*
         tools/bash/build-android-app.sh
         tools/bash/app-tool-check.sh
+        tools/bash/app-host-check.sh
+        tools/bash/package-native.sh
         tools/bash/build-android-dex.sh
         tools/bash/stage-android-sysroot.sh
         tools/bash/android-smoke.sh
@@ -420,3 +422,164 @@ jobs:
           sudo apt-get install -y -qq qemu-user-static >/dev/null
           sudo sh tools/bash/android-arm-tests.sh run "$RUNNER_TEMP/arm" armeabi-v7a \
             "$RUNNER_TEMP/armeabi-v7a/system.img"
+  windows-package:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    name: Package the compiler for Windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Salam
+        id: salam
+        uses: ./.github/actions/setup-salam # zizmor: ignore[self-repository]
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install the mingw-w64 runtime for the Windows package
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+
+      - name: Build the Android shell and the sysroot
+        run: |
+          set -eu
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          sh tools/bash/build-android-dex.sh
+          sh tools/bash/stage-android-sysroot.sh "$RUNNER_TEMP/android-sysroot" "$ANDROID_NDK_HOME"
+          tar -czf compiler/mobile/host/android/dex/android-sysroot.tar.gz -C "$RUNNER_TEMP/android-sysroot" .
+
+      - name: Build the compiler for Windows
+        env:
+          SEED: ${{ steps.salam.outputs.salam }}
+          SALAM_STD: ${{ github.workspace }}/std
+          SALAM_LINKER: builtin
+        run: |
+          set -eu
+          "$SEED" build compiler/main.salam --backend=native --output="$RUNNER_TEMP/salam-head" --log-level=error
+          "$RUNNER_TEMP/salam-head" build compiler/main.salam --backend=native \
+            --target=x86_64-w64-windows-gnu --output="$RUNNER_TEMP/salam.exe" --log-level=error
+          sh tools/bash/package-native.sh "$RUNNER_TEMP/salam.exe" x86_64-w64-windows-gnu windows-x64 packages
+          sh tools/bash/stage-mobile.sh packages/salam-native-windows-x64
+          tar -czf packages/salam-native-windows-x64.tar.gz -C packages salam-native-windows-x64
+
+      - name: Upload the package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-package
+          path: packages/salam-native-windows-x64.tar.gz
+          retention-days: 1
+  windows:
+    needs: windows-package
+    name: Build Android apps on Windows with Salam only
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-package
+          path: package
+
+      - name: Build the apps
+        shell: bash
+        run: |
+          set -eu
+          tar -xzf package/salam-native-windows-x64.tar.gz -C package
+          sh tools/bash/app-host-check.sh package/salam-native-windows-x64/salam.exe "$RUNNER_TEMP/apps"
+
+      - name: Upload the apps
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-apps
+          path: ${{ runner.temp }}/apps/*.apk
+          retention-days: 3
+  windows-apps:
+    needs: windows
+    name: Check and run the apps built on Windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the apps
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-apps
+          path: ${{ runner.temp }}/apps
+
+      - name: Check the signatures, names and libraries
+        run: |
+          set -eu
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          cd "$RUNNER_TEMP/apps"
+          for app in host24 host14 hostall hostsqlite; do
+            "$tools/apksigner" verify --verbose "$app.apk"
+            "$tools/aapt2" dump badging "$app.apk" >"$app.txt"
+            grep "name='app.salam.$app'" "$app.txt"
+            grep "application-label:'برنامه من'" "$app.txt"
+          done
+          grep "^minSdkVersion:'14'" host14.txt
+          grep "native-code:.*'arm64-v8a'.*'armeabi-v7a'.*'x86'.*'x86_64'" hostall.txt
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Tap the pages on an emulator
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          APPS: ${{ runner.temp }}/apps
+          SMOKE_OUT: ${{ runner.temp }}/windows-result
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          disable-animations: true
+          script: |
+            sh tools/bash/android-smoke.sh "$APPS/host24.apk" app.salam.host24 "$SMOKE_OUT"
+            sh tools/bash/android-smoke.sh "$APPS/hostsqlite.apk" app.salam.hostsqlite "$SMOKE_OUT-sqlite"
+
+      - name: Tap the page on Android 4.0
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          APPS: ${{ runner.temp }}/apps
+          SMOKE_OUT: ${{ runner.temp }}/windows-result
+        with:
+          api-level: 15
+          arch: x86
+          target: default
+          disable-animations: false
+          script: |
+            sh tools/bash/android-smoke.sh "$APPS/host14.apk" app.salam.host14 "$SMOKE_OUT-api15"
+
+      - name: Upload the screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-smoke
+          path: |
+            ${{ runner.temp }}/windows-result
+            ${{ runner.temp }}/windows-result-sqlite
+            ${{ runner.temp }}/windows-result-api15
+          if-no-files-found: ignore

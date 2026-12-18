@@ -162,6 +162,11 @@ if [ "$lang" = fa ]; then
     expect='"code":"conflict"'
     kind "handler throws" 409 POST /orders "{\"نام\":\"fail\",$rich}"
     kind "refused" 422 POST /orders "{\"نام\":\"n\",\"zip\":1,$rich}"
+    trip='"مسیر رفت":{"شهر":"قم"},"برگشتی":{"شهر":"یزد"}'
+    expect='"علی وب قم km یزد km"'
+    kind "kept defaults" 200 POST /trips "{\"ثبت کننده\":\"علی\",$trip}"
+    expect='"ثبت کننده"'
+    kind "embedded field missing" 422 POST /trips "{$trip}"
     stop
     [ "$failed" = 0 ] || exit 1
     echo "ok"
@@ -184,6 +189,16 @@ kind "repeated key" 422 POST /orders '{"name":"n","labels":{"a":"1","a":"2"}}'
 kind "refused late" 422 POST /orders '{"name":"n","tags":["a","b"],"lines":[{"title":""}]}'
 big '{"name":"n","labels":{"a":"' '"}}'
 kind "large map value" 200 POST /orders "@" 40
+trip='"first":{"city":"Qom"},"back":{"city":"Yazd","unit":"mile"},'
+trip=$trip'"days":[{"Origin":{"by":"me"},"leg":{"city":"Rey"}},{"Origin":{"by":"you","source":"app"},"leg":{"city":"Bam","stops":5},"title":"t"}]'
+expect='"Sara web, Qom km 2, back Yazd mile 2, day Rey km 2 me web, t Bam km 5 you app"'
+kind "kept defaults" 200 POST /trips "{\"by\":\"Sara\",$trip}"
+expect='"field":"by"'
+kind "embedded field missing" 422 POST /trips "{$trip}"
+expect='"field":"days[0].leg.city"'
+kind "nested field missing" 422 POST /trips '{"by":"n","first":{"city":"c"},"days":[{"leg":{}}]}'
+expect='"field":"days[0].Origin"'
+kind "nested embed missing" 422 POST /trips '{"by":"n","first":{"city":"c"},"days":[{"leg":{"city":"c"}}]}'
 stop
 
 [ "$failed" = 0 ] || exit 1

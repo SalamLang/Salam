@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `crypto.HashPasswordRounds(password, rounds)` hashes with a number of PBKDF2 rounds you choose, `PasswordRounds(encoded)` reads it back and `NeedsRehash(encoded)` is true for a hash with fewer than `RecommendedPasswordRounds` (600000) rounds, so a program can upgrade a hash after a successful login. Old hashes keep verifying. `HashPassword` still uses 1000 rounds until the PBKDF2 loop is fast enough for 600000 per login. Part of #5866.
 - Device packages with one shape on every system: `IsSupported()` says whether the target has a backend, and other targets build and report no support. None of them has been tried on real phones or boards yet, so please report what you see.
   - `device.camera` (live frames) on Android, iOS, Linux and the web, and `device.sound` (microphone and playback) on Android, iOS and Linux.
   - `device.ble` (connect, read, write, subscribe) on Android, iOS and Linux.

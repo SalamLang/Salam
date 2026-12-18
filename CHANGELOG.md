@@ -17,6 +17,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
   - `device.files` (file and photo pickers, save as, the gallery) on Android, iOS, Linux and the web.
   - `device.gamepad` on every platform, `device.speech` (text to speech, and dictation where the browser has it) on the web, Linux, Windows and macOS.
   - `device.mediasession` (media keys and "now playing") on the web and Linux, `device.system` (sleep, power source, heat, displays, drives) on Linux, Windows and macOS.
+  - `device.launcher` on the web: an installed page takes what other apps share (text, links and files, set with `share_target` and `share_files` in `salam.toml`), learns which icon shortcut opened it, and sets the number on its icon.
 - `gui.device` works on Windows, Linux and macOS desktops (notifications, secure storage, battery, keep awake, dark mode and more) and does more in the browser (secure storage, identity check, contacts). New calls: `WatchLocation` and `WatchHeading` for continuous location and compass, and `PlayPattern` and `PlayEffect` for haptics.
 - `video` and `audio` elements play in native pages on Android, iOS and Linux, and a native canvas can show live video frames.
 - WebRTC building blocks in pure Salam: `net.webrtc.stun`, `sdp`, `rtp`, `srtp`, `sctp` and `channel` (data channels), and DTLS 1.2 in `tls`. They have not been tried against a browser yet.
@@ -113,6 +114,14 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The std index lists the MySQL and net.api additions in order again.
+- The route name tests carry their `build` route in git again, so they pass in a fresh checkout.
+
+- The pull request labeler gives `source-code` to `.salam` files too, so a change that only touches the compiler or std is labelled. The labeler workflows stay switched off in the repository settings. Part of #4919.
+- The sandbox image workflow skips the deploy, as the Workers deploy does, when Cloudflare says Containers is not enabled for the account, instead of failing. Part of #1519.
+- Hook revisions are current: typos 1.53.0, biome 2.6.10, shfmt 3.15.0-1, check-jsonschema 0.40.0 and zizmor 1.33.1, so the hook update check passes.
+- The test client of an API project can send headers: `api.CallWith(method, path, body, lang, headers)` and `api.CallRpcWith(method, params, lang, headers)` take a list of names and values, so routes behind a guard can be tested with `Authorization` or any other header.
+- In an API project, a message written for a validated type, such as `"Price.range"` in `[messages]`, is used for every field of that type. Before, the key was accepted but never read.
 - A folder of `routes/` named `build`, `dist`, `out`, `target`, `vendor`, `test`, `tests` or `__tests__` is a route like any other, so `/vendor/items` answers and `"/vendor" = ["session"]` in `[middleware]` finds it. Before, such a folder was skipped without a message. Folders that start with a dot and `node_modules` are still skipped.
 - `salam sql generate` writes functions that `throw` when a query fails or `sql.Fill` refuses it, so a missing table or a lost connection is no longer the same as no rows, and the row structs are `pub`, which ends W333. With PostgreSQL, `$2` and `$1` give one parameter for each number in the order of the numbers, also when a number is used twice. Callers of generated functions now need `try`.
 - `db.postgres` frees the command text and the row count of each result, so a server that answers many queries no longer grows by about 32 to 64 bytes per call. A small growth that every `Query` shows, also on SQLite, is not part of this.

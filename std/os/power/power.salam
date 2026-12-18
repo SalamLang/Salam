@@ -18,6 +18,8 @@ package power
 import io
 import mem
 import os
+import os.internal.tool
+import os.process
 import os.shell
 import str
 import conv
@@ -48,7 +50,7 @@ mut _power_last_error := ""
 mut _sleep_inhibited := false
 mut _sleep_inhibit_refs := 0
 mut _inhibit_cookie := ""
-mut _caffeinate_pid := 0
+mut _caffeinate := process.Process {}
 
 @en "PowerStatus"
 @fa "وضعیت توان"
@@ -275,6 +277,48 @@ pub func HibernateIfConfirmed(confirm: bool): bool:
     ret Hibernate()
 end
 
+@en "ParsePmset"
+@fa "تحلیل خروجی باتری مک"
+pub func ParsePmset(text: str): PowerStatus:
+    mut st := PowerStatus { source = "mac" }
+    st.on_ac = str.Contains(text, "AC Power")
+    at := str.IndexOf(text, "InternalBattery")
+    if at < 0:
+        ret st
+    end
+    st.has_battery = true
+    rest := text.Substr(at, text.Len() - at)
+    defer mem.Free(rest as void*)
+    line := tool.Matching(rest, "", 1)
+    defer mem.Free(line as void*)
+    fields := line.Split(";")
+    defer fields.Free()
+    pct := str.IndexOf(line, "%")
+    mut start := pct
+    bytes := line as u8*
+    until start > 0 and bytes[start - 1] >= (48 as u8) and bytes[start - 1] <= (57 as u8):
+        start--
+    end
+    if start < pct:
+        st.percent = conv.AtoiOr(line.Substr(start, pct - start), -1)
+    end
+    if str.Contains(line, "not charging"):
+        st.status_text = str.Clone("not charging")
+    else fields.Len() > 1:
+        st.status_text = str.Trim(fields.Get(1))
+    end
+    if st.status_text == "discharging":
+        st.on_ac = false
+    else st.status_text == "charging" or st.status_text == "finishing charge":
+        st.charging = true
+        st.on_ac = true
+    else st.status_text == "charged":
+        st.on_ac = true
+    end
+    st.low_power = st.percent >= 0 and st.percent <= 20 and not st.charging
+    ret st
+end
+
 @en "IsAvailable"
 @fa "در دسترس است"
 pub func IsAvailable(): bool:
@@ -405,15 +449,18 @@ if SALAM_OS_MAC:
     @en "PreventSleep"
     @fa "جلوگیری از خواب"
     pub func PreventSleep(): bool:
-        // Best-effort: launch caffeinate in background if available.
-        r := shell.Exec(
-            "command -v caffeinate >/dev/null 2>&1 && nohup caffeinate -dimsu >/dev/null 2>&1 & echo $!"
-        )
-        if r.code != 0:
+        if _caffeinate.pid > 0:
+            ret _ok()
+        end
+        mut args := Vector {} as Vector<str>
+        args.Push("-dimsu")
+        _caffeinate = process.Start("caffeinate", args)
+        args.Free()
+        if _caffeinate.pid <= 0:
+            _caffeinate = process.Process {}
             _set_error("caffeinate not available")
             ret false
         end
-        _caffeinate_pid = conv.AtoiOr(r.out, 0)
         _sleep_inhibited = true
         ret _ok()
     end
@@ -421,13 +468,12 @@ if SALAM_OS_MAC:
     @en "AllowSleep"
     @fa "اجازه خواب"
     pub func AllowSleep(): bool:
-        if _caffeinate_pid > 0:
-            _ignored := shell.Exec(
-                "kill " + str.FromInt(_caffeinate_pid as i64) + " >/dev/null 2>&1"
-            )
-            _caffeinate_pid = 0
+        if _caffeinate.pid > 0:
+            _stopped := process.Terminate(_caffeinate)
+            _code := process.Wait(_caffeinate)
+            _caffeinate = process.Process {}
         else:
-            _ignored := shell.Exec("pkill -f 'caffeinate -dimsu' >/dev/null 2>&1")
+            _other := tool.Code("pkill", ["-f", "caffeinate -dimsu"])
         end
         _sleep_inhibited = false
         ret _ok()
@@ -436,8 +482,7 @@ if SALAM_OS_MAC:
     @en "Shutdown"
     @fa "خاموش کردن"
     pub func Shutdown(): bool:
-        r := shell.Exec("osascript -e 'tell app \"System Events\" to shut down'")
-        if r.code != 0:
+        if tool.Code("osascript", ["-e", "tell app \"System Events\" to shut down"]) != 0:
             _set_error("shutdown request failed")
             ret false
         end
@@ -447,8 +492,7 @@ if SALAM_OS_MAC:
     @en "Restart"
     @fa "راه‌اندازی دوباره"
     pub func Restart(): bool:
-        r := shell.Exec("osascript -e 'tell app \"System Events\" to restart'")
-        if r.code != 0:
+        if tool.Code("osascript", ["-e", "tell app \"System Events\" to restart"]) != 0:
             _set_error("restart request failed")
             ret false
         end
@@ -458,8 +502,7 @@ if SALAM_OS_MAC:
     @en "Logout"
     @fa "خروج از نشست"
     pub func Logout(): bool:
-        r := shell.Exec("osascript -e 'tell app \"System Events\" to log out'")
-        if r.code != 0:
+        if tool.Code("osascript", ["-e", "tell app \"System Events\" to log out"]) != 0:
             _set_error("logout request failed")
             ret false
         end
@@ -469,8 +512,7 @@ if SALAM_OS_MAC:
     @en "Sleep"
     @fa "خواب"
     pub func Sleep(): bool:
-        r := shell.Exec("pmset sleepnow")
-        if r.code != 0:
+        if tool.Code("pmset", ["sleepnow"]) != 0:
             _set_error("sleep request failed")
             ret false
         end
@@ -480,8 +522,7 @@ if SALAM_OS_MAC:
     @en "Hibernate"
     @fa "خواب زمستانی"
     pub func Hibernate(): bool:
-        r := shell.Exec("pmset hibernatemode 25 && pmset sleepnow")
-        if r.code != 0:
+        if tool.Code("pmset", ["hibernatemode", "25"]) != 0 or tool.Code("pmset", ["sleepnow"]) != 0:
             _set_error("hibernate request failed")
             ret false
         end
@@ -491,56 +532,9 @@ if SALAM_OS_MAC:
     @en "Status"
     @fa "وضعیت"
     pub func Status(): PowerStatus:
-        mut st := PowerStatus { source = "mac" }
-        out := os.Output("pmset -g batt 2>/dev/null")
-        if str.Contains(out, "InternalBattery") or str.Contains(out, "Battery"):
-            st.has_battery = true
-        end
-        if str.Contains(out, "AC Power"):
-            st.on_ac = true
-        end
-        if str.Contains(
-            out, " charging"
-        ) or str.Contains(out, "charging;") or str.Contains(out, "charging,"):
-            st.charging = true
-        end
-        if str.Contains(out, "discharging"):
-            st.on_ac = false
-            st.status_text = str.Clone("discharging")
-        else str.Contains(out, "charging"):
-            st.status_text = str.Clone("charging")
-        else str.Contains(out, "charged"):
-            st.status_text = str.Clone("charged")
-            st.on_ac = true
-        end
-        pct := str.IndexOf(out, "%")
-        if pct > 0:
-            mut i := pct - 1
-            mut digits := str.Clone("")
-            until i >= 0:
-                ch := out.Substr(i, 1)
-                if ch >= "0" and ch <= "9":
-                    tmp := ch.Concat(digits)
-                    mem.Free(digits as void*)
-                    digits = tmp
-                    i--
-                else:
-                    if digits.Len() > 0:
-                        i = -1
-                    else:
-                        i--
-                    end
-                end
-                mem.Free(ch as void*)
-            end
-            if digits.Len() > 0:
-                st.percent = conv.AtoiOr(digits, -1)
-            end
-            mem.Free(digits as void*)
-        end
-        if st.percent >= 0 and st.percent <= 20 and not st.charging:
-            st.low_power = true
-        end
+        out := tool.Read("pmset", ["-g", "batt"])
+        st := ParsePmset(out)
+        mem.Free(out as void*)
         _ok()
         ret st
     end
@@ -731,7 +725,7 @@ if SALAM_OS_LINUX or SALAM_OS_FREEBSD or SALAM_OS_ANDROID or SALAM_OS_WASM:
                 "command -v upower >/dev/null 2>&1 && upower -i $(upower -e | grep BAT | head -n1) 2>/dev/null"
             )
             if out.code == 0 and out.out.Len() > 0:
-                if str.Contains(out.out, "state:") and str.Contains(out.out, "charging"):
+                if str.Contains(out.out, "state:") and str.Contains(out.out, "charging") and not str.Contains(out.out, "discharging"):
                     st.charging = true
                 end
                 pct := str.IndexOf(out.out, "%")

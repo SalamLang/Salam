@@ -149,7 +149,8 @@ a misplaced block or a missing photo. The page text itself is in
 
 Each file in `content/<lang>/learn/` is one lesson, published at
 `/learn/<name>/` (the file `07-loops.txt` becomes `/learn/loops/`; the number
-only sets the order). Lessons about the page language have names that start
+only sets the order, and `23a-testing.txt` is `/learn/testing/`, after lesson
+`23-threads.txt`). Lessons about the page language have names that start
 with `layout-` and live under `/learn/layout/`. After that prefix, `page-`,
 `style-`, `events-` and `design-` open one more level, so
 `34-layout-style-text.txt` becomes `/learn/layout/style/text/` and
@@ -166,6 +167,11 @@ defines `lesson.part`, `lesson.title`,
 in the lesson's contents list, and `{{example.name}}` inserts a checked
 example. The generator builds the `/learn/` overview, the sidebar and the
 previous/next links from the lesson files, grouped by `lesson.part`.
+
+An example can have a `.sample` file instead of `.out`: the page shows it as the
+output, but the generator does not compare it. The testing lessons show
+`salam test` runs this way, and `SALAM=./salam sh tools/ci/check-learn-tests.sh`
+runs their commands again (`--update` rewrites the files).
 
 An example without a `.out` file is not run: a `page:` program is built with
 `salam build --platform=web`, anything else is type-checked with `salam inspect`.

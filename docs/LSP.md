@@ -124,7 +124,7 @@ Send them as `initializationOptions`, or later in
 | `switchLint` | `off` | `warn` reports a run of `if x == K` tests that could be one `switch` (W145) and offers the rewrite as a quick fix |
 | `switchLintMin` | `4` | the shortest run `switchLint` reports (at least 2) |
 
-A project can also give the editor the values a build script passes, in its `salam.cfg` (found by walking up from the file). A line `const NAME = VALUE` is read like `-dNAME=VALUE` and a line `define NAME = VALUE` like `-DNAME=VALUE`, so names such as `SITE_LANG` in a site are known while editing. A name the `defines` option already sets is kept. The build ignores these lines.
+A project can also give the editor and `salam check` the values a build script passes, in its `salam.cfg` (found by walking up from the file). A line `const NAME = VALUE` is read like `-dNAME=VALUE` and a line `define NAME = VALUE` like `-DNAME=VALUE`, so names such as `SITE_LANG` in a site are known while editing and checking. A name the `defines` option, or `-d` and `-D` on the command line, already sets is kept. The build ignores these lines.
 
 The same can be set on the command line: `salam lsp --stdlib-path=DIR --messages=fa`.
 

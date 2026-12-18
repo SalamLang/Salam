@@ -197,6 +197,21 @@ expect='"field":"by"'
 kind "embedded field missing" 422 POST /trips "{$trip}"
 expect='"field":"days[0].leg.city"'
 kind "nested field missing" 422 POST /trips '{"by":"n","first":{"city":"c"},"days":[{"leg":{}}]}'
+loads='"loads":["Empty",{"Box":{"label":"a","marks":["x","y"]}}],"by_door":{"left":{"Box":{"label":"bb","marks":[]}}}'
+expect='"weight":76'
+kind "enum payloads" 200 POST /trips "{\"by\":\"n\",\"first\":{\"city\":\"c\"},$loads}"
+expect='"weight":47'
+kind "enum payload replaces a default" 200 POST /trips "{\"by\":\"n\",\"first\":{\"city\":\"c\"},\"cargo\":{\"Box\":{\"label\":\"c\",\"marks\":[\"x\"]}},$loads}"
+expect='"weight":7342'
+kind "defaults inside an enum payload" 200 POST /trips '{"by":"n","first":{"city":"c"},"loads":[{"Crate":{"spec":{"count":2}}},{"Crate":{"spec":{"count":5,"unit":"t","marks":["x"]}}}]}'
+expect='"field":"loads[0].Box.marks"'
+kind "enum payload not complete" 422 POST /trips '{"by":"n","first":{"city":"c"},"loads":[{"Box":{"label":"a"}}]}'
+expect='"field":"loads[0].Crate.spec.count"'
+kind "struct in an enum payload not complete" 422 POST /trips '{"by":"n","first":{"city":"c"},"loads":[{"Crate":{"spec":{"unit":"t"}}}]}'
+expect='"days":1'
+kind "struct in a map" 200 POST /trips '{"by":"n","first":{"city":"c"},"by_day":{"monday":{"city":"d"}}}'
+expect='"field":"by_day.monday.city"'
+kind "struct in a map not complete" 422 POST /trips '{"by":"n","first":{"city":"c"},"by_day":{"monday":{"unit":"d"}}}'
 expect='"field":"days[0].Origin"'
 kind "nested embed missing" 422 POST /trips '{"by":"n","first":{"city":"c"},"days":[{"leg":{"city":"c"}}]}'
 stop

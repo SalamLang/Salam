@@ -1,0 +1,695 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package speech
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import gui.device
+    import mem
+    import os
+    import os.process
+    import str
+    import sync
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func socket(domain: int, kind: int, protocol: int): int
+        func connect(fd: int, addr: void*, size: u32): int
+        func close(fd: int): int
+        func poll(fds: void*, nfds: usize, timeout: int): int
+    end
+
+    if SALAM_ARCH_X86 or SALAM_ARCH_ARM:
+        extern:
+            func send(fd: int, buf: void*, n: u32, flags: int): int
+            func recv(fd: int, buf: void*, n: u32, flags: int): int
+        end
+    else:
+        extern:
+            func send(fd: int, buf: void*, n: u64, flags: int): i64
+            func recv(fd: int, buf: void*, n: u64, flags: int): i64
+        end
+    end
+
+    const _REPLY_MS := 3000
+    const _RESUME_MS := 2000
+    const _PROBE_MS := 1000
+    const _SPAWN_MS := 30000
+    const _NONBLOCK := 0o4000
+
+    mut _fd := -1
+    mut _found := false
+    mut _looked_at := 0 as i64
+    mut _spawned_at := 0 as i64
+    mut _in := str.NewBuilder()
+    mut _rows := 0
+    mut _row_id := 0
+    mut _keep := false
+    mut _list := str.NewBuilder()
+    mut _event_id := 0
+    mut _events := Vector {} as Vector<int>
+    mut _early := 0
+    mut _reply := 0
+    mut _say_id := 0
+    mut _say_state := 0
+    mut _begun := false
+    mut _resuming := false
+    mut _resume_at := 0 as i64
+    mut _done := 0
+    mut _lost := 0
+    mut _set_language := ""
+    mut _set_voice := ""
+    mut _voices := ""
+    mut _watch := 0
+
+    if SALAM_ARCH_X86 or SALAM_ARCH_ARM:
+        func _sys_send(fd: int, buf: void*, n: int): int: ret send(fd, buf, n as u32, 16384) end
+
+        func _sys_recv(fd: int, buf: void*, n: int): int: ret recv(fd, buf, n as u32, 0) end
+    else:
+        func _sys_send(fd: int, buf: void*, n: int): int:
+            ret send(fd, buf, n as u64, 16384) as int
+        end
+
+        func _sys_recv(fd: int, buf: void*, n: int): int: ret recv(fd, buf, n as u64, 0) as int end
+    end
+
+    func _dial(): int:
+        path := _path()
+        defer mem.Free(path as void*)
+        n := path.Len()
+        if n == 0 or n > 106:
+            ret -1
+        end
+        addr := mem.AllocateZeroed(110 as u64) as u8*
+        defer mem.Free(addr as void*)
+        addr[0] = 1 as u8
+        repeat n in i:
+            addr[2 + i] = path[i] as u8
+        end
+        fd := socket(1, 0o2000001 | _NONBLOCK, 0)
+        if fd < 0:
+            ret -1
+        end
+        if connect(fd, addr as void*, (n + 3) as u32) != 0:
+            close(fd)
+            ret -1
+        end
+        ret fd
+    end
+
+    func _path(): str:
+        given := os.Env("SPEECHD_ADDRESS")
+        defer mem.Free(given as void*)
+        if given.Len() > 0:
+            ret given.StartsWith("unix_socket:") ? given.Substr(12, given.Len() - 12) : str.Clone("")
+        end
+        run := os.Env("XDG_RUNTIME_DIR")
+        defer mem.Free(run as void*)
+        if run.Len() > 0:
+            ret run.Concat("/speech-dispatcher/speechd.sock")
+        end
+        home := os.Env("HOME")
+        defer mem.Free(home as void*)
+        ret home.Concat("/.cache/speech-dispatcher/speechd.sock")
+    end
+
+    func _installed(): bool:
+        if os.Env("SPEECHD_ADDRESS").Len() > 0:
+            ret false
+        end
+        each folder in os.Env("PATH").Split(":"):
+            if folder.Len() > 0 and os.Exists(folder + "/speech-dispatcher"):
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func _poll(events: int, wait_ms: int): int:
+        if _fd < 0:
+            ret 0
+        end
+        pfd := mem.AllocateZeroed(8 as u64) as i32*
+        defer mem.Free(pfd as void*)
+        pfd[0] = _fd
+        (pfd as i16*)[2] = events as i16
+        ret poll(pfd as void*, 1 as usize, wait_ms) > 0 ? (pfd as i16*)[3] as int : 0
+    end
+
+    func _ready(wait_ms: int): bool:
+        ret _poll(1, wait_ms) != 0
+    end
+
+    func _left(end_at: i64): int:
+        left := end_at - sync.NowMs()
+        ret left > (0 as i64) ? left as int : 0
+    end
+
+    func _due(): bool:
+        ret _resuming or _fd < 0 or _events.Len() > 0 or _ready(0)
+    end
+
+    func _active(): bool:
+        ret _say_state == 1 or _say_state == 2 or _say_state == 5
+    end
+
+    func _follow():
+        want := _active()
+        if want and _watch == 0:
+            _watch = device.Watch(40, (): ret _due() end)
+        else not want and _watch != 0:
+            device.Unwatch(_watch)
+            _watch = 0
+        end
+    end
+
+    func _drop():
+        if _fd >= 0:
+            close(_fd)
+            _fd = -1
+        end
+        str.BufReset(_in)
+        _event_id = 0
+        _early = 0
+        _set_language = ""
+        _set_voice = ""
+    end
+
+    func _ended(state: int):
+        _say_id = 0
+        _say_state = state
+        _resuming = false
+        if state == 4:
+            _lost++
+        end
+        _follow()
+    end
+
+    func _digits(l: str, start: int): int:
+        mut n := 0
+        mut i := start
+        until i < l.Len() and l[i] as int >= 48 and l[i] as int <= 57 and n < 100000000:
+            n = n * 10 + (l[i] as int) - 48
+            i++
+        end
+        ret n
+    end
+
+    func _line(l: str):
+        if l.Len() < 4:
+            ret
+        end
+        code := _digits(l, 0)
+        more := l[3] as int == 45
+        if code >= 700 and more:
+            if _event_id == 0:
+                _event_id = _digits(l, 4)
+            end
+        else code >= 700:
+            _events.Push(code)
+            _events.Push(_event_id)
+            _event_id = 0
+        else more:
+            if _rows == 0:
+                _row_id = _digits(l, 4)
+            end
+            _rows++
+            if _keep:
+                repeat l.Len() - 4 in i:
+                    str.BufAppendChar(_list, l[i + 4] as int)
+                end
+                str.BufAppendChar(_list, 10)
+            end
+        else:
+            _reply = code
+            _early = _events.Len()
+        end
+    end
+
+    func _fill(wait_ms: int): bool:
+        if not _ready(wait_ms):
+            ret false
+        end
+        buf := mem.Allocate(16384 as u64) as u8*
+        defer mem.Free(buf as void*)
+        n := _sys_recv(_fd, buf as void*, 16384)
+        if n <= 0:
+            _drop()
+            ret false
+        end
+        repeat n in i:
+            c := buf[i] as int
+            if c == 10:
+                l := str.BufStr(_in)
+                str.BufReset(_in)
+                _line(l)
+                mem.Free(l as void*)
+            else c != 13:
+                str.BufAppendChar(_in, c)
+            end
+        end
+        ret true
+    end
+
+    func _over(count: int): bool:
+        mut waking := _resuming
+        mut i := 0
+        until i + 1 < count:
+            code := _events.Get(i)
+            if _say_id != 0 and _events.Get(i + 1) == _say_id:
+                if code == 701 or code == 705:
+                    waking = false
+                else code == 703 or (code == 702 and not waking):
+                    ret true
+                end
+            end
+            i += 2
+        end
+        ret false
+    end
+
+    func _has(code: int): bool:
+        mut i := 0
+        until i + 1 < _events.Len():
+            if _say_id != 0 and _events.Get(i) == code and _events.Get(i + 1) == _say_id:
+                ret true
+            end
+            i += 2
+        end
+        ret false
+    end
+
+    func _settle(count: int):
+        mut i := 0
+        until i + 1 < count:
+            code := _events.Get(i)
+            if _say_id != 0 and _events.Get(i + 1) == _say_id:
+                if code == 701:
+                    _begun = true
+                    _resuming = false
+                    if _say_state == 1:
+                        _say_state = 2
+                    end
+                else code == 702 and not _resuming and _say_state != 5:
+                    _done++
+                    _ended(0)
+                else code == 703:
+                    _ended(4)
+                else code == 705:
+                    _resuming = false
+                end
+            end
+            i += 2
+        end
+        mut rest := Vector {} as Vector<int>
+        until i < _events.Len():
+            rest.Push(_events.Get(i))
+            i++
+        end
+        _events.Clear()
+        each v in rest:
+            _events.Push(v)
+        end
+        rest.Free()
+    end
+
+    func _send(text: str): bool:
+        n := text.Len()
+        end_at := sync.NowMs() + (_REPLY_MS as i64)
+        mut sent := 0
+        until sent < n and _fd >= 0:
+            got := _sys_send(_fd, ((text as void*) as i64 + sent as i64) as void*, n - sent)
+            if got > 0:
+                sent += got
+            else _poll(4, _left(end_at)) != 4:
+                _drop()
+                ret false
+            end
+        end
+        ret _fd >= 0
+    end
+
+    func _answer(): int:
+        _rows = 0
+        _row_id = 0
+        _reply = 0
+        if not _send("\r\n"):
+            ret 0
+        end
+        end_at := sync.NowMs() + (_REPLY_MS as i64)
+        until _reply == 0 and _fd >= 0:
+            left := _left(end_at)
+            if left == 0:
+                _drop()
+                ret 0
+            end
+            _f := _fill(left)
+        end
+        ret _reply
+    end
+
+    func _ask(line: str): int:
+        ret _send(line) ? _answer() : 0
+    end
+
+    func _set(what: str, value: str): bool:
+        if not _send("SET SELF ") or not _send(what) or not _send(" ") or not _send(value):
+            ret false
+        end
+        code := _answer()
+        ret code >= 200 and code < 300
+    end
+
+    func _spawn():
+        now := sync.NowMs()
+        if not _installed() or (_spawned_at != 0 as i64 and now - _spawned_at < (_SPAWN_MS as i64)):
+            ret
+        end
+        _spawned_at = now
+        mut args := Vector {} as Vector<str>
+        args.Push("--spawn")
+        _r := process.RunTimeout("speech-dispatcher", args, "", _REPLY_MS)
+        args.Free()
+        _fd = _dial()
+    end
+
+    func _open(): bool:
+        if _fd >= 0:
+            _m := _fill(0)
+        end
+        if _fd >= 0:
+            ret true
+        end
+        if _active():
+            ret false
+        end
+        _events.Clear()
+        _fd = _dial()
+        if _fd < 0:
+            _spawn()
+        end
+        if _fd < 0:
+            ret false
+        end
+        if _set("CLIENT_NAME", "salam:program:speech") and _set("NOTIFICATION", "ALL on"):
+            ret true
+        end
+        _drop()
+        ret false
+    end
+
+    func _plain(text: str): str:
+        mut b := str.NewBuilder()
+        repeat text.Len() in i:
+            c := (text[i] as int) & 255
+            str.BufAppendChar(b, c < 32 ? 32 : c)
+        end
+        raw := str.BufStr(b)
+        str.BufFree(b)
+        out := str.Trim(raw)
+        mem.Free(raw as void*)
+        ret out
+    end
+
+    func _body(text: str): str:
+        mut b := str.NewBuilder()
+        mut fresh := true
+        repeat text.Len() in i:
+            c := text[i] as int
+            if c == 10 and i > 0 and text[i - 1] as int == 13:
+                continue
+            end
+            if c == 10 or c == 13:
+                str.BufAppend(b, "\r\n")
+                fresh = true
+                continue
+            end
+            if fresh and c == 46:
+                str.BufAppendChar(b, 46)
+            end
+            fresh = false
+            str.BufAppendChar(b, c)
+        end
+        str.BufAppend(b, "\r\n.")
+        out := str.BufStr(b)
+        str.BufFree(b)
+        ret out
+    end
+
+    func _set_tag(language: str): bool:
+        tag := _plain(language)
+        defer mem.Free(tag as void*)
+        dash := tag.Find("-")
+        if dash >= 0:
+            if not _send("LIST SYNTHESIS_VOICES ") or _ask(tag) == 0:
+                ret false
+            end
+            if _rows == 0:
+                short := tag.Substr(0, dash)
+                ok := _set("LANGUAGE", short)
+                mem.Free(short as void*)
+                ret ok
+            end
+        end
+        ret _set("LANGUAGE", tag)
+    end
+
+    func _set_number(what: str, n: f64): bool:
+        text := str.FromInt((_clamp(n, -1.0, 1.0) * 100.0) as i64)
+        ok := _set(what, text)
+        mem.Free(text as void*)
+        ret ok
+    end
+
+    func _scale(v: f64, slow: f64, fast: f64): f64:
+        ret v < 1.0 ? (v - 1.0) / (1.0 - slow) : (v - 1.0) / (fast - 1.0)
+    end
+
+    func _os_can_speak(): bool:
+        now := sync.NowMs()
+        if not _found and (_looked_at == 0 as i64 or now - _looked_at > (_PROBE_MS as i64)):
+            _looked_at = now
+            _found = _installed()
+            if not _found:
+                fd := _dial()
+                if fd >= 0:
+                    _found = true
+                    close(fd)
+                end
+            end
+        end
+        ret _found
+    end
+
+    func _os_speak_stop(): bool:
+        live := _active()
+        held := _say_state == 5 or _resuming
+        code := live and _fd >= 0 ? _ask("CANCEL SELF") : 0
+        if code != 0 and code != 213:
+            ret false
+        end
+        _ended(0)
+        if code != 0 and held:
+            _r := _ask("RESUME SELF")
+        end
+        _settle(_events.Len())
+        ret code != 0
+    end
+
+    func _choose(o: Options): bool:
+        mut clean := true
+        if o.language.Len() > 0 and o.language != _set_language:
+            if _set_tag(o.language):
+                _set_language = o.language
+            else _set_language.Len() > 0:
+                clean = false
+            end
+        end
+        if o.voice.Len() > 0 and o.voice != _set_voice:
+            voice := _plain(o.voice)
+            if _set("SYNTHESIS_VOICE", voice):
+                _set_voice = o.voice
+            else _set_voice.Len() > 0:
+                clean = false
+            end
+            mem.Free(voice as void*)
+        end
+        ret clean
+    end
+
+    func _os_speak(text: str, o: Options): bool:
+        _s := _os_speak_stop()
+        if _active():
+            ret false
+        end
+        if (o.language.Len() == 0 and _set_language.Len() > 0) or (o.voice.Len() == 0 and _set_voice.Len() > 0):
+            _drop()
+        end
+        mut ready := _open()
+        if ready and not _choose(o):
+            _drop()
+            ready = _open()
+            if ready:
+                _c := _choose(o)
+            end
+        end
+        if not ready:
+            _say_state = 4
+            ret false
+        end
+        _a := _set_number("RATE", _scale(o.rate, 0.47, 2.3))
+        _b := _set_number("PITCH", _scale(o.pitch, 0.0, 2.0))
+        _c := _set_number("VOLUME", o.volume * 2.0 - 1.0)
+        _settle(_events.Len())
+        said := _body(text)
+        ok := _ask("SPEAK") == 230 and _ask(said) == 225 and _row_id != 0
+        mem.Free(said as void*)
+        if not ok:
+            _drop()
+            _say_state = 4
+            ret false
+        end
+        _say_id = _row_id
+        _say_state = 1
+        _begun = false
+        _follow()
+        ret true
+    end
+
+    func _os_speak_pause(): bool:
+        if (_say_state != 1 and _say_state != 2) or _ask("PAUSE SELF") != 211:
+            ret false
+        end
+        if _over(_early):
+            _r := _ask("RESUME SELF")
+            ret false
+        end
+        _settle(_early)
+        _say_state = 5
+        _resuming = false
+        ret true
+    end
+
+    func _os_speak_resume(): bool:
+        if _say_state != 5 or _has(703):
+            ret false
+        end
+        _begun = _begun or _has(701)
+        _events.Clear()
+        _resuming = _begun
+        _resume_at = sync.NowMs()
+        if _ask("RESUME SELF") != 212:
+            _resuming = false
+            ret false
+        end
+        _say_state = _begun ? 2 : 1
+        ret true
+    end
+
+    func _os_speak_state(): int:
+        ret _say_state
+    end
+
+    func _os_spoken(): int:
+        ret _done
+    end
+
+    func _os_broken(): int:
+        ret _lost
+    end
+
+    func _variant(name: str, tail: str): bool:
+        at := name.Len() - tail.Len()
+        if at < 2 or name[at - 1] as int != 43:
+            ret false
+        end
+        repeat tail.Len() in i:
+            if name[at + i] != tail[i]:
+                ret false
+            end
+        end
+        ret true
+    end
+
+    func _os_voices(): str:
+        if _voices.Len() > 0 or not _open():
+            ret _voices
+        end
+        _keep = true
+        ok := _ask("LIST SYNTHESIS_VOICES") == 249
+        _keep = false
+        rows := str.BufStr(_list)
+        str.BufFree(_list)
+        if ok:
+            mut b := str.NewBuilder()
+            each row in rows.Split("\n"):
+                f := row.Split("\t")
+                if f.Len() >= 2 and not (f.Len() > 2 and _variant(f.Get(0), f.Get(2))):
+                    str.BufAppend(b, f.Get(0))
+                    str.BufAppendChar(b, 31)
+                    str.BufAppend(b, f.Get(0))
+                    str.BufAppendChar(b, 31)
+                    str.BufAppend(b, f.Get(1))
+                    str.BufAppendChar(b, 30)
+                end
+            end
+            _voices = str.BufStr(b)
+            str.BufFree(b)
+        end
+        mem.Free(rows as void*)
+        ret _voices
+    end
+
+    func _os_can_listen(): bool:
+        ret false
+    end
+
+    func _os_listen_start(_language: str): bool:
+        ret false
+    end
+
+    func _os_listen_stop(): bool:
+        ret false
+    end
+
+    func _os_listen_cancel(): bool:
+        ret false
+    end
+
+    func _os_listen_state(): int:
+        ret 0
+    end
+
+    func _os_transcripts(): str:
+        ret ""
+    end
+
+    func _os_tick(): bool:
+        mut any := false
+        until _fill(0):
+            any = true
+        end
+        _settle(_events.Len())
+        if _active():
+            if _fd < 0:
+                _ended(4)
+            else _resuming and sync.NowMs() - _resume_at > (_RESUME_MS as i64):
+                _done++
+                _ended(0)
+            end
+        end
+        ret any
+    end
+end

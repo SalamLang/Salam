@@ -34,6 +34,9 @@ if ! command -v "$salam" >/dev/null 2>&1; then
     exit 1
 fi
 
+SALAM_STD=${SALAM_STD:-"$root/std"}
+export SALAM_STD
+
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 printf 'building salam-mcp with %s\n' "$salam" >&2

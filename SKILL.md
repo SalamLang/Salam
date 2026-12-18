@@ -2161,14 +2161,17 @@ SubscribeReplier` with `NextMsg(nc, sub, ms)`, `Unsubscribe AutoUnsubscribe`,
   **`audio.au`**: `OpenAU SaveAU EncodeAU EncodeAUEncoding DecodeAU ProbeAU ReadHeader`. A 24-byte big-endian header; 8-bit is signed here too.
   **`audio.flac`**: `OpenFLAC SaveFLAC SaveFLACLevel EncodeFLAC EncodeFLACLevel DecodeFLAC ProbeFLAC ReadStreamInfo ReadFrameHeader Blocks VerifyFLAC CRC8 CRC16`. Real lossless compression both ways; the decoder handles constant, verbatim, fixed and LPC subframes and all four channel assignments. `FreeStreamInfo` releases the MD5.
   **`audio.mp3`**: `ParseHeader FindSync CountFrames Headers FrameAt SeekToSecond ReadVbrInfo ProbeMP3 AudioStart IsMP3`. Frame and VBR-header parsing only; **mp3 audio decoding is not implemented**, and `codec.CanDecode(FormatMP3)` says so.
-  **`audio.opus`**: `NewEncoder(rate, channels)` then `SetBitrate SetFrame(ms) SetComplexity SetVBR SetLoss SetFEC SetDTX SetApplication(AppAudio|AppVoice|AppLowDelay) SetSignal(SignalAuto|SignalVoice|SignalMusic) FrameSamples Delay Encode(pcm, ok): compress.ByteBuf Reset Free`; `NewDecoder(rate, channels)` then `Decode(p, n, ok) DecodeLost(samples) DecodeFEC(p, n, samples, ok) LastSamples FinalRange Reset Free`, plus `ParsePacket IsSupported`. Interleaved `Vector<i16>` at 8 to 48 kHz to Opus packets and back; pure Salam, every target. Use `AppVoice` for calls. There are no Ogg files yet.
+  **`audio.opus`**: `NewEncoder(rate, channels)` then `SetBitrate SetFrame(ms) SetComplexity SetVBR SetLoss SetFEC SetDTX SetApplication(AppAudio|AppVoice|AppLowDelay) SetSignal(SignalAuto|SignalVoice|SignalMusic) FrameSamples Delay Encode(pcm, ok): compress.ByteBuf Reset Free`; `NewDecoder(rate, channels)` then `Decode(p, n, ok) DecodeLost(samples) DecodeFEC(p, n, samples, ok) LastSamples FinalRange Reset Free`, plus `ParsePacket IsSupported`. Interleaved `Vector<i16>` at 8 to 48 kHz to Opus packets and back; pure Salam, every target. Use `AppVoice` for calls. Files: `OpenOpus SaveOpus SaveOpusBitrate ProbeFileOpus`, in memory `IsOpus DecodeOpus EncodeOpus EncodeOpusBitrate EncodeOpusWith(clip, encoder) ProbeOpus`; a decoded clip is always 48 kHz.
   **`audio.tag`**: `ReadTags ReadTagsFile FreeTags WriteID3v1 WriteID3v2 ReadID3v1 ReadID3v2 ReadVorbisComment WriteVorbisComment ReadFlacTags StripTags AudioStart AudioEnd`. ID3v1, ID3v2.2-2.4 in all four encodings, Vorbis comments and cover art; text always comes back UTF-8. Every string is owned, so call `FreeTags`.
   **`audio.music`**: `NoteToFreq FreqToNote NoteName ParseNote Scale ScaleNotes Chord ChordNotes Transpose Interval Cents JustRatio PythagoreanRatio BeatSeconds`. Persian modes are in **cents**, not semitones: `Dastgah DastgahFreqs NoteToFreqCents KoronCents SoriCents`, because a dastgah does not fall on the twelve-tone grid.
   **`audio.synth`**: `Tone ToneEnvelope Chord NewOsc OscNext WaveValue ADSRAt ADSRTotal NoiseWhite NoisePink NoiseBrown FMTone Additive KarplusStrong NoteAt RenderNotes`.
   **`audio.midi`**: `NewSong NewTrack AddTrack AddNote AddTempo AddProgram AddControl EncodeMIDI DecodeMIDI OpenMIDI SaveMIDI TicksToSeconds Bpm TotalTicks Notes Render FreeSong`. `Render` plays a song through `audio.synth`.
-  **`audio.codec`**: `Open Save Decode Encode Probe ProbeFile CanDecode CanEncode`, the format-agnostic entry points. They live in their own package because a parent cannot import its own children; it carries WAV, AIFF, au and FLAC.
+  **`audio.codec`**: `Open Save Decode Encode Probe ProbeFile CanDecode CanEncode`, the format-agnostic entry points. They live in their own package because a parent cannot import its own children; it carries WAV, AIFF, au, FLAC and Opus.
   8-, 16- and 24-bit PCM round-trip a `Clip` bit for bit; a true 32-bit integer source loses its low 8 bits to the f32 significand.
   Free every `Clip` with `audio.Free` and every `ByteBuf` with `compress.BufFree`; `Blocks`, `Headers`, `Notes`, `Scale` and friends return vectors the caller frees.
+- Video: **`video.vp8`** decodes VP8, the video of WebRTC calls, in pure Salam: `NewDecoder(max_width, max_height)` then `Decode(p, n, ok): Frame Ready Reset Free`, one decoder for each stream, whole frames in order.
+  A `Frame` is NV12 (`pixels width height stride key shown damaged`), belongs to the decoder until its next call, and its fields go straight into `ui.VideoFrame`; skip it when `shown` is false.
+  `Joiner {}` joins RTP payloads: `Push(payload, sequence, timestamp, marker)` is true when `data` is a whole frame, and after `TakeLost()` ask the sender for a key frame. `ParseFrame` and `ParsePayload` read headers only. There is no video encoder yet.
 - Native media: **`image`** (`Open Save SaveQuality New Resize Crop DrawText ...`, RGBA; GIF reads frame one; JPEG drops alpha), **`opencv`** (needs the
   `salam_opencv_shim` library and OpenCV 4; `Color` is RGB while a `Mat` is
   BGR; free every `Mat`), **`graph`** (`Dijkstra ShortestPath PageRank Components ...`; unreachable is `GRAPH_INF`, and `Dijkstra` returns false
@@ -3910,7 +3913,8 @@ Common packages: `str` `رشته`, `math` `ریاضی`, `os` `سیستم عام�
 `audio/flac` `فلاک`, `audio/mp3` `ام‌پی‌تری`, `audio/opus` `اوپوس`,
 `audio/aiff` `ایف`,
 `audio/au` `ای‌یو`, `audio/tag` `برچسب صدا`, `audio/music` `موسیقی`,
-`audio/synth` `صداساز`, `audio/midi` `میدی` (each imported under `صدا.`).
+`audio/synth` `صداساز`, `audio/midi` `میدی` (each imported under `صدا.`),
+`video/vp8` `وی پی هشت` (imported as `ویدیو.وی پی هشت`).
 
 A few function names, to show the style: `str.Len` `طول`, `str.Split`
 `تفکیک کردن`, `str.Join` `بپیوند`, `str.Trim` `پیرایش`, `str.Replace`

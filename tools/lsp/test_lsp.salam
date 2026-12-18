@@ -3132,6 +3132,83 @@ func code_lenses(exe: str):
     _oc := o.stop()
 end
 
+func first_loc(v: value.Value): value.Value:
+    if v.kind == value.KindArray:
+        ret jidx(v, 0)
+    end
+    ret v
+end
+
+func api_case(exe: str, lang: str, handler: str, rpc_name: str, words: str):
+    dir := g_root + "/tests/lsp/api/" + lang
+    extra := Vector {} as Vector<str>
+    extra.Push("--stdlib-path=" + g_std)
+    if lang == "fa":
+        extra.Push("--messages=fa")
+    end
+    mut s := start_server(exe, extra)
+    _i := initialize(s, json.Str(uri_of(dir)), "{}", "")
+    mpath := dir + "/main.salam"
+    muri := uri_of(mpath)
+    mtext := fs.ReadText(mpath)
+    did_open(s, muri, mtext)
+    _md := s.diagnostics(muri)
+
+    w := names_of(res(s.request("workspace/symbol", `{"query":"users"}`)))
+    check(
+        "api " + lang + ": workspace symbols list the routes",
+        has_all(w, "GET /v1/users,GET /v1/users/:id"),
+        joined(w)
+    )
+    rw := names_of(res(s.request("workspace/symbol", `{"query":"rpc"}`)))
+    check(
+        "api " + lang + ": workspace symbols list rpc services and methods",
+        has_all(rw, "rpc Users,rpc Users." + rpc_name),
+        joined(rw)
+    )
+    nw := names_of(res(s.request("workspace/symbol", `{"query":"nothing-like-this"}`)))
+    check("api " + lang + ": the query filters route symbols", nw.Len() == 0, joined(nw))
+
+    df := first_loc(res(s.request("textDocument/definition", at(muri, pos(mtext, "/users/1", 2)))))
+    check(
+        "api " + lang + ": a URL literal goes to its route file",
+        url_decoded(jstr(jget(df, "uri"))).EndsWith("/routes/users/[id].salam"),
+        dump(df)
+    )
+
+    rpath := dir + "/routes/users/[id].salam"
+    ruri := uri_of(rpath)
+    rtext := fs.ReadText(rpath)
+    did_open(s, ruri, rtext)
+    _rd := s.diagnostics(ruri)
+    cd := res(s.request("textDocument/definition", at(ruri, pos(rtext, "user_not_found", 2))))
+    mut files := Vector {} as Vector<str>
+    repeat jlen(cd) in k:
+        files.Push(filepath.Base(url_decoded(jstr(jget(jidx(cd, k), "uri")))))
+    end
+    check(
+        "api " + lang + ": a message code goes to its locales entries",
+        joined(files) == "[en.toml, fa.toml]" and jint(jpath(jidx(cd, 0), "range.start.line")) == 1,
+        dump(cd)
+    )
+
+    h := res(s.request("textDocument/hover", at(ruri, pos(rtext, handler, 1))))
+    hv := jstr(jpath(h, "contents.value"))
+    mut hover_ok := hv.Includes("GET /v1/users/:id") and hv.Includes("log")
+    each wd in str.Split(words, ","):
+        if not hv.Includes(wd):
+            hover_ok = false
+        end
+    end
+    check("api " + lang + ": hover on a handler shows its route", hover_ok, head(hv, 400))
+    _c := s.stop()
+end
+
+func api_project(exe: str):
+    api_case(exe, "en", "Get(req", "Find", "UserRef,UserView")
+    api_case(exe, "fa", "دریافت(ری", "یافتن", "ورودی,خروجی")
+end
+
 func main:
     g_root = find_root()
     g_std = g_root + "/std"
@@ -3186,6 +3263,7 @@ func main:
 
     switch_lint(exe)
     project(exe)
+    api_project(exe)
     code_lenses(exe)
     component_diagnostics(exe)
     memory_stays_flat(exe)

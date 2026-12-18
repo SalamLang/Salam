@@ -12,6 +12,7 @@
  */
 
 import net.webrtc.sctp
+import time
 
 struct Parcel:
     pub at: i64 = 0
@@ -54,11 +55,12 @@ struct Bench:
     pub tag: i64 = 0
     pub tsn: i64 = 0
     pub now: i64 = 1000
+    pub room: int = 65536
 
     pub func Open() throw:
         mut a := try sctp.NewAssociation(sctp.Settings {})
         this.b = try sctp.NewAssociation(
-            sctp.Settings { max_message = 30000, receive_buffer = 65536 }
+            sctp.Settings { max_message = 30000, receive_buffer = this.room }
         )
         try a.Connect(this.now)
         mut init := a.Poll()
@@ -87,7 +89,7 @@ struct Bench:
         ret biggest
     end
 
-    pub func Give(chunk &: Vector<u8>):
+    pub func Packed(chunk &: Vector<u8>): Vector<u8>:
         mut d := Vector {} as Vector<u8>
         put(d, 5000 as i64, 2)
         put(d, 5000 as i64, 2)
@@ -100,9 +102,14 @@ struct Bench:
             d.Push(0 as u8)
         end
         sign(d)
+        chunk.Free()
+        ret d
+    end
+
+    pub func Give(chunk &: Vector<u8>):
+        mut d := this.Packed(chunk)
         this.b.Feed(d, this.now)
         d.Free()
-        chunk.Free()
     end
 
     pub func Data(offset: int, flags: int, stream: int, ssn: int, size: int):
@@ -913,6 +920,130 @@ func hostile() throw:
     t.b.Free()
 end
 
+func announce(t &: Bench, offset: int, streams: int[], numbers: int[]):
+    mut e := Vector {} as Vector<u8>
+    put(e, 192 as i64, 1)
+    put(e, 0 as i64, 1)
+    put(e, (8 + streams.Len() * 4) as i64, 2)
+    put(e, (t.tsn + (offset as i64)) & (0xFFFFFFFF as i64), 4)
+    each i, stream in streams:
+        put(e, stream as i64, 2)
+        put(e, numbers[i] as i64, 2)
+    end
+    t.Give(e)
+end
+
+func sizes_read(t &: Bench, stream: int): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    mut one := t.b.Read()
+    until one.kind != sctp.EventKind.Nothing:
+        if one.kind == sctp.EventKind.Message:
+            out.Push(one.stream == stream or stream < 0 ? one.data.Len() : -1)
+        end
+        one.Free()
+        one = t.b.Read()
+    end
+    ret out
+end
+
+func falls(list &: Vector<int>, first: int, n: int): bool:
+    mut good := list.Len() >= first + n
+    repeat n in i:
+        good = good and (i == 0 or list.Get(first + i) == list.Get(first + i - 1) - 3)
+    end
+    ret good
+end
+
+func scattered() throw:
+    mut t := Bench {}
+    try t.Open()
+    repeat 30 in i:
+        t.Data(30 - i, 3, 1 + i % 3, 10 - i / 3, 10 + i)
+    end
+    t.Data(31, 3, 1, 5, 99)
+    mut none := sizes_read(t, -1)
+    announce(t, 0, [1, 2], [4, 0])
+    mut two := sizes_read(t, -1)
+    t.Data(32, 3, 3, 0, 42)
+    mut third := sizes_read(t, 3)
+    println "numbers backwards",
+        none.Len(),
+        two.Len(),
+        falls(two, 0, 10),
+        falls(two, 10, 10),
+        third.Len(),
+        falls(third, 0, 11)
+    none.Free()
+    two.Free()
+    third.Free()
+    repeat 60 in i:
+        at := i * 37 % 60
+        t.Data(33 + at, at == 0 ? 2 : (at == 59 ? 1 : 0), 4, 0, 100)
+    end
+    mut whole := sizes_read(t, 4)
+    println "pieces in any order", whole.Len(), whole.Get(0)
+    whole.Free()
+    repeat 7 in i:
+        t.Data(100 - i, 0, 4, 1, 100)
+    end
+    announce(t, 97, [4], [1])
+    t.Data(101, 1, 4, 1, 100)
+    repeat 3 in i:
+        t.Data(104 - i, i == 2 ? 2 : (i == 0 ? 1 : 0), 4, 2, 50)
+    end
+    mut after := sizes_read(t, 4)
+    println "cut message", after.Len(), after.Get(0), t.b.Status()
+    after.Free()
+    t.b.Free()
+end
+
+func quickest(t &: Bench): i64:
+    mut best := -1 as i64
+    repeat 5 in i:
+        mut e := Vector {} as Vector<u8>
+        put(e, 130 as i64, 1)
+        put(e, 0 as i64, 1)
+        put(e, 1940 as i64, 2)
+        put(e, 13 as i64, 2)
+        put(e, 1936 as i64, 2)
+        put(e, (t.tsn + (i as i64)) & (0xFFFFFFFF as i64), 4)
+        put(e, 0 as i64, 4)
+        put(e, t.tsn, 4)
+        repeat 960:
+            put(e, 9 as i64, 2)
+        end
+        mut d := t.Packed(e)
+        begun := time.MonoMicros()
+        t.b.Feed(d, t.now)
+        took := time.MonoMicros() - begun
+        best = best < 0 or took < best ? took : best
+        d.Free()
+        t.Drain()
+        mut heard := sizes_read(t, -1)
+        heard.Free()
+    end
+    ret best
+end
+
+func work() throw:
+    mut empty := Bench { room = 1048576 }
+    try empty.Open()
+    empty.Data(0, 3, 1, 1, 1)
+    mut full := Bench { room = 1048576 }
+    try full.Open()
+    repeat 8000 in i:
+        full.Data(i, 3, 1, i + 1, 1)
+        if i % 64 == 0:
+            full.Drain()
+        end
+    end
+    few := quickest(empty)
+    many := quickest(full)
+    println "work stays small", many < few * 30 + 20000, full.b.Status()
+    empty.b.Free()
+    full.b.Free()
+end
+
 func harm(x: int, way: int): int:
     if way == 1:
         ret 0
@@ -1063,6 +1194,8 @@ func main:
         try idle()
         try leaving()
         try hostile()
+        try scattered()
+        try work()
         try damaged()
         settings()
         try early()

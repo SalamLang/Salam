@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.View
 import android.view.WindowInsets
@@ -238,6 +239,11 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
         Host.nativeScheme(if (isDark(newConfig)) 1 else 0)
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean = Gamepads.onKey(event) || super.dispatchKeyEvent(event)
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
+        Gamepads.onMotion(event) || super.dispatchGenericMotionEvent(event)
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         Host.nativeKey(1, keyCode, event.metaState)
         val ch = event.unicodeChar
@@ -267,6 +273,7 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
     override fun onPause() {
         Host.resumed = false
         super.onPause()
+        Gamepads.release()
         Host.nativeLifecycle(0)
     }
 

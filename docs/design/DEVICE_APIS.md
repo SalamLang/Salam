@@ -161,4 +161,5 @@ compiler/mobile/host/ios/feature_<name>.m
 | ble | 140 to 149 |
 | nfc | 150 to 159 |
 | usb | 160 to 169 |
+| gamepad | 190 to 199 |
 | next feature | take the next free block of ten and add it here |

@@ -1,0 +1,468 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package gamepad
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import env
+    import gui.device
+    import mem
+    import str
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func open(path: str, flags: int, ...): int
+        func close(fd: int): int
+        func read(fd: int, out: void*, count: usize): size
+        func write(fd: int, from: void*, count: usize): size
+        func ioctl(fd: int, req: usize, ...): int
+        func inotify_init1(flags: int): int
+        func inotify_add_watch(fd: int, path: str, mask: u32): int
+        func __errno_location(): void*
+    end
+
+    mut _ev_nodes := Vector {} as Vector<_Node>
+    mut _ev_flags := 0
+    mut _ev_watch := 0
+    mut _ev_notify := -1
+    mut _ev_watched := false
+    mut _ev_wait := 0
+    mut _ev_count := 0
+    mut _ev_read := null as u8*
+
+    struct _Node:
+        pub path: str = ""
+        pub key: str = ""
+        pub name: str = ""
+        pub fd: int = -1
+        pub state: int* = null
+        pub vendor: int = 0
+        pub product: int = 0
+        pub by_letter: bool = false
+        pub standard: bool = false
+        pub can_write: bool = false
+        pub effect: int = -1
+        pub lost: bool = false
+    end
+
+    func _errno(): int:
+        ret (__errno_location() as int*)[0]
+    end
+
+    func _word(): int:
+        if SALAM_ARCH_X86 or SALAM_ARCH_ARM:
+            ret 32
+        end
+        ret 64
+    end
+
+    func _root(tail: str): str:
+        ret env.Get("SALAM_GAMEPAD") + tail
+    end
+
+    func _small(path: str): str:
+        fd := open(path, 0x80000)
+        if fd < 0:
+            ret ""
+        end
+        buf := mem.AllocateZeroed(1024 as u64)
+        n := read(fd, buf, 1023 as usize) as int
+        close(fd)
+        out := n > 0 ? str.Trim(buf as str) : ""
+        mem.Free(buf)
+        ret out
+    end
+
+    func _hex(text: str): int:
+        raw := text as u8*
+        mut v := 0
+        repeat text.Len() in i:
+            c := raw[i] as int
+            d := c >= 48 and c <= 57 ? c - 48 : (c >= 97 and c <= 102 ? c - 87 : -1)
+            if d < 0 or i >= 6:
+                ret v
+            end
+            v = v * 16 + d
+        end
+        ret v
+    end
+
+    func _driver(text: str): str:
+        lines := text.Split("\n")
+        defer lines.Free()
+        each line in lines:
+            if line.StartsWith("DRIVER="):
+                ret str.Trim(line.Substr(7, line.Len() - 7))
+            end
+        end
+        ret ""
+    end
+
+    func _clean(name: str): str:
+        mut b := str.NewBuilder()
+        raw := name as u8*
+        repeat name.Len() in i:
+            if (raw[i] as int) >= 32:
+                str.BufAppendChar(b, raw[i] as int)
+            end
+        end
+        out := str.Clone(str.BufStr(b))
+        str.BufFree(b)
+        ret out
+    end
+
+    func _ask(fd: int, req: i64, arg: void*): bool:
+        repeat 8:
+            if ioctl(fd, req as usize, arg) >= 0:
+                ret true
+            end
+            if _errno() != 4:
+                ret false
+            end
+        end
+        ret false
+    end
+
+    func _refresh(fd: int, s: int*, ranges: bool):
+        keys := mem.AllocateZeroed(96 as u64) as u8*
+        if _ask(fd, 0x80604518, keys as void*):
+            repeat _CODES in code:
+                s[code] = (keys[code / 8] as int) >> (code % 8) & 1
+            end
+        end
+        mem.Free(keys as void*)
+        info := mem.AllocateZeroed(24 as u64) as int*
+        repeat 0x2f in axis:
+            if s[_AXIS + axis] != 0 and _ask(fd, 0x80184540 + axis, info as void*):
+                s[_VALUE + axis] = info[0]
+                if ranges:
+                    s[_LOW + axis] = info[1]
+                    s[_HIGH + axis] = info[2]
+                end
+            end
+        end
+        mem.Free(info as void*)
+    end
+
+    func _guess(s: int*, axis: int):
+        hat := axis >= 0x10 and axis <= 0x13
+        half := axis == 2 or axis == 5 or axis == 9 or axis == 10 or axis == 0x14 or axis == 0x15
+        s[_LOW + axis] = hat ? -1 : (half ? 0 : -32768)
+        s[_HIGH + axis] = hat ? 1 : (half ? 255 : 32767)
+    end
+
+    func _open_node(n: int):
+        base := "/sys/class/input/event" + str.FromInt(n) + "/device/"
+        caps := _small(_root(base + "capabilities/key"))
+        if caps.Len() == 0 or not _is_pad(caps, _word()):
+            ret
+        end
+        path := _root("/dev/input/event" + str.FromInt(n))
+        mut fd := open(path, 0x80802)
+        can_write := fd >= 0
+        if fd < 0:
+            fd = open(path, 0x80800)
+        end
+        if fd < 0:
+            ret
+        end
+        s := mem.AllocateZeroed((_SHAPE * 4) as u64) as int*
+        repeat 0x100 to 0x2ff in code:
+            s[_HAS + code] = _bit_at(caps, code, _word()) ? 1 : 0
+        end
+        axes := _small(_root(base + "capabilities/abs"))
+        repeat 0x2f in axis:
+            if _bit_at(axes, axis, _word()):
+                s[_AXIS + axis] = 1
+                _guess(s, axis)
+            end
+        end
+        _refresh(fd, s, true)
+        driver := _driver(_small(_root(base + "device/uevent")))
+        vendor := _hex(_small(_root(base + "id/vendor")))
+        _ev_count++
+        _ev_nodes.Push(_Node {
+            path = path,
+            key = "ev" + str.FromInt(_ev_count),
+            name = _clean(_small(_root(base + "name"))),
+            fd = fd,
+            state = s,
+            vendor = vendor,
+            product = _hex(_small(_root(base + "id/product"))),
+            by_letter = _labels_by_letter(driver, vendor),
+            standard = _is_standard(driver, vendor, s),
+            can_write = can_write and _bit_at(_small(_root(base + "capabilities/ff")), 80, _word())
+        })
+        _ev_flags = 3
+    end
+
+    func _drop_node(i: int):
+        node := _ev_nodes.Get(i)
+        close(node.fd)
+        mem.Free(node.state as void*)
+        _ev_nodes.RemoveAt(i)
+        _ev_flags = 3
+    end
+
+    func _exists(path: str): bool:
+        fd := open(path, 0x280000)
+        if fd >= 0:
+            close(fd)
+        end
+        ret fd >= 0
+    end
+
+    func _scan():
+        mut i := _ev_nodes.Len() - 1
+        until i >= 0:
+            if not _exists(_ev_nodes[i].path):
+                _drop_node(i)
+            end
+            i--
+        end
+        repeat 256 in n:
+            path := _root("/dev/input/event" + str.FromInt(n))
+            mut known := false
+            each node in _ev_nodes:
+                if node.path == path:
+                    known = true
+                end
+            end
+            if not known and _ev_nodes.Len() < _SLOTS and _exists(path):
+                _open_node(n)
+            end
+        end
+    end
+
+    func _hotplug():
+        if not _ev_watched:
+            _ev_wait--
+            if _ev_wait > 0:
+                ret
+            end
+            _ev_wait = 100
+            _ev_watched = inotify_add_watch(_ev_notify, _root("/dev/input"), 0x3c4 as u32) >= 0
+            if _ev_watched:
+                _scan()
+            end
+            ret
+        end
+        mut news := false
+        repeat 16:
+            got := read(_ev_notify, _ev_read as void*, 4096 as usize) as int
+            if got <= 0:
+                break
+            end
+            news = true
+            mut at := 0
+            until at + 16 <= got:
+                head := ((_ev_read as i64) + (at as i64)) as int*
+                if (head[1] & 0x8000) != 0:
+                    _ev_watched = false
+                    _ev_wait = 1
+                end
+                at += 16 + head[3]
+            end
+        end
+        if news:
+            _scan()
+        end
+    end
+
+    func _take(i: int, kind: int, code: int, value: int):
+        mut node := _ev_nodes.Get(i)
+        if kind == 0:
+            if code == 3:
+                node.lost = true
+                _ev_nodes.Set(i, node)
+            else node.lost and code == 0:
+                node.lost = false
+                _ev_nodes.Set(i, node)
+                _refresh(node.fd, node.state, false)
+                _ev_flags |= 1
+            end
+            ret
+        end
+        if node.lost:
+            ret
+        end
+        if kind == 1 and code < _CODES:
+            node.state[code] = value != 0 ? 1 : 0
+            _ev_flags |= 1
+        else kind == 3 and code < 0x2f:
+            node.state[_VALUE + code] = value
+            _ev_flags |= 1
+        end
+    end
+
+    func _pump_node(i: int): bool:
+        size := _word() / 4 + 8
+        repeat 16:
+            got := read(_ev_nodes[i].fd, _ev_read as void*, (size * 64) as usize) as int
+            if got < 0:
+                ret _errno() == 11 or _errno() == 4
+            end
+            if got < size:
+                ret true
+            end
+            repeat got / size in k:
+                at := k * size + size - 8
+                kind := (_ev_read[at] as int) | ((_ev_read[at + 1] as int) << 8)
+                code := (_ev_read[at + 2] as int) | ((_ev_read[at + 3] as int) << 8)
+                value := (((_ev_read as i64) + ((at + 4) as i64)) as int*)[0]
+                _take(i, kind, code, value)
+            end
+        end
+        ret true
+    end
+
+    func _pump():
+        _hotplug()
+        mut lost := false
+        mut i := _ev_nodes.Len() - 1
+        until i >= 0:
+            if not _pump_node(i):
+                _drop_node(i)
+                lost = true
+            end
+            i--
+        end
+        if lost:
+            _scan()
+        end
+    end
+
+    func _find(key: str): int:
+        repeat _ev_nodes.Len() in i:
+            if _ev_nodes[i].key == key:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _play(node: _Node, count: int): bool:
+        size := _word() / 4 + 8
+        ev := mem.AllocateZeroed(size as u64)
+        half := ((ev as i64) + ((size - 8) as i64)) as u16*
+        half[0] = 0x15 as u16
+        half[1] = node.effect as u16
+        half[2] = count as u16
+        ok := write(node.fd, ev, size as usize) as int == size
+        mem.Free(ev)
+        ret ok
+    end
+
+    func _os_supported(): bool:
+        ret true
+    end
+
+    func _os_start(): bool:
+        if _ev_read == null:
+            _ev_read = mem.AllocateZeroed(4096 as u64) as u8*
+        end
+        _ev_notify = inotify_init1(0x80800)
+        if _ev_notify < 0:
+            ret false
+        end
+        _ev_watched = false
+        _ev_wait = 0
+        _hotplug()
+        _ev_watch = device.Watch(8, ():
+            _pump()
+            ret _ev_flags != 0
+        end)
+        ret true
+    end
+
+    func _os_stop():
+        if _ev_watch != 0:
+            device.Unwatch(_ev_watch)
+            _ev_watch = 0
+        end
+        until _ev_nodes.Len() > 0:
+            _drop_node(_ev_nodes.Len() - 1)
+        end
+        if _ev_notify >= 0:
+            close(_ev_notify)
+            _ev_notify = -1
+        end
+        _ev_flags = 0
+    end
+
+    func _os_poll(): int:
+        _pump()
+        flags := _ev_flags
+        _ev_flags = 0
+        ret flags
+    end
+
+    func _os_list(): str:
+        mut out := ""
+        each node in _ev_nodes:
+            mut buttons := 0
+            mut axes := 0
+            repeat 0x100 to 0x2ff in code:
+                buttons += node.state[_HAS + code]
+            end
+            repeat 0x2f in axis:
+                axes += node.state[_AXIS + axis]
+            end
+            if out.Len() > 0:
+                out += "\x1e"
+            end
+            out += node.key + "\x1f" + node.name + "\x1f" + str.FromInt(node.vendor) + "\x1f" +
+                str.FromInt(node.product) + "\x1f" + (node.standard ? "1" : "0") + "\x1f" +
+                (node.can_write ? "1" : "0") + "\x1f" + str.FromInt(buttons) + "\x1f" + str.FromInt(axes)
+        end
+        ret out
+    end
+
+    func _os_read(key: str, out: f64*): bool:
+        i := _find(key)
+        if i < 0:
+            ret false
+        end
+        _shape(_ev_nodes[i].state, _ev_nodes[i].by_letter, out)
+        ret true
+    end
+
+    func _os_rumble(key: str, strong: f64, weak: f64, ms: int): bool:
+        i := _find(key)
+        if i < 0 or not _ev_nodes[i].can_write:
+            ret false
+        end
+        mut node := _ev_nodes.Get(i)
+        if ms == 0 or (strong == 0.0 and weak == 0.0):
+            ret node.effect < 0 or _play(node, 0)
+        end
+        wide := _word() == 64
+        effect := mem.AllocateZeroed(48 as u64)
+        half := effect as u16*
+        half[0] = 0x50 as u16
+        half[1] = node.effect as u16
+        half[5] = ms as u16
+        half[8] = (strong * 65535.0) as int as u16
+        half[9] = (weak * 65535.0) as int as u16
+        mut ok := _ask(node.fd, wide ? 0x40304580 : 0x402c4580, effect)
+        if ok:
+            node.effect = half[1] as int
+            _ev_nodes.Set(i, node)
+            ok = _play(node, 1)
+        end
+        mem.Free(effect)
+        ret ok
+    end
+end

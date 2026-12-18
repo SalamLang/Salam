@@ -81,6 +81,10 @@ end
   and `salam test` prints a warning with its name, file, line and the reason.
 - A test inside a top-level platform `if` (`if SALAM_OS_LINUX:`) runs when that
   branch is the one being compiled.
+- Only the tests written in the test file itself run. A `test_` function in a file
+  that it pulls in with `include` is not run, and `salam test` prints nothing about
+  it. Keep tests in their own `*_test.salam` file, or name the included file on the
+  command line: `salam test helper.salam`.
 - A unit test file may define `main` (see [Tests in the same file](#tests-in-the-same-file));
   the runner renames it in the copy it compiles and calls the tests from its own.
 - A test may be declared `throw`; an error it throws fails it (see Failures).
@@ -340,9 +344,10 @@ Every run remembers its failures, per working directory, in a small file under
 the system temporary directory. `salam test --rerun-failed` runs only those
 tests, and says so when the last run had none. When a recorded test is no
 longer in its file, for example after a rename, the whole file runs. When the
-file is gone or has no tests left, the normal selection runs. A failure stays
-recorded until a run in which it passes, and a `--rerun-failed` that runs
-nothing ends with exit code 1.
+file is gone or has no tests left, the normal selection runs. `--rerun-failed`
+keeps a failure recorded until it passes, and one that runs nothing ends with
+exit code 1. Any other run replaces the record with its own failures, so after
+`salam test one_test.salam` the failures of the other files are forgotten.
 
 ## Order and repetition
 
@@ -873,7 +878,8 @@ and `--bench` are refused.
 - `0`: every selected test passed. Skipped files and tests do not fail the run,
   and a run in which all of them were skipped says so without a `PASS` line.
   `salam test` without arguments in a directory without test files says that it
-  found none and also ends with `0`.
+  found none and also ends with `0`. So does `salam test` without a path or a
+  filter when every test is in a platform `if` that is not active here.
 - `1`: at least one test failed, a file named by `--report` or `--cover-out`
   could not be written, or there was nothing to run: a named file or directory
   holds no test, `--run` (`--run=parent/sub` included), `--fuzz`, `--bench` or

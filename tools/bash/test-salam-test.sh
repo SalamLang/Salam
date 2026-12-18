@@ -218,6 +218,7 @@ step test bench
 stepb test bench --bench
 stepb test bench --bench --run=nothing_like_this
 stepb test bench --bench --benchtime=20ms --count=2
+stepb test bench/add_test.salam:2
 step test bench --bench --benchtime=soon
 mkdir prop
 printf 'func test_prop():\n    testing.Property("always false", 20, (_k: int):\n        ret testing.GenInt(0, 9) > 100\n    end)\nend\n' >prop/prop_test.salam

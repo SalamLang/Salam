@@ -583,7 +583,8 @@ yields a value is the value of that arm and is not counted.
 Still not freed: results of a `throw` function that returns a borrowed string on
 some path, calls through function values that are parameters, fields or
 reassigned, a partly new `match` whose local is also stored or returned, and a `str` passed by
-reference to a function that does not assign it first on every path. A function
+reference to a function that does not assign it first on every path, unless that function is in the
+"owned in, owned out" class (see "Out parameters"). A function
 assigns it first when the first statement that names it is a plain assignment of
 a new string, or an `if` chain with an `else` where every branch does that, with
 no `ret` before it and no condition reading it.
@@ -609,7 +610,46 @@ function (not `throw`) whose first use of the parameter is an unconditional
 strings to it afterwards. A local or a parameter does not count as a new string
 here, even when it holds one. The call must be a statement of its own that names
 the local once. The caller frees the old value before the call and owns the new
-one after it. Any other callee keeps today's behavior.
+one after it.
+
+A callee that reads the old value, or assigns the parameter on some paths only,
+belongs to a second class, "owned in, owned out" (`sema_ownio.salam`). The
+caller always hands over a buffer it owns and owns whatever comes back:
+
+```
+if not __own12: s = s + "" end
+maybe_set(s, i)
+__own12 = true
+```
+
+and the callee frees the old buffer at each assignment, after the new value is
+built, and copies a value it only borrows (a literal, another parameter, a
+global, a field):
+
+```
+__io40 := out + "." + i
+free(out)
+out = __io40
+```
+
+The contract only holds when every call site follows it, so a function joins
+the class only when all of these are proven, and otherwise nothing changes:
+
+- it is a private function of user code, not a method, `throw`, server or
+  generic function, and its name appears nowhere except as the callee of calls
+  the compiler resolved (no `&name`, no function value, no generic body);
+- in the callee, the parameter is only read, assigned in a plain statement, or
+  passed on to a function of the same class. Copying it to another name,
+  storing or returning it, capturing it, or an `each`, `switch` or `match` over
+  it turns the class off, and so does assigning another local to it;
+- each call is a statement of its own that names the argument once, outside
+  lambdas and `match` arms, and the argument is a managed `mut` local (see
+  "Reassigned string locals") or the caller's own parameter of this class.
+
+One call site that passes a global, a field or an element keeps the function on
+the old behavior. The pass runs after all other rewrites and removes functions
+from the class until nothing changes, so recursion is handled. Any other callee
+keeps today's behavior.
 
 ### Errors caught from std
 

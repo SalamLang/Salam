@@ -1,0 +1,190 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package app
+
+import fs
+import os
+import os.platform
+import os.process
+import os.user
+import str
+
+func is_jdk21(dir: str): bool:
+    release := dir + "/release"
+    if dir.Len() == 0 or not IsFile(dir + "/bin/" + ExeName("javac")) or not IsFile(release):
+        ret false
+    end
+    ret str.Contains(os.ReadFile(release), `JAVA_VERSION="21`)
+end
+
+func mac_java(): str:
+    if not platform.IsMac() or not IsFile("/usr/libexec/java_home"):
+        ret ""
+    end
+    run := Capture("/usr/libexec/java_home", Args(["-v", "21"]))
+    ret run.started and run.status.Success() ? str.Trim(run.stdout) : ""
+end
+
+func find_jdk(): str:
+    home := Local(user.HomeDir())
+    each dir in [
+        mac_java(), "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home",
+        "/usr/local/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home", newest(
+            "/usr/lib/jvm", "java-21-openjdk"
+        ), newest("/usr/lib/jvm", "jdk-21"), newest(
+            "C:/Program Files/Java", "jdk-21"
+        ), "C:/Program Files/Android/Android Studio/jbr",
+        "/Applications/Android Studio.app/Contents/jbr/Contents/Home", home +
+            "/Applications/Android Studio.app/Contents/jbr/Contents/Home", home +
+            "/android-studio/jbr", "/opt/android-studio/jbr", "/snap/android-studio/current/jbr"
+    ]:
+        if is_jdk21(dir):
+            ret dir
+        end
+    end
+    ret ""
+end
+
+func java_env(sdk: str): HashMap<str, str>:
+    mut env := HashMap {} as HashMap<str, str>
+    env.Put("ANDROID_HOME", sdk)
+    given := Local(os.Env("JAVA_HOME"))
+    if given.Len() > 0:
+        if not IsFile(given + "/bin/" + ExeName("java")):
+            Stop(1, "JAVA_HOME (" + given + ") has no bin/java; point it at a JDK 21")
+        end
+        ret env
+    end
+    found := find_jdk()
+    if found.Len() > 0:
+        env.Put("JAVA_HOME", found)
+    else OnPath("java").Len() == 0:
+        Stop(
+            1,
+            "no JDK found; install JDK 21 (on macOS: brew install openjdk@21, or install Android Studio) or set JAVA_HOME to it"
+        )
+    end
+    ret env
+end
+
+func property(args &: Vector<str>, name: str, value: str):
+    if value.Len() > 0:
+        args.Push("-P" + name + "=" + value)
+    end
+end
+
+func gradle_args(job: Job): Vector<str>:
+    task := job.Has(
+        "aab"
+    ) ? "bundleRelease" : job.Has("release") ? "assembleRelease" : "assembleDebug"
+    mut args := Args(["--no-daemon", "-q", task])
+    property(args, "appId", job.Get("id"))
+    property(args, "appName", job.Get("name"))
+    if job.Has("split"):
+        property(args, "splitAbis", job.Get("abi"))
+    end
+    property(args, "appVersion", job.Get("version"))
+    property(args, "appVersionCode", job.Get("build"))
+    property(args, "minSdkVersion", job.Get("min-sdk"))
+    property(args, "targetSdkVersion", job.Get("target-sdk"))
+    if job.Has("keystore"):
+        property(args, "storeFile", Full(job.Get("keystore")))
+        property(args, "storePassword", job.Get("keystore-pass"))
+        property(args, "keyAlias", job.Get("key-alias"))
+        property(
+            args, "keyPassword", job.Has("key-pass") ? job.Get("key-pass") : job.Get("keystore-pass")
+        )
+    end
+    ret args
+end
+
+func outputs(dir: str, ending: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    if not os.IsDir(dir):
+        ret out
+    end
+    each kind in apk.SortedList(dir):
+        each name in apk.SortedList(dir + "/" + kind):
+            if str.EndsWith(name, ending):
+                out.Push(dir + "/" + kind + "/" + name)
+            end
+        end
+    end
+    ret out
+end
+
+func split_name(path: str): str:
+    mut name := str.TrimSuffix(
+        path.Substr(str.LastIndex(path, "/") + 1, path.Len() - str.LastIndex(path, "/") - 1),
+        ".apk"
+    )
+    name = str.TrimPrefix(name, "app-")
+    each ending in ["-unsigned", "-debug", "-release"]:
+        name = str.TrimSuffix(name, ending)
+    end
+    ret name
+end
+
+func GradleWrapper(c: Chain, project: str):
+    MakeDir(project + "/gradle/wrapper")
+    each name in [
+        "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties", "gradlew",
+        "gradlew.bat"
+    ]:
+        if IsFile(c.root + "/android/" + name):
+            CopyFile(c.root + "/android/" + name, project + "/" + name)
+        end
+    end
+    _mode := fs.Chmod(project + "/gradlew", 493)
+end
+
+func GradlePack(c: Chain, job: Job, out: str):
+    project := out + "/project"
+    mut args := gradle_args(job)
+    if platform.IsWindows():
+        args.Insert(0, "gradlew.bat")
+        args.Insert(0, "/c")
+        Call("cmd", args, project, java_env(c.sdk))
+    else:
+        args.Insert(0, "gradlew")
+        Call("sh", args, project, java_env(c.sdk))
+    end
+    built := project + "/app/build/outputs"
+    kind := job.Has("aab") ? "aab" : "apk"
+    files := outputs(built + (job.Has("aab") ? "/bundle" : "/apk"), "." + kind)
+    if files.Len() == 0:
+        Stop(1, "Gradle produced no " + str.Upper(kind))
+    end
+    if job.Has("split") and not job.Has("aab"):
+        each path in files:
+            SaveApk(path, out + "/app-" + split_name(path) + ".apk")
+        end
+        ret
+    end
+    if job.Has("aab"):
+        CopyFile(files.Get(0), out + "/app.aab")
+        println "aab: " + out + "/app.aab"
+        ret
+    end
+    SaveApk(files.Get(0), out + "/app.apk")
+end
+
+func SaveApk(from: str, dest: str):
+    CopyFile(from, dest)
+    ShowApk(dest)
+end
+
+func ShowApk(path: str):
+    println "apk: " + path + " " + SizeText(path)
+end

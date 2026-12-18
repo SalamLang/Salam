@@ -27,6 +27,9 @@ func main:
         println e.kind, e.code, e.message
     end
 end</code></pre>
+<h2 id="guide-later">Calling without waiting</h2>
+<p><code>Call</code> waits for its reply. In a window or a loop use <code>CallLater</code> instead: it sends the call, returns at once, and gives the result to a handler later. There is no thread behind it. Keep calling <code>Dispatch</code>, because that is where the handler runs.</p>
+<ul><li><strong>Exactly once.</strong> Every handler runs one time, with the answer, the error reply or the time limit. <code>ok</code> is true for an answer. An error reply has the D-Bus name in <code>error_name</code>. When nothing came in time, <code>error_name</code> is empty and <code>kind</code> is <code>Timeout</code>.</li><li><strong>Closing.</strong> When you call <code>Close</code>, or the connection is lost, the open handlers run once with the kind <code>Unavailable</code> and an empty <code>error_name</code>, so they can free their own state. After a lost connection this happens in the next <code>Next</code>, <code>Dispatch</code> or <code>Close</code>.</li><li><strong>Where handlers run.</strong> Only inside <code>Next</code>, <code>Dispatch</code> and <code>Close</code>. An answer that arrives during a blocking <code>Call</code> is kept and delivered, in order with the signals, by the next <code>Dispatch</code>. A handler may call <code>CallLater</code>, <code>Send</code>, <code>Call</code> and <code>Close</code>.</li><li><strong>Time limits.</strong> They also fire when no message arrives: <code>Next</code> and <code>Dispatch</code> wake up for the nearest one. A late answer is dropped. An answer that arrived in time counts, even if you dispatch after the limit.</li><li><strong>Who may answer.</strong> Only the serial that was asked counts, and when the destination is a unique name such as <code>:1.9</code>, only that sender.</li><li><strong>Memory.</strong> The arguments stay yours, as with <code>Call</code>. The texts and values in an <code>Answer</code> are freed after the handler returns, so copy what you want to keep.</li></ul>
 <h2 id="guide-signals">Listening to signals in a loop</h2>
 <p>Ask the bus for the signals you want with <code>AddMatch</code>, then either read them one by one with <code>Next</code> or give handlers to <code>OnSignal</code> and call <code>Dispatch</code>. A handler is a lambda; it captures by value, so keep shared state in a <code>mut</code> global.</p>
 <pre class="code"><code>import os.dbus
@@ -72,6 +75,8 @@ doc.reply_exists = <code>RequestName</code> answer: the name is taken and the re
 ex.reply_exists = -
 doc.reply_already_owner = <code>RequestName</code> answer: this connection already owned the name.
 ex.reply_already_owner = -
+doc.max_open_calls = How many calls made with <code>CallLater</code> can be open at once on one connection.
+ex.max_open_calls = os-dbus-CallLater
 doc.bus_name = The name of the bus itself, <code>org.freedesktop.DBus</code>.
 ex.bus_name = os-dbus-SessionBus
 doc.bus_path = The object path of the bus itself, <code>/org/freedesktop/DBus</code>.
@@ -173,6 +178,20 @@ doc.Message.NoReplyExpected = True when the sender asked for no reply.
 ex.Message.NoReplyExpected = -
 doc.Message.Is = True when the message has this interface and member.
 ex.Message.Is = -
+doc.Answer = What the handler of <code>CallLater</code> gets: the answer, an error reply, a time limit or a closed connection. Its texts and values are freed after the handler returns.
+ex.Answer = os-dbus-CallLater
+doc.Answer.ok = True when the service answered, false for an error reply, a time limit or a closed connection.
+ex.Answer.ok = os-dbus-CallLater
+doc.Answer.kind = When <code>ok</code> is false: the nearest kind of the error reply, <code>Timeout</code> for the time limit, <code>Unavailable</code> for a closed connection. An error reply can have these kinds too; then <code>error_name</code> is not empty.
+ex.Answer.kind = os-dbus-CallLater
+doc.Answer.error_name = The D-Bus error name of an error reply. Empty in every other case.
+ex.Answer.error_name = os-dbus-CallLater
+doc.Answer.message = The text of the error.
+ex.Answer.message = -
+doc.Answer.serial = The number <code>CallLater</code> returned for this call.
+ex.Answer.serial = -
+doc.Answer.values = The values of the reply.
+ex.Answer.values = os-dbus-CallLater
 doc.Reply = What a method handler of an exported object returns: values, or an error. Build it with <code>Return</code> or <code>Fail</code>.
 ex.Reply = os-dbus-Export
 doc.Reply.values = The values of a successful reply.
@@ -285,7 +304,7 @@ doc.Bus.Pending = How many signals have arrived and wait for <code>Next</code> o
 ex.Bus.Pending = -
 doc.Bus.Dial = Connects to one address, logs in with the user id (SASL EXTERNAL) and says <code>Hello</code>.
 ex.Bus.Dial = -
-doc.Bus.Close = Closes the connection, drops waiting messages and frees <code>unique_name</code> and <code>guid</code>: copy them first if you still need them.
+doc.Bus.Close = Closes the connection, drops waiting messages and frees <code>unique_name</code> and <code>guid</code>: copy them first if you still need them. It also forgets the exported methods and the signal handlers.
 ex.Bus.Close = os-dbus-SessionBus
 doc.Bus.Send = Sends a message without waiting and returns its serial.
 ex.Bus.Send = -
@@ -293,6 +312,10 @@ doc.Bus.CallMessage = Sends a call and waits up to <code>timeout_ms</code> for i
 ex.Bus.CallMessage = -
 doc.Bus.Call = Calls a method and returns the values of the reply. Throws like <code>CallMessage</code>: <code>NotFound</code> for an unknown service, object or method, <code>PermissionDenied</code>, <code>Timeout</code>, or <code>Unavailable</code> when the connection is gone. The arguments stay yours and the result becomes yours: free both with <code>FreeValues</code>.
 ex.Bus.Call = os-dbus-SessionBus
+doc.Bus.CallLater = Sends a call without waiting and returns its serial. <code>handler</code> runs exactly once, inside <code>Next</code>, <code>Dispatch</code> or <code>Close</code>: with the answer, the error reply, the time limit (<code>timeout_ms</code>, negative for none) or the closed connection. Throws <code>Unavailable</code> when the connection is closed, or with the code <code>dbus.open_calls</code> when <code>max_open_calls</code> are open; the handler does not run then.
+ex.Bus.CallLater = os-dbus-CallLater
+doc.Bus.OpenCalls = How many calls made with <code>CallLater</code> have not been given to their handler yet.
+ex.Bus.OpenCalls = os-dbus-CallLater
 doc.Bus.Emit = Sends a signal from an object path.
 ex.Bus.Emit = -
 doc.Bus.GetProperty = Reads one property with <code>org.freedesktop.DBus.Properties.Get</code> and returns the value inside the variant. It is yours: free it with <code>FreeValue</code>.

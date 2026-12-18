@@ -88,6 +88,11 @@ end
   that file is part of the same run, when the tests call the function themselves, or
   when the file belongs to the standard library or an installed package. The warning
   goes to standard error and does not change the exit code.
+- A package folder (`calc/calc.salam` and the files beside it) can hold its own
+  tests. `calc/calc_test.salam` starts with `include calc "calc.salam"` and tests
+  the public functions. It is not part of the package, so a program that includes
+  the package is built without it. A file named like a test joins the package only
+  when its first line is the package's own `package calc`.
 - A unit test file may define `main` (see [Tests in the same file](#tests-in-the-same-file));
   the runner renames it in the copy it compiles and calls the tests from its own.
 - A test may be declared `throw`; an error it throws fails it (see Failures).

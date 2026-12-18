@@ -51,6 +51,14 @@ struct _Sub:
     pub handler: func (Message)
 end
 
+struct _Later:
+    pub serial: u32 = 0
+    pub deadline: i64 = -1
+    pub sender: str = ""
+    pub answered: bool = false
+    pub handler: func (Answer)
+end
+
 @en "Bus"
 @fa "گذرگاه"
 pub struct Bus:
@@ -70,6 +78,7 @@ pub struct Bus:
     queue: Vector<Message> = Vector {}
     exports: Vector<_Export> = Vector {}
     subs: Vector<_Sub> = Vector {}
+    later: Vector<_Later> = Vector {}
 
     @en "IsOpen"
     @fa "باز است"
@@ -209,12 +218,15 @@ pub struct Bus:
         mut m := Message {
             kind = MessageKind.MethodReturn, reply_serial = call.serial, destination = call.sender
         }
+        mut reason := Vector {} as Vector<Value>
+        defer reason.Free()
         if reply.error_name != "":
             m.kind = MessageKind.ErrorReply
             m.error_name = reply.error_name
             if reply.error_message != "":
-                m.body.Push(Value { sig = "s", s = reply.error_message })
+                reason.Push(Value { sig = "s", s = reply.error_message })
             end
+            m.body = reason
         else:
             m.body = reply.values
         end
@@ -225,8 +237,11 @@ pub struct Bus:
         catch e:
             m.kind = MessageKind.ErrorReply
             m.error_name = "org.freedesktop.DBus.Error.Failed"
-            m.body = Vector {} as Vector<Value>
-            m.body.Push(Value { sig = "s", s = e.message })
+            defer e.Release()
+            mut failed := Vector {} as Vector<Value>
+            defer failed.Free()
+            failed.Push(Value { sig = "s", s = e.message })
+            m.body = failed
             data = try EncodeMessage(m)
         end
         defer data.Free()
@@ -243,7 +258,7 @@ pub struct Bus:
         defer ifaces.Free()
         mut children := Vector {} as Vector<str>
         defer children.Free()
-        prefix := path == "/" ? "/" : path + "/"
+        below := path == "/" ? 1 : path.Len() + 1
         each ex in this.exports:
             if ex.path == path:
                 mut seen := false
@@ -255,17 +270,21 @@ pub struct Bus:
                 if not seen:
                     ifaces.Push(ex.iface)
                 end
-            else ex.path.StartsWith(prefix):
-                rest := ex.path.Substr(prefix.Len(), ex.path.Len() - prefix.Len())
-                cut := rest.Find("/")
-                child := cut < 0 ? rest : rest.Substr(0, cut)
+            else ex.path.StartsWith(path) and (path == "/" or (ex.path.Len() > below and ex.path[below - 1] == '/')):
+                mut stop := below
+                until stop < ex.path.Len() and ex.path[stop] != '/':
+                    stop++
+                end
+                child := ex.path.Substr(below, stop - below)
                 mut seen := false
                 each name in children:
                     if name == child:
                         seen = true
                     end
                 end
-                if not seen:
+                if seen:
+                    mem.Free(child as void*)
+                else:
                     children.Push(child)
                 end
             end
@@ -275,21 +294,36 @@ pub struct Bus:
             "  <interface name=\"org.freedesktop.DBus.Introspectable\">\n    <method name=\"Introspect\">\n      <arg name=\"xml_data\" type=\"s\" direction=\"out\"/>\n    </method>\n  </interface>\n  <interface name=\"org.freedesktop.DBus.Peer\">\n    <method name=\"Ping\"/>\n  </interface>\n"
         )
         each name in ifaces:
-            str.BufAppend(sb, "  <interface name=\"" + name + "\">\n")
+            str.BufAppend(sb, "  <interface name=\"")
+            str.BufAppend(sb, name)
+            str.BufAppend(sb, "\">\n")
             each ex in this.exports:
                 if ex.path == path and ex.iface == name:
-                    str.BufAppend(sb, "    <method name=\"" + ex.member + "\"/>\n")
+                    str.BufAppend(sb, "    <method name=\"")
+                    str.BufAppend(sb, ex.member)
+                    str.BufAppend(sb, "\"/>\n")
                 end
             end
             str.BufAppend(sb, "  </interface>\n")
         end
         each child in children:
-            str.BufAppend(sb, "  <node name=\"" + child + "\"/>\n")
+            str.BufAppend(sb, "  <node name=\"")
+            str.BufAppend(sb, child)
+            str.BufAppend(sb, "\"/>\n")
+            mem.Free(child as void*)
         end
         str.BufAppend(sb, "</node>\n")
         out := str.BufStr(sb)
         str.BufFree(sb)
         ret out
+    end
+
+    mut func _drop_export(i: int):
+        ex := this.exports.Get(i)
+        this.exports.RemoveAt(i)
+        mem.Free(ex.path as void*)
+        mem.Free(ex.iface as void*)
+        mem.Free(ex.member as void*)
     end
 
     mut func _handle_call(m: Message) throw:
@@ -299,11 +333,11 @@ pub struct Bus:
         end
         if m.iface == introspectable_interface and m.member == "Introspect":
             xml := this._introspect(m.path)
+            defer mem.Free(xml as void*)
             mut r := Reply {}
+            defer r.values.Free()
             r.values.Push(Value { sig = "s", s = xml })
             try this._reply(m, r)
-            r.values.Free()
-            mem.Free(xml as void*)
             ret
         end
         mut known_path := false
@@ -316,19 +350,21 @@ pub struct Bus:
                 end
             end
         end
+        mut sb := str.NewBuilder()
         if known_path:
-            try this._reply(
-                m,
-                Fail(
-                    "org.freedesktop.DBus.Error.UnknownMethod",
-                    "no method " + m.member + " on interface " + m.iface
-                )
-            )
+            str.BufAppend(sb, "no method ")
+            str.BufAppend(sb, m.member)
+            str.BufAppend(sb, " on interface ")
+            str.BufAppend(sb, m.iface)
         else:
-            try this._reply(
-                m, Fail("org.freedesktop.DBus.Error.UnknownObject", "no object at path " + m.path)
-            )
+            str.BufAppend(sb, "no object at path ")
+            str.BufAppend(sb, m.path)
         end
+        text := str.BufStr(sb)
+        str.BufFree(sb)
+        defer mem.Free(text as void*)
+        name := known_path ? "org.freedesktop.DBus.Error.UnknownMethod" : "org.freedesktop.DBus.Error.UnknownObject"
+        try this._reply(m, Reply { error_name = name, error_message = text })
     end
 
     mut func _incoming(timeout_ms: int, want_reply: u32): Message throw:
@@ -355,7 +391,12 @@ pub struct Bus:
             end
             switch m.kind:
                 MessageKind.MethodCall:
-                    try this._handle_call(m)
+                    try:
+                        try this._handle_call(m)
+                    catch e:
+                        FreeMessage(m)
+                        throw e
+                    end
                     FreeMessage(m)
                     break
                 end
@@ -363,23 +404,137 @@ pub struct Bus:
                     if want_reply == (0 as u32):
                         ret m
                     end
-                    if this.queue.Len() >= _MAX_QUEUED:
-                        mut oldest := this.queue.Get(0)
-                        this.queue.RemoveAt(0)
-                        FreeMessage(oldest)
-                    end
-                    this.queue.Push(m)
+                    this._keep(m)
                     break
                 end
                 else:
                     if want_reply != (0 as u32) and m.reply_serial == want_reply:
                         ret m
                     end
-                    FreeMessage(m)
+                    if not this._claims(m):
+                        FreeMessage(m)
+                    else want_reply == (0 as u32):
+                        ret m
+                    else:
+                        this._keep(m)
+                    end
                 end
             end
         end
         ret Message {}
+    end
+
+    mut func _keep(m: Message):
+        if this.queue.Len() >= _MAX_QUEUED:
+            repeat this.queue.Len() in i:
+                mut oldest := this.queue.Get(i)
+                if oldest.kind == MessageKind.Signal:
+                    this.queue.RemoveAt(i)
+                    FreeMessage(oldest)
+                    break
+                end
+            end
+        end
+        this.queue.Push(m)
+    end
+
+    mut func _claims(m: Message): bool:
+        repeat this.later.Len() in i:
+            mut w := this.later.Get(i)
+            if w.serial == m.reply_serial and not w.answered:
+                if w.sender != "" and w.sender != m.sender:
+                    ret false
+                end
+                w.answered = true
+                this.later.Set(i, w)
+                ret true
+            end
+        end
+        ret false
+    end
+
+    mut func _unwait(i: int): _Later:
+        w := this.later.Get(i)
+        this.later.RemoveAt(i)
+        if w.sender != "":
+            mem.Free(w.sender as void*)
+        end
+        ret w
+    end
+
+    mut func _deliver(m: Message):
+        mut a := Answer { serial = m.reply_serial }
+        if m.kind == MessageKind.MethodReturn:
+            a.ok = true
+            a.values = m.body
+        else:
+            a.kind = _error_kind(m.error_name)
+            a.error_name = m.error_name
+            a.message = m.error_name
+            if m.body.Len() > 0 and m.body.Get(0).sig == "s":
+                a.message = m.body.Get(0).s
+            end
+        end
+        repeat this.later.Len() in i:
+            if this.later.Get(i).serial == m.reply_serial:
+                w := this._unwait(i)
+                w.handler(a)
+                ret
+            end
+        end
+    end
+
+    mut func _expire():
+        now := time.MonoMillis()
+        mut due := Vector {} as Vector<_Later>
+        defer due.Free()
+        mut i := 0
+        until i < this.later.Len():
+            w := this.later.Get(i)
+            if w.deadline >= 0 and w.deadline <= now and not w.answered:
+                due.Push(this._unwait(i))
+            else:
+                i++
+            end
+        end
+        each w in due:
+            w.handler(
+                Answer { serial = w.serial, kind = ErrorKind.Timeout, message = "no answer in time" }
+            )
+        end
+    end
+
+    mut func _abandon():
+        mut open := Vector {} as Vector<_Later>
+        defer open.Free()
+        until this.later.Len() > 0:
+            open.Push(this._unwait(0))
+        end
+        this.later.Free()
+        this.later = Vector {} as Vector<_Later>
+        each w in open:
+            w.handler(
+                Answer {
+                    serial = w.serial,
+                    kind = ErrorKind.Unavailable,
+                    message = "the bus connection is closed"
+                }
+            )
+        end
+    end
+
+    func _until_due(): i64:
+        mut least := -1 as i64
+        each w in this.later:
+            if w.deadline >= 0 and not w.answered and (least < 0 or w.deadline < least):
+                least = w.deadline
+            end
+        end
+        if least < 0:
+            ret -1
+        end
+        left := least - time.MonoMillis()
+        ret left > 0 ? left : 0
     end
 
     @en "Dial"
@@ -446,6 +601,19 @@ pub struct Bus:
             mem.Free(this.guid as void*)
             this.guid = ""
         end
+        until this.exports.Len() > 0:
+            this._drop_export(0)
+        end
+        this.exports.Free()
+        this.exports = Vector {} as Vector<_Export>
+        repeat this.subs.Len() in i:
+            sub := this.subs.Get(i)
+            mem.Free(sub.iface as void*)
+            mem.Free(sub.member as void*)
+        end
+        this.subs.Free()
+        this.subs = Vector {} as Vector<_Sub>
+        this._abandon()
     end
 
     @en "Send"
@@ -507,6 +675,49 @@ pub struct Bus:
         reply.body = Vector {} as Vector<Value>
         FreeMessage(reply)
         ret body
+    end
+
+    @en "CallLater"
+    @fa "فراخوان بی انتظار"
+    pub mut func CallLater(
+        destination: str,
+        path: str,
+        iface: str,
+        member: str,
+        args: Vector<Value>,
+        timeout_ms: int,
+        handler: func (Answer)
+    ): u32 throw:
+        if this.later.Len() >= max_open_calls:
+            throw Error.New(ErrorKind.Unavailable, "too many open calls").WithCode("dbus.open_calls").Wrap(
+                "dbus"
+            )
+        end
+        serial := try this.Send(
+            Message {
+                kind = MessageKind.MethodCall,
+                destination = destination,
+                path = path,
+                iface = iface,
+                member = member,
+                body = args
+            }
+        )
+        this.later.Push(
+            _Later {
+                serial = serial,
+                deadline = timeout_ms < 0 ? -1 as i64 : time.MonoMillis() + (timeout_ms as i64),
+                sender = destination.StartsWith(":") ? str.Clone(destination) : "",
+                handler = handler
+            }
+        )
+        ret serial
+    end
+
+    @en "OpenCalls"
+    @fa "تعداد درخواست باز"
+    pub func OpenCalls(): int:
+        ret this.later.Len()
     end
 
     @en "Emit"
@@ -646,7 +857,7 @@ pub struct Bus:
         mut i := 0
         until i < this.exports.Len():
             if this.exports.Get(i).path == path:
-                this.exports.RemoveAt(i)
+                this._drop_export(i)
                 removed++
             else:
                 i++
@@ -666,12 +877,50 @@ pub struct Bus:
     @en "Next"
     @fa "پیام بعدی"
     pub mut func Next(timeout_ms: int): Message throw:
+        deadline := time.MonoMillis() + (timeout_ms as i64)
+        mut given := 0
+        until true:
+            left := deadline - time.MonoMillis()
+            mut m := try this._next(timeout_ms < 0 ? -1 as i64 : (left > 0 ? left : 0 as i64))
+            if m.kind == MessageKind.MethodReturn or m.kind == MessageKind.ErrorReply:
+                this._deliver(m)
+                FreeMessage(m)
+                given++
+                this._expire()
+                if this.fd < 0 or (
+                    timeout_ms >= 0 and given >= max_open_calls and time.MonoMillis() >= deadline
+                ):
+                    ret Message {}
+                end
+                continue
+            end
+            this._expire()
+            if this.fd < 0 or m.kind != MessageKind.Invalid or (timeout_ms >= 0 and time.MonoMillis() >= deadline):
+                ret m
+            end
+        end
+        ret Message {}
+    end
+
+    mut func _next(left: i64): Message throw:
         if this.queue.Len() > 0:
             m := this.queue.Get(0)
             this.queue.RemoveAt(0)
             ret m
         end
-        ret try this._incoming(timeout_ms, 0)
+        due := this._until_due()
+        mut wait := left
+        if due >= 0 and (wait < 0 or due < wait):
+            wait = due
+        end
+        try:
+            ret try this._incoming(wait as int, 0)
+        catch e:
+            if this.fd < 0:
+                this._abandon()
+            end
+            throw e
+        end
     end
 
     @en "Dispatch"
@@ -684,7 +933,10 @@ pub struct Bus:
             if m.kind == MessageKind.Invalid:
                 break
             end
-            each sub in this.subs:
+            mut i := 0
+            until i < this.subs.Len():
+                sub := this.subs.Get(i)
+                i++
                 if (sub.iface == "" or sub.iface == m.iface) and (sub.member == "" or sub.member == m.member):
                     sub.handler(m)
                     count++
@@ -801,18 +1053,26 @@ func _open(addresses: Vector<Address>, what: str): Bus throw:
     throw Error.New(ErrorKind.Unavailable, "no " + what + " bus answered").OwnMessage().Wrap("dbus")
 end
 
-func _open_text(text: str, what: str, owned: bool): Bus throw:
+func _parsed(text: str): Vector<Address> throw:
     if not _os_supported():
         throw Error.New(
             ErrorKind.Unsupported, "D-Bus is only available on Linux desktops"
         ).WithCode("dbus.unsupported").Wrap("dbus")
     end
-    addresses := ParseAddress(text)
+    ret ParseAddress(text)
+end
+
+func _open_parsed(addresses: Vector<Address>, what: str): Bus throw:
     defer _free_addresses(addresses)
-    if owned and text != "":
+    ret try _open(addresses, what)
+end
+
+func _open_known(text: str, what: str): Bus throw:
+    addresses := try _parsed(text)
+    if text != "":
         mem.Free(text as void*)
     end
-    ret try _open(addresses, what)
+    ret try _open_parsed(addresses, what)
 end
 
 func _free_strs(items: Vector<str>):
@@ -904,19 +1164,19 @@ end
 @en "Open"
 @fa "باز کردن"
 pub func Open(address: str): Bus throw:
-    ret try _open_text(address, "requested", false)
+    ret try _open_parsed(try _parsed(address), "requested")
 end
 
 @en "SessionBus"
 @fa "گذرگاه نشست"
 pub func SessionBus(): Bus throw:
-    ret try _open_text(SessionAddress(), "session", true)
+    ret try _open_known(SessionAddress(), "session")
 end
 
 @en "SystemBus"
 @fa "گذرگاه سیستم"
 pub func SystemBus(): Bus throw:
-    ret try _open_text(SystemAddress(), "system", true)
+    ret try _open_known(SystemAddress(), "system")
 end
 
 @en "SignalRule"

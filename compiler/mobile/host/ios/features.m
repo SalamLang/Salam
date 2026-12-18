@@ -8,3 +8,4 @@
 #include "feature_location.m"
 #include "feature_media.m"
 #include "feature_sensor.m"
+#include "feature_session.m"

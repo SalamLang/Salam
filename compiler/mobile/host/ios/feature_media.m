@@ -8,6 +8,10 @@
 
 static NSMutableDictionary<NSNumber *, SalamMedia *> *media_open_players;
 
+#if SALAM_HOST_SESSION
+int salam_host_session_alive(void);
+#endif
+
 static void media_post(int kind)
 {
     salam_host_post(SALAM_EV_DEVICE, kind, 0, 0, 0, 0, NULL);
@@ -88,6 +92,13 @@ static void media_take_sound(void)
               by:^(NSNotification *note) {
                   [me apply];
               }];
+#if SALAM_HOST_SESSION
+    [self watch:UIApplicationDidEnterBackgroundNotification
+              of:nil
+              by:^(NSNotification *note) {
+                  [me leaveFront];
+              }];
+#endif
     [self watch:AVAudioSessionInterruptionNotification
               of:nil
               by:^(NSNotification *note) {
@@ -259,6 +270,16 @@ static void media_take_sound(void)
         [player pause];
     }
 }
+
+#if SALAM_HOST_SESSION
+/* The app may play in the background, but only while a session of device.mediasession runs. */
+- (void)leaveFront
+{
+    if (!salam_host_session_alive()) {
+        [player pause];
+    }
+}
+#endif
 
 - (void)seek:(double)seconds
 {

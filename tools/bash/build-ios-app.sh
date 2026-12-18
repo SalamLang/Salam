@@ -487,10 +487,18 @@ if uses_host_call salam_host_gamepad_start; then
         ;;
     esac
 fi
+BACKGROUND_KEYS=
 MEDIA=0
 if uses_host_call salam_host_media_open; then
     MEDIA=1
     HOST_DEFS="$HOST_DEFS -DSALAM_HOST_MEDIA=1"
+fi
+if uses_host_call salam_host_session_start; then
+    HOST_DEFS="$HOST_DEFS -DSALAM_HOST_SESSION=1"
+    HOST_LIBS="$HOST_LIBS -framework MediaPlayer"
+    HOST_FWS="$HOST_FWS MediaPlayer"
+    BACKGROUND_KEYS='
+    <key>UIBackgroundModes</key><array><string>audio</string></array>'
 fi
 CAMERA=0
 for call in supported list open close state torch seq read; do
@@ -738,7 +746,7 @@ cat >"$OUT/App.app/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key><string>${VERSION:-1.0}</string>
     <key>CFBundleVersion</key><string>${BUILDNUM:-1}</string>
     <key>MinimumOSVersion</key><string>$MINIOS</string>
-    $LAUNCH_KEYS$USAGE_KEYS$URL_TYPES$SCENE_KEYS
+    $LAUNCH_KEYS$USAGE_KEYS$URL_TYPES$SCENE_KEYS$BACKGROUND_KEYS
     <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
     <key>CFBundleSupportedPlatforms</key><array><string>$PLATFORM</string></array>$CAPS
     <key>UISupportedInterfaceOrientations</key>

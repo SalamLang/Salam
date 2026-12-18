@@ -33,7 +33,7 @@ object Speech {
     private var ear = 0
     private var earState = 0
     private val texts = StringBuilder()
-    private const val ASK = 4242
+    private const val ASK = 4244
     private var waiting: Pair<Int, String>? = null
 
     private external fun nativeChanged(kind: Int)
@@ -150,9 +150,10 @@ object Speech {
         at = 0
         job = Job(no, text, language, voice, rate.toFloat(), pitch.toFloat(), volume.toFloat())
         sayState = 1
+        val mine = no
         main.post {
             open()
-            say()
+            synchronized(this) { if (mine == no) say() }
         }
         return true
     }
@@ -287,7 +288,7 @@ object Speech {
         if (Build.VERSION.SDK_INT >= 23 && activity.checkSelfPermission("android.permission.RECORD_AUDIO") != PackageManager.PERMISSION_GRANTED) {
             earState = 1
             waiting = ear to language
-            return Host.permRequest("microphone")
+            return Host.permRequest("microphone", ASK)
         }
         hear(ear, language)
         return true
@@ -301,7 +302,11 @@ object Speech {
         if (code != ASK) return
         waiting = null
         if (mine != ear || earState != 1) return
-        if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) hear(mine, language) else earTo(mine, 3)
+        when (results.firstOrNull()) {
+            PackageManager.PERMISSION_GRANTED -> hear(mine, language)
+            null -> earTo(mine, 4)
+            else -> earTo(mine, 3)
+        }
     }
 
     private fun hear(mine: Int, language: String) {

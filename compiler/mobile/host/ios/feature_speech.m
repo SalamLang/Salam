@@ -4,7 +4,7 @@
 #if SALAM_HOST_SPEECH
 #import <Speech/Speech.h>
 
-static int speech_say_state, speech_spoken, speech_broken, speech_ear_state, speech_ear, speech_begun;
+static _Atomic int speech_say_state, speech_spoken, speech_broken, speech_ear_state, speech_ear, speech_begun;
 
 @interface SalamSpeech : NSObject <AVSpeechSynthesizerDelegate>
 @property(nonatomic, strong) AVSpeechSynthesizer *synth;
@@ -201,7 +201,12 @@ static void speech_run(int mine, NSString *lang)
     }
     SFSpeechRecognizer *r = lang.length > 0 ? [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale localeWithLocaleIdentifier:lang]] : [[SFSpeechRecognizer alloc] init];
     AVAudioSession *session = [AVAudioSession sharedInstance];
-    if (r == nil || !r.available || ![session setCategory:AVAudioSessionCategoryPlayAndRecord mode:AVAudioSessionModeMeasurement options:AVAudioSessionCategoryOptionDefaultToSpeaker error:NULL] || ![session setActive:YES error:NULL]) {
+    if (r == nil || !r.available) {
+        speech_ear_to(mine, 4);
+        return;
+    }
+    if (![session setCategory:AVAudioSessionCategoryPlayAndRecord mode:AVAudioSessionModeMeasurement options:AVAudioSessionCategoryOptionDefaultToSpeaker error:NULL] || ![session setActive:YES error:NULL]) {
+        speech_release();
         speech_ear_to(mine, 4);
         return;
     }
@@ -210,6 +215,7 @@ static void speech_run(int mine, NSString *lang)
     AVAudioEngine *engine = [[AVAudioEngine alloc] init];
     AVAudioFormat *format = [engine.inputNode outputFormatForBus:0];
     if (format.sampleRate <= 0 || format.channelCount == 0) {
+        speech_release();
         speech_ear_to(mine, 4);
         return;
     }
@@ -259,15 +265,24 @@ int salam_host_speech_listen(const char *language)
     });
     int turn = mine;
     [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
-        [[AVAudioSession sharedInstance] requestRecordPermission:^(BOOL granted) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (!granted || status != SFSpeechRecognizerAuthorizationStatusAuthorized) {
-                    speech_ear_to(turn, 3);
-                } else {
-                    speech_run(turn, lang);
-                }
-            });
-        }];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (turn != speech_ear) {
+                return;
+            }
+            if (status != SFSpeechRecognizerAuthorizationStatusAuthorized) {
+                speech_ear_to(turn, 3);
+                return;
+            }
+            [[AVAudioSession sharedInstance] requestRecordPermission:^(BOOL granted) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!granted) {
+                        speech_ear_to(turn, 3);
+                    } else {
+                        speech_run(turn, lang);
+                    }
+                });
+            }];
+        });
     }];
     return 1;
 }

@@ -847,7 +847,9 @@ object Host {
     }
 
     @JvmStatic
-    fun permRequest(name: String): Boolean {
+    fun permRequest(name: String): Boolean = permRequest(name, 4242)
+
+    fun permRequest(name: String, code: Int): Boolean {
         val a = activity ?: return false
         val perms = androidPermissions(name)
         if (perms.isEmpty() || android.os.Build.VERSION.SDK_INT < 23) {
@@ -859,7 +861,7 @@ object Host {
             return true
         }
         pending = name
-        a.runOnUiThread { a.requestPermissions(perms.toTypedArray(), 4242) }
+        a.runOnUiThread { a.requestPermissions(perms.toTypedArray(), code) }
         return true
     }
 

@@ -623,6 +623,7 @@ func af_env_scan(
     fields &: Vector<AfField>,
     prefix: str,
     glob: str,
+    stay: str,
     edits &: Vector<AfEdit>
 ):
     if nid == 0:
@@ -653,8 +654,8 @@ func af_env_scan(
         end
         whole := af_span_text(f, nid)
         if hit and str.EndsWith(str.TrimRight(whole), ")"):
-            mut why := ""
-            name := af_add_field(fields, env, value, prefix, why)
+            mut why := stay
+            name := stay.Len() > 0 ? "" : af_add_field(fields, env, value, prefix, why)
             if name.Len() > 0:
                 edits.Push(AfEdit {
                     start = n.begin_index as int,
@@ -675,12 +676,12 @@ func af_env_scan(
             ret
         end
     end
-    af_env_scan(f, n.a, os_alias, helpers, fields, prefix, glob, edits)
-    af_env_scan(f, n.b, os_alias, helpers, fields, prefix, glob, edits)
-    af_env_scan(f, n.c, os_alias, helpers, fields, prefix, glob, edits)
-    af_env_scan(f, n.d, os_alias, helpers, fields, prefix, glob, edits)
+    af_env_scan(f, n.a, os_alias, helpers, fields, prefix, glob, stay, edits)
+    af_env_scan(f, n.b, os_alias, helpers, fields, prefix, glob, stay, edits)
+    af_env_scan(f, n.c, os_alias, helpers, fields, prefix, glob, stay, edits)
+    af_env_scan(f, n.d, os_alias, helpers, fields, prefix, glob, stay, edits)
     each ch in n.list:
-        af_env_scan(f, ch, os_alias, helpers, fields, prefix, glob, edits)
+        af_env_scan(f, ch, os_alias, helpers, fields, prefix, glob, stay, edits)
     end
 end
 
@@ -762,6 +763,58 @@ func af_write_config(fields: Vector<AfField>, fa: bool): bool:
     ret io.WriteFile("config.salam", text) >= 0
 end
 
+func af_sees_config(rel: str): bool:
+    if str.Equals(rel, "main.salam"):
+        ret true
+    end
+    each folder in ["routes/", "rpc/", "middleware/", "types/", "inputs/", "outputs/", "models/", "services/", "store/"]:
+        if str.StartsWith(rel, folder):
+            ret true
+        end
+    end
+    ret false
+end
+
+func af_sets_env(a &: at.Ast, nid: int, alias: str): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    mut member := ""
+    if n.kind == at.AST_CALL and af_member_call(a, nid, alias, member):
+        each en in ["Load", "LoadText", "LoadDotEnv", "LoadProfile", "Set", "Unset"]:
+            if str.Equals(member, en):
+                ret true
+            end
+        end
+        each fa in ["بارگذاری", "بارگذاری متن", "بارگذاری نقطه‌محیط", "بارگذاری نمایه", "تنظیم", "حذف"]:
+            if lp.IdentEqual(member, fa):
+                ret true
+            end
+        end
+    end
+    if af_sets_env(a, n.a, alias) or af_sets_env(a, n.b, alias) or af_sets_env(a, n.c, alias) or
+        af_sets_env(a, n.d, alias):
+        ret true
+    end
+    each ch in n.list:
+        if af_sets_env(a, ch, alias):
+            ret true
+        end
+    end
+    ret false
+end
+
+func af_stay_why(path: str, setter: str): str:
+    if str.Equals(path, "config.salam"):
+        ret i18.Tr("config.salam is what fills Config")
+    end
+    if setter.Len() > 0:
+        ret co.Format1(i18.Tr("%s changes the environment after Config is filled"), co.ArgStr(setter))
+    end
+    ret af_sees_config(path) ? "" : i18.Tr("an included file does not see Config; take the value as a parameter")
+end
+
 func af_env_pass(fa: bool, prefix: str): int:
     mut files := Vector {} as Vector<str>
     defer files.Free()
@@ -770,9 +823,9 @@ func af_env_pass(fa: bool, prefix: str): int:
     defer parsed.Free()
     mut main_helpers := HashMap {} as HashMap<str, int>
     defer main_helpers.Free()
+    mut setter := ""
     each rel in files:
-        if str.StartsWith(rel, "tests/") or str.EndsWith(rel, "_test.salam") or str.EndsWith(rel, ".test.salam") or
-            str.Equals(rel, "config.salam"):
+        if str.StartsWith(rel, "tests/") or str.EndsWith(rel, "_test.salam") or str.EndsWith(rel, ".test.salam"):
             continue
         end
         mut f := AfFile {}
@@ -780,9 +833,12 @@ func af_env_pass(fa: bool, prefix: str): int:
             continue
         end
         parsed.Push(f)
-        if str.Equals(rel, "main.salam"):
-            mut sp := Vector {} as Vector<sf.TopSpan>
-            if af_spans(rel, f.text, sp):
+        mut sp := Vector {} as Vector<sf.TopSpan>
+        if af_spans(rel, f.text, sp):
+            if af_sets_env(f.a, f.prog, af_alias_of(sp, "env", "محیط")):
+                setter = rel
+            end
+            if str.Equals(rel, "main.salam"):
                 alias := af_alias_of(sp, "os", "سیستم عامل")
                 repeat at.ChildCount(f.a, f.prog) in i:
                     id := at.Child(f.a, f.prog, i)
@@ -792,8 +848,8 @@ func af_env_pass(fa: bool, prefix: str): int:
                     end
                 end
             end
-            sp.Free()
         end
+        sp.Free()
     end
     mut have := Vector {} as Vector<str>
     defer have.Free()
@@ -804,10 +860,14 @@ func af_env_pass(fa: bool, prefix: str): int:
     if not os.Exists("config.salam"):
         repeat parsed.Len() in qi:
             mut q := parsed.Get(qi)
-            if af_names(q.a, q.prog, glob) or af_names(q.a, q.prog, fa ? "پیکربندی" : "Config"):
+            if not af_sees_config(q.path):
+                continue
+            end
+            taken := af_names(q.a, q.prog, glob)
+            if taken or af_names(q.a, q.prog, fa ? "پیکربندی" : "Config"):
                 println co.Format2(
                     i18.Tr("left the environment reads where they are: '%s' is already a name in %s"),
-                    co.ArgStr(glob),
+                    co.ArgStr(taken ? glob : (fa ? "پیکربندی" : "Config")),
                     co.ArgStr(q.path)
                 )
                 ret 0
@@ -827,6 +887,8 @@ func af_env_pass(fa: bool, prefix: str): int:
             continue
         end
         alias2 := af_alias_of(sp2, "os", "سیستم عامل")
+        stay := af_stay_why(f2.path, setter)
+        outside := stay.Len() > 0 ? stay : i18.Tr("it is read outside a func, before Config is filled")
         mut helpers := main_helpers.Copy()
         if not str.Equals(f2.path, "main.salam"):
             repeat at.ChildCount(f2.a, f2.prog) in j:
@@ -841,8 +903,18 @@ func af_env_pass(fa: bool, prefix: str): int:
         repeat at.ChildCount(f2.a, f2.prog) in k:
             id3 := at.Child(f2.a, f2.prog, k)
             d3 := at.Get(f2.a, id3)
-            if d3.kind == at.AST_FUNC_DEF and not helpers.Has(af_norm(d3.name)):
-                af_env_scan(f2, d3.a, alias2, helpers, fields, prefix, glob, edits)
+            if d3.kind == at.AST_FUNC_DEF:
+                if not helpers.Has(af_norm(d3.name)):
+                    af_env_scan(f2, d3.a, alias2, helpers, fields, prefix, glob, stay, edits)
+                end
+            else d3.kind == at.AST_STRUCT_DEF:
+                each mid in d3.list:
+                    md := at.Get(f2.a, mid)
+                    in_func := md.kind == at.AST_FUNC_DEF
+                    af_env_scan(f2, in_func ? md.a : mid, alias2, helpers, fields, prefix, glob, in_func ? stay : outside, edits)
+                end
+            else d3.kind != at.AST_IMPORT:
+                af_env_scan(f2, id3, alias2, helpers, fields, prefix, glob, outside, edits)
             end
         end
         if edits.Len() > 0:
@@ -1407,21 +1479,15 @@ func fix_api_structure(): int:
         ret 1
     end
     toml_now := os.Exists("salam.toml") ? io.ReadFile("salam.toml") : ""
-    mut env_moved := 0
-    if main_gone:
-        prefix := af_toml_value(toml_now, "api", "env_prefix")
-        env_moved = af_env_pass(fa, prefix)
-        if env_moved < 0:
+    env_moved := af_env_pass(fa, af_toml_value(toml_now, "api", "env_prefix"))
+    if env_moved < 0:
+        ret 1
+    end
+    if env_moved > 0 and os.Exists("main.salam"):
+        pruned := af_prune_main(io.ReadFile("main.salam"), orig)
+        if io.WriteFile("main.salam", pruned) < 0:
             ret 1
         end
-        if env_moved > 0 and os.Exists("main.salam"):
-            pruned := af_prune_main(io.ReadFile("main.salam"), orig)
-            if io.WriteFile("main.salam", pruned) < 0:
-                ret 1
-            end
-        end
-    else str.Contains(entry, "Env(") or str.Contains(entry, "متغیر محیطی("):
-        println i18.Tr("left the environment reads where they are: Config is filled only by the generated main")
     end
     if moved == 0 and env_moved == 0 and str.Equals(toml_before, toml_now):
         println i18.Tr("nothing to move: routes and settings are already in their folders")

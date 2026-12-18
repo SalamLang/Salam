@@ -13,8 +13,8 @@
 
 package mdns
 
-const _MAX_SERVICES := 64
-const _MAX_ANSWERS := 50
+const _MAX_SERVICES := 32
+const _MAX_ANSWERS := 200
 
 @en "Responder"
 @fa "پاسخ‌گو"
@@ -60,9 +60,9 @@ pub struct Responder:
 
     @en "Step"
     @fa "گام"
-    pub mut func Step(wait_ms: int): bool throw:
+    pub mut func Step(wait_ms: int): bool:
         sock := rawsock.FromFd(this.fd)
-        if not rawsock.WaitReadable(sock, wait_ms):
+        if this.fd < 0 or not rawsock.WaitReadable(sock, wait_ms):
             ret false
         end
         buf := mem.Allocate(_MAX_PACKET as u64)
@@ -70,49 +70,51 @@ pub struct Responder:
         mut host := ""
         mut port := 0
         n := rawsock.RecvFromBytes(sock, buf, _MAX_PACKET, host, port)
+        defer _free_host(host)
+        if n <= 0 or port == 0 or not _is_local(host):
+            ret false
+        end
+        try:
+            mut asked := try Decode(buf, n)
+            hit := not asked.response and this._answer(sock, asked, host, port)
+            FreePacket(asked)
+            ret hit
+        catch e:
+            e.Release()
+        end
+        ret false
+    end
+
+    mut func _answer(sock: rawsock.Socket, asked: Packet, host: str, port: int): bool:
         now := time.MonoMillis()
         if now - this._window >= 1000:
             this._window = now
             this._answers = 0
         end
-        if n <= 0 or this._answers >= _MAX_ANSWERS or not _is_local(host):
-            ret false
-        end
-        mut asked := Packet {}
-        try:
-            asked = try Decode(buf, n)
-        catch e:
-            e.Release()
-            ret false
-        end
-        defer FreePacket(asked)
-        if asked.response:
-            ret false
-        end
         direct := port != this.config.port
-        mut answer := Packet { response = true }
-        defer FreePacket(answer)
+        mut any := false
         each s in this.services:
-            mut hit := false
-            each q in asked.questions:
-                hit = hit or _asks_for(q, s)
+            mut at := -1
+            repeat asked.questions.Len() in i:
+                if at < 0 and _asks_for(asked.questions.Get(i), s):
+                    at = i
+                end
             end
-            if hit:
-                _service_records(s, direct ? 10 : 120, not direct, answer)
+            if at < 0 or this._answers >= _MAX_ANSWERS:
+                continue
             end
-        end
-        if answer.records.Len() == 0:
-            ret false
-        end
-        if direct:
-            answer.id = asked.id
-            each q in asked.questions:
+            mut answer := Packet { response = true }
+            _service_records(s, direct ? 10 : 120, not direct, answer)
+            if direct:
+                answer.id = asked.id
+                q := asked.questions.Get(at)
                 answer.questions.Push(Question { name = _copy_labels(q.name), rtype = q.rtype })
             end
+            this._answers++
+            any = _try_send(sock, direct ? host : this.config.group, port, answer) or any
+            FreePacket(answer)
         end
-        this._answers++
-        try _send(sock, direct ? host : this.config.group, port, answer)
-        ret true
+        ret any
     end
 
     @en "Close"
@@ -125,17 +127,23 @@ pub struct Responder:
         each s in this.services:
             mut p := Packet { response = true }
             _service_records(s, 0, true, p)
-            try:
-                try _send(sock, this.config.group, this.config.port, p)
-            catch e:
-                e.Release()
-            end
+            _bye := _try_send(sock, this.config.group, this.config.port, p)
             FreePacket(p)
         end
         rawsock.Close(sock)
         this.fd = -1
         FreeServices(this.services)
     end
+end
+
+func _try_send(sock: rawsock.Socket, host: str, port: int, p: Packet): bool:
+    try:
+        try _send(sock, host, port, p)
+        ret true
+    catch e:
+        e.Release()
+    end
+    ret false
 end
 
 func _is_local(address: str): bool:

@@ -1,0 +1,178 @@
+import env
+import fs
+import fs.dir
+import io
+import os
+import os.desktop
+import os.desktop.accessibility
+import os.desktop.appearance
+import os.desktop.display
+import os.desktop.sysinfo
+import str
+
+func check(name: str, got: str, want: str):
+    if got != want:
+        println "wrong", name
+        println "  got ", got
+        println "  want", want
+    end
+end
+
+func stub(folder: str, name: str, body: str):
+    path := folder + "/" + name
+    log := "{ printf '%s' " + name + "; for a in \"$@\"; do printf ' [%s]' \"$a\"; done; echo; } >> '" + folder + "/log'\n"
+    _n := io.WriteFile(path, "#!/bin/sh\n" + log + body + "\n")
+    _c := fs.Chmod(path, 493)
+end
+
+func calls(folder: str): str:
+    text := io.ReadFile(folder + "/log").Trim()
+    _r := os.Remove(folder + "/log")
+    ret text
+end
+
+func yes(value: bool): str:
+    ret value ? "yes" : "no"
+end
+
+func gsettings(): str:
+    ret "case \"$#:$*\" in\n" +
+        "'3:get org.gnome.desktop.a11y.interface high-contrast') echo true ;;\n" +
+        "'3:get org.gnome.desktop.interface enable-animations') echo false ;;\n" +
+        "'3:get org.gnome.desktop.a11y.applications screen-reader-enabled') echo true ;;\n" +
+        "'3:get org.gnome.desktop.interface color-scheme') echo \"'default'\" ;;\n" +
+        "'3:get org.gnome.desktop.interface gtk-theme') echo \"'Yaru-Dark'\" ;;\n" +
+        "'3:get org.gnome.desktop.interface accent-color') echo \"'teal'\" ;;\n" +
+        "*) echo 'Usage: gsettings get SCHEMA KEY' >&2; exit 1 ;;\nesac"
+end
+
+func xrandr(): str:
+    ret "printf '%s\\n' 'Screen 0: minimum 320 x 200, current 4480 x 1440' " +
+        "'eDP-1 connected primary 1920x1080+0+0 (normal left) 344mm x 194mm' " +
+        "'   1920x1080     60.00*+  59.94' " +
+        "'   1680x1050     59.88' " +
+        "'HDMI-1 disconnected (normal left)' " +
+        "'DP-1 connected 2560x1440+1920+0 (normal left) 597mm x 336mm' " +
+        "'   2560x1440     59.95*+'"
+end
+
+func test_settings(folder: str):
+    stub(folder, "gsettings", gsettings())
+    get := "gsettings [get] [org.gnome.desktop."
+    check("contrast", yes(accessibility.PrefersHighContrast()), "yes")
+    check("contrast call", calls(folder), get + "a11y.interface] [high-contrast]")
+    check("contrast known", yes(accessibility.HighContrastKnown()), "yes")
+    check("motion", yes(accessibility.PrefersReducedMotion()), "yes")
+    check("motion known", yes(accessibility.ReducedMotionKnown()), "yes")
+    check("reader", yes(accessibility.ScreenReaderHint()), "yes")
+    check(
+        "accessibility calls",
+        calls(folder),
+        get + "a11y.interface] [high-contrast]\n" + get + "interface] [enable-animations]\n" + get +
+            "interface] [enable-animations]\n" + get + "a11y.applications] [screen-reader-enabled]"
+    )
+    check("dark", yes(appearance.PrefersDarkMode()), "yes")
+    check("dark calls", calls(folder), get + "interface] [color-scheme]\n" + get + "interface] [gtk-theme]")
+    check("accent", appearance.AccentColor(), "'teal'")
+    check("accent call", calls(folder), get + "interface] [accent-color]")
+    stub(folder, "gsettings", "exit 1")
+    check("contrast unknown", yes(accessibility.HighContrastKnown()), "no")
+    check("light", appearance.Theme(), "light")
+    mut info := appearance.Get()
+    check("info", info.theme + " " + yes(info.prefers_dark) + " [" + info.accent_color + "]", "light no []")
+    info.Free()
+    mut watcher := appearance.NewWatcher()
+    check("no change", yes(watcher.Poll()), "no")
+    stub(folder, "gsettings", gsettings())
+    check("change", yes(watcher.Poll()), "yes")
+    check("watched", watcher.last.theme + " " + watcher.last.accent_color, "dark 'teal'")
+    watcher.Free()
+    all := accessibility.Get()
+    check("all", yes(all.high_contrast and all.high_contrast_known and all.reduced_motion and all.screen_reader_hint), "yes")
+    check("supported", yes(accessibility.IsSupported() and appearance.IsSupported()), "yes")
+    check("notes", yes(accessibility.CapabilityNote().Len() > 0 and appearance.CapabilityNote().Len() > 0), "yes")
+    _rest := calls(folder)
+end
+
+func test_handlers(folder: str):
+    stub(folder, "xdg-settings", "[ \"$#\" -le 3 ] && echo \"$2.desktop\"")
+    stub(folder, "xdg-mime", "[ \"$#\" = 3 ] && echo viewer.desktop")
+    stub(folder, "hostname", "[ \"$#\" = 0 ] && echo box")
+    check("browser", desktop.GetDefaultBrowser(), "default-web-browser.desktop")
+    check("mail", desktop.GetDefaultMailClient(), "default-url-scheme-handler.desktop")
+    check(
+        "settings calls",
+        calls(folder),
+        "xdg-settings [get] [default-web-browser]\nxdg-settings [get] [default-url-scheme-handler] [mailto]"
+    )
+    odd := "a b\"c'd;$(touch " + folder + "/bad)`id`"
+    check("handler", desktop.GetDefaultHandler(odd), "viewer.desktop")
+    check("handler call", calls(folder), "xdg-mime [query] [default] [" + odd + "]")
+    check("no command ran", yes(os.Exists(folder + "/bad")), "no")
+    check("host", desktop.Hostname(), "box")
+    check("host again", sysinfo.Hostname(), "box")
+    check("host calls", calls(folder), "hostname\nhostname")
+end
+
+func test_displays(folder: str):
+    stub(folder, "wlr-randr", "i=0; until [ $i = 50 ]; do i=$((i + 1)); echo \"line $i\"; done")
+    check("wayland", str.FromInt(desktop.GetDisplayInfo().Split("\n").Len() as i64), "40")
+    check("wayland calls", calls(folder), "wlr-randr")
+    stub(folder, "xrandr", xrandr())
+    size := display.PrimaryResolution()
+    check("width", str.FromInt(size.width as i64), "1920")
+    check("height", str.FromInt(size.height as i64), "1080")
+    check("size call", calls(folder), "xrandr [--current]")
+    check("modes", desktop.GetDisplayInfo(), "1920x1080     60.00*+  59.94\n   2560x1440     59.95*+")
+    check("scale", yes(display.ScaleFactor() == 1.0), "yes")
+    _more := calls(folder)
+    screens := display.Monitors()
+    check("monitors", str.FromInt(screens.Len() as i64), "2")
+    if screens.Len() == 2:
+        check("first", screens.Get(0).name + " " + yes(screens.Get(0).primary), "eDP-1 yes")
+        check("second", screens.Get(1).name + " " + yes(screens.Get(1).primary), "DP-1 no")
+    end
+    check("query call", yes(str.Contains(calls(folder), "xrandr [--query]")), "yes")
+    area := display.WorkArea()
+    check("area", str.FromInt(area.width as i64), "1920")
+    shot := display.Snapshot()
+    check("snapshot", str.FromInt(shot.monitors.Len() as i64) + " " + str.FromInt(shot.primary_index as i64), "2 0")
+    check("display supported", yes(display.IsSupported() and display.CapabilityNote().Len() > 0), "yes")
+    _last := calls(folder)
+end
+
+func test_sysinfo():
+    info := sysinfo.GetInfo()
+    check("os", info.os, sysinfo.OS())
+    check("arch", info.arch, sysinfo.Arch())
+    check("os name", info.os_name, sysinfo.OSName())
+    check("os version", info.os_version, sysinfo.OSVersion())
+    check("user", info.username, sysinfo.Username())
+    check("cpus", yes(info.cpu_count == sysinfo.CPUCount() and info.cpu_count > 0), "yes")
+    check("memory", yes(info.memory_total_bytes == sysinfo.TotalMemory() and sysinfo.AvailableMemory() > 0), "yes")
+    check("sysinfo supported", yes(sysinfo.IsSupported() and sysinfo.CapabilityNote().Len() > 0), "yes")
+end
+
+func main:
+    if SALAM_OS_LINUX:
+        folder := os.TempDir() + "/salam-desktop-commands-" + str.FromInt(os.Pid() as i64)
+        _made := os.MkdirAll(folder)
+        each name in ["GTK_THEME", "GDK_SCALE", "QT_SCALE_FACTOR", "HOSTNAME"]:
+            _u := env.Unset(name)
+        end
+        real := env.Get("PATH")
+        set := env.Set("PATH", folder)
+        if not set or env.Get("PATH") != folder:
+            println "cannot set PATH"
+            ret 1
+        end
+        test_settings(folder)
+        test_handlers(folder)
+        test_displays(folder)
+        test_sysinfo()
+        _back := env.Set("PATH", real)
+        _gone := dir.RemoveAll(folder)
+    end
+    println "desktop commands checked"
+    ret 0
+end

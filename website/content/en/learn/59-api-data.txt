@@ -1,0 +1,398 @@
+lesson.part = API projects
+lesson.title = Inputs, outputs and checked types
+lesson.summary = Describe what an API call reads and returns with plain structs: inputs and outputs, checked value types, defaults, optional fields, rules, paging, enums with data and the written form of every answer
+lesson.seo_title = API inputs, outputs and validation in Salam: checked types, rules, paging and JSON shape | Lesson
+lesson.description = Inputs and outputs of an API project in the Salam programming language: the inputs/ and outputs/ folders, req.Input(), where fields come from, checked types with length, range, format, pattern and values, defaults and optional fields, rules, api.Paging and api.Page, enums that carry data, keys camel, envelope data, and the errors E362, E363, E367, E369, E372, E373 and W373.
+lesson.keywords = Salam API, input validation, req.Input, validated types, api.Page, api.Paging, JSON output, camelCase keys, envelope
+lesson.lead = In an API project the contract with the client is two folders of plain structs: what a call reads and what it gives back. This lesson shows how a handler reads a typed input from the path, the query or the body, how checked types and rules say what valid means, what every kind of failure looks like on the wire, and how an output is built from a model without leaking it. Every example comes from one small project that was built and called with curl.
+lesson.body <<
+<h2 id="contract">The contract is two folders of plain structs</h2>
+<p>An API project keeps what a client sends and what it gets back in two folders, apart from the code that does the work. <code dir="ltr">inputs/</code> holds one struct per call, <code dir="ltr">outputs/</code> one struct per answer, <code dir="ltr">types/</code> the checked value types both use, and <code dir="ltr">models/</code> the data the server keeps. The first two hold fields, <code dir="ltr">rule</code>s and a <code dir="ltr">check</code>, nothing else: no I/O and no other methods. The compiler reads them to build the checks, the OpenAPI document, the <code dir="ltr">.proto</code> file and the clients, so one description serves HTTP, gRPC and JSON-RPC. This lesson uses a small project, <code dir="ltr">shelf</code>, made with <a href="/learn/api-start/">salam init --type=api</a>:</p>
+<pre class="code" dir="ltr"><code>shelf/
+  salam.toml
+  main.salam
+  types/values.salam
+  inputs/products.salam
+  models/product.salam
+  outputs/products.salam
+  services/products.salam
+  routes/products/index.salam
+  routes/products/[id].salam
+  routes/accounts.salam
+  routes/orders.salam
+  routes/notes.salam
+  locales/en.toml</code></pre>
+<pre class="code" dir="ltr"><code>$ salam routes
+POST   /accounts        Register       -&gt; Registered              -
+POST   /notes           NewNote        -&gt; NoteView                -
+POST   /orders          Order          -&gt; OrderView               -
+GET    /products        SearchProducts -&gt; api.Page&lt;ProductView&gt;   -
+POST   /products        NewProduct     -&gt; ProductView             -
+GET    /products/:id    ProductRef     -&gt; ProductView             -</code></pre>
+<p>Each line is a call, the input it reads, the output it returns and the middleware on it (none here). The routes themselves are the subject of <a href="/learn/api-routes/">the routes lesson</a>; this one is about the data.</p>
+
+<h2 id="inputs">Inputs: one struct per call</h2>
+<p>A handler reads its input with <code dir="ltr">try req.Input() as T</code>. <code dir="ltr">T</code> must be a struct of <code dir="ltr">inputs/</code>, one input per call, named after what the call does (<code dir="ltr">NewProduct</code>, <code dir="ltr">SearchProducts</code>, <code dir="ltr">ProductRef</code>). The call fills the fields, checks them all and either gives you a valid struct or throws one error that the framework answers with 422.</p>
+<p>File <code dir="ltr">inputs/products.salam</code> (part):</p>
+<pre class="code" dir="ltr"><code>pub struct ProductRef:
+    pub id: ProductId
+end
+
+pub struct NewProduct:
+    pub sku: Sku
+    pub title: Title
+    pub price: Price
+    pub color: Color = ""
+    pub email: Contact = ""
+    pub phone: str = ""
+    pub tags: Vector&lt;str&gt; = Vector {}
+    pub note: str? = null
+    rule anyof(email, phone)
+end</code></pre>
+<p>File <code dir="ltr">routes/products/index.salam</code>:</p>
+<pre class="code" dir="ltr"><code>pub func Get(req: Request): api.Page&lt;ProductView&gt; throw:
+    args := try req.Input() as SearchProducts
+    ret try services.Search(args)
+end
+
+pub func Post(req: Request): ProductView throw:
+    args := try req.Input() as NewProduct
+    req.SetStatus(201)
+    ret try services.Create(args) as ProductView
+end</code></pre>
+<p>Reading a type that is not in <code dir="ltr">inputs/</code>, for example a model, is the error E372:</p>
+<pre class="code" dir="ltr"><code>E372: req.Input() reads a type of inputs/; 'Product' is not one (routes/products/[id].salam:2:17)
+  help: declare the struct in inputs/, one input per call</code></pre>
+
+<h2 id="sources">Where the fields come from</h2>
+<p>Over HTTP <code dir="ltr">req.Input()</code> fills each field of the input by its name from three places, in this order:</p>
+<ol>
+<li>the path, when the route has a segment of that name (<code dir="ltr">routes/products/[id].salam</code> gives the field <code dir="ltr">id</code>);</li>
+<li>the query string, for <code dir="ltr">Get</code> and <code dir="ltr">Delete</code>;</li>
+<li>the body, for <code dir="ltr">Post</code>, <code dir="ltr">Put</code> and <code dir="ltr">Patch</code>, read by its <code dir="ltr">Content-Type</code> (JSON by default).</li>
+</ol>
+<p>Over gRPC and JSON-RPC the whole input is the message, so the same struct works for every protocol. A request that cannot even be read stops before any field check:</p>
+<pre class="code" dir="ltr"><code>$ curl -i localhost:8080/products/abc
+HTTP/1.1 400 Bad Request
+{"error":{"status":400,"code":"invalid_param","lang":"en","message":"A parameter of the address is not valid","request_id":"8ade29d6-4"}}
+
+$ curl -i 'localhost:8080/products/1?id=2'
+HTTP/1.1 400 Bad Request
+{"error":{"status":400,"code":"duplicate_key","lang":"en","message":"A field was sent in more than one place","request_id":"8ae5d3a3-11"}}
+
+$ curl -i -X POST localhost:8080/products -H 'content-type: application/json' -d '{bad'
+HTTP/1.1 400 Bad Request
+{"error":{"status":400,"code":"malformed_body","lang":"en","message":"The request body could not be read","request_id":"8ade29d6-c"}}
+
+$ curl -i -X POST localhost:8080/products -H 'content-type: text/plain' -d x
+HTTP/1.1 415 Unsupported Media Type
+{"error":{"status":415,"code":"unsupported_media_type","lang":"en","message":"This content type is not supported","request_id":"8ade29d6-d"}}</code></pre>
+<p>A body larger than <code dir="ltr">body_limit</code> (1 MB unless you set it) is answered with 413 <code dir="ltr">body_too_large</code>. A path value of the wrong type is 400, the same key in two places is 400, and the same key twice inside one body or query is a field error with the code <code dir="ltr">duplicate</code> (below). Three rules are checked at build time:</p>
+<ul>
+<li>a segment of the route needs a field of the same name in the input, and it must be an <code dir="ltr">int</code>, a <code dir="ltr">str</code> or a checked type built on them (E362);</li>
+<li>the input of a <code dir="ltr">Get</code> or <code dir="ltr">Delete</code> holds only what a query string can carry: scalars, checked types and <code dir="ltr">Vector</code>s of them (E367);</li>
+<li>the input is a struct of <code dir="ltr">inputs/</code> (E372).</li>
+</ul>
+<pre class="code" dir="ltr"><code>E362: input 'SearchProducts' has no field for the path segment 'id' (routes/products/[id].salam:2:17)
+  help: add a field named 'id' to the input, or rename the file
+
+E367: field 'q' of a GET input cannot travel in a query string (routes/products/index.salam:2:17)
+  help: a GET or DELETE input holds scalars, types of types/ and Vectors of them; send the rest in the body of a POST, PUT or PATCH</code></pre>
+
+<h2 id="types">Checked types: one value knows what valid means</h2>
+<p>A checked type is a distinct type (<code dir="ltr">type Name: base ... end</code>) whose body holds settings. Put them in <code dir="ltr">types/</code>; every input, output and model can use them. File <code dir="ltr">types/values.salam</code>:</p>
+<pre class="code" dir="ltr"><code>pub type ProductId: int
+    range = 1 to 2147483647
+end
+
+pub type Sku: str
+    pattern = "^[A-Z]{3}-[0-9]{3}$"
+end
+
+pub type Title: str
+    length = 1 to 80
+end
+
+pub type Price: int
+    range = 1 to 1000000
+    message = "The price is between 1 and 1000000"
+end
+
+pub type Color: str
+    values = "red", "green", "blue"
+end
+
+pub type Contact: str
+    format = "email"
+end
+
+pub type Handle: str
+    length = 3 to 32
+    func check() throw:
+        if this == "admin":
+            throw api.Invalid("reserved")
+        end
+    end
+end</code></pre>
+<div class="table-wrap"><table>
+<tr><th>setting</th><th>Persian</th><th>base</th><th>meaning</th></tr>
+<tr><td><code dir="ltr">length</code></td><td>طول</td><td><code dir="ltr">str</code></td><td>number of characters, both ends included: <code dir="ltr">length = 1 to 80</code></td></tr>
+<tr><td><code dir="ltr">range</code></td><td>بازه</td><td><code dir="ltr">int</code>, <code dir="ltr">float</code></td><td>smallest and largest value: <code dir="ltr">range = 18 to 120</code></td></tr>
+<tr><td><code dir="ltr">format</code></td><td>قالب</td><td><code dir="ltr">str</code></td><td>a built-in format: <code dir="ltr">format = "email"</code></td></tr>
+<tr><td><code dir="ltr">pattern</code></td><td>الگو</td><td><code dir="ltr">str</code></td><td>a regular expression, a search: write <code dir="ltr">^</code> and <code dir="ltr">$</code> to match the whole text</td></tr>
+<tr><td><code dir="ltr">values</code></td><td>مقادیر</td><td><code dir="ltr">str</code>, <code dir="ltr">int</code></td><td>the only values allowed: <code dir="ltr">values = "red", "green"</code></td></tr>
+<tr><td><code dir="ltr">message</code></td><td>پیام</td><td>any</td><td>the text of every failure of the type, in the default language</td></tr>
+</table></div>
+<ul>
+<li>The built-in formats are <code dir="ltr">email</code>, <code dir="ltr">url</code>, <code dir="ltr">uuid</code>, <code dir="ltr">date</code>, <code dir="ltr">datetime</code>, <code dir="ltr">time</code>, <code dir="ltr">phone</code> (E.164), <code dir="ltr">ip</code>, <code dir="ltr">hostname</code>, <code dir="ltr">slug</code> and, for Iran, <code dir="ltr">national_id_ir</code>, <code dir="ltr">mobile_ir</code>, <code dir="ltr">iban_ir</code> and <code dir="ltr">postal_code_ir</code>.</li>
+<li><code dir="ltr">func check() throw</code> (Persian <code>بررسی</code>) runs after the settings, and only when they pass. <code dir="ltr">api.Invalid(code)</code> names the failure; its text comes from <code dir="ltr">locales/</code> (<a href="/learn/api-errors/#locales">the errors lesson</a>).</li>
+<li>A distinct type is built on a number, <code dir="ltr">bool</code>, <code dir="ltr">char</code> or <code dir="ltr">str</code>, so there is no checked list type. Check the number of items of a <code dir="ltr">Vector</code> in the input's <code dir="ltr">check</code>.</li>
+</ul>
+<p>A value of a checked type stays valid everywhere, not only at the edge. Turning a plain value into one with <code dir="ltr">as</code> checks it, the check can fail, so you write <code dir="ltr">try</code>. A constant that passes needs no <code dir="ltr">try</code>; one that fails stops the build:</p>
+<pre class="code" dir="ltr"><code>title := try text as Title
+sku := "ABC-100" as Sku
+
+error[E155]: this call can throw an error: mark it with 'try' to pass the error on, or put it inside a 'try:' block to handle it
+  help: 'as Title' checks a validated type and can fail: write 'try x as Title', or handle the error in 'try: ... catch'
+
+error[E369]: "abc" is not a valid 'Sku': it fails pattern pattern=^[A-Z]{3}-[0-9]{3}$</code></pre>
+<p>Mistakes in a type body are E369: a setting that does not fit the base, a pattern that does not compile, an unknown format.</p>
+<pre class="code" dir="ltr"><code>E369: 'range' does not apply to type str
+error[E369]: pattern does not compile: [A-
+error[E369]: unknown format 'emial'; the formats are email, url, uuid, date, datetime, time, phone, ip, hostname, slug, national_id_ir, mobile_ir, iban_ir and postal_code_ir</code></pre>
+
+<h2 id="checks">What a failed input looks like</h2>
+<p>The input is checked in two stages and every failure of a stage is collected. First the shape: wrong types, unknown keys, keys sent twice, missing fields and the input's <code dir="ltr">rule</code>s. Only when the shape is clean are the values checked: each field of a checked type that was sent gets its settings, then its <code dir="ltr">check</code>, then the input's own <code dir="ltr">check</code>. All failures of the stage come back as one answer, 422 <code dir="ltr">validation_failed</code>, with one entry in <code dir="ltr">fields</code> per field:</p>
+<pre class="code" dir="ltr"><code>$ curl -X POST localhost:8080/products -H 'content-type: application/json' \
+    -d '{"sku":"abc","title":"","price":0,"color":"pink","email":"x"}'
+{"error":{"status":422,"code":"validation_failed","lang":"en","message":"5 fields are not valid","request_id":"8ade29d6-8",
+ "fields":[
+  {"field":"sku","code":"pattern","message":"SKU is not in the expected form","pattern":"^[A-Z]{3}-[0-9]{3}$"},
+  {"field":"title","code":"length","message":"Title must be 1 to 80 characters","min":1,"max":80},
+  {"field":"price","code":"range","message":"The price is between 1 and 1000000","min":1,"max":1000000},
+  {"field":"color","code":"values","message":"Color must be one of: red, green, blue","values":["red","green","blue"]},
+  {"field":"email","code":"format","message":"Email is not a valid email address","format":"email"}]}}</code></pre>
+<p>The <code dir="ltr">code</code> is the same English word in every language, for programs; the <code dir="ltr">message</code> is in the language of the call, for people; the bounds of the setting (<code dir="ltr">min</code>, <code dir="ltr">max</code>, <code dir="ltr">values</code>, <code dir="ltr">pattern</code>, <code dir="ltr">format</code>) come with the entry. The value the client sent is never repeated in a message. The shape stage looks like this:</p>
+<pre class="code" dir="ltr"><code>$ curl -X POST localhost:8080/products -H 'content-type: application/json' -d '{}'
+{"error":{"status":422,"code":"validation_failed","lang":"en","message":"4 fields are not valid","request_id":"8ade29d6-9",
+ "fields":[
+  {"field":"sku","code":"required","message":"SKU is required"},
+  {"field":"title","code":"required","message":"Title is required"},
+  {"field":"price","code":"required","message":"Price is required"},
+  {"field":"email","code":"anyof","message":"Send at least one of: email, phone","values":["email","phone"]}]}}
+
+$ curl -X POST localhost:8080/products -H 'content-type: application/json' \
+    -d '{"sku":1,"title":"T","price":"5","extra":1,"email":"a@b.co"}'
+"fields":[
+  {"field":"sku","code":"type","message":"SKU has the wrong type"},
+  {"field":"price","code":"type","message":"Price has the wrong type"},
+  {"field":"extra","code":"unknown","message":"This field is not expected"}]</code></pre>
+<p>Because the stages are separate, a request that breaks a <code dir="ltr">rule</code> shows only the shape problems first; once those are fixed the value problems appear. The field codes are <code dir="ltr">required</code>, <code dir="ltr">type</code>, <code dir="ltr">unknown</code>, <code dir="ltr">duplicate</code>, <code dir="ltr">length</code>, <code dir="ltr">range</code>, <code dir="ltr">format</code>, <code dir="ltr">pattern</code>, <code dir="ltr">values</code>, the rule names, and the codes your own <code dir="ltr">api.Invalid</code> and <code dir="ltr">api.FieldError</code> throw.</p>
+
+<h2 id="defaults">Defaults mean "not given"</h2>
+<p>The default of a field is what it holds when the client did not send it, so a default is never checked: <code dir="ltr">email: Contact = ""</code> is legal although an empty text is not an email. A field with no default is required, and its absence is the field error <code dir="ltr">required</code>. A key whose value equals the default is the same as no key:</p>
+<pre class="code" dir="ltr"><code>$ curl -X POST localhost:8080/products -H 'content-type: application/json' \
+    -d '{"sku":"ABC-123","title":"T","price":5,"email":"","phone":"1"}'
+{"id":6,"sku":"ABC-123","title":"T","price":5,"color":"","created_at":1766000100}
+
+$ curl -X POST localhost:8080/products -H 'content-type: application/json' \
+    -d '{"sku":"ABC-123","title":"T","price":5,"email":null,"phone":"1"}'
+"fields":[{"field":"email","code":"type","message":"Email has the wrong type"}]</code></pre>
+<p>JSON <code dir="ltr">null</code> is not a way to say "not given" for a plain field; it is a wrong type. For that, use an optional field.</p>
+
+<h2 id="optional">Optional fields: T?</h2>
+<p>A field of an optional type (<code dir="ltr">str?</code>, <code dir="ltr">Address?</code>) is absent when the client left the key out or sent <code dir="ltr">null</code>. Its default is <code dir="ltr">null</code>; read it with <code dir="ltr">.present</code> and <code dir="ltr">.value</code>. Input <code dir="ltr">NewNote</code> and its handler:</p>
+<pre class="code" dir="ltr"><code>pub struct NewNote:
+    pub text: str
+    pub reply_to: str? = null
+end
+
+pub func Post(req: Request): NoteView throw:
+    args := try req.Input() as NewNote
+    mut target := ""
+    if args.reply_to.present:
+        target = args.reply_to.value
+    end
+    ret NoteView { is_reply = args.reply_to.present, reply_to = target }
+end</code></pre>
+<pre class="code" dir="ltr"><code>$ curl -X POST localhost:8080/notes -H 'content-type: application/json' -d '{"text":"hi","reply_to":"x"}'
+{"is_reply":true,"reply_to":"x"}
+$ curl -X POST localhost:8080/notes -H 'content-type: application/json' -d '{"text":"hi","reply_to":null}'
+{"is_reply":false,"reply_to":""}
+$ curl -X POST localhost:8080/notes -H 'content-type: application/json' -d '{"text":"hi"}'
+{"is_reply":false,"reply_to":""}</code></pre>
+
+<h2 id="rules">Several fields together: rules and check</h2>
+<p>A check that needs more than one field belongs to the input. <code dir="ltr">rule</code> lines say which fields go together: <code dir="ltr">rule anyof(a, b)</code> (at least one is set), <code dir="ltr">rule oneof(a, b)</code> (exactly one), <code dir="ltr">rule allornone(a, b)</code> (all or none), <code dir="ltr">rule atmostone(a, b)</code> (zero or one) and <code dir="ltr">rule a needs b</code> (when <code dir="ltr">a</code> is set, <code dir="ltr">b</code> must be). A field counts as set when its key was present. A failed rule is a field error whose code is the rule name. For anything else, write <code dir="ltr">func check() throw</code> in the struct and throw <code dir="ltr">api.FieldError(field, code)</code>; it runs after the fields and the rules. Input <code dir="ltr">Register</code>:</p>
+<pre class="code" dir="ltr"><code>pub struct Register:
+    pub handle: Handle
+    pub password: str
+    pub email: Contact = ""
+    pub phone: str = ""
+    rule anyof(email, phone)
+
+    func check() throw:
+        if this.handle == this.password:
+            throw api.FieldError("password", "same_as_handle")
+        end
+    end
+end</code></pre>
+<pre class="code" dir="ltr"><code>$ curl -X POST localhost:8080/accounts -H 'content-type: application/json' -d '{"handle":"admin","password":"x","email":"a@b.co"}'
+"fields":[{"field":"handle","code":"reserved","message":"This handle is reserved"}]
+
+$ curl -X POST localhost:8080/accounts -H 'content-type: application/json' -d '{"handle":"sara","password":"sara","phone":"+98912"}'
+"fields":[{"field":"password","code":"same_as_handle","message":"The password must differ from the handle"}]
+
+$ curl -X POST localhost:8080/accounts -H 'content-type: application/json' -d '{"handle":"sara","password":"secret"}'
+"fields":[{"field":"email","code":"anyof","message":"Send at least one of: email, phone","values":["email","phone"]}]
+
+$ curl -X POST localhost:8080/accounts -H 'content-type: application/json' -d '{"handle":"sara","password":"secret","phone":"+98912"}'
+{"handle":"sara","ok":true}</code></pre>
+<p>Anything that needs the database, such as "this email is taken", is not an input check: the service throws the same <code dir="ltr">api.FieldError</code> and the client gets the same kind of answer (<a href="/learn/api-errors/#throw">the errors lesson</a>).</p>
+
+<h2 id="embed">Embedding: api.Paging and your own parts</h2>
+<p><code dir="ltr">pub use Name</code> in a struct brings in the fields of another struct, flat: they are read and written at the same level, not under a key. <code dir="ltr">api.Paging</code> is the paging part of a list input: <code dir="ltr">cursor: str = ""</code> and <code dir="ltr">limit: int = 20</code>. Your own parts work the same way (a <code dir="ltr">pub use Origin</code> of a struct in <code dir="ltr">inputs/</code>).</p>
+<pre class="code" dir="ltr"><code>pub struct SearchProducts:
+    pub use api.Paging
+    pub q: str = ""
+    pub color: Color = ""
+end</code></pre>
+<p>A list answers with <code dir="ltr">api.Page&lt;T&gt;</code>, the one shape of a page: <code dir="ltr">items</code>, <code dir="ltr">next</code> (the cursor of the next page, empty at the end) and <code dir="ltr">total</code> (<code dir="ltr">-1</code> when it is not counted). Building the page is the service's job:</p>
+<pre class="code" dir="ltr"><code>mut page := api.Page {} as api.Page&lt;ProductView&gt;
+page.items.Push(p as ProductView)
+page.next = str.FromInt(id - 1)
+page.total = 5</code></pre>
+<pre class="code" dir="ltr"><code>$ curl 'localhost:8080/products?limit=2&amp;cursor=2'
+{"items":[{"id":3,"sku":"ABC-100","title":"Lamp","price":1200,"color":"red","created_at":1766000000},
+          {"id":4,"sku":"ABC-100","title":"Lamp","price":1200,"color":"red","created_at":1766000000}],"next":"4","total":5}</code></pre>
+<p>The bounds of <code dir="ltr">limit</code> are not enforced by <code dir="ltr">api.Paging</code>: <code dir="ltr">?limit=0</code> and <code dir="ltr">?limit=500</code> are accepted as they are, so the service must clamp the number it uses (the scaffold's service compares it with a <code dir="ltr">max_page</code> of <code dir="ltr">config.salam</code>). A <code dir="ltr">limit</code> that is not a number is the field error <code dir="ltr">type</code>, and <code dir="ltr">?limit=2&amp;limit=3</code> is the field error <code dir="ltr">duplicate</code>.</p>
+
+<h2 id="nested">Nested structs, lists and maps</h2>
+<p>An input may hold structs, <code dir="ltr">Vector</code>s and <code dir="ltr">HashMap</code>s of structs, and enums. Each level has its own defaults and required fields, and a failure names the full path, with the keys as written to the client:</p>
+<pre class="code" dir="ltr"><code>pub struct Address:
+    pub city: str
+    pub zip: str = ""
+end
+
+pub struct Order:
+    pub shape: Shape
+    pub ship_to: Address
+    pub extra: Vector&lt;Address&gt; = Vector {}
+    pub labels: HashMap&lt;str, str&gt; = HashMap {}
+end</code></pre>
+<pre class="code" dir="ltr"><code>$ curl -X POST localhost:8080/orders -H 'content-type: application/json' -d '{"shape":"Dot","ship_to":{"city":"Tehran"},"extra":[{"city":"A"},{"zip":"1"}]}'
+"fields":[{"field":"extra[1].city","code":"required","message":"City is required"}]
+
+$ curl -X POST localhost:8080/products -H 'content-type: application/json' -d '{"sku":"ABC-123","title":"T","price":5,"phone":"1","tags":"x"}'
+"fields":[{"field":"tags","code":"type","message":"Tags has the wrong type"}]</code></pre>
+<p>A form can put each message next to its input with that path. The keys of a <code dir="ltr">HashMap</code> are data, not field names, so they are never renamed or reported as unknown.</p>
+
+<h2 id="enums">Enums that carry data</h2>
+<p>An enum may be a field of an input or an output. It is written as <code dir="ltr">encoding/json</code> writes it: a case with fields is an object with the case name as its only key, a case without fields is just its name.</p>
+<pre class="code" dir="ltr"><code>pub enum Shape:
+    Dot,
+    Rect(w: int, h: int),
+    Circle(r: int)
+end</code></pre>
+<pre class="code" dir="ltr"><code>$ curl -X POST localhost:8080/orders -H 'content-type: application/json' -d '{"shape":{"Rect":{"w":2,"h":3}},"ship_to":{"city":"Tehran"},"labels":{"first":"a"}}'
+{"shape":{"Rect":{"w":2,"h":3}},"city":"Tehran","first_label":"a","extra_count":0}
+
+$ curl -X POST localhost:8080/orders -H 'content-type: application/json' -d '{"shape":{"Rect":{"w":2}},"ship_to":{}}'
+"fields":[{"field":"shape.Rect.h","code":"required","message":"H is required"},
+          {"field":"ship_to.city","code":"required","message":"City is required"}]
+
+$ curl -X POST localhost:8080/orders -H 'content-type: application/json' -d '{"shape":"Hexagon","ship_to":{"city":"T"}}'
+"fields":[{"field":"shape","code":"values","message":"Shape must be one of: Dot","values":["Dot"]}]</code></pre>
+<p>Every field of a case is required unless it is optional, and a struct inside a case keeps its defaults. The OpenAPI document lists the cases under <code dir="ltr">oneOf</code>. The list in an unknown-case message names only the cases without fields.</p>
+
+<h2 id="outputs">Outputs: what a client gets</h2>
+<p>A handler's result is one of: a struct of <code dir="ltr">outputs/</code>, a <code dir="ltr">Vector</code> or <code dir="ltr">api.Page</code> of one, a scalar (<code dir="ltr">str</code>, <code dir="ltr">int</code>, <code dir="ltr">bool</code>), <code dir="ltr">api.FileResponse</code>, or nothing (then the answer is 204). A model is never a result, so a stored field such as a password hash cannot reach a client by mistake:</p>
+<pre class="code" dir="ltr"><code>E363: 'Product' cannot be a result; return a type of outputs/ (routes/products/[id].salam:1:5)
+  help: a result is a type of outputs/, a Vector or api.Page of one, str, int, bool or nothing; models stay on the server</code></pre>
+<p>The model, the output and the conversion with <code dir="ltr">as</code>:</p>
+<pre class="code" dir="ltr"><code>pub struct Product:
+    pub id: ProductId
+    pub sku: Sku
+    pub title: Title
+    pub price: Price
+    pub color: str = ""
+    pub tags: Vector&lt;str&gt; = Vector {}
+    pub created_at: i64 = 0
+    pub cost: int = 0
+end
+
+pub struct ProductView:
+    pub id: ProductId
+    pub sku: Sku
+    pub title: Title
+    pub price: Price
+    pub color: str
+    pub created_at: i64
+end
+
+ret try services.Find(args.id) as ProductView</code></pre>
+<p><code dir="ltr">as</code> turns a model into an output by copying the fields of the same name, through nested structs and <code dir="ltr">Vector</code>s too (<code dir="ltr">users as Vector&lt;UserView&gt;</code>). The field <code dir="ltr">cost</code> of the model is not in the output, so it is not in the answer. Each field of the output needs a field of the same name and type in the model, or a default:</p>
+<pre class="code" dir="ltr"><code>error[E373]: 'Product' has no field 'colour' of type str to fill 'ProductView.colour'
+ --&gt; services/products.salam:23:25</code></pre>
+<p>A field of an output named like a secret (<code dir="ltr">password</code>, <code dir="ltr">token</code>, <code dir="ltr">secret</code>, <code dir="ltr">hash</code>, <code dir="ltr">key</code>, or a name ending in one) is a warning, because outputs are sent to clients:</p>
+<pre class="code" dir="ltr"><code>warning[W373]: output 'ProductView' has a field 'token'; outputs are sent to clients
+ --&gt; outputs/products.salam:7:9
+  help: leave the field out of the output; keep it in a model, which stays on the server</code></pre>
+<p>Other result shapes, as the routes <code dir="ltr">/colors</code>, <code dir="ltr">/ping</code> and <code dir="ltr">/count</code> of the project answer them:</p>
+<pre class="code" dir="ltr"><code>$ curl localhost:8080/colors
+[{"name":"red","hex":"#f00"},{"name":"blue","hex":"#00f"}]
+$ curl localhost:8080/ping
+"pong"
+$ curl localhost:8080/count
+42</code></pre>
+
+<h2 id="shape">How an output is written</h2>
+<p>Three settings in <code dir="ltr">salam.toml</code> change the written form of every output and the keys of every input, so the Salam code does not change:</p>
+<pre class="code" dir="ltr"><code>[api.output]
+keys = "camel"
+envelope = "data"
+omit_empty = true</code></pre>
+<div class="table-wrap"><table>
+<tr><th>setting</th><th>values</th><th>effect</th></tr>
+<tr><td><code dir="ltr">keys</code></td><td><code dir="ltr">"snake"</code> (default), <code dir="ltr">"camel"</code></td><td>with <code dir="ltr">"camel"</code>, <code dir="ltr">created_at</code> is written <code dir="ltr">createdAt</code>, and <code dir="ltr">shipTo</code> is read as <code dir="ltr">ship_to</code>; the snake spelling is still accepted. Only struct fields are renamed: <code dir="ltr">HashMap</code> keys and enum case names are data. The <code dir="ltr">field</code> of an error uses the client's spelling</td></tr>
+<tr><td><code dir="ltr">envelope</code></td><td><code dir="ltr">"none"</code> (default), <code dir="ltr">"data"</code></td><td>with <code dir="ltr">"data"</code> a result is <code dir="ltr">{"data": ..., "meta": {...}}</code>; a page puts <code dir="ltr">next</code> and <code dir="ltr">total</code> in <code dir="ltr">meta</code>. Errors keep their own shape</td></tr>
+<tr><td><code dir="ltr">omit_empty</code></td><td><code dir="ltr">false</code> (default), <code dir="ltr">true</code></td><td>leaves out keys whose value is empty, zero, false or null</td></tr>
+</table></div>
+<pre class="code" dir="ltr"><code>$ curl localhost:8080/products/1
+{"data":{"id":1,"sku":"ABC-100","title":"Lamp","price":1200,"color":"red","createdAt":1766000000},"meta":{"request_id":"8ae4d6d1-1","lang":"en"}}
+
+$ curl 'localhost:8080/products?limit=2'
+{"data":[{"id":1,...},{"id":2,...}],"meta":{"next":"2","total":5,"request_id":"8ae4d6d1-2","lang":"en"}}
+
+$ curl -X POST localhost:8080/orders -H 'content-type: application/json' -d '{"shape":"Dot","shipTo":{}}'
+"fields":[{"field":"shipTo.city","code":"required","message":"City is required"}]</code></pre>
+<p>With <code dir="ltr">omit_empty</code> the order answer above has no <code dir="ltr">first_label</code> and no <code dir="ltr">extra_count</code>, because they are empty and zero.</p>
+
+<h2 id="mistakes">Common mistakes</h2>
+<div class="table-wrap"><table>
+<tr><th>code</th><th>what happened</th><th>fix</th></tr>
+<tr><td>E372</td><td><code dir="ltr">req.Input()</code> reads a struct that is not in <code dir="ltr">inputs/</code></td><td>declare the input there, one per call</td></tr>
+<tr><td>E362</td><td>a route segment has no field of that name in the input, or the field is not <code dir="ltr">int</code>, <code dir="ltr">str</code> or a checked type of them</td><td>add the field or rename the file</td></tr>
+<tr><td>E367</td><td>a <code dir="ltr">Get</code> or <code dir="ltr">Delete</code> input has a field that a query string cannot carry (a struct)</td><td>use scalars and <code dir="ltr">Vector</code>s, or make the call a <code dir="ltr">Post</code></td></tr>
+<tr><td>E369</td><td>a setting does not fit its base, a pattern does not compile, an unknown format, or a constant that fails its type</td><td>fix the type body or the constant</td></tr>
+<tr><td>E155</td><td><code dir="ltr">x as Title</code> without <code dir="ltr">try</code></td><td>write <code dir="ltr">try x as Title</code></td></tr>
+<tr><td>E363</td><td>a model, or another struct outside <code dir="ltr">outputs/</code>, is the result</td><td>return an output and convert with <code dir="ltr">as</code></td></tr>
+<tr><td>E373</td><td>an output field has no field of the same name and type in the model, and no default</td><td>add it to the model or give the output field a default</td></tr>
+<tr><td>W373</td><td>an output field is named like a secret</td><td>keep it in the model</td></tr>
+</table></div>
+
+<h2 id="summary">Summary</h2>
+<div class="table-wrap"><table>
+<tr><th>you want</th><th>write</th></tr>
+<tr><td>read a call's data</td><td><code dir="ltr">args := try req.Input() as NewProduct</code>, a struct of <code dir="ltr">inputs/</code></td></tr>
+<tr><td>check one value</td><td>a type in <code dir="ltr">types/</code> with <code dir="ltr">length</code>, <code dir="ltr">range</code>, <code dir="ltr">format</code>, <code dir="ltr">pattern</code>, <code dir="ltr">values</code>, <code dir="ltr">check</code></td></tr>
+<tr><td>check fields together</td><td><code dir="ltr">rule anyof(a, b)</code> and <code dir="ltr">func check() throw</code> in the input</td></tr>
+<tr><td>make a field optional</td><td><code dir="ltr">pub note: str? = null</code>, then <code dir="ltr">.present</code> and <code dir="ltr">.value</code></td></tr>
+<tr><td>make a field not required</td><td>give it a default; a default is never checked</td></tr>
+<tr><td>page a list</td><td><code dir="ltr">pub use api.Paging</code> in the input, <code dir="ltr">api.Page&lt;T&gt;</code> as the result</td></tr>
+<tr><td>send a choice with data</td><td>an <code dir="ltr">enum</code>, written <code dir="ltr">{"Rect":{"w":2,"h":3}}</code></td></tr>
+<tr><td>answer without leaking a model</td><td>an output struct and <code dir="ltr">try services.Find(id) as ProductView</code></td></tr>
+<tr><td>change key case, wrap results, drop empty keys</td><td><code dir="ltr">[api.output]</code> with <code dir="ltr">keys</code>, <code dir="ltr">envelope</code>, <code dir="ltr">omit_empty</code></td></tr>
+</table></div>
+<p>Next: how every failure is turned into an answer and a message in the caller's language, in <a href="/learn/api-errors/">errors and languages</a>. The routes that carry these inputs are in <a href="/learn/api-routes/">routes and handlers</a>, and the layers that keep models and outputs apart are in <a href="/learn/api-layers/">layers and placement</a>.</p>
+>>

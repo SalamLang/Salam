@@ -7,6 +7,9 @@ object Host {
     @Volatile
     var activity: Activity? = null
 
+    @Volatile
+    var resumed = false
+
     init {
         System.loadLibrary("salamapp")
     }

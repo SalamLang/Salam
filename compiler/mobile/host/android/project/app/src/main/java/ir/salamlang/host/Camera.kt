@@ -135,11 +135,13 @@ object Camera {
         }
         synchronized(lock) {
             stopLocked()
+            nativeState(STARTING)
             wanted = intArrayOf(facing, width, height, fps)
             torchOn = false
-            paused = false
             watch(a)
-            return startLocked()
+            // Opened in the background: onActivityResumed starts it.
+            paused = !Host.resumed
+            return paused || startLocked()
         }
     }
 
@@ -206,21 +208,25 @@ object Camera {
 
     private fun fail(gen: Int, state: Int) {
         synchronized(lock) {
-            if (gen != generation) return
-            stopLocked()
-            wanted = null
+            if (gen == generation) giveUp(state)
         }
+    }
+
+    private fun giveUp(state: Int): Boolean {
+        stopLocked()
+        wanted = null
         nativeState(state)
+        return false
     }
 
     private fun startLocked(): Boolean {
         val want = wanted ?: return false
-        val m = manager() ?: return false
+        val m = manager() ?: return giveUp(FAILED)
         val gen = generation
         try {
-            val id = pick(m, want[0]) ?: return false
+            val id = pick(m, want[0]) ?: return giveUp(FAILED)
             val c = m.getCameraCharacteristics(id)
-            val size = bestSize(sizesOf(c), want[1], want[2]) ?: return false
+            val size = bestSize(sizesOf(c), want[1], want[2]) ?: return giveUp(FAILED)
             val range = bestFps(fpsOf(c), want[3])
             sensorDegrees = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
             front = facingOf(c) == 1
@@ -249,23 +255,21 @@ object Camera {
 
                     override fun onDisconnected(d: CameraDevice) {
                         fail(gen, FAILED)
+                        d.close()
                     }
 
                     override fun onError(d: CameraDevice, error: Int) {
                         fail(gen, if (error == CameraDevice.StateCallback.ERROR_CAMERA_DISABLED) DENIED else FAILED)
+                        d.close()
                     }
                 },
                 h,
             )
             return true
         } catch (e: SecurityException) {
-            stopLocked()
-            nativeState(DENIED)
-            return false
+            return giveUp(DENIED)
         } catch (e: Exception) {
-            stopLocked()
-            nativeState(FAILED)
-            return false
+            return giveUp(FAILED)
         }
     }
 
@@ -292,12 +296,11 @@ object Camera {
                                 s.setRepeatingRequest(b.build(), null, h)
                                 session = s
                                 request = b
+                                nativeState(RUNNING)
                             } catch (e: Exception) {
                                 h.post { fail(gen, FAILED) }
-                                return
                             }
                         }
-                        nativeState(RUNNING)
                     }
 
                     override fun onConfigureFailed(s: CameraCaptureSession) {
@@ -363,8 +366,8 @@ object Camera {
                         if (wanted == null || paused) return
                         paused = true
                         stopLocked()
+                        nativeState(STARTING)
                     }
-                    nativeState(STARTING)
                 }
 
                 override fun onActivityResumed(activity: Activity) {

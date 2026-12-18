@@ -176770,8 +176770,19 @@ end
 @fa "نمای لحظه‌ای"
 pub func Snapshot(): str:
 t := GetText()
-tok := str.Concat("text:", str.FromInt(t.Len() as i64))
+mut h := 0xCBF29CE484222325 as u64
+bytes := t as u8*
+n := t.Len()
+repeat n in i:
+h ^= (bytes[i] as u64)
+h *= (0x100000001B3 as u64)
+end
 mem.Free(t as void*)
+size := str.FromInt(n as i64)
+mark := str.FromInt(h as i64)
+tok := "text:" + size + ":" + mark
+mem.Free(size as void*)
+mem.Free(mark as void*)
 ret tok
 end
 @en "HasChangedSince"
@@ -502397,6 +502408,7 @@ end
 str.BufAppend(b, line)
 n++
 end
+mem.Free(line as void*)
 end
 joined := str.BufStr(b)
 str.BufFree(b)
@@ -502649,7 +502661,7 @@ import mem
 import str
 import conv
 import filepath
-import os.shell
+import os.process
 import os.desktop.paths
 @en "Lock"
 @fa "قفل"
@@ -502709,47 +502721,7 @@ end
 if pid == os.Pid():
 ret false
 end
-if SALAM_OS_WINDOWS:
-pid_text := conv.FormatInt(pid as i64)
-mut args := Vector {} as Vector<str>
-args.Push("/FI")
-args.Push("PID eq " + pid_text)
-args.Push("/NH")
-r := shell.Run("tasklist", args)
-args.Free()
-mem.Free(pid_text as void*)
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-if out.Len() == 0:
-mem.Free(out as void*)
-ret true
-end
-pid2 := conv.FormatInt(pid as i64)
-alive := not str.Contains(out, "No tasks") and str.Contains(out, pid2)
-mem.Free(pid2 as void*)
-mem.Free(out as void*)
-ret not alive
-else:
-pid_text := conv.FormatInt(pid as i64)
-proc_path := "/proc/".Concat(pid_text)
-if os.Exists(proc_path):
-mem.Free(proc_path as void*)
-mem.Free(pid_text as void*)
-ret false
-end
-mem.Free(proc_path as void*)
-cmd := "kill -0 ".Concat(pid_text).Concat(" >/dev/null 2>&1; echo $?")
-mem.Free(pid_text as void*)
-r := shell.Exec(cmd)
-mem.Free(cmd as void*)
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-stale := out != "0"
-mem.Free(out as void*)
-ret stale
-end
+ret not process.Alive(pid)
 end
 @en "OwnerPid"
 @fa "شناسه فرآیند مالک"
@@ -503739,7 +503711,7 @@ end
 mut _power_last_error := ""
 mut _sleep_inhibited := false
 mut _sleep_inhibit_refs := 0
-mut _inhibit_cookie := ""
+mut _inhibitor := process.Child {}
 mut _caffeinate := process.Process {}
 @en "PowerStatus"
 @fa "وضعیت توان"
@@ -503779,6 +503751,18 @@ defer args.Free()
 args.Push("-c")
 args.Push(script)
 ret shell.Run("/bin/sh", args)
+end
+if SALAM_OS_LINUX or SALAM_OS_FREEBSD or SALAM_OS_ANDROID or SALAM_OS_WASM:
+func _stop_inhibitor():
+_asked := _inhibitor.Terminate()
+st := _inhibitor.Wait(2000)
+if st.timed_out:
+_forced := _inhibitor.Kill()
+_last := _inhibitor.Wait(2000)
+end
+_inhibitor.Close()
+_inhibitor = process.Child {}
+end
 end
 @en "LastError"
 @fa "آخرین خطا"
@@ -503970,6 +503954,9 @@ if str.Contains(line, "not charging"):
 st.status_text = str.Clone("not charging")
 else fields.Len() > 1:
 st.status_text = str.Trim(fields.Get(1))
+end
+each field in fields:
+mem.Free(field as void*)
 end
 if st.status_text == "discharging":
 st.on_ac = false
@@ -504189,46 +504176,39 @@ if SALAM_OS_LINUX or SALAM_OS_FREEBSD or SALAM_OS_ANDROID or SALAM_OS_WASM:
 @en "PreventSleep"
 @fa "جلوگیری از خواب"
 pub func PreventSleep(): bool:
-r := _run_sh(
-"command -v systemd-inhibit >/dev/null 2>&1 && systemd-inhibit --what=idle:sleep --why='Salam power inhibit' sleep infinity >/dev/null 2>&1 & echo $!"
-)
-if r.code == 0 and str.Trim(r.out).Len() > 0:
-if _inhibit_cookie.Len() > 0:
-mem.Free(_inhibit_cookie as void*)
-end
-_inhibit_cookie = str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-_sleep_inhibited = true
+if _inhibitor.pid > 0 and _inhibitor.Poll():
 ret _ok()
 end
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+_inhibitor.Close()
+mut c := process.NewCommand("systemd-inhibit")
+defer c.Free()
+c.stdin_mode = process.Null
+c.stdout_mode = process.Pipe
+c.stderr_mode = process.Null
+c.Arg("--what=idle:sleep")
+c.Arg("--why=Salam power inhibit")
+c.Arg("/bin/sh")
+c.Arg("-c")
+c.Arg("echo ready; exec sleep infinity >/dev/null")
+_inhibitor = process.Launch(c)
+mut line := _inhibitor.ReadLine(10000)
+ready := str.StartsWith(line.data, "ready")
+line.Free()
+if not ready:
+_stop_inhibitor()
 _set_error("No supported sleep inhibitor available (systemd-inhibit/loginctl)")
 ret false
+end
+_sleep_inhibited = true
+ret _ok()
 end
 @en "AllowSleep"
 @fa "اجازه خواب"
 pub func AllowSleep(): bool:
-pid := conv.AtoiOr(_inhibit_cookie, 0)
-if pid > 0:
-args_kill := "kill " + str.FromInt(pid as i64) + " >/dev/null 2>&1"
-_ignored := _run_sh(args_kill)
-mem.Free(args_kill as void*)
-mem.Free(_ignored.out as void*)
-mem.Free(_ignored.err as void*)
-if _inhibit_cookie.Len() > 0:
-mem.Free(_inhibit_cookie as void*)
-end
-_inhibit_cookie = ""
+if _inhibitor.pid > 0:
+_stop_inhibitor()
 else:
-_ignored := _run_sh("pkill -f 'systemd-inhibit .*sleep infinity' >/dev/null 2>&1")
-mem.Free(_ignored.out as void*)
-mem.Free(_ignored.err as void*)
-if _inhibit_cookie.Len() > 0:
-mem.Free(_inhibit_cookie as void*)
-end
-_inhibit_cookie = ""
+_other := tool.Code("pkill", ["-f", "systemd-inhibit .*sleep infinity"])
 end
 _sleep_inhibited = false
 ret _ok()
@@ -505434,7 +505414,30 @@ end
 else:
 extern:
 func geteuid(): u32
-func getpgid(pid: int): int
+end
+if SALAM_OS_MAC or SALAM_OS_FREEBSD:
+extern:
+func __error(): int*
+end
+else SALAM_OS_OPENBSD or SALAM_OS_NETBSD:
+extern:
+func __errno(): int*
+end
+else SALAM_OS_LINUX and not SALAM_OS_ANDROID:
+extern:
+func __errno_location(): void*
+end
+end
+func _errno(): int:
+if SALAM_OS_MAC or SALAM_OS_FREEBSD:
+ret __error()[0]
+else SALAM_OS_ANDROID or SALAM_OS_OPENBSD or SALAM_OS_NETBSD:
+ret __errno()[0]
+else SALAM_OS_LINUX:
+ret (__errno_location() as int*)[0]
+else:
+ret 0
+end
 end
 end
 func _sh_quote(text: str): str:
@@ -505520,7 +505523,7 @@ mem.Free(code)
 _closed := CloseHandle(h)
 ret ok != 0 and value == (259 as u32)
 else:
-ret getpgid(pid) >= 0
+ret kill(pid, 0) == 0 or _errno() == 1
 end
 end
 @en "RunElevated"
@@ -507034,8 +507037,10 @@ import os
 import mem
 import str
 import filepath
-import os.user
+import os.internal.tool
+import os.process
 import os.shell
+import os.user
 @en "Kind"
 @fa "نوع"
 pub enum Kind:
@@ -507316,19 +507321,24 @@ out := str.BufStr(sb)
 str.BufFree(sb)
 ret out
 end
-func _systemctl_user(args: str): int:
-cmd := "systemctl --user ".Concat(args)
-defer mem.Free(cmd as void*)
-ret shell.System(cmd)
+func _systemctl(kind: Kind, verb: str, id: str): int:
+mut args := Vector {} as Vector<str>
+defer args.Free()
+if kind != Kind.SystemService:
+args.Push("--user")
 end
-func _systemctl_sys(args: str): int:
-cmd := "systemctl ".Concat(args)
-defer mem.Free(cmd as void*)
-ret shell.System(cmd)
+args.Push(verb)
+unit := id + ".service"
+defer mem.Free(unit as void*)
+if id.Len() > 0:
+args.Push("--")
+args.Push(unit)
 end
-func _systemctl(kind: Kind, args: str): int:
-if kind == Kind.SystemService: ret _systemctl_sys(args) end
-ret _systemctl_user(args)
+mut p := process.Start("systemctl", args)
+if p.pid <= 0:
+ret 127
+end
+ret process.Wait(p)
 end
 end
 @en "NewSpec"
@@ -507383,11 +507393,9 @@ defer mem.Free(path as void*)
 content := _build_unit(spec)
 defer mem.Free(content as void*)
 if io.WriteFile(path, content) < 0: ret false end
-_ := _systemctl(spec.kind, "daemon-reload")
+_ := _systemctl(spec.kind, "daemon-reload", "")
 if spec.run_at_load:
-en := "enable ".Concat(spec.id).Concat(".service")
-defer mem.Free(en as void*)
-_ := _systemctl(spec.kind, en)
+_ := _systemctl(spec.kind, "enable", spec.id)
 end
 ret true
 else SALAM_OS_WINDOWS:
@@ -507426,15 +507434,13 @@ if os.Exists(path): ret os.Remove(path) == 0 end
 ret true
 else SALAM_OS_LINUX:
 _ := Stop(id, kind)
-dis := "disable ".Concat(id).Concat(".service")
-defer mem.Free(dis as void*)
-_ := _systemctl(kind, dis)
+_ := _systemctl(kind, "disable", id)
 path := _unit_path(id, kind)
 defer mem.Free(path as void*)
 if os.Exists(path):
 if os.Remove(path) != 0: ret false end
 end
-_ := _systemctl(kind, "daemon-reload")
+_ := _systemctl(kind, "daemon-reload", "")
 ret true
 else SALAM_OS_WINDOWS:
 if kind == Kind.UserAgent:
@@ -507465,9 +507471,7 @@ path := _plist_path(id, kind)
 defer mem.Free(path as void*)
 ret _launchctl("load", path) == 0
 else SALAM_OS_LINUX:
-args := "start ".Concat(id).Concat(".service")
-defer mem.Free(args as void*)
-ret _systemctl(kind, args) == 0
+ret _systemctl(kind, "start", id) == 0
 else SALAM_OS_WINDOWS:
 if kind == Kind.UserAgent:
 ret false
@@ -507491,9 +507495,7 @@ path := _plist_path(id, kind)
 defer mem.Free(path as void*)
 ret _launchctl("unload", path) == 0
 else SALAM_OS_LINUX:
-args := "stop ".Concat(id).Concat(".service")
-defer mem.Free(args as void*)
-ret _systemctl(kind, args) == 0
+ret _systemctl(kind, "stop", id) == 0
 else SALAM_OS_WINDOWS:
 if kind == Kind.UserAgent:
 ret false
@@ -507512,9 +507514,7 @@ end
 @fa "راه‌اندازی مجدد"
 pub func Restart(id: str, kind: Kind): bool:
 if SALAM_OS_LINUX:
-args := "restart ".Concat(id).Concat(".service")
-defer mem.Free(args as void*)
-ret _systemctl(kind, args) == 0
+ret _systemctl(kind, "restart", id) == 0
 else:
 _ := Stop(id, kind)
 ret Start(id, kind)
@@ -507534,17 +507534,11 @@ defer mem.Free(path as void*)
 ret os.Exists(path)
 else SALAM_OS_WINDOWS:
 if kind == Kind.UserAgent:
-cmd := "reg query HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v ".Concat(
-_quote_cmd_arg(id)
-).Concat(" >nul 2>&1")
-defer mem.Free(cmd as void*)
-ret shell.System(cmd) == 0
+ret tool.Code("reg", [
+"query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", id
+]) == 0
 else:
-sid := _quote_cmd_arg(id)
-cmd := "sc query ".Concat(sid).Concat(" >nul 2>&1")
-mem.Free(sid as void*)
-defer mem.Free(cmd as void*)
-ret shell.System(cmd) == 0
+ret tool.Code("sc", ["query", id]) == 0
 end
 else:
 ret false
@@ -507555,30 +507549,20 @@ end
 pub func Status(id: str, kind: Kind): str:
 if IsInstalled(id, kind) == false: ret "not-installed" end
 if SALAM_OS_LINUX:
-args := "is-active ".Concat(id).Concat(".service")
-defer mem.Free(args as void*)
-rc := _systemctl(kind, args)
+rc := _systemctl(kind, "is-active", id)
 if rc == 0: ret "running" end
-show := "show -p ActiveState --value ".Concat(id).Concat(".service")
-defer mem.Free(show as void*)
-r := _systemctl(kind, show)
 if rc == 3: ret "stopped" end
 ret "installed"
 else SALAM_OS_MAC:
 ret "installed"
 else SALAM_OS_WINDOWS:
 if kind == Kind.SystemService:
-sid := _quote_cmd_arg(id)
-cmd := "sc query ".Concat(sid)
-mem.Free(sid as void*)
-defer mem.Free(cmd as void*)
-r := shell.Exec(cmd)
+text := tool.Read("sc", ["query", id])
 mut st := "installed"
-if str.Contains(r.out, "RUNNING"): st = "running" end
-if str.Contains(r.out, "STOPPED"): st = "stopped" end
-if str.Contains(r.out, "START_PENDING") or str.Contains(r.out, "STOP_PENDING"): st = "pending" end
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+if str.Contains(text, "RUNNING"): st = "running" end
+if str.Contains(text, "STOPPED"): st = "stopped" end
+if str.Contains(text, "START_PENDING") or str.Contains(text, "STOP_PENDING"): st = "pending" end
+mem.Free(text as void*)
 ret st
 end
 ret "enabled"

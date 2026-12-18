@@ -124324,6 +124324,7 @@ end
 _listen()
 _waiting = false
 _denied = false
+_last_state = 0
 _want_facing = _facing_code(facing)
 _want_width = width
 _want_height = height
@@ -124972,7 +124973,7 @@ ret salam_host_camera_read(out, cap, format, info)
 end
 end
 package camera
-if not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and (not SALAM_OS_LINUX or defined(SALAM_JS)):
+if not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not SALAM_OS_LINUX and not defined(SALAM_JS):
 func _os_supported(): bool:
 ret false
 end
@@ -124999,6 +125000,391 @@ ret 0.0
 end
 func _os_read(_out: u8*, _cap: int, _format: int, _info: f64*): int:
 ret 0
+end
+end
+package camera
+if defined(SALAM_JS):
+import dom
+import str
+extern:
+func salam_js_new(ctor: i64, ...): i64
+func salam_js_call(obj: i64, method: str, ...): i64
+func salam_js_is_nullish(value: i64): bool
+func salam_js_typeof(value: i64): str
+func salam_js_obj0(): i64
+func salam_js_array0(): i64
+func salam_js_null(): i64
+end
+mut _web_run := 0
+mut _web_state := 0
+mut _web_stream := 0 as i64
+mut _web_track := 0 as i64
+mut _web_video := 0 as i64
+mut _web_canvas := 0 as i64
+mut _web_bytes := 0 as i64
+mut _web_ready := false
+mut _web_seq := 0.0
+mut _web_drawn := 0.0
+mut _web_time := 0.0
+mut _web_shown := -1.0
+mut _web_w := 0
+mut _web_h := 0
+mut _web_watched := false
+mut _web_cameras := ""
+func _web_media(): i64:
+nav := dom.Global("navigator")
+ret salam_js_is_nullish(nav) ? nav : dom.GetProp(nav, "mediaDevices")
+end
+func _web_can(obj: i64, method: str): bool:
+ret not salam_js_is_nullish(obj) and salam_js_typeof(dom.GetProp(obj, method)) == "function"
+end
+func _web_redraw():
+win := dom.Global("window")
+if _web_can(win, "__salam_invalidate"):
+_r := dom.Call0(win, "__salam_invalidate")
+end
+end
+func _web_wake():
+_changed()
+_web_redraw()
+end
+func _web_quiet(promise: i64):
+if _web_can(promise, "catch"):
+_r := salam_js_call(promise, "catch", (_e: i64): ret end)
+end
+end
+func _web_end(stream: i64):
+tracks := dom.Call0(stream, "getTracks")
+repeat dom.CountOf(tracks) as int in i:
+_r := dom.Call0(dom.ItemAt(tracks, i as i64), "stop")
+end
+end
+func _web_stop(state: int):
+_web_run++
+_web_state = state
+_web_ready = false
+if _web_stream != 0:
+_web_end(_web_stream)
+dom.SetProp(_web_video, "srcObject", salam_js_null())
+end
+if _web_canvas != 0:
+dom.SetNum(_web_canvas, "width", 0.0)
+dom.SetNum(_web_canvas, "height", 0.0)
+end
+_web_stream = 0
+_web_track = 0
+_web_video = 0
+_web_canvas = 0
+_web_bytes = 0
+end
+func _web_fail(run: int, state: int):
+if run == _web_run:
+_web_stop(state)
+_web_wake()
+end
+end
+func _web_refused(run: int, e: i64):
+name := salam_js_is_nullish(e) ? "" : dom.GetStr(e, "name")
+_web_fail(run, name == "NotAllowedError" or name == "SecurityError" ? 3 : 4)
+end
+func _web_later(run: int, e: i64):
+_t := dom.SetTimeout((): _web_refused(run, e) end, 0)
+end
+func _web_limit(caps: i64, name: str, side: str): int:
+if salam_js_is_nullish(caps):
+ret 0
+end
+range := dom.GetProp(caps, name)
+ret salam_js_is_nullish(range) ? 0 : (dom.GetNum(range, side) + 0.5) as int
+end
+func _web_facing(caps: i64): int:
+modes := salam_js_is_nullish(caps) ? caps : dom.GetProp(caps, "facingMode")
+if salam_js_is_nullish(modes) or dom.CountOf(modes) == 0:
+ret 2
+end
+mode := dom.GetStr(modes, "0")
+ret mode == "user" ? 1 : (mode == "environment" ? 0 : 2)
+end
+func _web_describe(one: i64): str:
+caps := _web_can(one, "getCapabilities") ? dom.Call0(one, "getCapabilities") : 0 as i64
+here := caps != 0 and not salam_js_is_nullish(caps)
+w := here ? _web_limit(caps, "width", "max") : 0
+h := here ? _web_limit(caps, "height", "max") : 0
+size := w > 0 and h > 0 ? str.FromInt(w) + "x" + str.FromInt(h) : ""
+low := here ? _web_limit(caps, "frameRate", "min") : 0
+high := here ? _web_limit(caps, "frameRate", "max") : 0
+facing := here ? _web_facing(caps) : 2
+ret dom.GetStr(one, "deviceId") + "\x1f" + str.FromInt(facing) + "\x1f" + size + "\x1f" + str.FromInt(low) + "\x1f" + str.FromInt(high)
+end
+func _web_listed(list: i64):
+mut out := ""
+repeat dom.CountOf(list) as int in i:
+one := dom.ItemAt(list, i as i64)
+if dom.GetStr(one, "kind") == "videoinput":
+out = out.Len() > 0 ? out + "\x1e" + _web_describe(one) : _web_describe(one)
+end
+end
+if out != _web_cameras:
+_web_cameras = out
+_web_wake()
+end
+end
+func _web_refresh():
+media := _web_media()
+if _web_can(media, "enumerateDevices"):
+_r := salam_js_call(
+dom.Call0(media, "enumerateDevices"),
+"then",
+(list: i64): _web_listed(list) end,
+(_e: i64): ret end
+)
+end
+end
+func _web_watch():
+if _web_watched:
+ret
+end
+_web_watched = true
+media := _web_media()
+if _web_can(media, "addEventListener"):
+dom.OnEvent(media, "devicechange", (): _web_refresh() end)
+end
+_web_refresh()
+end
+func _web_next(run: int):
+if _web_can(_web_video, "requestVideoFrameCallback"):
+_r := salam_js_call(
+_web_video,
+"requestVideoFrameCallback",
+(t: f64, info: i64): _web_frame(run, t, dom.GetNum(info, "captureTime")) end
+)
+else:
+dom.RequestFrame((t: f64): _web_look(run, t) end)
+end
+end
+func _web_look(run: int, t: f64):
+if run != _web_run:
+ret
+end
+at := dom.GetNum(_web_video, "currentTime")
+if dom.GetNum(_web_video, "readyState") < 2.0 or at == _web_shown:
+_web_next(run)
+ret
+end
+_web_shown = at
+_web_frame(run, t, 0.0)
+end
+func _web_frame(run: int, t: f64, captured: f64):
+if run != _web_run:
+ret
+end
+_web_next(run)
+w := dom.GetNum(_web_video, "videoWidth") as int
+h := dom.GetNum(_web_video, "videoHeight") as int
+if w <= 0 or h <= 0 or w > 8192 or h > 8192:
+ret
+end
+_web_w = w
+_web_h = h
+_web_seq++
+at := (captured > 0.0 ? captured : t) * 1000000.0
+_web_time = at > _web_time ? at : _web_time
+_web_ready = true
+_web_state = 2
+_web_wake()
+end
+func _web_begin(run: int, stream: i64):
+if run != _web_run:
+_web_end(stream)
+ret
+end
+tracks := dom.Call0(stream, "getVideoTracks")
+if dom.CountOf(tracks) == 0:
+_web_end(stream)
+_web_fail(run, 4)
+ret
+end
+_web_stream = stream
+_web_track = dom.ItemAt(tracks, 0)
+_web_video = dom.Create("video")
+_web_shown = -1.0
+dom.OnEvent(_web_track, "ended", (): _web_fail(run, 4) end)
+dom.SetAttr(_web_video, "playsinline", "")
+dom.SetBool(_web_video, "muted", true)
+dom.SetBool(_web_video, "autoplay", true)
+dom.SetProp(_web_video, "srcObject", stream)
+_web_next(run)
+played := dom.Call0(_web_video, "play")
+if _web_can(played, "catch"):
+_r := salam_js_call(played, "catch", (_e: i64): _web_fail(run, 4) end)
+end
+_web_refresh()
+end
+func _web_ideal(value: f64): i64:
+out := salam_js_obj0()
+dom.SetNum(out, "ideal", value)
+ret out
+end
+func _web_wanted(facing: int, width: int, height: int, fps: int): i64:
+video := salam_js_obj0()
+dom.SetProp(video, "width", _web_ideal(width as f64))
+dom.SetProp(video, "height", _web_ideal(height as f64))
+if fps > 0:
+dom.SetProp(video, "frameRate", _web_ideal(fps as f64))
+end
+if facing < 2:
+side := facing == 1 ? "user" : "environment"
+mode := salam_js_obj0()
+dom.SetStr(mode, "ideal", side)
+dom.SetProp(video, "facingMode", mode)
+first := salam_js_obj0()
+dom.SetStr(first, "facingMode", side)
+list := salam_js_array0()
+_p := salam_js_call(list, "push", first)
+dom.SetProp(video, "advanced", list)
+end
+out := salam_js_obj0()
+dom.SetProp(out, "video", video)
+dom.SetBool(out, "audio", false)
+ret out
+end
+func _web_draw(): bool:
+if _web_drawn == _web_seq and _web_bytes != 0:
+ret true
+end
+if _web_canvas == 0:
+_web_canvas = dom.Create("canvas")
+end
+if dom.GetNum(_web_canvas, "width") != _web_w as f64 or dom.GetNum(_web_canvas, "height") != _web_h as f64:
+dom.SetNum(_web_canvas, "width", _web_w as f64)
+dom.SetNum(_web_canvas, "height", _web_h as f64)
+end
+how := salam_js_obj0()
+dom.SetBool(how, "willReadFrequently", true)
+pen := salam_js_call(_web_canvas, "getContext", "2d", how)
+if salam_js_is_nullish(pen):
+ret false
+end
+_d := salam_js_call(pen, "drawImage", _web_video, 0, 0, _web_w, _web_h)
+picture := dom.Call4(pen, "getImageData", 0.0, 0.0, _web_w as f64, _web_h as f64)
+data := dom.GetProp(picture, "data")
+_web_bytes = salam_js_new(dom.Global("Uint8Array"), dom.GetProp(data, "buffer"))
+_web_drawn = _web_seq
+ret true
+end
+func _web_chroma(sum: int): u8:
+v := (sum + 131072) >> 18
+ret (v < -128 ? 0 : (v > 127 ? 255 : v + 128)) as u8
+end
+func _web_nv12(src: u8*, w: int, h: int, out: u8*):
+row := ((w + 1) / 2) * 2
+plane := w * h
+repeat h in y:
+repeat w in x:
+k := (y * w + x) * 4
+out[y * w + x] = ((19595 * (src[k] as int) + 38470 * (src[k + 1] as int) + 7471 * (src[k + 2] as int) + 32768) >> 16) as u8
+end
+end
+repeat (h + 1) / 2 in j:
+y0 := j * 2
+y1 := y0 + 1 < h ? y0 + 1 : y0
+repeat row / 2 in i:
+x0 := i * 2
+x1 := x0 + 1 < w ? x0 + 1 : x0
+a := (y0 * w + x0) * 4
+b := (y0 * w + x1) * 4
+c := (y1 * w + x0) * 4
+d := (y1 * w + x1) * 4
+red := (src[a] as int) + (src[b] as int) + (src[c] as int) + (src[d] as int)
+green := (src[a + 1] as int) + (src[b + 1] as int) + (src[c + 1] as int) + (src[d + 1] as int)
+blue := (src[a + 2] as int) + (src[b + 2] as int) + (src[c + 2] as int) + (src[d + 2] as int)
+o := plane + j * row + x0
+out[o] = _web_chroma(32768 * blue - 11058 * red - 21710 * green)
+out[o + 1] = _web_chroma(32768 * red - 27439 * green - 5329 * blue)
+end
+end
+end
+func _os_supported(): bool:
+if salam_js_is_nullish(dom.Global("document")) or not _web_can(_web_media(), "getUserMedia"):
+ret false
+end
+_web_watch()
+ret true
+end
+func _os_asks(): bool:
+ret false
+end
+func _os_list(): str:
+ret str.Clone(_web_cameras)
+end
+func _os_open(facing: int, width: int, height: int, fps: int): bool:
+_web_stop(1)
+run := _web_run
+_t := dom.SetTimeout((): _web_wake() end, 0)
+_r := salam_js_call(
+salam_js_call(_web_media(), "getUserMedia", _web_wanted(facing, width, height, fps)),
+"then",
+(stream: i64): _web_begin(run, stream) end,
+(e: i64): _web_later(run, e) end
+)
+ret true
+end
+func _os_close(): bool:
+open := _web_state == 1 or _web_state == 2
+idle := _web_state == 0
+_web_stop(0)
+if not idle:
+_t := dom.SetTimeout((): _web_wake() end, 0)
+end
+ret open
+end
+func _os_state(): int:
+ret _web_state
+end
+func _os_torch(enabled: bool): bool:
+if _web_track == 0 or not _web_can(_web_track, "getCapabilities"):
+ret false
+end
+if not dom.GetBool(dom.Call0(_web_track, "getCapabilities"), "torch"):
+ret false
+end
+light := salam_js_obj0()
+dom.SetBool(light, "torch", enabled)
+list := salam_js_array0()
+_p := salam_js_call(list, "push", light)
+how := salam_js_obj0()
+dom.SetProp(how, "advanced", list)
+_web_quiet(salam_js_call(_web_track, "applyConstraints", how))
+ret true
+end
+func _os_seq(): f64:
+ret _web_ready ? _web_seq : 0.0
+end
+func _os_read(out: u8*, cap: int, format: int, info: f64*): int:
+if not _web_ready:
+ret 0
+end
+w := _web_w
+h := _web_h
+need := format == 1 ? w * h + ((w + 1) / 2) * 2 * ((h + 1) / 2) : w * h * 4
+if out == null or cap < need:
+ret -need
+end
+if not _web_draw():
+ret 0
+end
+if format == 1:
+_web_nv12((_web_bytes as void*) as u8*, w, h, out)
+else:
+put := dom.GetProp(dom.GetProp(dom.Global("Uint8Array"), "prototype"), "set")
+_r := salam_js_call(put, "call", out as void*, _web_bytes)
+end
+info[0] = _web_seq
+info[1] = w as f64
+info[2] = h as f64
+info[3] = 0.0
+info[4] = _web_time
+ret need
 end
 end
 @en "device"
@@ -131903,6 +132289,1270 @@ else:
 _say_state = 2
 end
 ret true
+end
+end
+package system
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+import conv
+import env
+import gui.device
+import io
+import mem
+import os
+import os.dbus
+import sort
+import str
+import time
+end
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+const _LOGIND := "org.freedesktop.login1"
+const _UPOWER := "org.freedesktop.UPower"
+const _UPOWER_PATH := "/org/freedesktop/UPower"
+const _UPOWER_BATTERY := "/org/freedesktop/UPower/devices/DisplayDevice"
+const _PROFILES := "org.freedesktop.UPower.PowerProfiles"
+const _PROFILES_PATH := "/org/freedesktop/UPower/PowerProfiles"
+const _UDISKS := "org.freedesktop.UDisks2"
+const _UDISKS_PATH := "/org/freedesktop/UDisks2"
+const _OBJECTS := "org.freedesktop.DBus.ObjectManager"
+mut _lx_root := ""
+mut _lx_bus := dbus.Bus {}
+mut _lx_on_bus := false
+mut _lx_sleep := false
+mut _lx_upower := false
+mut _lx_disks := false
+mut _lx_flags := 0
+mut _lx_watch := 0
+mut _lx_next := 0 as i64
+func _lx_dir(tail: str): Vector<str>:
+path := _lx_root + tail
+ret os.IsDir(path) ? os.ListDir(path) : Vector {} as Vector<str>
+end
+func _lx_text(tail: str): str:
+path := _lx_root + tail
+if not os.Exists(path):
+ret str.Clone("")
+end
+raw := io.ReadFile(path)
+out := str.Trim(raw)
+mem.Free(raw as void*)
+ret out
+end
+func _lx_number(tail: str, fallback: int): int:
+text := _lx_text(tail)
+n := conv.AtoiOr(text, fallback)
+mem.Free(text as void*)
+ret n
+end
+func _lx_follow(sender: str, path: str, iface: str, member: str): bool:
+try:
+rule := dbus.SignalRule(sender, path, iface, member)
+defer mem.Free(rule as void*)
+try _lx_bus.AddMatch(rule)
+ret true
+catch e:
+e.Release()
+ret false
+end
+end
+func _lx_property(service: str, path: str, iface: str, name: str, found &: bool): dbus.Value:
+found = false
+if _lx_on_bus:
+try:
+v := try _lx_bus.GetProperty(service, path, iface, name)
+found = true
+ret v
+catch e:
+e.Release()
+end
+end
+ret dbus.Value {}
+end
+func _lx_int(service: str, path: str, iface: str, name: str, fallback: int): int:
+mut found := false
+mut v := _lx_property(service, path, iface, name, found)
+mut out := fallback
+if found and v.IsInteger():
+out = v.n as int
+else found and v.sig == "d":
+out = (v.f + 0.5) as int
+end
+dbus.FreeValue(v)
+ret out
+end
+func _lx_saver(): bool:
+mut found := false
+mut v := _lx_property(_PROFILES, _PROFILES_PATH, _PROFILES, "ActiveProfile", found)
+out := found and v.sig == "s" and v.s == "power-saver"
+dbus.FreeValue(v)
+ret out
+end
+func _lx_signal(m: dbus.Message):
+if m.kind != dbus.MessageKind.Signal:
+ret
+end
+if m.Is("org.freedesktop.login1.Manager", "PrepareForSleep"):
+if m.body.Len() == 1 and m.body.Get(0).sig == "b":
+_lx_flags |= m.body.Get(0).n != 0 ? _SLEEP : _WAKE
+end
+else m.path.StartsWith(_UDISKS_PATH):
+_lx_flags |= _DRIVES
+else m.path.StartsWith(_UPOWER_PATH):
+_lx_flags |= _POWER
+end
+end
+func _lx_lost():
+_lx_bus.Close()
+_lx_on_bus = false
+_lx_sleep = false
+_lx_upower = false
+_lx_disks = false
+end
+func _lx_pump():
+mut left := _lx_on_bus ? 200 : 0
+until left > 0:
+left--
+try:
+mut m := try _lx_bus.Next(0)
+if m.kind == dbus.MessageKind.Invalid:
+left = 0
+end
+_lx_signal(m)
+dbus.FreeMessage(m)
+catch e:
+e.Release()
+_lx_lost()
+left = 0
+end
+end
+now := time.MonoMillis()
+if now >= _lx_next:
+_lx_next = now + (2000 as i64)
+_lx_flags |= _THERMAL | _DISPLAYS
+if not _lx_upower:
+_lx_flags |= _POWER
+end
+end
+end
+func _lx_connect():
+try:
+_lx_bus = try dbus.SystemBus()
+_lx_bus.timeout_ms = 2000
+_lx_on_bus = true
+catch e:
+e.Release()
+ret
+end
+_lx_sleep = _lx_follow(_LOGIND, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep")
+_lx_upower = _lx_int(_UPOWER, _UPOWER_PATH, _UPOWER, "OnBattery", -1) >= 0 and _lx_follow(_UPOWER, "", dbus.properties_interface, "PropertiesChanged")
+if _lx_upower:
+_more := _lx_follow(_PROFILES, _PROFILES_PATH, dbus.properties_interface, "PropertiesChanged")
+end
+_lx_disks = _lx_follow(_UDISKS, _UDISKS_PATH, _OBJECTS, "") and _lx_follow(_UDISKS, "", dbus.properties_interface, "PropertiesChanged")
+if _lx_disks:
+mut tree := _lx_objects()
+_lx_disks = tree.IsDict()
+dbus.FreeValue(tree)
+end
+end
+func _lx_objects(): dbus.Value:
+none := Vector {} as Vector<dbus.Value>
+try:
+out := try _lx_bus.Call(_UDISKS, _UDISKS_PATH, _OBJECTS, "GetManagedObjects", none)
+if out.Len() == 1 and out.Get(0).sig == "a{oa{sa{sv}}}":
+tree := out.Get(0)
+out.Free()
+ret tree
+end
+dbus.FreeValues(out)
+catch e:
+e.Release()
+end
+ret dbus.Value {}
+end
+func _lx_part(group: dbus.Value, key: str): dbus.Value:
+if group.Has(key):
+try:
+ret try group.Get(key)
+catch e:
+e.Release()
+end
+end
+ret dbus.Value {}
+end
+func _lx_bytes(v: dbus.Value): str:
+mut b := str.NewBuilder()
+each item in v.items:
+if item.n == 0:
+break
+end
+str.BufAppendChar(b, item.n as int)
+end
+out := str.BufStr(b)
+str.BufFree(b)
+ret out
+end
+func _lx_drive(tree: dbus.Value, path: str, faces: dbus.Value, list &: str.StringBuilder):
+block := _lx_part(faces, "org.freedesktop.UDisks2.Block")
+mounts := _lx_part(_lx_part(faces, "org.freedesktop.UDisks2.Filesystem"), "MountPoints")
+if mounts.Len() == 0 or _lx_part(block, "HintSystem").n != 0:
+ret
+end
+owner := _lx_part(_lx_part(tree, _lx_part(block, "Drive").s), "org.freedesktop.UDisks2.Drive")
+mut name := _lx_part(block, "IdLabel").s
+if name == "":
+name = _lx_part(owner, "Model").s
+end
+removable := _lx_part(owner, "Removable").n != 0 or _lx_part(owner, "ConnectionBus").s == "usb"
+size := str.FromInt(_lx_part(block, "Size").n)
+each mount in mounts.items:
+at := _lx_bytes(mount)
+_add(list, [path, name, at, size, removable ? "1" : "0"])
+mem.Free(at as void*)
+end
+mem.Free(size as void*)
+end
+func _lx_sys_power(): Power:
+mut p := Power {}
+base := "/sys/class/power_supply"
+names := _lx_dir(base)
+mut mains := false
+each name in names:
+at := base + "/" + name
+kind := _lx_text(at + "/type")
+scope := _lx_text(at + "/scope")
+if kind == "Battery" and scope != "Device":
+p.percent = _lx_number(at + "/capacity", p.percent)
+status := _lx_text(at + "/status")
+p.charging = p.charging or status == "Charging"
+if p.source == PowerSource.Unknown:
+p.source = status == "Discharging" ? PowerSource.Battery : PowerSource.Mains
+end
+mem.Free(status as void*)
+else kind == "Mains" or kind == "USB":
+mains = mains or _lx_number(at + "/online", 0) == 1
+end
+mem.Free(kind as void*)
+mem.Free(scope as void*)
+end
+names.FreeAll()
+if mains:
+p.source = PowerSource.Mains
+end
+ret p
+end
+func _lx_zone(at: str): ThermalState:
+mut warm := 0
+mut critical := 0
+mut i := 0
+until i < 16:
+kind := _lx_text(at + "/trip_point_" + str.FromInt(i) + "_type")
+degrees := _lx_number(at + "/trip_point_" + str.FromInt(i) + "_temp", 0)
+if kind == "":
+i = 16
+else kind == "critical":
+critical = degrees
+else (kind == "hot" or kind == "passive") and degrees > 0 and (warm == 0 or degrees < warm):
+warm = degrees
+end
+mem.Free(kind as void*)
+i++
+end
+heat := _lx_number(at + "/temp", 0)
+if heat <= 0:
+ret ThermalState.Unknown
+end
+ret JudgeHeat((heat as f64) / 1000.0, (warm as f64) / 1000.0, (critical as f64) / 1000.0)
+end
+func _os_supported(): bool:
+ret true
+end
+func _os_reports(topic: Topic): bool:
+ret match topic:
+Topic.Sleep: _lx_sleep end
+Topic.Wake: _lx_sleep end
+Topic.Power: _os_power().source != PowerSource.Unknown end
+Topic.Thermal: _os_thermal() != ThermalState.Unknown end
+Topic.Displays: os.IsDir(_lx_root + "/sys/class/drm") end
+else: _lx_disks end
+end
+end
+func _os_start(): bool:
+root := env.Get("SALAM_SYSTEM")
+_lx_root = ""
+if root.Len() > 0:
+_lx_root = _keep(root)
+mem.Free(root as void*)
+end
+_lx_flags = 0
+_lx_next = time.MonoMillis() + (2000 as i64)
+_lx_connect()
+_lx_watch = device.Watch(
+250, ():
+_lx_pump()
+ret _lx_flags != 0
+end
+)
+ret true
+end
+func _os_stop():
+device.Unwatch(_lx_watch)
+_lx_watch = 0
+if _lx_on_bus:
+_lx_lost()
+end
+end
+func _os_poll(): int:
+_lx_pump()
+flags := _lx_flags
+_lx_flags = 0
+ret flags
+end
+func _os_power(): Power:
+if not _lx_upower:
+ret _lx_sys_power()
+end
+mut p := Power { saver = _lx_saver() }
+battery := _lx_int(_UPOWER, _UPOWER_PATH, _UPOWER, "OnBattery", -1)
+if battery < 0:
+ret _lx_sys_power()
+end
+p.source = battery == 1 ? PowerSource.Battery : PowerSource.Mains
+device_face := "org.freedesktop.UPower.Device"
+if _lx_int(_UPOWER, _UPOWER_BATTERY, device_face, "IsPresent", 0) == 1:
+p.percent = _lx_int(_UPOWER, _UPOWER_BATTERY, device_face, "Percentage", -1)
+p.charging = _lx_int(_UPOWER, _UPOWER_BATTERY, device_face, "State", 0) == 1
+end
+ret p
+end
+func _os_thermal(): ThermalState:
+base := "/sys/class/thermal"
+names := _lx_dir(base)
+mut worst := ThermalState.Unknown
+each name in names:
+if name.StartsWith("thermal_zone"):
+state := _lx_zone(base + "/" + name)
+if (state as int) > (worst as int):
+worst = state
+end
+end
+end
+names.FreeAll()
+ret worst
+end
+func _os_displays(): str:
+base := "/sys/class/drm"
+names := _lx_dir(base)
+sort.Sort(names)
+mut list := str.NewBuilder()
+each name in names:
+status := _lx_text(base + "/" + name + "/status")
+if status == "connected":
+modes := _lx_text(base + "/" + name + "/modes")
+end_at := str.IndexOf(modes, "\n")
+first := end_at < 0 ? str.Clone(modes) : modes.Substr(0, end_at)
+size := first.Split("x")
+dash := str.IndexOf(name, "-")
+label := dash < 0 ? str.Clone(name) : name.Substr(dash + 1, name.Len() - dash - 1)
+_add(
+list,
+[name, label, size[0], size.Len() > 1 ? size[1] : "0", str.BufIsEmpty(list) ? "1" : "0"]
+)
+mem.Free(label as void*)
+size.FreeAll()
+mem.Free(first as void*)
+mem.Free(modes as void*)
+end
+mem.Free(status as void*)
+end
+names.FreeAll()
+ret _built(list)
+end
+func _os_drives(): str:
+mut list := str.NewBuilder()
+if _lx_disks:
+mut tree := _lx_objects()
+each entry in tree.items:
+_lx_drive(tree, entry.items.Get(0).s, entry.items.Get(1), list)
+end
+dbus.FreeValue(tree)
+end
+ret _built(list)
+end
+end
+package system
+if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
+import fs.meta
+import gui.device
+import mem
+import os
+import os.dl
+import sort
+import str
+import time
+end
+if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
+link dynamic "objc"
+extern:
+func objc_getClass(name: str): void*
+func sel_registerName(name: str): void*
+func objc_msgSend(receiver: void*, selector: void*): void*
+func mach_absolute_time(): u64
+func mach_continuous_time(): u64
+func mach_timebase_info(info: void*): int
+end
+mut _mac_watch := 0
+mut _mac_flags := 0
+mut _mac_next := 0 as i64
+mut _mac_slept := 0 as i64
+mut _mac_power_lib := null as void*
+mut _mac_screen_lib := null as void*
+mut _mac_percent := -1
+mut _mac_percent_at := 0 as i64
+mut _mac_source := PowerSource.Unknown
+mut _mac_charging := false
+func _mac_info(): void*:
+kind := objc_getClass("NSProcessInfo")
+if kind == null:
+ret null
+end
+send := (&objc_msgSend) as extern func (void*, void*) void* ret send(kind, sel_registerName("processInfo"))
+end
+func _mac_knows(recv: void*, name: str): bool:
+if recv == null:
+ret false
+end
+ask := (&objc_msgSend) as extern func (void*, void*, void*) u8
+ret (ask(recv, sel_registerName("respondsToSelector:"), sel_registerName(name)) as int) != 0
+end
+func _mac_sleep_time(): i64:
+cell := mem.AllocateZeroed(8 as u64) as u32*
+_r := mach_timebase_info(cell as void*)
+gap := mach_continuous_time() - mach_absolute_time()
+ms := cell[1] == (0 as u32) ? 0.0 : (gap as f64) * (cell[0] as f64) / (cell[1] as f64) / 1000000.0
+mem.Free(cell as void*)
+ret ms as i64
+end
+func _mac_pump():
+now := time.MonoMillis()
+if now < _mac_next:
+ret
+end
+_mac_next = now + (1000 as i64)
+slept := _mac_sleep_time()
+if slept > _mac_slept + (1500 as i64):
+_mac_flags |= _SLEEP | _WAKE
+end
+_mac_slept = slept
+_mac_flags |= _POWER | _THERMAL | _DISPLAYS | _DRIVES
+end
+func _os_supported(): bool:
+ret true
+end
+func _os_reports(topic: Topic): bool:
+ret match topic:
+Topic.Power: _mac_power_lib != null end
+Topic.Thermal: _mac_knows(_mac_info(), "thermalState") end
+Topic.Displays: _mac_screen_lib != null end
+else: true end
+end
+end
+func _os_start(): bool:
+_mac_power_lib = dl.Open("/System/Library/Frameworks/IOKit.framework/IOKit")
+_mac_screen_lib = dl.Open("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+_mac_flags = 0
+_mac_next = 0 as i64
+_mac_slept = _mac_sleep_time()
+_mac_watch = device.Watch(
+1000, ():
+_mac_pump()
+ret _mac_flags != 0
+end
+)
+ret true
+end
+func _os_stop():
+device.Unwatch(_mac_watch)
+_mac_watch = 0
+end
+func _os_poll(): int:
+_mac_pump()
+flags := _mac_flags
+_mac_flags = 0
+ret flags
+end
+func _os_power(): Power:
+mut p := Power {}
+left := dl.Sym(_mac_power_lib, "IOPSGetTimeRemainingEstimate")
+if left != null:
+estimate := left as extern func () f64
+p.source = estimate() < -1.5 ? PowerSource.Mains : PowerSource.Battery
+end
+now := time.MonoMillis()
+if _mac_percent_at == (0 as i64) or now - _mac_percent_at > (30000 as i64) or p.source != _mac_source:
+_mac_percent_at = now
+_mac_source = p.source
+_mac_percent = device.BatteryLevel()
+_mac_charging = _mac_percent >= 0 and p.source == PowerSource.Mains and device.IsCharging()
+end
+p.percent = _mac_percent
+p.charging = _mac_charging
+info := _mac_info()
+if _mac_knows(info, "isLowPowerModeEnabled"):
+ask := (&objc_msgSend) as extern func (void*, void*) u8
+p.saver = (ask(info, sel_registerName("isLowPowerModeEnabled")) as int) != 0
+end
+ret p
+end
+func _os_thermal(): ThermalState:
+info := _mac_info()
+if not _mac_knows(info, "thermalState"):
+ret ThermalState.Unknown
+end
+ask := (&objc_msgSend) as extern func (void*, void*) i64
+ret match ask(info, sel_registerName("thermalState")) as int:
+0: ThermalState.Nominal end
+1: ThermalState.Fair end
+2: ThermalState.Serious end
+else: ThermalState.Critical end
+end
+end
+func _os_displays(): str:
+mut list := str.NewBuilder()
+active := dl.Sym(_mac_screen_lib, "CGGetActiveDisplayList")
+main_one := dl.Sym(_mac_screen_lib, "CGMainDisplayID")
+wide_of := dl.Sym(_mac_screen_lib, "CGDisplayPixelsWide")
+high_of := dl.Sym(_mac_screen_lib, "CGDisplayPixelsHigh")
+if active == null or main_one == null or wide_of == null or high_of == null:
+ret _built(list)
+end
+ids := mem.AllocateZeroed(128 as u64) as u32*
+count := mem.AllocateZeroed(4 as u64) as u32*
+if (active as extern func (u32, void*, void*) i32)(32 as u32, ids as void*, count as void*) == 0:
+first := (main_one as extern func () u32)()
+repeat count[0] as int in i:
+id := str.FromInt(ids[i] as i64)
+wide := str.FromInt((wide_of as extern func (u32) usize)(ids[i]) as i64)
+high := str.FromInt((high_of as extern func (u32) usize)(ids[i]) as i64)
+name := "Display " + id
+_add(list, [id, name, wide, high, ids[i] == first ? "1" : "0"])
+mem.Free(id as void*)
+mem.Free(wide as void*)
+mem.Free(high as void*)
+end
+end
+mem.Free(ids as void*)
+mem.Free(count as void*)
+ret _built(list)
+end
+func _os_drives(): str:
+mut list := str.NewBuilder()
+names := os.ListDir("/Volumes")
+sort.Sort(names)
+each name in names:
+at := "/Volumes/" + name
+if not name.StartsWith(".") and os.IsDir(at) and not meta.IsSymlink(at):
+_add(list, [at, name, at, "0", "1"])
+end
+end
+names.FreeAll()
+ret _built(list)
+end
+end
+package system
+if not SALAM_OS_LINUX and not SALAM_OS_WINDOWS and not SALAM_OS_MAC or SALAM_OS_ANDROID or defined(SALAM_OS_IOS) or defined(SALAM_JS):
+import str
+end
+if not SALAM_OS_LINUX and not SALAM_OS_WINDOWS and not SALAM_OS_MAC or SALAM_OS_ANDROID or defined(SALAM_OS_IOS) or defined(SALAM_JS):
+func _os_supported(): bool:
+ret false
+end
+func _os_reports(_topic: Topic): bool:
+ret false
+end
+func _os_start(): bool:
+ret false
+end
+func _os_stop():
+_nothing := false
+end
+func _os_poll(): int:
+ret 0
+end
+func _os_power(): Power:
+ret Power {}
+end
+func _os_thermal(): ThermalState:
+ret ThermalState.Unknown
+end
+func _os_displays(): str:
+ret str.Clone("")
+end
+func _os_drives(): str:
+ret str.Clone("")
+end
+end
+@en "system"
+@fa "سامانه"
+package system
+import conv
+import gui.device
+import mem
+import str
+const _SLEEP := 1
+const _WAKE := 2
+const _POWER := 4
+const _THERMAL := 8
+const _DISPLAYS := 16
+const _DRIVES := 32
+mut _running := false
+mut _listening := false
+mut _session := 0
+mut _names := Vector {} as Vector<str>
+mut _power := Power {}
+mut _thermal := ThermalState.Unknown
+mut _display_text := ""
+mut _drive_text := ""
+mut _displays := Vector {} as Vector<Display>
+mut _drives := Vector {} as Vector<Drive>
+mut _on_sleep := Vector {} as Vector<func ()>
+mut _on_wake := Vector {} as Vector<func ()>
+mut _on_power := Vector {} as Vector<func (Power)>
+mut _on_thermal := Vector {} as Vector<func (ThermalState)>
+mut _on_displays := Vector {} as Vector<func ()>
+mut _on_mount := Vector {} as Vector<func (Drive)>
+mut _on_unmount := Vector {} as Vector<func (Drive)>
+@en "Topic"
+@fa "موضوع"
+pub enum Topic:
+@en "Sleep"
+@fa "خواب"
+Sleep, @en "Wake"
+@fa "بیداری"
+Wake, @en "Power"
+@fa "توان"
+Power, @en "Thermal"
+@fa "گرما"
+Thermal, @en "Displays"
+@fa "نمایشگرها"
+Displays, @en "Drives"
+@fa "درایوها"
+Drives
+end
+@en "PowerSource"
+@fa "منبع توان"
+pub enum PowerSource:
+@en "Unknown"
+@fa "ناشناخته"
+Unknown, @en "Mains"
+@fa "برق شهر"
+Mains, @en "Battery"
+@fa "باتری"
+Battery
+end
+@en "ThermalState"
+@fa "وضعیت گرما"
+pub enum ThermalState:
+@en "Unknown"
+@fa "ناشناخته"
+Unknown, @en "Nominal"
+@fa "عادی"
+Nominal, @en "Fair"
+@fa "گرم"
+Fair, @en "Serious"
+@fa "داغ"
+Serious, @en "Critical"
+@fa "بحرانی"
+Critical
+end
+@en "Power"
+@fa "توان"
+pub struct Power:
+@en "source"
+@fa "منبع"
+pub source: PowerSource = PowerSource.Unknown
+@en "percent"
+@fa "درصد"
+pub percent: int = -1
+@en "charging"
+@fa "شارژ می شود"
+pub charging: bool = false
+@en "saver"
+@fa "صرفه جویی"
+pub saver: bool = false
+end
+@en "Display"
+@fa "نمایشگر"
+pub struct Display:
+@en "id"
+@fa "شناسه"
+pub id: str = ""
+@en "name"
+@fa "نام"
+pub name: str = ""
+@en "width"
+@fa "پهنا"
+pub width: int = 0
+@en "height"
+@fa "بلندا"
+pub height: int = 0
+@en "primary"
+@fa "اصلی"
+pub primary: bool = false
+end
+@en "Drive"
+@fa "درایو"
+pub struct Drive:
+@en "id"
+@fa "شناسه"
+pub id: str = ""
+@en "name"
+@fa "نام"
+pub name: str = ""
+@en "path"
+@fa "مسیر"
+pub path: str = ""
+@en "size"
+@fa "اندازه"
+pub size: i64 = 0
+@en "removable"
+@fa "جداشدنی"
+pub removable: bool = false
+end
+func _keep(text: str): str:
+each known in _names:
+if known == text:
+ret known
+end
+end
+own := str.Clone(text)
+_names.Push(own)
+ret own
+end
+func _add(b &: str.StringBuilder, fields: str[]):
+if not str.BufIsEmpty(b):
+str.BufAppendChar(b, 30)
+end
+repeat fields.len in i:
+if i > 0:
+str.BufAppendChar(b, 31)
+end
+field := fields[i]
+bytes := field as u8*
+repeat field.Len() in at:
+c := bytes[at] as int
+str.BufAppendChar(b, c < 32 ? 32 : c)
+end
+end
+end
+func _built(b &: str.StringBuilder): str:
+out := str.BufStr(b)
+str.BufFree(b)
+ret out
+end
+func _read_displays():
+_displays.Clear()
+records := _display_text.Split("\x1e")
+each record in records:
+f := record.Split("\x1f")
+if f.Len() == 5 and f[0].Len() > 0:
+_displays.Push(
+Display {
+id = _keep(f[0]),
+name = _keep(f[1]),
+width = conv.AtoiOr(f[2], 0),
+height = conv.AtoiOr(f[3], 0),
+primary = f[4] == "1"
+}
+)
+end
+f.FreeAll()
+end
+records.FreeAll()
+end
+func _read_drives(): Vector<Drive>:
+mut out := Vector {} as Vector<Drive>
+records := _drive_text.Split("\x1e")
+each record in records:
+f := record.Split("\x1f")
+if f.Len() == 5 and f[0].Len() > 0:
+out.Push(
+Drive {
+id = _keep(f[0]),
+name = _keep(f[1]),
+path = _keep(f[2]),
+size = conv.ParseIntOr(f[3], 0),
+removable = f[4] == "1"
+}
+)
+end
+f.FreeAll()
+end
+records.FreeAll()
+ret out
+end
+func _swap(text &: str, fresh: str): bool:
+if text == fresh:
+mem.Free(fresh as void*)
+ret false
+end
+if text.Len() > 0:
+mem.Free(text as void*)
+end
+if fresh.Len() > 0:
+text = fresh
+else:
+mem.Free(fresh as void*)
+text = ""
+end
+ret true
+end
+func _has_drive(list: Vector<Drive>, d: Drive): bool:
+each one in list:
+if one.id == d.id and one.path == d.path:
+ret true
+end
+end
+ret false
+end
+func _drives_changed():
+mine := _session
+old := _drives
+now := _read_drives()
+_drives = now.Copy()
+each d in old:
+if _session == mine and _on_unmount.Len() > 0 and not _has_drive(now, d):
+hook := _on_unmount.Get(0)
+hook(d)
+end
+end
+each d in now:
+if _session == mine and _on_mount.Len() > 0 and not _has_drive(old, d):
+hook := _on_mount.Get(0)
+hook(d)
+end
+end
+old.Free()
+now.Free()
+end
+func _same_power(a: Power, b: Power): bool:
+ret a.source == b.source and a.percent == b.percent and a.charging == b.charging and a.saver == b.saver
+end
+func _call(hooks: Vector<func ()>):
+if hooks.Len() > 0:
+hook := hooks.Get(0)
+hook()
+end
+end
+func _sync(): bool:
+if not _running:
+ret false
+end
+mine := _session
+flags := _os_poll()
+mut changed := (flags & (_SLEEP | _WAKE)) != 0
+if (flags & _SLEEP) != 0:
+_call(_on_sleep)
+end
+if (flags & _WAKE) != 0 and _session == mine:
+_call(_on_wake)
+end
+if (flags & _POWER) != 0 and _session == mine:
+now := _os_power()
+if not _same_power(now, _power):
+changed = true
+_power = now
+if _on_power.Len() > 0:
+hook := _on_power.Get(0)
+hook(now)
+end
+end
+end
+if (flags & _THERMAL) != 0 and _session == mine:
+now := _os_thermal()
+if now != _thermal:
+changed = true
+_thermal = now
+if _on_thermal.Len() > 0:
+hook := _on_thermal.Get(0)
+hook(now)
+end
+end
+end
+if (flags & _DISPLAYS) != 0 and _session == mine and _swap(_display_text, _os_displays()):
+changed = true
+_read_displays()
+_call(_on_displays)
+end
+if (flags & _DRIVES) != 0 and _session == mine and _swap(_drive_text, _os_drives()):
+changed = true
+_drives_changed()
+end
+ret changed
+end
+@en "JudgeHeat"
+@fa "سنجش گرما"
+pub func JudgeHeat(degrees: f64, warm: f64, critical: f64): ThermalState:
+if critical <= 0.0:
+ret ThermalState.Unknown
+end
+if degrees >= critical - 3.0:
+ret ThermalState.Critical
+end
+if degrees >= critical - 10.0:
+ret ThermalState.Serious
+end
+if warm > 0.0 and warm < critical and degrees >= warm:
+ret ThermalState.Fair
+end
+ret ThermalState.Nominal
+end
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+ret _os_supported()
+end
+@en "Reports"
+@fa "گزارش می دهد"
+pub func Reports(topic: Topic): bool:
+ret _running and _os_reports(topic)
+end
+@en "Start"
+@fa "شروع"
+pub func Start(): bool:
+if _running:
+ret true
+end
+if not _os_start():
+ret false
+end
+if not _listening:
+_listening = true
+device.Listen(
+():
+_done := _sync()
+end
+)
+end
+_running = true
+_session++
+_power = _os_power()
+_thermal = _os_thermal()
+if _swap(_display_text, _os_displays()):
+_read_displays()
+end
+if _swap(_drive_text, _os_drives()):
+_drives.Free()
+_drives = _read_drives()
+end
+ret true
+end
+@en "Stop"
+@fa "توقف"
+pub func Stop():
+if not _running:
+ret
+end
+_running = false
+_session++
+_os_stop()
+end
+@en "IsRunning"
+@fa "فعال است"
+pub func IsRunning(): bool:
+ret _running
+end
+@en "Update"
+@fa "به روز کردن"
+pub func Update(): bool:
+ret _sync()
+end
+@en "CurrentPower"
+@fa "توان کنونی"
+pub func CurrentPower(): Power:
+ret _power
+end
+@en "CurrentThermal"
+@fa "گرمای کنونی"
+pub func CurrentThermal(): ThermalState:
+ret _thermal
+end
+@en "Displays"
+@fa "نمایشگرها"
+pub func Displays(): Vector<Display>:
+ret _displays.Copy()
+end
+@en "Drives"
+@fa "درایوها"
+pub func Drives(): Vector<Drive>:
+ret _drives.Copy()
+end
+@en "OnSleep"
+@fa "هنگام خواب"
+pub func OnSleep(hook: func ()):
+_on_sleep.Clear()
+_on_sleep.Push(hook)
+end
+@en "OnWake"
+@fa "هنگام بیداری"
+pub func OnWake(hook: func ()):
+_on_wake.Clear()
+_on_wake.Push(hook)
+end
+@en "OnPower"
+@fa "هنگام تغییر توان"
+pub func OnPower(hook: func (Power)):
+_on_power.Clear()
+_on_power.Push(hook)
+end
+@en "OnThermal"
+@fa "هنگام تغییر گرما"
+pub func OnThermal(hook: func (ThermalState)):
+_on_thermal.Clear()
+_on_thermal.Push(hook)
+end
+@en "OnDisplays"
+@fa "هنگام تغییر نمایشگرها"
+pub func OnDisplays(hook: func ()):
+_on_displays.Clear()
+_on_displays.Push(hook)
+end
+@en "OnMount"
+@fa "هنگام وصل درایو"
+pub func OnMount(hook: func (Drive)):
+_on_mount.Clear()
+_on_mount.Push(hook)
+end
+@en "OnUnmount"
+@fa "هنگام جدا شدن درایو"
+pub func OnUnmount(hook: func (Drive)):
+_on_unmount.Clear()
+_on_unmount.Push(hook)
+end
+package system
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+import gui.device
+import mem
+import str
+import time
+end
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+extern:
+func LoadLibraryA(name: str): void*
+func GetProcAddress(module: void*, name: str): void*
+func WideCharToMultiByte(
+code_page: u32,
+flags: u32,
+wide: void*,
+wide_len: i32,
+out: void*,
+out_len: i32,
+def: void*,
+used: void*
+): i32
+end
+mut _win_watch := 0
+mut _win_flags := 0
+mut _win_next := 0 as i64
+mut _win_slept := 0 as i64
+func _win_proc(library: str, name: str): void*:
+module := LoadLibraryA(library)
+ret module == null ? null : GetProcAddress(module, name)
+end
+func _win_at(p: void*, offset: int): void*:
+ret ((p as i64) + (offset as i64)) as void*
+end
+func _win_text(wide: void*): str:
+n := WideCharToMultiByte(65001 as u32, 0 as u32, wide, -1 as i32, null, 0 as i32, null, null)
+if n <= 1:
+ret str.Clone("")
+end
+buf := mem.AllocateZeroed((n + 1) as u64)
+_w := WideCharToMultiByte(65001 as u32, 0 as u32, wide, -1 as i32, buf, n, null, null)
+ret buf as str
+end
+func _win_sleep_time(): i64:
+ticks := _win_proc("kernel32.dll", "GetTickCount64")
+awake := _win_proc("kernel32.dll", "QueryUnbiasedInterruptTime")
+if ticks == null or awake == null:
+ret -1
+end
+get_ticks := ticks as extern stdcall func () u64
+get_awake := awake as extern stdcall func (u64*) i32
+cell := mem.AllocateZeroed(8 as u64) as u64*
+ok := get_awake(cell) != 0
+slept := (get_ticks() as i64) - (cell[0] / (10000 as u64)) as i64
+mem.Free(cell as void*)
+if not ok:
+ret -1
+end
+ret slept
+end
+func _win_pump():
+now := time.MonoMillis()
+if now < _win_next:
+ret
+end
+_win_next = now + (1000 as i64)
+slept := _win_sleep_time()
+if slept >= (0 as i64):
+if slept > _win_slept + (1500 as i64):
+_win_flags |= _SLEEP | _WAKE
+end
+_win_slept = slept
+end
+_win_flags |= _POWER | _DISPLAYS | _DRIVES
+end
+func _os_supported(): bool:
+ret true
+end
+func _os_reports(topic: Topic): bool:
+ret match topic:
+Topic.Sleep: _win_sleep_time() >= (0 as i64) end
+Topic.Wake: _win_sleep_time() >= (0 as i64) end
+Topic.Thermal: false end
+else: true end
+end
+end
+func _os_start(): bool:
+_win_flags = 0
+_win_next = 0 as i64
+_win_slept = _win_sleep_time()
+_win_watch = device.Watch(
+1000, ():
+_win_pump()
+ret _win_flags != 0
+end
+)
+ret true
+end
+func _os_stop():
+device.Unwatch(_win_watch)
+_win_watch = 0
+end
+func _os_poll(): int:
+_win_pump()
+flags := _win_flags
+_win_flags = 0
+ret flags
+end
+func _os_power(): Power:
+mut p := Power {}
+proc := _win_proc("kernel32.dll", "GetSystemPowerStatus")
+if proc == null:
+ret p
+end
+read := proc as extern stdcall func (void*) i32
+cell := mem.AllocateZeroed(16 as u64) as u8*
+if read(cell as void*) != 0:
+if cell[0] == (1 as u8):
+p.source = PowerSource.Mains
+else cell[0] == (0 as u8):
+p.source = PowerSource.Battery
+end
+known := cell[1] != (255 as u8) and (cell[1] & (128 as u8)) == (0 as u8)
+if known:
+p.charging = (cell[1] & (8 as u8)) != (0 as u8)
+if cell[2] <= (100 as u8):
+p.percent = cell[2] as int
+end
+end
+p.saver = cell[3] == (1 as u8)
+end
+mem.Free(cell as void*)
+ret p
+end
+func _os_thermal(): ThermalState:
+ret ThermalState.Unknown
+end
+func _os_displays(): str:
+mut list := str.NewBuilder()
+devices := _win_proc("user32.dll", "EnumDisplayDevicesW")
+modes := _win_proc("user32.dll", "EnumDisplaySettingsW")
+if devices == null or modes == null:
+ret _built(list)
+end
+next := devices as extern stdcall func (void*, u32, void*, u32) i32
+read := modes as extern stdcall func (void*, u32, void*) i32
+repeat 32 in i:
+info := mem.AllocateZeroed(840 as u64)
+mode := mem.AllocateZeroed(220 as u64)
+(info as u32*)[0] = 840 as u32
+(_win_at(mode, 68) as u16*)[0] = 220 as u16
+there := next(null, i as u32, info, 0 as u32) != 0
+state := (_win_at(info, 324) as u32*)[0] as int
+if there and (state & 1) != 0 and read(_win_at(info, 4), 0xFFFFFFFF as u32, mode) != 0:
+id := _win_text(_win_at(info, 4))
+name := _win_text(_win_at(info, 68))
+wide := str.FromInt((_win_at(mode, 172) as u32*)[0] as i64)
+high := str.FromInt((_win_at(mode, 176) as u32*)[0] as i64)
+_add(list, [id, name, wide, high, (state & 4) != 0 ? "1" : "0"])
+mem.Free(id as void*)
+mem.Free(name as void*)
+mem.Free(wide as void*)
+mem.Free(high as void*)
+end
+mem.Free(info)
+mem.Free(mode)
+if not there:
+break
+end
+end
+ret _built(list)
+end
+func _win_drive(letter: int, list &: str.StringBuilder):
+kind_of := _win_proc("kernel32.dll", "GetDriveTypeW") as extern stdcall func (void*) u32
+volume_of := _win_proc("kernel32.dll", "GetVolumeInformationW") as extern stdcall func (void*, void*, u32, void*, void*, void*, void*, u32) i32
+space_of := _win_proc("kernel32.dll", "GetDiskFreeSpaceExW") as extern stdcall func (void*, void*, void*, void*) i32
+root := mem.AllocateZeroed(8 as u64) as u16*
+root[0] = (65 + letter) as u16
+root[1] = 58 as u16
+root[2] = 92 as u16
+kind := kind_of(root as void*) as int
+label := mem.AllocateZeroed(524 as u64)
+if (kind == 2 or kind == 3) and volume_of(root as void*, label, 260 as u32, null, null, null, null, 0 as u32) != 0:
+space := mem.AllocateZeroed(8 as u64) as u64*
+_s := space_of(root as void*, null, space as void*, null)
+at := _win_text(root as void*)
+name := _win_text(label)
+size := str.FromInt(space[0] as i64)
+_add(list, [at, name, at, size, kind == 2 ? "1" : "0"])
+mem.Free(at as void*)
+mem.Free(name as void*)
+mem.Free(size as void*)
+mem.Free(space as void*)
+end
+mem.Free(label)
+mem.Free(root as void*)
+end
+func _os_drives(): str:
+mut list := str.NewBuilder()
+letters := _win_proc("kernel32.dll", "GetLogicalDrives")
+home := _win_proc("kernel32.dll", "GetWindowsDirectoryW")
+quiet := _win_proc("kernel32.dll", "SetThreadErrorMode")
+if letters == null or home == null:
+ret _built(list)
+end
+cell := mem.AllocateZeroed(8 as u64) as u32*
+if quiet != null:
+hush := quiet as extern stdcall func (u32, void*) i32
+_h := hush(1 as u32, cell as void*)
+end
+mask := (letters as extern stdcall func () u32)()
+folder := mem.AllocateZeroed(524 as u64) as u16*
+_n := (home as extern stdcall func (void*, u32) u32)(folder as void*, 260 as u32)
+own := folder[0] as int - 65
+mem.Free(folder as void*)
+repeat 26 in i:
+if i != own and (mask & ((1 as u32) << (i as u32))) != (0 as u32):
+_win_drive(i, list)
+end
+end
+if quiet != null:
+back := quiet as extern stdcall func (u32, void*) i32
+_b := back(cell[0], null)
+end
+mem.Free(cell as void*)
+ret _built(list)
 end
 end
 @en "dom"
@@ -234792,15 +236442,17 @@ end
 @en "ShowFrame"
 @fa "نمایش قاب"
 pub func ShowFrame(frame: VideoFrame): bool:
-if _web_native_only("ShowFrame"):
-ret false
+if _web_live():
+ret _web_show_frame(this.id, this.key, frame)
 end
 ret _sf_show(_el_node(this.id, this.key), frame)
 end
 @en "ClearFrame"
 @fa "حذف قاب"
 pub func ClearFrame():
-if not _web_native_only("ClearFrame"):
+if _web_live():
+_web_clear_frame(this.id, this.key)
+else:
 _sf_clear(_el_node(this.id, this.key))
 end
 end
@@ -243513,20 +245165,22 @@ _e.tree.MarkDirty(_e.fid[node])
 end
 _e.dirty_layout = true
 end
+func _sf_valid(f: VideoFrame, stride &: int, turn &: int): bool:
+if f.pixels == null or f.width <= 0 or f.height <= 0 or f.width > 8192 or f.height > 8192:
+ret false
+end
+least := f.format == FrameFormat.NV12 ? f.width : f.width * 4
+stride = f.stride == 0 ? least : f.stride
+turn = ((f.rotation % 360) + 360) % 360
+ret stride >= least and turn % 90 == 0
+end
 func _sf_show(node: int, f: VideoFrame): bool:
 ret node >= 0 and _e.dom.nodes[node].kind == "canvas" and _sf_put(node, f)
 end
 func _sf_put(node: int, f: VideoFrame): bool:
-if node < 0 or f.pixels == null:
-ret false
-end
-if f.width <= 0 or f.height <= 0 or f.width > 8192 or f.height > 8192:
-ret false
-end
-least := f.format == FrameFormat.NV12 ? f.width : f.width * 4
-stride := f.stride == 0 ? least : f.stride
-turn := ((f.rotation % 360) + 360) % 360
-if stride < least or turn % 90 != 0:
+mut stride := 0
+mut turn := 0
+if node < 0 or not _sf_valid(f, stride, turn):
 ret false
 end
 turned := turn == 90 or turn == 270
@@ -244310,7 +245964,12 @@ func salam_js_set_prop(obj: i64, name: str, ...)
 func salam_js_call(obj: i64, method: str, ...): i64
 func salam_js_item_at(listobj: i64, idx: i64): i64
 func salam_js_count_of(listobj: i64): i64
+func salam_js_new(ctor: i64, ...): i64
+func salam_js_create(tag: str): i64
+func salam_js_get_context(canvas: i64, kind: str): i64
 end
+mut _web_spare := 0 as i64
+mut _web_ruled := false
 func _web_live(): bool:
 if _e.ready:
 ret false
@@ -244579,6 +246238,132 @@ width = salam_js_get_num(r, "width"),
 height = salam_js_get_num(r, "height")
 }
 end
+func _web_pixel(t: int): u8:
+ret (t < 0 ? 0 : (t > 16777215 ? 255 : t >> 16)) as u8
+end
+func _web_nv12(f: VideoFrame, stride: int, out: u8*):
+chroma := stride * f.height
+step := math.MaxI(stride, ((f.width + 1) / 2) * 2)
+repeat f.height in y:
+uv := chroma + (y / 2) * step
+repeat f.width in x:
+k := uv + (x / 2) * 2
+u := (f.pixels[k] as int) - 128
+v := (f.pixels[k + 1] as int) - 128
+base := ((f.pixels[y * stride + x] as int) << 16) + 32768
+o := (y * f.width + x) * 4
+out[o] = _web_pixel(base + 91881 * v)
+out[o + 1] = _web_pixel(base - 22554 * u - 46802 * v)
+out[o + 2] = _web_pixel(base + 116130 * u)
+out[o + 3] = 255
+end
+end
+end
+func _web_picture(pen: i64, f: VideoFrame, stride: int): i64:
+picture := salam_js_call(pen, "createImageData", f.width, f.height)
+data := salam_js_get_prop(picture, "data")
+if f.format == FrameFormat.NV12:
+view := salam_js_new(salam_js_global("Uint8Array"), salam_js_get_prop(data, "buffer"))
+_web_nv12(f, stride, (view as void*) as u8*)
+ret picture
+end
+cut := salam_js_get_prop(salam_js_get_prop(salam_js_global("Uint8Array"), "prototype"), "subarray")
+row := f.width * 4
+rows := stride == row ? 1 : f.height
+n := stride == row ? row * f.height : row
+repeat rows in y:
+part := salam_js_call(cut, "call", f.pixels as void*, y * stride, y * stride + n)
+salam_js_call(data, "set", part, y * row)
+end
+ret picture
+end
+func _web_pin(el: i64, side: str):
+was := salam_js_get_attr(el, side)
+if was.Len() > 0 and salam_js_is_nullish(salam_js_get_prop(el, "__salam_frame")):
+salam_js_call(salam_js_get_prop(el, "style"), "setProperty", "--salam-frame-" + side, was + "px")
+end
+end
+func _web_rules():
+if _web_ruled:
+ret
+end
+_web_ruled = true
+sheet := salam_js_create("style")
+salam_js_set_prop(
+sheet,
+"textContent",
+":where(canvas){width:var(--salam-frame-width,auto);height:var(--salam-frame-height,auto);overflow:clip}"
+)
+salam_js_call(salam_js_get_prop(salam_js_global("document"), "head"), "appendChild", sheet)
+end
+func _web_fit(el: i64, w: int, h: int):
+if salam_js_get_num(el, "width") != w as f64 or salam_js_get_num(el, "height") != h as f64:
+salam_js_set_prop(el, "width", w)
+salam_js_set_prop(el, "height", h)
+end
+end
+func _web_show_frame(id: str, key: str, f: VideoFrame): bool:
+el := _web_el(id, key)
+mut stride := 0
+mut turn := 0
+if salam_js_is_nullish(el) or _web_name(el) != "canvas" or not _sf_valid(f, stride, turn):
+ret false
+end
+pen := salam_js_get_context(el, "2d")
+if salam_js_is_nullish(pen):
+ret false
+end
+_web_rules()
+_web_pin(el, "width")
+_web_pin(el, "height")
+if salam_js_is_nullish(salam_js_get_prop(el, "__salam_frame")):
+salam_js_set_prop(el, "__salam_wide", salam_js_get_num(el, "width"))
+salam_js_set_prop(el, "__salam_high", salam_js_get_num(el, "height"))
+salam_js_set_prop(el, "__salam_frame", true)
+end
+turned := turn == 90 or turn == 270
+w := turned ? f.height : f.width
+h := turned ? f.width : f.height
+_web_fit(el, w, h)
+if turn == 0 and not f.mirror:
+salam_js_call(pen, "putImageData", _web_picture(pen, f, stride), 0, 0)
+ret true
+end
+if _web_spare == 0:
+_web_spare = salam_js_create("canvas")
+end
+_web_fit(_web_spare, f.width, f.height)
+side := salam_js_get_context(_web_spare, "2d")
+salam_js_call(side, "putImageData", _web_picture(side, f, stride), 0, 0)
+mut a := turn == 0 ? 1 : (turn == 180 ? -1 : 0)
+b := turn == 90 ? 1 : (turn == 270 ? -1 : 0)
+mut c := -b
+d := a
+mut e := turn == 90 or turn == 180 ? w : 0
+bottom := turn == 180 or turn == 270 ? h : 0
+if f.mirror:
+a = -a
+c = -c
+e = w - e
+end
+salam_js_set_prop(el, "width", w)
+salam_js_set_prop(pen, "imageSmoothingEnabled", false)
+salam_js_call(pen, "setTransform", a, b, c, d, e, bottom)
+salam_js_call(pen, "drawImage", _web_spare, 0, 0)
+salam_js_call(pen, "setTransform", 1, 0, 0, 1, 0, 0)
+ret true
+end
+func _web_clear_frame(id: str, key: str):
+el := _web_el(id, key)
+if salam_js_is_nullish(el) or salam_js_is_nullish(salam_js_get_prop(el, "__salam_frame")):
+ret
+end
+salam_js_set_prop(el, "width", salam_js_get_num(el, "__salam_wide"))
+salam_js_set_prop(el, "height", salam_js_get_num(el, "__salam_high"))
+if _web_spare != 0:
+_web_fit(_web_spare, 0, 0)
+end
+end
 func _web_runs(): int:
 win := salam_js_window()
 if salam_js_is_nullish(salam_js_get_prop(win, "__salam_base")):
@@ -244731,6 +246516,12 @@ ret 0
 end
 func _web_event(): Event:
 ret Event {}
+end
+func _web_show_frame(_id: str, _key: str, _f: VideoFrame): bool:
+ret false
+end
+func _web_clear_frame(_id: str, _key: str):
+_n := 0
 end
 func _web_native_only(_name: str): bool:
 ret false
@@ -273795,7 +275586,7 @@ std/gui/color/color.salam31
 std/os/internal/tool/tool.salam27
 std/gui/device/device.salam15
 std/io/io.salam3
-20813
+21013
 ui_STATE_BASE25
 const ui_STATE_BASE = 0;
 14
@@ -274422,8 +276213,14 @@ let ui__pscale = 1;
 9
 ui__pnode22
 let ui__pnode = (-1);
+13
+ui__web_spare24
+let ui__web_spare = 0n;
+13
+ui__web_ruled27
+let ui__web_ruled = false;
 3
-82114
+83014
 __salz_Options138
 function __salz_Options() {
     return { width: 1024, height: 768, title: "", resizable: true, headless: false, scale: 0, script: "" };
@@ -278898,18 +280695,20 @@ function ui_Element_SetMuted(__self, is_on) {
     ui__md_mute(ui__el_node(__self.id, __self.key), is_on);
 }
 20
-ui_Element_ShowFrame242
+ui_Element_ShowFrame267
 function ui_Element_ShowFrame(__self, frame) {
     frame = __salc_ui_2eVideoFrame_1436908995(frame);
-    if (ui__web_native_only("ShowFrame")) {
-        return false;
+    if (ui__web_live()) {
+        return ui__web_show_frame(__self.id, __self.key, frame);
     }
     return ui__sf_show(ui__el_node(__self.id, __self.key), frame);
 }
 21
-ui_Element_ClearFrame153
+ui_Element_ClearFrame198
 function ui_Element_ClearFrame(__self) {
-    if (!ui__web_native_only("ClearFrame")) {
+    if (ui__web_live()) {
+        ui__web_clear_frame(__self.id, __self.key);
+    } else {
         ui__sf_clear(ui__el_node(__self.id, __self.key));
     }
 }
@@ -288477,6 +290276,18 @@ function ui__sf_measure(node) {
     }
     ui__e.dirty__layout = true;
 }
+12
+ui__sf_valid469
+function ui__sf_valid(f, stride, turn) {
+    f = __salc_ui_2eVideoFrame_1436908995(f);
+    if (f.pixels === null || f.width <= 0 || f.height <= 0 || f.width > 8192 || f.height > 8192) {
+        return false;
+    }
+    let least = f.format === 1 ? f.width : __sal_o32(f.width * 4, 2);
+    stride[0] = f.stride === 0 ? least : f.stride;
+    turn[0] = ((__sal_o32(((f.rotation % 360) | 0) + 360) % 360) | 0);
+    return stride[0] >= least && ((turn[0] % 90) | 0) === 0;
+}
 11
 ui__sf_show195
 function ui__sf_show(node, f) {
@@ -288484,19 +290295,12 @@ function ui__sf_show(node, f) {
     return node >= 0 && ui__e.dom.nodes[__sal_vi(ui__e.dom.nodes, node)].kind === "canvas" && ui__sf_put(node, f);
 }
 10
-ui__sf_put2437
+ui__sf_put2231
 function ui__sf_put(node, f) {
     f = __salc_ui_2eVideoFrame_1436908995(f);
-    if (node < 0 || f.pixels === null) {
-        return false;
-    }
-    if (f.width <= 0 || f.height <= 0 || f.width > 8192 || f.height > 8192) {
-        return false;
-    }
-    let least = f.format === 1 ? f.width : __sal_o32(f.width * 4, 2);
-    let stride = f.stride === 0 ? least : f.stride;
-    let turn = ((__sal_o32(((f.rotation % 360) | 0) + 360) % 360) | 0);
-    if (stride < least || ((turn % 90) | 0) !== 0) {
+    let stride = 0;
+    let turn = 0;
+    if (node < 0 || !(() => { const __ref = [stride]; const __ref2 = [turn]; const __r = ui__sf_valid(f, __ref, __ref2); stride = __ref[0]; turn = __ref2[0]; return __r; })()) {
         return false;
     }
     let turned = turn === 90 || turn === 270;
@@ -289287,6 +291091,152 @@ function ui__web_rect(id, key) {
     let r = __sal_hb(__sal_hn(el)["getBoundingClientRect"]());
     let win = __sal_hb(window);
     return { x: Number(__sal_hn(r)["x"] || 0) + Number(__sal_hn(win)["scrollX"] || 0), y: Number(__sal_hn(r)["y"] || 0) + Number(__sal_hn(win)["scrollY"] || 0), width: Number(__sal_hn(r)["width"] || 0), height: Number(__sal_hn(r)["height"] || 0) };
+}
+13
+ui__web_pixel101
+function ui__web_pixel(t) {
+    return ((t < 0 ? 0 : t > 16777215 ? 255 : ((t >> 16) | 0)) & 255);
+}
+12
+ui__web_nv121221
+function ui__web_nv12(f, stride, out) {
+    f = __salc_ui_2eVideoFrame_1436908995(f);
+    let chroma = __sal_o32(stride * f.height, 2);
+    let step = math_MaxI(stride, __sal_o32(((Math.trunc(__sal_o32(f.width + 1) / 2)) | 0) * 2, 2));
+    for (let y = 0, count = f.height; y < count; y++) {
+        let uv = __sal_o32(chroma + __sal_o32(((Math.trunc(y / 2)) | 0) * step, 2));
+        for (let x = 0, count2 = f.width; x < count2; x++) {
+            let k = __sal_o32(uv + __sal_o32(((Math.trunc(x / 2)) | 0) * 2, 2));
+            let u = __sal_o32(((f.pixels[k]) | 0) - 128, 1);
+            let v = __sal_o32(((f.pixels[__sal_o32(k + 1)]) | 0) - 128, 1);
+            let base = __sal_o32(((((f.pixels[__sal_o32(__sal_o32(y * stride, 2) + x)]) | 0) << 16) | 0) + 32768);
+            let o = __sal_o32(__sal_o32(__sal_o32(y * f.width, 2) + x) * 4, 2);
+            out[o] = ui__web_pixel(__sal_o32(base + __sal_o32(91881 * v, 2)));
+            out[__sal_o32(o + 1)] = ui__web_pixel(__sal_o32(__sal_o32(base - __sal_o32(22554 * u, 2), 1) - __sal_o32(46802 * v, 2), 1));
+            out[__sal_o32(o + 2)] = ui__web_pixel(__sal_o32(base + __sal_o32(116130 * u, 2)));
+            out[__sal_o32(o + 3)] = 255;
+        }
+    }
+}
+15
+ui__web_picture985
+function ui__web_picture(pen, f, stride) {
+    f = __salc_ui_2eVideoFrame_1436908995(f);
+    let picture = __sal_hb(__sal_hn(pen)["createImageData"](f.width, f.height));
+    let data = __sal_hb(__sal_hn(picture)["data"]);
+    if (f.format === 1) {
+        let view = __sal_hb(new (__sal_hn(__sal_hb(globalThis["Uint8Array"])))(__sal_hn(__sal_hb(__sal_hn(data)["buffer"]))));
+        ui__web_nv12(f, stride, view);
+        return picture;
+    }
+    let cut = __sal_hb(__sal_hn(__sal_hb(__sal_hn(__sal_hb(globalThis["Uint8Array"]))["prototype"]))["subarray"]);
+    let row = __sal_o32(f.width * 4, 2);
+    let rows = stride === row ? 1 : f.height;
+    let n = stride === row ? __sal_o32(row * f.height, 2) : row;
+    for (let y = 0; y < rows; y++) {
+        let part = __sal_hb(__sal_hn(cut)["call"](f.pixels, __sal_o32(y * stride, 2), __sal_o32(__sal_o32(y * stride, 2) + n)));
+        __sal_hb(__sal_hn(data)["set"](__sal_hn(part), __sal_o32(y * row, 2)));
+    }
+    return picture;
+}
+11
+ui__web_pin376
+function ui__web_pin(el, side) {
+    let was = String(__sal_hn(el).getAttribute(side) || "");
+    if (__sal_len(was) > 0 && (__sal_hn(__sal_hb(__sal_hn(el)["__salam_frame"])) === null || __sal_hn(__sal_hb(__sal_hn(el)["__salam_frame"])) === undefined)) {
+        __sal_hb(__sal_hn(__sal_hb(__sal_hn(el)["style"]))["setProperty"](`--salam-frame-${side}`, `${was}px`));
+    }
+}
+13
+ui__web_rules423
+function ui__web_rules() {
+    if (ui__web_ruled) {
+        return;
+    }
+    ui__web_ruled = true;
+    let sheet = __sal_hb(document.createElement("style"));
+    __sal_hn(sheet)["textContent"] = ":where(canvas){width:var(--salam-frame-width,auto);height:var(--salam-frame-height,auto);overflow:clip}";
+    __sal_hb(__sal_hn(__sal_hb(__sal_hn(__sal_hb(globalThis["document"]))["head"]))["appendChild"](__sal_hn(sheet)));
+}
+11
+ui__web_fit225
+function ui__web_fit(el, w, h) {
+    if (Number(__sal_hn(el)["width"] || 0) !== Number(w) || Number(__sal_hn(el)["height"] || 0) !== Number(h)) {
+        __sal_hn(el)["width"] = w;
+        __sal_hn(el)["height"] = h;
+    }
+}
+18
+ui__web_show_frame2404
+function ui__web_show_frame(id, key, f) {
+    f = __salc_ui_2eVideoFrame_1436908995(f);
+    let el = ui__web_el(id, key);
+    let stride = 0;
+    let turn = 0;
+    let i = (__sal_hn(el) === null || __sal_hn(el) === undefined);
+    if (!i) {
+        let i2 = ui__web_name(el);
+        i = i2 !== "canvas";
+    }
+    if (i || !(() => { const __ref = [stride]; const __ref2 = [turn]; const __r = ui__sf_valid(f, __ref, __ref2); stride = __ref[0]; turn = __ref2[0]; return __r; })()) {
+        return false;
+    }
+    let pen = __sal_hb(__sal_hn(el).getContext("2d"));
+    if ((__sal_hn(pen) === null || __sal_hn(pen) === undefined)) {
+        return false;
+    }
+    ui__web_rules();
+    ui__web_pin(el, "width");
+    ui__web_pin(el, "height");
+    if ((__sal_hn(__sal_hb(__sal_hn(el)["__salam_frame"])) === null || __sal_hn(__sal_hb(__sal_hn(el)["__salam_frame"])) === undefined)) {
+        __sal_hn(el)["__salam_wide"] = Number(__sal_hn(el)["width"] || 0);
+        __sal_hn(el)["__salam_high"] = Number(__sal_hn(el)["height"] || 0);
+        __sal_hn(el)["__salam_frame"] = true;
+    }
+    let turned = turn === 90 || turn === 270;
+    let w = turned ? f.height : f.width;
+    let h = turned ? f.width : f.height;
+    ui__web_fit(el, w, h);
+    if (turn === 0 && !f.mirror) {
+        __sal_hb(__sal_hn(pen)["putImageData"](__sal_hn(ui__web_picture(pen, f, stride)), 0, 0));
+        return true;
+    }
+    if ((ui__web_spare === 0n)) {
+        ui__web_spare = __sal_hb(document.createElement("canvas"));
+    }
+    ui__web_fit(ui__web_spare, f.width, f.height);
+    let side = __sal_hb(__sal_hn(ui__web_spare).getContext("2d"));
+    __sal_hb(__sal_hn(side)["putImageData"](__sal_hn(ui__web_picture(side, f, stride)), 0, 0));
+    let a = turn === 0 ? 1 : turn === 180 ? (-1) : 0;
+    let b = turn === 90 ? 1 : turn === 270 ? (-1) : 0;
+    let c = __sal_o32(-b, 3);
+    let d = a;
+    let e = turn === 90 || turn === 180 ? w : 0;
+    let bottom = turn === 180 || turn === 270 ? h : 0;
+    if (f.mirror) {
+        a = __sal_o32(-a, 3);
+        c = __sal_o32(-c, 3);
+        e = __sal_o32(w - e, 1);
+    }
+    __sal_hn(el)["width"] = w;
+    __sal_hn(pen)["imageSmoothingEnabled"] = false;
+    __sal_hb(__sal_hn(pen)["setTransform"](a, b, c, d, e, bottom));
+    __sal_hb(__sal_hn(pen)["drawImage"](__sal_hn(ui__web_spare), 0, 0));
+    __sal_hb(__sal_hn(pen)["setTransform"](1, 0, 0, 1, 0, 0));
+    return true;
+}
+19
+ui__web_clear_frame519
+function ui__web_clear_frame(id, key) {
+    let el = ui__web_el(id, key);
+    if ((__sal_hn(el) === null || __sal_hn(el) === undefined) || (__sal_hn(__sal_hb(__sal_hn(el)["__salam_frame"])) === null || __sal_hn(__sal_hb(__sal_hn(el)["__salam_frame"])) === undefined)) {
+        return;
+    }
+    __sal_hn(el)["width"] = Number(__sal_hn(el)["__salam_wide"] || 0);
+    __sal_hn(el)["height"] = Number(__sal_hn(el)["__salam_high"] || 0);
+    if ((ui__web_spare !== 0n)) {
+        ui__web_fit(ui__web_spare, 0, 0);
+    }
 }
 12
 ui__web_runs385
@@ -377948,7 +379898,7 @@ std/core/core.salam1
 std/mem/mem.salam27
 std/compress/compress.salam19
 std/math/math.salam2
-3411
+3611
 vp8_MaxSize27
 const vp8_MaxSize = 16383;
 13
@@ -377972,6 +379922,12 @@ const vp8__VP8_INTRA4 = 4;
 19
 vp8__VP8_MOST_BYTES37
 const vp8__VP8_MOST_BYTES = 8388608;
+13
+vp8__VP8_LATE27
+const vp8__VP8_LATE = 100;
+12
+vp8__VP8_GAP27
+const vp8__VP8_GAP = 3000;
 14
 vp8__VP8_PROBS29
 const vp8__VP8_PROBS = 1101;
@@ -378643,7 +380599,7 @@ function vp8__vp8_run(st, br, plan, parts) {
     }
 }
 15
-vp8__vp8_decode1577
+vp8__vp8_decode1635
 function vp8__vp8_decode(st, bp, n) {
     let plan = { key: false, shown: false, version: 0, first: 0, width: 0, height: 0, x__scale: 0, y__scale: 0, body: 0, map__on: false, simple: false, level: 0, sharp: 0, lf__on: false, parts: 1, base__q: 0, golden: 0, alt: 0, last: true };
     if (bp === null || st[0].keep === null || !(() => { const __ref = [plan]; const __r = vp8__vp8_tag(bp, n, __ref); plan = __ref[0]; return __r; })()) {
@@ -378660,6 +380616,8 @@ function vp8__vp8_decode(st, bp, n) {
     let good = (() => { const __ref2 = [st[0]]; const __ref3 = [br]; const __ref4 = [plan]; const __r2 = vp8__vp8_head(__ref2, __ref3, __ref4); st[0] = __ref2[0]; br = __ref3[0]; plan = __ref4[0]; return __r2; })() && (() => { const __ref5 = [st[0]]; const __ref6 = [parts]; const __r3 = vp8__vp8_split_parts(__ref5, bp, n, plan, __ref6); st[0] = __ref5[0]; parts = __ref6[0]; return __r3; })() && (() => { const __ref7 = [st[0]]; const __r4 = vp8__vp8_start(__ref7, plan); st[0] = __ref7[0]; return __r4; })();
     if (good) {
         (() => { const __ref8 = [st[0]]; const __ref9 = [br]; const __ref10 = [plan]; const __ref11 = [parts]; const __r5 = vp8__vp8_run(__ref8, __ref9, __ref10, __ref11); st[0] = __ref8[0]; br = __ref9[0]; plan = __ref10[0]; parts = __ref11[0]; return __r5; })();
+    } else if (plan.key) {
+        st[0].started = false;
     }
     parts, undefined;
     return good;
@@ -379427,24 +381385,31 @@ function __salz_PayloadInfo() {
     return { header: 0, first: false, partition: 0, droppable: false, picture: (-1), base__picture: (-1), layer: (-1), layer__sync: false, key__index: (-1) };
 }
 13
-__salz_Joiner110
+__salz_Joiner142
 function __salz_Joiner() {
-    return { data: [], timestamp: 0, lost: false, open: false, expected: (-1) };
+    return { data: [], timestamp: 0, lost: false, open: false, expected: (-1), restart: (-1), skipping: false };
 }
 15
-vp8_Joiner_Push1610
+vp8_Joiner_Push1959
 function vp8_Joiner_Push(__self, payload, sequence, timestamp, marker) {
     let info = { header: 0, first: false, partition: 0, droppable: false, picture: (-1), base__picture: (-1), layer: (-1), layer__sync: false, key__index: (-1) };
     let good = (() => { const __a = payload; const __a2 = __sal_len(payload); const __ref = [info]; const __r = vp8__vp8_payload(__a, __a2, __ref); info = __ref[0]; return __r; })();
-    let fresh = __self.expected < 0;
-    let ahead = ((__sal_o32(sequence - __self.expected, 1) & 65535) | 0);
-    if (!fresh && ahead > 32767) {
+    let next = ((__sal_o32(sequence + 1) & 65535) | 0);
+    let ahead = __self.expected < 0 ? 0 : ((__sal_o32(sequence - __self.expected, 1) & 65535) | 0);
+    if (ahead > 65435) {
         return false;
     }
-    __self.expected = ((__sal_o32(sequence + 1) & 65535) | 0);
-    if (!good || !fresh && ahead > 0) {
+    if (ahead >= vp8__VP8_GAP && ((sequence & 65535) | 0) !== __self.restart) {
+        __self.restart = next;
+        return false;
+    }
+    __self.expected = next;
+    __self.restart = (-1);
+    let empty = __sal_len(payload) === 0;
+    if (ahead > 0 || !(good || empty)) {
         __self.lost = true;
         __self.open = false;
+        __self.skipping = true;
     }
     if (!good) {
         return false;
@@ -379456,17 +381421,20 @@ function vp8_Joiner_Push(__self, payload, sequence, timestamp, marker) {
         __sal_vclear(__self.data);
         __self.timestamp = timestamp;
         __self.open = true;
+        __self.skipping = false;
     } else if (!__self.open || timestamp !== __self.timestamp) {
-        if (fresh || __self.open) {
+        if (__self.open || !__self.skipping) {
             __self.lost = true;
         }
         __self.open = false;
+        __self.skipping = true;
         return false;
     }
     let size = __sal_o32(__sal_len(payload) - info.header, 1);
     if (__sal_o32(__sal_len(__self.data) + size) > vp8__VP8_MOST_BYTES) {
         __self.lost = true;
         __self.open = false;
+        __self.skipping = true;
         return false;
     }
     for (let i = 0; i < size; i++) {
@@ -379485,11 +381453,14 @@ function vp8_Joiner_TakeLost(__self) {
     return was;
 }
 15
-vp8_Joiner_Free118
+vp8_Joiner_Free199
 function vp8_Joiner_Free(__self) {
     __self.data, undefined;
     __self.open = false;
+    __self.lost = false;
+    __self.skipping = false;
     __self.expected = (-1);
+    __self.restart = (-1);
 }
 16
 vp8__vp8_payload1597
@@ -594620,6 +596591,8 @@ st, bp, n, plan, parts
 ) and _vp8_start(st, plan)
 if good:
 _vp8_run(st, br, plan, parts)
+else plan.key:
+st.started = false
 end
 parts.Free()
 ret good
@@ -595378,6 +597351,8 @@ _vp8_inter_mode(st, br, at, mx, my, ref)
 end
 package vp8
 const _VP8_MOST_BYTES := 8388608
+const _VP8_LATE := 100
+const _VP8_GAP := 3000
 @en "PayloadInfo"
 @fa "آگاهی‌بار"
 pub struct PayloadInfo:
@@ -595427,20 +597402,29 @@ pub open: bool = false
 @en "expected"
 @fa "شماره بعدی"
 pub expected: int = -1
+restart: int = -1
+skipping: bool = false
 @en "Push"
 @fa "افزودن"
 pub func Push(payload: Vector<u8>, sequence: int, timestamp: u32, marker: bool): bool:
 mut info := PayloadInfo {}
 good := _vp8_payload(payload.data, payload.Len(), info)
-fresh := this.expected < 0
-ahead := (sequence - this.expected) & 65535
-if not fresh and ahead > 32767:
+next := (sequence + 1) & 65535
+ahead := this.expected < 0 ? 0 : (sequence - this.expected) & 65535
+if ahead > 65535 - _VP8_LATE:
 ret false
 end
-this.expected = (sequence + 1) & 65535
-if not good or (not fresh and ahead > 0):
+if ahead >= _VP8_GAP and (sequence & 65535) != this.restart:
+this.restart = next
+ret false
+end
+this.expected = next
+this.restart = -1
+empty := payload.Len() == 0
+if ahead > 0 or not (good or empty):
 this.lost = true
 this.open = false
+this.skipping = true
 end
 if not good:
 ret false
@@ -595452,17 +597436,20 @@ end
 this.data.Clear()
 this.timestamp = timestamp
 this.open = true
+this.skipping = false
 else not this.open or timestamp != this.timestamp:
-if fresh or this.open:
+if this.open or not this.skipping:
 this.lost = true
 end
 this.open = false
+this.skipping = true
 ret false
 end
 size := payload.Len() - info.header
 if this.data.Len() + size > _VP8_MOST_BYTES:
 this.lost = true
 this.open = false
+this.skipping = true
 ret false
 end
 repeat size in i:
@@ -595485,7 +597472,10 @@ end
 pub func Free():
 this.data.Free()
 this.open = false
+this.lost = false
+this.skipping = false
 this.expected = -1
+this.restart = -1
 end
 end
 func _vp8_payload(b: u8*, n: int, info &: PayloadInfo): bool:

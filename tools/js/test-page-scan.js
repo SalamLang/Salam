@@ -200,7 +200,7 @@ const watch = () => {
       seen,
     );
     await page.click("#stop");
-    check("stops", (await text(page, "state")) !== "running");
+    check("stops", await until(page, "state", "done"));
     check("stopped track ended", await ended(page));
     check("clears the picture", (await corner(page))[3] === 0);
 

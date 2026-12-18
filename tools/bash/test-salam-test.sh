@@ -854,7 +854,6 @@ printf '// ONLY-OS: lunix\nfunc test_never():\n    testing.AssertEqInt(1, 2)\nen
 step test odd
 step test odd/os_test.salam
 step test shape/fa_test.salam --report=no/such/dir.tsv
-step test shape/fa_test.salam --cover --cover-out=no/such/dir.info
 printf 'func test_one():\n    nosuch()\nend\n\nfunc test_two():\n    testing.AssertEqInt(1, 1)\nend\n' >odd/build_test.salam
 step test odd/build_test.salam
 step test odd/build_test.salam --backend=vm
@@ -869,6 +868,7 @@ step test
 cd .. || exit 1
 printf 'pub func Half(n: int): int:\n    ret n / 2\nend\n' >shape/half.salam
 printf 'include half "half.salam"\n\nfunc test_half():\n    testing.AssertEqInt(half.Half(4), 2)\nend\n' >shape/half_test.salam
+step test shape/half_test.salam --cover --cover-out=no/such/dir.info
 echo "== coverage beside json"
 "$salam" test shape/half_test.salam --cover --format=json 2>cover.txt | grep -vc '^{'
 grep -c total cover.txt

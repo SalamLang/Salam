@@ -1240,15 +1240,35 @@ metrics = ""             # "" turns it off; off by default outside salam run
   `compiler/sal_layout/layout_pages.salam`; attaching folders and the
   placement checks reuse `layout_project.salam`.
 
-Memory: a backend runs for months, so the wrapper has to free what it decodes
-and what it encodes when the call ends. Strings given to a header are handed
-over with `http.Own`. Messages come from the built-in table and are not copied.
-Today the wrapper frees the encoded answer, the request's own strings and the
-parts of an upload, but not the strings and lists that `req.Input()` decodes: a
-handler may have stored one of them, and nothing tells. So each call that sends
-text in its input keeps that text in memory, about 900 kB for a 900 kB field.
-A `tools/bash/test-api-rss.sh` that sends 20,000 calls and fails when the
-resident set grows by more than 1 MB comes with that fix.
+Memory: a backend runs for months, so a call frees what it made when it ends:
+the decoded input, the encoded answer, the request's own strings and the parts
+of an upload. Strings given to a header are handed over with `http.Own`.
+Messages come from the built-in table and are not copied.
+
+**An input lives as long as its call.** A handler reads it, passes it on and
+returns it in its output. A text that has to live longer (in `store/`, in a
+cache, in a thread that outlives the call) is copied first, like a header or a
+path parameter: `User { name = str.Clone(name) }`. Binding it to a query of
+`std/db` needs no copy.
+
+How it works:
+
+- `Read` hands each string and each list buffer that the decoder made to the
+  call (`json._claim`, a function per type that the compiler derives next to
+  the decoder), also when it refuses the input. A field that keeps its default
+  is left alone.
+- The handler gets the lists of its input lent: `Push`, `Put` and `Reserve`
+  copy a lent list first, and `Free` on it does nothing. So a handler may
+  change its copy of the input in any way. A list that it grew is its own:
+  `defer args.sizes.Free()` is right whether the list grew or not. It must not
+  call `mem.Free` or `FreeAll` on the texts.
+- Not yet: a list that a handler makes and returns in its output stays in
+  memory, about 100 bytes for a short list on each call. The wrapper cannot
+  free it by itself, because `store/` may still hold the same list.
+- `tools/bash/test-api-rss.sh` builds the starter and
+  `tests/en/api/input_memory`, sends thousands of valid, refused and large
+  inputs and fails when the resident set grows. `ASAN=1` runs the same calls
+  with the address sanitizer.
 
 What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
 
@@ -1339,10 +1359,6 @@ What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
 - In a Persian project the generated code calls the Persian names of
   `net/api`, `net/router`, `net/http`, `net/http/swagger`, `os`,
   `os/signal`, `time`, `conv`, `io` and `log`.
-- Not yet: freeing the decoded input when the call ends. The handler gets
-  the decoded strings and may keep them (in `store/`, in a cache, in its
-  result), so freeing them at `End` is not safe without knowing that
-  nothing kept them.
 - The access log writes an rpc call as one line with `method=RPC`, the
   method name and its protocol, in place of the local path:
   `method=RPC rpc=Users.GetUser protocol=grpc status=200 ms=0 lang=en`.
@@ -1386,6 +1402,7 @@ api.With(e: Error, name: str, value: str): Error
 api.StatusOf(e: Error): int
 api.MountPublic(r &: router.Router, dir: str)
 api.RoutePublic(prefix: str, fn: i64)
+api.CheckPublic(): bool
 api.SendPublic(req: api.Request)
 api.File(path: str): api.FileResponse throw
 api.FileIn(dir: str, path: str): api.FileResponse throw
@@ -1399,13 +1416,36 @@ api.SendFile(req: api.Request, f: api.FileResponse)
   folder answers with its `index.html` and is never listed; without the last
   slash it redirects (308). Anything else is `api.NotFound`. Names that start with `.`, `..`, `\`, `:` and `%00` are
   refused, and the file must stay inside the folder after links are
-  followed. `public/` is read from the working directory of the server.
-- The files go through `[middleware]` like routes: `"*"` covers them, and a
-  key of plain names such as `"/private"` covers that folder of `public/`. The
-  generated code registers one wrapper per key with `api.RoutePublic`, and
-  each wrapper runs its guards before `api.SendPublic`. A key that only names a
-  folder or file of `public/` is not E374. `salam routes` lists the folder as
-  `GET /*  -> public/` with its middleware.
+  followed. The server looks for `public/` in its working directory first and
+  then next to its executable (links to the executable are followed). When
+  neither has it, the generated main prints one line at start, from
+  `api.CheckPublic()`, and the server goes on without the files.
+- The files go through `[middleware]` like routes. `"*"` covers them, a plain
+  key such as `"/private"` covers that folder, and in a pattern `:id` or
+  `[id]` is any one name and a last `*rest` or `[...rest]` is one name or more,
+  so `"/files/:id"` covers `files/plan.txt` and everything deeper. `:id?`,
+  `*rest?` and `([id])` may be absent. `"GET /x"` covers GET and HEAD, and
+  `"-name"` removes a name. A key with more parts is the more specific one; with
+  as many parts a plain name comes after `:id`, and `:id` after `*rest`. Case is
+  ignored for the letters A to Z.
+- A key is compared with the path of the file that would be sent, after
+  decoding: `/files/` is `files/index.html`, and `/notes.txt.br` is guarded like
+  `/notes.txt`, unless a key names the copy. A path with a doubled slash is 404.
+  On Windows and macOS, when a key other than `"*"` covers files, the path must
+  spell each name as the folder has it, so a short name or another spelling is
+  404 and cannot pass a guard.
+- A key written for a route also covers the files at that address: with
+  `"/:id" = ["auth"]` every file of `public/` needs `auth`. Give the open ones a
+  more specific key, such as `"/assets" = ["-auth"]`. The values of a pattern are
+  not set for a file.
+- A key that cannot be followed for files is E374 when the project has
+  `public/`: a part such as `*.txt`, or a `*rest` that is not last. So are keys
+  that overlap in more than 256 ways, and a key that matches no route, service
+  or file of `public/`.
+- The generated code registers one wrapper per key, and per overlap of two
+  keys, with `api.RoutePublic`; each wrapper runs its guards before
+  `api.SendPublic`. `salam routes` lists each one that has files as
+  `GET /files/:id/*  -> public/` with its middleware.
 - An answer from `public/` has the content type of its name, an `ETag` (with
   `[api] etag`) and 304, one `Range` with 206 or 416, and
   `Cache-Control: no-cache`, so a browser asks again and gets the 304. An
@@ -2173,7 +2213,7 @@ three violations in its `BadRequest` details.
 
 Batches 1 to 9 are merged, except for these points:
 
-- batch 2: decoded input is not freed and there is no memory check (section 12);
+- batch 2: a list that a handler makes and returns is not freed (section 12);
 - batch 6: `protobuf` bodies over plain HTTP (`formats` accepts the name, and it
   has no effect);
 - batch 10: `ai/backend` and the change from warnings to errors wait for a

@@ -70,7 +70,7 @@ ask() {
     shift 2
     code=$(curl -s --max-time 20 --path-as-is -o "$work/body" -w '%{http_code} %{content_type}' "$@" "$url$path")
     echo "-- $label: $path $code"
-    sed -e 's/,"request_id":"[^"]*"//' -e "s/\"\($access\|$refresh\)\":\"[^\"]*\"/\"\1\":\"TOKEN\"/g" "$work/body"
+    sed -E -e 's/,"request_id":"[^"]*"//' -e "s/\"($access|$refresh)\":\"[^\"]*\"/\"\1\":\"TOKEN\"/g" "$work/body"
     echo
 }
 

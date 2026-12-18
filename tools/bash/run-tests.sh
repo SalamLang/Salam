@@ -144,6 +144,26 @@ $cerrs"
         wk_check "$expabs" "$got"
     }
 
+    wk_apifix() {
+        jobdir="$WORK/apifixjob_${jobid}_$$"
+        mkdir -p "$jobdir/app"
+        cp -R "$fabs/." "$jobdir/app/"
+        first=$( (cd "$jobdir/app" && "$SALAM_ABS" fix --structure --no-color --lang="$lang") 2>&1 | tr -d '\r')
+        again=$( (cd "$jobdir/app" && "$SALAM_ABS" fix --structure --no-color --lang="$lang") 2>&1 | tr -d '\r')
+        if ! (cd "$jobdir/app" && "$SALAM_ABS" check . --no-color --lang="$lang") >"$jobdir/check.log" 2>&1; then
+            echo "FAIL $label (salam check fails after the fix)"
+            head -12 "$jobdir/check.log" | sed 's/^/  /'
+            rm -rf "$jobdir"
+            return
+        fi
+        files=$(cd "$jobdir/app" && find . -type f | LC_ALL=C sort | while IFS= read -r p; do
+            printf '== %s\n' "${p#./}"
+            cat "$p"
+        done)
+        rm -rf "$jobdir"
+        wk_check "$expabs" "$(printf '%s\n--- again\n%s\n%s' "$first" "$again" "$files")"
+    }
+
     wk_api() {
         jobdir="$WORK/apijob_${jobid}_$$"
         mkdir -p "$jobdir"
@@ -184,7 +204,11 @@ $cerrs"
             return
         fi
         acode=$(directive "$jobdir/main.salam" 'EXPECT|انتظار|توقع' | head -1 | cut -d' ' -f1)
-        out=$( (cd "$jobdir" && "$SALAM_ABS" check main.salam --no-color --lang="$lang") 2>&1 | tr -d '\r')
+        out=$( (
+            cd "$jobdir" && "$SALAM_ABS" check main.salam --no-color --lang="$lang" 2>&1
+            echo "salam-check-rc=$?"
+        ) | tr -d '\r')
+        arc=$(printf '%s\n' "$out" | sed -n 's/^salam-check-rc=//p' | tail -1)
         afail=""
         msgs=$(directive "$jobdir/main.salam" 'EXPECT-MSG|انتظار پیام')
         while IFS= read -r want_msg; do
@@ -194,8 +218,12 @@ $cerrs"
 $msgs
 EOF_AMSGS
         acode_fa=$(printf '%s' "${acode#?}" | sed 's/0/۰/g; s/1/۱/g; s/2/۲/g; s/3/۳/g; s/4/۴/g; s/5/۵/g; s/6/۶/g; s/7/۷/g; s/8/۸/g; s/9/۹/g')
-        printf '%s\n' "$out" | grep -qF -e "$acode" -e "خطا$acode_fa" || afail="want $acode"
-        (cd "$jobdir" && "$SALAM_ABS" routes --no-color --lang="$lang") >/dev/null 2>&1 && afail="salam routes exited 0 despite $acode"
+        printf '%s\n' "$out" | grep -qF -e "$acode" -e "خطا$acode_fa" -e "هشدار$acode_fa" || afail="want $acode"
+        if [ "${acode#W}" != "$acode" ]; then
+            [ "$arc" = 0 ] || afail="salam check failed on the warning $acode"
+        else
+            (cd "$jobdir" && "$SALAM_ABS" routes --no-color --lang="$lang") >/dev/null 2>&1 && afail="salam routes exited 0 despite $acode"
+        fi
         rm -rf "$jobdir"
         if [ -z "$acode" ]; then
             echo "FAIL $label (no // EXPECT: line in main.salam)"
@@ -303,8 +331,13 @@ EOF_AMSGS
             ;;
         http | api | apirpc)
             if [ -d std/net/api ] && [ "$name" != http ]; then
-                (cd "$proj" && "$SALAM_ABS" check . --no-color) >>"$buildlog" 2>&1
+                (cd "$proj" && "$SALAM_ABS" check . --no-color) >"$jobdir/check.log" 2>&1
                 ok=$?
+                cat "$jobdir/check.log" >>"$buildlog"
+                if grep -qE 'W3(6[0-9]|7[0-3])|هشدار۳۶|هشدار۳۷(۰|۱|۲|۳)' "$jobdir/check.log"; then
+                    grep -E 'W3(6[0-9]|7[0-3])|هشدار۳۶|هشدار۳۷(۰|۱|۲|۳)' "$jobdir/check.log" >"$buildlog"
+                    ok=1
+                fi
                 [ "$ok" = 0 ] && { (cd "$proj" && "$SALAM_ABS" test --no-color) >>"$buildlog" 2>&1 || ok=1; }
                 if [ "$ok" = 0 ] && [ "$HOST_OS" = linux ]; then
                     (cd "$proj" && "$SALAM_ABS" build --output="$jobdir/api.exe" --no-color --log-level=error) >>"$buildlog" 2>&1
@@ -920,6 +953,7 @@ EOF_LAYOUT_NOT
         init) wk_init ;;
         project) wk_project ;;
         api) wk_api ;;
+        apifix) wk_apifix ;;
         checkcmd) wk_checkcmd ;;
         checkfix) wk_checkfix ;;
         lib) wk_lib ;;
@@ -1201,6 +1235,12 @@ if want api; then
             Linux | Darwin) add_job script "api/$lang/public-flow" "tools/bash/test-api-public.sh" "$lang" "tests/$lang/api/public_flow.out" ;;
             esac
         fi
+        for f in tests/"$lang"/api/fix/*.out; do
+            [ -e "$f" ] || continue
+            name=$(basename "$f" .out)
+            [ -d "tests/$lang/api/fix/$name" ] || continue
+            add_job apifix "api/fix/$lang/$name" "tests/$lang/api/fix/$name" "$lang" "$f"
+        done
         [ -d std/net/api ] && add_job script "api/$lang/tools" "tools/bash/test-api-tools.sh" "$lang" "tests/$lang/api/tools.out"
     done
 fi

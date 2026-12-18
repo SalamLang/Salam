@@ -931,6 +931,7 @@ missing key is a build message, not a surprise in production:
 - W371: a key that the `default` language has and another language lacks; that
   language shows the default text.
 - W372: a key that nothing uses.
+- How each of these four decides is in section 15, "How the checks decide".
 - `salam new locale ar` writes `locales/ar.toml` with every key the project
   uses, the default language text beside each, ready to translate.
 
@@ -1827,6 +1828,43 @@ max_handler = 30     # statements in one handler
 max_routes = 5       # handlers in one route or rpc file
 max_func = 60        # statements in one func of services/ or store/
 ```
+
+A limit must be a whole number of 1 or more; `0`, a negative number or a
+value that is not a number is an error that names the key. A lower limit is
+allowed.
+
+### How the checks decide (as built)
+
+The checks live in `compiler/sal_layout/layout_apilint.salam`. They read each
+file of the project before it joins the program, so a file is judged by its own
+imports and declarations. The rule everywhere: when a check cannot be sure, it
+stays quiet. `salam check` and `salam build` print the W codes and still exit
+0; E370 and E371 fail them, and `salam routes` too.
+
+Folders are named by the first part of the path: `routes/`, `rpc/`,
+`middleware/`, `services/`, `store/`, the data folders `types/`, `inputs/`,
+`outputs/` and `models/`, plus `main.salam` and `config.salam`. `lib/` is not
+checked. An import is judged by its std path, so a Persian import
+(`واردسازی دیتابیس`) counts as `db`.
+
+| code | fires when |
+| ---- | ---------- |
+| W360 | a func of `main.salam` takes a `Request`; or a func named like a handler (`Get`, `Post`, `Put`, `Patch`, `Delete`, or the Persian names) that takes a `Request` sits in `services/`, `store/`, `config.salam` or a data folder |
+| W361 | a file of `routes/`, `rpc/`, `middleware/` or `services/` imports `db` or a package under it (`db.postgres`, `db.redis`, `db.sqlite`, ...): store/ is the only code that touches the database |
+| W362 | a file of `services/` imports a protocol package (`net.http` and the packages under it, `net.router`, `net.websocket`, `net.socketio`, `web`, `grpc`, `rpc`, `graphql`), or a func of it takes a `Request` or a `Response`. `net.api` is not a protocol here: services throw `api.Fail` and build `api.Page` |
+| W363 | a file of a data folder imports a package that does I/O (the protocol packages, `db`, `os`, `io`, `fs`, `log`, any `net.*` but `net.api`), names `store.` or `services.`, or has a func that takes a `Request` |
+| W364 | the W362 rule, for `store/` |
+| W365 | in `routes/` or `rpc/`, a `ret`, or an argument of a call named `Send`, `Text`, `Json` or `Write` (and the like) in those folders and `middleware/`, is a `+` chain with at least one value that is not a literal and a literal holding `{"` or `":` |
+| W366 | a top level `mut` outside `store/`, `main.salam` included; `const` and plain `:=` globals are fine |
+| W367 | `os.Env`, the built-in `env` or `getenv`, or a call of the `env` package, anywhere but `config.salam` |
+| W368 | a handler has more than `max_handler` statements. Every statement of a block counts, those inside an `if`, a loop or a lambda too. A handler is a `pub` func of `routes/` named after a method whose first parameter is a `Request`, or a `pub` func of `rpc/` whose first parameter is a `Request` |
+| W369 | a file of `routes/` or `rpc/` has more than `max_routes` handlers. A route file has at most five, so at the default it fires only for `rpc/` |
+| W370 | a func of `services/` or `store/`, private ones too, has more than `max_func` statements, counted as for W368 |
+| W371 | a `[messages]` or `[labels]` key of the `default` language's file is missing from another file of `locales/`; only languages that have a file are compared, so `languages = ["ar"]` with no `ar.toml` says nothing |
+| W372 | a `[messages]` key is used by nothing (labels are not checked). A key is used when it, or the code after `error.`, is a built-in code; when its first part names a type, input, output or model (`Age.range`, `CreateUser.password.same_as_username`); when it or its code is written as a string literal in any `.salam` file of the project (`req.T("order_placed")`, `api.Fail(409, "email_taken")`); W372 says nothing at all when a project passes a code that is not a literal to `Fail`, `FieldError`, `Invalid` or `T` |
+| W373 | a field of a struct of `outputs/` is named `password`, `token`, `secret`, `hash` or `key`, or ends in one (`password_hash`, `api_key`, `apiKey`, Persian `گذرواژه`, `رمز`, `توکن`, `درهم`, `کلید`, `راز`). `token` and `key` are allowed in an output whose name says it carries a credential (it holds `Session`, `Token`, `Login`, `Auth` or `Credential`, Persian `نشست`, `توکن`, `ورود`, `هویت`): a login answers with a token on purpose, as `SessionView` of the starter does |
+| E370 | a `{name}` in a `[messages]` text is not one of `label`, `field`, `min`, `max`, `count`, `values`, is not a literal name given to `With` in the code, and is not written as a string literal in any `.salam` file. Text in braces with a space, a quote, a `:` or a `,` is not a placeholder. When a `With` name is not a literal, E370 says nothing |
+| E371 | the literal code of `api.Fail` has no `error.<code>` key in the `[messages]` of the `default` language, or the literal code of `api.FieldError` or `api.Invalid` has no key that is the code or ends in `.<code>` there; built-in codes (the ones `std/net/api/messages.salam` has a text for, `format.*` and `validation_failed.*` included) never need one |
 
 ## 16. Diagnostics
 

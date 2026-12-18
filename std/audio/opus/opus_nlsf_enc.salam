@@ -1,0 +1,360 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed factor Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package opus
+
+func _least(v: int*, order: int*, n: int, k: int):
+    repeat k in i:
+        order[i] = i
+    end
+    mut i := 1
+    until i < n:
+        x := v[i]
+        mut j := _imin(i, k) - 1
+        if i < k or x < v[k - 1]:
+            if i >= k:
+                j--
+            end
+            until j >= 0 and x < v[j]:
+                v[j + 1] = v[j]
+                order[j + 1] = order[j]
+                j--
+            end
+            v[j + 1] = x
+            order[j + 1] = i
+        end
+        i++
+    end
+end
+
+func _blend(out: int*, a: int*, b: int*, part: int, n: int):
+    repeat n in i:
+        out[i] = a[i] + (((b[i] - a[i]) * part) >> 2)
+    end
+end
+
+func _nlsf_weights(w: int*, x: int*, n: int):
+    mut before := 131072 / _imax(x[0], 1)
+    repeat n in k:
+        next := k == n - 1 ? 32768 : x[k + 1]
+        after := 131072 / _imax(next - x[k], 1)
+        w[k] = _imin(before + after, 32767)
+        before = after
+    end
+end
+
+func _nlsf_distances(b &: _Bench, x: int*, order: int):
+    wide := order == 16
+    repeat 32 in i:
+        mut sum := 0
+        mut pred := 0
+        base := i * order
+        repeat order - 1 to 0 in m:
+            c := wide ? _NLSF_CB_WB[base + m] : _NLSF_CB_NB[base + m]
+            w := wide ? _NLSF_WEIGHT_WB[base + m] : _NLSF_WEIGHT_NB[base + m]
+            d := _short(x[m] - (c << 7)) * w
+            sum = _add(sum, _iabs(d - (pred >> 1)))
+            pred = d
+        end
+        b.far[i] = sum
+    end
+end
+
+func _nlsf_levels(b &: _Bench, order: int):
+    step := order == 16 ? 9830 : 11796
+    repeat 20 in k:
+        i := k - 10
+        mut lo := i * 1024
+        mut hi := lo + 1024
+        if i > 0:
+            lo -= 102
+        end
+        if i >= 0:
+            hi -= 102
+        end
+        if i < 0:
+            lo += 102
+        end
+        if i < -1:
+            hi += 102
+        end
+        b.level0[k] = (lo * step) >> 16
+        b.level1[k] = (hi * step) >> 16
+    end
+end
+
+func _nlsf_rate(order: int, at: int): int:
+    ret order == 16 ? _NLSF_COST_WB[at] : _NLSF_COST_NB[at]
+end
+
+func _nlsf_keep(b &: _Bench, i: int):
+    repeat 4 in j:
+        if b.cost[j] > b.cost[j + 4]:
+            b.worst[j] = b.cost[j]
+            b.best[j] = b.cost[j + 4]
+            b.cost[j] = b.best[j]
+            b.cost[j + 4] = b.worst[j]
+            v := b.prev[j]
+            b.prev[j] = b.prev[j + 4]
+            b.prev[j + 4] = v
+            b.rank[j] = j + 4
+        else:
+            b.best[j] = b.cost[j]
+            b.worst[j] = b.cost[j + 4]
+            b.rank[j] = j
+        end
+    end
+    until true:
+        mut low := 2147483647
+        mut high := 0
+        mut to_drop := 0
+        mut from := 0
+        repeat 4 in j:
+            if low > b.worst[j]:
+                low = b.worst[j]
+                from = j
+            end
+            if high < b.best[j]:
+                high = b.best[j]
+                to_drop = j
+            end
+        end
+        if low >= high:
+            break
+        end
+        b.rank[to_drop] = b.rank[from] ^ 4
+        b.cost[to_drop] = b.cost[from + 4]
+        b.prev[to_drop] = b.prev[from + 4]
+        b.best[to_drop] = 0
+        b.worst[from] = 2147483647
+        _copy(b.path, to_drop * 16, b.path, from * 16, 16)
+    end
+    repeat 4 in j:
+        b.path[j * 16 + i] += b.rank[j] >> 2
+    end
+end
+
+func _nlsf_trellis(b &: _Bench, out: int, mu: int, order: int): int:
+    inverse := order == 16 ? 427 : 356
+    mut states := 1
+    b.cost[0] = 0
+    b.prev[0] = 0
+    repeat order - 1 to 0 in i:
+        row := b.lsf.select[i] + 4
+        x := b.error[i]
+        w := b.adjust[i]
+        repeat states in j:
+            pred := (b.lsf.pred[i] * b.prev[j]) >> 8
+            k := _iclamp((inverse * _short(x - pred)) >> 16, -10, 9)
+            b.path[j * 16 + i] = k
+            v0 := _short(b.level0[k + 10] + pred)
+            v1 := _short(b.level1[k + 10] + pred)
+            b.prev[j] = v0
+            b.prev[j + states] = v1
+            mut r0 := 280
+            mut r1 := 280
+            if k >= 3:
+                r0 = k == 3 ? _nlsf_rate(order, row + 3) : 108 + 43 * k
+                r1 = k == 3 ? 280 : r0 + 43
+            else k <= -4:
+                r0 = k == -4 ? 280 : 108 - 43 * k
+                r1 = k == -4 ? _nlsf_rate(order, row - 3) : r0 - 43
+            else:
+                r0 = _nlsf_rate(order, row + k)
+                r1 = _nlsf_rate(order, row + k + 1)
+            end
+            base := b.cost[j]
+            d0 := _short(x - v0)
+            d1 := _short(x - v1)
+            b.cost[j] = _add(_add(base, _wrap_mul(d0 * d0, w)), mu * r0)
+            b.cost[j + states] = _add(_add(base, _wrap_mul(d1 * d1, w)), mu * r1)
+        end
+        if states <= 2:
+            repeat states in j:
+                b.path[(j + states) * 16 + i] = b.path[j * 16 + i] + 1
+            end
+            states *= 2
+            mut j := states
+            until j < 4:
+                b.path[j * 16 + i] = b.path[(j - states) * 16 + i]
+                j++
+            end
+        else:
+            _nlsf_keep(b, i)
+        end
+    end
+    mut pick := 0
+    mut least := 2147483647
+    repeat 8 in j:
+        if least > b.cost[j]:
+            least = b.cost[j]
+            pick = j
+        end
+    end
+    _copy(b.tries, out, b.path, (pick & 3) * 16, order)
+    b.tries[out] += pick >> 2
+    ret least
+end
+
+func _nlsf_encode(b &: _Bench, x: int*, order: int, mu: int, survivors: int, kind: int):
+    wide := order == 16
+    _nlsf_stabilize(x, order)
+    _nlsf_distances(b, x, order)
+    _least(b.far, b.first, 32, survivors)
+    _nlsf_levels(b, order)
+    repeat survivors in s:
+        index := b.first[s]
+        base := index * order
+        repeat order in i:
+            c := wide ? _NLSF_CB_WB[base + i] : _NLSF_CB_NB[base + i]
+            w := wide ? _NLSF_WEIGHT_WB[base + i] : _NLSF_WEIGHT_NB[base + i]
+            b.error[i] = _short((_short(x[i] - (c << 7)) * w) >> 14)
+            b.adjust[i] = _short(_divide(b.weight[i], w * w, 21))
+        end
+        _nlsf_unpack(b.lsf, index, order)
+        cost := _nlsf_trellis(b, s * 16, mu, order)
+        row := (kind >> 1) * 32 + index
+        mut prob := 256 - (wide ? _NLSF_ICDF_WB[row] : _NLSF_ICDF_NB[row])
+        if index > 0:
+            prob += (wide ? _NLSF_ICDF_WB[row - 1] : _NLSF_ICDF_NB[row - 1]) - 256
+        end
+        b.total[s] = _add(cost, (1024 - _linear_to_log(prob)) * (mu >> 2))
+    end
+    _least(b.total, b.winner, survivors, 1)
+    s := b.winner[0]
+    b.choice[0] = b.first[s]
+    _copy(b.choice, 1, b.tries, s * 16, order)
+    _nlsf_decode(b.lsf, x, b.choice, order)
+end
+
+func _roots_fold(p: int*, n: int):
+    mut k := 2
+    until k <= n:
+        mut i := n
+        until i > k:
+            p[i - 2] = _sub(p[i - 2], p[i])
+            i--
+        end
+        p[k - 2] = _sub(p[k - 2], _shl(p[k], 1))
+        k++
+    end
+end
+
+func _roots_eval(p: int*, x: int, n: int): int:
+    wide := x << 4
+    mut y := p[n]
+    repeat n - 1 to 0 in i:
+        y = _add(p[i], _mulww(y, wide))
+    end
+    ret y
+end
+
+func _roots_split(a: int*, p: int*, q: int*, n: int):
+    p[n] = 65536
+    q[n] = 65536
+    repeat n in k:
+        p[k] = _sub(_sub(0, a[n - k - 1]), a[n + k])
+        q[k] = _sub(a[n + k], a[n - k - 1])
+    end
+    mut k := n
+    until k > 0:
+        p[k - 1] = _sub(p[k - 1], p[k])
+        q[k - 1] = _add(q[k - 1], q[k])
+        k--
+    end
+    _roots_fold(p, n)
+    _roots_fold(q, n)
+end
+
+func _root_part(p: int*, n: int, x0: int, x1: int, y0: int, y1: int): int:
+    mut lo := x0
+    mut hi := x1
+    mut a := y0
+    mut b := y1
+    mut frac := -256
+    repeat 3 in m:
+        mid := _round_shift(lo + hi, 1)
+        y := _roots_eval(p, mid, n)
+        if a <= 0 and y >= 0 or a >= 0 and y <= 0:
+            hi = mid
+            b = y
+        else:
+            lo = mid
+            a = y
+            frac += 128 >> m
+        end
+    end
+    den := _sub(a, b)
+    if _iabs(a) < 65536:
+        if den != 0:
+            frac += _add(_shl(a, 5), den >> 1) / den
+        end
+    else:
+        frac += a / (den >> 5)
+    end
+    ret frac
+end
+
+func _lpc_to_nlsf(t &: _Nlsf, out: int*, a: int*, order: int):
+    n := order >> 1
+    mut tries := 0
+    mut root := 0
+    mut fresh := true
+    mut lo := 0
+    mut y0 := 0
+    mut k := 1
+    mut limit := 0
+    until root < order:
+        if fresh:
+            _roots_split(a, t.p, t.q, n)
+            lo = _LSF_COS[0]
+            y0 = _roots_eval(t.p, lo, n)
+            root = 0
+            if y0 < 0:
+                out[0] = 0
+                y0 = _roots_eval(t.q, lo, n)
+                root = 1
+            end
+            k = 1
+            fresh = false
+        end
+        p := (root & 1) != 0 ? t.q : t.p
+        hi := _LSF_COS[k]
+        y1 := _roots_eval(p, hi, n)
+        if y0 <= 0 and y1 >= limit or y0 >= 0 and y1 <= -limit:
+            limit = y1 == 0 ? 1 : 0
+            out[root] = _imin((k << 8) + _root_part(p, n, lo, hi, y0, y1), 32767)
+            root++
+            lo = _LSF_COS[k - 1]
+            y0 = (1 - (root & 2)) << 12
+        else:
+            k++
+            lo = hi
+            y0 = y1
+            limit = 0
+            if k > 128:
+                tries++
+                if tries > 16:
+                    step := 32768 / (order + 1)
+                    repeat order in i:
+                        out[i] = step * (i + 1)
+                    end
+                    ret
+                end
+                _widen_long(a, order, 65536 - (1 << tries))
+                fresh = true
+            end
+        end
+    end
+end

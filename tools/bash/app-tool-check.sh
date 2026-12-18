@@ -1,0 +1,87 @@
+#!/bin/sh
+# Checks how the app build tool reads its options and salam.toml, and the
+# manifest it writes. Needs the Android NDK or a staged android-sysroot folder.
+#
+# Usage: SALAM=<compiler> tools/bash/app-tool-check.sh WORKDIR
+
+set -eu
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+WORK=$1
+mkdir -p "$WORK/app/pics"
+WORK=$(cd "$WORK" && pwd)
+failed=0
+
+expect() {
+    if ! grep -qF -- "$2" "$1"; then
+        echo "app-tool-check: '$2' is missing from $1" >&2
+        failed=1
+    fi
+}
+
+refuse() {
+    want=$1
+    shift
+    if sh "$ROOT/tools/bash/build-android-app.sh" "$@" >"$WORK/refuse.txt" 2>&1; then
+        echo "app-tool-check: accepted: $*" >&2
+        failed=1
+    fi
+    expect "$WORK/refuse.txt" "$want"
+}
+
+mkdir -p "$WORK/release/mobile"
+cp -R "$ROOT/compiler/mobile/tool" "$ROOT/compiler/mobile/apk" "$WORK/release/mobile/"
+"$SALAM" check "$WORK/release/mobile/tool/main.salam" --no-color || {
+    echo "app-tool-check: the tool does not compile outside the source tree" >&2
+    failed=1
+}
+
+cp "$ROOT/examples/mobile/camera/main.salam" "$WORK/app/main.salam"
+echo picture >"$WORK/app/pics/a.txt"
+printf '\357\273\277[app]\r\nid = "ir.test.cfg"\r\nname = "Cfg App"\r\nversion = 1.10\r\nbuild = 7 # seven\r\n' >"$WORK/app/salam.toml"
+cat >>"$WORK/app/salam.toml" <<'TOML'
+category = "Utility"
+assets = "ignored"
+[app.mobile]
+permissions = [
+    "contacts",
+    "bluetooth",
+]
+[android]
+min_sdk = 21
+orientation = "portrait"
+category = "game"
+assets = "pics"
+password = "x"
+odd_key = 1
+TOML
+
+sh "$ROOT/tools/bash/build-android-app.sh" "$WORK/app/main.salam" --out "$WORK/out" --name Mine --dry-run >"$WORK/dry.txt" 2>"$WORK/dry.err"
+for line in "id=ir.test.cfg" "name=Mine" "version=1.10" "build=7" "min_sdk=21" "orientation=portrait" "category=game" \
+    "abi=arm64-v8a" "permissions=contacts bluetooth" "assets=$WORK/app/pics"; do
+    expect "$WORK/dry.txt" "$line"
+done
+expect "$WORK/dry.err" "password is ignored"
+expect "$WORK/dry.err" "unknown key odd_key"
+
+refuse "unknown argument" "$WORK/app/main.salam" --out "$WORK/out" --nope
+refuse "must be 14" "$WORK/app/main.salam" --out "$WORK/out" --min-sdk 9
+refuse "unknown ABI" "$WORK/app/main.salam" --out "$WORK/out" --abi mips
+refuse "unknown permission" "$WORK/app/main.salam" --out "$WORK/out" --permission moon
+refuse "no such file" "$WORK/none.salam" --out "$WORK/out"
+
+sh "$ROOT/tools/bash/build-android-app.sh" "$WORK/app/main.salam" --out "$WORK/out" --abi x86_64 \
+    --scheme myapp --link-host example.com --no-apk >"$WORK/build.txt" 2>&1 || {
+    cat "$WORK/build.txt" >&2
+    exit 1
+}
+manifest=$WORK/out/project/app/src/main/AndroidManifest.xml
+for text in 'android:screenOrientation="portrait"' 'android:appCategory="game"' 'android:scheme="myapp"' \
+    'android:host="example.com"' 'permission.CAMERA"' 'permission.READ_CONTACTS"' 'permission.BLUETOOTH_SCAN"'; do
+    expect "$manifest" "$text"
+done
+[ -f "$WORK/out/project/app/src/main/assets/assets/a.txt" ] || {
+    echo "app-tool-check: the assets folder was not copied" >&2
+    failed=1
+}
+[ "$failed" = 0 ] && echo "app-tool-check: ok"
+exit "$failed"

@@ -18,6 +18,7 @@ import str
 
 const _MAX_ARRAY := 67108864
 const _MAX_MESSAGE := 134217728
+const _MAX_READ_SIGS := 16384
 
 struct _Enc:
     pub buf: Vector<u8> = Vector {}
@@ -278,6 +279,23 @@ func _drop_text(s: str):
     end
 end
 
+func _read_sig(d &: _Dec, text: str): str:
+    if text.Len() < 2:
+        ret _intern(text)
+    end
+    sig := _intern_read(text, _MAX_READ_SIGS)
+    if sig == "":
+        _dfail(d, "the messages read so far have too many different signatures")
+    end
+    ret sig
+end
+
+func _read_sig_owned(d &: _Dec, text: str): str:
+    sig := _read_sig(d, text)
+    mem.Free(text as void*)
+    ret sig
+end
+
 func _get(d &: _Dec, sig: str, depth: int): Value:
     if d.err != "":
         ret Value {}
@@ -363,8 +381,11 @@ func _get(d &: _Dec, sig: str, depth: int): Value:
             if c == 103:
                 ret Value { sig = "g", s = s }
             end
-            inner_sig := _intern(s)
+            inner_sig := _read_sig(d, s)
             _drop_text(s)
+            if d.err != "":
+                ret Value {}
+            end
             if not _one_type(inner_sig):
                 _dfail(d, "a variant signature is not one complete type")
                 ret Value {}
@@ -381,7 +402,10 @@ func _get(d &: _Dec, sig: str, depth: int): Value:
                 _dfail(d, "an array is larger than 64 MiB")
                 ret Value {}
             end
-            elem := _intern_owned(sig.Substr(1, sig.Len() - 1))
+            elem := _read_sig_owned(d, sig.Substr(1, sig.Len() - 1))
+            if d.err != "":
+                ret Value {}
+            end
             _dpad(d, _align(_sig_char(elem, 0)))
             start := d.pos
             stop := start + (n as int)
@@ -408,7 +432,7 @@ func _get(d &: _Dec, sig: str, depth: int): Value:
                     _dfail(d, "a signature is not valid")
                     break
                 end
-                part := _intern_owned(sig.Substr(p, q - p))
+                part := _read_sig_owned(d, sig.Substr(p, q - p))
                 out.items.Push(_get(d, part, depth + 1))
                 p = q
             end
@@ -423,13 +447,15 @@ end
 
 func _decode_values(d &: _Dec, signature: str): Vector<Value>:
     mut out := Vector {} as Vector<Value>
-    mut types := SignatureTypes(signature)
-    defer types.Free()
-    each t in types:
-        out.Push(_get(d, t, 0))
-        if d.err != "":
+    mut p := 0
+    until p < signature.Len() and d.err == "":
+        q := _skip(signature, p, 0, 0)
+        if q < 0:
+            _dfail(d, "a signature is not valid")
             break
         end
+        out.Push(_get(d, _read_sig_owned(d, signature.Substr(p, q - p)), 0))
+        p = q
     end
     ret out
 end
@@ -589,9 +615,10 @@ func _decode_at(data: Vector<u8>, at: int, n: int): Message throw:
         throw _data_error("a message has an unknown protocol version")
     end
     d.pos = at + 4
+    _entry := _intern("(yv)")
     body_len := _get_uint(d, 4)
     serial := _get_uint(d, 4)
-    mut fields := _get(d, "a(yv)", 0)
+    mut fields := _get(d, _intern("a(yv)"), 0)
     _dpad(d, 8)
     if d.err == "" and (d.stop - d.pos) as u64 != body_len:
         _dfail(d, "a message body length does not match its header")
@@ -624,7 +651,7 @@ func _decode_at(data: Vector<u8>, at: int, n: int): Message throw:
             6: m.destination = inner.s break end
             7: m.sender = inner.s break end
             8:
-                m.signature = _intern(inner.s)
+                m.signature = _read_sig(d, inner.s)
                 _drop_text(inner.s)
                 break
             end
@@ -640,6 +667,10 @@ func _decode_at(data: Vector<u8>, at: int, n: int): Message throw:
         f.items.Free()
     end
     fields.items.Free()
+    if d.err != "":
+        FreeMessage(m)
+        throw _data_error(d.err)
+    end
     if m.kind != MessageKind.Invalid:
         problem := _check_message(m)
         if problem != "":

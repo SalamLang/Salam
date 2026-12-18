@@ -89,6 +89,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A function that returns its `str` parameter on some paths and new text on the others counts as returning new text for its callers too: before, they did not free the result. A variable that is overwritten with new text and then passed to such a function can be E345 now, as it already was for functions that always return new text. Keep the new text in its own variable. Part of #4453.
 - Casting the address of a function to a `func` type (`&name as func (int) int`) is E023 now. It compiled before, and calling the value crashed on the c, llvm and native backends. Use a lambda that calls the function, or cast to `extern func (...)` for a C callback.
 - Growing a `Vector` or `HashMap` inside a callback that is passed as a parameter (`run(fill, row)`) or kept in a field of a local struct (`b.f(row, 1000)`) is seen by the ownership check when every lambda it can be is known: using the old row afterwards is E258 instead of reading freed storage. A callback that only reads its argument no longer counts as moving it there, which was a false E259. Part of #5391.
 - `try f() catch fallback` and a `catch:` without a name now release the error they drop, and a `catch e:` releases it before a `ret`, `break` or `continue` and on a path that does not rethrow. This needs the same proof as the release at the end of a `catch`: a call that can throw a stored `Error`, or goes through a `dyn` or function value, leaves the error alone as before. Part of #4452.

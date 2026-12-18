@@ -30,6 +30,7 @@ const kTestTimeoutSlackMs := 300000
 const kTestOutputClip := 4000
 const kTestMaxJobs := 256
 const kTestStopGraceMs := 3000
+const kNoSubtest := "no subtest matches"
 
 mut g_rt_paths := Vector {} as Vector<str>
 mut g_rt_reports := Vector {} as Vector<str>
@@ -46,6 +47,8 @@ mut g_test_seq := 0
 mut g_launch_mu := sync.Mutex {}
 mut g_launch_locked := false
 mut g_round_skips := 0
+mut g_rerun_saved := Vector {} as Vector<str>
+mut g_rerun_gone := Vector {} as Vector<str>
 mut g_round_updates := ""
 
 struct TestFn:
@@ -156,10 +159,6 @@ struct CaseRun:
     pub output: str = ""
 end
 
-func is_test_file_name(name: str): bool:
-    ret str.EndsWith(name, "_test.salam") or str.EndsWith(name, ".test.salam")
-end
-
 func skip_dir(name: str): bool:
     if str.StartsWith(name, "."):
         ret true
@@ -183,7 +182,7 @@ func test_files_under(dir: str, out &: Vector<str>):
         full := str.Equals(dir, ".") ? n : pth.PathJoin(dir, n)
         if os.IsDir(full):
             test_files_under(full, out)
-        else is_test_file_name(n):
+        else pth.IsTestFileName(n):
             out.Push(full)
         else str.EndsWith(n, ".salam") and not str.StartsWith(n, "_") and has_golden(full):
             out.Push(full)
@@ -1098,6 +1097,19 @@ func add_report_names(opt &: Dr, names: str):
     _w := io.WriteFile(opt.test_report, os.ReadFile(opt.test_report) + names + "\n")
 end
 
+func subtest_ran(out: str): bool:
+    head := "=== RUN   "
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    each line in lines:
+        k := str.IndexOf(line, head)
+        if k >= 0 and str.IndexFrom(line, "/", k + str.Len(head)) > 0:
+            ret true
+        end
+    end
+    ret false
+end
+
 func report_nomatch(opt &: Dr, path: str, reason: str): int:
     if str.Equals(opt.test_format, "teamcity"):
         println "##teamcity[testIgnored name='" + tc_value(
@@ -1435,7 +1447,36 @@ func pipe_text(raw: str): str:
     end
 end
 
-func run_child(c: process.Command, text: str, timeout_ms: int, gentle: bool): process.RunResult:
+func take_text(b &: fdio.Buf, raw: bool): str:
+    n := b.len
+    data := b.data as u8*
+    mut zeros := 0
+    if not raw:
+        repeat n in i:
+            if data[i] as int == 0:
+                zeros++
+            end
+        end
+    end
+    if zeros == 0:
+        ret pipe_text(fdio.Take(b, n))
+    end
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    repeat n in i:
+        c := data[i] as int
+        if c == 0:
+            str.BufAppend(out, "\ufffd")
+        else:
+            str.BufAppendChar(out, c)
+        end
+    end
+    ret pipe_text(str.BufStr(out))
+end
+
+func run_child(
+    c: process.Command, text: str, timeout_ms: int, gentle: bool, raw: bool
+): process.RunResult:
     mut cmd := c
     cmd.stdin_mode = 1
     cmd.stdout_mode = 1
@@ -1500,10 +1541,8 @@ func run_child(c: process.Command, text: str, timeout_ms: int, gentle: bool): pr
     end
     mut status := ch.status
     status.timed_out = cut
-    out_n := ch.out_buf.len
-    err_n := ch.err_buf.len
-    out := pipe_text(fdio.Take(ch.out_buf, out_n))
-    err := pipe_text(fdio.Take(ch.err_buf, err_n))
+    out := take_text(ch.out_buf, raw)
+    err := take_text(ch.err_buf, raw)
     ch.Close()
     ret process.RunResult {
         started = true, status = status, stdout = out, stderr = err, timed_out = cut
@@ -1560,7 +1599,7 @@ func run_test_exe(
     if update:
         cmd.Env("SALAM_TEST_UPDATE", "1")
     end
-    r := run_child(cmd, "", timeout_ms > 0 ? timeout_ms : -1, false)
+    r := run_child(cmd, "", timeout_ms > 0 ? timeout_ms : -1, false, false)
     cmd.Free()
     ret r
 end
@@ -1570,7 +1609,7 @@ func run_program(exe: str, timeout_ms: int, stdin_text: str, merge: bool): proce
     if merge:
         cmd.stderr_mode = 3
     end
-    r := run_child(cmd, stdin_text, timeout_ms > 0 ? timeout_ms : -1, false)
+    r := run_child(cmd, stdin_text, timeout_ms > 0 ? timeout_ms : -1, false, true)
     cmd.Free()
     ret r
 end
@@ -1920,7 +1959,7 @@ func run_round(
         cmd.Env("SALAM_TEST_BENCHTIME", conv.FormatInt(opt.test_benchtime))
     end
     fuzz_env(cmd, opt)
-    r := run_child(cmd, "", parent_timeout(timeout_ms), false)
+    r := run_child(cmd, "", parent_timeout(timeout_ms), false, false)
     cmd.Free()
     ret r
 end
@@ -1944,7 +1983,7 @@ func run_captured(opt &: Dr, path: str, timeout_ms: int, stdin_text: str, merge:
         if merge:
             cmd.stderr_mode = 3
         end
-        r := run_child(cmd, stdin_text, parent_timeout(timeout_ms), false)
+        r := run_child(cmd, stdin_text, parent_timeout(timeout_ms), false, true)
         cmd.Free()
         ret FileRun { built = true, res = r }
     end
@@ -2539,7 +2578,7 @@ func run_check_file(opt &: Dr, path: str, ex: Expectations): int:
     flags.Free()
     timeout := ex.timeout_ms > 0 ? ex.timeout_ms : opt.timeout_ms
     started := time.NowMicros()
-    res := run_child(cmd, "", parent_timeout(timeout), false)
+    res := run_child(cmd, "", parent_timeout(timeout), false, false)
     cmd.Free()
     took := elapsed_text(time.NowMicros() - started)
     combined := res.stdout + res.stderr
@@ -3190,6 +3229,9 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
             ran_units = bad_tests
         end
     end
+    if failed == 0 and str.Len(level_part(opt.test_run, 1)) > 0 and not subtest_ran(out_text):
+        reason = kNoSubtest
+    end
     if str.Len(opt.test_report) > 0:
         mut skipped_tests := 0
         each f in tf.fns:
@@ -3299,7 +3341,7 @@ func run_worker():
             if limit > 0 and str.Len(g_rt_opt.test_fuzz) > 0:
                 limit += (fuzz_time_ns(g_rt_opt) / 1000000) as int
             end
-            res := run_child(cmd, "", parent_timeout(limit), true)
+            res := run_child(cmd, "", parent_timeout(limit), true, false)
             cmd.Free()
             if dev_stopped():
                 res.Free()
@@ -3504,14 +3546,50 @@ func hex_byte(c: int): str:
     ret str.Substr(digits, c / 16, 1) + str.Substr(digits, c % 16, 1)
 end
 
+func rune_size(s: str, i: int, n: int): int:
+    c := co.ByteAt(s, i)
+    if c < 128:
+        ret 1
+    end
+    mut size := 0
+    if c >= 194 and c <= 223:
+        size = 2
+    else c >= 224 and c <= 239:
+        size = 3
+    else c >= 240 and c <= 244:
+        size = 4
+    end
+    if size == 0 or i + size > n:
+        ret 0
+    end
+    mut k := 1
+    until k < size:
+        d := co.ByteAt(s, i + k)
+        if d < 128 or d > 191:
+            ret 0
+        end
+        k++
+    end
+    d1 := co.ByteAt(s, i + 1)
+    if (c == 224 and d1 < 160) or (c == 237 and d1 > 159) or
+        (c == 240 and d1 < 144) or (c == 244 and d1 > 143):
+        ret 0
+    end
+    ret size
+end
+
 func json_text(s: str): str:
     n := str.Len(s)
     mut b := str.NewBuilder()
     defer str.BufFree(b)
     str.BufAppendChar(b, 34)
-    repeat n in i:
+    mut i := 0
+    until i < n:
         c := co.ByteAt(s, i)
-        if c == 34:
+        size := rune_size(s, i, n)
+        if size == 0:
+            str.BufAppend(b, "\ufffd")
+        else c == 34:
             str.BufAppend(b, "\\\"")
         else c == 92:
             str.BufAppend(b, "\\\\")
@@ -3524,20 +3602,30 @@ func json_text(s: str): str:
         else c < 32:
             str.BufAppend(b, "\\u00" + hex_byte(c))
         else:
-            str.BufAppendChar(b, c)
+            repeat size in k:
+                str.BufAppendChar(b, co.ByteAt(s, i + k))
+            end
         end
+        i += size > 0 ? size : 1
     end
     str.BufAppendChar(b, 34)
     ret str.BufStr(b)
 end
 
-func xml_text(s: str): str:
+func xml_escape(s: str, attr: bool): str:
     n := str.Len(s)
     mut b := str.NewBuilder()
     defer str.BufFree(b)
-    repeat n in i:
+    mut i := 0
+    until i < n:
         c := co.ByteAt(s, i)
-        if c == 38:
+        mut size := rune_size(s, i, n)
+        if size == 3 and c == 239 and co.ByteAt(s, i + 1) == 191 and co.ByteAt(s, i + 2) > 189:
+            str.BufAppend(b, "\ufffd")
+        else size == 0:
+            str.BufAppend(b, "\ufffd")
+            size = 1
+        else c == 38:
             str.BufAppend(b, "&amp;")
         else c == 60:
             str.BufAppend(b, "&lt;")
@@ -3547,13 +3635,26 @@ func xml_text(s: str): str:
             str.BufAppend(b, "&quot;")
         else c == 39:
             str.BufAppend(b, "&apos;")
+        else attr and (c == 9 or c == 10 or c == 13):
+            str.BufAppend(b, "&#" + conv.FormatInt(c as i64) + ";")
         else c < 32 and c != 9 and c != 10 and c != 13:
             str.BufAppend(b, "?")
         else:
-            str.BufAppendChar(b, c)
+            repeat size in k:
+                str.BufAppendChar(b, co.ByteAt(s, i + k))
+            end
         end
+        i += size
     end
     ret str.BufStr(b)
+end
+
+func xml_text(s: str): str:
+    ret xml_escape(s, false)
+end
+
+func xml_attr(s: str): str:
+    ret xml_escape(s, true)
 end
 
 func tc_unescape(s: str): str:
@@ -3794,7 +3895,7 @@ func junit_suite(path: str, r: JobResult, b &: str.StringBuilder, counts &: Vect
             skipped++
         end
     end
-    p := xml_text(path)
+    p := xml_attr(path)
     str.BufAppend(
         b,
         "  <testsuite name=\"" + p + "\" tests=\"" + conv.FormatInt(cases.Len() as i64) +
@@ -3804,7 +3905,7 @@ func junit_suite(path: str, r: JobResult, b &: str.StringBuilder, counts &: Vect
     each c in cases:
         str.BufAppend(
             b,
-            "    <testcase name=\"" + xml_text(c.name) + "\" classname=\"" + p + "\" file=\"" + p +
+            "    <testcase name=\"" + xml_attr(c.name) + "\" classname=\"" + p + "\" file=\"" + p +
                 "\" line=\"" + conv.FormatInt(c.line as i64) + "\" time=\"" + ms_seconds(
                 c.ms as i64
             ) + "\">\n"
@@ -3812,11 +3913,11 @@ func junit_suite(path: str, r: JobResult, b &: str.StringBuilder, counts &: Vect
         if str.Equals(c.status, "fail"):
             str.BufAppend(
                 b,
-                "      <failure message=\"" + xml_text(c.message) + "\">" + xml_text(c.details) +
+                "      <failure message=\"" + xml_attr(c.message) + "\">" + xml_text(c.details) +
                     "</failure>\n"
             )
         else str.Equals(c.status, "skip"):
-            str.BufAppend(b, "      <skipped message=\"" + xml_text(c.message) + "\"/>\n")
+            str.BufAppend(b, "      <skipped message=\"" + xml_attr(c.message) + "\"/>\n")
         end
         if str.Len(c.output) > 0:
             str.BufAppend(b, "      <system-out>" + xml_text(c.output) + "</system-out>\n")
@@ -3843,7 +3944,55 @@ func rerun_state_path(): str:
     )
 end
 
-func write_rerun_state(files: Vector<str>, results: Vector<JobResult>):
+func path_key(path: str): str:
+    full := pth.PathFrom(os.Cwd(), path)
+    defer mem.Free(full as void*)
+    ret pth.PathNormalize(full)
+end
+
+func unique_paths(raw: Vector<str>): Vector<str>:
+    mut seen := HashMap {} as HashMap<str, int>
+    defer seen.Free()
+    mut out := Vector {} as Vector<str>
+    each p in raw:
+        key := path_key(p)
+        if not seen.Has(key):
+            seen.Put(key, 1)
+            out.Push(p)
+        end
+    end
+    ret out
+end
+
+func rerun_settled(line: str, files: Vector<str>, results: Vector<JobResult>): bool:
+    tab := str.IndexOf(line, "\t")
+    path := tab < 0 ? str.Clone(line) : str.Substr(line, 0, tab)
+    defer mem.Free(path as void*)
+    key := path_key(path)
+    repeat files.Len() in i:
+        if str.Equals(path_key(files.Get(i)), key):
+            r := results.Get(i)
+            ret str.Equals(r.status, "fail") or
+                (str.Equals(r.status, "pass") and (r.units == 0 or r.units > r.skipped_units))
+        end
+    end
+    ret false
+end
+
+func write_rerun_state(files: Vector<str>, results: Vector<JobResult>, not_run: int):
+    mut kept := Vector {} as Vector<str>
+    each line in g_rerun_saved:
+        if not rerun_settled(line, files, results):
+            kept.Push(line)
+        end
+    end
+    if not_run > 0:
+        each line in g_rerun_gone:
+            kept.Push(line)
+        end
+    end
+    g_rerun_saved = kept
+    g_rerun_gone = Vector {} as Vector<str>
     mut b := str.NewBuilder()
     defer str.BufFree(b)
     repeat files.Len() in i:
@@ -3855,6 +4004,9 @@ func write_rerun_state(files: Vector<str>, results: Vector<JobResult>):
             end
             str.BufAppend(b, "\n")
         end
+    end
+    each line in g_rerun_saved:
+        str.BufAppend(b, line + "\n")
     end
     state := rerun_state_path()
     if str.BufLen(b) == 0:
@@ -3992,9 +4144,11 @@ func watch_files(roots: Vector<str>, excludes: Vector<str>): Vector<str>:
             raw.Push(ref_path)
         end
     end
+    all := unique_paths(raw)
+    defer all.Free()
     mut picked := Vector {} as Vector<str>
     defer picked.Free()
-    each rp in raw:
+    each rp in all:
         if excludes.Len() == 0 or not test_excluded(rp, excludes):
             picked.Push(rp)
         end
@@ -4237,6 +4391,109 @@ func status_lines(out: str, path: str): str:
     ret str.BufStr(b)
 end
 
+func rerun_not_done(format: str):
+    say_line(
+        format,
+        i18.Tr("salam test: none of the tests that failed last time ran; they stay recorded")
+    )
+end
+
+func rerun_names_left(path: str, parts: Vector<str>, missing &: str): int:
+    mut tf := TestFile {}
+    if not os.Exists(path):
+        ret 0
+    end
+    if not discover_tests(path, tf) or not tf.parsed:
+        ret 1
+    end
+    ex := parse_expectations(tf.text)
+    checked := ex.has_check or has_code_expectation(ex)
+    if tf.fns.Len() == 0 and not tf.has_main and not checked:
+        ret 0
+    end
+    if checked or tf.fns.Len() == 0 or (tf.has_main and (tf.main_at < 0 or has_golden(path))):
+        ret 1
+    end
+    mut whole := parts.Len() < 2
+    repeat parts.Len() - 1 in k:
+        mut found := false
+        each f in tf.fns:
+            if str.Equals(f.name, parts.Get(k + 1)):
+                found = true
+            end
+        end
+        if not found:
+            whole = true
+            if str.Len(missing) == 0:
+                missing = parts.Get(k + 1).Copy()
+            end
+        end
+    end
+    ret whole ? 1 : 2
+end
+
+func read_rerun_state(
+    opt &: Dr, text: str, roots &: Vector<str>, runs &: HashMap<str, str>
+): bool:
+    lines := str.Split(text, "\n")
+    defer lines.Free()
+    mut whole := Vector {} as Vector<str>
+    defer whole.Free()
+    each ln in lines:
+        if str.Len(str.Trim(ln)) == 0:
+            continue
+        end
+        parts := str.Split(ln, "\t")
+        defer parts.Free()
+        path := parts.Get(0).Copy()
+        mut missing := ""
+        left := rerun_names_left(path, parts, missing)
+        if left == 0:
+            g_rerun_gone.Push(ln.Copy())
+            say_line(
+                opt.test_format,
+                co.Format1(
+                    i18.Tr(
+                        "salam test: %s failed last time and has no tests now; running all selected tests"
+                    ),
+                    co.ArgStr(path)
+                )
+            )
+            continue
+        end
+        g_rerun_saved.Push(ln.Copy())
+        roots.Push(path)
+        if left == 2:
+            repeat parts.Len() - 1 in k:
+                add_run(runs, path, parts.Get(k + 1))
+            end
+        else:
+            whole.Push(path)
+        end
+        if str.Len(missing) > 0:
+            say_line(
+                opt.test_format,
+                co.Format2(
+                    i18.Tr(
+                        "salam test: '%s' failed last time and is no longer in %s; running the whole file"
+                    ),
+                    co.ArgStr(missing),
+                    co.ArgStr(path)
+                )
+            )
+        end
+    end
+    if g_rerun_gone.Len() > 0:
+        runs.Free()
+        runs = HashMap {} as HashMap<str, str>
+        ret true
+    end
+    each path in whole:
+        runs.Put(path, "")
+    end
+    ret false
+end
+
 func run_test_files(
     opt &: Dr, files: Vector<str>, file_runs: HashMap<str, str>, machine: bool
 ): int:
@@ -4306,12 +4563,16 @@ func run_test_files(
     mut passed := 0
     mut skipped := 0
     mut unmatched := 0
+    mut no_subtest := 0
     mut not_run := 0
     mut units := 0
     mut bad_units := 0
     mut skipped_units := 0
     repeat nfiles in i:
         r := g_rt_results.Get(i)
+        if str.Equals(r.status, "pass") and str.Equals(r.reason, kNoSubtest):
+            no_subtest++
+        end
         if machine:
             if str.Equals(opt.test_format, "json"):
                 print_json_file(g_rt_paths.Get(i), r, counts)
@@ -4381,8 +4642,9 @@ func run_test_files(
     if str.Len(opt.test_report) > 0:
         write_aggregate_report(opt, g_rt_paths, g_rt_results)
     end
-    if not opt.test_bench and str.Len(opt.test_fuzz) == 0 and not dev_stopped():
-        write_rerun_state(g_rt_paths, g_rt_results)
+    ran := nfiles - skipped - unmatched - not_run
+    if not opt.test_bench and str.Len(opt.test_fuzz) == 0 and ran > 0 and not dev_stopped():
+        write_rerun_state(g_rt_paths, g_rt_results, not_run)
     end
     if opt.test_cover:
         cover_report(opt, g_rt_covers)
@@ -4394,7 +4656,6 @@ func run_test_files(
     g_rt_reports.Free()
     g_rt_builds.Free()
     g_rt_paths.Free()
-    ran := nfiles - skipped - unmatched - not_run
     if str.Equals(opt.test_format, "json"):
         println "{\"event\":\"summary\",\"files\":" + conv.FormatInt(ran as i64) +
             ",\"failed_files\":" + conv.FormatInt(failed as i64) + ",\"tests\":" + conv.FormatInt(
@@ -4424,10 +4685,22 @@ func run_test_files(
         )
         ret 1
     end
+    if opt.test_rerun and ran == 0:
+        rerun_not_done(opt.test_format)
+        ret 1
+    end
     if opt.test_bench and ran == 0 and str.Len(opt.test_run) == 0:
-        if not machine:
-            println i18.Tr("salam test: no bench_ functions found")
-        end
+        say_line(opt.test_format, i18.Tr("salam test: no bench_ functions found"))
+        ret 0
+    end
+    if no_subtest > 0 and no_subtest == ran:
+        say_line(
+            opt.test_format,
+            co.Format1(i18.Tr("salam test: no subtest matches --run=%s"), co.ArgStr(opt.test_run))
+        )
+    end
+    if ran == 0 and skipped == 0 and not_run == 0:
+        say_line(opt.test_format, i18.Tr("salam test: no tests to run"))
         ret 0
     end
     if not teamcity and not machine:
@@ -4711,6 +4984,9 @@ pub func Test(opt0 &: Dr): int:
             parts.Free()
         end
     end
+    mut kept := Vector {} as Vector<str>
+    defer kept.Free()
+    mut normal := true
     if opt.test_rerun:
         state := rerun_state_path()
         if not os.Exists(state):
@@ -4721,40 +4997,25 @@ pub func Test(opt0 &: Dr): int:
             print_empty_report(opt.test_format)
             ret 0
         end
-        lines := str.Split(os.ReadFile(state), "\n")
-        defer lines.Free()
-        each ln in lines:
-            parts := str.Split(ln, "\t")
-            if parts.Len() > 0 and str.Len(parts.Get(0)) > 0 and os.Exists(parts.Get(0)):
-                roots.Push(parts.Get(0))
-                repeat parts.Len() - 1 in k:
-                    add_run(runs, parts.Get(0), parts.Get(k + 1))
-                end
-            end
-            parts.Free()
+        normal = read_rerun_state(opt, os.ReadFile(state), roots, runs)
+        each r in roots:
+            kept.Push(r)
         end
-        if roots.Len() == 0:
-            say_line(
-                opt.test_format,
-                i18.Tr("salam test: the last run in this directory recorded no failed tests")
-            )
-            print_empty_report(opt.test_format)
-            ret 0
-        end
-    else:
+    end
+    if normal:
         each given in opt.inputs:
             roots.Push(given)
         end
-        if roots.Len() == 0:
+        if opt.inputs.Len() == 0:
             each d in proj_dirs:
                 roots.Push(d)
             end
             each x in proj_exclude:
                 excludes.Push(x)
             end
-        end
-        if roots.Len() == 0:
-            roots.Push(".")
+            if proj_dirs.Len() == 0:
+                roots.Push(".")
+            end
         end
     end
     each r in roots:
@@ -4780,8 +5041,15 @@ pub func Test(opt0 &: Dr): int:
                 )
                 ret 2
             end
-            raw.Push(ref_path)
-            add_run(runs, ref_path, name)
+            mut same := ref_path.Copy()
+            each known in raw:
+                if str.Equals(path_key(known), path_key(ref_path)):
+                    same = known
+                    break
+                end
+            end
+            raw.Push(same)
+            add_run(runs, same, name)
         else:
             io.EPrintln(co.Format1(i18.Tr("cannot read source file '%s'"), co.ArgStr(r)))
             ret 2
@@ -4834,11 +5102,24 @@ pub func Test(opt0 &: Dr): int:
             ret 2
         end
     end
+    all := unique_paths(raw)
+    defer all.Free()
     mut picked := Vector {} as Vector<str>
     defer picked.Free()
-    each rp in raw:
+    each rp in all:
         if excludes.Len() == 0 or not test_excluded(rp, excludes):
             picked.Push(rp)
+        end
+    end
+    each k in kept:
+        mut there := false
+        each p in picked:
+            if str.Equals(path_key(p), path_key(k)):
+                there = true
+            end
+        end
+        if not there:
+            picked.Push(k)
         end
     end
     mut file_runs := HashMap {} as HashMap<str, str>
@@ -4893,6 +5174,10 @@ pub func Test(opt0 &: Dr): int:
             opt.test_format, i18.Tr("salam test: no *_test.salam or *.test.salam files found")
         )
         print_empty_report(opt.test_format)
+        if opt.test_rerun:
+            rerun_not_done(opt.test_format)
+            ret 1
+        end
         ret 0
     end
     g_rt_extra = extra

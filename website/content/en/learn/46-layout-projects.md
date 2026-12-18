@@ -2,7 +2,7 @@
 title: Whole pages: six projects
 part: Web pages
 summary: Six complete pages that bring the lessons together: a landing page, a blog post with a sidebar, a sign up form with live checks, a dashboard with a style only bar chart, a task list that remembers, and a photo gallery with a lightbox, plus how a Salam program serves a page
-seo_title: Web page projects in Salam: landing page, blog, form, dashboard, to-do app and gallery | Lesson 44
+seo_title: Web page projects in Salam: landing page, blog, form, dashboard, to-do app and gallery | Salam course
 description: Six complete web pages written in Salam's page language: a landing page with a pricing component, a responsive blog post with a sidebar, a sign up form with live validation, a dashboard with a style only bar chart, a to-do app that saves its tasks and a photo gallery with a dialog lightbox. Each one comes with a walkthrough and ideas for what to change next.
 keywords:
 lead: Elements, styles and events are easier to learn one at a time and easier to use together. This lesson builds six whole pages, each the size of something you might really publish. For every project you get the goal, the code running in the preview, the decisions that matter and a few ideas for taking it further.

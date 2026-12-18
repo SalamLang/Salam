@@ -8,6 +8,25 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Device packages with one shape on every system: `IsSupported()` says whether the target has a backend, and other targets build and report no support. None of them has been tried on real phones or boards yet, so please report what you see.
+  - `device.camera` (live frames) on Android, iOS, Linux and the web, and `device.sound` (microphone and playback) on Android, iOS and Linux.
+  - `device.ble` (connect, read, write, subscribe) on Android, iOS and Linux.
+  - `device.sensor` (motion and environment sensors) on Android, iOS and the web.
+  - `device.nfc` (read and write NDEF tags) on Android, iOS and, in Chrome on Android, the web.
+  - `device.files` (file and photo pickers, save as, the gallery) on Android, iOS, Linux and the web.
+  - `device.gamepad` on every platform, `device.speech` (text to speech, and dictation where the browser has it) on the web, Linux, Windows and macOS.
+  - `device.mediasession` (media keys and "now playing") on the web and Linux, `device.system` (sleep, power source, heat, displays, drives) on Linux, Windows and macOS.
+- `gui.device` works on Windows, Linux and macOS desktops (notifications, secure storage, battery, keep awake, dark mode and more) and does more in the browser (secure storage, identity check, contacts). New calls: `WatchLocation` and `WatchHeading` for continuous location and compass, and `PlayPattern` and `PlayEffect` for haptics.
+- `video` and `audio` elements play in native pages on Android, iOS and Linux, and a native canvas can show live video frames.
+- WebRTC building blocks in pure Salam: `net.webrtc.stun`, `sdp`, `rtp`, `srtp`, `sctp` and `channel` (data channels), and DTLS 1.2 in `tls`. They have not been tried against a browser yet.
+- Media codecs in pure Salam: `audio.opus` (decoder, encoder and `.opus` files) and `video.vp8` (decoder).
+- `encoding.qrcode` and `encoding.barcode` make and read QR codes, Code 128, Code 39 and EAN, from pictures and camera frames.
+- Passkeys: `web.passkey` in the page and `net.webauthn` on the server. `web.pwa` and `web.storage` make web builds installable and keep data in IndexedDB.
+- `net.websocket` has a client with hooks that runs the same natively and in a browser, and `web.browser` reads Server-Sent Events.
+- `net.mdns` finds and announces services on the local network. `os.dbus` is a D-Bus client for Linux.
+- Brotli in `compress`, and `Accept-Encoding` negotiation in `net.http`.
+- API projects: routes, middleware, validated types, JSON-RPC, gRPC, OpenAPI, generated clients and migrations, with `net.api` as their runtime. See `docs/design/API_SHAPE.md`.
+- `process.Command` has `max_output`, a limit for the output that is kept; `truncated` on the result says that it was reached.
 - `video.vp8` (Persian `ویدیو.وی پی هشت`) decodes VP8 video, the format of WebRTC calls, to NV12 frames for a live `gui.ui` canvas, and joins RTP payloads into frames. It is written in Salam and shares its code with the lossy WebP reader and writer of `image`. There is no video encoder yet.
 - The Android build is a Salam program now (`compiler/mobile/tool`) instead of a shell script, with the same options and the same APK. With no NDK installed it uses the native backend by itself, so `salam build --platform=android` needs no option and no Android tools. Icons are scaled to every size by Salam; before, without `sips` or ImageMagick, the full picture was stored in every size. Arrays in `salam.toml` may span several lines.
 - `build-ios-app.sh --sim-arch arm64|x86_64` picks the processor of a simulator build. The default is now the processor of the Mac, so an Intel Mac gets an app its simulator can run; before, every simulator build was arm64.
@@ -212,6 +231,11 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Behaviour changes
 
 - Programs that built with 0.7.6 can stop with E345 now, when the pieces of a `str.Split` or other owned elements are never freed. A common case is a word count that puts the pieces of a split into a `HashMap`. The program still has the leak it had before, and there are three ways to build it again: free the elements when nothing uses them any more (`words.FreeAll()`), write `@leak "reason"` before a function that keeps them on purpose, or build with `--ownership=warn`, which reports W344 instead. The next two entries have the details.
+- `hw.gpio`, `hw.uart`, `hw.i2c`, `hw.spi` and the new `hw.pwm` drive the real pins and buses on ARM and RISC-V Linux boards; before, every Linux program used the simulator. On a board with a GPIO chip a missing bus is an error that says how to turn it on. `SALAM_HW_SIM=1` or `board.UseSimulator()` brings the simulator back, and x86 machines still start with it (#5717, #5728, #5735).
+- `str.CharAt(s, i)` counts characters, like the `CharAt` method. It took a byte position before, which cut Persian letters in half. Code that walks bytes should read the bytes directly (#5641).
+- `net.websocket` closes a connection that breaks the protocol (reserved bits, unknown opcodes, pieces out of order), and the opening handshake has a limit of 10 seconds; `Server.handshake_timeout_ms` changes it (#5819, #5848).
+- `net.dns` refuses names that are not valid: `Decode` stops at the first malformed record and keeps those before it, and `EncodeQuery` returns an empty buffer (#5861).
+- On Windows, `os.Args`, `os.Env` and the `env` package give Unicode text. Persian folders and names used to arrive as question marks (#5853).
 - A `str.Split` container whose piece is handed out, and an owned-element container that is never freed or handed on, are now E345 in the default ownership mode (W344 under `--ownership=warn`) for your own code (#5509). `@leak "reason"` before a function keeps the leak on purpose; copy the piece you keep with `str.Clone` and call `FreeAll()` to fix it.
 - Freeing a fresh `Vector` or `HashMap` whose elements are owned heap values (the pieces of `str.Split` are the common case) with `.Free()` alone is now E345 in the default ownership mode (`W344` under `--ownership=warn`), instead of leaking the elements in silence; call `.FreeAll()` to release the elements with the container, or free each element first (#5507).
 - In a source checkout the mobile host, engine and APK packager moved from `mobile/` to `compiler/mobile/`. Release folders keep their `mobile/` layout.
@@ -243,7 +267,6 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `else if cond:` is an error (E424, Persian `وگرنه اگر شرط:`): a chain of conditions is written `else cond:`, one keyword for the job. The fix-it removes the `if`, and `salam check --fix` applies it. `else cond:`, `else:` and chains inside an if expression are unchanged. The repository itself, its docs, books and lessons now use `else cond:` everywhere. (#4581)
 - A `match` on an integer, `char` or `str` without an `else` arm is error E342 (it was warning W342). A value that matches no arm stops the program at runtime, and such a `match` cannot list every value. For a statement `match` the fix-it adds `else: end` and `salam check --fix` applies it; an expression `match` needs an `else` arm with a value you choose. Enum and Variant matches keep E079 and E080. (#4641)
 - A method called on a type parameter that has no bound is error E341 (it was warning W341): `func Call<T>(a: T): int: ret a.Size() end`. An unbounded `T` has no methods, so the body only worked for the types that happened to have one. Declare an interface with the method and bound the parameter, `func Call<T: Sized>(a: T)`. The implicit type parameters of a function whose parameters have no written type are not checked. (#4642)
-- A lambda that writes a captured `mut` local and never reads it is error E339: the lambda changes its own copy, nothing looks at it and the variable outside never changes. Lambdas that also read the variable (counters) keep warning W330 when code outside uses it. Keep shared state in a one-element `Vector`, behind a pointer, or return the value. ()
 - A lambda that writes a captured `mut` local and never reads it is error E348: the lambda changes its own copy, nothing looks at it and the variable outside never changes. Lambdas that also read the variable (counters) keep warning W330 when code outside uses it. Keep shared state in a one-element `Vector`, behind a pointer, or return the value. (#4643)
 
 ## 0.7.4 (2026-12-01)

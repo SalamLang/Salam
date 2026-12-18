@@ -823,7 +823,8 @@ need it later. A property failure points at the line of the `Property*` call.
 
 `salam test --cover` rewrites the source files a unit test file pulls in with
 `include "file.salam"` (recursively) so that every statement that starts its own
-line counts how often it runs. The test files themselves, the standard library
+line counts how often it runs. Line numbers in failures and panics stay those of
+your files. The test files themselves, the standard library
 and `pure` or `server` functions are not instrumented. After the run it prints
 one line per file with the covered and total statement lines, the lines that
 never ran, and a total. `--cover-out=FILE` also writes the numbers as an lcov

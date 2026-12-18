@@ -3,6 +3,8 @@
 # of each kind and compares the resident set size. With ASAN=1 the server is
 # built with the address sanitizer, so reading or freeing memory twice fails;
 # sizes are not compared then.
+# A list that a handler makes and returns is not freed (API_SHAPE.md, section
+# 12); "list" and "handler grows it" stay under the limit with it.
 #   usage: SALAM_TEST_LANG=fa test-api-rss.sh [salam] [calls] [limit-kb]
 
 set -u
@@ -152,10 +154,10 @@ stop
 
 start inputs "$work/inputs"
 if [ "$lang" = fa ]; then
-    rich='"ردیف‌ها":[{"عنوان":"الف","یکا":"box","افزوده‌ها":[{"کلید":"ک","یادداشت":"ی","نشان‌ها":["م","ن"]},{"کلید":""}]},{"عنوان":"ب"}],"برچسب‌ها":["x","","z"]'
-    expect='"ردیف‌ها":2,"برچسب‌ها":["x","","z"]'
+    rich='"ردیف ها":[{"عنوان":"الف","یکا":"box","افزوده ها":[{"کلید":"ک","یادداشت":"ی","نشان ها":["م","ن"]},{"کلید":""}]},{"عنوان":"ب"}],"برچسب ها":["x","","z"]'
+    expect='"ردیف ها":2,"برچسب ها":["x","","z"]'
     kind "rich" 200 POST /orders "{\"نام\":\"n\",$rich}"
-    expect='"برچسب‌ها":["x","","z","بیشتر"]'
+    expect='"برچسب ها":["x","","z","بیشتر"]'
     kind "handler grows it" 200 POST /orders "{\"نام\":\"grow\",$rich}"
     expect='"code":"conflict"'
     kind "handler throws" 409 POST /orders "{\"نام\":\"fail\",$rich}"

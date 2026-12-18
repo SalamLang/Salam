@@ -1254,8 +1254,12 @@ How it works:
   is left alone.
 - The handler gets the lists of its input lent: `Push`, `Put` and `Reserve`
   copy a lent list first, and `Free` on it does nothing. So a handler may
-  change its copy of the input in any way. It must not call `mem.Free` or
-  `FreeAll` on the texts.
+  change its copy of the input in any way. A list that it grew is its own:
+  `defer args.sizes.Free()` is right whether the list grew or not. It must not
+  call `mem.Free` or `FreeAll` on the texts.
+- Not yet: a list that a handler makes and returns in its output stays in
+  memory, about 100 bytes for a short list on each call. The wrapper cannot
+  free it by itself, because `store/` may still hold the same list.
 - `tools/bash/test-api-rss.sh` builds the starter and
   `tests/en/api/input_memory`, sends thousands of valid, refused and large
   inputs and fails when the resident set grows. `ASAN=1` runs the same calls
@@ -2166,6 +2170,7 @@ three violations in its `BadRequest` details.
 
 Batches 1 to 9 are merged, except for these points:
 
+- batch 2: a list that a handler makes and returns is not freed (section 12);
 - batch 6: `protobuf` bodies over plain HTTP (`formats` accepts the name, and it
   has no effect);
 - batch 9: `salam fix --structure` leaves `os.Env` reads where they are when

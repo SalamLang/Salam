@@ -182,6 +182,36 @@ jobs:
             --out "$RUNNER_TEMP/smoke-nondk" --abi x86_64 --id app.salam.smokenondk
           test -s "$RUNNER_TEMP/smoke-nondk/app.apk"
 
+      - name: Build an app bundle for Google Play with Salam only
+        env:
+          SALAM: ${{ runner.temp }}/salam-head
+          SALAM_STD: ${{ github.workspace }}/std
+          SALAM_MOBILE_ROOT: ${{ github.workspace }}
+          SALAM_ANDROID_SYSROOT: ${{ runner.temp }}/android-sysroot
+        run: |
+          set -eu
+          sdk=$ANDROID_HOME
+          unset ANDROID_NDK_HOME ANDROID_NDK_ROOT ANDROID_NDK ANDROID_SDK_ROOT
+          export ANDROID_HOME="$RUNNER_TEMP/nohome" HOME="$RUNNER_TEMP/nohome"
+          out="$RUNNER_TEMP/smoke-bundle"
+          mkdir -p "$out"
+          "$SALAM" build --platform=android -- --new-key "$out/key" --name "Smoke Bundle"
+          openssl x509 -in "$out/key/cert.pem" -noout -subject | grep "Smoke Bundle"
+          "$SALAM" build --platform=android compiler/mobile/host/ios/smoke.salam -o "$out" -- \
+            --abi x86_64,arm64-v8a --id app.salam.smokebundle --aab \
+            --key "$out/key/key.pem" --cert "$out/key/cert.pem"
+          jarsigner -verify "$out/app.aab" | grep "jar verified"
+          curl -fsSL -o "$RUNNER_TEMP/bundletool.jar" \
+            https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/bundletool.jar" | sha256sum -c
+          java -jar "$RUNNER_TEMP/bundletool.jar" validate --bundle="$out/app.aab"
+          keytool -genkeypair -keystore "$out/play.jks" -storepass secret12 -keypass secret12 -alias play \
+            -keyalg RSA -keysize 2048 -validity 30 -dname CN=Play
+          java -jar "$RUNNER_TEMP/bundletool.jar" build-apks --mode=universal --bundle="$out/app.aab" \
+            --output="$out/app.apks" --ks="$out/play.jks" --ks-pass=pass:secret12 --ks-key-alias=play \
+            --aapt2="$(find "$sdk/build-tools" -name aapt2 | sort -V | tail -n 1)"
+          unzip -o "$out/app.apks" universal.apk -d "$out"
+
       - name: Build the smoke page with LLVM and no NDK
         env:
           SALAM_STD: ${{ github.workspace }}/std
@@ -287,6 +317,7 @@ jobs:
           NATIVE_APK: ${{ runner.temp }}/smoke-native/app.apk
           NONDK_APK: ${{ runner.temp }}/smoke-nondk/app.apk
           LLVM_APK: ${{ runner.temp }}/smoke-llvm/app.apk
+          BUNDLE_APK: ${{ runner.temp }}/smoke-bundle/universal.apk
         with:
           api-level: 34
           arch: x86_64
@@ -297,6 +328,7 @@ jobs:
             sh tools/bash/android-smoke.sh "$NATIVE_APK" app.salam.smokenative "$SMOKE_OUT-native"
             sh tools/bash/android-smoke.sh "$NONDK_APK" app.salam.smokenondk "$SMOKE_OUT-nondk"
             sh tools/bash/android-smoke.sh "$LLVM_APK" app.salam.smokellvm "$SMOKE_OUT-llvm"
+            SMOKE_ROOT=1 sh tools/bash/android-smoke.sh "$BUNDLE_APK" app.salam.smokebundle "$SMOKE_OUT-bundle"
 
       - name: Tap the page on Android 4.0
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0

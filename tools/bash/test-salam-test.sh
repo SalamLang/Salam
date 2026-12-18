@@ -218,6 +218,7 @@ step test bench
 stepb test bench --bench
 stepb test bench --bench --run=nothing_like_this
 stepb test bench --bench --benchtime=20ms --count=2
+stepb test bench/add_test.salam:2
 step test bench --bench --benchtime=soon
 mkdir benchmem
 cat >benchmem/mem_test.salam <<'EOT'

@@ -86,6 +86,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The native backend could skip the place where a value from several branches comes together, so a struct field set in one branch held garbage afterwards. It showed as a wrong status in translated `net.api` errors on AArch64, ARM, RISC-V and i686.
 - A fresh container whose elements are owned (the pieces of `str.Split`) that is never freed or handed on, or whose backing array is freed while one piece is handed out, is reported as W344 with a fix (#5509). `@leak "reason"` (Persian `@نشت`) before a function opts out of the leak reports for that function.
 - In user code, a function that returns its `str` parameter on some paths and a new string on the others now returns a copy on the parameter paths, so callers free both the argument and the result instead of leaking the new half (#4453). A `str` parameter that a function returns on every path is unchanged.
 - A `str.Split` container whose piece is handed out, and an owned-element container that is never freed or handed on, are now E345 in the default ownership mode (W344 under `--ownership=warn`) for your own code (#5509). `@leak "reason"` before a function keeps the leak on purpose; copy the piece you keep with `str.Clone` and call `FreeAll()` to fix it.

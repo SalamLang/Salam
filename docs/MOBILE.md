@@ -269,7 +269,64 @@ simulator; `--device` builds for a phone (see below). `--icon icon.png` (one squ
 AppIcon asset catalog with actool, or written as loose PNG files when actool is missing.
 `--splash-color` and `--splash-icon` fill the `UILaunchScreen` dictionary through the same
 catalog; without them the launch screen is the system background.
-Needs a compiler built from the current tree.
+
+### Without a Mac
+
+On Linux and Windows the same command needs nothing but a Salam release folder: no Xcode, no
+Apple SDK and no clang.
+
+```
+salam build --platform=ios app.salam -o out -- --ipa
+```
+
+It builds for a phone (arm64, iOS 14 or newer) and writes `out/App.app` and `out/App.ipa`. The
+release carries `mobile/ios-pack`: Salam's own iOS host, compiled once, and link stubs that list the
+system functions the host and std call. It holds no file of Apple's. Salam's native backend compiles
+the program, the built-in linker links it, and the app asks for the same permissions as with Xcode.
+A system function that is missing from the stubs stops the build with its name. The list is
+`compiler/mobile/ios/pack.syms`; `tools/bash/build-ios-pack.sh --refresh` writes it again on a Mac.
+
+| | with Xcode | without Xcode |
+| --- | --- | --- |
+| phone app and `.ipa` | yes | yes |
+| signing for a phone | `--team`, `--profile`, or as without Xcode | `--key`, `--cert`, `--profile` |
+| simulator | yes | `--simulator` builds the arm64 app; running it needs a Mac |
+| oldest iOS | 12.0 | 14.0 |
+| icon | asset catalog | loose PNG files in the app |
+| launch screen colour and image | yes | no, it is the system background |
+| App Store | yes | no, Apple takes only apps built with its current Xcode |
+
+### Signing without a Mac
+
+An iPhone only runs an app signed with a certificate from Apple, so this part needs an account in
+the paid Apple Developer Program: Apple's site gives certificates to its members only.
+
+1. Make a key and a certificate request: `salam build --platform=ios -- --new-key keys --name "Your Name"`
+   writes `keys/key.pem` and `keys/request.certSigningRequest`. Keep the key private.
+2. On <https://developer.apple.com/account/resources>, upload the request under Certificates (iOS App
+   Development for your own phones) and download the `.cer` file.
+3. There, add the phone under Devices, add an App ID equal to your `--id`, and make a provisioning
+   profile for that App ID, certificate and phone. Download the `.mobileprovision` file.
+4. Build:
+
+```
+salam build --platform=ios app.salam -o out -- --ipa --id ir.example.notes \
+    --key keys/key.pem --cert development.cer --profile notes.mobileprovision
+```
+
+Salam checks first that the key, the certificate, the profile and the bundle id belong together and
+have not expired. Then it seals the files of the app and signs it. The signature also needs Apple's
+intermediate certificate. Salam downloads it once from the address in your certificate
+(`certs.apple.com`) and keeps it in the user cache; `--chain FILE.cer` gives it by hand.
+
+To install the `.ipa`, use a tool such as `ideviceinstaller -i out/App.ipa` from libimobiledevice.
+
+CI signs an app on Linux with a test certificate and checks it with Apple's `codesign`. An app signed
+this way has not been tried on a real iPhone yet.
+
+On a Mac without Xcode the build works the same way. With Xcode it uses Xcode; set
+`SALAM_IOS_PACK` to an `ios-pack` folder to build without it. CI builds the smoke page on Linux and
+on Windows and taps it on a simulator.
 
 ### Simulators on Intel Macs
 
@@ -477,7 +534,7 @@ function appears under a neighbour. On iOS SIGTERM flushes the output and exits.
   time (`--orientation` still sets the start).
   `device.Contacts` reads names, phone numbers and email addresses, and
   `device.BluetoothStatus`, `device.ScanBluetooth` and `device.BluetoothDevices`
-  find Bluetooth Low Energy devices nearby (no connecting or data transfer yet).
+  find Bluetooth Low Energy devices nearby; `device.ble` connects to them.
   The build declares what these need when you call them.
   `device.CanAuthenticate`, `device.Authenticate` and `device.AuthStatus` show
   the fingerprint or face prompt (Android 10 and newer, and iOS); the build

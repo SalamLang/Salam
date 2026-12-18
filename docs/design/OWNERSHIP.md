@@ -682,7 +682,26 @@ context that `e` carried, but only when every call in the `try:` block is proven
 dies at the `throw`. If any call can hand back a stored `Error` (or comes from a `dyn` value, a
 function value or a generic function) nothing is freed there and the old contexts leak.
 
-Throwing a stored `Error` (`throw held`) is never released and never cloned by the compiler: the
+An error also counts as built where it is thrown, so a function that throws only such errors is
+fresh, when the compiler can see after type checking that the thrown expression is one of these:
+
+- Any `str`: `throw name + " not found"`, `throw text`. Only a join is owned by the error; a text
+  that comes from a variable is borrowed, and releasing the error does not free it.
+- `Error.New(...)`, `Error.At(...)` or `Error { ... }` written in the `throw`, also under `Wrap`,
+  `WithCode`, `WithPath`, `WithPosition` and `Locate`. `OwnMessage()` and `OwnPath()` are accepted
+  there only over a join or a literal written in the same expression. Over a variable they are not,
+  because that text may have another owner.
+- A local that cannot be reassigned, is built that way and is named nowhere else in the function:
+  `made := Error.New(...).OwnMessage()` and then `throw made` outside any `try:` block. The error
+  moves out, with no copy and no new allocation.
+
+A `throw` of this kind inside a `try:` block also lets the `catch` of that block release it. A
+function may also hold a `try:` block whose `catch` throws nothing, or a `try f() catch fallback`:
+their errors stop there and say nothing about what the function throws. The error that a fallback
+drops is itself still not freed. The message of `throw Error.New(kind, "a" + b)` without
+`OwnMessage()` is not owned, so it leaks as before.
+
+Throwing any other stored `Error` (`throw held`) is never released and never cloned by the compiler: the
 texts belong to `held`, whoever caught a copy must not free them, and every context that is built
 on the way (`over: ...`) stays allocated. Write `throw held.Clone()` instead when the error should
 leave without a second owner. `Clone()` copies the message, path and context into new strings that

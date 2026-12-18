@@ -1393,6 +1393,8 @@ api.SendFile(req: api.Request, f: api.FileResponse)
   `Cache-Control: no-cache`, so a browser asks again and gets the 304. An
   `After` middleware can set a longer life. It is in the access log and has the
   secure headers; it has no `Content-Language`.
+- `salam test` mounts `public/` too, so `api.Call("GET", "/app.css", "", "en")`
+  finds the file, with its middleware, and `body` holds its text.
 - `salam build` writes `.br` (Brotli 11), `.zst` (Zstandard 19) and `.gz`
   copies next to each text file of `public/` (HTML, CSS, JavaScript, JSON, SVG,
   Wasm, fonts and the like, 256 bytes or more), and only when the copy is

@@ -45,6 +45,8 @@ mut g_rt_opt := Dr {}
 mut g_test_seq := 0
 mut g_launch_mu := sync.Mutex {}
 mut g_launch_locked := false
+mut g_round_skips := 0
+mut g_round_updates := ""
 
 struct TestFn:
     pub name: str = ""
@@ -727,7 +729,11 @@ func one_selected(name: str, part: str): bool:
     ret str.Contains(name, f)
 end
 
-func part_selected(name: str, part: str): bool:
+func part_selected(name0: str, part0: str): bool:
+    name := str.Replace(name0, "\u200c", " ")
+    defer mem.Free(name as void*)
+    part := str.Replace(part0, "\u200c", " ")
+    defer mem.Free(part as void*)
     alts := str.Split(part, "|")
     defer alts.Free()
     each alt in alts:
@@ -1504,6 +1510,28 @@ func run_child(c: process.Command, text: str, timeout_ms: int, gentle: bool): pr
     }
 end
 
+func round_env(cmd &: process.Command, after: str, prior: str, t0: i64):
+    cmd.Env("SALAM_TEST_AFTER", after)
+    cmd.Env("SALAM_TEST_PRIOR", prior)
+    cmd.Env("SALAM_TEST_PRIOR_SKIPS", conv.FormatInt(g_round_skips as i64))
+    cmd.Env("SALAM_TEST_T0", t0 > 0 ? conv.FormatInt(t0) : "")
+    cmd.Env("SALAM_TEST_UPDATED", g_round_updates)
+end
+
+func print_golden_updates():
+    if str.Len(g_round_updates) == 0 or not os.Exists(g_round_updates):
+        ret
+    end
+    lines := str.Split(os.ReadFile(g_round_updates), "\n")
+    defer lines.Free()
+    each line in lines:
+        if str.Len(line) > 0:
+            println "updated " + line
+        end
+    end
+    _rm := os.Remove(g_round_updates)
+end
+
 func run_test_exe(
     exe: str,
     timeout_ms: int,
@@ -1528,9 +1556,7 @@ func run_test_exe(
         end
         cmd.Env("ASAN_OPTIONS", asan)
     end
-    cmd.Env("SALAM_TEST_AFTER", after)
-    cmd.Env("SALAM_TEST_PRIOR", prior)
-    cmd.Env("SALAM_TEST_T0", t0 > 0 ? conv.FormatInt(t0) : "")
+    round_env(cmd, after, prior, t0)
     if update:
         cmd.Env("SALAM_TEST_UPDATE", "1")
     end
@@ -1658,6 +1684,80 @@ func panic_expected(tf: TestFile, format: str, out: str, name: str): bool:
     ret false
 end
 
+func interp_panic(line: str): str:
+    mut at := -1
+    mut skip := 0
+    each head in ["runtime error at ", "خطای زمان اجرا در "]:
+        k := str.IndexOf(line, head)
+        if at < 0 and k >= 0:
+            sep := str.IndexFrom(line, ": ", k + str.Len(head))
+            at = sep
+            skip = 2
+        end
+    end
+    each head in ["runtime error: ", "خطای زمان اجرا: "]:
+        k := str.IndexOf(line, head)
+        if at < 0 and k >= 0:
+            at = k
+            skip = str.Len(head)
+        end
+    end
+    if at < 0:
+        ret ""
+    end
+    ret str.Substr(line, at + skip, str.Len(line) - at - skip)
+end
+
+func trace_frame(line: str): str:
+    each head in ["  from ", "  از "]:
+        if str.StartsWith(line, head):
+            ret str.Trim(str.Substr(line, str.Len(head), str.Len(line) - str.Len(head)))
+        end
+    end
+    ret ""
+end
+
+func in_std(place: str): bool:
+    root := str.Replace(sm.GetStdlibRoot(), "\\", "/")
+    defer mem.Free(root as void*)
+    given := str.Replace(place, "\\", "/")
+    defer mem.Free(given as void*)
+    ret str.Len(root) > 0 and str.StartsWith(given, root)
+end
+
+func error_place(line: str): str:
+    each head in ["runtime error at ", "خطای زمان اجرا در "]:
+        k := str.IndexOf(line, head)
+        if k >= 0:
+            from := k + str.Len(head)
+            sep := str.IndexFrom(line, ": ", from)
+            place := sep > from ? str.Substr(line, from, sep - from) : ""
+            if str.Contains(place, ":"):
+                ret place
+            end
+        end
+    end
+    ret ""
+end
+
+func interp_crash_line(lines: Vector<str>, i: int): str:
+    msg := interp_panic(lines.Get(i))
+    if str.Len(msg) == 0:
+        ret ""
+    end
+    mut place := error_place(lines.Get(i))
+    mut k := i + 1
+    until k < lines.Len() and (str.Len(place) == 0 or in_std(place)):
+        frame := trace_frame(lines.Get(k))
+        if str.Len(frame) == 0:
+            break
+        end
+        place = frame
+        k++
+    end
+    ret "salam panic: " + str.Trim(msg) + (str.Len(place) > 0 ? " at " + place : "")
+end
+
 func crash_text(r: process.RunResult): str:
     lines := str.Split(r.stderr, "\n")
     defer lines.Free()
@@ -1667,31 +1767,54 @@ func crash_text(r: process.RunResult): str:
             ret line
         end
     end
-    head := "runtime error at "
     repeat lines.Len() in i:
-        line := str.Trim(lines.Get(i))
-        k := str.IndexOf(line, head)
-        if k >= 0:
-            sep := str.IndexFrom(line, ": ", k + str.Len(head))
-            if sep > 0:
-                mut text := "salam panic: " + str.Substr(line, sep + 2, str.Len(line) - sep - 2)
-                if i + 1 < lines.Len():
-                    from_line := str.Trim(lines.Get(i + 1))
-                    if str.StartsWith(from_line, "from "):
-                        text = text + " at " + str.Substr(from_line, 5, str.Len(from_line) - 5)
-                    end
-                end
-                ret text
-            end
+        text := interp_crash_line(lines, i)
+        if str.Len(text) > 0:
+            ret text
         end
     end
-    if r.status.signaled:
-        ret status_reason(r.status)
-    end
-    if r.status.code != 0:
+    if r.status.signaled or r.status.code != 0:
         ret status_reason(r.status)
     end
     ret "the test ended the process"
+end
+
+func tidy_stderr(text: str, interp: bool, drop_panic: bool): str:
+    if str.Len(text) == 0 or (not interp and not drop_panic):
+        ret str.Clone(text)
+    end
+    lines := str.Split(text, "\n")
+    defer lines.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    n := lines.Len()
+    mut i := 0
+    until i < n:
+        line := lines.Get(i)
+        mut shown := line
+        mut keep := true
+        if drop_panic and
+            (str.StartsWith(line, "salam panic: ") or str.StartsWith(line, "salam: ")):
+            keep = false
+        else interp and str.Contains(line, "[DRIVER][ERROR] "):
+            crash := interp_crash_line(lines, i)
+            if str.Len(crash) > 0:
+                shown = crash
+                keep = not drop_panic
+                until i + 1 < n and str.Len(trace_frame(lines.Get(i + 1))) > 0:
+                    i++
+                end
+            end
+        end
+        if keep:
+            str.BufAppend(b, shown)
+            if i + 1 < n:
+                str.BufAppend(b, "\n")
+            end
+        end
+        i++
+    end
+    ret str.BufStr(b)
 end
 
 func forward_args(cmd &: process.Command, o: Dr):
@@ -1789,9 +1912,7 @@ func run_round(
         cmd.Arg("--timeout=" + conv.FormatInt(timeout_ms as i64))
     end
     forward_args(cmd, opt)
-    cmd.Env("SALAM_TEST_AFTER", after)
-    cmd.Env("SALAM_TEST_PRIOR", prior)
-    cmd.Env("SALAM_TEST_T0", t0 > 0 ? conv.FormatInt(t0) : "")
+    round_env(cmd, after, prior, t0)
     if opt.test_update:
         cmd.Env("SALAM_TEST_UPDATE", "1")
     end
@@ -2839,23 +2960,29 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
     mut after := ""
     mut prior_count := 0
     mut prior_bad := 0
+    mut prior_skips := 0
     mut crashed := 0
     mut rounds := 0
     mut out_of_time := false
     mut cut_short := false
     mut panic_stop := false
     begun := time.NowMicros()
+    if opt.test_update and not teamcity:
+        g_round_updates = test_temp(".updated")
+    end
     mut res := run_round(opt, exe, path, timeout, "", "", begun)
     mut resuming := true
     until resuming:
         str.BufAppend(all_out, res.stdout)
-        str.BufAppend(all_err, res.stderr)
         name := (res.timed_out or not res.started) ? "" : crashed_test(
             tf, opt.test_format, res.stdout
         )
         rounds++
         again := str.Len(name) > 0 and str.Equals(name, after)
         expected := str.Len(name) > 0 and panic_expected(tf, opt.test_format, res.stdout, name)
+        err_part := tidy_stderr(res.stderr, opt.interp, expected)
+        str.BufAppend(all_err, err_part)
+        mem.Free(err_part as void*)
         if fuzzing or str.Len(name) == 0 or (again and not expected) or rounds > tf.fns.Len() * count:
             resuming = false
         else:
@@ -2898,6 +3025,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
                     if test_failed_mark(opt.test_format, res.stdout, f.name):
                         prior_bad++
                     end
+                    prior_skips += skipped_marks(opt.test_format, res.stdout, f.name)
                 end
             end
             prior_count++
@@ -2905,6 +3033,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
                 prior_bad++
             end
             after = name
+            g_round_skips = prior_skips
             mut left := timeout
             if timeout > 0:
                 left = timeout - ((time.NowMicros() - begun) / 1000) as int
@@ -3026,6 +3155,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
     if failed > 0 and str.Len(reason) == 0:
         reason = "tests failed"
     end
+    print_golden_updates()
     if str.Len(out_text) > 0:
         print out_text
     end
@@ -3061,13 +3191,13 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
         end
     end
     if str.Len(opt.test_report) > 0:
-        mut passed := (count > 1 ? ran_units : selected) - bad_tests
-        if file_failed or passed < 0:
-            passed = 0
-        end
         mut skipped_tests := 0
         each f in tf.fns:
             skipped_tests += skipped_marks(opt.test_format, out_text, f.name)
+        end
+        mut passed := (count > 1 ? ran_units : selected) - bad_tests - skipped_tests
+        if file_failed or passed < 0:
+            passed = 0
         end
         mut bad_units := bad_tests
         if bad_units == 0 and failed > 0:
@@ -3102,6 +3232,16 @@ func child_format_of(format: str): str:
         ret "teamcity"
     end
     ret format
+end
+
+func no_report_lines(path: str, reason: str, teamcity: bool): str:
+    if not teamcity:
+        ret "FAIL " + path + ": " + reason + "\n"
+    end
+    name := tc_value(pth.PathBase(path))
+    ret "##teamcity[testStarted name='" + name + "' locationHint='salam://" + tc_value(path) +
+        ":1']\n##teamcity[testFailed name='" + name + "' message='" + tc_value(reason) +
+        "']\n##teamcity[testFinished name='" + name + "']\n"
 end
 
 func run_worker():
@@ -3147,6 +3287,9 @@ func run_worker():
                 cmd.Arg("--timeout=" + conv.FormatInt(g_rt_opt.timeout_ms as i64))
             end
             forward_args(cmd, g_rt_opt)
+            if str.Len(g_rt_opt.msg_lang) > 0 or g_rt_opt.lang_set or str.Equals(i18.MsgLang(), "fa"):
+                cmd.Arg("--error-lang=" + i18.MsgLang())
+            end
             flags := file_flags(path)
             each fl in flags:
                 cmd.Arg(fl)
@@ -3172,11 +3315,17 @@ func run_worker():
                 status = status_failed(res.status) ? "fail" : "pass"
                 reason = status == "pass" ? "" : status_reason(res.status)
             end
+            silent := str.Equals(status, "fail") and (str.Len(rep.status) == 0 or rep.tests == 0)
+            child_text := silent ? res.stdout + no_report_lines(
+                path, reason, str.Equals(child_format, "teamcity")
+            ) : str.Clone(res.stdout)
+            child_out := unmap_overlay(child_text, path)
+            mem.Free(child_text as void*)
             mut r := JobResult {
                 path = path,
                 status = status,
                 reason = reason,
-                out = unmap_overlay(res.stdout, path),
+                out = child_out,
                 err = unmap_overlay(res.stderr, path),
                 tests = rep.tests,
                 passed = rep.passed,
@@ -4010,6 +4159,84 @@ func print_empty_report(format: str):
     end
 end
 
+func number_free(text: str, numbers &: Vector<str>): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    n := str.Len(text)
+    mut i := 0
+    until i < n:
+        mut j := i
+        until j < n and co.ByteAt(text, j) >= 48 and co.ByteAt(text, j) <= 57:
+            j++
+        end
+        if j > i:
+            numbers.Push(str.Substr(text, i, j - i))
+            str.BufAppend(b, "%d")
+            i = j
+        else:
+            str.BufAppendChar(b, co.ByteAt(text, i))
+            i++
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func status_text(text: str): str:
+    mut body := text
+    mut took := ""
+    mut cut := -1
+    mut k := str.IndexOf(text, " (")
+    until k >= 0:
+        cut = k
+        k = str.IndexFrom(text, " (", k + 2)
+    end
+    if cut > 0 and str.EndsWith(text, "s)"):
+        body = str.Substr(text, 0, cut)
+        took = str.Substr(text, cut, str.Len(text) - cut)
+    end
+    mut numbers := Vector {} as Vector<str>
+    defer numbers.Free()
+    plain := number_free(body, numbers)
+    mut out := i18.Tr(plain)
+    if str.Equals(out, plain):
+        ret text
+    end
+    each num in numbers:
+        at := str.IndexOf(out, "%d")
+        if at >= 0:
+            out = str.Substr(out, 0, at) + num + str.Substr(out, at + 2, str.Len(out) - at - 2)
+        end
+    end
+    ret out + took
+end
+
+func status_lines(out: str, path: str): str:
+    if not str.Equals(i18.MsgLang(), "fa"):
+        ret str.Clone(out)
+    end
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    repeat lines.Len() in i:
+        line := lines.Get(i)
+        mut cut := 0
+        each head in ["ok   ", "FAIL ", "?    "]:
+            if str.StartsWith(line, head + path + ": "):
+                cut = str.Len(head) + str.Len(path) + 2
+            end
+        end
+        str.BufAppend(b, str.Substr(line, 0, cut))
+        rest := str.Substr(line, cut, str.Len(line) - cut)
+        str.BufAppend(b, cut > 0 ? status_text(rest) : rest)
+        mem.Free(rest as void*)
+        if i + 1 < lines.Len():
+            str.BufAppend(b, "\n")
+        end
+    end
+    ret str.BufStr(b)
+end
+
 func run_test_files(
     opt &: Dr, files: Vector<str>, file_runs: HashMap<str, str>, machine: bool
 ): int:
@@ -4095,7 +4322,7 @@ func run_test_files(
         if str.Len(r.status) == 0:
             not_run++
             if not teamcity and not machine and not dev_stopped():
-                println "?    " + g_rt_paths.Get(i) + ": not run"
+                println "?    " + g_rt_paths.Get(i) + ": " + status_text("not run")
             end
         else machine:
             if str.Equals(r.status, "pass"):
@@ -4114,13 +4341,15 @@ func run_test_files(
                 printerr r.err
             end
             if str.Len(r.out) > 0:
+                told := teamcity ? str.Clone(r.out) : status_lines(r.out, g_rt_paths.Get(i))
                 if quiet:
-                    shown := quiet_output(r.out)
+                    shown := quiet_output(told)
                     print shown
                     mem.Free(shown as void*)
                 else:
-                    print r.out
+                    print told
                 end
+                mem.Free(told as void*)
             end
             if str.Len(r.err) > 0 and (not quiet or is_fail) and not str.Equals(
                 r.reason, "build failed"

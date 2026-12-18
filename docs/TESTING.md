@@ -753,9 +753,8 @@ subdirectories of `testdata`. A name that starts with `/`, has a `..` part,
 or contains `\` or `:` is a failure, so a test never reads or writes a file
 outside `testdata`. Run the tests with `SALAM_TEST_UPDATE=1`
 (what `salam test --update` sets) to write the files instead. A file whose
-content changes gets an `updated <path>` line in the test's output
-(`--verbose` shows it for a passing test). Review the change with `git diff`
-and commit the files with the test.
+content changes is listed with `updated <path>`, as for `.out` files. Review the
+change with `git diff` and commit the files with the test.
 
 ```salam fragment
 func test_render_report():
@@ -881,8 +880,9 @@ salam test --format=junit > report.xml
 messages for editors and CI. TeamCity output is never shortened: passing tests
 are reported too. `--report=FILE`
 writes one tab-separated line per file: status (`pass`/`fail`/`skip`/`nomatch`/
-`notrun`), path, test count, passed, failed, and a reason. It is useful from
-scripts that need a summary without parsing text. A single-file run (`--one`)
+`notrun`), path, test count, passed, failed, and a reason. Skipped tests are in
+the count but not in `passed`. It is useful from scripts that need a summary
+without parsing text. A single-file run (`--one`)
 writes the same information in the older three-line form instead.
 
 ## Backend conformance

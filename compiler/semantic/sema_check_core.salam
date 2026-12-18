@@ -73,6 +73,37 @@ func func_addr_target_ok(s &: Sema, a &: at.Ast, sym: int, fname: str, sp: co.Sr
     ret true
 end
 
+func raw_addr_name(s &: Sema, a &: at.Ast, nid: int, follow: bool): str:
+    mut cur := nid
+    until cur != 0 and at.KindOf(a, cur) == at.AST_CAST:
+        cur = at.At(a, cur).a
+    end
+    if cur == 0:
+        ret ""
+    end
+    n := at.At(a, cur)
+    if n.kind == at.AST_FUNC_ADDR:
+        ret n.name
+    end
+    if n.kind != at.AST_IDENTIFIER or (n.sema_type >= 0 and
+        ty_at(s, n.sema_type).kind == TY_FUNC):
+        ret ""
+    end
+    sym := scope_lookup(s, s.cur, n.name)
+    if sym == 0:
+        ret ""
+    end
+    sv := sym_at(s, sym)
+    if sv.kind == SYM_FUNC:
+        ret n.name
+    end
+    if not follow or sv.kind != SYM_VAR or sv.is_mut or sv.decl == 0 or
+        at.KindOf(a, sv.decl) != at.AST_VAR_DECL:
+        ret ""
+    end
+    ret raw_addr_name(s, a, at.At(a, sv.decl).a, false)
+end
+
 func check_cast_in_context(
     s &: Sema, a &: at.Ast, inner: int, sp: co.SrcSpan, want: int, target: int, o3: int
 ):
@@ -742,6 +773,28 @@ func sema_check_expr_body(s &: Sema, a &: at.Ast, nid: int): int:
                 ret sema_decorate(s, a, nid, sema_ty(s, TY_BOOL))
             end
             ret sema_decorate(s, a, nid, target)
+        end
+        if o3 >= 0 and target >= 0 and ty_at(s, target).kind == TY_FUNC and
+            ty_at(s, target).length == 0 as i64 and ty_at(s, o3).kind == TY_PTR:
+            raw := raw_addr_name(s, a, n4.a, true)
+            if str.Len(raw) > 0:
+                serr_help(
+                    s,
+                    23,
+                    sp,
+                    co.Format2(
+                        i18.Tr(
+                            "cannot cast the address of function '%s' to '%s': a func value is not a plain address, so calling it would crash"
+                        ),
+                        co.ArgStr(raw),
+                        co.ArgStr(type_disp(s, target))
+                    ),
+                    i18.Tr(
+                        "use a lambda that calls the function, such as '(n: int): ret name(n) end'; cast to 'extern func (...)' only for a C callback"
+                    )
+                )
+                ret sema_decorate(s, a, nid, target)
+            end
         end
         zero_fn := n4.synthetic and not type_is_error(s, o3) and target >= 0 and
             ty_at(s, o3).kind == TY_NULL and ty_at(s, target).kind == TY_FUNC

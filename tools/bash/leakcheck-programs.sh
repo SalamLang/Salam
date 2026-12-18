@@ -135,6 +135,9 @@ echo
 echo "leaked allocations per program:"
 
 CASES=$(awk '$1 !~ /^#/ && NF == 2 { print $1 }' "$BUDGET")
+if [ -n "${LEAK_ONLY:-}" ]; then
+    CASES=$(printf '%s\n' "$CASES" | grep -E "$LEAK_ONLY")
+fi
 for c in $CASES; do
     run_case "$c"
 done

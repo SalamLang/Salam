@@ -40,6 +40,9 @@ object Camera {
     @JvmStatic external fun nativeState(state: Int)
 
     private val lock = Object()
+
+    // Held while a frame is copied, and to change `reader`.
+    private val frameLock = Object()
     private var generation = 0
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
@@ -187,7 +190,7 @@ object Camera {
         val h = handler
         session = null
         device = null
-        reader = null
+        synchronized(frameLock) { reader = null }
         request = null
         thread = null
         handler = null
@@ -237,8 +240,8 @@ object Camera {
             thread = t
             handler = h
             val r = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2)
-            reader = r
-            r.setOnImageAvailableListener({ ir -> deliver(ir) }, h)
+            synchronized(frameLock) { reader = r }
+            r.setOnImageAvailableListener({ ir -> synchronized(frameLock) { if (ir === reader) deliver(ir) } }, h)
             m.openCamera(
                 id,
                 object : CameraDevice.StateCallback() {

@@ -114,6 +114,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The pull request labeler gives `source-code` to `.salam` files too, so a change that only touches the compiler or std is labelled. The labeler workflows stay switched off in the repository settings. Part of #4919.
+- The sandbox image workflow skips the deploy, as the Workers deploy does, when Cloudflare says Containers is not enabled for the account, instead of failing. Part of #1519.
+- Hook revisions are current: typos 1.53.0, biome 2.6.10, shfmt 3.15.0-1, check-jsonschema 0.40.0 and zizmor 1.33.1, so the hook update check passes.
 - The test client of an API project can send headers: `api.CallWith(method, path, body, lang, headers)` and `api.CallRpcWith(method, params, lang, headers)` take a list of names and values, so routes behind a guard can be tested with `Authorization` or any other header.
 - In an API project, a message written for a validated type, such as `"Price.range"` in `[messages]`, is used for every field of that type. Before, the key was accepted but never read.
 - A folder of `routes/` named `build`, `dist`, `out`, `target`, `vendor`, `test`, `tests` or `__tests__` is a route like any other, so `/vendor/items` answers and `"/vendor" = ["session"]` in `[middleware]` finds it. Before, such a folder was skipped without a message. Folders that start with a dot and `node_modules` are still skipped.

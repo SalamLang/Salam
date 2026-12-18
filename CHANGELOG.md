@@ -113,6 +113,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `net.http.session`: requests at the same time on one session no longer crash the server (segmentation fault, double free or a hang). `Start` and `Get` give each caller its own copy of the values and `Save` stores a copy, both under the lock, and replaced tables are freed. A copy is still a snapshot, so two requests that `Save` at the same time keep the last one; `StoreValue(id, key, value)` changes the stored session under the lock for updates that must not be lost. Part of #5909; the session store of #5869 and an address-sanitizer run are not done.
 - A page server (`web = "ssr"`) no longer names the compiler version in `Server` and `X-Powered-By` (both say `Salam`), and adds the headers listed in `public/_headers` (`Name: value` per line) to pages, static files and 404 answers, so a project can carry HSTS, CSP and the like. The file is not served. `net.ssr` has `SetHeaders` and `LoadHeaders` for the same. Part of #5934.
 - A page server (`web = "ssr"`) serves static files under `/assets/` and files with a content hash in the name (such as `index.1a2b3c4d5e.js`) with `Cache-Control: public, max-age=31536000, immutable`; other files still revalidate. Part of #5941.
 - A page server (`web = "ssr"`) answers the trailing slash redirect with `301` instead of `302`, in both modes of `trailing slash`, so search engines keep one address. Redirects that page code asks for stay `302`. Part of #5940.

@@ -87,6 +87,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A shallow `.Copy()` keeps the text it shares with the original alive. The compiler freed the pieces of a `str.Split` list, the elements of a list that a function of the program built, or a fresh `str` in a struct when the original went out of scope, although a stored copy still used them, so the copy read freed memory.
 - An error rethrown with `throw e` or `throw e.Wrap(...)` is now released by the outermost `catch` in three more shapes: a `throw` in each branch of an `if` in the `catch`, a `try:` block inside another one, and functions that call themselves or each other. Before, one such function kept the message and every context of the error allocated in all of its callers. Nothing changes when a branch stores the error or when a stored `Error` can arrive. Part of #4452.
 - macOS programs linked by the built-in linker without an Apple SDK, such as those built on Linux, start again when they use Foundation or AppKit: the linker named version A of every framework, but those two are version C.
 - Programs that start threads now link for Android before 5.0 with the built-in linker. The C library there has no `dprintf`, so the app brings its own.

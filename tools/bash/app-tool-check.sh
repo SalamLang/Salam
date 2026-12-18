@@ -28,6 +28,13 @@ refuse() {
     expect "$WORK/refuse.txt" "$want"
 }
 
+mkdir -p "$WORK/release/mobile"
+cp -R "$ROOT/compiler/mobile/tool" "$ROOT/compiler/mobile/apk" "$WORK/release/mobile/"
+"$SALAM" check "$WORK/release/mobile/tool/main.salam" --no-color || {
+    echo "app-tool-check: the tool does not compile outside the source tree" >&2
+    failed=1
+}
+
 cp "$ROOT/examples/mobile/camera/main.salam" "$WORK/app/main.salam"
 echo picture >"$WORK/app/pics/a.txt"
 printf '\357\273\277[app]\r\nid = "ir.test.cfg"\r\nname = "Cfg App"\r\nversion = 1.10\r\nbuild = 7 # seven\r\n' >"$WORK/app/salam.toml"

@@ -14,6 +14,9 @@ single `page:` file next to a `salam.toml`.
 | [bluetooth](bluetooth/main.salam)     | Bluetooth state, scanning for Low Energy devices, paired devices                               | Bluetooth, and location on Android 11 and older |
 | [recorder](recorder/main.salam)       | microphone level meter, recording a wav file, playing it back, loopback with echo cancellation | microphone, audio settings                      |
 | [camera](camera/main.salam)           | live camera frames: back and front camera, frame size and rate, torch                          | camera                                          |
+| [gamepad](gamepad/main.salam)         | controllers: list, buttons, sticks, triggers and rumble                                        | vibrate                                         |
+| [scan](scan/main.salam)               | reads a QR code or a barcode with the camera and shows the text                                | camera                                          |
+| [documents](documents/main.salam)     | picking PDFs and pictures, editing a picture, saving to the gallery or as a file               | storage, only on Android 9 and older            |
 
 ## Run one
 
@@ -64,6 +67,8 @@ salam build --platform=web main.salam --output=index.html
 | device_info | Shows what the browser tells a page. The model is the browser name, and there is no app version.                 |
 | permissions | Camera, microphone, location and notifications use the browser's own prompts. There is no settings page to open. |
 | camera      | Builds, but shows "No camera here": live frames in a browser are not there yet.                                  |
+| scan        | Builds, but shows "No camera here", as the camera app does.                                                      |
+| documents   | Picks files and saves by download. Editing a picked picture and the gallery are only there on a phone.           |
 | vault       | Does not build. A page has no keychain and no fingerprint prompt of its own.                                     |
 | contacts    | Does not build. A page cannot read the contact list.                                                             |
 | bluetooth   | Does not build. A page cannot scan for Bluetooth devices.                                                        |

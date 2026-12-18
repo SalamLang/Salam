@@ -849,6 +849,16 @@ step test gold --update
 "$salam" test gold/panics.salam --update --backend=vm >/dev/null 2>&1
 echo "== a crash is not recorded: exit $?"
 cat gold/killed.out gold/panics.out
+mkdir code
+printf 'func main: int:\n    println "hello"\n    ret 3\nend\n' >code/three.salam
+printf 'hello\n' >code/three.out
+step test code
+step test code --update
+printf '3\n' >code/three.exit
+cp gold/killed.salam code/nine.salam
+printf 'hello\n' >code/nine.out
+printf '137\n' >code/nine.exit
+step test code
 printf '// EXPECT-EXT: 3\n// ONLY-OS: lunix, linux, mac\n// Expected: prose stays prose\nfunc main:\n    println 1\nend\n' >odd/directive_test.salam
 printf '// ONLY-OS: lunix\nfunc test_never():\n    testing.AssertEqInt(1, 2)\nend\n' >odd/os_test.salam
 step test odd
@@ -864,6 +874,23 @@ cp plat/if_test.salam hidden/t/
 cd hidden || exit 1
 step test
 cd ../empty || exit 1
+step test
+cd .. || exit 1
+mkdir away
+printf 'if SALAM_OS_WASM:\n    func test_wasm():\n        testing.AssertEqInt(1, 2)\n    end\nend\n' >away/wasm_test.salam
+cd away || exit 1
+step test
+step test --format=json
+step test --error-lang=fa
+step test --run=test_wasm
+step test --skip=none
+step test wasm_test.salam
+printf '// SKIP: not now\nfunc test_later():\n    testing.AssertEqInt(1, 2)\nend\n' >later_test.salam
+step test
+printf 'func half(n: int): int:\n    ret n / 2\nend\n' >plain_test.salam
+step test
+printf 'if defined(NOSUCH):\n    func test_never():\n        testing.AssertEqInt(1, 2)\n    end\nend\n' >plain_test.salam
+rm later_test.salam wasm_test.salam
 step test
 cd .. || exit 1
 printf 'pub func Half(n: int): int:\n    ret n / 2\nend\n' >shape/half.salam
@@ -882,6 +909,58 @@ done
 kill -TERM "$runner"
 wait "$runner"
 echo "== stopped watch: exit $?"
+echo "== a failed assertion before a crash"
+mkdir "$work/cut" "$work/cut/hook" && cd "$work/cut" || exit 1
+cat >cut_test.salam <<'EOT'
+import os
+
+func pop_empty():
+    mut v := Vector {} as Vector<int>
+    defer v.Free()
+    _x := v.Pop()
+end
+
+func test_ended():
+    testing.AssertEqInt(1, 2)
+end
+
+func test_then_panics():
+    testing.AssertMsg(false, "it's [one] | two\nسلام")
+    testing.Run("row", (): testing.AssertEqInt(3, 4) end)
+    print "no newline"
+    testing.AssertEqInt(5, 6)
+    pop_empty()
+end
+
+func test_only_panics():
+    pop_empty()
+end
+
+func test_then_exits():
+    testing.AssertEqInt(7, 8)
+    os.Exit(0)
+end
+
+func test_exit_not_panic():
+    testing.ExpectPanic()
+    print "same line "
+    os.Exit(0)
+end
+
+func test_good():
+    println "--- EXPECT PANIC ONLY: my own text"
+    testing.AssertEqInt(9, 9)
+end
+EOT
+printf 'import os\n\nfunc setup():\n    testing.AssertEqInt(1, 2)\n    os.Exit(0)\nend\n\nfunc test_one():\n    testing.AssertEqInt(1, 1)\nend\n' >hook/hook_test.salam
+for b in native vm; do
+    step test cut_test.salam --verbose "--backend=$b"
+    step test cut_test.salam --format=json "--backend=$b"
+done
+step test cut_test.salam --format=junit
+step test cut_test.salam --format=teamcity
+step test hook
+step test hook --format=json
 mkdir "$work/strict" && cd "$work/strict" || exit 1
 mkdir panic prog
 cat >panic/panic_test.salam <<'EOT'

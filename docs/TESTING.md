@@ -81,6 +81,10 @@ end
   and `salam test` prints a warning with its name, file, line and the reason.
 - A test inside a top-level platform `if` (`if SALAM_OS_LINUX:`) runs when that
   branch is the one being compiled.
+- Only the tests written in the test file itself run. A `test_` function in a file
+  that it pulls in with `include` is not run, and `salam test` prints nothing about
+  it. Keep tests in their own `*_test.salam` file, or name the included file on the
+  command line: `salam test helper.salam`.
 - A unit test file may define `main` (see [Tests in the same file](#tests-in-the-same-file));
   the runner renames it in the copy it compiles and calls the tests from its own.
 - A test may be declared `throw`; an error it throws fails it (see Failures).
@@ -222,10 +226,11 @@ after the program:
 | `name.linux.out`, `name.linux.x64.out` | Used instead of `name.out` on that OS (`linux`, `mac`, `windows`) or OS and architecture (`x64`, `arm64`, `x86`, `arm`) |
 | `name.err` | The exact standard error; with it, `name.out` holds standard output only |
 | `name.in` | Fed to the program as standard input |
-| `name.exit` | The exit code the program must end with |
+| `name.exit` | The exit code the program must end with; 0 without this file, and 128 plus the number for a signal (134 for an abort) |
 | `name.timeout` | Deadline in seconds, when there is no `TIMEOUT` directive |
 | `name.network`, `name.interactive` | Skip the test unless `SALAM_TEST_NETWORK=1` or `SALAM_TEST_INTERACTIVE=1` |
 | `name.posix` | Skip the test on Windows |
+| `name.linux` | `run-tests.sh` skips the test on systems other than Linux; for `salam test` use the `ONLY-OS` directive |
 | `name.redis` | Skip the test unless `SALAM_TEST_REDIS=1` (or `REDIS_OK=1`, which `run-tests.sh` sets when a Redis server answers on port 6379) |
 | `name.ipv6` | Skip the test when the host has no IPv6 loopback (`::1`) |
 | `name.x11` | Skip the test unless it runs on Linux with `DISPLAY` set |
@@ -233,9 +238,9 @@ after the program:
 Before the comparison, carriage returns and trailing newlines are dropped from
 both sides and the version in a `<meta name="generator" content="Salam/...">`
 tag is replaced by `VERSION`. With a `.out` file and no `.exit` or
-`EXPECT-EXIT`, the exit code is not checked, as in `tools/bash/run-tests.sh`,
-but a program killed by a signal fails even when its output matches, unless the
-golden file itself records the crash (a `salam panic:` line).
+`EXPECT-EXIT`, the program has to end with exit code 0 (`tools/bash/run-tests.sh`
+does not check that). A program that crashes fails even when its output matches,
+unless the golden file itself records the crash (a `salam panic:` line).
 A mismatch prints the first line that differs:
 
 ```
@@ -340,9 +345,10 @@ Every run remembers its failures, per working directory, in a small file under
 the system temporary directory. `salam test --rerun-failed` runs only those
 tests, and says so when the last run had none. When a recorded test is no
 longer in its file, for example after a rename, the whole file runs. When the
-file is gone or has no tests left, the normal selection runs. A failure stays
-recorded until a run in which it passes, and a `--rerun-failed` that runs
-nothing ends with exit code 1.
+file is gone or has no tests left, the normal selection runs. `--rerun-failed`
+keeps a failure recorded until it passes, and one that runs nothing ends with
+exit code 1. Any other run replaces the record with its own failures, so after
+`salam test one_test.salam` the failures of the other files are forgotten.
 
 ## Order and repetition
 
@@ -548,14 +554,14 @@ end
 ```
 
 A test that checks a crash (an index out of range, a `Pop` on an empty
-`Vector`, a failed `rule`) calls `testing.ExpectPanic()` first. It prints a
-`--- EXPECT PANIC ONLY: name` line; when the program then crashes in that test,
-`salam test` reports the test as passed and goes on with the next one, on every
-backend. The test passes only if the crash came and nothing else failed: a failed
-assertion or subtest, before or after `ExpectPanic`, still fails it. Only a panic
-or a fatal signal counts as a crash; a call to `os.Exit` does not. A test that returns normally after `ExpectPanic` fails with
-`expected a panic`. Call it in the test function itself, not in a subtest. With
-`--count=N` the test has to panic in every repetition.
+`Vector`, a failed `rule`) calls `testing.ExpectPanic()` first; when the program
+then crashes in that test, `salam test` reports the test as passed and goes on
+with the next one, on every backend. The test passes only if the crash came and
+nothing else failed: a failed assertion or subtest, before or after
+`ExpectPanic`, still fails it. Only a panic or a fatal signal counts as a crash;
+a call to `os.Exit` does not. A test that returns normally after `ExpectPanic`
+fails with `expected a panic`. Call it in the test function itself, not in a
+subtest. With `--count=N` the test has to panic in every repetition.
 
 ```salam fragment
 func test_pop_empty():
@@ -873,7 +879,8 @@ and `--bench` are refused.
 - `0`: every selected test passed. Skipped files and tests do not fail the run,
   and a run in which all of them were skipped says so without a `PASS` line.
   `salam test` without arguments in a directory without test files says that it
-  found none and also ends with `0`.
+  found none and also ends with `0`. So does `salam test` without a path or a
+  filter when every test is in a platform `if` that is not active here.
 - `1`: at least one test failed, a file named by `--report` or `--cover-out`
   could not be written, or there was nothing to run: a named file or directory
   holds no test, `--run` (`--run=parent/sub` included), `--fuzz`, `--bench` or
@@ -906,9 +913,10 @@ ended before its tests finished`.
 
 In `fail`, `message` is the first line of the first failure of the test, and
 `details` lists every failure as `file:line: message`, one after the other; a
-failure in a subtest has the subtest's name before the message. `line` is the
-line of the test function. JUnit puts the same text in `<failure>`, and
-TeamCity in the `details` attribute of `testFailed`.
+failure in a subtest has the subtest's name before the message. When the test
+then crashed or ran out of time, that is the last line. `line` is the line of
+the test function. JUnit puts the same text in `<failure>`, and TeamCity in the
+`details` attribute of `testFailed`.
 
 JSON and JUnit output is always valid UTF-8: a byte that is not becomes U+FFFD,
 and so does a NUL byte. In JUnit other control characters become `?`.

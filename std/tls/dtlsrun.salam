@@ -1,0 +1,630 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package tls
+
+import crypto
+import mem
+
+func _dt_hold_find(st: DtlsState, seq: int): int:
+    repeat st.held.Len() in i:
+        if st.held.Get(i).seq == seq:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _dt_hold_drop(st &: DtlsState, idx: int):
+    mut m := st.held.RemoveAt(idx)
+    st.held_bytes -= m.total
+    _buf_free(m.body)
+    _buf_free(m.mask)
+end
+
+func _dt_fragment(
+    st &: DtlsState,
+    epoch: int,
+    typ: int,
+    seq: int,
+    total: int,
+    offset: int,
+    flen: int,
+    data: Reader
+): bool:
+    if epoch != (typ == HS_FINISHED ? 1 : 0):
+        ret false
+    end
+    if total < 0 or total > _DT_MAX_MSG or flen < 0 or offset < 0:
+        ret false
+    end
+    if offset + flen > total or flen != data.len:
+        ret false
+    end
+    if seq < st.next_recv:
+        if seq == st.next_recv - 1 and offset + flen == total:
+            st.resend = st.server or not st.ready
+        end
+        ret false
+    end
+    if st.ready:
+        ret false
+    end
+    if seq >= st.next_recv + _DT_MAX_AHEAD:
+        ret false
+    end
+    mut idx := _dt_hold_find(st, seq)
+    if idx < 0:
+        if st.held_bytes + total > _DT_MAX_REASSEMBLY:
+            ret false
+        end
+        mut fresh := DtlsMsg {}
+        fresh.seq = seq
+        fresh.typ = typ
+        fresh.total = total
+        fresh.body = _newbuf(total + 1)
+        _putzeros(fresh.body, total)
+        fresh.mask = _newbuf(total + 1)
+        _putzeros(fresh.mask, total)
+        if fresh.body.bad or fresh.mask.bad:
+            _buf_free(fresh.body)
+            _buf_free(fresh.mask)
+            ret false
+        end
+        st.held.Push(fresh)
+        st.held_bytes += total
+        idx = st.held.Len() - 1
+    end
+    mut m := st.held.Get(idx)
+    if m.typ != typ or m.total != total:
+        ret false
+    end
+    repeat flen in i:
+        if _bufat(m.mask, offset + i) == 0:
+            _bufset(m.mask, offset + i, 1)
+            _bufset(m.body, offset + i, _rdat(data, i))
+            m.have++
+        end
+    end
+    st.held.Set(idx, m)
+    ret true
+end
+
+func _dt_client_flight2(st &: DtlsState, now: i64): bool:
+    _bufreset(st.transcript)
+    _dt_clear_flight(st)
+    mut m := _newbuf(512)
+    defer _buf_free(m)
+    _dt_build_client_hello(st, m)
+    if not _dt_transcript(st, m.p, m.len):
+        ret false
+    end
+    _dt_part(st, _DT_PART_HS, 0, m)
+    ret _dt_send_flight(st, now, true)
+end
+
+func _dt_client_flight4(st &: DtlsState, now: i64): bool:
+    if not st.got_cert:
+        ret _dt_fail(st, "the server sent no certificate")
+    end
+    if st.shared.len == 0:
+        ret _dt_fail(st, "the server sent no key exchange")
+    end
+    _dt_clear_flight(st)
+    mut m := _newbuf(1024)
+    defer _buf_free(m)
+
+    if st.cert_req:
+        _dt_build_certificate(st, m)
+        if not _dt_transcript(st, m.p, m.len):
+            ret false
+        end
+        _dt_part(st, _DT_PART_HS, 0, m)
+    end
+
+    _dt_build_cke(st, m)
+    if not _dt_transcript(st, m.p, m.len):
+        ret false
+    end
+    _dt_part(st, _DT_PART_HS, 0, m)
+
+    if not _dt_master(st):
+        ret _dt_fail(st, "could not install the DTLS keys")
+    end
+
+    if st.cert_req:
+        if not _dt_build_cert_verify(st, m):
+            ret _dt_fail(st, "could not sign CertificateVerify")
+        end
+        _dt_part(st, _DT_PART_HS, 0, m)
+        if not _dt_transcript(st, m.p, m.len):
+            ret false
+        end
+    end
+
+    mut empty := _newbuf(1)
+    defer _buf_free(empty)
+    _dt_part(st, _DT_PART_CCS, 0, empty)
+
+    _dt_build_finished(st, true, m)
+    _dt_part(st, _DT_PART_HS, 1, m)
+    if not _dt_transcript(st, m.p, m.len):
+        ret false
+    end
+    ret _dt_send_flight(st, now, true)
+end
+
+func _dt_server_flight3(st &: DtlsState, now: i64): bool:
+    _dt_clear_flight(st)
+    if not _dt_gen_key(st):
+        ret _dt_fail(st, "could not make a P-256 key")
+    end
+    _dt_random(st.srand)
+    mut m := _newbuf(1024)
+    defer _buf_free(m)
+
+    _dt_build_server_hello(st, m)
+    if not _dt_transcript(st, m.p, m.len):
+        ret false
+    end
+    _dt_part(st, _DT_PART_HS, 0, m)
+
+    _dt_build_certificate(st, m)
+    if not _dt_transcript(st, m.p, m.len):
+        ret false
+    end
+    _dt_part(st, _DT_PART_HS, 0, m)
+
+    if not _dt_build_ske(st, m):
+        ret _dt_fail(st, "could not sign ServerKeyExchange")
+    end
+    if not _dt_transcript(st, m.p, m.len):
+        ret false
+    end
+    _dt_part(st, _DT_PART_HS, 0, m)
+
+    _dt_build_cert_request(st, m)
+    if not _dt_transcript(st, m.p, m.len):
+        ret false
+    end
+    _dt_part(st, _DT_PART_HS, 0, m)
+
+    _dt_build_done(st, m)
+    if not _dt_transcript(st, m.p, m.len):
+        ret false
+    end
+    _dt_part(st, _DT_PART_HS, 0, m)
+    ret _dt_send_flight(st, now, true)
+end
+
+func _dt_server_flight5(st &: DtlsState, now: i64): bool:
+    _dt_clear_flight(st)
+    mut empty := _newbuf(1)
+    defer _buf_free(empty)
+    _dt_part(st, _DT_PART_CCS, 0, empty)
+    mut m := _newbuf(64)
+    defer _buf_free(m)
+    _dt_build_finished(st, false, m)
+    _dt_part(st, _DT_PART_HS, 1, m)
+    if not _dt_transcript(st, m.p, m.len):
+        ret false
+    end
+    ret _dt_send_flight(st, now, false)
+end
+
+func _dt_handle_client(st &: DtlsState, typ: int, r: Reader, now: i64): bool:
+    if typ == _DT_HS_HELLO_VERIFY:
+        if st.got_hvr:
+            ret true
+        end
+        if not _dt_parse_hello_verify(st, r):
+            ret false
+        end
+        st.got_hvr = true
+        ret _dt_client_flight2(st, now)
+    end
+    if typ == HS_SERVER_HELLO:
+        ret _dt_parse_server_hello(st, r)
+    end
+    if typ == HS_CERTIFICATE:
+        ret _dt_parse_certificate(st, r)
+    end
+    if typ == HS_SERVER_KEY_EXCHANGE:
+        ret _dt_parse_ske(st, r)
+    end
+    if typ == HS_CERTIFICATE_REQUEST:
+        st.cert_req = true
+        ret true
+    end
+    if typ == HS_SERVER_HELLO_DONE:
+        ret _dt_client_flight4(st, now)
+    end
+    if typ == HS_FINISHED:
+        if not st.rx1.live:
+            ret _dt_fail(st, "Finished arrived before the keys were ready")
+        end
+        if not _dt_parse_finished(st, r, false):
+            ret false
+        end
+        st.ready = true
+        st.deadline = 0 as i64
+        ret true
+    end
+    ret _dt_fail(st, "the server sent a handshake message we did not expect")
+end
+
+func _dt_handle_server(st &: DtlsState, typ: int, r: Reader, now: i64): bool:
+    if typ == HS_CLIENT_HELLO:
+        mut cookie_ok := false
+        if not _dt_parse_client_hello(st, r, cookie_ok):
+            ret false
+        end
+        if not cookie_ok:
+            _bufreset(st.transcript)
+            _dt_clear_flight(st)
+            mut m := _newbuf(64)
+            defer _buf_free(m)
+            _dt_build_hello_verify(st, st.cookie, m)
+            _dt_part(st, _DT_PART_HS, 0, m)
+            ret _dt_send_flight(st, now, false)
+        end
+        st.step = 1
+        ret _dt_server_flight3(st, now)
+    end
+    if typ == HS_CERTIFICATE:
+        ret _dt_parse_certificate(st, r)
+    end
+    if typ == HS_CLIENT_KEY_EXCHANGE:
+        if not st.got_cert:
+            ret _dt_fail(st, "the client sent no certificate")
+        end
+        if not _dt_parse_cke(st, r):
+            ret false
+        end
+        if not _dt_master(st):
+            ret _dt_fail(st, "could not install the DTLS keys")
+        end
+        ret true
+    end
+    if typ == HS_CERTIFICATE_VERIFY:
+        if not st.got_cert:
+            ret _dt_fail(st, "CertificateVerify arrived without a certificate")
+        end
+        ret _dt_parse_cert_verify(st, r, st.transcript)
+    end
+    if typ == HS_FINISHED:
+        if not st.rx1.live:
+            ret _dt_fail(st, "Finished arrived before the keys were ready")
+        end
+        if not _dt_parse_finished(st, r, true):
+            ret false
+        end
+        st.ready = true
+        ret true
+    end
+    ret _dt_fail(st, "the client sent a handshake message we did not expect")
+end
+
+func _dt_expected(st: DtlsState, typ: int): bool:
+    if st.server:
+        if st.step == 0: ret typ == HS_CLIENT_HELLO end
+        if st.step == 1: ret typ == HS_CERTIFICATE end
+        if st.step == 2: ret typ == HS_CLIENT_KEY_EXCHANGE end
+        if st.step == 3: ret typ == HS_CERTIFICATE_VERIFY end
+        ret st.step == 4 and typ == HS_FINISHED
+    end
+    if st.step == 0: ret typ == HS_SERVER_HELLO or typ == _DT_HS_HELLO_VERIFY end
+    if st.step == 1: ret typ == HS_CERTIFICATE end
+    if st.step == 2: ret typ == HS_SERVER_KEY_EXCHANGE end
+    if st.step == 3 and typ == HS_CERTIFICATE_REQUEST: ret true end
+    if st.step == 3 or st.step == 4: ret typ == HS_SERVER_HELLO_DONE end
+    ret st.step == 5 and typ == HS_FINISHED
+end
+
+func _dt_advance(st &: DtlsState, typ: int):
+    if typ == HS_CLIENT_HELLO or typ == _DT_HS_HELLO_VERIFY:
+        ret
+    end
+    if typ == HS_SERVER_HELLO_DONE:
+        st.step = 5
+        ret
+    end
+    st.step++
+end
+
+func _dt_handle(st &: DtlsState, typ: int, seq: int, body: Buf, now: i64): bool:
+    if not _dt_expected(st, typ):
+        ret _dt_fail(st, "a handshake message arrived out of order")
+    end
+    skip := typ == _DT_HS_HELLO_VERIFY
+    late := typ == HS_CERTIFICATE_VERIFY or typ == HS_FINISHED
+    if not skip and not late:
+        if not _dt_tr_msg(st, typ, seq, body):
+            ret false
+        end
+    end
+    r := _readerof(body)
+    mut ok := false
+    if st.server:
+        ok = _dt_handle_server(st, typ, r, now)
+    else:
+        ok = _dt_handle_client(st, typ, r, now)
+    end
+    if not ok:
+        ret false
+    end
+    _dt_advance(st, typ)
+    if late:
+        if not _dt_tr_msg(st, typ, seq, body):
+            ret false
+        end
+        if typ == HS_FINISHED and st.server:
+            ret _dt_server_flight5(st, now)
+        end
+    end
+    ret true
+end
+
+func _dt_drain(st &: DtlsState, now: i64): bool:
+    until not st.failed:
+        idx := _dt_hold_find(st, st.next_recv)
+        if idx < 0:
+            ret true
+        end
+        m := st.held.Get(idx)
+        if m.have < m.total:
+            ret true
+        end
+        st.next_recv++
+        ok := _dt_handle(st, m.typ, m.seq, m.body, now)
+        _dt_hold_drop(st, idx)
+        if not ok:
+            ret false
+        end
+    end
+    ret not st.failed
+end
+
+func _dt_deliver(st &: DtlsState, typ: int, epoch: int, plain: Buf, now: i64):
+    if typ == REC_HANDSHAKE:
+        mut hr := _readerof(plain)
+        until _rdleft(hr) >= _DT_HS_HEADER and not st.failed:
+            mtyp := _rd8(hr)
+            total := _rd24(hr)
+            mseq := _rd16(hr)
+            offset := _rd24(hr)
+            flen := _rd24(hr)
+            data := _rdbytes(hr, flen)
+            if hr.bad:
+                break
+            end
+            _dt_fragment(st, epoch, mtyp, mseq, total, offset, flen, data)
+        end
+        _dt_drain(st, now)
+        ret
+    end
+    if typ == REC_CHANGE_CIPHER_SPEC:
+        if plain.len == 1 and _bufat(plain, 0) == 1 and st.rx1.live:
+            st.rx_epoch = 1
+        end
+        ret
+    end
+    if typ == REC_ALERT:
+        if plain.len != 2 or (epoch == 0 and st.rx_epoch == 1):
+            ret
+        end
+        if _bufat(plain, 1) == 0:
+            st.closed = true
+            if not st.ready:
+                st.told = true
+                _dt_fail(st, "the other side closed the connection")
+            end
+            ret
+        end
+        if _bufat(plain, 0) == 2:
+            st.told = true
+            _dt_fail(st, "the other side refused the connection with an alert")
+        end
+        ret
+    end
+    if typ == REC_APPLICATION_DATA:
+        if st.ready and not st.closed and epoch == 1 and plain.len > 0 and
+            st.inbox.Len() < _DT_MAX_INBOX:
+            mut kept := _newbuf(plain.len)
+            _putbuf(kept, plain)
+            st.inbox.Push(kept)
+        end
+    end
+end
+
+func _dt_records(st &: DtlsState, dg: Reader, now: i64):
+    mut r := dg
+    until _rdleft(r) >= _DT_HEADER and not st.failed:
+        typ := _rd8(r)
+        version := _rd16(r)
+        epoch := _rd16(r)
+        mut seq := 0 as i64
+        repeat 6:
+            seq = (seq << (8 as i64)) | (_rd8(r) as i64)
+        end
+        length := _rd16(r)
+        body := _rdbytes(r, length)
+        if r.bad:
+            ret
+        end
+        if version != _DT_VERSION and version != _DT_VERSION10:
+            continue
+        end
+        if epoch > 1:
+            continue
+        end
+        if epoch == 1 and (not st.rx1.live or st.rx_epoch != 1):
+            continue
+        end
+        mut keys := st.rx0
+        if epoch != 0:
+            keys = st.rx1
+        end
+        if epoch == 1 and _dt_seen(keys, seq):
+            continue
+        end
+        mut plain := _newbuf(length + 1)
+        mut ok := true
+        if epoch == 0:
+            _putraw(plain, body.p, body.len)
+        else:
+            ok = _dt_open(keys, typ, epoch, seq, body, plain)
+        end
+        if ok and not plain.bad:
+            if epoch == 1:
+                _dt_mark(keys, seq)
+                st.rx1 = keys
+            end
+            _dt_deliver(st, typ, epoch, plain, now)
+        end
+        _buf_free(plain)
+    end
+end
+
+func _dt_tick(st &: DtlsState, now: i64): bool:
+    if st.failed:
+        ret false
+    end
+    if st.deadline == (0 as i64) or now < st.deadline:
+        ret true
+    end
+    st.tries++
+    if st.tries > _DT_MAX_RETRIES:
+        ret _dt_fail(st, "the other side stopped answering the handshake")
+    end
+    if not _dt_emit(st):
+        ret false
+    end
+    st.interval *= (2 as i64)
+    if st.interval > (_DT_TIMER_MAX as i64):
+        st.interval = _DT_TIMER_MAX as i64
+    end
+    st.deadline = now + st.interval
+    ret true
+end
+
+func _dt_feed(st &: DtlsState, dg: Reader, now: i64): bool:
+    st.resend = false
+    _dt_records(st, dg, now)
+    if st.failed:
+        if not st.told:
+            st.told = true
+            _dt_alert(st, 2, st.fail_kind == 1 ? 42 : 40)
+        end
+        ret false
+    end
+    if st.resend and st.flight.Len() > 0:
+        ret _dt_emit(st)
+    end
+    ret true
+end
+
+func _dt_kind(st: DtlsState): ErrorKind:
+    if st.fail_kind == 1:
+        ret ErrorKind.PermissionDenied
+    end
+    ret ErrorKind.Syntax
+end
+
+func _dt_key_len(profile: int): int:
+    if profile == SRTP_AES128_CM_SHA1_80:
+        ret 60
+    end
+    if profile == SRTP_AEAD_AES_128_GCM:
+        ret 56
+    end
+    if profile == SRTP_AEAD_AES_256_GCM:
+        ret 88
+    end
+    ret 0
+end
+
+func _dt_hold(v: Vector<u8>): Buf:
+    mut b := _newbuf(v.Len() + 1)
+    repeat v.Len() in i:
+        _put8(b, v.Get(i) as int)
+    end
+    ret b
+end
+
+func _dt_to_vector(b: Buf): Vector<u8>:
+    mut v := Vector {} as Vector<u8>
+    if b.len > 0:
+        v.Alloc(b.len)
+        mem.Copy(v.data as void*, b.p, b.len as u64)
+    end
+    ret v
+end
+
+func _dt_profile_ok(p: int): bool:
+    ret p == SRTP_AES128_CM_SHA1_80 or p == SRTP_AEAD_AES_128_GCM or p == SRTP_AEAD_AES_256_GCM
+end
+
+func _dt_setup(
+    st &: DtlsState, id: Identity, fingerprint: Vector<u8>, profiles: Vector<int>, server: bool
+) throw:
+    if not id.key.ok or id.key.pk_alg != PK_EC_P256 or id.cert.Len() == 0:
+        throw Error.New(ErrorKind.InvalidArgument, "the identity needs a P-256 certificate and key")
+    end
+    if fingerprint.Len() != SHA256_SIZE:
+        throw Error.New(
+            ErrorKind.InvalidArgument, "the fingerprint of the other side must be 32 bytes"
+        )
+    end
+    if profiles.Len() > 8:
+        throw Error.New(ErrorKind.OutOfRange, "offer at most 8 SRTP profiles")
+    end
+    repeat profiles.Len() in i:
+        if not _dt_profile_ok(profiles.Get(i)):
+            throw Error.New(ErrorKind.InvalidArgument, "that SRTP profile is not supported")
+        end
+    end
+
+    st.server = server
+    st.want_ems = true
+    st.cert = _newbuf(id.cert.Len())
+    repeat id.cert.Len() in i:
+        _put8(st.cert, id.cert.Get(i) as int)
+    end
+    st.key.pk_alg = id.key.pk_alg
+    st.key.ec_scalar = _newbuf(32)
+    _putraw(st.key.ec_scalar, id.key.ec_scalar.p, id.key.ec_scalar.len)
+    st.key.ok = true
+
+    st.want_print = _newbuf(SHA256_SIZE)
+    repeat fingerprint.Len() in i:
+        _put8(st.want_print, fingerprint.Get(i) as int)
+    end
+    st.offer = _newbuf(16)
+    repeat profiles.Len() in i:
+        _put16(st.offer, profiles.Get(i))
+    end
+
+    st.cookie_secret = _newbuf(32)
+    _putzeros(st.cookie_secret, 32)
+    crypto.RandomBytes(st.cookie_secret.p, 32)
+    st.crand = _newbuf(32)
+    st.srand = _newbuf(32)
+    st.cookie = _newbuf(32)
+    st.transcript = _newbuf(1024)
+    st.master = _newbuf(MASTER_SECRET_LEN)
+    st.shared = _newbuf(32)
+    st.ecpriv = _newbuf(32)
+    st.ecpub = _newbuf(65)
+    st.peer_cert = _newbuf(512)
+end

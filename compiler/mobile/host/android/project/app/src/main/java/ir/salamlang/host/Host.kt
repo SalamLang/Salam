@@ -10,6 +10,9 @@ object Host {
     @Volatile
     var resumed = false
 
+    @Volatile
+    var gamepads = false
+
     init {
         System.loadLibrary("salamapp")
     }

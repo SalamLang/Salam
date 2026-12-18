@@ -1241,9 +1241,14 @@ if want api; then
             case "$(uname -s 2>/dev/null)" in
             Linux | Darwin)
                 add_job script "api/$lang/public-flow" "tools/bash/test-api-public.sh" "$lang" "tests/$lang/api/public_flow.out"
+                add_job script "api/$lang/protobuf-flow" "tools/bash/test-api-protobuf.sh" "$lang" "tests/$lang/api/protobuf_flow.out"
+                add_job script "api/$lang/public-guard" "tools/bash/test-api-public-guard.sh" "$lang" "tests/$lang/api/public_guard_flow.out"
                 [ -d std/net/api ] && add_job script "api/$lang/programs" "tools/bash/test-api-programs.sh" "$lang" "tests/$lang/api/programs.out"
                 ;;
             esac
+        fi
+        if command -v curl >/dev/null 2>&1 && [ -d /proc/self ]; then
+            add_job script "api/$lang/memory" "tools/bash/test-api-rss.sh" "$lang" "tests/$lang/api/memory.out"
         fi
         [ -d std/net/api ] && add_job script "api/$lang/tools" "tools/bash/test-api-tools.sh" "$lang" "tests/$lang/api/tools.out"
         for f in tests/"$lang"/api/fix/*.out; do
@@ -1490,6 +1495,8 @@ collect_example_dir() {
                 skip="opens a modal window; set SALAM_TEST_INTERACTIVE=1 on a desktop session"
             elif [ -f "$base.posix" ] && [ "$HOST_OS" = windows ]; then
                 skip="needs a POSIX host"
+            elif [ -f "$base.linux" ] && [ "$HOST_OS" != linux ]; then
+                skip="needs a Linux host"
             elif [ -f "$base.x11" ] && ! x11_available; then
                 skip="needs an X server: set DISPLAY or install xvfb-run"
             elif [ -f "$base.alsa" ] && ! alsa_available; then

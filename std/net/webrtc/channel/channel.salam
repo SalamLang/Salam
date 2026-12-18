@@ -1,0 +1,855 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "net/webrtc/channel"
+@fa "کانال داده"
+package channel
+
+import mem
+import net.webrtc.sctp
+
+const _CONTROL := 50
+const _TEXT := 51
+const _BYTES := 53
+const _TEXT_EMPTY := 56
+const _BYTES_EMPTY := 57
+
+const _SAY_ACK := 2
+const _SAY_OPEN := 3
+const _PRIORITY := 256
+const _OPEN_SIZE := 12
+const _MAX_NAME := 1024
+const _MAX_ID := 65534
+
+const _FREE := 0
+const _WAIT := 1
+const _UP := 2
+const _SHUT := 3
+const _DEAD := 4
+
+@en "State"
+@fa "حالت"
+pub enum State:
+    @en "Connecting"
+    @fa "در‌حال‌اتصال"
+    Connecting
+    @en "Open"
+    @fa "باز"
+    Open
+    @en "Closing"
+    @fa "در‌حال‌بستن"
+    Closing
+    @en "Closed"
+    @fa "بسته‌شده"
+    Closed
+end
+
+@en "EventKind"
+@fa "نوع‌رویداد"
+pub enum EventKind:
+    @en "Nothing"
+    @fa "هیچ"
+    Nothing
+    @en "Opened"
+    @fa "باز‌شد"
+    Opened
+    @en "Text"
+    @fa "متن"
+    Text
+    @en "Bytes"
+    @fa "بایت‌ها"
+    Bytes
+    @en "Closed"
+    @fa "بسته‌شد"
+    Closed
+end
+
+@en "Event"
+@fa "رویداد"
+pub struct Event:
+    @en "kind"
+    @fa "نوع"
+    pub kind: EventKind = EventKind.Nothing
+    @en "channel"
+    @fa "کانال"
+    pub channel: int = -1
+    @en "data"
+    @fa "داده"
+    pub data: Vector<u8> = Vector {}
+
+    @en "AsText"
+    @fa "نوشته"
+    pub func AsText(): str:
+        ret _text_of(this.data, 0, this.data.Len())
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        this.data.Free()
+    end
+end
+
+@en "Channel"
+@fa "کانال"
+pub struct Channel:
+    @en "label"
+    @fa "برچسب"
+    pub label: str = ""
+    @en "protocol"
+    @fa "پروتکل"
+    pub protocol: str = ""
+    @en "ordered"
+    @fa "مرتب"
+    pub ordered: bool = true
+    @en "retransmits"
+    @fa "شمار بازفرستادن"
+    pub retransmits: int = -1
+    @en "lifetime"
+    @fa "عمر"
+    pub lifetime: int = -1
+    @en "negotiated"
+    @fa "توافقی"
+    pub negotiated: bool = false
+    @en "id"
+    @fa "شناسه"
+    pub id: int = -1
+end
+
+@en "Settings"
+@fa "تنظیمات"
+pub struct Settings:
+    @en "client"
+    @fa "کارخواه"
+    pub client: bool = true
+    @en "channels"
+    @fa "بیشینه کانال"
+    pub channels: int = 256
+    @en "peer_max_message"
+    @fa "بیشینه پیام همتا"
+    pub peer_max_message: int = 65536
+    @en "transport"
+    @fa "انتقال"
+    pub transport: sctp.Settings = sctp.Settings {}
+end
+
+struct Slot:
+    pub phase: int = _FREE
+    pub hidden: bool = false
+    pub owes: int = 0
+    pub want_reset: bool = false
+    pub in_done: bool = false
+    pub out_done: bool = false
+    pub label: str = ""
+    pub protocol: str = ""
+    pub ordered: bool = true
+    pub retransmits: int = -1
+    pub lifetime: int = -1
+    pub negotiated: bool = false
+end
+
+struct Core:
+    pub link: sctp.Association = sctp.Association {}
+    pub set: Settings = Settings {}
+    pub slots: Vector<Slot> = Vector {}
+    pub count: int = 0
+    pub owing: bool = false
+    pub up: bool = false
+    pub over: bool = false
+    pub events: Vector<Event> = Vector {}
+    pub events_at: int = 0
+end
+
+@en "Channels"
+@fa "کانال‌ها"
+pub struct Channels:
+    pub _core: Core = Core {}
+
+    @en "Connect"
+    @fa "وصل شدن"
+    pub func Connect(now: i64) throw:
+        mut c := this._core
+        try c.link.Connect(now)
+        this._core = c
+    end
+
+    @en "Feed"
+    @fa "دریافت"
+    pub func Feed(packet: Vector<u8>, now: i64):
+        mut c := this._core
+        c.link.Feed(packet, now)
+        _follow(c, now)
+        this._core = c
+    end
+
+    @en "Tick"
+    @fa "رسیدگی به زمان"
+    pub func Tick(now: i64):
+        mut c := this._core
+        c.link.Tick(now)
+        _follow(c, now)
+        this._core = c
+    end
+
+    @en "Deadline"
+    @fa "مهلت"
+    pub func Deadline(): i64:
+        ret this._core.link.Deadline()
+    end
+
+    @en "Poll"
+    @fa "برداشت"
+    pub func Poll(): Vector<u8>:
+        mut c := this._core
+        one := c.link.Poll()
+        this._core = c
+        ret one
+    end
+
+    @en "Open"
+    @fa "بازکردن"
+    pub func Open(channel: Channel, now: i64): int throw:
+        mut c := this._core
+        _follow(c, now)
+        this._core = c
+        id := try _open(c, channel, now)
+        this._core = c
+        ret id
+    end
+
+    @en "SendText"
+    @fa "فرستادن متن"
+    pub func SendText(id: int, text: str, now: i64) throw:
+        mut c := this._core
+        _follow(c, now)
+        this._core = c
+        mut data := Vector {} as Vector<u8>
+        defer data.Free()
+        _add_text(data, text)
+        try _send(c, id, data, true, now)
+        this._core = c
+    end
+
+    @en "SendBytes"
+    @fa "فرستادن بایت"
+    pub func SendBytes(id: int, data: Vector<u8>, now: i64) throw:
+        mut c := this._core
+        _follow(c, now)
+        this._core = c
+        try _send(c, id, data, false, now)
+        this._core = c
+    end
+
+    @en "Read"
+    @fa "خواندن"
+    pub func Read(now: i64): Event:
+        mut c := this._core
+        _follow(c, now)
+        one := _next(c, now)
+        this._core = c
+        ret one
+    end
+
+    @en "Close"
+    @fa "بستن"
+    pub func Close(id: int, now: i64):
+        mut c := this._core
+        if _has(c, id):
+            _shut(c, id)
+            _settle(c, now)
+        end
+        this._core = c
+    end
+
+    @en "Info"
+    @fa "مشخصات"
+    pub func Info(id: int): Channel throw:
+        if id < 0 or id >= this._core.slots.Len() or this._core.slots.Get(id).hidden:
+            throw Error.New(ErrorKind.OutOfRange, "there is no channel with that number")
+        end
+        s := this._core.slots.Get(id)
+        ret Channel {
+            label = s.label,
+            protocol = s.protocol,
+            ordered = s.ordered,
+            retransmits = s.retransmits,
+            lifetime = s.lifetime,
+            negotiated = s.negotiated,
+            id = id
+        }
+    end
+
+    @en "StateOf"
+    @fa "حالت کانال"
+    pub func StateOf(id: int): State:
+        if not _has(this._core, id) or this._core.over:
+            ret State.Closed
+        end
+        phase := this._core.slots.Get(id).phase
+        ret phase == _WAIT ? State.Connecting : (phase == _UP ? State.Open : State.Closing)
+    end
+
+    @en "Queued"
+    @fa "بایت های مانده"
+    pub func Queued(): int:
+        ret this._core.link.Queued()
+    end
+
+    @en "Status"
+    @fa "وضعیت"
+    pub func Status(): sctp.State:
+        ret this._core.link.Status()
+    end
+
+    @en "Reason"
+    @fa "علت خطا"
+    pub func Reason(): str:
+        ret this._core.link.Reason()
+    end
+
+    @en "Shutdown"
+    @fa "خاتمه دادن"
+    pub func Shutdown(now: i64):
+        mut c := this._core
+        c.link.Shutdown(now)
+        this._core = c
+    end
+
+    @en "Abort"
+    @fa "قطع"
+    pub func Abort():
+        mut c := this._core
+        c.link.Abort()
+        this._core = c
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        mut c := this._core
+        c.link.Free()
+        repeat c.slots.Len() in i:
+            _drop_names(c.slots.Get(i))
+        end
+        c.slots.Free()
+        repeat c.events.Len() - c.events_at in i:
+            mut one := c.events.Get(c.events_at + i)
+            one.Free()
+        end
+        c.events.Free()
+        this._core = Core {}
+    end
+end
+
+func _get16(d: Vector<u8>, at: int): int:
+    ret ((d.Get(at) as int) << 8) | (d.Get(at + 1) as int)
+end
+
+func _put16(out &: Vector<u8>, v: int):
+    out.Push(((v >> 8) & 255) as u8)
+    out.Push((v & 255) as u8)
+end
+
+func _add_text(out &: Vector<u8>, text: str):
+    p := text as void* as u8*
+    n := text.Len()
+    out.Reserve(out.Len() + n)
+    repeat n in i:
+        out.Push(p[i])
+    end
+end
+
+func _text_of(d: Vector<u8>, at: int, n: int): str:
+    raw := mem.AllocateZeroed((n + 1) as u64)
+    p := raw as u8*
+    repeat n in i:
+        p[i] = d.Get(at + i)
+    end
+    ret raw as str
+end
+
+func _is_text(d: Vector<u8>, at: int, n: int): bool:
+    mut i := 0
+    until i < n:
+        lead := d.Get(at + i) as int
+        more := lead < 0x80 ? 0 : (lead < 0xE0 ? 1 : (lead < 0xF0 ? 2 : 3))
+        if lead == 0 or (lead >= 0x80 and lead < 0xC2) or lead > 0xF4 or i + more >= n:
+            ret false
+        end
+        mut code := more == 0 ? lead : lead & (0x3F >> more)
+        repeat more in k:
+            next := d.Get(at + i + 1 + k) as int
+            if (next & 0xC0) != 0x80:
+                ret false
+            end
+            code = (code << 6) | (next & 0x3F)
+        end
+        if (more == 2 and code < 0x800) or (more == 3 and (code < 0x10000 or code > 0x10FFFF)) or
+            (code >= 0xD800 and code <= 0xDFFF):
+            ret false
+        end
+        i += more + 1
+    end
+    ret true
+end
+
+func _is_name(text: str): bool:
+    if text.Len() > _MAX_NAME:
+        ret false
+    end
+    mut d := Vector {} as Vector<u8>
+    _add_text(d, text)
+    good := _is_text(d, 0, d.Len())
+    d.Free()
+    ret good
+end
+
+func _keep_name(text: str): str:
+    if text.Len() == 0:
+        ret ""
+    end
+    mut d := Vector {} as Vector<u8>
+    _add_text(d, text)
+    own := _text_of(d, 0, d.Len())
+    d.Free()
+    ret own
+end
+
+func _drop_names(s: Slot):
+    if s.label.Len() > 0:
+        mem.Free(s.label as void*)
+    end
+    if s.protocol.Len() > 0:
+        mem.Free(s.protocol as void*)
+    end
+end
+
+func _has(c: Core, id: int): bool:
+    if id < 0 or id >= c.slots.Len():
+        ret false
+    end
+    phase := c.slots.Get(id).phase
+    ret phase != _FREE and phase != _DEAD
+end
+
+func _is_taken(c: Core, id: int): bool:
+    ret id < c.slots.Len() and c.slots.Get(id).phase != _FREE
+end
+
+func _place(c &: Core, id: int, s: Slot):
+    until c.slots.Len() <= id:
+        c.slots.Push(Slot {})
+    end
+    _drop_names(c.slots.Get(id))
+    c.slots.Set(id, s)
+    if not s.hidden:
+        c.count++
+    end
+    if s.owes != 0 or s.want_reset:
+        c.owing = true
+    end
+end
+
+func _tell(c &: Core, kind: EventKind, id: int):
+    c.events.Push(Event { kind = kind, channel = id })
+end
+
+func _finish(c &: Core, id: int, phase: int):
+    mut s := c.slots.Get(id)
+    s.phase = phase
+    s.owes = 0
+    s.want_reset = false
+    c.slots.Set(id, s)
+    if not s.hidden:
+        c.count--
+        _tell(c, EventKind.Closed, id)
+    end
+end
+
+func _shut(c &: Core, id: int):
+    mut s := c.slots.Get(id)
+    if s.phase == _SHUT:
+        ret
+    end
+    if s.phase == _WAIT and (not c.up or s.owes != 0):
+        _finish(c, id, _FREE)
+        ret
+    end
+    s.phase = _SHUT
+    s.owes = 0
+    s.want_reset = true
+    c.owing = true
+    c.slots.Set(id, s)
+end
+
+func _rise(c &: Core, id: int):
+    mut s := c.slots.Get(id)
+    s.phase = _UP
+    c.slots.Set(id, s)
+    _tell(c, EventKind.Opened, id)
+end
+
+func _open_message(s: Slot): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    limited := s.retransmits >= 0 or s.lifetime >= 0
+    value := s.retransmits >= 0 ? s.retransmits : (s.lifetime >= 0 ? s.lifetime : 0)
+    out.Push(_SAY_OPEN as u8)
+    out.Push(((s.ordered ? 0 : 0x80) | (limited ? (s.retransmits >= 0 ? 1 : 2) : 0)) as u8)
+    _put16(out, _PRIORITY)
+    _put16(out, value >> 16)
+    _put16(out, value & 0xFFFF)
+    _put16(out, s.label.Len())
+    _put16(out, s.protocol.Len())
+    _add_text(out, s.label)
+    _add_text(out, s.protocol)
+    ret out
+end
+
+func _say(c &: Core, id: int, s: Slot, now: i64): bool:
+    mut m := Vector {} as Vector<u8>
+    if s.owes == _SAY_OPEN:
+        m.Free()
+        m = _open_message(s)
+    else:
+        m.Push(_SAY_ACK as u8)
+    end
+    mut sent := true
+    try:
+        try c.link.Send(id, _CONTROL as u32, m, sctp.Delivery {}, now)
+    catch:
+        sent = false
+    end
+    m.Free()
+    ret sent
+end
+
+func _settle(c &: Core, now: i64):
+    if not c.owing or c.link.Status() != sctp.State.Connected:
+        ret
+    end
+    c.owing = false
+    repeat c.slots.Len() in id:
+        mut s := c.slots.Get(id)
+        if s.owes != 0:
+            if _say(c, id, s, now):
+                s.owes = 0
+            else:
+                c.owing = true
+            end
+            c.slots.Set(id, s)
+        end
+        if s.owes == 0 and s.want_reset:
+            mut refused := false
+            mut sent := true
+            try:
+                try c.link.ResetStream(id, now)
+            catch e:
+                sent = false
+                refused = e.kind == ErrorKind.Unsupported
+            end
+            if sent:
+                s.want_reset = false
+                c.slots.Set(id, s)
+            else refused:
+                _finish(c, id, _DEAD)
+            else:
+                c.owing = true
+            end
+        end
+    end
+end
+
+func _follow(c &: Core, now: i64):
+    if not c.up and c.link.Status() == sctp.State.Connected:
+        c.up = true
+        repeat c.slots.Len() in id:
+            if c.slots.Get(id).phase == _WAIT:
+                if id >= c.link.Streams():
+                    _finish(c, id, _DEAD)
+                else c.slots.Get(id).negotiated:
+                    _rise(c, id)
+                end
+            end
+        end
+    end
+    _settle(c, now)
+end
+
+func _open(c &: Core, channel: Channel, now: i64): int throw:
+    status := c.link.Status()
+    if status != sctp.State.New and status != sctp.State.Connecting and
+        status != sctp.State.Connected:
+        throw Error.New(ErrorKind.Unavailable, "the association has ended")
+    end
+    if not _is_name(channel.label) or not _is_name(channel.protocol):
+        throw Error.New(
+            ErrorKind.InvalidArgument, "a label or protocol is UTF-8 text of at most 1024 bytes"
+        )
+    end
+    if channel.retransmits >= 0 and channel.lifetime >= 0:
+        throw Error.New(ErrorKind.InvalidArgument, "set retransmits or lifetime, not both")
+    end
+    if c.count >= c.set.channels:
+        throw Error.New(ErrorKind.Unavailable, "there are too many channels")
+    end
+    streams := c.up ? c.link.Streams() : c.set.transport.streams
+    mut id := channel.id
+    if channel.negotiated:
+        if id < 0 or id >= streams or id > _MAX_ID:
+            throw Error.New(
+                ErrorKind.OutOfRange, "a negotiated channel needs a number below the stream count"
+            )
+        end
+        if _is_taken(c, id):
+            throw Error.New(ErrorKind.Unavailable, "that number is in use")
+        end
+    else:
+        id = c.set.client ? 0 : 1
+        until _is_taken(c, id):
+            id += 2
+        end
+        if id >= streams or id > _MAX_ID:
+            throw Error.New(ErrorKind.Unavailable, "every stream number is in use")
+        end
+    end
+    _place(
+        c,
+        id,
+        Slot {
+            phase = _WAIT,
+            owes = channel.negotiated ? 0 : _SAY_OPEN,
+            label = _keep_name(channel.label),
+            protocol = _keep_name(channel.protocol),
+            ordered = channel.ordered,
+            retransmits = channel.retransmits,
+            lifetime = channel.lifetime,
+            negotiated = channel.negotiated
+        }
+    )
+    if channel.negotiated and c.up:
+        _rise(c, id)
+    end
+    _settle(c, now)
+    ret id
+end
+
+func _send(c &: Core, id: int, data: Vector<u8>, is_text: bool, now: i64) throw:
+    if not _has(c, id) or c.slots.Get(id).phase != _UP or c.slots.Get(id).owes != 0:
+        throw Error.New(ErrorKind.Unavailable, "the channel is not open")
+    end
+    if data.Len() > c.set.peer_max_message:
+        throw Error.New(ErrorKind.OutOfRange, "the message is larger than the other side accepts")
+    end
+    s := c.slots.Get(id)
+    how := sctp.Delivery {
+        ordered = s.ordered, retransmits = s.retransmits, lifetime = s.lifetime
+    }
+    if data.Len() > 0:
+        try c.link.Send(id, (is_text ? _TEXT : _BYTES) as u32, data, how, now)
+        ret
+    end
+    mut zero := Vector {} as Vector<u8>
+    defer zero.Free()
+    zero.Push(0 as u8)
+    try c.link.Send(id, (is_text ? _TEXT_EMPTY : _BYTES_EMPTY) as u32, zero, how, now)
+end
+
+func _read_open(d: Vector<u8>, s &: Slot): bool:
+    if d.Len() < _OPEN_SIZE:
+        ret false
+    end
+    kind := d.Get(1) as int
+    label := _get16(d, 8)
+    protocol := _get16(d, 10)
+    if (kind & 0x7F) > 2 or label > _MAX_NAME or protocol > _MAX_NAME or d.Len() != _OPEN_SIZE +
+        label + protocol:
+        ret false
+    end
+    if not _is_text(d, _OPEN_SIZE, label) or not _is_text(d, _OPEN_SIZE + label, protocol):
+        ret false
+    end
+    high := _get16(d, 4)
+    value := high > 0x7FFF ? 0x7FFFFFFF : (high << 16) | _get16(d, 6)
+    s.ordered = (kind & 0x80) == 0
+    s.retransmits = (kind & 0x7F) == 1 ? value : -1
+    s.lifetime = (kind & 0x7F) == 2 ? value : -1
+    if label > 0:
+        s.label = _text_of(d, _OPEN_SIZE, label)
+    end
+    if protocol > 0:
+        s.protocol = _text_of(d, _OPEN_SIZE + label, protocol)
+    end
+    ret true
+end
+
+func _on_control(c &: Core, id: int, d: Vector<u8>):
+    kind := d.Get(0) as int
+    if kind == _SAY_ACK:
+        if _has(c, id) and c.slots.Get(id).phase == _WAIT and c.slots.Get(id).owes == 0:
+            _rise(c, id)
+        end
+        ret
+    end
+    if kind != _SAY_OPEN or (id < c.slots.Len() and c.slots.Get(id).phase == _DEAD):
+        ret
+    end
+    if _has(c, id):
+        old := c.slots.Get(id)
+        if old.phase != _SHUT or not old.in_done or old.want_reset:
+            _shut(c, id)
+            ret
+        end
+        _finish(c, id, _FREE)
+    end
+    mut s := Slot { phase = _UP, owes = _SAY_ACK }
+    if (id % 2 == 0) == c.set.client or id > _MAX_ID or c.count >= c.set.channels or
+        not _read_open(d, s):
+        _place(c, id, Slot { phase = _SHUT, hidden = true, want_reset = true })
+        ret
+    end
+    _place(c, id, s)
+    _tell(c, EventKind.Opened, id)
+end
+
+func _on_message(c &: Core, e: sctp.Event):
+    id := e.stream
+    kind := e.protocol as int
+    mut data := e.data
+    if kind == _CONTROL:
+        _on_control(c, id, data)
+        data.Free()
+        ret
+    end
+    is_text := kind == _TEXT or kind == _TEXT_EMPTY
+    if not _has(c, id) or not (is_text or kind == _BYTES or kind == _BYTES_EMPTY):
+        data.Free()
+        ret
+    end
+    if c.slots.Get(id).phase == _WAIT and c.slots.Get(id).owes == 0:
+        _rise(c, id)
+    end
+    if c.slots.Get(id).phase != _UP:
+        data.Free()
+        ret
+    end
+    if kind == _TEXT_EMPTY or kind == _BYTES_EMPTY:
+        data.Free()
+        data = Vector {} as Vector<u8>
+    end
+    c.events.Push(
+        Event { kind = is_text ? EventKind.Text : EventKind.Bytes, channel = id, data = data }
+    )
+end
+
+func _on_peer_reset(c &: Core, id: int):
+    if not _has(c, id):
+        ret
+    end
+    _shut(c, id)
+    mut s := c.slots.Get(id)
+    if s.phase != _SHUT:
+        ret
+    end
+    s.in_done = true
+    c.slots.Set(id, s)
+    if s.out_done:
+        _finish(c, id, _FREE)
+    end
+end
+
+func _on_my_reset(c &: Core, id: int, done: bool):
+    if not _has(c, id):
+        ret
+    end
+    mut s := c.slots.Get(id)
+    if s.phase != _SHUT or s.want_reset:
+        ret
+    end
+    if not done:
+        _finish(c, id, _DEAD)
+        ret
+    end
+    s.out_done = true
+    c.slots.Set(id, s)
+    if s.in_done:
+        _finish(c, id, _FREE)
+    end
+end
+
+func _take(c &: Core, e: sctp.Event):
+    if e.kind == sctp.EventKind.Message:
+        _on_message(c, e)
+    else e.kind == sctp.EventKind.PeerReset:
+        if e.stream >= 0:
+            _on_peer_reset(c, e.stream)
+        else:
+            repeat c.slots.Len() in id:
+                _on_peer_reset(c, id)
+            end
+        end
+    else:
+        _on_my_reset(c, e.stream, e.kind == sctp.EventKind.ResetDone)
+    end
+end
+
+func _end_all(c &: Core):
+    c.over = true
+    repeat c.slots.Len() in id:
+        if _has(c, id):
+            _finish(c, id, _FREE)
+        end
+    end
+end
+
+func _next(c &: Core, now: i64): Event:
+    mut more := true
+    until more and c.events_at >= c.events.Len():
+        e := c.link.Read()
+        if e.kind != sctp.EventKind.Nothing:
+            _take(c, e)
+        else not c.over and
+            (c.link.Status() == sctp.State.Closed or c.link.Status() == sctp.State.Failed):
+            _end_all(c)
+        else:
+            more = false
+        end
+    end
+    _settle(c, now)
+    if c.events_at >= c.events.Len():
+        ret Event {}
+    end
+    one := c.events.Get(c.events_at)
+    c.events_at++
+    if c.events_at == c.events.Len():
+        c.events.Clear()
+        c.events_at = 0
+    end
+    ret one
+end
+
+@en "NewChannels"
+@fa "کانال های تازه"
+pub func NewChannels(settings: Settings): Channels throw:
+    if settings.channels < 1 or settings.channels > 65535:
+        throw Error.New(ErrorKind.InvalidArgument, "a connection has 1 to 65535 channels")
+    end
+    if settings.peer_max_message < 1:
+        throw Error.New(ErrorKind.InvalidArgument, "the other side must accept at least 1 byte")
+    end
+    mut all := Channels {}
+    mut c := all._core
+    c.link = try sctp.NewAssociation(settings.transport)
+    c.set = settings
+    all._core = c
+    ret all
+end

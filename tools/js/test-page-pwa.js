@@ -253,6 +253,18 @@ const record = (page) =>
     KEY,
   );
 
+function fill() {
+  let size = 1000000;
+  let n = Date.now();
+  while (size > 0) {
+    try {
+      localStorage.setItem("filler" + n++, "y".repeat(size));
+    } catch (e) {
+      size = Math.floor(size / 2);
+    }
+  }
+}
+
 async function storage(browser, site) {
   site.dir = "one";
   const context = await browser.newContext({ serviceWorkers: "block" });
@@ -363,17 +375,7 @@ async function storage(browser, site) {
   check("also after a reload", await until(page, "line", "none"));
 
   await page.goto(site.base + "/icon-that-is-not-there.png");
-  await page.evaluate(() => {
-    let size = 1000000;
-    let n = 0;
-    while (size > 0) {
-      try {
-        localStorage.setItem("filler" + n++, "y".repeat(size));
-      } catch (e) {
-        size = Math.floor(size / 2);
-      }
-    }
-  });
+  await page.evaluate(fill);
   await page.goto(site.base + "/");
   await page.click("#small");
   check("a full localStorage is no limit", await until(page, "line", "5 saved"));
@@ -381,6 +383,33 @@ async function storage(browser, site) {
   await until(page, "kept", "kept");
   await page.reload();
   check("the file survives", await until(page, "line", "5"));
+
+  await page.evaluate(
+    (name) =>
+      new Promise((done) => {
+        window.__salam_store.removeItem(name);
+        window.__salam_store.flush(done);
+      }),
+    FILE,
+  );
+  await page.goto(site.base + "/icon-that-is-not-there.png");
+  await page.evaluate((name) => {
+    const first = Object.keys(localStorage).find((k) => k.startsWith("filler"));
+    localStorage.removeItem(first);
+    localStorage.setItem(name, "older");
+  }, FILE);
+  await page.evaluate(fill);
+  await page.goto(site.base + "/");
+  check("the older small file is there", await until(page, "line", "5"));
+  await page.click("#big");
+  await page.click("#flush");
+  await until(page, "kept", "kept");
+  await page.reload();
+  check(
+    "a big file replaces it in a full localStorage",
+    await until(page, "line", "600000"),
+    await text(page, "line"),
+  );
   await context.close();
 }
 

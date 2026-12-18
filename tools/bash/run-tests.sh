@@ -1239,7 +1239,10 @@ if want api; then
         done
         if command -v curl >/dev/null 2>&1; then
             case "$(uname -s 2>/dev/null)" in
-            Linux | Darwin) add_job script "api/$lang/public-flow" "tools/bash/test-api-public.sh" "$lang" "tests/$lang/api/public_flow.out" ;;
+            Linux | Darwin)
+                add_job script "api/$lang/public-flow" "tools/bash/test-api-public.sh" "$lang" "tests/$lang/api/public_flow.out"
+                add_job script "api/$lang/public-guard" "tools/bash/test-api-public-guard.sh" "$lang" "tests/$lang/api/public_guard_flow.out"
+                ;;
             esac
         fi
         [ -d std/net/api ] && add_job script "api/$lang/tools" "tools/bash/test-api-tools.sh" "$lang" "tests/$lang/api/tools.out"

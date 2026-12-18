@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `crypto.HashPasswordRounds(password, rounds)` hashes with a number of PBKDF2 rounds you choose, `PasswordRounds(encoded)` reads it back and `NeedsRehash(encoded)` is true for a hash with fewer than `RecommendedPasswordRounds` (600000) rounds, so a program can upgrade a hash after a successful login. Old hashes keep verifying. `HashPassword` still uses 1000 rounds until the PBKDF2 loop is fast enough for 600000 per login. Part of #5866.
 - Device packages with one shape on every system: `IsSupported()` says whether the target has a backend, and other targets build and report no support. None of them has been tried on real phones or boards yet, so please report what you see.
   - `device.camera` (live frames) on Android, iOS, Linux and the web, and `device.sound` (microphone and playback) on Android, iOS and Linux.
   - `device.ble` (connect, read, write, subscribe) on Android, iOS and Linux.
@@ -111,6 +112,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A page server (`web = "ssr"`) no longer names the compiler version in `Server` and `X-Powered-By` (both say `Salam`), and adds the headers listed in `public/_headers` (`Name: value` per line) to pages, static files and 404 answers, so a project can carry HSTS, CSP and the like. The file is not served. `net.ssr` has `SetHeaders` and `LoadHeaders` for the same. Part of #5934.
+- A page server (`web = "ssr"`) serves static files under `/assets/` and files with a content hash in the name (such as `index.1a2b3c4d5e.js`) with `Cache-Control: public, max-age=31536000, immutable`; other files still revalidate. Part of #5941.
+- A page server (`web = "ssr"`) answers the trailing slash redirect with `301` instead of `302`, in both modes of `trailing slash`, so search engines keep one address. Redirects that page code asks for stay `302`. Part of #5940.
 - A text constant given with `-d` or `--const` works as the value of a style property, such as `direction = SITE_DIR`. Before, only an expression with it was accepted, and the plain name was an error.
 - JavaScript output keeps the parentheses around an operand that is itself an expression: the shift count in `v >> (c ? 1 : 2)` and `v <<= c ? 1 : 2`, a 64-bit remainder in `w * (w % 7)`, a ternary that is cast to `bool` or from a `bool` or `uchar`, a 64-bit loop step, the argument of `concat`, and the operands of host calls such as `strcmp`. Before, these gave wrong results with no error (`1000 >> (n == 2 ? 1 : 2)` gave 2, not 250) or stopped the script.
 - `salam build --emit-c` no longer looks for, downloads or compiles the C libraries a program links, since it only writes C files. This stopped an Android app with SQLite from building on Windows.

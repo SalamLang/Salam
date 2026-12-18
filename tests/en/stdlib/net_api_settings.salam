@@ -1,0 +1,372 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import net.api
+import net.http
+import net.router
+import net.mime
+import net.tcp
+import compress
+import ctx
+import env
+import mem
+import os
+import filepath
+import str
+import sync
+
+mut ready_flag := false
+
+struct UserRef:
+    pub id: int
+end
+
+struct NewUser:
+    pub name: str
+    pub age: int = 18
+    pub admin: bool = false
+end
+
+struct UserView:
+    pub id: int
+    pub name: str
+    pub age: int = 0
+end
+
+struct Avatar:
+    pub title: str = ""
+    pub file: api.Upload = api.Upload {}
+end
+
+struct Config:
+    pub database_url: str = ""
+    pub port: int = 8080
+    pub debug: bool = false
+    pub hosts: Vector<str> = Vector {}
+end
+
+struct Strict:
+    pub secret: str
+    pub port: int = 0
+end
+
+func get_user(req: api.Request): UserView throw:
+    mut args := UserRef { id = 0 }
+    try api.Read(req, args, "id")
+    ret UserView { id = args.id, name = "Sara", age = 30 }
+end
+
+func list_users(_req: api.Request): api.Page<UserView>:
+    mut page := api.Page<UserView> { total = 2 }
+    page.items.Push(UserView { id = 1, name = "Sara, \"S\"", age = 30 })
+    page.items.Push(UserView { id = 2, name = "Ali", age = 25 })
+    ret page
+end
+
+func create_user(req: api.Request): UserView throw:
+    mut args := NewUser { name = "" }
+    try api.Read(req, args, "name")
+    req.SetStatus(201)
+    mut age := args.age
+    if args.admin: age += 1000 end
+    ret UserView { id = 7, name = args.name, age = age }
+end
+
+func big(_req: api.Request): Vector<UserView>:
+    mut out := Vector {} as Vector<UserView>
+    repeat 60 in i:
+        out.Push(UserView { id = i, name = "a fairly long name to compress", age = i })
+    end
+    ret out
+end
+
+func upload(req: api.Request): str throw:
+    mut args := Avatar {}
+    try api.Read(req, args, "")
+    p := filepath.Join(os.TempDir(), "salam_net_api_upload_en.txt")
+    saved := if args.file.Save(p): "saved" else: "not saved" end
+    os.Remove(p)
+    same := if (args.file.Bytes() as i64) == args.file.data: "bytes" else: "no bytes" end
+    ret args.title + " " + args.file.filename + " " + args.file.content_type + " " + args.file.size + " " + args.file.Text() + " " + saved + " " + same
+end
+
+func slow(req: api.Request): str:
+    cx := req.Context()
+    _done := ctx.Wait(cx, 2000 as i64)
+    sync.SleepMs(20)
+    ret "late"
+end
+
+func w_get_user(h: i64):
+    req := api.Begin(h, "GET", "/users/:id")
+    try:
+        r := get_user(req)
+        api.Send(req, r)
+    catch e:
+        api.WriteProblem(req, api.ProblemOf(req, e, false))
+    end
+    api.End(req)
+end
+
+func w_list_users(h: i64):
+    req := api.Begin(h, "GET", "/users")
+    api.Send(req, list_users(req))
+    api.End(req)
+end
+
+func w_create_user(h: i64):
+    req := api.Begin(h, "POST", "/users")
+    try:
+        r := create_user(req)
+        api.Send(req, r)
+    catch e:
+        api.WriteProblem(req, api.ProblemOf(req, e, false))
+    end
+    api.End(req)
+end
+
+func w_big(h: i64):
+    req := api.Begin(h, "GET", "/big")
+    api.Send(req, big(req))
+    api.End(req)
+end
+
+func w_upload(h: i64):
+    req := api.Begin(h, "POST", "/avatar")
+    try:
+        r := upload(req)
+        api.Send(req, r)
+    catch e:
+        api.WriteProblem(req, api.ProblemOf(req, e, false))
+    end
+    api.End(req)
+end
+
+func w_slow(h: i64):
+    req := api.Begin(h, "GET", "/slow")
+    api.Send(req, slow(req))
+    api.End(req)
+end
+
+func hex(s: str): str:
+    digits := "0123456789abcdef"
+    mut b := str.NewBuilder()
+    p := s as u8*
+    repeat s.Len() in i:
+        c := p[i] as int
+        str.BufAppendChar(b, (digits as u8*)[c / 16] as int)
+        str.BufAppendChar(b, (digits as u8*)[c % 16] as int)
+    end
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret out
+end
+
+func show(r: http.Response, label: str, binary: bool):
+    println label, http.Status(r), http.GetHeader(r, "Content-Type"), http.GetHeader(r, "Content-Encoding"), http.GetHeader(r, "ETag").Len() > 0, http.GetHeader(r, "Location"), http.GetHeader(r, "Vary")
+    body := http.Body(r)
+    if body.Len() > 2000:
+        println "body bytes", body.Len()
+    else body.Len() > 0:
+        if binary:
+            println hex(body)
+        else body.Includes("\r"):
+            println str.Replace(body, "\r\n", "|")
+        else:
+            println body
+        end
+    end
+end
+
+func call(port: int, method: str, path: str, names: Vector<str>, vals: Vector<str>, body: str, binary: bool):
+    mut headers := http.NewHeaders()
+    repeat names.Len() in i:
+        headers.Put(names.Get(i), vals.Get(i))
+    end
+    r := http.Request(method, "http://127.0.0.1:" + port + path, headers, body)
+    show(r, method + " " + path, binary)
+    http.FreeResponse(r)
+    headers.Free()
+end
+
+func h1(name: str, value: str): Vector<str>:
+    mut v := Vector {} as Vector<str>
+    v.Push(name)
+    v.Push(value)
+    ret v
+end
+
+func keys(v: Vector<str>): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    mut i := 0
+    until i < v.Len():
+        out.Push(v.Get(i))
+        i += 2
+    end
+    ret out
+end
+
+func values(v: Vector<str>): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    mut i := 1
+    until i < v.Len():
+        out.Push(v.Get(i))
+        i += 2
+    end
+    ret out
+end
+
+func send(port: int, method: str, path: str, hv: Vector<str>, body: str, binary: bool):
+    call(port, method, path, keys(hv), values(hv), body, binary)
+end
+
+func raw_gzip(port: int, body: str):
+    mut z := compress.GzipCompressStr(body)
+    c := tcp.Dial("127.0.0.1", port)
+    head := "POST /api/users HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: " + z.len + "\r\n\r\n"
+    _w1 := tcp.Write(c, head)
+    _w2 := tcp.WriteBytes(c, z.data, z.len)
+    compress.BufFree(z)
+    mut got := ""
+    mut part := tcp.Read(c, 4096)
+    until part.Len() > 0:
+        got += part
+        part = tcp.Read(c, 4096)
+    end
+    tcp.Close(c)
+    at := got.Find("\r\n\r\n")
+    println "POST /users gzip body", got.Substr(9, 3)
+    println got.Substr(at + 4, got.Len() - at - 4)
+end
+
+func multipart(port: int, title: str, filename: str, content: str):
+    mut w := mime.NewMultipartWriter()
+    mime.WriteField(w, "title", title)
+    mime.WriteFileStr(w, "file", filename, "text/plain", content)
+    buf := mime.CloseWriter(w)
+    body := mem.Allocate((buf.len + 1) as u64)
+    mem.Copy(body, buf.data, buf.len as u64)
+    (body as u8*)[buf.len] = 0 as u8
+    send(port, "POST", "/api/avatar", h1("Content-Type", mime.ContentTypeHeader(w)), body as str, false)
+end
+
+func main:
+    mut s := api.Settings { request_id = false, access_log = false, timeout = "300ms" }
+    s.errors.log = false
+    s.formats.Push("msgpack")
+    s.formats.Push("xml")
+    s.formats.Push("csv")
+    s.formats.Push("form")
+    s.upload_limit = "16"
+    s.ops.metrics = "/_metrics"
+    api.Configure(s)
+    mut r := router.NewRouter()
+    router.Get(r, api.JoinPrefix("/api/", "/users/:id"), w_get_user)
+    router.Get(r, api.JoinPrefix("/api", "users"), w_list_users)
+    router.Post(r, api.JoinPrefix("/api", "/users"), w_create_user)
+    router.Get(r, api.JoinPrefix("/api", "/big"), w_big)
+    router.Post(r, api.JoinPrefix("/api", "/avatar"), w_upload)
+    router.Get(r, api.JoinPrefix("/api", "/slow"), w_slow)
+    api.TrailingSlash(r)
+    api.MountOps(r, (): ret ready_flag end)
+    api.MountDocs(r, "/_docs", `{"openapi":"3.0.3","info":{"title":"Shop","version":"1"},"paths":{}}`)
+    println api.JoinPrefix("", "/"), api.JoinPrefix("/api", "/"), api.JoinPrefix("api", "/x")
+    mut srv := http.NewServer(0)
+    http.Use(srv, r)
+    port := http.RunBackgroundPort(srv)
+    none := Vector {} as Vector<str>
+    send(port, "GET", "/api/users/12", none, "", false)
+    send(port, "GET", "/api/users/", none, "", false)
+    send(port, "GET", "/api/users/12", h1("Accept", "application/xml"), "", false)
+    send(port, "GET", "/api/users/12", h1("Accept", "application/msgpack;q=0.9, application/json;q=0.5"), "", true)
+    send(port, "GET", "/api/users/12", h1("Accept", "text/html"), "", false)
+    send(port, "GET", "/api/users/12", h1("Accept", "text/*;q=0.2, */*;q=0.1"), "", false)
+    send(port, "GET", "/api/users", h1("Accept", "text/csv"), "", false)
+    send(port, "GET", "/api/users/12", h1("Accept", "text/csv"), "", false)
+    send(port, "POST", "/api/users", h1("Content-Type", "application/xml"), "<user><name>Sara</name><age>41</age><admin>true</admin></user>", false)
+    send(port, "POST", "/api/users", h1("Content-Type", "application/xml"), "<user><name>Sara</name><age>old</age></user>", false)
+    send(port, "POST", "/api/users", h1("Content-Type", "application/msgpack"), "\x82\xa4name\xa4Sara\xa3age\x16", false)
+    send(port, "POST", "/api/users", h1("Content-Type", "application/msgpack"), "\x82\xa4name\xa4Sara\xa3age\xd3\xff\xff\xff\xff\xff\xff\xff\xff", false)
+    send(port, "POST", "/api/users", h1("Content-Type", "application/x-www-form-urlencoded"), "name=Ali&age=33", false)
+    send(port, "POST", "/api/users", h1("Content-Type", "text/plain"), "hi", false)
+    send(port, "POST", "/api/users", h1("Content-Encoding", "rot13"), `{"name":"x"}`, false)
+    raw_gzip(port, `{"name":"Zip","age":5}`)
+    send(port, "GET", "/api/big", h1("Accept-Encoding", "gzip"), "", true)
+    mut tag := ""
+    mut h := http.NewHeaders()
+    r1 := http.Request("GET", "http://127.0.0.1:" + port + "/api/users/12", h, "")
+    tag = http.GetHeader(r1, "ETag")
+    println "etag weak", tag.StartsWith("W/\"")
+    send(port, "GET", "/api/users/12", h1("If-None-Match", tag), "", false)
+    send(port, "GET", "/api/users/12", h1("If-None-Match", "\"other\", " + tag), "", false)
+    send(port, "GET", "/api/users/13", h1("If-None-Match", tag), "", false)
+    http.FreeResponse(r1)
+    h.Free()
+    multipart(port, "me", "a.txt", "hello")
+    multipart(port, "me", "b.txt", "this file is much too large")
+    send(port, "POST", "/api/avatar", h1("Content-Type", "application/json"), `{"file":{"filename":"x","size":4,"data":4096}}`, false)
+    send(port, "GET", "/api/slow", none, "", false)
+    send(port, "GET", "/_health", none, "", false)
+    send(port, "GET", "/_ready", none, "", false)
+    ready_flag = true
+    send(port, "GET", "/_ready", none, "", false)
+    d := http.Get("http://127.0.0.1:" + port + "/_docs")
+    println "docs", http.Status(d), http.GetHeader(d, "Content-Type"), http.Body(d).Includes("Shop")
+    http.FreeResponse(d)
+    send(port, "GET", "/_docs/openapi.json", none, "", false)
+    m := http.Get("http://127.0.0.1:" + port + "/_metrics")
+    println "metrics", http.Status(m), http.GetHeader(m, "Content-Type")
+    lines := http.Body(m).Split("\n")
+    each l in lines:
+        if l.StartsWith("api_requests_total") or l.StartsWith("api_errors_total") or l.StartsWith("# TYPE") or (l.StartsWith("api_request_duration_seconds_count") and l.Includes("/users/:id\"")):
+            println l
+        end
+    end
+    http.FreeResponse(m)
+    println "metrics text", api.MetricsText().Includes("api_requests_total")
+    mut s2 := api.Settings { request_id = false, access_log = false, trailing_slash = "redirect" }
+    s2.compression.encodings.Push("gzip")
+    s2.compression.min_size = "10kb"
+    s2.output.keys = "camel"
+    api.Configure(s2)
+    mut r2 := router.NewRouter()
+    router.Get(r2, "/users", w_list_users)
+    router.Get(r2, "/big", w_big)
+    api.TrailingSlash(r2)
+    mut srv2 := http.NewServer(0)
+    http.Use(srv2, r2)
+    port2 := http.RunBackgroundPort(srv2)
+    send(port2, "GET", "/users/?a=1", none, "", false)
+    send(port2, "GET", "/big", h1("Accept-Encoding", "br, gzip"), "", true)
+    env.Set("SHOPX_DATABASE_URL", "postgres://db")
+    env.Set("SHOPX_PORT", "9090")
+    env.Set("SHOPX_DEBUG", "true")
+    env.Set("SHOPX_HOSTS", "a.example, b.example")
+    mut cfg := Config {}
+    try:
+        api.ConfigFromEnv("SHOPX_", cfg, "")
+        println "config", cfg.database_url, cfg.port, cfg.debug, cfg.hosts.Len(), cfg.hosts.Get(1)
+    catch e:
+        println "config failed", e.message
+    end
+    env.Set("SHOPY_PORT", "many")
+    mut st := Strict { secret = "" }
+    try:
+        api.ConfigFromEnv("SHOPY_", st, "secret")
+        println "strict passed"
+    catch e:
+        println e.message
+    end
+end

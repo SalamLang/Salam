@@ -1,0 +1,121 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package apk
+
+import compress
+import str
+
+struct Zip:
+    pub body: compress.ByteBuf = compress.ByteBuf {}
+    pub central: compress.ByteBuf = compress.ByteBuf {}
+    pub count: int = 0
+    pub v1: bool = false
+    pub sha1: bool = false
+    pub names: Vector<str> = Vector {}
+    pub digests: Vector<str> = Vector {}
+end
+
+func NewZip(): Zip:
+    ret Zip { body = compress.NewByteBufCap(4096), central = compress.NewByteBufCap(1024) }
+end
+
+func ZipAdd(z &: Zip, name: str, data: compress.ByteBuf, deflate: bool):
+    crc := compress.CRC32(data.data, data.len) as int
+    if z.v1:
+        z.names.Push(name)
+        z.digests.Push(b64(z.sha1 ? sha1_of(data) : Sha256(data)))
+    end
+    mut packed := data
+    mut method := 0
+    if deflate:
+        packed = compress.RawDeflate(data.data, data.len)
+        method = 8
+    end
+    offset := z.body.len
+    mut pad := 0
+    if method == 0:
+        pad = (4 - (offset + 30 + name.Len()) % 4) % 4
+    end
+    Put32(z.body, 0x04034b50)
+    zip_common(z.body, method, crc, packed.len, data.len, name)
+    Put16(z.body, pad)
+    PutStr(z.body, name)
+    repeat pad:
+        Put8(z.body, 0)
+    end
+    PutBuf(z.body, packed)
+
+    Put32(z.central, 0x02014b50)
+    Put16(z.central, 20)
+    zip_common(z.central, method, crc, packed.len, data.len, name)
+    Put16(z.central, 0)
+    Put16(z.central, 0)
+    Put16(z.central, 0)
+    Put16(z.central, 0)
+    Put32(z.central, 0)
+    Put32(z.central, offset)
+    PutStr(z.central, name)
+    z.count++
+    if deflate:
+        compress.BufFree(packed)
+    end
+end
+
+func zip_common(b &: compress.ByteBuf, method: int, crc: int, packed: int, size: int, name: str):
+    Put16(b, 20)
+    Put16(b, 0x0800)
+    Put16(b, method)
+    Put16(b, 0x0821)
+    Put16(b, 0x0221)
+    Put32(b, crc)
+    Put32(b, packed)
+    Put32(b, size)
+    Put16(b, str.Len(name))
+end
+
+func ZipEnd(z: Zip, central_offset: int): compress.ByteBuf:
+    if z.count >= 65535:
+        Fail("too many files for an APK (the limit is 65534)")
+    end
+    mut out := compress.NewByteBufCap(32)
+    Put32(out, 0x06054b50)
+    Put16(out, 0)
+    Put16(out, 0)
+    Put16(out, z.count)
+    Put16(out, z.count)
+    Put32(out, z.central.len)
+    Put32(out, central_offset)
+    Put16(out, 0)
+    ret out
+end
+
+func read32(b: compress.ByteBuf, at: int): int:
+    ret At(b, at) | (At(b, at + 1) << 8) | (At(b, at + 2) << 16) | (At(b, at + 3) << 24)
+end
+
+func JoinZips(first: Zip, second: Zip): Zip:
+    mut out := NewZip()
+    PutBuf(out.body, first.body)
+    PutBuf(out.body, second.body)
+    PutBuf(out.central, first.central)
+    start := out.central.len
+    PutBuf(out.central, second.central)
+    mut at := start
+    until at < out.central.len:
+        Patch32(out.central, at + 42, read32(out.central, at + 42) + first.body.len)
+        at += 46 + (At(out.central, at + 28) | (At(out.central, at + 29) << 8))
+    end
+    out.count = first.count + second.count
+    ret out
+end

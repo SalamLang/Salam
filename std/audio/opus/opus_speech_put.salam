@@ -1,0 +1,234 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed factor Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package opus
+
+func _lag_low_put(ec &: _RangeCoder, fs: int, v: int):
+    if fs == 16:
+        _ec_put_icdf(ec, v, _UNIFORM8, 0, 8)
+    else fs == 12:
+        _ec_put_icdf(ec, v, _UNIFORM6, 0, 8)
+    else:
+        _ec_put_icdf(ec, v, _UNIFORM4, 0, 8)
+    end
+end
+
+func _contour_put(v &: _Speech, ec &: _RangeCoder, contour: int):
+    if v.subframes == 4:
+        if v.fs == 8:
+            _ec_put_icdf(ec, contour, _CONTOUR_NB_ICDF, 0, 8)
+        else:
+            _ec_put_icdf(ec, contour, _CONTOUR_ICDF, 0, 8)
+        end
+    else v.fs == 8:
+        _ec_put_icdf(ec, contour, _CONTOUR_10_NB_ICDF, 0, 8)
+    else:
+        _ec_put_icdf(ec, contour, _CONTOUR_10_ICDF, 0, 8)
+    end
+end
+
+func _pitch_put(v &: _Speech, ec &: _RangeCoder, p: int*, o: int, coding: int):
+    lag := p[o + _I_LAG]
+    mut whole := true
+    if coding == 2 and v.code_kind == 2:
+        d := lag - v.code_lag
+        whole = d < -8 or d > 11
+        _ec_put_icdf(ec, whole ? 0 : d + 9, _LAG_DELTA_ICDF, 0, 8)
+    end
+    if whole:
+        half := v.fs >> 1
+        _ec_put_icdf(ec, lag / half, _LAG_ICDF, 0, 8)
+        _lag_low_put(ec, v.fs, lag % half)
+    end
+    v.code_lag = lag
+    _contour_put(v, ec, p[o + _I_CONTOUR])
+    period := p[o + _I_PERIOD]
+    _ec_put_icdf(ec, period, _LTP_PER_ICDF, 0, 8)
+    repeat v.subframes in k:
+        _ec_put_icdf(ec, p[o + _I_LTP + k], _LTP_GAIN_ICDF, _LTP_GAIN_AT[period], 8)
+    end
+    if coding == 0:
+        _ec_put_icdf(ec, p[o + _I_SCALE], _LTP_SCALE_ICDF, 0, 8)
+    end
+end
+
+func _lsf_put(v &: _Speech, b &: _Bench, ec &: _RangeCoder, p: int*, o: int):
+    wide := v.order == 16
+    first := p[o + _I_LSF]
+    row := (p[o + _I_KIND] >> 1) * 32
+    if wide:
+        _ec_put_icdf(ec, first, _NLSF_ICDF_WB, row, 8)
+    else:
+        _ec_put_icdf(ec, first, _NLSF_ICDF_NB, row, 8)
+    end
+    _nlsf_unpack(b.lsf, first, v.order)
+    repeat v.order in i:
+        x := p[o + _I_LSF + 1 + i]
+        s := _iclamp(x, -4, 4) + 4
+        if wide:
+            _ec_put_icdf(ec, s, _NLSF_RES_ICDF_WB, b.lsf.select[i], 8)
+        else:
+            _ec_put_icdf(ec, s, _NLSF_RES_ICDF_NB, b.lsf.select[i], 8)
+        end
+        if x >= 4 or x <= -4:
+            _ec_put_icdf(ec, _iabs(x) - 4, _NLSF_EXT_ICDF, 0, 8)
+        end
+    end
+end
+
+func _indices_put(v &: _Speech, b &: _Bench, ec &: _RangeCoder, p: int*, o: int, spare: bool, coding: int):
+    kind := p[o + _I_KIND]
+    t := 2 * kind + p[o + _I_OFFSET]
+    if spare or t >= 2:
+        _ec_put_icdf(ec, t - 2, _TYPE_ICDF, 0, 8)
+    else:
+        _ec_put_icdf(ec, t, _TYPE_QUIET_ICDF, 0, 8)
+    end
+    gain := p[o + _I_GAIN]
+    if coding == 2:
+        _ec_put_icdf(ec, gain, _DELTA_GAIN_ICDF, 0, 8)
+    else:
+        _ec_put_icdf(ec, gain >> 3, _GAIN_ICDF, kind * 8, 8)
+        _ec_put_icdf(ec, gain & 7, _UNIFORM8, 0, 8)
+    end
+    repeat 1 to v.subframes - 1 in i:
+        _ec_put_icdf(ec, p[o + _I_GAIN + i], _DELTA_GAIN_ICDF, 0, 8)
+    end
+    _lsf_put(v, b, ec, p, o)
+    if v.subframes == 4:
+        _ec_put_icdf(ec, p[o + _I_INTERP], _INTERP_ICDF, 0, 8)
+    end
+    if kind == 2:
+        _pitch_put(v, ec, p, o, coding)
+    end
+    v.code_kind = kind
+    _ec_put_icdf(ec, p[o + _I_SEED], _UNIFORM4, 0, 8)
+end
+
+func _tree_put(ec &: _RangeCoder, p: int*, at: int, size: int, total: int):
+    if size == 1 or total == 0:
+        ret
+    end
+    half := size >> 1
+    mut left := 0
+    repeat half in i:
+        left += p[at + i]
+    end
+    row := _SHELL_AT[total]
+    if size == 16:
+        _ec_put_icdf(ec, left, _SHELL3, row, 8)
+    else size == 8:
+        _ec_put_icdf(ec, left, _SHELL2, row, 8)
+    else size == 4:
+        _ec_put_icdf(ec, left, _SHELL1, row, 8)
+    else:
+        _ec_put_icdf(ec, left, _SHELL0, row, 8)
+    end
+    _tree_put(ec, p, at, half, left)
+    _tree_put(ec, p, at + half, half, total - left)
+end
+
+func _tree_fits(p: int*, at: int, size: int, total &: int): bool:
+    mut sum := 0
+    mut fits := true
+    if size == 1:
+        sum = p[at]
+    else:
+        half := size >> 1
+        mut left := 0
+        mut right := 0
+        fits = _tree_fits(p, at, half, left) and _tree_fits(p, at + half, half, right)
+        sum = left + right
+        most := size == 16 ? 16 : (size == 8 ? 12 : (size == 4 ? 10 : 8))
+        fits = fits and sum <= most
+    end
+    total = sum
+    ret fits
+end
+
+func _pulse_level(b &: _Bench, kind: int, blocks: int): int:
+    mut least := 2147483647
+    mut level := 0
+    repeat 9 in k:
+        mut bits := _RATE_COST[(kind >> 1) * 9 + k]
+        repeat blocks in i:
+            bits += _PULSES_COST[k * 18 + (b.shifts[i] > 0 ? 17 : b.sums[i])]
+        end
+        if bits < least:
+            least = bits
+            level = k
+        end
+    end
+    ret level
+end
+
+func _pulses_put(b &: _Bench, ec &: _RangeCoder, kind: int, offset: int, p: int*, at: int, n: int):
+    blocks := (n + 15) >> 4
+    size := b.wide
+    repeat blocks * 16 in i:
+        if i >= n:
+            p[at + i] = 0
+        end
+        size[i] = _iabs(p[at + i])
+    end
+    repeat blocks in i:
+        mut total := 0
+        b.shifts[i] = 0
+        until not _tree_fits(size, i * 16, 16, total):
+            b.shifts[i]++
+            repeat 16 in k:
+                size[i * 16 + k] >>= 1
+            end
+        end
+        b.sums[i] = total
+    end
+    level := _pulse_level(b, kind, blocks)
+    _ec_put_icdf(ec, level, _RATE_ICDF, (kind >> 1) * 9, 8)
+    repeat blocks in i:
+        if b.shifts[i] == 0:
+            _ec_put_icdf(ec, b.sums[i], _PULSES_ICDF, level * 18, 8)
+        else:
+            _ec_put_icdf(ec, 17, _PULSES_ICDF, level * 18, 8)
+            repeat b.shifts[i] - 1:
+                _ec_put_icdf(ec, 17, _PULSES_ICDF, 162, 8)
+            end
+            _ec_put_icdf(ec, b.sums[i], _PULSES_ICDF, 162, 8)
+        end
+    end
+    repeat blocks in i:
+        _tree_put(ec, size, i * 16, 16, b.sums[i])
+    end
+    repeat blocks in i:
+        if b.shifts[i] > 0:
+            repeat 16 in k:
+                x := _iabs(p[at + i * 16 + k])
+                repeat b.shifts[i] - 1 to 0 in j:
+                    _ec_put_icdf(ec, (x >> j) & 1, _LSB_ICDF, 0, 8)
+                end
+            end
+        end
+    end
+    row := 7 * (offset + 2 * kind)
+    repeat blocks in i:
+        if b.sums[i] > 0:
+            chance := _SIGN_ICDF[row + _imin(b.sums[i], 6)]
+            repeat 16 in k:
+                x := p[at + i * 16 + k]
+                if x != 0:
+                    _ec_put_split(ec, chance, x > 0)
+                end
+            end
+        end
+    end
+end

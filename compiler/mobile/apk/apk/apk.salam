@@ -1,0 +1,171 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package apk
+
+import compress
+import os
+import str
+
+pub struct Options:
+    pub values: HashMap<str, str> = HashMap {}
+    pub debuggable: bool = false
+end
+
+func option(o: Options, key: str, fallback: str): str:
+    if o.values.Has(key):
+        ret o.values.Get(key)
+    end
+    ret fallback
+end
+
+func required(o: Options, key: str): str:
+    if not o.values.Has(key):
+        Fail("missing " + key)
+    end
+    ret o.values.Get(key)
+end
+
+func manifest_extras(o: Options, app_id: str): Vector<Extra>:
+    mut e := Vector {} as Vector<Extra>
+    e.Push(Extra {
+        element = "manifest",
+        name = "package",
+        value = app_id,
+        android = false
+    })
+    e.Push(
+        Extra { element = "manifest", name = "versionCode", value = option(o, "build", "1") }
+    )
+    e.Push(
+        Extra { element = "manifest", name = "versionName", value = option(o, "version", "1.0") }
+    )
+    e.Push(
+        Extra { element = "uses-sdk", name = "minSdkVersion", value = option(o, "min-sdk", "24") }
+    )
+    e.Push(
+        Extra {
+            element = "uses-sdk", name = "targetSdkVersion", value = option(o, "target-sdk", "35")
+        }
+    )
+    if o.debuggable:
+        e.Push(Extra { element = "application", name = "debuggable", value = "true" })
+    end
+    ret e
+end
+
+func add_tree(z &: Zip, dir: str, prefix: str):
+    if not os.IsDir(dir):
+        ret
+    end
+    names := SortedList(dir)
+    each name in names:
+        path := dir + "/" + name
+        if os.IsDir(path):
+            add_tree(z, path, prefix + name + "/")
+        else:
+            mut data := ReadBinary(path)
+            ZipAdd(z, prefix + name, data, true)
+            compress.BufFree(data)
+        end
+    end
+    names.Free()
+end
+
+func add_dex(z &: Zip, dex: str, prefix: str):
+    mut count := 0
+    names := SortedList(dex)
+    each name in names:
+        if str.EndsWithFold(name, ".dex"):
+            mut data := ReadBinary(dex + "/" + name)
+            ZipAdd(z, prefix + name, data, true)
+            compress.BufFree(data)
+            count++
+        end
+    end
+    names.Free()
+    if count == 0:
+        Fail("no classes.dex in " + dex)
+    end
+end
+
+func add_libs(z &: Zip, libs: str, abis: str, prefix: str):
+    wanted := abis.Split(",")
+    each abi in wanted:
+        mut data := ReadBinary(libs + "/" + abi + "/libsalamapp.so")
+        ZipAdd(z, prefix + "lib/" + abi + "/libsalamapp.so", data, true)
+        compress.BufFree(data)
+    end
+    wanted.FreeAll()
+end
+
+func add_resources(z &: Zip, t: Table, app_id: str):
+    each e in t.entries:
+        if e.kind != ENTRY_FILE:
+            continue
+        end
+        if str.EndsWithFold(e.source, ".xml"):
+            none := Vector {} as Vector<Extra>
+            mut binary := CompileXml(
+                os.ReadFile(e.source), t, none
+            )
+            ZipAdd(z, e.path, binary, true)
+            compress.BufFree(binary)
+        else:
+            mut data := ReadBinary(e.source)
+            ZipAdd(z, e.path, data, false)
+            compress.BufFree(data)
+        end
+    end
+    ZipAdd(z, "resources.arsc", TableBytes(t, app_id), false)
+end
+
+func LoadTable(o: Options): Table:
+    mut t := NewTable()
+    ScanResources(t, required(o, "res"))
+    AddString(t, "app_name", option(o, "name", "Salam App"))
+    Index(t)
+    ret t
+end
+
+func ManifestText(o: Options, app_id: str): str:
+    ret str.Replace(os.ReadFile(required(o, "manifest")), "${applicationId}", app_id)
+end
+
+pub func Pack(o: Options):
+    app_id := required(o, "id")
+    out := required(o, "out")
+    t := LoadTable(o)
+    manifest := CompileXml(ManifestText(o, app_id), t, manifest_extras(o, app_id))
+
+    mut z := NewZip()
+    z.v1 = option(o, "min-sdk", "24").ToInt() < 24
+    z.sha1 = option(o, "min-sdk", "24").ToInt() < 18
+    ZipAdd(z, "AndroidManifest.xml", manifest, true)
+    add_dex(z, required(o, "dex"), "")
+    add_libs(z, required(o, "lib"), required(o, "abi"), "")
+    add_resources(z, t, app_id)
+    add_tree(z, option(o, "assets", ""), "assets/")
+
+    mut signer := Signer {}
+    if o.values.Has("key"):
+        signer = LoadSigner(required(o, "key"), required(o, "cert"))
+    else:
+        signer = DebugSigner(z.sha1)
+    end
+    min_sdk := option(o, "min-sdk", "24").ToInt()
+    if min_sdk < 24:
+        z = JoinZips(z, V1Entries(z, signer, true))
+    end
+    WriteBinary(out, SignedApk(z, signer))
+end

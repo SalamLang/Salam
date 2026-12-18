@@ -1,0 +1,269 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package vp8
+
+const _VP8_HEAD := 20
+
+struct _Vp8Plan:
+    pub key: bool = false
+    pub shown: bool = false
+    pub version: int = 0
+    pub first: int = 0
+    pub width: int = 0
+    pub height: int = 0
+    pub x_scale: int = 0
+    pub y_scale: int = 0
+    pub body: int = 0
+    pub map_on: bool = false
+    pub simple: bool = false
+    pub level: int = 0
+    pub sharp: int = 0
+    pub lf_on: bool = false
+    pub parts: int = 1
+    pub base_q: int = 0
+    pub golden: int = 0
+    pub alt: int = 0
+    pub last: bool = true
+end
+
+func _vp8_tag(bp: u8*, n: int, plan &: _Vp8Plan): bool:
+    if n < 3:
+        ret false
+    end
+    tag := (bp[0] as int) | ((bp[1] as int) << 8) | ((bp[2] as int) << 16)
+    plan.key = (tag & 1) == 0
+    plan.version = (tag >> 1) & 7
+    plan.shown = ((tag >> 4) & 1) == 1
+    plan.first = tag >> 5
+    plan.body = 3
+    if not plan.key:
+        ret plan.first > 0 and plan.first <= n - 3
+    end
+    if n < 10 or bp[3] as int != 157 or bp[4] as int != 1 or bp[5] as int != 42:
+        ret false
+    end
+    w := (bp[6] as int) | ((bp[7] as int) << 8)
+    h := (bp[8] as int) | ((bp[9] as int) << 8)
+    plan.width = w & 16383
+    plan.height = h & 16383
+    plan.x_scale = w >> 14
+    plan.y_scale = h >> 14
+    plan.body = 10
+    ret plan.width > 0 and plan.height > 0 and plan.first <= n - 10
+end
+
+func _vp8_head_segments(st &: _Vp8State, br &: _Vp8Br, plan &: _Vp8Plan):
+    h := st.next
+    h[16] = _vp8_bit(br, 128)
+    if h[16] == 0:
+        ret
+    end
+    plan.map_on = _vp8_bit(br, 128) == 1
+    if _vp8_bit(br, 128) == 1:
+        h[17] = _vp8_bit(br, 128)
+        repeat 4 in s:
+            h[s] = _vp8_opt_signed(br, 7)
+        end
+        repeat 4 in s:
+            h[4 + s] = _vp8_opt_signed(br, 6)
+        end
+    end
+    if plan.map_on:
+        st.tree0 = _vp8_bit(br, 128) == 1 ? _vp8_value(br, 8) : 255
+        st.tree1 = _vp8_bit(br, 128) == 1 ? _vp8_value(br, 8) : 255
+        st.tree2 = _vp8_bit(br, 128) == 1 ? _vp8_value(br, 8) : 255
+    end
+end
+
+func _vp8_head_filter(st &: _Vp8State, br &: _Vp8Br, plan &: _Vp8Plan):
+    h := st.next
+    plan.simple = _vp8_bit(br, 128) == 1
+    plan.level = _vp8_value(br, 6)
+    plan.sharp = _vp8_value(br, 3)
+    plan.lf_on = _vp8_bit(br, 128) == 1
+    if plan.lf_on and _vp8_bit(br, 128) == 1:
+        repeat 8 in i:
+            if _vp8_bit(br, 128) == 1:
+                h[8 + i] = _vp8_signed(br, 6)
+            end
+        end
+    end
+end
+
+func _vp8_head_quant(st &: _Vp8State, br &: _Vp8Br):
+    h := st.next
+    base := _vp8_value(br, 7)
+    dy1 := _vp8_opt_signed(br, 4)
+    dy2 := _vp8_opt_signed(br, 4)
+    dy2a := _vp8_opt_signed(br, 4)
+    duv := _vp8_opt_signed(br, 4)
+    duva := _vp8_opt_signed(br, 4)
+    repeat 4 in s:
+        mut q := base
+        if h[16] == 1:
+            q = h[s] + (h[17] == 1 ? 0 : base)
+            if not st.still:
+                q = _vp8_clamp(q, 127)
+            end
+        end
+        d := s * 6
+        st.dq[d] = _VP8_DC[_vp8_clamp(q + dy1, 127)]
+        st.dq[d + 1] = _VP8_AC[_vp8_clamp(q, 127)]
+        st.dq[d + 2] = _VP8_DC[_vp8_clamp(q + dy2, 127)] * 2
+        y2ac := (_VP8_AC[_vp8_clamp(q + dy2a, 127)] * 101581) >> 16
+        st.dq[d + 3] = y2ac < 8 ? 8 : y2ac
+        st.dq[d + 4] = _VP8_DC[_vp8_clamp(q + duv, 117)]
+        st.dq[d + 5] = _VP8_AC[_vp8_clamp(q + duva, 127)]
+    end
+end
+
+func _vp8_head_levels(st &: _Vp8State, plan: _Vp8Plan):
+    h := st.next
+    repeat 4 in s:
+        mut base := plan.level
+        if h[16] == 1:
+            base = h[4 + s] + (h[17] == 1 ? 0 : base)
+            if not st.still:
+                base = _vp8_clamp(base, 63)
+            end
+        end
+        repeat 4 in ref:
+            repeat 4 in kind:
+                mut v := base
+                if plan.lf_on:
+                    v += h[8 + ref]
+                    if ref > 0 or kind == 0:
+                        v += h[12 + kind]
+                    end
+                end
+                st.levels[s * 16 + ref * 4 + kind] = _vp8_clamp(v, 63)
+            end
+        end
+    end
+end
+
+func _vp8_head_refs(st &: _Vp8State, br &: _Vp8Br, plan &: _Vp8Plan): bool:
+    h := st.next
+    golden := _vp8_bit(br, 128)
+    alt := _vp8_bit(br, 128)
+    plan.golden = golden == 1 ? 3 : 0
+    if golden == 0:
+        plan.golden = _vp8_value(br, 2)
+        if plan.golden == 3:
+            ret false
+        end
+    end
+    plan.alt = alt == 1 ? 3 : 0
+    if alt == 0:
+        plan.alt = _vp8_value(br, 2)
+        if plan.alt == 3:
+            ret false
+        end
+    end
+    h[18] = _vp8_bit(br, 128)
+    h[19] = _vp8_bit(br, 128)
+    ret true
+end
+
+func _vp8_head(st &: _Vp8State, br &: _Vp8Br, plan &: _Vp8Plan): bool:
+    if plan.key:
+        repeat _VP8_HEAD in i:
+            st.next[i] = 0
+        end
+        st.next[17] = st.still ? 1 : 0
+        _ := _vp8_value(br, 2)
+    else:
+        repeat _VP8_HEAD in i:
+            st.next[i] = st.keep[i]
+        end
+    end
+    _vp8_head_segments(st, br, plan)
+    _vp8_head_filter(st, br, plan)
+    plan.parts = 1 << _vp8_value(br, 2)
+    _vp8_head_quant(st, br)
+    if plan.key:
+        plan.golden = 3
+        plan.alt = 3
+        ret true
+    end
+    ret _vp8_head_refs(st, br, plan)
+end
+
+func _vp8_default_probs(st &: _Vp8State):
+    repeat 1056 in i:
+        st.probs[i] = _VP8_PROBA0[i] as u8
+    end
+    repeat 7 in i:
+        st.ymp[i] = _VP8_MODE_INTER[i] as u8
+    end
+    repeat 38 in i:
+        st.mvp[i] = _VP8_MV_PROB[i] as u8
+    end
+end
+
+func _vp8_keep_probs(st &: _Vp8State, back: bool):
+    repeat 1056 in i:
+        if back:
+            st.probs[i] = st.saved[i]
+        else:
+            st.saved[i] = st.probs[i]
+        end
+    end
+    repeat 7 in i:
+        if back:
+            st.ymp[i] = st.saved[1056 + i]
+        else:
+            st.saved[1056 + i] = st.ymp[i]
+        end
+    end
+    repeat 38 in i:
+        if back:
+            st.mvp[i] = st.saved[1063 + i]
+        else:
+            st.saved[1063 + i] = st.mvp[i]
+        end
+    end
+end
+
+func _vp8_head_probs(st &: _Vp8State, br &: _Vp8Br):
+    repeat 1056 in i:
+        if _vp8_bit(br, _VP8_UPDATE[i]) == 1:
+            st.probs[i] = _vp8_value(br, 8) as u8
+        end
+    end
+    st.skip_on = _vp8_bit(br, 128) == 1
+    st.skip_p = st.skip_on ? _vp8_value(br, 8) : 0
+    if st.key:
+        ret
+    end
+    st.p_intra = _vp8_value(br, 8)
+    st.p_last = _vp8_value(br, 8)
+    st.p_golden = _vp8_value(br, 8)
+    if _vp8_bit(br, 128) == 1:
+        repeat 4 in i:
+            st.ymp[i] = _vp8_value(br, 8) as u8
+        end
+    end
+    if _vp8_bit(br, 128) == 1:
+        repeat 3 in i:
+            st.ymp[4 + i] = _vp8_value(br, 8) as u8
+        end
+    end
+    repeat 38 in i:
+        if _vp8_bit(br, _VP8_MV_UPDATE[i]) == 1:
+            v := _vp8_value(br, 7)
+            st.mvp[i] = (v == 0 ? 1 : v << 1) as u8
+        end
+    end
+end

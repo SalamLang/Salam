@@ -1,0 +1,418 @@
+import env
+import os.dbus
+import str
+
+func hex(v: Vector<u8>): str:
+    mut sb := str.NewBuilder()
+    digits := "0123456789abcdef"
+    each b in v:
+        str.BufAppendChar(sb, digits[(b >> 4) as int] as int)
+        str.BufAppendChar(sb, digits[(b & 15) as int] as int)
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func nibble(c: int): int:
+    if c >= 97:
+        ret c - 87
+    end
+    ret c - 48
+end
+
+func unhex(s: str): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    mut i := 0
+    until i + 1 < s.Len():
+        out.Push((nibble(s[i] as int) * 16 + nibble(s[i + 1] as int)) as u8)
+        i += 2
+    end
+    ret out
+end
+
+func encode(name: str, values: Vector<dbus.Value>):
+    try:
+        little := try dbus.EncodeBody(values, false)
+        big := try dbus.EncodeBody(values, true)
+        println name, hex(little), hex(big)
+        sig := dbus.SignatureOf(values)
+        back := try dbus.DecodeBody(sig, little, false)
+        back_big := try dbus.DecodeBody(sig, big, true)
+        println "  ",
+            sig,
+            dbus.Struct(back).Text(),
+            dbus.Struct(back).Text() == dbus.Struct(back_big).Text()
+    catch e:
+        println name, "error:", e.kind, e.message
+    end
+end
+
+func decode(name: str, sig: str, data: str, big: bool):
+    try:
+        values := try dbus.DecodeBody(sig, unhex(data), big)
+        println name, dbus.Struct(values).Text()
+    catch e:
+        println name, "error:", e.kind, e.message
+    end
+end
+
+func message(name: str, data: str):
+    try:
+        m := try dbus.DecodeMessage(unhex(data))
+        println name,
+            m.kind,
+            m.serial,
+            m.path,
+            m.iface,
+            m.member,
+            m.destination,
+            m.signature,
+            m.big_endian
+        println "  ", dbus.Struct(m.body).Text()
+    catch e:
+        println name, "error:", e.kind, e.message
+    end
+end
+
+func closed(name: str, e: Error):
+    println "  ", name, e.kind
+end
+
+func closed_bus():
+    mut bus := dbus.Bus {}
+    println "  ", bus.IsOpen(), bus.Fd(), bus.Pending(), bus.unique_name == "", bus.timeout_ms
+    none := Vector {} as Vector<dbus.Value>
+    try:
+        _x := try bus.Call(dbus.bus_name, dbus.bus_path, dbus.bus_name, "GetId", none)
+    catch e:
+        closed("Call", e)
+    end
+    try:
+        _x := try bus.CallMessage(dbus.NewMethodCall(dbus.bus_name, dbus.bus_path, dbus.bus_name, "GetId"), 100)
+    catch e:
+        closed("CallMessage", e)
+    end
+    try:
+        _x := try bus.Send(dbus.NewSignal("/a", "org.x.Y", "Z"))
+    catch e:
+        closed("Send", e)
+    end
+    try:
+        try bus.Emit("/a", "org.x.Y", "Z", none)
+    catch e:
+        closed("Emit", e)
+    end
+    try:
+        _x := try bus.GetProperty(dbus.bus_name, dbus.bus_path, dbus.bus_name, "Features")
+    catch e:
+        closed("GetProperty", e)
+    end
+    try:
+        _x := try bus.GetAllProperties(dbus.bus_name, dbus.bus_path, dbus.bus_name)
+    catch e:
+        closed("GetAllProperties", e)
+    end
+    try:
+        try bus.SetProperty(dbus.bus_name, dbus.bus_path, dbus.bus_name, "Features", dbus.Int32(1))
+    catch e:
+        closed("SetProperty", e)
+    end
+    try:
+        try bus.AddMatch(dbus.SignalRule("", "", "org.x.Y", ""))
+    catch e:
+        closed("AddMatch", e)
+    end
+    try:
+        try bus.RemoveMatch(dbus.SignalRule("", "", "org.x.Y", ""))
+    catch e:
+        closed("RemoveMatch", e)
+    end
+    try:
+        _x := try bus.RequestName("org.salam.Test", dbus.name_do_not_queue)
+    catch e:
+        closed("RequestName", e)
+    end
+    try:
+        _x := try bus.ReleaseName("org.salam.Test")
+    catch e:
+        closed("ReleaseName", e)
+    end
+    try:
+        _x := try bus.ListNames()
+    catch e:
+        closed("ListNames", e)
+    end
+    try:
+        try bus.Export("/obj", "org.salam.Test", "Echo", (m: dbus.Message): ret dbus.Return(m.body) end)
+        try bus.Export("/obj", "org.salam.Test", "Boom", (_m: dbus.Message): ret dbus.Fail("org.salam.Error.Boom", "no") end)
+        try bus.Export("bad path", "org.salam.Test", "Echo", (m: dbus.Message): ret dbus.Return(m.body) end)
+    catch e:
+        closed("Export", e)
+    end
+    println "  ", "Unexport", bus.Unexport("/obj"), bus.Unexport("/obj")
+    bus.OnSignal("org.x.Y", "Z", (m: dbus.Message):
+        println m.member
+    end)
+    try:
+        _x := try bus.Next(0)
+    catch e:
+        closed("Next", e)
+    end
+    try:
+        _x := try bus.Dispatch(0)
+    catch e:
+        closed("Dispatch", e)
+    end
+    bus.Close()
+    try:
+        _b := try dbus.Open("unix:path=/nonexistent/salam-dbus-test")
+    catch e:
+        println "  ", "Open failed", e.message != ""
+    end
+    try:
+        _b := try dbus.Bus.Dial(dbus.Address { transport = "tcp", path = "x" })
+    catch e:
+        println "  ", "Dial failed", e.message != ""
+    end
+    _a := env.Set("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent/salam-system-bus")
+    _b := env.Set("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/salam-session-bus")
+    try:
+        mut sys := try dbus.SystemBus()
+        sys.Close()
+    catch e:
+        _k := e.kind
+    end
+    try:
+        mut ses := try dbus.SessionBus()
+        ses.Close()
+    catch e:
+        _k := e.kind
+    end
+    _s := dbus.IsSupported()
+    println "  ", dbus.SystemAddress() != "", dbus.SessionAddress().Len() >= 0
+end
+
+func sample(big: bool): dbus.Message:
+    mut m := dbus.NewMethodCall("org.example.Test", "/org/example/Obj", "org.example.Iface", "Echo")
+    m.serial = 7
+    m.big_endian = big
+    m.body.Push(dbus.Byte(42))
+    m.body.Push(dbus.Bool(true))
+    m.body.Push(dbus.Int16(-2))
+    m.body.Push(dbus.Uint16(65535))
+    m.body.Push(dbus.Int32(-100000))
+    m.body.Push(dbus.Uint32(4000000000))
+    m.body.Push(dbus.Int64(-5))
+    m.body.Push(dbus.Uint64(18446744073709551615))
+    m.body.Push(dbus.Double(1.5))
+    m.body.Push(dbus.String("héllo"))
+    m.body.Push(dbus.ObjectPath("/org/x"))
+    m.body.Push(dbus.Signature("a{sv}"))
+    m.body.Push(dbus.Array("x", Vector {} as Vector<dbus.Value>))
+    mut names := Vector {} as Vector<str>
+    names.Push("a")
+    names.Push("bb")
+    m.body.Push(dbus.StringArray(names))
+    mut d := dbus.Dict("s", "v")
+    d.Put(dbus.String("n"), dbus.Variant(dbus.Int32(5)))
+    d.Put(dbus.String("t"), dbus.Variant(dbus.Array("y", Vector {} as Vector<dbus.Value>)))
+    m.body.Push(d)
+    m.body.Push(dbus.StructOf([dbus.Byte(1), dbus.Double(0.25)]))
+    m.body.Push(dbus.Variant(dbus.StructOf([dbus.String("x"), dbus.Uint64(9)])))
+    ret m
+end
+
+func main:
+    println "signatures"
+    each s in [
+        "", "y", "a{sv}", "a(yv)", "aa{sas}", "(i(xt)v)", "a{vs}", "{sv}", "(i", "()", "a", "z",
+        "a{s}", "a{ss"
+    ]:
+        println "  ", "'" + s + "'", dbus.ValidSignature(s)
+    end
+    println "  ", dbus.SignatureTypes("ia{sv}(yy)as")
+    println "names"
+    println "  ",
+        dbus.ValidObjectPath("/"),
+        dbus.ValidObjectPath("/a/b_1"),
+        dbus.ValidObjectPath("/a/"),
+        dbus.ValidObjectPath("a"),
+        dbus.ValidObjectPath("/a//b"),
+        dbus.ValidObjectPath("/a-b")
+    println "  ",
+        dbus.ValidInterface("org.x.Y"),
+        dbus.ValidInterface("org"),
+        dbus.ValidInterface("org.1x"),
+        dbus.ValidInterface("org..x")
+    println "  ",
+        dbus.ValidBusName(":1.42"),
+        dbus.ValidBusName("org.my-app.Main"),
+        dbus.ValidBusName("org"),
+        dbus.ValidMember("Get_All2"),
+        dbus.ValidMember("2Get"),
+        dbus.ValidMember("a.b")
+
+    println "body"
+    encode("bytes", dbus.Values([dbus.Byte(1), dbus.Byte(255)]))
+    encode("align", dbus.Values([dbus.Byte(1), dbus.Int16(-1), dbus.Uint32(2), dbus.Int64(3)]))
+    encode("bool", dbus.Values([dbus.Bool(true), dbus.Bool(false)]))
+    encode("double", dbus.Values([dbus.Byte(9), dbus.Double(-0.125)]))
+    encode("text", dbus.Values([dbus.String("hi"), dbus.ObjectPath("/a"), dbus.Signature("ai")]))
+    encode(
+        "empty ax", dbus.Values([dbus.Byte(1), dbus.Array("x", Vector {} as Vector<dbus.Value>)])
+    )
+    encode("empty a{sv}", dbus.Values([dbus.Dict("s", "v")]))
+    encode("ax", dbus.Values([dbus.ArrayOf("x", [dbus.Int64(1), dbus.Int64(-1)])]))
+    encode("ay", dbus.Values([dbus.ArrayOf("y", [dbus.Byte(1), dbus.Byte(2), dbus.Byte(3)])]))
+    encode("struct", dbus.Values([dbus.Byte(1), dbus.StructOf([dbus.Byte(2), dbus.Uint64(3)])]))
+    encode(
+        "variant",
+        dbus.Values(
+            [dbus.Variant(dbus.Uint16(7)), dbus.Variant(dbus.ArrayOf("s", [dbus.String("z")]))]
+        )
+    )
+    encode("handle", dbus.Values([dbus.UnixFd(2)]))
+    encode("bad array", dbus.Values([dbus.ArrayOf("i", [dbus.String("no")])]))
+    encode("bad path", dbus.Values([dbus.ObjectPath("nope")]))
+    encode("bad sig", dbus.Values([dbus.Signature("a{")]))
+
+    println "decode"
+    decode("u32 le", "u", "2a000000", false)
+    decode("u32 be", "u", "0000002a", true)
+    decode("short", "u", "2a00", false)
+    decode("bad bool", "b", "02000000", false)
+    decode("bad pad", "yu", "01ff000002000000", false)
+    decode("no nul", "s", "020000006869ff", false)
+    decode("nul inside", "s", "0200000068000000", false)
+    decode("array cut", "ay", "0800000001", false)
+    decode("array too long", "ay", "0000000501", false)
+    decode("array overrun", "at", "04000000000000000100000000000000", false)
+    decode("bad variant", "v", "02616100", false)
+    decode("left over", "y", "0102", false)
+    decode("bad signature", "a{", "", false)
+
+    println "message"
+    try:
+        little := try dbus.EncodeMessage(sample(false))
+        big := try dbus.EncodeMessage(sample(true))
+        println "  little", hex(little)
+        println "  big", hex(big)
+        message("  little back", hex(little))
+        message("  big back", hex(big))
+    catch e:
+        println "  error:", e.message
+    end
+    message(
+        "  gdbus",
+        "6c010001b8000000070000008d00000001016f00100000002f6f72672f6578616d706c652f4f626a000000000000000002017300110000006f72672e6578616d706c652e49666163650000000000000006017300100000006f72672e6578616d706c652e546573740000000000000000080167001a79626e716975787464736f6761786173617b73767d28796429760003017300040000004563686f000000002a00000001000000feffffff6079feff00286bee00000000fbffffffffffffffffffffffffffffff000000000000f83f0600000068c3a96c6c6f0000060000002f6f72672f780005617b73767d00000000000000000000000f0000000100000061000000020000006262000020000000010000006e0001690000000005000000010000007400026179000000000000000100000000000000000000000000d03f042873742900000001000000780000000900000000000000"
+    )
+    message("  cut", "6c01000100000000")
+    message("  endian", "7801000100000000010000000000000000")
+    message("  no serial", "6c010001000000000000000000000000")
+    message("  twice", "6c04000100000000010000003a00000001016f00020000002f6100000000000001016f00020000002f6100000000000002017300070000006f72672e782e590003017300010000005a00000000000000")
+    message("  field type", "6c04000100000000010000002800000001016f00020000002f6100000000000002017300070000006f72672e782e59000301750005000000")
+    message("  no member", "6c04000100000000010000002000000001016f00020000002f6100000000000002017300070000006f72672e782e5900")
+    message("  body cut", "6c04000109000000010000003700000001016f00020000002f6100000000000002017300070000006f72672e782e590003017300010000005a0000000000000008016700017300000500000068656c6c6f")
+    mut bad := dbus.NewMethodCall("org.x", "not/a/path", "org.x.Y", "Z")
+    bad.serial = 1
+    try:
+        _b := try dbus.EncodeMessage(bad)
+    catch e:
+        println "  bad path", e.kind, e.message
+    end
+    mut no_serial := dbus.NewSignal("/a", "org.x.Y", "Z")
+    try:
+        _b := try dbus.EncodeMessage(no_serial)
+    catch e:
+        println "  serial", e.kind, e.message
+    end
+    no_serial.serial = 3
+    try:
+        sig := try dbus.EncodeMessage(no_serial)
+        println "  signal", hex(sig)
+    catch e:
+        println "  signal", e.message
+    end
+
+    println "values"
+    mut props := dbus.Dict("s", "v")
+    props.Put(dbus.String("Name"), dbus.Variant(dbus.String("salam")))
+    props.Put(dbus.String("Count"), dbus.Variant(dbus.Uint32(3)))
+    println "  ", props.Text(), props.IsDict(), props.Keys(), props.Has("Name"), props.Has("x")
+    try:
+        println "  ",
+            try props.Get("Name").Str(),
+            try props.Get("Count").Int(),
+            try props.Get("Count").Float()
+        _x := try props.Get("Missing")
+    catch e:
+        println "  ", e.kind, e.message
+    end
+    try:
+        _x := try dbus.Int32(5).Str()
+    catch e:
+        println "  ", e.kind, e.message
+    end
+    try:
+        _x := try props.At(9)
+    catch e:
+        println "  ", e.kind, e.message
+    end
+    big_u := dbus.Uint64(18446744073709551615)
+    try:
+        println "  ",
+            try big_u.Uint(),
+            try big_u.Int(),
+            try dbus.Bool(true).Bool(),
+            try dbus.Variant(dbus.Byte(3)).Inner().Int()
+    catch e:
+        println "  ", e.message
+    end
+    mut list := dbus.Array("s", Vector {} as Vector<dbus.Value>)
+    list.Push(dbus.String("one"))
+    list.Push(dbus.String("two"))
+    println "  ",
+        list.Text(),
+        list.Len(),
+        list.Strings(),
+        dbus.Array("s", Vector {} as Vector<dbus.Value>).Text()
+    println "  ",
+        dbus.StructOf([dbus.String("only")]).Text(),
+        dbus.String("it's").Text(),
+        dbus.Double(2.0).Text()
+    mut owned := dbus.StructOf([dbus.String("x"), dbus.ArrayOf("s", [dbus.String("y")])])
+    dbus.FreeValue(owned)
+    println "  ", owned.Len()
+
+    println "addresses"
+    each a in dbus.ParseAddress(
+        "unix:path=/run/user/1000/bus,guid=ab12;unix:abstract=/tmp/dbus-x%2cy;tcp:host=localhost,port=1;bad"
+    ):
+        println "  ", a.transport, a.path, a.abstract, a.guid
+    end
+    println "  ", dbus.SignalRule("org.x", "/a", "org.x.Y", "Changed")
+    println "  ", dbus.SignalRule("", "", dbus.properties_interface, "PropertiesChanged")
+
+    println "messages"
+    mut call := dbus.NewMethodCall("org.x", "/a", "org.x.Y", "Get")
+    call.body.Push(dbus.String("k"))
+    call.flags = dbus.flag_no_reply_expected | dbus.flag_no_auto_start
+    println "  ", call.Is("org.x.Y", "Get"), call.Is("org.x.Y", "Set"), call.NoReplyExpected(), dbus.flag_allow_interactive_authorization
+    try:
+        println "  ", try call.Arg(0).Str(), dbus.Int32(4).Kind(), dbus.Int32(4).IsInteger(), dbus.Double(1.0).IsInteger()
+        _x := try call.Arg(1)
+    catch e:
+        println "  ", e.kind, e.message
+    end
+    ok := dbus.Return(dbus.Values([dbus.Uint32(1)]))
+    failed := dbus.Fail("org.x.Error.Nope", "nope")
+    println "  ", ok.values.Len(), ok.error_name == "", failed.error_name, failed.error_message
+    println "  ", dbus.name_allow_replacement, dbus.name_replace_existing, dbus.reply_primary_owner, dbus.reply_in_queue, dbus.reply_exists, dbus.reply_already_owner
+    println "  ", dbus.properties_interface, dbus.introspectable_interface, dbus.peer_interface
+    dbus.FreeMessage(call)
+    println "  ", call.path == "", call.body.Len()
+
+    println "closed bus"
+    closed_bus()
+end

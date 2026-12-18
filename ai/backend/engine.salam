@@ -484,12 +484,26 @@ func ok_status(r: Answer): bool:
     ret r.status >= 200 and r.status < 300
 end
 
-func busy_now(sid: str, known &: bool): bool:
+func refusal_of(statuses: str, sid: str): str:
+    entry := json.Get(statuses, sid)
+    if entry.Len() == 0 or json.Get(entry, "type") != "retry":
+        ret ""
+    end
+    reason := json.Get(json.Get(entry, "action"), "reason")
+    note := json.Get(entry, "message")
+    if not aimodels.Refused(reason, note):
+        ret ""
+    end
+    ret aimodels.Spent(reason, note) ? "spent" : "gone"
+end
+
+func busy_now(sid: str, known &: bool, refusal &: str): bool:
     r := call("GET", "/session/status", "", CALL_MS)
     known = ok_status(r)
     mut busy := true
     if known:
         busy = json.Has(r.body, sid)
+        refusal = refusal_of(r.body, sid)
     end
     drop_body(r)
     ret busy
@@ -1018,6 +1032,18 @@ func hollow(text: str): bool:
     ret true
 end
 
+func rest_if_spent(sid: str):
+    mut known := false
+    mut refusal := ""
+    _busy := busy_now(sid, known, refusal)
+    if refusal == "spent":
+        _l := sync.Lock(LOCK)
+        used := SESSION_MODEL.Has(sid) ? SESSION_MODEL.Get(sid) : ""
+        _u := sync.Unlock(LOCK)
+        aimodels.Exhaust(used, time.NowMillis())
+    end
+end
+
 pub func Configure(url: str, auth: str, agent: str, desktop: str):
     LOCK = sync.NewMutex()
     mut rest := str.TrimPrefix(url, "http://")
@@ -1219,6 +1245,7 @@ pub func Fallbacks(): int:
 end
 
 pub func Retry(sid: str): bool:
+    rest_if_spent(sid)
     _have := load_state(sid)
     now := time.NowMillis()
     _l := sync.Lock(LOCK)
@@ -1264,6 +1291,7 @@ pub func Retry(sid: str): bool:
 end
 
 pub func Resume(sid: str, interrupted: bool): bool:
+    rest_if_spent(sid)
     now := time.NowMillis()
     _l := sync.Lock(LOCK)
     if SESSION_RESUME_AT.Has(sid) and now - SESSION_RESUME_AT.Get(sid) < 4000:
@@ -1421,6 +1449,10 @@ pub func Forget(sid: str):
     drop_state(sid)
 end
 
+pub func Halt(sid: str):
+    _r := call("POST", "/session/" + sid + "/abort", "{}", CALL_MS)
+end
+
 pub func Abort(sid: str):
     Forget(sid)
     _r := call("POST", "/session/" + sid + "/abort", "{}", CALL_MS)
@@ -1545,7 +1577,8 @@ end
 pub func Poll(sid: str): Reply:
     mut out := Reply {}
     mut known := false
-    busy := busy_now(sid, known)
+    mut refusal := ""
+    busy := busy_now(sid, known, refusal)
     path := "/session/" + sid + "/message"
     r := call("GET", path, "", SEND_MS)
     mem.Free(path as void*)
@@ -1555,7 +1588,7 @@ pub func Poll(sid: str): Reply:
     end
     if not ok_status(r):
         drop_body(r)
-        out.failed = not busy
+        out.failed = not busy or refusal.Len() > 0
         out.done = out.failed
         ret out
     end
@@ -1563,6 +1596,8 @@ pub func Poll(sid: str): Reply:
     if not value.IsArray(list):
         free_value(list)
         release(r.body)
+        out.failed = refusal.Len() > 0
+        out.done = out.failed
         ret out
     end
     n := value.ArrayLen(list)
@@ -1638,7 +1673,14 @@ pub func Poll(sid: str): Reply:
         out.text = ""
         emptied = true
     end
-    if errored and not busy:
+    if refusal == "spent":
+        _o := sync.Lock(LOCK)
+        used := SESSION_MODEL.Has(sid) ? SESSION_MODEL.Get(sid) : ""
+        _q := sync.Unlock(LOCK)
+        aimodels.Exhaust(used, time.NowMillis())
+    end
+    finished := last_done and not last_tools and not errored
+    if (refusal.Len() > 0 and not finished) or (errored and not busy):
         out.failed = true
         out.done = true
         ret out

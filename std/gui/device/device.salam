@@ -3,6 +3,8 @@
 package device
 
 import conv
+import math
+import mem
 import str
 
 /*
@@ -22,6 +24,19 @@ mut _hook := (): ret end
 mut _hook_set := false
 mut _url_hook := (_url: str): ret end
 mut _url_hook_set := false
+mut _listeners := Vector {} as Vector<func ()>
+mut _watch_hook := (_fix: Location): ret end
+mut _watch_hook_set := false
+mut _watch_seen := 0
+mut _watch_fix := Location {}
+mut _watch_min_distance := 0.0
+mut _watch_min_interval := 0
+mut _heading_hook := (_h: CompassHeading): ret end
+mut _heading_hook_set := false
+mut _heading_seen := 0
+mut _heading_last := CompassHeading {}
+mut _watch_ms := Vector {} as Vector<int>
+mut _watch_ready := Vector {} as Vector<func () bool>
 
 @en "Permission"
 @fa "مجوز"
@@ -34,7 +49,11 @@ pub enum Permission:
     @fa "مکان"
     Location, @en "Notifications"
     @fa "اعلان ها"
-    Notifications
+    Notifications, @en "Contacts"
+    @fa "مخاطبان"
+    Contacts, @en "Bluetooth"
+    @fa "بلوتوث"
+    Bluetooth
 end
 
 @en "PermissionState"
@@ -89,6 +108,53 @@ pub struct Location:
     @en "accuracy"
     @fa "دقت"
     pub accuracy: f64 = 0.0
+    @en "altitude"
+    @fa "ارتفاع"
+    pub altitude: f64 = 0.0
+    @en "altitude_accuracy"
+    @fa "دقت ارتفاع"
+    pub altitude_accuracy: f64 = -1.0
+    @en "speed"
+    @fa "سرعت"
+    pub speed: f64 = -1.0
+    @en "bearing"
+    @fa "جهت حرکت"
+    pub bearing: f64 = -1.0
+    @en "timestamp"
+    @fa "زمان"
+    pub timestamp: i64 = 0
+    @en "provider"
+    @fa "منبع"
+    pub provider: str = ""
+end
+
+@en "LocationAccuracy"
+@fa "دقت‌مکان"
+pub enum LocationAccuracy:
+    @en "High"
+    @fa "زیاد"
+    High, @en "Balanced"
+    @fa "متوسط"
+    Balanced, @en "Low"
+    @fa "کم"
+    Low
+end
+
+@en "CompassHeading"
+@fa "خوانش‌قطب‌نما"
+pub struct CompassHeading:
+    @en "magnetic"
+    @fa "مغناطیسی"
+    pub magnetic: f64 = -1.0
+    @en "true_north"
+    @fa "شمال جغرافیایی"
+    pub true_north: f64 = -1.0
+    @en "accuracy"
+    @fa "دقت"
+    pub accuracy: f64 = -1.0
+    @en "timestamp"
+    @fa "زمان"
+    pub timestamp: i64 = 0
 end
 
 @en "HapticKind"
@@ -103,6 +169,40 @@ pub enum HapticKind:
     Success, @en "Failure"
     @fa "ناموفق"
     Failure
+end
+
+@en "HapticStep"
+@fa "گام‌لرزش"
+pub struct HapticStep:
+    @en "duration_ms"
+    @fa "مدت"
+    pub duration_ms: int = 0
+    @en "intensity"
+    @fa "شدت"
+    pub intensity: f64 = 1.0
+    @en "sharpness"
+    @fa "تیزی"
+    pub sharpness: f64 = 0.5
+end
+
+@en "HapticEffect"
+@fa "اثر‌لرزش"
+pub enum HapticEffect:
+    @en "Click"
+    @fa "کلیک"
+    Click, @en "DoubleClick"
+    @fa "دو کلیک"
+    DoubleClick, @en "HeavyClick"
+    @fa "کلیک سنگین"
+    HeavyClick, @en "Tick"
+    @fa "تیک"
+    Tick, @en "Success"
+    @fa "موفق"
+    Success, @en "Warning"
+    @fa "هشدار"
+    Warning, @en "Error"
+    @fa "شکست"
+    Error
 end
 
 @en "NetworkKind"
@@ -159,11 +259,144 @@ pub enum AuthState:
     Failed
 end
 
+@en "Contact"
+@fa "مخاطب"
+pub struct Contact:
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "phone"
+    @fa "تلفن"
+    pub phone: str = ""
+    @en "email"
+    @fa "رایانامه"
+    pub email: str = ""
+end
+
+@en "BluetoothState"
+@fa "وضعیت بلوتوث"
+pub enum BluetoothState:
+    @en "Unknown"
+    @fa "ناشناخته"
+    Unknown, @en "Unsupported"
+    @fa "پشتیبانی نشده"
+    Unsupported, @en "Off"
+    @fa "خاموش"
+    Off, @en "On"
+    @fa "روشن"
+    On
+end
+
+@en "BluetoothDevice"
+@fa "دستگاه بلوتوث"
+pub struct BluetoothDevice:
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "id"
+    @fa "شناسه"
+    pub id: str = ""
+    @en "signal"
+    @fa "توان نشانه"
+    pub signal: int = 0
+    @en "paired"
+    @fa "جفت شده"
+    pub paired: bool = false
+end
+
+func _haptic_level(x: f64): f64:
+    if x < 0.0:
+        ret 0.0
+    end
+    if x > 1.0:
+        ret 1.0
+    end
+    ret x
+end
+
+func _haptic_values(steps: Vector<HapticStep>): Vector<f64>:
+    mut out := Vector {} as Vector<f64>
+    mut total := 0
+    each step in steps:
+        if out.Len() >= 384 or total >= 30000:
+            break
+        end
+        mut ms := step.duration_ms
+        if ms <= 0:
+            continue
+        end
+        if ms > 5000:
+            ms = 5000
+        end
+        if total + ms > 30000:
+            ms = 30000 - total
+        end
+        total += ms
+        out.Push(ms as f64)
+        out.Push(_haptic_level(step.intensity))
+        out.Push(_haptic_level(step.sharpness))
+    end
+    ret out
+end
+
+func _provider_name(code: int): str:
+    ret match code:
+        1: "gps" end
+        2: "network" end
+        3: "fused" end
+        4: "passive" end
+        else: "" end
+    end
+end
+
+func _watch_accept(fix: Location): bool:
+    if _watch_fix.timestamp == 0:
+        ret true
+    end
+    if _watch_min_interval > 0 and fix.timestamp - _watch_fix.timestamp < _watch_min_interval as i64:
+        ret false
+    end
+    if _watch_min_distance > 0.0 and DistanceBetween(_watch_fix, fix) < _watch_min_distance:
+        ret false
+    end
+    ret true
+end
+
+func _watch_poll():
+    seq := _os_watch_seq()
+    if seq == _watch_seen:
+        ret
+    end
+    _watch_seen = seq
+    fix := _os_watch_fix()
+    if not _watch_accept(fix):
+        ret
+    end
+    _watch_fix = fix
+    if _watch_hook_set:
+        _watch_hook(fix)
+    end
+end
+
+func _heading_poll():
+    seq := _os_heading_seq()
+    if seq == _heading_seen:
+        ret
+    end
+    _heading_seen = seq
+    _heading_last = _os_heading()
+    if _heading_hook_set:
+        _heading_hook(_heading_last)
+    end
+end
+
 func _perm_name(p: Permission): str:
     ret match p:
         Permission.Camera: "camera" end
         Permission.Microphone: "microphone" end
         Permission.Location: "location" end
+        Permission.Contacts: "contacts" end
+        Permission.Bluetooth: "bluetooth" end
         else: "notifications" end
     end
 end
@@ -219,6 +452,72 @@ pub func Haptic(kind: HapticKind): bool:
     ret _os_haptic(code)
 end
 
+@en "CanPlayPatterns"
+@fa "قابل پخش الگو"
+pub func CanPlayPatterns(): bool:
+    ret (_os_haptic_caps() & 1) != 0
+end
+
+@en "HasHapticIntensity"
+@fa "دارای شدت لرزش"
+pub func HasHapticIntensity(): bool:
+    ret (_os_haptic_caps() & 2) != 0
+end
+
+@en "PatternDuration"
+@fa "مدت الگو"
+pub func PatternDuration(steps: Vector<HapticStep>): int:
+    values := _haptic_values(steps)
+    defer values.Free()
+    mut total := 0
+    mut i := 0
+    until i < values.Len():
+        total += values.Get(i) as int
+        i += 3
+    end
+    ret total
+end
+
+@en "PlayPattern"
+@fa "پخش الگوی لرزش"
+pub func PlayPattern(steps: Vector<HapticStep>, looped: bool): bool:
+    values := _haptic_values(steps)
+    defer values.Free()
+    mut felt := false
+    mut i := 0
+    until i < values.Len():
+        if values.Get(i + 1) > 0.0:
+            felt = true
+        end
+        i += 3
+    end
+    if not felt:
+        ret false
+    end
+    ret _os_haptic_play(values, looped)
+end
+
+@en "StopHaptics"
+@fa "توقف لرزش"
+pub func StopHaptics(): bool:
+    ret _os_haptic_stop()
+end
+
+@en "PlayEffect"
+@fa "پخش اثر لرزش"
+pub func PlayEffect(effect: HapticEffect): bool:
+    code := match effect:
+        HapticEffect.Click: 0 end
+        HapticEffect.DoubleClick: 1 end
+        HapticEffect.HeavyClick: 2 end
+        HapticEffect.Tick: 3 end
+        HapticEffect.Success: 4 end
+        HapticEffect.Warning: 5 end
+        else: 6 end
+    end
+    ret _os_haptic_effect(code)
+end
+
 @en "DataDir"
 @fa "پوشه داده"
 pub func DataDir(): str:
@@ -268,6 +567,12 @@ pub func SecureDelete(key: str): bool:
         ret false
     end
     ret _os_secure_delete(key)
+end
+
+@en "IsSecureReady"
+@fa "ذخیره امن آماده است"
+pub func IsSecureReady(): bool:
+    ret _os_secure_ready()
 end
 
 @en "Model"
@@ -444,6 +749,63 @@ pub func OnChange(hook: func ()):
     _hook_set = true
 end
 
+@en "Listen"
+@fa "گوش دادن"
+pub func Listen(hook: func ()):
+    _listeners.Push(hook)
+end
+
+@en "Watch"
+@fa "پاییدن"
+pub func Watch(ms: int, ready: func () bool): int:
+    every := ms < 1 ? 1 : ms
+    repeat _watch_ms.Len() in i:
+        if _watch_ms[i] == 0:
+            _watch_ms[i] = every
+            _watch_ready[i] = ready
+            ret i + 1
+        end
+    end
+    _watch_ms.Push(every)
+    _watch_ready.Push(ready)
+    ret _watch_ms.Len()
+end
+
+@en "Unwatch"
+@fa "پایان پاییدن"
+pub func Unwatch(id: int):
+    if id >= 1 and id <= _watch_ms.Len():
+        _watch_ms[id - 1] = 0
+    end
+end
+
+@en "WatchInterval"
+@fa "فاصله پاییدن"
+pub func WatchInterval(): int:
+    mut least := 0
+    each ms in _watch_ms:
+        if ms > 0 and (least == 0 or ms < least):
+            least = ms
+        end
+    end
+    ret least
+end
+
+@en "WatchReady"
+@fa "آماده بودن پاییده ها"
+pub func WatchReady(): bool:
+    mut any := false
+    repeat _watch_ms.Len() in i:
+        if _watch_ms[i] > 0:
+            ready := _watch_ready[i]
+            if ready():
+                any = true
+            end
+        end
+    end
+    ret any
+end
+
 @en "OnOpenURL"
 @fa "هنگام باز شدن پیوند"
 pub func OnOpenURL(hook: func (str)):
@@ -457,6 +819,12 @@ pub func LaunchURL(): str:
     ret _os_launch_url()
 end
 
+@en "CanOpenSettings"
+@fa "قابل گشودن تنظیمات"
+pub func CanOpenSettings(): bool:
+    ret _os_can_open_settings()
+end
+
 @en "OpenSettings"
 @fa "گشودن تنظیمات"
 pub func OpenSettings(): bool:
@@ -466,8 +834,13 @@ end
 @en "Notify"
 @fa "آگاه کردن"
 pub func Notify():
+    _watch_poll()
+    _heading_poll()
     if _hook_set:
         _hook()
+    end
+    each l in _listeners:
+        l()
     end
     if _url_hook_set:
         url := _os_take_url()
@@ -543,6 +916,138 @@ pub func LastLocation(): Location:
     ret _os_location()
 end
 
+@en "CanWatchLocation"
+@fa "قابل پاییدن مکان"
+pub func CanWatchLocation(): bool:
+    ret _os_watch_supported()
+end
+
+@en "WatchLocation"
+@fa "پاییدن مکان"
+pub func WatchLocation(accuracy: LocationAccuracy, min_distance_m: f64, min_interval_ms: int): bool:
+    code := match accuracy:
+        LocationAccuracy.High: 0 end
+        LocationAccuracy.Balanced: 1 end
+        else: 2 end
+    end
+    _watch_min_distance = min_distance_m < 0.0 ? 0.0 : min_distance_m
+    _watch_min_interval = min_interval_ms < 0 ? 0 : min_interval_ms
+    _watch_fix = Location {}
+    _watch_seen = _os_watch_seq()
+    ret _os_watch_start(code, _watch_min_distance, _watch_min_interval)
+end
+
+@en "StopWatch"
+@fa "توقف پاییدن مکان"
+pub func StopWatch(): bool:
+    stopped := _os_watch_stop()
+    _watch_seen = _os_watch_seq()
+    ret stopped
+end
+
+@en "IsWatching"
+@fa "در حال پاییدن مکان"
+pub func IsWatching(): bool:
+    s := _os_watch_state()
+    ret s == 1 or s == 2
+end
+
+@en "WatchStatus"
+@fa "وضعیت پاییدن مکان"
+pub func WatchStatus(): LocationState:
+    ret match _os_watch_state():
+        1: LocationState.Pending end
+        2: LocationState.Ready end
+        3: LocationState.Failed end
+        else: LocationState.Idle end
+    end
+end
+
+@en "WatchedLocation"
+@fa "مکان پاییده شده"
+pub func WatchedLocation(): Location:
+    _watch_poll()
+    ret _watch_fix
+end
+
+@en "OnLocation"
+@fa "هنگام تغییر مکان"
+pub func OnLocation(hook: func (Location)):
+    _watch_hook = hook
+    _watch_hook_set = true
+end
+
+@en "DistanceBetween"
+@fa "فاصله دو مکان"
+pub func DistanceBetween(a: Location, b: Location): f64:
+    lat1 := math.Radians(a.latitude)
+    lat2 := math.Radians(b.latitude)
+    dlat := lat2 - lat1
+    dlon := math.Radians(b.longitude - a.longitude)
+    sa := math.Sin(dlat / 2.0)
+    so := math.Sin(dlon / 2.0)
+    sum := sa * sa + math.Cos(lat1) * math.Cos(lat2) * so * so
+    h := sum > 1.0 ? 1.0 : sum
+    ret 2.0 * 6371008.8 * math.Atan2(math.Sqrt(h), math.Sqrt(1.0 - h))
+end
+
+@en "BearingBetween"
+@fa "سمت دو مکان"
+pub func BearingBetween(a: Location, b: Location): f64:
+    lat1 := math.Radians(a.latitude)
+    lat2 := math.Radians(b.latitude)
+    dlon := math.Radians(b.longitude - a.longitude)
+    y := math.Sin(dlon) * math.Cos(lat2)
+    x := math.Cos(lat1) * math.Sin(lat2) - math.Sin(lat1) * math.Cos(lat2) * math.Cos(dlon)
+    deg := math.Mod(math.Degrees(math.Atan2(y, x)) + 360.0, 360.0)
+    ret deg
+end
+
+@en "CanWatchHeading"
+@fa "قابل پاییدن جهت"
+pub func CanWatchHeading(): bool:
+    ret _os_heading_supported()
+end
+
+@en "WatchHeading"
+@fa "پاییدن جهت"
+pub func WatchHeading(min_degrees: f64): bool:
+    _heading_seen = _os_heading_seq()
+    if not _os_heading_start(min_degrees < 0.0 ? 0.0 : min_degrees):
+        ret false
+    end
+    _heading_last = CompassHeading {}
+    ret true
+end
+
+@en "StopHeading"
+@fa "توقف پاییدن جهت"
+pub func StopHeading(): bool:
+    stopped := _os_heading_stop()
+    _heading_seen = _os_heading_seq()
+    ret stopped
+end
+
+@en "IsWatchingHeading"
+@fa "در حال پاییدن جهت"
+pub func IsWatchingHeading(): bool:
+    ret _os_heading_running()
+end
+
+@en "Heading"
+@fa "جهت قطب نما"
+pub func Heading(): CompassHeading:
+    _heading_poll()
+    ret _heading_last
+end
+
+@en "OnHeading"
+@fa "هنگام تغییر جهت"
+pub func OnHeading(hook: func (CompassHeading)):
+    _heading_hook = hook
+    _heading_hook_set = true
+end
+
 @en "PickPhoto"
 @fa "برگزیدن عکس"
 pub func PickPhoto(): bool:
@@ -570,4 +1075,93 @@ end
 @fa "آخرین عکس"
 pub func LastPhoto(): str:
     ret _os_photo_path()
+end
+
+@en "Contacts"
+@fa "مخاطب ها"
+pub func Contacts(): Vector<Contact>:
+    mut out := Vector {} as Vector<Contact>
+    all := _os_contacts()
+    if all.Len() == 0:
+        ret out
+    end
+    records := all.Split("\x1e")
+    defer records.Free()
+    each record in records:
+        fields := record.Split("\x1f")
+        if fields.Len() == 3:
+            out.Push(Contact { name = fields[0], phone = fields[1], email = fields[2] })
+        end
+        fields.Free()
+    end
+    ret out
+end
+
+@en "BluetoothStatus"
+@fa "وضعیت بلوتوث دستگاه"
+pub func BluetoothStatus(): BluetoothState:
+    ret match _os_bt_state():
+        1: BluetoothState.Unsupported end
+        2: BluetoothState.Off end
+        3: BluetoothState.On end
+        else: BluetoothState.Unknown end
+    end
+end
+
+@web "none"
+@en "ScanBluetooth"
+@fa "جستجوی بلوتوث"
+pub func ScanBluetooth(seconds: int): bool:
+    if seconds <= 0:
+        ret false
+    end
+    if seconds > 60:
+        ret _os_bt_scan(60)
+    end
+    ret _os_bt_scan(seconds)
+end
+
+@web "none"
+@en "StopBluetoothScan"
+@fa "توقف جستجوی بلوتوث"
+pub func StopBluetoothScan(): bool:
+    ret _os_bt_stop()
+end
+
+@web "none"
+@en "IsScanningBluetooth"
+@fa "در حال جستجوی بلوتوث"
+pub func IsScanningBluetooth(): bool:
+    ret _os_bt_scanning()
+end
+
+@web "none"
+@en "BluetoothDevices"
+@fa "دستگاه های بلوتوث"
+pub func BluetoothDevices(): Vector<BluetoothDevice>:
+    mut out := Vector {} as Vector<BluetoothDevice>
+    all := _os_bt_devices()
+    if all.Len() == 0:
+        ret out
+    end
+    records := all.Split("\x1e")
+    mem.Free(all as void*)
+    defer records.FreeAll()
+    each record in records:
+        fields := record.Split("\x1f")
+        if fields.Len() == 4:
+            out.Push(BluetoothDevice {
+                id = fields[0],
+                name = fields[1],
+                signal = conv.AtoiOr(fields[2], 0),
+                paired = fields[3] == "1"
+            })
+            mem.Free(fields[2] as void*)
+            mem.Free(fields[3] as void*)
+            fields.Free()
+        else:
+            fields.FreeAll()
+        end
+    end
+    ret out
 end

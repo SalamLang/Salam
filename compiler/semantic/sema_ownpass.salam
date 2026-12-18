@@ -1,0 +1,268 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package semantic
+
+import str
+
+include at "../ast.salam"
+
+include co "../sal_core.salam"
+
+mut g_ocp_inner := HashMap {} as HashMap<int, int>
+mut g_ocp_sites := HashMap {} as HashMap<int, int>
+mut g_ocp_lam := HashMap {} as HashMap<i64, int>
+mut g_ocp_cand := Vector {} as Vector<int>
+mut g_ocp_fill := Vector {} as Vector<int>
+mut g_ocp_slot := Vector {} as Vector<int>
+
+func ocp_join(x: int, y: int): int:
+    if ocb_grows(x) and ocb_grows(y):
+        ret x == OCB_GROW ? y : x
+    end
+    ret x == y ? x : OCB_UNKNOWN
+end
+
+func ocp_param(s &: Sema, o &: Ow, a &: at.Ast, lam: int, i: int): int:
+    if i >= at.ChildCount(a, lam):
+        ret OCB_UNKNOWN
+    end
+    ret ocb_effect(s, o, a, lam, at.At(a, at.Child(a, lam, i)).name)
+end
+
+func ocp_inner(s &: Sema, o &: Ow, a &: at.Ast, ci: int, i: int): int:
+    mut eff := -1
+    repeat g_ocp_cand.Len() in k:
+        if g_ocp_cand.Get(k) == ci:
+            e := ocp_param(s, o, a, g_ocp_fill.Get(k), i)
+            eff = eff < 0 ? e : ocp_join(eff, e)
+        end
+    end
+    ret eff < 0 ? OCB_UNKNOWN : eff
+end
+
+func ocp_flow(s &: Sema, o &: Ow, a &: at.Ast, call: int, i: int): int:
+    d := su_call_decl(s, call)
+    pn := at.Child(a, d, i)
+    body := at.At(a, d).a
+    base := ow_effect(s, call, i + 1)
+    if pn == 0 or at.KindOf(a, pn) != at.AST_PARAM or base == SU_FREE or base == SU_FREE + 100:
+        ret OCB_UNKNOWN
+    end
+    name := at.At(a, pn).name
+    if ocb_named(a, body, name):
+        ret OCB_UNKNOWN
+    end
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut found := false
+    mut grows := false
+    mut reads := true
+    mut known := true
+    each r in refs:
+        p := su_parent(pm, r)
+        if p == 0 or su_in_lambda(a, pm, r) or
+            (at.KindOf(a, p) == at.AST_ASSIGN and at.At(a, p).a == r):
+            known = false
+            break
+        end
+        if at.KindOf(a, p) != at.AST_CALL or not g_ocp_inner.Has(p):
+            if su_classify(s, a, pm, r) != SU_READ:
+                reads = false
+            end
+            continue
+        end
+        lam := g_ocp_lam.GetOr(io_key(call, g_ocp_slot.Get(g_ocp_inner.Get(p))), 0)
+        repeat at.ChildCount(a, p) in j:
+            if at.Child(a, p, j) == r:
+                e := lam == 0 ? OCB_UNKNOWN : ocp_param(s, o, a, lam, j)
+                found = true
+                if ocb_grows(e):
+                    grows = true
+                end
+                if e != OCB_READ and e != OCB_GROW:
+                    reads = false
+                end
+            end
+        end
+    end
+    refs.Free()
+    pm.Free()
+    if not known or not found:
+        ret OCB_UNKNOWN
+    end
+    if grows:
+        ret reads ? OCB_GROW : OCB_GROW_KEEP
+    end
+    ret reads ? OCB_READ : OCB_UNKNOWN
+end
+
+func ocp_outer(s &: Sema, o &: Ow, a &: at.Ast, call: int, i: int): int:
+    key := "p" + call + ":" + i
+    if o.cbe.Has(key):
+        ret o.cbe.Get(key)
+    end
+    eff := ocp_flow(s, o, a, call, i)
+    o.cbe.Put(co.Share(key), eff)
+    ret eff
+end
+
+func ocp_called_only(s &: Sema, a &: at.Ast, c: IoCand, calls &: Vector<int>): bool:
+    body := at.At(a, c.fnid).a
+    name := at.At(a, at.Child(a, c.fnid, c.slot - 1)).name
+    if ocb_named(a, body, name):
+        ret false
+    end
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut ok := refs.Len() > 0
+    each r in refs:
+        p := su_parent(pm, r)
+        if p == 0 or at.KindOf(a, p) != at.AST_CALL or at.At(a, p).a != r or
+            su_in_lambda(a, pm, r) or su_call_decl(s, p) != 0:
+            ok = false
+            break
+        end
+        calls.Push(p)
+    end
+    refs.Free()
+    pm.Free()
+    ret ok
+end
+
+func ocp_value(s &: Sema, a &: at.Ast, c: IoCand, t: IoSite): int:
+    if at.ChildCount(a, t.call) != at.ChildCount(a, c.fnid):
+        ret 0
+    end
+    arg := ow_strip_cast(a, at.Child(a, t.call, c.slot - 1))
+    if arg == 0 or at.KindOf(a, arg) == at.AST_LAMBDA:
+        ret arg
+    end
+    if t.lam or at.KindOf(a, arg) != at.AST_IDENTIFIER:
+        ret 0
+    end
+    fnid := s.own_fns.Get(t.fi)
+    body := at.At(a, fnid).a
+    name := at.At(a, arg).name
+    repeat at.ChildCount(a, fnid) in i:
+        if str.Equals(at.At(a, at.Child(a, fnid, i)).name, name):
+            ret 0
+        end
+    end
+    decl := ocb_local(a, body, name)
+    lam := decl == 0 ? 0 : ow_strip_cast(a, at.At(a, decl).a)
+    if lam == 0 or at.KindOf(a, lam) != at.AST_LAMBDA:
+        ret 0
+    end
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    seen := su_in_scope(a, pm, decl, arg)
+    pm.Free()
+    ret seen ? lam : 0
+end
+
+func ocp_cands(s &: Sema, a &: at.Ast, start: int, total: int, cands &: Vector<IoCand>):
+    mut fi := start
+    until fi < total:
+        if io_plain(s, a, fi):
+            fnid := s.own_fns.Get(fi)
+            repeat at.ChildCount(a, fnid) in i:
+                pn := at.Child(a, fnid, i)
+                if pn == 0 or at.KindOf(a, pn) != at.AST_PARAM or at.At(a, pn).is_ref:
+                    continue
+                end
+                ptype := at.At(a, pn).ty
+                if ptype != 0 and str.StartsWith(at.At(a, ptype).type_str, "func"):
+                    cands.Push(IoCand { fnid = fnid, slot = i + 1, fi = fi })
+                end
+            end
+        end
+        fi++
+    end
+end
+
+func ocp_reset:
+    g_ocp_cand.Clear()
+    g_ocp_fill.Clear()
+    g_ocp_slot.Clear()
+    if g_ocp_inner.Size() == 0:
+        ret
+    end
+    g_ocp_inner.Free()
+    g_ocp_sites.Free()
+    g_ocp_lam.Free()
+    g_ocp_inner = HashMap {} as HashMap<int, int>
+    g_ocp_sites = HashMap {} as HashMap<int, int>
+    g_ocp_lam = HashMap {} as HashMap<i64, int>
+end
+
+func ocp_run(s &: Sema, a &: at.Ast, start: int, total: int):
+    ocp_reset()
+    mut cands := Vector {} as Vector<IoCand>
+    ocp_cands(s, a, start, total, cands)
+    if cands.Len() == 0:
+        cands.Free()
+        ret
+    end
+    mut firsts := HashMap {} as HashMap<int, int>
+    repeat cands.Len() in bi:
+        g_ocp_slot.Push(cands.Get(bi).slot)
+        if not firsts.Has(cands.Get(bi).fnid):
+            firsts.Put(cands.Get(bi).fnid, bi)
+        end
+    end
+    mut sites := Vector {} as Vector<IoSite>
+    mut known := HashMap {} as HashMap<int, int>
+    mut fi := start
+    until fi < total:
+        io_calls(s, a, at.At(a, s.own_fns.Get(fi)).a, fi, false, firsts, cands, sites, known)
+        fi++
+    end
+    io_mentions(a, cands, known)
+    known.Free()
+    firsts.Free()
+    repeat cands.Len() in ci:
+        c := cands.Get(ci)
+        mut calls := Vector {} as Vector<int>
+        mut ok := c.ok and c.sites > 0 and ocp_called_only(s, a, c, calls)
+        mut lams := Vector {} as Vector<int>
+        mut at_call := Vector {} as Vector<int>
+        each t in sites:
+            if ok and t.cand == ci:
+                lam := ocp_value(s, a, c, t)
+                ok = lam != 0
+                lams.Push(lam)
+                at_call.Push(t.call)
+            end
+        end
+        if ok:
+            each inner in calls:
+                g_ocp_inner.Put(inner, ci)
+            end
+            repeat lams.Len() in k:
+                g_ocp_cand.Push(ci)
+                g_ocp_fill.Push(lams.Get(k))
+                g_ocp_sites.Put(at_call.Get(k), 1)
+                g_ocp_lam.Put(io_key(at_call.Get(k), c.slot), lams.Get(k))
+            end
+        end
+        calls.Free()
+        lams.Free()
+        at_call.Free()
+    end
+    cands.Free()
+    sites.Free()
+end

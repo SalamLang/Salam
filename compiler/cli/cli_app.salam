@@ -13,8 +13,13 @@
 
 package cli
 
+import crypto
 import os
 import io
+import os.platform
+import os.process
+import os.user
+import sort
 import str
 
 include pth "../sal_path.salam"
@@ -23,36 +28,88 @@ include i18 "../i18n.salam"
 include co "../sal_core.salam"
 include sm "../semantic/semantic.salam"
 
-func app_script_name(platform: str): str:
-    if str.Equals(platform, "android"):
-        ret "build-android-app.sh"
-    end
-    if str.Equals(platform, "ios"):
-        ret "build-ios-app.sh"
+func app_known(platform: str): bool:
+    ret str.Equals(platform, "android") or str.Equals(platform, "ios")
+end
+
+func app_tool_dir(root: str): str:
+    each place in ["/mobile", "/compiler/mobile"]:
+        dir := root + place
+        if os.Exists(dir + "/tool/main.salam"):
+            ret dir
+        end
     end
     ret ""
 end
 
-func app_root_ok(root: str, script: str): bool:
-    if str.Len(root) == 0:
-        ret false
-    end
-    ret os.Exists(pth.PathJoin(pth.PathJoin(pth.PathJoin(root, "tools"), "bash"), script))
+func app_root_ok(root: str): bool:
+    ret str.Len(root) > 0 and str.Len(app_tool_dir(root)) > 0
 end
 
-func app_find_root(script: str): str:
+func app_find_root(): str:
     env := os.Env("SALAM_MOBILE_ROOT")
-    if app_root_ok(env, script):
+    if app_root_ok(env):
         ret env
     end
     std := sm.GetStdlibRoot()
     if str.Len(std) > 0:
         root := pth.PathDir(pth.PathTrimSep(std))
-        if app_root_ok(root, script):
+        if app_root_ok(root):
             ret root
         end
     end
     ret ""
+end
+
+func app_tool_key(dir: str): str:
+    mut text := co.VERSION + co.GIT_COMMIT + co.BUILD_DATE
+    each part in ["/tool/app", "/apk/apk"]:
+        names := os.ListDir(dir + part)
+        sort.Sort(names)
+        each name in names:
+            text += os.ReadFile(dir + part + "/" + name)
+        end
+    end
+    ret str.Substr(crypto.Sha256Hex(text), 0, 16)
+end
+
+func app_spawn(program: str, args: Vector<str>, cwd: str, root: str): int:
+    mut cmd := process.Command { program = program, args = args, cwd = cwd }
+    cmd.Env("SALAM", app_exe())
+    cmd.Env("SALAM_MOBILE_ROOT", root)
+    mut child := process.Launch(cmd)
+    if not child.ok:
+        io.EPrintln("salam build: " + program + ": " + child.error)
+        ret 1
+    end
+    status := child.Wait(-1)
+    child.Close()
+    ret status.ReturnCode()
+end
+
+func app_tool(root: str): str:
+    dir := pth.PathIsAbs(root) ? app_tool_dir(root) : pth.PathJoin(os.Cwd(), app_tool_dir(root))
+    cache := user.CacheDir() + "/salam/app-tool"
+    name := platform.IsWindows() ? "salam-app.exe" : "salam-app"
+    home := cache + "/" + app_tool_key(dir)
+    ready := home + "/" + name
+    if os.Exists(ready):
+        ret ready
+    end
+    work := home + "." + str.FromInt(os.Pid() as i64)
+    if os.MkdirAll(work) != 0:
+        io.EPrintln("salam build: cannot make the folder " + work)
+        ret ""
+    end
+    mut args := Vector {} as Vector<str>
+    args.Push("build")
+    args.Push(dir + "/tool/main.salam")
+    args.Push("--output=" + work + "/" + name)
+    args.Push("--log-level=warn")
+    code := app_spawn(app_exe(), args, work, root)
+    _moved := code == 0 ? os.Move(work, home) : -1
+    _gone := os.RemoveAll(work)
+    ret os.Exists(ready) ? ready : ""
 end
 
 func app_exe(): str:
@@ -78,41 +135,26 @@ func app_wants_help(opt &: dr.Dr): bool:
     ret false
 end
 
-if SALAM_OS_WINDOWS:
-    func app_host_windows(): bool:
-        ret true
-    end
-else:
-    func app_host_windows(): bool:
-        ret false
-    end
-end
-
 func app_cmd(opt &: dr.Dr): int:
-    if app_host_windows():
-        io.EPrintln(i18.Tr("salam build: building phone apps is not supported on Windows; use Linux or macOS"))
-        ret 2
-    end
     if app_wants_help(opt):
-        println i18.Tr("salam build --platform=android|ios: build a program with the native UI into a phone app\n\nUsage:\n  salam build --platform=android APP.salam -o DIR -- [--id ID] [--name LABEL] [--icon PNG] [--icon-bg COLOR] [--splash-color COLOR] [--splash-icon PNG] [--version NAME] [--build N]\n      [--min-sdk N] [--target-sdk N] [--orientation O] [--category C] [--config FILE] [--abi LIST|all] [--size] [--split] [--no-strip]\n      [--release] [--aab] [--keystore FILE --keystore-pass P --key-alias A [--key-pass P]]\n      [--fonts DIR] [--assets DIR] [--permission NAME]... [--no-apk] [--run]\n  salam build --platform=ios APP.salam -o DIR -- [--device] [--id ID] [--name LABEL] [--icon PNG] [--splash-color COLOR] [--splash-icon PNG]\n      [--ipa] [--team ID] [--profile FILE] [--sign-identity NAME] [--version NAME] [--build N] [--min-ios V] [--orientation O] [--category C] [--config FILE] [--permission NAME]...\n\nandroid needs the Android SDK with an NDK and a JDK 21; --run installs and starts the app\non the connected phone or emulator. ios needs Xcode on macOS and builds for the simulator\nunless --device is given. The build files come from the release folder next to std/, or\nfrom SALAM_MOBILE_ROOT.")
+        println i18.Tr("salam build --platform=android|ios: build a program with the native UI into a phone app\n\nUsage:\n  salam build --platform=android APP.salam -o DIR -- [--id ID] [--name LABEL] [--icon PNG] [--icon-bg COLOR] [--splash-color COLOR] [--splash-icon PNG] [--version NAME] [--build N]\n      [--min-sdk N] [--target-sdk N] [--orientation O] [--category C] [--config FILE] [--abi LIST|all] [--size] [--split] [--no-strip]\n      [--release] [--aab] [--keystore FILE --keystore-pass P --key-alias A [--key-pass P]]\n      [--fonts DIR] [--assets DIR] [--permission NAME]... [--no-apk] [--run] [--key KEY.pem --cert CERT.pem] [--gradle] [--native|--llvm]\n  salam build --platform=ios APP.salam -o DIR -- [--device|--simulator] [--id ID] [--name LABEL] [--icon PNG] [--splash-color COLOR] [--splash-icon PNG]\n      [--ipa] [--key KEY.pem --cert FILE.cer --profile FILE [--chain FILE]] [--team ID] [--sign-identity NAME] [--version NAME] [--build N] [--min-ios V] [--orientation O] [--category C] [--config FILE] [--permission NAME]...\n      [--native] [--linker builtin|system] [--sim-arch arm64|x86_64]\n\nandroid needs nothing but a Salam release folder, or the Android NDK if you have it;\n--aab makes the bundle for Google Play. Only --keystore and --gradle need the SDK and a JDK 21.\n--new-key DIR makes key.pem and cert.pem for --key and --cert. --run installs and starts the app\non the connected phone or emulator. ios uses Xcode when the Mac has it and builds for the simulator\nunless --device is given. Without Xcode, also on Linux and Windows, it builds for a phone unless\n--simulator is given; --key, --cert and --profile sign the app with files from Apple's website,\nand --new-key DIR makes key.pem and the certificate request to upload there. The build files come\nfrom the release folder next to std/, or from SALAM_MOBILE_ROOT.")
         ret 0
     end
     if opt.run_args.Len() == 0:
         io.EPrintln(i18.Tr("salam build: name a platform: salam build --platform=android APP.salam -o DIR"))
         ret 2
     end
-    platform := opt.run_args.Get(0)
-    script := app_script_name(platform)
-    if str.Len(script) == 0:
+    target := opt.run_args.Get(0)
+    if not app_known(target):
         io.EPrintln(
             co.Format1(
                 i18.Tr("salam build: unknown platform '%s' (available: android, ios)"),
-                co.ArgStr(platform)
+                co.ArgStr(target)
             )
         )
         ret 2
     end
-    root := app_find_root(script)
+    root := app_find_root()
     if str.Len(root) == 0:
         io.EPrintln(
             i18.Tr(
@@ -121,12 +163,9 @@ func app_cmd(opt &: dr.Dr): int:
         )
         ret 2
     end
-    path := pth.PathJoin(pth.PathJoin(pth.PathJoin(root, "tools"), "bash"), script)
-    mut cmd := "SALAM=" + shell_arg(app_exe()) + " sh " + shell_arg(path)
-    mut i := 1
-    until i < opt.run_args.Len():
-        cmd += " " + shell_arg(opt.run_args.Get(i))
-        i++
+    tool := app_tool(root)
+    if str.Len(tool) == 0:
+        ret 1
     end
-    ret os.Run(cmd)
+    ret app_spawn(tool, opt.run_args, "", root)
 end

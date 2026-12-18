@@ -1,0 +1,1110 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package qrcode
+
+import image
+import math
+import mem
+
+const _MOST_BYTES := 2147483647
+
+const _MOST_SIDE := 65535
+
+const _ALL_PAIRS := 48
+
+const _NEAREST := 24
+
+const _MOST_CENTERS := 1024
+
+const _MOST_SEEN := 4096
+
+struct _Center:
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub size: f64 = 0.0
+    pub count: int = 0
+end
+
+struct _Scan:
+    pub w: int = 0
+    pub h: int = 0
+    pub gray: u8* = null
+    pub stride: int = 0
+    pub inv: bool = false
+    pub sw: int = 0
+    pub cut: Vector<int> = Vector {}
+    pub bits: u8* = null
+    pub centers: Vector<_Center> = Vector {}
+    pub runs: Vector<int> = Vector {}
+end
+
+struct _Xform:
+    pub a11: f64 = 0.0
+    pub a21: f64 = 0.0
+    pub a31: f64 = 0.0
+    pub a12: f64 = 0.0
+    pub a22: f64 = 0.0
+    pub a32: f64 = 0.0
+    pub a13: f64 = 0.0
+    pub a23: f64 = 0.0
+    pub a33: f64 = 1.0
+end
+
+struct _Fit:
+    pub tl: _Center = _Center {}
+    pub tr: _Center = _Center {}
+    pub bl: _Center = _Center {}
+    pub dim: int = 0
+    pub bx: f64 = 0.0
+    pub by: f64 = 0.0
+    pub score: f64 = 9999.0
+end
+
+struct _Pick:
+    pub i: int = -1
+    pub j: int = -1
+    pub k: int = -1
+    pub score: f64 = -1.0
+end
+
+inline func _bin(s &: _Scan, x: int, y: int): bool:
+    ret s.bits[y * s.w + x] != (0 as u8)
+end
+
+func _clamp(v: int, lo: int, hi: int): int:
+    if v < lo: ret lo end
+    if v > hi: ret hi end
+    ret v
+end
+
+func _thresholds(s &: _Scan):
+    w := s.w
+    h := s.h
+    sw := (w + 7) / 8
+    sh := (h + 7) / 8
+    s.sw = sw
+    s.cut.Clear()
+    s.cut.Reserve(sw * sh)
+    if sw < 5 or sh < 5:
+        mut lo := 255
+        mut hi := 0
+        repeat h in y:
+            repeat w in x:
+                p := s.gray[y * s.stride + x] as int
+                if p < lo: lo = p end
+                if p > hi: hi = p end
+            end
+        end
+        repeat sw * sh:
+            s.cut.Push((lo + hi) / 2)
+        end
+        ret
+    end
+    mut avg := Vector {} as Vector<int>
+    avg.Reserve(sw * sh)
+    repeat sh in row:
+        y0 := _clamp(row * 8, 0, h - 8)
+        repeat sw in col:
+            x0 := _clamp(col * 8, 0, w - 8)
+            mut sum := 0
+            mut lo := 255
+            mut hi := 0
+            repeat 8 in yy:
+                base := (y0 + yy) * s.stride + x0
+                repeat 8 in xx:
+                    p := s.gray[base + xx] as int
+                    sum += p
+                    if p < lo: lo = p end
+                    if p > hi: hi = p end
+                end
+            end
+            mut a := sum / 64
+            if hi - lo <= 24:
+                a = lo / 2
+                if row > 0 and col > 0:
+                    up := avg.Get((row - 1) * sw + col)
+                    left := avg.Get(row * sw + col - 1)
+                    diag := avg.Get((row - 1) * sw + col - 1)
+                    n := (up + 2 * left + diag) / 4
+                    if lo < n: a = n end
+                end
+            end
+            avg.Push(a)
+        end
+    end
+    repeat sh in row:
+        top := _clamp(row, 2, sh - 3)
+        repeat sw in col:
+            left := _clamp(col, 2, sw - 3)
+            mut sum := 0
+            mut dy := -2
+            until dy <= 2:
+                at := (top + dy) * sw + left
+                sum += avg.Get(at - 2) + avg.Get(at - 1) + avg.Get(at)
+                sum += avg.Get(at + 1) + avg.Get(at + 2)
+                dy++
+            end
+            s.cut.Push(sum / 25)
+        end
+    end
+    avg.Free()
+end
+
+func _binarize(s &: _Scan):
+    w := s.w
+    repeat s.h in y:
+        trow := (y / 8) * s.sw
+        src := y * s.stride
+        dst := y * w
+        repeat s.sw in col:
+            t := s.cut.Get(trow + col)
+            x0 := col * 8
+            mut x1 := x0 + 8
+            if x1 > w: x1 = w end
+            mut x := x0
+            until x < x1:
+                dark := ((s.gray[src + x] as int) <= t) != s.inv
+                s.bits[dst + x] = if dark: 1 as u8 else: 0 as u8 end
+                x++
+            end
+        end
+    end
+end
+
+func _margin(s &: _Scan, px: f64, py: f64): f64:
+    if px < 0.0 or py < 0.0 or px >= (s.w as f64) or py >= (s.h as f64): ret -1.0 end
+    fx := px - 0.5
+    fy := py - 0.5
+    mut x0 := fx as int
+    mut y0 := fy as int
+    if fx < 0.0: x0 = 0 end
+    if fy < 0.0: y0 = 0 end
+    mut x1 := x0 + 1
+    mut y1 := y0 + 1
+    if x1 >= s.w: x1 = s.w - 1 end
+    if y1 >= s.h: y1 = s.h - 1 end
+    mut ax := fx - (x0 as f64)
+    mut ay := fy - (y0 as f64)
+    if ax < 0.0: ax = 0.0 end
+    if ay < 0.0: ay = 0.0 end
+    r0 := y0 * s.stride
+    r1 := y1 * s.stride
+    v0 := (s.gray[r0 + x0] as f64) * (1.0 - ax) + (s.gray[r0 + x1] as f64) * ax
+    v1 := (s.gray[r1 + x0] as f64) * (1.0 - ax) + (s.gray[r1 + x1] as f64) * ax
+    v := v0 * (1.0 - ay) + v1 * ay
+    t := s.cut.Get((py as int) / 8 * s.sw + (px as int) / 8)
+    m := (t as f64) + 0.5 - v
+    ret if s.inv: -m else: m end
+end
+
+func _fabs(v: f64): f64:
+    if v < 0.0: ret -v end
+    ret v
+end
+
+func _cross_ok(c &: Vector<int>, off: int): bool:
+    mut total := 0
+    repeat 5 in i:
+        v := c.Get(off + i)
+        if v == 0: ret false end
+        total += v
+    end
+    if total < 7: ret false end
+    ms := (total as f64) / 7.0
+    mv := ms / 2.0
+    if _fabs(ms - (c.Get(off) as f64)) >= mv: ret false end
+    if _fabs(ms - (c.Get(off + 1) as f64)) >= mv: ret false end
+    if _fabs(ms * 3.0 - (c.Get(off + 2) as f64)) >= mv * 3.0: ret false end
+    if _fabs(ms - (c.Get(off + 3) as f64)) >= mv: ret false end
+    ret _fabs(ms - (c.Get(off + 4) as f64)) < mv
+end
+
+func _center_end(c &: Vector<int>, off: int, end_pos: int): f64:
+    ret ((end_pos - c.Get(off + 4) - c.Get(off + 3)) as f64) - (c.Get(off + 2) as f64) / 2.0
+end
+
+func _line_bin(s &: _Scan, fx: int, fy: int, vertical: bool, p: int): bool:
+    if vertical: ret _bin(s, fx, p) end
+    ret _bin(s, p, fy)
+end
+
+func _run_len(
+    s &: _Scan, fx: int, fy: int, vertical: bool, from: int, step: int, dark: bool, cap: int
+): int:
+    lim := if vertical: s.h else: s.w end
+    mut p := from
+    mut n := 0
+    until p >= 0 and p < lim and n <= cap and _line_bin(s, fx, fy, vertical, p) == dark:
+        n++
+        p += step
+    end
+    ret n
+end
+
+func _cross_check(
+    s &: _Scan, fx: int, fy: int, vertical: bool, max_count: int, orig_total: int
+): f64:
+    lim := if vertical: s.h else: s.w end
+    at := if vertical: fy else: fx end
+    if not _line_bin(s, fx, fy, vertical, at): ret -1.0 end
+    up := _run_len(s, fx, fy, vertical, at, -1, true, lim)
+    r1 := _run_len(s, fx, fy, vertical, at - up, -1, false, max_count)
+    if r1 > max_count or at - up - r1 < 0: ret -1.0 end
+    r0 := _run_len(s, fx, fy, vertical, at - up - r1, -1, true, max_count)
+    if r0 > max_count: ret -1.0 end
+    down := _run_len(s, fx, fy, vertical, at + 1, 1, true, lim)
+    r3 := _run_len(s, fx, fy, vertical, at + 1 + down, 1, false, max_count)
+    if r3 > max_count or at + 1 + down + r3 >= lim: ret -1.0 end
+    r4 := _run_len(s, fx, fy, vertical, at + 1 + down + r3, 1, true, max_count)
+    if r4 > max_count: ret -1.0 end
+    s.runs.Set(5, r0)
+    s.runs.Set(6, r1)
+    s.runs.Set(7, up + down)
+    s.runs.Set(8, r3)
+    s.runs.Set(9, r4)
+    total := r0 + r1 + up + down + r3 + r4
+    if 5 * _abs(total - orig_total) >= 2 * orig_total: ret -1.0 end
+    if not _cross_ok(s.runs, 5): ret -1.0 end
+    ret _center_end(s.runs, 5, at + 1 + down + r3 + r4)
+end
+
+func _add_center(s &: _Scan, row: int, col: int): bool:
+    mut total := 0
+    repeat 5 in i:
+        total += s.runs.Get(i)
+    end
+    mid := s.runs.Get(2)
+    cx := _center_end(s.runs, 0, col)
+    cy := _cross_check(s, cx as int, row, true, mid, total)
+    if cy < 0.0: ret false end
+    cx2 := _cross_check(s, cx as int, cy as int, false, mid, total)
+    if cx2 < 0.0: ret false end
+    ms := (total as f64) / 7.0
+    repeat s.centers.Len() in i:
+        mut c := s.centers.Get(i)
+        if _fabs(cy - c.y) <= ms and _fabs(cx2 - c.x) <= ms:
+            d := _fabs(ms - c.size)
+            if d <= 1.0 or d <= c.size:
+                n := (c.count + 1) as f64
+                k := c.count as f64
+                c.x = (c.x * k + cx2) / n
+                c.y = (c.y * k + cy) / n
+                c.size = (c.size * k + ms) / n
+                c.count++
+                s.centers.Set(i, c)
+                ret true
+            end
+        end
+    end
+    if s.centers.Len() >= _MOST_SEEN: ret false end
+    s.centers.Push(_Center {
+        x = cx2,
+        y = cy,
+        size = ms,
+        count = 1
+    })
+    ret true
+end
+
+func _shift_runs(s &: _Scan):
+    s.runs.Set(0, s.runs.Get(2))
+    s.runs.Set(1, s.runs.Get(3))
+    s.runs.Set(2, s.runs.Get(4))
+    s.runs.Set(3, 1)
+    s.runs.Set(4, 0)
+end
+
+func _find_centers(s &: _Scan):
+    s.centers.Clear()
+    s.runs.Clear()
+    repeat 10:
+        s.runs.Push(0)
+    end
+    w := s.w
+    mut skip := s.h / 240
+    if skip < 1: skip = 1 end
+    mut y := skip - 1
+    until y < s.h:
+        row := y * w
+        repeat 5 in i:
+            s.runs.Set(i, 0)
+        end
+        mut state := 0
+        mut x := 0
+        until x < w:
+            dark := s.bits[row + x]
+            mut e := x + 1
+            until e < w and s.bits[row + e] == dark:
+                e++
+            end
+            run := e - x
+            if dark != (0 as u8):
+                if (state & 1) == 1: state++ end
+                s.runs.Set(state, s.runs.Get(state) + run)
+            else:
+                mut add := run
+                if (state & 1) == 0:
+                    if state == 4:
+                        if _cross_ok(s.runs, 0) and _add_center(s, y, x):
+                            repeat 5 in i:
+                                s.runs.Set(i, 0)
+                            end
+                            state = 1
+                        else:
+                            _shift_runs(s)
+                            state = 3
+                            add--
+                        end
+                    else:
+                        state++
+                    end
+                end
+                s.runs.Set(state, s.runs.Get(state) + add)
+            end
+            x = e
+        end
+        if state == 4 and _cross_ok(s.runs, 0):
+            _add_center(s, y, w)
+        end
+        y += skip
+    end
+end
+
+func _dist2(a: _Center, b: _Center): f64:
+    dx := a.x - b.x
+    dy := a.y - b.y
+    ret dx * dx + dy * dy
+end
+
+func _triple_score(a: _Center, b: _Center, c: _Center): f64:
+    mut lo := a.size
+    mut hi := a.size
+    if b.size < lo: lo = b.size end
+    if c.size < lo: lo = c.size end
+    if b.size > hi: hi = b.size end
+    if c.size > hi: hi = c.size end
+    if hi > lo * 2.5: ret -1.0 end
+    mut d1 := _dist2(a, b)
+    mut d2 := _dist2(b, c)
+    mut d3 := _dist2(a, c)
+    if d1 > d2:
+        t := d1
+        d1 = d2
+        d2 = t
+    end
+    if d2 > d3:
+        t := d2
+        d2 = d3
+        d3 = t
+    end
+    if d1 > d2:
+        t := d1
+        d1 = d2
+        d2 = t
+    end
+    min_side := lo * 7.0
+    if d1 < min_side * min_side: ret -1.0 end
+    ret (_fabs(d3 - 2.0 * d2) + _fabs(d3 - 2.0 * d1)) / d3 + (hi / lo - 1.0) * 0.5
+end
+
+func _xform_square(x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64): _Xform:
+    dx3 := x0 - x1 + x2 - x3
+    dy3 := y0 - y1 + y2 - y3
+    if dx3 == 0.0 and dy3 == 0.0:
+        ret _Xform {
+            a11 = x1 - x0,
+            a21 = x2 - x1,
+            a31 = x0,
+            a12 = y1 - y0,
+            a22 = y2 - y1,
+            a32 = y0,
+            a13 = 0.0,
+            a23 = 0.0,
+            a33 = 1.0
+        }
+    end
+    dx1 := x1 - x2
+    dx2 := x3 - x2
+    dy1 := y1 - y2
+    dy2 := y3 - y2
+    den := dx1 * dy2 - dx2 * dy1
+    a13 := (dx3 * dy2 - dx2 * dy3) / den
+    a23 := (dx1 * dy3 - dx3 * dy1) / den
+    ret _Xform {
+        a11 = x1 - x0 + a13 * x1,
+        a21 = x3 - x0 + a23 * x3,
+        a31 = x0,
+        a12 = y1 - y0 + a13 * y1,
+        a22 = y3 - y0 + a23 * y3,
+        a32 = y0,
+        a13 = a13,
+        a23 = a23,
+        a33 = 1.0
+    }
+end
+
+func _xform_adjoint(t: _Xform): _Xform:
+    ret _Xform {
+        a11 = t.a22 * t.a33 - t.a23 * t.a32,
+        a21 = t.a23 * t.a31 - t.a21 * t.a33,
+        a31 = t.a21 * t.a32 - t.a22 * t.a31,
+        a12 = t.a13 * t.a32 - t.a12 * t.a33,
+        a22 = t.a11 * t.a33 - t.a13 * t.a31,
+        a32 = t.a12 * t.a31 - t.a11 * t.a32,
+        a13 = t.a12 * t.a23 - t.a13 * t.a22,
+        a23 = t.a13 * t.a21 - t.a11 * t.a23,
+        a33 = t.a11 * t.a22 - t.a12 * t.a21
+    }
+end
+
+func _xform_times(a: _Xform, o: _Xform): _Xform:
+    ret _Xform {
+        a11 = a.a11 * o.a11 + a.a21 * o.a12 + a.a31 * o.a13,
+        a21 = a.a11 * o.a21 + a.a21 * o.a22 + a.a31 * o.a23,
+        a31 = a.a11 * o.a31 + a.a21 * o.a32 + a.a31 * o.a33,
+        a12 = a.a12 * o.a11 + a.a22 * o.a12 + a.a32 * o.a13,
+        a22 = a.a12 * o.a21 + a.a22 * o.a22 + a.a32 * o.a23,
+        a32 = a.a12 * o.a31 + a.a22 * o.a32 + a.a32 * o.a33,
+        a13 = a.a13 * o.a11 + a.a23 * o.a12 + a.a33 * o.a13,
+        a23 = a.a13 * o.a21 + a.a23 * o.a22 + a.a33 * o.a23,
+        a33 = a.a13 * o.a31 + a.a23 * o.a32 + a.a33 * o.a33
+    }
+end
+
+func _alignment_at(s &: _Scan, ex: f64, ey: f64, ms: f64, allowance: int, out &: _Center): bool:
+    allow := ((allowance as f64) * ms) as int
+    cx := ex as int
+    cy := ey as int
+    left := _clamp(cx - allow, 0, s.w - 1)
+    right := _clamp(cx + allow, 0, s.w - 1)
+    top := _clamp(cy - allow, 0, s.h - 1)
+    bottom := _clamp(cy + allow, 0, s.h - 1)
+    if ((right - left) as f64) < ms * 3.0 or ((bottom - top) as f64) < ms * 3.0: ret false end
+    mv := ms / 2.0
+    mut best := -1.0
+    mut y := top
+    until y <= bottom:
+        mut run0 := 0
+        mut run1 := 0
+        mut run2 := 0
+        mut state := 0
+        mut x := left
+        until x <= right:
+            dark := _bin(s, x, y)
+            if state == 0:
+                if not dark: run0++ else run0 > 0:
+                    state = 1
+                    run1 = 1
+                end
+            else state == 1:
+                if dark:
+                    run1++
+                else:
+                    state = 2
+                    run2 = 1
+                end
+            else:
+                if not dark:
+                    run2++
+                end
+                if dark or x == right:
+                    near0 := _fabs((run0 as f64) - ms) < mv * 1.5
+                    near1 := _fabs((run1 as f64) - ms) < mv
+                    near2 := _fabs((run2 as f64) - ms) < mv * 1.5
+                    if near0 and near1 and near2:
+                        mx := (x - run2) as f64 - (run1 as f64) / 2.0
+                        mut up := 0
+                        mut down := 0
+                        mut yy := y
+                        until yy >= top and _bin(s, mx as int, yy):
+                            up++
+                            yy--
+                        end
+                        mut lu := 0
+                        until yy >= top and not _bin(s, mx as int, yy):
+                            lu++
+                            yy--
+                        end
+                        yy = y + 1
+                        until yy <= bottom and _bin(s, mx as int, yy):
+                            down++
+                            yy++
+                        end
+                        mut ld := 0
+                        until yy <= bottom and not _bin(s, mx as int, yy):
+                            ld++
+                            yy++
+                        end
+                        vd := (up + down) as f64
+                        near_up := _fabs((lu as f64) - ms) < mv * 1.5
+                        near_down := _fabs((ld as f64) - ms) < mv * 1.5
+                        if near_up and near_down and _fabs(vd - ms) < mv:
+                            my := (y as f64) + 1.0 + ((down - up) as f64) / 2.0
+                            d := (mx - ex) * (mx - ex) + (my - ey) * (my - ey)
+                            if best < 0.0 or d < best:
+                                best = d
+                                out.x = mx
+                                out.y = my
+                            end
+                        end
+                    end
+                    run0 = run2
+                    run1 = 1
+                    run2 = 0
+                    state = 1
+                    if not dark: state = 0 end
+                end
+            end
+            x++
+        end
+        y++
+    end
+    ret best >= 0.0
+end
+
+func _sample(s &: _Scan, t: _Xform, dim: int, g &: _Grid):
+    repeat dim in y:
+        fy := (y as f64) + 0.5
+        repeat dim in x:
+            fx := (x as f64) + 0.5
+            den := t.a13 * fx + t.a23 * fy + t.a33
+            px := (t.a11 * fx + t.a21 * fy + t.a31) / den
+            py := (t.a12 * fx + t.a22 * fy + t.a32) / den
+            g.mods.Set(y * dim + x, if _margin(s, px, py) >= 0.0: 1 as u8 else: 0 as u8 end)
+        end
+    end
+end
+
+func _fit_xform(f: _Fit): _Xform:
+    d3 := (f.dim as f64) - 3.5
+    mut sbr := d3
+    if f.dim > 21: sbr = d3 - 3.0 end
+    to_img := _xform_square(f.tl.x, f.tl.y, f.tr.x, f.tr.y, f.bx, f.by, f.bl.x, f.bl.y)
+    ret _xform_times(to_img, _xform_adjoint(_xform_square(3.5, 3.5, d3, 3.5, sbr, sbr, 3.5, d3)))
+end
+
+func _fit_score(s &: _Scan, f: _Fit, cells &: Vector<int>): f64:
+    t := _fit_xform(f)
+    mut bad := 0
+    mut known := 0
+    mut sum := 0.0
+    n := cells.Len()
+    repeat n in i:
+        c := cells.Get(i)
+        kind := c & 3
+        idx := c >> 2
+        fx := ((idx % f.dim) as f64) + 0.5
+        fy := ((idx / f.dim) as f64) + 0.5
+        den := t.a13 * fx + t.a23 * fy + t.a33
+        px := (t.a11 * fx + t.a21 * fy + t.a31) / den
+        py := (t.a12 * fx + t.a22 * fy + t.a32) / den
+        m := _margin(s, px, py)
+        if kind == 2:
+            sum += _fabs(m)
+        else:
+            known++
+            v := if kind == 1: m else: -m end
+            if v < 0.0: bad++ end
+            sum += v
+        end
+    end
+    ret (bad as f64) * 1000.0 / (known as f64) - sum * 0.6 / (n as f64)
+end
+
+func _fit_cells(dim: int, out &: Vector<int>):
+    mut g := _grid_new(dim)
+    _draw_function_patterns(g, (dim - 17) / 4, 0)
+    s := dim
+    out.Clear()
+    n := dim * dim
+    every := n / 900 + 1
+    fn_every := n / 8000 + 1
+    mut k := 0
+    mut q := 0
+    repeat n in i:
+        x := i % s
+        y := i / s
+        near := (x < 9 and (y < 9 or y >= s - 8)) or (x >= s - 8 and y < 9)
+        info := near and (x == 8 or y == 8)
+        ver := s >= 45 and
+            ((x < 6 and y >= s - 11 and y < s - 8) or (y < 6 and x >= s - 11 and x < s - 8))
+        if info or ver:
+            continue
+        end
+        if g.fn.Get(i) != (0 as u8):
+            q++
+            if q % fn_every == 0: out.Push(i * 4 + (g.mods.Get(i) as int)) end
+        else:
+            k++
+            if k % every == 0: out.Push(i * 4 + 2) end
+        end
+    end
+    g.mods.Free()
+    g.fn.Free()
+end
+
+func _corner(f &: _Fit, k: int, dx: f64, dy: f64):
+    if k == 0:
+        f.bx += dx
+        f.by += dy
+    else k == 1:
+        f.tl.x += dx
+        f.tl.y += dy
+    else k == 2:
+        f.tr.x += dx
+        f.tr.y += dy
+    else:
+        f.bl.x += dx
+        f.bl.y += dy
+    end
+end
+
+func _descend(s &: _Scan, f &: _Fit, cells &: Vector<int>, k: int, step: f64): bool:
+    mut best := f
+    mut dy := -1
+    until dy <= 1:
+        mut dx := -1
+        until dx <= 1:
+            if dx != 0 or dy != 0:
+                mut c := f
+                _corner(c, k, (dx as f64) * step, (dy as f64) * step)
+                c.score = _fit_score(s, c, cells)
+                if c.score < best.score - 0.001: best = c end
+            end
+            dx++
+        end
+        dy++
+    end
+    better := best.score < f.score
+    f = best
+    ret better
+end
+
+func _refine(s &: _Scan, f &: _Fit, cells &: Vector<int>, ms: f64):
+    if f.dim == 21:
+        mut best := f
+        mut dy := -8
+        until dy <= 8:
+            mut dx := -8
+            until dx <= 8:
+                mut c := f
+                c.bx = f.bx + (dx as f64) * ms * 0.5
+                c.by = f.by + (dy as f64) * ms * 0.5
+                c.score = _fit_score(s, c, cells)
+                if c.score < best.score - 0.001: best = c end
+                dx++
+            end
+            dy++
+        end
+        f = best
+    end
+    mut step := if f.dim == 21: ms * 0.5 else: ms * 2.0 end
+    until step >= ms * 0.4:
+        if not _descend(s, f, cells, 0, step): step /= 2.0 end
+    end
+    step = ms * 0.25
+    until step >= ms * 0.1:
+        mut moved := false
+        repeat 4 in k:
+            if _descend(s, f, cells, k, step): moved = true end
+        end
+        if not moved: step /= 2.0 end
+    end
+end
+
+func _walk(s &: _Scan, fx: f64, fy: f64, tx: f64, ty: f64): f64:
+    len := math.Sqrt((tx - fx) * (tx - fx) + (ty - fy) * (ty - fy))
+    if len < 1.0: ret 0.0 end
+    ux := (tx - fx) / len
+    uy := (ty - fy) / len
+    mut state := 0
+    mut d := 0.0
+    until d < len * 1.5:
+        px := fx + ux * d
+        py := fy + uy * d
+        if px < 0.0 or py < 0.0 or px >= (s.w as f64) or py >= (s.h as f64): ret 0.0 end
+        dark := _bin(s, px as int, py as int)
+        if (state == 0 or state == 2) and not dark: state++ end
+        if state == 1 and dark: state = 2 end
+        if state == 3: ret d end
+        d += 0.25
+    end
+    ret 0.0
+end
+
+func _walk_both(s &: _Scan, a: _Center, b: _Center): f64:
+    d1 := _walk(s, a.x, a.y, b.x, b.y)
+    d2 := _walk(s, a.x, a.y, a.x * 2.0 - b.x, a.y * 2.0 - b.y)
+    if d1 <= 0.0 or d2 <= 0.0:
+        if d1 > 0.0: ret d1 / 3.5 end
+        if d2 > 0.0: ret d2 / 3.5 end
+        ret 0.0
+    end
+    ret (d1 + d2) / 7.0
+end
+
+func _module_size(s &: _Scan, tl: _Center, tr: _Center, bl: _Center): f64:
+    mut sum := 0.0
+    mut n := 0
+    v1 := _walk_both(s, tl, tr)
+    v2 := _walk_both(s, tr, tl)
+    v3 := _walk_both(s, tl, bl)
+    v4 := _walk_both(s, bl, tl)
+    if v1 > 0.0:
+        sum += v1
+        n++
+    end
+    if v2 > 0.0:
+        sum += v2
+        n++
+    end
+    if v3 > 0.0:
+        sum += v3
+        n++
+    end
+    if v4 > 0.0:
+        sum += v4
+        n++
+    end
+    if n == 0: ret (tl.size + tr.size + bl.size) / 3.0 end
+    ret sum / (n as f64)
+end
+
+func _map_point(t: _Xform, x: f64, y: f64): Point:
+    den := t.a13 * x + t.a23 * y + t.a33
+    ret Point {
+        x = (t.a11 * x + t.a21 * y + t.a31) / den, y = (t.a12 * x + t.a22 * y + t.a32) / den
+    }
+end
+
+func _transpose(g &: _Grid):
+    s := g.size
+    repeat s in y:
+        mut x := y + 1
+        until x < s:
+            a := g.mods.Get(y * s + x)
+            g.mods.Set(y * s + x, g.mods.Get(x * s + y))
+            g.mods.Set(x * s + y, a)
+            x++
+        end
+    end
+end
+
+func _decode_fit(s &: _Scan, f: _Fit, out &: Decoded): bool:
+    t := _fit_xform(f)
+    mut g := _grid_new(f.dim)
+    _sample(s, t, f.dim, g)
+    mut mirrored := false
+    mut ok := _decode_grid(g, out)
+    if not ok:
+        _transpose(g)
+        mirrored = true
+        ok = _decode_grid(g, out)
+    end
+    if ok:
+        d := f.dim as f64
+        out.top_left = _map_point(t, 0.0, 0.0)
+        out.top_right = _map_point(t, d, 0.0)
+        out.bottom_right = _map_point(t, d, d)
+        out.bottom_left = _map_point(t, 0.0, d)
+        if mirrored:
+            keep := out.top_right
+            out.top_right = out.bottom_left
+            out.bottom_left = keep
+        end
+    end
+    g.mods.Free()
+    g.fn.Free()
+    ret ok
+end
+
+func _try_triple(s &: _Scan, a: _Center, b: _Center, c: _Center, out &: Decoded): bool:
+    d_ab := _dist2(a, b)
+    d_bc := _dist2(b, c)
+    d_ac := _dist2(a, c)
+    mut tl := a
+    mut p := b
+    mut q := c
+    if d_ac >= d_bc and d_ac >= d_ab:
+        tl = b
+        p = a
+        q = c
+    else d_ab >= d_bc and d_ab >= d_ac:
+        tl = c
+        p = a
+        q = b
+    end
+    cross := (q.x - tl.x) * (p.y - tl.y) - (q.y - tl.y) * (p.x - tl.x)
+    if _fabs(cross) * 10.0 <= _dist2(p, q): ret false end
+    mut bl := p
+    mut tr := q
+    if cross < 0.0:
+        bl = q
+        tr = p
+    end
+    ms := _module_size(s, tl, tr, bl)
+    side := (math.Sqrt(_dist2(tl, tr)) + math.Sqrt(_dist2(tl, bl))) / 2.0
+    est := side / ms + 7.0
+    mut base := (((est - 17.0) / 4.0 + 0.5) as int) * 4 + 17
+    if base < 21: base = 21 end
+    if base > 177: base = 177 end
+    mut fits := Vector {} as Vector<_Fit>
+    mut cells := Vector {} as Vector<int>
+    mut done := false
+    repeat 5 in i:
+        step := (i + 1) / 2 * 4
+        dim := if i % 2 == 0: base + step else: base - step end
+        if not done and dim >= 21 and dim <= 177:
+            _fit_cells(dim, cells)
+            k := if dim > 21: (dim as f64 - 10.0) / (dim as f64 - 7.0) else: 1.0 end
+            mut f := _Fit {
+                tl = tl,
+                tr = tr,
+                bl = bl,
+                dim = dim
+            }
+            f.bx = tl.x + k * (tr.x + bl.x - 2.0 * tl.x)
+            f.by = tl.y + k * (tr.y + bl.y - 2.0 * tl.y)
+            f.score = _fit_score(s, f, cells)
+            if dim > 21:
+                mut al := _Center {}
+                mut found := false
+                mut allowance := 4
+                until not found and allowance <= 16:
+                    found = _alignment_at(s, f.bx, f.by, ms, allowance, al)
+                    allowance *= 2
+                end
+                if found:
+                    mut h := f
+                    h.bx = al.x
+                    h.by = al.y
+                    h.score = _fit_score(s, h, cells)
+                    if h.score < f.score: f = h end
+                end
+            end
+            _refine(s, f, cells, ms)
+            if f.score < 30.0 and not done:
+                done = _decode_fit(s, f, out)
+            else:
+                fits.Push(f)
+            end
+        end
+    end
+    cells.Free()
+    repeat 3:
+        if not done:
+            mut bi := -1
+            repeat fits.Len() in i:
+                sc := fits.Get(i).score
+                if sc < 250.0 and (bi < 0 or sc < fits.Get(bi).score): bi = i end
+            end
+            if bi >= 0:
+                f := fits.Get(bi)
+                mut used := f
+                used.score = 9999.0
+                fits.Set(bi, used)
+                done = _decode_fit(s, f, out)
+            end
+        end
+    end
+    fits.Free()
+    ret done
+end
+
+func _consider(s &: _Scan, p &: _Pick, i: int, j: int, k: int):
+    sc := _triple_score(s.centers.Get(i), s.centers.Get(j), s.centers.Get(k))
+    if sc >= 0.0 and (p.score < 0.0 or sc < p.score):
+        p.score = sc
+        p.i = i
+        p.j = j
+        p.k = k
+    end
+end
+
+func _nearest(s &: _Scan, ids &: Vector<int>, at: int, near &: Vector<int>, dist &: Vector<f64>):
+    near.Clear()
+    dist.Clear()
+    mut farthest := 1.0e300
+    c := s.centers.Get(at)
+    each id in ids:
+        o := s.centers.Get(id)
+        alike := o.size <= c.size * 2.5 and c.size <= o.size * 2.5
+        d := (o.x - c.x) * (o.x - c.x) + (o.y - c.y) * (o.y - c.y)
+        full := near.Len() >= _NEAREST
+        if id != at and alike and d < farthest:
+            if not full:
+                near.Push(id)
+                dist.Push(d)
+            end
+            mut q := near.Len() - 1
+            until q > 0 and dist.Get(q - 1) > d:
+                near.Set(q, near.Get(q - 1))
+                dist.Set(q, dist.Get(q - 1))
+                q--
+            end
+            near.Set(q, id)
+            dist.Set(q, d)
+            if near.Len() >= _NEAREST: farthest = dist.Get(dist.Len() - 1) end
+        end
+    end
+end
+
+func _best_triple(s &: _Scan, ids &: Vector<int>): _Pick:
+    mut p := _Pick {}
+    n := ids.Len()
+    if n <= _ALL_PAIRS:
+        repeat n in i:
+            mut j := i + 1
+            until j < n:
+                mut k := j + 1
+                until k < n:
+                    _consider(s, p, ids.Get(i), ids.Get(j), ids.Get(k))
+                    k++
+                end
+                j++
+            end
+        end
+        ret p
+    end
+    mut near := Vector {} as Vector<int>
+    mut dist := Vector {} as Vector<f64>
+    repeat n in i:
+        id := ids.Get(i)
+        _nearest(s, ids, id, near, dist)
+        m := near.Len()
+        repeat m in a:
+            mut b := a + 1
+            until b < m:
+                _consider(s, p, id, near.Get(a), near.Get(b))
+                b++
+            end
+        end
+    end
+    near.Free()
+    dist.Free()
+    ret p
+end
+
+func _detect(s &: _Scan, out &: Decoded): bool:
+    _find_centers(s)
+    n := s.centers.Len()
+    if n < 3: ret false end
+    mut strong := 0
+    repeat n in i:
+        if s.centers.Get(i).count >= 2: strong++ end
+    end
+    min_count := strong >= 3 ? 2 : 1
+    mut ids := Vector {} as Vector<int>
+    mut found := false
+    repeat 3:
+        ids.Clear()
+        repeat n in i:
+            if s.centers.Get(i).count >= min_count and ids.Len() < _MOST_CENTERS: ids.Push(i) end
+        end
+        p := _best_triple(s, ids)
+        if p.score < 0.0 or p.i < 0 or p.j < 0 or p.k < 0: break end
+        if _try_triple(s, s.centers.Get(p.i), s.centers.Get(p.j), s.centers.Get(p.k), out):
+            found = true
+            break
+        end
+        mut c := s.centers.Get(p.i)
+        c.count = -1
+        s.centers.Set(p.i, c)
+    end
+    ids.Free()
+    ret found
+end
+
+func _scan_free(s &: _Scan):
+    s.cut.Free()
+    mem.Free(s.bits as void*)
+    s.bits = null
+    s.centers.Free()
+    s.runs.Free()
+end
+
+func _decode_luma(gray: u8*, width: int, height: int, stride: int): Decoded:
+    mut out := Decoded {}
+    mut s := _Scan {
+        w = width,
+        h = height,
+        gray = gray,
+        stride = stride
+    }
+    s.bits = mem.Allocate((width * height) as u64) as u8*
+    if s.bits == null: ret out end
+    _thresholds(s)
+    _binarize(s)
+    if not _detect(s, out):
+        s.inv = true
+        _binarize(s)
+        _detect(s, out)
+    end
+    _scan_free(s)
+    ret out
+end
+
+func _side(n: int): bool:
+    ret n >= 21 and n <= _MOST_SIDE
+end
+
+@en "FreeDecoded"
+@fa "آزادسازی نتیجه"
+pub func FreeDecoded(d &: Decoded):
+    if d.found: mem.Free(d.text as void*) end
+    d = Decoded {}
+end
+
+@en "DecodeLuma"
+@fa "خواندن روشنایی"
+pub func DecodeLuma(pixels: u8*, width: int, height: int, stride: int): Decoded:
+    if pixels == null or not _side(width) or not _side(height) or stride < width: ret Decoded {} end
+    if stride > _MOST_BYTES / height: ret Decoded {} end
+    ret _decode_luma(pixels, width, height, stride)
+end
+
+@en "DecodeRGBA"
+@fa "خواندن آر جی بی ای"
+pub func DecodeRGBA(pixels: u8*, width: int, height: int, stride: int): Decoded:
+    if pixels == null or not _side(width) or not _side(height): ret Decoded {} end
+    if stride < width * 4: ret Decoded {} end
+    if stride > _MOST_BYTES / height: ret Decoded {} end
+    n := width * height
+    buf := mem.Allocate(n as u64)
+    if buf == null: ret Decoded {} end
+    gray := buf as u8*
+    repeat height in y:
+        row := y * stride
+        repeat width in x:
+            off := row + x * 4
+            r := pixels[off] as int
+            g := pixels[off + 1] as int
+            b := pixels[off + 2] as int
+            a := pixels[off + 3] as int
+            mut v := (r * 77 + g * 150 + b * 29) >> 8
+            if a < 255: v = (v * a + 255 * (255 - a)) / 255 end
+            gray[y * width + x] = v as u8
+        end
+    end
+    out := _decode_luma(gray, width, height, width)
+    mem.Free(buf)
+    ret out
+end
+
+@en "Decode"
+@fa "خواندن"
+pub func Decode(img: image.Image): Decoded:
+    if image.IsEmpty(img) or not _side(img.width): ret Decoded {} end
+    ret DecodeRGBA(img.pixels as u8*, img.width, img.height, img.width * 4)
+end

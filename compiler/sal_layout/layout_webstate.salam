@@ -737,7 +737,7 @@ func ws_has_multi(a &: at.Ast, nid: int): bool:
     if nid == 0:
         ret false
     end
-    if lo_is_rec(a, nid):
+    if lo_is_rec(a, nid) and not lo_is_flat(a, nid):
         ret true
     end
     if ln_rx_is_comp(a, nid):
@@ -1305,6 +1305,17 @@ end
 func ws_rec_call(lw &: LoLower, wc &: WsCtx, a &: at.Ast, nm: LnNames, node: int): str:
     n := at.Get(a, node)
     t := n.value_int as int
+    if lo_is_flat(a, node):
+        mut fargs := ""
+        each fv in n.list:
+            fargs += (str.Len(fargs) > 0 ? ", " : "") + ws_slot(lw, at.Clone(a, fv))
+        end
+        fcall := lo_rec_func_name(t) + "(" + fargs + ")"
+        if g_lo_ssr:
+            ret "__salam_h = salamWsJoin(__salam_h, " + fcall + ")\n"
+        end
+        ret "__salam_h += " + fcall + "\n"
+    end
     ws_rm_off(wc)
     g_lo_rec_serial++
     serial := co.U64Toa(g_lo_rec_serial as u64)
@@ -1805,17 +1816,24 @@ func ws_view_source(
             open_ctl.Push(wc.ctl)
             open_rm.Push(wc.rm_at.Len())
             wc.ctl = Vector {} as Vector<int>
-            wc.path = "__salam_path"
+            if not lo_is_flat(a, num):
+                wc.path = "__salam_path"
+            end
             body = "mut __salam_h := \"\"\n"
         else str.Equals(tag, "recout") and open_nodes.Len() > 0:
             node := open_nodes.Pop()
             t := at.Get(a, node).value_int as int
             if not lo_rec_made(wc.made, t):
                 wc.made.Push(t)
-                funcs += "func " + lo_rec_func_name(t) + "(" + lo_rec_signature(a, t, nm.t_int) +
-                    "__salam_path: " + nm.t_str + ", __salam_depth: " + nm.t_int +
-                    ", __salam_left &: " + nm.t_int + "): " + nm.t_str + ":\n" +
-                    lo_rec_guard(t, "salamWsDeep") + body + "ret __salam_h\nend\n\n"
+                if lo_is_flat(a, node):
+                    funcs += "func " + lo_rec_func_name(t) + "(" + lo_flat_signature(a, t, nm.t_int) +
+                        "): " + nm.t_str + ":\n" + body + "ret __salam_h\nend\n\n"
+                else:
+                    funcs += "func " + lo_rec_func_name(t) + "(" + lo_rec_signature(a, t, nm.t_int) +
+                        "__salam_path: " + nm.t_str + ", __salam_depth: " + nm.t_int +
+                        ", __salam_left &: " + nm.t_int + "): " + nm.t_str + ":\n" +
+                        lo_rec_guard(t, "salamWsDeep") + body + "ret __salam_h\nend\n\n"
+                end
             end
             body = open_body.Pop()
             wc.path = open_path.Pop()
@@ -2120,7 +2138,7 @@ func ws_dev_ident(name: str): bool:
         ret false
     end
     repeat str.Len(name) in i:
-        c := str.CharAt(name, i)
+        c := str.Substr(name, i, 1)
         digit := str.Contains("0123456789", c)
         alpha := str.Contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", c)
         if not alpha and not (digit and i > 0):
@@ -2395,7 +2413,9 @@ pub func PrepareWebState(log: lg.Logger, pack: lp.Langpack, a &: at.Ast, prog: i
         sm.LayoutResolve(a, vb)
         g_lo_cls_prefix = "s" + co.U64Toa(i as u64) + "-"
         g_lo_skip_base = true
+        g_lo_lowering = true
         res := Generate(log, quiet, file, a, vb, true, lp.Code(pack))
+        g_lo_lowering = false
         g_lo_skip_base = false
         g_lo_cls_prefix = ""
         g_lo_ws_css += res.css
@@ -2619,6 +2639,7 @@ pub func WebStateRuntime(views: Vector<str>, inits: Vector<str>, hooks: Vector<s
 window.__salam_inplace = 0;
 var __salam_dirty = [];
 var __salam_queued = false;
+var __salam_again = 0;
 var __salam_marks = {};
 var __salam_cur = {};
 var __salam_slots = new Map();
@@ -3277,6 +3298,19 @@ function __salam_declared(root) {
         x[i].__salam_open = x[i].hasAttribute("open");
     }
 }
+function __salam_tpl(h) {
+    var t = document.createElement("template");
+    t.innerHTML = h;
+    if (window.__salam_src) {
+        t.content.querySelectorAll("img[src^='/'],video[src^='/'],audio[src^='/'],source[src^='/']").forEach(function (el) {
+            var url = window.__salam_src(el.getAttribute("src"));
+            if (url) {
+                el.setAttribute("src", url);
+            }
+        });
+    }
+    return t;
+}
 function __salam_patch(o, n, fresh) {
     if (o.nodeType !== n.nodeType) {
         return;
@@ -3635,8 +3669,7 @@ function __salam_keep_of(n) {
 function __salam_unkeep(n) {
     var kp = __salam_keep_of(n);
     if (kp) {
-        var t = document.createElement("template");
-        t.innerHTML = kp.h.replace(/[\u0001\u0004]/g, "");
+        var t = __salam_tpl(kp.h.replace(/[\u0001\u0004]/g, ""));
         __salam_declared(t.content);
         var f = t.content.firstChild;
         n.parentNode ? n.parentNode.replaceChild(t.content, n) : null;
@@ -3727,8 +3760,7 @@ function __salam_rows_fast(i, nw, s, e, fresh) {
         buf += nw.rows[j];
     }
     if (ch.length > 0) {
-        t = document.createElement("template");
-        t.innerHTML = buf.replace(/[\u0001\u0004]/g, "");
+        t = __salam_tpl(buf.replace(/[\u0001\u0004]/g, ""));
         __salam_declared(t.content);
         f = t.content.firstChild;
         for (j = 0; j < ch.length; j++) {
@@ -3877,8 +3909,7 @@ function __salam_rows_moved(i, pr, nw, s, e, fresh) {
     }
     var made = new Array(n1);
     if (need.length > 0) {
-        t = document.createElement("template");
-        t.innerHTML = buf.replace(/[\u0001\u0004]/g, "");
+        t = __salam_tpl(buf.replace(/[\u0001\u0004]/g, ""));
         __salam_declared(t.content);
         f = t.content.firstChild;
         for (j = 0; j < need.length; j++) {
@@ -4346,8 +4377,7 @@ function __salam_render(i, fresh) {
         html = __salam_rows_prep(i, html);
     }
 //>rows
-    var t = document.createElement("template");
-    t.innerHTML = html;
+    var t = __salam_tpl(html);
     __salam_declared(t.content);
     var made = Array.prototype.slice.call(t.content.childNodes);
     if (__salam_hydrating) {
@@ -4426,6 +4456,14 @@ function __salam_flush() {
                 console.error(x5);
             }
         }
+    }
+    __salam_again = __salam_dirty.length ? __salam_again + 1 : 0;
+    if (__salam_again > 100) {
+        if (typeof console !== "undefined" && console.warn) {
+            console.warn("salam: the page state kept changing while rendering, further renders are skipped");
+        }
+        __salam_dirty = [];
+        __salam_again = 0;
     }
     var target = act && act.isConnected ? act : (actId && document.getElementById ? document.getElementById(actId) : null);
     if (target && target !== document.activeElement && target.focus) {

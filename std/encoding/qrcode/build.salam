@@ -1,0 +1,291 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package qrcode
+
+struct _Grid:
+    pub size: int = 0
+    pub mods: Vector<u8> = Vector {}
+    pub fn: Vector<u8> = Vector {}
+end
+
+func _grid_new(size: int): _Grid:
+    mut g := _Grid { size = size }
+    n := size * size
+    g.mods.Reserve(n)
+    g.fn.Reserve(n)
+    repeat n:
+        g.mods.Push(0 as u8)
+        g.fn.Push(0 as u8)
+    end
+    ret g
+end
+
+func _set_fn(g &: _Grid, x: int, y: int, dark: bool):
+    i := y * g.size + x
+    g.mods.Set(i, if dark: 1 as u8 else: 0 as u8 end)
+    g.fn.Set(i, 1 as u8)
+end
+
+inline func _dark(g &: _Grid, x: int, y: int): bool:
+    ret g.mods.Get(y * g.size + x) != (0 as u8)
+end
+
+func _abs(v: int): int:
+    if v < 0: ret -v end
+    ret v
+end
+
+func _draw_finder(g &: _Grid, cx: int, cy: int):
+    mut dy := -4
+    until dy <= 4:
+        mut dx := -4
+        until dx <= 4:
+            x := cx + dx
+            y := cy + dy
+            if x >= 0 and y >= 0 and x < g.size and y < g.size:
+                mut d := _abs(dx)
+                if _abs(dy) > d: d = _abs(dy) end
+                _set_fn(g, x, y, d != 2 and d != 4)
+            end
+            dx++
+        end
+        dy++
+    end
+end
+
+func _draw_alignment(g &: _Grid, cx: int, cy: int):
+    mut dy := -2
+    until dy <= 2:
+        mut dx := -2
+        until dx <= 2:
+            mut d := _abs(dx)
+            if _abs(dy) > d: d = _abs(dy) end
+            _set_fn(g, cx + dx, cy + dy, d != 1)
+            dx++
+        end
+        dy++
+    end
+end
+
+func _draw_format(g &: _Grid, lvl: int, mask: int):
+    bits := _format_bits(lvl, mask)
+    s := g.size
+    repeat 6 in i:
+        _set_fn(g, 8, i, ((bits >> i) & 1) != 0)
+    end
+    _set_fn(g, 8, 7, ((bits >> 6) & 1) != 0)
+    _set_fn(g, 8, 8, ((bits >> 7) & 1) != 0)
+    _set_fn(g, 7, 8, ((bits >> 8) & 1) != 0)
+    repeat 9 to 14 in i:
+        _set_fn(g, 14 - i, 8, ((bits >> i) & 1) != 0)
+    end
+    repeat 8 in i:
+        _set_fn(g, s - 1 - i, 8, ((bits >> i) & 1) != 0)
+    end
+    repeat 8 to 14 in i:
+        _set_fn(g, 8, s - 15 + i, ((bits >> i) & 1) != 0)
+    end
+    _set_fn(g, 8, s - 8, true)
+end
+
+func _draw_version(g &: _Grid, version: int):
+    if version < 7: ret end
+    bits := _version_bits(version)
+    repeat 18 in i:
+        dark := ((bits >> i) & 1) != 0
+        a := g.size - 11 + i % 3
+        b := i / 3
+        _set_fn(g, a, b, dark)
+        _set_fn(g, b, a, dark)
+    end
+end
+
+func _draw_function_patterns(g &: _Grid, version: int, lvl: int):
+    s := g.size
+    repeat s in i:
+        _set_fn(g, 6, i, i % 2 == 0)
+        _set_fn(g, i, 6, i % 2 == 0)
+    end
+    _draw_finder(g, 3, 3)
+    _draw_finder(g, s - 4, 3)
+    _draw_finder(g, 3, s - 4)
+    mut pos := Vector {} as Vector<int>
+    _align_positions(version, pos)
+    k := pos.Len()
+    repeat k in i:
+        repeat k in j:
+            corner := (i == 0 and j == 0) or (i == 0 and j == k - 1) or (i == k - 1 and j == 0)
+            if not corner:
+                _draw_alignment(g, pos.Get(i), pos.Get(j))
+            end
+        end
+    end
+    pos.Free()
+    _draw_format(g, lvl, 0)
+    _draw_version(g, version)
+end
+
+func _draw_codewords(g &: _Grid, data &: Vector<int>):
+    s := g.size
+    total := data.Len() * 8
+    mut i := 0
+    mut right := s - 1
+    until right >= 1:
+        if right == 6: right = 5 end
+        upward := ((right + 1) & 2) == 0
+        repeat s in vert:
+            y := if upward: s - 1 - vert else: vert end
+            repeat 2 in j:
+                x := right - j
+                idx := y * s + x
+                if g.fn.Get(idx) == (0 as u8) and i < total:
+                    bit := (data.Get(i >> 3) >> (7 - (i & 7))) & 1
+                    g.mods.Set(idx, bit as u8)
+                    i++
+                end
+            end
+        end
+        right -= 2
+    end
+end
+
+func _mask_hit(mask: int, x: int, y: int): bool:
+    if mask == 0: ret (x + y) % 2 == 0 end
+    if mask == 1: ret y % 2 == 0 end
+    if mask == 2: ret x % 3 == 0 end
+    if mask == 3: ret (x + y) % 3 == 0 end
+    if mask == 4: ret (x / 3 + y / 2) % 2 == 0 end
+    if mask == 5: ret x * y % 2 + x * y % 3 == 0 end
+    if mask == 6: ret (x * y % 2 + x * y % 3) % 2 == 0 end
+    ret ((x + y) % 2 + x * y % 3) % 2 == 0
+end
+
+func _apply_mask(g &: _Grid, mask: int):
+    s := g.size
+    repeat s in y:
+        repeat s in x:
+            idx := y * s + x
+            if g.fn.Get(idx) == (0 as u8) and _mask_hit(mask, x, y):
+                g.mods.Set(idx, g.mods.Get(idx) ^ (1 as u8))
+            end
+        end
+    end
+end
+
+func _hist_add(h &: Vector<int>, run: int, size: int):
+    mut r := run
+    if h.Get(0) == 0: r += size end
+    mut i := 6
+    until i >= 1:
+        h.Set(i, h.Get(i - 1))
+        i--
+    end
+    h.Set(0, r)
+end
+
+func _hist_count(h &: Vector<int>): int:
+    n := h.Get(1)
+    core := n > 0 and h.Get(2) == n and h.Get(3) == n * 3 and h.Get(4) == n and h.Get(5) == n
+    mut c := 0
+    if core and h.Get(0) >= n * 4 and h.Get(6) >= n: c++ end
+    if core and h.Get(6) >= n * 4 and h.Get(0) >= n: c++ end
+    ret c
+end
+
+func _hist_finish(h &: Vector<int>, dark: bool, run: int, size: int): int:
+    mut r := run
+    if dark:
+        _hist_add(h, r, size)
+        r = 0
+    end
+    r += size
+    _hist_add(h, r, size)
+    ret _hist_count(h)
+end
+
+func _line_penalty(g &: _Grid, h &: Vector<int>, vertical: bool): int:
+    s := g.size
+    mut score := 0
+    repeat s in a:
+        mut color := false
+        mut run := 0
+        repeat 7 in k:
+            h.Set(k, 0)
+        end
+        repeat s in b:
+            d := if vertical: _dark(g, a, b) else: _dark(g, b, a) end
+            if d == color:
+                run++
+                if run == 5:
+                    score += 3
+                else run > 5:
+                    score++
+                end
+            else:
+                _hist_add(h, run, s)
+                if not color:
+                    score += _hist_count(h) * 40
+                end
+                color = d
+                run = 1
+            end
+        end
+        score += _hist_finish(h, color, run, s) * 40
+    end
+    ret score
+end
+
+func _penalty(g &: _Grid, h &: Vector<int>): int:
+    s := g.size
+    mut score := _line_penalty(g, h, false) + _line_penalty(g, h, true)
+    mut dark := 0
+    repeat s in y:
+        repeat s in x:
+            c := g.mods.Get(y * s + x)
+            if c != (0 as u8): dark++ end
+            if x + 1 < s and y + 1 < s:
+                below := (y + 1) * s + x
+                same_row := c == g.mods.Get(y * s + x + 1)
+                if same_row and c == g.mods.Get(below) and c == g.mods.Get(below + 1):
+                    score += 3
+                end
+            end
+        end
+    end
+    total := s * s
+    k := (_abs(dark * 20 - total * 10) + total - 1) / total - 1
+    score += k * 10
+    ret score
+end
+
+func _choose_mask(g &: _Grid, lvl: int): int:
+    mut h := Vector {} as Vector<int>
+    repeat 7:
+        h.Push(0)
+    end
+    mut best := 0
+    mut best_score := -1
+    repeat 8 in m:
+        _apply_mask(g, m)
+        _draw_format(g, lvl, m)
+        p := _penalty(g, h)
+        if best_score < 0 or p < best_score:
+            best = m
+            best_score = p
+        end
+        _apply_mask(g, m)
+    end
+    h.Free()
+    ret best
+end

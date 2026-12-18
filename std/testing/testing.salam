@@ -17,9 +17,13 @@ package testing
 
 import conv
 import io
+import mem
 import os
 import str
 import time
+
+const _T_FATAL := "salam.testing.fatal"
+const _T_SKIP := "salam.testing.skip"
 
 mut _tpass := 0
 mut _tfail := 0
@@ -28,28 +32,654 @@ mut _tname := ""
 mut _tfile := ""
 mut _tfail_at := 0
 mut _tlast := ""
+mut _tlast_owned := false
+mut _tfails := Vector {} as Vector<str>
 mut _tcount := 0
 mut _tbad := 0
 mut _tfilter := ""
+mut _tskip := ""
 mut _tafter := ""
+mut _tafter_owned := false
+mut _tkept := Vector {} as Vector<str>
 mut _bn := 0 as i64
 mut _bi := 0 as i64
 mut _bstart := 0 as i64
 mut _cov := Vector {} as Vector<int>
+mut _tstart := 0 as i64
+mut _tsuite := 0 as i64
+mut _tskips := 0
+mut _tlimit := 0
+mut _tdone := ""
+mut _tdone_owned := false
+mut _tline := 0
+mut _tat := 0
+mut _tat_file := ""
+mut _tskipped := false
+mut _tskip_reason := ""
+mut _tthrown := 0
+mut _tdepth := 0
+mut _tcleanups := Vector {} as Vector<func ()>
+mut _ttemps := Vector {} as Vector<str>
+mut _ttemp_n := 0
+mut _texpect_line := -1
+mut _texpect_file := ""
+mut _bgoal := 100000000 as i64
+mut _lon := false
+mut _ldone := false
+mut _ln := 0 as i64
+mut _li := 0 as i64
+mut _lstart := 0 as i64
+mut _biter := 0 as i64
+mut _breset := false
+mut _ballocs := 0 as i64
+mut _bbytes := 0 as i64
+mut _biter_allocs := 0 as i64
+mut _biter_bytes := 0 as i64
+mut _tfailed_all := 0
+mut _tin := false
+mut _tsuite_on := false
+mut _tstarted := false
+mut _tloose := 0
+mut _tloose_any := false
+mut _tsetup_bad := false
+mut _tbench := false
+mut _tpanic_on := false
+mut _tnoted := false
+mut _tseen := Vector {} as Vector<str>
+mut _tseen_n := Vector {} as Vector<int>
+
+func drop_strs(v: Vector<str>):
+    repeat v.Len() in i:
+        mem.Free(v.Get(i) as void*)
+    end
+    v.Free()
+end
+
+func where_at(): str:
+    if str.Len(_tfile) == 0:
+        ret str.Clone("")
+    end
+    line := _tat > 0 ? _tat : _tline
+    if line > 0:
+        shown := str.Len(_tat_file) > 0 and _tat > 0 ? _tat_file : _tfile
+        ret shown + ":" + conv.FormatInt(line as i64) + ": "
+    end
+    ret _tfile + ": "
+end
+
+func indent(depth: int): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    repeat depth:
+        str.BufAppend(b, "    ")
+    end
+    ret str.BufStr(b)
+end
+
+func show_fail(msg: str):
+    pad := indent(_tdepth + 1)
+    at := where_at()
+    lines := str.Split(msg, "\n")
+    defer drop_strs(lines)
+    each i, ln in lines:
+        if i == 0:
+            println pad + at + ln
+        else:
+            println pad + "    " + ln
+        end
+    end
+    mem.Free(at as void*)
+    mem.Free(pad as void*)
+    io.Flush()
+end
+
+func set_last(msg: str):
+    if _tlast_owned:
+        mem.Free(_tlast as void*)
+    end
+    _tlast = str.Clone(msg)
+    _tlast_owned = true
+end
+
+func clear_fails():
+    repeat _tfails.Len() in i:
+        mem.Free(_tfails.Get(i) as void*)
+    end
+    _tfails.Clear()
+end
+
+func first_line(s: str): str:
+    nl := s.Find("\n")
+    ret nl < 0 ? str.Clone(s) : str.Substr(s, 0, nl)
+end
+
+func tell_failure(msg: str, full: str):
+    head := first_line(msg)
+    println "##teamcity[message text='assertion' message='" + tc_escape(head) + "' details='" +
+        tc_escape(full) + "']"
+    mem.Free(head as void*)
+    io.Flush()
+end
+
+func keep_fail(msg: str):
+    if _tfails.Len() == 0:
+        head := first_line(msg)
+        set_last(head)
+        mem.Free(head as void*)
+    end
+    at := where_at()
+    sub := _tdepth > 0 ? _tname + ": " : str.Clone("")
+    kept := at + sub + str.Replace(msg, "\n", "\n    ")
+    _tfails.Push(kept)
+    if _tformat == 1 and str.Len(_tdone) > 0:
+        tell_failure(msg, kept)
+    end
+    mem.Free(sub as void*)
+    mem.Free(at as void*)
+end
+
+func seen_before(msg: str): bool:
+    at := where_at()
+    key := _tat > 0 ? str.Clone(at) : at + msg + ": "
+    mem.Free(at as void*)
+    repeat _tseen.Len() in i:
+        if _tseen.Get(i) == key:
+            _tseen_n.Set(i, _tseen_n.Get(i) + 1)
+            mem.Free(key as void*)
+            ret true
+        end
+    end
+    _tseen.Push(key)
+    _tseen_n.Push(1)
+    ret false
+end
+
+func tell_repeats():
+    repeat _tseen.Len() in i:
+        key := _tseen.Get(i)
+        n := _tseen_n.Get(i)
+        if n > 1:
+            text := key + "failed " + conv.FormatInt(n as i64) + " times"
+            if _tformat == 1:
+                _tfails.Push(text)
+            else:
+                println "    " + text
+                mem.Free(text as void*)
+            end
+        end
+        mem.Free(key as void*)
+    end
+    _tseen.Clear()
+    _tseen_n.Clear()
+end
+
+func bench_failed(): bool:
+    ret _tin and _tfailed_all > _tfail_at
+end
+
+func note_line(what: str): str:
+    ret what + " " + conv.FormatInt(os.Pid() as i64) + "\n"
+end
+
+func note_failure():
+    if _tnoted:
+        ret
+    end
+    _tnoted = true
+    path := os.Env("SALAM_TEST_FAILED")
+    defer mem.Free(path as void*)
+    mine := note_line("failed")
+    defer mem.Free(mine as void*)
+    if str.Len(path) > 0 and os.AppendFile(path, mine) < str.Len(mine):
+        printerrln "salam test: cannot record the failure in " + path
+        io.Flush()
+        os.Exit(1)
+    end
+end
+
+func forget_failures():
+    if not _tnoted or _tin:
+        ret
+    end
+    path := os.Env("SALAM_TEST_FAILED")
+    defer mem.Free(path as void*)
+    if str.Len(path) == 0:
+        _tnoted = false
+        ret
+    end
+    mine := note_line("reset")
+    defer mem.Free(mine as void*)
+    if os.AppendFile(path, mine) >= str.Len(mine):
+        _tnoted = false
+    end
+end
+
+func panic_off():
+    if not _tpanic_on:
+        ret
+    end
+    _tpanic_on = false
+    if _tformat == 1:
+        println "##teamcity[message text='expect panic off']"
+    else:
+        println "--- EXPECT PANIC OFF: " + _tname
+    end
+    io.Flush()
+end
+
+func report(msg: str):
+    _tfail++
+    _tfailed_all++
+    note_failure()
+    panic_off()
+    if _tbench and seen_before(msg):
+        ret
+    end
+    loose := _tsuite_on and not _tin
+    if loose:
+        _tloose++
+    end
+    placed := loose or str.Len(_tname) > 0
+    early := not placed and not _tsuite_on and _tfails.Len() == 0
+    if early or (_tformat == 1 and placed):
+        keep_fail(msg)
+    end
+    if _tformat == 0 and placed:
+        show_fail(msg)
+        ret
+    end
+    printerr "FAIL: "
+    if str.Len(_tname) > 0:
+        printerr _tname
+        printerr ": "
+    end
+    printerrln msg
+end
 
 func record(cond: bool, msg: str):
     if cond:
         _tpass++
     else:
-        _tfail++
-        _tlast = msg
-        printerr "FAIL: "
-        if str.Len(_tname) > 0:
-            printerr _tname
-            printerr ": "
-        end
-        printerrln msg
+        report(msg)
     end
+end
+
+func report_at(msg: str, line: int, file: str):
+    _tat = line
+    _tat_file = file
+    report(msg)
+    _tat = 0
+    _tat_file = ""
+end
+
+func record_at(cond: bool, msg: str, line: int, file: str):
+    if cond:
+        _tpass++
+    else:
+        report_at(msg, line, file)
+    end
+end
+
+func control_err(e: Error): bool:
+    if _tthrown == 1 and e.code == _T_FATAL:
+        ret true
+    end
+    ret _tthrown == 2 and _tskipped and e.code == _T_SKIP
+end
+
+func err_text(e: Error): str:
+    if str.Len(e.context) > 0:
+        ret e.context + ": " + e.message
+    end
+    if str.Len(e.message) == 0:
+        ret str.Clone(e.code)
+    end
+    ret str.Clone(e.message)
+end
+
+func keep_text(head: str, text: str): str:
+    kept := head + text
+    _tkept.Push(kept)
+    ret kept
+end
+
+func drop_after():
+    if _tafter_owned:
+        mem.Free(_tafter as void*)
+    end
+    _tafter = ""
+    _tafter_owned = false
+end
+
+func mark_done():
+    if str.Len(_tdone) == 0:
+        ret
+    end
+    line := conv.FormatInt(_tcount as i64) + " " + conv.FormatInt(_tbad as i64) + " " +
+        conv.FormatInt(_tskips as i64) + "\n"
+    _w := io.WriteFile(_tdone, line)
+    mem.Free(line as void*)
+end
+
+func hex_code(n: int): int:
+    ret n < 10 ? 48 + n : 87 + n
+end
+
+func quote(s: str): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppendChar(b, 34)
+    repeat str.Len(s) in i:
+        c := s[i] as int
+        if c == 34:
+            str.BufAppend(b, "\\\"")
+        else c == 92:
+            str.BufAppend(b, "\\\\")
+        else c == 10:
+            str.BufAppend(b, "\\n")
+        else c == 13:
+            str.BufAppend(b, "\\r")
+        else c == 9:
+            str.BufAppend(b, "\\t")
+        else c < 32 or c == 127:
+            str.BufAppend(b, "\\x")
+            str.BufAppendChar(b, hex_code(c / 16))
+            str.BufAppendChar(b, hex_code(c % 16))
+        else:
+            str.BufAppendChar(b, c)
+        end
+    end
+    str.BufAppendChar(b, 34)
+    ret str.BufStr(b)
+end
+
+func plain_value(s: str): bool:
+    n := str.Len(s)
+    if n == 0:
+        ret false
+    end
+    repeat n in i:
+        c := s[i] as int
+        if c <= 32 or c == 34 or c == 127:
+            ret false
+        end
+    end
+    ret true
+end
+
+func show_value(s: str): str:
+    ret plain_value(s) ? s : quote(s)
+end
+
+func fail_label(msg: str, text: str, line: int, file: str):
+    if str.Len(msg) == 0:
+        report_at(text, line, file)
+        ret
+    end
+    full := msg + ": " + text
+    report_at(full, line, file)
+end
+
+func line_diff(head: str, got: str, want: str): str:
+    gl := str.Split(got, "\n")
+    defer drop_strs(gl)
+    wl := str.Split(want, "\n")
+    defer drop_strs(wl)
+    gn := gl.Len()
+    wn := wl.Len()
+    mut at := 0
+    until at < gn and at < wn and gl.Get(at) == wl.Get(at):
+        at++
+    end
+    mut out := head + " at line " + conv.FormatInt((at + 1) as i64) + " (-want +got; got " +
+        conv.FormatInt(gn as i64) + " lines, want " + conv.FormatInt(wn as i64) + ")"
+    if at > 0:
+        out = out + "\n  " + quote(wl.Get(at - 1))
+    end
+    if at < wn:
+        out = out + "\n- " + quote(wl.Get(at))
+    end
+    if at < gn:
+        out = out + "\n+ " + quote(gl.Get(at))
+    end
+    if at + 1 < gn and at + 1 < wn and gl.Get(at + 1) == wl.Get(at + 1):
+        out = out + "\n  " + quote(wl.Get(at + 1))
+    end
+    ret out
+end
+
+func values_differ(head: str, got: str, want: str): str:
+    if str.Contains(got, "\n") or str.Contains(want, "\n"):
+        ret line_diff(head, got, want)
+    end
+    if plain_value(got) and plain_value(want):
+        ret head + ": got " + got + " want " + want
+    end
+    ret head + ": got " + quote(got) + " want " + quote(want)
+end
+
+func strings_differ(got: str, want: str): str:
+    if str.Contains(got, "\n") or str.Contains(want, "\n"):
+        ret line_diff("strings differ", got, want)
+    end
+    ret "strings differ: got " + quote(got) + " want " + quote(want)
+end
+
+func is_finite(x: f64): bool:
+    ret x - x == 0.0
+end
+
+func abs_f64(x: f64): f64:
+    ret x < 0.0 ? -x : x
+end
+
+func flush_loose(name: str):
+    if _tloose == 0:
+        ret
+    end
+    _tloose = 0
+    _tloose_any = true
+    if _tformat == 1:
+        details := str.Join(_tfails, "\n")
+        println "##teamcity[testStarted name='" + name + "' locationHint='salam://" +
+            tc_escape(_tfile) + ":1' captureStandardOutput='true']"
+        println "##teamcity[testFailed name='" + name + "' message='" + tc_escape(_tlast) +
+            "' details='" + tc_escape(details) + "']"
+        println "##teamcity[testFinished name='" + name + "' duration='0']"
+        mem.Free(details as void*)
+        clear_fails()
+    else:
+        println "--- FAIL: " + name
+    end
+    io.Flush()
+end
+
+func loose_note(late: bool): str:
+    if not _tloose_any:
+        ret ""
+    end
+    if _tsetup_bad:
+        ret ", setup failed"
+    end
+    ret late ? ", teardown failed" : ", a check outside the tests failed"
+end
+
+func reset_test(line: int):
+    _tline = line
+    _lon = false
+    _ldone = false
+    _breset = false
+    _biter = 0
+    _tskipped = false
+    _tskip_reason = ""
+    _tthrown = 0
+end
+
+func run_cleanups(from: int, temps_from: int):
+    until _tcleanups.Len() > from:
+        fn := _tcleanups.Pop()
+        fn()
+    end
+    until _ttemps.Len() > temps_from:
+        dir := _ttemps.Pop()
+        _r := os.RemoveAll(dir)
+    end
+end
+
+func temp_name(base: str, k: int): str:
+    mut name := base + "/salam-test-" + conv.FormatInt(os.Pid() as i64) + "-" + conv.FormatInt(
+        _ttemp_n as i64
+    )
+    if k > 0:
+        name += "-" + conv.FormatInt(k as i64)
+    end
+    ret name
+end
+
+func bench_mark():
+    if defined(SALAM_BENCHMEM):
+        _ballocs = mem.AllocCount()
+        _bbytes = mem.AllocBytes()
+    end
+    ret
+end
+
+func iter_mark():
+    if defined(SALAM_BENCHMEM):
+        _biter_allocs = mem.AllocCount()
+        _biter_bytes = mem.AllocBytes()
+    end
+    ret
+end
+
+func bench_tick(): bool:
+    if _breset:
+        iter_mark()
+        _biter = time.MonoNanos()
+    end
+    if _ldone:
+        _ldone = false
+        ret true
+    end
+    ret false
+end
+
+func grow_runs(n: i64, elapsed: i64): i64:
+    mut next := n * 2
+    if elapsed > 0:
+        want := n * (_bgoal + _bgoal / 5) / elapsed
+        if want > next:
+            next = want
+        end
+        if next > n * 100:
+            next = n * 100
+        end
+    end
+    ret next
+end
+
+func golden_path(name: str): str:
+    mut cut := -1
+    repeat str.Len(_tfile) in i:
+        c := _tfile[i] as int
+        if c == 47 or c == 92:
+            cut = i
+        end
+    end
+    dir := cut >= 0 ? _tfile.Substr(0, cut) : "."
+    ret dir + "/testdata/" + name + ".golden"
+end
+
+func same_file(path: str, want: str): bool:
+    if not os.Exists(path):
+        ret false
+    end
+    have := os.ReadFile(path)
+    defer mem.Free(have as void*)
+    ret have == want
+end
+
+func golden_name_ok(name: str): bool:
+    if str.Len(name) == 0 or str.StartsWith(name, "/") or str.Contains(name, "\\") or str.Contains(name, ":"):
+        ret false
+    end
+    parts := str.Split(name, "/")
+    defer drop_strs(parts)
+    each part in parts:
+        if str.Equals(part, ".."):
+            ret false
+        end
+    end
+    ret true
+end
+
+func filter_part(depth: int): str:
+    if not str.Contains(_tfilter, "/"):
+        ret str.Clone(depth == 0 ? _tfilter : "")
+    end
+    parts := str.Split(_tfilter, "/")
+    defer drop_strs(parts)
+    if depth < parts.Len():
+        ret str.Clone(parts.Get(depth))
+    end
+    ret str.Clone("")
+end
+
+func one_matches(name: str, pattern: str): bool:
+    mut f := pattern
+    at_start := str.StartsWith(f, "^")
+    if at_start:
+        f = f.Substr(1, str.Len(f) - 1)
+    end
+    at_end := str.EndsWith(f, "$")
+    if at_end:
+        f = f.Substr(0, str.Len(f) - 1)
+    end
+    if at_start and at_end:
+        ret str.Equals(name, f)
+    else at_start:
+        ret str.StartsWith(name, f)
+    else at_end:
+        ret str.EndsWith(name, f)
+    end
+    ret str.Contains(name, f)
+end
+
+func name_matches(name: str, pattern: str): bool:
+    if str.Len(pattern) == 0:
+        ret true
+    end
+    plain := str.Replace(name, "\u200c", " ")
+    defer mem.Free(plain as void*)
+    wanted := str.Replace(pattern, "\u200c", " ")
+    defer mem.Free(wanted as void*)
+    alts := str.Split(wanted, "|")
+    defer drop_strs(alts)
+    each a in alts:
+        if one_matches(plain, a):
+            ret true
+        end
+    end
+    ret false
+end
+
+func skip_hit(full: str): bool:
+    if str.Len(_tskip) == 0:
+        ret false
+    end
+    ps := str.Split(_tskip, "/")
+    defer drop_strs(ps)
+    ns := str.Split(full, "/")
+    defer drop_strs(ns)
+    if ps.Len() != ns.Len():
+        ret false
+    end
+    repeat ns.Len() in i:
+        if not name_matches(ns.Get(i), ps.Get(i)):
+            ret false
+        end
+    end
+    ret true
 end
 
 func tc_escape(s: str): str:
@@ -61,129 +691,767 @@ func tc_escape(s: str): str:
     ret str.Replace(out, "]", "|]")
 end
 
-func fail_pair(label: str, got: str, want: str):
-    _tfail++
-    _tlast = label + got + " want " + want
-    printerr "FAIL: "
-    if str.Len(_tname) > 0:
-        printerr _tname
-        printerr ": "
+func one_line(s: str): str:
+    ret str.Replace(str.Replace(s, "\n", "\\n"), "\r", "\\r")
+end
+
+func fail_cmp(msg: str, a: str, op: str, b: str, line: int, file: str):
+    fail_label(msg, "expected " + show_value(a) + " " + op + " " + show_value(b), line, file)
+end
+
+func fail_index(msg: str, at: int, g: str, w: str, lens: str, line: int, file: str):
+    fail_label(
+        msg,
+        "vectors differ at index " + conv.FormatInt(at as i64) + ": got " + show_value(g) + " want " +
+            show_value(w) + lens,
+        line, file
+    )
+end
+
+func fail_pair(label: str, got: str, want: str, line: int, file: str):
+    report_at(label + got + " want " + want, line, file)
+end
+
+func dur_text(nanos: i64): str:
+    if nanos >= 1000000000:
+        hundredths := nanos / 10000000
+        cents := hundredths % 100
+        ret conv.FormatInt(hundredths / 100) + "." + (cents < 10 ? "0" : "") + conv.FormatInt(
+            cents
+        ) + "s"
     end
-    printerr label
-    printerr got
-    printerr " want "
-    printerrln want
+    tenths := nanos / 100000
+    ret conv.FormatInt(tenths / 10) + "." + conv.FormatInt(tenths % 10) + "ms"
 end
 
 func bench_report(n: i64, elapsed: i64):
+    total_allocs := mem.AllocCount() - _ballocs
+    total_bytes := mem.AllocBytes() - _bbytes
     tenths := elapsed * 10 / n
     shown := conv.FormatInt(tenths / 10) + "." + conv.FormatInt(tenths % 10)
     if _tformat == 1:
         println "##teamcity[buildStatisticValue key='" + tc_escape(_tname) + " ns/op' value='" +
             shown + "']"
     end
-    println "bench " + _tname + ": " + shown + " ns/op (" + conv.FormatInt(n) + " runs)"
+    mut line := "bench " + _tname + ": " + shown + " ns/op (" + conv.FormatInt(n) + " runs)"
+    if defined(SALAM_BENCHMEM):
+        allocs := total_allocs / n
+        bytes := total_bytes / n
+        line += ", " + conv.FormatInt(bytes) + " B/op, " + conv.FormatInt(allocs) + " allocs/op"
+        if _tformat == 1:
+            println "##teamcity[buildStatisticValue key='" + tc_escape(_tname) + " B/op' value='" +
+                conv.FormatInt(bytes) + "']"
+            println "##teamcity[buildStatisticValue key='" + tc_escape(_tname) + " allocs/op' value='" +
+                conv.FormatInt(allocs) + "']"
+        end
+    end
+    println line
+    mem.Free(line as void*)
 end
 
 @en "Assert"
 @fa "ادعا"
-pub func Assert(cond: bool): record(cond, "assertion failed") end
+@caller_line "line"
+@caller_file "file"
+pub func Assert(cond: bool, line: int = 0, file: str = ""): record_at(cond, "assertion failed", line, file) end
 
 @en "AssertMsg"
 @fa "ادعا با پیام"
-pub func AssertMsg(cond: bool, msg: str): record(cond, msg) end
+@caller_line "line"
+@caller_file "file"
+pub func AssertMsg(cond: bool, msg: str, line: int = 0, file: str = ""): record_at(cond, msg, line, file) end
 
 @en "AssertTrue"
 @fa "ادعای درستی"
-pub func AssertTrue(cond: bool): record(cond, "expected true") end
+@caller_line "line"
+@caller_file "file"
+pub func AssertTrue(cond: bool, line: int = 0, file: str = ""): record_at(cond, "expected true", line, file) end
 
 @en "AssertFalse"
 @fa "ادعای نادرستی"
-pub func AssertFalse(cond: bool): record(cond == false, "expected false") end
+@caller_line "line"
+@caller_file "file"
+pub func AssertFalse(cond: bool, line: int = 0, file: str = ""): record_at(cond == false, "expected false", line, file) end
 
 @en "AssertEqInt"
 @fa "ادعای برابری عدد"
-pub func AssertEqInt(got: int, want: int):
+@caller_line "line"
+@caller_file "file"
+pub func AssertEqInt(got: int, want: int, line: int = 0, file: str = ""):
     if got == want:
         _tpass++
         ret
     end
-    fail_pair("ints differ: got ", conv.FormatInt(got as i64), conv.FormatInt(want as i64))
+    fail_pair("ints differ: got ", conv.FormatInt(got as i64), conv.FormatInt(want as i64), line, file)
 end
 
 @en "AssertEqInt64"
 @fa "ادعای برابری عدد۶۴"
-pub func AssertEqInt64(got: i64, want: i64):
+@caller_line "line"
+@caller_file "file"
+pub func AssertEqInt64(got: i64, want: i64, line: int = 0, file: str = ""):
     if got == want:
         _tpass++
         ret
     end
-    fail_pair("ints differ: got ", conv.FormatInt(got), conv.FormatInt(want))
+    fail_pair("ints differ: got ", conv.FormatInt(got), conv.FormatInt(want), line, file)
 end
 
 @en "AssertEqFloat"
 @fa "ادعای برابری اعشار"
-pub func AssertEqFloat(got: f64, want: f64, eps: f64):
+@caller_line "line"
+@caller_file "file"
+pub func AssertEqFloat(got: f64, want: f64, eps: f64, line: int = 0, file: str = ""):
     mut diff := got - want
     if diff < 0.0: diff = -diff end
     if diff <= eps:
         _tpass++
         ret
     end
-    fail_pair("floats differ: got ", conv.FormatFloat(got), conv.FormatFloat(want))
+    fail_pair("floats differ: got ", conv.FormatFloat(got), conv.FormatFloat(want), line, file)
 end
 
 @en "AssertContains"
 @fa "ادعای شامل بودن"
-pub func AssertContains(hay: str, needle: str):
+@caller_line "line"
+@caller_file "file"
+pub func AssertContains(hay: str, needle: str, line: int = 0, file: str = ""):
     if hay.Find(needle) >= 0:
         _tpass++
         ret
     end
-    fail_pair("string does not contain: got ", hay, needle)
+    fail_pair("string does not contain: got ", quote(hay), quote(needle), line, file)
 end
 
 @en "AssertEqStr"
 @fa "ادعای برابری رشته"
-pub func AssertEqStr(got: str, want: str):
+@caller_line "line"
+@caller_file "file"
+pub func AssertEqStr(got: str, want: str, line: int = 0, file: str = ""):
     if got == want:
         _tpass++
         ret
     end
-    fail_pair("strings differ: got ", got, want)
+    report_at(strings_differ(got, want), line, file)
 end
 
 @en "AssertEqBool"
 @fa "ادعای برابری منطقی"
-pub func AssertEqBool(got: bool, want: bool):
-    record(got == want, "bools differ")
+@caller_line "line"
+@caller_file "file"
+pub func AssertEqBool(got: bool, want: bool, line: int = 0, file: str = ""):
+    record_at(got == want, "bools differ", line, file)
 end
 
 @en "AssertNeInt"
 @fa "ادعای نابرابری عدد"
-pub func AssertNeInt(a: int, b: int):
-    record(a != b, "ints unexpectedly equal")
+@caller_line "line"
+@caller_file "file"
+pub func AssertNeInt(a: int, b: int, line: int = 0, file: str = ""):
+    record_at(a != b, "ints unexpectedly equal", line, file)
 end
 
 @en "AssertNeStr"
 @fa "ادعای نابرابری رشته"
-pub func AssertNeStr(a: str, b: str):
-    record((a == b) == false, "strings unexpectedly equal")
+@caller_line "line"
+@caller_file "file"
+pub func AssertNeStr(a: str, b: str, line: int = 0, file: str = ""):
+    record_at((a == b) == false, "strings unexpectedly equal", line, file)
 end
 
 @en "AssertNil"
 @fa "ادعای خالی بودن"
-pub func AssertNil(p: void*): record(p == null, "expected nil") end
+@caller_line "line"
+@caller_file "file"
+pub func AssertNil(p: void*, line: int = 0, file: str = ""): record_at(p == null, "expected nil", line, file) end
 
 @en "AssertNotNil"
 @fa "ادعای خالی نبودن"
-pub func AssertNotNil(p: void*): record((p == null) == false, "expected non-nil") end
+@caller_line "line"
+@caller_file "file"
+pub func AssertNotNil(p: void*, line: int = 0, file: str = ""): record_at((p == null) == false, "expected non-nil", line, file) end
+
+@en "AssertEq"
+@fa "ادعای برابری"
+@caller_line "line"
+@caller_file "file"
+pub func AssertEq<T: Equatable>(got: T, want: T, msg: str = "", line: int = 0, file: str = ""):
+    if got == want:
+        _tpass++
+        ret
+    end
+    fail_label(msg, values_differ("values differ", "${{got}}", "${{want}}"), line, file)
+end
+
+@en "AssertNe"
+@fa "ادعای نابرابری"
+@caller_line "line"
+@caller_file "file"
+pub func AssertNe<T: Equatable>(got: T, other: T, msg: str = "", line: int = 0, file: str = ""):
+    if got != other:
+        _tpass++
+        ret
+    end
+    fail_label(msg, "values are equal: " + show_value("${{got}}"), line, file)
+end
+
+@en "AssertLt"
+@fa "ادعای کمتر بودن"
+@caller_line "line"
+@caller_file "file"
+pub func AssertLt<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0, file: str = ""):
+    if a < b:
+        _tpass++
+        ret
+    end
+    fail_cmp(msg, "${{a}}", "<", "${{b}}", line, file)
+end
+
+@en "AssertLe"
+@fa "ادعای بیشتر نبودن"
+@caller_line "line"
+@caller_file "file"
+pub func AssertLe<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0, file: str = ""):
+    if a <= b:
+        _tpass++
+        ret
+    end
+    fail_cmp(msg, "${{a}}", "<=", "${{b}}", line, file)
+end
+
+@en "AssertGt"
+@fa "ادعای بیشتر بودن"
+@caller_line "line"
+@caller_file "file"
+pub func AssertGt<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0, file: str = ""):
+    if a > b:
+        _tpass++
+        ret
+    end
+    fail_cmp(msg, "${{a}}", ">", "${{b}}", line, file)
+end
+
+@en "AssertGe"
+@fa "ادعای کمتر نبودن"
+@caller_line "line"
+@caller_file "file"
+pub func AssertGe<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0, file: str = ""):
+    if a >= b:
+        _tpass++
+        ret
+    end
+    fail_cmp(msg, "${{a}}", ">=", "${{b}}", line, file)
+end
+
+@en "AssertNear"
+@fa "ادعای نزدیکی"
+@caller_line "line"
+@caller_file "file"
+pub func AssertNear(got: f64, want: f64, tol: f64, msg: str = "", line: int = 0, file: str = ""):
+    mut ok := false
+    if got != got or want != want:
+        ok = got != got and want != want
+    else got == want:
+        ok = true
+    else is_finite(got) and is_finite(want):
+        diff := abs_f64(got - want)
+        mut scale := abs_f64(got)
+        if abs_f64(want) > scale:
+            scale = abs_f64(want)
+        end
+        ok = diff <= tol or diff <= tol * scale
+    end
+    if ok:
+        _tpass++
+        ret
+    end
+    fail_label(
+        msg,
+        "floats not near: got " + conv.FormatFloat(got) + " want " + conv.FormatFloat(want) +
+            " (tolerance " + conv.FormatFloat(tol) + ")",
+        line, file
+    )
+end
+
+@en "AssertEqVector"
+@fa "ادعای برابری وکتور"
+@caller_line "line"
+@caller_file "file"
+pub func AssertEqVector<T: Equatable>(got: Vector<T>, want: Vector<T>, msg: str = "", line: int = 0, file: str = ""):
+    gn := got.Len()
+    wn := want.Len()
+    mut at := 0
+    until at < gn and at < wn and got.Get(at) == want.Get(at):
+        at++
+    end
+    if at == gn and at == wn:
+        _tpass++
+        ret
+    end
+    lens := " (len got " + conv.FormatInt(gn as i64) + ", want " + conv.FormatInt(wn as i64) + ")"
+    if at < gn and at < wn:
+        g := got.Get(at)
+        w := want.Get(at)
+        fail_index(msg, at, "${{g}}", "${{w}}", lens, line, file)
+        ret
+    end
+    fail_label(msg, "vectors differ in length" + lens, line, file)
+end
+
+@en "AssertLen"
+@fa "ادعای تعداد عضوها"
+@caller_line "line"
+@caller_file "file"
+pub func AssertLen<T>(v: Vector<T>, n: int, msg: str = "", line: int = 0, file: str = ""):
+    if v.Len() == n:
+        _tpass++
+        ret
+    end
+    fail_label(
+        msg,
+        "length differs: got " + conv.FormatInt(v.Len() as i64) + " want " +
+            conv.FormatInt(n as i64),
+        line, file
+    )
+end
+
+@en "AssertStartsWith"
+@fa "ادعای شروع شدن با"
+@caller_line "line"
+@caller_file "file"
+pub func AssertStartsWith(s: str, prefix: str, msg: str = "", line: int = 0, file: str = ""):
+    if str.StartsWith(s, prefix):
+        _tpass++
+        ret
+    end
+    fail_label(msg, "string does not start with " + quote(prefix) + ": got " + quote(s), line, file)
+end
+
+@en "AssertEndsWith"
+@fa "ادعای ختم شدن با"
+@caller_line "line"
+@caller_file "file"
+pub func AssertEndsWith(s: str, suffix: str, msg: str = "", line: int = 0, file: str = ""):
+    if str.EndsWith(s, suffix):
+        _tpass++
+        ret
+    end
+    fail_label(msg, "string does not end with " + quote(suffix) + ": got " + quote(s), line, file)
+end
+
+@en "AssertNotContains"
+@fa "ادعای شامل نبودن"
+@caller_line "line"
+@caller_file "file"
+pub func AssertNotContains(hay: str, needle: str, msg: str = "", line: int = 0, file: str = ""):
+    if hay.Find(needle) < 0:
+        _tpass++
+        ret
+    end
+    fail_label(msg, "string contains " + quote(needle) + ": got " + quote(hay), line, file)
+end
+
+@en "Loop"
+@fa "حلقه محک"
+pub func Loop(): bool:
+    if not _lon:
+        _lon = true
+        _ldone = false
+        _ln = 1
+        _li = 0
+        bench_mark()
+        _lstart = time.MonoNanos()
+    end
+    if _li < _ln:
+        _li++
+        ret true
+    end
+    elapsed := time.MonoNanos() - _lstart
+    failed := bench_failed()
+    if failed or elapsed >= _bgoal or _ln >= 1000000000:
+        if not failed:
+            bench_report(_ln, elapsed)
+        end
+        _lon = false
+        _ldone = true
+        ret false
+    end
+    _ln = grow_runs(_ln, elapsed)
+    _li = 1
+    bench_mark()
+    _lstart = time.MonoNanos()
+    ret true
+end
+
+@en "BenchReset"
+@fa "بازنشانی زمان محک"
+pub func BenchReset():
+    now := time.MonoNanos()
+    if _lon:
+        bench_mark()
+        _lstart = now
+        ret
+    end
+    _breset = true
+    if _biter > 0:
+        _bstart += now - _biter
+        if defined(SALAM_BENCHMEM):
+            _ballocs += mem.AllocCount() - _biter_allocs
+            _bbytes += mem.AllocBytes() - _biter_bytes
+        end
+    else:
+        if _bi > 1:
+            _bn -= _bi - 1
+            _bi = 1
+        end
+        _bstart = now
+        bench_mark()
+    end
+    _biter = now
+    iter_mark()
+end
+
+@en "AssertGolden"
+@fa "ادعای خروجی مرجع"
+@caller_line "line"
+@caller_file "file"
+pub func AssertGolden(name: str, got: str, line: int = 0, file: str = ""):
+    if not golden_name_ok(name):
+        report_at("golden name " + quote(name) + " must be a relative path inside testdata/", line, file)
+        ret
+    end
+    path := golden_path(name)
+    if str.Equals(os.Env("SALAM_TEST_UPDATE"), "1"):
+        if same_file(path, got):
+            _tpass++
+            ret
+        end
+        mut cut := 0
+        repeat str.Len(path) in i:
+            if path[i] as int == 47:
+                cut = i
+            end
+        end
+        _m := os.MkdirAll(path.Substr(0, cut))
+        if os.WriteFile(path, got) >= 0:
+            _tpass++
+            told := os.Env("SALAM_TEST_UPDATED")
+            defer mem.Free(told as void*)
+            if str.Len(told) > 0:
+                _a := os.AppendFile(told, path + "\n")
+            else:
+                pad := indent(str.Len(_tname) > 0 and _tformat == 0 ? _tdepth + 1 : 0)
+                println pad + "updated " + path
+                mem.Free(pad as void*)
+                io.Flush()
+            end
+        else:
+            report_at("golden " + path + ": cannot write the file", line, file)
+        end
+        ret
+    end
+    if not os.Exists(path):
+        report_at("golden " + path + " is missing; run salam test --update to create it", line, file)
+        ret
+    end
+    want := os.ReadFile(path)
+    defer mem.Free(want as void*)
+    if got == want:
+        _tpass++
+        ret
+    end
+    if str.Contains(got, "\n") or str.Contains(want, "\n"):
+        report_at(line_diff("golden " + path + " differs", got, want), line, file)
+        ret
+    end
+    report_at("golden " + path + " differs: got " + quote(got) + " want " + quote(want), line, file)
+end
+
+@en "Fail"
+@fa "ثبت شکست"
+@caller_line "line"
+@caller_file "file"
+pub func Fail(msg: str, line: int = 0, file: str = ""):
+    report_at(msg, line, file)
+end
+
+@en "Fatal"
+@fa "شکست قطعی"
+@caller_line "line"
+@caller_file "file"
+pub func Fatal(msg: str, line: int = 0, file: str = "") throw:
+    report_at(msg, line, file)
+    _tthrown = 1
+    throw Error { code = _T_FATAL, message = keep_text("", msg) }
+end
+
+@en "Skip"
+@fa "رد کردن آزمون"
+pub func Skip(reason: str) throw:
+    _tskipped = true
+    _tskip_reason = keep_text("", reason)
+    _tthrown = 2
+    throw Error { code = _T_SKIP, message = keep_text("skipped: ", reason) }
+end
+
+@en "Skipped"
+@fa "رد شده"
+pub func Skipped(): bool: ret _tskipped end
+
+@en "SkipReason"
+@fa "دلیل رد شدن"
+pub func SkipReason(): str: ret _tskip_reason end
+
+@en "ExpectPanic"
+@fa "انتظار خطای مرگبار"
+@caller_line "line"
+@caller_file "file"
+pub func ExpectPanic(line: int = 0, file: str = ""):
+    if _tdepth > 0:
+        report_at(
+            "ExpectPanic was called in a subtest; a crash ends the whole test, so call it in the test function",
+            line,
+            file
+        )
+        ret
+    end
+    _texpect_line = line
+    _texpect_file = file
+    if _tfailed_all > _tfail_at:
+        ret
+    end
+    _tpanic_on = true
+    if _tformat == 1:
+        println "##teamcity[message text='expect panic only']"
+    else:
+        println "--- EXPECT PANIC ONLY: " + _tname
+    end
+    io.Flush()
+end
+
+@en "FailErr"
+@fa "شکست با خطا"
+pub func FailErr(e: Error):
+    if control_err(e):
+        ret
+    end
+    text := err_text(e)
+    report("unexpected error: " + text)
+    mem.Free(text as void*)
+end
+
+@en "AssertThrows"
+@fa "ادعای بروز خطا"
+@caller_line "line"
+@caller_file "file"
+pub func AssertThrows(fn: func () throw, msg: str = "", line: int = 0, file: str = ""):
+    try:
+        fn()
+    catch e:
+        if not control_err(e):
+            _tpass++
+        end
+        ret
+    end
+    fail_label(msg, "expected an error, none was thrown", line, file)
+end
+
+@en "AssertThrowsCode"
+@fa "ادعای بروز خطا با کد"
+@caller_line "line"
+@caller_file "file"
+pub func AssertThrowsCode(fn: func () throw, code: str, msg: str = "", line: int = 0, file: str = ""):
+    try:
+        fn()
+    catch e:
+        if control_err(e):
+            ret
+        end
+        if e.code == code:
+            _tpass++
+        else:
+            fail_label(msg, "error code differs: got " + quote(e.code) + " want " + quote(code), line, file)
+        end
+        ret
+    end
+    fail_label(msg, "expected an error with code " + quote(code) + ", none was thrown", line, file)
+end
+
+@en "AssertNoThrow"
+@fa "ادعای نبود خطا"
+@caller_line "line"
+@caller_file "file"
+pub func AssertNoThrow(fn: func () throw, msg: str = "", line: int = 0, file: str = ""):
+    try:
+        fn()
+    catch e:
+        if not control_err(e):
+            text := err_text(e)
+            fail_label(msg, "unexpected error: " + text, line, file)
+            mem.Free(text as void*)
+        end
+        ret
+    end
+    _tpass++
+end
+
+@en "RequireTrue"
+@fa "الزام درستی"
+@caller_line "line"
+@caller_file "file"
+pub func RequireTrue(cond: bool, line: int = 0, file: str = "") throw:
+    if cond:
+        _tpass++
+        ret
+    end
+    try Fatal("expected true", line, file)
+end
+
+@en "RequireFalse"
+@fa "الزام نادرستی"
+@caller_line "line"
+@caller_file "file"
+pub func RequireFalse(cond: bool, line: int = 0, file: str = "") throw:
+    if not cond:
+        _tpass++
+        ret
+    end
+    try Fatal("expected false", line, file)
+end
+
+@en "RequireEq"
+@fa "الزام برابری"
+@caller_line "line"
+@caller_file "file"
+pub func RequireEq<T: Equatable>(got: T, want: T, line: int = 0, file: str = "") throw:
+    if got == want:
+        _tpass++
+        ret
+    end
+    try Fatal(values_differ("values differ", "${{got}}", "${{want}}"), line, file)
+end
+
+@en "RequireNe"
+@fa "الزام نابرابری"
+@caller_line "line"
+@caller_file "file"
+pub func RequireNe<T: Equatable>(got: T, other: T, line: int = 0, file: str = "") throw:
+    if got != other:
+        _tpass++
+        ret
+    end
+    try Fatal("values are equal: " + show_value("${{got}}"), line, file)
+end
+
+@en "Log"
+@fa "ثبت گزارش"
+@caller_line "line"
+@caller_file "file"
+pub func Log(msg: str, line: int = 0, file: str = ""):
+    if str.Len(_tname) == 0:
+        println msg
+        ret
+    end
+    _tat = line
+    _tat_file = file
+    if _tformat == 1:
+        at := where_at()
+        println at + msg
+        mem.Free(at as void*)
+    else:
+        show_fail(msg)
+    end
+    _tat = 0
+    _tat_file = ""
+end
+
+@en "TempDir"
+@fa "پوشه موقت آزمون"
+pub func TempDir(): str:
+    mut base := os.TempDir()
+    until str.Len(base) > 1 and str.EndsWith(base, "/"):
+        base = base.Substr(0, str.Len(base) - 1)
+    end
+    _ttemp_n++
+    mut k := 0
+    mut dir := temp_name(base, k)
+    until os.Mkdir(dir) != 0:
+        k++
+        if k > 100:
+            report("TempDir: cannot create a directory under " + base)
+            ret dir
+        end
+        dir = temp_name(base, k)
+    end
+    _ttemps.Push(dir)
+    ret dir
+end
+
+@en "Cleanup"
+@fa "پاک سازی"
+pub func Cleanup(fn: func ()):
+    _tcleanups.Push(fn)
+end
+
+@en "Run"
+@fa "اجرای زیرآزمون"
+pub func Run(name: str, fn: func () throw): bool:
+    depth := _tdepth + 1
+    label := one_line(name)
+    defer mem.Free(label as void*)
+    if not name_matches(label, filter_part(depth)):
+        ret true
+    end
+    parent := _tname
+    full := str.Len(parent) > 0 ? parent + "/" + label : str.Clone(label)
+    if skip_hit(full):
+        ret true
+    end
+    parent_skipped := _tskipped
+    parent_reason := _tskip_reason
+    parent_thrown := _tthrown
+    fail_at := _tfailed_all
+    cleanups_at := _tcleanups.Len()
+    temps_at := _ttemps.Len()
+    pad := indent(depth)
+    _tname = str.Clone(full)
+    _tdepth = depth
+    _tskipped = false
+    _tskip_reason = ""
+    _tthrown = 0
+    println pad + "=== RUN   " + full
+    io.Flush()
+    try:
+        fn()
+    catch e:
+        FailErr(e)
+    end
+    run_cleanups(cleanups_at, temps_at)
+    failed := _tfailed_all > fail_at
+    if failed:
+        println pad + "--- FAIL: " + full
+    else _tskipped:
+        println pad + "--- SKIP: " + full + " (" + _tskip_reason + ")"
+    else:
+        println pad + "--- PASS: " + full
+    end
+    io.Flush()
+    mem.Free(_tname as void*)
+    _tname = parent
+    _tdepth = depth - 1
+    _tskipped = parent_skipped
+    _tskip_reason = parent_reason
+    _tthrown = parent_thrown
+    mem.Free(pad as void*)
+    ret not failed
+end
 
 @en "Reset"
 @fa "بازنشانی"
 pub func Reset():
     _tpass = 0
     _tfail = 0
+    forget_failures()
 end
 
 @en "Passed"
@@ -218,53 +1486,82 @@ pub func SetFilter(part: str):
     _tfilter = part
 end
 
+@en "SetSkip"
+@fa "پالایه رد"
+pub func SetSkip(part: str):
+    _tskip = part
+end
+
 @en "Selected"
 @fa "انتخاب شده"
 pub func Selected(name: str): bool:
+    if not _tstarted:
+        _tstarted = true
+        _tsetup_bad = _tloose > 0
+        flush_loose("setup")
+    end
+    if _tsetup_bad:
+        ret false
+    end
     if str.Len(_tafter) > 0:
         if str.Equals(name, _tafter):
-            _tafter = ""
+            drop_after()
         end
         ret false
     end
-    if str.Len(_tfilter) == 0:
-        ret true
+    if _tlimit > 0 and _tcount >= _tlimit:
+        ret false
     end
-    mut f := _tfilter
-    at_start := str.StartsWith(f, "^")
-    if at_start:
-        f = f.Substr(1, str.Len(f) - 1)
+    if skip_hit(name):
+        ret false
     end
-    at_end := str.EndsWith(f, "$")
-    if at_end:
-        f = f.Substr(0, str.Len(f) - 1)
-    end
-    if at_start and at_end:
-        ret str.Equals(name, f)
-    else at_start:
-        ret str.StartsWith(name, f)
-    else at_end:
-        ret str.EndsWith(name, f)
-    end
-    ret str.Contains(name, f)
+    ret name_matches(name, filter_part(0))
 end
 
 @en "SuiteStart"
 @fa "شروع مجموعه"
 pub func SuiteStart(file: str):
     _tfile = file
+    if not _tsuite_on:
+        _tloose = _tfailed_all
+    end
+    _tsuite_on = true
     _tcount = 0
+    _tskips = 0
     _tbad = 0
+    drop_after()
     _tafter = os.Env("SALAM_TEST_AFTER")
+    _tafter_owned = true
+    t0 := os.Env("SALAM_TEST_T0")
+    _tsuite = conv.ParseIntOr(t0, 0)
+    mem.Free(t0 as void*)
+    bt := os.Env("SALAM_TEST_BENCHTIME")
+    goal := conv.ParseIntOr(bt, 0)
+    mem.Free(bt as void*)
+    if goal > 0:
+        _bgoal = goal
+    end
     prior := os.Env("SALAM_TEST_PRIOR")
     if str.Len(prior) > 0:
         parts := str.Split(prior, " ")
-        defer parts.Free()
+        defer drop_strs(parts)
         if parts.Len() == 2:
             _tcount = conv.ParseIntOr(parts.Get(0), 0) as int
             _tbad = conv.ParseIntOr(parts.Get(1), 0) as int
         end
     end
+    mem.Free(prior as void*)
+    skips := os.Env("SALAM_TEST_PRIOR_SKIPS")
+    _tskips = conv.ParseIntOr(skips, 0) as int
+    mem.Free(skips as void*)
+    limit := os.Env("SALAM_TEST_LIMIT")
+    _tlimit = conv.ParseIntOr(limit, 0) as int
+    mem.Free(limit as void*)
+    if _tdone_owned:
+        mem.Free(_tdone as void*)
+    end
+    _tdone = os.Env("SALAM_TEST_DONE")
+    _tdone_owned = true
     if _tformat == 1 and str.Len(_tafter) == 0:
         println "##teamcity[testSuiteStarted name='" + tc_escape(file) +
             "' locationHint='salam://" + tc_escape(file) + "']"
@@ -274,9 +1571,14 @@ end
 @en "Begin"
 @fa "شروع آزمون"
 pub func Begin(name: str, line: int):
+    flush_loose(_tstarted ? "outside a test" : "setup")
+    _tstarted = true
+    _tin = true
     _tname = name
-    _tfail_at = _tfail
-    _tlast = ""
+    reset_test(line)
+    _tfail_at = _tfailed_all
+    set_last("")
+    clear_fails()
     if _tformat == 1:
         println "##teamcity[testStarted name='" + tc_escape(name) + "' locationHint='salam://" +
             tc_escape(_tfile) + ":" + conv.FormatInt(line as i64) +
@@ -285,46 +1587,92 @@ pub func Begin(name: str, line: int):
         println "=== RUN   " + name
     end
     io.Flush()
+    _tstart = time.MonoNanos()
 end
 
 @en "End"
 @fa "اتمام آزمون"
 pub func End():
+    run_cleanups(0, 0)
+    _tpanic_on = false
+    if _texpect_line >= 0:
+        at := _texpect_line
+        _texpect_line = -1
+        report_at("expected a panic", at, _texpect_file)
+        _texpect_file = ""
+    end
+    ns := time.MonoNanos() - _tstart
     _tcount++
-    failed := _tfail > _tfail_at
+    if _tbench:
+        tell_repeats()
+        _tbench = false
+    end
+    failed := _tfailed_all > _tfail_at
+    skipped := _tskipped and not failed
     if failed:
         _tbad++
     end
+    if skipped:
+        _tskips++
+    end
     if _tformat == 1:
         if failed:
+            details := str.Join(_tfails, "\n")
             println "##teamcity[testFailed name='" + tc_escape(_tname) + "' message='" +
-                tc_escape(_tlast) + "']"
+                tc_escape(_tlast) + "' details='" + tc_escape(details) + "']"
+            mem.Free(details as void*)
+        else skipped:
+            println "##teamcity[testIgnored name='" + tc_escape(_tname) + "' message='" +
+                tc_escape(_tskip_reason) + "']"
         end
-        println "##teamcity[testFinished name='" + tc_escape(_tname) + "']"
+        if _tsuite > 0:
+            println "##teamcity[testFinished name='" + tc_escape(_tname) + "' duration='" +
+                conv.FormatInt(ns / 1000000) + "']"
+        else:
+            println "##teamcity[testFinished name='" + tc_escape(_tname) + "']"
+        end
+    else skipped:
+        why := str.Len(_tskip_reason) > 0 ? " (" + _tskip_reason + ")" : ""
+        println "--- SKIP: " + _tname + why
     else:
         verdict := failed ? "--- FAIL: " : "--- PASS: "
-        println verdict + _tname
+        println verdict + _tname + (_tsuite > 0 ? " (" + dur_text(ns) + ")" : "")
     end
     _tname = ""
+    _tline = 0
+    _tin = false
+    clear_fails()
 end
 
 @en "Finish"
 @fa "جمع‌بندی آزمون‌ها"
 pub func Finish():
+    mark_done()
+    late := _tloose > 0
+    flush_loose("teardown")
     if _tformat == 1:
         println "##teamcity[testSuiteFinished name='" + tc_escape(_tfile) + "']"
     else:
+        total := _tsuite > 0 ? " (" + dur_text((time.NowMicros() - _tsuite) * 1000) + ")" : ""
         if _tbad > 0:
             println "FAIL " + _tfile + ": " + conv.FormatInt(
                 _tbad as i64
             ) + " of " + conv.FormatInt(
                 _tcount as i64
-            ) + " tests failed"
+            ) + " tests failed" + loose_note(late) + total
+        else _tsetup_bad:
+            rest := _tcount > 0 ? "the rest of the tests did not run" : "no test ran"
+            println "FAIL " + _tfile + ": setup failed, " + rest + total
+        else _tloose_any:
+            println "FAIL " + _tfile + ": " + conv.FormatInt((_tcount - _tskips) as i64) +
+                " tests passed" + loose_note(late) + total
         else:
-            println "ok   " + _tfile + ": " + conv.FormatInt(_tcount as i64) + " tests passed"
+            skips := _tskips > 0 ? ", " + conv.FormatInt(_tskips as i64) + " skipped" : ""
+            passed := conv.FormatInt((_tcount - _tskips) as i64)
+            println "ok   " + _tfile + ": " + passed + " tests passed" + skips + total
         end
     end
-    if _tbad > 0:
+    if _tbad > 0 or _tloose_any:
         os.Exit(1)
     end
 end
@@ -332,26 +1680,34 @@ end
 @en "BenchStart"
 @fa "شروع محک"
 pub func BenchStart():
+    _tbench = true
     _bn = 1
     _bi = 0
+    bench_mark()
     _bstart = time.MonoNanos()
 end
 
 @en "BenchMore"
 @fa "محک ادامه دارد"
 pub func BenchMore(): bool:
+    if bench_tick():
+        ret false
+    end
     if _bi < _bn:
         _bi++
         ret true
     end
     elapsed := time.MonoNanos() - _bstart
-    if elapsed >= 100000000 or _bn >= 1000000000:
+    if bench_failed():
+        ret false
+    end
+    if elapsed >= _bgoal or _bn >= 1000000000:
         bench_report(_bn, elapsed)
         ret false
     end
     mut next := _bn * 2
     if elapsed > 0:
-        want := _bn * 120000000 / elapsed
+        want := _bn * (_bgoal + _bgoal / 5) / elapsed
         if want > next:
             next = want
         end
@@ -361,6 +1717,7 @@ pub func BenchMore(): bool:
     end
     _bn = next
     _bi = 1
+    bench_mark()
     _bstart = time.MonoNanos()
     ret true
 end
@@ -385,16 +1742,24 @@ end
 @en "CoverDump"
 @fa "ذخیره پوشش"
 pub func CoverDump(path: str):
-    mut text := ""
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
     if os.Exists(path):
-        text = os.ReadFile(path)
+        old := os.ReadFile(path)
+        str.BufAppend(b, old)
+        mem.Free(old as void*)
     end
     repeat _cov.Len() in i:
         if _cov.Get(i) > 0:
-            text = text + conv.FormatInt(i as i64) + " " + conv.FormatInt(_cov.Get(i) as i64) + "\n"
+            str.BufAppendInt(b, i as i64)
+            str.BufAppend(b, " ")
+            str.BufAppendInt(b, _cov.Get(i) as i64)
+            str.BufAppend(b, "\n")
         end
     end
+    text := str.BufStr(b)
     _w := os.WriteFile(path, text)
+    mem.Free(text as void*)
 end
 
 @en "BenchSkipped"

@@ -28,9 +28,11 @@ const PF_LINUX := "gpg_key:s "
 
 const PF_SERVE := "proxy:m proxy_strip:b "
 
-const PF_WEB := "router:s base:s server:s "
+const PF_WEB := "router:s base:s server:s pwa:b short_name:s theme_color:s background_color:s display:s shortcuts:m share_target:s precache:l offline:s storage:s "
 
-const PF_LINT := "max_elements:i max_depth:i max_handler:i max_props:i "
+const PF_LINT := "max_elements:i max_depth:i max_handler:i max_props:i max_routes:i max_func:i "
+
+const PF_TEST := "dirs:l exclude:l backend:s flags:l "
 
 const PF_SECRETS := " keystore_pass keystore_password key_pass key_password password storepass sign_pass sign_password pfx_password cert_password certificate_password notary_password apple_password app_password sign_token "
 
@@ -52,6 +54,7 @@ pub struct PkgInfo:
     pub web_router: str = ""
     pub web_base: str = ""
     pub web_server: str = ""
+    pub web_storage: str = ""
     pub lint_elements: int = 0
     pub lint_depth: int = 0
     pub lint_handler: int = 0
@@ -87,6 +90,24 @@ pub struct SignInfo:
     pub gpg_key: str = ""
 end
 
+pub struct PwaInfo:
+    pub mode: int = 0
+    pub name: str = ""
+    pub short_name: str = ""
+    pub description: str = ""
+    pub icon: str = ""
+    pub orientation: str = ""
+    pub category: str = ""
+    pub theme_color: str = ""
+    pub background_color: str = ""
+    pub display: str = ""
+    pub share_target: str = ""
+    pub offline: str = ""
+    pub precache: Vector<str> = Vector {}
+    pub shortcut_names: Vector<str> = Vector {}
+    pub shortcut_paths: Vector<str> = Vector {}
+end
+
 func pf_spec(table: str): str:
     if table == "app":
         ret PF_APP
@@ -117,6 +138,9 @@ func pf_spec(table: str): str:
     end
     if table == "lint":
         ret PF_LINT
+    end
+    if table == "test":
+        ret PF_TEST
     end
     ret ""
 end
@@ -201,6 +225,37 @@ func pf_bool(tbl: value.Value, key: str, fallback: bool): bool:
     ret fallback
 end
 
+func pf_strs(tbl: value.Value, key: str, out &: Vector<str>):
+    mut ok := false
+    x := value.ObjectGetOk(tbl, key, ok)
+    if ok and value.IsString(x):
+        out.Push(value.AsString(x))
+        ret
+    end
+    toml_strs(tbl, key, out)
+end
+
+func pf_is_display(text: str): bool:
+    ret text == "standalone" or text == "fullscreen" or text == "minimal-ui" or text == "browser"
+end
+
+func pf_shortcuts(wt: value.Value, out &: PwaInfo):
+    mut ok := false
+    table := value.ObjectGetOk(wt, "shortcuts", ok)
+    if not ok or not value.IsObject(table):
+        ret
+    end
+    names := value.ObjectKeys(table)
+    defer names.Free()
+    each name in names:
+        path := value.ObjectGet(table, name)
+        if value.IsString(path):
+            out.shortcut_names.Push(str.Clone(name))
+            out.shortcut_paths.Push(value.AsString(path))
+        end
+    end
+end
+
 func pf_app_info(doc: value.Value, out &: PkgInfo):
     mut ok := false
     app := value.ObjectGetOk(doc, "app", ok)
@@ -283,6 +338,9 @@ pub func ProjectIssues(dir: str, out &: Vector<str>):
     mut ok := false
     prj := value.ObjectGetOk(doc, "project", ok)
     if ok and value.IsObject(prj):
+        if toml_str(prj, "type") == "http" and os.IsDir(pth.PathJoin(dir, "routes")):
+            out.Push("renamed\tproject\ttype\tapi")
+        end
         wm := toml_str(prj, "web")
         if wm == "page":
             out.Push("renamed\tproject\tweb\tstatic")
@@ -296,8 +354,18 @@ pub func ProjectIssues(dir: str, out &: Vector<str>):
         if rt.Len() > 0 and rt != "history" and rt != "hash":
             out.Push("choice\tweb\trouter\thistory, hash")
         end
+        storage := toml_str(wt, "storage")
+        if storage.Len() > 0 and storage != "localstorage" and storage != "indexeddb":
+            out.Push("choice\tweb\tstorage\tlocalstorage, indexeddb")
+        end
+        display := toml_str(wt, "display")
+        if display.Len() > 0 and not pf_is_display(display):
+            out.Push("choice\tweb\tdisplay\tstandalone, fullscreen, minimal-ui, browser")
+        end
     end
-    each name in ["app", "windows", "macos", "linux", "android", "ios", "serve", "web", "lint"]:
+    each name in [
+        "app", "windows", "macos", "linux", "android", "ios", "serve", "web", "lint", "test"
+    ]:
         tbl := value.ObjectGetOk(doc, name, ok)
         if ok and value.IsObject(tbl):
             pf_check_table(name, tbl, out)
@@ -311,6 +379,33 @@ pub func ProjectIssues(dir: str, out &: Vector<str>):
             end
         end
     end
+end
+
+@en "ReadTestSection"
+@fa "خواندن بخش آزمون"
+pub func ReadTestSection(
+    dir: str, dirs &: Vector<str>, exclude &: Vector<str>, backend &: str, flags &: Vector<str>
+): bool:
+    path := pth.PathJoin(dir, MANIFEST_FILE)
+    if not os.Exists(path):
+        ret false
+    end
+    mut doc := value.NewValueObject()
+    try:
+        doc = toml.Decode(os.ReadFile(path))
+    catch:
+        ret false
+    end
+    mut ok := false
+    tbl := value.ObjectGetOk(doc, "test", ok)
+    if not ok or not value.IsObject(tbl):
+        ret false
+    end
+    pf_strs(tbl, "dirs", dirs)
+    pf_strs(tbl, "exclude", exclude)
+    backend = toml_str(tbl, "backend")
+    pf_strs(tbl, "flags", flags)
+    ret true
 end
 
 pub func ReadServeProxy(dir: str, rules &: Vector<str>, strip &: bool): bool:
@@ -372,6 +467,7 @@ pub func ReadPackageInfo(dir: str, out &: PkgInfo): bool:
         out.web_router = toml_str(wt, "router")
         out.web_base = toml_str(wt, "base")
         out.web_server = toml_str(wt, "server")
+        out.web_storage = toml_str(wt, "storage")
     end
     lint_tbl := value.ObjectGetOk(doc, "lint", ok)
     if ok and value.IsObject(lint_tbl):
@@ -405,6 +501,47 @@ pub func ReadPackageInfo(dir: str, out &: PkgInfo): bool:
             out.export_pub = value.AsBool(ep)
         end
     end
+    ret true
+end
+
+pub func ReadPwaInfo(dir: str, out &: PwaInfo): bool:
+    path := pth.PathJoin(dir, MANIFEST_FILE)
+    if not os.Exists(path):
+        ret false
+    end
+    mut doc := value.NewValueObject()
+    try:
+        doc = toml.Decode(os.ReadFile(path))
+    catch:
+        ret false
+    end
+    web := pf_table(doc, "web")
+    mut ok := false
+    wanted := value.ObjectGetOk(web, "pwa", ok)
+    if not ok or not value.IsBool(wanted):
+        ret false
+    end
+    out.mode = value.AsBool(wanted) ? 1 : 2
+    app := pf_table(doc, "app")
+    out.name = toml_str(app, "name")
+    out.description = toml_str(app, "description")
+    out.icon = toml_str(app, "icon")
+    out.orientation = toml_str(app, "orientation")
+    out.category = toml_str(app, "category")
+    out.short_name = toml_str(web, "short_name")
+    out.theme_color = toml_str(web, "theme_color")
+    out.background_color = toml_str(web, "background_color")
+    if out.background_color == "":
+        out.background_color = toml_str(app, "splash_color")
+    end
+    display := toml_str(web, "display")
+    if pf_is_display(display):
+        out.display = display
+    end
+    out.share_target = toml_str(web, "share_target")
+    out.offline = toml_str(web, "offline")
+    pf_strs(web, "precache", out.precache)
+    pf_shortcuts(web, out)
     ret true
 end
 

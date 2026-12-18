@@ -2,7 +2,7 @@
 title: Whole pages: six projects
 part: Web pages
 summary: Six complete pages that bring the lessons together: a landing page, a blog post with a sidebar, a sign up form with live checks, a dashboard with a style only bar chart, a task list that remembers, and a photo gallery with a lightbox, plus how a Salam program serves a page
-seo_title: Web page projects in Salam: landing page, blog, form, dashboard, to-do app and gallery | Lesson 44
+seo_title: Web page projects in Salam: landing page, blog, form, dashboard, to-do app and gallery | Salam course
 description: Six complete web pages written in Salam's page language: a landing page with a pricing component, a responsive blog post with a sidebar, a sign up form with live validation, a dashboard with a style only bar chart, a to-do app that saves its tasks and a photo gallery with a dialog lightbox. Each one comes with a walkthrough and ideas for what to change next.
 keywords:
 lead: Elements, styles and events are easier to learn one at a time and easier to use together. This lesson builds six whole pages, each the size of something you might really publish. For every project you get the goal, the code running in the preview, the decisions that matter and a few ideas for taking it further.
@@ -155,7 +155,7 @@ pub component Login:
 end
 ```
 
-- A file or folder name is a literal segment, `[id]` is one segment that fills the parameter `id`, `[[id]]` is one that may be missing, and `[...rest]` takes the rest of the path. The most specific path wins, so `users/new.salam` beats `users/[id].salam`. `_404.salam` catches every other path, and `index.salam` is its folder itself.
+- A file or folder name is a literal segment, `[id]` is one segment that fills the parameter `id`, `([id])` is one that may be missing, and `[...rest]` takes the rest of the path. The most specific path wins, so `users/new.salam` beats `users/[id].salam`. `_404.salam` catches every other path, and `index.salam` is its folder itself.
 - A `:name` segment fills the component parameter with the same name. An `int` parameter only matches a whole number that fits in an `int` (digits with an optional minus sign), so `/users/abc` falls to `_404.salam`.
 - `page.Guard(condition)` lets the route match only while the condition is true. It must be the first line of the component, above every setting, style and element, and never inside an `if`. A `_layout.salam` in a folder gives the same guard to every page below it. When it is false the route is skipped and the next one that matches is shown, usually `_404.salam`, while the address stays the same. Guards are checked again after every state change, so signing out leaves a guarded screen at once. To send the visitor somewhere else, call `page.route.Redirect(path)` in code, as `Login` does after signing in. `title` sets the document title.
 - A filename uses ASCII letters, digits, `-` and `_`. For a path in another script, set `route = "/users/:id"` (any text, here a Persian one is the usual case) at the top of the component body: it replaces the path taken from the filename. The Persian names are `عنوان`, `مسیر` and `پیش ساخت` (for `prerender`, see [serving](/learn/serve/)) for the settings and `صفحه.نگهبان` for `page.Guard`.

@@ -1,0 +1,308 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package opus
+
+const _DELAY_DEC := [4, 0, 2, 0, 0, 0, 9, 4, 7, 4, 0, 3, 12, 7, 7]
+const _DELAY_ENC := [6, 0, 3, 0, 7, 3, 0, 1, 10, 0, 2, 6, 18, 10, 12]
+
+struct _Resampler:
+    pub mode: int = 0
+    pub fs_in: int = 0
+    pub fs_out: int = 0
+    pub lag: int = 0
+    pub step: int = 0
+    pub order: int = 0
+    pub fracs: int = 0
+    pub iir: int* = null
+    pub fir: int* = null
+    pub delay: int* = null
+    pub coef: int* = null
+    pub buf: int* = null
+end
+
+func _rate_index(hz: int): int:
+    ret hz == 8000 ? 0 : (hz == 12000 ? 1 : (hz == 16000 ? 2 : (hz == 24000 ? 3 : 4)))
+end
+
+func _zero(p: int*, at: int, n: int):
+    repeat n in i:
+        p[at + i] = 0
+    end
+end
+
+func _copy(out: int*, dst: int, src: int*, from: int, n: int):
+    repeat n in i:
+        out[dst + i] = src[from + i]
+    end
+end
+
+func _load(dst: int*, table: int[], n: int):
+    repeat n in i:
+        dst[i] = table[i]
+    end
+end
+
+func _resampler_alloc(r &: _Resampler):
+    r.iir = _ints(6)
+    r.fir = _ints(36)
+    r.delay = _ints(48)
+    r.coef = _ints(32)
+    r.buf = _ints(528)
+end
+
+func _resampler_free(r &: _Resampler):
+    _release_ints(r.iir)
+    _release_ints(r.fir)
+    _release_ints(r.delay)
+    _release_ints(r.coef)
+    _release_ints(r.buf)
+end
+
+func _resampler_ratio(r &: _Resampler, hz_in: int, hz_out: int):
+    r.fracs = 1
+    if hz_out * 4 == hz_in * 3:
+        r.fracs = 3
+        r.order = 18
+        _load(r.coef, _DOWN_34, 29)
+    else hz_out * 3 == hz_in * 2:
+        r.fracs = 2
+        r.order = 18
+        _load(r.coef, _DOWN_23, 20)
+    else hz_out * 2 == hz_in:
+        r.order = 24
+        _load(r.coef, _DOWN_12, 14)
+    else:
+        r.order = 36
+        if hz_out * 3 == hz_in:
+            _load(r.coef, _DOWN_13, 20)
+        else hz_out * 4 == hz_in:
+            _load(r.coef, _DOWN_14, 20)
+        else:
+            _load(r.coef, _DOWN_16, 20)
+        end
+    end
+end
+
+func _resampler_init(r &: _Resampler, hz_in: int, hz_out: int, encode: bool):
+    _zero(r.iir, 0, 6)
+    _zero(r.fir, 0, 36)
+    _zero(r.delay, 0, 48)
+    row := _rate_index(hz_in)
+    col := _rate_index(hz_out)
+    r.lag = encode ? _DELAY_ENC[row * 3 + col] : _DELAY_DEC[row * 5 + col]
+    r.fs_in = hz_in / 1000
+    r.fs_out = hz_out / 1000
+    r.mode = 0
+    mut up := 0
+    if hz_out == 2 * hz_in:
+        r.mode = 1
+    else hz_out > hz_in:
+        r.mode = 2
+        up = 1
+    else hz_out < hz_in:
+        r.mode = 3
+        _resampler_ratio(r, hz_in, hz_out)
+    end
+    r.step = ((hz_in << (14 + up)) / hz_out) << 2
+    until _mulww(r.step, hz_out) < (hz_in << up):
+        r.step++
+    end
+end
+
+func _resampler_clone(dst &: _Resampler, from &: _Resampler):
+    dst.mode = from.mode
+    dst.fs_in = from.fs_in
+    dst.fs_out = from.fs_out
+    dst.lag = from.lag
+    dst.step = from.step
+    dst.order = from.order
+    dst.fracs = from.fracs
+    _copy(dst.iir, 0, from.iir, 0, 6)
+    _copy(dst.fir, 0, from.fir, 0, 36)
+    _copy(dst.delay, 0, from.delay, 0, 48)
+    _copy(dst.coef, 0, from.coef, 0, 32)
+end
+
+func _resample_half(s: int*, at: int, x: int, c0: int, c1: int, c2: int): int:
+    y0 := _sub(x, s[at])
+    x0 := _mulwb(y0, c0)
+    o0 := _add(s[at], x0)
+    s[at] = _add(x, x0)
+    y1 := _sub(o0, s[at + 1])
+    x1 := _mulwb(y1, c1)
+    o1 := _add(s[at + 1], x1)
+    s[at + 1] = _add(o0, x1)
+    y2 := _sub(o1, s[at + 2])
+    x2 := _macwb(y2, y2, c2)
+    o2 := _add(s[at + 2], x2)
+    s[at + 2] = _add(o1, x2)
+    ret _sat16(_round_shift(o2, 10))
+end
+
+func _resample_up2(s: int*, out: int*, dst: int, src: int*, from: int, n: int):
+    repeat n in k:
+        x := src[from + k] << 10
+        out[dst + 2 * k] = _resample_half(s, 0, x, 1746, 14986, -26453)
+        out[dst + 2 * k + 1] = _resample_half(s, 3, x, 6854, 25769, -9994)
+    end
+end
+
+func _resample_frac(r &: _Resampler, out: int*, dst: int, src: int*, from: int, total: int):
+    b := r.buf
+    _copy(b, 0, r.fir, 0, 8)
+    mut left := total
+    mut pos := from
+    mut o := dst
+    until left > 0:
+        n := _imin(left, r.fs_in * 10)
+        _resample_up2(r.iir, b, 8, src, pos, n)
+        stop := n << 17
+        mut index := 0
+        until index < stop:
+            t := ((index & 65535) * 12) >> 16
+            p := index >> 16
+            lo := t * 4
+            hi := (11 - t) * 4
+            mut v := b[p] * _FRAC_FIR[lo] + b[p + 1] * _FRAC_FIR[lo + 1]
+            v = _add(v, b[p + 2] * _FRAC_FIR[lo + 2])
+            v = _add(v, b[p + 3] * _FRAC_FIR[lo + 3])
+            v = _add(v, b[p + 4] * _FRAC_FIR[hi + 3])
+            v = _add(v, b[p + 5] * _FRAC_FIR[hi + 2])
+            v = _add(v, b[p + 6] * _FRAC_FIR[hi + 1])
+            v = _add(v, b[p + 7] * _FRAC_FIR[hi])
+            out[o] = _sat16(_round_shift(v, 15))
+            o++
+            index += r.step
+        end
+        pos += n
+        left -= n
+        _copy(b, 0, b, 2 * n, 8)
+    end
+    _copy(r.fir, 0, b, 0, 8)
+end
+
+func _resample_smooth(s: int*, at: int, out: int*, dst: int, src: int*, from: int, n: int, c0: int, c1: int):
+    repeat n in k:
+        v := _add(s[at], src[from + k] << 8)
+        out[dst + k] = v
+        w := _shl(v, 2)
+        s[at] = _macwb(s[at + 1], w, c0)
+        s[at + 1] = _mulwb(w, c1)
+    end
+end
+
+func _resample_down(r &: _Resampler, out: int*, dst: int, src: int*, from: int, total: int):
+    b := r.buf
+    c := r.coef
+    order := r.order
+    half := order >> 1
+    _copy(b, 0, r.fir, 0, order)
+    mut left := total
+    mut pos := from
+    mut o := dst
+    until left > 0:
+        n := _imin(left, r.fs_in * 10)
+        _resample_smooth(r.iir, 0, b, order, src, pos, n, c[0], c[1])
+        stop := n << 16
+        mut index := 0
+        until index < stop:
+            p := index >> 16
+            phase := ((index & 65535) * r.fracs) >> 16
+            lo := 2 + half * phase
+            hi := 2 + half * (r.fracs - 1 - phase)
+            mut v := 0
+            repeat half in i:
+                if r.fracs == 1:
+                    v = _macwb(v, _add(b[p + i], b[p + order - 1 - i]), c[lo + i])
+                else:
+                    v = _macwb(v, b[p + i], c[lo + i])
+                    v = _macwb(v, b[p + order - 1 - i], c[hi + i])
+                end
+            end
+            out[o] = _sat16(_round_shift(v, 6))
+            o++
+            index += r.step
+        end
+        pos += n
+        left -= n
+        _copy(b, 0, b, n, order)
+    end
+    _copy(r.fir, 0, b, 0, order)
+end
+
+func _resample_part(r &: _Resampler, out: int*, dst: int, src: int*, from: int, n: int):
+    if r.mode == 1:
+        _resample_up2(r.iir, out, dst, src, from, n)
+    else r.mode == 2:
+        _resample_frac(r, out, dst, src, from, n)
+    else r.mode == 3:
+        _resample_down(r, out, dst, src, from, n)
+    else:
+        _copy(out, dst, src, from, n)
+    end
+end
+
+func _resample(r &: _Resampler, out: int*, dst: int, src: int*, from: int, n: int):
+    head := r.fs_in - r.lag
+    _copy(r.delay, r.lag, src, from, head)
+    _resample_part(r, out, dst, r.delay, 0, r.fs_in)
+    _resample_part(r, out, dst + r.fs_out, src, from + head, n - r.fs_in)
+    _copy(r.delay, 0, src, from + n - r.lag, r.lag)
+end
+
+func _resample_halve(s: int*, out: int*, src: int*, n: int):
+    repeat n >> 1 in k:
+        x0 := src[2 * k] << 10
+        y0 := _sub(x0, s[0])
+        z0 := _macwb(y0, y0, -25727)
+        o0 := _add(s[0], z0)
+        s[0] = _add(x0, z0)
+        x1 := src[2 * k + 1] << 10
+        y1 := _sub(x1, s[1])
+        z1 := _mulwb(y1, 9872)
+        o1 := _add(_add(o0, s[1]), z1)
+        s[1] = _add(x1, z1)
+        out[k] = _sat16(_round_shift(o1, 11))
+    end
+end
+
+func _resample_thirds(b: int*, out: int*, src: int*, n: int):
+    _zero(b, 0, 4)
+    _zero(b, 500, 2)
+    mut left := n
+    mut pos := 0
+    mut o := 0
+    until left > 0:
+        part := _imin(left, 480)
+        _resample_smooth(b, 500, b, 4, src, pos, part, _DOWN_23_FAST[0], _DOWN_23_FAST[1])
+        mut p := 0
+        until p + 2 < part:
+            mut v := _mulwb(b[p], 4697)
+            v = _macwb(v, b[p + 1], 10739)
+            v = _macwb(v, b[p + 2], 8276)
+            v = _macwb(v, b[p + 3], 1567)
+            out[o] = _sat16(_round_shift(v, 6))
+            v = _mulwb(b[p + 1], 1567)
+            v = _macwb(v, b[p + 2], 8276)
+            v = _macwb(v, b[p + 3], 10739)
+            v = _macwb(v, b[p + 4], 4697)
+            out[o + 1] = _sat16(_round_shift(v, 6))
+            o += 2
+            p += 3
+        end
+        pos += part
+        left -= part
+        _copy(b, 0, b, part, 4)
+    end
+end

@@ -9,6 +9,7 @@
 // so needs the unbundled `salam build --platform=js` output, not the packaged one.
 
 const assert = require("node:assert");
+const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -50,6 +51,23 @@ fs.writeFileSync(
     '  fs.writeFileSync(a[1], fs.readFileSync(a[1], "utf8").replace(/  +/g, " "));',
     "  process.exit(0);",
     "}",
+    'if (a[0] === "test" && a.includes("--format=teamcity")) {',
+    '  const run = a.find((x) => x.startsWith("--run="));',
+    "  const only = run ? run.slice(6, -1) : null;",
+    '  const bench = a.includes("--bench");',
+    '  const names = bench ? ["bench_fast"] : ["test_ok", "test_bad", "test_many", "test_apart", "\u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639"];',
+    '  const tc = (s) => s.replace(/[|\x27\\[\\]]/g, (c) => "|" + c);',
+    "  for (const n of names) {",
+    '    if (only && only !== "^" + n) continue;',
+    '    console.log("##teamcity[testStarted name=\x27" + tc(n) + "\x27]");',
+    '    if (n === "test_bad") console.log("##teamcity[testFailed name=\x27test_bad\x27 message=\x27ints differ: got |[4|] want 5\x27 details=\x27\x27]");',
+    '    if (n === "test_many") console.log("##teamcity[testFailed name=\x27test_many\x27 message=\x27first: got |[1|]\x27 details=\x27a.salam:5: first: got |[1|]|na.salam:7: second\x27]");',
+    '    if (n === "test_apart") console.log("##teamcity[testFailed name=\x27test_apart\x27 message=\x27build failed\x27 details=\x27no such file\x27]");',
+    '    if (n === "\u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639") console.log("##teamcity[testFailed name=\x27" + tc(n) + "\x27 message=\x27old report\x27]");',
+    '    console.log("##teamcity[testFinished name=\x27" + tc(n) + "\x27]");',
+    "  }",
+    "  process.exit(0);",
+    "}",
     'if (a.includes("--emit-tokens") || a.includes("--emit-ast")) {',
     '  process.stdout.write("<root/>\\n");',
     "}",
@@ -66,6 +84,7 @@ process.on("unhandledRejection", (e) => failures.push(e));
 const messages = [];
 const commands = new Map();
 const sentText = [];
+const ran = [];
 const outputLines = [];
 let formatter = null;
 let debugFactory = null;
@@ -93,7 +112,82 @@ class Range {
 const statusItems = [];
 const selectionListeners = [];
 
+class TestItems {
+  constructor() {
+    this.map = new Map();
+  }
+  add(i) {
+    this.map.set(i.id, i);
+  }
+  get(id) {
+    return this.map.get(id);
+  }
+  delete(id) {
+    this.map.delete(id);
+  }
+  replace(list) {
+    this.map = new Map(list.map((i) => [i.id, i]));
+  }
+  forEach(cb) {
+    for (const i of this.map.values()) cb(i, this);
+  }
+}
+
+const openListeners = [];
+let testCtl = null;
+
 const vscodeStub = {
+  TestMessage: class {
+    constructor(message) {
+      this.message = message;
+    }
+  },
+  Location: class {
+    constructor(uri, range) {
+      Object.assign(this, { uri, range });
+    }
+  },
+  tests: {
+    createTestController: (id, label) => {
+      const c = {
+        id,
+        label,
+        items: new TestItems(),
+        createTestItem: (tid, tlabel, uri) => ({
+          id: tid,
+          label: tlabel,
+          uri,
+          children: new TestItems(),
+        }),
+        createRunProfile: (plabel, kind, handler) => {
+          c.profile = { plabel, kind, handler };
+          return disposable();
+        },
+        createTestRun: () => {
+          const r = { states: {}, ended: false };
+          const set = (state) => (item, m) => {
+            r.states[item.label] = m ? `${state}: ${m.message}` : state;
+          };
+          Object.assign(r, {
+            started: set("started"),
+            passed: set("passed"),
+            failed: set("failed"),
+            errored: set("errored"),
+            skipped: set("skipped"),
+            appendOutput() {},
+            end() {
+              r.ended = true;
+            },
+          });
+          c.run = r;
+          return r;
+        },
+        dispose() {},
+      };
+      testCtl = c;
+      return c;
+    },
+  },
   Range,
   Position: class {
     constructor(line, character) {
@@ -136,13 +230,6 @@ const vscodeStub = {
       show() {},
       dispose() {},
     }),
-    createTerminal: () => ({
-      exitStatus: undefined,
-      show() {},
-      sendText: (t) => sentText.push(t),
-      dispose() {},
-    }),
-    onDidCloseTerminal: () => disposable(),
     get activeTextEditor() {
       return activeEditor;
     },
@@ -172,7 +259,42 @@ const vscodeStub = {
     },
     createFileSystemWatcher: () => disposable(),
     onDidChangeTextDocument: () => disposable(),
+    onDidOpenTextDocument: (cb) => {
+      openListeners.push(cb);
+      return disposable();
+    },
+    textDocuments: [],
+    findFiles: () => Promise.resolve([]),
     workspaceFolders: undefined,
+  },
+  ProcessExecution: class {
+    constructor(process, args, options) {
+      Object.assign(this, { process, args, options });
+    }
+  },
+  Task: class {
+    constructor(definition, scope, name, source, execution, problemMatchers) {
+      Object.assign(this, {
+        definition,
+        scope,
+        name,
+        source,
+        execution,
+        problemMatchers,
+      });
+    }
+  },
+  TaskScope: { Global: 1, Workspace: 2 },
+  TaskRevealKind: { Always: 1 },
+  TaskPanelKind: { Shared: 1 },
+  tasks: {
+    executeTask: (task) => {
+      const { process: program, args, options } = task.execution;
+      ran.push({ task, program, args: [...args], cwd: options.cwd });
+      if (options.cwd) sentText.push(`cd ${q(options.cwd)}`);
+      sentText.push([program, ...args].map(q).join(" "));
+      return Promise.resolve({ task });
+    },
   },
   commands: {
     registerCommand: (id, cb) => {
@@ -257,7 +379,7 @@ async function runCommand(id, doc, expectLast) {
   activeEditor = doc ? { document: doc } : undefined;
   sentText.length = 0;
   commands.get(id)();
-  await waitFor(() => sentText.length >= 2, `${id} sends to the terminal`);
+  await waitFor(() => sentText.length >= 2, `${id} starts a task`);
   assert.strictEqual(sentText[0], `cd ${q(work)}`);
   assert.strictEqual(sentText[1], expectLast);
 }
@@ -347,6 +469,8 @@ async function main() {
     "salam.restartServer",
     "salam.showBlocks",
     "salam.selectPlatform",
+    "salam.runTest",
+    "salam.runBenchmark",
   ]) {
     assert.ok(commands.has(id), `command ${id} is registered`);
   }
@@ -358,6 +482,7 @@ async function main() {
     assert.strictEqual(c.server.command, fakeCompiler);
     assert.deepStrictEqual([...c.server.args], ["lsp"]);
     assert.ok(c.running);
+    assert.strictEqual(c.client.initializationOptions.testLenses, true);
     await checkSymbolGuard(c);
     assert.strictEqual(debugFactory.kind, "salam");
     const exe = debugFactory.factory.createDebugAdapterDescriptor({});
@@ -441,6 +566,36 @@ async function main() {
     );
   }
   config.languagePack = "auto";
+
+  await runCommand("salam.runTest", en, `${fc} test ${q(en.uri.fsPath)}`);
+  await runCommand(
+    "salam.runBenchmark",
+    en,
+    `${fc} test ${q(en.uri.fsPath)} --bench`,
+  );
+  const lens = async (id, name, expectLast) => {
+    activeEditor = undefined;
+    sentText.length = 0;
+    commands.get(id)(en.uri.fsPath, name);
+    await waitFor(() => sentText.length >= 2, `${id} lens starts a task`);
+    assert.strictEqual(sentText[0], `cd ${q(work)}`);
+    assert.strictEqual(sentText[1], expectLast);
+  };
+  await lens(
+    "salam.runTest",
+    "test_double",
+    `${fc} test ${q(en.uri.fsPath)} "--run=^test_double$"`,
+  );
+  await lens(
+    "salam.runTest",
+    "\u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639",
+    `${fc} test ${q(en.uri.fsPath)} "--run=^\u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639$"`,
+  );
+  await lens(
+    "salam.runBenchmark",
+    "bench_double",
+    `${fc} test ${q(en.uri.fsPath)} --bench "--run=^bench_double$"`,
+  );
 
   activeEditor = { document: en };
   messages.length = 0;
@@ -536,20 +691,140 @@ async function main() {
     };
     sentText.length = 0;
     commands.get("salam.run")();
-    await waitFor(
-      () => sentText.length >= 2,
-      "project run sends to the terminal",
-    );
+    await waitFor(() => sentText.length >= 2, "project run starts a task");
     assert.strictEqual(sentText[0], `cd ${q(proj)}`);
     assert.strictEqual(sentText[1], `${fc} run ${q("--platform=web")}`);
     await commands.get("salam.selectPlatform")();
     sentText.length = 0;
     commands.get("salam.build")();
-    await waitFor(
-      () => sentText.length >= 2,
-      "project build sends to the terminal",
-    );
+    await waitFor(() => sentText.length >= 2, "project build starts a task");
     assert.strictEqual(sentText[1], `${fc} build ${q("--platform=web")}`);
+  }
+
+  {
+    assert.ok(
+      testCtl && testCtl.profile,
+      "the test controller has a run profile",
+    );
+    const text = [
+      "func helper(): int:",
+      "    ret 1",
+      "end",
+      "",
+      "func test_ok():",
+      "end",
+      "",
+      "func test_bad() throw:",
+      "end",
+      "",
+      "func test_param(n: int):",
+      "end",
+      "",
+      "func test_value(): int:",
+      "    ret 1",
+      "end",
+      "",
+      "func bench_fast():",
+      "end",
+      "",
+      "\u062a\u0627\u0628\u0639 \u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639():",
+      "\u067e\u0627\u06cc\u0627\u0646",
+      "",
+      "func test_many():",
+      "end",
+      "",
+      "func test_apart():",
+      "end",
+      "",
+      "\u062a\u0627\u0628\u0639 \u0622\u0632\u0645\u0648\u0646\u06af\u0631():",
+      "\u067e\u0627\u06cc\u0627\u0646",
+      "",
+      "\u062a\u0627\u0628\u0639 \u0645\u062d\u06a9\u0645 \u06a9\u0646():",
+      "\u067e\u0627\u06cc\u0627\u0646",
+      "",
+      "func main:",
+      "end",
+    ].join("\n");
+    const file = path.join(work, "inline.salam");
+    fs.writeFileSync(file, text);
+    const doc = {
+      languageId: "salam",
+      uri: { scheme: "file", fsPath: file, toString: () => `file://${file}` },
+      getText: () => text,
+    };
+    for (const cb of openListeners) cb(doc);
+    const fileItem = testCtl.items.get(`file://${file}`);
+    assert.ok(fileItem, "the file with tests is listed");
+    const labels = [];
+    fileItem.children.forEach((k) => {
+      labels.push(`${k.label}@${k.range.sl}`);
+    });
+    assert.deepStrictEqual(labels, [
+      "test_ok@4",
+      "test_bad@7",
+      "bench_fast@17",
+      "\u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639@20",
+      "test_many@23",
+      "test_apart@26",
+    ]);
+    await testCtl.profile.handler(
+      { include: undefined, exclude: [] },
+      {
+        isCancellationRequested: false,
+        onCancellationRequested: () => disposable(),
+      },
+    );
+    assert.ok(testCtl.run.ended);
+    assert.deepStrictEqual(testCtl.run.states, {
+      test_ok: "passed",
+      test_bad: "failed: ints differ: got [4] want 5",
+      test_many: "failed: a.salam:5: first: got [1]\na.salam:7: second",
+      test_apart: "failed: build failed\nno such file",
+      bench_fast: "passed",
+      "\u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639": "failed: old report",
+    });
+    const runs = calls("test").map((a) => a.slice(1).join(" "));
+    assert.deepStrictEqual(runs, [
+      `${file} --format=teamcity`,
+      `${file} --format=teamcity --bench --run=^bench_fast$`,
+    ]);
+  }
+
+  {
+    const quote = process.platform === "win32" ? "" : '"';
+    const name = `a b's ${quote}c${quote} $(touch ran) \`touch ran\` %PATH% & \u0633\u0644\u0627\u0645.salam`;
+    const dir = path.join(work, "odd $(touch ran) dir");
+    fs.mkdirSync(dir);
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, "func main:\nend\n");
+    const odd = { ...makeDoc("odd.salam", "func main:\nend\n") };
+    odd.uri = { fsPath: file };
+    for (const id of ["salam.run", "salam.build", "salam.runTest"]) {
+      ran.length = 0;
+      activeEditor = { document: odd };
+      commands.get(id)();
+      await waitFor(() => ran.length > 0, `${id} starts a task`);
+      const one = ran[0];
+      assert.strictEqual(one.program, fakeCompiler);
+      assert.strictEqual(one.args[1], file);
+      assert.strictEqual(one.cwd, dir);
+      assert.strictEqual(one.task.presentationOptions.reveal, 1);
+      const before = calls(one.args[0]).length;
+      spawnSync(one.program, one.args, { cwd: one.cwd });
+      const seen = calls(one.args[0]);
+      assert.strictEqual(seen.length, before + 1);
+      assert.deepStrictEqual(seen[before], one.args);
+    }
+    assert.deepStrictEqual(fs.readdirSync(dir), [name]);
+
+    ran.length = 0;
+    messages.length = 0;
+    odd.uri = { fsPath: path.join(work, "${command:x}.salam") };
+    commands.get("salam.run")();
+    await waitFor(() => messages.length > 0, "a task variable is refused");
+    assert.ok(messages[0].startsWith("error: Salam: VS Code cannot run"));
+    assert.strictEqual(ran.length, 0);
+    activeEditor = undefined;
   }
 
   sentText.length = 0;
@@ -571,7 +846,7 @@ main()
   .finally(() => {
     fs.rmSync(work, { recursive: true, force: true });
     if (failures.length > 0) {
-      for (const f of failures) console.error(f && f.stack ? f.stack : f);
+      for (const f of failures) console.error(f?.stack ? f.stack : f);
       console.error(`FAIL: ${failures.length} error(s) in ${extPath}`);
       process.exit(1);
     }

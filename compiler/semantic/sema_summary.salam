@@ -28,6 +28,7 @@ mut g_su_names := HashMap {} as HashMap<str, int>
 mut g_su_idx := HashMap {} as HashMap<i64, int>
 mut g_su_pool := Vector {} as Vector<int>
 mut g_su_pm := HashMap {} as HashMap<int, int>
+mut g_su_saw_lambda := false
 mut g_su_wide := 0
 
 struct SuSrc:
@@ -50,6 +51,65 @@ func su_fn_idx(s &: Sema, decl: int): int:
     ret s.own_idx.Get(decl)
 end
 
+func su_dyn_first(s &: Sema, call: int): int:
+    if s.dyn_impl.Len() == 0:
+        ret -1
+    end
+    ret s.dyn_last.GetOr(su_call_decl(s, call), -1)
+end
+
+func su_dyn_any(v: Vector<bool>, s &: Sema, call: int, slot: int): bool:
+    mut i := su_dyn_first(s, call)
+    until i >= 0:
+        fi := su_fn_idx(s, s.dyn_impl.Get(i))
+        if fi >= 0 and fi < s.sum_np.Len() and slot < su_np(s, fi) and su_flag(v, s, fi, slot):
+            ret true
+        end
+        i = s.dyn_prev.Get(i)
+    end
+    ret false
+end
+
+func su_dyn_grows(s &: Sema, call: int, slot: int): bool:
+    ret slot > 0 and su_dyn_any(s.sp_grow, s, call, slot)
+end
+
+func su_dyn_reads(s &: Sema, call: int, slot: int): bool:
+    mut i := su_dyn_first(s, call)
+    if i < 0 or slot < 1:
+        ret false
+    end
+    until i >= 0:
+        fi := su_fn_idx(s, s.dyn_impl.Get(i))
+        if fi < 0 or fi >= s.sum_np.Len() or slot >= su_np(s, fi):
+            ret false
+        end
+        if su_flag(s.sp_keep, s, fi, slot) or su_flag(s.sp_free, s, fi, slot):
+            ret false
+        end
+        i = s.dyn_prev.Get(i)
+    end
+    ret true
+end
+
+func su_dyn_fields(s &: Sema, call: int, slot: int): str:
+    mut out := ""
+    mut i := su_dyn_first(s, call)
+    until i >= 0:
+        fi := su_fn_idx(s, s.dyn_impl.Get(i))
+        if fi >= 0 and fi < s.sum_np.Len() and slot < su_np(s, fi) and su_flag(s.sp_grow, s, fi, slot):
+            out = su_gf_merge(out, su_gf_at(s, fi, slot))
+        end
+        i = s.dyn_prev.Get(i)
+    end
+    ret str.Len(out) == 0 ? "*" : out
+end
+
+func su_gf_at(s &: Sema, fi: int, slot: int): str:
+    g := s.sp_gf.Get(s.sum_off.Get(fi) + slot)
+    ret str.Len(g) == 0 ? "*" : g
+end
+
 func su_np(s &: Sema, fi: int): int:
     ret s.sum_np.Get(fi)
 end
@@ -67,6 +127,9 @@ func su_par_build(a &: at.Ast, nid: int, parent: int, pm &: HashMap<int, int>):
     end
     pm.Put(nid, parent)
     n := at.At(a, nid)
+    if n.kind == at.AST_LAMBDA:
+        g_su_saw_lambda = true
+    end
     if n.a != 0:
         su_par_build(a, n.a, nid, pm)
     end
@@ -165,7 +228,7 @@ func su_arg_effect(s &: Sema, a &: at.Ast, call: int, slot: int): int:
     end
     fi := su_fn_idx(s, d)
     if fi < 0:
-        if at.At(a, d).a == 0 and su_extern_reader(at.At(a, d).name):
+        if at.At(a, d).is_extern and at.At(a, d).a == 0 and su_extern_reader(at.At(a, d).name):
             ret SU_READ
         end
         ret SU_KEEP
@@ -251,7 +314,7 @@ end
 
 func su_may_take_held(s &: Sema, a &: at.Ast, call: int): bool:
     ts := at.At(a, call).type_str
-    ret not ow_reader_call(s, a, call) and not su_prim_ts(ts)
+    ret (ow_copy_shares(a, call) or not ow_reader_call(s, a, call)) and not su_prim_ts(ts)
 end
 
 func su_held_escapes(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
@@ -720,13 +783,13 @@ func su_classify0(
                 ret SU_KEEP
             end
             if ow_reader_call(s, a, p):
-                ret SU_READ
+                ret su_lit_of_str(a, cur, id) and ow_copy_shares(a, p) ? SU_KEEP : SU_READ
             end
             if su_is_mem_call(s, a, p, "Free"):
                 ret SU_FREE
             end
             xd := su_call_decl(s, p)
-            if ai == 0 and xd != 0 and at.At(a, xd).a == 0 and su_extern_ret_alias(
+            if ai == 0 and xd != 0 and at.At(a, xd).is_extern and at.At(a, xd).a == 0 and su_extern_ret_alias(
                 at.At(a, xd).name
             ):
                 gp := su_parent(pm, p)
@@ -1854,14 +1917,60 @@ func su_ref_adds(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
     ret true
 end
 
+func su_dyn_ref(s &: Sema, a &: at.Ast, fi: int, slot: int, r: int): bool:
+    mut cur := r
+    mut p := su_parent(g_su_pm, cur)
+    mut chain := ""
+    until p != 0 and (at.KindOf(a, p) == at.AST_CAST or
+        (at.KindOf(a, p) == at.AST_MEMBER and at.At(a, p).a == cur)):
+        if at.KindOf(a, p) == at.AST_MEMBER:
+            if su_behind_pointer(a, cur):
+                ret false
+            end
+            if str.Len(chain) == 0:
+                chain = co.Share("," + at.At(a, p).name + ",")
+            end
+        end
+        cur = p
+        p = su_parent(g_su_pm, cur)
+    end
+    if p == 0 or at.KindOf(a, p) != at.AST_CALL or at.At(a, p).a == cur or
+        su_behind_pointer(a, cur) or su_dyn_first(s, p) < 0:
+        ret false
+    end
+    mut changed := false
+    repeat at.ChildCount(a, p) in i:
+        if at.Child(a, p, i) != cur or not su_dyn_grows(s, p, i + 1):
+            continue
+        end
+        if su_set(s.sp_grow, s, fi, slot):
+            changed = true
+        end
+        if su_dyn_any(s.sp_adds, s, p, i + 1) and su_set(s.sp_adds, s, fi, slot):
+            changed = true
+        end
+        gi := s.sum_off.Get(fi) + slot
+        ng := su_gf_merge(
+            s.sp_gf.Get(gi), str.Len(chain) > 0 ? chain : su_dyn_fields(s, p, i + 1)
+        )
+        if not str.Equals(ng, s.sp_gf.Get(gi)):
+            s.sp_gf.Set(gi, ng)
+            changed = true
+        end
+    end
+    ret changed
+end
+
 func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
     fnid := s.own_fns.Get(fi)
     body := at.At(a, fnid).a
     mut changed := false
     if not g_su_idx.Has(su_key(body, SU_CODE_PM)):
+        g_su_saw_lambda = false
         su_par_build(a, body, 0, g_su_pm)
-        g_su_idx.Put(su_key(body, SU_CODE_PM), 0)
+        g_su_idx.Put(su_key(body, SU_CODE_PM), g_su_saw_lambda ? 1 : 0)
     end
+    has_lambda := g_su_idx.GetOr(su_key(body, SU_CODE_PM), 1) == 1
     np := su_np(s, fi)
     repeat np in slot:
         mut name := "this"
@@ -1880,7 +1989,7 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
                 su_ret_direct(s, a, g_su_pm, r):
                 c = SU_RET
             end
-            if su_in_lambda(a, g_su_pm, r):
+            if has_lambda and su_in_lambda(a, g_su_pm, r):
                 c = SU_KEEP
             end
             if slot > 0 and at.At(a, at.Child(a, fnid, slot - 1)).is_ref:
@@ -1901,6 +2010,9 @@ func su_analyze(s &: Sema, a &: at.Ast, fi: int): bool:
                     changed = true
                 end
                 continue
+            end
+            if c == SU_KEEP and s.dyn_impl.Len() > 0 and su_dyn_ref(s, a, fi, slot, r):
+                changed = true
             end
             if c == SU_KEEP or c == SU_RET:
                 if su_set(s.sp_keep, s, fi, slot):
@@ -2405,10 +2517,21 @@ func su_alias_container(s &: Sema, a &: at.Ast, fi: int, rets: Vector<int>):
     s.sum_rref.Set(fi, first.elem)
 end
 
+func su_struct_value_ts(ts: str): bool:
+    if str.Len(ts) == 0 or str.EndsWith(ts, "*") or str.EndsWith(ts, "?") or str.StartsWith(ts, "[") or
+        str.StartsWith(ts, "dyn ") or str.StartsWith(ts, "func") or str.Equals(ts, "str") or
+        ow_scalar_ts(ts):
+        ret false
+    end
+    first := ts.Substr(0, 1)
+    ret (first >= "A" and first <= "Z") or first == "_" or first > "~"
+end
+
 func su_returns_container(a &: at.Ast, rets: Vector<int>): bool:
     repeat rets.Len() in q:
         e := at.At(a, rets.Get(q)).a
-        if e != 0 and ow_is_container(at.At(a, e).type_str):
+        if e != 0 and (ow_is_container(at.At(a, e).type_str) or
+            (su_struct_value_ts(at.At(a, e).type_str) and at.KindOf(a, e) == at.AST_MEMBER)):
             ret true
         end
     end
@@ -2587,6 +2710,9 @@ pub func SemaOwnPost(s &: Sema, a &: at.Ast):
         ret
     end
     of_rewrite(s, a, first, false)
+    if g_sm_ownership != 0:
+        om_rewrite(s, a, first)
+    end
     su_infer(s, a, first)
     of_rewrite(s, a, first, true)
     if g_sm_ownership == 0:
@@ -2600,6 +2726,7 @@ pub func SemaOwnPost(s &: Sema, a &: at.Ast):
     start := s.own_done
     total := s.own_fns.Len()
     s.own_done = total
+    ocp_run(s, a, start, total)
     mut i := start
     until i < total:
         s.file = s.own_file.Get(i)
@@ -2618,6 +2745,7 @@ pub func SemaOwnPost(s &: Sema, a &: at.Ast):
             SemaCheckLeaks(s, a, s.own_fns.Get(j))
             j++
         end
+        io_run(s, a, start, total)
     end
     s.file = saved_file
     s.global = saved_global
@@ -2671,9 +2799,11 @@ pub func SuGrowFields(s &: Sema, call: int, slot: int): str:
         ret "*"
     end
     fi := su_fn_idx(s, su_call_decl(s, call))
+    if fi < 0 and su_dyn_first(s, call) >= 0:
+        ret su_dyn_fields(s, call, slot)
+    end
     if fi < 0 or slot < 0 or slot >= su_np(s, fi):
         ret "*"
     end
-    g := s.sp_gf.Get(s.sum_off.Get(fi) + slot)
-    ret str.Len(g) == 0 ? "*" : g
+    ret su_gf_at(s, fi, slot)
 end

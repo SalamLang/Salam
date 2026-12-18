@@ -1,0 +1,370 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package sound
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import gui.device
+    import mem
+    import os.dl
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    const _EAGAIN := -11
+    const _EPIPE := -32
+    const _PREPARED := 2
+    const _RUNNING := 3
+
+    mut _lib := null as void*
+    mut _lib_tried := false
+    mut _found := -1
+    mut _watch := 0
+    mut _changed := false
+    mut _io := null as i16*
+    mut _cap := null as void*
+    mut _cap_ch := 1
+    mut _cap_state := 0
+    mut _cap_budget := 0
+    mut _cap_lost := 0
+    mut _cap_buffer := 0
+    mut _play := null as void*
+    mut _play_ch := 1
+    mut _play_state := 0
+    mut _play_dry := 0
+    mut _play_fed := false
+    mut _queue := Vector {} as Vector<i16>
+    mut _queue_head := 0
+    mut _queue_count := 0
+
+    func _mute(_file: void*, _line: int, _fn: void*, _err: int, _fmt: void*): int:
+        ret 0
+    end
+
+    func _a(name: str): void*:
+        ret dl.Sym(_lib, name)
+    end
+
+    func _lib_ready(): bool:
+        if not _lib_tried:
+            _lib_tried = true
+            _lib = dl.Open("libasound.so.2")
+            hush := _a("snd_lib_error_set_handler")
+            if hush != null:
+                f := hush as extern func (void*) int
+                _r := f(&_mute)
+            end
+        end
+        ret _lib != null
+    end
+
+    func _pcm_close(p: void*):
+        drop := _a("snd_pcm_drop") as extern func (void*) int
+        _d := drop(p)
+        close := _a("snd_pcm_close") as extern func (void*) int
+        _c := close(p)
+    end
+
+    func _pcm_open(stream: int): void*:
+        if not _lib_ready():
+            ret null
+        end
+        cell := mem.AllocateZeroed(8 as u64) as size*
+        open := _a("snd_pcm_open") as extern func (void*, str, int, int) int
+        r := open(cell as void*, "default", stream, 1)
+        p := cell[0] as void*
+        mem.Free(cell as void*)
+        ret r < 0 ? null as void* : p
+    end
+
+    func _pcm_start(stream: int, rate: int, channels: int, voice: bool): void*:
+        p := _pcm_open(stream)
+        if p == null:
+            ret null
+        end
+        setup := _a("snd_pcm_set_params") as extern func (void*, int, int, u32, u32, int, u32) int
+        latency := voice ? 80000 : 200000
+        if setup(p, 2, 3, channels as u32, rate as u32, 1, latency as u32) < 0:
+            _pcm_close(p)
+            ret null
+        end
+        if _io == null:
+            _io = mem.AllocateZeroed((Chunk * 2) as u64) as i16*
+        end
+        ret p
+    end
+
+    func _pcm_recover(p: void*, err: int): bool:
+        f := _a("snd_pcm_recover") as extern func (void*, int, int) int
+        ret f(p, err, 1) >= 0
+    end
+
+    func _pcm_run(p: void*): bool:
+        state := _a("snd_pcm_state") as extern func (void*) int
+        if state(p) == _RUNNING:
+            ret true
+        end
+        f := _a("snd_pcm_start") as extern func (void*) int
+        ret f(p) >= 0
+    end
+
+    func _pcm_avail(p: void*): int:
+        f := _a("snd_pcm_avail_update") as extern func (void*) size
+        ret f(p) as int
+    end
+
+    func _follow():
+        want := _cap != null or _play != null or _changed
+        if want and _watch == 0:
+            _watch = device.Watch(20, (): ret _due() end)
+        else not want and _watch != 0:
+            device.Unwatch(_watch)
+            _watch = 0
+        end
+    end
+
+    func _cap_end(state: int):
+        if _cap != null:
+            _pcm_close(_cap)
+            _cap = null
+        end
+        _cap_state = state
+        _cap_budget = 0
+        _follow()
+    end
+
+    func _play_end(state: int):
+        if _play != null:
+            _pcm_close(_play)
+            _play = null
+        end
+        _play_state = state
+        _play_fed = false
+        _queue_head = 0
+        _queue_count = 0
+        _follow()
+    end
+
+    func _cap_trouble(err: int):
+        if err == _EPIPE:
+            _cap_lost += _cap_buffer
+        end
+        if not _pcm_recover(_cap, err) or not _pcm_run(_cap):
+            _changed = true
+            _cap_end(4)
+        end
+    end
+
+    func _cap_avail(): int:
+        if _cap == null:
+            ret 0
+        end
+        n := _pcm_avail(_cap)
+        if n < 0:
+            _cap_trouble(n)
+            ret 0
+        end
+        ret n
+    end
+
+    func _play_trouble(err: int): bool:
+        if err == _EPIPE:
+            _play_dry++
+        end
+        _play_fed = false
+        if not _pcm_recover(_play, err):
+            _changed = true
+            _play_end(4)
+            ret false
+        end
+        ret true
+    end
+
+    func _pump():
+        if _play == null:
+            ret
+        end
+        if _play_fed:
+            n := _pcm_avail(_play)
+            if n < 0 and not _play_trouble(n):
+                ret
+            end
+        end
+        write := _a("snd_pcm_writei") as extern func (void*, void*, usize) size
+        until _queue_count >= _play_ch:
+            mut n := _queue_count < Chunk ? _queue_count : Chunk
+            n -= n % _play_ch
+            repeat n in i:
+                _io[i] = _queue[(_queue_head + i) % _queue.Len()]
+            end
+            got := write(_play, _io as void*, (n / _play_ch) as usize) as int
+            if got == _EAGAIN or got == 0:
+                break
+            end
+            if got < 0:
+                _ok := _play_trouble(got)
+                ret
+            end
+            _play_fed = true
+            _queue_head = (_queue_head + got * _play_ch) % _queue.Len()
+            _queue_count -= got * _play_ch
+        end
+        state := _a("snd_pcm_state") as extern func (void*) int
+        if _play_fed and state(_play) == _PREPARED:
+            _s := _pcm_run(_play)
+        end
+    end
+
+    func _due(): bool:
+        _pump()
+        ready := _cap_avail() > 0
+        news := _changed
+        _changed = false
+        _follow()
+        ret ready or news
+    end
+
+    func _os_supported(): bool:
+        if _cap != null or _play != null:
+            ret true
+        end
+        if _found < 0:
+            _found = 0
+            repeat 2 in stream:
+                p := _pcm_open(stream)
+                if p != null:
+                    _pcm_close(p)
+                    _found = 1
+                end
+            end
+        end
+        ret _found == 1
+    end
+
+    func _os_capture_start(rate: int, channels: int, voice: bool): bool:
+        _cap_end(0)
+        _cap_lost = 0
+        p := _pcm_start(1, rate, channels, voice)
+        if p == null or not _pcm_run(p):
+            if p != null:
+                _pcm_close(p)
+            end
+            _cap_state = _os_supported() ? 4 : 0
+            ret false
+        end
+        _cap = p
+        _cap_ch = channels
+        _cap_buffer = rate / 1000 * (voice ? 80 : 200) * channels
+        _cap_state = 2
+        _found = 1
+        _follow()
+        ret true
+    end
+
+    func _os_capture_stop(): bool:
+        _cap_end(0)
+        ret true
+    end
+
+    func _os_capture_read(out &: Vector<i16>): int:
+        out.Clear()
+        if _cap == null or _cap_budget <= 0:
+            ret 0
+        end
+        most := Chunk / _cap_ch
+        frames := _cap_budget < most ? _cap_budget : most
+        read := _a("snd_pcm_readi") as extern func (void*, void*, usize) size
+        got := read(_cap, _io as void*, frames as usize) as int
+        if got <= 0:
+            _cap_budget = 0
+            if got < 0 and got != _EAGAIN:
+                _cap_trouble(got)
+            end
+            ret 0
+        end
+        _cap_budget -= got
+        repeat got * _cap_ch in i:
+            out.Push(_io[i])
+        end
+        ret got * _cap_ch
+    end
+
+    func _os_play_start(rate: int, channels: int, voice: bool): bool:
+        _play_end(0)
+        _play_dry = 0
+        _play = _pcm_start(0, rate, channels, voice)
+        if _play == null:
+            _play_state = _os_supported() ? 4 : 0
+            ret false
+        end
+        _play_ch = channels
+        _play_state = 2
+        _found = 1
+        _queue.Clear()
+        _queue.Zeros(rate * channels * 10)
+        _follow()
+        ret true
+    end
+
+    func _os_play_write(samples: Vector<i16>): int:
+        if _play == null:
+            ret 0
+        end
+        room := _queue.Len() - _queue_count
+        took := samples.Len() < room ? samples.Len() : room
+        repeat took in i:
+            _queue[(_queue_head + _queue_count + i) % _queue.Len()] = samples[i]
+        end
+        _queue_count += took
+        _pump()
+        ret took
+    end
+
+    func _os_play_stop(): bool:
+        _play_end(0)
+        ret true
+    end
+
+    func _os_route(r: int): bool:
+        ret r == 0
+    end
+
+    func _os_tick(): bool:
+        _pump()
+        _cap_budget = _cap_avail()
+        ret _cap_budget > 0
+    end
+
+    func _play_left(): int:
+        if _play == null or not _play_fed:
+            ret _queue_count
+        end
+        cell := mem.AllocateZeroed(8 as u64) as size*
+        f := _a("snd_pcm_delay") as extern func (void*, void*) int
+        r := f(_play, cell as void*)
+        d := cell[0] as int
+        mem.Free(cell as void*)
+        ret r < 0 or d < 0 ? _queue_count : _queue_count + d * _play_ch
+    end
+
+    func _os_info(what: int): int:
+        ret match what:
+            0: _cap_state end
+            1: _play_state end
+            5: _play_left() end
+            6: _cap_lost end
+            7: _play_dry end
+            else: 0 end
+        end
+    end
+end

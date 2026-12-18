@@ -35,6 +35,7 @@ const LO_HIDDEN := "display:none!important"
 
 mut g_lo_env_nodes := Vector {} as Vector<int>
 mut g_lo_env_injected := false
+mut g_lo_fragment := false
 mut g_lo_em_lb := Vector {} as Vector<int>
 mut g_lo_em_attr := Vector {} as Vector<int>
 mut g_lo_em_query := Vector {} as Vector<str>
@@ -745,6 +746,9 @@ func lo_value(lw &: LoLower, a &: at.Ast, attr: int, el: int, ei: int):
     if vid == 0:
         ret
     end
+    if at.KindOf(a, vid) == at.AST_TERNARY:
+        sm.LayoutBareDefer(vid)
+    end
     if sm.ResolveStyleAttr(an.name).ok:
         chosen := sm.LayoutKnownBranch(a, lw.prog, vid, lw.shadow)
         if chosen != vid and chosen != 0:
@@ -779,7 +783,8 @@ func lo_value(lw &: LoLower, a &: at.Ast, attr: int, el: int, ei: int):
         at.Put(a, attr, n1)
         ret
     end
-    if not unknown and not lo_refs_runtime(lw, a, vid):
+    if not unknown and not lo_refs_runtime(lw, a, vid) and not (g_lo_analysis and
+        (v.kind == at.AST_BINARY or v.kind == at.AST_UNARY)):
         ret
     end
     if lo_std_slot(lw, a, attr, el, vid):
@@ -950,7 +955,9 @@ func lo_parse_text(log: lg.Logger, a &: at.Ast, text: str, path: str): int:
     ok := lx.Run(quiet, lp.Load("en"), sf, toks)
     mut prog := 0
     if ok:
+        was := lg.PauseRecord()
         _ps := ps.Run(quiet, toks, a, prog)
+        lg.ResumeRecord(was)
     end
     tok.StreamFree(toks)
     if prog == 0:
@@ -1427,7 +1434,9 @@ func lo_lower_one(
     fragment: bool
 ): int:
     g_lo_root_file = file
+    g_lo_fragment = fragment
     g_lo_expand_errors += ExpandBlock(log, pack, ct, a, prog, lb, lo_dir_of(file))
+    g_lo_fragment = false
     if str.Equals(lp.Code(pack), "en"):
         g_lo_expand_errors += sm.LayoutSpellingLower(log, a, prog, lb, file)
     end
@@ -1456,7 +1465,9 @@ func lo_lower_one(
     lo_walk(lw, a, lb, 0, -1)
     mut quiet := dg.NewDefault(0, false, 0)
     g_lo_cls_prefix = fragment ? hyphenate(str.Lower(lbn.name)) + "-" : ""
+    g_lo_lowering = true
     mut r := Generate(log, quiet, file, a, lb, true, lp.Code(pack))
+    g_lo_lowering = false
     g_lo_cls_prefix = ""
     Minify(r, false)
     mut doc := ""
@@ -1527,18 +1538,24 @@ func lo_lower_one(
     ret fid
 end
 
-func lo_all_typed(a &: at.Ast, cid: int): bool:
+func lo_typed_count(a &: at.Ast, cid: int): int:
     mut n := 0
     repeat at.ChildCount(a, cid) in i:
         p := at.Get(a, at.Child(a, cid, i))
         if p.kind == at.AST_PARAM:
             if p.ty == 0:
-                ret false
+                ret -1
             end
             n++
         end
     end
-    ret n > 0
+    ret n
+end
+
+func lo_draws_alone(a &: at.Ast, cid: int): bool:
+    c := at.Get(a, cid)
+    ret lo_typed_count(a, cid) > 0 and not lo_has_decls(a, c.a) and not lo_has_lambda(a, c.a) and
+        not lo_has_func_param(a, cid)
 end
 
 func lo_has_func_param(a &: at.Ast, cid: int): bool:
@@ -2223,22 +2240,28 @@ func lo_prepare_views(
     repeat at.ChildCount(a, prog) in i:
         did := at.Child(a, prog, i)
         d := at.Get(a, did)
-        if d.kind == at.AST_LAYOUT_BLOCK and str.Len(d.name) > 0 and not d.view_glue:
+        if d.kind == at.AST_LAYOUT_BLOCK and (str.Len(d.name) > 0 or g_lo_analysis) and
+            not d.view_glue:
             views.Push(did)
         end
     end
     mut frags := Vector {} as Vector<int>
     defer frags.Free()
+    mut comps := Vector {} as Vector<int>
+    defer comps.Free()
     repeat at.ChildCount(a, prog) in ci:
         cid := at.Child(a, prog, ci)
         c := at.Get(a, cid)
-        if c.kind == at.AST_LAYOUT_COMPONENT and not c.view_glue and lo_all_typed(a, cid) and
-            not lo_has_decls(a, c.a) and not lo_has_lambda(a, c.a) and
-            not lo_has_func_param(a, cid):
+        if c.kind != at.AST_LAYOUT_COMPONENT or c.view_glue:
+            continue
+        end
+        if g_lo_analysis:
+            comps.Push(cid)
+        else lo_draws_alone(a, cid):
             frags.Push(cid)
         end
     end
-    if views.Len() == 0 and frags.Len() == 0:
+    if views.Len() == 0 and frags.Len() == 0 and comps.Len() == 0:
         ret 0
     end
     mut imp := 0
@@ -2247,9 +2270,44 @@ func lo_prepare_views(
     mut recs := Vector {} as Vector<int>
     defer recs.Free()
     repeat views.Len() in v:
-        fid := lo_lower_one(log, pack, ct, a, prog, views.Get(v), file, imp, recs, false)
+        lb := views.Get(v)
+        if g_lo_analysis:
+            if str.Len(at.Get(a, lb).name) > 0:
+                lo_analysis_report(log, pack, ct, a, prog, at.Clone(a, lb), file, imp, false)
+            end
+            pid := lo_analysis_function(
+                log, pack, a, prog, at.Clone(a, lb), lo_an_name("_salam_page", v)
+            )
+            if pid != 0:
+                fns.Push(pid)
+            end
+            lo_an_strip_handlers(a, lb)
+            lo_env_media_block(a, prog, lb)
+            mut ln := at.Get(a, lb)
+            ln.view_glue = true
+            at.Put(a, lb, ln)
+            continue
+        end
+        fid := lo_lower_one(log, pack, ct, a, prog, lb, file, imp, recs, false)
         if fid != 0:
             fns.Push(fid)
+        end
+    end
+    repeat comps.Len() in ai:
+        cid := comps.Get(ai)
+        alone := lo_draws_alone(a, cid)
+        if alone:
+            lo_analysis_report(
+                log, pack, ct, a, prog, lo_fragment_block(a, cid), file, imp, true
+            )
+        end
+        mut cn := at.Get(a, cid)
+        cn.view_glue = true
+        at.Put(a, cid, cn)
+        name := alone ? cn.name : lo_an_name("_salam_comp", ai)
+        aid := lo_analysis_function(log, pack, a, prog, lo_fragment_block(a, cid), name)
+        if aid != 0:
+            fns.Push(aid)
         end
     end
     repeat frags.Len() in fi:
@@ -2294,6 +2352,7 @@ pub func PrepareViews(
     end
     g_lo_em_keep = false
     lo_env_inject(log, a, prog)
+    lo_api_prepare(log, pack, ct, a, prog, file)
     r := lo_prepare_views(log, pack, ct, a, prog, file)
     if prog != 0:
         lo_env_order(a, prog)

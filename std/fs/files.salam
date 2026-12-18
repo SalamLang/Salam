@@ -21,6 +21,10 @@ import filepath
 import os.error
 import mem
 
+if SALAM_OS_WINDOWS:
+    import text
+end
+
 extern:
     func fread(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
     func fwrite(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
@@ -35,7 +39,7 @@ end
 
 if SALAM_OS_WINDOWS:
     extern:
-        func MoveFileExA(existing: str, new_path: str, flags: int): int
+        func MoveFileExW(existing: void*, new_path: void*, flags: u32): int
         func _fileno(fp: void*): int
         func _commit(fd: int): int
     end
@@ -43,6 +47,18 @@ else:
     extern:
         func fileno(fp: void*): int
         func fsync(fd: int): int
+    end
+end
+
+if defined(SALAM_JS):
+    extern:
+        func salam_fs_write(path: str, data: str): int
+        func salam_fs_append(path: str, data: str): int
+        func salam_fs_load(path: str): int
+        func salam_fs_byte(index: int): int
+        func salam_fs_begin()
+        func salam_fs_put(value: int)
+        func salam_fs_commit(path: str): int
     end
 end
 
@@ -88,8 +104,12 @@ end
 
 if SALAM_OS_WINDOWS:
     func _atomic_rename(tmp: str, path: str): int:
-        if MoveFileExA(tmp, path, 9) == 0: ret -1 end
-        ret 0
+        from := text.ToUtf16(tmp)
+        dest := text.ToUtf16(path)
+        moved := MoveFileExW(from, dest, 9 as u32)
+        mem.Free(from)
+        mem.Free(dest)
+        ret moved == 0 ? -1 : 0
     end
 else:
     func _atomic_rename(tmp: str, path: str): int:
@@ -116,55 +136,76 @@ func _tmp_name(path: str): str:
 end
 
 func _write_binary(path: str, mode: str, data: str): int:
-    f := os.Open(path, mode)
-    if f == null: ret -1 end
-    n := io.Write(f, data)
-    io.Close(f)
-    ret n
+    if defined(SALAM_JS):
+        if mode == "ab":
+            ret salam_fs_append(path, data)
+        end
+        ret salam_fs_write(path, data)
+    else:
+        f := os.Open(path, mode)
+        if f == null: ret -1 end
+        n := io.Write(f, data)
+        io.Close(f)
+        ret n
+    end
 end
 
 func _read_all_bytes(path: str, ok &: bool): Vector<u8>:
-    ok = false
-    mut out := Vector {} as Vector<u8>
-    f := os.Open(path, "rb")
-    if f == null: ret out end
-    fp := f as void*
-    mut cap := _IO_CHUNK as i64
-    if fseek(fp, 0, 2) == 0:
-        hint := ftell(fp) as i64
-        if hint > (0 as i64) and hint < (1073741824 as i64): cap = hint + 1 end
-    end
-    fseek(fp, 0, 0)
-    mut buf := mem.MustAllocate(cap as u64)
-    mut used := 0 as i64
-    mut failed := false
-    until 1 == 1:
-        if used == cap:
-            if cap >= (_MAX_BYTES as i64):
-                failed = true
-                break
-            end
-            cap *= 2
-            if cap > (_MAX_BYTES as i64): cap = _MAX_BYTES as i64 end
-            buf = mem.MustReallocate(buf, cap as u64)
+    if defined(SALAM_JS):
+        ok = false
+        mut out := Vector {} as Vector<u8>
+        n := salam_fs_load(path)
+        if n < 0:
+            ret out
         end
-        got := fread(((buf as i64) + used) as void*, 1 as u64, (cap - used) as u64, fp)
-        if got == 0 as u64: break end
-        used += got as i64
-    end
-    if ferror(fp) != 0: failed = true end
-    io.Close(f)
-    if failed:
+        repeat n in i:
+            out.Push(salam_fs_byte(i) as u8)
+        end
+        ok = true
+        ret out
+    else:
+        ok = false
+        mut out := Vector {} as Vector<u8>
+        f := os.Open(path, "rb")
+        if f == null: ret out end
+        fp := f as void*
+        mut cap := _IO_CHUNK as i64
+        if fseek(fp, 0, 2) == 0:
+            hint := ftell(fp) as i64
+            if hint > (0 as i64) and hint < (1073741824 as i64): cap = hint + 1 end
+        end
+        fseek(fp, 0, 0)
+        mut buf := mem.MustAllocate(cap as u64)
+        mut used := 0 as i64
+        mut failed := false
+        until 1 == 1:
+            if used == cap:
+                if cap >= (_MAX_BYTES as i64):
+                    failed = true
+                    break
+                end
+                cap *= 2
+                if cap > (_MAX_BYTES as i64): cap = _MAX_BYTES as i64 end
+                buf = mem.MustReallocate(buf, cap as u64)
+            end
+            got := fread(((buf as i64) + used) as void*, 1 as u64, (cap - used) as u64, fp)
+            if got == 0 as u64: break end
+            used += got as i64
+        end
+        if ferror(fp) != 0: failed = true end
+        io.Close(f)
+        if failed:
+            mem.Free(buf)
+            ret out
+        end
+        if used > (0 as i64):
+            out.Alloc(used as int)
+            mem.Copy(out.data as void*, buf, used as u64)
+        end
         mem.Free(buf)
+        ok = true
         ret out
     end
-    if used > (0 as i64):
-        out.Alloc(used as int)
-        mem.Copy(out.data as void*, buf, used as u64)
-    end
-    mem.Free(buf)
-    ok = true
-    ret out
 end
 
 func _hex_digest(d: void*, n: int): str:
@@ -230,11 +271,19 @@ pub func ReadAll(path: str): str: ret io.ReadFile(path) end
 @en "ReadBytes"
 @fa "خواندن بایت‌ها"
 pub func ReadBytes(path: str, n: int): str:
-    f := os.Open(path, "rb")
-    if f == null: ret str.Clone("") end
-    out := io.Read(f, n as u64)
-    io.Close(f)
-    ret out
+    if defined(SALAM_JS):
+        text := io.ReadFile(path)
+        if n < 0 or n >= text.Len():
+            ret text
+        end
+        ret text.Substr(0, n)
+    else:
+        f := os.Open(path, "rb")
+        if f == null: ret str.Clone("") end
+        out := io.Read(f, n as u64)
+        io.Close(f)
+        ret out
+    end
 end
 
 @en "ReadLines"
@@ -274,30 +323,42 @@ end
 @en "WriteAllBytes"
 @fa "نوشتن همه بایت‌ها"
 pub func WriteAllBytes(path: str, data: Vector<u8>): int:
-    f := os.Open(path, "wb")
-    if f == null:
-        error.Set(error.IOError, "open for writing failed", "WriteAllBytes", path, 0)
-        ret -1
+    if defined(SALAM_JS):
+        salam_fs_begin()
+        repeat data.Len() in i:
+            salam_fs_put(data.Get(i) as int)
+        end
+        n := salam_fs_commit(path)
+        if n < 0:
+            error.Set(error.IOError, "write failed", "WriteAllBytes", path, 0)
+        end
+        ret n
+    else:
+        f := os.Open(path, "wb")
+        if f == null:
+            error.Set(error.IOError, "open for writing failed", "WriteAllBytes", path, 0)
+            ret -1
+        end
+        n := data.Len()
+        buf := mem.MustAllocate(_IO_CHUNK as u64)
+        mut off := 0
+        mut failed := false
+        until off < n and failed == false:
+            mut k := n - off
+            if k > _IO_CHUNK: k = _IO_CHUNK end
+            mem.Copy(buf, ((data.data as i64) + (off as i64)) as void*, k as u64)
+            put := fwrite(buf, 1 as u64, k as u64, f as void*)
+            if put != (k as u64): failed = true end
+            off += k
+        end
+        mem.Free(buf)
+        io.Close(f)
+        if failed:
+            error.Set(error.IOError, "write failed", "WriteAllBytes", path, 0)
+            ret -1
+        end
+        ret n
     end
-    n := data.Len()
-    buf := mem.MustAllocate(_IO_CHUNK as u64)
-    mut off := 0
-    mut failed := false
-    until off < n and failed == false:
-        mut k := n - off
-        if k > _IO_CHUNK: k = _IO_CHUNK end
-        mem.Copy(buf, ((data.data as i64) + (off as i64)) as void*, k as u64)
-        put := fwrite(buf, 1 as u64, k as u64, f as void*)
-        if put != (k as u64): failed = true end
-        off += k
-    end
-    mem.Free(buf)
-    io.Close(f)
-    if failed:
-        error.Set(error.IOError, "write failed", "WriteAllBytes", path, 0)
-        ret -1
-    end
-    ret n
 end
 
 @en "Append"
@@ -307,33 +368,41 @@ pub func Append(path: str, data: str): int: ret _write_binary(path, "ab", data) 
 @en "AtomicWrite"
 @fa "نوشتن اتمی"
 pub func AtomicWrite(path: str, data: str): int:
-    mut tmp := _tmp_name(path)
-    defer mem.Free(tmp as void*)
-    mut tries := 0
-    until tries < 8 and os.Exists(tmp):
-        mem.Free(tmp as void*)
-        tmp = _tmp_name(path)
-        tries++
+    if defined(SALAM_JS):
+        if salam_fs_write(path, data) < 0:
+            error.Set(error.IOError, "atomic write failed", "AtomicWrite", path, 0)
+            ret -1
+        end
+        ret 0
+    else:
+        mut tmp := _tmp_name(path)
+        defer mem.Free(tmp as void*)
+        mut tries := 0
+        until tries < 8 and os.Exists(tmp):
+            mem.Free(tmp as void*)
+            tmp = _tmp_name(path)
+            tries++
+        end
+        f := os.Open(tmp, "wb")
+        if f == null:
+            error.Set(error.IOError, "atomic write failed", "AtomicWrite", path, 0)
+            ret -1
+        end
+        n := io.Write(f, data)
+        synced := _sync_file(f as void*)
+        io.Close(f)
+        if n < 0 or synced != 0:
+            os.Remove(tmp)
+            error.Set(error.IOError, "atomic write failed", "AtomicWrite", path, 0)
+            ret -1
+        end
+        if _atomic_rename(tmp, path) != 0:
+            os.Remove(tmp)
+            error.Set(error.IOError, "atomic rename failed", "AtomicWrite", path, 0)
+            ret -1
+        end
+        ret 0
     end
-    f := os.Open(tmp, "wb")
-    if f == null:
-        error.Set(error.IOError, "atomic write failed", "AtomicWrite", path, 0)
-        ret -1
-    end
-    n := io.Write(f, data)
-    synced := _sync_file(f as void*)
-    io.Close(f)
-    if n < 0 or synced != 0:
-        os.Remove(tmp)
-        error.Set(error.IOError, "atomic write failed", "AtomicWrite", path, 0)
-        ret -1
-    end
-    if _atomic_rename(tmp, path) != 0:
-        os.Remove(tmp)
-        error.Set(error.IOError, "atomic rename failed", "AtomicWrite", path, 0)
-        ret -1
-    end
-    ret 0
 end
 
 @en "Size"

@@ -1,0 +1,362 @@
+pkg.en = os/dbus
+pkg.name = os.dbus
+pkg.group = Operating system
+pkg.summary = A D-Bus client written in Salam: talk to the Linux session and system buses, read properties, listen to signals and serve your own objects.
+pkg.title = The os.dbus package in Salam | D-Bus client for Linux
+pkg.description = The os.dbus package in Salam: connect to the D-Bus session and system bus without GIO or libdbus, call methods, read and write properties, subscribe to signals, export objects, and encode the D-Bus wire format.
+pkg.import = os.dbus
+pkg.intro <<
+<p>D-Bus is how Linux desktop programs and system services talk to each other: notifications, media players, Bluetooth (BlueZ), location (GeoClue), power (UPower and logind), network (NetworkManager) and the desktop portals all live on it. This package speaks the D-Bus protocol itself, over the bus socket, so it needs no GIO and no libdbus.</p>
+<ul><li><strong>Linux only.</strong> <code>IsSupported</code> is false on Windows, macOS, Android, WebAssembly and the web, and opening a bus there throws an error of kind <code>Unsupported</code>. The value and wire format functions work everywhere.</li><li><strong>Values carry their type.</strong> A <code>Value</code> knows its D-Bus signature, so <code>Uint32(5)</code> and <code>Int64(5)</code> are told apart and an empty array still has an element type. Read values with <code>Int</code>, <code>Str</code>, <code>Get</code> and friends; they throw <code>TypeMismatch</code> on the wrong type.</li><li><strong>Errors.</strong> A failed call throws a Salam <code>Error</code> whose <code>code</code> is the D-Bus error name (<code>org.freedesktop.DBus.Error.ServiceUnknown</code> and so on) and whose <code>kind</code> is the nearest general kind (<code>NotFound</code>, <code>PermissionDenied</code>, <code>Timeout</code>, <code>Unavailable</code>).</li><li><strong>No hidden thread.</strong> Messages are read only inside <code>Call</code>, <code>Next</code> and <code>Dispatch</code>. Call <code>Dispatch</code> with a small timeout from your loop to handle signals and calls to your objects without blocking the UI.</li><li><strong>Who frees what.</strong> The values you give to <code>Call</code>, <code>SetProperty</code> and <code>Emit</code> stay yours, and the values you get from <code>Call</code>, <code>GetProperty</code> and <code>GetAllProperties</code> become yours. Free a list with <code>FreeValues</code> and a single value with <code>FreeValue</code> when you are done, best with <code>defer</code>. Texts read out of a value with <code>Str</code>, <code>Strings</code> or <code>Keys</code> are part of it, so copy what you want to keep first. The message a signal handler gets is freed for you.</li><li><strong>Not yet.</strong> Unix file descriptors are not passed (an <code>h</code> value is only an index), and only <code>unix:</code> addresses can be opened.</li></ul>
+<h2 id="guide-call">Calling a service</h2>
+<pre class="code"><code>import os.dbus
+
+func main:
+    try:
+        mut bus := try dbus.SessionBus()
+        names := try bus.ListNames()
+        println names.Len()
+        names.FreeAll()
+        mut sys := try dbus.SystemBus()
+        mut on_battery := try sys.GetProperty("org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower", "OnBattery")
+        println try on_battery.Bool()
+        dbus.FreeValue(on_battery)
+        bus.Close()
+        sys.Close()
+    catch e:
+        println e.kind, e.code, e.message
+    end
+end</code></pre>
+<h2 id="guide-later">Calling without waiting</h2>
+<p><code>Call</code> waits for its reply. In a window or a loop use <code>CallLater</code> instead: it sends the call, returns at once, and gives the result to a handler later. There is no thread behind it. Keep calling <code>Dispatch</code>, because that is where the handler runs.</p>
+<ul><li><strong>Exactly once.</strong> Every handler runs one time, with the answer, the error reply or the time limit. <code>ok</code> is true for an answer. An error reply has the D-Bus name in <code>error_name</code>. When nothing came in time, <code>error_name</code> is empty and <code>kind</code> is <code>Timeout</code>.</li><li><strong>Closing.</strong> When you call <code>Close</code>, or the connection is lost, the open handlers run once with the kind <code>Unavailable</code> and an empty <code>error_name</code>, so they can free their own state. After a lost connection this happens in the next <code>Next</code>, <code>Dispatch</code> or <code>Close</code>.</li><li><strong>Where handlers run.</strong> Only inside <code>Next</code>, <code>Dispatch</code> and <code>Close</code>. An answer that arrives during a blocking <code>Call</code> is kept and delivered, in order with the signals, by the next <code>Dispatch</code>. A handler may call <code>CallLater</code>, <code>Send</code>, <code>Call</code> and <code>Close</code>.</li><li><strong>Time limits.</strong> They also fire when no message arrives: <code>Next</code> and <code>Dispatch</code> wake up for the nearest one. A late answer is dropped. An answer that arrived in time counts, even if you dispatch after the limit.</li><li><strong>Who may answer.</strong> Only the serial that was asked counts, and when the destination is a unique name such as <code>:1.9</code>, only that sender.</li><li><strong>Memory.</strong> The arguments stay yours, as with <code>Call</code>. The texts and values in an <code>Answer</code> are freed after the handler returns, so copy what you want to keep.</li></ul>
+<h2 id="guide-signals">Listening to signals in a loop</h2>
+<p>Ask the bus for the signals you want with <code>AddMatch</code>, then either read them one by one with <code>Next</code> or give handlers to <code>OnSignal</code> and call <code>Dispatch</code>. A handler is a lambda; it captures by value, so keep shared state in a <code>mut</code> global.</p>
+<pre class="code"><code>import os.dbus
+
+mut changes := 0
+
+func main:
+    try:
+        mut bus := try dbus.SessionBus()
+        try bus.AddMatch(dbus.SignalRule("", "", dbus.properties_interface, "PropertiesChanged"))
+        bus.OnSignal(dbus.properties_interface, "PropertiesChanged", (m: dbus.Message):
+            changes++
+            println m.path, m.body.Get(1).Keys()
+        end)
+        until changes &lt; 10:
+            _n := try bus.Dispatch(100)
+        end
+    catch e:
+        println e.message
+    end
+end</code></pre>
+<h2 id="guide-export">Serving an object</h2>
+<p><code>Export</code> puts a method on an object path; <code>RequestName</code> gives your program a name others can call. <code>gdbus call --session --dest org.example.Greeter --object-path /org/example/Greeter --method org.example.Greeter.Hello "'Sara'"</code> then reaches the handler.</p>
+>>
+
+doc.flag_no_reply_expected = Message flag: the caller does not want a reply. The bus and the service skip the reply.
+ex.flag_no_reply_expected = -
+doc.flag_no_auto_start = Message flag: do not start a service to receive this call when the name has no owner yet.
+ex.flag_no_auto_start = -
+doc.flag_allow_interactive_authorization = Message flag: the service may ask the user for a password before it answers (polkit).
+ex.flag_allow_interactive_authorization = -
+doc.name_allow_replacement = <code>RequestName</code> flag: let a later program that asks with <code>name_replace_existing</code> take the name over.
+ex.name_allow_replacement = -
+doc.name_replace_existing = <code>RequestName</code> flag: take the name from its current owner when that owner allowed replacement.
+ex.name_replace_existing = -
+doc.name_do_not_queue = <code>RequestName</code> flag: fail at once instead of waiting in the queue when the name is taken.
+ex.name_do_not_queue = os-dbus-Export
+doc.reply_primary_owner = <code>RequestName</code> answer: this connection now owns the name.
+ex.reply_primary_owner = os-dbus-Export
+doc.reply_in_queue = <code>RequestName</code> answer: the name is taken and this connection waits in the queue for it.
+ex.reply_in_queue = -
+doc.reply_exists = <code>RequestName</code> answer: the name is taken and the request was not queued.
+ex.reply_exists = -
+doc.reply_already_owner = <code>RequestName</code> answer: this connection already owned the name.
+ex.reply_already_owner = -
+doc.max_open_calls = How many calls made with <code>CallLater</code> can be open at once on one connection.
+ex.max_open_calls = os-dbus-CallLater
+doc.bus_name = The name of the bus itself, <code>org.freedesktop.DBus</code>.
+ex.bus_name = os-dbus-SessionBus
+doc.bus_path = The object path of the bus itself, <code>/org/freedesktop/DBus</code>.
+ex.bus_path = os-dbus-SessionBus
+doc.properties_interface = <code>org.freedesktop.DBus.Properties</code>, the interface behind <code>GetProperty</code>, <code>GetAllProperties</code>, <code>SetProperty</code> and the <code>PropertiesChanged</code> signal.
+ex.properties_interface = -
+doc.introspectable_interface = <code>org.freedesktop.DBus.Introspectable</code>. Exported objects answer its <code>Introspect</code> method by themselves.
+ex.introspectable_interface = -
+doc.peer_interface = <code>org.freedesktop.DBus.Peer</code>. Exported objects answer its <code>Ping</code> method by themselves.
+ex.peer_interface = -
+doc.MessageKind = The four kinds of D-Bus message, plus <code>Invalid</code> for an empty one (what <code>Next</code> returns when nothing arrived in time).
+ex.MessageKind = -
+doc.MessageKind.Invalid = No message.
+doc.MessageKind.MethodCall = A call to a method of an object.
+doc.MessageKind.MethodReturn = The successful answer to a call.
+doc.MessageKind.ErrorReply = The failed answer to a call, with an error name.
+doc.MessageKind.Signal = A signal sent to everyone who listens.
+doc.Value = One D-Bus value of any type. <code>sig</code> is its full type signature, so an empty array still knows its element type. Integers of every size live in <code>n</code>, a double in <code>f</code>, strings, object paths and signatures in <code>s</code>, and the parts of arrays, structs, dictionary entries and variants in <code>items</code>. Build values with the functions named after the types rather than by hand.
+ex.Value = os-dbus-Values
+doc.Value.sig = The type signature, for example <code>u</code>, <code>as</code> or <code>a{sv}</code>.
+ex.Value.sig = -
+doc.Value.n = The number of an integer, boolean (0 or 1) or Unix fd index. A <code>uint64</code> above the <code>i64</code> range is stored with the same bits; read it with <code>Uint</code>.
+ex.Value.n = -
+doc.Value.f = The number of a double.
+ex.Value.f = -
+doc.Value.s = The text of a string, object path or signature.
+ex.Value.s = -
+doc.Value.items = Array elements, struct fields, the key and value of a dictionary entry, or the one value inside a variant.
+ex.Value.items = -
+doc.Value.Kind = The type signature of the value, the same as <code>sig</code>.
+ex.Value.Kind = -
+doc.Value.IsInteger = True for the integer types <code>y b n q i u x t h</code>.
+ex.Value.IsInteger = -
+doc.Value.Bool = The boolean. Throws <code>TypeMismatch</code> for any other type.
+ex.Value.Bool = -
+doc.Value.Int = Any integer as <code>i64</code>. Throws <code>TypeMismatch</code> when the value is not an integer.
+ex.Value.Int = os-dbus-Values
+doc.Value.Uint = Any integer as <code>u64</code>, the right reader for <code>uint64</code>.
+ex.Value.Uint = -
+doc.Value.Float = A double, or an integer turned into one.
+ex.Value.Float = -
+doc.Value.Str = The text of a string, object path or signature.
+ex.Value.Str = os-dbus-Values
+doc.Value.Len = How many items an array, struct or dictionary has.
+ex.Value.Len = -
+doc.Value.At = Item number <code>index</code> of an array, struct or variant. Throws <code>OutOfRange</code> outside it.
+ex.Value.At = -
+doc.Value.Inner = The value inside a variant.
+ex.Value.Inner = -
+doc.Value.IsDict = True for a dictionary (<code>a{..}</code>).
+ex.Value.IsDict = -
+doc.Value.Has = True when a dictionary has the string key.
+ex.Value.Has = -
+doc.Value.Get = The value of a string key in a dictionary, with a variant opened, so <code>props.Get("Name")</code> on an <code>a{sv}</code> gives the inner value. Throws <code>MissingKey</code> when the key is absent.
+ex.Value.Get = os-dbus-Values
+doc.Value.Keys = The string keys of a dictionary, in order.
+ex.Value.Keys = -
+doc.Value.Strings = The strings of an <code>as</code>, <code>ao</code> or <code>ag</code> array.
+ex.Value.Strings = -
+doc.Value.Text = The value written the way <code>gdbus</code> prints it, for example <code>(uint32 3, ['a'])</code>.
+ex.Value.Text = os-dbus-Values
+doc.Value.Push = Adds an element to an array. The element type must match.
+ex.Value.Push = -
+doc.Value.Put = Adds a key and a value to a dictionary made with <code>Dict</code>.
+ex.Value.Put = os-dbus-Values
+doc.Message = One D-Bus message: header fields and a body of values.
+ex.Message = -
+doc.Message.kind = Call, return, error or signal.
+ex.Message.kind = -
+doc.Message.flags = Flags such as <code>flag_no_reply_expected</code>.
+ex.Message.flags = -
+doc.Message.serial = The number the sender gave this message. <code>Send</code> fills it in.
+ex.Message.serial = -
+doc.Message.reply_serial = For a return or error: the serial of the call it answers.
+ex.Message.reply_serial = -
+doc.Message.path = The object path.
+ex.Message.path = -
+doc.Message.iface = The interface name.
+ex.Message.iface = -
+doc.Message.member = The method or signal name.
+ex.Message.member = -
+doc.Message.error_name = For an error reply: the error name, for example <code>org.freedesktop.DBus.Error.UnknownMethod</code>.
+ex.Message.error_name = -
+doc.Message.destination = The bus name the message is sent to.
+ex.Message.destination = -
+doc.Message.sender = The unique name of the sender, filled in by the bus.
+ex.Message.sender = -
+doc.Message.signature = The signature of the body. The encoder works it out from the body by itself.
+ex.Message.signature = -
+doc.Message.unix_fds = How many Unix file descriptors travel with the message. This package does not pass descriptors.
+ex.Message.unix_fds = -
+doc.Message.big_endian = True to write the message in big endian order. Incoming messages of either order are read.
+ex.Message.big_endian = -
+doc.Message.body = The arguments.
+ex.Message.body = -
+doc.Message.Arg = Argument number <code>index</code>. Throws <code>OutOfRange</code> when there are fewer.
+ex.Message.Arg = -
+doc.Message.NoReplyExpected = True when the sender asked for no reply.
+ex.Message.NoReplyExpected = -
+doc.Message.Is = True when the message has this interface and member.
+ex.Message.Is = -
+doc.Answer = What the handler of <code>CallLater</code> gets: the answer, an error reply, a time limit or a closed connection. Its texts and values are freed after the handler returns.
+ex.Answer = os-dbus-CallLater
+doc.Answer.ok = True when the service answered, false for an error reply, a time limit or a closed connection.
+ex.Answer.ok = os-dbus-CallLater
+doc.Answer.kind = When <code>ok</code> is false: the nearest kind of the error reply, <code>Timeout</code> for the time limit, <code>Unavailable</code> for a closed connection. An error reply can have these kinds too; then <code>error_name</code> is not empty.
+ex.Answer.kind = os-dbus-CallLater
+doc.Answer.error_name = The D-Bus error name of an error reply. Empty in every other case.
+ex.Answer.error_name = os-dbus-CallLater
+doc.Answer.message = The text of the error.
+ex.Answer.message = -
+doc.Answer.serial = The number <code>CallLater</code> returned for this call.
+ex.Answer.serial = -
+doc.Answer.values = The values of the reply.
+ex.Answer.values = os-dbus-CallLater
+doc.Reply = What a method handler of an exported object returns: values, or an error. Build it with <code>Return</code> or <code>Fail</code>.
+ex.Reply = os-dbus-Export
+doc.Reply.values = The values of a successful reply.
+ex.Reply.values = -
+doc.Reply.error_name = The error name of a failed reply.
+ex.Reply.error_name = -
+doc.Reply.error_message = The text sent with the error.
+ex.Reply.error_message = -
+doc.ValidSignature = True when the text is a valid D-Bus signature (types, nesting at most 32 arrays and 32 structs, at most 255 bytes).
+ex.ValidSignature = -
+doc.SignatureTypes = Splits a signature into its complete types: <code>ia{sv}</code> gives <code>i</code> and <code>a{sv}</code>.
+ex.SignatureTypes = -
+doc.ValidObjectPath = True for a valid object path such as <code>/org/example/Obj</code>.
+ex.ValidObjectPath = -
+doc.ValidInterface = True for a valid interface or error name such as <code>org.example.Iface</code>.
+ex.ValidInterface = -
+doc.ValidBusName = True for a valid well known name or unique name (<code>:1.42</code>).
+ex.ValidBusName = -
+doc.ValidMember = True for a valid method or signal name.
+ex.ValidMember = -
+doc.Byte = A <code>y</code> value.
+ex.Byte = -
+doc.Bool = A <code>b</code> value.
+ex.Bool = -
+doc.Int16 = An <code>n</code> value.
+ex.Int16 = -
+doc.Uint16 = A <code>q</code> value.
+ex.Uint16 = -
+doc.Int32 = An <code>i</code> value.
+ex.Int32 = os-dbus-Values
+doc.Uint32 = A <code>u</code> value.
+ex.Uint32 = os-dbus-Values
+doc.Int64 = An <code>x</code> value.
+ex.Int64 = -
+doc.Uint64 = A <code>t</code> value.
+ex.Uint64 = -
+doc.Double = A <code>d</code> value.
+ex.Double = -
+doc.String = An <code>s</code> value. The text is copied.
+ex.String = os-dbus-Values
+doc.ObjectPath = An <code>o</code> value.
+ex.ObjectPath = -
+doc.Signature = A <code>g</code> value.
+ex.Signature = -
+doc.UnixFd = An <code>h</code> value: an index into the file descriptors sent with the message. Descriptors themselves are not passed yet.
+ex.UnixFd = -
+doc.Variant = A <code>v</code> value that holds another value.
+ex.Variant = os-dbus-Values
+doc.Struct = A struct of the given fields; its signature is built from theirs.
+ex.Struct = -
+doc.Array = An array with the element signature and elements. The element signature is needed so an empty array still has a type.
+ex.Array = -
+doc.Dict = An empty dictionary with the key and value signatures. Add entries with <code>Put</code>.
+ex.Dict = os-dbus-Values
+doc.StringArray = An <code>as</code> array of the texts.
+ex.StringArray = -
+doc.StructOf = The same as <code>Struct</code>, from an array literal.
+ex.StructOf = -
+doc.ArrayOf = The same as <code>Array</code>, from an array literal.
+ex.ArrayOf = os-dbus-Values
+doc.Values = A Vector of values from an array literal, handy for call arguments.
+ex.Values = os-dbus-Values
+doc.SignatureOf = The signature of a list of values, the concatenation of their signatures.
+ex.SignatureOf = os-dbus-Values
+doc.FreeValue = Frees the strings and lists inside a value made by this package. Do not free a value twice, and do not free one that shares parts with another you still use.
+ex.FreeValue = -
+doc.FreeValues = Frees every value in the list and the list itself. Use it on the arguments and on the result of <code>Call</code> once you are done with them.
+ex.FreeValues = -
+doc.Return = A successful <code>Reply</code> with these values.
+ex.Return = os-dbus-Export
+doc.Fail = A failed <code>Reply</code> with an error name and a text.
+ex.Fail = os-dbus-Export
+doc.NewMethodCall = A method call message. Push the arguments onto <code>body</code> and pass it to <code>CallMessage</code> or <code>Send</code>.
+ex.NewMethodCall = -
+doc.NewSignal = A signal message. Push the arguments onto <code>body</code> and pass it to <code>Send</code>.
+ex.NewSignal = -
+doc.FreeMessage = Frees the header strings and the body of a message, for example one returned by <code>Next</code>.
+ex.FreeMessage = -
+doc.EncodeBody = Marshals values with the D-Bus wire format, little or big endian. Throws <code>InvalidArgument</code> for a value whose parts do not match its signature.
+ex.EncodeBody = os-dbus-Values
+doc.DecodeBody = Reads values of the signature from bytes. Throws <code>Syntax</code> for cut, padded wrongly, oversized or otherwise malformed data.
+ex.DecodeBody = os-dbus-Values
+doc.EncodeMessage = Marshals a whole message: the 16 byte header, the header fields and the body. The message needs a serial.
+ex.EncodeMessage = -
+doc.DecodeMessage = Reads one whole message from bytes, in either byte order. A program keeps at most 16384 different type signatures from the data it has read; a message that would add another one is refused with <code>Syntax</code>.
+ex.DecodeMessage = -
+doc.Address = One entry of a D-Bus address such as <code>unix:path=/run/user/1000/bus</code>.
+ex.Address = -
+doc.Address.transport = The transport, for example <code>unix</code>. Only <code>unix</code> can be opened.
+ex.Address.transport = -
+doc.Address.path = The socket file of a <code>unix:path=</code> address.
+ex.Address.path = -
+doc.Address.abstract = The name of a Linux abstract socket, <code>unix:abstract=</code>.
+ex.Address.abstract = -
+doc.Address.guid = The server id the address names, when it has one.
+ex.Address.guid = -
+doc.Bus = A connection to a message bus. Open it with <code>SessionBus</code>, <code>SystemBus</code> or <code>Open</code> and keep it in a <code>mut</code> variable. It is not safe to use one connection from two threads.
+ex.Bus = os-dbus-SessionBus
+doc.Bus.unique_name = The unique name the bus gave this connection, such as <code>:1.42</code>.
+ex.Bus.unique_name = -
+doc.Bus.guid = The id of the bus server, from the login.
+ex.Bus.guid = -
+doc.Bus.timeout_ms = How long <code>Call</code> waits for a reply, in milliseconds. 25000 by default.
+ex.Bus.timeout_ms = -
+doc.Bus.IsOpen = True until the connection is closed or lost.
+ex.Bus.IsOpen = -
+doc.Bus.Fd = The socket, for a program that waits on several files with <code>poll</code>. -1 when closed.
+ex.Bus.Fd = -
+doc.Bus.Pending = How many signals have arrived and wait for <code>Next</code> or <code>Dispatch</code>.
+ex.Bus.Pending = -
+doc.Bus.Dial = Connects to one address, logs in with the user id (SASL EXTERNAL) and says <code>Hello</code>.
+ex.Bus.Dial = -
+doc.Bus.Close = Closes the connection, drops waiting messages and frees <code>unique_name</code> and <code>guid</code>: copy them first if you still need them. It also forgets the exported methods and the signal handlers.
+ex.Bus.Close = os-dbus-SessionBus
+doc.Bus.Send = Sends a message without waiting and returns its serial.
+ex.Bus.Send = -
+doc.Bus.CallMessage = Sends a call and waits up to <code>timeout_ms</code> for its reply. Calls to objects this connection exported are answered while it waits, and signals are kept for <code>Next</code>, at most 1024 of them: after that the oldest is dropped. An error reply throws an error whose <code>code</code> is the D-Bus error name and whose <code>message</code> is its text.
+ex.Bus.CallMessage = -
+doc.Bus.Call = Calls a method and returns the values of the reply. Throws like <code>CallMessage</code>: <code>NotFound</code> for an unknown service, object or method, <code>PermissionDenied</code>, <code>Timeout</code>, or <code>Unavailable</code> when the connection is gone. The arguments stay yours and the result becomes yours: free both with <code>FreeValues</code>.
+ex.Bus.Call = os-dbus-SessionBus
+doc.Bus.CallLater = Sends a call without waiting and returns its serial. <code>handler</code> runs exactly once, inside <code>Next</code>, <code>Dispatch</code> or <code>Close</code>: with the answer, the error reply, the time limit (<code>timeout_ms</code>, negative for none) or the closed connection. Throws <code>Unavailable</code> when the connection is closed, or with the code <code>dbus.open_calls</code> when <code>max_open_calls</code> are open; the handler does not run then.
+ex.Bus.CallLater = os-dbus-CallLater
+doc.Bus.OpenCalls = How many calls made with <code>CallLater</code> have not been given to their handler yet.
+ex.Bus.OpenCalls = os-dbus-CallLater
+doc.Bus.Emit = Sends a signal from an object path.
+ex.Bus.Emit = -
+doc.Bus.GetProperty = Reads one property with <code>org.freedesktop.DBus.Properties.Get</code> and returns the value inside the variant. It is yours: free it with <code>FreeValue</code>.
+ex.Bus.GetProperty = os-dbus-SessionBus
+doc.Bus.GetAllProperties = Reads all properties of an interface as an <code>a{sv}</code> dictionary; use <code>Get</code> on it. It is yours: free it with <code>FreeValue</code>.
+ex.Bus.GetAllProperties = -
+doc.Bus.SetProperty = Writes one property. The value is wrapped in a variant for you and stays yours: free it with <code>FreeValue</code>.
+ex.Bus.SetProperty = -
+doc.Bus.AddMatch = Asks the bus to send this connection the signals that match a rule. Build rules with <code>SignalRule</code>.
+ex.Bus.AddMatch = os-dbus-Export
+doc.Bus.RemoveMatch = Removes a rule added with <code>AddMatch</code>.
+ex.Bus.RemoveMatch = -
+doc.Bus.RequestName = Asks for a well known name such as <code>org.example.App</code> and returns one of the <code>reply_</code> constants.
+ex.Bus.RequestName = os-dbus-Export
+doc.Bus.ReleaseName = Gives a name back. Returns 1 when it was released.
+ex.Bus.ReleaseName = -
+doc.Bus.ListNames = The names on the bus.
+ex.Bus.ListNames = os-dbus-SessionBus
+doc.Bus.Export = Serves a method on an object path. The handler gets the call and returns a <code>Reply</code>. Unknown methods and paths get the standard D-Bus errors, and <code>Introspect</code> and <code>Ping</code> are answered for you. Handlers run inside <code>Call</code>, <code>Next</code> and <code>Dispatch</code>. The values in the returned <code>Reply</code> are not freed after they are sent, because a handler may return parts of the message it got. A handler that makes new values for each call therefore uses a little more memory with every call.
+ex.Bus.Export = os-dbus-Export
+doc.Bus.Unexport = Stops serving every method of an object path and returns how many were removed.
+ex.Bus.Unexport = -
+doc.Bus.OnSignal = Runs a handler for signals with this interface and member (empty matches any) when <code>Dispatch</code> reads them. Remember to <code>AddMatch</code> too.
+ex.Bus.OnSignal = os-dbus-Export
+doc.Bus.Next = The next signal, waiting up to <code>timeout_ms</code> (0 does not wait, -1 waits for ever). When nothing came the message kind is <code>Invalid</code>. Free it with <code>FreeMessage</code> when done.
+ex.Bus.Next = -
+doc.Bus.Dispatch = Reads what has arrived, waiting up to <code>timeout_ms</code> for the first message, runs the <code>OnSignal</code> handlers and returns how many ran. Call it with a small timeout from a UI or game loop.
+ex.Bus.Dispatch = os-dbus-Export
+doc.IsSupported = True on Linux desktops, where the package can open a bus. False on Windows, macOS, Android, WebAssembly and the web, where opening a bus throws <code>Unsupported</code>.
+ex.IsSupported = os-dbus-SessionBus
+doc.ParseAddress = Splits a D-Bus address list (entries joined by <code>;</code>, <code>%</code> escapes decoded) into its entries.
+ex.ParseAddress = -
+doc.SessionAddress = The session bus address: <code>DBUS_SESSION_BUS_ADDRESS</code>, else <code>$XDG_RUNTIME_DIR/bus</code>, else empty.
+ex.SessionAddress = -
+doc.SystemAddress = The system bus address: <code>DBUS_SYSTEM_BUS_ADDRESS</code>, else <code>/var/run/dbus/system_bus_socket</code>.
+ex.SystemAddress = -
+doc.Open = Opens the first address of a list that works.
+ex.Open = -
+doc.SessionBus = Opens the session bus of the logged in user: desktop apps, notifications, media players.
+ex.SessionBus = os-dbus-SessionBus
+doc.SystemBus = Opens the system bus: BlueZ, NetworkManager, UPower, logind, GeoClue.
+ex.SystemBus = -
+doc.SignalRule = A match rule for signals; empty parts match anything.
+ex.SignalRule = os-dbus-Export

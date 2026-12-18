@@ -1,0 +1,140 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package dbus
+
+import mem
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
+    extern:
+        func socket(domain: int, kind: int, protocol: int): int
+        func connect(fd: int, addr: void*, size: u32): int
+        func close(fd: int): int
+        func poll(fds: void*, nfds: usize, timeout: int): int
+        func getuid(): int
+    end
+
+    if SALAM_ARCH_X86 or SALAM_ARCH_ARM:
+        extern:
+            func send(fd: int, buf: void*, n: u32, flags: int): int
+            func recv(fd: int, buf: void*, n: u32, flags: int): int
+        end
+    else:
+        extern:
+            func send(fd: int, buf: void*, n: u64, flags: int): i64
+            func recv(fd: int, buf: void*, n: u64, flags: int): i64
+        end
+    end
+
+    if SALAM_ARCH_X86 or SALAM_ARCH_ARM:
+        func _sys_send(fd: int, buf: void*, n: int): int: ret send(fd, buf, n as u32, 16384) end
+
+        func _sys_recv(fd: int, buf: void*, n: int): int: ret recv(fd, buf, n as u32, 0) end
+    else:
+        func _sys_send(fd: int, buf: void*, n: int): int:
+            ret send(fd, buf, n as u64, 16384) as int
+        end
+
+        func _sys_recv(fd: int, buf: void*, n: int): int: ret recv(fd, buf, n as u64, 0) as int end
+    end
+
+    func _os_supported(): bool:
+        ret true
+    end
+
+    func _os_uid(): int:
+        ret getuid()
+    end
+
+    func _os_connect(name: str, abstract: bool): int:
+        n := name.Len()
+        if n == 0 or n > 106:
+            ret -1
+        end
+        addr := mem.AllocateZeroed(110 as u64) as u8*
+        defer mem.Free(addr as void*)
+        addr[0] = 1 as u8
+        start := abstract ? 3 : 2
+        repeat n in i:
+            addr[start + i] = name[i] as u8
+        end
+        size := abstract ? 3 + n : 2 + n + 1
+        fd := socket(1, 0o2000001, 0)
+        if fd < 0:
+            ret -1
+        end
+        if connect(fd, addr as void*, size as u32) != 0:
+            close(fd)
+            ret -1
+        end
+        ret fd
+    end
+
+    func _os_close(fd: int): bool:
+        ret close(fd) == 0
+    end
+
+    func _os_write(fd: int, data: Vector<u8>): bool:
+        n := data.Len()
+        if n == 0:
+            ret true
+        end
+        buf := mem.Allocate(n as u64) as u8*
+        defer mem.Free(buf as void*)
+        repeat n in i:
+            buf[i] = data.Get(i)
+        end
+        mut sent := 0
+        until sent < n:
+            got := _sys_send(fd, ((buf as i64) + (sent as i64)) as void*, n - sent)
+            if got <= 0:
+                ret false
+            end
+            sent += got
+        end
+        ret true
+    end
+
+    func _wait(fd: int, events: int, timeout_ms: int): int:
+        pfd := mem.AllocateZeroed(8 as u64) as i32*
+        defer mem.Free(pfd as void*)
+        pfd[0] = fd
+        (pfd as i16*)[2] = events as i16
+        r := poll(pfd as void*, 1 as usize, timeout_ms)
+        if r <= 0:
+            ret 0
+        end
+        rev := (pfd as i16*)[3] as int
+        if (rev & events) == 0 and (rev & 0x38) != 0:
+            ret -1
+        end
+        ret r
+    end
+
+    func _os_read(fd: int, out &: Vector<u8>, timeout_ms: int): int:
+        ready := _wait(fd, 1, timeout_ms)
+        if ready == 0:
+            ret 0
+        end
+        buf := mem.Allocate(65536 as u64) as u8*
+        defer mem.Free(buf as void*)
+        got := _sys_recv(fd, buf as void*, 65536)
+        if got <= 0:
+            ret -1
+        end
+        repeat got in i:
+            out.Push(buf[i])
+        end
+        ret got
+    end
+end

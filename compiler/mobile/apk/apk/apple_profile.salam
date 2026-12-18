@@ -1,0 +1,253 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package apk
+
+import compress
+import encoding.xml
+import str
+
+struct Right:
+    pub name: str = ""
+    pub kind: str = ""
+    pub text: str = ""
+    pub items: Vector<Right> = Vector {}
+end
+
+struct Profile:
+    pub bytes: compress.ByteBuf = compress.ByteBuf {}
+    pub name: str = ""
+    pub team: str = ""
+    pub expires: str = ""
+    pub app_id: str = ""
+    pub certs: Vector<str> = Vector {}
+    pub rights: Vector<Right> = Vector {}
+    pub debug: bool = false
+end
+
+func no_spaces(text: str): str:
+    ret str.Replace(
+        str.Replace(str.Replace(str.Replace(text, "\n", ""), "\t", ""), "\r", ""), " ", ""
+    )
+end
+
+func profile_text(bytes: compress.ByteBuf): str:
+    start := find_bytes(bytes, text_buf("<plist"), 0)
+    stop := start < 0 ? -1 : find_bytes(bytes, text_buf("</plist>"), start)
+    if stop < 0:
+        Fail("this is not a provisioning profile from Apple")
+    end
+    ret slice_text(bytes, start, stop + 8)
+end
+
+func read_right(d: xml.Document, name: str, node: int): Right:
+    mut r := Right {
+        name = name, kind = xml.LocalName(d, node), items = Vector {} as Vector<Right>
+    }
+    if str.Equals(r.kind, "array"):
+        each item in xml.Elements(d, node).items:
+            r.items.Push(read_right(d, "", item))
+        end
+    else str.Equals(r.kind, "dict"):
+        r.items = read_dict(d, node)
+    else:
+        r.text = xml.Text(d, node)
+    end
+    ret r
+end
+
+func read_dict(d: xml.Document, node: int): Vector<Right>:
+    mut out := Vector {} as Vector<Right>
+    parts := xml.Elements(d, node).items
+    mut i := 0
+    until i + 1 < parts.Len():
+        right := read_right(d, xml.Text(d, parts.Get(i)), parts.Get(i + 1))
+        mut at := out.Len()
+        until at > 0 and str.Compare(out.Get(at - 1).name, right.name) > 0:
+            at--
+        end
+        out.Insert(at, right)
+        i += 2
+    end
+    ret out
+end
+
+func first_text(r: Right): str:
+    if r.items.Len() > 0:
+        ret r.items.Get(0).text
+    end
+    ret r.text
+end
+
+func LoadProfile(path: str): Profile:
+    mut p := Profile {
+        bytes = ReadBinary(path),
+        certs = Vector {} as Vector<str>,
+        rights = Vector {} as Vector<Right>
+    }
+    text := profile_text(p.bytes)
+    mut entries := Vector {} as Vector<Right>
+    try:
+        d := xml.Parse(text)
+        top := xml.Elements(d, xml.Root(d)).items
+        if top.Len() > 0:
+            entries = read_dict(d, top.Get(0))
+        end
+    catch e:
+        Fail("cannot read the provisioning profile: " + e.message)
+    end
+    each entry in entries:
+        if str.Equals(entry.name, "Name"):
+            p.name = entry.text
+        else str.Equals(entry.name, "TeamIdentifier"):
+            p.team = first_text(entry)
+        else str.Equals(entry.name, "ExpirationDate"):
+            p.expires = entry.text
+        else str.Equals(entry.name, "Entitlements"):
+            p.rights = entry.items
+        else str.Equals(entry.name, "DeveloperCertificates"):
+            each cert in entry.items:
+                p.certs.Push(no_spaces(cert.text))
+            end
+        end
+    end
+    each right in p.rights:
+        if str.Equals(right.name, "application-identifier"):
+            p.app_id = right.text
+        else str.Equals(right.name, "get-task-allow"):
+            p.debug = str.Equals(right.kind, "true")
+        end
+    end
+    entries.Free()
+    ret p
+end
+
+func covers(p: Profile, id: str): bool:
+    dot := str.Find(p.app_id, ".")
+    pattern := p.app_id.Substr(dot + 1, p.app_id.Len() - dot - 1)
+    if str.EndsWith(pattern, "*"):
+        ret str.StartsWith(id, pattern.Substr(0, pattern.Len() - 1))
+    end
+    ret str.Equals(pattern, id)
+end
+
+func full_id(p: Profile, id: str): str:
+    ret p.app_id.Substr(0, str.Find(p.app_id, ".") + 1) + id
+end
+
+func app_rights(p: Profile, id: str): Vector<Right>:
+    mut out := Vector {} as Vector<Right>
+    whole := full_id(p, id)
+    each given in p.rights:
+        mut right := given
+        if str.Equals(right.text, "*"):
+            continue
+        end
+        if str.Equals(right.name, "application-identifier"):
+            right.text = whole.Copy()
+        else str.Equals(right.name, "keychain-access-groups"):
+            mut groups := Vector {} as Vector<Right>
+            each group in given.items:
+                if str.EndsWith(group.text, ".*"):
+                    groups.Push(Right { kind = "string", text = whole.Copy() })
+                else:
+                    groups.Push(group)
+                end
+            end
+            right.items = groups
+        end
+        out.Push(right)
+    end
+    ret out
+end
+
+func xml_text(text: str): str:
+    ret str.Replace(str.Replace(str.Replace(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+end
+
+func right_xml(r: Right): str:
+    if str.Equals(r.kind, "true") or str.Equals(r.kind, "false"):
+        ret "<" + r.kind + "/>"
+    end
+    mut inside := ""
+    if str.Equals(r.kind, "array"):
+        each item in r.items:
+            inside += right_xml(item)
+        end
+    else str.Equals(r.kind, "dict"):
+        inside = rights_body(r.items)
+    else:
+        inside = xml_text(r.text)
+    end
+    ret "<" + r.kind + ">" + inside + "</" + r.kind + ">"
+end
+
+func rights_body(rights: Vector<Right>): str:
+    mut out := ""
+    each right in rights:
+        out += "<key>" + xml_text(right.name) + "</key>" + right_xml(right) + "\n"
+    end
+    ret out
+end
+
+func plist_file(body: str): str:
+    ret `<?xml version="1.0" encoding="UTF-8"?>` + "\n" +
+        `<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">` +
+        "\n" + `<plist version="1.0">` + "\n<dict>\n" + body + "</dict>\n</plist>\n"
+end
+
+func right_der(r: Right): compress.ByteBuf:
+    switch r.kind:
+        "true": ret der(0x01, byte_buf(255)) end
+        "false": ret der(0x01, byte_buf(0)) end
+        "integer": ret der(0x02, whole_number(r.text)) end
+        "dict": ret rights_der(r.items) end
+        "array":
+            mut content := compress.NewByteBufCap(64)
+            each item in r.items:
+                PutBuf(content, right_der(item))
+            end
+            ret der(0x30, content)
+        end
+    end
+    ret der(0x0c, text_buf(r.text))
+end
+
+func whole_number(text: str): compress.ByteBuf:
+    n := text.ToInt()
+    mut out := compress.NewByteBufCap(5)
+    mut shift := 24
+    mut begun := false
+    until shift >= 0:
+        byte := (n >> shift) & 255
+        if not begun and (byte != 0 or shift == 0):
+            begun = true
+            if byte > 127:
+                Put8(out, 0)
+            end
+        end
+        if begun:
+            Put8(out, byte)
+        end
+        shift -= 8
+    end
+    ret out
+end
+
+func rights_der(rights: Vector<Right>): compress.ByteBuf:
+    mut content := compress.NewByteBufCap(256)
+    each right in rights:
+        PutBuf(content, der_join(0x30, [der(0x0c, text_buf(right.name)), right_der(right)]))
+    end
+    ret der(0xb0, content)
+end

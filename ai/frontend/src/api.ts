@@ -19,6 +19,7 @@ export type Chat = {
   extra_path?: string;
   project_id?: string;
   any_lang?: boolean;
+  mine?: boolean;
   shared?: ShareKind[];
   state?: "working" | "queued" | "waiting" | "idle" | "offline";
   phase?: "thinking" | "writing" | "tool";
@@ -43,6 +44,13 @@ export type Project = {
   master_prompt?: string;
   agent_mode?: AgentMode;
   any_lang?: boolean;
+  role?: "owner" | "member" | string;
+};
+export type ProjectMember = {
+  id: number;
+  name: string;
+  email: string;
+  joined: number;
 };
 export type ProjectInput = {
   name: string;
@@ -53,6 +61,7 @@ export type ProjectInput = {
   path?: string;
   agent_mode?: AgentMode;
   any_lang?: boolean;
+  share_with?: string;
 };
 export type ChatStart = {
   device_id?: string;
@@ -724,6 +733,12 @@ export type AdminSummary = {
     tokens_cache?: number;
   }[];
   usage: UsagePeriod[];
+  memory?: {
+    rss_mb: number;
+    restarts_24h: number;
+    restarts_logged: number;
+    recent: { at: number; rss_mb: number; requests: number; turns: number }[];
+  };
 };
 export type AdminUser = {
   id: number;
@@ -1404,6 +1419,19 @@ export const api = {
   ) => call<{ ok: boolean }>("PATCH", `/projects/${id}/defaults`, body),
   deleteProject: (id: string) =>
     call<{ ok: boolean }>("DELETE", `/projects/${id}`),
+  projectMembers: (id: string) =>
+    call<{ members: ProjectMember[]; role: string }>(
+      "GET",
+      `/projects/${id}/members`,
+    ),
+  addProjectMember: (id: string, email: string) =>
+    call<{ ok: boolean; member: ProjectMember }>(
+      "POST",
+      `/projects/${id}/members`,
+      { email },
+    ),
+  removeProjectMember: (id: string, uid: number) =>
+    call<{ ok: boolean }>("DELETE", `/projects/${id}/members/${uid}`),
   moveChat: (id: string, projectId: string) =>
     call<{ ok: boolean; project_id: string }>("PATCH", `/chats/${id}/project`, {
       project_id: projectId,

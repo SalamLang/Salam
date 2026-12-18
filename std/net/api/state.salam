@@ -1,0 +1,479 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package api
+
+import net.http
+import i18n
+import str
+import mem
+import sync
+import atomic
+
+const _L_FAIL := -73601
+
+const _L_FIELD := -73602
+
+const _L_INVALID := -73603
+
+const _L_VALID := -73604
+
+const _SRC_USER := 1
+
+const _SRC_QUERY := 2
+
+const _SRC_COOKIE := 3
+
+const _SRC_HOST := 4
+
+const _SRC_HEADER := 5
+
+mut _cfg := Settings {}
+
+mut _ready := false
+
+mut _ready_mu := sync.NewMutex()
+
+mut _langs := Vector {} as Vector<str>
+
+mut _detect_kind := Vector {} as Vector<int>
+
+mut _detect_arg := Vector {} as Vector<str>
+
+mut _body_limit := 1048576
+
+mut _rate_per_ms := 60000 as i64
+
+mut _msgs := HashMap {} as HashMap<str, str>
+
+mut _labels := HashMap {} as HashMap<str, str>
+
+mut _seq := atomic.NewI64(0 as i64)
+
+mut _id_prefix := ""
+
+struct _Fault:
+    pub field: str = ""
+    pub shown: str = ""
+    pub code: str = ""
+    pub context: str = ""
+    pub type_name: str = ""
+    pub message: str = ""
+end
+
+struct _Call:
+    pub h: i64 = 0
+    pub method: str = ""
+    pub pattern: str = ""
+    pub status: int = 0
+    pub lang: str = ""
+    pub lang_rank: int = 1000
+    pub lang_header: bool = false
+    pub raw: bool = false
+    pub id: str = ""
+    pub input: str = ""
+    pub embeds: Vector<str> = Vector {}
+    pub faults: Vector<_Fault> = Vector {}
+    pub auth_keys: Vector<str> = Vector {}
+    pub auth_boxes: Vector<i64> = Vector {}
+    pub owned: Vector<i64> = Vector {}
+    pub answered: bool = false
+    pub rpc: i64 = 0
+    pub start: i64 = 0
+    pub deadline: i64 = 0
+    pub cx: i64 = 0
+    pub parts: i64 = 0
+    pub in_part: bool = false
+end
+
+func _own(c: _Call*, s: str): str:
+    c.owned.Push((s as void*) as i64)
+    ret s
+end
+
+func _byte(s: str, i: int): int:
+    p := s as u8*
+    ret p[i] as int
+end
+
+func _lower(c: int): int:
+    if c >= 65 and c <= 90: ret c + 32 end
+    ret c
+end
+
+func _base_len(tag: str): int:
+    n := tag.Len()
+    repeat n in i:
+        c := _byte(tag, i)
+        if c == 45 or c == 95: ret i end
+    end
+    ret n
+end
+
+func _same_base(a: str, b: str): bool:
+    an := _base_len(a)
+    if an != _base_len(b) or an == 0: ret false end
+    repeat an in i:
+        if _lower(_byte(a, i)) != _lower(_byte(b, i)): ret false end
+    end
+    ret true
+end
+
+func _lang_from(v: str): str:
+    if v.Len() == 0: ret "" end
+    each l in _langs:
+        if str.EqualFold(l, v): ret l end
+    end
+    each l in _langs:
+        if _same_base(l, v): ret l end
+    end
+    ret ""
+end
+
+func _host_is(host: str, key: str): bool:
+    mut n := host.Len()
+    repeat host.Len() in i:
+        if _byte(host, i) == 58:
+            n = i
+            break
+        end
+    end
+    if n != key.Len(): ret false end
+    repeat n in i:
+        if _lower(_byte(host, i)) != _lower(_byte(key, i)): ret false end
+    end
+    ret true
+end
+
+func _host_lang(h: i64): str:
+    host := http.Header(h, "Host")
+    if host.Len() == 0: ret "" end
+    each k, v in _cfg.i18n.hosts:
+        if _host_is(host, k): ret _lang_from(v) end
+    end
+    ret ""
+end
+
+func _parse_size(s: str): int:
+    n := s.Len()
+    mut v := 0 as i64
+    mut i := 0
+    until i < n and _byte(s, i) >= 48 and _byte(s, i) <= 57:
+        v = v * 10 + ((_byte(s, i) - 48) as i64)
+        i++
+    end
+    until i < n and _byte(s, i) == 32:
+        i++
+    end
+    mut mul := 1 as i64
+    if i < n:
+        u := _lower(_byte(s, i))
+        if u == 107: mul = 1024 as i64
+        else u == 109: mul = 1048576 as i64
+        else u == 103: mul = 1073741824 as i64
+        end
+    end
+    total := v * mul
+    if total > (2147483647 as i64): ret 2147483647 end
+    ret total as int
+end
+
+func _parse_ms(s: str): i64:
+    n := s.Len()
+    mut v := 0 as i64
+    mut i := 0
+    until i < n and _byte(s, i) >= 48 and _byte(s, i) <= 57:
+        v = v * 10 + ((_byte(s, i) - 48) as i64)
+        i++
+    end
+    if i >= n: ret v * 1000 end
+    u := _lower(_byte(s, i))
+    if u == 109 and i + 1 < n and _lower(_byte(s, i + 1)) == 115: ret v end
+    if u == 109: ret v * 60000 end
+    if u == 104: ret v * 3600000 end
+    if u == 100: ret v * 86400000 end
+    ret v * 1000
+end
+
+func _hex(v: i64): str:
+    digits := "0123456789abcdef"
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut x := v
+    if x < 0: x = -x end
+    mut parts := Vector {} as Vector<int>
+    defer parts.Free()
+    if x == 0: parts.Push(0) end
+    until x > 0:
+        parts.Push((x % 16) as int)
+        x /= 16
+    end
+    mut i := parts.Len() - 1
+    until i >= 0:
+        str.BufAppendChar(b, _byte(digits, parts.Get(i)))
+        i--
+    end
+    ret str.BufStr(b)
+end
+
+func _id_ok(s: str): bool:
+    n := s.Len()
+    if n == 0 or n > 64: ret false end
+    repeat n in i:
+        c := _byte(s, i)
+        ok := (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 46 or c == 95
+        if not ok: ret false end
+    end
+    ret true
+end
+
+func _add_detect(d: str):
+    if d == "user":
+        _detect_kind.Push(_SRC_USER)
+        _detect_arg.Push("")
+    else d == "host":
+        _detect_kind.Push(_SRC_HOST)
+        _detect_arg.Push("")
+    else d == "header":
+        _detect_kind.Push(_SRC_HEADER)
+        _detect_arg.Push("")
+    else d.StartsWith("query:"):
+        _detect_kind.Push(_SRC_QUERY)
+        _detect_arg.Push(d.Substr(6, d.Len() - 6))
+    else d.StartsWith("cookie:"):
+        _detect_kind.Push(_SRC_COOKIE)
+        _detect_arg.Push(d.Substr(7, d.Len() - 7))
+    end
+end
+
+func _apply(s: Settings):
+    _cfg = s
+    _langs = Vector {} as Vector<str>
+    each l in s.i18n.languages:
+        _langs.Push(l)
+    end
+    if _langs.Len() == 0:
+        _langs.Push(s.i18n.default)
+    end
+    _detect_kind = Vector {} as Vector<int>
+    _detect_arg = Vector {} as Vector<str>
+    if s.i18n.detect.Len() == 0:
+        _add_detect("user")
+        _add_detect("query:lang")
+        _add_detect("cookie:lang")
+        _add_detect("host")
+        _add_detect("header")
+    else:
+        each d in s.i18n.detect:
+            _add_detect(d)
+        end
+    end
+    _body_limit = _parse_size(s.body_limit)
+    _rate_per_ms = _parse_ms(s.rate_limit.per)
+    if _rate_per_ms <= 0: _rate_per_ms = 60000 as i64 end
+    _id_prefix = _hex(sync.NowMs() % (4294967296 as i64)) + "-"
+    _edge_apply(s)
+    _ready = true
+end
+
+func _ensure():
+    if _ready: ret end
+    sync.Lock(_ready_mu)
+    if not _ready:
+        _apply(Settings {})
+    end
+    sync.Unlock(_ready_mu)
+end
+
+func _detect_lang(c: _Call*):
+    h := c.h
+    repeat _detect_kind.Len() in i:
+        k := _detect_kind.Get(i)
+        mut got := ""
+        if k == _SRC_QUERY:
+            got = _lang_from(http.Query(h, _detect_arg.Get(i)))
+        else k == _SRC_COOKIE:
+            got = _lang_from(http.CookieValue(h, _detect_arg.Get(i)))
+        else k == _SRC_HOST:
+            got = _host_lang(h)
+        else k == _SRC_HEADER:
+            al := http.Header(h, "Accept-Language")
+            if al.Len() > 0:
+                got = i18n.Negotiate(al, _langs)
+                if got.Len() > 0: c.lang_header = true end
+            end
+        end
+        if got.Len() > 0:
+            c.lang = got
+            c.lang_rank = i
+            ret
+        end
+    end
+    mut d := _lang_from(_cfg.i18n.default)
+    if d.Len() == 0: d = _cfg.i18n.default end
+    c.lang = d
+    c.lang_rank = 1000
+end
+
+func _user_rank(): int:
+    repeat _detect_kind.Len() in i:
+        if _detect_kind.Get(i) == _SRC_USER: ret i end
+    end
+    ret -1
+end
+
+func _set_lang(c: _Call*, lang: str):
+    got := _lang_from(lang)
+    if got.Len() == 0: ret end
+    rank := _user_rank()
+    if rank >= 0 and rank > c.lang_rank: ret end
+    c.lang = got
+    c.lang_rank = rank
+    c.lang_header = false
+end
+
+func _set_status(c: _Call*, code: int):
+    c.status = code
+end
+
+func _raw(c: _Call*, h: i64): i64:
+    c.raw = true
+    ret h
+end
+
+func _origin_ok(origin: str): bool:
+    if origin.Len() == 0: ret false end
+    each o in _cfg.cors:
+        if o == "*" or str.EqualFold(o, origin): ret true end
+    end
+    ret false
+end
+
+func _map_key(lang: str, key: str): str:
+    k := str.Replace(key, "\u200c", " ")
+    out := lang + "\x1f" + k
+    mem.Free(k as void*)
+    ret out
+end
+
+func _free_call(c: _Call*):
+    each p in c.owned:
+        mem.Free(p as void*)
+    end
+    c.owned.Free()
+    c.faults.Free()
+    c.embeds.Free()
+    each b in c.auth_boxes:
+        mem.Free(b as void*)
+    end
+    c.auth_boxes.Free()
+    c.auth_keys.Free()
+    mem.Free(c as void*)
+end
+
+@en "Configure"
+@fa "پیکربندی"
+pub func Configure(s: Settings):
+    sync.Lock(_ready_mu)
+    _apply(s)
+    sync.Unlock(_ready_mu)
+end
+
+@en "AddMessage"
+@fa "افزودن پیام"
+pub func AddMessage(lang: str, key: str, text: str):
+    _msgs.Put(_map_key(lang, key), str.Clone(text))
+end
+
+@en "AddLabel"
+@fa "افزودن برچسب"
+pub func AddLabel(lang: str, key: str, text: str):
+    _labels.Put(_map_key(lang, key), str.Clone(text))
+end
+
+@en "Begin"
+@fa "آغاز"
+pub func Begin(ctx: i64, method: str, pattern: str): Request:
+    _ensure()
+    c := mem.AllocateZeroed(size(_Call)) as _Call*
+    c[0] = _Call { h = ctx, method = method, pattern = pattern }
+    _edge_begin(c)
+    _detect_lang(c)
+    if _cfg.request_id:
+        given := http.Header(ctx, "X-Request-Id")
+        if _id_ok(given):
+            c.id = _own(c, str.Clone(given))
+        else:
+            n := _hex(atomic.Add(_seq, 1 as i64))
+            c.id = _own(c, _id_prefix + n)
+            mem.Free(n as void*)
+        end
+        http.SetHeader(ctx, "X-Request-Id", c.id)
+    end
+    origin := http.Header(ctx, "Origin")
+    if _origin_ok(origin):
+        http.SetHeader(ctx, "Access-Control-Allow-Origin", origin)
+        http.AddHeader(ctx, "Vary", "Origin")
+    end
+    ret Request { h = ctx, st = c as i64 }
+end
+
+@en "End"
+@fa "پایان تماس"
+pub func End(req: Request):
+    if req.st == 0: ret end
+    _edge_end(req.st as _Call*)
+    _free_call(req.st as _Call*)
+end
+
+@en "IsRaw"
+@fa "خام است"
+pub func IsRaw(req: Request): bool:
+    ret (req.st as _Call*).raw
+end
+
+@en "ResponseOf"
+@fa "پاسخ درخواست"
+pub func ResponseOf(req: Request): Response:
+    ret Response { h = req.h }
+end
+
+@en "AuthPut"
+@fa "نگهداری هویت"
+pub func AuthPut<T>(req: Request, key: str, v: T):
+    c := req.st as _Call*
+    b := mem.Allocate(size(T)) as T*
+    b[0] = v
+    repeat c.auth_keys.Len() in i:
+        if c.auth_keys.Get(i) == key:
+            mem.Free(c.auth_boxes.Get(i) as void*)
+            c.auth_boxes.Set(i, (b as void*) as i64)
+            ret
+        end
+    end
+    c.auth_keys.Push(key)
+    c.auth_boxes.Push((b as void*) as i64)
+end
+
+@en "AuthGet"
+@fa "خواندن هویت"
+pub func AuthGet<T>(req: Request, key: str, out &: T): bool:
+    c := req.st as _Call*
+    repeat c.auth_keys.Len() in i:
+        if c.auth_keys.Get(i) == key:
+            out = ((c.auth_boxes.Get(i) as void*) as T*)[0]
+            ret true
+        end
+    end
+    ret false
+end

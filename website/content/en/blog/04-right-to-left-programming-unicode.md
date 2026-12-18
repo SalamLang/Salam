@@ -82,7 +82,7 @@ import str
 
 func main:
     word := "سلامِ"
-    println "bytes:", word.len()
+    println "bytes:", word.Len()
     println "code points:", word.CharCount()
     println "graphemes:", str.GraphemeCount(word)
     each ch in "سلام":

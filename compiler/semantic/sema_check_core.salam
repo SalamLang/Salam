@@ -73,6 +73,37 @@ func func_addr_target_ok(s &: Sema, a &: at.Ast, sym: int, fname: str, sp: co.Sr
     ret true
 end
 
+func raw_addr_name(s &: Sema, a &: at.Ast, nid: int, follow: bool): str:
+    mut cur := nid
+    until cur != 0 and at.KindOf(a, cur) == at.AST_CAST:
+        cur = at.At(a, cur).a
+    end
+    if cur == 0:
+        ret ""
+    end
+    n := at.At(a, cur)
+    if n.kind == at.AST_FUNC_ADDR:
+        ret n.name
+    end
+    if n.kind != at.AST_IDENTIFIER or (n.sema_type >= 0 and
+        ty_at(s, n.sema_type).kind == TY_FUNC):
+        ret ""
+    end
+    sym := scope_lookup(s, s.cur, n.name)
+    if sym == 0:
+        ret ""
+    end
+    sv := sym_at(s, sym)
+    if sv.kind == SYM_FUNC:
+        ret n.name
+    end
+    if not follow or sv.kind != SYM_VAR or sv.is_mut or sv.decl == 0 or
+        at.KindOf(a, sv.decl) != at.AST_VAR_DECL:
+        ret ""
+    end
+    ret raw_addr_name(s, a, at.At(a, sv.decl).a, false)
+end
+
 func check_cast_in_context(
     s &: Sema, a &: at.Ast, inner: int, sp: co.SrcSpan, want: int, target: int, o3: int
 ):
@@ -666,7 +697,7 @@ func sema_check_expr_body(s &: Sema, a &: at.Ast, nid: int): int:
             ak := at.KindOf(a, n4.a)
             if ak == at.AST_ARRAY_LIT or ak == at.AST_STRUCT_LIT or ak == at.AST_LITERAL or
                 ak == at.AST_CALL:
-                s.expected = target
+                s.expected = vt_expected(s, a, target)
             end
         end
         o3 := sema_check_expr(s, a, n4.a)
@@ -679,6 +710,10 @@ func sema_check_expr_body(s &: Sema, a &: at.Ast, nid: int): int:
             ret sema_decorate(s, a, nid, target)
         end
         check_cast_in_context(s, a, n4.a, sp, cast_ctx, target, o3)
+        vtr := vt_cast(s, a, nid, target, o3)
+        if vtr != TYPE_NONE:
+            ret vtr
+        end
         if ty_at(s, target).kind == TY_DYN and o3 >= 0 and ty_at(s, o3).kind == TY_STRUCT:
             _dynok := iface_satisfied(
                 s, a, o3, ty_at(s, target).name, ty_at(s, target).name, sp
@@ -739,6 +774,28 @@ func sema_check_expr_body(s &: Sema, a &: at.Ast, nid: int): int:
             end
             ret sema_decorate(s, a, nid, target)
         end
+        if o3 >= 0 and target >= 0 and ty_at(s, target).kind == TY_FUNC and
+            ty_at(s, target).length == 0 as i64 and ty_at(s, o3).kind == TY_PTR:
+            raw := raw_addr_name(s, a, n4.a, true)
+            if str.Len(raw) > 0:
+                serr_help(
+                    s,
+                    23,
+                    sp,
+                    co.Format2(
+                        i18.Tr(
+                            "cannot cast the address of function '%s' to '%s': a func value is not a plain address, so calling it would crash"
+                        ),
+                        co.ArgStr(raw),
+                        co.ArgStr(type_disp(s, target))
+                    ),
+                    i18.Tr(
+                        "use a lambda that calls the function, such as '(n: int): ret name(n) end'; cast to 'extern func (...)' only for a C callback"
+                    )
+                )
+                ret sema_decorate(s, a, nid, target)
+            end
+        end
         zero_fn := n4.synthetic and not type_is_error(s, o3) and target >= 0 and
             ty_at(s, o3).kind == TY_NULL and ty_at(s, target).kind == TY_FUNC
         if not type_castable(s, target, o3) and not zero_fn:
@@ -769,7 +826,9 @@ func sema_check_expr_body(s &: Sema, a &: at.Ast, nid: int): int:
         ret ct
     end
     if k == at.AST_CALL:
-        ret th_call_result(s, a, nid, check_call(s, a, nid))
+        ct2 := check_call(s, a, nid)
+        web_missing_check(s, a, nid)
+        ret th_call_result(s, a, nid, ct2)
     end
     if k == at.AST_TRY_PREFIX:
         ret th_check_prefix(s, a, nid)

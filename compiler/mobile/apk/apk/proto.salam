@@ -1,0 +1,261 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package apk
+
+import compress
+import encoding.xml
+import str
+
+func PbVarint(b &: compress.ByteBuf, value: i64):
+    mut left := value as u64
+    until left >= (128 as u64):
+        Put8(b, ((left & (127 as u64)) as int) | 128)
+        left >>= 7
+    end
+    Put8(b, left as int)
+end
+
+func PbInt(b &: compress.ByteBuf, field: int, value: i64):
+    PbVarint(b, (field << 3) as i64)
+    PbVarint(b, value)
+end
+
+func PbBytes(b &: compress.ByteBuf, field: int, body: compress.ByteBuf):
+    PbVarint(b, ((field << 3) | 2) as i64)
+    PbVarint(b, body.len as i64)
+    PutBuf(b, body)
+end
+
+func PbText(b &: compress.ByteBuf, field: int, text: str):
+    PbVarint(b, ((field << 3) | 2) as i64)
+    PbVarint(b, text.Len() as i64)
+    PutStr(b, text)
+end
+
+func pb_new(): compress.ByteBuf:
+    ret compress.NewByteBufCap(64)
+end
+
+func pb_wrap(field: int, body: compress.ByteBuf): compress.ByteBuf:
+    mut out := pb_new()
+    PbBytes(out, field, body)
+    ret out
+end
+
+func pb_number(field: int, value: i64): compress.ByteBuf:
+    mut out := pb_new()
+    if value != 0:
+        PbInt(out, field, value)
+    end
+    ret out
+end
+
+func unsigned(v: int): i64:
+    ret (v as i64) & 4294967295
+end
+
+func resource_name(t: Table, id: int): str:
+    if ((id >> 24) & 255) != 0x7f:
+        ret ""
+    end
+    kind := ((id >> 16) & 255) - 1
+    ret t.types.Get(kind) + "/" + t.names.Get(kind).Get(id & 0xffff)
+end
+
+func reference(t: Table, id: int): compress.ByteBuf:
+    mut out := pb_number(2, unsigned(id))
+    name := resource_name(t, id)
+    if name.Len() > 0:
+        PbText(out, 3, name)
+    end
+    ret out
+end
+
+func primitive(v: Value): compress.ByteBuf:
+    mut out := pb_new()
+    switch v.kind:
+        TYPE_INT: PbInt(out, 6, v.data as i64) break end
+        TYPE_HEX: PbInt(out, 7, unsigned(v.data)) break end
+        TYPE_BOOL: PbInt(out, 8, v.data != 0 ? 1 as i64 : 0 as i64) break end
+        TYPE_COLOR: PbInt(out, 9, unsigned(v.data)) break end
+        TYPE_FRACTION: PbInt(out, 14, unsigned(v.data)) break end
+        else: Fail("a value of kind " + str.FromInt(v.kind as i64) + " has no bundle form") end
+    end
+    ret out
+end
+
+func value_item(t: Table, v: Value): compress.ByteBuf:
+    if v.kind == TYPE_REFERENCE:
+        ret pb_wrap(1, reference(t, v.data))
+    end
+    if v.kind == TYPE_STRING:
+        mut text := pb_new()
+        PbText(text, 1, v.text)
+        ret pb_wrap(2, text)
+    end
+    ret pb_wrap(7, primitive(v))
+end
+
+func file_item(e: Entry): compress.ByteBuf:
+    mut file := pb_new()
+    PbText(file, 1, e.path)
+    if str.EndsWithFold(e.source, ".xml"):
+        PbInt(file, 2, 3)
+    else str.EndsWithFold(e.source, ".png"):
+        PbInt(file, 2, 1)
+    end
+    ret pb_wrap(5, file)
+end
+
+func style_value(t: Table, e: Entry): compress.ByteBuf:
+    mut parent := 0
+    if str.StartsWithFold(e.parent, "android:"):
+        parent = FrameworkRef("style/" + e.parent.Substr(8, e.parent.Len() - 8))
+    end
+    if parent == 0:
+        Fail("unknown parent theme " + e.parent)
+    end
+    mut style := pb_wrap(1, reference(t, parent))
+    repeat e.items.Len() in i:
+        attr := e.items.Get(i)
+        id := AttrId(attr)
+        if id == 0:
+            Fail("unknown attribute android:" + attr)
+        end
+        mut item := pb_wrap(3, reference(t, id))
+        PbBytes(item, 4, value_item(t, Resolve(t, attr, e.texts.Get(i))))
+        PbBytes(style, 3, item)
+    end
+    ret pb_wrap(5, pb_wrap(2, style))
+end
+
+func configuration(config: str): compress.ByteBuf:
+    mut bytes := pb_new()
+    config_bytes(bytes, config)
+    mut out := pb_new()
+    if At(bytes, 29) != 0:
+        PbInt(out, 17, 1)
+    end
+    density := At(bytes, 14) | (At(bytes, 15) << 8)
+    if density != 0:
+        PbInt(out, 18, density as i64)
+    end
+    if At(bytes, 24) != 0:
+        PbInt(out, 24, At(bytes, 24) as i64)
+    end
+    ret out
+end
+
+func entry_value(t: Table, e: Entry): compress.ByteBuf:
+    if e.kind == ENTRY_STYLE:
+        ret style_value(t, e)
+    end
+    ret pb_wrap(4, e.kind == ENTRY_FILE ? file_item(e) : value_item(t, e.value))
+end
+
+func entry_message(t: Table, type_name: str, name: str, index: int): compress.ByteBuf:
+    mut out := pb_wrap(1, pb_number(1, index as i64))
+    PbText(out, 2, name)
+    repeat t.entries.Len() in i:
+        e := t.entries.Get(i)
+        if not str.Equals(e.type_name, type_name) or not str.Equals(e.name, name) or find_entry(
+            t, type_name, name, e.config
+        ) != i:
+            continue
+        end
+        mut value := pb_wrap(1, configuration(e.config))
+        PbBytes(value, 2, entry_value(t, e))
+        PbBytes(out, 6, value)
+    end
+    ret out
+end
+
+func ProtoTable(t: Table, package_name: str): compress.ByteBuf:
+    mut pack := pb_wrap(1, pb_number(1, 127))
+    PbText(pack, 2, package_name)
+    repeat t.types.Len() in i:
+        type_name := t.types.Get(i)
+        names := t.names.Get(i)
+        mut kind := pb_wrap(1, pb_number(1, (i + 1) as i64))
+        PbText(kind, 2, type_name)
+        repeat names.Len() in k:
+            PbBytes(kind, 3, entry_message(t, type_name, names.Get(k), k))
+        end
+        PbBytes(pack, 3, kind)
+    end
+    ret pb_wrap(2, pack)
+end
+
+func proto_attribute(t: Table, f: Field): compress.ByteBuf:
+    mut out := pb_new()
+    if f.id != 0:
+        PbText(out, 1, ANDROID_URI)
+    end
+    PbText(out, 2, f.name)
+    PbText(out, 3, f.raw)
+    if f.id != 0:
+        PbInt(out, 5, unsigned(f.id))
+    end
+    if f.value.kind != TYPE_STRING:
+        PbBytes(out, 6, value_item(t, f.value))
+    end
+    ret out
+end
+
+func proto_element(doc: xml.Document, node: int, t: Table, extras: Vector<Extra>, top: bool): compress.ByteBuf:
+    tag := xml.Name(doc, node)
+    mut out := pb_new()
+    if top:
+        mut space := pb_new()
+        PbText(space, 1, "android")
+        PbText(space, 2, ANDROID_URI)
+        PbBytes(out, 1, space)
+    end
+    PbText(out, 3, tag)
+    mut fields := ElementFields(doc, node, t, extras)
+    sort_fields(fields)
+    each f in fields:
+        PbBytes(out, 4, proto_attribute(t, f))
+    end
+    fields.Free()
+    if str.Equals(tag, "manifest"):
+        mut sdk := Vector {} as Vector<Field>
+        add_extras(sdk, t, "uses-sdk", extras)
+        mut body := pb_new()
+        PbText(body, 3, "uses-sdk")
+        each f in sdk:
+            PbBytes(body, 4, proto_attribute(t, f))
+        end
+        sdk.Free()
+        PbBytes(out, 5, pb_wrap(1, body))
+    end
+    repeat xml.ChildCount(doc, node) in i:
+        child := xml.ChildAt(doc, node, i)
+        if xml.IsElement(doc, child):
+            PbBytes(out, 5, proto_element(doc, child, t, extras, false))
+        end
+    end
+    ret pb_wrap(1, out)
+end
+
+func ProtoXml(source: str, t: Table, extras: Vector<Extra>): compress.ByteBuf:
+    mut out := compress.ByteBuf {}
+    try:
+        doc := xml.Parse(source)
+        out = proto_element(doc, xml.Root(doc), t, extras, true)
+    catch e:
+        Fail("bad XML: " + e.message)
+    end
+    ret out
+end

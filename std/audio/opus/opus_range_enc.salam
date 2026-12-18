@@ -1,0 +1,258 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package opus
+
+func _ec_put(ec &: _RangeCoder, v: int):
+    if ec.offs + ec.end_offs >= ec.storage:
+        ec.failed = true
+        ret
+    end
+    ec.buf[ec.base + ec.offs] = v as u8
+    ec.offs++
+end
+
+func _ec_put_end(ec &: _RangeCoder, v: int):
+    if ec.offs + ec.end_offs >= ec.storage:
+        ec.failed = true
+        ret
+    end
+    ec.end_offs++
+    ec.buf[ec.base + ec.storage - ec.end_offs] = v as u8
+end
+
+func _ec_carry(ec &: _RangeCoder, c: int):
+    if c == 255:
+        ec.ext++
+        ret
+    end
+    carry := c >> 8
+    if ec.rem >= 0:
+        _ec_put(ec, (ec.rem + carry) & 255)
+    end
+    until ec.ext > (0 as u32):
+        _ec_put(ec, (255 + carry) & 255)
+        ec.ext--
+    end
+    ec.rem = c & 255
+end
+
+func _ec_push(ec &: _RangeCoder):
+    until ec.rng <= _EC_BOTTOM:
+        _ec_carry(ec, (ec.val >> 23) as int)
+        ec.val = (ec.val << 8) & _EC_TOP_MASK
+        ec.rng <<= 8
+        ec.total += 8
+    end
+end
+
+func _ec_enc_init(ec &: _RangeCoder, buf: u8*, base: int, size: int):
+    ec.buf = buf
+    ec.base = base
+    ec.storage = size
+    ec.offs = 0
+    ec.end_offs = 0
+    ec.end_window = 0 as u32
+    ec.end_bits = 0
+    ec.total = 33
+    ec.rng = _EC_TOP_MASK + (1 as u32)
+    ec.rem = -1
+    ec.val = 0 as u32
+    ec.ext = 0 as u32
+    ec.failed = false
+end
+
+func _ec_narrow(ec &: _RangeCoder, r: u32, fl: int, fh: int, ft: int):
+    if fl > 0:
+        ec.val += ec.rng - r * ((ft - fl) as u32)
+        ec.rng = r * ((fh - fl) as u32)
+    else:
+        ec.rng -= r * ((ft - fh) as u32)
+    end
+    _ec_push(ec)
+end
+
+func _ec_encode(ec &: _RangeCoder, fl: int, fh: int, ft: int):
+    _ec_narrow(ec, ec.rng / (ft as u32), fl, fh, ft)
+end
+
+func _ec_encode_bin(ec &: _RangeCoder, fl: int, fh: int, bits: int):
+    _ec_narrow(ec, ec.rng >> bits, fl, fh, 1 << bits)
+end
+
+func _ec_put_bit(ec &: _RangeCoder, hit: bool, logp: int):
+    s := ec.rng >> logp
+    r := ec.rng - s
+    if hit:
+        ec.val += r
+        ec.rng = s
+    else:
+        ec.rng = r
+    end
+    _ec_push(ec)
+end
+
+func _ec_put_icdf(ec &: _RangeCoder, s: int, table: int[], at: int, ftb: int):
+    r := ec.rng >> ftb
+    if s > 0:
+        top := table[at + s - 1]
+        ec.val += ec.rng - r * (top as u32)
+        ec.rng = r * ((top - table[at + s]) as u32)
+    else:
+        ec.rng -= r * (table[at] as u32)
+    end
+    _ec_push(ec)
+end
+
+func _ec_put_bits(ec &: _RangeCoder, v: int, bits: int):
+    mut window := ec.end_window
+    mut used := ec.end_bits
+    if used + bits > 32:
+        until used >= 8:
+            _ec_put_end(ec, (window & (255 as u32)) as int)
+            window >>= 8
+            used -= 8
+        end
+    end
+    ec.end_window = window | ((v as u32) << used)
+    ec.end_bits = used + bits
+    ec.total += bits
+end
+
+func _ec_put_uint(ec &: _RangeCoder, v: u32, total: u32):
+    top := total - (1 as u32)
+    mut ftb := _ilog(top)
+    if ftb > 8:
+        ftb -= 8
+        ft := ((top >> ftb) as int) + 1
+        fl := (v >> ftb) as int
+        _ec_encode(ec, fl, fl + 1, ft)
+        _ec_put_bits(ec, (v & (((1 as u32) << ftb) - (1 as u32))) as int, ftb)
+        ret
+    end
+    _ec_encode(ec, v as int, (v as int) + 1, total as int)
+end
+
+func _ec_put_laplace(ec &: _RangeCoder, value: int, first: int, decay: int): int:
+    mut fs := first
+    mut fl := 0
+    mut coded := value
+    if value != 0:
+        s := value < 0 ? -1 : 0
+        size := _iabs(value)
+        fl = fs
+        fs = ((32768 - 32 - fs) * (16384 - decay)) >> 15
+        mut i := 1
+        until fs > 0 and i < size:
+            fs *= 2
+            fl += fs + 2
+            fs = (fs * decay) >> 15
+            i++
+        end
+        if fs == 0:
+            most := (32768 - fl - s) >> 1
+            di := _imin(size - i, most - 1)
+            fl += 2 * di + 1 + s
+            fs = _imin(1, 32768 - fl)
+            coded = value < 0 ? -(i + di) : i + di
+        else:
+            fs++
+            if value > 0:
+                fl += fs
+            end
+        end
+    end
+    _ec_encode_bin(ec, fl, fl + fs, 15)
+    ret coded
+end
+
+func _ec_shrink(ec &: _RangeCoder, size: int):
+    from := ec.base + ec.storage - ec.end_offs
+    dst := ec.base + size - ec.end_offs
+    repeat ec.end_offs in i:
+        ec.buf[dst + i] = ec.buf[from + i]
+    end
+    ec.storage = size
+end
+
+func _ec_done(ec &: _RangeCoder):
+    mut l := 32 - _ilog(ec.rng)
+    mut mask := _EC_TOP_MASK >> l
+    mut stop := (ec.val + mask) & ~mask
+    if (stop | mask) >= ec.val + ec.rng:
+        l++
+        mask >>= 1
+        stop = (ec.val + mask) & ~mask
+    end
+    until l > 0:
+        _ec_carry(ec, (stop >> 23) as int)
+        stop = (stop << 8) & _EC_TOP_MASK
+        l -= 8
+    end
+    if ec.rem >= 0 or ec.ext > (0 as u32):
+        _ec_carry(ec, 0)
+    end
+    mut window := ec.end_window
+    mut used := ec.end_bits
+    until used >= 8:
+        _ec_put_end(ec, (window & (255 as u32)) as int)
+        window >>= 8
+        used -= 8
+    end
+    if ec.failed:
+        ret
+    end
+    mut i := ec.offs
+    until i < ec.storage - ec.end_offs:
+        ec.buf[ec.base + i] = 0 as u8
+        i++
+    end
+    if used > 0:
+        if ec.end_offs >= ec.storage:
+            ec.failed = true
+            ret
+        end
+        l = -l
+        if ec.offs + ec.end_offs >= ec.storage and l < used:
+            window &= ((1 as u32) << l) - (1 as u32)
+            ec.failed = true
+        end
+        at := ec.base + ec.storage - ec.end_offs - 1
+        ec.buf[at] = ((ec.buf[at] as int) | ((window & (255 as u32)) as int)) as u8
+    end
+end
+
+func _ec_put_split(ec &: _RangeCoder, p: int, second: bool):
+    r := ec.rng >> 8
+    if second:
+        ec.val += ec.rng - r * (p as u32)
+        ec.rng = r * (p as u32)
+    else:
+        ec.rng -= r * (p as u32)
+    end
+    _ec_push(ec)
+end
+
+func _ec_patch(ec &: _RangeCoder, v: int, bits: int):
+    shift := 8 - bits
+    mask := ((1 << bits) - 1) << shift
+    if ec.offs > 0:
+        ec.buf[ec.base] = (((ec.buf[ec.base] as int) & ~mask) | (v << shift)) as u8
+    else ec.rem >= 0:
+        ec.rem = (ec.rem & ~mask) | (v << shift)
+    else ec.rng <= (2147483648 as u32) >> bits:
+        ec.val = (ec.val & ~((mask as u32) << 23)) | ((v as u32) << (23 + shift))
+    else:
+        ec.failed = true
+    end
+end

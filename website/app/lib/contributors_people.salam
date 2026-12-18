@@ -14,6 +14,7 @@
 package contributors_people
 
 import encoding.json
+import env
 import net.http
 import str
 import sync
@@ -27,14 +28,17 @@ const PAGE_SIZE := 100
 const MAX_PAGES := 10
 const KEEP_SECONDS := 3600
 const RETRY_SECONDS := 300
+const AVATAR_HOST := "https://avatars.githubusercontent.com/u/"
 
 mut LOCK := sync.NewMutex()
 mut ROWS := ""
 mut NEXT_AT := 0 as i64
+mut WORKER := 0 as i64
 
 pub struct Face:
     pub login: str = ""
     pub url: str = ""
+    pub commits: int = 0
 end
 
 func claim(): bool:
@@ -61,9 +65,47 @@ func kept(): str:
     ret str.Clone(ROWS)
 end
 
+func local_url(url: str): str:
+    base := str.Trim(env.Get("SITE_AVATARS"))
+    if base == "" or not str.StartsWith(url, AVATAR_HOST):
+        ret str.Clone(url)
+    end
+    rest := str.Substr(url, AVATAR_HOST.Len(), url.Len() - AVATAR_HOST.Len())
+    mut n := 0
+    p := rest as i8 *
+    until n < rest.Len() and (p[n] as int) >= 48 and (p[n] as int) <= 57:
+        n++
+    end
+    if n == 0 or n > 12:
+        ret str.Clone(url)
+    end
+    ret base + "/u/" + str.Substr(rest, 0, n)
+end
+
+func commits_of(item: str): i64:
+    text := json.Get(item, "contributions")
+    if text.Len() == 0 or text.Len() > 9:
+        ret 0
+    end
+    mut value := 0 as i64
+    p := text as i8 *
+    repeat text.Len() in i:
+        c := p[i] as int
+        if c < 48 or c > 57:
+            ret 0
+        end
+        value = value * 10 + (c - 48)
+    end
+    ret value
+end
+
 func add_page(page: int, rows &: Vector<str>): int:
     headers := http.NewHeaders()
     headers.Put("Accept", "application/vnd.github+json")
+    token := str.Trim(env.Get("SITE_GITHUB_TOKEN"))
+    if token.Len() > 0:
+        headers.Put("Authorization", "Bearer " + token)
+    end
     options := http.RequestOptions { timeout_ms = 8000, max_body = 1048576 }
     response := http.Do("GET", API + str.FromInt(page), headers, "", options)
     if response.status != 200:
@@ -76,11 +118,11 @@ func add_page(page: int, rows &: Vector<str>): int:
         url := json.Get(item, "avatar_url")
         is_bot := json.Get(item, "type") == "Bot" or str.EndsWith(login, "-bot")
         if login != "" and url != "" and not is_bot:
-            rows.Push(login + " " + url)
+            rows.Push(login + " " + url + " " + str.FromInt(commits_of(item)))
         end
     end
     count := items.Len()
-    items.Free()
+    items.FreeAll()
     http.FreeResponse(response)
     ret count
 end
@@ -100,22 +142,43 @@ func fetch_rows(): str:
     ret str.Join(rows, "\n")
 end
 
+func refresh():
+    rows := fetch_rows()
+    if rows != "":
+        keep(rows)
+    end
+end
+
+func refresh_in_background():
+    if WORKER != 0:
+        join(WORKER)
+    end
+    WORKER = spawn(refresh)
+end
+
 pub func Faces(): Vector<Face>:
     if claim():
-        rows := fetch_rows()
-        if rows != "":
-            keep(rows)
+        if kept() == "":
+            refresh()
+        else:
+            refresh_in_background()
         end
     end
     mut out := Vector {} as Vector<Face>
     lines := str.Split(kept(), "\n")
-    defer lines.Free()
+    defer lines.FreeAll()
     each line in lines:
         fields := str.Split(line, " ")
-        if fields.Len() == 2:
-            out.Push(Face { login = fields.Get(0), url = fields.Get(1) })
+        if fields.Len() == 3:
+            out.Push(
+                Face {
+                    login = str.Clone(fields.Get(0)),
+                    url = local_url(fields.Get(1)),
+                    commits = fields.Get(2).ToInt()
+                }
+            )
         end
-        fields.Free()
+        fields.FreeAll()
     end
     ret out
 end

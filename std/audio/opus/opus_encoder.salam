@@ -1,0 +1,620 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package opus
+
+import compress
+import math
+
+@en "AppAudio"
+@fa "کاربرد‌صدا"
+pub const AppAudio := 0
+
+@en "AppVoice"
+@fa "کاربرد‌گفتار"
+pub const AppVoice := 1
+
+@en "AppLowDelay"
+@fa "کاربرد‌کم‌تاخیر"
+pub const AppLowDelay := 2
+
+@en "SignalAuto"
+@fa "سیگنال‌خودکار"
+pub const SignalAuto := 0
+
+@en "SignalVoice"
+@fa "سیگنال‌گفتار"
+pub const SignalVoice := 1
+
+@en "SignalMusic"
+@fa "سیگنال‌موسیقی"
+pub const SignalMusic := 2
+
+@en "Encoder"
+@fa "کدگذار"
+pub struct Encoder:
+    @en "rate"
+    @fa "نرخ"
+    pub rate: int = 0
+    @en "channels"
+    @fa "کانال ها"
+    pub channels: int = 0
+    @en "state"
+    @fa "وضعیت"
+    pub state: _EncState = _EncState {}
+    @en "Ready"
+    @fa "آماده است"
+    pub func Ready(): bool:
+        ret this.state.pcm != null
+    end
+    @en "SetBitrate"
+    @fa "تنظیم نرخ بیت"
+    pub func SetBitrate(bits: int):
+        this.state.bitrate = bits <= 0 ? 0 : _iclamp(bits, 6000, 300000 * _imax(1, this.channels))
+    end
+    @en "SetFrame"
+    @fa "تنظیم فریم"
+    pub func SetFrame(ms: f64): bool:
+        if not (ms >= 2.5 and ms <= 60.0):
+            ret false
+        end
+        samples := ((ms * (this.rate as f64)) / 1000.0) as int
+        ret _set_frame(this.state, samples)
+    end
+    @en "SetComplexity"
+    @fa "تنظیم پیچیدگی"
+    pub func SetComplexity(level: int):
+        this.state.complexity = _iclamp(level, 0, 10)
+    end
+    @en "SetVBR"
+    @fa "تنظیم نرخ متغیر"
+    pub func SetVBR(enabled: bool):
+        this.state.vbr = enabled
+    end
+    @en "SetLoss"
+    @fa "تنظیم گم‌شدن"
+    pub func SetLoss(percent: int):
+        this.state.loss = _iclamp(percent, 0, 100)
+    end
+    @en "SetApplication"
+    @fa "تنظیم کاربرد"
+    pub func SetApplication(app: int): bool:
+        if app < AppAudio or app > AppLowDelay:
+            ret false
+        end
+        if not this.state.first and app != this.state.app:
+            ret false
+        end
+        this.state.app = app
+        ret true
+    end
+    @en "SetSignal"
+    @fa "تنظیم سیگنال"
+    pub func SetSignal(kind: int):
+        this.state.signal = _iclamp(kind, SignalAuto, SignalMusic)
+    end
+    @en "SetFEC"
+    @fa "تنظیم بازیابی خطا"
+    pub func SetFEC(enabled: bool):
+        this.state.fec = enabled
+    end
+    @en "SetDTX"
+    @fa "تنظیم سکوت"
+    pub func SetDTX(enabled: bool):
+        this.state.rest = enabled
+    end
+    @en "FrameSamples"
+    @fa "نمونه های فریم"
+    pub func FrameSamples(): int:
+        ret this.state.frame
+    end
+    @en "Delay"
+    @fa "تاخیر"
+    pub func Delay(): int:
+        ret this.state.app == AppLowDelay ? this.rate / 400 : this.rate / 400 + this.rate / 250
+    end
+    @en "Encode"
+    @fa "کدگذاری"
+    pub func Encode(pcm: Vector<i16>, ok &: bool): compress.ByteBuf:
+        ok = this.Ready() and pcm.Len() == this.state.frame * this.channels
+        ret _encode_take(this.state, pcm, ok)
+    end
+    @en "FinalRange"
+    @fa "دامنه پایانی"
+    pub func FinalRange(): u32:
+        ret this.state.range
+    end
+    @en "Reset"
+    @fa "بازنشانی"
+    pub func Reset():
+        _encoder_reset(this.state)
+    end
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        _encoder_free(this.state)
+    end
+end
+
+func _set_frame(st &: _EncState, samples: int): bool:
+    unit := st.rate / 400
+    if unit == 0 or samples % unit != 0:
+        ret false
+    end
+    count := samples / unit
+    if count != 1 and count != 2 and count != 4 and count != 8 and count != 16 and count != 24:
+        ret false
+    end
+    st.frame = samples
+    ret true
+end
+
+func _toc(st &: _EncState, frame: int, band: int): int:
+    units := (frame * 400) / st.rate
+    stereo := st.coded == 2 ? 4 : 0
+    if st.mode == ModeSilk:
+        ret (band << 5) | ((units >= 24 ? 3 : units >> 3) << 3) | stereo
+    end
+    if st.mode == ModeHybrid:
+        ret 96 | ((band - 3) << 4) | ((units >> 3) << 3) | stereo
+    end
+    size := units >= 8 ? 3 : units >> 1
+    ret 128 | (_imax(0, band - 1) << 5) | (size << 3) | stereo
+end
+
+func _speech_rates(st &: _EncState, frame: int, want: int): f64:
+    frames := st.rate / frame
+    total := 8 * want * frames
+    joint := st.mode == ModeHybrid
+    mut gain := 1.0
+    st.silk.bitrate = total
+    if joint:
+        st.silk.bitrate = _joint_rate(st, total, st.band)
+        gain = 1.0 - _exp2(((st.silk.bitrate - total) as f64) * 0.0009765625)
+    end
+    st.silk.ms = (1000 * frame) / st.rate
+    mut highest := 16
+    mut rate := frames * st.most * 8
+    if frames > 50:
+        rate = (rate * 2) / 3
+    end
+    if not joint and rate < 8000:
+        highest = rate < 7000 ? 8 : 12
+    end
+    st.silk.want_fs = _imin(highest, st.band == 0 ? 8 : (st.band == 1 ? 12 : 16))
+    st.silk.least_fs = joint ? 16 : 8
+    st.silk.most_fs = highest
+    st.silk.steady = not st.vbr
+    mut room := (st.most - 1) * 8
+    if st.redundant and st.extra >= 2:
+        room -= st.extra * 8 + (joint ? 21 : 1)
+    end
+    if joint and not st.vbr:
+        room = _imin(room, (st.silk.bitrate * frame) / st.rate)
+    else joint:
+        room = (_joint_rate(st, (room * st.rate) / frame, st.band) * frame) / st.rate
+    end
+    st.silk.room = room
+    ret gain
+end
+
+func _words_fill(st &: _EncState, x: f64*, from: int, n: int):
+    repeat n in i:
+        st.words[i] = _near(math.Min(32767.0, math.Max(-32768.0, x[from + i] * 32768.0)))
+    end
+end
+
+func _speech_run(st &: _EncState, from: int, frame: int): int:
+    ch := st.channels
+    if st.prefill > 0:
+        hold := st.rate / 100
+        at := ch * (hold - st.rate / 250 - st.rate / 400)
+        _fade(st, st.delay, at, 0.0, 1.0, st.rate / 400)
+        _fill(st.delay, 0, at, 0.0)
+        _words_fill(st, st.delay, 0, hold * ch)
+        _silk_encode(st.silk, st.coder, st.coded, st.words, hold, st.prefill)
+        st.silk.can_switch = false
+    end
+    _words_fill(st, st.input, from, frame * ch)
+    size := _silk_encode(st.silk, st.coder, st.coded, st.words, frame, 0)
+    st.silk.can_switch = st.silk.ready and not st.partial
+    if size > 0 and st.silk.can_switch:
+        st.extra = _extra_bytes(st, st.rate / frame)
+        st.redundant = st.extra > 0
+        st.to_speech = false
+        st.switching = true
+    end
+    ret size
+end
+
+func _celt_setup(st &: _EncState, band: int):
+    st.celt.core.end_band = _BAND_STOP[band]
+    st.celt.core.coded = st.coded
+    st.celt.complexity = st.complexity
+    st.celt.loss = st.loss
+    st.celt.bitrate = -1
+    if st.mode == ModeSilk:
+        ret
+    end
+    st.celt.vbr = st.vbr and st.mode == ModeCelt
+    st.celt.plain = false
+    st.celt.force_intra = false
+    if st.vbr:
+        st.celt.constrained = st.mode == ModeCelt
+        st.celt.bitrate = st.mode == ModeCelt ? st.bps : st.bps - st.silk.bitrate
+    end
+end
+
+func _keep_delay(st &: _EncState, frame: int, early: int):
+    ch := st.channels
+    hold := st.rate / 100
+    if st.mode != ModeSilk and st.mode != st.prev_mode and st.prev_mode > 0:
+        _copy(st.delay, (hold - early - st.rate / 400) * ch, st.lead, 0, (st.rate / 400) * ch)
+    end
+    left := hold - frame - early
+    if left > 0:
+        _copy(st.delay, ch * frame, st.delay, 0, ch * left)
+        _copy(st.input, 0, st.delay, ch * left, ch * (frame + early))
+    else:
+        _copy(st.input, -left * ch, st.delay, 0, ch * hold)
+    end
+end
+
+func _put_change(st &: _EncState):
+    joint := st.mode == ModeHybrid
+    if st.mode == ModeCelt or _ec_tell(st.coder) + (joint ? 37 : 17) > 8 * (st.most - 1):
+        st.redundant = false
+    else:
+        if joint:
+            _ec_put_bit(st.coder, st.redundant, 12)
+        end
+        if st.redundant:
+            _ec_put_bit(st.coder, st.to_speech, 1)
+            room := (st.most - 1) - ((_ec_tell(st.coder) + (joint ? 18 : 7)) >> 3)
+            st.extra = _iclamp(_imin(room, st.extra), 2, 257)
+            if joint:
+                _ec_put_uint(st.coder, (st.extra - 2) as u32, 256 as u32)
+            end
+        end
+    end
+    if not st.redundant:
+        st.switching = false
+        st.extra = 0
+    end
+end
+
+func _celt_side(st &: _EncState, x: f64*, from: int, frame: int, buf: u8*, at: int, size: int): u32:
+    mut ec := _RangeCoder {}
+    _ec_enc_init(ec, buf, at, size)
+    _celt_encode(st.celt, st.work, ec, x, from, frame, size)
+    ret ec.rng
+end
+
+func _bridge_speech(st &: _EncState, at: int): u32:
+    st.celt.core.start = 0
+    st.celt.vbr = false
+    st.celt.bitrate = -1
+    range := _celt_side(st, st.input, 0, st.rate / 200, st.parts, at, st.extra)
+    _celt_enc_reset(st.celt)
+    ret range
+end
+
+func _bridge_celt(st &: _EncState, at: int, frame: int): u32:
+    ch := st.channels
+    _celt_enc_reset(st.celt)
+    st.celt.core.start = 0
+    st.celt.plain = true
+    st.celt.force_intra = true
+    st.celt.vbr = false
+    st.celt.bitrate = -1
+    half := st.rate / 200
+    _celt_side(st, st.input, ch * (frame - half - st.rate / 400), st.rate / 400, st.scrap, 0, 2)
+    ret _celt_side(st, st.input, ch * (frame - half), half, st.parts, at, st.extra)
+end
+
+func _celt_main(st &: _EncState, frame: int, dst: int, bytes: int): int:
+    if st.mode != st.prev_mode and st.prev_mode > 0:
+        _celt_enc_reset(st.celt)
+        _celt_side(st, st.lead, 0, st.rate / 400, st.scrap, 0, 2)
+        st.celt.plain = true
+        st.celt.force_intra = true
+    end
+    if _ec_tell(st.coder) > 8 * bytes:
+        ret 0
+    end
+    move := st.redundant and st.to_speech and st.mode == ModeHybrid and st.vbr
+    if move:
+        st.celt.bitrate = st.bps - st.silk.bitrate
+    end
+    st.celt.vbr = st.vbr
+    size := _celt_encode(st.celt, st.work, st.coder, st.input, 0, frame, bytes)
+    if move:
+        _bytes_copy(st.parts, dst + bytes, st.parts, dst + size, st.extra)
+    end
+    ret size
+end
+
+func _is_resting(st &: _EncState): bool:
+    if not st.rest or not st.still:
+        st.quiet = 0
+        ret false
+    end
+    st.quiet++
+    if st.quiet <= 10:
+        ret false
+    end
+    if st.quiet <= 30:
+        ret true
+    end
+    st.quiet = 10
+    ret false
+end
+
+func _code_begin(st &: _EncState, frame: int): int:
+    if st.switching:
+        st.redundant = true
+        st.to_speech = true
+        st.switching = false
+        st.prefill = 2
+    end
+    if st.mode == ModeCelt:
+        st.redundant = false
+    end
+    st.extra = 0
+    if st.redundant:
+        st.extra = _extra_bytes(st, st.rate / frame)
+        st.redundant = st.extra > 0
+    end
+    ret _imin(st.most - st.extra, (st.bps * (frame / (st.rate / 400))) / 3200) - 1
+end
+
+func _code_layers(st &: _EncState, frame: int, dst: int): int:
+    mut size := 0
+    mut bytes := (st.most - 1) - st.extra
+    if st.mode == ModeSilk:
+        size = (_ec_tell(st.coder) + 7) >> 3
+        _ec_done(st.coder)
+        bytes = size
+    else:
+        _ec_shrink(st.coder, bytes)
+    end
+    if st.mode == ModeHybrid:
+        kind := st.silk.mid.index[_I_KIND]
+        st.celt.voice = kind
+        st.celt.voice_offset = _QUANT_OFFSET[(kind >> 1) * 2 + st.silk.mid.index[_I_OFFSET]]
+    end
+    mut range := 0 as u32
+    if st.redundant and st.to_speech:
+        range = _bridge_speech(st, dst + bytes)
+    end
+    st.celt.core.start = st.mode == ModeCelt ? 0 : 17
+    if st.mode != ModeSilk:
+        size = _celt_main(st, frame, dst, bytes)
+    end
+    if st.redundant and not st.to_speech:
+        range = _bridge_celt(st, dst + (st.mode == ModeHybrid ? size : bytes), frame)
+    end
+    st.range = st.coder.rng ^ range
+    ret size
+end
+
+func _code_end(st &: _EncState, frame: int, dst: int, size: int, band: int): int:
+    st.parts[dst - 1] = _toc(st, frame, band) as u8
+    st.before = st.coded
+    st.first = false
+    if _is_resting(st):
+        if st.prev_mode == ModeCelt:
+            st.prev_mode = st.mode
+        end
+        st.range = 0 as u32
+        st.empty = true
+        ret 1
+    end
+    st.prev_mode = st.to_celt and st.redundant ? ModeCelt : st.mode
+    st.unjoined = st.to_celt and not st.redundant
+    mut bytes := size
+    if _ec_tell(st.coder) > (st.most - 1) * 8:
+        st.parts[dst] = 0 as u8
+        bytes = 1
+        st.range = 0 as u32
+    else st.mode == ModeSilk and not st.redundant:
+        until bytes > 2 and st.parts[dst + bytes - 1] == 0 as u8:
+            bytes--
+        end
+    end
+    ret bytes + 1 + st.extra
+end
+
+func _code_frame(st &: _EncState, at: int, frame: int, dst: int): int:
+    ch := st.channels
+    early := st.app == AppLowDelay ? 0 : st.rate / 250
+    want := _code_begin(st, frame)
+    st.empty = false
+    _ec_enc_init(st.coder, st.parts, dst + 1, st.most - 1)
+    _copy(st.delay, (st.rate / 100 - early) * ch, st.input, 0, early * ch)
+    _filter_input(st, at, early * ch, frame)
+    mut gain := 1.0
+    mut band := st.band
+    if st.mode != ModeCelt:
+        st.silk.loss = st.loss
+        st.silk.complexity = st.complexity
+        gain = _speech_rates(st, frame, want)
+        size := _speech_run(st, early * ch, frame)
+        if st.mode == ModeSilk:
+            band = (st.silk.fs - 8) / 4
+        end
+        if size == 0:
+            st.range = 0 as u32
+            st.parts[dst] = _toc(st, frame, band) as u8
+            st.empty = true
+            _keep_delay(st, frame, early)
+            ret 1
+        end
+    end
+    _celt_setup(st, band)
+    _keep_delay(st, frame, early)
+    if st.high < 1.0 or gain < 1.0:
+        _fade(st, st.input, 0, st.high, gain, frame)
+    end
+    st.high = gain
+    _narrow_stereo(st, frame)
+    _put_change(st)
+    size := _code_layers(st, frame, dst + 1)
+    ret _code_end(st, frame, dst + 1, size, band)
+end
+
+func _put_size(out: u8*, at: int, size: int): int:
+    if size < 252:
+        out[at] = size as u8
+        ret at + 1
+    end
+    first := 252 + (size & 3)
+    out[at] = first as u8
+    out[at + 1] = ((size - first) >> 2) as u8
+    ret at + 2
+end
+
+func _join(st &: _EncState, count: int, stride: int, target: int): int:
+    out := st.out
+    toc := (st.parts[0] as int) & 252
+    mut same := true
+    mut body := 0
+    repeat count in i:
+        st.sizes[i]--
+        body += st.sizes[i]
+        if st.sizes[i] != st.sizes[0]:
+            same = false
+        end
+    end
+    mut at := 1
+    mut plain := count + 1
+    if count == 2 and not same:
+        at = _put_size(out, at, st.sizes[0])
+        plain = 2
+    end
+    if count == 1:
+        plain = 0
+    else count == 2 and same:
+        plain = 1
+    end
+    if count > 2 or at + body < target:
+        mut head := 2
+        if not same:
+            repeat count - 1 in i:
+                head += st.sizes[i] < 252 ? 1 : 2
+            end
+        end
+        pad := _imax(0, target - head - body)
+        out[1] = (count | (same ? 0 : 128) | (pad > 0 ? 64 : 0)) as u8
+        at = 2
+        if pad > 0:
+            repeat (pad - 1) / 255:
+                out[at] = 255 as u8
+                at++
+            end
+            out[at] = ((pad - 1) % 255) as u8
+            at++
+        end
+        if not same:
+            repeat count - 1 in i:
+                at = _put_size(out, at, st.sizes[i])
+            end
+        end
+        plain = 3
+    end
+    out[0] = (toc | plain) as u8
+    repeat count in i:
+        _bytes_copy(st.parts, i * stride + 1, out, at, st.sizes[i])
+        at += st.sizes[i]
+    end
+    until at < target:
+        out[at] = 0 as u8
+        at++
+    end
+    ret at
+end
+
+func _encode_many(st &: _EncState, count: int): int:
+    short := st.frame / count
+    mut target := 0
+    mut room := 1276
+    if not st.vbr:
+        target = (st.bps * count) / 400
+        room = _imin(1276, 1 + (target - (count == 2 ? 3 : 2 * count)) / count)
+    end
+    to_celt := st.to_celt
+    mono := st.silk.mono
+    st.forced_mode = st.mode
+    st.forced_band = st.band
+    st.forced_coded = mono ? 1 : st.coded
+    if not mono:
+        st.before = st.coded
+    end
+    repeat count in i:
+        at := i * short * st.channels
+        st.silk.mono = false
+        st.partial = i < count - 1
+        if to_celt and i == count - 1:
+            st.forced_mode = ModeCelt
+        end
+        _decide(st, at, short, room)
+        st.sizes[i] = _code_frame(st, at, short, i * 1276)
+    end
+    st.forced_mode = 0
+    st.forced_band = -1
+    st.forced_coded = 0
+    st.silk.mono = mono
+    st.partial = false
+    ret _join(st, count, 1276, target)
+end
+
+func _encode_packet(st &: _EncState): int:
+    long := st.rate / 50
+    _decide(st, 0, st.frame, 1276)
+    if st.frame > long and st.mode != ModeSilk:
+        ret _encode_many(st, st.frame / long)
+    end
+    most := st.most
+    st.sizes[0] = _code_frame(st, 0, st.frame, 0)
+    if st.empty or st.vbr or st.sizes[0] == most:
+        _bytes_copy(st.parts, 0, st.out, 0, st.sizes[0])
+        ret st.sizes[0]
+    end
+    ret _join(st, 1, 1276, most)
+end
+
+func _encode_take(st &: _EncState, pcm: Vector<i16>, ok: bool): compress.ByteBuf:
+    mut b := compress.ByteBuf {}
+    if ok:
+        repeat st.frame * st.channels in i:
+            st.pcm[i] = (pcm[i] as f64) / 32768.0
+        end
+        size := _encode_packet(st)
+        b = compress.NewByteBufCap(size)
+        compress.BufPushBytes(b, st.out as void*, size)
+    end
+    ret b
+end
+
+@en "NewEncoder"
+@fa "کدگذار نو"
+pub func NewEncoder(rate: int, channels: int): Encoder:
+    mut e := Encoder {}
+    known := rate == 8000 or rate == 12000 or rate == 16000 or rate == 24000 or rate == 48000
+    if known and (channels == 1 or channels == 2):
+        e.rate = rate
+        e.channels = channels
+        _encoder_init(e.state, rate, channels)
+    end
+    ret e
+end

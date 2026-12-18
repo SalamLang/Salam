@@ -14,6 +14,8 @@ include lp "../langpack.salam"
 
 mut g_lay_sp_comps := Vector {} as Vector<str>
 mut g_lay_known_comps := Vector {} as Vector<str>
+mut g_lay_res_comps := Vector {} as Vector<str>
+mut g_lay_res_on := false
 
 mut g_lay_pkg_names := Vector {} as Vector<str>
 
@@ -32,6 +34,7 @@ mut g_lay_sp_reported := Vector {} as Vector<str>
 mut g_lay_locals := Vector {} as Vector<str>
 
 mut g_lay_bare_seen := HashMap {} as HashMap<str, bool>
+mut g_lay_bare_defer := Vector {} as Vector<int>
 
 mut g_lay_check_bodies := false
 
@@ -183,7 +186,7 @@ func lay_localize_attr(a &: at.Ast, attr: int):
     if sa.ok and not StyleAttrIsEvent(a, attr):
         states := [
             "", "hover_", "focus_", "focus_within_", "active_", "disabled_", "checked_", "invalid_",
-            "placeholder_", "selection_", "focus_visible_"
+            "placeholder_", "selection_", "focus_visible_", "open_"
         ]
         rels := ["", "group_", "peer_"]
         canon := rels[sa.rel] + states[sa.state] + style.PropName(sa.prop)
@@ -231,8 +234,23 @@ func lay_localize_attr(a &: at.Ast, attr: int):
     end
 end
 
+func lay_elem_attr_keyed(a &: at.Ast, el: int, key: str): int:
+    exact := lay_elem_attr(a, el, key)
+    if exact != 0:
+        ret exact
+    end
+    repeat at.ChildCount(a, el) in i:
+        cid := at.Child(a, el, i)
+        c := at.Get(a, cid)
+        if c.kind == at.AST_LAYOUT_ATTR and str.Equals(lay_attr_key_exact(c.name), key):
+            ret cid
+        end
+    end
+    ret 0
+end
+
 func lay_when_ok(a &: at.Ast, el: int, e: LayElem): bool:
-    aid := lay_elem_attr(a, el, e.when_attr)
+    aid := lay_elem_attr_keyed(a, el, e.when_attr)
     if aid == 0:
         ret false
     end
@@ -388,7 +406,10 @@ func lay_resolve_walk(a &: at.Ast, nid: int, stack &: Vector<int>):
                 lay_localize_attr(a, gid)
             end
         end
-        ei := lay_resolve_elem(a, cid, stack)
+        mut ei := -1
+        if not lay_res_is_comp(at.Get(a, cid).name):
+            ei = lay_resolve_elem(a, cid, stack)
+        end
         if ei >= 0:
             repeat own_ids.Len() in oi:
                 ogid := own_ids.Get(oi)
@@ -416,11 +437,36 @@ func lay_resolve_walk(a &: at.Ast, nid: int, stack &: Vector<int>):
     end
 end
 
+func lay_res_is_comp(name: str): bool:
+    each c in g_lay_res_comps:
+        if str.Equals(c, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lay_res_collect_comps(a &: at.Ast):
+    g_lay_res_comps.Clear()
+    if not g_lay_res_on:
+        ret
+    end
+    repeat at.Count(a) in i:
+        if at.KindOf(a, i) == at.AST_LAYOUT_COMPONENT:
+            g_lay_res_comps.Push(at.Get(a, i).name)
+        end
+    end
+    each kn in g_lay_known_comps:
+        g_lay_res_comps.Push(kn)
+    end
+end
+
 func layout_resolve(a &: at.Ast, lb: int):
     if lb == 0:
         ret
     end
     lay_ensure()
+    lay_res_collect_comps(a)
     mut stack := Vector {} as Vector<int>
     defer stack.Free()
     stack.Push(lay_elem_by_key("page"))
@@ -452,7 +498,7 @@ func lay_official_attr(name: str): str:
     end
     states := [
         "", "hover ", "focus ", "focus within ", "active ", "disabled ", "checked ", "invalid ",
-        "placeholder ", "selection ", "focus visible "
+        "placeholder ", "selection ", "focus visible ", "open "
     ]
     rels := ["", "group ", "peer "]
     official := rels[rel] + states[st] + base
@@ -1306,7 +1352,8 @@ func lay_bare_value_walk(s &: Sema, a &: at.Ast, nid: int):
     end
     n := at.Get(a, nid)
     if n.kind == at.AST_IDENTIFIER:
-        if scope_lookup(s, s.cur, n.name) <= 0 and not lay_is_local(n.name):
+        if scope_lookup(s, s.cur, n.name) <= 0 and not lay_is_local(n.name) and
+            const_lookup(n.name) < 0:
             lay_bare_value_report(s, a, nid, n.name)
         end
         ret
@@ -1329,6 +1376,35 @@ func lay_bare_value_walk(s &: Sema, a &: at.Ast, nid: int):
         lay_bare_value_walk(s, a, n.b)
         lay_bare_value_walk(s, a, n.c)
     end
+end
+
+func lay_bare_literal_walk(s &: Sema, a &: at.Ast, nid: int):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LITERAL:
+        if n.value_kind == tok.TV_STRING and not n.synthetic and str.StartsWith(
+            n.value_str, "#"
+        ) and str.Len(n.src_file) > 0 and lay_source_is(a, nid, n.src_file, n.value_str):
+            saved := s.file
+            s.file = n.src_file
+            lay_bare_value_report(s, a, nid, n.value_str)
+            s.file = saved
+        end
+        ret
+    end
+    if n.kind == at.AST_TERNARY:
+        lay_bare_literal_walk(s, a, n.b)
+        lay_bare_literal_walk(s, a, n.c)
+    end
+end
+
+func lay_bare_flush(s &: Sema, a &: at.Ast):
+    repeat g_lay_bare_defer.Len() in i:
+        lay_bare_literal_walk(s, a, g_lay_bare_defer.Get(i))
+    end
+    g_lay_bare_defer.Clear()
 end
 
 func lay_null_attr(s &: Sema, a &: at.Ast, aid: int, ei: int, name: str): bool:
@@ -1710,6 +1786,16 @@ func lay_check_attrs_in(s &: Sema, a &: at.Ast, el: int, ei: int, ck &: LayCheck
         if str.Len(key) == 0:
             key = name
         end
+        if str.Equals(key, "inline_style"):
+            swarn(
+                s,
+                380,
+                span_of(a, aid),
+                i18.Tr(
+                    "'inline style' is raw CSS and is deprecated; write style attributes on the element (page styles, states and 'if' conditions cover it)"
+                )
+            )
+        end
         pl := lay_pseudo_prefix_len(name)
         mut ai := lay_attr_for(ei, key)
         mut pseudo_content := false
@@ -1893,6 +1979,16 @@ func lay_check_attrs_in(s &: Sema, a &: at.Ast, el: int, ei: int, ck &: LayCheck
             end
             refs.Free()
         end
+    end
+    if str.Equals(e.generator, "global"):
+        swarn(
+            s,
+            380,
+            span_of(a, el),
+            i18.Tr(
+                "'global:' is raw CSS and is deprecated; write style attributes on the elements (states such as 'group hover' and 'open' cover descendant rules)"
+            )
+        )
     end
     if str.Len(klass) > 0 and decls.Len() > 0 and not str.Equals(
         e.generator, "media"
@@ -3054,6 +3150,7 @@ func lay_check_body_names(s &: Sema, a &: at.Ast, nid: int, ck &: LayCheck):
 end
 
 func sema_check_layout_component(s &: Sema, a &: at.Ast, nid: int):
+    lay_bare_flush(s, a)
     if at.KindOf(a, nid) == at.AST_LAYOUT_COMPONENT:
         lay_check_pascal_name(s, a, nid)
     end
@@ -3204,6 +3301,7 @@ func sema_check_layout(s &: Sema, a &: at.Ast, nid: int, _parent: str):
         ret
     end
     lay_ensure()
+    lay_bare_flush(s, a)
     s.has_layout_block = true
     lg.Log(
         s.log, lg.PH_SEMANTIC, lg.LOG_DEBUG, i18.Tr("validating page block")
@@ -3432,6 +3530,12 @@ func lay_check_control_in(s &: Sema, a &: at.Ast, nid: int, ck &: LayCheck):
     end
 end
 
+pub func LayoutBareDefer(nid: int):
+    if nid != 0:
+        g_lay_bare_defer.Push(nid)
+    end
+end
+
 pub func LayoutNumUnit(lexeme: str): str:
     n := str.Len(lexeme)
     if n > 2 and byte_at(lexeme, n - 2) == 217 and byte_at(lexeme, n - 1) == 170:
@@ -3582,6 +3686,15 @@ pub func LayoutLooseAttrHelp(name: str): str:
         i18.Tr("put it inside an element, for example 'box: %s = ... end'"),
         co.ArgStr(str.Replace(name, "_", " "))
     )
+end
+
+pub func LayoutKnowsComponent(name: str): bool:
+    each kn in g_lay_known_comps:
+        if str.Equals(kn, name):
+            ret true
+        end
+    end
+    ret false
 end
 
 pub func LayoutCheckComponentBodies(all_known: bool):

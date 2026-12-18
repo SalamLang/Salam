@@ -1,0 +1,843 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "net/webrtc/sdp"
+@fa "اس دی پی"
+package sdp
+
+import mem
+import str
+import crypto
+
+const _MAX_TEXT := 1048576
+const _MAX_MEDIA := 1024
+const _MAX_FEEDBACK := 64
+const _CR := 13
+const _LF := 10
+const _SPACE := 32
+
+@en "MEDIA_PROTOCOL"
+@fa "پروتکل رسانه"
+pub const MEDIA_PROTOCOL := "UDP/TLS/RTP/SAVPF"
+
+@en "DATA_PROTOCOL"
+@fa "پروتکل داده"
+pub const DATA_PROTOCOL := "UDP/DTLS/SCTP"
+
+@en "Attribute"
+@fa "ویژگی"
+pub struct Attribute:
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "value"
+    @fa "مقدار"
+    pub value: str = ""
+end
+
+@en "Attributes"
+@fa "ویژگی‌ها"
+pub struct Attributes:
+    @en "items"
+    @fa "فهرست"
+    pub items: Vector<Attribute> = Vector {}
+    pub _own: Vector<i64> = Vector {}
+
+    @en "Has"
+    @fa "دارد"
+    pub func Has(name: str): bool:
+        ret _find(this.items, name) >= 0
+    end
+
+    @en "Value"
+    @fa "مقدار ویژگی"
+    pub func Value(name: str): str:
+        at := _find(this.items, name)
+        ret at < 0 ? "" : this.items.Get(at).value
+    end
+
+    @en "All"
+    @fa "همه مقدارها"
+    pub func All(name: str): Vector<str>:
+        mut out := Vector {} as Vector<str>
+        each a in this.items:
+            if a.name == name:
+                out.Push(a.value)
+            end
+        end
+        ret out
+    end
+
+    @en "Add"
+    @fa "افزودن"
+    pub func Add(name: str, value: str):
+        this.items.Push(Attribute {
+            name = _keep(this._own, name, 0, name.Len()),
+            value = _keep(this._own, value, 0, value.Len())
+        })
+    end
+
+    @en "Set"
+    @fa "تنظیم"
+    pub func Set(name: str, value: str):
+        at := _find(this.items, name)
+        if at < 0:
+            this.Add(name, value)
+            ret
+        end
+        mut item := this.items.Get(at)
+        item.value = _keep(this._own, value, 0, value.Len())
+        this.items.Set(at, item)
+    end
+
+    @en "Remove"
+    @fa "حذف"
+    pub func Remove(name: str):
+        mut i := 0
+        until i < this.items.Len():
+            if this.items.Get(i).name == name:
+                this.items.RemoveAt(i)
+            else:
+                i++
+            end
+        end
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        _drop(this._own)
+        this.items.Free()
+    end
+end
+
+@en "Media"
+@fa "رسانه"
+pub struct Media:
+    @en "kind"
+    @fa "نوع"
+    pub kind: str = ""
+    @en "port"
+    @fa "درگاه"
+    pub port: int = 9
+    @en "protocol"
+    @fa "پروتکل"
+    pub protocol: str = MEDIA_PROTOCOL
+    @en "formats"
+    @fa "قالب ها"
+    pub formats: Vector<str> = Vector {}
+    @en "connection"
+    @fa "اتصال"
+    pub connection: str = ""
+    @en "bandwidth"
+    @fa "پهنای باند"
+    pub bandwidth: Vector<str> = Vector {}
+    @en "attributes"
+    @fa "ویژگی های رسانه"
+    pub attributes: Attributes = Attributes {}
+
+    @en "Mid"
+    @fa "شناسه رسانه"
+    pub func Mid(): str:
+        ret this.attributes.Value("mid")
+    end
+
+    @en "SctpPort"
+    @fa "درگاه اس سی تی پی"
+    pub func SctpPort(): int:
+        n := _number(this.attributes.Value("sctp-port"), 65535)
+        ret n < 0 ? 0 : n as int
+    end
+
+    @en "Codecs"
+    @fa "رمزگذارها"
+    pub func Codecs(): Vector<Codec> throw:
+        mut out := Vector {} as Vector<Codec>
+        if not _is_rtp(this.protocol):
+            ret out
+        end
+        try:
+            repeat this.formats.Len() in i:
+                try _add_codec(out, this.attributes.items, this.formats.Get(i))
+            end
+        catch e:
+            FreeCodecs(out)
+            throw e
+        end
+        ret out
+    end
+
+    @en "AddCodec"
+    @fa "افزودن رمزگذار"
+    pub func AddCodec(codec: Codec):
+        payload := str.FromInt(codec.payload as i64)
+        this.formats.Push(_keep(this.attributes._own, payload, 0, payload.Len()))
+        mut map := payload + " " + codec.name + "/" + codec.clock_rate
+        if codec.channels > 1:
+            map += "/" + codec.channels
+        end
+        this.attributes.Add("rtpmap", map)
+        each f in codec.feedback:
+            this.attributes.Add("rtcp-fb", payload + " " + f)
+        end
+        if codec.params != "":
+            this.attributes.Add("fmtp", payload + " " + codec.params)
+        end
+    end
+
+    @en "Extensions"
+    @fa "افزونه ها"
+    pub func Extensions(): Vector<Extension> throw:
+        mut out := Vector {} as Vector<Extension>
+        try:
+            each a in this.attributes.items:
+                if a.name == "extmap":
+                    out.Push(try _read_extension(a.value))
+                end
+            end
+        catch e:
+            FreeExtensions(out)
+            throw e
+        end
+        ret out
+    end
+
+    @en "AddExtension"
+    @fa "افزودن افزونه"
+    pub func AddExtension(extension: Extension):
+        mut line := str.FromInt(extension.id as i64)
+        if extension.direction != "":
+            line += "/" + extension.direction
+        end
+        this.attributes.Add("extmap", line + " " + extension.uri)
+    end
+
+    @en "Candidates"
+    @fa "نامزدها"
+    pub func Candidates(): Vector<Candidate> throw:
+        mut out := Vector {} as Vector<Candidate>
+        try:
+            each a in this.attributes.items:
+                if a.name == "candidate":
+                    out.Push(try _read_candidate(a.value, 0))
+                end
+            end
+        catch e:
+            FreeCandidates(out)
+            throw e
+        end
+        ret out
+    end
+
+    @en "AddCandidate"
+    @fa "افزودن نامزد"
+    pub func AddCandidate(candidate: Candidate):
+        line := _candidate_text(candidate, "")
+        this.attributes.Add("candidate", line)
+        mem.Free(line as void*)
+    end
+
+    @en "GetMsid"
+    @fa "گرفتن شناسه جریان"
+    pub func GetMsid(): Msid:
+        mut out := Msid {}
+        value := this.attributes.Value("msid")
+        at := _index(value, _SPACE, 0)
+        out.stream = _keep(out._own, value, 0, at)
+        out.track = _keep(out._own, value, at + 1, value.Len())
+        ret out
+    end
+
+    @en "SetTransport"
+    @fa "تنظیم انتقال"
+    pub func SetTransport(transport: Transport):
+        this.attributes.Set("ice-ufrag", transport.ufrag)
+        this.attributes.Set("ice-pwd", transport.password)
+        this.attributes.Remove("fingerprint")
+        each f in transport.fingerprints:
+            digest := f.Text()
+            this.attributes.Add("fingerprint", f.hash + " " + digest)
+            mem.Free(digest as void*)
+        end
+        if transport.setup != "":
+            this.attributes.Set("setup", transport.setup)
+        end
+        if transport.rtcp_mux:
+            this.attributes.Set("rtcp-mux", "")
+        else:
+            this.attributes.Remove("rtcp-mux")
+        end
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        this.formats.Free()
+        this.bandwidth.Free()
+        this.attributes.Free()
+    end
+end
+
+@en "Session"
+@fa "نشست"
+pub struct Session:
+    @en "user"
+    @fa "کاربر"
+    pub user: str = "-"
+    @en "id"
+    @fa "شناسه"
+    pub id: u64 = 0 as u64
+    @en "revision"
+    @fa "ویرایش"
+    pub revision: u64 = 1 as u64
+    @en "address"
+    @fa "نشانی"
+    pub address: str = "127.0.0.1"
+    @en "name"
+    @fa "نام نشست"
+    pub name: str = "-"
+    @en "connection"
+    @fa "اتصال"
+    pub connection: str = ""
+    @en "bandwidth"
+    @fa "پهنای باند"
+    pub bandwidth: Vector<str> = Vector {}
+    @en "attributes"
+    @fa "ویژگی های نشست"
+    pub attributes: Attributes = Attributes {}
+    @en "media"
+    @fa "رسانه ها"
+    pub media: Vector<Media> = Vector {}
+    pub _text: void* = null
+
+    @en "Find"
+    @fa "یافتن"
+    pub func Find(mid: str): int:
+        repeat this.media.Len() in i:
+            m := this.media.Get(i)
+            if m.attributes.Has("mid") and m.Mid() == mid:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    @en "Bundle"
+    @fa "دسته"
+    pub func Bundle(): Vector<int>:
+        mut out := Vector {} as Vector<int>
+        each a in this.attributes.items:
+            if a.name == "group" and a.value.StartsWith("BUNDLE "):
+                _read_group(this.media, a.value, out)
+                break
+            end
+        end
+        ret out
+    end
+
+    @en "SetBundle"
+    @fa "تنظیم دسته"
+    pub func SetBundle(sections: Vector<int>):
+        mut line := "BUNDLE"
+        each i in sections:
+            line += " " + this.media.Get(i).Mid()
+        end
+        this.attributes.Set("group", line)
+    end
+
+    @en "Direction"
+    @fa "جهت"
+    pub func Direction(section: int): str:
+        own := _direction(this.media.Get(section).attributes.items)
+        if own != "":
+            ret own
+        end
+        shared := _direction(this.attributes.items)
+        ret shared == "" ? "sendrecv" : shared
+    end
+
+    @en "GetTransport"
+    @fa "گرفتن انتقال"
+    pub func GetTransport(section: int): Transport throw:
+        own := this.media.Get(section).attributes.items
+        mut first := own
+        mut group := this.Bundle()
+        if group.Len() > 0 and _holds(group, section):
+            first = this.media.Get(group.Get(0)).attributes.items
+        end
+        group.Free()
+        ret try _read_transport(own, this.attributes.items, first)
+    end
+
+    @en "Text"
+    @fa "متن"
+    pub func Text(): str throw:
+        mut sb := str.NewBuilder()
+        str.BufAppend(sb, "v=0\r\no=")
+        str.BufAppend(sb, this.user)
+        str.BufAppend(sb, " " + this.id + " " + this.revision)
+        str.BufAppend(sb, _index(this.address, 58, 0) < this.address.Len() ? " IN IP6 " : " IN IP4 ")
+        str.BufAppend(sb, this.address)
+        _line(sb, "\r\ns=", this.name)
+        mut lines := 3
+        _shared(sb, this.connection, this.bandwidth, lines)
+        _line(sb, "t=", "0 0")
+        lines++
+        _attributes(sb, this.attributes.items, lines)
+        each m in this.media:
+            str.BufAppend(sb, "m=" + m.kind + " " + m.port + " " + m.protocol)
+            each f in m.formats:
+                str.BufAppend(sb, " ")
+                str.BufAppend(sb, f)
+            end
+            _line(sb, "", "")
+            lines++
+            _shared(sb, m.connection, m.bandwidth, lines)
+            _attributes(sb, m.attributes.items, lines)
+        end
+        out := str.BufStr(sb)
+        str.BufFree(sb)
+        if _line_count(out) != lines:
+            mem.Free(out as void*)
+            throw Error.New(ErrorKind.InvalidArgument, "a value contains a line break")
+        end
+        ret out
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        repeat this.media.Len() in i:
+            this.media.Ref(i).Free()
+        end
+        this.media.Free()
+        this.bandwidth.Free()
+        this.attributes.Free()
+        mem.Free(this._text)
+        this._text = null
+    end
+end
+
+func _fail(why: str, line: int): Error:
+    mut e := Error.New(ErrorKind.Syntax, why)
+    e.line = line
+    ret e
+end
+
+func _find(items: Vector<Attribute>, name: str): int:
+    repeat items.Len() in i:
+        if items.Get(i).name == name:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _keep(own &: Vector<i64>, text: str, from: int, stop: int): str:
+    n := (stop < text.Len() ? stop : text.Len()) - from
+    if n <= 0:
+        ret ""
+    end
+    p := mem.AllocateZeroed((n + 1) as u64)
+    mem.Copy(p, ((text as void* as i64) + (from as i64)) as void*, n as u64)
+    own.Push(p as i64)
+    ret p as str
+end
+
+func _drop(own &: Vector<i64>):
+    each p in own:
+        mem.Free(p as void*)
+    end
+    own.Free()
+end
+
+func _index_in(s: str, c: int, from: int, stop: int): int:
+    p := s as void* as u8*
+    mut i := from
+    until i < stop:
+        if (p[i] as int) == c:
+            ret i
+        end
+        i++
+    end
+    ret stop
+end
+
+func _index(s: str, c: int, from: int): int:
+    ret _index_in(s, c, from, s.Len())
+end
+
+func _number_in(s: str, from: int, stop: int, max: i64): i64:
+    if stop <= from or stop - from > 19:
+        ret -1
+    end
+    p := s as void* as u8*
+    mut out := 0 as i64
+    mut i := from
+    until i < stop:
+        d := (p[i] as int) - 48
+        if d < 0 or d > 9:
+            ret -1
+        end
+        if out > (9223372036854775807 as i64 - (d as i64)) / 10:
+            ret -1
+        end
+        out = out * 10 + (d as i64)
+        i++
+    end
+    ret out > max ? -1 as i64 : out
+end
+
+func _number(s: str, max: i64): i64:
+    ret _number_in(s, 0, s.Len(), max)
+end
+
+func _is_rtp(protocol: str): bool:
+    ret str.Contains(protocol, "RTP/")
+end
+
+func _holds(list: Vector<int>, x: int): bool:
+    each i in list:
+        if i == x:
+            ret true
+        end
+    end
+    ret false
+end
+
+func _direction(items: Vector<Attribute>): str:
+    each a in items:
+        switch a.name:
+            "sendrecv", "sendonly", "recvonly", "inactive": ret a.name end
+        end
+    end
+    ret ""
+end
+
+func _read_group(media: Vector<Media>, value: str, out &: Vector<int>):
+    if media.Len() == 0:
+        ret
+    end
+    n := value.Len()
+    mut first := HashMap {} as HashMap<str, int>
+    mut next := Vector {} as Vector<int>
+    repeat media.Len():
+        next.Push(-1)
+    end
+    repeat media.Len() - 1 to 0 in i:
+        mid := media.Get(i).Mid()
+        next.Set(i, first.GetOr(mid, -1))
+        first.Put(mid, i)
+    end
+    mut at := 7
+    until at < n:
+        stop := _index_in(value, _SPACE, at, n)
+        if stop > at:
+            name := value.Substr(at, stop - at)
+            found := first.GetOr(name, -1)
+            mem.Free(name as void*)
+            if found >= 0:
+                out.Push(found)
+                first.Put(media.Get(found).Mid(), next.Get(found))
+            end
+        end
+        at = stop + 1
+    end
+    first.Free()
+    next.Free()
+end
+
+func _same_piece(s: str, from: int, stop: int, want: str): bool:
+    if want == "" or stop - from != want.Len():
+        ret false
+    end
+    repeat want.Len() in i:
+        if s[from + i] != want[i]:
+            ret false
+        end
+    end
+    ret true
+end
+
+func _line(sb &: str.StringBuilder, head: str, value: str):
+    str.BufAppend(sb, head)
+    str.BufAppend(sb, value)
+    str.BufAppend(sb, "\r\n")
+end
+
+func _shared(sb &: str.StringBuilder, connection: str, bandwidth: Vector<str>, lines &: int):
+    if connection != "":
+        _line(sb, "c=", connection)
+        lines++
+    end
+    each b in bandwidth:
+        _line(sb, "b=", b)
+        lines++
+    end
+end
+
+func _attributes(sb &: str.StringBuilder, items: Vector<Attribute>, lines &: int):
+    each a in items:
+        str.BufAppend(sb, "a=")
+        str.BufAppend(sb, a.name)
+        _line(sb, a.value == "" ? "" : ":", a.value)
+        lines++
+    end
+end
+
+func _line_count(s: str): int:
+    p := s as void* as u8*
+    mut lf := 0
+    mut cr := 0
+    repeat s.Len() in i:
+        if (p[i] as int) == _LF:
+            lf++
+        else (p[i] as int) == _CR:
+            cr++
+        end
+    end
+    ret lf == cr ? lf : -1
+end
+
+func _at(p: u8*, i: int): str:
+    ret ((p as i64) + (i as i64)) as void* as str
+end
+
+func _cut(p: u8*, from &: int, stop: int, separator: int): str:
+    start := from
+    if start >= stop:
+        ret _at(p, stop)
+    end
+    mut i := from
+    until i < stop and (p[i] as int) != separator:
+        i++
+    end
+    if i < stop:
+        p[i] = 0 as u8
+    end
+    from = i + 1
+    ret _at(p, start)
+end
+
+func _read_origin(s &: Session, p: u8*, from: int, stop: int, line: int) throw:
+    mut at := from
+    s.user = _cut(p, at, stop, _SPACE)
+    id := _number(_cut(p, at, stop, _SPACE), 9223372036854775807 as i64)
+    revision := _number(_cut(p, at, stop, _SPACE), 9223372036854775807 as i64)
+    if at >= stop or id < 0 or revision < 0 or s.user == "":
+        throw _fail("the o= line is malformed", line)
+    end
+    s.id = id as u64
+    s.revision = revision as u64
+    net := _cut(p, at, stop, _SPACE)
+    kind := at < stop ? _cut(p, at, stop, _SPACE) : ""
+    if net == "" or kind == "" or at >= stop:
+        throw _fail("the o= line is malformed", line)
+    end
+    s.address = _at(p, at)
+    if _index(s.address, _SPACE, 0) < s.address.Len():
+        throw _fail("the o= line is malformed", line)
+    end
+end
+
+func _read_media(p: u8*, from: int, stop: int, line: int): Media throw:
+    mut m := Media {}
+    mut at := from
+    m.kind = _cut(p, at, stop, _SPACE)
+    port := at < stop ? _cut(p, at, stop, _SPACE) : ""
+    protocol := at < stop ? _cut(p, at, stop, _SPACE) : ""
+    slash := _index(port, 47, 0)
+    number := _number_in(port, 0, slash, 65535)
+    if m.kind == "" or protocol == "" or number < 0 or at >= stop:
+        throw _fail("the m= line is malformed", line)
+    end
+    if slash < port.Len() and _number_in(port, slash + 1, port.Len(), 65535) < 1:
+        throw _fail("the m= line is malformed", line)
+    end
+    m.port = number as int
+    m.protocol = protocol
+    until at < stop:
+        format := _cut(p, at, stop, _SPACE)
+        if format == "":
+            m.formats.Free()
+            throw _fail("the m= line is malformed", line)
+        end
+        m.formats.Push(format)
+    end
+    ret m
+end
+
+func _read_attribute(p: u8*, from: int, stop: int, line: int): Attribute throw:
+    mut at := from
+    name := _cut(p, at, stop, 58)
+    if name == "":
+        throw _fail("an a= line has no name", line)
+    end
+    ret Attribute { name = name, value = at < stop ? _at(p, at) : "" }
+end
+
+func _check_connection(value: str, line: int) throw:
+    one := _index(value, _SPACE, 0)
+    two := _index(value, _SPACE, one + 1)
+    if one == 0 or two <= one + 1 or two + 1 >= value.Len() or _index(
+        value, _SPACE, two + 1
+    ) < value.Len():
+        throw _fail("a c= line is malformed", line)
+    end
+end
+
+func _check_bandwidth(value: str, line: int) throw:
+    colon := _index(value, 58, 0)
+    if colon == 0 or _number_in(value, colon + 1, value.Len(), 9223372036854775807 as i64) < 0:
+        throw _fail("a b= line is malformed", line)
+    end
+end
+
+func _read_line(s &: Session, p: u8*, from: int, stop: int, line: int) throw:
+    if stop - from < 2 or (p[from + 1] as int) != 61:
+        throw _fail("a line does not start with a letter and '='", line)
+    end
+    letter := p[from] as char
+    at := from + 2
+    if line == 1 and (letter != 'v' or _at(p, at) != "0"):
+        throw _fail("the description does not start with v=0", line)
+    end
+    if (line == 2 and letter != 'o') or (line == 3 and letter != 's'):
+        throw _fail("the o= and s= lines are not where they must be", line)
+    end
+    inside := s.media.Len() > 0
+    current := inside ? s.media.Ref(s.media.Len() - 1) : null as Media*
+    switch letter:
+        'v', 'o', 's':
+            if line > 3:
+                throw _fail("a v=, o= or s= line appears twice", line)
+            end
+            if line == 2:
+                try _read_origin(s, p, at, stop, line)
+            else line == 3:
+                s.name = _at(p, at)
+            end
+            break
+        end
+        'm':
+            if s.media.Len() >= _MAX_MEDIA:
+                throw _fail("there are more than 1024 m= lines", line)
+            end
+            s.media.Push(try _read_media(p, at, stop, line))
+            break
+        end
+        'c':
+            try _check_connection(_at(p, at), line)
+            if current != null:
+                current.connection = _at(p, at)
+            else:
+                s.connection = _at(p, at)
+            end
+            break
+        end
+        'b':
+            try _check_bandwidth(_at(p, at), line)
+            if current != null:
+                current.bandwidth.Push(_at(p, at))
+            else:
+                s.bandwidth.Push(_at(p, at))
+            end
+            break
+        end
+        'a':
+            a := try _read_attribute(p, at, stop, line)
+            if current != null:
+                current.attributes.items.Push(a)
+            else:
+                s.attributes.items.Push(a)
+            end
+            break
+        end
+        'i', 'k': break end
+        'u', 'e', 'p', 't', 'r', 'z':
+            if current != null:
+                throw _fail("a session line follows an m= line", line)
+            end
+            break
+        end
+        else: throw _fail("a line has an unknown letter", line) end
+    end
+end
+
+func _read_lines(s &: Session, p: u8*, n: int) throw:
+    mut at := 0
+    mut line := 0
+    until at < n:
+        line++
+        mut stop := at
+        until stop < n and (p[stop] as int) != _LF and (p[stop] as int) != _CR:
+            stop++
+        end
+        mut next := stop + 1
+        if stop < n and (p[stop] as int) == _CR:
+            if next >= n or (p[next] as int) != _LF:
+                throw _fail("a carriage return is not followed by a line feed", line)
+            end
+            next++
+        end
+        if stop < n:
+            p[stop] = 0 as u8
+        end
+        try _read_line(s, p, at, stop, line)
+        at = next
+    end
+    if line < 3:
+        throw _fail("the description has no v=, o= and s= lines", line)
+    end
+end
+
+@en "Parse"
+@fa "تجزیه"
+pub func Parse(text: str): Session throw:
+    n := text.Len()
+    if n > _MAX_TEXT:
+        throw Error.New(ErrorKind.OutOfRange, "the description is longer than 1 MiB")
+    end
+    mut s := Session { _text = mem.AllocateZeroed((n + 1) as u64) }
+    mem.Copy(s._text, text as void*, n as u64)
+    try:
+        try _read_lines(s, s._text as u8*, n)
+    catch e:
+        s.Free()
+        throw e
+    end
+    ret s
+end
+
+@en "NewSession"
+@fa "نشست تازه"
+pub func NewSession(): Session:
+    mut s := Session {}
+    p := mem.AllocateZeroed(8 as u64)
+    crypto.RandomBytes(p, 8)
+    s.id = (p as u64*)[0] >> (1 as u64)
+    mem.Free(p)
+    ret s
+end
+
+@en "NewMedia"
+@fa "رسانه تازه"
+pub func NewMedia(kind: str, mid: str): Media:
+    mut m := Media { kind = kind, connection = "IN IP4 0.0.0.0" }
+    if kind == "application":
+        m.protocol = DATA_PROTOCOL
+        m.formats.Push("webrtc-datachannel")
+    end
+    m.attributes.Add("mid", mid)
+    ret m
+end

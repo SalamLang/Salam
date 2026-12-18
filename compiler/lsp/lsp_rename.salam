@@ -15,12 +15,19 @@ package lsp
 
 import str
 import io
+import os
 import encoding.value
 
 include co "../sal_core.salam"
 include i18 "../i18n.salam"
+include sm "../semantic/semantic.salam"
+include pth "../sal_path.salam"
 
 const RN_MAX_CHECKED := 8
+
+const RN_MAX_SEARCHED := 40
+
+const RN_MAX_SCANNED := 20000
 
 struct RnEdit:
     pub uri: str = ""
@@ -270,4 +277,115 @@ func rename_problem(key: str, newname: str, edits &: Vector<RnEdit>): str:
         end
     end
     ret ""
+end
+
+func rn_mentions(text: str, name: str): bool:
+    n := str.Len(text)
+    mut from := 0
+    until true:
+        hit := str.IndexFrom(text, name, from)
+        if hit < 0:
+            ret false
+        end
+        end_ := hit + str.Len(name)
+        if (hit == 0 or not is_ident_byte(byte_at(text, hit - 1))) and
+            (end_ >= n or not is_ident_byte(byte_at(text, end_))):
+            ret true
+        end
+        from = end_
+    end
+end
+
+func rn_local_only(snap: value.Value, decl: int): bool:
+    dv := decl_at(snap, decl)
+    if vint(dv, "kind", 0) != sm.SYM_VAR:
+        ret false
+    end
+    globals := obj(snap, "globals")
+    if not value.IsArray(globals):
+        ret false
+    end
+    repeat value.ArrayLen(globals) in i:
+        if arr_int(globals, i) == decl:
+            ret false
+        end
+    end
+    ret true
+end
+
+func rn_reach(dv: value.Value): str:
+    kind := vint(dv, "kind", 0)
+    if vbool(dv, "pub") or not (kind == sm.SYM_FUNC or kind == sm.SYM_VAR or
+        kind == sm.SYM_CONST or kind == sm.SYM_STRUCT or kind == sm.SYM_ENUM):
+        ret ""
+    end
+    ret pth.PathDir(vstr(dv, "file"))
+end
+
+func rn_search(name: str, only: str, added &: Vector<str>): str:
+    mut found := Vector {} as Vector<str>
+    defer found.Free()
+    if str.Len(only) > 0:
+        _ok := scan_dir(only, 0, RN_MAX_SCANNED, found)
+    else:
+        each r in g_roots:
+            if os.IsDir(r) and not scan_dir(r, 0, RN_MAX_SCANNED, found):
+                ret i18.Tr("the workspace is too large to search for the uses of this name")
+            end
+        end
+    end
+    mut wanted := Vector {} as Vector<str>
+    defer wanted.Free()
+    each f in found:
+        i := doc_index(path_to_uri(f))
+        if (i >= 0 and g_docs.Get(i).open) or not index_missing(f):
+            continue
+        end
+        text := io.ReadFile(f)
+        if rn_mentions(text, name):
+            wanted.Push(f)
+        end
+        drop_text(text)
+    end
+    if wanted.Len() > RN_MAX_SEARCHED:
+        ret co.Format1(
+            i18.Tr("%d files that are not open mention this name; open them, or raise salam.indexMaxFiles"),
+            co.ArgInt(wanted.Len() as i64)
+        )
+    end
+    each f in wanted:
+        mut d := Doc {}
+        d.path = f
+        d.uri = path_to_uri(f)
+        d.text = io.ReadFile(f)
+        snap := rf_worker(d, "")
+        if value.IsNull(snap):
+            ret i18.Tr("a file that mentions this name could not be analyzed")
+        end
+        store_index(f, snap)
+        added.Push(f)
+    end
+    ret ""
+end
+
+func rn_forget(added: Vector<str>):
+    if added.Len() == 0:
+        ret
+    end
+    mut keep := Vector {} as Vector<IndexEntry>
+    each e in g_index:
+        mut drop := false
+        each f in added:
+            if str.Equals(e.path, f):
+                drop = true
+            end
+        end
+        if drop:
+            drop_json(e.snap)
+        else:
+            keep.Push(e)
+        end
+    end
+    g_index.Free()
+    g_index = keep
 end

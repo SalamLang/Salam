@@ -1,0 +1,572 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package sctp
+
+func _is_closing(c: Core, stream: int): bool:
+    ret stream < c.closing.Len() and c.closing.Get(stream)
+end
+
+func _mark_closing(c &: Core, stream: int, busy: bool):
+    until c.closing.Len() <= stream:
+        c.closing.Push(false)
+    end
+    c.closing.Set(stream, busy)
+end
+
+func _want_reset(c &: Core, stream: int):
+    _mark_closing(c, stream, true)
+    c.wanted.Push(stream)
+end
+
+func _enqueue(
+    c &: Core, stream: int, protocol: i64, data: Vector<u8>, delivery: Delivery, now: i64
+):
+    mut m := Outgoing {}
+    c.last_id++
+    m.id = c.last_id
+    m.stream = stream
+    m.protocol = protocol
+    m.data = _part_of(data, 0, data.Len())
+    m.loose = not delivery.ordered
+    if c.skips:
+        m.retransmits = delivery.retransmits
+        m.expires = delivery.lifetime >= 0 ? now + (delivery.lifetime as i64) : -1 as i64
+    end
+    c.queued += data.Len()
+    c.queue.Push(m)
+end
+
+func _pop_queue(c &: Core):
+    c.queue_at++
+    if c.queue_at == c.queue.Len():
+        c.queue.Clear()
+        c.queue_at = 0
+    else c.queue_at > 64 and c.queue_at * 2 > c.queue.Len():
+        left := c.queue.Len() - c.queue_at
+        repeat left in i:
+            c.queue.Set(i, c.queue.Get(c.queue_at + i))
+        end
+        repeat c.queue_at:
+            c.queue.Pop()
+        end
+        c.queue_at = 0
+    end
+end
+
+func _has_queued(c: Core): bool:
+    ret c.queue_at < c.queue.Len()
+end
+
+func _drop_piece(c &: Core, p &: Piece):
+    if p.state == _FLYING:
+        c.flying -= p.data.Len()
+    end
+    c.queued -= p.data.Len()
+    p.data.Free()
+    p.data = Vector {} as Vector<u8>
+end
+
+func _give_up(c &: Core, id: i64):
+    repeat c.flight.Len() in i:
+        mut p := c.flight.Get(i)
+        if p.id == id and p.state != _GIVEN_UP:
+            _drop_piece(c, p)
+            p.state = _GIVEN_UP
+            c.flight.Set(i, p)
+        end
+    end
+    if _has_queued(c) and c.queue.Get(c.queue_at).id == id:
+        mut m := c.queue.Get(c.queue_at)
+        c.queued -= m.data.Len() - m.taken
+        if m.taken > 0:
+            mut p := Piece {}
+            p.id = id
+            p.tsn = c.next_tsn
+            c.next_tsn = _plus(c.next_tsn, 1)
+            p.stream = m.stream
+            p.ssn = m.ssn
+            p.flags = _FLAG_LAST | (m.loose ? _FLAG_LOOSE : 0)
+            p.state = _GIVEN_UP
+            c.flight.Push(p)
+        end
+        m.data.Free()
+        _pop_queue(c)
+    end
+    c.skip_due = true
+end
+
+func _lose(c &: Core, at: int, now: i64):
+    mut p := c.flight.Get(at)
+    if p.state == _FLYING:
+        c.flying -= p.data.Len()
+    end
+    p.state = _LOST
+    p.misses = 0
+    c.flight.Set(at, p)
+    if c.timed == p.tsn:
+        c.timed = -1
+    end
+    if (p.retransmits >= 0 and p.tries > p.retransmits) or (p.expires >= 0 and now >= p.expires):
+        _give_up(c, p.id)
+    end
+end
+
+func _write_piece(c &: Core, at: int, now: i64):
+    mut p := c.flight.Get(at)
+    n := p.data.Len()
+    _need(c, _DATA_HEADER + n)
+    c.packet.Push(_DATA as u8)
+    c.packet.Push(p.flags as u8)
+    _put16(c.packet, _DATA_HEADER + n)
+    _put32(c.packet, p.tsn)
+    _put16(c.packet, p.stream)
+    _put16(c.packet, p.ssn)
+    _put32(c.packet, p.protocol)
+    _add_bytes(c.packet, p.data, 0, n)
+    _pad(c.packet)
+    if p.state != _FLYING or p.tries == 0:
+        c.flying += n
+    end
+    p.state = _FLYING
+    p.tries++
+    c.flight.Set(at, p)
+    if c.data_at < 0:
+        c.data_at = now + (c.patience as i64)
+    end
+    c.beat_at = now + ((_BEAT_EVERY + c.patience) as i64)
+end
+
+func _clean_queue(c &: Core, now: i64):
+    until _has_queued(c):
+        m := c.queue.Get(c.queue_at)
+        if m.expires < 0 or now < m.expires:
+            ret
+        end
+        _give_up(c, m.id)
+    end
+end
+
+func _can_send_new(c: Core): bool:
+    if not _has_queued(c) or c.flight.Len() >= _MAX_FLIGHT or c.flying >= c.cwnd:
+        ret false
+    end
+    m := c.queue.Get(c.queue_at)
+    left := m.data.Len() - m.taken
+    n := left > _MAX_DATA ? _MAX_DATA : left
+    ret c.flight.Len() == 0 or c.window >= (n as i64)
+end
+
+func _take_piece(c &: Core, now: i64):
+    mut m := c.queue.Get(c.queue_at)
+    left := m.data.Len() - m.taken
+    n := left > _MAX_DATA ? _MAX_DATA : left
+    if m.taken == 0 and not m.loose:
+        m.ssn = _get_ssn(c.out_ssn, m.stream)
+        _set_ssn(c.out_ssn, m.stream, m.ssn + 1)
+    end
+    mut p := Piece {}
+    p.id = m.id
+    p.tsn = c.next_tsn
+    p.stream = m.stream
+    p.ssn = m.loose ? 0 : m.ssn
+    p.protocol = m.protocol
+    p.flags = (m.taken == 0 ? _FLAG_FIRST : 0) | (n == left ? _FLAG_LAST : 0) | (m.loose ? _FLAG_LOOSE : 0)
+    p.retransmits = m.retransmits
+    p.expires = m.expires
+    p.data = _part_of(m.data, m.taken, n)
+    c.next_tsn = _plus(c.next_tsn, 1)
+    c.window = c.window > (n as i64) ? c.window - (n as i64) : 0 as i64
+    if c.timed < 0:
+        c.timed = p.tsn
+        c.timed_at = now
+    end
+    c.flight.Push(p)
+    m.taken += n
+    if m.taken == m.data.Len():
+        m.data.Free()
+        _pop_queue(c)
+    else:
+        c.queue.Set(c.queue_at, m)
+    end
+    _write_piece(c, c.flight.Len() - 1, now)
+end
+
+func _write_skip(c &: Core, now: i64):
+    c.skip_due = false
+    if c.flight.Len() == 0 or c.flight.Get(0).state != _GIVEN_UP:
+        ret
+    end
+    mut streams := Vector {} as Vector<int>
+    mut numbers := Vector {} as Vector<int>
+    mut goal := c.acked
+    mut at := 0
+    until at < c.flight.Len() and c.flight.Get(at).state == _GIVEN_UP:
+        p := c.flight.Get(at)
+        if (p.flags & _FLAG_LOOSE) == 0:
+            mut known := -1
+            repeat streams.Len() in i:
+                if streams.Get(i) == p.stream:
+                    known = i
+                end
+            end
+            if known >= 0:
+                numbers.Set(known, p.ssn)
+            else streams.Len() >= _MAX_SKIPS:
+                break
+            else:
+                streams.Push(p.stream)
+                numbers.Push(p.ssn)
+            end
+        end
+        goal = p.tsn
+        at++
+    end
+    mut e := _chunk(_FORWARD, 0)
+    _put32(e, goal)
+    repeat streams.Len() in i:
+        _put16(e, streams.Get(i))
+        _put16(e, numbers.Get(i))
+    end
+    _sized(e)
+    streams.Free()
+    numbers.Free()
+    _need(c, e.Len())
+    _add_bytes(c.packet, e, 0, e.Len())
+    e.Free()
+    if c.data_at < 0:
+        c.data_at = now + (c.patience as i64)
+    end
+end
+
+func _has_waiting_for(c: Core, stream: int): bool:
+    repeat c.queue.Len() - c.queue_at in i:
+        if c.queue.Get(c.queue_at + i).stream == stream:
+            ret true
+        end
+    end
+    ret false
+end
+
+func _build_reset(c &: Core, now: i64):
+    if c.ask.Len() > 0 or c.wanted.Len() == 0:
+        ret
+    end
+    mut kept := 0
+    repeat c.wanted.Len() in i:
+        stream := c.wanted.Get(i)
+        if c.ask_streams.Len() < _MAX_RESETS and not _has_waiting_for(c, stream):
+            c.ask_streams.Push(stream)
+        else:
+            c.wanted.Set(kept, stream)
+            kept++
+        end
+    end
+    until c.wanted.Len() > kept:
+        c.wanted.Pop()
+    end
+    if c.ask_streams.Len() == 0:
+        ret
+    end
+    mut e := _chunk(_RECONFIG, 0)
+    _put16(e, _PARAM_RESET)
+    _put16(e, 16 + c.ask_streams.Len() * 2)
+    _put32(e, c.ask_seq)
+    _put32(e, _plus(c.peer_seq, -1 as i64))
+    _put32(e, _plus(c.next_tsn, -1 as i64))
+    each stream in c.ask_streams:
+        _put16(e, stream)
+    end
+    _sized(e)
+    c.ask = e
+    c.ask_tries = 0
+    _write_ask(c, now)
+end
+
+func _write_ask(c &: Core, now: i64):
+    _need(c, c.ask.Len())
+    _add_bytes(c.packet, c.ask, 0, c.ask.Len())
+    c.ask_at = now + (c.patience as i64)
+end
+
+func _on_reset_answer(c &: Core, seq: i64, result: i64):
+    if c.ask.Len() == 0 or seq != c.ask_seq:
+        ret
+    end
+    if result == 6:
+        c.ask_tries = 0
+        ret
+    end
+    done := result == 0 or result == 1
+    each stream in c.ask_streams:
+        if done:
+            _set_ssn(c.out_ssn, stream, 0)
+        end
+        _mark_closing(c, stream, false)
+        _notify(c, done ? EventKind.ResetDone : EventKind.ResetRefused, stream)
+    end
+    c.ask.Free()
+    c.ask = Vector {} as Vector<u8>
+    c.ask_streams.Clear()
+    c.ask_seq = _plus(c.ask_seq, 1)
+    c.ask_at = -1
+end
+
+func _flush(c &: Core, now: i64):
+    if c.step < _AT_OPEN or c.step >= _AT_END:
+        ret
+    end
+    _try_hold(c)
+    _clean_queue(c, now)
+    repeat c.control.Len() in i:
+        mut e := c.control.Get(i)
+        _need(c, e.Len())
+        _add_bytes(c.packet, e, 0, e.Len())
+        e.Free()
+    end
+    c.control.Clear()
+    if c.sack_now or (c.sack_at >= 0 and _can_send_new(c)):
+        mut e := _sack(c)
+        _need(c, e.Len())
+        _add_bytes(c.packet, e, 0, e.Len())
+        e.Free()
+    end
+    mut sent := 0
+    mut at := 0
+    until at < c.flight.Len():
+        p := c.flight.Get(at)
+        if p.state == _LOST:
+            if c.flying + p.data.Len() > c.cwnd and
+                not ((c.hurry or c.flying == 0) and sent + p.data.Len() +
+                    _DATA_HEADER <= PACKET_SIZE - _HEADER):
+                break
+            end
+            _write_piece(c, at, now)
+            sent += p.data.Len() + _DATA_HEADER
+        end
+        at++
+    end
+    c.hurry = false
+    if c.skip_due:
+        _write_skip(c, now)
+    end
+    until at >= c.flight.Len() and _can_send_new(c) and c.out.Len() - c.out_at < _MAX_OUT:
+        _take_piece(c, now)
+        at = c.flight.Len()
+        _clean_queue(c, now)
+        at = c.flight.Len()
+    end
+    if c.skip_due:
+        _write_skip(c, now)
+    end
+    _build_reset(c, now)
+    _move_shutdown(c, now)
+    _finish(c)
+end
+
+func _measure(c &: Core, took: i64):
+    r := took > (_PATIENCE_MOST as i64) ? _PATIENCE_MOST : took as int
+    if c.srtt < 0:
+        c.srtt = r
+        c.rttvar = r / 2
+    else:
+        off := c.srtt > r ? c.srtt - r : r - c.srtt
+        c.rttvar = (3 * c.rttvar + off) / 4
+        c.srtt = (7 * c.srtt + r) / 8
+    end
+    mut patience := c.srtt + (c.rttvar > 0 ? 4 * c.rttvar : 1)
+    if patience < _PATIENCE_LEAST:
+        patience = _PATIENCE_LEAST
+    end
+    c.patience = patience > _PATIENCE_MOST ? _PATIENCE_MOST : patience
+end
+
+func _grow(c &: Core, taken: int, before: int):
+    if c.recovering or before + PACKET_SIZE <= c.cwnd:
+        ret
+    end
+    if (c.cwnd as i64) <= c.threshold:
+        c.cwnd += taken < PACKET_SIZE ? taken : PACKET_SIZE
+    else:
+        c.partial += taken
+        if c.partial >= c.cwnd:
+            c.partial -= c.cwnd
+            c.cwnd += PACKET_SIZE
+        end
+    end
+    if c.cwnd > c.set.send_buffer + PACKET_SIZE * 4:
+        c.cwnd = c.set.send_buffer + PACKET_SIZE * 4
+    end
+end
+
+func _half(c &: Core):
+    least := PACKET_SIZE * 4
+    c.threshold = (c.cwnd / 2 > least ? c.cwnd / 2 : least) as i64
+    c.partial = 0
+end
+
+func _ack_piece(c &: Core, p &: Piece, now: i64):
+    if p.state == _FLYING:
+        c.flying -= p.data.Len()
+    end
+    if c.timed == p.tsn:
+        if p.tries == 1:
+            _measure(c, now - c.timed_at)
+        end
+        c.timed = -1
+    end
+end
+
+func _take_ack(
+    c &: Core, d: Vector<u8>, gaps_at: int, gaps: int, goal: i64, window: i64, now: i64
+):
+    last := _plus(c.next_tsn, -1 as i64)
+    if _after(c.acked, goal) or _after(goal, last):
+        ret
+    end
+    before := c.flying
+    mut fresh := 0
+    k := _ahead(goal, c.acked) as int
+    repeat k in i:
+        mut p := c.flight.Get(i)
+        if p.state != _GIVEN_UP:
+            if p.state != _HELD:
+                fresh += p.data.Len()
+            end
+            _ack_piece(c, p, now)
+            c.queued -= p.data.Len()
+        end
+        p.data.Free()
+    end
+    if k > 0:
+        left := c.flight.Len() - k
+        repeat left in i:
+            c.flight.Set(i, c.flight.Get(k + i))
+        end
+        repeat k:
+            c.flight.Pop()
+        end
+        c.acked = goal
+        c.errors = 0
+        c.data_at = c.flight.Len() > 0 ? now + (c.patience as i64) : -1 as i64
+        c.beat_at = now + ((_BEAT_EVERY + c.patience) as i64)
+    end
+    if gaps >= 0:
+        c.round++
+        mut top := -1
+        mut done := 0
+        repeat gaps in g:
+            from := _get16(d, gaps_at + g * 4)
+            to_at := _get16(d, gaps_at + g * 4 + 2)
+            if from <= done or to_at < from or to_at > c.flight.Len():
+                continue
+            end
+            done = to_at
+            repeat to_at - from + 1 in j:
+                at := from - 1 + j
+                mut p := c.flight.Get(at)
+                if p.state == _GIVEN_UP:
+                    continue
+                end
+                if p.state != _HELD:
+                    _ack_piece(c, p, now)
+                    fresh += p.data.Len()
+                    p.state = _HELD
+                    top = at > top ? at : top
+                end
+                p.round = c.round
+                c.flight.Set(at, p)
+            end
+        end
+        mut missing := false
+        repeat c.flight.Len() in i:
+            mut p := c.flight.Get(i)
+            if p.state == _HELD and p.round != c.round:
+                p.state = _LOST
+                c.flight.Set(i, p)
+            else p.state == _FLYING and i < top:
+                p.misses++
+                if p.misses >= 3 and not p.hurried:
+                    p.hurried = true
+                    c.flight.Set(i, p)
+                    _lose(c, i, now)
+                    missing = true
+                else:
+                    c.flight.Set(i, p)
+                end
+            end
+        end
+        if missing and not c.recovering:
+            _half(c)
+            c.cwnd = c.threshold as int
+            c.recovering = true
+            c.recover_to = last
+            c.hurry = true
+        end
+        if fresh > 0:
+            c.errors = 0
+        end
+        c.window = window > (c.flying as i64) ? window - (c.flying as i64) : 0 as i64
+        if window == 0:
+            c.errors = 0
+        end
+    end
+    if c.recovering and not _after(c.recover_to, c.acked):
+        c.recovering = false
+    end
+    if k > 0:
+        _grow(c, fresh, before)
+    end
+    if c.flight.Len() > 0 and c.flight.Get(0).state == _GIVEN_UP:
+        c.skip_due = true
+    end
+end
+
+func _on_sack(c &: Core, d: Vector<u8>, at: int, n: int, now: i64):
+    if c.step < _AT_OPEN or n < 12 or c.told_once:
+        ret
+    end
+    c.told_once = true
+    gaps := _get16(d, at + 8)
+    repeats := _get16(d, at + 10)
+    if n < 12 + (gaps + repeats) * 4:
+        ret
+    end
+    _take_ack(c, d, at + 12, gaps, _get32(d, at), _get32(d, at + 4), now)
+end
+
+func _data_timeout(c &: Core, now: i64):
+    c.data_at = -1
+    if c.flight.Len() == 0:
+        ret
+    end
+    c.errors++
+    if c.errors > _TRIES:
+        _fail(c, "the other side stopped answering")
+        ret
+    end
+    _half(c)
+    c.cwnd = PACKET_SIZE
+    c.recovering = false
+    _longer(c)
+    if c.probe_at < 0:
+        c.probe_at = now
+        c.probe_gap = _PATIENCE_LEAST
+    end
+    repeat c.flight.Len() in i:
+        if c.flight.Get(i).state == _FLYING:
+            _lose(c, i, now)
+        end
+    end
+    c.skip_due = true
+end

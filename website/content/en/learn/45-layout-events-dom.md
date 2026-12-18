@@ -2,7 +2,7 @@
 title: State, the DOM and timers
 part: Web pages
 summary: How the pieces of an interactive page fit: state in variables, reading and changing elements, classes and styles, creating and removing elements, timers, storage, dialogs, components with handlers and how to debug
-seo_title: Interactive pages in Salam: state, the DOM, timers and storage | Lesson 43
+seo_title: Interactive pages in Salam: state, the DOM, timers and storage | Salam course
 description: How to make a Salam web page interactive: keeping state in variables, finding and changing elements with the dom package, classes, styles and attributes, creating and removing elements, timeouts, intervals and animation frames, local storage, dialogs, components with handlers, organising the code and debugging, with thirteen working examples.
 keywords:
 lead: The last three lessons showed single events. A real page puts them together: it remembers something, reacts to a click or a key, and then updates what the reader sees. This lesson teaches that loop with small complete pages, a counter, a todo list, tabs, a stopwatch, a quiz, and the dom functions each one needs.
@@ -35,7 +35,7 @@ With a handle you can read and write. `dom.SetText(el, "...")` and `dom.GetText(
 
 {{example.web-dom-charcount}}
 
-The count comes from `dom.GetNum(field, "textLength")`, a property the browser keeps for a text area, and not from `text.len()`. In the browser a Salam string counts UTF-8 bytes, so the Persian word `سلام` would count as 8. `GetNum`, `GetStr`, `GetBool` and `GetProp` read any property of an element, and they are how you reach whatever the other helpers do not cover.
+The count comes from `dom.GetNum(field, "textLength")`, a property the browser keeps for a text area, and not from `text.Len()`. In the browser a Salam string counts UTF-8 bytes, so the Persian word `سلام` would count as 8. `GetNum`, `GetStr`, `GetBool` and `GetProp` read any property of an element, and they are how you reach whatever the other helpers do not cover.
 
 A live filter needs no loop over elements, because the list is drawn from a vector and the search text, so the rows that match are the rows that exist. The input handler writes the text into a variable. An `each` over the books, with an `if` inside it, lets through only the titles that contain the text, a small function counts them, and a message appears when the count is zero.
 
@@ -236,7 +236,7 @@ The pattern for every page in this lesson is the same. Decide what the page must
 - **"Cannot read properties of null".** An id or selector matched nothing. Compare it with the page, and remember that IDs built at runtime are not checked by the compiler.
 - **The page changes, then changes back.** A form was sent. Call `dom.PreventDefault(e)` in its `submit` handler.
 - **A list is out of date.** A `QueryAll` result is a snapshot. Ask again after you add or remove elements.
-- **Persian text is counted wrong.** `str.len()` counts bytes in the browser. For what the reader sees use `textLength` as above.
+- **Persian text is counted wrong.** `str.Len()` counts bytes in the browser. For what the reader sees use `textLength` as above.
 
 ```salam
 mut clicks := 0

@@ -1,0 +1,434 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed factor Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package opus
+
+import math
+
+func _speech_alloc(v &: _Speech):
+    v.quality = _ints(4)
+    v.ana = _ints(6)
+    v.energy = _ints(4)
+    v.ratio = _ints(4)
+    v.noise = _ints(4)
+    v.inverse = _ints(4)
+    v.bias = _ints(4)
+    v.active = _ints(3)
+    v.spares = _ints(3)
+    v.lsf = _ints(16)
+    v.input = _ints(336)
+    v.x = _floats(720)
+    v.pulses = _ints(336)
+    v.index = _ints(_INDICES)
+    v.quant = _ints(_QUANT)
+    v.spare_index = _ints(3 * _INDICES)
+    v.spare_pulses = _ints(3 * 336)
+    _resampler_alloc(v.rs)
+end
+
+func _speech_free(v &: _Speech):
+    _release_ints(v.quality)
+    _release_ints(v.ana)
+    _release_ints(v.energy)
+    _release_ints(v.ratio)
+    _release_ints(v.noise)
+    _release_ints(v.inverse)
+    _release_ints(v.bias)
+    _release_ints(v.active)
+    _release_ints(v.spares)
+    _release_ints(v.lsf)
+    _release_ints(v.input)
+    _release(v.x)
+    _release_ints(v.pulses)
+    _release_ints(v.index)
+    _release_ints(v.quant)
+    _release_ints(v.spare_index)
+    _release_ints(v.spare_pulses)
+    _resampler_free(v.rs)
+end
+
+func _speech_clear(v &: _Speech):
+    _zero(v.quant, 0, _QUANT)
+    _zero(v.lsf, 0, 16)
+    v.harmonic = 0.0
+    v.slope = 0.0
+    v.low0 = 0
+    v.low1 = 0
+    v.last_lag = 100
+    v.last_gain = 10
+    v.last_kind = 0
+    v.quant[_Q_LAG] = 100
+    v.quant[_Q_GAIN] = 65536
+    v.fresh = true
+end
+
+func _speech_init(v &: _Speech):
+    _speech_clear(v)
+    v.quant[_Q_LAG] = 0
+    v.quant[_Q_GAIN] = 0
+    v.last_lag = 0
+    v.last_gain = 0
+    v.fs = 0
+    v.subframes = 0
+    v.ms = 0
+    v.frames = 0
+    v.done = 0
+    v.filled = 0
+    v.last_api = 0
+    v.loss = 0
+    v.controlled = false
+    v.priming = false
+    v.counter = 0
+    v.idle = 0
+    v.resting = false
+    v.can_rest = false
+    v.steady = false
+    v.activity = 0
+    v.tilt = 0
+    v.snr = 0
+    v.ltp_sum = 0
+    v.match_gain = 0.0
+    v.spare = false
+    v.spare_boost = 0
+    v.spare_flag = false
+    v.spare_gain = 0
+    v.code_lag = 0
+    v.code_kind = 0
+    v.low_frame = 0
+    v.low_mode = 0
+    v.low_fs = 0
+    v.cutoff = (_linear_to_log(3932160) - 2048) << 8
+    _zero(v.quality, 0, 4)
+    _zero(v.active, 0, 3)
+    _zero(v.spares, 0, 3)
+    _zero(v.input, 0, 336)
+    _zero(v.index, 0, _INDICES)
+    _fill(v.x, 0, 720, 0.0)
+    _activity_init(v)
+end
+
+func _speech_level(v &: _Speech, level: int):
+    v.pitch_level = level < 8 ? 1 : 2
+    v.ahead = 5 * v.fs
+    v.states = 2
+    v.blending = level >= 4
+    v.warp = v.blending ? v.fs * 983 : 0
+    if level == 0 or level == 2:
+        v.pitch_level = 0
+        v.pitch_limit = 0.8
+        v.pitch_order = 6
+        v.shaping = 12
+        v.ahead = 3 * v.fs
+        v.survivors = 2
+    else level <= 3:
+        v.pitch_limit = 0.76
+        v.pitch_order = 8
+        v.shaping = 14
+        v.survivors = level == 1 ? 3 : 4
+    else level <= 5:
+        v.pitch_limit = 0.74
+        v.pitch_order = 10
+        v.shaping = 16
+        v.survivors = 6
+    else level <= 7:
+        v.pitch_limit = 0.72
+        v.pitch_order = 12
+        v.shaping = 20
+        v.states = 3
+        v.survivors = 8
+    else:
+        v.pitch_limit = 0.7
+        v.pitch_order = 16
+        v.shaping = 24
+        v.states = 4
+        v.survivors = 16
+    end
+    if level < 2:
+        v.states = 1
+    end
+    v.pitch_limit = ((v.pitch_limit * 65536.0 + 0.5) as int) as f64 / 65536.0
+    v.pitch_order = _imin(v.pitch_order, v.order)
+    v.shape_span = v.sub + 2 * v.ahead
+end
+
+func _speech_resample(v &: _Speech, b &: _Bench, fs: int, api: int):
+    if v.fs == fs and v.last_api == api:
+        ret
+    end
+    if v.fs == 0:
+        _resampler_init(v.rs, api, fs * 1000, true)
+    else:
+        ms := 10 * v.subframes + 5
+        repeat ms * v.fs in i:
+            b.wide[i] = _sat16(_near(v.x[i]))
+        end
+        _resampler_init(b.temp, v.fs * 1000, api, false)
+        _resample(b.temp, b.api, 0, b.wide, 0, ms * v.fs)
+        _resampler_init(v.rs, api, fs * 1000, true)
+        _resample(v.rs, b.wide, 0, b.api, 0, ms * (api / 1000))
+        _lengthen(v.x, 0, b.wide, 0, ms * fs)
+    end
+    v.last_api = api
+end
+
+func _speech_shape(v &: _Speech, fs: int, ms: int):
+    if ms != v.ms:
+        v.frames = ms <= 10 ? 1 : ms / 20
+        v.subframes = ms <= 10 ? 2 : 4
+        v.ms = ms
+    end
+    if v.fs != fs:
+        _speech_clear(v)
+        v.filled = 0
+        v.done = 0
+        v.fs = fs
+        v.order = fs == 16 ? 16 : 10
+        v.sub = 5 * fs
+        v.history = 20 * fs
+    end
+    v.frame = v.sub * v.subframes
+    v.pitch_span = (v.subframes == 4 ? 24 : 14) * fs
+end
+
+func _speech_snr(v &: _Speech, bits: int):
+    rate := v.subframes == 2 ? bits - 2000 - v.fs / 16 : bits
+    i := (rate + 200) / 400 - 10
+    v.snr = 0
+    if i > 0:
+        if v.fs == 8:
+            v.snr = _SNR_NB[_imin(i, 106)] * 21
+        else v.fs == 12:
+            v.snr = _SNR_MB[_imin(i, 154)] * 21
+        else:
+            v.snr = _SNR_WB[_imin(i, 190)] * 21
+        end
+    end
+end
+
+func _speech_listen(v &: _Speech, b &: _Bench):
+    _activity_run(v, b)
+    heard := v.activity >= 13
+    v.active[v.done] = heard ? 1 : 0
+    v.index[_I_KIND] = heard ? 1 : 0
+    if heard:
+        v.idle = 0
+        v.resting = false
+        ret
+    end
+    v.idle++
+    if v.idle <= 10:
+        v.resting = false
+    else v.idle > 30:
+        v.idle = 10
+        v.resting = false
+    end
+end
+
+func _speech_spare(v &: _Speech, b &: _Bench, coding: int):
+    if not v.spare or v.activity <= 77:
+        ret
+    end
+    at := v.done
+    o := at * _INDICES
+    v.spares[at] = 1
+    _copy(b.quant0, 0, v.quant, 0, _QUANT)
+    _copy(v.spare_index, o, v.index, 0, _INDICES)
+    _copy(b.gain_keep, 0, b.gain_fix, 0, 4)
+    if at == 0 or v.spares[at - 1] == 0:
+        v.spare_gain = v.last_gain
+        v.spare_index[o + _I_GAIN] = _imin(v.spare_index[o + _I_GAIN] + v.spare_boost, 63)
+    end
+    v.spare_gain = _gains_restore(v.spare_index, o, b.gain_fix, v.spare_gain, coding == 2, v.subframes)
+    _quant_run(v, b, v.spare_index, o, b.quant0, v.spare_pulses, at * 336)
+    _copy(b.gain_fix, 0, b.gain_keep, 0, 4)
+end
+
+func _speech_put(v &: _Speech, b &: _Bench, ec &: _RangeCoder, coding: int):
+    _indices_put(v, b, ec, v.index, 0, false, coding)
+    _pulses_put(b, ec, v.index[_I_KIND], v.index[_I_OFFSET], v.pulses, 0, v.frame)
+end
+
+func _gains_id(v &: _Speech): int:
+    mut id := 0
+    repeat v.subframes in k:
+        id = (id << 8) + v.index[_I_GAIN + k]
+    end
+    ret id
+end
+
+func _speech_silence(v &: _Speech, b &: _Bench, coding: int):
+    v.last_gain = b.last_gain
+    repeat v.subframes in i:
+        v.index[_I_GAIN + i] = 4
+    end
+    if coding != 2:
+        v.index[_I_GAIN] = b.last_gain
+    end
+    _zero(v.pulses, 0, v.frame)
+end
+
+func _gains_lock(v &: _Speech, b &: _Bench, first: bool, factor: int):
+    repeat v.subframes in i:
+        mut sum := 0
+        repeat v.sub in j:
+            sum += _iabs(v.pulses[i * v.sub + j])
+        end
+        if first or sum < b.best_sum[i] and b.locked[i] == 0:
+            b.best_sum[i] = sum
+            b.best_gain[i] = factor
+        else:
+            b.locked[i] = 1
+        end
+    end
+end
+
+func _speech_search(v &: _Speech, b &: _Bench, ec &: _RangeCoder, coding: int, most: int, steady: bool):
+    mut factor := 256
+    mut lower := false
+    mut upper := false
+    mut id := _gains_id(v)
+    mut low_id := -1
+    mut high_id := -1
+    mut low_bits := 0
+    mut high_bits := 0
+    mut low_by := 0
+    mut high_by := 0
+    mut low_gain := 0
+    seed := v.index[_I_SEED]
+    lag := v.code_lag
+    kind := v.code_kind
+    start := ec
+    mut keep := ec
+    _copy(b.quant1, 0, v.quant, 0, _QUANT)
+    _zero(b.locked, 0, 4)
+    repeat 7 in round:
+        mut bits := 0
+        if id == low_id:
+            bits = low_bits
+        else id == high_id:
+            bits = high_bits
+        else:
+            if round > 0:
+                ec = start
+                _copy(v.quant, 0, b.quant1, 0, _QUANT)
+                v.index[_I_SEED] = seed
+                v.code_lag = lag
+                v.code_kind = kind
+            end
+            _quant_run(v, b, v.index, 0, v.quant, v.pulses, 0)
+            final := round == 6 and not lower
+            if final:
+                keep = ec
+            end
+            _speech_put(v, b, ec, coding)
+            bits = _ec_tell(ec)
+            if final and bits > most:
+                ec = keep
+                _speech_silence(v, b, coding)
+                v.code_lag = lag
+                v.code_kind = kind
+                _speech_put(v, b, ec, coding)
+                bits = _ec_tell(ec)
+            end
+            if not steady and round == 0 and bits <= most:
+                break
+            end
+        end
+        if round == 6:
+            if lower and (id == low_id or bits > most):
+                ec = keep
+                _bytes_copy(b.spare_bytes, 0, ec.buf, ec.base, ec.offs)
+                _copy(v.quant, 0, b.quant2, 0, _QUANT)
+                v.last_gain = low_gain
+            end
+            break
+        end
+        if bits > most:
+            if not lower and round >= 2:
+                b.lambda = math.Max(b.lambda * 1.5, 1.5)
+                v.index[_I_OFFSET] = 0
+                upper = false
+                high_id = -1
+            else:
+                upper = true
+                high_bits = bits
+                high_by = factor
+                high_id = id
+            end
+        else bits < most - 5:
+            lower = true
+            low_bits = bits
+            low_by = factor
+            if id != low_id:
+                low_id = id
+                keep = ec
+                _bytes_copy(ec.buf, ec.base, b.spare_bytes, 0, ec.offs)
+                _copy(b.quant2, 0, v.quant, 0, _QUANT)
+                low_gain = v.last_gain
+            end
+        else:
+            break
+        end
+        if not lower and bits > most:
+            _gains_lock(v, b, round == 0, factor)
+        end
+        if lower and upper:
+            span := high_by - low_by
+            factor = _short(low_by + (span * (most - low_bits)) / (high_bits - low_bits))
+            if factor > low_by + (span >> 2):
+                factor = low_by + (span >> 2)
+            else factor < high_by - (span >> 2):
+                factor = high_by - (span >> 2)
+            end
+        else bits > most:
+            factor = factor < 16384 ? factor * 2 : 32767
+        else:
+            factor = _short(_mulwb(_log_to_linear(((bits - most) << 7) / v.frame + 2048), factor))
+        end
+        repeat v.subframes in i:
+            b.gain_fix[i] = _shl_sat(_mulwb(b.gain_raw[i], b.locked[i] != 0 ? b.best_gain[i] : factor), 8)
+        end
+        v.last_gain = _gains_quant(v.index, b.gain_fix, b.last_gain, coding == 2, v.subframes)
+        id = _gains_id(v)
+    end
+end
+
+func _speech_frame(v &: _Speech, b &: _Bench, ec &: _RangeCoder, coding: int, most: int, steady: bool): int:
+    v.index[_I_SEED] = v.counter & 3
+    v.counter++
+    _low_pass(v, b)
+    at := v.history + 5 * v.fs
+    _lengthen(v.x, at, v.input, 1, v.frame)
+    repeat 8 in i:
+        v.x[at + i * (v.frame >> 3)] += ((1 - (i & 2)) as f64) * 0.000001
+    end
+    mut bytes := 0
+    if not v.priming:
+        _pitch_lags(v, b)
+        _shape(v, b)
+        _predict_filters(v, b, coding)
+        _gains_settle(v, b, coding)
+        _quant_inputs(v, b)
+        _speech_spare(v, b, coding)
+        _speech_search(v, b, ec, coding, most, steady)
+        bytes = (_ec_tell(ec) + 7) >> 3
+        v.last_lag = b.pitch[v.subframes - 1]
+        v.last_kind = v.index[_I_KIND]
+        v.fresh = false
+    end
+    repeat at in i:
+        v.x[i] = v.x[v.frame + i]
+    end
+    ret bytes
+end

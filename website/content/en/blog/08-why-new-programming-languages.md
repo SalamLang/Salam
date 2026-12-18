@@ -64,7 +64,7 @@ import str
 func main:
     text := "the quick fox and the lazy dog and the cat"
     words := str.Split(text, " ")
-    defer words.Free()
+    defer words.FreeAll()
     mut counts := HashMap {} as HashMap<str, int>
     defer counts.Free()
     each w in words:

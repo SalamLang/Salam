@@ -27,6 +27,10 @@ jobs:
     with:
       paths: |
         ai/*
+        # The sandbox manager honours the per-plan RAM/disk tier the backend
+        # sends; a sandbox-only change must run the tests (and the deploy)
+        # too, instead of leaving the old 1g-only manager in production.
+        sandbox/*
         .github/workflows/ai-deploy.yml
   changes-mcp:
     uses: ./.github/workflows/_changes.yml # zizmor: ignore[self-repository]
@@ -36,13 +40,10 @@ jobs:
         docs/ai/*
         .github/workflows/ai-deploy.yml
   test:
-    needs: [changes-ai, changes-mcp, deploy-ai, deploy-mcp]
+    needs: [changes-ai, changes-mcp]
     if: >-
       !cancelled() &&
       (needs.changes-ai.outputs.run == 'true' || needs.changes-mcp.outputs.run == 'true')
-    concurrency:
-      group: salam-ai-test-${{ github.ref }}
-      cancel-in-progress: false
     name: Build like production and run the flow tests
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -81,8 +82,10 @@ jobs:
           set -eu
           v=$(sed -n 's/^ARG SALAM_VERSION=//p' ai/backend/Dockerfile | head -n 1)
           m=$(sed -n 's/^ARG SALAM_VERSION=//p' tools/mcp/Dockerfile | head -n 1)
-          if [ -z "$v" ] || [ "$v" != "$m" ]; then
-            echo "::error::ai/backend/Dockerfile ($v) and tools/mcp/Dockerfile ($m) must build with the same Salam release"
+          sbx=$(sed -n 's/^ARG SALAM_VERSION=//p' sandbox/Dockerfile | head -n 1)
+          img=$(sed -n 's/^ARG SALAM_VERSION=//p' sandbox/image/Dockerfile | head -n 1)
+          if [ -z "$v" ] || [ "$v" != "$m" ] || [ "$v" != "$sbx" ] || [ "$v" != "$img" ]; then
+            echo "::error::ai/backend/Dockerfile ($v), tools/mcp/Dockerfile ($m), sandbox/Dockerfile ($sbx) and sandbox/image/Dockerfile ($img) must build with the same Salam release"
             exit 1
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
@@ -103,6 +106,9 @@ jobs:
           export SALAM_STD
           (cd "$RUNNER_TEMP/build" && "$SALAM_BIN" build "$GITHUB_WORKSPACE/ai/backend/main.salam" --output="$RUNNER_TEMP/salam-ai" --log-level=error)
           SALAM="$SALAM_BIN" sh tools/mcp/build.sh "$RUNNER_TEMP/salam-mcp"
+          # The sandbox manager is built from sandbox/main.salam, not the
+          # backend; compile it here so a manager change cannot merge broken.
+          (cd "$RUNNER_TEMP/build" && "$SALAM_BIN" build "$GITHUB_WORKSPACE/sandbox/main.salam" --output="$RUNNER_TEMP/salam-sandbox-manager" --log-level=error)
 
       - name: Salam-only rule detection tests
         env:
@@ -303,7 +309,7 @@ jobs:
           done
 
   deploy-ai:
-    needs: changes-ai
+    needs: [changes-ai, test]
     if: >-
       github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
       ((github.event_name == 'push' && needs.changes-ai.outputs.run == 'true') ||
@@ -358,9 +364,9 @@ jobs:
           check https://ai.salamlang.ir/ '<div id="root">'
 
   deploy-mcp:
-    needs: [changes-mcp, deploy-ai]
+    needs: [changes-mcp, deploy-ai, test]
     if: >-
-      !cancelled() &&
+      !cancelled() && needs.test.result == 'success' &&
       github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
       ((github.event_name == 'push' && needs.changes-mcp.outputs.run == 'true') ||
       (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'mcp' || (inputs.target == 'changed' && needs.changes-mcp.outputs.run == 'true'))))

@@ -24,6 +24,8 @@ include src "../source.salam"
 include at "../ast.salam"
 include sm "../semantic/semantic.salam"
 include tok "../token.salam"
+include lx "../lexer/lexer.salam"
+include lp "../langpack.salam"
 
 mut g_lo_project := false
 mut g_lo_proj_dir := ""
@@ -618,6 +620,87 @@ func lo_proj_import(ex &: LoExpand, a &: at.Ast, base_dir: str):
     sm.LayoutSetOutsideComponents(outside)
 end
 
+func lo_proj_changes(next: str): bool:
+    ret str.Equals(next, "=") or str.Equals(next, "+=") or str.Equals(next, "-=") or
+        str.Equals(next, "*=") or str.Equals(next, "/=") or str.Equals(next, "%=") or
+        str.Equals(next, "&=") or str.Equals(next, "|=") or str.Equals(next, "^=") or
+        str.Equals(next, "<<=") or str.Equals(next, ">>=") or str.Equals(next, "++") or
+        str.Equals(next, "--") or str.Equals(next, ".") or str.Equals(next, "[")
+end
+
+func lo_proj_drop_changed(path: str, names &: Vector<str>):
+    mut sf := src.New()
+    base := lp.Load("en")
+    if base == lp.LP_NONE or not src.Load(path, sf):
+        ret
+    end
+    quiet := lg.New(lg.LOG_OFF, false)
+    mut toks := tok.StreamNew(path)
+    was := lg.PauseRecord()
+    _ok := lx.Run(quiet, lx.Detect(sf, base), sf, toks)
+    lg.ResumeRecord(was)
+    mut words := Vector {} as Vector<str>
+    defer words.Free()
+    each t in toks.toks:
+        words.Push(t.lexeme)
+    end
+    tok.StreamFree(toks)
+    repeat words.Len() in i:
+        mut k := names.Len() - 1
+        until k >= 0:
+            if str.Equals(words.Get(i), names.Get(k)) and
+                ((i + 1 < words.Len() and lo_proj_changes(words.Get(i + 1))) or
+                (i > 0 and str.Equals(words.Get(i - 1), "&")) or
+                (i > 1 and str.Equals(words.Get(i - 1), "=") and
+                (str.Equals(words.Get(i - 2), "bind") or str.Equals(words.Get(i - 2), "پیوند")))):
+                names.Set(k, "")
+            end
+            k--
+        end
+    end
+end
+
+func lo_proj_id_before(text: str, at_: int): bool:
+    mut i := at_ - 1
+    until i >= 0 and (byte_at(text, i) == 32 or byte_at(text, i) == 9):
+        i--
+    end
+    if i < 0 or byte_at(text, i) != 61:
+        ret false
+    end
+    i--
+    until i >= 0 and (byte_at(text, i) == 32 or byte_at(text, i) == 9):
+        i--
+    end
+    stop := i + 1
+    until i >= 0 and byte_at(text, i) != 32 and byte_at(text, i) != 9 and byte_at(text, i) != 10:
+        i--
+    end
+    word := str.Substr(text, i + 1, stop - i - 1)
+    ret str.Equals(word, "id") or str.Equals(word, "\xD8\xB4\xD9\x86\xD8\xA7\xD8\xB3\xD9\x87")
+end
+
+func lo_proj_file_has_id(path: str, id: str): bool:
+    text := os.ReadFile(path)
+    needle := "\"" + id + "\""
+    mut from := 0
+    until from < str.Len(text):
+        hit := str.IndexFrom(text, needle, from)
+        if hit < 0:
+            ret false
+        end
+        if lo_proj_id_before(text, hit):
+            ret true
+        end
+        from = hit + 1
+    end
+    ret false
+end
+
+func lo_proj_dir_done():
+    g_lo_proj_dir = ""
+end
+
 pub func ProjectComponentNames(base_dir: str):
     if not lo_proj_shaped(base_dir):
         ret
@@ -657,6 +740,91 @@ pub func SetSingleFile(enabled: bool):
     g_lo_single_file = enabled
 end
 
+pub func ProjectFixedState(root: str, out &: Vector<str>):
+    mut a := at.NewAst()
+    defer at.FreeAst(a)
+    mut prog := 0
+    was := lg.PauseRecord()
+    _pack := lo_focus_parse(a, pth.PathNormalize(pth.PathJoin(root, "main.salam")), prog)
+    lg.ResumeRecord(was)
+    if prog == 0:
+        ret
+    end
+    repeat at.ChildCount(a, prog) in i:
+        d := at.Get(a, at.Child(a, prog, i))
+        if d.kind != at.AST_LAYOUT_BLOCK:
+            continue
+        end
+        repeat at.ChildCount(a, at.Child(a, prog, i)) in j:
+            v := at.Get(a, at.Child(a, at.Child(a, prog, i), j))
+            if v.kind == at.AST_VAR_DECL and v.is_mut:
+                out.Push(str.Clone(v.name))
+            end
+        end
+    end
+    if out.Len() == 0:
+        ret
+    end
+    g_lo_proj_seen.Clear()
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    lo_proj_list(root, "", 0, files)
+    each role in ["components", "pages", "server", "stores"]:
+        dir := pth.PathJoin(root, role)
+        if os.IsDir(dir):
+            lo_proj_list(dir, role + "/", 0, files)
+        end
+    end
+    files.Push("main.salam")
+    each rel in files:
+        lo_proj_drop_changed(sm.ResolveImport(root, rel), out)
+    end
+    mut kept := Vector {} as Vector<str>
+    defer kept.Free()
+    each n in out:
+        if str.Len(n) > 0:
+            kept.Push(n)
+        end
+    end
+    out.Clear()
+    each n in kept:
+        out.Push(n)
+    end
+end
+
+pub func ProjectServerFuncs(root: str, out &: Vector<str>): bool:
+    mut page_server := false
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    files.Push("main.salam")
+    each role in ["server", "stores"]:
+        dir := pth.PathJoin(root, role)
+        if os.IsDir(dir):
+            lo_proj_list(dir, role + "/", 0, files)
+        end
+    end
+    each rel in files:
+        mut a := at.NewAst()
+        mut prog := 0
+        was := lg.PauseRecord()
+        _pack := lo_focus_parse(a, pth.PathNormalize(sm.ResolveImport(root, rel)), prog)
+        lg.ResumeRecord(was)
+        if prog != 0:
+            repeat at.ChildCount(a, prog) in i:
+                d := at.Get(a, at.Child(a, prog, i))
+                if d.kind == at.AST_FUNC_DEF and d.is_server and d.name.Len() > 0:
+                    out.Push(str.Clone(d.name))
+                end
+            end
+            if str.Equals(rel, "main.salam") and PageServerSetting(a, prog):
+                page_server = true
+            end
+        end
+        at.FreeAst(a)
+    end
+    ret page_server
+end
+
 pub func ProjectSharedNames(root: str, target: str, out &: Vector<str>):
     g_lo_proj_seen.Clear()
     main_file := pth.PathNormalize(pth.PathJoin(root, "main.salam"))
@@ -677,5 +845,46 @@ pub func ProjectSharedNames(root: str, target: str, out &: Vector<str>):
             end
         end
         files.Free()
+    end
+end
+
+pub func ProjectHasId(root: str, target: str, id: str): bool:
+    if str.Len(id) == 0:
+        ret false
+    end
+    g_lo_proj_seen.Clear()
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    files.Push("main.salam")
+    each role in ["components", "pages", "stores"]:
+        dir := pth.PathJoin(root, role)
+        if os.IsDir(dir):
+            lo_proj_list(dir, role + "/", 0, files)
+        end
+    end
+    lo_proj_list(root, "", 0, files)
+    each rel in files:
+        path := pth.PathNormalize(sm.ResolveImport(root, rel))
+        if not str.Equals(path, target) and lo_proj_file_has_id(path, id):
+            ret true
+        end
+    end
+    ret false
+end
+
+pub func ProjectLintFile(log: lg.Logger, a &: at.Ast, prog: int, file: str, root: str):
+    if prog == 0 or str.Len(root) == 0:
+        ret
+    end
+    g_lo_proj_dir = root
+    defer lo_proj_dir_done()
+    if str.Equals(file, pth.PathNormalize(pth.PathJoin(root, "main.salam"))):
+        lo_proj_check_entry(log, a, prog, file)
+    else str.StartsWith(file, pth.PathNormalize(pth.PathJoin(root, "components")) + "/"):
+        if lo_proj_has_component(a, prog):
+            lo_proj_check_view(log, a, prog, file, "components")
+        end
+    else str.StartsWith(file, pth.PathNormalize(pth.PathJoin(root, "pages")) + "/"):
+        lo_proj_check_view(log, a, prog, file, "pages")
     end
 end

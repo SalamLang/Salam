@@ -103,6 +103,25 @@ func js_is_word(s: str): bool:
     ret n > 0
 end
 
+func js_blank(c: int): bool:
+    ret c == 32 or c == 10 or c == 9 or c == 13
+end
+
+func js_object_key(text: str, n: int, start: int, stop: int): bool:
+    mut a := stop
+    until a < n and js_blank(byte_at(text, a)):
+        a++
+    end
+    if a >= n or byte_at(text, a) != 58:
+        ret false
+    end
+    mut b := start - 1
+    until b >= 0 and js_blank(byte_at(text, b)):
+        b--
+    end
+    ret b >= 0 and (byte_at(text, b) == 123 or byte_at(text, b) == 44)
+end
+
 func js_next_ref(text: str, n: int, p &: int, start &: int): bool:
     until p < n:
         if not js_word_byte(byte_at(text, p)):
@@ -113,7 +132,7 @@ func js_next_ref(text: str, n: int, p &: int, start &: int): bool:
         until p < n and js_word_byte(byte_at(text, p)):
             p++
         end
-        if start == 0 or byte_at(text, start - 1) != 46:
+        if (start == 0 or byte_at(text, start - 1) != 46) and not js_object_key(text, n, start, p):
             ret true
         end
     end
@@ -128,7 +147,7 @@ func js_word_in(buf: void*, text: str, start: int, ln: int): str:
 end
 
 func js_mark_used(
-    roots: str, names: Vector<str>, texts: Vector<str>, used &: Vector<int>
+    roots: str, names: Vector<str>, texts: Vector<str>, used &: Vector<int>, closed: int
 ):
     mut head := HashMap {} as HashMap<str, int>
     defer head.Free()
@@ -171,7 +190,7 @@ func js_mark_used(
             end
             mut k := head.Get(word)
             until k >= 0:
-                if k != from and used.Get(k) == 0:
+                if k != from and used.Get(k) == 0 and (from < 0 or from >= closed or k < closed):
                     used.Set(k, 1)
                     queue.Push(k)
                 end
@@ -179,7 +198,9 @@ func js_mark_used(
             end
         end
         each o in odd:
-            if o != from and used.Get(o) == 0 and js_refs(text, names.Get(o)):
+            if o != from and used.Get(o) == 0 and (from < 0 or from >= closed or o < closed) and js_refs(
+                text, names.Get(o)
+            ):
                 used.Set(o, 1)
                 queue.Push(o)
             end
@@ -324,7 +345,7 @@ func js_prune_globals(globals: Vector<str>, code: str, hoisted &: str): Vector<s
         lines.Free()
     end
     all_text := str.BufStr(keep_text)
-    js_mark_used(all_text, lit, no_text, referenced)
+    js_mark_used(all_text, lit, no_text, referenced, 0)
     mem.Free(all_text as void*)
     each held in lit:
         mem.Free(held as void*)
@@ -370,7 +391,8 @@ func js_shake(
     seg_names: Vector<str>,
     seg_texts: Vector<str>,
     seg_used &: Vector<int>,
-    keep_mods: int
+    keep_mods: int,
+    runtime_segs: int
 ):
     mut names := Vector {} as Vector<str>
     defer names.Free()
@@ -393,7 +415,7 @@ func js_shake(
             all_roots += mods.global_texts.Get(k)
         end
     end
-    js_mark_used(all_roots, names, texts, used)
+    js_mark_used(all_roots, names, texts, used, runtime_segs)
     nsegs := seg_names.Len()
     repeat nsegs in s:
         seg_used.Set(s, used.Get(s))
@@ -562,6 +584,9 @@ func js_compile_work(
 
         _vw := lo.PrepareViewsKeepMedia(lgr, modpack, table, a, prog, path)
         mut s := sm.New(lgr, path, lp.Code(modpack))
+        if wi >= nentries:
+            sm.SetEntry(s, work.Get(0))
+        end
         sm.SetCc(s, table)
         sm.SetServerMode(1)
         sm.SetSkipStdBodies(s, true)
@@ -716,6 +741,15 @@ func js_build_bundle(
         seg_texts.Push(ptext)
         seg_used.Push(0)
     end
+    repeat len(k_dr_js_browser_names) in pi2:
+        mut ptext := store_browser_text(opt, pi2)
+        if minify_ws:
+            ptext = mn.Js(ptext)
+        end
+        seg_names.Push(k_dr_js_browser_names[pi2])
+        seg_texts.Push(ptext)
+        seg_used.Push(0)
+    end
     mut m := mods.count - 1
     until m >= 0:
         repeat mods.fn_names.Len() in si:
@@ -729,7 +763,7 @@ func js_build_bundle(
     end
 
     boot := mods.entry_name
-    js_shake(mods, boot + "\n", seg_names, seg_texts, seg_used, entries.Len())
+    js_shake(mods, boot + "\n", seg_names, seg_texts, seg_used, entries.Len(), len(k_dr_js_prelude_names) + len(k_dr_js_browser_names))
 
     mut js := str.NewBuilder()
     str.BufAppend(
@@ -920,7 +954,7 @@ func js_shake_runtime(runtime: str, page: str): str:
         i = last + 1
     end
     all_roots := str.BufStr(roots)
-    js_mark_used(all_roots, names, texts, used)
+    js_mark_used(all_roots, names, texts, used, 0)
     mem.Free(all_roots as void*)
     mut out := str.NewBuilder()
     defer str.BufFree(out)
@@ -998,6 +1032,8 @@ func collect_event_js(
     defer mk.Free()
     defer mv.Free()
     mut out := jg.NewOutput()
+    split := g_dr_split_want and minify_ws
+    out.mark_state = split
     jg.Run(lgr, a, s, prog, "page", "", false, minify_ws, ml, mk, mv, out, opt.safe)
 
     if out.fn_names.Len() == 0 and str.Len(out.globals_src) == 0:
@@ -1081,6 +1117,15 @@ func collect_event_js(
         seg_texts.Push(ptext)
         seg_used.Push(0)
     end
+    repeat len(k_dr_js_browser_names) in pi:
+        mut ptext := store_browser_text(opt, pi)
+        if minify_ws:
+            ptext = mn.Js(ptext)
+        end
+        seg_names.Push(k_dr_js_browser_names[pi])
+        seg_texts.Push(ptext)
+        seg_used.Push(0)
+    end
     mut m := mods.count - 1
     until m >= 0:
         repeat mods.fn_names.Len() in si:
@@ -1093,6 +1138,12 @@ func collect_event_js(
         m--
     end
     nbase := seg_names.Len()
+    if split:
+        mut table := HashMap {} as HashMap<str, int>
+        spl_table(table, out, mods, seg_names, seg_texts, runtime)
+        g_dr_split_loader = spl_plan(lgr, out, table, page_stem_of(path))
+        table.Free()
+    end
     prune_page := minify_ws and not lo.LazyActive()
     mut roots := out.globals_src
     if prune_page:
@@ -1110,7 +1161,7 @@ func collect_event_js(
             roots += out.fn_texts.Get(ri)
         end
     end
-    js_shake(mods, roots, seg_names, seg_texts, seg_used, 0)
+    js_shake(mods, roots, seg_names, seg_texts, seg_used, 0, len(k_dr_js_prelude_names) + len(k_dr_js_browser_names))
 
     mut js := str.NewBuilder()
     str.BufAppend(
@@ -1157,10 +1208,18 @@ func collect_event_js(
         end
     end
     if str.BufLen(runtime) > 0:
-        page_text := str.BufStr(js)
+        mut page_text := str.BufStr(js)
+        if split:
+            each chunk in g_dr_chunk_texts:
+                page_text += chunk
+            end
+        end
         lo.PruneNote(page_text)
         mut rt := str.BufStr(runtime)
         if minify_ws and not lo.LazyActive():
+            if split:
+                page_text += g_dr_split_loader
+            end
             shaken := js_shake_runtime(rt, page_text)
             mem.Free(rt as void*)
             rt = shaken

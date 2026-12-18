@@ -179,6 +179,8 @@ for (let i = 0; i < 60; i += 1) {
   await new Promise((r) => setTimeout(r, 500));
 }
 check("a rate limited chat answer comes from a fallback model", limitedPoll.json.status === "done" && limitedPoll.json.body.startsWith("Echo: rate limited chat via fallback one"), limitedPoll.json);
+const stuckApi = await (await chat(fallbackKey, { model: "salam", messages: [{ role: "user", content: "stuck in retry" }] })).json();
+check("a turn the engine keeps retrying moves on to a model that answers", (stuckApi.choices?.[0]?.message?.content ?? "").startsWith("Echo: stuck in retry via fallback two"), stuckApi);
 const allLimited = await (await chat(fallbackKey, { model: "salam", messages: [{ role: "user", content: "always limited" }] })).text();
 check("a turn every model refuses still fails cleanly", allLimited.includes("engine_failed"), allLimited.slice(-200));
 
@@ -546,6 +548,7 @@ const adm = await api("GET", "/admin/requests?project=website-bot", session);
 check("admin sees requests with the user", adm.json.requests[0]?.user?.email === ADMIN, adm.json.requests[0]);
 const sum = await api("GET", "/admin/summary", session);
 check("admin summary counts API requests and projects", sum.json.api_requests >= 2 && sum.json.top_projects.some((p) => p.name === "website-bot") && typeof sum.json.daily.at(-1).api === "number", sum.json);
+check("admin summary has a memory line", sum.json.memory && sum.json.memory.rss_mb > 0 && typeof sum.json.memory.restarts_24h === "number" && Array.isArray(sum.json.memory.recent), sum.json.memory);
 const stored = (await api("GET", "/admin/requests", session)).json.requests.find((r) => r.prompt.includes("usage please"));
 const shown = (await api("GET", "/keys/requests", session)).json.requests.find((r) => r.prompt.includes("usage please"));
 check("the owner sees estimated tokens and no cost, cache or reasoning", shown?.usage?.input === Math.ceil(shown.prompt_chars / 4) && shown.usage.output === Math.ceil(shown.completion_chars / 4) && shown.usage.cost === 0 && shown.usage.cache_read === 0 && shown.usage.cache_write === 0 && shown.usage.reasoning === 0 && shown.usage.tools === 1, shown?.usage);

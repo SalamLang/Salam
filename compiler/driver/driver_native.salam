@@ -17,6 +17,10 @@ include at "../ast.salam"
 include sm "../semantic/semantic.salam"
 include pth "../sal_path.salam"
 
+const APPLE_MACOS := 1
+const APPLE_IOS := 2
+const APPLE_IOS_SIMULATOR := 7
+
 mut g_win_res := nl.WinRes {}
 
 mut g_win_gui := false
@@ -543,12 +547,19 @@ func native_link_builtin(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, trip
     ret 0
 end
 
-func mac_sdk(): str:
+func mac_sdk(triple: str = ""): str:
     env := os.Env("SDKROOT")
     if str.Len(env) > 0 and os.Exists(env):
         ret env
     end
     mem.Free(env as void*)
+    platform := apple_platform(triple)
+    if platform != APPLE_MACOS:
+        name := platform == APPLE_IOS ? "iPhoneOS" : "iPhoneSimulator"
+        sdk := "/Applications/Xcode.app/Contents/Developer/Platforms/" + name +
+            ".platform/Developer/SDKs/" + name + ".sdk"
+        ret os.Exists(sdk) ? sdk : ""
+    end
     each c in [
         "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
         "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
@@ -565,7 +576,7 @@ func mac_lib(o: lv.Options, spec0: str, kind: str): str:
     if str.EndsWith(spec, ".tbd") or str.EndsWith(spec, ".dylib") or str.EndsWith(spec, ".a"):
         ret spec
     end
-    sdk := mac_sdk()
+    sdk := mac_sdk(o.target_triple)
     if str.Equals(kind, "framework"):
         if str.Len(sdk) > 0:
             fw := sdk + "/System/Library/Frameworks/" + spec + ".framework/" + spec + ".tbd"
@@ -599,6 +610,10 @@ func mac_system_lib(spec: str): bool:
     ) or str.Equals(spec, "System") or str.Equals(spec, "dl")
 end
 
+func mac_framework_version(name: str): str:
+    ret str.Equals(name, "AppKit") or str.Equals(name, "Foundation") ? "Versions/C/" : "Versions/A/"
+end
+
 func mac_ver_of(s: str, at: int): i64:
     p := (s as void*) as u8*
     n := str.Len(s)
@@ -624,8 +639,40 @@ func mac_ver_of(s: str, at: int): i64:
     ret ((part[0] as i64) << (16 as i64)) | (((part[1] & 255) as i64) << (8 as i64)) | ((part[2] & 255) as i64)
 end
 
+func apple_platform(triple: str): int:
+    t := str.Lower(triple)
+    if not str.Contains(t, "apple-ios"):
+        ret APPLE_MACOS
+    end
+    ret str.Contains(t, "simulator") or str.StartsWith(t, "x86_64") ? APPLE_IOS_SIMULATOR : APPLE_IOS
+end
+
+func native_set_apple(g &: ng.Ng, triple: str):
+    platform := apple_platform(triple)
+    if platform != APPLE_MACOS:
+        ng.SetApple(g, platform, mac_version(triple))
+    end
+end
+
+func ios_version(triple: str): i64:
+    t := str.Lower(triple)
+    mut v := mac_ver_of(t, str.Find(t, "apple-ios") + 9)
+    if v < (0 as i64):
+        v = mac_ver_of(os.Env("IPHONEOS_DEPLOYMENT_TARGET"), 0)
+    end
+    if v < (0 as i64):
+        v = 0x000F0000
+    end
+    a64 := str.StartsWith(t, "arm64") or str.StartsWith(t, "aarch64")
+    low := a64 and str.Contains(t, "simulator") ? 0x000E0000 : 0x000C0000
+    ret v < (low as i64) ? (low as i64) : v
+end
+
 func mac_version(triple: str): i64:
     t := str.Lower(triple)
+    if apple_platform(triple) != APPLE_MACOS:
+        ret ios_version(triple)
+    end
     mut v := -1 as i64
     i := str.Find(t, "macos")
     if i >= 0:
@@ -739,7 +786,7 @@ func macho_link_ok(triple: str, o: lv.Options, why &: str): bool:
         if i < o.link_kinds.Len():
             kind = o.link_kinds.Get(i)
         end
-        if str.Len(mac_lib(o, spec, kind)) == 0 and str.Len(mac_sdk()) > 0:
+        if str.Len(mac_lib(o, spec, kind)) == 0 and str.Len(mac_sdk(triple)) > 0:
             why = co.Format1(
                 i18.Tr("the built-in linker could not find library '%s'"), co.ArgStr(spec)
             )
@@ -764,7 +811,27 @@ func native_link_macho_as(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, ins
     if o.protect:
         l.strip = true
     end
-    nl.SetMacosVersion(l, mac_version(o.target_triple))
+    platform := apple_platform(o.target_triple)
+    if platform == APPLE_MACOS:
+        nl.SetMacosVersion(l, mac_version(o.target_triple))
+    else:
+        nl.SetApplePlatform(l, platform, mac_version(o.target_triple))
+    end
+    if str.Len(o.entry_symbol) > 0:
+        nl.SetEntry(l, o.entry_symbol)
+    end
+    sdk := mac_sdk(o.target_triple)
+    nl.SetSysroot(l, str.Len(sdk) > 0 ? sdk : o.sysroot)
+    each sc in o.sectcreate:
+        parts := str.Split(sc, ",")
+        if parts.Len() != 3:
+            lg.Log(
+                lgr, lg.PH_DRIVER, lg.LOG_ERROR, "--sectcreate wants SEG,SECT,FILE, not '" + sc + "'"
+            )
+            ret 1
+        end
+        nl.AddSectCreate(l, parts.Get(0), parts.Get(1), parts.Get(2))
+    end
     nl.AddInput(l, obj)
     each eo in o.extra_objects:
         nl.AddInput(l, eo)
@@ -782,9 +849,8 @@ func native_link_macho_as(lgr: lg.Logger, obj: str, exe: str, o: lv.Options, ins
         if str.Len(path) > 0:
             nl.AddInput(l, path)
         else str.Equals(kind, "framework"):
-            nl.AddSystemDylib(
-                l, "/System/Library/Frameworks/" + spec + ".framework/Versions/A/" + spec
-            )
+            version := platform == APPLE_MACOS ? mac_framework_version(spec) : ""
+            nl.AddSystemDylib(l, "/System/Library/Frameworks/" + spec + ".framework/" + version + spec)
         else:
             nl.AddSystemDylib(l, "/usr/lib/lib" + spec + ".dylib")
         end
@@ -1794,7 +1860,7 @@ func native_link_dll_with(
             ret 1
         end
     end
-    mut cmd := native_link_cmd(obj, dll, triple, o) + ` -shared "-Wl,--out-implib,` + implib + `"`
+    mut cmd := native_link_cmd(obj, dll, triple, o) + " -shared " + shell_arg("-Wl,--out-implib," + implib)
     defer mem.Free(cmd as void*)
     lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "native link: " + cmd)
     if SALAM_OS_WINDOWS:
@@ -2245,7 +2311,7 @@ end
 
 func mac_dsym(lgr: lg.Logger, exe: str): bool:
     each tool in ["dsymutil", "llvm-dsymutil"]:
-        cmd := tool + ` "` + exe + `"`
+        cmd := tool + " " + shell_arg(exe)
         if os.Run(cmd + " 2>/dev/null") == 0:
             lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "native link: " + cmd)
             ret true
@@ -2334,8 +2400,12 @@ func native_finish(lgr: lg.Logger, opt &: Dr, o: lv.Options, ll_src: str, ok: bo
     _pt := pf.Begin(pf.TP_CODEGEN, opt.input)
     mut g := ng.New(tos)
     ng.SetArch(g, native_target_arch(triple))
+    native_set_apple(g, triple)
     if str.Contains(triple, "androideabi"):
         ng.SetSoftFloat(g)
+        g.pic = true
+    end
+    if str.Contains(triple, "-android") and str.Equals(tri_arch(triple), "i686"):
         g.pic = true
     end
     g.release = o.release
@@ -2459,6 +2529,16 @@ func native_link_shared(lgr: lg.Logger, obj: str, out: str, triple: str, o: lv.O
     mut ok := false
     mut musl := false
     mut dir := ""
+    if str.Contains(tgt, "linux-android"):
+        if android_link_check(tgt, o, true, why):
+            ret native_link_android_as(lgr, obj, out, o, tgt, true)
+        end
+        if str.Equals(mode, "builtin"):
+            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, why)
+            ret 1
+        end
+        ret -1
+    end
     if str.Contains(tgt, "linux-musl"):
         musl = true
         ok = builtin_link_ok(tgt, o, why)
@@ -2590,6 +2670,7 @@ func native_lib_finish(
     _pt := pf.Begin(pf.TP_CODEGEN, opt.input)
     mut g := ng.New(tos)
     ng.SetArch(g, native_target_arch(triple))
+    native_set_apple(g, triple)
     if str.Contains(triple, "androideabi"):
         ng.SetSoftFloat(g)
     end

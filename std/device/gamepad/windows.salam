@@ -1,0 +1,181 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package gamepad
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    import gui.device
+    import mem
+    import str
+    import time
+end
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    extern:
+        func LoadLibraryA(name: str): void*
+        func GetProcAddress(module: void*, name: str): void*
+    end
+
+    mut _xi_get := null as void*
+    mut _xi_set := null as void*
+    mut _xi_tried := false
+    mut _xi_watch := 0
+    mut _xi_flags := 0
+    mut _xi_on := Vector {} as Vector<bool>
+    mut _xi_seen := Vector {} as Vector<u32>
+    mut _xi_next := Vector {} as Vector<i64>
+    mut _xi_quiet := Vector {} as Vector<i64>
+    mut _xi_state := null as u8*
+
+    func _xi_ready(): bool:
+        if not _xi_tried:
+            _xi_tried = true
+            each name in ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"]:
+                module := LoadLibraryA(name)
+                if module != null:
+                    _xi_get = GetProcAddress(module, "XInputGetState")
+                    _xi_set = GetProcAddress(module, "XInputSetState")
+                    if _xi_get != null and _xi_set != null:
+                        break
+                    end
+                end
+            end
+            _xi_state = mem.AllocateZeroed(64 as u64) as u8*
+            repeat 4 in i:
+                _xi_on.Push(false)
+                _xi_seen.Push(0 as u32)
+                _xi_next.Push((i * 250) as i64)
+                _xi_quiet.Push(0 as i64)
+            end
+        end
+        ret _xi_get != null and _xi_set != null
+    end
+
+    func _xi_fetch(i: int): bool:
+        get := _xi_get as extern stdcall func (u32, void*) u32
+        ret get(i as u32, ((_xi_state as i64) + ((i * 16) as i64)) as void*) == (0 as u32)
+    end
+
+    func _xi_motors(i: int, strong: f64, weak: f64): bool:
+        cell := mem.AllocateZeroed(4 as u64) as u16*
+        cell[0] = (strong * 65535.0) as int as u16
+        cell[1] = (weak * 65535.0) as int as u16
+        set := _xi_set as extern stdcall func (u32, void*) u32
+        ok := set(i as u32, cell as void*) == (0 as u32)
+        mem.Free(cell as void*)
+        ret ok
+    end
+
+    func _pump():
+        now := time.MonoMillis()
+        repeat 4 in i:
+            if _xi_on[i] or now >= _xi_next[i]:
+                there := _xi_fetch(i)
+                _xi_next.Set(i, now + (2000 as i64))
+                if there != _xi_on[i]:
+                    _xi_on.Set(i, there)
+                    _xi_flags = 3
+                end
+                packet := ((_xi_state as i64) + ((i * 16) as i64)) as u32*
+                if there and packet[0] != _xi_seen[i]:
+                    _xi_seen.Set(i, packet[0])
+                    _xi_flags |= 1
+                end
+                if there and _xi_quiet[i] > (0 as i64) and now >= _xi_quiet[i]:
+                    _xi_quiet.Set(i, 0 as i64)
+                    _off := _xi_motors(i, 0.0, 0.0)
+                end
+            end
+        end
+    end
+
+    func _index(key: str): int:
+        repeat 4 in i:
+            if key == "xi" + str.FromInt(i):
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _os_supported(): bool:
+        ret _xi_ready()
+    end
+
+    func _os_start(): bool:
+        if not _xi_ready():
+            ret false
+        end
+        repeat 4 in i:
+            _xi_next.Set(i, 0 as i64)
+        end
+        _xi_watch = device.Watch(8, ():
+            _pump()
+            ret _xi_flags != 0
+        end)
+        ret true
+    end
+
+    func _os_stop():
+        if _xi_watch != 0:
+            device.Unwatch(_xi_watch)
+            _xi_watch = 0
+        end
+        repeat 4 in i:
+            _xi_on.Set(i, false)
+            _xi_quiet.Set(i, 0 as i64)
+        end
+        _xi_flags = 0
+    end
+
+    func _os_poll(): int:
+        _pump()
+        flags := _xi_flags
+        _xi_flags = 0
+        ret flags
+    end
+
+    func _os_list(): str:
+        mut out := ""
+        repeat 4 in i:
+            if _xi_on[i]:
+                if out.Len() > 0:
+                    out += "\x1e"
+                end
+                n := str.FromInt(i)
+                out += "xi" + n + "\x1fXInput controller " + str.FromInt(i + 1) + "\x1f0\x1f0\x1f1\x1f1\x1f16\x1f6"
+            end
+        end
+        ret out
+    end
+
+    func _os_read(key: str, out: f64*): bool:
+        i := _index(key)
+        if i < 0 or not _xi_on[i]:
+            ret false
+        end
+        _shape_xinput(((_xi_state as i64) + ((i * 16) as i64)) as u8*, out)
+        ret true
+    end
+
+    func _os_rumble(key: str, strong: f64, weak: f64, ms: int): bool:
+        i := _index(key)
+        if i < 0 or not _xi_on[i]:
+            ret false
+        end
+        wanted := ms > 0 and (strong > 0.0 or weak > 0.0)
+        _xi_quiet.Set(i, wanted ? time.MonoMillis() + (ms as i64) : 0 as i64)
+        ret wanted ? _xi_motors(i, strong, weak) : _xi_motors(i, 0.0, 0.0)
+    end
+end

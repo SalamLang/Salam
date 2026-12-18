@@ -1,0 +1,248 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package sdp
+
+import mem
+import str
+
+const _NO_RTPMAP := "a payload type has no usable rtpmap line"
+
+@en "Codec"
+@fa "رمزگذار"
+pub struct Codec:
+    @en "payload"
+    @fa "نوع بار"
+    pub payload: int = 0
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "clock_rate"
+    @fa "نرخ ساعت"
+    pub clock_rate: int = 0
+    @en "channels"
+    @fa "کانال ها"
+    pub channels: int = 1
+    @en "params"
+    @fa "پارامترها"
+    pub params: str = ""
+    @en "feedback"
+    @fa "بازخوردها"
+    pub feedback: Vector<str> = Vector {}
+    pub _own: Vector<i64> = Vector {}
+
+    @en "Param"
+    @fa "پارامتر"
+    pub func Param(name: str): str:
+        mut at := 0
+        text := this.params
+        n := text.Len()
+        until at < n:
+            stop := _index_in(text, 59, at, n)
+            until at < stop and (text[at] as int) == _SPACE:
+                at++
+            end
+            equal := _index_in(text, 61, at, stop)
+            if equal < stop and _same_piece(text, at, equal, name):
+                ret text.Substr(equal + 1, stop - equal - 1)
+            end
+            at = stop + 1
+        end
+        ret ""
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        this.feedback.Free()
+        _drop(this._own)
+    end
+end
+
+@en "Extension"
+@fa "افزونه"
+pub struct Extension:
+    @en "id"
+    @fa "شناسه"
+    pub id: int = 0
+    @en "uri"
+    @fa "نشانی افزونه"
+    pub uri: str = ""
+    @en "direction"
+    @fa "جهت افزونه"
+    pub direction: str = ""
+    pub _own: Vector<i64> = Vector {}
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        _drop(this._own)
+    end
+end
+
+@en "Msid"
+@fa "شناسه‌جریان"
+pub struct Msid:
+    @en "stream"
+    @fa "جریان"
+    pub stream: str = ""
+    @en "track"
+    @fa "شیار"
+    pub track: str = ""
+    pub _own: Vector<i64> = Vector {}
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        _drop(this._own)
+    end
+end
+
+func _payload_rest(value: str, payload: int): int:
+    space := _index(value, _SPACE, 0)
+    if space >= value.Len():
+        ret -1
+    end
+    ret _number_in(value, 0, space, 127) == (payload as i64) ? space + 1 : -1
+end
+
+func _static_codec(c &: Codec):
+    switch c.payload:
+        0:
+            c.name = "PCMU"
+            break
+        end
+        8:
+            c.name = "PCMA"
+            break
+        end
+        9:
+            c.name = "G722"
+            break
+        end
+        13:
+            c.name = "CN"
+            break
+        end
+        else: ret end
+    end
+    c.clock_rate = 8000
+end
+
+func _read_rtpmap(c &: Codec, value: str, from: int): bool:
+    slash := _index(value, 47, from)
+    second := _index(value, 47, slash + 1)
+    rate := _number_in(value, slash + 1, second, 2147483647)
+    if slash == from or rate < 1:
+        ret false
+    end
+    if second < value.Len():
+        channels := _number_in(value, second + 1, value.Len(), 255)
+        if channels < 1:
+            ret false
+        end
+        c.channels = channels as int
+    end
+    c.name = _keep(c._own, value, from, slash)
+    c.clock_rate = rate as int
+    ret true
+end
+
+func _read_codec(c &: Codec, items: Vector<Attribute>): str:
+    each a in items:
+        wild := a.name == "rtcp-fb" and a.value.StartsWith("* ")
+        rest := wild ? 2 : _payload_rest(a.value, c.payload)
+        if rest < 0:
+            continue
+        end
+        switch a.name:
+            "rtpmap":
+                if c.name == "" and not _read_rtpmap(c, a.value, rest):
+                    ret _NO_RTPMAP
+                end
+                break
+            end
+            "fmtp":
+                if c.params == "":
+                    c.params = _keep(c._own, a.value, rest, a.value.Len())
+                end
+                break
+            end
+            "rtcp-fb":
+                if c.feedback.Len() >= _MAX_FEEDBACK:
+                    ret "a payload type has more than 64 rtcp-fb lines"
+                end
+                c.feedback.Push(_keep(c._own, a.value, rest, a.value.Len()))
+                break
+            end
+        end
+    end
+    if c.name == "":
+        _static_codec(c)
+    end
+    ret c.name == "" ? _NO_RTPMAP : ""
+end
+
+func _add_codec(out &: Vector<Codec>, items: Vector<Attribute>, format: str) throw:
+    payload := _number(format, 127)
+    if payload < 0:
+        throw Error.New(ErrorKind.Syntax, "a payload type is not a number from 0 to 127")
+    end
+    each c in out:
+        if c.payload == (payload as int):
+            throw Error.New(ErrorKind.Syntax, "a payload type is listed twice")
+        end
+    end
+    mut c := Codec { payload = payload as int }
+    problem := _read_codec(c, items)
+    if problem != "":
+        c.Free()
+        throw Error.New(ErrorKind.Syntax, problem)
+    end
+    out.Push(c)
+end
+
+func _read_extension(value: str): Extension throw:
+    space := _index(value, _SPACE, 0)
+    mut slash := _index(value, 47, 0)
+    if slash > space:
+        slash = space
+    end
+    id := _number_in(value, 0, slash, 4351)
+    stop := _index(value, _SPACE, space + 1)
+    if id < 1 or stop <= space + 1:
+        throw Error.New(ErrorKind.Syntax, "an extmap line is malformed")
+    end
+    mut out := Extension { id = id as int }
+    out.uri = _keep(out._own, value, space + 1, stop)
+    out.direction = _keep(out._own, value, slash + 1, space)
+    ret out
+end
+
+@en "FreeCodecs"
+@fa "آزادسازی رمزگذارها"
+pub func FreeCodecs(list &: Vector<Codec>):
+    repeat list.Len() in i:
+        list.Ref(i).Free()
+    end
+    list.Free()
+end
+
+@en "FreeExtensions"
+@fa "آزادسازی افزونه ها"
+pub func FreeExtensions(list &: Vector<Extension>):
+    repeat list.Len() in i:
+        list.Ref(i).Free()
+    end
+    list.Free()
+end

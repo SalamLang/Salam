@@ -1,0 +1,328 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "qrcode"
+@fa "کیو‌آر‌کد"
+package qrcode
+
+@en "Level"
+@fa "سطح‌تصحیح"
+pub enum Level:
+    @en "L"
+    @fa "کم"
+    L, @en "M"
+    @fa "متوسط"
+    M, @en "Q"
+    @fa "زیاد"
+    Q, @en "H"
+    @fa "بالا"
+    H
+end
+
+@en "Options"
+@fa "گزینه‌ها"
+pub struct Options:
+    @en "level"
+    @fa "سطح"
+    pub level: Level = Level.M
+    @en "min_version"
+    @fa "کمینه نسخه"
+    pub min_version: int = 1
+    @en "max_version"
+    @fa "بیشینه نسخه"
+    pub max_version: int = 40
+    @en "mask"
+    @fa "ماسک"
+    pub mask: int = -1
+    @en "boost"
+    @fa "تقویت"
+    pub boost: bool = true
+    @en "eci"
+    @fa "ای سی آی"
+    pub eci: bool = true
+end
+
+@en "Code"
+@fa "کد"
+pub struct Code:
+    @en "size"
+    @fa "اندازه"
+    pub size: int = 0
+    @en "version"
+    @fa "نسخه"
+    pub version: int = 0
+    @en "level"
+    @fa "سطح"
+    pub level: Level = Level.M
+    @en "mask"
+    @fa "ماسک"
+    pub mask: int = 0
+    @en "modules"
+    @fa "ماژول‌ها"
+    pub modules: Vector<u8> = Vector {}
+
+    @en "Get"
+    @fa "تیره است"
+    pub func Get(x: int, y: int): bool:
+        if x < 0 or y < 0 or x >= this.size or y >= this.size: ret false end
+        ret this.modules.Get(y * this.size + x) != (0 as u8)
+    end
+end
+
+func _lvl(l: Level): int:
+    ret match l:
+        Level.L: 0 end
+        Level.M: 1 end
+        Level.Q: 2 end
+        Level.H: 3 end
+    end
+end
+
+func _level_of(i: int): Level:
+    if i == 0: ret Level.L end
+    if i == 2: ret Level.Q end
+    if i == 3: ret Level.H end
+    ret Level.M
+end
+
+func _byte(s: str, i: int): int:
+    ret (s[i] as int) & 255
+end
+
+func _pick_mode(text: str): int:
+    n := text.Len()
+    mut numeric := true
+    mut alnum := true
+    repeat n in i:
+        c := _byte(text, i)
+        if c < 48 or c > 57: numeric = false end
+        if _alnum_value(c) < 0:
+            alnum = false
+            ret 4
+        end
+    end
+    if numeric: ret 1 end
+    if alnum: ret 2 end
+    ret 4
+end
+
+func _has_high(text: str): bool:
+    repeat text.Len() in i:
+        if _byte(text, i) >= 128: ret true end
+    end
+    ret false
+end
+
+func _bit_len(mode: int, n: int, version: int, eci: bool): int:
+    if n == 0: ret 0 end
+    cc := _count_bits(mode, version)
+    if n >= (1 << cc): ret -1 end
+    mut bits := 4 + cc
+    if mode == 1:
+        bits += (n / 3) * 10
+        if n % 3 == 1: bits += 4 end
+        if n % 3 == 2: bits += 7 end
+    else mode == 2:
+        bits += (n / 2) * 11 + (n % 2) * 6
+    else:
+        bits += n * 8
+    end
+    if eci: bits += 12 end
+    ret bits
+end
+
+func _put(bits &: Vector<u8>, v: int, n: int):
+    mut i := n - 1
+    until i >= 0:
+        bits.Push(((v >> i) & 1) as u8)
+        i--
+    end
+end
+
+func _write_data(bits &: Vector<u8>, text: str, mode: int, version: int, eci: bool):
+    n := text.Len()
+    if n == 0: ret end
+    if eci:
+        _put(bits, 7, 4)
+        _put(bits, 26, 8)
+    end
+    _put(bits, mode, 4)
+    _put(bits, n, _count_bits(mode, version))
+    if mode == 1:
+        mut i := 0
+        until i < n:
+            mut k := n - i
+            if k > 3: k = 3 end
+            mut v := 0
+            repeat k in j:
+                v = v * 10 + _byte(text, i + j) - 48
+            end
+            _put(bits, v, k * 3 + 1)
+            i += k
+        end
+    else mode == 2:
+        mut i := 0
+        until i + 1 < n:
+            _put(bits, _alnum_value(_byte(text, i)) * 45 + _alnum_value(_byte(text, i + 1)), 11)
+            i += 2
+        end
+        if i < n: _put(bits, _alnum_value(_byte(text, i)), 6) end
+    else:
+        repeat n in i:
+            _put(bits, _byte(text, i), 8)
+        end
+    end
+end
+
+func _codewords(text: str, mode: int, version: int, lvl: int, eci: bool, out &: Vector<int>):
+    cap := _data_codewords(version, lvl) * 8
+    mut bits := Vector {} as Vector<u8>
+    bits.Reserve(cap)
+    _write_data(bits, text, mode, version, eci)
+    mut term := cap - bits.Len()
+    if term > 4: term = 4 end
+    _put(bits, 0, term)
+    until bits.Len() % 8 != 0:
+        bits.Push(0 as u8)
+    end
+    out.Clear()
+    mut i := 0
+    until i < bits.Len():
+        mut v := 0
+        repeat 8 in j:
+            v = (v << 1) | (bits.Get(i + j) as int)
+        end
+        out.Push(v)
+        i += 8
+    end
+    bits.Free()
+    mut pad := 0xEC
+    until out.Len() < cap / 8:
+        out.Push(pad)
+        pad ^= 0xEC ^ 0x11
+    end
+end
+
+func _interleave(data &: Vector<int>, version: int, lvl: int, out &: Vector<int>):
+    nb := _num_blocks(lvl, version)
+    ecl := _ecc_per_block(lvl, version)
+    raw := _raw_modules(version) / 8
+    short := nb - raw % nb
+    short_len := raw / nb
+    stride := short_len + 1
+    mut g := _gf_new()
+    mut div := Vector {} as Vector<int>
+    _rs_divisor(g, ecl, div)
+    mut rem := Vector {} as Vector<int>
+    mut blocks := Vector {} as Vector<int>
+    total := nb * stride
+    blocks.Reserve(total)
+    mut k := 0
+    repeat nb in i:
+        mut dlen := short_len - ecl
+        if i >= short: dlen++ end
+        repeat dlen in j:
+            blocks.Push(data.Get(k + j))
+        end
+        if i < short: blocks.Push(0) end
+        _rs_remainder(g, data, k, dlen, div, rem)
+        repeat ecl in j:
+            blocks.Push(rem.Get(j))
+        end
+        k += dlen
+    end
+    out.Clear()
+    out.Reserve(raw)
+    repeat stride in i:
+        repeat nb in j:
+            if i != short_len - ecl or j >= short:
+                out.Push(blocks.Get(j * stride + i))
+            end
+        end
+    end
+    blocks.Free()
+    rem.Free()
+    div.Free()
+    _gf_free(g)
+end
+
+func _fail(msg: str): Error:
+    ret Error.New(ErrorKind.InvalidArgument, msg).Wrap("qrcode")
+end
+
+@en "EncodeWith"
+@fa "کدگذاری با گزینه‌ها"
+pub func EncodeWith(text: str, opts: Options): Code throw:
+    if opts.min_version < 1 or opts.max_version > 40 or opts.min_version > opts.max_version:
+        throw _fail("version range must be within 1 to 40")
+    end
+    if opts.mask < -1 or opts.mask > 7:
+        throw _fail("mask must be -1 or 0 to 7")
+    end
+    n := text.Len()
+    mode := _pick_mode(text)
+    eci := opts.eci and mode == 4 and _has_high(text)
+    mut lvl := _lvl(opts.level)
+    mut version := opts.min_version
+    mut used := _bit_len(mode, n, version, eci)
+    until used < 0 or used > _data_codewords(version, lvl) * 8:
+        if version >= opts.max_version:
+            throw _fail("text is too long for a QR code")
+        end
+        version++
+        used = _bit_len(mode, n, version, eci)
+    end
+    if opts.boost:
+        mut l := lvl + 1
+        until l <= 3:
+            if used <= _data_codewords(version, l) * 8: lvl = l end
+            l++
+        end
+    end
+    mut data := Vector {} as Vector<int>
+    _codewords(text, mode, version, lvl, eci, data)
+    mut all := Vector {} as Vector<int>
+    _interleave(data, version, lvl, all)
+    data.Free()
+    mut g := _grid_new(version * 4 + 17)
+    _draw_function_patterns(g, version, lvl)
+    _draw_codewords(g, all)
+    all.Free()
+    mut mask := opts.mask
+    if mask < 0: mask = _choose_mask(g, lvl) end
+    _apply_mask(g, mask)
+    _draw_format(g, lvl, mask)
+    g.fn.Free()
+    mut code := Code {
+        size = g.size,
+        version = version,
+        level = _level_of(lvl),
+        mask = mask
+    }
+    code.modules = g.mods
+    ret code
+end
+
+@en "Encode"
+@fa "کدگذاری"
+pub func Encode(text: str, level: Level): Code throw:
+    ret try EncodeWith(text, Options { level = level })
+end
+
+@en "Free"
+@fa "آزادسازی"
+pub func Free(code &: Code):
+    code.modules.Free()
+    code.size = 0
+    code.version = 0
+end

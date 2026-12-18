@@ -34,6 +34,29 @@ func js_defs_name_for(s &: Sema, t: int): str:
     ret derive_key(type_to_string(s, t))
 end
 
+func js_enum_title(s &: Sema, t: int): str:
+    ret str.Replace(str.Replace(type_disp(s, t), "\x01", ""), "\x02", "")
+end
+
+func js_defs_free_name(d &: SchemaDefs, want: str): str:
+    mut name := want
+    mut n := 2
+    until js_defs_named(d, name):
+        name = want + "_" + n
+        n++
+    end
+    ret name
+end
+
+func js_defs_named(d &: SchemaDefs, name: str): bool:
+    repeat d.names.Len() in i:
+        if str.Equals(d.names.Get(i), name):
+            ret true
+        end
+    end
+    ret false
+end
+
 func js_title_of(s &: Sema, t: int): str:
     sym := ty_at(s, t).decl
     if sym == 0:
@@ -176,7 +199,7 @@ func js_enum(s &: Sema, a &: at.Ast, t: int, d &: SchemaDefs): str:
     if n == 0:
         ret ""
     end
-    name := js_defs_name_for(s, t)
+    name := js_defs_free_name(d, js_defs_name_for(s, t))
     d.names.Push(name)
     d.types.Push(t)
     d.bodies.Push(
@@ -299,7 +322,7 @@ func js_struct_body(
         if hit >= 0:
             ret "{\"$ref\":\"#/$defs/" + d.names.Get(hit) + "\"}"
         end
-        name := js_defs_name_for(s, t)
+        name := js_defs_free_name(d, js_defs_name_for(s, t))
         slot := d.names.Len()
         d.names.Push(name)
         d.types.Push(t)
@@ -309,6 +332,57 @@ func js_struct_body(
             ret ""
         end
         d.bodies.Set(slot, body)
+        ret "{\"$ref\":\"#/$defs/" + name + "\"}"
+    end
+
+    func js_enum_data(s &: Sema, a &: at.Ast, t: int, d &: SchemaDefs, sp: co.SrcSpan): str:
+        hit := js_defs_find(d, t)
+        if hit >= 0:
+            ret "{\"$ref\":\"#/$defs/" + d.names.Get(hit) + "\"}"
+        end
+        title := js_enum_title(s, t)
+        name := js_defs_free_name(d, derive_key(title))
+        slot := d.names.Len()
+        d.names.Push(name)
+        d.types.Push(t)
+        d.bodies.Push("")
+        mut units := ""
+        mut arms := ""
+        repeat enum_case_count(s, t) in i:
+            cs := enum_case_struct(s, t, i)
+            mname := enum_case_member(s, cs)
+            mut fields := Vector {} as Vector<str>
+            enum_case_fields(s, a, cs, fields)
+            nf := fields.Len()
+            fields.Free()
+            if nf == 0:
+                units = units + (str.Len(units) > 0 ? "," : "") + js_qs(mname)
+                continue
+            end
+            ct := sym_at(s, cs).ty
+            cname := js_defs_free_name(d, name + "_" + derive_key(mname))
+            cslot := d.names.Len()
+            d.names.Push(cname)
+            d.types.Push(ct)
+            d.bodies.Push("")
+            body := js_struct_body(s, a, ct, mname, d, sp)
+            if str.Len(body) == 0:
+                ret ""
+            end
+            d.bodies.Set(cslot, body)
+            arms = arms + (str.Len(arms) > 0 ? "," : "") + "{\"type\":\"object\",\"properties\":{"
+            arms = arms + js_member(mname, "{\"$ref\":\"#/$defs/" + cname + "\"}") + "},\"required\":["
+            arms = arms + js_qs(mname) + "],\"additionalProperties\":false}"
+        end
+        if str.Len(units) > 0:
+            units = "{\"enum\":[" + units + "]}" + (str.Len(arms) > 0 ? "," : "")
+        end
+        d.bodies.Set(
+            slot,
+            "{\"title\":" + js_qs(title) + js_doc_member(
+                s, a, enum_data_sym(s, t)
+            ) + ",\"oneOf\":[" + units + arms + "]}"
+        )
         ret "{\"$ref\":\"#/$defs/" + name + "\"}"
     end
 
@@ -339,7 +413,7 @@ func js_struct_body(
         end
         plain := js_scalar(s, t)
         if str.Len(plain) > 0:
-            ret plain
+            ret vt_schema_extra(s, a, t, plain)
         end
         if opt_inner(s, t) != TYPE_NONE:
             oinner := js_schema(s, a, opt_inner(s, t), d, sp)
@@ -348,6 +422,9 @@ func js_struct_body(
         v := ty_at(s, t)
         if v.kind == TY_ENUM:
             ret js_enum(s, a, t, d)
+        end
+        if v.kind == TY_VARIANT and enum_data_sym(s, t) != 0:
+            ret js_enum_data(s, a, t, d, sp)
         end
         if v.kind == TY_PTR:
             ret js_ptr(s, a, t, d, sp)

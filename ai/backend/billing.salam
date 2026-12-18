@@ -2687,7 +2687,7 @@ pub func Windows(uid: str, kind: str, h5 &: int, day &: int, week &: int):
     low := h5_from < week_from ? h5_from : week_from
     mut sql := "SELECT COALESCE(SUM(created > ?3), 0), COALESCE(SUM(created > ?4), 0), COALESCE(SUM(created > ?5), 0) FROM api_requests WHERE user_id = ?1 AND created > ?2"
     if kind == "chat":
-        sql = "SELECT COALESCE(SUM(m.created > ?3), 0), COALESCE(SUM(m.created > ?4), 0), COALESCE(SUM(m.created > ?5), 0) FROM messages m JOIN chats c ON c.id = m.chat_id WHERE c.user_id = ?1 AND m.role = 'user' AND m.created > ?2"
+        sql = "SELECT COALESCE(SUM(m.created > ?3), 0), COALESCE(SUM(m.created > ?4), 0), COALESCE(SUM(m.created > ?5), 0) FROM messages m JOIN chats c ON c.id = m.chat_id WHERE (m.sender_user_id = ?1 OR (m.sender_user_id = 0 AND c.user_id = ?1)) AND m.role = 'user' AND m.created > ?2"
     end
     mut a := two(uid, n(low))
     a.Push(n(aistore.DayStart()))
@@ -2781,6 +2781,55 @@ pub func LimitsOf(uid: str): Limits:
         max_input = p.max_input,
         max_output = p.max_output
     }
+end
+
+// Sandbox RAM and /work disk tier for the account's active plan. The built-in
+// plans keep their fixed tiers, but an admin-created (custom id), gifted or
+// legacy plan must never silently fall back to the free 1g tier: derive its
+// tier from the resolved limits instead (uncapped -> 5g, then by the plan's
+// parallel-session count), with 2g as the floor for any other paid plan.
+pub func SandboxMemory(uid: str): str:
+    mut raw := "free"
+    mut expires := 0 as i64
+    mut started := 0 as i64
+    mut source := ""
+    mut sub_par := 0
+    aistore.Lock()
+    _h := active_of(uid, raw, expires, started, source, sub_par)
+    aistore.Unlock()
+    if raw == "trial":
+        ret "2g"
+    end
+    if raw == "plus":
+        ret "3g"
+    end
+    if raw == "pro":
+        ret "4g"
+    end
+    if str.StartsWith(raw, "unlimited"):
+        ret "5g"
+    end
+    if raw == "free":
+        ret "1g"
+    end
+    lim := LimitsOf(uid)
+    if lim.plan == raw:
+        if lim.chat_5h == 0 and lim.api_5h == 0 and lim.chat_daily == 0 and lim.api_daily == 0 and
+            lim.chat_weekly == 0 and lim.api_weekly == 0:
+            ret "5g"
+        end
+        if lim.parallel >= 3:
+            ret "4g"
+        end
+        if lim.parallel == 2:
+            ret "3g"
+        end
+        ret "2g"
+    end
+    if sub_par >= 2:
+        ret "3g"
+    end
+    ret "2g"
 end
 
 pub func Routes(r &: router.Router):

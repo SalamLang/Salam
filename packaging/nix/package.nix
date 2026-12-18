@@ -60,6 +60,9 @@ stdenv.mkDerivation {
     install -Dm755 salam $out/lib/salam/salam
     cp -r std $out/lib/salam/std
     [ -d sysroots ] && cp -r sysroots $out/lib/salam/sysroots
+    for part in tools mobile android; do
+      [ ! -d "$part" ] || cp -r "$part" "$out/lib/salam/$part"
+    done
 
     # salam finds std/ relative to its own path, which a bare $PATH lookup
     # does not supply, so the wrapper pins it.

@@ -555,6 +555,9 @@ func exec_stmt(
     ip &: Interp, a &: at.Ast, env: int, fr &: Frame, n: int, retv &: Value
 ): int:
     tick(ip)
+    if g_sig_any != 0:
+        signal_poll(ip, a)
+    end
     if ip.failed:
         ret FLOW_NORMAL
     end
@@ -590,10 +593,15 @@ func exec_stmt(
         ret FLOW_NORMAL
     end
     if k == at.AST_ASSIGN:
+        ip.tw_depth++
+        mut af := FLOW_NORMAL
         if node.op == tok.TK_ASSIGN:
-            ret interp_assign_plain(ip, a, env, n)
+            af = interp_assign_plain(ip, a, env, n)
+        else:
+            af = interp_assign_compound(ip, a, env, n)
         end
-        ret interp_assign_compound(ip, a, env, n)
+        ip.tw_depth--
+        ret af
     end
     if k == at.AST_IF:
         cv := eval(ip, a, env, node.a)
@@ -619,6 +627,9 @@ func exec_stmt(
     if k == at.AST_UNTIL:
         until true:
             tick(ip)
+            if ip.gc_new >= ip.gc_next:
+                gc_maybe(ip)
+            end
             if ip.failed:
                 ret FLOW_NORMAL
             end
@@ -703,6 +714,9 @@ func exec_stmt(
         mut kk := start
         until rep_more(kk, endv, step, uns):
             tick(ip)
+            if ip.gc_new >= ip.gc_next:
+                gc_maybe(ip)
+            end
             if ip.failed:
                 ret FLOW_NORMAL
             end
@@ -740,6 +754,9 @@ func exec_stmt(
         end
         until true:
             tick(ip)
+            if ip.gc_new >= ip.gc_next:
+                gc_maybe(ip)
+            end
             if ip.failed:
                 ret FLOW_NORMAL
             end
@@ -798,6 +815,10 @@ func exec_stmt(
         if ip.failed:
             ret FLOW_NORMAL
         end
+        hmark := ip.held_val.Len()
+        ip.held_node.Push(-1)
+        ip.held_env.Push(-1)
+        ip.held_val.Push(subj2)
         mut matched := false
         mut ci := 0
         cc := at.ChildCount(a, n)
@@ -807,6 +828,7 @@ func exec_stmt(
             if not matched:
                 matched = interp_case_matches(ip, a, env, cs, subj2)
                 if ip.failed:
+                    release_held(ip, hmark)
                     ret FLOW_NORMAL
                 end
             end
@@ -815,16 +837,20 @@ func exec_stmt(
                 if f == FLOW_BREAK:
                     if ip.break_levels > 1:
                         ip.break_levels--
+                        release_held(ip, hmark)
                         ret f
                     end
                     ip.break_levels = 0
+                    release_held(ip, hmark)
                     ret FLOW_NORMAL
                 end
                 if f != FLOW_NORMAL:
+                    release_held(ip, hmark)
                     ret f
                 end
             end
         end
+        release_held(ip, hmark)
         ret FLOW_NORMAL
     end
     if k == at.AST_RETURN:

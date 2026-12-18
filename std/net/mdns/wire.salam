@@ -1,0 +1,325 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mdns
+
+func _wrong(why: str): Error:
+    ret Error.New(ErrorKind.Syntax, why).Wrap("mdns")
+end
+
+func _address4(data: void*, at: int): str:
+    mut sb := str.NewBuilder()
+    repeat 4 in i:
+        if i > 0:
+            str.BufAppend(sb, ".")
+        end
+        part := str.FromInt(dnswire.Byte(data, at + i) as i64)
+        str.BufAppend(sb, part)
+        mem.Free(part as void*)
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _free_record(r &: Record):
+    dnswire.FreeLabels(r.name)
+    dnswire.FreeLabels(r.target)
+    if r.address.Len() > 0:
+        mem.Free(r.address as void*)
+        r.address = ""
+    end
+    r.text.Free()
+end
+
+func _read_record(data: void*, n: int, at: int, next &: int, why &: str): Record:
+    mut r := Record {}
+    mut p := 0
+    r.name = dnswire.ReadLabels(data, n, at, p)
+    if p < 0 or p + 10 > n:
+        why = "a record name is malformed"
+        ret r
+    end
+    r.rtype = dnswire.Get16(data, p)
+    r.flush = dnswire.Byte(data, p + 2) >= 128
+    r.ttl = dnswire.GetTTL(data, p + 4)
+    size := dnswire.Get16(data, p + 8)
+    start := p + 10
+    stop := start + size
+    if stop > n:
+        why = "a record runs past the end of the packet"
+        ret r
+    end
+    mut used := stop
+    switch r.rtype:
+        1:
+            if size != 4:
+                why = "an address record has the wrong size"
+                ret r
+            end
+            r.address = _address4(data, start)
+            break
+        end
+        12, 33:
+            mut from := start
+            if r.rtype == TypeSRV:
+                if size < 7:
+                    why = "a service record is too short"
+                    ret r
+                end
+                r.port = dnswire.Get16(data, start + 4)
+                from = start + 6
+            end
+            r.target = dnswire.ReadLabels(data, stop, from, used)
+            if used != stop:
+                why = "the target of a record is malformed"
+                ret r
+            end
+            break
+        end
+        16:
+            if size > _MAX_TEXT:
+                why = "a text record is larger than 1300 bytes"
+                ret r
+            end
+            repeat size in i:
+                r.text.Push(dnswire.Byte(data, start + i) as u8)
+            end
+            break
+        end
+    end
+    next = stop
+    ret r
+end
+
+func _put16(b &: compress.ByteBuf, v: int):
+    compress.BufPush(b, (v >> 8) & 255)
+    compress.BufPush(b, v & 255)
+end
+
+func _put_address4(b &: compress.ByteBuf, address: str): bool:
+    mut parts := str.Split(address, ".")
+    defer parts.FreeAll()
+    if parts.Len() != 4:
+        ret false
+    end
+    repeat 4 in i:
+        mut ok := false
+        v := str.ToInt64(parts.Get(i), ok)
+        if not ok or v < 0 or v > 255:
+            ret false
+        end
+        compress.BufPush(b, v as int)
+    end
+    ret true
+end
+
+func _put_data(b &: compress.ByteBuf, r: Record): bool:
+    if r.rtype == dns.TypeA:
+        ret _put_address4(b, r.address)
+    end
+    if r.rtype == dns.TypePTR:
+        ret dnswire.PutLabels(b, r.target)
+    end
+    if r.rtype == TypeSRV:
+        _put16(b, 0)
+        _put16(b, 0)
+        _put16(b, r.port)
+        ret dnswire.PutLabels(b, r.target)
+    end
+    if r.rtype == dns.TypeTXT and r.text.Len() <= _MAX_TEXT:
+        if r.text.Len() == 0:
+            compress.BufPush(b, 0)
+        end
+        each v in r.text:
+            compress.BufPush(b, v as int)
+        end
+        ret true
+    end
+    ret false
+end
+
+func _put_record(b &: compress.ByteBuf, r: Record): bool:
+    if not dnswire.PutLabels(b, r.name):
+        ret false
+    end
+    _put16(b, r.rtype)
+    _put16(b, r.flush ? 32769 : 1)
+    _put16(b, (r.ttl >> 16) & 32767)
+    _put16(b, r.ttl & 65535)
+    size_at := b.len
+    _put16(b, 0)
+    start := b.len
+    if not _put_data(b, r):
+        ret false
+    end
+    size := b.len - start
+    compress.BufSet(b, size_at, size >> 8)
+    compress.BufSet(b, size_at + 1, size & 255)
+    ret true
+end
+
+func _same_key(text: Vector<u8>, at: int, size: int, key: str): bool:
+    n := key.Len()
+    if size < n or (size > n and text.Get(at + n) != (61 as u8)):
+        ret false
+    end
+    repeat n in i:
+        mut a := text.Get(at + i) as int
+        mut b := (key[i] as int) & 255
+        if a >= 65 and a <= 90: a += 32 end
+        if b >= 65 and b <= 90: b += 32 end
+        if a != b:
+            ret false
+        end
+    end
+    ret true
+end
+
+@en "FreePacket"
+@fa "آزادسازی بسته"
+pub func FreePacket(p &: Packet):
+    repeat p.questions.Len() in i:
+        mut q := p.questions.Get(i)
+        dnswire.FreeLabels(q.name)
+    end
+    p.questions.Free()
+    repeat p.records.Len() in i:
+        mut r := p.records.Get(i)
+        _free_record(r)
+    end
+    p.records.Free()
+end
+
+@en "Decode"
+@fa "کدگشایی"
+pub func Decode(data: void*, n: int): Packet throw:
+    if n < 12:
+        throw _wrong("a packet is shorter than its 12 byte header")
+    end
+    if n > _MAX_PACKET:
+        throw _wrong("a packet is larger than 9000 bytes")
+    end
+    mut out := Packet {
+        id = dnswire.Get16(data, 0),
+        response = dnswire.Byte(data, 2) >= 128,
+        truncated = (dnswire.Byte(data, 2) & 2) != 0
+    }
+    asked := dnswire.Get16(data, 4)
+    given := dnswire.Get16(data, 6) + dnswire.Get16(data, 8) + dnswire.Get16(data, 10)
+    if asked + given > _MAX_RECORDS:
+        throw _wrong("a packet has more than 256 questions and records")
+    end
+    mut at := 12
+    mut why := ""
+    repeat asked:
+        mut p := 0
+        mut name := dnswire.ReadLabels(data, n, at, p)
+        if p < 0 or p + 4 > n:
+            dnswire.FreeLabels(name)
+            why = "a question is malformed"
+            break
+        end
+        out.questions.Push(Question {
+            name = name,
+            rtype = dnswire.Get16(data, p),
+            unicast = dnswire.Byte(data, p + 2) >= 128
+        })
+        at = p + 4
+    end
+    mut left := given
+    until left > 0 and why == "":
+        mut r := _read_record(data, n, at, at, why)
+        if why == "":
+            out.records.Push(r)
+        else:
+            _free_record(r)
+        end
+        left--
+    end
+    if why != "":
+        FreePacket(out)
+        throw _wrong(why)
+    end
+    ret out
+end
+
+@en "Encode"
+@fa "کدگذاری"
+pub func Encode(p: Packet): compress.ByteBuf throw:
+    mut b := compress.NewByteBuf()
+    _put16(b, p.id)
+    _put16(b, (p.response ? 33792 : 0) + (p.truncated ? 512 : 0))
+    _put16(b, p.questions.Len())
+    _put16(b, p.records.Len())
+    _put16(b, 0)
+    _put16(b, 0)
+    mut ok := p.questions.Len() + p.records.Len() <= _MAX_RECORDS
+    each q in p.questions:
+        ok = ok and dnswire.PutLabels(b, q.name)
+        _put16(b, q.rtype)
+        _put16(b, q.unicast ? 32769 : 1)
+    end
+    each r in p.records:
+        ok = ok and _put_record(b, r)
+    end
+    if not ok or b.len > _MAX_PACKET:
+        compress.BufFree(b)
+        throw _wrong("a name, an address or the size of the packet is not valid")
+    end
+    ret b
+end
+
+@en "AddText"
+@fa "افزودن متن"
+pub func AddText(text &: Vector<u8>, key: str, value: str): bool:
+    size := key.Len() + 1 + value.Len()
+    if key.Len() == 0 or key.Includes("=") or size > 255 or text.Len() + size + 1 > _MAX_TEXT:
+        ret false
+    end
+    text.Push(size as u8)
+    repeat key.Len() in i:
+        text.Push(key[i] as u8)
+    end
+    text.Push(61 as u8)
+    repeat value.Len() in i:
+        text.Push(value[i] as u8)
+    end
+    ret true
+end
+
+@en "GetText"
+@fa "گرفتن متن"
+pub func GetText(text: Vector<u8>, key: str, found &: bool): str:
+    found = false
+    mut at := 0
+    mut sb := str.NewBuilder()
+    until at < text.Len() and not found:
+        size := text.Get(at) as int
+        if at + 1 + size > text.Len():
+            break
+        end
+        if key.Len() > 0 and _same_key(text, at + 1, size, key):
+            found = true
+            mut from := at + 2 + key.Len()
+            until from < at + 1 + size:
+                str.BufAppendChar(sb, text.Get(from) as int)
+                from++
+            end
+        end
+        at += size + 1
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end

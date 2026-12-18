@@ -41,6 +41,8 @@ if not SALAM_FREESTANDING:
             func FindFirstFileW(pat: void*, data: void*): void*
             func FindNextFileW(h: void*, data: void*): int
             func FindClose(h: void*): int
+            func GetCommandLineW(): void*
+            func GetEnvironmentVariableW(name: void*, buf: void*, size: u32): u32
             func _wopen(path: void*, flags: int, mode: int): int
             func _fdopen(fd: int, mode: str): void*
             func MultiByteToWideChar(
@@ -105,6 +107,110 @@ if not SALAM_FREESTANDING:
             ret buf as str
         end
 
+        func _windows_env(name: str): str:
+            key := _str_to_wide(name)
+            need := GetEnvironmentVariableW(key, null, 0 as u32)
+            if need == (0 as u32):
+                mem.Free(key)
+                ret str.Clone("")
+            end
+            buf := mem.MustAllocateZeroed(((need as u64) + (1 as u64)) * (2 as u64))
+            GetEnvironmentVariableW(key, buf, need)
+            mem.Free(key)
+            out := _wide_to_utf8(buf)
+            mem.Free(buf)
+            ret out
+        end
+
+        func _windows_line_is_ascii(line: u16*): bool:
+            mut i := 0
+            until line[i] != (0 as u16):
+                if line[i] > (127 as u16): ret false end
+                i++
+            end
+            ret true
+        end
+
+        func _windows_split_line(line: u16*): Vector<str>:
+            mut out := Vector {} as Vector<str>
+            mut n := 0
+            until line[n] != (0 as u16): n++ end
+            word := mem.MustAllocateZeroed(((n + 1) as u64) * (2 as u64)) as u16*
+            mut i := 0
+            mut len := 0
+            mut quoted := false
+            until line[i] != (0 as u16) and (quoted or line[i] > (32 as u16)):
+                if line[i] == (34 as u16):
+                    quoted = not quoted
+                else:
+                    word[len] = line[i]
+                    len++
+                end
+                i++
+            end
+            word[len] = 0 as u16
+            out.Push(_wide_to_utf8(word as void*))
+            until true:
+                until line[i] == (32 as u16) or line[i] == (9 as u16): i++ end
+                if line[i] == (0 as u16): break end
+                len = 0
+                quoted = false
+                until line[i] != (0 as u16):
+                    c := line[i]
+                    if not quoted and (c == (32 as u16) or c == (9 as u16)): break end
+                    if c == (92 as u16):
+                        mut slashes := 0
+                        until line[i] == (92 as u16):
+                            slashes++
+                            i++
+                        end
+                        before_quote := line[i] == (34 as u16)
+                        repeat before_quote ? slashes / 2 : slashes:
+                            word[len] = 92 as u16
+                            len++
+                        end
+                        if before_quote and slashes % 2 == 1:
+                            word[len] = 34 as u16
+                            len++
+                            i++
+                        end
+                        continue
+                    end
+                    if c == (34 as u16):
+                        if quoted and line[i + 1] == (34 as u16):
+                            word[len] = 34 as u16
+                            len++
+                            i += 2
+                            continue
+                        end
+                        quoted = not quoted
+                        i++
+                        continue
+                    end
+                    word[len] = c
+                    len++
+                    i++
+                end
+                word[len] = 0 as u16
+                out.Push(_wide_to_utf8(word as void*))
+            end
+            mem.Free(word as void*)
+            ret out
+        end
+
+        func _windows_args(out_count: int*): void*:
+            line := GetCommandLineW() as u16*
+            if line == null: ret null end
+            if _windows_line_is_ascii(line): ret null end
+            words := _windows_split_line(line)
+            n := words.Len()
+            arr := mem.MustAllocate((n as u64) * (size(str) as u64)) as str*
+            repeat n in i: arr[i] = words.Get(i) end
+            words.Free()
+            out_count[0] = n
+            ret arr as void*
+        end
+
         func _wopen_flags(mode: str): int:
             O_RDONLY := 0
             O_WRONLY := 1
@@ -128,9 +234,13 @@ if not SALAM_FREESTANDING:
 
     export:
         func salam_env(name: str): str:
-            v := getenv(name)
-            if v == null: ret str.Clone("") end
-            ret str.Clone(v as str)
+            if SALAM_OS_WINDOWS:
+                ret _windows_env(name)
+            else:
+                v := getenv(name)
+                if v == null: ret str.Clone("") end
+                ret str.Clone(v as str)
+            end
         end
         func salam_open(path: str, mode: str): File*:
             if SALAM_OS_WINDOWS:

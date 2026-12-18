@@ -124,7 +124,7 @@ curl https://ai-api.salamlang.ir/chat/completions \
     پرسش := "یک تابع سلام بنویس که فهرستی از عددها را وارونه کند"
     بدنه := `{"model":"salam","messages":[{"role":"user","content":"` + جیسون.اسکیپ(پرسش) + `"}]}`
     ناپایا سرآیندها := نگاشت {} برگردان نگاشت<رشته، رشته>
-    دیرکن سرآیندها.آزادکن()
+    دیرکن سرآیندها.آزادسازی همه()
     سرآیندها.درج("Authorization"، "Bearer " + کلید)
     سرآیندها.درج("Content-Type"، "application/json")
     پاسخ := اچ تی تی پی.ارسال با("https://ai-api.salamlang.ir/chat/completions"، بدنه، سرآیندها)

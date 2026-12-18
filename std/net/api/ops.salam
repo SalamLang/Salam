@@ -1,0 +1,317 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package api
+
+import net.http
+import net.router
+import net.http.swagger
+import encoding.json
+import env
+import str
+import mem
+
+mut _ready_fns := Vector {} as Vector<func () bool>
+
+@en "OpsSettings"
+@fa "تنظیمات‌عملیات"
+pub struct OpsSettings:
+    @en "health"
+    @fa "سلامت"
+    pub health: str = "/_health"
+    @en "ready"
+    @fa "آمادگی"
+    pub ready: str = "/_ready"
+    @en "metrics"
+    @fa "سنجه ها"
+    pub metrics: str = ""
+end
+
+func _ops_health(h: i64):
+    http.SetHeader(h, "Cache-Control", "no-store")
+    http.Json(h, "{\"status\":\"ok\"}")
+end
+
+func _ops_ready(h: i64):
+    mut ok := true
+    if _ready_fns.Len() > 0:
+        f := _ready_fns.Get(_ready_fns.Len() - 1)
+        ok = f()
+    end
+    http.SetHeader(h, "Cache-Control", "no-store")
+    if ok:
+        http.Json(h, "{\"status\":\"ready\"}")
+    else:
+        http.SetStatus(h, 503)
+        http.Json(h, "{\"status\":\"unavailable\"}")
+    end
+end
+
+func _ops_metrics(h: i64):
+    text := _metrics_text()
+    http.SetHeader(h, "Cache-Control", "no-store")
+    http.Bytes(h, "text/plain; version=0.0.4; charset=utf-8", text as void*, text.Len())
+    mem.Free(text as void*)
+end
+
+func _slash_redirect(h: i64):
+    path := http.Path(h)
+    mut e := path.Len()
+    until e > 1 and _byte(path, e - 1) == 47:
+        e--
+    end
+    mut loc := path.Substr(0, e)
+    q := http.RawQuery(h)
+    if q.Len() > 0:
+        with := loc + "?" + q
+        mem.Free(loc as void*)
+        loc = with
+    end
+    http.SetStatus(h, 308)
+    http.SetHeader(h, "Location", loc)
+    mem.Free(loc as void*)
+end
+
+func _has_route(r: router.Router, method: str, pattern: str): bool:
+    each rt in r.routes:
+        if rt.method == method and rt.pattern == pattern: ret true end
+    end
+    ret false
+end
+
+func _env_name(prefix: str, key: str): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, prefix)
+    repeat key.Len() in i:
+        c := _byte(key, i)
+        if c >= 97 and c <= 122:
+            str.BufAppendChar(b, c - 32)
+        else c == 32 or c == 46 or c == 45:
+            str.BufAppendChar(b, 95)
+        else:
+            str.BufAppendChar(b, c)
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func _env_split(v: str, key: str, keys &: Vector<str>, vals &: Vector<str>):
+    parts := v.Split(",")
+    each p in parts:
+        t := str.Trim(p)
+        keys.Push(str.Clone(key))
+        vals.Push(t)
+        mem.Free(p as void*)
+    end
+    parts.Free()
+end
+
+func _env_report(c: _Call*, prefix: str): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, "configuration is not valid: ")
+    repeat c.faults.Len() in i:
+        f := c.faults.Get(i)
+        if i > 0: str.BufAppend(b, "; ") end
+        mut field := f.field
+        mut cut := field.Len()
+        repeat field.Len() in k:
+            if cut == field.Len() and (_byte(field, k) == 46 or _byte(field, k) == 91): cut = k end
+        end
+        top := field.Substr(0, cut)
+        name := _env_name(prefix, top)
+        mem.Free(top as void*)
+        mut names := Vector {} as Vector<str>
+        mut vals := Vector {} as Vector<str>
+        _params(c, f.context, names, vals)
+        names.Push("label")
+        vals.Push(name)
+        mut tpl := _en(f.code)
+        if tpl.Len() == 0: tpl = "{label} is not valid" end
+        str.BufAppend(b, _fill(c, tpl, names, vals))
+        if cut < field.Len():
+            str.BufAppend(b, " (")
+            str.BufAppend(b, field)
+            str.BufAppend(b, ")")
+        end
+        names.Free()
+        vals.Free()
+        mem.Free(name as void*)
+    end
+    ret str.BufStr(b)
+end
+
+@en "JoinPrefix"
+@fa "پیوستن پیشوند"
+pub func JoinPrefix(prefix: str, pattern: str): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut pe := prefix.Len()
+    until pe > 0 and _byte(prefix, pe - 1) == 47:
+        pe--
+    end
+    if pe > 0 and _byte(prefix, 0) != 47: str.BufAppendChar(b, 47) end
+    repeat pe in i:
+        str.BufAppendChar(b, _byte(prefix, i))
+    end
+    mut ps := 0
+    until ps < pattern.Len() and _byte(pattern, ps) == 47:
+        ps++
+    end
+    if ps < pattern.Len() or str.BufLen(b) == 0:
+        str.BufAppendChar(b, 47)
+    end
+    mut i := ps
+    until i < pattern.Len():
+        str.BufAppendChar(b, _byte(pattern, i))
+        i++
+    end
+    ret str.BufStr(b)
+end
+
+@en "TrailingSlash"
+@fa "اسلش پایانی"
+pub func TrailingSlash(r &: router.Router):
+    _ensure()
+    redirect := _cfg.trailing_slash == "redirect"
+    n := r.routes.Len()
+    repeat n in i:
+        rt := r.routes.Get(i)
+        p := rt.pattern
+        if rt.spec != 0 or p.Len() <= 1 or p.EndsWith("/"): continue end
+        with := p + "/"
+        if _has_route(r, rt.method, with):
+            mem.Free(with as void*)
+            continue
+        end
+        if redirect:
+            router.Method(r, rt.method, with, _slash_redirect)
+        else:
+            router.Method(r, rt.method, with, rt.fn)
+        end
+    end
+end
+
+@en "MountDocs"
+@fa "نصب مستندات"
+pub func MountDocs(r &: router.Router, path: str, spec: str):
+    if path.Len() == 0 or spec.Len() == 0: ret end
+    n := spec.Len()
+    p := _ws(spec, n, 0)
+    mut title := ""
+    info := _find(spec, n, p, "info")
+    if info >= 0:
+        t := _find(spec, n, info, "title")
+        if t >= 0: title = _str_at(spec, n, t) end
+    end
+    if title.Len() == 0: title = "API" end
+    swagger.MountSpec(spec, title, r, path)
+end
+
+@en "MountOps"
+@fa "نصب عملیات"
+pub func MountOps(r &: router.Router, ready: func () bool):
+    _ensure()
+    ops := _cfg.ops
+    if ops.health.Len() > 0:
+        router.Get(r, ops.health, _ops_health)
+    end
+    if ops.ready.Len() > 0:
+        _ready_fns.Push(ready)
+        router.Get(r, ops.ready, _ops_ready)
+    end
+    if ops.metrics.Len() > 0:
+        _metrics_on = true
+        router.Get(r, ops.metrics, _ops_metrics)
+    end
+end
+
+@en "MetricsText"
+@fa "متن سنجه ها"
+pub func MetricsText(): str:
+    ret _metrics_text()
+end
+
+@en "ConfigFromEnv"
+@fa "پیکربندی از محیط"
+pub func ConfigFromEnv<T>(prefix: str, out &: T, required: str) throw:
+    _ensure()
+    sc := _schema_for(json.SchemaEnvelope(out))
+    root := sc.nodes.Get(sc.root)
+    if root.kind != _K_OBJ or root.def < 0:
+        throw Error.New(ErrorKind.InvalidArgument, "config: not a struct")
+    end
+    d := sc.defs.Get(root.def)
+    c := mem.AllocateZeroed(size(_Call)) as _Call*
+    c[0] = _Call { lang = "en" }
+    c.input = d.title
+    mut req_keys := _split_required(required)
+    defer _free_strs(req_keys)
+    mut keys := Vector {} as Vector<str>
+    defer _free_strs(keys)
+    mut vals := Vector {} as Vector<str>
+    defer _free_strs(vals)
+    mut raws := Vector {} as Vector<bool>
+    defer raws.Free()
+    each p in d.props:
+        name := _env_name(prefix, p.name)
+        if env.Has(name):
+            v := env.Get(name)
+            nd := sc.nodes.Get(p.node)
+            if nd.kind == _K_ARR and not v.StartsWith("["):
+                _env_split(v, p.name, keys, vals)
+                mem.Free(v as void*)
+            else nd.kind == _K_OBJ or nd.kind == _K_MAP or nd.kind == _K_ARR:
+                keys.Push(str.Clone(p.name))
+                vals.Push(v)
+                raws.Push(true)
+            else:
+                keys.Push(str.Clone(p.name))
+                vals.Push(v)
+            end
+        end
+        mem.Free(name as void*)
+        until raws.Len() < keys.Len():
+            raws.Push(false)
+        end
+    end
+    mut mems := Vector {} as Vector<_Mem>
+    defer _free_mems(mems)
+    _code := _read_kv(c, sc, d, keys, vals, raws, _FROM_QUERY, mems)
+    _check_obj(c, sc, root.def, mems, "", "", req_keys, false)
+    mut failed := c.faults.Len() > 0
+    if not failed:
+        text := _rebuild(sc, d, mems)
+        try:
+            json.UnmarshalLenient(text, out)
+        catch _e:
+            _fault(c, "", "type", "")
+        end
+        mem.Free(text as void*)
+        mut errs := _validate(out)
+        repeat errs.Len() in i:
+            mut e := errs.Get(i)
+            c.faults.Push(_Fault { field = _own(c, str.Clone(e.path)), code = _own(c, str.Clone(e.code)), context = _own(c, str.Clone(e.context)), message = _own(c, str.Clone(e.message)) })
+            e.Release()
+        end
+        errs.Free()
+        failed = c.faults.Len() > 0
+    end
+    if failed:
+        msg := _env_report(c, prefix)
+        _free_call(c)
+        throw Error.New(ErrorKind.InvalidArgument, msg).OwnMessage()
+    end
+    _free_call(c)
+end

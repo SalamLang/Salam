@@ -45,7 +45,7 @@ const TR_DECL_VALUE := 8
 const TR_DECL_METHOD := 16
 const TR_DECL_PKG := 32
 const TR_DECL_FFI := 64
-const TR_STATE_WORDS := "hover|اشاره|focus within|تمرکز درون|focus visible|تمرکز آشکار|focus|تمرکز|active|فشردن|disabled|غیرفعال|checked|تیک\xE2\x80\x8Cخورده|invalid|نامعتبر|placeholder|جای\xE2\x80\x8Cنوشته|selection|گزینش"
+const TR_STATE_WORDS := "hover|اشاره|focus within|تمرکز درون|focus visible|تمرکز آشکار|focus|تمرکز|active|فشردن|disabled|غیرفعال|checked|تیک\xE2\x80\x8Cخورده|invalid|نامعتبر|placeholder|جای\xE2\x80\x8Cنوشته|selection|گزینش|open|باز"
 const TR_PROTOCOL_NAMES := "iter|پیمایش|has_next|داردبعدی"
 const TR_PAGE_API := "route|مسیر"
 const TR_ROUTE_FIELDS := "path|نشانی|query|پرسمان|pattern|الگو|Param|پارامتر|Query|مقدار پرسمان|GoTo|برو|Redirect|هدایت|Back|عقب|Forward|جلو"
@@ -697,7 +697,7 @@ end
 
 func tr_include_path(dir: str, rel: str): str:
     if not str.StartsWith(rel, "@/"):
-        ret str.Len(dir) > 0 ? pth.PathJoin(dir, rel) : rel
+        ret str.Len(dir) > 0 ? pth.PathFrom(dir, rel) : rel
     end
     rest := str.Substr(rel, 2, str.Len(rel) - 2)
     mut base := str.Len(dir) > 0 ? dir : "."
@@ -1069,7 +1069,7 @@ end
 
 func tr_snake(name: str): str:
     mut out := ""
-    repeat name.len() in i:
+    repeat name.Len() in i:
         c := name.Substr(i, 1)
         low := str.Lower(c)
         if c != low and i > 0:
@@ -2601,6 +2601,44 @@ func tr_is_marker_line(line: str): bool:
     ret str.Contains(rest, "lang") or str.Contains(rest, "زبان")
 end
 
+func tr_setting_words(toks: tok.TokenStream, n: int): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    mut i := 0
+    until i + 2 < n:
+        t := tok.StreamAt(toks, i)
+        if t.kind != tok.TK_KW_TYPE or tok.StreamAt(toks, i + 1).kind != tok.TK_IDENT or
+            tok.StreamAt(toks, i + 2).kind != tok.TK_COLON:
+            i++
+            continue
+        end
+        tcol := t.begin_col as int
+        tline := t.begin_line as int
+        mut j := i + 3
+        until j < n and (tok.StreamAt(toks, j).begin_line as int == tline or
+            tok.StreamAt(toks, j).kind == tok.TK_STMT_END):
+            j++
+        end
+        if j >= n or tok.StreamAt(toks, j).begin_col as int <= tcol:
+            i = j
+            continue
+        end
+        bcol := tok.StreamAt(toks, j).begin_col as int
+        until j < n:
+            u := tok.StreamAt(toks, j)
+            if u.kind == tok.TK_EOF or (u.kind != tok.TK_STMT_END and u.begin_col as int <= tcol):
+                break
+            end
+            if u.kind == tok.TK_IDENT and u.begin_col as int == bcol and
+                tr_next_kind(toks, j, n) == tok.TK_ASSIGN and str.Len(lp.SettingCanon(u.lexeme)) > 0:
+                out.Push(j)
+            end
+            j++
+        end
+        i = j
+    end
+    ret out
+end
+
 func tr_next_kind(toks: tok.TokenStream, i: int, n: int): int:
     mut j := i + 1
     until j < n:
@@ -3285,6 +3323,38 @@ func tr_joins_name_word(
     ret true
 end
 
+func tr_phrase_end(
+    toks: tok.TokenStream,
+    i: int,
+    n: int,
+    in_rule: bool,
+    in_lambda: bool,
+    multi: Vector<str>,
+    text: str,
+    phrase &: str
+): int:
+    mut words := tok.StreamAt(toks, i).lexeme
+    mut j := i
+    until j + 1 < n and tok.StreamAt(toks, j + 1).kind == tok.TK_IDENT:
+        prev := tok.StreamAt(toks, j)
+        next := tok.StreamAt(toks, j + 1)
+        from := prev.end_index as int
+        gap := str.Substr(text, from, next.begin_index as int - from)
+        if not tr_joins_name_word(
+            toks, j + 1, n, prev.kind, prev.lexeme, false, in_rule, in_lambda, multi, gap
+        ):
+            break
+        end
+        j++
+        words = words + " " + next.lexeme
+    end
+    if j == i or not nt.IsFaPhrase(words):
+        ret i
+    end
+    phrase = words
+    ret j
+end
+
 func tr_use_head(toks: tok.TokenStream, at: int): bool:
     first := tr_line_first(toks, at)
     if at != first and (at != first + 1 or tok.StreamAt(toks, first).kind != tok.TK_KW_PUB):
@@ -3941,6 +4011,9 @@ pub func translate_source(
     defer ffi_vars.Free()
     mut ffi_names := tr_ffi_names(toks, n, ffi_vars)
     defer ffi_names.Free()
+    mut setting_at := tr_setting_words(toks, n)
+    defer setting_at.Free()
+    mut setting_next := 0
     mut rule_needs_at := -1
     mut rule_group_at := -1
     mut rule_group_last := -1
@@ -3953,6 +4026,7 @@ pub func translate_source(
         end
         bi := t.begin_index as int
         mut ei := t.end_index as int
+        mut joined_word := false
         if bi > cursor:
             gap := str.Substr(text, cursor, bi - cursor)
             if from_fa and targetpack != lp.LP_FA and
@@ -3970,9 +4044,18 @@ pub func translate_source(
                     gap
                 ):
                 co.SbPuts(sb, "_")
+                joined_word = true
             else:
                 co.SbPuts(sb, gap)
             end
+        end
+        mut name_word := t.lexeme
+        mut name_end := i
+        if from_fa and targetpack != lp.LP_FA and t.kind == tok.TK_IDENT and not in_import and
+            not joined_word:
+            name_end = tr_phrase_end(
+                toks, i, n, in_rule, lam_depth > 0, multi_names, text, name_word
+            )
         end
         mut lexeme := t.lexeme
         mut skip_emit := false
@@ -4130,12 +4213,17 @@ pub func translate_source(
                 recv_a = -1
             end
         end
+        until setting_next < setting_at.Len() and setting_at.Get(setting_next) < i:
+            setting_next++
+        end
         if t.kind == tok.TK_STMT_END:
             if ei > bi:
                 lexeme = str.Substr(text, bi, ei - bi)
             else:
                 skip_emit = true
             end
+        else setting_next < setting_at.Len() and setting_at.Get(setting_next) == i:
+            lexeme = lp.SettingWord(lp.SettingCanon(t.lexeme), targetpack == lp.LP_FA)
         else str.Len(decl_spelled) > 0:
             lexeme = decl_spelled
             ei = tok.StreamAt(toks, decl_end).end_index as int
@@ -4486,7 +4574,7 @@ pub func translate_source(
                         prev_kind == tok.TK_KW_ON or prev_kind == tok.TK_LT or
                         (prev_kind == tok.TK_COMMA and angle_depth > 0) or
                         tr_next_kind(toks, i, n) == tok.TK_LBRACE
-                    if not keep and (type_pos or not tr_has(names, t.lexeme)):
+                    if not keep and name_end == i and (type_pos or not tr_has(names, t.lexeme)):
                         outside := targetpack == lp.LP_FA and tr_starts_upper(t.lexeme) and
                             str.Len(tr_type_to_fa(t.lexeme)) == 0 and
                             not tr_user_declared(closure, t.lexeme)
@@ -4525,8 +4613,12 @@ pub func translate_source(
             not tr_has_ident(
                 ffi_names, t.lexeme
             ):
-            tr_ident := tr_safe_name(targetpack, t.lexeme)
-            if str.Len(tr_ident) > 0 and not str.Equals(tr_ident, t.lexeme):
+            if name_end > i:
+                ei = tok.StreamAt(toks, name_end).end_index as int
+                i = name_end
+            end
+            tr_ident := tr_safe_name(targetpack, name_word)
+            if str.Len(tr_ident) > 0 and not str.Equals(tr_ident, name_word):
                 lexeme = tr_ident
             end
         end
@@ -4543,7 +4635,7 @@ pub func translate_source(
             member_pkg = -1
         end
         if t.kind == tok.TK_IDENT:
-            prev_ident = t.lexeme
+            prev_ident = tok.StreamAt(toks, i).lexeme
             prev_ident_dotted = prev_kind == tok.TK_DOT
         end
         if t.kind == tok.TK_IDENT and (prev_kind == tok.TK_STMT_END or prev_kind < 0) and

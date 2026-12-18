@@ -159,11 +159,75 @@ and after `RemoveAt` it reads the shifted elements. JavaScript emits a `Vector`
 as a plain array and a `HashMap` as a `Map`, which have one length, so there the
 original sees the new one.
 
-Not covered: an element bound to a name (`row := grid.Get(i)`), an `each`
-variable, and the result of a function that hands back a struct are not tied to
-their source, so growth through them is reported only when the temporary rule
-above applies. Growth through a function value or a `dyn` call is not
-summarized.
+An element of a `Vector` or `HashMap` that is itself a `Vector` or `HashMap` is
+tracked the same way. `row := grid.Get(i)`, `row := grid[i]`, `First`, `Last`,
+`GetOr` and the variable of `each row in grid` bind `row` to that element, with
+one token per binding site. Growing `row` leaves the element in the outer
+container pointing at the old storage, so a later read of the container's
+elements (`grid.Get(j)`, `grid[j]`, `each`) is E258, and so is returning from a
+function that got the container through `this`, a `&:` parameter, a by-value
+parameter or a global. Writing the grown row back with `grid.Set(i, row)`,
+`grid[i] = row` or `m.Put(k, row)` clears it; `Pop`, `Clear`, `RemoveAt` and
+`Truncate` clear it too. Growing the outer container (`grid.Push(other)`) keeps
+the state, because the new storage copies the stale headers. A row stored with
+`Push`, `Insert`, `Set` or `Put` is tied to its slot, so growing the row after
+storing it is reported at the next read of the container. The tracking is per
+site, not per index, so it can say that some element is stale without saying
+which, and `Free` or `Get` in a loop over different elements is never reported.
+Elements that are not containers, struct elements and pointer receivers are not
+tracked.
+
+The result of a function or method that hands back a struct value (`ret
+this.cfg`) is a copy of the source struct: growing `c.items` afterwards is
+reported when `shelf.cfg.items` is read, like the container results above.
+
+A call through a `dyn` value uses the join of the summaries of every method
+that can run there: the methods of each `impl` of the interface, and of each
+struct that is converted to that `dyn` type somewhere in the program. If one of
+them grows a container argument, the call counts as growing it, also when it
+happens inside a function that only passes the container on. If every one of
+them only reads the argument, a by-value container is not moved by the call.
+Only growth and this read-only case use the join. What the compiler frees by
+itself does not: a string passed to a `dyn` method is still treated as kept.
+Types converted to `dyn` after a package was analyzed are not seen inside that
+package, so a growth there can be missed.
+
+A local callback has one known callee: a name bound once, without `mut`, to a
+lambda, and only ever called in the same function. Its calls use what the
+lambda body does (`sema_owncb.salam`):
+
+- growing a `Vector` or `HashMap` parameter counts as growth of the argument,
+  and a parameter that is only read does not move the argument;
+- a lambda captures by value, so a captured container is a copy of the header
+  made where the lambda is written. Growing it inside the lambda leaves the
+  outer name on the old storage, and a later use of the outer name is E258, as
+  is returning while `this`, a parameter or a global still names that storage.
+
+A parameter or capture that the lambda assigns, uses in a nested lambda or
+shadows is not followed, and neither is a captured struct that holds a
+container.
+
+A callback parameter is followed when the program shows every value it can get
+(`sema_ownpass.salam`): the function is private, not generic, not a method and
+not `throw`, its name appears only in direct calls, the parameter is only ever
+called in its body, and every call passes a lambda or a name bound once to one.
+Then
+
+- a call such as `run(fill, row)` uses the effect of the lambda it passes, on
+  the arguments that `run` hands to its callback. Another call that passes a
+  lambda which only reads is not affected;
+- inside the function, where the lambda depends on the caller, `f(v, n)` counts
+  as growth or as a read only when all the lambdas agree.
+
+A callback in a struct field is followed when the struct is a local without
+`mut`, built from a literal that gives the field a lambda, and is only used to
+read fields and to call them. Containers that such a lambda captures are not
+followed in either case.
+
+Not covered: growth through any other function value (a parameter or a field
+outside these two cases, a `mut` or reassigned variable, a callback that is
+handed on to another function) is not summarized, because the callee is not
+known, so passing a row to one is treated as a read.
 
 E176 covers user code only (not `std/`). `input`, `trim`, `upper`, `lower`,
 `repeat`, `substr` and `concat` count as returning a new string, so
@@ -375,10 +439,78 @@ A bare call statement whose result is a fresh `Vector` or `HashMap`, or a
 fresh `str` inside `std/` (user code gets E176 for that instead), is now kept
 in a hidden local and freed at the end of the block, like `_ := f()`.
 
+### Elements inside a container (issue #5507)
+
+`Vector.Free()` and `HashMap.Free()` release only the container's own
+arrays. When the elements are themselves owned heap values — the pieces
+of `str.Split`, `Fields` or `Graphemes`, lines from a file, keys and
+values put into a map as fresh strings — freeing only the container
+leaks every element, in silence: the auto-free pass managed the
+container, and the leak pass above skips locals the auto-free pass
+manages, so integer containers were fine and string containers leaked
+about 160 bytes per `Split`/`Free` pair in a server hot loop.
+
+A pass in `compiler/semantic/sema_strfree.salam`
+(`sf_report_shallow_frees`) now reports that shallow free: E345 in the
+default (error) ownership mode, W344 under `--ownership=warn` and `on`,
+pointing at the `Free()` call. It fires only for a local container whose
+elements are known owned — a `Split` call, a call whose summary says it
+returns a fresh container of fresh elements (`sum_elemf`), or an empty
+container that had owned values pushed or put into it — and only when
+the elements were not otherwise disposed of. Accepted, and reported
+nowhere, are:
+
+- `FreeAll()` (new on `Vector` and `HashMap`, Persian `آزادسازی همه`),
+  which frees every element and then the container;
+- freeing the elements by hand in a loop: `mem.Free(parts.Get(i) as
+void*)` or `mem.Free(parts[i] as void*)`, an `each` loop that frees
+  its loop variable (directly or through a callee that frees its
+  parameter), a temporary taken from `Get(i)`/`parts[i]` and then freed
+  in the loop, or `Get(i).Free()` in a loop for elements with a `Free`
+  method. A `FreeAll()` in only one branch of an `if`, and a single
+  element freed outside a loop, dispose of the rest on the other paths,
+  so neither suppresses the report;
+- handing the whole container on (returning it, storing it, passing it
+  to a callee that keeps it).
+
+`FreeAll()` reads its elements as raw pointers, so it is only for
+elements that are heap pointers the container owns (`str`, `T*`):
+calling it on literals, borrowed strings or plain numbers frees those
+values as if they were pointers and crashes, and on struct elements it
+frees the first field's bits as a pointer with no check at all (free
+the structs with their own `Free()` first, then call `Free()`). The same limit applies to a `Vector<Vector<str>>`:
+free the inner vectors first.
+
+Known limits, deliberately conservative (no report rather than a false
+one): a container whose elements come from a freshly returned container
+that merely rearranges a caller's elements (`Shuffle`, `Reverse`, a
+shallow slice) is not reported, because its summary has `elemf` off;
+elements handed out one by one with `Get` while the rest leak are only
+reported when the container itself is also freed shallowly; and files
+under `std/` and under `compiler/` are left alone, as with the leak
+pass's std exemption. Reporting a container that is never freed at
+all, and elements handed out one by one while the container leaks, is the
+W344 report above (#5509); an `E345` error for it would need every `std/`,
+`ai/backend` and site file to be clean first.
+`SALAM_LEAKCHECK=1` runtime reporting is not
+implemented; `salam memcheck` / AddressSanitizer remain the way to find
+leaks the static passes cannot prove.
+
 ## String temporaries (phase 2)
 
 Two changes stop the string garbage that `+` used to leave behind, with no
 change to what a program means:
+
+A local container whose elements are known owned (a `Split` call, or a call
+whose summary says `elemf`) and that is never freed or handed on is reported as
+W344 ("is never freed or handed on"). When the compiler can free only the
+backing array because a piece is handed out (`parts := str.Split(line, ",")`
+then `ret parts.Get(0)`), it frees that array and warns that the other pieces
+leak. Both are errors (E345) in the default ownership mode and warnings (W344)
+under `--ownership=warn`, and both skip `std/` and `compiler/`. To keep a leak on purpose, put `@leak "reason"` (Persian `@نشت`)
+before the function: the leak checks and these two reports skip it. Copying the
+piece you keep with `str.Clone` and calling `FreeAll()` on the container is the
+fix that frees everything.
 
 - **Fused chains.** `a + b + c + ...` on strings is flattened and built by one
   call, `salam_strcat_v` in C or inline IR in LLVM. It measures every part,
@@ -496,7 +628,8 @@ yields a value is the value of that arm and is not counted.
 Still not freed: results of a `throw` function that returns a borrowed string on
 some path, calls through function values that are parameters, fields or
 reassigned, a partly new `match` whose local is also stored or returned, and a `str` passed by
-reference to a function that does not assign it first on every path. A function
+reference to a function that does not assign it first on every path, unless that function is in the
+"owned in, owned out" class (see "Out parameters"). A function
 assigns it first when the first statement that names it is a plain assignment of
 a new string, or an `if` chain with an `else` where every branch does that, with
 no `ret` before it and no condition reading it.
@@ -522,7 +655,46 @@ function (not `throw`) whose first use of the parameter is an unconditional
 strings to it afterwards. A local or a parameter does not count as a new string
 here, even when it holds one. The call must be a statement of its own that names
 the local once. The caller frees the old value before the call and owns the new
-one after it. Any other callee keeps today's behavior.
+one after it.
+
+A callee that reads the old value, or assigns the parameter on some paths only,
+belongs to a second class, "owned in, owned out" (`sema_ownio.salam`). The
+caller always hands over a buffer it owns and owns whatever comes back:
+
+```
+if not __own12: s = s + "" end
+maybe_set(s, i)
+__own12 = true
+```
+
+and the callee frees the old buffer at each assignment, after the new value is
+built, and copies a value it only borrows (a literal, another parameter, a
+global, a field):
+
+```
+__io40 := out + "." + i
+free(out)
+out = __io40
+```
+
+The contract only holds when every call site follows it, so a function joins
+the class only when all of these are proven, and otherwise nothing changes:
+
+- it is a private function of user code, not a method, `throw`, server or
+  generic function, and its name appears nowhere except as the callee of calls
+  the compiler resolved (no `&name`, no function value, no generic body);
+- in the callee, the parameter is only read, assigned in a plain statement, or
+  passed on to a function of the same class. Copying it to another name,
+  storing or returning it, capturing it, or an `each`, `switch` or `match` over
+  it turns the class off, and so does assigning another local to it;
+- each call is a statement of its own that names the argument once, outside
+  lambdas and `match` arms, and the argument is a managed `mut` local (see
+  "Reassigned string locals") or the caller's own parameter of this class.
+
+One call site that passes a global, a field or an element keeps the function on
+the old behavior. The pass runs after all other rewrites and removes functions
+from the class until nothing changes, so recursion is handled. Any other callee
+keeps today's behavior.
 
 ### Errors caught from std
 
@@ -544,11 +716,11 @@ step, when both of these are proven:
   else holds it. A function of your own that only passes errors on counts the
   same when every `try` in its body is a plain `try f()` of such a function,
   however many levels deep: `try:` blocks, `try ... catch` fallbacks, calls to
-  std, `dyn` values, function values, generics, lambdas and recursion between
-  functions turn it off. A `throw` in the block, or any other throwing call in
-  it (one of your own functions that throws a stored `Error`, a call on a
-  `dyn` value or through a function value, a generic function), turns this
-  off, because that code may have kept a copy of the error.
+  std, `dyn` values, function values, generics and lambdas turn it off (the
+  `try:` blocks that only rethrow are described below). A `throw` in the block,
+  or any other throwing call in it (one of your own functions that throws a
+  stored `Error`, a call on a `dyn` value or through a function value, a generic
+  function), turns this off, because that code may have kept a copy of the error.
 - The catch body keeps nothing of `e`. It may read `e.kind`, `e.offset`,
   `e.line` and `e.column`, call `e.Is`, `e.ToStr` and `e.KindName`, pass
   `e.message`, `e.code`, `e.context` or `e.path` straight to `print` and its
@@ -559,9 +731,9 @@ step, when both of these are proven:
 Anything else leaves the error as it is, including any other method call on one of
 its strings such as `e.message.Trim()`: copying or passing on `e`, storing one
 of its strings, freeing one by hand, calling `Release()` yourself, `throw`,
-`match`, `switch`, `each`, `defer` or a lambda. A body that always ends in
-`ret`, `break`, `continue` or `throw` is also left alone, and a path that
-leaves the body early skips the release.
+`match`, `switch`, `each`, `defer` or a lambda. A path that leaves the body with
+`ret`, `break` or `continue` releases the error just before it, as described
+below.
 
 `throw "a" + b` (a `str` made by a join) builds its `Error` with `OwnMessage()`,
 so the message is heap text that `e.Release()` frees. After `Release()` the
@@ -583,6 +755,67 @@ runtime are marked with `OwnMessage()`, so `e.Release()` frees them too. An
 `xml` or `xpath` parser that records its failure before throwing keeps a flag beside the text, so
 only a text it built itself is marked and a literal one is never freed. The
 messages of `json`, `query`, `envfile` and `regex` are literals.
+
+A function of your own whose only `try:` blocks are of this shape also counts as one that passes
+errors on: the block holds calls to functions of your own that pass on or throw fresh text (or to
+the std functions listed above), and every `throw` in its `catch e:` body is `throw e` or
+`throw e.Wrap(...)` (also chained) where the `Wrap` texts do not mention `e` and hold no `try`,
+`throw` or lambda. The throws may sit at the end of the body or in the branches of an `if`, and a
+path may also end without a throw. Everything else in the body only reads `e` the way the auto
+release above allows: one branch that stores `e` turns the whole function off. So
+`catch e: throw e.Wrap("loading " + name)` through any number of functions leaves one error that the
+outermost `catch` releases. In that shape the first `Wrap` on `e` also frees the context that `e`
+carried, but only when every call in the `try:` block is proven fresh, because `e` dies at the
+`throw`. If any call can hand back a stored `Error` (or comes from a `dyn` value or a function
+value) nothing is freed there and the old contexts leak.
+
+Such a block may sit inside another `try:` block of the same function: what its `catch` throws then
+counts in the outer block as a call to the functions of the inner one. Functions that call
+themselves or each other count too. The compiler starts from every function of this shape and drops
+the ones with a call it cannot prove, and the functions that call those, until nothing changes. An
+error always starts at some `throw`, so a group of functions that is left over only throws fresh
+errors.
+
+An error also counts as built where it is thrown, so a function that throws only such errors is
+fresh, when the compiler can see after type checking that the thrown expression is one of these:
+
+- Any `str`: `throw name + " not found"`, `throw text`. Only a join is owned by the error; a text
+  that comes from a variable is borrowed, and releasing the error does not free it.
+- `Error.New(...)`, `Error.At(...)` or `Error { ... }` written in the `throw`, also under `Wrap`,
+  `WithCode`, `WithPath`, `WithPosition` and `Locate`. `OwnMessage()` and `OwnPath()` are accepted
+  there only over a join or a literal written in the same expression. Over a variable they are not,
+  because that text may have another owner.
+- A local that cannot be reassigned, is built that way and is named nowhere else in the function:
+  `made := Error.New(...).OwnMessage()` and then `throw made` outside any `try:` block. The error
+  moves out, with no copy and no new allocation.
+
+A `throw` of this kind inside a `try:` block also lets the `catch` of that block release it. A
+function may also hold a `try:` block whose `catch` throws nothing, or a `try f() catch fallback`:
+their errors stop there and say nothing about what the function throws. The message of `throw Error.New(kind, "a" + b)` without
+`OwnMessage()` is not owned, so it leaks as before.
+
+An error that nobody sees is released too. `try f() catch fallback`, and a `try:` block whose
+`catch:` has no name, release the error where the failed call hands it over, when every call in the
+tried code is proven to throw fresh errors by the rules above. One call that can throw a stored
+`Error`, a `dyn` value or a function value there turns the release off for the whole expression.
+
+In a named `catch e:` the release runs before each `ret`, `break` or `continue` that ends the body
+or a branch of an `if` in it, and at the end of the body when that is reached, also in a body that
+rethrows on its other paths. A `ret` that reads `e` itself (`ret e.message.Len()`) is left alone and
+still leaks on that path, and so is a body that declares another variable with the name of the error.
+
+Throwing any other stored `Error` (`throw held`) is never released and never cloned by the compiler: the
+texts belong to `held`, whoever caught a copy must not free them, and every context that is built
+on the way (`over: ...`) stays allocated. Write `throw held.Clone()` instead when the error should
+leave without a second owner. `Clone()` copies the message, path and context into new strings that
+the copy owns, so a function whose every throw is a join, a text literal or a `Clone()` (also under
+`Wrap`) counts as one that throws fresh text, and the `catch` that receives it releases it. This is
+the rule for a stored error: the thrown value is either the one owner of its texts (a fresh join or
+a clone) or a shared copy that nothing frees. The compiler checks that the `Clone` it recognises is
+`Error.Clone` from the core package, so a method of your own with that name does not count.
+
+Calls to `time`, `conv` and `encoding.url` count as fresh like the other std packages listed above:
+their errors are built where they are thrown and nothing else keeps them.
 
 Still not freed: errors that pass through your own functions that do not meet the conditions above (a stored `Error`, a `try:` block, a call on a `dyn` value or through a function value, a generic function).
 
@@ -645,6 +878,12 @@ Vector<str>`) lives in a global that every request assigns again. The generated
 code frees what the last request left there: before each assignment it asks the
 page runtime whether the old value is still marked as owned, and a function that
 runs after the response frees what is still marked.
+A function in user code that returns a by-value `str` parameter on some paths
+and a new string (`s + "!"`, `s.Trim()`, `s.Upper()`) on all the others makes
+a copy on the parameter paths (`ret s + ""`), so every result is a new string
+and the caller frees both the argument and the result; before, the new half was
+never owned by anyone. A function with any other kind of `ret` (a literal, a
+global, a call) is left alone, and `std/` is not rewritten.
 
 The runtime marks a state when the compiler proves that the assigned value is
 new: a `str` that is a new string or a `Vector` that is a new container.
@@ -923,8 +1162,10 @@ W346 rather than E259.
 
 Each item below is a phase on the roadmap, or a deliberate limit:
 
-- **Globals and indirect calls.** Effects through global variables, function
-  values and `dyn` calls are not summarized.
+- **Globals and indirect calls.** Effects through global variables are not
+  summarized, and neither are calls through a function value, except a local
+  callback, a callback parameter or a struct field whose lambdas are known. A `dyn` call is summarized for growth of its
+  container arguments and for arguments that are only read, not for frees.
 - **Element ownership.** Freeing a `Vector<str>` frees the buffer only, as
   today.
 - **Raw pointers from `mem.Allocate`/`extern`.** Tracked like any other token,

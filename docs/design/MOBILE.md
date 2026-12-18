@@ -14,7 +14,7 @@ page -> native generator -> Salam -> emitted C -> NDK / Xcode clang -> library
 ```
 
 - The app is ahead of time compiled. Neither OS runs a freshly built binary,
-  so `salam run` on a phone keeps using the interpreter (`mobile/engine`).
+  so `salam run` on a phone keeps using the interpreter (`compiler/mobile/engine`).
 - The host shell is written once and shipped as a template. It is not
   generated per app. The only generated file on Android is
   `AndroidManifest.xml`.
@@ -32,10 +32,10 @@ Options: `--abi arm64-v8a,x86_64` (release builds default to arm64-v8a, armeabi-
 `--release` and `--run` (install and start on the connected device). What a
 program prints goes to logcat: `adb logcat -s salam`.
 
-Needs a `salam` compiler, the Android NDK, a JDK and the Android SDK. The page
-is the same file that runs on the web and on the desktop. The script emits C
-per ABI, builds `libsalamapp.so` with the NDK and packages it with the
-Gradle project in `mobile/host/android/project`.
+Needs a Salam release folder. The page is the same file that runs on the web and
+on the desktop. The Salam program in `compiler/mobile/tool` builds
+`libsalamapp.so` per ABI with the native backend (or through C with an NDK),
+then writes and signs the APK. [docs/MOBILE.md](../MOBILE.md) has the details.
 
 ## Building for iOS
 
@@ -44,10 +44,12 @@ tools/bash/build-ios-app.sh app.salam --out out
 xcrun simctl install booted out/App.app
 ```
 
-Needs a Mac with Xcode. The default is the simulator; `--device` builds for a
-phone and the app still has to be signed in Xcode. iOS uses the same window
+On a Mac with Xcode the default is the simulator and `--device` builds for a
+phone. Without Xcode, also on Linux and Windows, it builds for a phone from
+`mobile/ios-pack` (our host objects and link stubs), and Salam signs the app
+with your certificate. iOS uses the same window
 backend as Android (`std/gui/window/mobile.salam`) over the same C calls; the
-UIKit side is `mobile/host/ios/salam_host.m`. `SALAM_OS_IOS` is defined by
+UIKit side is `compiler/mobile/host/ios/salam_host.m`. `SALAM_OS_IOS` is defined by
 the compiler for iOS targets, and std tests it as `defined(SALAM_OS_IOS)`.
 
 ## Threading

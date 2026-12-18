@@ -136,6 +136,9 @@ for spec in \
         install -m 755 "$src/salam" "$root/usr/lib/salam/salam"
         cp -a "$src/std" "$root/usr/lib/salam/std"
         [ -d "$src/sysroots" ] && cp -a "$src/sysroots" "$root/usr/lib/salam/sysroots"
+        for part in tools mobile android; do
+                [ ! -d "$src/$part" ] || cp -a "$src/$part" "$root/usr/lib/salam/$part"
+        done
 
         find "$root/usr/lib/salam/std" -type d -exec chmod 755 {} +
         find "$root/usr/lib/salam/std" -type f -exec chmod 644 {} +

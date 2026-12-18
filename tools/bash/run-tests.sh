@@ -91,7 +91,9 @@ if [ "${1:-}" = "--worker" ]; then
 $cerrs"
         cfail=""
         jerrs=$(grep -c '"level":"error"' "$jobdir/j.err")
-        if [ "$jrc" != "$crc" ]; then
+        if grep -q '\]\[CODEGEN\]\[ERROR\]' "$jobdir/c.err"; then
+            cfail="a code generation error without a position"
+        elif [ "$jrc" != "$crc" ]; then
             cfail="json mode exits $jrc, plain mode $crc"
         elif [ "$crc" = 0 ] && [ "$jerrs" != 0 ]; then
             cfail="exit 0 with $jerrs errors in json"
@@ -142,6 +144,104 @@ $cerrs"
         wk_check "$expabs" "$got"
     }
 
+    wk_apifix() {
+        jobdir="$WORK/apifixjob_${jobid}_$$"
+        mkdir -p "$jobdir/app"
+        cp -R "$fabs/." "$jobdir/app/"
+        first=$( (cd "$jobdir/app" && "$SALAM_ABS" fix --structure --no-color --lang="$lang") 2>&1 | tr -d '\r')
+        again=$( (cd "$jobdir/app" && "$SALAM_ABS" fix --structure --no-color --lang="$lang") 2>&1 | tr -d '\r')
+        if ! (cd "$jobdir/app" && "$SALAM_ABS" check . --no-color --lang="$lang") >"$jobdir/check.log" 2>&1; then
+            echo "FAIL $label (salam check fails after the fix)"
+            head -12 "$jobdir/check.log" | sed 's/^/  /'
+            rm -rf "$jobdir"
+            return
+        fi
+        files=$(cd "$jobdir/app" && find . -type f | LC_ALL=C sort | while IFS= read -r p; do
+            printf '== %s\n' "${p#./}"
+            cat "$p"
+        done)
+        rm -rf "$jobdir"
+        wk_check "$expabs" "$(printf '%s\n--- again\n%s\n%s' "$first" "$again" "$files")"
+    }
+
+    wk_api() {
+        jobdir="$WORK/apijob_${jobid}_$$"
+        mkdir -p "$jobdir"
+        cp -R "$fabs/." "$jobdir/"
+        if [ "$exp" != - ]; then
+            got=$( (cd "$jobdir" && "$SALAM_ABS" routes --no-color --lang="$lang") 2>&1 | tr -d '\r')
+            if [ -d std/net/api ] && ! (cd "$jobdir" && "$SALAM_ABS" check . --no-color --lang="$lang") >"$jobdir/check.log" 2>&1; then
+                echo "FAIL $label (salam check fails)"
+                head -12 "$jobdir/check.log" | sed 's/^/  /'
+                rm -rf "$jobdir"
+                return
+            fi
+            if [ -f "${fabs}.use.salam" ]; then
+                usedir="$jobdir.use"
+                mkdir -p "$usedir"
+                cp "${fabs}.use.salam" "$usedir/use.salam"
+                if ! (cd "$jobdir" && "$SALAM_ABS" check . --no-color --lang="$lang" --client=salam:"$usedir/client" --client=ts:"$usedir/ts") >"$jobdir/client.log" 2>&1 ||
+                    ! (cd "$usedir" && "$SALAM_ABS" check use.salam --no-color --lang="$lang") >>"$jobdir/client.log" 2>&1 ||
+                    { command -v tsc >/dev/null 2>&1 && ! (cd "$usedir/ts" && tsc --noEmit --strict --target es2022 --module esnext client.ts) >>"$jobdir/client.log" 2>&1; }; then
+                    echo "FAIL $label (the generated client does not compile)"
+                    head -12 "$jobdir/client.log" | sed 's/^/  /'
+                    rm -rf "$jobdir" "$usedir"
+                    return
+                fi
+                bad=$( (cd "$jobdir" && "$SALAM_ABS" check . --no-color --lang="$lang" --client=bogus) 2>&1) && bad=""
+                rm -rf "$usedir"
+                case "$bad" in
+                *bogus*salam:DIR* | *salam:DIR*bogus*) ;;
+                *)
+                    echo "FAIL $label (--client=bogus is not refused with its message)"
+                    rm -rf "$jobdir"
+                    return
+                    ;;
+                esac
+            fi
+            plain=$( (cd "$jobdir" && "$SALAM_ABS" routes --no-color) 2>&1 | tr -d '\r')
+            if [ "$plain" != "$got" ]; then
+                echo "FAIL $label (salam routes without --lang differs)"
+                printf '%s\n' "$plain" | head -12 | sed 's/^/  /'
+                rm -rf "$jobdir"
+                return
+            fi
+            rm -rf "$jobdir"
+            wk_check "$expabs" "$got"
+            return
+        fi
+        acode=$(directive "$jobdir/main.salam" 'EXPECT|انتظار|توقع' | head -1 | cut -d' ' -f1)
+        out=$( (
+            cd "$jobdir" && "$SALAM_ABS" check main.salam --no-color --lang="$lang" 2>&1
+            echo "salam-check-rc=$?"
+        ) | tr -d '\r')
+        arc=$(printf '%s\n' "$out" | sed -n 's/^salam-check-rc=//p' | tail -1)
+        afail=""
+        msgs=$(directive "$jobdir/main.salam" 'EXPECT-MSG|انتظار پیام')
+        while IFS= read -r want_msg; do
+            [ -n "$want_msg" ] || continue
+            printf '%s\n' "$out" | grep -qF -- "$want_msg" || afail="want message '$want_msg'"
+        done <<EOF_AMSGS
+$msgs
+EOF_AMSGS
+        acode_fa=$(printf '%s' "${acode#?}" | sed 's/0/۰/g; s/1/۱/g; s/2/۲/g; s/3/۳/g; s/4/۴/g; s/5/۵/g; s/6/۶/g; s/7/۷/g; s/8/۸/g; s/9/۹/g')
+        printf '%s\n' "$out" | grep -qF -e "$acode" -e "خطا$acode_fa" -e "هشدار$acode_fa" || afail="want $acode"
+        if [ "${acode#W}" != "$acode" ]; then
+            [ "$arc" = 0 ] || afail="salam check failed on the warning $acode"
+        else
+            (cd "$jobdir" && "$SALAM_ABS" routes --no-color --lang="$lang") >/dev/null 2>&1 && afail="salam routes exited 0 despite $acode"
+        fi
+        rm -rf "$jobdir"
+        if [ -z "$acode" ]; then
+            echo "FAIL $label (no // EXPECT: line in main.salam)"
+        elif [ -n "$afail" ]; then
+            echo "FAIL $label ($afail)"
+            printf '%s\n' "$out" | head -8 | sed 's/^/  /'
+        else
+            echo "PASS $label ($acode)"
+        fi
+    }
+
     wk_lib() {
         name=$(basename "$fabs")
         jobdir="$WORK/libjob_${jobid}_$$"
@@ -188,6 +288,8 @@ $cerrs"
         case "$name" in
         cli) flags="--type=cli --platforms=all" ;;
         http) flags="--type=http --platforms=linux,macos,windows" ;;
+        api) flags="--type=api --platforms=linux,macos,windows" ;;
+        apirpc) flags="--type=api --rpc --platforms=linux,macos,windows" ;;
         static) flags="--type=dsl --platforms=web,linux --web=static --design=shadcn" ;;
         spa) flags="--type=dsl --platforms=web,android --web=spa --design=shadcn" ;;
         ssr) flags="--type=dsl --platforms=web --web=ssr --design=none" ;;
@@ -234,9 +336,29 @@ $cerrs"
             [ -x "$jobdir/a.exe" ] && (cd "$proj" && "$SALAM_ABS" test --no-color) >>"$buildlog" 2>&1
             ok=$?
             ;;
-        http)
-            (cd "$proj" && "$SALAM_ABS" check main.salam --no-color) >>"$buildlog" 2>&1
-            ok=$?
+        http | api | apirpc)
+            if [ -d std/net/api ] && [ "$name" != http ]; then
+                (cd "$proj" && "$SALAM_ABS" check . --no-color) >"$jobdir/check.log" 2>&1
+                ok=$?
+                cat "$jobdir/check.log" >>"$buildlog"
+                if grep -qE 'W3(6[0-9]|7[0-3])|هشدار۳۶|هشدار۳۷(۰|۱|۲|۳)' "$jobdir/check.log"; then
+                    grep -E 'W3(6[0-9]|7[0-3])|هشدار۳۶|هشدار۳۷(۰|۱|۲|۳)' "$jobdir/check.log" >"$buildlog"
+                    ok=1
+                fi
+                [ "$ok" = 0 ] && { (cd "$proj" && "$SALAM_ABS" test --no-color) >>"$buildlog" 2>&1 || ok=1; }
+                if [ "$ok" = 0 ] && [ "$HOST_OS" = linux ]; then
+                    (cd "$proj" && "$SALAM_ABS" build --output="$jobdir/api.exe" --no-color --log-level=error) >>"$buildlog" 2>&1
+                    ok=$?
+                    [ "$ok" = 0 ] && [ -x "$jobdir/api.exe" ] || ok=1
+                fi
+            elif [ -d std/net/api ]; then
+                (cd "$proj" && "$SALAM_ABS" check main.salam --no-color) >>"$buildlog" 2>&1
+                ok=$?
+            else
+                (cd "$proj" && "$SALAM_ABS" routes --no-color) >>"$buildlog" 2>&1
+                ok=$?
+            fi
+            [ "$ok" = 0 ] && grep -q '^type = "api"' "$proj/salam.toml" && [ -d "$proj/routes" ] || ok=1
             ;;
         modes)
             ok=0
@@ -649,7 +771,7 @@ EOF_LNOTS
         mkdir -p "$ujob"
         (cd "$ujob" && "$SALAM_ABS" build "$fabs" --ui=native --output="$ujob/app" --no-color --log-level=error --lang="$lang") >"$ujob/build.log" 2>&1
         if [ -x "$ujob/app" ]; then
-            SALAM_WINDOW_BACKEND=headless SALAM_UI_SCRIPT="${fabs%.salam}.script" tmo 60 "$ujob/app" >"$ujob/run.out" 2>&1
+            TMPDIR="$ujob" TEMP="$ujob" TMP="$ujob" SALAM_WINDOW_BACKEND=headless SALAM_UI_SCRIPT="${fabs%.salam}.script" tmo 60 "$ujob/app" >"$ujob/run.out" 2>&1
             urc=$?
             got=$(tr -d '\r' <"$ujob/run.out")
             [ "$urc" = 124 ] && got="<timed out after 60 seconds> $got"
@@ -837,6 +959,8 @@ EOF_LAYOUT_NOT
         new) wk_new ;;
         init) wk_init ;;
         project) wk_project ;;
+        api) wk_api ;;
+        apifix) wk_apifix ;;
         checkcmd) wk_checkcmd ;;
         checkfix) wk_checkfix ;;
         lib) wk_lib ;;
@@ -953,6 +1077,9 @@ fi
 export SALAM_C_STRICT
 : "${SALAM_EXEC_TIMEOUT_MS:=120000}"
 export SALAM_EXEC_TIMEOUT_MS
+# No test may reach the real system bus (Bluetooth, network, power) of this machine.
+DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent/salam-system-bus
+export DBUS_SYSTEM_BUS_ADDRESS
 
 case "$(uname -s 2>/dev/null)" in
 Linux) HOST_OS=linux ;;
@@ -1024,7 +1151,7 @@ want_sub() {
     return 1
 }
 
-EXAMPLE_DIRS="apps basics data editor-selected features games interop stdlib types webframework switch match"
+EXAMPLE_DIRS="apps basics data editor-selected features games interop stdlib types switch match"
 
 want_example() {
     want "$1" && return 0
@@ -1099,6 +1226,39 @@ if want project; then
             name=$(basename "$f" .out)
             [ -d "tests/$lang/project/$name" ] || continue
             add_job project "project/$lang/$name" "tests/$lang/project/$name" "$lang" "$f"
+        done
+    done
+fi
+
+if want api; then
+    for lang in $LANGS; do
+        for d in tests/"$lang"/api/*/; do
+            [ -f "${d}salam.toml" ] || continue
+            name=$(basename "$d")
+            case "$name" in _*) continue ;; esac
+            exp=-
+            [ -f "tests/$lang/api/$name.out" ] && exp="tests/$lang/api/$name.out"
+            add_job api "api/$lang/$name" "tests/$lang/api/$name" "$lang" "$exp"
+        done
+        if command -v curl >/dev/null 2>&1; then
+            case "$(uname -s 2>/dev/null)" in
+            Linux | Darwin)
+                add_job script "api/$lang/public-flow" "tools/bash/test-api-public.sh" "$lang" "tests/$lang/api/public_flow.out"
+                add_job script "api/$lang/protobuf-flow" "tools/bash/test-api-protobuf.sh" "$lang" "tests/$lang/api/protobuf_flow.out"
+                add_job script "api/$lang/public-guard" "tools/bash/test-api-public-guard.sh" "$lang" "tests/$lang/api/public_guard_flow.out"
+                [ -d std/net/api ] && add_job script "api/$lang/programs" "tools/bash/test-api-programs.sh" "$lang" "tests/$lang/api/programs.out"
+                ;;
+            esac
+        fi
+        if command -v curl >/dev/null 2>&1 && [ -d /proc/self ]; then
+            add_job script "api/$lang/memory" "tools/bash/test-api-rss.sh" "$lang" "tests/$lang/api/memory.out"
+        fi
+        [ -d std/net/api ] && add_job script "api/$lang/tools" "tools/bash/test-api-tools.sh" "$lang" "tests/$lang/api/tools.out"
+        for f in tests/"$lang"/api/fix/*.out; do
+            [ -e "$f" ] || continue
+            name=$(basename "$f" .out)
+            [ -d "tests/$lang/api/fix/$name" ] || continue
+            add_job apifix "api/fix/$lang/$name" "tests/$lang/api/fix/$name" "$lang" "$f"
         done
     done
 fi
@@ -1272,6 +1432,11 @@ if want uiexamples; then
             add_job uinative "uiexamples/native/$lang/$name" "$f" "$lang" "${f%.salam}.out"
         done
     done
+    for f in examples/mobile/*/main.salam; do
+        [ -f "${f%.salam}.out" ] && [ -f "${f%.salam}.script" ] || continue
+        name=$(basename "$(dirname "$f")")
+        add_job uinative "uiexamples/native/mobile/$name" "$f" en "${f%.salam}.out"
+    done
     for f in examples/*.salam; do
         [ -e "$f" ] || continue
         add_job page "uiexamples/web/root/$(basename "$f" .salam)" "$f" en -
@@ -1304,6 +1469,14 @@ x11_available() {
     command -v xvfb-run >/dev/null 2>&1
 }
 
+alsa_available() {
+    [ "$HOST_OS" = linux ] || return 1
+    for dir in /sbin /usr/sbin ""; do
+        "${dir:+$dir/}ldconfig" -p 2>/dev/null | grep -q 'libasound\.so\.2' && return 0
+    done
+    return 1
+}
+
 collect_example_dir() {
     dir="$1"
     for lang in $LANGS; do
@@ -1325,8 +1498,12 @@ collect_example_dir() {
                 skip="opens a modal window; set SALAM_TEST_INTERACTIVE=1 on a desktop session"
             elif [ -f "$base.posix" ] && [ "$HOST_OS" = windows ]; then
                 skip="needs a POSIX host"
+            elif [ -f "$base.linux" ] && [ "$HOST_OS" != linux ]; then
+                skip="needs a Linux host"
             elif [ -f "$base.x11" ] && ! x11_available; then
                 skip="needs an X server: set DISPLAY or install xvfb-run"
+            elif [ -f "$base.alsa" ] && ! alsa_available; then
+                skip="needs a Linux host with libasound.so.2"
             fi
             if [ -f "$exp" ]; then
                 if [ -n "$skip" ]; then
@@ -1525,7 +1702,10 @@ if want db; then
                     continue
                     ;;
                 esac
-                add_job build "db/$lang/$name" "$f" "$lang" "$exp" "--cc=$DBCC -DSALAM_DB_MOCK"
+                # a test that links the mock includes _linkmock, the others talk to a server of their own
+                dbflags="--cc=$DBCC"
+                grep -q '_linkmock' "$f" && dbflags="$dbflags -DSALAM_DB_MOCK"
+                add_job build "db/$lang/$name" "$f" "$lang" "$exp" "$dbflags"
             done
         else
             note_result "SKIP db/$lang/* (no C compiler/ar to build the mysql mock)" "db/$lang/all"

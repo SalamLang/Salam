@@ -58,7 +58,7 @@ IdentStart ::= "A".."Z" | "a".."z" | "_" | (* any byte of 128 or more, so any no
 Digit      ::= "0".."9" | Persian digit | Arabic-Indic digit
 ```
 
-In English files a name is one word and several words are joined with `_` (a space in an English name is error E234). In Persian files a name may contain spaces and ZWNJ (U+200C); a space and a ZWNJ are the same inside a name, and Arabic `ي` and `ك` equal Persian `ی` and `ک`. A reserved word cannot be a name. A name that starts with `_` marks a value as deliberately unused. The standard library names its functions and methods in PascalCase, and a call that writes one in the old snake_case spelling (`parse_header` for `ParseHeader`) is error E349; `--spelling=warn` makes it the warning W175 and `--spelling=off` silences it.
+In English files a name is one word and several words are joined with `_` (a space in an English name is error E234). In Persian files a name may contain spaces and ZWNJ (U+200C); a space and a ZWNJ are the same inside a name, and Arabic `ي` and `ك` equal Persian `ی` and `ک`. A reserved word cannot be a name. A name that starts with `_` marks a value as deliberately unused. The standard library names its functions and methods in PascalCase, and a call that writes one in the old snake_case spelling (`parse_header` for `ParseHeader`) is error E349; `--spelling=warn` makes it the warning W175 and `--spelling=off` silences it. The methods built into `str`, arrays and slices (`len`, `to_int` and the rest) only ever warn (W175) when written in snake_case.
 
 ### 2.5 Keywords
 
@@ -176,7 +176,8 @@ TypeParam    ::= Name [ ":" Name { "+" Name } ]
 
 ConstDecl    ::= CONST Name ":=" Expr TERM
 TypeAlias    ::= TYPE Name "=" Type TERM
-               | TYPE Name ":" Type TERM { FuncDecl } END   (* distinct type with methods *)
+               | TYPE Name ":" Type TERM { Setting | FuncDecl } END   (* distinct type *)
+Setting      ::= Name "=" Expr { "," Expr } TERM            (* length = 1 to 80, see below *)
 
 EnumDecl     ::= ENUM Name [ TypeParams ] ":" NL*
                  { Metas EnumMember ( "," | TERM ) } { Metas { FnMod } FuncDecl } END
@@ -197,6 +198,7 @@ ImplDecl     ::= IMPL DottedName ON Type ":" NL* { FuncDecl } END
 
 Notes.
 
+- A distinct type with settings (`length`, `range`, `format`, `pattern`, `values`, `message`) or a `func check() throw` is a validated type: `as` to it checks the value and is written with `try`, and `Validate(v)` checks a whole value. `as` from one struct to another copies the fields with the same name. See [design/VALIDATED_TYPES.md](design/VALIDATED_TYPES.md).
 - A typed declaration of a variable (`x: int = 1`) was removed. `name: Type = value` exists only for struct fields and parameters (a parameter has no `=` value in a declaration that is a method of an interface).
 - A parameter without a type makes a top-level function generic (each such parameter gets its own type parameter). Methods and interface parameters must be typed.
 - `&` after a parameter name marks it a reference parameter: `func bump(c &: Counter)`.

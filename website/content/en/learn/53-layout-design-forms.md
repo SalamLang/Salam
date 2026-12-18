@@ -2,7 +2,7 @@
 title: Design: forms and buttons
 part: Design system
 summary: Button, theme toggle, input, text area, label, checkbox, radio group, switch, slider, select, field, input group, button group, toggle, toggle group, keyboard and one time code in the shadcn design
-seo_title: shadcn form controls in Salam: button, input, switch, slider, select | Lesson 53
+seo_title: shadcn form controls in Salam: button, input, switch, slider, select | Salam course
 description: Every form control of Salam's design system with a live example: the button and its variants and sizes, theme toggle, input, text area, label, checkbox, radio group, switch, slider, select, field, input group, button group, toggle, toggle group, keyboard and input otp.
 keywords:
 lead: With `design = "shadcn"` on the page, forms get the shadcn look. This lesson shows every form control of that design: its name, what it is for, example code, and each variant and size with a live example. The examples really work in the preview.

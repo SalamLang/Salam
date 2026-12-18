@@ -23,7 +23,7 @@ pages/
     index.salam               /docs
     [topic].salam             /docs/:topic
     archive/
-      [[year]].salam          /docs/archive/:year?
+      ([year]).salam          /docs/archive/:year?
   user/
     [id].salam                /user/:id
   admin/
@@ -33,18 +33,18 @@ pages/
   _404.salam                  *  (any other path)
 ```
 
-| file name | pattern segment |
+| filename | pattern segment |
 | --- | --- |
 | `index.salam` | the folder itself |
 | `name.salam` | `name` |
 | `[id].salam` | `:id` |
-| `[[id]].salam` | `:id?` (optional, as `/docs/:topic?` today) |
+| `([id]).salam` | `:id?` (optional, as `/docs/:topic?`; `[[id]]` is not a valid name) |
 | `[...rest].salam` | trailing `*rest` (the component parameter `rest` receives the remaining path) |
 | `_404.salam` | `*` fallback |
 | `_layout.salam` | not a route; wraps the folder (see below) |
 
 Segment names are ASCII letters, digits, `-` and `_`. A Persian URL uses the
-`route` setting (below), the file name stays ASCII.
+`route` setting (below), the filename stays ASCII.
 
 ## A route file
 
@@ -69,7 +69,7 @@ is folded at build time. The settings `title` and `route` follow it. A route
 whose guard is false is skipped, so the next matching route
 shows (usually `_404`). There is no `redirect` setting: code that wants to send
 the visitor elsewhere calls `page.route.Redirect(path)`. One more is new: `route`,
-a text that replaces the path derived from the file name (`route = "/کاربر/:id"`).
+a text that replaces the path derived from the filename (`route = "/کاربر/:id"`).
 
 ## Helper functions
 
@@ -147,7 +147,18 @@ with 200 and redirects the slashless form to them, and links, `page.route.GoTo`,
 `page.route.Redirect` and the browser history use them. A path whose last part
 contains a dot, such as `/logo.svg`, never gets a slash. `page.route.path` and
 the route patterns stay slashless. The default is `false`, which redirects a
-trailing slash address to the slashless one. Hash routes ignore the setting.
+trailing slash address to the slashless one. A page server (`web = "ssr"`) sends this redirect
+as `301` in both directions, with the query kept in `Location`, so search engines keep one address;
+a redirect that the page code asks for (`page.route.GoTo`, `Redirect`) stays `302`. Hash routes ignore
+the setting.
+
+## Response headers of a page server
+
+A page server (`web = "ssr"`) reads `public/_headers` when it starts. Each line is `Name: value`; empty lines
+and lines that start with `#` are skipped. These headers are added to every page, static file and 404
+answer (HSTS, a Content-Security-Policy, `X-Frame-Options`, `Referrer-Policy` and so on). The file itself is
+never served. `Server` and `X-Powered-By` name only `Salam`, without the version. A `[web.headers]` table
+in `salam.toml` and a per route override are not there yet.
 
 ## Diagnostics
 
@@ -243,7 +254,7 @@ pages that used the block were converted to folders.
   the server answers every route itself.
 - **native**: the folder is compiled into the in binary table; `page.route.GoTo`,
   `page.route.Back` and `page.route.Redirect` use the screen stack. There is no folder at
-  run time.
+  runtime.
 
 ## Constants in the page block
 
@@ -367,7 +378,7 @@ title and hash.
 | # | decision |
 | --- | --- |
 | FR1 | the `pages/` folder is the table; no route syntax in source |
-| FR2 | `[id]`, `[[id]]`, `[...rest]`, `index`, `_layout`, `_404` |
+| FR2 | `[id]`, `([id])`, `[...rest]`, `index`, `_layout`, `_404` |
 | FR3 | one `pub component` per route file; its parameters are the path parameters |
 | FR4 | `page.Guard(...)` is the first line, `title` and `route` are settings; a layout's guard applies to its subtree; no `redirect` setting, code calls `page.route.Redirect` |
 | FR5 | lowering reuses the existing route table, matcher and runtime |

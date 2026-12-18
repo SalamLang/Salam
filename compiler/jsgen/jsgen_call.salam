@@ -193,6 +193,24 @@ func jsg_bind_place(
     end
 end
 
+func jsg_push_arg(
+    g &: Jg,
+    a &: at.Ast,
+    n: int,
+    code: str,
+    ordered: bool,
+    pre &: str.StringBuilder,
+    argb &: str.StringBuilder
+):
+    if not ordered or at.KindOf(a, n) == at.AST_LITERAL:
+        str.BufAppend(argb, code)
+        ret
+    end
+    name := jsg_fresh(g, "__a")
+    str.BufAppend(pre, "const " + name + " = " + code + "; ")
+    str.BufAppend(argb, name)
+end
+
 func jsg_call_finish(
     g &: Jg, s &: sm.Sema, a &: at.Ast, call: int, sig: int, fn_expr: str, recv: str
 ): str:
@@ -219,8 +237,17 @@ func jsg_call_finish(
     mut pre := str.NewBuilder()
     mut argb := str.NewBuilder()
     mut post := str.NewBuilder()
+    mut ordered := false
+    repeat cv.list.Len() in k:
+        if jsg_has_effect(a, cv.list.Get(k)):
+            ordered = true
+        end
+    end
+    callee := at.Get(a, cv.a)
     if str.Len(recv) > 0:
-        str.BufAppend(argb, recv)
+        first := ordered and callee.kind == at.AST_MEMBER and jsg_has_effect(a, callee.a) and
+            not str.Equals(fn_expr, "__sal_dyn")
+        jsg_push_arg(g, a, callee.a, recv, first, pre, argb)
     end
     repeat cv.list.Len() in i2:
         mut p2 := 0
@@ -239,15 +266,15 @@ func jsg_call_finish(
         end
         if p2 != 0 and at.Get(a, p2).kind == at.AST_PARAM and at.Get(a, p2).is_ref and
             argv2.ref_arg_ptr:
+            mut code := ""
             if jsg_is_container_ptr_ts(s, argv2.type_str):
-                str.BufAppend(argb, "__sal_vref(" + jsg_expr_p(g, s, a, argid, 0) + ", 0)")
+                code = "__sal_vref(" + jsg_expr_p(g, s, a, argid, 0) + ", 0)"
             else jsg_ptr_struct(s, argv2.type_str) != 0:
-                str.BufAppend(
-                    argb, "[" + jsg_obj_of(s, a, argid, jsg_expr_p(g, s, a, argid, 0)) + "]"
-                )
+                code = "[" + jsg_obj_of(s, a, argid, jsg_expr_p(g, s, a, argid, 0)) + "]"
             else:
-                str.BufAppend(argb, jsg_expr_p(g, s, a, argid, 0))
+                code = jsg_expr_p(g, s, a, argid, 0)
             end
+            jsg_push_arg(g, a, argid, code, ordered, pre, argb)
         else p2 != 0 and at.Get(a, p2).kind == at.AST_PARAM and at.Get(a, p2).is_ref and
             jsg_ref_boxable(argv2.kind):
             box := jsg_fresh(g, "__ref")
@@ -276,9 +303,11 @@ func jsg_call_finish(
                 str.BufAppend(post, " " + jsg_expr_p(g, s, a, argid, 0) + " = " + box + "[0];")
             end
         else p2 != 0 and at.Get(a, p2).kind == at.AST_PARAM and at.Get(a, p2).is_ref:
-            str.BufAppend(argb, "[" + jsg_ref_arg_expr(g, s, a, argid) + "]")
+            jsg_push_arg(
+                g, a, argid, "[" + jsg_ref_arg_expr(g, s, a, argid) + "]", ordered, pre, argb
+            )
         else jsg_ref_boxable(argv2.kind) or argv2.kind == at.AST_LITERAL:
-            str.BufAppend(argb, jsg_expr_p(g, s, a, argid, 0))
+            jsg_push_arg(g, a, argid, jsg_expr_p(g, s, a, argid, 0), ordered, pre, argb)
         else:
             tmpa := jsg_fresh(g, "__a")
             str.BufAppend(pre, "const " + tmpa + " = " + jsg_expr_p(g, s, a, argid, 0) + "; ")
@@ -301,7 +330,7 @@ func jsg_call_finish(
             if i3 > 0 or str.Len(recv) > 0:
                 str.BufAppend(argb, ", ")
             end
-            str.BufAppend(argb, jsg_expr_p(g, s, a, param3.a, 0))
+            jsg_push_arg(g, a, param3.a, jsg_expr_p(g, s, a, param3.a, 0), ordered, pre, argb)
             i3++
         end
     end
@@ -413,6 +442,7 @@ func jsg_emit_extern_raw(
     mut rendered := Vector {} as Vector<str>
     defer rendered.Free()
     nargs := args.Len()
+    tmpl := host_lookup(extname)
     mut i := 0
     until i < nargs and i < 12:
         aid := args.Get(i)
@@ -426,11 +456,10 @@ func jsg_emit_extern_raw(
         else jsg_wide_ts(at.Get(a, aid).type_str):
             rendered.Push("__sal_hn(" + jsg_expr_p(g, s, a, aid, 0) + ")")
         else:
-            rendered.Push(jsg_expr_p(g, s, a, aid, 0))
+            rendered.Push(jsg_expr_p(g, s, a, aid, host_arg_prec(tmpl, i)))
         end
         i++
     end
-    tmpl := host_lookup(extname)
     if str.Len(tmpl) == 0 and no_browser_equivalent(extname):
         if str.Equals(g.pkg, "mem"):
             ret `__salam_unsupported("` + extname + `")`
@@ -1084,7 +1113,9 @@ func jsg_call_str(
         ret "__sal_len(" + recv + ")"
     end
     if str.Equals(m, "concat"):
-        ret recv + " + " + a0
+        ret "(" + recv + " + " + jsg_num(
+            g, s, a, nv.list.Get(0), jsg_binprec(tok.TK_STAR)
+        ) + ")"
     end
     if str.Equals(m, "char_count"):
         ret "Array.from(" + recv + ").length"
@@ -1234,7 +1265,7 @@ func jsg_call_vec(
     if str.Equals(m, "reserve"):
         ret "(" + recv + ", " + a0 + ", undefined)"
     end
-    if str.Equals(m, "free"):
+    if str.Equals(m, "free") or str.Equals(m, "free_all"):
         ret "(" + recv + ", undefined)"
     end
     ret jsg_unsupported(g, "Vector." + m)
@@ -1272,7 +1303,7 @@ func jsg_call_map(
     if str.Equals(m, "iter") or str.Equals(m, "Iter"):
         ret "__sal_miter(" + recv + ")"
     end
-    if str.Equals(m, "free"):
+    if str.Equals(m, "free") or str.Equals(m, "free_all"):
         ret "(" + recv + ", undefined)"
     end
     ret jsg_unsupported(g, "HashMap." + m)

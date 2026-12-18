@@ -59,9 +59,13 @@ supported yet and is refused.
 
 While the server is still indexing the workspace, rename is refused, because it
 could not yet see every use. With `index` set to `false`, or in a workspace with
-more than `indexMaxFiles` Salam files, only the open files and the files they
-include are renamed, so open every file that uses the symbol first and check the
-project afterwards.
+more than `indexMaxFiles` Salam files, there is no index, so rename reads the
+workspace when you ask for it: every closed file that mentions the name is
+analyzed before the edit is built. It is refused, with the reason, when more
+than 40 closed files mention the name, when the workspace has more than 20000
+Salam files, or when one of those files cannot be analyzed. Variables declared
+inside a function need no search, and for a declaration without `pub` only its
+own folder is read.
 
 ### Extract function
 
@@ -119,6 +123,8 @@ Send them as `initializationOptions`, or later in
 | `indexMaxFiles` | `400` | skip the background index when a workspace has more Salam files than this |
 | `switchLint` | `off` | `warn` reports a run of `if x == K` tests that could be one `switch` (W145) and offers the rewrite as a quick fix |
 | `switchLintMin` | `4` | the shortest run `switchLint` reports (at least 2) |
+
+A project can also give the editor and `salam check` the values a build script passes, in its `salam.cfg` (found by walking up from the file). A line `const NAME = VALUE` is read like `-dNAME=VALUE` and a line `define NAME = VALUE` like `-DNAME=VALUE`, so names such as `SITE_LANG` in a site are known while editing and checking. A name the `defines` option, or `-d` and `-D` on the command line, already sets is kept. The build ignores these lines.
 
 The same can be set on the command line: `salam lsp --stdlib-path=DIR --messages=fa`.
 
@@ -270,6 +276,10 @@ and a bundled `std/`) and analyzes each Salam file in the background with a
 lighter worker. Those snapshots answer references, rename, call hierarchy,
 code lens and workspace symbols for files that are not open. Saving a file
 queues the index again.
+
+In a page project, a view is checked for its names and types without being
+placed in a page first: the rules that only the generated page knows, such as
+which values may be an address, are reported by `salam check`.
 
 A file inside a folder package (`pkg/pkg.salam` plus siblings) is analyzed
 together with its whole package, the way the compiler sees it on import.

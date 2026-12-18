@@ -79,7 +79,7 @@ looks impossible, the answer is usually already in `tests/`, `std/` or `docs/`.
 - **Apps beyond the terminal**: `gui.webview` opens a native window with a web
   UI and `salam bundle` makes tar/deb/rpm/AppImage/zip/NSIS/.app/dmg
   installers (`docs/DESKTOP.md`, `salam new name --desktop`);
-  `std/gui/raylib` is for games; `android/`, `ios/` and `mobile/` hold the
+  `std/gui/raylib` is for games; `android/`, `ios/` and `compiler/mobile/` hold the
   mobile projects; one `page:` language builds a web page, a desktop window,
   an Android app and an iOS app (section 14).
 - **Servers and data**: `net/http` + `net/router` (middleware, cookies,
@@ -101,7 +101,7 @@ looks impossible, the answer is usually already in `tests/`, `std/` or `docs/`.
 - **Tests are the living feature index**: `tests/en/apps` (21 projects such as
   `httpbench`, `crawler`, `blogapi`, `jsonapi`, `swaggerapi` and the four
   Workers apps, plus about 40 standalone programs),
-  `tests/en/{basics,features,types,stdlib,interop,data,db,games,cross,llvm,llvmapi,js,page,desktop,opencv,raylib,ssh,ssl,tls,packages,project,new,fmt,lint,errors,exec,repl,testcmd,translate,switch,match,webframework,webview_cef,editor-selected,general,check}`,
+  `tests/en/{basics,features,types,stdlib,interop,data,db,games,cross,llvm,llvmapi,js,page,desktop,opencv,raylib,ssh,ssl,tls,packages,project,new,fmt,lint,errors,exec,repl,testcmd,translate,switch,match,api,webview_cef,editor-selected,general,check}`,
   plus `tests/kernel`, `tests/lsp` and `tests/fixtures`. `tests/fa` mirrors them
   in Persian. Search these before telling anyone a capability is missing.
 
@@ -218,7 +218,7 @@ one file or folder per concern (`model`, `parse`, `store`, `render`),
 joined with `include "name.salam"` or imported as a package folder. Each file
 has one reason to change. Tests live next to the code in `*_test.salam` or
 `*.test.salam`, as `test_` functions or as whole programs with `// EXPECT`
-directives, and run with `salam test`. `salam new name` scaffolds the
+directives, and run with `salam test` (section 16). `salam new name` scaffolds the
 layout. A script of under about 40 lines may stay in one file.
 
 **5. Use the language, not a transliteration.** `repeat`/`each` instead of
@@ -326,7 +326,7 @@ index, an `i64` count an `i64` one; bounds that mix signed and unsigned, or a
 count that is not an integer at all, fall back to `i32`.
 
 ```salam
-repeat v.len() in i:      // len() is i32, so i is i32
+repeat v.Len() in i:      // len() is i32, so i is i32
     print v.Get(i)
 end
 
@@ -459,7 +459,7 @@ an unmarked call is `E155`. The error is always the built-in `Error`
 ```salam
 func parse_port(text: str): int throw:
     if text == "": throw Error.New(ErrorKind.InvalidArgument, "empty port") end
-    ret text.to_int()
+    ret text.ToInt()
 end
 
 func main:
@@ -488,7 +488,7 @@ are `شروع با`, `ختم با` and `دربردارد`.
 
 `len`, `s[i]`, `substr` and `find` work in bytes. The `char_*` methods are
 their UTF-8 counterparts: they count and index code points, so
-`"سلام".len()` is 8 but `"سلام".CharCount()` is 4, and `char_at(1)` returns
+`"سلام".Len()` is 8 but `"سلام".CharCount()` is 4, and `char_at(1)` returns
 `"ل"` as a `str`. An out-of-range `char_at` returns `""`, and `char_find`
 returns -1 when the substring is missing. Every backend counts the same way,
 the JS one included: `len`, `s[i]`, `substr` and `find` are byte based there
@@ -719,7 +719,7 @@ end
 
 With a `main.salam` entry, the `pages/` folder next to it is the route table.
 One file per route with exactly one `pub component` (E282): `index.salam` is the
-folder, `[id].salam` a parameter, `[[id]].salam` an optional one,
+folder, `[id].salam` a parameter, `([id]).salam` an optional one,
 `[...rest].salam` the remaining path, `_404.salam` the fallback, `_layout.salam`
 a component with an `Outlet` wrapping its folder (E283 without one). A guard
 is the first line of the body, `page.Guard(condition)` (`guard = x` is E268),
@@ -788,6 +788,22 @@ header/title/content/footer`, `badge`, `alert`, `input`, `switch`, `select`,
 `sidebar provider`, `theme toggle`. The shadcn CSS is a web output today.
 Docs: `docs/design/DESIGN_SYSTEMS.md`, `NATIVE_UI.md`, `MOBILE.md`, SKILL.md
 section 9.
+
+Phone apps need no Android Studio, SDK, NDK, JDK or Gradle: a Salam release folder
+is enough on Linux, macOS and Windows. `salam build --platform=android p.salam -o out`
+writes a signed `app.apk`; options come after `--` (`--abi`, `--min-sdk` 14 or newer,
+`--icon`, `--permission`, `--size`, `--aab --key K.pem --cert C.pem` for Google Play,
+`--new-key DIR` for a key, `--dry-run`) or in the `[app]`, `[android]` and `[ios]`
+tables of `salam.toml`. iOS: `salam build --platform=ios p.salam -o out -- --ipa`
+works without a Mac or Xcode (iOS 14 or newer, signing with `--key`, `--cert` and
+`--profile` from Apple's site, `--new-key DIR` for the key and the request); the
+simulator and the App Store need a Mac with Xcode. Phone features (share, haptics,
+permissions, notifications, location, photos, secure storage, links, biometrics,
+contacts, Bluetooth) are `import gui.device`; they return false or empty where a
+system lacks them. Lessons, English and Persian: `/learn/phone-apps/`,
+`/learn/phone-android/`, `/learn/phone-ios/`, `/learn/phone-ios-signing/`,
+`/learn/phone-settings/`, `/learn/phone-device/`, `/learn/phone-page/`,
+`/learn/phone-testing/`.
 
 Every row that an `each` renders in a `page:` or `component` needs `key = ...`
 (Persian `کلید`) built from the loop's item or index: on the row element or on
@@ -881,6 +897,58 @@ end
   returns the value. The second argument is a sample that fixes the type.
 - `@must_use "reason"` before a function warns (W334) when a caller drops the
   result; write `_ := f()` to ignore it on purpose.
+- `@caller_line "line"` (Persian `@خط‌فراخوان`) before a package-level
+  function names an `int` parameter with a default; a call that leaves it out
+  gets the line of the call there. The `testing` assertions use it to report
+  the failing line. `@caller_file "file"` (Persian `@پرونده‌فراخوان`) names a
+  `str` parameter right after it; a call in an included file (not the entry
+  file) gets that file's path there, filled only together with the line.
+
+## 16. Tests: write them with the code, run them with `salam test`
+
+When you write or change code that computes something, write its test too and
+run it. `salam test` writes the `main`, runs each file in its own process and
+prints the line of every failed check. Most of this needs a release newer than
+0.7.6; SKILL.md section 10 has the full list and `docs/TESTING.md` every detail.
+
+```salam
+import testing
+
+func port_of(line: str): int throw:
+    if not line.StartsWith("port="):
+        throw Error { code = "no_port", message = "no port in the line" }
+    end
+    ret line.Len() - 5
+end
+
+func test_port() throw:
+    testing.AssertEq(try port_of("port=80"), 2)
+end
+
+func test_no_port():
+    testing.AssertThrowsCode((): _n := try port_of("host=x") end, "no_port")
+end
+```
+
+- Put tests in `name_test.salam`, or beside `main` in a one-file program and
+  run `salam test app.salam`. Do not write a `main` that calls the tests.
+- `testing.AssertEq(got, want)`: the result first, the expected value second.
+  It takes numbers, text, characters and booleans. For structs and enums use
+  `AssertTrue(a == b)`, for floats `AssertNear(got, want, tol)`, for a `Vector`
+  `AssertEqVector`.
+- An `Assert` records a failure and goes on. `try testing.RequireEq(...)`,
+  `Fatal` and `Skip` stop the test, which then has to be declared `throw`.
+- A table of cases: loop over it and call `testing.Run(c.name, (): ... end)`,
+  or pass `c.name` as the label, the last argument of `AssertEq`.
+- A crash that is right: `testing.ExpectPanic()` before the line. Files:
+  `testing.TempDir()`, never a fixed path, because files run in parallel.
+- `bench_` functions run with `--bench`, `fuzz_` functions with `--fuzz=NAME`.
+- Whole programs: `// EXPECT: text` comments at the top, or `name.out` beside
+  `name.salam`. `--update` writes the real output there, so read the diff and
+  never use it just to make a failing test pass.
+- One test: `salam test --run=NAME` or `salam test file_test.salam:23`. For
+  tools: `--format=json`, one event per line.
+- Exit code 1 also means that nothing ran, for example after a wrong `--run`.
 
 ## Changing the standard library
 
@@ -1003,8 +1071,6 @@ salam check  hello.salam     # all of build before codegen, imports included; ex
 salam check  hello.salam --fix                  # apply the safe compiler fixes in place
 salam check  hello.salam --error-format=json    # diagnostics with machine-readable fixes
 salam run    hello.salam     # build and execute
-salam test                   # run every *_test.salam and *.test.salam file (parallel)
-salam test --jobs=2 --list   # limit parallelism, or just list the files found
-salam test --run=parse --format=teamcity   # filter by name, CI output
+salam test                   # run every *_test.salam and *.test.salam file; section 16
 salam format hello.salam --check
 ```

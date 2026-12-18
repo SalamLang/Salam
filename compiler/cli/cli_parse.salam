@@ -174,6 +174,28 @@ func parse_jobs(val: str, out &: int): bool:
     ret true
 end
 
+func parse_seed(val: str, max: i64, out &: i64): bool:
+    n := str.Len(val)
+    if n == 0 or n > 12:
+        ret false
+    end
+    mut num := 0 as i64
+    mut i := 0
+    until i < n:
+        code := byte_at(val, i)
+        if not str.IsAsciiDigit(code):
+            ret false
+        end
+        num = num * 10 + ((code - 48) as i64)
+        i++
+    end
+    if num < 1 or num > max:
+        ret false
+    end
+    out = num
+    ret true
+end
+
 func parse_port(val: str, out &: int): bool:
     n := str.Len(val)
     if n == 0 or n > 5:
@@ -212,7 +234,7 @@ func check_const_name(def: str): bool:
         code := byte_at(def, i)
         upper := code >= 65 and code <= 90
         digit := code >= 48 and code <= 57
-        if not upper and code != 95 and not (digit and i > 0):
+        if not upper and code != 95 and code < 128 and not (digit and i > 0):
             if code == 45:
                 io.EPrintln(
                     co.Format1(
@@ -245,35 +267,19 @@ func add_const(def: str, out &: dr.Dr): bool:
     ret true
 end
 
-func shell_arg(s: str): str:
-    if SALAM_OS_WINDOWS:
-        mut out := `"`
-        out += str.Replace(s, `"`, `\"`)
-        out += `"`
-        ret out
-    else:
-        mut sb := str.NewBuilder()
-        str.BufAppendChar(sb, 39)
-        n := str.Len(s)
-        mut i := 0
-        until i < n:
-            code := byte_at(s, i)
-            if code == 39:
-                str.BufAppend(sb, "'\\''")
-            else:
-                str.BufAppendChar(sb, code)
-            end
-            i++
-        end
-        str.BufAppendChar(sb, 39)
-        out := str.BufStr(sb)
-        str.BufFree(sb)
-        ret out
-    end
-end
+func shell_arg(s: str): str: ret co.ShellArg(s) end
 
 func path_stem(path: str): str:
     ret pth.PathStem(path)
+end
+
+func new_api_kind(kind: str): bool:
+    each k in ["route", "middleware", "input", "output", "type", "model", "service", "locale", "rpc", "migration"]:
+        if str.Equals(kind, k):
+            ret true
+        end
+    end
+    ret false
 end
 
 func positional(arg: str, out &: dr.Dr): bool:
@@ -282,7 +288,7 @@ func positional(arg: str, out &: dr.Dr): bool:
         if out.command == dr.CMD_NEW and out.new_item.Len() == 0 and (
             str.Equals(kind, "page") or str.Equals(kind, "component") or str.Equals(
                 kind, "server"
-            ) or str.Equals(kind, "store")
+            ) or str.Equals(kind, "store") or new_api_kind(kind)
         ):
             out.new_item = arg
             ret true
@@ -372,6 +378,7 @@ func positional(arg: str, out &: dr.Dr): bool:
         out.command == dr.CMD_LLVM or out.command == dr.CMD_DEBUG or
         out.command == dr.CMD_MEMCHECK or out.command == dr.CMD_FMT or out.command == dr.CMD_DOC or
         out.command == dr.CMD_SQL or out.command == dr.CMD_BIND or out.command == dr.CMD_ADD or
+        out.command == dr.CMD_ROUTES or out.command == dr.CMD_MIGRATE or
         out.command == dr.CMD_REMOVE or
         out.command == dr.CMD_DEPS_UPDATE or out.command == dr.CMD_INSTALL or
         out.command == dr.CMD_SEARCH or out.command == dr.CMD_UNINSTALL or out.command == dr.CMD_DEPS:
@@ -497,6 +504,12 @@ func dispatch_command(args: Vector<str>, out &: dr.Dr): int:
     else str.Equals(cmd, "sql"):
         out.command = dr.CMD_SQL
         start = 2
+    else str.Equals(cmd, "routes"):
+        out.command = dr.CMD_ROUTES
+        start = 2
+    else str.Equals(cmd, "migrate"):
+        out.command = dr.CMD_MIGRATE
+        start = 2
     else str.Equals(cmd, "bind"):
         out.command = dr.CMD_BIND
         start = 2
@@ -614,6 +627,59 @@ func parse_count(val: str, low: int, high: int, out &: int): bool:
     ret true
 end
 
+func parse_duration_ns(val: str, out &: i64): bool:
+    mut unit := 0 as i64
+    mut num := ""
+    if str.EndsWith(val, "ns"):
+        unit = 1
+        num = str.Substr(val, 0, str.Len(val) - 2)
+    else str.EndsWith(val, "us"):
+        unit = 1000
+        num = str.Substr(val, 0, str.Len(val) - 2)
+    else str.EndsWith(val, "ms"):
+        unit = 1000000
+        num = str.Substr(val, 0, str.Len(val) - 2)
+    else str.EndsWith(val, "s"):
+        unit = 1000000000
+        num = str.Substr(val, 0, str.Len(val) - 1)
+    else str.EndsWith(val, "m"):
+        unit = 60000000000
+        num = str.Substr(val, 0, str.Len(val) - 1)
+    else:
+        ret false
+    end
+    n := str.Len(num)
+    if n == 0 or n > 16:
+        ret false
+    end
+    mut whole := 0 as i64
+    mut part := 0 as i64
+    mut scale := 1 as i64
+    mut dot := false
+    repeat n in i:
+        code := byte_at(num, i)
+        if code == 46 and not dot and i > 0 and i < n - 1:
+            dot = true
+        else not str.IsAsciiDigit(code):
+            ret false
+        else dot:
+            scale *= 10
+            part += ((code - 48) as i64) * unit / scale
+        else:
+            whole = whole * 10 + (code - 48) as i64
+        end
+    end
+    if whole > 3600000000000 / unit:
+        ret false
+    end
+    total := whole * unit + part
+    if total <= 0 or total > 3600000000000:
+        ret false
+    end
+    out = total
+    ret true
+end
+
 func parse_profile_flag(arg: str, out &: dr.Dr): bool:
     mut val := ""
     mut good := true
@@ -651,6 +717,9 @@ func parse_option_tail(arg: str, out &: dr.Dr): bool:
         ret true
     else out.command == dr.CMD_PROFILE and profile_flag(arg):
         ret parse_profile_flag(arg, out)
+    else out.command == dr.CMD_ROUTES and str.Equals(arg, "--source"):
+        out.routes_source = true
+        ret true
     else opt_value(arg, "--backend", val):
         if str.Equals(val, "vm") or str.Equals(val, "tree"):
             out.interp_backend = val
@@ -740,6 +809,16 @@ func parse_option_tail(arg: str, out &: dr.Dr): bool:
         out.init_web = val
     else (str.Equals(arg, "-y") or str.Equals(arg, "--yes")) and out.command == dr.CMD_INIT:
         out.init_yes = true
+    else str.Equals(arg, "--rpc") and out.command == dr.CMD_INIT:
+        out.init_rpc = true
+    else opt_value(arg, "--database", val) and out.command == dr.CMD_MIGRATE:
+        out.migrate_db = val
+    else opt_value(arg, "--openapi", val) and out.command == dr.CMD_BUILD:
+        out.api_openapi = val
+    else opt_value(arg, "--proto", val) and out.command == dr.CMD_BUILD:
+        out.api_proto = val
+    else opt_value(arg, "--client", val) and (out.command == dr.CMD_BUILD or out.check_only):
+        out.api_clients.Push(val)
     else str.Equals(arg, "--lib"):
         out.lib_kind = "shared"
     else opt_value(arg, "--lib", val):
@@ -1071,6 +1150,8 @@ func parse_options(args: Vector<str>, start: int, out &: dr.Dr): bool:
             out.image_base = val
         else opt_value(arg, "--link-object", val):
             out.link_objects.Push(val)
+        else opt_value(arg, "--sectcreate", val):
+            out.sectcreate.Push(val)
         else str.Equals(arg, "--no-freestanding-runtime"):
             out.no_freestanding_runtime = true
         else str.Equals(arg, "--release"):
@@ -1260,6 +1341,83 @@ func parse_options(args: Vector<str>, start: int, out &: dr.Dr): bool:
             out.test_cover_out = val
         else opt_value(arg, "--cover-data", val) and out.command == dr.CMD_TEST:
             out.test_cover_data = val
+        else str.Equals(arg, "--update") and out.command == dr.CMD_TEST:
+            out.test_update = true
+        else str.Equals(arg, "--shuffle") and out.command == dr.CMD_TEST:
+            out.test_shuffle = true
+        else opt_value(arg, "--shuffle", val) and out.command == dr.CMD_TEST:
+            if str.Equals(val, "off"):
+                out.test_shuffle = false
+            else str.Equals(val, "on"):
+                out.test_shuffle = true
+            else:
+                mut seed := 0 as i64
+                if not parse_seed(val, 999999999999 as i64, seed):
+                    io.EPrintln(
+                        co.Format1(
+                            i18.Tr(
+                                "salam: invalid --shuffle value '%s' (use on, off or a seed of at least 1)"
+                            ),
+                            co.ArgStr(val)
+                        )
+                    )
+                    ret false
+                end
+                out.test_shuffle = true
+                out.test_seed = seed
+            end
+        else opt_value(arg, "--count", val) and out.command == dr.CMD_TEST:
+            if not parse_count(val, 1, 100000, out.test_count):
+                io.EPrintln(
+                    co.Format1(
+                        i18.Tr("salam: invalid --count value '%s' (use 1-100000)"), co.ArgStr(val)
+                    )
+                )
+                ret false
+            end
+        else opt_value(arg, "--skip", val) and out.command == dr.CMD_TEST:
+            out.test_skip = val
+        else str.Equals(arg, "--rerun-failed") and out.command == dr.CMD_TEST:
+            out.test_rerun = true
+        else (str.Equals(arg, "--help") or str.Equals(arg, "-h")) and out.command == dr.CMD_TEST:
+            out.command = dr.CMD_HELP
+            out.input = "test"
+            ret true
+        else str.Equals(arg, "--harness") and out.command == dr.CMD_TEST:
+            out.test_harness = true
+        else str.Equals(arg, "--watch") and out.command == dr.CMD_TEST:
+            out.test_watch = true
+        else str.Equals(arg, "--leaks") and out.command == dr.CMD_TEST:
+            out.test_leaks = true
+        else opt_value(arg, "--fuzz", val) and out.command == dr.CMD_TEST:
+            if str.Len(str.Trim(val)) == 0:
+                io.EPrintln(i18.Tr("salam: --fuzz needs the name of a fuzz_ function"))
+                ret false
+            end
+            out.test_fuzz = val
+        else opt_value(arg, "--fuzztime", val) and out.command == dr.CMD_TEST:
+            if not parse_duration_ns(val, out.test_fuzztime) or out.test_fuzztime <= 0:
+                io.EPrintln(
+                    co.Format1(
+                        i18.Tr("salam: invalid --fuzztime value '%s' (use a duration such as 30s or 5m)"),
+                        co.ArgStr(val)
+                    )
+                )
+                ret false
+            end
+        else str.Equals(arg, "--benchmem") and out.command == dr.CMD_TEST:
+            out.test_bench = true
+            out.test_benchmem = true
+        else opt_value(arg, "--benchtime", val) and out.command == dr.CMD_TEST:
+            if not parse_duration_ns(val, out.test_benchtime):
+                io.EPrintln(
+                    co.Format1(
+                        i18.Tr("salam: invalid --benchtime value '%s' (use a duration such as 2s or 500ms)"),
+                        co.ArgStr(val)
+                    )
+                )
+                ret false
+            end
         else str.Equals(arg, "--fix-order"):
             out.fmt_fix_order = true
         else str.Equals(arg, "--no-fix-order"):

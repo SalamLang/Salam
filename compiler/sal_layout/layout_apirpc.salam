@@ -1,0 +1,1015 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package layout
+
+import str
+import os
+import io
+import encoding.value
+
+include pth "../sal_path.salam"
+include co "../sal_core.salam"
+include i18 "../i18n.salam"
+include src "../source.salam"
+include lp "../langpack.salam"
+include at "../ast.salam"
+include sm "../semantic/semantic.salam"
+
+const K_API_PB_SCALAR := "str|string;bool|bool;int|int32;i32|int32;i8|int32;i16|int32;char|string;i64|int64;uint|uint32;u32|uint32;u8|uint32;u16|uint32;u64|uint64;f32|float;float|double;f64|double"
+const K_API_FORMATS := ["json", "msgpack", "xml", "form", "csv", "protobuf"]
+const K_API_EN_TYPE := "رشته|str;صحیح|int;منطقی|bool;صحیح۶۴|i64;صحیح۳۲|i32;صحیح۸|i8;صحیح۱۶|i16;طبیعی|uint;طبیعی۸|u8;طبیعی۱۶|u16;طبیعی۶۴|u64;اعشار|float;اعشار۳۲|f32;اعشار۶۴|f64;نویسه|char;وکتور|Vector;نگاشت|HashMap"
+
+func api_en_type(name: str): str:
+    each item in str.Split(K_API_EN_TYPE, ";"):
+        f := str.Split(item, "|")
+        if str.Equals(f.Get(0), name):
+            ret f.Get(1)
+        end
+    end
+    ret name
+end
+
+func api_top_split(s: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    mut depth := 0
+    mut start := 0
+    repeat s.Len() in i:
+        c := byte_at(s, i)
+        if c == 60:
+            depth++
+        else c == 62:
+            depth--
+        else c == 44 and depth == 0:
+            out.Push(str.Trim(str.Substr(s, start, i - start)))
+            start = i + 1
+        end
+    end
+    out.Push(str.Trim(str.Substr(s, start, s.Len() - start)))
+    ret out
+end
+
+func api_is_map(t: str): bool:
+    h := api_en_type(api_head(t))
+    ret str.Equals(h, "HashMap")
+end
+
+func api_gname(p &: LoApiProj, name: str): str:
+    en := api_en_type(name)
+    if api_scalar(en) or str.Equals(en, "Vector") or str.Equals(en, "HashMap"):
+        ret en
+    end
+    if str.Contains(name, "."):
+        if not p.fa:
+            ret name
+        end
+        mut out := ""
+        each part in str.Split(name, "."):
+            out += (out.Len() > 0 ? "." : "") + api_u(p, part)
+        end
+        ret out
+    end
+    ret api_u(p, name)
+end
+
+func api_gty(p &: LoApiProj, t: str): str:
+    if str.EndsWith(t, "?"):
+        ret api_gty(p, str.TrimSuffix(t, "?")) + "?"
+    end
+    h := api_head(t)
+    if str.Equals(h, t):
+        ret api_gname(p, t)
+    end
+    mut out := api_gname(p, h) + "<"
+    mut first := true
+    each arg in api_top_split(api_arg(t)):
+        out += (first ? "" : ", ") + api_gty(p, arg)
+        first = false
+    end
+    ret out + ">"
+end
+
+func api_gzero(p &: LoApiProj, t: str): str:
+    if t.Len() == 0:
+        ret "0"
+    end
+    if str.EndsWith(t, "?"):
+        ret api_gzero(p, str.TrimSuffix(t, "?"))
+    end
+    base := t
+    en := api_en_type(base)
+    if str.Equals(en, "str"):
+        ret "\"\""
+    end
+    if str.Equals(en, "bool"):
+        ret "false"
+    end
+    if api_scalar(en):
+        ret "0 as " + en
+    end
+    k := api_type_index(p, base)
+    if k >= 0:
+        ret api_gzero(p, p.type_base.Get(k))
+    end
+    if api_is_vector(base) or api_is_map(base):
+        g := api_gty(p, base)
+        ret api_gname(p, api_head(base)) + " {} as " + g
+    end
+    ret api_gty(p, base) + " {}"
+end
+
+func api_service_name(rel: str): str:
+    base0 := pth.PathBase(rel)
+    base := str.Substr(base0, 0, base0.Len() - 6)
+    mut out := ""
+    mut up := true
+    repeat base.Len() in i:
+        c := byte_at(base, i)
+        if c == 95 or c == 45 or c == 32:
+            up = true
+            continue
+        end
+        if up and c >= 97 and c <= 122:
+            out += str.Upper(str.Substr(base, i, 1))
+        else:
+            out += str.Substr(base, i, 1)
+        end
+        up = false
+    end
+    ret out
+end
+
+func api_rpc_file(p &: LoApiProj, a &: at.Ast, root: int, rel: str):
+    abs := sm.ResolveImport(p.dir, rel)
+    fprog := api_load(p, a, abs)
+    if fprog == 0:
+        p.errors++
+        ret
+    end
+    svc := api_service_name(rel)
+    suffix := lo_hp_suffix(abs)
+    mut uses := Vector {} as Vector<LoApiUse>
+    mut found := 0
+    repeat at.ChildCount(a, fprog) in k:
+        did := at.Child(a, fprog, k)
+        d := at.Get(a, did)
+        if d.kind != at.AST_FUNC_DEF:
+            continue
+        end
+        api_scan(a, did, did, abs, uses)
+        if not d.is_pub or d.is_extern or d.a == 0:
+            continue
+        end
+        found++
+        if at.ChildCount(a, did) != 1 or not api_is_req(api_param_type(a, did, 0)) or
+            at.Get(a, at.Child(a, did, 0)).is_ref:
+            api_err(
+                p,
+                abs,
+                d.begin_line as int,
+                d.begin_col as int,
+                co.Format1(
+                    i18.Tr("write 'pub func %s(req: Request): Result throw:'; name it _req when the handler does not read it"),
+                    co.ArgStr(d.name)
+                ),
+                i18.Tr("E361: a handler takes one parameter, req: Request")
+            )
+            continue
+        end
+        out := api_ty(a, d.ty)
+        name := svc + "." + str.Replace(d.name, " ", "_")
+        p.calls.Push(LoApiCall {
+            method = "rpc",
+            file = abs,
+            rel = rel,
+            fn = d.name + suffix,
+            shown = name,
+            path = name,
+            output = out,
+            has_result = out.Len() > 0,
+            throws = d.is_throws,
+            line = d.begin_line as int,
+            col = d.begin_col as int
+        })
+    end
+    if found == 0:
+        api_err(
+            p,
+            abs,
+            1,
+            1,
+            i18.Tr("an rpc file is one service; each pub func that takes req: Request is one of its methods"),
+            co.Format1(i18.Tr("E360: '%s' has no method; add a pub func that takes req: Request"), co.ArgStr(rel))
+        )
+    end
+    repeat p.calls.Len() in ci:
+        mut c := p.calls.Get(ci)
+        if not str.Equals(c.file, abs):
+            continue
+        end
+        each u in uses:
+            fd := at.Get(a, u.fn)
+            mine := str.Equals(fd.name + suffix, c.fn)
+            if u.kind == 1 and mine and c.input.Len() == 0:
+                c.input = u.ty
+                c.in_line = u.line
+                c.in_col = u.col
+            else u.kind == 2 and (mine or not fd.is_pub):
+                c.reads.Push(u)
+            end
+        end
+        p.calls.Set(ci, c)
+    end
+    each u2 in uses:
+        api_lower(p, a, u2)
+        p.uses.Push(u2)
+    end
+    names := api_func_names(a, fprog, true)
+    api_attach(p, a, root, abs, rel, fprog, names, suffix)
+end
+
+func api_pb_msg_name(name: str): str:
+    ret str.Replace(name, " ", "\u200c")
+end
+
+func api_pb_scalar(t: str): str:
+    each item in str.Split(K_API_PB_SCALAR, ";"):
+        f := str.Split(item, "|")
+        if str.Equals(f.Get(0), t):
+            ret f.Get(1)
+        end
+    end
+    ret ""
+end
+
+func api_pb_index(p &: LoApiProj, name: str): int:
+    repeat p.pb_names.Len() in i:
+        if str.Equals(p.pb_names.Get(i), name):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func api_pb_field(name: str, ty: str, rep: bool, opt: bool): str:
+    ret name + "\t" + ty + "\t" + (rep ? "1" : "0") + "\t" + (opt ? "1" : "0")
+end
+
+func api_pb_page(p &: LoApiProj, inner: str, depth: int): str:
+    mut rep := false
+    mut opt := false
+    item := api_pb_type(p, inner, rep, opt, depth + 1)
+    name := api_pb_msg_name(str.Replace(item, ".", "_")) + "Page"
+    if rep or str.StartsWith(item, "map<") or api_struct_index(p, name) >= 0:
+        p.pb_bad.Push("api.Page<" + inner + ">")
+        ret api_pb_empty(p)
+    end
+    if api_pb_index(p, name) >= 0:
+        ret name
+    end
+    mut fields := Vector {} as Vector<str>
+    fields.Push(api_pb_field("items", item, true, false))
+    fields.Push(api_pb_field("next", "string", false, true))
+    fields.Push(api_pb_field("total", "int64", false, true))
+    p.pb_names.Push(name)
+    p.pb_fields.Push(fields)
+    ret name
+end
+
+func api_pb_struct_fields(p &: LoApiProj, st: int, out &: Vector<str>, depth: int):
+    if depth > 8:
+        ret
+    end
+    required := str.Split(p.st_required.Get(st), ",")
+    keys := p.st_keys.Get(st)
+    ftypes := p.st_ftypes.Get(st)
+    each e in p.st_embeds.Get(st):
+        if lp.IdentEqual(api_short(e), "Paging") or lp.IdentEqual(api_short(e), "برگه‌بندی"):
+            out.Push(api_pb_field("cursor", "string", false, true))
+            out.Push(api_pb_field("limit", "int32", false, true))
+            continue
+        end
+        sub := api_struct_index(p, e)
+        if sub >= 0 and sub != st:
+            api_pb_struct_fields(p, sub, out, depth + 1)
+        end
+    end
+    repeat keys.Len() in i:
+        key := keys.Get(i)
+        if key.Len() == 0:
+            continue
+        end
+        mut rep := false
+        mut opt := false
+        ty := api_pb_type(p, ftypes.Get(i), rep, opt, depth + 1)
+        mut need := false
+        each r in required:
+            if str.Equals(r, key):
+                need = true
+            end
+        end
+        opt = opt or not need
+        if rep or str.StartsWith(ty, "map<"):
+            opt = false
+        end
+        out.Push(api_pb_field(key, ty, rep, opt))
+    end
+end
+
+func api_pb_struct(p &: LoApiProj, st: int, depth: int): str:
+    name := api_pb_msg_name(p.st_name.Get(st))
+    if api_pb_index(p, name) >= 0:
+        ret name
+    end
+    p.pb_names.Push(name)
+    p.pb_fields.Push(Vector {} as Vector<str>)
+    at_i := p.pb_names.Len() - 1
+    mut fields := Vector {} as Vector<str>
+    api_pb_struct_fields(p, st, fields, depth)
+    p.pb_fields.Set(at_i, fields)
+    ret name
+end
+
+func api_pb_type(p &: LoApiProj, ty: str, rep &: bool, opt &: bool, depth: int): str:
+    mut t := ty
+    if str.EndsWith(t, "?"):
+        opt = true
+        t = str.TrimSuffix(t, "?")
+    end
+    if depth > 16:
+        ret "string"
+    end
+    if api_is_vector(t):
+        rep = true
+        inner := api_arg(t)
+        if api_is_vector(inner) or api_is_map(inner):
+            p.pb_bad.Push(ty)
+            ret "string"
+        end
+        mut r2 := false
+        mut o2 := false
+        ret api_pb_type(p, inner, r2, o2, depth + 1)
+    end
+    if api_is_map(t):
+        parts := api_top_split(api_arg(t))
+        if parts.Len() != 2:
+            p.pb_bad.Push(ty)
+            ret "string"
+        end
+        mut r3 := false
+        mut o3 := false
+        kt := api_pb_type(p, parts.Get(0), r3, o3, depth + 1)
+        mut r4 := false
+        mut o4 := false
+        vt := api_pb_type(p, parts.Get(1), r4, o4, depth + 1)
+        if r3 or r4 or str.StartsWith(vt, "map<") or str.Equals(kt, "double") or str.Equals(kt, "float") or api_pb_index(p, kt) >= 0:
+            p.pb_bad.Push(ty)
+        end
+        ret "map<" + kt + "," + vt + ">"
+    end
+    en := api_en_type(t)
+    sc := api_pb_scalar(en)
+    if sc.Len() > 0:
+        ret sc
+    end
+    k := api_type_index(p, t)
+    if k >= 0:
+        ret api_pb_type(p, p.type_base.Get(k), rep, opt, depth + 1)
+    end
+    if api_is_page(t):
+        ret api_pb_page(p, api_arg(t), depth)
+    end
+    st := api_struct_index(p, t)
+    if st >= 0:
+        ret api_pb_struct(p, st, depth)
+    end
+    if not api_has(p.enums, t):
+        p.pb_bad.Push(ty)
+    end
+    ret "string"
+end
+
+func api_pb_empty(p &: LoApiProj): str:
+    own := api_struct_index(p, "Empty")
+    if own >= 0:
+        ret api_pb_struct(p, own, 0)
+    end
+    if api_pb_index(p, "Empty") < 0:
+        p.pb_names.Push("Empty")
+        p.pb_fields.Push(Vector {} as Vector<str>)
+    end
+    ret "Empty"
+end
+
+func api_pb_message_of(p &: LoApiProj, ty: str): str:
+    if ty.Len() == 0:
+        ret api_pb_empty(p)
+    end
+    mut rep := false
+    mut opt := false
+    t := api_pb_type(p, ty, rep, opt, 0)
+    if rep or api_pb_index(p, t) < 0:
+        p.pb_bad.Push(ty)
+        ret api_pb_empty(p)
+    end
+    ret t
+end
+
+func api_pb_wrap(p &: LoApiProj, ty: str, name: str, field: str): str:
+    if api_struct_index(p, name) >= 0:
+        p.pb_bad.Push(ty)
+        ret "-"
+    end
+    if api_pb_index(p, name) < 0:
+        mut fields := Vector {} as Vector<str>
+        fields.Push(field)
+        p.pb_names.Push(name)
+        p.pb_fields.Push(fields)
+    end
+    ret name
+end
+
+func api_pb_has_upload(p &: LoApiProj, st: int, depth: int): bool:
+    if depth > 8:
+        ret false
+    end
+    mut all := Vector {} as Vector<str>
+    defer all.Free()
+    each f in p.st_ftypes.Get(st):
+        all.Push(f)
+    end
+    each e in p.st_embeds.Get(st):
+        all.Push(e)
+    end
+    each ft in all:
+        bare := str.TrimSuffix(ft, "?")
+        t := api_is_vector(bare) ? api_arg(bare) : bare
+        if lp.IdentEqual(api_short(t), "Upload") or lp.IdentEqual(api_short(t), "بارگذاری"):
+            ret true
+        end
+        sub := api_struct_index(p, t)
+        if sub >= 0 and sub != st and api_pb_has_upload(p, sub, depth + 1):
+            ret true
+        end
+    end
+    ret false
+end
+
+func api_pb_route_in(p &: LoApiProj, c: LoApiCall): str:
+    st := api_struct_index(p, c.input)
+    body := str.Equals(c.method, "POST") or str.Equals(c.method, "PUT") or str.Equals(c.method, "PATCH")
+    if not body or st < 0 or api_pb_has_upload(p, st, 0):
+        ret "-"
+    end
+    ret api_pb_struct(p, st, 0)
+end
+
+func api_pb_route_out(p &: LoApiProj, c: LoApiCall): str:
+    if not c.has_result or api_is_file(c.output):
+        ret "-"
+    end
+    mut rep := false
+    mut opt := false
+    t := api_pb_type(p, c.output, rep, opt, 0)
+    if p.pb_bad.Len() > 0:
+        ret "-"
+    end
+    if str.StartsWith(t, "map<"):
+        p.pb_bad.Push(c.output)
+        ret "-"
+    end
+    message := api_pb_index(p, t) >= 0
+    head := message ? t : str.Upper(str.Substr(t, 0, 1)) + str.Substr(t, 1, t.Len() - 1)
+    if rep:
+        ret api_pb_wrap(p, c.output, head + "List", api_pb_field("items", t, true, false))
+    end
+    if message:
+        ret t
+    end
+    ret api_pb_wrap(p, c.output, head + "Value", api_pb_field("value", t, false, false))
+end
+
+func api_pb_bad_errors(p &: LoApiProj, file: str, line: int, col: int, help: str):
+    each bad in p.pb_bad:
+        api_err(p, file, line, col, help, co.Format1(i18.Tr("E375: '%s' has no protobuf form"), co.ArgStr(bad)))
+    end
+    p.pb_bad.Clear()
+end
+
+func api_pb_routes(p &: LoApiProj):
+    repeat p.calls.Len() in i:
+        c := p.calls.Get(i)
+        if str.Equals(c.method, "rpc") or c.fn.Len() == 0:
+            continue
+        end
+        p.rpc_in.Set(i, api_pb_route_in(p, c))
+        p.rpc_out.Set(i, api_pb_route_out(p, c))
+        api_pb_bad_errors(
+            p,
+            c.file,
+            c.line,
+            c.col,
+            i18.Tr("protobuf carries scalars, structs, Vectors and HashMaps with a scalar key; change the type or take protobuf out of formats in [api]")
+        )
+    end
+end
+
+func api_pb_mount(p &: LoApiProj): str:
+    if not p.pb_http or p.schema.Len() == 0:
+        ret ""
+    end
+    mut text := "    proto_err := api.UseProto(__API_SCHEMA)\n    if proto_err != \"\":\n"
+    text += "        printerrln \"salam: protobuf schema: \" + proto_err\n    end\n"
+    ret text
+end
+
+func api_formats(p &: LoApiProj, v: value.Value):
+    mut items := ""
+    repeat value.ArrayLen(v) in i:
+        e := value.ArrayGet(v, i)
+        if not value.IsString(e):
+            continue
+        end
+        name := str.Lower(value.AsString(e))
+        mut known := false
+        each f in K_API_FORMATS:
+            known = known or str.Equals(f, name)
+        end
+        if not known:
+            api_err(
+                p,
+                api_toml_path(p),
+                api_toml_line(p, "api", "formats"),
+                1,
+                i18.Tr("the formats are json, msgpack, xml, form, csv and protobuf"),
+                co.Format1(i18.Tr("E376: [api] formats has no format named '%s'"), co.ArgStr(value.AsString(e)))
+            )
+            continue
+        end
+        p.pb_http = p.pb_http or str.Equals(name, "protobuf")
+        items += "\t" + name
+    end
+    p.sets.Push("l\tformats" + items)
+end
+
+func api_check_services(p &: LoApiProj):
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    mut rels := Vector {} as Vector<str>
+    defer rels.Free()
+    each c in p.calls:
+        if not str.Equals(c.method, "rpc") or api_has(rels, c.rel):
+            continue
+        end
+        svc := str.Substr(c.path, 0, str.IndexOf(c.path, "."))
+        repeat names.Len() in i:
+            if str.Equals(names.Get(i), svc):
+                api_err(
+                    p,
+                    c.file,
+                    1,
+                    1,
+                    i18.Tr("an rpc file is one service, named after the file whatever its folder; rename one of the two files or join them"),
+                    co.Format4(
+                        i18.Tr("E364: '%s %s' is answered by both '%s' and '%s'"),
+                        co.ArgStr("rpc"),
+                        co.ArgStr(svc),
+                        co.ArgStr(rels.Get(i)),
+                        co.ArgStr(c.rel)
+                    )
+                )
+                break
+            end
+        end
+        names.Push(svc)
+        rels.Push(c.rel)
+    end
+end
+
+func api_pb_words(s: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    each w in str.Split(str.Replace(s, "\t", " "), " "):
+        if w.Len() > 0:
+            out.Push(w)
+        end
+    end
+    ret out
+end
+
+func api_pb_atoi(s: str): int:
+    if s.Len() == 0:
+        ret -1
+    end
+    mut v := 0
+    repeat s.Len() in i:
+        c := byte_at(s, i)
+        if c < 48 or c > 57 or v > 53687091:
+            ret -1
+        end
+        v = v * 10 + (c - 48)
+    end
+    ret v
+end
+
+func api_pb_group(t: str): int:
+    if str.Equals(t, "int32") or str.Equals(t, "int64") or str.Equals(t, "uint32") or str.Equals(t, "uint64") or str.Equals(t, "bool"):
+        ret 1
+    end
+    if str.Equals(t, "sint32") or str.Equals(t, "sint64"):
+        ret 2
+    end
+    if str.Equals(t, "fixed32") or str.Equals(t, "sfixed32"):
+        ret 3
+    end
+    if str.Equals(t, "fixed64") or str.Equals(t, "sfixed64"):
+        ret 4
+    end
+    if str.Equals(t, "string") or str.Equals(t, "bytes"):
+        ret 5
+    end
+    if str.Equals(t, "float"):
+        ret 6
+    end
+    if str.Equals(t, "double"):
+        ret 7
+    end
+    if str.StartsWith(t, "map<"):
+        ret 8
+    end
+    ret 9
+end
+
+func api_pb_map_parts(t: str, k &: str, v &: str):
+    inner := str.Substr(t, 4, t.Len() - 5)
+    c := str.IndexOf(inner, ",")
+    if c <= 0:
+        k = ""
+        v = ""
+        ret
+    end
+    k = str.Trim(str.Substr(inner, 0, c))
+    v = str.Trim(str.Substr(inner, c + 1, inner.Len() - c - 1))
+end
+
+func api_pb_compatible(old_t: str, old_rep: bool, new_t: str, new_rep: bool): bool:
+    if str.Equals(old_t, new_t) and old_rep == new_rep:
+        ret true
+    end
+    og := api_pb_group(old_t)
+    ng := api_pb_group(new_t)
+    if og == 8 or ng == 8:
+        if og != ng:
+            ret false
+        end
+        mut ok1 := ""
+        mut ov1 := ""
+        mut nk1 := ""
+        mut nv1 := ""
+        api_pb_map_parts(old_t, ok1, ov1)
+        api_pb_map_parts(new_t, nk1, nv1)
+        ret api_pb_compatible(ok1, false, nk1, false) and api_pb_compatible(ov1, false, nv1, false)
+    end
+    len_like := (og == 5 or og == 9) and (ng == 5 or ng == 9)
+    if old_rep != new_rep and not len_like:
+        ret false
+    end
+    if og == ng:
+        ret true
+    end
+    ret (og == 9 and ng == 5 and str.Equals(new_t, "bytes")) or (ng == 9 and og == 5 and str.Equals(old_t, "bytes"))
+end
+
+func api_lock_find(p &: LoApiProj, msg: str, field: str): int:
+    repeat p.lk_msg.Len() in i:
+        if str.Equals(p.lk_msg.Get(i), msg) and str.Equals(p.lk_field.Get(i), field):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func api_lock_next(p &: LoApiProj, msg: str): int:
+    mut top := 0
+    repeat p.lk_msg.Len() in i:
+        if str.Equals(p.lk_msg.Get(i), msg) and p.lk_num.Get(i) > top:
+            top = p.lk_num.Get(i)
+        end
+    end
+    mut n := top + 1
+    if n >= 19000 and n <= 19999:
+        n = 20000
+    end
+    ret n
+end
+
+func api_lock_parse(p &: LoApiProj, text: str):
+    lines := str.Split(text, "\n")
+    repeat lines.Len() in li:
+        line := str.Trim(lines.Get(li))
+        dot := str.IndexOf(line, ".")
+        eqp := str.IndexOf(line, " = ")
+        if line.Len() == 0 or str.StartsWith(line, "#") or dot <= 0 or eqp <= dot:
+            continue
+        end
+        ws := api_pb_words(str.Substr(line, eqp + 3, line.Len() - eqp - 3))
+        if ws.Len() < 2 or api_pb_atoi(ws.Get(0)) <= 0:
+            continue
+        end
+        mut rep := false
+        mut res := false
+        repeat ws.Len() in k:
+            if k >= 2 and str.Equals(ws.Get(k), "repeated"):
+                rep = true
+            end
+            if k >= 2 and str.Equals(ws.Get(k), "reserved"):
+                res = true
+            end
+        end
+        p.lk_msg.Push(str.Substr(line, 0, dot))
+        p.lk_field.Push(str.Trim(str.Substr(line, dot + 1, eqp - dot - 1)))
+        p.lk_num.Push(api_pb_atoi(ws.Get(0)))
+        p.lk_type.Push(ws.Get(1))
+        p.lk_rep.Push(rep)
+        p.lk_res.Push(res)
+        p.lk_line.Push(li + 1)
+    end
+end
+
+func api_lock_text(p &: LoApiProj, order: Vector<str>): str:
+    mut out := ""
+    each m in order:
+        mut nums := Vector {} as Vector<int>
+        repeat p.lk_msg.Len() in i:
+            if str.Equals(p.lk_msg.Get(i), m):
+                nums.Push(p.lk_num.Get(i))
+            end
+        end
+        repeat nums.Len() in s:
+            mut j := s
+            until j > 0 and nums.Get(j - 1) > nums.Get(j):
+                t := nums.Get(j)
+                nums.Set(j, nums.Get(j - 1))
+                nums.Set(j - 1, t)
+                j--
+            end
+        end
+        each num in nums:
+            repeat p.lk_msg.Len() in e:
+                if str.Equals(p.lk_msg.Get(e), m) and p.lk_num.Get(e) == num:
+                    out += m + "." + p.lk_field.Get(e) + " = " + str.FromInt(num as i64) + " " + p.lk_type.Get(e)
+                    out += (p.lk_rep.Get(e) ? " repeated" : "") + (p.lk_res.Get(e) ? " reserved" : "") + "\n"
+                end
+            end
+        end
+        nums.Free()
+    end
+    ret out
+end
+
+func api_lock_merge(p &: LoApiProj, path: str):
+    mut order := Vector {} as Vector<str>
+    defer order.Free()
+    each nm in p.pb_names:
+        order.Push(nm)
+    end
+    repeat p.lk_msg.Len() in li:
+        if not api_has(order, p.lk_msg.Get(li)):
+            order.Push(p.lk_msg.Get(li))
+        end
+    end
+    repeat p.pb_names.Len() in mi:
+        m := p.pb_names.Get(mi)
+        mut fields := p.pb_fields.Get(mi)
+        repeat fields.Len() in fi:
+            f := str.Split(fields.Get(fi), "\t")
+            fname := f.Get(0)
+            fty := f.Get(1)
+            frep := str.Equals(f.Get(2), "1")
+            mut num := 0
+            at_i := api_lock_find(p, m, fname)
+            if at_i >= 0:
+                if not api_pb_compatible(p.lk_type.Get(at_i), p.lk_rep.Get(at_i), fty, frep):
+                    was := (p.lk_rep.Get(at_i) ? "repeated " : "") + p.lk_type.Get(at_i)
+                    now := (frep ? "repeated " : "") + fty
+                    api_err(
+                        p,
+                        path,
+                        p.lk_line.Get(at_i),
+                        1,
+                        co.Format2(
+                            i18.Tr("it was %s and is now %s; keep the old type, or give the field a new name so it gets a new number"),
+                            co.ArgStr(was),
+                            co.ArgStr(now)
+                        ),
+                        co.Format1(i18.Tr("E375: field '%s' changed type; protobuf clients would read it wrong"), co.ArgStr(m + "." + fname))
+                    )
+                else:
+                    p.lk_type.Set(at_i, fty)
+                    p.lk_rep.Set(at_i, frep)
+                    p.lk_res.Set(at_i, false)
+                end
+                num = p.lk_num.Get(at_i)
+            else:
+                num = api_lock_next(p, m)
+                p.lk_msg.Push(m)
+                p.lk_field.Push(fname)
+                p.lk_num.Push(num)
+                p.lk_type.Push(fty)
+                p.lk_rep.Push(frep)
+                p.lk_res.Push(false)
+                p.lk_line.Push(1)
+            end
+            fields.Set(fi, fields.Get(fi) + "\t" + str.FromInt(num as i64))
+        end
+        p.pb_fields.Set(mi, fields)
+    end
+    repeat p.lk_msg.Len() in e:
+        mi2 := api_pb_index(p, p.lk_msg.Get(e))
+        mut alive := false
+        if mi2 >= 0:
+            each fl in p.pb_fields.Get(mi2):
+                if str.Equals(str.Split(fl, "\t").Get(0), p.lk_field.Get(e)):
+                    alive = true
+                end
+            end
+        end
+        if not alive:
+            p.lk_res.Set(e, true)
+        end
+    end
+    p.lock = api_lock_text(p, order)
+end
+
+func api_schema_text(p &: LoApiProj): str:
+    mut out := ""
+    if p.rpc_package.Len() > 0:
+        out += "package " + p.rpc_package + "\n"
+    end
+    mut services := Vector {} as Vector<str>
+    defer services.Free()
+    each c in p.calls:
+        if str.Equals(c.method, "rpc"):
+            svc := str.Substr(c.path, 0, str.IndexOf(c.path, "."))
+            if not api_has(services, svc):
+                services.Push(svc)
+            end
+        end
+    end
+    each s in services:
+        out += "service " + s + "\n"
+        repeat p.calls.Len() in i:
+            c2 := p.calls.Get(i)
+            if str.Equals(c2.method, "rpc") and str.StartsWith(c2.path, s + "."):
+                out += "rpc " + str.Substr(c2.path, s.Len() + 1, c2.path.Len() - s.Len() - 1) + " "
+                out += p.rpc_in.Get(i) + " " + p.rpc_out.Get(i) + "\n"
+            end
+        end
+    end
+    repeat p.calls.Len() in ri:
+        r := p.calls.Get(ri)
+        routed := str.Len(p.rpc_in.Get(ri)) > 1 or str.Len(p.rpc_out.Get(ri)) > 1
+        if routed and not str.Equals(r.method, "rpc"):
+            out += "route " + r.method + " " + p.rpc_in.Get(ri) + " " + p.rpc_out.Get(ri) + " " + r.shown + "\n"
+        end
+    end
+    repeat p.pb_names.Len() in m:
+        out += "message " + p.pb_names.Get(m) + "\n"
+        each fl in p.pb_fields.Get(m):
+            f := str.Split(fl, "\t")
+            num := f.Len() > 4 ? f.Get(4) : "0"
+            out += "field " + f.Get(0) + " = " + num + " " + f.Get(1)
+            out += (str.Equals(f.Get(2), "1") ? " repeated" : "") + (str.Equals(f.Get(3), "1") ? " optional" : "") + "\n"
+        end
+    end
+    ret out
+end
+
+func api_rpc_schema(p &: LoApiProj):
+    each c in p.calls:
+        if str.Equals(c.method, "rpc"):
+            p.has_rpc = true
+        end
+    end
+    if not p.has_rpc and not p.pb_http:
+        ret
+    end
+    errs0 := p.errors
+    repeat p.calls.Len() in i:
+        c2 := p.calls.Get(i)
+        if str.Equals(c2.method, "rpc"):
+            p.rpc_in.Push(api_pb_message_of(p, c2.input))
+            p.rpc_out.Push(api_pb_message_of(p, c2.output))
+        else:
+            p.rpc_in.Push("-")
+            p.rpc_out.Push("-")
+        end
+    end
+    if not p.rpc_grpc:
+        p.pb_bad.Clear()
+    end
+    api_pb_bad_errors(
+        p,
+        pth.PathJoin(p.dir, "salam.toml"),
+        1,
+        1,
+        i18.Tr("gRPC carries scalars, structs, Vectors and HashMaps with a scalar key; change the type or turn grpc off in [rpc] transports")
+    )
+    if p.pb_http:
+        api_pb_routes(p)
+    end
+    lpath := pth.PathJoin(p.dir, "rpc.lock")
+    mut old := ""
+    if os.Exists(lpath):
+        old = io.ReadFile(lpath)
+        api_lock_parse(p, old)
+    end
+    api_lock_merge(p, lpath)
+    p.schema = api_schema_text(p)
+    keep := p.build and p.errors == errs0 and not src.AnyOverlay()
+    if keep and (p.rpc_grpc or p.pb_http or old.Len() > 0) and not str.Equals(old, p.lock):
+        if io.WriteFile(lpath, p.lock) < 0:
+            api_err(p, lpath, 1, 1, "", co.Format1(i18.Tr("cannot write %s"), co.ArgStr(lpath)))
+        end
+    end
+end
+
+func api_doc_errors(p &: LoApiProj, c: LoApiCall, with_input: bool): str:
+    mut list := ""
+    if with_input:
+        list = "400," + p.vstatus
+        if not str.Equals(c.method, "GET") and not str.Equals(c.method, "DELETE"):
+            list += ",413,415"
+        end
+    end
+    mut guards := false
+    mut limited := false
+    each nm in c.chain:
+        if str.Equals(nm, "rate_limit"):
+            limited = true
+        else:
+            mi := api_mw_index(p, nm)
+            if mi >= 0 and (p.mws.Get(mi).guard.Len() > 0 or p.mws.Get(mi).before_throws):
+                guards = true
+            end
+        end
+    end
+    if guards:
+        list += (list.Len() > 0 ? "," : "") + "401,403"
+    end
+    if limited:
+        list += (list.Len() > 0 ? "," : "") + "429"
+    end
+    ret list
+end
+
+func api_docs_source(p &: LoApiProj): str:
+    mut text := "func __salam_api_spec(): str:\n"
+    text += "    mut d := api.NewDoc(" + api_q(p.title) + ", " + api_q(p.version) + ")\n"
+    mut k := 0
+    each c in p.calls:
+        if str.Equals(c.method, "rpc"):
+            continue
+        end
+        summary := api_doc_summary(c.file, c.line)
+        each form in c.forms:
+            m := api_q(c.method)
+            f := api_q(form)
+            req := api_q(api_required(p, c.input))
+            if c.input.Len() > 0 and c.has_result and not api_is_file(c.output):
+                extra := api_doc_errors(p, c, false)
+                text += "    api.DocRoute(d, " + m + ", " + f + ", " + req + ", " + api_zero(p, c.input) + ", "
+                text += api_gzero(p, c.output) + ", 200, " + api_q(extra) + ", " + api_q(summary) + ", false)\n"
+                continue
+            end
+            text += "    _o" + str.FromInt(k as i64) + " := swagger.Route(d, " + m + ", " + f + ")\n"
+            k++
+            if summary.Len() > 0:
+                text += "    swagger.Summary(d, " + api_q(summary) + ")\n"
+            end
+            if c.input.Len() > 0:
+                text += "    api.DocInput(d, " + m + ", " + req + ", " + api_zero(p, c.input) + ")\n"
+            end
+            if api_is_file(c.output):
+                text += "    swagger.ReturnsFile(d, 200, \"OK\", \"application/octet-stream\")\n"
+            else c.has_result:
+                text += "    api.DocOutput(d, 200, " + api_gzero(p, c.output) + ")\n"
+            else:
+                text += "    api.DocNoResult(d, 204)\n"
+            end
+            errs := api_doc_errors(p, c, c.input.Len() > 0)
+            text += "    api.DocErrors(d, " + api_q(errs.Len() > 0 ? errs + ",500" : "500") + ")\n"
+        end
+    end
+    text += "    out := swagger.Spec(d)\n    swagger.Free(d)\n    ret out\nend\n\n"
+    ret text
+end

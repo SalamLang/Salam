@@ -2016,7 +2016,7 @@ func expand_component(
     body := at.Get(a, comp_def).a
     first_out := out.Len()
     web := g_lo_web_state and not g_lo_native_scopes
-    if lo_has_hook(a, body) and not web:
+    if lo_has_hook(a, body) and not web and not g_lo_analysis:
         lo_err_at(ex, a, invocation, ex.cur_file, co.Format1(
                 i18.Tr(
                     "E294: component '%s' has a hook ('on mount:', 'on unmount:' or 'on change ...:'), which runs only in pages built with 'salam build --platform=web' for now"
@@ -2030,7 +2030,7 @@ func expand_component(
         rec = lo_rec_enter(ex, a, invocation, ci, fr)
     end
     if not g_lo_native_scopes and not web:
-        if li_has_storage(a, body):
+        if li_has_storage(a, body) and not g_lo_analysis:
             lo_err_at(ex, a, invocation, ex.cur_file, co.Format1(
                     i18.Tr(
                         "component '%s' has variables that change, which work only in pages built with 'salam build --platform=web' or --ui=native; keep the value in a mutable global instead"
@@ -2053,6 +2053,12 @@ func expand_component(
         hparams = lo_handler_params(a, ex.comp_def.Get(ci), body)
     end
     defer hparams.Free()
+    if g_lo_flat and web and not rec.on and not outlet and not got_content and
+        ev_names.Len() == 0 and row_key == 0 and hparams.Len() == 0:
+        if lo_flat_use(ex, a, out, invocation, ci, fr, depth):
+            ret
+        end
+    end
     if web and not rec.on and not li_has_storage(a, body) and hparams.Len() == 0 and
         not lo_has_hook(a, body):
         wrap := not outlet and g_lo_outlet_depth == 0 and g_lo_each_depth == 0 and lo_needs_view(
@@ -2088,6 +2094,9 @@ func expand_component(
     fresh_page := g_lo_outlet_depth > 0 and at.Get(a, invocation).is_static
     if fresh_page and web and not multi:
         g_lo_rt_regions.Push(wi)
+    end
+    if web and not multi and g_lo_outlet_depth > 0:
+        g_lo_split_ids.Push(wi)
     end
     mark := at.NewNode(a, at.AST_IF)
     copy_span(a, mark, invocation)
@@ -2950,6 +2959,15 @@ func expand_item(
         cn.name = item.name
         cn.c = item.c
         cn.a = subst_value(a, item.a, fr)
+        web := g_lo_web_state and not g_lo_native_scopes
+        mut row := LoRow { body = item.b }
+        if web:
+            row = lo_row_prepare(ex, a, item)
+        end
+        if row.used and not row.ranged and
+            (item.c == 0 or str.Equals(at.Get(a, item.c).name, "_")):
+            cn.c = lo_ident(a, at.Get(a, at.Get(a, at.Get(a, row.decl).a).b).name, iid)
+        end
         mark := fr.shadow.Len()
         if str.Len(item.name) > 0:
             fr.shadow.Push(item.name)
@@ -2960,9 +2978,12 @@ func expand_item(
         g_lo_each_depth++
         ex.cond_depth++
         dropped := ex.dropped
-        cn.b = expand_container(ex, a, item.b, fr, dir, depth)
+        cn.b = expand_container(ex, a, row.body, fr, dir, depth)
         ex.cond_depth--
         g_lo_each_depth--
+        if row.used:
+            cn.b = lo_row_close(a, row, cn.b)
+        end
         if ex.dropped > dropped:
             cn.value_int = lo_lost_binds(a, item) as u64
         end
@@ -2970,7 +2991,11 @@ func expand_item(
             _sh := fr.shadow.Pop()
         end
         at.Put(a, cp, cn)
-        out.Push(cp)
+        if row.used and g_lo_each_depth == 0 and at.KindOf(a, cn.a) == at.AST_ARRAY_LIT:
+            out.Push(ws_region(a, cp))
+        else:
+            out.Push(cp)
+        end
         ret
     end
 

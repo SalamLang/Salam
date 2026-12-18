@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Run test** and **Run benchmark** code lenses above each `test_` and `bench_` function (Persian: `آزمون` and `محک`), and the commands `Salam: Run Tests in File` and `Salam: Run Benchmarks in File`. The lenses need a language server from this release.
+- The Testing view lists the tests of open Salam files and of `*_test.salam` files, and runs them with `salam test --format=teamcity`. A failed test shows every failure with its file and line.
+- Run, Build, the test commands and New Project start the compiler as a task with its arguments as a list, in the terminal panel and in the same folder as before. File and folder names with spaces, quotes or Persian letters arrive unchanged. A name that contains `${` is refused, because the editor expands it.
+
 ## 0.7.5
 
 - `Salam: Run File` compiles and runs the program (`salam run`) by default instead of interpreting it. With Salam 0.7.4 that is the native code generator.

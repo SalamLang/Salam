@@ -259,18 +259,29 @@ name, a short description, a color and an icon, and it keeps one job's chats
 together. Chats that belong to no project live in **Others**, which is where a
 quick, temporary chat goes.
 
-| Method and path            | Purpose                                                             |
-| -------------------------- | ------------------------------------------------------------------- |
-| `GET /projects`            | the signed-in user's projects, with chat and live counts            |
-| `POST /projects`           | create one from `name`, optional `description`, `color` and `emoji` |
-| `PATCH /projects/:id`      | change those fields                                                 |
-| `DELETE /projects/:id`     | remove the project; its chats are kept and moved to Others          |
-| `GET /chats?project=<id>`  | only that project's chats (`project=none` for Others)               |
-| `POST /chats`              | `project_id` starts the chat inside a project                       |
-| `PATCH /chats/:id/project` | move a chat to a project, or to Others with an empty `project_id`   |
+| Method and path                     | Purpose                                                             |
+| ----------------------------------- | ------------------------------------------------------------------- |
+| `GET /projects`                     | the signed-in user's projects, with chat and live counts            |
+| `POST /projects`                    | create one from `name`, optional `description`, `color` and `emoji` |
+| `PATCH /projects/:id`               | change those fields                                                 |
+| `DELETE /projects/:id`              | remove the project; its chats are kept and moved to Others          |
+| `GET /chats?project=<id>`           | only that project's chats (`project=none` for Others)               |
+| `POST /chats`                       | `project_id` starts the chat inside a project                       |
+| `PATCH /chats/:id/project`          | move a chat to a project, or to Others with an empty `project_id`   |
+| `GET/POST /projects/:id/members`    | list members; share by `email` (auto-accepted, no invite step)      |
+| `DELETE /projects/:id/members/:uid` | owner removes a member, or a member leaves                          |
 
-- A project is per account; another account cannot read, edit or delete it, and
-  cannot move one of its chats into it.
+- A project belongs to its creator. It can be shared with other Salam AI
+  accounts by email, from the create dialog (`share_with`, comma separated) or
+  from Edit project. Sharing is accepted automatically: the invited user sees
+  the project, its chats and its memory at once, and can open and continue
+  those chats and start new ones in it. A member cannot edit, delete or
+  re-share the project, move or delete another member's chats, or send in a
+  chat tied to the creator's own computer or cloud sandbox (they can start
+  their own chat in the same project instead). Every message is charged to
+  whoever sent it (`messages.sender_user_id`), never to the project creator,
+  and the project's memory is recalled for every member's turns. Each project
+  carries a `role` (`owner` or `member`); each chat carries `mine`.
 - A chat in a project carries the project's name and description to the
   assistant as a `<project_context>` block, once per chat and again only when
   the project changes. It is the same idea as the desktop `project_instructions`
@@ -408,6 +419,22 @@ Telegram chats are cloud chats whenever the sandbox is on; on the site a cloud c
 is made from the toggle on the welcome screen (`POST /chats {"cloud": true}`).
 The desktop-only tools (`docker`, `wsl`, the memory tools) answer that they need
 Salam Agent, and the cloud-only tools answer the same way in a desktop chat (`github_mcp` is the exception: it runs on the server for both).
+
+A cloud chat's container RAM and `/work` disk follow the owner's active plan:
+1 GB on free, 2 GB on the trial, 3 GB on Employee (`plus`), 4 GB on Professional
+(`pro`) and 5 GB on Unlimited. The backend sends the tier with every command and
+the manager accepts only `1g` to `5g`. RAM applies live; a bigger disk tier
+recreates the box with the old files copied across, since a tmpfs mount cannot
+be resized in place. An admin-created plan with its own id, a gifted plan or a
+legacy `unlimited*` plan derives its tier from its limits (uncapped 5 GB, then
+by parallel sessions: 3 or more 4 GB, 2 sessions 3 GB, 1 session 2 GB), so a
+paid plan is never silently demoted to the free 1 GB tier.
+
+Deploying the tier change needs both halves: the backend deployment does not
+update the sandbox manager. Whenever `sandbox/` changes (or the tier protocol
+does), run `sandbox/deploy.sh` on the sandbox host as well, and check the
+manager's `GET /health` answers `"tiers": true`. A manager without that field
+ignores the tier the backend sends and always creates 1 GB boxes.
 
 GitHub and Figma are connected per account, with a personal access token or with
 OAuth where the operator set the client id and secret. Tokens are verified against
@@ -853,13 +880,13 @@ ANTHROPIC_BASE_URL=https://ai-api.salamlang.ir ANTHROPIC_AUTH_TOKEN=sk-salam-...
 
 Plans are defined in one table in `billing.salam` (seeded defaults, editable from the admin panel; limits per 5 hours/day/week, 0 means unlimited). Daily limits reset at midnight Tehran time and weekly limits on Saturday.
 
-| Plan    | Price (toman / USD) | Lasts   | Chat per day         | API per day         | Concurrent sessions |
-| ------- | ------------------- | ------- | -------------------- | ------------------- | ------------------- |
-| رایگان  | free                | forever | `AI_CHAT_DAILY` (15) | `AI_API_DAILY` (60) | 1                   |
-| آزمایشی | 300,000 / $2        | 5 hours | no limit             | no limit            | 1                   |
-| کارمندی | 3,000,000 / $20     | 30 days | 80                   | 800                 | 2                   |
-| حرفه‌ای | 6,000,000 / $40     | 30 days | 250                  | 3000                | 3                   |
-| نامحدود | tiered (see below)  | 30 days | no limit             | no limit            | 1, 2, 3, 5, or 10   |
+| Plan    | Price (toman / USD) | Lasts   | Chat per day         | API per day         | Concurrent sessions | Sandbox RAM & disk |
+| ------- | ------------------- | ------- | -------------------- | ------------------- | ------------------- | ------------------ |
+| رایگان  | free                | forever | `AI_CHAT_DAILY` (15) | `AI_API_DAILY` (60) | 1                   | 1 GB               |
+| آزمایشی | 300,000 / $2        | 5 hours | no limit             | no limit            | 1                   | 2 GB               |
+| کارمندی | 3,000,000 / $20     | 30 days | 80                   | 800                 | 2                   | 3 GB               |
+| حرفه‌ای | 6,000,000 / $40     | 30 days | 250                  | 3000                | 3                   | 4 GB               |
+| نامحدود | tiered (see below)  | 30 days | no limit             | no limit            | 1, 2, 3, 5, or 10   | 5 GB               |
 
 The **نامحدود (Unlimited)** plan is a single plan with selectable concurrency tiers (shown as a select box on the plans page): 1 (30M/$200), 2 (55M/$367), 3 (75M/$500), 5 (110M/$733), or 10 (180M/$1200) concurrent sessions.
 

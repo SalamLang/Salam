@@ -1,0 +1,209 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package qrcode
+
+struct _GF:
+    pub exp: Vector<int> = Vector {}
+    pub log: Vector<int> = Vector {}
+end
+
+func _gf_new(): _GF:
+    mut g := _GF {}
+    mut x := 1
+    repeat 255:
+        g.exp.Push(x)
+        x <<= 1
+        if x >= 256: x ^= 0x11D end
+    end
+    repeat 257 in i:
+        g.exp.Push(g.exp.Get(i))
+    end
+    repeat 256:
+        g.log.Push(0)
+    end
+    repeat 255 in k:
+        g.log.Set(g.exp.Get(k), k)
+    end
+    ret g
+end
+
+func _gf_free(g &: _GF):
+    g.exp.Free()
+    g.log.Free()
+end
+
+inline func _gf_mul(g &: _GF, a: int, b: int): int:
+    if a == 0 or b == 0: ret 0 end
+    ret g.exp.Get(g.log.Get(a) + g.log.Get(b))
+end
+
+func _rs_divisor(g &: _GF, degree: int, out &: Vector<int>):
+    out.Clear()
+    repeat degree:
+        out.Push(0)
+    end
+    out.Set(degree - 1, 1)
+    mut root := 1
+    repeat degree:
+        repeat degree in j:
+            mut v := _gf_mul(g, out.Get(j), root)
+            if j + 1 < degree: v ^= out.Get(j + 1) end
+            out.Set(j, v)
+        end
+        root = _gf_mul(g, root, 2)
+    end
+end
+
+func _rs_remainder(
+    g &: _GF, data &: Vector<int>, start: int, n: int, div &: Vector<int>, out &: Vector<int>
+):
+    degree := div.Len()
+    out.Clear()
+    repeat degree:
+        out.Push(0)
+    end
+    repeat n in k:
+        factor := data.Get(start + k) ^ out.Get(0)
+        repeat degree - 1 in i:
+            out.Set(i, out.Get(i + 1))
+        end
+        out.Set(degree - 1, 0)
+        if factor != 0:
+            lf := g.log.Get(factor)
+            repeat degree in i:
+                d := div.Get(i)
+                if d != 0:
+                    out.Set(i, out.Get(i) ^ g.exp.Get(g.log.Get(d) + lf))
+                end
+            end
+        end
+    end
+end
+
+inline func _gf_div(g &: _GF, a: int, b: int): int:
+    if a == 0 or b == 0: ret 0 end
+    ret g.exp.Get(g.log.Get(a) + 255 - g.log.Get(b))
+end
+
+func _gf_pow_alpha(g &: _GF, e: int): int:
+    mut k := e % 255
+    if k < 0: k += 255 end
+    ret g.exp.Get(k)
+end
+
+func _rs_correct(g &: _GF, blk &: Vector<int>, ecl: int, work &: Vector<int>): int:
+    n := blk.Len()
+    work.Clear()
+    mut any := false
+    repeat ecl in j:
+        aj := g.exp.Get(j)
+        mut s := 0
+        repeat n in k:
+            s = _gf_mul(g, s, aj) ^ blk.Get(k)
+        end
+        work.Push(s)
+        if s != 0: any = true end
+    end
+    if not any: ret 0 end
+    w := ecl + 1
+    repeat w * 4:
+        work.Push(0)
+    end
+    cb := ecl
+    bb := ecl + w
+    tb := ecl + w * 2
+    ob := ecl + w * 3
+    work.Set(cb, 1)
+    work.Set(bb, 1)
+    mut l := 0
+    mut m := 1
+    mut b := 1
+    repeat ecl in i:
+        mut d := work.Get(i)
+        repeat l in q:
+            d ^= _gf_mul(g, work.Get(cb + q + 1), work.Get(i - q - 1))
+        end
+        if d == 0:
+            m++
+        else:
+            coef := _gf_div(g, d, b)
+            if 2 * l <= i:
+                repeat w in q:
+                    work.Set(tb + q, work.Get(cb + q))
+                end
+                mut k := 0
+                until k + m < w:
+                    work.Set(cb + k + m, work.Get(cb + k + m) ^ _gf_mul(g, coef, work.Get(bb + k)))
+                    k++
+                end
+                l = i + 1 - l
+                repeat w in q:
+                    work.Set(bb + q, work.Get(tb + q))
+                end
+                b = d
+                m = 1
+            else:
+                mut k := 0
+                until k + m < w:
+                    work.Set(cb + k + m, work.Get(cb + k + m) ^ _gf_mul(g, coef, work.Get(bb + k)))
+                    k++
+                end
+                m++
+            end
+        end
+    end
+    if l * 2 > ecl: ret -1 end
+    repeat ecl in i:
+        mut v := 0
+        mut k := 0
+        until k <= i and k <= l:
+            v ^= _gf_mul(g, work.Get(cb + k), work.Get(i - k))
+            k++
+        end
+        work.Set(ob + i, v)
+    end
+    mut found := 0
+    repeat n in p:
+        xinv := _gf_pow_alpha(g, -p)
+        mut v := 0
+        mut k := l
+        until k >= 0:
+            v = _gf_mul(g, v, xinv) ^ work.Get(cb + k)
+            k--
+        end
+        if v == 0:
+            mut num := 0
+            mut e := ecl - 1
+            until e >= 0:
+                num = _gf_mul(g, num, xinv) ^ work.Get(ob + e)
+                e--
+            end
+            mut den := 0
+            mut q := 1
+            mut xp := 1
+            until q <= l:
+                den ^= _gf_mul(g, work.Get(cb + q), xp)
+                xp = _gf_mul(g, xp, _gf_mul(g, xinv, xinv))
+                q += 2
+            end
+            if den == 0: ret -1 end
+            mag := _gf_mul(g, _gf_pow_alpha(g, p), _gf_div(g, num, den))
+            idx := n - 1 - p
+            blk.Set(idx, blk.Get(idx) ^ mag)
+            found++
+        end
+    end
+    if found != l: ret -1 end
+    ret found
+end

@@ -1,0 +1,745 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package opus
+
+import math
+import mem
+
+const _INTENSITY_RATE := [
+    1, 2, 3, 4, 5, 6, 7, 8, 16, 24, 36, 44, 50, 56, 62, 67, 72, 79, 88, 106, 134
+]
+const _INTENSITY_HOLD := [1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3, 3, 4, 5, 6, 8, 8]
+
+func _celt_enc_reset(e &: _CeltEnc):
+    e.core.rng = 0 as u32
+    _fill(e.core.energy, 0, 42, 0.0)
+    _fill(e.core.log1, 0, 42, -28.0)
+    _fill(e.core.log2, 0, 42, -28.0)
+    _fill(e.residue, 0, 42, 0.0)
+    _fill(e.history, 0, 2048, 0.0)
+    _fill(e.edge, 0, 240, 0.0)
+    e.spread = 2
+    e.delayed = 1.0
+    e.tonal = 256
+    e.last_bands = 0
+    e.hf = 0
+    e.tapset = 0
+    e.pf_period = 0
+    e.pf_gain = 0.0
+    e.pf_tapset = 0
+    e.transients = 0
+    e.pre0 = 0.0
+    e.pre1 = 0.0
+    e.reservoir = 0
+    e.drift = 0
+    e.offset = 0
+    e.count = 0
+    e.peak = 0.0
+    e.saving = 0.0
+    e.intensity = 0
+    e.average = 0.0
+    e.voice = 0
+    e.voice_offset = 0
+end
+
+func _celt_enc_init(e &: _CeltEnc, channels: int, up: int):
+    e.core.channels = channels
+    e.core.coded = channels
+    e.core.down = up
+    e.core.energy = _floats(42)
+    e.core.log1 = _floats(42)
+    e.core.log2 = _floats(42)
+    e.best = _ints(2)
+    e.weight = _ints(21)
+    e.value = _ints(21)
+    e.paths = _ints(63)
+    e.spare = mem.AllocateZeroed(1280 as u64) as u8*
+    e.history = _floats(2048)
+    e.edge = _floats(240)
+    e.input = _floats(2160)
+    e.past = _floats(3968)
+    e.freq = _floats(1920)
+    e.turn = _floats(960)
+    e.power = _floats(42)
+    e.log = _floats(42)
+    e.long = _floats(42)
+    e.error = _floats(42)
+    e.residue = _floats(42)
+    e.trial = _floats(84)
+    e.tmp = _floats(1080)
+    e.band.encode = true
+    e.band.power = e.power
+    _celt_enc_reset(e)
+end
+
+func _celt_enc_free(e &: _CeltEnc):
+    _release(e.core.energy)
+    _release(e.core.log1)
+    _release(e.core.log2)
+    _release_ints(e.best)
+    _release_ints(e.weight)
+    _release_ints(e.value)
+    _release_ints(e.paths)
+    mem.Free(e.spare as void*)
+    _release(e.history)
+    _release(e.edge)
+    _release(e.input)
+    _release(e.past)
+    _release(e.freq)
+    _release(e.turn)
+    _release(e.power)
+    _release(e.log)
+    _release(e.long)
+    _release(e.error)
+    _release(e.residue)
+    _release(e.trial)
+    _release(e.tmp)
+end
+
+func _preemphasis(e &: _CeltEnc, pcm: f64*, at: int, n: int, c: int, memory: f64): f64:
+    up := e.core.down
+    channels := e.core.channels
+    dst := c * (n + 120) + 120
+    mut m := memory
+    repeat n in i:
+        x := i % up == 0 ? pcm[at + (i / up) * channels + c] * 32768.0 : 0.0
+        e.input[dst + i] = x - m
+        m = 0.8500061035 * x
+    end
+    ret m
+end
+
+func _spectrum(e &: _CeltEnc, w &: _Work, transient: bool, ch: int, lm: int):
+    n := 120 << lm
+    blocks := transient ? 1 << lm : 1
+    size := transient ? 120 : n
+    shift := transient ? 3 : 3 - lm
+    channels := e.core.channels
+    up := e.core.down
+    repeat channels in c:
+        repeat blocks in b:
+            _mdct_forward(w.mdct, e.input, c * (n + 120) + b * size, e.freq, b + c * n, e.turn, shift, blocks)
+        end
+    end
+    if channels == 2 and ch == 1:
+        repeat n in i:
+            e.freq[i] = 0.5 * (e.freq[i] + e.freq[n + i])
+        end
+    end
+    if up != 1:
+        bound := n / up
+        repeat ch in c:
+            repeat bound in i:
+                e.freq[c * n + i] *= up as f64
+            end
+            _fill(e.freq, c * n + bound, n - bound, 0.0)
+        end
+    end
+end
+
+func _band_powers(e &: _CeltEnc, log: f64*, ch: int, lm: int):
+    n := 120 << lm
+    repeat ch in c:
+        repeat e.core.end_band in i:
+            at := c * n + (_BANDS[i] << lm)
+            v := math.Sqrt(1.0e-27 + _inner(e.freq, at, e.freq, at, _width(i) << lm))
+            e.power[c * 21 + i] = v
+            log[c * 21 + i] = _log2(v) - _ENERGY_MEAN[i]
+        end
+    end
+end
+
+func _coarse_pass(e &: _CeltEnc, ec &: _RangeCoder, old: f64*, error: f64*, at: int, intra: bool, budget: int, ch: int, lm: int, decay: f64): int:
+    coef := intra ? 0.0 : _ENERGY_PRED[lm]
+    beta := intra ? 0.149993896484375 : _ENERGY_BETA[lm]
+    prob := lm * 84 + (intra ? 42 : 0)
+    start := e.core.start
+    stop := e.core.end_band
+    mut bad := 0
+    mut prev0 := 0.0
+    mut prev1 := 0.0
+    if _ec_tell(ec) + 3 <= budget:
+        _ec_put_bit(ec, intra, 3)
+    end
+    repeat start to stop - 1 in i:
+        repeat ch in c:
+            k := c * 21 + i
+            x := e.log[k]
+            last := math.Max(-9.0, old[k])
+            prev := c == 0 ? prev0 : prev1
+            f := x - coef * last - prev
+            mut q := _floor(0.5 + f)
+            bound := math.Max(-28.0, old[k]) - decay
+            if q < 0 and x < bound:
+                q = _imin(0, q + ((bound - x) as int))
+            end
+            want := q
+            left := budget - _ec_tell(ec)
+            spare := left - 3 * ch * (stop - i)
+            if i != start and spare < 30:
+                if spare < 24:
+                    q = _imin(1, q)
+                end
+                if spare < 16:
+                    q = _imax(-1, q)
+                end
+            end
+            if left >= 15:
+                p := prob + 2 * _imin(i, 20)
+                q = _ec_put_laplace(ec, q, _ENERGY_PROB[p] << 7, _ENERGY_PROB[p + 1] << 6)
+            else left >= 2:
+                q = _iclamp(q, -1, 1)
+                _ec_put_icdf(ec, q < 0 ? 1 : 2 * q, _ENERGY_ICDF, 0, 2)
+            else left >= 1:
+                q = _imin(0, q)
+                _ec_put_bit(ec, q != 0, 1)
+            else:
+                q = -1
+            end
+            step := q as f64
+            error[at + k] = f - step
+            bad += _iabs(want - q)
+            old[k] = coef * last + prev + step
+            next := prev + step - beta * step
+            if c == 0:
+                prev0 = next
+            else:
+                prev1 = next
+            end
+        end
+    end
+    ret bad
+end
+
+func _coarse(e &: _CeltEnc, ec &: _RangeCoder, budget: int, ch: int, lm: int, bytes: int):
+    start := e.core.start
+    stop := e.core.end_band
+    old := e.core.energy
+    mut twice := e.complexity >= 4
+    mut intra := e.force_intra or (not twice and e.delayed > ((2 * ch * (stop - start)) as f64) and bytes > (stop - start) * ch)
+    bias := ((budget as f64) * e.delayed * (e.loss as f64) / ((ch * 512) as f64)) as int
+    mut change := 0.0
+    repeat ch in c:
+        repeat start to stop - 1 in i:
+            d := e.log[c * 21 + i] - old[c * 21 + i]
+            change += d * d
+        end
+    end
+    change = math.Min(200.0, change)
+    if _ec_tell(ec) + 3 > budget:
+        twice = false
+        intra = false
+    end
+    decay := stop - start > 10 ? math.Min(16.0, 0.125 * (bytes as f64)) : 16.0
+    before := ec
+    mut bad := 0
+    if twice or intra:
+        _copy(old, 0, e.trial, 0, 42)
+        bad = _coarse_pass(e, ec, e.trial, e.trial, 42, true, budget, ch, lm, decay)
+    end
+    if not intra:
+        tell := _ec_tell_frac(ec)
+        after := ec
+        from := before.base + before.offs
+        used := after.offs - before.offs
+        _bytes_copy(ec.buf, from, e.spare, 0, used)
+        ec = before
+        bad2 := _coarse_pass(e, ec, old, e.error, 0, false, budget, ch, lm, decay)
+        if twice and (bad < bad2 or (bad == bad2 and _ec_tell_frac(ec) + bias > tell)):
+            ec = after
+            _bytes_copy(e.spare, 0, ec.buf, from, used)
+            intra = true
+        end
+    end
+    if intra:
+        _copy(e.trial, 0, old, 0, ch * 21)
+        _copy(e.trial, 42, e.error, 0, ch * 21)
+        e.delayed = change
+    else:
+        e.delayed = _ENERGY_PRED[lm] * _ENERGY_PRED[lm] * e.delayed + change
+    end
+end
+
+func _fine(e &: _CeltEnc, ec &: _RangeCoder, a &: _Alloc, ch: int):
+    repeat e.core.start to e.core.end_band - 1 in i:
+        bits := a.fine[i]
+        if bits > 0:
+            steps := 1 << bits
+            repeat ch in c:
+                k := c * 21 + i
+                q := _iclamp(_floor((e.error[k] + 0.5) * (steps as f64)), 0, steps - 1)
+                _ec_put_bits(ec, q, bits)
+                offset := ((q as f64) + 0.5) / (steps as f64) - 0.5
+                e.core.energy[k] += offset
+                e.error[k] -= offset
+            end
+        end
+    end
+end
+
+func _finish(e &: _CeltEnc, ec &: _RangeCoder, a &: _Alloc, bits: int, ch: int):
+    mut left := bits
+    repeat 2 in prio:
+        mut i := e.core.start
+        until i < e.core.end_band and left >= ch:
+            if a.fine[i] < 8 and a.priority[i] == prio:
+                repeat ch in c:
+                    k := c * 21 + i
+                    q := e.error[k] < 0.0 ? 0 : 1
+                    _ec_put_bits(ec, q, 1)
+                    offset := ((q as f64) - 0.5) / ((2 << a.fine[i]) as f64)
+                    e.core.energy[k] += offset
+                    e.error[k] -= offset
+                    left--
+                end
+            end
+            i++
+        end
+    end
+end
+
+func _tf_encode(e &: _CeltEnc, ec &: _RangeCoder, tf: int*, transient: bool, choice: int, lm: int):
+    mut budget := ec.storage * 8
+    mut tell := _ec_tell(ec)
+    mut logp := transient ? 2 : 4
+    reserve := lm > 0 and tell + logp + 1 <= budget
+    if reserve:
+        budget--
+    end
+    mut changed := 0
+    mut curr := 0
+    start := e.core.start
+    stop := e.core.end_band
+    repeat start to stop - 1 in i:
+        if tell + logp <= budget:
+            _ec_put_bit(ec, tf[i] != curr, logp)
+            tell = _ec_tell(ec)
+            curr = tf[i]
+            changed |= curr
+        else:
+            tf[i] = curr
+        end
+        logp = transient ? 4 : 5
+    end
+    row := lm * 8 + (transient ? 4 : 0)
+    mut select := 0
+    if reserve and _TF_SELECT[row + changed] != _TF_SELECT[row + 2 + changed]:
+        _ec_put_bit(ec, choice != 0, 1)
+        select = 2 * choice
+    end
+    repeat start to stop - 1 in i:
+        tf[i] = _TF_SELECT[row + select + tf[i]]
+    end
+end
+
+func _put_boosts(e &: _CeltEnc, ec &: _RangeCoder, a &: _Alloc, total: int, ch: int, lm: int): int:
+    mut logp := 6
+    mut sum := 0
+    mut tell := _ec_tell_frac(ec)
+    repeat e.core.start to e.core.end_band - 1 in i:
+        width := (ch * _width(i)) << lm
+        quanta := _imin(width << 3, _imax(48, width))
+        mut loop_logp := logp
+        mut boost := 0
+        mut j := 0
+        until tell + (loop_logp << 3) < total - sum and boost < a.caps[i]:
+            flag := j < a.offsets[i]
+            _ec_put_bit(ec, flag, loop_logp)
+            tell = _ec_tell_frac(ec)
+            if not flag:
+                break
+            end
+            boost += quanta
+            sum += quanta
+            loop_logp = 1
+            j++
+        end
+        if j > 0:
+            logp = _imax(2, logp - 1)
+        end
+        a.offsets[i] = boost
+    end
+    ret sum
+end
+
+func _pick_intensity(e &: _CeltEnc, rate: int):
+    v := rate / 1000
+    prev := e.intensity
+    mut i := 0
+    until i < 21 and v >= _INTENSITY_RATE[i]:
+        i++
+    end
+    if i > prev and v < _INTENSITY_RATE[prev] + _INTENSITY_HOLD[prev]:
+        i = prev
+    end
+    if i < prev and v > _INTENSITY_RATE[prev - 1] - _INTENSITY_HOLD[prev - 1]:
+        i = prev
+    end
+    e.intensity = _imin(e.core.end_band, _imax(e.core.start, i))
+end
+
+func _vbr_target(e &: _CeltEnc, base: int, rate: int, depth: f64, drive: f64, ch: int, lm: int): int:
+    bands := e.last_bands != 0 ? e.last_bands : 21
+    mut bins := _BANDS[bands] << lm
+    stereo := _imin(e.intensity, bands)
+    mut target := base
+    if ch == 2:
+        bins += _BANDS[stereo] << lm
+        dof := (_BANDS[stereo] << lm) - stereo
+        most := 0.8 * (dof as f64) / (bins as f64)
+        saving := math.Min(e.saving, 1.0)
+        target -= math.Min(most * (target as f64), (saving - 0.1) * ((dof << 3) as f64)) as int
+    end
+    target += e.boost - (19 << lm)
+    target += ((e.estimate - 0.044) * (target as f64)) as int
+    floor := _imax(((((ch * _BANDS[19]) << (lm + 3)) as f64) * depth) as int, target >> 2)
+    target = _imin(target, floor)
+    if e.constrained:
+        target = base + ((0.67 * ((target - base) as f64)) as int)
+    end
+    if e.estimate < 0.2:
+        amount := 0.0000031 * (_iclamp(96000 - rate, 0, 32000) as f64)
+        target += (drive * amount * (target as f64)) as int
+    end
+    ret _imin(2 * base, target)
+end
+
+func _joint_target(e &: _CeltEnc, base: int, lm: int): int:
+    mut target := base
+    if e.voice_offset < 100:
+        target += 96 >> (3 - lm)
+    end
+    if e.voice_offset > 100:
+        target -= 144 >> (3 - lm)
+    end
+    target += ((e.estimate - 0.25) * 400.0) as int
+    ret e.estimate > 0.7 ? _imax(target, 400) : target
+end
+
+func _vbr_settle(e &: _CeltEnc, ec &: _RangeCoder, rate: int, equiv: int, boosted: int, limit: int, depth: f64, drive: f64, silence: bool, ch: int, lm: int, early: int): int:
+    joint := e.core.start > 0
+    tell := _ec_tell_frac(ec)
+    most := _imin(limit, 1275 >> (3 - lm))
+    mut base := joint ? _imax(0, rate - ((9 * ch + 4) << 3)) : rate - ((40 * ch + 20) << 3)
+    if e.constrained:
+        base += e.offset >> (3 - lm)
+    end
+    mut target := joint ? _joint_target(e, base, lm) : _vbr_target(e, base, equiv, depth, drive, ch, lm)
+    target += tell
+    mut least := ((tell + boosted + 63) >> 6) + 2
+    if joint:
+        least = _imax(least, (early + 296 + boosted + 63) >> 6)
+    end
+    mut bytes := _imin(most, _imax(least, (target + 32) >> 6))
+    mut delta := target - rate
+    target = bytes << 6
+    if silence:
+        bytes = 2
+        target = 128
+        delta = 0
+    end
+    mut alpha := 0.001
+    if e.count < 970:
+        e.count++
+        alpha = 1.0 / ((e.count + 20) as f64)
+    end
+    if e.constrained:
+        e.reservoir += target - rate
+        e.drift += (alpha * ((delta * (1 << (3 - lm)) - e.offset - e.drift) as f64)) as int
+        e.offset = -e.drift
+        if e.reservoir < 0:
+            if not silence:
+                bytes += -e.reservoir / 64
+            end
+            e.reservoir = 0
+        end
+    end
+    ret _imin(most, bytes)
+end
+
+func _loudness(e &: _CeltEnc, transient: bool, ch: int, lm: int): f64:
+    start := e.core.start
+    stop := e.core.end_band
+    offset := transient ? 0.5 * (lm as f64) : 0.0
+    mut follow := -10.0
+    mut sum := 0.0
+    repeat start to stop - 1 in i:
+        follow = math.Max(follow - 1.0, e.log[i] - offset)
+        if ch == 2:
+            follow = math.Max(follow, e.log[21 + i] - offset)
+        end
+        sum += follow
+    end
+    v := math.Min(3.0, math.Max(-1.5, sum / ((stop - start) as f64) - e.average))
+    e.average += 0.02 * v
+    ret v
+end
+
+func _peak(pcm: f64*, at: int, n: int): f64:
+    mut top := 0.0
+    repeat n in i:
+        top = math.Max(top, math.Abs(pcm[at + i]))
+    end
+    ret top
+end
+
+func _put_prefilter(e &: _CeltEnc, ec &: _RangeCoder, w &: _Work, n: int, total: int, silence: bool, bytes: int, ch: int):
+    plain := e.core.start == 0
+    tapset := e.tapset
+    enabled := plain and bytes > 12 * ch and not silence and not e.plain and e.complexity >= 5
+    if _prefilter(e, w, n, enabled, bytes):
+        _ec_put_bit(ec, true, 1)
+        v := e.pitch + 1
+        octave := _ilog(v as u32) - 5
+        _ec_put_uint(ec, octave as u32, 6 as u32)
+        _ec_put_bits(ec, v - (16 << octave), 4 + octave)
+        _ec_put_bits(ec, e.quant, 3)
+        _ec_put_icdf(ec, tapset, _TAPSET_ICDF, 0, 2)
+        ret
+    end
+    if plain and _ec_tell(ec) + 16 <= total:
+        _ec_put_bit(ec, false, 1)
+    end
+end
+
+func _celt_remember(e &: _CeltEnc, tapset: int, transient: bool, silence: bool, ch: int):
+    channels := e.core.channels
+    old := e.core.energy
+    start := e.core.start
+    stop := e.core.end_band
+    _fill(e.residue, 0, 42, 0.0)
+    repeat ch in c:
+        repeat start to stop - 1 in i:
+            e.residue[c * 21 + i] = math.Max(-0.5, math.Min(0.5, e.error[c * 21 + i]))
+        end
+    end
+    if silence:
+        _fill(old, 0, ch * 21, -28.0)
+    end
+    if channels == 2 and ch == 1:
+        _copy(old, 0, old, 21, 21)
+    end
+    repeat channels * 21 in i:
+        if transient:
+            e.core.log1[i] = math.Min(e.core.log1[i], old[i])
+        else:
+            e.core.log2[i] = e.core.log1[i]
+            e.core.log1[i] = old[i]
+        end
+        if i % 21 < start or i % 21 >= stop:
+            old[i] = 0.0
+            e.core.log1[i] = -28.0
+            e.core.log2[i] = -28.0
+        end
+    end
+    e.pf_period = e.pitch
+    e.pf_gain = e.gain
+    e.pf_tapset = tapset
+end
+
+func _tf_choose(e &: _CeltEnc, x: f64*, tf: int*, transient: bool, bytes: int, ch: int, lm: int): int:
+    joint := e.core.start > 0
+    if bytes >= 15 * ch and e.complexity >= 2 and not joint:
+        ret _tf_analysis(e, x, tf, transient, _imax(80, 20480 / bytes + 2), lm)
+    end
+    late := joint and not e.weak and bytes < 15 and e.voice != 2
+    repeat e.core.end_band in i:
+        tf[i] = (transient and not late) or (joint and e.weak) ? 1 : 0
+    end
+    ret late and transient ? 1 : 0
+end
+
+func _choose_spread(e &: _CeltEnc, x: f64*, transient: bool, update: bool, bytes: int, ch: int, lm: int):
+    if e.complexity == 0:
+        e.spread = 0
+    else e.core.start > 0:
+        e.spread = transient ? 2 : 3
+    else transient or e.complexity < 3 or bytes < 10 * ch:
+        e.spread = 2
+    else:
+        e.spread = _spreading(e, x, update, ch, lm)
+    end
+end
+
+func _celt_encode(e &: _CeltEnc, w &: _Work, ec &: _RangeCoder, pcm: f64*, at: int, frame: int, limit: int): int:
+    up := e.core.down
+    channels := e.core.channels
+    ch := e.core.coded
+    start := e.core.start
+    stop := e.core.end_band
+    n := frame * up
+    lm := n >= 960 ? 3 : (n >= 480 ? 2 : (n >= 240 ? 1 : 0))
+    joint := start > 0
+    early := _ec_tell(ec)
+    early_frac := _ec_tell_frac(ec)
+    filled := (early + 4) >> 3
+    mut bytes := _imin(limit, MaxPacket)
+    mut effective := bytes - filled
+    mut rate := 0
+    if e.vbr and e.bitrate > 0:
+        rate = (e.bitrate * n + 3000) / 6000
+        effective = rate >> 6
+    end
+    over := (40 * ch + 20) * ((400 >> lm) - 50)
+    mut equiv := ((bytes * 400) >> (3 - lm)) - over
+    if e.bitrate > 0:
+        equiv = _imin(equiv, e.bitrate - over)
+    end
+    if rate > 0 and e.constrained:
+        allowed := _imax(early == 1 ? 2 : 0, (2 * rate - e.reservoir) >> 6)
+        if allowed < bytes - filled:
+            bytes = filled + allowed
+            _ec_shrink(ec, bytes)
+        end
+    end
+    mut available := bytes - filled
+    mut total := bytes * 8
+    head := (channels * (n - 120)) / up
+    tail := (channels * 120) / up
+    mut top := math.Max(e.peak, _peak(pcm, at, head))
+    e.peak = _peak(pcm, at + head, tail)
+    top = math.Max(top, e.peak)
+    silence := early == 1 and top <= 0.0000152587890625
+    if early == 1:
+        _ec_put_bit(ec, silence, 15)
+    end
+    if silence:
+        if rate > 0:
+            bytes = _imin(bytes, filled + 2)
+            effective = bytes
+            available = 2
+            total = bytes * 8
+            _ec_shrink(ec, bytes)
+        end
+        ec.total += total - _ec_tell(ec)
+    end
+    e.pre0 = _preemphasis(e, pcm, at, n, 0, e.pre0)
+    if channels == 2:
+        e.pre1 = _preemphasis(e, pcm, at, n, 1, e.pre1)
+    end
+    tapset := e.tapset
+    _put_prefilter(e, ec, w, n, total, silence, available, ch)
+    mut transient := false
+    e.estimate = 0.0
+    e.chan = 0
+    e.weak = false
+    if e.complexity >= 1:
+        transient = _transient(e, n + 120, channels, joint and effective < 15 and e.voice != 2)
+    end
+    blocked := lm == 0 or _ec_tell(ec) + 3 > total
+    if blocked:
+        transient = false
+    end
+    twice := transient and e.complexity >= 8
+    if twice:
+        _spectrum(e, w, false, ch, lm)
+        _band_powers(e, e.long, ch, lm)
+        repeat ch * 21 in i:
+            e.long[i] += 0.5 * (lm as f64)
+        end
+    end
+    _spectrum(e, w, transient, ch, lm)
+    if channels == 2 and ch == 1:
+        e.chan = 0
+    end
+    _band_powers(e, e.log, ch, lm)
+    drive := _loudness(e, transient, ch, lm)
+    if not twice:
+        _copy(e.log, 0, e.long, 0, ch * 21)
+    end
+    if not blocked and not transient and e.complexity >= 5 and not joint and _transient_late(e, ch):
+        transient = true
+        _spectrum(e, w, true, ch, lm)
+        _band_powers(e, e.log, ch, lm)
+        repeat ch * 21 in i:
+            e.long[i] += 0.5 * (lm as f64)
+        end
+        e.estimate = 0.2
+    end
+    if not blocked:
+        _ec_put_bit(ec, transient, 3)
+    end
+    x := w.v
+    repeat ch in c:
+        repeat stop in i:
+            g := 1.0 / (1.0e-27 + e.power[c * 21 + i])
+            from := c * n + (_BANDS[i] << lm)
+            repeat _width(i) << lm in j:
+                x[from + j] = e.freq[from + j] * g
+            end
+        end
+    end
+    depth := _dynalloc(e, w.alloc.offsets, transient, effective, ch, lm)
+    choice := _tf_choose(e, x, w.alloc.tf, transient, effective, ch, lm)
+    repeat ch in c:
+        repeat start to stop - 1 in i:
+            k := c * 21 + i
+            if math.Abs(e.log[k] - e.core.energy[k]) < 2.0:
+                e.log[k] -= 0.25 * e.residue[k]
+            end
+        end
+    end
+    _coarse(e, ec, total, ch, lm, available)
+    _tf_encode(e, ec, w.alloc.tf, transient, choice, lm)
+    if _ec_tell(ec) + 4 <= total:
+        _choose_spread(e, x, transient, e.gain > 0.0 and not transient, available, ch, lm)
+        _ec_put_icdf(ec, e.spread, _SPREAD_ICDF, 0, 5)
+    end
+    _alloc_caps(w.alloc, lm, ch)
+    boosted := _put_boosts(e, ec, w.alloc, total << 3, ch, lm)
+    mut dual := false
+    if ch == 2:
+        dual = lm != 0 and _dual_better(x, lm)
+        _pick_intensity(e, equiv)
+    end
+    mut trim := 5
+    if _ec_tell_frac(ec) + 48 <= (total << 3) - boosted:
+        if joint:
+            e.saving = 0.0
+        else:
+            trim = _alloc_trim(e, x, equiv, ch, lm)
+        end
+        _ec_put_icdf(ec, trim, _TRIM_ICDF, 0, 7)
+    end
+    if rate > 0:
+        bytes = _vbr_settle(e, ec, rate, equiv, boosted, bytes, depth, drive, silence, ch, lm, early_frac)
+        _ec_shrink(ec, bytes)
+    end
+    mut bits := (bytes << 6) - _ec_tell_frac(ec) - 1
+    reserve := transient and lm >= 2 and bits >= ((lm + 2) << 3) ? 8 : 0
+    bits -= reserve
+    w.alloc.encode = true
+    w.alloc.intensity = e.intensity
+    w.alloc.dual = dual
+    w.alloc.prev = e.last_bands
+    w.alloc.wide = stop - 1
+    _alloc_run(w.alloc, ec, start, stop, trim, bits, ch, lm)
+    e.intensity = w.alloc.intensity
+    coded := w.alloc.coded
+    e.last_bands = e.last_bands != 0 ? _imin(e.last_bands + 1, _imax(e.last_bands - 1, coded)) : coded
+    _fine(e, ec, w.alloc, ch)
+    e.band.spread = e.spread
+    e.band.split_guard = transient
+    e.band.quiet = not (ch == 2 and not w.alloc.dual and e.complexity >= 8)
+    _bands_code(e.core, w, ec, e.band, e.spare, (bytes << 6) - reserve, transient, ch, lm)
+    if reserve > 0:
+        _ec_put_bits(ec, e.transients < 2 ? 1 : 0, 1)
+    end
+    _finish(e, ec, w.alloc, bytes * 8 - _ec_tell(ec), ch)
+    _celt_remember(e, tapset, transient, silence, ch)
+    e.transients = transient or blocked ? e.transients + 1 : 0
+    e.core.rng = ec.rng
+    _ec_done(ec)
+    ret ec.failed ? 0 : bytes
+end

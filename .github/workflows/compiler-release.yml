@@ -77,7 +77,7 @@ jobs:
         !editor/*
         !android/*
         !ios/*
-        !mobile/*
+        !compiler/mobile/*
         !extensions/*
         !runner/*
         !design/*
@@ -101,8 +101,79 @@ jobs:
         !prek*.toml
         !typos.toml
         !.trivyignore.yaml
-  build-linux:
+  build-ios-pack:
     needs: changes
+    if: needs.changes.outputs.run == 'true'
+    name: Build the files for iOS apps made without Xcode
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the pack
+        run: |
+          set -eu
+          sh tools/bash/build-ios-pack.sh "$RUNNER_TEMP/ios-pack"
+          tar -czf "$RUNNER_TEMP/ios-pack.tar.gz" -C "$RUNNER_TEMP/ios-pack" .
+
+      - name: Upload the pack
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-pack
+          path: ${{ runner.temp }}/ios-pack.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  build-android-dex:
+    needs: [changes, build-ios-pack]
+    if: needs.changes.outputs.run == 'true'
+    name: Build the Android shell (classes.dex)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Accept Android SDK licenses
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses \
+            >/dev/null 2>&1 || true
+
+      - name: Compile the shell
+        run: sh tools/bash/build-android-dex.sh
+
+      - name: Collect the Android sysroot for every bundle
+        run: |
+          set -eu
+          sh tools/bash/stage-android-sysroot.sh "$RUNNER_TEMP/android-sysroot" "$ANDROID_NDK_HOME"
+          tar -czf compiler/mobile/host/android/dex/android-sysroot.tar.gz -C "$RUNNER_TEMP/android-sysroot" .
+
+      - name: Download the iOS pack for every bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ios-pack
+          path: compiler/mobile/host/android/dex
+
+      - name: Upload the dex, the sysroot and the iOS pack
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-dex
+          path: compiler/mobile/host/android/dex
+          if-no-files-found: error
+
+  build-linux:
+    needs: [changes, build-android-dex]
     if: needs.changes.outputs.run == 'true'
     name: Build Salam for Linux
     runs-on: ubuntu-24.04
@@ -406,6 +477,32 @@ jobs:
             fi
           fi
           rm -f smoke.salam smoke_exe smoke_musl smoke.exe smoke_a64 smoke_i686 smoke_armhf smoke.o salam_mod_*.c salam_mod_*.h
+      - name: Smoke-test Android libraries through the in-process LLVM
+        continue-on-error: true
+        run: |
+          set -eu
+          export SALAM_STD="$PWD/std"
+          pack="$RUNNER_TEMP/android-sysroot"
+          sh tools/bash/stage-android-sysroot.sh --no-sqlite "$pack" "$ANDROID_NDK_HOME"
+          for spec in x86_64-linux-android21:x86_64 i686-linux-android15:x86; do
+            tri=${spec%%:*}
+            abi=${spec##*:}
+            host="$pack/host/$abi"
+            set --
+            [ ! -f "$host/salam_compat.o" ] || set -- "--link-object=$host/salam_compat.o"
+            lib="$RUNNER_TEMP/android-llvm/$tri/libsalamapp.so"
+            mkdir -p "$RUNNER_TEMP/android-llvm/$tri"
+            env -u ANDROID_NDK_HOME -u ANDROID_NDK_ROOT -u ANDROID_NDK -u ANDROID_HOME -u ANDROID_SDK_ROOT \
+              PATH=/usr/bin:/bin SALAM_ANDROID_SYSROOT="$pack" \
+              ./salam build compiler/mobile/host/ios/smoke.salam --ui=native --backend=llvm --linker=builtin \
+              --lib --target="$tri" --link-object="$host/salam_host.o" \
+              --link-object="$host/salam_host_common.o" "$@" --output="$lib" --log-level=warn
+            readelf -d "$lib" | grep -q INIT_ARRAY
+            if readelf -d "$lib" | grep -q TEXTREL || readelf -S "$lib" | grep -q '\.ctors'; then
+              echo "::error::$lib has text relocations or a .ctors section"
+              exit 1
+            fi
+          done
       - name: Set up pinned tcc
         if: env.RELEASE_TESTS == 'true' && (startsWith(github.event.head_commit.message, 'release:') || (github.event_name == 'workflow_dispatch' && inputs.nightly))
         uses: ./.github/actions/setup-tcc # zizmor: ignore[self-repository]
@@ -473,6 +570,12 @@ jobs:
             fi
           done
           exit "$rc"
+      - name: Fetch the Android shell
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-dex
+          path: compiler/mobile/host/android/dex
+
       - name: Stage versioned archive
         run: |
           set -eu
@@ -530,7 +633,7 @@ jobs:
           name: salam-linux
           path: salam
   build-linux-musl:
-    needs: changes
+    needs: [changes, build-android-dex]
     if: needs.changes.outputs.run == 'true'
     name: Build Salam for Linux (x86_64 musl, fully static)
     runs-on: ubuntu-24.04
@@ -574,6 +677,12 @@ jobs:
           printf 'func main:\n    println "ok-musl"\nend\n' > smoke.salam
           SALAM_STD="$PWD/std" ./salam run smoke.salam --backend=vm
           rm -f smoke.salam
+      - name: Fetch the Android shell
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-dex
+          path: compiler/mobile/host/android/dex
+
       - name: Stage versioned archive
         run: |
           set -eu
@@ -613,7 +722,7 @@ jobs:
             salam-*-linux-x86_64-musl.tar.gz
 
   build-macos:
-    needs: changes
+    needs: [changes, build-android-dex]
     if: needs.changes.outputs.run == 'true'
     name: Build Salam for macOS
     runs-on: macos-latest
@@ -747,6 +856,12 @@ jobs:
           SALAM="$GITHUB_WORKSPACE/salam" sh tools/bash/run-tests.sh exec errors layout llvm 2>&1 | tee /tmp/tests.log || true
           grep -qE 'RESULT: [0-9]+ passed, 0 failed' /tmp/tests.log \
             || { echo "::error::macOS test suite failed - blocking release"; exit 1; }
+      - name: Fetch the Android shell
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-dex
+          path: compiler/mobile/host/android/dex
+
       - name: Stage versioned archive
         run: |
           set -eu
@@ -823,7 +938,7 @@ jobs:
           name: salam-macos-intel-seed-c
           path: intel-seed-c.tar.gz
   build-macos-intel:
-    needs: [changes, build-macos-intel-seed]
+    needs: [changes, build-macos-intel-seed, build-android-dex]
     continue-on-error: true
     if: needs.changes.outputs.run == 'true'
     name: Build Salam for macOS (Intel)
@@ -987,6 +1102,12 @@ jobs:
           SALAM="$GITHUB_WORKSPACE/salam" sh tools/bash/run-tests.sh exec errors layout llvm 2>&1 | tee /tmp/tests.log || true
           grep -qE 'RESULT: [0-9]+ passed, 0 failed' /tmp/tests.log \
             || { echo "::error::macOS test suite failed - blocking release"; exit 1; }
+      - name: Fetch the Android shell
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-dex
+          path: compiler/mobile/host/android/dex
+
       - name: Stage versioned archive
         run: |
           set -eu
@@ -1027,7 +1148,7 @@ jobs:
           name: salam-macos-intel
           path: salam
   build-windows:
-    needs: changes
+    needs: [changes, build-android-dex]
     if: needs.changes.outputs.run == 'true'
     name: Build Salam for Windows (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -1378,6 +1499,12 @@ jobs:
           path: salam-windows/tcc
           key: tcc-bundle-windows-x86_64-${{ hashFiles('tools/ci/tinycc-ref.txt', 'tools/ci/build-tcc.sh') }}-v1
 
+      - name: Fetch the Android shell
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-dex
+          path: compiler/mobile/host/android/dex
+
       - name: Stage self-contained bundle
         shell: bash
         run: |
@@ -1386,6 +1513,7 @@ jobs:
           mkdir -p "$DIST"
           cp salam.exe "$DIST/"
           cp -r std    "$DIST/std"
+          sh tools/bash/stage-mobile.sh "$DIST"
           "$DIST/tcc/tcc.exe" -v
           cp README.md LICENSE "$DIST/" 2>/dev/null || true
           {
@@ -1460,6 +1588,10 @@ jobs:
           fi
           rm -f smoke.salam smoke*.exe smoke_x86_64 smoke_aarch64 smoke_i686 smoke_arm smoke.o salam_mod_*.c salam_mod_*.h
           cd ..
+
+      - name: Build Android apps with the bundle and nothing else
+        shell: bash
+        run: sh tools/bash/app-host-check.sh salam-windows/salam.exe "$RUNNER_TEMP/apps"
 
       - name: Install native libraries for full test suite (sqlite3)
         if: startsWith(github.event.head_commit.message, 'release:') || (github.event_name == 'workflow_dispatch' && inputs.nightly)
@@ -1560,7 +1692,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     continue-on-error: true
-    needs: [changes, build-linux]
+    needs: [changes, build-linux, build-android-dex]
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1750,6 +1882,12 @@ jobs:
         with:
           path: salam-windows-i686/tcc
           key: tcc-bundle-windows-i686-cross-${{ hashFiles('tools/ci/tinycc-ref.txt', 'tools/ci/build-tcc.sh') }}-v1
+      - name: Fetch the Android shell
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-dex
+          path: compiler/mobile/host/android/dex
+
       - name: Stage 32-bit bundle
         run: |
           set -eu
@@ -1757,6 +1895,7 @@ jobs:
           mkdir -p "$DIST"
           cp salam.exe "$DIST/"
           cp -r std    "$DIST/std"
+          sh tools/bash/stage-mobile.sh "$DIST"
           if [ -f "$DIST/tcc/tcc.exe" ] \
              && [ -n "$(find "$DIST/tcc" -name libtcc1.a 2>/dev/null | head -1)" ]; then
             echo "reusing cached tcc bundle at $DIST/tcc"
@@ -1840,7 +1979,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     continue-on-error: true
-    needs: [changes, build-linux]
+    needs: [changes, build-linux, build-android-dex]
     env:
       LLVM_MINGW: llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64
       LLVM_BUILD_MINGW: llvm-mingw-20260616-ucrt-ubuntu-22.04-x86_64
@@ -1993,10 +2132,17 @@ jobs:
             exit 1
           fi
 
+      - name: Fetch the Android shell
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-dex
+          path: compiler/mobile/host/android/dex
+
       - name: Package salam.exe, std and the aarch64 runtime
         run: |
           set -eu
           sh tools/bash/package-winarm.sh salam.exe "/tmp/${LLVM_MINGW}" salam-windows-arm64
+          sh tools/bash/stage-mobile.sh salam-windows-arm64
           cp VERSION salam-windows-arm64/
           cp README.md salam-windows-arm64/
           {
@@ -2079,6 +2225,9 @@ jobs:
             "$salam" llvm smoke.salam --target="$target" --emit-obj -o "$target.o" --log-level=warn
             [ -s "$target.o" ] || { echo "::error::no object for $target"; exit 1; }
           done
+      - name: Build Android apps with the bundle and nothing else
+        shell: bash
+        run: sh tools/bash/app-host-check.sh bundle/salam-windows-arm64/salam.exe "$RUNNER_TEMP/apps"
       - name: Upload the tested Windows on Arm bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -2088,7 +2237,7 @@ jobs:
             bundle/salam-*-windows-arm64.tar.gz
 
   build-linux-i686:
-    needs: [changes, build-linux]
+    needs: [changes, build-linux, build-android-dex]
     if: needs.changes.outputs.run == 'true'
     name: Build Salam for Linux (32-bit / i686, cross-compiled static LLVM+LLD)
     runs-on: ubuntu-24.04
@@ -2154,6 +2303,12 @@ jobs:
               apt-get install -y --no-install-recommends gcc libc6-dev
               sh tools/bash/smoke-linux32.sh native i686 ./salam
             '
+      - name: Fetch the Android shell
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-dex
+          path: compiler/mobile/host/android/dex
+
       - name: Stage versioned archive
         run: |
           set -eu
@@ -2205,7 +2360,7 @@ jobs:
           echo "$msg" >> "$GITHUB_STEP_SUMMARY"
 
   build-linux-armhf:
-    needs: [changes, build-linux]
+    needs: [changes, build-linux, build-android-dex]
     if: needs.changes.outputs.run == 'true'
     name: Build Salam for Linux (armhf, cross-compiled static LLVM+LLD)
     runs-on: ubuntu-24.04
@@ -2275,6 +2430,12 @@ jobs:
               apt-get install -y --no-install-recommends gcc libc6-dev
               sh tools/bash/smoke-linux32.sh native armhf ./salam
             '
+      - name: Fetch the Android shell
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-dex
+          path: compiler/mobile/host/android/dex
+
       - name: Stage versioned archive
         run: |
           set -eu
@@ -2328,7 +2489,7 @@ jobs:
           echo "$msg" >> "$GITHUB_STEP_SUMMARY"
 
   build-linux-aarch64:
-    needs: changes
+    needs: [changes, build-android-dex]
     if: needs.changes.outputs.run == 'true'
     name: Build Salam for Linux (aarch64, native flagship)
     runs-on: ubuntu-24.04-arm
@@ -2468,6 +2629,12 @@ jobs:
           SALAM="$GITHUB_WORKSPACE/salam" sh tools/bash/run-tests.sh exec errors layout llvm general 2>&1 | tee /tmp/tests.log || true
           grep -qE 'RESULT: [0-9]+ passed, 0 failed' /tmp/tests.log \
             || { echo "::error::Linux aarch64 test suite failed - blocking release"; exit 1; }
+      - name: Fetch the Android shell
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-dex
+          path: compiler/mobile/host/android/dex
+
       - name: Stage versioned archive
         run: |
           set -eu
@@ -3457,6 +3624,29 @@ jobs:
           VERSION=$(tr -d ' \t\r\n' < VERSION)
           gh workflow run packaging-release.yml --ref main -f version="$VERSION"
           echo "started packaging-release.yml for v$VERSION" >> "$GITHUB_STEP_SUMMARY"
+
+  publish-docker-image:
+    name: Publish the Docker image
+    if: |
+      !cancelled() && needs.create-release.result == 'success' &&
+      github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release:')
+    needs: [create-release]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start the Docker image workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          VERSION=$(tr -d ' \t\r\n' < VERSION)
+          gh workflow run docker-release.yml --ref main -f version="$VERSION"
+          echo "started docker-release.yml for v$VERSION" >> "$GITHUB_STEP_SUMMARY"
 
   next-version-pr:
     name: Open the next version bump as a draft PR

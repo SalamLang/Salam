@@ -502,7 +502,9 @@ func check_function_body(s &: Sema, a &: at.Ast, fnid: int, owner: int, sigid: i
         if dg.ErrorCount(s.diag) == errs0:
             SemaCheckRanges(s, a, fnid)
             SemaCheckFakeLoops(s, a, fnid)
-            SemaOwnRegister(s, fnid)
+            if not at.At(a, fn.a).value_bool:
+                SemaOwnRegister(s, fnid)
+            end
         end
     end
     if fn.a != 0 and sigid != 0 and fn.ty != 0:
@@ -607,6 +609,17 @@ func sema_is_component_name(s &: Sema, a &: at.Ast, name: str): bool:
     ret false
 end
 
+func sema_is_test_hook(a &: at.Ast, decl: int): bool:
+    n := at.Get(a, decl)
+    if n.ty != 0 or not at.TestFuncShape(a, decl):
+        ret false
+    end
+    name := n.name
+    ret str.Equals(name, "setup") or str.Equals(name, "teardown") or lp.IdentEqual(
+        name, "آماده سازی"
+    ) or lp.IdentEqual(name, "پاک سازی")
+end
+
 func sema_check_unused_funcs(s &: Sema, a &: at.Ast):
     entry := lp.EntryFor(s.lang)
     gsc := scope_at(s, s.global)
@@ -622,6 +635,14 @@ func sema_check_unused_funcs(s &: Sema, a &: at.Ast):
     end
     if not has_entry:
         ret
+    end
+    mut has_tests := false
+    repeat gsc.symbols.Len() in it:
+        ft := sym_at(s, gsc.symbols.Get(it))
+        if ft.kind == SYM_FUNC and ft.decl != 0 and at.TestFuncKind(a, ft.decl) != 0:
+            has_tests = true
+            break
+        end
     end
     save_file := s.file
     repeat gsc.symbols.Len() in i2:
@@ -645,6 +666,9 @@ func sema_check_unused_funcs(s &: Sema, a &: at.Ast):
         if at.WasPrunedAnywhere(a, f2.name):
             continue
         end
+        if at.TestFuncKind(a, f2.decl) != 0 or (has_tests and sema_is_test_hook(a, f2.decl)):
+            continue
+        end
         if sema_is_component_name(s, a, f2.name):
             continue
         end
@@ -666,8 +690,11 @@ end
 
 func check_toplevel(s &: Sema, a &: at.Ast, did: int):
     save_file := sema_use_decl_file(s, a, did)
+    save_lang := s.lang
+    sema_use_decl_lang(s, a, did, save_lang)
     check_toplevel_body(s, a, did)
     s.file = save_file
+    s.lang = save_lang
 end
 
 func const_len_receiver(a &: at.Ast, recv: int): bool:
@@ -936,16 +963,18 @@ end
 
 func sema_check_pass(s &: Sema, a &: at.Ast, program: int):
     save_file := s.file
+    save_lang := s.lang
     mut i := 0
     until i < at.ChildCount(a, program):
         did := at.Child(a, program, i)
         i++
         mut d := at.Get(a, did)
+        sema_use_decl_lang(s, a, did, save_lang)
         if str.Len(d.origin_lang) == 0:
             d.origin_lang = s.lang
             at.Put(a, did, d)
         end
-        if d.synthetic:
+        if d.synthetic or d.is_embedded:
             continue
         end
         if s.skip_bodies:
@@ -955,6 +984,7 @@ func sema_check_pass(s &: Sema, a &: at.Ast, program: int):
         lint_lang_types(s, a, did)
     end
     s.file = save_file
+    s.lang = save_lang
     mut ic := 0
     until ic < at.ChildCount(a, program):
         didc := at.Child(a, program, ic)

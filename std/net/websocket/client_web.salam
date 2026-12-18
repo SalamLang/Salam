@@ -1,0 +1,158 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package websocket
+
+if defined(SALAM_JS):
+    import dom
+
+    extern:
+        func salam_js_new(ctor: i64, ...): i64
+        func salam_js_call(obj: i64, method: str, ...): i64
+        func salam_js_invoke(fn: i64, ...): i64
+        func salam_js_to_str(v: i64): str
+        func salam_js_is_nullish(v: i64): bool
+        func salam_js_typeof(v: i64): str
+    end
+
+    func _os_ws_supported(): bool:
+        ret not salam_js_is_nullish(dom.Global("WebSocket"))
+    end
+
+    func _os_ws_blocks(): bool:
+        ret false
+    end
+
+    func _os_ws_pump(id: int, _timeout_ms: int): bool:
+        ret _clients.Get(id).state != 3
+    end
+
+    func _web_bind(hook: func (i64)): i64:
+        binder := dom.Global("__salam_bind")
+        if salam_js_is_nullish(binder):
+            ret salam_js_invoke(dom.Global("Object"), hook)
+        end
+        ret salam_js_invoke(binder, hook)
+    end
+
+    func _web_listen(ws: i64, name: str, hook: func (i64)):
+        _r := salam_js_call(ws, "addEventListener", name, _web_bind(hook))
+    end
+
+    func _web_live(id: int, ws: i64): bool:
+        ret _clients.Get(id).sock == ws
+    end
+
+    func _web_message(id: int, ws: i64, ev: i64):
+        if not _web_live(id, ws):
+            ret
+        end
+        data := dom.GetProp(ev, "data")
+        if salam_js_typeof(data) == "string":
+            text := dom.GetStr(ev, "data")
+            _ws_message(id, Message { kind = TEXT, text = text, len = text.Len() })
+            ret
+        end
+        bytes := salam_js_new(dom.Global("Uint8Array"), data)
+        words := salam_js_new(dom.Global("TextDecoder"))
+        text := salam_js_to_str(salam_js_call(words, "decode", bytes))
+        _ws_message(id, Message {
+            kind = BINARY,
+            text = text,
+            data = bytes as void*,
+            len = dom.GetNum(bytes, "length") as int
+        })
+    end
+
+    func _web_closed(id: int, ws: i64, ev: i64):
+        if not _web_live(id, ws):
+            ret
+        end
+        mut s := _clients.Get(id)
+        s.sock = 0
+        _clients.Set(id, s)
+        _ws_closed(id, dom.GetNum(ev, "code") as int, dom.GetStr(ev, "reason"))
+    end
+
+    func _web_failed(id: int, ws: i64):
+        if _web_live(id, ws):
+            _ws_failed(id, "connection error")
+        end
+    end
+
+    func _web_opened(id: int, ws: i64):
+        if _web_live(id, ws):
+            _ws_opened(id)
+        end
+    end
+
+    func _os_ws_open(id: int):
+        mut s := _clients.Get(id)
+        ws := salam_js_new(dom.Global("WebSocket"), s.url)
+        dom.SetStr(ws, "binaryType", "arraybuffer")
+        s.sock = ws
+        s.state = 0
+        s.waiting = false
+        _clients.Set(id, s)
+        _web_listen(ws, "open", (_ev: i64): _web_opened(id, ws) end)
+        _web_listen(ws, "message", (ev: i64): _web_message(id, ws, ev) end)
+        _web_listen(ws, "error", (_ev: i64): _web_failed(id, ws) end)
+        _web_listen(ws, "close", (ev: i64): _web_closed(id, ws, ev) end)
+    end
+
+    func _web_retry(id: int, round: int):
+        s := _clients.Get(id)
+        if s.round == round and s.state == 0 and not s.by_user and s.sock == 0:
+            _os_ws_open(id)
+        end
+    end
+
+    func _os_ws_retry(id: int, ms: int):
+        round := _clients.Get(id).round
+        _t := dom.SetTimeout((): _web_retry(id, round) end, ms as i64)
+    end
+
+    func _os_ws_close(id: int):
+        mut s := _clients.Get(id)
+        if s.sock == 0:
+            s.state = 3
+            _clients.Set(id, s)
+            _ws_closed(id, s.code, s.reason)
+            ret
+        end
+        s.state = 2
+        _clients.Set(id, s)
+        _r := salam_js_call(s.sock, "close", s.code, s.reason)
+    end
+
+    func _os_ws_send(id: int, text: str): bool:
+        ws := _clients.Get(id).sock
+        if ws == 0 or dom.GetNum(ws, "readyState") != 1.0:
+            ret false
+        end
+        _r := dom.CallS1(ws, "send", text)
+        ret true
+    end
+
+    func _os_ws_send_bytes(id: int, data: void*, n: int): bool:
+        ws := _clients.Get(id).sock
+        if ws == 0 or dom.GetNum(ws, "readyState") != 1.0:
+            ret false
+        end
+        cut := dom.GetProp(dom.GetProp(dom.Global("Uint8Array"), "prototype"), "subarray")
+        view := salam_js_call(cut, "call", data, 0, n)
+        _r := salam_js_call(ws, "send", view)
+        ret true
+    end
+end

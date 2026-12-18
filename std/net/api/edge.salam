@@ -1,0 +1,397 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package api
+
+import ctx
+import log
+import net.http
+import str
+import mem
+import sync
+
+const _MB_STRIDE := 14
+
+mut _timeout_ms := 30000 as i64
+
+mut _upload_limit := 10485760
+
+mut _enc_offer := ""
+
+mut _enc_min := 1024
+
+mut _metrics_on := false
+
+mut _m_mu := sync.NewMutex()
+
+mut _m_index := HashMap {} as HashMap<str, int>
+
+mut _m_labels := Vector {} as Vector<str>
+
+mut _m_vals := Vector {} as Vector<i64>
+
+func _edge_apply(s: Settings):
+    _timeout_ms = _parse_ms(s.timeout)
+    _upload_limit = _parse_size(s.upload_limit)
+    _enc_min = _parse_size(s.compression.min_size)
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    repeat s.compression.encodings.Len() in i:
+        if i > 0: str.BufAppend(b, ", ") end
+        str.BufAppend(b, s.compression.encodings.Get(i))
+    end
+    if str.BufLen(b) == 0:
+        _enc_offer = http.DefaultEncodings
+    else:
+        _enc_offer = str.BufStr(b)
+    end
+end
+
+func _edge_begin(c: _Call*):
+    c.start = sync.NowMs()
+    if _timeout_ms > 0:
+        c.deadline = c.start + _timeout_ms
+    end
+end
+
+func _late(c: _Call*): bool:
+    ret c.deadline > 0 and sync.NowMs() > c.deadline
+end
+
+func _context(c: _Call*): ctx.Context:
+    if c.cx == 0:
+        root := ctx.Background()
+        mut child := root
+        if c.deadline > 0:
+            child = ctx.WithDeadline(root, c.deadline)
+        else:
+            child = ctx.WithCancel(root)
+        end
+        box := mem.Allocate(size(ctx.Context) * 2) as ctx.Context*
+        box[0] = root
+        box[1] = child
+        c.cx = (box as void*) as i64
+    end
+    ret ((c.cx as void*) as ctx.Context*)[1]
+end
+
+func _context_free(c: _Call*):
+    if c.cx == 0: ret end
+    box := (c.cx as void*) as ctx.Context*
+    ctx.Cancel(box[1])
+    ctx.Free(box[1])
+    ctx.Free(box[0])
+    mem.Free(box as void*)
+    c.cx = 0
+end
+
+func _fnv(p: void*, n: int): i64:
+    b := p as u8*
+    mut h := 14695981039346656037 as u64
+    repeat n in i:
+        h ^= (b[i] as u64)
+        h *= (1099511628211 as u64)
+    end
+    ret (h >> (1 as u64)) as i64
+end
+
+func _etag(p: void*, n: int): str:
+    hx := _hex(_fnv(p, n))
+    ln := _hex(n as i64)
+    out := "W/\"" + ln + "-" + hx + "\""
+    mem.Free(hx as void*)
+    mem.Free(ln as void*)
+    ret out
+end
+
+func _tag_core(s: str, a: int, e: int, out_a &: int, out_e &: int):
+    mut i := a
+    mut j := e
+    until i < j and (_byte(s, i) == 32 or _byte(s, i) == 9):
+        i++
+    end
+    until j > i and (_byte(s, j - 1) == 32 or _byte(s, j - 1) == 9):
+        j--
+    end
+    if j - i >= 2 and _byte(s, i) == 87 and _byte(s, i + 1) == 47:
+        i += 2
+    end
+    out_a = i
+    out_e = j
+end
+
+func _tag_match(header: str, tag: str): bool:
+    mut ta := 0
+    mut te := 0
+    _tag_core(tag, 0, tag.Len(), ta, te)
+    n := header.Len()
+    mut start := 0
+    until start <= n:
+        mut stop := start
+        until stop < n and _byte(header, stop) != 44:
+            stop++
+        end
+        mut a := 0
+        mut e := 0
+        _tag_core(header, start, stop, a, e)
+        if e - a == 1 and _byte(header, a) == 42: ret true end
+        if e - a == te - ta:
+            mut same := true
+            repeat e - a in k:
+                if _byte(header, a + k) != _byte(tag, ta + k):
+                    same = false
+                    break
+                end
+            end
+            if same: ret true end
+        end
+        start = stop + 1
+    end
+    ret false
+end
+
+func _skip_path(path: str): bool:
+    each s in _cfg.compression.skip:
+        if s == path: ret true end
+        if s.EndsWith("*") and path.StartsWith(s.Substr(0, s.Len() - 1)): ret true end
+    end
+    ret false
+end
+
+func _compress(c: _Call*):
+    if not _cfg.compression.enabled or _enc_offer.Len() == 0: ret end
+    if _skip_path(http.Path(c.h)): ret end
+    _enc := http.CompressBody(c.h, _enc_offer, _enc_min)
+end
+
+func _deliver(c: _Call*, status: int, p: void*, n: int, ct: str):
+    h := c.h
+    m := http.Method(h)
+    if _cfg.etag and status == 200 and (m == "GET" or m == "HEAD"):
+        tag := _etag(p, n)
+        http.SetHeader(h, "ETag", tag)
+        inm := http.Header(h, "If-None-Match")
+        hit := inm.Len() > 0 and _tag_match(inm, tag)
+        mem.Free(tag as void*)
+        if hit:
+            http.SetStatus(h, 304)
+            if _cfg.compression.enabled and _enc_offer.Len() > 0 and http.Compressible(ct):
+                http.VaryAcceptEncoding(h)
+            end
+            ret
+        end
+    end
+    http.Bytes(h, ct, p, n)
+    _compress(c)
+end
+
+func _label_esc(b &: str.StringBuilder, s: str):
+    repeat s.Len() in i:
+        ch := _byte(s, i)
+        if ch == 34 or ch == 92:
+            str.BufAppendChar(b, 92)
+            str.BufAppendChar(b, ch)
+        else ch == 10:
+            str.BufAppend(b, "\\n")
+        else:
+            str.BufAppendChar(b, ch)
+        end
+    end
+end
+
+func _bucket_ms(i: int): i64:
+    ret match i:
+        0: 5 end
+        1: 10 end
+        2: 25 end
+        3: 50 end
+        4: 100 end
+        5: 250 end
+        6: 500 end
+        7: 1000 end
+        8: 2500 end
+        9: 5000 end
+        else: 10000 end
+    end
+end
+
+func _bucket_le(i: int): str:
+    ret match i:
+        0: "0.005" end
+        1: "0.01" end
+        2: "0.025" end
+        3: "0.05" end
+        4: "0.1" end
+        5: "0.25" end
+        6: "0.5" end
+        7: "1" end
+        8: "2.5" end
+        9: "5" end
+        10: "10" end
+        else: "+Inf" end
+    end
+end
+
+func _metric_add(method: str, pattern: str, status: int, ms: i64):
+    mut b := str.NewBuilder()
+    str.BufAppend(b, "method=\"")
+    _label_esc(b, method)
+    str.BufAppend(b, "\",route=\"")
+    if pattern.Len() == 0:
+        str.BufAppend(b, "unmatched")
+    else:
+        _label_esc(b, pattern)
+    end
+    str.BufAppend(b, "\",status=\"")
+    str.BufAppendInt(b, status as i64)
+    str.BufAppend(b, "\"")
+    key := str.BufStr(b)
+    str.BufFree(b)
+    sync.Lock(_m_mu)
+    mut row := -1
+    if _m_index.Has(key):
+        row = _m_index.Get(key)
+        mem.Free(key as void*)
+    else:
+        row = _m_labels.Len()
+        _m_labels.Push(key)
+        _m_index.Put(key, row)
+        repeat _MB_STRIDE:
+            _m_vals.Push(0 as i64)
+        end
+    end
+    base := row * _MB_STRIDE
+    _m_vals.Set(base, _m_vals.Get(base) + 1)
+    _m_vals.Set(base + 1, _m_vals.Get(base + 1) + ms)
+    repeat 12 in i:
+        if i == 11 or ms <= _bucket_ms(i):
+            _m_vals.Set(base + 2 + i, _m_vals.Get(base + 2 + i) + 1)
+        end
+    end
+    sync.Unlock(_m_mu)
+end
+
+func _secs(b &: str.StringBuilder, ms: i64):
+    str.BufAppendInt(b, ms / 1000)
+    rest := ms % 1000
+    if rest == 0: ret end
+    str.BufAppendChar(b, 46)
+    if rest < 100: str.BufAppendChar(b, 48) end
+    if rest < 10: str.BufAppendChar(b, 48) end
+    str.BufAppendInt(b, rest)
+end
+
+func _metrics_text(): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    sync.Lock(_m_mu)
+    str.BufAppend(b, "# HELP api_requests_total Calls answered, by method, route and status.\n")
+    str.BufAppend(b, "# TYPE api_requests_total counter\n")
+    repeat _m_labels.Len() in r:
+        str.BufAppend(b, "api_requests_total{")
+        str.BufAppend(b, _m_labels.Get(r))
+        str.BufAppend(b, "} ")
+        str.BufAppendInt(b, _m_vals.Get(r * _MB_STRIDE))
+        str.BufAppendChar(b, 10)
+    end
+    str.BufAppend(b, "# HELP api_errors_total Calls answered with a status of 500 or more.\n")
+    str.BufAppend(b, "# TYPE api_errors_total counter\n")
+    repeat _m_labels.Len() in r:
+        l := _m_labels.Get(r)
+        if str.Contains(l, "status=\"5"):
+            str.BufAppend(b, "api_errors_total{")
+            str.BufAppend(b, l)
+            str.BufAppend(b, "} ")
+            str.BufAppendInt(b, _m_vals.Get(r * _MB_STRIDE))
+            str.BufAppendChar(b, 10)
+        end
+    end
+    str.BufAppend(b, "# HELP api_request_duration_seconds Time from the start of a call to its answer.\n")
+    str.BufAppend(b, "# TYPE api_request_duration_seconds histogram\n")
+    repeat _m_labels.Len() in r:
+        l := _m_labels.Get(r)
+        base := r * _MB_STRIDE
+        repeat 12 in i:
+            str.BufAppend(b, "api_request_duration_seconds_bucket{")
+            str.BufAppend(b, l)
+            str.BufAppend(b, ",le=\"")
+            str.BufAppend(b, _bucket_le(i))
+            str.BufAppend(b, "\"} ")
+            str.BufAppendInt(b, _m_vals.Get(base + 2 + i))
+            str.BufAppendChar(b, 10)
+        end
+        str.BufAppend(b, "api_request_duration_seconds_sum{")
+        str.BufAppend(b, l)
+        str.BufAppend(b, "} ")
+        _secs(b, _m_vals.Get(base + 1))
+        str.BufAppendChar(b, 10)
+        str.BufAppend(b, "api_request_duration_seconds_count{")
+        str.BufAppend(b, l)
+        str.BufAppend(b, "} ")
+        str.BufAppendInt(b, _m_vals.Get(base))
+        str.BufAppendChar(b, 10)
+    end
+    sync.Unlock(_m_mu)
+    ret str.BufStr(b)
+end
+
+func _access_log(c: _Call*, status: int, ms: i64):
+    mut keys := Vector {} as Vector<str>
+    defer keys.Free()
+    mut vals := Vector {} as Vector<str>
+    defer vals.Free()
+    st := str.FromInt(status as i64)
+    defer mem.Free(st as void*)
+    du := str.FromInt(ms)
+    defer mem.Free(du as void*)
+    if c.rpc != 0:
+        keys.Push("method")
+        vals.Push("RPC")
+        if c.pattern.Len() > 0:
+            keys.Push("rpc")
+            vals.Push(c.pattern)
+        end
+        keys.Push("protocol")
+        vals.Push(_protocol(c))
+    else:
+        keys.Push("method")
+        vals.Push(http.Method(c.h))
+        keys.Push("path")
+        vals.Push(http.Path(c.h))
+    end
+    keys.Push("status")
+    vals.Push(st)
+    keys.Push("ms")
+    vals.Push(du)
+    if c.id.Len() > 0:
+        keys.Push("id")
+        vals.Push(c.id)
+    end
+    keys.Push("lang")
+    vals.Push(c.lang)
+    log.InfoKV("api", keys, vals)
+end
+
+func _edge_end(c: _Call*):
+    _context_free(c)
+    _parts_free(c)
+    if not _cfg.access_log and not _metrics_on: ret end
+    ms := sync.NowMs() - c.start
+    status := http.Status(c.h)
+    if _metrics_on:
+        _metric_add(c.method, c.pattern, status, ms)
+    end
+    if _cfg.access_log:
+        _access_log(c, status, ms)
+    end
+end

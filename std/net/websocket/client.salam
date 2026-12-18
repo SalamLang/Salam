@@ -1,0 +1,286 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package websocket
+
+mut _clients := Vector {} as Vector<ClientSlot>
+
+func _slot_ok(c: Client): bool:
+    ret c.id >= 0 and c.id < _clients.Len() and _clients.Get(c.id).round == c.round
+end
+
+func _ws_same(id: int, round: int): bool:
+    ret _clients.Get(id).round == round
+end
+
+func _free_slot(): int:
+    repeat _clients.Len() in i:
+        if _clients.Get(i).state == 3:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _ws_split(url: str, host &: str, port &: int, path &: str, secure &: bool): bool:
+    repeat url.Len() in i:
+        if (url[i] as int) >= 0 and (url[i] as int) <= 32:
+            ret false
+        end
+    end
+    mut skip := 0
+    if url.StartsWith("ws://"):
+        secure = false
+        port = 80
+        skip = 5
+    else url.StartsWith("wss://"):
+        secure = true
+        port = 443
+        skip = 6
+    else:
+        ret false
+    end
+    rest := url.Substr(skip, url.Len() - skip)
+    mut cut := rest.Find("/")
+    query := rest.Find("?")
+    if cut < 0 or (query >= 0 and query < cut):
+        cut = query
+    end
+    if cut < 0:
+        cut = rest.Len()
+    end
+    mut tail := rest.Substr(cut, rest.Len() - cut)
+    hash := tail.Find("#")
+    if hash >= 0:
+        tail = tail.Substr(0, hash)
+    end
+    path = tail.StartsWith("/") ? tail : "/" + tail
+    mut where := rest.Substr(0, cut)
+    if where.Len() == 0 or where.Includes("@"):
+        ret false
+    end
+    colon := str.LastIndex(where, ":")
+    if colon >= 0 and colon > where.Find("]"):
+        digits := where.Substr(colon + 1, where.Len() - colon - 1)
+        mut ok := false
+        n := str.ToInt64(digits, ok)
+        if not ok or n < 1 or n > 65535:
+            ret false
+        end
+        port = n as int
+        where = where.Substr(0, colon)
+    end
+    if where.StartsWith("[") and where.EndsWith("]"):
+        where = where.Substr(1, where.Len() - 2)
+    end
+    host = where
+    ret host.Len() > 0
+end
+
+func _ws_opened(id: int):
+    mut s := _clients.Get(id)
+    s.state = 1
+    s.waiting = false
+    s.code = 0
+    _clients.Set(id, s)
+    s.on_open()
+end
+
+func _ws_message(id: int, m: Message):
+    s := _clients.Get(id)
+    s.on_message(m)
+end
+
+func _ws_failed(id: int, why: str):
+    s := _clients.Get(id)
+    s.on_error(why)
+end
+
+func _ws_closed(id: int, code: int, reason: str):
+    mut s := _clients.Get(id)
+    again := s.retry_ms > 0 and not s.by_user
+    s.state = again ? 0 : 3
+    s.waiting = again
+    _clients.Set(id, s)
+    s.on_close(code, reason)
+    now := _clients.Get(id)
+    if again and now.round == s.round and now.state == 0 and not now.by_user:
+        _os_ws_retry(id, now.retry_ms)
+    end
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می‌شود"
+pub func IsSupported(): bool:
+    ret _os_ws_supported()
+end
+
+@en "Connect"
+@fa "وصل شدن"
+pub func Connect(url: str): Client:
+    mut host := ""
+    mut port := 0
+    mut path := ""
+    mut secure := false
+    if not _ws_split(url, host, port, path, secure) or not _os_ws_supported():
+        ret Client {}
+    end
+    mut id := _free_slot()
+    if id < 0:
+        id = _clients.Len()
+        _clients.Push(ClientSlot {})
+    else:
+        closed := _clients.Get(id)
+        mem.Free(closed.host as void*)
+        mem.Free(closed.path as void*)
+    end
+    round := _clients.Get(id).round + 1
+    _clients.Set(id, ClientSlot {
+        round = round,
+        url = url,
+        host = host,
+        port = port,
+        path = path,
+        secure = secure,
+        state = 0
+    })
+    _os_ws_open(id)
+    ret Client { id = id, round = round }
+end
+
+@en "State"
+@fa "وضعیت"
+pub func State(c: Client): ClientState:
+    if not _slot_ok(c):
+        ret ClientState.Closed
+    end
+    ret match _clients.Get(c.id).state:
+        0: ClientState.Connecting end
+        1: ClientState.Open end
+        2: ClientState.Closing end
+        else: ClientState.Closed end
+    end
+end
+
+@en "OnOpen"
+@fa "هنگام باز شدن"
+pub func OnOpen(c: Client, hook: func ()):
+    if _slot_ok(c):
+        mut s := _clients.Get(c.id)
+        s.on_open = hook
+        _clients.Set(c.id, s)
+    end
+end
+
+@en "OnMessage"
+@fa "هنگام پیام"
+pub func OnMessage(c: Client, hook: func (Message)):
+    if _slot_ok(c):
+        mut s := _clients.Get(c.id)
+        s.on_message = hook
+        _clients.Set(c.id, s)
+    end
+end
+
+@en "OnClose"
+@fa "هنگام قطع"
+pub func OnClose(c: Client, hook: func (int, str)):
+    if _slot_ok(c):
+        mut s := _clients.Get(c.id)
+        s.on_close = hook
+        _clients.Set(c.id, s)
+    end
+end
+
+@en "OnError"
+@fa "هنگام خطا"
+pub func OnError(c: Client, hook: func (str)):
+    if _slot_ok(c):
+        mut s := _clients.Get(c.id)
+        s.on_error = hook
+        _clients.Set(c.id, s)
+    end
+end
+
+@en "Send"
+@fa "فرستادن"
+pub func Send(c: Client, text: str): bool:
+    if not _slot_ok(c) or _clients.Get(c.id).state != 1:
+        ret false
+    end
+    ret _os_ws_send(c.id, text)
+end
+
+@en "SendBytes"
+@fa "فرستادن بایت ها"
+pub func SendBytes(c: Client, data: void*, n: int): bool:
+    if not _slot_ok(c) or _clients.Get(c.id).state != 1 or n < 0:
+        ret false
+    end
+    ret _os_ws_send_bytes(c.id, data, n)
+end
+
+@en "Disconnect"
+@fa "قطع اتصال"
+pub func Disconnect(c: Client, code: int, reason: str):
+    if not _slot_ok(c):
+        ret
+    end
+    mut s := _clients.Get(c.id)
+    if s.by_user or s.state == 3:
+        ret
+    end
+    s.by_user = true
+    if s.waiting:
+        s.waiting = false
+        s.state = 3
+        _clients.Set(c.id, s)
+        ret
+    end
+    s.code = (code == 1000 or (code >= 3000 and code <= 4999)) ? code : 1000
+    s.reason = reason.Len() <= 120 ? reason : reason.Substr(0, 120)
+    _clients.Set(c.id, s)
+    _os_ws_close(c.id)
+end
+
+@en "Reconnect"
+@fa "اتصال دوباره"
+pub func Reconnect(c: Client, delay_ms: int):
+    if _slot_ok(c):
+        mut s := _clients.Get(c.id)
+        s.retry_ms = delay_ms > 0 ? delay_ms : 0
+        _clients.Set(c.id, s)
+    end
+end
+
+@en "Pump"
+@fa "پمپ"
+pub func Pump(c: Client, timeout_ms: int): bool:
+    if not _slot_ok(c):
+        ret false
+    end
+    ret _os_ws_pump(c.id, timeout_ms) and _slot_ok(c)
+end
+
+@en "Run"
+@fa "اجرا"
+pub func Run(c: Client):
+    if not _os_ws_blocks():
+        ret
+    end
+    mut going := true
+    until going:
+        going = Pump(c, 1000)
+    end
+end

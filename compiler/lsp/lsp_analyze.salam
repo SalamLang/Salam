@@ -21,6 +21,7 @@ import encoding.json
 import encoding.value
 
 include lg "../logger.salam"
+include co "../sal_core.salam"
 include i18 "../i18n.salam"
 include lp "../langpack.salam"
 include src "../source.salam"
@@ -32,6 +33,8 @@ include sm "../semantic/semantic.salam"
 include lx "../lexer/lexer.salam"
 include lo "../sal_layout/sal_layout.salam"
 include pth "../sal_path.salam"
+include pm "../pkgmgr/pkgmgr.salam"
+include pcfg "../project_cfg.salam"
 
 const VIRTUAL_ENTRY := "__salam_lsp_entry__.salam"
 const VIRTUAL_PKG := "__salam_lsp_pkg__"
@@ -273,7 +276,7 @@ func lower_routes_for(lgr: lg.Logger, modpack: lp.Langpack, table: cc.Table, a &
     end
     if str.Len(proj) > 0:
         was := lg.PauseRecord()
-        _m := lo.LowerRoutesIn(lgr, a, prog)
+        _m := lo.LowerRoutesMember(lgr, a, prog)
         lg.ResumeRecord(was)
         ret true
     end
@@ -284,12 +287,27 @@ end
 
 func page_project_of(file: str): str:
     root := lo.ProjectRootOfFile(file)
-    if str.Len(root) == 0 or not lo.ProjectRoleFile(root, file) or str.Equals(
-        file, filepath.Clean(pth.PathJoin(root, "main.salam"))
-    ):
+    if str.Len(root) == 0 or not lo.ProjectRoleFile(root, file):
         ret ""
     end
     ret root
+end
+
+func view_project_of(file: str): str:
+    home := route_project_of(file)
+    if str.Len(home) > 0:
+        ret home
+    end
+    root := page_project_of(file)
+    if str.Len(root) == 0 or not str.Equals(
+        file, filepath.Clean(pth.PathJoin(root, "main.salam"))
+    ):
+        ret root
+    end
+    if os.IsDir(pth.PathJoin(root, "components")) or os.IsDir(pth.PathJoin(root, "stores")):
+        ret root
+    end
+    ret ""
 end
 
 func quoted_name(msg: str): str:
@@ -311,6 +329,99 @@ func quoted_name(msg: str): str:
     ret str.Substr(msg, from, stop - from)
 end
 
+func fixed_state(an &: An, name: str, fixed &: Vector<str>, asked &: bool): bool:
+    root := page_project_of(an.target)
+    if str.Len(root) == 0 or not (str.StartsWith(
+        an.target, filepath.Clean(pth.PathJoin(root, "components")) + "/"
+    ) or str.StartsWith(an.target, filepath.Clean(pth.PathJoin(root, "pages")) + "/")):
+        ret false
+    end
+    if not asked:
+        asked = true
+        lo.ProjectFixedState(root, fixed)
+    end
+    each s in fixed:
+        if lp.IdentEqual(s, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func word_byte(b: int): bool:
+    ret (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b >= 128
+end
+
+func value_text_of(msg: str): str:
+    first := str.IndexOf(msg, "'")
+    if first < 0:
+        ret ""
+    end
+    second := str.IndexFrom(msg, "'", first + 1)
+    if second < 0:
+        ret ""
+    end
+    third := str.IndexFrom(msg, "'", second + 1)
+    if third < 0:
+        ret ""
+    end
+    stop := str.IndexFrom(msg, "' is not ", third + 1)
+    if stop < 0:
+        ret ""
+    end
+    ret str.Substr(msg, third + 1, stop - third - 1)
+end
+
+func mentions_name(text: str, name: str): bool:
+    nl := str.Len(name)
+    if nl == 0:
+        ret false
+    end
+    mut from := 0
+    until from < str.Len(text):
+        at_ := str.IndexFrom(text, name, from)
+        if at_ < 0:
+            ret false
+        end
+        before_ok := at_ == 0 or not word_byte(byte_at(text, at_ - 1))
+        after := at_ + nl
+        after_ok := after >= str.Len(text) or not word_byte(byte_at(text, after))
+        if before_ok and after_ok:
+            ret true
+        end
+        from = at_ + 1
+    end
+    ret false
+end
+
+func shared_in_value(msg: str, shared: Vector<str>): bool:
+    text := value_text_of(msg)
+    if str.Len(text) == 0:
+        ret false
+    end
+    each s in shared:
+        if mentions_name(text, s):
+            ret true
+        end
+    end
+    ret false
+end
+
+func shared_id(an: An, msg: str): bool:
+    mut root := view_project_of(an.target)
+    if str.Len(root) == 0:
+        root = page_project_of(an.target)
+    end
+    if str.Len(root) == 0:
+        ret false
+    end
+    ret lo.ProjectHasId(root, an.target, quoted_name(msg))
+end
+
+func is_unused_code(code: str): bool:
+    ret str.Equals(code, "E059") or str.Equals(code, "E062")
+end
+
 func unknown_but_shared(
     an &: An,
     code: str,
@@ -328,9 +439,17 @@ func unknown_but_shared(
         end
         ret false
     end
+    if str.Equals(code, "E138"):
+        if shared_id(an, msg):
+            dropped.Push(start)
+            ret true
+        end
+        ret false
+    end
     if not str.Equals(
         code, "E001"
-    ) and not str.Equals(code, "E012") and not str.Equals(code, "W299"):
+    ) and not str.Equals(code, "E012") and not str.Equals(code, "W299") and
+        not str.Equals(code, "E018"):
         ret false
     end
     if not looked:
@@ -339,6 +458,13 @@ func unknown_but_shared(
         if str.Len(root) > 0:
             lo.ProjectSharedNames(root, an.target, shared)
         end
+    end
+    if str.Equals(code, "E018"):
+        if shared_in_value(msg, shared):
+            dropped.Push(start)
+            ret true
+        end
+        ret false
     end
     name := quoted_name(msg)
     each s in shared:
@@ -1272,7 +1398,7 @@ func target_nodes(an &: An, pick: int, out &: Vector<OutNode>):
         else:
             want = fold_kind(n.kind)
         end
-        if want and pick == 0 and generated_name(n.name):
+        if want and pick == 0 and (generated_name(n.name) or str.StartsWith(n.name, "_salam_")):
             want = false
         end
         if want and not n.synthetic and (n.end_index as int) > (n.begin_index as int) and
@@ -1336,6 +1462,12 @@ func emit_symbol(
         jw_str(j, "detail", detail)
     end
     jw_int(j, "kind", lsp_symbol_kind(n.kind, in_struct))
+    if not in_struct:
+        tk := at.TestFuncKind(an.a, nd.node)
+        if tk != 0:
+            jw_int(j, "test", tk)
+        end
+    end
     mut ee := nd.e
     until ee > nd.b and (byte_at(
         an.text, ee - 1
@@ -1731,8 +1863,29 @@ func emit_diags(an &: An, j &: Json):
     mut shared := Vector {} as Vector<str>
     defer shared.Free()
     mut looked := false
+    mut fixed := Vector {} as Vector<str>
+    defer fixed.Free()
+    mut asked := false
     mut dropped := Vector {} as Vector<int>
     defer dropped.Free()
+    mut pre_shared := Vector {} as Vector<str>
+    defer pre_shared.Free()
+    mut pre_dropped := Vector {} as Vector<int>
+    defer pre_dropped.Free()
+    mut pre_looked := false
+    mut hit_shared := false
+    each pr in an.records:
+        if str.Len(pr.file) > 0 and not str.Equals(filepath.Clean(pr.file), an.target):
+            continue
+        end
+        mut pcode := ""
+        pmsg := split_code(pr.msg, pcode)
+        if unknown_but_shared(
+            an, pcode, -1, pmsg, pre_shared, pre_looked, pre_dropped
+        ) and (str.Equals(pcode, "E001") or str.Equals(pcode, "E012")):
+            hit_shared = true
+        end
+    end
     each ri, r in an.records:
         mut file := an.target
         if str.Len(r.file) > 0:
@@ -1772,8 +1925,20 @@ func emit_diags(an &: An, j &: Json):
             e = lend
         end
         mut code := ""
-        msg := split_code(r.msg, code)
+        mut msg := split_code(r.msg, code)
+        if str.Equals(code, "E001") and fixed_state(an, quoted_name(msg), fixed, asked):
+            code = "E129"
+            msg = co.Format1(
+                i18.Tr(
+                    "'%s' is not known at compile time: a static layout can only use literals, constants and operators on them"
+                ),
+                co.ArgStr(quoted_name(msg))
+            )
+        end
         if unknown_but_shared(an, code, b, msg, shared, looked, dropped):
+            continue
+        end
+        if hit_shared and is_unused_code(code):
             continue
         end
         key := str.FromInt(b as i64) + ":" + msg
@@ -2124,6 +2289,9 @@ func analyze(r: Req): str:
     sm.SetSwitchLint(r.switch_lint, r.switch_lint_min)
     sm.SetLeakCheck(true, false)
     sm.LayoutSchemaInit(r.stdlib)
+    sm.LayoutResolveComponents(true)
+    sm.StyleReset()
+    sm.LayoutForgetReported()
     target := filepath.Clean(r.path)
     src.SetOverlay(target, r.text)
     repeat r.overlay_paths.Len() in oi:
@@ -2147,7 +2315,9 @@ func analyze(r: Req): str:
         base.std_root = filepath.Clean(sroot) + "/"
     end
     mut entry := target.Copy()
-    root := package_root_of(target)
+    project := view_project_of(target)
+    role := page_project_of(target)
+    root := str.Len(role) > 0 ? "" : package_root_of(target)
     if str.Len(root) > 0:
         dir := pth.PathDir(root)
         bname := pth.PathBase(dir)
@@ -2173,27 +2343,58 @@ func analyze(r: Req): str:
     mut prog := 0
     _pok := ps.Run(lgr, toks, a, prog)
     tok.StreamFree(toks)
-    mut table := cc.TableBuild("", r.defines)
+    mut defines := Vector {} as Vector<str>
+    defer defines.Free()
+    each given in r.defines:
+        defines.Push(given)
+    end
+    mut consts := Vector {} as Vector<str>
+    defer consts.Free()
+    pcfg.Read(target, defines, consts)
+    sm.SetConsts(consts)
+    mut table := cc.TableBuild("", defines)
     cc.TableSetPack(table, modpack)
     _cc := cc.PruneProgram(a, lgr, entry, table, prog)
     mut member := false
     if not base.is_virtual:
+        lo.PrepareAnalysis(modpack, table, a, prog, pth.PathDir(target))
         member = lower_routes_for(lgr, modpack, table, a, prog, target)
     end
-    _vw := lo.PrepareViews(lgr, modpack, table, a, prog, entry)
-    mut s := sm.New(lgr, entry, lp.Code(modpack))
-    sm.SetCc(s, table)
-    home := route_project_of(target)
+    if str.Len(project) > 0:
+        sm.SetProjectRootFrom(pth.PathJoin(project, "main.salam"))
+    end
+    mut home := route_project_of(target)
+    if str.Len(home) == 0:
+        home = project
+    end
     if str.Len(home) > 0 and not str.Equals(pth.PathBase(target), "main.salam"):
         lo.ProjectComponentNames(home)
     end
+    mut servers := Vector {} as Vector<str>
+    defer servers.Free()
+    if str.Len(project) > 0 and not base.is_virtual:
+        mut pinfo := pm.PkgInfo {}
+        _got := pm.ReadPackageInfo(project, pinfo)
+        lo.SetProjectLint(
+            pinfo.lint_elements, pinfo.lint_depth, pinfo.lint_handler, pinfo.lint_props
+        )
+        lo.ProjectLintFile(lgr, a, prog, target, project)
+        _page_server := lo.ProjectServerFuncs(project, servers)
+        lo.ProjectShapeFile(lgr, modpack, a, prog, target, project, servers)
+    end
+    lo.SetViewAnalysis(str.Len(project) > 0)
+    _vw := lo.PrepareViews(lgr, modpack, table, a, prog, entry)
+    lo.SetViewAnalysis(false)
+    mut s := sm.New(lgr, entry, lp.Code(modpack))
+    sm.SetCc(s, table)
     sm.LayoutCheckComponentBodies(str.Len(home) > 0)
     _sok := sm.Run(s, a, prog)
     mut rec_map := Vector {} as Vector<int>
     defer rec_map.Free()
     repeat lg.RecordCount() in ri:
         rr := lg.RecordAt(ri)
-        if member and str.IndexFrom(rr.msg, "'__salam", 0) >= 0:
+        if (member and str.IndexFrom(rr.msg, "'__salam", 0) >= 0) or
+            str.IndexOf(rr.msg, lo.ANY_PARAM_TYPE) >= 0:
             rec_map.Push(-1)
         else:
             rec_map.Push(base.records.Len())
@@ -2248,6 +2449,8 @@ func analyze(r: Req): str:
         if str.Len(otext) == 0:
             continue
         end
+        sm.StyleReset()
+        sm.LayoutForgetReported()
         mut oan := target_an(base, lgr, fallback, op, otext)
         others.Push(emit_one(oan, refn, refs, true, true))
     end

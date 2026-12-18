@@ -1,0 +1,209 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package app
+
+import crypto
+import os
+import os.platform
+import os.user
+import str
+
+struct Chain:
+    pub root: str = ""
+    pub mobile: str = ""
+    pub dex: str = ""
+    pub salam: str = ""
+    pub sdk: str = ""
+    pub ndk: str = ""
+    pub pack: str = ""
+    pub native: bool = false
+    pub backend: str = "native"
+    pub gradle: bool = false
+    pub sysroot: str = ""
+end
+
+func MinInt(a: int, b: int): int:
+    ret a < b ? a : b
+end
+
+func newest(dir: str, prefix: str): str:
+    if not os.IsDir(dir):
+        ret ""
+    end
+    mut best := ""
+    mut best_at := Vector {} as Vector<int>
+    each name in os.ListDir(dir):
+        if not str.StartsWith(name, prefix) or not os.IsDir(dir + "/" + name):
+            continue
+        end
+        mut parts := Vector {} as Vector<int>
+        each part in name.Split("."):
+            parts.Push(part.ToInt())
+        end
+        mut better := best.Len() == 0
+        repeat MinInt(parts.Len(), best_at.Len()) in i:
+            if parts.Get(i) != best_at.Get(i):
+                better = parts.Get(i) > best_at.Get(i)
+                break
+            end
+        end
+        if better:
+            best = name
+            best_at = parts
+        end
+    end
+    ret best.Len() == 0 ? "" : dir + "/" + best
+end
+
+func find_mobile(root: str): str:
+    inside := root + "/compiler/mobile"
+    ret os.IsDir(inside) ? inside : root + "/mobile"
+end
+
+func compiler_path(): str:
+    given := Local(os.Env("SALAM"))
+    if given.Len() == 0:
+        ret "salam"
+    end
+    ret str.Contains(given, "/") ? Full(given) : given
+end
+
+func find_sdk(): str:
+    home := Local(user.HomeDir())
+    each name in ["ANDROID_HOME", "ANDROID_SDK_ROOT"]:
+        path := Local(os.Env(name))
+        if path.Len() > 0 and os.IsDir(path):
+            ret path
+        end
+    end
+    local := Local(os.Env("LOCALAPPDATA"))
+    if platform.IsWindows() and os.IsDir(local + "/Android/Sdk"):
+        ret local + "/Android/Sdk"
+    end
+    mac := home + "/Library/Android/sdk"
+    ret os.IsDir(mac) ? mac : home + "/Android/Sdk"
+end
+
+func find_ndk(sdk: str): str:
+    given := Local(os.Env("ANDROID_NDK_HOME"))
+    path := given.Len() > 0 ? given : newest(sdk + "/ndk", "")
+    ret path.Len() > 0 and os.IsDir(path) ? path : ""
+end
+
+func cache_dir(): str:
+    given := Local(os.Env("SALAM_CACHE"))
+    ret given.Len() > 0 ? given : Local(user.CacheDir())
+end
+
+func stamp_text(files: Vector<str>, ndk: str): str:
+    mut out := ndk
+    each path in files:
+        out += " " + crypto.Sha256Hex(os.ReadFile(path))
+    end
+    ret out
+end
+
+func old_stubs(c: Chain):
+    stager := c.root + "/tools/bash/stage-android-sysroot.sh"
+    arm := c.mobile + "/android/legacy-arm.syms"
+    if not IsFile(stager) or not IsFile(arm) or OnPath("sh").Len() == 0:
+        ret
+    end
+    dir := cache_dir() + "/salam/android-sysroot"
+    stamp := stamp_text(Args([stager, arm, c.mobile + "/android/legacy-x86.syms"]), c.ndk)
+    if IsFile(dir + "/stamp") and str.Equals(os.ReadFile(dir + "/stamp"), stamp):
+        ret
+    end
+    Say("making the Android 4.0 C library stubs once, in " + dir)
+    fresh := dir + ".new." + str.FromInt(os.Pid() as i64)
+    EmptyDir(fresh)
+    run := Capture("sh", Args([stager, "--no-sqlite", fresh, c.ndk]))
+    if not run.started or not run.status.Success():
+        Stop(1, "cannot make the Android 4.0 stubs: " + run.stderr)
+    end
+    Write(fresh + "/stamp", stamp)
+    if os.Exists(dir) and os.RemoveAll(dir) != 0 or os.Move(fresh, dir) != 0:
+        Stop(1, "cannot write " + dir)
+    end
+end
+
+func gradle_reason(c: Chain, job: Job): str:
+    if job.Has("keystore"):
+        ret "a Java keystore was given"
+    end
+    if not IsFile(c.dex + "/classes.dex"):
+        ret "there is no prebuilt shell in " + c.dex
+    end
+    ret ""
+end
+
+func pick_gradle(c &: Chain, job: Job):
+    c.gradle = job.Has("gradle")
+    why := gradle_reason(c, job)
+    if why.Len() > 0 and not c.gradle:
+        c.gradle = true
+        if not job.Has("no-apk"):
+            Say("building with Gradle (needs a JDK 21 and the SDK) because " + why)
+        end
+    end
+    if c.gradle and job.Has("key"):
+        Stop(2, "--key and --cert are not used by the Gradle build; use --keystore")
+    end
+    if c.gradle and not job.Has("no-apk") and not os.IsDir(c.sdk):
+        Stop(1, "no Android SDK; install it and set ANDROID_HOME to its folder")
+    end
+end
+
+func pick_native(c &: Chain, job: Job):
+    c.native = job.Has("native") or job.Has("llvm")
+    if job.Has("llvm"):
+        c.backend = "llvm"
+    end
+    pinned := Local(os.Env("SALAM_ANDROID_SYSROOT"))
+    c.pack = pinned.Len() > 0 ? pinned : c.mobile + "/android-sysroot"
+    if not os.IsDir(c.pack + "/host"):
+        c.pack = ""
+    end
+    if c.ndk.Len() == 0:
+        if c.pack.Len() == 0:
+            Stop(
+                1,
+                "no Android NDK, and this folder has no android-sysroot; use a Salam release folder, or unpack the NDK and set ANDROID_NDK_HOME, or install it in " +
+                    c.sdk + `/ndk (sdkmanager "ndk;28.2.13676358")`
+            )
+        end
+        c.native = true
+        c.sysroot = c.pack
+    else c.native and job.MinSdk() < 21:
+        if c.pack.Len() > 0:
+            c.sysroot = c.pack
+        else pinned.Len() == 0:
+            old_stubs(c)
+        end
+    end
+end
+
+func FindChain(job: Job): Chain:
+    root := Local(os.Env("SALAM_MOBILE_ROOT"))
+    if root.Len() == 0:
+        Stop(2, "SALAM_MOBILE_ROOT is not set; run this with salam build --platform=android")
+    end
+    mut c := Chain { root = root, mobile = find_mobile(root), salam = compiler_path() }
+    c.dex = c.mobile + "/host/android/dex"
+    c.sdk = find_sdk()
+    c.ndk = find_ndk(c.sdk)
+    pick_gradle(c, job)
+    pick_native(c, job)
+    ret c
+end

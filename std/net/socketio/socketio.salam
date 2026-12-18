@@ -78,7 +78,7 @@ end
 
 func _deliver(c: Client, ev0: Event):
     sp := _sock(c)
-    m := sp[0].mgr as MgrState*
+    m := _state_of(sp[0].mgr) as MgrState*
     mut ev := ev0
     ev.client = c
     mut dead := false
@@ -141,6 +141,8 @@ func _notify_outgoing(c: Client, name: str, data: str, ack_id: int):
         client = c
     }
     n := sp[0].out_handlers.Len()
+    mut m := _state_of(sp[0].mgr) as MgrState*
+    m[0].dispatching++
     mut i := 0
     until i < n and i < sp[0].out_handlers.Len():
         h := sp[0].out_handlers.Get(i)
@@ -149,6 +151,7 @@ func _notify_outgoing(c: Client, name: str, data: str, ack_id: int):
         end
         i++
     end
+    m[0].dispatching--
 end
 
 func _broadcast_lifecycle(m: MgrState*, kind: int, message: str):
@@ -192,9 +195,12 @@ func _resolve_ack(c: Client, id: int, data: str, bins &: Vector<Bytes>): bool:
                 bins = bins
             }
             if w.has_cb:
+                mut m := _state_of(sp[0].mgr) as MgrState*
+                m[0].dispatching++
                 w.cb(a)
+                m[0].dispatching--
                 _free_bins(a.bins)
-            else  w.internal:
+            else w.internal:
                 _free_bins(a.bins)
             else:
                 sp[0].results.Push(a)
@@ -236,8 +242,10 @@ func _expire_acks(m: MgrState*):
                     sp[0].waiters.Set(i, w)
                     a := Ack { ok = false, id = w.id, data = "[]" }
                     if w.has_cb:
+                        m[0].dispatching++
                         w.cb(a)
-                    else  not w.internal:
+                        m[0].dispatching--
+                    else not w.internal:
                         sp[0].results.Push(a)
                     end
                 end
@@ -357,7 +365,7 @@ end
 
 func _handle_packet(m: MgrState*, p: Packet, bins &: Vector<Bytes>):
     c := _find_sock(m, p.nsp)
-    if c.p == null:
+    if _sock(c) == null:
         _free_bins(bins)
         ret
     end
@@ -462,7 +470,7 @@ end
 
 func _flush_outbuf(c: Client):
     sp := _sock(c)
-    m := sp[0].mgr as MgrState*
+    m := _state_of(sp[0].mgr) as MgrState*
     if sp[0].outbuf.Len() == 0:
         ret
     end
@@ -602,7 +610,7 @@ end
 
 func _emit_raw(c: Client, kind: int, name: str, a: Args, ack_id0: int, volatile: bool): bool:
     sp := _sock(c)
-    m := sp[0].mgr as MgrState*
+    m := _state_of(sp[0].mgr) as MgrState*
     mut ack_id := ack_id0
     mut retrying := false
     if kind == PKT_EVENT and ack_id < 0 and m[0].opts.retries > 0 and m[0].opts.ack_timeout > 0:
@@ -654,7 +662,7 @@ end
 
 func _wait_connected(c: Client, deadline: i64): bool:
     sp := _sock(c)
-    m := sp[0].mgr as MgrState*
+    m := _state_of(sp[0].mgr) as MgrState*
     until not sp[0].connected and not sp[0].refused and time.MonoMillis() < deadline:
         left := (deadline - time.MonoMillis()) as int
         if left <= 0:
@@ -735,7 +743,7 @@ func _register_waiter(sp: SockState*, id: int, timeout_ms: int, has_cb: bool, cb
 end
 
 func _free_sock(c: Client):
-    if c.p == null:
+    if _sock(c) == null:
         ret
     end
     sp := _sock(c)
@@ -759,7 +767,7 @@ func _free_sock(c: Client):
         _free_bins(a.bins)
     end
     sp[0].results.Free()
-    mem.Free(c.p)
+    _drop_state(c.p)
 end
 
 func _any_active(m: MgrState*): bool:
@@ -796,7 +804,7 @@ end
 @en "Of"
 @fa "از"
 pub func Of(m: Manager, nsp: str): Client:
-    if m.p == null:
+    if _mgr(m) == null:
         ret Client {}
     end
     mp := _mgr(m)
@@ -806,7 +814,7 @@ pub func Of(m: Manager, nsp: str): Client:
         ret existing
     end
     c := _new_sock(m.p, ns)
-    if c.p == null:
+    if _sock(c) == null:
         ret c
     end
     sp := _sock(c)
@@ -820,7 +828,7 @@ end
 @en "ManagerOf"
 @fa "مدیر کلاینت"
 pub func ManagerOf(c: Client): Manager:
-    if c.p == null:
+    if _sock(c) == null:
         ret Manager {}
     end
     ret Manager { p = _sock(c)[0].mgr }
@@ -836,7 +844,7 @@ end
 @fa "اتصال با"
 pub func DialWith(url: str, opts: Options): Client:
     m := NewManager(url, opts)
-    if m.p == null:
+    if _mgr(m) == null:
         ret Client {}
     end
     mp := _mgr(m)
@@ -853,11 +861,11 @@ end
 @en "Connect"
 @fa "وصل شدن"
 pub func Connect(c: Client): bool:
-    if c.p == null:
+    if _sock(c) == null:
         ret false
     end
     sp := _sock(c)
-    m := sp[0].mgr as MgrState*
+    m := _state_of(sp[0].mgr) as MgrState*
     sp[0].active = true
     if sp[0].connected:
         ret true
@@ -894,11 +902,11 @@ end
 @en "Disconnect"
 @fa "قطع اتصال"
 pub func Disconnect(c: Client):
-    if c.p == null:
+    if _sock(c) == null:
         ret
     end
     sp := _sock(c)
-    m := sp[0].mgr as MgrState*
+    m := _state_of(sp[0].mgr) as MgrState*
     sp[0].active = false
     if sp[0].connected:
         p := Packet { kind = PKT_DISCONNECT, nsp = sp[0].nsp }
@@ -922,7 +930,7 @@ end
 @en "CloseManager"
 @fa "بستن مدیر"
 pub func CloseManager(m: Manager):
-    if m.p == null:
+    if _mgr(m) == null:
         ret
     end
     mp := _mgr(m)
@@ -943,13 +951,13 @@ pub func CloseManager(m: Manager):
     mp[0].cookies.Free()
     mp[0].pollout.Free()
     _free_bins(mp[0].recon_bins)
-    mem.Free(m.p)
+    _drop_state(m.p)
 end
 
 @en "Close"
 @fa "بستن"
 pub func Close(c: Client):
-    if c.p == null:
+    if _sock(c) == null:
         ret
     end
     m := ManagerOf(c)
@@ -977,7 +985,7 @@ end
 @en "Pump"
 @fa "پمپ"
 pub func Pump(c: Client, timeout_ms: int): int:
-    if c.p == null:
+    if _sock(c) == null:
         ret PUMP_CLOSED
     end
     ret _pump_mgr(_mgr_of(c), timeout_ms)
@@ -986,7 +994,7 @@ end
 @en "PumpManager"
 @fa "پمپ مدیر"
 pub func PumpManager(m: Manager, timeout_ms: int): int:
-    if m.p == null:
+    if _mgr(m) == null:
         ret PUMP_CLOSED
     end
     ret _pump_mgr(_mgr(m), timeout_ms)
@@ -995,11 +1003,11 @@ end
 @en "Next"
 @fa "بعدی"
 pub func Next(c: Client, timeout_ms: int): Event:
-    if c.p == null:
+    if _sock(c) == null:
         ret Event { kind = EV_TIMEOUT }
     end
     sp := _sock(c)
-    m := sp[0].mgr as MgrState*
+    m := _state_of(sp[0].mgr) as MgrState*
     if sp[0].max_queue <= 0:
         sp[0].max_queue = 256
     end
@@ -1036,11 +1044,11 @@ end
 @en "NextEvent"
 @fa "رویداد بعدی"
 pub func NextEvent(c: Client, timeout_ms: int): Event:
-    if c.p == null:
+    if _sock(c) == null:
         ret Event { kind = EV_TIMEOUT }
     end
     sp := _sock(c)
-    m := sp[0].mgr as MgrState*
+    m := _state_of(sp[0].mgr) as MgrState*
     deadline := time.MonoMillis() + (timeout_ms as i64)
     mut out := Event { kind = EV_TIMEOUT, nsp = sp[0].nsp, client = c }
     mut going := true
@@ -1071,11 +1079,11 @@ end
 @en "Run"
 @fa "اجرا"
 pub func Run(c: Client):
-    if c.p == null:
+    if _sock(c) == null:
         ret
     end
     sp := _sock(c)
-    m := sp[0].mgr as MgrState*
+    m := _state_of(sp[0].mgr) as MgrState*
     until sp[0].active and m[0].state != ST_CLOSED:
         _pump_mgr(m, 1000)
     end
@@ -1084,11 +1092,11 @@ end
 @en "RunFor"
 @fa "اجرا برای"
 pub func RunFor(c: Client, ms: int):
-    if c.p == null:
+    if _sock(c) == null:
         ret
     end
     sp := _sock(c)
-    m := sp[0].mgr as MgrState*
+    m := _state_of(sp[0].mgr) as MgrState*
     deadline := time.MonoMillis() + (ms as i64)
     until sp[0].active and m[0].state != ST_CLOSED and time.MonoMillis() < deadline:
         mut left := (deadline - time.MonoMillis()) as int
@@ -1105,7 +1113,7 @@ end
 @en "On"
 @fa "روی"
 pub func On(c: Client, name: str, cb: func (Event)):
-    if c.p == null:
+    if _sock(c) == null:
         ret
     end
     sp := _sock(c)
@@ -1115,7 +1123,7 @@ end
 @en "Once"
 @fa "یک‌بار"
 pub func Once(c: Client, name: str, cb: func (Event)):
-    if c.p == null:
+    if _sock(c) == null:
         ret
     end
     sp := _sock(c)
@@ -1125,7 +1133,7 @@ end
 @en "Off"
 @fa "خاموش"
 pub func Off(c: Client, name: str):
-    if c.p == null:
+    if _sock(c) == null:
         ret
     end
     sp := _sock(c)
@@ -1142,7 +1150,7 @@ end
 @en "OffAll"
 @fa "خاموش همه"
 pub func OffAll(c: Client):
-    if c.p == null:
+    if _sock(c) == null:
         ret
     end
     sp := _sock(c)
@@ -1155,7 +1163,7 @@ end
 @en "OnAny"
 @fa "روی دلخواه"
 pub func OnAny(c: Client, cb: func (Event)):
-    if c.p == null:
+    if _sock(c) == null:
         ret
     end
     sp := _sock(c)
@@ -1165,7 +1173,7 @@ end
 @en "OffAny"
 @fa "خاموش دلخواه"
 pub func OffAny(c: Client):
-    if c.p == null:
+    if _sock(c) == null:
         ret
     end
     sp := _sock(c)
@@ -1176,7 +1184,7 @@ end
 @en "EmitArgs"
 @fa "ارسال با آرگومان"
 pub func EmitArgs(c: Client, name: str, a: Args): bool:
-    if c.p == null or _reserved(name):
+    if _sock(c) == null or _reserved(name):
         ret false
     end
     ret _emit_raw(c, PKT_EVENT, name, a, -1, false)
@@ -1185,7 +1193,7 @@ end
 @en "EmitVolatile"
 @fa "ارسال ناپایدار"
 pub func EmitVolatile(c: Client, name: str, a: Args): bool:
-    if c.p == null or _reserved(name):
+    if _sock(c) == null or _reserved(name):
         ret false
     end
     ret _emit_raw(c, PKT_EVENT, name, a, -1, true)
@@ -1256,11 +1264,11 @@ end
 @en "EmitAck"
 @fa "ارسال منتظر تایید"
 pub func EmitAck(c: Client, name: str, a: Args, timeout_ms: int): Ack:
-    if c.p == null or _reserved(name):
+    if _sock(c) == null or _reserved(name):
         ret Ack {}
     end
     sp := _sock(c)
-    m := sp[0].mgr as MgrState*
+    m := _state_of(sp[0].mgr) as MgrState*
     id := _next_ack_id(sp)
     wait := _ack_wait(m, timeout_ms)
     _register_waiter(sp, id, wait, false, (_x: Ack): end)
@@ -1303,11 +1311,11 @@ end
 @en "EmitWithAck"
 @fa "ارسال با تایید"
 pub func EmitWithAck(c: Client, name: str, a: Args, timeout_ms: int, cb: func (Ack)): bool:
-    if c.p == null or _reserved(name):
+    if _sock(c) == null or _reserved(name):
         ret false
     end
     sp := _sock(c)
-    m := sp[0].mgr as MgrState*
+    m := _state_of(sp[0].mgr) as MgrState*
     id := _next_ack_id(sp)
     _register_waiter(sp, id, _ack_wait(m, timeout_ms), true, cb)
     ret _emit_raw(c, PKT_EVENT, name, a, id, false)
@@ -1316,7 +1324,7 @@ end
 @en "Reply"
 @fa "پاسخ"
 pub func Reply(ev: Event, a: Args): bool:
-    if ev.ack_id < 0 or ev.client.p == null:
+    if ev.ack_id < 0 or _sock(ev.client) == null:
         ret false
     end
     ret _emit_raw(ev.client, PKT_ACK, "", a, ev.ack_id, false)
@@ -1473,7 +1481,7 @@ end
 @en "IsConnected"
 @fa "متصل است"
 pub func IsConnected(c: Client): bool:
-    if c.p == null:
+    if _sock(c) == null:
         ret false
     end
     ret _sock(c)[0].connected
@@ -1482,7 +1490,7 @@ end
 @en "Id"
 @fa "شناسه"
 pub func Id(c: Client): str:
-    if c.p == null:
+    if _sock(c) == null:
         ret ""
     end
     ret _sock(c)[0].id
@@ -1491,7 +1499,7 @@ end
 @en "Sid"
 @fa "شناسه نشست"
 pub func Sid(c: Client): str:
-    if c.p == null:
+    if _sock(c) == null:
         ret ""
     end
     ret _mgr_of(c)[0].sid
@@ -1500,7 +1508,7 @@ end
 @en "Namespace"
 @fa "فضای نام"
 pub func Namespace(c: Client): str:
-    if c.p == null:
+    if _sock(c) == null:
         ret "/"
     end
     ret _sock(c)[0].nsp
@@ -1509,7 +1517,7 @@ end
 @en "Recovered"
 @fa "بازیابی شده"
 pub func Recovered(c: Client): bool:
-    if c.p == null:
+    if _sock(c) == null:
         ret false
     end
     ret _sock(c)[0].recovered
@@ -1518,7 +1526,7 @@ end
 @en "Transport"
 @fa "حمل‌ونقل"
 pub func Transport(c: Client): int:
-    if c.p == null:
+    if _sock(c) == null:
         ret TRANSPORT_POLLING
     end
     ret _mgr_of(c)[0].transport
@@ -1527,7 +1535,7 @@ end
 @en "LastError"
 @fa "آخرین خطا"
 pub func LastError(c: Client): str:
-    if c.p == null:
+    if _sock(c) == null:
         ret "no client"
     end
     ret _mgr_of(c)[0].last_error
@@ -1536,7 +1544,7 @@ end
 @en "Buffered"
 @fa "بافر شده"
 pub func Buffered(c: Client): int:
-    if c.p == null:
+    if _sock(c) == null:
         ret 0
     end
     ret _sock(c)[0].outbuf.Len()
@@ -1545,7 +1553,7 @@ end
 @en "Attempts"
 @fa "تلاش‌ها"
 pub func Attempts(c: Client): int:
-    if c.p == null:
+    if _sock(c) == null:
         ret 0
     end
     ret _mgr_of(c)[0].attempts
@@ -1554,7 +1562,7 @@ end
 @en "EndpointOf"
 @fa "نقطه پایانی"
 pub func EndpointOf(c: Client): Endpoint:
-    if c.p == null:
+    if _sock(c) == null:
         ret Endpoint {}
     end
     ret _mgr_of(c)[0].ep
@@ -1569,7 +1577,7 @@ end
 @en "PrependAny"
 @fa "پیش‌افزودن دلخواه"
 pub func PrependAny(c: Client, cb: func (Event)):
-    if c.p == null:
+    if _sock(c) == null:
         ret
     end
     sp := _sock(c)
@@ -1585,7 +1593,7 @@ end
 @en "OnAnyOutgoing"
 @fa "روی دلخواه خروجی"
 pub func OnAnyOutgoing(c: Client, cb: func (Event)):
-    if c.p == null:
+    if _sock(c) == null:
         ret
     end
     sp := _sock(c)
@@ -1595,7 +1603,7 @@ end
 @en "PrependAnyOutgoing"
 @fa "پیش‌افزودن دلخواه خروجی"
 pub func PrependAnyOutgoing(c: Client, cb: func (Event)):
-    if c.p == null:
+    if _sock(c) == null:
         ret
     end
     sp := _sock(c)
@@ -1611,7 +1619,7 @@ end
 @en "OffAnyOutgoing"
 @fa "خاموش دلخواه خروجی"
 pub func OffAnyOutgoing(c: Client):
-    if c.p == null:
+    if _sock(c) == null:
         ret
     end
     sp := _sock(c)
@@ -1622,7 +1630,7 @@ end
 @en "ListenerCount"
 @fa "شمار شنونده"
 pub func ListenerCount(c: Client, name: str): int:
-    if c.p == null:
+    if _sock(c) == null:
         ret 0
     end
     sp := _sock(c)
@@ -1645,7 +1653,7 @@ end
 @en "AnyListenerCount"
 @fa "شمار شنونده دلخواه"
 pub func AnyListenerCount(c: Client): int:
-    if c.p == null:
+    if _sock(c) == null:
         ret 0
     end
     sp := _sock(c)
@@ -1661,7 +1669,7 @@ end
 @en "Active"
 @fa "فعال"
 pub func Active(c: Client): bool:
-    if c.p == null:
+    if _sock(c) == null:
         ret false
     end
     ret _sock(c)[0].active
@@ -1670,7 +1678,7 @@ end
 @en "Pending"
 @fa "در انتظار"
 pub func Pending(c: Client): int:
-    if c.p == null:
+    if _sock(c) == null:
         ret 0
     end
     sp := _sock(c)
@@ -1686,7 +1694,7 @@ end
 @en "Queued"
 @fa "در صف"
 pub func Queued(c: Client): int:
-    if c.p == null:
+    if _sock(c) == null:
         ret 0
     end
     ret _sock(c)[0].inbox.Len()
@@ -1695,7 +1703,7 @@ end
 @en "TransportName"
 @fa "نام حمل‌ونقل"
 pub func TransportName(c: Client): str:
-    if c.p == null:
+    if _sock(c) == null:
         ret ""
     end
     if _mgr_of(c)[0].transport == TRANSPORT_WEBSOCKET:
@@ -1707,7 +1715,7 @@ end
 @en "PingInterval"
 @fa "بازه پینگ"
 pub func PingInterval(c: Client): int:
-    if c.p == null:
+    if _sock(c) == null:
         ret 0
     end
     ret _mgr_of(c)[0].ping_interval
@@ -1716,7 +1724,7 @@ end
 @en "PingTimeout"
 @fa "مهلت پینگ"
 pub func PingTimeout(c: Client): int:
-    if c.p == null:
+    if _sock(c) == null:
         ret 0
     end
     ret _mgr_of(c)[0].ping_timeout
@@ -1725,7 +1733,7 @@ end
 @en "MaxPayload"
 @fa "بیشینه بار"
 pub func MaxPayload(c: Client): int:
-    if c.p == null:
+    if _sock(c) == null:
         ret 0
     end
     ret _mgr_of(c)[0].max_payload
@@ -1734,7 +1742,7 @@ end
 @en "SetAuth"
 @fa "تنظیم احراز"
 pub func SetAuth(c: Client, auth_json: str):
-    if c.p == null:
+    if _sock(c) == null:
         ret
     end
     sp := _sock(c)
@@ -1744,7 +1752,7 @@ end
 @en "AuthOf"
 @fa "احراز"
 pub func AuthOf(c: Client): str:
-    if c.p == null:
+    if _sock(c) == null:
         ret ""
     end
     ret _sock(c)[0].auth
@@ -1753,7 +1761,7 @@ end
 @en "SetReconnection"
 @fa "تنظیم اتصال دوباره"
 pub func SetReconnection(m: Manager, enabled: bool):
-    if m.p == null:
+    if _mgr(m) == null:
         ret
     end
     mp := _mgr(m)
@@ -1763,7 +1771,7 @@ end
 @en "SetReconnectionAttempts"
 @fa "تنظیم شمار اتصال دوباره"
 pub func SetReconnectionAttempts(m: Manager, n: int):
-    if m.p == null:
+    if _mgr(m) == null:
         ret
     end
     mp := _mgr(m)
@@ -1773,7 +1781,7 @@ end
 @en "SetReconnectionDelay"
 @fa "تنظیم تاخیر دوباره"
 pub func SetReconnectionDelay(m: Manager, ms: int):
-    if m.p == null:
+    if _mgr(m) == null:
         ret
     end
     mp := _mgr(m)
@@ -1783,7 +1791,7 @@ end
 @en "SetReconnectionDelayMax"
 @fa "تنظیم بیشینه تاخیر"
 pub func SetReconnectionDelayMax(m: Manager, ms: int):
-    if m.p == null:
+    if _mgr(m) == null:
         ret
     end
     mp := _mgr(m)
@@ -1793,7 +1801,7 @@ end
 @en "SetRandomizationFactor"
 @fa "تنظیم ضریب تصادفی"
 pub func SetRandomizationFactor(m: Manager, percent: int):
-    if m.p == null:
+    if _mgr(m) == null:
         ret
     end
     mp := _mgr(m)
@@ -1803,7 +1811,7 @@ end
 @en "SetTimeout"
 @fa "تنظیم مهلت"
 pub func SetTimeout(m: Manager, ms: int):
-    if m.p == null:
+    if _mgr(m) == null:
         ret
     end
     mp := _mgr(m)
@@ -1813,7 +1821,7 @@ end
 @en "OptionsOf"
 @fa "گزینه‌های مدیر"
 pub func OptionsOf(m: Manager): Options:
-    if m.p == null:
+    if _mgr(m) == null:
         ret Options {}
     end
     ret _mgr(m)[0].opts
@@ -1823,7 +1831,7 @@ end
 @fa "سوکت‌ها"
 pub func Sockets(m: Manager): Vector<Client>:
     mut out := Vector {} as Vector<Client>
-    if m.p == null:
+    if _mgr(m) == null:
         ret out
     end
     mp := _mgr(m)
@@ -1836,7 +1844,7 @@ end
 @en "Open"
 @fa "باز کردن"
 pub func Open(m: Manager): bool:
-    if m.p == null:
+    if _mgr(m) == null:
         ret false
     end
     mp := _mgr(m)
@@ -1860,7 +1868,7 @@ end
 @en "IsOpen"
 @fa "باز است"
 pub func IsOpen(m: Manager): bool:
-    if m.p == null:
+    if _mgr(m) == null:
         ret false
     end
     ret _mgr(m)[0].state == ST_OPEN
@@ -1869,7 +1877,7 @@ end
 @en "ManagerError"
 @fa "خطای مدیر"
 pub func ManagerError(m: Manager): str:
-    if m.p == null:
+    if _mgr(m) == null:
         ret "no manager"
     end
     ret _mgr(m)[0].last_error
@@ -1878,7 +1886,7 @@ end
 @en "Refused"
 @fa "رد شده"
 pub func Refused(c: Client): bool:
-    if c.p == null:
+    if _sock(c) == null:
         ret false
     end
     ret _sock(c)[0].refused
@@ -1887,7 +1895,7 @@ end
 @en "RefusalReason"
 @fa "دلیل رد"
 pub func RefusalReason(c: Client): str:
-    if c.p == null:
+    if _sock(c) == null:
         ret ""
     end
     ret _sock(c)[0].refusal

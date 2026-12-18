@@ -7,6 +7,9 @@ include co "../sal_core.salam"
 include lg "../logger.salam"
 include i18 "../i18n.salam"
 include at "../ast.salam"
+include sm "../semantic/semantic.salam"
+include lp "../langpack.salam"
+include cc "../condcomp.salam"
 
 const LO_SHAPE_REPEAT := 6
 
@@ -47,11 +50,11 @@ end
 
 func lo_shape_is_comp(ex &: LoExpand, name: str): bool:
     each c in ex.comp_name:
-        if str.Equals(c, name):
+        if str.Equals(c, name) or lp.IdentEqual(c, name):
             ret true
         end
     end
-    ret false
+    ret sm.LayoutKnowsComponent(name)
 end
 
 func lo_shape_warn(ex &: LoExpand, file: str, line: int, col: int, help: str, msg: str):
@@ -98,6 +101,17 @@ func lo_shape_handler(ex &: LoExpand, a &: at.Ast, sh &: LoShape, nid: int):
     )
 end
 
+func lo_shape_marker(a &: at.Ast, nid: int): bool:
+    repeat at.ChildCount(a, nid) in i:
+        c := at.Get(a, at.Child(a, nid, i))
+        if c.kind == at.AST_LAYOUT_ATTR and
+            (str.Equals(c.name, "data salam meta") or str.Equals(c.name, "data-salam-meta")):
+            ret true
+        end
+    end
+    ret false
+end
+
 func lo_shape_walk(ex &: LoExpand, a &: at.Ast, nid: int, depth: int, sh &: LoShape):
     if nid == 0:
         ret
@@ -106,6 +120,9 @@ func lo_shape_walk(ex &: LoExpand, a &: at.Ast, nid: int, depth: int, sh &: LoSh
     mut d := depth
     if n.kind == at.AST_LAMBDA:
         lo_shape_handler(ex, a, sh, nid)
+        ret
+    end
+    if n.kind == at.AST_LAYOUT_ELEMENT and lo_shape_marker(a, nid):
         ret
     end
     if n.kind == at.AST_LAYOUT_ELEMENT:
@@ -307,7 +324,7 @@ func lo_shape_check(ex &: LoExpand, a &: at.Ast, lb: int):
         route := str.Contains(file, "/pages/") or str.StartsWith(file, "pages/")
         lo_shape_body(ex, a, d.name, file, did, d.a, route, sh)
     end
-    if lb != 0 and lo_shape_mine(g_lo_root_file):
+    if lb != 0 and not g_lo_fragment and lo_shape_mine(g_lo_root_file):
         lo_shape_body(ex, a, "page", g_lo_root_file, lb, lb, false, sh)
     end
     lo_shape_repeats(ex, sh)
@@ -318,4 +335,52 @@ pub func SetProjectLint(elements: int, depth: int, handler: int, props: int):
     g_lo_lint_depth = depth > 0 ? depth : 6
     g_lo_lint_handler = handler > 0 ? handler : 8
     g_lo_lint_props = props > 0 ? props : 8
+end
+
+pub func ProjectShapeFile(log: lg.Logger, pack: lp.Langpack, a &: at.Ast, prog: int, file: str, root: str, servers &: Vector<str>):
+    if prog == 0 or str.Len(root) == 0:
+        ret
+    end
+    mut ex := LoExpand {}
+    mut deftab := ex.cctab
+    cc.TableFree(deftab)
+    ex.log = log
+    ex.pack = pack
+    main_file := pth.PathNormalize(pth.PathJoin(root, "main.salam"))
+    saved := g_lo_root_file
+    g_lo_root_file = main_file
+    repeat at.ChildCount(a, prog) in i:
+        did := at.Child(a, prog, i)
+        d := at.Get(a, did)
+        if d.kind == at.AST_LAYOUT_COMPONENT and not d.synthetic:
+            ex.comp_name.Push(d.name)
+            ex.comp_def.Push(did)
+            ex.comp_dir.Push(pth.PathDir(file))
+            ex.comp_file.Push(file)
+            ex.comp_prog.Push(prog)
+            ex.comp_pub.Push(d.is_pub)
+            ex.comp_mother.Push(false)
+        end
+    end
+    mut lb := 0
+    if str.Equals(file, main_file):
+        lb = find_layout_block(a, prog)
+    end
+    mut known := Vector {} as Vector<str>
+    defer known.Free()
+    sm.LayoutKnownNames(known)
+    each kn in known:
+        ex.comp_name.Push(kn)
+    end
+    lo_shape_check(ex, a, lb)
+    lo_port_check(ex, a, prog)
+    lo_load_project(ex, a, prog, servers)
+    g_lo_root_file = saved
+    ex.comp_name.Free()
+    ex.comp_def.Free()
+    ex.comp_dir.Free()
+    ex.comp_file.Free()
+    ex.comp_prog.Free()
+    ex.comp_pub.Free()
+    ex.comp_mother.Free()
 end

@@ -21,6 +21,7 @@ import io
 import os
 import crypto
 import compress
+import net.internal.dnswire
 import net.udp
 import net.internal.rawsock
 
@@ -207,71 +208,32 @@ func _put_u16(b &: compress.ByteBuf, v: int):
     compress.BufPush(b, v & 255)
 end
 
-func _encode_name(b &: compress.ByteBuf, name: str):
-    if name.Len() == 0:
-        compress.BufPush(b, 0)
-        ret
+func _encode_name(b &: compress.ByteBuf, name: str): bool:
+    mut labels := str.Split(name, ".")
+    last := labels.Len() - 1
+    if last >= 0 and labels.Get(last).Len() == 0:
+        mem.Free(labels.Get(last) as void*)
+        labels.RemoveAt(last)
     end
-    labels := str.Split(name, ".")
-    mut i := 0
-    until i < labels.Len():
-        lbl := labels.Get(i)
-        compress.BufPush(b, lbl.Len())
-        compress.BufPushBytes(b, lbl as void*, lbl.Len())
-        i++
-    end
-    compress.BufPush(b, 0)
+    ok := dnswire.PutLabels(b, labels)
+    dnswire.FreeLabels(labels)
+    ret ok
 end
 
 func _decode_name(data: void*, n: int, start: int, out_consumed &: int): str:
-    mut labels := Vector {} as Vector<str>
-    mut pos := start
-    mut jumped := false
-    mut consumed := 0
-    mut safety := 0
-    mut done := false
-    until not done:
-        safety++
-        if safety > 128 or pos < 0 or pos >= n:
-            done = true
-            continue
+    mut next := 0
+    mut labels := dnswire.ReadLabels(data, n, start, next)
+    out_consumed = next < 0 ? 0 : next - start
+    mut sb := str.NewBuilder()
+    repeat labels.Len() in i:
+        if i > 0:
+            str.BufAppend(sb, ".")
         end
-        b0 := _ub(data, pos)
-        if (b0 & 192) == 192:
-            if pos + 1 >= n:
-                done = true
-                continue
-            end
-            b1 := _ub(data, pos + 1)
-            offset := ((b0 & 63) * 256) + b1
-            if not jumped:
-                consumed = (pos - start) + 2
-            end
-            jumped = true
-            pos = offset
-        else b0 == 0:
-            if not jumped:
-                consumed = (pos - start) + 1
-            end
-            done = true
-        else:
-            label_start := pos + 1
-            if label_start + b0 > n:
-                done = true
-                continue
-            end
-            labels.Push(_bytes_to_str((data as i64 + label_start) as void*, b0))
-            pos = label_start + b0
-        end
+        str.BufAppend(sb, labels.Get(i))
     end
-    out_consumed = consumed
-    mut name := ""
-    mut i := 0
-    until i < labels.Len():
-        if i > 0: name += "." end
-        name += labels.Get(i)
-        i++
-    end
+    dnswire.FreeLabels(labels)
+    name := str.BufStr(sb)
+    str.BufFree(sb)
     ret name
 end
 
@@ -332,6 +294,10 @@ func _decode_rr(data: void*, n: int, pos: int, out_next &: int): Record:
     mut rec := Record {}
     mut consumed := 0
     rec.name = _decode_name(data, n, pos, consumed)
+    if consumed <= 0:
+        out_next = 0
+        ret rec
+    end
     p := pos + consumed
     if p + 10 > n:
         out_next = n
@@ -339,8 +305,7 @@ func _decode_rr(data: void*, n: int, pos: int, out_next &: int): Record:
     end
     rec.rtype = (_ub(data, p) * 256) + _ub(data, p + 1)
     rec.rclass = (_ub(data, p + 2) * 256) + _ub(data, p + 3)
-    rec.ttl = (_ub(data, p + 4) * 16777216) + (_ub(data, p + 5) * 65536) +
-        (_ub(data, p + 6) * 256) + _ub(data, p + 7)
+    rec.ttl = dnswire.GetTTL(data, p + 4)
     rdlength := (_ub(data, p + 8) * 256) + _ub(data, p + 9)
     rdata_start := p + 10
 
@@ -447,7 +412,10 @@ pub func EncodeQuery(name: str, qtype: int, id: int): compress.ByteBuf:
     _put_u16(b, 0)
     _put_u16(b, 0)
     _put_u16(b, 0)
-    _encode_name(b, name)
+    if not _encode_name(b, name):
+        compress.BufReset(b)
+        ret b
+    end
     _put_u16(b, qtype)
     _put_u16(b, ClassIN)
     ret b
@@ -554,7 +522,9 @@ pub func QueryServer(server: str, name: str, qtype: int, timeout_ms: int): Messa
     udp.SetTimeout(sock, timeout_ms)
 
     id := _random_id()
-    q := EncodeQuery(name, qtype, id)
+    mut q := EncodeQuery(name, qtype, id)
+    defer compress.BufFree(q)
+    if q.len == 0: ret msg end
     sent := udp.SendBytes(sock, server, 53, q.data, q.len)
     if sent < 0: ret msg end
 

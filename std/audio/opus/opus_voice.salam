@@ -1,0 +1,824 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package opus
+
+const _LAST_LAG := 18
+const _HARMONIC_FADE := [32440, 31130]
+const _NOISE_FADE_VOICED := [31130, 26214]
+const _NOISE_FADE_PLAIN := [32440, 29491]
+
+struct _Voice:
+    pub fs: int = 0
+    pub api: int = 0
+    pub subframes: int = 0
+    pub subframe: int = 0
+    pub frame: int = 0
+    pub history: int = 0
+    pub order: int = 10
+    pub fresh: bool = true
+    pub prev_gain: int = 65536
+    pub last_gain: int = 0
+    pub last_lag: int = 0
+    pub last_type: int = 0
+    pub losses: int = 0
+    pub decoded: int = 0
+    pub frames: int = 0
+    pub has_lbrr: bool = false
+    pub coded_type: int = 0
+    pub coded_lag: int = 0
+    pub exc: int* = null
+    pub lpc: int* = null
+    pub past: int* = null
+    pub nlsf: int* = null
+    pub vad: int* = null
+    pub lbrr: int* = null
+    pub rs: _Resampler = _Resampler {}
+    pub kind: int = 0
+    pub offset: int = 0
+    pub interp: int = 4
+    pub lag: int = 0
+    pub contour: int = 0
+    pub period: int = 0
+    pub scale: int = 0
+    pub seed: int = 0
+    pub gains: int* = null
+    pub shape: int* = null
+    pub taps: int* = null
+    pub cng_exc: int* = null
+    pub cng_nlsf: int* = null
+    pub cng_state: int* = null
+    pub cng_gain: int = 0
+    pub cng_seed: int = 0
+    pub cng_fs: int = 0
+    pub plc_pitch: int = 0
+    pub plc_taps: int* = null
+    pub plc_lpc: int* = null
+    pub plc_lost: bool = false
+    pub plc_seed: int = 0
+    pub plc_noise: int = 0
+    pub plc_energy: int = 0
+    pub plc_shift: int = 0
+    pub plc_scale: int = 0
+    pub plc_gain0: int = 65536
+    pub plc_gain1: int = 65536
+    pub plc_fs: int = 0
+    pub plc_count: int = 2
+    pub plc_size: int = 20
+end
+
+struct _Frame:
+    pub pitch: int* = null
+    pub gains: int* = null
+    pub lpc: int* = null
+    pub ltp: int* = null
+    pub scale: int = 0
+    pub pulses: int* = null
+    pub sums: int* = null
+    pub shifts: int* = null
+    pub past: int* = null
+    pub wide: int* = null
+    pub state: int* = null
+    pub nlsf: int* = null
+    pub nlsf0: int* = null
+    pub conv: _Nlsf = _Nlsf {}
+end
+
+func _frame_alloc(f &: _Frame):
+    f.pitch = _ints(4)
+    f.gains = _ints(4)
+    f.lpc = _ints(32)
+    f.ltp = _ints(20)
+    f.pulses = _ints(336)
+    f.sums = _ints(20)
+    f.shifts = _ints(20)
+    f.past = _ints(320)
+    f.wide = _ints(640)
+    f.state = _ints(336)
+    f.nlsf = _ints(16)
+    f.nlsf0 = _ints(16)
+    _nlsf_alloc(f.conv)
+end
+
+func _frame_free(f &: _Frame):
+    _release_ints(f.pitch)
+    _release_ints(f.gains)
+    _release_ints(f.lpc)
+    _release_ints(f.ltp)
+    _release_ints(f.pulses)
+    _release_ints(f.sums)
+    _release_ints(f.shifts)
+    _release_ints(f.past)
+    _release_ints(f.wide)
+    _release_ints(f.state)
+    _release_ints(f.nlsf)
+    _release_ints(f.nlsf0)
+    _nlsf_free(f.conv)
+end
+
+func _voice_alloc(v &: _Voice):
+    v.exc = _ints(320)
+    v.lpc = _ints(16)
+    v.past = _ints(480)
+    v.nlsf = _ints(16)
+    v.vad = _ints(3)
+    v.lbrr = _ints(3)
+    v.gains = _ints(4)
+    v.shape = _ints(17)
+    v.taps = _ints(4)
+    v.cng_exc = _ints(320)
+    v.cng_nlsf = _ints(16)
+    v.cng_state = _ints(16)
+    v.plc_taps = _ints(5)
+    v.plc_lpc = _ints(16)
+    _resampler_alloc(v.rs)
+end
+
+func _voice_free(v &: _Voice):
+    _release_ints(v.exc)
+    _release_ints(v.lpc)
+    _release_ints(v.past)
+    _release_ints(v.nlsf)
+    _release_ints(v.vad)
+    _release_ints(v.lbrr)
+    _release_ints(v.gains)
+    _release_ints(v.shape)
+    _release_ints(v.taps)
+    _release_ints(v.cng_exc)
+    _release_ints(v.cng_nlsf)
+    _release_ints(v.cng_state)
+    _release_ints(v.plc_taps)
+    _release_ints(v.plc_lpc)
+    _resampler_free(v.rs)
+end
+
+func _cng_reset(v &: _Voice):
+    step := 32767 / (v.order + 1)
+    repeat v.order in i:
+        v.cng_nlsf[i] = step * (i + 1)
+    end
+    v.cng_gain = 0
+    v.cng_seed = 3176576
+end
+
+func _plc_reset(v &: _Voice):
+    v.plc_pitch = v.frame << 7
+    v.plc_gain0 = 65536
+    v.plc_gain1 = 65536
+    v.plc_size = 20
+    v.plc_count = 2
+end
+
+func _voice_reset(v &: _Voice):
+    v.fs = 0
+    v.api = 0
+    v.subframes = 0
+    v.subframe = 0
+    v.frame = 0
+    v.history = 0
+    v.order = 10
+    v.fresh = true
+    v.prev_gain = 65536
+    v.last_gain = 0
+    v.last_lag = 0
+    v.last_type = 0
+    v.losses = 0
+    v.decoded = 0
+    v.frames = 0
+    v.has_lbrr = false
+    v.coded_type = 0
+    v.coded_lag = 0
+    v.kind = 0
+    v.cng_fs = 0
+    v.plc_fs = 0
+    v.plc_lost = false
+    v.plc_seed = 0
+    v.plc_noise = 0
+    v.plc_energy = 0
+    v.plc_shift = 0
+    v.plc_scale = 0
+    _zero(v.exc, 0, 320)
+    _zero(v.lpc, 0, 16)
+    _zero(v.past, 0, 480)
+    _zero(v.nlsf, 0, 16)
+    _zero(v.vad, 0, 3)
+    _zero(v.lbrr, 0, 3)
+    _zero(v.cng_exc, 0, 320)
+    _zero(v.cng_state, 0, 16)
+    _zero(v.plc_taps, 0, 5)
+    _zero(v.plc_lpc, 0, 16)
+    _cng_reset(v)
+    _plc_reset(v)
+end
+
+func _voice_quiet(v &: _Voice):
+    v.fresh = true
+    v.last_lag = 100
+    v.last_gain = 10
+    v.last_type = 0
+    _zero(v.past, 0, 480)
+    _zero(v.lpc, 0, 16)
+end
+
+func _voice_rate(v &: _Voice, fs: int, api: int):
+    v.subframe = 5 * fs
+    if v.fs != fs or v.api != api:
+        _resampler_init(v.rs, fs * 1000, api, false)
+        v.api = api
+    end
+    if v.fs != fs:
+        v.history = 20 * fs
+        v.order = fs == 16 ? 16 : 10
+        _voice_quiet(v)
+        v.fs = fs
+    end
+    v.frame = v.subframes * v.subframe
+end
+
+func _voice_indices(v &: _Voice, f &: _Frame, ec &: _RangeCoder, active: bool, conditional: bool, scaled: bool):
+    mut ix := 0
+    if active:
+        ix = _ec_icdf(ec, _TYPE_ICDF, 0, 8) + 2
+    else:
+        ix = _ec_icdf(ec, _TYPE_QUIET_ICDF, 0, 8)
+    end
+    v.kind = ix >> 1
+    v.offset = ix & 1
+    if conditional:
+        v.gains[0] = _ec_icdf(ec, _DELTA_GAIN_ICDF, 0, 8)
+    else:
+        high := _ec_icdf(ec, _GAIN_ICDF, v.kind * 8, 8) << 3
+        v.gains[0] = high + _ec_icdf(ec, _UNIFORM8, 0, 8)
+    end
+    repeat 1 to v.subframes - 1 in i:
+        v.gains[i] = _ec_icdf(ec, _DELTA_GAIN_ICDF, 0, 8)
+    end
+    wide := v.order == 16
+    half := (v.kind >> 1) * 32
+    v.shape[0] = wide ? _ec_icdf(ec, _NLSF_ICDF_WB, half, 8) : _ec_icdf(ec, _NLSF_ICDF_NB, half, 8)
+    _nlsf_unpack(f.conv, v.shape[0], v.order)
+    repeat v.order in i:
+        at := f.conv.select[i]
+        mut r := wide ? _ec_icdf(ec, _NLSF_RES_ICDF_WB, at, 8) : _ec_icdf(ec, _NLSF_RES_ICDF_NB, at, 8)
+        if r == 0:
+            r -= _ec_icdf(ec, _NLSF_EXT_ICDF, 0, 8)
+        else r == 8:
+            r += _ec_icdf(ec, _NLSF_EXT_ICDF, 0, 8)
+        end
+        v.shape[i + 1] = r - 4
+    end
+    v.interp = v.subframes == 4 ? _ec_icdf(ec, _INTERP_ICDF, 0, 8) : 4
+    if v.kind == 2:
+        mut absolute := true
+        if conditional and v.coded_type == 2:
+            d := _ec_icdf(ec, _LAG_DELTA_ICDF, 0, 8)
+            if d > 0:
+                v.lag = v.coded_lag + d - 9
+                absolute = false
+            end
+        end
+        if absolute:
+            v.lag = _ec_icdf(ec, _LAG_ICDF, 0, 8) * (v.fs >> 1)
+            if v.fs == 16:
+                v.lag += _ec_icdf(ec, _UNIFORM8, 0, 8)
+            else v.fs == 12:
+                v.lag += _ec_icdf(ec, _UNIFORM6, 0, 8)
+            else:
+                v.lag += _ec_icdf(ec, _UNIFORM4, 0, 8)
+            end
+        end
+        v.coded_lag = v.lag
+        if v.fs == 8:
+            v.contour = v.subframes == 4 ? _ec_icdf(ec, _CONTOUR_NB_ICDF, 0, 8) : _ec_icdf(ec, _CONTOUR_10_NB_ICDF, 0, 8)
+        else:
+            v.contour = v.subframes == 4 ? _ec_icdf(ec, _CONTOUR_ICDF, 0, 8) : _ec_icdf(ec, _CONTOUR_10_ICDF, 0, 8)
+        end
+        v.period = _ec_icdf(ec, _LTP_PER_ICDF, 0, 8)
+        repeat v.subframes in k:
+            v.taps[k] = _ec_icdf(ec, _LTP_GAIN_ICDF, _LTP_GAIN_AT[v.period], 8)
+        end
+        v.scale = scaled ? _ec_icdf(ec, _LTP_SCALE_ICDF, 0, 8) : 0
+    end
+    v.coded_type = v.kind
+    v.seed = _ec_icdf(ec, _UNIFORM4, 0, 8)
+end
+
+func _split_pulses(ec &: _RangeCoder, p: int*, at: int, size: int, total: int):
+    if size == 1:
+        p[at] = total
+        ret
+    end
+    half := size >> 1
+    mut first := 0
+    if total > 0:
+        row := _SHELL_AT[total]
+        if size == 16:
+            first = _ec_icdf(ec, _SHELL3, row, 8)
+        else size == 8:
+            first = _ec_icdf(ec, _SHELL2, row, 8)
+        else size == 4:
+            first = _ec_icdf(ec, _SHELL1, row, 8)
+        else:
+            first = _ec_icdf(ec, _SHELL0, row, 8)
+        end
+    end
+    _split_pulses(ec, p, at, half, first)
+    _split_pulses(ec, p, at + half, half, total - first)
+end
+
+func _voice_pulses(f &: _Frame, ec &: _RangeCoder, kind: int, offset: int, length: int):
+    level := _ec_icdf(ec, _RATE_ICDF, (kind >> 1) * 9, 8)
+    blocks := (length + 15) >> 4
+    repeat blocks in i:
+        mut shifts := 0
+        mut sum := _ec_icdf(ec, _PULSES_ICDF, level * 18, 8)
+        until sum == 17:
+            shifts++
+            sum = _ec_icdf(ec, _PULSES_ICDF, 162 + (shifts == 10 ? 1 : 0), 8)
+        end
+        f.sums[i] = sum
+        f.shifts[i] = shifts
+    end
+    repeat blocks in i:
+        _split_pulses(ec, f.pulses, i * 16, 16, f.sums[i])
+    end
+    repeat blocks in i:
+        shifts := f.shifts[i]
+        if shifts > 0:
+            repeat 16 in k:
+                mut q := f.pulses[i * 16 + k]
+                repeat shifts:
+                    q = (q << 1) + _ec_icdf(ec, _LSB_ICDF, 0, 8)
+                end
+                f.pulses[i * 16 + k] = q
+            end
+        end
+    end
+    row := 7 * (offset + 2 * kind)
+    repeat blocks in i:
+        sum := f.sums[i]
+        if sum > 0 or f.shifts[i] > 0:
+            p := _SIGN_ICDF[row + _imin(sum, 6)]
+            repeat 16 in k:
+                at := i * 16 + k
+                if f.pulses[at] > 0 and not _ec_split(ec, p):
+                    f.pulses[at] = -f.pulses[at]
+                end
+            end
+        end
+    end
+end
+
+func _voice_gains(v &: _Voice, f &: _Frame, conditional: bool):
+    mut g := v.last_gain
+    repeat v.subframes in k:
+        if k == 0 and not conditional:
+            g = _imax(v.gains[0], g - 16)
+        else:
+            step := v.gains[k] - 4
+            limit := 8 + g
+            g += step > limit ? 2 * step - limit : step
+        end
+        g = _iclamp(g, 0, 63)
+        f.gains[k] = _log_to_linear(_imin(_mulwb(1907825, g) + 2090, 3967))
+    end
+    v.last_gain = g
+end
+
+func _voice_lags(v &: _Voice, f &: _Frame):
+    lo := 2 * v.fs
+    hi := _LAST_LAG * v.fs
+    repeat v.subframes in k:
+        mut d := 0
+        if v.fs == 8:
+            d = v.subframes == 4 ? _LAG_CB2[k * 11 + v.contour] : _LAG_CB2_10[k * 3 + v.contour]
+        else:
+            d = v.subframes == 4 ? _LAG_CB3[k * 34 + v.contour] : _LAG_CB3_10[k * 12 + v.contour]
+        end
+        f.pitch[k] = _iclamp(lo + v.lag + d, lo, hi)
+    end
+end
+
+func _voice_parameters(v &: _Voice, f &: _Frame, conditional: bool):
+    n := v.order
+    _voice_gains(v, f, conditional)
+    _nlsf_decode(f.conv, f.nlsf, v.shape, n)
+    _nlsf_to_lpc(f.conv, f.lpc, 16, f.nlsf, n)
+    if v.fresh:
+        v.interp = 4
+    end
+    if v.interp < 4:
+        repeat n in i:
+            f.nlsf0[i] = v.nlsf[i] + ((v.interp * (f.nlsf[i] - v.nlsf[i])) >> 2)
+        end
+        _nlsf_to_lpc(f.conv, f.lpc, 0, f.nlsf0, n)
+    else:
+        _copy(f.lpc, 0, f.lpc, 16, n)
+    end
+    _copy(v.nlsf, 0, f.nlsf, 0, n)
+    if v.losses > 0:
+        _widen(f.lpc, 0, n, 63570)
+        _widen(f.lpc, 16, n, 63570)
+    end
+    if v.kind == 2:
+        _voice_lags(v, f)
+        base := v.period == 0 ? 0 : (v.period == 1 ? 40 : 120)
+        repeat v.subframes in k:
+            repeat 5 in i:
+                f.ltp[k * 5 + i] = _LTP_VQ[base + v.taps[k] * 5 + i] << 7
+            end
+        end
+        f.scale = _LTP_SCALE[v.scale]
+    else:
+        _zero(f.pitch, 0, 4)
+        _zero(f.ltp, 0, 20)
+        v.period = 0
+        f.scale = 0
+    end
+end
+
+func _voice_excite(v &: _Voice, f &: _Frame):
+    offset := _QUANT_OFFSET[(v.kind >> 1) * 2 + v.offset] << 4
+    mut seed := v.seed
+    repeat v.frame in i:
+        seed = _rand(seed)
+        p := f.pulses[i]
+        mut e := _shl(p, 14)
+        if p > 0:
+            e -= 1280
+        else p < 0:
+            e += 1280
+        end
+        e += offset
+        v.exc[i] = seed < 0 ? -e : e
+        seed = _add(seed, p)
+    end
+end
+
+func _analysis(out: int*, src: int*, from: int, start: int, stop: int, coef: int*, at: int, order: int):
+    _zero(out, start, order)
+    mut i := start + order
+    until i < stop:
+        p := from + i
+        mut s := 0
+        repeat order in j:
+            s = _add(s, src[p - 1 - j] * coef[at + j])
+        end
+        out[i] = _sat16(_round_shift(_sub(src[p] << 12, s), 12))
+        i++
+    end
+end
+
+func _predict(state: int*, at: int, coef: int*, from: int, order: int): int:
+    mut s := order >> 1
+    repeat order in j:
+        s = _macwb(s, state[at - 1 - j], coef[from + j])
+    end
+    ret s
+end
+
+func _tap_filter(wide: int*, at: int, taps: int*, from: int): int:
+    mut s := _macwb(2, wide[at], taps[from])
+    s = _macwb(s, wide[at - 1], taps[from + 1])
+    s = _macwb(s, wide[at - 2], taps[from + 2])
+    s = _macwb(s, wide[at - 3], taps[from + 3])
+    ret _macwb(s, wide[at - 4], taps[from + 4])
+end
+
+func _voice_core(v &: _Voice, f &: _Frame, out: int*, dst: int):
+    _voice_excite(v, f)
+    n := v.order
+    size := v.subframe
+    state := f.state
+    _copy(state, 0, v.lpc, 0, 16)
+    mut pos := v.history
+    repeat v.subframes in k:
+        coef := (k >> 1) * 16
+        gain := f.gains[k]
+        mut inv := _inverse(gain, 47)
+        mut adjust := 65536
+        if gain != v.prev_gain:
+            adjust = _divide(v.prev_gain, gain, 16)
+            repeat 16 in i:
+                state[i] = _mulww(adjust, state[i])
+            end
+        end
+        v.prev_gain = gain
+        mut voiced := v.kind == 2
+        if v.losses > 0 and v.last_type == 2 and not voiced and k < 2:
+            _zero(f.ltp, k * 5, 5)
+            f.ltp[k * 5 + 2] = 4096
+            voiced = true
+            f.pitch[k] = v.last_lag
+        end
+        base := k * size
+        if voiced:
+            lag := f.pitch[k]
+            if k == 0 or (k == 2 and v.interp < 4):
+                start := v.history - lag - n - 2
+                if k == 2:
+                    _copy(v.past, v.history, out, dst, 2 * size)
+                end
+                _analysis(f.past, v.past, base, start, v.history, f.lpc, coef, n)
+                if k == 0:
+                    inv = _shl(_mulwb(inv, f.scale), 2)
+                end
+                repeat lag + 2 in i:
+                    f.wide[pos - i - 1] = _mulwb(inv, f.past[v.history - i - 1])
+                end
+            else adjust != 65536:
+                repeat lag + 2 in i:
+                    f.wide[pos - i - 1] = _mulww(adjust, f.wide[pos - i - 1])
+                end
+            end
+            repeat size in i:
+                p := _tap_filter(f.wide, pos - lag + 2, f.ltp, k * 5)
+                r := _add(v.exc[base + i], _shl(p, 1))
+                f.wide[pos] = _shl(r, 1)
+                state[16 + i] = r
+                pos++
+            end
+        else:
+            _copy(state, 16, v.exc, base, size)
+        end
+        scale := gain >> 6
+        repeat size in i:
+            s := _add_sat(state[16 + i], _shl_sat(_predict(state, 16 + i, f.lpc, coef, n), 4))
+            state[16 + i] = s
+            out[dst + base + i] = _sat16(_round_shift(_mulww(s, scale), 8))
+        end
+        _copy(state, 0, state, size, 16)
+    end
+    _copy(v.lpc, 0, state, 0, 16)
+end
+
+func _plc_update(v &: _Voice, f &: _Frame):
+    v.last_type = v.kind
+    mut best := 0
+    _zero(v.plc_taps, 0, 5)
+    if v.kind == 2:
+        last := f.pitch[v.subframes - 1]
+        mut j := 0
+        until j < v.subframes and j * v.subframe < last:
+            k := v.subframes - 1 - j
+            mut sum := 0
+            repeat 5 in i:
+                sum += f.ltp[k * 5 + i]
+            end
+            if sum > best:
+                best = sum
+                v.plc_pitch = f.pitch[k] << 8
+            end
+            j++
+        end
+        mut tap := best
+        if best < 11469:
+            tap = (best * _short(11744256 / _imax(best, 1))) >> 10
+        else best > 15565:
+            tap = (best * _short(255016960 / best)) >> 14
+        end
+        v.plc_taps[2] = _short(tap)
+    else:
+        v.plc_pitch = (v.fs * 18) << 8
+    end
+    _copy(v.plc_lpc, 0, f.lpc, 16, v.order)
+    v.plc_scale = f.scale
+    v.plc_gain0 = f.gains[v.subframes - 2]
+    v.plc_gain1 = f.gains[v.subframes - 1]
+    v.plc_size = v.subframe
+    v.plc_count = v.subframes
+end
+
+func _plc_source(v &: _Voice, f &: _Frame): int:
+    size := v.subframe
+    repeat 2 in k:
+        gain := (k == 0 ? v.plc_gain0 : v.plc_gain1) >> 6
+        from := (k + v.subframes - 2) * size
+        repeat size in i:
+            f.past[k * size + i] = _sat16(_mulww(v.exc[from + i], gain) >> 8)
+        end
+    end
+    s1 := _energy_scale(f.past, 0, size)
+    s2 := _energy_scale(f.past, size, size)
+    e1 := _energy_shift(f.past, 0, size, s1) as int
+    e2 := _energy_shift(f.past, size, size, s2) as int
+    count := (e1 >> s2) < (e2 >> s1) ? v.plc_count - 1 : v.plc_count
+    ret _imax(0, count * v.plc_size - 128)
+end
+
+func _plc_noise_gain(v &: _Voice, f &: _Frame, gain: int): int:
+    inv := _lpc_gain(f.conv, v.plc_lpc, 0, v.order)
+    scale := _imax(4194304, _imin(134217728, inv)) << 3
+    ret _mulwb(scale, gain) >> 14
+end
+
+func _plc_conceal(v &: _Voice, f &: _Frame, out: int*, dst: int):
+    n := v.order
+    if v.fresh:
+        _zero(v.plc_lpc, 0, 16)
+    end
+    source := _plc_source(v, f)
+    step := _imin(1, v.losses)
+    harmonic := _HARMONIC_FADE[step]
+    mut fade := v.last_type == 2 ? _NOISE_FADE_VOICED[step] : _NOISE_FADE_PLAIN[step]
+    _widen(v.plc_lpc, 0, n, 64881)
+    mut noise := v.plc_noise
+    if v.losses == 0:
+        noise = 16384
+        if v.last_type == 2:
+            repeat 5 in i:
+                noise -= v.plc_taps[i]
+            end
+            noise = _imax(3277, _short(noise))
+            noise = (noise * v.plc_scale) >> 14
+        else:
+            fade = _plc_noise_gain(v, f, fade)
+        end
+    end
+    mut seed := v.plc_seed
+    mut lag := _round_shift(v.plc_pitch, 8)
+    mut pos := v.history
+    start := v.history - lag - n - 2
+    _analysis(f.past, v.past, 0, start, v.history, v.plc_lpc, 0, n)
+    inv := _imin(_inverse(v.plc_gain1, 46), 1073741823)
+    mut i := start + n
+    until i < v.history:
+        f.wide[i] = _mulwb(inv, f.past[i])
+        i++
+    end
+    repeat v.subframes:
+        repeat v.subframe:
+            p := _tap_filter(f.wide, pos - lag + 2, v.plc_taps, 0)
+            seed = _rand(seed)
+            f.wide[pos] = _shl(_macwb(p, v.exc[source + ((seed >> 25) & 127)], noise), 2)
+            pos++
+        end
+        repeat 5 in j:
+            v.plc_taps[j] = (harmonic * v.plc_taps[j]) >> 15
+        end
+        if v.kind != 0:
+            noise = (noise * _short(fade)) >> 15
+        end
+        v.plc_pitch = _imin(_macwb(v.plc_pitch, v.plc_pitch, 655), (18 * v.fs) << 8)
+        lag = _round_shift(v.plc_pitch, 8)
+    end
+    base := v.history - 16
+    _copy(f.wide, base, v.lpc, 0, 16)
+    gain := v.plc_gain1 >> 6
+    repeat v.frame in j:
+        at := v.history + j
+        f.wide[at] = _add_sat(f.wide[at], _shl_sat(_predict(f.wide, at, v.plc_lpc, 0, n), 4))
+        out[dst + j] = _sat16(_round_shift(_mulww(f.wide[at], gain), 8))
+    end
+    _copy(v.lpc, 0, f.wide, base + v.frame, 16)
+    v.plc_seed = seed
+    v.plc_noise = noise
+    repeat 4 in j:
+        f.pitch[j] = lag
+    end
+end
+
+func _plc_glue(v &: _Voice, out: int*, dst: int):
+    n := v.frame
+    if v.losses > 0:
+        v.plc_shift = _energy_scale(out, dst, n)
+        v.plc_energy = _energy_shift(out, dst, n, v.plc_shift) as int
+        v.plc_lost = true
+        ret
+    end
+    if v.plc_lost:
+        shift := _energy_scale(out, dst, n)
+        mut energy := _energy_shift(out, dst, n, shift) as int
+        if shift > v.plc_shift:
+            v.plc_energy >>= (shift - v.plc_shift)
+        else shift < v.plc_shift:
+            energy >>= (v.plc_shift - shift)
+        end
+        if energy > v.plc_energy:
+            lz := _clz(v.plc_energy) - 1
+            v.plc_energy = _shl(v.plc_energy, lz)
+            energy >>= _imax(24 - lz, 0)
+            mut gain := _sqrt_approx(v.plc_energy / _imax(energy, 1)) << 4
+            slope := ((65536 - gain) / n) << 2
+            repeat n in i:
+                out[dst + i] = _mulwb(gain, out[dst + i])
+                gain += slope
+                if gain > 65536:
+                    break
+                end
+            end
+        end
+        v.plc_lost = false
+    end
+end
+
+func _cng_learn(v &: _Voice, f &: _Frame):
+    repeat v.order in i:
+        v.cng_nlsf[i] += _mulwb(v.nlsf[i] - v.cng_nlsf[i], 16348)
+    end
+    mut top := 0
+    mut pick := 0
+    repeat v.subframes in i:
+        if f.gains[i] > top:
+            top = f.gains[i]
+            pick = i
+        end
+    end
+    size := v.subframe
+    repeat (v.subframes - 1) * size - 1 to 0 in i:
+        v.cng_exc[size + i] = v.cng_exc[i]
+    end
+    _copy(v.cng_exc, 0, v.exc, pick * size, size)
+    repeat v.subframes in i:
+        v.cng_gain += _mulwb(_sub(f.gains[i], v.cng_gain), 4634)
+    end
+end
+
+func _cng_gain(v &: _Voice): int:
+    g := _mulww(v.plc_noise, v.plc_gain1)
+    if g >= 2097152 or v.cng_gain > 8388608:
+        a := (g >> 16) * (g >> 16)
+        b := (v.cng_gain >> 16) * (v.cng_gain >> 16)
+        ret _shl(_sqrt_approx(_sub(b, _shl(a, 5))), 16) >> 6
+    end
+    d := _sub(_mulww(v.cng_gain, v.cng_gain), _shl(_mulww(g, g), 5))
+    ret _shl(_sqrt_approx(d), 8) >> 6
+end
+
+func _cng_run(v &: _Voice, f &: _Frame, out: int*, dst: int):
+    if v.fs != v.cng_fs:
+        _cng_reset(v)
+        v.cng_fs = v.fs
+    end
+    if v.losses == 0:
+        if v.last_type == 0:
+            _cng_learn(v, f)
+        end
+        _zero(v.cng_state, 0, v.order)
+        ret
+    end
+    gain := _cng_gain(v)
+    n := v.frame
+    mut mask := 255
+    until mask > n:
+        mask >>= 1
+    end
+    s := f.state
+    mut seed := v.cng_seed
+    repeat n in i:
+        seed = _rand(seed)
+        s[16 + i] = v.cng_exc[(seed >> 24) & mask]
+    end
+    v.cng_seed = seed
+    _nlsf_to_lpc(f.conv, f.lpc, 0, v.cng_nlsf, v.order)
+    _copy(s, 0, v.cng_state, 0, 16)
+    repeat n in i:
+        at := 16 + i
+        s[at] = _add_sat(s[at], _shl_sat(_predict(s, at, f.lpc, 0, v.order), 4))
+        out[dst + i] = _sat16(out[dst + i] + _sat16(_round_shift(_mulww(s[at], gain), 8)))
+    end
+    _copy(v.cng_state, 0, s, n, 16)
+end
+
+func _plc_check(v &: _Voice):
+    if v.fs != v.plc_fs:
+        _plc_reset(v)
+        v.plc_fs = v.fs
+    end
+end
+
+func _voice_frame(v &: _Voice, f &: _Frame, ec &: _RangeCoder, present: bool, lbrr: bool, coding: int, out: int*, dst: int):
+    f.scale = 0
+    if present:
+        active := lbrr or v.vad[v.decoded] != 0
+        _voice_indices(v, f, ec, active, coding == 2, coding == 0)
+        _voice_pulses(f, ec, v.kind, v.offset, v.frame)
+        _voice_parameters(v, f, coding == 2)
+        _voice_core(v, f, out, dst)
+        _plc_check(v)
+        _plc_update(v, f)
+        v.losses = 0
+        v.fresh = false
+    else:
+        v.kind = v.last_type
+        _plc_check(v)
+        _plc_conceal(v, f, out, dst)
+        v.losses++
+    end
+    keep := v.history - v.frame
+    _copy(v.past, 0, v.past, v.frame, keep)
+    _copy(v.past, keep, out, dst, v.frame)
+    _cng_run(v, f, out, dst)
+    _plc_glue(v, out, dst)
+    v.last_lag = f.pitch[v.subframes - 1]
+end

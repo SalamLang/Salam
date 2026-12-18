@@ -45,6 +45,10 @@ const user = (id) => ({ id, is_bot: false, first_name: `Dev${id}`, username: `d$
 const press = (id, data) => inject({ callback_query: { id: `cb${Math.random()}`, from: user(id), data, message: { message_id: 1, chat: { id, type: "private" } } } });
 const say = (id, text, message_id = 1) => inject({ message: { message_id, from: user(id), chat: { id, type: "private" }, text } });
 const textsTo = (calls, chat) => calls.filter((c) => ["sendMessage", "editMessageText"].includes(c.method) && String(c.args.chat_id) === String(chat)).map((c) => c.args.text);
+const sandboxCall = async (marker) => {
+  const calls = await (await fetch(`${SANDBOX}/_calls`)).json();
+  return calls.filter((c) => String(c.cmd ?? "").includes(marker)).at(-1);
+};
 
 async function ask(token, chat, text) {
   const sent = await api("POST", `/chats/${chat}/messages`, token, { text });
@@ -177,6 +181,24 @@ async function main() {
   check("browser opens a page in the sandbox and the screenshot reaches the model", /Mock page/.test(r.body ?? "") && /images=1/.test(r.body ?? ""), r);
   r = await ask(token, chat, 'tool: docker {"args": ["ps"]}');
   check("desktop-only tools are refused", /only available in Salam Agent/.test(r.body ?? ""), r);
+  r = await ask(token, chat, 'tool: save_memory {"title": "Build steps", "description": "How to build this project", "content": "Run salam build main.salam first.", "slug": "build-steps"}');
+  check("save_memory works in a cloud session", /ok Saved \.salam-agent\/memory\/build-steps\.md/.test(r.body ?? ""), r);
+  r = await ask(token, chat, 'tool: read_file {"path": ".salam-agent/memory/build-steps.md"}');
+  check("a saved memory is a readable file in the sandbox", /Build steps/.test(r.body ?? "") && /salam build/.test(r.body ?? ""), r);
+  const chatMem = await api("GET", `/chats/${chat}/memory`, token);
+  check("a saved memory is kept on the server for later conversations", chatMem.json?.memories?.some((m) => m.slug === "build-steps" && /salam build/.test(m.body ?? "")), chatMem.json);
+  r = await ask(token, chat, 'tool: save_memory {"title": "Build steps v2", "description": "How to build this project", "content": "Run salam test first.", "slug": "build-steps"}');
+  check("save_memory updates with the same slug", /ok Saved \.salam-agent\/memory\/build-steps\.md/.test(r.body ?? ""), r);
+  const chatMem2 = await api("GET", `/chats/${chat}/memory`, token);
+  check("the updated memory replaces the old one instead of duplicating it", chatMem2.json?.memories?.filter((m) => m.slug === "build-steps").length === 1 && /salam test first/.test(chatMem2.json.memories.find((m) => m.slug === "build-steps").body ?? ""), chatMem2.json);
+  r = await ask(token, chat, 'tool: save_memory {"title": "", "content": ""}');
+  check("save_memory requires a title and content", /error .*required/.test(r.body ?? ""), r);
+  r = await ask(token, chat, 'tool: forget_memory {"slug": "build-steps"}');
+  check("forget_memory works in a cloud session", /ok Forgot \.salam-agent\/memory\/build-steps\.md/.test(r.body ?? ""), r);
+  const chatMem3 = await api("GET", `/chats/${chat}/memory`, token);
+  check("a forgotten memory is gone from the server", !(chatMem3.json?.memories ?? []).some((m) => m.slug === "build-steps"), chatMem3.json);
+  r = await ask(token, chat, 'tool: forget_memory {"slug": "build-steps"}');
+  check("forgetting a missing memory says so", /error .*does not exist/.test(r.body ?? ""), r);
 
   const detail = await api("GET", `/chats/${chat}`, token);
   const calls = detail.json?.calls ?? [];
@@ -370,6 +392,50 @@ async function main() {
   await api("DELETE", `/mcp-servers/${followed.json.id}`, token);
   const away = await api("POST", "/mcp-servers", token, { name: "away", url: `${custom}-away`, token: "custom_validtoken0123456789" });
   check("the token does not follow a redirect to another host", away.res.status === 400 && away.json.error === "connect", away.json);
+
+  const unlimitedMark = `mem-unlimited-${Date.now()}`;
+  r = await ask(token, chat, `tool: shell {"command": "echo ${unlimitedMark}"}`);
+  const unlimitedCall = await sandboxCall(unlimitedMark);
+  check(
+    "the unlimited plan gets 5 GB of RAM and disk",
+    unlimitedCall?.memory === "5g" && unlimitedCall?.disk === "5g",
+    unlimitedCall,
+  );
+
+  const tierEmail = `cloud-mem-${Date.now()}@test.ir`;
+  const tierReg = await api("POST", "/auth/register", null, { name: "RAM Tiers", email: tierEmail, password: "password123" });
+  const tierToken = tierReg.json?.token;
+  const tierCreated = await api("POST", "/chats", tierToken, { cloud: true });
+  const tierChat = tierCreated.json?.chat?.id;
+  const checkTier = async (plan, want, grant) => {
+    if (grant) {
+      const g = await api("POST", "/admin/subscriptions", adminToken, { email: tierEmail, plan, note: "memory tier" });
+      check(`grant ${plan} for the memory test`, g.res.status === 201, g.json);
+    }
+    const mark = `mem-${plan}-${Date.now()}`;
+    const answer = await ask(tierToken, tierChat, `tool: shell {"command": "echo ${mark}"}`);
+    const call = await sandboxCall(mark);
+    check(
+      `${plan} plan sessions get ${want} of RAM and disk`,
+      call?.memory === want && call?.disk === want,
+      { memory: call?.memory, disk: call?.disk, answer: answer?.error ?? String(answer?.body ?? "").slice(0, 160) },
+    );
+  };
+  await checkTier("free", "1g", false);
+  await checkTier("trial", "2g", true);
+  await checkTier("plus", "3g", true);
+  await checkTier("pro", "4g", true);
+  await checkTier("unlimited", "5g", true);
+
+  // An admin-created plan has its own id, so it hits no fixed tier above: an
+  // uncapped one must get the full 5g and a capped two-session one 3g, never
+  // the free 1g fallback.
+  const farewell = await api("POST", "/admin/plans", adminToken, { id: "farewell3", name: "خداحافظ ۳", price: 1000, days: 30, parallel: 3, enabled: true });
+  check("create the uncapped custom farewell3 plan for the tier test", farewell.res.status === 201, farewell.json);
+  await checkTier("farewell3", "5g", true);
+  const teamcap = await api("POST", "/admin/plans", adminToken, { id: "teamcap", name: "تیمی", price: 1000, days: 30, parallel: 2, chat_daily: 100, enabled: true });
+  check("create the capped custom teamcap plan for the tier test", teamcap.res.status === 201, teamcap.json);
+  await checkTier("teamcap", "3g", true);
 
   const deleted = await api("DELETE", `/chats/${chat}`, token);
   check("deleting a chat works", deleted.res.status === 200);

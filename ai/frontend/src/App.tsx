@@ -1022,6 +1022,30 @@ export function App() {
     }
   };
 
+  const leaveProject = async (project: Project) => {
+    if (!user) return;
+    if (!(await confirmDialog({
+      title: t("ترک پروژه", "Leave project"),
+      subject: project.name,
+      message: t(
+        "از این پروژه خارج می‌شوید و گفت‌وگوهای مشترک آن دیگر برایتان نمایش داده نمی‌شوند. گفت‌وگوهایی که خودتان ساخته‌اید در «سایر گفت‌وگوها» می‌مانند.",
+        "You will leave this project and its shared chats will no longer be shown to you. Chats you created yourself stay in Others.",
+      ),
+      confirmLabel: t("ترک پروژه", "Leave project"),
+    }))) return;
+    try {
+      await api.removeProjectMember(project.id, user.id);
+      setProjects((ps) => ps.filter((p) => p.id !== project.id));
+      setChats((cs) => cs.flatMap((c) =>
+        c.project_id !== project.id ? [c] : c.mine !== false ? [{ ...c, project_id: undefined }] : [],
+      ));
+      if (projectScope === project.id) navigate("/");
+      refreshProjects();
+    } catch (e) {
+      if (e instanceof ApiError) notify(e.message);
+    }
+  };
+
   const moveChatTo = async (id: string, projectId: string) => {
     try {
       await api.moveChat(id, projectId);
@@ -1187,8 +1211,9 @@ export function App() {
                 chats={sidebarChats}
                 onOpenChat={(id, pid) => openChat(id, false, pid)}
                 onNewChat={() => openChat(null, false, activeProject.id)}
-                onEdit={() => setProjectDialog({ mode: "edit", project: activeProject })}
-                onDelete={() => removeProject(activeProject)}
+                onEdit={activeProject.role !== "member" ? () => setProjectDialog({ mode: "edit", project: activeProject }) : undefined}
+                onDelete={activeProject.role !== "member" ? () => removeProject(activeProject) : undefined}
+                onLeave={activeProject.role === "member" ? () => leaveProject(activeProject) : undefined}
                 onRenameChat={rename}
                 onDeleteChat={remove}
               />

@@ -1,0 +1,361 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package vp8
+
+import mem
+
+func _vp8_tokens_mb(st &: _Vp8State, tb &: _Vp8Br, mx: int, q: int, whole: bool):
+    c := st.coeffs
+    pr := st.probs
+    dq := st.dq
+    top := st.top_nz
+    left := st.left_nz
+    tn := mx * 9
+    mut first := 0
+    mut kind := 3
+    mut tokens := 0
+    if whole:
+        nz := _vp8_coeffs(
+            tb, pr, 1, (top[tn + 8] as int) + left[8], dq[q + 2], dq[q + 3], 0, st.dcs, 0
+        )
+        flag := nz > 0 ? 1 : 0
+        top[tn + 8] = flag as u8
+        left[8] = flag
+        if nz > 0:
+            _vp8_walsh(st.dcs, c)
+            repeat 16 in i:
+                st.dcs[i] = 0
+            end
+            tokens = 1
+        end
+        first = 1
+        kind = 0
+    end
+    mut seen := false
+    repeat 24 in b:
+        luma := b < 16
+        x := luma ? b & 3 : 4 + ((b - 16) >> 2) * 2 + (b & 1)
+        y := luma ? b >> 2 : 4 + ((b - 16) >> 2) * 2 + ((b >> 1) & 1)
+        start := luma ? first : 0
+        nz := _vp8_coeffs(
+            tb,
+            pr,
+            luma ? kind : 2,
+            (top[tn + x] as int) + left[y],
+            dq[luma ? q : q + 4],
+            dq[luma ? q + 1 : q + 5],
+            start,
+            c,
+            b * 16
+        )
+        flag := nz > start ? 1 : 0
+        top[tn + x] = flag as u8
+        left[y] = flag
+        st.eobs[b] = nz
+        tokens |= flag
+        if nz > 1 or c[b * 16] != 0:
+            seen = true
+        end
+    end
+    st.any = st.still ? seen : tokens == 1
+end
+
+func _vp8_add(st &: _Vp8State, b: int, d: int, ss: int):
+    c := st.coeffs
+    if st.eobs[b] > 1:
+        _vp8_idct(c, b * 16, st.frame, d, ss)
+        repeat 16 in i:
+            c[b * 16 + i] = 0
+        end
+    else c[b * 16] != 0:
+        _vp8_add_dc(st.frame, d, ss, c[b * 16])
+        c[b * 16] = 0
+    end
+end
+
+func _vp8_intra_small(st &: _Vp8State, y0: int, residual: bool):
+    f := st.frame
+    ys := st.ys
+    above := y0 - ys + 16
+    repeat 3 in r:
+        repeat 4 in i:
+            f[above + (r + 1) * 4 * ys + i] = f[above + i]
+        end
+    end
+    repeat 16 in b:
+        d := y0 + (b & 3) * 4 + (b >> 2) * 4 * ys
+        _vp8_pred4(f, d, ys, st.small[b])
+        if residual:
+            _vp8_add(st, b, d, ys)
+        end
+    end
+end
+
+func _vp8_build_mb(st &: _Vp8State, mx: int, my: int, at: int):
+    mode := st.modes[at] as int
+    ref := st.refs[at] as int
+    y0 := st.yat + my * 16 * st.ys + mx * 16
+    c0 := my * 8 * st.cs + mx * 8
+    if ref == 0:
+        edge := _vp8_edge_mode(st.chroma, mx, my)
+        _vp8_pred(st.frame, st.uat + c0, st.cs, 8, edge)
+        _vp8_pred(st.frame, st.vat + c0, st.cs, 8, edge)
+        if mode == _VP8_INTRA4:
+            _vp8_intra_small(st, y0, not st.skip)
+        else:
+            _vp8_pred(st.frame, y0, st.ys, 16, _vp8_edge_mode(mode, mx, my))
+        end
+    else:
+        from := ref == 1 ? st.last : (ref == 2 ? st.golden : st.alt)
+        _vp8_inter_mb(st, mx, my, _vp8_buffer(st, from), mode, at)
+    end
+    if st.skip:
+        ret
+    end
+    if mode != _VP8_INTRA4:
+        repeat 16 in b:
+            _vp8_add(st, b, y0 + (b & 3) * 4 + (b >> 2) * 4 * st.ys, st.ys)
+        end
+    end
+    repeat 4 in b:
+        d := c0 + (b & 1) * 4 + (b >> 1) * 4 * st.cs
+        _vp8_add(st, 16 + b, st.uat + d, st.cs)
+        _vp8_add(st, 20 + b, st.vat + d, st.cs)
+    end
+end
+
+func _vp8_row_end(st &: _Vp8State, my: int):
+    at := st.yat + (my * 16 + 15) * st.ys + st.mbw * 16
+    repeat 4 in i:
+        st.frame[at + i] = st.frame[at - 1]
+    end
+end
+
+func _vp8_mb_level(st &: _Vp8State, at: int): int:
+    mode := st.modes[at] as int
+    ref := st.refs[at] as int
+    mut kind := 1
+    if ref == 0:
+        kind = mode == _VP8_INTRA4 ? 0 : 1
+    else:
+        kind = mode - 4
+    end
+    level := st.levels[(st.segs[at] as int) * 16 + ref * 4 + kind]
+    small := mode == _VP8_INTRA4 or mode == _VP8_SPLIT
+    ret level | (small or not st.skip ? 128 : 0)
+end
+
+func _vp8_rows(st &: _Vp8State, br &: _Vp8Br, parts &: Vector<_Vp8Br>):
+    mem.Set(st.top_nz as void*, 0, (st.mbw * 9) as u64)
+    mem.Set(st.intra_t as void*, 0, (st.mbw * 4) as u64)
+    repeat st.mbh in my:
+        repeat 9 in i:
+            st.left_nz[i] = 0
+        end
+        repeat 4 in i:
+            st.intra_l[i] = 0
+        end
+        slot := my & (parts.Len() - 1)
+        mut tb := parts.Get(slot)
+        repeat st.mbw in mx:
+            at := (my + 1) * st.cols + mx + 1
+            _vp8_modes_mb(st, br, mx, my, at)
+            mode := st.modes[at] as int
+            whole := mode != _VP8_INTRA4 and mode != _VP8_SPLIT
+            if st.skip:
+                repeat 8 in i:
+                    st.left_nz[i] = 0
+                    st.top_nz[mx * 9 + i] = 0 as u8
+                end
+                if whole:
+                    st.left_nz[8] = 0
+                    st.top_nz[mx * 9 + 8] = 0 as u8
+                end
+            else:
+                _vp8_tokens_mb(st, tb, mx, (st.segs[at] as int) * 6, whole)
+                st.skip = not st.any
+            end
+            _vp8_build_mb(st, mx, my, at)
+            st.filter[my * st.mbw + mx] = _vp8_mb_level(st, at) as u8
+        end
+        _vp8_row_end(st, my)
+        parts.Set(slot, tb)
+    end
+end
+
+func _vp8_split_parts(
+    st &: _Vp8State, bp: u8*, n: int, plan: _Vp8Plan, parts &: Vector<_Vp8Br>
+): bool:
+    sizes := plan.body + plan.first
+    mut at := sizes + 3 * (plan.parts - 1)
+    if at > n:
+        ret false
+    end
+    repeat plan.parts in i:
+        mut size := n - at
+        if i < plan.parts - 1:
+            s := sizes + 3 * i
+            want := (bp[s] as int) | ((bp[s + 1] as int) << 8) | ((bp[s + 2] as int) << 16)
+            if want > size and not st.still:
+                ret false
+            end
+            size = want > size ? size : want
+        end
+        parts.Push(_vp8_br(bp, at, size))
+        at += size
+    end
+    ret true
+end
+
+func _vp8_free_slot(st &: _Vp8State): int:
+    repeat 3 in i:
+        if i != st.last and i != st.golden and i != st.alt:
+            ret i
+        end
+    end
+    ret 3
+end
+
+func _vp8_swap(st &: _Vp8State, plan: _Vp8Plan, fresh: int):
+    if plan.alt == 1:
+        st.alt = st.last
+    else plan.alt == 2:
+        st.alt = st.golden
+    end
+    if plan.golden == 1:
+        st.golden = st.last
+    else plan.golden == 2:
+        st.golden = st.alt
+    end
+    if plan.golden == 3:
+        st.golden = fresh
+    end
+    if plan.alt == 3:
+        st.alt = fresh
+    end
+    if plan.last:
+        st.last = fresh
+    end
+end
+
+func _vp8_start(st &: _Vp8State, plan: _Vp8Plan): bool:
+    if not plan.key:
+        ret st.started
+    end
+    if st.still:
+        ret _vp8_resize(st, plan.width, plan.height)
+    end
+    if plan.width > st.max_w or plan.height > st.max_h:
+        ret false
+    end
+    if plan.width != st.width or plan.height != st.height:
+        ret _vp8_resize(st, plan.width, plan.height)
+    end
+    ret true
+end
+
+func _vp8_run(
+    st &: _Vp8State, br &: _Vp8Br, plan &: _Vp8Plan, parts &: Vector<_Vp8Br>
+):
+    repeat _VP8_HEAD in i:
+        st.keep[i] = st.next[i]
+    end
+    st.key = plan.key
+    st.shown = plan.shown
+    if plan.key:
+        st.x_scale = plan.x_scale
+        st.y_scale = plan.y_scale
+        _vp8_default_probs(st)
+    end
+    st.six = plan.version == 0 or plan.version > 3
+    st.whole = plan.version == 3
+    st.simple = plan.simple
+    st.level = plan.level
+    st.sharp = plan.sharp
+    st.map_on = plan.map_on
+    st.sign_golden = st.keep[18] == 1
+    st.sign_alt = st.keep[19] == 1
+    _vp8_head_levels(st, plan)
+    keep := _vp8_bit(br, 128) == 1
+    if not keep:
+        _vp8_keep_probs(st, false)
+    end
+    plan.last = plan.key or _vp8_bit(br, 128) == 1
+    _vp8_head_probs(st, br)
+    fresh := st.started ? _vp8_free_slot(st) : 0
+    st.frame = _vp8_buffer(st, fresh)
+    _vp8_rows(st, br, parts)
+    st.damaged = _vp8_past(br)
+    each p in parts:
+        if _vp8_past(p):
+            st.damaged = true
+        end
+    end
+    if st.level > 0:
+        _vp8_filter_frame(st)
+    end
+    _vp8_swap(st, plan, fresh)
+    st.started = true
+    if not keep:
+        _vp8_keep_probs(st, true)
+    end
+end
+
+func _vp8_decode(st &: _Vp8State, bp: u8*, n: int): bool:
+    mut plan := _Vp8Plan {}
+    if bp == null or st.keep == null or not _vp8_tag(bp, n, plan):
+        ret false
+    end
+    if st.still and (not plan.key or plan.version > 3 or not plan.shown):
+        ret false
+    end
+    if not plan.key and not st.started:
+        ret false
+    end
+    mut br := _vp8_br(bp, plan.body, plan.first)
+    mut parts := Vector {} as Vector<_Vp8Br>
+    good := _vp8_head(st, br, plan) and _vp8_split_parts(
+        st, bp, n, plan, parts
+    ) and _vp8_start(st, plan)
+    if good:
+        _vp8_run(st, br, plan, parts)
+    else plan.key:
+        st.started = false
+    end
+    parts.Free()
+    ret good
+end
+
+func _vp8_to_nv12(st &: _Vp8State):
+    f := st.frame
+    out := st.out
+    stride := _vp8_even(st.width)
+    repeat st.height in y:
+        from := _vp8_at(f, st.yat + y * st.ys)
+        row := _vp8_at(out, y * stride)
+        repeat st.width in x:
+            row[x] = from[x]
+        end
+    end
+    half := stride >> 1
+    repeat (st.height + 1) >> 1 in y:
+        u := _vp8_at(f, st.uat + y * st.cs)
+        v := _vp8_at(f, st.vat + y * st.cs)
+        row := _vp8_at(out, (st.height + y) * stride)
+        repeat half in x:
+            row[2 * x] = u[x]
+            row[2 * x + 1] = v[x]
+        end
+    end
+end

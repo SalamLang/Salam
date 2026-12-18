@@ -1,0 +1,260 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package layout
+
+import str
+import os
+import io
+import encoding.toml
+import encoding.value
+
+include pth "../sal_path.salam"
+include lp "../langpack.salam"
+include at "../ast.salam"
+
+func api_project_above(dir0: str): str:
+    mut dir := dir0
+    repeat 6:
+        here := dir.Len() == 0 ? "." : dir
+        if os.Exists(pth.PathJoin(here, "salam.toml")):
+            ret api_project_kind(here) > 0 ? here : ""
+        end
+        if dir.Len() == 0 or str.Equals(dir, ".") or str.Equals(dir, "/"):
+            ret ""
+        end
+        dir = pth.PathDir(dir)
+    end
+    ret ""
+end
+
+func api_test_dir(file: str): str:
+    if not str.EndsWith(file, "__salam_test.salam"):
+        ret ""
+    end
+    ret api_project_above(pth.PathDir(file))
+end
+
+func api_test_main(p &: LoApiProj, a &: at.Ast, root: int):
+    p.test = true
+    p.base = lp.Load(ApiProjectLang(p.dir))
+    p.main_file = pth.PathJoin(p.dir, "main.salam")
+    if not os.Exists(p.main_file):
+        p.has_main = true
+        ret
+    end
+    mprog := api_load(p, a, p.main_file)
+    if mprog == 0:
+        p.errors++
+        ret
+    end
+    repeat at.ChildCount(a, mprog) in i:
+        id := at.Child(a, mprog, i)
+        d := at.Get(a, id)
+        if d.kind == at.AST_FUNC_DEF and (lp.IdentEqual(d.name, "main") or lp.IdentEqual(d.name, "ریشه")):
+            at.SetName(a, id, "_salam_user_main")
+        end
+    end
+    api_main_hooks(p, a, mprog)
+    p.has_main = true
+    api_attach(p, a, root, p.main_file, "main.salam", mprog, Vector {} as Vector<str>, "")
+end
+
+func api_cfg_source(p &: LoApiProj): str:
+    g := api_u(p, p.cfg_global)
+    if not p.has_main:
+        ret "mut " + g + " := " + api_zero(p, p.cfg_type) + "\n\n"
+    end
+    ret "mut " + g + " := __api_cfg_load()\n\n"
+end
+
+func api_cfg_load_source(p &: LoApiProj): str:
+    if p.cfg_type.Len() == 0 or not p.has_main:
+        ret ""
+    end
+    mut text := "func __api_cfg_load(): " + api_ut(p, p.cfg_type) + ":\n"
+    text += "    mut v := " + api_zero(p, p.cfg_type) + "\n"
+    text += "    if os.Env(\"SALAM_API_OPENAPI\") != \"\" or os.Env(\"SALAM_API_PROTO\") != \"\":\n        ret v\n    end\n"
+    text += "    try:\n        api.ConfigFromEnv(" + api_q(p.env_prefix) + ", v, " + api_q(api_required(p, p.cfg_type)) + ")\n"
+    text += "    catch ce:\n        printerrln \"salam: \" + ce.message\n        os.Exit(1)\n    end\n    ret v\nend\n\n"
+    ret text
+end
+
+func api_test_settings(p &: LoApiProj): str:
+    text := api_settings_source(p)
+    quiet := "    cfg." + api_set_field(p, "access_log") + " = false\n    api.Configure(cfg)\n"
+    if str.Contains(text, "api.Configure(api.Settings {})"):
+        ret "    mut cfg := api.Settings {}\n" + quiet
+    end
+    ret str.Replace(text, "    api.Configure(cfg)\n", quiet)
+end
+
+func api_test_source(p &: LoApiProj): str:
+    if not p.test:
+        ret ""
+    end
+    mut text := "func __salam_api_test_begin():\n"
+    text += api_test_settings(p)
+    text += api_locales_source(p)
+    if p.start_name.Len() > 0 and p.start_throws:
+        text += "    try:\n        " + api_u(p, p.start_name) + "()\n    catch e:\n"
+        text += "        printerrln \"salam: Start failed: \" + e.message\n        os.Exit(1)\n    end\n"
+    else p.start_name.Len() > 0:
+        text += "    " + api_u(p, p.start_name) + "()\n"
+    end
+    text += "    mut r := router.NewRouter()\n    __salam_api_register(r)\n    api.TrailingSlash(r)\n"
+    if p.ready_name.Len() > 0:
+        text += "    api.MountOps(r, (): ret " + api_u(p, p.ready_name) + "() end)\n"
+    else:
+        text += "    api.MountOps(r, (): ret true end)\n"
+    end
+    if p.has_rpc and p.rpc_jsonrpc:
+        text += "    api.MountJsonRpc(r, " + api_q(p.rpc_path) + ")\n"
+    end
+    if p.docs_path.Len() > 0:
+        text += "    api.MountDocs(r, " + api_q(p.docs_path) + ", __salam_api_spec())\n"
+    end
+    text += "    api.UseRouter(r)\nend\n\n"
+    text += "func __salam_api_test_end():\n"
+    if p.stop_name.Len() > 0:
+        text += "    " + api_u(p, p.stop_name) + "()\n"
+    end
+    text += p.stop_name.Len() > 0 ? "end\n\n" : "    _done := true\nend\n\n"
+    ret text
+end
+
+func api_extra_source(p &: LoApiProj): str:
+    ret api_cfg_load_source(p) + api_test_source(p)
+end
+
+func api_needs_os(p &: LoApiProj): bool:
+    ret p.has_main and (p.test or p.cfg_type.Len() > 0)
+end
+
+func api_comment_text(line: str): str:
+    mut t := str.Trim(line)
+    until str.StartsWith(t, "/"):
+        t = str.Substr(t, 1, t.Len() - 1)
+    end
+    until str.StartsWith(t, "*"):
+        t = str.Substr(t, 1, t.Len() - 1)
+    end
+    if str.EndsWith(t, "*/"):
+        t = str.Substr(t, 0, t.Len() - 2)
+    end
+    ret str.Trim(t)
+end
+
+func api_directive_line(text: str): bool:
+    each w in ["زبان:", "lang:", "EXPECT", "انتظار", "توقع"]:
+        if str.StartsWith(text, w):
+            ret true
+        end
+    end
+    ret false
+end
+
+func api_doc_summary(file: str, line: int): str:
+    if line <= 1 or not os.Exists(file):
+        ret ""
+    end
+    lines := str.Split(io.ReadFile(file), "\n")
+    mut i := line - 2
+    if i >= lines.Len():
+        ret ""
+    end
+    mut parts := Vector {} as Vector<str>
+    defer parts.Free()
+    first := i >= 0 ? str.Trim(lines.Get(i)) : ""
+    if str.EndsWith(first, "*/"):
+        until i >= 0:
+            t := str.Trim(lines.Get(i))
+            parts.Insert(0, api_comment_text(t))
+            if str.StartsWith(t, "/*"):
+                break
+            end
+            i--
+        end
+    else:
+        until i >= 0 and str.StartsWith(str.Trim(lines.Get(i)), "//"):
+            parts.Insert(0, api_comment_text(lines.Get(i)))
+            i--
+        end
+    end
+    mut out := ""
+    each part in parts:
+        if part.Len() > 0 and not api_directive_line(part):
+            out += (out.Len() > 0 ? " " : "") + part
+        end
+    end
+    ret out
+end
+
+func api_toml_text(dir: str, table: str, key: str): str:
+    path := pth.PathJoin(dir.Len() == 0 ? "." : dir, "salam.toml")
+    if not os.Exists(path):
+        ret ""
+    end
+    mut doc := value.NewValueObject()
+    try:
+        doc = toml.Decode(io.ReadFile(path))
+    catch:
+        ret ""
+    end
+    mut ok := false
+    t := value.ObjectGetOk(doc, table, ok)
+    if not ok or not value.IsObject(t):
+        ret ""
+    end
+    v := value.ObjectGetOk(t, key, ok)
+    if not ok or not value.IsString(v):
+        ret ""
+    end
+    ret value.AsString(v)
+end
+
+func api_config_default(dir: str, field: str): str:
+    path := pth.PathJoin(dir.Len() == 0 ? "." : dir, "config.salam")
+    if not os.Exists(path):
+        ret ""
+    end
+    each line in str.Split(io.ReadFile(path), "\n"):
+        t := str.Trim(line)
+        at_name := str.IndexOf(t, field)
+        if at_name < 0 or str.StartsWith(t, "//") or str.StartsWith(t, "@"):
+            continue
+        end
+        eq_at := str.IndexFrom(t, "= \"", at_name)
+        if eq_at < 0:
+            continue
+        end
+        rest := str.Substr(t, eq_at + 3, t.Len() - eq_at - 3)
+        quote_at := str.IndexOf(rest, "\"")
+        if quote_at >= 0:
+            ret str.Substr(rest, 0, quote_at)
+        end
+    end
+    ret ""
+end
+
+pub func ApiTestProject(path: str): bool:
+    ret api_project_above(pth.PathDir(path)).Len() > 0
+end
+
+pub func ApiEnvPrefix(dir: str): str:
+    ret api_toml_text(dir, "api", "env_prefix")
+end
+
+pub func ApiConfigDefault(dir: str, field: str): str:
+    ret api_config_default(dir, field)
+end

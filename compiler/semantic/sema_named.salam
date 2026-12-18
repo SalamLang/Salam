@@ -435,7 +435,7 @@ func na_rewrite(
                     i18.Tr("pass it by name as well")
                 )
             end
-            slots.Set(pi, at.Clone(a, pnode.a))
+            slots.Set(pi, cl_gap_arg(s, a, n, callee, ckind, decl, pi, pnode.a))
         end
     end
     mut nargs := Vector {} as Vector<int>
@@ -449,4 +449,138 @@ func na_rewrite(
     nv.list = nargs
     at.Put(a, n, nv)
     ret NA_NONE
+end
+
+func cl_marker_value(a &: at.Ast, did: int, want: str): str:
+    al := at.Aliases(a, at.Get(a, did).ext)
+    mut i := 0
+    until i + 1 < al.Len():
+        if str.Equals(al.Get(i), want):
+            ret al.Get(i + 1)
+        end
+        i += 2
+    end
+    ret ""
+end
+
+func cl_callee_sym(s &: Sema, a &: at.Ast, callee: int, ckind: int): int:
+    if ckind == at.AST_IDENTIFIER:
+        ret scope_lookup(s, s.cur, at.Get(a, callee).name)
+    end
+    if ckind != at.AST_MEMBER:
+        ret 0
+    end
+    obj := at.Get(a, callee).a
+    if obj == 0 or at.KindOf(a, obj) != at.AST_IDENTIFIER:
+        ret 0
+    end
+    pk := scope_lookup(s, s.cur, at.Get(a, obj).name)
+    if pk == 0 or sym_at(s, pk).kind != SYM_PACKAGE or sym_at(s, pk).members == 0:
+        ret 0
+    end
+    ret na_member_lookup(s, a, sym_at(s, pk).members, at.Get(a, callee).name)
+end
+
+func cl_str_lit(a &: at.Ast, text: str, sp: co.SrcSpan): int:
+    id := ea_node(a, at.AST_LITERAL, sp)
+    mut nv := at.Get(a, id)
+    nv.op = tok.TK_STRING
+    nv.value_kind = tok.TV_STRING
+    nv.value_str = text
+    at.Put(a, id, nv)
+    ret id
+end
+
+func cl_file_arg(s &: Sema, a &: at.Ast, n: int): int:
+    file := at.Get(a, n).src_file
+    if str.Len(file) > 0 and not str.StartsWith(file, "<") and not str.Equals(file, s.entry_file):
+        ret cl_str_lit(a, file, span_of(a, n))
+    end
+    ret 0
+end
+
+func cl_gap_arg(
+    s &: Sema, a &: at.Ast, n: int, callee: int, ckind: int, decl: int, pi: int, dflt: int
+): int:
+    if at.KindOf(a, decl) != at.AST_FUNC_DEF or cl_callee_sym(s, a, callee, ckind) == 0:
+        ret at.Clone(a, dflt)
+    end
+    line_p := cl_marker_value(a, decl, "caller_line")
+    if str.Len(line_p) == 0:
+        ret at.Clone(a, dflt)
+    end
+    params := na_params(a, decl)
+    defer params.Free()
+    li := na_find_param(a, params, line_p)
+    if li >= 0 and li == pi:
+        sp := span_of(a, n)
+        ret ea_int(a, sp.begin.line as u64, sp)
+    end
+    file_p := cl_marker_value(a, decl, "caller_file")
+    if li >= 0 and str.Len(file_p) > 0 and na_find_param(a, params, file_p) == li + 1 and li + 1 == pi:
+        fa := cl_file_arg(s, a, n)
+        if fa != 0:
+            ret fa
+        end
+    end
+    ret at.Clone(a, dflt)
+end
+
+func cl_fill_caller_line(s &: Sema, a &: at.Ast, n: int, callee: int, ckind: int):
+    if callee == 0:
+        ret
+    end
+    fsym := cl_callee_sym(s, a, callee, ckind)
+    if fsym == 0 or sym_at(s, fsym).kind != SYM_FUNC:
+        ret
+    end
+    mut decl := sym_at(s, fsym).decl
+    if sym_at(s, fsym).overloads.Len() > 0:
+        if callee_decls_have_marker(s, a, fsym, "caller_line") == 0:
+            ret
+        end
+        decl = na_pick_decl(s, a, fsym, n)
+    end
+    if decl <= 0 or at.KindOf(a, decl) != at.AST_FUNC_DEF:
+        ret
+    end
+    pname := cl_marker_value(a, decl, "caller_line")
+    if str.Len(pname) == 0:
+        ret
+    end
+    params := na_params(a, decl)
+    defer params.Free()
+    idx := na_find_param(a, params, pname)
+    cnt := at.ChildCount(a, n)
+    if idx < 0 or cnt > idx or at.Get(a, params.Get(idx)).a == 0:
+        ret
+    end
+    mut pi := cnt
+    until pi < idx:
+        if not na_simple_default(a, at.Get(a, params.Get(pi)).a):
+            ret
+        end
+        pi++
+    end
+    sp := span_of(a, n)
+    mut extra := Vector {} as Vector<int>
+    defer extra.Free()
+    pi = cnt
+    until pi < idx:
+        extra.Push(at.Clone(a, at.Get(a, params.Get(pi)).a))
+        pi++
+    end
+    extra.Push(ea_int(a, sp.begin.line as u64, sp))
+    fname := cl_marker_value(a, decl, "caller_file")
+    if str.Len(fname) > 0 and na_find_param(a, params, fname) == idx + 1:
+        fa := cl_file_arg(s, a, n)
+        if fa != 0:
+            extra.Push(fa)
+        end
+    end
+    mut nv := at.Get(a, n)
+    each x in extra:
+        nv.list.Push(x)
+    end
+    at.Put(a, n, nv)
 end

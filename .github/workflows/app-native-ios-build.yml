@@ -14,12 +14,217 @@ jobs:
     uses: ./.github/workflows/_changes.yml # zizmor: ignore[self-repository]
     with:
       paths: |
-        mobile/host/*
+        compiler/mobile/host/*
+        compiler/mobile/ios/*
+        compiler/mobile/tool/*
+        compiler/mobile/apk/*
+        compiler/cli/cli_app.salam
+        compiler/nativelink/*
+        compiler/nativegen/*
+        compiler/driver/driver_native*
         std/gui/*
+        examples/mobile/*
+        tools/bash/app-tool.sh
+        tools/bash/ios-host-check.sh
+        tools/bash/ios-test-identity.sh
+        tools/bash/ios-sign-check.sh
         tools/bash/build-ios-app.sh
+        tools/bash/build-ios-pack.sh
+        tools/bash/ios-smoke.sh
         tools/bash/build-selfhost.sh
         .github/workflows/_changes.yml
         .github/workflows/app-native-ios-build.yml
+  pack:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    name: Build the files for iOS apps made without Xcode
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the pack
+        run: |
+          set -eu
+          refresh=
+          [ -s compiler/mobile/ios/pack.syms ] || refresh=--refresh
+          sh tools/bash/build-ios-pack.sh $refresh "$RUNNER_TEMP/ios-pack"
+          find "$RUNNER_TEMP/ios-pack" -type f | sort
+          tar -czf "$RUNNER_TEMP/ios-pack.tar.gz" -C "$RUNNER_TEMP/ios-pack" .
+          cp compiler/mobile/ios/pack.syms "$RUNNER_TEMP/"
+
+      - name: Upload the pack
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-pack
+          path: |
+            ${{ runner.temp }}/ios-pack.tar.gz
+            ${{ runner.temp }}/pack.syms
+          retention-days: 7
+
+  hosts:
+    needs: pack
+    name: Build iOS apps on Linux with Salam only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Salam
+        id: salam
+        uses: ./.github/actions/setup-salam # zizmor: ignore[self-repository]
+
+      - name: Download the pack
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ios-pack
+          path: ${{ runner.temp }}/pack
+
+      - name: Install the mingw-w64 runtime for the Windows package
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+
+      - name: Package the compiler for Linux and Windows
+        env:
+          SEED: ${{ steps.salam.outputs.salam }}
+          SALAM_STD: ${{ github.workspace }}/std
+          SALAM_LINKER: builtin
+        run: |
+          set -eu
+          "$SEED" build compiler/main.salam --backend=native --output="$RUNNER_TEMP/salam-head" --log-level=error
+          "$RUNNER_TEMP/salam-head" build compiler/main.salam --backend=native \
+            --target=x86_64-w64-windows-gnu --output="$RUNNER_TEMP/salam.exe" --log-level=error
+          unset ANDROID_NDK_HOME
+          cp "$RUNNER_TEMP/pack/ios-pack.tar.gz" compiler/mobile/ios/
+          for spec in salam-head:x86_64-linux-gnu:linux-x64 salam.exe:x86_64-w64-windows-gnu:windows-x64; do
+            rest=${spec#*:}
+            sh tools/bash/package-native.sh "$RUNNER_TEMP/${spec%%:*}" "${rest%%:*}" "${rest#*:}" packages
+            sh tools/bash/stage-mobile.sh "packages/salam-native-${rest#*:}"
+          done
+          tar -czf packages/windows.tar.gz -C packages salam-native-windows-x64
+
+      - name: Upload the Windows package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-windows-package
+          path: packages/windows.tar.gz
+          retention-days: 1
+
+      - name: Build the apps
+        run: |
+          set -eu
+          sh tools/bash/ios-test-identity.sh "$RUNNER_TEMP/identity"
+          IDENTITY="$RUNNER_TEMP/identity" \
+            sh tools/bash/ios-host-check.sh packages/salam-native-linux-x64/salam "$RUNNER_TEMP/apps" --examples
+          mkdir -p "$RUNNER_TEMP/apps/identity"
+          cp "$RUNNER_TEMP/identity/key.pem" "$RUNNER_TEMP/identity/cert.pem" "$RUNNER_TEMP/apps/identity/"
+
+      - name: Upload the apps
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-apps-linux
+          path: |
+            ${{ runner.temp }}/apps/*.ipa
+            ${{ runner.temp }}/apps/*.tar
+            ${{ runner.temp }}/apps/identity
+          retention-days: 3
+
+  windows:
+    needs: hosts
+    name: Build iOS apps on Windows with Salam only
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ios-windows-package
+          path: package
+
+      - name: Build the apps
+        shell: bash
+        run: |
+          set -eu
+          tar -xzf package/windows.tar.gz -C package
+          sh tools/bash/ios-host-check.sh package/salam-native-windows-x64/salam.exe "$RUNNER_TEMP/apps"
+
+      - name: Upload the apps
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-apps-windows
+          path: |
+            ${{ runner.temp }}/apps/*.ipa
+            ${{ runner.temp }}/apps/*.tar
+          retention-days: 3
+
+  run-apps:
+    needs: [hosts, windows]
+    name: Run the apps built without Xcode
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the apps
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ios-apps-*
+          path: ${{ runner.temp }}/apps
+
+      - name: Check the phone apps
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/apps"
+          for ipa in */*.ipa; do
+            dir="$RUNNER_TEMP/open/${ipa%.ipa}"
+            mkdir -p "$dir"
+            unzip -q "$ipa" -d "$dir"
+            app="$dir/Payload/App.app/App"
+            echo "== $ipa"
+            test -x "$app"
+            plutil -lint "$dir/Payload/App.app/Info.plist"
+            otool -l "$app" | grep -A5 LC_BUILD_VERSION | tee "$dir/version.txt"
+            grep -q "sdk $(xcrun --sdk iphoneos --show-sdk-version)" "$dir/version.txt"
+            codesign --verify --verbose "$app"
+            xcrun dyld_info -validate_only "$app"
+          done
+
+      - name: Check the signature with codesign
+        run: sh tools/bash/ios-sign-check.sh "$RUNNER_TEMP/apps/ios-apps-linux/iossigned.ipa" "$RUNNER_TEMP/apps/ios-apps-linux/identity"
+
+      - name: Tap the pages on the simulator
+        run: |
+          set -eu
+          for host in linux windows; do
+            mkdir -p "$RUNNER_TEMP/run/$host"
+            tar -xf "$RUNNER_TEMP/apps/ios-apps-$host/iossim.app.tar" -C "$RUNNER_TEMP/run/$host"
+            sh tools/bash/ios-smoke.sh "$RUNNER_TEMP/run/$host/App.app" app.salam.iossim "$RUNNER_TEMP/result/$host"
+          done
+
+      - name: Upload the screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-host-apps-smoke
+          path: ${{ runner.temp }}/result
+          if-no-files-found: ignore
+
   build:
     needs: changes
     if: needs.changes.outputs.run == 'true'
@@ -60,31 +265,178 @@ jobs:
           test -s "$RUNNER_TEMP/native-ios/App.app/Info.plist"
           lipo -info "$RUNNER_TEMP/native-ios/App.app/App"
 
+      - name: Build the example apps
+        env:
+          SALAM: ${{ steps.tree.outputs.salam }}
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          for app in examples/mobile/*/; do
+            name=$(basename "$app")
+            (cd "$app" && sh "$GITHUB_WORKSPACE/tools/bash/build-ios-app.sh" main.salam \
+              --out "$RUNNER_TEMP/examples-ios/$name")
+            test -s "$RUNNER_TEMP/examples-ios/$name/App.app/App"
+          done
+
       - name: Run the smoke page on the simulator
         env:
           SALAM: ${{ steps.tree.outputs.salam }}
           SALAM_STD: ${{ github.workspace }}/std
         run: |
           set -eu
-          sh tools/bash/build-ios-app.sh mobile/host/ios/smoke.salam \
+          sh tools/bash/build-ios-app.sh compiler/mobile/host/ios/smoke.salam \
             --out "$RUNNER_TEMP/smoke-ios" --id app.salam.smoke
+          sh tools/bash/ios-smoke.sh "$RUNNER_TEMP/smoke-ios/App.app" app.salam.smoke "$RUNNER_TEMP/smoke-result"
+
+      - name: Run the smoke page built with the native backend on the simulator
+        env:
+          SALAM: ${{ steps.tree.outputs.salam }}
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          sh tools/bash/build-ios-app.sh compiler/mobile/host/ios/smoke.salam --native \
+            --out "$RUNNER_TEMP/smoke-ios-native" --id app.salam.smokenative
+          app="$RUNNER_TEMP/smoke-ios-native/App.app/App"
+          otool -l "$app" | grep -A5 LC_BUILD_VERSION
+          otool -L "$app"
+          codesign -dv "$app" 2>&1 | head -5 || true
+          sh tools/bash/ios-smoke.sh "$RUNNER_TEMP/smoke-ios-native/App.app" app.salam.smokenative "$RUNNER_TEMP/smoke-result"
+
+      - name: Build for iOS 12.0
+        env:
+          SALAM: ${{ steps.tree.outputs.salam }}
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -target arm64-apple-ios12.0 -isysroot "$sdk" -fobjc-arc \
+            -Werror=unguarded-availability-new -DSALAM_HOST_CONTACTS=1 -DSALAM_HOST_BLUETOOTH=1 -DSALAM_HOST_SENSOR=1 -DSALAM_HOST_HAPTICS=1 -DSALAM_HOST_FILES=1 -DSALAM_HOST_GAMEPAD=1 -DSALAM_HOST_MEDIA=1 -DSALAM_HOST_NFC=1 \
+            -DSALAM_NATIVE_PROGRAM=1 -fsyntax-only compiler/mobile/host/ios/salam_host.m
+          sh tools/bash/build-ios-app.sh compiler/mobile/host/ios/smoke.salam --native --device \
+            --min-ios 12.0 --splash-color "#204060" --out "$RUNNER_TEMP/ios12-device"
+          app="$RUNNER_TEMP/ios12-device/App.app"
+          otool -l "$RUNNER_TEMP/ios12-device/work/obj/salam_app.o" | grep -A4 LC_BUILD_VERSION | tee "$RUNNER_TEMP/obj-ver.txt"
+          grep -q 'minos 12.0' "$RUNNER_TEMP/obj-ver.txt"
+          otool -l "$app/App" | grep -A4 LC_BUILD_VERSION | grep -q 'minos 12.0'
+          test -d "$app/LaunchScreen.storyboardc"
+          /usr/libexec/PlistBuddy -c "Print :UILaunchStoryboardName" "$app/Info.plist"
+          if /usr/libexec/PlistBuddy -c "Print :UIApplicationSceneManifest" "$app/Info.plist" 2>/dev/null; then
+            echo "the iOS 12 app must not have a scene manifest" >&2
+            exit 1
+          fi
+
+      - name: Run the iOS 12.0 smoke page on the simulator
+        env:
+          SALAM: ${{ steps.tree.outputs.salam }}
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          sh tools/bash/build-ios-app.sh compiler/mobile/host/ios/smoke.salam --native --min-ios 12.0 \
+            --splash-color "#204060" --out "$RUNNER_TEMP/smoke-ios12" --id app.salam.smoke12
+          sh tools/bash/ios-smoke.sh "$RUNNER_TEMP/smoke-ios12/App.app" app.salam.smoke12 "$RUNNER_TEMP/smoke-result"
+
+      - name: Link plain programs for iOS with the built-in linker
+        env:
+          SALAM: ${{ steps.tree.outputs.salam }}
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/plain"
+          cd "$RUNNER_TEMP/plain"
+          printf 'func main:\n    println "salam", 6 * 7\nend\n' >hello.salam
+          SDKROOT=$(xcrun --sdk iphoneos --show-sdk-path) "$SALAM" build hello.salam --backend=native \
+            --linker=builtin --target=arm64-apple-ios12.0 --output=hello12
+          otool -l hello12 | grep -A4 LC_BUILD_VERSION | grep -q 'minos 12.0'
+          otool -l hello12 | grep -q LC_DYLD_INFO_ONLY
+          SDKROOT=$(xcrun --sdk iphonesimulator --show-sdk-path) "$SALAM" build hello.salam --backend=native \
+            --linker=builtin --target=arm64-apple-ios14.0-simulator --output=hellosim
+          otool -l hellosim | grep -A4 LC_BUILD_VERSION
           dev=$(xcrun simctl list devices available | grep -m1 'iPhone' | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
-          test -n "$dev"
-          xcrun simctl boot "$dev"
+          xcrun simctl boot "$dev" || true
           xcrun simctl bootstatus "$dev" -b
-          xcrun simctl install "$dev" "$RUNNER_TEMP/smoke-ios/App.app"
-          data=$(xcrun simctl get_app_container "$dev" app.salam.smoke data)
-          xcrun simctl launch "$dev" app.salam.smoke \
-            -salam-script "wait 4000;tap 200,300;wait 4000;tap 200,300;wait 4000;tap 200,300;wait 4000;tap 200,300;wait 4000;tap 200,300"
-          i=0
-          while [ $i -lt 90 ]; do
-            test -f "$data/Documents/tapped.txt" && break
-            sleep 2
-            i=$((i + 1))
+          out=$(xcrun simctl spawn "$dev" "$PWD/hellosim")
+          echo "$out"
+          test "$out" = "salam 42"
+          SDKROOT=$(xcrun --sdk iphonesimulator --show-sdk-path) "$SALAM" build hello.salam --backend=native \
+            --linker=builtin --target=x86_64-apple-ios12.0-simulator --output=hellox64
+          lipo -info hellox64 | grep x86_64
+          otool -l hellox64 | grep -q LC_DYLD_INFO_ONLY
+          out=$(xcrun simctl spawn "$dev" "$PWD/hellox64")
+          echo "$out"
+          test "$out" = "salam 42"
+
+      - name: Run the smoke page linked by the built-in linker on the simulator
+        env:
+          SALAM: ${{ steps.tree.outputs.salam }}
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          sh tools/bash/build-ios-app.sh compiler/mobile/host/ios/smoke.salam --native --linker builtin \
+            --out "$RUNNER_TEMP/smoke-ios-builtin" --id app.salam.smokebuiltin
+          app="$RUNNER_TEMP/smoke-ios-builtin/App.app/App"
+          otool -l "$app" | grep -A5 LC_BUILD_VERSION
+          otool -L "$app"
+          codesign --verify --verbose "$RUNNER_TEMP/smoke-ios-builtin/App.app"
+          xcrun dyld_info -fixups "$app" | head -20 || true
+          sh tools/bash/ios-smoke.sh "$RUNNER_TEMP/smoke-ios-builtin/App.app" app.salam.smokebuiltin "$RUNNER_TEMP/smoke-result"
+
+      - name: Run x86_64 apps on the simulator
+        env:
+          SALAM: ${{ steps.tree.outputs.salam }}
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          for spec in 15.0:LC_DYLD_CHAINED_FIXUPS 12.0:LC_DYLD_INFO_ONLY; do
+            min=${spec%%:*}
+            out="$RUNNER_TEMP/smoke-ios-x64-$min"
+            id=app.salam.smokex64v${min%%.*}
+            sh tools/bash/build-ios-app.sh compiler/mobile/host/ios/smoke.salam --native --linker builtin \
+              --sim-arch x86_64 --min-ios "$min" --out "$out" --id "$id"
+            lipo -info "$out/App.app/App" | grep x86_64
+            otool -l "$out/App.app/App" | grep -A5 LC_BUILD_VERSION
+            otool -l "$out/App.app/App" | grep "${spec##*:}"
+            codesign --verify --verbose "$out/App.app"
+            sh tools/bash/ios-smoke.sh "$out/App.app" "$id" "$RUNNER_TEMP/smoke-result"
           done
-          xcrun simctl io "$dev" screenshot "$RUNNER_TEMP/smoke.png" || true
-          find "$data" -maxdepth 2 | head -30
-          xcrun simctl spawn "$dev" launchctl list | grep smoke || true
-          xcrun simctl spawn "$dev" log show --last 3m --style compact --predicate 'process == "App"' | tail -40 || true
-          xcrun simctl shutdown "$dev" || true
-          test -f "$data/Documents/tapped.txt"
+
+      - name: Link a device build with the built-in linker
+        env:
+          SALAM: ${{ steps.tree.outputs.salam }}
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          sh tools/bash/build-ios-app.sh compiler/mobile/host/ios/smoke.salam --native --linker builtin --device \
+            --out "$RUNNER_TEMP/smoke-ios-builtin-dev" --id app.salam.smokebuiltin
+          app="$RUNNER_TEMP/smoke-ios-builtin-dev/App.app/App"
+          otool -l "$app" | grep -A5 LC_BUILD_VERSION
+          otool -L "$app"
+          codesign --verify --verbose "$RUNNER_TEMP/smoke-ios-builtin-dev/App.app"
+
+      - name: Link an iOS 12.0 device build with the built-in linker
+        env:
+          SALAM: ${{ steps.tree.outputs.salam }}
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          sh tools/bash/build-ios-app.sh compiler/mobile/host/ios/smoke.salam --native --linker builtin --device \
+            --min-ios 12.0 --out "$RUNNER_TEMP/smoke-ios12-builtin" --id app.salam.smokebuiltin12
+          app="$RUNNER_TEMP/smoke-ios12-builtin/App.app/App"
+          otool -l "$app" | grep -A4 LC_BUILD_VERSION | grep -q 'minos 12.0'
+          otool -l "$app" | grep -q LC_DYLD_INFO_ONLY
+          if otool -l "$app" | grep -q LC_DYLD_CHAINED_FIXUPS; then
+            echo "an iOS 12.0 app must use classic binds" >&2
+            exit 1
+          fi
+          xcrun dyld_info -fixups "$app" | grep -E 'weak|UIScene|PHPicker' | head -20 || true
+          codesign --verify --verbose "$RUNNER_TEMP/smoke-ios12-builtin/App.app"
+
+      - name: Upload the app linked by the built-in linker
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-builtin-link
+          path: |
+            ${{ runner.temp }}/smoke-ios-builtin/App.app/App
+            ${{ runner.temp }}/smoke-ios-x64-*/App.app/App
+            ${{ runner.temp }}/smoke-result
+          retention-days: 7

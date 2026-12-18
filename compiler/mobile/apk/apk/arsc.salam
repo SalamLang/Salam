@@ -1,0 +1,473 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package apk
+
+import compress
+import encoding.xml
+import mem
+import os
+import str
+
+const ENTRY_VALUE := 0
+const ENTRY_FILE := 1
+const ENTRY_STYLE := 2
+
+struct Entry:
+    pub type_name: str = ""
+    pub name: str = ""
+    pub config: str = ""
+    pub kind: int = 0
+    pub value: Value = Value {}
+    pub path: str = ""
+    pub source: str = ""
+    pub parent: str = ""
+    pub items: Vector<str> = Vector {}
+    pub texts: Vector<str> = Vector {}
+    pub derived: bool = false
+end
+
+struct Table:
+    pub entries: Vector<Entry> = Vector {}
+    pub types: Vector<str> = Vector {}
+    pub names: Vector<Vector<str>> = Vector {}
+end
+
+func NewTable(): Table:
+    ret Table {
+        entries = Vector {} as Vector<Entry>,
+        types = Vector {} as Vector<str>,
+        names = Vector {} as Vector<Vector<str>>
+    }
+end
+
+func AddString(t &: Table, name: str, text: str, config: str = ""):
+    t.entries.Push(
+        Entry {
+            type_name = "string",
+            name = name,
+            config = config,
+            kind = ENTRY_VALUE,
+            value = Value { kind = TYPE_STRING, text = text }
+        }
+    )
+end
+
+func ScanResources(t &: Table, res: str):
+    dirs := SortedList(res)
+    each dir in dirs:
+        path := res + "/" + dir
+        dash := dir.Find("-")
+        base := dash < 0 ? dir : dir.Substr(0, dash)
+        config := dash < 0 ? "" : dir.Substr(dash + 1, dir.Len() - dash - 1)
+        files := SortedList(path)
+        each file in files:
+            full := path + "/" + file
+            if str.Equals(base, "values"):
+                scan_values(t, full, config)
+                mem.Free(full as void*)
+                continue
+            end
+            dot := file.Find(".")
+            if dot < 0:
+                mem.Free(full as void*)
+                continue
+            end
+            t.entries.Push(
+                Entry {
+                    type_name = base,
+                    name = file.Substr(0, dot),
+                    config = config,
+                    kind = ENTRY_FILE,
+                    path = "res/" + dir + "/" + file,
+                    source = full
+                }
+            )
+        end
+        files.Free()
+    end
+    dirs.Free()
+end
+
+func scan_values(t &: Table, file: str, config: str):
+    try:
+        doc := xml.Parse(os.ReadFile(file))
+        root := xml.Root(doc)
+        repeat xml.ChildCount(doc, root) in i:
+            node := xml.ChildAt(doc, root, i)
+            if not xml.IsElement(doc, node):
+                continue
+            end
+            tag := xml.Name(doc, node)
+            name := xml.AttributeValue(doc, node, "name")
+            if str.Equals(tag, "style"):
+                add_style(t, doc, node, name, config)
+            else str.Equals(tag, "color"):
+                t.entries.Push(
+                    Entry {
+                        type_name = "color",
+                        name = name,
+                        config = config,
+                        kind = ENTRY_VALUE,
+                        value = Value {
+                            kind = TYPE_COLOR, data = ParseColor(xml.Text(doc, node).Trim())
+                        }
+                    }
+                )
+            else str.Equals(tag, "string"):
+                AddString(t, name, xml.Text(doc, node), config)
+            else:
+                Fail("unsupported resource <" + tag + "> in " + file)
+            end
+        end
+    catch e:
+        Fail("cannot read " + file + ": " + e.message)
+    end
+end
+
+func add_style(t &: Table, doc: xml.Document, node: int, name: str, config: str):
+    mut entry := Entry {
+        type_name = "style",
+        name = name,
+        config = config,
+        kind = ENTRY_STYLE,
+        parent = xml.AttributeValue(doc, node, "parent"),
+        items = Vector {} as Vector<str>,
+        texts = Vector {} as Vector<str>
+    }
+    mut newer := Entry {
+        type_name = "style",
+        name = name,
+        config = config.Len() == 0 ? "v31" : config + "-v31",
+        kind = ENTRY_STYLE,
+        parent = entry.parent,
+        items = Vector {} as Vector<str>,
+        texts = Vector {} as Vector<str>,
+        derived = true
+    }
+    mut has_newer := false
+    repeat xml.ChildCount(doc, node) in i:
+        item := xml.ChildAt(doc, node, i)
+        if not xml.IsElement(doc, item):
+            continue
+        end
+        full := xml.AttributeValue(doc, item, "name")
+        if not str.StartsWithFold(full, "android:"):
+            Fail("unsupported style item " + full)
+        end
+        attr := full.Substr(8, full.Len() - 8)
+        text := xml.Text(doc, item).Trim()
+        newer.items.Push(attr)
+        newer.texts.Push(text)
+        if AttrSince(attr) > 0:
+            has_newer = true
+        else:
+            entry.items.Push(attr)
+            entry.texts.Push(text)
+        end
+    end
+    t.entries.Push(entry)
+    if has_newer:
+        t.entries.Push(newer)
+    end
+end
+
+func Index(t &: Table):
+    order := ["color", "drawable", "mipmap", "string", "style"]
+    each type_name in order:
+        mut names := Vector {} as Vector<str>
+        each e in t.entries:
+            if str.Equals(e.type_name, type_name) and not holds(names, e.name):
+                names.Push(e.name)
+            end
+        end
+        if names.Len() > 0:
+            t.types.Push(type_name)
+            t.names.Push(names)
+        end
+    end
+    each e in t.entries:
+        if not holds(t.types, e.type_name):
+            Fail("unsupported resource type " + e.type_name)
+        end
+    end
+end
+
+func holds(list: Vector<str>, s: str): bool:
+    each item in list:
+        if str.Equals(item, s):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ResourceId(t: Table, ref: str): int:
+    slash := ref.Find("/")
+    type_name := ref.Substr(0, slash)
+    name := ref.Substr(slash + 1, ref.Len() - slash - 1)
+    repeat t.types.Len() in i:
+        if str.Equals(t.types.Get(i), type_name):
+            names := t.names.Get(i)
+            repeat names.Len() in j:
+                if str.Equals(names.Get(j), name):
+                    ret 0x7f000000 | ((i + 1) << 16) | j
+                end
+            end
+        end
+    end
+    Fail("unknown resource @" + ref)
+    ret 0
+end
+
+func Resolve(t: Table, attr: str, text: str): Value:
+    if str.StartsWithFold(text, "@android:"):
+        id := FrameworkRef(text.Substr(9, text.Len() - 9))
+        if id == 0:
+            Fail("unknown framework resource " + text)
+        end
+        ret Value { kind = TYPE_REFERENCE, data = id }
+    end
+    if str.StartsWithFold(text, "@"):
+        ret Value { kind = TYPE_REFERENCE, data = ResourceId(t, text.Substr(1, text.Len() - 1)) }
+    end
+    ret Literal(attr, text)
+end
+
+func config_bytes(b &: compress.ByteBuf, config: str):
+    mut density := 0
+    mut night := 0
+    mut sdk := 0
+    parts := config.Split("-")
+    each part in parts:
+        switch part:
+            "": break end
+            "night": night = 0x20 break end
+            "v31": sdk = 31 break end
+            "v21": sdk = 21 break end
+            "v26": sdk = 26 break end
+            "mdpi": density = 160 break end
+            "hdpi": density = 240 break end
+            "xhdpi": density = 320 break end
+            "xxhdpi": density = 480 break end
+            "xxxhdpi": density = 640 break end
+            "anydpi": density = 0xfffe break end
+            "nodpi": density = 0xffff break end
+            else: Fail("unsupported resource qualifier " + part) end
+        end
+    end
+    parts.FreeAll()
+    start := b.len
+    Put32(b, 64)
+    repeat 60:
+        Put8(b, 0)
+    end
+    compress.BufSet(b, start + 14, density & 255)
+    compress.BufSet(b, start + 15, density >> 8)
+    compress.BufSet(b, start + 24, sdk)
+    compress.BufSet(b, start + 29, night)
+end
+
+func config_flags(config: str): int:
+    mut flags := 0
+    if str.Contains(config, "night"):
+        flags |= 0x1000
+    end
+    if str.Contains(config, "dpi"):
+        flags |= 0x0100
+    end
+    if str.Contains(config, "v31") or str.Contains(config, "v26") or str.Contains(config, "v21"):
+        flags |= 0x0400
+    end
+    ret flags
+end
+
+func put_value(b &: compress.ByteBuf, v: Value, values &: Pool):
+    Put16(b, 8)
+    Put8(b, 0)
+    Put8(b, v.kind)
+    if v.kind == TYPE_STRING:
+        Put32(b, Intern(values, v.text))
+    else:
+        Put32(b, v.data)
+    end
+end
+
+func put_entry(b &: compress.ByteBuf, t: Table, e: Entry, key: int, values &: Pool):
+    if e.kind != ENTRY_STYLE:
+        Put16(b, 8)
+        Put16(b, 0)
+        Put32(b, key)
+        if e.kind == ENTRY_FILE:
+            put_value(b, Value { kind = TYPE_STRING, text = e.path }, values)
+        else:
+            put_value(b, e.value, values)
+        end
+        ret
+    end
+    mut parent := 0
+    if str.StartsWithFold(e.parent, "android:"):
+        parent = FrameworkRef("style/" + e.parent.Substr(8, e.parent.Len() - 8))
+    end
+    if parent == 0:
+        Fail("unknown parent theme " + e.parent)
+    end
+    Put16(b, 16)
+    Put16(b, 1)
+    Put32(b, key)
+    Put32(b, parent)
+    Put32(b, e.items.Len())
+    mut done := 0
+    mut last := 0
+    until done < e.items.Len():
+        mut best := -1
+        mut best_id := 0x7fffffff
+        repeat e.items.Len() in i:
+            id := AttrId(e.items.Get(i))
+            if id == 0:
+                Fail("unknown attribute android:" + e.items.Get(i))
+            end
+            if id > last and id < best_id:
+                best = i
+                best_id = id
+            end
+        end
+        if best < 0:
+            Fail("repeated item in style " + e.name)
+        end
+        Put32(b, best_id)
+        put_value(b, Resolve(t, e.items.Get(best), e.texts.Get(best)), values)
+        last = best_id
+        done++
+    end
+end
+
+func string_types(t: Table): compress.ByteBuf:
+    mut p := NewPool()
+    each name in t.types:
+        Intern(p, name)
+    end
+    ret PoolChunk(p)
+end
+
+func find_entry(t: Table, type_name: str, name: str, config: str): int:
+    mut fallback := -1
+    repeat t.entries.Len() in i:
+        e := t.entries.Get(i)
+        if not str.Equals(e.type_name, type_name) or not str.Equals(e.name, name) or not str.Equals(
+            e.config, config
+        ):
+            continue
+        end
+        if not e.derived:
+            ret i
+        end
+        if fallback < 0:
+            fallback = i
+        end
+    end
+    ret fallback
+end
+
+func type_chunks(out &: compress.ByteBuf, t: Table, index: int, keys &: Pool, values &: Pool):
+    type_name := t.types.Get(index)
+    names := t.names.Get(index)
+    mut configs := Vector {} as Vector<str>
+    defer configs.Free()
+    each e in t.entries:
+        if str.Equals(e.type_name, type_name) and not holds(configs, e.config):
+            configs.Push(e.config)
+        end
+    end
+    Put16(out, 0x0202)
+    Put16(out, 16)
+    Put32(out, 16 + 4 * names.Len())
+    Put8(out, index + 1)
+    Put8(out, 0)
+    Put16(out, 0)
+    Put32(out, names.Len())
+    each name in names:
+        mut flags := 0
+        each e in t.entries:
+            if str.Equals(e.type_name, type_name) and str.Equals(e.name, name):
+                flags |= config_flags(e.config)
+            end
+        end
+        Put32(out, flags)
+    end
+    each config in configs:
+        mut offsets := compress.NewByteBufCap(64)
+        mut data := compress.NewByteBufCap(256)
+        each name in names:
+            at := find_entry(t, type_name, name, config)
+            if at < 0:
+                Put32(offsets, -1)
+            else:
+                Put32(offsets, data.len)
+                put_entry(data, t, t.entries.Get(at), Intern(keys, name), values)
+            end
+        end
+        header := 84
+        Put16(out, 0x0201)
+        Put16(out, header)
+        Put32(out, header + offsets.len + data.len)
+        Put8(out, index + 1)
+        Put8(out, 0)
+        Put16(out, 0)
+        Put32(out, names.Len())
+        Put32(out, header + offsets.len)
+        config_bytes(out, config)
+        PutBuf(out, offsets)
+        PutBuf(out, data)
+    end
+end
+
+func TableBytes(t: Table, package_name: str): compress.ByteBuf:
+    mut keys := NewPool()
+    mut values := NewPool()
+    mut chunks := compress.NewByteBufCap(4096)
+    repeat t.types.Len() in i:
+        type_chunks(chunks, t, i, keys, values)
+    end
+    types := string_types(t)
+    key_pool := PoolChunk(keys)
+    value_pool := PoolChunk(values)
+    header := 288
+    size := header + types.len + key_pool.len + chunks.len
+    mut out := compress.NewByteBufCap(size + value_pool.len + 16)
+    Put16(out, 0x0002)
+    Put16(out, 12)
+    Put32(out, 12 + value_pool.len + size)
+    Put32(out, 1)
+    PutBuf(out, value_pool)
+    Put16(out, 0x0200)
+    Put16(out, header)
+    Put32(out, size)
+    Put32(out, 0x7f)
+    if package_name.Len() > 127:
+        Fail("the application id is too long: " + package_name)
+    end
+    bytes := package_name as void* as u8*
+    repeat 128 in i:
+        Put16(out, i < package_name.Len() ? bytes[i] as int : 0)
+    end
+    Put32(out, header)
+    Put32(out, t.types.Len())
+    Put32(out, header + types.len)
+    Put32(out, keys.items.Len())
+    Put32(out, 0)
+    PutBuf(out, types)
+    PutBuf(out, key_pool)
+    PutBuf(out, chunks)
+    ret out
+end

@@ -10,6 +10,8 @@ import sync
 import thread
 import os.process
 import os.platform
+import os.internal.fdio
+import fs
 
 include lg "../logger.salam"
 include i18 "../i18n.salam"
@@ -22,25 +24,48 @@ include lx "../lexer/lexer.salam"
 include ps "../parser/parser.salam"
 include sm "../semantic/semantic.salam"
 include pth "../sal_path.salam"
+include pm "../pkgmgr/pkgmgr.salam"
+include cc "../condcomp.salam"
 
 const kTestTimeoutSlackMs := 300000
 const kTestOutputClip := 4000
 const kTestMaxJobs := 256
+const kTestStopGraceMs := 3000
+const kNoSubtest := "no subtest matches"
+const kElsewhere := "all its tests are for another platform"
+const kNotFinished := "the program ended before its tests finished"
 
 mut g_rt_paths := Vector {} as Vector<str>
 mut g_rt_reports := Vector {} as Vector<str>
 mut g_rt_builds := Vector {} as Vector<str>
 mut g_rt_covers := Vector {} as Vector<str>
+mut g_rt_runs := Vector {} as Vector<str>
+mut g_rt_extra := Vector {} as Vector<str>
 mut g_rt_results := Vector {} as Vector<JobResult>
 mut g_rt_next := 0
 mut g_rt_mu := sync.Mutex {}
 mut g_rt_stop := false
 mut g_rt_opt := Dr {}
 mut g_test_seq := 0
+mut g_launch_mu := sync.Mutex {}
+mut g_launch_locked := false
+mut g_child_pid := 0
+mut g_round_skips := 0
+mut g_rerun_saved := Vector {} as Vector<str>
+mut g_rerun_gone := Vector {} as Vector<str>
+mut g_round_updates := ""
+mut g_round_done := ""
+mut g_round_limit := 0
+mut g_disc_defines := Vector {} as Vector<str>
+mut g_disc_target := ""
+mut g_write_failed := false
 
 struct TestFn:
     pub name: str = ""
     pub line: int = 0
+    pub end_line: int = 0
+    pub throws: bool = false
+    pub fuzz: bool = false
 end
 
 struct TestFile:
@@ -52,10 +77,16 @@ struct TestFile:
     pub others: Vector<TestFn> = Vector {}
     pub bench: bool = false
     pub has_main: bool = false
+    pub main_at: int = -1
+    pub main_name: str = ""
+    pub setup: str = ""
+    pub teardown: str = ""
     pub has_testing: bool = false
     pub insert_at: int = 0
-    pub insert_after_import: bool = false
     pub parsed: bool = true
+    pub notes: Vector<str> = Vector {}
+    pub includes: Vector<str> = Vector {}
+    pub uses: Vector<str> = Vector {}
 end
 
 struct ExpectItem:
@@ -75,6 +106,10 @@ struct Expectations:
     pub args: str = ""
     pub has_check: bool = false
     pub error: str = ""
+    pub flags: str = ""
+    pub defines: Vector<str> = Vector {}
+    pub consts: Vector<str> = Vector {}
+    pub notes: Vector<str> = Vector {}
 end
 
 struct TestReport:
@@ -83,6 +118,12 @@ struct TestReport:
     pub passed: int = 0
     pub failed: int = 0
     pub reason: str = ""
+    pub units: int = 0
+    pub bad_units: int = 0
+    pub skipped_units: int = 0
+    pub failed_names: str = ""
+    pub notes: str = ""
+    pub hidden: Vector<str> = Vector {}
 end
 
 struct CheckResult:
@@ -94,6 +135,7 @@ end
 struct FileRun:
     pub built: bool = true
     pub res: process.RunResult = process.RunResult {}
+    pub asserted: bool = false
 end
 
 struct JobResult:
@@ -107,18 +149,36 @@ struct JobResult:
     pub failed: int = 0
     pub ms: i64 = 0
     pub timed_out: bool = false
+    pub units: int = 0
+    pub bad_units: int = 0
+    pub skipped_units: int = 0
+    pub failed_names: str = ""
+    pub notes: str = ""
+    pub hidden: Vector<str> = Vector {}
 end
 
-func is_test_name(name: str): bool:
-    ret str.StartsWith(name, "test_") or str.StartsWith(name, "آزمون")
+struct TcMsg:
+    pub kind: str = ""
+    pub name: str = ""
+    pub message: str = ""
+    pub details: str = ""
+    pub location: str = ""
+    pub duration: str = ""
+    pub before: str = ""
 end
 
-func is_bench_name(name: str): bool:
-    ret str.StartsWith(name, "bench_") or str.StartsWith(name, "محک")
+struct CaseRun:
+    pub name: str = ""
+    pub line: int = 0
+    pub status: str = "pass"
+    pub message: str = ""
+    pub details: str = ""
+    pub ms: int = 0
+    pub output: str = ""
 end
 
 func is_test_file_name(name: str): bool:
-    ret str.EndsWith(name, "_test.salam") or str.EndsWith(name, ".test.salam")
+    ret pth.IsTestFileName(name)
 end
 
 func skip_dir(name: str): bool:
@@ -146,8 +206,89 @@ func test_files_under(dir: str, out &: Vector<str>):
             test_files_under(full, out)
         else is_test_file_name(n):
             out.Push(full)
+        else str.EndsWith(n, ".salam") and not str.StartsWith(n, "_") and has_golden(full):
+            out.Push(full)
         end
     end
+end
+
+func glob_at(p: str, pi: int, s: str, si: int): bool:
+    np := str.Len(p)
+    ns := str.Len(s)
+    if pi >= np:
+        ret si >= ns
+    end
+    c := co.ByteAt(p, pi)
+    if c == 42:
+        if pi + 1 < np and co.ByteAt(p, pi + 1) == 42:
+            rest := pi + 2
+            if rest < np and co.ByteAt(p, rest) == 47 and glob_at(p, rest + 1, s, si):
+                ret true
+            end
+            mut k := si
+            until k <= ns:
+                if glob_at(p, rest, s, k):
+                    ret true
+                end
+                k++
+            end
+            ret false
+        end
+        mut j := si
+        until j <= ns:
+            if glob_at(p, pi + 1, s, j):
+                ret true
+            end
+            if j < ns and co.ByteAt(s, j) == 47:
+                ret false
+            end
+            j++
+        end
+        ret false
+    end
+    if si >= ns:
+        ret false
+    end
+    b := co.ByteAt(s, si)
+    if c == 63:
+        ret b != 47 and glob_at(p, pi + 1, s, si + 1)
+    end
+    ret b == c and glob_at(p, pi + 1, s, si + 1)
+end
+
+func clean_rel(path: str): str:
+    mut rel := str.Replace(path, "\\", "/")
+    until str.StartsWith(rel, "./"):
+        rel = str.Substr(rel, 2, str.Len(rel) - 2)
+    end
+    until str.Len(rel) > 1 and str.EndsWith(rel, "/"):
+        rel = str.Substr(rel, 0, str.Len(rel) - 1)
+    end
+    ret rel
+end
+
+func test_excluded(path: str, pats: Vector<str>): bool:
+    rel := clean_rel(path)
+    each raw in pats:
+        p := clean_rel(str.Trim(raw))
+        if str.Len(p) == 0:
+            continue
+        end
+        if str.Contains(p, "/"):
+            if glob_at(p, 0, rel, 0) or glob_at(p + "/**", 0, rel, 0):
+                ret true
+            end
+        else:
+            segs := str.Split(rel, "/")
+            defer segs.Free()
+            each seg in segs:
+                if glob_at(p, 0, seg, 0):
+                    ret true
+                end
+            end
+        end
+    end
+    ret false
 end
 
 func sort_paths(v &: Vector<str>):
@@ -174,6 +315,22 @@ func dedupe_paths(sorted: Vector<str>): Vector<str>:
     ret out
 end
 
+func is_setup_name(name: str): bool:
+    ret str.Equals(name, "setup") or lp.IdentEqual(name, "آماده سازی")
+end
+
+func is_teardown_name(name: str): bool:
+    ret str.Equals(name, "teardown") or lp.IdentEqual(name, "پاک سازی")
+end
+
+func name_offset(text: str, from: int, name: str): int:
+    k := str.IndexFrom(text, name, from)
+    if k < 0 or k > from + 400:
+        ret -1
+    end
+    ret k
+end
+
 func param_count(a &: at.Ast, nid: int): int:
     mut n := 0
     each c in at.Get(a, nid).list:
@@ -184,7 +341,76 @@ func param_count(a &: at.Ast, nid: int): int:
     ret n
 end
 
-func discover_tests(path: str, tf &: TestFile): bool:
+func define_of(flag: str): str:
+    if str.StartsWith(flag, "--define="):
+        ret str.Substr(flag, 9, str.Len(flag) - 9)
+    end
+    if str.StartsWith(flag, "-D") and str.Len(flag) > 2:
+        ret str.Substr(flag, 2, str.Len(flag) - 2)
+    end
+    ret ""
+end
+
+func discover_defines(text: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    each d in g_disc_defines:
+        out.Push(d)
+    end
+    flags := text_flags(text)
+    defer flags.Free()
+    each f in flags:
+        d := define_of(f)
+        if str.Len(d) > 0:
+            out.Push(d)
+        end
+    end
+    ret out
+end
+
+func shape_note(a &: at.Ast, nid: int, text: str): str:
+    n := at.Get(a, nid)
+    fuzz := at.IsFuzzName(n.name)
+    if n.is_extern or not (fuzz or at.IsTestName(n.name) or at.IsBenchName(n.name)):
+        ret ""
+    end
+    if count_text(text, n.name + "(") > 1:
+        ret ""
+    end
+    mut why := "generic"
+    if fuzz:
+        why = "fuzz"
+    else param_count(a, nid) > 0:
+        why = "params"
+    else n.ty != 0:
+        why = at.TestFuncKind(a, nid) == 2 ? "throws" : "result"
+    end
+    ret why + "\t" + conv.FormatInt(n.begin_line as i64) + "\t" + n.name
+end
+
+func note_uses(a &: at.Ast, id: int, uses &: Vector<str>):
+    if id == 0:
+        ret
+    end
+    n := at.Get(a, id)
+    if (n.kind == at.AST_IDENTIFIER or n.kind == at.AST_MEMBER) and
+        (at.IsTestName(n.name) or at.IsFuzzName(n.name) or at.IsBenchName(n.name)):
+        owner := n.kind == at.AST_MEMBER ? at.Get(a, n.a).name : ""
+        uses.Push(owner + "\t" + n.name)
+    end
+    note_uses(a, n.ty, uses)
+    note_uses(a, n.a, uses)
+    note_uses(a, n.b, uses)
+    note_uses(a, n.c, uses)
+    note_uses(a, n.d, uses)
+    repeat at.ChildCount(a, id) in i:
+        note_uses(a, at.Child(a, id, i), uses)
+    end
+    repeat at.DimCount(a, id) in di:
+        note_uses(a, at.Dim(a, id, di), uses)
+    end
+end
+
+func discover_for(path: str, tf &: TestFile, target: str): bool:
     mut sf := src.New()
     if not src.Load(path, sf):
         ret false
@@ -202,39 +428,92 @@ func discover_tests(path: str, tf &: TestFile): bool:
     tf.parsed = lexed and parsed
     entry := lp.Entry(tf.pack)
     mut first := -1
-    mut last_import := -1
+    each nid in at.Get(a, prog).list:
+        n := at.Get(a, nid)
+        if first < 0 and not n.synthetic:
+            first = n.begin_index as int
+        end
+    end
+    if tf.parsed:
+        defines := discover_defines(tf.text)
+        defer defines.Free()
+        mut table := cc.TableBuild(target, defines)
+        cc.TableSetPack(table, tf.pack)
+        _pruned := cc.PruneProgram(a, lgr, path, table, prog)
+        cc.TableFree(table)
+    end
     each nid in at.Get(a, prog).list:
         n := at.Get(a, nid)
         if n.synthetic:
             continue
         end
-        if first < 0:
-            first = n.begin_index as int
-        end
         if n.kind == at.AST_IMPORT:
-            last_import = n.begin_index as int
             spec := n.value_kind == tok.TV_STRING ? n.value_str : n.name
             if str.Equals(spec, "testing") or lp.IdentEqual(spec, "آزمایش"):
                 tf.has_testing = true
             end
+            if n.value_kind == tok.TV_STRING and not n.is_extern:
+                alias := str.Len(n.name) > 0 ? n.name : pth.PathStem(spec)
+                tf.includes.Push(alias + "\t" + spec)
+            end
         else n.kind == at.AST_FUNC_DEF:
             if str.Equals(n.name, "main") or lp.IdentEqual(n.name, entry):
                 tf.has_main = true
-            else is_test_name(n.name) and param_count(a, nid) == 0 and n.ty == 0:
-                tf.fns.Push(TestFn { name = n.name, line = n.begin_line as int })
-            else is_bench_name(n.name) and param_count(a, nid) == 0 and n.ty == 0:
-                tf.benches.Push(TestFn { name = n.name, line = n.begin_line as int })
+                tf.main_at = name_offset(tf.text, n.begin_index as int, n.name)
+                tf.main_name = n.name
+            else at.TestFuncKind(a, nid) == 1 or at.TestFuncKind(a, nid) == 3:
+                tf.fns.Push(
+                    TestFn {
+                        name = n.name,
+                        line = n.begin_line as int,
+                        end_line = n.end_line as int,
+                        throws = n.ty != 0,
+                        fuzz = at.TestFuncKind(a, nid) == 3
+                    }
+                )
+            else is_setup_name(n.name) and param_count(a, nid) == 0 and n.ty == 0:
+                tf.setup = n.name
+            else is_teardown_name(n.name) and param_count(a, nid) == 0 and n.ty == 0:
+                tf.teardown = n.name
+            else at.TestFuncKind(a, nid) == 2 and n.ty == 0:
+                tf.benches.Push(
+                    TestFn { name = n.name, line = n.begin_line as int, end_line = n.end_line as int }
+                )
+            else:
+                note := shape_note(a, nid, tf.text)
+                if str.Len(note) > 0:
+                    tf.notes.Push(note)
+                end
             end
         end
     end
+    note_uses(a, prog, tf.uses)
     at.FreeAst(a)
-    if last_import >= 0:
-        tf.insert_at = last_import
-        tf.insert_after_import = true
-    else first >= 0:
+    if first >= 0:
         tf.insert_at = first
     end
     ret true
+end
+
+func discover_tests(path: str, tf &: TestFile): bool:
+    ret discover_for(path, tf, g_disc_target)
+end
+
+func tests_elsewhere(path: str): bool:
+    each target in [
+        "x86_64-linux-gnu",
+        "x86_64-w64-windows-gnu",
+        "arm64-apple-macos",
+        "aarch64-linux-android24",
+        "arm64-apple-ios",
+        "wasm32-unknown-unknown"
+    ]:
+        mut tf := TestFile {}
+        if discover_for(path, tf, target) and tf.parsed and tf.fns.Len() > 0:
+            ret true
+        end
+    end
+    ret false
 end
 
 func normalize_digits(s: str): str:
@@ -309,29 +588,65 @@ func looks_like_code(s: str): bool:
     ret false
 end
 
+func fa_directive(name: str, canon: str): bool:
+    ret lp.IdentEqual(str.Replace(name, "-", " "), canon)
+end
+
 func is_expect(name: str, upper: str, en: str, fa1: str, fa2: str): bool:
-    ret str.Equals(upper, en) or str.Equals(name, fa1) or str.Equals(name, fa2)
+    ret str.Equals(upper, en) or fa_directive(name, fa1) or fa_directive(name, fa2)
 end
 
-func is_expect_msg(name: str, upper: str): bool:
-    ret is_expect(
-        name, upper, "EXPECT-MSG", "انتظار-پیام", "توقع-پیام"
-    ) or str.Equals(name, "انتظار پیام") or str.Equals(name, "توقع پیام")
+func first_word(s: str): str:
+    t := str.Trim(s)
+    sp := t.Find(" ")
+    ret sp < 0 ? t : str.Substr(t, 0, sp)
 end
 
-func is_expect_fixes(name: str, upper: str): bool:
-    ret is_expect(
-        name, upper, "EXPECT-FIXES", "انتظار-اصلاحها", "توقع-اصلاحها"
-    ) or str.Equals(name, "انتظار-اصلاح ها")
+func odd_directive(name: str, upper: str): bool:
+    if str.Contains(name, " "):
+        at := name.Find(" ")
+        head := str.Substr(name, 0, at)
+        tail := str.Substr(name, at + 1, str.Len(name) - at - 1)
+        if not fa_directive(head, "انتظار") and not fa_directive(head, "توقع"):
+            ret false
+        end
+        each known in ["نه", "خط", "خطا", "کد", "پیام", "هشدارها", "اصلاحها", "پرونده", "پایه"]:
+            if fa_directive(first_word(tail), known):
+                ret true
+            end
+        end
+        ret false
+    end
+    each head in ["EXPECT-", "EXPECT_", "ONLY-", "ONLY_", "SKIP-", "SKIP_"]:
+        if str.StartsWith(upper, head):
+            ret true
+        end
+    end
+    ret str.StartsWith(name, "EXPECT") and str.Equals(name, upper)
+end
+
+func odd_os(list: str): str:
+    known := "linux gnu mac macos osx darwin windows win win32 freebsd android wasm ios openbsd netbsd "
+    parts := str.Split(list, ",")
+    defer parts.Free()
+    each raw in parts:
+        p := str.Trim(raw).Lower()
+        if str.Len(p) > 0 and not str.Contains(" " + known, " " + p + " "):
+            ret p
+        end
+    end
+    ret ""
 end
 
 func parse_expectations(text: str): Expectations:
     mut ex := Expectations {}
+    mut line_no := 0
     lines := str.Split(text, "\n")
     defer lines.Free()
     mut scanning := true
     mut in_block := false
     each raw in lines:
+        line_no++
         if not scanning:
             continue
         end
@@ -368,67 +683,86 @@ func parse_expectations(text: str): Expectations:
             ex.items.Push(ExpectItem { kind = "out", text = str.Clone(value) })
         else is_expect(name, upper, "EXPECT-NOT", "انتظار نه", "توقع نه"):
             ex.items.Push(ExpectItem { kind = "not", text = str.Clone(value) })
-        else is_expect(name, upper, "EXPECT-LINE", "انتظار-خط", "توقع-خط"):
+        else is_expect(name, upper, "EXPECT-LINE", "انتظار خط", "توقع خط"):
             ex.items.Push(ExpectItem { kind = "line", text = str.Clone(value) })
-        else is_expect(name, upper, "EXPECT-STDERR", "انتظار-خطا", "توقع-خطا"):
+        else is_expect(name, upper, "EXPECT-STDERR", "انتظار خطا", "توقع خطا"):
             ex.items.Push(ExpectItem { kind = "err", text = str.Clone(value) })
-        else is_expect(name, upper, "EXPECT-STDERR-NOT", "انتظار-خطا-نه", "توقع-خطا-نه"):
+        else is_expect(name, upper, "EXPECT-STDERR-NOT", "انتظار خطا نه", "توقع خطا نه"):
             ex.items.Push(ExpectItem { kind = "errnot", text = str.Clone(value) })
-        else is_expect(name, upper, "EXPECT-EXIT", "انتظار-کد", "توقع-کد"):
+        else is_expect(name, upper, "EXPECT-EXIT", "انتظار کد", "توقع کد"):
             if not is_int_text(value):
                 ex.error = name + " needs a number, got '" + value + "'"
             end
             ex.items.Push(ExpectItem { kind = "exit", num = parse_int_text(value) })
-        else is_expect(name, upper, "EXPECT-CODE", "انتظار-کد-خطا", "توقع-کد-خطا"):
+        else is_expect(name, upper, "EXPECT-CODE", "انتظار کد خطا", "توقع کد خطا"):
             if not is_int_text(value):
                 ex.error = name + " needs a diagnostic code, got '" + value + "'"
             end
             ex.has_check = true
             ex.items.Push(ExpectItem { kind = "code", num = parse_int_text(value) })
-        else is_expect(name, upper, "EXPECT-ERROR", "انتظار-خطا-کد", "توقع-خطا-کد"):
+        else is_expect(name, upper, "EXPECT-ERROR", "انتظار خطا کد", "توقع خطا کد"):
             if not is_int_text(value):
                 ex.error = name + " needs a diagnostic code, got '" + value + "'"
             end
             ex.has_check = true
             ex.items.Push(ExpectItem { kind = "code", num = parse_int_text(value) })
-        else is_expect_msg(name, upper):
+        else is_expect(name, upper, "EXPECT-MSG", "انتظار پیام", "توقع پیام"):
             ex.has_check = true
             ex.items.Push(ExpectItem { kind = "msg", text = str.Clone(value) })
-        else is_expect(name, upper, "EXPECT-WARNINGS", "انتظار-هشدارها", "توقع-هشدارها"):
+        else is_expect(name, upper, "EXPECT-WARNINGS", "انتظار هشدارها", "توقع هشدارها"):
             if not is_int_text(value):
                 ex.error = name + " needs a number, got '" + value + "'"
             end
             ex.has_check = true
             ex.items.Push(ExpectItem { kind = "warnings", num = parse_int_text(value) })
-        else is_expect_fixes(name, upper):
+        else is_expect(name, upper, "EXPECT-FIXES", "انتظار اصلاحها", "توقع اصلاحها"):
             if not is_int_text(value):
                 ex.error = name + " needs a number, got '" + value + "'"
             end
             ex.has_check = true
             ex.items.Push(ExpectItem { kind = "fixes", num = parse_int_text(value) })
-        else is_expect(name, upper, "EXPECT-FILE", "انتظار-پرونده", "توقع-پرونده"):
+        else is_expect(name, upper, "EXPECT-FILE", "انتظار پرونده", "توقع پرونده"):
             ex.items.Push(ExpectItem { kind = "file", text = str.Clone(value) })
-        else is_expect(name, upper, "SKIP", "رد شدن", "ردشدن"):
+        else is_expect(name, upper, "SKIP", "رد شدن", "رد شدن"):
             if str.Len(value) > 0:
                 ex.skip_reason = str.Clone(value)
             else:
                 ex.skip_reason = "skipped"
             end
-        else is_expect(name, upper, "ONLY-OS", "فقط-سیستم", "فقط سیستم"):
+        else is_expect(name, upper, "ONLY-OS", "فقط سیستم", "فقط سیستم"):
             ex.only_os = str.Clone(value)
-        else is_expect(name, upper, "SKIP-OS", "رد-سیستم", "رد سیستم"):
+        else is_expect(name, upper, "SKIP-OS", "رد سیستم", "رد سیستم"):
             ex.skip_os = str.Clone(value)
-        else is_expect(name, upper, "ONLY-ARCH", "فقط-معماری", "فقط معماری"):
+        else is_expect(name, upper, "ONLY-ARCH", "فقط معماری", "فقط معماری"):
             ex.only_arch = str.Clone(value)
-        else is_expect(name, upper, "SKIP-ARCH", "رد-معماری", "رد معماری"):
+        else is_expect(name, upper, "SKIP-ARCH", "رد معماری", "رد معماری"):
             ex.skip_arch = str.Clone(value)
         else is_expect(name, upper, "TIMEOUT", "مهلت", "مهلت"):
             if not is_int_text(value):
                 ex.error = name + " needs a number of milliseconds, got '" + value + "'"
             end
             ex.timeout_ms = parse_int_text(value)
-        else is_expect(name, upper, "ARGS", "آرگومانها", "آرگومان ها"):
+        else is_expect(name, upper, "ARGS", "آرگومانها", "آرگومانها"):
             ex.args = str.Clone(value)
+        else is_expect(name, upper, "EXPECT-BASE", "انتظار پایه", "توقع پایه"):
+            ex.items.Push(ExpectItem { kind = "out", text = str.Clone(value) })
+        else is_expect(name, upper, "FLAGS", "پرچم", "پرچمها"):
+            if str.Len(ex.flags) == 0:
+                ex.flags = str.Clone(value)
+            end
+        else is_expect(name, upper, "DEFINE", "تعریف", "تعریف"):
+            ex.defines.Push(first_word(value))
+        else is_expect(name, upper, "CONST", "ثابت", "ثابت"):
+            ex.consts.Push(first_word(value))
+        else odd_directive(name, upper):
+            ex.notes.Push("directive\t" + conv.FormatInt(line_no as i64) + "\t" + name)
+        end
+        if is_expect(name, upper, "ONLY-OS", "فقط سیستم", "فقط سیستم") or
+            is_expect(name, upper, "SKIP-OS", "رد سیستم", "رد سیستم"):
+            bad_os := odd_os(value)
+            if str.Len(bad_os) > 0:
+                ex.notes.Push("os\t" + conv.FormatInt(line_no as i64) + "\t" + bad_os)
+            end
         end
     end
     ret ex
@@ -498,18 +832,64 @@ func skip_reason_for(ex: Expectations): str:
     ret ""
 end
 
+func sidecar_skip(path: str): str:
+    base := base_of(path)
+    if os.Exists(base + ".network") and not str.Equals(os.Env("SALAM_TEST_NETWORK"), "1"):
+        ret "needs the network; set SALAM_TEST_NETWORK=1"
+    end
+    if os.Exists(base + ".interactive") and not str.Equals(os.Env("SALAM_TEST_INTERACTIVE"), "1"):
+        ret "opens a window; set SALAM_TEST_INTERACTIVE=1 on a desktop session"
+    end
+    if SALAM_OS_WINDOWS:
+        if os.Exists(base + ".posix"):
+            ret "needs a POSIX host"
+        end
+    end
+    redis_ok := str.Equals(os.Env("REDIS_OK"), "1") or str.Equals(
+        os.Env("SALAM_TEST_REDIS"), "1"
+    )
+    if os.Exists(base + ".redis") and not redis_ok:
+        ret "needs a Redis server on 127.0.0.1:6379; set SALAM_TEST_REDIS=1"
+    end
+    if os.Exists(base + ".ipv6") and not ipv6_loopback():
+        ret "needs IPv6 loopback (::1)"
+    end
+    if os.Exists(base + ".x11") and not x11_display():
+        ret "needs an X11 display (DISPLAY)"
+    end
+    ret ""
+end
+
+func ipv6_loopback(): bool:
+    if str.Equals(os.Env("IPV6_OK"), "1"):
+        ret true
+    end
+    table := "/proc/net/if_inet6"
+    if not os.Exists(table):
+        ret false
+    end
+    ret str.Contains(os.ReadFile(table), "00000000000000000000000000000001 ")
+end
+
+func x11_display(): bool:
+    if SALAM_OS_LINUX:
+        ret str.Len(os.Env("DISPLAY")) > 0
+    else:
+        ret false
+    end
+end
+
 func tc_value(s: str): str:
     mut out := str.Replace(s, "|", "||")
     out = str.Replace(out, "'", "|'")
+    out = str.Replace(out, "\n", "|n")
+    out = str.Replace(out, "\r", "|r")
     out = str.Replace(out, "[", "|[")
     ret str.Replace(out, "]", "|]")
 end
 
-func test_selected(name: str, filter: str): bool:
-    if str.Len(filter) == 0:
-        ret true
-    end
-    mut f := filter
+func one_selected(name: str, part: str): bool:
+    mut f := part
     at_start := str.StartsWith(f, "^")
     if at_start:
         f = str.Substr(f, 1, str.Len(f) - 1)
@@ -528,6 +908,79 @@ func test_selected(name: str, filter: str): bool:
     ret str.Contains(name, f)
 end
 
+func part_selected(name0: str, part0: str): bool:
+    name := str.Replace(name0, "\u200c", " ")
+    defer mem.Free(name as void*)
+    part := str.Replace(part0, "\u200c", " ")
+    defer mem.Free(part as void*)
+    alts := str.Split(part, "|")
+    defer alts.Free()
+    each alt in alts:
+        if one_selected(name, alt):
+            ret true
+        end
+    end
+    ret false
+end
+
+func level_part(filter: str, depth: int): str:
+    parts := str.Split(filter, "/")
+    defer parts.Free()
+    ret depth < parts.Len() ? str.Clone(parts.Get(depth)) : ""
+end
+
+func test_selected(name: str, filter: str, skip: str): bool:
+    if str.Len(skip) > 0 and not str.Contains(skip, "/") and part_selected(name, skip):
+        ret false
+    end
+    ret str.Len(filter) == 0 or part_selected(name, level_part(filter, 0))
+end
+
+func next_rand(x: i64): i64:
+    ret (x * 1103515245 + 12345) % 2147483648
+end
+
+func text_hash(s: str): i64:
+    mut h := 0 as i64
+    n := str.Len(s)
+    repeat n in i:
+        h = (h * 31 + (co.ByteAt(s, i) as i64)) % 2147483648
+    end
+    ret h
+end
+
+func shuffle_tests(v &: Vector<TestFn>, seed: i64):
+    mut x := seed % 2147483648
+    if x < 0:
+        x = -x
+    end
+    mut i := v.Len() - 1
+    until i > 0:
+        x = next_rand(x)
+        j := (x % ((i + 1) as i64)) as int
+        t := v.Get(i)
+        v.Set(i, v.Get(j))
+        v.Set(j, t)
+        i--
+    end
+end
+
+func shuffle_paths(v &: Vector<str>, seed: i64):
+    mut x := seed % 2147483648
+    if x < 0:
+        x = -x
+    end
+    mut i := v.Len() - 1
+    until i > 0:
+        x = next_rand(x)
+        j := (x % ((i + 1) as i64)) as int
+        t := v.Get(i)
+        v.Set(i, v.Get(j))
+        v.Set(j, t)
+        i--
+    end
+end
+
 func tname(fa: bool, en: str, persian: str): str:
     ret fa ? persian : en
 end
@@ -540,41 +993,35 @@ func test_line_start(text: str, i: int): int:
     ret k
 end
 
-func test_next_line(text: str, i: int): int:
-    n := str.Len(text)
-    mut k := i
-    until k < n and co.ByteAt(text, k) != 10:
-        k++
-    end
-    ret k < n ? k + 1 : n
-end
-
 func salam_quote(s: str): str:
     ret "\"" + str.Replace(str.Replace(s, "\\", "\\\\"), "\"", "\\\"") + "\""
 end
 
 func test_harness(
-    tf: TestFile, format: str, run: str, shown: str, cover_n: int, cover_dump: str
+    tf: TestFile,
+    format: str,
+    run: str,
+    skip: str,
+    count: int,
+    shown: str,
+    cover_n: int,
+    cover_dump: str
 ): str:
     p := tf.pack
     fa := p == lp.LP_FA
     pk := tname(fa, "testing", "آزمایش") + "."
     imp := lp.Spelling(p, tok.TK_KW_IMPORT)
     mut text := tf.text
+    if tf.has_main and tf.main_at >= 0:
+        after := tf.main_at + str.Len(tf.main_name)
+        text = str.Substr(text, 0, tf.main_at) + "_salam_user_main" + str.Substr(
+            text, after, str.Len(text) - after
+        )
+    end
     if not tf.has_testing:
-        line := imp + " " + tname(fa, "testing", "آزمایش") + "\n"
-        if tf.insert_after_import:
-            at_i := test_next_line(text, tf.insert_at)
-            pre := at_i == str.Len(text) and at_i > 0 and co.ByteAt(text, at_i - 1) != 10 ? "\n" : ""
-            text = str.Substr(text, 0, at_i) + pre + line + str.Substr(
-                text, at_i, str.Len(text) - at_i
-            )
-        else:
-            at_i := test_line_start(text, tf.insert_at)
-            text = str.Substr(text, 0, at_i) + line + "\n" + str.Substr(
-                text, at_i, str.Len(text) - at_i
-            )
-        end
+        word := imp + " " + tname(fa, "testing", "آزمایش") + " "
+        at_i := test_line_start(text, tf.insert_at)
+        text = str.Substr(text, 0, at_i) + word + str.Substr(text, at_i, str.Len(text) - at_i)
     end
     mut b := str.NewBuilder()
     str.BufAppend(b, text)
@@ -595,6 +1042,11 @@ func test_harness(
             b, "    " + pk + tname(fa, "SetFilter", "پالایه آزمون") + "(" + salam_quote(run) + ")\n"
         )
     end
+    if str.Len(skip) > 0:
+        str.BufAppend(
+            b, "    " + pk + tname(fa, "SetSkip", "پالایه رد") + "(" + salam_quote(skip) + ")\n"
+        )
+    end
     str.BufAppend(
         b, "    " + pk + tname(fa, "SuiteStart", "شروع مجموعه") + "(" + salam_quote(shown) + ")\n"
     )
@@ -606,46 +1058,98 @@ func test_harness(
             ) + ")\n"
         )
     end
+    api_test := api_test_entry(tf.path)
+    if api_test:
+        str.BufAppend(b, "    __salam_api_test_begin()\n")
+    end
     if_kw := lp.Spelling(p, tok.TK_KW_IF)
+    if str.Len(tf.setup) > 0:
+        str.BufAppend(b, "    " + tf.setup + "()\n")
+    end
     if tf.others.Len() > 0:
         str.BufAppend(
             b, "    " + if_kw + " " + pk + tname(fa, "BenchSkipped", "محک نادیده") + "():\n"
         )
         each o in tf.others:
-            str.BufAppend(b, "        " + o.name + "()\n")
+            call := o.name + (o.fuzz ? "(\"\")" : "()")
+            if o.throws:
+                str.BufAppend(b, "        " + lp.Spelling(p, tok.TK_KW_TRY) + ":\n")
+                str.BufAppend(b, "            " + call + "\n")
+                str.BufAppend(b, "        " + lp.Spelling(p, tok.TK_KW_CATCH) + " _salam_err:\n")
+                str.BufAppend(
+                    b,
+                    "            " + pk + tname(fa, "FailErr", "شکست با خطا") + "(_salam_err)\n"
+                )
+                str.BufAppend(b, "        " + lp.EndSpelling(p) + "\n")
+            else:
+                str.BufAppend(b, "        " + call + "\n")
+            end
         end
         str.BufAppend(b, "    " + lp.EndSpelling(p) + "\n")
+    end
+    mut ind := "    "
+    if count > 1:
+        str.BufAppend(
+            b, "    " + lp.Spelling(p, tok.TK_KW_REPEAT) + " " + conv.FormatInt(count as i64) + ":\n"
+        )
+        ind = "        "
     end
     each f in tf.fns:
         str.BufAppend(
             b,
-            "    " + if_kw + " " + pk + tname(
+            ind + if_kw + " " + pk + tname(
                 fa, "Selected", "انتخاب شده"
             ) + "(" + salam_quote(f.name) + "):\n"
         )
         str.BufAppend(
             b,
-            "        " + pk + tname(
+            ind + "    " + pk + tname(
                 fa, "Begin", "شروع آزمون"
             ) + "(" + salam_quote(f.name) + ", " + conv.FormatInt(f.line as i64) + ")\n"
         )
         if tf.bench:
             until_kw := lp.Spelling(p, tok.TK_KW_UNTIL)
             str.BufAppend(
-                b, "        " + pk + tname(fa, "BenchStart", "شروع محک") + "()\n"
+                b, ind + "    " + pk + tname(fa, "BenchStart", "شروع محک") + "()\n"
             )
             str.BufAppend(
                 b,
-                "        " + until_kw + " " + pk + tname(
+                ind + "    " + until_kw + " " + pk + tname(
                     fa, "BenchMore", "محک ادامه دارد"
                 ) + "():\n"
             )
-            str.BufAppend(b, "            " + f.name + "()\n")
-            str.BufAppend(b, "        " + lp.EndSpelling(p) + "\n")
+            str.BufAppend(b, ind + "        " + f.name + "()\n")
+            str.BufAppend(b, ind + "    " + lp.EndSpelling(p) + "\n")
+        else f.fuzz:
+            arg := "_salam_in"
+            mut body := f.name + "(" + arg + ")"
+            if f.throws:
+                body = lp.Spelling(p, tok.TK_KW_TRY) + " " + body
+            end
+            str.BufAppend(
+                b,
+                ind + "    " + pk + tname(fa, "Fuzz", "فازینگ") + "(" + salam_quote(f.name) +
+                    ", (" + arg + ": " + tname(fa, "str", "رشته") + "): " + body + " " +
+                    lp.EndSpelling(p) + ")\n"
+            )
+        else f.throws:
+            str.BufAppend(b, ind + "    " + lp.Spelling(p, tok.TK_KW_TRY) + ":\n")
+            str.BufAppend(b, ind + "        " + f.name + "()\n")
+            str.BufAppend(b, ind + "    " + lp.Spelling(p, tok.TK_KW_CATCH) + " _salam_err:\n")
+            str.BufAppend(
+                b,
+                ind + "        " + pk + tname(
+                    fa, "FailErr", "شکست با خطا"
+                ) + "(_salam_err)\n"
+            )
+            str.BufAppend(b, ind + "    " + lp.EndSpelling(p) + "\n")
         else:
-            str.BufAppend(b, "        " + f.name + "()\n")
+            str.BufAppend(b, ind + "    " + f.name + "()\n")
         end
-        str.BufAppend(b, "        " + pk + tname(fa, "End", "اتمام آزمون") + "()\n")
+        str.BufAppend(b, ind + "    " + pk + tname(fa, "End", "اتمام آزمون") + "()\n")
+        str.BufAppend(b, ind + lp.EndSpelling(p) + "\n")
+    end
+    if count > 1:
         str.BufAppend(b, "    " + lp.EndSpelling(p) + "\n")
     end
     if cover_n > 0:
@@ -655,6 +1159,12 @@ func test_harness(
                 fa, "CoverDump", "ذخیره پوشش"
             ) + "(" + salam_quote(cover_dump) + ")\n"
         )
+    end
+    if str.Len(tf.teardown) > 0:
+        str.BufAppend(b, "    " + tf.teardown + "()\n")
+    end
+    if api_test:
+        str.BufAppend(b, "    __salam_api_test_end()\n")
     end
     str.BufAppend(
         b,
@@ -688,15 +1198,130 @@ func parent_timeout(ms: int): int:
     ret -1
 end
 
-func write_report(opt &: Dr, status: str, tests: int, passed: int, failed: int, reason: str):
+func outside_project(path: str): bool:
+    full := path_key(path)
+    root := sm.GetStdlibRoot()
+    each home in [str.Len(root) > 0 ? pth.PathJoin(root, "std") : "", pm.PkgRoot()]:
+        if str.Len(home) > 0 and str.StartsWith(full, path_key(home) + "/"):
+            ret true
+        end
+    end
+    ret false
+end
+
+func include_path(root: str, dir: str, spec: str): str:
+    full := str.Contains(spec, ".salam") ? spec : spec + ".salam"
+    if str.StartsWith(full, "@/"):
+        ret pth.PathNormalize(pth.PathFrom(root, str.Substr(full, 2, str.Len(full) - 2)))
+    end
+    ret pth.PathNormalize(pth.PathFrom(dir, full))
+end
+
+func half_of(s: str, second: bool): str:
+    k := str.IndexOf(s, "\t")
+    ret second ? str.Substr(s, k + 1, str.Len(s) - k - 1) : str.Substr(s, 0, k)
+end
+
+func uses_test(g: TestFile, root: str, key: str, name: str): bool:
+    each use in g.uses:
+        if not str.Equals(half_of(use, true), name):
+            continue
+        end
+        owner := half_of(use, false)
+        if str.Len(owner) == 0 and str.Equals(path_key(g.path), key):
+            ret true
+        end
+        each inc in g.includes:
+            if str.Len(owner) > 0 and lp.IdentEqual(half_of(inc, false), owner) and
+                str.Equals(path_key(include_path(root, pth.PathDir(g.path), half_of(inc, true))), key):
+                ret true
+            end
+        end
+    end
+    ret false
+end
+
+func hidden_tests(tf: TestFile, bench: bool, notes &: Vector<str>):
+    if tf.includes.Len() == 0:
+        ret
+    end
+    root := pth.PathDir(tf.path)
+    mut seen := HashMap {} as HashMap<str, int>
+    defer seen.Free()
+    seen.Put(path_key(tf.path), 1)
+    mut found := Vector {} as Vector<TestFile>
+    defer found.Free()
+    found.Push(tf)
+    mut i := 0
+    until i < found.Len():
+        from := found.Get(i)
+        each item in from.includes:
+            inc := include_path(root, pth.PathDir(from.path), half_of(item, true))
+            key := path_key(inc)
+            if seen.Has(key) or outside_project(inc) or not os.Exists(inc):
+                continue
+            end
+            seen.Put(key, 1)
+            mut sub := TestFile {}
+            if discover_tests(inc, sub) and sub.parsed:
+                found.Push(sub)
+            end
+        end
+        i++
+    end
+    mut k := 1
+    until k < found.Len():
+        f := found.Get(k)
+        tests := bench ? f.benches : f.fns
+        each t in tests:
+            mut used := false
+            each g in found:
+                used = used or uses_test(g, root, path_key(f.path), t.name)
+            end
+            if not used:
+                notes.Push("hidden\t" + conv.FormatInt(t.line as i64) + "\t" + t.name + "\t" + f.path)
+            end
+        end
+        k++
+    end
+end
+
+func write_report_n(
+    opt &: Dr,
+    status: str,
+    tests: int,
+    passed: int,
+    failed: int,
+    reason: str,
+    units: int,
+    bad_units: int,
+    skipped_units: int
+):
     if str.Len(opt.test_report) == 0:
         ret
     end
     safe := str.Replace(str.Replace(reason, "\n", " "), "\r", " ")
     body := status + "\n" + conv.FormatInt(tests as i64) + " " + conv.FormatInt(
         passed as i64
-    ) + " " + conv.FormatInt(failed as i64) + "\n" + safe + "\n"
+    ) + " " + conv.FormatInt(failed as i64) + "\n" + safe + "\n" + conv.FormatInt(
+        units as i64
+    ) + " " + conv.FormatInt(bad_units as i64) + " " + conv.FormatInt(skipped_units as i64) + "\n"
     _w := io.WriteFile(opt.test_report, body)
+end
+
+func write_report(opt &: Dr, status: str, tests: int, passed: int, failed: int, reason: str):
+    ran := str.Equals(status, "pass") or str.Equals(status, "fail")
+    write_report_n(
+        opt,
+        status,
+        tests,
+        passed,
+        failed,
+        reason,
+        ran ? 1 : 0,
+        str.Equals(status, "fail") ? 1 : 0,
+        0
+    )
 end
 
 func read_report(path: str): TestReport:
@@ -720,7 +1345,119 @@ func read_report(path: str): TestReport:
     if lines.Len() > 2:
         r.reason = str.Trim(lines.Get(2))
     end
+    if lines.Len() > 3:
+        parts := str.Split(str.Trim(lines.Get(3)), " ")
+        defer parts.Free()
+        if parts.Len() > 0: r.units = conv.ParseIntOr(parts.Get(0), 0) as int end
+        if parts.Len() > 1: r.bad_units = conv.ParseIntOr(parts.Get(1), 0) as int end
+        if parts.Len() > 2: r.skipped_units = conv.ParseIntOr(parts.Get(2), 0) as int end
+    end
+    if lines.Len() > 4 and not str.StartsWith(lines.Get(4), "!") and not str.StartsWith(
+        lines.Get(4), "hidden\t"
+    ):
+        r.failed_names = str.Trim(lines.Get(4))
+    end
+    mut k := 4
+    until k < lines.Len():
+        line := lines.Get(k)
+        if str.StartsWith(line, "!"):
+            r.notes = r.notes + str.Trim(str.Substr(line, 1, str.Len(line) - 1)) + "\n"
+        else str.StartsWith(line, "hidden\t"):
+            r.hidden.Push(str.TrimRight(line))
+        end
+        k++
+    end
     ret r
+end
+
+func add_report_names(opt &: Dr, names: str):
+    if str.Len(opt.test_report) == 0 or str.Len(names) == 0 or not os.Exists(opt.test_report):
+        ret
+    end
+    _w := io.WriteFile(opt.test_report, os.ReadFile(opt.test_report) + names + "\n")
+end
+
+func note_text(path: str, note: str): str:
+    parts := str.Split(note, "\t")
+    defer parts.Free()
+    if parts.Len() < 3:
+        ret ""
+    end
+    kind := parts.Get(0)
+    if str.Equals(kind, "hidden") and parts.Len() > 3:
+        ret co.Format4(
+            i18.Tr("salam test: warning: %s:%d: '%s' is not run from %s; run it with: salam test"),
+            co.ArgStr(parts.Get(3)),
+            co.ArgInt(conv.ParseIntOr(parts.Get(1), 0)),
+            co.ArgStr(parts.Get(2)),
+            co.ArgStr(path)
+        ) + " " + fuzz_shell_word(parts.Get(3)) + (at.IsBenchName(parts.Get(2)) ? " --bench" : "")
+    end
+    mut text := "salam test: warning: %s:%d: '%s' is generic, so it is not run"
+    if str.Equals(kind, "params"):
+        text = "salam test: warning: %s:%d: '%s' takes parameters, so it is not run"
+    else str.Equals(kind, "result"):
+        text = "salam test: warning: %s:%d: '%s' returns a value, so it is not run"
+    else str.Equals(kind, "throws"):
+        text = "salam test: warning: %s:%d: '%s' can throw, so it is not run"
+    else str.Equals(kind, "fuzz"):
+        text = "salam test: warning: %s:%d: '%s' is not run: a fuzz function takes one str and returns nothing"
+    else str.Equals(kind, "directive"):
+        text = "salam test: warning: %s:%d: unknown directive '%s'"
+    else str.Equals(kind, "os"):
+        text = "salam test: warning: %s:%d: unknown operating system '%s'"
+    end
+    ret co.Format3(
+        i18.Tr(text),
+        co.ArgStr(path),
+        co.ArgInt(conv.ParseIntOr(parts.Get(1), 0)),
+        co.ArgStr(parts.Get(2))
+    )
+end
+
+func add_notes(opt &: Dr, path: str, notes: Vector<str>):
+    if notes.Len() == 0:
+        ret
+    end
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    direct := str.Len(opt.test_report) == 0 or not os.Exists(opt.test_report)
+    each note in notes:
+        if not direct and str.StartsWith(note, "hidden\t"):
+            str.BufAppend(b, note + "\n")
+        else:
+            str.BufAppend(b, "!" + note_text(path, note) + "\n")
+        end
+    end
+    text := str.BufStr(b)
+    if direct:
+        printerr str.Replace(text, "!salam test", "salam test")
+        ret
+    end
+    _w := io.AppendFile(opt.test_report, text)
+end
+
+func filter_depth(filter: str): int:
+    parts := str.Split(filter, "/")
+    defer parts.Free()
+    mut n := 0
+    until n + 1 < parts.Len() and str.Len(parts.Get(n + 1)) > 0:
+        n++
+    end
+    ret n
+end
+
+func subtest_ran(out: str, depth: int): bool:
+    head := "=== RUN   "
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    each line in lines:
+        k := str.IndexOf(line, head)
+        if k >= 0 and count_text(str.Substr(line, k, str.Len(line) - k), "/") >= depth:
+            ret true
+        end
+    end
+    ret false
 end
 
 func report_nomatch(opt &: Dr, path: str, reason: str): int:
@@ -748,6 +1485,159 @@ func split_args(s: str): Vector<str>:
     ret out
 end
 
+func file_flags(path: str): Vector<str>:
+    if not os.Exists(path):
+        ret Vector {}
+    end
+    ret text_flags(os.ReadFile(path))
+end
+
+func text_flags(text: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    ex := parse_expectations(text)
+    flags := split_args(ex.flags)
+    each f in flags:
+        out.Push(f)
+    end
+    flags.Free()
+    each d in ex.defines:
+        if str.Len(d) > 0:
+            out.Push("-D" + d)
+        end
+    end
+    each c in ex.consts:
+        if str.Len(c) > 0:
+            out.Push("-d" + c)
+        end
+    end
+    ret out
+end
+
+func base_of(path: str): str:
+    ret str.EndsWith(path, ".salam") ? str.Substr(path, 0, str.Len(path) - 6) : path
+end
+
+func golden_path(path: str): str:
+    base := base_of(path)
+    by_arch := base + "." + platform.OS() + "." + platform.Arch() + ".out"
+    if os.Exists(by_arch):
+        ret by_arch
+    end
+    by_os := base + "." + platform.OS() + ".out"
+    if os.Exists(by_os):
+        ret by_os
+    end
+    ret base + ".out"
+end
+
+func has_golden(path: str): bool:
+    base := base_of(path)
+    ret os.Exists(base + ".out") or os.Exists(
+        base + "." + platform.OS() + ".out"
+    ) or os.Exists(base + "." + platform.OS() + "." + platform.Arch() + ".out")
+end
+
+func sidecar_text(path: str, ext: str): str:
+    p := base_of(path) + ext
+    ret os.Exists(p) ? os.ReadFile(p) : ""
+end
+
+func generator_norm(s: str): str:
+    head := "<meta name=\"generator\" content=\"Salam/"
+    mut out := s
+    mut from := 0
+    mut looking := true
+    until looking:
+        k := str.IndexFrom(out, head, from)
+        if k < 0:
+            looking = false
+        else:
+            v := k + str.Len(head)
+            q := str.IndexFrom(out, "\"", v)
+            if q < 0:
+                looking = false
+            else:
+                out = str.Substr(out, 0, v) + "VERSION" + str.Substr(out, q, str.Len(out) - q)
+                from = v + 7
+            end
+        end
+    end
+    ret out
+end
+
+func golden_norm(s: str): str:
+    ret trim_end_newlines(generator_norm(str.Replace(s, "\r", "")))
+end
+
+func first_difference(want: str, got: str): str:
+    wl := str.Split(want, "\n")
+    defer wl.Free()
+    gl := str.Split(got, "\n")
+    defer gl.Free()
+    mut i := 0
+    until i < wl.Len() or i < gl.Len():
+        w := i < wl.Len() ? wl.Get(i) : "(end of output)"
+        g := i < gl.Len() ? gl.Get(i) : "(end of output)"
+        if not str.Equals(w, g):
+            ret "line " + conv.FormatInt((i + 1) as i64) + ": want " + w + "\n  line " +
+                conv.FormatInt((i + 1) as i64) + ": got  " + g
+        end
+        i++
+    end
+    ret ""
+end
+
+func expect_rewrite(text: str, out: str): str:
+    lines := str.Split(text, "\n")
+    defer lines.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut placed := false
+    mut scanning := true
+    mut in_block := false
+    last := lines.Len() - 1
+    repeat lines.Len() in i:
+        raw := lines.Get(i)
+        nl := i < last ? "\n" : ""
+        line := str.Trim(raw)
+        mut is_out := false
+        if scanning and str.Len(line) > 0:
+            if in_block:
+                if str.Contains(line, "*/"):
+                    in_block = false
+                end
+            else str.StartsWith(line, "/*"):
+                in_block = not str.Contains(str.Substr(line, 2, str.Len(line) - 2), "*/")
+            else not str.StartsWith(line, "//"):
+                scanning = false
+            else:
+                body := str.Trim(str.Substr(line, 2, str.Len(line) - 2))
+                colon := body.Find(":")
+                if colon > 0:
+                    name := str.Trim(str.Substr(body, 0, colon))
+                    is_out = is_expect(name, name.Upper(), "EXPECT", "انتظار", "توقع")
+                end
+            end
+        end
+        if not is_out:
+            str.BufAppend(b, raw + nl)
+        else not placed:
+            placed = true
+            prefix := str.Substr(raw, 0, raw.Find(":") + 1)
+            got := str.Split(golden_norm(out), "\n")
+            each g in got:
+                if str.Len(g) > 0:
+                    str.BufAppend(b, prefix + " " + g + "\n")
+                else:
+                    str.BufAppend(b, prefix + "\n")
+                end
+            end
+            got.Free()
+        end
+    end
+    ret str.BufStr(b)
+end
+
 func build_test_exe(opt &: Dr, path: str): str:
     mut exe_suffix := ""
     if SALAM_OS_WINDOWS:
@@ -769,17 +1659,372 @@ func build_test_exe(opt &: Dr, path: str): str:
     ret str.Len(child.exe_path) > 0 ? child.exe_path : tmp
 end
 
-func run_test_exe(exe: str, timeout_ms: int, after: str, prior: str): process.RunResult:
-    mut cmd := process.NewCommand(exe)
+func fuzz_env(cmd &: process.Command, o: Dr):
+    if str.Len(o.test_fuzz) == 0:
+        ret
+    end
+    cmd.Env("SALAM_TEST_FUZZ", o.test_fuzz)
+    cmd.Env("SALAM_TEST_FUZZTIME", conv.FormatInt(fuzz_time_ns(o)))
+    cmd.Env("SALAM_TEST_FUZZ_INPUT", o.test_fuzz_input)
+end
+
+func fuzz_time_ns(o: Dr): i64:
+    ret o.test_fuzztime > 0 ? o.test_fuzztime : 10000000000 as i64
+end
+
+func fuzz_hex(h: i64): str:
+    digits := "0123456789abcdef"
+    mut out := ""
+    mut v := h
+    repeat 8:
+        out = str.Substr(digits, (v % 16) as int, 1) + out
+        v /= 16
+    end
+    ret out
+end
+
+func fuzz_hash(s: str): str:
+    mut a := 0 as i64
+    mut b := 7 as i64
+    n := str.Len(s)
+    repeat n in i:
+        c := co.ByteAt(s, i) as i64
+        a = (a * 131 + c) % 2147483647
+        b = (b * 257 + c + 1) % 2147483629
+    end
+    ret fuzz_hex(a) + fuzz_hex(b)
+end
+
+func fuzz_shell_word(s: str): str:
+    mut plain := str.Len(s) > 0
+    repeat str.Len(s) in i:
+        c := co.ByteAt(s, i)
+        ok := (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or
+            c == 45 or c == 46 or c == 47 or c == 61 or c >= 128
+        if not ok:
+            plain = false
+        end
+    end
+    if plain:
+        ret s
+    end
+    ret "'" + str.Replace(s, "'", "'\\''") + "'"
+end
+
+func fuzz_save_input(path: str, name: str, input_file: str, timed_out: bool, out &: str.StringBuilder): bool:
+    if str.Len(input_file) == 0 or not os.Exists(input_file):
+        ret true
+    end
+    raw := os.ReadFile(input_file)
+    nl := str.IndexOf(raw, "\n")
+    if nl <= 0:
+        ret true
+    end
+    want := parse_int_text(str.Substr(raw, 0, nl))
+    if want < 0 or nl + 1 + want > str.Len(raw):
+        ret true
+    end
+    data := str.Substr(raw, nl + 1, want)
+    hash := fuzz_hash(data)
+    dir := pth.PathDir(path)
+    base := str.Len(dir) > 0 ? pth.PathJoin(dir, "testdata") : "testdata"
+    target_dir := pth.PathJoin(pth.PathJoin(base, "fuzz"), name)
+    _mk := os.MkdirAll(target_dir)
+    saved := pth.PathJoin(target_dir, hash)
+    if os.WriteFile(saved, data) != str.Len(data) or os.FileSize(saved) != str.Len(data) as i64:
+        str.BufAppend(
+            out,
+            "    " + co.Format2(
+                i18.Tr("fuzz: cannot save the failing input as %s; it is kept in %s"),
+                co.ArgStr(saved),
+                co.ArgStr(input_file)
+            ) + "\n"
+        )
+        ret false
+    end
+    head := timed_out ? "fuzz: the input that timed out is saved as %s" : "fuzz: the input that crashed is saved as %s"
+    str.BufAppend(out, "    " + co.Format1(i18.Tr(head), co.ArgStr(saved)) + "\n")
+    cmd := "salam test " + fuzz_shell_word(path) + " " + fuzz_shell_word("--run=" + name + "/" + hash)
+    str.BufAppend(out, "    " + co.Format1(i18.Tr("fuzz: rerun it with: %s"), co.ArgStr(cmd)) + "\n")
+    ret true
+end
+
+func launch_child(c: process.Command): process.Child:
+    if not g_launch_locked:
+        ret process.Launch(c)
+    end
+    sync.Lock(g_launch_mu)
+    ch := process.Launch(c)
+    sync.Unlock(g_launch_mu)
+    ret ch
+end
+
+func feed_stdin(ch &: process.Child, text: str, from: int): int:
+    if fdio.PollWrite(ch.h_in, 0) <= 0:
+        ret from
+    end
+    total := str.Len(text)
+    left := total - from
+    n := fdio.WriteRaw(
+        ch.h_in, ((text as void*) as i64 + from as i64) as void*, left > 512 ? 512 : left
+    )
+    ret n <= 0 ? total : from + n
+end
+
+func drain_child(ch &: process.Child):
+    until fdio.Fill(ch.out_buf, ch.h_out, 0) > 0:
+        continue
+    end
+    until fdio.Fill(ch.err_buf, ch.h_err, 0) > 0:
+        continue
+    end
+end
+
+func stop_child(ch &: process.Child, gentle: bool):
+    if gentle:
+        _t := ch.SignalGroup(15)
+        _w := ch.Wait(kTestStopGraceMs)
+    end
+    _k := ch.KillGroup()
+    _k2 := ch.Kill()
+    _st := ch.Wait(-1)
+    drain_child(ch)
+end
+
+func pipe_text(raw: str): str:
+    if SALAM_OS_WINDOWS:
+        text := str.Replace(raw, "\r\n", "\n")
+        mem.Free(raw as void*)
+        ret text
+    else:
+        ret raw
+    end
+end
+
+func take_text(b &: fdio.Buf, raw: bool): str:
+    n := b.len
+    data := b.data as u8*
+    mut zeros := 0
+    if not raw:
+        repeat n in i:
+            if data[i] as int == 0:
+                zeros++
+            end
+        end
+    end
+    if zeros == 0:
+        ret pipe_text(fdio.Take(b, n))
+    end
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    repeat n in i:
+        c := data[i] as int
+        if c == 0:
+            str.BufAppend(out, "\ufffd")
+        else:
+            str.BufAppendChar(out, c)
+        end
+    end
+    ret pipe_text(str.BufStr(out))
+end
+
+func run_child(
+    c: process.Command, text: str, timeout_ms: int, gentle: bool, raw: bool
+): process.RunResult:
+    mut cmd := c
+    cmd.stdin_mode = 1
+    cmd.stdout_mode = 1
+    if cmd.stderr_mode != 3:
+        cmd.stderr_mode = 1
+    end
+    cmd.new_group = true
+    mut ch := launch_child(cmd)
+    if not ch.ok:
+        ret process.RunResult {}
+    end
+    g_child_pid = ch.pid
+    begun := time.MonoNanos() / 1000000
+    total := str.Len(text)
+    mut sent := 0
+    mut out_eof := ch.h_out < 0
+    mut err_eof := ch.h_err < 0
+    mut cut := false
+    if total == 0:
+        ch.CloseStdin()
+    end
+    until not cut:
+        if ch.h_in >= 0:
+            sent = feed_stdin(ch, text, sent)
+            if sent >= total:
+                ch.CloseStdin()
+            end
+        end
+        if out_eof and err_eof and not ch.Poll():
+            break
+        end
+        mut slice := ch.h_in >= 0 ? 2 : 100
+        if timeout_ms >= 0:
+            left := timeout_ms as i64 - (time.MonoNanos() / 1000000 - begun)
+            if left <= 0:
+                cut = true
+            else left < slice as i64:
+                slice = left as int
+            end
+        end
+        if dev_stopped():
+            cut = true
+        end
+        if not cut and out_eof and err_eof:
+            _w := ch.Wait(slice)
+        else not cut:
+            mask := fdio.PollTwo(out_eof ? -1 : ch.h_out, err_eof ? -1 : ch.h_err, slice)
+            if mask < 0:
+                out_eof = true
+                err_eof = true
+            else:
+                if (mask & 1) != 0 and fdio.Fill(ch.out_buf, ch.h_out, 0) < 0:
+                    out_eof = true
+                end
+                if (mask & 2) != 0 and fdio.Fill(ch.err_buf, ch.h_err, 0) < 0:
+                    err_eof = true
+                end
+            end
+        end
+    end
+    if cut:
+        stop_child(ch, gentle)
+    end
+    mut status := ch.status
+    status.timed_out = cut
+    out := take_text(ch.out_buf, raw)
+    err := take_text(ch.err_buf, raw)
+    ch.Close()
+    ret process.RunResult {
+        started = true, status = status, stdout = out, stderr = err, timed_out = cut
+    }
+end
+
+func round_env(cmd &: process.Command, after: str, prior: str, t0: i64):
     cmd.Env("SALAM_TEST_AFTER", after)
     cmd.Env("SALAM_TEST_PRIOR", prior)
-    r := process.RunCommand(cmd, "", timeout_ms > 0 ? timeout_ms : -1)
+    cmd.Env("SALAM_TEST_PRIOR_SKIPS", conv.FormatInt(g_round_skips as i64))
+    cmd.Env("SALAM_TEST_T0", t0 > 0 ? conv.FormatInt(t0) : "")
+    cmd.Env("SALAM_TEST_UPDATED", g_round_updates)
+    cmd.Env("SALAM_TEST_FAILED", "")
+    cmd.Env("SALAM_TEST_LIMIT", g_round_limit > 0 ? conv.FormatInt(g_round_limit as i64) : "")
+    cmd.Env("SALAM_TEST_DONE", g_round_done)
+    if str.Len(g_round_done) > 0 and os.Exists(g_round_done):
+        _rm := os.Remove(g_round_done)
+    end
+end
+
+func std_proves_end(): bool:
+    root := sm.GetStdlibRoot()
+    if str.Len(root) == 0:
+        ret true
+    end
+    own := pth.PathJoin(root, "std/testing/testing.salam")
+    ret not os.Exists(own) or str.Contains(os.ReadFile(own), "SALAM_TEST_DONE")
+end
+
+func suite_finished(path: str, out: str, want: int): bool:
+    if std_proves_end():
+        if not os.Exists(g_round_done):
+            ret false
+        end
+        parts := str.Split(str.Trim(os.ReadFile(g_round_done)), " ")
+        defer parts.Free()
+        ret conv.ParseIntOr(parts.Get(0), -1) as int == want
+    end
+    if str.Contains(out, "##teamcity[testSuiteFinished name='" + tc_value(path) + "'"):
+        ret true
+    end
+    ret str.Contains("\n" + out, "\nok   " + path + ": ") or str.Contains(
+        "\n" + out, "\nFAIL " + path + ": "
+    )
+end
+
+func not_built(opt &: Dr, res: process.RunResult): bool:
+    if not opt.interp or not status_failed(res.status):
+        ret false
+    end
+    mark := "[DRIVER][ERROR] " + i18.Tr("build aborted: errors in source")
+    ret str.Contains(res.stderr, mark) or str.Contains(res.stdout, mark)
+end
+
+func records_crash(text: str): bool:
+    if str.Contains(text, "salam panic: ") or str.Contains(text, "salam: fatal signal "):
+        ret true
+    end
+    ret str.Contains(text, "[DRIVER][ERROR] ") and str.Len(interp_panic(text)) > 0
+end
+
+func print_golden_updates():
+    if str.Len(g_round_updates) == 0 or not os.Exists(g_round_updates):
+        ret
+    end
+    lines := str.Split(os.ReadFile(g_round_updates), "\n")
+    defer lines.Free()
+    each line in lines:
+        if str.Len(line) > 0:
+            println "updated " + line
+        end
+    end
+    _rm := os.Remove(g_round_updates)
+end
+
+func run_test_exe(
+    exe: str,
+    timeout_ms: int,
+    after: str,
+    prior: str,
+    t0: i64,
+    update: bool,
+    leaks: bool,
+    benchtime: i64,
+    o: Dr
+): process.RunResult:
+    mut cmd := process.NewCommand(exe)
+    if benchtime > 0:
+        cmd.Env("SALAM_TEST_BENCHTIME", conv.FormatInt(benchtime))
+    end
+    fuzz_env(cmd, o)
+    if leaks:
+        mut asan := "detect_leaks=1:exitcode=23:malloc_context_size=40:abort_on_error=0"
+        user := os.Env("ASAN_OPTIONS")
+        if str.Len(user) > 0:
+            asan = asan + ":" + user
+        end
+        cmd.Env("ASAN_OPTIONS", asan)
+    end
+    round_env(cmd, after, prior, t0)
+    if update:
+        cmd.Env("SALAM_TEST_UPDATE", "1")
+    end
+    r := run_child(cmd, "", timeout_ms > 0 ? timeout_ms : -1, false, false)
+    cmd.Free()
+    ret r
+end
+
+func run_program(
+    exe: str, timeout_ms: int, stdin_text: str, merge: bool, failed_at: str
+): process.RunResult:
+    mut cmd := process.NewCommand(exe)
+    cmd.Env("SALAM_TEST_FAILED", failed_at)
+    if merge:
+        cmd.stderr_mode = 3
+    end
+    r := run_child(cmd, stdin_text, timeout_ms > 0 ? timeout_ms : -1, false, true)
     cmd.Free()
     ret r
 end
 
 func status_failed(st: process.Status): bool:
     ret st.signaled or st.code != 0
+end
+
+func ended_with(st: process.Status, want: int): bool:
+    ret (st.signaled ? 128 + st.signal : st.code) == want
 end
 
 func status_reason(st: process.Status): str:
@@ -798,9 +2043,11 @@ end
 
 func test_ended(format: str, out: str, name: str): bool:
     if str.Equals(format, "teamcity"):
-        ret has_marker(out, "##teamcity[testFinished name='" + tc_value(name) + "']")
+        ret str.Contains(out, "##teamcity[testFinished name='" + tc_value(name) + "'")
     end
-    ret has_marker(out, "--- PASS: " + name) or has_marker(out, "--- FAIL: " + name)
+    ret has_marker(out, "--- PASS: " + name) or has_marker(
+        out, "--- FAIL: " + name
+    ) or has_marker(out, "--- SKIP: " + name)
 end
 
 func test_failed_mark(format: str, out: str, name: str): bool:
@@ -810,17 +2057,193 @@ func test_failed_mark(format: str, out: str, name: str): bool:
     ret has_marker(out, "--- FAIL: " + name)
 end
 
+func begun_in_line(format: str, line: str, name: str): bool:
+    if str.Equals(format, "teamcity"):
+        ret str.Contains(line, "##teamcity[testStarted name='" + tc_value(name) + "'")
+    end
+    ret marker_in_line(line, "=== RUN   " + name)
+end
+
 func crashed_test(tf: TestFile, format: str, out: str): str:
+    lines := str.Split(out, "\n")
+    defer lines.Free()
     mut last := ""
-    each f in tf.fns:
-        if test_begun(format, out, f.name):
-            last = f.name
+    mut last_at := -1
+    repeat lines.Len() in i:
+        each f in tf.fns:
+            if begun_in_line(format, lines.Get(i), f.name):
+                last = f.name
+                last_at = i
+            end
         end
     end
-    if str.Len(last) > 0 and test_ended(format, out, last):
+    if last_at < 0:
+        ret ""
+    end
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut k := last_at + 1
+    until k < lines.Len():
+        str.BufAppend(b, lines.Get(k) + "\n")
+        k++
+    end
+    rest := str.BufStr(b)
+    defer mem.Free(rest as void*)
+    if test_ended(format, rest, last):
         ret ""
     end
     ret last
+end
+
+func panic_expected(tf: TestFile, format: str, out: str, name: str): bool:
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    mut from := -1
+    repeat lines.Len() in i:
+        if begun_in_line(format, lines.Get(i), name):
+            from = i
+        end
+    end
+    if from < 0:
+        ret false
+    end
+    teamcity := str.Equals(format, "teamcity")
+    mark := teamcity ? "##teamcity[message text='expect panic only']" : "--- EXPECT PANIC ONLY: " + name
+    off := teamcity ? "##teamcity[message text='expect panic off']" : "--- EXPECT PANIC OFF: "
+    mut armed := false
+    mut k := from + 1
+    until k < lines.Len():
+        mut line := lines.Get(k)
+        if str.EndsWith(line, "\r"):
+            line = str.Substr(line, 0, str.Len(line) - 1)
+        end
+        pos := str.IndexOf(line, mark)
+        if pos >= 0:
+            rest := pos + str.Len(mark)
+            if teamcity or rest == str.Len(line) or co.ByteAt(line, rest) == 47:
+                armed = true
+            end
+        else str.Contains(line, off):
+            armed = false
+        end
+        each f in tf.fns:
+            if begun_in_line(format, line, f.name):
+                ret false
+            end
+        end
+        k++
+    end
+    ret armed
+end
+
+func fatal_signal(n: int): bool:
+    if SALAM_OS_LINUX:
+        ret (n >= 4 and n <= 8) or n == 11
+    else:
+        ret (n >= 4 and n <= 6) or n == 8 or n == 10 or n == 11
+    end
+end
+
+func real_panic(r: process.RunResult): bool:
+    if r.status.signaled:
+        ret fatal_signal(r.status.signal)
+    end
+    code := r.status.code
+    if code == 0:
+        ret false
+    end
+    if SALAM_OS_WINDOWS:
+        if code >= -1073741824 and code < -805306368:
+            ret true
+        end
+    end
+    lines := str.Split(r.stderr, "\n")
+    defer lines.Free()
+    repeat lines.Len() in i:
+        line := str.Trim(lines.Get(i))
+        if str.StartsWith(line, "salam panic: ") or str.StartsWith(line, "salam: fatal signal ") or
+            str.Contains(line, "ERROR: AddressSanitizer") or
+            (str.Contains(line, "[DRIVER][ERROR] ") and str.Len(interp_panic(line)) > 0):
+            ret true
+        end
+    end
+    ret false
+end
+
+func interp_panic(line: str): str:
+    mut at := -1
+    mut skip := 0
+    each head in ["runtime error at ", "خطای زمان اجرا در "]:
+        k := str.IndexOf(line, head)
+        if at < 0 and k >= 0:
+            sep := str.IndexFrom(line, ": ", k + str.Len(head))
+            at = sep
+            skip = 2
+        end
+    end
+    each head in ["runtime error: ", "خطای زمان اجرا: "]:
+        k := str.IndexOf(line, head)
+        if at < 0 and k >= 0:
+            at = k
+            skip = str.Len(head)
+        end
+    end
+    if at < 0:
+        ret ""
+    end
+    ret str.Substr(line, at + skip, str.Len(line) - at - skip)
+end
+
+func trace_frame(line: str): str:
+    each head in ["  from ", "  از "]:
+        if str.StartsWith(line, head):
+            ret str.Trim(str.Substr(line, str.Len(head), str.Len(line) - str.Len(head)))
+        end
+    end
+    ret ""
+end
+
+func in_std(place: str): bool:
+    root := sm.GetStdlibRoot()
+    if str.Len(root) == 0:
+        ret false
+    end
+    home := path_key(str.Replace(pth.PathJoin(root, "std"), "\\", "/"))
+    given := path_key(str.Replace(place, "\\", "/"))
+    ret str.StartsWith(str.Replace(given, "\\", "/"), str.Replace(home, "\\", "/") + "/")
+end
+
+func error_place(line: str): str:
+    each head in ["runtime error at ", "خطای زمان اجرا در "]:
+        k := str.IndexOf(line, head)
+        if k >= 0:
+            from := k + str.Len(head)
+            sep := str.IndexFrom(line, ": ", from)
+            place := sep > from ? str.Substr(line, from, sep - from) : ""
+            if str.Contains(place, ":"):
+                ret place
+            end
+        end
+    end
+    ret ""
+end
+
+func interp_crash_line(lines: Vector<str>, i: int): str:
+    msg := interp_panic(lines.Get(i))
+    if str.Len(msg) == 0:
+        ret ""
+    end
+    mut place := error_place(lines.Get(i))
+    mut k := i + 1
+    until k < lines.Len() and (str.Len(place) == 0 or in_std(place)):
+        frame := trace_frame(lines.Get(k))
+        if str.Len(frame) == 0:
+            break
+        end
+        place = frame
+        k++
+    end
+    ret "salam panic: " + str.Trim(msg) + (str.Len(place) > 0 ? " at " + place : "")
 end
 
 func crash_text(r: process.RunResult): str:
@@ -832,37 +2255,232 @@ func crash_text(r: process.RunResult): str:
             ret line
         end
     end
-    if r.status.signaled:
-        ret status_reason(r.status)
+    repeat lines.Len() in i:
+        text := interp_crash_line(lines, i)
+        if str.Len(text) > 0:
+            ret text
+        end
     end
-    if r.status.code != 0:
+    if r.status.signaled or r.status.code != 0:
         ret status_reason(r.status)
     end
     ret "the test ended the process"
 end
 
-func run_captured(opt &: Dr, path: str, timeout_ms: int): FileRun:
+func tidy_stderr(text: str, interp: bool, drop_panic: bool): str:
+    if str.Len(text) == 0 or (not interp and not drop_panic):
+        ret str.Clone(text)
+    end
+    lines := str.Split(text, "\n")
+    defer lines.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    n := lines.Len()
+    mut i := 0
+    until i < n:
+        line := lines.Get(i)
+        mut shown := line
+        mut keep := true
+        if drop_panic and
+            (str.StartsWith(line, "salam panic: ") or str.StartsWith(line, "salam: ")):
+            keep = false
+        else interp and str.Contains(line, "[DRIVER][ERROR] "):
+            crash := interp_crash_line(lines, i)
+            if str.Len(crash) > 0:
+                shown = crash
+                keep = not drop_panic
+                until i + 1 < n and str.Len(trace_frame(lines.Get(i + 1))) > 0:
+                    i++
+                end
+            end
+        end
+        if keep:
+            str.BufAppend(b, shown)
+            if i + 1 < n:
+                str.BufAppend(b, "\n")
+            end
+        end
+        i++
+    end
+    ret str.BufStr(b)
+end
+
+func forward_args(cmd &: process.Command, o: Dr):
+    if str.Len(o.test_skip) > 0:
+        cmd.Arg("--skip=" + o.test_skip)
+    end
+    if o.test_shuffle:
+        cmd.Arg("--shuffle=" + conv.FormatInt(o.test_seed))
+    end
+    if o.test_count > 1:
+        cmd.Arg("--count=" + conv.FormatInt(o.test_count as i64))
+    end
+    if o.interp:
+        cmd.Arg("--backend=" + o.interp_engine)
+    end
+    if o.test_verbose:
+        cmd.Arg("--verbose")
+    end
+    if o.test_bench:
+        cmd.Arg("--bench")
+    end
+    if str.Len(o.stdlib_path) > 0:
+        cmd.Arg("--stdlib-path=" + o.stdlib_path)
+    end
+    if not str.Equals(o.backend, "auto"):
+        cmd.Arg("--backend=" + o.backend)
+    end
+    if str.Len(o.llvm_target) > 0:
+        cmd.Arg("--target=" + o.llvm_target)
+    end
+    if o.cc_explicit:
+        cmd.Arg("--cc=" + o.cc)
+    end
+    if not o.safe:
+        cmd.Arg("--release")
+    end
+    if o.ownership != 3 or o.ownership_explicit:
+        cmd.Arg("--ownership=" + ownership_name(o.ownership))
+    end
+    if o.range_checks != 1:
+        cmd.Arg("--range-checks=" + range_name(o.range_checks))
+    end
+    if o.spelling_checks != 2:
+        cmd.Arg("--spelling=" + spelling_name(o.spelling_checks))
+    end
+    each d in o.defines:
+        cmd.Arg("--define=" + d)
+    end
+    each c in o.consts:
+        cmd.Arg("--const=" + c)
+    end
+    if o.test_leaks:
+        cmd.Arg("--leaks")
+    end
+    if o.test_benchtime > 0:
+        cmd.Arg("--benchtime=" + conv.FormatInt(o.test_benchtime) + "ns")
+    end
+    if o.test_benchmem:
+        cmd.Arg("--benchmem")
+    end
+    if str.Len(o.test_fuzz) > 0:
+        cmd.Arg("--fuzz=" + o.test_fuzz)
+        if o.test_fuzztime > 0:
+            cmd.Arg("--fuzztime=" + conv.FormatInt(o.test_fuzztime) + "ns")
+        end
+    end
+    if o.test_update:
+        cmd.Arg("--update")
+        cmd.Env("SALAM_TEST_UPDATE", "1")
+    end
+end
+
+func run_round(
+    opt &: Dr, exe: str, path: str, timeout_ms: int, after: str, prior: str, t0: i64
+): process.RunResult:
+    if str.Len(exe) > 0:
+        ret run_test_exe(
+            exe, timeout_ms, after, prior, t0, opt.test_update, opt.test_leaks, opt.test_benchtime, opt
+        )
+    end
+    mut cmd := process.NewCommand(test_self_exe())
+    cmd.Arg("test")
+    cmd.Arg("--one")
+    cmd.Arg("--harness")
+    cmd.Arg(path)
+    cmd.Arg("--log-level=warn")
+    cmd.Arg("--no-color")
+    if str.Len(opt.test_format) > 0:
+        cmd.Arg("--format=" + opt.test_format)
+    end
+    if str.Len(opt.test_run) > 0:
+        cmd.Arg("--run=" + opt.test_run)
+    end
+    if timeout_ms > 0:
+        cmd.Arg("--timeout=" + conv.FormatInt(timeout_ms as i64))
+    end
+    forward_args(cmd, opt)
+    round_env(cmd, after, prior, t0)
+    if opt.test_update:
+        cmd.Env("SALAM_TEST_UPDATE", "1")
+    end
+    if opt.test_benchtime > 0:
+        cmd.Env("SALAM_TEST_BENCHTIME", conv.FormatInt(opt.test_benchtime))
+    end
+    fuzz_env(cmd, opt)
+    r := run_child(cmd, "", parent_timeout(timeout_ms), false, false)
+    cmd.Free()
+    ret r
+end
+
+func take_failed(path: str, pid: int): bool:
+    if not os.Exists(path):
+        ret false
+    end
+    lines := str.Split(os.ReadFile(path), "\n")
+    defer lines.Free()
+    _rm := os.Remove(path)
+    mut failed := Vector {} as Vector<int>
+    defer failed.Free()
+    each raw in lines:
+        line := str.Trim(raw)
+        back := str.StartsWith(line, "reset ")
+        who := conv.ParseIntOr(str.Replace(line, back ? "reset" : "failed", "").Trim(), 0) as int
+        if str.Len(line) == 0 or (pid > 0 and who > 0 and who != pid):
+            continue
+        end
+        if not back:
+            failed.Push(who)
+            continue
+        end
+        repeat failed.Len() in i:
+            if failed.Get(i) == who:
+                failed.Set(i, -1)
+            end
+        end
+    end
+    each who in failed:
+        if who >= 0:
+            ret true
+        end
+    end
+    ret false
+end
+
+func run_captured(opt &: Dr, path: str, timeout_ms: int, stdin_text: str, merge: bool): FileRun:
+    failed_at := test_temp(".failed")
+    defer mem.Free(failed_at as void*)
     if opt.interp:
         mut cmd := process.NewCommand(test_self_exe())
         cmd.Arg("run")
         cmd.Arg(path)
         cmd.Arg("--backend=" + opt.interp_engine)
         cmd.Arg("--no-color")
-        cmd.Arg("--log-level=warn")
+        cmd.Arg(merge ? "--log-level=error" : "--log-level=warn")
         if timeout_ms > 0:
             cmd.Arg("--timeout=" + conv.FormatInt(timeout_ms as i64))
         end
-        r := process.RunCommand(cmd, "", parent_timeout(timeout_ms))
+        flags := file_flags(path)
+        each f in flags:
+            cmd.Arg(f)
+        end
+        flags.Free()
+        if merge:
+            cmd.stderr_mode = 3
+        end
+        cmd.Env("SALAM_TEST_FAILED", failed_at)
+        r := run_child(cmd, stdin_text, parent_timeout(timeout_ms), false, true)
         cmd.Free()
-        ret FileRun { built = true, res = r }
+        ret FileRun { built = true, res = r, asserted = take_failed(failed_at, g_child_pid) }
     end
     exe := build_test_exe(opt, path)
     if str.Len(exe) == 0:
         ret FileRun { built = false }
     end
-    r := run_test_exe(exe, timeout_ms, "", "")
+    r := run_program(exe, timeout_ms, stdin_text, merge, failed_at)
     _rm2 := os.Remove(exe)
-    ret FileRun { built = true, res = r }
+    ran_here := str.Len(opt.llvm_target) == 0
+    ret FileRun { built = true, res = r, asserted = take_failed(failed_at, ran_here ? g_child_pid : 0) }
 end
 
 func has_line(hay: str, want: str): bool:
@@ -880,7 +2498,33 @@ func has_line(hay: str, want: str): bool:
     ret false
 end
 
-func has_marker(hay: str, want: str): bool:
+func marker_in_line(line: str, want: str): bool:
+    n := str.Len(line)
+    w := str.Len(want)
+    mut from := 0
+    mut looking := true
+    until looking:
+        k := str.IndexFrom(line, want, from)
+        if k < 0:
+            looking = false
+        else:
+            rest := k + w
+            nested := k > 0 and str.Len(str.Trim(str.Substr(line, 0, k))) == 0
+            ends := rest == n or str.StartsWith(str.Substr(line, rest, n - rest), " (")
+            if ends and not nested:
+                ret true
+            end
+            from = k + 1
+        end
+    end
+    ret false
+end
+
+func count_marker(hay: str, want: str): int:
+    if not str.Contains(hay, want):
+        ret 0
+    end
+    mut n := 0
     lines := str.Split(hay, "\n")
     defer lines.Free()
     each raw in lines:
@@ -888,7 +2532,71 @@ func has_marker(hay: str, want: str): bool:
         if str.EndsWith(line, "\r"):
             line = str.Substr(line, 0, str.Len(line) - 1)
         end
-        if str.EndsWith(line, want):
+        if marker_in_line(line, want):
+            n++
+        end
+    end
+    ret n
+end
+
+func count_text(hay: str, want: str): int:
+    mut n := 0
+    mut k := str.IndexOf(hay, want)
+    until k >= 0:
+        n++
+        k = str.IndexFrom(hay, want, k + str.Len(want))
+    end
+    ret n
+end
+
+func failed_marks(format: str, out: str, name: str): int:
+    if str.Equals(format, "teamcity"):
+        ret count_text(out, "##teamcity[testFailed name='" + tc_value(name) + "'")
+    end
+    ret count_marker(out, "--- FAIL: " + name)
+end
+
+func ended_marks(format: str, out: str, name: str): int:
+    if str.Equals(format, "teamcity"):
+        ret count_text(out, "##teamcity[testFinished name='" + tc_value(name) + "'")
+    end
+    ret count_marker(out, "--- PASS: " + name) + count_marker(
+        out, "--- FAIL: " + name
+    ) + count_marker(out, "--- SKIP: " + name)
+end
+
+func loose_failed(out: str): bool:
+    each name in ["setup", "teardown", "outside a test"]:
+        if str.Contains(out, "##teamcity[testFailed name='" + name + "'"):
+            ret true
+        end
+    end
+    ret false
+end
+
+func at_most(n: int, max: int): int:
+    ret n > max ? max : n
+end
+
+func skipped_marks(format: str, out: str, name: str): int:
+    if str.Equals(format, "teamcity"):
+        ret count_text(out, "##teamcity[testIgnored name='" + tc_value(name) + "'")
+    end
+    ret count_marker(out, "--- SKIP: " + name)
+end
+
+func has_marker(hay: str, want: str): bool:
+    if not str.Contains(hay, want):
+        ret false
+    end
+    lines := str.Split(hay, "\n")
+    defer lines.Free()
+    each raw in lines:
+        mut line := raw
+        if str.EndsWith(line, "\r"):
+            line = str.Substr(line, 0, str.Len(line) - 1)
+        end
+        if marker_in_line(line, want):
             ret true
         end
     end
@@ -908,6 +2616,18 @@ func clip_text(text: str, max: int): str:
         ret text
     end
     ret str.Substr(text, 0, max) + "\n  ... (output truncated)"
+end
+
+func elapsed_text(micros: i64): str:
+    if micros >= 1000000:
+        hundredths := micros / 10000
+        cents := hundredths % 100
+        ret conv.FormatInt(hundredths / 100) + "." + (cents < 10 ? "0" : "") + conv.FormatInt(
+            cents
+        ) + "s"
+    end
+    tenths := micros / 100
+    ret conv.FormatInt(tenths / 10) + "." + conv.FormatInt(tenths % 10) + "ms"
 end
 
 func print_indented(text: str):
@@ -997,6 +2717,15 @@ func count_fixes(text: str): int:
     ret n
 end
 
+func has_out_items(ex: Expectations): bool:
+    each it in ex.items:
+        if str.Equals(it.kind, "out"):
+            ret true
+        end
+    end
+    ret false
+end
+
 func expected_exit(ex: Expectations): int:
     mut want := -1
     each it in ex.items:
@@ -1014,6 +2743,16 @@ func has_code_expectation(ex: Expectations): bool:
         end
     end
     ret false
+end
+
+func code_label(n: int): str:
+    digits := conv.FormatInt(n as i64)
+    if n >= 0 and n < 10:
+        ret "E00" + digits
+    else n >= 10 and n < 100:
+        ret "E0" + digits
+    end
+    ret "E" + digits
 end
 
 func fail_line(b &: str.StringBuilder, text: str):
@@ -1096,7 +2835,7 @@ func check_compile_output(ex: Expectations, text: str): CheckResult:
             r.checked++
             if not has_int(codes, it.num):
                 r.failed++
-                fail_line(b, "expected error code E" + conv.FormatInt(it.num as i64))
+                fail_line(b, "expected error code " + code_label(it.num))
             end
         else str.Equals(it.kind, "out"):
             if looks_like_code(it.text):
@@ -1104,7 +2843,7 @@ func check_compile_output(ex: Expectations, text: str): CheckResult:
                 code := parse_int_text(it.text)
                 if not has_int(codes, code):
                     r.failed++
-                    fail_line(b, "expected error code E" + conv.FormatInt(code as i64))
+                    fail_line(b, "expected error code " + code_label(code))
                 end
             else:
                 r.checked++
@@ -1153,6 +2892,96 @@ func check_compile_output(ex: Expectations, text: str): CheckResult:
     ret r
 end
 
+func open_failures(out: str, first &: str): str:
+    mark := "##teamcity[message text='assertion' "
+    if not str.Contains(out, mark):
+        ret ""
+    end
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    mut found := ""
+    each line in lines:
+        if str.Contains(line, mark):
+            at := str.IndexOf(line, mark)
+            mut m := TcMsg {}
+            _ok := tc_parse(str.Substr(line, at, str.Len(line) - at), m)
+            if str.Len(found) == 0:
+                first = m.message
+            end
+            found = found + (str.Len(found) > 0 ? "\n" : "") + m.details
+        else str.Contains(line, "##teamcity[testStarted ") or str.Contains(line, "##teamcity[testFinished "):
+            found = ""
+            first = ""
+        end
+    end
+    ret found
+end
+
+func add_cut_test(teamcity: bool, name: str, why: str, out: str, b &: str.StringBuilder):
+    if not teamcity:
+        str.BufAppend(b, "--- FAIL: " + name + " (" + why + ")\n")
+        ret
+    end
+    mut first := ""
+    found := open_failures(out, first)
+    shown := str.Len(found) > 0 ? first : why
+    more := str.Len(found) > 0 ? "' details='" + tc_value(found + "\n" + why) : ""
+    str.BufAppend(
+        b,
+        "##teamcity[testFailed name='" + tc_value(name) + "' message='" + tc_value(shown) + more +
+            "']\n"
+    )
+    str.BufAppend(b, "##teamcity[testFinished name='" + tc_value(name) + "']\n")
+end
+
+func marker_at(line: str, teamcity: bool, tf: TestFile): int:
+    if teamcity:
+        each kind in ["assertion'", "expect panic'", "expect panic only'", "expect panic off'"]:
+            k := str.IndexOf(line, "##teamcity[message text='" + kind)
+            if k >= 0:
+                ret k
+            end
+        end
+        ret -1
+    end
+    each head in ["--- EXPECT PANIC ONLY: ", "--- EXPECT PANIC OFF: ", "--- EXPECT PANIC: "]:
+        k := str.IndexOf(line, head)
+        if k >= 0:
+            from := k + str.Len(head)
+            rest := str.TrimRight(str.Substr(line, from, str.Len(line) - from))
+            each f in tf.fns:
+                if str.Equals(rest, f.name) or str.StartsWith(rest, f.name + "/"):
+                    ret k
+                end
+            end
+        end
+    end
+    ret -1
+end
+
+func hide_markers(out: str, teamcity: bool, tf: TestFile): str:
+    if not str.Contains(out, teamcity ? "##teamcity[message text='" : "--- EXPECT PANIC"):
+        ret str.Clone(out)
+    end
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    repeat lines.Len() in i:
+        line := lines.Get(i)
+        k := marker_at(line, teamcity, tf)
+        if k >= 0:
+            str.BufAppend(b, str.Substr(line, 0, k))
+        else:
+            str.BufAppend(b, line)
+            if i + 1 < lines.Len():
+                str.BufAppend(b, "\n")
+            end
+        end
+    end
+    ret str.BufStr(b)
+end
+
 func print_teamcity_fail(path: str, name: str, reason: str, detail: str):
     println "##teamcity[testFailed name='" + tc_value(name) + "' message='" + tc_value(reason) +
         "' details='" + tc_value(detail) + "']"
@@ -1162,7 +2991,7 @@ end
 
 func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
     name := pth.PathBase(path)
-    if not test_selected(name, opt.test_run):
+    if not test_selected(name, opt.test_run, opt.test_skip):
         ret report_nomatch(opt, path, "no test matches")
     end
     teamcity := str.Equals(opt.test_format, "teamcity")
@@ -1172,23 +3001,101 @@ func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
         println "##teamcity[testStarted name='" + tc_value(name) + "' locationHint='salam://" +
             tc_value(path) + ":1']"
     end
-    timeout := ex.timeout_ms > 0 ? ex.timeout_ms : opt.timeout_ms
-    fr := run_captured(opt, path, timeout)
-    if not fr.built:
+    mut timeout := ex.timeout_ms > 0 ? ex.timeout_ms : opt.timeout_ms
+    secs := str.Trim(sidecar_text(path, ".timeout"))
+    if ex.timeout_ms == 0 and str.Len(secs) > 0:
+        timeout = (conv.ParseIntOr(secs, 0) * 1000) as int
+    end
+    golden_on := has_golden(path)
+    golden := golden_path(path)
+    err_file := base_of(path) + ".err"
+    err_on := os.Exists(err_file)
+    merge := golden_on and not err_on
+    started := time.NowMicros()
+    fr := run_captured(opt, path, timeout, sidecar_text(path, ".in"), merge)
+    if not fr.built or not_built(opt, fr.res):
+        if fr.built:
+            printerr fr.res.stderr
+            if merge:
+                printerr fr.res.stdout
+            end
+        end
         if teamcity:
             print_teamcity_fail(path, name, "build failed", "")
         else:
-            if not show_build_errors(opt, path):
-                println "FAIL " + path + ": build failed"
-            end
+            println "FAIL " + path + ": build failed"
         end
         write_report(opt, "fail", 1, 0, 1, "build failed")
         ret 1
     end
+    took := elapsed_text(time.NowMicros() - started)
     res := fr.res
-    c := check_script_output(ex, path, res.stdout, res.stderr)
-    want := expected_exit(ex)
+    mut updated := Vector {} as Vector<str>
+    defer updated.Free()
+    mut cur := ex
+    mut want := expected_exit(ex)
+    exit_text := str.Trim(sidecar_text(path, ".exit"))
+    if want < 0 and str.Len(exit_text) > 0:
+        want = parse_int_text(exit_text)
+    end
+    mut bad_end := false
+    asserted := fr.asserted and not golden_on and want <= 0
+    mut ended_well := res.started and not res.timed_out
+    if want >= 0:
+        ended_well = ended_well and ended_with(res.status, want)
+    else not golden_on:
+        ended_well = ended_well and not status_failed(res.status)
+    else:
+        kept := os.ReadFile(golden) + (err_on ? os.ReadFile(err_file) : "")
+        crashed := res.status.signaled or records_crash(res.stdout + res.stderr)
+        bad_end = status_failed(res.status) and not (crashed and records_crash(kept))
+        ended_well = ended_well and not bad_end
+    end
+    update := opt.test_update and ended_well and not asserted
+    if update and has_out_items(ex):
+        old_text := os.ReadFile(path)
+        new_text := expect_rewrite(old_text, res.stdout)
+        if not str.Equals(old_text, new_text):
+            _wx := io.WriteFile(path, new_text)
+            updated.Push(path)
+            cur = parse_expectations(new_text)
+        end
+    end
+    c := check_script_output(cur, path, res.stdout, res.stderr)
+    mut checked := c.checked
+    mut detail := c.detail
     mut failed := c.failed
+    if golden_on:
+        checked++
+        want_out := golden_norm(os.ReadFile(golden))
+        got_out := golden_norm(res.stdout)
+        if not str.Equals(want_out, got_out):
+            if update:
+                _wg := io.WriteFile(golden, str.Len(got_out) > 0 ? got_out + "\n" : "")
+                updated.Push(golden)
+            else:
+                failed++
+                detail = detail + "  output does not match " + golden + "\n  " + first_difference(
+                    want_out, got_out
+                ) + "\n"
+            end
+        end
+    end
+    if err_on:
+        checked++
+        want_err := golden_norm(os.ReadFile(err_file))
+        got_err := golden_norm(res.stderr)
+        if not str.Equals(want_err, got_err):
+            if update:
+                _we := io.WriteFile(err_file, str.Len(got_err) > 0 ? got_err + "\n" : "")
+                updated.Push(err_file)
+            else:
+                failed++
+                detail = detail + "  standard error does not match " + err_file + "\n  " +
+                    first_difference(want_err, got_err) + "\n"
+            end
+        end
+    end
     mut reason := ""
     if res.timed_out:
         failed++
@@ -1197,32 +3104,48 @@ func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
         failed++
         reason = "could not start"
     else want >= 0:
-        if res.status.signaled or res.status.code != want:
+        if not ended_with(res.status, want):
             failed++
-            reason = status_reason(res.status)
+            reason = status_reason(res.status) + ", want " + conv.FormatInt(want as i64)
         end
-    else status_failed(res.status):
+    else bad_end or (not golden_on and status_failed(res.status)):
         failed++
         reason = status_reason(res.status)
+        if bad_end and not res.status.signaled:
+            code := conv.FormatInt(res.status.code as i64)
+            reason += ", want 0"
+            detail = detail + "  if " + code + " is right, write it in " + base_of(path) + ".exit\n"
+        end
+    end
+    if asserted and str.Len(reason) == 0:
+        failed++
+        reason = "an assertion failed"
     end
     if failed > 0 and str.Len(reason) == 0:
         reason = conv.FormatInt(failed as i64) + " check(s) failed"
     end
-    if str.Len(res.stdout) > 0:
-        print res.stdout
+    each u in updated:
+        if not teamcity:
+            println "updated " + u
+        end
     end
-    if str.Len(res.stderr) > 0:
-        printerr res.stderr
+    if teamcity or opt.test_verbose:
+        if str.Len(res.stdout) > 0:
+            print res.stdout
+        end
+        if str.Len(res.stderr) > 0:
+            printerr res.stderr
+        end
     end
     if failed > 0:
         if teamcity:
-            print_teamcity_fail(path, name, reason, c.detail)
+            print_teamcity_fail(path, name, reason, detail)
         else:
-            println "FAIL " + path + ": " + reason
-            if str.Len(c.detail) > 0:
-                print c.detail
+            println "FAIL " + path + ": " + reason + " (" + took + ")"
+            if str.Len(detail) > 0:
+                print detail
             end
-            if str.Len(res.stdout) + str.Len(res.stderr) > 0:
+            if not opt.test_verbose and str.Len(res.stdout) + str.Len(res.stderr) > 0:
                 println "  --- output ---"
                 print_indented(clip_text(res.stdout + res.stderr, kTestOutputClip))
             end
@@ -1232,11 +3155,11 @@ func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
             println "##teamcity[testFinished name='" + tc_value(name) + "']"
             println "##teamcity[testSuiteFinished name='" + tc_value(path) + "']"
         else:
-            println "ok   " + path
+            println "ok   " + path + " (" + took + ")"
         end
     end
     if str.Len(opt.test_report) > 0:
-        tests := c.checked > 0 ? c.checked : 1
+        tests := checked > 0 ? checked : 1
         mut ok := tests - failed
         if ok < 0:
             ok = 0
@@ -1249,7 +3172,7 @@ end
 
 func run_check_file(opt &: Dr, path: str, ex: Expectations): int:
     name := pth.PathBase(path)
-    if not test_selected(name, opt.test_run):
+    if not test_selected(name, opt.test_run, opt.test_skip):
         ret report_nomatch(opt, path, "no test matches")
     end
     teamcity := str.Equals(opt.test_format, "teamcity")
@@ -1269,9 +3192,16 @@ func run_check_file(opt &: Dr, path: str, ex: Expectations): int:
         cmd.Arg(a)
     end
     args.Free()
+    flags := file_flags(path)
+    each fl in flags:
+        cmd.Arg(fl)
+    end
+    flags.Free()
     timeout := ex.timeout_ms > 0 ? ex.timeout_ms : opt.timeout_ms
-    res := process.RunCommand(cmd, "", parent_timeout(timeout))
+    started := time.NowMicros()
+    res := run_child(cmd, "", parent_timeout(timeout), false, false)
     cmd.Free()
+    took := elapsed_text(time.NowMicros() - started)
     combined := res.stdout + res.stderr
     c := check_compile_output(ex, combined)
     mut failed := c.failed
@@ -1286,7 +3216,7 @@ func run_check_file(opt &: Dr, path: str, ex: Expectations): int:
             end
             print_teamcity_fail(path, name, reason, c.detail)
         else:
-            println "FAIL " + path + ": " + reason
+            println "FAIL " + path + ": " + reason + " (" + took + ")"
             if str.Len(c.detail) > 0:
                 print c.detail
             end
@@ -1301,7 +3231,7 @@ func run_check_file(opt &: Dr, path: str, ex: Expectations): int:
             println "##teamcity[testFinished name='" + tc_value(name) + "']"
             println "##teamcity[testSuiteFinished name='" + tc_value(path) + "']"
         else:
-            println "ok   " + path
+            println "ok   " + path + " (" + took + ")"
         end
     end
     if str.Len(opt.test_report) > 0:
@@ -1316,10 +3246,315 @@ func run_check_file(opt &: Dr, path: str, ex: Expectations): int:
     ret failed > 0 ? 1 : 0
 end
 
-func run_unit_file(opt &: Dr, path: str, tf: TestFile, ex: Expectations): int:
+func leak_frame(line: str, name &: str, file &: str, at_line &: int): bool:
+    t := str.Trim(line)
+    if not str.StartsWith(t, "#"):
+        ret false
+    end
+    i := str.IndexOf(t, " in ")
+    if i < 0:
+        ret false
+    end
+    rest := str.Substr(t, i + 4, str.Len(t) - i - 4)
+    sp := str.IndexOf(rest, " ")
+    if sp < 0:
+        name = rest
+        ret true
+    end
+    name = str.Substr(rest, 0, sp)
+    loc := str.Trim(str.Substr(rest, sp + 1, str.Len(rest) - sp - 1))
+    parts := str.Split(loc, ":")
+    defer parts.Free()
+    if parts.Len() >= 3 and is_int_text(parts.Get(parts.Len() - 2)):
+        at_line = parse_int_text(parts.Get(parts.Len() - 2))
+        file = str.Substr(
+            loc, 0, str.Len(loc) - str.Len(parts.Get(parts.Len() - 1)) - str.Len(
+                parts.Get(parts.Len() - 2)
+            ) - 2
+        )
+    end
+    ret true
+end
+
+func leak_test_at(tf: TestFile, line: int): int:
+    repeat tf.fns.Len() in i:
+        f := tf.fns.Get(i)
+        if line >= f.line and line <= f.end_line:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func leak_number(head: str, after: str): str:
+    i := str.IndexOf(head, after)
+    if i < 0:
+        ret "0"
+    end
+    rest := str.Substr(head, i + str.Len(after), str.Len(head) - i - str.Len(after))
+    sp := str.IndexOf(rest, " ")
+    ret sp < 0 ? rest : str.Substr(rest, 0, sp)
+end
+
+func leak_block_owner(
+    tf: TestFile, ov: str, frames: Vector<str>, where &: int
+): int:
+    mut first_testing := -1
+    mut first_user := -1
+    mut owner := -1
+    repeat frames.Len() in k:
+        mut name := ""
+        mut file := ""
+        mut at_line := 0
+        if leak_frame(frames.Get(k), name, file, at_line):
+            in_file := str.Len(file) > 0 and (str.Equals(file, ov) or str.EndsWith(file, "/" + ov))
+            if str.StartsWith(name, "_Salam_testing_") and first_testing < 0:
+                first_testing = k
+            end
+            if in_file or str.StartsWith(name, "_Salam_lambda_"):
+                if first_user < 0:
+                    first_user = k
+                    where = at_line
+                end
+            end
+            if in_file and owner < 0:
+                owner = leak_test_at(tf, at_line)
+            end
+        end
+    end
+    if owner < 0 or first_user < 0:
+        ret -1
+    end
+    if first_testing >= 0 and first_testing < first_user:
+        ret -1
+    end
+    ret owner
+end
+
+func leak_verdict(
+    out: str, format: str, name: str, note: str, failed &: bool
+): str:
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut done := false
+    repeat lines.Len() in i:
+        line := lines.Get(i)
+        if not done:
+            if str.Equals(format, "teamcity"):
+                if str.StartsWith(line, "##teamcity[testFailed name='" + tc_value(name) + "'"):
+                    failed = true
+                end
+                if str.StartsWith(line, "##teamcity[testFinished name='" + tc_value(name) + "'"):
+                    if not failed:
+                        str.BufAppend(
+                            b,
+                            "##teamcity[testFailed name='" + tc_value(name) + "' message='" +
+                                tc_value(str.Trim(note)) + "']\n"
+                        )
+                    end
+                    done = true
+                end
+            else marker_in_line(line, "--- PASS: " + name):
+                str.BufAppend(b, note)
+                str.BufAppend(
+                    b,
+                    "--- FAIL: " + str.Substr(line, 10, str.Len(line) - 10) + (
+                        i + 1 < lines.Len() ? "\n" : ""
+                    )
+                )
+                done = true
+                continue
+            else marker_in_line(line, "--- FAIL: " + name):
+                str.BufAppend(b, note)
+                failed = true
+                done = true
+            end
+        end
+        str.BufAppend(b, line)
+        if i + 1 < lines.Len():
+            str.BufAppend(b, "\n")
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func leak_file_line(out: str, path: str, newly: int): str:
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    ok_head := "ok   " + path + ": "
+    fail_head := "FAIL " + path + ": "
+    repeat lines.Len() in i:
+        mut line := lines.Get(i)
+        if str.StartsWith(line, ok_head) and str.Contains(line, " tests passed"):
+            rest := str.Substr(line, str.Len(ok_head), str.Len(line) - str.Len(ok_head))
+            sp := str.IndexOf(rest, " ")
+            cut := str.IndexOf(rest, " tests passed")
+            if sp > 0 and cut == sp:
+                tail := str.Substr(rest, cut + 13, str.Len(rest) - cut - 13)
+                line = fail_head + conv.FormatInt(newly as i64) + " of " + str.Substr(
+                    rest, 0, sp
+                ) + " tests failed" + tail
+            end
+        else str.StartsWith(line, fail_head) and str.Contains(line, " tests failed"):
+            rest := str.Substr(line, str.Len(fail_head), str.Len(line) - str.Len(fail_head))
+            sp := str.IndexOf(rest, " of ")
+            if sp > 0 and is_int_text(str.Substr(rest, 0, sp)):
+                bad := parse_int_text(str.Substr(rest, 0, sp)) + newly
+                line = fail_head + conv.FormatInt(bad as i64) + str.Substr(
+                    rest, sp, str.Len(rest) - sp
+                )
+            end
+        end
+        str.BufAppend(b, line)
+        if i + 1 < lines.Len():
+            str.BufAppend(b, "\n")
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func apply_leaks(
+    tf: TestFile,
+    path: str,
+    format: str,
+    out_b &: str.StringBuilder,
+    err_b &: str.StringBuilder,
+    seen &: bool
+): int:
+    ov := overlay_name(path)
+    err := str.BufStr(err_b)
+    defer mem.Free(err as void*)
+    lines := str.Split(err, "\n")
+    defer lines.Free()
+    mut kept := str.NewBuilder()
+    defer str.BufFree(kept)
+    mut bytes := Vector {} as Vector<i64>
+    defer bytes.Free()
+    mut allocs := Vector {} as Vector<i64>
+    defer allocs.Free()
+    mut sites := Vector {} as Vector<str>
+    defer sites.Free()
+    repeat tf.fns.Len():
+        bytes.Push(0 as i64)
+        allocs.Push(0 as i64)
+        sites.Push("")
+    end
+    mut in_report := false
+    mut head := ""
+    mut frames := Vector {} as Vector<str>
+    defer frames.Free()
+    mut i := 0
+    until i < lines.Len():
+        line := lines.Get(i)
+        if not in_report:
+            if str.StartsWith(line, "=====") and i + 1 < lines.Len() and str.Contains(
+                lines.Get(i + 1), "ERROR: LeakSanitizer"
+            ):
+                in_report = true
+                seen = true
+            else str.Contains(line, "ERROR: LeakSanitizer"):
+                in_report = true
+                seen = true
+            else:
+                str.BufAppend(kept, line)
+                if i + 1 < lines.Len():
+                    str.BufAppend(kept, "\n")
+                end
+            end
+            i++
+            continue
+        end
+        if str.StartsWith(line, "Direct leak of ") or str.StartsWith(line, "Indirect leak of "):
+            head = line
+            frames.Clear()
+        else str.StartsWith(str.Trim(line), "#"):
+            frames.Push(line)
+        else str.Len(str.Trim(line)) == 0 and str.Len(head) > 0:
+            mut where := 0
+            owner := leak_block_owner(tf, ov, frames, where)
+            if owner >= 0:
+                bytes.Set(owner, bytes.Get(owner) + conv.ParseIntOr(leak_number(head, " of "), 0))
+                allocs.Set(owner, allocs.Get(owner) + conv.ParseIntOr(leak_number(head, " in "), 0))
+                if str.Len(sites.Get(owner)) == 0:
+                    sites.Set(owner, conv.FormatInt(where as i64))
+                end
+            end
+            head = ""
+        else str.StartsWith(line, "SUMMARY: AddressSanitizer"):
+            in_report = false
+        end
+        i++
+    end
+    if not seen:
+        ret 0
+    end
+    rest := str.BufStr(kept)
+    str.BufReset(err_b)
+    if str.Len(str.Trim(rest)) > 0:
+        str.BufAppend(err_b, rest)
+    end
+    mem.Free(rest as void*)
+    mut out := str.BufStr(out_b)
+    mut newly := 0
+    repeat tf.fns.Len() in k:
+        if bytes.Get(k) > 0:
+            f := tf.fns.Get(k)
+            note := "    " + path + ":" + conv.FormatInt(f.line as i64) + ": " + co.Format3(
+                i18.Tr("leaked %s byte(s) in %s allocation(s), allocated at line %s"),
+                co.ArgStr(conv.FormatInt(bytes.Get(k))),
+                co.ArgStr(conv.FormatInt(allocs.Get(k))),
+                co.ArgStr(sites.Get(k))
+            ) + "\n"
+            mut was_failed := false
+            next := leak_verdict(out, format, f.name, note, was_failed)
+            mem.Free(out as void*)
+            out = next
+            if not was_failed:
+                newly++
+            end
+        end
+    end
+    if newly > 0 and not str.Equals(format, "teamcity"):
+        fixed := leak_file_line(out, path, newly)
+        mem.Free(out as void*)
+        out = fixed
+    end
+    str.BufReset(out_b)
+    str.BufAppend(out_b, out)
+    mem.Free(out as void*)
+    ret newly
+end
+
+func overlay_name(path: str): str:
+    stem := pth.PathBase(path)
+    mut base := ""
+    if str.EndsWith(stem, "_test.salam") or str.EndsWith(stem, ".test.salam"):
+        base = str.Substr(stem, 0, str.Len(stem) - 11)
+    else str.EndsWith(stem, ".salam"):
+        base = str.Substr(stem, 0, str.Len(stem) - 6)
+    else:
+        base = stem
+    end
+    ret str.Replace(base, ".", "_") + "__salam_test.salam"
+end
+
+func unmap_overlay(text: str, path: str): str:
+    ret str.Replace(text, overlay_name(path), pth.PathBase(path))
+end
+
+func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
+    mut tf := tf0
+    if opt.test_shuffle:
+        shuffle_tests(tf.fns, opt.test_seed + text_hash(pth.PathBase(path)))
+    end
+    count := opt.test_count > 1 ? opt.test_count : 1
     mut selected := 0
     each f in tf.fns:
-        if test_selected(f.name, opt.test_run):
+        if test_selected(f.name, opt.test_run, opt.test_skip):
             selected++
         end
     end
@@ -1327,15 +3562,7 @@ func run_unit_file(opt &: Dr, path: str, tf: TestFile, ex: Expectations): int:
         ret report_nomatch(opt, path, "no test matches")
     end
     dir := pth.PathDir(path)
-    stem := pth.PathBase(path)
-    mut base := ""
-    if str.EndsWith(stem, "_test.salam") or str.EndsWith(stem, ".test.salam"):
-        base = str.Substr(stem, 0, str.Len(stem) - 11)
-    else:
-        base = str.Substr(stem, 0, str.Len(stem) - 6)
-    end
-    base = str.Replace(base, ".", "_")
-    vpath := pth.PathJoin(str.Len(dir) > 0 ? dir : ".", base + "__salam_test.salam")
+    vpath := pth.PathJoin(str.Len(dir) > 0 ? dir : ".", overlay_name(path))
     mut cover_n := 0
     mut cover_dump := ""
     if opt.test_cover and not opt.interp:
@@ -1344,34 +3571,61 @@ func run_unit_file(opt &: Dr, path: str, tf: TestFile, ex: Expectations): int:
             cover_dump = test_temp(".cov")
         end
     end
-    harness := test_harness(tf, opt.test_format, opt.test_run, path, cover_n, cover_dump)
+    harness := test_harness(
+        tf, opt.test_format, opt.test_run, opt.test_skip, count, path, cover_n, cover_dump
+    )
     src.SetOverlay(vpath, harness)
-    timeout := ex.timeout_ms > 0 ? ex.timeout_ms : opt.timeout_ms
-    if opt.interp:
+    fuzzing := str.Len(opt.test_fuzz) > 0
+    mut input_saved := true
+    mut timeout := ex.timeout_ms > 0 ? ex.timeout_ms : opt.timeout_ms
+    if fuzzing:
+        timeout = (fuzz_time_ns(opt) / 1000000) as int + (opt.timeout_ms > 0 ? opt.timeout_ms : 60000)
+        if str.Len(opt.test_fuzz_input) == 0:
+            opt.test_fuzz_input = test_temp(".fuzzin")
+        end
+    end
+    if opt.test_harness:
         mut child := opt
         child.input = vpath.Copy()
         child.inputs = Vector {} as Vector<str>
         child.inputs.Push(vpath)
         child.command = CMD_RUN
-        rc := Exec(child)
-        if str.Len(opt.test_report) > 0:
-            write_report(
-                opt, rc == 0 ? "pass" : "fail", selected, rc == 0 ? selected : 0, rc == 0 ? 0 : 1,
-                ""
-            )
-        end
-        ret rc
+        ret Exec(child)
     end
-    exe := build_test_exe(opt, vpath)
-    if str.Len(exe) == 0:
+    mut bopt := opt
+    if opt.test_leaks:
+        bopt.asan = true
+        bopt.debug_info = true
+    end
+    if opt.test_benchmem:
+        bopt.defines = opt.defines.Copy()
+        bopt.defines.Push("SALAM_BENCHMEM")
+    end
+    exe := opt.interp ? "" : build_test_exe(bopt, vpath)
+    g_round_done = test_temp(".done")
+    if not pth.PathIsAbs(g_round_done):
+        g_round_done = pth.PathJoin(os.Cwd(), g_round_done)
+    end
+    g_round_limit = count > 1 ? selected * count : 0
+    begun := time.NowMicros()
+    if opt.test_update and not str.Equals(opt.test_format, "teamcity"):
+        g_round_updates = test_temp(".updated")
+    end
+    mut res := process.RunResult {}
+    if opt.interp or str.Len(exe) > 0:
+        res = run_round(opt, exe, path, timeout, "", "", begun)
+    end
+    if (not opt.interp and str.Len(exe) == 0) or not_built(opt, res):
+        if str.Len(res.stderr) > 0:
+            printerr res.stderr
+        end
         if str.Equals(opt.test_format, "teamcity"):
             print_teamcity_fail(path, pth.PathBase(path), "build failed", "")
         else:
-            if not show_build_errors(opt, path):
-                println "FAIL " + path + ": build failed"
-            end
+            println "FAIL " + path + ": build failed"
         end
-        write_report(opt, "fail", selected, 0, selected, "build failed")
+        write_report_n(opt, "fail", selected, 0, selected, "build failed", selected, selected, 0)
+        mem.Free(vpath as void*)
         ret 1
     end
     teamcity := str.Equals(opt.test_format, "teamcity")
@@ -1382,45 +3636,57 @@ func run_unit_file(opt &: Dr, path: str, tf: TestFile, ex: Expectations): int:
     mut after := ""
     mut prior_count := 0
     mut prior_bad := 0
+    mut prior_skips := 0
     mut crashed := 0
     mut rounds := 0
     mut out_of_time := false
-    begun := time.NowMicros()
-    mut res := run_test_exe(exe, timeout, "", "")
+    mut cut_short := false
     mut resuming := true
     until resuming:
         str.BufAppend(all_out, res.stdout)
-        str.BufAppend(all_err, res.stderr)
         name := (res.timed_out or not res.started) ? "" : crashed_test(
             tf, opt.test_format, res.stdout
         )
         rounds++
-        if str.Len(name) == 0 or str.Equals(name, after) or rounds > tf.fns.Len():
+        again := str.Len(name) > 0 and str.Equals(name, after)
+        expected := str.Len(name) > 0 and
+            panic_expected(tf, opt.test_format, res.stdout, name) and real_panic(res)
+        err_part := tidy_stderr(res.stderr, opt.interp, expected)
+        str.BufAppend(all_err, err_part)
+        mem.Free(err_part as void*)
+        if fuzzing or str.Len(name) == 0 or (again and not expected and count == 1) or rounds > tf.fns.Len() * count:
             resuming = false
         else:
             why := crash_text(res)
-            if teamcity:
-                str.BufAppend(
-                    all_out,
-                    "##teamcity[testFailed name='" + tc_value(name) + "' message='" +
-                        tc_value(why) + "']\n"
-                )
-                str.BufAppend(all_out, "##teamcity[testFinished name='" + tc_value(name) + "']\n")
-            else:
-                str.BufAppend(all_out, "--- FAIL: " + name + " (" + why + ")\n")
-            end
-            crashed++
-            each f in tf.fns:
-                if test_ended(opt.test_format, res.stdout, f.name):
-                    prior_count++
-                    if test_failed_mark(opt.test_format, res.stdout, f.name):
-                        prior_bad++
-                    end
+            if expected:
+                if teamcity:
+                    str.BufAppend(
+                        all_out, "##teamcity[testFinished name='" + tc_value(name) + "']\n"
+                    )
+                else:
+                    str.BufAppend(all_out, "--- PASS: " + name + "\n")
                 end
+            else:
+                add_cut_test(teamcity, name, why, res.stdout, all_out)
+                crashed++
+            end
+            if count > 1 and not expected:
+                prior_bad++
+                cut_short = true
+                resuming = false
+                continue
+            end
+            each f in tf.fns:
+                prior_count += at_most(ended_marks(opt.test_format, res.stdout, f.name), count)
+                prior_bad += at_most(failed_marks(opt.test_format, res.stdout, f.name), count)
+                prior_skips += at_most(skipped_marks(opt.test_format, res.stdout, f.name), count)
             end
             prior_count++
-            prior_bad++
+            if not expected:
+                prior_bad++
+            end
             after = name
+            g_round_skips = prior_skips
             mut left := timeout
             if timeout > 0:
                 left = timeout - ((time.NowMicros() - begun) / 1000) as int
@@ -1430,16 +3696,21 @@ func run_unit_file(opt &: Dr, path: str, tf: TestFile, ex: Expectations): int:
                 resuming = false
             else:
                 res.Free()
-                res = run_test_exe(
+                res = run_round(
+                    opt,
                     exe,
+                    path,
                     left,
                     after,
-                    conv.FormatInt(prior_count as i64) + " " + conv.FormatInt(prior_bad as i64)
+                    conv.FormatInt(prior_count as i64) + " " + conv.FormatInt(prior_bad as i64),
+                    begun
                 )
             end
         end
     end
-    _rm := os.Remove(exe)
+    if str.Len(exe) > 0:
+        _rm := os.Remove(exe)
+    end
     if cover_n > 0:
         cover_flush(opt, cover_dump, cover_n)
     end
@@ -1447,7 +3718,15 @@ func run_unit_file(opt &: Dr, path: str, tf: TestFile, ex: Expectations): int:
     mut bad_tests := prior_bad
     if not out_of_time:
         each f in tf.fns:
-            if test_failed_mark(opt.test_format, res.stdout, f.name):
+            bad_tests += failed_marks(opt.test_format, res.stdout, f.name)
+        end
+        if fuzzing and res.started and not timed_out:
+            gone := crashed_test(tf, opt.test_format, res.stdout)
+            if str.Len(gone) > 0:
+                why := crash_text(res)
+                input_saved = fuzz_save_input(path, gone, opt.test_fuzz_input, false, all_out)
+                add_cut_test(teamcity, gone, why, res.stdout, all_out)
+                crashed++
                 bad_tests++
             end
         end
@@ -1455,23 +3734,25 @@ func run_unit_file(opt &: Dr, path: str, tf: TestFile, ex: Expectations): int:
             still := crashed_test(tf, opt.test_format, res.stdout)
             if str.Len(still) > 0:
                 why := timed_out ? "timed out" : "could not start"
-                if teamcity:
-                    str.BufAppend(
-                        all_out,
-                        "##teamcity[testFailed name='" + tc_value(still) + "' message='" + why +
-                            "']\n"
-                    )
-                    str.BufAppend(
-                        all_out, "##teamcity[testFinished name='" + tc_value(still) + "']\n"
-                    )
-                else:
-                    str.BufAppend(all_out, "--- FAIL: " + still + " (" + why + ")\n")
+                if fuzzing and timed_out and not dev_stopped():
+                    input_saved = fuzz_save_input(path, still, opt.test_fuzz_input, true, all_out)
                 end
+                add_cut_test(teamcity, still, why, res.stdout, all_out)
                 bad_tests++
             end
         end
     end
-    out_text := str.BufStr(all_out)
+    if opt.test_leaks and not opt.interp:
+        mut leak_seen := false
+        bad_tests += apply_leaks(tf, path, opt.test_format, all_out, all_err, leak_seen)
+        if leak_seen and not res.status.signaled and res.status.code == 23:
+            res.status.code = bad_tests > 0 ? 1 : 0
+        end
+    end
+    if fuzzing and input_saved:
+        _rmf := os.Remove(opt.test_fuzz_input)
+    end
+    out_text := hide_markers(str.BufStr(all_out), teamcity, tf)
     err_text := str.BufStr(all_err)
     c := check_script_output(ex, path, out_text, err_text)
     want := expected_exit(ex)
@@ -1492,18 +3773,40 @@ func run_unit_file(opt &: Dr, path: str, tf: TestFile, ex: Expectations): int:
             file_failed = true
             reason = status_reason(res.status)
         end
-    else res.status.signaled:
+    else res.status.signaled and crashed == 0:
         file_failed = true
         reason = status_reason(res.status)
     else res.status.code != 0 and bad_tests == 0:
         file_failed = true
         reason = "tests failed"
     end
+    mut unfinished := false
+    if failed == 0 and not file_failed and want < 1 and not suite_finished(
+        path, res.stdout, selected * count
+    ):
+        unfinished = true
+        file_failed = true
+        reason = kNotFinished
+    end
+    if os.Exists(g_round_done):
+        _rmd := os.Remove(g_round_done)
+    end
     if file_failed:
         failed++
     end
     if failed > 0 and str.Len(reason) == 0:
         reason = "tests failed"
+    end
+    print_golden_updates()
+    mut skipped_tests := 0
+    each f in tf.fns:
+        skipped_tests += skipped_marks(opt.test_format, out_text, f.name)
+    end
+    depth := filter_depth(opt.test_run)
+    if failed == 0 and depth > 0 and skipped_tests == 0 and not subtest_ran(out_text, depth):
+        mem.Free(vpath as void*)
+        res.Free()
+        ret report_nomatch(opt, path, kNoSubtest)
     end
     if str.Len(out_text) > 0:
         print out_text
@@ -1513,8 +3816,13 @@ func run_unit_file(opt &: Dr, path: str, tf: TestFile, ex: Expectations): int:
     end
     if failed > 0:
         if teamcity:
-            if crashed == 0 or file_failed or str.Len(c.detail) > 0:
-                print_teamcity_fail(path, pth.PathBase(path), reason, c.detail)
+            named := file_failed and str.Equals(reason, "tests failed") and loose_failed(out_text)
+            if not named and (file_failed or str.Len(c.detail) > 0 or (crashed == 0 and bad_tests == 0)):
+                mut first := ""
+                found := open_failures(res.stdout, first)
+                lead := bad_tests == 0 ? found : ""
+                gap := str.Len(lead) > 0 and str.Len(c.detail) > 0 ? "\n" : ""
+                print_teamcity_fail(path, pth.PathBase(path), reason, lead + gap + c.detail)
             end
         else:
             if str.Len(c.detail) > 0:
@@ -1522,21 +3830,71 @@ func run_unit_file(opt &: Dr, path: str, tf: TestFile, ex: Expectations): int:
                 print c.detail
                 println "  --- output ---"
                 print_indented(clip_text(out_text + err_text, kTestOutputClip))
-            else timed_out or not res.started or res.status.signaled or
+            else timed_out or not res.started or res.status.signaled or unfinished or
                 (str.Len(out_text) == 0 and str.Len(err_text) == 0):
                 println "FAIL " + path + ": " + reason
             end
         end
     end
+    mut ran_units := selected * count
+    if count > 1 and (cut_short or timed_out or not res.started):
+        run_head := teamcity ? "##teamcity[testStarted name='" : "=== RUN   "
+        begun_n := count_marked(out_text, run_head)
+        if begun_n < ran_units:
+            ran_units = begun_n
+        end
+        if ran_units < bad_tests:
+            ran_units = bad_tests
+        end
+    end
     if str.Len(opt.test_report) > 0:
-        mut passed := selected - bad_tests
+        mut passed := (count > 1 ? ran_units : selected) - bad_tests - skipped_tests
         if file_failed or passed < 0:
             passed = 0
         end
-        write_report(opt, failed > 0 ? "fail" : "pass", selected, passed, failed, reason)
+        mut bad_units := bad_tests
+        if bad_units == 0 and failed > 0:
+            bad_units = 1
+        end
+        write_report_n(
+            opt,
+            failed > 0 ? "fail" : "pass",
+            ran_units,
+            passed,
+            failed,
+            reason,
+            ran_units,
+            bad_units,
+            skipped_tests
+        )
+        mut names := ""
+        each f in tf.fns:
+            if test_failed_mark(opt.test_format, out_text, f.name):
+                names = str.Len(names) > 0 ? names + "\t" + f.name : f.name
+            end
+        end
+        add_report_names(opt, names)
     end
+    mem.Free(vpath as void*)
     res.Free()
     ret failed > 0 ? 1 : 0
+end
+
+func child_format_of(format: str): str:
+    if str.Equals(format, "json") or str.Equals(format, "junit"):
+        ret "teamcity"
+    end
+    ret format
+end
+
+func no_report_lines(path: str, reason: str, teamcity: bool): str:
+    if not teamcity:
+        ret "FAIL " + path + ": " + reason + "\n"
+    end
+    name := tc_value(pth.PathBase(path))
+    ret "##teamcity[testStarted name='" + name + "' locationHint='salam://" + tc_value(path) +
+        ":1']\n##teamcity[testFailed name='" + name + "' message='" + tc_value(reason) +
+        "']\n##teamcity[testFinished name='" + name + "']\n"
 end
 
 func run_worker():
@@ -1544,7 +3902,7 @@ func run_worker():
     until running:
         sync.Lock(g_rt_mu)
         mut idx := -1
-        if not g_rt_stop and g_rt_next < g_rt_paths.Len():
+        if not g_rt_stop and not dev_stopped() and g_rt_next < g_rt_paths.Len():
             idx = g_rt_next
             g_rt_next++
         end
@@ -1563,57 +3921,43 @@ func run_worker():
             cmd.Arg("--log-level=warn")
             cmd.Arg("--no-color")
             cmd.Env("SALAM_BUILD_DIR", g_rt_builds.Get(idx))
-            if str.Len(g_rt_opt.test_format) > 0:
-                cmd.Arg("--format=" + g_rt_opt.test_format)
+            child_format := child_format_of(g_rt_opt.test_format)
+            if str.Len(child_format) > 0:
+                cmd.Arg("--format=" + child_format)
             end
-            if str.Len(g_rt_opt.test_run) > 0:
-                cmd.Arg("--run=" + g_rt_opt.test_run)
+            run := g_rt_runs.Get(idx)
+            if str.Len(run) > 0:
+                cmd.Arg("--run=" + run)
             end
-            if g_rt_opt.interp:
-                cmd.Arg("--backend=" + g_rt_opt.interp_engine)
-            end
-            if g_rt_opt.test_verbose:
-                cmd.Arg("--verbose")
-            end
-            if g_rt_opt.test_bench:
-                cmd.Arg("--bench")
+            each xa in g_rt_extra:
+                cmd.Arg(xa)
             end
             if g_rt_opt.test_cover:
                 cmd.Arg("--cover")
                 cmd.Arg("--cover-data=" + g_rt_covers.Get(idx))
             end
-            if str.Len(g_rt_opt.stdlib_path) > 0:
-                cmd.Arg("--stdlib-path=" + g_rt_opt.stdlib_path)
-            end
             if g_rt_opt.timeout_ms > 0:
                 cmd.Arg("--timeout=" + conv.FormatInt(g_rt_opt.timeout_ms as i64))
             end
-            if not str.Equals(g_rt_opt.backend, "auto"):
-                cmd.Arg("--backend=" + g_rt_opt.backend)
+            forward_args(cmd, g_rt_opt)
+            if str.Len(g_rt_opt.msg_lang) > 0 or g_rt_opt.lang_set or str.Equals(i18.MsgLang(), "fa"):
+                cmd.Arg("--error-lang=" + i18.MsgLang())
             end
-            if str.Len(g_rt_opt.llvm_target) > 0:
-                cmd.Arg("--target=" + g_rt_opt.llvm_target)
+            flags := file_flags(path)
+            each fl in flags:
+                cmd.Arg(fl)
             end
-            if g_rt_opt.cc_explicit:
-                cmd.Arg("--cc=" + g_rt_opt.cc)
+            flags.Free()
+            mut limit := g_rt_opt.timeout_ms
+            if limit > 0 and str.Len(g_rt_opt.test_fuzz) > 0:
+                limit += (fuzz_time_ns(g_rt_opt) / 1000000) as int
             end
-            if not g_rt_opt.safe:
-                cmd.Arg("--release")
-            end
-            if g_rt_opt.ownership != 3 or g_rt_opt.ownership_explicit:
-                cmd.Arg("--ownership=" + ownership_name(g_rt_opt.ownership))
-            end
-            if g_rt_opt.range_checks != 1:
-                cmd.Arg("--range-checks=" + range_name(g_rt_opt.range_checks))
-            end
-            if g_rt_opt.spelling_checks != 2:
-                cmd.Arg("--spelling=" + spelling_name(g_rt_opt.spelling_checks))
-            end
-            each d in g_rt_opt.defines:
-                cmd.Arg("--define=" + d)
-            end
-            res := process.RunCommand(cmd, "", parent_timeout(g_rt_opt.timeout_ms))
+            res := run_child(cmd, "", parent_timeout(limit), true, false)
             cmd.Free()
+            if dev_stopped():
+                res.Free()
+                continue
+            end
             rep := read_report(report)
             mut status := rep.status
             mut reason := rep.reason
@@ -1624,20 +3968,35 @@ func run_worker():
                 status = status_failed(res.status) ? "fail" : "pass"
                 reason = status == "pass" ? "" : status_reason(res.status)
             end
+            silent := str.Equals(status, "fail") and (str.Len(rep.status) == 0 or rep.tests == 0)
+            child_text := silent ? res.stdout + no_report_lines(
+                path, reason, str.Equals(child_format, "teamcity")
+            ) : str.Clone(res.stdout)
+            child_out := unmap_overlay(child_text, path)
+            mem.Free(child_text as void*)
             mut r := JobResult {
                 path = path,
                 status = status,
                 reason = reason,
-                out = str.Clone(res.stdout),
-                err = str.Clone(res.stderr),
+                out = child_out,
+                err = unmap_overlay(res.stderr, path),
                 tests = rep.tests,
                 passed = rep.passed,
                 failed = rep.failed,
                 ms = (time.NowMicros() - start) / 1000,
-                timed_out = res.timed_out
+                timed_out = res.timed_out,
+                units = rep.units,
+                bad_units = rep.bad_units,
+                skipped_units = rep.skipped_units,
+                failed_names = rep.failed_names,
+                notes = rep.notes,
+                hidden = rep.hidden
             }
             if str.Equals(status, "fail") and r.failed == 0:
                 r.failed = 1
+            end
+            if r.units == 0 and (str.Equals(status, "fail") or str.Equals(status, "pass")):
+                units_from_output(r, str.Equals(g_rt_opt.test_format, "teamcity"))
             end
             res.Free()
             sync.Lock(g_rt_mu)
@@ -1669,15 +4028,113 @@ func spelling_name(n: int): str:
     ret "warn"
 end
 
-func show_build_errors(opt &: Dr, path: str): bool:
-    mut chk := opt
-    chk.input = path
-    chk.inputs = Vector {} as Vector<str>
-    chk.inputs.Push(path)
-    chk.command = CMD_INSPECT
-    chk.check_only = true
-    crc := Inspect(chk)
-    ret crc != 0
+func run_line_name(line: str): str:
+    head := "=== RUN   "
+    if not str.StartsWith(line, head):
+        ret ""
+    end
+    ret str.Substr(line, str.Len(head), str.Len(line) - str.Len(head))
+end
+
+func count_marked(out: str, head: str): int:
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    mut n := 0
+    each line in lines:
+        if str.StartsWith(line, head):
+            rest := str.Substr(line, str.Len(head), str.Len(line) - str.Len(head))
+            cut := str.IndexOf(rest, "'")
+            name := cut >= 0 ? str.Substr(rest, 0, cut) : rest
+            if not str.Contains(name, "/"):
+                n++
+            end
+        end
+    end
+    ret n
+end
+
+func units_from_output(r &: JobResult, teamcity: bool):
+    run_head := teamcity ? "##teamcity[testStarted name='" : "=== RUN   "
+    fail_head := teamcity ? "##teamcity[testFailed name='" : "--- FAIL: "
+    skip_head := teamcity ? "##teamcity[testIgnored name='" : "--- SKIP: "
+    r.units = count_marked(r.out, run_head)
+    r.bad_units = count_marked(r.out, fail_head)
+    r.skipped_units = count_marked(r.out, skip_head)
+    if str.Equals(r.status, "fail") and r.bad_units == 0:
+        r.bad_units = 1
+    end
+    if r.units < r.bad_units + r.skipped_units:
+        r.units = r.bad_units + r.skipped_units
+    end
+    if r.units == 0:
+        r.units = 1
+    end
+end
+
+func flush_block(b &: str.StringBuilder, blk &: str.StringBuilder):
+    if str.BufLen(blk) > 0:
+        shown := str.BufStr(blk)
+        str.BufAppend(b, shown)
+        mem.Free(shown as void*)
+    end
+    str.BufReset(blk)
+end
+
+func quiet_output(out: str): str:
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut blk := str.NewBuilder()
+    defer str.BufFree(blk)
+    mut cur := ""
+    last := lines.Len() - 1
+    repeat lines.Len() in i:
+        raw := lines.Get(i)
+        mut line := raw
+        if str.EndsWith(line, "\r"):
+            line = str.Substr(line, 0, str.Len(line) - 1)
+        end
+        nl := i < last ? "\n" : ""
+        name := run_line_name(line)
+        if str.Len(cur) == 0:
+            if str.Len(name) > 0:
+                cur = name
+                str.BufAppend(blk, raw + nl)
+            else:
+                str.BufAppend(b, raw + nl)
+            end
+        else str.Len(name) > 0 and not str.Equals(name, cur) and not str.StartsWith(
+            name, cur + "/"
+        ):
+            flush_block(b, blk)
+            cur = name
+            str.BufAppend(blk, raw + nl)
+        else marker_in_line(line, "--- PASS: " + cur):
+            str.BufReset(blk)
+            cur = ""
+        else marker_in_line(line, "--- SKIP: " + cur):
+            k := line.Find("--- SKIP: " + cur)
+            str.BufReset(blk)
+            str.BufAppend(b, str.Substr(line, k, str.Len(line) - k) + nl)
+            cur = ""
+        else marker_in_line(line, "--- FAIL: " + cur):
+            str.BufAppend(blk, raw + nl)
+            flush_block(b, blk)
+            cur = ""
+        else:
+            str.BufAppend(blk, raw + nl)
+        end
+    end
+    flush_block(b, blk)
+    ret str.BufStr(b)
+end
+
+func save_report(path: str, text: str):
+    if io.WriteFile(path, text) < str.Len(text):
+        io.EPrintln(co.Format1(i18.Tr("salam test: cannot write '%s'"), co.ArgStr(path)))
+        g_write_failed = true
+    end
 end
 
 func write_aggregate_report(opt &: Dr, files: Vector<str>, results: Vector<JobResult>):
@@ -1695,16 +4152,1336 @@ func write_aggregate_report(opt &: Dr, files: Vector<str>, results: Vector<JobRe
             ) + "\t" + conv.FormatInt(r.failed as i64) + "\t" + reason + "\n"
         )
     end
-    _w := io.WriteFile(opt.test_report, str.BufStr(b))
+    save_report(opt.test_report, str.BufStr(b))
 end
 
 func valid_test_format(f: str): bool:
-    ret str.Len(f) == 0 or str.Equals(
-        f, "teamcity"
-    ) or str.Equals(f, "pretty") or str.Equals(f, "plain")
+    ret str.Len(f) == 0 or str.Equals(f, "teamcity") or str.Equals(f, "pretty") or str.Equals(
+        f, "plain"
+    ) or str.Equals(f, "json") or str.Equals(f, "junit")
 end
 
-pub func TestOne(opt &: Dr): int:
+func hex_byte(c: int): str:
+    digits := "0123456789abcdef"
+    ret str.Substr(digits, c / 16, 1) + str.Substr(digits, c % 16, 1)
+end
+
+func rune_size(s: str, i: int, n: int): int:
+    c := co.ByteAt(s, i)
+    if c < 128:
+        ret 1
+    end
+    mut size := 0
+    if c >= 194 and c <= 223:
+        size = 2
+    else c >= 224 and c <= 239:
+        size = 3
+    else c >= 240 and c <= 244:
+        size = 4
+    end
+    if size == 0 or i + size > n:
+        ret 0
+    end
+    mut k := 1
+    until k < size:
+        d := co.ByteAt(s, i + k)
+        if d < 128 or d > 191:
+            ret 0
+        end
+        k++
+    end
+    d1 := co.ByteAt(s, i + 1)
+    if (c == 224 and d1 < 160) or (c == 237 and d1 > 159) or
+        (c == 240 and d1 < 144) or (c == 244 and d1 > 143):
+        ret 0
+    end
+    ret size
+end
+
+func json_text(s: str): str:
+    n := str.Len(s)
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppendChar(b, 34)
+    mut i := 0
+    until i < n:
+        c := co.ByteAt(s, i)
+        size := rune_size(s, i, n)
+        if size == 0:
+            str.BufAppend(b, "\ufffd")
+        else c == 34:
+            str.BufAppend(b, "\\\"")
+        else c == 92:
+            str.BufAppend(b, "\\\\")
+        else c == 10:
+            str.BufAppend(b, "\\n")
+        else c == 13:
+            str.BufAppend(b, "\\r")
+        else c == 9:
+            str.BufAppend(b, "\\t")
+        else c < 32:
+            str.BufAppend(b, "\\u00" + hex_byte(c))
+        else:
+            repeat size in k:
+                str.BufAppendChar(b, co.ByteAt(s, i + k))
+            end
+        end
+        i += size > 0 ? size : 1
+    end
+    str.BufAppendChar(b, 34)
+    ret str.BufStr(b)
+end
+
+func xml_escape(s: str, attr: bool): str:
+    n := str.Len(s)
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut i := 0
+    until i < n:
+        c := co.ByteAt(s, i)
+        mut size := rune_size(s, i, n)
+        if size == 3 and c == 239 and co.ByteAt(s, i + 1) == 191 and co.ByteAt(s, i + 2) > 189:
+            str.BufAppend(b, "\ufffd")
+        else size == 0:
+            str.BufAppend(b, "\ufffd")
+            size = 1
+        else c == 38:
+            str.BufAppend(b, "&amp;")
+        else c == 60:
+            str.BufAppend(b, "&lt;")
+        else c == 62:
+            str.BufAppend(b, "&gt;")
+        else c == 34:
+            str.BufAppend(b, "&quot;")
+        else c == 39:
+            str.BufAppend(b, "&apos;")
+        else attr and (c == 9 or c == 10 or c == 13):
+            str.BufAppend(b, "&#" + conv.FormatInt(c as i64) + ";")
+        else c < 32 and c != 9 and c != 10 and c != 13:
+            str.BufAppend(b, "?")
+        else:
+            repeat size in k:
+                str.BufAppendChar(b, co.ByteAt(s, i + k))
+            end
+        end
+        i += size
+    end
+    ret str.BufStr(b)
+end
+
+func xml_text(s: str): str:
+    ret xml_escape(s, false)
+end
+
+func xml_attr(s: str): str:
+    ret xml_escape(s, true)
+end
+
+func tc_unescape(s: str): str:
+    n := str.Len(s)
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut i := 0
+    until i < n:
+        c := co.ByteAt(s, i)
+        if c == 124 and i + 1 < n:
+            d := co.ByteAt(s, i + 1)
+            if d == 110:
+                str.BufAppendChar(b, 10)
+            else d == 114:
+                str.BufAppendChar(b, 13)
+            else:
+                str.BufAppendChar(b, d)
+            end
+            i += 2
+        else:
+            str.BufAppendChar(b, c)
+            i++
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func tc_attr(body: str, key: str): str:
+    head := " " + key + "='"
+    k := body.Find(head)
+    if k < 0:
+        ret ""
+    end
+    start := k + str.Len(head)
+    n := str.Len(body)
+    mut i := start
+    until i < n and co.ByteAt(body, i) != 39:
+        if co.ByteAt(body, i) == 124:
+            i++
+        end
+        i++
+    end
+    if i > n:
+        i = n
+    end
+    ret tc_unescape(str.Substr(body, start, i - start))
+end
+
+func tc_parse(line: str, m &: TcMsg): bool:
+    head := "##teamcity["
+    k := line.Find(head)
+    if k < 0:
+        ret false
+    end
+    body := str.Substr(line, k + str.Len(head), str.Len(line) - k - str.Len(head))
+    mut e := 0
+    until e < str.Len(body) and co.ByteAt(body, e) != 32 and co.ByteAt(body, e) != 93:
+        e++
+    end
+    m.kind = str.Substr(body, 0, e)
+    m.name = tc_attr(body, "name")
+    m.message = tc_attr(body, "message")
+    m.details = tc_attr(body, "details")
+    m.location = tc_attr(body, "locationHint")
+    m.duration = tc_attr(body, "duration")
+    m.before = str.Substr(line, 0, k)
+    ret true
+end
+
+func case_index(cases: Vector<CaseRun>, name: str): int:
+    mut i := cases.Len() - 1
+    until i >= 0:
+        if str.Equals(cases.Get(i).name, name):
+            ret i
+        end
+        i--
+    end
+    ret -1
+end
+
+func location_line(loc: str): int:
+    c := str.LastIndex(loc, ":")
+    if c < 0:
+        ret 0
+    end
+    ret conv.ParseIntOr(str.Substr(loc, c + 1, str.Len(loc) - c - 1), 0) as int
+end
+
+func append_output(
+    at: int, case_out &: str.StringBuilder, file_out &: str.StringBuilder, text: str
+):
+    if str.Len(text) == 0:
+        ret
+    end
+    if at >= 0:
+        str.BufAppend(case_out, text)
+    else:
+        str.BufAppend(file_out, text)
+    end
+end
+
+func flush_case_output(cases &: Vector<CaseRun>, at: int, case_out &: str.StringBuilder):
+    if at >= 0 and str.BufLen(case_out) > 0:
+        mut c := cases.Get(at)
+        c.output = str.BufStr(case_out)
+        cases.Set(at, c)
+    end
+    str.BufReset(case_out)
+end
+
+func parse_cases(out: str, cases &: Vector<CaseRun>, file_out &: str.StringBuilder):
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    mut case_out := str.NewBuilder()
+    defer str.BufFree(case_out)
+    mut cur := -1
+    last := lines.Len() - 1
+    repeat lines.Len() in li:
+        mut line := lines.Get(li)
+        if str.EndsWith(line, "\r"):
+            line = str.Substr(line, 0, str.Len(line) - 1)
+        end
+        mut m := TcMsg {}
+        if not tc_parse(line, m):
+            if li < last or str.Len(line) > 0:
+                append_output(cur, case_out, file_out, line)
+                append_output(cur, case_out, file_out, "\n")
+            end
+        else:
+            append_output(cur, case_out, file_out, m.before)
+            if str.Equals(m.kind, "testStarted"):
+                flush_case_output(cases, cur, case_out)
+                cases.Push(CaseRun { name = m.name, line = location_line(m.location) })
+                cur = cases.Len() - 1
+            else str.Equals(m.kind, "testFailed") or str.Equals(m.kind, "testIgnored"):
+                mut at := case_index(cases, m.name)
+                if at < 0:
+                    cases.Push(CaseRun { name = m.name })
+                    at = cases.Len() - 1
+                end
+                mut c := cases.Get(at)
+                c.status = str.Equals(m.kind, "testFailed") ? "fail" : "skip"
+                c.message = m.message
+                c.details = m.details
+                cases.Set(at, c)
+            else str.Equals(m.kind, "testFinished"):
+                at := case_index(cases, m.name)
+                if at >= 0:
+                    mut c := cases.Get(at)
+                    c.ms = conv.ParseIntOr(m.duration, 0) as int
+                    cases.Set(at, c)
+                end
+                if at == cur:
+                    flush_case_output(cases, cur, case_out)
+                    cur = -1
+                end
+            end
+        end
+    end
+    flush_case_output(cases, cur, case_out)
+end
+
+func print_json_file(path: str, r: JobResult, counts &: Vector<int>):
+    mut cases := Vector {} as Vector<CaseRun>
+    defer cases.Free()
+    mut file_out := str.NewBuilder()
+    defer str.BufFree(file_out)
+    parse_cases(r.out, cases, file_out)
+    f := json_text(path)
+    println "{\"event\":\"file_start\",\"file\":" + f + "}"
+    mut passed := 0
+    mut failed := 0
+    mut skipped := 0
+    each c in cases:
+        t := json_text(c.name)
+        line := conv.FormatInt(c.line as i64)
+        println "{\"event\":\"start\",\"file\":" + f + ",\"test\":" + t + ",\"line\":" + line +
+            "}"
+        if str.Len(c.output) > 0:
+            println "{\"event\":\"output\",\"file\":" + f + ",\"test\":" + t + ",\"text\":" +
+                json_text(c.output) + "}"
+        end
+        ms := conv.FormatInt(c.ms as i64)
+        if str.Equals(c.status, "fail"):
+            failed++
+            println "{\"event\":\"fail\",\"file\":" + f + ",\"test\":" + t + ",\"line\":" + line +
+                ",\"message\":" + json_text(c.message) + ",\"details\":" + json_text(c.details) +
+                ",\"ms\":" + ms + "}"
+        else str.Equals(c.status, "skip"):
+            skipped++
+            println "{\"event\":\"skip\",\"file\":" + f + ",\"test\":" + t + ",\"reason\":" +
+                json_text(c.message) + "}"
+        else:
+            passed++
+            println "{\"event\":\"pass\",\"file\":" + f + ",\"test\":" + t + ",\"ms\":" + ms + "}"
+        end
+    end
+    rest := str.BufStr(file_out)
+    if str.Len(rest) > 0:
+        println "{\"event\":\"output\",\"file\":" + f + ",\"stream\":\"stdout\",\"text\":" +
+            json_text(rest) + "}"
+    end
+    mem.Free(rest as void*)
+    if str.Len(r.err) > 0:
+        println "{\"event\":\"output\",\"file\":" + f + ",\"stream\":\"stderr\",\"text\":" +
+            json_text(r.err) + "}"
+    end
+    status := str.Len(r.status) > 0 ? r.status : "notrun"
+    println "{\"event\":\"file_end\",\"file\":" + f + ",\"status\":" + json_text(status) +
+        ",\"tests\":" + conv.FormatInt(cases.Len() as i64) + ",\"passed\":" + conv.FormatInt(
+        passed as i64
+    ) + ",\"failed\":" + conv.FormatInt(failed as i64) + ",\"skipped\":" + conv.FormatInt(
+        skipped as i64
+    ) + ",\"ms\":" + conv.FormatInt(r.ms) + ",\"reason\":" + json_text(r.reason) + "}"
+    counts.Set(0, counts.Get(0) + cases.Len())
+    counts.Set(1, counts.Get(1) + failed)
+    counts.Set(2, counts.Get(2) + skipped)
+end
+
+func ms_seconds(ms: i64): str:
+    frac := ms % 1000
+    pad := frac < 10 ? "00" : (frac < 100 ? "0" : "")
+    ret conv.FormatInt(ms / 1000) + "." + pad + conv.FormatInt(frac)
+end
+
+func junit_suite(path: str, r: JobResult, b &: str.StringBuilder, counts &: Vector<int>):
+    mut cases := Vector {} as Vector<CaseRun>
+    defer cases.Free()
+    mut file_out := str.NewBuilder()
+    defer str.BufFree(file_out)
+    parse_cases(r.out, cases, file_out)
+    mut failed := 0
+    mut skipped := 0
+    each c in cases:
+        if str.Equals(c.status, "fail"):
+            failed++
+        else str.Equals(c.status, "skip"):
+            skipped++
+        end
+    end
+    p := xml_attr(path)
+    str.BufAppend(
+        b,
+        "  <testsuite name=\"" + p + "\" tests=\"" + conv.FormatInt(cases.Len() as i64) +
+            "\" failures=\"" + conv.FormatInt(failed as i64) + "\" errors=\"0\" skipped=\"" +
+            conv.FormatInt(skipped as i64) + "\" time=\"" + ms_seconds(r.ms) + "\">\n"
+    )
+    each c in cases:
+        str.BufAppend(
+            b,
+            "    <testcase name=\"" + xml_attr(c.name) + "\" classname=\"" + p + "\" file=\"" + p +
+                "\" line=\"" + conv.FormatInt(c.line as i64) + "\" time=\"" + ms_seconds(
+                c.ms as i64
+            ) + "\">\n"
+        )
+        if str.Equals(c.status, "fail"):
+            str.BufAppend(
+                b,
+                "      <failure message=\"" + xml_attr(c.message) + "\">" + xml_text(c.details) +
+                    "</failure>\n"
+            )
+        else str.Equals(c.status, "skip"):
+            str.BufAppend(b, "      <skipped message=\"" + xml_attr(c.message) + "\"/>\n")
+        end
+        if str.Len(c.output) > 0:
+            str.BufAppend(b, "      <system-out>" + xml_text(c.output) + "</system-out>\n")
+        end
+        str.BufAppend(b, "    </testcase>\n")
+    end
+    rest := str.BufStr(file_out)
+    if str.Len(rest) > 0:
+        str.BufAppend(b, "    <system-out>" + xml_text(rest) + "</system-out>\n")
+    end
+    mem.Free(rest as void*)
+    if str.Len(r.err) > 0:
+        str.BufAppend(b, "    <system-err>" + xml_text(r.err) + "</system-err>\n")
+    end
+    str.BufAppend(b, "  </testsuite>\n")
+    counts.Set(0, counts.Get(0) + cases.Len())
+    counts.Set(1, counts.Get(1) + failed)
+    counts.Set(2, counts.Get(2) + skipped)
+end
+
+func rerun_state_path(): str:
+    ret pth.PathJoin(
+        os.TempDir(), "salam-test-failed-" + conv.FormatInt(text_hash(os.Cwd())) + ".txt"
+    )
+end
+
+func path_key(path: str): str:
+    full := pth.PathFrom(os.Cwd(), path)
+    defer mem.Free(full as void*)
+    ret pth.PathNormalize(full)
+end
+
+func unique_paths(raw: Vector<str>): Vector<str>:
+    mut seen := HashMap {} as HashMap<str, int>
+    defer seen.Free()
+    mut out := Vector {} as Vector<str>
+    each p in raw:
+        key := path_key(p)
+        if not seen.Has(key):
+            seen.Put(key, 1)
+            out.Push(p)
+        end
+    end
+    ret out
+end
+
+func rerun_settled(line: str, files: Vector<str>, results: Vector<JobResult>): bool:
+    tab := str.IndexOf(line, "\t")
+    path := tab < 0 ? str.Clone(line) : str.Substr(line, 0, tab)
+    defer mem.Free(path as void*)
+    key := path_key(path)
+    repeat files.Len() in i:
+        if str.Equals(path_key(files.Get(i)), key):
+            r := results.Get(i)
+            ret str.Equals(r.status, "fail") or
+                (str.Equals(r.status, "pass") and (r.units == 0 or r.units > r.skipped_units))
+        end
+    end
+    ret false
+end
+
+func write_rerun_state(files: Vector<str>, results: Vector<JobResult>, not_run: int):
+    mut kept := Vector {} as Vector<str>
+    each line in g_rerun_saved:
+        if not rerun_settled(line, files, results):
+            kept.Push(line)
+        end
+    end
+    if not_run > 0:
+        each line in g_rerun_gone:
+            kept.Push(line)
+        end
+    end
+    g_rerun_saved = kept
+    g_rerun_gone = Vector {} as Vector<str>
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    repeat files.Len() in i:
+        r := results.Get(i)
+        if str.Equals(r.status, "fail"):
+            str.BufAppend(b, files.Get(i))
+            if str.Len(r.failed_names) > 0:
+                str.BufAppend(b, "\t" + r.failed_names)
+            end
+            str.BufAppend(b, "\n")
+        end
+    end
+    each line in g_rerun_saved:
+        str.BufAppend(b, line + "\n")
+    end
+    state := rerun_state_path()
+    if str.BufLen(b) == 0:
+        _rm := os.Remove(state)
+    else:
+        _w := io.WriteFile(state, str.BufStr(b))
+    end
+end
+
+func exact_filter(names: Vector<str>): str:
+    mut out := ""
+    each n in names:
+        out = str.Len(out) > 0 ? out + "|^" + n + "$" : "^" + n + "$"
+    end
+    ret out
+end
+
+func split_line_ref(given: str, path &: str, line &: int): bool:
+    c := str.LastIndex(given, ":")
+    if c <= 0 or c == str.Len(given) - 1:
+        ret false
+    end
+    num := str.Substr(given, c + 1, str.Len(given) - c - 1)
+    if not is_int_text(num):
+        ret false
+    end
+    path = str.Substr(given, 0, c)
+    line = conv.ParseIntOr(num, 0) as int
+    ret line > 0
+end
+
+func test_at_line(path: str, line: int, bench &: bool): str:
+    mut tf := TestFile {}
+    if not discover_tests(path, tf):
+        ret ""
+    end
+    each f in tf.fns:
+        if line >= f.line and line <= f.end_line:
+            ret f.name
+        end
+    end
+    each b in tf.benches:
+        if line >= b.line and line <= b.end_line:
+            bench = true
+            ret b.name
+        end
+    end
+    ret ""
+end
+
+func add_run(runs &: HashMap<str, str>, path: str, name: str):
+    one := "^" + name + "$"
+    if runs.Has(path):
+        runs.Put(path, runs.Get(path) + "|" + one)
+    else:
+        runs.Put(path, one)
+    end
+end
+
+func has_path(v: Vector<str>, p: str): bool:
+    each x in v:
+        if str.Equals(x, p):
+            ret true
+        end
+    end
+    ret false
+end
+
+func watch_stamp(path: str, paths &: Vector<str>, stamps &: HashMap<str, i64>):
+    key := pth.PathNormalize(path)
+    if stamps.Has(key):
+        ret
+    end
+    paths.Push(key)
+    stamps.Put(key, fs.ModTime(path) * 1000003 + os.FileSize(path))
+end
+
+func watch_walk(dir: str, paths &: Vector<str>, stamps &: HashMap<str, i64>):
+    mut names := os.ListDir(dir)
+    defer names.Free()
+    each n in names:
+        if skip_dir(n):
+            continue
+        end
+        full := str.Equals(dir, ".") ? n : pth.PathJoin(dir, n)
+        if os.IsDir(full):
+            watch_walk(full, paths, stamps)
+        else str.EndsWith(n, ".salam"):
+            watch_stamp(full, paths, stamps)
+        end
+    end
+end
+
+func test_closure(path: str): str:
+    mut done := Vector {} as Vector<str>
+    defer done.Free()
+    mut todo := Vector {} as Vector<str>
+    defer todo.Free()
+    todo.Push(pth.PathNormalize(path))
+    mut guard := 0
+    until todo.Len() > 0 and guard < kCoverMaxFiles:
+        guard++
+        cur := todo.Pop()
+        mut seen := false
+        each d in done:
+            if str.Equals(d, cur):
+                seen = true
+            end
+        end
+        if not seen and os.Exists(cur):
+            done.Push(cur)
+            cover_scan_includes(cur, todo)
+        end
+    end
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, "\n")
+    each d in done:
+        str.BufAppend(b, d + "\n")
+    end
+    ret str.BufStr(b)
+end
+
+func watch_files(roots: Vector<str>, excludes: Vector<str>): Vector<str>:
+    mut raw := Vector {} as Vector<str>
+    defer raw.Free()
+    each r in roots:
+        mut ref_path := ""
+        mut ref_line := 0
+        if os.IsDir(r):
+            test_files_under(r, raw)
+        else os.Exists(r):
+            raw.Push(r)
+        else split_line_ref(r, ref_path, ref_line) and os.Exists(ref_path):
+            raw.Push(ref_path)
+        end
+    end
+    all := unique_paths(raw)
+    defer all.Free()
+    mut picked := Vector {} as Vector<str>
+    defer picked.Free()
+    each rp in all:
+        if excludes.Len() == 0 or not test_excluded(rp, excludes):
+            picked.Push(rp)
+        end
+    end
+    sort_paths(picked)
+    ret dedupe_paths(picked)
+end
+
+func watch_snapshot(
+    roots: Vector<str>, closures: Vector<str>, paths &: Vector<str>, stamps &: HashMap<str, i64>
+):
+    each r in roots:
+        mut ref_path := ""
+        mut ref_line := 0
+        if os.IsDir(r):
+            watch_walk(r, paths, stamps)
+        else os.Exists(r):
+            watch_stamp(r, paths, stamps)
+        else split_line_ref(r, ref_path, ref_line) and os.Exists(ref_path):
+            watch_stamp(ref_path, paths, stamps)
+        end
+    end
+    each c in closures:
+        parts := str.Split(c, "\n")
+        each part in parts:
+            if str.Len(part) > 0 and os.Exists(part):
+                watch_stamp(part, paths, stamps)
+            end
+        end
+        parts.Free()
+    end
+end
+
+func watch_tests(
+    opt &: Dr,
+    roots: Vector<str>,
+    excludes: Vector<str>,
+    file_runs: HashMap<str, str>,
+    machine: bool
+): int:
+    mut files := watch_files(roots, excludes)
+    mut closures := Vector {} as Vector<str>
+    each f in files:
+        closures.Push(test_closure(f))
+    end
+    mut paths := Vector {} as Vector<str>
+    mut stamps := HashMap {} as HashMap<str, i64>
+    watch_snapshot(roots, closures, paths, stamps)
+    say_line(
+        opt.test_format, i18.Tr("salam test: watching for changes; press Ctrl+C to stop")
+    )
+    io.Flush()
+    until not dev_stopped():
+        time.Sleep(400)
+        if dev_stopped():
+            break
+        end
+        mut now_paths := Vector {} as Vector<str>
+        mut now := HashMap {} as HashMap<str, i64>
+        watch_snapshot(roots, closures, now_paths, now)
+        mut changed := Vector {} as Vector<str>
+        each np in now_paths:
+            if not stamps.Has(np) or stamps.Get(np) != now.Get(np):
+                changed.Push(np)
+            end
+        end
+        each op in paths:
+            if not now.Has(op):
+                changed.Push(op)
+            end
+        end
+        paths.Free()
+        paths = now_paths
+        stamps.Free()
+        stamps = now
+        if changed.Len() == 0:
+            changed.Free()
+            continue
+        end
+        time.Sleep(150)
+        files.Free()
+        files = watch_files(roots, excludes)
+        closures.Free()
+        closures = Vector {} as Vector<str>
+        each f in files:
+            closures.Push(test_closure(f))
+        end
+        mut affected := Vector {} as Vector<str>
+        mut unknown := false
+        each c in changed:
+            mut hit := false
+            repeat files.Len() in fi:
+                if str.Contains(closures.Get(fi), "\n" + c + "\n"):
+                    hit = true
+                    if not has_path(affected, files.Get(fi)):
+                        affected.Push(files.Get(fi))
+                    end
+                end
+            end
+            if not hit and os.Exists(c):
+                unknown = true
+            end
+        end
+        if unknown:
+            affected.Free()
+            affected = Vector {} as Vector<str>
+            each f in files:
+                affected.Push(f)
+            end
+        end
+        sort_paths(affected)
+        if affected.Len() > 0:
+            say_line(opt.test_format, "")
+            say_line(
+                opt.test_format,
+                co.Format2(
+                    i18.Tr("salam test: %s changed, running %d test file(s)"),
+                    co.ArgStr(changed.Get(0)),
+                    co.ArgInt(affected.Len() as i64)
+                )
+            )
+            io.Flush()
+            _rc := run_test_files(opt, affected, file_runs, machine)
+            io.Flush()
+            mut fresh_paths := Vector {} as Vector<str>
+            mut fresh := HashMap {} as HashMap<str, i64>
+            watch_snapshot(roots, closures, fresh_paths, fresh)
+            paths.Free()
+            paths = fresh_paths
+            stamps.Free()
+            stamps = fresh
+        end
+        affected.Free()
+        changed.Free()
+    end
+    files.Free()
+    closures.Free()
+    paths.Free()
+    stamps.Free()
+    ret 130
+end
+
+func reads_stdout(format: str): bool:
+    ret str.Equals(format, "json") or str.Equals(format, "junit") or str.Equals(format, "teamcity")
+end
+
+func say_line(format: str, text: str):
+    if reads_stdout(format):
+        io.EPrintln(text)
+    else:
+        println text
+    end
+end
+
+func print_summary(
+    format: str, files: int, failed_files: int, counts: Vector<int>, suites: str, problem: str
+):
+    tests := counts.Get(0)
+    failed := conv.FormatInt(counts.Get(1) as i64)
+    skipped := conv.FormatInt(counts.Get(2) as i64)
+    errors := str.Len(problem) > 0 ? 1 : 0
+    told := str.Replace(problem, "salam test: ", "")
+    if str.Equals(format, "json"):
+        if errors > 0:
+            println "{\"event\":\"error\",\"message\":" + json_text(told) + "}"
+        end
+        println "{\"event\":\"summary\",\"files\":" + conv.FormatInt(files as i64) +
+            ",\"failed_files\":" + conv.FormatInt(failed_files as i64) + ",\"tests\":" +
+            conv.FormatInt(tests as i64) + ",\"failed\":" + failed + ",\"skipped\":" + skipped +
+            ",\"errors\":" + conv.FormatInt(errors as i64) + "}"
+    else str.Equals(format, "junit"):
+        println "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        println "<testsuites name=\"salam test\" tests=\"" + conv.FormatInt(
+            (tests + errors) as i64
+        ) + "\" failures=\"" + failed + "\" errors=\"" + conv.FormatInt(errors as i64) +
+            "\" skipped=\"" + skipped + "\">"
+        print suites
+        if errors > 0:
+            println "  <testsuite name=\"salam test\" tests=\"1\" failures=\"0\" errors=\"1\" skipped=\"0\" time=\"0.000\">"
+            println "    <testcase name=\"run\" classname=\"salam test\" time=\"0.000\">"
+            println "      <error message=\"" + xml_attr(told) + "\"/>"
+            println "    </testcase>"
+            println "  </testsuite>"
+        end
+        println "</testsuites>"
+    end
+end
+
+func print_empty_report(format: str, problem: str):
+    mut counts := Vector {} as Vector<int>
+    defer counts.Free()
+    repeat 3:
+        counts.Push(0)
+    end
+    print_summary(format, 0, 0, counts, "", problem)
+end
+
+func number_free(text: str, numbers &: Vector<str>): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    n := str.Len(text)
+    mut i := 0
+    until i < n:
+        mut j := i
+        until j < n and co.ByteAt(text, j) >= 48 and co.ByteAt(text, j) <= 57:
+            j++
+        end
+        if j > i:
+            numbers.Push(str.Substr(text, i, j - i))
+            str.BufAppend(b, "%d")
+            i = j
+        else:
+            str.BufAppendChar(b, co.ByteAt(text, i))
+            i++
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func status_text(text: str): str:
+    mut body := text
+    mut took := ""
+    mut cut := -1
+    mut k := str.IndexOf(text, " (")
+    until k >= 0:
+        cut = k
+        k = str.IndexFrom(text, " (", k + 2)
+    end
+    if cut > 0 and str.EndsWith(text, "s)"):
+        body = str.Substr(text, 0, cut)
+        took = str.Substr(text, cut, str.Len(text) - cut)
+    end
+    mut numbers := Vector {} as Vector<str>
+    defer numbers.Free()
+    plain := number_free(body, numbers)
+    mut out := i18.Tr(plain)
+    if str.Equals(out, plain):
+        ret text
+    end
+    each num in numbers:
+        at := str.IndexOf(out, "%d")
+        if at >= 0:
+            out = str.Substr(out, 0, at) + num + str.Substr(out, at + 2, str.Len(out) - at - 2)
+        end
+    end
+    ret out + took
+end
+
+func status_lines(out: str, path: str): str:
+    if not str.Equals(i18.MsgLang(), "fa"):
+        ret str.Clone(out)
+    end
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    repeat lines.Len() in i:
+        line := lines.Get(i)
+        mut cut := 0
+        each head in ["ok   ", "FAIL ", "?    "]:
+            if str.StartsWith(line, head + path + ": "):
+                cut = str.Len(head) + str.Len(path) + 2
+            end
+        end
+        str.BufAppend(b, str.Substr(line, 0, cut))
+        rest := str.Substr(line, cut, str.Len(line) - cut)
+        str.BufAppend(b, cut > 0 ? status_text(rest) : rest)
+        mem.Free(rest as void*)
+        if i + 1 < lines.Len():
+            str.BufAppend(b, "\n")
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func rerun_not_done(format: str):
+    say_line(
+        format,
+        i18.Tr("salam test: none of the tests that failed last time ran; they stay recorded")
+    )
+end
+
+func rerun_names_left(path: str, parts: Vector<str>, missing &: str): int:
+    mut tf := TestFile {}
+    if not os.Exists(path):
+        ret 0
+    end
+    if not discover_tests(path, tf) or not tf.parsed:
+        ret 1
+    end
+    ex := parse_expectations(tf.text)
+    checked := ex.has_check or has_code_expectation(ex)
+    if tf.fns.Len() == 0 and not tf.has_main and not checked:
+        ret 0
+    end
+    if checked or tf.fns.Len() == 0 or (tf.has_main and (tf.main_at < 0 or has_golden(path))):
+        ret 1
+    end
+    mut whole := parts.Len() < 2
+    repeat parts.Len() - 1 in k:
+        mut found := false
+        each f in tf.fns:
+            if str.Equals(f.name, parts.Get(k + 1)):
+                found = true
+            end
+        end
+        if not found:
+            whole = true
+            if str.Len(missing) == 0:
+                missing = parts.Get(k + 1).Copy()
+            end
+        end
+    end
+    ret whole ? 1 : 2
+end
+
+func read_rerun_state(
+    opt &: Dr, text: str, roots &: Vector<str>, runs &: HashMap<str, str>
+): bool:
+    lines := str.Split(text, "\n")
+    defer lines.Free()
+    mut whole := Vector {} as Vector<str>
+    defer whole.Free()
+    each ln in lines:
+        if str.Len(str.Trim(ln)) == 0:
+            continue
+        end
+        parts := str.Split(ln, "\t")
+        defer parts.Free()
+        path := parts.Get(0).Copy()
+        mut missing := ""
+        left := rerun_names_left(path, parts, missing)
+        if left == 0:
+            g_rerun_gone.Push(ln.Copy())
+            say_line(
+                opt.test_format,
+                co.Format1(
+                    i18.Tr(
+                        "salam test: %s failed last time and has no tests now; running all selected tests"
+                    ),
+                    co.ArgStr(path)
+                )
+            )
+            continue
+        end
+        g_rerun_saved.Push(ln.Copy())
+        roots.Push(path)
+        if left == 2:
+            repeat parts.Len() - 1 in k:
+                add_run(runs, path, parts.Get(k + 1))
+            end
+        else:
+            whole.Push(path)
+        end
+        if str.Len(missing) > 0:
+            say_line(
+                opt.test_format,
+                co.Format2(
+                    i18.Tr(
+                        "salam test: '%s' failed last time and is no longer in %s; running the whole file"
+                    ),
+                    co.ArgStr(missing),
+                    co.ArgStr(path)
+                )
+            )
+        end
+    end
+    if g_rerun_gone.Len() > 0:
+        runs.Free()
+        runs = HashMap {} as HashMap<str, str>
+        ret true
+    end
+    each path in whole:
+        runs.Put(path, "")
+    end
+    ret false
+end
+
+func hidden_notes(r: JobResult, told &: HashMap<str, int>): str:
+    mut out := ""
+    each note in r.hidden:
+        parts := str.Split(note, "\t")
+        defer parts.Free()
+        if parts.Len() < 4:
+            continue
+        end
+        file := path_key(parts.Get(3))
+        key := file + "\t" + parts.Get(2)
+        if told.Has(file) or told.Has(key):
+            mem.Free(key as void*)
+            continue
+        end
+        told.Put(key, 1)
+        out = out + note_text(r.path, note) + "\n"
+    end
+    ret out
+end
+
+func run_test_files(
+    opt &: Dr, files: Vector<str>, file_runs: HashMap<str, str>, machine: bool
+): int:
+    mut jobs := opt.test_jobs
+    if opt.test_no_parallel:
+        jobs = 1
+    else jobs == 0:
+        jobs = platform.CpuCount()
+    end
+    if jobs < 1:
+        jobs = 1
+    end
+    if jobs > kTestMaxJobs:
+        jobs = kTestMaxJobs
+    end
+    if jobs > files.Len():
+        jobs = files.Len()
+    end
+    nfiles := files.Len()
+    g_rt_paths = files.Copy()
+    g_rt_opt = opt
+    g_rt_next = 0
+    g_rt_stop = false
+    g_rt_mu = sync.NewMutex()
+    g_rt_results = Vector {} as Vector<JobResult>
+    repeat nfiles:
+        g_rt_results.Push(JobResult {})
+    end
+    g_rt_reports = Vector {} as Vector<str>
+    repeat nfiles:
+        g_rt_reports.Push(test_temp(".report"))
+    end
+    g_rt_builds = Vector {} as Vector<str>
+    repeat nfiles:
+        g_rt_builds.Push(test_temp(".build"))
+    end
+    g_rt_covers = Vector {} as Vector<str>
+    repeat nfiles:
+        g_rt_covers.Push(test_temp(".covdata"))
+    end
+    g_rt_runs = Vector {} as Vector<str>
+    each fp in g_rt_paths:
+        g_rt_runs.Push(file_runs.Has(fp) ? file_runs.Get(fp) : opt.test_run)
+    end
+    if not g_launch_locked:
+        g_launch_mu = sync.NewMutex()
+        g_launch_locked = true
+    end
+    mut threads := Vector {} as Vector<thread.Thread>
+    repeat jobs:
+        threads.Push(thread.New(spawn(run_worker)))
+    end
+    thread.JoinAll(threads)
+    threads.Free()
+    teamcity := str.Equals(opt.test_format, "teamcity")
+    quiet := not teamcity and not opt.test_verbose and not opt.test_bench and str.Len(
+        opt.test_fuzz
+    ) == 0
+    mut counts := Vector {} as Vector<int>
+    defer counts.Free()
+    counts.Push(0)
+    counts.Push(0)
+    counts.Push(0)
+    mut xml := str.NewBuilder()
+    defer str.BufFree(xml)
+    mut failed := 0
+    mut passed := 0
+    mut skipped := 0
+    mut unmatched := 0
+    mut no_subtest := 0
+    mut elsewhere := 0
+    mut not_run := 0
+    mut units := 0
+    mut bad_units := 0
+    mut skipped_units := 0
+    mut told_hidden := HashMap {} as HashMap<str, int>
+    defer told_hidden.Free()
+    each rp in g_rt_paths:
+        told_hidden.Put(path_key(rp), 1)
+    end
+    repeat nfiles in i:
+        r := g_rt_results.Get(i)
+        if str.Equals(r.status, "nomatch") and str.Equals(r.reason, kNoSubtest):
+            no_subtest++
+        end
+        if str.Equals(r.status, "nomatch") and str.Equals(r.reason, kElsewhere):
+            elsewhere++
+        end
+        notes := r.notes + hidden_notes(r, told_hidden)
+        if str.Len(notes) > 0:
+            io.Flush()
+            printerr notes
+        end
+        if machine:
+            if str.Equals(opt.test_format, "json"):
+                print_json_file(g_rt_paths.Get(i), r, counts)
+            else:
+                junit_suite(g_rt_paths.Get(i), r, xml, counts)
+            end
+        end
+        if str.Len(r.status) == 0:
+            not_run++
+            if not teamcity and not machine and not dev_stopped():
+                println "?    " + g_rt_paths.Get(i) + ": " + status_text("not run")
+            end
+        else machine:
+            if str.Equals(r.status, "pass"):
+                passed++
+            else str.Equals(r.status, "fail"):
+                failed++
+            else str.Equals(r.status, "skip"):
+                skipped++
+            else str.Equals(r.status, "nomatch"):
+                unmatched++
+            end
+        else:
+            is_fail := str.Equals(r.status, "fail")
+            if is_fail and str.Equals(r.reason, "build failed") and str.Len(r.err) > 0:
+                io.Flush()
+                printerr r.err
+            end
+            if str.Len(r.out) > 0:
+                told := teamcity ? str.Clone(r.out) : status_lines(r.out, g_rt_paths.Get(i))
+                if quiet:
+                    shown := quiet_output(told)
+                    print shown
+                    mem.Free(shown as void*)
+                else:
+                    print told
+                end
+                mem.Free(told as void*)
+            end
+            if str.Len(r.err) > 0 and (not quiet or is_fail) and not str.Equals(
+                r.reason, "build failed"
+            ):
+                printerr r.err
+            end
+            units += r.units
+            bad_units += r.bad_units
+            skipped_units += r.skipped_units
+            if str.Equals(r.status, "pass"):
+                passed++
+            else is_fail:
+                failed++
+            else str.Equals(r.status, "skip"):
+                skipped++
+            else str.Equals(r.status, "nomatch"):
+                unmatched++
+            end
+        end
+        if str.Len(r.out) > 0:
+            mem.Free(r.out as void*)
+        end
+        if str.Len(r.err) > 0:
+            mem.Free(r.err as void*)
+        end
+        _rm := os.Remove(g_rt_reports.Get(i))
+        _rmb := os.RemoveAll(g_rt_builds.Get(i))
+    end
+    if str.Len(opt.test_report) > 0:
+        write_aggregate_report(opt, g_rt_paths, g_rt_results)
+    end
+    ran := nfiles - skipped - unmatched - not_run
+    if not opt.test_bench and str.Len(opt.test_fuzz) == 0 and ran > 0 and not dev_stopped():
+        write_rerun_state(g_rt_paths, g_rt_results, not_run)
+    end
+    if opt.test_cover:
+        cover_report(opt, g_rt_covers)
+        repeat g_rt_covers.Len() in ci:
+            _rmc := os.Remove(g_rt_covers.Get(ci))
+        end
+    end
+    g_rt_results.Free()
+    g_rt_reports.Free()
+    g_rt_builds.Free()
+    g_rt_paths.Free()
+    stopped := dev_stopped()
+    filter := str.Len(opt.test_run) > 0
+    mut rc := failed > 0 ? 1 : 0
+    mut why := ""
+    if stopped:
+        rc = 130
+        why = "salam test: stopped; %d file(s) did not finish"
+    else filter and ran == 0:
+        rc = 1
+        why = no_subtest > 0 ? "salam test: no subtest matches --run=%s" : "salam test: no test matches --run=%s"
+    else opt.test_rerun and ran == 0:
+        rc = 1
+        why = "salam test: none of the tests that failed last time ran; they stay recorded"
+    else opt.test_bench and ran == 0:
+        rc = skipped > 0 ? 0 : 1
+        why = "salam test: no bench_ functions found"
+    else ran == 0 and not_run == 0:
+        typed := opt.inputs.Len() > 0 or str.Len(opt.test_skip) > 0
+        here := typed or skipped > 0 or elsewhere == 0 or elsewhere != unmatched
+        rc = here and skipped == 0 ? 1 : 0
+        why = here ? "salam test: no tests to run" : "salam test: no tests to run here; they are for another platform"
+    end
+    arg := stopped ? co.ArgInt(not_run as i64) : co.ArgStr(opt.test_run)
+    if machine:
+        mut problem := ""
+        if rc != 0 and failed == 0:
+            problem = co.Format1(why, arg)
+        else g_write_failed:
+            problem = "salam test: a report file could not be written"
+        end
+        print_summary(opt.test_format, ran, failed, counts, str.BufStr(xml), problem)
+    end
+    if str.Len(why) > 0:
+        told := co.Format1(i18.Tr(why), arg)
+        if stopped or filter:
+            io.EPrintln(told)
+        else:
+            say_line(opt.test_format, told)
+        end
+        if rc != 0 or skipped == 0 or opt.test_bench:
+            ret rc
+        end
+    end
+    if not teamcity and not machine:
+        if failed > 0:
+            println co.Format4(
+                i18.Tr("FAIL: %d of %d tests failed in %d of %d files"),
+                co.ArgInt(bad_units as i64),
+                co.ArgInt(units as i64),
+                co.ArgInt(failed as i64),
+                co.ArgInt(ran as i64)
+            )
+        else units > skipped_units:
+            println co.Format2(
+                i18.Tr("PASS: %d tests in %d files"),
+                co.ArgInt((units - skipped_units) as i64),
+                co.ArgInt(ran as i64)
+            )
+        end
+        if skipped_units > 0:
+            println co.Format1(i18.Tr("SKIP: %d tests"), co.ArgInt(skipped_units as i64))
+        end
+        if skipped > 0:
+            println co.Format1(i18.Tr("SKIP: %d test files"), co.ArgInt(skipped as i64))
+        end
+        if not_run > 0 and not dev_stopped():
+            println co.Format1(
+                i18.Tr("salam test: %d file(s) were not run (--fail-fast)"),
+                co.ArgInt(not_run as i64)
+            )
+        end
+    end
+    ret failed > 0 ? 1 : 0
+end
+
+func benchmem_refused(opt &: Dr): bool:
+    if not opt.test_benchmem:
+        ret false
+    end
+    if opt.interp:
+        io.EPrintln(i18.Tr("salam test: --benchmem needs a compiled backend, not vm or tree"))
+        ret true
+    end
+    if opt.test_leaks:
+        io.EPrintln(i18.Tr("salam test: --benchmem and --leaks cannot be combined"))
+        ret true
+    end
+    ret false
+end
+
+func pick_fuzz_target(opt &: Dr, files &: Vector<str>): int:
+    mut hit_files := Vector {} as Vector<str>
+    defer hit_files.Free()
+    mut hit_names := Vector {} as Vector<str>
+    defer hit_names.Free()
+    each fp in files:
+        mut tf := TestFile {}
+        if discover_tests(fp, tf):
+            each f in tf.fns:
+                if f.fuzz and test_selected(f.name, opt.test_fuzz, ""):
+                    hit_files.Push(fp)
+                    hit_names.Push(f.name)
+                end
+            end
+        end
+    end
+    if hit_names.Len() == 0:
+        io.EPrintln(
+            co.Format1(i18.Tr("salam test: no fuzz function matches --fuzz=%s"), co.ArgStr(opt.test_fuzz))
+        )
+        ret 1
+    end
+    if hit_names.Len() > 1:
+        mut b := str.NewBuilder()
+        defer str.BufFree(b)
+        repeat hit_names.Len() in i:
+            if i > 0:
+                str.BufAppend(b, ", ")
+            end
+            str.BufAppend(b, hit_files.Get(i) + ": " + hit_names.Get(i))
+        end
+        io.EPrintln(
+            co.Format3(
+                i18.Tr("salam test: --fuzz=%s matches %d fuzz functions (%s); name one of them"),
+                co.ArgStr(opt.test_fuzz),
+                co.ArgInt(hit_names.Len() as i64),
+                co.ArgStr(str.BufStr(b))
+            )
+        )
+        ret 2
+    end
+    opt.test_fuzz = hit_names.Get(0).Copy()
+    only := hit_files.Get(0).Copy()
+    files.Clear()
+    files.Push(only)
+    ret 0
+end
+
+func test_one(opt &: Dr, notes &: Vector<str>): int:
     path := opt.input
     mut tf := TestFile {}
     if not discover_tests(path, tf):
@@ -1713,7 +5490,16 @@ pub func TestOne(opt &: Dr): int:
         ret 2
     end
     ex := parse_expectations(tf.text)
-    skip_reason := skip_reason_for(ex)
+    each note in ex.notes:
+        notes.Push(note)
+    end
+    each note in tf.notes:
+        notes.Push(note)
+    end
+    mut skip_reason := skip_reason_for(ex)
+    if str.Len(skip_reason) == 0:
+        skip_reason = sidecar_skip(path)
+    end
     if str.Len(skip_reason) > 0:
         if str.Equals(opt.test_format, "teamcity"):
             println "##teamcity[testIgnored name='" + tc_value(
@@ -1747,18 +5533,62 @@ pub func TestOne(opt &: Dr): int:
         write_report(opt, "fail", 0, 0, 1, "the file does not parse")
         ret brc != 0 ? brc : 1
     end
+    if not opt.test_harness and str.Len(opt.test_fuzz) == 0:
+        hidden_tests(tf, opt.test_bench, notes)
+    end
+    inline_ok := tf.main_at >= 0 and not has_golden(path)
     if opt.test_bench:
-        if tf.benches.Len() == 0 or tf.has_main:
+        if tf.benches.Len() == 0 or (tf.has_main and not inline_ok):
             write_report(opt, "nomatch", 0, 0, 0, "no benchmarks")
             ret 0
+        end
+        if benchmem_refused(opt):
+            write_report(opt, "fail", 0, 0, 1, "--benchmem cannot run with these flags")
+            ret 2
         end
         tf.others = tf.fns
         tf.fns = tf.benches
         tf.bench = true
         ret run_unit_file(opt, path, tf, ex)
     end
+    if str.Len(opt.test_fuzz) > 0:
+        mut target := Vector {} as Vector<TestFn>
+        mut rest := Vector {} as Vector<TestFn>
+        each f in tf.fns:
+            if f.fuzz and str.Equals(f.name, opt.test_fuzz):
+                target.Push(f)
+            else:
+                rest.Push(f)
+            end
+        end
+        each bf in tf.benches:
+            rest.Push(bf)
+        end
+        if target.Len() == 0:
+            write_report(opt, "nomatch", 0, 0, 0, "no fuzz function")
+            ret 0
+        end
+        if tf.has_main and not inline_ok:
+            io.EPrintln(
+                co.Format1(
+                    i18.Tr(
+                        "salam test: %s is run as a program with a golden file, so its fuzz functions cannot run"
+                    ),
+                    co.ArgStr(path)
+                )
+            )
+            write_report(opt, "fail", 0, 0, 1, "a fuzz function in a program with a golden file")
+            ret 2
+        end
+        tf.fns = target
+        tf.others = rest
+        ret run_unit_file(opt, path, tf, ex)
+    end
     tf.others = tf.benches
-    if tf.fns.Len() > 0:
+    if tf.fns.Len() > 0 and (not tf.has_main or inline_ok):
+        ret run_unit_file(opt, path, tf, ex)
+    end
+    if tf.fns.Len() > 0 and not has_golden(path):
         if tf.has_main:
             io.EPrintln(
                 co.Format1(
@@ -1776,34 +5606,161 @@ pub func TestOne(opt &: Dr): int:
     if tf.has_main:
         ret run_script_file(opt, path, ex)
     end
-    ret report_nomatch(opt, path, "no test functions")
+    ret report_nomatch(opt, path, tests_elsewhere(path) ? kElsewhere : "no test functions")
 end
 
-pub func Test(opt &: Dr): int:
+pub func TestOne(opt &: Dr): int:
+    g_disc_defines = opt.interp ? cc.InterpDefines(opt.defines) : opt.defines.Copy()
+    g_disc_target = opt.interp ? "" : opt.llvm_target
+    mut notes := Vector {} as Vector<str>
+    defer notes.Free()
+    if opt.test_harness:
+        ret test_one(opt, notes)
+    end
+    dev_signals()
+    rc := test_one(opt, notes)
+    add_notes(opt, opt.input, notes)
+    ret rc
+end
+
+pub func Test(opt0 &: Dr): int:
+    mut opt := opt0
     if not valid_test_format(opt.test_format):
         io.EPrintln(
             co.Format1(
-                i18.Tr("salam test: unknown --format '%s' (expected 'pretty' or 'teamcity')"),
+                i18.Tr(
+                    "salam test: unknown --format '%s' (expected 'pretty', 'teamcity', 'json' or 'junit')"
+                ),
                 co.ArgStr(opt.test_format)
             )
         )
         ret 2
     end
+    machine := str.Equals(opt.test_format, "json") or str.Equals(opt.test_format, "junit")
+    if opt.test_shuffle and opt.test_seed == 0:
+        opt.test_seed = time.NowMicros() % 1000000000 + 1
+    end
     mut raw := Vector {} as Vector<str>
     defer raw.Free()
     mut roots := Vector {} as Vector<str>
     defer roots.Free()
-    each given in opt.inputs:
-        roots.Push(given)
+    mut runs := HashMap {} as HashMap<str, str>
+    mut excludes := Vector {} as Vector<str>
+    defer excludes.Free()
+    mut extra := Vector {} as Vector<str>
+    mut proj_dirs := Vector {} as Vector<str>
+    defer proj_dirs.Free()
+    mut proj_exclude := Vector {} as Vector<str>
+    defer proj_exclude.Free()
+    mut backend := ""
+    mut flag_items := Vector {} as Vector<str>
+    defer flag_items.Free()
+    if pm.ReadTestSection(".", proj_dirs, proj_exclude, backend, flag_items):
+        warn_project(opt, ".")
+        if str.Len(backend) > 0:
+            known := "auto native llvm c vm tree "
+            if not str.Contains(" " + known, " " + backend + " "):
+                io.EPrintln(
+                    co.Format3(
+                        i18.Tr("salam.toml: '%s' in [%s] must be one of %s"),
+                        co.ArgStr("backend"),
+                        co.ArgStr("test"),
+                        co.ArgStr("auto, native, llvm, c, vm, tree")
+                    )
+                )
+                ret 2
+            end
+            if str.Equals(opt.backend, "auto") and not opt.interp:
+                if str.Equals(backend, "vm") or str.Equals(backend, "tree"):
+                    opt.interp = true
+                    opt.interp_engine = backend
+                else:
+                    opt.backend = backend
+                end
+            end
+        end
+        each fi in flag_items:
+            parts := split_args(fi)
+            each fp in parts:
+                extra.Push(fp)
+            end
+            parts.Free()
+        end
     end
-    if roots.Len() == 0:
-        roots.Push(".")
+    g_disc_defines = opt.interp ? cc.InterpDefines(opt.defines) : opt.defines.Copy()
+    g_disc_target = opt.interp ? "" : opt.llvm_target
+    each x in extra:
+        d := define_of(x)
+        if str.Len(d) > 0:
+            g_disc_defines.Push(d)
+        end
+    end
+    mut kept := Vector {} as Vector<str>
+    defer kept.Free()
+    mut normal := true
+    if opt.test_rerun:
+        state := rerun_state_path()
+        if not os.Exists(state):
+            say_line(
+                opt.test_format,
+                i18.Tr("salam test: the last run in this directory recorded no failed tests")
+            )
+            print_empty_report(opt.test_format, "")
+            ret 0
+        end
+        normal = read_rerun_state(opt, os.ReadFile(state), roots, runs)
+        each r in roots:
+            kept.Push(r)
+        end
+    end
+    if normal:
+        each given in opt.inputs:
+            roots.Push(given)
+        end
+        if opt.inputs.Len() == 0:
+            each d in proj_dirs:
+                roots.Push(d)
+            end
+            each x in proj_exclude:
+                excludes.Push(x)
+            end
+            if proj_dirs.Len() == 0:
+                roots.Push(".")
+            end
+        end
     end
     each r in roots:
+        mut ref_path := ""
+        mut ref_line := 0
         if os.IsDir(r):
             test_files_under(r, raw)
         else os.Exists(r):
             raw.Push(r)
+        else split_line_ref(r, ref_path, ref_line) and os.Exists(ref_path):
+            mut in_bench := false
+            name := test_at_line(ref_path, ref_line, in_bench)
+            if in_bench:
+                opt.test_bench = true
+            end
+            if str.Len(name) == 0:
+                io.EPrintln(
+                    co.Format2(
+                        i18.Tr("salam test: no test function contains line %d of %s"),
+                        co.ArgInt(ref_line as i64),
+                        co.ArgStr(ref_path)
+                    )
+                )
+                ret 2
+            end
+            mut same := ref_path.Copy()
+            each known in raw:
+                if str.Equals(path_key(known), path_key(ref_path)):
+                    same = known
+                    break
+                end
+            end
+            raw.Push(same)
+            add_run(runs, same, name)
         else:
             io.EPrintln(co.Format1(i18.Tr("cannot read source file '%s'"), co.ArgStr(r)))
             ret 2
@@ -1813,155 +5770,143 @@ pub func Test(opt &: Dr): int:
         io.EPrintln(i18.Tr("salam test: --cover needs a compiled backend, not vm or tree"))
         ret 2
     end
+    if opt.test_leaks and opt.interp:
+        io.EPrintln(i18.Tr("salam test: --leaks needs a compiled backend, not vm or tree"))
+        ret 2
+    end
+    if opt.test_leaks and not SALAM_OS_LINUX:
+        io.EPrintln(
+            i18.Tr("salam test: --leaks needs LeakSanitizer, which salam test uses on Linux only")
+        )
+        ret 2
+    end
     if opt.test_cover and opt.test_bench:
         io.EPrintln(i18.Tr("salam test: --cover and --bench cannot be combined"))
         ret 2
     end
+    if benchmem_refused(opt):
+        ret 2
+    end
+    if str.Len(opt.test_fuzz) > 0:
+        mut clash := ""
+        if opt.test_bench:
+            clash = "--bench"
+        else opt.test_cover:
+            clash = "--cover"
+        else opt.test_leaks:
+            clash = "--leaks"
+        else opt.test_count > 1:
+            clash = "--count"
+        else opt.test_shuffle:
+            clash = "--shuffle"
+        else opt.test_watch:
+            clash = "--watch"
+        else opt.test_update:
+            clash = "--update"
+        else opt.test_rerun:
+            clash = "--rerun-failed"
+        end
+        if str.Len(clash) > 0:
+            io.EPrintln(
+                co.Format1(i18.Tr("salam test: --fuzz cannot be combined with %s"), co.ArgStr(clash))
+            )
+            ret 2
+        end
+    end
+    all := unique_paths(raw)
+    defer all.Free()
+    mut picked := Vector {} as Vector<str>
+    defer picked.Free()
+    each rp in all:
+        if excludes.Len() == 0 or not test_excluded(rp, excludes):
+            picked.Push(rp)
+        end
+    end
+    each k in kept:
+        mut there := false
+        each p in picked:
+            if str.Equals(path_key(p), path_key(k)):
+                there = true
+            end
+        end
+        if not there:
+            picked.Push(k)
+        end
+    end
+    mut file_runs := HashMap {} as HashMap<str, str>
     if str.Equals(opt.test_format, "teamcity"):
         cwd := os.Cwd()
-        repeat raw.Len() in fi:
-            if not pth.PathIsAbs(raw.Get(fi)):
-                raw.Set(fi, pth.PathJoin(cwd, raw.Get(fi)))
+        repeat picked.Len() in fi:
+            given := picked.Get(fi)
+            if not pth.PathIsAbs(given):
+                full := pth.PathJoin(cwd, given)
+                if runs.Has(given):
+                    file_runs.Put(full, runs.Get(given))
+                end
+                picked.Set(fi, full)
+            else runs.Has(given):
+                file_runs.Put(given, runs.Get(given))
+            end
+        end
+    else:
+        each rp in picked:
+            if runs.Has(rp):
+                file_runs.Put(rp, runs.Get(rp))
             end
         end
     end
-    sort_paths(raw)
-    files := dedupe_paths(raw)
+    sort_paths(picked)
+    mut files := dedupe_paths(picked)
     defer files.Free()
+    if opt.test_shuffle:
+        shuffle_paths(files, opt.test_seed)
+        seed_text := conv.FormatInt(opt.test_seed)
+        seed_line := co.Format1(i18.Tr("salam test: shuffle seed %s"), co.ArgStr(seed_text))
+        if machine or str.Equals(opt.test_format, "teamcity"):
+            io.EPrintln(seed_line)
+        else:
+            println seed_line
+        end
+    end
     if opt.test_list:
         each f in files:
             println f
         end
         ret 0
     end
-    if files.Len() == 0:
-        println i18.Tr("salam test: no *_test.salam or *.test.salam files found")
-        ret 0
-    end
-    mut jobs := opt.test_jobs
-    if opt.test_no_parallel:
-        jobs = 1
-    else jobs == 0:
-        jobs = platform.CpuCount()
-    end
-    if jobs < 1:
-        jobs = 1
-    end
-    if jobs > kTestMaxJobs:
-        jobs = kTestMaxJobs
-    end
-    if jobs > files.Len():
-        jobs = files.Len()
-    end
-    nfiles := files.Len()
-    g_rt_paths = files
-    g_rt_opt = opt
-    g_rt_next = 0
-    g_rt_stop = false
-    g_rt_mu = sync.NewMutex()
-    g_rt_results = Vector {} as Vector<JobResult>
-    repeat nfiles:
-        g_rt_results.Push(JobResult {})
-    end
-    g_rt_reports = Vector {} as Vector<str>
-    repeat nfiles:
-        g_rt_reports.Push(test_temp(".report"))
-    end
-    g_rt_builds = Vector {} as Vector<str>
-    repeat nfiles:
-        g_rt_builds.Push(test_temp(".build"))
-    end
-    g_rt_covers = Vector {} as Vector<str>
-    repeat nfiles:
-        g_rt_covers.Push(test_temp(".covdata"))
-    end
-    mut threads := Vector {} as Vector<thread.Thread>
-    repeat jobs:
-        threads.Push(thread.New(spawn(run_worker)))
-    end
-    thread.JoinAll(threads)
-    threads.Free()
-    teamcity := str.Equals(opt.test_format, "teamcity")
-    mut failed := 0
-    mut passed := 0
-    mut skipped := 0
-    mut unmatched := 0
-    mut not_run := 0
-    repeat nfiles in i:
-        r := g_rt_results.Get(i)
-        if str.Len(r.status) == 0:
-            not_run++
-            if not teamcity:
-                println "?    " + g_rt_paths.Get(i) + ": not run"
-            end
-        else:
-            if str.Len(r.out) > 0:
-                print r.out
-            end
-            if str.Len(r.err) > 0:
-                printerr r.err
-            end
-            if str.Equals(r.status, "pass"):
-                passed++
-            else str.Equals(r.status, "fail"):
-                failed++
-            else str.Equals(r.status, "skip"):
-                skipped++
-            else str.Equals(r.status, "nomatch"):
-                unmatched++
-            end
+    if str.Len(opt.test_fuzz) > 0:
+        rcf := pick_fuzz_target(opt, files)
+        if rcf == 1:
+            none := "salam test: no fuzz function matches --fuzz=%s"
+            print_empty_report(opt.test_format, co.Format1(none, co.ArgStr(opt.test_fuzz)))
         end
-        if str.Len(r.out) > 0:
-            mem.Free(r.out as void*)
-        end
-        if str.Len(r.err) > 0:
-            mem.Free(r.err as void*)
-        end
-        _rm := os.Remove(g_rt_reports.Get(i))
-        _rmb := os.RemoveAll(g_rt_builds.Get(i))
-    end
-    if str.Len(opt.test_report) > 0:
-        write_aggregate_report(opt, g_rt_paths, g_rt_results)
-    end
-    if opt.test_cover:
-        cover_report(opt, g_rt_covers)
-        repeat g_rt_covers.Len() in ci:
-            _rmc := os.Remove(g_rt_covers.Get(ci))
+        if rcf != 0:
+            ret rcf
         end
     end
-    g_rt_results.Free()
-    g_rt_reports.Free()
-    g_rt_builds.Free()
-    ran := nfiles - skipped - unmatched - not_run
-    if str.Len(opt.test_run) > 0 and ran == 0:
-        io.EPrintln(
-            co.Format1(i18.Tr("salam test: no test matches --run=%s"), co.ArgStr(opt.test_run))
-        )
-        ret 1
-    end
-    if opt.test_bench and ran == 0 and str.Len(opt.test_run) == 0:
-        println i18.Tr("salam test: no bench_ functions found")
-        ret 0
-    end
-    if not teamcity:
-        if failed > 0:
-            println co.Format2(
-                i18.Tr("FAIL: %d of %d test files failed"),
-                co.ArgInt(failed as i64),
-                co.ArgInt(ran as i64)
-            )
-        else:
-            println co.Format1(i18.Tr("PASS: %d test files"), co.ArgInt(ran as i64))
+    if files.Len() == 0 and not opt.test_watch:
+        none := "salam test: no *_test.salam or *.test.salam files found"
+        say_line(opt.test_format, i18.Tr(none))
+        bare := opt.inputs.Len() == 0 and proj_dirs.Len() == 0 and all.Len() == 0
+        fine := bare and not opt.test_rerun and str.Len(opt.test_run) == 0 and
+            str.Len(opt.test_skip) == 0
+        print_empty_report(opt.test_format, fine ? "" : none)
+        if opt.test_rerun:
+            rerun_not_done(opt.test_format)
         end
-        if skipped > 0:
-            println co.Format1(i18.Tr("SKIP: %d test files"), co.ArgInt(skipped as i64))
-        end
-        if not_run > 0:
-            println co.Format1(
-                i18.Tr("salam test: %d file(s) were not run (--fail-fast)"),
-                co.ArgInt(not_run as i64)
-            )
+        ret fine ? 0 : 1
+    end
+    g_rt_extra = extra
+    mut rc := 0
+    dev_signals()
+    if files.Len() > 0:
+        rc = run_test_files(opt, files, file_runs, machine)
+        if rc == 0 and g_write_failed:
+            rc = 1
         end
     end
-    ret failed > 0 ? 1 : 0
+    if not opt.test_watch:
+        ret dev_stopped() ? 130 : rc
+    end
+    ret watch_tests(opt, roots, excludes, file_runs, machine)
 end

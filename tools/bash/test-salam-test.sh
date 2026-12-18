@@ -247,7 +247,7 @@ step test fuzz --fuzz=fuzz_len --bench
 step test fuzz --fuzztime=soon
 step test fuzz --fuzztime=9999999999999999m
 mkdir fuzzmain
-printf 'func fuzz_any(s: str):\n    testing.AssertTrue(s.Len() >= 0)\nend\n\nfunc fuzz_parts(v: str[]):\n    println v.Len()\nend\n\nfunc main:\n    fuzz_parts(["a"])\nend\n' >fuzzmain/app.salam
+printf 'import testing\n\nfunc fuzz_any(s: str):\n    testing.AssertTrue(s.Len() >= 0)\nend\n\nfunc fuzz_parts(v: str[]):\n    println v.Len()\nend\n\nfunc main:\n    fuzz_parts(["a"])\nend\n' >fuzzmain/app.salam
 echo 1 >fuzzmain/app.out
 step test fuzzmain/app.salam
 step test fuzzmain/app.salam --fuzz=fuzz_any --fuzztime=10ms

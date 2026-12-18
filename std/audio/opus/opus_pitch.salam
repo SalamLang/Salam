@@ -1,0 +1,330 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed factor Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package opus
+
+import math
+
+const _CONTOURS := [16, 24, 34]
+
+func _product(x: f64*, xo: int, y: f64*, yo: int, n: int): f64:
+    mut sum := 0.0
+    mut i := 0
+    until i < n - 3:
+        mut part := x[xo + i] * y[yo + i] + x[xo + i + 1] * y[yo + i + 1]
+        part += x[xo + i + 2] * y[yo + i + 2]
+        part += x[xo + i + 3] * y[yo + i + 3]
+        sum += part
+        i += 4
+    end
+    until i < n:
+        sum += x[xo + i] * y[yo + i]
+        i++
+    end
+    ret sum
+end
+
+func _strength(x: f64*, at: int, n: int): f64:
+    ret _product(x, at, x, at, n)
+end
+
+func _plain_product(x: f64*, xo: int, y: f64*, yo: int, n: int): f64:
+    mut sum := 0.0
+    repeat n in i:
+        sum += x[xo + i] * y[yo + i]
+    end
+    ret sum
+end
+
+func _shorten(out: int*, x: f64*, at: int, n: int):
+    repeat n in i:
+        out[i] = _sat16(_near(x[at + i]))
+    end
+end
+
+func _lengthen(out: f64*, at: int, x: int*, from: int, n: int):
+    repeat n in i:
+        out[at + i] = x[from + i] as f64
+    end
+end
+
+func _greatest(v: f64*, at: int, order: int*, n: int, k: int):
+    repeat k in i:
+        order[i] = i
+    end
+    mut i := 1
+    until i < n:
+        x := v[at + i]
+        mut j := _imin(i, k) - 1
+        if i < k or x > v[at + k - 1]:
+            if i >= k:
+                j--
+            end
+            until j >= 0 and x > v[at + j]:
+                v[at + j + 1] = v[at + j]
+                order[j + 1] = order[j]
+                j--
+            end
+            v[at + j + 1] = x
+            order[j + 1] = i
+        end
+        i++
+    end
+end
+
+func _pitch_shrink(b &: _Bench, fs: int, n4: int):
+    n8 := 2 * n4
+    if fs == 16:
+        _shorten(b.wide, b.res, 0, 2 * n8)
+        _zero(b.third, 0, 2)
+        _resample_halve(b.third, b.half, b.wide, 2 * n8)
+    else fs == 12:
+        _shorten(b.wide, b.res, 0, 3 * n4)
+        _resample_thirds(b.long, b.half, b.wide, 3 * n4)
+    else:
+        _shorten(b.half, b.res, 0, n8)
+    end
+    if fs == 8:
+        repeat n8 in i:
+            b.mid[i] = b.res[i]
+        end
+    else:
+        _lengthen(b.mid, 0, b.half, 0, n8)
+    end
+    _zero(b.third, 0, 2)
+    _resample_halve(b.third, b.quarter, b.half, n8)
+    repeat n4 in i:
+        b.low[i] = _sat16(b.quarter[i] + (i > 0 ? b.quarter[i - 1] : 0)) as f64
+    end
+end
+
+func _pitch_coarse(b &: _Bench, subframes: int):
+    c := b.cc
+    _fill(c, 0, 600, 0.0)
+    mut target := 80
+    repeat subframes >> 1:
+        mut norm := _strength(b.low, target, 40) + _strength(b.low, target - 8, 40) + 160000.0
+        repeat 8 to 72 in d:
+            base := target - d
+            if d > 8:
+                norm += b.low[base] * b.low[base] - b.low[base + 40] * b.low[base + 40]
+            end
+            c[d] += (2.0 * _plain_product(b.low, target, b.low, base, 40)) / norm
+        end
+        target += 40
+    end
+    repeat 8 to 72 in i:
+        c[i] -= (c[i] * (i as f64)) / 4096.0
+    end
+end
+
+func _pitch_marks(b &: _Bench, count: int): int:
+    m := b.marks
+    _zero(m, 0, 160)
+    repeat count in i:
+        m[b.lags[i]] = 1
+    end
+    repeat 146 to 16 in i:
+        m[i] += m[i - 1] + m[i - 2]
+    end
+    mut kept := 0
+    repeat 16 to 143 in i:
+        if m[i + 1] > 0:
+            b.lags[kept] = i
+            kept++
+        end
+    end
+    repeat 146 to 16 in i:
+        m[i] += m[i - 1] + m[i - 2] + m[i - 3]
+    end
+    ret kept
+end
+
+func _pitch_middle(b &: _Bench, subframes: int):
+    c := b.cc
+    _fill(c, 0, 600, 0.0)
+    repeat subframes in k:
+        target := 160 + 40 * k
+        own := _strength(b.mid, target, 40) + 1.0
+        repeat 16 to 146 in i:
+            if b.marks[i] > 0:
+                d := i - 2
+                cross := _product(b.mid, target - d, b.mid, target, 40)
+                if cross > 0.0:
+                    c[k * 149 + d] = (2.0 * cross) / (_strength(b.mid, target - d, 40) + own)
+                end
+            end
+        end
+    end
+end
+
+func _lag_offset(stage: int, subframes: int, k: int, contour: int): int:
+    if stage == 2:
+        ret subframes == 4 ? _LAG_CB2[k * 11 + contour] : _LAG_CB2_10[k * 3 + contour]
+    end
+    ret subframes == 4 ? _LAG_CB3[k * 34 + contour] : _LAG_CB3_10[k * 12 + contour]
+end
+
+func _tens(v: f64): f64:
+    ret 3.32192809488736 * math.Log10(v)
+end
+
+func _pitch_pick(v &: _Speech, b &: _Bench, count: int, limit: f64, contour &: int): int:
+    fs := v.fs
+    n := v.subframes
+    size := n as f64
+    last := fs == 12 ? (v.last_lag << 1) / 3 : (fs == 16 ? v.last_lag >> 1 : v.last_lag)
+    last_log := last > 0 ? _tens(last as f64) : 0.0
+    tries := n == 4 and fs == 8 and v.pitch_level > 0 ? 11 : 3
+    mut best := 0.0
+    mut biased := -1000.0
+    mut lag := -1
+    repeat count in k:
+        d := b.lags[k]
+        mut top := -1000.0
+        mut where := 0
+        repeat tries in j:
+            mut sum := 0.0
+            repeat n in i:
+                sum += b.cc[i * 149 + d + _lag_offset(2, n, i, j)]
+            end
+            if sum > top:
+                top = sum
+                where = j
+            end
+        end
+        log := _tens(d as f64)
+        mut score := top - 0.2 * size * log
+        if last > 0:
+            mut away := log - last_log
+            away *= away
+            score -= (0.2 * size * v.match_gain * away) / (away + 0.5)
+        end
+        if score > biased and top > size * limit:
+            biased = score
+            best = top
+            lag = d
+            contour = where
+        end
+    end
+    v.match_gain = lag < 0 ? 0.0 : best / size
+    ret lag
+end
+
+func _pitch_tables(v &: _Speech, b &: _Bench, start: int):
+    n := v.sub
+    repeat v.subframes in k:
+        target := 4 * n + k * n
+        row := v.pitch_level * 8 + k * 2
+        lo := v.subframes == 4 ? _LAG_RANGE[row] : _LAG_RANGE_10[k * 2]
+        hi := v.subframes == 4 ? _LAG_RANGE[row + 1] : _LAG_RANGE_10[k * 2 + 1]
+        base := target - start - lo
+        mut e := _strength(b.res, base, n) + 0.001
+        repeat hi - lo + 1 in i:
+            if i > 0:
+                e -= b.res[base + n - i] * b.res[base + n - i]
+                e += b.res[base - i] * b.res[base - i]
+            end
+            b.power[k * 22 + i] = e
+            b.cross[k * 22 + i] = _plain_product(b.res, target, b.res, base - i, n)
+        end
+        b.pick[k] = lo
+    end
+end
+
+func _pitch_fine(v &: _Speech, b &: _Bench, found: int, contour &: int): int:
+    n := v.subframes
+    least := 2 * v.fs
+    most := 18 * v.fs - 1
+    lag := _iclamp(found, least, most)
+    start := _imax(lag - 2, least)
+    stop := _imin(lag + 2, most)
+    bias := 0.05 / (lag as f64)
+    tries := n == 4 ? _CONTOURS[v.pitch_level] : 12
+    own := _strength(b.res, 4 * v.sub, n * v.sub) + 1.0
+    _pitch_tables(v, b, start)
+    mut best := -1000.0
+    mut pick := lag
+    contour = 0
+    repeat start to stop in d:
+        repeat tries in j:
+            mut cross := 0.0
+            mut e := own
+            repeat n in k:
+                at := k * 22 + _lag_offset(3, n, k, j) - b.pick[k] + d - start
+                cross += b.cross[at]
+                e += b.power[at]
+            end
+            mut score := 0.0
+            if cross > 0.0:
+                score = (2.0 * cross) / e
+                score *= 1.0 - bias * (j as f64)
+            end
+            if score > best and d + _LAG_CB3[j] <= most:
+                best = score
+                pick = d
+                contour = j
+            end
+        end
+    end
+    ret pick
+end
+
+func _pitch_quiet(v &: _Speech, b &: _Bench):
+    _zero(b.pitch, 0, 4)
+    v.index[_I_LAG] = 0
+    v.index[_I_CONTOUR] = 0
+    v.match_gain = 0.0
+end
+
+func _pitch_find(v &: _Speech, b &: _Bench, limit: f64): bool:
+    n := v.subframes
+    _pitch_shrink(b, v.fs, (20 + 5 * n) * 4)
+    _pitch_coarse(b, n)
+    mut count := 4 + 2 * v.pitch_level
+    _greatest(b.cc, 8, b.lags, 65, count)
+    if b.cc[8] < 0.2:
+        _pitch_quiet(v, b)
+        ret false
+    end
+    floor := v.pitch_limit * b.cc[8]
+    repeat count in i:
+        if b.cc[8 + i] > floor:
+            b.lags[i] = (b.lags[i] + 8) << 1
+        else:
+            count = i
+            break
+        end
+    end
+    count = _pitch_marks(b, count)
+    _pitch_middle(b, n)
+    mut contour := 0
+    mut lag := _pitch_pick(v, b, count, limit, contour)
+    if lag < 0:
+        _pitch_quiet(v, b)
+        ret false
+    end
+    mut stage := 2
+    if v.fs > 8:
+        stage = 3
+        lag = v.fs == 12 ? _round_shift(lag * 3, 1) : lag << 1
+        lag = _pitch_fine(v, b, lag, contour)
+    end
+    repeat n in k:
+        b.pitch[k] = _iclamp(lag + _lag_offset(stage, n, k, contour), 2 * v.fs, 18 * v.fs)
+    end
+    v.index[_I_LAG] = lag - 2 * v.fs
+    v.index[_I_CONTOUR] = contour
+    ret true
+end

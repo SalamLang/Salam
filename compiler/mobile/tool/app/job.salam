@@ -1,0 +1,261 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package app
+
+import mem
+import os
+import str
+
+const VALUE_OPTIONS := "out abi id name icon icon-bg splash-color splash-icon version build min-sdk target-sdk orientation category config keystore keystore-pass key-alias key-pass key cert fonts assets"
+const LIST_OPTIONS := "scheme link-host permission"
+const FLAG_OPTIONS := "release dry-run size split no-strip aab native llvm gradle run no-apk"
+const CONFIG_OPTIONS := "id name version build icon-bg splash-color min-sdk target-sdk orientation category abi key-alias"
+const CONFIG_PATHS := "icon splash-icon fonts assets keystore"
+
+struct Job:
+    pub app: str = ""
+    pub values: HashMap<str, str> = HashMap {}
+    pub perms: Vector<str> = Vector {}
+    pub schemes: Vector<str> = Vector {}
+    pub hosts: Vector<str> = Vector {}
+    pub abis: Vector<str> = Vector {}
+
+    pub func Get(key: str): str:
+        ret this.values.Has(key) ? this.values.Get(key) : ""
+    end
+
+    pub func Has(key: str): bool:
+        ret this.Get(key).Len() > 0
+    end
+
+    pub func Set(key: str, value: str):
+        this.values.Put(key, value)
+    end
+
+    pub func MinSdk(): int:
+        ret this.Has("min-sdk") ? this.Get("min-sdk").ToInt() : 24
+    end
+
+    pub func Debug(): bool:
+        ret not this.Has("release") and not this.Has("aab")
+    end
+end
+
+func add_words(list &: Vector<str>, text: str):
+    each word in text.Split(" "):
+        if word.Len() > 0:
+            list.Push(str.Clone(word))
+        end
+    end
+end
+
+func ParseArgs(args: Vector<str>): Job:
+    mut job := Job {
+        values = HashMap {} as HashMap<str,
+        str>,
+        perms = Vector {} as Vector<str>,
+        schemes = Vector {} as Vector<str>,
+        hosts = Vector {} as Vector<str>,
+        abis = Vector {} as Vector<str>
+    }
+    mut i := 0
+    until i < args.Len():
+        arg := args.Get(i)
+        i++
+        if not str.StartsWith(arg, "-"):
+            job.app = Local(arg)
+            continue
+        end
+        name := str.StartsWith(arg, "--") ? arg.Substr(2, arg.Len() - 2) : ""
+        if Listed(FLAG_OPTIONS, name):
+            job.Set(name, "1")
+            continue
+        end
+        if not Listed(VALUE_OPTIONS, name) and not Listed(LIST_OPTIONS, name):
+            Stop(2, "unknown argument '" + arg + "'")
+        end
+        if i >= args.Len():
+            Stop(2, arg + " needs a value")
+        end
+        value := args.Get(i)
+        i++
+        if str.Equals(name, "permission"):
+            job.perms.Push(value)
+        else str.Equals(name, "scheme"):
+            job.schemes.Push(value)
+        else str.Equals(name, "link-host"):
+            job.hosts.Push(value)
+        else:
+            job.Set(name, value)
+        end
+    end
+    ret job
+end
+
+func from_config(job &: Job, cfg: Config, options: str, is_path: bool):
+    names := options.Split(" ")
+    defer names.FreeAll()
+    repeat names.Len() in i:
+        name := str.Clone(names.Get(i))
+        if job.Has(name):
+            mem.Free(name as void*)
+            continue
+        end
+        key := str.Replace(name, "-", "_")
+        job.Set(name, is_path ? ConfigPath(cfg, key) : ConfigGet(cfg, key))
+        mem.Free(key as void*)
+    end
+end
+
+func ApplyConfig(job &: Job, target: str):
+    if not job.Has("config"):
+        beside := Folder(job.app) + "/salam.toml"
+        if IsFile(beside):
+            job.Set("config", beside)
+        end
+    end
+    if not job.Has("config"):
+        ret
+    end
+    path := Local(job.Get("config"))
+    if not IsFile(path):
+        Stop(2, "no such config file: " + path)
+    end
+    cfg := LoadConfig(path, target)
+    from_config(job, cfg, CONFIG_OPTIONS, false)
+    from_config(job, cfg, CONFIG_PATHS, true)
+    if job.perms.Len() == 0:
+        add_words(job.perms, ConfigGet(cfg, "permissions"))
+    end
+    if job.schemes.Len() == 0:
+        add_words(job.schemes, ConfigGet(cfg, "scheme"))
+    end
+    if job.hosts.Len() == 0:
+        add_words(job.hosts, ConfigGet(cfg, "link_host"))
+    end
+end
+
+func CheckWhole(job: Job, option: str):
+    text := job.Get(option)
+    bytes := text as void* as u8*
+    repeat text.Len() in i:
+        if (bytes[i] as int) < 48 or (bytes[i] as int) > 57:
+            Stop(2, "--" + option + " wants a whole number, not '" + text + "'")
+        end
+    end
+end
+
+func CheckLook(job: Job):
+    orient := job.Get("orientation")
+    if orient.Len() > 0 and not Listed("portrait landscape auto", orient):
+        Stop(2, "--orientation is portrait, landscape or auto, not '" + orient + "'")
+    end
+    category := job.Get("category")
+    if category.Len() > 0 and not Listed(CATEGORIES, category):
+        Stop(2, "unknown category '" + category + "' (" + CATEGORIES + ")")
+    end
+end
+
+func CheckPermissions(job: Job):
+    each name in job.perms:
+        if not Listed("contacts bluetooth camera microphone location notifications", name):
+            Stop(
+                2,
+                "unknown permission '" + name +
+                    "' (camera, microphone, location, notifications, contacts, bluetooth)"
+            )
+        end
+    end
+end
+
+func secret(job &: Job, option: str, variable: str):
+    if not job.Has(option):
+        job.Set(option, os.Env(variable))
+    end
+end
+
+func AndroidJob(args: Vector<str>): Job:
+    mut job := ParseArgs(args)
+    if job.app.Len() == 0 or not job.Has("out"):
+        Stop(
+            2,
+            "give the program and the folder: APP.salam --out DIR [--abi LIST] [--id ID] [--name LABEL]"
+        )
+    end
+    if not IsFile(job.app):
+        Stop(2, "no such file: " + job.app)
+    end
+    ApplyConfig(job, "android")
+    secret(job, "keystore-pass", "SALAM_KEYSTORE_PASS")
+    secret(job, "key-pass", "SALAM_KEY_PASS")
+    if job.Has("keystore") and not IsFile(Local(job.Get("keystore"))):
+        Stop(2, "no such keystore: " + job.Get("keystore"))
+    end
+    CheckWhole(job, "build")
+    CheckWhole(job, "min-sdk")
+    CheckWhole(job, "target-sdk")
+    if job.MinSdk() < 14:
+        Stop(2, "--min-sdk must be 14 (Android 4.0) or more")
+    end
+    CheckLook(job)
+    CheckPermissions(job)
+    if not job.Has("icon-bg"):
+        job.Set("icon-bg", "#FFFFFF")
+    end
+    if str.Equals(job.Get("abi"), "all") or not job.Has("abi") and not job.Debug():
+        job.Set("abi", "arm64-v8a,armeabi-v7a,x86_64")
+    end
+    if not job.Has("abi"):
+        job.Set("abi", "arm64-v8a")
+    end
+    each abi in job.Get("abi").Split(","):
+        name := str.Trim(abi)
+        if not Listed("arm64-v8a armeabi-v7a x86_64 x86", name):
+            Stop(2, "unknown ABI '" + name + "'")
+        end
+        job.abis.Push(name)
+    end
+    job.Set("abi", Text(job.abis, ","))
+    if not job.Has("no-strip") and (not job.Debug() or job.Has("size")):
+        job.Set("strip", "1")
+    end
+    ret job
+end
+
+func line_of(name: str, value: str):
+    println name + "=" + value
+end
+
+func ShowJob(job: Job):
+    line_of("id", job.Get("id"))
+    line_of("name", job.Get("name"))
+    line_of("version", job.Get("version"))
+    line_of("build", job.Get("build"))
+    line_of("icon", job.Get("icon"))
+    line_of("icon_bg", job.Get("icon-bg"))
+    line_of("splash_color", job.Get("splash-color"))
+    line_of("splash_icon", job.Get("splash-icon"))
+    line_of("min_sdk", job.Get("min-sdk"))
+    line_of("target_sdk", job.Get("target-sdk"))
+    line_of("orientation", job.Get("orientation"))
+    line_of("category", job.Get("category"))
+    line_of("abi", job.Get("abi"))
+    line_of("fonts", job.Get("fonts"))
+    line_of("assets", job.Get("assets"))
+    line_of("permissions", Text(job.perms, " "))
+    line_of("keystore", job.Get("keystore"))
+    line_of("key_alias", job.Get("key-alias"))
+    line_of("keystore_pass", job.Has("keystore-pass") ? "set" : "")
+    line_of("key_pass", job.Has("key-pass") ? "set" : "")
+end

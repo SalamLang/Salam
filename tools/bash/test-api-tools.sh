@@ -5,7 +5,8 @@
 # project with its own main gets its config filled, and a doc comment above
 # a handler is its OpenAPI summary (checked by one of the tests), and a
 # project with gRPC on closes its gRPC port before Stop() and exits 0 on
-# SIGTERM.
+# SIGTERM. Without a language line in the files and without --lang, 'salam test'
+# and 'salam migrate' take the language of the project.
 
 set -u
 
@@ -61,6 +62,19 @@ run migrate up
 run migrate down
 run migrate down
 run migrate down
+
+cp -R "$root/tests/$lang/api/_tools" "$work/bare"
+cd "$work/bare" || exit 1
+find . -name '*.salam' | while read -r f; do
+    grep -v -e '^// زبان:' -e '^// lang:' "$f" >"$work/bare.txt"
+    cat "$work/bare.txt" >"$f"
+done
+echo "== no language line, no --lang"
+"$salam" test --no-color --format=json >"$work/test.txt" 2>&1
+echo "exit $?"
+grep -oE '"event":"(pass|fail|skip)","file":"[^"]*","test":"[^"]*"' "$work/test.txt" | sed -E 's/"event":"([a-z]*)","file":"([^"]*)","test":"([^"]*)"/\1 \2 \3/'
+"$salam" migrate status --no-color 2>&1
+echo "exit $?"
 
 cp -R "$root/tests/$lang/api/_ownmain" "$work/own"
 cd "$work/own" || exit 1

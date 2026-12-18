@@ -1,0 +1,289 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mdns
+
+import net.internal.rawsock
+import time
+
+const _MAX_FOUND := 64
+const _MAX_HELD := 512
+
+if defined(SALAM_JS):
+    func _has_sockets(): bool:
+        ret false
+    end
+else:
+    func _has_sockets(): bool:
+        ret true
+    end
+end
+
+func _lower(c: int): int:
+    ret c >= 65 and c <= 90 ? c + 32 : c
+end
+
+func _same_name(a: Vector<str>, b: Vector<str>): bool:
+    if a.Len() != b.Len():
+        ret false
+    end
+    repeat a.Len() in i:
+        x := a.Get(i)
+        y := b.Get(i)
+        if x.Len() != y.Len():
+            ret false
+        end
+        repeat x.Len() in k:
+            if _lower(x[k] as int) != _lower(y[k] as int):
+                ret false
+            end
+        end
+    end
+    ret true
+end
+
+func _copy_labels(from: Vector<str>): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    each label in from:
+        out.Push(str.Clone(label))
+    end
+    ret out
+end
+
+func _local_name(dotted: str): Vector<str>:
+    mut out := str.Split(dotted, ".")
+    out.Push(str.Clone("local"))
+    ret out
+end
+
+func _service_name(name: str, kind: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    out.Push(str.Clone(name))
+    mut rest := _local_name(kind)
+    each label in rest:
+        out.Push(label)
+    end
+    rest.Free()
+    ret out
+end
+
+func _dotted(labels: Vector<str>): str:
+    mut sb := str.NewBuilder()
+    repeat labels.Len() in i:
+        if i > 0:
+            str.BufAppend(sb, ".")
+        end
+        str.BufAppend(sb, labels.Get(i))
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _option(sock: rawsock.Socket, name: int, value: int, second: int, size: int): bool:
+    p := mem.Allocate(8 as u64)
+    defer mem.Free(p)
+    (p as int*)[0] = value
+    (p as int*)[1] = second
+    ret rawsock.SetOpt(sock, 0, name, p, size) == 0
+end
+
+func _is_group(address: str): bool:
+    first := rawsock.ResolveAddr4Raw(address) & 255
+    ret first >= 224 and first < 240
+end
+
+func _prepare(sock: rawsock.Socket, config: Config, join: bool): bool:
+    if not _is_group(config.group):
+        ret true
+    end
+    shared := SALAM_OS_WINDOWS or SALAM_OS_MAC or SALAM_OS_BSD
+    from := config.interface == "" ? 0 : rawsock.ResolveAddr4Raw(config.interface)
+    _ttl := _option(sock, shared ? 10 : 33, 255, 0, 4)
+    if from != 0 and not _option(sock, shared ? 9 : 32, from, 0, 4):
+        ret false
+    end
+    ret not join or _option(sock, shared ? 12 : 35, rawsock.ResolveAddr4Raw(config.group), from, 8)
+end
+
+func _send(sock: rawsock.Socket, host: str, port: int, p: Packet) throw:
+    mut b := try Encode(p)
+    defer compress.BufFree(b)
+    if rawsock.SendToBytes(sock, host, port, b.data, b.len) != b.len:
+        throw Error.New(ErrorKind.Unavailable, "the packet could not be sent").Wrap("mdns")
+    end
+end
+
+func _ask(sock: rawsock.Socket, config: Config, name: Vector<str>, rtype: int) throw:
+    mut p := Packet {}
+    defer FreePacket(p)
+    p.questions.Push(Question { name = _copy_labels(name), rtype = rtype })
+    try _send(sock, config.group, config.port, p)
+end
+
+func _ask_again(sock: rawsock.Socket, config: Config, name: Vector<str>):
+    try:
+        try _ask(sock, config, name, TypeAny)
+    catch e:
+        e.Release()
+    end
+end
+
+func _free_host(host &: str):
+    if host.Len() > 0:
+        mem.Free(host as void*)
+        host = ""
+    end
+end
+
+func _known(held: Vector<Record>, r: Record): bool:
+    each h in held:
+        if h.rtype == r.rtype and h.port == r.port and h.address == r.address and
+            _same_name(h.name, r.name) and _same_name(h.target, r.target):
+            ret true
+        end
+    end
+    ret false
+end
+
+func _find_record(held: Vector<Record>, name: Vector<str>, rtype: int): int:
+    repeat held.Len() in i:
+        if held.Get(i).rtype == rtype and _same_name(held.Get(i).name, name):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _take(held &: Vector<Record>, p &: Packet):
+    repeat p.records.Len() in i:
+        mut r := p.records.Get(i)
+        wanted := r.rtype == dns.TypePTR or r.rtype == TypeSRV or r.rtype == dns.TypeTXT or
+            r.rtype == dns.TypeA
+        if wanted and r.ttl > 0 and held.Len() < _MAX_HELD and not _known(held, r):
+            held.Push(r)
+        else:
+            _free_record(r)
+        end
+    end
+    p.records.Clear()
+end
+
+func _collect(held: Vector<Record>, kind: str, wanted: Vector<str>): Vector<Service>:
+    mut out := Vector {} as Vector<Service>
+    each h in held:
+        if h.rtype != dns.TypePTR or h.target.Len() < 2 or not _same_name(h.name, wanted):
+            continue
+        end
+        at := _find_record(held, h.target, TypeSRV)
+        if at < 0 or out.Len() >= _MAX_FOUND:
+            continue
+        end
+        srv := held.Get(at)
+        mut s := Service {
+            name = str.Clone(h.target.Get(0)),
+            kind = str.Clone(kind),
+            host = _dotted(srv.target),
+            port = srv.port
+        }
+        box := _find_record(held, srv.target, dns.TypeA)
+        if box >= 0:
+            s.address = str.Clone(held.Get(box).address)
+        end
+        note := _find_record(held, h.target, dns.TypeTXT)
+        if note >= 0:
+            each v in held.Get(note).text:
+                s.text.Push(v)
+            end
+        end
+        out.Push(s)
+    end
+    ret out
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می‌شود"
+pub func IsSupported(): bool:
+    ret _has_sockets() and not SALAM_OS_WASM
+end
+
+@en "FreeServices"
+@fa "آزادسازی خدمت‌ها"
+pub func FreeServices(list &: Vector<Service>):
+    repeat list.Len() in i:
+        mut s := list.Get(i)
+        mem.Free(s.name as void*)
+        mem.Free(s.kind as void*)
+        mem.Free(s.host as void*)
+        if s.address.Len() > 0:
+            mem.Free(s.address as void*)
+        end
+        s.text.Free()
+    end
+    list.Free()
+end
+
+@en "Find"
+@fa "یافتن"
+pub func Find(kind: str, wait_ms: int, config: Config): Vector<Service> throw:
+    mut wanted := _local_name(kind)
+    defer dnswire.FreeLabels(wanted)
+    sock := rawsock.BindShared(config.interface, 0)
+    if not rawsock.Ok(sock) or not _prepare(sock, config, false):
+        rawsock.Close(sock)
+        throw Error.New(ErrorKind.Unavailable, "no socket for the local network").Wrap("mdns")
+    end
+    defer rawsock.Close(sock)
+    try _ask(sock, config, wanted, dns.TypePTR)
+    mut held := Vector {} as Vector<Record>
+    buf := mem.Allocate(_MAX_PACKET as u64)
+    defer mem.Free(buf)
+    start := time.MonoMillis()
+    mut seen := 0
+    mut asked := 0
+    mut left := wait_ms
+    until left > 0 and rawsock.WaitReadable(sock, left):
+        mut host := ""
+        mut port := 0
+        n := rawsock.RecvFromBytes(sock, buf, _MAX_PACKET, host, port)
+        _free_host(host)
+        if n > 0 and port == config.port:
+            try:
+                mut p := try Decode(buf, n)
+                if p.response:
+                    _take(held, p)
+                end
+                FreePacket(p)
+            catch e:
+                e.Release()
+            end
+            repeat held.Len() in i:
+                h := held.Get(i)
+                if asked < _MAX_FOUND and i >= seen and h.rtype == dns.TypePTR and
+                    _same_name(h.name, wanted) and _find_record(held, h.target, TypeSRV) < 0:
+                    _ask_again(sock, config, h.target)
+                    asked++
+                end
+            end
+            seen = held.Len()
+        end
+        left = wait_ms - ((time.MonoMillis() - start) as int)
+    end
+    out := _collect(held, kind, wanted)
+    repeat held.Len() in i:
+        mut h := held.Get(i)
+        _free_record(h)
+    end
+    held.Free()
+    ret out
+end

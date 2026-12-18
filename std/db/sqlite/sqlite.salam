@@ -43,8 +43,14 @@ extern:
     func sqlite3_changes(db: void*): int
     func sqlite3_total_changes(db: void*): int
     func sqlite3_errmsg(db: void*): str
+    func sqlite3_errcode(db: void*): int
+    func sqlite3_db_handle(stmt: void*): void*
+    func sqlite3_busy_timeout(db: void*, ms: int): int
     func sqlite3_libversion(): str
 end
+
+const _BUSY_MS := 5000
+mut _open_error := ""
 
 @en "Database"
 @fa "پایگاه داده"
@@ -63,7 +69,21 @@ pub struct Database:
 
     @en "Ping"
     @fa "پینگ"
-    pub func Ping(): bool: ret this.handle != null end
+    pub func Ping(): bool:
+        if this.handle == null:
+            ret false
+        end
+        ret sqlite3_exec(this.handle, "SELECT 1", null, null, null) == 0
+    end
+
+    @en "SetBusyTimeout"
+    @fa "تنظیم زمان انتظار"
+    pub func SetBusyTimeout(ms: int): int:
+        if this.handle == null:
+            ret -1
+        end
+        ret sqlite3_busy_timeout(this.handle, ms)
+    end
 
     @en "Exec"
     @fa "اجرا"
@@ -122,7 +142,7 @@ pub struct Database:
     @fa "خطا"
     pub func Error(): str:
         if this.handle == null:
-            ret "no database"
+            ret _open_failure()
         end
         ret str.Clone(sqlite3_errmsg(this.handle))
     end
@@ -159,6 +179,16 @@ pub struct Rows:
             ret false
         end
         ret sqlite3_step(this.handle) == 100
+    end
+
+    @en "Failed"
+    @fa "ناموفق"
+    pub func Failed(): bool:
+        if this.handle == null:
+            ret false
+        end
+        rc := sqlite3_errcode(sqlite3_db_handle(this.handle))
+        ret rc != 0 and rc != 100 and rc != 101
     end
 
     @en "ColumnCount"
@@ -313,6 +343,13 @@ pub struct Txn:
     end
 end
 
+func _open_failure(): str:
+    if _open_error == "":
+        ret "no database"
+    end
+    ret str.Clone(_open_error)
+end
+
 @en "Conn"
 @fa "اتصال"
 pub func Conn(d: Database): dyn db.Connection:
@@ -339,11 +376,25 @@ pub func Open(path: str): Database:
         p = ":memory:"
     end
     mut db := null as void*
-    sqlite3_open(p, db)
-    if db == null:
+    rc := sqlite3_open(p, db)
+    if rc != 0:
+        if db != null:
+            _open_error = str.Clone(sqlite3_errmsg(db))
+            sqlite3_close(db)
+        else:
+            _open_error = "out of memory"
+        end
         ret Database { handle = null }
     end
+    _open_error = ""
+    sqlite3_busy_timeout(db, _BUSY_MS)
     ret Database { handle = db }
+end
+
+@en "SetBusyTimeout"
+@fa "تنظیم زمان انتظار"
+pub func SetBusyTimeout(db: Database, ms: int): int:
+    ret db.SetBusyTimeout(ms)
 end
 
 @en "Ok"
@@ -377,7 +428,7 @@ end
 @fa "خطا"
 pub func Error(db: Database): str:
     if db.handle == null:
-        ret "no database"
+        ret _open_failure()
     end
     ret str.Clone(sqlite3_errmsg(db.handle))
 end
@@ -460,6 +511,12 @@ pub func Next(rows: Rows): bool:
         ret false
     end
     ret sqlite3_step(rows.handle) == 100
+end
+
+@en "Failed"
+@fa "ناموفق"
+pub func Failed(rows: Rows): bool:
+    ret rows.Failed()
 end
 
 @en "Reset"

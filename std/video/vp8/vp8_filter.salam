@@ -1,0 +1,167 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package vp8
+
+func _vp8_abs(v: int): int:
+    ret v < 0 ? -v : v
+end
+
+func _vp8_sclip(v: int, lo: int, hi: int): int:
+    ret v < lo ? lo : (v > hi ? hi : v)
+end
+
+func _vp8_simple(pl: u8*, p: int, step: int, along: int, limit: int):
+    repeat 16 in i:
+        q := p + i * along
+        p1 := pl[q - 2 * step] as int
+        p0 := pl[q - step] as int
+        q0 := pl[q] as int
+        q1 := pl[q + step] as int
+        if 4 * _vp8_abs(p0 - q0) + _vp8_abs(p1 - q1) <= 2 * limit + 1:
+            a := 3 * (q0 - p0) + _vp8_sclip(p1 - q1, -128, 127)
+            pl[q - step] = _vp8_byte(p0 + _vp8_sclip((a + 3) >> 3, -16, 15))
+            pl[q] = _vp8_byte(q0 - _vp8_sclip((a + 4) >> 3, -16, 15))
+        end
+    end
+end
+
+func _vp8_loop(
+    pl: u8*, p: int, step: int, along: int, size: int, limit: int, it: int, hev: int, six: bool
+):
+    s2 := 2 * step
+    s3 := 3 * step
+    most := 2 * limit + 1
+    repeat size in i:
+        q := p + i * along
+        p1 := pl[q - s2] as int
+        p0 := pl[q - step] as int
+        q0 := pl[q] as int
+        q1 := pl[q + step] as int
+        if 4 * _vp8_abs(p0 - q0) + _vp8_abs(p1 - q1) > most:
+            continue
+        end
+        p3 := pl[q - 2 * s2] as int
+        p2 := pl[q - s3] as int
+        q2 := pl[q + s2] as int
+        q3 := pl[q + s3] as int
+        dp := _vp8_abs(p1 - p0)
+        dq := _vp8_abs(q1 - q0)
+        if dp > it or dq > it or _vp8_abs(p3 - p2) > it or _vp8_abs(p2 - p1) > it or
+            _vp8_abs(q3 - q2) > it or _vp8_abs(q2 - q1) > it:
+            continue
+        end
+        if dp > hev or dq > hev:
+            a := 3 * (q0 - p0) + _vp8_sclip(p1 - q1, -128, 127)
+            pl[q - step] = _vp8_byte(p0 + _vp8_sclip((a + 3) >> 3, -16, 15))
+            pl[q] = _vp8_byte(q0 - _vp8_sclip((a + 4) >> 3, -16, 15))
+        else six:
+            a := _vp8_sclip(3 * (q0 - p0) + _vp8_sclip(p1 - q1, -128, 127), -128, 127)
+            a1 := (27 * a + 63) >> 7
+            a2 := (18 * a + 63) >> 7
+            a3 := (9 * a + 63) >> 7
+            pl[q - s3] = _vp8_byte(p2 + a3)
+            pl[q - s2] = _vp8_byte(p1 + a2)
+            pl[q - step] = _vp8_byte(p0 + a1)
+            pl[q] = _vp8_byte(q0 - a1)
+            pl[q + step] = _vp8_byte(q1 - a2)
+            pl[q + s2] = _vp8_byte(q2 - a3)
+        else:
+            a := 3 * (q0 - p0)
+            a1 := _vp8_sclip((a + 4) >> 3, -16, 15)
+            a3 := (a1 + 1) >> 1
+            pl[q - s2] = _vp8_byte(p1 + a3)
+            pl[q - step] = _vp8_byte(p0 + _vp8_sclip((a + 3) >> 3, -16, 15))
+            pl[q] = _vp8_byte(q0 - a1)
+            pl[q + step] = _vp8_byte(q1 - a3)
+        end
+    end
+end
+
+func _vp8_plane_edge(
+    pl: u8*, p: int, st: int, size: int, limit: int, it: int, hev: int, down: bool, six: bool
+):
+    if down:
+        _vp8_loop(pl, p, st, 1, size, limit, it, hev, six)
+    else:
+        _vp8_loop(pl, p, 1, st, size, limit, it, hev, six)
+    end
+end
+
+func _vp8_filter_mb(st &: _Vp8State, mx: int, my: int, level: int, inner: bool):
+    mut it := level
+    if st.sharp > 0:
+        it >>= (st.sharp > 4 ? 2 : 1)
+        it = it > 9 - st.sharp ? 9 - st.sharp : it
+    end
+    if it < 1:
+        it = 1
+    end
+    limit := 2 * level + it
+    pl := st.frame
+    ys := st.ys
+    yp := st.yat + my * 16 * ys + mx * 16
+    if st.simple:
+        repeat 2 in way:
+            step := way == 0 ? 1 : ys
+            along := way == 0 ? ys : 1
+            if (way == 0 ? mx : my) > 0:
+                _vp8_simple(pl, yp, step, along, limit + 4)
+            end
+            if inner:
+                repeat 3 in k:
+                    _vp8_simple(pl, yp + 4 * (k + 1) * step, step, along, limit)
+                end
+            end
+        end
+        ret
+    end
+    mut hev := level >= 40 ? 2 : (level >= 15 ? 1 : 0)
+    if not st.key:
+        hev = level >= 40 ? 3 : (level >= 20 ? 2 : hev)
+    end
+    cs := st.cs
+    cp := my * 8 * cs + mx * 8
+    up := st.uat + cp
+    vp := st.vat + cp
+    repeat 2 in way:
+        down := way == 1
+        if (down ? my : mx) > 0:
+            _vp8_plane_edge(pl, yp, ys, 16, limit + 4, it, hev, down, true)
+            _vp8_plane_edge(pl, up, cs, 8, limit + 4, it, hev, down, true)
+            _vp8_plane_edge(pl, vp, cs, 8, limit + 4, it, hev, down, true)
+        end
+        if inner:
+            repeat 3 in k:
+                off := 4 * (k + 1)
+                _vp8_plane_edge(
+                    pl, yp + off * (down ? ys : 1), ys, 16, limit, it, hev, down, false
+                )
+            end
+            _vp8_plane_edge(pl, up + 4 * (down ? cs : 1), cs, 8, limit, it, hev, down, false)
+            _vp8_plane_edge(pl, vp + 4 * (down ? cs : 1), cs, 8, limit, it, hev, down, false)
+        end
+    end
+end
+
+func _vp8_filter_frame(st &: _Vp8State):
+    repeat st.mbh in my:
+        repeat st.mbw in mx:
+            f := st.filter[my * st.mbw + mx] as int
+            level := f & 127
+            if level > 0:
+                _vp8_filter_mb(st, mx, my, level, f > 127)
+            end
+        end
+    end
+end

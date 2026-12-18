@@ -1,0 +1,195 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import mem
+import net.udp
+import net.webrtc.channel
+import net.webrtc.sctp
+import time
+import tls
+
+struct End:
+    pub sock: udp.Socket = udp.Socket {}
+    pub port: int = 0
+    pub secure: tls.Dtls = tls.Dtls {}
+    pub link: channel.Channels = channel.Channels {}
+    pub started: bool = false
+
+    pub func Free():
+        this.link.Free()
+        this.secure.Free()
+        udp.Close(this.sock)
+    end
+end
+
+func post(e &: End):
+    mut one := e.secure.Poll()
+    until one.Len() > 0:
+        udp.SendBytes(e.sock, "127.0.0.1", e.port, one.data as void*, one.Len())
+        one.Free()
+        one = e.secure.Poll()
+    end
+    one.Free()
+end
+
+func push(e &: End) throw:
+    mut one := e.link.Poll()
+    until one.Len() > 0:
+        try e.secure.Send(one)
+        one.Free()
+        one = e.link.Poll()
+    end
+end
+
+func turn(e &: End, buf &: Vector<u8>) throw:
+    mut host := ""
+    mut port := 0
+    n := udp.ReceiveBytes(e.sock, buf.data as void*, 2048, host, port)
+    now := time.MonoMillis()
+    if n > 0:
+        mut dg := Vector {} as Vector<u8>
+        repeat n in i:
+            dg.Push(buf.Get(i))
+        end
+        try e.secure.Feed(dg, now)
+        dg.Free()
+        mem.Free(host as void*)
+    end
+    try e.secure.Tick(now)
+    if e.secure.Ready() and not e.started:
+        e.started = true
+        try e.link.Connect(now)
+    end
+    if e.started:
+        mut plain := e.secure.Read()
+        until plain.Len() > 0:
+            e.link.Feed(plain, now)
+            plain.Free()
+            plain = e.secure.Read()
+        end
+        plain.Free()
+        e.link.Tick(now)
+        try push(e)
+    end
+    post(e)
+end
+
+func pattern(n: int, mark: int): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    repeat n in i:
+        out.Push(((i * 13 + mark) % 256) as u8)
+    end
+    ret out
+end
+
+func same(a: Vector<u8>, b: Vector<u8>): bool:
+    if a.Len() != b.Len():
+        ret false
+    end
+    repeat a.Len() in i:
+        if a.Get(i) != b.Get(i):
+            ret false
+        end
+    end
+    ret true
+end
+
+func take(e &: End, kind: channel.EventKind, want: Vector<u8>): bool:
+    mut one := e.link.Read(time.MonoMillis())
+    good := one.kind == kind and same(one.data, want)
+    if one.kind != channel.EventKind.Nothing:
+        one.Free()
+    end
+    ret good
+end
+
+func talk(id: tls.Identity) throw:
+    mut mark := id.Fingerprint()
+    mut profiles := Vector {} as Vector<int>
+    profiles.Push(tls.SRTP_AEAD_AES_128_GCM)
+    mut a := End { sock = udp.BindOn("127.0.0.1", 0) }
+    mut b := End { sock = udp.BindOn("127.0.0.1", 0) }
+    a.port = udp.Port(b.sock)
+    b.port = udp.Port(a.sock)
+    udp.SetTimeout(a.sock, 2)
+    udp.SetTimeout(b.sock, 2)
+    a.secure = try tls.NewDtlsClient(id, mark, profiles, time.MonoMillis())
+    b.secure = try tls.NewDtlsServer(id, mark, profiles)
+    a.link = try channel.NewChannels(channel.Settings { client = true })
+    b.link = try channel.NewChannels(channel.Settings { client = false })
+    mut buf := Vector {} as Vector<u8>
+    buf.Zeros(2048)
+    ends := time.MonoMillis() + (60000 as i64)
+    chat := try a.link.Open(channel.Channel { label = "chat" }, time.MonoMillis())
+    file := try b.link.Open(channel.Channel { label = "file", ordered = false }, time.MonoMillis())
+    mut none := Vector {} as Vector<u8>
+    mut opened := 0
+    post(a)
+    until time.MonoMillis() < ends and opened < 4:
+        try turn(a, buf)
+        try turn(b, buf)
+        opened += take(a, channel.EventKind.Opened, none) ? 1 : 0
+        opened += take(b, channel.EventKind.Opened, none) ? 1 : 0
+    end
+    c := try b.link.Info(chat)
+    f := try a.link.Info(file)
+    println "opened", opened, chat, c.label, file, f.label, f.ordered
+    mut there := pattern(60000, 1)
+    mut back := pattern(5, 60)
+    try a.link.SendBytes(chat, there, time.MonoMillis())
+    try b.link.SendText(file, "<IVcp", time.MonoMillis())
+    mut got_there := false
+    mut got_back := false
+    until time.MonoMillis() < ends and not (got_there and got_back):
+        try turn(a, buf)
+        try turn(b, buf)
+        got_there = got_there or take(b, channel.EventKind.Bytes, there)
+        got_back = got_back or take(a, channel.EventKind.Text, back)
+    end
+    println "delivered", got_there, got_back
+    a.link.Close(chat, time.MonoMillis())
+    mut closed := 0
+    until time.MonoMillis() < ends and closed < 2:
+        try turn(a, buf)
+        try turn(b, buf)
+        closed += take(a, channel.EventKind.Closed, none) ? 1 : 0
+        closed += take(b, channel.EventKind.Closed, none) ? 1 : 0
+    end
+    println "closed", closed, a.link.StateOf(chat), a.link.StateOf(file)
+    a.link.Shutdown(time.MonoMillis())
+    until time.MonoMillis() < ends and
+        (a.link.Status() != sctp.State.Closed or b.link.Status() != sctp.State.Closed):
+        try push(a)
+        try turn(a, buf)
+        try turn(b, buf)
+    end
+    println "ended", a.link.Status(), b.link.Status()
+    none.Free()
+    there.Free()
+    back.Free()
+    buf.Free()
+    a.Free()
+    b.Free()
+    profiles.Free()
+    mark.Free()
+end
+
+func main:
+    try:
+        mut id := try tls.SelfSigned("peer", 30)
+        try talk(id)
+        id.Free()
+    catch e:
+        println "failed", e.kind, e.message
+    end
+end

@@ -1,6 +1,8 @@
 /* haptic: vibration patterns and predefined effects (see docs/design/DEVICE_APIS.md).
  * Core Haptics is linked only when the app plays patterns (SALAM_HOST_HAPTICS). */
 
+#include "salam_host_ios.h"
+
 #if SALAM_HOST_HAPTICS
 #import <CoreHaptics/CoreHaptics.h>
 

@@ -1,5 +1,8 @@
-/* nfc: NDEF tags through CoreNFC. Messages cross as hex. See docs/design/DEVICE_APIS.md. */
-#if SALAM_HOST_NFC
+/* nfc: NDEF tags through CoreNFC. Messages cross as hex. The simulator has no CoreNFC. See docs/design/DEVICE_APIS.md. */
+
+#include "salam_host_ios.h"
+
+#if SALAM_HOST_NFC && !TARGET_OS_SIMULATOR
 #import <CoreNFC/CoreNFC.h>
 
 #define NFC_EVENT 150

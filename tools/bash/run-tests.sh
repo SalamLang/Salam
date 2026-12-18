@@ -1409,6 +1409,7 @@ if want ui && [ "$HOST_OS" = linux ]; then
     case "$HOST_ARCH:$LANGS" in
     x64:*en*)
         add_job script "ui/en/web_build_time" "tools/bash/test-web-build-time.sh" "en" "tests/en/ui/web_build_time.out"
+        add_job script "ui/en/web_output_dir" "tools/bash/test-web-output-dir.sh" "en" "tests/en/ui/web_output_dir.out"
         ;;
     esac
 fi

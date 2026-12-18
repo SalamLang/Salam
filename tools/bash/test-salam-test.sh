@@ -942,7 +942,7 @@ for b in native c vm tree; do
 done
 step test panic --format=json
 printf 'import testing\n\nfunc main:\n    testing.AssertEq(1, 2)\nend\n' >prog/silent_test.salam
-printf 'import os\nimport testing\n\nfunc main:\n    testing.AssertEq(1, 2)\n    os.Exit(0)\nend\n' >prog/exits_test.salam
+printf 'import os\nimport testing\n\nfunc stop():\n    os.Exit(0)\nend\n\nfunc main:\n    testing.AssertEq(1, 2)\n    stop()\nend\n' >prog/exits_test.salam
 printf 'import testing\n\nfunc main:\n    repeat 256 in i:\n        testing.AssertEq(i, -1)\n    end\n    ret testing.Summary()\nend\n' >prog/wraps_test.salam
 printf 'import testing\n\nfunc main:\n    testing.AssertEq(1, 2)\n    testing.Reset()\n    testing.AssertEq(2, 2)\nend\n' >prog/reset_test.salam
 printf '// EXPECT-EXIT: 1\nimport testing\n\nfunc main:\n    testing.AssertEq(1, 2)\n    ret testing.Summary()\nend\n' >prog/wanted_test.salam
@@ -953,7 +953,9 @@ for b in native c vm tree; do
         step test "prog/${f}_test.salam" "--backend=$b"
     done
 done
-step test prog/wraps_test.salam --format=json
+step test prog/silent_test.salam --format=json
+"$salam" test prog/wraps_test.salam >/dev/null 2>&1
+echo "256 failures: exit $?"
 step test prog/reset_test.salam prog/wanted_test.salam prog/golden.salam --no-parallel
 step run prog/silent_test.salam
 cd "$work" || exit 1

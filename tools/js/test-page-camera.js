@@ -217,6 +217,16 @@ const watch = () => {
     );
     await page.click("#clear");
     check("clears", (await pixel(page, "preview", 0.25, 0.5))[3] === 0);
+    check(
+      "gives the picture memory back",
+      (await page.evaluate(() => document.getElementById("preview").width)) <
+        640,
+    );
+    check(
+      "keeps its size when cleared",
+      String(await box(page, "preview")) === "1280,200",
+      await box(page, "preview"),
+    );
 
     await page.click("#front");
     check("opens again", await enough(page, 2), await text(page, "state"));

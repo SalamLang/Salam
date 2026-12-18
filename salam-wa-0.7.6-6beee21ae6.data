@@ -179048,6 +179048,7 @@ mut _dk_jobs := HashMap {} as HashMap<int, i64>
 mut _dk_info_cache := HashMap {} as HashMap<str, str>
 mut _dk_app := ""
 mut _dk_asked_location := false
+mut _dk_asked_watch := false
 mut _dk_asked_photo := false
 struct _DkJob:
 pub id: int = 0
@@ -179315,6 +179316,43 @@ end
 func _os_location(): Location:
 ret Location {}
 end
+func _os_watch_supported(): bool:
+ret false
+end
+func _os_watch_start(_accuracy: int, _min_distance: f64, _min_interval_ms: int): bool:
+_dk_asked_watch = true
+ret false
+end
+func _os_watch_stop(): bool:
+ret false
+end
+func _os_watch_state(): int:
+ret _dk_asked_watch ? 3 : 0
+end
+func _os_watch_seq(): int:
+ret 0
+end
+func _os_watch_fix(): Location:
+ret Location {}
+end
+func _os_heading_supported(): bool:
+ret false
+end
+func _os_heading_start(_min_degrees: f64): bool:
+ret false
+end
+func _os_heading_stop(): bool:
+ret false
+end
+func _os_heading_running(): bool:
+ret false
+end
+func _os_heading_seq(): int:
+ret 0
+end
+func _os_heading(): CompassHeading:
+ret CompassHeading {}
+end
 func _os_photo_request(_camera: bool): bool:
 _dk_asked_photo = true
 ret false
@@ -179348,12 +179386,23 @@ end
 @fa "دستگاه"
 package device
 import conv
+import math
 import str
 mut _hook := (): ret end
 mut _hook_set := false
 mut _url_hook := (_url: str): ret end
 mut _url_hook_set := false
 mut _listeners := Vector {} as Vector<func ()>
+mut _watch_hook := (_fix: Location): ret end
+mut _watch_hook_set := false
+mut _watch_seen := 0
+mut _watch_fix := Location {}
+mut _watch_min_distance := 0.0
+mut _watch_min_interval := 0
+mut _heading_hook := (_h: CompassHeading): ret end
+mut _heading_hook_set := false
+mut _heading_seen := 0
+mut _heading_last := CompassHeading {}
 mut _watch_ms := Vector {} as Vector<int>
 mut _watch_ready := Vector {} as Vector<func () bool>
 @en "Permission"
@@ -179422,6 +179471,51 @@ pub longitude: f64 = 0.0
 @en "accuracy"
 @fa "دقت"
 pub accuracy: f64 = 0.0
+@en "altitude"
+@fa "ارتفاع"
+pub altitude: f64 = 0.0
+@en "altitude_accuracy"
+@fa "دقت ارتفاع"
+pub altitude_accuracy: f64 = -1.0
+@en "speed"
+@fa "سرعت"
+pub speed: f64 = -1.0
+@en "bearing"
+@fa "جهت حرکت"
+pub bearing: f64 = -1.0
+@en "timestamp"
+@fa "زمان"
+pub timestamp: i64 = 0
+@en "provider"
+@fa "منبع"
+pub provider: str = ""
+end
+@en "LocationAccuracy"
+@fa "دقت‌مکان"
+pub enum LocationAccuracy:
+@en "High"
+@fa "زیاد"
+High, @en "Balanced"
+@fa "متوسط"
+Balanced, @en "Low"
+@fa "کم"
+Low
+end
+@en "CompassHeading"
+@fa "خوانش‌قطب‌نما"
+pub struct CompassHeading:
+@en "magnetic"
+@fa "مغناطیسی"
+pub magnetic: f64 = -1.0
+@en "true_north"
+@fa "شمال جغرافیایی"
+pub true_north: f64 = -1.0
+@en "accuracy"
+@fa "دقت"
+pub accuracy: f64 = -1.0
+@en "timestamp"
+@fa "زمان"
+pub timestamp: i64 = 0
 end
 @en "HapticKind"
 @fa "نوع لرزش"
@@ -179527,6 +179621,53 @@ pub signal: int = 0
 @en "paired"
 @fa "جفت شده"
 pub paired: bool = false
+end
+func _provider_name(code: int): str:
+ret match code:
+1: "gps" end
+2: "network" end
+3: "fused" end
+4: "passive" end
+else: "" end
+end
+end
+func _watch_accept(fix: Location): bool:
+if _watch_fix.timestamp == 0:
+ret true
+end
+if _watch_min_interval > 0 and fix.timestamp - _watch_fix.timestamp < _watch_min_interval as i64:
+ret false
+end
+if _watch_min_distance > 0.0 and DistanceBetween(_watch_fix, fix) < _watch_min_distance:
+ret false
+end
+ret true
+end
+func _watch_poll():
+seq := _os_watch_seq()
+if seq == _watch_seen:
+ret
+end
+_watch_seen = seq
+fix := _os_watch_fix()
+if not _watch_accept(fix):
+ret
+end
+_watch_fix = fix
+if _watch_hook_set:
+_watch_hook(fix)
+end
+end
+func _heading_poll():
+seq := _os_heading_seq()
+if seq == _heading_seen:
+ret
+end
+_heading_seen = seq
+_heading_last = _os_heading()
+if _heading_hook_set:
+_heading_hook(_heading_last)
+end
 end
 func _perm_name(p: Permission): str:
 ret match p:
@@ -179859,6 +180000,8 @@ end
 @en "Notify"
 @fa "آگاه کردن"
 pub func Notify():
+_watch_poll()
+_heading_poll()
 if _hook_set:
 _hook()
 end
@@ -179929,6 +180072,123 @@ end
 @fa "آخرین مکان"
 pub func LastLocation(): Location:
 ret _os_location()
+end
+@en "CanWatchLocation"
+@fa "قابل پاییدن مکان"
+pub func CanWatchLocation(): bool:
+ret _os_watch_supported()
+end
+@en "WatchLocation"
+@fa "پاییدن مکان"
+pub func WatchLocation(accuracy: LocationAccuracy, min_distance_m: f64, min_interval_ms: int): bool:
+code := match accuracy:
+LocationAccuracy.High: 0 end
+LocationAccuracy.Balanced: 1 end
+else: 2 end
+end
+_watch_min_distance = min_distance_m < 0.0 ? 0.0 : min_distance_m
+_watch_min_interval = min_interval_ms < 0 ? 0 : min_interval_ms
+_watch_fix = Location {}
+_watch_seen = _os_watch_seq()
+ret _os_watch_start(code, _watch_min_distance, _watch_min_interval)
+end
+@en "StopWatch"
+@fa "توقف پاییدن مکان"
+pub func StopWatch(): bool:
+stopped := _os_watch_stop()
+_watch_seen = _os_watch_seq()
+ret stopped
+end
+@en "IsWatching"
+@fa "در حال پاییدن مکان"
+pub func IsWatching(): bool:
+s := _os_watch_state()
+ret s == 1 or s == 2
+end
+@en "WatchStatus"
+@fa "وضعیت پاییدن مکان"
+pub func WatchStatus(): LocationState:
+ret match _os_watch_state():
+1: LocationState.Pending end
+2: LocationState.Ready end
+3: LocationState.Failed end
+else: LocationState.Idle end
+end
+end
+@en "WatchedLocation"
+@fa "مکان پاییده شده"
+pub func WatchedLocation(): Location:
+_watch_poll()
+ret _watch_fix
+end
+@en "OnLocation"
+@fa "هنگام تغییر مکان"
+pub func OnLocation(hook: func (Location)):
+_watch_hook = hook
+_watch_hook_set = true
+end
+@en "DistanceBetween"
+@fa "فاصله دو مکان"
+pub func DistanceBetween(a: Location, b: Location): f64:
+lat1 := math.Radians(a.latitude)
+lat2 := math.Radians(b.latitude)
+dlat := lat2 - lat1
+dlon := math.Radians(b.longitude - a.longitude)
+sa := math.Sin(dlat / 2.0)
+so := math.Sin(dlon / 2.0)
+sum := sa * sa + math.Cos(lat1) * math.Cos(lat2) * so * so
+h := sum > 1.0 ? 1.0 : sum
+ret 2.0 * 6371008.8 * math.Atan2(math.Sqrt(h), math.Sqrt(1.0 - h))
+end
+@en "BearingBetween"
+@fa "سمت دو مکان"
+pub func BearingBetween(a: Location, b: Location): f64:
+lat1 := math.Radians(a.latitude)
+lat2 := math.Radians(b.latitude)
+dlon := math.Radians(b.longitude - a.longitude)
+y := math.Sin(dlon) * math.Cos(lat2)
+x := math.Cos(lat1) * math.Sin(lat2) - math.Sin(lat1) * math.Cos(lat2) * math.Cos(dlon)
+deg := math.Mod(math.Degrees(math.Atan2(y, x)) + 360.0, 360.0)
+ret deg
+end
+@en "CanWatchHeading"
+@fa "قابل پاییدن جهت"
+pub func CanWatchHeading(): bool:
+ret _os_heading_supported()
+end
+@en "WatchHeading"
+@fa "پاییدن جهت"
+pub func WatchHeading(min_degrees: f64): bool:
+_heading_seen = _os_heading_seq()
+if not _os_heading_start(min_degrees < 0.0 ? 0.0 : min_degrees):
+ret false
+end
+_heading_last = CompassHeading {}
+ret true
+end
+@en "StopHeading"
+@fa "توقف پاییدن جهت"
+pub func StopHeading(): bool:
+stopped := _os_heading_stop()
+_heading_seen = _os_heading_seq()
+ret stopped
+end
+@en "IsWatchingHeading"
+@fa "در حال پاییدن جهت"
+pub func IsWatchingHeading(): bool:
+ret _os_heading_running()
+end
+@en "Heading"
+@fa "جهت قطب نما"
+pub func Heading(): CompassHeading:
+_heading_poll()
+ret _heading_last
+end
+@en "OnHeading"
+@fa "هنگام تغییر جهت"
+pub func OnHeading(hook: func (CompassHeading)):
+_heading_hook = hook
+_heading_hook_set = true
 end
 @en "PickPhoto"
 @fa "برگزیدن عکس"
@@ -180787,6 +181047,13 @@ func salam_host_photo_state(): int
 func salam_host_photo_path(): str
 func salam_host_location_request(): int
 func salam_host_location_get(out: f64*): int
+func salam_host_location_watch(accuracy: int, min_distance: f64, min_interval_ms: int): int
+func salam_host_location_unwatch(): int
+func salam_host_location_fix_get(out: f64*): int
+func salam_host_heading_available(): int
+func salam_host_heading_watch(min_degrees: f64): int
+func salam_host_heading_unwatch(): int
+func salam_host_heading_get(out: f64*): int
 func salam_host_perm_state(name: str): int
 func salam_host_perm_request(name: str): int
 func salam_host_haptic(kind: int): int
@@ -180811,6 +181078,8 @@ func salam_host_bt_scanning(): int
 func salam_host_bt_devices(): str
 end
 mut _loc_buf := null as f64*
+mut _watch_buf := null as f64*
+mut _heading_buf := null as f64*
 if SALAM_OS_ANDROID:
 func _os_platform(): str:
 ret "android"
@@ -180904,6 +181173,71 @@ end
 func _os_location(): Location:
 _s := _os_location_state()
 ret Location { latitude = _loc_buf[0], longitude = _loc_buf[1], accuracy = _loc_buf[2] }
+end
+func _os_watch_read(): int:
+if _watch_buf == null:
+_watch_buf = mem.AllocateZeroed(80 as u64) as f64*
+end
+ret salam_host_location_fix_get(_watch_buf)
+end
+func _os_watch_supported(): bool:
+ret true
+end
+func _os_watch_start(accuracy: int, min_distance: f64, min_interval_ms: int): bool:
+ret salam_host_location_watch(accuracy, min_distance, min_interval_ms) != 0
+end
+func _os_watch_stop(): bool:
+ret salam_host_location_unwatch() != 0
+end
+func _os_watch_state(): int:
+ret _os_watch_read()
+end
+func _os_watch_seq(): int:
+_s := _os_watch_read()
+ret _watch_buf[0] as int
+end
+func _os_watch_fix(): Location:
+ret Location {
+latitude = _watch_buf[1],
+longitude = _watch_buf[2],
+accuracy = _watch_buf[3],
+altitude = _watch_buf[4],
+altitude_accuracy = _watch_buf[5],
+speed = _watch_buf[6],
+bearing = _watch_buf[7],
+timestamp = _watch_buf[8] as i64,
+provider = _provider_name(_watch_buf[9] as int)
+}
+end
+func _os_heading_read(): int:
+if _heading_buf == null:
+_heading_buf = mem.AllocateZeroed(40 as u64) as f64*
+end
+ret salam_host_heading_get(_heading_buf)
+end
+func _os_heading_supported(): bool:
+ret salam_host_heading_available() != 0
+end
+func _os_heading_start(min_degrees: f64): bool:
+ret salam_host_heading_watch(min_degrees) != 0
+end
+func _os_heading_stop(): bool:
+ret salam_host_heading_unwatch() != 0
+end
+func _os_heading_running(): bool:
+ret _os_heading_read() != 0
+end
+func _os_heading_seq(): int:
+_s := _os_heading_read()
+ret _heading_buf[0] as int
+end
+func _os_heading(): CompassHeading:
+ret CompassHeading {
+magnetic = _heading_buf[1],
+true_north = _heading_buf[2],
+accuracy = _heading_buf[3],
+timestamp = _heading_buf[4] as i64
+}
 end
 func _os_photo_request(camera: bool): bool:
 ret salam_host_photo_request(camera ? 1 : 0) != 0
@@ -181019,6 +181353,42 @@ end
 func _os_location(): Location:
 ret Location {}
 end
+func _os_watch_supported(): bool:
+ret false
+end
+func _os_watch_start(_accuracy: int, _min_distance: f64, _min_interval_ms: int): bool:
+ret false
+end
+func _os_watch_stop(): bool:
+ret false
+end
+func _os_watch_state(): int:
+ret 0
+end
+func _os_watch_seq(): int:
+ret 0
+end
+func _os_watch_fix(): Location:
+ret Location {}
+end
+func _os_heading_supported(): bool:
+ret false
+end
+func _os_heading_start(_min_degrees: f64): bool:
+ret false
+end
+func _os_heading_stop(): bool:
+ret false
+end
+func _os_heading_running(): bool:
+ret false
+end
+func _os_heading_seq(): int:
+ret 0
+end
+func _os_heading(): CompassHeading:
+ret CompassHeading {}
+end
 func _os_photo_request(_camera: bool): bool:
 ret false
 end
@@ -181078,6 +181448,133 @@ func salam_web_secure_delete(key: str): bool
 func salam_web_auth_available(): bool
 func salam_web_auth_request(reason: str): bool
 func salam_web_auth_state(): int
+func salam_js_window(): i64
+func salam_js_global(name: str): i64
+func salam_js_obj0(): i64
+func salam_js_is_nullish(value: i64): bool
+func salam_js_get_prop(obj: i64, name: str): i64
+func salam_js_get_num(obj: i64, name: str): f64
+func salam_js_to_num(value: i64): f64
+func salam_js_to_str(value: i64): str
+func salam_js_get_bool(obj: i64, name: str): bool
+func salam_js_set_prop(obj: i64, name: str, ...)
+func salam_js_call(obj: i64, method: str, ...): i64
+func salam_js_date_now(): f64
+end
+mut _web_watch_id := 0 as i64
+mut _web_watch_state := 0
+mut _web_watch_seq := 0
+mut _web_watch_fix := Location {}
+mut _web_heading_on := false
+mut _web_heading_added := false
+mut _web_heading_asked := 0
+mut _web_heading_min := 0.0
+mut _web_heading_seq := 0
+mut _web_heading := CompassHeading {}
+mut _web_heading_fn := (_e: i64): ret end
+func _web_geo(): i64:
+nav := salam_js_global("navigator")
+if salam_js_is_nullish(nav):
+ret nav
+end
+ret salam_js_get_prop(nav, "geolocation")
+end
+func _web_changed():
+Notify()
+win := salam_js_window()
+if not salam_js_is_nullish(salam_js_get_prop(win, "__salam_invalidate")):
+_r := salam_js_call(win, "__salam_invalidate")
+end
+end
+func _web_or(obj: i64, name: str, unknown: f64): f64:
+v := salam_js_get_prop(obj, name)
+if salam_js_is_nullish(v):
+ret unknown
+end
+n := salam_js_to_num(v)
+if n != n:
+ret unknown
+end
+ret n
+end
+func _web_position(found: i64):
+if _web_watch_state == 0:
+ret
+end
+c := salam_js_get_prop(found, "coords")
+_web_watch_fix = Location {
+latitude = salam_js_get_num(c, "latitude"),
+longitude = salam_js_get_num(c, "longitude"),
+accuracy = _web_or(c, "accuracy", 0.0),
+altitude = _web_or(c, "altitude", 0.0),
+altitude_accuracy = _web_or(c, "altitudeAccuracy", -1.0),
+speed = _web_or(c, "speed", -1.0),
+bearing = _web_or(c, "heading", -1.0),
+timestamp = salam_js_get_num(found, "timestamp") as i64,
+provider = ""
+}
+_web_watch_state = 2
+_web_watch_seq++
+_web_changed()
+end
+func _web_position_failed(err: i64):
+if _web_watch_state == 0:
+ret
+end
+if salam_js_get_num(err, "code") != 1.0:
+ret
+end
+_ok := _os_watch_stop()
+_web_watch_state = 3
+_web_changed()
+end
+func _web_turn(a: f64, b: f64): f64:
+mut d := a - b
+if d < 0.0:
+d = -d
+end
+if d > 180.0:
+ret 360.0 - d
+end
+ret d
+end
+func _web_heading_refused(asked: int):
+if asked != _web_heading_asked or not _os_heading_stop():
+ret
+end
+_web_changed()
+end
+func _web_orientation(ev: i64):
+if not _web_heading_on:
+ret
+end
+mut magnetic := -1.0
+mut accuracy := -1.0
+compass := _web_or(ev, "webkitCompassHeading", -1.0)
+if compass >= 0.0:
+magnetic = compass
+accuracy = _web_or(ev, "webkitCompassAccuracy", -1.0)
+else:
+alpha := _web_or(ev, "alpha", -1.0)
+if alpha < 0.0 or not salam_js_get_bool(ev, "absolute"):
+ret
+end
+magnetic = 360.0 - alpha
+if magnetic >= 360.0:
+magnetic -= 360.0
+end
+end
+if _web_heading.magnetic >= 0.0 and _web_turn(magnetic, _web_heading.magnetic) < _web_heading_min:
+ret
+end
+_web_heading = CompassHeading {
+magnetic = magnetic,
+true_north = -1.0,
+accuracy = accuracy,
+timestamp = salam_js_date_now() as i64
+}
+_web_heading_seq++
+_web_changed()
 end
 func _os_platform(): str:
 ret "web"
@@ -181183,6 +181680,101 @@ latitude = salam_web_location(0),
 longitude = salam_web_location(1),
 accuracy = salam_web_location(2)
 }
+end
+func _os_watch_supported(): bool:
+geo := _web_geo()
+ret not salam_js_is_nullish(geo)
+end
+func _os_watch_start(accuracy: int, _min_distance: f64, _min_interval_ms: int): bool:
+geo := _web_geo()
+if salam_js_is_nullish(geo):
+_web_watch_state = 3
+ret false
+end
+_ok := _os_watch_stop()
+opts := salam_js_obj0()
+salam_js_set_prop(opts, "enableHighAccuracy", accuracy == 0)
+salam_js_set_prop(opts, "maximumAge", accuracy == 2 ? 60000 : 0)
+_web_watch_state = 1
+_web_watch_id = salam_js_call(geo, "watchPosition", (found: i64): _web_position(found) end, (err: i64): _web_position_failed(err) end, opts)
+ret true
+end
+func _os_watch_stop(): bool:
+if _web_watch_state == 0 or _web_watch_state == 3:
+ret false
+end
+geo := _web_geo()
+if not salam_js_is_nullish(geo):
+_r := salam_js_call(geo, "clearWatch", _web_watch_id)
+end
+_web_watch_state = 0
+ret true
+end
+func _os_watch_state(): int:
+ret _web_watch_state
+end
+func _os_watch_seq(): int:
+ret _web_watch_seq
+end
+func _os_watch_fix(): Location:
+ret _web_watch_fix
+end
+func _os_heading_supported(): bool:
+ret not salam_js_is_nullish(salam_js_global("DeviceOrientationEvent"))
+end
+func _os_heading_start(min_degrees: f64): bool:
+doe := salam_js_global("DeviceOrientationEvent")
+if salam_js_is_nullish(doe):
+ret false
+end
+_web_heading_asked++
+turn := _web_heading_asked
+if not salam_js_is_nullish(salam_js_get_prop(doe, "requestPermission")):
+asked := salam_js_call(doe, "requestPermission")
+_t := salam_js_call(
+asked,
+"then",
+(v: i64):
+if salam_js_to_str(v) != "granted":
+_web_heading_refused(turn)
+end
+end,
+(_e: i64): _web_heading_refused(turn) end
+)
+end
+_web_heading_min = min_degrees
+_web_heading = CompassHeading {}
+if not _web_heading_added:
+_web_heading_fn = (ev: i64): _web_orientation(ev) end
+win := salam_js_window()
+_a := salam_js_call(win, "addEventListener", "deviceorientationabsolute", _web_heading_fn)
+_b := salam_js_call(win, "addEventListener", "deviceorientation", _web_heading_fn)
+_web_heading_added = true
+end
+_web_heading_on = true
+ret true
+end
+func _os_heading_stop(): bool:
+if not _web_heading_on:
+ret false
+end
+_web_heading_on = false
+if _web_heading_added:
+win := salam_js_window()
+_a := salam_js_call(win, "removeEventListener", "deviceorientationabsolute", _web_heading_fn)
+_b := salam_js_call(win, "removeEventListener", "deviceorientation", _web_heading_fn)
+_web_heading_added = false
+end
+ret true
+end
+func _os_heading_running(): bool:
+ret _web_heading_on
+end
+func _os_heading_seq(): int:
+ret _web_heading_seq
+end
+func _os_heading(): CompassHeading:
+ret _web_heading
 end
 func _os_photo_request(camera: bool): bool:
 salam_web_listen((): Notify() end)
@@ -308742,7 +309334,7 @@ function str_Chars(s) {
 std/mem/mem.salam0
 1
 01
-512
+712
 mem_HDR_SIZE25
 const mem_HDR_SIZE = 8n;
 14
@@ -308757,8 +309349,14 @@ let mem__md_live = 0n;
 12
 mem__md_peak23
 let mem__md_peak = 0n;
+14
+mem__bm_allocs25
+let mem__bm_allocs = 0n;
+13
+mem__bm_bytes24
+let mem__bm_bytes = 0n;
 2
-3912
+4012
 mem_Allocate75
 function mem_Allocate(size) {
     return new Uint8Array(__sal_hn(size));
@@ -308853,6 +309451,11 @@ function mem_AllocateArray(count, size) {
 14
 mem_AllocCount45
 function mem_AllocCount() {
+    return 0n;
+}
+14
+mem_AllocBytes45
+function mem_AllocBytes() {
     return 0n;
 }
 13
@@ -327970,11 +328573,12 @@ function __salc_color_2e__GcArgs_310897441(o) {
 27
 std/gui/device/device.salam19
 std/core/core.salam1
-319
-std/conv/conv.salam17
+419
+std/conv/conv.salam19
+std/math/math.salam17
 std/str/str.salam17
-std/mem/mem.salam1
-712
+std/mem/mem.salam2
+2812
 device__hook42
 let device__hook = () => {
     return;
@@ -327993,17 +328597,91 @@ let device__url_hook_set = false;
 17
 device__listeners28
 let device__listeners = [];
+18
+device__watch_hook52
+let device__watch_hook = (_fix) => {
+    return;
+};
+22
+device__watch_hook_set36
+let device__watch_hook_set = false;
+18
+device__watch_seen28
+let device__watch_seen = 0;
+17
+device__watch_fix158
+let device__watch_fix = { latitude: 0, longitude: 0, accuracy: 0, altitude: 0, altitude__accuracy: -1, speed: -1, bearing: -1, timestamp: 0n, provider: "" };
+26
+device__watch_min_distance36
+let device__watch_min_distance = 0;
+26
+device__watch_min_interval36
+let device__watch_min_interval = 0;
+20
+device__heading_hook52
+let device__heading_hook = (_h) => {
+    return;
+};
+24
+device__heading_hook_set38
+let device__heading_hook_set = false;
+20
+device__heading_seen30
+let device__heading_seen = 0;
+20
+device__heading_last91
+let device__heading_last = { magnetic: -1, true__north: -1, accuracy: -1, timestamp: 0n };
 16
 device__watch_ms27
 let device__watch_ms = [];
 19
 device__watch_ready30
 let device__watch_ready = [];
+20
+device__web_watch_id31
+let device__web_watch_id = 0n;
+23
+device__web_watch_state33
+let device__web_watch_state = 0;
+21
+device__web_watch_seq31
+let device__web_watch_seq = 0;
+21
+device__web_watch_fix162
+let device__web_watch_fix = { latitude: 0, longitude: 0, accuracy: 0, altitude: 0, altitude__accuracy: -1, speed: -1, bearing: -1, timestamp: 0n, provider: "" };
+22
+device__web_heading_on36
+let device__web_heading_on = false;
+25
+device__web_heading_added39
+let device__web_heading_added = false;
+25
+device__web_heading_asked35
+let device__web_heading_asked = 0;
+23
+device__web_heading_min33
+let device__web_heading_min = 0;
+23
+device__web_heading_seq33
+let device__web_heading_seq = 0;
+19
+device__web_heading90
+let device__web_heading = { magnetic: -1, true__north: -1, accuracy: -1, timestamp: 0n };
+22
+device__web_heading_fn54
+let device__web_heading_fn = (_e) => {
+    return;
+};
 3
-10615
-__salz_Location86
+14815
+__salz_Location176
 function __salz_Location() {
-    return { latitude: 0, longitude: 0, accuracy: 0 };
+    return { latitude: 0, longitude: 0, accuracy: 0, altitude: 0, altitude__accuracy: -1, speed: -1, bearing: -1, timestamp: 0n, provider: "" };
+}
+21
+__salz_CompassHeading112
+function __salz_CompassHeading() {
+    return { magnetic: -1, true__north: -1, accuracy: -1, timestamp: 0n };
 }
 14
 __salz_Contact77
@@ -328015,20 +328693,83 @@ __salz_BluetoothDevice97
 function __salz_BluetoothDevice() {
     return { name: "", id: "", signal: 0, paired: false };
 }
+21
+device__provider_name325
+function device__provider_name(code) {
+    return (() => {
+const __msubj1 = code;
+if ((__msubj1 === 1)) {
+    return "gps";
+} else if ((__msubj1 === 2)) {
+    return "network";
+} else if ((__msubj1 === 3)) {
+    return "fused";
+} else if ((__msubj1 === 4)) {
+    return "passive";
+} else if (true) {
+    return "";
+}
+})();
+}
+20
+device__watch_accept501
+function device__watch_accept(fix) {
+    fix = __salc_device_2eLocation_489675932(fix);
+    if ((device__watch_fix.timestamp === 0n)) {
+        return true;
+    }
+    if (device__watch_min_interval > 0 && (__sal_o64(fix.timestamp - device__watch_fix.timestamp, 1) < BigInt(device__watch_min_interval))) {
+        return false;
+    }
+    if (device__watch_min_distance > 0 && device_DistanceBetween(device__watch_fix, fix) < device__watch_min_distance) {
+        return false;
+    }
+    return true;
+}
+18
+device__watch_poll434
+function device__watch_poll() {
+    let seq = device__os_watch_seq();
+    if (seq === device__watch_seen) {
+        return;
+    }
+    device__watch_seen = seq;
+    let fix = __salc_device_2eLocation_489675932(device__os_watch_fix());
+    if (!device__watch_accept(fix)) {
+        return;
+    }
+    device__watch_fix = __salc_device_2eLocation_489675932(fix);
+    if (device__watch_hook_set) {
+        device__watch_hook(fix);
+    }
+}
+20
+device__heading_poll356
+function device__heading_poll() {
+    let seq = device__os_heading_seq();
+    if (seq === device__heading_seen) {
+        return;
+    }
+    device__heading_seen = seq;
+    device__heading_last = __salc_device_2eCompassHeading_1339673319(device__os_heading());
+    if (device__heading_hook_set) {
+        device__heading_hook(device__heading_last);
+    }
+}
 17
 device__perm_name393
 function device__perm_name(p) {
     return (() => {
-const __msubj1 = p;
-if ((__msubj1 === 0)) {
+const __msubj2 = p;
+if ((__msubj2 === 0)) {
     return "camera";
-} else if ((__msubj1 === 1)) {
+} else if ((__msubj2 === 1)) {
     return "microphone";
-} else if ((__msubj1 === 2)) {
+} else if ((__msubj2 === 2)) {
     return "location";
-} else if ((__msubj1 === 4)) {
+} else if ((__msubj2 === 4)) {
     return "contacts";
-} else if ((__msubj1 === 5)) {
+} else if ((__msubj2 === 5)) {
     return "bluetooth";
 } else if (true) {
     return "notifications";
@@ -328073,12 +328814,12 @@ function device_Vibrate(ms) {
 device_Haptic284
 function device_Haptic(kind) {
     let code = (() => {
-const __msubj2 = kind;
-if ((__msubj2 === 0)) {
+const __msubj3 = kind;
+if ((__msubj3 === 0)) {
     return 0;
-} else if ((__msubj2 === 1)) {
+} else if ((__msubj3 === 1)) {
     return 1;
-} else if ((__msubj2 === 2)) {
+} else if ((__msubj3 === 2)) {
     return 2;
 } else if (true) {
     return 3;
@@ -328203,14 +328944,14 @@ function device_IsCharging() {
 device_Network303
 function device_Network() {
     return (() => {
-const __msubj3 = device__os_network();
-if ((__msubj3 === 1)) {
+const __msubj4 = device__os_network();
+if ((__msubj4 === 1)) {
     return 1;
-} else if ((__msubj3 === 2)) {
+} else if ((__msubj4 === 2)) {
     return 2;
-} else if ((__msubj3 === 3)) {
+} else if ((__msubj4 === 3)) {
     return 3;
-} else if ((__msubj3 === 4)) {
+} else if ((__msubj4 === 4)) {
     return 4;
 } else if (true) {
     return 0;
@@ -328226,10 +328967,10 @@ function device_KeepAwake(enabled) {
 device_LockOrientation249
 function device_LockOrientation(o) {
     let code = (() => {
-const __msubj4 = o;
-if ((__msubj4 === 1)) {
+const __msubj5 = o;
+if ((__msubj5 === 1)) {
     return 1;
-} else if ((__msubj4 === 2)) {
+} else if ((__msubj5 === 2)) {
     return 2;
 } else if (true) {
     return 0;
@@ -328246,10 +328987,10 @@ function device_Immersive(enabled) {
 device_SetBarStyle253
 function device_SetBarStyle(style) {
     let code = (() => {
-const __msubj5 = style;
-if ((__msubj5 === 1)) {
+const __msubj6 = style;
+if ((__msubj6 === 1)) {
     return 1;
-} else if ((__msubj5 === 2)) {
+} else if ((__msubj6 === 2)) {
     return 2;
 } else if (true) {
     return 0;
@@ -328291,12 +329032,12 @@ function device_Authenticate(reason) {
 device_AuthStatus263
 function device_AuthStatus() {
     return (() => {
-const __msubj6 = salam_web_auth_state();
-if ((__msubj6 === 1)) {
+const __msubj7 = salam_web_auth_state();
+if ((__msubj7 === 1)) {
     return 1;
-} else if ((__msubj6 === 2)) {
+} else if ((__msubj7 === 2)) {
     return 2;
-} else if ((__msubj6 === 3)) {
+} else if ((__msubj7 === 3)) {
     return 3;
 } else if (true) {
     return 0;
@@ -328384,8 +329125,10 @@ function device_OpenSettings() {
     return device__os_open_settings();
 }
 13
-device_Notify389
+device_Notify443
 function device_Notify() {
+    device__watch_poll();
+    device__heading_poll();
     if (device__hook_set) {
         device__hook();
     }
@@ -328404,10 +329147,10 @@ function device_Notify() {
 device_CheckPermission245
 function device_CheckPermission(p) {
     return (() => {
-const __msubj7 = device__os_perm_state(device__perm_name(p));
-if ((__msubj7 === 1)) {
+const __msubj8 = device__os_perm_state(device__perm_name(p));
+if ((__msubj8 === 1)) {
     return 1;
-} else if ((__msubj7 === 2)) {
+} else if ((__msubj8 === 2)) {
     return 2;
 } else if (true) {
     return 0;
@@ -328452,12 +329195,12 @@ function device_RequestLocation() {
 device_LocationStatus271
 function device_LocationStatus() {
     return (() => {
-const __msubj8 = salam_web_location_state();
-if ((__msubj8 === 1)) {
+const __msubj9 = salam_web_location_state();
+if ((__msubj9 === 1)) {
     return 1;
-} else if ((__msubj8 === 2)) {
+} else if ((__msubj9 === 2)) {
     return 2;
-} else if ((__msubj8 === 3)) {
+} else if ((__msubj9 === 3)) {
     return 3;
 } else if (true) {
     return 0;
@@ -328468,6 +329211,138 @@ if ((__msubj8 === 1)) {
 device_LastLocation69
 function device_LastLocation() {
     return device__os_location();
+}
+23
+device_CanWatchLocation80
+function device_CanWatchLocation() {
+    return device__os_watch_supported();
+}
+20
+device_WatchLocation709
+function device_WatchLocation(accuracy, min_distance_m, min_interval_ms) {
+    let code = (() => {
+const __msubj10 = accuracy;
+if ((__msubj10 === 0)) {
+    return 0;
+} else if ((__msubj10 === 1)) {
+    return 1;
+} else if (true) {
+    return 2;
+}
+})();
+    device__watch_min_distance = min_distance_m < 0 ? 0 : min_distance_m;
+    device__watch_min_interval = min_interval_ms < 0 ? 0 : min_interval_ms;
+    device__watch_fix = { latitude: 0, longitude: 0, accuracy: 0, altitude: 0, altitude__accuracy: -1, speed: -1, bearing: -1, timestamp: 0n, provider: "" };
+    device__watch_seen = device__os_watch_seq();
+    return device__os_watch_start(code, device__watch_min_distance, device__watch_min_interval);
+}
+16
+device_StopWatch144
+function device_StopWatch() {
+    let stopped = device__os_watch_stop();
+    device__watch_seen = device__os_watch_seq();
+    return stopped;
+}
+17
+device_IsWatching102
+function device_IsWatching() {
+    let s = device__os_watch_state();
+    return s === 1 || s === 2;
+}
+18
+device_WatchStatus270
+function device_WatchStatus() {
+    return (() => {
+const __msubj11 = device__os_watch_state();
+if ((__msubj11 === 1)) {
+    return 1;
+} else if ((__msubj11 === 2)) {
+    return 2;
+} else if ((__msubj11 === 3)) {
+    return 3;
+} else if (true) {
+    return 0;
+}
+})();
+}
+22
+device_WatchedLocation94
+function device_WatchedLocation() {
+    device__watch_poll();
+    return device__watch_fix;
+}
+17
+device_OnLocation103
+function device_OnLocation(hook) {
+    device__watch_hook = hook;
+    device__watch_hook_set = true;
+}
+22
+device_DistanceBetween499
+function device_DistanceBetween(a, b) {
+    a = __salc_device_2eLocation_489675932(a);
+    b = __salc_device_2eLocation_489675932(b);
+    let lat1 = math_Radians(a.latitude);
+    let lat2 = math_Radians(b.latitude);
+    let dlat = lat2 - lat1;
+    let dlon = math_Radians(b.longitude - a.longitude);
+    let sa = sin(dlat / 2);
+    let so = sin(dlon / 2);
+    let sum = sa * sa + cos(lat1) * cos(lat2) * so * so;
+    let h = sum > 1 ? 1 : sum;
+    return 12742017.6 * atan2(sqrt(h), sqrt(1 - h));
+}
+21
+device_BearingBetween453
+function device_BearingBetween(a, b) {
+    a = __salc_device_2eLocation_489675932(a);
+    b = __salc_device_2eLocation_489675932(b);
+    let lat1 = math_Radians(a.latitude);
+    let lat2 = math_Radians(b.latitude);
+    let dlon = math_Radians(b.longitude - a.longitude);
+    let y = sin(dlon) * cos(lat2);
+    let x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dlon);
+    let deg = fmod(math_Degrees(atan2(y, x)) + 360, 360);
+    return deg;
+}
+22
+device_CanWatchHeading81
+function device_CanWatchHeading() {
+    return device__os_heading_supported();
+}
+19
+device_WatchHeading307
+function device_WatchHeading(min_degrees) {
+    device__heading_seen = device__os_heading_seq();
+    if (!device__os_heading_start(min_degrees < 0 ? 0 : min_degrees)) {
+        return false;
+    }
+    device__heading_last = { magnetic: -1, true__north: -1, accuracy: -1, timestamp: 0n };
+    return true;
+}
+18
+device_StopHeading152
+function device_StopHeading() {
+    let stopped = device__os_heading_stop();
+    device__heading_seen = device__os_heading_seq();
+    return stopped;
+}
+24
+device_IsWatchingHeading81
+function device_IsWatchingHeading() {
+    return device__os_heading_running();
+}
+14
+device_Heading91
+function device_Heading() {
+    device__heading_poll();
+    return device__heading_last;
+}
+16
+device_OnHeading106
+function device_OnHeading(hook) {
+    device__heading_hook = hook;
+    device__heading_hook_set = true;
 }
 16
 device_PickPhoto76
@@ -328480,15 +329355,15 @@ function device_TakePhoto() {
     return device__os_photo_request(true);
 }
 18
-device_PhotoStatus265
+device_PhotoStatus269
 function device_PhotoStatus() {
     return (() => {
-const __msubj9 = salam_web_photo_state();
-if ((__msubj9 === 1)) {
+const __msubj12 = salam_web_photo_state();
+if ((__msubj12 === 1)) {
     return 1;
-} else if ((__msubj9 === 2)) {
+} else if ((__msubj12 === 2)) {
     return 2;
-} else if ((__msubj9 === 3)) {
+} else if ((__msubj12 === 3)) {
     return 3;
 } else if (true) {
     return 0;
@@ -328517,20 +329392,20 @@ function device_Contacts() {
         }
         fields, undefined;
     }
-    const __retv10 = out;
+    const __retv13 = out;
     records, undefined;
-    return __retv10;
+    return __retv13;
 }
 22
 device_BluetoothStatus271
 function device_BluetoothStatus() {
     return (() => {
-const __msubj11 = device__os_bt_state();
-if ((__msubj11 === 1)) {
+const __msubj14 = device__os_bt_state();
+if ((__msubj14 === 1)) {
     return 1;
-} else if ((__msubj11 === 2)) {
+} else if ((__msubj14 === 2)) {
     return 2;
-} else if ((__msubj11 === 3)) {
+} else if ((__msubj14 === 3)) {
     return 3;
 } else if (true) {
     return 0;
@@ -328575,9 +329450,114 @@ function device_BluetoothDevices() {
         }
         fields, undefined;
     }
-    const __retv12 = out;
+    const __retv15 = out;
     records, undefined;
-    return __retv12;
+    return __retv15;
+}
+15
+device__web_geo224
+function device__web_geo() {
+    let nav = __sal_hb(globalThis["navigator"]);
+    if ((__sal_hn(nav) === null || __sal_hn(nav) === undefined)) {
+        return nav;
+    }
+    return __sal_hb(__sal_hn(nav)["geolocation"]);
+}
+19
+device__web_changed312
+function device__web_changed() {
+    device_Notify();
+    let win = __sal_hb(window);
+    if (!(__sal_hn(__sal_hb(__sal_hn(win)["__salam_invalidate"])) === null || __sal_hn(__sal_hb(__sal_hn(win)["__salam_invalidate"])) === undefined)) {
+        let _r = __sal_hb(__sal_hn(win)["__salam_invalidate"]());
+    }
+}
+14
+device__web_or280
+function device__web_or(obj, name, unknown) {
+    let v = __sal_hb(__sal_hn(obj)[name]);
+    if ((__sal_hn(v) === null || __sal_hn(v) === undefined)) {
+        return unknown;
+    }
+    let n = Number(__sal_hn(v));
+    if (n !== n) {
+        return unknown;
+    }
+    return n;
+}
+20
+device__web_position728
+function device__web_position(found) {
+    if (device__web_watch_state === 0) {
+        return;
+    }
+    let c = __sal_hb(__sal_hn(found)["coords"]);
+    device__web_watch_fix = { latitude: Number(__sal_hn(c)["latitude"] || 0), longitude: Number(__sal_hn(c)["longitude"] || 0), accuracy: device__web_or(c, "accuracy", 0), altitude: device__web_or(c, "altitude", 0), altitude__accuracy: device__web_or(c, "altitudeAccuracy", -1), speed: device__web_or(c, "speed", -1), bearing: device__web_or(c, "heading", -1), timestamp: __sal_wff(Number(__sal_hn(found)["timestamp"] || 0), 0, 64), provider: "" };
+    device__web_watch_state = 2;
+    device__web_watch_seq = __sal_o32(device__web_watch_seq + 1);
+    device__web_changed();
+}
+27
+device__web_position_failed282
+function device__web_position_failed(err) {
+    if (device__web_watch_state === 0) {
+        return;
+    }
+    if (Number(__sal_hn(err)["code"] || 0) !== 1) {
+        return;
+    }
+    let _ok = device__os_watch_stop();
+    device__web_watch_state = 3;
+    device__web_changed();
+}
+16
+device__web_turn157
+function device__web_turn(a, b) {
+    let d = a - b;
+    if (d < 0) {
+        d = -d;
+    }
+    if (d > 180) {
+        return 360 - d;
+    }
+    return d;
+}
+27
+device__web_heading_refused174
+function device__web_heading_refused(asked) {
+    if (asked !== device__web_heading_asked || !device__os_heading_stop()) {
+        return;
+    }
+    device__web_changed();
+}
+23
+device__web_orientation970
+function device__web_orientation(ev) {
+    if (!device__web_heading_on) {
+        return;
+    }
+    let magnetic = -1;
+    let accuracy = -1;
+    let compass = device__web_or(ev, "webkitCompassHeading", -1);
+    if (compass >= 0) {
+        magnetic = compass;
+        accuracy = device__web_or(ev, "webkitCompassAccuracy", -1);
+    } else {
+        let alpha = device__web_or(ev, "alpha", -1);
+        if (alpha < 0 || !!!(__sal_hn(ev)["absolute"])) {
+            return;
+        }
+        magnetic = 360 - alpha;
+        if (magnetic >= 360) {
+            magnetic -= 360;
+        }
+    }
+    if (device__web_heading.magnetic >= 0 && device__web_turn(magnetic, device__web_heading.magnetic) < device__web_heading_min) {
+        return;
+    }
+    device__web_heading = { magnetic: magnetic, true__north: -1, accuracy: accuracy, timestamp: __sal_wff(Date.now(), 0, 64) };
+    device__web_heading_seq = __sal_o32(device__web_heading_seq + 1);
+    device__web_changed();
 }
 19
 device__os_platform53
@@ -328613,12 +329593,12 @@ function device__os_haptic(kind) {
 device__os_path311
 function device__os_path(kind) {
     let name = (() => {
-const __msubj13 = kind;
-if ((__msubj13 === 0)) {
+const __msubj16 = kind;
+if ((__msubj16 === 0)) {
     return "data";
-} else if ((__msubj13 === 1)) {
+} else if ((__msubj16 === 1)) {
     return "cache";
-} else if ((__msubj13 === 2)) {
+} else if ((__msubj16 === 2)) {
     return "documents";
 } else if (true) {
     return "tmp";
@@ -328738,9 +329718,123 @@ function device__os_location_state() {
     return salam_web_location_state();
 }
 19
-device__os_location150
+device__os_location240
 function device__os_location() {
-    return { latitude: salam_web_location(0), longitude: salam_web_location(1), accuracy: salam_web_location(2) };
+    return { latitude: salam_web_location(0), longitude: salam_web_location(1), accuracy: salam_web_location(2), altitude: 0, altitude__accuracy: -1, speed: -1, bearing: -1, timestamp: 0n, provider: "" };
+}
+26
+device__os_watch_supported144
+function device__os_watch_supported() {
+    let geo = device__web_geo();
+    return !(__sal_hn(geo) === null || __sal_hn(geo) === undefined);
+}
+22
+device__os_watch_start652
+function device__os_watch_start(accuracy, _min_distance, _min_interval_ms) {
+    let geo = device__web_geo();
+    if ((__sal_hn(geo) === null || __sal_hn(geo) === undefined)) {
+        device__web_watch_state = 3;
+        return false;
+    }
+    let _ok = device__os_watch_stop();
+    let opts = __sal_hb({});
+    __sal_hn(opts)["enableHighAccuracy"] = accuracy === 0;
+    __sal_hn(opts)["maximumAge"] = accuracy === 2 ? 60000 : 0;
+    device__web_watch_state = 1;
+    device__web_watch_id = __sal_hb(__sal_hn(geo)["watchPosition"]((found) => device__web_position(found), (err) => device__web_position_failed(err), __sal_hn(opts)));
+    return true;
+}
+21
+device__os_watch_stop384
+function device__os_watch_stop() {
+    if (device__web_watch_state === 0 || device__web_watch_state === 3) {
+        return false;
+    }
+    let geo = device__web_geo();
+    if (!(__sal_hn(geo) === null || __sal_hn(geo) === undefined)) {
+        let _r = __sal_hb(__sal_hn(geo)["clearWatch"](__sal_hn(device__web_watch_id)));
+    }
+    device__web_watch_state = 0;
+    return true;
+}
+22
+device__os_watch_state74
+function device__os_watch_state() {
+    return device__web_watch_state;
+}
+20
+device__os_watch_seq70
+function device__os_watch_seq() {
+    return device__web_watch_seq;
+}
+20
+device__os_watch_fix70
+function device__os_watch_fix() {
+    return device__web_watch_fix;
+}
+28
+device__os_heading_supported199
+function device__os_heading_supported() {
+    return !(__sal_hn(__sal_hb(globalThis["DeviceOrientationEvent"])) === null || __sal_hn(__sal_hb(globalThis["DeviceOrientationEvent"])) === undefined);
+}
+24
+device__os_heading_start1380
+function device__os_heading_start(min_degrees) {
+    let doe = __sal_hb(globalThis["DeviceOrientationEvent"]);
+    if ((__sal_hn(doe) === null || __sal_hn(doe) === undefined)) {
+        return false;
+    }
+    device__web_heading_asked = __sal_o32(device__web_heading_asked + 1);
+    let turn = device__web_heading_asked;
+    if (!(__sal_hn(__sal_hb(__sal_hn(doe)["requestPermission"])) === null || __sal_hn(__sal_hb(__sal_hn(doe)["requestPermission"])) === undefined)) {
+        let asked = __sal_hb(__sal_hn(doe)["requestPermission"]());
+        let _t = __sal_hb(__sal_hn(asked)["then"]((v) => {
+            if (String(__sal_hn(v)) !== "granted") {
+                device__web_heading_refused(turn);
+            }
+        }, (_e) => device__web_heading_refused(turn)));
+    }
+    device__web_heading_min = min_degrees;
+    device__web_heading = { magnetic: -1, true__north: -1, accuracy: -1, timestamp: 0n };
+    if (!device__web_heading_added) {
+        device__web_heading_fn = (ev) => device__web_orientation(ev);
+        let win = __sal_hb(window);
+        let _a = __sal_hb(__sal_hn(win)["addEventListener"]("deviceorientationabsolute", device__web_heading_fn));
+        let _b = __sal_hb(__sal_hn(win)["addEventListener"]("deviceorientation", device__web_heading_fn));
+        device__web_heading_added = true;
+    }
+    device__web_heading_on = true;
+    return true;
+}
+23
+device__os_heading_stop505
+function device__os_heading_stop() {
+    if (!device__web_heading_on) {
+        return false;
+    }
+    device__web_heading_on = false;
+    if (device__web_heading_added) {
+        let win = __sal_hb(window);
+        let _a = __sal_hb(__sal_hn(win)["removeEventListener"]("deviceorientationabsolute", device__web_heading_fn));
+        let _b = __sal_hb(__sal_hn(win)["removeEventListener"]("deviceorientation", device__web_heading_fn));
+        device__web_heading_added = false;
+    }
+    return true;
+}
+26
+device__os_heading_running77
+function device__os_heading_running() {
+    return device__web_heading_on;
+}
+22
+device__os_heading_seq74
+function device__os_heading_seq() {
+    return device__web_heading_seq;
+}
+18
+device__os_heading66
+function device__os_heading() {
+    return device__web_heading;
 }
 24
 device__os_photo_request135
@@ -328787,6 +329881,16 @@ function device__os_bt_scanning() {
 device__os_bt_devices52
 function device__os_bt_devices() {
     return "";
+}
+34
+__salc_device_2eLocation_489675932280
+function __salc_device_2eLocation_489675932(o) {
+    return { latitude: o.latitude, longitude: o.longitude, accuracy: o.accuracy, altitude: o.altitude, altitude__accuracy: o.altitude__accuracy, speed: o.speed, bearing: o.bearing, timestamp: o.timestamp, provider: o.provider };
+}
+41
+__salc_device_2eCompassHeading_1339673319169
+function __salc_device_2eCompassHeading_1339673319(o) {
+    return { magnetic: o.magnetic, true__north: o.true__north, accuracy: o.accuracy, timestamp: o.timestamp };
 }
 15
 std/io/io.salam0
@@ -417574,9 +418678,15 @@ mut _md_allocs := 0 as i64
 mut _md_frees := 0 as i64
 mut _md_live := 0 as i64
 mut _md_peak := 0 as i64
+mut _bm_allocs := 0 as i64
+mut _bm_bytes := 0 as i64
 @en "Allocate"
 @fa "تخصیص"
 pub func Allocate(size: u64): void*:
+if defined(SALAM_BENCHMEM):
+_bm_allocs++
+_bm_bytes += size as i64
+end
 if SALAM_MEM_DEBUG:
 total := size + HDR_SIZE
 if total < size: ret null end
@@ -417601,6 +418711,10 @@ if SALAM_MEM_DEBUG:
 if ptr == null:
 ret Allocate(size)
 end
+if defined(SALAM_BENCHMEM):
+_bm_allocs++
+_bm_bytes += size as i64
+end
 orig := ((ptr as u64) - HDR_SIZE) as void*
 old_hdr := orig as i64*
 old_size := old_hdr[0]
@@ -417616,6 +418730,10 @@ _md_peak = _md_live
 end
 ret ((p as u64) + HDR_SIZE) as void*
 else:
+if defined(SALAM_BENCHMEM):
+_bm_allocs++
+_bm_bytes += size as i64
+end
 ret realloc(ptr, size)
 end
 end
@@ -417674,6 +418792,10 @@ Set(p, 0, size)
 end
 ret p
 else:
+if defined(SALAM_BENCHMEM):
+_bm_allocs++
+_bm_bytes += size as i64
+end
 ret calloc(size, 1 as u64)
 end
 end
@@ -417725,8 +418847,21 @@ end
 @en "AllocCount"
 @fa "شمار تخصیص"
 pub func AllocCount(): i64:
+if defined(SALAM_BENCHMEM):
+ret _bm_allocs
+else:
 if SALAM_MEM_DEBUG:
 ret _md_allocs
+else:
+ret 0
+end
+end
+end
+@en "AllocBytes"
+@fa "بایت های تخصیص"
+pub func AllocBytes(): i64:
+if defined(SALAM_BENCHMEM):
+ret _bm_bytes
 else:
 ret 0
 end
@@ -530332,6 +531467,10 @@ mut _li := 0 as i64
 mut _lstart := 0 as i64
 mut _biter := 0 as i64
 mut _breset := false
+mut _ballocs := 0 as i64
+mut _bbytes := 0 as i64
+mut _biter_allocs := 0 as i64
+mut _biter_bytes := 0 as i64
 func drop_strs(v: Vector<str>):
 repeat v.Len() in i:
 mem.Free(v.Get(i) as void*)
@@ -530596,8 +531735,21 @@ name += "-" + conv.FormatInt(k as i64)
 end
 ret name
 end
+func bench_mark():
+if defined(SALAM_BENCHMEM):
+_ballocs = mem.AllocCount()
+_bbytes = mem.AllocBytes()
+end
+end
+func iter_mark():
+if defined(SALAM_BENCHMEM):
+_biter_allocs = mem.AllocCount()
+_biter_bytes = mem.AllocBytes()
+end
+end
 func bench_tick(): bool:
 if _breset:
+iter_mark()
 _biter = time.MonoNanos()
 end
 if _ldone:
@@ -530749,12 +531901,24 @@ tenths := nanos / 100000
 ret conv.FormatInt(tenths / 10) + "." + conv.FormatInt(tenths % 10) + "ms"
 end
 func bench_report(n: i64, elapsed: i64):
+total_allocs := mem.AllocCount() - _ballocs
+total_bytes := mem.AllocBytes() - _bbytes
 tenths := elapsed * 10 / n
 shown := conv.FormatInt(tenths / 10) + "." + conv.FormatInt(tenths % 10)
 if _tformat == 1:
 println "##teamcity[buildStatisticValue key='" + tc_escape(_tname) + " ns/op' value='" + shown + "']"
 end
-println "bench " + _tname + ": " + shown + " ns/op (" + conv.FormatInt(n) + " runs)"
+mut line := "bench " + _tname + ": " + shown + " ns/op (" + conv.FormatInt(n) + " runs)"
+if defined(SALAM_BENCHMEM):
+allocs := total_allocs / n
+bytes := total_bytes / n
+line += ", " + conv.FormatInt(bytes) + " B/op, " + conv.FormatInt(allocs) + " allocs/op"
+if _tformat == 1:
+println "##teamcity[buildStatisticValue key='" + tc_escape(_tname) + " B/op' value='" + conv.FormatInt(bytes) + "']"
+println "##teamcity[buildStatisticValue key='" + tc_escape(_tname) + " allocs/op' value='" + conv.FormatInt(allocs) + "']"
+end
+end
+println line
 end
 @en "Assert"
 @fa "ادعا"
@@ -531040,6 +532204,7 @@ _lon = true
 _ldone = false
 _ln = 1
 _li = 0
+bench_mark()
 _lstart = time.MonoNanos()
 end
 if _li < _ln:
@@ -531055,6 +532220,7 @@ ret false
 end
 _ln = grow_runs(_ln, elapsed)
 _li = 1
+bench_mark()
 _lstart = time.MonoNanos()
 ret true
 end
@@ -531063,16 +532229,27 @@ end
 pub func BenchReset():
 now := time.MonoNanos()
 if _lon:
+bench_mark()
 _lstart = now
 ret
 end
 _breset = true
 if _biter > 0:
 _bstart += now - _biter
+if defined(SALAM_BENCHMEM):
+_ballocs += mem.AllocCount() - _biter_allocs
+_bbytes += mem.AllocBytes() - _biter_bytes
+end
 else:
+if _bi > 1:
+_bn -= _bi - 1
+_bi = 1
+end
 _bstart = now
+bench_mark()
 end
 _biter = now
+iter_mark()
 end
 @en "AssertGolden"
 @fa "ادعای خروجی مرجع"
@@ -531537,6 +532714,7 @@ end
 pub func BenchStart():
 _bn = 1
 _bi = 0
+bench_mark()
 _bstart = time.MonoNanos()
 end
 @en "BenchMore"
@@ -531566,6 +532744,7 @@ end
 end
 _bn = next
 _bi = 1
+bench_mark()
 _bstart = time.MonoNanos()
 ret true
 end

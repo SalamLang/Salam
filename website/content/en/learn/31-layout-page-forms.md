@@ -2,7 +2,7 @@
 title: Forms
 part: Web pages
 summary: Forms and every form control: labels, all the input types, validation, text areas, checkboxes, radio buttons, lists, buttons, output, progress and meters, files, and handling a submit in code
-seo_title: HTML forms in Salam: inputs, labels, validation, buttons and lists | Lesson 29
+seo_title: HTML forms in Salam: inputs, labels, validation, buttons and lists | Salam course
 description: Building forms in Salam's page language: form, label, every input type (text, email, number, date, color, range, file, checkbox, radio and the Jalali date), validation attributes, text area, select, option group, data list, field set, buttons, output, progress and meter, with a live example for each and a reference of every attribute.
 keywords:
 lead: A form is how a page listens. This lesson covers every form element and every input type, the attributes that make the browser check what was typed, and how to read the values in your own code. Each idea has a live example, and the examples that react to the visitor really work in the preview.

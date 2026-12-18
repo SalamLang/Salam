@@ -15,6 +15,10 @@ package vp8
 
 const _VP8_MOST_BYTES := 8388608
 
+const _VP8_LATE := 100
+
+const _VP8_GAP := 3000
+
 @en "PayloadInfo"
 @fa "آگاهی‌بار"
 pub struct PayloadInfo:
@@ -65,20 +69,29 @@ pub struct Joiner:
     @en "expected"
     @fa "شماره بعدی"
     pub expected: int = -1
+    restart: int = -1
+    skipping: bool = false
     @en "Push"
     @fa "افزودن"
     pub func Push(payload: Vector<u8>, sequence: int, timestamp: u32, marker: bool): bool:
         mut info := PayloadInfo {}
         good := _vp8_payload(payload.data, payload.Len(), info)
-        fresh := this.expected < 0
-        ahead := (sequence - this.expected) & 65535
-        if not fresh and ahead > 32767:
+        next := (sequence + 1) & 65535
+        ahead := this.expected < 0 ? 0 : (sequence - this.expected) & 65535
+        if ahead > 65535 - _VP8_LATE:
             ret false
         end
-        this.expected = (sequence + 1) & 65535
-        if not good or (not fresh and ahead > 0):
+        if ahead >= _VP8_GAP and (sequence & 65535) != this.restart:
+            this.restart = next
+            ret false
+        end
+        this.expected = next
+        this.restart = -1
+        empty := payload.Len() == 0
+        if ahead > 0 or not (good or empty):
             this.lost = true
             this.open = false
+            this.skipping = true
         end
         if not good:
             ret false
@@ -90,17 +103,20 @@ pub struct Joiner:
             this.data.Clear()
             this.timestamp = timestamp
             this.open = true
+            this.skipping = false
         else not this.open or timestamp != this.timestamp:
-            if fresh or this.open:
+            if this.open or not this.skipping:
                 this.lost = true
             end
             this.open = false
+            this.skipping = true
             ret false
         end
         size := payload.Len() - info.header
         if this.data.Len() + size > _VP8_MOST_BYTES:
             this.lost = true
             this.open = false
+            this.skipping = true
             ret false
         end
         repeat size in i:
@@ -123,7 +139,10 @@ pub struct Joiner:
     pub func Free():
         this.data.Free()
         this.open = false
+        this.lost = false
+        this.skipping = false
         this.expected = -1
+        this.restart = -1
     end
 end
 

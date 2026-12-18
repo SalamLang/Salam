@@ -35,6 +35,11 @@ not guessable, so verify with tools rather than assuming.
    with a half-space where only one word is allowed (type names, constants,
    loop and `catch` variables, lambda and `extern:` parameters).
 
+6. **Test what you write.** Put `test_` functions with `testing.AssertEq(got,
+want)` in a `name_test.salam` file and run `salam test`; it writes the `main`.
+   `salam_docs` with `testing` covers subtests, errors, crashes, golden files,
+   fuzzing, benchmarks, coverage and every option.
+
 If those tools are not available, the same information is in `std/` (the
 standard library is ordinary Salam source) and `tests/`.
 

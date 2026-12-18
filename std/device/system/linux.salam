@@ -1,0 +1,430 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package system
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import conv
+    import env
+    import gui.device
+    import io
+    import mem
+    import os
+    import os.dbus
+    import sort
+    import str
+    import time
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    const _LOGIND := "org.freedesktop.login1"
+    const _UPOWER := "org.freedesktop.UPower"
+    const _UPOWER_PATH := "/org/freedesktop/UPower"
+    const _UPOWER_BATTERY := "/org/freedesktop/UPower/devices/DisplayDevice"
+    const _PROFILES := "org.freedesktop.UPower.PowerProfiles"
+    const _PROFILES_PATH := "/org/freedesktop/UPower/PowerProfiles"
+    const _UDISKS := "org.freedesktop.UDisks2"
+    const _UDISKS_PATH := "/org/freedesktop/UDisks2"
+    const _OBJECTS := "org.freedesktop.DBus.ObjectManager"
+
+    mut _lx_root := ""
+    mut _lx_bus := dbus.Bus {}
+    mut _lx_on_bus := false
+    mut _lx_sleep := false
+    mut _lx_upower := false
+    mut _lx_disks := false
+    mut _lx_flags := 0
+    mut _lx_watch := 0
+    mut _lx_next := 0 as i64
+
+    func _lx_dir(tail: str): Vector<str>:
+        path := _lx_root + tail
+        ret os.IsDir(path) ? os.ListDir(path) : Vector {} as Vector<str>
+    end
+
+    func _lx_text(tail: str): str:
+        path := _lx_root + tail
+        if not os.Exists(path):
+            ret str.Clone("")
+        end
+        raw := io.ReadFile(path)
+        out := str.Trim(raw)
+        mem.Free(raw as void*)
+        ret out
+    end
+
+    func _lx_number(tail: str, fallback: int): int:
+        text := _lx_text(tail)
+        n := conv.AtoiOr(text, fallback)
+        mem.Free(text as void*)
+        ret n
+    end
+
+    func _lx_follow(sender: str, path: str, iface: str, member: str): bool:
+        try:
+            rule := dbus.SignalRule(sender, path, iface, member)
+            defer mem.Free(rule as void*)
+            try _lx_bus.AddMatch(rule)
+            ret true
+        catch e:
+            e.Release()
+            ret false
+        end
+    end
+
+    func _lx_property(service: str, path: str, iface: str, name: str, found &: bool): dbus.Value:
+        found = false
+        if _lx_on_bus:
+            try:
+                v := try _lx_bus.GetProperty(service, path, iface, name)
+                found = true
+                ret v
+            catch e:
+                e.Release()
+            end
+        end
+        ret dbus.Value {}
+    end
+
+    func _lx_int(service: str, path: str, iface: str, name: str, fallback: int): int:
+        mut found := false
+        mut v := _lx_property(service, path, iface, name, found)
+        mut out := fallback
+        if found and v.IsInteger():
+            out = v.n as int
+        else found and v.sig == "d":
+            out = (v.f + 0.5) as int
+        end
+        dbus.FreeValue(v)
+        ret out
+    end
+
+    func _lx_saver(): bool:
+        mut found := false
+        mut v := _lx_property(_PROFILES, _PROFILES_PATH, _PROFILES, "ActiveProfile", found)
+        out := found and v.sig == "s" and v.s == "power-saver"
+        dbus.FreeValue(v)
+        ret out
+    end
+
+    func _lx_signal(m: dbus.Message):
+        if m.kind != dbus.MessageKind.Signal:
+            ret
+        end
+        if m.Is("org.freedesktop.login1.Manager", "PrepareForSleep"):
+            if m.body.Len() == 1 and m.body.Get(0).sig == "b":
+                _lx_flags |= m.body.Get(0).n != 0 ? _SLEEP : _WAKE
+            end
+        else m.path.StartsWith(_UDISKS_PATH):
+            _lx_flags |= _DRIVES
+        else m.path.StartsWith(_UPOWER_PATH):
+            _lx_flags |= _POWER
+        end
+    end
+
+    func _lx_lost():
+        _lx_bus.Close()
+        _lx_on_bus = false
+        _lx_sleep = false
+        _lx_upower = false
+        _lx_disks = false
+    end
+
+    func _lx_pump():
+        mut left := _lx_on_bus ? 200 : 0
+        until left > 0:
+            left--
+            try:
+                mut m := try _lx_bus.Next(0)
+                if m.kind == dbus.MessageKind.Invalid:
+                    left = 0
+                end
+                _lx_signal(m)
+                dbus.FreeMessage(m)
+            catch e:
+                e.Release()
+                _lx_lost()
+                left = 0
+            end
+        end
+        now := time.MonoMillis()
+        if now >= _lx_next:
+            _lx_next = now + (2000 as i64)
+            _lx_flags |= _THERMAL | _DISPLAYS
+            if not _lx_upower:
+                _lx_flags |= _POWER
+            end
+        end
+    end
+
+    func _lx_connect():
+        try:
+            _lx_bus = try dbus.SystemBus()
+            _lx_bus.timeout_ms = 2000
+            _lx_on_bus = true
+        catch e:
+            e.Release()
+            ret
+        end
+        _lx_sleep = _lx_follow(_LOGIND, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep")
+        _lx_upower = _lx_int(_UPOWER, _UPOWER_PATH, _UPOWER, "OnBattery", -1) >= 0 and
+            _lx_follow(_UPOWER, "", dbus.properties_interface, "PropertiesChanged")
+        if _lx_upower:
+            _more := _lx_follow(_PROFILES, _PROFILES_PATH, dbus.properties_interface, "PropertiesChanged")
+        end
+        _lx_disks = _lx_follow(_UDISKS, _UDISKS_PATH, _OBJECTS, "") and
+            _lx_follow(_UDISKS, "", dbus.properties_interface, "PropertiesChanged")
+        if _lx_disks:
+            mut tree := _lx_objects()
+            _lx_disks = tree.IsDict()
+            dbus.FreeValue(tree)
+        end
+    end
+
+    func _lx_objects(): dbus.Value:
+        none := Vector {} as Vector<dbus.Value>
+        try:
+            out := try _lx_bus.Call(_UDISKS, _UDISKS_PATH, _OBJECTS, "GetManagedObjects", none)
+            if out.Len() == 1 and out.Get(0).sig == "a{oa{sa{sv}}}":
+                tree := out.Get(0)
+                out.Free()
+                ret tree
+            end
+            dbus.FreeValues(out)
+        catch e:
+            e.Release()
+        end
+        ret dbus.Value {}
+    end
+
+    func _lx_part(group: dbus.Value, key: str): dbus.Value:
+        if group.Has(key):
+            try:
+                ret try group.Get(key)
+            catch e:
+                e.Release()
+            end
+        end
+        ret dbus.Value {}
+    end
+
+    func _lx_bytes(v: dbus.Value): str:
+        mut b := str.NewBuilder()
+        each item in v.items:
+            if item.n == 0:
+                break
+            end
+            str.BufAppendChar(b, item.n as int)
+        end
+        out := str.BufStr(b)
+        str.BufFree(b)
+        ret out
+    end
+
+    func _lx_drive(tree: dbus.Value, path: str, faces: dbus.Value, list &: str.StringBuilder):
+        block := _lx_part(faces, "org.freedesktop.UDisks2.Block")
+        mounts := _lx_part(_lx_part(faces, "org.freedesktop.UDisks2.Filesystem"), "MountPoints")
+        if mounts.Len() == 0 or _lx_part(block, "HintSystem").n != 0:
+            ret
+        end
+        owner := _lx_part(_lx_part(tree, _lx_part(block, "Drive").s), "org.freedesktop.UDisks2.Drive")
+        mut name := _lx_part(block, "IdLabel").s
+        if name == "":
+            name = _lx_part(owner, "Model").s
+        end
+        removable := _lx_part(owner, "Removable").n != 0 or _lx_part(owner, "ConnectionBus").s == "usb"
+        size := str.FromInt(_lx_part(block, "Size").n)
+        each mount in mounts.items:
+            at := _lx_bytes(mount)
+            _add(list, [path, name, at, size, removable ? "1" : "0"])
+            mem.Free(at as void*)
+        end
+        mem.Free(size as void*)
+    end
+
+    func _lx_sys_power(): Power:
+        mut p := Power {}
+        base := "/sys/class/power_supply"
+        names := _lx_dir(base)
+        mut mains := false
+        each name in names:
+            at := base + "/" + name
+            kind := _lx_text(at + "/type")
+            scope := _lx_text(at + "/scope")
+            if kind == "Battery" and scope != "Device":
+                p.percent = _lx_number(at + "/capacity", p.percent)
+                status := _lx_text(at + "/status")
+                p.charging = p.charging or status == "Charging"
+                if p.source == PowerSource.Unknown:
+                    p.source = status == "Discharging" ? PowerSource.Battery : PowerSource.Mains
+                end
+                mem.Free(status as void*)
+            else kind == "Mains" or kind == "USB":
+                mains = mains or _lx_number(at + "/online", 0) == 1
+            end
+            mem.Free(kind as void*)
+            mem.Free(scope as void*)
+        end
+        names.FreeAll()
+        if mains:
+            p.source = PowerSource.Mains
+        end
+        ret p
+    end
+
+    func _lx_zone(at: str): ThermalState:
+        mut warm := 0
+        mut critical := 0
+        mut i := 0
+        until i < 16:
+            kind := _lx_text(at + "/trip_point_" + str.FromInt(i) + "_type")
+            degrees := _lx_number(at + "/trip_point_" + str.FromInt(i) + "_temp", 0)
+            if kind == "":
+                i = 16
+            else kind == "critical":
+                critical = degrees
+            else (kind == "hot" or kind == "passive") and degrees > 0 and (warm == 0 or degrees < warm):
+                warm = degrees
+            end
+            mem.Free(kind as void*)
+            i++
+        end
+        heat := _lx_number(at + "/temp", 0)
+        if heat <= 0:
+            ret ThermalState.Unknown
+        end
+        ret JudgeHeat((heat as f64) / 1000.0, (warm as f64) / 1000.0, (critical as f64) / 1000.0)
+    end
+
+    func _os_supported(): bool:
+        ret true
+    end
+
+    func _os_reports(topic: Topic): bool:
+        ret match topic:
+            Topic.Sleep: _lx_sleep end
+            Topic.Wake: _lx_sleep end
+            Topic.Power: _os_power().source != PowerSource.Unknown end
+            Topic.Thermal: _os_thermal() != ThermalState.Unknown end
+            Topic.Displays: os.IsDir(_lx_root + "/sys/class/drm") end
+            else: _lx_disks end
+        end
+    end
+
+    func _os_start(): bool:
+        root := env.Get("SALAM_SYSTEM")
+        _lx_root = ""
+        if root.Len() > 0:
+            _lx_root = _keep(root)
+            mem.Free(root as void*)
+        end
+        _lx_flags = 0
+        _lx_next = time.MonoMillis() + (2000 as i64)
+        _lx_connect()
+        _lx_watch = device.Watch(250, ():
+            _lx_pump()
+            ret _lx_flags != 0
+        end)
+        ret true
+    end
+
+    func _os_stop():
+        device.Unwatch(_lx_watch)
+        _lx_watch = 0
+        if _lx_on_bus:
+            _lx_lost()
+        end
+    end
+
+    func _os_poll(): int:
+        _lx_pump()
+        flags := _lx_flags
+        _lx_flags = 0
+        ret flags
+    end
+
+    func _os_power(): Power:
+        if not _lx_upower:
+            ret _lx_sys_power()
+        end
+        mut p := Power { saver = _lx_saver() }
+        battery := _lx_int(_UPOWER, _UPOWER_PATH, _UPOWER, "OnBattery", -1)
+        if battery < 0:
+            ret _lx_sys_power()
+        end
+        p.source = battery == 1 ? PowerSource.Battery : PowerSource.Mains
+        device_face := "org.freedesktop.UPower.Device"
+        if _lx_int(_UPOWER, _UPOWER_BATTERY, device_face, "IsPresent", 0) == 1:
+            p.percent = _lx_int(_UPOWER, _UPOWER_BATTERY, device_face, "Percentage", -1)
+            p.charging = _lx_int(_UPOWER, _UPOWER_BATTERY, device_face, "State", 0) == 1
+        end
+        ret p
+    end
+
+    func _os_thermal(): ThermalState:
+        base := "/sys/class/thermal"
+        names := _lx_dir(base)
+        mut worst := ThermalState.Unknown
+        each name in names:
+            if name.StartsWith("thermal_zone"):
+                state := _lx_zone(base + "/" + name)
+                if (state as int) > (worst as int):
+                    worst = state
+                end
+            end
+        end
+        names.FreeAll()
+        ret worst
+    end
+
+    func _os_displays(): str:
+        base := "/sys/class/drm"
+        names := _lx_dir(base)
+        sort.Sort(names)
+        mut list := str.NewBuilder()
+        each name in names:
+            status := _lx_text(base + "/" + name + "/status")
+            if status == "connected":
+                modes := _lx_text(base + "/" + name + "/modes")
+                end_at := str.IndexOf(modes, "\n")
+                first := end_at < 0 ? str.Clone(modes) : modes.Substr(0, end_at)
+                size := first.Split("x")
+                dash := str.IndexOf(name, "-")
+                label := dash < 0 ? str.Clone(name) : name.Substr(dash + 1, name.Len() - dash - 1)
+                _add(
+                    list,
+                    [name, label, size[0], size.Len() > 1 ? size[1] : "0", str.BufIsEmpty(list) ? "1" : "0"]
+                )
+                mem.Free(label as void*)
+                size.FreeAll()
+                mem.Free(first as void*)
+                mem.Free(modes as void*)
+            end
+            mem.Free(status as void*)
+        end
+        names.FreeAll()
+        ret _built(list)
+    end
+
+    func _os_drives(): str:
+        mut list := str.NewBuilder()
+        if _lx_disks:
+            mut tree := _lx_objects()
+            each entry in tree.items:
+                _lx_drive(tree, entry.items.Get(0).s, entry.items.Get(1), list)
+            end
+            dbus.FreeValue(tree)
+        end
+        ret _built(list)
+    end
+end

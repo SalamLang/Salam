@@ -50,12 +50,46 @@ pub struct Bus:
     @en "half_us"
     @fa "نیم دوره"
     pub half_us: int = 0
+    @en "device"
+    @fa "افزاره"
+    pub device: int = -1
+    @en "speed_hz"
+    @fa "سرعت"
+    pub speed_hz: int = 0
 end
 
 func _delay(b: Bus):
     if b.half_us > 0:
         board.DelayUs(b.half_us as u64)
     end
+end
+
+func _flip(v: int): int:
+    mut out := 0
+    repeat 8 in i:
+        if ((v >> i) & 1) != 0:
+            out |= 1 << (7 - i)
+        end
+    end
+    ret out
+end
+
+func _device_send(b: Bus, data: Vector<int>): Vector<int>:
+    sent := Vector {} as Vector<int>
+    each v in data:
+        sent.Push(b.order == LSB_FIRST ? _flip(v & 255) : v & 255)
+    end
+    got := board.SpiTransfer(b.device, sent)
+    sent.Free()
+    if b.order != LSB_FIRST:
+        ret got
+    end
+    out := Vector {} as Vector<int>
+    each v in got:
+        out.Push(_flip(v))
+    end
+    got.Free()
+    ret out
 end
 
 func _idle(b: Bus): int:
@@ -77,6 +111,30 @@ pub func Open(sck: int, mosi: int, miso: int, cs: int, mode: int): Bus:
         board.GpioMode(cs, 1)
     end
     ret b
+end
+
+@en "OpenDevice"
+@fa "باز کردن افزاره"
+pub func OpenDevice(bus: int, cs: int, mode: int, speed_hz: int): Bus:
+    h := board.SpiOpen(bus, cs, mode & 3, speed_hz, 8)
+    ret Bus { cs = -1, mode = mode & 3, device = h < 0 ? -2 : h, speed_hz = speed_hz }
+end
+
+@en "IsDevice"
+@fa "افزاره است"
+pub func IsDevice(b: Bus): bool:
+    ret b.device >= 0
+end
+
+@en "Close"
+@fa "بستن"
+pub func Close(b &: Bus):
+    if b.device >= 0:
+        board.SpiClose(b.device)
+    end
+    if b.device != -1:
+        b.device = -2
+    end
 end
 
 @en "SetSpeed"
@@ -116,6 +174,18 @@ end
 @en "Transfer"
 @fa "تبادل"
 pub func Transfer(b: Bus, value: int): int:
+    if b.device != -1:
+        if b.device < 0:
+            ret -1
+        end
+        one := Vector {} as Vector<int>
+        one.Push(value)
+        got := _device_send(b, one)
+        one.Free()
+        r := got.Len() > 0 ? got.Get(0) : -1
+        got.Free()
+        ret r
+    end
     idle := _idle(b)
     lead := 1 - idle
     mut got := 0
@@ -146,6 +216,13 @@ end
 @en "TransferBuffer"
 @fa "تبادل بافر"
 pub func TransferBuffer(b: Bus, data: Vector<int>): Vector<int>:
+    if b.device != -1:
+        if b.device < 0:
+            none := Vector {} as Vector<int>
+            ret none
+        end
+        ret _device_send(b, data)
+    end
     got := Vector {} as Vector<int>
     each v in data:
         got.Push(Transfer(b, v))

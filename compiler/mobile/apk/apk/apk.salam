@@ -82,13 +82,13 @@ func add_tree(z &: Zip, dir: str, prefix: str):
     names.Free()
 end
 
-func add_code(z &: Zip, dex: str, libs: str, abis: str):
+func add_dex(z &: Zip, dex: str, prefix: str):
     mut count := 0
     names := SortedList(dex)
     each name in names:
         if str.EndsWithFold(name, ".dex"):
             mut data := ReadBinary(dex + "/" + name)
-            ZipAdd(z, name, data, true)
+            ZipAdd(z, prefix + name, data, true)
             compress.BufFree(data)
             count++
         end
@@ -97,11 +97,13 @@ func add_code(z &: Zip, dex: str, libs: str, abis: str):
     if count == 0:
         Fail("no classes.dex in " + dex)
     end
+end
+
+func add_libs(z &: Zip, libs: str, abis: str, prefix: str):
     wanted := abis.Split(",")
     each abi in wanted:
-        lib := libs + "/" + abi + "/libsalamapp.so"
-        mut data := ReadBinary(lib)
-        ZipAdd(z, "lib/" + abi + "/libsalamapp.so", data, true)
+        mut data := ReadBinary(libs + "/" + abi + "/libsalamapp.so")
+        ZipAdd(z, prefix + "lib/" + abi + "/libsalamapp.so", data, true)
         compress.BufFree(data)
     end
     wanted.FreeAll()
@@ -128,23 +130,30 @@ func add_resources(z &: Zip, t: Table, app_id: str):
     ZipAdd(z, "resources.arsc", TableBytes(t, app_id), false)
 end
 
-pub func Pack(o: Options):
-    app_id := required(o, "id")
-    out := required(o, "out")
-
+func LoadTable(o: Options): Table:
     mut t := NewTable()
     ScanResources(t, required(o, "res"))
     AddString(t, "app_name", option(o, "name", "Salam App"))
     Index(t)
+    ret t
+end
 
-    text := str.Replace(os.ReadFile(required(o, "manifest")), "${applicationId}", app_id)
-    manifest := CompileXml(text, t, manifest_extras(o, app_id))
+func ManifestText(o: Options, app_id: str): str:
+    ret str.Replace(os.ReadFile(required(o, "manifest")), "${applicationId}", app_id)
+end
+
+pub func Pack(o: Options):
+    app_id := required(o, "id")
+    out := required(o, "out")
+    t := LoadTable(o)
+    manifest := CompileXml(ManifestText(o, app_id), t, manifest_extras(o, app_id))
 
     mut z := NewZip()
     z.v1 = option(o, "min-sdk", "24").ToInt() < 24
     z.sha1 = option(o, "min-sdk", "24").ToInt() < 18
     ZipAdd(z, "AndroidManifest.xml", manifest, true)
-    add_code(z, required(o, "dex"), required(o, "lib"), required(o, "abi"))
+    add_dex(z, required(o, "dex"), "")
+    add_libs(z, required(o, "lib"), required(o, "abi"), "")
     add_resources(z, t, app_id)
     add_tree(z, option(o, "assets", ""), "assets/")
 
@@ -156,7 +165,7 @@ pub func Pack(o: Options):
     end
     min_sdk := option(o, "min-sdk", "24").ToInt()
     if min_sdk < 24:
-        AddV1Signature(z, signer, true)
+        z = JoinZips(z, V1Entries(z, signer, true))
     end
     WriteBinary(out, SignedApk(z, signer))
 end

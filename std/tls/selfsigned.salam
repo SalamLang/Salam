@@ -1,0 +1,245 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package tls
+
+import crypto
+import mem
+import time
+
+const _SS_DAY := 86400
+const _SS_MAX_DAYS := 36500
+const _SS_MAX_NAME := 64
+const _SS_SERIAL := 16
+const _SS_OID_COMMON_NAME := "0603550403"
+const _SS_ALG_ECDSA_SHA256 := "300a06082a8648ce3d040302"
+const _SS_ALG_P256 := "301306072a8648ce3d020106082a8648ce3d030107"
+
+@en "Identity"
+@fa "شناسنامه"
+pub struct Identity:
+    @en "cert"
+    @fa "گواهی"
+    pub cert: Vector<u8> = Vector {}
+    @en "key"
+    @fa "کلید"
+    pub key: PrivateKey = PrivateKey {}
+
+    @en "Fingerprint"
+    @fa "اثر انگشت"
+    pub func Fingerprint(): Vector<u8>:
+        ret _ss_digest(this.cert)
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        FreePrivateKey(this.key)
+        this.cert.Free()
+    end
+end
+
+func _ss_digest(der: Vector<u8>): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    out.Alloc(SHA256_SIZE)
+    _sha256(der.data as void*, der.Len(), out.data as void*)
+    ret out
+end
+
+func _ss_wrap(out &: Buf, tag: int, body: Buf):
+    _put8(out, tag)
+    if body.len < 0x80:
+        _put8(out, body.len)
+    else body.len < 0x100:
+        _put8(out, 0x81)
+        _put8(out, body.len)
+    else:
+        _put8(out, 0x82)
+        _put16(out, body.len)
+    end
+    _putbuf(out, body)
+end
+
+func _ss_puthex(out &: Buf, text: str):
+    mut b := _hexbuf(text)
+    _putbuf(out, b)
+    _buf_free(b)
+end
+
+func _ss_put_digits(out &: Buf, value: int, width: int):
+    mut scale := 1
+    repeat width - 1:
+        scale *= 10
+    end
+    until scale > 0:
+        _put8(out, 48 + value / scale % 10)
+        scale /= 10
+    end
+end
+
+func _ss_put_time(out &: Buf, at: i64):
+    mut t := _newbuf(16)
+    defer _buf_free(t)
+    year := time.Year(at)
+    modern := year < 2050
+    _ss_put_digits(t, modern ? year % 100 : year, modern ? 2 : 4)
+    _ss_put_digits(t, time.Month(at), 2)
+    _ss_put_digits(t, time.Day(at), 2)
+    _ss_put_digits(t, time.Hour(at), 2)
+    _ss_put_digits(t, time.Minute(at), 2)
+    _ss_put_digits(t, time.Second(at), 2)
+    _put8(t, 90)
+    _ss_wrap(out, modern ? ASN1_UTCTIME : ASN1_GENERALIZEDTIME, t)
+end
+
+func _ss_put_name(out &: Buf, name: str):
+    mut text := _newbuf(name.Len())
+    defer _buf_free(text)
+    _putstr(text, name)
+    mut pair := _newbuf(96)
+    defer _buf_free(pair)
+    _ss_puthex(pair, _SS_OID_COMMON_NAME)
+    _ss_wrap(pair, ASN1_UTF8STRING, text)
+    mut entry := _newbuf(96)
+    defer _buf_free(entry)
+    _ss_wrap(entry, ASN1_SEQUENCE, pair)
+    mut part := _newbuf(96)
+    defer _buf_free(part)
+    _ss_wrap(part, ASN1_SET, entry)
+    _ss_wrap(out, ASN1_SEQUENCE, part)
+end
+
+func _ss_put_bits(out &: Buf, bits: Buf):
+    mut b := _newbuf(bits.len + 1)
+    defer _buf_free(b)
+    _put8(b, 0)
+    _putbuf(b, bits)
+    _ss_wrap(out, ASN1_BITSTRING, b)
+end
+
+func _ss_scalar_ok(cv: Curve, scalar: Buf): bool:
+    k := _fe_from_bytes(scalar.p, cv.nb)
+    ret not _fe_is_zero(k, cv.nl) and _fe_lt(k, cv.n, cv.nl)
+end
+
+func _ss_p256_generate(scalar &: Buf, point &: Buf): bool:
+    cv := _curve_p256()
+    mut x := _newbuf(cv.nb)
+    defer _buf_free(x)
+    mut y := _newbuf(cv.nb)
+    defer _buf_free(y)
+    _putzeros(x, cv.nb)
+    _putzeros(y, cv.nb)
+    repeat 16:
+        _bufreset(scalar)
+        _putzeros(scalar, cv.nb)
+        crypto.RandomBytes(scalar.p, cv.nb)
+        if _ss_scalar_ok(cv, scalar) and _p256_base_mul(scalar.p, x.p, y.p):
+            _bufreset(point)
+            _put8(point, 0x04)
+            _putbuf(point, x)
+            _putbuf(point, y)
+            ret not scalar.bad and not point.bad
+        end
+    end
+    ret false
+end
+
+func _ss_tbs(name: str, days: int, point: Buf, out &: Buf):
+    mut body := _newbuf(512)
+    defer _buf_free(body)
+    _ss_puthex(body, "a003020102")
+
+    mut serial := _newbuf(_SS_SERIAL)
+    defer _buf_free(serial)
+    _putzeros(serial, _SS_SERIAL)
+    crypto.RandomBytes(serial.p, _SS_SERIAL)
+    _bufset(serial, 0, (_bufat(serial, 0) & 0x3F) | 0x40)
+    _ss_wrap(body, ASN1_INTEGER, serial)
+
+    _ss_puthex(body, _SS_ALG_ECDSA_SHA256)
+    _ss_put_name(body, name)
+
+    now := time.Now()
+    mut validity := _newbuf(64)
+    defer _buf_free(validity)
+    _ss_put_time(validity, now - (_SS_DAY as i64))
+    _ss_put_time(validity, now + (days as i64) * (_SS_DAY as i64))
+    _ss_wrap(body, ASN1_SEQUENCE, validity)
+    _ss_put_name(body, name)
+
+    mut spki := _newbuf(128)
+    defer _buf_free(spki)
+    _ss_puthex(spki, _SS_ALG_P256)
+    _ss_put_bits(spki, point)
+    _ss_wrap(body, ASN1_SEQUENCE, spki)
+    _ss_wrap(out, ASN1_SEQUENCE, body)
+end
+
+func _ss_sign(scalar: Buf, content: Buf, sig &: Buf): bool:
+    mut digest := _newbuf(SHA256_SIZE)
+    defer _buf_free(digest)
+    _putzeros(digest, SHA256_SIZE)
+    _sha256(content.p, content.len, digest.p)
+    mut r := _newbuf(32)
+    defer _buf_free(r)
+    mut s := _newbuf(32)
+    defer _buf_free(s)
+    _putzeros(r, 32)
+    _putzeros(s, 32)
+    if not _ecdsa_p256_sign(scalar.p, digest.p, SHA256_SIZE, r.p, s.p):
+        ret false
+    end
+    _ecdsa_der_encode(r.p, s.p, 32, sig)
+    ret not sig.bad
+end
+
+@en "SelfSigned"
+@fa "شناسنامه خود امضا"
+pub func SelfSigned(name: str, days: int): Identity throw:
+    if name.Len() == 0 or name.Len() > _SS_MAX_NAME:
+        throw Error.New(ErrorKind.InvalidArgument, "the certificate name must have 1 to 64 bytes")
+    end
+    if days < 1 or days > _SS_MAX_DAYS:
+        throw Error.New(ErrorKind.OutOfRange, "the certificate must last 1 to 36500 days")
+    end
+    mut scalar := _newbuf(32)
+    defer _buf_wipe(scalar)
+    mut point := _newbuf(65)
+    defer _buf_free(point)
+    mut body := _newbuf(600)
+    defer _buf_free(body)
+    mut sig := _newbuf(80)
+    defer _buf_free(sig)
+    if not _ss_p256_generate(scalar, point):
+        throw Error.New(ErrorKind.Internal, "could not make a P-256 key")
+    end
+    _ss_tbs(name, days, point, body)
+    if body.bad or not _ss_sign(scalar, body, sig):
+        throw Error.New(ErrorKind.Internal, "could not sign the certificate")
+    end
+    _ss_puthex(body, _SS_ALG_ECDSA_SHA256)
+    _ss_put_bits(body, sig)
+    mut der := _newbuf(700)
+    defer _buf_free(der)
+    _ss_wrap(der, ASN1_SEQUENCE, body)
+
+    mut id := Identity {}
+    id.cert.Alloc(der.len)
+    mem.Copy(id.cert.data as void*, der.p, der.len as u64)
+    id.key.pk_alg = PK_EC_P256
+    id.key.ec_scalar = _newbuf(32)
+    _putbuf(id.key.ec_scalar, scalar)
+    id.key.ok = true
+    ret id
+end

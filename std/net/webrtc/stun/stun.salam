@@ -1,0 +1,711 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "net/webrtc/stun"
+@fa "استان"
+package stun
+
+import mem
+import str
+import crypto
+import compress
+import net.internal.rawsock
+
+const _COOKIE := 0x2112A442
+const _FINGERPRINT_XOR := 0x5354554E
+const _HEADER_SIZE := 20
+const _ID_SIZE := 12
+const _TAG_SIZE := 20
+
+@en "BINDING"
+@fa "پیوند"
+pub const BINDING := 1
+
+@en "MAPPED_ADDRESS"
+@fa "نشانی نگاشته"
+pub const MAPPED_ADDRESS := 0x0001
+
+@en "USERNAME"
+@fa "نام کاربری"
+pub const USERNAME := 0x0006
+
+@en "MESSAGE_INTEGRITY"
+@fa "درستی پیام"
+pub const MESSAGE_INTEGRITY := 0x0008
+
+@en "ERROR_CODE"
+@fa "کد خطا"
+pub const ERROR_CODE := 0x0009
+
+@en "UNKNOWN_ATTRIBUTES"
+@fa "ویژگی‌های ناشناخته"
+pub const UNKNOWN_ATTRIBUTES := 0x000A
+
+@en "REALM"
+@fa "قلمرو"
+pub const REALM := 0x0014
+
+@en "NONCE"
+@fa "نانس"
+pub const NONCE := 0x0015
+
+@en "XOR_MAPPED_ADDRESS"
+@fa "نشانی نگاشته ایکس‌اُر"
+pub const XOR_MAPPED_ADDRESS := 0x0020
+
+@en "PRIORITY"
+@fa "اولویت"
+pub const PRIORITY := 0x0024
+
+@en "USE_CANDIDATE"
+@fa "گزینش نامزد"
+pub const USE_CANDIDATE := 0x0025
+
+@en "SOFTWARE"
+@fa "نرم‌افزار"
+pub const SOFTWARE := 0x8022
+
+@en "FINGERPRINT"
+@fa "اثر انگشت"
+pub const FINGERPRINT := 0x8028
+
+@en "ICE_CONTROLLED"
+@fa "آیس کنترل‌شونده"
+pub const ICE_CONTROLLED := 0x8029
+
+@en "ICE_CONTROLLING"
+@fa "آیس کنترل‌کننده"
+pub const ICE_CONTROLLING := 0x802A
+
+@en "Class"
+@fa "رده"
+pub enum Class:
+    @en "Request"
+    @fa "درخواست"
+    Request
+    @en "Indication"
+    @fa "اعلان"
+    Indication
+    @en "Success"
+    @fa "موفق"
+    Success
+    @en "Failure"
+    @fa "ناموفق"
+    Failure
+end
+
+@en "Address"
+@fa "نشانی"
+pub struct Address:
+    @en "host"
+    @fa "میزبان"
+    pub host: str = ""
+    @en "port"
+    @fa "درگاه"
+    pub port: int = 0
+end
+
+@en "Attribute"
+@fa "ویژگی"
+pub struct Attribute:
+    @en "kind"
+    @fa "نوع"
+    pub kind: int = 0
+    @en "value"
+    @fa "مقدار"
+    pub value: Vector<u8> = Vector {}
+end
+
+@en "Message"
+@fa "پیام"
+pub struct Message:
+    @en "class"
+    @fa "رده پیام"
+    pub class: Class = Class.Request
+    @en "method"
+    @fa "روش"
+    pub method: int = BINDING
+    @en "id"
+    @fa "شناسه"
+    pub id: Vector<u8> = Vector {}
+    @en "attributes"
+    @fa "ویژگی ها"
+    pub attributes: Vector<Attribute> = Vector {}
+    pub _raw: Vector<u8> = Vector {}
+    pub _tag_at: int = -1
+
+    @en "Has"
+    @fa "دارد"
+    pub func Has(kind: int): bool:
+        ret _find(this.attributes, kind) >= 0
+    end
+
+    @en "Bytes"
+    @fa "بایت ها"
+    pub func Bytes(kind: int): Vector<u8>:
+        at := _find(this.attributes, kind)
+        if at < 0:
+            ret Vector {}
+        end
+        ret this.attributes.Get(at).value
+    end
+
+    @en "Text"
+    @fa "متن"
+    pub func Text(kind: int): str:
+        value := this.Bytes(kind)
+        ret _text_of(value, 0)
+    end
+
+    @en "Number"
+    @fa "عدد"
+    pub func Number(kind: int): u64 throw:
+        value := this.Bytes(kind)
+        if value.Len() != 4 and value.Len() != 8:
+            throw _bad("attribute is not a 4 or 8 byte number")
+        end
+        mut out := 0 as u64
+        each b in value:
+            out = (out << (8 as u64)) | (b as u64)
+        end
+        ret out
+    end
+
+    @en "GetAddress"
+    @fa "گرفتن نشانی"
+    pub func GetAddress(kind: int): Address throw:
+        if not this.Has(kind):
+            throw Error.New(ErrorKind.NotFound, "the message has no such address")
+        end
+        ret try _read_address(this.Bytes(kind), kind == XOR_MAPPED_ADDRESS, this.id)
+    end
+
+    @en "MappedAddress"
+    @fa "نشانی بیرونی"
+    pub func MappedAddress(): Address throw:
+        if this.Has(XOR_MAPPED_ADDRESS):
+            ret try this.GetAddress(XOR_MAPPED_ADDRESS)
+        end
+        ret try this.GetAddress(MAPPED_ADDRESS)
+    end
+
+    @en "ErrorCode"
+    @fa "شماره خطا"
+    pub func ErrorCode(): int:
+        value := this.Bytes(ERROR_CODE)
+        if value.Len() < 4:
+            ret 0
+        end
+        hundreds := (value.Get(2) as int) & 7
+        rest := value.Get(3) as int
+        if hundreds < 3 or hundreds > 6 or rest > 99:
+            ret 0
+        end
+        ret hundreds * 100 + rest
+    end
+
+    @en "ErrorReason"
+    @fa "دلیل خطا"
+    pub func ErrorReason(): str:
+        value := this.Bytes(ERROR_CODE)
+        ret _text_of(value, 4)
+    end
+
+    @en "UnknownRequired"
+    @fa "ویژگی های الزامی ناشناخته"
+    pub func UnknownRequired(): Vector<int>:
+        mut out := Vector {} as Vector<int>
+        each a in this.attributes:
+            if a.kind < 0x8000 and not _known(a.kind):
+                out.Push(a.kind)
+            end
+        end
+        ret out
+    end
+
+    @en "AddBytes"
+    @fa "افزودن بایت ها"
+    pub func AddBytes(kind: int, value: Vector<u8>):
+        mut copy := Vector {} as Vector<u8>
+        copy.Alloc(value.Len())
+        _copy(copy.data as void*, value, 0, value.Len())
+        this.attributes.Push(Attribute { kind = kind, value = copy })
+    end
+
+    @en "AddText"
+    @fa "افزودن متن"
+    pub func AddText(kind: int, text: str):
+        this.attributes.Push(Attribute { kind = kind, value = _bytes_of(text) })
+    end
+
+    @en "AddNumber"
+    @fa "افزودن عدد"
+    pub func AddNumber(kind: int, value: u32):
+        mut out := Vector {} as Vector<u8>
+        _put32(out, value)
+        this.attributes.Push(Attribute { kind = kind, value = out })
+    end
+
+    @en "AddNumber64"
+    @fa "افزودن عدد۶۴"
+    pub func AddNumber64(kind: int, value: u64):
+        mut out := Vector {} as Vector<u8>
+        _put32(out, (value >> (32 as u64)) as u32)
+        _put32(out, (value & (0xFFFFFFFF as u64)) as u32)
+        this.attributes.Push(Attribute { kind = kind, value = out })
+    end
+
+    @en "AddAddress"
+    @fa "افزودن نشانی"
+    pub func AddAddress(kind: int, address: Address) throw:
+        value := try _write_address(address, kind == XOR_MAPPED_ADDRESS, this.id)
+        this.attributes.Push(Attribute { kind = kind, value = value })
+    end
+
+    @en "AddError"
+    @fa "افزودن خطا"
+    pub func AddError(code: int, reason: str):
+        mut out := Vector {} as Vector<u8>
+        _put16(out, 0)
+        out.Push((code / 100) as u8)
+        out.Push((code % 100) as u8)
+        _put_str(out, reason)
+        this.attributes.Push(Attribute { kind = ERROR_CODE, value = out })
+    end
+
+    @en "Encode"
+    @fa "رمزگذاری"
+    pub func Encode(key: Vector<u8>, fingerprint: bool): Vector<u8> throw:
+        if this.id.Len() != _ID_SIZE:
+            throw Error.New(ErrorKind.InvalidArgument, "a STUN transaction id has 12 bytes")
+        end
+        if this.method < 0 or this.method > 0xFFF:
+            throw Error.New(ErrorKind.InvalidArgument, "a STUN method has 12 bits")
+        end
+        mut out := Vector {} as Vector<u8>
+        _put16(out, _type_of(this.class, this.method))
+        _put16(out, 0)
+        _put32(out, _COOKIE as u32)
+        each b in this.id:
+            out.Push(b)
+        end
+        each a in this.attributes:
+            if a.kind == MESSAGE_INTEGRITY or a.kind == FINGERPRINT:
+                continue
+            end
+            n := a.value.Len()
+            if out.Len() + n > 65400:
+                out.Free()
+                throw Error.New(ErrorKind.InvalidArgument, "the STUN message is too long")
+            end
+            _put16(out, a.kind)
+            _put16(out, n)
+            each b in a.value:
+                out.Push(b)
+            end
+            until out.Len() % 4 != 0:
+                out.Push(0 as u8)
+            end
+        end
+        if key.Len() > 0:
+            _add_tag(out, key)
+        end
+        if fingerprint:
+            _add_fingerprint(out)
+        end
+        _set16(out, 2, out.Len() - _HEADER_SIZE)
+        ret out
+    end
+
+    @en "CheckIntegrity"
+    @fa "بررسی درستی"
+    pub func CheckIntegrity(key: Vector<u8>): bool:
+        if this._tag_at < 0 or key.Len() == 0:
+            ret false
+        end
+        want := mem.AllocateZeroed(_TAG_SIZE as u64)
+        defer mem.Free(want)
+        _tag(this._raw, this._tag_at, key, want)
+        ret _same(want as u8*, this._raw, this._tag_at + 4)
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        each a in this.attributes:
+            mut v := a.value
+            v.Free()
+        end
+        this.attributes.Free()
+        this.id.Free()
+        this._raw.Free()
+        this._tag_at = -1
+    end
+end
+
+func _bad(why: str): Error:
+    ret Error.New(ErrorKind.Syntax, why)
+end
+
+func _copy(out: void*, from: Vector<u8>, at: int, n: int):
+    if n > 0:
+        mem.Copy(out, ((from.data as i64) + (at as i64)) as void*, n as u64)
+    end
+end
+
+func _get16(v: Vector<u8>, at: int): int:
+    ret ((v.Get(at) as int) << 8) | (v.Get(at + 1) as int)
+end
+
+func _get32(v: Vector<u8>, at: int): u32:
+    ret ((_get16(v, at) as u32) << (16 as u32)) | (_get16(v, at + 2) as u32)
+end
+
+func _set16(v &: Vector<u8>, at: int, n: int):
+    v.Set(at, ((n >> 8) & 255) as u8)
+    v.Set(at + 1, (n & 255) as u8)
+end
+
+func _put16(v &: Vector<u8>, n: int):
+    v.Push(((n >> 8) & 255) as u8)
+    v.Push((n & 255) as u8)
+end
+
+func _put32(v &: Vector<u8>, n: u32):
+    _put16(v, (n >> (16 as u32)) as int)
+    _put16(v, (n & (0xFFFF as u32)) as int)
+end
+
+func _put_str(v &: Vector<u8>, s: str):
+    repeat s.Len() in i:
+        v.Push(s[i] as u8)
+    end
+end
+
+func _bytes_of(s: str): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    _put_str(out, s)
+    ret out
+end
+
+func _text_of(v: Vector<u8>, from: int): str:
+    n := v.Len() - from
+    if n <= 0:
+        ret ""
+    end
+    p := mem.AllocateZeroed((n + 1) as u64)
+    _copy(p, v, from, n)
+    ret p as str
+end
+
+func _find(list: Vector<Attribute>, kind: int): int:
+    repeat list.Len() in i:
+        if list.Get(i).kind == kind:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _known(kind: int): bool:
+    switch kind:
+        MAPPED_ADDRESS, USERNAME, MESSAGE_INTEGRITY, ERROR_CODE, UNKNOWN_ATTRIBUTES, REALM, NONCE, XOR_MAPPED_ADDRESS, PRIORITY, USE_CANDIDATE: ret true end
+    end
+    ret false
+end
+
+func _type_of(class: Class, method: int): int:
+    c := class as int
+    ret ((method & 0x1F80) << 2) | ((method & 0x0070) << 1) | (method & 0x000F) | ((c & 2) << 7) | ((c & 1) << 4)
+end
+
+func _class_of(kind: int): Class:
+    switch ((kind & 0x0100) >> 7) | ((kind & 0x0010) >> 4):
+        0: ret Class.Request end
+        1: ret Class.Indication end
+        2: ret Class.Success end
+    end
+    ret Class.Failure
+end
+
+func _method_of(kind: int): int:
+    ret ((kind & 0x3E00) >> 2) | ((kind & 0x00E0) >> 1) | (kind & 0x000F)
+end
+
+func _tag(message: Vector<u8>, at: int, key: Vector<u8>, out: void*):
+    mut signed := Vector {} as Vector<u8>
+    defer signed.Free()
+    signed.Alloc(at)
+    _copy(signed.data as void*, message, 0, at)
+    _set16(signed, 2, at + 4 + _TAG_SIZE - _HEADER_SIZE)
+    crypto.HmacSha1Raw(key.data as void*, key.Len(), signed.data as void*, at, out)
+end
+
+func _add_tag(out &: Vector<u8>, key: Vector<u8>):
+    tag := mem.AllocateZeroed(_TAG_SIZE as u64) as u8*
+    defer mem.Free(tag as void*)
+    _tag(out, out.Len(), key, tag as void*)
+    _put16(out, MESSAGE_INTEGRITY)
+    _put16(out, _TAG_SIZE)
+    repeat _TAG_SIZE in i:
+        out.Push(tag[i])
+    end
+end
+
+func _add_fingerprint(out &: Vector<u8>):
+    at := out.Len()
+    _set16(out, 2, at + 8 - _HEADER_SIZE)
+    crc := compress.CRC32(out.data as void*, at)
+    _put16(out, FINGERPRINT)
+    _put16(out, 4)
+    _put32(out, crc ^ (_FINGERPRINT_XOR as u32))
+end
+
+func _same(want: u8*, message: Vector<u8>, at: int): bool:
+    mut diff := 0
+    repeat _TAG_SIZE in i:
+        diff |= (want[i] ^ message.Get(at + i)) as int
+    end
+    ret diff == 0
+end
+
+func _mask(id: Vector<u8>, i: int): int:
+    if i < 4:
+        ret (_COOKIE >> ((3 - i) * 8)) & 255
+    end
+    ret id.Get(i - 4) as int
+end
+
+func _read_address(value: Vector<u8>, masked: bool, id: Vector<u8>): Address throw:
+    if value.Len() < 4:
+        throw _bad("a STUN address is too short")
+    end
+    family := value.Get(1) as int
+    size := family == 1 ? 4 : 16
+    if family != 1 and family != 2:
+        throw _bad("a STUN address has an unknown family")
+    end
+    if value.Len() != 4 + size or (masked and id.Len() != _ID_SIZE):
+        throw _bad("a STUN address has a wrong length")
+    end
+    mut port := _get16(value, 2)
+    if masked:
+        port ^= (_COOKIE >> 16)
+    end
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    digits := "0123456789abcdef"
+    repeat size in i:
+        mut b := value.Get(4 + i) as int
+        if masked:
+            b ^= _mask(id, i)
+        end
+        if family == 1:
+            if i > 0:
+                str.BufAppend(sb, ".")
+            end
+            str.BufAppendInt(sb, b as i64)
+        else:
+            if i > 0 and i % 2 == 0:
+                str.BufAppend(sb, ":")
+            end
+            str.BufAppendChar(sb, digits[b >> 4] as int)
+            str.BufAppendChar(sb, digits[b & 15] as int)
+        end
+    end
+    text := str.BufStr(sb)
+    if family == 1:
+        ret Address { host = text, port = port }
+    end
+    host := rawsock.CanonIP(text)
+    mem.Free(text as void*)
+    ret Address { host = host, port = port }
+end
+
+func _nibble(c: int): int:
+    ret c >= 97 ? c - 87 : c - 48
+end
+
+func _address_bytes(host: str): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    if rawsock.IsIPv4(host):
+        mut part := 0
+        repeat host.Len() in i:
+            c := host[i] as int
+            if c == 46:
+                out.Push(part as u8)
+                part = 0
+            else:
+                part = part * 10 + c - 48
+            end
+        end
+        out.Push(part as u8)
+        ret out
+    end
+    hex := rawsock.HexIPv6(host)
+    repeat hex.Len() / 2 in i:
+        out.Push(((_nibble(hex[i * 2] as int) << 4) | _nibble(hex[i * 2 + 1] as int)) as u8)
+    end
+    if hex.Len() > 0:
+        mem.Free(hex as void*)
+    end
+    ret out
+end
+
+func _write_address(address: Address, masked: bool, id: Vector<u8>): Vector<u8> throw:
+    mut raw := _address_bytes(address.host)
+    defer raw.Free()
+    if raw.Len() != 4 and raw.Len() != 16:
+        throw Error.New(ErrorKind.InvalidArgument, "the host is not an IP address")
+    end
+    if address.port < 0 or address.port > 65535:
+        throw Error.New(ErrorKind.InvalidArgument, "the port is out of range")
+    end
+    if masked and id.Len() != _ID_SIZE:
+        throw Error.New(ErrorKind.InvalidArgument, "a STUN transaction id has 12 bytes")
+    end
+    mut out := Vector {} as Vector<u8>
+    out.Push(0 as u8)
+    out.Push((raw.Len() == 4 ? 1 : 2) as u8)
+    _put16(out, masked ? address.port ^ (_COOKIE >> 16) : address.port)
+    repeat raw.Len() in i:
+        b := raw.Get(i) as int
+        out.Push((masked ? b ^ _mask(id, i) : b) as u8)
+    end
+    ret out
+end
+
+func _read_attributes(m &: Message, data: Vector<u8>) throw:
+    end_at := data.Len()
+    mut at := _HEADER_SIZE
+    mut last := false
+    until at < end_at:
+        if last:
+            throw _bad("FINGERPRINT is not the last attribute")
+        end
+        kind := _get16(data, at)
+        n := _get16(data, at + 2)
+        if n > end_at - at - 4:
+            throw Error.New(ErrorKind.UnexpectedEnd, "a STUN attribute runs past the message")
+        end
+        if kind == FINGERPRINT:
+            if n != 4:
+                throw _bad("FINGERPRINT has a wrong length")
+            end
+            crc := compress.CRC32(data.data as void*, at) ^ (_FINGERPRINT_XOR as u32)
+            if crc != _get32(data, at + 4):
+                throw _bad("FINGERPRINT does not match")
+            end
+            last = true
+        else kind == MESSAGE_INTEGRITY and m._tag_at < 0:
+            if n != _TAG_SIZE:
+                throw _bad("MESSAGE-INTEGRITY has a wrong length")
+            end
+            m._tag_at = at
+        end
+        if m._tag_at < 0 or m._tag_at == at or last:
+            mut value := Vector {} as Vector<u8>
+            value.Alloc(n)
+            _copy(value.data as void*, data, at + 4, n)
+            m.attributes.Push(Attribute { kind = kind, value = value })
+        end
+        at += 4 + ((n + 3) / 4) * 4
+    end
+end
+
+func _new(class: Class, method: int): Message:
+    mut m := Message { class = class, method = method }
+    m.id.Zeros(_ID_SIZE)
+    ret m
+end
+
+@en "NewRequest"
+@fa "درخواست تازه"
+pub func NewRequest(method: int): Message:
+    m := _new(Class.Request, method)
+    crypto.RandomBytes(m.id.data as void*, _ID_SIZE)
+    ret m
+end
+
+@en "NewIndication"
+@fa "اعلان تازه"
+pub func NewIndication(method: int): Message:
+    m := _new(Class.Indication, method)
+    crypto.RandomBytes(m.id.data as void*, _ID_SIZE)
+    ret m
+end
+
+@en "NewReply"
+@fa "پاسخ تازه"
+pub func NewReply(request: Message, success: bool): Message:
+    mut m := _new(success ? Class.Success : Class.Failure, request.method)
+    m.id.Clear()
+    each b in request.id:
+        m.id.Push(b)
+    end
+    ret m
+end
+
+@en "IsMessage"
+@fa "پیام است"
+pub func IsMessage(data: Vector<u8>): bool:
+    if data.Len() < _HEADER_SIZE or data.Len() > 65555 or data.Len() % 4 != 0:
+        ret false
+    end
+    if data.Get(0) > (63 as u8) or _get32(data, 4) != (_COOKIE as u32):
+        ret false
+    end
+    ret _get16(data, 2) == data.Len() - _HEADER_SIZE
+end
+
+@en "Decode"
+@fa "رمزگشایی"
+pub func Decode(data: Vector<u8>): Message throw:
+    if not IsMessage(data):
+        throw _bad("not a STUN message")
+    end
+    kind := _get16(data, 0)
+    mut m := _new(_class_of(kind), _method_of(kind))
+    _copy(m.id.data as void*, data, 8, _ID_SIZE)
+    try:
+        try _read_attributes(m, data)
+    catch e:
+        m.Free()
+        throw e
+    end
+    m._raw.Alloc(data.Len())
+    _copy(m._raw.data as void*, data, 0, data.Len())
+    ret m
+end
+
+@en "ShortTermKey"
+@fa "کلید کوتاه مدت"
+pub func ShortTermKey(password: str): Vector<u8>:
+    ret _bytes_of(password)
+end
+
+@en "LongTermKey"
+@fa "کلید بلند مدت"
+pub func LongTermKey(username: str, realm: str, password: str): Vector<u8>:
+    mut text := Vector {} as Vector<u8>
+    defer text.Free()
+    _put_str(text, username)
+    text.Push(58 as u8)
+    _put_str(text, realm)
+    text.Push(58 as u8)
+    _put_str(text, password)
+    mut out := Vector {} as Vector<u8>
+    out.Zeros(16)
+    crypto.Md5Bytes(text.data as void*, text.Len(), out.data as void*)
+    ret out
+end

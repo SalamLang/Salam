@@ -57,7 +57,7 @@ The test for the whole design:
   is an `i64` (`std/net/router`). `ai/backend` has 149 such lines.
 - A handler takes the raw request id `ctx: i64` and builds its JSON by
   concatenation, as in ``send(ctx, 200, `{"sub":"` + t.claims.sub + `"}`)``
-  (`tests/en/webframework/authapi.salam`). A value with a quote in it breaks
+  (`tests/en/apps/auth/api_refresh.salam`). A value with a quote in it breaks
   the JSON.
 - Nothing separates what is stored from what is sent: a handler that returns a
   stored row sends every field of it.
@@ -2213,7 +2213,7 @@ three violations in its `BadRequest` details.
 | 7 | `rpc/`: gRPC and JSON-RPC, `rpc.lock`, `--proto`, the error mapping, `api.CallRpc`; E375 |
 | 8 | OpenAPI at build time and `/_docs`, `--client=salam` and `--client=ts`, the in process test client, `migrations/` and `salam migrate` |
 | 9 | size rules W368 to W370, `salam fix --structure` for API projects, the language server |
-| 10 | `tests/en/webframework` moves to `tests/en/api/<name>/`; a part of `ai/backend` moves once a release ships batches 1 to 5; the warnings become errors in the next minor release |
+| 10 | the old web framework test programs move to `tests/en/api/<name>/`; a part of `ai/backend` moves once a release ships batches 1 to 5; the warnings become errors in the next minor release |
 
 ### Not done yet
 
@@ -2222,9 +2222,8 @@ Batches 1 to 9 are merged, except for these points:
 - batch 2: decoded input is not freed and there is no memory check (section 12);
 - batch 9: `salam fix --structure` leaves `os.Env` reads where they are when
   `main.salam` stays;
-- batch 10: `tests/en/webframework` has its copies under `tests/{en,fa}/api`,
-  but the old folder is still used by the test runner and the release build;
-  `ai/backend` and the change from warnings to errors wait for a release.
+- batch 10: `ai/backend` and the change from warnings to errors wait for a
+  release.
 
 New syntax (the settings in a type body, `as` that checks, `as` between
 structs) can be used by projects as soon as it is merged. Std, the site and

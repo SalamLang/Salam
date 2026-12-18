@@ -117480,6 +117480,516 @@ end
 @en "device"
 @fa "دستگاه"
 package device
+package sensor
+import mem
+if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
+extern:
+func salam_host_sensor_available(kind: int): int
+func salam_host_sensor_start(kind: int, hz: int): int
+func salam_host_sensor_stop(kind: int): int
+func salam_host_sensor_read(kind: int, out: f64*): int
+end
+mut _buf := null as f64*
+func _os_supported(): bool:
+ret true
+end
+func _os_available(kind: int): bool:
+ret salam_host_sensor_available(kind) != 0
+end
+func _os_start(kind: int, hz: int): bool:
+ret salam_host_sensor_start(kind, hz) != 0
+end
+func _os_stop(kind: int): bool:
+ret salam_host_sensor_stop(kind) != 0
+end
+func _os_count(kind: int): int:
+if _buf == null:
+_buf = mem.AllocateZeroed(48 as u64) as f64*
+end
+ret salam_host_sensor_read(kind, _buf)
+end
+func _os_read(_kind: int): Reading:
+ret Reading {
+x = _buf[0],
+y = _buf[1],
+z = _buf[2],
+w = _buf[3],
+accuracy = _buf[4] as int,
+timestamp = _buf[5]
+}
+end
+end
+package sensor
+if not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
+func _os_supported(): bool:
+ret false
+end
+func _os_available(_kind: int): bool:
+ret false
+end
+func _os_start(_kind: int, _hz: int): bool:
+ret false
+end
+func _os_stop(_kind: int): bool:
+ret false
+end
+func _os_count(_kind: int): int:
+ret 0
+end
+func _os_read(_kind: int): Reading:
+ret Reading {}
+end
+end
+@en "sensor"
+@fa "حسگر"
+package sensor
+import gui.device
+import math
+mut _running := Vector {} as Vector<bool>
+mut _seen := Vector {} as Vector<int>
+mut _last := Vector {} as Vector<Reading>
+mut _hooks := Vector {} as Vector<func (Reading)>
+mut _hooked := Vector {} as Vector<bool>
+mut _listening := false
+@en "Kind"
+@fa "نوع"
+pub enum Kind:
+@en "Accelerometer"
+@fa "شتاب سنج"
+Accelerometer, @en "Gyroscope"
+@fa "ژیروسکوپ"
+Gyroscope, @en "Magnetometer"
+@fa "مغناطیس سنج"
+Magnetometer, @en "Gravity"
+@fa "گرانش"
+Gravity, @en "LinearAcceleration"
+@fa "شتاب خطی"
+LinearAcceleration, @en "Rotation"
+@fa "چرخش"
+Rotation, @en "Pressure"
+@fa "فشار"
+Pressure, @en "Light"
+@fa "نور"
+Light, @en "Proximity"
+@fa "نزدیکی"
+Proximity, @en "StepCounter"
+@fa "گام شمار"
+StepCounter
+end
+@en "Reading"
+@fa "خوانش"
+pub struct Reading:
+@en "x"
+@fa "ایکس"
+pub x: f64 = 0.0
+@en "y"
+@fa "ایگرگ"
+pub y: f64 = 0.0
+@en "z"
+@fa "زد"
+pub z: f64 = 0.0
+@en "w"
+@fa "دبلیو"
+pub w: f64 = 0.0
+@en "accuracy"
+@fa "دقت"
+pub accuracy: int = 0
+@en "timestamp"
+@fa "مهر زمان"
+pub timestamp: f64 = 0.0
+end
+@en "Angles"
+@fa "زاویه‌ها"
+pub struct Angles:
+@en "pitch"
+@fa "شیب"
+pub pitch: f64 = 0.0
+@en "roll"
+@fa "غلت"
+pub roll: f64 = 0.0
+@en "yaw"
+@fa "سمت"
+pub yaw: f64 = 0.0
+end
+func _init():
+if _running.Len() > 0:
+ret
+end
+repeat 10:
+_running.Push(false)
+_seen.Push(0)
+_last.Push(Reading {})
+_hooks.Push((_r: Reading): ret end)
+_hooked.Push(false)
+end
+end
+func _index(kind: Kind): int:
+ret match kind:
+Kind.Accelerometer: 0 end
+Kind.Gyroscope: 1 end
+Kind.Magnetometer: 2 end
+Kind.Gravity: 3 end
+Kind.LinearAcceleration: 4 end
+Kind.Rotation: 5 end
+Kind.Pressure: 6 end
+Kind.Light: 7 end
+Kind.Proximity: 8 end
+else: 9 end
+end
+end
+func _deliver(i: int, r: Reading):
+_last.Set(i, r)
+if _hooked.Get(i):
+hook := _hooks.Get(i)
+hook(r)
+end
+end
+func _on_host():
+repeat 10 in i:
+if _running.Get(i):
+n := _os_count(i)
+if n != _seen.Get(i):
+_seen.Set(i, n)
+_deliver(i, _os_read(i))
+end
+end
+end
+end
+func _listen():
+if _listening:
+ret
+end
+_listening = true
+device.Listen((): _on_host() end)
+end
+func _clamp(v: f64, lo: f64, hi: f64): f64:
+if v < lo:
+ret lo
+end
+if v > hi:
+ret hi
+end
+ret v
+end
+@en "IsSupported"
+@fa "پشتیبانی می‌شود"
+pub func IsSupported(): bool:
+ret _os_supported()
+end
+@en "Available"
+@fa "موجود"
+pub func Available(kind: Kind): bool:
+ret _os_available(_index(kind))
+end
+@en "Start"
+@fa "شروع"
+pub func Start(kind: Kind, hz: int): bool:
+_init()
+_listen()
+i := _index(kind)
+mut rate := hz
+if rate < 1:
+rate = 60
+end
+if rate > 1000:
+rate = 1000
+end
+_seen.Set(i, _os_count(i))
+if not _os_start(i, rate):
+if _running.Get(i):
+_ok := _os_stop(i)
+_running.Set(i, false)
+end
+ret false
+end
+_running.Set(i, true)
+ret true
+end
+@en "Stop"
+@fa "توقف"
+pub func Stop(kind: Kind):
+_init()
+i := _index(kind)
+if _running.Get(i):
+_ok := _os_stop(i)
+_running.Set(i, false)
+end
+end
+@en "IsRunning"
+@fa "فعال است"
+pub func IsRunning(kind: Kind): bool:
+_init()
+ret _running.Get(_index(kind))
+end
+@en "Last"
+@fa "آخرین"
+pub func Last(kind: Kind): Reading:
+_init()
+ret _last.Get(_index(kind))
+end
+@en "OnReading"
+@fa "هنگام خوانش"
+pub func OnReading(kind: Kind, hook: func (Reading)):
+_init()
+i := _index(kind)
+_hooks.Set(i, hook)
+_hooked.Set(i, true)
+end
+@en "Feed"
+@fa "خوراندن"
+pub func Feed(kind: Kind, r: Reading):
+_init()
+_deliver(_index(kind), r)
+end
+@en "ToAngles"
+@fa "زاویه های چرخش"
+pub func ToAngles(r: Reading): Angles:
+m1 := 2.0 * (r.x * r.y - r.z * r.w)
+m4 := 1.0 - 2.0 * (r.x * r.x + r.z * r.z)
+m6 := 2.0 * (r.x * r.z - r.y * r.w)
+m7 := 2.0 * (r.y * r.z + r.x * r.w)
+m8 := 1.0 - 2.0 * (r.x * r.x + r.y * r.y)
+deg := 180.0 / math.PI
+ret Angles {
+pitch = math.Asin(_clamp(m7, -1.0, 1.0)) * deg,
+roll = math.Atan2(-m6, m8) * deg,
+yaw = math.Atan2(m1, m4) * deg
+}
+end
+@en "Heading"
+@fa "جهت قطب نما"
+pub func Heading(r: Reading): f64:
+yaw := ToAngles(r).yaw
+if yaw < 0.0:
+ret yaw + 360.0
+end
+ret yaw
+end
+@en "Magnitude"
+@fa "اندازه"
+pub func Magnitude(r: Reading): f64:
+ret math.Sqrt(r.x * r.x + r.y * r.y + r.z * r.z)
+end
+@en "LowPass"
+@fa "صافی پایین"
+pub func LowPass(prev: Reading, next: Reading, alpha: f64): Reading:
+a := _clamp(alpha, 0.0, 1.0)
+ret Reading {
+x = prev.x + a * (next.x - prev.x),
+y = prev.y + a * (next.y - prev.y),
+z = prev.z + a * (next.z - prev.z),
+w = prev.w + a * (next.w - prev.w),
+accuracy = next.accuracy,
+timestamp = next.timestamp
+}
+end
+@en "FromOrientation"
+@fa "ساخت چرخش"
+pub func FromOrientation(alpha: f64, beta: f64, gamma: f64): Reading:
+half := math.PI / 360.0
+cx := math.Cos(beta * half)
+sx := math.Sin(beta * half)
+cy := math.Cos(gamma * half)
+sy := math.Sin(gamma * half)
+cz := math.Cos(alpha * half)
+sz := math.Sin(alpha * half)
+ret Reading {
+x = sx * cy * cz - cx * sy * sz,
+y = cx * sy * cz + sx * cy * sz,
+z = cx * cy * sz + sx * sy * cz,
+w = cx * cy * cz - sx * sy * sz,
+accuracy = 3
+}
+end
+package sensor
+if defined(SALAM_JS):
+import dom
+extern:
+func salam_js_is_nullish(value: i64): bool
+func salam_js_typeof(value: i64): str
+func salam_js_to_str(value: i64): str
+func salam_js_call(obj: i64, method: str, ...): i64
+end
+mut _web_vals := Vector {} as Vector<Reading>
+mut _web_counts := Vector {} as Vector<int>
+mut _web_motion := false
+mut _web_orient := false
+mut _web_frame := false
+mut _web_motion_asked := false
+mut _web_orient_asked := false
+func _web_init():
+if _web_vals.Len() > 0:
+ret
+end
+repeat 10:
+_web_vals.Push(Reading {})
+_web_counts.Push(0)
+end
+end
+func _web_has(name: str): bool:
+ret not salam_js_is_nullish(dom.Global(name))
+end
+func _web_flush(_t: f64):
+_web_frame = false
+_on_host()
+win := dom.Window()
+if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+_r := dom.Call0(win, "__salam_invalidate")
+end
+end
+func _web_put(kind: int, r: Reading):
+if not _running.Get(kind):
+ret
+end
+_web_vals.Set(kind, r)
+_web_counts.Set(kind, _web_counts.Get(kind) + 1)
+if not _web_frame:
+_web_frame = true
+dom.RequestFrame((t: f64): _web_flush(t) end)
+end
+end
+func _web_full(v: i64, a: str, b: str, c: str): bool:
+if salam_js_is_nullish(v) or salam_js_is_nullish(dom.GetProp(v, a)):
+ret false
+end
+ret not salam_js_is_nullish(dom.GetProp(v, b)) and not salam_js_is_nullish(dom.GetProp(v, c))
+end
+func _web_vec(v: i64, scale: f64, t: f64): Reading:
+ret Reading {
+x = dom.GetNum(v, "x") * scale,
+y = dom.GetNum(v, "y") * scale,
+z = dom.GetNum(v, "z") * scale,
+accuracy = 3,
+timestamp = t
+}
+end
+func _web_on_motion(ev: i64):
+t := dom.GetNum(ev, "timeStamp") / 1000.0
+all := dom.GetProp(ev, "accelerationIncludingGravity")
+lin := dom.GetProp(ev, "acceleration")
+has_all := _web_full(all, "x", "y", "z")
+has_lin := _web_full(lin, "x", "y", "z")
+if has_all:
+_web_put(0, _web_vec(all, 1.0, t))
+end
+if has_lin:
+_web_put(4, _web_vec(lin, 1.0, t))
+end
+if has_all and has_lin:
+a := _web_vec(all, 1.0, t)
+l := _web_vec(lin, 1.0, t)
+_web_put(3, Reading { x = a.x - l.x, y = a.y - l.y, z = a.z - l.z, accuracy = 3, timestamp = t })
+end
+rate := dom.GetProp(ev, "rotationRate")
+if _web_full(rate, "alpha", "beta", "gamma"):
+rad := math.PI / 180.0
+_web_put(1, Reading {
+x = dom.GetNum(rate, "beta") * rad,
+y = dom.GetNum(rate, "gamma") * rad,
+z = dom.GetNum(rate, "alpha") * rad,
+accuracy = 3,
+timestamp = t
+})
+end
+end
+func _web_on_orient(ev: i64):
+if not _web_full(ev, "alpha", "beta", "gamma"):
+ret
+end
+mut alpha := dom.GetNum(ev, "alpha")
+mut accuracy := 0
+if dom.GetBool(ev, "absolute"):
+accuracy = 3
+else not salam_js_is_nullish(dom.GetProp(ev, "webkitCompassHeading")) and dom.GetNum(ev, "webkitCompassAccuracy") >= 0.0:
+alpha = 360.0 - dom.GetNum(ev, "webkitCompassHeading")
+accuracy = 2
+end
+mut r := FromOrientation(alpha, dom.GetNum(ev, "beta"), dom.GetNum(ev, "gamma"))
+r.accuracy = accuracy
+r.timestamp = dom.GetNum(ev, "timeStamp") / 1000.0
+_web_put(5, r)
+end
+func _web_retry(motion: bool):
+if motion:
+_web_motion_asked = false
+else:
+_web_orient_asked = false
+end
+end
+func _web_ask(name: str, motion: bool):
+api := dom.Global(name)
+if salam_js_is_nullish(api):
+ret
+end
+if salam_js_typeof(dom.GetProp(api, "requestPermission")) == "function":
+p := dom.Call0(api, "requestPermission")
+_q := salam_js_call(
+p,
+"then",
+(v: i64):
+if salam_js_to_str(v) != "granted":
+_web_retry(motion)
+end
+end,
+(_e: i64): _web_retry(motion) end
+)
+end
+end
+func _os_supported(): bool:
+ret _web_has("DeviceMotionEvent") or _web_has("DeviceOrientationEvent")
+end
+func _os_available(kind: int): bool:
+if kind == 5:
+ret _web_has("DeviceOrientationEvent")
+end
+if kind == 0 or kind == 1 or kind == 3 or kind == 4:
+ret _web_has("DeviceMotionEvent")
+end
+ret false
+end
+func _os_start(kind: int, _hz: int): bool:
+if not _os_available(kind):
+ret false
+end
+_web_init()
+if kind == 5:
+if not _web_orient_asked:
+_web_orient_asked = true
+_web_ask("DeviceOrientationEvent", false)
+end
+if not _web_orient:
+_web_orient = true
+win := dom.Window()
+if salam_js_typeof(dom.GetProp(win, "ondeviceorientationabsolute")) != "undefined":
+dom.OnWindowE("deviceorientationabsolute", (ev: i64): _web_on_orient(ev) end)
+else:
+dom.OnWindowE("deviceorientation", (ev: i64): _web_on_orient(ev) end)
+end
+end
+else:
+if not _web_motion_asked:
+_web_motion_asked = true
+_web_ask("DeviceMotionEvent", true)
+end
+if not _web_motion:
+_web_motion = true
+dom.OnWindowE("devicemotion", (ev: i64): _web_on_motion(ev) end)
+end
+end
+ret true
+end
+func _os_stop(_kind: int): bool:
+ret true
+end
+func _os_count(kind: int): int:
+_web_init()
+ret _web_counts.Get(kind)
+end
+func _os_read(kind: int): Reading:
+_web_init()
+ret _web_vals.Get(kind)
+end
+end
 package sound
 if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
 import gui.device
@@ -484691,6 +485201,526 @@ list.Ref(i).Free()
 end
 list.Free()
 end
+@en "net/webrtc/srtp"
+@fa "اس آر تی پی"
+package srtp
+import mem
+import crypto
+import tls
+import net.webrtc.rtp
+const _CM_TAG := 10
+const _AUTH_SIZE := 20
+const _WINDOW := 1024
+const _MAX_STREAMS := 1024
+const _MAX_PACKET := 65535
+const _MAX_ROLLOVER := 0xFFFFFFFF
+const _MAX_CONTROL := 0x7FFFFFFF
+@en "Profile"
+@fa "نمایه"
+pub enum Profile:
+@en "Aes128CmSha1"
+@fa "ای ای اس۱۲۸ با اچ مک"
+Aes128CmSha1 = 1, @en "Aes128Gcm"
+@fa "ای ای اس۱۲۸ جی سی ام"
+Aes128Gcm = 7, @en "Aes256Gcm"
+@fa "ای ای اس۲۵۶ جی سی ام"
+Aes256Gcm = 8
+end
+struct Keys:
+pub cipher: void* = null
+pub salt: Vector<u8> = Vector {}
+pub auth: Vector<u8> = Vector {}
+end
+struct Track:
+pub ssrc: u32 = 0 as u32
+pub highest: i64 = -1
+pub seen: Vector<u64> = Vector {}
+end
+struct Context:
+pub profile: Profile = Profile.Aes128CmSha1
+pub media: Keys = Keys {}
+pub control: Keys = Keys {}
+pub media_tracks: Vector<Track> = Vector {}
+pub control_tracks: Vector<Track> = Vector {}
+end
+@en "Sender"
+@fa "فرستنده"
+pub struct Sender:
+pub _context: Context = Context {}
+@en "Protect"
+@fa "محافظت"
+pub func Protect(packet: Vector<u8>): Vector<u8> throw:
+start := try _header(packet, packet.Len())
+ssrc := _get32(packet, 8)
+at := try _track(this._context.media_tracks, ssrc)
+index := _estimate(this._context.media_tracks.Get(at).highest, _get16(packet, 2))
+try _refuse_replay(this._context.media_tracks.Get(at), index)
+out := try _seal_media(this._context, packet, start, ssrc, index)
+_mark(this._context.media_tracks, at, index)
+ret out
+end
+@en "ProtectControl"
+@fa "محافظت کنترل"
+pub func ProtectControl(packet: Vector<u8>): Vector<u8> throw:
+try _control_header(packet, packet.Len())
+ssrc := _get32(packet, 4)
+at := try _track(this._context.control_tracks, ssrc)
+index := this._context.control_tracks.Get(at).highest + (1 as i64)
+if index > (_MAX_CONTROL as i64):
+throw Error.New(ErrorKind.OutOfRange, "the SRTCP key has protected its last packet")
+end
+out := try _seal_control(this._context, packet, ssrc, index)
+_mark(this._context.control_tracks, at, index)
+ret out
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+_free_context(this._context)
+end
+end
+@en "Receiver"
+@fa "گیرنده"
+pub struct Receiver:
+pub _context: Context = Context {}
+@en "Open"
+@fa "گشودن"
+pub func Open(packet: Vector<u8>): Vector<u8> throw:
+body := packet.Len() - _tag_size(this._context.profile)
+start := try _header(packet, body)
+ssrc := _get32(packet, 8)
+known := _find(this._context.media_tracks, ssrc)
+track := known < 0 ? Track {} : this._context.media_tracks.Get(known)
+index := _estimate(track.highest, _get16(packet, 2))
+try _refuse_replay(track, index)
+mut out := try _open_media(this._context, packet, start, body, ssrc, index)
+try:
+at := try _track(this._context.media_tracks, ssrc)
+_mark(this._context.media_tracks, at, index)
+catch e:
+out.Free()
+throw e
+end
+ret out
+end
+@en "OpenControl"
+@fa "گشودن کنترل"
+pub func OpenControl(packet: Vector<u8>): Vector<u8> throw:
+body := packet.Len() - _tag_size(this._context.profile) - 4
+try _control_header(packet, body)
+ssrc := _get32(packet, 4)
+word := _get32(packet, _word_at(this._context.profile, packet.Len()))
+index := (word & (_MAX_CONTROL as u32)) as i64
+known := _find(this._context.control_tracks, ssrc)
+track := known < 0 ? Track {} : this._context.control_tracks.Get(known)
+try _refuse_replay(track, index)
+mut out := try _open_control(this._context, packet, body, ssrc, word)
+try:
+at := try _track(this._context.control_tracks, ssrc)
+_mark(this._context.control_tracks, at, index)
+catch e:
+out.Free()
+throw e
+end
+ret out
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+_free_context(this._context)
+end
+end
+func _get16(v: Vector<u8>, at: int): int:
+ret ((v.Get(at) as int) << 8) | (v.Get(at + 1) as int)
+end
+func _get32(v: Vector<u8>, at: int): u32:
+ret ((_get16(v, at) as u32) << (16 as u32)) | (_get16(v, at + 2) as u32)
+end
+func _set32(v &: Vector<u8>, at: int, n: u32):
+repeat 4 in i:
+v.Set(at + i, ((n >> ((24 - i * 8) as u32)) & (255 as u32)) as u8)
+end
+end
+func _copy(out: void*, from: Vector<u8>, n: int):
+if n > 0:
+mem.Copy(out, from.data as void*, n as u64)
+end
+end
+func _wipe(v &: Vector<u8>):
+if v.Len() > 0:
+mem.Set(v.data as void*, 0, v.Len() as u64)
+end
+v.Free()
+end
+func _is_gcm(profile: Profile): bool:
+ret profile != Profile.Aes128CmSha1
+end
+func _tag_size(profile: Profile): int:
+ret _is_gcm(profile) ? tls.AEAD_TAG_LEN : _CM_TAG
+end
+func _word_at(profile: Profile, n: int): int:
+ret _is_gcm(profile) ? n - 4 : n - 4 - _CM_TAG
+end
+func _denied(): Error:
+ret Error.New(ErrorKind.PermissionDenied, "the packet failed authentication")
+end
+func _header(packet: Vector<u8>, body: int): int throw:
+if packet.Len() > _MAX_PACKET:
+throw Error.New(ErrorKind.OutOfRange, "the packet is longer than 65535 bytes")
+end
+start := rtp.HeaderLength(packet)
+if start < 0 or start > body:
+throw Error.New(ErrorKind.Syntax, "the RTP packet is malformed")
+end
+ret start
+end
+func _control_header(packet: Vector<u8>, body: int) throw:
+if packet.Len() > _MAX_PACKET:
+throw Error.New(ErrorKind.OutOfRange, "the packet is longer than 65535 bytes")
+end
+if body < 8 or ((packet.Get(0) as int) >> 6) != 2:
+throw Error.New(ErrorKind.Syntax, "the RTCP packet is malformed")
+end
+end
+func _find(tracks: Vector<Track>, ssrc: u32): int:
+repeat tracks.Len() in i:
+if tracks.Get(i).ssrc == ssrc:
+ret i
+end
+end
+ret -1
+end
+func _track(tracks &: Vector<Track>, ssrc: u32): int throw:
+at := _find(tracks, ssrc)
+if at >= 0:
+ret at
+end
+if tracks.Len() >= _MAX_STREAMS:
+throw Error.New(ErrorKind.OutOfRange, "one key protects at most 1024 streams")
+end
+mut t := Track { ssrc = ssrc }
+repeat _WINDOW / 64:
+t.seen.Push(0 as u64)
+end
+tracks.Push(t)
+ret tracks.Len() - 1
+end
+func _estimate(highest: i64, sequence: int): i64:
+if highest < (0 as i64):
+ret sequence
+end
+mut rollover := highest >> (16 as i64)
+last := (highest & (0xFFFF as i64)) as int
+if last < 32768:
+if sequence - last > 32768:
+rollover--
+end
+else last - 32768 > sequence:
+rollover++
+end
+ret rollover * (65536 as i64) + (sequence as i64)
+end
+func _refuse_replay(track: Track, index: i64) throw:
+if index < (0 as i64) or (index >> (16 as i64)) > _MAX_ROLLOVER:
+throw Error.New(ErrorKind.OutOfRange, "the packet is outside the life of the key")
+end
+if index > track.highest:
+ret
+end
+if track.highest - index >= (_WINDOW as i64):
+throw Error.New(ErrorKind.OutOfRange, "the packet is too old to check for a replay")
+end
+bit := (index % (_WINDOW as i64)) as int
+if ((track.seen.Get(bit / 64) >> ((bit % 64) as u64)) & (1 as u64)) != (0 as u64):
+throw Error.New(ErrorKind.AlreadyExists, "the packet was seen before")
+end
+end
+func _mark(tracks &: Vector<Track>, at: int, index: i64):
+mut t := tracks.Get(at)
+if index - t.highest >= (_WINDOW as i64):
+repeat t.seen.Len() in i:
+t.seen.Set(i, 0 as u64)
+end
+else:
+mut i := t.highest + (1 as i64)
+until i < index:
+bit := (i % (_WINDOW as i64)) as int
+word := t.seen.Get(bit / 64)
+t.seen.Set(bit / 64, word & ~((1 as u64) << ((bit % 64) as u64)))
+i++
+end
+end
+bit := (index % (_WINDOW as i64)) as int
+word := t.seen.Get(bit / 64)
+t.seen.Set(bit / 64, word | ((1 as u64) << ((bit % 64) as u64)))
+if index > t.highest:
+t.highest = index
+end
+tracks.Set(at, t)
+end
+func _nonce(salt: Vector<u8>, size: int, ssrc: u32, ssrc_at: int, index: i64, index_at: int): Vector<u8>:
+mut iv := Vector {} as Vector<u8>
+repeat size in i:
+iv.Push(i < salt.Len() ? salt.Get(i) : 0 as u8)
+end
+repeat 4 in i:
+part := ((ssrc >> ((24 - i * 8) as u32)) & (255 as u32)) as u8
+iv.Set(ssrc_at + i, iv.Get(ssrc_at + i) ^ part)
+end
+repeat 6 in i:
+part := ((index >> ((40 - i * 8) as i64)) & (255 as i64)) as u8
+iv.Set(index_at + i, iv.Get(index_at + i) ^ part)
+end
+ret iv
+end
+func _counter(keys: Keys, ssrc: u32, index: i64, data &: Vector<u8>, at: int, n: int):
+mut iv := _nonce(keys.salt, 16, ssrc, 4, index, 8)
+place := ((data.data as i64) + (at as i64)) as void*
+tls.AesCtrXor(keys.cipher, iv.data as void*, place, place, n)
+iv.Free()
+end
+func _sign(keys: Keys, data: Vector<u8>, n: int): Vector<u8>:
+mut tag := Vector {} as Vector<u8>
+tag.Alloc(_AUTH_SIZE)
+crypto.HmacSha1Raw(
+keys.auth.data as void*, keys.auth.Len(), data.data as void*, n, tag.data as void*
+)
+ret tag
+end
+func _verify(keys: Keys, data: Vector<u8>, n: int, packet: Vector<u8>, at: int): bool:
+mut tag := _sign(keys, data, n)
+mut different := 0
+repeat _CM_TAG in i:
+different |= (tag.Get(i) as int) ^ (packet.Get(at + i) as int)
+end
+tag.Free()
+ret different == 0
+end
+func _seal_media(c: Context, packet: Vector<u8>, start: int, ssrc: u32, index: i64): Vector<u8> throw:
+n := packet.Len()
+size := n + _tag_size(c.profile)
+if size > _MAX_PACKET:
+throw Error.New(ErrorKind.OutOfRange, "the packet is longer than 65535 bytes")
+end
+mut out := Vector {} as Vector<u8>
+out.Alloc(size)
+_copy(out.data as void*, packet, n)
+if _is_gcm(c.profile):
+mut iv := _nonce(c.media.salt, 12, ssrc, 2, index, 6)
+tls.AeadSeal(
+c.media.cipher,
+iv.data as void*,
+out.data as void*,
+start,
+((out.data as i64) + (start as i64)) as void*,
+n - start,
+((out.data as i64) + (start as i64)) as void*
+)
+iv.Free()
+ret out
+end
+_counter(c.media, ssrc, index, out, start, n - start)
+_set32(out, n, (index >> (16 as i64)) as u32)
+mut tag := _sign(c.media, out, n + 4)
+_copy(((out.data as i64) + (n as i64)) as void*, tag, _CM_TAG)
+tag.Free()
+ret out
+end
+func _open_media(
+c: Context, packet: Vector<u8>, start: int, body: int, ssrc: u32, index: i64
+): Vector<u8> throw:
+mut out := Vector {} as Vector<u8>
+out.Alloc(body + tls.AEAD_TAG_LEN)
+_copy(out.data as void*, packet, body + _tag_size(c.profile))
+if _is_gcm(c.profile):
+mut iv := _nonce(c.media.salt, 12, ssrc, 2, index, 6)
+good := tls.AeadOpen(
+c.media.cipher,
+iv.data as void*,
+out.data as void*,
+start,
+((out.data as i64) + (start as i64)) as void*,
+body - start,
+((out.data as i64) + (start as i64)) as void*
+)
+iv.Free()
+if not good:
+_wipe(out)
+throw _denied()
+end
+else:
+_set32(out, body, (index >> (16 as i64)) as u32)
+if not _verify(c.media, out, body + 4, packet, body):
+out.Free()
+throw _denied()
+end
+_counter(c.media, ssrc, index, out, start, body - start)
+end
+out.Alloc(body)
+ret out
+end
+func _control_aad(packet: Vector<u8>, n: int, word: u32): Vector<u8>:
+mut aad := Vector {} as Vector<u8>
+aad.Alloc(n + 4)
+_copy(aad.data as void*, packet, n)
+_set32(aad, n, word)
+ret aad
+end
+func _seal_control(c: Context, packet: Vector<u8>, ssrc: u32, index: i64): Vector<u8> throw:
+n := packet.Len()
+size := n + _tag_size(c.profile) + 4
+if size > _MAX_PACKET:
+throw Error.New(ErrorKind.OutOfRange, "the packet is longer than 65535 bytes")
+end
+word := (index as u32) | (0x80000000 as u32)
+mut out := Vector {} as Vector<u8>
+out.Alloc(size)
+_copy(out.data as void*, packet, n)
+if _is_gcm(c.profile):
+mut iv := _nonce(c.control.salt, 12, ssrc, 2, index, 6)
+mut aad := _control_aad(packet, 8, word)
+tls.AeadSeal(
+c.control.cipher,
+iv.data as void*,
+aad.data as void*,
+12,
+((out.data as i64) + (8 as i64)) as void*,
+n - 8,
+((out.data as i64) + (8 as i64)) as void*
+)
+iv.Free()
+aad.Free()
+_set32(out, size - 4, word)
+ret out
+end
+_counter(c.control, ssrc, index, out, 8, n - 8)
+_set32(out, n, word)
+mut tag := _sign(c.control, out, n + 4)
+_copy(((out.data as i64) + (n as i64) + (4 as i64)) as void*, tag, _CM_TAG)
+tag.Free()
+ret out
+end
+func _open_control(c: Context, packet: Vector<u8>, body: int, ssrc: u32, word: u32): Vector<u8> throw:
+secret := (word >> (31 as u32)) == (1 as u32)
+index := (word & (_MAX_CONTROL as u32)) as i64
+mut out := Vector {} as Vector<u8>
+out.Alloc(body + tls.AEAD_TAG_LEN)
+_copy(out.data as void*, packet, body + _tag_size(c.profile))
+if _is_gcm(c.profile):
+clear := secret ? 8 : body
+mut iv := _nonce(c.control.salt, 12, ssrc, 2, index, 6)
+mut aad := _control_aad(packet, clear, word)
+good := tls.AeadOpen(
+c.control.cipher,
+iv.data as void*,
+aad.data as void*,
+clear + 4,
+((out.data as i64) + (clear as i64)) as void*,
+body - clear,
+((out.data as i64) + (clear as i64)) as void*
+)
+iv.Free()
+aad.Free()
+if not good:
+_wipe(out)
+throw _denied()
+end
+else:
+_set32(out, body, word)
+if not _verify(c.control, out, body + 4, packet, body + 4):
+out.Free()
+throw _denied()
+end
+if secret:
+_counter(c.control, ssrc, index, out, 8, body - 8)
+end
+end
+out.Alloc(body)
+ret out
+end
+func _derive(master: void*, salt: Vector<u8>, label: int, n: int): Vector<u8>:
+mut iv := Vector {} as Vector<u8>
+repeat 16 in i:
+iv.Push(i < salt.Len() ? salt.Get(i) : 0 as u8)
+end
+iv.Set(7, iv.Get(7) ^ (label as u8))
+mut out := Vector {} as Vector<u8>
+repeat n:
+out.Push(0 as u8)
+end
+tls.AesCtrXor(master, iv.data as void*, out.data as void*, out.data as void*, n)
+iv.Free()
+ret out
+end
+func _new_keys(profile: Profile, master: void*, salt: Vector<u8>, label: int): Keys:
+mut key := _derive(master, salt, label, KeyLength(profile))
+mut keys := Keys { salt = _derive(master, salt, label + 2, SaltLength(profile)) }
+if _is_gcm(profile):
+kind := profile == Profile.Aes128Gcm ? tls.AEAD_AES_128_GCM : tls.AEAD_AES_256_GCM
+keys.cipher = tls.AeadNew(kind, key.data as void*)
+else:
+keys.cipher = tls.AesCtrNew(key.data as void*, key.Len())
+keys.auth = _derive(master, salt, label + 1, _AUTH_SIZE)
+end
+_wipe(key)
+ret keys
+end
+func _new_context(profile: Profile, key: Vector<u8>, salt: Vector<u8>): Context throw:
+if key.Len() != KeyLength(profile) or salt.Len() != SaltLength(profile):
+throw Error.New(
+ErrorKind.InvalidArgument, "the SRTP master key or salt has the wrong length"
+)
+end
+master := tls.AesCtrNew(key.data as void*, key.Len())
+mut c := Context { profile = profile }
+c.media = _new_keys(profile, master, salt, 0)
+c.control = _new_keys(profile, master, salt, 3)
+tls.AesCtrFree(master)
+ret c
+end
+func _free_keys(profile: Profile, keys &: Keys):
+if _is_gcm(profile):
+tls.AeadFree(keys.cipher)
+else:
+tls.AesCtrFree(keys.cipher)
+end
+keys.cipher = null
+_wipe(keys.salt)
+_wipe(keys.auth)
+end
+func _free_tracks(tracks &: Vector<Track>):
+repeat tracks.Len() in i:
+mut seen := tracks.Get(i).seen
+seen.Free()
+end
+tracks.Free()
+end
+func _free_context(c &: Context):
+_free_keys(c.profile, c.media)
+_free_keys(c.profile, c.control)
+_free_tracks(c.media_tracks)
+_free_tracks(c.control_tracks)
+end
+@en "KeyLength"
+@fa "طول کلید"
+pub func KeyLength(profile: Profile): int:
+ret profile == Profile.Aes256Gcm ? 32 : 16
+end
+@en "SaltLength"
+@fa "طول نمک"
+pub func SaltLength(profile: Profile): int:
+ret _is_gcm(profile) ? 12 : 14
+end
+@en "NewSender"
+@fa "فرستنده تازه"
+pub func NewSender(profile: Profile, key: Vector<u8>, salt: Vector<u8>): Sender throw:
+ret Sender { _context = try _new_context(profile, key, salt) }
+end
+@en "NewReceiver"
+@fa "گیرنده تازه"
+pub func NewReceiver(profile: Profile, key: Vector<u8>, salt: Vector<u8>): Receiver throw:
+ret Receiver { _context = try _new_context(profile, key, salt) }
+end
 package stun
 import mem
 import time
@@ -494596,7 +495626,7 @@ end
 @en "QueryDefaultForMime"
 @fa "پرس‌وجوی پیش‌فرض برای مایم"
 pub func QueryDefaultForMime(mime: str): str:
-if mime.Len() == 0: ret str.Clone("") end
+if mime.Len() == 0 or str.StartsWith(mime, "-"): ret str.Clone("") end
 if SALAM_OS_LINUX or SALAM_OS_BSD:
 ret tool.Read("xdg-mime", ["query", "default", mime])
 else:
@@ -494685,6 +495715,7 @@ end
 pub func SetDefaultForMimeLinux(mime: str, desktop_file: str): bool:
 if SALAM_OS_LINUX or SALAM_OS_BSD:
 if mime.Len() == 0 or desktop_file.Len() == 0: ret false end
+if str.StartsWith(mime, "-") or str.StartsWith(desktop_file, "-"): ret false end
 ret tool.Code("xdg-mime", ["default", desktop_file, mime]) == 0
 else:
 ret false
@@ -494731,17 +495762,16 @@ end
 @fa "باز کردن با"
 pub func OpenWith(app_cmd: str, target: str): bool:
 if app_cmd.Len() == 0 or target.Len() == 0: ret false end
+item := tool.Local(target)
+defer mem.Free(item as void*)
 if SALAM_OS_WINDOWS:
-if str.Contains(target, "\""):
-ret false
-end
-params := "\"" + target + "\""
+params := tool.Quoted(item)
 defer mem.Free(params as void*)
 ret tool.ShellOpen(app_cmd, params)
 else SALAM_OS_MAC:
-ret tool.Code("open", ["-a", app_cmd, target]) == 0 or _start_with(app_cmd, target)
+ret tool.Code("open", ["-a", app_cmd, item]) == 0 or _start_with(app_cmd, item)
 else:
-ret _start_with(app_cmd, target)
+ret _start_with(app_cmd, item)
 end
 end
 @en "Note"
@@ -496494,28 +497524,13 @@ import str
 import filepath
 import os.internal.tool
 import os.shell
-func _open(target: str): bool:
-if str.StartsWith(target, "-"):
-ret false
-end
-if SALAM_OS_WINDOWS:
-ret tool.ShellOpen(target, "")
-else SALAM_OS_MAC:
-ret tool.Code("open", [target]) == 0
-else:
-ret tool.Code("xdg-open", [target]) == 0 or tool.Code("gio", ["open", target]) == 0 or tool.Code("sensible-browser", [target]) == 0
-end
-end
-func _local(path: str): str:
-ret str.StartsWith(path, "-") ? "./" + path : str.Clone(path)
-end
 @en "OpenURL"
 @fa "باز کردن نشانی"
 pub func OpenURL(url: str): bool:
 if str.Len(url) == 0:
 ret false
 end
-ret _open(url)
+ret tool.Open(url)
 end
 @en "OpenPath"
 @fa "باز کردن مسیر"
@@ -496528,9 +497543,9 @@ if not str.Contains(path, "://") and not str.StartsWith(path, "mailto:"):
 ret false
 end
 end
-target := _local(path)
+target := tool.Local(path)
 defer mem.Free(target as void*)
-ret _open(target)
+ret tool.Open(target)
 end
 @en "Reveal"
 @fa "نمایش در پوشه"
@@ -496540,9 +497555,7 @@ ret false
 end
 if SALAM_OS_WINDOWS:
 if os.Exists(path):
-params := "/select,\"" + path + "\""
-defer mem.Free(params as void*)
-ret tool.ShellOpen("explorer.exe", params)
+ret tool.Select(path)
 end
 parent := filepath.Dir(path)
 defer mem.Free(parent as void*)
@@ -496552,9 +497565,7 @@ end
 ret false
 else SALAM_OS_MAC:
 if os.Exists(path):
-target := _local(path)
-defer mem.Free(target as void*)
-ret tool.Code("open", ["-R", target]) == 0
+ret tool.Select(path)
 end
 parent := filepath.Dir(path)
 defer mem.Free(parent as void*)
@@ -496564,9 +497575,7 @@ end
 ret false
 else:
 if os.Exists(path):
-item := _local(path)
-defer mem.Free(item as void*)
-if tool.Code("nautilus", ["--select", item]) == 0 or tool.Code("dolphin", ["--select", item]) == 0 or tool.Code("nemo", [item]) == 0:
+if tool.Select(path):
 ret true
 end
 end
@@ -499027,6 +500036,7 @@ end
 @en "os/internal/tool"
 @fa "ابزار سامانه"
 package tool
+import filepath
 import mem
 import os
 import os.shell
@@ -499040,12 +500050,43 @@ code_page: u32, flags: u32, mb_str: str, mb_len: i32, wide_buf: void*, wide_len:
 func ShellExecuteW(
 window: void*, verb: void*, file: void*, params: void*, folder: void*, show: int
 ): void*
+func LoadLibraryW(name: void*): void*
+func GetProcAddress(module: void*, name: str): void*
 end
 func _wide(s: str): void*:
 needed := MultiByteToWideChar(65001 as u32, 0 as u32, s, -1, null, 0)
 buf := mem.AllocateZeroed(((needed + 1) as u64) * (2 as u64))
 _n := MultiByteToWideChar(65001 as u32, 0 as u32, s, -1, buf, needed + 1)
 ret buf
+end
+func _recycle(path: str): bool:
+lib := _wide("shell32.dll")
+module := LoadLibraryW(lib)
+mem.Free(lib)
+if module == null:
+ret false
+end
+found := GetProcAddress(module, "SHFileOperationW")
+if found == null:
+ret false
+end
+run := found as extern stdcall func (void*) int
+wide64 := size(void*) == 8
+from := _wide(path)
+op := mem.AllocateZeroed(64 as u64)
+at := op as i64
+kind := (at + (wide64 ? 8 as i64 : 4 as i64)) as u32*
+kind[0] = 3 as u32
+source := (at + (wide64 ? 16 as i64 : 8 as i64)) as void**
+source[0] = from
+flags := (at + (wide64 ? 32 as i64 : 16 as i64)) as u16*
+flags[0] = 0x4054 as u16
+code := run(op)
+stopped := (at + (wide64 ? 36 as i64 : 18 as i64)) as u8*
+kept := stopped[0] != (0 as u8)
+mem.Free(from)
+mem.Free(op)
+ret code == 0 and not kept
 end
 end
 @en "ReadList"
@@ -499236,6 +500277,106 @@ mem.Free(line)
 ret (done as i64) > (32 as i64)
 else:
 ret file.Len() < 0 and params.Len() < 0
+end
+end
+@en "Quoted"
+@fa "آرگومان ویندوز"
+pub func Quoted(value: str): str:
+mut b := str.NewBuilder()
+str.BufAppendChar(b, 34)
+bytes := value as u8*
+mut slashes := 0
+repeat value.Len() in i:
+c := bytes[i] as int
+if c == 92:
+slashes++
+else:
+if c == 34:
+repeat slashes + 1:
+str.BufAppendChar(b, 92)
+end
+end
+slashes = 0
+end
+str.BufAppendChar(b, c)
+end
+repeat slashes:
+str.BufAppendChar(b, 92)
+end
+str.BufAppendChar(b, 34)
+out := str.BufStr(b)
+str.BufFree(b)
+ret out
+end
+@en "Local"
+@fa "مسیر بی گزینه"
+pub func Local(path: str): str:
+ret str.StartsWith(path, "-") ? "./" + path : str.Clone(path)
+end
+@en "Open"
+@fa "گشودن نشانی"
+pub func Open(target: str): bool:
+if target.Len() == 0 or str.StartsWith(target, "-"):
+ret false
+end
+if SALAM_OS_WINDOWS:
+ret ShellOpen(target, "")
+else SALAM_OS_MAC:
+ret Code("open", [target]) == 0
+else:
+ret Code("xdg-open", [target]) == 0 or Code("gio", ["open", target]) == 0 or Code("sensible-browser", [target]) == 0
+end
+end
+@en "Select"
+@fa "برگزیدن در پوشه"
+pub func Select(path: str): bool:
+item := Local(path)
+defer mem.Free(item as void*)
+if SALAM_OS_WINDOWS:
+if str.Contains(item, "\""):
+ret false
+end
+native := str.Replace(item, "/", "\\")
+params := "/select,\"" + native + "\""
+ok := ShellOpen("explorer.exe", params)
+mem.Free(native as void*)
+mem.Free(params as void*)
+ret ok
+else SALAM_OS_MAC:
+ret Code("open", ["-R", item]) == 0
+else:
+ret Code("nautilus", ["--select", item]) == 0 or Code("dolphin", ["--select", item]) == 0 or Code("nemo", [item]) == 0
+end
+end
+@en "Recycle"
+@fa "دور انداختن"
+pub func Recycle(path: str): bool:
+if not filepath.IsAbs(path):
+cwd := os.Cwd()
+if cwd.Len() == 0:
+ret false
+end
+joined := cwd + "/" + path
+done := Recycle(joined)
+mem.Free(cwd as void*)
+mem.Free(joined as void*)
+ret done
+end
+if SALAM_OS_WINDOWS:
+if str.Contains(path, "*") or str.Contains(path, "?") or str.Contains(path, "\""):
+ret false
+end
+native := str.Replace(path, "/", "\\")
+ok := _recycle(native)
+mem.Free(native as void*)
+ret ok
+else SALAM_OS_MAC:
+ret Code("osascript", [
+"-e", "on run argv", "-e", "set theItem to POSIX file (item 1 of argv)", "-e",
+"tell application \"Finder\" to delete theItem", "-e", "end run", path
+]) == 0
+else:
+ret Code("gio", ["trash", path]) == 0 or Code("trash-put", [path]) == 0 or Code("kioclient5", ["move", path, "trash:/"]) == 0
 end
 end
 @en "lockfile"
@@ -504761,7 +505902,7 @@ import os
 import mem
 import str
 import filepath
-import os.process
+import os.internal.tool
 mut _open_last_error := ""
 @en "TrashMetadata"
 @fa "فراداده سطل زباله"
@@ -504782,75 +505923,11 @@ pub supported: bool = false
 @fa "یادداشت"
 pub note: str = ""
 end
-func _system(cmd: str): int:
-if SALAM_OS_WINDOWS:
-mut args := Vector {} as Vector<str>
-args.Push("/c")
-args.Push(cmd)
-mut p := process.Start("cmd.exe", args)
-args.Free()
-if p.pid <= 0:
-ret 127
-end
-ret process.Wait(p)
-else:
-mut args := Vector {} as Vector<str>
-args.Push("-c")
-args.Push(cmd)
-mut p := process.Start("/bin/sh", args)
-args.Free()
-if p.pid <= 0:
-ret 127
-end
-ret process.Wait(p)
-end
-end
 func _set_err(msg: str):
 _open_last_error = str.Clone(msg)
 end
 func _clear_err():
 _open_last_error = ""
-end
-func _quote_sh(s: str): str:
-if s.Len() == 0: ret str.Clone("''") end
-mut sb := str.NewBuilder()
-str.BufAppendChar(sb, 39)
-n := s.Len()
-mut i := 0
-until i < n:
-ch := s.Substr(i, 1)
-if ch == "'":
-str.BufAppend(sb, "'\\''")
-else:
-str.BufAppend(sb, ch)
-end
-mem.Free(ch as void*)
-i++
-end
-str.BufAppendChar(sb, 39)
-out := str.BufStr(sb)
-str.BufFree(sb)
-ret out
-end
-func _quote_cmd(s: str): str:
-mut sb := str.NewBuilder()
-str.BufAppendChar(sb, 34)
-n := s.Len()
-mut i := 0
-until i < n:
-ch := s.Substr(i, 1)
-if ch == "\"":
-str.BufAppend(sb, "\"\"")
-else:
-str.BufAppend(sb, ch)
-end
-mem.Free(ch as void*)
-i++
-end
-str.BufAppendChar(sb, 34)
-out := str.BufStr(sb)
-str.BufFree(sb)
-ret out
 end
 @en "LastError"
 @fa "آخرین خطا"
@@ -504870,81 +505947,34 @@ _set_err("path does not exist")
 ret false
 end
 end
-if SALAM_OS_WINDOWS:
-q := _quote_cmd(path)
-cmd := "cmd /c start \"\" ".Concat(q)
-defer mem.Free(q as void*)
-defer mem.Free(cmd as void*)
-ok := _system(cmd) == 0
+target := os.Exists(path) ? tool.Local(path) : str.Clone(path)
+defer mem.Free(target as void*)
+ok := tool.Open(target)
 if ok:
 _clear_err()
 else:
 _set_err("failed to open path")
 end
 ret ok
-else SALAM_OS_MAC:
-q := _quote_sh(path)
-cmd := "open ".Concat(q)
-defer mem.Free(q as void*)
-defer mem.Free(cmd as void*)
-ok := _system(cmd) == 0
-if ok:
-_clear_err()
-else:
-_set_err("failed to open path")
-end
-ret ok
-else:
-q := _quote_sh(path)
-cmd := "xdg-open ".Concat(q).Concat(" >/dev/null 2>&1 || gio open ").Concat(q).Concat(
-" >/dev/null 2>&1 || sensible-browser "
-).Concat(q).Concat(" >/dev/null 2>&1")
-defer mem.Free(q as void*)
-defer mem.Free(cmd as void*)
-ok := _system(cmd) == 0
-if ok:
-_clear_err()
-else:
-_set_err("failed to open path")
-end
-ret ok
-end
 end
 @en "OpenWith"
 @fa "باز کردن با"
 pub func OpenWith(app: str, path: str): bool:
 if app.Len() == 0 or path.Len() == 0: ret false end
+item := tool.Local(path)
+defer mem.Free(item as void*)
 if SALAM_OS_WINDOWS:
-qa := _quote_cmd(app)
-qp := _quote_cmd(path)
-cmd := "cmd /c start \"\" ".Concat(qa).Concat(" ").Concat(qp)
-defer mem.Free(qa as void*)
-defer mem.Free(qp as void*)
-defer mem.Free(cmd as void*)
-ret _system(cmd) == 0
-else SALAM_OS_MAC:
-qa := _quote_sh(app)
-qp := _quote_sh(path)
-cmd := "open -a ".Concat(qa).Concat(" ").Concat(qp).Concat(" >/dev/null 2>&1")
-defer mem.Free(qa as void*)
-defer mem.Free(qp as void*)
-defer mem.Free(cmd as void*)
-if _system(cmd) == 0: ret true end
-qa2 := _quote_sh(app)
-qp2 := _quote_sh(path)
-cmd2 := qa2.Concat(" ").Concat(qp2).Concat(" >/dev/null 2>&1 &")
-defer mem.Free(qa2 as void*)
-defer mem.Free(qp2 as void*)
-defer mem.Free(cmd2 as void*)
-ret _system(cmd2) == 0
+params := tool.Quoted(item)
+defer mem.Free(params as void*)
+ret tool.ShellOpen(app, params)
 else:
-qa := _quote_sh(app)
-qp := _quote_sh(path)
-cmd := qa.Concat(" ").Concat(qp).Concat(" >/dev/null 2>&1 &")
-defer mem.Free(qa as void*)
-defer mem.Free(qp as void*)
-defer mem.Free(cmd as void*)
-ret _system(cmd) == 0
+if SALAM_OS_MAC:
+if tool.Code("open", ["-a", app, item]) == 0: ret true end
+end
+mut args := Vector {} as Vector<str>
+defer args.Free()
+args.Push(item)
+ret tool.Detach(app, args)
 end
 end
 @en "OpenURL"
@@ -504974,27 +506004,10 @@ ret OpenPath(parent)
 end
 ret false
 end
-if SALAM_OS_WINDOWS:
-q := _quote_cmd(path)
-cmd := "explorer /select,".Concat(q)
-defer mem.Free(q as void*)
-defer mem.Free(cmd as void*)
-_r := _system(cmd)
-ret true
-else SALAM_OS_MAC:
-q := _quote_sh(path)
-cmd := "open -R ".Concat(q)
-defer mem.Free(q as void*)
-defer mem.Free(cmd as void*)
-ret _system(cmd) == 0
+if tool.Select(path): ret true end
+if SALAM_OS_WINDOWS or SALAM_OS_MAC:
+ret false
 else:
-q := _quote_sh(path)
-sel := "nautilus --select ".Concat(q).Concat(
-" >/dev/null 2>&1 || dolphin --select "
-).Concat(q).Concat(" >/dev/null 2>&1 || nemo ").Concat(q).Concat(" >/dev/null 2>&1")
-defer mem.Free(q as void*)
-defer mem.Free(sel as void*)
-if _system(sel) == 0: ret true end
 ret OpenFolder(path)
 end
 end
@@ -505076,44 +506089,7 @@ end
 @fa "انتقال به سطل زباله"
 pub func Trash(path: str): bool:
 if path.Len() == 0 or not os.Exists(path): ret false end
-if SALAM_OS_WINDOWS:
-q := _quote_cmd(path)
-cmd := "powershell -NoProfile -Command \"Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile(".Concat(
-q
-).Concat(
-", 'OnlyErrorDialogs', 'SendToRecycleBin')\""
-)
-defer mem.Free(q as void*)
-defer mem.Free(cmd as void*)
-if _system(cmd) == 0: ret true end
-cmd2 := "powershell -NoProfile -Command \"Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory(".Concat(
-q
-).Concat(
-", 'OnlyErrorDialogs', 'SendToRecycleBin')\""
-)
-defer mem.Free(cmd2 as void*)
-ret _system(cmd2) == 0
-else SALAM_OS_MAC:
-esc := str.Replace(path, "\\", "\\\\")
-defer mem.Free(esc as void*)
-esc2 := str.Replace(esc, "\"", "\\\"")
-defer mem.Free(esc2 as void*)
-cmd := "osascript -e 'tell application \"Finder\" to delete POSIX file \"".Concat(
-esc2
-).Concat(
-"\"' >/dev/null 2>&1"
-)
-defer mem.Free(cmd as void*)
-ret _system(cmd) == 0
-else:
-q := _quote_sh(path)
-cmd := "gio trash ".Concat(q).Concat(" >/dev/null 2>&1 || trash-put ").Concat(q).Concat(
-" >/dev/null 2>&1 || kioclient5 move "
-).Concat(q).Concat(" trash:/ >/dev/null 2>&1")
-defer mem.Free(q as void*)
-defer mem.Free(cmd as void*)
-ret _system(cmd) == 0
-end
+ret tool.Recycle(path)
 end
 @en "MoveToTrash"
 @fa "انتقال به زباله‌دان"
@@ -527076,6 +528052,7 @@ mut _tfile := ""
 mut _tfail_at := 0
 mut _tlast := ""
 mut _tlast_owned := false
+mut _tfails := Vector {} as Vector<str>
 mut _tcount := 0
 mut _tbad := 0
 mut _tfilter := ""
@@ -527158,9 +528135,33 @@ end
 _tlast = str.Clone(msg)
 _tlast_owned = true
 end
+func clear_fails():
+repeat _tfails.Len() in i:
+mem.Free(_tfails.Get(i) as void*)
+end
+_tfails.Clear()
+end
+func first_line(s: str): str:
+nl := s.Find("\n")
+ret nl < 0 ? str.Clone(s) : str.Substr(s, 0, nl)
+end
+func keep_fail(msg: str):
+if _tfails.Len() == 0:
+head := first_line(msg)
+set_last(head)
+mem.Free(head as void*)
+end
+at := where_at()
+sub := _tdepth > 0 ? _tname + ": " : str.Clone("")
+_tfails.Push(at + sub + str.Replace(msg, "\n", "\n    "))
+mem.Free(sub as void*)
+mem.Free(at as void*)
+end
 func report(msg: str):
 _tfail++
-set_last(msg)
+if _tformat == 1 and str.Len(_tname) > 0:
+keep_fail(msg)
+end
 if _tformat == 0 and str.Len(_tname) > 0:
 show_fail(msg)
 ret
@@ -527383,6 +528384,14 @@ end
 end
 dir := cut >= 0 ? _tfile.Substr(0, cut) : "."
 ret dir + "/testdata/" + name + ".golden"
+end
+func same_file(path: str, want: str): bool:
+if not os.Exists(path):
+ret false
+end
+have := os.ReadFile(path)
+defer mem.Free(have as void*)
+ret have == want
 end
 func golden_name_ok(name: str): bool:
 if str.Len(name) == 0 or str.StartsWith(name, "/") or str.Contains(name, "\\") or str.Contains(name, ":"):
@@ -527831,6 +528840,10 @@ ret
 end
 path := golden_path(name)
 if str.Equals(os.Env("SALAM_TEST_UPDATE"), "1"):
+if same_file(path, got):
+_tpass++
+ret
+end
 mut cut := 0
 repeat str.Len(path) in i:
 if path[i] as int == 47:
@@ -527840,6 +528853,10 @@ end
 _m := os.MkdirAll(path.Substr(0, cut))
 if os.WriteFile(path, got) >= 0:
 _tpass++
+pad := indent(str.Len(_tname) > 0 and _tformat == 0 ? _tdepth + 1 : 0)
+println pad + "updated " + path
+mem.Free(pad as void*)
+io.Flush()
 else:
 report_at("golden " + path + ": cannot write the file", line, file)
 end
@@ -528013,12 +529030,18 @@ try Fatal("values are equal: " + show_value("${{got}}"), line, file)
 end
 @en "Log"
 @fa "ثبت گزارش"
-pub func Log(msg: str):
+@caller_line "line"
+@caller_file "file"
+pub func Log(msg: str, line: int = 0, file: str = ""):
 if str.Len(_tname) == 0 or _tformat == 1:
 println msg
 ret
 end
+_tat = line
+_tat_file = file
 show_fail(msg)
+_tat = 0
+_tat_file = ""
 end
 @en "TempDir"
 @fa "پوشه موقت آزمون"
@@ -528190,6 +529213,7 @@ _tname = name
 reset_test(line)
 _tfail_at = _tfail
 set_last("")
+clear_fails()
 if _tformat == 1:
 println "##teamcity[testStarted name='" + tc_escape(name) + "' locationHint='salam://" + tc_escape(_tfile) + ":" + conv.FormatInt(line as i64) + "' captureStandardOutput='true']"
 else:
@@ -528220,7 +529244,9 @@ _tskips++
 end
 if _tformat == 1:
 if failed:
-println "##teamcity[testFailed name='" + tc_escape(_tname) + "' message='" + tc_escape(_tlast) + "']"
+details := str.Join(_tfails, "\n")
+println "##teamcity[testFailed name='" + tc_escape(_tname) + "' message='" + tc_escape(_tlast) + "' details='" + tc_escape(details) + "']"
+mem.Free(details as void*)
 else skipped:
 println "##teamcity[testIgnored name='" + tc_escape(_tname) + "' message='" + tc_escape(_tskip_reason) + "']"
 end

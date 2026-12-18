@@ -1,5 +1,7 @@
 # Testing Salam programs
 
+Most of this page needs a release newer than 0.7.6 (`salam version` prints yours).
+
 `salam test` discovers and runs test files. It needs no configuration: point it
 at a directory (the default is the current one) and it walks it recursively.
 

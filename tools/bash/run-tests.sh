@@ -1242,6 +1242,7 @@ if want api; then
             Linux | Darwin)
                 add_job script "api/$lang/public-flow" "tools/bash/test-api-public.sh" "$lang" "tests/$lang/api/public_flow.out"
                 add_job script "api/$lang/protobuf-flow" "tools/bash/test-api-protobuf.sh" "$lang" "tests/$lang/api/protobuf_flow.out"
+                add_job script "api/$lang/public-guard" "tools/bash/test-api-public-guard.sh" "$lang" "tests/$lang/api/public_guard_flow.out"
                 [ -d std/net/api ] && add_job script "api/$lang/programs" "tools/bash/test-api-programs.sh" "$lang" "tests/$lang/api/programs.out"
                 ;;
             esac

@@ -8,6 +8,10 @@ import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothProfile
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import java.util.UUID
 
@@ -55,6 +59,7 @@ object Ble {
     private val values = HashMap<String, String>()
     private val inbox = java.util.LinkedList<String>()
     private var posted = false
+    private var watching = false
 
     private fun hex(data: ByteArray?): String {
         if (data == null) return ""
@@ -119,8 +124,12 @@ object Ble {
         }
     }
 
-    private fun finish(op: Op, code: Int) {
-        if (op.kind == READ || op.kind == WRITE) ops[op.kind.toString() + "|" + op.key] = code
+    // The state of a characteristic is the state of its last request, so an
+    // earlier one that ends while another waits does not report it as done.
+    private fun finish(link: Link, op: Op, code: Int) {
+        if (op.kind != READ && op.kind != WRITE) return
+        if (link.queue.any { it.kind == op.kind && it.key == op.key }) return
+        ops[op.kind.toString() + "|" + op.key] = code
     }
 
     private fun pump(link: Link) {
@@ -141,16 +150,21 @@ object Ble {
                 }
             when (r) {
                 STARTED -> link.busy = op
-                DONE -> finish(op, 2)
-                else -> finish(op, 4)
+                DONE -> finish(link, op, 2)
+                else -> {
+                    finish(link, op, 4)
+                    if (op.kind == READ) post(EV_READ)
+                    if (op.kind == WRITE) post(EV_WRITE)
+                }
             }
         }
     }
 
-    private fun done(link: Link, code: Int) {
+    private fun done(link: Link, kind: Int, code: Int) {
         val op = link.busy ?: return
+        if (op.kind != kind) return
         link.busy = null
-        finish(op, status(code))
+        finish(link, op, status(code))
         pump(link)
     }
 
@@ -164,10 +178,48 @@ object Ble {
     }
 
     private fun drop(link: Link) {
-        link.busy?.let { finish(it, 4) }
+        val left = ArrayList<Op>()
+        link.busy?.let { left.add(it) }
+        left.addAll(link.queue)
         link.busy = null
-        for (op in link.queue) finish(op, 4)
         link.queue.clear()
+        for (op in left) finish(link, op, 4)
+    }
+
+    private fun lose(link: Link) {
+        val g = link.gatt
+        link.state = if (link.state == 2) 0 else 3
+        link.gatt = null
+        drop(link)
+        try {
+            g?.close()
+        } catch (e: SecurityException) {
+        }
+    }
+
+    // Android does not report a disconnect when Bluetooth is switched off.
+    private fun watchAdapter(a: Activity) {
+        if (watching) return
+        watching = true
+        val receiver =
+            object : BroadcastReceiver() {
+                override fun onReceive(c: Context?, i: Intent?) {
+                    val s = i?.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                    if (s != BluetoothAdapter.STATE_TURNING_OFF && s != BluetoothAdapter.STATE_OFF) return
+                    synchronized(lock) {
+                        val open = links.values.filter { it.gatt != null }
+                        if (open.isEmpty()) return
+                        for (link in open) lose(link)
+                    }
+                    post(EV_STATE)
+                }
+            }
+        a.applicationContext.registerReceiver(receiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
+    }
+
+    private fun known(id: String, svc: String, chr: String): Boolean {
+        val g = links[id]?.gatt ?: return false
+        return find(g, svc, chr) != null
     }
 
     private fun linkOf(g: BluetoothGatt): Link? = links.values.firstOrNull { it.gatt === g }
@@ -189,7 +241,7 @@ object Ble {
         synchronized(lock) {
             val link = linkOf(g) ?: return
             if (code == BluetoothGatt.GATT_SUCCESS) values[key(link.id, c)] = hex(value)
-            done(link, code)
+            done(link, READ, code)
         }
         post(EV_READ)
     }
@@ -225,13 +277,7 @@ object Ble {
                         if (started) return
                     }
                     if (newState == BluetoothProfile.STATE_CONNECTED || newState == BluetoothProfile.STATE_DISCONNECTED) {
-                        link.state = if (link.state == 2) 0 else 3
-                        drop(link)
-                        link.gatt = null
-                        try {
-                            gatt.close()
-                        } catch (e: SecurityException) {
-                        }
+                        lose(link)
                     }
                 }
                 post(EV_STATE)
@@ -269,7 +315,7 @@ object Ble {
             override fun onCharacteristicWrite(gatt: BluetoothGatt, c: BluetoothGattCharacteristic, code: Int) {
                 synchronized(lock) {
                     val link = linkOf(gatt) ?: return
-                    done(link, code)
+                    done(link, WRITE, code)
                 }
                 post(EV_WRITE)
             }
@@ -287,7 +333,7 @@ object Ble {
             override fun onDescriptorWrite(gatt: BluetoothGatt, d: BluetoothGattDescriptor, code: Int) {
                 synchronized(lock) {
                     val link = linkOf(gatt) ?: return
-                    done(link, code)
+                    done(link, SUBSCRIBE, code)
                 }
             }
 
@@ -295,7 +341,7 @@ object Ble {
                 synchronized(lock) {
                     val link = linkOf(gatt) ?: return
                     if (code == BluetoothGatt.GATT_SUCCESS) link.mtu = mtu
-                    done(link, code)
+                    done(link, MTU, code)
                 }
                 post(EV_MTU)
             }
@@ -304,7 +350,7 @@ object Ble {
                 synchronized(lock) {
                     val link = linkOf(gatt) ?: return
                     if (code == BluetoothGatt.GATT_SUCCESS) link.rssi = rssi
-                    done(link, code)
+                    done(link, RSSI, code)
                 }
                 post(EV_RSSI)
             }
@@ -335,10 +381,16 @@ object Ble {
                 val old = links[id]
                 if (old != null && (old.state == 1 || old.state == 2)) return true
                 old?.gatt?.close()
+                watchAdapter(a)
                 val link = Link(id)
                 link.state = 1
                 links[id] = link
-                val g = if (Build.VERSION.SDK_INT >= 23) openLe(a, dev) else dev.connectGatt(a, false, callback)
+                val g =
+                    try {
+                        if (Build.VERSION.SDK_INT >= 23) openLe(a, dev) else dev.connectGatt(a, false, callback)
+                    } catch (e: RuntimeException) {
+                        null
+                    }
                 if (g == null) {
                     link.state = 3
                     return false
@@ -388,7 +440,7 @@ object Ble {
     @JvmStatic
     fun read(id: String, svc: String, chr: String): Boolean =
         synchronized(lock) {
-            enqueue(id, Op(READ, "$id|$svc|$chr") { g ->
+            known(id, svc, chr) && enqueue(id, Op(READ, "$id|$svc|$chr") { g ->
                 val c = find(g, svc, chr)
                 if (c != null && g.readCharacteristic(c)) STARTED else NOT_STARTED
             })
@@ -411,7 +463,7 @@ object Ble {
         val type =
             if (response) BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         return synchronized(lock) {
-            enqueue(id, Op(WRITE, "$id|$svc|$chr") { g ->
+            known(id, svc, chr) && enqueue(id, Op(WRITE, "$id|$svc|$chr") { g ->
                 val c = find(g, svc, chr)
                 val ok = c != null && if (Build.VERSION.SDK_INT >= 33) writeNew(g, c, data, type) else writeOld(g, c, data, type)
                 if (ok) STARTED else NOT_STARTED
@@ -456,7 +508,7 @@ object Ble {
     @JvmStatic
     fun subscribe(id: String, svc: String, chr: String, enable: Boolean): Boolean =
         synchronized(lock) {
-            enqueue(id, Op(SUBSCRIBE, "$id|$svc|$chr") { g -> notifications(g, svc, chr, enable) })
+            known(id, svc, chr) && enqueue(id, Op(SUBSCRIBE, "$id|$svc|$chr") { g -> notifications(g, svc, chr, enable) })
         }
 
     @JvmStatic

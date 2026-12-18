@@ -1,0 +1,179 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package tls
+
+const _DT_VERSION := 0xFEFD
+const _DT_VERSION10 := 0xFEFF
+const _DT_HEADER := 13
+const _DT_HS_HEADER := 12
+const _DT_MAX_SEQ := 0xFFFFFFFFFFFF
+const _DT_WINDOW := 64
+
+struct DtlsKeys:
+    pub tk: TrafficKeys = TrafficKeys {}
+    pub epoch: int = 0
+    pub send_seq: i64 = 0
+    pub window_top: i64 = -1
+    pub window_bits: u64 = 0 as u64
+    pub live: bool = false
+end
+
+func _dt_keys_free(k &: DtlsKeys):
+    if k.live:
+        _tk_free(k.tk)
+    end
+    k.live = false
+    k.send_seq = 0
+    k.window_top = -1
+    k.window_bits = 0 as u64
+end
+
+func _dt_seen(k: DtlsKeys, seq: i64): bool:
+    if seq > k.window_top:
+        ret false
+    end
+    diff := k.window_top - seq
+    if diff >= (_DT_WINDOW as i64):
+        ret true
+    end
+    bit := (1 as u64) << (diff as u64)
+    ret (k.window_bits & bit) != (0 as u64)
+end
+
+func _dt_mark(k &: DtlsKeys, seq: i64):
+    if seq > k.window_top:
+        shift := seq - k.window_top
+        if k.window_top < 0 or shift >= (_DT_WINDOW as i64):
+            k.window_bits = 0 as u64
+        else:
+            k.window_bits <<= (shift as u64)
+        end
+        k.window_top = seq
+        k.window_bits |= (1 as u64)
+        ret
+    end
+    diff := k.window_top - seq
+    if diff < (_DT_WINDOW as i64):
+        k.window_bits |= ((1 as u64) << (diff as u64))
+    end
+end
+
+func _dt_put_seq(out &: Buf, epoch: int, seq: i64):
+    _put16(out, epoch)
+    repeat 6 in i:
+        sh := ((5 - i) * 8) as i64
+        _put8(out, ((seq >> sh) & (0xFF as i64)) as int)
+    end
+end
+
+func _dt_aad(out &: Buf, epoch: int, seq: i64, typ: int, plen: int):
+    _bufreset(out)
+    _dt_put_seq(out, epoch, seq)
+    _put8(out, typ)
+    _put16(out, _DT_VERSION)
+    _put16(out, plen)
+end
+
+func _dt_nonce(out &: Buf, tk: TrafficKeys, epoch: int, seq: i64):
+    _bufreset(out)
+    if tk.explicit_len > 0:
+        _putraw(out, tk.iv.p, 4)
+        _dt_put_seq(out, epoch, seq)
+        ret
+    end
+    _putraw(out, tk.iv.p, 12)
+    mut s := _newbuf(8)
+    defer _buf_free(s)
+    _dt_put_seq(s, epoch, seq)
+    repeat 8 in i:
+        _bufset(out, 4 + i, _bufat(out, 4 + i) ^ _bufat(s, i))
+    end
+end
+
+func _dt_overhead(k: DtlsKeys): int:
+    if not k.live:
+        ret _DT_HEADER
+    end
+    ret _DT_HEADER + k.tk.explicit_len + AEAD_TAG_LEN
+end
+
+func _dt_seal(k &: DtlsKeys, typ: int, pt: void*, n: int, out &: Buf): bool:
+    if k.send_seq > _DT_MAX_SEQ:
+        ret false
+    end
+    seq := k.send_seq
+    _put8(out, typ)
+    _put16(out, _DT_VERSION)
+    _dt_put_seq(out, k.epoch, seq)
+    if not k.live:
+        _put16(out, n)
+        _putraw(out, pt, n)
+        k.send_seq++
+        ret not out.bad
+    end
+
+    mut nonce := _newbuf(16)
+    defer _buf_free(nonce)
+    _dt_nonce(nonce, k.tk, k.epoch, seq)
+    mut aad := _newbuf(16)
+    defer _buf_free(aad)
+    _dt_aad(aad, k.epoch, seq, typ, n)
+
+    _put16(out, k.tk.explicit_len + n + AEAD_TAG_LEN)
+    if k.tk.explicit_len > 0:
+        _dt_put_seq(out, k.epoch, seq)
+    end
+    start := out.len
+    _putzeros(out, n + AEAD_TAG_LEN)
+    if out.bad:
+        ret false
+    end
+    _aead_seal(k.tk, nonce, aad.p, aad.len, pt, _bufptr(out, start), n, _bufptr(out, start + n))
+    k.send_seq++
+    ret not out.bad
+end
+
+func _dt_open(k: DtlsKeys, typ: int, epoch: int, seq: i64, body: Reader, out &: Buf): bool:
+    explicit := k.tk.explicit_len
+    if body.len < explicit + AEAD_TAG_LEN:
+        ret false
+    end
+    n := body.len - explicit - AEAD_TAG_LEN
+    mut nonce := _newbuf(16)
+    defer _buf_free(nonce)
+    if explicit > 0:
+        _putraw(nonce, k.tk.iv.p, 4)
+        repeat 8 in i:
+            _put8(nonce, _rdat(body, i))
+        end
+    else:
+        _dt_nonce(nonce, k.tk, epoch, seq)
+    end
+    mut aad := _newbuf(16)
+    defer _buf_free(aad)
+    _dt_aad(aad, epoch, seq, typ, n)
+
+    start := out.len
+    _putzeros(out, n)
+    if out.bad:
+        ret false
+    end
+    ct := ((body.p as i64) + (explicit as i64)) as void*
+    tag := ((body.p as i64) + ((explicit + n) as i64)) as void*
+    if not _aead_open(k.tk, nonce, aad.p, aad.len, ct, n, tag, _bufptr(out, start)):
+        out.len = start
+        ret false
+    end
+    ret not out.bad
+end

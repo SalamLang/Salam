@@ -826,6 +826,12 @@ and `--bench` are refused.
 | `file_end` | `file`, `status`, `tests`, `passed`, `failed`, `skipped`, `ms`, `reason` |
 | `summary` | `files`, `failed_files`, `tests`, `failed`, `skipped` (the last line) |
 
+In `fail`, `message` is the first line of the first failure of the test, and
+`details` lists every failure as `file:line: message`, one after the other; a
+failure in a subtest has the subtest's name before the message. `line` is the
+line of the test function. JUnit puts the same text in `<failure>`, and
+TeamCity in the `details` attribute of `testFailed`.
+
 A whole-program or compile-check file is one test named after the file.
 `--format=junit` prints a JUnit XML report on standard output, one
 `<testsuite>` per file and one `<testcase>` per test with its `file` and

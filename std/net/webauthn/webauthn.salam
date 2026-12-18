@@ -1,0 +1,640 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "net/webauthn"
+@fa "گذرکلید"
+package webauthn
+
+import crypto
+import encoding
+import encoding.json
+import encoding.value
+import str
+
+const _FLAG_PRESENT := 1
+const _FLAG_VERIFIED := 4
+const _FLAG_BACKUP_ELIGIBLE := 8
+const _FLAG_BACKED_UP := 16
+const _FLAG_CREDENTIAL := 64
+const _FLAG_EXTENSIONS := 128
+const _AUTH_DATA_MIN := 37
+const _RESPONSE_MAX := 262144
+const _CREDENTIAL_ID_MAX := 1023
+const _USER_ID_MAX := 64
+const _CHALLENGE_MIN := 22
+
+@en "Config"
+@fa "پیکربندی"
+pub struct Config:
+    @en "rp_id"
+    @fa "شناسه سایت"
+    pub rp_id: str = ""
+    @en "rp_name"
+    @fa "نام سایت"
+    pub rp_name: str = ""
+    @en "origins"
+    @fa "مبداها"
+    pub origins: Vector<str> = Vector {}
+    @en "top_origins"
+    @fa "مبداهای بالایی"
+    pub top_origins: Vector<str> = Vector {}
+    @en "require_verification"
+    @fa "الزام تایید کاربر"
+    pub require_verification: bool = false
+    @en "allow_cross_origin"
+    @fa "اجازه مبدا دیگر"
+    pub allow_cross_origin: bool = false
+    @en "timeout_ms"
+    @fa "مهلت هزارم ثانیه"
+    pub timeout_ms: int = 300000
+end
+
+@en "User"
+@fa "کاربر"
+pub struct User:
+    @en "id"
+    @fa "شناسه"
+    pub id: str = ""
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "display_name"
+    @fa "نام نمایشی"
+    pub display_name: str = ""
+end
+
+@en "Credential"
+@fa "اعتبارنامه"
+pub struct Credential:
+    @en "id"
+    @fa "شناسه"
+    pub id: str = ""
+    @en "public_key"
+    @fa "کلید عمومی"
+    pub public_key: str = ""
+    @en "sign_count"
+    @fa "شمار امضا"
+    pub sign_count: i64 = 0
+    @en "aaguid"
+    @fa "شناسه دستگاه ساز"
+    pub aaguid: str = ""
+    @en "backup_eligible"
+    @fa "قابل پشتیبان گیری"
+    pub backup_eligible: bool = false
+    @en "backed_up"
+    @fa "پشتیبان دارد"
+    pub backed_up: bool = false
+    @en "user_verified"
+    @fa "کاربر تایید شد"
+    pub user_verified: bool = false
+end
+
+@en "SignIn"
+@fa "ورود"
+pub struct SignIn:
+    @en "credential_id"
+    @fa "شناسه اعتبارنامه"
+    pub credential_id: str = ""
+    @en "user_id"
+    @fa "شناسه کاربر"
+    pub user_id: str = ""
+    @en "sign_count"
+    @fa "شمار امضا"
+    pub sign_count: i64 = 0
+    @en "backed_up"
+    @fa "پشتیبان دارد"
+    pub backed_up: bool = false
+    @en "user_verified"
+    @fa "کاربر تایید شد"
+    pub user_verified: bool = false
+end
+
+struct AuthData:
+    pub flags: int = 0
+    pub sign_count: i64 = 0
+    pub aaguid: Span = Span {}
+    pub id: Span = Span {}
+    pub key: Span = Span {}
+end
+
+struct Attestation:
+    pub fmt: Span = Span {}
+    pub auth: Span = Span {}
+    pub alg: i64 = 0
+    pub sig: Span = Span {}
+    pub members: int = 0
+    pub other: bool = false
+end
+
+func _refuse(code: str, message: str): Error:
+    ret Error.New(ErrorKind.PermissionDenied, message).WithCode("webauthn." + code)
+end
+
+func _malformed(what: str): Error:
+    ret Error.New(ErrorKind.Syntax, what + " is malformed").WithCode("webauthn.malformed")
+end
+
+func _misused(message: str): Error:
+    ret Error.New(ErrorKind.InvalidArgument, message).WithCode("webauthn.config")
+end
+
+func _on(flags: int, flag: int): bool:
+    ret (flags & flag) != 0
+end
+
+func _is_base64url(text: str): bool:
+    bytes := (text as void*) as u8*
+    repeat text.Len() in i:
+        c := bytes[i] as int
+        letter := (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+        if not letter and not (c >= 48 and c <= 57) and c != 45 and c != 95:
+            ret false
+        end
+    end
+    ret text.Len() > 0
+end
+
+func _decode(text: str, what: str): Vector<u8> throw:
+    if not _is_base64url(text):
+        throw _malformed(what)
+    end
+    mut out := _room(text.Len() / 4 * 3 + 3)
+    mut n := 0
+    try:
+        n = encoding.Base64DecodeBytes(text, out.data as void*, out.Len())
+    catch:
+        n = 0
+    end
+    if n <= 0:
+        out.Free()
+        throw _malformed(what)
+    end
+    until out.Len() > n:
+        _last := out.Pop()
+    end
+    ret out
+end
+
+func _encode(data: Vector<u8>, s: Span): str:
+    ret encoding.Base64UrlEncodeBytes(_place(data, s.at), s.n)
+end
+
+func _member(v: value.Value, key: str): str:
+    if not value.IsObject(v):
+        ret ""
+    end
+    mut ok := false
+    item := value.ObjectGetOk(v, key, ok)
+    if ok and value.IsString(item):
+        ret value.AsString(item)
+    end
+    ret ""
+end
+
+func _response(text: str): value.Value throw:
+    if text.Len() > _RESPONSE_MAX:
+        throw _malformed("the response")
+    end
+    mut doc := value.ValueNull()
+    try:
+        doc = json.Decode(text)
+    catch:
+        throw _malformed("the response")
+    end
+    if _member(doc, "type") != "public-key":
+        throw _malformed("the response")
+    end
+    ret doc
+end
+
+func _inner(doc: value.Value): value.Value throw:
+    mut ok := false
+    item := value.ObjectGetOk(doc, "response", ok)
+    if not ok or not value.IsObject(item):
+        throw _malformed("the response")
+    end
+    ret item
+end
+
+func _has_zero(data: Vector<u8>): bool:
+    each b in data:
+        if b == (0 as u8):
+            ret true
+        end
+    end
+    ret false
+end
+
+func _client_text(data: Vector<u8>): str throw:
+    if _has_zero(data):
+        throw _malformed("clientDataJSON")
+    end
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    each c in data:
+        str.BufAppendChar(b, c as int)
+    end
+    text := str.BufStr(b)
+    if text.Find("\\u0000") >= 0:
+        throw _malformed("clientDataJSON")
+    end
+    ret text
+end
+
+func _listed(allowed: Vector<str>, text: str): bool:
+    each one in allowed:
+        if one == text:
+            ret true
+        end
+    end
+    ret false
+end
+
+func _same(a: str, b: str): bool:
+    if a.Len() != b.Len():
+        ret false
+    end
+    x := (a as void*) as u8*
+    y := (b as void*) as u8*
+    mut different := 0
+    repeat a.Len() in i:
+        different |= (x[i] as int) ^ (y[i] as int)
+    end
+    ret different == 0
+end
+
+func _check_client(cfg: Config, data: Vector<u8>, kind: str, challenge: str) throw:
+    text := try _client_text(data)
+    mut doc := value.ValueNull()
+    try:
+        doc = json.Decode(text)
+    catch:
+        throw _malformed("clientDataJSON")
+    end
+    if not value.IsObject(doc):
+        throw _malformed("clientDataJSON")
+    end
+    if _member(doc, "type") != kind:
+        throw _refuse("type", "the response was made for another operation")
+    end
+    if not _same(_member(doc, "challenge"), challenge):
+        throw _refuse("challenge", "the challenge is not the one this server sent")
+    end
+    origin := _member(doc, "origin")
+    if origin == "" or not _listed(cfg.origins, origin):
+        throw _refuse("origin", "the response comes from an origin that is not allowed")
+    end
+    mut ok := false
+    cross := value.ObjectGetOk(doc, "crossOrigin", ok)
+    mut inside := ok
+    if ok and value.IsBool(cross):
+        inside = value.AsBool(cross)
+    end
+    framed := value.ObjectHas(doc, "topOrigin")
+    if (inside or framed) and not cfg.allow_cross_origin:
+        throw _refuse("cross_origin", "the response was made inside a page of another origin")
+    end
+    if framed and not _listed(cfg.top_origins, _member(doc, "topOrigin")):
+        throw _refuse("top_origin", "the page around this one is not allowed")
+    end
+end
+
+func _auth_data(data: Vector<u8>, at: int, n: int): AuthData throw:
+    if n < _AUTH_DATA_MIN:
+        throw _malformed("the authenticator data")
+    end
+    mut out := AuthData { flags = data.Get(at + 32) as int }
+    repeat 4 in i:
+        out.sign_count = out.sign_count * (256 as i64) + (data.Get(at + 33 + i) as i64)
+    end
+    mut c := _cbor(data, at + _AUTH_DATA_MIN, n - _AUTH_DATA_MIN)
+    if _on(out.flags, _FLAG_CREDENTIAL):
+        if c.end - c.at < 18:
+            throw _malformed("the credential data")
+        end
+        out.aaguid = Span { at = c.at, n = 16, found = true }
+        size := (data.Get(c.at + 16) as int) * 256 + (data.Get(c.at + 17) as int)
+        c.at += 18
+        if size < 1 or size > _CREDENTIAL_ID_MAX or size > c.end - c.at:
+            throw _malformed("the credential id")
+        end
+        out.id = Span { at = c.at, n = size, found = true }
+        c.at += size
+        start := c.at
+        _key := _read_key(c)
+        if c.bad:
+            throw Error.New(
+                ErrorKind.Unsupported, "the public key is malformed or of a kind that is not supported"
+            ).WithCode("webauthn.key")
+        end
+        out.key = Span { at = start, n = c.at - start, found = true }
+    end
+    if _on(out.flags, _FLAG_EXTENSIONS):
+        if c.at >= c.end or (data.Get(c.at) as int) >> 5 != 5:
+            throw _malformed("the extension data")
+        end
+        _cbor_skip(c, 0)
+    end
+    if c.bad or c.at != c.end:
+        throw _malformed("the authenticator data")
+    end
+    ret out
+end
+
+func _check_auth(cfg: Config, data: Vector<u8>, at: int, auth: AuthData) throw:
+    mut want := _room(32)
+    defer want.Free()
+    crypto.Sha256Bytes(cfg.rp_id as void*, cfg.rp_id.Len(), want.data as void*)
+    mut different := 0
+    repeat 32 in i:
+        different |= (want.Get(i) as int) ^ (data.Get(at + i) as int)
+    end
+    if different != 0:
+        throw _refuse("rp_id", "the passkey belongs to another site")
+    end
+    if not _on(auth.flags, _FLAG_PRESENT):
+        throw _refuse("presence", "nobody touched the authenticator")
+    end
+    if cfg.require_verification and not _on(auth.flags, _FLAG_VERIFIED):
+        throw _refuse("verification", "the authenticator did not check who the user is")
+    end
+    if _on(auth.flags, _FLAG_BACKED_UP) and not _on(auth.flags, _FLAG_BACKUP_ELIGIBLE):
+        throw _refuse("backup", "the backup flags contradict each other")
+    end
+end
+
+func _statement(c &: Cbor, out &: Attestation):
+    out.members = _cbor_map(c)
+    mut algs := 0
+    repeat out.members:
+        name := _cbor_span(c, 3)
+        if _span_is(c.data, name, "alg"):
+            algs++
+            out.alg = _cbor_int(c)
+        else _span_is(c.data, name, "sig") and not out.sig.found:
+            out.sig = _cbor_span(c, 2)
+        else:
+            out.other = true
+            _cbor_skip(c, 1)
+        end
+        if algs > 1:
+            c.bad = true
+        end
+        if c.bad:
+            break
+        end
+    end
+end
+
+func _attestation(data: Vector<u8>): Attestation throw:
+    mut c := _cbor(data, 0, data.Len())
+    mut out := Attestation {}
+    mut statement := false
+    if _cbor_map(c) != 3:
+        c.bad = true
+    end
+    repeat 3:
+        if c.bad:
+            break
+        end
+        name := _cbor_span(c, 3)
+        if _span_is(data, name, "fmt") and not out.fmt.found:
+            out.fmt = _cbor_span(c, 3)
+        else _span_is(data, name, "authData") and not out.auth.found:
+            out.auth = _cbor_span(c, 2)
+        else _span_is(data, name, "attStmt") and not statement:
+            statement = true
+            _statement(c, out)
+        else:
+            c.bad = true
+        end
+    end
+    if c.bad or c.at != c.end:
+        throw _malformed("the attestation object")
+    end
+    ret out
+end
+
+func _signed_message(data: Vector<u8>, s: Span, client: Vector<u8>): Vector<u8>:
+    out := _room(s.n + 32)
+    repeat s.n in i:
+        out.Set(i, data.Get(s.at + i))
+    end
+    hash := _room(32)
+    crypto.Sha256Bytes(client.data as void*, client.Len(), hash.data as void*)
+    repeat 32 in i:
+        out.Set(s.n + i, hash.Get(i))
+    end
+    ret out
+end
+
+func _check_attestation(
+    data: Vector<u8>, att: Attestation, auth: AuthData, client: Vector<u8>
+) throw:
+    if _span_is(data, att.fmt, "none") and att.members == 0:
+        ret
+    end
+    if not _span_is(data, att.fmt, "packed") or att.other or not att.sig.found or att.members != 2:
+        throw Error.New(
+            ErrorKind.Unsupported, "only passkeys registered with attestation \"none\" are accepted"
+        ).WithCode("webauthn.attestation")
+    end
+    mut c := _cbor(data, auth.key.at, auth.key.n)
+    key := _read_key(c)
+    mut message := _signed_message(data, att.auth, client)
+    defer message.Free()
+    mut sig := _room(att.sig.n)
+    defer sig.Free()
+    repeat att.sig.n in i:
+        sig.Set(i, data.Get(att.sig.at + i))
+    end
+    if att.alg != key.alg or not _signed(data, key, message, sig):
+        throw _refuse("attestation", "the new passkey did not sign its own registration")
+    end
+end
+
+func _aaguid(data: Vector<u8>, s: Span): str:
+    digits := ("0123456789abcdef" as void*) as u8*
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    repeat s.n in i:
+        b := data.Get(s.at + i) as int
+        if i == 4 or i == 6 or i == 8 or i == 10:
+            str.BufAppendChar(out, 45)
+        end
+        str.BufAppendChar(out, digits[b >> 4] as int)
+        str.BufAppendChar(out, digits[b & 15] as int)
+    end
+    ret str.BufStr(out)
+end
+
+func _descriptors(ids: Vector<str>): str:
+    mut items := Vector {} as Vector<str>
+    defer items.Free()
+    each id in ids:
+        items.Push(`{"type":"public-key","id":` + json.Str(id) + "}")
+    end
+    ret json.Array(items)
+end
+
+func _check_config(cfg: Config, challenge: str) throw:
+    if cfg.rp_id == "" or cfg.origins.Len() == 0:
+        throw _misused("Config needs rp_id and at least one origin")
+    end
+    if challenge.Len() < _CHALLENGE_MIN or not _is_base64url(challenge):
+        throw _misused("the challenge must come from NewChallenge")
+    end
+end
+
+@en "NewChallenge"
+@fa "چالش جدید"
+pub func NewChallenge(): str:
+    mut raw := _room(32)
+    defer raw.Free()
+    crypto.RandomBytes(raw.data as void*, 32)
+    ret encoding.Base64UrlEncodeBytes(raw.data as void*, 32)
+end
+
+@en "RegistrationOptions"
+@fa "گزینه های ثبت"
+pub func RegistrationOptions(
+    cfg: Config, user: User, challenge: str, known: Vector<str>
+): str throw:
+    try _check_config(cfg, challenge)
+    if user.id == "" or user.id.Len() > _USER_ID_MAX:
+        throw _misused("the user id must have 1 to 64 bytes")
+    end
+    site := json.Member("id", cfg.rp_id) + "," + json.Member(
+        "name", cfg.rp_name == "" ? cfg.rp_id : cfg.rp_name
+    )
+    person := json.Member(
+        "id", encoding.Base64UrlEncodeBytes(user.id as void*, user.id.Len())
+    ) + "," + json.Member("name", user.name) + "," + json.Member(
+        "displayName", user.display_name == "" ? user.name : user.display_name
+    )
+    verify := cfg.require_verification ? "required" : "preferred"
+    ret `{"rp":{` + site + `},"user":{` + person + `},"challenge":` + json.Str(challenge) +
+        `,"pubKeyCredParams":[{"type":"public-key","alg":-7},{"type":"public-key","alg":-8},` +
+        `{"type":"public-key","alg":-257}],"timeout":` + cfg.timeout_ms +
+        `,"excludeCredentials":` + _descriptors(known) +
+        `,"authenticatorSelection":{"residentKey":"preferred","requireResidentKey":false,` +
+        `"userVerification":"` + verify + `"},"attestation":"none"}`
+end
+
+@en "SignInOptions"
+@fa "گزینه های ورود"
+pub func SignInOptions(cfg: Config, challenge: str, allowed: Vector<str>): str throw:
+    try _check_config(cfg, challenge)
+    verify := cfg.require_verification ? "required" : "preferred"
+    ret `{"challenge":` + json.Str(challenge) + `,"timeout":` + cfg.timeout_ms + `,"rpId":` +
+        json.Str(cfg.rp_id) + `,"allowCredentials":` + _descriptors(allowed) +
+        `,"userVerification":"` + verify + `"}`
+end
+
+@en "VerifyRegistration"
+@fa "بررسی ثبت"
+pub func VerifyRegistration(cfg: Config, challenge: str, response: str): Credential throw:
+    try _check_config(cfg, challenge)
+    doc := try _response(response)
+    inner := try _inner(doc)
+    mut client := try _decode(_member(inner, "clientDataJSON"), "clientDataJSON")
+    defer client.Free()
+    try _check_client(cfg, client, "webauthn.create", challenge)
+    mut data := try _decode(_member(inner, "attestationObject"), "the attestation object")
+    defer data.Free()
+    att := try _attestation(data)
+    auth := try _auth_data(data, att.auth.at, att.auth.n)
+    try _check_auth(cfg, data, att.auth.at, auth)
+    if not auth.key.found:
+        throw _malformed("the registration")
+    end
+    try _check_attestation(data, att, auth, client)
+    id := _encode(data, auth.id)
+    if _member(doc, "id") != id:
+        throw _refuse("credential", "the credential id does not match the authenticator data")
+    end
+    mut made := Credential { id = id, sign_count = auth.sign_count }
+    made.public_key = _encode(data, auth.key)
+    made.aaguid = _aaguid(data, auth.aaguid)
+    made.backup_eligible = _on(auth.flags, _FLAG_BACKUP_ELIGIBLE)
+    made.backed_up = _on(auth.flags, _FLAG_BACKED_UP)
+    made.user_verified = _on(auth.flags, _FLAG_VERIFIED)
+    ret made
+end
+
+@en "CredentialIdOf"
+@fa "شناسه اعتبارنامه پاسخ"
+pub func CredentialIdOf(response: str): str throw:
+    doc := try _response(response)
+    id := _member(doc, "id")
+    if not _is_base64url(id):
+        throw _malformed("the credential id")
+    end
+    ret str.Clone(id)
+end
+
+@en "VerifySignIn"
+@fa "بررسی ورود"
+pub func VerifySignIn(cfg: Config, challenge: str, known: Credential, response: str): SignIn throw:
+    try _check_config(cfg, challenge)
+    doc := try _response(response)
+    inner := try _inner(doc)
+    if known.id == "" or _member(doc, "id") != known.id:
+        throw _refuse("credential", "the response is from another passkey")
+    end
+    mut client := try _decode(_member(inner, "clientDataJSON"), "clientDataJSON")
+    defer client.Free()
+    try _check_client(cfg, client, "webauthn.get", challenge)
+    mut data := try _decode(_member(inner, "authenticatorData"), "the authenticator data")
+    defer data.Free()
+    auth := try _auth_data(data, 0, data.Len())
+    try _check_auth(cfg, data, 0, auth)
+    if _on(auth.flags, _FLAG_BACKUP_ELIGIBLE) != known.backup_eligible:
+        throw _refuse("backup", "the passkey changed its backup setting")
+    end
+    mut stored := try _decode(known.public_key, "the stored public key")
+    defer stored.Free()
+    mut c := _cbor(stored, 0, stored.Len())
+    key := _read_key(c)
+    if c.bad or c.at != c.end:
+        throw _malformed("the stored public key")
+    end
+    mut sig := try _decode(_member(inner, "signature"), "the signature")
+    defer sig.Free()
+    mut message := _signed_message(data, Span { n = data.Len() }, client)
+    defer message.Free()
+    if not _signed(stored, key, message, sig):
+        throw _refuse("signature", "the signature does not match")
+    end
+    if (auth.sign_count != 0 or known.sign_count != 0) and auth.sign_count <= known.sign_count:
+        throw _refuse("counter", "the signature counter did not go up; the passkey may be a copy")
+    end
+    mut done := SignIn { credential_id = known.id, sign_count = auth.sign_count }
+    handle := _member(inner, "userHandle")
+    if handle != "":
+        mut raw := try _decode(handle, "the user handle")
+        defer raw.Free()
+        if raw.Len() > _USER_ID_MAX or _has_zero(raw):
+            throw _malformed("the user handle")
+        end
+        mut b := str.NewBuilder()
+        defer str.BufFree(b)
+        each ch in raw:
+            str.BufAppendChar(b, ch as int)
+        end
+        done.user_id = str.BufStr(b)
+    end
+    done.backed_up = _on(auth.flags, _FLAG_BACKED_UP)
+    done.user_verified = _on(auth.flags, _FLAG_VERIFIED)
+    ret done
+end

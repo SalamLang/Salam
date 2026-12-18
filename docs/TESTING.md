@@ -805,6 +805,8 @@ KEEP=1 sh tools/ci/sanitize.sh --salam ./salam          # keep the build folders
 ```
 
 Programs in `tools/ci/sanitize-clean.txt` must report nothing, leaks included.
+Their stdout and stderr together must match the `.out` file, as in
+`run-tests.sh`; sanitizer reports go to a separate log.
 Programs in `tools/ci/sanitize-leaky.txt` leak today, so they run with leak
 detection off and still fail on a memory error or a wrong output; when one is
 fixed it moves to the clean list. To reproduce a single failure, build the

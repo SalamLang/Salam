@@ -26,7 +26,19 @@ mut _public_keys := Vector {} as Vector<str>
 
 mut _public_fns := Vector {} as Vector<i64>
 
-func _public_find(h: i64, rel &: str, slash &: bool): str:
+func _public_find(
+    h: i64, rel &: str, slash &: bool
+): str:
+    target := _public_target(h, rel, slash)
+    if (SALAM_OS_WINDOWS or SALAM_OS_MAC) and target.Len() > 0 and _public_guarded() and
+        not _public_spelled(rel):
+        mem.Free(target as void *)
+        ret str.Clone("")
+    end
+    ret target
+end
+
+func _public_target(h: i64, rel &: str, slash &: bool): str:
     raw := http.Path(h)
     if _public_root.Len() == 0 or not str.StartsWith(raw, "/") or str.Contains(raw, "%00"):
         ret str.Clone("")
@@ -59,30 +71,115 @@ func _public_find(h: i64, rel &: str, slash &: bool): str:
         ret str.Clone("")
     end
     slash = not ends
+    inside := root ? str.Clone("index.html") : rel + "/index.html"
+    mem.Free(rel as void *)
+    rel = inside
     ret index
 end
 
-func _public_covers(key: str, rel: str): bool:
-    n := key.Len()
-    if n == 0: ret true end
-    if rel.Len() < n or (rel.Len() > n and _byte(rel, n) != 47): ret false end
-    repeat n in i:
-        if _lower(_byte(key, i)) != _lower(_byte(rel, i)): ret false end
+func _public_rank(key: str, rel: str): int:
+    kn := key.Len()
+    rn := rel.Len()
+    mut k := 0
+    mut r := 0
+    mut rank := 0
+    until k < kn:
+        if r >= rn: ret -1 end
+        first := _byte(key, k)
+        if first == 58 or first == 42:
+            until k < kn and _byte(key, k) != 47: k++ end
+            start := r
+            until r < rn and _byte(rel, r) != 47: r++ end
+            if r == start: ret -1 end
+            rank += 1000
+        else:
+            until k < kn and _byte(key, k) != 47:
+                if r >= rn or _lower(_byte(key, k)) != _lower(_byte(rel, r)): ret -1 end
+                k++
+                r++
+            end
+            if r < rn and _byte(rel, r) != 47: ret -1 end
+            rank += 1001
+        end
+        k++
+        r++
     end
-    ret true
+    ret rank
+end
+
+func _public_best(rel: str): int:
+    mut best := -1
+    mut at := -1
+    repeat _public_keys.Len() in i:
+        rank := _public_rank(_public_keys.Get(i), rel)
+        if rank > best:
+            best = rank
+            at = i
+        end
+    end
+    ret at
+end
+
+func _public_names(key: str, rel: str): bool:
+    cut := str.LastIndex(key, "/") + 1
+    if cut >= key.Len() or _byte(key, cut) == 58 or _byte(key, cut) == 42:
+        ret false
+    end
+    ret str.Count(key, "/") == str.Count(rel, "/")
+end
+
+func _public_base(rel: str): str:
+    each suffix in [".br", ".gz", ".zst"]:
+        if str.EndsWith(rel, suffix):
+            base := rel.Substr(0, rel.Len() - suffix.Len())
+            full := filepath.Join(_public_root, base)
+            there := os.Exists(full) and not os.IsDir(full)
+            mem.Free(full as void *)
+            if there: ret base end
+            mem.Free(base as void *)
+        end
+    end
+    ret str.Clone("")
 end
 
 func _public_fn(rel: str): i64:
-    mut best := -1
-    mut fn := 0 as i64
-    repeat _public_keys.Len() in i:
-        key := _public_keys.Get(i)
-        if key.Len() > best and _public_covers(key, rel):
-            best = key.Len()
-            fn = _public_fns.Get(i)
+    mut at := _public_best(rel)
+    if at < 0 or not _public_names(_public_keys.Get(at), rel):
+        base := _public_base(rel)
+        if base.Len() > 0:
+            at = _public_best(base)
         end
+        mem.Free(base as void *)
     end
-    ret fn
+    ret at < 0 ? 0 as i64 : _public_fns.Get(at)
+end
+
+func _public_guarded(): bool:
+    each key in _public_keys:
+        if key.Len() > 0: ret true end
+    end
+    ret false
+end
+
+func _public_spelled(rel: str): bool:
+    mut dir := str.Clone(_public_root)
+    parts := str.Split(rel, "/")
+    mut ok := true
+    each part in parts:
+        if not ok: break end
+        names := os.ListDir(dir)
+        ok = false
+        each name in names:
+            if name == part: ok = true end
+        end
+        names.FreeAll()
+        next := filepath.Join(dir, part)
+        mem.Free(dir as void *)
+        dir = next
+    end
+    mem.Free(dir as void *)
+    parts.FreeAll()
+    ret ok
 end
 
 func _public_serve(h: i64):
@@ -109,6 +206,18 @@ func _public_serve(h: i64):
     req := Begin(h, "GET", "/*public")
     SendPublic(req)
     End(req)
+end
+
+func _public_place(dir: str): str:
+    if not os.IsDir(dir) and not filepath.IsAbs(dir):
+        home := _exe_dir()
+        near := filepath.Join(home, dir)
+        there := home.Len() > 0 and os.IsDir(near)
+        mem.Free(home as void *)
+        if there: ret near end
+        mem.Free(near as void *)
+    end
+    ret str.Clone(dir)
 end
 
 @en "SendPublic"
@@ -147,10 +256,29 @@ pub func MountPublic(r &: router.Router, dir: str):
     if _public_root.Len() > 0:
         mem.Free(_public_root as void *)
     end
-    _public_root = str.Clone(dir)
+    _public_root = _public_place(dir)
     _public_keys.Clear()
     _public_fns.Clear()
     router.SetFallback(r, _public_serve)
+end
+
+@en "CheckPublic"
+@fa "بررسی پوشه عمومی"
+pub func CheckPublic(): bool:
+    if _public_root.Len() == 0 or os.IsDir(_public_root):
+        ret true
+    end
+    here := os.Cwd()
+    home := _exe_dir()
+    printerrln "salam: no",
+        _public_root,
+        "folder in",
+        here,
+        "or next to the program in",
+        home + "; its files are not served"
+    mem.Free(here as void *)
+    mem.Free(home as void *)
+    ret false
 end
 
 @en "RoutePublic"

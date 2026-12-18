@@ -182,7 +182,7 @@ comment inside a function body is not a directive.
 | `ARGS` / `آرگومانها` | Extra arguments for the compiler in check mode |
 | `FLAGS` / `پرچم` | Compiler options for this file, as on the command line (`--ownership=error`, `--backend=vm`); only the first one counts |
 | `DEFINE` / `تعریف` | Define a name for conditional compilation, like `-DNAME` |
-| `CONST` / `ثابت` | Define a constant, like `-dNAME=VALUE`; the name is written in ASCII capitals, digits and `_` (`LIMIT=۴۲` is fine in a Persian file) |
+| `CONST` / `ثابت` | Define a constant, like `-dNAME=VALUE`; an English name is written in capitals, digits and `_` (`LIMIT=42`), a Persian name as it is in the program (`حد=۴۲`) |
 | `EXPECT-BASE` / `انتظار پایه` | Same as `EXPECT` for a program (`run-tests.sh` uses it to check the whole page of a web test) |
 
 The words of a Persian directive may be separated by a space, a hyphen, a

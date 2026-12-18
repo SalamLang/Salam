@@ -11,6 +11,9 @@
 # stdlib/jit_demo, stdlib/jit_calls_demo and stdlib/dl_float_demo need dlopen, which a static musl program cannot do.
 # stdlib/gui_tray, the stdlib/gui_window_* tests, stdlib/net_wifi and stdlib/os_secret link X11, gio or libdl,
 # which have no static archive in the musl sysroot.
+# The stdlib/gui_device* and stdlib/device_* tests open system libraries with dlopen.
+# A test with a name.linux.out or name.windows.out file uses it instead of name.out on that system.
+# A test with a name.alsa file needs the Linux sound library and is skipped for other systems.
 # stdlib/os_api is skipped under qemu, which prints a message when the forked child aborts.
 # Each test gets the flags its comment lines ask for
 # (tools/bash/native-test-flags.sh). Programs are built with --release, except
@@ -65,7 +68,8 @@ esac
 case "$TRIPLE" in
 *musl*) DEFAULT_SKIP="$DEFAULT_SKIP stdlib/jit_demo stdlib/jit_calls_demo stdlib/dl_float_demo stdlib/net_wifi stdlib/gui_tray
 stdlib/gui_window_events stdlib/gui_window_insets stdlib/gui_window_present stdlib/gui_window_state
-stdlib/gui_window_text stdlib/gui_window_timers stdlib/gui_window_x11 stdlib/os_secret" ;;
+stdlib/gui_window_text stdlib/gui_window_timers stdlib/gui_window_x11 stdlib/os_secret stdlib/gui_device*
+stdlib/device_*" ;;
 esac
 case "$TRIPLE" in
 riscv64*) DEFAULT_SKIP="$DEFAULT_SKIP general/condcomp_unused_arch" ;;
@@ -76,7 +80,14 @@ esac
 SKIP=${NATIVE_CROSS_SKIP-$DEFAULT_SKIP}
 STAGE=${NATIVE_CROSS_STAGE:-}
 EXT=
-case "$TRIPLE" in *windows*) EXT=.exe ;; esac
+SYS=linux
+case "$TRIPLE" in
+*windows*)
+    EXT=.exe
+    SYS=windows
+    ;;
+*apple* | *darwin* | *macos*) SYS=mac ;;
+esac
 if [ -n "$STAGE" ]; then
     mkdir -p "$STAGE"
     STAGE=$(cd "$STAGE" && pwd)
@@ -124,9 +135,10 @@ for spec in $TEST_GROUPS; do
     for f in "$@"; do
         exp=${f%.salam}.out
         [ -f "$exp" ] || continue
+        [ ! -f "${f%.salam}.$SYS.out" ] || exp=${f%.salam}.$SYS.out
         grp=$(basename "$(dirname "$f")")
         id=$grp/$(basename "$f" .salam)
-        if skip_of "$id"; then
+        if skip_of "$id" || { [ "$SYS" != linux ] && [ -f "${f%.salam}.alsa" ]; }; then
             skipped=$((skipped + 1))
             continue
         fi

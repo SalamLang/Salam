@@ -87,6 +87,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- macOS programs linked by the built-in linker without an Apple SDK, such as those built on Linux, start again when they use Foundation or AppKit: the linker named version A of every framework, but those two are version C.
+- Programs that start threads now link for Android before 5.0 with the built-in linker. The C library there has no `dprintf`, so the app brings its own.
+- The native backend could skip the place where a value from several branches comes together, so a struct field set in one branch held garbage afterwards. It showed as a wrong status in translated `net.api` errors on AArch64, ARM, RISC-V and i686.
 - LLVM and native backends: a callback held in a parameter, a local variable or a variable captured by a lambda is called even when another package has a function with the same name. Before, that function was called instead, so a program could give a wrong answer or crash. In the site app this removed every custom header from the requests of `net.http`, because a page package had a function named `keep`.
 - A fresh container whose elements are owned (the pieces of `str.Split`) that is never freed or handed on, or whose backing array is freed while one piece is handed out, is reported as W344 with a fix (#5509). `@leak "reason"` (Persian `@نشت`) before a function opts out of the leak reports for that function.
 - In user code, a function that returns its `str` parameter on some paths and a new string on the others now returns a copy on the parameter paths, so callers free both the argument and the result instead of leaking the new half (#4453). A `str` parameter that a function returns on every path is unchanged.
@@ -182,6 +185,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - A constant given with `-d` or in `salam.cfg` is no longer reported as a bare word in a style value (#5455).
 - The style records of the layout check are cleared before each snippet of the REPL, each input of a page build and each extra target of a language server request (#5447).
 - `salam check` reports a bare colour such as `#251d3a` in a style value that an `if` in the same view changes (#5398).
+- On Windows the HTTP client asks for gzip and unpacks it, as it does on the other systems. Before, it never sent `Accept-Encoding`, so every response came uncompressed.
+- `doh.StartStub` with port 0 picks a port that is free for both UDP and TCP. Before, it took any free UDP port, and when another program had the same TCP port the stub ran without TCP.
 
 ### Behaviour changes
 

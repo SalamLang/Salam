@@ -48,7 +48,12 @@ not keep the stack 16-byte aligned and SSE code would crash on a real CPU. SQLit
 sources that runs on Android; the others link desktop system libraries.
 
 Checked on emulators for Android 4.0.4 (API 15, x86) and 5.0 (API 21,
-x86_64); ARM phones before 7.0 were not tried.
+x86_64). On ARM, CI runs about 250 programs per ABI and loads the SQLite
+page's library with the C library and dynamic linker of the official system
+images: Android 7.0 for arm64-v8a, on an ARM processor, and Android 4.0.4 for
+armeabi-v7a, under qemu. That covers the native backend, the built-in linker
+and the C library calls. It does not start the Java side or draw anything, and
+no ARM phone before 7.0 was tried.
 
 ## Build and run
 

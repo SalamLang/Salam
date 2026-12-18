@@ -123,7 +123,7 @@ async function file(event, key) {
     }
 }
 
-self.addEventListener("install", function (event) {
+@SHARE@self.addEventListener("install", function (event) {
     event.waitUntil(install());
 });
 self.addEventListener("activate", function (event) {
@@ -151,7 +151,7 @@ self.addEventListener("install", function () {
 self.addEventListener("activate", function (event) {
     event.waitUntil((async function () {
         for (const name of await caches.keys()) {
-            if (name.startsWith(prefix)) await caches.delete(name);
+            if (name.startsWith(prefix) || name === "salam-share " + self.registration.scope) await caches.delete(name);
         }
         await self.registration.unregister();
     })());
@@ -216,13 +216,14 @@ const k_pwa_start := `(function () {
     app.remove = function () {
         if (!reg) return;
         const prefix = "salam-pwa " + reg.scope + " ";
+        const shares = "salam-share " + reg.scope;
         app.ready = false;
         app.update = false;
         reg.unregister().then(function () {
             return caches.keys();
         }).then(function (names) {
             return Promise.all(names.filter(function (name) {
-                return name.startsWith(prefix);
+                return name.startsWith(prefix) || name === shares;
             }).map(function (name) {
                 return caches.delete(name);
             }));
@@ -265,8 +266,170 @@ const k_pwa_start := `(function () {
     else window.addEventListener("load", start);
 })();`
 
+const k_pwa_share := `const SHARE = @RULES@;
+const shares = "salam-share " + scope;
+const ROOM = 100 * 1024 * 1024;
+const wanted = function (file) {
+    const type = file.type.toLowerCase();
+    return SHARE.accept.some(function (rule) {
+        if (rule === "*/*") return true;
+        if (rule.startsWith(".")) return file.name.toLowerCase().endsWith(rule);
+        return rule.endsWith("/*") ? type.startsWith(rule.slice(0, -1)) : type === rule;
+    });
+};
+
+async function keep(request, id) {
+    if (Number(request.headers.get("content-length")) > ROOM + 1000000) throw new Error("too large");
+    const form = await request.formData();
+    const cache = await caches.open(shares);
+    const place = new URL("salam-share/", scope).href;
+    const old = new Set();
+    for (const entry of await cache.keys()) old.add(entry.url.slice(place.length).split("/")[0]);
+    const drop = new Set(Array.from(old).sort().slice(0, -2));
+    for (const entry of await cache.keys()) {
+        if (drop.has(entry.url.slice(place.length).split("/")[0])) await cache.delete(entry);
+    }
+    const text = function (name, most) {
+        const value = form.get(name);
+        return typeof value === "string" ? value.slice(0, most) : "";
+    };
+    const meta = { title: text("title", 1000), text: text("text", 100000), url: text("url", 4001), files: [], skipped: 0 };
+    let room = ROOM;
+    for (const file of form.getAll("files")) {
+        if (typeof file === "string" || (!file.name && !file.size)) continue;
+        if (meta.files.length >= 20 || file.size > room || !wanted(file)) {
+            meta.skipped++;
+            continue;
+        }
+        try {
+            await cache.put(place + id + "/" + meta.files.length, new Response(file));
+        } catch (e) {
+            meta.skipped++;
+            continue;
+        }
+        room -= file.size;
+        meta.files.push({ name: file.name.slice(0, 1000), type: file.type, size: file.size });
+    }
+    await cache.put(place + id, new Response(JSON.stringify(meta)));
+}
+
+async function receive(request) {
+    const page = new URL(SHARE.page, scope);
+    let id = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+    try {
+        await keep(request, id);
+    } catch (e) {
+        id = "0";
+    }
+    page.searchParams.set("salam-share", id);
+    return Response.redirect(page.href, 303);
+}
+
+self.addEventListener("fetch", function (event) {
+    const request = event.request;
+    if (request.method !== "POST" || request.mode !== "navigate") return;
+    const url = new URL(request.url);
+    const action = new URL(SHARE.action, scope);
+    if (url.origin === action.origin && url.pathname === action.pathname) event.respondWith(receive(request));
+});
+`
+
+const k_pwa_launch := `(function () {
+    "use strict";
+    if (typeof window === "undefined" || window.__salam_launch) return;
+    const links = @LINKS@;
+    const target = @TARGET@;
+    const box = { shortcuts: links.length > 0, receives: target !== null, share: null, shares: 0, shortcut: "", opened: 0 };
+    window.__salam_launch = box;
+    const scope = new URL("./", new URL(@WORKER@, document.baseURI));
+    const here = new URL(window.location.href);
+    const asked = here.searchParams;
+    const tell = function () {
+        window.dispatchEvent(new Event("salam-launch"));
+    };
+    const plain = function (text) {
+        return String(text || "").replace(/[\0\x1e\x1f]/g, "");
+    };
+    const take = function (name) {
+        const value = asked.get(name);
+        if (value !== null) asked.delete(name);
+        return value || "";
+    };
+    const bare = function (path) {
+        return path.replace(/(^|\/)index\.html$/, "$1").replace(/(.)\/$/, "$1");
+    };
+    box.clear = function () {
+        const old = box.share;
+        box.share = null;
+        if (old) old.files.forEach(function (file) {
+            URL.revokeObjectURL(file.at);
+        });
+    };
+    box.record = function () {
+        const one = box.share;
+        if (!one) return "";
+        return [[one.title, one.text, one.url, one.skipped]].concat(one.files.map(function (file) {
+            return [file.at, file.name, file.type, file.size];
+        })).map(function (row) {
+            return row.map(plain).join("\x1f");
+        }).join("\x1e");
+    };
+    const arrive = function (one) {
+        if (!one.title && !one.text && !one.url && !one.files.length && !one.skipped) return;
+        box.clear();
+        box.share = one;
+        box.shares++;
+        tell();
+    };
+    const kind = function (type) {
+        return /^(image\/(?!svg)|audio\/|video\/|font\/|application\/pdf$|text\/plain$)/.test(type) ? type : "application/octet-stream";
+    };
+    const fetched = async function (id) {
+        const cache = await caches.open("salam-share " + scope.href);
+        const place = new URL("salam-share/" + id, scope).href;
+        const saved = await cache.match(place);
+        if (!saved) return;
+        const one = await saved.json();
+        const files = [];
+        for (let i = 0; i < one.files.length; i++) {
+            const file = one.files[i];
+            const body = await cache.match(place + "/" + i);
+            if (!body) {
+                one.skipped++;
+                continue;
+            }
+            const blob = await body.blob();
+            file.at = URL.createObjectURL(blob.slice(0, blob.size, kind(file.type)));
+            files.push(file);
+            await cache.delete(place + "/" + i);
+        }
+        one.files = files;
+        await cache.delete(place);
+        arrive(one);
+    };
+    const before = here.href;
+    if (asked.has("salam-shortcut")) {
+        const at = take("salam-shortcut");
+        if (/^\d{1,3}$/.test(at) && links[at]) {
+            box.shortcut = links[at];
+            box.opened = 1;
+        }
+    }
+    const id = take("salam-share");
+    if (target && target.files) {
+        if (id === "0") arrive({ title: "", text: "", url: "", files: [], skipped: 1 });
+        else if (/^[a-z0-9]{1,40}$/.test(id) && window.isSecureContext) fetched(id).catch(function () {
+            arrive({ title: "", text: "", url: "", files: [], skipped: 1 });
+        });
+    } else if (target && bare(new URL(target.page, scope).pathname) === bare(here.pathname)) {
+        arrive({ title: take("title"), text: take("text"), url: take("url"), files: [], skipped: 0 });
+    }
+    if (here.href !== before) window.history.replaceState(window.history.state, "", here.href);
+})();`
+
 mut g_pwa := pm.PwaInfo {}
 mut g_pwa_dir := ""
+mut g_pwa_launch := false
 
 struct PwaFile:
     pub path: str = ""
@@ -336,6 +499,126 @@ func pwa_color(text: str, fallback: str): str:
     ret str.Len(text) > 0 ? text : fallback
 end
 
+func pwa_uses(r: lo.Result, name: str): bool:
+    if str.Contains(r.js, name):
+        ret true
+    end
+    each chunk in g_dr_chunk_texts:
+        if str.Contains(chunk, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func pwa_inside(path: str): bool:
+    ret str.Len(path) > 0 and not str.Contains(path, "://") and not str.StartsWith(path, "//")
+end
+
+func pwa_accept(): str:
+    mut rules := Vector {} as Vector<str>
+    defer rules.Free()
+    each rule in g_pwa.share_files:
+        if pwa_rule_ok(rule):
+            rules.Push(json.Str(str.Lower(rule)))
+        end
+    end
+    ret json.Array(rules)
+end
+
+func pwa_rule_ok(rule: str): bool:
+    ret str.Len(rule) > 1 and not str.Contains(rule, " ") and (str.StartsWith(rule, ".") or str.IndexOf(rule, "/") > 0)
+end
+
+func pwa_takes_files(): bool:
+    if not g_pwa_launch:
+        ret false
+    end
+    each rule in g_pwa.share_files:
+        if pwa_rule_ok(rule):
+            ret true
+        end
+    end
+    ret false
+end
+
+func pwa_target(): str:
+    ret str.Len(g_pwa.share_target) == 0 and g_pwa.share_files.Len() > 0 ? "/" : g_pwa.share_target
+end
+
+func pwa_marked(path: str, at: int): str:
+    url := pwa_under(path)
+    if not g_pwa_launch:
+        ret url
+    end
+    hash := str.IndexOf(url, "#")
+    front := hash < 0 ? url : str.Substr(url, 0, hash)
+    back := hash < 0 ? "" : str.Substr(url, hash, str.Len(url) - hash)
+    ret front + (str.Contains(front, "?") ? "&" : "?") + "salam-shortcut=" + co.I64Toa(at as i64) + back
+end
+
+func pwa_launch(): str:
+    mut links := Vector {} as Vector<str>
+    defer links.Free()
+    each path in g_pwa.shortcut_paths:
+        links.Push(json.Str(pwa_inside(path) ? path : ""))
+    end
+    target := pwa_inside(pwa_target()) ? "{" + json.Member("page", pwa_under(pwa_target())) + `,"files":` +
+        (pwa_takes_files() ? "true" : "false") + "}" : "null"
+    text := str.Replace(k_pwa_launch, "@LINKS@", json.Array(links))
+    ret str.Replace(
+        str.Replace(text, "@TARGET@", target), "@WORKER@", json.Str(pwa_link("sw.js"))
+    )
+end
+
+func pwa_share_member(): str:
+    if not pwa_takes_files():
+        ret "{" + json.Member("action", pwa_under(pwa_target())) +
+            `,"method":"GET","params":{"title":"title","text":"text","url":"url"}}`
+    end
+    ret `{"action":"./salam-share","method":"POST","enctype":"multipart/form-data","params":{"title":"title","text":"text","url":"url","files":[{"name":"files","accept":` +
+        pwa_accept() + "}]}}"
+end
+
+func pwa_check_links(lgr &: lg.Logger):
+    each path in g_pwa.shortcut_paths:
+        if not pwa_inside(path):
+            pwa_warn_value(lgr, "shortcuts", path)
+        end
+    end
+    if str.Len(pwa_target()) > 0 and not pwa_inside(pwa_target()):
+        pwa_warn_value(lgr, "share_target", pwa_target())
+    end
+    each rule in g_pwa.share_files:
+        if not pwa_rule_ok(rule):
+            pwa_warn(
+                lgr,
+                co.Format1(
+                    i18.Tr("salam.toml: share_files: '%s' is not a type such as image/* or .pdf"),
+                    co.ArgStr(rule)
+                )
+            )
+        end
+    end
+    if g_pwa.share_files.Len() > 0 and not g_pwa_launch:
+        pwa_warn(
+            lgr,
+            i18.Tr("salam.toml: share_files needs a page that reads the files with device.launcher")
+        )
+    end
+end
+
+func pwa_warn_value(lgr &: lg.Logger, key: str, value: str):
+    pwa_warn(
+        lgr,
+        co.Format2(
+            i18.Tr("salam.toml: %s: '%s' is not a path of the app, such as /new"),
+            co.ArgStr(key),
+            co.ArgStr(value)
+        )
+    )
+end
+
 func pwa_page(r &: lo.Result, minify_ws: bool):
     mut head := ""
     if not str.Contains(r.head, `rel="manifest"`):
@@ -350,11 +633,8 @@ func pwa_page(r &: lo.Result, minify_ws: bool):
         head += `<link rel="apple-touch-icon" href="` + pwa_link("app-icon.png") + `">`
     end
     r.head += minify_ws ? head : str.Replace(head, "><", ">\n  <") + "\n"
-    mut buttons := str.Contains(r.js, "__salam_pwa")
-    each chunk in g_dr_chunk_texts:
-        buttons = buttons or str.Contains(chunk, "__salam_pwa")
-    end
-    keep := buttons ? "event.preventDefault();" : ""
+    keep := pwa_uses(r, "__salam_pwa") ? "event.preventDefault();" : ""
+    g_pwa_launch = pwa_uses(r, "__salam_launch")
     text := str.Replace(
         str.Replace(k_pwa_start, "@KEEP@", keep), "@WORKER@", json.Str(pwa_link("sw.js"))
     )
@@ -363,6 +643,11 @@ func pwa_page(r &: lo.Result, minify_ws: bool):
         r.js += "\n"
     end
     r.js += minify_ws ? mn.Js(text) : text
+    if g_pwa_launch:
+        launch := pwa_launch()
+        r.js = (minify_ws ? mn.Js(launch) : launch) + "\n" + r.js
+        mem.Free(launch as void*)
+    end
 end
 
 func pwa_manifest(lgr &: lg.Logger, r: lo.Result, root: str): str:
@@ -410,23 +695,20 @@ func pwa_manifest(lgr &: lg.Logger, r: lo.Result, root: str): str:
     if g_pwa.shortcut_names.Len() > 0:
         mut items := Vector {} as Vector<str>
         repeat g_pwa.shortcut_names.Len() in i:
+            if not pwa_inside(g_pwa.shortcut_paths.Get(i)):
+                continue
+            end
             items.Push(
                 "{" + json.Member("name", g_pwa.shortcut_names.Get(i)) + "," + json.Member(
-                    "url", pwa_under(g_pwa.shortcut_paths.Get(i))
+                    "url", pwa_marked(g_pwa.shortcut_paths.Get(i), i)
                 ) + "}"
             )
         end
         parts.Push(json.MemberRaw("shortcuts", json.Array(items)))
         items.Free()
     end
-    if str.Len(g_pwa.share_target) > 0:
-        parts.Push(
-            json.MemberRaw(
-                "share_target",
-                "{" + json.Member("action", pwa_under(g_pwa.share_target)) +
-                    `,"method":"GET","params":{"title":"title","text":"text","url":"url"}}`
-            )
-        )
+    if pwa_inside(pwa_target()):
+        parts.Push(json.MemberRaw("share_target", pwa_share_member()))
     end
     if str.Len(name) == 0:
         pwa_warn(lgr, i18.Tr("salam.toml: pwa = true needs a name in [app]"))
@@ -594,6 +876,13 @@ func pwa_worker(
     end
     mut text := str.Replace(k_pwa_worker, "@FILES@", "[" + list + (str.Len(list) > 0 ? "\n" : "") + "]")
     text = str.Replace(text, "@FALLBACK@", back)
+    rules := `{ action: "./salam-share", page: ` + json.Str(pwa_under(pwa_target())) + ", accept: " +
+        pwa_accept() + " }"
+    text = str.Replace(
+        text,
+        "@SHARE@",
+        pwa_takes_files() and pwa_inside(pwa_target()) ? str.Replace(k_pwa_share, "@RULES@", rules) + "\n" : ""
+    )
     text = str.Replace(text, "@OFFLINE@", str.Replace(json.Str(pwa_offline_page(r.lang)), "</", "<\\/"))
     ret str.Replace(text, "@VERSION@", "\"" + pwa_text_digest(text) + "\"")
 end
@@ -618,6 +907,7 @@ func pwa_write(
     if mode == 2:
         ret write_file(lgr, target, k_pwa_removal)
     end
+    pwa_check_links(lgr)
     icon := pwa_icon_name()
     if str.Len(icon) > 0:
         from := pth.PathIsAbs(g_pwa.icon) ? g_pwa.icon : join_path2(g_pwa_dir, g_pwa.icon)
@@ -656,5 +946,6 @@ end
 pub func ApplyProjectPwa(dir: str):
     g_pwa = pm.PwaInfo {}
     g_pwa_dir = abs_of(dir)
+    g_pwa_launch = false
     _ok := pm.ReadPwaInfo(dir, g_pwa)
 end

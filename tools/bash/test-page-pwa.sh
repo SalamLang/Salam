@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds tests/$SALAM_TEST_LANG/pwa/site (en by default) as an installable app,
-# as a later version, with pwa = false and without the keys, and the routes_split
-# page as an installable app, then runs tools/js/test-page-pwa.js on the folders
+# as a later version, with pwa = false and without the keys, the routes_split page
+# as an installable app, and tests/$SALAM_TEST_LANG/pwa/share in three ways (shares
+# with files, without files and with the hash router), then runs tools/js/test-page-pwa.js on the folders
 # (CHROME, and playwright-core on NODE_PATH).
 
 set -u
@@ -17,11 +18,12 @@ trap 'rm -rf "$work"' EXIT INT TERM
 export SALAM_STD="$root/std"
 cd "$work" || exit 1
 
+from=site
 build() {
     name=$1
     shift
     mkdir -p "$work/$name"
-    "$salam" build site --platform=web --output="$work/$name/index.html" --no-color --lang="$lang" >"$name.log" 2>&1 || {
+    "$salam" build "$from" --platform=web --output="$work/$name/index.html" --no-color --lang="$lang" >"$name.log" 2>&1 || {
         echo "FAIL the build '$name' ended with an error"
         cat "$name.log"
         exit 1
@@ -30,7 +32,7 @@ build() {
         [ -s "$work/$name/$file" ] && continue
         echo "FAIL the build '$name' ended well but wrote no $file"
         cat "$name.log"
-        find . -type f -not -path './site/*' | sort
+        find . -type f -not -path "./$from/*" | sort
         exit 1
     done
 }
@@ -43,6 +45,19 @@ sed -i.bak 's/^pwa = true/pwa = false/' site/salam.toml
 build off sw.js
 sed -i.bak '/^\[web\]/,$d' site/salam.toml
 build plain
+
+from=share
+cp -R "$root/tests/$lang/pwa/share" share
+build share sw.js manifest.webmanifest
+grep -q "https://example.com/" share.log || {
+    echo "FAIL the build says nothing about a shortcut that leaves the app"
+    cat share.log
+    exit 1
+}
+sed -i.bak '/^share_files/d' share/salam.toml
+build shareget sw.js manifest.webmanifest
+printf 'share_files = ["*/*"]\nrouter = "hash"\n' >>share/salam.toml
+build sharehash sw.js manifest.webmanifest
 
 # a page with one script for each route, built inside its folder, that also reads a file
 cp -R "$root/tests/$lang/page/pages/routes_split" split

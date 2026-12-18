@@ -404,6 +404,10 @@ step test fuzz
 cd "$work" || exit 1
 mkdir empty
 step test empty
+echo "== empty reports on standard output"
+"$salam" test empty --format=json 2>/dev/null
+"$salam" test empty --format=junit 2>/dev/null
+"$salam" test --rerun-failed --format=junit 2>/dev/null
 mkdir inc
 cat >inc/_checks.salam <<'EOT'
 package checks

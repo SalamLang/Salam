@@ -113,6 +113,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- On the vm backend, an assignment to a reference parameter is kept when the same variable is also passed by value in the call, as in `grow(n, n)` with `func grow(out &: int, part: int)`. Before, the value parameter wrote the old value back over it (#5950).
 - `sqlite.Open` on a file that cannot be opened gives a database that is not `Ok`, with the reason in `Error`; before, it looked fine and every later call failed quietly. `Ping` now runs `SELECT 1`. `Open` waits up to 5 seconds for a lock held by another connection (change it with `SetBusyTimeout`), so a second writer no longer fails at once with "database is locked". New `Failed(rows)` tells a failed step of `Next` from the last row. Part of #5902; the same call for the other drivers and WAL and foreign key options are not done yet.
 - `mysql.Escape` and `Quote` double a quote and leave backslashes alone while the connection runs with `NO_BACKSLASH_ESCAPES`, also when the mode is switched on or off on an open connection. Before they always wrote `\'`, which ended the text early in that mode. To fill values with `sql.Fill` in this mode, set `backslash_escape = false` on the dialect. Part of #5911.
 - `postgres.OpenFull` puts each value in single quotes, so a password or database name with a space, `=`, `'` or a backslash is kept whole. Before, a value with a space ended early and the rest was read as more settings, so the connection could go to another host or database than the one given. Part of #5870.

@@ -646,9 +646,9 @@ step, when both of these are proven:
 Anything else leaves the error as it is, including any other method call on one of
 its strings such as `e.message.Trim()`: copying or passing on `e`, storing one
 of its strings, freeing one by hand, calling `Release()` yourself, `throw`,
-`match`, `switch`, `each`, `defer` or a lambda. A body that always ends in
-`ret`, `break`, `continue` or `throw` is also left alone, and a path that
-leaves the body early skips the release.
+`match`, `switch`, `each`, `defer` or a lambda. A path that leaves the body with
+`ret`, `break` or `continue` releases the error just before it, as described
+below.
 
 `throw "a" + b` (a `str` made by a join) builds its `Error` with `OwnMessage()`,
 so the message is heap text that `e.Release()` frees. After `Release()` the
@@ -689,7 +689,7 @@ counts in the outer block as a call to the functions of the inner one. Functions
 themselves or each other count too. The compiler starts from every function of this shape and drops
 the ones with a call it cannot prove, and the functions that call those, until nothing changes. An
 error always starts at some `throw`, so a group of functions that is left over only throws fresh
-errors. A catch body that drops the error on a path without a `throw` still leaks it there.
+errors.
 
 An error also counts as built where it is thrown, so a function that throws only such errors is
 fresh, when the compiler can see after type checking that the thrown expression is one of these:
@@ -706,9 +706,18 @@ fresh, when the compiler can see after type checking that the thrown expression 
 
 A `throw` of this kind inside a `try:` block also lets the `catch` of that block release it. A
 function may also hold a `try:` block whose `catch` throws nothing, or a `try f() catch fallback`:
-their errors stop there and say nothing about what the function throws. The error that a fallback
-drops is itself still not freed. The message of `throw Error.New(kind, "a" + b)` without
+their errors stop there and say nothing about what the function throws. The message of `throw Error.New(kind, "a" + b)` without
 `OwnMessage()` is not owned, so it leaks as before.
+
+An error that nobody sees is released too. `try f() catch fallback`, and a `try:` block whose
+`catch:` has no name, release the error where the failed call hands it over, when every call in the
+tried code is proven to throw fresh errors by the rules above. One call that can throw a stored
+`Error`, a `dyn` value or a function value there turns the release off for the whole expression.
+
+In a named `catch e:` the release runs before each `ret`, `break` or `continue` that ends the body
+or a branch of an `if` in it, and at the end of the body when that is reached, also in a body that
+rethrows on its other paths. A `ret` that reads `e` itself (`ret e.message.Len()`) is left alone and
+still leaks on that path, and so is a body that declares another variable with the name of the error.
 
 Throwing any other stored `Error` (`throw held`) is never released and never cloned by the compiler: the
 texts belong to `held`, whoever caught a copy must not free them, and every context that is built

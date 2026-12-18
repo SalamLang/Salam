@@ -86,7 +86,11 @@ end
 - A test may be declared `throw`; an error it throws fails it (see Failures).
 - Functions named `setup` and `teardown` (Persian: `آماده سازی`, `پاک سازی`), with no
   parameters and no result, run once before the first test of the file and once
-  after the last.
+  after the last. A failed assertion in `setup` fails the file and none of its
+  tests run (`teardown` still does). A failed assertion in `teardown` fails the
+  file and keeps the results of its tests. Both are reported as a failed test
+  named `setup` or `teardown`, with the file and line. An assertion that fails on
+  a thread after its test has ended fails the file in the same way.
 - `salam test --run=part` keeps the tests whose name contains `part`;
   `--run=^name$` matches exactly. See [Selecting tests](#selecting-tests).
 
@@ -627,6 +631,10 @@ functions keep setup out of the measurement:
   in a body without `Loop`, and the time spent so far in that iteration is not
   counted. The setup itself still runs again on every iteration, so a slow
   setup makes the benchmark slow to finish; use `Loop` when the setup is heavy.
+
+A benchmark whose assertion fails stops early and prints no timing. An assertion
+that fails several times on the same line is printed once, with a count at the
+end: `add_test.salam:5: failed 100 times`.
 
 ```salam fragment
 func bench_sum():

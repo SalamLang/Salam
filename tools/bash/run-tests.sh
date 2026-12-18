@@ -1387,6 +1387,14 @@ x11_available() {
     command -v xvfb-run >/dev/null 2>&1
 }
 
+alsa_available() {
+    [ "$HOST_OS" = linux ] || return 1
+    for dir in /sbin /usr/sbin ""; do
+        "${dir:+$dir/}ldconfig" -p 2>/dev/null | grep -q 'libasound\.so\.2' && return 0
+    done
+    return 1
+}
+
 collect_example_dir() {
     dir="$1"
     for lang in $LANGS; do
@@ -1410,6 +1418,8 @@ collect_example_dir() {
                 skip="needs a POSIX host"
             elif [ -f "$base.x11" ] && ! x11_available; then
                 skip="needs an X server: set DISPLAY or install xvfb-run"
+            elif [ -f "$base.alsa" ] && ! alsa_available; then
+                skip="needs a Linux host with libasound.so.2"
             fi
             if [ -f "$exp" ]; then
                 if [ -n "$skip" ]; then

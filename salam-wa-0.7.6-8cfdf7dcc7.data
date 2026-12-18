@@ -129024,6 +129024,1809 @@ ok := wav.SaveWAV(c, path)
 audio.Free(c)
 ret ok
 end
+package speech
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+import gui.device
+import mem
+import os
+import os.process
+import str
+import sync
+end
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+extern:
+func socket(domain: int, kind: int, protocol: int): int
+func connect(fd: int, addr: void*, size: u32): int
+func close(fd: int): int
+func poll(fds: void*, nfds: usize, timeout: int): int
+end
+if SALAM_ARCH_X86 or SALAM_ARCH_ARM:
+extern:
+func send(fd: int, buf: void*, n: u32, flags: int): int
+func recv(fd: int, buf: void*, n: u32, flags: int): int
+end
+else:
+extern:
+func send(fd: int, buf: void*, n: u64, flags: int): i64
+func recv(fd: int, buf: void*, n: u64, flags: int): i64
+end
+end
+const _REPLY_MS := 3000
+const _RESUME_MS := 2000
+const _PROBE_MS := 1000
+const _SPAWN_MS := 30000
+const _NONBLOCK := 0o4000
+mut _fd := -1
+mut _found := false
+mut _looked_at := 0 as i64
+mut _spawned_at := 0 as i64
+mut _in := str.NewBuilder()
+mut _rows := 0
+mut _row_id := 0
+mut _keep := false
+mut _list := str.NewBuilder()
+mut _event_id := 0
+mut _events := Vector {} as Vector<int>
+mut _early := 0
+mut _reply := 0
+mut _say_id := 0
+mut _say_state := 0
+mut _begun := false
+mut _resuming := false
+mut _resume_at := 0 as i64
+mut _done := 0
+mut _lost := 0
+mut _set_language := ""
+mut _set_voice := ""
+mut _voices := ""
+mut _watch := 0
+if SALAM_ARCH_X86 or SALAM_ARCH_ARM:
+func _sys_send(fd: int, buf: void*, n: int): int: ret send(fd, buf, n as u32, 16384) end
+func _sys_recv(fd: int, buf: void*, n: int): int: ret recv(fd, buf, n as u32, 0) end
+else:
+func _sys_send(fd: int, buf: void*, n: int): int:
+ret send(fd, buf, n as u64, 16384) as int
+end
+func _sys_recv(fd: int, buf: void*, n: int): int: ret recv(fd, buf, n as u64, 0) as int end
+end
+func _dial(): int:
+path := _path()
+defer mem.Free(path as void*)
+n := path.Len()
+if n == 0 or n > 106:
+ret -1
+end
+addr := mem.AllocateZeroed(110 as u64) as u8*
+defer mem.Free(addr as void*)
+addr[0] = 1 as u8
+repeat n in i:
+addr[2 + i] = path[i] as u8
+end
+fd := socket(1, 0o2000001 | _NONBLOCK, 0)
+if fd < 0:
+ret -1
+end
+if connect(fd, addr as void*, (n + 3) as u32) != 0:
+close(fd)
+ret -1
+end
+ret fd
+end
+func _path(): str:
+given := os.Env("SPEECHD_ADDRESS")
+defer mem.Free(given as void*)
+if given.Len() > 0:
+ret given.StartsWith("unix_socket:") ? given.Substr(12, given.Len() - 12) : str.Clone("")
+end
+run := os.Env("XDG_RUNTIME_DIR")
+defer mem.Free(run as void*)
+if run.Len() > 0:
+ret run.Concat("/speech-dispatcher/speechd.sock")
+end
+home := os.Env("HOME")
+defer mem.Free(home as void*)
+ret home.Concat("/.cache/speech-dispatcher/speechd.sock")
+end
+func _installed(): bool:
+if os.Env("SPEECHD_ADDRESS").Len() > 0:
+ret false
+end
+each folder in os.Env("PATH").Split(":"):
+if folder.Len() > 0 and os.Exists(folder + "/speech-dispatcher"):
+ret true
+end
+end
+ret false
+end
+func _poll(events: int, wait_ms: int): int:
+if _fd < 0:
+ret 0
+end
+pfd := mem.AllocateZeroed(8 as u64) as i32*
+defer mem.Free(pfd as void*)
+pfd[0] = _fd
+(pfd as i16*)[2] = events as i16
+ret poll(pfd as void*, 1 as usize, wait_ms) > 0 ? (pfd as i16*)[3] as int : 0
+end
+func _ready(wait_ms: int): bool:
+ret _poll(1, wait_ms) != 0
+end
+func _left(end_at: i64): int:
+left := end_at - sync.NowMs()
+ret left > (0 as i64) ? left as int : 0
+end
+func _due(): bool:
+ret _resuming or _fd < 0 or _events.Len() > 0 or _ready(0)
+end
+func _active(): bool:
+ret _say_state == 1 or _say_state == 2 or _say_state == 5
+end
+func _follow():
+want := _active()
+if want and _watch == 0:
+_watch = device.Watch(40, (): ret _due() end)
+else not want and _watch != 0:
+device.Unwatch(_watch)
+_watch = 0
+end
+end
+func _drop():
+if _fd >= 0:
+close(_fd)
+_fd = -1
+end
+str.BufReset(_in)
+_event_id = 0
+_early = 0
+_set_language = ""
+_set_voice = ""
+end
+func _ended(state: int):
+_say_id = 0
+_say_state = state
+_resuming = false
+if state == 4:
+_lost++
+end
+_follow()
+end
+func _digits(l: str, start: int): int:
+mut n := 0
+mut i := start
+until i < l.Len() and l[i] as int >= 48 and l[i] as int <= 57 and n < 100000000:
+n = n * 10 + (l[i] as int) - 48
+i++
+end
+ret n
+end
+func _line(l: str):
+if l.Len() < 4:
+ret
+end
+code := _digits(l, 0)
+more := l[3] as int == 45
+if code >= 700 and more:
+if _event_id == 0:
+_event_id = _digits(l, 4)
+end
+else code >= 700:
+_events.Push(code)
+_events.Push(_event_id)
+_event_id = 0
+else more:
+if _rows == 0:
+_row_id = _digits(l, 4)
+end
+_rows++
+if _keep:
+repeat l.Len() - 4 in i:
+str.BufAppendChar(_list, l[i + 4] as int)
+end
+str.BufAppendChar(_list, 10)
+end
+else:
+_reply = code
+_early = _events.Len()
+end
+end
+func _fill(wait_ms: int): bool:
+if not _ready(wait_ms):
+ret false
+end
+buf := mem.Allocate(16384 as u64) as u8*
+defer mem.Free(buf as void*)
+n := _sys_recv(_fd, buf as void*, 16384)
+if n <= 0:
+_drop()
+ret false
+end
+repeat n in i:
+c := buf[i] as int
+if c == 10:
+l := str.BufStr(_in)
+str.BufReset(_in)
+_line(l)
+mem.Free(l as void*)
+else c != 13:
+str.BufAppendChar(_in, c)
+end
+end
+ret true
+end
+func _over(count: int): bool:
+mut waking := _resuming
+mut i := 0
+until i + 1 < count:
+code := _events.Get(i)
+if _say_id != 0 and _events.Get(i + 1) == _say_id:
+if code == 701 or code == 705:
+waking = false
+else code == 703 or (code == 702 and not waking):
+ret true
+end
+end
+i += 2
+end
+ret false
+end
+func _has(code: int): bool:
+mut i := 0
+until i + 1 < _events.Len():
+if _say_id != 0 and _events.Get(i) == code and _events.Get(i + 1) == _say_id:
+ret true
+end
+i += 2
+end
+ret false
+end
+func _settle(count: int):
+mut i := 0
+until i + 1 < count:
+code := _events.Get(i)
+if _say_id != 0 and _events.Get(i + 1) == _say_id:
+if code == 701:
+_begun = true
+_resuming = false
+if _say_state == 1:
+_say_state = 2
+end
+else code == 702 and not _resuming and _say_state != 5:
+_done++
+_ended(0)
+else code == 703:
+_ended(4)
+else code == 705:
+_resuming = false
+end
+end
+i += 2
+end
+mut rest := Vector {} as Vector<int>
+until i < _events.Len():
+rest.Push(_events.Get(i))
+i++
+end
+_events.Clear()
+each v in rest:
+_events.Push(v)
+end
+rest.Free()
+end
+func _send(text: str): bool:
+n := text.Len()
+end_at := sync.NowMs() + (_REPLY_MS as i64)
+mut sent := 0
+until sent < n and _fd >= 0:
+got := _sys_send(_fd, ((text as void*) as i64 + sent as i64) as void*, n - sent)
+if got > 0:
+sent += got
+else _poll(4, _left(end_at)) != 4:
+_drop()
+ret false
+end
+end
+ret _fd >= 0
+end
+func _answer(): int:
+_rows = 0
+_row_id = 0
+_reply = 0
+if not _send("\r\n"):
+ret 0
+end
+end_at := sync.NowMs() + (_REPLY_MS as i64)
+until _reply == 0 and _fd >= 0:
+left := _left(end_at)
+if left == 0:
+_drop()
+ret 0
+end
+_f := _fill(left)
+end
+ret _reply
+end
+func _ask(line: str): int:
+ret _send(line) ? _answer() : 0
+end
+func _set(what: str, value: str): bool:
+if not _send("SET SELF ") or not _send(what) or not _send(" ") or not _send(value):
+ret false
+end
+code := _answer()
+ret code >= 200 and code < 300
+end
+func _spawn():
+now := sync.NowMs()
+if not _installed() or (_spawned_at != 0 as i64 and now - _spawned_at < (_SPAWN_MS as i64)):
+ret
+end
+_spawned_at = now
+mut args := Vector {} as Vector<str>
+args.Push("--spawn")
+_r := process.RunTimeout("speech-dispatcher", args, "", _REPLY_MS)
+args.Free()
+_fd = _dial()
+end
+func _open(): bool:
+if _fd >= 0:
+_m := _fill(0)
+end
+if _fd >= 0:
+ret true
+end
+if _active():
+ret false
+end
+_events.Clear()
+_fd = _dial()
+if _fd < 0:
+_spawn()
+end
+if _fd < 0:
+ret false
+end
+if _set("CLIENT_NAME", "salam:program:speech") and _set("NOTIFICATION", "ALL on"):
+ret true
+end
+_drop()
+ret false
+end
+func _plain(text: str): str:
+mut b := str.NewBuilder()
+repeat text.Len() in i:
+c := (text[i] as int) & 255
+str.BufAppendChar(b, c < 32 ? 32 : c)
+end
+raw := str.BufStr(b)
+str.BufFree(b)
+out := str.Trim(raw)
+mem.Free(raw as void*)
+ret out
+end
+func _body(text: str): str:
+mut b := str.NewBuilder()
+mut fresh := true
+repeat text.Len() in i:
+c := text[i] as int
+if c == 10 and i > 0 and text[i - 1] as int == 13:
+continue
+end
+if c == 10 or c == 13:
+str.BufAppend(b, "\r\n")
+fresh = true
+continue
+end
+if fresh and c == 46:
+str.BufAppendChar(b, 46)
+end
+fresh = false
+str.BufAppendChar(b, c)
+end
+str.BufAppend(b, "\r\n.")
+out := str.BufStr(b)
+str.BufFree(b)
+ret out
+end
+func _set_tag(language: str): bool:
+tag := _plain(language)
+defer mem.Free(tag as void*)
+dash := tag.Find("-")
+if dash >= 0:
+if not _send("LIST SYNTHESIS_VOICES ") or _ask(tag) == 0:
+ret false
+end
+if _rows == 0:
+short := tag.Substr(0, dash)
+ok := _set("LANGUAGE", short)
+mem.Free(short as void*)
+ret ok
+end
+end
+ret _set("LANGUAGE", tag)
+end
+func _set_number(what: str, n: f64): bool:
+text := str.FromInt((_clamp(n, -1.0, 1.0) * 100.0) as i64)
+ok := _set(what, text)
+mem.Free(text as void*)
+ret ok
+end
+func _scale(v: f64, slow: f64, fast: f64): f64:
+ret v < 1.0 ? (v - 1.0) / (1.0 - slow) : (v - 1.0) / (fast - 1.0)
+end
+func _os_can_speak(): bool:
+now := sync.NowMs()
+if not _found and (_looked_at == 0 as i64 or now - _looked_at > (_PROBE_MS as i64)):
+_looked_at = now
+_found = _installed()
+if not _found:
+fd := _dial()
+if fd >= 0:
+_found = true
+close(fd)
+end
+end
+end
+ret _found
+end
+func _os_speak_stop(): bool:
+live := _active()
+held := _say_state == 5 or _resuming
+code := live and _fd >= 0 ? _ask("CANCEL SELF") : 0
+if code != 0 and code != 213:
+ret false
+end
+_ended(0)
+if code != 0 and held:
+_r := _ask("RESUME SELF")
+end
+_settle(_events.Len())
+ret code != 0
+end
+func _choose(o: Options): bool:
+mut clean := true
+if o.language.Len() > 0 and o.language != _set_language:
+if _set_tag(o.language):
+_set_language = o.language
+else _set_language.Len() > 0:
+clean = false
+end
+end
+if o.voice.Len() > 0 and o.voice != _set_voice:
+voice := _plain(o.voice)
+if _set("SYNTHESIS_VOICE", voice):
+_set_voice = o.voice
+else _set_voice.Len() > 0:
+clean = false
+end
+mem.Free(voice as void*)
+end
+ret clean
+end
+func _os_speak(text: str, o: Options): bool:
+_s := _os_speak_stop()
+if _active():
+ret false
+end
+if (o.language.Len() == 0 and _set_language.Len() > 0) or (o.voice.Len() == 0 and _set_voice.Len() > 0):
+_drop()
+end
+mut ready := _open()
+if ready and not _choose(o):
+_drop()
+ready = _open()
+if ready:
+_c := _choose(o)
+end
+end
+if not ready:
+_say_state = 4
+ret false
+end
+_a := _set_number("RATE", _scale(o.rate, 0.47, 2.3))
+_b := _set_number("PITCH", _scale(o.pitch, 0.0, 2.0))
+_c := _set_number("VOLUME", o.volume * 2.0 - 1.0)
+_settle(_events.Len())
+said := _body(text)
+ok := _ask("SPEAK") == 230 and _ask(said) == 225 and _row_id != 0
+mem.Free(said as void*)
+if not ok:
+_drop()
+_say_state = 4
+ret false
+end
+_say_id = _row_id
+_say_state = 1
+_begun = false
+_follow()
+ret true
+end
+func _os_speak_pause(): bool:
+if (_say_state != 1 and _say_state != 2) or _ask("PAUSE SELF") != 211:
+ret false
+end
+if _over(_early):
+_r := _ask("RESUME SELF")
+ret false
+end
+_settle(_early)
+_say_state = 5
+_resuming = false
+ret true
+end
+func _os_speak_resume(): bool:
+if _say_state != 5 or _has(703):
+ret false
+end
+_begun = _begun or _has(701)
+_events.Clear()
+_resuming = _begun
+_resume_at = sync.NowMs()
+if _ask("RESUME SELF") != 212:
+_resuming = false
+ret false
+end
+_say_state = _begun ? 2 : 1
+ret true
+end
+func _os_speak_state(): int:
+ret _say_state
+end
+func _os_spoken(): int:
+ret _done
+end
+func _os_broken(): int:
+ret _lost
+end
+func _variant(name: str, tail: str): bool:
+at := name.Len() - tail.Len()
+if at < 2 or name[at - 1] as int != 43:
+ret false
+end
+repeat tail.Len() in i:
+if name[at + i] != tail[i]:
+ret false
+end
+end
+ret true
+end
+func _os_voices(): str:
+if _voices.Len() > 0 or not _open():
+ret _voices
+end
+_keep = true
+ok := _ask("LIST SYNTHESIS_VOICES") == 249
+_keep = false
+rows := str.BufStr(_list)
+str.BufFree(_list)
+if ok:
+mut b := str.NewBuilder()
+each row in rows.Split("\n"):
+f := row.Split("\t")
+if f.Len() >= 2 and not (f.Len() > 2 and _variant(f.Get(0), f.Get(2))):
+str.BufAppend(b, f.Get(0))
+str.BufAppendChar(b, 31)
+str.BufAppend(b, f.Get(0))
+str.BufAppendChar(b, 31)
+str.BufAppend(b, f.Get(1))
+str.BufAppendChar(b, 30)
+end
+end
+_voices = str.BufStr(b)
+str.BufFree(b)
+end
+mem.Free(rows as void*)
+ret _voices
+end
+func _os_can_listen(): bool:
+ret false
+end
+func _os_listen_start(_language: str): bool:
+ret false
+end
+func _os_listen_stop(): bool:
+ret false
+end
+func _os_listen_cancel(): bool:
+ret false
+end
+func _os_listen_state(): int:
+ret 0
+end
+func _os_transcripts(): str:
+ret ""
+end
+func _os_tick(): bool:
+mut any := false
+until _fill(0):
+any = true
+end
+_settle(_events.Len())
+if _active():
+if _fd < 0:
+_ended(4)
+else _resuming and sync.NowMs() - _resume_at > (_RESUME_MS as i64):
+_done++
+_ended(0)
+end
+end
+ret any
+end
+end
+package speech
+if not defined(SALAM_JS) and SALAM_OS_MAC and not defined(SALAM_OS_IOS):
+import gui.device
+import os.dl
+import str
+import sync
+link framework "Foundation"
+link dynamic "objc"
+extern:
+func objc_getClass(name: str): void*
+func sel_registerName(name: str): void*
+func objc_msgSend(receiver: void*, selector: void*): void*
+func objc_autoreleasePoolPush(): void*
+func objc_autoreleasePoolPop(pool: void*)
+end
+const _START_MS := 5000
+const _FRAMEWORK := "/System/Library/Frameworks/AVFoundation.framework/AVFoundation"
+mut _looked := false
+mut _synth := null as void*
+mut _asked := 0 as i64
+mut _queued := false
+mut _say_state := 0
+mut _done := 0
+mut _lost := 0
+mut _watch := 0
+func _msg(recv: void*, name: str): void*:
+if recv == null:
+ret null
+end
+f := (&objc_msgSend) as extern func (void*, void*) void* ret f(recv, sel_registerName(name))
+end
+func _msg1(recv: void*, name: str, arg: void*): void*:
+if recv == null:
+ret null
+end
+f := (&objc_msgSend) as extern func (void*, void*, void*) void* ret f(recv, sel_registerName(name), arg)
+end
+func _yes(recv: void*, name: str): bool:
+f := (&objc_msgSend) as extern func (void*, void*) i8
+ret f(recv, sel_registerName(name)) != (0 as i8)
+end
+func _edge(name: str): bool:
+f := (&objc_msgSend) as extern func (void*, void*, i64) i8
+ret f(_synth, sel_registerName(name), 0 as i64) != (0 as i8)
+end
+func _put(recv: void*, name: str, v: f64):
+f := (&objc_msgSend) as extern func (void*, void*, f32) void* _r := f(recv, sel_registerName(name), v as f32)
+end
+func _ns(text: str): void*:
+f := (&objc_msgSend) as extern func (void*, void*, str) void* ret f(objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), text)
+end
+func _text(value: void*): str:
+raw := _msg(value, "UTF8String")
+if raw == null:
+ret ""
+end
+ret str.Clone(raw as str)
+end
+func _rate(v: f64): f64:
+ret _clamp(v < 1.0 ? 0.5 * v : 0.5 + (v - 1.0) * 0.1, 0.0, 1.0)
+end
+func _follow():
+want := _say_state == 1 or _say_state == 2
+if want and _watch == 0:
+_watch = device.Watch(60, (): ret true end)
+else not want and _watch != 0:
+device.Unwatch(_watch)
+_watch = 0
+end
+end
+func _os_speak_state(): int:
+ret _say_state
+end
+func _os_spoken(): int:
+ret _done
+end
+func _os_broken(): int:
+ret _lost
+end
+func _fresh():
+old := _synth
+_synth = _msg(_msg(objc_getClass("AVSpeechSynthesizer"), "alloc"), "init")
+_r := _msg(old, "release")
+end
+func _os_can_speak(): bool:
+if not _looked:
+_looked = true
+if dl.Open(_FRAMEWORK) != null:
+_fresh()
+end
+end
+ret _synth != null
+end
+func _os_speak_stop(): bool:
+was := _say_state
+_say_state = 0
+_follow()
+if _synth == null or (was != 1 and was != 2 and was != 5):
+ret false
+end
+ret _edge("stopSpeakingAtBoundary:")
+end
+func _os_speak(text: str, o: Options): bool:
+pool := objc_autoreleasePoolPush()
+defer objc_autoreleasePoolPop(pool)
+if _os_speak_stop():
+_fresh()
+end
+said := _ns(text)
+u := _msg1(objc_getClass("AVSpeechUtterance"), "speechUtteranceWithString:", said)
+if _synth == null or said == null or u == null:
+_say_state = 4
+ret false
+end
+voices := objc_getClass("AVSpeechSynthesisVoice")
+mut voice := null as void*
+if o.voice.Len() > 0:
+voice = _msg1(voices, "voiceWithIdentifier:", _ns(o.voice))
+end
+if voice == null and o.language.Len() > 0:
+voice = _msg1(voices, "voiceWithLanguage:", _ns(o.language))
+end
+if voice != null:
+_v := _msg1(u, "setVoice:", voice)
+end
+_put(u, "setRate:", _rate(o.rate))
+_put(u, "setPitchMultiplier:", _clamp(o.pitch, 0.5, 2.0))
+_put(u, "setVolume:", o.volume)
+_r := _msg1(_synth, "speakUtterance:", u)
+_queued = _yes(_synth, "isSpeaking")
+_asked = sync.NowMs()
+_say_state = 1
+_follow()
+ret true
+end
+func _os_speak_pause(): bool:
+if (_say_state != 1 and _say_state != 2) or not _edge("pauseSpeakingAtBoundary:"):
+ret false
+end
+_say_state = 5
+_follow()
+ret true
+end
+func _os_speak_resume(): bool:
+if _say_state != 5 or not _yes(_synth, "continueSpeaking"):
+ret false
+end
+_say_state = 2
+_follow()
+ret true
+end
+func _os_voices(): str:
+if not _os_can_speak():
+ret ""
+end
+pool := objc_autoreleasePoolPush()
+defer objc_autoreleasePoolPop(pool)
+list := _msg(objc_getClass("AVSpeechSynthesisVoice"), "speechVoices")
+n := _msg(list, "count") as i64
+at := (&objc_msgSend) as extern func (void*, void*, u64) void* mut out := ""
+repeat n as int in i:
+v := at(list, sel_registerName("objectAtIndex:"), i as u64)
+out += _text(_msg(v, "identifier")) + "\x1f" + _text(_msg(v, "name")) + "\x1f" + _text(_msg(v, "language")) + "\x1e"
+end
+ret out
+end
+func _os_can_listen(): bool:
+ret false
+end
+func _os_listen_start(_language: str): bool:
+ret false
+end
+func _os_listen_stop(): bool:
+ret false
+end
+func _os_listen_cancel(): bool:
+ret false
+end
+func _os_listen_state(): int:
+ret 0
+end
+func _os_transcripts(): str:
+ret ""
+end
+func _os_tick(): bool:
+if _say_state != 1 and _say_state != 2:
+ret false
+end
+busy := _yes(_synth, "isSpeaking")
+if busy:
+_say_state = 2
+else _queued or _say_state == 2:
+_say_state = 0
+_done++
+_follow()
+else sync.NowMs() - _asked > (_START_MS as i64):
+_say_state = 4
+_lost++
+_follow()
+end
+ret true
+end
+end
+package speech
+if not defined(SALAM_JS) and (SALAM_OS_ANDROID or defined(SALAM_OS_IOS) or (not SALAM_OS_LINUX and not SALAM_OS_WINDOWS and not SALAM_OS_MAC)):
+func _os_can_speak(): bool:
+ret false
+end
+func _os_speak(_text: str, _o: Options): bool:
+ret false
+end
+func _os_speak_stop(): bool:
+ret false
+end
+func _os_speak_pause(): bool:
+ret false
+end
+func _os_speak_resume(): bool:
+ret false
+end
+func _os_speak_state(): int:
+ret 0
+end
+func _os_spoken(): int:
+ret 0
+end
+func _os_broken(): int:
+ret 0
+end
+func _os_voices(): str:
+ret ""
+end
+func _os_can_listen(): bool:
+ret false
+end
+func _os_listen_start(_language: str): bool:
+ret false
+end
+func _os_listen_stop(): bool:
+ret false
+end
+func _os_listen_cancel(): bool:
+ret false
+end
+func _os_listen_state(): int:
+ret 0
+end
+func _os_transcripts(): str:
+ret ""
+end
+func _os_tick(): bool:
+ret false
+end
+end
+@en "speech"
+@fa "گفتار"
+package speech
+import gui.device
+import mem
+import str
+mut _listening := false
+mut _spoken_hook := (_ok: bool): ret end
+mut _spoken_hook_set := false
+mut _spoken_seen := 0
+mut _broken_seen := 0
+mut _text_hook := (_t: str, _done: bool): ret end
+mut _text_hook_set := false
+mut _partial := false
+mut _ear := 0
+mut _last := ""
+@en "State"
+@fa "وضعیت"
+pub enum State:
+@en "Idle"
+@fa "بیکار"
+Idle, @en "Waiting"
+@fa "منتظر"
+Waiting, @en "Ready"
+@fa "آماده"
+Ready, @en "Denied"
+@fa "رد شده"
+Denied, @en "Failed"
+@fa "ناموفق"
+Failed, @en "Paused"
+@fa "مکث کرده"
+Paused
+end
+@en "Voice"
+@fa "گوینده"
+pub struct Voice:
+@en "id"
+@fa "شناسه"
+pub id: str = ""
+@en "name"
+@fa "نام"
+pub name: str = ""
+@en "language"
+@fa "زبان"
+pub language: str = ""
+end
+@en "Options"
+@fa "گزینه‌ها"
+pub struct Options:
+@en "language"
+@fa "زبان"
+pub language: str = ""
+@en "voice"
+@fa "گوینده"
+pub voice: str = ""
+@en "rate"
+@fa "تندی"
+pub rate: f64 = 1.0
+@en "pitch"
+@fa "زیری"
+pub pitch: f64 = 1.0
+@en "volume"
+@fa "بلندی"
+pub volume: f64 = 1.0
+end
+func _state(n: int): State:
+ret match n:
+1: State.Waiting end
+2: State.Ready end
+3: State.Denied end
+4: State.Failed end
+5: State.Paused end
+else: State.Idle end
+end
+end
+func _clamp(v: f64, low: f64, high: f64): f64:
+if v >= low:
+ret v > high ? high : v
+end
+ret v < low ? low : 1.0
+end
+func _dashed(language: str): str:
+bare := str.Trim(language)
+out := str.Replace(bare, "_", "-")
+mem.Free(bare as void*)
+ret out
+end
+func _tag(language: str): str:
+tag := _dashed(language)
+out := str.Lower(tag)
+mem.Free(tag as void*)
+ret out
+end
+func _stem(tag: str): int:
+at := tag.Find("-")
+ret at < 0 ? tag.Len() : at
+end
+func _heard(text: str, final: bool):
+if text.Len() == 0 or (not final and not _partial):
+ret
+end
+_last = text
+if _text_hook_set:
+_text_hook(text, final)
+end
+end
+func _on_host():
+_t := _os_tick()
+done := _os_spoken()
+broken := _os_broken()
+if done != _spoken_seen or broken != _broken_seen:
+ok := done != _spoken_seen
+_spoken_seen = done
+_broken_seen = broken
+if _spoken_hook_set:
+_spoken_hook(ok)
+end
+end
+texts := _os_transcripts()
+if texts.Len() == 0:
+ret
+end
+ear := _ear
+each line in texts.Split("\x1e"):
+if line.Len() > 1 and ear == _ear:
+_heard(line.Substr(1, line.Len() - 1), line.StartsWith("1"))
+end
+end
+end
+func _listen():
+if _listening:
+ret
+end
+_listening = true
+device.Listen((): _on_host() end)
+end
+@en "IsSupported"
+@fa "پشتیبانی می‌شود"
+pub func IsSupported(): bool:
+ret _os_can_speak()
+end
+@en "Speak"
+@fa "گفتن"
+pub func Speak(text: str, options: Options): bool:
+if str.Trim(text).Len() == 0 or not _os_can_speak():
+ret false
+end
+_listen()
+ok := _os_speak(text, Options {
+language = _dashed(options.language),
+voice = options.voice,
+rate = _clamp(options.rate, 0.1, 10.0),
+pitch = _clamp(options.pitch, 0.0, 2.0),
+volume = _clamp(options.volume, 0.0, 1.0)
+})
+_spoken_seen = _os_spoken()
+_broken_seen = _os_broken()
+ret ok
+end
+@en "StopSpeaking"
+@fa "توقف گفتن"
+pub func StopSpeaking():
+_s := _os_speak_stop()
+_spoken_seen = _os_spoken()
+_broken_seen = _os_broken()
+end
+@en "PauseSpeaking"
+@fa "مکث گفتن"
+pub func PauseSpeaking(): bool:
+ret _os_speak_pause()
+end
+@en "ResumeSpeaking"
+@fa "ادامه گفتن"
+pub func ResumeSpeaking(): bool:
+ret _os_speak_resume()
+end
+@en "SpeakState"
+@fa "وضعیت گفتن"
+pub func SpeakState(): State:
+ret _state(_os_speak_state())
+end
+@en "IsSpeaking"
+@fa "مشغول گفتن"
+pub func IsSpeaking(): bool:
+n := _os_speak_state()
+ret n == 1 or n == 2
+end
+@en "OnSpoken"
+@fa "هنگام اتمام گفتن"
+pub func OnSpoken(hook: func (bool)):
+_spoken_hook = hook
+_spoken_hook_set = true
+_listen()
+end
+@en "MatchesLanguage"
+@fa "همخوانی زبان"
+pub func MatchesLanguage(language: str, wanted: str): bool:
+a := _tag(language)
+b := _tag(wanted)
+defer mem.Free(a as void*)
+defer mem.Free(b as void*)
+if b.Len() == 0 or a == b:
+ret true
+end
+n := _stem(a)
+if n == 0 or n != _stem(b) or (n < a.Len() and n < b.Len()):
+ret false
+end
+repeat n in i:
+if a[i] != b[i]:
+ret false
+end
+end
+ret true
+end
+@en "Voices"
+@fa "گویندگان"
+pub func Voices(): Vector<Voice>:
+mut out := Vector {} as Vector<Voice>
+each line in _os_voices().Split("\x1e"):
+f := line.Split("\x1f")
+if f.Len() >= 3 and f.Get(0).Len() > 0:
+out.Push(Voice { id = f.Get(0), name = f.Get(1), language = f.Get(2) })
+end
+end
+ret out
+end
+@en "VoicesFor"
+@fa "گویندگان زبان"
+pub func VoicesFor(language: str): Vector<Voice>:
+mut out := Vector {} as Vector<Voice>
+each v in Voices():
+if MatchesLanguage(v.language, language):
+out.Push(v)
+end
+end
+ret out
+end
+@en "CanListen"
+@fa "توان شنیدن"
+pub func CanListen(): bool:
+ret _os_can_listen()
+end
+@en "StartListening"
+@fa "شروع شنیدن"
+pub func StartListening(language: str, partial: bool): bool:
+_ear++
+_partial = partial
+_last = ""
+if not _os_can_listen():
+ret false
+end
+_listen()
+ret _os_listen_start(_dashed(language))
+end
+@en "StopListening"
+@fa "توقف شنیدن"
+pub func StopListening():
+_s := _os_listen_stop()
+end
+@en "CancelListening"
+@fa "لغو شنیدن"
+pub func CancelListening():
+_ear++
+_s := _os_listen_cancel()
+end
+@en "ListenState"
+@fa "وضعیت شنیدن"
+pub func ListenState(): State:
+ret _state(_os_listen_state())
+end
+@en "IsListening"
+@fa "مشغول شنیدن"
+pub func IsListening(): bool:
+ret _os_listen_state() == 2
+end
+@en "OnTranscript"
+@fa "هنگام شنیدن متن"
+pub func OnTranscript(hook: func (str, bool)):
+_text_hook = hook
+_text_hook_set = true
+_listen()
+end
+@en "LastTranscript"
+@fa "آخرین متن"
+pub func LastTranscript(): str:
+ret _last
+end
+@en "Feed"
+@fa "خوراندن"
+pub func Feed(text: str, final: bool):
+_heard(text, final)
+end
+package speech
+if defined(SALAM_JS):
+import dom
+import str
+extern:
+func salam_js_is_nullish(value: i64): bool
+func salam_js_typeof(value: i64): str
+func salam_js_new(ctor: i64, ...): i64
+func salam_js_call(obj: i64, method: str, ...): i64
+end
+mut _say := 0
+mut _say_state := 0
+mut _say_now := 0 as i64
+mut _say_begun := false
+mut _done := 0
+mut _lost := 0
+mut _voices_asked := false
+mut _rec := 0 as i64
+mut _rec_no := 0
+mut _rec_state := 0
+mut _rec_final := 0
+mut _texts := ""
+mut _woken := false
+func _web_wake():
+if _woken:
+ret
+end
+_woken = true
+_id := dom.SetTimeout(
+():
+_woken = false
+_on_host()
+win := dom.Window()
+if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+_r := dom.Call0(win, "__salam_invalidate")
+end
+end,
+0 as i64
+)
+end
+func _web_on(target: i64, event: str, hook: func (i64)):
+_r := salam_js_call(target, "addEventListener", event, hook)
+end
+func _web_synth(): i64:
+ret dom.Global("speechSynthesis")
+end
+func _web_voices_changed():
+synth := _web_synth()
+if _voices_asked or salam_js_is_nullish(synth):
+ret
+end
+_voices_asked = true
+if salam_js_typeof(dom.GetProp(synth, "addEventListener")) == "function":
+_web_on(synth, "voiceschanged", (_e: i64): _web_wake() end)
+end
+end
+func _web_said(no: int, state: int):
+if no != _say or _say_state == 0 or _say_state == 4:
+ret
+end
+_say_state = state
+if state == 0:
+_done++
+_say_now = 0 as i64
+else state == 4:
+_lost++
+_say_now = 0 as i64
+end
+_web_wake()
+end
+func _web_began(no: int):
+if no != _say:
+ret
+end
+_say_begun = true
+if _say_state == 1:
+_web_said(no, 2)
+end
+end
+func _web_voice(id: str): i64:
+list := dom.Call0(_web_synth(), "getVoices")
+repeat dom.CountOf(list) as int in i:
+v := dom.ItemAt(list, i as i64)
+if dom.GetStr(v, "voiceURI") == id:
+ret v
+end
+end
+ret 0
+end
+func _os_can_speak(): bool:
+ret not salam_js_is_nullish(_web_synth()) and not salam_js_is_nullish(dom.Global("SpeechSynthesisUtterance"))
+end
+func _os_speak_stop(): bool:
+was := _say_state
+_say++
+_say_state = 0
+_say_now = 0 as i64
+if not _os_can_speak() or (was != 1 and was != 2 and was != 5):
+ret false
+end
+synth := _web_synth()
+_c := dom.Call0(synth, "cancel")
+if was == 5:
+_r := dom.Call0(synth, "resume")
+end
+ret true
+end
+func _os_speak(text: str, o: Options): bool:
+_s := _os_speak_stop()
+no := _say
+u := salam_js_new(dom.Global("SpeechSynthesisUtterance"), text)
+if o.language.Len() > 0:
+dom.SetStr(u, "lang", o.language)
+end
+if o.voice.Len() > 0:
+v := _web_voice(o.voice)
+if v != 0 as i64:
+dom.SetProp(u, "voice", v)
+end
+end
+dom.SetNum(u, "rate", o.rate)
+dom.SetNum(u, "pitch", o.pitch)
+dom.SetNum(u, "volume", o.volume)
+_web_on(u, "start", (_e: i64): _web_began(no) end)
+_web_on(u, "end", (_e: i64): _web_said(no, 0) end)
+_web_on(u, "error", (_e: i64): _web_said(no, 4) end)
+_say_now = u
+_say_begun = false
+_say_state = 1
+_r := salam_js_call(_web_synth(), "speak", u)
+ret true
+end
+func _os_speak_pause(): bool:
+if _say_state != 1 and _say_state != 2:
+ret false
+end
+_r := dom.Call0(_web_synth(), "pause")
+_say_state = 5
+ret true
+end
+func _os_speak_resume(): bool:
+if _say_state != 5:
+ret false
+end
+_say_state = _say_begun ? 2 : 1
+_r := dom.Call0(_web_synth(), "resume")
+ret true
+end
+func _os_speak_state(): int:
+ret _say_state
+end
+func _os_spoken(): int:
+ret _done
+end
+func _os_broken(): int:
+ret _lost
+end
+func _os_voices(): str:
+if not _os_can_speak():
+ret ""
+end
+_web_voices_changed()
+list := dom.Call0(_web_synth(), "getVoices")
+mut out := ""
+repeat dom.CountOf(list) as int in i:
+v := dom.ItemAt(list, i as i64)
+out += dom.GetStr(v, "voiceURI") + "\x1f" + dom.GetStr(v, "name") + "\x1f" + dom.GetStr(v, "lang") + "\x1e"
+end
+ret out
+end
+func _web_listener(): i64:
+plain := dom.Global("SpeechRecognition")
+ret salam_js_is_nullish(plain) ? dom.Global("webkitSpeechRecognition") : plain
+end
+func _web_result(no: int, ev: i64):
+if no != _rec_no:
+ret
+end
+list := dom.GetProp(ev, "results")
+if salam_js_is_nullish(list):
+ret
+end
+mut part := ""
+repeat dom.CountOf(list) as int in i:
+r := dom.ItemAt(list, i as i64)
+if i < _rec_final or salam_js_is_nullish(r):
+continue
+end
+best := dom.ItemAt(r, 0 as i64)
+if salam_js_is_nullish(best):
+continue
+end
+text := str.Trim(dom.GetStr(best, "transcript"))
+if dom.GetBool(r, "isFinal"):
+_rec_final = i + 1
+if text.Len() > 0:
+_texts += "1" + text + "\x1e"
+end
+else text.Len() > 0:
+part += part.Len() > 0 ? " " + text : text
+end
+end
+if part.Len() > 0:
+_texts += "0" + part + "\x1e"
+end
+_web_wake()
+end
+func _web_rec_state(no: int, state: int):
+if no != _rec_no or _rec_state == 3 or _rec_state == 4:
+ret
+end
+_rec_state = state
+if state == 0:
+_rec = 0 as i64
+end
+_web_wake()
+end
+func _web_rec_error(no: int, ev: i64):
+name := dom.GetStr(ev, "error")
+if name == "not-allowed" or name == "service-not-allowed":
+_web_rec_state(no, 3)
+else name != "no-speech" and name != "aborted":
+_web_rec_state(no, 4)
+end
+end
+func _os_can_listen(): bool:
+ret not salam_js_is_nullish(_web_listener())
+end
+func _os_listen_cancel(): bool:
+old := _rec
+_rec_no++
+_rec = 0 as i64
+_rec_state = 0
+_texts = ""
+if old == 0 as i64:
+ret false
+end
+_r := dom.Call0(old, "abort")
+ret true
+end
+func _os_listen_start(language: str): bool:
+_s := _os_listen_cancel()
+no := _rec_no
+rec := salam_js_new(_web_listener())
+if language.Len() > 0:
+dom.SetStr(rec, "lang", language)
+end
+dom.SetBool(rec, "continuous", true)
+dom.SetBool(rec, "interimResults", true)
+_web_on(
+rec, "start", (_e: i64):
+if _rec_state == 1:
+_web_rec_state(no, 2)
+end
+end
+)
+_web_on(rec, "result", (ev: i64): _web_result(no, ev) end)
+_web_on(rec, "error", (ev: i64): _web_rec_error(no, ev) end)
+_web_on(rec, "end", (_e: i64): _web_rec_state(no, 0) end)
+_rec = rec
+_rec_final = 0
+_rec_state = 1
+_r := dom.Call0(rec, "start")
+ret true
+end
+func _os_listen_stop(): bool:
+if _rec == 0 as i64 or (_rec_state != 1 and _rec_state != 2):
+ret false
+end
+_rec_state = 6
+_r := dom.Call0(_rec, "stop")
+ret true
+end
+func _os_listen_state(): int:
+ret _rec_state == 6 ? 1 : _rec_state
+end
+func _os_transcripts(): str:
+out := _texts
+_texts = ""
+ret out
+end
+func _os_tick(): bool:
+ret false
+end
+end
+package speech
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+import gui.device
+import mem
+import str
+extern:
+func LoadLibraryW(name: void*): void*
+func GetProcAddress(module: void*, name: str): void*
+func MultiByteToWideChar(page: u32, flags: u32, text: str, n: i32, out: void*, size: i32): i32
+func WideCharToMultiByte(page: u32, flags: u32, text: void*, n: i32, out: void*, size: i32, def: void*, used: void*): i32
+end
+const _CLSID_VOICE := "{96749377-3391-11D2-9EE3-00C04F797396}"
+const _IID_VOICE := "{6C44DF74-72B9-4992-A1EC-EF996E0422D4}"
+const _CLSID_TOKENS := "{A910187F-0C7A-45AC-92CC-59EDAFB77B53}"
+const _IID_TOKENS := "{2D3D3845-39AF-4850-BBF9-40B49780011D}"
+const _VOICES_KEY := "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices"
+mut _looked := false
+mut _voice := null as void*
+mut _say_state := 0
+mut _done := 0
+mut _lost := 0
+mut _watch := 0
+func _wide(text: str): void*:
+n := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, null, 0 as i32)
+buf := mem.AllocateZeroed(((n + 1) * 2) as u64)
+_w := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, buf, n + 1)
+ret buf
+end
+func _proc(library: str, name: str): void*:
+wide := _wide(library)
+module := LoadLibraryW(wide)
+mem.Free(wide)
+ret module == null ? null as void* : GetProcAddress(module, name)
+end
+func _slot(obj: void*, n: int): void*:
+table := (obj as usize*)[0] as usize*
+ret table[n] as void*
+end
+func _guid(text: str): void*:
+out := mem.AllocateZeroed(16 as u64)
+p := _proc("ole32.dll", "CLSIDFromString")
+if p != null:
+wide := _wide(text)
+f := p as extern stdcall func (void*, void*) i32
+_r := f(wide, out)
+mem.Free(wide)
+end
+ret out
+end
+func _take(cell: void*): void*:
+v := (cell as usize*)[0] as void*
+mem.Free(cell)
+ret v
+end
+func _create(class_id: str, face_id: str): void*:
+make := _proc("ole32.dll", "CoCreateInstance")
+if make == null:
+ret null
+end
+kind := _guid(class_id)
+face := _guid(face_id)
+cell := mem.AllocateZeroed(8 as u64)
+f := make as extern stdcall func (void*, void*, u32, void*, void*) i32
+_r := f(kind, null, 23 as u32, face, cell)
+mem.Free(face)
+mem.Free(kind)
+ret _take(cell)
+end
+func _release(obj: void*):
+if obj != null:
+f := _slot(obj, 2) as extern stdcall func (void*) u32
+_r := f(obj)
+end
+end
+func _narrow(raw: void*): str:
+n := WideCharToMultiByte(65001 as u32, 0 as u32, raw, -1 as i32, null, 0 as i32, null, null)
+mut out := ""
+if n > 1:
+buf := mem.AllocateZeroed((n + 1) as u64)
+_w := WideCharToMultiByte(65001 as u32, 0 as u32, raw, -1 as i32, buf, n, null, null)
+out = str.Clone(buf as str)
+mem.Free(buf)
+end
+ret out
+end
+func _owned_text(cell: void*): str:
+raw := _take(cell)
+if raw == null:
+ret ""
+end
+out := _narrow(raw)
+p := _proc("ole32.dll", "CoTaskMemFree")
+if p != null:
+f := p as extern stdcall func (void*)
+f(raw)
+end
+ret out
+end
+func _value(key: void*, name: str): str:
+cell := mem.AllocateZeroed(8 as u64)
+wide := name.Len() > 0 ? _wide(name) : null as void*
+f := _slot(key, 6) as extern stdcall func (void*, void*, void*) i32
+_r := f(key, wide, cell)
+if wide != null:
+mem.Free(wide)
+end
+ret _owned_text(cell)
+end
+func _token_id(token: void*): str:
+cell := mem.AllocateZeroed(8 as u64)
+f := _slot(token, 16) as extern stdcall func (void*, void*) i32
+_r := f(token, cell)
+ret _owned_text(cell)
+end
+func _token_language(token: void*): str:
+cell := mem.AllocateZeroed(8 as u64)
+wide := _wide("Attributes")
+open := _slot(token, 9) as extern stdcall func (void*, void*, void*) i32
+_r := open(token, wide, cell)
+mem.Free(wide)
+key := _take(cell)
+if key == null:
+ret ""
+end
+code := str.Lower(_value(key, "Language"))
+_release(key)
+mut id := 0
+repeat code.Len() in i:
+c := code[i] as int
+if c >= 48 and c <= 57:
+id = id * 16 + c - 48
+else c >= 97 and c <= 102:
+id = id * 16 + c - 87
+else:
+break
+end
+end
+p := _proc("kernel32.dll", "LCIDToLocaleName")
+if id == 0 or p == null:
+ret ""
+end
+name := mem.AllocateZeroed(180 as u64)
+f := p as extern stdcall func (u32, void*, i32, u32) i32
+mut out := ""
+if f(id as u32, name, 85 as i32, 0 as u32) > (0 as i32):
+out = _narrow(name)
+end
+mem.Free(name)
+ret out
+end
+func _tokens(): Vector<void*>:
+mut out := Vector {} as Vector<void*>
+kinds := _create(_CLSID_TOKENS, _IID_TOKENS)
+if kinds == null:
+ret out
+end
+wide := _wide(_VOICES_KEY)
+pick := _slot(kinds, 15) as extern stdcall func (void*, void*, i32) i32
+mut list := null as void*
+if pick(kinds, wide, 0 as i32) >= (0 as i32):
+cell := mem.AllocateZeroed(8 as u64)
+f := _slot(kinds, 18) as extern stdcall func (void*, void*, void*, void*) i32
+_r := f(kinds, null, null, cell)
+list = _take(cell)
+end
+mem.Free(wide)
+_release(kinds)
+if list == null:
+ret out
+end
+next := _slot(list, 3) as extern stdcall func (void*, u32, void*, void*) i32
+until true:
+cell := mem.AllocateZeroed(8 as u64)
+_r := next(list, 1 as u32, cell, null)
+token := _take(cell)
+if token == null:
+break
+end
+out.Push(token)
+end
+_release(list)
+ret out
+end
+func _choose(o: Options):
+mut best := null as void*
+tokens := _tokens()
+if o.voice.Len() > 0 or o.language.Len() > 0:
+each t in tokens:
+if best == null and o.voice.Len() > 0 and _token_id(t) == o.voice:
+best = t
+end
+end
+each t in tokens:
+if best == null and o.language.Len() > 0 and MatchesLanguage(_token_language(t), o.language):
+best = t
+end
+end
+end
+f := _slot(_voice, 18) as extern stdcall func (void*, void*) i32
+_r := f(_voice, best)
+each t in tokens:
+_release(t)
+end
+end
+func _markup(text: str): str:
+mut out := str.Replace(text, "&", "&amp;")
+out = str.Replace(out, "<", "&lt;")
+ret str.Replace(out, ">", "&gt;")
+end
+func _rate(v: f64): int:
+n := v < 1.0 ? (v - 1.0) * 20.0 : (v - 1.0) * 5.0
+ret _clamp(n, -10.0, 10.0) as int
+end
+func _follow():
+want := _say_state == 1 or _say_state == 2
+if want and _watch == 0:
+_watch = device.Watch(60, (): ret true end)
+else not want and _watch != 0:
+device.Unwatch(_watch)
+_watch = 0
+end
+end
+func _os_speak_state(): int:
+ret _say_state
+end
+func _os_spoken(): int:
+ret _done
+end
+func _os_broken(): int:
+ret _lost
+end
+func _os_can_speak(): bool:
+if not _looked:
+_looked = true
+start := _proc("ole32.dll", "CoInitializeEx")
+if start != null:
+init := start as extern stdcall func (void*, u32) i32
+_i := init(null, 2 as u32)
+_voice = _create(_CLSID_VOICE, _IID_VOICE)
+end
+end
+ret _voice != null
+end
+func _say(text: str, flags: int): bool:
+wide := _wide(text)
+f := _slot(_voice, 20) as extern stdcall func (void*, void*, u32, void*) i32
+r := f(_voice, wide, flags as u32, null)
+mem.Free(wide)
+ret r >= (0 as i32)
+end
+func _plain_call(slot: int): bool:
+f := _slot(_voice, slot) as extern stdcall func (void*) i32
+ret f(_voice) >= (0 as i32)
+end
+func _os_speak_stop(): bool:
+was := _say_state
+_say_state = 0
+_follow()
+if _voice == null or (was != 1 and was != 2 and was != 5):
+ret false
+end
+ok := _say("", 19)
+if was == 5:
+_r := _plain_call(17)
+end
+ret ok
+end
+func _os_speak(text: str, o: Options): bool:
+_s := _os_speak_stop()
+_choose(o)
+rate := _slot(_voice, 28) as extern stdcall func (void*, i32) i32
+_r := rate(_voice, _rate(o.rate) as i32)
+volume := _slot(_voice, 30) as extern stdcall func (void*, u16) i32
+_v := volume(_voice, (o.volume * 100.0) as u16)
+pitch := _clamp((o.pitch - 1.0) * 10.0, -10.0, 10.0) as int
+if not _say("<pitch absmiddle=\"" + str.FromInt(pitch as i64) + "\">" + _markup(text) + "</pitch>", 11):
+_say_state = 4
+ret false
+end
+_say_state = 1
+_follow()
+ret true
+end
+func _os_speak_pause(): bool:
+if (_say_state != 1 and _say_state != 2) or not _plain_call(16):
+ret false
+end
+_say_state = 5
+_follow()
+ret true
+end
+func _os_speak_resume(): bool:
+if _say_state != 5 or not _plain_call(17):
+ret false
+end
+_say_state = 2
+_follow()
+ret true
+end
+func _os_voices(): str:
+if not _os_can_speak():
+ret ""
+end
+mut out := ""
+each t in _tokens():
+out += _token_id(t) + "\x1f" + _value(t, "") + "\x1f" + _token_language(t) + "\x1e"
+_release(t)
+end
+ret out
+end
+func _os_can_listen(): bool:
+ret false
+end
+func _os_listen_start(_language: str): bool:
+ret false
+end
+func _os_listen_stop(): bool:
+ret false
+end
+func _os_listen_cancel(): bool:
+ret false
+end
+func _os_listen_state(): int:
+ret 0
+end
+func _os_transcripts(): str:
+ret ""
+end
+func _os_tick(): bool:
+if _say_state != 1 and _say_state != 2:
+ret false
+end
+done := _slot(_voice, 32) as extern stdcall func (void*, u32) i32
+if done(_voice, 0 as u32) == (0 as i32):
+_say_state = 0
+_done++
+_follow()
+else:
+_say_state = 2
+end
+ret true
+end
+end
 @en "dom"
 @fa "دام"
 package dom
@@ -235446,6 +237249,341 @@ end
 ret false
 end
 package ui
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+import gui.device
+import math
+import mem
+import os.dl
+import str
+end
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+const _GST_NULL := 1
+const _GST_PAUSED := 3
+const _GST_PLAYING := 4
+const _GST_LIVE := 3
+const _GST_EOS := 1
+const _GST_ERROR := 2
+const _GST_DONE := 1 << 21
+const _GST_NS := 1.0e9
+const _GST_SINK := "videoconvert ! videoscale ! appsink name=pic max-buffers=1 drop=true caps=\\\"video/x-raw,format=RGBA,width=[1,1280],height=[1,1280],pixel-aspect-ratio=1/1\\\""
+mut _gst_lib := null as void*
+mut _gst_cell := null as void*
+mut _gst_tried := false
+mut _gst_watch := 0
+mut _gst_last := 0
+mut _gst_all := Vector {} as Vector<_Gst>
+struct _Gst:
+pub number: int = 0
+pub pipe: void* = null
+pub bus: void* = null
+pub sink: void* = null
+pub sample: void* = null
+pub state: int = 1
+pub playing: bool = false
+pub finished: bool = false
+pub seeking: bool = false
+pub loop: bool = false
+pub ends: int = 0
+pub seeks: int = 0
+pub pictures: int = 0
+pub width: int = 0
+pub height: int = 0
+pub start: f64 = -1.0
+pub duration: f64 = 0.0
+pub time: f64 = 0.0
+end
+func _gst_room(): void*:
+if _gst_cell == null:
+_gst_cell = mem.AllocateZeroed(8 as u64)
+end
+(_gst_cell as i64*)[0] = 0
+ret _gst_cell
+end
+func _gst(name: str): void*:
+ret dl.Sym(_gst_lib, name)
+end
+func _gst_ready(): bool:
+if not _gst_tried:
+_gst_tried = true
+lib := dl.Open("libgstapp-1.0.so.0")
+if lib != null:
+init := dl.Sym(lib, "gst_init_check") as extern func (void*, void*, void*) int
+if init(null, null, null) != 0:
+_gst_lib = lib
+end
+end
+end
+ret _gst_lib != null
+end
+func _gst_unref(object: void*):
+if object != null:
+f := _gst("gst_object_unref") as extern func (void*)
+f(object)
+end
+end
+func _gst_release(sample: void*):
+if sample != null:
+f := _gst("gst_mini_object_unref") as extern func (void*)
+f(sample)
+end
+end
+func _gst_state(pipe: void*, state: int): int:
+f := _gst("gst_element_set_state") as extern func (void*, int) int
+ret f(pipe, state)
+end
+func _gst_arg(pipe: void*, name: str, value: str):
+f := _gst("gst_util_set_object_arg") as extern func (void*, str, str)
+f(pipe, name, value)
+end
+func _gst_seek(pipe: void*, seconds: f64):
+f := _gst("gst_element_seek_simple") as extern func (void*, int, int, i64) int
+_r := f(pipe, 3, 3, (seconds * _GST_NS) as i64)
+end
+func _gst_clock(pipe: void*, query: str): f64:
+at := _gst_room() as i64*
+f := _gst(query) as extern func (void*, int, i64*) int
+if f(pipe, 3, at) == 0 or at[0] < 0:
+ret -1.0
+end
+ret at[0] as f64 / _GST_NS
+end
+func _gst_uri(src: str): void*:
+if src.Includes("://"):
+f := _gst("g_strdup") as extern func (str) void* ret f(src)
+end
+f := _gst("gst_filename_to_uri") as extern func (str, void*) void* ret f(src, null)
+end
+func _gst_at(number: int): int:
+repeat _gst_all.Len() in i:
+if _gst_all[i].number == number:
+ret i
+end
+end
+ret -1
+end
+func _gst_fail(i: int):
+mut g := _gst_all.Ref(i)
+g.state = _MD_FAILED
+g.playing = false
+_r := _gst_state(g.pipe, _GST_NULL)
+end
+func _gst_apply(i: int):
+mut g := _gst_all.Ref(i)
+if g.state != _MD_READY:
+ret
+end
+if g.playing and g.finished:
+g.finished = false
+_gst_seek(g.pipe, 0.0)
+end
+_r := _gst_state(g.pipe, g.playing ? _GST_PLAYING : _GST_PAUSED)
+end
+func _gst_loaded(i: int):
+mut g := _gst_all.Ref(i)
+named := _gst("gst_bin_get_by_name") as extern func (void*, str) void* g.state = _MD_READY
+g.sink = named(g.pipe, "pic")
+g.duration = math.Max(_gst_clock(g.pipe, "gst_element_query_duration"), 0.0)
+if g.start >= 0.0:
+g.seeking = true
+g.time = g.start
+_gst_seek(g.pipe, g.start)
+end
+_gst_apply(i)
+end
+func _gst_message(i: int): int:
+pop := _gst("gst_bus_timed_pop_filtered") as extern func (void*, u64, int) void* m := pop(_gst_all[i].bus, 0 as u64, _GST_EOS | _GST_ERROR | _GST_DONE)
+if m == null:
+ret 0
+end
+wide := SALAM_ARCH_X64 or SALAM_ARCH_ARM64 or SALAM_ARCH_RISCV64
+kind := (m as int*)[wide ? 16 : 9]
+_gst_release(m)
+ret kind
+end
+func _gst_news(i: int):
+mut kind := _gst_message(i)
+until kind != 0 and _gst_all[i].state != _MD_FAILED:
+mut g := _gst_all.Ref(i)
+if kind == _GST_ERROR:
+_gst_fail(i)
+else kind == _GST_EOS:
+if g.loop:
+_gst_seek(g.pipe, 0.0)
+else:
+g.playing = false
+g.finished = true
+g.ends++
+g.time = g.duration > 0.0 ? g.duration : g.time
+end
+else g.state != _MD_READY:
+_gst_loaded(i)
+else g.seeking:
+g.seeking = false
+g.seeks++
+end
+kind = _gst_message(i)
+end
+end
+func _gst_side(shape: void*, name: str): int:
+v := _gst_room() as int*
+f := _gst("gst_structure_get_int") as extern func (void*, str, int*) int
+_r := f(shape, name, v)
+ret v[0]
+end
+func _gst_look(i: int):
+mut g := _gst_all.Ref(i)
+if g.sink == null:
+ret
+end
+pull := _gst(g.playing ? "gst_app_sink_try_pull_sample" : "gst_app_sink_try_pull_preroll") as extern func (void*, u64) void* sample := pull(g.sink, 0 as u64)
+if sample == null:
+ret
+end
+_gst_release(g.sample)
+g.sample = sample
+caps := _gst("gst_sample_get_caps") as extern func (void*) void* first := _gst("gst_caps_get_structure") as extern func (void*, int) void* shape := first(caps(sample), 0)
+g.width = _gst_side(shape, "width")
+g.height = _gst_side(shape, "height")
+g.pictures++
+end
+func _gst_tick(): bool:
+repeat _gst_all.Len() in i:
+if _gst_all[i].state != _MD_FAILED:
+_gst_news(i)
+_gst_look(i)
+mut g := _gst_all.Ref(i)
+if g.state == _MD_READY and not g.seeking and not g.finished:
+at := _gst_clock(g.pipe, "gst_element_query_position")
+if at >= 0.0 and math.Abs(at - g.time) >= 0.25:
+g.time = at
+end
+end
+end
+end
+_md_poll()
+ret false
+end
+func _media_open(src: str, video: bool): int:
+if not _gst_ready():
+ret 0
+end
+parse := _gst("gst_parse_launch") as extern func (str, void*) void* line := video ? "playbin video-sink=\"" + _GST_SINK + "\"" : "playbin flags=audio+soft-volume"
+pipe := parse(line, null)
+if pipe == null:
+ret 0
+end
+uri := _gst_uri(src)
+if uri == null:
+_gst_unref(pipe)
+ret 0
+end
+_gst_arg(pipe, "uri", uri as str)
+free := _gst("g_free") as extern func (void*)
+free(uri)
+bus := _gst("gst_element_get_bus") as extern func (void*) void* _gst_last++
+_gst_all.Push(
+_Gst {
+number = _gst_last, pipe = pipe, bus = bus(pipe)
+}
+)
+moved := _gst_state(pipe, _GST_PAUSED)
+if moved == 0:
+_media_close(_gst_last)
+ret 0
+end
+if moved == _GST_LIVE:
+_gst_loaded(_gst_all.Len() - 1)
+end
+if _gst_watch == 0:
+_gst_watch = device.Watch(15, (): ret _gst_tick() end)
+end
+ret _gst_last
+end
+func _media_close(number: int):
+i := _gst_at(number)
+if i < 0:
+ret
+end
+g := _gst_all[i]
+_r := _gst_state(g.pipe, _GST_NULL)
+_gst_release(g.sample)
+_gst_unref(g.sink)
+_gst_unref(g.bus)
+_gst_unref(g.pipe)
+_gst_all.RemoveAt(i)
+if _gst_all.Len() == 0 and _gst_watch != 0:
+device.Unwatch(_gst_watch)
+_gst_watch = 0
+end
+end
+func _media_play(number: int, is_on: bool):
+i := _gst_at(number)
+if i >= 0 and _gst_all[i].state != _MD_FAILED and _gst_all[i].playing != is_on:
+mut g := _gst_all.Ref(i)
+g.playing = is_on
+_gst_apply(i)
+end
+end
+func _media_seek(number: int, seconds: f64):
+i := _gst_at(number)
+if i < 0:
+ret
+end
+mut g := _gst_all.Ref(i)
+if g.state == _MD_READY:
+g.finished = false
+g.seeking = true
+g.time = seconds
+_gst_seek(g.pipe, seconds)
+else:
+g.start = seconds
+end
+end
+func _media_set(number: int, volume: f64, loop: bool):
+i := _gst_at(number)
+if i >= 0:
+mut g := _gst_all.Ref(i)
+g.loop = loop
+level := str.FromFloat(volume)
+_gst_arg(g.pipe, "volume", level)
+_sfree(level)
+end
+end
+func _media_info(number: int, out: f64*): bool:
+i := _gst_at(number)
+if i < 0:
+ret false
+end
+g := _gst_all[i]
+out[0] = g.state as f64
+out[1] = g.playing ? 1.0 : 0.0
+out[2] = g.ends as f64
+out[3] = g.seeks as f64
+out[4] = g.duration
+out[5] = g.time
+out[6] = g.width as f64
+out[7] = g.height as f64
+out[8] = g.pictures as f64
+ret true
+end
+func _media_read(number: int, out: u8*, cap: int, info: f64*): int:
+i := _gst_at(number)
+if i < 0 or _gst_all[i].sample == null:
+ret 0
+end
+g := _gst_all[i]
+need := g.width * g.height * 4
+info[0] = g.width as f64
+info[1] = g.height as f64
+if out == null or cap < need:
+ret -need
+end
+buffer := _gst("gst_sample_get_buffer") as extern func (void*) void* copy := _gst("gst_buffer_extract") as extern func (void*, size, void*, size) size
+got := copy(buffer(g.sample), 0 as size, out as void*, need as size)
+ret got == (need as size) ? need : 0
+end
+end
+package ui
 if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
 extern:
 func salam_host_media_open(src: str, video: int): int
@@ -235477,7 +237615,7 @@ end
 func _media_read(number: int, out: u8*, cap: int, info: f64*): int:
 ret salam_host_media_read(number, out, cap, info)
 end
-else:
+else not SALAM_OS_LINUX or defined(SALAM_JS):
 func _media_open(_src: str, _video: bool): int:
 ret 0
 end
@@ -247896,7 +250034,7 @@ if SALAM_OS_LINUX and not SALAM_WEBVIEW_CEF:
 link dynamic "dl"
 extern:
 func readlink(path: str, buf: void*, sz: u64): int
-func dlopen(path: str, flags: int): void*
+func dlopen(path: void*, flags: int): void*
 func dlsym(handle: void*, name: str): void*
 func g_error_free(error: void*)
 func g_variant_new(format: str, ...): void*
@@ -248240,9 +250378,9 @@ func _os_set_tray(icon: str, tooltip: str, items: Vector<MenuItem>): bool:
 _lx_tray_menu = gtk_menu_new()
 _lx_fill_menu(_lx_tray_menu, items)
 gtk_widget_show_all(_lx_tray_menu)
-mut lib := dlopen("libayatana-appindicator3.so.1", 2)
+mut lib := dlopen("libayatana-appindicator3.so.1" as void*, 2)
 if lib == null:
-lib = dlopen("libappindicator3.so.1", 2)
+lib = dlopen("libappindicator3.so.1" as void*, 2)
 end
 if lib != null:
 make := dlsym(
@@ -380315,7 +382453,7 @@ std/os/error/error.salam22
 std/os/temp/temp.salam31
 std/os/internal/fdio/fdio.salam19
 std/time/time.salam2
-1015
+1115
 process_Inherit27
 const process_Inherit = 0;
 12
@@ -380342,11 +382480,14 @@ const process_SigKill = 9;
 15
 process_SigTerm28
 const process_SigTerm = 15;
+20
+process__COLLECT_MAX41
+const process__COLLECT_MAX = 1071644672;
 24
 process__sigpipe_ignored38
 let process__sigpipe_ignored = false;
-2
-9914
+3
+10014
 __salz_Process134
 function __salz_Process() {
     return { pid: 0, handle: null, running: false, exit__code: 0, stdout__path: "", stderr__path: "" };
@@ -380893,10 +383034,18 @@ function process__drain(b, h) {
         continue;
     }
 }
+22
+process__collect_limit158
+function process__collect_limit(asked) {
+    if (asked <= 0 || asked > process__COLLECT_MAX) {
+        return process__COLLECT_MAX;
+    }
+    return asked;
+}
 12
-process__cut146
+process__cut132
 function process__cut(b, limit) {
-    if (limit <= 0 || b[0].len <= limit) {
+    if (b[0].len <= limit) {
         return false;
     }
     b[0].len = limit;
@@ -381237,7 +383386,7 @@ function process_NewCommand(program) {
     return { program: program, args: [], cwd: "", env: new Map(), unset__env: [], clear__env: false, stdin__mode: 0, stdout__mode: 0, stderr__mode: 0, new__group: false, max__output: 0 };
 }
 18
-process_RunCommand4532
+process_RunCommand4550
 function process_RunCommand(c, text, timeout_ms) {
     c = __salc_process_2eCommand_559488781(c);
     let cmd = __salc_process_2eCommand_559488781(c);
@@ -381252,6 +383401,7 @@ function process_RunCommand(c, text, timeout_ms) {
         return { started: false, status: { exited: false, code: 0, signaled: false, signal: 0, timed__out: false }, stdout: "", stderr: "", timed__out: false, truncated: false };
     }
     let deadline = __sal_o64(process__now() + BigInt(timeout_ms));
+    let most = process__collect_limit(c.max__output);
     let in_len = __sal_len(text);
     let in_off = 0;
     let out_eof = (ch.h__out < 0n);
@@ -381301,10 +383451,10 @@ function process_RunCommand(c, text, timeout_ms) {
         if (((mask & 2) | 0) !== 0 && (() => { const __ref2 = [ch.err__buf]; const __r2 = fdio_Fill(__ref2, ch.h__err, 0); ch.err__buf = __ref2[0]; return __r2; })() < 0) {
             err_eof = true;
         }
-        if ((() => { const __ref3 = [ch.out__buf]; const __r3 = process__cut(__ref3, c.max__output); ch.out__buf = __ref3[0]; return __r3; })()) {
+        if ((() => { const __ref3 = [ch.out__buf]; const __r3 = process__cut(__ref3, most); ch.out__buf = __ref3[0]; return __r3; })()) {
             truncated = true;
         }
-        if ((() => { const __ref4 = [ch.err__buf]; const __r4 = process__cut(__ref4, c.max__output); ch.err__buf = __ref4[0]; return __r4; })()) {
+        if ((() => { const __ref4 = [ch.err__buf]; const __r4 = process__cut(__ref4, most); ch.err__buf = __ref4[0]; return __r4; })()) {
             truncated = true;
         }
     }
@@ -381320,10 +383470,10 @@ function process_RunCommand(c, text, timeout_ms) {
         let _st = __salc_process_2eStatus_2058653225(process_Child_Wait(ch, (-1)));
         (() => { const __ref5 = [ch.out__buf]; const __r5 = process__drain(__ref5, ch.h__out); ch.out__buf = __ref5[0]; return __r5; })();
         (() => { const __ref6 = [ch.err__buf]; const __r6 = process__drain(__ref6, ch.h__err); ch.err__buf = __ref6[0]; return __r6; })();
-        if ((() => { const __ref7 = [ch.out__buf]; const __r7 = process__cut(__ref7, c.max__output); ch.out__buf = __ref7[0]; return __r7; })()) {
+        if ((() => { const __ref7 = [ch.out__buf]; const __r7 = process__cut(__ref7, most); ch.out__buf = __ref7[0]; return __r7; })()) {
             truncated = true;
         }
-        if ((() => { const __ref8 = [ch.err__buf]; const __r8 = process__cut(__ref8, c.max__output); ch.err__buf = __ref8[0]; return __r8; })()) {
+        if ((() => { const __ref8 = [ch.err__buf]; const __r8 = process__cut(__ref8, most); ch.err__buf = __ref8[0]; return __r8; })()) {
             truncated = true;
         }
     }
@@ -522686,6 +524836,7 @@ pub const SigKill := 9
 @en "SigTerm"
 @fa "سیگنال خاتمه"
 pub const SigTerm := 15
+const _COLLECT_MAX := 1071644672
 mut _sigpipe_ignored := false
 @en "Command"
 @fa "فرمان"
@@ -523069,8 +525220,12 @@ until b.len < stop and fdio.Fill(b, h, 0) > 0:
 continue
 end
 end
+func _collect_limit(asked: int): int:
+if asked <= 0 or asked > _COLLECT_MAX: ret _COLLECT_MAX end
+ret asked
+end
 func _cut(b &: fdio.Buf, limit: int): bool:
-if limit <= 0 or b.len <= limit: ret false end
+if b.len <= limit: ret false end
 b.len = limit
 ret true
 end
@@ -523574,6 +525729,7 @@ cmd.new_group = true
 mut ch := Launch(cmd)
 if not ch.ok: ret RunResult {} end
 deadline := _now() + (timeout_ms as i64)
+most := _collect_limit(c.max_output)
 in_len := text.Len()
 mut in_off := 0
 mut out_eof := ch.h_out < 0
@@ -523609,8 +525765,8 @@ mask := fdio.PollTwo(out_eof ? -1 : ch.h_out, err_eof ? -1 : ch.h_err, slice)
 if mask < 0: break end
 if (mask & 1) != 0 and fdio.Fill(ch.out_buf, ch.h_out, 0) < 0: out_eof = true end
 if (mask & 2) != 0 and fdio.Fill(ch.err_buf, ch.h_err, 0) < 0: err_eof = true end
-if _cut(ch.out_buf, c.max_output): truncated = true end
-if _cut(ch.err_buf, c.max_output): truncated = true end
+if _cut(ch.out_buf, most): truncated = true end
+if _cut(ch.err_buf, most): truncated = true end
 end
 if not timed_out:
 st := ch.Wait(_left(deadline, timeout_ms))
@@ -523622,8 +525778,8 @@ _k2 := ch.Kill()
 _st := ch.Wait(-1)
 _drain(ch.out_buf, ch.h_out)
 _drain(ch.err_buf, ch.h_err)
-if _cut(ch.out_buf, c.max_output): truncated = true end
-if _cut(ch.err_buf, c.max_output): truncated = true end
+if _cut(ch.out_buf, most): truncated = true end
+if _cut(ch.err_buf, most): truncated = true end
 end
 mut status := ch.status
 status.timed_out = timed_out
@@ -525051,11 +527207,11 @@ end
 else SALAM_OS_LINUX and not SALAM_OS_ANDROID:
 link dynamic "dl"
 extern:
-func dlopen(path: str, mode: int): void*
+func dlopen(path: void*, mode: int): void*
 func dlsym(lib: void*, name: str): void*
 end
 func _library(): void*:
-ret dlopen("libsecret-1.so.0", 2)
+ret dlopen("libsecret-1.so.0" as void*, 2)
 end
 func _schema(service: str): void*:
 schema := mem.AllocateZeroed(1024 as u64)

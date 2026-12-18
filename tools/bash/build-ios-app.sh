@@ -427,6 +427,17 @@ if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan || us
     HOST_LIBS="$HOST_LIBS -framework CoreBluetooth"
     HOST_FWS="$HOST_FWS CoreBluetooth"
 fi
+CAMERA=0
+for call in supported list open close state torch seq read; do
+    if uses_host_call "salam_host_camera_$call"; then
+        CAMERA=1
+    fi
+done
+if [ "$CAMERA" = 1 ]; then
+    HOST_DEFS="$HOST_DEFS -DSALAM_HOST_CAMERA=1"
+    HOST_LIBS="$HOST_LIBS -framework CoreMedia -framework CoreVideo"
+    HOST_FWS="$HOST_FWS CoreMedia CoreVideo"
+fi
 # shellcheck disable=SC2086
 $CC -O2 -fobjc-arc -Werror=unguarded-availability-new $HOST_DEFS $NATIVE_DEFS -c "$MOBILE/host/ios/salam_host.m" -o "$work/obj/salam_host_ios.o"
 $CC -O2 -c "$MOBILE/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
@@ -481,6 +492,9 @@ add_usage() {
 }
 if uses_host_call salam_host_location_request || uses_host_call salam_host_location_watch; then
     add_usage NSLocationWhenInUseUsageDescription "$NAME uses your location."
+fi
+if [ "$CAMERA" = 1 ]; then
+    add_usage NSCameraUsageDescription "$NAME shows and reads the live camera picture."
 fi
 if uses_host_call salam_host_photo_request; then
     add_usage NSCameraUsageDescription "$NAME uses the camera to take photos."

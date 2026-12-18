@@ -27,7 +27,10 @@ k_dr_js_browser_names := [
     "salam_web_network", "salam_web_launch_url", "salam_web_screen", "salam_web_perm_state",
     "salam_web_perm_request", "salam_web_notify", "salam_web_notify_cancel",
     "salam_web_location_request", "salam_web_location_state", "salam_web_location",
-    "salam_web_photo_request", "salam_web_photo_state", "salam_web_photo_path"
+    "salam_web_photo_request", "salam_web_photo_state", "salam_web_photo_path", "salam_web_contacts",
+    "__sal_sec", "__sal_sec_open", "__sal_sec_key", "__sal_sec_write", "__sal_sec_load",
+    "salam_web_secure_ready", "salam_web_secure_get", "salam_web_secure_set", "salam_web_secure_delete",
+    "__sal_auth", "salam_web_auth_available", "salam_web_auth_request", "salam_web_auth_state"
 ]
 
 k_dr_js_browser_texts := [
@@ -623,6 +626,10 @@ k_dr_js_browser_texts := [
         if (typeof Notification === "undefined") return 2;
         return Notification.permission === "granted" ? 1 : Notification.permission === "denied" ? 2 : 0;
     }
+    if (name === "contacts") {
+        if (!nav.contacts || !nav.contacts.select) return 2;
+        return __sal_dev.perm.contacts || 0;
+    }
     if (name === "camera" || name === "microphone") {
         if (!nav.mediaDevices) return 2;
     } else if (name === "location") {
@@ -657,6 +664,18 @@ k_dr_js_browser_texts := [
     };
     if (name === "notifications") {
         Notification.requestPermission().then(__sal_dev_changed, function () {});
+        return true;
+    }
+    if (name === "contacts") {
+        nav.contacts.select(["name", "tel", "email"], { multiple: true }).then(function (list) {
+            const first = function (values) {
+                return values && values.length ? String(values[0]).replace(/[\x1e\x1f]/g, " ") : "";
+            };
+            __sal_dev.contacts = (list || []).map(function (one) {
+                return [first(one.name), first(one.tel), first(one.email)].join("\x1f");
+            }).join("\x1e");
+            set(1);
+        }, function () {});
         return true;
     }
     if (name === "location") {
@@ -757,6 +776,249 @@ k_dr_js_browser_texts := [
 `,
     `function salam_web_photo_path() {
     return __sal_dev.photo;
+}
+`,
+    `function salam_web_contacts() {
+    return __sal_dev.contacts || "";
+}
+`,
+    `const __sal_sec = {
+    state: 0,
+    key: null,
+    values: new Map(),
+    touched: new Set(),
+    queue: []
+};
+`,
+    `function __sal_sec_open() {
+    return new Promise(function (done, fail) {
+        const req = indexedDB.open("salam-secure", 1);
+        req.onupgradeneeded = function () {
+            req.result.createObjectStore("keys");
+        };
+        req.onsuccess = function () {
+            done(req.result);
+        };
+        req.onerror = function () {
+            fail(req.error);
+        };
+    });
+}
+`,
+    `function __sal_sec_key(db) {
+    const read = function () {
+        return new Promise(function (done, fail) {
+            const got = db.transaction("keys", "readonly").objectStore("keys").get("aes");
+            got.onsuccess = function () {
+                done(got.result || null);
+            };
+            got.onerror = function () {
+                fail(got.error);
+            };
+        });
+    };
+    return read().then(function (found) {
+        if (found) return found;
+        return crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]).then(function (made) {
+            return new Promise(function (done) {
+                const tx = db.transaction("keys", "readwrite");
+                tx.objectStore("keys").add(made, "aes");
+                tx.oncomplete = function () {
+                    done(made);
+                };
+                tx.onabort = function () {
+                    done(read());
+                };
+            });
+        });
+    });
+}
+`,
+    `function __sal_sec_write(name) {
+    const box = __sal_vfs_store();
+    if (!box) return;
+    if (!__sal_sec.values.has(name)) {
+        box.removeItem("salam-secure:" + name);
+        return;
+    }
+    const value = __sal_sec.values.get(name);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    crypto.subtle.encrypt({ name: "AES-GCM", iv: iv }, __sal_sec.key, new TextEncoder().encode(value)).then(function (sealed) {
+        if (__sal_sec.values.get(name) !== value) return;
+        const blob = new Uint8Array(12 + sealed.byteLength);
+        blob.set(iv);
+        blob.set(new Uint8Array(sealed), 12);
+        try {
+            box.setItem("salam-secure:" + name, btoa(__sal_vfs_bin(blob)));
+        } catch (e) {
+            console.warn("salam: browser storage is full, could not save " + name);
+        }
+    }, function (e) {
+        console.warn("salam: could not encrypt " + name, e);
+    });
+}
+`,
+    `function __sal_sec_load() {
+    if (__sal_sec.state !== 0) return __sal_sec.state;
+    const box = __sal_vfs_store();
+    if (typeof indexedDB === "undefined" || typeof crypto === "undefined" || !crypto.subtle || !box) {
+        __sal_sec.state = -1;
+        return -1;
+    }
+    __sal_sec.state = 1;
+    __sal_sec_open().then(__sal_sec_key).then(function (key) {
+        __sal_sec.key = key;
+        const names = [];
+        for (let i = 0; i < box.length; i++) {
+            const full = box.key(i);
+            if (full && full.startsWith("salam-secure:")) names.push(full);
+        }
+        return Promise.all(names.map(function (full) {
+            const name = full.slice(13);
+            let blob;
+            try {
+                blob = __sal_vfs_bytes(atob(box.getItem(full) || ""));
+            } catch (e) {
+                return null;
+            }
+            if (blob.length < 13) return null;
+            return crypto.subtle.decrypt({ name: "AES-GCM", iv: blob.subarray(0, 12) }, key, blob.subarray(12)).then(function (plain) {
+                if (!__sal_sec.touched.has(name)) __sal_sec.values.set(name, new TextDecoder().decode(plain));
+            }, function () {
+                console.warn("salam: could not decrypt the secure value " + name);
+            });
+        }));
+    }).then(function () {
+        __sal_sec.state = 2;
+        const waiting = __sal_sec.queue;
+        __sal_sec.queue = [];
+        waiting.forEach(__sal_sec_write);
+        __sal_dev_changed();
+    }, function (e) {
+        console.warn("salam: secure storage is not available in this browser", e);
+        __sal_sec.state = -1;
+        __sal_dev_changed();
+    });
+    return 1;
+}
+`,
+    `function salam_web_secure_ready() {
+    return __sal_sec_load() === 2;
+}
+`,
+    `function salam_web_secure_get(key) {
+    if (__sal_sec_load() < 0) return "";
+    const value = __sal_sec.values.get(__sal_str(key));
+    return value === undefined ? "" : value;
+}
+`,
+    `function salam_web_secure_set(key, value) {
+    if (__sal_sec_load() < 0) return false;
+    const name = __sal_str(key);
+    __sal_sec.values.set(name, __sal_str(value));
+    __sal_sec.touched.add(name);
+    if (__sal_sec.state === 2) __sal_sec_write(name);
+    else if (__sal_sec.queue.indexOf(name) < 0) __sal_sec.queue.push(name);
+    return true;
+}
+`,
+    `function salam_web_secure_delete(key) {
+    if (__sal_sec_load() < 0) return false;
+    const name = __sal_str(key);
+    const had = __sal_sec.values.delete(name);
+    __sal_sec.touched.add(name);
+    if (__sal_sec.state === 2) {
+        if (had) __sal_sec_write(name);
+        return had;
+    }
+    if (__sal_sec.queue.indexOf(name) < 0) __sal_sec.queue.push(name);
+    return true;
+}
+`,
+    `const __sal_auth = {
+    state: 0,
+    can: 0,
+    asked: false
+};
+`,
+    `function salam_web_auth_available() {
+    const pk = typeof PublicKeyCredential !== "undefined" ? PublicKeyCredential : null;
+    if (!pk || !pk.isUserVerifyingPlatformAuthenticatorAvailable) return false;
+    if (typeof isSecureContext !== "undefined" && !isSecureContext) return false;
+    if (!__sal_auth.asked) {
+        __sal_auth.asked = true;
+        pk.isUserVerifyingPlatformAuthenticatorAvailable().then(function (yes) {
+            __sal_auth.can = yes ? 1 : 0;
+            if (yes) __sal_dev_changed();
+        }, function () {});
+    }
+    return __sal_auth.can === 1;
+}
+`,
+    `function salam_web_auth_request(reason) {
+    const nav = __sal_dev_nav();
+    if (!nav.credentials || typeof PublicKeyCredential === "undefined" || __sal_auth.state === 1) return false;
+    if (typeof isSecureContext !== "undefined" && !isSecureContext) return false;
+    const box = __sal_vfs_store();
+    const saved = box ? box.getItem("salam-auth:id") : null;
+    const misses = saved ? Number(box.getItem("salam-auth:misses")) || 0 : 0;
+    const label = __sal_str(reason) || "Salam";
+    const random = function (n) {
+        return crypto.getRandomValues(new Uint8Array(n));
+    };
+    const known = function () {
+        return [{ type: "public-key", id: __sal_vfs_bytes(atob(saved)) }];
+    };
+    const ask = function () {
+        return nav.credentials.get({ publicKey: {
+            challenge: random(32),
+            allowCredentials: known(),
+            userVerification: "required",
+            timeout: 60000
+        } });
+    };
+    const make = function () {
+        return nav.credentials.create({ publicKey: {
+            challenge: random(32),
+            rp: { name: (typeof document !== "undefined" && document.title) || location.hostname || "Salam" },
+            user: { id: new TextEncoder().encode("salam-device-user"), name: label, displayName: label },
+            pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+            authenticatorSelection: { authenticatorAttachment: "platform", userVerification: "required", residentKey: "discouraged" },
+            excludeCredentials: saved ? known() : [],
+            attestation: "none",
+            timeout: 60000
+        } }).then(function (made) {
+            if (made && box) box.setItem("salam-auth:id", btoa(__sal_vfs_bin(new Uint8Array(made.rawId))));
+            return made;
+        });
+    };
+    const finish = function (ok) {
+        if (box && ok) box.removeItem("salam-auth:misses");
+        else if (box && saved) box.setItem("salam-auth:misses", String(misses + 1));
+        __sal_auth.state = ok ? 2 : 3;
+        __sal_dev_changed();
+    };
+    let asking;
+    try {
+        if (saved && misses < 2) asking = ask();
+        else asking = make().catch(function (e) {
+            if (saved && e && e.name === "InvalidStateError") return ask();
+            throw e;
+        });
+    } catch (e) {
+        return false;
+    }
+    __sal_auth.state = 1;
+    asking.then(function (answer) {
+        finish(Boolean(answer));
+    }, function () {
+        finish(false);
+    });
+    return true;
+}
+`,
+    `function salam_web_auth_state() {
+    return __sal_auth.state;
 }
 `
 ]

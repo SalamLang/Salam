@@ -46,9 +46,85 @@ func ocb_named(a &: at.Ast, nid: int, name: str): bool:
     ret false
 end
 
+func ocb_local(a &: at.Ast, body: int, name: str): int:
+    mut seen := Vector {} as Vector<str>
+    mut dup := Vector {} as Vector<str>
+    io_names(a, body, seen, dup)
+    twice := ow_str_in(dup, name)
+    seen.Free()
+    dup.Free()
+    if twice:
+        ret 0
+    end
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    mut decl := 0
+    each d in decls:
+        if str.Equals(at.At(a, d).name, name):
+            decl = d
+        end
+    end
+    decls.Free()
+    ret decl == 0 or at.At(a, decl).is_mut ? 0 : decl
+end
+
+func ocb_field(s &: Sema, o &: Ow, a &: at.Ast, callee: int): int:
+    obj := at.At(a, callee).a
+    if obj == 0 or at.KindOf(a, obj) != at.AST_IDENTIFIER:
+        ret 0
+    end
+    name := at.At(a, obj).name
+    decl := ocb_local(a, o.body, name)
+    lit := decl == 0 ? 0 : ow_strip_cast(a, at.At(a, decl).a)
+    if lit == 0 or at.KindOf(a, lit) != at.AST_STRUCT_LIT:
+        ret 0
+    end
+    mut lam := 0
+    repeat at.ChildCount(a, lit) in i:
+        fi := at.Child(a, lit, i)
+        if fi != 0 and at.KindOf(a, fi) == at.AST_FIELD_INIT and str.Equals(
+            at.At(a, fi).name, at.At(a, callee).name
+        ):
+            lam = ow_strip_cast(a, at.At(a, fi).a)
+        end
+    end
+    if lam == 0 or at.KindOf(a, lam) != at.AST_LAMBDA:
+        ret 0
+    end
+    if not o.pm_ready:
+        su_par_build(a, o.body, 0, o.pm)
+        o.pm_ready = true
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, o.body, name, refs)
+    mut ok := true
+    each r in refs:
+        m := su_parent(o.pm, r)
+        if m == 0 or at.KindOf(a, m) != at.AST_MEMBER or at.At(a, m).a != r or
+            su_in_lambda(a, o.pm, r) or not su_in_scope(a, o.pm, decl, r):
+            ok = false
+            break
+        end
+        c := su_parent(o.pm, m)
+        called := c != 0 and at.KindOf(a, c) == at.AST_CALL and at.At(a, c).a == m
+        if called ? su_call_decl(s, c) != 0 : su_classify(s, a, o.pm, r) != SU_READ:
+            ok = false
+            break
+        end
+    end
+    refs.Free()
+    ret ok ? lam : 0
+end
+
 func ocb_find(s &: Sema, o &: Ow, a &: at.Ast, call: int): int:
     callee := at.At(a, call).a
-    if callee == 0 or at.KindOf(a, callee) != at.AST_IDENTIFIER or su_call_decl(s, call) != 0:
+    if callee == 0 or su_call_decl(s, call) != 0:
+        ret 0
+    end
+    if at.KindOf(a, callee) == at.AST_MEMBER:
+        ret ocb_field(s, o, a, callee)
+    end
+    if at.KindOf(a, callee) != at.AST_IDENTIFIER:
         ret 0
     end
     name := at.At(a, callee).name
@@ -153,6 +229,14 @@ func ocb_arg(s &: Sema, o &: Ow, a &: at.Ast, call: int, i: int): int:
     if not ocb_held(a, at.Child(a, call, i)):
         ret OCB_UNKNOWN
     end
+    if g_ocp_inner.Size() > 0:
+        if g_ocp_inner.Has(call):
+            ret ocp_inner(s, o, a, g_ocp_inner.Get(call), i)
+        end
+        if g_ocp_sites.Has(call):
+            ret ocp_outer(s, o, a, call, i)
+        end
+    end
     lam := ocb_lambda(s, o, a, call)
     if lam == 0 or i >= at.ChildCount(a, lam):
         ret OCB_UNKNOWN
@@ -188,7 +272,7 @@ func ocb_call(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, call: int):
     if o.mode < 2:
         ret
     end
-    lam := ocb_lambda(s, o, a, call)
+    lam := ocb_captures(a, call) ? ocb_lambda(s, o, a, call) : 0
     if lam == 0:
         ret
     end
@@ -204,18 +288,22 @@ func ocb_call(s &: Sema, o &: Ow, a &: at.Ast, st &: OwSt, call: int):
     end
 end
 
+func ocb_captures(a &: at.Ast, call: int): bool:
+    ret at.KindOf(a, at.At(a, call).a) == at.AST_IDENTIFIER
+end
+
 func ocb_site(s &: Sema, o &: Ow, a &: at.Ast, site: int): bool:
-    if at.KindOf(a, site) != at.AST_CALL:
-        ret false
-    end
-    lam := ocb_lambda(s, o, a, site)
-    if lam == 0:
+    if at.KindOf(a, site) != at.AST_CALL or g_ocp_inner.Has(site):
         ret false
     end
     repeat at.ChildCount(a, site) in i:
         if ocb_grows(ocb_arg(s, o, a, site, i)):
             ret true
         end
+    end
+    lam := ocb_captures(a, site) ? ocb_lambda(s, o, a, site) : 0
+    if lam == 0:
+        ret false
     end
     each cap in at.Captures(a, at.At(a, lam).ext):
         if ocb_held(a, cap) and ocb_grows(ocb_effect(s, o, a, lam, at.At(a, cap).name)):
@@ -228,15 +316,15 @@ end
 func ocb_relevant(
     s &: Sema, o &: Ow, a &: at.Ast, call: int, el &: Vector<str>, er &: Vector<str>
 ):
-    lam := ocb_lambda(s, o, a, call)
-    if lam == 0:
-        ret
-    end
     repeat at.ChildCount(a, call) in i:
         root := ow_path_root(a, at.Child(a, call, i))
         if str.Len(root) > 0 and ocb_grows(ocb_arg(s, o, a, call, i)) and not ow_str_in(o.rel, root):
             o.rel.Push(root)
         end
+    end
+    lam := ocb_captures(a, call) ? ocb_lambda(s, o, a, call) : 0
+    if lam == 0:
+        ret
     end
     fname := at.At(a, at.At(a, call).a).name
     each cap in at.Captures(a, at.At(a, lam).ext):

@@ -1,0 +1,439 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package apk
+
+import compress
+import os
+import str
+import time
+
+const OID_CONTENT_TYPE := "2a864886f70d010903"
+const OID_MESSAGE_DIGEST := "2a864886f70d010904"
+const OID_SIGNING_TIME := "2a864886f70d010905"
+const OID_CODE_HASHES := "2a864886f763640901"
+const OID_CODE_HASHES_2 := "2a864886f763640902"
+const OID_DEVELOPER_CA := "2a864886f76364060201"
+const PAGE := 4096
+const ROOM_FOR_CMS := 12000
+
+pub struct AppleJob:
+    pub bundle: str = ""
+    pub program: str = ""
+    pub id: str = ""
+    pub key: str = ""
+    pub cert: str = ""
+    pub profile: str = ""
+    pub chain: str = ""
+end
+
+struct Identity:
+    pub key_pem: str = ""
+    pub cert: AppleCert = AppleCert {}
+    pub chain: Vector<compress.ByteBuf> = Vector {}
+    pub profile: Profile = Profile {}
+end
+
+func put32be(b &: compress.ByteBuf, v: int):
+    Put8(b, v >> 24)
+    Put8(b, v >> 16)
+    Put8(b, v >> 8)
+    Put8(b, v)
+end
+
+func blob(magic: int, content: compress.ByteBuf): compress.ByteBuf:
+    mut out := compress.NewByteBufCap(content.len + 8)
+    put32be(out, magic)
+    put32be(out, content.len + 8)
+    PutBuf(out, content)
+    ret out
+end
+
+func put_data(b &: compress.ByteBuf, data: compress.ByteBuf):
+    put32be(b, data.len)
+    PutBuf(b, data)
+    repeat (4 - data.len % 4) % 4:
+        Put8(b, 0)
+    end
+end
+
+func requirement(who: Identity, id: str): compress.ByteBuf:
+    mut e := compress.NewByteBufCap(256)
+    put32be(e, 1)
+    put32be(e, 6)
+    put32be(e, 2)
+    put_data(e, text_buf(id))
+    if who.cert.OwnIssuer():
+        put32be(e, 4)
+        put32be(e, 0)
+        put_data(e, sha1_of(who.cert.der))
+    else:
+        put32be(e, 6)
+        put32be(e, 15)
+        put32be(e, 6)
+        put32be(e, 11)
+        put32be(e, 0)
+        put_data(e, text_buf("subject.CN"))
+        put32be(e, 1)
+        put_data(e, text_buf(who.cert.name))
+        put32be(e, 14)
+        put32be(e, 1)
+        put_data(e, from_hex(OID_DEVELOPER_CA))
+        put32be(e, 0)
+    end
+    mut set := compress.NewByteBufCap(300)
+    put32be(set, 1)
+    put32be(set, 3)
+    put32be(set, 20)
+    PutBuf(set, blob(0xfade0c00 as int, e))
+    ret blob(0xfade0c01 as int, set)
+end
+
+func put_hash(b &: compress.ByteBuf, data: compress.ByteBuf):
+    if data.len == 0:
+        repeat 32:
+            Put8(b, 0)
+        end
+        ret
+    end
+    PutBuf(b, Sha256(data))
+end
+
+func code_directory(p: Binary, slots: Vector<compress.ByteBuf>, id: str, team: str, flags: int): compress.ByteBuf:
+    fixed := 88
+    ident_at := fixed
+    team_at := ident_at + id.Len() + 1
+    hashes_at := team_at + (team.Len() > 0 ? team.Len() + 1 : 0) + slots.Len() * 32
+    pages := (p.limit + PAGE - 1) / PAGE
+    mut out := compress.NewByteBufCap(hashes_at + pages * 32)
+    put32be(out, 0x20400)
+    put32be(out, 0)
+    put32be(out, hashes_at)
+    put32be(out, ident_at)
+    put32be(out, slots.Len())
+    put32be(out, pages)
+    put32be(out, p.limit)
+    Put8(out, 32)
+    Put8(out, 2)
+    Put8(out, 0)
+    Put8(out, 12)
+    put32be(out, 0)
+    put32be(out, 0)
+    put32be(out, team.Len() > 0 ? team_at : 0)
+    put32be(out, 0)
+    put32be(out, 0)
+    put32be(out, 0)
+    put32be(out, 0)
+    put32be(out, 0)
+    put32be(out, 0)
+    put32be(out, p.text_size)
+    put32be(out, 0)
+    put32be(out, flags)
+    PutStr(out, id)
+    Put8(out, 0)
+    if team.Len() > 0:
+        PutStr(out, team)
+        Put8(out, 0)
+    end
+    mut i := slots.Len() - 1
+    until i >= 0:
+        put_hash(out, slots.Get(i))
+        i--
+    end
+    repeat pages in n:
+        start := n * PAGE
+        size := p.limit - start > PAGE ? PAGE : p.limit - start
+        mut page := Slice(p.bytes, start, size)
+        put_hash(out, page)
+        compress.BufFree(page)
+    end
+    ret blob(0xfade0c02 as int, out)
+end
+
+func signed_field(oid: str, value: compress.ByteBuf): compress.ByteBuf:
+    ret der_join(0x30, [der(0x06, from_hex(oid)), der(0x31, value)])
+end
+
+func before(a: compress.ByteBuf, b: compress.ByteBuf): bool:
+    n := a.len < b.len ? a.len : b.len
+    repeat n in i:
+        if At(a, i) != At(b, i):
+            ret At(a, i) < At(b, i)
+        end
+    end
+    ret a.len < b.len
+end
+
+func sorted_set(parts: compress.ByteBuf[]): compress.ByteBuf:
+    mut order := Vector {} as Vector<compress.ByteBuf>
+    each part in parts:
+        mut at := order.Len()
+        until at > 0 and before(part, order.Get(at - 1)):
+            at--
+        end
+        order.Insert(at, part)
+    end
+    mut out := compress.NewByteBufCap(512)
+    each part in order:
+        PutBuf(out, part)
+    end
+    ret out
+end
+
+func utc_now(): str:
+    text := time.FormatISOUTC(time.Now())
+    mut out := ""
+    each piece in [
+        text.Substr(
+            2, 2
+        ), text.Substr(
+            5, 2
+        ), text.Substr(8, 2), text.Substr(11, 2), text.Substr(14, 2), text.Substr(17, 2)
+    ]:
+        out += piece
+    end
+    ret out + "Z"
+end
+
+func signed_message(who: Identity, directory: compress.ByteBuf): compress.ByteBuf:
+    digest := Sha256(directory)
+    hashes := plist_file(
+        "<key>cdhashes</key><array><data>" + b64(Slice(digest, 0, 20)) + "</data></array>\n"
+    )
+    attributes := sorted_set([
+        signed_field(OID_CONTENT_TYPE, der(0x06, from_hex(OID_DATA))), signed_field(
+            OID_SIGNING_TIME, der(0x17, text_buf(utc_now()))
+        ), signed_field(OID_MESSAGE_DIGEST, der(0x04, digest)), signed_field(
+            OID_CODE_HASHES, der(0x04, text_buf(hashes))
+        ), signed_field(
+            OID_CODE_HASHES_2, der_join(0x30, [der(0x06, from_hex(OID_SHA256)), der(0x04, digest)])
+        )
+    ])
+    mut algo := 0
+    signature := sign_data(who.key_pem, der(0x31, attributes), algo)
+    sha256 := der_join(
+        0x30, [der(0x06, from_hex(OID_SHA256)), der(0x05, compress.NewByteBufCap(1))]
+    )
+    rsa := der_join(0x30, [der(0x06, from_hex(OID_RSA)), der(0x05, compress.NewByteBufCap(1))])
+    info := der_join(
+        0x30,
+        [
+            der(
+                0x02, byte_buf(1)
+            ), issuer_and_serial(who.cert.der), sha256, der(0xa0, attributes), rsa, der(
+                0x04, signature
+            )
+        ]
+    )
+    mut certs := compress.NewByteBufCap(4096)
+    PutBuf(certs, who.cert.der)
+    each extra in who.chain:
+        PutBuf(certs, extra)
+    end
+    signed := der_join(
+        0x30,
+        [
+            der(0x02, byte_buf(1)), der(0x31, sha256), der(
+                0x30, der(0x06, from_hex(OID_DATA))
+            ), der(
+                0xa0, certs
+            ), der(0x31, info)
+        ]
+    )
+    ret der_join(0x30, [der(0x06, from_hex(OID_SIGNED_DATA)), der(0xa0, signed)])
+end
+
+func super_blob(kinds: int[], parts: compress.ByteBuf[]): compress.ByteBuf:
+    mut index := compress.NewByteBufCap(64)
+    mut body := compress.NewByteBufCap(65536)
+    start := 12 + parts.Len() * 8
+    put32be(index, parts.Len())
+    repeat parts.Len() in i:
+        put32be(index, kinds[i])
+        put32be(index, start + body.len)
+        PutBuf(body, parts[i])
+    end
+    PutBuf(index, body)
+    ret blob(0xfade0cc0 as int, index)
+end
+
+func sign_program(who: Identity, job: AppleJob, resources: compress.ByteBuf):
+    path := job.bundle + "/" + job.program
+    rights := app_rights(who.profile, job.id)
+    rights_xml := blob(0xfade7171 as int, text_buf(plist_file(rights_body(rights))))
+    rights_list := der_join(0x70, [der(0x02, byte_buf(1)), rights_der(rights)])
+    rights_blob := blob(0xfade7172 as int, rights_list)
+    needs := requirement(who, job.id)
+    none := compress.NewByteBufCap(1)
+    mut slots := Vector {} as Vector<compress.ByteBuf>
+    each slot in [
+        ReadBinary(
+            job.bundle + "/Info.plist"
+        ), needs, resources, none, rights_xml, none, rights_blob
+    ]:
+        slots.Push(slot)
+    end
+    mut p := OpenProgram(path)
+    pages := (p.limit + PAGE - 1) / PAGE
+    room := round_up(
+        ROOM_FOR_CMS + pages * 32 + needs.len + rights_xml.len + rights_blob.len + 1024, 16
+    )
+    reserve(p, room)
+    directory := code_directory(
+        p, slots, job.id, who.profile.team, who.profile.debug ? 0x11 : 0x01
+    )
+    message := blob(0xfade0b01 as int, signed_message(who, directory))
+    signature := super_blob(
+        [0, 2, 5, 7, 0x10000], [directory, needs, rights_xml, rights_blob, message]
+    )
+    if signature.len > room:
+        Fail("the certificate chain is too large")
+    end
+    WriteSigned(p, signature, room, path)
+end
+
+func resource_rules(): str:
+    ret `<key>rules</key><dict>
+<key>^.*</key><true/>
+<key>^.*\.lproj/</key><dict><key>optional</key><true/><key>weight</key><real>1000</real></dict>
+<key>^.*\.lproj/locversion.plist$</key><dict><key>omit</key><true/><key>weight</key><real>1100</real></dict>
+<key>^Base\.lproj/</key><dict><key>weight</key><real>1010</real></dict>
+<key>^version.plist$</key><true/>
+</dict>
+<key>rules2</key><dict>
+<key>.*\.dSYM($|/)</key><dict><key>weight</key><real>11</real></dict>
+<key>^(.*/)?\.DS_Store$</key><dict><key>omit</key><true/><key>weight</key><real>2000</real></dict>
+<key>^.*</key><true/>
+<key>^.*\.lproj/</key><dict><key>optional</key><true/><key>weight</key><real>1000</real></dict>
+<key>^.*\.lproj/locversion.plist$</key><dict><key>omit</key><true/><key>weight</key><real>1100</real></dict>
+<key>^Base\.lproj/</key><dict><key>weight</key><real>1010</real></dict>
+<key>^Info\.plist$</key><dict><key>omit</key><true/><key>weight</key><real>20</real></dict>
+<key>^PkgInfo$</key><dict><key>omit</key><true/><key>weight</key><real>20</real></dict>
+<key>^embedded\.provisionprofile$</key><dict><key>weight</key><real>20</real></dict>
+<key>^version\.plist$</key><dict><key>weight</key><real>20</real></dict>
+</dict>
+`
+end
+
+func list_resources(dir: str, prefix: str, skip: str, old &: str, new &: str):
+    each name in SortedList(dir):
+        path := dir + "/" + name
+        inside := prefix + name
+        if str.Equals(inside, skip) or str.Equals(inside, "_CodeSignature"):
+            continue
+        end
+        if os.IsDir(path):
+            list_resources(path, inside + "/", skip, old, new)
+            continue
+        end
+        mut data := ReadBinary(path)
+        key := "<key>" + xml_text(inside) + "</key>"
+        old += key + "<data>" + b64(sha1_of(data)) + "</data>\n"
+        if not str.Equals(inside, "Info.plist") and not str.Equals(inside, "PkgInfo"):
+            new += key + "<dict><key>hash2</key><data>" + b64(Sha256(data)) + "</data></dict>\n"
+        end
+        compress.BufFree(data)
+    end
+end
+
+func seal_resources(job: AppleJob): compress.ByteBuf:
+    mut old := ""
+    mut new := ""
+    list_resources(job.bundle, "", job.program, old, new)
+    text := plist_file(
+        "<key>files</key><dict>\n" + old + "</dict>\n<key>files2</key><dict>\n" + new +
+            "</dict>\n" + resource_rules()
+    )
+    dir := job.bundle + "/_CodeSignature"
+    if os.MkdirAll(dir) != 0 or os.WriteFile(dir + "/CodeResources", text) < 0:
+        Fail("cannot write " + dir)
+    end
+    ret text_buf(text)
+end
+
+func today(): str:
+    ret time.FormatISOUTC(time.Now()).Substr(0, 10)
+end
+
+func check_dates(who: Identity):
+    now := today()
+    plain := str.Replace(now, "-", "")
+    if str.Compare(who.cert.expires.Substr(0, 8), plain) < 0:
+        Fail("the certificate \"" + who.cert.name + "\" has expired")
+    end
+    if str.Compare(who.profile.expires.Substr(0, 10), now) < 0:
+        Fail(
+            "the provisioning profile \"" + who.profile.name + "\" expired on " +
+                who.profile.expires
+        )
+    end
+end
+
+func listed_cert(who: Identity): bool:
+    own := b64(who.cert.der)
+    each cert in who.profile.certs:
+        if str.Equals(cert, own):
+            ret true
+        end
+    end
+    ret false
+end
+
+func load_identity(job: AppleJob): Identity:
+    who := Identity {
+        key_pem = os.ReadFile(job.key),
+        cert = ParseAppleCert(cert_der(job.cert)),
+        chain = Vector {} as Vector<compress.ByteBuf>,
+        profile = LoadProfile(job.profile)
+    }
+    if not key_matches(who.key_pem, who.cert.der):
+        Fail("the certificate does not belong to the private key")
+    end
+    check_dates(who)
+    if not listed_cert(who):
+        Fail(
+            "the provisioning profile \"" + who.profile.name +
+                "\" does not list the certificate \"" + who.cert.name +
+                "\"; make a new profile with it"
+        )
+    end
+    if not covers(who.profile, job.id):
+        Fail("the provisioning profile is for " + who.profile.app_id + ", not for " + job.id)
+    end
+    ret who
+end
+
+pub func CheckApple(job: AppleJob): str:
+    who := load_identity(job)
+    if job.chain.Len() > 0:
+        if not compress.BufEquals(ParseAppleCert(cert_der(job.chain)).subject, who.cert.issuer):
+            Fail(job.chain + " did not issue the certificate \"" + who.cert.name + "\"")
+        end
+        ret ""
+    end
+    ret who.cert.OwnIssuer() ? "" : who.cert.issuer_url.Len() > 0 ? who.cert.issuer_url : "?"
+end
+
+pub func SignApple(job: AppleJob):
+    mut who := load_identity(job)
+    if job.chain.Len() > 0:
+        who.chain.Push(cert_der(job.chain))
+    end
+    WriteBinary(job.bundle + "/embedded.mobileprovision", who.profile.bytes)
+    resources := seal_resources(job)
+    sign_program(who, job, resources)
+end
+
+pub func SaveBytes(path: str, data: compress.ByteBuf):
+    WriteBinary(path, data)
+end

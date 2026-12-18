@@ -1,0 +1,748 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package opus
+
+import math
+
+const _SPREAD_FACTOR := [15, 10, 5]
+const _EXP_TABLE := [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048]
+const _INTERLEAVE := [0, 1, 1, 1, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3]
+const _DEINTERLEAVE := [0, 3, 12, 15, 48, 51, 60, 63, 192, 195, 204, 207, 240, 243, 252, 255]
+
+struct _Band:
+    pub v: f64* = null
+    pub tmp: f64* = null
+    pub iy: int* = null
+    pub u: u32* = null
+    pub i: int = 0
+    pub intensity: int = 0
+    pub spread: int = 0
+    pub tf: int = 0
+    pub remaining: int = 0
+    pub seed: u32 = 0 as u32
+    pub no_invert: bool = false
+    pub encode: bool = false
+    pub quiet: bool = false
+    pub round: int = 0
+    pub split_guard: bool = false
+    pub power: f64* = null
+end
+
+struct _Split:
+    pub invert: bool = false
+    pub mid: int = 0
+    pub side: int = 0
+    pub delta: int = 0
+    pub theta: int = 0
+    pub cost: int = 0
+    pub b: int = 0
+    pub fill: int = 0
+end
+
+func _lcg(seed: u32): u32:
+    ret (seed * (1664525 as u32)) + (1013904223 as u32)
+end
+
+func _fmul(a: int, b: int): int:
+    ret (16384 + a * b) >> 15
+end
+
+func _short(v: int): int:
+    ret (v << 16) >> 16
+end
+
+func _exact_cos(x: int): int:
+    a := (4096 + x * x) >> 13
+    ret 1 + (32767 - a) + _fmul(a, -7651 + _fmul(a, 8277 + _fmul(-626, a)))
+end
+
+func _exact_tan(isin: int, icos: int): int:
+    lc := _ilog(icos as u32)
+    ls := _ilog(isin as u32)
+    c := _short(icos << (15 - lc))
+    s := _short(isin << (15 - ls))
+    ret (ls - lc) * 2048 + _fmul(s, _fmul(s, -2597) + 7932) - _fmul(c, _fmul(c, -2597) + 7932)
+end
+
+func _isqrt(value: u32): int:
+    mut v := value
+    mut g := 0 as u32
+    mut shift := (_ilog(v) - 1) >> 1
+    mut b := (1 as u32) << shift
+    until shift >= 0:
+        t := ((g << 1) + b) << shift
+        if t <= v:
+            g += b
+            v -= t
+        end
+        b >>= 1
+        shift--
+    end
+    ret g as int
+end
+
+func _pvq_init(u: u32*):
+    u[0] = 1 as u32
+    repeat 1 to 14 in n:
+        repeat 1 to 177 in k:
+            at := n * 178 + k
+            u[at] = u[at - 178] + u[at - 1] + u[at - 179]
+        end
+    end
+end
+
+func _negate(v: f64*, at: int, n: int):
+    repeat n in i:
+        v[at + i] = -v[at + i]
+    end
+end
+
+func _pulses_decode(c &: _Band, ec &: _RangeCoder, dim: int, pulses: int): f64:
+    u := c.u
+    mut n := dim
+    mut k := pulses
+    mut at := 0
+    mut yy := 0.0
+    total := _pvq_u(u, n, k) + _pvq_u(u, n, k + 1)
+    mut i := _ec_uint(ec, total)
+    until n > 2:
+        k0 := k
+        mut negative := false
+        mut val := 0
+        if k >= n:
+            row := n * 178
+            p := u[row + k + 1]
+            if i >= p:
+                negative = true
+                i -= p
+            end
+            if u[row + n] > i:
+                k = n - 1
+                until u[k * 178 + n] > i:
+                    k--
+                end
+                i -= u[k * 178 + n]
+            else:
+                until u[row + k] > i:
+                    k--
+                end
+                i -= u[row + k]
+            end
+            val = k0 - k
+        else:
+            p := u[k * 178 + n]
+            q := u[(k + 1) * 178 + n]
+            if p <= i and i < q:
+                i -= p
+            else:
+                if i >= q:
+                    negative = true
+                    i -= q
+                end
+                k--
+                until u[k * 178 + n] > i:
+                    k--
+                end
+                i -= u[k * 178 + n]
+                val = k0 - k
+            end
+        end
+        c.iy[at] = negative ? -val : val
+        yy += (val as f64) * (val as f64)
+        at++
+        n--
+    end
+    p := (2 * k + 1) as u32
+    mut negative := false
+    if i >= p:
+        negative = true
+        i -= p
+    end
+    k0 := k
+    k = ((i + (1 as u32)) >> 1) as int
+    if k > 0:
+        i -= (2 * k - 1) as u32
+    end
+    a := k0 - k
+    c.iy[at] = negative ? -a : a
+    c.iy[at + 1] = i != (0 as u32) ? -k : k
+    ret yy + (a as f64) * (a as f64) + (k as f64) * (k as f64)
+end
+
+func _pvq_u(u: u32*, n: int, k: int): u32:
+    ret n < k ? u[n * 178 + k] : u[k * 178 + n]
+end
+
+func _rotate(v: f64*, at: int, n: int, stride: int, c: f64, s: f64):
+    repeat n - stride in i:
+        a := v[at + i]
+        b := v[at + i + stride]
+        v[at + i + stride] = c * b + s * a
+        v[at + i] = c * a - s * b
+    end
+    mut i := n - 2 * stride - 1
+    until i >= 0:
+        a := v[at + i]
+        b := v[at + i + stride]
+        v[at + i + stride] = c * b + s * a
+        v[at + i] = c * a - s * b
+        i--
+    end
+end
+
+func _spread(v: f64*, at: int, len: int, blocks: int, k: int, spread: int, forward: bool):
+    if 2 * k >= len or spread == 0:
+        ret
+    end
+    gain := (len as f64) / ((len + _SPREAD_FACTOR[spread - 1] * k) as f64)
+    theta := 0.5 * gain * gain
+    c := math.Cos(0.5 * math.PI * theta)
+    s := math.Cos(0.5 * math.PI * (1.0 - theta))
+    mut stride := 0
+    if len >= 8 * blocks:
+        stride = 1
+        until (stride * stride + stride) * blocks + (blocks >> 2) < len:
+            stride++
+        end
+    end
+    n := len / blocks
+    repeat blocks in i:
+        if forward:
+            _rotate(v, at + i * n, n, 1, c, -s)
+        end
+        if stride > 0:
+            _rotate(v, at + i * n, n, stride, s, forward ? -c : c)
+        end
+        if not forward:
+            _rotate(v, at + i * n, n, 1, c, s)
+        end
+    end
+end
+
+func _quantize(c &: _Band, ec &: _RangeCoder, at: int, n: int, k: int, blocks: int, gain: f64): int:
+    mut energy := 0.0
+    if c.encode:
+        _spread(c.v, at, n, blocks, k, c.spread, true)
+        energy = _pulses_search(c, at, n, k)
+        _pulses_encode(c, ec, n, k)
+    else:
+        energy = _pulses_decode(c, ec, n, k)
+    end
+    if not c.quiet:
+        g := gain / math.Sqrt(energy)
+        repeat n in i:
+            c.v[at + i] = g * (c.iy[i] as f64)
+        end
+        _spread(c.v, at, n, blocks, k, c.spread, false)
+    end
+    if blocks <= 1:
+        ret 1
+    end
+    size := n / blocks
+    mut mask := 0
+    repeat blocks in i:
+        mut any := 0
+        repeat size in j:
+            any |= c.iy[i * size + j]
+        end
+        if any != 0:
+            mask |= 1 << i
+        end
+    end
+    ret mask
+end
+
+func _renormalize(v: f64*, at: int, n: int, gain: f64):
+    mut e := 1.0e-15
+    repeat n in i:
+        e += v[at + i] * v[at + i]
+    end
+    g := gain / math.Sqrt(e)
+    repeat n in i:
+        v[at + i] *= g
+    end
+end
+
+func _haar(v: f64*, at: int, size: int, stride: int):
+    n := size >> 1
+    repeat stride in i:
+        repeat n in j:
+            p := at + stride * 2 * j + i
+            q := p + stride
+            a := _HALF_SQRT * v[p]
+            b := _HALF_SQRT * v[q]
+            v[p] = a + b
+            v[q] = a - b
+        end
+    end
+end
+
+func _deinterleave(c &: _Band, at: int, n0: int, stride: int, hadamard: bool):
+    repeat stride in i:
+        row := hadamard ? _HADAMARD[stride - 2 + i] : i
+        repeat n0 in j:
+            c.tmp[row * n0 + j] = c.v[at + j * stride + i]
+        end
+    end
+    repeat n0 * stride in i:
+        c.v[at + i] = c.tmp[i]
+    end
+end
+
+func _interleave(c &: _Band, at: int, n0: int, stride: int, hadamard: bool):
+    repeat stride in i:
+        row := hadamard ? _HADAMARD[stride - 2 + i] : i
+        repeat n0 in j:
+            c.tmp[j * stride + i] = c.v[at + row * n0 + j]
+        end
+    end
+    repeat n0 * stride in i:
+        c.v[at + i] = c.tmp[i]
+    end
+end
+
+func _theta_steps(n: int, b: int, offset: int, cap: int, stereo: bool): int:
+    mut n2 := 2 * n - 1
+    if stereo and n == 2:
+        n2--
+    end
+    q := _imin(64, _imin(b - cap - 32, (b + n2 * offset) / n2))
+    if q < 4:
+        ret 1
+    end
+    steps := _EXP_TABLE[q & 7] >> (14 - (q >> 3))
+    ret ((steps + 1) >> 1) << 1
+end
+
+func _theta_decode(ec &: _RangeCoder, qn: int, n: int, b0: int, stereo: bool): int:
+    h := qn >> 1
+    if stereo and n > 2:
+        ft := 3 * (h + 1) + h
+        fs := _ec_decode(ec, ft)
+        edge := (h + 1) * 3
+        if fs < edge:
+            v := fs / 3
+            _ec_update(ec, 3 * v, 3 * v + 3, ft)
+            ret v
+        end
+        _ec_update(ec, fs, fs + 1, ft)
+        ret h + 1 + fs - edge
+    end
+    if b0 > 1 or stereo:
+        ret _ec_uint(ec, (qn + 1) as u32) as int
+    end
+    ft := (h + 1) * (h + 1)
+    fm := _ec_decode(ec, ft)
+    if fm < ((h * (h + 1)) >> 1):
+        v := (_isqrt((8 * fm + 1) as u32) - 1) >> 1
+        fl := (v * (v + 1)) >> 1
+        _ec_update(ec, fl, fl + v + 1, ft)
+        ret v
+    end
+    v := (2 * (qn + 1) - _isqrt((8 * (ft - fm - 1) + 1) as u32)) >> 1
+    fl := ft - (((qn + 1 - v) * (qn + 2 - v)) >> 1)
+    _ec_update(ec, fl, fl + qn + 1 - v, ft)
+    ret v
+end
+
+func _theta(s &: _Split, c &: _Band, ec &: _RangeCoder, x: int, y: int, n: int, blocks: int, b0: int, lm: int, stereo: bool):
+    cap := _LOG_N[c.i] + lm * 8
+    offset := (cap >> 1) - (stereo and n == 2 ? 16 : 4)
+    mut qn := _theta_steps(n, s.b, offset, cap, stereo)
+    if stereo and c.i >= c.intensity:
+        qn = 1
+    end
+    mut theta := 0
+    mut invert := false
+    if c.encode:
+        theta = _split_angle(c.v, x, y, n, stereo)
+    end
+    tell := _ec_tell_frac(ec)
+    if qn != 1:
+        if c.encode:
+            theta = _theta_round(c, theta, qn, n, s.b, stereo)
+            _theta_encode(ec, theta, qn, n, b0, stereo)
+        else:
+            theta = _theta_decode(ec, qn, n, b0, stereo)
+        end
+        theta = (theta * 16384) / qn
+        if c.encode and stereo:
+            if theta == 0:
+                _intensity_mix(c, x, y, n)
+            else:
+                _mid_side(c.v, x, y, n)
+            end
+        end
+    else:
+        if c.encode and stereo:
+            invert = theta > 8192 and not c.no_invert
+            if invert:
+                _negate(c.v, y, n)
+            end
+            _intensity_mix(c, x, y, n)
+        end
+        theta = 0
+        if stereo and s.b > 16 and c.remaining > 16:
+            if c.encode:
+                _ec_put_bit(ec, invert, 2)
+            else:
+                invert = _ec_bit(ec, 2)
+            end
+        else:
+            invert = false
+        end
+        if c.no_invert:
+            invert = false
+        end
+    end
+    s.cost = _ec_tell_frac(ec) - tell
+    s.b -= s.cost
+    s.invert = invert
+    s.theta = theta
+    full := (1 << blocks) - 1
+    if theta == 0:
+        s.mid = 32767
+        s.side = 0
+        s.fill &= full
+        s.delta = -16384
+    else theta == 16384:
+        s.mid = 0
+        s.side = 32767
+        s.fill &= (full << blocks)
+        s.delta = 16384
+    else:
+        s.mid = _exact_cos(theta)
+        s.side = _exact_cos(16384 - theta)
+        s.delta = _fmul((n - 1) << 7, _exact_tan(s.side, s.mid))
+    end
+end
+
+func _band_single(c &: _Band, ec &: _RangeCoder, x: int, y: int, low_out: int): int:
+    mut at := x
+    repeat (y >= 0 ? 2 : 1):
+        mut negative := false
+        if c.remaining >= 8:
+            if c.encode:
+                negative = c.v[at] < 0.0
+                _ec_put_bits(ec, negative ? 1 : 0, 1)
+            else:
+                negative = _ec_bits(ec, 1) != 0
+            end
+            c.remaining -= 8
+        end
+        if not c.quiet:
+            c.v[at] = negative ? -1.0 : 1.0
+        end
+        at = y
+    end
+    if low_out >= 0:
+        c.v[low_out] = c.v[x]
+    end
+    ret 1
+end
+
+func _cache_bits(cache: int, q: int): int:
+    ret q == 0 ? 0 : _CACHE_BITS[cache + q] + 1
+end
+
+func _cache_pulses(cache: int, budget: int): int:
+    bits := budget - 1
+    mut lo := 0
+    mut hi := _CACHE_BITS[cache]
+    repeat 6:
+        mid := (lo + hi + 1) >> 1
+        if _CACHE_BITS[cache + mid] >= bits:
+            hi = mid
+        else:
+            lo = mid
+        end
+    end
+    below := lo == 0 ? -1 : _CACHE_BITS[cache + lo]
+    ret bits - below <= _CACHE_BITS[cache + hi] - bits ? lo : hi
+end
+
+func _partition(c &: _Band, ec &: _RangeCoder, x: int, size: int, bits: int, blocks: int, low: int, level: int, gain: f64, filled: int): int:
+    mut n := size
+    mut b := blocks
+    mut lm := level
+    cache := _CACHE_INDEX[(lm + 1) * 21 + c.i]
+    if lm != -1 and n > 2 and bits > _CACHE_BITS[cache + _CACHE_BITS[cache]] + 12:
+        n >>= 1
+        lm--
+        mut s := _Split { b = bits, fill = filled }
+        if b == 1:
+            s.fill = (filled & 1) | (filled << 1)
+        end
+        b = (b + 1) >> 1
+        _theta(s, c, ec, x, x + n, n, b, blocks, lm, false)
+        mut delta := s.delta
+        mid := (s.mid as f64) / 32768.0
+        side := (s.side as f64) / 32768.0
+        if blocks > 1 and (s.theta & 16383) != 0:
+            if s.theta > 8192:
+                delta -= delta >> (4 - lm)
+            else:
+                delta = _imin(0, delta + ((n << 3) >> (5 - lm)))
+            end
+        end
+        mut mbits := _imax(0, _imin(s.b, (s.b - delta) / 2))
+        mut sbits := s.b - mbits
+        c.remaining -= s.cost
+        low2 := low >= 0 ? low + n : -1
+        before := c.remaining
+        mut mask := 0
+        if mbits >= sbits:
+            mask = _partition(c, ec, x, n, mbits, b, low, lm, gain * mid, s.fill)
+            spare := mbits - (before - c.remaining)
+            if spare > 24 and s.theta != 0:
+                sbits += spare - 24
+            end
+            mask |= _partition(c, ec, x + n, n, sbits, b, low2, lm, gain * side, s.fill >> b) << (blocks >> 1)
+        else:
+            mask = _partition(c, ec, x + n, n, sbits, b, low2, lm, gain * side, s.fill >> b) << (blocks >> 1)
+            spare := sbits - (before - c.remaining)
+            if spare > 24 and s.theta != 16384:
+                mbits += spare - 24
+            end
+            mask |= _partition(c, ec, x, n, mbits, b, low, lm, gain * mid, s.fill)
+        end
+        ret mask
+    end
+    mut q := _cache_pulses(cache, bits)
+    mut cost := _cache_bits(cache, q)
+    c.remaining -= cost
+    until c.remaining < 0 and q > 0:
+        c.remaining += cost
+        q--
+        cost = _cache_bits(cache, q)
+        c.remaining -= cost
+    end
+    if q != 0:
+        k := q < 8 ? q : (8 + (q & 7)) << ((q >> 3) - 1)
+        ret _quantize(c, ec, x, n, k, b, gain)
+    end
+    if c.quiet:
+        ret 0
+    end
+    full := (1 << b) - 1
+    fill := filled & full
+    if fill == 0:
+        repeat n in j:
+            c.v[x + j] = 0.0
+        end
+        ret 0
+    end
+    if low < 0:
+        repeat n in j:
+            c.seed = _lcg(c.seed)
+            c.v[x + j] = ((c.seed as int) >> 20) as f64
+        end
+        _renormalize(c.v, x, n, gain)
+        ret full
+    end
+    repeat n in j:
+        c.seed = _lcg(c.seed)
+        noise := (c.seed & (32768 as u32)) != (0 as u32) ? 0.00390625 : -0.00390625
+        c.v[x + j] = c.v[low + j] + noise
+    end
+    _renormalize(c.v, x, n, gain)
+    ret fill
+end
+
+func _band_mono(c &: _Band, ec &: _RangeCoder, x: int, n: int, bits: int, blocks: int, lowband: int, lm: int, low_out: int, gain: f64, scratch: int, filled: int): int:
+    if n == 1:
+        ret _band_single(c, ec, x, -1, low_out)
+    end
+    long := blocks == 1
+    mut b := blocks
+    mut nb := n / b
+    mut tf := c.tf
+    mut low := lowband
+    mut fill := filled
+    recombine := tf > 0 ? tf : 0
+    mut divides := 0
+    if scratch >= 0 and low >= 0 and (recombine > 0 or ((nb & 1) == 0 and tf < 0) or b > 1):
+        repeat n in i:
+            c.v[scratch + i] = c.v[low + i]
+        end
+        low = scratch
+    end
+    repeat recombine in k:
+        if c.encode:
+            _haar(c.v, x, n >> k, 1 << k)
+        end
+        if low >= 0:
+            _haar(c.v, low, n >> k, 1 << k)
+        end
+        fill = _INTERLEAVE[fill & 15] | (_INTERLEAVE[fill >> 4] << 2)
+    end
+    b >>= recombine
+    nb <<= recombine
+    until (nb & 1) == 0 and tf < 0:
+        if c.encode:
+            _haar(c.v, x, nb, b)
+        end
+        if low >= 0:
+            _haar(c.v, low, nb, b)
+        end
+        fill |= fill << b
+        b <<= 1
+        nb >>= 1
+        divides++
+        tf++
+    end
+    b0 := b
+    nb0 := nb
+    if b0 > 1:
+        if c.encode:
+            _deinterleave(c, x, nb >> recombine, b0 << recombine, long)
+        end
+        if low >= 0:
+            _deinterleave(c, low, nb >> recombine, b0 << recombine, long)
+        end
+    end
+    mut mask := _partition(c, ec, x, n, bits, b, low, lm, gain, fill)
+    if c.quiet:
+        ret mask
+    end
+    if b0 > 1:
+        _interleave(c, x, nb >> recombine, b0 << recombine, long)
+    end
+    nb = nb0
+    b = b0
+    repeat divides:
+        b >>= 1
+        nb <<= 1
+        mask |= mask >> b
+        _haar(c.v, x, nb, b)
+    end
+    repeat recombine in k:
+        mask = _DEINTERLEAVE[mask & 15]
+        _haar(c.v, x, n >> k, 1 << k)
+    end
+    b <<= recombine
+    if low_out >= 0:
+        g := math.Sqrt(n as f64)
+        repeat n in j:
+            c.v[low_out + j] = g * c.v[x + j]
+        end
+    end
+    ret mask & ((1 << b) - 1)
+end
+
+func _merge(v: f64*, x: int, y: int, mid: f64, n: int):
+    mut xp := 0.0
+    mut side := 0.0
+    repeat n in j:
+        xp += v[y + j] * v[x + j]
+        side += v[y + j] * v[y + j]
+    end
+    xp *= mid
+    el := mid * mid + side - 2.0 * xp
+    er := mid * mid + side + 2.0 * xp
+    if er < 0.0006 or el < 0.0006:
+        repeat n in j:
+            v[y + j] = v[x + j]
+        end
+        ret
+    end
+    lg := 1.0 / math.Sqrt(el)
+    rg := 1.0 / math.Sqrt(er)
+    repeat n in j:
+        l := mid * v[x + j]
+        r := v[y + j]
+        v[x + j] = lg * (l - r)
+        v[y + j] = rg * (l + r)
+    end
+end
+
+func _band_stereo(c &: _Band, ec &: _RangeCoder, x: int, y: int, n: int, bits: int, blocks: int, low: int, lm: int, low_out: int, scratch: int, filled: int): int:
+    if n == 1:
+        ret _band_single(c, ec, x, y, low_out)
+    end
+    mut s := _Split { b = bits, fill = filled }
+    _theta(s, c, ec, x, y, n, blocks, blocks, lm, true)
+    mid := (s.mid as f64) / 32768.0
+    side := (s.side as f64) / 32768.0
+    mut mask := 0
+    if n == 2:
+        sbits := s.theta != 0 and s.theta != 16384 ? 8 : 0
+        mbits := s.b - sbits
+        swapped := s.theta > 8192
+        c.remaining -= s.cost + sbits
+        x2 := swapped ? y : x
+        y2 := swapped ? x : y
+        mut sign := 1.0
+        if sbits > 0:
+            mut bit := 0
+            if c.encode:
+                bit = c.v[x2] * c.v[y2 + 1] - c.v[x2 + 1] * c.v[y2] < 0.0 ? 1 : 0
+                _ec_put_bits(ec, bit, 1)
+            else:
+                bit = _ec_bits(ec, 1)
+            end
+            if bit != 0:
+                sign = -1.0
+            end
+        end
+        mask = _band_mono(c, ec, x2, n, mbits, blocks, low, lm, low_out, 1.0, scratch, filled)
+        if c.quiet:
+            ret mask
+        end
+        c.v[y2] = -(sign * c.v[x2 + 1])
+        c.v[y2 + 1] = sign * c.v[x2]
+        repeat 2 in j:
+            a := mid * c.v[x + j]
+            b := side * c.v[y + j]
+            c.v[x + j] = a - b
+            c.v[y + j] = a + b
+        end
+    else:
+        mut mbits := _imax(0, _imin(s.b, (s.b - s.delta) / 2))
+        mut sbits := s.b - mbits
+        c.remaining -= s.cost
+        before := c.remaining
+        if mbits >= sbits:
+            mask = _band_mono(c, ec, x, n, mbits, blocks, low, lm, low_out, 1.0, scratch, s.fill)
+            spare := mbits - (before - c.remaining)
+            if spare > 24 and s.theta != 0:
+                sbits += spare - 24
+            end
+            mask |= _band_mono(c, ec, y, n, sbits, blocks, -1, lm, -1, side, -1, s.fill >> blocks)
+        else:
+            mask = _band_mono(c, ec, y, n, sbits, blocks, -1, lm, -1, side, -1, s.fill >> blocks)
+            spare := sbits - (before - c.remaining)
+            if spare > 24 and s.theta != 16384:
+                mbits += spare - 24
+            end
+            mask |= _band_mono(c, ec, x, n, mbits, blocks, low, lm, low_out, 1.0, scratch, s.fill)
+        end
+        if c.quiet:
+            ret mask
+        end
+        _merge(c.v, x, y, mid, n)
+    end
+    if s.invert:
+        _negate(c.v, y, n)
+    end
+    ret mask
+end
+
+func _hybrid_fold(v: f64*, norm: int, start: int, lm: int):
+    n1 := (_BANDS[start + 1] - _BANDS[start]) << lm
+    n2 := (_BANDS[start + 2] - _BANDS[start + 1]) << lm
+    repeat _imax(0, n2 - n1) in i:
+        v[norm + n1 + i] = v[norm + 2 * n1 - n2 + i]
+    end
+end

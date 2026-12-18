@@ -33,6 +33,7 @@ stepb() {
     rc=$?
     sed -e "s|$real/||g" -e "s|$work/||g" -e 's/^\[[0-9: -]*\]//' \
         -e 's/[0-9][0-9.]* ns\/op ([0-9]* runs)/N ns\/op (R runs)/' \
+        -e "s/ ns\/op' value='[0-9.]*'/ ns\/op' value='N'/" \
         -e 's/ ([0-9][0-9.]*m\{0,1\}s)/ (T)/g' -e "s/ duration='[0-9]*'/ duration='N'/g" "$work/out.txt"
     echo "exit $rc"
 }
@@ -81,6 +82,15 @@ cat "$work/crash.tsv"
 "$salam" test crash --count=3 --report="$work/crash3.tsv" >/dev/null 2>&1
 printf 'crash count report: '
 cat "$work/crash3.tsv"
+mkdir repeat
+{
+    printf 'func test_bad():\n    testing.AssertEqInt(1, 2)\nend\nfunc test_ok():\n    testing.AssertEqInt(1, 1)\nend\n'
+    printf 'func test_skip() throw:\n    try testing.Skip("later")\nend\n'
+} >repeat/repeat_test.salam
+step test repeat --count=3
+"$salam" test repeat --count=3 --format=json --report="$work/repeat.tsv" >/dev/null 2>&1
+printf 'repeat report: '
+cat "$work/repeat.tsv"
 mkdir panics
 {
     printf 'func test_pop():\n    testing.ExpectPanic()\n    mut v := Vector {} as Vector<int>\n    defer v.Free()\n    testing.AssertEqInt(v.Pop(), 0)\nend\n'
@@ -206,9 +216,23 @@ printf 'one\ntwo\n' >drift/lines.out
 printf '// EXPECT: old\nfunc main:\n    println "new"\n    println ""\n    println "end"\nend\n' >drift/expect.test.salam
 step test drift
 step test drift --update
+mkdir gold
+printf 'func test_gold():\n    testing.AssertGolden("sub/one", "new text\\n")\nend\n' >gold/gold_test.salam
+step test gold
+step test gold --update --verbose
+step test gold --update --verbose
+step test gold
 echo "== drift files"
 cat drift/lines.out drift/expect.test.salam
 step test drift
+mkdir nodrift
+printf 'import io\nimport time\n\nfunc main:\n    println "part"\n    io.Flush()\n    time.Sleep(60000)\nend\n' >nodrift/slow.salam
+printf 'part\nrest\n' >nodrift/slow.out
+printf '2\n' >nodrift/slow.timeout
+printf '// EXPECT: whole\nfunc main: int:\n    println "half"\n    ret 4\nend\n' >nodrift/exit.test.salam
+step test nodrift --update
+echo "== nodrift files"
+cat nodrift/slow.out nodrift/exit.test.salam
 mkdir bench
 {
     printf 'func bench_add():\n    mut s := 0\n    repeat 50 in i:\n        s += i\n    end\n'
@@ -220,6 +244,57 @@ stepb test bench --bench --run=nothing_like_this
 stepb test bench --bench --benchtime=20ms --count=2
 stepb test bench/add_test.salam:2
 step test bench --bench --benchtime=soon
+mkdir benchmem
+cat >benchmem/mem_test.salam <<'EOT'
+import mem
+
+mut runs := 0
+
+func take(size: int):
+    p := mem.MustAllocate(size as u64)
+    mem.Free(p)
+end
+
+func bench_none():
+    until testing.Loop():
+        testing.AssertTrue(testing.BenchSkipped() == false)
+    end
+end
+
+func bench_two():
+    take(16)
+    take(48)
+end
+
+func bench_loop():
+    take(4096)
+    until testing.Loop():
+        take(24)
+    end
+end
+
+func bench_reset():
+    take(4096)
+    testing.BenchReset()
+    take(40)
+end
+
+func bench_late_reset():
+    runs++
+    take(32)
+    if runs > 2:
+        testing.BenchReset()
+        take(32)
+    end
+end
+EOT
+stepb test benchmem --benchmem --benchtime=5ms
+stepb test benchmem --benchmem --benchtime=5ms --backend=c
+stepb test benchmem --benchmem --benchtime=5ms --run=bench_two --format=teamcity
+step test benchmem --benchmem --backend=vm
+step test benchmem --benchmem --leaks
+printf '// FLAGS: --backend=vm\nfunc bench_one():\n    testing.AssertTrue(true)\nend\n' >benchmem/vm_test.salam
+step test benchmem/vm_test.salam --benchmem
 mkdir prop
 printf 'func test_prop():\n    testing.Property("always false", 20, (_k: int):\n        ret testing.GenInt(0, 9) > 100\n    end)\nend\n' >prop/prop_test.salam
 step test prop
@@ -304,6 +379,45 @@ echo "== lcov"
 cat cover.lcov
 step test cover --cover --backend=vm
 step test cover --cover --bench
+mkdir coverlines
+cat >coverlines/checks.salam <<'EOT'
+import testing
+
+pub func check_total(n: int):
+    a := n + 1
+    b := a + 1
+    testing.AssertEq(b, 0, "total")
+end
+EOT
+cat >coverlines/stack.salam <<'EOT'
+pub func take_two(v &: Vector<int>): int:
+    a := v.Pop()
+    b := v.Pop()
+    ret a + b
+end
+EOT
+cat >coverlines/lines_test.salam <<'EOT'
+include checks "checks.salam"
+include stack "stack.salam"
+
+func test_total():
+    checks.check_total(1)
+end
+
+func test_take():
+    mut v := Vector {} as Vector<int>
+    defer v.Free()
+    v.Push(1)
+    testing.AssertEqInt(stack.take_two(v), 1)
+end
+EOT
+step test coverlines
+step test coverlines --cover
+mkdir coverabs "$work/elsewhere"
+printf 'pub func half(n: int): int:\n    if n == 0: ret 0 end\n    a := [1, 2]\n    ret a[n * 3]\nend\n' >"$work/elsewhere/half.salam"
+printf 'include half "%s/elsewhere/half.salam"\n\nfunc test_half():\n    testing.AssertEqInt(half.half(0), 0)\n    testing.AssertEqInt(half.half(1), 0)\nend\n' \
+    "$work" >coverabs/abs_test.salam
+step test coverabs --cover
 mkdir -p proj/tests/slow
 printf '[test]\ndirs = ["tests", "extra_test.salam"]\nexclude = ["tests/slow", "*_wip_test.salam"]\nbackend = "vm"\nflags = ["--define=EXTRA"]\n' >proj/salam.toml
 printf 'func test_a():\n    testing.AssertEqInt(1, 1)\nend\n' >proj/tests/a_test.salam
@@ -404,6 +518,34 @@ step test fuzz
 cd "$work" || exit 1
 mkdir empty
 step test empty
+echo "== empty reports on standard output"
+"$salam" test empty --format=json 2>/dev/null
+"$salam" test empty --format=junit 2>/dev/null
+"$salam" test --rerun-failed --format=junit 2>/dev/null
+mkdir hang "$work/hangtmp"
+cat >hang/hang_test.salam <<'EOT'
+import os
+import str
+import time
+
+func test_hang():
+    _w := os.WriteFile("hang.pid", str.FromInt(os.Pid() as i64))
+    time.Sleep(60000)
+end
+EOT
+TMPDIR="$work/hangtmp" "$salam" test hang >"$work/out.txt" 2>&1 &
+runner=$!
+tries=0
+while [ ! -s hang.pid ] && [ "$tries" -lt 600 ]; do
+    sleep 0.2
+    tries=$((tries + 1))
+done
+kill -TERM "$runner"
+wait "$runner"
+echo "== stopped run: exit $?"
+cat "$work/out.txt"
+kill -0 "$(cat hang.pid)" 2>/dev/null && echo "the test is still running"
+ls "$work/hangtmp"
 mkdir inc
 cat >inc/_checks.salam <<'EOT'
 package checks
@@ -433,6 +575,15 @@ mkdir want
 printf '// EXPECT-CODE: E060\nfunc main:\n    unused := 1\nend\n' >want/code_test.salam
 printf '// EXPECT-EXIT: 2\nfunc main:\n    ret 3\nend\n' >want/exit_test.salam
 step test want
+mkdir tr
+printf 'import testing\n\nfunc test_sum():\n    testing.AssertEqInt(1 + 1, 2)\nend\n' >tr/sum_test.salam
+printf 'func helper(): int:\n    ret 1\nend\n' >tr/helper.salam
+step translate fa tr/sum_test.salam
+cat tr/sum_test.fa.salam
+step check tr/sum_test.fa.salam
+step test tr/sum_test.fa.salam --verbose
+step check tr/helper.salam
+step run tr/sum_test.fa.salam
 echo "== test --help"
 "$salam" test --help >"$work/out.txt" 2>&1
 echo "exit $?"

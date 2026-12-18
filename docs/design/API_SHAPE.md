@@ -931,6 +931,7 @@ missing key is a build message, not a surprise in production:
 - W371: a key that the `default` language has and another language lacks; that
   language shows the default text.
 - W372: a key that nothing uses.
+- How each of these four decides is in section 15, "How the checks decide".
 - `salam new locale ar` writes `locales/ar.toml` with every key the project
   uses, the default language text beside each, ready to translate.
 
@@ -1260,8 +1261,12 @@ What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
   global `config` (Persian `تنظیمات`), filled by
   `api.ConfigFromEnv(env_prefix, config, "<required>")` with the required
   list of `api.Read`. A missing or wrong variable stops the start with
-  `salam: configuration is not valid: ...`, exit 1. With your own `main`,
-  call it yourself.
+  `salam: configuration is not valid: ...`, exit 1. With your own `main`
+  it is filled too, before `main` runs: the global is initialized by a
+  generated `__api_cfg_load()` that calls `api.ConfigFromEnv` the same way
+  and stops with the same message and exit 1. It is left at its defaults
+  when `SALAM_API_OPENAPI` or `SALAM_API_PROTO` is set, so `--openapi` and
+  `--proto` still run without the variables.
 - `rpc/<file>.salam` is the service named after the file (`users` is
   `Users`, `user_accounts` is `UserAccounts`); each `pub func` taking
   `req: Request` is a method `Service.Method` (a space in a Persian name
@@ -1286,6 +1291,23 @@ What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
   `DocErrors` when a handler has no input or no result. The required
   string is the one given to `api.Read`; a Guard adds 401 and 403 and
   `rate_limit` 429 to the errors. `[api] docs = ""` leaves `/_docs` out.
+- The comment right above a handler, `//` lines or one `/* */` block, is
+  its OpenAPI summary: the `summary` of `DocRoute`, or `swagger.Summary`
+  after `swagger.Route`. Lines that are a language line (`// زبان: فارسی`)
+  or a test directive are left out, and the lines are joined with spaces.
+- `salam test` in an API project (`compiler/sal_layout/layout_apitest.salam`):
+  a test file under the project (`tests/users_test.salam`) is built with
+  the whole project, as `main.salam` would be: the folders, `main.salam`
+  (a `main` of its own is renamed and not called) and the generated code.
+  In place of the generated `main` the generated code has
+  `__salam_api_test_begin()`: the settings of salam.toml with `access_log`
+  turned off, `locales/`, `Start()` (a failure prints
+  `salam: Start failed: ...` and exits 1), the router as the generated
+  `main` builds it (routes, rpc methods, ops, JSON-RPC, docs), then
+  `api.UseRouter(r)`; and `__salam_api_test_end()`, which calls `Stop()`.
+  The test harness calls the first before the tests and the second after
+  them, so `api.Call` and `api.CallRpc` reach the project with no port.
+  `config` is filled as with your own `main`.
 - `salam build --openapi=FILE --proto=FILE` builds, then runs the program
   once with `SALAM_API_OPENAPI` and `SALAM_API_PROTO` set; the generated
   `main` writes the files and exits before it reads `Config` or listens.
@@ -1601,35 +1623,70 @@ api.CallRpc(method: str, params: str, lang: str): api.CallResult
 - **Tests.** `tests/*_test.salam` call the API in process, with no port:
 
   ```salam
-  func TestNewUserTooYoung():
+  func test_new_user_too_young():
       res := api.Call("POST", "/users", `{"name": "Sara", "age": 9}`, "fa")
       testing.AssertEqInt(res.status, 422)
       testing.AssertEqStr(res.Field("age").code, "range")
   end
 
-  func TestGetUserRpc():
+  func test_get_user_rpc():
       res := api.CallRpc("Users.GetUser", `{"id": 1}`, "en")
       testing.AssertEqInt(res.status, 200)
   end
   ```
 
-  The last argument is the language. `salam test` runs the tests with the
-  project's `Start` and `Stop`.
+  The last argument is the language. A test is a func whose name starts
+  with `test_` (Persian `آزمون`), as everywhere in `salam test`.
+  `salam test` runs the tests with the project's `Start` and `Stop`, its
+  settings, `locales/` and `config`, and with the access log off (section
+  12). The starter has `tests/users_test.salam`.
 - **Migrations.** `migrations/NNN_name.sql` is the up step and
-  `NNN_name.down.sql` the down step. `store.Migrate()` in the starter runs
-  them through `std/db/migrate`; `salam migrate up`, `down` and `status` run
-  them from the command line.
+  `NNN_name.down.sql` the down step. `salam migrate up` applies every
+  pending step, each in its own transaction, `down` undoes the last applied
+  one and `status` lists the applied and the pending steps; they run in the
+  project folder or take it as an argument (`salam migrate status shop`).
+  The steps are recorded by `std/db/migrate` in `schema_migrations`.
+  `salam new migration add_invoices` writes the next numbered pair
+  (`002_add_invoices.sql` and `002_add_invoices.down.sql`).
+  - The database is `--database=URL`, else the variable that fills the
+    `database_url` field of `Config` (`env_prefix` + `DATABASE_URL`, so
+    `SHOP_DATABASE_URL`, or `DATABASE_URL` with no prefix), else the
+    default of that field in `config.salam`. `sqlite:FILE` (also
+    `sqlite://FILE` or a path ending in `.db`, `.sqlite` or `.sqlite3`;
+    a relative path is taken from the project folder) and
+    `postgres://user:pass@host/db` are understood.
+  - The compiler does not link a database driver: `salam migrate` writes a
+    small program that imports `db` and `db.sqlite` or `db.postgres`, holds
+    the SQL of each step, and calls `db.AddMigration`, `db.IsApplied`,
+    `db.MigrateUp` and `db.Rollback`. It builds and runs that program once
+    and prints its report in the language of the command line. The database
+    address is passed to it in the environment (`SALAM_MIGRATE_TARGET`), never
+    written into the program, and a password in it is shown as `***`. sqlite
+    needs `libsqlite3` where it is built, as any program using `db.sqlite`.
+  - A step numbered below the last applied one is reported as skipped, as
+    `db.MigrateUp` skips it. A down without its `.down.sql` file is refused.
+  - The starter's store keeps its data in memory, so it has no `Migrate`
+    and the starter builds with no database or driver. A store on a
+    database runs the same files in `Start` with `std/db/migrate`
+    (`db.AddMigration` for each pair, then `db.MigrateUp`); the starter's
+    `migrations/001_users.sql` creates the table of its `User` model.
 
 ## 14. Tools
 
 - `salam init --type=api` writes the example of section 17, in English or
-  Persian; `--rpc` adds `rpc/` and `[rpc]`. `--type=http` is still read, with a
-  note that says to write `api`.
+  Persian, with `migrations/001_users.sql` and `tests/users_test.salam`;
+  `--rpc` adds `rpc/users.salam` and `[rpc]` (the package from the project
+  name, `transports = ["jsonrpc", "grpc"]`) and an rpc test. Without `--rpc`
+  there is no `rpc/`. `--type=http` is still read, with a note that says
+  to write `api`.
 - `salam new route users/[id]`, `salam new rpc Users`, `salam new input
   CreateUser`, `salam new output UserView`, `salam new type Email`,
   `salam new model User`, `salam new middleware auth`, `salam new service
   billing`, `salam new migration add_invoices`, `salam new locale ar`: write the
   file in the right folder with a starter body, in the project's language.
+  `salam new rpc Users` writes `rpc/users.salam` with a `Ping` method that
+  takes no input and returns nothing, so it is served over gRPC too.
+- `salam migrate up|down|status [dir] [--database=URL]` (section 13).
 - `salam routes`: every call with its input, output and middleware chain
   (section 5).
 - `salam fix --structure` on an API project:
@@ -1655,6 +1712,43 @@ max_handler = 30     # statements in one handler
 max_routes = 5       # handlers in one route or rpc file
 max_func = 60        # statements in one func of services/ or store/
 ```
+
+A limit must be a whole number of 1 or more; `0`, a negative number or a
+value that is not a number is an error that names the key. A lower limit is
+allowed.
+
+### How the checks decide (as built)
+
+The checks live in `compiler/sal_layout/layout_apilint.salam`. They read each
+file of the project before it joins the program, so a file is judged by its own
+imports and declarations. The rule everywhere: when a check cannot be sure, it
+stays quiet. `salam check` and `salam build` print the W codes and still exit
+0; E370 and E371 fail them, and `salam routes` too.
+
+Folders are named by the first part of the path: `routes/`, `rpc/`,
+`middleware/`, `services/`, `store/`, the data folders `types/`, `inputs/`,
+`outputs/` and `models/`, plus `main.salam` and `config.salam`. `lib/` is not
+checked. An import is judged by its std path, so a Persian import
+(`واردسازی دیتابیس`) counts as `db`.
+
+| code | fires when |
+| ---- | ---------- |
+| W360 | a func of `main.salam` takes a `Request`; or a func named like a handler (`Get`, `Post`, `Put`, `Patch`, `Delete`, or the Persian names) that takes a `Request` sits in `services/`, `store/`, `config.salam` or a data folder |
+| W361 | a file of `routes/`, `rpc/`, `middleware/` or `services/` imports `db` or a package under it (`db.postgres`, `db.redis`, `db.sqlite`, ...): store/ is the only code that touches the database |
+| W362 | a file of `services/` imports a protocol package (`net.http` and the packages under it, `net.router`, `net.websocket`, `net.socketio`, `web`, `grpc`, `rpc`, `graphql`), or a func of it takes a `Request` or a `Response`. `net.api` is not a protocol here: services throw `api.Fail` and build `api.Page` |
+| W363 | a file of a data folder imports a package that does I/O (the protocol packages, `db`, `os`, `io`, `fs`, `log`, any `net.*` but `net.api`), names `store.` or `services.`, or has a func that takes a `Request` |
+| W364 | the W362 rule, for `store/` |
+| W365 | in `routes/` or `rpc/`, a `ret`, or an argument of a call named `Send`, `Text`, `Json` or `Write` (and the like) in those folders and `middleware/`, is a `+` chain with at least one value that is not a literal and a literal holding `{"` or `":` |
+| W366 | a top level `mut` outside `store/`, `main.salam` included; `const` and plain `:=` globals are fine |
+| W367 | `os.Env`, the built-in `env` or `getenv`, or a call of the `env` package, anywhere but `config.salam` |
+| W368 | a handler has more than `max_handler` statements. Every statement of a block counts, those inside an `if`, a loop or a lambda too. A handler is a `pub` func of `routes/` named after a method whose first parameter is a `Request`, or a `pub` func of `rpc/` whose first parameter is a `Request` |
+| W369 | a file of `routes/` or `rpc/` has more than `max_routes` handlers. A route file has at most five, so at the default it fires only for `rpc/` |
+| W370 | a func of `services/` or `store/`, private ones too, has more than `max_func` statements, counted as for W368 |
+| W371 | a `[messages]` or `[labels]` key of the `default` language's file is missing from another file of `locales/`; only languages that have a file are compared, so `languages = ["ar"]` with no `ar.toml` says nothing |
+| W372 | a `[messages]` key is used by nothing (labels are not checked). A key is used when it, or the code after `error.`, is a built-in code; when its first part names a type, input, output or model (`Age.range`, `CreateUser.password.same_as_username`); when it or its code is written as a string literal in any `.salam` file of the project (`req.T("order_placed")`, `api.Fail(409, "email_taken")`); W372 says nothing at all when a project passes a code that is not a literal to `Fail`, `FieldError`, `Invalid` or `T` |
+| W373 | a field of a struct of `outputs/` is named `password`, `token`, `secret`, `hash` or `key`, or ends in one (`password_hash`, `api_key`, `apiKey`, Persian `گذرواژه`, `رمز`, `توکن`, `درهم`, `کلید`, `راز`). `token` and `key` are allowed in an output whose name says it carries a credential (it holds `Session`, `Token`, `Login`, `Auth` or `Credential`, Persian `نشست`, `توکن`, `ورود`, `هویت`): a login answers with a token on purpose, as `SessionView` of the starter does |
+| E370 | a `{name}` in a `[messages]` text is not one of `label`, `field`, `min`, `max`, `count`, `values`, is not a literal name given to `With` in the code, and is not written as a string literal in any `.salam` file. Text in braces with a space, a quote, a `:` or a `,` is not a placeholder. When a `With` name is not a literal, E370 says nothing |
+| E371 | the literal code of `api.Fail` has no `error.<code>` key in the `[messages]` of the `default` language, or the literal code of `api.FieldError` or `api.Invalid` has no key that is the code or ends in `.<code>` there; built-in codes (the ones `std/net/api/messages.salam` has a text for, `format.*` and `validation_failed.*` included) never need one |
 
 ## 16. Diagnostics
 

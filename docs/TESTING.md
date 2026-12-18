@@ -1,5 +1,7 @@
 # Testing Salam programs
 
+Most of this page needs a release newer than 0.7.6 (`salam version` prints yours).
+
 `salam test` discovers and runs test files. It needs no configuration: point it
 at a directory (the default is the current one) and it walks it recursively.
 
@@ -141,7 +143,7 @@ end
   `salam build`, `salam run`, `salam check` or the editor. Helpers that only
   tests call are not reported either. The same goes for `setup` and
   `teardown` (Persian `آماده سازی`, `پاک سازی`) with no parameters and no
-  result.
+  result, when the program has at least one test or benchmark.
 - `main` never calls the tests, so the native and C backends leave them, and
   code that only they reach, out of the executable.
 - `salam test app.salam` runs them: it compiles a copy of the file in which
@@ -225,9 +227,11 @@ FAIL drift/lines.salam: 1 check(s) failed (40.2ms)
 `salam test --update` rewrites what the program produced into the golden files
 instead of failing: every `.out` and `.err` file that differs, and the
 `// EXPECT:` lines of a program that has them, one line of output per comment,
-in the place of the old ones. Each file it changes is listed with `updated`.
-Unit test processes run with `SALAM_TEST_UPDATE=1` in their environment, so a
-test can rewrite its own golden files. Read the diff before you commit it.
+in the place of the old ones. A program that times out or ends with the wrong
+exit code is not updated, because its output may be cut short. Each file that
+changes is listed with `updated`. Unit test processes run with
+`SALAM_TEST_UPDATE=1` in their environment, so a test can rewrite its own golden
+files. Read the diff before you commit it.
 
 ## Options
 
@@ -249,6 +253,7 @@ test can rewrite its own golden files. Read the diff before you commit it.
 | `--update` | Rewrite `.out`, `.err` and `// EXPECT:` lines from the actual output (see Golden files) |
 | `--verbose` | Also print the `=== RUN` and `--- PASS` lines and the output of passing tests and programs |
 | `--bench` | Run the `bench_` functions instead of the tests and print `ns/op` for each (see Benchmarks) |
+| `--benchmem` | Run the benchmarks and also print bytes and allocations per op (see Benchmarks) |
 | `--benchtime=DURATION` | With `--bench`, run each benchmark for about this long (`2s`, `500ms`, `1.5s`; default `100ms`) |
 | `--fuzz=NAME` | Fuzz the one `fuzz_` function whose name matches `NAME` (same patterns as `--run`) with generated inputs (see Fuzz tests) |
 | `--fuzztime=DURATION` | With `--fuzz`, stop after about this long (default `10s`) |
@@ -349,8 +354,8 @@ PASS: 3 tests in 1 files
 ```
 
 It checks the modification time and size of the files about twice a second, so
-it works the same on every system. Ctrl+C stops it; a round that is running
-stops starting new files.
+it works the same on every system. Ctrl+C stops it, and the tests that are
+running with it.
 
 ## Assertions
 
@@ -495,9 +500,18 @@ did not open, a value that the next steps index into).
 
 `AssertThrows`, `AssertThrowsCode` and `AssertNoThrow` take a lambda declared
 `throw` (or one with no `throw`, which never throws) and an optional label.
-The lambda runs once; the test goes on either way. A `Require` or `Fatal` that
-fails inside the lambda has already reported its failure, so it counts neither
-as the expected error nor as an unexpected one, and only the lambda stops.
+The lambda runs once; the test goes on either way.
+
+`Require`, `Fatal` and `Skip` inside that lambda stop only the lambda, not the
+test around it:
+
+- A `Require` or `Fatal` that fails there has already reported its failure. It
+  counts neither as the expected error nor as an unexpected one, and the test
+  still fails.
+- `Skip` there also counts as neither. The lines after the assertion still run,
+  and the test ends as skipped unless something in it fails.
+
+To stop the whole test, call them outside the lambda.
 
 ```salam fragment
 func test_parse_errors():
@@ -529,7 +543,7 @@ end
 
 | Function | Persian | Meaning |
 | --- | --- | --- |
-| `testing.Log(msg)` | `ثبت گزارش` | print a note at once, indented under the test like a failure |
+| `testing.Log(msg)` | `ثبت گزارش` | print a note at once, indented under the test with the file and line of the call, like a failure |
 | `testing.TempDir()` | `پوشه موقت آزمون` | create a new, empty directory under the system temp directory; every call gives a different one, and it is removed when the test ends |
 | `testing.Cleanup(fn)` | `پاک سازی` | run `fn` when the test (or subtest) ends; functions run in reverse order of registration |
 | `testing.Run(name, fn)` | `اجرای زیرآزمون` | run `fn` as a subtest named `parent/name`, with its own verdict; returns `true` when it passed |
@@ -570,11 +584,12 @@ end
 
 `--run=test_slug/Salam` selects subtests: the filter is split at `/`, and each
 part is matched against the name at that level (`^` and `$` anchor each part,
-as for test names). Levels with no part of their own run everything.
+as for test names). Levels with no part of their own run everything. A newline
+in a subtest name is shown as `\n`, and the filters match the shown name.
 
 ## Benchmarks: `bench_` functions
 
-A function named `bench_...` (Persian: a name starting with `محک`) with no
+A function named `bench_...` (Persian: the word `محک`, as in `محک جمع`) with no
 parameters in a `*_test.salam` file is a benchmark. A normal `salam test` ignores
 it. `salam test --bench` runs only the benchmarks, each one in a loop that
 doubles until the loop takes at least 100 ms, and prints the mean time:
@@ -593,7 +608,8 @@ functions keep setup out of the measurement:
   loop is timed; `Loop` grows the count itself and prints the `bench` line.
 - `testing.BenchReset()` (Persian `بازنشانی زمان محک`): call it after the setup
   in a body without `Loop`, and the time spent so far in that iteration is not
-  counted.
+  counted. The setup itself still runs again on every iteration, so a slow
+  setup makes the benchmark slow to finish; use `Loop` when the setup is heavy.
 
 ```salam fragment
 func bench_sum():
@@ -613,6 +629,27 @@ visible. `--run=NAME` picks benchmarks by name and
 `--format=teamcity` also emits a `buildStatisticValue` message per benchmark.
 Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
 (`vm`, `tree`) run the same code much slower.
+
+`--benchmem` runs the benchmarks (it implies `--bench`) and adds the memory one
+iteration asks for, rounded down, to each line:
+
+```
+bench bench_join: 41.7 ns/op (2097152 runs), 64 B/op, 1 allocs/op
+```
+
+`Loop` and `BenchReset` leave the setup out of these numbers as well, and
+`--format=teamcity` emits them as two more `buildStatisticValue` messages.
+
+- The count is built into the test program only with `--benchmem`, so other runs
+  pay nothing. Compare times from runs without it.
+- It counts what goes through `std/mem`: strings, `new`, closures, `Vector`,
+  `HashMap` and calls such as `mem.Allocate`. Memory that a foreign C function
+  or an `extern` call to `malloc` takes is not seen.
+- A reallocation counts as one allocation of the new size, and memory that is
+  freed again still counts.
+- The counters are not atomic. In a benchmark that allocates on several threads
+  the numbers are approximate.
+- The interpreters (`--backend=vm` and `tree`) and `--leaks` refuse it.
 
 ## Fuzz tests: `fuzz_` functions
 
@@ -715,8 +752,10 @@ prints a line diff when they differ. `name` may contain `/` to use
 subdirectories of `testdata`. A name that starts with `/`, has a `..` part,
 or contains `\` or `:` is a failure, so a test never reads or writes a file
 outside `testdata`. Run the tests with `SALAM_TEST_UPDATE=1`
-(what `salam test --update` sets) to write the files instead; review the
-change with `git diff` and commit the files with the test.
+(what `salam test --update` sets) to write the files instead. A file whose
+content changes gets an `updated <path>` line in the test's output
+(`--verbose` shows it for a passing test). Review the change with `git diff`
+and commit the files with the test.
 
 ```salam fragment
 func test_render_report():
@@ -740,7 +779,7 @@ A missing file fails the test with a hint to run with `--update`.
 | `testing.GenChar()`, `GenFaChar()` | one character as a `str`: printable ASCII from the `GenStr` set, or a Persian letter |
 | `testing.GenText(maxlen)` | a string of at most `maxlen` characters mixing ASCII, Persian letters and digits, ZWNJ, punctuation, other scripts and emoji |
 | `testing.GenF64(lo, hi)` | a float in `lo..hi` (`hi` excluded) |
-| `testing.GenPick(v)` | one item of a non-empty `Vector<T>` |
+| `testing.GenPick(v)` | one item of a `Vector<T>`, which must not be empty: an empty one stops the program with an index out of range |
 | `testing.GenInts(maxlen, lo, hi)` | a `Vector<int>` of at most `maxlen` numbers; the caller frees it |
 | `testing.Property(name, runs, prop)` | call `prop(case)` `runs` times, each time with a fresh seed derived from a base seed; the first `false` fails the test and names the case |
 | `testing.PropertyInt(name, runs, lo, hi, prop)` | call `prop(x)` with numbers in `lo..hi`; a failing number is shrunk toward the value of the range nearest 0 |
@@ -784,7 +823,8 @@ need it later. A property failure points at the line of the `Property*` call.
 
 `salam test --cover` rewrites the source files a unit test file pulls in with
 `include "file.salam"` (recursively) so that every statement that starts its own
-line counts how often it runs. The test files themselves, the standard library
+line counts how often it runs. Line numbers in failures and panics stay those of
+your files. The test files themselves, the standard library
 and `pure` or `server` functions are not instrumented. After the run it prints
 one line per file with the covered and total statement lines, the lines that
 never ran, and a total. `--cover-out=FILE` also writes the numbers as an lcov
@@ -803,6 +843,8 @@ and `--bench` are refused.
 - `1`: at least one test failed, or `--run` matched nothing
 - `2`: the command itself is wrong (a file cannot be read, an unknown
   `--format`, a `FILE:LINE` that no test function holds)
+- `130`: stopped with Ctrl+C (or `SIGTERM`) on Linux and macOS; the running tests
+  are ended and their temporary files removed
 
 ## Reporting
 
@@ -818,6 +860,12 @@ and `--bench` are refused.
 | `skip` | `file`, `test`, `reason` |
 | `file_end` | `file`, `status`, `tests`, `passed`, `failed`, `skipped`, `ms`, `reason` |
 | `summary` | `files`, `failed_files`, `tests`, `failed`, `skipped` (the last line) |
+
+In `fail`, `message` is the first line of the first failure of the test, and
+`details` lists every failure as `file:line: message`, one after the other; a
+failure in a subtest has the subtest's name before the message. `line` is the
+line of the test function. JUnit puts the same text in `<failure>`, and
+TeamCity in the `details` attribute of `testFailed`.
 
 A whole-program or compile-check file is one test named after the file.
 `--format=junit` prints a JUnit XML report on standard output, one

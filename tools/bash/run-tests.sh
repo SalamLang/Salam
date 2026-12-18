@@ -181,7 +181,11 @@ $cerrs"
             return
         fi
         acode=$(directive "$jobdir/main.salam" 'EXPECT|انتظار|توقع' | head -1 | cut -d' ' -f1)
-        out=$( (cd "$jobdir" && "$SALAM_ABS" check main.salam --no-color --lang="$lang") 2>&1 | tr -d '\r')
+        out=$( (
+            cd "$jobdir" && "$SALAM_ABS" check main.salam --no-color --lang="$lang" 2>&1
+            echo "salam-check-rc=$?"
+        ) | tr -d '\r')
+        arc=$(printf '%s\n' "$out" | sed -n 's/^salam-check-rc=//p' | tail -1)
         afail=""
         msgs=$(directive "$jobdir/main.salam" 'EXPECT-MSG|انتظار پیام')
         while IFS= read -r want_msg; do
@@ -191,8 +195,12 @@ $cerrs"
 $msgs
 EOF_AMSGS
         acode_fa=$(printf '%s' "${acode#?}" | sed 's/0/۰/g; s/1/۱/g; s/2/۲/g; s/3/۳/g; s/4/۴/g; s/5/۵/g; s/6/۶/g; s/7/۷/g; s/8/۸/g; s/9/۹/g')
-        printf '%s\n' "$out" | grep -qF -e "$acode" -e "خطا$acode_fa" || afail="want $acode"
-        (cd "$jobdir" && "$SALAM_ABS" routes --no-color --lang="$lang") >/dev/null 2>&1 && afail="salam routes exited 0 despite $acode"
+        printf '%s\n' "$out" | grep -qF -e "$acode" -e "خطا$acode_fa" -e "هشدار$acode_fa" || afail="want $acode"
+        if [ "${acode#W}" != "$acode" ]; then
+            [ "$arc" = 0 ] || afail="salam check failed on the warning $acode"
+        else
+            (cd "$jobdir" && "$SALAM_ABS" routes --no-color --lang="$lang") >/dev/null 2>&1 && afail="salam routes exited 0 despite $acode"
+        fi
         rm -rf "$jobdir"
         if [ -z "$acode" ]; then
             echo "FAIL $label (no // EXPECT: line in main.salam)"
@@ -251,6 +259,7 @@ EOF_AMSGS
         cli) flags="--type=cli --platforms=all" ;;
         http) flags="--type=http --platforms=linux,macos,windows" ;;
         api) flags="--type=api --platforms=linux,macos,windows" ;;
+        apirpc) flags="--type=api --rpc --platforms=linux,macos,windows" ;;
         static) flags="--type=dsl --platforms=web,linux --web=static --design=shadcn" ;;
         spa) flags="--type=dsl --platforms=web,android --web=spa --design=shadcn" ;;
         ssr) flags="--type=dsl --platforms=web --web=ssr --design=none" ;;
@@ -297,10 +306,16 @@ EOF_AMSGS
             [ -x "$jobdir/a.exe" ] && (cd "$proj" && "$SALAM_ABS" test --no-color) >>"$buildlog" 2>&1
             ok=$?
             ;;
-        http | api)
-            if [ -d std/net/api ] && [ "$name" = api ]; then
-                (cd "$proj" && "$SALAM_ABS" check . --no-color) >>"$buildlog" 2>&1
+        http | api | apirpc)
+            if [ -d std/net/api ] && [ "$name" != http ]; then
+                (cd "$proj" && "$SALAM_ABS" check . --no-color) >"$jobdir/check.log" 2>&1
                 ok=$?
+                cat "$jobdir/check.log" >>"$buildlog"
+                if grep -qE 'W3(6[0-9]|7[0-3])|هشدار۳۶|هشدار۳۷(۰|۱|۲|۳)' "$jobdir/check.log"; then
+                    grep -E 'W3(6[0-9]|7[0-3])|هشدار۳۶|هشدار۳۷(۰|۱|۲|۳)' "$jobdir/check.log" >"$buildlog"
+                    ok=1
+                fi
+                [ "$ok" = 0 ] && { (cd "$proj" && "$SALAM_ABS" test --no-color) >>"$buildlog" 2>&1 || ok=1; }
                 if [ "$ok" = 0 ] && [ "$HOST_OS" = linux ]; then
                     (cd "$proj" && "$SALAM_ABS" build --output="$jobdir/api.exe" --no-color --log-level=error) >>"$buildlog" 2>&1
                     ok=$?
@@ -1198,6 +1213,7 @@ if want api; then
             [ -d "tests/$lang/api/fix/$name" ] || continue
             add_job apifix "api/fix/$lang/$name" "tests/$lang/api/fix/$name" "$lang" "$f"
         done
+        [ -d std/net/api ] && add_job script "api/$lang/tools" "tools/bash/test-api-tools.sh" "$lang" "tests/$lang/api/tools.out"
     done
 fi
 

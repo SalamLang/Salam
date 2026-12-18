@@ -368,6 +368,9 @@ int salam_host_files_open(const char *types, int multiple, int media)
         return 0;
     }
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (files_pick_gen != gen) {
+            return;
+        }
         SalamFilesDelegate *d = [SalamFilesDelegate new];
         d.gen = gen;
         files_pick_delegate = d;

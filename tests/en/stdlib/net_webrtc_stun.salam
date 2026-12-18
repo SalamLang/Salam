@@ -1,0 +1,394 @@
+import mem
+import net.udp
+import net.webrtc.stun
+
+const REQUEST := "000100582112a442b7e7a701bc34d686fa87dfae802200105354554e207465737420636c69656e74002400046e0001ff80290008932ff9b151263b36000600096576746a3a68367659202020000800149aeaa70cbfd8cb56781ef2b5b2d3f249c1b571a280280004e57a3bcf"
+const REPLY4 := "0101003c2112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f7220002000080001a147e112a643000800142b91f599fd9e90c38c7489f92af9ba53f06be7d780280004c07d4c96"
+const REPLY6 := "010100482112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f7220002000140002a1470113a9faa5d3f179bc25f4b5bed2b9d900080014a382954e4be67bf11784c97c8292c275bfe3ed4180280004c8fb0b4c"
+const LOGIN := "000100602112a44278ad3433c6ad72c029da412e00060012e3839ee38388e383aae38383e382afe382b900000015001c662f2f3439396b39353464364f4c33346f4c394653547679363473410014000b6578616d706c652e6f72670000080014f67024656dd64a3e02b8e0712e85c9a28ca89666"
+
+struct Server:
+    pub sock: udp.Socket = udp.Socket {}
+    pub other: udp.Socket = udp.Socket {}
+end
+
+func unhex(s: str): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    repeat s.Len() / 2 in i:
+        out.Push((nibble(s[i * 2] as int) * 16 + nibble(s[i * 2 + 1] as int)) as u8)
+    end
+    ret out
+end
+
+func nibble(c: int): int:
+    ret c >= 97 ? c - 87 : c - 48
+end
+
+func hex(v: Vector<u8>): str:
+    digits := "0123456789abcdef"
+    mut out := ""
+    each b in v:
+        out += digits.Substr((b >> 4) as int, 1) + digits.Substr((b & 15) as int, 1)
+    end
+    ret out
+end
+
+func none(): Vector<u8>:
+    ret Vector {}
+end
+
+func decoded(name: str, data: Vector<u8>):
+    try:
+        mut m := try stun.Decode(data)
+        println name, "decoded", m.attributes.Len()
+        m.Free()
+    catch e:
+        println name, e.kind, e.message
+    end
+end
+
+func edited(text: str, at: int, value: int): Vector<u8>:
+    mut v := unhex(text)
+    v.Set(at, value as u8)
+    ret v
+end
+
+func sample(name: str, text: str, key: Vector<u8>) throw:
+    data := unhex(text)
+    mut m := try stun.Decode(data)
+    println name, m.class, m.method, hex(m.id), stun.IsMessage(data)
+    each a in m.attributes:
+        println "  attribute", a.kind, a.value.Len()
+    end
+    println "  integrity", m.CheckIntegrity(key), m.CheckIntegrity(stun.ShortTermKey("wrong"))
+    println "  unknown", m.UnknownRequired()
+    again := try m.Encode(key, m.Has(stun.FINGERPRINT))
+    mut back := try stun.Decode(again)
+    println "  encoded again", again.Len() == data.Len(), back.CheckIntegrity(key)
+    mut opened := 0
+    repeat data.Len() in n:
+        mut cut := Vector {} as Vector<u8>
+        repeat n in i:
+            cut.Push(data.Get(i))
+        end
+        mut part := try stun.Decode(cut) catch stun.Message {}
+        if part.id.Len() > 0:
+            opened++
+        end
+        part.Free()
+        cut.Free()
+    end
+    mut passed := 0
+    repeat data.Len() * 8 in bit:
+        mut bad := unhex(text)
+        bad.Set(bit / 8, bad.Get(bit / 8) ^ ((1 << (bit % 8)) as u8))
+        mut part := try stun.Decode(bad) catch stun.Message {}
+        if part.CheckIntegrity(key):
+            passed++
+        end
+        part.Free()
+        bad.Free()
+    end
+    println "  truncated", opened, "flipped", passed
+    back.Free()
+    m.Free()
+end
+
+func vectors() throw:
+    key := stun.ShortTermKey("VOkJxbRl1RmTxUk/WvJxBt")
+    try sample("request", REQUEST, key)
+    try sample("ipv4 reply", REPLY4, key)
+    try sample("ipv6 reply", REPLY6, key)
+    login := stun.LongTermKey("\u30DE\u30C8\u30EA\u30C3\u30AF\u30B9", "example.org", "TheMatrIX")
+    try sample("login", LOGIN, login)
+    mut m := try stun.Decode(unhex(REQUEST))
+    println m.Text(stun.SOFTWARE), m.Text(stun.USERNAME)
+    println try m.Number(stun.PRIORITY), try m.Number(stun.ICE_CONTROLLED)
+    println m.Has(stun.USE_CANDIDATE), m.Bytes(stun.PRIORITY), m.Bytes(stun.USE_CANDIDATE).Len()
+    m = try stun.Decode(unhex(REPLY4))
+    println try m.MappedAddress()
+    m = try stun.Decode(unhex(REPLY6))
+    println try m.GetAddress(stun.XOR_MAPPED_ADDRESS)
+    m = try stun.Decode(unhex(LOGIN))
+    println m.Text(stun.USERNAME), m.Text(stun.REALM), m.Text(stun.NONCE)
+end
+
+func malformed():
+    decoded("empty", none())
+    decoded("cookie", edited(REPLY4, 4, 0x20))
+    decoded("channel data", edited(REPLY4, 0, 0x41))
+    decoded("length", edited(REPLY4, 3, 0x38))
+    decoded("odd length", edited(REPLY4, 3, 0x3b))
+    decoded("long attribute", edited(REPLY4, 22, 0xff))
+    decoded("fingerprint", edited(REPLY4, 25, 0x66))
+    head := "000100" + "08" + "2112a442" + "000000000000000000000000"
+    decoded("short integrity", unhex(head + "0008000401020304"))
+    decoded(
+        "short fingerprint", unhex("000100042112a442" + "000000000000000000000000" + "80280000")
+    )
+    decoded(
+        "after fingerprint",
+        unhex("0001000c2112a442000000000000000000000000" + "80280004c1a2de3980220000")
+    )
+    decoded("no attributes", unhex("000100002112a442" + "000000000000000000000000"))
+end
+
+func address_of(value: str): str:
+    mut m := stun.NewRequest(stun.BINDING)
+    defer m.Free()
+    m.AddBytes(stun.MAPPED_ADDRESS, unhex(value))
+    try:
+        a := try m.MappedAddress()
+        ret a.host + " " + a.port
+    catch e:
+        ret e.message
+    end
+end
+
+func addresses() throw:
+    println address_of(""), "|", address_of("0003" + "0050" + "01020304")
+    println address_of("0001" + "0050" + "0102"), "|", address_of("0002" + "0050" + "01020304")
+    println address_of("0001" + "0050" + "c0000201")
+    println address_of("0002" + "ffff" + "20010db8000000000000000000000001")
+    mut m := stun.NewIndication(stun.BINDING)
+    println m.class, m.id.Len()
+    each host in ["192.0.2.255", "2001:db8::ff", "::1", "nowhere", "1.2.3"]:
+        try:
+            try m.AddAddress(stun.XOR_MAPPED_ADDRESS, stun.Address { host = host, port = 65535 })
+            a := m.attributes.Pop()
+            m.attributes.Push(a)
+            println host, try m.MappedAddress()
+            m.attributes.Clear()
+        catch e:
+            println host, e.kind, e.message
+        end
+    end
+    try:
+        try m.AddAddress(stun.MAPPED_ADDRESS, stun.Address { host = "::1", port = 70000 })
+    catch e:
+        println e.message
+    end
+    missing := try m.MappedAddress() catch stun.Address { host = "none" }
+    println missing.host
+end
+
+func building() throw:
+    mut m := stun.NewRequest(0xABC)
+    m.AddText(stun.USERNAME, "abcde")
+    m.AddNumber(stun.PRIORITY, 4000000000 as u32)
+    m.AddNumber64(stun.ICE_CONTROLLING, 0xF000000000000001 as u64)
+    m.AddBytes(stun.USE_CANDIDATE, none())
+    m.AddBytes(0x0019, unhex("11000000"))
+    wire := try m.Encode(none(), false)
+    mut back := try stun.Decode(wire)
+    println back.method, back.class, wire.Len(), back.CheckIntegrity(stun.ShortTermKey("x"))
+    println back.Text(stun.USERNAME),
+        try back.Number(stun.PRIORITY),
+        try back.Number(
+            stun.ICE_CONTROLLING
+        ),
+        back.Has(stun.USE_CANDIDATE)
+    println back.UnknownRequired(), hex(back.id) == hex(m.id)
+    bad := try back.Number(stun.USERNAME) catch 7 as u64
+    println bad
+    mut fail := stun.NewReply(m, false)
+    fail.AddError(438, "Stale Nonce")
+    back = try stun.Decode(try fail.Encode(none(), true))
+    println back.class, back.ErrorCode(), back.ErrorReason(), hex(back.id) == hex(m.id)
+    println stun.NewReply(m, true).class, m.ErrorCode(), m.ErrorReason() == ""
+    m.id.Clear()
+    failed_encode(m)
+    mut big := stun.NewRequest(5000)
+    failed_encode(big)
+    big.method = 1
+    mut large := none()
+    large.Zeros(65500)
+    big.AddBytes(stun.SOFTWARE, large)
+    failed_encode(big)
+    mut signed := stun.NewRequest(stun.BINDING)
+    key := stun.ShortTermKey("secret")
+    mut text := hex(try signed.Encode(key, false))
+    text = "00010020" + text.Substr(8, text.Len() - 8) + "0006000461626364"
+    back = try stun.Decode(unhex(text))
+    println back.CheckIntegrity(key), back.Has(stun.USERNAME), back.CheckIntegrity(none())
+end
+
+func failed_encode(m: stun.Message):
+    try:
+        v := try m.Encode(none(), true)
+        println "encoded", v.Len()
+    catch e:
+        println e.kind, e.message
+    end
+end
+
+func reply_to(m: stun.Message, host: str, port: int, key: Vector<u8>): Vector<u8> throw:
+    mut r := stun.NewReply(m, true)
+    defer r.Free()
+    try r.AddAddress(stun.XOR_MAPPED_ADDRESS, stun.Address { host = host, port = port })
+    ret try r.Encode(key, true)
+end
+
+func refusal(m: stun.Message, code: int): Vector<u8> throw:
+    mut r := stun.NewReply(m, false)
+    defer r.Free()
+    r.AddError(code, "no")
+    r.AddText(stun.REALM, "example.org")
+    r.AddText(stun.NONCE, "abc")
+    ret try r.Encode(none(), true)
+end
+
+func send(sock: udp.Socket, host: str, port: int, data: Vector<u8>):
+    udp.SendBytes(sock, host, port, data.data as void*, data.Len())
+end
+
+func noise(s: Server, m: stun.Message, host: str, port: int) throw:
+    udp.SendTo(s.sock, host, port, "not a stun message at all")
+    mut stranger := stun.NewRequest(stun.BINDING)
+    mut wrong := try reply_to(stranger, "192.0.2.9", 9, none())
+    send(s.sock, host, port, wrong)
+    mut echo := try m.Encode(none(), true)
+    send(s.sock, host, port, echo)
+    stranger.Free()
+    wrong.Free()
+    echo.Free()
+end
+
+func spoof(s: Server, m: stun.Message, host: str, port: int) throw:
+    mut fake := try reply_to(m, "192.0.2.9", 9, none())
+    send(s.other, host, port, fake)
+    fake.Free()
+end
+
+func answer(s: Server, m: stun.Message, host: str, port: int, seen: int): Vector<u8> throw:
+    key := stun.ShortTermKey("secret")
+    switch m.Text(stun.USERNAME):
+        "drop":
+            if seen < 3:
+                ret none()
+            end
+            break
+        end
+        "noise":
+            try noise(s, m, host, port)
+            ret try reply_to(m, host, port, none())
+        end
+        "spoof":
+            try spoof(s, m, host, port)
+            ret none()
+        end
+        "forged": ret try reply_to(m, host, port, stun.ShortTermKey("guess")) end
+        "login": ret try refusal(m, 401) end
+        "signed":
+            if not m.CheckIntegrity(key):
+                ret none()
+            end
+            ret try reply_to(m, host, port, key)
+        end
+    end
+    ret try reply_to(m, host, port, none())
+end
+
+func serve(p: Server*):
+    mut seen := 0
+    mut buf := none()
+    until true:
+        mut host := ""
+        mut port := 0
+        buf.Alloc(2048)
+        n := udp.ReceiveBytes(p[0].sock, buf.data as void*, 2048, host, port)
+        if n == 4:
+            break
+        end
+        if n <= 0:
+            continue
+        end
+        buf.Alloc(n)
+        seen++
+        m := try stun.Decode(buf) catch stun.Message {}
+        try:
+            mut out := try answer(p[0], m, host, port, seen)
+            if out.Len() > 0:
+                send(p[0].sock, host, port, out)
+            end
+            out.Free()
+        catch e:
+            println "server", e.message
+        end
+    end
+end
+
+func ask(
+    server: stun.Address, mode: str, key: Vector<u8>, options: stun.Options
+):
+    sock := udp.BindOn("127.0.0.1", 0)
+    defer udp.Close(sock)
+    mut m := stun.NewRequest(stun.BINDING)
+    m.AddText(stun.USERNAME, mode)
+    try:
+        mut r := try stun.Exchange(sock, server, m, key, true, options)
+        if r.class == stun.Class.Failure:
+            println mode, "refused", r.ErrorCode(), r.ErrorReason(), r.Text(stun.REALM)
+        else:
+            a := try r.MappedAddress()
+            println mode, a.host, a.port == udp.Port(sock)
+        end
+        r.Free()
+    catch e:
+        println mode, e.kind, e.message
+    end
+    m.Free()
+end
+
+func client() throw:
+    p := mem.AllocateZeroed(size(Server) as u64) as Server*
+    p[0] = Server { sock = udp.BindOn("127.0.0.1", 0), other = udp.BindOn("127.0.0.1", 0) }
+    port := udp.Port(p[0].sock)
+    here := stun.Address { host = "127.0.0.1", port = port }
+    t := spawn(serve, p)
+    slow := stun.Options { wait_ms = 300 }
+    fast := stun.Options { wait_ms = 20, max_sends = 3, last_wait = 2 }
+    ask(here, "drop", none(), slow)
+    ask(here, "plain", none(), slow)
+    ask(here, "noise", none(), slow)
+    ask(here, "spoof", none(), fast)
+    key := stun.ShortTermKey("secret")
+    ask(here, "signed", key, slow)
+    ask(here, "login", key, slow)
+    ask(here, "forged", key, stun.Options { wait_ms = 150, max_sends = 2, last_wait = 3 })
+    ask(here, "bad options", none(), stun.Options { wait_ms = 0 })
+    ask(here, "too many", none(), stun.Options { max_sends = 17 })
+    a := try stun.PublicAddress(here, slow)
+    println a.host, a.port > 0
+    udp.SendTo(p[0].sock, "127.0.0.1", port, "quit")
+    join(t)
+    udp.Close(p[0].sock)
+    udp.Close(p[0].other)
+    silent := udp.BindOn("127.0.0.1", 0)
+    quiet := stun.Address { host = "127.0.0.1", port = udp.Port(silent) }
+    try:
+        try stun.PublicAddress(quiet, fast)
+    catch e:
+        println e.kind, e.message
+    end
+    udp.SetTimeout(silent, 50)
+    mut sent := 0
+    until udp.Receive(silent, 2048).from_port > 0:
+        sent++
+    end
+    println "requests sent", sent
+    udp.Close(silent)
+end
+
+func main:
+    try:
+        try vectors()
+        malformed()
+        try addresses()
+        try building()
+        try client()
+    catch e:
+        println "failed", e.message
+        ret 1
+    end
+end

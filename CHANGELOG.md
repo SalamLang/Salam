@@ -111,6 +111,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A page server (`web = "ssr"`) no longer names the compiler version in `Server` and `X-Powered-By` (both say `Salam`), and adds the headers listed in `public/_headers` (`Name: value` per line) to pages, static files and 404 answers, so a project can carry HSTS, CSP and the like. The file is not served. `net.ssr` has `SetHeaders` and `LoadHeaders` for the same. Part of #5934.
 - A page server (`web = "ssr"`) serves static files under `/assets/` and files with a content hash in the name (such as `index.1a2b3c4d5e.js`) with `Cache-Control: public, max-age=31536000, immutable`; other files still revalidate. Part of #5941.
 - A page server (`web = "ssr"`) answers the trailing slash redirect with `301` instead of `302`, in both modes of `trailing slash`, so search engines keep one address. Redirects that page code asks for stay `302`. Part of #5940.
 - A text constant given with `-d` or `--const` works as the value of a style property, such as `direction = SITE_DIR`. Before, only an expression with it was accepted, and the plain name was an error.

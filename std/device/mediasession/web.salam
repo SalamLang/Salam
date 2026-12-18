@@ -1,0 +1,173 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mediasession
+
+if defined(SALAM_JS):
+    import dom
+    import str
+
+    extern:
+        func salam_js_is_nullish(value: i64): bool
+        func salam_js_typeof(value: i64): str
+        func salam_js_new(ctor: i64, ...): i64
+        func salam_js_call(obj: i64, method: str, ...): i64
+        func salam_js_array0(): i64
+        func salam_js_obj0(): i64
+    end
+
+    mut _web_gen := 0
+
+    func _web_session(): i64:
+        ret dom.GetProp(dom.Global("navigator"), "mediaSession")
+    end
+
+    func _web_redraw():
+        win := dom.Window()
+        if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+            _r := dom.Call0(win, "__salam_invalidate")
+        end
+    end
+
+    func _web_guard(work: func ()):
+        tried := salam_js_new(dom.Global("Promise"), (_done: i64): work() end)
+        _r := salam_js_call(tried, "catch", (_e: i64): ret end)
+    end
+
+    func _web_number(event: i64, name: str): f64:
+        ret salam_js_typeof(dom.GetProp(event, name)) == "number" ? dom.GetNum(event, name) : 0.0
+    end
+
+    func _web_came(gen: int, command: Command, event: i64):
+        if gen != _web_gen:
+            ret
+        end
+        mut seconds := 0.0
+        if not salam_js_is_nullish(event):
+            seconds = _web_number(event, command == Command.SeekTo ? "seekTime" : "seekOffset")
+        end
+        if _give(command, seconds):
+            _deliver()
+            _web_redraw()
+        end
+    end
+
+    func _web_handle(action: str, command: Command, wanted: bool):
+        gen := _web_gen
+        session := _web_session()
+        if wanted:
+            _web_guard(():
+                _r := salam_js_call(
+                    session, "setActionHandler", action, (event: i64): _web_came(gen, command, event) end
+                )
+            end)
+        else:
+            nothing := dom.GetProp(salam_js_obj0(), "handler")
+            _web_guard((): _r := salam_js_call(session, "setActionHandler", action, nothing) end)
+        end
+    end
+
+    func _web_handlers(is_on: bool):
+        either := is_on and _accepts(Command.Toggle)
+        jump := is_on and _accepts(Command.SeekTo)
+        _web_handle("play", Command.Play, either or (is_on and _accepts(Command.Play)))
+        _web_handle("pause", Command.Pause, either or (is_on and _accepts(Command.Pause)))
+        _web_handle("stop", Command.Stop, is_on and _accepts(Command.Stop))
+        _web_handle("nexttrack", Command.Next, is_on and _accepts(Command.Next))
+        _web_handle("previoustrack", Command.Previous, is_on and _accepts(Command.Previous))
+        _web_handle("seekto", Command.SeekTo, jump)
+        _web_handle("seekforward", Command.SkipForward, jump or (is_on and _accepts(Command.SkipForward)))
+        _web_handle("seekbackward", Command.SkipBack, jump or (is_on and _accepts(Command.SkipBack)))
+    end
+
+    func _web_place():
+        session := _web_session()
+        if salam_js_typeof(dom.GetProp(session, "setPositionState")) != "function":
+            ret
+        end
+        place := salam_js_obj0()
+        if _info.duration > 0.0 and _state != Playback.Stopped:
+            dom.SetNum(place, "duration", _info.duration)
+            dom.SetNum(place, "position", _now_at())
+            dom.SetNum(place, "playbackRate", _rate)
+        end
+        _web_guard((): _r := salam_js_call(session, "setPositionState", place) end)
+    end
+
+    func _os_supported(): bool:
+        if salam_js_is_nullish(dom.Global("navigator")):
+            ret false
+        end
+        ret not salam_js_is_nullish(_web_session()) and not salam_js_is_nullish(dom.Global("MediaMetadata"))
+    end
+
+    func _os_start(_name: str): bool:
+        _web_gen++
+        _c := _os_commands()
+        _i := _os_info()
+        ret true
+    end
+
+    func _os_stop(): bool:
+        _web_gen++
+        _web_handlers(false)
+        session := _web_session()
+        dom.SetProp(session, "metadata", dom.GetProp(salam_js_obj0(), "metadata"))
+        dom.SetStr(session, "playbackState", "none")
+        if salam_js_typeof(dom.GetProp(session, "setPositionState")) == "function":
+            _web_guard((): _r := salam_js_call(session, "setPositionState", salam_js_obj0()) end)
+        end
+        ret true
+    end
+
+    func _os_alive(): bool:
+        ret true
+    end
+
+    func _os_info(): bool:
+        data := salam_js_obj0()
+        dom.SetStr(data, "title", _info.title)
+        dom.SetStr(data, "artist", _info.artist)
+        dom.SetStr(data, "album", _info.album)
+        if _info.artwork.Len() > 0:
+            picture := salam_js_obj0()
+            dom.SetStr(picture, "src", _info.artwork)
+            list := salam_js_array0()
+            _p := salam_js_call(list, "push", picture)
+            dom.SetProp(data, "artwork", list)
+        end
+        session := _web_session()
+        _web_guard((): dom.SetProp(session, "metadata", salam_js_new(dom.Global("MediaMetadata"), data)) end)
+        ret _os_playback(false)
+    end
+
+    func _os_playback(_jumped: bool): bool:
+        shown := match _state:
+            Playback.Playing: "playing" end
+            Playback.Paused: "paused" end
+            else: "none" end
+        end
+        dom.SetStr(_web_session(), "playbackState", shown)
+        _web_place()
+        ret true
+    end
+
+    func _os_commands(): bool:
+        _web_handlers(true)
+        ret true
+    end
+
+    func _os_tick(): bool:
+        ret false
+    end
+end

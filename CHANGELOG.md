@@ -111,7 +111,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
-- An image whose address comes from state and starts with `data:image/` (png, jpeg, gif, webp or avif) is no longer replaced by `#` in a page build, in the server render and in the interpreter prerender. Other `data:` addresses, and `javascript:` and `vbscript:`, are still blanked, and SVG stays blocked.
+- An image whose address comes from state and starts with `data:image/` (PNG, JPEG, GIF, webp or avif) is no longer replaced by `#` in a page build, in the server render and in the interpreter prerender. Other `data:` addresses, and `javascript:` and `vbscript:`, are still blanked, and SVG stays blocked.
 - A page server (`web = "ssr"`) no longer names the compiler version in `Server` and `X-Powered-By` (both say `Salam`), and adds the headers listed in `public/_headers` (`Name: value` per line) to pages, static files and 404 answers, so a project can carry HSTS, CSP and the like. The file is not served. `net.ssr` has `SetHeaders` and `LoadHeaders` for the same. Part of #5934.
 - A page server (`web = "ssr"`) serves static files under `/assets/` and files with a content hash in the name (such as `index.1a2b3c4d5e.js`) with `Cache-Control: public, max-age=31536000, immutable`; other files still revalidate. Part of #5941.
 - A page server (`web = "ssr"`) answers the trailing slash redirect with `301` instead of `302`, in both modes of `trailing slash`, so search engines keep one address. Redirects that page code asks for stay `302`. Part of #5940.

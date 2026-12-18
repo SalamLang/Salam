@@ -113,7 +113,6 @@ if not SALAM_FREESTANDING:
     mut _links := HashMap {} as HashMap<int, int>
     mut _hw_mode := -1
     mut _sim_forced := false
-    mut _gpio_explicit := false
     mut _i2c_be := HashMap {} as HashMap<int, int>
     mut _spi_fd := HashMap {} as HashMap<int, int>
     mut _spi_next := 1
@@ -166,7 +165,11 @@ func _note(text: str):
 end
 
 func _board_arch(): bool:
-    ret SALAM_ARCH_ARM64 or SALAM_ARCH_ARM or SALAM_ARCH_RISCV64
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
+        ret SALAM_ARCH_ARM64 or SALAM_ARCH_ARM or SALAM_ARCH_RISCV64
+    else:
+        ret false
+    end
 end
 
 func _mode(): int:
@@ -195,18 +198,28 @@ func _wanted(explicit: bool): int:
     if SALAM_FREESTANDING:
         ret m
     else:
-        if m == 1 and explicit and not _sim_forced:
-            ret 0
-        end
-        ret m
+        ret explicit and not _sim_forced ? 2 : m
     end
+end
+
+func _wanted_device(): int:
+    m := _mode()
+    if SALAM_FREESTANDING:
+        ret m
+    else:
+        ret m == 1 and not _sim_forced ? 0 : m
+    end
+end
+
+func _real_board(): bool:
+    ret _board_arch() and (_os_gpio_has_chip() or _os_gpio_present())
 end
 
 func _pick(r: int, m: int): int:
     if r == 0:
         ret 2
     end
-    if r == 1 and m == 0:
+    if r == 1 and m == 0 and not _real_board():
         ret 1
     end
     if not SALAM_FREESTANDING:
@@ -220,7 +233,7 @@ func _gpio_use(): int:
         ret 2
     else:
         if _gpio_be == 0:
-            m := _wanted(_gpio_explicit or _os_env("SALAM_GPIO_CHIP") != "")
+            m := _wanted(_os_gpio_has_chip())
             if m == 1:
                 _gpio_be = 1
             else:
@@ -684,7 +697,6 @@ pub func SetGpioChip(name: str): bool:
         ret false
     else:
         _os_gpio_reset()
-        _gpio_explicit = true
         if not _sim_forced:
             _gpio_be = 0
         end
@@ -1040,12 +1052,11 @@ pub func SpiOpen(bus: int, cs: int, mode: int, speed_hz: int, bits: int): int:
     if SALAM_FREESTANDING:
         ret -1
     else:
-        m := _wanted(true)
+        m := _wanted_device()
         mut fd := -1
         if m != 1:
             fd = _os_spi_open(bus, cs, mode & 3, speed_hz, bits)
-            if fd < 0 and (fd != -1 or m != 0):
-                _os_say(_err)
+            if _pick(fd >= 0 ? 0 : -fd, m) == 3:
                 ret -1
             end
         end
@@ -1096,7 +1107,7 @@ pub func PwmOpen(chip: int, channel: int): int:
         ret -1
     else:
         key := _pwm_key(chip, channel)
-        m := _wanted(true)
+        m := _wanted_device()
         mut b := 1
         if m != 1:
             b = _pick(_os_pwm_open(chip, channel), m)

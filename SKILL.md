@@ -2159,6 +2159,7 @@ SubscribeReplier` with `NextMsg(nc, sub, ms)`, `Unsubscribe AutoUnsubscribe`,
   **`audio.au`**: `OpenAU SaveAU EncodeAU EncodeAUEncoding DecodeAU ProbeAU ReadHeader`. A 24-byte big-endian header; 8-bit is signed here too.
   **`audio.flac`**: `OpenFLAC SaveFLAC SaveFLACLevel EncodeFLAC EncodeFLACLevel DecodeFLAC ProbeFLAC ReadStreamInfo ReadFrameHeader Blocks VerifyFLAC CRC8 CRC16`. Real lossless compression both ways; the decoder handles constant, verbatim, fixed and LPC subframes and all four channel assignments. `FreeStreamInfo` releases the MD5.
   **`audio.mp3`**: `ParseHeader FindSync CountFrames Headers FrameAt SeekToSecond ReadVbrInfo ProbeMP3 AudioStart IsMP3`. Frame and VBR-header parsing only; **mp3 audio decoding is not implemented**, and `codec.CanDecode(FormatMP3)` says so.
+  **`audio.opus`**: `NewDecoder(rate, channels)` then `Decode(p, n, ok) DecodeLost(samples) DecodeFEC(p, n, samples, ok) LastSamples FinalRange Reset Free`, plus `ParsePacket IsSupported`. Opus packets to interleaved `Vector<i16>` at 8 to 48 kHz; pure Salam, every target. Decoding only, and packets only (no Ogg files).
   **`audio.tag`**: `ReadTags ReadTagsFile FreeTags WriteID3v1 WriteID3v2 ReadID3v1 ReadID3v2 ReadVorbisComment WriteVorbisComment ReadFlacTags StripTags AudioStart AudioEnd`. ID3v1, ID3v2.2-2.4 in all four encodings, Vorbis comments and cover art; text always comes back UTF-8. Every string is owned, so call `FreeTags`.
   **`audio.music`**: `NoteToFreq FreqToNote NoteName ParseNote Scale ScaleNotes Chord ChordNotes Transpose Interval Cents JustRatio PythagoreanRatio BeatSeconds`. Persian modes are in **cents**, not semitones: `Dastgah DastgahFreqs NoteToFreqCents KoronCents SoriCents`, because a dastgah does not fall on the twelve-tone grid.
   **`audio.synth`**: `Tone ToneEnvelope Chord NewOsc OscNext WaveValue ADSRAt ADSRTotal NoiseWhite NoisePink NoiseBrown FMTone Additive KarplusStrong NoteAt RenderNotes`.
@@ -3904,7 +3905,8 @@ Common packages: `str` `رشته`, `math` `ریاضی`, `os` `سیستم عام�
 `term` `پایانه`, `cli` `خط فرمان`, `audio` `صدا`, `audio/wav` `ویو`
 (imported as `صدا.ویو`), `audio/dsp` `پردازش سیگنال` (imported as
 `صدا.پردازش سیگنال`), `audio/codec` `کدک` (imported as `صدا.کدک`),
-`audio/flac` `فلاک`, `audio/mp3` `ام‌پی‌تری`, `audio/aiff` `ایف`,
+`audio/flac` `فلاک`, `audio/mp3` `ام‌پی‌تری`, `audio/opus` `اوپوس`,
+`audio/aiff` `ایف`,
 `audio/au` `ای‌یو`, `audio/tag` `برچسب صدا`, `audio/music` `موسیقی`,
 `audio/synth` `صداساز`, `audio/midi` `میدی` (each imported under `صدا.`).
 

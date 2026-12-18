@@ -1,5 +1,7 @@
 # Testing Salam programs
 
+Most of this page needs a release newer than 0.7.6 (`salam version` prints yours).
+
 `salam test` discovers and runs test files. It needs no configuration: point it
 at a directory (the default is the current one) and it walks it recursively.
 
@@ -135,11 +137,13 @@ end
 ```
 
 - A function with the test shape (a `test_` or `bench_` name, no parameters
-  and no result; `throw` is allowed) is not reported as unused (E066) by
+  and no result; `throw` is allowed, or a `fuzz_` name with one `str`
+  parameter, see [Fuzz tests](#fuzz-tests-fuzz_-functions)) is not reported
+  as unused (E066) by
   `salam build`, `salam run`, `salam check` or the editor. Helpers that only
   tests call are not reported either. The same goes for `setup` and
   `teardown` (Persian `آماده سازی`, `پاک سازی`) with no parameters and no
-  result.
+  result, when the program has at least one test or benchmark.
 - `main` never calls the tests, so the native and C backends leave them, and
   code that only they reach, out of the executable.
 - `salam test app.salam` runs them: it compiles a copy of the file in which
@@ -223,9 +227,11 @@ FAIL drift/lines.salam: 1 check(s) failed (40.2ms)
 `salam test --update` rewrites what the program produced into the golden files
 instead of failing: every `.out` and `.err` file that differs, and the
 `// EXPECT:` lines of a program that has them, one line of output per comment,
-in the place of the old ones. Each file it changes is listed with `updated`.
-Unit test processes run with `SALAM_TEST_UPDATE=1` in their environment, so a
-test can rewrite its own golden files. Read the diff before you commit it.
+in the place of the old ones. A program that times out or ends with the wrong
+exit code is not updated, because its output may be cut short. Each file that
+changes is listed with `updated`. Unit test processes run with
+`SALAM_TEST_UPDATE=1` in their environment, so a test can rewrite its own golden
+files. Read the diff before you commit it.
 
 ## Options
 
@@ -248,6 +254,8 @@ test can rewrite its own golden files. Read the diff before you commit it.
 | `--verbose` | Also print the `=== RUN` and `--- PASS` lines and the output of passing tests and programs |
 | `--bench` | Run the `bench_` functions instead of the tests and print `ns/op` for each (see Benchmarks) |
 | `--benchtime=DURATION` | With `--bench`, run each benchmark for about this long (`2s`, `500ms`, `1.5s`; default `100ms`) |
+| `--fuzz=NAME` | Fuzz the one `fuzz_` function whose name matches `NAME` (same patterns as `--run`) with generated inputs (see Fuzz tests) |
+| `--fuzztime=DURATION` | With `--fuzz`, stop after about this long (default `10s`) |
 | `--cover` | Count how often each statement line of the included source files runs and print the lines that never did (see Coverage) |
 | `--cover-out=FILE` | With `--cover`, also write an lcov file |
 | `--timeout=MS` | Deadline for each test file: starting the compiler and running the file, in milliseconds (default: no limit) |
@@ -303,7 +311,8 @@ runs `test_x` and, inside it, only the subtests whose name contains `case_1`.
 with a `/` skips only the subtests, never the parent.
 
 `salam test math_test.salam:23` runs the test whose function holds line 23, which
-is what an editor sends for "run the test under the cursor".
+is what an editor sends for "run the test under the cursor". When that line is in
+a `bench_` function, the benchmark runs, as with `--bench`.
 
 Every run remembers its failures, per working directory, in a small file under
 the system temporary directory. `salam test --rerun-failed` runs only those
@@ -344,8 +353,8 @@ PASS: 3 tests in 1 files
 ```
 
 It checks the modification time and size of the files about twice a second, so
-it works the same on every system. Ctrl+C stops it; a round that is running
-stops starting new files.
+it works the same on every system. Ctrl+C stops it, and the tests that are
+running with it.
 
 ## Assertions
 
@@ -609,6 +618,99 @@ visible. `--run=NAME` picks benchmarks by name and
 Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
 (`vm`, `tree`) run the same code much slower.
 
+## Fuzz tests: `fuzz_` functions
+
+A function named `fuzz_...` (Persian: a name whose first word is `فازینگ`) that
+takes one `str` parameter and returns nothing (`throw` is allowed) is a fuzz
+test. It states something that must hold for every input: it must not crash,
+and its assertions must pass.
+
+```salam fragment
+import testing
+
+func fuzz_parse_number(s: str):
+    n := parse_number(s)
+    if n >= 0:
+        testing.AssertEq(parse_number(format_number(n)), n)
+    end
+end
+```
+
+Its inputs are the files of the directory `testdata/fuzz/<name>/` next to the
+test file (`testdata/fuzz/fuzz_parse_number/`), one input per file, read
+as they are. A plain `salam test` runs the function once for each file, as a
+subtest named after the file, so the directory is a set of regression tests:
+
+```text
+=== RUN   fuzz_parse_number
+    === RUN   fuzz_parse_number/1f6f9de91da3f2ab
+        number_test.salam:6: values differ: got 0 want 120
+    --- FAIL: fuzz_parse_number/1f6f9de91da3f2ab
+    === RUN   fuzz_parse_number/digits
+    --- PASS: fuzz_parse_number/digits
+--- FAIL: fuzz_parse_number (0.2ms)
+```
+
+Without the directory the fuzz test runs no input and passes.
+`--run=fuzz_parse_number/digits` runs one file. Files whose name starts with
+`.` and subdirectories are ignored.
+
+`salam test --fuzz=NAME` runs the one fuzz function whose name matches `NAME`
+(the patterns of `--run`; `^fuzz_parse$` when another name contains it) with
+new inputs until `--fuzztime` (default 10 seconds) is up or an input fails.
+More than one match, or none, is an error. It first runs the seed files as they
+are, then inputs built from them by mutation (a byte replaced by a random one,
+an ASCII or Persian character, a zero-width non-joiner, a Persian digit or an
+emoji inserted, a span deleted or repeated, a number or punctuation token
+inserted, two seed files spliced, the end cut off) and fresh ones from the
+property generators (`GenText`, `GenStr`, random bytes). Without seed files
+every input is fresh. The other tests of the file do not run. The run ends
+with a line that counts the inputs:
+
+```text
+=== RUN   fuzz_parse_number
+fuzz fuzz_parse_number: 212044 inputs, 2 seed files, seed 482913007
+--- PASS: fuzz_parse_number (10.0s)
+```
+
+When an input fails an assertion, crashes the program (a panic, an index out
+of range, a fatal signal) or does not return before the run's deadline (the
+fuzz time plus `--timeout`, or plus 60 seconds), the input is written to
+`testdata/fuzz/<name>/<hash>`, where `<hash>` is 16 hex digits computed from
+its bytes, and the run stops with the command that repeats it:
+
+```text
+=== RUN   fuzz_parse_number
+    number_test.salam:6: values differ: got 0 want 120
+    fuzz: the failing input is saved as testdata/fuzz/fuzz_parse_number/1f6f9de91da3f2ab
+    fuzz: rerun it with: salam test number_test.salam --run=fuzz_parse_number/1f6f9de91da3f2ab
+fuzz fuzz_parse_number: 11235 inputs, 2 seed files, seed 482913007
+--- FAIL: fuzz_parse_number (112.4ms)
+```
+
+Commit the file with the fix: from then on a plain `salam test` runs it with
+the other seeds. To repeat a failure, use the printed
+command. `SALAM_TEST_SEED=<n>` with the printed seed generates the same inputs
+again only while the files in the corpus are the same, because they are what
+gets mutated. A fuzz function that calls `testing.Skip` rejects that input: it
+is counted as skipped in the last line and the run goes on.
+`--format=json`, `junit` and `teamcity` report a fuzz test like any other test,
+and `teamcity` adds a `buildStatisticValue` with the number of inputs.
+`testing.Fuzz(name, fn)` (Persian `فازینگ`) is what the runner calls; a test
+can call it too to run a directory of inputs through any function.
+
+Limits:
+
+- An input is a `str`, so it never contains a NUL byte: the generator leaves
+  them out and a seed file is cut at its first NUL. `Vector<u8>` parameters
+  are not supported.
+- The fuzzing is not guided by coverage, and a failing input is saved as
+  found, not minimized.
+- Before each call the input is written to a file the runner reads after a
+  crash, which costs a few microseconds per input.
+- `--fuzz` cannot be combined with `--bench`, `--cover`, `--leaks`,
+  `--count`, `--shuffle`, `--watch`, `--update` or `--rerun-failed`.
+
 ## Golden files: `testing.AssertGolden`
 
 `testing.AssertGolden(name, got)` (Persian `ادعای خروجی مرجع`) compares `got`
@@ -705,6 +807,8 @@ and `--bench` are refused.
 - `1`: at least one test failed, or `--run` matched nothing
 - `2`: the command itself is wrong (a file cannot be read, an unknown
   `--format`, a `FILE:LINE` that no test function holds)
+- `130`: stopped with Ctrl+C (or `SIGTERM`) on Linux and macOS; the running tests
+  are ended and their temporary files removed
 
 ## Reporting
 
@@ -840,7 +944,7 @@ The `Docs` workflow runs it when `docs/*.md` changes on main. `docs/design/`,
 are sketches of syntax that does not exist yet and need a pass to mark them.
 The `books/` folder is archived (see `books/README.md`) and is not compiled.
 
-## Fuzzing
+## Fuzzing the compiler
 
 `sh tools/fuzz/fuzz.sh` is the local entry point of the nightly `Fuzz` workflow:
 

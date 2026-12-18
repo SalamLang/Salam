@@ -1,0 +1,185 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package stun
+
+import mem
+import time
+import sync
+import net.udp
+import net.internal.rawsock
+
+const _MAX_DATAGRAM := 65535
+const _MAX_PAUSE := 60000
+const _MAX_SENDS := 16
+
+@en "Options"
+@fa "گزینه ها"
+pub struct Options:
+    @en "wait_ms"
+    @fa "انتظار نخست"
+    pub wait_ms: int = 500
+    @en "max_sends"
+    @fa "بیشینه ارسال"
+    pub max_sends: int = 7
+    @en "last_wait"
+    @fa "ضریب انتظار آخر"
+    pub last_wait: int = 16
+end
+
+func _is_reply(m: Message, request: Message): bool:
+    if m.class != Class.Success and m.class != Class.Failure:
+        ret false
+    end
+    if m.method != request.method:
+        ret false
+    end
+    repeat request.id.Len() in i:
+        if m.id.Get(i) != request.id.Get(i):
+            ret false
+        end
+    end
+    ret true
+end
+
+func _asks_login(m: Message): bool:
+    code := m.ErrorCode()
+    ret m.class == Class.Failure and not m.Has(MESSAGE_INTEGRITY) and m.Has(REALM) and m.Has(
+        NONCE
+    ) and (code == 401 or code == 438)
+end
+
+func _wait_reply(
+    sock: udp.Socket,
+    from: Address,
+    request: Message,
+    key: Vector<u8>,
+    buf &: Vector<u8>,
+    wait_ms: i64,
+    reply &: Message,
+    forged &: bool
+): bool:
+    deadline := time.MonoMillis() + wait_ms
+    until true:
+        left := deadline - time.MonoMillis()
+        if left <= (0 as i64):
+            ret false
+        end
+        pause := left > (_MAX_PAUSE as i64) ? _MAX_PAUSE : left as int
+        if not rawsock.WaitReadable(rawsock.FromFd(sock.fd), pause):
+            continue
+        end
+        mut host := ""
+        mut port := 0
+        buf.Alloc(_MAX_DATAGRAM)
+        n := udp.ReceiveBytes(sock, buf.data as void*, _MAX_DATAGRAM, host, port)
+        same := n > 0 and port == from.port and host == from.host
+        if host != "":
+            mem.Free(host as void*)
+        end
+        if n < 0:
+            sync.SleepMs(1)
+        end
+        if not same:
+            continue
+        end
+        buf.Alloc(n)
+        mut m := try Decode(buf) catch Message {}
+        if m.id.Len() == 0 or not _is_reply(m, request):
+            m.Free()
+            continue
+        end
+        if key.Len() > 0 and not m.CheckIntegrity(key) and not _asks_login(m):
+            forged = true
+            m.Free()
+            continue
+        end
+        reply = m
+        ret true
+    end
+end
+
+@en "Exchange"
+@fa "تبادل"
+pub func Exchange(
+    sock: udp.Socket,
+    server: Address,
+    request: Message,
+    key: Vector<u8>,
+    fingerprint: bool,
+    options: Options
+): Message throw:
+    if options.wait_ms < 1 or options.max_sends < 1 or options.last_wait < 1:
+        throw Error.New(ErrorKind.InvalidArgument, "the STUN options must be positive")
+    end
+    if options.max_sends > _MAX_SENDS:
+        throw Error.New(ErrorKind.InvalidArgument, "a STUN request is sent at most 16 times")
+    end
+    host := rawsock.ResolveAny(server.host)
+    if host == "":
+        throw Error.New(ErrorKind.NotFound, "the STUN server was not found")
+    end
+    defer mem.Free(host as void*)
+    from := Address { host = host, port = server.port }
+    mut wire := try request.Encode(key, fingerprint)
+    defer wire.Free()
+    mut buf := Vector {} as Vector<u8>
+    defer buf.Free()
+    mut forged := false
+    mut reply := Message {}
+    mut wait := options.wait_ms as i64
+    repeat options.max_sends in i:
+        if udp.SendBytes(sock, host, server.port, wire.data as void*, wire.Len()) != wire.Len():
+            throw Error.New(ErrorKind.Io, "the STUN request could not be sent")
+        end
+        if i == options.max_sends - 1:
+            wait = (options.wait_ms as i64) * (options.last_wait as i64)
+        end
+        if _wait_reply(sock, from, request, key, buf, wait, reply, forged):
+            ret reply
+        end
+        wait *= 2 as i64
+    end
+    if forged:
+        throw Error.New(ErrorKind.PermissionDenied, "every STUN reply failed the integrity check")
+    end
+    throw Error.New(ErrorKind.Timeout, "the STUN server did not answer")
+end
+
+@en "PublicAddress"
+@fa "نشانی عمومی"
+pub func PublicAddress(server: Address, options: Options): Address throw:
+    sock := udp.OpenFor(server.host)
+    if not udp.Ok(sock):
+        throw Error.New(ErrorKind.Unavailable, "no UDP socket could be opened")
+    end
+    defer udp.Close(sock)
+    mut request := NewRequest(BINDING)
+    defer request.Free()
+    mut reply := try Exchange(
+        sock, server, request, Vector {} as Vector<u8>, true, options
+    )
+    defer reply.Free()
+    if reply.class == Class.Failure:
+        throw Error.New(
+            ErrorKind.Unavailable, "the STUN server refused with error " + reply.ErrorCode()
+        )
+    end
+    mut unknown := reply.UnknownRequired()
+    understood := unknown.IsEmpty()
+    unknown.Free()
+    if not understood:
+        throw Error.New(ErrorKind.Unsupported, "the STUN reply needs an unknown attribute")
+    end
+    ret try reply.MappedAddress()
+end

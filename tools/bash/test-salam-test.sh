@@ -81,6 +81,15 @@ cat "$work/crash.tsv"
 "$salam" test crash --count=3 --report="$work/crash3.tsv" >/dev/null 2>&1
 printf 'crash count report: '
 cat "$work/crash3.tsv"
+mkdir repeat
+{
+    printf 'func test_bad():\n    testing.AssertEqInt(1, 2)\nend\nfunc test_ok():\n    testing.AssertEqInt(1, 1)\nend\n'
+    printf 'func test_skip() throw:\n    try testing.Skip("later")\nend\n'
+} >repeat/repeat_test.salam
+step test repeat --count=3
+"$salam" test repeat --count=3 --format=json --report="$work/repeat.tsv" >/dev/null 2>&1
+printf 'repeat report: '
+cat "$work/repeat.tsv"
 mkdir panics
 {
     printf 'func test_pop():\n    testing.ExpectPanic()\n    mut v := Vector {} as Vector<int>\n    defer v.Free()\n    testing.AssertEqInt(v.Pop(), 0)\nend\n'
@@ -209,6 +218,14 @@ step test drift --update
 echo "== drift files"
 cat drift/lines.out drift/expect.test.salam
 step test drift
+mkdir nodrift
+printf 'import io\nimport time\n\nfunc main:\n    println "part"\n    io.Flush()\n    time.Sleep(60000)\nend\n' >nodrift/slow.salam
+printf 'part\nrest\n' >nodrift/slow.out
+printf '2\n' >nodrift/slow.timeout
+printf '// EXPECT: whole\nfunc main: int:\n    println "half"\n    ret 4\nend\n' >nodrift/exit.test.salam
+step test nodrift --update
+echo "== nodrift files"
+cat nodrift/slow.out nodrift/exit.test.salam
 mkdir bench
 {
     printf 'func bench_add():\n    mut s := 0\n    repeat 50 in i:\n        s += i\n    end\n'
@@ -218,10 +235,60 @@ step test bench
 stepb test bench --bench
 stepb test bench --bench --run=nothing_like_this
 stepb test bench --bench --benchtime=20ms --count=2
+stepb test bench/add_test.salam:2
 step test bench --bench --benchtime=soon
 mkdir prop
 printf 'func test_prop():\n    testing.Property("always false", 20, (_k: int):\n        ret testing.GenInt(0, 9) > 100\n    end)\nend\n' >prop/prop_test.salam
 step test prop
+mkdir -p fuzz/testdata/fuzz/fuzz_len
+{
+    printf 'func test_plain():\n    testing.AssertTrue(true)\nend\n\n'
+    printf 'func fuzz_len(s: str):\n    testing.AssertTrue(s.Len() < 12)\nend\n'
+} >fuzz/len_test.salam
+printf 'abc' >fuzz/testdata/fuzz/fuzz_len/short
+printf 'func fuzz_pop(s: str):\n    mut v := Vector {} as Vector<int>\n    defer v.Free()\n    if s.Len() > 3:\n        _x := v.Pop()\n    end\nend\n' >fuzz/pop_test.salam
+step test fuzz
+step test fuzz/len_test.salam --verbose
+export SALAM_TEST_SEED=42
+step test fuzz --fuzz=fuzz_len --fuzztime=60s
+step test fuzz/len_test.salam --verbose
+step test fuzz/len_test.salam --run=fuzz_len/short
+step test fuzz/len_test.salam --format=json
+step test fuzz/len_test.salam --backend=vm
+step test fuzz --fuzz=fuzz_pop --fuzztime=60s
+step test fuzz/pop_test.salam
+step test fuzz --fuzz=fuzz_pop --fuzztime=60s --backend=vm
+ls fuzz/testdata/fuzz/fuzz_pop
+step test fuzz --fuzz=fuzz_
+step test fuzz --fuzz=nothing_like_this
+step test fuzz --fuzz=fuzz_len --bench
+step test fuzz --fuzztime=soon
+step test fuzz --fuzztime=9999999999999999m
+mkdir fuzzmain
+cat >fuzzmain/app.salam <<'EOT'
+import testing
+
+func fuzz_any(s: str):
+    testing.AssertTrue(s.Len() >= 0)
+end
+
+func fuzz_parts(v: str[]):
+    println v.Len()
+end
+
+func main:
+    fuzz_parts(["a"])
+end
+EOT
+echo 1 >fuzzmain/app.out
+step test fuzzmain/app.salam
+step test fuzzmain/app.salam --fuzz=fuzz_any --fuzztime=10ms
+rm fuzzmain/app.out
+export SALAM_TEST_SEED=9223372036854775807
+"$salam" test fuzzmain/app.salam --fuzz=fuzz_any --fuzztime=0.12345678901234s --verbose >"$work/out.txt" 2>&1
+echo "exit $?"
+grep -o 'seed .*' "$work/out.txt"
+unset SALAM_TEST_SEED
 mkdir cover
 cat >cover/calc.salam <<'EOT'
 pub func clamp(x: int, lo: int, hi: int): int:
@@ -337,9 +404,51 @@ cat >bench/جمع_test.salam <<'EOT'
 پایان
 EOT
 stepb test bench --bench
+mkdir -p fuzz/testdata/fuzz/فازینگ\ طول
+cat >fuzz/طول_test.salam <<'EOT'
+// زبان: فارسی
+تابع فازینگ طول(م: رشته):
+    آزمایش.ادعای درستی(م.طول() کوچکتر 12)
+پایان
+EOT
+printf 'سلام' >'fuzz/testdata/fuzz/فازینگ طول/سلام'
+step test fuzz --verbose
+export SALAM_TEST_SEED=42
+step test fuzz '--fuzz=فازینگ طول' --fuzztime=60s
+unset SALAM_TEST_SEED
+ls 'fuzz/testdata/fuzz/فازینگ طول'
+step test fuzz
 cd "$work" || exit 1
 mkdir empty
 step test empty
+echo "== empty reports on standard output"
+"$salam" test empty --format=json 2>/dev/null
+"$salam" test empty --format=junit 2>/dev/null
+"$salam" test --rerun-failed --format=junit 2>/dev/null
+mkdir hang "$work/hangtmp"
+cat >hang/hang_test.salam <<'EOT'
+import os
+import str
+import time
+
+func test_hang():
+    _w := os.WriteFile("hang.pid", str.FromInt(os.Pid() as i64))
+    time.Sleep(60000)
+end
+EOT
+TMPDIR="$work/hangtmp" "$salam" test hang >"$work/out.txt" 2>&1 &
+runner=$!
+tries=0
+while [ ! -s hang.pid ] && [ "$tries" -lt 600 ]; do
+    sleep 0.2
+    tries=$((tries + 1))
+done
+kill -TERM "$runner"
+wait "$runner"
+echo "== stopped run: exit $?"
+cat "$work/out.txt"
+kill -0 "$(cat hang.pid)" 2>/dev/null && echo "the test is still running"
+ls "$work/hangtmp"
 mkdir inc
 cat >inc/_checks.salam <<'EOT'
 package checks
@@ -365,3 +474,11 @@ func test_helper_file():
 end
 EOT
 step test inc
+mkdir want
+printf '// EXPECT-CODE: E060\nfunc main:\n    unused := 1\nend\n' >want/code_test.salam
+printf '// EXPECT-EXIT: 2\nfunc main:\n    ret 3\nend\n' >want/exit_test.salam
+step test want
+echo "== test --help"
+"$salam" test --help >"$work/out.txt" 2>&1
+echo "exit $?"
+head -n 1 "$work/out.txt"

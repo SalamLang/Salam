@@ -1,0 +1,158 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package opus
+
+func _add(a: int, b: int): int:
+    ret ((a as u32) + (b as u32)) as int
+end
+
+func _sub(a: int, b: int): int:
+    ret ((a as u32) - (b as u32)) as int
+end
+
+func _shl(a: int, n: int): int:
+    ret ((a as u32) << n) as int
+end
+
+func _wrap_mul(a: int, b: int): int:
+    ret ((a as u32) * (b as u32)) as int
+end
+
+func _round_shift(a: int, n: int): int:
+    if n == 1:
+        ret (a >> 1) + (a & 1)
+    end
+    ret ((a >> (n - 1)) + 1) >> 1
+end
+
+func _mulwb(a: int, b: int): int:
+    ret (a >> 16) * b + (((a & 65535) * b) >> 16)
+end
+
+func _macwb(sum: int, a: int, b: int): int:
+    ret _add(sum, (a >> 16) * b + (((a & 65535) * b) >> 16))
+end
+
+func _mulww(a: int, b: int): int:
+    ret _add(_mulwb(a, _short(b)), _wrap_mul(a, _round_shift(b, 16)))
+end
+
+func _high_mul(a: int, b: int): int:
+    ret (((a as i64) * (b as i64)) >> 32) as int
+end
+
+func _sat16(v: int): int:
+    if v > 32767:
+        ret 32767
+    end
+    ret v < -32768 ? -32768 : v
+end
+
+func _add_sat(a: int, b: int): int:
+    s := _add(a, b)
+    if a >= 0 and b >= 0 and s < 0:
+        ret 2147483647
+    end
+    if a < 0 and b < 0 and s >= 0:
+        ret -2147483647 - 1
+    end
+    ret s
+end
+
+func _shl_sat(a: int, n: int): int:
+    hi := 2147483647 >> n
+    ret _shl(_iclamp(a, -hi - 1, hi), n)
+end
+
+func _clz(v: int): int:
+    ret 32 - _ilog(v as u32)
+end
+
+func _rand(seed: int): int:
+    ret (((seed as u32) * (196314165 as u32)) + (907633515 as u32)) as int
+end
+
+func _sqrt_approx(x: int): int:
+    if x <= 0:
+        ret 0
+    end
+    lz := _clz(x)
+    frac := lz <= 24 ? (x >> (24 - lz)) & 127 : _shl(x, lz - 24) & 127
+    y := ((lz & 1) != 0 ? 32768 : 46214) >> (lz >> 1)
+    ret _macwb(y, y, 213 * frac)
+end
+
+func _shift_result(v: int, n: int): int:
+    if n <= 0:
+        ret _shl_sat(v, -n)
+    end
+    ret n < 32 ? v >> n : 0
+end
+
+func _divide(a: int, b: int, q: int): int:
+    ah := _clz(_iabs(a)) - 1
+    bh := _clz(_iabs(b)) - 1
+    an := _shl(a, ah)
+    bn := _shl(b, bh)
+    inv := 536870911 / (bn >> 16)
+    r := _mulwb(an, inv)
+    rest := _sub(an, _shl(_high_mul(bn, r), 3))
+    ret _shift_result(_macwb(r, rest, inv), 29 + ah - bh - q)
+end
+
+func _inverse(b: int, q: int): int:
+    bh := _clz(_iabs(b)) - 1
+    bn := _shl(b, bh)
+    inv := 536870911 / (bn >> 16)
+    err := _shl(536870912 - _mulwb(bn, inv), 3)
+    r := _add(_shl(inv, 16), _mulww(err, inv))
+    ret _shift_result(r, 61 - bh - q)
+end
+
+func _log_to_linear(v: int): int:
+    if v < 0:
+        ret 0
+    end
+    if v >= 3967:
+        ret 2147483647
+    end
+    base := 1 << (v >> 7)
+    frac := v & 127
+    curve := _macwb(frac, frac * (128 - frac), -174)
+    if v < 2048:
+        ret base + ((base * curve) >> 7)
+    end
+    ret base + (base >> 7) * curve
+end
+
+func _energy_shift(x: int*, at: int, n: int, shift: int): u32:
+    mut sum := 0 as u32
+    mut i := 0
+    until i < n - 1:
+        a := x[at + i]
+        b := x[at + i + 1]
+        sum += (((a * a) as u32) + ((b * b) as u32)) >> shift
+        i += 2
+    end
+    if i < n:
+        sum += ((x[at + i] * x[at + i]) as u32) >> shift
+    end
+    ret sum
+end
+
+func _energy_scale(x: int*, at: int, n: int): int:
+    first := _ilog(n as u32) - 1
+    e := _energy_shift(x, at, n, first) + (n as u32)
+    ret _imax(0, first + 3 - _clz(e as int))
+end

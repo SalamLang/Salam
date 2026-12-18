@@ -512,7 +512,7 @@ func _wpd_stream(r &: compress.BitReader, width: int, height: int, px &: Vector<
     ret true
 end
 
-func _wpd_vp8l(p: void*, n: int, ok &: bool): Image:
+func _wpd_vp8l(p: void*, n: int, limit: int, ok &: bool): Image:
     ok = false
     mut r := compress.NewBitReader(p, n)
     if compress.BitReadBits(r, 8) != 47:
@@ -521,7 +521,7 @@ func _wpd_vp8l(p: void*, n: int, ok &: bool): Image:
     width := compress.BitReadBits(r, 14) + 1
     height := compress.BitReadBits(r, 14) + 1
     _ := compress.BitReadBit(r)
-    if compress.BitReadBits(r, 3) != 0:
+    if compress.BitReadBits(r, 3) != 0 or not _fits(width, height, limit):
         ret New(0, 0)
     end
     mut px := Vector {} as Vector<i64>
@@ -530,6 +530,10 @@ func _wpd_vp8l(p: void*, n: int, ok &: bool): Image:
         ret New(0, 0)
     end
     img := New(width, height)
+    if img.pixels == null:
+        px.Free()
+        ret New(0, 0)
+    end
     bp := img.pixels as u8*
     repeat width * height in i:
         v := px.Get(i)
@@ -557,7 +561,7 @@ func _wpd_tag(bp: u8*, at: int, a: int, b: int, c: int, d: int): bool:
         bp[at + 3] as int == d
 end
 
-func _wpd_chunks(p: void*, start: int, stop: int, ok &: bool): Image:
+func _wpd_chunks(p: void*, start: int, stop: int, inner: bool, limit: int, ok &: bool): Image:
     ok = false
     bp := p as u8*
     mut alpha_at := -1
@@ -572,12 +576,12 @@ func _wpd_chunks(p: void*, start: int, stop: int, ok &: bool): Image:
             ret New(0, 0)
         end
         if _wpd_tag(bp, at, 86, 80, 56, 76):
-            ret _wpd_vp8l(((p as i64) + (body as i64)) as void*, size, ok)
+            ret _wpd_vp8l(((p as i64) + (body as i64)) as void*, size, limit, ok)
         end
         if _wpd_tag(bp, at, 86, 80, 56, 88) and size >= 10:
             canvas_w = _wpd_u24(bp, body + 4) + 1
             canvas_h = _wpd_u24(bp, body + 7) + 1
-            if (canvas_w as i64) * (canvas_h as i64) > (268435456 as i64):
+            if not _fits(canvas_w, canvas_h, limit):
                 ret New(0, 0)
             end
         end
@@ -586,7 +590,7 @@ func _wpd_chunks(p: void*, start: int, stop: int, ok &: bool): Image:
             alpha_size = size
         end
         if _wpd_tag(bp, at, 86, 80, 56, 32):
-            mut img := _vp8_frame(bp, body, size, ok)
+            mut img := _vp8_frame(bp, body, size, limit, ok)
             if ok and alpha_at >= 0 and not _vp8_alpha(
                 img, ((p as i64) + (alpha_at as i64)) as void*, alpha_size
             ):
@@ -596,10 +600,10 @@ func _wpd_chunks(p: void*, start: int, stop: int, ok &: bool): Image:
             end
             ret img
         end
-        if _wpd_tag(bp, at, 65, 78, 77, 70) and size >= 16:
+        if _wpd_tag(bp, at, 65, 78, 77, 70) and size >= 16 and not inner:
             fx := _wpd_u24(bp, body) * 2
             fy := _wpd_u24(bp, body + 3) * 2
-            mut frame := _wpd_chunks(p, body + 16, body + size, ok)
+            mut frame := _wpd_chunks(p, body + 16, body + size, true, limit, ok)
             if not ok:
                 ret New(0, 0)
             end
@@ -613,6 +617,11 @@ func _wpd_chunks(p: void*, start: int, stop: int, ok &: bool): Image:
                 ret New(0, 0)
             end
             canvas := New(canvas_w, canvas_h)
+            if canvas.pixels == null:
+                ok = false
+                Free(frame)
+                ret New(0, 0)
+            end
             dst := canvas.pixels as u8*
             src := frame.pixels as u8*
             repeat frame.height in y:
@@ -628,12 +637,16 @@ func _wpd_chunks(p: void*, start: int, stop: int, ok &: bool): Image:
     ret New(0, 0)
 end
 
-@en "DecodeWebP"
-@fa "کدگشایی وب‌پی"
-pub func DecodeWebP(p: void*, n: int, ok &: bool): Image:
+func _wpd_decode(p: void*, n: int, limit: int, ok &: bool): Image:
     ok = false
     if not IsWebP(p, n):
         ret New(0, 0)
     end
-    ret _wpd_chunks(p, 12, n, ok)
+    ret _wpd_chunks(p, 12, n, false, limit, ok)
+end
+
+@en "DecodeWebP"
+@fa "کدگشایی وب‌پی"
+pub func DecodeWebP(p: void*, n: int, ok &: bool): Image:
+    ret _wpd_decode(p, n, _READ_PIXELS, ok)
 end

@@ -1,0 +1,267 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import compress
+import image
+
+mut passed := 0
+
+func check(name: str, good: bool):
+    if good:
+        passed++
+    else:
+        println "FAILED", name
+    end
+end
+
+func picture(): image.Image:
+    mut img := image.New(16, 12)
+    repeat 12 in y:
+        repeat 16 in x:
+            image.SetPixel(img, x, y, image.RGB(x * 16, y * 20, x >= 8 ? 200 : 40))
+        end
+    end
+    ret img
+end
+
+func put(b: compress.ByteBuf, at: int, v: int):
+    raw := b.data as u8*
+    raw[at] = (v & 255) as u8
+end
+
+func put16(b: compress.ByteBuf, at: int, v: int):
+    put(b, at, v)
+    put(b, at + 1, v >> 8)
+end
+
+func find(b: compress.ByteBuf, first: int, second: int): int:
+    mut at := 0
+    until at + 1 < compress.BufLen(b):
+        if compress.BufGet(b, at) == first and compress.BufGet(b, at + 1) == second:
+            ret at
+        end
+        at++
+    end
+    ret -1
+end
+
+func seal(b: compress.ByteBuf, at: int, size: int):
+    crc := compress.CRC32(((b.data as i64) + ((at + 4) as i64)) as void*, size + 4)
+    repeat 4 in i:
+        put(b, at + 8 + size + i, (crc >> (24 - i * 8)) as int)
+    end
+end
+
+func widen(b: compress.ByteBuf, format: int):
+    side := 16383
+    if format == image.FormatPNG:
+        put(b, 18, side >> 8)
+        put(b, 19, side)
+        put(b, 22, side >> 8)
+        put(b, 23, side)
+        seal(b, 8, 13)
+    else format == image.FormatBMP:
+        put16(b, 18, side)
+        put16(b, 22, side)
+    else format == image.FormatGIF:
+        put16(b, 6, side)
+        put16(b, 8, side)
+    else format == image.FormatJPEG:
+        at := find(b, 0xff, 0xc0)
+        put(b, at + 5, side >> 8)
+        put(b, at + 6, side)
+        put(b, at + 7, side >> 8)
+        put(b, at + 8, side)
+    else compress.BufGet(b, 15) == 76:
+        bits := (side - 1) | ((side - 1) << 14)
+        repeat 4 in i:
+            put(b, 21 + i, bits >> (i * 8))
+        end
+    else:
+        put16(b, 26, side)
+        put16(b, 28, side)
+    end
+end
+
+func read(b: compress.ByteBuf, most: int, ok &: bool): image.Image:
+    ret image.DecodeOptions(b.data, b.len, image.ReadOptions { max_pixels = most }, ok)
+end
+
+func refused(b: compress.ByteBuf, most: int): bool:
+    mut ok := true
+    mut img := read(b, most, ok)
+    empty := image.IsEmpty(img) and img.width == 0 and img.height == 0
+    image.Free(img)
+    ret not ok and empty
+end
+
+func limits(name: str, format: int, buf &: compress.ByteBuf):
+    mut ok := false
+    mut plain := image.Decode(buf.data, buf.len, ok)
+    check(name + " plain", ok and plain.width == 16 and plain.height == 12)
+    mut exact := read(buf, 192, ok)
+    check(name + " exact", ok and image.MeanAbsError(plain, exact) == 0.0 and exact.width == 16)
+    check(name + " one less", refused(buf, 191))
+    check(name + " nothing", refused(buf, 0) and refused(buf, -1))
+    image.Free(plain)
+    image.Free(exact)
+    widen(buf, format)
+    check(name + " wide", refused(buf, 1000000))
+    compress.BufFree(buf)
+end
+
+func gif_frame(img: image.Image):
+    mut b := image.EncodeGIF(img)
+    mut at := 13
+    until compress.BufGet(b, at) != 44 or compress.BufGet(b, at + 5) != 16 or compress.BufGet(b, at + 7) != 12:
+        at++
+    end
+    put16(b, at + 5, 65535)
+    put16(b, at + 7, 65535)
+    check("gif frame", refused(b, 1000000))
+    mut ok := true
+    mut out := image.Decode(b.data, b.len, ok)
+    check("gif frame plain", not ok)
+    image.Free(out)
+    compress.BufFree(b)
+end
+
+func short_bmp(img: image.Image):
+    mut b := image.EncodeBMP(img)
+    mut ok := false
+    mut whole := image.DecodeBMP(b.data, b.len, ok)
+    check("bmp whole", ok)
+    image.Free(whole)
+    mut cut := image.DecodeBMP(b.data, b.len - 1, ok)
+    check("bmp one byte short", not ok and image.IsEmpty(cut))
+    image.Free(cut)
+    widen(b, image.FormatBMP)
+    mut wide := image.DecodeBMP(b.data, b.len, ok)
+    check("bmp short for its size", not ok and image.IsEmpty(wide))
+    image.Free(wide)
+    compress.BufFree(b)
+end
+
+func chunk(out &: compress.ByteBuf, name: str, body: compress.ByteBuf):
+    at := compress.BufLen(out)
+    compress.BufPushU32(out, body.len)
+    raw := name as u8*
+    repeat 4 in i:
+        compress.BufPush(out, raw[i] as int)
+    end
+    compress.BufPushBuf(out, body)
+    compress.BufPushU32(out, 0)
+    seal(out, at, body.len)
+end
+
+func png(side: int, depth: int, bytes: int): compress.ByteBuf:
+    mut out := compress.NewByteBuf()
+    each x in [137, 80, 78, 71, 13, 10, 26, 10]:
+        compress.BufPush(out, x)
+    end
+    mut head := compress.NewByteBuf()
+    compress.BufPushU32(head, side)
+    compress.BufPushU32(head, side)
+    each x in [depth, 6, 0, 0, 0]:
+        compress.BufPush(head, x)
+    end
+    chunk(out, "IHDR", head)
+    mut raw := compress.NewByteBuf()
+    repeat bytes:
+        compress.BufPush(raw, 0)
+    end
+    mut packed := compress.RawDeflate(raw.data, raw.len)
+    mut data := compress.NewByteBuf()
+    compress.BufPush(data, 0x78)
+    compress.BufPush(data, 0x9c)
+    compress.BufPushBuf(data, packed)
+    compress.BufPushU32(data, compress.Adler32(raw.data, raw.len) as int)
+    chunk(out, "IDAT", data)
+    none := compress.NewByteBuf()
+    chunk(out, "IEND", none)
+    compress.BufFree(head)
+    compress.BufFree(raw)
+    compress.BufFree(packed)
+    compress.BufFree(data)
+    ret out
+end
+
+func png_read(side: int, depth: int, bytes: int): bool:
+    mut b := png(side, depth, bytes)
+    mut ok := false
+    mut img := image.DecodePNG(b.data, b.len, ok)
+    good := ok and img.width == side
+    image.Free(img)
+    compress.BufFree(b)
+    ret good
+end
+
+func nested():
+    mut img := picture()
+    mut plain := image.EncodeWebP(img)
+    mut ok := false
+    repeat 2 in deep:
+        inner := compress.BufLen(plain) - 12
+        mut b := compress.NewByteBuf()
+        each x in [82, 73, 70, 70, 0, 0, 0, 0, 87, 69, 66, 80, 65, 78, 77, 70]:
+            compress.BufPush(b, x)
+        end
+        repeat 4 in i:
+            compress.BufPush(b, ((inner + 16) >> (i * 8)) & 255)
+        end
+        repeat 16:
+            compress.BufPush(b, 0)
+        end
+        repeat inner in i:
+            compress.BufPush(b, compress.BufGet(plain, 12 + i))
+        end
+        mut out := image.DecodeWebP(b.data, b.len, ok)
+        check("webp frame", deep == 0 ? ok and out.width == 16 : not ok and image.IsEmpty(out))
+        image.Free(out)
+        compress.BufFree(plain)
+        plain = b
+    end
+    compress.BufFree(plain)
+    image.Free(img)
+end
+
+func main:
+    mut img := picture()
+    mut a := image.EncodePNG(img)
+    limits("png", image.FormatPNG, a)
+    mut b := image.EncodeBMP(img)
+    limits("bmp", image.FormatBMP, b)
+    mut c := image.EncodeJPEG(img, 90)
+    limits("jpeg", image.FormatJPEG, c)
+    mut d := image.EncodeGIF(img)
+    limits("gif", image.FormatGIF, d)
+    mut e := image.EncodeWebP(img)
+    limits("webp lossless", image.FormatWebP, e)
+    mut f := image.EncodeWebPQuality(img, 60)
+    limits("webp lossy", image.FormatWebP, f)
+    gif_frame(img)
+    short_bmp(img)
+    image.Free(img)
+    check("png exact data", png_read(4, 8, 68))
+    check("png a little more data", png_read(4, 8, 100))
+    check("png far too much data", not png_read(4, 8, 400000))
+    check("png wide and deep", not png_read(16384, 16, 40))
+    nested()
+    mut ok := true
+    mut none := image.OpenOptions("no_such_picture.png", image.ReadOptions { max_pixels = 10 }, ok)
+    check("no file", not ok and image.IsEmpty(none))
+    image.Free(none)
+    println passed, "checks passed"
+end

@@ -204,7 +204,7 @@ end
 ```
 
 - A handler's result is a type of `outputs/`, a `Vector` or `api.Page` of
-  one, a scalar (`str`, `int`, `bool`), `api.File`, or nothing (E363). A model
+  one, a scalar (`str`, `int`, `bool`), `api.FileResponse`, or nothing (E363). A model
   is never a result, so a stored field such as `password_hash` cannot reach a
   client by mistake.
 - `as` turns a model into an output by copying the fields of the same name:
@@ -963,9 +963,16 @@ formats = ["json", "msgpack", "form"]
 - An input field of type `api.Upload` takes a file of a multipart body:
   `name`, `type`, `size` and its bytes. `[api] upload_limit` caps one file;
   a file over it is a field error `too_large`.
-- A result of type `api.File` (a path or bytes, a content type and a download
-  name) is sent as a file, with `Range`, `ETag` and 304, through the existing
-  `http.File`.
+- A handler whose result type is `api.FileResponse` answers with a file:
+  `ret try api.File("data/report.csv")`. `File` is the built-in file type of
+  the language, so the result type has the longer name. The value holds a path,
+  a content type (empty means the type of the filename) and a download name.
+  A missing file is the normal 404 answer. `api.FileIn(dir, name)` takes a name
+  that came from the client and keeps it inside the folder. The file is sent
+  with `Range`, `ETag` and 304, and from its compressed copy when one exists.
+  The OpenAPI document lists it as a binary answer, the generated clients leave
+  the route out, and an `rpc/` method cannot return it (E363). Bytes made in
+  memory are sent with `req.Raw()`.
 
 ### gRPC and JSON-RPC: `rpc/`
 
@@ -1339,15 +1346,32 @@ api.Invalid(code: str): Error
 api.With(e: Error, name: str, value: str): Error
 api.StatusOf(e: Error): int
 api.MountPublic(r &: router.Router, dir: str)
+api.RoutePublic(prefix: str, fn: i64)
+api.SendPublic(req: api.Request)
+api.File(path: str): api.FileResponse throw
+api.FileIn(dir: str, path: str): api.FileResponse throw
+api.SendFile(req: api.Request, f: api.FileResponse)
 ```
 
 - When the project has `public/`, the generated registration ends with
   `api.MountPublic(r, "public")` instead of `router.SetFallback(r,
   api.NotFound)`. A GET or HEAD that no route takes is answered from the
-  folder (a folder answers with its `index.html`), and anything else is
-  `api.NotFound`. Names that start with `.`, `..`, `\`, `:` and `%00` are
+  folder at `/`, without `[api] prefix`, so a route always wins over a file. A
+  folder answers with its `index.html` and is never listed; without the last
+  slash it redirects (308). Anything else is `api.NotFound`. Names that start with `.`, `..`, `\`, `:` and `%00` are
   refused, and the file must stay inside the folder after links are
   followed. `public/` is read from the working directory of the server.
+- The files go through `[middleware]` like routes: `"*"` covers them, and a
+  key of plain names such as `"/private"` covers that folder of `public/`. The
+  generated code registers one wrapper per key with `api.RoutePublic`, and
+  each wrapper runs its guards before `api.SendPublic`. A key that only names a
+  folder or file of `public/` is not E374. `salam routes` lists the folder as
+  `GET /*  -> public/` with its middleware.
+- An answer from `public/` has the content type of its name, an `ETag` (with
+  `[api] etag`) and 304, one `Range` with 206 or 416, and
+  `Cache-Control: no-cache`, so a browser asks again and gets the 304. An
+  `After` middleware can set a longer life. It is in the access log and has the
+  secure headers; it has no `Content-Language`.
 - `salam build` writes `.br` (Brotli 11), `.zst` (Zstandard 19) and `.gz`
   copies next to each text file of `public/` (HTML, CSS, JavaScript, JSON, SVG,
   Wasm, fonts and the like, 256 bytes or more), and only when the copy is
@@ -2012,7 +2036,7 @@ three violations in its `BadRequest` details.
 | 3 | validated types (compiler: settings in a type body, `check`, `as` that checks and needs `try`), `types/`, struct `rule`s at decode time, every failure collected, `api.FieldError`, `api.Invalid`; E369 |
 | 4 | languages: `[api.i18n]`, `detect`, `locales/`, built-in English, Persian and Arabic texts, plural rules in `std/i18n`, native digits, `req.T`, `salam new locale`; E370, E371, W371, W372 |
 | 5 | layers: `services/`, `store/`, `config.salam`, `main.salam` hooks, timeouts and `req.Context()`, `[api]` safety settings, `rate_limit`, built-in operations; W360 to W367 |
-| 6 | formats (`msgpack`, `xml`, `protobuf`, `form`, `csv`), `api.Upload`, `api.File`, `etag`, `[api.compression]` with Zstandard and gzip, a Brotli encoder and decoder in `std/compress`, build-time compressed `public/` |
+| 6 | formats (`msgpack`, `xml`, `protobuf`, `form`, `csv`), `api.Upload`, `api.File` with `api.FileResponse`, `etag`, `[api.compression]` with Zstandard and gzip, a Brotli encoder and decoder in `std/compress`, build-time compressed `public/` |
 | 7 | `rpc/`: gRPC and JSON-RPC, `rpc.lock`, `--proto`, the error mapping, `api.CallRpc`; E375 |
 | 8 | OpenAPI at build time and `/_docs`, `--client=salam` and `--client=ts`, the in process test client, `migrations/` and `salam migrate` |
 | 9 | size rules W368 to W370, `salam fix --structure` for API projects, the language server |

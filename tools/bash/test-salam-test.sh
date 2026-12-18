@@ -216,6 +216,12 @@ printf 'one\ntwo\n' >drift/lines.out
 printf '// EXPECT: old\nfunc main:\n    println "new"\n    println ""\n    println "end"\nend\n' >drift/expect.test.salam
 step test drift
 step test drift --update
+mkdir gold
+printf 'func test_gold():\n    testing.AssertGolden("sub/one", "new text\\n")\nend\n' >gold/gold_test.salam
+step test gold
+step test gold --update --verbose
+step test gold --update --verbose
+step test gold
 echo "== drift files"
 cat drift/lines.out drift/expect.test.salam
 step test drift

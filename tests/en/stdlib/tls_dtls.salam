@@ -91,15 +91,7 @@ func profile_of(want: int): srtp.Profile:
     ret srtp.Profile.Aes256Gcm
 end
 
-func carry(src &: tls.Dtls, dst &: tls.Dtls, now: i64, link &: Link): bool throw:
-    mut box := Vector {} as Vector<Vector<u8>>
-    mut dg := src.Poll()
-    until dg.Len() > 0:
-        box.Push(dg)
-        dg = src.Poll()
-    end
-    dg.Free()
-    moved := box.Len() > 0
+func deliver(box &: Vector<Vector<u8>>, dst &: tls.Dtls, now: i64, link &: Link) throw:
     repeat box.Len() in i:
         at := link.reverse ? box.Len() - 1 - i : i
         mut one := box.Get(at)
@@ -132,10 +124,31 @@ func carry(src &: tls.Dtls, dst &: tls.Dtls, now: i64, link &: Link): bool throw
             end
         end
     end
+end
+
+func drop_box(box &: Vector<Vector<u8>>):
     repeat box.Len() in i:
         box.Ref(i).Free()
     end
     box.Free()
+end
+
+func carry(src &: tls.Dtls, dst &: tls.Dtls, now: i64, link &: Link): bool throw:
+    mut box := Vector {} as Vector<Vector<u8>>
+    mut dg := src.Poll()
+    until dg.Len() > 0:
+        box.Push(dg)
+        dg = src.Poll()
+    end
+    dg.Free()
+    moved := box.Len() > 0
+    try:
+        try deliver(box, dst, now, link)
+    catch e:
+        drop_box(box)
+        throw e
+    end
+    drop_box(box)
     ret moved
 end
 
@@ -166,7 +179,16 @@ func pair(id &: tls.Identity, link &: Link, steps &: int, keys &: bool, profile 
         try c.SetMtu(link.mtu)
         try s.SetMtu(link.mtu)
     end
-    ok := try handshake(c, s, link, steps)
+    mut ok := false
+    try:
+        ok = try handshake(c, s, link, steps)
+    catch e:
+        c.Free()
+        s.Free()
+        offer.Free()
+        mark.Free()
+        throw e
+    end
     keys = false
     profile = 0
     if ok:

@@ -55,7 +55,7 @@ are only there on a phone. The camera app also shows a webcam's frames on Linux.
 
 ## Build for the web
 
-Four of the apps also run in a browser from the same source file:
+Most of the apps also run in a browser from the same source file:
 
 ```sh
 salam build --platform=web main.salam --output=index.html
@@ -67,8 +67,8 @@ salam build --platform=web main.salam --output=index.html
 | files       | Works as on a phone, on files kept in the browser.                                                               |
 | device_info | Shows what the browser tells a page. The model is the browser name, and there is no app version.                 |
 | permissions | Camera, microphone, location and notifications use the browser's own prompts. There is no settings page to open. |
-| camera      | Builds, but shows "No camera here": live frames in a browser are not there yet.                                  |
-| scan        | Builds, but shows "No camera here", as the camera app does.                                                      |
+| camera      | Shows the live picture of a webcam or a phone camera. The torch needs a browser that offers it.                  |
+| scan        | Reads a QR code or a barcode in the live picture, as on a phone.                                                 |
 | documents   | Picks files and saves by download. Editing a picked picture and the gallery are only there on a phone.           |
 | vault       | Does not build. A page has no keychain and no fingerprint prompt of its own.                                     |
 | contacts    | Does not build. A page cannot read the contact list.                                                             |

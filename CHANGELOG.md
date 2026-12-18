@@ -113,6 +113,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- In an API project, a message written for a validated type, such as `"Price.range"` in `[messages]`, is used for every field of that type. Before, the key was accepted but never read.
 - A folder of `routes/` named `build`, `dist`, `out`, `target`, `vendor`, `test`, `tests` or `__tests__` is a route like any other, so `/vendor/items` answers and `"/vendor" = ["session"]` in `[middleware]` finds it. Before, such a folder was skipped without a message. Folders that start with a dot and `node_modules` are still skipped.
 - `salam sql generate` writes functions that `throw` when a query fails or `sql.Fill` refuses it, so a missing table or a lost connection is no longer the same as no rows, and the row structs are `pub`, which ends W333. With PostgreSQL, `$2` and `$1` give one parameter for each number in the order of the numbers, also when a number is used twice. Callers of generated functions now need `try`.
 - `db.postgres` frees the command text and the row count of each result, so a server that answers many queries no longer grows by about 32 to 64 bytes per call. A small growth that every `Query` shows, also on SQLite, is not part of this.

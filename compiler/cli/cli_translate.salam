@@ -697,7 +697,7 @@ end
 
 func tr_include_path(dir: str, rel: str): str:
     if not str.StartsWith(rel, "@/"):
-        ret str.Len(dir) > 0 ? pth.PathJoin(dir, rel) : rel
+        ret str.Len(dir) > 0 ? pth.PathFrom(dir, rel) : rel
     end
     rest := str.Substr(rel, 2, str.Len(rel) - 2)
     mut base := str.Len(dir) > 0 ? dir : "."
@@ -3323,6 +3323,38 @@ func tr_joins_name_word(
     ret true
 end
 
+func tr_phrase_end(
+    toks: tok.TokenStream,
+    i: int,
+    n: int,
+    in_rule: bool,
+    in_lambda: bool,
+    multi: Vector<str>,
+    text: str,
+    phrase &: str
+): int:
+    mut words := tok.StreamAt(toks, i).lexeme
+    mut j := i
+    until j + 1 < n and tok.StreamAt(toks, j + 1).kind == tok.TK_IDENT:
+        prev := tok.StreamAt(toks, j)
+        next := tok.StreamAt(toks, j + 1)
+        from := prev.end_index as int
+        gap := str.Substr(text, from, next.begin_index as int - from)
+        if not tr_joins_name_word(
+            toks, j + 1, n, prev.kind, prev.lexeme, false, in_rule, in_lambda, multi, gap
+        ):
+            break
+        end
+        j++
+        words = words + " " + next.lexeme
+    end
+    if j == i or not nt.IsFaPhrase(words):
+        ret i
+    end
+    phrase = words
+    ret j
+end
+
 func tr_use_head(toks: tok.TokenStream, at: int): bool:
     first := tr_line_first(toks, at)
     if at != first and (at != first + 1 or tok.StreamAt(toks, first).kind != tok.TK_KW_PUB):
@@ -3994,6 +4026,7 @@ pub func translate_source(
         end
         bi := t.begin_index as int
         mut ei := t.end_index as int
+        mut joined_word := false
         if bi > cursor:
             gap := str.Substr(text, cursor, bi - cursor)
             if from_fa and targetpack != lp.LP_FA and
@@ -4011,9 +4044,18 @@ pub func translate_source(
                     gap
                 ):
                 co.SbPuts(sb, "_")
+                joined_word = true
             else:
                 co.SbPuts(sb, gap)
             end
+        end
+        mut name_word := t.lexeme
+        mut name_end := i
+        if from_fa and targetpack != lp.LP_FA and t.kind == tok.TK_IDENT and not in_import and
+            not joined_word:
+            name_end = tr_phrase_end(
+                toks, i, n, in_rule, lam_depth > 0, multi_names, text, name_word
+            )
         end
         mut lexeme := t.lexeme
         mut skip_emit := false
@@ -4532,7 +4574,7 @@ pub func translate_source(
                         prev_kind == tok.TK_KW_ON or prev_kind == tok.TK_LT or
                         (prev_kind == tok.TK_COMMA and angle_depth > 0) or
                         tr_next_kind(toks, i, n) == tok.TK_LBRACE
-                    if not keep and (type_pos or not tr_has(names, t.lexeme)):
+                    if not keep and name_end == i and (type_pos or not tr_has(names, t.lexeme)):
                         outside := targetpack == lp.LP_FA and tr_starts_upper(t.lexeme) and
                             str.Len(tr_type_to_fa(t.lexeme)) == 0 and
                             not tr_user_declared(closure, t.lexeme)
@@ -4571,8 +4613,12 @@ pub func translate_source(
             not tr_has_ident(
                 ffi_names, t.lexeme
             ):
-            tr_ident := tr_safe_name(targetpack, t.lexeme)
-            if str.Len(tr_ident) > 0 and not str.Equals(tr_ident, t.lexeme):
+            if name_end > i:
+                ei = tok.StreamAt(toks, name_end).end_index as int
+                i = name_end
+            end
+            tr_ident := tr_safe_name(targetpack, name_word)
+            if str.Len(tr_ident) > 0 and not str.Equals(tr_ident, name_word):
                 lexeme = tr_ident
             end
         end
@@ -4589,7 +4635,7 @@ pub func translate_source(
             member_pkg = -1
         end
         if t.kind == tok.TK_IDENT:
-            prev_ident = t.lexeme
+            prev_ident = tok.StreamAt(toks, i).lexeme
             prev_ident_dotted = prev_kind == tok.TK_DOT
         end
         if t.kind == tok.TK_IDENT and (prev_kind == tok.TK_STMT_END or prev_kind < 0) and

@@ -185,6 +185,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - A constant given with `-d` or in `salam.cfg` is no longer reported as a bare word in a style value (#5455).
 - The style records of the layout check are cleared before each snippet of the REPL, each input of a page build and each extra target of a language server request (#5447).
 - `salam check` reports a bare colour such as `#251d3a` in a style value that an `if` in the same view changes (#5398).
+- On Windows the HTTP client asks for gzip and unpacks it, as it does on the other systems. Before, it never sent `Accept-Encoding`, so every response came uncompressed.
+- `doh.StartStub` with port 0 picks a port that is free for both UDP and TCP. Before, it took any free UDP port, and when another program had the same TCP port the stub ran without TCP.
 
 ### Behaviour changes
 

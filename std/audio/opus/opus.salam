@@ -1,0 +1,724 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "opus"
+@fa "اوپوس"
+package opus
+
+import math
+import mem
+
+@en "MaxPacket"
+@fa "بیشینه‌پکت"
+pub const MaxPacket := 1275
+
+@en "ModeSilk"
+@fa "حالت‌سیلک"
+pub const ModeSilk := 1
+
+@en "ModeHybrid"
+@fa "حالت‌آمیخته"
+pub const ModeHybrid := 2
+
+@en "ModeCelt"
+@fa "حالت‌سلت"
+pub const ModeCelt := 3
+
+@en "BandNarrow"
+@fa "پهنای‌باریک"
+pub const BandNarrow := 4000
+
+@en "BandMedium"
+@fa "پهنای‌میانه"
+pub const BandMedium := 6000
+
+@en "BandWide"
+@fa "پهنای‌گسترده"
+pub const BandWide := 8000
+
+@en "BandSuperWide"
+@fa "پهنای‌بسیار‌گسترده"
+pub const BandSuperWide := 12000
+
+@en "BandFull"
+@fa "پهنای‌کامل"
+pub const BandFull := 20000
+
+@en "PacketInfo"
+@fa "آگاهی‌پکت"
+pub struct PacketInfo:
+    @en "mode"
+    @fa "حالت"
+    pub mode: int = 0
+    @en "bandwidth"
+    @fa "پهنا"
+    pub bandwidth: int = 0
+    @en "channels"
+    @fa "کانال ها"
+    pub channels: int = 0
+    @en "frames"
+    @fa "فریم ها"
+    pub frames: int = 0
+    @en "frame_samples"
+    @fa "نمونه های فریم"
+    pub frame_samples: int = 0
+end
+
+struct _State:
+    pub rate: int = 0
+    pub channels: int = 0
+    pub celt: _Celt = _Celt {}
+    pub silk: _Silk = _Silk {}
+    pub work: _Work = _Work {}
+    pub pcm: f64* = null
+    pub extra: f64* = null
+    pub blend: f64* = null
+    pub voice: int* = null
+    pub sizes: int* = null
+    pub silence: u8* = null
+    pub mode: int = 0
+    pub prev_mode: int = 0
+    pub prev_redundant: bool = false
+    pub bandwidth: int = 0
+    pub coded: int = 1
+    pub frame: int = 0
+    pub duration: int = 0
+    pub clip0: f64 = 0.0
+    pub clip1: f64 = 0.0
+    pub range: u32 = 0 as u32
+end
+
+@en "Decoder"
+@fa "کدگشا"
+pub struct Decoder:
+    @en "rate"
+    @fa "نرخ"
+    pub rate: int = 0
+    @en "channels"
+    @fa "کانال ها"
+    pub channels: int = 0
+    @en "state"
+    @fa "وضعیت"
+    pub state: _State = _State {}
+    @en "Ready"
+    @fa "آماده است"
+    pub func Ready(): bool:
+        ret this.state.pcm != null
+    end
+    @en "Decode"
+    @fa "کدگشایی"
+    pub func Decode(p: void*, n: int, ok &: bool): Vector<i16>:
+        samples := _decode_packet(this.state, p as u8*, n)
+        ok = samples > 0
+        ret _take(this.state, samples)
+    end
+    @en "DecodeLost"
+    @fa "کدگشایی گم‌شده"
+    pub func DecodeLost(samples: int): Vector<i16>:
+        ret _take(this.state, _decode_lost(this.state, samples))
+    end
+    @en "DecodeFEC"
+    @fa "کدگشایی بازیابی"
+    pub func DecodeFEC(p: void*, n: int, samples: int, ok &: bool): Vector<i16>:
+        got := _decode_fec(this.state, p as u8*, n, samples)
+        ok = got > 0
+        ret _take(this.state, got)
+    end
+    @en "LastSamples"
+    @fa "نمونه های پایانی"
+    pub func LastSamples(): int:
+        ret this.state.duration
+    end
+    @en "FinalRange"
+    @fa "دامنه پایانی"
+    pub func FinalRange(): u32:
+        ret this.state.range
+    end
+    @en "Reset"
+    @fa "بازنشانی"
+    pub func Reset():
+        _decoder_reset(this.state)
+    end
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        _decoder_free(this.state)
+    end
+end
+
+func _packet_size(p: u8*, at: int, left: int): int:
+    if left < 1:
+        ret -1
+    end
+    first := p[at] as int
+    if first < 252:
+        ret first
+    end
+    ret left < 2 ? -1 : first + 4 * (p[at + 1] as int)
+end
+
+func _toc(b: int, info &: PacketInfo):
+    config := b >> 3
+    info.channels = (b & 4) != 0 ? 2 : 1
+    if config >= 16:
+        info.mode = ModeCelt
+        info.frame_samples = 120 << (config & 3)
+        band := (config >> 2) & 3
+        info.bandwidth = band == 0 ? BandNarrow : (band == 1 ? BandWide : (band == 2 ? BandSuperWide : BandFull))
+    else config >= 12:
+        info.mode = ModeHybrid
+        info.frame_samples = (config & 1) != 0 ? 960 : 480
+        info.bandwidth = config >= 14 ? BandFull : BandSuperWide
+    else:
+        info.mode = ModeSilk
+        step := config & 3
+        info.frame_samples = step == 3 ? 2880 : 480 << step
+        band := config >> 2
+        info.bandwidth = band == 0 ? BandNarrow : (band == 1 ? BandMedium : BandWide)
+    end
+end
+
+func _packet_split(p: u8*, n: int, info &: PacketInfo, sizes: int*): int:
+    if n < 1:
+        ret -1
+    end
+    b := p[0] as int
+    _toc(b, info)
+    mut at := 1
+    mut left := n - 1
+    mut last := left
+    mut count := 1
+    kind := b & 3
+    if kind == 1:
+        if (left & 1) != 0:
+            ret -1
+        end
+        count = 2
+        last = left / 2
+        sizes[0] = last
+    else kind == 2:
+        count = 2
+        first := _packet_size(p, at, left)
+        used := first < 252 ? 1 : 2
+        if first < 0 or first > left - used:
+            ret -1
+        end
+        sizes[0] = first
+        at += used
+        last = left - used - first
+    else kind == 3:
+        if left < 1:
+            ret -1
+        end
+        flags := p[at] as int
+        at++
+        left--
+        count = flags & 63
+        if count < 1 or info.frame_samples * count > 5760:
+            ret -1
+        end
+        if (flags & 64) != 0:
+            mut pad := 255
+            until pad == 255:
+                if left <= 0:
+                    ret -1
+                end
+                pad = p[at] as int
+                at++
+                left -= 1 + (pad == 255 ? 254 : pad)
+            end
+        end
+        if left < 0:
+            ret -1
+        end
+        if (flags & 128) != 0:
+            last = left
+            repeat count - 1 in i:
+                size := _packet_size(p, at, left)
+                used := size < 252 ? 1 : 2
+                if size < 0 or size > left - used:
+                    ret -1
+                end
+                sizes[i] = size
+                at += used
+                left -= used
+                last -= used + size
+            end
+            if last < 0:
+                ret -1
+            end
+        else:
+            last = left / count
+            if last * count != left:
+                ret -1
+            end
+            repeat count - 1 in i:
+                sizes[i] = last
+            end
+        end
+    end
+    if last > MaxPacket:
+        ret -1
+    end
+    sizes[count - 1] = last
+    info.frames = count
+    ret at
+end
+
+func _fade(a: f64*, ao: int, b: f64*, bo: int, out: f64*, dst: int, n: int, channels: int, step: int):
+    repeat n in i:
+        w := _WINDOW[i * step] * _WINDOW[i * step]
+        repeat channels in c:
+            k := i * channels + c
+            out[dst + k] = w * b[bo + k] + (1.0 - w) * a[ao + k]
+        end
+    end
+end
+
+func _soft_clip(x: f64*, n: int, step: int, c: int, memory: f64): f64:
+    mut a := memory
+    repeat n in i:
+        at := i * step + c
+        x[at] = math.Max(-2.0, math.Min(2.0, x[at]))
+    end
+    mut k := 0
+    until k < n and x[k * step + c] * a < 0.0:
+        v := x[k * step + c]
+        x[k * step + c] = v + a * v * v
+        k++
+    end
+    x0 := x[c]
+    mut curr := 0
+    until true:
+        mut i := curr
+        until i < n and x[i * step + c] <= 1.0 and x[i * step + c] >= -1.0:
+            i++
+        end
+        if i == n:
+            ret 0.0
+        end
+        v := x[i * step + c]
+        mut peak := i
+        mut top := math.Abs(v)
+        mut first := i
+        mut stop := i
+        until first > 0 and v * x[(first - 1) * step + c] >= 0.0:
+            first--
+        end
+        until stop < n and v * x[stop * step + c] >= 0.0:
+            s := math.Abs(x[stop * step + c])
+            if s > top:
+                top = s
+                peak = stop
+            end
+            stop++
+        end
+        special := first == 0 and v * x[c] >= 0.0
+        a = (top - 1.0) / (top * top)
+        a += a * 2.4e-7
+        if v > 0.0:
+            a = -a
+        end
+        repeat stop - first in j:
+            at := (first + j) * step + c
+            x[at] += a * x[at] * x[at]
+        end
+        if special and peak >= 2:
+            mut offset := x0 - x[c]
+            delta := offset / (peak as f64)
+            mut j := curr
+            until j < peak:
+                offset -= delta
+                at := j * step + c
+                x[at] = math.Max(-1.0, math.Min(1.0, x[at] + offset))
+                j++
+            end
+        end
+        curr = stop
+        if curr == n:
+            break
+        end
+    end
+    ret a
+end
+
+func _end_band(bandwidth: int): int:
+    if bandwidth == BandNarrow:
+        ret 13
+    end
+    if bandwidth == BandMedium or bandwidth == BandWide:
+        ret 17
+    end
+    ret bandwidth == BandSuperWide ? 19 : 21
+end
+
+func _voice_run(d &: _State, ec &: _RangeCoder, lost: int, size: int):
+    if d.prev_mode == ModeCelt:
+        _silk_reset(d.silk)
+    end
+    ms := _imax(10, 1000 * size / d.rate)
+    mut fs := d.silk.mid.fs
+    mut channels := d.silk.channels
+    if lost != 1:
+        channels = d.coded
+        fs = 16
+        if d.mode == ModeSilk:
+            fs = d.bandwidth == BandNarrow ? 8 : (d.bandwidth == BandMedium ? 12 : 16)
+        end
+    end
+    mut done := 0
+    until done < size:
+        done += _silk_decode(d.silk, ec, lost, done == 0, channels, d.channels, fs, ms, d.rate, d.voice, done * d.channels)
+    end
+end
+
+func _extra_run(d &: _State, p: u8*, at: int, size: int): u32:
+    mut ec := _RangeCoder {}
+    _ec_dec_init(ec, p, at, size)
+    d.celt.start = 0
+    _celt_decode(d.celt, d.work, ec, size, d.rate / 200, d.extra, 0)
+    ret d.celt.rng
+end
+
+func _conceal(d &: _State, pcm: f64*, dst: int, room: int): int:
+    mut size := _imin(room, d.frame)
+    if d.prev_mode == 0:
+        repeat size * d.channels in i:
+            pcm[dst + i] = 0.0
+        end
+        ret size
+    end
+    long := d.rate / 50
+    if size > long:
+        mut done := 0
+        until done < size:
+            n := _frame_run(d, null, 0, 0, pcm, dst + done * d.channels, _imin(size - done, long), false)
+            if n < 0:
+                ret n
+            end
+            done += n
+        end
+        ret done
+    end
+    if size < long:
+        if size > long / 2:
+            size = long / 2
+        else d.prev_mode != ModeSilk and size > long / 4 and size < long / 2:
+            size = long / 4
+        end
+    end
+    ret _frame_body(d, null, 0, 0, pcm, dst, size, d.prev_mode, false)
+end
+
+func _frame_run(d &: _State, p: u8*, at: int, len: int, pcm: f64*, dst: int, room: int, fec: bool): int:
+    if room < d.rate / 400:
+        ret -1
+    end
+    if len <= 1:
+        ret _conceal(d, pcm, dst, room)
+    end
+    if d.frame > room:
+        ret -1
+    end
+    ret _frame_body(d, p, at, len, pcm, dst, d.frame, d.mode, fec)
+end
+
+func _frame_body(d &: _State, p: u8*, at: int, size_in: int, pcm: f64*, dst: int, size: int, mode: int, fec: bool): int:
+    present := size_in > 1
+    ch := d.channels
+    f5 := d.rate / 200
+    f2 := d.rate / 400
+    mut len := size_in
+    mut ec := _RangeCoder {}
+    if present:
+        _ec_dec_init(ec, p, at, len)
+    end
+    mut transition := false
+    if present and d.prev_mode > 0:
+        if mode == ModeCelt:
+            transition = d.prev_mode != ModeCelt and not d.prev_redundant
+        else:
+            transition = d.prev_mode == ModeCelt
+        end
+    end
+    if transition and mode == ModeCelt:
+        _conceal(d, d.blend, 0, _imin(f5, size))
+    end
+    if mode != ModeCelt:
+        _voice_run(d, ec, present ? (fec ? 2 : 0) : 1, size)
+    end
+    mut extra := 0
+    mut leading := false
+    if not fec and mode != ModeCelt and present and _ec_tell(ec) + 17 + (mode == ModeHybrid ? 20 : 0) <= 8 * len:
+        if mode != ModeHybrid or _ec_bit(ec, 12):
+            leading = _ec_bit(ec, 1)
+            if mode == ModeHybrid:
+                extra = (_ec_uint(ec, 256 as u32) as int) + 2
+            else:
+                extra = len - ((_ec_tell(ec) + 7) >> 3)
+            end
+            len -= extra
+            if len * 8 < _ec_tell(ec):
+                len = 0
+                extra = 0
+            end
+            ec.storage -= extra
+        end
+    end
+    redundant := extra > 0
+    if redundant:
+        transition = false
+    end
+    if transition and mode != ModeCelt:
+        _conceal(d, d.blend, 0, _imin(f5, size))
+    end
+    if present:
+        d.celt.end_band = _end_band(d.bandwidth)
+    end
+    d.celt.coded = d.coded
+    mut extra_range := 0 as u32
+    if redundant and leading:
+        extra_range = _extra_run(d, p, at + len, extra)
+    end
+    d.celt.start = mode == ModeCelt ? 0 : 17
+    mut good := true
+    if mode != ModeSilk:
+        if mode != d.prev_mode and d.prev_mode > 0 and not d.prev_redundant:
+            _celt_reset(d.celt)
+        end
+        good = _celt_decode(d.celt, d.work, ec, fec or not present ? 0 : len, _imin(d.rate / 50, size), pcm, dst)
+    else:
+        _fill(pcm, dst, size * ch, 0.0)
+        if d.prev_mode == ModeHybrid and not (redundant and leading and d.prev_redundant):
+            mut quiet := _RangeCoder {}
+            _ec_dec_init(quiet, d.silence, 0, 2)
+            d.celt.start = 0
+            _celt_decode(d.celt, d.work, quiet, 2, f2, pcm, dst)
+        end
+    end
+    if mode != ModeCelt:
+        repeat size * ch in i:
+            pcm[dst + i] += (d.voice[i] as f64) / 32768.0
+        end
+    end
+    step := 48000 / d.rate
+    if redundant and not leading:
+        _celt_reset(d.celt)
+        extra_range = _extra_run(d, p, at + len, extra)
+        tail := dst + ch * (size - f2)
+        _fade(pcm, tail, d.extra, ch * f2, pcm, tail, f2, ch, step)
+    end
+    if redundant and leading:
+        repeat f2 * ch in i:
+            pcm[dst + i] = d.extra[i]
+        end
+        _fade(d.extra, ch * f2, pcm, dst + ch * f2, pcm, dst + ch * f2, f2, ch, step)
+    end
+    if transition:
+        if size >= f5:
+            repeat f2 * ch in i:
+                pcm[dst + i] = d.blend[i]
+            end
+            _fade(d.blend, ch * f2, pcm, dst + ch * f2, pcm, dst + ch * f2, f2, ch, step)
+        else:
+            _fade(d.blend, 0, pcm, dst, pcm, dst, f2, ch, step)
+        end
+    end
+    d.range = len <= 1 ? 0 as u32 : ec.rng ^ extra_range
+    d.prev_mode = mode
+    d.prev_redundant = redundant and not leading
+    ret good ? size : -1
+end
+
+func _take(d &: _State, n: int): Vector<i16>:
+    mut out := Vector {} as Vector<i16>
+    if n > 0:
+        out.Reserve(n * d.channels)
+    end
+    repeat n * d.channels in i:
+        v := math.Floor(0.5 + d.pcm[i] * 32768.0)
+        out.Push(math.Max(-32768.0, math.Min(32767.0, v)) as i16)
+    end
+    ret out
+end
+
+func _adopt(d &: _State, info &: PacketInfo):
+    d.mode = info.mode
+    d.bandwidth = info.bandwidth
+    d.coded = info.channels
+    d.frame = info.frame_samples / (48000 / d.rate)
+end
+
+func _lose(d &: _State, samples: int): int:
+    mut done := 0
+    until done < samples:
+        n := _frame_run(d, null, 0, 0, d.pcm, done * d.channels, samples - done, false)
+        if n < 0:
+            ret n
+        end
+        done += n
+    end
+    ret done
+end
+
+func _span(d &: _State, samples: int): int:
+    n := samples > 0 ? samples : (d.duration > 0 ? d.duration : d.rate / 50)
+    unit := d.rate / 400
+    ret n % unit != 0 or n > 48 * unit ? 0 : n
+end
+
+func _decode_lost(d &: _State, samples: int): int:
+    if d.pcm == null:
+        ret 0
+    end
+    n := _span(d, samples)
+    d.duration = n > 0 ? _lose(d, n) : 0
+    ret _imax(0, d.duration)
+end
+
+func _decode_packet(d &: _State, p: u8*, n: int): int:
+    if d.pcm == null or p == null:
+        ret 0
+    end
+    mut info := PacketInfo {}
+    mut at := _packet_split(p, n, info, d.sizes)
+    if at < 0:
+        ret 0
+    end
+    if info.frames * info.frame_samples > 5760:
+        ret 0
+    end
+    _adopt(d, info)
+    total := info.frames * d.frame
+    mut done := 0
+    repeat info.frames in i:
+        got := _frame_run(d, p, at, d.sizes[i], d.pcm, done * d.channels, total - done, false)
+        if got < 0:
+            ret 0
+        end
+        done += got
+        at += d.sizes[i]
+    end
+    d.duration = done
+    d.clip0 = _soft_clip(d.pcm, done, d.channels, 0, d.clip0)
+    if d.channels == 2:
+        d.clip1 = _soft_clip(d.pcm, done, 2, 1, d.clip1)
+    end
+    ret done
+end
+
+func _decode_fec(d &: _State, p: u8*, n: int, samples: int): int:
+    if d.pcm == null or p == null:
+        ret 0
+    end
+    mut info := PacketInfo {}
+    at := _packet_split(p, n, info, d.sizes)
+    if at < 0:
+        ret 0
+    end
+    total := _span(d, samples)
+    size := info.frame_samples / (48000 / d.rate)
+    if total == 0 or total < size or info.mode == ModeCelt or d.mode == ModeCelt:
+        ret _decode_lost(d, samples)
+    end
+    head := _lose(d, total - size)
+    if head < 0:
+        ret 0
+    end
+    _adopt(d, info)
+    got := _frame_run(d, p, at, d.sizes[0], d.pcm, head * d.channels, size, true)
+    if got < 0:
+        ret 0
+    end
+    d.duration = total
+    ret total
+end
+
+func _decoder_init(d &: _State, rate: int, channels: int):
+    d.rate = rate
+    d.channels = channels
+    d.coded = channels
+    d.frame = rate / 400
+    _celt_init(d.celt, channels, 48000 / rate)
+    _silk_init(d.silk)
+    _work_init(d.work)
+    d.pcm = _floats(11520)
+    d.extra = _floats(480)
+    d.blend = _floats(480)
+    d.voice = _ints(5760)
+    d.sizes = _ints(48)
+    d.silence = mem.AllocateZeroed(2 as u64) as u8*
+    d.silence[0] = 255 as u8
+    d.silence[1] = 255 as u8
+end
+
+func _decoder_reset(d &: _State):
+    if d.pcm == null:
+        ret
+    end
+    _celt_reset(d.celt)
+    _silk_reset(d.silk)
+    d.mode = 0
+    d.prev_mode = 0
+    d.prev_redundant = false
+    d.coded = d.channels
+    d.frame = d.rate / 400
+    d.duration = 0
+    d.clip0 = 0.0
+    d.clip1 = 0.0
+    d.range = 0 as u32
+end
+
+func _decoder_free(d &: _State):
+    if d.pcm == null:
+        ret
+    end
+    _celt_free(d.celt)
+    _silk_free(d.silk)
+    _work_free(d.work)
+    _release(d.pcm)
+    _release(d.extra)
+    _release(d.blend)
+    _release_ints(d.voice)
+    _release_ints(d.sizes)
+    mem.Free(d.silence as void*)
+    d.pcm = null
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می‌شود"
+pub func IsSupported(): bool:
+    ret true
+end
+
+@en "ParsePacket"
+@fa "تجزیه پکت"
+pub func ParsePacket(p: void*, n: int, info &: PacketInfo): bool:
+    sizes := _ints(48)
+    at := _packet_split(p as u8*, n, info, sizes)
+    _release_ints(sizes)
+    ret at > 0
+end
+
+@en "NewDecoder"
+@fa "کدگشای نو"
+pub func NewDecoder(rate: int, channels: int): Decoder:
+    mut d := Decoder {}
+    known := rate == 8000 or rate == 12000 or rate == 16000 or rate == 24000 or rate == 48000
+    if known and (channels == 1 or channels == 2):
+        d.rate = rate
+        d.channels = channels
+        _decoder_init(d.state, rate, channels)
+    end
+    ret d
+end

@@ -1,0 +1,414 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import tls
+import net.webrtc.srtp
+
+struct Link:
+    pub drop_at: int = -1
+    pub duplicate: bool = false
+    pub reverse: bool = false
+    pub tamper_at: int = -1
+    pub mtu: int = 0
+    pub sent: int = 0
+    pub lost: int = 0
+    pub biggest: int = 0
+end
+
+func profiles(): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    out.Push(tls.SRTP_AEAD_AES_128_GCM)
+    out.Push(tls.SRTP_AES128_CM_SHA1_80)
+    ret out
+end
+
+func same(a: Vector<u8>, b: Vector<u8>): bool:
+    if a.Len() != b.Len() or a.Len() == 0:
+        ret false
+    end
+    repeat a.Len() in i:
+        if a.Get(i) != b.Get(i):
+            ret false
+        end
+    end
+    ret true
+end
+
+func bytes(text: str): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    repeat text.Len() in i:
+        out.Push(text[i] as u8)
+    end
+    ret out
+end
+
+func slice(src: Vector<u8>, at: int, n: int): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    repeat n in i:
+        out.Push(src.Get(at + i))
+    end
+    ret out
+end
+
+func media_packet(): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    out.Push(0x80 as u8)
+    out.Push(96 as u8)
+    out.Push(0x12 as u8)
+    out.Push(0x34 as u8)
+    repeat 4 in i:
+        out.Push((i + 1) as u8)
+    end
+    repeat 4 in i:
+        out.Push((0xA0 + i) as u8)
+    end
+    repeat 16 in i:
+        out.Push((i * 7) as u8)
+    end
+    ret out
+end
+
+func profile_of(want: int): srtp.Profile:
+    if want == tls.SRTP_AES128_CM_SHA1_80:
+        ret srtp.Profile.Aes128CmSha1
+    end
+    if want == tls.SRTP_AEAD_AES_128_GCM:
+        ret srtp.Profile.Aes128Gcm
+    end
+    ret srtp.Profile.Aes256Gcm
+end
+
+func carry(src &: tls.Dtls, dst &: tls.Dtls, now: i64, link &: Link): bool throw:
+    mut box := Vector {} as Vector<Vector<u8>>
+    mut dg := src.Poll()
+    until dg.Len() == 0:
+        box.Push(dg)
+        dg = src.Poll()
+    end
+    dg.Free()
+    moved := box.Len() > 0
+    repeat box.Len() in i:
+        at := link.reverse ? box.Len() - 1 - i : i
+        mut one := box.Get(at)
+        link.sent++
+        if one.Len() > link.biggest:
+            link.biggest = one.Len()
+        end
+        if link.sent == link.drop_at:
+            link.lost++
+        else:
+            if link.sent == link.tamper_at and one.Len() > 14:
+                one.Set(one.Len() - 1, one.Get(one.Len() - 1) ^ (1 as u8))
+            end
+            try dst.Feed(one, now)
+            if link.duplicate:
+                try dst.Feed(one, now)
+            end
+        end
+    end
+    repeat box.Len() in i:
+        box.Ref(i).Free()
+    end
+    box.Free()
+    ret moved
+end
+
+func handshake(c &: tls.Dtls, s &: tls.Dtls, link &: Link, steps &: int): bool throw:
+    mut now := 0 as i64
+    steps = 0
+    until steps < 400 and not (c.Ready() and s.Ready()):
+        steps++
+        mut moved := try carry(c, s, now, link)
+        if try carry(s, c, now, link):
+            moved = true
+        end
+        if not moved:
+            now += 1000
+            try c.Tick(now)
+            try s.Tick(now)
+        end
+    end
+    ret c.Ready() and s.Ready()
+end
+
+func pair(id &: tls.Identity, link &: Link, steps &: int, keys &: bool, profile &: int): bool throw:
+    mut mark := id.Fingerprint()
+    mut offer := profiles()
+    mut c := try tls.NewDtlsClient(id, mark, offer, 0 as i64)
+    mut s := try tls.NewDtlsServer(id, mark, offer)
+    if link.mtu > 0:
+        try c.SetMtu(link.mtu)
+        try s.SetMtu(link.mtu)
+    end
+    ok := try handshake(c, s, link, steps)
+    keys = false
+    profile = 0
+    if ok:
+        mut ck := try c.Keys()
+        mut sk := try s.Keys()
+        keys = same(ck, sk)
+        profile = c.Profile()
+        ck.Free()
+        sk.Free()
+    end
+    c.Free()
+    s.Free()
+    offer.Free()
+    mark.Free()
+    ret ok
+end
+
+func clean(id &: tls.Identity) throw:
+    mut link := Link {}
+    mut steps := 0
+    mut keys := false
+    mut profile := 0
+    ok := try pair(id, link, steps, keys, profile)
+    println "handshake", ok, "datagrams", link.sent, "keys", keys, "profile", profile
+end
+
+func fragments(id &: tls.Identity) throw:
+    mut link := Link {}
+    link.mtu = 300
+    link.reverse = true
+    mut steps := 0
+    mut keys := false
+    mut profile := 0
+    ok := try pair(id, link, steps, keys, profile)
+    println "fragments", ok, keys, "fits", link.biggest <= 300, "pieces", link.sent > 8
+end
+
+func losses(id &: tls.Identity) throw:
+    mut good := 0
+    mut tried := 0
+    repeat 1 to 10 in k:
+        mut link := Link {}
+        link.drop_at = k
+        mut steps := 0
+        mut keys := false
+        mut profile := 0
+        tried++
+        if try pair(id, link, steps, keys, profile) and keys:
+            good++
+        end
+    end
+    println "with one datagram dropped", good, "of", tried
+end
+
+func shapes(id &: tls.Identity) throw:
+    each mode in [0, 1, 2]:
+        mut link := Link {}
+        if mode == 0:
+            link.duplicate = true
+        else mode == 1:
+            link.reverse = true
+        else:
+            link.tamper_at = 3
+        end
+        mut steps := 0
+        mut keys := false
+        mut profile := 0
+        ok := try pair(id, link, steps, keys, profile)
+        println "mode", mode, ok, keys
+    end
+end
+
+func wrong_print(id &: tls.Identity) throw:
+    mut mark := id.Fingerprint()
+    mark.Set(0, mark.Get(0) ^ (1 as u8))
+    mut offer := profiles()
+    mut c := try tls.NewDtlsClient(id, mark, offer, 0 as i64)
+    mut s := try tls.NewDtlsServer(id, mark, offer)
+    mut link := Link {}
+    mut steps := 0
+    try:
+        ok := try handshake(c, s, link, steps)
+        println "wrong fingerprint accepted", ok
+    catch e:
+        println "wrong fingerprint", e.kind, e.message
+    end
+    println "no keys", c.Profile(), s.Profile()
+    c.Free()
+    s.Free()
+    offer.Free()
+    mark.Free()
+end
+
+func empty_print(id &: tls.Identity) throw:
+    mut mark := Vector {} as Vector<u8>
+    mut offer := profiles()
+    try:
+        mut c := try tls.NewDtlsClient(id, mark, offer, 0 as i64)
+        println "empty fingerprint accepted", c.Ready()
+        c.Free()
+    catch e:
+        println "empty fingerprint", e.kind, e.message
+    end
+    offer.Free()
+    mark.Free()
+end
+
+func early(id &: tls.Identity) throw:
+    mut mark := id.Fingerprint()
+    mut offer := profiles()
+    mut c := try tls.NewDtlsClient(id, mark, offer, 0 as i64)
+    mut s := try tls.NewDtlsServer(id, mark, offer)
+    mut link := Link {}
+    try c.Tick(0 as i64)
+    moved := try carry(c, s, 0 as i64, link)
+    mut leaked := 1
+    try:
+        mut k := try s.Keys()
+        leaked = k.Len()
+        k.Free()
+    catch e:
+        leaked = 0
+        println "early keys refused", e.kind
+    end
+    mut got := s.Read()
+    println "early", moved, "keys", leaked, "data", got.Len(), "ready", s.Ready()
+    got.Free()
+    c.Free()
+    s.Free()
+    offer.Free()
+    mark.Free()
+end
+
+func garbage(id &: tls.Identity) throw:
+    mut mark := id.Fingerprint()
+    mut offer := profiles()
+    mut s := try tls.NewDtlsServer(id, mark, offer)
+    each n in [0, 1, 13, 25, 40, 300]:
+        mut junk := Vector {} as Vector<u8>
+        repeat n in i:
+            junk.Push(((i * 37 + 11) % 251) as u8)
+        end
+        try s.Feed(junk, 0 as i64)
+        junk.Free()
+    end
+    mut fake := Vector {} as Vector<u8>
+    fake.Push(22 as u8)
+    fake.Push(254 as u8)
+    fake.Push(253 as u8)
+    repeat 8:
+        fake.Push(0 as u8)
+    end
+    fake.Push(255 as u8)
+    fake.Push(255 as u8)
+    try s.Feed(fake, 0 as i64)
+    mut got := s.Read()
+    println "garbage", s.Ready(), s.Profile(), got.Len()
+    got.Free()
+    fake.Free()
+    s.Free()
+    offer.Free()
+    mark.Free()
+end
+
+func data(id &: tls.Identity) throw:
+    mut mark := id.Fingerprint()
+    mut offer := profiles()
+    mut c := try tls.NewDtlsClient(id, mark, offer, 0 as i64)
+    mut s := try tls.NewDtlsServer(id, mark, offer)
+    mut link := Link {}
+    mut steps := 0
+    ok := try handshake(c, s, link, steps)
+    mut hello := bytes("salam")
+    try c.Send(hello)
+    mut dg := c.Poll()
+    try s.Feed(dg, 0 as i64)
+    mut got := s.Read()
+    mut mirror := bytes("salam")
+    first := same(got, mirror)
+    got.Free()
+    try s.Feed(dg, 0 as i64)
+    mut again := s.Read()
+    replayed := again.Len()
+    println "data", ok, first, "replay", replayed
+    again.Free()
+    dg.Free()
+    mirror.Free()
+    hello.Free()
+    c.Free()
+    s.Free()
+    offer.Free()
+    mark.Free()
+end
+
+func roundtrip(want: int, material: Vector<u8>): bool throw:
+    kind := profile_of(want)
+    kl := srtp.KeyLength(kind)
+    sl := srtp.SaltLength(kind)
+    if material.Len() != 2 * kl + 2 * sl:
+        ret false
+    end
+    mut key := slice(material, 0, kl)
+    mut salt := slice(material, 2 * kl, sl)
+    mut sender := try srtp.NewSender(kind, key, salt)
+    mut receiver := try srtp.NewReceiver(kind, key, salt)
+    mut plain := media_packet()
+    mut wire := try sender.Protect(plain)
+    mut back := try receiver.Open(wire)
+    ok := same(back, plain) and wire.Len() > plain.Len()
+    back.Free()
+    wire.Free()
+    plain.Free()
+    sender.Free()
+    receiver.Free()
+    key.Free()
+    salt.Free()
+    ret ok
+end
+
+func media(id &: tls.Identity) throw:
+    each want in [1, 7, 8]:
+        mut mark := id.Fingerprint()
+        mut offer := Vector {} as Vector<int>
+        offer.Push(want)
+        mut c := try tls.NewDtlsClient(id, mark, offer, 0 as i64)
+        mut s := try tls.NewDtlsServer(id, mark, offer)
+        mut link := Link {}
+        mut steps := 0
+        ok := try handshake(c, s, link, steps)
+        mut ck := try c.Keys()
+        mut sk := try s.Keys()
+        agreed := same(ck, sk)
+        trip := try roundtrip(want, ck)
+        println "srtp", want, ok, agreed, ck.Len(), trip
+        ck.Free()
+        sk.Free()
+        c.Free()
+        s.Free()
+        offer.Free()
+        mark.Free()
+    end
+end
+
+func main:
+    try:
+        mut id := try tls.SelfSigned("peer", 30)
+        try clean(id)
+        try data(id)
+        try early(id)
+        try garbage(id)
+        try fragments(id)
+        try shapes(id)
+        try losses(id)
+        try wrong_print(id)
+        try empty_print(id)
+        try media(id)
+        id.Free()
+    catch e:
+        println "failed", e.kind, e.message
+    end
+end

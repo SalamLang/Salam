@@ -1,0 +1,463 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package tls
+
+import crypto
+
+const _DT_MAX_MSG := 16384
+const _DT_MAX_AHEAD := 8
+const _DT_MAX_REASSEMBLY := 65536
+const _DT_MAX_TRANSCRIPT := 32768
+const _DT_MAX_RETRIES := 8
+const _DT_TIMER_START := 1000
+const _DT_TIMER_MAX := 60000
+const _DT_MTU := 1200
+const _DT_MAX_DATAGRAM := 2048
+const _DT_COOKIE_LEN := 20
+const _DT_HS_HELLO_VERIFY := 3
+const _DT_EXT_USE_SRTP := 14
+const _DT_SRTP_LABEL := "EXTRACTOR-dtls_srtp"
+const _DT_CERT_TYPE_ECDSA := 64
+
+const _DT_PART_HS := 0
+const _DT_PART_CCS := 1
+
+struct DtlsPart:
+    pub kind: int = 0
+    pub epoch: int = 0
+    pub data: Buf = Buf {}
+end
+
+struct DtlsMsg:
+    pub seq: int = 0
+    pub typ: int = 0
+    pub total: int = 0
+    pub have: int = 0
+    pub body: Buf = Buf {}
+    pub mask: Buf = Buf {}
+end
+
+struct DtlsState:
+    pub server: bool = false
+    pub mtu: int = _DT_MTU
+    pub step: int = 0
+    pub ready: bool = false
+    pub failed: bool = false
+    pub cert: Buf = Buf {}
+    pub key: PrivateKey = PrivateKey {}
+    pub want_print: Buf = Buf {}
+    pub offer: Buf = Buf {}
+    pub profile: int = 0
+    pub cookie_secret: Buf = Buf {}
+    pub cookie: Buf = Buf {}
+    pub crand: Buf = Buf {}
+    pub srand: Buf = Buf {}
+    pub transcript: Buf = Buf {}
+    pub ems: bool = false
+    pub want_ems: bool = false
+    pub suite: int = 0
+    pub cipher: int = 0
+    pub hash: int = 0
+    pub master: Buf = Buf {}
+    pub ecpriv: Buf = Buf {}
+    pub ecpub: Buf = Buf {}
+    pub shared: Buf = Buf {}
+    pub peer_cert: Buf = Buf {}
+    pub print_ok: bool = false
+    pub got_cert: bool = false
+    pub send_seq: int = 0
+    pub next_recv: int = 0
+    pub rx0: DtlsKeys = DtlsKeys {}
+    pub rx1: DtlsKeys = DtlsKeys {}
+    pub tx0: DtlsKeys = DtlsKeys {}
+    pub tx1: DtlsKeys = DtlsKeys {}
+    pub rx_epoch: int = 0
+    pub got_hvr: bool = false
+    pub cert_req: bool = false
+    pub flight: Vector<DtlsPart> = Vector {}
+    pub out: Vector<Buf> = Vector {}
+    pub app: Buf = Buf {}
+    pub held: Vector<DtlsMsg> = Vector {}
+    pub held_bytes: int = 0
+    pub deadline: i64 = 0
+    pub interval: i64 = 0
+    pub tries: int = 0
+    pub resend: bool = false
+    pub fail_kind: int = 0
+    pub err: str = ""
+end
+
+func _dt_fail(st &: DtlsState, msg: str): bool:
+    if st.err.Len() == 0:
+        st.err = msg
+    end
+    st.failed = true
+    ret false
+end
+
+func _dt_clear_flight(st &: DtlsState):
+    repeat st.flight.Len() in i:
+        mut part := st.flight.Get(i)
+        _buf_free(part.data)
+    end
+    st.flight.Clear()
+end
+
+func _dt_state_free(st &: DtlsState):
+    _dt_clear_flight(st)
+    st.flight.Free()
+    repeat st.out.Len() in i:
+        _buf_free(st.out.Ref(i))
+    end
+    st.out.Free()
+    repeat st.held.Len() in i:
+        mut m := st.held.Get(i)
+        _buf_free(m.body)
+        _buf_free(m.mask)
+    end
+    st.held.Free()
+    _dt_keys_free(st.rx0)
+    _dt_keys_free(st.rx1)
+    _dt_keys_free(st.tx0)
+    _dt_keys_free(st.tx1)
+    _buf_wipe(st.master)
+    _buf_wipe(st.shared)
+    _buf_wipe(st.ecpriv)
+    _buf_wipe(st.cookie_secret)
+    _buf_free(st.ecpub)
+    _buf_free(st.cert)
+    _buf_free(st.want_print)
+    _buf_free(st.offer)
+    _buf_free(st.cookie)
+    _buf_free(st.crand)
+    _buf_free(st.srand)
+    _buf_free(st.transcript)
+    _buf_free(st.peer_cert)
+    _buf_free(st.app)
+    FreePrivateKey(st.key)
+end
+
+func _dt_hs_header(out &: Buf, typ: int, seq: int, total: int, offset: int, flen: int):
+    _put8(out, typ)
+    _put24(out, total)
+    _put16(out, seq)
+    _put24(out, offset)
+    _put24(out, flen)
+end
+
+func _dt_message(st &: DtlsState, typ: int, body: Buf, out &: Buf):
+    _bufreset(out)
+    _dt_hs_header(out, typ, st.send_seq, body.len, 0, body.len)
+    _putbuf(out, body)
+    st.send_seq++
+end
+
+func _dt_transcript(st &: DtlsState, p: void*, n: int): bool:
+    if st.transcript.len + n > _DT_MAX_TRANSCRIPT:
+        ret _dt_fail(st, "the handshake transcript grew too large")
+    end
+    _putraw(st.transcript, p, n)
+    ret not st.transcript.bad
+end
+
+func _dt_tr_msg(st &: DtlsState, typ: int, seq: int, body: Buf): bool:
+    mut head := _newbuf(_DT_HS_HEADER)
+    defer _buf_free(head)
+    _dt_hs_header(head, typ, seq, body.len, 0, body.len)
+    if not _dt_transcript(st, head.p, head.len):
+        ret false
+    end
+    ret _dt_transcript(st, body.p, body.len)
+end
+
+func _dt_hash_transcript(st: DtlsState, out &: Buf):
+    hlen := _hash_size(st.hash)
+    _bufreset(out)
+    _putzeros(out, hlen)
+    _hash_oneshot(st.hash, st.transcript.p, st.transcript.len, out.p)
+end
+
+func _dt_part(st &: DtlsState, kind: int, epoch: int, data: Buf):
+    mut p := DtlsPart {}
+    p.kind = kind
+    p.epoch = epoch
+    p.data = _newbuf(data.len + 1)
+    _putbuf(p.data, data)
+    st.flight.Push(p)
+end
+
+func _dt_flush(st &: DtlsState, dg &: Buf):
+    if dg.len == 0:
+        ret
+    end
+    mut copy := _newbuf(dg.len)
+    _putbuf(copy, dg)
+    st.out.Push(copy)
+    _bufreset(dg)
+end
+
+func _dt_store_tx(st &: DtlsState, epoch: int, keys: DtlsKeys):
+    if epoch == 0:
+        st.tx0 = keys
+        ret
+    end
+    st.tx1 = keys
+end
+
+func _dt_emit(st &: DtlsState): bool:
+    mut dg := _newbuf(_DT_MAX_DATAGRAM)
+    defer _buf_free(dg)
+    mut one := _newbuf(1)
+    defer _buf_free(one)
+    _put8(one, 1)
+
+    repeat st.flight.Len() in i:
+        part := st.flight.Get(i)
+        mut keys := st.tx0
+        if part.epoch != 0:
+            keys = st.tx1
+        end
+        if part.epoch != 0 and not keys.live:
+            ret _dt_fail(st, "a flight part has no keys for its epoch")
+        end
+        over := _dt_overhead(keys)
+        if part.kind == _DT_PART_CCS:
+            if dg.len + over + 1 > st.mtu:
+                _dt_flush(st, dg)
+            end
+            if not _dt_seal(keys, REC_CHANGE_CIPHER_SPEC, one.p, 1, dg):
+                ret _dt_fail(st, "could not write ChangeCipherSpec")
+            end
+            _dt_store_tx(st, part.epoch, keys)
+            continue
+        end
+
+        typ := _bufat(part.data, 0)
+        total := part.data.len - _DT_HS_HEADER
+        mut offset := 0
+        mut first := true
+        until offset < total or first:
+            first = false
+            mut room := st.mtu - over - _DT_HS_HEADER - dg.len
+            if room < 64 and dg.len > 0:
+                _dt_flush(st, dg)
+                room = st.mtu - over - _DT_HS_HEADER
+            end
+            mut take := total - offset
+            if take > room:
+                take = room
+            end
+            mut frag := _newbuf(take + _DT_HS_HEADER)
+            defer _buf_free(frag)
+            _dt_hs_header(
+                frag, typ, (_bufat(part.data, 4) << 8) | _bufat(part.data, 5), total, offset, take
+            )
+            _putraw(frag, _bufptr(part.data, _DT_HS_HEADER + offset), take)
+            if not _dt_seal(keys, REC_HANDSHAKE, frag.p, frag.len, dg):
+                ret _dt_fail(st, "could not write a handshake record")
+            end
+            _dt_store_tx(st, part.epoch, keys)
+            offset += take
+        end
+    end
+    _dt_flush(st, dg)
+    ret not st.failed
+end
+
+func _dt_send_flight(st &: DtlsState, now: i64, timed: bool): bool:
+    if not _dt_emit(st):
+        ret false
+    end
+    st.tries = 0
+    st.interval = _DT_TIMER_START as i64
+    st.deadline = timed ? now + st.interval : (0 as i64)
+    ret true
+end
+
+func _dt_new_epoch(st &: DtlsState, send: bool, block: Buf, koff: int, ivoff: int):
+    klen := _cipher_keylen(st.cipher)
+    ivlen := _tk12_ivlen(st.cipher)
+    if send:
+        _dt_keys_free(st.tx1)
+        st.tx1 = DtlsKeys {}
+        st.tx1.tk = _tk_from_block(block, koff, klen, ivoff, ivlen, st.cipher)
+        st.tx1.epoch = 1
+        st.tx1.window_top = -1
+        st.tx1.live = true
+        ret
+    end
+    _dt_keys_free(st.rx1)
+    st.rx1 = DtlsKeys {}
+    st.rx1.tk = _tk_from_block(block, koff, klen, ivoff, ivlen, st.cipher)
+    st.rx1.epoch = 1
+    st.rx1.window_top = -1
+    st.rx1.live = true
+end
+
+func _dt_install(st &: DtlsState): bool:
+    klen := _cipher_keylen(st.cipher)
+    ivlen := _tk12_ivlen(st.cipher)
+    total := 2 * klen + 2 * ivlen
+    mut block := _newbuf(total)
+    defer _buf_wipe(block)
+    _putzeros(block, total)
+    _tls12_key_block(st.hash, st.master.p, st.master.len, st.srand, st.crand, block.p, total)
+
+    client_key := 0
+    server_key := klen
+    client_iv := 2 * klen
+    server_iv := 2 * klen + ivlen
+    if st.server:
+        _dt_new_epoch(st, true, block, server_key, server_iv)
+        _dt_new_epoch(st, false, block, client_key, client_iv)
+    else:
+        _dt_new_epoch(st, true, block, client_key, client_iv)
+        _dt_new_epoch(st, false, block, server_key, server_iv)
+    end
+    ret st.tx1.tk.live and st.rx1.tk.live
+end
+
+func _dt_master(st &: DtlsState): bool:
+    _bufreset(st.master)
+    _putzeros(st.master, MASTER_SECRET_LEN)
+    if st.ems:
+        mut session := _newbuf(64)
+        defer _buf_free(session)
+        _dt_hash_transcript(st, session)
+        _tls12_master_ext(st.hash, st.shared.p, st.shared.len, session, st.master.p)
+    else:
+        _tls12_master(st.hash, st.shared.p, st.shared.len, st.crand, st.srand, st.master.p)
+    end
+    st.master.len = MASTER_SECRET_LEN
+    ret _dt_install(st)
+end
+
+func _dt_verify_data(st: DtlsState, client: bool, out &: Buf):
+    mut th := _newbuf(64)
+    defer _buf_free(th)
+    _dt_hash_transcript(st, th)
+    _bufreset(out)
+    _putzeros(out, VERIFY_DATA_LEN)
+    label := client ? PRF_LABEL_CLIENT_FINISHED : PRF_LABEL_SERVER_FINISHED
+    _tls12_verify_data(st.hash, st.master.p, st.master.len, label, th, out.p)
+end
+
+func _dt_export(st: DtlsState, out &: Buf, olen: int):
+    mut seed := _newbuf(64)
+    defer _buf_free(seed)
+    _putbuf(seed, st.crand)
+    _putbuf(seed, st.srand)
+    _bufreset(out)
+    _putzeros(out, olen)
+    _prf(st.hash, st.master.p, st.master.len, _DT_SRTP_LABEL, seed, out.p, olen)
+end
+
+func _dt_random(out &: Buf):
+    _bufreset(out)
+    _putzeros(out, 32)
+    crypto.RandomBytes(out.p, 32)
+end
+
+func _dt_gen_key(st &: DtlsState): bool:
+    cv := _curve_p256()
+    mut x := _newbuf(cv.nb)
+    defer _buf_free(x)
+    mut y := _newbuf(cv.nb)
+    defer _buf_free(y)
+    repeat 16:
+        _bufreset(x)
+        _bufreset(y)
+        _putzeros(x, cv.nb)
+        _putzeros(y, cv.nb)
+        _bufreset(st.ecpriv)
+        _putzeros(st.ecpriv, cv.nb)
+        crypto.RandomBytes(st.ecpriv.p, cv.nb)
+        if _p256_base_mul(st.ecpriv.p, x.p, y.p):
+            _bufreset(st.ecpub)
+            _put8(st.ecpub, 4)
+            _putbuf(st.ecpub, x)
+            _putbuf(st.ecpub, y)
+            ret not st.ecpub.bad
+        end
+    end
+    ret false
+end
+
+func _dt_shared(st &: DtlsState, peer: Reader): bool:
+    cv := _curve_p256()
+    if peer.len != 1 + 2 * cv.nb:
+        ret false
+    end
+    mut point := _newbuf(peer.len)
+    defer _buf_free(point)
+    repeat peer.len in i:
+        _put8(point, _rdat(peer, i))
+    end
+    _bufreset(st.shared)
+    _putzeros(st.shared, cv.nb)
+    ret _p256_ecdh(st.ecpriv.p, point.p, point.len, st.shared.p)
+end
+
+func _dt_cookie(st: DtlsState, out &: Buf, crand: Reader):
+    mut mac := _newbuf(32)
+    defer _buf_wipe(mac)
+    _putzeros(mac, 32)
+    mut seed := _newbuf(32)
+    defer _buf_free(seed)
+    repeat crand.len in i:
+        _put8(seed, _rdat(crand, i))
+    end
+    _hmac(HASH_SHA256, st.cookie_secret.p, st.cookie_secret.len, seed.p, seed.len, mac.p)
+    _bufreset(out)
+    _putraw(out, mac.p, _DT_COOKIE_LEN)
+end
+
+func _dt_sign_p256(st: DtlsState, content: Buf, out &: Buf): bool:
+    mut digest := _newbuf(SHA256_SIZE)
+    defer _buf_free(digest)
+    _putzeros(digest, SHA256_SIZE)
+    _hash_oneshot(HASH_SHA256, content.p, content.len, digest.p)
+    mut r := _newbuf(32)
+    defer _buf_free(r)
+    mut s := _newbuf(32)
+    defer _buf_free(s)
+    _putzeros(r, 32)
+    _putzeros(s, 32)
+    if not _ecdsa_p256_sign(st.key.ec_scalar.p, digest.p, SHA256_SIZE, r.p, s.p):
+        ret false
+    end
+    _ecdsa_der_encode(r.p, s.p, 32, out)
+    ret not out.bad
+end
+
+func _dt_peer_leaf(st: DtlsState): Cert:
+    ret _cert_parse(st.peer_cert.p, st.peer_cert.len)
+end
+
+func _dt_check_print(st &: DtlsState): bool:
+    mut digest := _newbuf(SHA256_SIZE)
+    defer _buf_free(digest)
+    _putzeros(digest, SHA256_SIZE)
+    _sha256(st.peer_cert.p, st.peer_cert.len, digest.p)
+    if st.want_print.len != SHA256_SIZE:
+        st.fail_kind = 1
+        ret _dt_fail(st, "no fingerprint was given for the other side")
+    end
+    if not _cteq(digest.p, st.want_print.p, SHA256_SIZE):
+        st.fail_kind = 1
+        ret _dt_fail(st, "the certificate does not match the fingerprint")
+    end
+    st.print_ok = true
+    ret true
+end

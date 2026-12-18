@@ -1,0 +1,194 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package tls
+
+@en "SRTP_AES128_CM_SHA1_80"
+@fa "اس آر تی پی ای ای اس۱۲۸ با اچ مک"
+pub const SRTP_AES128_CM_SHA1_80 := 1
+
+@en "SRTP_AEAD_AES_128_GCM"
+@fa "اس آر تی پی ای ای اس۱۲۸ جی سی ام"
+pub const SRTP_AEAD_AES_128_GCM := 7
+
+@en "SRTP_AEAD_AES_256_GCM"
+@fa "اس آر تی پی ای ای اس۲۵۶ جی سی ام"
+pub const SRTP_AEAD_AES_256_GCM := 8
+
+@en "Dtls"
+@fa "دی تی ال اس"
+pub struct Dtls:
+    pub _state: DtlsState = DtlsState {}
+
+    @en "Feed"
+    @fa "دریافت"
+    pub func Feed(datagram: Vector<u8>, now: i64) throw:
+        mut s := this._state
+        mut raw := _dt_hold(datagram)
+        ok := _dt_feed(s, _newreader(raw.p, raw.len), now)
+        _buf_free(raw)
+        this._state = s
+        if not ok:
+            throw Error.New(_dt_kind(s), s.err)
+        end
+    end
+
+    @en "SetMtu"
+    @fa "تنظیم ام تی یو"
+    pub func SetMtu(bytes: int) throw:
+        if bytes < 256 or bytes > 1500:
+            throw Error.New(ErrorKind.OutOfRange, "a datagram path holds 256 bytes up to 1500")
+        end
+        mut s := this._state
+        s.mtu = bytes
+        this._state = s
+    end
+
+    @en "Tick"
+    @fa "رسیدگی به زمان"
+    pub func Tick(now: i64) throw:
+        mut s := this._state
+        ok := _dt_tick(s, now)
+        this._state = s
+        if not ok:
+            throw Error.New(_dt_kind(s), s.err)
+        end
+    end
+
+    @en "Poll"
+    @fa "برداشت"
+    pub func Poll(): Vector<u8>:
+        mut s := this._state
+        if s.out.Len() == 0:
+            ret Vector {}
+        end
+        mut b := s.out.RemoveAt(0)
+        this._state = s
+        out := _dt_to_vector(b)
+        _buf_free(b)
+        ret out
+    end
+
+    @en "Deadline"
+    @fa "مهلت"
+    pub func Deadline(): i64:
+        ret this._state.deadline
+    end
+
+    @en "Ready"
+    @fa "آماده"
+    pub func Ready(): bool:
+        ret this._state.ready
+    end
+
+    @en "Profile"
+    @fa "نمایه"
+    pub func Profile(): int:
+        if not this._state.ready:
+            ret 0
+        end
+        ret this._state.profile
+    end
+
+    @en "Keys"
+    @fa "کلیدهای اس آر تی پی"
+    pub func Keys(): Vector<u8> throw:
+        if not this._state.ready or not this._state.print_ok:
+            throw Error.New(ErrorKind.Unavailable, "the handshake is not finished")
+        end
+        n := _dt_key_len(this._state.profile)
+        if n == 0:
+            throw Error.New(ErrorKind.Unavailable, "the two sides agreed on no SRTP profile")
+        end
+        mut b := _newbuf(n)
+        defer _buf_wipe(b)
+        _dt_export(this._state, b, n)
+        ret _dt_to_vector(b)
+    end
+
+    @en "Send"
+    @fa "فرستادن"
+    pub func Send(data: Vector<u8>) throw:
+        mut s := this._state
+        if not s.ready:
+            throw Error.New(ErrorKind.Unavailable, "the handshake is not finished")
+        end
+        room := s.mtu - _dt_overhead(s.tx1)
+        if data.Len() < 1 or data.Len() > room:
+            throw Error.New(ErrorKind.OutOfRange, "a datagram must hold 1 byte up to the MTU")
+        end
+        mut dg := _newbuf(data.Len() + 64)
+        mut raw := _dt_hold(data)
+        mut keys := s.tx1
+        ok := _dt_seal(keys, REC_APPLICATION_DATA, raw.p, raw.len, dg)
+        s.tx1 = keys
+        _buf_free(raw)
+        if not ok:
+            _buf_free(dg)
+            this._state = s
+            throw Error.New(ErrorKind.OutOfRange, "this key has sent its last datagram")
+        end
+        s.out.Push(dg)
+        this._state = s
+    end
+
+    @en "Read"
+    @fa "خواندن"
+    pub func Read(): Vector<u8>:
+        mut s := this._state
+        out := _dt_to_vector(s.app)
+        _bufreset(s.app)
+        this._state = s
+        ret out
+    end
+
+    @en "Reason"
+    @fa "علت خطا"
+    pub func Reason(): str:
+        ret this._state.err
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        mut s := this._state
+        _dt_state_free(s)
+        this._state = s
+    end
+end
+
+@en "NewDtlsClient"
+@fa "دی تی ال اس کارخواه تازه"
+pub func NewDtlsClient(
+    id: Identity, fingerprint: Vector<u8>, profiles: Vector<int>, now: i64
+): Dtls throw:
+    mut d := Dtls {}
+    try _dt_setup(d._state, id, fingerprint, profiles, false)
+    mut s := d._state
+    _dt_random(s.crand)
+    if not _dt_client_flight2(s, now):
+        d._state = s
+        d.Free()
+        throw Error.New(ErrorKind.Internal, "could not build the first flight")
+    end
+    d._state = s
+    ret d
+end
+
+@en "NewDtlsServer"
+@fa "دی تی ال اس کارساز تازه"
+pub func NewDtlsServer(id: Identity, fingerprint: Vector<u8>, profiles: Vector<int>): Dtls throw:
+    mut d := Dtls {}
+    try _dt_setup(d._state, id, fingerprint, profiles, true)
+    ret d
+end

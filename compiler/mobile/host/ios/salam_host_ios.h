@@ -1,0 +1,44 @@
+/* Shared by salam_host.m and the feature files. They are one source file in a
+ * build with Xcode (features.m includes them all). With SALAM_HOST_SPLIT=1 each
+ * optional feature is an object of its own, see tools/bash/build-ios-pack.sh. */
+#ifndef SALAM_HOST_IOS_H
+#define SALAM_HOST_IOS_H
+
+#import <UIKit/UIKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
+#import <CoreLocation/CoreLocation.h>
+#import <PhotosUI/PhotosUI.h>
+#import <UserNotifications/UserNotifications.h>
+#import <Security/Security.h>
+#import <Network/Network.h>
+#import <LocalAuthentication/LocalAuthentication.h>
+#if SALAM_HOST_CONTACTS
+#import <Contacts/Contacts.h>
+#endif
+#if SALAM_HOST_BLUETOOTH
+#import <CoreBluetooth/CoreBluetooth.h>
+#endif
+#include <sys/utsname.h>
+#include <execinfo.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "../common/salam_host_common.h"
+
+#define run_main_sync salam_ios_main_sync
+#define top_controller salam_ios_top_controller
+void run_main_sync(void (^fn)(void));
+UIViewController *top_controller(void);
+
+/* The state of a permission as salam_host_perm_state gives it, or -1 when the
+ * app is built without the feature. ask shows the system dialog. */
+int salam_ios_contacts_perm(int ask);
+int salam_ios_bluetooth_perm(int ask);
+
+#endif

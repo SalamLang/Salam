@@ -89,6 +89,7 @@ object Haptic {
             }
         }
         if (times.isEmpty() || levels.all { it == 0 }) return false
+        if (looped && !Host.resumed) return false
         return try {
             v.cancel()
             looping = looped

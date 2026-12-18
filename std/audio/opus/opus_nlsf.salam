@@ -1,0 +1,312 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package opus
+
+const _ORDER_16 := [0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14, 1]
+const _ORDER_10 := [0, 9, 6, 3, 4, 5, 8, 1, 2, 7]
+
+struct _Nlsf:
+    pub cos: int* = null
+    pub p: int* = null
+    pub q: int* = null
+    pub wide: int* = null
+    pub gain: int* = null
+    pub res: int* = null
+    pub select: int* = null
+    pub pred: int* = null
+end
+
+func _nlsf_alloc(t &: _Nlsf):
+    t.cos = _ints(16)
+    t.p = _ints(9)
+    t.q = _ints(9)
+    t.wide = _ints(16)
+    t.gain = _ints(16)
+    t.res = _ints(16)
+    t.select = _ints(16)
+    t.pred = _ints(16)
+end
+
+func _nlsf_free(t &: _Nlsf):
+    _release_ints(t.cos)
+    _release_ints(t.p)
+    _release_ints(t.q)
+    _release_ints(t.wide)
+    _release_ints(t.gain)
+    _release_ints(t.res)
+    _release_ints(t.select)
+    _release_ints(t.pred)
+end
+
+func _round_wide(v: i64, n: int): i64:
+    ret ((v >> (n - 1)) + (1 as i64)) >> 1
+end
+
+func _wide_mul(a: int, b: int, n: int): int:
+    ret _round_wide((a as i64) * (b as i64), n) as int
+end
+
+func _nlsf_unpack(t &: _Nlsf, index: int, order: int):
+    wide := order == 16
+    half := order >> 1
+    repeat half in k:
+        entry := wide ? _NLSF_SELECT_WB[index * half + k] : _NLSF_SELECT_NB[index * half + k]
+        i := 2 * k
+        a := i + (entry & 1) * (order - 1)
+        b := i + 1 + ((entry >> 4) & 1) * (order - 1)
+        t.select[i] = ((entry >> 1) & 7) * 9
+        t.select[i + 1] = ((entry >> 5) & 7) * 9
+        t.pred[i] = wide ? _NLSF_PRED_WB[a] : _NLSF_PRED_NB[a]
+        t.pred[i + 1] = wide ? _NLSF_PRED_WB[b] : _NLSF_PRED_NB[b]
+    end
+end
+
+func _nlsf_gap(order: int, i: int): int:
+    ret order == 16 ? _NLSF_DELTA_WB[i] : _NLSF_DELTA_NB[i]
+end
+
+func _nlsf_sort(x: int*, n: int):
+    mut i := 1
+    until i < n:
+        v := x[i]
+        mut j := i - 1
+        until j >= 0 and x[j] > v:
+            x[j + 1] = x[j]
+            j--
+        end
+        x[j + 1] = v
+        i++
+    end
+end
+
+func _nlsf_stabilize(x: int*, n: int):
+    repeat 20:
+        mut worst := x[0] - _nlsf_gap(n, 0)
+        mut at := 0
+        repeat 1 to n - 1 in i:
+            d := x[i] - (x[i - 1] + _nlsf_gap(n, i))
+            if d < worst:
+                worst = d
+                at = i
+            end
+        end
+        last := 32768 - (x[n - 1] + _nlsf_gap(n, n))
+        if last < worst:
+            worst = last
+            at = n
+        end
+        if worst >= 0:
+            ret
+        end
+        if at == 0:
+            x[0] = _nlsf_gap(n, 0)
+        else at == n:
+            x[n - 1] = 32768 - _nlsf_gap(n, n)
+        else:
+            half := _nlsf_gap(n, at) >> 1
+            mut lo := half
+            repeat at in k:
+                lo += _nlsf_gap(n, k)
+            end
+            mut hi := 32768 - half
+            repeat at + 1 to n in k:
+                hi -= _nlsf_gap(n, k)
+            end
+            mid := _round_shift(x[at - 1] + x[at], 1)
+            center := lo > hi ? _iclamp(mid, hi, lo) : _iclamp(mid, lo, hi)
+            x[at - 1] = center - half
+            x[at] = x[at - 1] + _nlsf_gap(n, at)
+        end
+    end
+    _nlsf_sort(x, n)
+    x[0] = _imax(x[0], _nlsf_gap(n, 0))
+    repeat 1 to n - 1 in i:
+        x[i] = _imax(x[i], _imin(32767, x[i - 1] + _nlsf_gap(n, i)))
+    end
+    x[n - 1] = _imin(x[n - 1], 32768 - _nlsf_gap(n, n))
+    repeat n - 2 to 0 in i:
+        x[i] = _imin(x[i], x[i + 1] - _nlsf_gap(n, i + 1))
+    end
+end
+
+func _nlsf_decode(t &: _Nlsf, out: int*, index: int*, order: int):
+    _nlsf_unpack(t, index[0], order)
+    wide := order == 16
+    step := wide ? 9830 : 11796
+    mut v := 0
+    repeat order - 1 to 0 in i:
+        pred := (v * t.pred[i]) >> 8
+        v = index[i + 1] << 10
+        if v > 0:
+            v -= 102
+        else v < 0:
+            v += 102
+        end
+        v = _add(pred, _mulwb(v, step))
+        t.res[i] = v
+    end
+    base := index[0] * order
+    repeat order in i:
+        w := wide ? _NLSF_WEIGHT_WB[base + i] : _NLSF_WEIGHT_NB[base + i]
+        c := wide ? _NLSF_CB_WB[base + i] : _NLSF_CB_NB[base + i]
+        out[i] = _iclamp((_short(t.res[i]) << 14) / w + (c << 7), 0, 32767)
+    end
+    _nlsf_stabilize(out, order)
+end
+
+func _lpc_poly(out: int*, c: int*, first: int, n: int):
+    out[0] = 65536
+    out[1] = -c[first]
+    mut k := 1
+    until k < n:
+        f := c[first + 2 * k]
+        out[k + 1] = _sub(_shl(out[k - 1], 1), _wide_mul(f, out[k], 16))
+        mut m := k
+        until m > 1:
+            out[m] = _add(out[m], _sub(out[m - 2], _wide_mul(f, out[m - 1], 16)))
+            m--
+        end
+        out[1] = _sub(out[1], f)
+        k++
+    end
+end
+
+func _widen(x: int*, at: int, n: int, chirp: int):
+    mut c := chirp
+    d := chirp - 65536
+    repeat n in i:
+        x[at + i] = _short(_round_shift(_wrap_mul(c, x[at + i]), 16))
+        c += _round_shift(_wrap_mul(c, d), 16)
+    end
+end
+
+func _widen_long(x: int*, n: int, chirp: int):
+    mut c := chirp
+    d := chirp - 65536
+    repeat n in i:
+        x[i] = _mulww(c, x[i])
+        c += _round_shift(_wrap_mul(c, d), 16)
+    end
+end
+
+func _lpc_fit(out: int*, at: int, x: int*, n: int):
+    repeat 10:
+        mut top := 0
+        mut where := 0
+        repeat n in k:
+            v := _iabs(x[k])
+            if v > top:
+                top = v
+                where = k
+            end
+        end
+        top = _round_shift(top, 5)
+        if top <= 32767:
+            repeat n in k:
+                out[at + k] = _short(_round_shift(x[k], 5))
+            end
+            ret
+        end
+        top = _imin(top, 163838)
+        _widen_long(x, n, 65470 - ((top - 32767) << 14) / ((top * (where + 1)) >> 2))
+    end
+    repeat n in k:
+        out[at + k] = _sat16(_round_shift(x[k], 5))
+        x[k] = out[at + k] << 5
+    end
+end
+
+func _lpc_step(a: int, b: int, rc: int, scale: int, n: int): i64:
+    x := a as i64
+    mut d := x - (_wide_mul(b, rc, 31) as i64)
+    top := 2147483647 as i64
+    if d > top:
+        d = top
+    else d < -top:
+        d = -top - (1 as i64)
+    end
+    ret _round_wide(d * (scale as i64), n)
+end
+
+func _lpc_gain(t &: _Nlsf, coef: int*, at: int, order: int): int:
+    a := t.gain
+    mut dc := 0
+    repeat order in k:
+        dc += coef[at + k]
+        a[k] = _shl(coef[at + k], 12)
+    end
+    if dc >= 4096:
+        ret 0
+    end
+    mut gain := 1073741824
+    mut k := order - 1
+    until k >= 0:
+        if a[k] > 16773022 or a[k] < -16773022:
+            ret 0
+        end
+        rc := -(a[k] << 7)
+        m := 1073741824 - _high_mul(rc, rc)
+        gain = _high_mul(gain, m) << 2
+        if gain < 107374:
+            ret 0
+        end
+        if k > 0:
+            n := 32 - _clz(_iabs(m))
+            scale := _inverse(m, n + 30)
+            repeat (k + 1) >> 1 in i:
+                x := a[i]
+                y := a[k - i - 1]
+                u := _lpc_step(x, y, rc, scale, n)
+                v := _lpc_step(y, x, rc, scale, n)
+                if u != ((u as int) as i64) or v != ((v as int) as i64):
+                    ret 0
+                end
+                a[i] = u as int
+                a[k - i - 1] = v as int
+            end
+        end
+        k--
+    end
+    ret gain
+end
+
+func _nlsf_to_lpc(t &: _Nlsf, out: int*, at: int, x: int*, order: int):
+    repeat order in k:
+        whole := x[k] >> 8
+        frac := x[k] & 255
+        c := _LSF_COS[whole]
+        d := _LSF_COS[whole + 1] - c
+        slot := order == 16 ? _ORDER_16[k] : _ORDER_10[k]
+        t.cos[slot] = _round_shift((c << 8) + d * frac, 4)
+    end
+    half := order >> 1
+    _lpc_poly(t.p, t.cos, 0, half)
+    _lpc_poly(t.q, t.cos, 1, half)
+    repeat half in k:
+        a := _add(t.p[k + 1], t.p[k])
+        b := _sub(t.q[k + 1], t.q[k])
+        t.wide[k] = _sub(_sub(0, b), a)
+        t.wide[order - k - 1] = _sub(b, a)
+    end
+    _lpc_fit(out, at, t.wide, order)
+    repeat 16 in i:
+        if _lpc_gain(t, out, at, order) != 0:
+            ret
+        end
+        _widen_long(t.wide, order, 65536 - (2 << i))
+        repeat order in k:
+            out[at + k] = _short(_round_shift(t.wide[k], 5))
+        end
+    end
+end

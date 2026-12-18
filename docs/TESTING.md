@@ -1,5 +1,7 @@
 # Testing Salam programs
 
+Most of this page needs a release newer than 0.7.6 (`salam version` prints yours).
+
 `salam test` discovers and runs test files. It needs no configuration: point it
 at a directory (the default is the current one) and it walks it recursively.
 
@@ -141,7 +143,7 @@ end
   `salam build`, `salam run`, `salam check` or the editor. Helpers that only
   tests call are not reported either. The same goes for `setup` and
   `teardown` (Persian `آماده سازی`, `پاک سازی`) with no parameters and no
-  result.
+  result, when the program has at least one test or benchmark.
 - `main` never calls the tests, so the native and C backends leave them, and
   code that only they reach, out of the executable.
 - `salam test app.salam` runs them: it compiles a copy of the file in which
@@ -531,7 +533,7 @@ end
 
 | Function | Persian | Meaning |
 | --- | --- | --- |
-| `testing.Log(msg)` | `ثبت گزارش` | print a note at once, indented under the test like a failure |
+| `testing.Log(msg)` | `ثبت گزارش` | print a note at once, indented under the test with the file and line of the call, like a failure |
 | `testing.TempDir()` | `پوشه موقت آزمون` | create a new, empty directory under the system temp directory; every call gives a different one, and it is removed when the test ends |
 | `testing.Cleanup(fn)` | `پاک سازی` | run `fn` when the test (or subtest) ends; functions run in reverse order of registration |
 | `testing.Run(name, fn)` | `اجرای زیرآزمون` | run `fn` as a subtest named `parent/name`, with its own verdict; returns `true` when it passed |
@@ -572,11 +574,12 @@ end
 
 `--run=test_slug/Salam` selects subtests: the filter is split at `/`, and each
 part is matched against the name at that level (`^` and `$` anchor each part,
-as for test names). Levels with no part of their own run everything.
+as for test names). Levels with no part of their own run everything. A newline
+in a subtest name is shown as `\n`, and the filters match the shown name.
 
 ## Benchmarks: `bench_` functions
 
-A function named `bench_...` (Persian: a name starting with `محک`) with no
+A function named `bench_...` (Persian: the word `محک`, as in `محک جمع`) with no
 parameters in a `*_test.salam` file is a benchmark. A normal `salam test` ignores
 it. `salam test --bench` runs only the benchmarks, each one in a loop that
 doubles until the loop takes at least 100 ms, and prints the mean time:
@@ -595,7 +598,8 @@ functions keep setup out of the measurement:
   loop is timed; `Loop` grows the count itself and prints the `bench` line.
 - `testing.BenchReset()` (Persian `بازنشانی زمان محک`): call it after the setup
   in a body without `Loop`, and the time spent so far in that iteration is not
-  counted.
+  counted. The setup itself still runs again on every iteration, so a slow
+  setup makes the benchmark slow to finish; use `Loop` when the setup is heavy.
 
 ```salam fragment
 func bench_sum():
@@ -717,8 +721,10 @@ prints a line diff when they differ. `name` may contain `/` to use
 subdirectories of `testdata`. A name that starts with `/`, has a `..` part,
 or contains `\` or `:` is a failure, so a test never reads or writes a file
 outside `testdata`. Run the tests with `SALAM_TEST_UPDATE=1`
-(what `salam test --update` sets) to write the files instead; review the
-change with `git diff` and commit the files with the test.
+(what `salam test --update` sets) to write the files instead. A file whose
+content changes gets an `updated <path>` line in the test's output
+(`--verbose` shows it for a passing test). Review the change with `git diff`
+and commit the files with the test.
 
 ```salam fragment
 func test_render_report():
@@ -822,6 +828,12 @@ and `--bench` are refused.
 | `skip` | `file`, `test`, `reason` |
 | `file_end` | `file`, `status`, `tests`, `passed`, `failed`, `skipped`, `ms`, `reason` |
 | `summary` | `files`, `failed_files`, `tests`, `failed`, `skipped` (the last line) |
+
+In `fail`, `message` is the first line of the first failure of the test, and
+`details` lists every failure as `file:line: message`, one after the other; a
+failure in a subtest has the subtest's name before the message. `line` is the
+line of the test function. JUnit puts the same text in `<failure>`, and
+TeamCity in the `details` attribute of `testFailed`.
 
 A whole-program or compile-check file is one test named after the file.
 `--format=junit` prints a JUnit XML report on standard output, one

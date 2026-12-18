@@ -432,6 +432,13 @@ if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan || us
     HOST_LIBS="$HOST_LIBS -framework CoreBluetooth"
     HOST_FWS="$HOST_FWS CoreBluetooth"
 fi
+SENSOR=0
+if uses_host_call salam_host_sensor_start || uses_host_call salam_host_sensor_available; then
+    SENSOR=1
+    HOST_DEFS="$HOST_DEFS -DSALAM_HOST_SENSOR=1"
+    HOST_LIBS="$HOST_LIBS -framework CoreMotion"
+    HOST_FWS="$HOST_FWS CoreMotion"
+fi
 CAMERA=0
 for call in supported list open close state torch seq read; do
     if uses_host_call "salam_host_camera_$call"; then
@@ -495,7 +502,7 @@ add_usage() {
     USAGE_KEYS="$USAGE_KEYS
     <key>$1</key><string>$2</string>"
 }
-if uses_host_call salam_host_location_request; then
+if uses_host_call salam_host_location_request || uses_host_call salam_host_location_watch; then
     add_usage NSLocationWhenInUseUsageDescription "$NAME uses your location."
 fi
 if [ "$CAMERA" = 1 ]; then
@@ -517,6 +524,9 @@ if uses_host_call salam_host_auth_request; then
 fi
 if [ "$CONTACTS" = 1 ]; then
     add_usage NSContactsUsageDescription "$NAME reads your contacts."
+fi
+if [ "$SENSOR" = 1 ]; then
+    add_usage NSMotionUsageDescription "$NAME reads the motion sensors and counts steps."
 fi
 if [ "$BLUETOOTH" = 1 ]; then
     add_usage NSBluetoothAlwaysUsageDescription "$NAME uses Bluetooth to find and connect to nearby devices."

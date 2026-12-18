@@ -1077,6 +1077,9 @@ fi
 export SALAM_C_STRICT
 : "${SALAM_EXEC_TIMEOUT_MS:=120000}"
 export SALAM_EXEC_TIMEOUT_MS
+# No test may reach the real system bus (Bluetooth, network, power) of this machine.
+DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent/salam-system-bus
+export DBUS_SYSTEM_BUS_ADDRESS
 
 case "$(uname -s 2>/dev/null)" in
 Linux) HOST_OS=linux ;;

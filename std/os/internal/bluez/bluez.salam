@@ -1,0 +1,1594 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "os/internal/bluez"
+@fa "بلوتوث لینوکس"
+package bluez
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import mem
+    import os.dbus
+    import str
+    import time
+
+    const _service := "org.bluez"
+    const _adapter_iface := "org.bluez.Adapter1"
+    const _device_iface := "org.bluez.Device1"
+    const _service_iface := "org.bluez.GattService1"
+    const _chr_iface := "org.bluez.GattCharacteristic1"
+    const _objects_iface := "org.freedesktop.DBus.ObjectManager"
+
+    const _max_adapters := 16
+    const _max_devices := 256
+    const _max_services := 1024
+    const _max_chrs := 4096
+    const _max_links := 32
+    const _max_found := 200
+    const _max_inbox := 256
+    const _max_slots := 1024
+    const _max_waiting := 64
+    const _max_value := 512
+    const _max_name := 248
+    const _start_ms := 2000
+    const _op_ms := 35000
+    const _connect_ms := 60000
+    const _idle_ms := 10000
+
+    const _read := 0
+    const _write := 1
+    const _notify := 2
+
+    mut _bus := dbus.Bus {}
+    mut _owner := ""
+    mut _loaded := false
+    mut _refused := false
+    mut _retry := 0 as i64
+    mut _used := 0 as i64
+    mut _changed := false
+    mut _scan_until := 0 as i64
+    mut _scan_serial := 0 as u32
+    mut _adapters := Vector {} as Vector<_Adapter>
+    mut _devices := Vector {} as Vector<_Device>
+    mut _services := Vector {} as Vector<_Node>
+    mut _chrs := Vector {} as Vector<_Node>
+    mut _found := Vector {} as Vector<_Found>
+    mut _links := Vector {} as Vector<_Link>
+    mut _slots := Vector {} as Vector<_Slot>
+    mut _inbox := Vector {} as Vector<str>
+
+    struct _Adapter:
+        pub path: str = ""
+        pub powered: bool = false
+    end
+
+    struct _Device:
+        pub path: str = ""
+        pub address: str = ""
+        pub name: str = ""
+        pub rssi: int = 0
+        pub near: bool = false
+        pub paired: bool = false
+        pub connected: bool = false
+        pub resolved: bool = false
+        pub closing: bool = false
+    end
+
+    struct _Node:
+        pub path: str = ""
+        pub uuid: str = ""
+        pub flags: int = 0
+    end
+
+    struct _Found:
+        pub id: str = ""
+        pub name: str = ""
+        pub rssi: int = 0
+        pub paired: bool = false
+    end
+
+    struct _Op:
+        pub kind: int = 0
+        pub chr: str = ""
+        pub key: str = ""
+        pub data: str = ""
+        pub on: bool = false
+    end
+
+    struct _Link:
+        pub id: str = ""
+        pub path: str = ""
+        pub state: int = 0
+        pub round: u32 = 0
+        pub linked: bool = false
+        pub shared: bool = false
+        pub due: i64 = 0
+        pub mtu: int = 23
+        pub rssi: int = 0
+        pub busy: u32 = 0
+        pub asked: u32 = 0
+        pub now: _Op = _Op {}
+        pub queue: Vector<_Op> = Vector {}
+        pub subs: Vector<str> = Vector {}
+        pub held: Vector<str> = Vector {}
+    end
+
+    struct _Slot:
+        pub key: str = ""
+        pub read: int = 0
+        pub write: int = 0
+        pub value: str = ""
+    end
+
+    func _drop(s: str):
+        if s != "":
+            mem.Free(s as void*)
+        end
+    end
+
+    func _none(): Vector<dbus.Value>:
+        ret Vector {}
+    end
+
+    func _key(id: str, svc: str, chr: str): str:
+        mut b := str.NewBuilder()
+        str.BufAppend(b, id)
+        str.BufAppend(b, "\x1f")
+        str.BufAppend(b, svc)
+        str.BufAppend(b, "\x1f")
+        str.BufAppend(b, chr)
+        out := str.Clone(str.BufStr(b))
+        str.BufFree(b)
+        ret out
+    end
+
+    func _within(path: str, root: str): bool:
+        n := root.Len()
+        ret path.Len() > n and path.StartsWith(root) and path[n] as int == 47
+    end
+
+    func _clean_name(raw: str): str:
+        mut n := raw.Len()
+        if n > _max_name:
+            n = _max_name
+            until n > 0 and ((raw[n] as int) & 192) == 128:
+                n--
+            end
+        end
+        mut b := str.NewBuilder()
+        repeat n in i:
+            c := (raw[i] as int) & 255
+            if c >= 32 and c != 127:
+                str.BufAppendChar(b, raw[i] as int)
+            end
+        end
+        out := str.Clone(str.BufStr(b))
+        str.BufFree(b)
+        ret out
+    end
+
+    func _hex_char(c: int): bool:
+        ret (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+    end
+
+    func _is_address(text: str): bool:
+        if text.Len() != 17:
+            ret false
+        end
+        repeat 17 in i:
+            c := text[i] as int
+            if i % 3 == 2:
+                if c != 58:
+                    ret false
+                end
+            else not _hex_char(c):
+                ret false
+            end
+        end
+        ret true
+    end
+
+    func _is_uuid(text: str): bool:
+        if text.Len() != 36:
+            ret false
+        end
+        repeat 36 in i:
+            c := text[i] as int
+            if i == 8 or i == 13 or i == 18 or i == 23:
+                if c != 45:
+                    ret false
+                end
+            else not _hex_char(c):
+                ret false
+            end
+        end
+        ret true
+    end
+
+    func _prop(props: dbus.Value, name: str, sig: str, out &: dbus.Value): bool:
+        each entry in props.items:
+            if entry.items.Len() == 2 and entry.items.Get(0).s == name:
+                mut v := entry.items.Get(1)
+                if v.sig == "v" and v.items.Len() == 1:
+                    v = v.items.Get(0)
+                end
+                if v.sig != sig:
+                    ret false
+                end
+                out = v
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func _hex_of(v: dbus.Value): str:
+        digits := "0123456789abcdef"
+        mut b := str.NewBuilder()
+        each x in v.items:
+            n := (x.n as int) & 255
+            str.BufAppendChar(b, digits[n >> 4] as int)
+            str.BufAppendChar(b, digits[n & 15] as int)
+        end
+        out := str.Clone(str.BufStr(b))
+        str.BufFree(b)
+        ret out
+    end
+
+    func _nibble(c: int): int:
+        ret c >= 97 ? c - 87 : (c >= 65 ? c - 55 : c - 48)
+    end
+
+    func _bytes_of(hex: str): dbus.Value:
+        mut items := Vector {} as Vector<dbus.Value>
+        repeat hex.Len() / 2 in i:
+            items.Push(dbus.Byte((_nibble(hex[i * 2] as int) * 16 + _nibble(hex[i * 2 + 1] as int)) as u8))
+        end
+        ret dbus.Array("y", items)
+    end
+
+    func _flag(name: str): int:
+        ret match name:
+            "broadcast": 1 end
+            "read": 2 end
+            "write-without-response": 4 end
+            "write": 8 end
+            "notify": 16 end
+            "indicate": 32 end
+            "authenticated-signed-writes": 64 end
+            "extended-properties": 128 end
+            else: 0 end
+        end
+    end
+
+    func _adapter_at(path: str): int:
+        repeat _adapters.Len() in i:
+            if _adapters.Get(i).path == path:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _adapter(): int:
+        mut best := -1
+        repeat _adapters.Len() in i:
+            a := _adapters.Get(i)
+            if best < 0:
+                best = i
+            else:
+                b := _adapters.Get(best)
+                if (a.powered and not b.powered) or (a.powered == b.powered and a.path < b.path):
+                    best = i
+                end
+            end
+        end
+        ret best
+    end
+
+    func _device_at(path: str): int:
+        repeat _devices.Len() in i:
+            if _devices.Get(i).path == path:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _device_of(id: str): int:
+        a := _adapter()
+        if a < 0:
+            ret -1
+        end
+        root := _adapters.Get(a).path
+        repeat _devices.Len() in i:
+            d := _devices.Get(i)
+            if _within(d.path, root) and str.EqualFold(d.address, id):
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _node_at(nodes: Vector<_Node>, path: str): int:
+        repeat nodes.Len() in i:
+            if nodes.Get(i).path == path:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _chr_of(dev: str, svc: str, chr: str): int:
+        repeat _services.Len() in i:
+            s := _services.Get(i)
+            if s.uuid == svc and _within(s.path, dev):
+                repeat _chrs.Len() in k:
+                    c := _chrs.Get(k)
+                    if c.uuid == chr and _within(c.path, s.path):
+                        ret k
+                    end
+                end
+            end
+        end
+        ret -1
+    end
+
+    func _link_of(id: str): int:
+        repeat _links.Len() in i:
+            if _links.Get(i).id == id:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _link_in(round: u32): int:
+        repeat _links.Len() in i:
+            if _links.Get(i).round == round:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _slot_at(key: str): int:
+        repeat _slots.Len() in i:
+            if _slots.Get(i).key == key:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _free_slot(s: _Slot):
+        _drop(s.key)
+        _drop(s.value)
+    end
+
+    func _slot_for(key: str): int:
+        i := _slot_at(key)
+        if i >= 0:
+            ret i
+        end
+        if _slots.Len() >= _max_slots:
+            mut old := 0
+            repeat _slots.Len() in k:
+                s := _slots.Get(k)
+                if s.read != 1 and s.write != 1:
+                    old = k
+                    break
+                end
+            end
+            gone := _slots.Get(old)
+            _slots.RemoveAt(old)
+            _free_slot(gone)
+        end
+        _slots.Push(_Slot { key = str.Clone(key) })
+        ret _slots.Len() - 1
+    end
+
+    func _store(key: str, hex: str):
+        i := _slot_for(key)
+        mut s := _slots.Get(i)
+        _drop(s.value)
+        s.value = hex == "" ? "" : str.Clone(hex)
+        _slots.Set(i, s)
+    end
+
+    func _mark(op: _Op, code: int):
+        if op.kind == _notify:
+            ret
+        end
+        i := _slot_for(op.key)
+        mut s := _slots.Get(i)
+        if op.kind == _read:
+            s.read = code
+        else:
+            s.write = code
+        end
+        _slots.Set(i, s)
+        _changed = _changed or code != 1
+    end
+
+    func _free_op(op: _Op):
+        _drop(op.chr)
+        _drop(op.key)
+        _drop(op.data)
+    end
+
+    func _free_texts(items &: Vector<str>):
+        each s in items:
+            _drop(s)
+        end
+        items.Free()
+        items = Vector {} as Vector<str>
+    end
+
+    func _later_one(l: _Link, op: _Op): bool:
+        each o in l.queue:
+            if o.kind == op.kind and o.key == op.key:
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func _finish(l: _Link, op: _Op, code: int):
+        if not _later_one(l, op):
+            _mark(op, code)
+        end
+        _changed = true
+        _free_op(op)
+    end
+
+    func _clear_work(i: int):
+        mut l := _links.Get(i)
+        queue := l.queue
+        now := l.now
+        busy := l.busy != (0 as u32)
+        l.queue = Vector {} as Vector<_Op>
+        l.now = _Op {}
+        l.busy = 0 as u32
+        _free_texts(l.subs)
+        _free_texts(l.held)
+        _links.Set(i, l)
+        if busy:
+            _finish(l, now, 4)
+        end
+        each op in queue:
+            _finish(l, op, 4)
+        end
+        queue.Free()
+    end
+
+    func _lose(i: int):
+        mut l := _links.Get(i)
+        if l.state != 1 and l.state != 2:
+            ret
+        end
+        l.state = l.state == 2 ? 0 : 3
+        l.linked = false
+        l.round = 0 as u32
+        l.asked = 0 as u32
+        _links.Set(i, l)
+        _clear_work(i)
+        _changed = true
+    end
+
+    func _lose_under(path: str):
+        repeat _links.Len() in i:
+            l := _links.Get(i)
+            if l.path == path or _within(l.path, path):
+                _lose(i)
+            end
+        end
+    end
+
+    func _free_device(d: _Device):
+        _drop(d.path)
+        _drop(d.address)
+        _drop(d.name)
+    end
+
+    func _prune(nodes &: Vector<_Node>, path: str):
+        mut i := 0
+        until i < nodes.Len():
+            n := nodes.Get(i)
+            if n.path == path or _within(n.path, path):
+                nodes.RemoveAt(i)
+                _drop(n.path)
+                _drop(n.uuid)
+            else:
+                i++
+            end
+        end
+    end
+
+    func _remove_device(i: int):
+        d := _devices.Get(i)
+        _devices.RemoveAt(i)
+        _lose_under(d.path)
+        _prune(_services, d.path)
+        _prune(_chrs, d.path)
+        _free_device(d)
+    end
+
+    func _remove_under(path: str):
+        mut i := 0
+        until i < _devices.Len():
+            if _within(_devices.Get(i).path, path):
+                _remove_device(i)
+            else:
+                i++
+            end
+        end
+    end
+
+    func _forget_objects():
+        until _devices.Len() > 0:
+            _remove_device(_devices.Len() - 1)
+        end
+        _prune(_services, "")
+        _prune(_chrs, "")
+        each a in _adapters:
+            _drop(a.path)
+        end
+        _adapters.Clear()
+        _loaded = false
+    end
+
+    func _end_scan():
+        if _scan_until != 0:
+            _scan_until = 0
+            _scan_serial = 0 as u32
+            _changed = true
+        end
+    end
+
+    func _gone():
+        _end_scan()
+        repeat _links.Len() in i:
+            _lose(i)
+        end
+        _forget_objects()
+        _drop(_owner)
+        _owner = ""
+        _refused = false
+    end
+
+    func _shut():
+        _bus.Close()
+        _gone()
+    end
+
+    func _remember(d: _Device):
+        if _scan_until == 0:
+            ret
+        end
+        repeat _found.Len() in i:
+            mut f := _found.Get(i)
+            if f.id == d.address:
+                f.rssi = d.near ? d.rssi : f.rssi
+                f.paired = d.paired
+                if f.name == "" and d.name != "":
+                    f.name = str.Clone(d.name)
+                    _changed = true
+                end
+                _found.Set(i, f)
+                ret
+            end
+        end
+        if _found.Len() >= _max_found or not (d.near or d.paired):
+            ret
+        end
+        _found.Push(
+            _Found {
+                id = str.Clone(d.address),
+                name = d.name == "" ? "" : str.Clone(d.name),
+                rssi = d.near ? d.rssi : 0,
+                paired = d.paired
+            }
+        )
+        _changed = true
+    end
+
+    func _send(path: str, iface: str, member: str, args: Vector<dbus.Value>, limit: int, done: func (dbus.Answer)): u32:
+        mut serial := 0 as u32
+        try:
+            serial = try _bus.CallLater(_service, path, iface, member, args, limit, done)
+        catch e:
+            e.Release()
+        end
+        dbus.FreeValues(args)
+        ret serial
+    end
+
+    func _send_only(path: str, iface: str, member: str):
+        _n := _send(path, iface, member, _none(), _op_ms, (_a: dbus.Answer): end)
+    end
+
+    func _code(a: dbus.Answer): int:
+        if a.ok:
+            ret 2
+        end
+        n := a.error_name
+        if n.EndsWith(".NotPermitted") or n.EndsWith(".NotAuthorized") or n.EndsWith(".AccessDenied"):
+            ret 3
+        end
+        ret 4
+    end
+
+    func _hear(key: str, hex: str):
+        _store(key, hex)
+        if _inbox.Len() >= _max_inbox:
+            old := _inbox.Get(0)
+            _inbox.RemoveAt(0)
+            _drop(old)
+        end
+        _inbox.Push(key + "\x1f" + hex)
+        _changed = true
+    end
+
+    func _release_held(i: int, key: str, answer: str, answered: bool):
+        mut l := _links.Get(i)
+        held := l.held
+        l.held = Vector {} as Vector<str>
+        _links.Set(i, l)
+        mut skip := -1
+        if answered:
+            repeat held.Len() in k:
+                if held.Get(k) == answer:
+                    skip = k
+                end
+            end
+        end
+        repeat held.Len() in k:
+            if k != skip:
+                _hear(key, held.Get(k))
+            end
+            _drop(held.Get(k))
+        end
+        held.Free()
+    end
+
+    func _answered(a: dbus.Answer):
+        mut at := -1
+        repeat _links.Len() in i:
+            if _links.Get(i).busy == a.serial:
+                at = i
+            end
+        end
+        if at < 0:
+            ret
+        end
+        mut l := _links.Get(at)
+        op := l.now
+        l.now = _Op {}
+        l.busy = 0 as u32
+        mut code := _code(a)
+        if op.kind == _notify and op.on and code != 2 and not a.error_name.EndsWith(".InProgress"):
+            repeat l.subs.Len() in k:
+                if l.subs.Get(k) == op.key:
+                    s := l.subs.Get(k)
+                    l.subs.RemoveAt(k)
+                    _drop(s)
+                    break
+                end
+            end
+        end
+        _links.Set(at, l)
+        if op.kind == _read:
+            mut hex := ""
+            if code == 2:
+                if a.values.Len() == 1 and a.values.Get(0).sig == "ay" and a.values.Get(0).items.Len() <= _max_value:
+                    hex = _hex_of(a.values.Get(0))
+                else:
+                    code = 4
+                end
+            end
+            _release_held(at, op.key, hex, code == 2)
+            if code == 2:
+                _store(op.key, hex)
+                _drop(hex)
+            end
+        end
+        _finish(_links.Get(at), op, code)
+        _work(at)
+    end
+
+    func _start(op: _Op): u32:
+        done := (a: dbus.Answer): _answered(a) end
+        mut args := _none()
+        if op.kind == _notify:
+            ret _send(op.chr, _chr_iface, op.on ? "StartNotify" : "StopNotify", args, _op_ms, done)
+        end
+        mut options := dbus.Dict("s", "v")
+        if op.kind == _write:
+            args.Push(_bytes_of(op.data))
+            options.Put(dbus.String("type"), dbus.Variant(dbus.String(op.on ? "request" : "command")))
+        end
+        args.Push(options)
+        ret _send(op.chr, _chr_iface, op.kind == _read ? "ReadValue" : "WriteValue", args, _op_ms, done)
+    end
+
+    func _work(i: int):
+        until _links.Get(i).busy == (0 as u32) and _links.Get(i).queue.Len() > 0:
+            mut l := _links.Get(i)
+            op := l.queue.Get(0)
+            l.queue.RemoveAt(0)
+            if op.kind == _notify:
+                mut known := -1
+                repeat l.subs.Len() in k:
+                    if l.subs.Get(k) == op.key:
+                        known = k
+                    end
+                end
+                if op.on and known < 0:
+                    l.subs.Push(str.Clone(op.key))
+                else not op.on and known >= 0:
+                    s := l.subs.Get(known)
+                    l.subs.RemoveAt(known)
+                    _drop(s)
+                end
+            end
+            _links.Set(i, l)
+            serial := _start(op)
+            if serial == (0 as u32):
+                _finish(l, op, 4)
+            else:
+                l.busy = serial
+                l.now = op
+                _links.Set(i, l)
+            end
+        end
+    end
+
+    func _mtu_answer(a: dbus.Answer):
+        mut i := -1
+        repeat _links.Len() in k:
+            if _links.Get(k).asked == a.serial:
+                i = k
+            end
+        end
+        if i < 0 or not a.ok or a.values.Len() != 1:
+            ret
+        end
+        mut v := a.values.Get(0)
+        if v.sig == "v" and v.items.Len() == 1:
+            v = v.items.Get(0)
+        end
+        if v.sig == "q" and v.n >= 23 and v.n <= 517:
+            mut l := _links.Get(i)
+            l.mtu = v.n as int
+            _links.Set(i, l)
+            _changed = true
+        end
+    end
+
+    func _ask_mtu(i: int):
+        l := _links.Get(i)
+        each c in _chrs:
+            if _within(c.path, l.path):
+                mut args := _none()
+                args.Push(dbus.String(_chr_iface))
+                args.Push(dbus.String("MTU"))
+                mut asked := l
+                asked.asked = _send(
+                    c.path,
+                    dbus.properties_interface,
+                    "Get",
+                    args,
+                    _op_ms,
+                    (a: dbus.Answer): _mtu_answer(a) end
+                )
+                _links.Set(i, asked)
+                ret
+            end
+        end
+    end
+
+    func _settle(i: int):
+        mut l := _links.Get(i)
+        if l.state != 1 or not l.linked:
+            ret
+        end
+        at := _device_at(l.path)
+        if at < 0:
+            _lose(i)
+            ret
+        end
+        d := _devices.Get(at)
+        if not d.connected:
+            _lose(i)
+        else d.resolved:
+            l.state = 2
+            _links.Set(i, l)
+            _changed = true
+            _ask_mtu(i)
+        end
+    end
+
+    func _connected(a: dbus.Answer):
+        i := _link_in(a.serial)
+        if i < 0:
+            ret
+        end
+        mut l := _links.Get(i)
+        if not a.ok and not a.error_name.EndsWith(".AlreadyConnected"):
+            if a.kind == ErrorKind.Timeout and a.error_name == "" and not l.shared:
+                _send_only(l.path, _device_iface, "Disconnect")
+            end
+            _lose(i)
+            ret
+        end
+        l.linked = true
+        _links.Set(i, l)
+        _settle(i)
+    end
+
+    func _read_device(path: str, props: dbus.Value, fresh: bool):
+        mut at := _device_at(path)
+        if at < 0:
+            if not fresh or _devices.Len() >= _max_devices or not dbus.ValidObjectPath(path):
+                ret
+            end
+            mut address := dbus.Value {}
+            if not _prop(props, "Address", "s", address) or not _is_address(address.s):
+                ret
+            end
+            _devices.Push(_Device { path = str.Clone(path), address = str.Clone(address.s) })
+            at = _devices.Len() - 1
+        end
+        mut d := _devices.Get(at)
+        mut v := dbus.Value {}
+        if _prop(props, "Name", "s", v):
+            _drop(d.name)
+            d.name = _clean_name(v.s)
+        end
+        if _prop(props, "Paired", "b", v):
+            d.paired = v.n != 0
+        end
+        heard := _prop(props, "RSSI", "n", v)
+        if heard:
+            d.rssi = v.n as int
+            d.near = true
+        end
+        was := d.connected
+        if _prop(props, "Connected", "b", v):
+            d.connected = v.n != 0
+        end
+        if _prop(props, "ServicesResolved", "b", v):
+            d.resolved = v.n != 0
+        end
+        if not d.connected:
+            d.resolved = false
+            d.closing = false
+        end
+        _devices.Set(at, d)
+        a := _adapter()
+        if a >= 0 and _within(path, _adapters.Get(a).path):
+            _remember(d)
+        end
+        repeat _links.Len() in i:
+            mut l := _links.Get(i)
+            if l.path == path:
+                if heard:
+                    l.rssi = d.rssi
+                    _links.Set(i, l)
+                end
+                if was and not d.connected:
+                    if l.state == 2 or l.linked:
+                        _lose(i)
+                    end
+                else:
+                    _settle(i)
+                end
+            end
+        end
+    end
+
+    func _read_adapter(path: str, props: dbus.Value, fresh: bool):
+        mut at := _adapter_at(path)
+        if at < 0:
+            if not fresh or _adapters.Len() >= _max_adapters or not dbus.ValidObjectPath(path):
+                ret
+            end
+            _adapters.Push(_Adapter { path = str.Clone(path) })
+            at = _adapters.Len() - 1
+            _changed = true
+        end
+        mut a := _adapters.Get(at)
+        mut v := dbus.Value {}
+        if _prop(props, "Powered", "b", v) and a.powered != (v.n != 0):
+            a.powered = v.n != 0
+            _adapters.Set(at, a)
+            _changed = true
+            if not a.powered:
+                _lose_under(path)
+                if _adapter() == at:
+                    _end_scan()
+                end
+            end
+        end
+    end
+
+    func _add_node(nodes &: Vector<_Node>, path: str, props: dbus.Value, limit: int):
+        mut v := dbus.Value {}
+        if not dbus.ValidObjectPath(path) or not _prop(props, "UUID", "s", v) or not _is_uuid(v.s):
+            ret
+        end
+        if nodes.Len() >= limit or _node_at(nodes, path) >= 0:
+            ret
+        end
+        mut n := _Node { path = str.Clone(path), uuid = str.Lower(v.s) }
+        mut flags := dbus.Value {}
+        if _prop(props, "Flags", "as", flags):
+            each f in flags.items:
+                n.flags = n.flags | _flag(f.s)
+            end
+        end
+        mut at := nodes.Len()
+        until at > 0 and path < nodes.Get(at - 1).path:
+            at--
+        end
+        nodes.Insert(at, n)
+    end
+
+    func _heard_value(path: str, v: dbus.Value):
+        at := _node_at(_chrs, path)
+        if at < 0 or v.items.Len() > _max_value:
+            ret
+        end
+        c := _chrs.Get(at)
+        mut svc := ""
+        each s in _services:
+            if _within(path, s.path):
+                svc = s.uuid
+            end
+        end
+        hex := _hex_of(v)
+        repeat _links.Len() in i:
+            mut l := _links.Get(i)
+            if l.state == 2 and _within(path, l.path):
+                key := _key(l.id, svc, c.uuid)
+                mut wanted := false
+                each s in l.subs:
+                    wanted = wanted or s == key
+                end
+                if wanted:
+                    if l.busy != (0 as u32) and l.now.kind == _read and l.now.key == key:
+                        if l.held.Len() < _max_inbox:
+                            l.held.Push(str.Clone(hex))
+                            _links.Set(i, l)
+                        end
+                    else:
+                        _hear(key, hex)
+                    end
+                end
+                _drop(key)
+            end
+        end
+        _drop(hex)
+    end
+
+    func _add_object(path: str, faces: dbus.Value):
+        each entry in faces.items:
+            if entry.items.Len() == 2:
+                props := entry.items.Get(1)
+                switch entry.items.Get(0).s:
+                    "org.bluez.Adapter1": _read_adapter(path, props, true) break end
+                    "org.bluez.Device1": _read_device(path, props, true) break end
+                    "org.bluez.GattService1": _add_node(_services, path, props, _max_services) break end
+                    "org.bluez.GattCharacteristic1": _add_node(_chrs, path, props, _max_chrs) break end
+                end
+            end
+        end
+    end
+
+    func _remove_object(path: str, faces: dbus.Value):
+        each f in faces.items:
+            switch f.s:
+                "org.bluez.Adapter1":
+                    at := _adapter_at(path)
+                    if at >= 0:
+                        if _adapter() == at:
+                            _end_scan()
+                        end
+                        a := _adapters.Get(at)
+                        _adapters.RemoveAt(at)
+                        _remove_under(path)
+                        _drop(a.path)
+                        _changed = true
+                    end
+                    break
+                end
+                "org.bluez.Device1":
+                    at := _device_at(path)
+                    if at >= 0:
+                        _remove_device(at)
+                    end
+                    break
+                end
+                "org.bluez.GattService1": _prune(_services, path) _prune(_chrs, path) break end
+                "org.bluez.GattCharacteristic1": _prune(_chrs, path) break end
+            end
+        end
+    end
+
+    func _take_objects(values: Vector<dbus.Value>):
+        if values.Len() != 1 or values.Get(0).sig != "a{oa{sa{sv}}}":
+            ret
+        end
+        all := values.Get(0)
+        each want in ["org.bluez.Adapter1", "org.bluez.Device1", ""]:
+            each entry in all.items:
+                path := entry.items.Get(0).s
+                faces := entry.items.Get(1)
+                if want == "" ? not (faces.Has(_adapter_iface) or faces.Has(_device_iface)) : faces.Has(want):
+                    _add_object(path, faces)
+                end
+            end
+        end
+        _loaded = true
+        _changed = true
+    end
+
+    func _reload():
+        _n := _send("/", _objects_iface, "GetManagedObjects", _none(), _op_ms, (a: dbus.Answer):
+            if a.ok:
+                _take_objects(a.values)
+            end
+            _refused = _code(a) == 3
+        end)
+    end
+
+    func _signal(m: dbus.Message):
+        n := m.body.Len()
+        if m.sender == dbus.bus_name and m.member == "NameOwnerChanged" and m.iface == dbus.bus_name:
+            if n == 3 and m.body.Get(0).s == _service and m.body.Get(2).sig == "s":
+                _gone()
+                _changed = true
+                if m.body.Get(2).s != "":
+                    _owner = str.Clone(m.body.Get(2).s)
+                    _reload()
+                end
+            end
+            ret
+        end
+        if _owner == "" or m.sender != _owner:
+            ret
+        end
+        if m.iface == _objects_iface and n == 2 and m.body.Get(0).sig == "o":
+            if m.member == "InterfacesAdded" and m.body.Get(1).sig == "a{sa{sv}}":
+                _add_object(m.body.Get(0).s, m.body.Get(1))
+            else m.member == "InterfacesRemoved" and m.body.Get(1).sig == "as":
+                _remove_object(m.body.Get(0).s, m.body.Get(1))
+            end
+            ret
+        end
+        if m.iface != dbus.properties_interface or m.member != "PropertiesChanged" or n != 3:
+            ret
+        end
+        if m.body.Get(0).sig != "s" or m.body.Get(1).sig != "a{sv}":
+            ret
+        end
+        props := m.body.Get(1)
+        switch m.body.Get(0).s:
+            "org.bluez.Adapter1": _read_adapter(m.path, props, false) break end
+            "org.bluez.Device1": _read_device(m.path, props, false) break end
+            "org.bluez.GattCharacteristic1":
+                mut v := dbus.Value {}
+                if _prop(props, "Value", "ay", v):
+                    _heard_value(m.path, v)
+                end
+                break
+            end
+        end
+    end
+
+    func _pump():
+        if not _bus.IsOpen():
+            ret
+        end
+        try:
+            repeat 1024:
+                mut m := try _bus.Next(0)
+                if m.kind == dbus.MessageKind.Invalid:
+                    break
+                end
+                _signal(m)
+                dbus.FreeMessage(m)
+            end
+        catch e:
+            e.Release()
+            _shut()
+        end
+        now := time.MonoMillis()
+        if _scan_until != 0 and now >= _scan_until:
+            _stop()
+        end
+        repeat _links.Len() in i:
+            l := _links.Get(i)
+            if l.state == 1 and now >= l.due:
+                if not l.shared:
+                    _send_only(l.path, _device_iface, "Disconnect")
+                end
+                _lose(i)
+            end
+        end
+    end
+
+    func _stop():
+        a := _adapter()
+        _end_scan()
+        if a >= 0:
+            _send_only(_adapters.Get(a).path, _adapter_iface, "StopDiscovery")
+        end
+    end
+
+    func _match(rule: str) throw:
+        defer mem.Free(rule as void*)
+        try _bus.AddMatch(rule)
+    end
+
+    func _introduce() throw:
+        try _match(dbus.SignalRule(_service, "", _objects_iface, ""))
+        try _match(dbus.SignalRule(_service, "", dbus.properties_interface, "PropertiesChanged"))
+        rule := dbus.SignalRule(dbus.bus_name, "", dbus.bus_name, "NameOwnerChanged")
+        full := rule + ",arg0='org.bluez'"
+        mem.Free(rule as void*)
+        try _match(full)
+        ask := dbus.Values([dbus.String(_service)])
+        defer dbus.FreeValues(ask)
+        out := try _bus.Call(dbus.bus_name, dbus.bus_path, dbus.bus_name, "GetNameOwner", ask)
+        defer dbus.FreeValues(out)
+        if out.Len() == 1 and out.Get(0).sig == "s":
+            _owner = str.Clone(out.Get(0).s)
+        end
+        all := try _bus.Call(_service, "/", _objects_iface, "GetManagedObjects", _none())
+        _take_objects(all)
+        dbus.FreeValues(all)
+    end
+
+    func _open(): bool:
+        _used = time.MonoMillis()
+        if _bus.IsOpen():
+            _pump()
+            if _bus.IsOpen():
+                ret true
+            end
+        end
+        if _used < _retry:
+            ret false
+        end
+        _retry = _used + 1000
+        try:
+            _bus = try dbus.SystemBus()
+        catch e:
+            _refused = e.kind == ErrorKind.PermissionDenied
+            e.Release()
+            ret false
+        end
+        _bus.timeout_ms = _start_ms
+        try:
+            try _introduce()
+        catch e:
+            denied := e.kind == ErrorKind.PermissionDenied
+            if e.kind != ErrorKind.NotFound and not denied:
+                _shut()
+                _retry = _used + 10000
+            end
+            _refused = denied
+            e.Release()
+        end
+        _pump()
+        ret _bus.IsOpen()
+    end
+
+    func _enqueue(id: str, svc: str, chr: str, op: _Op): bool:
+        _used = time.MonoMillis()
+        _pump()
+        i := _link_of(id)
+        if i < 0 or _links.Get(i).state != 2 or _links.Get(i).queue.Len() >= _max_waiting:
+            ret false
+        end
+        at := _chr_of(_links.Get(i).path, svc, chr)
+        if at < 0:
+            ret false
+        end
+        mut full := op
+        full.chr = str.Clone(_chrs.Get(at).path)
+        full.key = _key(id, svc, chr)
+        _mark(full, 1)
+        mut l := _links.Get(i)
+        l.queue.Push(full)
+        _links.Set(i, l)
+        _work(i)
+        ret true
+    end
+
+    func _new_link(id: str): int:
+        at := _link_of(id)
+        if at >= 0:
+            ret at
+        end
+        if _links.Len() >= _max_links:
+            mut old := -1
+            repeat _links.Len() in i:
+                s := _links.Get(i).state
+                if old < 0 and s != 1 and s != 2:
+                    old = i
+                end
+            end
+            if old < 0:
+                ret -1
+            end
+            gone := _links.Get(old)
+            _links.RemoveAt(old)
+            _drop(gone.id)
+            _drop(gone.path)
+            gone.queue.Free()
+            gone.subs.Free()
+            gone.held.Free()
+        end
+        _links.Push(_Link { id = str.Clone(id) })
+        ret _links.Len() - 1
+    end
+
+    @en "State"
+    @fa "وضعیت"
+    pub func State(): int:
+        if not _open():
+            ret _refused ? 0 : 1
+        end
+        if _refused:
+            ret 0
+        end
+        a := _adapter()
+        ret a < 0 ? 1 : (_adapters.Get(a).powered ? 3 : 2)
+    end
+
+    @en "Scan"
+    @fa "جستجو"
+    pub func Scan(seconds: int): bool:
+        if State() != 3:
+            ret false
+        end
+        if _scan_until != 0:
+            _stop()
+        end
+        each f in _found:
+            _drop(f.id)
+            _drop(f.name)
+        end
+        _found.Clear()
+        a := _adapters.Get(_adapter())
+        _scan_until = time.MonoMillis() + (seconds as i64) * 1000
+        each paired in [true, false]:
+            each d in _devices:
+                if d.paired == paired and _within(d.path, a.path):
+                    _remember(d)
+                end
+            end
+        end
+        mut filter := dbus.Dict("s", "v")
+        filter.Put(dbus.String("Transport"), dbus.Variant(dbus.String("le")))
+        mut args := _none()
+        args.Push(filter)
+        _n := _send(a.path, _adapter_iface, "SetDiscoveryFilter", args, _op_ms, (_a: dbus.Answer): end)
+        _scan_serial = _send(
+            a.path,
+            _adapter_iface,
+            "StartDiscovery",
+            _none(),
+            _op_ms,
+            (r: dbus.Answer):
+                if not r.ok and r.serial == _scan_serial and not r.error_name.EndsWith(".InProgress"):
+                    _end_scan()
+                end
+            end
+        )
+        if _scan_serial == (0 as u32):
+            _end_scan()
+            ret false
+        end
+        ret true
+    end
+
+    @en "StopScan"
+    @fa "توقف جستجو"
+    pub func StopScan(): bool:
+        _pump()
+        if _scan_until == 0:
+            ret false
+        end
+        _stop()
+        ret true
+    end
+
+    @en "Scanning"
+    @fa "در حال جستجو"
+    pub func Scanning(): bool:
+        _pump()
+        ret _scan_until != 0
+    end
+
+    @en "Devices"
+    @fa "دستگاه ها"
+    pub func Devices(): str:
+        _pump()
+        if _found.Len() == 0:
+            ret ""
+        end
+        mut b := str.NewBuilder()
+        each i, f in _found:
+            if i > 0:
+                str.BufAppend(b, "\x1e")
+            end
+            str.BufAppend(b, f.id)
+            str.BufAppend(b, "\x1f")
+            str.BufAppend(b, f.name)
+            str.BufAppend(b, "\x1f")
+            n := str.FromInt(f.rssi)
+            str.BufAppend(b, n)
+            _drop(n)
+            str.BufAppend(b, f.paired ? "\x1f1" : "\x1f0")
+        end
+        out := str.Clone(str.BufStr(b))
+        str.BufFree(b)
+        ret out
+    end
+
+    @en "Connect"
+    @fa "اتصال"
+    pub func Connect(id: str): bool:
+        if State() != 3:
+            ret false
+        end
+        old := _link_of(id)
+        if old >= 0 and (_links.Get(old).state == 1 or _links.Get(old).state == 2):
+            ret true
+        end
+        dev := _device_of(id)
+        if dev < 0:
+            ret false
+        end
+        i := _new_link(id)
+        if i < 0:
+            ret false
+        end
+        d := _devices.Get(dev)
+        mut l := _links.Get(i)
+        _drop(l.path)
+        l.path = str.Clone(d.path)
+        l.state = 1
+        l.linked = false
+        l.shared = d.connected and not d.closing
+        l.due = time.MonoMillis() + _connect_ms
+        l.mtu = 23
+        l.rssi = d.rssi
+        _links.Set(i, l)
+        _changed = true
+        l.round = _send(d.path, _device_iface, "Connect", _none(), _connect_ms, (a: dbus.Answer): _connected(a) end)
+        _links.Set(i, l)
+        if l.round == (0 as u32):
+            _lose(i)
+            ret false
+        end
+        ret true
+    end
+
+    @en "Disconnect"
+    @fa "قطع اتصال"
+    pub func Disconnect(id: str): bool:
+        _pump()
+        i := _link_of(id)
+        if i < 0 or (_links.Get(i).state != 1 and _links.Get(i).state != 2):
+            ret false
+        end
+        l := _links.Get(i)
+        if l.shared:
+            each key in l.subs:
+                each c in _chrs:
+                    if _within(c.path, l.path) and key.EndsWith(c.uuid):
+                        _send_only(c.path, _chr_iface, "StopNotify")
+                    end
+                end
+            end
+        else:
+            _send_only(l.path, _device_iface, "Disconnect")
+            at := _device_at(l.path)
+            if at >= 0:
+                mut d := _devices.Get(at)
+                d.closing = d.connected
+                _devices.Set(at, d)
+            end
+        end
+        _lose(i)
+        mut after := _links.Get(i)
+        after.state = 0
+        _links.Set(i, after)
+        ret true
+    end
+
+    @en "LinkState"
+    @fa "وضعیت اتصال"
+    pub func LinkState(id: str): int:
+        _pump()
+        i := _link_of(id)
+        ret i < 0 ? 0 : _links.Get(i).state
+    end
+
+    @en "Services"
+    @fa "سرویس ها"
+    pub func Services(id: str): str:
+        _pump()
+        i := _link_of(id)
+        if i < 0 or _links.Get(i).state != 2:
+            ret ""
+        end
+        dev := _links.Get(i).path
+        mut b := str.NewBuilder()
+        mut first := true
+        each s in _services:
+            if _within(s.path, dev):
+                mut empty := true
+                each c in _chrs:
+                    if _within(c.path, s.path):
+                        str.BufAppend(b, first ? "" : "\x1e")
+                        first = false
+                        empty = false
+                        str.BufAppend(b, s.uuid)
+                        str.BufAppend(b, "\x1f")
+                        str.BufAppend(b, c.uuid)
+                        str.BufAppend(b, "\x1f")
+                        n := str.FromInt(c.flags)
+                        str.BufAppend(b, n)
+                        _drop(n)
+                    end
+                end
+                if empty:
+                    str.BufAppend(b, first ? "" : "\x1e")
+                    first = false
+                    str.BufAppend(b, s.uuid)
+                    str.BufAppend(b, "\x1f\x1f0")
+                end
+            end
+        end
+        if first:
+            str.BufFree(b)
+            ret ""
+        end
+        out := str.Clone(str.BufStr(b))
+        str.BufFree(b)
+        ret out
+    end
+
+    @en "Read"
+    @fa "خواندن"
+    pub func Read(id: str, svc: str, chr: str): bool:
+        ret _enqueue(id, svc, chr, _Op { kind = _read })
+    end
+
+    @en "Write"
+    @fa "نوشتن"
+    pub func Write(id: str, svc: str, chr: str, hex: str, response: bool): bool:
+        data := hex == "" ? "" : str.Clone(hex)
+        ok := _enqueue(id, svc, chr, _Op { kind = _write, data = data, on = response })
+        if not ok:
+            _drop(data)
+        end
+        ret ok
+    end
+
+    @en "Subscribe"
+    @fa "اشتراک"
+    pub func Subscribe(id: str, svc: str, chr: str, enable: bool): bool:
+        ret _enqueue(id, svc, chr, _Op { kind = _notify, on = enable })
+    end
+
+    @en "OpState"
+    @fa "وضعیت درخواست"
+    pub func OpState(id: str, svc: str, chr: str, kind: int): int:
+        _pump()
+        key := _key(id, svc, chr)
+        at := _slot_at(key)
+        _drop(key)
+        if at < 0:
+            ret 0
+        end
+        ret kind == _read ? _slots.Get(at).read : _slots.Get(at).write
+    end
+
+    @en "LastValue"
+    @fa "آخرین مقدار"
+    pub func LastValue(id: str, svc: str, chr: str): str:
+        _pump()
+        key := _key(id, svc, chr)
+        at := _slot_at(key)
+        _drop(key)
+        if at < 0 or _slots.Get(at).value == "":
+            ret ""
+        end
+        ret str.Clone(_slots.Get(at).value)
+    end
+
+    @en "Take"
+    @fa "برداشتن"
+    pub func Take(): str:
+        _pump()
+        if _inbox.Len() == 0:
+            ret ""
+        end
+        mut b := str.NewBuilder()
+        each i, r in _inbox:
+            if i > 0:
+                str.BufAppend(b, "\x1e")
+            end
+            str.BufAppend(b, r)
+            _drop(r)
+        end
+        _inbox.Clear()
+        out := str.Clone(str.BufStr(b))
+        str.BufFree(b)
+        ret out
+    end
+
+    @en "Mtu"
+    @fa "اندازه بسته"
+    pub func Mtu(id: str): int:
+        _pump()
+        i := _link_of(id)
+        ret i < 0 or _links.Get(i).state != 2 ? 0 : _links.Get(i).mtu
+    end
+
+    @en "Rssi"
+    @fa "قدرت سیگنال"
+    pub func Rssi(id: str): int:
+        _pump()
+        i := _link_of(id)
+        ret i < 0 ? 0 : _links.Get(i).rssi
+    end
+
+    @en "Poll"
+    @fa "سر زدن"
+    pub func Poll(): bool:
+        _pump()
+        out := _changed
+        _changed = false
+        ret out
+    end
+
+    @en "Idle"
+    @fa "بیکار"
+    pub func Idle(): bool:
+        if _changed or _scan_until != 0 or _inbox.Len() > 0:
+            ret false
+        end
+        each l in _links:
+            if l.state == 1 or l.state == 2:
+                _used = time.MonoMillis()
+                ret false
+            end
+        end
+        if not _bus.IsOpen():
+            ret true
+        end
+        if time.MonoMillis() - _used < _idle_ms:
+            ret false
+        end
+        _shut()
+        _changed = false
+        ret true
+    end
+end

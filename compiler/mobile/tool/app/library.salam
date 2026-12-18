@@ -1,0 +1,229 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package app
+
+import filepath
+import os
+import os.platform
+import os.process
+import str
+
+const SQLITE_FLAGS := "-DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION"
+
+struct Build:
+    pub abi: str = ""
+    pub triple: str = ""
+    pub work: str = ""
+    pub obj: str = ""
+    pub lib: str = ""
+    pub uses: Calls = Calls {}
+end
+
+func abi_triple(abi: str): str:
+    if str.Equals(abi, "arm64-v8a"):
+        ret "aarch64-linux-android"
+    end
+    if str.Equals(abi, "armeabi-v7a"):
+        ret "armv7a-linux-androideabi"
+    end
+    ret str.Equals(abi, "x86") ? "i686-linux-android" : "x86_64-linux-android"
+end
+
+func is_32_bit(abi: str): bool:
+    ret str.Equals(abi, "armeabi-v7a") or str.Equals(abi, "x86")
+end
+
+func NdkTool(c: Chain, name: str): str:
+    host := platform.IsMac() ? "darwin-x86_64" : platform.IsWindows() ? "windows-x86_64" : "linux-x86_64"
+    ret c.ndk + "/toolchains/llvm/prebuilt/" + host + "/bin/" + ExeName(name)
+end
+
+func compiler_env(c: Chain): HashMap<str, str>:
+    mut env := HashMap {} as HashMap<str, str>
+    if c.sysroot.Len() > 0:
+        env.Put("SALAM_ANDROID_SYSROOT", c.sysroot)
+    end
+    if c.ndk.Len() > 0:
+        env.Put("ANDROID_NDK_HOME", c.ndk)
+    end
+    ret env
+end
+
+func clang(c: Chain, b: Build, job: Job, api: int): Vector<str>:
+    mut args := Args(
+        ["--target=" + b.triple + str.FromInt(api as i64), job.Has("size") ? "-Oz" : "-O2", "-fPIC"]
+    )
+    if str.Equals(b.abi, "x86") and (job.MinSdk() < 24 or not c.native):
+        args.Push("-mstackrealign")
+    end
+    ret args
+end
+
+func compile(c: Chain, b: Build, args &: Vector<str>, source: str, name: str):
+    args.Push("-c")
+    args.Push(str.Clone(source))
+    args.Push("-o")
+    args.Push(b.obj + "/" + name)
+    Call(NdkTool(c, "clang"), args, "", NoEnv())
+end
+
+func emit_c(c: Chain, b &: Build, app: str):
+    Call(
+        c.salam,
+        Args([
+            "build", app, "--ui=native", "--backend=c", "--emit-c", "--target=" +
+                b.triple, "--output=" + b.work + "/app", "--log-level=warn"
+        ]),
+        b.work,
+        NoEnv()
+    )
+    b.uses = NewCalls()
+    ScanCalls(b.uses, b.work + "/.salam-build")
+end
+
+func fetch_sqlite(c: Chain): str:
+    script := c.mobile + "/host/android/sqlite.sh"
+    if OnPath("sh").Len() == 0:
+        Stop(1, "SQLite needs --native here")
+    end
+    run := Capture("sh", Args(["-c", `. "$1" && fetch_sqlite build-android-app`, "sh", script]))
+    if not run.started or not run.status.Success():
+        Stop(1, "cannot get SQLite: " + str.Trim(run.stderr))
+    end
+    ret str.Trim(run.stdout)
+end
+
+func compile_program(c: Chain, b: Build, job: Job):
+    each source in CSources(b.work + "/.salam-build"):
+        mut args := clang(c, b, job, 21)
+        each flag in [
+            "-w", "-fno-strict-aliasing", "-ffunction-sections", "-fdata-sections",
+            "-Dmain=salam_app_main", "-I" +
+                b.work + "/.salam-build"
+        ]:
+            args.Push(flag)
+        end
+        compile(c, b, args, source, filepath.Base(source) + ".o")
+    end
+    if b.uses.sqlite:
+        mut args := clang(c, b, job, 21)
+        args.Push("-w")
+        add_words(args, SQLITE_FLAGS)
+        compile(c, b, args, fetch_sqlite(c) + "/sqlite3.c", "sqlite3.o")
+    end
+end
+
+func compile_host(c: Chain, b: Build, job: Job):
+    old := c.native and is_32_bit(b.abi) and job.MinSdk() < 21
+    api := old ? 14 : 21
+    mut args := clang(c, b, job, api)
+    if c.native:
+        args.Push("-Dsalam_app_main=main")
+    end
+    compile(c, b, args, c.mobile + "/host/android/salam_host.c", "salam_host.o")
+    mut common := clang(c, b, job, api)
+    compile(
+        c, b, common, c.mobile + "/host/common/salam_host_common.c", "salam_host_common.o"
+    )
+    if old:
+        mut compat := clang(c, b, job, api)
+        compile(c, b, compat, c.mobile + "/host/android/salam_compat.c", "salam_compat.o")
+    end
+end
+
+func copy_host(c: Chain, b: Build, job: Job):
+    from := c.pack + "/host/" + b.abi
+    if not IsFile(from + "/salam_host.o"):
+        Stop(1, c.pack + " has no host objects for " + b.abi)
+    end
+    CopyFile(from + "/salam_host.o", b.obj + "/salam_host.o")
+    CopyFile(from + "/salam_host_common.o", b.obj + "/salam_host_common.o")
+    arch := str.Equals(b.abi, "armeabi-v7a") ? "arm-linux-androideabi" : b.triple
+    if b.uses.sqlite and not IsFile(c.pack + "/sysroot/usr/lib/" + arch + "/libsqlite3.a"):
+        Stop(
+            1,
+            c.pack + " has no SQLite for " + b.abi +
+                "; make it again with tools/bash/stage-android-sysroot.sh, or install the NDK"
+        )
+    end
+    if job.MinSdk() < 21 and IsFile(from + "/salam_compat.o"):
+        CopyFile(from + "/salam_compat.o", b.obj + "/salam_compat.o")
+    end
+end
+
+func link_ndk(c: Chain, b: Build, job: Job, out: str):
+    mut args := clang(c, b, job, 21)
+    args.Push("-shared")
+    args.Push("-o")
+    args.Push(out)
+    each name in apk.SortedList(b.obj):
+        args.Push(b.obj + "/" + name)
+    end
+    add_words(args, "-landroid -llog -lm -ldl -Wl,--gc-sections -Wl,-z,max-page-size=16384")
+    if job.Has("size"):
+        args.Push("-Wl,--icf=all")
+    end
+    if job.Has("strip"):
+        args.Push("-Wl,--strip-all")
+    end
+    Call(NdkTool(c, "clang"), args, "", NoEnv())
+end
+
+func link_native(c: Chain, b: Build, job: Job, app: str, out: str):
+    api := is_32_bit(b.abi) or job.MinSdk() >= 21 ? job.MinSdk() : 21
+    mut args := Args([
+        "build", app, "--ui=native", "--backend=" +
+            c.backend, "--linker=builtin", "--lib", "--target=" + b.triple + str.FromInt(api as i64)
+    ])
+    each name in ["salam_host.o", "salam_host_common.o", "salam_compat.o"]:
+        if IsFile(b.obj + "/" + name):
+            args.Push("--link-object=" + b.obj + "/" + name)
+        end
+    end
+    args.Push("--output=" + out)
+    args.Push("--log-level=warn")
+    Call(c.salam, args, b.work, compiler_env(c))
+    each name in os.ListDir(b.lib):
+        if str.EndsWith(name, ".h"):
+            Drop(b.lib + "/" + name)
+        end
+    end
+    if job.Has("strip") and c.ndk.Len() > 0:
+        Call(NdkTool(c, "llvm-strip"), Args(["--strip-unneeded", out]), "", NoEnv())
+    end
+end
+
+func BuildLibrary(c: Chain, job: Job, app: str, out: str, abi: str): Calls:
+    mut b := Build { abi = abi, triple = abi_triple(abi), work = out + "/work/" + abi }
+    b.obj = b.work + "/obj"
+    b.lib = out + "/project/app/src/main/jniLibs/" + abi
+    EmptyDir(b.work)
+    MakeDir(b.obj)
+    MakeDir(b.lib)
+    emit_c(c, b, app)
+    lib := b.lib + "/libsalamapp.so"
+    if c.ndk.Len() == 0:
+        copy_host(c, b, job)
+    else:
+        compile_host(c, b, job)
+    end
+    if c.native:
+        link_native(c, b, job, app, lib)
+    else:
+        compile_program(c, b, job)
+        link_ndk(c, b, job, lib)
+    end
+    println "built " + lib + " " + SizeText(lib)
+    ret b.uses
+end

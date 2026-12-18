@@ -57,22 +57,25 @@ no ARM phone before 7.0 was tried.
 
 ## Build and run
 
-You need a `salam` compiler and the Android NDK. A release archive or a binary
-package needs no JDK, no Gradle and no SDK build tools: the Java side of the app
-is compiled when Salam is released, and Salam writes and signs the APK itself.
+You need a Salam release folder and nothing else: no Android Studio, SDK, NDK,
+JDK or Gradle. The Java side of the app is compiled when Salam is released, the
+folder `mobile/android-sysroot` holds the C library stubs, start files, compiler
+runtime, prebuilt host objects and SQLite (about 10 MB), and Salam compiles,
+links, packages and signs the app itself. This works the same on Linux, macOS and
+Windows (`salam.exe build --platform=android app.salam -o out`), in folders with
+spaces or Persian letters too. Without `adb`, copy `app.apk` to the
+phone and open it to install it.
 
-The NDK is taken from `ANDROID_NDK_HOME`, or from the `ndk` folder of the SDK
-in `ANDROID_HOME`, `ANDROID_SDK_ROOT` or the folder Android Studio uses. An
-unpacked NDK download with `ANDROID_NDK_HOME` set is enough. Without `adb`,
-copy `app.apk` to the phone and open it to install it.
+With an NDK installed, the program goes through C and the NDK's clang unless
+you ask for `--native` or `--llvm`. With no NDK the native backend is picked by
+itself. The NDK is taken from `ANDROID_NDK_HOME`, or from the `ndk` folder of
+the SDK in `ANDROID_HOME`, `ANDROID_SDK_ROOT` or the folder Android Studio uses.
 
-With `--native` or `--llvm` no NDK is needed when the release folder has
-`mobile/android-sysroot` (or `SALAM_ANDROID_SYSROOT` names such a folder): it
-holds the C library stubs, start files, compiler runtime, prebuilt host
-objects and SQLite, about 10 MB. `tools/bash/stage-android-sysroot.sh OUT [NDK]`
-makes it from an NDK; it downloads SQLite once from sqlite.org, and
-`--no-sqlite` leaves SQLite out. An app that uses `db.sqlite` builds from
-it with no NDK.
+A source checkout has no `android-sysroot`.
+`tools/bash/stage-android-sysroot.sh OUT [NDK]` makes it from an NDK, and
+`SALAM_ANDROID_SYSROOT` names such a folder; it downloads SQLite once from
+sqlite.org, and `--no-sqlite` leaves SQLite out.
+
 `--llvm` needs the in-process LLVM of a release compiler, or a `clang` on the
 `PATH` that reads the LLVM IR Salam writes (`clang-22` is tried first). It
 only compiles the IR to an object, so it needs no Android files of its own.
@@ -83,10 +86,24 @@ a phone only updates an app that is signed with the same key. `--key KEY.pem
 pair is made with:
 
 ```
-openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 10000 -subj /CN=Me
+salam build --platform=android -- --new-key mykey --name "My Name"
 ```
 
-Gradle is still used for `--aab`, `--keystore`, and with
+which writes `mykey/key.pem` and `mykey/cert.pem`. Keep both safe and private, and
+never publish `key.pem`.
+
+`--aab` makes the App Bundle that Google Play asks for, also without Java or the
+SDK. Google Play only takes a signed bundle, so give it your key:
+
+```
+salam build --platform=android app.salam -o out -- --aab --key mykey/key.pem --cert mykey/cert.pem
+```
+
+This key is the upload key of Google Play; Google signs the apps it hands out with
+the app signing key that you set up in the Play Console. Without `--key` the
+bundle is written unsigned, and the build says so.
+
+Gradle is still used for `--keystore`, and with
 `--gradle`. It needs the Android SDK and a JDK 21. When `JAVA_HOME` is not set
 the build looks for a JDK 21 from the system, Homebrew or Android Studio before
 trying `java` on the `PATH`. A source checkout, and a package built from source
@@ -106,7 +123,10 @@ take the options below after `--`, for example
 
 A release archive carries the build files next to `std/`; from a source
 checkout the compiler finds them too. Set `SALAM_MOBILE_ROOT` to point at
-another folder. `tools/bash/build-android-app.sh` takes the same options.
+another folder. The build itself is the Salam program in `compiler/mobile/tool`;
+the compiler builds it once and keeps it in the user cache, so the first app
+takes a few seconds longer. `tools/bash/build-android-app.sh` runs the same
+program with the same options.
 
 This builds `out/app.apk` for arm64, installs it on the connected phone or
 emulator and starts it. Other options:
@@ -119,14 +139,15 @@ emulator and starts it. Other options:
 | `--no-strip` | keep the symbols in the library |
 | `--id ir.example.app` | application id |
 | `--name "My App"` | label under the icon |
-| `--icon icon.png` | one square PNG (1024 px is best): adaptive icon with a themed (monochrome) layer plus legacy mipmaps |
+| `--icon icon.png` | one square PNG (1024 px is best), scaled by Salam to every size: adaptive icon with a themed (monochrome) layer plus legacy mipmaps |
 | `--icon-bg "#2A6DF4"` | background colour of the adaptive icon (default white) |
 | `--splash-color "#101820"` | launch screen colour (default white, black in the dark theme) |
 | `--splash-icon logo.png` | launch screen icon (default: `--icon`) |
 | `--release --key key.pem --cert cert.pem` | release APK signed with your key |
 | `--release --keystore my.jks --keystore-pass P --key-alias A` | release APK signed with a Java keystore (Gradle) |
 | `--gradle` | build with Gradle instead of the Salam packager |
-| `--aab` | App Bundle for Google Play |
+| `--aab --key key.pem --cert cert.pem` | signed App Bundle for Google Play, `out/app.aab` |
+| `--new-key DIR` | only make a new `key.pem` and `cert.pem` in `DIR`; `--name` is the name in the certificate |
 | `--native` | build the program's code with Salam's native backend and built-in linker; the C host and the stubs come from the NDK or from `mobile/android-sysroot` (arm64-v8a, armeabi-v7a, x86_64 and x86) |
 | `--llvm` | like `--native`, but the program's code comes from the LLVM backend; the built-in linker still links it |
 

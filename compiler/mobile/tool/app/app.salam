@@ -1,0 +1,199 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package app
+
+import filepath
+import os
+import os.process
+import str
+
+func default_id(base: str): str:
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, "app.salam.")
+    bytes := base as void* as u8*
+    repeat base.Len() in i:
+        c := bytes[i] as int
+        upper := c >= 65 and c <= 90
+        str.BufAppendChar(sb, upper ? c + 32 : word_byte(c) ? c : 95)
+    end
+    ret str.BufStr(sb)
+end
+
+func make_project(c: Chain, job: Job, out: str):
+    project := out + "/project"
+    EmptyDir(project)
+    CopyDir(c.mobile + "/host/android/project", project)
+    main := project + "/app/src/main"
+    if job.Has("icon"):
+        AddIcon(job, main + "/res", main + "/AndroidManifest.xml")
+    end
+    AddSplash(job, main + "/res")
+    AddFiles(job, main + "/assets")
+    GradleWrapper(c, project)
+end
+
+func pack(c: Chain, job: Job, out: str, abis: str, target: str):
+    main := out + "/project/app/src/main"
+    mut o := apk.Options { values = HashMap {} as HashMap<str, str>, debuggable = job.Debug() }
+    o.values.Put("manifest", main + "/AndroidManifest.xml")
+    o.values.Put("res", main + "/res")
+    o.values.Put("dex", c.dex)
+    o.values.Put("lib", main + "/jniLibs")
+    o.values.Put("assets", main + "/assets")
+    o.values.Put("id", job.Get("id"))
+    o.values.Put("name", job.Get("name"))
+    o.values.Put("version", job.Has("version") ? job.Get("version") : "1.0")
+    o.values.Put("build", job.Has("build") ? job.Get("build") : "1")
+    o.values.Put("min-sdk", str.FromInt(job.MinSdk() as i64))
+    o.values.Put("target-sdk", job.Has("target-sdk") ? job.Get("target-sdk") : "35")
+    o.values.Put("abi", abis)
+    o.values.Put("out", target)
+    if job.Has("key"):
+        o.values.Put("key", Local(job.Get("key")))
+        o.values.Put("cert", Local(job.Get("cert")))
+    end
+    if job.Has("aab"):
+        apk.Bundle(o)
+        println "aab: " + target + " " + SizeText(target)
+        if not job.Has("key"):
+            Say(
+                "the bundle is not signed; Google Play needs --key KEY.pem --cert CERT.pem (--new-key DIR makes them)"
+            )
+        end
+        ret
+    end
+    apk.Pack(o)
+    ShowApk(target)
+end
+
+func check_key(job: Job):
+    if not job.Has("key") and not job.Has("cert"):
+        ret
+    end
+    if not IsFile(Local(job.Get("key"))) or not IsFile(Local(job.Get("cert"))):
+        Stop(2, "--key and --cert go together and must both be files")
+    end
+end
+
+func start_app(c: Chain, job: Job, out: str):
+    inside := c.sdk + "/platform-tools/" + ExeName("adb")
+    adb := IsFile(inside) ? inside : OnPath("adb")
+    if adb.Len() == 0:
+        Stop(1, "no adb; copy " + out + "/app.apk to the phone and open it to install")
+    end
+    Call(adb, Args(["install", "-r", out + "/app.apk"]), "", NoEnv())
+    Call(
+        adb,
+        Args(["shell", "am", "start", "-n", job.Get("id") + "/ir.salamlang.host.SalamActivity"]),
+        "",
+        NoEnv()
+    )
+    println "logs: " + adb + " logcat -s salam"
+end
+
+func clear_split(out: str):
+    each name in os.ListDir(out):
+        if str.StartsWith(name, "app-") and str.EndsWith(name, ".apk"):
+            Drop(out + "/" + name)
+        end
+    end
+end
+
+func build_android(job &: Job):
+    check_key(job)
+    c := FindChain(job)
+    app := Full(job.app)
+    MakeDir(Local(job.Get("out")))
+    out := Full(job.Get("out"))
+    base := str.TrimSuffix(filepath.Base(app), ".salam")
+    if not job.Has("id"):
+        job.Set("id", default_id(base))
+    end
+    if not job.Has("name"):
+        job.Set("name", base)
+    end
+    make_project(c, job, out)
+    mut calls := NewCalls()
+    each abi in job.abis:
+        used := BuildLibrary(c, job, app, out, abi)
+        each name, yes in used.names:
+            calls.names.Put(name, yes)
+        end
+    end
+    EditManifest(job, out + "/project/app/src/main/AndroidManifest.xml", calls)
+    if job.Has("no-apk"):
+        ret
+    end
+    if job.Has("split"):
+        clear_split(out)
+    end
+    if c.gradle:
+        GradlePack(c, job, out)
+    else job.Has("aab"):
+        pack(c, job, out, job.Get("abi"), out + "/app.aab")
+    else job.Has("split"):
+        each abi in job.abis:
+            pack(c, job, out, abi, out + "/app-" + abi + ".apk")
+        end
+    else:
+        pack(c, job, out, job.Get("abi"), out + "/app.apk")
+    end
+    if job.Has("run") and not job.Has("split") and not job.Has("aab"):
+        start_app(c, job, out)
+    end
+end
+
+func option_value(args: Vector<str>, name: str): str:
+    repeat args.Len() in i:
+        if str.Equals(args.Get(i), name):
+            ret i + 1 < args.Len() ? args.Get(i + 1) : "-"
+        end
+    end
+    ret ""
+end
+
+func new_key(folder: str, label: str):
+    if str.StartsWith(folder, "-") or str.StartsWith(label, "-"):
+        Stop(2, "--new-key takes a folder and, if you like, --name LABEL")
+    end
+    dir := Local(folder)
+    owner := label.Len() > 0 ? label : "Salam App"
+    Say("making an RSA key, this takes up to a minute")
+    if not apk.NewKey(dir, owner):
+        Stop(1, "cannot write the key in " + dir)
+    end
+    println "key: " + dir + "/key.pem"
+    println "certificate: " + dir + "/cert.pem"
+    println "Keep both files safe and private: an app can only be updated with the same key."
+end
+
+pub func Run:
+    mut args := os.Args()
+    _program := args.RemoveAt(0)
+    if args.Len() == 0 or not str.Equals(args.RemoveAt(0), "android"):
+        Stop(2, "name a platform first: android")
+    end
+    folder := option_value(args, "--new-key")
+    if folder.Len() > 0:
+        new_key(folder, option_value(args, "--name"))
+        ret
+    end
+    mut job := AndroidJob(args)
+    if job.Has("dry-run"):
+        ShowJob(job)
+        ret
+    end
+    build_android(job)
+end

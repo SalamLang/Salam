@@ -39,6 +39,14 @@ func jo_flat(s &: Sema, t: int, depth: int): bool:
     if inner != TYPE_NONE:
         ret jo_flat(s, inner, depth + 1)
     end
+    if enum_data_sym(s, t) != 0:
+        repeat enum_case_count(s, t) in k:
+            if not jo_flat(s, sym_at(s, enum_case_struct(s, t, k)).ty, depth + 1):
+                ret false
+            end
+        end
+        ret true
+    end
     if ty_at(s, t).kind != TY_STRUCT:
         ret true
     end
@@ -82,7 +90,15 @@ func jo_value(
         if str.Len(body) == 0:
             ret ""
         end
-        ret ind + "if " + v + ".present:\n" + body + ind + "end\n"
+        dflt := derive_json_dflt(s, a, inner, home, sp)
+        if str.Len(dflt) == 0:
+            ret ind + "if " + v + ".present:\n" + body + ind + "end\n"
+        end
+        i2 := ind + JIND
+        fresh := jo_value(s, a, inner, v + ".value", "_d", i2, home, sp)
+        mut out := ind + "if " + v + ".present and " + w + ".present:\n" + body + ind + "else " + v + ".present:\n"
+        out = out + i2 + "mut _d := " + dflt + "()\n" + fresh
+        ret out + ind + "end\n"
     end
     fn := derive_json_own(s, a, t, home, sp)
     if str.Len(fn) == 0:
@@ -91,9 +107,18 @@ func jo_value(
     ret ind + fn + "(" + v + ", " + w + ", " + JO_N + ")\n"
 end
 
-func jo_sample(s &: Sema, t: int): str:
+func jo_sample(s &: Sema, a &: at.Ast, t: int): str:
     if opt_inner(s, t) != TYPE_NONE:
         ret "null"
+    end
+    if enum_data_sym(s, t) != 0:
+        cs := enum_case_struct(s, t, 0)
+        name := jd_quote(enum_case_member(s, cs))
+        mut fields := Vector {} as Vector<str>
+        enum_case_fields(s, a, cs, fields)
+        nf := fields.Len()
+        fields.Free()
+        ret nf == 0 ? name : "{" + name + ":{}}"
     end
     ret jo_is_list(s, t) and not jo_is_map(s, t) ? "[]" : "{}"
 end
@@ -123,7 +148,7 @@ func jo_list_body(
         items = i2 + "repeat " + JO_V + ".Len() in _i:\n" + i3 + "if _i >= " + JO_W + ".Len():\n"
         items = items + jo_push(i4, jo_text(s, elem, JO_V + ".Ref(_i)[0]")) + i3 + "end\n" + i2 + "end\n"
     else elem >= 0 and not jo_flat(s, elem, 0):
-        probe := jo_probe(s, a, t, "[" + jo_sample(s, elem) + "]", i3, home, sp)
+        probe := jo_probe(s, a, t, "[" + jo_sample(s, a, elem) + "]", i3, home, sp)
         one := jo_value(s, a, elem, JO_V + ".Ref(_i)[0]", "_p.Ref(0)[0]", i4 + JIND + JIND, home, sp)
         own := jo_value(s, a, elem, "_p.Ref(0)[0]", "_p.Ref(0)[0]", i4, home, sp)
         if str.Len(probe) > 0 and str.Len(one) > 0:
@@ -159,7 +184,7 @@ func jo_map_body(
         items = i3 + "repeat " + JO_V + ".cap in _i:\n" + items + i4 + "end\n" + i3 + "end\n"
     end
     if jo_kind(s, vt) != TY_STR and not jo_flat(s, vt, 0):
-        probe := jo_probe(s, a, t, "{\"\":" + jo_sample(s, vt) + "}", i3, home, sp)
+        probe := jo_probe(s, a, t, "{\"\":" + jo_sample(s, a, vt) + "}", i3, home, sp)
         one := jo_value(s, a, vt, JO_V + ".vals[_i]", "_p.vals[_j]", i6 + JIND + JIND, home, sp)
         own := jo_value(s, a, vt, "_p.vals[_j]", "_p.vals[_j]", i6, home, sp)
         if str.Len(probe) > 0 and str.Len(one) > 0:
@@ -196,6 +221,53 @@ func jo_struct_body(
     ret out
 end
 
+func jo_case_fields(
+    s &: Sema, a &: at.Ast, cs: int, v: str, w: str, ind: str, home: int, sp: co.SrcSpan
+): str:
+    mems := scope_at(s, sym_at(s, cs).members).symbols
+    mut out := ""
+    repeat mems.Len() in i:
+        fv := sym_at(s, mems.Get(i))
+        if fv.kind == SYM_FIELD:
+            name := derive_ident(fv.name)
+            out += jo_value(s, a, fv.ty, v + "." + name, w + "." + name, ind, home, sp)
+        end
+    end
+    ret out
+end
+
+func jo_enum_body(
+    s &: Sema, a &: at.Ast, t: int, home: int, sp: co.SrcSpan
+): str:
+    spelling := derive_type_spelling(s, t)
+    i2 := JIND + JIND
+    i3 := i2 + JIND
+    i4 := i3 + JIND
+    i5 := i4 + JIND
+    mut out := JIND + "match " + JO_V + ":\n"
+    repeat enum_case_count(s, t) in i:
+        cs := enum_case_struct(s, t, i)
+        ct := sym_at(s, cs).ty
+        cspell := derive_type_spelling(s, ct)
+        out = out + i2 + derive_ident(enum_case_member(s, cs)) + " _c:\n"
+        if jo_flat(s, ct, 0):
+            out = out + i3 + JO_N + ".Reserve(0)\n" + i2 + "end\n"
+            continue
+        end
+        dflt := derive_json_dflt(s, a, ct, home, sp)
+        fresh := str.Len(dflt) > 0 ? dflt + "()" : cspell + " {}"
+        out = out + i3 + "mut _m := _c\n" + i3 + "mut _d := " + fresh + "\n" + i3 + "match " + JO_W + ":\n"
+        repeat enum_case_count(s, t) in k:
+            same := k == i
+            out = out + i4 + derive_ident(enum_case_member(s, enum_case_struct(s, t, k))) + (same ? " _o:\n" : " _x:\n")
+            out = out + i5 + (same ? "_d = _o\n" : JO_N + ".Reserve(0)\n") + i4 + "end\n"
+        end
+        out = out + i3 + "end\n" + jo_case_fields(s, a, cs, "_m", "_d", i3, home, sp)
+        out = out + i3 + JO_V + " = _m as " + spelling + "\n" + i2 + "end\n"
+    end
+    ret out + JIND + "end\n"
+end
+
 func jo_source(
     s &: Sema, a &: at.Ast, t: int, fname: str, home: int, sp: co.SrcSpan
 ): str:
@@ -210,6 +282,8 @@ func jo_source(
         body = jo_list_body(s, a, t, home, sp)
     else not jo_flat(s, t, 0) and ty_at(s, t).kind == TY_STRUCT:
         body = jo_struct_body(s, a, t, home, sp)
+    else enum_data_sym(s, t) != 0 and not jo_flat(s, t, 0):
+        body = jo_enum_body(s, a, t, home, sp)
     end
     if str.Len(body) == 0:
         body = JIND + JO_N + ".Reserve(0)\n"

@@ -244,7 +244,15 @@ omit_empty = false
 - With `envelope = "data"` it is `{"data": {...}, "meta": {"request_id":
   "...", "lang": "fa"}}`, and a page puts `next` and `total` in `meta`.
 - `keys = "camel"` renames keys at the edge, for inputs and outputs, so Salam
-  code keeps `snake_case` and a JavaScript client gets `camelCase`.
+  code keeps `snake_case` and a JavaScript client gets `camelCase`. Only
+  struct fields are renamed; the keys of a `HashMap` and the case names of an
+  enum are data and stay as they are, also in the `field` of an error.
+- An enum that carries data is written as `encoding/json` writes it, the case
+  name with its fields (`{"Rect": {"w": 2, "h": 3}}`) or only the name of a
+  case without fields (`"Dot"`). It may be a field of an input or an output,
+  and the OpenAPI document lists its cases under `oneOf`. Every field of a
+  case is required unless it is optional, and a struct inside a case keeps
+  its defaults.
 - Errors have their own fixed shape (section 7), whatever the envelope.
 
 ## 3. Routes
@@ -1337,8 +1345,12 @@ What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
   `__api_au_N(req)`, which calls `api.AuthGet`. The helpers are compiler
   written, so E028 and the struct rules do not apply to their `T {}`.
 - The required list holds the JSON key of every field with no default that is
-  not optional, `+Name` for every `use` embed, and nested keys as
-  `address.city` and `items[].qty`.
+  not optional, `+Name` for every `use` embed, `Name.key` for every field of
+  that embed with no default, and nested keys as `address.city` and
+  `items[].qty`. A value of a map has the path of the map itself
+  (`by_label.city`), and a field of an enum case follows the case name
+  (`loads[].Box.label`). The helper also builds a nested or embedded struct that has
+  a required field, so the defaults of its other fields are kept.
 - `__api_w_N(ctx)` is the wrapper of one handler and method; `__api_g_N` runs
   a Guard and `__api_f_N` writes a Problem, both only when something in the
   chain can throw.
@@ -1530,8 +1542,11 @@ api.SendFile(req: api.Request, f: api.FileResponse)
   keys the client sent. `required` is written by the compiler: the JSON keys
   of the fields that have no default, dotted for nested ones
   (`address.city`, `items[].qty`), and `+name` for each embedded struct
-  (`+Paging`; in Persian `+برگه بندی`), whose fields are read flat; an
-  embed without its `+` entry is read as a nested object. This
+  (`+Paging`; in Persian `+برگه بندی`), whose fields are read flat and whose
+  own required keys follow as `Paging.page`; an
+  embed without its `+` entry is read as a nested object. An embed below the
+  top level is such an object, with entries like `first.Paging` and
+  `first.Paging.page`. This
   exists because json's schema and strict decode count every field without
   `optional` as required, also a field with a default.
 - `try req.Input() as T` becomes `mut in := T { <fields without a default> =
@@ -1883,8 +1898,12 @@ end
   and POST, PUT and PATCH send it as JSON. An rpc call is a JSON-RPC 2.0
   request to `[rpc] path`.
 - The client declares only what its calls use: the inputs, the outputs, the
-  types they mention and `Page<T>`. Embedded structs are written out flat,
-  because the server reads them flat. Validated types stay distinct types
+  types they mention and `Page<T>`. An embedded struct is written out flat in
+  the input of a call, because the server reads it flat there. In an answer
+  and in a nested struct it is an object under its own name
+  (`{"Stamp": {"by": "..."}}`), as `encoding/json` writes it, and the client
+  keeps `pub use Stamp`. An input that is also nested elsewhere is flat only
+  when its call has path fields or is a GET or DELETE. Validated types stay distinct types
   with their base, without the settings: the server checks them. With
   `output.keys = "camel"` the fields get `@json` names, and with
   `output.envelope` the answer's `data` is unwrapped.

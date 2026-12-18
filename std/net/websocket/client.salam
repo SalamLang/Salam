@@ -17,7 +17,20 @@ package websocket
 mut _clients := Vector {} as Vector<ClientSlot>
 
 func _slot_ok(c: Client): bool:
-    ret c.id >= 0 and c.id < _clients.Len()
+    ret c.id >= 0 and c.id < _clients.Len() and _clients.Get(c.id).round == c.round
+end
+
+func _ws_same(id: int, round: int): bool:
+    ret _clients.Get(id).round == round
+end
+
+func _free_slot(): int:
+    repeat _clients.Len() in i:
+        if _clients.Get(i).state == 3:
+            ret i
+        end
+    end
+    ret -1
 end
 
 func _ws_split(url: str, host &: str, port &: int, path &: str, secure &: bool): bool:
@@ -102,7 +115,7 @@ func _ws_closed(id: int, code: int, reason: str):
     _clients.Set(id, s)
     s.on_close(code, reason)
     now := _clients.Get(id)
-    if again and now.state == 0 and not now.by_user:
+    if again and now.round == s.round and now.state == 0 and not now.by_user:
         _os_ws_retry(id, now.retry_ms)
     end
 end
@@ -123,8 +136,18 @@ pub func Connect(url: str): Client:
     if not _ws_split(url, host, port, path, secure) or not _os_ws_supported():
         ret Client {}
     end
-    id := _clients.Len()
-    _clients.Push(ClientSlot {
+    mut id := _free_slot()
+    if id < 0:
+        id = _clients.Len()
+        _clients.Push(ClientSlot {})
+    else:
+        closed := _clients.Get(id)
+        mem.Free(closed.host as void*)
+        mem.Free(closed.path as void*)
+    end
+    round := _clients.Get(id).round + 1
+    _clients.Set(id, ClientSlot {
+        round = round,
         url = url,
         host = host,
         port = port,
@@ -133,7 +156,7 @@ pub func Connect(url: str): Client:
         state = 0
     })
     _os_ws_open(id)
-    ret Client { id = id }
+    ret Client { id = id, round = round }
 end
 
 @en "State"
@@ -247,7 +270,7 @@ pub func Pump(c: Client, timeout_ms: int): bool:
     if not _slot_ok(c):
         ret false
     end
-    ret _os_ws_pump(c.id, timeout_ms)
+    ret _os_ws_pump(c.id, timeout_ms) and _slot_ok(c)
 end
 
 @en "Run"

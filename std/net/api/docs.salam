@@ -67,19 +67,26 @@ func _span(s: str, n: int, p: int): str:
 end
 
 func _ref_at(s: str, n: int, p: int): str:
-    if p < 0 or p >= n or _byte(s, p) != 123: ret str.Clone("") end
-    mut r := _find(s, n, p, "$ref")
-    if r < 0:
-        it := _find(s, n, p, "items")
-        if it < 0: ret str.Clone("") end
-        r = _find(s, n, it, "$ref")
-        if r < 0: ret str.Clone("") end
+    mut q := p
+    until q >= 0 and q < n and _byte(s, q) == 123:
+        r := _find(s, n, q, "$ref")
+        if r >= 0:
+            full := _str_at(s, n, r)
+            defer mem.Free(full as void*)
+            prefix := "#/$defs/"
+            if not full.StartsWith(prefix): ret str.Clone("") end
+            ret full.Substr(prefix.Len(), full.Len() - prefix.Len())
+        end
+        mut next := _find(s, n, q, "items")
+        if next < 0: next = _find(s, n, q, "additionalProperties") end
+        if next < 0:
+            any := _items(s, n, _find(s, n, q, "anyOf"))
+            if any.Len() > 0: next = any.Get(0) end
+            any.Free()
+        end
+        q = next
     end
-    full := _str_at(s, n, r)
-    defer mem.Free(full as void*)
-    prefix := "#/$defs/"
-    if not full.StartsWith(prefix): ret str.Clone("") end
-    ret full.Substr(prefix.Len(), full.Len() - prefix.Len())
+    ret str.Clone("")
 end
 
 func _absorb_all(d &: swagger.Doc, env: str, skip: str):
@@ -102,15 +109,14 @@ end
 
 func _sub_keys(keys: Vector<str>, prop: str): Vector<str>:
     mut out := Vector {} as Vector<str>
-    a := prop + "."
-    b := prop + "[]."
-    defer mem.Free(a as void*)
-    defer mem.Free(b as void*)
+    pn := prop.Len()
     each k in keys:
-        if k.StartsWith(a):
-            out.Push(k.Substr(a.Len(), k.Len() - a.Len()))
-        else k.StartsWith(b):
-            out.Push(k.Substr(b.Len(), k.Len() - b.Len()))
+        if k.StartsWith(prop):
+            mut i := pn
+            until _byte(k, i) == 91 and _byte(k, i + 1) == 93:
+                i += 2
+            end
+            if _byte(k, i) == 46: out.Push(k.Substr(i + 1, k.Len() - i - 1)) end
         end
     end
     ret out
@@ -129,11 +135,48 @@ func _required_json(b &: str.StringBuilder, keys: Vector<str>, present: Vector<s
     str.BufAppendChar(b, 93)
 end
 
-func _nested_required(d &: swagger.Doc, env: str, n: int, defs: int, name: str, keys: Vector<str>, depth: int):
+func _nested_props(d &: swagger.Doc, env: str, n: int, defs: int, props: int, keys: Vector<str>, seen &: Vector<str>, depth: int):
+    pk := _keys_at(env, n, props)
+    defer pk.Free()
+    each k in pk:
+        ref := _ref_at(env, n, _value_after_key(env, n, k))
+        if ref.Len() > 0:
+            pn := _str_at(env, n, k)
+            mut sub := _sub_keys(keys, pn)
+            if sub.Len() > 0 or not _has_str(seen, ref):
+                _nested_required(d, env, n, defs, ref, sub, seen, depth + 1)
+            end
+            _free_strs(sub)
+            mem.Free(pn as void*)
+        end
+        mem.Free(ref as void*)
+    end
+end
+
+func _nested_required(d &: swagger.Doc, env: str, n: int, defs: int, name: str, keys: Vector<str>, seen &: Vector<str>, depth: int):
     if depth > 16: ret end
     body := _find(env, n, defs, name)
     if body < 0: ret end
+    seen.Push(str.Clone(name))
+    arms := _items(env, n, _find(env, n, body, "oneOf"))
+    each arm in arms:
+        ap := _find(env, n, arm, "properties")
+        ak := _keys_at(env, n, ap)
+        each k in ak:
+            cn := _str_at(env, n, k)
+            ref := _ref_at(env, n, _value_after_key(env, n, k))
+            mut sub := _sub_keys(keys, cn)
+            cp := _find(env, n, _find(env, n, defs, ref), "properties")
+            _nested_props(d, env, n, defs, cp, sub, seen, depth + 1)
+            _free_strs(sub)
+            mem.Free(ref as void*)
+            mem.Free(cn as void*)
+        end
+        ak.Free()
+    end
+    arms.Free()
     props := _find(env, n, body, "properties")
+    if props < 0: ret end
     mut present := Vector {} as Vector<str>
     defer _free_strs(present)
     mut b := str.NewBuilder()
@@ -155,27 +198,16 @@ func _nested_required(d &: swagger.Doc, env: str, n: int, defs: int, name: str, 
         mem.Free(kn as void*)
     end
     pk := _keys_at(env, n, props)
-    defer pk.Free()
     each k in pk:
         present.Push(_str_at(env, n, k))
     end
+    pk.Free()
     _required_json(b, keys, present)
     str.BufAppendChar(b, 125)
     text := str.BufStr(b)
     _put_def(d, name, _reref_text(text))
     mem.Free(text as void*)
-    each k in pk:
-        pn := _str_at(env, n, k)
-        ref := _ref_at(env, n, _value_after_key(env, n, k))
-        if ref.Len() > 0:
-            sub := _sub_keys(keys, pn)
-            _nested_required(d, env, n, defs, ref, sub, depth + 1)
-            mut sv := sub
-            _free_strs(sv)
-        end
-        mem.Free(ref as void*)
-        mem.Free(pn as void*)
-    end
+    _nested_props(d, env, n, defs, props, keys, seen, depth)
 end
 
 func _is_query_method(m: str): bool:
@@ -249,6 +281,14 @@ pub func DocInput<In>(d &: swagger.Doc, method: str, required: str, sample: In):
         end
     end
     defer _free_strs(embeds)
+    mut flat := Vector {} as Vector<str>
+    defer _free_strs(flat)
+    each em in embeds:
+        each inner in _sub_keys(all, em):
+            flat.Push(inner)
+            keys.Push(inner)
+        end
+    end
     _absorb_all(d, env, root_name)
     mut names := Vector {} as Vector<str>
     defer _free_strs(names)
@@ -317,21 +357,16 @@ pub func DocInput<In>(d &: swagger.Doc, method: str, required: str, sample: In):
         o.body_content_type = swagger.JSON_TYPE
         d.ops.Set(oi, o)
     end
-    root := _find(env, n, defs, root_name)
-    props := _find(env, n, root, "properties")
-    pk := _keys_at(env, n, props)
-    defer pk.Free()
-    each k in pk:
-        pn := _str_at(env, n, k)
-        ref := _ref_at(env, n, _value_after_key(env, n, k))
-        if ref.Len() > 0 and not _has_str(embeds, pn):
-            mut sub := _sub_keys(keys, pn)
-            _nested_required(d, env, n, defs, ref, sub, 1)
-            _free_strs(sub)
-        end
-        mem.Free(ref as void*)
-        mem.Free(pn as void*)
+    mut seen := Vector {} as Vector<str>
+    defer _free_strs(seen)
+    seen.Push(str.Clone(root_name))
+    props := _find(env, n, _find(env, n, defs, root_name), "properties")
+    each em in embeds:
+        ref := _ref_at(env, n, _find(env, n, props, em))
+        _nested_props(d, env, n, defs, _find(env, n, _find(env, n, defs, ref), "properties"), keys, seen, 0)
+        seen.Push(ref)
     end
+    _nested_props(d, env, n, defs, props, keys, seen, 0)
 end
 
 @en "DocOutput"

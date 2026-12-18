@@ -117,6 +117,9 @@ struct LoApiProj:
     pub st_embeds: Vector<Vector<str>> = Vector {}
     pub st_required: Vector<str> = Vector {}
     pub st_keys: Vector<Vector<str>> = Vector {}
+    pub pl_enum: Vector<str> = Vector {}
+    pub pl_path: Vector<str> = Vector {}
+    pub pl_type: Vector<str> = Vector {}
     pub unames: Vector<str> = Vector {}
     pub start_name: str = ""
     pub port: int = 8080
@@ -610,6 +613,13 @@ func api_data_file(p &: LoApiProj, a &: at.Ast, root: int, rel: str, folder: str
         else d.kind == at.AST_TYPE_ALIAS:
             p.types.Push(d.name)
             p.type_base.Push(api_ty(a, d.ty))
+            repeat d.enum_payload ? at.ChildCount(a, d.ty) : 0 in c:
+                cname := at.Get(a, at.Child(a, d.ty, c)).name
+                skip := d.name.Len() + 4
+                p.pl_enum.Push(d.name)
+                p.pl_path.Push(api_fa_name(str.Substr(cname, skip, cname.Len() - skip)))
+                p.pl_type.Push(cname)
+            end
         else d.kind == at.AST_STRUCT_DEF:
             mut fields := Vector {} as Vector<str>
             mut ftypes := Vector {} as Vector<str>
@@ -1735,11 +1745,25 @@ end
 
 func api_required_at(p &: LoApiProj, st: int, prefix: str, depth: int): str:
     mut out := ""
+    mut embed := 0
     each item in str.Split(p.st_required.Get(st), ","):
-        if item.Len() == 0 or (prefix.Len() > 0 and str.StartsWith(item, "+")):
+        if item.Len() == 0:
             continue
         end
-        out += (out.Len() > 0 ? "," : "") + prefix + item
+        if not str.StartsWith(item, "+"):
+            out += (out.Len() > 0 ? "," : "") + prefix + item
+            continue
+        end
+        name := str.Substr(item, 1, item.Len() - 1)
+        es := api_struct_index(p, p.st_embeds.Get(st).Get(embed))
+        embed++
+        inner := es < 0 or es == st or depth >= 4 ? "" : api_required_at(p, es, prefix + name + ".", depth + 1)
+        if prefix.Len() == 0:
+            out += (out.Len() > 0 ? "," : "") + item
+        else inner.Len() > 0:
+            out += (out.Len() > 0 ? "," : "") + prefix + name
+        end
+        out += (inner.Len() > 0 ? "," : "") + inner
     end
     if depth >= 4:
         ret out
@@ -1750,19 +1774,71 @@ func api_required_at(p &: LoApiProj, st: int, prefix: str, depth: int): str:
         if keys.Get(i).Len() == 0:
             continue
         end
-        base := str.TrimSuffix(ftypes.Get(i), "?")
-        vec := api_is_vector(base)
-        sub := api_struct_index(p, vec ? api_arg(base) : base)
-        mark := vec ? "[]" : ""
-        if sub < 0 or sub == st:
-            continue
-        end
-        nested := api_required_at(p, sub, prefix + keys.Get(i) + mark + ".", depth + 1)
+        nested := api_required_type(p, ftypes.Get(i), prefix + keys.Get(i), st, depth)
         if nested.Len() > 0:
             out += (out.Len() > 0 ? "," : "") + nested
         end
     end
     ret out
+end
+
+func api_required_type(p &: LoApiProj, ty: str, path: str, st: int, depth: int): str:
+    base := str.Trim(str.TrimSuffix(ty, "?"))
+    if api_is_vector(base):
+        ret api_required_type(p, api_arg(base), path + "[]", st, depth)
+    end
+    head := api_head(base)
+    if str.Equals(head, "HashMap") or str.Equals(head, "نگاشت"):
+        args := api_arg(base)
+        comma := str.IndexOf(args, ",")
+        ret comma < 0 ? "" : api_required_type(p, str.Substr(args, comma + 1, args.Len() - comma - 1), path, st, depth)
+    end
+    sub := api_struct_index(p, base)
+    if sub >= 0:
+        ret sub == st ? "" : api_required_at(p, sub, path + ".", depth + 1)
+    end
+    mut out := ""
+    if depth >= 4:
+        ret out
+    end
+    repeat p.pl_enum.Len() in i:
+        if lp.IdentEqual(p.pl_enum.Get(i), base):
+            nested := api_required_type(p, p.pl_type.Get(i), path + "." + p.pl_path.Get(i), st, depth + 1)
+            out += (out.Len() > 0 and nested.Len() > 0 ? "," : "") + nested
+        end
+    end
+    ret out
+end
+
+func api_fill(p &: LoApiProj, ty: str, path: str, depth: int): str:
+    st := api_struct_index(p, ty)
+    if st < 0 or depth > 4:
+        ret ""
+    end
+    mut out := ""
+    mut embed := 0
+    needs := str.Split(p.st_required.Get(st), ",")
+    each item in needs:
+        if str.StartsWith(item, "+"):
+            et := p.st_embeds.Get(st).Get(embed)
+            embed++
+            out += api_fill_one(p, et, path + "." + api_u(p, str.Substr(item, 1, item.Len() - 1)), depth)
+        end
+    end
+    repeat p.st_keys.Get(st).Len() in i:
+        key := p.st_keys.Get(st).Get(i)
+        if key.Len() > 0 and api_has(needs, key):
+            out += api_fill_one(p, p.st_ftypes.Get(st).Get(i), path + "." + api_u(p, api_fa_name(p.st_fields.Get(st).Get(i))), depth)
+        end
+    end
+    ret out
+end
+
+func api_fill_one(p &: LoApiProj, ty: str, path: str, depth: int): str:
+    if api_struct_index(p, ty) < 0:
+        ret ""
+    end
+    ret "    " + path + " = " + api_ut(p, ty) + " {}\n" + api_fill(p, ty, path, depth + 1)
 end
 
 func api_required(p &: LoApiProj, ty: str): str:
@@ -2116,7 +2192,7 @@ func api_source(p &: LoApiProj): str:
         t := p.in_types.Get(i)
         ut := api_ut(p, t)
         text += "func __api_in_" + str.FromInt(i as i64) + "(req: api.Request): " + ut + " throw:\n"
-        text += "    mut v := " + api_zero(p, t) + "\n    try api.Read(req, v, " + api_q(api_required(p, t)) + ")\n    ret v\nend\n\n"
+        text += "    mut v := " + api_zero(p, t) + "\n" + api_fill(p, t, "v", 0) + "    try api.Read(req, v, " + api_q(api_required(p, t)) + ")\n    ret v\nend\n\n"
     end
     repeat p.au_types.Len() in j:
         t2 := p.au_types.Get(j)

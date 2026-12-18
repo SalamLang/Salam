@@ -169455,6 +169455,317 @@ else: ret "hwb" end
 end
 ret ""
 end
+package device
+if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM_OS_WINDOWS or (SALAM_OS_MAC and not defined(SALAM_OS_IOS))):
+import filepath
+import mem
+import os
+import os.desktop.paths
+import os.process
+import os.secret
+import str
+import sync
+mut _dk_lock := sync.Mutex {}
+mut _dk_jobs := HashMap {} as HashMap<int, i64>
+mut _dk_info_cache := HashMap {} as HashMap<str, str>
+mut _dk_app := ""
+mut _dk_asked_location := false
+mut _dk_asked_photo := false
+struct _DkJob:
+pub id: int = 0
+pub ms: int = 0
+pub cancel: i64* = null
+pub title: str = ""
+pub body: str = ""
+end
+func _dk_app_id(): str:
+if _dk_app.Len() > 0:
+ret _dk_app
+end
+args := os.Args()
+mut name := "salam-app"
+if args.Len() > 0 and args.Get(0).Len() > 0:
+base := filepath.Base(args.Get(0))
+if base.Len() > 4 and str.EndsWith(str.Lower(base), ".exe"):
+name = base.Substr(0, base.Len() - 4)
+else base.Len() > 0:
+name = base
+end
+if name.StartsWith("salam-run-"):
+name = "salam-run"
+end
+end
+args.Free()
+_dk_app = str.Clone(name)
+ret _dk_app
+end
+func _dk_free_all(list: Vector<str>):
+each s in list:
+mem.Free(s as void*)
+end
+list.Free()
+end
+func _dk_run(cmd: str, args: Vector<str>): int:
+mut p := process.StartCaptured(cmd, args)
+if p.pid <= 0:
+process.Cleanup(p)
+ret -1
+end
+code := process.Wait(p)
+process.Cleanup(p)
+ret code
+end
+func _dk_output(cmd: str, args: Vector<str>): str:
+mut p := process.StartCaptured(cmd, args)
+if p.pid <= 0:
+process.Cleanup(p)
+ret ""
+end
+code := process.Wait(p)
+out := process.ReadStdout(p)
+process.Cleanup(p)
+if code != 0:
+ret ""
+end
+ret out
+end
+func _dk_ensure(path: str): str:
+if path.Len() > 0 and not os.IsDir(path):
+_made := os.MkdirAll(path)
+end
+ret path
+end
+func _dk_locked():
+if _dk_lock.handle == null:
+_dk_lock = sync.NewMutex()
+end
+end
+func _dk_free_job(job: _DkJob*):
+j := job[0]
+mem.Free(j.cancel as void*)
+mem.Free(j.title as void*)
+mem.Free(j.body as void*)
+mem.Free(job as void*)
+end
+func _dk_job_run(job: _DkJob*):
+j := job[0]
+mut left := j.ms
+until left > 0 and atomic_load(j.cancel) == 0:
+step := left > 500 ? 500 : left
+sync.SleepMs(step)
+left -= step
+end
+if atomic_load(j.cancel) == 0:
+_shown := _dk_notify_show(j.id, j.title, j.body)
+end
+sync.Lock(_dk_lock)
+if _dk_jobs.Has(j.id) and _dk_jobs.Get(j.id) == (j.cancel as i64):
+_gone := _dk_jobs.Remove(j.id)
+end
+sync.Unlock(_dk_lock)
+_dk_free_job(job)
+end
+func _dk_cancel_job(id: int): bool:
+_dk_locked()
+sync.Lock(_dk_lock)
+mut found := false
+if _dk_jobs.Has(id):
+cell := _dk_jobs.Get(id) as i64*
+atomic_store(cell, 1 as i64)
+_gone := _dk_jobs.Remove(id)
+found = true
+end
+sync.Unlock(_dk_lock)
+ret found
+end
+func _dk_schedule(id: int, title: str, body: str, ms: int): bool:
+_cancelled := _dk_cancel_job(id)
+_name := _dk_app_id()
+cell := mem.AllocateZeroed(8 as u64) as i64*
+job := mem.AllocateZeroed(size(_DkJob) as u64) as _DkJob*
+job[0] = _DkJob {
+id = id,
+ms = ms,
+cancel = cell,
+title = str.Clone(title),
+body = str.Clone(body)
+}
+sync.Lock(_dk_lock)
+_dk_jobs.Put(id, cell as i64)
+sync.Unlock(_dk_lock)
+t := spawn(_dk_job_run, job)
+if t == 0:
+_again := _dk_cancel_job(id)
+_dk_free_job(job)
+ret false
+end
+ret true
+end
+func _dk_pct(text: str): str:
+hex := "0123456789ABCDEF"
+mut b := str.NewBuilder()
+bytes := text as u8*
+repeat text.Len() in i:
+c := bytes[i] as int
+plain := (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 46 or c == 95 or c == 126
+if plain:
+str.BufAppendChar(b, c)
+else:
+str.BufAppendChar(b, 37)
+str.BufAppendChar(b, (hex as u8*)[c / 16] as int)
+str.BufAppendChar(b, (hex as u8*)[c % 16] as int)
+end
+end
+out := str.BufStr(b)
+str.BufFree(b)
+ret out
+end
+func _os_platform(): str:
+ret _dk_platform()
+end
+func _os_can_share(): bool:
+ret true
+end
+func _os_share(text: str, url: str): bool:
+if url.Len() > 0:
+ret _dk_open(url)
+end
+ret _dk_open("mailto:?body=" + _dk_pct(text))
+end
+func _os_can_vibrate(): bool:
+ret false
+end
+func _os_vibrate(_ms: int): bool:
+ret false
+end
+func _os_haptic(_kind: int): bool:
+ret false
+end
+func _os_path(kind: int): str:
+ret match kind:
+0: _dk_ensure(paths.AppDataDir(_dk_app_id())) end
+1: _dk_ensure(paths.AppCacheDir(_dk_app_id())) end
+2: paths.DocumentsDir() end
+else: os.TempDir() end
+end
+end
+func _os_secure_set(key: str, value: str): bool:
+ret secret.Set(_dk_app_id(), key, value)
+end
+func _os_secure_get(key: str): str:
+ret secret.Get(_dk_app_id(), key)
+end
+func _os_secure_delete(key: str): bool:
+ret secret.Delete(_dk_app_id(), key)
+end
+func _os_info(key: str): str:
+if key == "dark" or key == "battery" or key == "charging":
+ret _dk_live_info(key)
+end
+if key == "app_version" or key == "build":
+ret ""
+end
+if not _dk_info_cache.Has(key):
+_dk_info_cache.Put(str.Clone(key), _dk_info(key))
+end
+ret str.Clone(_dk_info_cache.Get(key))
+end
+func _os_network(): int:
+ret _dk_network()
+end
+func _os_launch_url(): str:
+ret ""
+end
+func _os_take_url(): str:
+ret ""
+end
+func _os_can_open_settings(): bool:
+ret _dk_has_settings()
+end
+func _os_secure_ready(): bool:
+ret true
+end
+func _os_open_settings(): bool:
+ret _dk_settings()
+end
+func _os_screen(what: int, value: int): int:
+if what == 0:
+ret _dk_keep_awake(value != 0) ? 1 : 0
+end
+ret -1
+end
+func _os_auth_available(): bool:
+ret false
+end
+func _os_auth_request(_reason: str): bool:
+ret false
+end
+func _os_auth_state(): int:
+ret 0
+end
+func _os_perm_state(name: str): int:
+if name == "notifications":
+ret 1
+end
+if name == "camera" or name == "microphone":
+ret _dk_media_permission(name == "camera")
+end
+ret 2
+end
+func _os_perm_request(name: str): bool:
+ret _os_perm_state(name) == 1
+end
+func _os_notify(id: int, title: str, body: str, delay_ms: int): bool:
+if delay_ms <= 0:
+ret _dk_notify_show(id, title, body)
+end
+_dk_locked()
+ret _dk_schedule(id, title, body, delay_ms)
+end
+func _os_notify_cancel(id: int): bool:
+pending := _dk_cancel_job(id)
+closed := _dk_notify_close(id)
+ret pending or closed
+end
+func _os_location_request(): bool:
+_dk_asked_location = true
+ret false
+end
+func _os_location_state(): int:
+ret _dk_asked_location ? 3 : 0
+end
+func _os_location(): Location:
+ret Location {}
+end
+func _os_photo_request(_camera: bool): bool:
+_dk_asked_photo = true
+ret false
+end
+func _os_photo_state(): int:
+ret _dk_asked_photo ? 3 : 0
+end
+func _os_photo_path(): str:
+ret ""
+end
+func _os_contacts(): str:
+ret ""
+end
+func _os_bt_state(): int:
+ret 1
+end
+func _os_bt_scan(_seconds: int): bool:
+ret false
+end
+func _os_bt_stop(): bool:
+ret false
+end
+func _os_bt_scanning(): bool:
+ret false
+end
+func _os_bt_devices(): str:
+ret ""
+end
+end
 @en "device"
 @fa "دستگاه"
 package device
@@ -170145,6 +170456,757 @@ end
 ret out
 end
 package device
+if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
+import conv
+import io
+import mem
+import os
+import os.power
+import os.process
+import str
+import sync
+import time
+mut _lx_ids := HashMap {} as HashMap<int, i64>
+mut _lx_has_settings := -1
+mut _lx_awake := process.Process {}
+mut _lx_dark := false
+mut _lx_dark_at := 0 as i64
+mut _lx_net := 0
+mut _lx_net_at := 0 as i64
+mut _lx_level := -1
+mut _lx_charging := false
+mut _lx_power_at := 0 as i64
+func _lx_read(path: str): str:
+if not os.Exists(path):
+ret str.Clone("")
+end
+raw := io.ReadFile(path)
+out := str.Trim(raw)
+mem.Free(raw as void*)
+ret out
+end
+func _lx_os_release(field: str): str:
+data := io.ReadFile("/etc/os-release")
+lines := data.Split("\n")
+mem.Free(data as void*)
+prefix := field + "="
+mut out := str.Clone("")
+each line in lines:
+if line.StartsWith(prefix):
+raw := line.Substr(prefix.Len(), line.Len() - prefix.Len())
+v := str.Trim(raw)
+mem.Free(raw as void*)
+mem.Free(out as void*)
+if v.Len() >= 2 and (v.StartsWith("\"") or v.StartsWith("'")):
+out = v.Substr(1, v.Len() - 2)
+mem.Free(v as void*)
+else:
+out = v
+end
+break
+end
+end
+mem.Free(prefix as void*)
+_dk_free_all(lines)
+ret out
+end
+func _lx_locale_tag(raw: str): str:
+mut v := raw
+dot := str.IndexOf(v, ".")
+if dot >= 0:
+v = v.Substr(0, dot)
+end
+at := str.IndexOf(v, "@")
+if at >= 0:
+v = v.Substr(0, at)
+end
+if v.Len() == 0 or v == "C" or v == "POSIX":
+ret "en"
+end
+ret str.Replace(v, "_", "-")
+end
+func _lx_language(): str:
+each name in ["LC_ALL", "LC_MESSAGES", "LANG"]:
+v := os.Env(name)
+if v.Len() > 0:
+ret _lx_locale_tag(v)
+end
+end
+ret "en"
+end
+func _lx_languages(): str:
+list := os.Env("LANGUAGE")
+if list.Len() == 0:
+ret _lx_language()
+end
+mut out := Vector {} as Vector<str>
+parts := list.Split(":")
+defer parts.Free()
+each part in parts:
+if part.Len() > 0:
+out.Push(_lx_locale_tag(part))
+end
+end
+if out.Len() == 0:
+out.Free()
+ret _lx_language()
+end
+joined := str.Join(out, ",")
+out.Free()
+ret joined
+end
+func _lx_zone_from_path(path: str): str:
+at := str.LastIndex(path, "zoneinfo/")
+if at < 0:
+ret ""
+end
+ret path.Substr(at + 9, path.Len() - at - 9)
+end
+func _lx_timezone(): str:
+mut tz := os.Env("TZ")
+if tz.StartsWith(":"):
+tz = tz.Substr(1, tz.Len() - 1)
+end
+if tz.Len() > 0:
+if tz.StartsWith("/"):
+ret _lx_zone_from_path(tz)
+end
+ret tz
+end
+named := _lx_read("/etc/timezone")
+if named.Len() > 0:
+ret named
+end
+if os.Exists("/etc/localtime"):
+zone := _lx_zone_from_path(os.RealPath("/etc/localtime"))
+if zone.Len() > 0:
+ret zone
+end
+end
+ret "UTC"
+end
+func _lx_model(): str:
+name := _lx_read("/sys/class/dmi/id/product_name")
+if name.Len() > 0 and not str.Contains(name, "O.E.M.") and name != "System Product Name":
+ret name
+end
+tree := _lx_read("/proc/device-tree/model")
+if tree.Len() > 0:
+ret str.Replace(tree, "\x00", "")
+end
+board := _lx_read("/sys/class/dmi/id/board_name")
+if board.Len() > 0:
+ret board
+end
+ret name
+end
+func _lx_density(): str:
+each name in ["GDK_SCALE", "QT_SCALE_FACTOR"]:
+v := os.Env(name)
+if conv.ParseFloatOr(v, 0.0) > 0.0:
+ret v
+end
+end
+ret "1"
+end
+func _lx_dark_now(): bool:
+theme := os.Env("GTK_THEME")
+if str.Contains(str.Lower(theme), "dark"):
+ret true
+end
+mut args := Vector {} as Vector<str>
+args.Push("get")
+args.Push("org.gnome.desktop.interface")
+args.Push("color-scheme")
+scheme := _dk_output("gsettings", args)
+args.Free()
+if str.Contains(scheme, "prefer-dark"):
+ret true
+end
+if str.Contains(scheme, "prefer-light"):
+ret false
+end
+mut args2 := Vector {} as Vector<str>
+args2.Push("get")
+args2.Push("org.gnome.desktop.interface")
+args2.Push("gtk-theme")
+gtk := _dk_output("gsettings", args2)
+args2.Free()
+if str.Contains(str.Lower(gtk), "dark"):
+ret true
+end
+home := os.Env("HOME")
+if home.Len() > 0:
+kde := io.ReadFile(home + "/.config/kdeglobals")
+each line in kde.Split("\n"):
+if line.StartsWith("ColorScheme=") and str.Contains(str.Lower(line), "dark"):
+ret true
+end
+end
+end
+ret false
+end
+func _lx_route_iface(path: str, dest_col: int, dest: str, iface_col: int): str:
+data := io.ReadFile(path)
+lines := data.Split("\n")
+mem.Free(data as void*)
+mut out := str.Clone("")
+each line in lines:
+cols := str.Fields(line)
+if cols.Len() > iface_col and cols.Len() > dest_col and cols[dest_col] == dest and cols[iface_col] != "lo" and (dest_col == 1 or cols[1] == "00"):
+mem.Free(out as void*)
+out = str.Clone(cols[iface_col])
+end
+_dk_free_all(cols)
+if out.Len() > 0:
+break
+end
+end
+_dk_free_all(lines)
+ret out
+end
+func _lx_default_iface(): str:
+v4 := _lx_route_iface("/proc/net/route", 1, "00000000", 0)
+if v4.Len() > 0:
+ret v4
+end
+mem.Free(v4 as void*)
+ret _lx_route_iface("/proc/net/ipv6_route", 0, "00000000000000000000000000000000", 9)
+end
+func _lx_network_now(): int:
+iface := _lx_default_iface()
+if iface.Len() == 0:
+mem.Free(iface as void*)
+ret 0
+end
+base := "/sys/class/net/" + iface
+mem.Free(iface as void*)
+wireless := base + "/wireless"
+phy := base + "/phy80211"
+device := base + "/device"
+uevent_path := base + "/uevent"
+uevent := _lx_read(uevent_path)
+mut kind := 4
+if os.Exists(wireless) or os.Exists(phy):
+kind = 1
+else str.Contains(uevent, "DEVTYPE=wwan"):
+kind = 2
+else os.Exists(device):
+kind = 3
+end
+mem.Free(base as void*)
+mem.Free(wireless as void*)
+mem.Free(phy as void*)
+mem.Free(device as void*)
+mem.Free(uevent as void*)
+mem.Free(uevent_path as void*)
+ret kind
+end
+func _lx_read_power():
+now := time.Now()
+if _lx_power_at != 0 as i64 and now - _lx_power_at <= 5 as i64:
+ret
+end
+_lx_power_at = now
+st := power.Status()
+_lx_level = st.has_battery ? st.percent : -1
+_lx_charging = st.has_battery and (st.charging or st.on_ac)
+if st.status_text.Len() > 0:
+mem.Free(st.status_text as void*)
+end
+end
+func _dk_platform(): str:
+ret "linux"
+end
+func _dk_info(key: str): str:
+if key == "os":
+name := _lx_os_release("NAME")
+ret name.Len() > 0 ? name : "Linux"
+end
+if key == "os_version":
+version := _lx_os_release("VERSION_ID")
+ret version.Len() > 0 ? version : _lx_read("/proc/sys/kernel/osrelease")
+end
+if key == "model":
+ret _lx_model()
+end
+if key == "language":
+ret _lx_language()
+end
+if key == "languages":
+ret _lx_languages()
+end
+if key == "timezone":
+ret _lx_timezone()
+end
+if key == "density":
+ret _lx_density()
+end
+ret ""
+end
+func _dk_live_info(key: str): str:
+if key == "dark":
+now := time.Now()
+if _lx_dark_at == 0 as i64 or now - _lx_dark_at > 30 as i64:
+_lx_dark = _lx_dark_now()
+_lx_dark_at = now
+end
+ret _lx_dark ? "1" : "0"
+end
+_lx_read_power()
+if key == "battery":
+ret str.FromInt(_lx_level as i64)
+end
+ret _lx_charging ? "1" : "0"
+end
+func _dk_network(): int:
+now := time.Now()
+if _lx_net_at == 0 as i64 or now - _lx_net_at > 3 as i64:
+_lx_net = _lx_network_now()
+_lx_net_at = now
+end
+ret _lx_net
+end
+func _lx_quote(text: str): str:
+mut b := str.NewBuilder()
+str.BufAppendChar(b, 34)
+bytes := text as u8*
+repeat text.Len() in i:
+c := bytes[i] as int
+if c == 34 or c == 92:
+str.BufAppendChar(b, 92)
+str.BufAppendChar(b, c)
+else c == 10:
+str.BufAppend(b, "\\n")
+else c < 32:
+str.BufAppendChar(b, 32)
+else:
+str.BufAppendChar(b, c)
+end
+end
+str.BufAppendChar(b, 34)
+out := str.BufStr(b)
+str.BufFree(b)
+ret out
+end
+func _lx_bus_args(method: str): Vector<str>:
+mut args := Vector {} as Vector<str>
+args.Push("call")
+args.Push("--session")
+args.Push("--timeout=3")
+args.Push("--dest=org.freedesktop.Notifications")
+args.Push("--object-path=/org/freedesktop/Notifications")
+args.Push("--method=org.freedesktop.Notifications." + method)
+ret args
+end
+func _lx_native_id(id: int): i64:
+_dk_locked()
+sync.Lock(_dk_lock)
+mut native := 0 as i64
+if _lx_ids.Has(id):
+native = _lx_ids.Get(id)
+end
+sync.Unlock(_dk_lock)
+ret native
+end
+func _dk_notify_show(id: int, title: str, body: str): bool:
+mut args := _lx_bus_args("Notify")
+args.Push(_lx_quote(_dk_app_id()))
+args.Push("uint32 " + str.FromInt(_lx_native_id(id)))
+args.Push("\"\"")
+args.Push(_lx_quote(title))
+args.Push(_lx_quote(body))
+args.Push("@as []")
+args.Push("@a{sv} {}")
+args.Push("int32 -1")
+reply := _dk_output("gdbus", args)
+args.Free()
+if reply.StartsWith("(uint32 "):
+end_at := str.IndexOf(reply, ",")
+if end_at > 8:
+native := conv.AtoiOr(reply.Substr(8, end_at - 8), 0) as i64
+sync.Lock(_dk_lock)
+_lx_ids.Put(id, native)
+sync.Unlock(_dk_lock)
+end
+ret true
+end
+mut send := Vector {} as Vector<str>
+send.Push("--app-name=" + _dk_app_id())
+send.Push("--")
+send.Push(title)
+send.Push(body)
+code := _dk_run("notify-send", send)
+send.Free()
+ret code == 0
+end
+func _dk_notify_close(id: int): bool:
+native := _lx_native_id(id)
+if native == 0 as i64:
+ret false
+end
+sync.Lock(_dk_lock)
+_gone := _lx_ids.Remove(id)
+sync.Unlock(_dk_lock)
+mut args := _lx_bus_args("CloseNotification")
+args.Push("uint32 " + str.FromInt(native))
+code := _dk_run("gdbus", args)
+args.Free()
+ret code == 0
+end
+func _dk_open(url: str): bool:
+mut gio := Vector {} as Vector<str>
+gio.Push("open")
+gio.Push(url)
+code := _dk_run("gio", gio)
+gio.Free()
+if code == 0:
+ret true
+end
+mut args := Vector {} as Vector<str>
+args.Push("-c")
+args.Push("command -v xdg-open >/dev/null 2>&1 || exit 1; xdg-open \"$1\" >/dev/null 2>&1 & exit 0")
+args.Push("sh")
+args.Push(url)
+launched := _dk_run("/bin/sh", args)
+args.Free()
+ret launched == 0
+end
+func _lx_settings_run(action: str): bool:
+apps := "gnome-control-center systemsettings systemsettings5 xfce4-settings-manager cinnamon-settings mate-control-center lxqt-config"
+mut args := Vector {} as Vector<str>
+args.Push("-c")
+args.Push("for c in " + apps + "; do if command -v \"$c\" >/dev/null 2>&1; then " + action + " exit 0; fi; done; exit 1")
+code := _dk_run("/bin/sh", args)
+args.Free()
+ret code == 0
+end
+func _dk_has_settings(): bool:
+if _lx_has_settings < 0:
+_lx_has_settings = _lx_settings_run("") ? 1 : 0
+end
+ret _lx_has_settings == 1
+end
+func _dk_settings(): bool:
+ret _lx_settings_run("\"$c\" >/dev/null 2>&1 &")
+end
+func _dk_keep_awake(enable: bool): bool:
+if not enable:
+if _lx_awake.pid > 0:
+_stopped := process.Terminate(_lx_awake)
+_code := process.Wait(_lx_awake)
+process.Cleanup(_lx_awake)
+_lx_awake = process.Process {}
+end
+ret true
+end
+if _lx_awake.pid > 0:
+ret true
+end
+if not os.Exists("/run/dbus/system_bus_socket") and not os.Exists("/var/run/dbus/system_bus_socket"):
+ret false
+end
+mut args := Vector {} as Vector<str>
+args.Push("--what=idle:sleep")
+args.Push("--who=" + _dk_app_id())
+args.Push("--why=Keeping the screen on")
+args.Push("tail")
+args.Push("--pid=" + str.FromInt(os.Pid() as i64))
+args.Push("-f")
+args.Push("/dev/null")
+_lx_awake = process.StartCaptured("systemd-inhibit", args)
+args.Free()
+if _lx_awake.pid <= 0:
+process.Cleanup(_lx_awake)
+_lx_awake = process.Process {}
+ret false
+end
+ret true
+end
+func _dk_media_permission(_camera: bool): int:
+ret 1
+end
+end
+package device
+if not defined(SALAM_JS) and SALAM_OS_MAC and not defined(SALAM_OS_IOS):
+import conv
+import gui.notify
+import mem
+import os
+import os.dl
+import os.process
+import str
+import time
+link framework "Foundation"
+link dynamic "objc"
+extern:
+func objc_getClass(name: str): void*
+func sel_registerName(name: str): void*
+func objc_msgSend(receiver: void*, selector: void*): void*
+func sysctlbyname(name: str, oldp: void*, oldlenp: void*, newp: void*, newlen: usize): int
+end
+mut _m_awake := process.Process {}
+mut _m_ports := ""
+mut _m_batt := ""
+mut _m_batt_at := 0 as i64
+mut _m_net := 0
+mut _m_net_at := 0 as i64
+func _m_msg(recv: void*, name: str): void*:
+if recv == null:
+ret null
+end
+f := (&objc_msgSend) as extern func (void*, void*) void* ret f(recv, sel_registerName(name))
+end
+func _m_msg1(recv: void*, name: str, arg: void*): void*:
+if recv == null:
+ret null
+end
+f := (&objc_msgSend) as extern func (void*, void*, void*) void* ret f(recv, sel_registerName(name), arg)
+end
+func _m_ns(text: str): void*:
+f := (&objc_msgSend) as extern func (void*, void*, str) void* ret f(objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), text)
+end
+func _m_text(value: void*): str:
+if value == null:
+ret ""
+end
+f := (&objc_msgSend) as extern func (void*, void*) void* raw := f(value, sel_registerName("UTF8String"))
+if raw == null:
+ret ""
+end
+ret str.Clone(raw as str)
+end
+func _m_sysctl(name: str): str:
+buf := mem.AllocateZeroed(260 as u64)
+size_cell := mem.AllocateZeroed(8 as u64) as u64*
+size_cell[0] = 256 as u64
+mut out := ""
+if sysctlbyname(name, buf, size_cell as void*, null, 0 as usize) == 0:
+out = str.Clone(buf as str)
+end
+mem.Free(buf)
+mem.Free(size_cell as void*)
+ret out
+end
+func _m_density(): str:
+screen := _m_msg(objc_getClass("NSScreen"), "mainScreen")
+if screen == null:
+ret "1"
+end
+f := (&objc_msgSend) as extern func (void*, void*) f64
+scale := f(screen, sel_registerName("backingScaleFactor"))
+if scale <= 0.0:
+ret "1"
+end
+ret str.FromFloat(scale)
+end
+func _m_battery_text(): str:
+now := time.Now()
+if _m_batt_at == 0 as i64 or now - _m_batt_at > 2 as i64:
+mut args := Vector {} as Vector<str>
+args.Push("-g")
+args.Push("batt")
+old := _m_batt
+_m_batt = _dk_output("/usr/bin/pmset", args)
+if old.Len() > 0:
+mem.Free(old as void*)
+end
+args.Free()
+_m_batt_at = now
+end
+ret _m_batt
+end
+func _dk_platform(): str:
+ret "macos"
+end
+func _dk_info(key: str): str:
+if key == "os":
+ret "macOS"
+end
+if key == "os_version":
+ret _m_sysctl("kern.osproductversion")
+end
+if key == "model":
+ret _m_sysctl("hw.model")
+end
+if key == "language":
+all := _m_msg(objc_getClass("NSLocale"), "preferredLanguages")
+first := _m_text(_m_msg(all, "firstObject"))
+ret first.Len() > 0 ? first : "en"
+end
+if key == "languages":
+all := _m_msg(objc_getClass("NSLocale"), "preferredLanguages")
+joined := _m_text(_m_msg1(all, "componentsJoinedByString:", _m_ns(",")))
+ret joined.Len() > 0 ? joined : "en"
+end
+if key == "timezone":
+zone := _m_text(_m_msg(_m_msg(objc_getClass("NSTimeZone"), "localTimeZone"), "name"))
+ret zone.Len() > 0 ? zone : "UTC"
+end
+if key == "density":
+ret _m_density()
+end
+ret ""
+end
+func _dk_live_info(key: str): str:
+if key == "dark":
+defaults := _m_msg(objc_getClass("NSUserDefaults"), "standardUserDefaults")
+style := _m_text(_m_msg1(defaults, "stringForKey:", _m_ns("AppleInterfaceStyle")))
+dark := style == "Dark"
+if style.Len() > 0:
+mem.Free(style as void*)
+end
+ret dark ? "1" : "0"
+end
+text := _m_battery_text()
+at := str.IndexOf(text, "InternalBattery")
+if at < 0:
+ret key == "battery" ? "-1" : "0"
+end
+if key == "charging":
+ret str.Contains(text, "'AC Power'") ? "1" : "0"
+end
+rest := text.Substr(at, text.Len() - at)
+pct := str.IndexOf(rest, "%")
+if pct <= 0:
+ret "-1"
+end
+mut start := pct
+until start > 0 and (rest as u8*)[start - 1] >= (48 as u8) and (rest as u8*)[start - 1] <= (57 as u8):
+start--
+end
+if start == pct:
+ret "-1"
+end
+ret str.FromInt(conv.AtoiOr(rest.Substr(start, pct - start), -1) as i64)
+end
+func _m_port_kind(iface: str): int:
+if _m_ports.Len() == 0:
+mut list := Vector {} as Vector<str>
+list.Push("-listallhardwareports")
+_m_ports = _dk_output("/usr/sbin/networksetup", list)
+list.Free()
+end
+key := "Device: " + iface + "\n"
+blocks := _m_ports.Split("Hardware Port: ")
+mut kind := 4
+each block in blocks:
+if str.Contains(block, key):
+name := str.Lower(block)
+if str.Contains(name, "wi-fi") or str.Contains(name, "airport"):
+kind = 1
+else str.Contains(name, "iphone") or str.Contains(name, "wwan"):
+kind = 2
+else str.Contains(name, "ethernet") or str.Contains(name, "thunderbolt") or str.Contains(name, "lan"):
+kind = 3
+end
+mem.Free(name as void*)
+break
+end
+end
+_dk_free_all(blocks)
+mem.Free(key as void*)
+ret kind
+end
+func _m_network_now(): int:
+mut args := Vector {} as Vector<str>
+args.Push("-n")
+args.Push("get")
+args.Push("default")
+route := _dk_output("/sbin/route", args)
+args.Free()
+lines := route.Split("\n")
+if route.Len() > 0:
+mem.Free(route as void*)
+end
+mut kind := 0
+each line in lines:
+trimmed := str.Trim(line)
+if trimmed.StartsWith("interface: "):
+iface := trimmed.Substr(11, trimmed.Len() - 11)
+kind = _m_port_kind(iface)
+mem.Free(iface as void*)
+end
+mem.Free(trimmed as void*)
+end
+_dk_free_all(lines)
+ret kind
+end
+func _dk_network(): int:
+now := time.Now()
+if _m_net_at == 0 as i64 or now - _m_net_at > 3 as i64:
+_m_net = _m_network_now()
+_m_net_at = now
+end
+ret _m_net
+end
+func _dk_notify_show(id: int, title: str, body: str): bool:
+mut note := notify.Text(title, body)
+note.id = "device-" + str.FromInt(id as i64)
+shown := notify.Show(note)
+ret shown.Len() > 0
+end
+func _dk_notify_close(id: int): bool:
+ret notify.Close("device-" + str.FromInt(id as i64))
+end
+func _dk_open(url: str): bool:
+mut args := Vector {} as Vector<str>
+args.Push(url)
+code := _dk_run("/usr/bin/open", args)
+args.Free()
+ret code == 0
+end
+func _dk_has_settings(): bool:
+ret true
+end
+func _dk_settings(): bool:
+ret _dk_open("x-apple.systempreferences:")
+end
+func _dk_keep_awake(enable: bool): bool:
+if not enable:
+if _m_awake.pid > 0:
+_stopped := process.Terminate(_m_awake)
+_code := process.Wait(_m_awake)
+process.Cleanup(_m_awake)
+_m_awake = process.Process {}
+end
+ret true
+end
+if _m_awake.pid > 0:
+ret true
+end
+mut args := Vector {} as Vector<str>
+args.Push("-d")
+args.Push("-i")
+args.Push("-w")
+args.Push(str.FromInt(os.Pid() as i64))
+_m_awake = process.StartCaptured("/usr/bin/caffeinate", args)
+args.Free()
+if _m_awake.pid <= 0:
+process.Cleanup(_m_awake)
+_m_awake = process.Process {}
+ret false
+end
+ret true
+end
+func _dk_media_permission(camera: bool): int:
+_lib := dl.Open("/System/Library/Frameworks/AVFoundation.framework/AVFoundation")
+cls := objc_getClass("AVCaptureDevice")
+if cls == null:
+ret 0
+end
+f := (&objc_msgSend) as extern func (void*, void*, void*) i64
+state := f(cls, sel_registerName("authorizationStatusForMediaType:"), _m_ns(camera ? "vide" : "soun"))
+if state == 3 as i64:
+ret 1
+end
+if state == 0 as i64:
+ret 0
+end
+ret 2
+end
+end
+package device
 import mem
 import str
 if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
@@ -170305,7 +171367,7 @@ ret str.Clone(salam_host_bt_devices())
 end
 end
 package device
-if not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
+if not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not defined(SALAM_JS) and not (SALAM_OS_LINUX or SALAM_OS_WINDOWS or SALAM_OS_MAC):
 func _os_platform(): str:
 ret "none"
 end
@@ -170582,6 +171644,343 @@ ret false
 end
 func _os_bt_devices(): str:
 ret ""
+end
+end
+package device
+if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
+import gui.notify
+import mem
+import str
+extern:
+func LoadLibraryW(name: void*): void*
+func GetProcAddress(module: void*, name: str): void*
+func MultiByteToWideChar(
+code_page: u32, flags: u32, text: str, length: i32, wide: void*, wide_len: i32
+): i32
+func WideCharToMultiByte(
+code_page: u32,
+flags: u32,
+wide: void*,
+wide_len: i32,
+out: void*,
+out_len: i32,
+def: void*,
+used: void*
+): i32
+end
+func _w_wide(text: str): void*:
+n := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, null, 0 as i32)
+buf := mem.AllocateZeroed(((n + 1) * 2) as u64)
+_w := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, buf, n + 1)
+ret buf
+end
+func _w_utf8(wide: void*): str:
+if wide == null:
+ret ""
+end
+n := WideCharToMultiByte(65001 as u32, 0 as u32, wide, -1 as i32, null, 0 as i32, null, null)
+if n <= 1:
+ret ""
+end
+buf := mem.AllocateZeroed((n + 1) as u64)
+_w := WideCharToMultiByte(65001 as u32, 0 as u32, wide, -1 as i32, buf, n, null, null)
+ret buf as str
+end
+func _w_proc(library: str, name: str): void*:
+wide := _w_wide(library)
+module := LoadLibraryW(wide)
+mem.Free(wide)
+if module == null:
+ret null
+end
+ret GetProcAddress(module, name)
+end
+func _w_hkey(local_machine: bool): void*:
+ret (local_machine ? -2147483646 as i64 : -2147483647 as i64) as void*
+end
+func _w_reg_text(local_machine: bool, path: str, name: str): str:
+p := _w_proc("advapi32.dll", "RegGetValueW")
+if p == null:
+ret ""
+end
+f := p as extern stdcall func (void*, void*, void*, u32, void*, void*, u32*) i32
+key := _w_wide(path)
+value := _w_wide(name)
+buf := mem.AllocateZeroed(1026 as u64)
+size_cell := mem.AllocateZeroed(4 as u64) as u32*
+size_cell[0] = 1024 as u32
+rc := f(_w_hkey(local_machine), key, value, 0x2 as u32, null, buf, size_cell)
+out := rc == 0 ? _w_utf8(buf) : ""
+mem.Free(key)
+mem.Free(value)
+mem.Free(buf)
+mem.Free(size_cell as void*)
+ret out
+end
+func _w_reg_dword(path: str, name: str, fallback: int): int:
+p := _w_proc("advapi32.dll", "RegGetValueW")
+if p == null:
+ret fallback
+end
+f := p as extern stdcall func (void*, void*, void*, u32, void*, void*, u32*) i32
+key := _w_wide(path)
+value := _w_wide(name)
+cell := mem.AllocateZeroed(8 as u64) as u32*
+size_cell := mem.AllocateZeroed(4 as u64) as u32*
+size_cell[0] = 4 as u32
+rc := f(_w_hkey(false), key, value, 0x10 as u32, null, cell as void*, size_cell)
+out := rc == 0 ? cell[0] as int : fallback
+mem.Free(key)
+mem.Free(value)
+mem.Free(cell as void*)
+mem.Free(size_cell as void*)
+ret out
+end
+func _w_version(): str:
+p := _w_proc("ntdll.dll", "RtlGetVersion")
+if p == null:
+ret ""
+end
+f := p as extern stdcall func (void*) i32
+info := mem.AllocateZeroed(284 as u64) as u32*
+info[0] = 276 as u32
+mut out := ""
+if f(info as void*) == 0:
+out = str.FromInt(info[1] as i64) + "." + str.FromInt(info[2] as i64) + "." + str.FromInt(info[3] as i64)
+end
+mem.Free(info as void*)
+ret out
+end
+func _w_language(): str:
+p := _w_proc("kernel32.dll", "GetUserDefaultLocaleName")
+if p == null:
+ret "en"
+end
+f := p as extern stdcall func (void*, i32) i32
+buf := mem.AllocateZeroed(256 as u64)
+n := f(buf, 85 as i32)
+out := n > 0 ? _w_utf8(buf) : "en"
+mem.Free(buf)
+ret out
+end
+func _w_languages(): str:
+p := _w_proc("kernel32.dll", "GetUserPreferredUILanguages")
+if p == null:
+ret _w_language()
+end
+f := p as extern stdcall func (u32, u32*, void*, u32*) i32
+count := mem.AllocateZeroed(4 as u64) as u32*
+room := mem.AllocateZeroed(4 as u64) as u32*
+room[0] = 1024 as u32
+buf := mem.AllocateZeroed(2056 as u64)
+mut out := Vector {} as Vector<str>
+if f(0x8 as u32, count, buf, room) != 0:
+mut at := buf as i64
+until (at as u16*)[0] != (0 as u16):
+one := _w_utf8(at as void*)
+if one.Len() == 0:
+break
+end
+out.Push(one)
+until (at as u16*)[0] != (0 as u16):
+at += 2 as i64
+end
+at += 2 as i64
+end
+end
+mem.Free(buf)
+mem.Free(count as void*)
+mem.Free(room as void*)
+if out.Len() == 0:
+out.Free()
+ret _w_language()
+end
+joined := str.Join(out, ",")
+out.Free()
+ret joined
+end
+func _w_timezone(): str:
+icu := _w_proc("icu.dll", "ucal_getDefaultTimeZone")
+if icu != null:
+f := icu as extern func (void*, i32, i32*) i32
+buf := mem.AllocateZeroed(260 as u64)
+status := mem.AllocateZeroed(4 as u64) as i32*
+n := f(buf, 128 as i32, status)
+ok := n > 0 and status[0] <= (0 as i32)
+out := ok ? _w_utf8(buf) : ""
+mem.Free(buf)
+mem.Free(status as void*)
+if out.Len() > 0:
+ret out
+end
+end
+p := _w_proc("kernel32.dll", "GetDynamicTimeZoneInformation")
+if p == null:
+ret "UTC"
+end
+g := p as extern stdcall func (void*) u32
+info := mem.AllocateZeroed(448 as u64)
+rc := g(info)
+name := rc != (0xFFFFFFFF as u32) ? _w_utf8(((info as i64) + (172 as i64)) as void*) : ""
+mem.Free(info)
+ret name.Len() > 0 ? name : "UTC"
+end
+func _w_density(): str:
+p := _w_proc("user32.dll", "GetDpiForSystem")
+if p == null:
+ret "1"
+end
+f := p as extern stdcall func () u32
+dpi := f() as int
+if dpi <= 0:
+ret "1"
+end
+ret str.FromFloat(dpi as f64 / 96.0)
+end
+func _w_power(): u8*:
+status := mem.AllocateZeroed(16 as u64) as u8*
+p := _w_proc("kernel32.dll", "GetSystemPowerStatus")
+if p == null:
+status[1] = 255 as u8
+ret status
+end
+f := p as extern stdcall func (void*) i32
+if f(status as void*) == 0:
+status[1] = 255 as u8
+end
+ret status
+end
+func _w_denied(local_machine: bool, path: str): bool:
+value := _w_reg_text(local_machine, path, "Value")
+denied := value == "Deny"
+if value.Len() > 0:
+mem.Free(value as void*)
+end
+ret denied
+end
+func _w_consent(store: str): int:
+base := "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\" + store
+desktop := base + "\\NonPackaged"
+denied := _w_denied(true, base) or _w_denied(false, base) or _w_denied(false, desktop)
+mem.Free(base as void*)
+mem.Free(desktop as void*)
+ret denied ? 2 : 1
+end
+func _dk_platform(): str:
+ret "windows"
+end
+func _dk_info(key: str): str:
+if key == "os":
+ret "Windows"
+end
+if key == "os_version":
+ret _w_version()
+end
+if key == "model":
+ret _w_reg_text(true, "HARDWARE\\DESCRIPTION\\System\\BIOS", "SystemProductName")
+end
+if key == "language":
+ret _w_language()
+end
+if key == "languages":
+ret _w_languages()
+end
+if key == "timezone":
+ret _w_timezone()
+end
+if key == "density":
+ret _w_density()
+end
+ret ""
+end
+func _dk_live_info(key: str): str:
+if key == "dark":
+light := _w_reg_dword(
+"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+"AppsUseLightTheme",
+1
+)
+ret light == 0 ? "1" : "0"
+end
+status := _w_power()
+flag := status[1] as int
+percent := status[2] as int
+line := status[0] as int
+mem.Free(status as void*)
+has_battery := flag != 128 and flag != 255 and percent != 255
+if key == "battery":
+ret has_battery ? str.FromInt(percent as i64) : "-1"
+end
+ret has_battery and line == 1 ? "1" : "0"
+end
+func _dk_network(): int:
+best := _w_proc("iphlpapi.dll", "GetBestInterface")
+entry := _w_proc("iphlpapi.dll", "GetIfEntry")
+if best == null or entry == null:
+ret 4
+end
+pick := best as extern stdcall func (u32, u32*) u32
+read := entry as extern stdcall func (void*) u32
+index := mem.AllocateZeroed(4 as u64) as u32*
+if pick(0x08080808 as u32, index) != (0 as u32):
+mem.Free(index as void*)
+ret 0
+end
+row := mem.AllocateZeroed(1024 as u64) as u32*
+row[128] = index[0]
+mem.Free(index as void*)
+mut kind := 4
+if read(row as void*) == (0 as u32):
+iftype := row[129] as int
+if iftype == 71:
+kind = 1
+else iftype == 243 or iftype == 244:
+kind = 2
+else iftype == 6:
+kind = 3
+end
+end
+mem.Free(row as void*)
+ret kind
+end
+func _dk_notify_show(id: int, title: str, body: str): bool:
+mut note := notify.Text(title, body)
+note.id = "device-" + str.FromInt(id as i64)
+shown := notify.Show(note)
+ret shown.Len() > 0
+end
+func _dk_notify_close(id: int): bool:
+ret notify.Close("device-" + str.FromInt(id as i64))
+end
+func _dk_open(url: str): bool:
+p := _w_proc("shell32.dll", "ShellExecuteW")
+if p == null:
+ret false
+end
+f := p as extern stdcall func (void*, void*, void*, void*, void*, i32) void* verb := _w_wide("open")
+target := _w_wide(url)
+result := f(null, verb, target, null, null, 1 as i32)
+mem.Free(verb)
+mem.Free(target)
+ret (result as i64) > (32 as i64)
+end
+func _dk_has_settings(): bool:
+ret true
+end
+func _dk_settings(): bool:
+ret _dk_open("ms-settings:")
+end
+func _dk_keep_awake(enable: bool): bool:
+p := _w_proc("kernel32.dll", "SetThreadExecutionState")
+if p == null:
+ret false
+end
+f := p as extern stdcall func (u32) u32
+flags := enable ? 0x80000003 as u32 : 0x80000000 as u32
+ret f(flags) != (0 as u32)
+end
+func _dk_media_permission(camera: bool): int:
+ret _w_consent(camera ? "webcam" : "microphone")
 end
 end
 @en "drag"
@@ -474398,6 +475797,838 @@ tunnel.SetResolver(rd.router, DohResolver { resolver = _opts.resolver }, 300000 
 end
 ret rd
 end
+package stun
+import mem
+import time
+import sync
+import net.udp
+import net.internal.rawsock
+const _MAX_DATAGRAM := 65535
+const _MAX_PAUSE := 60000
+const _MAX_SENDS := 16
+@en "Options"
+@fa "گزینه ها"
+pub struct Options:
+@en "wait_ms"
+@fa "انتظار نخست"
+pub wait_ms: int = 500
+@en "max_sends"
+@fa "بیشینه ارسال"
+pub max_sends: int = 7
+@en "last_wait"
+@fa "ضریب انتظار آخر"
+pub last_wait: int = 16
+end
+func _is_reply(m: Message, request: Message): bool:
+if m.class != Class.Success and m.class != Class.Failure:
+ret false
+end
+if m.method != request.method:
+ret false
+end
+repeat request.id.Len() in i:
+if m.id.Get(i) != request.id.Get(i):
+ret false
+end
+end
+ret true
+end
+func _asks_login(m: Message): bool:
+code := m.ErrorCode()
+ret m.class == Class.Failure and not m.Has(MESSAGE_INTEGRITY) and m.Has(REALM) and m.Has(
+NONCE
+) and (code == 401 or code == 438)
+end
+func _wait_reply(
+sock: udp.Socket,
+from: Address,
+request: Message,
+key: Vector<u8>,
+buf &: Vector<u8>,
+wait_ms: i64,
+reply &: Message,
+forged &: bool
+): bool:
+deadline := time.MonoMillis() + wait_ms
+until true:
+left := deadline - time.MonoMillis()
+if left <= (0 as i64):
+ret false
+end
+pause := left > (_MAX_PAUSE as i64) ? _MAX_PAUSE : left as int
+if not rawsock.WaitReadable(rawsock.FromFd(sock.fd), pause):
+continue
+end
+mut host := ""
+mut port := 0
+buf.Alloc(_MAX_DATAGRAM)
+n := udp.ReceiveBytes(sock, buf.data as void*, _MAX_DATAGRAM, host, port)
+same := n > 0 and port == from.port and host == from.host
+if host != "":
+mem.Free(host as void*)
+end
+if n < 0:
+sync.SleepMs(1)
+end
+if not same:
+continue
+end
+buf.Alloc(n)
+mut m := try Decode(buf) catch Message {}
+if m.id.Len() == 0 or not _is_reply(m, request):
+m.Free()
+continue
+end
+if key.Len() > 0 and not m.CheckIntegrity(key) and not _asks_login(m):
+forged = true
+m.Free()
+continue
+end
+reply = m
+ret true
+end
+end
+@en "Exchange"
+@fa "تبادل"
+pub func Exchange(
+sock: udp.Socket,
+server: Address,
+request: Message,
+key: Vector<u8>,
+fingerprint: bool,
+options: Options
+): Message throw:
+if options.wait_ms < 1 or options.max_sends < 1 or options.last_wait < 1:
+throw Error.New(ErrorKind.InvalidArgument, "the STUN options must be positive")
+end
+if options.max_sends > _MAX_SENDS:
+throw Error.New(ErrorKind.InvalidArgument, "a STUN request is sent at most 16 times")
+end
+host := rawsock.ResolveAny(server.host)
+if host == "":
+throw Error.New(ErrorKind.NotFound, "the STUN server was not found")
+end
+defer mem.Free(host as void*)
+from := Address { host = host, port = server.port }
+mut wire := try request.Encode(key, fingerprint)
+defer wire.Free()
+mut buf := Vector {} as Vector<u8>
+defer buf.Free()
+mut forged := false
+mut reply := Message {}
+mut wait := options.wait_ms as i64
+repeat options.max_sends in i:
+if udp.SendBytes(sock, host, server.port, wire.data as void*, wire.Len()) != wire.Len():
+throw Error.New(ErrorKind.Io, "the STUN request could not be sent")
+end
+if i == options.max_sends - 1:
+wait = (options.wait_ms as i64) * (options.last_wait as i64)
+end
+if _wait_reply(sock, from, request, key, buf, wait, reply, forged):
+ret reply
+end
+wait *= 2 as i64
+end
+if forged:
+throw Error.New(ErrorKind.PermissionDenied, "every STUN reply failed the integrity check")
+end
+throw Error.New(ErrorKind.Timeout, "the STUN server did not answer")
+end
+@en "PublicAddress"
+@fa "نشانی عمومی"
+pub func PublicAddress(server: Address, options: Options): Address throw:
+sock := udp.OpenFor(server.host)
+if not udp.Ok(sock):
+throw Error.New(ErrorKind.Unavailable, "no UDP socket could be opened")
+end
+defer udp.Close(sock)
+mut request := NewRequest(BINDING)
+defer request.Free()
+mut reply := try Exchange(
+sock, server, request, Vector {} as Vector<u8>, true, options
+)
+defer reply.Free()
+if reply.class == Class.Failure:
+throw Error.New(
+ErrorKind.Unavailable, "the STUN server refused with error " + reply.ErrorCode()
+)
+end
+mut unknown := reply.UnknownRequired()
+understood := unknown.IsEmpty()
+unknown.Free()
+if not understood:
+throw Error.New(ErrorKind.Unsupported, "the STUN reply needs an unknown attribute")
+end
+ret try reply.MappedAddress()
+end
+@en "net/webrtc/stun"
+@fa "استان"
+package stun
+import mem
+import str
+import crypto
+import compress
+import net.internal.rawsock
+const _COOKIE := 0x2112A442
+const _FINGERPRINT_XOR := 0x5354554E
+const _HEADER_SIZE := 20
+const _ID_SIZE := 12
+const _TAG_SIZE := 20
+@en "BINDING"
+@fa "پیوند"
+pub const BINDING := 1
+@en "MAPPED_ADDRESS"
+@fa "نشانی نگاشته"
+pub const MAPPED_ADDRESS := 0x0001
+@en "USERNAME"
+@fa "نام کاربری"
+pub const USERNAME := 0x0006
+@en "MESSAGE_INTEGRITY"
+@fa "درستی پیام"
+pub const MESSAGE_INTEGRITY := 0x0008
+@en "ERROR_CODE"
+@fa "کد خطا"
+pub const ERROR_CODE := 0x0009
+@en "UNKNOWN_ATTRIBUTES"
+@fa "ویژگی‌های ناشناخته"
+pub const UNKNOWN_ATTRIBUTES := 0x000A
+@en "REALM"
+@fa "قلمرو"
+pub const REALM := 0x0014
+@en "NONCE"
+@fa "نانس"
+pub const NONCE := 0x0015
+@en "XOR_MAPPED_ADDRESS"
+@fa "نشانی نگاشته ایکس‌اُر"
+pub const XOR_MAPPED_ADDRESS := 0x0020
+@en "PRIORITY"
+@fa "اولویت"
+pub const PRIORITY := 0x0024
+@en "USE_CANDIDATE"
+@fa "گزینش نامزد"
+pub const USE_CANDIDATE := 0x0025
+@en "SOFTWARE"
+@fa "نرم‌افزار"
+pub const SOFTWARE := 0x8022
+@en "FINGERPRINT"
+@fa "اثر انگشت"
+pub const FINGERPRINT := 0x8028
+@en "ICE_CONTROLLED"
+@fa "آیس کنترل‌شونده"
+pub const ICE_CONTROLLED := 0x8029
+@en "ICE_CONTROLLING"
+@fa "آیس کنترل‌کننده"
+pub const ICE_CONTROLLING := 0x802A
+@en "Class"
+@fa "رده"
+pub enum Class:
+@en "Request"
+@fa "درخواست"
+Request
+@en "Indication"
+@fa "اعلان"
+Indication
+@en "Success"
+@fa "موفق"
+Success
+@en "Failure"
+@fa "ناموفق"
+Failure
+end
+@en "Address"
+@fa "نشانی"
+pub struct Address:
+@en "host"
+@fa "میزبان"
+pub host: str = ""
+@en "port"
+@fa "درگاه"
+pub port: int = 0
+end
+@en "Attribute"
+@fa "ویژگی"
+pub struct Attribute:
+@en "kind"
+@fa "نوع"
+pub kind: int = 0
+@en "value"
+@fa "مقدار"
+pub value: Vector<u8> = Vector {}
+end
+@en "Message"
+@fa "پیام"
+pub struct Message:
+@en "class"
+@fa "رده پیام"
+pub class: Class = Class.Request
+@en "method"
+@fa "روش"
+pub method: int = BINDING
+@en "id"
+@fa "شناسه"
+pub id: Vector<u8> = Vector {}
+@en "attributes"
+@fa "ویژگی ها"
+pub attributes: Vector<Attribute> = Vector {}
+pub _raw: Vector<u8> = Vector {}
+pub _tag_at: int = -1
+@en "Has"
+@fa "دارد"
+pub func Has(kind: int): bool:
+ret _find(this.attributes, kind) >= 0
+end
+@en "Bytes"
+@fa "بایت ها"
+pub func Bytes(kind: int): Vector<u8>:
+at := _find(this.attributes, kind)
+if at < 0:
+ret Vector {}
+end
+ret this.attributes.Get(at).value
+end
+@en "Text"
+@fa "متن"
+pub func Text(kind: int): str:
+value := this.Bytes(kind)
+ret _text_of(value, 0)
+end
+@en "Number"
+@fa "عدد"
+pub func Number(kind: int): u64 throw:
+value := this.Bytes(kind)
+if value.Len() != 4 and value.Len() != 8:
+throw _bad("attribute is not a 4 or 8 byte number")
+end
+mut out := 0 as u64
+each b in value:
+out = (out << (8 as u64)) | (b as u64)
+end
+ret out
+end
+@en "GetAddress"
+@fa "گرفتن نشانی"
+pub func GetAddress(kind: int): Address throw:
+if not this.Has(kind):
+throw Error.New(ErrorKind.NotFound, "the message has no such address")
+end
+ret try _read_address(this.Bytes(kind), kind == XOR_MAPPED_ADDRESS, this.id)
+end
+@en "MappedAddress"
+@fa "نشانی بیرونی"
+pub func MappedAddress(): Address throw:
+if this.Has(XOR_MAPPED_ADDRESS):
+ret try this.GetAddress(XOR_MAPPED_ADDRESS)
+end
+ret try this.GetAddress(MAPPED_ADDRESS)
+end
+@en "ErrorCode"
+@fa "شماره خطا"
+pub func ErrorCode(): int:
+value := this.Bytes(ERROR_CODE)
+if value.Len() < 4:
+ret 0
+end
+hundreds := (value.Get(2) as int) & 7
+rest := value.Get(3) as int
+if hundreds < 3 or hundreds > 6 or rest > 99:
+ret 0
+end
+ret hundreds * 100 + rest
+end
+@en "ErrorReason"
+@fa "دلیل خطا"
+pub func ErrorReason(): str:
+value := this.Bytes(ERROR_CODE)
+ret _text_of(value, 4)
+end
+@en "UnknownRequired"
+@fa "ویژگی های الزامی ناشناخته"
+pub func UnknownRequired(): Vector<int>:
+mut out := Vector {} as Vector<int>
+each a in this.attributes:
+if a.kind < 0x8000 and not _known(a.kind):
+out.Push(a.kind)
+end
+end
+ret out
+end
+@en "AddBytes"
+@fa "افزودن بایت ها"
+pub func AddBytes(kind: int, value: Vector<u8>):
+mut copy := Vector {} as Vector<u8>
+copy.Alloc(value.Len())
+_copy(copy.data as void*, value, 0, value.Len())
+this.attributes.Push(Attribute { kind = kind, value = copy })
+end
+@en "AddText"
+@fa "افزودن متن"
+pub func AddText(kind: int, text: str):
+this.attributes.Push(Attribute { kind = kind, value = _bytes_of(text) })
+end
+@en "AddNumber"
+@fa "افزودن عدد"
+pub func AddNumber(kind: int, value: u32):
+mut out := Vector {} as Vector<u8>
+_put32(out, value)
+this.attributes.Push(Attribute { kind = kind, value = out })
+end
+@en "AddNumber64"
+@fa "افزودن عدد۶۴"
+pub func AddNumber64(kind: int, value: u64):
+mut out := Vector {} as Vector<u8>
+_put32(out, (value >> (32 as u64)) as u32)
+_put32(out, (value & (0xFFFFFFFF as u64)) as u32)
+this.attributes.Push(Attribute { kind = kind, value = out })
+end
+@en "AddAddress"
+@fa "افزودن نشانی"
+pub func AddAddress(kind: int, address: Address) throw:
+value := try _write_address(address, kind == XOR_MAPPED_ADDRESS, this.id)
+this.attributes.Push(Attribute { kind = kind, value = value })
+end
+@en "AddError"
+@fa "افزودن خطا"
+pub func AddError(code: int, reason: str):
+mut out := Vector {} as Vector<u8>
+_put16(out, 0)
+out.Push((code / 100) as u8)
+out.Push((code % 100) as u8)
+_put_str(out, reason)
+this.attributes.Push(Attribute { kind = ERROR_CODE, value = out })
+end
+@en "Encode"
+@fa "رمزگذاری"
+pub func Encode(key: Vector<u8>, fingerprint: bool): Vector<u8> throw:
+if this.id.Len() != _ID_SIZE:
+throw Error.New(ErrorKind.InvalidArgument, "a STUN transaction id has 12 bytes")
+end
+if this.method < 0 or this.method > 0xFFF:
+throw Error.New(ErrorKind.InvalidArgument, "a STUN method has 12 bits")
+end
+mut out := Vector {} as Vector<u8>
+_put16(out, _type_of(this.class, this.method))
+_put16(out, 0)
+_put32(out, _COOKIE as u32)
+each b in this.id:
+out.Push(b)
+end
+each a in this.attributes:
+if a.kind == MESSAGE_INTEGRITY or a.kind == FINGERPRINT:
+continue
+end
+n := a.value.Len()
+if out.Len() + n > 65400:
+out.Free()
+throw Error.New(ErrorKind.InvalidArgument, "the STUN message is too long")
+end
+_put16(out, a.kind)
+_put16(out, n)
+each b in a.value:
+out.Push(b)
+end
+until out.Len() % 4 != 0:
+out.Push(0 as u8)
+end
+end
+if key.Len() > 0:
+_add_tag(out, key)
+end
+if fingerprint:
+_add_fingerprint(out)
+end
+_set16(out, 2, out.Len() - _HEADER_SIZE)
+ret out
+end
+@en "CheckIntegrity"
+@fa "بررسی درستی"
+pub func CheckIntegrity(key: Vector<u8>): bool:
+if this._tag_at < 0 or key.Len() == 0:
+ret false
+end
+want := mem.AllocateZeroed(_TAG_SIZE as u64)
+defer mem.Free(want)
+_tag(this._raw, this._tag_at, key, want)
+ret _same(want as u8*, this._raw, this._tag_at + 4)
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+each a in this.attributes:
+mut v := a.value
+v.Free()
+end
+this.attributes.Free()
+this.id.Free()
+this._raw.Free()
+this._tag_at = -1
+end
+end
+func _bad(why: str): Error:
+ret Error.New(ErrorKind.Syntax, why)
+end
+func _copy(out: void*, from: Vector<u8>, at: int, n: int):
+if n > 0:
+mem.Copy(out, ((from.data as i64) + (at as i64)) as void*, n as u64)
+end
+end
+func _get16(v: Vector<u8>, at: int): int:
+ret ((v.Get(at) as int) << 8) | (v.Get(at + 1) as int)
+end
+func _get32(v: Vector<u8>, at: int): u32:
+ret ((_get16(v, at) as u32) << (16 as u32)) | (_get16(v, at + 2) as u32)
+end
+func _set16(v &: Vector<u8>, at: int, n: int):
+v.Set(at, ((n >> 8) & 255) as u8)
+v.Set(at + 1, (n & 255) as u8)
+end
+func _put16(v &: Vector<u8>, n: int):
+v.Push(((n >> 8) & 255) as u8)
+v.Push((n & 255) as u8)
+end
+func _put32(v &: Vector<u8>, n: u32):
+_put16(v, (n >> (16 as u32)) as int)
+_put16(v, (n & (0xFFFF as u32)) as int)
+end
+func _put_str(v &: Vector<u8>, s: str):
+repeat s.Len() in i:
+v.Push(s[i] as u8)
+end
+end
+func _bytes_of(s: str): Vector<u8>:
+mut out := Vector {} as Vector<u8>
+_put_str(out, s)
+ret out
+end
+func _text_of(v: Vector<u8>, from: int): str:
+n := v.Len() - from
+if n <= 0:
+ret ""
+end
+p := mem.AllocateZeroed((n + 1) as u64)
+_copy(p, v, from, n)
+ret p as str
+end
+func _find(list: Vector<Attribute>, kind: int): int:
+repeat list.Len() in i:
+if list.Get(i).kind == kind:
+ret i
+end
+end
+ret -1
+end
+func _known(kind: int): bool:
+switch kind:
+MAPPED_ADDRESS, USERNAME, MESSAGE_INTEGRITY, ERROR_CODE, UNKNOWN_ATTRIBUTES, REALM, NONCE, XOR_MAPPED_ADDRESS, PRIORITY, USE_CANDIDATE: ret true end
+end
+ret false
+end
+func _type_of(class: Class, method: int): int:
+c := class as int
+ret ((method & 0x1F80) << 2) | ((method & 0x0070) << 1) | (method & 0x000F) | ((c & 2) << 7) | ((c & 1) << 4)
+end
+func _class_of(kind: int): Class:
+switch ((kind & 0x0100) >> 7) | ((kind & 0x0010) >> 4):
+0: ret Class.Request end
+1: ret Class.Indication end
+2: ret Class.Success end
+end
+ret Class.Failure
+end
+func _method_of(kind: int): int:
+ret ((kind & 0x3E00) >> 2) | ((kind & 0x00E0) >> 1) | (kind & 0x000F)
+end
+func _tag(message: Vector<u8>, at: int, key: Vector<u8>, out: void*):
+mut signed := Vector {} as Vector<u8>
+defer signed.Free()
+signed.Alloc(at)
+_copy(signed.data as void*, message, 0, at)
+_set16(signed, 2, at + 4 + _TAG_SIZE - _HEADER_SIZE)
+crypto.HmacSha1Raw(key.data as void*, key.Len(), signed.data as void*, at, out)
+end
+func _add_tag(out &: Vector<u8>, key: Vector<u8>):
+tag := mem.AllocateZeroed(_TAG_SIZE as u64) as u8*
+defer mem.Free(tag as void*)
+_tag(out, out.Len(), key, tag as void*)
+_put16(out, MESSAGE_INTEGRITY)
+_put16(out, _TAG_SIZE)
+repeat _TAG_SIZE in i:
+out.Push(tag[i])
+end
+end
+func _add_fingerprint(out &: Vector<u8>):
+at := out.Len()
+_set16(out, 2, at + 8 - _HEADER_SIZE)
+crc := compress.CRC32(out.data as void*, at)
+_put16(out, FINGERPRINT)
+_put16(out, 4)
+_put32(out, crc ^ (_FINGERPRINT_XOR as u32))
+end
+func _same(want: u8*, message: Vector<u8>, at: int): bool:
+mut diff := 0
+repeat _TAG_SIZE in i:
+diff |= (want[i] ^ message.Get(at + i)) as int
+end
+ret diff == 0
+end
+func _mask(id: Vector<u8>, i: int): int:
+if i < 4:
+ret (_COOKIE >> ((3 - i) * 8)) & 255
+end
+ret id.Get(i - 4) as int
+end
+func _read_address(value: Vector<u8>, masked: bool, id: Vector<u8>): Address throw:
+if value.Len() < 4:
+throw _bad("a STUN address is too short")
+end
+family := value.Get(1) as int
+size := family == 1 ? 4 : 16
+if family != 1 and family != 2:
+throw _bad("a STUN address has an unknown family")
+end
+if value.Len() != 4 + size or (masked and id.Len() != _ID_SIZE):
+throw _bad("a STUN address has a wrong length")
+end
+mut port := _get16(value, 2)
+if masked:
+port ^= (_COOKIE >> 16)
+end
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
+digits := "0123456789abcdef"
+repeat size in i:
+mut b := value.Get(4 + i) as int
+if masked:
+b ^= _mask(id, i)
+end
+if family == 1:
+if i > 0:
+str.BufAppend(sb, ".")
+end
+str.BufAppendInt(sb, b as i64)
+else:
+if i > 0 and i % 2 == 0:
+str.BufAppend(sb, ":")
+end
+str.BufAppendChar(sb, digits[b >> 4] as int)
+str.BufAppendChar(sb, digits[b & 15] as int)
+end
+end
+text := str.BufStr(sb)
+if family == 1:
+ret Address { host = text, port = port }
+end
+host := rawsock.CanonIP(text)
+mem.Free(text as void*)
+ret Address { host = host, port = port }
+end
+func _nibble(c: int): int:
+ret c >= 97 ? c - 87 : c - 48
+end
+func _address_bytes(host: str): Vector<u8>:
+mut out := Vector {} as Vector<u8>
+if rawsock.IsIPv4(host):
+mut part := 0
+repeat host.Len() in i:
+c := host[i] as int
+if c == 46:
+out.Push(part as u8)
+part = 0
+else:
+part = part * 10 + c - 48
+end
+end
+out.Push(part as u8)
+ret out
+end
+hex := rawsock.HexIPv6(host)
+repeat hex.Len() / 2 in i:
+out.Push(((_nibble(hex[i * 2] as int) << 4) | _nibble(hex[i * 2 + 1] as int)) as u8)
+end
+if hex.Len() > 0:
+mem.Free(hex as void*)
+end
+ret out
+end
+func _write_address(address: Address, masked: bool, id: Vector<u8>): Vector<u8> throw:
+mut raw := _address_bytes(address.host)
+defer raw.Free()
+if raw.Len() != 4 and raw.Len() != 16:
+throw Error.New(ErrorKind.InvalidArgument, "the host is not an IP address")
+end
+if address.port < 0 or address.port > 65535:
+throw Error.New(ErrorKind.InvalidArgument, "the port is out of range")
+end
+if masked and id.Len() != _ID_SIZE:
+throw Error.New(ErrorKind.InvalidArgument, "a STUN transaction id has 12 bytes")
+end
+mut out := Vector {} as Vector<u8>
+out.Push(0 as u8)
+out.Push((raw.Len() == 4 ? 1 : 2) as u8)
+_put16(out, masked ? address.port ^ (_COOKIE >> 16) : address.port)
+repeat raw.Len() in i:
+b := raw.Get(i) as int
+out.Push((masked ? b ^ _mask(id, i) : b) as u8)
+end
+ret out
+end
+func _read_attributes(m &: Message, data: Vector<u8>) throw:
+end_at := data.Len()
+mut at := _HEADER_SIZE
+mut last := false
+until at < end_at:
+if last:
+throw _bad("FINGERPRINT is not the last attribute")
+end
+kind := _get16(data, at)
+n := _get16(data, at + 2)
+if n > end_at - at - 4:
+throw Error.New(ErrorKind.UnexpectedEnd, "a STUN attribute runs past the message")
+end
+if kind == FINGERPRINT:
+if n != 4:
+throw _bad("FINGERPRINT has a wrong length")
+end
+crc := compress.CRC32(data.data as void*, at) ^ (_FINGERPRINT_XOR as u32)
+if crc != _get32(data, at + 4):
+throw _bad("FINGERPRINT does not match")
+end
+last = true
+else kind == MESSAGE_INTEGRITY and m._tag_at < 0:
+if n != _TAG_SIZE:
+throw _bad("MESSAGE-INTEGRITY has a wrong length")
+end
+m._tag_at = at
+end
+if m._tag_at < 0 or m._tag_at == at or last:
+mut value := Vector {} as Vector<u8>
+value.Alloc(n)
+_copy(value.data as void*, data, at + 4, n)
+m.attributes.Push(Attribute { kind = kind, value = value })
+end
+at += 4 + ((n + 3) / 4) * 4
+end
+end
+func _new(class: Class, method: int): Message:
+mut m := Message { class = class, method = method }
+m.id.Zeros(_ID_SIZE)
+ret m
+end
+@en "NewRequest"
+@fa "درخواست تازه"
+pub func NewRequest(method: int): Message:
+m := _new(Class.Request, method)
+crypto.RandomBytes(m.id.data as void*, _ID_SIZE)
+ret m
+end
+@en "NewIndication"
+@fa "اعلان تازه"
+pub func NewIndication(method: int): Message:
+m := _new(Class.Indication, method)
+crypto.RandomBytes(m.id.data as void*, _ID_SIZE)
+ret m
+end
+@en "NewReply"
+@fa "پاسخ تازه"
+pub func NewReply(request: Message, success: bool): Message:
+mut m := _new(success ? Class.Success : Class.Failure, request.method)
+m.id.Clear()
+each b in request.id:
+m.id.Push(b)
+end
+ret m
+end
+@en "IsMessage"
+@fa "پیام است"
+pub func IsMessage(data: Vector<u8>): bool:
+if data.Len() < _HEADER_SIZE or data.Len() > 65555 or data.Len() % 4 != 0:
+ret false
+end
+if data.Get(0) > (63 as u8) or _get32(data, 4) != (_COOKIE as u32):
+ret false
+end
+ret _get16(data, 2) == data.Len() - _HEADER_SIZE
+end
+@en "Decode"
+@fa "رمزگشایی"
+pub func Decode(data: Vector<u8>): Message throw:
+if not IsMessage(data):
+throw _bad("not a STUN message")
+end
+kind := _get16(data, 0)
+mut m := _new(_class_of(kind), _method_of(kind))
+_copy(m.id.data as void*, data, 8, _ID_SIZE)
+try:
+try _read_attributes(m, data)
+catch e:
+m.Free()
+throw e
+end
+m._raw.Alloc(data.Len())
+_copy(m._raw.data as void*, data, 0, data.Len())
+ret m
+end
+@en "ShortTermKey"
+@fa "کلید کوتاه مدت"
+pub func ShortTermKey(password: str): Vector<u8>:
+ret _bytes_of(password)
+end
+@en "LongTermKey"
+@fa "کلید بلند مدت"
+pub func LongTermKey(username: str, realm: str, password: str): Vector<u8>:
+mut text := Vector {} as Vector<u8>
+defer text.Free()
+_put_str(text, username)
+text.Push(58 as u8)
+_put_str(text, realm)
+text.Push(58 as u8)
+_put_str(text, password)
+mut out := Vector {} as Vector<u8>
+out.Zeros(16)
+crypto.Md5Bytes(text.data as void*, text.Len(), out.data as void*)
+ret out
+end
+@en "net/webrtc"
+@fa "وب آر تی سی"
+package webrtc
+@en "PacketKind"
+@fa "گونه‌داده"
+pub enum PacketKind:
+@en "Unknown"
+@fa "ناشناخته"
+Unknown
+@en "Stun"
+@fa "استان"
+Stun
+@en "Dtls"
+@fa "دی تی ال اس"
+Dtls
+@en "TurnChannel"
+@fa "کانال ترن"
+TurnChannel
+@en "Rtp"
+@fa "آر تی پی"
+Rtp
+@en "Rtcp"
+@fa "آر تی سی پی"
+Rtcp
+end
+@en "KindOf"
+@fa "تشخیص"
+pub func KindOf(data: Vector<u8>): PacketKind:
+if data.Len() < 2:
+ret PacketKind.Unknown
+end
+switch data.Get(0) as int:
+0 to 3: ret PacketKind.Stun end
+20 to 63: ret PacketKind.Dtls end
+64 to 79: ret PacketKind.TurnChannel end
+128 to 191:
+kind := data.Get(1) as int
+ret kind >= 192 and kind <= 223 ? PacketKind.Rtcp : PacketKind.Rtp
+end
+end
+ret PacketKind.Unknown
+end
 package websocket
 mut _clients := Vector {} as Vector<ClientSlot>
 func _slot_ok(c: Client): bool:
@@ -515316,6 +517547,350 @@ end
 @fa "آزادسازی چرخنده"
 pub func SpinnerFree(s &: Spinner):
 s.frames.Free()
+end
+package testing
+import conv
+import io
+import mem
+import os
+import str
+import time
+const _F_MAX_LEN := 4096
+const _F_DEFAULT_NS := 10000000000 as i64
+const _F_TOKENS := "0\x1f1\x1f-1\x1f255\x1f256\x1f65535\x1f2147483647\x1f-2147483648\x1f9223372036854775807\x1f-9223372036854775808\x1f1e308\x1f-0.0\x1fNaN\x1f\n\x1f\r\n\x1f\t\x1f \x1f\"\x1f'\x1f\\\x1f/\x1f{\x1f}\x1f[\x1f]\x1f(\x1f)\x1f<\x1f>\x1f:\x1f,\x1f.\x1f%s\x1f%d\x1f${\x1ftrue\x1fnull\x1f\u200c\x1f\u200f\x1f۰\x1f۹\x1f٫\x1fی\x1fي\x1fك\x1f😀"
+mut _ftokens := Vector {} as Vector<str>
+func fuzz_hex8(h: i64): str:
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+mut v := h
+mut digits := Vector {} as Vector<int>
+defer digits.Free()
+repeat 8:
+digits.Push((v % 16) as int)
+v /= 16
+end
+repeat 8 in i:
+d := digits.Get(7 - i)
+str.BufAppendChar(b, d < 10 ? 48 + d : 87 + d)
+end
+ret str.BufStr(b)
+end
+func fuzz_hash(s: str): str:
+mut a := 0 as i64
+mut b := 7 as i64
+repeat str.Len(s) in i:
+c := (s[i] as int & 255) as i64
+a = (a * 131 + c) % 2147483647
+b = (b * 257 + c + 1) % 2147483629
+end
+left := fuzz_hex8(a)
+right := fuzz_hex8(b)
+out := left + right
+mem.Free(left as void*)
+mem.Free(right as void*)
+ret out
+end
+func fuzz_dir(name: str): str:
+mut cut := -1
+repeat str.Len(_tfile) in i:
+c := _tfile[i] as int
+if c == 47 or c == 92:
+cut = i
+end
+end
+if cut < 0:
+ret "testdata/fuzz/" + name
+end
+dir := _tfile.Substr(0, cut)
+out := dir + "/testdata/fuzz/" + name
+mem.Free(dir as void*)
+ret out
+end
+func fuzz_seed_names(dir: str): Vector<str>:
+mut out := Vector {} as Vector<str>
+if not os.IsDir(dir):
+ret out
+end
+names := os.ListDir(dir)
+each n in names:
+if str.Len(n) > 0 and not str.StartsWith(n, ".") and not os.IsDir(dir + "/" + n):
+out.Push(n)
+else:
+mem.Free(n as void*)
+end
+end
+names.Free()
+mut i := 1
+until i < out.Len():
+x := out.Get(i)
+mut j := i
+until j > 0 and str.Compare(out.Get(j - 1), x) > 0:
+out.Set(j, out.Get(j - 1))
+j--
+end
+out.Set(j, x)
+i++
+end
+ret out
+end
+func fuzz_shell_word(s: str): str:
+mut plain := str.Len(s) > 0
+repeat str.Len(s) in i:
+c := s[i] as int & 255
+ok := (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 45 or c == 46 or c == 47 or c == 61 or c >= 128
+if not ok:
+plain = false
+end
+end
+if plain:
+ret str.Clone(s)
+end
+ret "'" + str.Replace(s, "'", "'\\''") + "'"
+end
+func fuzz_note(msg: str):
+pad := indent(_tdepth + 1)
+println pad + msg
+mem.Free(pad as void*)
+io.Flush()
+end
+func fuzz_token(): str:
+if _ftokens.Len() == 0:
+_ftokens = str.Split(_F_TOKENS, "\x1f")
+end
+ret GenPick(_ftokens)
+end
+func fuzz_part(b &: str.StringBuilder, s: str, from: int, n: int):
+if n <= 0:
+ret
+end
+part := str.Substr(s, from, n)
+str.BufAppend(b, part)
+mem.Free(part as void*)
+end
+func fuzz_insert(s: str, at: int, piece: str): str:
+n := str.Len(s)
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+fuzz_part(b, s, 0, at)
+str.BufAppend(b, piece)
+fuzz_part(b, s, at, n - at)
+ret str.BufStr(b)
+end
+func fuzz_fa_piece(): str:
+kind := GenInt(0, 3)
+if kind == 0:
+ret str.Clone("\u200c")
+else kind == 1:
+ret pick_char(_P_FA_DIGITS)
+else kind == 2:
+ret pick_char(_P_OTHER)
+end
+ret GenFaChar()
+end
+func fuzz_mutate(s: str, corpus: Vector<str>): str:
+n := str.Len(s)
+mut op := GenInt(0, 7)
+if n == 0 and op != 1 and op != 2 and op != 6:
+op = 5
+end
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+if op == 0:
+at := GenInt(0, n - 1)
+fuzz_part(b, s, 0, at)
+str.BufAppendChar(b, GenInt(1, 255))
+fuzz_part(b, s, at + 1, n - at - 1)
+ret str.BufStr(b)
+else op == 1:
+c := GenChar()
+out := fuzz_insert(s, GenInt(0, n), c)
+mem.Free(c as void*)
+ret out
+else op == 2:
+c := fuzz_fa_piece()
+out := fuzz_insert(s, GenInt(0, n), c)
+mem.Free(c as void*)
+ret out
+else op == 3:
+at := GenInt(0, n - 1)
+most := n - at < 8 ? n - at : 8
+cut := GenInt(1, most)
+fuzz_part(b, s, 0, at)
+fuzz_part(b, s, at + cut, n - at - cut)
+ret str.BufStr(b)
+else op == 4:
+at := GenInt(0, n - 1)
+most := n - at < 8 ? n - at : 8
+span := str.Substr(s, at, GenInt(1, most))
+out := fuzz_insert(s, GenInt(0, n), span)
+mem.Free(span as void*)
+ret out
+else op == 6 and corpus.Len() > 0:
+other := GenPick(corpus)
+m := str.Len(other)
+keep := GenInt(0, n)
+from := GenInt(0, m)
+fuzz_part(b, s, 0, keep)
+fuzz_part(b, other, from, m - from)
+ret str.BufStr(b)
+else op == 7:
+fuzz_part(b, s, 0, GenInt(0, n - 1))
+ret str.BufStr(b)
+end
+ret fuzz_insert(s, GenInt(0, n), fuzz_token())
+end
+func fuzz_fresh(): str:
+kind := GenInt(0, 3)
+if kind == 0:
+ret GenText(64)
+else kind == 1:
+ret GenStr(32)
+else kind == 2:
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+repeat GenInt(0, 32):
+str.BufAppendChar(b, GenInt(1, 255))
+end
+ret str.BufStr(b)
+end
+mut b2 := str.NewBuilder()
+defer str.BufFree(b2)
+repeat GenInt(1, 4):
+str.BufAppend(b2, fuzz_token())
+end
+ret str.BufStr(b2)
+end
+func fuzz_generate(base: i64, k: i64, corpus: Vector<str>): str:
+Seed(base + k * 7919)
+mut cur := ""
+if corpus.Len() > 0 and GenInt(0, 9) < 7:
+cur = str.Clone(GenPick(corpus))
+repeat GenInt(1, 4):
+next := fuzz_mutate(cur, corpus)
+mem.Free(cur as void*)
+cur = next
+end
+else:
+cur = fuzz_fresh()
+end
+if str.Len(cur) > _F_MAX_LEN:
+cut := str.Substr(cur, 0, _F_MAX_LEN)
+mem.Free(cur as void*)
+ret cut
+end
+ret cur
+end
+func fuzz_keep(name: str, dir: str, given: str):
+_m := os.MkdirAll(dir)
+hash := fuzz_hash(given)
+path := dir + "/" + hash
+if os.WriteFile(path, given) != str.Len(given) or os.FileSize(path) != str.Len(given) as i64:
+fuzz_note("fuzz: cannot write the failing input to " + path)
+ret
+end
+fuzz_note("fuzz: the failing input is saved as " + path)
+file := fuzz_shell_word(_tfile)
+run := fuzz_shell_word("--run=" + name + "/" + hash)
+fuzz_note("fuzz: rerun it with: salam test " + file + " " + run)
+mem.Free(file as void*)
+mem.Free(run as void*)
+mem.Free(hash as void*)
+end
+func fuzz_seed(): i64:
+env := os.Env("SALAM_TEST_SEED")
+if str.Len(env) > 0:
+ret conv.ParseIntOr(env, 1) % 1000000000000
+end
+ret time.NowMicros() % 1000000000 + 1
+end
+func fuzz_loop(name: str, dir: str, seeds: Vector<str>, fn: func (str) throw):
+mut corpus := Vector {} as Vector<str>
+each sn in seeds:
+corpus.Push(os.ReadFile(dir + "/" + sn))
+end
+span_text := os.Env("SALAM_TEST_FUZZTIME")
+mut span := conv.ParseIntOr(span_text, 0)
+if span <= 0:
+span = _F_DEFAULT_NS
+end
+input_path := os.Env("SALAM_TEST_FUZZ_INPUT")
+keep_last := str.Len(input_path) > 0
+mut last := null as File*
+if keep_last:
+last = os.Open(input_path, "wb")
+end
+base := fuzz_seed()
+start := time.MonoNanos()
+mut k := 0 as i64
+mut skipped := 0 as i64
+mut running := true
+until running:
+if k >= corpus.Len() as i64 and time.MonoNanos() - start >= span:
+running = false
+continue
+end
+given := k < corpus.Len() as i64 ? str.Clone(corpus.Get(k as int)) : fuzz_generate(base, k, corpus)
+if keep_last and last != null:
+framed := conv.FormatInt(str.Len(given) as i64) + "\n" + given
+_s := io.Seek(last, 0, 0)
+if io.Write(last, framed) != str.Len(framed):
+fuzz_note("fuzz: cannot record the current input in " + input_path)
+end
+io.Flush()
+mem.Free(framed as void*)
+end
+fail_at := _tfail
+try:
+fn(given)
+catch e:
+FailErr(e)
+end
+k++
+if _tfail > fail_at:
+fuzz_keep(name, dir, given)
+running = false
+else _tskipped:
+skipped++
+end
+_tskipped = false
+_tskip_reason = ""
+_tthrown = 0
+mem.Free(given as void*)
+end
+if keep_last and last != null:
+io.Close(last)
+end
+mut line := "fuzz " + name + ": " + conv.FormatInt(k) + " inputs, " + conv.FormatInt(corpus.Len() as i64) + " seed files"
+if skipped > 0:
+line += ", " + conv.FormatInt(skipped) + " skipped"
+end
+line += ", seed " + conv.FormatInt(base)
+if _tformat == 1:
+println "##teamcity[buildStatisticValue key='" + tc_escape(name) + " inputs' value='" + conv.FormatInt(k) + "']"
+end
+println line
+io.Flush()
+mem.Free(line as void*)
+drop_strs(corpus)
+end
+@en "Fuzz"
+@fa "فازینگ"
+pub func Fuzz(name: str, fn: func (str) throw):
+dir := fuzz_dir(name)
+defer mem.Free(dir as void*)
+seeds := fuzz_seed_names(dir)
+defer drop_strs(seeds)
+mode := os.Env("SALAM_TEST_FUZZ")
+defer mem.Free(mode as void*)
+if str.Equals(mode, name):
+fuzz_loop(name, dir, seeds, fn)
+ret
+end
+each sn in seeds:
+data := os.ReadFile(dir + "/" + sn)
+Run(sn, (): try fn(data) end)
+mem.Free(data as void*)
+end
 end
 package testing
 import conv

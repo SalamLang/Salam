@@ -620,21 +620,6 @@ func _camel(s: str): str:
     ret str.BufStr(b)
 end
 
-func _snake(s: str): str:
-    mut b := str.NewBuilder()
-    defer str.BufFree(b)
-    repeat s.Len() in i:
-        c := _byte(s, i)
-        if _is_upper(c):
-            str.BufAppendChar(b, 95)
-            str.BufAppendChar(b, c + 32)
-        else:
-            str.BufAppendChar(b, c)
-        end
-    end
-    ret str.BufStr(b)
-end
-
 func _prop_index(d: _Def, key: str): int:
     repeat d.props.Len() in i:
         if _name_is(key, d.props.Get(i).name): ret i end
@@ -1349,10 +1334,6 @@ func _rekey_into(b &: str.StringBuilder, s: str, n: int, p: int, mode: int, omit
             nk := _camel(key)
             _jkey(b, nk)
             mem.Free(nk as void*)
-        else mode == 2:
-            nk := _snake(key)
-            _jkey(b, nk)
-            mem.Free(nk as void*)
         else:
             _jkey(b, key)
         end
@@ -1386,9 +1367,55 @@ func _rekey(s: str, mode: int, omit: bool): str:
     ret str.BufStr(b)
 end
 
-func _value_into(b &: str.StringBuilder, m: _Mem):
+func _named_into(b &: str.StringBuilder, sc: _Schema*, ni: int, s: str, a: int, e: int, depth: int):
+    nd := sc.nodes.Get(ni)
+    c := _byte(s, a)
+    if c == 91 and nd.kind == _K_ARR:
+        str.BufAppendChar(b, 91)
+        its := _items(s, e, a)
+        repeat its.Len() in i:
+            if i > 0: str.BufAppendChar(b, 44) end
+            ia := its.Get(i)
+            _named_into(b, sc, nd.item, s, ia, _val_end(s, e, ia, depth + 1), depth + 1)
+        end
+        its.Free()
+        str.BufAppendChar(b, 93)
+        ret
+    end
+    if c != 123 or (nd.kind != _K_MAP and (nd.kind != _K_OBJ or nd.def < 0)):
+        _span_into(b, s, a, e)
+        ret
+    end
+    str.BufAppendChar(b, 123)
+    ks := _keys_at(s, e, a)
+    repeat ks.Len() in i:
+        k := ks.Get(i)
+        vs := _value_after_key(s, e, k)
+        ve := _val_end(s, e, vs, depth + 1)
+        if i > 0: str.BufAppendChar(b, 44) end
+        key := _unq(s, k, _str_end(s, e, k))
+        pi := nd.kind == _K_OBJ ? _prop_index(sc.defs.Get(nd.def), key) : -1
+        if pi >= 0:
+            pr := sc.defs.Get(nd.def).props.Get(pi)
+            _jkey(b, pr.name)
+            _named_into(b, sc, pr.node, s, vs, ve, depth + 1)
+        else:
+            _jkey(b, key)
+            if nd.kind == _K_MAP:
+                _named_into(b, sc, nd.item, s, vs, ve, depth + 1)
+            else:
+                _span_into(b, s, vs, ve)
+            end
+        end
+        mem.Free(key as void*)
+    end
+    ks.Free()
+    str.BufAppendChar(b, 125)
+end
+
+func _value_into(b &: str.StringBuilder, sc: _Schema*, ni: int, m: _Mem):
     if _cfg.output.keys == "camel":
-        _rekey_into(b, m.text, m.b, m.a, 2, false, 1)
+        _named_into(b, sc, ni, m.text, m.a, m.b, 1)
     else:
         _span_into(b, m.text, m.a, m.b)
     end
@@ -1404,7 +1431,7 @@ func _rebuild(sc: _Schema*, d: _Def, mems: Vector<_Mem>): str:
         if not first: str.BufAppendChar(b, 44) end
         first = false
         _jkey(b, d.props.Get(m.prop).name)
-        _value_into(b, m)
+        _value_into(b, sc, d.props.Get(m.prop).node, m)
     end
     mut done := Vector {} as Vector<str>
     defer done.Free()
@@ -1423,7 +1450,7 @@ func _rebuild(sc: _Schema*, d: _Def, mems: Vector<_Mem>): str:
             if not inner_first: str.BufAppendChar(b, 44) end
             inner_first = false
             _jkey(b, ed.props.Get(x.prop).name)
-            _value_into(b, x)
+            _value_into(b, sc, ed.props.Get(x.prop).node, x)
         end
         str.BufAppendChar(b, 125)
     end

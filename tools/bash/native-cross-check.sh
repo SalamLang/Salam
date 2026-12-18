@@ -13,6 +13,7 @@
 # which have no static archive in the musl sysroot.
 # The stdlib/gui_device* and stdlib/device_* tests open system libraries with dlopen.
 # A test with a name.linux.out or name.windows.out file uses it instead of name.out on that system.
+# A test with a name.alsa file needs the Linux sound library and is skipped for other systems.
 # stdlib/os_api is skipped under qemu, which prints a message when the forked child aborts.
 # Each test gets the flags its comment lines ask for
 # (tools/bash/native-test-flags.sh). Programs are built with --release, except
@@ -137,7 +138,7 @@ for spec in $TEST_GROUPS; do
         [ ! -f "${f%.salam}.$SYS.out" ] || exp=${f%.salam}.$SYS.out
         grp=$(basename "$(dirname "$f")")
         id=$grp/$(basename "$f" .salam)
-        if skip_of "$id"; then
+        if skip_of "$id" || { [ "$SYS" != linux ] && [ -f "${f%.salam}.alsa" ]; }; then
             skipped=$((skipped + 1))
             continue
         fi

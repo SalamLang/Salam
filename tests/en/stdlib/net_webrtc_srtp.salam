@@ -1,0 +1,522 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import tls
+import net.webrtc.srtp
+
+func unhex(text: str): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    mut half := -1
+    repeat text.Len() in i:
+        c := text[i] as int
+        if c == 32:
+            continue
+        end
+        digit := c >= 97 ? c - 87 : c - 48
+        if half < 0:
+            half = digit
+        else:
+            out.Push((half * 16 + digit) as u8)
+            half = -1
+        end
+    end
+    ret out
+end
+
+func hex(data: Vector<u8>): str:
+    digits := "0123456789abcdef"
+    mut out := ""
+    repeat data.Len() in i:
+        b := data.Get(i) as int
+        out += digits.Substr(b >> 4, 1) + digits.Substr(b & 15, 1)
+    end
+    ret out
+end
+
+func bytes(size: int, start: int): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    repeat size in i:
+        out.Push(((start + i) & 255) as u8)
+    end
+    ret out
+end
+
+func equal(a: Vector<u8>, b: Vector<u8>): bool:
+    ret hex(a) == hex(b)
+end
+
+func sender(profile: srtp.Profile): srtp.Sender throw:
+    mut key := bytes(srtp.KeyLength(profile), 1)
+    mut salt := bytes(srtp.SaltLength(profile), 101)
+    out := try srtp.NewSender(profile, key, salt)
+    key.Free()
+    salt.Free()
+    ret out
+end
+
+func receiver(profile: srtp.Profile): srtp.Receiver throw:
+    mut key := bytes(srtp.KeyLength(profile), 1)
+    mut salt := bytes(srtp.SaltLength(profile), 101)
+    out := try srtp.NewReceiver(profile, key, salt)
+    key.Free()
+    salt.Free()
+    ret out
+end
+
+func media(sequence: int): Vector<u8>:
+    mut out := unhex("906f000000000009cafebabebede000110aa0000")
+    out.Set(2, (sequence >> 8) as u8)
+    out.Set(3, (sequence & 255) as u8)
+    repeat 21 in i:
+        out.Push((40 + i) as u8)
+    end
+    ret out
+end
+
+func report(): Vector<u8>:
+    ret unhex("81ce000200000001cafebabe")
+end
+
+func derivation() throw:
+    mut key := unhex("e1f97a0d3e018be0d64fa32c06de4139")
+    mut salt := unhex("0ec675ad498afeebb6960b3aabe6")
+    mut s := try srtp.NewSender(srtp.Profile.Aes128CmSha1, key, salt)
+    println "salt", hex(s._context.media.salt) == "30cbbc08863d8c85d49db34a9ae1"
+    println "auth", hex(s._context.media.auth) == "cebe321f6ff7716b6fd4ab49af256a156d38baa4"
+    println "key", same_key(s._context.media.cipher, "c61e7a93744f39ee10734afe3ff7a087")
+    s.Free()
+    key.Free()
+    salt.Free()
+end
+
+func same_key(cipher: void*, want: str): bool:
+    mut key := unhex(want)
+    other := tls.AesCtrNew(key.data as void*, key.Len())
+    mut iv := bytes(16, 0)
+    mut a := bytes(32, 0)
+    mut b := bytes(32, 0)
+    tls.AesCtrXor(cipher, iv.data as void*, a.data as void*, a.data as void*, 32)
+    tls.AesCtrXor(other, iv.data as void*, b.data as void*, b.data as void*, 32)
+    good := equal(a, b)
+    tls.AesCtrFree(other)
+    key.Free()
+    iv.Free()
+    a.Free()
+    b.Free()
+    ret good
+end
+
+func key_stream() throw:
+    mut s := try sender(srtp.Profile.Aes128CmSha1)
+    tls.AesCtrFree(s._context.media.cipher)
+    mut key := unhex("2b7e151628aed2a6abf7158809cf4f3c")
+    s._context.media.cipher = tls.AesCtrNew(key.data as void*, 16)
+    s._context.media.salt.Free()
+    s._context.media.salt = unhex("f0f1f2f3f4f5f6f7f8f9fafbfcfd")
+    mut packet := unhex("800000000000000000000000")
+    repeat 48:
+        packet.Push(0 as u8)
+    end
+    mut out := try s.Protect(packet)
+    println "key stream",
+        hex(out).Substr(24, 96) == "e03ead0935c95e80e166b16dd92b4eb4" +
+        "d23513162b02d0f72a43a2fe4a5f97ab" + "41e95b3bb0a2e8dd477901e4fca894c0"
+    mut iv := unhex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")
+    mut high := unhex("00000000000000000000000000000000")
+    tls.AesCtrXor(
+        s._context.media.cipher, iv.data as void*, high.data as void*, high.data as void*, 16
+    )
+    println "late block", hex(high) == "ec8cdf7398607cb0f2d21675ea9ea1e4"
+    s.Free()
+    key.Free()
+    packet.Free()
+    out.Free()
+    iv.Free()
+    high.Free()
+end
+
+func fixed(kind: int): void*:
+    mut key := bytes(tls.AeadKeyLen(kind), 0)
+    out := tls.AeadNew(kind, key.data as void*)
+    key.Free()
+    ret out
+end
+
+func rfc_sender(profile: srtp.Profile, kind: int): srtp.Sender throw:
+    mut s := try sender(profile)
+    tls.AeadFree(s._context.media.cipher)
+    tls.AeadFree(s._context.control.cipher)
+    s._context.media.salt.Free()
+    s._context.control.salt.Free()
+    s._context.media.cipher = fixed(kind)
+    s._context.control.cipher = fixed(kind)
+    s._context.media.salt = unhex("517569642070726f2071756f")
+    s._context.control.salt = unhex("517569642070726f2071756f")
+    ret s
+end
+
+func rfc_receiver(profile: srtp.Profile, kind: int): srtp.Receiver throw:
+    mut s := try receiver(profile)
+    tls.AeadFree(s._context.media.cipher)
+    tls.AeadFree(s._context.control.cipher)
+    s._context.media.salt.Free()
+    s._context.control.salt.Free()
+    s._context.media.cipher = fixed(kind)
+    s._context.control.cipher = fixed(kind)
+    s._context.media.salt = unhex("517569642070726f2071756f")
+    s._context.control.salt = unhex("517569642070726f2071756f")
+    ret s
+end
+
+func rfc_media(name: str, profile: srtp.Profile, kind: int, want: str) throw:
+    mut s := try rfc_sender(profile, kind)
+    mut r := try rfc_receiver(profile, kind)
+    mut plain := unhex(
+        "8040f17b8041f8d35501a0b247616c6c696120657374206f6d6e697320646976" +
+            "69736120696e207061727465732074726573"
+    )
+    mut wire := try s.Protect(plain)
+    mut given := unhex(want)
+    mut back := try r.Open(given)
+    println name, equal(wire, given), equal(back, plain)
+    wire.Free()
+    given.Free()
+    back.Free()
+    plain.Free()
+    s.Free()
+    r.Free()
+end
+
+func rfc_control(name: str, profile: srtp.Profile, kind: int, sealed: str, tagged: str) throw:
+    mut s := try rfc_sender(profile, kind)
+    mut r := try rfc_receiver(profile, kind)
+    mut second := try rfc_receiver(profile, kind)
+    mut plain := unhex(
+        "81c8000d4d6172734e5450314e545032525450200000042a0000e9304c756e61" +
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+    )
+    mut warm := try s.ProtectControl(plain)
+    mut first := s._context.control_tracks.Get(0)
+    first.highest = 0x5d3
+    s._context.control_tracks.Set(0, first)
+    mut wire := try s.ProtectControl(plain)
+    mut given := unhex(sealed)
+    mut clear := unhex(tagged)
+    mut back := try r.OpenControl(given)
+    mut other := try second.OpenControl(clear)
+    println name, equal(wire, given), equal(back, plain), equal(other, plain)
+    warm.Free()
+    wire.Free()
+    given.Free()
+    clear.Free()
+    back.Free()
+    other.Free()
+    plain.Free()
+    s.Free()
+    r.Free()
+    second.Free()
+end
+
+func rfc_packets() throw:
+    rfc128 := "8040f17b8041f8d35501a0b2f24de3a3fb34de6cacba861c9d7e4bcabe633bd5" +
+        "0d294e6f42a5f47a51c7d19b36de3adf8833899d7f27beb16a9152cf765ee4390cce"
+    rfc256 := "8040f17b8041f8d35501a0b232b1de78a822fe12ef9f78fa332e33aab1801238" +
+        "9a58e2f3b50b2a0276ffae0f1ba63799b87b7aa3db36dfffd6b0f9bb7878d7a76c13"
+    try rfc_media("RFC 7714 16.1", srtp.Profile.Aes128Gcm, tls.AEAD_AES_128_GCM, rfc128)
+    try rfc_media("RFC 7714 16.2", srtp.Profile.Aes256Gcm, tls.AEAD_AES_256_GCM, rfc256)
+    try rfc_control(
+        "RFC 7714 17.1 17.3",
+        srtp.Profile.Aes128Gcm,
+        tls.AEAD_AES_128_GCM,
+        "81c8000d4d61727363e94885dcdab67ca727d7662f6b7e997ff5c0f76c06f32d" +
+            "c676a5f1730d6fda4ce09b4686303ded0bb9275bc84aa45896cf4d2fc5abf87245d9eade800005d4",
+        "81c8000d4d6172734e5450314e545032525450200000042a0000e9304c756e61" +
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef841dd9683dd78ec92ae58790125f62b3000005d4"
+    )
+    try rfc_control(
+        "RFC 7714 17.2 17.4",
+        srtp.Profile.Aes256Gcm,
+        tls.AEAD_AES_256_GCM,
+        "81c8000d4d617273d50ae4d1f5ce5d304ba297e47d470c282c3ece5dbffe0a50" +
+            "a2eaa5c1110555be8415f658c61de0476f1b6fad1d1eb30c4446839f57ff6f6cb26ac3be800005d4",
+        "81c8000d4d6172734e5450314e545032525450200000042a0000e9304c756e61" +
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef91db4afbfeee5a978fab4393ed2615fe000005d4"
+    )
+end
+
+func round_trip(s &: srtp.Sender, r &: srtp.Receiver, step: int, all &: Vector<u8>): bool throw:
+    mut plain := step < 4 ? media((65534 + step) & 0xFFFF) : report()
+    defer plain.Free()
+    mut wire := Vector {} as Vector<u8>
+    defer wire.Free()
+    mut back := Vector {} as Vector<u8>
+    defer back.Free()
+    if step < 4:
+        wire = try s.Protect(plain)
+        back = try r.Open(wire)
+    else:
+        wire = try s.ProtectControl(plain)
+        back = try r.OpenControl(wire)
+    end
+    each b in wire:
+        all.Push(b)
+    end
+    ret equal(back, plain)
+end
+
+func against_reference(profile: srtp.Profile, want: str) throw:
+    mut s := try sender(profile)
+    mut r := try receiver(profile)
+    mut all := Vector {} as Vector<u8>
+    mut right := 0
+    repeat 6 in i:
+        if try round_trip(s, r, i, all):
+            right++
+        end
+    end
+    println "reference", profile, hex(all) == want, right
+    all.Free()
+    s.Free()
+    r.Free()
+end
+
+func references() throw:
+    try against_reference(
+        srtp.Profile.Aes128CmSha1,
+        "906ffffe00000009cafebabebede000110aa0000829a0dd9cabc69f6479beab8174d9eaaa34dd20e" +
+            "fa224c766ad8e5fdfeebb3906fffff00000009cafebabebede000110aa0000ae6ca2663d5f3d9ee0" +
+            "8d7cf5a9d4a1ec26a40e5e742df07462ba4bf94809d8906f000000000009cafebabebede000110aa" +
+            "0000c7b06d8e0183ec840b1ed06e90e006fb05915bfdf0ffca0e665f13dae7cd5e906f0001000000" +
+            "09cafebabebede000110aa00007ae5808128f8968a2fdc7047270edb3295a5dce70220d870ab03ad" +
+            "da2d560e81ce000200000001aca38e8b80000000b40a7d33f1c8da59f53481ce000200000001432e" +
+            "5bf0800000012ee92e6439931a4daac5"
+    )
+    try against_reference(
+        srtp.Profile.Aes128Gcm,
+        "906ffffe00000009cafebabebede000110aa000053bfb4469c8e8a09b99cc51ae592cee33b3e0f05" +
+            "0bd156625598871ae7d0abbfeb1eb0dd35906fffff00000009cafebabebede000110aa000025579c" +
+            "7e583651ffddcbe59f9f84bfe7e2c84aa1784aec9cab70b0dd1cc6c5413a939cdb71906f00000000" +
+            "0009cafebabebede000110aa00000093145e9e5d33206dc1856e6967a8aaef71f172dd9cc74b3f90" +
+            "22578670639b8645906c2e906f000100000009cafebabebede000110aa0000bd6377ce0c4617cbab" +
+            "c69eb2f4d4c4a2b27bd2b97fdddb32c5c61d11de5a0e8297b3be62c781ce0002000000017318df38" +
+            "2859282f633c85d75ee6fe6ada2d2f438000000081ce000200000001e6a7b31df4bc3b57b12f8aaf" +
+            "8bdbcb6eabfa772380000001"
+    )
+    try against_reference(
+        srtp.Profile.Aes256Gcm,
+        "906ffffe00000009cafebabebede000110aa0000a9eafcf514d3a7b9bf3decf9e2cb91854321b83b" +
+            "4f80f888f54d74717ebfb5efe7853623cb906fffff00000009cafebabebede000110aa00001ba739" +
+            "5589ddab0b82eae4d53ee27f585bbc282642a7920545821cf29b1fc0077e81184a8c906f00000000" +
+            "0009cafebabebede000110aa0000546a0a1a33af9d65315bf2f0b9fe27918fc7214fdddf551b146f" +
+            "9252c5777111942449dc9d906f000100000009cafebabebede000110aa00009fecfdb94f75e25469" +
+            "a70f475fb2063c4420a5106bd3873648ca895103bfbcb9882664daf181ce0002000000018f778699" +
+            "c3569f893a660c15d62afcb826ee4f028000000081ce000200000001673b760b5493c41ee07a6d78" +
+            "63da67e725e3cdf880000001"
+    )
+end
+
+func opens(r &: srtp.Receiver, packet: Vector<u8>, control: bool): bool:
+    mut out := Vector {} as Vector<u8>
+    if control:
+        out = try r.OpenControl(packet) catch Vector {} as Vector<u8>
+    else:
+        out = try r.Open(packet) catch Vector {} as Vector<u8>
+    end
+    good := out.Len() > 0
+    out.Free()
+    ret good
+end
+
+func tampering(profile: srtp.Profile) throw:
+    mut s := try sender(profile)
+    mut r := try receiver(profile)
+    mut plain := media(7)
+    mut wire := try s.Protect(plain)
+    mut plain_report := report()
+    mut wire_report := try s.ProtectControl(plain_report)
+    mut passed := 0
+    mut shorter := 0
+    each control in [false, true]:
+        data := control ? wire_report : wire
+        repeat data.Len() in i:
+            mut changed := Vector {} as Vector<u8>
+            mut cut := Vector {} as Vector<u8>
+            repeat data.Len() in k:
+                changed.Push(k == i ? data.Get(k) ^ (1 as u8) : data.Get(k))
+                if k < i:
+                    cut.Push(data.Get(k))
+                end
+            end
+            passed += opens(r, changed, control) ? 1 : 0
+            shorter += opens(r, cut, control) ? 1 : 0
+            changed.Free()
+            cut.Free()
+        end
+    end
+    println "tampered", profile, passed, shorter
+    println "untouched", opens(r, wire, false), opens(r, wire_report, true)
+    println "replayed", opens(r, wire, false), opens(r, wire_report, true)
+    plain.Free()
+    wire.Free()
+    plain_report.Free()
+    wire_report.Free()
+    s.Free()
+    r.Free()
+end
+
+func why(name: str, r &: srtp.Receiver, packet: Vector<u8>):
+    try:
+        mut out := try r.Open(packet)
+        println name, "opened", out.Len()
+        out.Free()
+    catch e:
+        println name, e.kind, e.message
+    end
+end
+
+func ordering(profile: srtp.Profile) throw:
+    mut s := try sender(profile)
+    mut r := try receiver(profile)
+    mut wires := Vector {} as Vector<Vector<u8>>
+    repeat 3000 in i:
+        mut plain := media((64000 + i) & 0xFFFF)
+        wires.Push(try s.Protect(plain))
+        plain.Free()
+    end
+    mut opened := 0
+    each i in [0, 2, 1, 600, 599, 1540, 1535, 1536, 1534]:
+        opened += opens(r, wires.Get(i), false) ? 1 : 0
+    end
+    println "reordered over the wrap", opened
+    why("again", r, wires.Get(1535))
+    why("window edge", r, wires.Get(517))
+    why("too old", r, wires.Get(516))
+    why("jump", r, wires.Get(2999))
+    why("after the jump", r, wires.Get(1976))
+    why("before the jump", r, wires.Get(1975))
+    mut forged := media(30000)
+    repeat 16:
+        forged.Push(0 as u8)
+    end
+    why("forged", r, forged)
+    why("not moved by the forgery", r, wires.Get(2998))
+    mut same := media((64000 + 2999) & 0xFFFF)
+    try:
+        mut out := try s.Protect(same)
+        println "sent twice", out.Len()
+        out.Free()
+    catch e:
+        println "sent twice", e.kind, e.message
+    end
+    same.Free()
+    forged.Free()
+    repeat wires.Len() in i:
+        wires.Ref(i).Free()
+    end
+    wires.Free()
+    s.Free()
+    r.Free()
+end
+
+func refused(name: str, s &: srtp.Sender, packet: Vector<u8>, control: bool):
+    mut out := Vector {} as Vector<u8>
+    try:
+        if control:
+            out = try s.ProtectControl(packet)
+        else:
+            out = try s.Protect(packet)
+        end
+        println name, "accepted", out.Len()
+    catch e:
+        println name, e.kind, e.message
+    end
+    out.Free()
+end
+
+func limits() throw:
+    try:
+        short := bytes(15, 0)
+        salt := bytes(14, 0)
+        mut s := try srtp.NewSender(srtp.Profile.Aes128CmSha1, short, salt)
+        s.Free()
+    catch e:
+        println "key", e.kind, e.message
+    end
+    try:
+        key := bytes(16, 0)
+        salt := bytes(14, 0)
+        mut r := try srtp.NewReceiver(srtp.Profile.Aes128Gcm, key, salt)
+        r.Free()
+    catch e:
+        println "salt", e.kind, e.message
+    end
+    mut s := try sender(srtp.Profile.Aes128Gcm)
+    refused("short", s, bytes(11, 128), false)
+    refused("version", s, bytes(20, 0), false)
+    refused("extension", s, unhex("900000010000000000000001bede0009"), false)
+    refused("header only", s, unhex("800000010000000000000001"), false)
+    refused("report short", s, bytes(7, 128), true)
+    refused("report version", s, bytes(8, 0), true)
+    refused("report head only", s, unhex("80c9000100000001"), true)
+    mut big := unhex("800000020000000000000001")
+    repeat 65535 - 12 - 16:
+        big.Push(0 as u8)
+    end
+    refused("largest", s, big, false)
+    big.Push(0 as u8)
+    big.Set(3, 3 as u8)
+    refused("too large", s, big, false)
+    mut reports := s._context.control_tracks.Get(0)
+    reports.highest = 0x7FFFFFFE
+    s._context.control_tracks.Set(0, reports)
+    refused("last report", s, unhex("80c9000100000001"), true)
+    refused("no more reports", s, unhex("80c9000100000001"), true)
+    mut packets := s._context.media_tracks.Get(0)
+    packets.highest = 0xFFFFFFFFFFFF
+    s._context.media_tracks.Set(0, packets)
+    refused("no more packets", s, unhex("800000000000000000000001"), false)
+    s.Free()
+    s = try sender(srtp.Profile.Aes128Gcm)
+    mut accepted := 0
+    repeat 1025 in i:
+        mut packet := unhex("800000010000000000000000")
+        packet.Set(10, (i >> 8) as u8)
+        packet.Set(11, (i & 255) as u8)
+        mut out := try s.Protect(
+            packet
+        ) catch Vector {} as Vector<u8>
+        accepted += out.Len() > 0 ? 1 : 0
+        out.Free()
+        packet.Free()
+    end
+    println "streams", accepted
+    s.Free()
+    big.Free()
+end
+
+func main:
+    try:
+        try derivation()
+        try key_stream()
+        try rfc_packets()
+        try references()
+        each profile in [srtp.Profile.Aes128CmSha1, srtp.Profile.Aes128Gcm, srtp.Profile.Aes256Gcm]:
+            try tampering(profile)
+        end
+        try ordering(srtp.Profile.Aes128CmSha1)
+        try ordering(srtp.Profile.Aes128Gcm)
+        try limits()
+    catch e:
+        println "failed", e.kind, e.message
+    end
+end

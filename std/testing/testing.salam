@@ -33,6 +33,7 @@ mut _tfile := ""
 mut _tfail_at := 0
 mut _tlast := ""
 mut _tlast_owned := false
+mut _tfails := Vector {} as Vector<str>
 mut _tcount := 0
 mut _tbad := 0
 mut _tfilter := ""
@@ -121,9 +122,36 @@ func set_last(msg: str):
     _tlast_owned = true
 end
 
+func clear_fails():
+    repeat _tfails.Len() in i:
+        mem.Free(_tfails.Get(i) as void*)
+    end
+    _tfails.Clear()
+end
+
+func first_line(s: str): str:
+    nl := s.Find("\n")
+    ret nl < 0 ? str.Clone(s) : str.Substr(s, 0, nl)
+end
+
+func keep_fail(msg: str):
+    if _tfails.Len() == 0:
+        head := first_line(msg)
+        set_last(head)
+        mem.Free(head as void*)
+    end
+    at := where_at()
+    sub := _tdepth > 0 ? _tname + ": " : str.Clone("")
+    _tfails.Push(at + sub + str.Replace(msg, "\n", "\n    "))
+    mem.Free(sub as void*)
+    mem.Free(at as void*)
+end
+
 func report(msg: str):
     _tfail++
-    set_last(msg)
+    if _tformat == 1 and str.Len(_tname) > 0:
+        keep_fail(msg)
+    end
     if _tformat == 0 and str.Len(_tname) > 0:
         show_fail(msg)
         ret
@@ -370,6 +398,15 @@ func golden_path(name: str): str:
     end
     dir := cut >= 0 ? _tfile.Substr(0, cut) : "."
     ret dir + "/testdata/" + name + ".golden"
+end
+
+func same_file(path: str, want: str): bool:
+    if not os.Exists(path):
+        ret false
+    end
+    have := os.ReadFile(path)
+    defer mem.Free(have as void*)
+    ret have == want
 end
 
 func golden_name_ok(name: str): bool:
@@ -860,6 +897,10 @@ pub func AssertGolden(name: str, got: str, line: int = 0, file: str = ""):
     end
     path := golden_path(name)
     if str.Equals(os.Env("SALAM_TEST_UPDATE"), "1"):
+        if same_file(path, got):
+            _tpass++
+            ret
+        end
         mut cut := 0
         repeat str.Len(path) in i:
             if path[i] as int == 47:
@@ -869,6 +910,10 @@ pub func AssertGolden(name: str, got: str, line: int = 0, file: str = ""):
         _m := os.MkdirAll(path.Substr(0, cut))
         if os.WriteFile(path, got) >= 0:
             _tpass++
+            pad := indent(str.Len(_tname) > 0 and _tformat == 0 ? _tdepth + 1 : 0)
+            println pad + "updated " + path
+            mem.Free(pad as void*)
+            io.Flush()
         else:
             report_at("golden " + path + ": cannot write the file", line, file)
         end
@@ -1057,12 +1102,18 @@ end
 
 @en "Log"
 @fa "ثبت گزارش"
-pub func Log(msg: str):
+@caller_line "line"
+@caller_file "file"
+pub func Log(msg: str, line: int = 0, file: str = ""):
     if str.Len(_tname) == 0 or _tformat == 1:
         println msg
         ret
     end
+    _tat = line
+    _tat_file = file
     show_fail(msg)
+    _tat = 0
+    _tat_file = ""
 end
 
 @en "TempDir"
@@ -1248,6 +1299,7 @@ pub func Begin(name: str, line: int):
     reset_test(line)
     _tfail_at = _tfail
     set_last("")
+    clear_fails()
     if _tformat == 1:
         println "##teamcity[testStarted name='" + tc_escape(name) + "' locationHint='salam://" +
             tc_escape(_tfile) + ":" + conv.FormatInt(line as i64) +
@@ -1281,8 +1333,10 @@ pub func End():
     end
     if _tformat == 1:
         if failed:
+            details := str.Join(_tfails, "\n")
             println "##teamcity[testFailed name='" + tc_escape(_tname) + "' message='" +
-                tc_escape(_tlast) + "']"
+                tc_escape(_tlast) + "' details='" + tc_escape(details) + "']"
+            mem.Free(details as void*)
         else skipped:
             println "##teamcity[testIgnored name='" + tc_escape(_tname) + "' message='" +
                 tc_escape(_tskip_reason) + "']"

@@ -207,10 +207,27 @@ A parameter or capture that the lambda assigns, uses in a nested lambda or
 shadows is not followed, and neither is a captured struct that holds a
 container.
 
-Not covered: growth through any other function value (a parameter, a field, a
-`mut` or reassigned variable, a callback that is also passed on, `&name`) is
-not summarized, because the callee is not known, so passing a row to one is
-treated as a read.
+A callback parameter is followed when the program shows every value it can get
+(`sema_ownpass.salam`): the function is private, not generic, not a method and
+not `throw`, its name appears only in direct calls, the parameter is only ever
+called in its body, and every call passes a lambda or a name bound once to one.
+Then
+
+- a call such as `run(fill, row)` uses the effect of the lambda it passes, on
+  the arguments that `run` hands to its callback. Another call that passes a
+  lambda which only reads is not affected;
+- inside the function, where the lambda depends on the caller, `f(v, n)` counts
+  as growth or as a read only when all the lambdas agree.
+
+A callback in a struct field is followed when the struct is a local without
+`mut`, built from a literal that gives the field a lambda, and is only used to
+read fields and to call them. Containers that such a lambda captures are not
+followed in either case.
+
+Not covered: growth through any other function value (a parameter or a field
+outside these two cases, a `mut` or reassigned variable, a callback that is
+handed on to another function) is not summarized, because the callee is not
+known, so passing a row to one is treated as a read.
 
 E176 covers user code only (not `std/`). `input`, `trim`, `upper`, `lower`,
 `repeat`, `substr` and `concat` count as returning a new string, so
@@ -1147,7 +1164,7 @@ Each item below is a phase on the roadmap, or a deliberate limit:
 
 - **Globals and indirect calls.** Effects through global variables are not
   summarized, and neither are calls through a function value, except a local
-  callback with one known lambda. A `dyn` call is summarized for growth of its
+  callback, a callback parameter or a struct field whose lambdas are known. A `dyn` call is summarized for growth of its
   container arguments and for arguments that are only read, not for frees.
 - **Element ownership.** Freeing a `Vector<str>` frees the buffer only, as
   today.

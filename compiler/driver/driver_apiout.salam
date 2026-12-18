@@ -1,0 +1,123 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package driver
+
+import str
+import os
+import fs
+import compress
+import archive
+import mem
+
+include pth "../sal_path.salam"
+include lg "../logger.salam"
+include lo "../sal_layout/sal_layout.salam"
+
+const K_API_PUBLIC_EXT := " .html .htm .css .js .mjs .cjs .json .map .svg .txt .xml .csv .md .wasm .ico .webmanifest .ttf .otf .eot .yaml .yml "
+
+const K_API_PUBLIC_MIN := 256
+
+func api_out_dir(opt &: Dr): str:
+    mut dir := opt.input.Len() > 0 ? opt.input : "."
+    if str.EndsWith(dir, ".salam"):
+        dir = pth.PathDir(dir)
+    end
+    ret dir.Len() == 0 ? "." : dir
+end
+
+func api_public_ext(path: str): bool:
+    dot := str.LastIndex(path, ".")
+    slash := str.LastIndex(path, "/")
+    if dot < 0 or dot < slash:
+        ret false
+    end
+    ext := str.Lower(str.Substr(path, dot, path.Len() - dot))
+    ret str.Contains(K_API_PUBLIC_EXT, " " + ext + " ")
+end
+
+func api_public_copy(path: str, buf: compress.ByteBuf, suffix: str, src_time: i64): int:
+    target := path + suffix
+    defer mem.Free(target as void *)
+    if os.Exists(target) and fs.ModTime(target) >= src_time:
+        ret 0
+    end
+    mut out := compress.NewByteBuf()
+    if str.Equals(suffix, ".br"):
+        out = compress.BrotliCompressLevel(buf.data, buf.len, 11)
+    else str.Equals(suffix, ".zst"):
+        out = compress.ZstdCompressLevel(buf.data, buf.len, 19)
+    else:
+        out = compress.GzipCompress(buf.data, buf.len)
+    end
+    mut wrote := 0
+    if out.len > 0 and out.len < buf.len:
+        if archive.WriteBinaryFileBuf(target, out):
+            wrote = 1
+        end
+    else os.Exists(target):
+        _rm := os.Remove(target)
+    end
+    compress.BufFree(out)
+    ret wrote
+end
+
+func api_precompress(opt &: Dr, dir: str):
+    pub_dir := pth.PathJoin(dir, "public")
+    if not os.IsDir(pub_dir):
+        ret
+    end
+    files := os.Walk(pub_dir)
+    mut n := 0
+    each f in files:
+        if not api_public_ext(f):
+            continue
+        end
+        mut ok := false
+        mut buf := archive.ReadBinaryFile(f, ok)
+        if ok and buf.len >= K_API_PUBLIC_MIN:
+            src_time := fs.ModTime(f)
+            each suffix in [".br", ".zst", ".gz"]:
+                n += api_public_copy(f, buf, suffix, src_time)
+            end
+        end
+        compress.BufFree(buf)
+    end
+    if n > 0:
+        lgr := lg.New(opt.log_level, resolve_color(opt.color))
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_INFO, "compressed copies written in public/: " + n)
+    end
+end
+
+func api_write_clients(opt &: Dr): int:
+    if opt.api_clients.Len() == 0:
+        ret 0
+    end
+    dir := api_out_dir(opt)
+    lgr := lg.New(opt.log_level < lg.LOG_WARN ? lg.LOG_WARN : opt.log_level, resolve_color(opt.color))
+    each spec in opt.api_clients:
+        rc := lo.ApiClient(lgr, dir, spec)
+        if rc != 0:
+            ret rc
+        end
+    end
+    ret 0
+end
+
+func api_after_build(opt &: Dr): int:
+    dir := api_out_dir(opt)
+    if lo.ApiProject(dir):
+        api_precompress(opt, dir)
+    end
+    ret api_write_clients(opt)
+end

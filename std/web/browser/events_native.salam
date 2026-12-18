@@ -14,7 +14,95 @@
 
 package browser
 
+import mem
+import str
+
 if not defined(SALAM_JS):
+    func _line_stop(text: str, from: int, n: int): int:
+        p := text as void* as u8*
+        mut i := from
+        until i < n and (p[i] as int) != 10 and (p[i] as int) != 13:
+            i++
+        end
+        ret i
+    end
+
+    func _field_at(text: str, from: int, stop: int, name: str): int:
+        n := name.Len()
+        if stop - from < n:
+            ret -1
+        end
+        repeat n in i:
+            if text[from + i] != name[i]:
+                ret -1
+            end
+        end
+        at := from + n
+        if at == stop:
+            ret at
+        end
+        if text[at] != ':':
+            ret -1
+        end
+        ret at + 1 < stop and text[at + 1] == ' ' ? at + 2 : at + 1
+    end
+
+    func _events_text(id: int, text: str):
+        n := text.Len()
+        mut sb := str.NewBuilder()
+        mut name := ""
+        mut held := false
+        mut at := text.StartsWith("\xEF\xBB\xBF") ? 3 : 0
+        until at < n:
+            stop := _line_stop(text, at, n)
+            value := _field_at(text, at, stop, "data")
+            named := _field_at(text, at, stop, "event")
+            numbered := _field_at(text, at, stop, "id")
+            if stop == at:
+                if held:
+                    _events_deliver(id, name == "" ? "message" : name, str.BufStr(sb))
+                end
+                str.BufFree(sb)
+                sb = str.NewBuilder()
+                name = ""
+                held = false
+            else value >= 0:
+                if held:
+                    str.BufAppendChar(sb, 10)
+                end
+                piece := text.Substr(value, stop - value)
+                str.BufAppend(sb, piece)
+                mem.Free(piece as void*)
+                held = true
+            else named >= 0:
+                name = text.Substr(named, stop - named)
+            else numbered >= 0:
+                mut now := _event_slots.Get(id)
+                now.last_id = text.Substr(numbered, stop - numbered)
+                _event_slots.Set(id, now)
+            end
+            at = stop + 1
+            if at < n and text[stop] == '\r' and text[at] == '\n':
+                at++
+            end
+        end
+        str.BufFree(sb)
+    end
+
+    func _events_read(id: int, status: int, text: str):
+        mut s := _event_slots.Get(id)
+        if status == 200:
+            s.state = 1
+            _event_slots.Set(id, s)
+            _events_deliver(id, "open", "")
+            _events_text(id, text)
+        end
+        _events_deliver(id, "error", "")
+        mut done := _event_slots.Get(id)
+        done.state = 2
+        _event_slots.Set(id, done)
+    end
+
     func _events_supported(): bool:
         ret true
     end

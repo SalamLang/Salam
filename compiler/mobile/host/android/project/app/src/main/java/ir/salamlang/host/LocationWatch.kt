@@ -85,8 +85,8 @@ object LocationWatch {
         return l.accuracy <= old.accuracy || l.provider == old.provider
     }
 
-    private fun deliver(l: Location) {
-        if (!watching || !better(l)) return
+    private fun deliver(gen: Int, l: Location) {
+        if (gen != watchGen || !watching || !better(l)) return
         last = l
         val vertical = if (android.os.Build.VERSION.SDK_INT >= 26 && l.hasVerticalAccuracy()) l.verticalAccuracyMeters.toDouble() else -1.0
         nativeFix(
@@ -110,9 +110,10 @@ object LocationWatch {
         val lm = a.getSystemService(android.content.Context.LOCATION_SERVICE) as? LocationManager ?: return false
         val names = pick(a, lm)
         if (names.isEmpty()) return false
+        val gen = watchGen
         val l = object : LocationListener {
             override fun onLocationChanged(location: Location) {
-                deliver(location)
+                deliver(gen, location)
             }
 
             @Deprecated("Deprecated in Java")
@@ -194,7 +195,7 @@ object LocationWatch {
         val done = java.util.concurrent.CountDownLatch(1)
         a.runOnUiThread {
             try {
-                if (state.get() == 0) {
+                if (state.get() == 0 && a === Host.activity) {
                     val ok = begin()
                     if (!state.compareAndSet(0, if (ok) 1 else 2) && ok) undo()
                 }
@@ -270,8 +271,8 @@ object LocationWatch {
         return if (d > 180.0) 360.0 - d else d
     }
 
-    private fun report(magnetic: Double, accuracy: Double) {
-        if (!heading) return
+    private fun report(gen: Int, magnetic: Double, accuracy: Double) {
+        if (gen != headingGen || !heading) return
         if (headingLast >= 0 && turn(magnetic, headingLast) < headingMin) return
         headingLast = magnetic
         val now = System.currentTimeMillis()
@@ -289,6 +290,7 @@ object LocationWatch {
         val rv = sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
         val acc = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
         val mag = sm.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
+        val gen = headingGen
         val l = object : SensorEventListener {
             override fun onSensorChanged(e: SensorEvent) {
                 val r = FloatArray(9)
@@ -296,14 +298,14 @@ object LocationWatch {
                     Sensor.TYPE_ROTATION_VECTOR -> {
                         SensorManager.getRotationMatrixFromVector(r, e.values)
                         val est = if (e.values.size > 4 && e.values[4] >= 0f) Math.toDegrees(e.values[4].toDouble()) else -1.0
-                        report(azimuth(a, r), est)
+                        report(gen, azimuth(a, r), est)
                     }
                     Sensor.TYPE_ACCELEROMETER -> gravity = e.values.clone()
                     Sensor.TYPE_MAGNETIC_FIELD -> {
                         field = e.values.clone()
                         val g = gravity ?: return
                         val f = field ?: return
-                        if (SensorManager.getRotationMatrix(r, null, g, f)) report(azimuth(a, r), -1.0)
+                        if (SensorManager.getRotationMatrix(r, null, g, f)) report(gen, azimuth(a, r), -1.0)
                     }
                 }
             }

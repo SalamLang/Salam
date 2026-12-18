@@ -11,6 +11,8 @@ on:
       - 'tools/bash/build-selfhost.sh'
       - 'tools/bash/run-tests.sh'
       - 'tools/bash/test-salam-test.sh'
+      - 'tools/bash/test-salam-test-host.sh'
+      - 'tools/bash/package-native.sh'
       - 'tests/*/testcmd/**'
       - 'tests/*/stdlib/testing_*'
       - '.github/workflows/std-compiler-check.yml'
@@ -43,6 +45,7 @@ jobs:
         run: |
           set -eu
           salam check compiler/main.salam --no-color --log-level=error
+          salam check std/testing/testing.salam --no-color --log-level=error
 
       - name: Build a small page app and fail on std warnings
         run: sh tools/bash/check-std-warnings.sh
@@ -96,3 +99,76 @@ jobs:
         env:
           SALAM_STD: ${{ github.workspace }}/std
         run: ./salam test tests/en/stdlib/testing_*.salam tests/fa/stdlib/testing_*.salam
+
+      - name: Install the mingw-w64 runtime for the Windows package
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+
+      - name: Build and package the compiler for macOS and Windows
+        env:
+          SALAM_STD: ${{ github.workspace }}/std
+          SALAM_LINKER: builtin
+        run: |
+          set -eu
+          mkdir -p hosts
+          ./salam build compiler/main.salam --backend=native --target=arm64-apple-macos --output=hosts/salam --log-level=error
+          ./salam build compiler/main.salam --backend=native --target=x86_64-w64-windows-gnu --output=hosts/salam.exe --log-level=error
+          sh tools/bash/package-native.sh hosts/salam arm64-apple-macos macos-arm64 packages
+          sh tools/bash/package-native.sh hosts/salam.exe x86_64-w64-windows-gnu windows-x64 packages
+
+      - name: Upload the packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: salam-test-hosts
+          path: packages/*.tar.gz
+          retention-days: 1
+
+  hosts:
+    name: salam test on ${{ matrix.os }}
+    needs: selfcheck
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos-arm64
+            exe: salam
+          - os: windows-latest
+            target: windows-x64
+            exe: salam.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      TARGET: ${{ matrix.target }}
+      EXE: ${{ matrix.exe }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: salam-test-hosts
+          path: packages
+
+      - name: Unpack the compiler
+        shell: bash
+        run: |
+          set -eu
+          tar -xzf "packages/salam-native-$TARGET.tar.gz" -C packages
+          "./packages/salam-native-$TARGET/$EXE" version
+
+      - name: Tell passes, failures, crashes and early exits apart
+        shell: bash
+        run: sh tools/bash/test-salam-test-host.sh "packages/salam-native-$TARGET/$EXE"
+
+      - name: Run the testing library tests with salam test
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -eu
+          "./packages/salam-native-$TARGET/$EXE" test tests/en/stdlib/testing_*.salam tests/fa/stdlib/testing_*.salam

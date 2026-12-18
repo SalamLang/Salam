@@ -1,0 +1,333 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package api
+
+import net.http
+import net.mime
+import encoding
+import filepath
+import os
+import fs
+import str
+import mem
+
+@en "FileResponse"
+@fa "پاسخ پرونده"
+pub struct FileResponse:
+    @en "dir"
+    @fa "پوشه"
+    pub dir: str = ""
+    @en "path"
+    @fa "مسیر"
+    pub path: str = ""
+    @en "content_type"
+    @fa "نوع محتوا"
+    pub content_type: str = ""
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+end
+
+func _file_safe(rel: str): bool:
+    if rel.Len() == 0 or str.Contains(rel, "\\") or str.Contains(rel, ":"):
+        ret false
+    end
+    parts := str.Split(rel, "/")
+    mut ok := true
+    repeat parts.Len() in i:
+        part := parts.Get(i)
+        if part.Len() == 0:
+            ok = false
+        else str.StartsWith(part, ".") and not (i == 0 and part == ".well-known"):
+            ok = false
+        else SALAM_OS_WINDOWS and (str.EndsWith(part, ".") or str.EndsWith(part, " ")):
+            ok = false
+        end
+    end
+    parts.FreeAll()
+    ret ok
+end
+
+func _file_real(path: str): str:
+    got := os.RealPath(path)
+    if SALAM_OS_WINDOWS:
+        out := str.Replace(got, "\\", "/")
+        mem.Free(got as void *)
+        ret out
+    end
+    ret got
+end
+
+func _file_within(dir: str, target: str): bool:
+    root := _file_real(dir)
+    full := _file_real(target)
+    mut ok := false
+    if root.Len() > 0 and full.Len() > 0:
+        base := str.EndsWith(root, "/") ? str.Clone(root) : root + "/"
+        ok = full == root or str.StartsWith(full, base)
+        mem.Free(base as void *)
+    end
+    mem.Free(root as void *)
+    mem.Free(full as void *)
+    ret ok
+end
+
+func _file_join(dir: str, rel: str): str:
+    if not _file_safe(rel):
+        ret str.Clone("")
+    end
+    target := filepath.Join(dir, rel)
+    if not os.Exists(target) or not _file_within(dir, target):
+        mem.Free(target as void *)
+        ret str.Clone("")
+    end
+    ret target
+end
+
+func _file_target(f: FileResponse): str:
+    mut target := str.Clone("")
+    if f.dir.Len() > 0:
+        mem.Free(target as void *)
+        target = _file_join(f.dir, f.path)
+    else f.path.Len() > 0:
+        mem.Free(target as void *)
+        target = str.Clone(f.path)
+    end
+    if target.Len() > 0 and (not os.Exists(target) or os.IsDir(target)):
+        mem.Free(target as void *)
+        ret str.Clone("")
+    end
+    ret target
+end
+
+func _file_suffix(coding: str): str:
+    if coding == "br": ret ".br" end
+    if coding == "zstd": ret ".zst" end
+    ret ".gz"
+end
+
+func _file_offered(target: str): str:
+    stamp := fs.ModTime(target)
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    parts := str.Split(_enc_offer, ",")
+    each part in parts:
+        coding := str.Trim(part)
+        if coding == "br" or coding == "zstd" or coding == "gzip":
+            alt := target + _file_suffix(coding)
+            if os.Exists(alt) and not os.IsDir(alt) and fs.ModTime(alt) >= stamp:
+                if str.BufLen(sb) > 0: str.BufAppend(sb, ", ") end
+                str.BufAppend(sb, coding)
+            end
+            mem.Free(alt as void *)
+        end
+        mem.Free(coding as void *)
+    end
+    parts.FreeAll()
+    ret str.BufStr(sb)
+end
+
+func _file_tag(target: str, coding: str): str:
+    size := _hex(os.FileSize(target) as i64)
+    stamp := _hex(fs.ModTime(target))
+    mut out := "\"" + size + "-" + stamp
+    if coding.Len() > 0:
+        with := out + "-" + coding
+        mem.Free(out as void *)
+        out = with
+    end
+    tag := out + "\""
+    mem.Free(out as void *)
+    mem.Free(size as void *)
+    mem.Free(stamp as void *)
+    ret tag
+end
+
+func _file_digits(s: str, a: int, e: int): i64:
+    if e <= a: ret -1 end
+    mut n := 0 as i64
+    mut i := a
+    until i < e:
+        d := _byte(s, i)
+        if d < 48 or d > 57 or n > 1000000000000: ret -1 end
+        n = n * 10 + ((d - 48) as i64)
+        i++
+    end
+    ret n
+end
+
+func _file_range(header: str, size: i64, start &: i64, last &: i64): int:
+    if not str.StartsWith(header, "bytes=") or str.Contains(header, ","): ret 0 end
+    dash := str.IndexOf(header, "-")
+    if dash < 0: ret 0 end
+    a := _file_digits(header, 6, dash)
+    b := _file_digits(header, dash + 1, header.Len())
+    if dash == 6:
+        if b < 0: ret 0 end
+        if b == 0 or size == 0: ret 2 end
+        start = b < size ? size - b : 0 as i64
+        last = size - 1
+        ret 1
+    end
+    if a < 0 or (b < 0 and dash + 1 < header.Len()) or (b >= 0 and b < a): ret 0 end
+    if a >= size: ret 2 end
+    start = a
+    last = b >= 0 and b < size ? b : size - 1
+    ret 1
+end
+
+func _file_content_range(h: i64, start: i64, last: i64, size: i64):
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, "bytes ")
+    if start < 0:
+        str.BufAppend(sb, "*")
+    else:
+        str.BufAppendInt(sb, start)
+        str.BufAppend(sb, "-")
+        str.BufAppendInt(sb, last)
+    end
+    str.BufAppend(sb, "/")
+    str.BufAppendInt(sb, size)
+    text := str.BufStr(sb)
+    http.SetHeader(h, "Content-Range", text)
+    mem.Free(text as void *)
+end
+
+func _file_disposition(h: i64, name: str):
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, "attachment; filename=\"")
+    repeat name.Len() in i:
+        ch := _byte(name, i)
+        plain := ch >= 32 and ch < 127 and ch != 34 and ch != 92 and ch != 47
+        str.BufAppendChar(sb, plain ? ch : 95)
+    end
+    str.BufAppend(sb, "\"; filename*=UTF-8''")
+    enc := encoding.URLEncode(name)
+    str.BufAppend(sb, enc)
+    mem.Free(enc as void *)
+    text := str.BufStr(sb)
+    http.SetHeader(h, "Content-Disposition", text)
+    mem.Free(text as void *)
+end
+
+func _file_body(c: _Call*, target: str, mt: str, tag: str): int:
+    h := c.h
+    header := http.Header(h, "Range")
+    if http.Method(h) != "GET" or header.Len() == 0:
+        ret http.File(h, target, mt) ? 200 : 404
+    end
+    given := http.Header(h, "If-Range")
+    if given.Len() > 0 and (tag.Len() == 0 or given != tag):
+        ret http.File(h, target, mt) ? 200 : 404
+    end
+    size := os.FileSize(target) as i64
+    mut start := 0 as i64
+    mut last := 0 as i64
+    kind := _file_range(header, size, start, last)
+    if kind == 2:
+        _file_content_range(h, -1, -1, size)
+        ret 416
+    end
+    if kind == 1 and http.FileRange(h, target, mt, start as int, (last - start + 1) as int):
+        _file_content_range(h, start, last, size)
+        ret 206
+    end
+    ret http.File(h, target, mt) ? 200 : 404
+end
+
+func _file_send(c: _Call*, target: str, content_type: str, name: str):
+    h := c.h
+    m := http.Method(h)
+    status := c.status > 0 ? c.status : 200
+    plain := status == 200 and (m == "GET" or m == "HEAD")
+    mut coding := ""
+    if _cfg.compression.enabled and not _skip_path(http.Path(h)):
+        offered := _file_offered(target)
+        if offered.Len() > 0:
+            http.VaryAcceptEncoding(h)
+            coding = http.NegotiateEncoding(h, offered)
+        end
+        mem.Free(offered as void *)
+    end
+    tag := _cfg.etag and plain ? _file_tag(target, coding) : str.Clone("")
+    defer mem.Free(tag as void *)
+    if tag.Len() > 0:
+        http.SetHeader(h, "ETag", tag)
+        given := http.Header(h, "If-None-Match")
+        if given.Len() > 0 and _tag_match(given, tag):
+            http.SetStatus(h, 304)
+            _seal(c)
+            ret
+        end
+    end
+    mt := content_type.Len() > 0 ? content_type : mime.MimeType(target)
+    if name.Len() > 0: _file_disposition(h, name) end
+    mut sent := 0
+    if coding.Len() > 0:
+        alt := target + _file_suffix(coding)
+        sent = http.File(h, alt, mt) ? 200 : 404
+        mem.Free(alt as void *)
+        if sent == 200: http.SetHeader(h, "Content-Encoding", coding) end
+    else:
+        if plain: http.SetHeader(h, "Accept-Ranges", "bytes") end
+        sent = plain ? _file_body(c, target, mt, tag) : (http.File(h, target, mt) ? 200 : 404)
+    end
+    if sent == 404:
+        _answer_fail(Request { h = h, st = c as i64 }, 404, "not_found")
+        ret
+    end
+    http.SetStatus(h, sent == 200 ? status : sent)
+    _seal(c)
+end
+
+@en "File"
+@fa "پرونده"
+pub func File(path: str): FileResponse throw:
+    if path.Len() == 0 or not os.Exists(path) or os.IsDir(path):
+        throw Fail(404, "not_found")
+    end
+    ret FileResponse { path = path }
+end
+
+@en "FileIn"
+@fa "پرونده پوشه"
+pub func FileIn(dir: str, path: str): FileResponse throw:
+    f := FileResponse { dir = dir, path = path }
+    target := _file_target(f)
+    found := target.Len() > 0
+    mem.Free(target as void *)
+    if not found or dir.Len() == 0:
+        throw Fail(404, "not_found")
+    end
+    ret f
+end
+
+@en "SendFile"
+@fa "فرستادن پرونده"
+pub func SendFile(req: Request, f: FileResponse):
+    c := req.st as _Call*
+    if _late(c):
+        _answer_fail(req, 504, "timeout")
+        ret
+    end
+    target := _file_target(f)
+    defer mem.Free(target as void *)
+    if target.Len() == 0:
+        _answer_fail(req, 404, "not_found")
+        ret
+    end
+    _file_send(c, target, f.content_type, f.name)
+end

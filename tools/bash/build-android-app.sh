@@ -739,7 +739,7 @@ declare_permission() {
 uses_host_call() {
     grep -qsw "$1" "$OUT"/work/*/.salam-build/*.c
 }
-if uses_host_call salam_host_vibrate; then
+if uses_host_call salam_host_vibrate || uses_host_call salam_host_haptic_play || uses_host_call salam_host_haptic_effect || uses_host_call salam_host_gamepad_rumble; then
     declare_permission VIBRATE
 fi
 if uses_host_call salam_host_location_request || uses_host_call salam_host_location_watch; then
@@ -781,6 +781,13 @@ if uses_host_call salam_host_audio_capture_start; then
 fi
 if uses_host_call salam_host_audio_capture_start || uses_host_call salam_host_audio_play_start; then
     declare_permission MODIFY_AUDIO_SETTINGS
+fi
+if uses_host_call salam_host_files_gallery && ! grep -q 'permission.WRITE_EXTERNAL_STORAGE"' "$MANIFEST"; then
+    awk '{ print } /android.permission.INTERNET/ && !done {
+        print "    <uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" android:maxSdkVersion=\"28\" />"
+        done = 1
+    }' "$MANIFEST" >"$MANIFEST.new"
+    mv "$MANIFEST.new" "$MANIFEST"
 fi
 for name in $PERMS; do
     case $name in

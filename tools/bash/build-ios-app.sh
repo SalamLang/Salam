@@ -456,6 +456,11 @@ if uses_host_call salam_host_contacts || wants_permission contacts; then
     HOST_LIBS="$HOST_LIBS -framework Contacts"
     HOST_FWS="$HOST_FWS Contacts"
 fi
+if uses_host_call salam_host_haptic_play || uses_host_call salam_host_haptic_caps; then
+    HOST_DEFS="$HOST_DEFS -DSALAM_HOST_HAPTICS=1"
+    HOST_LIBS="$HOST_LIBS -weak_framework CoreHaptics"
+    HOST_FWS="$HOST_FWS CoreHaptics"
+fi
 if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan || uses_host_call salam_host_ble_connect ||
     wants_permission bluetooth; then
     BLUETOOTH=1
@@ -469,6 +474,18 @@ if uses_host_call salam_host_sensor_start || uses_host_call salam_host_sensor_av
     HOST_DEFS="$HOST_DEFS -DSALAM_HOST_SENSOR=1"
     HOST_LIBS="$HOST_LIBS -framework CoreMotion"
     HOST_FWS="$HOST_FWS CoreMotion"
+fi
+if uses_host_call salam_host_gamepad_start; then
+    HOST_DEFS="$HOST_DEFS -DSALAM_HOST_GAMEPAD=1"
+    HOST_LIBS="$HOST_LIBS -framework GameController"
+    HOST_FWS="$HOST_FWS GameController"
+    case " $HOST_FWS " in
+    *" CoreHaptics "*) ;;
+    *)
+        HOST_LIBS="$HOST_LIBS -weak_framework CoreHaptics"
+        HOST_FWS="$HOST_FWS CoreHaptics"
+        ;;
+    esac
 fi
 if uses_host_call salam_host_midi_start; then
     HOST_DEFS="$HOST_DEFS -DSALAM_HOST_MIDI=1"
@@ -485,6 +502,17 @@ if [ "$CAMERA" = 1 ]; then
     HOST_DEFS="$HOST_DEFS -DSALAM_HOST_CAMERA=1"
     HOST_LIBS="$HOST_LIBS -framework CoreMedia -framework CoreVideo"
     HOST_FWS="$HOST_FWS CoreMedia CoreVideo"
+fi
+FILES=0
+for call in open save gallery; do
+    if uses_host_call "salam_host_files_$call"; then
+        FILES=1
+    fi
+done
+if [ "$FILES" = 1 ]; then
+    HOST_DEFS="$HOST_DEFS -DSALAM_HOST_FILES=1"
+    HOST_LIBS="$HOST_LIBS -framework Photos"
+    HOST_FWS="$HOST_FWS Photos"
 fi
 # shellcheck disable=SC2086
 $CC -O2 -fobjc-arc -Werror=unguarded-availability-new $HOST_DEFS $NATIVE_DEFS -c "$MOBILE/host/ios/salam_host.m" -o "$work/obj/salam_host_ios.o"
@@ -543,6 +571,9 @@ if uses_host_call salam_host_location_request || uses_host_call salam_host_locat
 fi
 if [ "$CAMERA" = 1 ]; then
     add_usage NSCameraUsageDescription "$NAME shows and reads the live camera picture."
+fi
+if uses_host_call salam_host_files_gallery; then
+    add_usage NSPhotoLibraryAddUsageDescription "$NAME saves pictures and videos to your photos."
 fi
 if uses_host_call salam_host_photo_request; then
     add_usage NSCameraUsageDescription "$NAME uses the camera to take photos."

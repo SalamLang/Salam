@@ -17,7 +17,6 @@ const LANG_ID := "salam"
 const OUTPUT_NAME := "Salam"
 
 mut g_output := 0 as i64
-mut g_terminal := 0 as i64
 mut g_client := 0 as i64
 mut g_context := 0 as i64
 mut g_enh := 0 as i64
@@ -26,32 +25,6 @@ mut g_old_compiler := false
 struct LangItem:
     pub label: str
     pub value: str
-end
-
-func is_shell_safe(c: char): bool:
-    ret (c >= '0' and c <= '9') or (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or c == '_' or
-        c == '-' or c == '.' or c == '/' or c == ':' or c == '\\'
-end
-
-func shell_quote(arg: str): str:
-    n := arg.Len()
-    if n == 0: ret `""` end
-    mut safe := true
-    mut i := 0
-    until i < n:
-        if not is_shell_safe(arg[i]):
-            safe = false
-            break
-        end
-        i++
-    end
-    if safe: ret arg end
-    tail_dollar := arg.EndsWith("$")
-    body := tail_dollar ? arg.Substr(0, n - 1) : arg
-    escaped := str.Replace(
-        str.Replace(str.Replace(str.Replace(body, `\`, `\\`), `"`, `\"`), "$", `\$`), "`", "\\`"
-    )
-    ret `"` + escaped + (tail_dollar ? "$" : "") + `"`
 end
 
 func lower1(s: str): str: ret str.Lower(s) end
@@ -78,28 +51,21 @@ end
 
 func compiler_path(): str: ret vscode.ConfigGetStr(vscode.GetConfiguration("salam"), "compilerPath", "salam") end
 
-func ensure_terminal(): i64:
-    if g_terminal == 0 or vscode.TerminalHasExited(g_terminal):
-        g_terminal = vscode.CreateTerminal(OUTPUT_NAME)
-    end
-    ret g_terminal
-end
+func has_task_variable(text: str): bool: ret contains_substr(text, "${") end
 
 func run_in_terminal(args: i64, cwd: str):
-    term := ensure_terminal()
-    vscode.ShowTerminal(term)
-    mut cmd := shell_quote(compiler_path())
+    mut refused := has_task_variable(compiler_path()) or has_task_variable(cwd)
     count := node.GetNum(args, "length") as i64
     mut i := 0
     until i < count:
-        piece := node.ToStr(node.GetProp(args, node.ToStr(i)))
-        cmd = cmd + " " + shell_quote(piece)
+        if has_task_variable(node.ToStr(node.GetProp(args, node.ToStr(i)))): refused = true end
         i++
     end
-    if cwd != "":
-        vscode.SendText(term, "cd " + shell_quote(cwd))
+    if refused:
+        vscode.ShowErrorMessage("Salam: VS Code cannot run a path or argument that contains ${. Rename the file or folder first.")
+        ret
     end
-    vscode.SendText(term, cmd)
+    vscode.RunProcessTask(OUTPUT_NAME, compiler_path(), args, cwd)
 end
 
 func common_args(): i64:
@@ -485,17 +451,9 @@ func activate(context: i64):
         use_cli_formatter()
     end
     vscode.ContextSubscriptionsPush(context, vscode.RegisterCommand("salam.restartServer", (): restart_server() end))
-    vscode.ContextSubscriptionsPush(
-        context, vscode.OnDidCloseTerminal(
-            (t: i64): if t == g_terminal: g_terminal = 0 end end
-        )
-    )
 end
 
 func deactivate():
-    if g_terminal != 0:
-        vscode.Dispose(g_terminal)
-    end
     if g_client != 0:
         _s := vscode.StopLanguageClient(g_client)
         g_client = 0

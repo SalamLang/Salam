@@ -1,0 +1,290 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package api
+
+import net.http
+import net.router
+import filepath
+import os
+import str
+import mem
+
+mut _public_root := ""
+
+mut _public_keys := Vector {} as Vector<str>
+
+mut _public_fns := Vector {} as Vector<i64>
+
+func _public_find(
+    h: i64, rel &: str, slash &: bool
+): str:
+    target := _public_target(h, rel, slash)
+    if (SALAM_OS_WINDOWS or SALAM_OS_MAC) and target.Len() > 0 and _public_guarded() and
+        not _public_spelled(rel):
+        mem.Free(target as void *)
+        ret str.Clone("")
+    end
+    ret target
+end
+
+func _public_target(h: i64, rel &: str, slash &: bool): str:
+    raw := http.Path(h)
+    if _public_root.Len() == 0 or not str.StartsWith(raw, "/") or str.Contains(raw, "%00"):
+        ret str.Clone("")
+    end
+    tail := raw.Substr(1, raw.Len() - 1)
+    kept := str.Replace(tail, "+", "%2B")
+    path := http.UrlDecode(kept)
+    mem.Free(kept as void *)
+    mem.Free(tail as void *)
+    ends := path.Len() == 0 or str.EndsWith(path, "/")
+    mem.Free(rel as void *)
+    rel = path.Len() > 0 and ends ? path.Substr(0, path.Len() - 1) : str.Clone(path)
+    root := path.Len() == 0
+    mem.Free(path as void *)
+    target := root ? str.Clone(_public_root) : _file_join(_public_root, rel)
+    if target.Len() == 0:
+        ret target
+    end
+    if not os.IsDir(target):
+        if ends:
+            mem.Free(target as void *)
+            ret str.Clone("")
+        end
+        ret target
+    end
+    index := filepath.Join(target, "index.html")
+    mem.Free(target as void *)
+    if not os.Exists(index) or os.IsDir(index) or not _file_within(_public_root, index):
+        mem.Free(index as void *)
+        ret str.Clone("")
+    end
+    slash = not ends
+    inside := root ? str.Clone("index.html") : rel + "/index.html"
+    mem.Free(rel as void *)
+    rel = inside
+    ret index
+end
+
+func _public_rank(key: str, rel: str): int:
+    kn := key.Len()
+    rn := rel.Len()
+    mut k := 0
+    mut r := 0
+    mut rank := 0
+    until k < kn:
+        if r >= rn: ret -1 end
+        first := _byte(key, k)
+        if first == 58 or first == 42:
+            until k < kn and _byte(key, k) != 47: k++ end
+            start := r
+            until r < rn and _byte(rel, r) != 47: r++ end
+            if r == start: ret -1 end
+            rank += 1000
+        else:
+            until k < kn and _byte(key, k) != 47:
+                if r >= rn or _lower(_byte(key, k)) != _lower(_byte(rel, r)): ret -1 end
+                k++
+                r++
+            end
+            if r < rn and _byte(rel, r) != 47: ret -1 end
+            rank += 1001
+        end
+        k++
+        r++
+    end
+    ret rank
+end
+
+func _public_best(rel: str): int:
+    mut best := -1
+    mut at := -1
+    repeat _public_keys.Len() in i:
+        rank := _public_rank(_public_keys.Get(i), rel)
+        if rank > best:
+            best = rank
+            at = i
+        end
+    end
+    ret at
+end
+
+func _public_names(key: str, rel: str): bool:
+    cut := str.LastIndex(key, "/") + 1
+    if cut >= key.Len() or _byte(key, cut) == 58 or _byte(key, cut) == 42:
+        ret false
+    end
+    ret str.Count(key, "/") == str.Count(rel, "/")
+end
+
+func _public_base(rel: str): str:
+    each suffix in [".br", ".gz", ".zst"]:
+        if str.EndsWith(rel, suffix):
+            base := rel.Substr(0, rel.Len() - suffix.Len())
+            full := filepath.Join(_public_root, base)
+            there := os.Exists(full) and not os.IsDir(full)
+            mem.Free(full as void *)
+            if there: ret base end
+            mem.Free(base as void *)
+        end
+    end
+    ret str.Clone("")
+end
+
+func _public_fn(rel: str): i64:
+    mut at := _public_best(rel)
+    if at < 0 or not _public_names(_public_keys.Get(at), rel):
+        base := _public_base(rel)
+        if base.Len() > 0:
+            at = _public_best(base)
+        end
+        mem.Free(base as void *)
+    end
+    ret at < 0 ? 0 as i64 : _public_fns.Get(at)
+end
+
+func _public_guarded(): bool:
+    each key in _public_keys:
+        if key.Len() > 0: ret true end
+    end
+    ret false
+end
+
+func _public_spelled(rel: str): bool:
+    mut dir := str.Clone(_public_root)
+    parts := str.Split(rel, "/")
+    mut ok := true
+    each part in parts:
+        if not ok: break end
+        names := os.ListDir(dir)
+        ok = false
+        each name in names:
+            if name == part: ok = true end
+        end
+        names.FreeAll()
+        next := filepath.Join(dir, part)
+        mem.Free(dir as void *)
+        dir = next
+    end
+    mem.Free(dir as void *)
+    parts.FreeAll()
+    ret ok
+end
+
+func _public_serve(h: i64):
+    m := http.Method(h)
+    mut rel := str.Clone("")
+    mut slash := false
+    mut fn := 0 as i64
+    mut found := false
+    if m == "GET" or m == "HEAD":
+        target := _public_find(h, rel, slash)
+        found = target.Len() > 0
+        mem.Free(target as void *)
+        if found: fn = _public_fn(rel) end
+    end
+    mem.Free(rel as void *)
+    if not found:
+        NotFound(h)
+        ret
+    end
+    if fn != 0:
+        callhandler(fn, h)
+        ret
+    end
+    req := Begin(h, "GET", "/*public")
+    SendPublic(req)
+    End(req)
+end
+
+func _public_place(dir: str): str:
+    if not os.IsDir(dir) and not filepath.IsAbs(dir):
+        home := _exe_dir()
+        near := filepath.Join(home, dir)
+        there := home.Len() > 0 and os.IsDir(near)
+        mem.Free(home as void *)
+        if there: ret near end
+        mem.Free(near as void *)
+    end
+    ret str.Clone(dir)
+end
+
+@en "SendPublic"
+@fa "فرستادن پرونده عمومی"
+pub func SendPublic(req: Request):
+    c := req.st as _Call*
+    if _late(c):
+        _answer_fail(req, 504, "timeout")
+        ret
+    end
+    mut rel := str.Clone("")
+    mut slash := false
+    target := _public_find(req.h, rel, slash)
+    mem.Free(rel as void *)
+    defer mem.Free(target as void *)
+    if target.Len() == 0:
+        _answer_fail(req, 404, "not_found")
+        ret
+    end
+    if slash:
+        q := http.RawQuery(req.h)
+        loc := http.Path(req.h) + (q.Len() > 0 ? "/?" : "/") + q
+        http.SetHeader(req.h, "Location", loc)
+        mem.Free(loc as void *)
+        http.SetStatus(req.h, 308)
+        _seal(c)
+        ret
+    end
+    http.SetHeader(req.h, "Cache-Control", "no-cache")
+    _file_send(c, target, "", "")
+end
+
+@en "MountPublic"
+@fa "نصب پوشه عمومی"
+pub func MountPublic(r &: router.Router, dir: str):
+    if _public_root.Len() > 0:
+        mem.Free(_public_root as void *)
+    end
+    _public_root = _public_place(dir)
+    _public_keys.Clear()
+    _public_fns.Clear()
+    router.SetFallback(r, _public_serve)
+end
+
+@en "CheckPublic"
+@fa "بررسی پوشه عمومی"
+pub func CheckPublic(): bool:
+    if _public_root.Len() == 0 or os.IsDir(_public_root):
+        ret true
+    end
+    here := os.Cwd()
+    home := _exe_dir()
+    printerrln "salam: no",
+        _public_root,
+        "folder in",
+        here,
+        "or next to the program in",
+        home + "; its files are not served"
+    mem.Free(here as void *)
+    mem.Free(home as void *)
+    ret false
+end
+
+@en "RoutePublic"
+@fa "مسیر پوشه عمومی"
+pub func RoutePublic(prefix: str, fn: i64):
+    key := str.TrimSuffix(str.TrimPrefix(prefix, "/"), "/")
+    _public_keys.Push(key)
+    _public_fns.Push(fn)
+end

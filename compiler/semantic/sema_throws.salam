@@ -1042,7 +1042,9 @@ func th_check_throw(s &: Sema, a &: at.Ast, nid: int):
         ret
     end
     if ci >= 0:
-        th_note_source(s, ci, fresh)
+        if not s.passed_throws.Has(nid):
+            th_note_source(s, ci, fresh)
+        end
         c := s.try_ctx.Get(ci)
         mut stmts := Vector {} as Vector<int>
         th_fail_stmts(a, sp, c, val, stmts)
@@ -1162,26 +1164,48 @@ func th_wrap_base(a &: at.Ast, nid: int): int:
     ret nid
 end
 
-func th_catch_rethrow(a &: at.Ast, nid: int): bool:
+func th_rethrow_body(a &: at.Ast, nid: int, name: str, out &: Vector<int>): bool:
+    if nid == 0:
+        ret true
+    end
+    n := at.Get(a, nid)
+    mut uses := 0
+    if n.kind == at.AST_THROW:
+        out.Push(nid)
+        ret th_rethrow_expr(a, n.a, name)
+    end
+    if n.kind == at.AST_VAR_DECL and su_ident_eq(n.name, name):
+        ret false
+    end
+    if n.kind == at.AST_BLOCK:
+        repeat n.list.Len() in i:
+            if not th_rethrow_body(a, n.list.Get(i), name, out):
+                ret false
+            end
+        end
+        ret true
+    end
+    if n.kind == at.AST_IF:
+        ret n.list.Len() == 0 and th_err_stays(a, n.a, name, uses) and th_rethrow_body(
+            a, n.b, name, out
+        ) and th_rethrow_body(a, n.c, name, out) and th_rethrow_body(a, n.d, name, out)
+    end
+    ret th_err_stays(a, nid, name, uses)
+end
+
+func th_catch_throws(a &: at.Ast, nid: int, out &: Vector<int>): bool:
     n := at.Get(a, nid)
     if n.kind != at.AST_TRY_BLOCK or str.Len(n.name) == 0 or n.a == 0 or n.b == 0:
         ret false
     end
-    cnt := at.ChildCount(a, n.b)
-    if cnt == 0:
-        ret false
-    end
-    last := at.Child(a, n.b, cnt - 1)
-    if at.KindOf(a, last) != at.AST_THROW or not th_rethrow_expr(a, at.At(a, last).a, n.name):
-        ret false
-    end
-    mut uses := 0
-    repeat cnt - 1 in i:
-        if not th_err_stays(a, at.Child(a, n.b, i), n.name, uses):
-            ret false
-        end
-    end
-    ret true
+    ret th_rethrow_body(a, n.b, n.name, out) and out.Len() > 0
+end
+
+func th_catch_rethrow(a &: at.Ast, nid: int): bool:
+    mut found := Vector {} as Vector<int>
+    ok := th_catch_throws(a, nid, found)
+    found.Free()
+    ret ok
 end
 
 func th_releasable_callee(s &: Sema, a &: at.Ast, call: int): bool:
@@ -1313,33 +1337,38 @@ func th_note_pass_call(s &: Sema, a &: at.Ast, call: int):
 end
 
 func th_resolve_pass(s &: Sema):
+    mut seen := HashMap {} as HashMap<int, int>
+    repeat s.pass_from.Len() in i:
+        fnid := s.pass_from.Get(i)
+        seen.Put(fnid, seen.Has(fnid) ? seen.Get(fnid) + 1 : 1)
+    end
+    mut held := HashMap {} as HashMap<int, bool>
+    each fnid in s.pass_fns:
+        noted := seen.Has(fnid) ? seen.Get(fnid) : 0
+        held.Put(fnid, noted == s.pass_expect.Get(fnid))
+    end
+    seen.Free()
     mut changed := true
     until changed:
         changed = false
-        mut bad := HashMap {} as HashMap<int, int>
-        repeat s.pass_from.Len() in i:
-            target := s.pass_to.Get(i)
-            if target == 0 or not s.fresh_throwers.Has(target):
-                bad.Put(s.pass_from.Get(i), 1)
-            end
-        end
-        mut seen := HashMap {} as HashMap<int, int>
         repeat s.pass_from.Len() in i:
             fnid := s.pass_from.Get(i)
-            seen.Put(fnid, seen.Has(fnid) ? seen.Get(fnid) + 1 : 1)
-        end
-        each fnid in s.pass_fns:
-            if seen.Has(fnid) ? seen.Get(fnid) != s.pass_expect.Get(fnid) : s.pass_expect.Get(fnid) != 0:
-                bad.Put(fnid, 1)
+            target := s.pass_to.Get(i)
+            if not held.Has(fnid) or not held.Get(fnid) or (target != 0 and (s.fresh_throwers.Has(
+                target
+            ) or (held.Has(target) and held.Get(target)))):
+                continue
             end
-            if not bad.Has(fnid) and not s.fresh_throwers.Has(fnid):
-                s.fresh_throwers.Put(fnid, 1)
-                changed = true
-            end
+            held.Put(fnid, false)
+            changed = true
         end
-        seen.Free()
-        bad.Free()
     end
+    each fnid in s.pass_fns:
+        if held.Get(fnid):
+            s.fresh_throwers.Put(fnid, 1)
+        end
+    end
+    held.Free()
     s.pass_fns.Clear()
     s.pass_from.Clear()
     s.pass_to.Clear()
@@ -1594,7 +1623,23 @@ func th_release_after_catch(s &: Sema, a &: at.Ast, body: int, name: str): int:
     ret es
 end
 
-func th_note_rethrow(s &: Sema, a &: at.Ast, n: at.Node, sp: co.SrcSpan, ctx: TryCtx):
+func th_note_outer(s &: Sema, ctx: TryCtx, clean: bool):
+    outer := th_ctx_index(s)
+    if outer < 0:
+        ret
+    end
+    th_note_source(s, outer, clean)
+    if not clean:
+        ret
+    end
+    mut oc := s.try_ctx.Get(outer)
+    repeat ctx.user_calls.Len() in i:
+        oc.user_calls.Push(ctx.user_calls.Get(i))
+    end
+    s.try_ctx.Set(outer, oc)
+end
+
+func th_note_rethrow(s &: Sema, a &: at.Ast, sites: Vector<int>, sp: co.SrcSpan, ctx: TryCtx):
     clean := ctx.owned_errs and not ctx.other_errs
     if s.lam.Len() == 0 and s.pass_throwers.Has(s.cur_func):
         fnid := s.pass_throwers.Get(s.cur_func)
@@ -1612,22 +1657,22 @@ func th_note_rethrow(s &: Sema, a &: at.Ast, n: at.Node, sp: co.SrcSpan, ctx: Tr
         end
         s.pass_expect.Put(fnid, (s.pass_expect.Has(fnid) ? s.pass_expect.Get(fnid) : 0) + k)
     end
-    if not clean:
-        ret
-    end
-    last := at.Child(a, n.b, at.ChildCount(a, n.b) - 1)
-    base := th_wrap_base(a, at.At(a, last).a)
-    if base == 0:
-        ret
-    end
-    flag := sf_bool_lit(s, a, false, sp)
-    s.rel_flags.Push(flag)
-    s.rel_decls.Push(0)
-    repeat ctx.user_calls.Len() in i:
+    th_note_outer(s, ctx, clean)
+    repeat sites.Len() in t:
+        s.passed_throws.Put(sites.Get(t), 1)
+        base := clean ? th_wrap_base(a, at.At(a, sites.Get(t)).a) : 0
+        if base == 0:
+            continue
+        end
+        flag := sf_bool_lit(s, a, false, sp)
         s.rel_flags.Push(flag)
-        s.rel_decls.Push(ctx.user_calls.Get(i))
+        s.rel_decls.Push(0)
+        repeat ctx.user_calls.Len() in i:
+            s.rel_flags.Push(flag)
+            s.rel_decls.Push(ctx.user_calls.Get(i))
+        end
+        s.wrap_gate.Put(at.At(a, base).a, flag)
     end
-    s.wrap_gate.Put(at.At(a, base).a, flag)
 end
 
 func th_check_try_block(s &: Sema, a &: at.Ast, nid: int):
@@ -1658,7 +1703,9 @@ func th_check_try_block(s &: Sema, a &: at.Ast, nid: int):
         ret
     end
     sema_load_err_prelude(s, a)
-    rethrow := th_catch_rethrow(a, nid)
+    mut sites := Vector {} as Vector<int>
+    defer sites.Free()
+    rethrow := th_catch_throws(a, nid, sites)
     tag := str.FromInt(nid as i64)
     fail := "__tf" + tag
     mut errv := ""
@@ -1690,7 +1737,7 @@ func th_check_try_block(s &: Sema, a &: at.Ast, nid: int):
     ctx := s.try_ctx.Pop()
     s.pre_stmts.Push(loop)
     if rethrow:
-        th_note_rethrow(s, a, n, sp, ctx)
+        th_note_rethrow(s, a, sites, sp, ctx)
     end
     if ctx.owned_errs and not ctx.other_errs and not n.view_glue:
         released := th_release_after_catch(s, a, n.b, n.name)

@@ -631,11 +631,11 @@ step, when both of these are proven:
   else holds it. A function of your own that only passes errors on counts the
   same when every `try` in its body is a plain `try f()` of such a function,
   however many levels deep: `try:` blocks, `try ... catch` fallbacks, calls to
-  std, `dyn` values, function values, generics, lambdas and recursion between
-  functions turn it off. A `throw` in the block, or any other throwing call in
-  it (one of your own functions that throws a stored `Error`, a call on a
-  `dyn` value or through a function value, a generic function), turns this
-  off, because that code may have kept a copy of the error.
+  std, `dyn` values, function values, generics and lambdas turn it off (the
+  `try:` blocks that only rethrow are described below). A `throw` in the block,
+  or any other throwing call in it (one of your own functions that throws a
+  stored `Error`, a call on a `dyn` value or through a function value, a generic
+  function), turns this off, because that code may have kept a copy of the error.
 - The catch body keeps nothing of `e`. It may read `e.kind`, `e.offset`,
   `e.line` and `e.column`, call `e.Is`, `e.ToStr` and `e.KindName`, pass
   `e.message`, `e.code`, `e.context` or `e.path` straight to `print` and its
@@ -673,14 +673,23 @@ messages of `json`, `query`, `envfile` and `regex` are literals.
 
 A function of your own whose only `try:` blocks are of this shape also counts as one that passes
 errors on: the block holds calls to functions of your own that pass on or throw fresh text (or to
-the std functions listed above) and `throw` statements of text, and its `catch e:` body ends in
-`throw e` or `throw e.Wrap(...)` (also chained) where the `Wrap` texts do not mention `e` and hold no
-`try`, `throw` or lambda, and the statements before it only read `e` the way the auto release
-above allows. So `catch e: throw e.Wrap("loading " + name)` through any number of functions leaves
-one error that the outermost `catch` releases. In that shape the first `Wrap` on `e` also frees the
-context that `e` carried, but only when every call in the `try:` block is proven fresh, because `e`
-dies at the `throw`. If any call can hand back a stored `Error` (or comes from a `dyn` value, a
-function value or a generic function) nothing is freed there and the old contexts leak.
+the std functions listed above), and every `throw` in its `catch e:` body is `throw e` or
+`throw e.Wrap(...)` (also chained) where the `Wrap` texts do not mention `e` and hold no `try`,
+`throw` or lambda. The throws may sit at the end of the body or in the branches of an `if`, and a
+path may also end without a throw. Everything else in the body only reads `e` the way the auto
+release above allows: one branch that stores `e` turns the whole function off. So
+`catch e: throw e.Wrap("loading " + name)` through any number of functions leaves one error that the
+outermost `catch` releases. In that shape the first `Wrap` on `e` also frees the context that `e`
+carried, but only when every call in the `try:` block is proven fresh, because `e` dies at the
+`throw`. If any call can hand back a stored `Error` (or comes from a `dyn` value or a function
+value) nothing is freed there and the old contexts leak.
+
+Such a block may sit inside another `try:` block of the same function: what its `catch` throws then
+counts in the outer block as a call to the functions of the inner one. Functions that call
+themselves or each other count too. The compiler starts from every function of this shape and drops
+the ones with a call it cannot prove, and the functions that call those, until nothing changes. An
+error always starts at some `throw`, so a group of functions that is left over only throws fresh
+errors. A catch body that drops the error on a path without a `throw` still leaks it there.
 
 An error also counts as built where it is thrown, so a function that throws only such errors is
 fresh, when the compiler can see after type checking that the thrown expression is one of these:

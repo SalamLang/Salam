@@ -47,6 +47,7 @@ struct TestFn:
     pub line: int = 0
     pub end_line: int = 0
     pub throws: bool = false
+    pub fuzz: bool = false
 end
 
 struct TestFile:
@@ -351,13 +352,14 @@ func discover_tests(path: str, tf &: TestFile): bool:
                 tf.has_main = true
                 tf.main_at = name_offset(tf.text, n.begin_index as int, n.name)
                 tf.main_name = n.name
-            else at.TestFuncKind(a, nid) == 1:
+            else at.TestFuncKind(a, nid) == 1 or at.TestFuncKind(a, nid) == 3:
                 tf.fns.Push(
                     TestFn {
                         name = n.name,
                         line = n.begin_line as int,
                         end_line = n.end_line as int,
-                        throws = n.ty != 0
+                        throws = n.ty != 0,
+                        fuzz = at.TestFuncKind(a, nid) == 3
                     }
                 )
             else is_setup_name(n.name) and param_count(a, nid) == 0 and n.ty == 0:
@@ -893,9 +895,10 @@ func test_harness(
             b, "    " + if_kw + " " + pk + tname(fa, "BenchSkipped", "محک نادیده") + "():\n"
         )
         each o in tf.others:
+            call := o.name + (o.fuzz ? "(\"\")" : "()")
             if o.throws:
                 str.BufAppend(b, "        " + lp.Spelling(p, tok.TK_KW_TRY) + ":\n")
-                str.BufAppend(b, "            " + o.name + "()\n")
+                str.BufAppend(b, "            " + call + "\n")
                 str.BufAppend(b, "        " + lp.Spelling(p, tok.TK_KW_CATCH) + " _salam_err:\n")
                 str.BufAppend(
                     b,
@@ -903,7 +906,7 @@ func test_harness(
                 )
                 str.BufAppend(b, "        " + lp.EndSpelling(p) + "\n")
             else:
-                str.BufAppend(b, "        " + o.name + "()\n")
+                str.BufAppend(b, "        " + call + "\n")
             end
         end
         str.BufAppend(b, "    " + lp.EndSpelling(p) + "\n")
@@ -941,6 +944,18 @@ func test_harness(
             )
             str.BufAppend(b, ind + "        " + f.name + "()\n")
             str.BufAppend(b, ind + "    " + lp.EndSpelling(p) + "\n")
+        else f.fuzz:
+            arg := "_salam_in"
+            mut body := f.name + "(" + arg + ")"
+            if f.throws:
+                body = lp.Spelling(p, tok.TK_KW_TRY) + " " + body
+            end
+            str.BufAppend(
+                b,
+                ind + "    " + pk + tname(fa, "Fuzz", "فازینگ") + "(" + salam_quote(f.name) +
+                    ", (" + arg + ": " + tname(fa, "str", "رشته") + "): " + body + " " +
+                    lp.EndSpelling(p) + ")\n"
+            )
         else f.throws:
             str.BufAppend(b, ind + "    " + lp.Spelling(p, tok.TK_KW_TRY) + ":\n")
             str.BufAppend(b, ind + "        " + f.name + "()\n")
@@ -1281,6 +1296,96 @@ func build_test_exe(opt &: Dr, path: str): str:
     ret str.Len(child.exe_path) > 0 ? child.exe_path : tmp
 end
 
+func fuzz_env(cmd &: process.Command, o: Dr):
+    if str.Len(o.test_fuzz) == 0:
+        ret
+    end
+    cmd.Env("SALAM_TEST_FUZZ", o.test_fuzz)
+    cmd.Env("SALAM_TEST_FUZZTIME", conv.FormatInt(fuzz_time_ns(o)))
+    cmd.Env("SALAM_TEST_FUZZ_INPUT", o.test_fuzz_input)
+end
+
+func fuzz_time_ns(o: Dr): i64:
+    ret o.test_fuzztime > 0 ? o.test_fuzztime : 10000000000 as i64
+end
+
+func fuzz_hex(h: i64): str:
+    digits := "0123456789abcdef"
+    mut out := ""
+    mut v := h
+    repeat 8:
+        out = str.Substr(digits, (v % 16) as int, 1) + out
+        v /= 16
+    end
+    ret out
+end
+
+func fuzz_hash(s: str): str:
+    mut a := 0 as i64
+    mut b := 7 as i64
+    n := str.Len(s)
+    repeat n in i:
+        c := co.ByteAt(s, i) as i64
+        a = (a * 131 + c) % 2147483647
+        b = (b * 257 + c + 1) % 2147483629
+    end
+    ret fuzz_hex(a) + fuzz_hex(b)
+end
+
+func fuzz_shell_word(s: str): str:
+    mut plain := str.Len(s) > 0
+    repeat str.Len(s) in i:
+        c := co.ByteAt(s, i)
+        ok := (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or
+            c == 45 or c == 46 or c == 47 or c == 61 or c >= 128
+        if not ok:
+            plain = false
+        end
+    end
+    if plain:
+        ret s
+    end
+    ret "'" + str.Replace(s, "'", "'\\''") + "'"
+end
+
+func fuzz_save_input(path: str, name: str, input_file: str, timed_out: bool, out &: str.StringBuilder): bool:
+    if str.Len(input_file) == 0 or not os.Exists(input_file):
+        ret true
+    end
+    raw := os.ReadFile(input_file)
+    nl := str.IndexOf(raw, "\n")
+    if nl <= 0:
+        ret true
+    end
+    want := parse_int_text(str.Substr(raw, 0, nl))
+    if want < 0 or nl + 1 + want > str.Len(raw):
+        ret true
+    end
+    data := str.Substr(raw, nl + 1, want)
+    hash := fuzz_hash(data)
+    dir := pth.PathDir(path)
+    base := str.Len(dir) > 0 ? pth.PathJoin(dir, "testdata") : "testdata"
+    target_dir := pth.PathJoin(pth.PathJoin(base, "fuzz"), name)
+    _mk := os.MkdirAll(target_dir)
+    saved := pth.PathJoin(target_dir, hash)
+    if os.WriteFile(saved, data) != str.Len(data) or os.FileSize(saved) != str.Len(data) as i64:
+        str.BufAppend(
+            out,
+            "    " + co.Format2(
+                i18.Tr("fuzz: cannot save the failing input as %s; it is kept in %s"),
+                co.ArgStr(saved),
+                co.ArgStr(input_file)
+            ) + "\n"
+        )
+        ret false
+    end
+    head := timed_out ? "fuzz: the input that timed out is saved as %s" : "fuzz: the input that crashed is saved as %s"
+    str.BufAppend(out, "    " + co.Format1(i18.Tr(head), co.ArgStr(saved)) + "\n")
+    cmd := "salam test " + fuzz_shell_word(path) + " " + fuzz_shell_word("--run=" + name + "/" + hash)
+    str.BufAppend(out, "    " + co.Format1(i18.Tr("fuzz: rerun it with: %s"), co.ArgStr(cmd)) + "\n")
+    ret true
+end
+
 func run_test_exe(
     exe: str,
     timeout_ms: int,
@@ -1289,12 +1394,14 @@ func run_test_exe(
     t0: i64,
     update: bool,
     leaks: bool,
-    benchtime: i64
+    benchtime: i64,
+    o: Dr
 ): process.RunResult:
     mut cmd := process.NewCommand(exe)
     if benchtime > 0:
         cmd.Env("SALAM_TEST_BENCHTIME", conv.FormatInt(benchtime))
     end
+    fuzz_env(cmd, o)
     if leaks:
         mut asan := "detect_leaks=1:exitcode=23:malloc_context_size=40:abort_on_error=0"
         user := os.Env("ASAN_OPTIONS")
@@ -1531,6 +1638,12 @@ func forward_args(cmd &: process.Command, o: Dr):
     if o.test_benchtime > 0:
         cmd.Arg("--benchtime=" + conv.FormatInt(o.test_benchtime) + "ns")
     end
+    if str.Len(o.test_fuzz) > 0:
+        cmd.Arg("--fuzz=" + o.test_fuzz)
+        if o.test_fuzztime > 0:
+            cmd.Arg("--fuzztime=" + conv.FormatInt(o.test_fuzztime) + "ns")
+        end
+    end
     if o.test_update:
         cmd.Arg("--update")
         cmd.Env("SALAM_TEST_UPDATE", "1")
@@ -1542,7 +1655,7 @@ func run_round(
 ): process.RunResult:
     if str.Len(exe) > 0:
         ret run_test_exe(
-            exe, timeout_ms, after, prior, t0, opt.test_update, opt.test_leaks, opt.test_benchtime
+            exe, timeout_ms, after, prior, t0, opt.test_update, opt.test_leaks, opt.test_benchtime, opt
         )
     end
     mut cmd := process.NewCommand(test_self_exe())
@@ -1571,6 +1684,7 @@ func run_round(
     if opt.test_benchtime > 0:
         cmd.Env("SALAM_TEST_BENCHTIME", conv.FormatInt(opt.test_benchtime))
     end
+    fuzz_env(cmd, opt)
     r := process.RunCommand(cmd, "", parent_timeout(timeout_ms))
     cmd.Free()
     ret r
@@ -1802,6 +1916,16 @@ func has_code_expectation(ex: Expectations): bool:
     ret false
 end
 
+func code_label(n: int): str:
+    digits := conv.FormatInt(n as i64)
+    if n >= 0 and n < 10:
+        ret "E00" + digits
+    else n >= 10 and n < 100:
+        ret "E0" + digits
+    end
+    ret "E" + digits
+end
+
 func fail_line(b &: str.StringBuilder, text: str):
     str.BufAppend(b, "  " + text + "\n")
 end
@@ -1882,7 +2006,7 @@ func check_compile_output(ex: Expectations, text: str): CheckResult:
             r.checked++
             if not has_int(codes, it.num):
                 r.failed++
-                fail_line(b, "expected error code E" + conv.FormatInt(it.num as i64))
+                fail_line(b, "expected error code " + code_label(it.num))
             end
         else str.Equals(it.kind, "out"):
             if looks_like_code(it.text):
@@ -1890,7 +2014,7 @@ func check_compile_output(ex: Expectations, text: str): CheckResult:
                 code := parse_int_text(it.text)
                 if not has_int(codes, code):
                     r.failed++
-                    fail_line(b, "expected error code E" + conv.FormatInt(code as i64))
+                    fail_line(b, "expected error code " + code_label(code))
                 end
             else:
                 r.checked++
@@ -2043,7 +2167,7 @@ func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
     else want >= 0:
         if res.status.signaled or res.status.code != want:
             failed++
-            reason = status_reason(res.status)
+            reason = status_reason(res.status) + ", want " + conv.FormatInt(want as i64)
         end
     else not golden_on and status_failed(res.status):
         failed++
@@ -2503,7 +2627,15 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
         tf, opt.test_format, opt.test_run, opt.test_skip, count, path, cover_n, cover_dump
     )
     src.SetOverlay(vpath, harness)
-    timeout := ex.timeout_ms > 0 ? ex.timeout_ms : opt.timeout_ms
+    fuzzing := str.Len(opt.test_fuzz) > 0
+    mut input_saved := true
+    mut timeout := ex.timeout_ms > 0 ? ex.timeout_ms : opt.timeout_ms
+    if fuzzing:
+        timeout = (fuzz_time_ns(opt) / 1000000) as int + (opt.timeout_ms > 0 ? opt.timeout_ms : 60000)
+        if str.Len(opt.test_fuzz_input) == 0:
+            opt.test_fuzz_input = test_temp(".fuzzin")
+        end
+    end
     if opt.test_harness:
         mut child := opt
         child.input = vpath.Copy()
@@ -2553,7 +2685,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
         rounds++
         again := str.Len(name) > 0 and str.Equals(name, after)
         expected := str.Len(name) > 0 and panic_expected(tf, opt.test_format, res.stdout, name)
-        if str.Len(name) == 0 or (again and not expected) or rounds > tf.fns.Len() * count:
+        if fuzzing or str.Len(name) == 0 or (again and not expected) or rounds > tf.fns.Len() * count:
             resuming = false
         else:
             why := crash_text(res)
@@ -2637,10 +2769,34 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
                 bad_tests++
             end
         end
+        if fuzzing and res.started and not timed_out:
+            gone := crashed_test(tf, opt.test_format, res.stdout)
+            if str.Len(gone) > 0:
+                why := crash_text(res)
+                input_saved = fuzz_save_input(path, gone, opt.test_fuzz_input, false, all_out)
+                if teamcity:
+                    str.BufAppend(
+                        all_out,
+                        "##teamcity[testFailed name='" + tc_value(gone) + "' message='" +
+                            tc_value(why) + "']\n"
+                    )
+                    str.BufAppend(
+                        all_out, "##teamcity[testFinished name='" + tc_value(gone) + "']\n"
+                    )
+                else:
+                    str.BufAppend(all_out, "--- FAIL: " + gone + " (" + why + ")\n")
+                end
+                crashed++
+                bad_tests++
+            end
+        end
         if timed_out or not res.started:
             still := crashed_test(tf, opt.test_format, res.stdout)
             if str.Len(still) > 0:
                 why := timed_out ? "timed out" : "could not start"
+                if fuzzing and timed_out:
+                    input_saved = fuzz_save_input(path, still, opt.test_fuzz_input, true, all_out)
+                end
                 if teamcity:
                     str.BufAppend(
                         all_out,
@@ -2663,6 +2819,9 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
         if leak_seen and not res.status.signaled and res.status.code == 23:
             res.status.code = bad_tests > 0 ? 1 : 0
         end
+    end
+    if fuzzing and input_saved:
+        _rmf := os.Remove(opt.test_fuzz_input)
     end
     out_text := str.BufStr(all_out)
     err_text := str.BufStr(all_err)
@@ -2826,7 +2985,11 @@ func run_worker():
                 cmd.Arg(fl)
             end
             flags.Free()
-            res := process.RunCommand(cmd, "", parent_timeout(g_rt_opt.timeout_ms))
+            mut limit := g_rt_opt.timeout_ms
+            if limit > 0 and str.Len(g_rt_opt.test_fuzz) > 0:
+                limit += (fuzz_time_ns(g_rt_opt) / 1000000) as int
+            end
+            res := process.RunCommand(cmd, "", parent_timeout(limit))
             cmd.Free()
             rep := read_report(report)
             mut status := rep.status
@@ -3403,7 +3566,7 @@ func split_line_ref(given: str, path &: str, line &: int): bool:
     ret line > 0
 end
 
-func test_at_line(path: str, line: int): str:
+func test_at_line(path: str, line: int, bench &: bool): str:
     mut tf := TestFile {}
     if not discover_tests(path, tf):
         ret ""
@@ -3415,6 +3578,7 @@ func test_at_line(path: str, line: int): str:
     end
     each b in tf.benches:
         if line >= b.line and line <= b.end_line:
+            bench = true
             ret b.name
         end
     end
@@ -3699,7 +3863,9 @@ func run_test_files(
     thread.JoinAll(threads)
     threads.Free()
     teamcity := str.Equals(opt.test_format, "teamcity")
-    quiet := not teamcity and not opt.test_verbose and not opt.test_bench
+    quiet := not teamcity and not opt.test_verbose and not opt.test_bench and str.Len(
+        opt.test_fuzz
+    ) == 0
     mut counts := Vector {} as Vector<int>
     defer counts.Free()
     counts.Push(0)
@@ -3784,7 +3950,7 @@ func run_test_files(
     if str.Len(opt.test_report) > 0:
         write_aggregate_report(opt, g_rt_paths, g_rt_results)
     end
-    if not opt.test_bench and not dev_stopped():
+    if not opt.test_bench and str.Len(opt.test_fuzz) == 0 and not dev_stopped():
         write_rerun_state(g_rt_paths, g_rt_results)
     end
     if opt.test_cover:
@@ -3857,6 +4023,54 @@ func run_test_files(
     ret failed > 0 ? 1 : 0
 end
 
+func pick_fuzz_target(opt &: Dr, files &: Vector<str>): int:
+    mut hit_files := Vector {} as Vector<str>
+    defer hit_files.Free()
+    mut hit_names := Vector {} as Vector<str>
+    defer hit_names.Free()
+    each fp in files:
+        mut tf := TestFile {}
+        if discover_tests(fp, tf):
+            each f in tf.fns:
+                if f.fuzz and test_selected(f.name, opt.test_fuzz, ""):
+                    hit_files.Push(fp)
+                    hit_names.Push(f.name)
+                end
+            end
+        end
+    end
+    if hit_names.Len() == 0:
+        io.EPrintln(
+            co.Format1(i18.Tr("salam test: no fuzz function matches --fuzz=%s"), co.ArgStr(opt.test_fuzz))
+        )
+        ret 1
+    end
+    if hit_names.Len() > 1:
+        mut b := str.NewBuilder()
+        defer str.BufFree(b)
+        repeat hit_names.Len() in i:
+            if i > 0:
+                str.BufAppend(b, ", ")
+            end
+            str.BufAppend(b, hit_files.Get(i) + ": " + hit_names.Get(i))
+        end
+        io.EPrintln(
+            co.Format3(
+                i18.Tr("salam test: --fuzz=%s matches %d fuzz functions (%s); name one of them"),
+                co.ArgStr(opt.test_fuzz),
+                co.ArgInt(hit_names.Len() as i64),
+                co.ArgStr(str.BufStr(b))
+            )
+        )
+        ret 2
+    end
+    opt.test_fuzz = hit_names.Get(0).Copy()
+    only := hit_files.Get(0).Copy()
+    files.Clear()
+    files.Push(only)
+    ret 0
+end
+
 pub func TestOne(opt &: Dr): int:
     path := opt.input
     mut tf := TestFile {}
@@ -3912,6 +4126,39 @@ pub func TestOne(opt &: Dr): int:
         tf.others = tf.fns
         tf.fns = tf.benches
         tf.bench = true
+        ret run_unit_file(opt, path, tf, ex)
+    end
+    if str.Len(opt.test_fuzz) > 0:
+        mut target := Vector {} as Vector<TestFn>
+        mut rest := Vector {} as Vector<TestFn>
+        each f in tf.fns:
+            if f.fuzz and str.Equals(f.name, opt.test_fuzz):
+                target.Push(f)
+            else:
+                rest.Push(f)
+            end
+        end
+        each bf in tf.benches:
+            rest.Push(bf)
+        end
+        if target.Len() == 0:
+            write_report(opt, "nomatch", 0, 0, 0, "no fuzz function")
+            ret 0
+        end
+        if tf.has_main and not inline_ok:
+            io.EPrintln(
+                co.Format1(
+                    i18.Tr(
+                        "salam test: %s is run as a program with a golden file, so its fuzz functions cannot run"
+                    ),
+                    co.ArgStr(path)
+                )
+            )
+            write_report(opt, "fail", 0, 0, 1, "a fuzz function in a program with a golden file")
+            ret 2
+        end
+        tf.fns = target
+        tf.others = rest
         ret run_unit_file(opt, path, tf, ex)
     end
     tf.others = tf.benches
@@ -4049,7 +4296,11 @@ pub func Test(opt0 &: Dr): int:
         else os.Exists(r):
             raw.Push(r)
         else split_line_ref(r, ref_path, ref_line) and os.Exists(ref_path):
-            name := test_at_line(ref_path, ref_line)
+            mut in_bench := false
+            name := test_at_line(ref_path, ref_line, in_bench)
+            if in_bench:
+                opt.test_bench = true
+            end
             if str.Len(name) == 0:
                 io.EPrintln(
                     co.Format2(
@@ -4084,6 +4335,32 @@ pub func Test(opt0 &: Dr): int:
     if opt.test_cover and opt.test_bench:
         io.EPrintln(i18.Tr("salam test: --cover and --bench cannot be combined"))
         ret 2
+    end
+    if str.Len(opt.test_fuzz) > 0:
+        mut clash := ""
+        if opt.test_bench:
+            clash = "--bench"
+        else opt.test_cover:
+            clash = "--cover"
+        else opt.test_leaks:
+            clash = "--leaks"
+        else opt.test_count > 1:
+            clash = "--count"
+        else opt.test_shuffle:
+            clash = "--shuffle"
+        else opt.test_watch:
+            clash = "--watch"
+        else opt.test_update:
+            clash = "--update"
+        else opt.test_rerun:
+            clash = "--rerun-failed"
+        end
+        if str.Len(clash) > 0:
+            io.EPrintln(
+                co.Format1(i18.Tr("salam test: --fuzz cannot be combined with %s"), co.ArgStr(clash))
+            )
+            ret 2
+        end
     end
     mut picked := Vector {} as Vector<str>
     defer picked.Free()
@@ -4132,6 +4409,12 @@ pub func Test(opt0 &: Dr): int:
             println f
         end
         ret 0
+    end
+    if str.Len(opt.test_fuzz) > 0:
+        rcf := pick_fuzz_target(opt, files)
+        if rcf != 0:
+            ret rcf
+        end
     end
     if files.Len() == 0 and not opt.test_watch:
         println i18.Tr("salam test: no *_test.salam or *.test.salam files found")

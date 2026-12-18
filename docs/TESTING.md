@@ -500,9 +500,18 @@ did not open, a value that the next steps index into).
 
 `AssertThrows`, `AssertThrowsCode` and `AssertNoThrow` take a lambda declared
 `throw` (or one with no `throw`, which never throws) and an optional label.
-The lambda runs once; the test goes on either way. A `Require` or `Fatal` that
-fails inside the lambda has already reported its failure, so it counts neither
-as the expected error nor as an unexpected one, and only the lambda stops.
+The lambda runs once; the test goes on either way.
+
+`Require`, `Fatal` and `Skip` inside that lambda stop only the lambda, not the
+test around it:
+
+- A `Require` or `Fatal` that fails there has already reported its failure. It
+  counts neither as the expected error nor as an unexpected one, and the test
+  still fails.
+- `Skip` there also counts as neither. The lines after the assertion still run,
+  and the test ends as skipped unless something in it fails.
+
+To stop the whole test, call them outside the lambda.
 
 ```salam fragment
 func test_parse_errors():
@@ -770,7 +779,7 @@ A missing file fails the test with a hint to run with `--update`.
 | `testing.GenChar()`, `GenFaChar()` | one character as a `str`: printable ASCII from the `GenStr` set, or a Persian letter |
 | `testing.GenText(maxlen)` | a string of at most `maxlen` characters mixing ASCII, Persian letters and digits, ZWNJ, punctuation, other scripts and emoji |
 | `testing.GenF64(lo, hi)` | a float in `lo..hi` (`hi` excluded) |
-| `testing.GenPick(v)` | one item of a non-empty `Vector<T>` |
+| `testing.GenPick(v)` | one item of a `Vector<T>`, which must not be empty: an empty one stops the program with an index out of range |
 | `testing.GenInts(maxlen, lo, hi)` | a `Vector<int>` of at most `maxlen` numbers; the caller frees it |
 | `testing.Property(name, runs, prop)` | call `prop(case)` `runs` times, each time with a fresh seed derived from a base seed; the first `false` fails the test and names the case |
 | `testing.PropertyInt(name, runs, lo, hi, prop)` | call `prop(x)` with numbers in `lo..hi`; a failing number is shrunk toward the value of the range nearest 0 |

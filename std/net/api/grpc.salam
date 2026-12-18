@@ -31,6 +31,8 @@ mut _gsrv := grpc.Server {}
 
 mut _grunning := false
 
+mut _no_mems := Vector {} as Vector<_Mem>
+
 func _pb_err(what: str): Error:
     ret Error.New(ErrorKind.Syntax, what)
 end
@@ -70,9 +72,11 @@ end
 
 func _scalar_json(kind: int, r &: compress.ByteReader, b &: str.StringBuilder) throw:
     if kind == _PK_STRING:
-        s := try protobuf.ReadLenPrefixedStr(r)
+        sub := try _sub_reader(r)
+        s := _up_copy(sub.data, sub.len)
+        defer mem.Free(s as void*)
+        if s.Len() != sub.len: throw _pb_err("a string holds a zero byte") end
         _jstr(b, s)
-        mem.Free(s as void*)
         ret
     end
     if kind == _PK_BYTES:
@@ -132,14 +136,14 @@ func _scalar_json(kind: int, r &: compress.ByteReader, b &: str.StringBuilder) t
     end
 end
 
-func _zero_json(sc: _PSchema, f: _PField, b &: str.StringBuilder, depth: int) throw:
+func _zero_json(sc: _PSchema, f: _PField, b &: str.StringBuilder, depth: int, left &: i64) throw:
     if f.kind == _PK_MAP:
         str.BufAppend(b, "{}")
     else f.repeated:
         str.BufAppend(b, "[]")
     else f.kind == _PK_MSG:
         mut empty := compress.NewByteReader(null, 0)
-        try _pb_json(sc, f.msg, empty, b, depth + 1)
+        try _pb_json(sc, f.msg, empty, b, depth + 1, left, _no_mems)
     else f.kind == _PK_STRING or f.kind == _PK_BYTES:
         str.BufAppend(b, "\"\"")
     else f.kind == _PK_BOOL:
@@ -149,7 +153,7 @@ func _zero_json(sc: _PSchema, f: _PField, b &: str.StringBuilder, depth: int) th
     end
 end
 
-func _map_entry_json(sc: _PSchema, f: _PField, r &: compress.ByteReader, b &: str.StringBuilder, depth: int) throw:
+func _map_entry_json(sc: _PSchema, f: _PField, r &: compress.ByteReader, b &: str.StringBuilder, depth: int, left &: i64) throw:
     mut sub := try _sub_reader(r)
     mut key := str.NewBuilder()
     defer str.BufFree(key)
@@ -169,7 +173,7 @@ func _map_entry_json(sc: _PSchema, f: _PField, r &: compress.ByteReader, b &: st
             str.BufReset(val)
             if f.val_kind == _PK_MSG:
                 mut inner := try _sub_reader(sub)
-                try _pb_json(sc, f.val_msg, inner, val, depth + 1)
+                try _pb_json(sc, f.val_msg, inner, val, depth + 1, left, _no_mems)
             else:
                 try _scalar_json(f.val_kind, sub, val)
             end
@@ -193,11 +197,19 @@ func _map_entry_json(sc: _PSchema, f: _PField, r &: compress.ByteReader, b &: st
         str.BufAppend(b, vt)
         mem.Free(vt as void*)
     else:
-        try _zero_json(sc, _PField { kind = f.val_kind, msg = f.val_msg }, b, depth)
+        try _zero_json(sc, _PField { kind = f.val_kind, msg = f.val_msg }, b, depth, left)
     end
 end
 
-func _pb_json(sc: _PSchema, mi: int, r &: compress.ByteReader, b &: str.StringBuilder, depth: int) throw:
+func _keep_text(texts &: Vector<str>, owners &: Vector<int>, b &: str.StringBuilder, fi: int, left &: i64) throw:
+    t := str.BufStr(b)
+    texts.Push(t)
+    owners.Push(fi)
+    left -= (t.Len() + 16) as i64
+    if left < 0: throw _pb_err("the message is too large") end
+end
+
+func _pb_json(sc: _PSchema, mi: int, r &: compress.ByteReader, b &: str.StringBuilder, depth: int, left &: i64, known: Vector<_Mem>) throw:
     if depth > _MAX_PB_DEPTH: throw _pb_err("messages are nested too deep") end
     m := sc.msgs.Get(mi)
     mut texts := Vector {} as Vector<str>
@@ -219,30 +231,26 @@ func _pb_json(sc: _PSchema, mi: int, r &: compress.ByteReader, b &: str.StringBu
         if f.kind == _PK_MAP:
             if wt != protobuf.WT_LEN: throw _pb_err("a map entry has the wrong wire type") end
             str.BufReset(one)
-            try _map_entry_json(sc, f, r, one, depth)
-            texts.Push(str.BufStr(one))
-            owners.Push(fi)
+            try _map_entry_json(sc, f, r, one, depth, left)
+            try _keep_text(texts, owners, one, fi, left)
         else f.kind == _PK_MSG:
             if wt != protobuf.WT_LEN: throw _pb_err("a message field has the wrong wire type") end
             mut sub := try _sub_reader(r)
             str.BufReset(one)
-            try _pb_json(sc, f.msg, sub, one, depth + 1)
-            texts.Push(str.BufStr(one))
-            owners.Push(fi)
+            try _pb_json(sc, f.msg, sub, one, depth + 1, left, _no_mems)
+            try _keep_text(texts, owners, one, fi, left)
         else wt == protobuf.WT_LEN and _is_packable(f.kind):
             mut sub := try _sub_reader(r)
             until compress.RdLeft(sub) > 0:
                 str.BufReset(one)
                 try _scalar_json(f.kind, sub, one)
-                texts.Push(str.BufStr(one))
-                owners.Push(fi)
+                try _keep_text(texts, owners, one, fi, left)
             end
         else:
             if wt != _wire_of(f.kind): throw _pb_err("a field has the wrong wire type") end
             str.BufReset(one)
             try _scalar_json(f.kind, r, one)
-            texts.Push(str.BufStr(one))
-            owners.Push(fi)
+            try _keep_text(texts, owners, one, fi, left)
         end
     end
     str.BufAppendChar(b, 123)
@@ -257,12 +265,12 @@ func _pb_json(sc: _PSchema, mi: int, r &: compress.ByteReader, b &: str.StringBu
                 last = k
             end
         end
-        if count == 0 and f.optional: continue end
+        if count == 0 and (f.optional or _taken(known, f.name)): continue end
         if not first: str.BufAppendChar(b, 44) end
         first = false
         _jkey(b, f.name)
         if count == 0:
-            try _zero_json(sc, f, b, depth)
+            try _zero_json(sc, f, b, depth, left)
         else f.kind == _PK_MAP or f.repeated:
             if f.kind == _PK_MAP: str.BufAppendChar(b, 123) else: str.BufAppendChar(b, 91) end
             mut n := 0
@@ -410,6 +418,24 @@ func _put_value(sc: _PSchema, kind: int, msg: int, out &: compress.ByteBuf, num:
     try _put_scalar(out, kind, num, true, s, a, e, skip_zero)
 end
 
+func _has_field(m: _PMsg, key: str): bool:
+    each fd in m.fields:
+        if _key_matches(key, fd.name): ret true end
+    end
+    ret false
+end
+
+func _add_embeds(m: _PMsg, s: str, n: int, mems &: Vector<_Mem>) throw:
+    mut k := 0
+    until k < mems.Len():
+        mv := mems.Get(k)
+        if _byte(s, mv.a) == 123 and not _has_field(m, mv.key):
+            if _members(s, n, mv.a, mems) < 0: throw _pb_err("the JSON text is not valid") end
+        end
+        k++
+    end
+end
+
 func _json_pb(sc: _PSchema, mi: int, s: str, n: int, p: int, out &: compress.ByteBuf, depth: int) throw:
     if depth > _MAX_PB_DEPTH: throw _pb_err("messages are nested too deep") end
     if p >= n or _byte(s, p) != 123: throw _pb_err("a message must be a JSON object") end
@@ -417,10 +443,12 @@ func _json_pb(sc: _PSchema, mi: int, s: str, n: int, p: int, out &: compress.Byt
     mut mems := Vector {} as Vector<_Mem>
     defer _free_mems(mems)
     if _members(s, n, p, mems) < 0: throw _pb_err("the JSON text is not valid") end
+    top := mems.Len()
+    try _add_embeds(m, s, n, mems)
     each fd in m.fields:
         mut at := -1
         repeat mems.Len() in k:
-            if _key_matches(mems.Get(k).key, fd.name): at = k end
+            if (k < top or at < 0) and _key_matches(mems.Get(k).key, fd.name): at = k end
         end
         if at < 0: continue end
         mv := mems.Get(at)
@@ -464,6 +492,68 @@ func _json_pb(sc: _PSchema, mi: int, s: str, n: int, p: int, out &: compress.Byt
             try _put_value(sc, fd.kind, fd.msg, out, fd.num, s, mv.a, mv.b, not fd.optional, depth)
         end
     end
+end
+
+func _pb_budget(): i64:
+    ret (_body_limit as i64) * 16 + 16384
+end
+
+func _proto_route(c: _Call*): int:
+    if not _gproto_set: ret -1 end
+    repeat _gproto.routes.Len() in i:
+        t := _gproto.routes.Get(i)
+        if t.method == c.method and t.path == c.pattern: ret i end
+    end
+    ret -1
+end
+
+func _from_proto(c: _Call*, p: void*, n: int, known: Vector<_Mem>, text &: str): str:
+    ri := _proto_route(c)
+    if ri < 0: ret "unsupported_media_type" end
+    mi := _gproto.routes.Get(ri).in_msg
+    if mi < 0: ret "unsupported_media_type" end
+    mut r := compress.NewByteReader(p, n)
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut left := _pb_budget()
+    mut bad := false
+    try:
+        _pb_json(_gproto, mi, r, b, 0, left, known)
+    catch _e:
+        bad = true
+    end
+    if left < 0: ret "body_too_large" end
+    if bad: ret "malformed_body" end
+    text = _own(c, str.BufStr(b))
+    ret ""
+end
+
+func _to_proto(c: _Call*, raw: str, out &: compress.ByteBuf): str:
+    ri := _proto_route(c)
+    if ri < 0: ret "not_acceptable" end
+    mi := _gproto.routes.Get(ri).out_msg
+    if mi < 0: ret "not_acceptable" end
+    n := raw.Len()
+    p := _ws(raw, n, 0)
+    if p >= n or _raw_is_lit(raw, p, n, "null"): ret "" end
+    c0 := _byte(raw, p)
+    mut text := ""
+    if c0 == 123:
+        text = str.Clone(raw)
+    else c0 == 91:
+        text = "{\"items\":" + raw + "}"
+    else:
+        text = "{\"value\":" + raw + "}"
+    end
+    defer mem.Free(text as void*)
+    mut failed := false
+    try:
+        _json_pb(_gproto, mi, text, text.Len(), _ws(text, text.Len(), 0), out, 0)
+    catch _e:
+        failed = true
+    end
+    if failed: ret "internal" end
+    ret ""
 end
 
 func _any(out &: compress.ByteBuf, type_name: str, inner: compress.ByteBuf):
@@ -531,11 +621,23 @@ func _rpc_path(sc: _PSchema, r: _PRpc): str:
     ret "/" + sc.package + "." + r.service + "/" + r.method
 end
 
+func _rpc_ascii_path(sc: _PSchema, r: _PRpc): str:
+    pkg := _ascii_package(sc.package)
+    defer mem.Free(pkg as void*)
+    svc := _ascii_name(r.service)
+    defer mem.Free(svc as void*)
+    m := _ascii_name(r.method)
+    defer mem.Free(m as void*)
+    ret _rpc_path(_PSchema { package = pkg }, _PRpc { service = svc, method = m })
+end
+
 func _find_rpc(path: str): int:
     repeat _gproto.rpcs.Len() in i:
         p := _rpc_path(_gproto, _gproto.rpcs.Get(i))
-        hit := p == path
+        q := _rpc_ascii_path(_gproto, _gproto.rpcs.Get(i))
+        hit := p == path or q == path
         mem.Free(p as void*)
+        mem.Free(q as void*)
         if hit: ret i end
     end
     ret -1
@@ -592,8 +694,9 @@ func _grpc_entry(slot: i64):
     mut b := str.NewBuilder()
     defer str.BufFree(b)
     mut bad := false
+    mut left := _pb_budget()
     try:
-        _pb_json(_gproto, rc.in_msg, r, b, 0)
+        _pb_json(_gproto, rc.in_msg, r, b, 0, left, _no_mems)
     catch _e:
         bad = true
     end
@@ -652,7 +755,8 @@ pub func ProtoToJson(schema: str, message: str, data: compress.ByteBuf): str thr
     mut r := compress.ReaderFromBuf(data)
     mut b := str.NewBuilder()
     defer str.BufFree(b)
-    try _pb_json(sc, mi, r, b, 0)
+    mut left := 2147483647 as i64
+    try _pb_json(sc, mi, r, b, 0, left, _no_mems)
     ret str.BufStr(b)
 end
 
@@ -697,8 +801,10 @@ pub func UseProto(schema: str): str:
     each r in sc.rpcs:
         p := _rpc_path(sc, r)
         grpc.RegisterMethod(p, _grpc_entry)
+        q := _rpc_ascii_path(sc, r)
+        if p == q: mem.Free(q as void*) else: grpc.RegisterMethod(q, _grpc_entry) end
     end
-    grpc.RegisterFallback(_grpc_entry)
+    if sc.rpcs.Len() > 0: grpc.RegisterFallback(_grpc_entry) end
     ret ""
 end
 

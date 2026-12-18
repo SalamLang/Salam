@@ -218,7 +218,7 @@ after the program:
 | `name.linux.out`, `name.linux.x64.out` | Used instead of `name.out` on that OS (`linux`, `mac`, `windows`) or OS and architecture (`x64`, `arm64`, `x86`, `arm`) |
 | `name.err` | The exact standard error; with it, `name.out` holds standard output only |
 | `name.in` | Fed to the program as standard input |
-| `name.exit` | The exit code the program must end with; 0 without this file |
+| `name.exit` | The exit code the program must end with; 0 without this file, and 128 plus the number for a signal (134 for an abort) |
 | `name.timeout` | Deadline in seconds, when there is no `TIMEOUT` directive |
 | `name.network`, `name.interactive` | Skip the test unless `SALAM_TEST_NETWORK=1` or `SALAM_TEST_INTERACTIVE=1` |
 | `name.posix` | Skip the test on Windows |

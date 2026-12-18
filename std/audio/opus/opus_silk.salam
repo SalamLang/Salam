@@ -1,0 +1,286 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package opus
+
+struct _Silk:
+    pub mid: _Voice = _Voice {}
+    pub side: _Voice = _Voice {}
+    pub frame: _Frame = _Frame {}
+    pub api_channels: int = 0
+    pub channels: int = 0
+    pub mid_only: bool = false
+    pub pred0: int = 0
+    pub pred1: int = 0
+    pub tail: int* = null
+    pub x1: int* = null
+    pub x2: int* = null
+    pub tmp: int* = null
+    pub next0: int = 0
+    pub next1: int = 0
+end
+
+func _silk_reset(s &: _Silk):
+    _voice_reset(s.mid)
+    _voice_reset(s.side)
+    s.mid_only = false
+    s.pred0 = 0
+    s.pred1 = 0
+    _zero(s.tail, 0, 4)
+end
+
+func _silk_init(s &: _Silk):
+    _voice_alloc(s.mid)
+    _voice_alloc(s.side)
+    _frame_alloc(s.frame)
+    s.tail = _ints(4)
+    s.x1 = _ints(322)
+    s.x2 = _ints(322)
+    s.tmp = _ints(960)
+    _silk_reset(s)
+end
+
+func _silk_free(s &: _Silk):
+    _voice_free(s.mid)
+    _voice_free(s.side)
+    _frame_free(s.frame)
+    _release_ints(s.tail)
+    _release_ints(s.x1)
+    _release_ints(s.x2)
+    _release_ints(s.tmp)
+end
+
+func _silk_pred(s &: _Silk, ec &: _RangeCoder):
+    joint := _ec_icdf(ec, _STEREO_ICDF, 0, 8)
+    a0 := _ec_icdf(ec, _UNIFORM3, 0, 8) + 3 * (joint / 5)
+    a1 := _ec_icdf(ec, _UNIFORM5, 0, 8)
+    b0 := _ec_icdf(ec, _UNIFORM3, 0, 8) + 3 * (joint % 5)
+    b1 := _ec_icdf(ec, _UNIFORM5, 0, 8)
+    p := _STEREO_PRED[a0] + _mulwb(_STEREO_PRED[a0 + 1] - _STEREO_PRED[a0], 6554) * (2 * a1 + 1)
+    q := _STEREO_PRED[b0] + _mulwb(_STEREO_PRED[b0 + 1] - _STEREO_PRED[b0], 6554) * (2 * b1 + 1)
+    s.next0 = p - q
+    s.next1 = q
+end
+
+func _silk_frames(v &: _Voice, ms: int, fs: int, api: int):
+    v.frames = ms == 40 ? 2 : (ms == 60 ? 3 : 1)
+    v.subframes = ms == 10 ? 2 : 4
+    _voice_rate(v, fs, api)
+end
+
+func _silk_vad(v &: _Voice, ec &: _RangeCoder):
+    repeat v.frames in i:
+        v.vad[i] = _ec_bit(ec, 1) ? 1 : 0
+    end
+    v.has_lbrr = _ec_bit(ec, 1)
+end
+
+func _silk_lbrr(v &: _Voice, ec &: _RangeCoder):
+    _zero(v.lbrr, 0, 3)
+    if not v.has_lbrr:
+        ret
+    end
+    if v.frames == 1:
+        v.lbrr[0] = 1
+        ret
+    end
+    flags := (v.frames == 2 ? _ec_icdf(ec, _LBRR2_ICDF, 0, 8) : _ec_icdf(ec, _LBRR3_ICDF, 0, 8)) + 1
+    repeat v.frames in i:
+        v.lbrr[i] = (flags >> i) & 1
+    end
+end
+
+func _silk_skip(v &: _Voice, f &: _Frame, ec &: _RangeCoder, i: int):
+    linked := i > 0 and v.lbrr[i - 1] != 0
+    _voice_indices(v, f, ec, true, linked, not linked)
+    _voice_pulses(f, ec, v.kind, v.offset, v.frame)
+end
+
+func _silk_header(s &: _Silk, ec &: _RangeCoder, channels: int, skip: bool):
+    _silk_vad(s.mid, ec)
+    if channels == 2:
+        _silk_vad(s.side, ec)
+    end
+    _silk_lbrr(s.mid, ec)
+    if channels == 2:
+        _silk_lbrr(s.side, ec)
+    end
+    if not skip:
+        ret
+    end
+    repeat s.mid.frames in i:
+        if s.mid.lbrr[i] != 0:
+            if channels == 2:
+                _silk_pred(s, ec)
+                if s.side.lbrr[i] == 0:
+                    _ec_icdf(ec, _MID_ICDF, 0, 8)
+                end
+            end
+            _silk_skip(s.mid, s.frame, ec, i)
+        end
+        if channels == 2 and s.side.lbrr[i] != 0:
+            _silk_skip(s.side, s.frame, ec, i)
+        end
+    end
+end
+
+func _silk_unmix(s &: _Silk, n: int, fs: int):
+    a := s.x1
+    b := s.x2
+    a[0] = s.tail[0]
+    a[1] = s.tail[1]
+    b[0] = s.tail[2]
+    b[1] = s.tail[3]
+    s.tail[0] = a[n]
+    s.tail[1] = a[n + 1]
+    s.tail[2] = b[n]
+    s.tail[3] = b[n + 1]
+    ramp := 8 * fs
+    scale := 65536 / ramp
+    d0 := _round_shift(_short(s.next0 - s.pred0) * scale, 16)
+    d1 := _round_shift(_short(s.next1 - s.pred1) * scale, 16)
+    mut p0 := s.pred0
+    mut p1 := s.pred1
+    repeat n in i:
+        if i < ramp:
+            p0 += d0
+            p1 += d1
+        else:
+            p0 = s.next0
+            p1 = s.next1
+        end
+        mid := (a[i] + a[i + 2] + (a[i + 1] << 1)) << 9
+        mut v := _macwb(b[i + 1] << 8, mid, p0)
+        v = _macwb(v, a[i + 1] << 11, p1)
+        b[i + 1] = _sat16(_round_shift(v, 8))
+    end
+    s.pred0 = s.next0
+    s.pred1 = s.next1
+    repeat n in i:
+        l := a[i + 1] + b[i + 1]
+        r := a[i + 1] - b[i + 1]
+        a[i + 1] = _sat16(l)
+        b[i + 1] = _sat16(r)
+    end
+end
+
+func _silk_output(s &: _Silk, r &: _Resampler, src: int*, n: int, out: int*, dst: int, count: int):
+    _resample(r, s.tmp, 0, src, 1, n)
+    repeat count in i:
+        out[dst + s.api_channels * i] = s.tmp[i]
+    end
+end
+
+func _silk_decode(s &: _Silk, ec &: _RangeCoder, lost: int, first: bool, channels: int, api_channels: int, fs: int, ms: int, api: int, out: int*, dst: int): int:
+    if first:
+        s.mid.decoded = 0
+        s.side.decoded = 0
+    end
+    if channels > s.channels:
+        _voice_reset(s.side)
+    end
+    was_stereo := channels == 1 and s.channels == 2 and s.mid.fs == fs
+    if s.mid.decoded == 0:
+        _silk_frames(s.mid, ms, fs, api)
+        if channels == 2:
+            _silk_frames(s.side, ms, fs, api)
+        end
+    end
+    if api_channels == 2 and channels == 2 and (s.api_channels == 1 or s.channels == 1):
+        s.pred0 = 0
+        s.pred1 = 0
+        s.tail[2] = 0
+        s.tail[3] = 0
+        _resampler_clone(s.side.rs, s.mid.rs)
+    end
+    s.api_channels = api_channels
+    s.channels = channels
+    index := s.mid.decoded
+    if lost != 1 and index == 0:
+        _silk_header(s, ec, channels, lost == 0)
+    end
+    mut only := false
+    s.next0 = s.pred0
+    s.next1 = s.pred1
+    if channels == 2 and (lost == 0 or (lost == 2 and s.mid.lbrr[index] != 0)):
+        _silk_pred(s, ec)
+        idle := lost == 0 ? s.side.vad[index] == 0 : s.side.lbrr[index] == 0
+        if idle:
+            only = _ec_icdf(ec, _MID_ICDF, 0, 8) != 0
+        end
+    end
+    if channels == 2 and not only and s.mid_only:
+        _voice_quiet(s.side)
+    end
+    mut has_side := not only
+    if lost != 0:
+        has_side = not s.mid_only or (channels == 2 and lost == 2 and s.side.lbrr[s.side.decoded] != 0)
+    end
+    mid_here := lost == 0 or (lost == 2 and s.mid.lbrr[index] != 0)
+    mut coding := 2
+    if index == 0:
+        coding = 0
+    else lost == 2 and s.mid.lbrr[index - 1] == 0:
+        coding = 0
+    end
+    _voice_frame(s.mid, s.frame, ec, mid_here, lost == 2, coding, s.x1, 2)
+    n := s.mid.frame
+    if channels == 2:
+        if has_side:
+            side_here := lost == 0 or (lost == 2 and s.side.lbrr[s.side.decoded] != 0)
+            coding = 2
+            if index == 0:
+                coding = 0
+            else lost == 2:
+                coding = s.side.lbrr[index - 1] != 0 ? 2 : 0
+            else s.mid_only:
+                coding = 1
+            end
+            _voice_frame(s.side, s.frame, ec, side_here, lost == 2, coding, s.x2, 2)
+        else:
+            _zero(s.x2, 2, n)
+        end
+        s.side.decoded++
+    end
+    s.mid.decoded++
+    if api_channels == 2 and channels == 2:
+        _silk_unmix(s, n, fs)
+    else:
+        s.x1[0] = s.tail[0]
+        s.x1[1] = s.tail[1]
+        s.tail[0] = s.x1[n]
+        s.tail[1] = s.x1[n + 1]
+    end
+    count := n * (api / 1000) / fs
+    _silk_output(s, s.mid.rs, s.x1, n, out, dst, count)
+    if api_channels == 2:
+        if channels == 2:
+            _silk_output(s, s.side.rs, s.x2, n, out, dst + 1, count)
+        else was_stereo:
+            _silk_output(s, s.side.rs, s.x1, n, out, dst + 1, count)
+        else:
+            repeat count in i:
+                out[dst + 2 * i + 1] = out[dst + 2 * i]
+            end
+        end
+    end
+    if lost == 1:
+        s.mid.last_gain = 10
+        if channels == 2:
+            s.side.last_gain = 10
+        end
+    else:
+        s.mid_only = only
+    end
+    ret count
+end

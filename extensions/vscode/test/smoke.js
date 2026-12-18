@@ -54,12 +54,15 @@ fs.writeFileSync(
     '  const run = a.find((x) => x.startsWith("--run="));',
     "  const only = run ? run.slice(6, -1) : null;",
     '  const bench = a.includes("--bench");',
-    '  const names = bench ? ["bench_fast"] : ["test_ok", "test_bad", "\u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639"];',
+    '  const names = bench ? ["bench_fast"] : ["test_ok", "test_bad", "test_many", "test_apart", "\u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639"];',
     '  const tc = (s) => s.replace(/[|\x27\\[\\]]/g, (c) => "|" + c);',
     "  for (const n of names) {",
     '    if (only && only !== "^" + n) continue;',
     '    console.log("##teamcity[testStarted name=\x27" + tc(n) + "\x27]");',
-    '    if (n === "test_bad") console.log("##teamcity[testFailed name=\x27test_bad\x27 message=\x27ints differ: got |[4|] want 5\x27]");',
+    '    if (n === "test_bad") console.log("##teamcity[testFailed name=\x27test_bad\x27 message=\x27ints differ: got |[4|] want 5\x27 details=\x27\x27]");',
+    '    if (n === "test_many") console.log("##teamcity[testFailed name=\x27test_many\x27 message=\x27first: got |[1|]\x27 details=\x27a.salam:5: first: got |[1|]|na.salam:7: second\x27]");',
+    '    if (n === "test_apart") console.log("##teamcity[testFailed name=\x27test_apart\x27 message=\x27build failed\x27 details=\x27no such file\x27]");',
+    '    if (n === "\u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639") console.log("##teamcity[testFailed name=\x27" + tc(n) + "\x27 message=\x27old report\x27]");',
     '    console.log("##teamcity[testFinished name=\x27" + tc(n) + "\x27]");',
     "  }",
     "  process.exit(0);",
@@ -712,6 +715,18 @@ async function main() {
       "\u062a\u0627\u0628\u0639 \u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639():",
       "\u067e\u0627\u06cc\u0627\u0646",
       "",
+      "func test_many():",
+      "end",
+      "",
+      "func test_apart():",
+      "end",
+      "",
+      "\u062a\u0627\u0628\u0639 \u0622\u0632\u0645\u0648\u0646\u06af\u0631():",
+      "\u067e\u0627\u06cc\u0627\u0646",
+      "",
+      "\u062a\u0627\u0628\u0639 \u0645\u062d\u06a9\u0645 \u06a9\u0646():",
+      "\u067e\u0627\u06cc\u0627\u0646",
+      "",
       "func main:",
       "end",
     ].join("\n");
@@ -734,6 +749,8 @@ async function main() {
       "test_bad@7",
       "bench_fast@17",
       "\u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639@20",
+      "test_many@23",
+      "test_apart@26",
     ]);
     await testCtl.profile.handler(
       { include: undefined, exclude: [] },
@@ -746,8 +763,10 @@ async function main() {
     assert.deepStrictEqual(testCtl.run.states, {
       test_ok: "passed",
       test_bad: "failed: ints differ: got [4] want 5",
+      test_many: "failed: a.salam:5: first: got [1]\na.salam:7: second",
+      test_apart: "failed: build failed\nno such file",
       bench_fast: "passed",
-      "\u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639": "passed",
+      "\u0622\u0632\u0645\u0648\u0646 \u062c\u0645\u0639": "failed: old report",
     });
     const runs = calls("test").map((a) => a.slice(1).join(" "));
     assert.deepStrictEqual(runs, [

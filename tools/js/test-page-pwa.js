@@ -1,5 +1,5 @@
 // Usage: node test-page-pwa.js DIR
-// DIR holds the folders one, two, off and plain written by
+// DIR holds the folders one, two, off, plain and split written by
 // tools/bash/test-page-pwa.sh.
 const fs = require("fs");
 const http = require("http");
@@ -63,6 +63,10 @@ function serve() {
     if (!fs.existsSync(file)) {
       status = 404;
       file = path.join(dir, "404.html");
+      if (!fs.existsSync(file) && !path.extname(name)) {
+        status = 200;
+        file = path.join(dir, "index.html");
+      }
       if (!fs.existsSync(file)) return res.writeHead(404).end();
     }
     res.writeHead(status, {
@@ -411,6 +415,56 @@ async function storage(browser, site) {
   await context.close();
 }
 
+async function split(browser, site) {
+  site.dir = "split";
+  const parts = fs
+    .readdirSync(path.join(root, "split"))
+    .filter((f) => /^index\.r\d+\.js$/.test(f));
+  const worker = fs.readFileSync(path.join(root, "split", "sw.js"), "utf8");
+  check("the page has route scripts", parts.length >= 3, parts.length);
+  check(
+    "the worker saves every route script",
+    parts.every((f) => worker.includes(JSON.stringify(f))),
+  );
+  const script = fs.readFileSync(path.join(root, "split", "index.js"), "utf8");
+  check(
+    "the page waits for its files",
+    script.includes("window.__salam_store.open("),
+  );
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const shows = (name) =>
+    page
+      .waitForFunction(
+        (n) =>
+          document.getElementById("add") &&
+          document.querySelector("h1").textContent.endsWith(" " + n),
+        name,
+        { timeout: 15000 },
+      )
+      .then(
+        () => true,
+        () => false,
+      );
+  await page.goto(site.base + "/p2");
+  check("a route with its own script opens", await shows("p2"));
+  const from = await page.evaluate(() =>
+    Array.from(document.querySelectorAll("script"), (s) =>
+      s.getAttribute("src"),
+    ).filter((src) => /index\.r\d+\.js/.test(src || "")),
+  );
+  check(
+    "route scripts load from the folder of the main script",
+    from.length > 0 && from.every((src) => src.startsWith(site.base + "/")),
+    from.join(" "),
+  );
+  await page.evaluate(() => navigator.serviceWorker.ready.then(() => true));
+  await context.setOffline(true);
+  await page.goto(site.base + "/p3");
+  check("a route not visited before opens offline", await shows("p3"));
+  await context.close();
+}
+
 (async () => {
   const site = await serve();
   const browser = await chromium.launch({ executablePath: browserPath() });
@@ -419,6 +473,7 @@ async function storage(browser, site) {
     await offlineOnly(browser, site);
     await installable(browser, site);
     await storage(browser, site);
+    await split(browser, site);
   } finally {
     await browser.close();
     site.close();

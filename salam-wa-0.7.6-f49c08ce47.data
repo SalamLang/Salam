@@ -15012,7 +15012,6 @@ import mem
 import compress
 import os
 extern:
-func fopen(path: str, mode: str): void*
 func fclose(fp: void*): int
 func fread(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
 func fwrite(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
@@ -15086,7 +15085,7 @@ end
 @fa "خواندن پرونده دودویی"
 pub func ReadBinaryFile(path: str, ok &: bool): compress.ByteBuf:
 ok = false
-fp := fopen(path, "rb")
+fp := compress.FileOpenRead(path)
 if fp == null:
 ret compress.NewByteBuf()
 end
@@ -15107,7 +15106,7 @@ end
 @en "WriteBinaryFile"
 @fa "نوشتن پرونده دودویی"
 pub func WriteBinaryFile(path: str, p: void*, n: int): bool:
-fp := fopen(path, "wb")
+fp := compress.FileOpenWrite(path)
 if fp == null:
 ret false
 end
@@ -81497,6 +81496,7 @@ func fwrite(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
 end
 if SALAM_OS_WINDOWS:
 extern:
+func salam_open(path: str, mode: str): File*
 func _fseeki64(fp: void*, off: i64, whence: int): int
 func _ftelli64(fp: void*): i64
 end
@@ -81609,15 +81609,22 @@ end
 end
 ret done
 end
+func _open_path(path: str, mode: str): void*:
+if SALAM_OS_WINDOWS:
+ret salam_open(path, mode) as void*
+else:
+ret fopen(path, mode)
+end
+end
 @en "FileOpenRead"
 @fa "بازکردن پرونده برای خواندن"
 pub func FileOpenRead(path: str): void*:
-ret fopen(path, "rb")
+ret _open_path(path, "rb")
 end
 @en "FileOpenWrite"
 @fa "بازکردن پرونده برای نوشتن"
 pub func FileOpenWrite(path: str): void*:
-ret fopen(path, "wb")
+ret _open_path(path, "wb")
 end
 @en "FileClose"
 @fa "بستن پرونده"
@@ -81715,7 +81722,7 @@ m[0].fps = mem.AllocateZeroed((n * 8) as u64) as void**
 m[0].starts = mem.AllocateZeroed(((n + 1) * 8) as u64) as i64*
 mut total := 0 as i64
 repeat n in i:
-fp := fopen(paths.Get(i), "rb")
+fp := _open_path(paths.Get(i), "rb")
 if fp == null:
 FileClose(m as void*)
 ret null
@@ -81737,7 +81744,7 @@ end
 @en "SinkOpen"
 @fa "بازکردن مقصد"
 pub func SinkOpen(path: str, cap: i64): FileSink:
-fp := fopen(path, "wb")
+fp := _open_path(path, "wb")
 ret FileSink { fp = fp, cap = cap, failed = fp == null }
 end
 @en "SinkCallback"
@@ -125333,6 +125340,11 @@ mut _lx_records := ""
 mut _lx_store := 0
 mut _lx_store_path := ""
 mut _lx_source := ""
+func _lx_drop(text: str):
+if text != "":
+mem.Free(text as void*)
+end
+end
 func _lx_live(): bool:
 if _lx_bus.IsOpen():
 ret true
@@ -125340,9 +125352,14 @@ end
 try:
 _lx_bus = try dbus.SessionBus()
 _lx_bus.timeout_ms = 5000
+rule := dbus.SignalRule(_PORTAL, "", _REQUEST, "Response")
+defer mem.Free(rule as void*)
+try _lx_bus.AddMatch(rule)
 _lx_bus.OnSignal(_REQUEST, "Response", (m: dbus.Message): _lx_response(m) end)
 ret true
-catch _e:
+catch e:
+e.Release()
+_lx_bus.Close()
 ret false
 end
 end
@@ -125351,9 +125368,12 @@ if not _lx_live():
 ret false
 end
 try:
-v := try _lx_bus.GetProperty(_PORTAL, _PORTAL_PATH, _CHOOSER, "version")
-ret v.IsInteger()
-catch _e:
+mut v := try _lx_bus.GetProperty(_PORTAL, _PORTAL_PATH, _CHOOSER, "version")
+found := v.IsInteger()
+dbus.FreeValue(v)
+ret found
+catch e:
+e.Release()
 ret false
 end
 end
@@ -125397,19 +125417,22 @@ mut inner := try results.Get("uris")
 if inner.Kind() == "v":
 inner = try inner.Inner()
 end
-each uri in inner.Strings():
+uris := inner.Strings()
+defer uris.Free()
+each uri in uris:
 out.Push(_lx_path(uri))
 end
 end
-catch _e:
-out.Clear()
+catch e:
+e.Release()
 end
 ret out
 end
 func _lx_code(m: dbus.Message): int:
 try:
 ret (try (try m.Arg(0)).Int()) as int
-catch _e:
+catch e:
+e.Release()
 ret 2
 end
 end
@@ -125423,16 +125446,20 @@ end
 record := p + "\x1f" + p + "\x1f" + mime.MimeType(p) + "\x1f" + fs.Size(p)
 all = i == 0 ? record : all + "\x1e" + record
 end
+_lx_drop(_lx_records)
 _lx_records = all
 ret paths.Len() > 0
 end
 func _lx_copy(source: str, target: str): bool:
 old := os.Exists(target)
 place := old ? os.RealPath(target) : str.Clone(target)
+defer _lx_drop(place)
 if old and place == os.RealPath(source):
 ret true
 end
-part := filepath.Dir(place) + "/.salam-" + os.Pid() + "-" + _lx_token + ".part"
+folder := filepath.Dir(place)
+defer _lx_drop(folder)
+part := folder + "/.salam-" + os.Pid() + "-" + _lx_token + ".part"
 if os.Exists(part):
 ret false
 end
@@ -125449,12 +125476,11 @@ ret ok
 end
 func _lx_response(m: dbus.Message):
 code := _lx_code(m)
-if _lx_pick == 1 and m.path == _lx_pick_path:
 paths := _lx_uris(m)
+if _lx_pick == 1 and m.path == _lx_pick_path:
 _lx_pick = code == 1 ? 3 : (code == 0 and _lx_take(paths) ? 2 : 5)
 _lx_news = true
 else _lx_store == 1 and m.path == _lx_store_path:
-paths := _lx_uris(m)
 if code == 1:
 _lx_store = 3
 else:
@@ -125463,13 +125489,18 @@ _lx_store = good and _lx_copy(_lx_source, paths[0]) ? 2 : 5
 end
 _lx_news = true
 end
+each p in paths:
+_lx_drop(p)
+end
+paths.Free()
 _lx_follow()
 end
 func _lx_due(): bool:
 _lx_news = false
 try:
 _n := try _lx_bus.Dispatch(0)
-catch _e:
+catch e:
+e.Release()
 _lx_bus.Close()
 if _lx_pick == 1:
 _lx_pick = 5
@@ -125518,20 +125549,24 @@ options.Put(dbus.String("current_name"), dbus.Variant(dbus.String(name)))
 end
 sender := str.Replace(_lx_bus.unique_name.Substr(1, _lx_bus.unique_name.Len() - 1), ".", "_")
 path := _PORTAL_PATH + "/request/" + sender + "/" + token
-try:
-try _lx_bus.AddMatch(dbus.SignalRule(_PORTAL, path, _REQUEST, "Response"))
 args := dbus.Values([dbus.String(""), dbus.String(title), options])
-_out := try _lx_bus.Call(_PORTAL, _PORTAL_PATH, _CHOOSER, member, args)
+defer dbus.FreeValues(args)
+try:
+dbus.FreeValues(try _lx_bus.Call(_PORTAL, _PORTAL_PATH, _CHOOSER, member, args))
 ret path
-catch _e:
+catch e:
+e.Release()
+_lx_drop(path)
 ret ""
 end
 end
 func _lx_close(path: str):
 try:
-_out := try _lx_bus.Call(_PORTAL, path, _REQUEST, "Close", Vector {} as Vector<dbus.Value>)
-catch _e:
-ret
+dbus.FreeValues(
+try _lx_bus.Call(_PORTAL, path, _REQUEST, "Close", Vector {} as Vector<dbus.Value>)
+)
+catch e:
+e.Release()
 end
 end
 func _os_supported(): bool:
@@ -125551,7 +125586,9 @@ ret os.Exists(path) and not os.IsDir(path)
 end
 func _os_open(types: str, multiple: bool, _media: bool): bool:
 path := _lx_ask("OpenFile", "", types, multiple, "")
+_lx_drop(_lx_records)
 _lx_records = ""
+_lx_drop(_lx_pick_path)
 _lx_pick_path = path
 _lx_pick = path == "" ? 5 : 1
 _lx_follow()
@@ -125565,7 +125602,9 @@ ret str.Clone(_lx_records)
 end
 func _os_save(path: str, name: str, _mime: str): bool:
 asked := _lx_ask("SaveFile", "", "", false, name)
+_lx_drop(_lx_source)
 _lx_source = str.Clone(path)
+_lx_drop(_lx_store_path)
 _lx_store_path = asked
 _lx_store = asked == "" ? 5 : 1
 _lx_follow()
@@ -125594,6 +125633,7 @@ if _lx_pick == 1:
 ret false
 end
 _lx_pick = 0
+_lx_drop(_lx_records)
 _lx_records = ""
 ret true
 end
@@ -346583,7 +346623,7 @@ const compress__ZSF_DEFAULT_WINDOW = 1073741824;
 compress__ZSF_CLAMP40
 const compress__ZSF_CLAMP = 2147000000;
 3
-46514
+46614
 __salz_ByteBuf73
 function __salz_ByteBuf() {
     return { data: null, len: 0, cap: 0 };
@@ -355176,6 +355216,11 @@ function compress__multi_read(m, off, dst, n) {
     }
     return done;
 }
+19
+compress__open_path86
+function compress__open_path(path, mode) {
+    return __salam_unsupported("fopen");
+}
 21
 compress_FileOpenRead82
 function compress_FileOpenRead(path) {
@@ -359298,10 +359343,10 @@ function archive__decap(cap) {
     return Number(BigInt.asIntN(32, cap));
 }
 22
-archive_ReadBinaryFile781
+archive_ReadBinaryFile780
 function archive_ReadBinaryFile(path, ok) {
     ok[0] = false;
-    let fp = __salam_unsupported("fopen");
+    let fp = compress_FileOpenRead(path);
     if (fp === null) {
         return compress_NewByteBuf();
     }
@@ -359322,7 +359367,7 @@ function archive_ReadBinaryFile(path, ok) {
 23
 archive_WriteBinaryFile325
 function archive_WriteBinaryFile(path, p, n) {
-    let fp = __salam_unsupported("fopen");
+    let fp = compress_FileOpenWrite(path);
     if (fp === null) {
         return false;
     }
@@ -512905,6 +512950,7 @@ import mem
 import os
 import str
 import time
+const _MAX_QUEUED := 1024
 @en "Address"
 @fa "نشانی"
 pub struct Address:
@@ -513203,6 +513249,10 @@ deadline := time.NowMillis() + (timeout_ms as i64)
 mut looked := false
 until true:
 mut m := try this._take()
+if m.kind == MessageKind.Invalid and m.serial != (0 as u32):
+FreeMessage(m)
+continue
+end
 if m.kind == MessageKind.Invalid:
 left := deadline - time.NowMillis()
 if left <= 0 and timeout_ms >= 0 and looked:
@@ -513222,6 +513272,11 @@ end
 MessageKind.Signal:
 if want_reply == (0 as u32):
 ret m
+end
+if this.queue.Len() >= _MAX_QUEUED:
+mut oldest := this.queue.Get(0)
+this.queue.RemoveAt(0)
+FreeMessage(oldest)
 end
 this.queue.Push(m)
 break
@@ -513253,8 +513308,9 @@ abstract := address.path == ""
 name := abstract ? address.abstract : address.path
 fd := _os_connect(name, abstract)
 if fd < 0:
+mark := abstract ? "@" : ""
 throw Error.New(
-ErrorKind.Unavailable, "cannot connect to " + (abstract ? "@" + name : name)
+ErrorKind.Unavailable, "cannot connect to " + mark + name
 ).OwnMessage().Wrap("dbus")
 end
 mut bus := Bus { fd = fd }
@@ -513262,9 +513318,9 @@ try:
 try bus._auth()
 out := try bus.Call(bus_name, bus_path, bus_name, "Hello", Vector {} as Vector<Value>)
 if out.Len() == 1 and out.Get(0).sig == "s":
-bus.unique_name = out.Get(0).s
+bus.unique_name = str.Clone(out.Get(0).s)
 end
-out.Free()
+FreeValues(out)
 if bus.unique_name == "":
 throw Error.New(ErrorKind.Unavailable, "the bus did not answer Hello").Wrap("dbus")
 end
@@ -513289,6 +513345,14 @@ this.queue = Vector {} as Vector<Message>
 this.rbuf.Free()
 this.rbuf = Vector {} as Vector<u8>
 this.rpos = 0
+if this.unique_name != "":
+mem.Free(this.unique_name as void*)
+this.unique_name = ""
+end
+if this.guid != "":
+mem.Free(this.guid as void*)
+this.guid = ""
+end
 end
 @en "Send"
 @fa "فرستادن"
@@ -513307,7 +513371,7 @@ serial := try this.Send(m)
 if m.NoReplyExpected():
 ret Message {}
 end
-reply := try this._incoming(timeout_ms, serial)
+mut reply := try this._incoming(timeout_ms, serial)
 if reply.kind == MessageKind.Invalid:
 throw Error.New(
 ErrorKind.Timeout, "no reply to " + m.iface + "." + m.member + " in time"
@@ -513318,9 +513382,14 @@ mut text := reply.error_name
 if reply.body.Len() > 0 and reply.body.Get(0).sig == "s":
 text = reply.body.Get(0).s
 end
-throw Error.New(_error_kind(reply.error_name), text).WithCode(reply.error_name).Wrap(
-"dbus"
-)
+kind := _error_kind(reply.error_name)
+mut code := _intern_read(reply.error_name, _MAX_READ_SIGS)
+if code == "":
+code = "org.freedesktop.DBus.Error.Failed"
+end
+shown := str.Clone(text)
+FreeMessage(reply)
+throw Error.New(kind, shown).OwnMessage().WithCode(code).Wrap("dbus")
 end
 ret reply
 end
@@ -513362,7 +513431,7 @@ args := _pair(Value { sig = "s", s = iface }, Value { sig = "s", s = name })
 defer args.Free()
 out := try this.Call(destination, path, properties_interface, "Get", args)
 if out.Len() != 1 or out.Get(0).sig != "v":
-throw _mismatch("variant reply", SignatureOf(out))
+throw _unexpected("variant reply", out)
 end
 inner := out.Get(0).items.Get(0)
 out.Get(0).items.Free()
@@ -513376,7 +513445,7 @@ args := _one(Value { sig = "s", s = iface })
 defer args.Free()
 out := try this.Call(destination, path, properties_interface, "GetAll", args)
 if out.Len() != 1 or out.Get(0).sig != "a{sv}":
-throw _mismatch("a{sv} reply", SignatureOf(out))
+throw _unexpected("a{sv} reply", out)
 end
 dict := out.Get(0)
 out.Free()
@@ -513389,9 +513458,11 @@ destination: str, path: str, iface: str, name: str, value: Value
 ) throw:
 mut args := _pair(Value { sig = "s", s = iface }, Value { sig = "s", s = name })
 defer args.Free()
-args.Push(Variant(value))
+wrapped := Variant(value)
+defer wrapped.items.Free()
+args.Push(wrapped)
 out := try this.Call(destination, path, properties_interface, "Set", args)
-_free_values(out)
+FreeValues(out)
 end
 @en "AddMatch"
 @fa "افزودن قاعده"
@@ -513399,7 +513470,7 @@ pub mut func AddMatch(rule: str) throw:
 args := _one(Value { sig = "s", s = rule })
 defer args.Free()
 out := try this.Call(bus_name, bus_path, bus_name, "AddMatch", args)
-_free_values(out)
+FreeValues(out)
 end
 @en "RemoveMatch"
 @fa "حذف قاعده"
@@ -513407,7 +513478,7 @@ pub mut func RemoveMatch(rule: str) throw:
 args := _one(Value { sig = "s", s = rule })
 defer args.Free()
 out := try this.Call(bus_name, bus_path, bus_name, "RemoveMatch", args)
-_free_values(out)
+FreeValues(out)
 end
 @en "RequestName"
 @fa "درخواست نام"
@@ -513415,11 +513486,11 @@ pub mut func RequestName(name: str, flags: int): int throw:
 args := _pair(Value { sig = "s", s = name }, Uint32(flags as u32))
 defer args.Free()
 out := try this.Call(bus_name, bus_path, bus_name, "RequestName", args)
-if out.Len() != 1:
-throw _mismatch("uint32 reply", SignatureOf(out))
+if out.Len() != 1 or not out.Get(0).IsInteger():
+throw _unexpected("uint32 reply", out)
 end
 code := (try out.Get(0).Int()) as int
-_free_values(out)
+FreeValues(out)
 ret code
 end
 @en "ReleaseName"
@@ -513428,11 +513499,11 @@ pub mut func ReleaseName(name: str): int throw:
 args := _one(Value { sig = "s", s = name })
 defer args.Free()
 out := try this.Call(bus_name, bus_path, bus_name, "ReleaseName", args)
-if out.Len() != 1:
-throw _mismatch("uint32 reply", SignatureOf(out))
+if out.Len() != 1 or not out.Get(0).IsInteger():
+throw _unexpected("uint32 reply", out)
 end
 code := (try out.Get(0).Int()) as int
-_free_values(out)
+FreeValues(out)
 ret code
 end
 @en "ListNames"
@@ -513440,7 +513511,7 @@ end
 pub mut func ListNames(): Vector<str> throw:
 out := try this.Call(bus_name, bus_path, bus_name, "ListNames", Vector {} as Vector<Value>)
 if out.Len() != 1 or out.Get(0).sig != "as":
-throw _mismatch("as reply", SignatureOf(out))
+throw _unexpected("as reply", out)
 end
 names := out.Get(0).Strings()
 out.Get(0).items.Free()
@@ -513517,12 +513588,12 @@ end
 ret count
 end
 end
-func _free_values(values: Vector<Value>):
-repeat values.Len() in i:
-mut v := values.Get(i)
-FreeValue(v)
-end
-values.Free()
+func _unexpected(want: str, out: Vector<Value>): Error:
+got := SignatureOf(out)
+FreeValues(out)
+e := _mismatch(want, got)
+mem.Free(got as void*)
+ret e
 end
 func _push_text(out &: Vector<u8>, text: str):
 repeat text.Len() in i:
@@ -513600,17 +513671,20 @@ end
 if addresses.Len() == 0:
 throw Error.New(ErrorKind.NotFound, "no " + what + " bus address").OwnMessage().Wrap("dbus")
 end
-mut last := ""
-each a in addresses:
+head := "cannot open the " + what + " bus: "
+repeat addresses.Len() in i:
 try:
-ret try Bus.Dial(a)
+ret try Bus.Dial(addresses.Get(i))
 catch e:
-last = e.message
+if i == addresses.Len() - 1:
+text := head + e.message
+e.Release()
+throw Error.New(ErrorKind.Unavailable, text).OwnMessage().Wrap("dbus")
+end
+e.Release()
 end
 end
-throw Error.New(ErrorKind.Unavailable, "cannot open the " + what + " bus: " + last).OwnMessage().Wrap(
-"dbus"
-)
+throw Error.New(ErrorKind.Unavailable, "no " + what + " bus answered").OwnMessage().Wrap("dbus")
 end
 func _open_text(text: str, what: str, owned: bool): Bus throw:
 if not _os_supported():
@@ -514087,6 +514161,9 @@ out.Push(a)
 out.Push(b)
 ret out
 end
+func _own_text(s: str): str:
+ret s == "" ? "" : str.Clone(s)
+end
 func _mismatch(want: str, got: str): Error:
 shown := if got == "": "nothing" else: "'" + got + "'" end
 ret Error.New(
@@ -514516,17 +514593,17 @@ end
 @en "String"
 @fa "متن باس"
 pub func String(v: str): Value:
-ret Value { sig = "s", s = str.Clone(v) }
+ret Value { sig = "s", s = _own_text(v) }
 end
 @en "ObjectPath"
 @fa "مسیر شیء"
 pub func ObjectPath(v: str): Value:
-ret Value { sig = "o", s = str.Clone(v) }
+ret Value { sig = "o", s = _own_text(v) }
 end
 @en "Signature"
 @fa "امضا"
 pub func Signature(v: str): Value:
-ret Value { sig = "g", s = str.Clone(v) }
+ret Value { sig = "g", s = _own_text(v) }
 end
 @en "UnixFd"
 @fa "توصیفگر یونیکس"
@@ -514622,6 +514699,15 @@ FreeValue(item)
 end
 v.items.Free()
 v.items = Vector {} as Vector<Value>
+end
+@en "FreeValues"
+@fa "آزادسازی مقادیر"
+pub func FreeValues(values: Vector<Value>):
+repeat values.Len() in i:
+mut v := values.Get(i)
+FreeValue(v)
+end
+values.Free()
 end
 @en "Return"
 @fa "بازگرداندن"
@@ -515460,7 +515546,7 @@ if d.err == "" and d.pos != d.stop:
 d.err = "there are bytes left after the last value"
 end
 if d.err != "":
-_free_values(out)
+FreeValues(out)
 throw _data_error(d.err)
 end
 ret out
@@ -524066,7 +524152,7 @@ wide := _spawn_wide(cmdline)
 si := mem.AllocateZeroed(_si_size() as u64)
 _u32_set(si, 0, _si_size() as u32)
 pi := mem.AllocateZeroed(24 as u64)
-ok := CreateProcessW(null, wide, null, null, 0, 0, null, null, si, pi)
+ok := CreateProcessW(null, wide, null, null, 0, 0 as u32, null, null, si, pi)
 mem.Free(cmdline as void*)
 mem.Free(wide)
 mem.Free(si)
@@ -524092,7 +524178,7 @@ wide := _spawn_wide(command_line)
 si := mem.AllocateZeroed(_si_size() as u64)
 _u32_set(si, 0, _si_size() as u32)
 pi := mem.AllocateZeroed(24 as u64)
-ok := CreateProcessW(null, wide, null, null, 0, 0, null, null, si, pi)
+ok := CreateProcessW(null, wide, null, null, 0, 0 as u32, null, null, si, pi)
 mem.Free(wide)
 mem.Free(si)
 mut p := Process {}
@@ -524155,7 +524241,7 @@ _ptr_set(si, _si_handles_at(), in_h)
 _ptr_set(si, _si_handles_at() + _word(), out_h)
 _ptr_set(si, _si_handles_at() + _word() * 2, err_h)
 pi := mem.AllocateZeroed(24 as u64)
-ok := CreateProcessW(null, wide, null, null, 1, 0, null, null, si, pi)
+ok := CreateProcessW(null, wide, null, null, 1, 0 as u32, null, null, si, pi)
 mem.Free(cmdline as void*)
 mem.Free(wide)
 mem.Free(si)
@@ -548714,6 +548800,9 @@ end
 func bench_failed(): bool:
 ret _tin and _tfailed_all > _tfail_at
 end
+func note_line(what: str): str:
+ret what + " " + conv.FormatInt(os.Pid() as i64) + "\n"
+end
 func note_failure():
 if _tnoted:
 ret
@@ -548721,7 +548810,9 @@ end
 _tnoted = true
 path := os.Env("SALAM_TEST_FAILED")
 defer mem.Free(path as void*)
-if str.Len(path) > 0 and os.WriteFile(path, "failed\n") < 0:
+mine := note_line("failed")
+defer mem.Free(mine as void*)
+if str.Len(path) > 0 and os.AppendFile(path, mine) < str.Len(mine):
 printerrln "salam test: cannot record the failure in " + path
 io.Flush()
 os.Exit(1)
@@ -548733,7 +548824,13 @@ ret
 end
 path := os.Env("SALAM_TEST_FAILED")
 defer mem.Free(path as void*)
-if str.Len(path) == 0 or os.WriteFile(path, "") >= 0:
+if str.Len(path) == 0:
+_tnoted = false
+ret
+end
+mine := note_line("reset")
+defer mem.Free(mine as void*)
+if os.AppendFile(path, mine) >= str.Len(mine):
 _tnoted = false
 end
 end
@@ -549606,6 +549703,14 @@ pub func SkipReason(): str: ret _tskip_reason end
 @caller_line "line"
 @caller_file "file"
 pub func ExpectPanic(line: int = 0, file: str = ""):
+if _tdepth > 0:
+report_at(
+"ExpectPanic was called in a subtest; a crash ends the whole test, so call it in the test function",
+line,
+file
+)
+ret
+end
 _texpect_line = line
 _texpect_file = file
 if _tfailed_all > _tfail_at:

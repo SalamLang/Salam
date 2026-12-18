@@ -209,6 +209,7 @@ object Gamepads : InputManager.InputDeviceListener {
     @JvmStatic
     @Synchronized
     fun start(): Boolean {
+        if (Build.VERSION.SDK_INT < 19) return false
         val a = Host.activity ?: return false
         val im = manager(a) ?: return false
         val mine = ++session
@@ -234,6 +235,7 @@ object Gamepads : InputManager.InputDeviceListener {
         val im = Host.activity?.let { manager(it) }
         main.post {
             if (mine == session) {
+                running = false
                 im?.unregisterInputDeviceListener(this)
                 for (pad in pads.values) quiet(pad.device)
                 pads.clear()

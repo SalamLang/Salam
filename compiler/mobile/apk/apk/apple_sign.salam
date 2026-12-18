@@ -109,7 +109,9 @@ func put_hash(b &: compress.ByteBuf, data: compress.ByteBuf):
     PutBuf(b, Sha256(data))
 end
 
-func code_directory(p: Binary, slots: Vector<compress.ByteBuf>, id: str, team: str, flags: int): compress.ByteBuf:
+func code_directory(
+    p: Binary, slots: Vector<compress.ByteBuf>, id: str, team: str, flags: int, use: int
+): compress.ByteBuf:
     fixed := 88
     ident_at := fixed
     team_at := ident_at + id.Len() + 1
@@ -117,7 +119,7 @@ func code_directory(p: Binary, slots: Vector<compress.ByteBuf>, id: str, team: s
     pages := (p.limit + PAGE - 1) / PAGE
     mut out := compress.NewByteBufCap(hashes_at + pages * 32)
     put32be(out, 0x20400)
-    put32be(out, 0)
+    put32be(out, flags)
     put32be(out, hashes_at)
     put32be(out, ident_at)
     put32be(out, slots.Len())
@@ -138,7 +140,7 @@ func code_directory(p: Binary, slots: Vector<compress.ByteBuf>, id: str, team: s
     put32be(out, 0)
     put32be(out, p.text_size)
     put32be(out, 0)
-    put32be(out, flags)
+    put32be(out, use)
     PutStr(out, id)
     Put8(out, 0)
     if team.Len() > 0:
@@ -290,7 +292,7 @@ func sign_program(who: Identity, job: AppleJob, resources: compress.ByteBuf):
     )
     reserve(p, room)
     directory := code_directory(
-        p, slots, job.id, who.profile.team, who.profile.debug ? 0x11 : 0x01
+        p, slots, job.id, who.profile.team, 0, who.profile.debug ? 0x11 : 0x01
     )
     message := blob(0xfade0b01 as int, signed_message(who, directory))
     signature := super_blob(
@@ -432,6 +434,29 @@ pub func SignApple(job: AppleJob):
     WriteBinary(job.bundle + "/embedded.mobileprovision", who.profile.bytes)
     resources := seal_resources(job)
     sign_program(who, job, resources)
+end
+
+pub func SealApple(job: AppleJob):
+    resources := seal_resources(job)
+    mut no_rules := compress.NewByteBufCap(4)
+    put32be(no_rules, 0)
+    needs := blob(0xfade0c01 as int, no_rules)
+    mut slots := Vector {} as Vector<compress.ByteBuf>
+    each slot in [
+        ReadBinary(job.bundle + "/Info.plist"), needs, resources
+    ]:
+        slots.Push(slot)
+    end
+    path := job.bundle + "/" + job.program
+    mut p := OpenProgram(path)
+    pages := (p.limit + PAGE - 1) / PAGE
+    room := round_up(pages * 32 + needs.len + job.id.Len() + 1024, 16)
+    reserve(p, room)
+    directory := code_directory(p, slots, job.id, "", 2, 1)
+    message := blob(0xfade0b01 as int, compress.NewByteBufCap(1))
+    WriteSigned(
+        p, super_blob([0, 2, 0x10000], [directory, needs, message]), room, path
+    )
 end
 
 pub func SaveBytes(path: str, data: compress.ByteBuf):

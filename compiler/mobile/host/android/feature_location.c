@@ -57,6 +57,7 @@ int salam_host_location_watch(int accuracy, double min_distance, int min_interva
     pthread_mutex_unlock(&location_mu);
     int r = location_call("start", 2, accuracy, min_distance, min_interval_ms);
     if (!r) {
+        location_call("stop", 0, 0, 0, 0);
         pthread_mutex_lock(&location_mu);
         location_state = 3;
         pthread_mutex_unlock(&location_mu);
@@ -99,6 +100,7 @@ int salam_host_heading_watch(double min_degrees)
     pthread_mutex_unlock(&location_mu);
     int r = location_call("headingStart", 1, 0, min_degrees, 0);
     if (!r) {
+        location_call("headingStop", 0, 0, 0, 0);
         pthread_mutex_lock(&location_mu);
         location_heading_running = 0;
         pthread_mutex_unlock(&location_mu);

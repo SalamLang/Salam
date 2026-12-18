@@ -420,9 +420,9 @@ if uses_host_call salam_host_contacts || wants_permission contacts; then
     HOST_LIBS="$HOST_LIBS -framework Contacts"
     HOST_FWS="$HOST_FWS Contacts"
 fi
-if uses_host_call salam_host_haptic_play; then
+if uses_host_call salam_host_haptic_play || uses_host_call salam_host_haptic_caps; then
     HOST_DEFS="$HOST_DEFS -DSALAM_HOST_HAPTICS=1"
-    HOST_LIBS="$HOST_LIBS -framework CoreHaptics"
+    HOST_LIBS="$HOST_LIBS -weak_framework CoreHaptics"
     HOST_FWS="$HOST_FWS CoreHaptics"
 fi
 if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan || uses_host_call salam_host_ble_connect ||

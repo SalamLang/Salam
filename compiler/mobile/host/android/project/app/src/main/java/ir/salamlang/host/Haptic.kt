@@ -17,9 +17,41 @@ object Haptic {
     private val primitives = intArrayOf(
         VibrationEffect.Composition.PRIMITIVE_CLICK,
         VibrationEffect.Composition.PRIMITIVE_TICK,
-        VibrationEffect.Composition.PRIMITIVE_LOW_TICK,
         VibrationEffect.Composition.PRIMITIVE_THUD
     )
+
+    private var looping = false
+    private var lifecycle: android.app.Application.ActivityLifecycleCallbacks? = null
+
+    // A looped pattern must not go on buzzing after the app leaves the screen.
+    private fun follow(a: Activity) {
+        if (lifecycle != null) return
+        val cb = object : android.app.Application.ActivityLifecycleCallbacks {
+            override fun onActivityPaused(activity: Activity) {
+                if (looping) stop()
+            }
+
+            override fun onActivityCreated(activity: Activity, state: android.os.Bundle?) {
+            }
+
+            override fun onActivityStarted(activity: Activity) {
+            }
+
+            override fun onActivityResumed(activity: Activity) {
+            }
+
+            override fun onActivityStopped(activity: Activity) {
+            }
+
+            override fun onActivitySaveInstanceState(activity: Activity, state: android.os.Bundle) {
+            }
+
+            override fun onActivityDestroyed(activity: Activity) {
+            }
+        }
+        a.application.registerActivityLifecycleCallbacks(cb)
+        lifecycle = cb
+    }
 
     private fun rich(v: Vibrator): Boolean = Build.VERSION.SDK_INT >= 30 && v.areAllPrimitivesSupported(*primitives)
 
@@ -58,6 +90,8 @@ object Haptic {
         if (times.isEmpty() || levels.all { it == 0 }) return false
         return try {
             v.cancel()
+            looping = looped
+            if (looped) follow(a)
             if (Build.VERSION.SDK_INT >= 26) {
                 val amp = if (v.hasAmplitudeControl()) levels.toIntArray() else levels.map { if (it > 0) 255 else 0 }.toIntArray()
                 v.vibrate(VibrationEffect.createWaveform(times.toLongArray(), amp, if (looped) 0 else -1))
@@ -86,8 +120,9 @@ object Haptic {
     fun stop(): Boolean {
         val a = Host.activity ?: return false
         val v = vibrator(a) ?: return false
+        looping = false
         v.cancel()
-        return true
+        return v.hasVibrator()
     }
 
     private fun compose(v: Vibrator, kind: Int): VibrationEffect? {

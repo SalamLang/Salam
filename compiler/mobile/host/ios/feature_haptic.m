@@ -16,7 +16,8 @@ static int haptic_rich(void)
     return 0;
 }
 
-static CHHapticEngine *haptic_start_engine(void) API_AVAILABLE(ios(13.0))
+API_AVAILABLE(ios(13.0))
+static CHHapticEngine *haptic_start_engine(void)
 {
     if (haptic_engine == nil) {
         NSError *err = nil;
@@ -39,7 +40,8 @@ static CHHapticEngine *haptic_start_engine(void) API_AVAILABLE(ios(13.0))
     return engine;
 }
 
-static void haptic_stop_player(void) API_AVAILABLE(ios(13.0))
+API_AVAILABLE(ios(13.0))
+static void haptic_stop_player(void)
 {
     id<CHHapticAdvancedPatternPlayer> p = haptic_player;
     if (p != nil) {
@@ -56,12 +58,15 @@ static int haptic_rich(void)
 
 int salam_host_haptic_caps(void)
 {
-    return 1 | (haptic_rich() ? 6 : 0);
+    if (haptic_rich()) {
+        return 7;
+    }
+    return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone ? 1 : 0;
 }
 
 int salam_host_haptic_play(const double *values, int count, int looped)
 {
-    if (values == NULL || count <= 0) {
+    if (values == NULL || count <= 0 || salam_host_haptic_caps() == 0) {
         return 0;
     }
 #if SALAM_HOST_HAPTICS
@@ -76,14 +81,12 @@ int salam_host_haptic_play(const double *values, int count, int looped)
                 if (ms <= 0) {
                     continue;
                 }
-                if (level > 0) {
-                    CHHapticEventParameter *pi = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:(float)level];
-                    CHHapticEventParameter *ps = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:(float)sharp];
-                    [events addObject:[[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
-                                                                   parameters:@[ pi, ps ]
-                                                                 relativeTime:t / 1000.0
-                                                                     duration:ms / 1000.0]];
-                }
+                CHHapticEventParameter *pi = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:(float)level];
+                CHHapticEventParameter *ps = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:(float)sharp];
+                [events addObject:[[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
+                                                                parameters:@[ pi, ps ]
+                                                              relativeTime:t / 1000.0
+                                                                  duration:ms / 1000.0]];
                 t += ms;
             }
             if (events.count == 0) {
@@ -141,7 +144,7 @@ int salam_host_haptic_stop(void)
         });
     }
 #endif
-    return 1;
+    return salam_host_haptic_caps() != 0;
 }
 
 static void haptic_impact(UIImpactFeedbackStyle style, double delay)
@@ -155,6 +158,9 @@ static void haptic_impact(UIImpactFeedbackStyle style, double delay)
 
 int salam_host_haptic_effect(int kind)
 {
+    if (salam_host_haptic_caps() == 0) {
+        return 0;
+    }
     switch (kind) {
     case 0:
         haptic_impact(UIImpactFeedbackStyleMedium, 0);

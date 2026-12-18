@@ -86,8 +86,8 @@ func _exp2(x: f64): f64:
 end
 
 func _work_init(w &: _Work):
-    w.v = _floats(3600)
-    w.tmp = _floats(180)
+    w.v = _floats(4400)
+    w.tmp = _floats(360)
     w.iy = _ints(200)
     w.u = mem.AllocateZeroed(10680 as u64) as u32*
     w.freq = _floats(960)
@@ -321,22 +321,25 @@ func _tf_decode(st &: _Celt, ec &: _RangeCoder, a &: _Alloc, transient: bool, lm
     end
 end
 
-func _bands_decode(st &: _Celt, w &: _Work, ec &: _RangeCoder, total: int, short_blocks: bool, spread: int, ch: int, lm: int):
+func _bands_code(st &: _Celt, w &: _Work, ec &: _RangeCoder, c &: _Band, spare: u8*, total: int, short_blocks: bool, ch: int, lm: int):
     m := 1 << lm
     blocks := short_blocks ? m : 1
     n_total := 120 * m
     norm := 2000
     norm_offset := m * _BANDS[st.start]
     norm2 := norm + m * _BANDS[20] - norm_offset
-    mut c := _Band {
-        v = w.v, tmp = w.tmp, iy = w.iy, u = w.u, spread = spread,
-        intensity = w.alloc.intensity, seed = st.rng, no_invert = st.channels == 1
-    }
+    c.v = w.v
+    c.tmp = w.tmp
+    c.iy = w.iy
+    c.u = w.u
+    c.intensity = w.alloc.intensity
+    c.seed = st.rng
+    search := c.encode and not c.quiet
     mut dual := w.alloc.dual
     mut balance := w.alloc.balance
     mut low_band := 0
     mut update := true
-    mut scratch := m * _BANDS[20]
+    mut scratch := c.encode ? 3300 : m * _BANDS[20]
     mut i := st.start
     until i < st.end_band:
         c.i = i
@@ -355,7 +358,7 @@ func _bands_decode(st &: _Celt, w &: _Work, ec &: _RangeCoder, total: int, short
             share := balance / _imin(3, w.alloc.coded - i)
             b = _imax(0, _imin(16383, _imin(left + 1, w.alloc.pulses[i] + share)))
         end
-        if (x - n >= m * _BANDS[st.start] or i == st.start + 1) and (update or low_band == 0):
+        if not c.quiet and (x - n >= m * _BANDS[st.start] or i == st.start + 1) and (update or low_band == 0):
             low_band = i
         end
         if i == st.start + 1:
@@ -366,13 +369,13 @@ func _bands_decode(st &: _Celt, w &: _Work, ec &: _RangeCoder, total: int, short
         end
         tf := w.alloc.tf[i]
         c.tf = tf
-        if last:
+        if last and not search:
             scratch = -1
         end
         mut low := -1
         mut xm := (1 << blocks) - 1
         mut ym := xm
-        if low_band != 0 and (spread != 3 or blocks > 1 or tf < 0):
+        if low_band != 0 and (c.spread != 3 or blocks > 1 or tf < 0):
             low = _imax(0, m * _BANDS[low_band] - norm_offset - n)
             mut first := low_band - 1
             until m * _BANDS[first] > low + norm_offset:
@@ -408,7 +411,9 @@ func _bands_decode(st &: _Celt, w &: _Work, ec &: _RangeCoder, total: int, short
             xm = _band_mono(c, ec, x, n, b / 2, blocks, low_x, lm, out, 1.0, scratch, xm)
             ym = _band_mono(c, ec, y, n, b / 2, blocks, low_y, lm, out2, 1.0, scratch, ym)
         else:
-            if ch == 2:
+            if ch == 2 and search and i < c.intensity:
+                xm = _band_search(c, ec, spare, x, y, n, b, blocks, low_x, lm, out, scratch, xm | ym, st.start != 0 and i == st.start + 1)
+            else ch == 2:
                 xm = _band_stereo(c, ec, x, y, n, b, blocks, low_x, lm, out, scratch, xm | ym)
             else:
                 xm = _band_mono(c, ec, x, n, b, blocks, low_x, lm, out, 1.0, scratch, xm | ym)
@@ -419,6 +424,7 @@ func _bands_decode(st &: _Celt, w &: _Work, ec &: _RangeCoder, total: int, short
         w.alloc.masks[i * ch + ch - 1] = ym
         balance += w.alloc.pulses[i] + tell
         update = b > (n << 3)
+        c.split_guard = false
         i++
     end
     st.rng = c.seed
@@ -679,7 +685,8 @@ func _celt_decode(st &: _Celt, w &: _Work, ec &: _RangeCoder, len: int, frame: i
     _alloc_run(w.alloc, ec, st.start, st.end_band, trim, bits, ch, lm)
     _energy_fine(st, ec, w.alloc, ch)
     _celt_shift(st, n)
-    _bands_decode(st, w, ec, (len << 6) - reserve, transient, spread, ch, lm)
+    mut band := _Band { spread = spread, no_invert = st.channels == 1 }
+    _bands_code(st, w, ec, band, null, (len << 6) - reserve, transient, ch, lm)
     anti := reserve > 0 and _ec_bits(ec, 1) != 0
     _energy_final(st, ec, w.alloc, total - _ec_tell(ec), ch)
     if anti:

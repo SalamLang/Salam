@@ -1,0 +1,291 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package opus
+
+struct _Alloc:
+    pub pulses: int* = null
+    pub fine: int* = null
+    pub priority: int* = null
+    pub caps: int* = null
+    pub offsets: int* = null
+    pub tf: int* = null
+    pub masks: int* = null
+    pub low: int* = null
+    pub high: int* = null
+    pub thresh: int* = null
+    pub trim: int* = null
+    pub balance: int = 0
+    pub intensity: int = 0
+    pub dual: bool = false
+    pub coded: int = 0
+end
+
+func _width(i: int): int:
+    ret _BANDS[i + 1] - _BANDS[i]
+end
+
+func _alloc_caps(a &: _Alloc, lm: int, ch: int):
+    repeat 21 in i:
+        n := _width(i) << lm
+        a.caps[i] = ((_CACHE_CAPS[21 * (2 * lm + ch - 1) + i] + 64) * ch * n) >> 2
+    end
+end
+
+func _alloc_sum(a &: _Alloc, start: int, end_band: int, mid: int, floor: int): int:
+    mut sum := 0
+    mut done := false
+    mut j := end_band - 1
+    until j >= start:
+        t := a.low[j] + ((mid * a.high[j]) >> 6)
+        if t >= a.thresh[j] or done:
+            done = true
+            sum += _imin(t, a.caps[j])
+        else t >= floor:
+            sum += floor
+        end
+        j--
+    end
+    ret sum
+end
+
+func _alloc_spread(a &: _Alloc, start: int, left: int):
+    total := _BANDS[a.coded] - _BANDS[start]
+    each_bin := left / total
+    mut rest := left - total * each_bin
+    mut j := start
+    until j < a.coded:
+        w := _width(j)
+        t := _imin(rest, w)
+        a.pulses[j] += each_bin * w + t
+        rest -= t
+        j++
+    end
+end
+
+func _alloc_fine(a &: _Alloc, start: int, end_band: int, ch: int, lm: int):
+    stereo := ch - 1
+    mut balance := 0
+    mut j := start
+    until j < a.coded:
+        n := _width(j) << lm
+        bit := a.pulses[j] + balance
+        mut excess := 0
+        if n > 1:
+            excess = _imax(bit - a.caps[j], 0)
+            a.pulses[j] = bit - excess
+            extra := ch == 2 and n > 2 and not a.dual and j < a.intensity ? 1 : 0
+            den := ch * n + extra
+            nlog := den * (_LOG_N[j] + lm * 8)
+            mut offset := (nlog >> 1) - den * 21
+            if n == 2:
+                offset += (den << 3) >> 2
+            end
+            if a.pulses[j] + offset < (den * 2) << 3:
+                offset += nlog >> 2
+            else a.pulses[j] + offset < (den * 3) << 3:
+                offset += nlog >> 3
+            end
+            mut e := (_imax(0, a.pulses[j] + offset + (den << 2)) / den) >> 3
+            if ch * e > (a.pulses[j] >> 3):
+                e = (a.pulses[j] >> stereo) >> 3
+            end
+            e = _imin(e, 8)
+            a.fine[j] = e
+            a.priority[j] = e * (den << 3) >= a.pulses[j] + offset ? 1 : 0
+            a.pulses[j] -= (ch * e) << 3
+        else:
+            excess = _imax(0, bit - (ch << 3))
+            a.pulses[j] = bit - excess
+            a.fine[j] = 0
+            a.priority[j] = 1
+        end
+        if excess > 0:
+            extra := _imin(excess >> (stereo + 3), 8 - a.fine[j])
+            a.fine[j] += extra
+            used := (extra * ch) << 3
+            a.priority[j] = used >= excess - balance ? 1 : 0
+            excess -= used
+        end
+        balance = excess
+        j++
+    end
+    a.balance = balance
+    until j < end_band:
+        a.fine[j] = (a.pulses[j] >> stereo) >> 3
+        a.pulses[j] = 0
+        a.priority[j] = a.fine[j] < 1 ? 1 : 0
+        j++
+    end
+end
+
+func _alloc_interp(a &: _Alloc, ec &: _RangeCoder, start: int, end_band: int, skip_start: int, budget: int, skip_rsv: int, intensity_rsv: int, dual_rsv: int, ch: int, lm: int):
+    floor := ch << 3
+    mut total := budget
+    mut lo := 0
+    mut hi := 64
+    repeat 6:
+        mid := (lo + hi) >> 1
+        if _alloc_sum(a, start, end_band, mid, floor) > total:
+            hi = mid
+        else:
+            lo = mid
+        end
+    end
+    mut sum := 0
+    mut done := false
+    mut j := end_band - 1
+    until j >= start:
+        mut t := a.low[j] + ((lo * a.high[j]) >> 6)
+        if t < a.thresh[j] and not done:
+            t = t >= floor ? floor : 0
+        else:
+            done = true
+        end
+        t = _imin(t, a.caps[j])
+        a.pulses[j] = t
+        sum += t
+        j--
+    end
+    mut coded := end_band
+    mut irsv := intensity_rsv
+    until true:
+        j = coded - 1
+        if j <= skip_start:
+            total += skip_rsv
+            break
+        end
+        bins := _BANDS[coded] - _BANDS[start]
+        mut left := total - sum
+        per := left / bins
+        left -= bins * per
+        rem := _imax(left - (_BANDS[j] - _BANDS[start]), 0)
+        mut bits := a.pulses[j] + per * _width(j) + rem
+        if bits >= _imax(a.thresh[j], floor + 8):
+            if _ec_bit(ec, 1):
+                break
+            end
+            sum += 8
+            bits -= 8
+        end
+        sum -= a.pulses[j] + irsv
+        if irsv > 0:
+            irsv = _LOG_FRAC[j - start]
+        end
+        sum += irsv
+        if bits >= floor:
+            sum += floor
+            a.pulses[j] = floor
+        else:
+            a.pulses[j] = 0
+        end
+        coded--
+    end
+    a.coded = coded
+    a.intensity = 0
+    if irsv > 0:
+        a.intensity = start + (_ec_uint(ec, (coded + 1 - start) as u32) as int)
+    end
+    mut drsv := dual_rsv
+    if a.intensity <= start:
+        total += drsv
+        drsv = 0
+    end
+    a.dual = drsv > 0 and _ec_bit(ec, 1)
+    _alloc_spread(a, start, total - sum)
+    _alloc_fine(a, start, end_band, ch, lm)
+end
+
+func _alloc_bits(row: int, j: int, ch: int, lm: int): int:
+    ret ((ch * _width(j) * _ALLOC[row * 21 + j]) << lm) >> 2
+end
+
+func _alloc_run(a &: _Alloc, ec &: _RangeCoder, start: int, end_band: int, trim: int, bits: int, ch: int, lm: int):
+    mut total := _imax(bits, 0)
+    skip_rsv := total >= 8 ? 8 : 0
+    total -= skip_rsv
+    mut irsv := 0
+    mut drsv := 0
+    if ch == 2:
+        irsv = _LOG_FRAC[end_band - start]
+        if irsv > total:
+            irsv = 0
+        else:
+            total -= irsv
+            drsv = total >= 8 ? 8 : 0
+            total -= drsv
+        end
+    end
+    mut j := start
+    until j < end_band:
+        w := _width(j)
+        a.thresh[j] = _imax(ch << 3, (((3 * w) << lm) << 3) >> 4)
+        a.trim[j] = (ch * w * (trim - 5 - lm) * (end_band - j - 1) * (1 << (lm + 3))) >> 6
+        if (w << lm) == 1:
+            a.trim[j] -= ch << 3
+        end
+        j++
+    end
+    mut lo := 1
+    mut hi := 10
+    until lo <= hi:
+        mid := (lo + hi) >> 1
+        mut sum := 0
+        mut done := false
+        j = end_band - 1
+        until j >= start:
+            mut b := _alloc_bits(mid, j, ch, lm)
+            if b > 0:
+                b = _imax(0, b + a.trim[j])
+            end
+            b += a.offsets[j]
+            if b >= a.thresh[j] or done:
+                done = true
+                sum += _imin(b, a.caps[j])
+            else b >= (ch << 3):
+                sum += ch << 3
+            end
+            j--
+        end
+        if sum > total:
+            hi = mid - 1
+        else:
+            lo = mid + 1
+        end
+    end
+    hi = lo
+    lo--
+    mut skip_start := start
+    j = start
+    until j < end_band:
+        mut b1 := _alloc_bits(lo, j, ch, lm)
+        mut b2 := hi >= 11 ? a.caps[j] : _alloc_bits(hi, j, ch, lm)
+        if b1 > 0:
+            b1 = _imax(0, b1 + a.trim[j])
+        end
+        if b2 > 0:
+            b2 = _imax(0, b2 + a.trim[j])
+        end
+        if lo > 0:
+            b1 += a.offsets[j]
+        end
+        b2 += a.offsets[j]
+        if a.offsets[j] > 0:
+            skip_start = j
+        end
+        a.low[j] = b1
+        a.high[j] = _imax(0, b2 - b1)
+        j++
+    end
+    _alloc_interp(a, ec, start, end_band, skip_start, total, skip_rsv, irsv, drsv, ch, lm)
+end

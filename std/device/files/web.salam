@@ -1,0 +1,200 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package files
+
+if defined(SALAM_JS):
+    import dom
+
+    extern:
+        func salam_js_new(ctor: i64, ...): i64
+        func salam_js_call(obj: i64, method: str, ...): i64
+        func salam_js_is_nullish(value: i64): bool
+        func salam_js_array0(): i64
+        func salam_js_obj0(): i64
+        func salam_js_to_str(value: i64): str
+        func salam_fs_load(path: str): int
+        func salam_fs_byte(index: int): int
+    end
+
+    mut _web_gen := 0
+    mut _web_state := 0
+    mut _web_records := ""
+    mut _web_urls := Vector {} as Vector<str>
+    mut _web_save_state := 0
+
+    func _web_finish(gen: int, state: int, records: str):
+        if gen != _web_gen or _web_state != 1:
+            ret
+        end
+        _web_state = state
+        _web_records = records
+        _web_wake()
+    end
+
+    func _web_wake():
+        _changed()
+        win := dom.Window()
+        if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+            _r := dom.Call0(win, "__salam_invalidate")
+        end
+    end
+
+    func _web_plain(s: str): str:
+        a := str.Replace(s, "\x1e", "")
+        ret str.Replace(a, "\x1f", "")
+    end
+
+    func _web_take(gen: int, box: i64):
+        if gen != _web_gen or _web_state != 1:
+            ret
+        end
+        list := dom.GetProp(box, "files")
+        count := salam_js_is_nullish(list) ? 0 : dom.GetNum(list, "length") as int
+        if count == 0:
+            _web_finish(gen, 3, "")
+            ret
+        end
+        api := dom.Global("URL")
+        mut out := ""
+        repeat count in i:
+            f := dom.Call1(list, "item", i as f64)
+            url := salam_js_to_str(salam_js_call(api, "createObjectURL", f))
+            _web_urls.Push(str.Clone(url))
+            size := conv.FormatFloatPrec(dom.GetNum(f, "size"), 0)
+            record := url + "\x1f" + _web_plain(dom.GetStr(f, "name")) + "\x1f" + _web_plain(dom.GetStr(f, "type")) + "\x1f" + size
+            out = i == 0 ? record : out + "\x1e" + record
+        end
+        _web_finish(gen, 2, out)
+    end
+
+    func _os_supported(): bool:
+        ret not salam_js_is_nullish(dom.Global("document")) and not salam_js_is_nullish(dom.Global("URL"))
+    end
+
+    func _os_gallery(): bool:
+        ret false
+    end
+
+    func _os_replaces(): bool:
+        ret true
+    end
+
+    func _os_readable(path: str): bool:
+        ret path.StartsWith("blob:") or path.StartsWith("data:") or salam_fs_load(path) >= 0
+    end
+
+    func _os_open(types: str, multiple: bool, _media: bool): bool:
+        _web_gen++
+        _web_state = 1
+        _web_records = ""
+        gen := _web_gen
+        box := dom.Create("input")
+        dom.SetAttr(box, "type", "file")
+        if types != "*/*":
+            dom.SetAttr(box, "accept", types)
+        end
+        if multiple:
+            dom.SetAttr(box, "multiple", "")
+        end
+        dom.OnEvent(box, "change", (): _web_take(gen, box) end)
+        dom.OnEvent(box, "cancel", (): _web_finish(gen, 3, "") end)
+        _r := dom.Call0(box, "click")
+        ret true
+    end
+
+    func _os_pick_state(): int:
+        ret _web_state
+    end
+
+    func _os_picked(): str:
+        ret str.Clone(_web_records)
+    end
+
+    func _web_blob(path: str, mime: str): i64:
+        n := salam_fs_load(path)
+        bytes := salam_js_new(dom.Global("Uint8Array"), n)
+        repeat n in i:
+            _r := salam_js_call(bytes, "fill", salam_fs_byte(i), i, i + 1)
+        end
+        parts := salam_js_array0()
+        _p := salam_js_call(parts, "push", bytes)
+        options := salam_js_obj0()
+        dom.SetStr(options, "type", mime)
+        ret salam_js_new(dom.Global("Blob"), parts, options)
+    end
+
+    func _os_save(path: str, name: str, mime: str): bool:
+        api := dom.Global("URL")
+        mut url := str.Clone(path)
+        own := not path.StartsWith("blob:") and not path.StartsWith("data:")
+        if own:
+            url = salam_js_to_str(salam_js_call(api, "createObjectURL", _web_blob(path, mime)))
+        end
+        link := dom.Create("a")
+        dom.SetAttr(link, "href", url)
+        dom.SetAttr(link, "download", name)
+        dom.Append(dom.Body(), link)
+        _r := dom.Call0(link, "click")
+        dom.Remove(link)
+        if own:
+            _t := dom.SetTimeout((): _web_revoke(url) end, 60000)
+        end
+        _web_save_state = 1
+        _s := dom.SetTimeout((): _web_saved() end, 0)
+        ret true
+    end
+
+    func _web_saved():
+        if _web_save_state == 1:
+            _web_save_state = 2
+            _web_wake()
+        end
+    end
+
+    func _web_revoke(url: str):
+        _r := dom.CallS1(dom.Global("URL"), "revokeObjectURL", url)
+    end
+
+    func _os_store(_path: str, _name: str, _mime: str): bool:
+        ret false
+    end
+
+    func _os_save_state(): int:
+        ret _web_save_state
+    end
+
+    func _os_cancel(): bool:
+        if _web_state == 1:
+            _web_gen++
+            _web_state = 0
+        end
+        if _web_save_state == 1:
+            _web_save_state = 0
+        end
+        ret true
+    end
+
+    func _os_clear(): bool:
+        if _web_state == 1:
+            ret false
+        end
+        _web_state = 0
+        _web_records = ""
+        each url in _web_urls:
+            _web_revoke(url)
+        end
+        _web_urls.Clear()
+        ret true
+    end
+end

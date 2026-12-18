@@ -445,6 +445,17 @@ if [ "$CAMERA" = 1 ]; then
     HOST_LIBS="$HOST_LIBS -framework CoreMedia -framework CoreVideo"
     HOST_FWS="$HOST_FWS CoreMedia CoreVideo"
 fi
+FILES=0
+for call in open save gallery; do
+    if uses_host_call "salam_host_files_$call"; then
+        FILES=1
+    fi
+done
+if [ "$FILES" = 1 ]; then
+    HOST_DEFS="$HOST_DEFS -DSALAM_HOST_FILES=1"
+    HOST_LIBS="$HOST_LIBS -framework Photos"
+    HOST_FWS="$HOST_FWS Photos"
+fi
 # shellcheck disable=SC2086
 $CC -O2 -fobjc-arc -Werror=unguarded-availability-new $HOST_DEFS $NATIVE_DEFS -c "$MOBILE/host/ios/salam_host.m" -o "$work/obj/salam_host_ios.o"
 $CC -O2 -c "$MOBILE/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
@@ -502,6 +513,9 @@ if uses_host_call salam_host_location_request; then
 fi
 if [ "$CAMERA" = 1 ]; then
     add_usage NSCameraUsageDescription "$NAME shows and reads the live camera picture."
+fi
+if uses_host_call salam_host_files_gallery; then
+    add_usage NSPhotoLibraryAddUsageDescription "$NAME saves pictures and videos to your photos."
 fi
 if uses_host_call salam_host_photo_request; then
     add_usage NSCameraUsageDescription "$NAME uses the camera to take photos."

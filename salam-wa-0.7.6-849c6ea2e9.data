@@ -435753,6 +435753,25 @@ end
 end
 mem.Free(buf)
 end
+func _bind_pair(host: str, sock &: udp.Socket, srv &: tcp.Server):
+mut tries := 0
+until tries < 16:
+tries++
+first := tcp.BindOn(host, 0)
+if not tcp.Ok(first):
+ret
+end
+port := tcp.Port(first)
+twin := udp.BindOn(host, port)
+if udp.Ok(twin):
+udp.Close(sock)
+sock = twin
+srv = tcp.Server { fd = first.fd, port = port }
+ret
+end
+tcp.CloseServer(first)
+end
+end
 @en "StartStub"
 @fa "راه‌اندازی کارگزار محلی"
 pub func StartStub(r: Resolver, host: str, port: int): Stub:
@@ -435761,9 +435780,13 @@ mut bind := host
 if bind.Len() == 0:
 bind = "127.0.0.1"
 end
-sock := udp.BindOn(bind, port)
+mut sock := udp.BindOn(bind, port)
 if not udp.Ok(sock):
 ret s
+end
+mut ts := tcp.BindOn(bind, udp.Port(sock))
+if port == 0 and not tcp.Ok(ts):
+_bind_pair(bind, sock, ts)
 end
 udp.SetTimeout(sock, 200)
 st := mem.AllocateZeroed(size(StubState) as u64) as StubState*
@@ -435772,7 +435795,6 @@ served := mem.AllocateZeroed(8 as u64) as i64*
 inflight := mem.AllocateZeroed(8 as u64) as i64*
 atomic_store(stop, 1 as i64)
 lport := udp.Port(sock)
-ts := tcp.BindOn(bind, lport)
 st[0] = StubState {
 sock = sock,
 resolver = r,
@@ -441145,13 +441167,13 @@ o32 := off as int*
 o32[0] = 2
 WinHttpSetOption(req, 63, off, 4)
 mem.Free(off)
-if headers.Len() > 0:
-wh := _str_to_wide(headers)
+lines := "Accept-Encoding: gzip\r\n" + headers
+wh := _str_to_wide(lines)
+mem.Free(lines as void*)
 added := WinHttpAddRequestHeaders(req, wh, -1, 805306368)
 mem.Free(wh)
 if added == 0:
 ret _Reply { err = "the request headers were refused" }
-end
 end
 waited_from := sync.NowMs()
 sent := WinHttpSendRequest(req, null, 0, body, blen, blen, 0 as usize)
@@ -509262,6 +509284,8 @@ ret _ok()
 end
 mut args := Vector {} as Vector<str>
 args.Push("-dimsu")
+args.Push("-w")
+args.Push(str.FromInt(os.Pid() as i64))
 _caffeinate = process.Start("caffeinate", args)
 args.Free()
 if _caffeinate.pid <= 0:
@@ -509279,8 +509303,6 @@ if _caffeinate.pid > 0:
 _stopped := process.Terminate(_caffeinate)
 _code := process.Wait(_caffeinate)
 _caffeinate = process.Process {}
-else:
-_other := tool.Code("pkill", ["-f", "caffeinate -dimsu"])
 end
 _sleep_inhibited = false
 ret _ok()
@@ -509350,14 +509372,14 @@ end
 _inhibitor.Close()
 mut c := process.NewCommand("systemd-inhibit")
 defer c.Free()
-c.stdin_mode = process.Null
+c.stdin_mode = process.Pipe
 c.stdout_mode = process.Pipe
 c.stderr_mode = process.Null
 c.Arg("--what=idle:sleep")
 c.Arg("--why=Salam power inhibit")
 c.Arg("/bin/sh")
 c.Arg("-c")
-c.Arg("echo ready; exec sleep infinity >/dev/null")
+c.Arg("echo ready; exec cat >/dev/null")
 _inhibitor = process.Launch(c)
 mut line := _inhibitor.ReadLine(10000)
 ready := str.StartsWith(line.data, "ready")
@@ -509375,8 +509397,6 @@ end
 pub func AllowSleep(): bool:
 if _inhibitor.pid > 0:
 _stop_inhibitor()
-else:
-_other := tool.Code("pkill", ["-f", "systemd-inhibit .*sleep infinity"])
 end
 _sleep_inhibited = false
 ret _ok()

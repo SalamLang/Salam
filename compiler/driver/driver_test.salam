@@ -32,6 +32,7 @@ const kTestOutputClip := 4000
 const kTestMaxJobs := 256
 const kTestStopGraceMs := 3000
 const kNoSubtest := "no subtest matches"
+const kElsewhere := "all its tests are for another platform"
 const kNotFinished := "the program ended before its tests finished"
 
 mut g_rt_paths := Vector {} as Vector<str>
@@ -391,7 +392,7 @@ func shape_note(a &: at.Ast, nid: int, text: str): str:
     ret why + "\t" + conv.FormatInt(n.begin_line as i64) + "\t" + n.name
 end
 
-func discover_tests(path: str, tf &: TestFile): bool:
+func discover_for(path: str, tf &: TestFile, target: str): bool:
     mut sf := src.New()
     if not src.Load(path, sf):
         ret false
@@ -418,7 +419,7 @@ func discover_tests(path: str, tf &: TestFile): bool:
     if tf.parsed:
         defines := discover_defines(tf.text)
         defer defines.Free()
-        mut table := cc.TableBuild(g_disc_target, defines)
+        mut table := cc.TableBuild(target, defines)
         cc.TableSetPack(table, tf.pack)
         _pruned := cc.PruneProgram(a, lgr, path, table, prog)
         cc.TableFree(table)
@@ -479,6 +480,27 @@ func discover_tests(path: str, tf &: TestFile): bool:
         tf.insert_at = first
     end
     ret true
+end
+
+func discover_tests(path: str, tf &: TestFile): bool:
+    ret discover_for(path, tf, g_disc_target)
+end
+
+func tests_elsewhere(path: str): bool:
+    each target in [
+        "x86_64-linux-gnu",
+        "x86_64-w64-windows-gnu",
+        "arm64-apple-macos",
+        "aarch64-linux-android24",
+        "arm64-apple-ios",
+        "wasm32-unknown-unknown"
+    ]:
+        mut tf := TestFile {}
+        if discover_for(path, tf, target) and tf.parsed and tf.fns.Len() > 0:
+            ret true
+        end
+    end
+    ret false
 end
 
 func normalize_digits(s: str): str:
@@ -1854,7 +1876,7 @@ func std_proves_end(): bool:
     if str.Len(root) == 0:
         ret true
     end
-    own := pth.PathJoin(pth.PathJoin(root, "testing"), "testing.salam")
+    own := pth.PathJoin(root, "std/testing/testing.salam")
     ret not os.Exists(own) or str.Contains(os.ReadFile(own), "SALAM_TEST_DONE")
 end
 
@@ -2135,11 +2157,13 @@ func trace_frame(line: str): str:
 end
 
 func in_std(place: str): bool:
-    root := str.Replace(sm.GetStdlibRoot(), "\\", "/")
-    defer mem.Free(root as void*)
-    given := str.Replace(place, "\\", "/")
-    defer mem.Free(given as void*)
-    ret str.Len(root) > 0 and str.StartsWith(given, root)
+    root := sm.GetStdlibRoot()
+    if str.Len(root) == 0:
+        ret false
+    end
+    home := path_key(str.Replace(pth.PathJoin(root, "std"), "\\", "/"))
+    given := path_key(str.Replace(place, "\\", "/"))
+    ret str.StartsWith(str.Replace(given, "\\", "/"), str.Replace(home, "\\", "/") + "/")
 end
 
 func error_place(line: str): str:
@@ -5147,6 +5171,7 @@ func run_test_files(
     mut skipped := 0
     mut unmatched := 0
     mut no_subtest := 0
+    mut elsewhere := 0
     mut not_run := 0
     mut units := 0
     mut bad_units := 0
@@ -5160,6 +5185,9 @@ func run_test_files(
         r := g_rt_results.Get(i)
         if str.Equals(r.status, "nomatch") and str.Equals(r.reason, kNoSubtest):
             no_subtest++
+        end
+        if str.Equals(r.status, "nomatch") and str.Equals(r.reason, kElsewhere):
+            elsewhere++
         end
         notes := r.notes + hidden_notes(r, told_hidden)
         if str.Len(notes) > 0:
@@ -5266,8 +5294,10 @@ func run_test_files(
         rc = skipped > 0 ? 0 : 1
         why = "salam test: no bench_ functions found"
     else ran == 0 and not_run == 0:
-        rc = skipped > 0 ? 0 : 1
-        why = "salam test: no tests to run"
+        typed := opt.inputs.Len() > 0 or str.Len(opt.test_skip) > 0
+        here := typed or skipped > 0 or elsewhere == 0 or elsewhere != unmatched
+        rc = here and skipped == 0 ? 1 : 0
+        why = here ? "salam test: no tests to run" : "salam test: no tests to run here; they are for another platform"
     end
     arg := stopped ? co.ArgInt(not_run as i64) : co.ArgStr(opt.test_run)
     if machine:
@@ -5286,7 +5316,7 @@ func run_test_files(
         else:
             say_line(opt.test_format, told)
         end
-        if rc != 0 or opt.test_bench:
+        if rc != 0 or skipped == 0 or opt.test_bench:
             ret rc
         end
     end
@@ -5510,7 +5540,7 @@ func test_one(opt &: Dr, notes &: Vector<str>): int:
     if tf.has_main:
         ret run_script_file(opt, path, ex)
     end
-    ret report_nomatch(opt, path, "no test functions")
+    ret report_nomatch(opt, path, tests_elsewhere(path) ? kElsewhere : "no test functions")
 end
 
 pub func TestOne(opt &: Dr): int:

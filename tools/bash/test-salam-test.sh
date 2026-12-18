@@ -876,6 +876,23 @@ step test
 cd ../empty || exit 1
 step test
 cd .. || exit 1
+mkdir away
+printf 'if SALAM_OS_WASM:\n    func test_wasm():\n        testing.AssertEqInt(1, 2)\n    end\nend\n' >away/wasm_test.salam
+cd away || exit 1
+step test
+step test --format=json
+step test --error-lang=fa
+step test --run=test_wasm
+step test --skip=none
+step test wasm_test.salam
+printf '// SKIP: not now\nfunc test_later():\n    testing.AssertEqInt(1, 2)\nend\n' >later_test.salam
+step test
+printf 'func half(n: int): int:\n    ret n / 2\nend\n' >plain_test.salam
+step test
+printf 'if defined(NOSUCH):\n    func test_never():\n        testing.AssertEqInt(1, 2)\n    end\nend\n' >plain_test.salam
+rm later_test.salam wasm_test.salam
+step test
+cd .. || exit 1
 printf 'pub func Half(n: int): int:\n    ret n / 2\nend\n' >shape/half.salam
 printf 'include half "half.salam"\n\nfunc test_half():\n    testing.AssertEqInt(half.Half(4), 2)\nend\n' >shape/half_test.salam
 step test shape/half_test.salam --cover --cover-out=no/such/dir.info

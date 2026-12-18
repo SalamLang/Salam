@@ -1,0 +1,531 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package tls
+
+func _dt_suite_hash(suite: int): int:
+    if suite == TLS12_ECDHE_ECDSA_AES256_GCM_SHA384:
+        ret HASH_SHA384
+    end
+    ret HASH_SHA256
+end
+
+func _dt_suite_ok(suite: int): bool:
+    ret suite == TLS12_ECDHE_ECDSA_AES128_GCM_SHA256 or
+        suite == TLS12_ECDHE_ECDSA_AES256_GCM_SHA384 or suite == TLS12_ECDHE_ECDSA_CHACHA20_SHA256
+end
+
+func _dt_set_suite(st &: DtlsState, suite: int): bool:
+    if not _dt_suite_ok(suite):
+        ret false
+    end
+    st.suite = suite
+    st.cipher = _tls12_cipher(suite)
+    st.hash = _dt_suite_hash(suite)
+    ret st.cipher != CIPHER_NONE
+end
+
+func _dt_put_profiles(out &: Buf, offer: Buf):
+    mark := _ext_open(out, _DT_EXT_USE_SRTP)
+    _put16(out, offer.len)
+    _putbuf(out, offer)
+    _put8(out, 0)
+    _ext_close(out, mark)
+end
+
+func _dt_offers(offer: Buf, profile: int): bool:
+    mut i := 0
+    until i + 1 < offer.len:
+        if ((_bufat(offer, i) << 8) | _bufat(offer, i + 1)) == profile:
+            ret true
+        end
+        i += 2
+    end
+    ret false
+end
+
+func _dt_read_profile(st &: DtlsState, body &: Reader, one: bool): bool:
+    list := _rdvec16(body)
+    _rdvec8(body)
+    if body.bad or list.len % 2 != 0 or list.len == 0:
+        ret false
+    end
+    if one and list.len != 2:
+        ret false
+    end
+    mut i := 0
+    until i + 1 < list.len:
+        p := (_rdat(list, i) << 8) | _rdat(list, i + 1)
+        if _dt_offers(st.offer, p):
+            st.profile = p
+            ret true
+        end
+        i += 2
+    end
+    ret false
+end
+
+func _dt_build_client_hello(st &: DtlsState, out &: Buf):
+    mut body := _newbuf(256)
+    defer _buf_free(body)
+    _put16(body, _DT_VERSION)
+    _putbuf(body, st.crand)
+    _put8(body, 0)
+    _put8(body, st.cookie.len)
+    _putbuf(body, st.cookie)
+
+    _put16(body, 6)
+    _put16(body, TLS12_ECDHE_ECDSA_AES128_GCM_SHA256)
+    _put16(body, TLS12_ECDHE_ECDSA_AES256_GCM_SHA384)
+    _put16(body, TLS12_ECDHE_ECDSA_CHACHA20_SHA256)
+    _put8(body, 1)
+    _put8(body, 0)
+
+    extmark := body.len
+    _put16(body, 0)
+    extstart := body.len
+
+    m1 := _ext_open(body, EXT_SUPPORTED_GROUPS)
+    _put16(body, 2)
+    _put16(body, GROUP_SECP256R1)
+    _ext_close(body, m1)
+
+    m2 := _ext_open(body, EXT_EC_POINT_FORMATS)
+    _put8(body, 1)
+    _put8(body, 0)
+    _ext_close(body, m2)
+
+    m3 := _ext_open(body, EXT_SIGNATURE_ALGORITHMS)
+    _put16(body, 2)
+    _put16(body, SA_ECDSA_P256_SHA256)
+    _ext_close(body, m3)
+
+    m4 := _ext_open(body, EXT_EXTENDED_MASTER_SECRET)
+    _ext_close(body, m4)
+
+    m5 := _ext_open(body, EXT_RENEGOTIATION_INFO)
+    _put8(body, 0)
+    _ext_close(body, m5)
+
+    _dt_put_profiles(body, st.offer)
+    _patch16(body, extmark, body.len - extstart)
+    _dt_message(st, HS_CLIENT_HELLO, body, out)
+end
+
+func _dt_build_hello_verify(st &: DtlsState, cookie: Buf, out &: Buf):
+    mut body := _newbuf(64)
+    defer _buf_free(body)
+    _put16(body, _DT_VERSION10)
+    _put8(body, cookie.len)
+    _putbuf(body, cookie)
+    _dt_message(st, _DT_HS_HELLO_VERIFY, body, out)
+end
+
+func _dt_build_server_hello(st &: DtlsState, out &: Buf):
+    mut body := _newbuf(128)
+    defer _buf_free(body)
+    _put16(body, _DT_VERSION)
+    _putbuf(body, st.srand)
+    _put8(body, 0)
+    _put16(body, st.suite)
+    _put8(body, 0)
+
+    extmark := body.len
+    _put16(body, 0)
+    extstart := body.len
+    if st.ems:
+        m1 := _ext_open(body, EXT_EXTENDED_MASTER_SECRET)
+        _ext_close(body, m1)
+    end
+    if st.reneg:
+        m2 := _ext_open(body, EXT_RENEGOTIATION_INFO)
+        _put8(body, 0)
+        _ext_close(body, m2)
+    end
+    if st.profile != 0:
+        mut chosen := _newbuf(2)
+        defer _buf_free(chosen)
+        _put16(chosen, st.profile)
+        _dt_put_profiles(body, chosen)
+    end
+    _patch16(body, extmark, body.len - extstart)
+    _dt_message(st, HS_SERVER_HELLO, body, out)
+end
+
+func _dt_build_certificate(st &: DtlsState, out &: Buf):
+    mut body := _newbuf(st.cert.len + 16)
+    defer _buf_free(body)
+    _put24(body, st.cert.len + 3)
+    _put24(body, st.cert.len)
+    _putbuf(body, st.cert)
+    _dt_message(st, HS_CERTIFICATE, body, out)
+end
+
+func _dt_ske_params(st: DtlsState, params &: Buf):
+    _bufreset(params)
+    _put8(params, 3)
+    _put16(params, GROUP_SECP256R1)
+    _put8(params, st.ecpub.len)
+    _putbuf(params, st.ecpub)
+end
+
+func _dt_build_ske(st &: DtlsState, out &: Buf): bool:
+    mut params := _newbuf(128)
+    defer _buf_free(params)
+    _dt_ske_params(st, params)
+
+    mut signed := _newbuf(128 + params.len)
+    defer _buf_free(signed)
+    _putbuf(signed, st.crand)
+    _putbuf(signed, st.srand)
+    _putbuf(signed, params)
+
+    mut sig := _newbuf(96)
+    defer _buf_free(sig)
+    if not _dt_sign_p256(st, signed, sig):
+        ret false
+    end
+
+    mut body := _newbuf(params.len + sig.len + 8)
+    defer _buf_free(body)
+    _putbuf(body, params)
+    _put16(body, SA_ECDSA_P256_SHA256)
+    _put16(body, sig.len)
+    _putbuf(body, sig)
+    _dt_message(st, HS_SERVER_KEY_EXCHANGE, body, out)
+    ret true
+end
+
+func _dt_build_cert_request(st &: DtlsState, out &: Buf):
+    mut body := _newbuf(32)
+    defer _buf_free(body)
+    _put8(body, 1)
+    _put8(body, _DT_CERT_TYPE_ECDSA)
+    _put16(body, 2)
+    _put16(body, SA_ECDSA_P256_SHA256)
+    _put16(body, 0)
+    _dt_message(st, HS_CERTIFICATE_REQUEST, body, out)
+end
+
+func _dt_build_done(st &: DtlsState, out &: Buf):
+    mut body := _newbuf(1)
+    defer _buf_free(body)
+    _dt_message(st, HS_SERVER_HELLO_DONE, body, out)
+end
+
+func _dt_build_cke(st &: DtlsState, out &: Buf):
+    mut body := _newbuf(st.ecpub.len + 2)
+    defer _buf_free(body)
+    _put8(body, st.ecpub.len)
+    _putbuf(body, st.ecpub)
+    _dt_message(st, HS_CLIENT_KEY_EXCHANGE, body, out)
+end
+
+func _dt_build_cert_verify(st &: DtlsState, out &: Buf): bool:
+    mut sig := _newbuf(96)
+    defer _buf_free(sig)
+    if not _dt_sign_p256(st, st.transcript, sig):
+        ret false
+    end
+    mut body := _newbuf(sig.len + 8)
+    defer _buf_free(body)
+    _put16(body, SA_ECDSA_P256_SHA256)
+    _put16(body, sig.len)
+    _putbuf(body, sig)
+    _dt_message(st, HS_CERTIFICATE_VERIFY, body, out)
+    ret true
+end
+
+func _dt_build_finished(st &: DtlsState, client: bool, out &: Buf):
+    mut body := _newbuf(VERIFY_DATA_LEN)
+    defer _buf_free(body)
+    _dt_verify_data(st, client, body)
+    _dt_message(st, HS_FINISHED, body, out)
+end
+
+func _dt_parse_hello_verify(st &: DtlsState, msg: Reader): bool:
+    mut r := msg
+    version := _rd16(r)
+    cookie := _rdvec8(r)
+    if r.bad or _rdleft(r) != 0:
+        ret _dt_fail(st, "malformed HelloVerifyRequest")
+    end
+    if version != _DT_VERSION and version != _DT_VERSION10:
+        ret _dt_fail(st, "HelloVerifyRequest named another version")
+    end
+    _bufreset(st.cookie)
+    repeat cookie.len in i:
+        _put8(st.cookie, _rdat(cookie, i))
+    end
+    ret true
+end
+
+func _dt_parse_server_hello(st &: DtlsState, msg: Reader): bool:
+    mut r := msg
+    version := _rd16(r)
+    srand := _rdbytes(r, 32)
+    _rdvec8(r)
+    suite := _rd16(r)
+    compression := _rd8(r)
+    if r.bad:
+        ret _dt_fail(st, "malformed ServerHello")
+    end
+    if version != _DT_VERSION:
+        ret _dt_fail(st, "the server did not choose DTLS 1.2")
+    end
+    if compression != 0:
+        ret _dt_fail(st, "the server asked for compression")
+    end
+    if not _dt_set_suite(st, suite):
+        ret _dt_fail(st, "the server chose a cipher suite that was not offered")
+    end
+    _bufreset(st.srand)
+    repeat 32 in i:
+        _put8(st.srand, _rdat(srand, i))
+    end
+
+    st.ems = false
+    st.profile = 0
+    if _rdleft(r) > 0:
+        mut exts := _rdvec16(r)
+        if r.bad:
+            ret _dt_fail(st, "malformed ServerHello extensions")
+        end
+        until _rdleft(exts) > 0 and not exts.bad:
+            id := _rd16(exts)
+            mut body := _rdvec16(exts)
+            if exts.bad:
+                ret _dt_fail(st, "malformed ServerHello extensions")
+            end
+            if id == EXT_EXTENDED_MASTER_SECRET:
+                st.ems = true
+            else id == _DT_EXT_USE_SRTP:
+                if not _dt_read_profile(st, body, true):
+                    ret _dt_fail(st, "the server chose an SRTP profile that was not offered")
+                end
+            else id == EXT_RENEGOTIATION_INFO:
+                if body.len != 1 or _rdat(body, 0) != 0:
+                    ret _dt_fail(st, "the server tried to renegotiate")
+                end
+            end
+        end
+    end
+    if st.want_ems and not st.ems:
+        ret _dt_fail(st, "the server left out the extended master secret")
+    end
+    if st.offer.len > 0 and st.profile == 0:
+        ret _dt_fail(st, "the server did not choose an SRTP profile")
+    end
+    ret true
+end
+
+func _dt_parse_client_hello(st &: DtlsState, msg: Reader, cookie_ok &: bool): bool:
+    mut r := msg
+    version := _rd16(r)
+    crand := _rdbytes(r, 32)
+    _rdvec8(r)
+    cookie := _rdvec8(r)
+    suites := _rdvec16(r)
+    _rdvec8(r)
+    if r.bad or suites.len % 2 != 0:
+        ret _dt_fail(st, "malformed ClientHello")
+    end
+    if version != _DT_VERSION:
+        ret _dt_fail(st, "the client did not offer DTLS 1.2")
+    end
+
+    mut want := _newbuf(_DT_COOKIE_LEN)
+    defer _buf_free(want)
+    _dt_cookie(st, want, crand)
+    cookie_ok = cookie.len == want.len and cookie.len > 0 and _cteq(cookie.p, want.p, want.len)
+    _bufreset(st.cookie)
+    _putbuf(st.cookie, want)
+    _bufreset(st.crand)
+    repeat 32 in i:
+        _put8(st.crand, _rdat(crand, i))
+    end
+    if not cookie_ok:
+        ret true
+    end
+
+    mut prefs: int[3]
+    prefs[0] = TLS12_ECDHE_ECDSA_AES128_GCM_SHA256
+    prefs[1] = TLS12_ECDHE_ECDSA_AES256_GCM_SHA384
+    prefs[2] = TLS12_ECDHE_ECDSA_CHACHA20_SHA256
+    mut chosen := 0
+    st.reneg = false
+    repeat suites.len / 2 in k:
+        if _rdat(suites, 2 * k) == 0 and _rdat(suites, 2 * k + 1) == 0xFF:
+            st.reneg = true
+        end
+    end
+    repeat 3 in p:
+        mut i := 0
+        until i + 1 < suites.len and chosen == 0:
+            if ((_rdat(suites, i) << 8) | _rdat(suites, i + 1)) == prefs[p]:
+                chosen = prefs[p]
+            end
+            i += 2
+        end
+    end
+    if chosen == 0 or not _dt_set_suite(st, chosen):
+        ret _dt_fail(st, "the client offered no cipher suite we support")
+    end
+
+    st.ems = false
+    st.profile = 0
+    if _rdleft(r) > 0:
+        mut exts := _rdvec16(r)
+        if r.bad:
+            ret _dt_fail(st, "malformed ClientHello extensions")
+        end
+        until _rdleft(exts) > 0 and not exts.bad:
+            id := _rd16(exts)
+            mut body := _rdvec16(exts)
+            if exts.bad:
+                ret _dt_fail(st, "malformed ClientHello extensions")
+            end
+            if id == EXT_EXTENDED_MASTER_SECRET:
+                st.ems = true
+            else id == _DT_EXT_USE_SRTP:
+                _dt_read_profile(st, body, false)
+            else id == EXT_RENEGOTIATION_INFO:
+                if body.len != 1 or _rdat(body, 0) != 0:
+                    ret _dt_fail(st, "the client tried to renegotiate")
+                end
+                st.reneg = true
+            end
+        end
+    end
+    if st.want_ems and not st.ems:
+        ret _dt_fail(st, "the client did not offer the extended master secret")
+    end
+    if st.offer.len > 0 and st.profile == 0:
+        ret _dt_fail(st, "the client offered no SRTP profile we support")
+    end
+    ret true
+end
+
+func _dt_parse_certificate(st &: DtlsState, msg: Reader): bool:
+    mut r := msg
+    mut list := _rdvec24(r)
+    if r.bad or _rdleft(r) != 0:
+        ret _dt_fail(st, "malformed Certificate")
+    end
+    if list.len == 0:
+        ret _dt_fail(st, "the other side sent no certificate")
+    end
+    leaf := _rdvec24(list)
+    if list.bad or leaf.len == 0 or leaf.len > _DT_MAX_MSG:
+        ret _dt_fail(st, "malformed Certificate")
+    end
+    _bufreset(st.peer_cert)
+    repeat leaf.len in i:
+        _put8(st.peer_cert, _rdat(leaf, i))
+    end
+    parsed := _dt_peer_leaf(st)
+    if not parsed.ok:
+        ret _dt_fail(st, "the certificate did not parse")
+    end
+    if parsed.pk_alg != PK_EC_P256:
+        ret _dt_fail(st, "the certificate does not hold a P-256 key")
+    end
+    st.got_cert = true
+    ret _dt_check_print(st)
+end
+
+func _dt_parse_ske(st &: DtlsState, msg: Reader): bool:
+    mut r := msg
+    ctype := _rd8(r)
+    group := _rd16(r)
+    point := _rdvec8(r)
+    if r.bad or ctype != 3:
+        ret _dt_fail(st, "malformed ServerKeyExchange")
+    end
+    if group != GROUP_SECP256R1:
+        ret _dt_fail(st, "the server chose a group we do not support")
+    end
+    params := _subreader(msg, 0, 4 + point.len)
+    scheme := _rd16(r)
+    sig := _rdvec16(r)
+    if r.bad or _rdleft(r) != 0:
+        ret _dt_fail(st, "malformed ServerKeyExchange signature")
+    end
+    if scheme != SA_ECDSA_P256_SHA256:
+        ret _dt_fail(st, "the server signed with an algorithm we do not accept")
+    end
+
+    mut signed := _newbuf(128 + params.len)
+    defer _buf_free(signed)
+    _putbuf(signed, st.crand)
+    _putbuf(signed, st.srand)
+    repeat params.len in i:
+        _put8(signed, _rdat(params, i))
+    end
+    leaf := _dt_peer_leaf(st)
+    if not leaf.ok:
+        ret _dt_fail(st, "the server certificate did not parse")
+    end
+    if not _tls_verify_leaf_sig(leaf, scheme, signed, sig, false):
+        ret _dt_fail(st, "the ServerKeyExchange signature is wrong")
+    end
+    if not _dt_gen_key(st):
+        ret _dt_fail(st, "could not make a P-256 key")
+    end
+    if not _dt_shared(st, point):
+        ret _dt_fail(st, "the server sent an invalid public point")
+    end
+    ret true
+end
+
+func _dt_parse_cke(st &: DtlsState, msg: Reader): bool:
+    mut r := msg
+    point := _rdvec8(r)
+    if r.bad or _rdleft(r) != 0:
+        ret _dt_fail(st, "malformed ClientKeyExchange")
+    end
+    if not _dt_shared(st, point):
+        ret _dt_fail(st, "the client sent an invalid public point")
+    end
+    ret true
+end
+
+func _dt_parse_cert_verify(st &: DtlsState, msg: Reader, content: Buf): bool:
+    mut r := msg
+    scheme := _rd16(r)
+    sig := _rdvec16(r)
+    if r.bad or _rdleft(r) != 0:
+        ret _dt_fail(st, "malformed CertificateVerify")
+    end
+    if scheme != SA_ECDSA_P256_SHA256:
+        ret _dt_fail(st, "CertificateVerify used an algorithm we do not accept")
+    end
+    leaf := _dt_peer_leaf(st)
+    if not leaf.ok:
+        ret _dt_fail(st, "the peer certificate did not parse")
+    end
+    if not _tls_verify_leaf_sig(leaf, scheme, content, sig, false):
+        ret _dt_fail(st, "the CertificateVerify signature is wrong")
+    end
+    ret true
+end
+
+func _dt_parse_finished(st &: DtlsState, msg: Reader, client: bool): bool:
+    mut want := _newbuf(VERIFY_DATA_LEN)
+    defer _buf_free(want)
+    _dt_verify_data(st, client, want)
+    if msg.len != VERIFY_DATA_LEN or not _cteq(msg.p, want.p, VERIFY_DATA_LEN):
+        ret _dt_fail(st, "Finished did not verify")
+    end
+    ret true
+end

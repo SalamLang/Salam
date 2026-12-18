@@ -51,6 +51,20 @@ func census(g &: Jg, a &: at.Ast, program: int):
     end
 end
 
+func jsg_global_is_let(d: at.Node): bool:
+    ret d.a != 0 ? d.kind != at.AST_CONST_DECL : d.is_mut
+end
+
+func jsg_note_state(g &: Jg, a &: at.Ast, program: int):
+    repeat at.ChildCount(a, program) in i:
+        d := at.Get(a, at.Child(a, program, i))
+        if (d.kind == at.AST_CONST_DECL or d.kind == at.AST_VAR_DECL) and not d.is_extern and
+            jsg_global_is_let(d):
+            g.state.Put(jsg_state_key(g.pkg, d.name), 1)
+        end
+    end
+end
+
 func jsg_emit_globals(
     g &: Jg, s &: sm.Sema, a &: at.Ast, out &: Output, program: int
 ):
@@ -70,15 +84,12 @@ func jsg_emit_globals(
         end
         saved := g.out
         g.out = str.NewBuilder()
-        ref := jsg_global_ref(g, g.pkg, d.name)
-        kw := d.kind == at.AST_CONST_DECL ? "const" : "let"
-        if d.a != 0:
-            cg_line(g, kw + " " + ref + " = " + jsg_expr(g, s, a, d.a) + ";")
-        else:
-            cg_line(
-                g, (d.is_mut ? "let" : "const") + " " + ref + " = " + jsg_zero(s, d.type_str) + ";"
-            )
-        end
+        ref := jsg_global_name(g, g.pkg, d.name)
+        marked := g.state.Size() > 0 and g.state.Has(jsg_state_key(g.pkg, d.name))
+        head := marked ? "\x02" + ref : (jsg_global_is_let(d) ? "let " : "const ") + ref
+        cg_line(
+            g, head + " = " + (d.a != 0 ? jsg_expr(g, s, a, d.a) : jsg_zero(s, d.type_str)) + ";"
+        )
         if g.compact:
             str.BufAppendChar(g.out, 10)
         end
@@ -230,6 +241,26 @@ pub func FreeOutput(o &: Output):
     o.fn_texts.Free()
     o.global_names.Free()
     o.global_texts.Free()
+    o.shared.Free()
+end
+
+pub func KnownWord(word: str): bool:
+    each w in k_js_kw:
+        if str.Equals(w, word):
+            ret true
+        end
+    end
+    each h in k_js_hostg:
+        if str.Equals(h, word):
+            ret true
+        end
+    end
+    each x in k_js_webg:
+        if str.Equals(x, word):
+            ret true
+        end
+    end
+    ret false
 end
 
 pub func Run(
@@ -265,6 +296,7 @@ pub func Run(
     defer g.share.unit_count.Free()
     defer g.share.pair_count.Free()
     defer g.share.names.Free()
+    defer g.state.Free()
     g.log = lgr
     g.module = module
     prog := at.Get(a, program)
@@ -293,6 +325,9 @@ pub func Run(
     if compact and str.Equals(module, "page"):
         shared = jsg_share_plan(g.share, a, program)
     end
+    if out.mark_state:
+        jsg_note_state(g, a, program)
+    end
     jsg_emit_globals(g, s, a, out, program)
     jsg_emit_functions(g, s, a, out, program)
     jsg_emit_impls(g, s, a, out)
@@ -300,7 +335,9 @@ pub func Run(
         out.fn_names.Push(g.copy_names.Get(ci))
         out.fn_texts.Push(g.copy_texts.Get(ci))
     end
-    out.globals_src = shared + str.BufStr(g.out)
+    out.globals_rest = str.BufStr(g.out)
+    out.globals_src = shared + out.globals_rest
+    out.shared = g.share.texts
     out.entry_mangled = g.entry_mangled
     out.uses_lang = g.uses_lang
     str.BufFree(g.out)

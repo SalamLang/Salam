@@ -408,6 +408,30 @@ echo "== empty reports on standard output"
 "$salam" test empty --format=json 2>/dev/null
 "$salam" test empty --format=junit 2>/dev/null
 "$salam" test --rerun-failed --format=junit 2>/dev/null
+mkdir hang "$work/hangtmp"
+cat >hang/hang_test.salam <<'EOT'
+import os
+import str
+import time
+
+func test_hang():
+    _w := os.WriteFile("hang.pid", str.FromInt(os.Pid() as i64))
+    time.Sleep(60000)
+end
+EOT
+TMPDIR="$work/hangtmp" "$salam" test hang >"$work/out.txt" 2>&1 &
+runner=$!
+tries=0
+while [ ! -s hang.pid ] && [ "$tries" -lt 600 ]; do
+    sleep 0.2
+    tries=$((tries + 1))
+done
+kill -TERM "$runner"
+wait "$runner"
+echo "== stopped run: exit $?"
+cat "$work/out.txt"
+kill -0 "$(cat hang.pid)" 2>/dev/null && echo "the test is still running"
+ls "$work/hangtmp"
 mkdir inc
 cat >inc/_checks.salam <<'EOT'
 package checks

@@ -112,17 +112,19 @@ static NSDictionary *keystore_attributes(NSString *name, OSStatus *status)
     return *status == errSecSuccess && [found isKindOfClass:NSDictionary.class] ? found : nil;
 }
 
-/* Read back from the stored key: what was asked for proves nothing. */
-static int keystore_level_of(NSDictionary *attributes)
+/* Read back from the key itself: what was asked for proves nothing. */
+static int keystore_level_of(SecKeyRef key)
 {
+#if !TARGET_OS_SIMULATOR
+    NSDictionary *attributes = CFBridgingRelease(SecKeyCopyAttributes(key));
     if (attributes == nil) {
         return KEYSTORE_UNKNOWN;
     }
-#if !TARGET_OS_SIMULATOR
     if ([attributes[(__bridge id)kSecAttrTokenID] isEqual:(__bridge id)kSecAttrTokenIDSecureEnclave]) {
         return KEYSTORE_SECURE_ELEMENT;
     }
 #endif
+    (void)key;
     return KEYSTORE_SOFTWARE;
 }
 
@@ -165,7 +167,7 @@ static int keystore_problem(CFErrorRef problem)
     }
 }
 
-static int keystore_generate(NSString *name, BOOL enclave, BOOL confirm)
+static int keystore_generate(NSString *name, BOOL enclave, BOOL confirm, int *level)
 {
     CFErrorRef problem = NULL;
     NSMutableDictionary *kept = [NSMutableDictionary new];
@@ -194,6 +196,7 @@ static int keystore_generate(NSString *name, BOOL enclave, BOOL confirm)
     if (key == NULL) {
         return keystore_problem(problem);
     }
+    *level = keystore_level_of(key);
     CFRelease(key);
     return KEYSTORE_READY;
 }
@@ -211,23 +214,23 @@ static int keystore_make(NSString *name, BOOL software, BOOL confirm)
     if (confirm && !salam_host_keystore_can_confirm()) {
         return KEYSTORE_CANNOT_CONFIRM;
     }
+    int level = KEYSTORE_UNKNOWN;
 #if TARGET_OS_SIMULATOR
-    int state = software ? keystore_generate(name, NO, NO) : KEYSTORE_NO_HARDWARE;
+    int state = software ? keystore_generate(name, NO, NO, &level) : KEYSTORE_NO_HARDWARE;
 #else
-    int state = keystore_generate(name, YES, confirm);
+    int state = keystore_generate(name, YES, confirm, &level);
     if (state == KEYSTORE_FAILED && software && !confirm) {
-        state = keystore_generate(name, NO, NO);
+        state = keystore_generate(name, NO, NO, &level);
     }
 #endif
     if (state != KEYSTORE_READY) {
         return state;
     }
-    NSDictionary *made = keystore_attributes(name, &status);
-    if (made != nil && (software || keystore_level_of(made) >= KEYSTORE_HARDWARE)) {
+    if (software || level >= KEYSTORE_HARDWARE) {
         return KEYSTORE_READY;
     }
     SecItemDelete((__bridge CFDictionaryRef)keystore_query(name));
-    return made != nil ? KEYSTORE_NO_HARDWARE : KEYSTORE_FAILED;
+    return KEYSTORE_NO_HARDWARE;
 }
 
 int salam_host_keystore_create(const char *name, int software, int confirm)
@@ -330,21 +333,14 @@ const char *salam_host_keystore_signature(void)
     return keystore_copy(&copy, text);
 }
 
-static NSString *keystore_public(NSString *name)
+static NSString *keystore_public(SecKeyRef key)
 {
-    NSMutableDictionary *q = keystore_query(name);
-    q[(__bridge id)kSecReturnRef] = @YES;
-    CFTypeRef found = NULL;
-    if (keystore_find(q, keystore_quiet(), &found) != errSecSuccess || found == NULL) {
+    SecKeyRef open = SecKeyCopyPublicKey(key);
+    if (open == NULL) {
         return @"";
     }
-    SecKeyRef key = SecKeyCopyPublicKey((SecKeyRef)found);
-    CFRelease(found);
-    if (key == NULL) {
-        return @"";
-    }
-    NSData *point = CFBridgingRelease(SecKeyCopyExternalRepresentation(key, NULL));
-    CFRelease(key);
+    NSData *point = CFBridgingRelease(SecKeyCopyExternalRepresentation(open, NULL));
+    CFRelease(open);
     return [point base64EncodedStringWithOptions:0] ?: @"";
 }
 
@@ -355,13 +351,22 @@ const char *salam_host_keystore_info(const char *name)
     NSString *key = keystore_string(name);
     OSStatus status;
     NSDictionary *attributes = keystore_attributes(key, &status);
-    if (attributes == nil) {
-        return keystore_copy(&copy, status == errSecInteractionNotAllowed ? @"0\x1f" @"0\x1f" : @"");
+    if (attributes == nil && status != errSecInteractionNotAllowed) {
+        return keystore_copy(&copy, @"");
     }
-    /* Only keys that ask are stored with this accessibility. */
-    BOOL confirm = [attributes[(__bridge id)kSecAttrAccessible] isEqual:(__bridge id)kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly];
-    return keystore_copy(&copy, [NSString stringWithFormat:@"%d\x1f%d\x1f%@", keystore_level_of(attributes), confirm ? 1 : 0,
-                                                           keystore_public(key)]);
+    NSMutableDictionary *q = keystore_query(key);
+    q[(__bridge id)kSecReturnRef] = @YES;
+    CFTypeRef found = NULL;
+    if (keystore_find(q, keystore_quiet(), &found) != errSecSuccess || found == NULL) {
+        return keystore_copy(&copy, @"0\x1f" @"0\x1f");
+    }
+    /* Only keys that ask are stored with this accessibility, and only they can hide their attributes from an unlocked phone. */
+    BOOL confirm = attributes == nil ||
+                   [attributes[(__bridge id)kSecAttrAccessible] isEqual:(__bridge id)kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly];
+    NSString *text = [NSString stringWithFormat:@"%d\x1f%d\x1f%@", keystore_level_of((SecKeyRef)found), confirm ? 1 : 0,
+                                                keystore_public((SecKeyRef)found)];
+    CFRelease(found);
+    return keystore_copy(&copy, text);
 }
 
 const char *salam_host_keystore_list(void)

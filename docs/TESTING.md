@@ -574,11 +574,12 @@ end
 
 `--run=test_slug/Salam` selects subtests: the filter is split at `/`, and each
 part is matched against the name at that level (`^` and `$` anchor each part,
-as for test names). Levels with no part of their own run everything.
+as for test names). Levels with no part of their own run everything. A newline
+in a subtest name is shown as `\n`, and the filters match the shown name.
 
 ## Benchmarks: `bench_` functions
 
-A function named `bench_...` (Persian: a name starting with `محک`) with no
+A function named `bench_...` (Persian: the word `محک`, as in `محک جمع`) with no
 parameters in a `*_test.salam` file is a benchmark. A normal `salam test` ignores
 it. `salam test --bench` runs only the benchmarks, each one in a loop that
 doubles until the loop takes at least 100 ms, and prints the mean time:

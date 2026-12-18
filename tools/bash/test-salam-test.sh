@@ -1197,6 +1197,81 @@ for k in json junit; do
     step test none/one_test.salam "--format=$k" --bench
     step test none/one_test.salam "--format=$k" --report=no/such/dir.tsv
 done
+mkdir pkgdir pkgdir/calc pkgdir/حساب
+cat >pkgdir/calc/calc.salam <<'EOT'
+package calc
+
+pub func Add(a: int, b: int): int:
+    ret a + b
+end
+EOT
+cat >pkgdir/calc/more_test.salam <<'EOT'
+// A member of the package in spite of its name.
+package calc
+
+pub func Twice(a: int): int:
+    ret Add(a, a)
+end
+EOT
+for n in calc other; do
+    cat >"pkgdir/calc/${n}_test.salam" <<'EOT'
+import testing
+include calc "calc.salam"
+
+func setup():
+    testing.AssertTrue(true)
+end
+
+func test_add():
+    testing.AssertEqInt(calc.Add(2, 3), 5)
+    testing.AssertEqInt(calc.Twice(4), 8)
+end
+EOT
+done
+cat >pkgdir/calc/prog.test.salam <<'EOT'
+package main
+
+include calc "calc.salam"
+
+func main:
+    println "prog", calc.Add(1, 1)
+end
+EOT
+cat >pkgdir/app.salam <<'EOT'
+include calc "calc/calc.salam"
+
+func main:
+    println "app", calc.Add(2, 3), calc.Twice(4)
+end
+EOT
+cat >pkgdir/حساب/حساب.salam <<'EOT'
+بسته حساب
+
+همگانی تابع جمع(الف: صحیح، ب: صحیح): صحیح:
+    برگشت الف + ب
+پایان
+EOT
+cat >pkgdir/حساب/حساب_test.salam <<'EOT'
+واردسازی آزمایش
+فراخوانی حساب "حساب.salam"
+
+تابع آزمون جمع():
+    آزمایش.ادعای برابری عدد(حساب.جمع(2، 3)، 5)
+پایان
+EOT
+cat >pkgdir/برنامه.salam <<'EOT'
+فراخوانی حساب "حساب/حساب.salam"
+
+تابع ریشه:
+    چاپ حساب.جمع(2، 3)، "."
+پایان
+EOT
+for b in native c vm tree; do
+    step run pkgdir/app.salam "--backend=$b"
+done
+step run pkgdir/برنامه.salam
+step check pkgdir/calc/calc.salam
+step test pkgdir
 cd "$work" || exit 1
 echo "== test --help"
 "$salam" test --help >"$work/out.txt" 2>&1

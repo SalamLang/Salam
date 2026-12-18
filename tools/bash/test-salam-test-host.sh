@@ -241,6 +241,13 @@ expect 0 "$hidden" '"errors":0}' -- inc/a_test.salam --format=json
 expect 1 "inc/lib/h.salam:4: ints differ: got 1 want 2" "!is not run from" -- inc/a_test.salam inc/lib/h.salam
 expect 1 '"event":"error","message":"no test matches --run=typo"' '"errors":1}' -- inc/a_test.salam --format=json --run=typo
 
+mkdir pack pack/calc
+printf 'package calc\n\npub func Add(a: int, b: int): int:\n    ret a + b\nend\n' >pack/calc/calc.salam
+printf 'import testing\ninclude calc "calc.salam"\n\nfunc test_add():\n    testing.AssertEqInt(calc.Add(2, 3), 5)\nend\n' >pack/calc/calc_test.salam
+printf 'include calc "calc/calc.salam"\n\nfunc main:\n    println "app", calc.Add(2, 3)\nend\n' >pack/app.salam
+printf 'app 5\n' >pack/app.out
+expect 0 "ok   pack/app.salam" "PASS: 2 tests in 2 files" -- pack
+
 mkdir kid
 printf 'import testing\n\nfunc main:\n    testing.AssertEq(1, 2)\nend\n' >kid/kid.salam
 # shellcheck disable=SC2086

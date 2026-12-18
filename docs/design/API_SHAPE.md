@@ -1235,15 +1235,31 @@ metrics = ""             # "" turns it off; off by default outside salam run
   `compiler/sal_layout/layout_pages.salam`; attaching folders and the
   placement checks reuse `layout_project.salam`.
 
-Memory: a backend runs for months, so the wrapper has to free what it decodes
-and what it encodes when the call ends. Strings given to a header are handed
-over with `http.Own`. Messages come from the built-in table and are not copied.
-Today the wrapper frees the encoded answer, the request's own strings and the
-parts of an upload, but not the strings and lists that `req.Input()` decodes: a
-handler may have stored one of them, and nothing tells. So each call that sends
-text in its input keeps that text in memory, about 900 kB for a 900 kB field.
-A `tools/bash/test-api-rss.sh` that sends 20,000 calls and fails when the
-resident set grows by more than 1 MB comes with that fix.
+Memory: a backend runs for months, so a call frees what it made when it ends:
+the decoded input, the encoded answer, the request's own strings and the parts
+of an upload. Strings given to a header are handed over with `http.Own`.
+Messages come from the built-in table and are not copied.
+
+**An input lives as long as its call.** A handler reads it, passes it on and
+returns it in its output. A text that has to live longer (in `store/`, in a
+cache, in a thread that outlives the call) is copied first, like a header or a
+path parameter: `User { name = str.Clone(name) }`. Binding it to a query of
+`std/db` needs no copy.
+
+How it works:
+
+- `Read` hands each string and each list buffer that the decoder made to the
+  call (`json._claim`, a function per type that the compiler derives next to
+  the decoder), also when it refuses the input. A field that keeps its default
+  is left alone.
+- The handler gets the lists of its input lent: `Push`, `Put` and `Reserve`
+  copy a lent list first, and `Free` on it does nothing. So a handler may
+  change its copy of the input in any way. It must not call `mem.Free` or
+  `FreeAll` on the texts.
+- `tools/bash/test-api-rss.sh` builds the starter and
+  `tests/en/api/input_memory`, sends thousands of valid, refused and large
+  inputs and fails when the resident set grows. `ASAN=1` runs the same calls
+  with the address sanitizer.
 
 What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
 
@@ -1334,10 +1350,6 @@ What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
 - In a Persian project the generated code calls the Persian names of
   `net/api`, `net/router`, `net/http`, `net/http/swagger`, `os`,
   `os/signal`, `time`, `conv`, `io` and `log`.
-- Not yet: freeing the decoded input when the call ends. The handler gets
-  the decoded strings and may keep them (in `store/`, in a cache, in its
-  result), so freeing them at `End` is not safe without knowing that
-  nothing kept them.
 - The access log writes an rpc call as one line with `method=RPC`, the
   method name and its protocol, in place of the local path:
   `method=RPC rpc=Users.GetUser protocol=grpc status=200 ms=0 lang=en`.
@@ -2154,7 +2166,6 @@ three violations in its `BadRequest` details.
 
 Batches 1 to 9 are merged, except for these points:
 
-- batch 2: decoded input is not freed and there is no memory check (section 12);
 - batch 6: `protobuf` bodies over plain HTTP (`formats` accepts the name, and it
   has no effect);
 - batch 9: `salam fix --structure` leaves `os.Env` reads where they are when

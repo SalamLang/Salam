@@ -81,6 +81,15 @@ cat "$work/crash.tsv"
 "$salam" test crash --count=3 --report="$work/crash3.tsv" >/dev/null 2>&1
 printf 'crash count report: '
 cat "$work/crash3.tsv"
+mkdir repeat
+{
+    printf 'func test_bad():\n    testing.AssertEqInt(1, 2)\nend\nfunc test_ok():\n    testing.AssertEqInt(1, 1)\nend\n'
+    printf 'func test_skip() throw:\n    try testing.Skip("later")\nend\n'
+} >repeat/repeat_test.salam
+step test repeat --count=3
+"$salam" test repeat --count=3 --format=json --report="$work/repeat.tsv" >/dev/null 2>&1
+printf 'repeat report: '
+cat "$work/repeat.tsv"
 mkdir panics
 {
     printf 'func test_pop():\n    testing.ExpectPanic()\n    mut v := Vector {} as Vector<int>\n    defer v.Free()\n    testing.AssertEqInt(v.Pop(), 0)\nend\n'
@@ -218,6 +227,7 @@ step test bench
 stepb test bench --bench
 stepb test bench --bench --run=nothing_like_this
 stepb test bench --bench --benchtime=20ms --count=2
+stepb test bench/add_test.salam:2
 step test bench --bench --benchtime=soon
 mkdir prop
 printf 'func test_prop():\n    testing.Property("always false", 20, (_k: int):\n        ret testing.GenInt(0, 9) > 100\n    end)\nend\n' >prop/prop_test.salam
@@ -403,6 +413,34 @@ step test fuzz
 cd "$work" || exit 1
 mkdir empty
 step test empty
+echo "== empty reports on standard output"
+"$salam" test empty --format=json 2>/dev/null
+"$salam" test empty --format=junit 2>/dev/null
+"$salam" test --rerun-failed --format=junit 2>/dev/null
+mkdir hang "$work/hangtmp"
+cat >hang/hang_test.salam <<'EOT'
+import os
+import str
+import time
+
+func test_hang():
+    _w := os.WriteFile("hang.pid", str.FromInt(os.Pid() as i64))
+    time.Sleep(60000)
+end
+EOT
+TMPDIR="$work/hangtmp" "$salam" test hang >"$work/out.txt" 2>&1 &
+runner=$!
+tries=0
+while [ ! -s hang.pid ] && [ "$tries" -lt 600 ]; do
+    sleep 0.2
+    tries=$((tries + 1))
+done
+kill -TERM "$runner"
+wait "$runner"
+echo "== stopped run: exit $?"
+cat "$work/out.txt"
+kill -0 "$(cat hang.pid)" 2>/dev/null && echo "the test is still running"
+ls "$work/hangtmp"
 mkdir inc
 cat >inc/_checks.salam <<'EOT'
 package checks

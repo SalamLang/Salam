@@ -10,6 +10,7 @@ import sync
 import thread
 import os.process
 import os.platform
+import os.internal.fdio
 import fs
 
 include lg "../logger.salam"
@@ -28,6 +29,7 @@ include pm "../pkgmgr/pkgmgr.salam"
 const kTestTimeoutSlackMs := 300000
 const kTestOutputClip := 4000
 const kTestMaxJobs := 256
+const kTestStopGraceMs := 3000
 
 mut g_rt_paths := Vector {} as Vector<str>
 mut g_rt_reports := Vector {} as Vector<str>
@@ -41,6 +43,8 @@ mut g_rt_mu := sync.Mutex {}
 mut g_rt_stop := false
 mut g_rt_opt := Dr {}
 mut g_test_seq := 0
+mut g_launch_mu := sync.Mutex {}
+mut g_launch_locked := false
 
 struct TestFn:
     pub name: str = ""
@@ -1379,6 +1383,123 @@ func fuzz_save_input(path: str, name: str, input_file: str, timed_out: bool, out
     ret true
 end
 
+func launch_child(c: process.Command): process.Child:
+    if not g_launch_locked:
+        ret process.Launch(c)
+    end
+    sync.Lock(g_launch_mu)
+    ch := process.Launch(c)
+    sync.Unlock(g_launch_mu)
+    ret ch
+end
+
+func feed_stdin(ch &: process.Child, text: str, from: int): int:
+    if fdio.PollWrite(ch.h_in, 0) <= 0:
+        ret from
+    end
+    total := str.Len(text)
+    left := total - from
+    n := fdio.WriteRaw(
+        ch.h_in, ((text as void*) as i64 + from as i64) as void*, left > 512 ? 512 : left
+    )
+    ret n <= 0 ? total : from + n
+end
+
+func drain_child(ch &: process.Child):
+    until fdio.Fill(ch.out_buf, ch.h_out, 0) > 0:
+        continue
+    end
+    until fdio.Fill(ch.err_buf, ch.h_err, 0) > 0:
+        continue
+    end
+end
+
+func stop_child(ch &: process.Child, gentle: bool):
+    if gentle:
+        _t := ch.SignalGroup(15)
+        _w := ch.Wait(kTestStopGraceMs)
+    end
+    _k := ch.KillGroup()
+    _k2 := ch.Kill()
+    _st := ch.Wait(-1)
+    drain_child(ch)
+end
+
+func run_child(c: process.Command, text: str, timeout_ms: int, gentle: bool): process.RunResult:
+    mut cmd := c
+    cmd.stdin_mode = 1
+    cmd.stdout_mode = 1
+    if cmd.stderr_mode != 3:
+        cmd.stderr_mode = 1
+    end
+    cmd.new_group = true
+    mut ch := launch_child(cmd)
+    if not ch.ok:
+        ret process.RunResult {}
+    end
+    begun := time.MonoNanos() / 1000000
+    total := str.Len(text)
+    mut sent := 0
+    mut out_eof := ch.h_out < 0
+    mut err_eof := ch.h_err < 0
+    mut cut := false
+    if total == 0:
+        ch.CloseStdin()
+    end
+    until not cut:
+        if ch.h_in >= 0:
+            sent = feed_stdin(ch, text, sent)
+            if sent >= total:
+                ch.CloseStdin()
+            end
+        end
+        if out_eof and err_eof and not ch.Poll():
+            break
+        end
+        mut slice := ch.h_in >= 0 ? 2 : 100
+        if timeout_ms >= 0:
+            left := timeout_ms as i64 - (time.MonoNanos() / 1000000 - begun)
+            if left <= 0:
+                cut = true
+            else left < slice as i64:
+                slice = left as int
+            end
+        end
+        if dev_stopped():
+            cut = true
+        end
+        if not cut and out_eof and err_eof:
+            _w := ch.Wait(slice)
+        else not cut:
+            mask := fdio.PollTwo(out_eof ? -1 : ch.h_out, err_eof ? -1 : ch.h_err, slice)
+            if mask < 0:
+                out_eof = true
+                err_eof = true
+            else:
+                if (mask & 1) != 0 and fdio.Fill(ch.out_buf, ch.h_out, 0) < 0:
+                    out_eof = true
+                end
+                if (mask & 2) != 0 and fdio.Fill(ch.err_buf, ch.h_err, 0) < 0:
+                    err_eof = true
+                end
+            end
+        end
+    end
+    if cut:
+        stop_child(ch, gentle)
+    end
+    mut status := ch.status
+    status.timed_out = cut
+    out_n := ch.out_buf.len
+    err_n := ch.err_buf.len
+    out := fdio.Take(ch.out_buf, out_n)
+    err := fdio.Take(ch.err_buf, err_n)
+    ch.Close()
+    ret process.RunResult {
+        started = true, status = status, stdout = out, stderr = err, timed_out = cut
+    }
+end
+
 func run_test_exe(
     exe: str,
     timeout_ms: int,
@@ -1409,7 +1530,7 @@ func run_test_exe(
     if update:
         cmd.Env("SALAM_TEST_UPDATE", "1")
     end
-    r := process.RunCommand(cmd, "", timeout_ms > 0 ? timeout_ms : -1)
+    r := run_child(cmd, "", timeout_ms > 0 ? timeout_ms : -1, false)
     cmd.Free()
     ret r
 end
@@ -1419,7 +1540,7 @@ func run_program(exe: str, timeout_ms: int, stdin_text: str, merge: bool): proce
     if merge:
         cmd.stderr_mode = 3
     end
-    r := process.RunCommand(cmd, stdin_text, timeout_ms > 0 ? timeout_ms : -1)
+    r := run_child(cmd, stdin_text, timeout_ms > 0 ? timeout_ms : -1, false)
     cmd.Free()
     ret r
 end
@@ -1458,18 +1579,15 @@ func test_failed_mark(format: str, out: str, name: str): bool:
     ret has_marker(out, "--- FAIL: " + name)
 end
 
-func test_skipped_mark(format: str, out: str, name: str): bool:
-    if str.Equals(format, "teamcity"):
-        ret str.Contains(out, "##teamcity[testIgnored name='" + tc_value(name) + "'")
-    end
-    ret has_marker(out, "--- SKIP: " + name)
-end
-
 func begun_in_line(format: str, line: str, name: str): bool:
     if str.Equals(format, "teamcity"):
         ret str.Contains(line, "##teamcity[testStarted name='" + tc_value(name) + "'")
     end
-    ret marker_in_line(line, "=== RUN   " + name)
+    mut text := line
+    if str.EndsWith(text, "\r"):
+        text = str.Substr(text, 0, str.Len(text) - 1)
+    end
+    ret marker_in_line(text, "=== RUN   " + name)
 end
 
 func crashed_test(tf: TestFile, format: str, out: str): str:
@@ -1678,7 +1796,7 @@ func run_round(
         cmd.Env("SALAM_TEST_BENCHTIME", conv.FormatInt(opt.test_benchtime))
     end
     fuzz_env(cmd, opt)
-    r := process.RunCommand(cmd, "", parent_timeout(timeout_ms))
+    r := run_child(cmd, "", parent_timeout(timeout_ms), false)
     cmd.Free()
     ret r
 end
@@ -1702,7 +1820,7 @@ func run_captured(opt &: Dr, path: str, timeout_ms: int, stdin_text: str, merge:
         if merge:
             cmd.stderr_mode = 3
         end
-        r := process.RunCommand(cmd, stdin_text, parent_timeout(timeout_ms))
+        r := run_child(cmd, stdin_text, parent_timeout(timeout_ms), false)
         cmd.Free()
         ret FileRun { built = true, res = r }
     end
@@ -1752,7 +1870,53 @@ func marker_in_line(line: str, want: str): bool:
     ret false
 end
 
+func count_marker(hay: str, want: str): int:
+    if not str.Contains(hay, want):
+        ret 0
+    end
+    mut n := 0
+    lines := str.Split(hay, "\n")
+    defer lines.Free()
+    each raw in lines:
+        mut line := raw
+        if str.EndsWith(line, "\r"):
+            line = str.Substr(line, 0, str.Len(line) - 1)
+        end
+        if marker_in_line(line, want):
+            n++
+        end
+    end
+    ret n
+end
+
+func count_text(hay: str, want: str): int:
+    mut n := 0
+    mut k := str.IndexOf(hay, want)
+    until k >= 0:
+        n++
+        k = str.IndexFrom(hay, want, k + str.Len(want))
+    end
+    ret n
+end
+
+func failed_marks(format: str, out: str, name: str): int:
+    if str.Equals(format, "teamcity"):
+        ret count_text(out, "##teamcity[testFailed name='" + tc_value(name) + "'")
+    end
+    ret count_marker(out, "--- FAIL: " + name)
+end
+
+func skipped_marks(format: str, out: str, name: str): int:
+    if str.Equals(format, "teamcity"):
+        ret count_text(out, "##teamcity[testIgnored name='" + tc_value(name) + "'")
+    end
+    ret count_marker(out, "--- SKIP: " + name)
+end
+
 func has_marker(hay: str, want: str): bool:
+    if not str.Contains(hay, want):
+        ret false
+    end
     lines := str.Split(hay, "\n")
     defer lines.Free()
     each raw in lines:
@@ -2244,7 +2408,7 @@ func run_check_file(opt &: Dr, path: str, ex: Expectations): int:
     flags.Free()
     timeout := ex.timeout_ms > 0 ? ex.timeout_ms : opt.timeout_ms
     started := time.NowMicros()
-    res := process.RunCommand(cmd, "", parent_timeout(timeout))
+    res := run_child(cmd, "", parent_timeout(timeout), false)
     cmd.Free()
     took := elapsed_text(time.NowMicros() - started)
     combined := res.stdout + res.stderr
@@ -2758,9 +2922,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
     mut bad_tests := prior_bad
     if not out_of_time:
         each f in tf.fns:
-            if test_failed_mark(opt.test_format, res.stdout, f.name):
-                bad_tests++
-            end
+            bad_tests += failed_marks(opt.test_format, res.stdout, f.name)
         end
         if fuzzing and res.started and not timed_out:
             gone := crashed_test(tf, opt.test_format, res.stdout)
@@ -2787,7 +2949,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
             still := crashed_test(tf, opt.test_format, res.stdout)
             if str.Len(still) > 0:
                 why := timed_out ? "timed out" : "could not start"
-                if fuzzing and timed_out:
+                if fuzzing and timed_out and not dev_stopped():
                     input_saved = fuzz_save_input(path, still, opt.test_fuzz_input, true, all_out)
                 end
                 if teamcity:
@@ -2891,9 +3053,7 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
         end
         mut skipped_tests := 0
         each f in tf.fns:
-            if test_skipped_mark(opt.test_format, out_text, f.name):
-                skipped_tests++
-            end
+            skipped_tests += skipped_marks(opt.test_format, out_text, f.name)
         end
         mut bad_units := bad_tests
         if bad_units == 0 and failed > 0:
@@ -2982,8 +3142,12 @@ func run_worker():
             if limit > 0 and str.Len(g_rt_opt.test_fuzz) > 0:
                 limit += (fuzz_time_ns(g_rt_opt) / 1000000) as int
             end
-            res := process.RunCommand(cmd, "", parent_timeout(limit))
+            res := run_child(cmd, "", parent_timeout(limit), true)
             cmd.Free()
+            if dev_stopped():
+                res.Free()
+                continue
+            end
             rep := read_report(report)
             mut status := rep.status
             mut reason := rep.reason
@@ -3559,7 +3723,7 @@ func split_line_ref(given: str, path &: str, line &: int): bool:
     ret line > 0
 end
 
-func test_at_line(path: str, line: int): str:
+func test_at_line(path: str, line: int, bench &: bool): str:
     mut tf := TestFile {}
     if not discover_tests(path, tf):
         ret ""
@@ -3571,6 +3735,7 @@ func test_at_line(path: str, line: int): str:
     end
     each b in tf.benches:
         if line >= b.line and line <= b.end_line:
+            bench = true
             ret b.name
         end
     end
@@ -3715,7 +3880,9 @@ func watch_tests(
     mut paths := Vector {} as Vector<str>
     mut stamps := HashMap {} as HashMap<str, i64>
     watch_snapshot(roots, closures, paths, stamps)
-    println i18.Tr("salam test: watching for changes; press Ctrl+C to stop")
+    say_line(
+        opt.test_format, i18.Tr("salam test: watching for changes; press Ctrl+C to stop")
+    )
     io.Flush()
     until not dev_stopped():
         time.Sleep(400)
@@ -3777,11 +3944,14 @@ func watch_tests(
         end
         sort_paths(affected)
         if affected.Len() > 0:
-            println ""
-            println co.Format2(
-                i18.Tr("salam test: %s changed, running %d test file(s)"),
-                co.ArgStr(changed.Get(0)),
-                co.ArgInt(affected.Len() as i64)
+            say_line(opt.test_format, "")
+            say_line(
+                opt.test_format,
+                co.Format2(
+                    i18.Tr("salam test: %s changed, running %d test file(s)"),
+                    co.ArgStr(changed.Get(0)),
+                    co.ArgInt(affected.Len() as i64)
+                )
             )
             io.Flush()
             _rc := run_test_files(opt, affected, file_runs, machine)
@@ -3802,6 +3972,28 @@ func watch_tests(
     paths.Free()
     stamps.Free()
     ret 0
+end
+
+func reads_stdout(format: str): bool:
+    ret str.Equals(format, "json") or str.Equals(format, "junit") or str.Equals(format, "teamcity")
+end
+
+func say_line(format: str, text: str):
+    if reads_stdout(format):
+        io.EPrintln(text)
+    else:
+        println text
+    end
+end
+
+func print_empty_report(format: str):
+    if str.Equals(format, "json"):
+        println "{\"event\":\"summary\",\"files\":0,\"failed_files\":0,\"tests\":0,\"failed\":0,\"skipped\":0}"
+    else str.Equals(format, "junit"):
+        println "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        println "<testsuites name=\"salam test\" tests=\"0\" failures=\"0\" errors=\"0\" skipped=\"0\">"
+        println "</testsuites>"
+    end
 end
 
 func run_test_files(
@@ -3847,6 +4039,10 @@ func run_test_files(
     g_rt_runs = Vector {} as Vector<str>
     each fp in g_rt_paths:
         g_rt_runs.Push(file_runs.Has(fp) ? file_runs.Get(fp) : opt.test_run)
+    end
+    if not g_launch_locked:
+        g_launch_mu = sync.NewMutex()
+        g_launch_locked = true
     end
     mut threads := Vector {} as Vector<thread.Thread>
     repeat jobs:
@@ -3971,6 +4167,14 @@ func run_test_files(
         print str.BufStr(xml)
         println "</testsuites>"
     end
+    if dev_stopped():
+        io.EPrintln(
+            co.Format1(
+                i18.Tr("salam test: stopped; %d file(s) did not finish"), co.ArgInt(not_run as i64)
+            )
+        )
+        ret 130
+    end
     if str.Len(opt.test_run) > 0 and ran == 0:
         io.EPrintln(
             co.Format1(i18.Tr("salam test: no test matches --run=%s"), co.ArgStr(opt.test_run))
@@ -4065,6 +4269,9 @@ end
 
 pub func TestOne(opt &: Dr): int:
     path := opt.input
+    if not opt.test_harness:
+        dev_signals()
+    end
     mut tf := TestFile {}
     if not discover_tests(path, tf):
         io.EPrintln(co.Format1(i18.Tr("cannot read source file '%s'"), co.ArgStr(path)))
@@ -4245,7 +4452,11 @@ pub func Test(opt0 &: Dr): int:
     if opt.test_rerun:
         state := rerun_state_path()
         if not os.Exists(state):
-            println i18.Tr("salam test: the last run in this directory recorded no failed tests")
+            say_line(
+                opt.test_format,
+                i18.Tr("salam test: the last run in this directory recorded no failed tests")
+            )
+            print_empty_report(opt.test_format)
             ret 0
         end
         lines := str.Split(os.ReadFile(state), "\n")
@@ -4261,7 +4472,11 @@ pub func Test(opt0 &: Dr): int:
             parts.Free()
         end
         if roots.Len() == 0:
-            println i18.Tr("salam test: the last run in this directory recorded no failed tests")
+            say_line(
+                opt.test_format,
+                i18.Tr("salam test: the last run in this directory recorded no failed tests")
+            )
+            print_empty_report(opt.test_format)
             ret 0
         end
     else:
@@ -4288,7 +4503,11 @@ pub func Test(opt0 &: Dr): int:
         else os.Exists(r):
             raw.Push(r)
         else split_line_ref(r, ref_path, ref_line) and os.Exists(ref_path):
-            name := test_at_line(ref_path, ref_line)
+            mut in_bench := false
+            name := test_at_line(ref_path, ref_line, in_bench)
+            if in_bench:
+                opt.test_bench = true
+            end
             if str.Len(name) == 0:
                 io.EPrintln(
                     co.Format2(
@@ -4405,19 +4624,20 @@ pub func Test(opt0 &: Dr): int:
         end
     end
     if files.Len() == 0 and not opt.test_watch:
-        println i18.Tr("salam test: no *_test.salam or *.test.salam files found")
+        say_line(
+            opt.test_format, i18.Tr("salam test: no *_test.salam or *.test.salam files found")
+        )
+        print_empty_report(opt.test_format)
         ret 0
     end
     g_rt_extra = extra
     mut rc := 0
-    if opt.test_watch:
-        dev_signals()
-    end
+    dev_signals()
     if files.Len() > 0:
         rc = run_test_files(opt, files, file_runs, machine)
     end
     if not opt.test_watch:
-        ret rc
+        ret dev_stopped() ? 130 : rc
     end
     ret watch_tests(opt, roots, excludes, file_runs, machine)
 end

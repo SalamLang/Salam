@@ -1148,7 +1148,7 @@ want_sub() {
     return 1
 }
 
-EXAMPLE_DIRS="apps basics data editor-selected features games interop stdlib types webframework switch match"
+EXAMPLE_DIRS="apps basics data editor-selected features games interop stdlib types switch match"
 
 want_example() {
     want "$1" && return 0
@@ -1239,7 +1239,10 @@ if want api; then
         done
         if command -v curl >/dev/null 2>&1; then
             case "$(uname -s 2>/dev/null)" in
-            Linux | Darwin) add_job script "api/$lang/public-flow" "tools/bash/test-api-public.sh" "$lang" "tests/$lang/api/public_flow.out" ;;
+            Linux | Darwin)
+                add_job script "api/$lang/public-flow" "tools/bash/test-api-public.sh" "$lang" "tests/$lang/api/public_flow.out"
+                [ -d std/net/api ] && add_job script "api/$lang/programs" "tools/bash/test-api-programs.sh" "$lang" "tests/$lang/api/programs.out"
+                ;;
             esac
         fi
         if command -v curl >/dev/null 2>&1 && [ -d /proc/self ]; then

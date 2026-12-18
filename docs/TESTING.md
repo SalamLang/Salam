@@ -76,7 +76,11 @@ func test_add():
 end
 ```
 
-- A test function takes no parameters and returns nothing.
+- A test function takes no parameters and returns nothing. A `test_`, `bench_` or
+  `fuzz_` function of another shape that nothing in the file calls is not run,
+  and `salam test` prints a warning with its name, file, line and the reason.
+- A test inside a top-level platform `if` (`if SALAM_OS_LINUX:`) runs when that
+  branch is the one being compiled.
 - A unit test file may define `main` (see [Tests in the same file](#tests-in-the-same-file));
   the runner renames it in the copy it compiles and calls the tests from its own.
 - A test may be declared `throw`; an error it throws fails it (see Failures).
@@ -200,6 +204,9 @@ are the same directive, and Arabic `ي` and `ك` match Persian `ی` and `ک`.
 Persian digits are accepted in numeric values, so `// انتظار-کد: ۰` and
 `// EXPECT-EXIT: 0` are the same.
 
+An unknown name that looks like a directive (`// EXPECT-EXT:`) and an unknown
+system in `ONLY-OS` or `SKIP-OS` (`lunix`) get a warning with the line.
+
 ## Golden files
 
 A whole-program test can keep its expected output in files next to it, named
@@ -222,7 +229,9 @@ after the program:
 Before the comparison, carriage returns and trailing newlines are dropped from
 both sides and the version in a `<meta name="generator" content="Salam/...">`
 tag is replaced by `VERSION`. With a `.out` file and no `.exit` or
-`EXPECT-EXIT`, the exit code is not checked, as in `tools/bash/run-tests.sh`.
+`EXPECT-EXIT`, the exit code is not checked, as in `tools/bash/run-tests.sh`,
+but a program killed by a signal fails even when its output matches, unless the
+golden file itself records the crash (a `salam panic:` line).
 A mismatch prints the first line that differs:
 
 ```
@@ -236,7 +245,7 @@ FAIL drift/lines.salam: 1 check(s) failed (40.2ms)
 instead of failing: every `.out` and `.err` file that differs, and the
 `// EXPECT:` lines of a program that has them, one line of output per comment,
 in the place of the old ones. A program that times out or ends with the wrong
-exit code is not updated, because its output may be cut short. Each file that
+exit code, or that crashes, is not updated, because its output may be cut short. Each file that
 changes is listed with `updated`. Unit test processes run with
 `SALAM_TEST_UPDATE=1` in their environment, so a test can rewrite its own golden
 files. Read the diff before you commit it.
@@ -345,7 +354,8 @@ salam test: shuffle seed 482913007
 after another one is found. `--count=N` runs the tests of each file N times in a
 row, to catch a flaky test or warm a cache. With `--count` above 1, a test that
 crashes the program ends that file's run: it is reported as failed and the tests
-after it do not run.
+after it do not run. A crash that `testing.ExpectPanic` announced is not a
+failure, and the other tests and repetitions still run.
 
 ## Watch mode
 
@@ -539,8 +549,7 @@ A test that checks a crash (an index out of range, a `Pop` on an empty
 `salam test` reports the test as passed and goes on with the next one, on every
 backend. A test that returns normally after `ExpectPanic` fails with
 `expected a panic`. Call it in the test function itself, not in a subtest. With
-`--count` above 1, the first repetition runs to the end and the file's run stops
-when the same test panics again in the next one.
+`--count=N` the test has to panic in every repetition.
 
 ```salam fragment
 func test_pop_empty():
@@ -843,7 +852,8 @@ your files. The test files themselves, the standard library
 and `pure` or `server` functions are not instrumented. After the run it prints
 one line per file with the covered and total statement lines, the lines that
 never ran, and a total. `--cover-out=FILE` also writes the numbers as an lcov
-`.info` file for CI tools.
+`.info` file for CI tools. With `--format=json`, `junit` or `teamcity` the table
+goes to standard error, so that standard output holds only the report.
 
 Limits: it counts statement lines, not branches or conditions inside one line;
 a statement written after another one on the same line is not counted; counts
@@ -854,16 +864,24 @@ and `--bench` are refused.
 
 ## Exit codes
 
-- `0`: every selected test passed (skipped files do not fail the run).
-  When a named file or directory holds no test, the run prints `no tests to run`
-  (or that it found no test files) and also ends with `0`. A `--run=parent/sub`
-  whose `sub` matches no subtest runs the parent and says so.
-- `1`: at least one test failed, or `--run`, `--fuzz` or `--rerun-failed` found
-  no test to run
+- `0`: every selected test passed. Skipped files and tests do not fail the run,
+  and a run in which all of them were skipped says so without a `PASS` line.
+  `salam test` without arguments in a directory without test files says that it
+  found none and also ends with `0`.
+- `1`: at least one test failed, a file named by `--report` or `--cover-out`
+  could not be written, or there was nothing to run: a named file or directory
+  holds no test, `--run` (`--run=parent/sub` included), `--fuzz`, `--bench` or
+  `--rerun-failed` matches nothing, or `--skip` or the `[test]` table leaves
+  nothing
 - `2`: the command itself is wrong (a file cannot be read, an unknown
   `--format`, a `FILE:LINE` that no test function holds)
 - `130`: stopped with Ctrl+C (or `SIGTERM`) on Linux and macOS; the running tests
-  are ended and their temporary files removed
+  are ended and their temporary files removed; `--watch` ends with it too
+
+A unit test file passes only when its process says that it ran to the end and
+that as many tests ended as were selected. A program that ends early with exit
+code 0, for example through `os.Exit(0)` in `setup`, fails with `the program
+ended before its tests finished`.
 
 ## Reporting
 

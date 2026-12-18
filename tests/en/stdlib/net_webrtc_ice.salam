@@ -514,7 +514,7 @@ end
 
 func addresses() throw:
     mut a := ice.NewAgent(true)
-    each text in ["[::]", "0:0::0", "::%eth0"]:
+    each text in ["[::]", "0:0::0", "::%eth0", "0:0::0%eth0", "fe80::xyz%eth0", "fe80::1%"]:
         try:
             println "taken", try a.AddSocket(text, 5000)
         catch e:
@@ -705,6 +705,96 @@ func timers() throw:
     b.Free()
 end
 
+func links() throw:
+    mut a := ice.NewAgent(true)
+    mut b := ice.NewAgent(false)
+    first := try a.AddSocket("fe80::1%eth0", 4001)
+    second := try b.AddSocket("fe80::2%eth0", 4002)
+    try a.SetPeer(b.Ufrag(), b.Password())
+    try b.SetPeer(a.Ufrag(), a.Password())
+    known := try a.AddRemote(candidate("host", "FE80:0::2%eth0", 4002))
+    mut now := 1000 as i64
+    until now < 6000 and not is_up(a, b):
+        a.Tick(now)
+        b.Tick(now)
+        mut one := a.Poll()
+        until one.data.Len() > 0:
+            b.Feed(second, "FE80::0:1%eth0", 4001, one.data, now)
+            one.Free()
+            one = a.Poll()
+        end
+        one = b.Poll()
+        until one.data.Len() > 0:
+            a.Feed(first, "Fe80::2%eth0", 4002, one.data, now)
+            one.Free()
+            one = b.Poll()
+        end
+        now += 10
+    end
+    println "on one link", known, is_up(a, b), a.SelectedHost(), a.LocalCount(), b.LocalCount()
+    a.Free()
+    b.Free()
+end
+
+func named() throw:
+    mut b := ice.NewAgent(false)
+    repeat 4 in i:
+        at := try b.AddSocket("192.0.2.2", 4002 + i)
+        if at != i:
+            println "an odd socket number"
+        end
+    end
+    mut known := 0
+    repeat 25 in k:
+        if try b.AddRemote(candidate("host", "198.51.100.9", 5000 + k)):
+            known++
+        end
+    end
+    try b.SetPeer("abcd", "0123456789012345678901")
+    user := b.Ufrag() + ":abcd"
+    n := try forged(b, user, b.Password(), "192.0.2.50", true)
+    b.Tick(2000 as i64)
+    mut one := b.Poll()
+    println "named in a full list", known, n > 20, one.host
+    one.Free()
+    b.Free()
+end
+
+func flooded() throw:
+    mut a := ice.NewAgent(true)
+    mut b := ice.NewAgent(false)
+    try couple(a, b, true)
+    mut net := Net {}
+    run(a, b, net, 5000, true)
+    mut hello := bytes("salam")
+    mut taken := 0
+    try:
+        repeat 300:
+            try a.Send(hello)
+            taken++
+        end
+    catch e:
+        println "queue", taken, e.kind
+    end
+    hello.Free()
+    a.Tick(net.now + 7000)
+    mut probes := 0
+    mut data := 0
+    mut one := a.Poll()
+    until one.data.Len() > 0:
+        if stun.IsMessage(one.data):
+            probes++
+        else:
+            data++
+        end
+        one.Free()
+        one = a.Poll()
+    end
+    println "both sent", data, probes
+    a.Free()
+    b.Free()
+end
+
 func main:
     try:
         try connect()
@@ -728,6 +818,9 @@ func main:
         try far_away()
         try too_late()
         try timers()
+        try links()
+        try named()
+        try flooded()
     catch e:
         println "failed", e.kind, e.message
     end

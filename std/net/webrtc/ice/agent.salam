@@ -78,14 +78,56 @@ func _new_names(c &: Core):
     c.secret = crypto.RandomToken(16)
 end
 
-func _is_ip(host: str): bool:
-    if not rawsock.IsIPv4(host) and not rawsock.IsIPv6(host):
-        ret false
+func _canon(host: str): str:
+    mut from := 0
+    mut n := host.Len()
+    if n >= 2 and host[0] as int == 91 and host[n - 1] as int == 93:
+        from = 1
+        n -= 2
     end
-    plain := rawsock.CanonIP(host)
-    wild := plain == "0.0.0.0" or plain == "::" or plain.StartsWith("::%")
+    mut cut := n
+    repeat n in i:
+        if cut == n and host[from + i] as int == 37:
+            cut = i
+        end
+    end
+    if cut == 0 or cut == n - 1:
+        ret ""
+    end
+    plain := host.Substr(from, cut)
+    defer mem.Free(plain as void*)
+    if not rawsock.IsIPv6(plain) and (cut < n or not rawsock.IsIPv4(plain)):
+        ret ""
+    end
+    base := rawsock.CanonIP(plain)
+    if base == "0.0.0.0" or base == "::":
+        _drop_text(base)
+        ret ""
+    end
+    if cut == n:
+        ret base
+    end
+    zone := host.Substr(from + cut, n - cut)
+    whole := base + zone
+    _drop_text(base)
+    _drop_text(zone)
+    ret whole
+end
+
+func _bare(host: str): str:
+    repeat host.Len() in i:
+        if host[i] as int == 37:
+            ret host.Substr(0, i)
+        end
+    end
+    ret str.Clone(host)
+end
+
+func _is_ip(host: str): bool:
+    plain := _canon(host)
+    good := plain.Len() > 0
     _drop_text(plain)
-    ret not wild
+    ret good
 end
 
 func _is_udp(protocol: str): bool:
@@ -223,11 +265,21 @@ func _find_pair(c: Core, local: int, remote: int): int:
     ret -1
 end
 
-func _weakest(c: Core): int:
+func _worth(p: Pair): int:
+    if p.state == _BAD:
+        ret 0
+    end
+    if p.state == _WAITING:
+        ret 1
+    end
+    ret p.state == _SENT ? 2 : 3
+end
+
+func _weakest(c: Core, force: bool): int:
     mut worst := -1
     repeat c.pairs.Len() in i:
         p := c.pairs.Get(i)
-        if i == c.chosen or p.hot or p.nominated or (p.state != _WAITING and p.state != _BAD):
+        if i == c.chosen or p.nominated or (not force and (p.hot or _worth(p) > 1)):
             continue
         end
         if worst < 0:
@@ -235,14 +287,16 @@ func _weakest(c: Core): int:
             continue
         end
         other := c.pairs.Get(worst)
-        if p.state == other.state ? _better(other, p) : p.state == _BAD:
+        mine := _worth(p)
+        theirs := _worth(other)
+        if mine < theirs or (mine == theirs and _better(other, p)):
             worst = i
         end
     end
     ret worst
 end
 
-func _admit(c &: Core, local: int, remote: int): int:
+func _admit(c &: Core, local: int, remote: int, force: bool): int:
     here := c.locals.Get(local).host
     there := c.remotes.Get(remote).host
     if _is_six(here) != _is_six(there) or _is_link_local(here) != _is_link_local(there):
@@ -256,12 +310,12 @@ func _admit(c &: Core, local: int, remote: int): int:
         c.pairs.Push(p)
         ret c.pairs.Len() - 1
     end
-    at := _weakest(c)
+    at := _weakest(c, force)
     if at < 0:
         ret -1
     end
     mut old := c.pairs.Get(at)
-    if old.state != _BAD and not _better(p, old):
+    if not force and old.state != _BAD and not _better(p, old):
         ret -1
     end
     old.id.Free()
@@ -275,14 +329,14 @@ func _pair_local(c &: Core, local: int):
         ret
     end
     repeat c.remotes.Len() in r:
-        _admit(c, local, r)
+        _admit(c, local, r, false)
     end
 end
 
 func _pair_remote(c &: Core, remote: int):
     repeat c.locals.Len() in l:
         if _is_socket(c, l):
-            _admit(c, l, remote)
+            _admit(c, l, remote, false)
         end
     end
 end
@@ -304,7 +358,7 @@ func _add_local(c &: Core, host: str, port: int, kind: int, base: int): int:
         ret -1
     end
     mut one := Place {}
-    one.host = rawsock.CanonIP(host)
+    one.host = _canon(host)
     known := base < 0 ? _find_socket(c, one.host, port) : _find(c.locals, one.host, port)
     if known >= 0 or c.locals.Len() >= _MAX_CANDIDATES:
         _drop_text(one.host)
@@ -327,7 +381,7 @@ func _add_remote(c &: Core, host: str, port: int, kind: int, priority: i64): int
         ret -1
     end
     mut one := Place {}
-    one.host = rawsock.CanonIP(host)
+    one.host = _canon(host)
     known := _find(c.remotes, one.host, port)
     if known >= 0 or c.remotes.Len() >= _MAX_CANDIDATES:
         _drop_text(one.host)
@@ -359,7 +413,13 @@ end
 
 func _queue(c &: Core, local: int, host: str, port: int, data: Vector<u8>):
     if c.out.Len() >= _MAX_OUT:
-        mut old := c.out.RemoveAt(0)
+        mut first := 0
+        repeat c.out.Len() in i:
+            if c.out.Get(c.out.Len() - 1 - i)._payload:
+                first = c.out.Len() - 1 - i
+            end
+        end
+        mut old := c.out.RemoveAt(first)
         old.Free()
     end
     mut one := Datagram {}
@@ -395,7 +455,7 @@ func _gather(c &: Core, local: int, host: str, port: int, now: i64): bool:
     if c.gather_wire.Len() == 0:
         ret false
     end
-    server := rawsock.CanonIP(host)
+    server := _canon(host)
     c.gather_host = _swap(c.gather_host, server)
     _drop_text(server)
     c.gather_port = port
@@ -500,8 +560,10 @@ end
 func _answer(c &: Core, m: stun.Message, local: int, host: str, port: int, welcome: bool):
     mut out := stun.NewReply(m, welcome)
     if welcome:
+        plain := _bare(host)
+        defer _drop_text(plain)
         try:
-            try out.AddAddress(stun.XOR_MAPPED_ADDRESS, stun.Address { host = host, port = port })
+            try out.AddAddress(stun.XOR_MAPPED_ADDRESS, stun.Address { host = plain, port = port })
         catch:
             out.Free()
             ret
@@ -595,16 +657,20 @@ func _on_request(c &: Core, m: stun.Message, local: int, host: str, port: int, n
     if remote < 0:
         ret
     end
-    _answer(c, m, local, host, port, true)
+    named := m.Has(stun.USE_CANDIDATE) and not c.leads
     mut at := _find_pair(c, local, remote)
     if at < 0:
-        at = _admit(c, local, remote)
+        at = _admit(c, local, remote, named)
     end
+    if at < 0 and named:
+        ret
+    end
+    _answer(c, m, local, host, port, true)
     if at < 0:
         ret
     end
     mut p := c.pairs.Get(at)
-    if m.Has(stun.USE_CANDIDATE) and not c.leads:
+    if named:
         p.nominated = true
     end
     if p.state == _WAITING or p.state == _BAD:
@@ -620,7 +686,13 @@ end
 func _learn(c &: Core, m: stun.Message, kind: int, base: int): bool:
     try:
         seen := try m.MappedAddress()
-        at := _add_local(c, seen.host, seen.port, kind, base)
+        from := c.locals.Get(base)
+        own := _bare(from.host)
+        mut at := base
+        if seen.port != from.port or seen.host != own:
+            at = _add_local(c, seen.host, seen.port, kind, base)
+        end
+        _drop_text(own)
         _drop_text(seen.host)
         ret at != -1
     catch:
@@ -748,7 +820,10 @@ func _feed(c &: Core, local: int, host: str, port: int, data: Vector<u8>, now: i
     if not _is_socket(c, local) or data.Len() == 0 or port < 1 or port > 65535:
         ret
     end
-    source := rawsock.CanonIP(host)
+    source := _canon(host)
+    if source.Len() == 0:
+        ret
+    end
     defer _drop_text(source)
     if not stun.IsMessage(data):
         _take(c, local, source, port, data)

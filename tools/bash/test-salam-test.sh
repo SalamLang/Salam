@@ -677,6 +677,23 @@ print([x.get("message") for x in e.parse(sys.argv[1]).iter("skipped")])' raw.xml
 else
     printf '%s\n' True "['first reason\\\\nsecond reason']"
 fi
+mkdir hooks hooks/up hooks/down hooks/repeat
+{
+    printf 'import testing\n\nfunc setup():\n    testing.AssertEqInt(1, 2)\nend\n\n'
+    printf 'func test_one():\n    testing.AssertTrue(true)\nend\n'
+} >hooks/up/up_test.salam
+{
+    printf 'import testing\n\nfunc teardown():\n    testing.AssertEqInt(3, 4)\nend\n\n'
+    printf 'func test_one():\n    testing.Log("a note")\n    testing.AssertTrue(true)\nend\n'
+} >hooks/down/down_test.salam
+for b in native c vm tree; do
+    step test hooks/up hooks/down --no-parallel "--backend=$b"
+done
+step test hooks/up hooks/down --no-parallel --format=json
+step test hooks/up --format=junit
+step test hooks/up hooks/down --no-parallel --format=teamcity
+printf 'func bench_bad():\n    repeat 100:\n        testing.AssertTrue(false)\n    end\nend\n' >hooks/repeat/b_test.salam
+step test hooks/repeat --bench
 echo "== test --help"
 "$salam" test --help >"$work/out.txt" 2>&1
 echo "exit $?"

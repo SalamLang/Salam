@@ -9,9 +9,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Added
 
 - Device packages with one shape on every system: `IsSupported()` says whether the target has a backend, and other targets build and report no support. None of them has been tried on real phones or boards yet, so please report what you see.
-  - `device.camera` (live frames) and `device.sound` (microphone and playback) on Android, iOS and Linux.
+  - `device.camera` (live frames) on Android, iOS, Linux and the web, and `device.sound` (microphone and playback) on Android, iOS and Linux.
   - `device.ble` (connect, read, write, subscribe) on Android, iOS and Linux.
   - `device.sensor` (motion and environment sensors) on Android, iOS and the web.
+  - `device.nfc` (read and write NDEF tags) on Android, iOS and, in Chrome on Android, the web.
   - `device.files` (file and photo pickers, save as, the gallery) on Android, iOS, Linux and the web.
   - `device.gamepad` on every platform, `device.speech` (text to speech, and dictation where the browser has it) on the web, Linux, Windows and macOS.
   - `device.mediasession` (media keys and "now playing") on the web and Linux, `device.system` (sleep, power source, heat, displays, drives) on Linux, Windows and macOS.

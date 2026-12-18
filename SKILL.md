@@ -1626,7 +1626,8 @@ KillGroup Close`. Reads take a time in ms (0 only looks, negative waits
   `Wait(ms)` returns a `Status` (`exited code signaled signal timed_out`,
   `Success ReturnCode`). `RunTimeout(program, args, text, ms)` and
   `RunCommand` capture stdout and stderr without deadlock and kill on
-  timeout (`RunResult`, `Free` it). **`os.pty`** `Open(cmd, rows, cols):
+  timeout (`RunResult`, `Free` it). `max_output` on the `Command` keeps at most
+  that many bytes of each stream and sets `truncated`. **`os.pty`** `Open(cmd, rows, cols):
 process.Child` runs a program on a pseudo terminal (POSIX only; type
   `\r` for Enter), `Resize GetSize Supported`.
   **`os.signal`** (POSIX signals; Windows has safe stubs): block, then

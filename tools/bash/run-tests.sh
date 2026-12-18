@@ -1495,6 +1495,8 @@ collect_example_dir() {
                 skip="opens a modal window; set SALAM_TEST_INTERACTIVE=1 on a desktop session"
             elif [ -f "$base.posix" ] && [ "$HOST_OS" = windows ]; then
                 skip="needs a POSIX host"
+            elif [ -f "$base.linux" ] && [ "$HOST_OS" != linux ]; then
+                skip="needs a Linux host"
             elif [ -f "$base.x11" ] && ! x11_available; then
                 skip="needs an X server: set DISPLAY or install xvfb-run"
             elif [ -f "$base.alsa" ] && ! alsa_available; then

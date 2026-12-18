@@ -68,6 +68,10 @@ mut _li := 0 as i64
 mut _lstart := 0 as i64
 mut _biter := 0 as i64
 mut _breset := false
+mut _ballocs := 0 as i64
+mut _bbytes := 0 as i64
+mut _biter_allocs := 0 as i64
+mut _biter_bytes := 0 as i64
 
 func drop_strs(v: Vector<str>):
     repeat v.Len() in i:
@@ -363,8 +367,25 @@ func temp_name(base: str, k: int): str:
     ret name
 end
 
+func bench_mark():
+    if defined(SALAM_BENCHMEM):
+        _ballocs = mem.AllocCount()
+        _bbytes = mem.AllocBytes()
+    end
+    ret
+end
+
+func iter_mark():
+    if defined(SALAM_BENCHMEM):
+        _biter_allocs = mem.AllocCount()
+        _biter_bytes = mem.AllocBytes()
+    end
+    ret
+end
+
 func bench_tick(): bool:
     if _breset:
+        iter_mark()
         _biter = time.MonoNanos()
     end
     if _ldone:
@@ -459,10 +480,14 @@ func name_matches(name: str, pattern: str): bool:
     if str.Len(pattern) == 0:
         ret true
     end
-    alts := str.Split(pattern, "|")
+    plain := str.Replace(name, "\u200c", " ")
+    defer mem.Free(plain as void*)
+    wanted := str.Replace(pattern, "\u200c", " ")
+    defer mem.Free(wanted as void*)
+    alts := str.Split(wanted, "|")
     defer drop_strs(alts)
     each a in alts:
-        if one_matches(name, a):
+        if one_matches(plain, a):
             ret true
         end
     end
@@ -531,13 +556,28 @@ func dur_text(nanos: i64): str:
 end
 
 func bench_report(n: i64, elapsed: i64):
+    total_allocs := mem.AllocCount() - _ballocs
+    total_bytes := mem.AllocBytes() - _bbytes
     tenths := elapsed * 10 / n
     shown := conv.FormatInt(tenths / 10) + "." + conv.FormatInt(tenths % 10)
     if _tformat == 1:
         println "##teamcity[buildStatisticValue key='" + tc_escape(_tname) + " ns/op' value='" +
             shown + "']"
     end
-    println "bench " + _tname + ": " + shown + " ns/op (" + conv.FormatInt(n) + " runs)"
+    mut line := "bench " + _tname + ": " + shown + " ns/op (" + conv.FormatInt(n) + " runs)"
+    if defined(SALAM_BENCHMEM):
+        allocs := total_allocs / n
+        bytes := total_bytes / n
+        line += ", " + conv.FormatInt(bytes) + " B/op, " + conv.FormatInt(allocs) + " allocs/op"
+        if _tformat == 1:
+            println "##teamcity[buildStatisticValue key='" + tc_escape(_tname) + " B/op' value='" +
+                conv.FormatInt(bytes) + "']"
+            println "##teamcity[buildStatisticValue key='" + tc_escape(_tname) + " allocs/op' value='" +
+                conv.FormatInt(allocs) + "']"
+        end
+    end
+    println line
+    mem.Free(line as void*)
 end
 
 @en "Assert"
@@ -850,6 +890,7 @@ pub func Loop(): bool:
         _ldone = false
         _ln = 1
         _li = 0
+        bench_mark()
         _lstart = time.MonoNanos()
     end
     if _li < _ln:
@@ -865,6 +906,7 @@ pub func Loop(): bool:
     end
     _ln = grow_runs(_ln, elapsed)
     _li = 1
+    bench_mark()
     _lstart = time.MonoNanos()
     ret true
 end
@@ -874,16 +916,27 @@ end
 pub func BenchReset():
     now := time.MonoNanos()
     if _lon:
+        bench_mark()
         _lstart = now
         ret
     end
     _breset = true
     if _biter > 0:
         _bstart += now - _biter
+        if defined(SALAM_BENCHMEM):
+            _ballocs += mem.AllocCount() - _biter_allocs
+            _bbytes += mem.AllocBytes() - _biter_bytes
+        end
     else:
+        if _bi > 1:
+            _bn -= _bi - 1
+            _bi = 1
+        end
         _bstart = now
+        bench_mark()
     end
     _biter = now
+    iter_mark()
 end
 
 @en "AssertGolden"
@@ -910,10 +963,16 @@ pub func AssertGolden(name: str, got: str, line: int = 0, file: str = ""):
         _m := os.MkdirAll(path.Substr(0, cut))
         if os.WriteFile(path, got) >= 0:
             _tpass++
-            pad := indent(str.Len(_tname) > 0 and _tformat == 0 ? _tdepth + 1 : 0)
-            println pad + "updated " + path
-            mem.Free(pad as void*)
-            io.Flush()
+            told := os.Env("SALAM_TEST_UPDATED")
+            defer mem.Free(told as void*)
+            if str.Len(told) > 0:
+                _a := os.AppendFile(told, path + "\n")
+            else:
+                pad := indent(str.Len(_tname) > 0 and _tformat == 0 ? _tdepth + 1 : 0)
+                println pad + "updated " + path
+                mem.Free(pad as void*)
+                io.Flush()
+            end
         else:
             report_at("golden " + path + ": cannot write the file", line, file)
         end
@@ -1286,6 +1345,9 @@ pub func SuiteStart(file: str):
         end
     end
     mem.Free(prior as void*)
+    skips := os.Env("SALAM_TEST_PRIOR_SKIPS")
+    _tskips = conv.ParseIntOr(skips, 0) as int
+    mem.Free(skips as void*)
     if _tformat == 1 and str.Len(_tafter) == 0:
         println "##teamcity[testSuiteStarted name='" + tc_escape(file) +
             "' locationHint='salam://" + tc_escape(file) + "']"
@@ -1386,6 +1448,7 @@ end
 pub func BenchStart():
     _bn = 1
     _bi = 0
+    bench_mark()
     _bstart = time.MonoNanos()
 end
 
@@ -1416,6 +1479,7 @@ pub func BenchMore(): bool:
     end
     _bn = next
     _bi = 1
+    bench_mark()
     _bstart = time.MonoNanos()
     ret true
 end

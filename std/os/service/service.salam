@@ -20,8 +20,10 @@ import os
 import mem
 import str
 import filepath
-import os.user
+import os.internal.tool
+import os.process
 import os.shell
+import os.user
 
 // Behavior notes:
 // - UserAgent: user-session agent (macOS LaunchAgent plist in ~/Library/LaunchAgents,
@@ -331,21 +333,24 @@ if SALAM_OS_LINUX:
         ret out
     end
 
-    func _systemctl_user(args: str): int:
-        cmd := "systemctl --user ".Concat(args)
-        defer mem.Free(cmd as void*)
-        ret shell.System(cmd)
-    end
-
-    func _systemctl_sys(args: str): int:
-        cmd := "systemctl ".Concat(args)
-        defer mem.Free(cmd as void*)
-        ret shell.System(cmd)
-    end
-
-    func _systemctl(kind: Kind, args: str): int:
-        if kind == Kind.SystemService: ret _systemctl_sys(args) end
-        ret _systemctl_user(args)
+    func _systemctl(kind: Kind, verb: str, id: str): int:
+        mut args := Vector {} as Vector<str>
+        defer args.Free()
+        if kind != Kind.SystemService:
+            args.Push("--user")
+        end
+        args.Push(verb)
+        unit := id + ".service"
+        defer mem.Free(unit as void*)
+        if id.Len() > 0:
+            args.Push("--")
+            args.Push(unit)
+        end
+        mut p := process.Start("systemctl", args)
+        if p.pid <= 0:
+            ret 127
+        end
+        ret process.Wait(p)
     end
 end
 
@@ -406,11 +411,9 @@ pub func Install(spec: Spec): bool:
         content := _build_unit(spec)
         defer mem.Free(content as void*)
         if io.WriteFile(path, content) < 0: ret false end
-        _ := _systemctl(spec.kind, "daemon-reload")
+        _ := _systemctl(spec.kind, "daemon-reload", "")
         if spec.run_at_load:
-            en := "enable ".Concat(spec.id).Concat(".service")
-            defer mem.Free(en as void*)
-            _ := _systemctl(spec.kind, en)
+            _ := _systemctl(spec.kind, "enable", spec.id)
         end
         ret true
     else SALAM_OS_WINDOWS:
@@ -455,15 +458,13 @@ pub func Uninstall(id: str, kind: Kind): bool:
         ret true
     else SALAM_OS_LINUX:
         _ := Stop(id, kind)
-        dis := "disable ".Concat(id).Concat(".service")
-        defer mem.Free(dis as void*)
-        _ := _systemctl(kind, dis)
+        _ := _systemctl(kind, "disable", id)
         path := _unit_path(id, kind)
         defer mem.Free(path as void*)
         if os.Exists(path):
             if os.Remove(path) != 0: ret false end
         end
-        _ := _systemctl(kind, "daemon-reload")
+        _ := _systemctl(kind, "daemon-reload", "")
         ret true
     else SALAM_OS_WINDOWS:
         if kind == Kind.UserAgent:
@@ -495,9 +496,7 @@ pub func Start(id: str, kind: Kind): bool:
         defer mem.Free(path as void*)
         ret _launchctl("load", path) == 0
     else SALAM_OS_LINUX:
-        args := "start ".Concat(id).Concat(".service")
-        defer mem.Free(args as void*)
-        ret _systemctl(kind, args) == 0
+        ret _systemctl(kind, "start", id) == 0
     else SALAM_OS_WINDOWS:
         if kind == Kind.UserAgent:
             // No persistent daemon process guaranteed; user agents run at login.
@@ -523,9 +522,7 @@ pub func Stop(id: str, kind: Kind): bool:
         defer mem.Free(path as void*)
         ret _launchctl("unload", path) == 0
     else SALAM_OS_LINUX:
-        args := "stop ".Concat(id).Concat(".service")
-        defer mem.Free(args as void*)
-        ret _systemctl(kind, args) == 0
+        ret _systemctl(kind, "stop", id) == 0
     else SALAM_OS_WINDOWS:
         if kind == Kind.UserAgent:
             ret false
@@ -545,9 +542,7 @@ end
 @fa "راه‌اندازی مجدد"
 pub func Restart(id: str, kind: Kind): bool:
     if SALAM_OS_LINUX:
-        args := "restart ".Concat(id).Concat(".service")
-        defer mem.Free(args as void*)
-        ret _systemctl(kind, args) == 0
+        ret _systemctl(kind, "restart", id) == 0
     else:
         _ := Stop(id, kind)
         ret Start(id, kind)
@@ -568,17 +563,11 @@ pub func IsInstalled(id: str, kind: Kind): bool:
         ret os.Exists(path)
     else SALAM_OS_WINDOWS:
         if kind == Kind.UserAgent:
-            cmd := "reg query HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v ".Concat(
-                _quote_cmd_arg(id)
-            ).Concat(" >nul 2>&1")
-            defer mem.Free(cmd as void*)
-            ret shell.System(cmd) == 0
+            ret tool.Code("reg", [
+                "query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", id
+            ]) == 0
         else:
-            sid := _quote_cmd_arg(id)
-            cmd := "sc query ".Concat(sid).Concat(" >nul 2>&1")
-            mem.Free(sid as void*)
-            defer mem.Free(cmd as void*)
-            ret shell.System(cmd) == 0
+            ret tool.Code("sc", ["query", id]) == 0
         end
     else:
         ret false
@@ -590,15 +579,8 @@ end
 pub func Status(id: str, kind: Kind): str:
     if IsInstalled(id, kind) == false: ret "not-installed" end
     if SALAM_OS_LINUX:
-        args := "is-active ".Concat(id).Concat(".service")
-        defer mem.Free(args as void*)
-        rc := _systemctl(kind, args)
+        rc := _systemctl(kind, "is-active", id)
         if rc == 0: ret "running" end
-        // Try to distinguish enabled/failed/stopped when installed.
-        show := "show -p ActiveState --value ".Concat(id).Concat(".service")
-        defer mem.Free(show as void*)
-        r := _systemctl(kind, show)
-        // _systemctl returns exit code only; fall back to basic classification.
         if rc == 3: ret "stopped" end
         ret "installed"
     else SALAM_OS_MAC:
@@ -606,17 +588,12 @@ pub func Status(id: str, kind: Kind): str:
         ret "installed"
     else SALAM_OS_WINDOWS:
         if kind == Kind.SystemService:
-            sid := _quote_cmd_arg(id)
-            cmd := "sc query ".Concat(sid)
-            mem.Free(sid as void*)
-            defer mem.Free(cmd as void*)
-            r := shell.Exec(cmd)
+            text := tool.Read("sc", ["query", id])
             mut st := "installed"
-            if str.Contains(r.out, "RUNNING"): st = "running" end
-            if str.Contains(r.out, "STOPPED"): st = "stopped" end
-            if str.Contains(r.out, "START_PENDING") or str.Contains(r.out, "STOP_PENDING"): st = "pending" end
-            mem.Free(r.out as void*)
-            mem.Free(r.err as void*)
+            if str.Contains(text, "RUNNING"): st = "running" end
+            if str.Contains(text, "STOPPED"): st = "stopped" end
+            if str.Contains(text, "START_PENDING") or str.Contains(text, "STOP_PENDING"): st = "pending" end
+            mem.Free(text as void*)
             ret st
         end
         // UserAgent is a Run entry; treat presence as enabled-at-login.

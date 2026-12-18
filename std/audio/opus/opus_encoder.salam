@@ -1,0 +1,421 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package opus
+
+import compress
+import mem
+
+const _BAND_RATE := [9000, 9000, 11000, 12000]
+const _BAND_VOICE := [0, 0, 2500, 2000]
+const _BAND_HOLD := [700, 700, 1000, 2000]
+const _BAND_STOP := [13, 17, 17, 19, 21]
+
+struct _EncState:
+    pub rate: int = 0
+    pub channels: int = 0
+    pub frame: int = 0
+    pub bitrate: int = 0
+    pub vbr: bool = true
+    pub complexity: int = 9
+    pub loss: int = 0
+    pub voice: int = 48
+    pub celt: _CeltEnc = _CeltEnc {}
+    pub work: _Work = _Work {}
+    pub coder: _RangeCoder = _RangeCoder {}
+    pub coded: int = 1
+    pub band: int = 4
+    pub auto_band: int = 4
+    pub first: bool = true
+    pub width: int = 16384
+    pub dc0: f64 = 0.0
+    pub dc1: f64 = 0.0
+    pub pcm: f64* = null
+    pub input: f64* = null
+    pub parts: u8* = null
+    pub out: u8* = null
+    pub sizes: int* = null
+    pub range: u32 = 0 as u32
+end
+
+@en "Encoder"
+@fa "کدگذار"
+pub struct Encoder:
+    @en "rate"
+    @fa "نرخ"
+    pub rate: int = 0
+    @en "channels"
+    @fa "کانال ها"
+    pub channels: int = 0
+    @en "state"
+    @fa "وضعیت"
+    pub state: _EncState = _EncState {}
+    @en "Ready"
+    @fa "آماده است"
+    pub func Ready(): bool:
+        ret this.state.pcm != null
+    end
+    @en "SetBitrate"
+    @fa "تنظیم نرخ بیت"
+    pub func SetBitrate(bits: int):
+        this.state.bitrate = bits <= 0 ? 0 : _iclamp(bits, 6000, 300000 * _imax(1, this.channels))
+    end
+    @en "SetFrame"
+    @fa "تنظیم فریم"
+    pub func SetFrame(ms: f64): bool:
+        if not (ms >= 2.5 and ms <= 60.0):
+            ret false
+        end
+        samples := ((ms * (this.rate as f64)) / 1000.0) as int
+        ret _set_frame(this.state, samples)
+    end
+    @en "SetComplexity"
+    @fa "تنظیم پیچیدگی"
+    pub func SetComplexity(level: int):
+        this.state.complexity = _iclamp(level, 0, 10)
+    end
+    @en "SetVBR"
+    @fa "تنظیم نرخ متغیر"
+    pub func SetVBR(enabled: bool):
+        this.state.vbr = enabled
+    end
+    @en "SetLoss"
+    @fa "تنظیم گم‌شدن"
+    pub func SetLoss(percent: int):
+        this.state.loss = _iclamp(percent, 0, 100)
+    end
+    @en "FrameSamples"
+    @fa "نمونه های فریم"
+    pub func FrameSamples(): int:
+        ret this.state.frame
+    end
+    @en "Delay"
+    @fa "تاخیر"
+    pub func Delay(): int:
+        ret this.rate / 400
+    end
+    @en "Encode"
+    @fa "کدگذاری"
+    pub func Encode(pcm: Vector<i16>, ok &: bool): compress.ByteBuf:
+        ok = this.Ready() and pcm.Len() == this.state.frame * this.channels
+        ret _encode_take(this.state, pcm, ok)
+    end
+    @en "FinalRange"
+    @fa "دامنه پایانی"
+    pub func FinalRange(): u32:
+        ret this.state.range
+    end
+    @en "Reset"
+    @fa "بازنشانی"
+    pub func Reset():
+        _encoder_reset(this.state)
+    end
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        _encoder_free(this.state)
+    end
+end
+
+func _set_frame(st &: _EncState, samples: int): bool:
+    unit := st.rate / 400
+    if unit == 0 or samples % unit != 0:
+        ret false
+    end
+    count := samples / unit
+    if count != 1 and count != 2 and count != 4 and count != 8 and count != 16 and count != 24:
+        ret false
+    end
+    st.frame = samples
+    ret true
+end
+
+func _fair_rate(st &: _EncState, bitrate: int, ch: int, frames: int, celt: bool): int:
+    mut v := bitrate
+    if frames > 50:
+        v -= (40 * ch + 20) * (frames - 50)
+    end
+    if not st.vbr:
+        v -= v / 12
+    end
+    v = (v * (90 + st.complexity)) / 100
+    if celt:
+        ret st.complexity < 5 ? (v * 9) / 10 : v
+    end
+    ret v - (v * st.loss) / (12 * st.loss + 20)
+end
+
+func _pick_channels(st &: _EncState, bitrate: int, frames: int):
+    if st.channels == 2:
+        limit := 17000 + ((st.voice * st.voice * 2000) >> 14)
+        rate := _fair_rate(st, bitrate, 2, frames, false)
+        st.coded = rate > limit + (st.coded == 2 ? -1000 : 1000) ? 2 : 1
+    end
+end
+
+func _pick_band(st &: _EncState, rate: int):
+    mut band := 4
+    until band > 0:
+        mut limit := _BAND_RATE[band - 1] + ((st.voice * st.voice * _BAND_VOICE[band - 1]) >> 14)
+        if not st.first:
+            limit += st.auto_band >= band ? -_BAND_HOLD[band - 1] : _BAND_HOLD[band - 1]
+        end
+        if rate >= limit:
+            break
+        end
+        band--
+    end
+    if band == 1:
+        band = 2
+    end
+    st.auto_band = band
+    most := st.rate <= 8000 ? 0 : (st.rate <= 16000 ? 2 : (st.rate <= 24000 ? 3 : 4))
+    st.band = _imin(band, most)
+end
+
+func _narrow_stereo(st &: _EncState, frame: int, rate: int):
+    mut width := 16384
+    if rate < 16000:
+        width = 0
+    else rate <= 32000:
+        width = 16384 - (2048 * (32000 - rate)) / (rate - 14000)
+    end
+    if st.channels == 2 and (st.width < 16384 or width < 16384):
+        g0 := 1.0 - (st.width as f64) / 16384.0
+        g1 := 1.0 - (width as f64) / 16384.0
+        step := 48000 / st.rate
+        repeat frame in i:
+            mut g := g1
+            if i * step < 120:
+                w := _WINDOW[i * step] * _WINDOW[i * step]
+                g = w * g1 + (1.0 - w) * g0
+            end
+            d := g * 0.5 * (st.input[2 * i] - st.input[2 * i + 1])
+            st.input[2 * i] -= d
+            st.input[2 * i + 1] += d
+        end
+        st.width = width
+    end
+end
+
+func _reject_dc(st &: _EncState, at: int, frame: int, c: int, memory: f64): f64:
+    coef := 18.9 / (st.rate as f64)
+    mut m := memory
+    repeat frame in i:
+        k := i * st.channels + c
+        x := st.pcm[at + k]
+        st.input[k] = x - m
+        m = coef * x + 1.0e-30 + (1.0 - coef) * m
+    end
+    ret m
+end
+
+func _celt_toc(st &: _EncState, frame: int): int:
+    units := (frame * 400) / st.rate
+    size := units >= 8 ? 3 : units >> 1
+    ret 128 | (_imax(0, st.band - 1) << 5) | (size << 3) | (st.coded == 2 ? 4 : 0)
+end
+
+func _encode_frame(st &: _EncState, at: int, frame: int, dst: int, room: int, fixed: bool): int:
+    frames := st.rate / frame
+    mut most := _imin(1276, room)
+    mut bitrate := st.bitrate > 0 ? st.bitrate : 60 * frames + st.rate * st.channels
+    bitrate = _imax(bitrate, 24 * frames)
+    if not st.vbr:
+        most = _imin((12 * bitrate / 8 + 6 * frames) / (12 * frames), most)
+        bitrate = most * frames * 8
+    end
+    if not fixed:
+        _pick_channels(st, bitrate, frames)
+        _pick_band(st, _fair_rate(st, bitrate, st.coded, frames, true))
+    end
+    rate := _fair_rate(st, bitrate, st.coded, frames, true)
+    st.dc0 = _reject_dc(st, at, frame, 0, st.dc0)
+    if st.channels == 2:
+        st.dc1 = _reject_dc(st, at, frame, 1, st.dc1)
+    end
+    _narrow_stereo(st, frame, rate)
+    st.celt.core.coded = st.coded
+    st.celt.core.end_band = _BAND_STOP[st.band]
+    st.celt.complexity = st.complexity
+    st.celt.loss = st.loss
+    st.celt.vbr = st.vbr
+    st.celt.bitrate = st.vbr ? bitrate : -1
+    _ec_enc_init(st.coder, st.parts, dst + 1, most - 1)
+    size := _celt_encode(st.celt, st.work, st.coder, st.input, 0, frame, most - 1)
+    st.parts[dst] = _celt_toc(st, frame) as u8
+    st.range = st.celt.core.rng
+    st.first = false
+    ret size + 1
+end
+
+func _put_size(out: u8*, at: int, size: int): int:
+    if size < 252:
+        out[at] = size as u8
+        ret at + 1
+    end
+    first := 252 + (size & 3)
+    out[at] = first as u8
+    out[at + 1] = ((size - first) >> 2) as u8
+    ret at + 2
+end
+
+func _join(st &: _EncState, count: int, stride: int, target: int): int:
+    out := st.out
+    toc := (st.parts[0] as int) & 252
+    mut same := true
+    mut body := 0
+    repeat count in i:
+        st.sizes[i]--
+        body += st.sizes[i]
+        if st.sizes[i] != st.sizes[0]:
+            same = false
+        end
+    end
+    mut at := 1
+    mut plain := count + 1
+    if count == 2 and not same:
+        at = _put_size(out, at, st.sizes[0])
+        plain = 2
+    end
+    if count == 1:
+        plain = 0
+    else count == 2 and same:
+        plain = 1
+    end
+    if count > 2 or at + body < target:
+        mut head := 2
+        if not same:
+            repeat count - 1 in i:
+                head += st.sizes[i] < 252 ? 1 : 2
+            end
+        end
+        pad := _imax(0, target - head - body)
+        out[1] = (count | (same ? 0 : 128) | (pad > 0 ? 64 : 0)) as u8
+        at = 2
+        if pad > 0:
+            repeat (pad - 1) / 255:
+                out[at] = 255 as u8
+                at++
+            end
+            out[at] = ((pad - 1) % 255) as u8
+            at++
+        end
+        if not same:
+            repeat count - 1 in i:
+                at = _put_size(out, at, st.sizes[i])
+            end
+        end
+        plain = 3
+    end
+    out[0] = (toc | plain) as u8
+    repeat count in i:
+        _bytes_copy(st.parts, i * stride + 1, out, at, st.sizes[i])
+        at += st.sizes[i]
+    end
+    until at < target:
+        out[at] = 0 as u8
+        at++
+    end
+    ret at
+end
+
+func _encode_packet(st &: _EncState): int:
+    short := st.rate / 50
+    if st.frame <= short:
+        size := _encode_frame(st, 0, st.frame, 0, 1276, false)
+        _bytes_copy(st.parts, 0, st.out, 0, size)
+        ret size
+    end
+    count := st.frame / short
+    mut target := 0
+    mut room := 1276
+    if not st.vbr:
+        bitrate := st.bitrate > 0 ? st.bitrate : 3000 + st.rate * st.channels
+        target = (bitrate * count) / 400
+        room = _imin(1276, 1 + (target - (count == 2 ? 3 : 2 * count)) / count)
+    end
+    repeat count in i:
+        st.sizes[i] = _encode_frame(st, i * short * st.channels, short, i * 1276, room, i > 0)
+    end
+    ret _join(st, count, 1276, target)
+end
+
+func _encode_take(st &: _EncState, pcm: Vector<i16>, ok: bool): compress.ByteBuf:
+    mut b := compress.ByteBuf {}
+    if ok:
+        repeat st.frame * st.channels in i:
+            st.pcm[i] = (pcm[i] as f64) / 32768.0
+        end
+        size := _encode_packet(st)
+        b = compress.NewByteBufCap(size)
+        compress.BufPushBytes(b, st.out as void*, size)
+    end
+    ret b
+end
+
+func _encoder_init(st &: _EncState, rate: int, channels: int):
+    st.rate = rate
+    st.channels = channels
+    st.coded = channels
+    st.frame = rate / 50
+    _celt_enc_init(st.celt, channels, 48000 / rate)
+    _work_init(st.work)
+    st.pcm = _floats(5760)
+    st.input = _floats(1920)
+    st.parts = mem.AllocateZeroed(3840 as u64) as u8*
+    st.out = mem.AllocateZeroed(3840 as u64) as u8*
+    st.sizes = _ints(3)
+end
+
+func _encoder_reset(st &: _EncState):
+    if st.pcm == null:
+        ret
+    end
+    _celt_enc_reset(st.celt)
+    st.coded = st.channels
+    st.band = 4
+    st.auto_band = 4
+    st.first = true
+    st.width = 16384
+    st.dc0 = 0.0
+    st.dc1 = 0.0
+    st.range = 0 as u32
+end
+
+func _encoder_free(st &: _EncState):
+    if st.pcm == null:
+        ret
+    end
+    _celt_enc_free(st.celt)
+    _work_free(st.work)
+    _release(st.pcm)
+    _release(st.input)
+    mem.Free(st.parts as void*)
+    mem.Free(st.out as void*)
+    _release_ints(st.sizes)
+    st.pcm = null
+end
+
+@en "NewEncoder"
+@fa "کدگذار نو"
+pub func NewEncoder(rate: int, channels: int): Encoder:
+    mut e := Encoder {}
+    known := rate == 8000 or rate == 12000 or rate == 16000 or rate == 24000 or rate == 48000
+    if known and (channels == 1 or channels == 2):
+        e.rate = rate
+        e.channels = channels
+        _encoder_init(e.state, rate, channels)
+    end
+    ret e
+end

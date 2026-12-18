@@ -267,7 +267,11 @@ func main:
     println "the child said:", r.stderr.Trim()
 end
 EOT
-for backend in native vm; do
+# The interpreters cannot start a process on Windows, so only the compiled
+# program is checked there.
+backends="native vm"
+case "$(uname -s)$runner" in MINGW* | MSYS* | CYGWIN* | *wine*) backends=native ;; esac
+for backend in $backends; do
     expect 0 "the child said: FAIL: values differ: got 1 want 2" -- kid/parent_test.salam --verbose "--backend=$backend"
     expect 1 "the child said: FAIL: values differ: got 1 want 2" "an assertion failed" \
         -- kid/both_test.salam --verbose "--backend=$backend"

@@ -1,0 +1,238 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package speech
+
+if not defined(SALAM_JS) and SALAM_OS_MAC and not defined(SALAM_OS_IOS):
+    import gui.device
+    import os.dl
+    import sync
+
+    link framework "Foundation"
+    link dynamic "objc"
+
+    extern:
+        func objc_getClass(name: str): void*
+        func sel_registerName(name: str): void*
+        func objc_msgSend(receiver: void*, selector: void*): void*
+    end
+
+    const _START_MS := 5000
+    const _FRAMEWORK := "/System/Library/Frameworks/AVFoundation.framework/AVFoundation"
+
+    mut _looked := false
+    mut _synth := null as void*
+    mut _asked := 0 as i64
+    mut _say_state := 0
+    mut _done := 0
+    mut _lost := 0
+    mut _watch := 0
+
+    func _msg(recv: void*, name: str): void*:
+        if recv == null:
+            ret null
+        end
+        f := (&objc_msgSend) as extern func (void*, void*) void*
+        ret f(recv, sel_registerName(name))
+    end
+
+    func _msg1(recv: void*, name: str, arg: void*): void*:
+        if recv == null:
+            ret null
+        end
+        f := (&objc_msgSend) as extern func (void*, void*, void*) void*
+        ret f(recv, sel_registerName(name), arg)
+    end
+
+    func _yes(recv: void*, name: str): bool:
+        f := (&objc_msgSend) as extern func (void*, void*) i8
+        ret f(recv, sel_registerName(name)) != (0 as i8)
+    end
+
+    func _edge(name: str): bool:
+        f := (&objc_msgSend) as extern func (void*, void*, i64) i8
+        ret f(_synth, sel_registerName(name), 0 as i64) != (0 as i8)
+    end
+
+    func _put(recv: void*, name: str, v: f64):
+        f := (&objc_msgSend) as extern func (void*, void*, f32) void*
+        _r := f(recv, sel_registerName(name), v as f32)
+    end
+
+    func _ns(text: str): void*:
+        f := (&objc_msgSend) as extern func (void*, void*, str) void*
+        ret f(objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), text)
+    end
+
+    func _text(value: void*): str:
+        raw := _msg(value, "UTF8String")
+        if raw == null:
+            ret ""
+        end
+        ret str.Clone(raw as str)
+    end
+
+    func _rate(v: f64): f64:
+        ret _clamp(v < 1.0 ? 0.5 * v : 0.5 + (v - 1.0) * 0.1, 0.0, 1.0)
+    end
+
+    func _follow():
+        want := _say_state == 1 or _say_state == 2
+        if want and _watch == 0:
+            _watch = device.Watch(60, (): ret true end)
+        else not want and _watch != 0:
+            device.Unwatch(_watch)
+            _watch = 0
+        end
+    end
+
+    func _os_speak_state(): int:
+        ret _say_state
+    end
+
+    func _os_spoken(): int:
+        ret _done
+    end
+
+    func _os_broken(): int:
+        ret _lost
+    end
+
+    func _os_can_speak(): bool:
+        if not _looked:
+            _looked = true
+            if dl.Open(_FRAMEWORK) != null:
+                kind := objc_getClass("AVSpeechSynthesizer")
+                if kind != null:
+                    _synth = _msg(_msg(kind, "alloc"), "init")
+                end
+            end
+        end
+        ret _synth != null
+    end
+
+    func _os_speak_stop(): bool:
+        was := _say_state
+        _say_state = 0
+        _follow()
+        if _synth == null or (was != 1 and was != 2 and was != 5):
+            ret false
+        end
+        ret _edge("stopSpeakingAtBoundary:")
+    end
+
+    func _os_speak(text: str, o: Options): bool:
+        _s := _os_speak_stop()
+        said := _ns(text)
+        u := _msg1(objc_getClass("AVSpeechUtterance"), "speechUtteranceWithString:", said)
+        if said == null or u == null:
+            _say_state = 4
+            ret false
+        end
+        voices := objc_getClass("AVSpeechSynthesisVoice")
+        mut voice := null as void*
+        if o.voice.Len() > 0:
+            voice = _msg1(voices, "voiceWithIdentifier:", _ns(o.voice))
+        end
+        if voice == null and o.language.Len() > 0:
+            voice = _msg1(voices, "voiceWithLanguage:", _ns(o.language))
+        end
+        if voice != null:
+            _v := _msg1(u, "setVoice:", voice)
+        end
+        _put(u, "setRate:", _rate(o.rate))
+        _put(u, "setPitchMultiplier:", _clamp(o.pitch, 0.5, 2.0))
+        _put(u, "setVolume:", o.volume)
+        _r := _msg1(_synth, "speakUtterance:", u)
+        _asked = sync.NowMs()
+        _say_state = 1
+        _follow()
+        ret true
+    end
+
+    func _os_speak_pause(): bool:
+        if (_say_state != 1 and _say_state != 2) or not _edge("pauseSpeakingAtBoundary:"):
+            ret false
+        end
+        _say_state = 5
+        _follow()
+        ret true
+    end
+
+    func _os_speak_resume(): bool:
+        if _say_state != 5 or not _yes(_synth, "continueSpeaking"):
+            ret false
+        end
+        _say_state = 2
+        _follow()
+        ret true
+    end
+
+    func _os_voices(): str:
+        if not _os_can_speak():
+            ret ""
+        end
+        list := _msg(objc_getClass("AVSpeechSynthesisVoice"), "speechVoices")
+        n := _msg(list, "count") as i64
+        at := (&objc_msgSend) as extern func (void*, void*, u64) void*
+        mut out := ""
+        repeat n as int in i:
+            v := at(list, sel_registerName("objectAtIndex:"), i as u64)
+            out += _text(_msg(v, "identifier")) + "\x1f" + _text(_msg(v, "name")) + "\x1f" + _text(_msg(v, "language")) + "\x1e"
+        end
+        ret out
+    end
+
+    func _os_can_listen(): bool:
+        ret false
+    end
+
+    func _os_listen_start(_language: str): bool:
+        ret false
+    end
+
+    func _os_listen_stop(): bool:
+        ret false
+    end
+
+    func _os_listen_cancel(): bool:
+        ret false
+    end
+
+    func _os_listen_state(): int:
+        ret 0
+    end
+
+    func _os_transcripts(): str:
+        ret ""
+    end
+
+    func _os_tick(): bool:
+        if _say_state != 1 and _say_state != 2:
+            ret false
+        end
+        busy := _yes(_synth, "isSpeaking")
+        if busy:
+            _say_state = 2
+        else _say_state == 2:
+            _say_state = 0
+            _done++
+            _follow()
+        else sync.NowMs() - _asked > (_START_MS as i64):
+            _say_state = 4
+            _lost++
+            _follow()
+        end
+        ret true
+    end
+end

@@ -1,0 +1,392 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package speech
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    import gui.device
+    import mem
+
+    extern stdcall:
+        func LoadLibraryW(name: void*): void*
+        func GetProcAddress(module: void*, name: str): void*
+        func MultiByteToWideChar(page: u32, flags: u32, text: str, n: i32, out: void*, size: i32): i32
+        func WideCharToMultiByte(page: u32, flags: u32, text: void*, n: i32, out: void*, size: i32, def: void*, used: void*): i32
+    end
+
+    const _CLSID_VOICE := "{96749377-3391-11D2-9EE3-00C04F797396}"
+    const _IID_VOICE := "{6C44DF74-72B9-4992-A1EC-EF996E0422D4}"
+    const _CLSID_TOKENS := "{A910187F-0C7A-45AC-92CC-59EDAFB77B53}"
+    const _IID_TOKENS := "{2D3D3845-39AF-4850-BBF9-40B49780011D}"
+    const _VOICES_KEY := "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices"
+
+    mut _looked := false
+    mut _voice := null as void*
+    mut _say_state := 0
+    mut _done := 0
+    mut _lost := 0
+    mut _watch := 0
+
+    func _wide(text: str): void*:
+        n := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, null, 0 as i32)
+        buf := mem.AllocateZeroed(((n + 1) * 2) as u64)
+        _w := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, buf, n + 1)
+        ret buf
+    end
+
+    func _proc(library: str, name: str): void*:
+        wide := _wide(library)
+        module := LoadLibraryW(wide)
+        mem.Free(wide)
+        ret module == null ? null as void* : GetProcAddress(module, name)
+    end
+
+    func _slot(obj: void*, n: int): void*:
+        table := (obj as usize*)[0] as usize*
+        ret table[n] as void*
+    end
+
+    func _guid(text: str): void*:
+        out := mem.AllocateZeroed(16 as u64)
+        p := _proc("ole32.dll", "CLSIDFromString")
+        if p != null:
+            wide := _wide(text)
+            f := p as extern stdcall func (void*, void*) i32
+            _r := f(wide, out)
+            mem.Free(wide)
+        end
+        ret out
+    end
+
+    func _take(cell: void*): void*:
+        v := (cell as usize*)[0] as void*
+        mem.Free(cell)
+        ret v
+    end
+
+    func _create(class_id: str, face_id: str): void*:
+        make := _proc("ole32.dll", "CoCreateInstance")
+        if make == null:
+            ret null
+        end
+        kind := _guid(class_id)
+        face := _guid(face_id)
+        cell := mem.AllocateZeroed(8 as u64)
+        f := make as extern stdcall func (void*, void*, u32, void*, void*) i32
+        _r := f(kind, null, 23 as u32, face, cell)
+        mem.Free(face)
+        mem.Free(kind)
+        ret _take(cell)
+    end
+
+    func _release(obj: void*):
+        if obj != null:
+            f := _slot(obj, 2) as extern stdcall func (void*) u32
+            _r := f(obj)
+        end
+    end
+
+    func _owned_text(cell: void*): str:
+        raw := _take(cell)
+        if raw == null:
+            ret ""
+        end
+        n := WideCharToMultiByte(65001 as u32, 0 as u32, raw, -1 as i32, null, 0 as i32, null, null)
+        mut out := ""
+        if n > 1:
+            buf := mem.AllocateZeroed((n + 1) as u64)
+            _w := WideCharToMultiByte(65001 as u32, 0 as u32, raw, -1 as i32, buf, n, null, null)
+            out = str.Clone(buf as str)
+            mem.Free(buf)
+        end
+        p := _proc("ole32.dll", "CoTaskMemFree")
+        if p != null:
+            f := p as extern stdcall func (void*)
+            f(raw)
+        end
+        ret out
+    end
+
+    func _value(key: void*, name: str): str:
+        cell := mem.AllocateZeroed(8 as u64)
+        wide := name.Len() > 0 ? _wide(name) : null as void*
+        f := _slot(key, 6) as extern stdcall func (void*, void*, void*) i32
+        _r := f(key, wide, cell)
+        if wide != null:
+            mem.Free(wide)
+        end
+        ret _owned_text(cell)
+    end
+
+    func _token_id(token: void*): str:
+        cell := mem.AllocateZeroed(8 as u64)
+        f := _slot(token, 16) as extern stdcall func (void*, void*) i32
+        _r := f(token, cell)
+        ret _owned_text(cell)
+    end
+
+    func _token_language(token: void*): str:
+        cell := mem.AllocateZeroed(8 as u64)
+        wide := _wide("Attributes")
+        open := _slot(token, 9) as extern stdcall func (void*, void*, void*) i32
+        _r := open(token, wide, cell)
+        mem.Free(wide)
+        key := _take(cell)
+        if key == null:
+            ret ""
+        end
+        code := str.ToLower(_value(key, "Language"))
+        _release(key)
+        mut id := 0
+        repeat code.Len() in i:
+            c := code[i] as int
+            if c >= 48 and c <= 57:
+                id = id * 16 + c - 48
+            else c >= 97 and c <= 102:
+                id = id * 16 + c - 87
+            else:
+                break
+            end
+        end
+        p := _proc("kernel32.dll", "LCIDToLocaleName")
+        if id == 0 or p == null:
+            ret ""
+        end
+        name := mem.AllocateZeroed(180 as u64)
+        f := p as extern stdcall func (u32, void*, i32, u32) i32
+        mut out := ""
+        if f(id as u32, name, 85 as i32, 0 as u32) > (0 as i32):
+            w := name as u16*
+            mut i := 0
+            until w[i] != (0 as u16):
+                out += str.FromCodePoints([w[i] as int])
+                i++
+            end
+        end
+        mem.Free(name)
+        ret out
+    end
+
+    func _tokens(): Vector<void*>:
+        mut out := Vector {} as Vector<void*>
+        kinds := _create(_CLSID_TOKENS, _IID_TOKENS)
+        if kinds == null:
+            ret out
+        end
+        wide := _wide(_VOICES_KEY)
+        pick := _slot(kinds, 15) as extern stdcall func (void*, void*, i32) i32
+        mut list := null as void*
+        if pick(kinds, wide, 0 as i32) >= (0 as i32):
+            cell := mem.AllocateZeroed(8 as u64)
+            f := _slot(kinds, 18) as extern stdcall func (void*, void*, void*, void*) i32
+            _r := f(kinds, null, null, cell)
+            list = _take(cell)
+        end
+        mem.Free(wide)
+        _release(kinds)
+        if list == null:
+            ret out
+        end
+        next := _slot(list, 3) as extern stdcall func (void*, u32, void*, void*) i32
+        until true:
+            cell := mem.AllocateZeroed(8 as u64)
+            _r := next(list, 1 as u32, cell, null)
+            token := _take(cell)
+            if token == null:
+                break
+            end
+            out.Push(token)
+        end
+        _release(list)
+        ret out
+    end
+
+    func _choose(o: Options):
+        mut best := null as void*
+        tokens := _tokens()
+        if o.voice.Len() > 0 or o.language.Len() > 0:
+            each t in tokens:
+                if best == null and o.voice.Len() > 0 and _token_id(t) == o.voice:
+                    best = t
+                end
+            end
+            each t in tokens:
+                if best == null and o.language.Len() > 0 and MatchesLanguage(_token_language(t), o.language):
+                    best = t
+                end
+            end
+        end
+        f := _slot(_voice, 18) as extern stdcall func (void*, void*) i32
+        _r := f(_voice, best)
+        each t in tokens:
+            _release(t)
+        end
+    end
+
+    func _markup(text: str): str:
+        ret text.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;")
+    end
+
+    func _rate(v: f64): int:
+        n := v < 1.0 ? (v - 1.0) * 20.0 : (v - 1.0) * 5.0
+        ret _clamp(n, -10.0, 10.0) as int
+    end
+
+    func _follow():
+        want := _say_state == 1 or _say_state == 2
+        if want and _watch == 0:
+            _watch = device.Watch(60, (): ret true end)
+        else not want and _watch != 0:
+            device.Unwatch(_watch)
+            _watch = 0
+        end
+    end
+
+    func _os_speak_state(): int:
+        ret _say_state
+    end
+
+    func _os_spoken(): int:
+        ret _done
+    end
+
+    func _os_broken(): int:
+        ret _lost
+    end
+
+    func _os_can_speak(): bool:
+        if not _looked:
+            _looked = true
+            start := _proc("ole32.dll", "CoInitializeEx")
+            if start != null:
+                init := start as extern stdcall func (void*, u32) i32
+                _i := init(null, 2 as u32)
+                _voice = _create(_CLSID_VOICE, _IID_VOICE)
+            end
+        end
+        ret _voice != null
+    end
+
+    func _say(text: str, flags: int): bool:
+        wide := _wide(text)
+        f := _slot(_voice, 20) as extern stdcall func (void*, void*, u32, void*) i32
+        r := f(_voice, wide, flags as u32, null)
+        mem.Free(wide)
+        ret r >= (0 as i32)
+    end
+
+    func _plain_call(slot: int): bool:
+        f := _slot(_voice, slot) as extern stdcall func (void*) i32
+        ret f(_voice) >= (0 as i32)
+    end
+
+    func _os_speak_stop(): bool:
+        was := _say_state
+        _say_state = 0
+        _follow()
+        if _voice == null or (was != 1 and was != 2 and was != 5):
+            ret false
+        end
+        ok := _say("", 19)
+        if was == 5:
+            _r := _plain_call(17)
+        end
+        ret ok
+    end
+
+    func _os_speak(text: str, o: Options): bool:
+        _s := _os_speak_stop()
+        _choose(o)
+        rate := _slot(_voice, 28) as extern stdcall func (void*, i32) i32
+        _r := rate(_voice, _rate(o.rate) as i32)
+        volume := _slot(_voice, 30) as extern stdcall func (void*, u16) i32
+        _v := volume(_voice, (o.volume * 100.0) as u16)
+        pitch := _clamp((o.pitch - 1.0) * 10.0, -10.0, 10.0) as int
+        if not _say("<pitch absmiddle=\"" + str.FromInt(pitch as i64) + "\">" + _markup(text) + "</pitch>", 11):
+            _say_state = 4
+            ret false
+        end
+        _say_state = 1
+        _follow()
+        ret true
+    end
+
+    func _os_speak_pause(): bool:
+        if (_say_state != 1 and _say_state != 2) or not _plain_call(16):
+            ret false
+        end
+        _say_state = 5
+        _follow()
+        ret true
+    end
+
+    func _os_speak_resume(): bool:
+        if _say_state != 5 or not _plain_call(17):
+            ret false
+        end
+        _say_state = 2
+        _follow()
+        ret true
+    end
+
+    func _os_voices(): str:
+        if not _os_can_speak():
+            ret ""
+        end
+        mut out := ""
+        each t in _tokens():
+            out += _token_id(t) + "\x1f" + _value(t, "") + "\x1f" + _token_language(t) + "\x1e"
+            _release(t)
+        end
+        ret out
+    end
+
+    func _os_can_listen(): bool:
+        ret false
+    end
+
+    func _os_listen_start(_language: str): bool:
+        ret false
+    end
+
+    func _os_listen_stop(): bool:
+        ret false
+    end
+
+    func _os_listen_cancel(): bool:
+        ret false
+    end
+
+    func _os_listen_state(): int:
+        ret 0
+    end
+
+    func _os_transcripts(): str:
+        ret ""
+    end
+
+    func _os_tick(): bool:
+        if _say_state != 1 and _say_state != 2:
+            ret false
+        end
+        done := _slot(_voice, 32) as extern stdcall func (void*, u32) i32
+        if done(_voice, 0 as u32) == (0 as i32):
+            _say_state = 0
+            _done++
+            _follow()
+        else:
+            _say_state = 2
+        end
+        ret true
+    end
+end

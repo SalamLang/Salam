@@ -11,11 +11,19 @@
  *
  */
 
-package image
+package vp8
 
 import compress
 import mem
 import math
+
+const _VP8_BPS := 32
+
+const _VP8_YOFF := 40
+
+const _VP8_UOFF := 584
+
+const _VP8_VOFF := 600
 
 const _VP8_COST := [
     0, 2048, 1792, 1642, 1536, 1454, 1386, 1329, 1280, 1236, 1198, 1162, 1130, 1101, 1073, 1048,
@@ -321,13 +329,6 @@ func _vp8_sse(a: u8*, b: u8*, d: int, size: int): int:
     ret s
 end
 
-func _vp8_edge_mode(mode: int, mx: int, my: int): int:
-    if mode != 0:
-        ret mode
-    end
-    ret mx == 0 ? (my == 0 ? 6 : 5) : (my == 0 ? 4 : 0)
-end
-
 func _vp8_to_y(r: int, g: int, b: int): int:
     ret (16839 * r + 33059 * g + 6420 * b + (16 << 16) + 32768) >> 16
 end
@@ -336,10 +337,7 @@ func _vp8_to_uv(v: int): int:
     ret _vp8_clamp((v + (32768 << 2) + (128 << 18)) >> 18, 255)
 end
 
-func _vp8_yuv(img: Image, yp: u8*, ys: int, up: u8*, vp: u8*, uvs: int, rows: int):
-    bp := img.pixels as u8*
-    w := img.width
-    h := img.height
+func _vp8_yuv(bp: u8*, w: int, h: int, yp: u8*, ys: int, up: u8*, vp: u8*, uvs: int, rows: int):
     repeat rows in y:
         sy := y < h ? y : h - 1
         repeat ys in x:
@@ -445,6 +443,26 @@ func _vp8_bmode_bits(w &: _Vp8Bw, m: int, top: int, left: int):
     end
 end
 
+func _vp8_border(
+    ws: u8*, d: int, size: int, pl: u8*, ps: int, px: int, py: int, mx: int, my: int, extra: int
+):
+    repeat size in j:
+        ws[d - 1 + j * _VP8_BPS] = (mx > 0 ? pl[py * ps + j * ps + px - 1] : 129 as u8)
+    end
+    if my == 0:
+        mut i := -1
+        until i < size + extra:
+            ws[d - _VP8_BPS + i] = 127 as u8
+            i++
+        end
+    else:
+        repeat size in i:
+            ws[d - _VP8_BPS + i] = pl[(py - 1) * ps + px + i]
+        end
+        ws[d - _VP8_BPS - 1] = (mx > 0 ? pl[(py - 1) * ps + px - 1] : 129 as u8)
+    end
+end
+
 func _vp8_yblock(nb: int): int:
     ret _VP8_YOFF + (nb % 4) * 4 + (nb / 4) * 4 * _VP8_BPS
 end
@@ -453,8 +471,20 @@ func _vp8_uvblock(nb: int): int:
     ret (nb % 2) * 4 + (nb / 2) * 4 * _VP8_BPS
 end
 
+func _vp8_clear(p: int*, n: int):
+    repeat n in i:
+        p[i] = 0
+    end
+end
+
+func _vp8_levels(to_p: int*, from_p: int*, n: int):
+    repeat n in i:
+        to_p[i] = from_p[i]
+    end
+end
+
 func _vp8_recon16(ws: u8*, sb: u8*, mode: int, coeffs: int*, dcs: int*, lv: int*, qp: Vector<int>): int:
-    _vp8_pred(ws, _VP8_YOFF, 16, mode)
+    _vp8_pred(ws, _VP8_YOFF, _VP8_BPS, 16, mode)
     repeat 16 in nb:
         _vp8_fdct(sb, ws, _vp8_yblock(nb), coeffs, nb * 16)
     end
@@ -465,23 +495,23 @@ func _vp8_recon16(ws: u8*, sb: u8*, mode: int, coeffs: int*, dcs: int*, lv: int*
     end
     _vp8_walsh(dcs, coeffs)
     repeat 16 in nb:
-        _vp8_idct(coeffs, nb * 16, ws, _vp8_yblock(nb))
+        _vp8_idct(coeffs, nb * 16, ws, _vp8_yblock(nb), _VP8_BPS)
     end
     ret nz
 end
 
 func _vp8_recon4(ws: u8*, sb: u8*, nb: int, mode: int, coeffs: int*, lv: int*, qp: Vector<int>): int:
     d := _vp8_yblock(nb)
-    _vp8_pred4(ws, d, mode)
+    _vp8_pred4(ws, d, _VP8_BPS, mode)
     _vp8_fdct(sb, ws, d, coeffs, nb * 16)
     nz := _vp8_quant(coeffs, nb * 16, 0, qp.Get(0), qp.Get(1), 96, 110, true, lv, (1 + nb) * 16)
-    _vp8_idct(coeffs, nb * 16, ws, d)
+    _vp8_idct(coeffs, nb * 16, ws, d, _VP8_BPS)
     ret nz
 end
 
 func _vp8_recon_uv(ws: u8*, sb: u8*, mode: int, coeffs: int*, lv: int*, qp: Vector<int>): int:
-    _vp8_pred(ws, _VP8_UOFF, 8, mode)
-    _vp8_pred(ws, _VP8_VOFF, 8, mode)
+    _vp8_pred(ws, _VP8_UOFF, _VP8_BPS, 8, mode)
+    _vp8_pred(ws, _VP8_VOFF, _VP8_BPS, 8, mode)
     mut nz := 0
     repeat 4 in nb:
         off := _vp8_uvblock(nb)
@@ -495,8 +525,8 @@ func _vp8_recon_uv(ws: u8*, sb: u8*, mode: int, coeffs: int*, lv: int*, qp: Vect
     end
     repeat 4 in nb:
         off := _vp8_uvblock(nb)
-        _vp8_idct(coeffs, (16 + nb) * 16, ws, _VP8_UOFF + off)
-        _vp8_idct(coeffs, (20 + nb) * 16, ws, _VP8_VOFF + off)
+        _vp8_idct(coeffs, (16 + nb) * 16, ws, _VP8_UOFF + off, _VP8_BPS)
+        _vp8_idct(coeffs, (20 + nb) * 16, ws, _VP8_VOFF + off, _VP8_BPS)
     end
     ret nz
 end
@@ -604,9 +634,7 @@ func _vp8_token_pass(w &: _Vp8Bw, all_lv: Vector<int>, modes: Vector<int>, mbw: 
     ln.Free()
 end
 
-func _vp8_encode(img: Image, quality: int): compress.ByteBuf:
-    width := img.width
-    height := img.height
+func _vp8_encode(rgba: u8*, width: int, height: int, quality: int): compress.ByteBuf:
     mbw := (width + 15) >> 4
     mbh := (height + 15) >> 4
     ys := mbw * 16
@@ -617,7 +645,7 @@ func _vp8_encode(img: Image, quality: int): compress.ByteBuf:
     ry := mem.AllocateZeroed((ys * mbh * 16) as u64) as u8*
     ru := mem.AllocateZeroed((uvs * mbh * 8) as u64) as u8*
     rv := mem.AllocateZeroed((uvs * mbh * 8) as u64) as u8*
-    _vp8_yuv(img, sy, ys, su, sv, uvs, mbh * 16)
+    _vp8_yuv(rgba, width, height, sy, ys, su, sv, uvs, mbh * 16)
     ws := mem.AllocateZeroed((_VP8_BPS * 26) as u64) as u8*
     sb := mem.AllocateZeroed((_VP8_BPS * 26) as u64) as u8*
     save := mem.AllocateZeroed((_VP8_BPS * 26) as u64) as u8*
@@ -703,7 +731,7 @@ func _vp8_encode(img: Image, quality: int): compress.ByteBuf:
             mut ymode := 0
             mut best16 := (-1) as i64
             repeat 4 in m:
-                mem.Set(lv as void*, 0, (17 * 16 * 4) as u64)
+                _vp8_clear(lv, 17 * 16)
                 _ := _vp8_recon16(ws, sb, _vp8_edge_mode(m, mx, my), coeffs, dcs, lv, qp)
                 d := _vp8_sse_rect(sb, ws, _VP8_YOFF, 16, 16)
                 _vp8_copy9(top_nz, tbase, tn)
@@ -718,7 +746,7 @@ func _vp8_encode(img: Image, quality: int): compress.ByteBuf:
                     ymode = m
                 end
             end
-            mem.Set(lv16 as void*, 0, (17 * 16 * 4) as u64)
+            _vp8_clear(lv16, 17 * 16)
             _ := _vp8_recon16(ws, sb, _vp8_edge_mode(ymode, mx, my), coeffs, dcs, lv16, qp)
             d16 := _vp8_sse_rect(sb, ws, _VP8_YOFF, 16, 16)
             _vp8_copy9(top_nz, tbase, tn)
@@ -739,7 +767,7 @@ func _vp8_encode(img: Image, quality: int): compress.ByteBuf:
             mut is4 := true
             _vp8_copy9(top_nz, tbase, tn)
             _vp8_copy9(left_nz, 0, ln)
-            mem.Set(lv as void*, 0, (17 * 16 * 4) as u64)
+            _vp8_clear(lv, 17 * 16)
             repeat 16 in nb:
                 if is4:
                     bx := nb % 4
@@ -782,7 +810,7 @@ func _vp8_encode(img: Image, quality: int): compress.ByteBuf:
                         ws[_VP8_YOFF + j * _VP8_BPS + i] = save[_VP8_YOFF + j * _VP8_BPS + i]
                     end
                 end
-                mem.Copy(lv as void*, lv16 as void*, (17 * 16 * 4) as u64)
+                _vp8_levels(lv, lv16, 17 * 16)
                 repeat 4 in i:
                     intra_t.Set(mx * 4 + i, ymode)
                     intra_l[i] = ymode
@@ -1045,4 +1073,13 @@ func _vp8_free_all(
     mem.Free(dcs as void*)
     mem.Free(lv as void*)
     mem.Free(lv16 as void*)
+end
+
+@en "EncodeStill"
+@fa "کدگذاری تصویر ثابت"
+pub func EncodeStill(rgba: void*, width: int, height: int, quality: int): compress.ByteBuf:
+    if rgba == null or width < 1 or height < 1 or width > MaxSize or height > MaxSize:
+        ret compress.NewByteBuf()
+    end
+    ret _vp8_encode(rgba as u8*, width, height, quality)
 end

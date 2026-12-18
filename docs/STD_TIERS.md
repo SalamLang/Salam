@@ -251,6 +251,7 @@ interface.
 | `audio.synth`       | experimental | added 2026-10-19                                                              |
 | `audio.tag`         | experimental | added 2026-10-19                                                              |
 | `audio.wav`         | experimental | added 2026-10-19                                                              |
+| `video.vp8`         | experimental | added 2026-12-18                                                              |
 | `encoding.binary`   | stable       | 16 test programs, page, in the tree since 2026-08-06                          |
 | `encoding.csv`      | stable       | 7 test programs, page, in the tree since 2026-08-06                           |
 | `encoding.envfile`  | stable       | 4 test programs, page, in the tree since 2026-08-18                           |

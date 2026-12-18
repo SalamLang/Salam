@@ -1,4 +1,7 @@
 /* media: the page's video and audio elements through AVPlayer. See docs/design/DEVICE_APIS.md. */
+
+#include "salam_host_ios.h"
+
 #if SALAM_HOST_MEDIA
 #include "../common/media_frames.h"
 
@@ -7,10 +10,6 @@
 @end
 
 static NSMutableDictionary<NSNumber *, SalamMedia *> *media_open_players;
-
-#if SALAM_HOST_SESSION
-int salam_host_session_alive(void);
-#endif
 
 static void media_post(int kind)
 {
@@ -92,13 +91,11 @@ static void media_take_sound(void)
               by:^(NSNotification *note) {
                   [me apply];
               }];
-#if SALAM_HOST_SESSION
     [self watch:UIApplicationDidEnterBackgroundNotification
               of:nil
               by:^(NSNotification *note) {
                   [me leaveFront];
               }];
-#endif
     [self watch:AVAudioSessionInterruptionNotification
               of:nil
               by:^(NSNotification *note) {
@@ -271,15 +268,13 @@ static void media_take_sound(void)
     }
 }
 
-#if SALAM_HOST_SESSION
 /* The app may play in the background, but only while a session of device.mediasession runs. */
 - (void)leaveFront
 {
-    if (!salam_host_session_alive()) {
+    if (!salam_ios_session_running()) {
         [player pause];
     }
 }
-#endif
 
 - (void)seek:(double)seconds
 {

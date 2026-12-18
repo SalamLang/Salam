@@ -1,5 +1,8 @@
 /* session: now playing and media keys. It plays nothing and leaves the audio session alone.
  * Event 240. See docs/design/DEVICE_APIS.md. */
+
+#include "salam_host_ios.h"
+
 #if SALAM_HOST_SESSION
 #import <MediaPlayer/MediaPlayer.h>
 
@@ -53,6 +56,11 @@ int salam_host_session_alive(void)
     int on = session_on;
     pthread_mutex_unlock(&session_mu);
     return on;
+}
+
+int salam_ios_session_running(void)
+{
+    return salam_host_session_alive();
 }
 
 static void session_set_on(int on)
@@ -151,14 +159,8 @@ static void session_load(NSString *address)
 {
     NSURL *url = [address hasPrefix:@"/"] ? [NSURL fileURLWithPath:address] : [NSURL URLWithString:address];
     NSString *scheme = url.scheme.lowercaseString;
-    if ([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"]) {
-        [[NSURLSession.sharedSession dataTaskWithURL:url
-                                   completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-                                       (void)response;
-                                       (void)error;
-                                       session_picture(data, address);
-                                   }] resume];
-    } else if ([scheme isEqualToString:@"file"] || [address hasPrefix:@"data:image/"]) {
+    if ([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"file"] ||
+        [address hasPrefix:@"data:image/"]) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             session_picture([NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:nil], address);
         });
@@ -269,5 +271,10 @@ int salam_host_session_take(double *seconds)
     }
     pthread_mutex_unlock(&session_mu);
     return command;
+}
+#else
+int salam_ios_session_running(void)
+{
+    return 0;
 }
 #endif

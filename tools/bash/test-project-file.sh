@@ -70,12 +70,12 @@ echo "== android options win"
 sh "$root/tools/bash/build-android-app.sh" main.salam --out o --dry-run --name Other --min-sdk 30 \
     --category social 2>/dev/null | show '^(name|min_sdk|category|version)='
 echo "== warnings"
-sh "$root/tools/bash/build-android-app.sh" main.salam --out o --dry-run 2>&1 >/dev/null
+{ sh "$root/tools/bash/build-android-app.sh" main.salam --out o --dry-run >/dev/null; } 2>&1
 echo "== password only from the environment"
 SALAM_KEYSTORE_PASS=secret sh "$root/tools/bash/build-android-app.sh" main.salam --out o --dry-run \
     2>/dev/null | show '^(keystore_pass|key_pass)='
 echo "== ios defaults, team only for a device build"
-sh "$root/tools/bash/build-ios-app.sh" main.salam --out o --dry-run 2>/dev/null |
+sh "$root/tools/bash/build-ios-app.sh" main.salam --out o --dry-run --simulator 2>/dev/null |
     show '^(id|name|build|min_ios|team|orientation)='
 sh "$root/tools/bash/build-ios-app.sh" main.salam --out o --dry-run --device 2>/dev/null |
     show '^team='

@@ -242,6 +242,8 @@ mkdir benchmem
 cat >benchmem/mem_test.salam <<'EOT'
 import mem
 
+mut runs := 0
+
 func take(size: int):
     p := mem.MustAllocate(size as u64)
     mem.Free(p)
@@ -270,12 +272,23 @@ func bench_reset():
     testing.BenchReset()
     take(40)
 end
+
+func bench_late_reset():
+    runs++
+    take(32)
+    if runs > 2:
+        testing.BenchReset()
+        take(32)
+    end
+end
 EOT
 stepb test benchmem --benchmem --benchtime=5ms
 stepb test benchmem --benchmem --benchtime=5ms --backend=c
 stepb test benchmem --benchmem --benchtime=5ms --run=bench_two --format=teamcity
 step test benchmem --benchmem --backend=vm
 step test benchmem --benchmem --leaks
+printf '// FLAGS: --backend=vm\nfunc bench_one():\n    testing.AssertTrue(true)\nend\n' >benchmem/vm_test.salam
+step test benchmem/vm_test.salam --benchmem
 mkdir prop
 printf 'func test_prop():\n    testing.Property("always false", 20, (_k: int):\n        ret testing.GenInt(0, 9) > 100\n    end)\nend\n' >prop/prop_test.salam
 step test prop

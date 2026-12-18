@@ -81,6 +81,15 @@ cat "$work/crash.tsv"
 "$salam" test crash --count=3 --report="$work/crash3.tsv" >/dev/null 2>&1
 printf 'crash count report: '
 cat "$work/crash3.tsv"
+mkdir repeat
+{
+    printf 'func test_bad():\n    testing.AssertEqInt(1, 2)\nend\nfunc test_ok():\n    testing.AssertEqInt(1, 1)\nend\n'
+    printf 'func test_skip() throw:\n    try testing.Skip("later")\nend\n'
+} >repeat/repeat_test.salam
+step test repeat --count=3
+"$salam" test repeat --count=3 --format=json --report="$work/repeat.tsv" >/dev/null 2>&1
+printf 'repeat report: '
+cat "$work/repeat.tsv"
 mkdir panics
 {
     printf 'func test_pop():\n    testing.ExpectPanic()\n    mut v := Vector {} as Vector<int>\n    defer v.Free()\n    testing.AssertEqInt(v.Pop(), 0)\nend\n'

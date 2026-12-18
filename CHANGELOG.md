@@ -113,6 +113,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `mysql.Int64` no longer passes a whole number that does not fit in 64 bits (a large `BIGINT UNSIGNED`) off as a float and a wrong number without a sign. It still returns the nearest limit, but `Overflowed(result)` is now true, and the new `UInt64` reads such columns exactly. Part of #5903.
 - An image whose address comes from state and starts with `data:image/` (PNG, JPEG, GIF, webp or avif) is no longer replaced by `#` in a page build, in the server render and in the interpreter prerender. Other `data:` addresses, and `javascript:` and `vbscript:`, are still blanked, and SVG stays blocked.
 - Building over a program that is still running replaces the file with the native backend, as on Linux and macOS a new file is renamed over the old one. When the output file cannot be written at all, the build stops with that reason and does not build again with the C backend (#5888).
 - The C backend builds an array literal of enum values with data when it is an argument, as in `run("a", [T("x"), T("y")])` (#5889).

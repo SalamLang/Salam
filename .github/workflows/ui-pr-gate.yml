@@ -74,6 +74,25 @@ jobs:
         .github/workflows/_changes.yml
         .github/actions/setup-salam/*
 
+  apichanges:
+    uses: ./.github/workflows/_changes.yml # zizmor: ignore[self-repository]
+    with:
+      paths: |
+        compiler/*
+        std/net/*
+        std/i18n/*
+        std/encoding/*
+        tests/*/api/*
+        tests/*/init/*
+        tools/bash/run-tests.sh
+        tools/bash/test-api-*
+        tools/bash/ui-gate-run.sh
+        tools/ui-gate-known-failures.txt
+        tools/bash/build-selfhost.sh
+        .github/workflows/ui-pr-gate.yml
+        .github/workflows/_changes.yml
+        .github/actions/setup-salam/*
+
   jsnames:
     needs: changes
     if: needs.changes.outputs.run == 'true'
@@ -90,8 +109,8 @@ jobs:
         run: python3 tools/bash/check-js-method-names.py
 
   compiler:
-    needs: changes
-    if: needs.changes.outputs.run == 'true'
+    needs: [changes, apichanges]
+    if: needs.changes.outputs.run == 'true' || needs.apichanges.outputs.run == 'true'
     name: Build the compiler
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -136,7 +155,8 @@ jobs:
           if-no-files-found: error
 
   sections:
-    needs: compiler
+    needs: [changes, compiler]
+    if: needs.changes.outputs.run == 'true'
     name: ${{ matrix.section }} ${{ matrix.lang }} ${{ matrix.shard }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -182,8 +202,49 @@ jobs:
           chmod +x salam
           SALAM="$GITHUB_WORKSPACE/salam" sh tools/bash/ui-gate-run.sh "$SECTION" "$LANG_CODE" "$SHARD"
 
+  api:
+    needs: [apichanges, compiler]
+    if: needs.apichanges.outputs.run == 'true'
+    name: ${{ matrix.section }} projects ${{ matrix.lang }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        section: [api, init]
+        lang: [en, fa]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the compiler
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ui-gate-salam
+
+      - name: Install a C compiler
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y build-essential
+
+      - name: Run the section
+        env:
+          SECTION: ${{ matrix.section }}
+          LANG_CODE: ${{ matrix.lang }}
+          GATE_TIMEOUT: '1500'
+        run: |
+          set -eu
+          chmod +x salam
+          dir="$(mktemp -d)"
+          (cd "$dir" && npm install --no-save --no-audit --no-fund typescript@7.0.2)
+          PATH="$dir/node_modules/.bin:$PATH" SALAM="$GITHUB_WORKSPACE/salam" sh tools/bash/ui-gate-run.sh "$SECTION" "$LANG_CODE"
+
   pagestate:
-    needs: compiler
+    needs: [changes, compiler]
+    if: needs.changes.outputs.run == 'true'
     name: Stateful page in a browser
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -374,7 +435,8 @@ jobs:
           NODE_PATH="$dir/node_modules" node tools/js/test-serve-hmr.js "$PWD/salam"
 
   uiweb:
-    needs: compiler
+    needs: [changes, compiler]
+    if: needs.changes.outputs.run == 'true'
     name: gui.ui pages in a browser ${{ matrix.lang }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -405,7 +467,8 @@ jobs:
           NODE_PATH="$dir/node_modules" sh tools/bash/test-ui-web.sh "$PWD/salam" "$LANG_CODE"
 
   vscode:
-    needs: compiler
+    needs: [changes, compiler]
+    if: needs.changes.outputs.run == 'true'
     name: VS Code extension commands
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -433,7 +496,18 @@ jobs:
 
   gate:
     if: always()
-    needs: [changes, jsnames, compiler, sections, pagestate, uiweb, vscode]
+    needs:
+      [
+        changes,
+        apichanges,
+        jsnames,
+        compiler,
+        sections,
+        api,
+        pagestate,
+        uiweb,
+        vscode,
+      ]
     name: UI and pages gate
     runs-on: ubuntu-24.04
     timeout-minutes: 5

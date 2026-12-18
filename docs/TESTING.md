@@ -2,6 +2,9 @@
 
 Most of this page needs a release newer than 0.7.6 (`salam version` prints yours).
 
+For a step by step course, with every command run for real, see the
+[testing lessons](https://www.salamlang.ir/learn/testing/) on the Salam site.
+
 `salam test` discovers and runs test files. It needs no configuration: point it
 at a directory (the default is the current one) and it walks it recursively.
 
@@ -1006,6 +1009,8 @@ package keeps for its own messages are not counted. Whole-program and
 compile-check files run as usual. `--leaks` works on Linux only and needs a
 compiled backend; it is refused with `--backend=vm` and `tree`. Run it without
 a virtual memory limit (`ulimit -v`), which AddressSanitizer cannot start under.
+A leak in the last test of a file can be missed, because the old pointer may
+still lie on the stack when the program ends.
 
 ## Sanitizers
 

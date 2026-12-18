@@ -2,7 +2,7 @@
 title: Mouse events
 part: Web pages
 summary: Making a page react to the mouse: handlers, click, double click, other buttons, the context menu, pointer position, drawing, enter and leave, bubbling and the wheel
-seo_title: Mouse events in Salam: click, double click, hover and wheel | Lesson 39
+seo_title: Mouse events in Salam: click, double click, hover and wheel | Salam course
 description: How to react to the mouse on a web page written in Salam: the four ways to write a handler, click, double click, aux click, context menu, mouse down, up and move, enter and leave against over and out, the wheel, the event target and stopping bubbling, with a working example for each.
 keywords:
 lead: A page that only shows things is a document. A page that answers a click is a program. This lesson shows how to attach a Salam function to a mouse event, how to read where the pointer is, and how the twelve mouse events differ. Every example runs in the preview under it.

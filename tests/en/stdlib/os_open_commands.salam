@@ -1,0 +1,129 @@
+import env
+import fs
+import fs.dir
+import io
+import os
+import os.shell.open
+import str
+import time
+
+func check(name: str, got: str, want: str):
+    if got != want:
+        println "wrong", name
+        println "  got ", got
+        println "  want", want
+    end
+end
+
+func yes(value: bool): str:
+    ret value ? "yes" : "no"
+end
+
+func stub(folder: str, name: str, code: int):
+    path := folder + "/bin/" + name
+    log := "{ printf '%s' '" + name + "'; for a in \"$@\"; do printf ' [%s]' \"$a\"; done; echo; } >> '" + folder + "/log'\n"
+    _n := io.WriteFile(path, "#!/bin/sh\n" + log + "exit " + str.FromInt(code as i64) + "\n")
+    _c := fs.Chmod(path, 493)
+end
+
+func calls(folder: str): str:
+    mut tries := 0
+    until not io.ReadFile(folder + "/log").EndsWith("]\n") and tries < 250:
+        time.Sleep(20)
+        tries++
+    end
+    text := io.ReadFile(folder + "/log").Trim()
+    _r := os.Remove(folder + "/log")
+    ret text
+end
+
+func test_names(folder: str):
+    stub(folder, "xdg-open", 3)
+    stub(folder, "gio", 3)
+    stub(folder, "sensible-browser", 0)
+    stub(folder, "nautilus", 1)
+    stub(folder, "dolphin", 1)
+    stub(folder, "nemo", 0)
+    stub(folder, "trash-put", 1)
+    stub(folder, "kioclient5", 0)
+    stub(folder, "my viewer", 0)
+    stub(folder, "bad", 0)
+    each name in ["a b", "it's", "x\"y\"", "a;bad;b", "a&bad&b", "%PATH%", "$(bad)`bad`", "two\nbad\nlines", "سلام", "';bad;'", "\";bad;\""]:
+        path := folder + "/" + name
+        _n := io.WriteFile(path, "x")
+        item := "[" + path + "]"
+        url := "https://example.com/?q=" + name
+        check("path", yes(open.OpenPath(path)) + open.LastError(), "yes")
+        check("path calls", calls(folder), "xdg-open " + item + "\ngio [open] " + item + "\nsensible-browser " + item)
+        check("url", yes(open.OpenURL(url)), "yes")
+        check("url calls", calls(folder), "xdg-open [" + url + "]\ngio [open] [" + url + "]\nsensible-browser [" + url + "]")
+        check("with", yes(open.OpenWith("my viewer", path)), "yes")
+        check("with call", calls(folder), "my viewer " + item)
+        check("reveal", yes(open.Reveal(path)), "yes")
+        shown := "nautilus [--select] " + item + "\ndolphin [--select] " + item + "\nnemo " + item
+        check("reveal calls", calls(folder), shown)
+        check("other names", yes(open.ShowInFolder(path) and open.RevealPath(path)), "yes")
+        check("other calls", calls(folder), shown + "\n" + shown)
+        check("trash", yes(open.Trash(path)), "yes")
+        gone := "gio [trash] " + item + "\ntrash-put " + item + "\nkioclient5 [move] " + item + " [trash:/]"
+        check("trash calls", calls(folder), gone)
+        check("move to trash", yes(open.MoveToTrash(path)), "yes")
+        check("move calls", calls(folder), gone)
+        check("mail", yes(open.OpenMail(name + "@example.com")), "yes")
+        mail := "[mailto:" + name + "@example.com]"
+        check("mail calls", calls(folder), "xdg-open " + mail + "\ngio [open] " + mail + "\nsensible-browser " + mail)
+    end
+end
+
+func test_options(folder: str):
+    stub(folder, "xdg-open", 0)
+    stub(folder, "nautilus", 0)
+    stub(folder, "gio", 0)
+    here := os.Cwd()
+    _in := os.Chdir(folder)
+    _n := io.WriteFile("--help", "x")
+    check("dash path", yes(open.OpenPath("--help")), "yes")
+    check("dash path call", calls(folder), "xdg-open [./--help]")
+    check("dash with", yes(open.OpenWith("my viewer", "--help")), "yes")
+    check("dash with call", calls(folder), "my viewer [./--help]")
+    check("dash reveal", yes(open.Reveal("--help")), "yes")
+    check("dash reveal call", calls(folder), "nautilus [--select] [./--help]")
+    check("dash trash", yes(open.Trash("--help")), "yes")
+    check("dash trash call", calls(folder), "gio [trash] [" + folder + "/--help]")
+    _out := os.Chdir(here)
+    check("dash url", yes(open.OpenURL("--x://y")) + open.LastError(), "nofailed to open path")
+    check("missing", yes(open.OpenPath(folder + "/none")) + open.LastError(), "nopath does not exist")
+    check("missing trash", yes(open.Trash(folder + "/none") or open.Trash("")), "no")
+    check("no program", yes(open.OpenWith("none;bad", folder) or open.OpenWith("", folder) or open.OpenWith("nemo", "")), "no")
+    check("nothing ran", yes(os.Exists(folder + "/log")), "no")
+    check("folder", yes(open.OpenFolder(folder) and open.OpenFolder(folder + "/none")), "yes")
+    check("folder calls", calls(folder), "xdg-open [" + folder + "]\nxdg-open [" + folder + "]")
+    check("missing reveal", yes(open.Reveal(folder + "/none")), "yes")
+    check("missing reveal call", calls(folder), "xdg-open [" + folder + "]")
+    info := open.TrashInfo(folder)
+    check("info", yes(info.supported) + info.original_path + info.info_path, "yes" + folder + folder + "/.local/share/Trash/info")
+    check("support", yes(open.IsSupported() and open.CanTrash()) + open.SessionKind() + yes(open.HasDisplaySession()), "yesheadless-or-unknownno")
+end
+
+func main:
+    if SALAM_OS_LINUX:
+        folder := os.RealPath(os.TempDir()) + "/salam-open-" + str.FromInt(os.Pid() as i64)
+        _b := os.MkdirAll(folder + "/bin")
+        each name in ["DISPLAY", "WAYLAND_DISPLAY", "XDG_DATA_HOME"]:
+            _u := env.Unset(name)
+        end
+        real := env.Get("PATH")
+        set := env.Set("PATH", folder + "/bin")
+        _h := env.Set("HOME", folder)
+        if not set or env.Get("PATH") != folder + "/bin" or env.Get("HOME") != folder:
+            println "cannot set PATH"
+            ret 1
+        end
+        test_names(folder)
+        test_options(folder)
+        _back := env.Set("PATH", real)
+        _gone := dir.RemoveAll(folder)
+    end
+    println "open commands checked"
+    ret 0
+end

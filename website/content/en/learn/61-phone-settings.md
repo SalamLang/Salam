@@ -62,7 +62,7 @@ Older files with `[app.mobile]`, `[app.android]` and `[app.ios]` still work. The
 Passwords never go in the file. Use `--keystore-pass` and `--key-pass`, or the environment variables `SALAM_KEYSTORE_PASS` and `SALAM_KEY_PASS`. A password key in the file gives a warning.
 
 ```
-salam build --platform=android --dry-run
+salam build --platform=android app.salam -o out -- --dry-run
 ```
 
 prints every value the build would use, before you spend time on it.

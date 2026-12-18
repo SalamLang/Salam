@@ -51,7 +51,7 @@ salam build --platform=ios app.salam -o out -- --ipa --id ir.example.notes \
 ideviceinstaller -i out/App.ipa
 ```
 
-بار اول روی گوشی به گواهی خود اعتماد کنید (Settings، General، VPN and Device Management) و در iOS 16 به بالا حالت توسعه‌دهنده را روشن کنید (Settings، Privacy and Security).
+در iOS 16 به بالا پیش از نخستین اجرا حالت توسعه‌دهنده (Developer Mode) را روشن کنید (Settings، Privacy and Security).
 
 ## بدون گواهی: مهر ad hoc {#adhoc}
 

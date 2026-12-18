@@ -51,7 +51,7 @@ Use a tool that talks to the phone over USB, for example libimobiledevice:
 ideviceinstaller -i out/App.ipa
 ```
 
-Trust your certificate on the phone (Settings, General, VPN and Device Management) the first time, and turn on Developer Mode (Settings, Privacy and Security) on iOS 16 and newer.
+On iOS 16 and newer, turn on Developer Mode (Settings, Privacy and Security) before the first run.
 
 ## Without a certificate: the ad hoc seal {#adhoc}
 

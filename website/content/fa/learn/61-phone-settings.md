@@ -62,7 +62,7 @@ min_ios = "16.0"
 رمزها هرگز در پرونده نمی‌آیند. `--keystore-pass` و `--key-pass` یا متغیرهای محیطی `SALAM_KEYSTORE_PASS` و `SALAM_KEY_PASS` را به کار ببرید. کلید رمز در پرونده هشدار می‌دهد.
 
 ```
-salam build --platform=android --dry-run
+salam build --platform=android app.salam -o out -- --dry-run
 ```
 
 همه مقدارهایی را که ساخت به کار می‌برد چاپ می‌کند، پیش از آنکه برای ساخت وقت بگذارید.

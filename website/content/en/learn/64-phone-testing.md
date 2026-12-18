@@ -98,6 +98,6 @@ The file manager works inside the app's own folders only; the gallery shows the 
 - The iOS simulator off a Mac.
 - Android: ARM phones older than Android 7.0 were not tried; the build and the C library calls are checked on emulators and system images.
 
-## How a release checks all of this {#ci}
+## How the project checks this {#ci}
 
-Each Salam release builds a smoke app for every Android ABI and for iOS on a Linux runner and a Windows runner, installs the Android ones on an emulator, signs the iOS ones and checks them with Apple's `codesign`, and taps a simulator build. The release bundles for Windows, Linux and macOS carry the files, so a downloaded release can build a phone app the minute it is unpacked.
+Two workflows in the repository, `app-native-android-build.yml` and `app-native-ios-build.yml`, build and run small apps. The Android one builds the smoke page for x86_64 and with the native backend, with no NDK, with LLVM, for Android 4.0 and 5.0, builds an App Bundle with Salam only, and runs it on an emulator; it also runs programs on ARM. The iOS one builds the pack on a macOS runner, builds apps on a Linux runner and a Windows runner with Salam only, then signs and runs them on a macOS runner. The release workflow, `compiler-release.yml`, builds `classes.dex`, the Android sysroot and the iOS pack once and puts them in every bundle (Windows, Linux and macOS), so a downloaded release can build a phone app as soon as it is unpacked.

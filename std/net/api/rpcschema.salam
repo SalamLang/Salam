@@ -78,8 +78,18 @@ struct _PRpc:
     pub out_msg: int = -1
 end
 
+struct _PRoute:
+    pub method: str = ""
+    pub path: str = ""
+    pub input: str = ""
+    pub output: str = ""
+    pub in_msg: int = -1
+    pub out_msg: int = -1
+end
+
 struct _PSchema:
     pub package: str = ""
+    pub routes: Vector<_PRoute> = Vector {}
     pub msgs: Vector<_PMsg> = Vector {}
     pub rpcs: Vector<_PRpc> = Vector {}
     pub services: Vector<str> = Vector {}
@@ -264,7 +274,39 @@ func _resolve(sc &: _PSchema): str:
         end
         sc.rpcs.Set(ri, r)
     end
+    repeat sc.routes.Len() in ti:
+        mut t := sc.routes.Get(ti)
+        t.in_msg = _msg_index(sc, t.input)
+        t.out_msg = _msg_index(sc, t.output)
+        if (t.in_msg < 0 and t.input != "-") or (t.out_msg < 0 and t.output != "-"):
+            ret "unknown message in route " + t.method + " " + t.path
+        end
+        sc.routes.Set(ti, t)
+    end
     ret ""
+end
+
+func _after_words(s: str, count: int): str:
+    n := s.Len()
+    mut i := 0
+    repeat count:
+        until i < n and _byte(s, i) == 32:
+            i++
+        end
+        until i < n and _byte(s, i) != 32:
+            i++
+        end
+    end
+    ret str.Trim(s.Substr(i, n - i))
+end
+
+func _parse_route_line(sc &: _PSchema, body: str): bool:
+    path := _sc_own(sc, _after_words(body, 3))
+    if path.Len() == 0: ret false end
+    mut ws := _words(body)
+    defer _free_strs(ws)
+    sc.routes.Push(_PRoute { method = _sc_own(sc, str.Clone(ws.Get(0))), input = _sc_own(sc, str.Clone(ws.Get(1))), output = _sc_own(sc, str.Clone(ws.Get(2))), path = path })
+    ret true
 end
 
 func _parse_proto(text: str): _PSchema:
@@ -295,6 +337,14 @@ func _parse_proto(text: str): _PSchema:
             end
             sc.rpcs.Push(_PRpc { service = service, method = _sc_own(sc, str.Clone(ws.Get(0))), input = _sc_own(sc, str.Clone(ws.Get(1))), output = _sc_own(sc, str.Clone(ws.Get(2))) })
             _free_strs(ws)
+        else _starts_word(line, "route"):
+            body := _rest(line, "route")
+            ok := _parse_route_line(sc, body)
+            mem.Free(body as void*)
+            if not ok:
+                err = "a route needs 'route METHOD Input Output /path': " + line
+                break
+            end
         else _starts_word(line, "field"):
             if sc.msgs.Len() == 0:
                 err = "a field outside a message: " + line
@@ -329,6 +379,7 @@ func _free_proto(sc &: _PSchema):
     end
     sc.msgs.Free()
     sc.rpcs.Free()
+    sc.routes.Free()
     sc.services.Free()
 end
 
@@ -355,6 +406,17 @@ func _schema_text(sc: _PSchema): str:
                 str.BufAppendChar(b, 10)
             end
         end
+    end
+    each t in sc.routes:
+        str.BufAppend(b, "route ")
+        str.BufAppend(b, t.method)
+        str.BufAppendChar(b, 32)
+        str.BufAppend(b, t.input)
+        str.BufAppendChar(b, 32)
+        str.BufAppend(b, t.output)
+        str.BufAppendChar(b, 32)
+        str.BufAppend(b, t.path)
+        str.BufAppendChar(b, 10)
     end
     each m in sc.msgs:
         str.BufAppend(b, "message ")
@@ -386,10 +448,156 @@ func _is_ident(s: str): bool:
     ret true
 end
 
+func _latin(ch: str): str:
+    ret match ch:
+        "ا", "آ", "أ", "إ", "ع", "ٱ": "a" end
+        "ب": "b" end
+        "پ": "p" end
+        "ت", "ط": "t" end
+        "ث", "س", "ص": "s" end
+        "ج": "j" end
+        "چ": "ch" end
+        "ح", "ه", "ة", "ھ": "h" end
+        "خ": "kh" end
+        "د": "d" end
+        "ذ", "ز", "ض", "ظ": "z" end
+        "ر": "r" end
+        "ژ": "zh" end
+        "ش": "sh" end
+        "غ", "ق": "gh" end
+        "ف": "f" end
+        "ک", "ك": "k" end
+        "گ": "g" end
+        "ل": "l" end
+        "م": "m" end
+        "ن": "n" end
+        "و", "ؤ": "v" end
+        "ی", "ي", "ى", "ئ": "y" end
+        "۰", "٠": "0" end
+        "۱", "١": "1" end
+        "۲", "٢": "2" end
+        "۳", "٣": "3" end
+        "۴", "٤": "4" end
+        "۵", "٥": "5" end
+        "۶", "٦": "6" end
+        "۷", "٧": "7" end
+        "۸", "٨": "8" end
+        "۹", "٩": "9" end
+        "\u200c", " ", "-", ".": "_" end
+        else: "" end
+    end
+end
+
+func _name_hash(s: str): i64:
+    mut h := 2166136261 as i64
+    repeat s.Len() in i:
+        h = ((h ^ (_byte(s, i) as i64)) * (16777619 as i64)) & (4294967295 as i64)
+    end
+    ret h
+end
+
+func _ascii_name(s: str): str:
+    if _is_ident(s): ret str.Clone(s) end
+    digits := "0123456789abcdef"
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    n := s.Len()
+    mut i := 0
+    until i < n:
+        c := _byte(s, i)
+        mut w := 1
+        if c >= 240: w = 4 else c >= 224: w = 3 else c >= 192: w = 2 end
+        if i + w > n: w = n - i end
+        if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95:
+            if i == 0 and c <= 57: str.BufAppendChar(b, 78) end
+            str.BufAppendChar(b, c)
+        else:
+            ch := s.Substr(i, w)
+            t := _latin(ch)
+            mem.Free(ch as void*)
+            if i == 0:
+                c0 := if t.Len() > 0: _byte(t, 0) else: 0 end
+                if c0 >= 97 and c0 <= 122:
+                    str.BufAppendChar(b, c0 - 32)
+                    if t.Len() > 1: str.BufAppendChar(b, _byte(t, 1)) end
+                else:
+                    str.BufAppendChar(b, 78)
+                    str.BufAppend(b, t)
+                end
+            else:
+                str.BufAppend(b, t)
+            end
+        end
+        i += w
+    end
+    str.BufAppendChar(b, 95)
+    h := _name_hash(s)
+    repeat 8 in k:
+        str.BufAppendChar(b, _byte(digits, ((h >> (((7 - k) * 4) as i64)) & 15) as int))
+    end
+    ret str.BufStr(b)
+end
+
+func _ascii_package(pkg: str): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut parts := pkg.Split(".")
+    defer _free_strs(parts)
+    repeat parts.Len() in i:
+        if i > 0: str.BufAppendChar(b, 46) end
+        seg := _ascii_name(parts.Get(i))
+        str.BufAppend(b, seg)
+        mem.Free(seg as void*)
+    end
+    ret str.BufStr(b)
+end
+
+func _is_service(sc: _PSchema, ascii: str): bool:
+    each s in sc.services:
+        a := _ascii_name(s)
+        same := a == ascii
+        mem.Free(a as void*)
+        if same: ret true end
+    end
+    ret false
+end
+
 func _proto_msg_name(sc: _PSchema, name: str): str:
-    if _is_ident(name): ret str.Clone(name) end
-    i := _msg_index(sc, name)
-    ret "Message" + str.FromInt((i + 1) as i64)
+    mut out := _ascii_name(name)
+    until _is_service(sc, out) or (out != name and _msg_index(sc, out) >= 0):
+        longer := out + "Message"
+        mem.Free(out as void*)
+        out = longer
+    end
+    ret out
+end
+
+func _proto_field_name(m: _PMsg, f: _PField): str:
+    if _is_ident(f.name): ret str.Clone(f.name) end
+    num := str.FromInt(f.num as i64)
+    mut out := "field_" + num
+    mem.Free(num as void*)
+    mut again := true
+    until again:
+        again = false
+        each o in m.fields:
+            if o.name == out: again = true end
+        end
+        if again:
+            longer := out + "x"
+            mem.Free(out as void*)
+            out = longer
+        end
+    end
+    ret out
+end
+
+func _proto_note(b &: str.StringBuilder, pad: str, name: str):
+    if _is_ident(name): ret end
+    str.BufAppend(b, pad)
+    str.BufAppend(b, "// ")
+    str.BufAppend(b, name)
+    str.BufAppendChar(b, 10)
 end
 
 func _proto_type(sc: _PSchema, t: str): str:
@@ -623,20 +831,35 @@ pub func ProtoFile(schema: str, lock: str): str:
     defer str.BufFree(b)
     str.BufAppend(b, "syntax = \"proto3\";\n")
     if sc.package.Len() > 0:
-        str.BufAppend(b, "\npackage ")
-        str.BufAppend(b, sc.package)
+        pkg := _ascii_package(sc.package)
+        str.BufAppendChar(b, 10)
+        if pkg != sc.package:
+            str.BufAppend(b, "// ")
+            str.BufAppend(b, sc.package)
+            str.BufAppendChar(b, 10)
+        end
+        str.BufAppend(b, "package ")
+        str.BufAppend(b, pkg)
         str.BufAppend(b, ";\n")
+        mem.Free(pkg as void*)
     end
     each svc in sc.services:
-        str.BufAppend(b, "\nservice ")
-        str.BufAppend(b, svc)
+        sname := _ascii_name(svc)
+        str.BufAppendChar(b, 10)
+        _proto_note(b, "", svc)
+        str.BufAppend(b, "service ")
+        str.BufAppend(b, sname)
         str.BufAppend(b, " {\n")
+        mem.Free(sname as void*)
         each r in sc.rpcs:
             if r.service == svc:
                 in_type := _proto_type(sc, r.input)
                 out_type := _proto_type(sc, r.output)
+                mname := _ascii_name(r.method)
+                _proto_note(b, "  ", r.method)
                 str.BufAppend(b, "  rpc ")
-                str.BufAppend(b, r.method)
+                str.BufAppend(b, mname)
+                mem.Free(mname as void*)
                 str.BufAppendChar(b, 40)
                 str.BufAppend(b, in_type)
                 str.BufAppend(b, ") returns (")
@@ -647,6 +870,28 @@ pub func ProtoFile(schema: str, lock: str): str:
             end
         end
         str.BufAppend(b, "}\n")
+    end
+    repeat sc.routes.Len() in ti:
+        t := sc.routes.Get(ti)
+        if ti == 0: str.BufAppendChar(b, 10) end
+        str.BufAppend(b, "// ")
+        str.BufAppend(b, t.method)
+        str.BufAppendChar(b, 32)
+        str.BufAppend(b, t.path)
+        if t.in_msg >= 0:
+            it := _proto_msg_name(sc, t.input)
+            str.BufAppend(b, " takes ")
+            str.BufAppend(b, it)
+            mem.Free(it as void*)
+        end
+        if t.out_msg >= 0:
+            ot := _proto_msg_name(sc, t.output)
+            if t.in_msg >= 0: str.BufAppend(b, " and") end
+            str.BufAppend(b, " returns ")
+            str.BufAppend(b, ot)
+            mem.Free(ot as void*)
+        end
+        str.BufAppendChar(b, 10)
     end
     each m in sc.msgs:
         mn := _proto_msg_name(sc, m.name)
@@ -685,12 +930,9 @@ pub func ProtoFile(schema: str, lock: str): str:
                 mem.Free(t as void*)
             end
             str.BufAppendChar(b, 32)
-            if _is_ident(f.name):
-                str.BufAppend(b, f.name)
-            else:
-                str.BufAppend(b, "field_")
-                str.BufAppendInt(b, f.num as i64)
-            end
+            fname := _proto_field_name(m, f)
+            str.BufAppend(b, fname)
+            mem.Free(fname as void*)
             str.BufAppend(b, " = ")
             str.BufAppendInt(b, f.num as i64)
             if not _is_ident(f.name):

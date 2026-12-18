@@ -1,0 +1,219 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed factor Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package opus
+
+const _TILT_WEIGHT := [30000, 6000, -12000, -12000]
+
+func _add_pos(a: int, b: int): int:
+    s := _add(a, b)
+    ret s < 0 ? 2147483647 : s
+end
+
+func _activity_init(v &: _Speech):
+    _zero(v.ana, 0, 6)
+    _zero(v.energy, 0, 4)
+    v.high = 0
+    v.noise_count = 15
+    repeat 4 in b:
+        v.bias[b] = _imax(50 / (b + 1), 1)
+        v.noise[b] = 100 * v.bias[b]
+        v.inverse[b] = 2147483647 / v.noise[b]
+        v.ratio[b] = 25600
+    end
+end
+
+func _split_bands(src: int*, from: int, s: int*, at: int, out: int*, high: int, n: int):
+    repeat n >> 1 in k:
+        x0 := src[from + 2 * k] << 10
+        y0 := _sub(x0, s[at])
+        z0 := _macwb(y0, y0, -24290)
+        o0 := _add(s[at], z0)
+        s[at] = _add(x0, z0)
+        x1 := src[from + 2 * k + 1] << 10
+        y1 := _sub(x1, s[at + 1])
+        z1 := _mulwb(y1, 10788)
+        o1 := _add(s[at + 1], z1)
+        s[at + 1] = _add(x1, z1)
+        out[k] = _sat16(_round_shift(_add(o1, o0), 11))
+        out[high + k] = _sat16(_round_shift(_sub(o1, o0), 11))
+    end
+end
+
+func _noise_levels(v &: _Speech, nrg: int*):
+    mut least := 0
+    if v.noise_count < 1000:
+        least = 32767 / ((v.noise_count >> 4) + 1)
+        v.noise_count++
+    end
+    repeat 4 in k:
+        level := v.noise[k]
+        e := _add_pos(nrg[k], v.bias[k])
+        inv := 2147483647 / e
+        mut coef := 1024
+        if e > _shl(level, 3):
+            coef = 128
+        else e >= level:
+            coef = _mulwb(_mulww(inv, level), 2048)
+        end
+        coef = _imax(coef, least)
+        v.inverse[k] = _macwb(v.inverse[k], _sub(inv, v.inverse[k]), coef)
+        v.noise[k] = _imin(2147483647 / v.inverse[k], 16777215)
+    end
+end
+
+func _band_energy(v &: _Speech, x: int*, from: int, band: int): int:
+    n := (v.frame >> _imin(4 - band, 3)) >> 2
+    mut total := v.energy[band]
+    mut sum := 0
+    repeat 4 in s:
+        sum = 0
+        repeat n in i:
+            d := x[from + s * n + i] >> 3
+            sum += d * d
+        end
+        total = _add_pos(total, s < 3 ? sum : sum >> 1)
+    end
+    v.energy[band] = sum
+    ret total
+end
+
+func _activity_level(v &: _Speech, nrg: int*, sure: int): int:
+    mut speech := 0
+    repeat 4 in b:
+        speech = _add(speech, _wrap_mul(b + 1, (nrg[b] - v.noise[b]) >> 4))
+    end
+    if v.subframes == 4:
+        speech >>= 1
+    end
+    if speech <= 0:
+        ret sure >> 1
+    end
+    if speech < 16384:
+        ret _mulwb(32768 + _sqrt_approx(speech << 16), sure)
+    end
+    ret sure
+end
+
+func _activity_run(v &: _Speech, b &: _Bench):
+    x := b.short
+    n := v.frame
+    at1 := (n >> 3) + (n >> 2)
+    at2 := at1 + (n >> 3)
+    at3 := at2 + (n >> 2)
+    _split_bands(v.input, 1, v.ana, 0, x, at3, n)
+    _split_bands(x, 0, v.ana, 2, x, at2, n >> 1)
+    _split_bands(x, 0, v.ana, 4, x, at1, n >> 2)
+    last := (n >> 3) - 1
+    x[last] >>= 1
+    keep := x[last]
+    repeat last to 1 in i:
+        x[i - 1] >>= 1
+        x[i] -= x[i - 1]
+    end
+    x[0] -= v.high
+    v.high = keep
+    nrg := b.third
+    nrg[0] = _band_energy(v, x, 0, 0)
+    nrg[1] = _band_energy(v, x, at1, 1)
+    nrg[2] = _band_energy(v, x, at2, 2)
+    nrg[3] = _band_energy(v, x, at3, 3)
+    _noise_levels(v, nrg)
+    ratio := b.lags
+    mut sum := 0
+    mut tilt := 0
+    repeat 4 in k:
+        over := nrg[k] - v.noise[k]
+        ratio[k] = 256
+        if over > 0:
+            if nrg[k] < 8388608:
+                ratio[k] = (nrg[k] << 8) / (v.noise[k] + 1)
+            else:
+                ratio[k] = nrg[k] / ((v.noise[k] >> 8) + 1)
+            end
+            mut snr := _linear_to_log(ratio[k]) - 1024
+            sum += snr * snr
+            if over < 1048576:
+                snr = _mulwb(_sqrt_approx(over) << 6, snr)
+            end
+            tilt = _macwb(tilt, _TILT_WEIGHT[k], snr)
+        end
+    end
+    level := _short(3 * _sqrt_approx(sum / 4))
+    sure := _activity_level(v, nrg, _curve(_mulwb(45000, level) - 128))
+    v.tilt = (_curve(tilt) - 16384) << 1
+    v.activity = _imin(sure >> 7, 255)
+    mut smooth := _mulwb(4096, _mulwb(sure, sure))
+    if v.subframes == 2:
+        smooth >>= 1
+    end
+    repeat 4 in k:
+        v.ratio[k] = _macwb(v.ratio[k], _sub(ratio[k], v.ratio[k]), smooth)
+        snr := 3 * (_linear_to_log(v.ratio[k]) - 1024)
+        v.quality[k] = _curve((snr - 2048) >> 4)
+    end
+end
+
+func _low_pass(v &: _Speech, b &: _Bench):
+    if v.low_mode == 0:
+        ret
+    end
+    whole := (256 - v.low_frame) << 10
+    row := whole >> 16
+    frac := whole & 65535
+    c := b.third
+    repeat 5 in k:
+        at := k < 3 ? row * 3 + k : row * 2 + k - 3
+        step := k < 3 ? 3 : 2
+        here := k < 3 ? _LOW_PASS_B[at] : _LOW_PASS_A[at]
+        c[k] = here
+        if row < 4 and frac > 0:
+            next := k < 3 ? _LOW_PASS_B[at + step] : _LOW_PASS_A[at + step]
+            c[k] = frac < 32768 ? _macwb(here, next - here, frac) : _macwb(next, next - here, frac - 65536)
+        end
+    end
+    v.low_frame = _iclamp(v.low_frame + v.low_mode, 0, 256)
+    lo0 := -c[3] & 16383
+    hi0 := -c[3] >> 14
+    lo1 := -c[4] & 16383
+    hi1 := -c[4] >> 14
+    repeat v.frame in k:
+        x := v.input[1 + k]
+        y := _shl(_macwb(v.low0, c[0], x), 2)
+        mut s := _add(v.low1, _round_shift(_mulwb(y, lo0), 14))
+        s = _macwb(s, y, hi0)
+        v.low0 = _macwb(s, c[1], x)
+        s = _round_shift(_mulwb(y, lo1), 14)
+        s = _macwb(s, y, hi1)
+        v.low1 = _macwb(s, c[2], x)
+        v.input[1 + k] = _sat16(_add(y, 16383) >> 14)
+    end
+end
+
+func _track_cutoff(v &: _Speech):
+    if v.last_kind != 2:
+        ret
+    end
+    hz := ((v.fs * 1000) << 16) / v.last_lag
+    mut pitch := _linear_to_log(hz) - 2048
+    q := v.quality[0]
+    pitch = _macwb(pitch, _mulwb(-(q << 2), q), pitch - (_linear_to_log(3932160) - 2048))
+    mut d := pitch - (v.cutoff >> 8)
+    if d < 0:
+        d *= 3
+    end
+    d = _iclamp(d, -51, 51)
+    v.cutoff = _macwb(v.cutoff, v.activity * d, 6554)
+    v.cutoff = _iclamp(v.cutoff, _linear_to_log(60) << 8, _linear_to_log(100) << 8)
+end

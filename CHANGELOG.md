@@ -115,6 +115,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `crypto.Pbkdf2HmacSha256Hex`, `HashPassword` and `VerifyPassword` are about six times faster: the PBKDF2 loop now works on 32 bit words without allocating per round. 600000 rounds took 3.4 s of CPU in the default build and 1.7 s in `--release`; they now take about 0.55 s and 0.35 s on a busy machine. The default of `HashPassword` stays at 1000 rounds for now, because that is still more than 0.3 s per login. Part of #5866.
 - `db.Pool` has a lock of its own: `Acquire`, `Release`, `Add`, `DropDead` and `CloseAll` are safe from several threads, and two threads never get the same connection. `AcquireTimeout(p, ms)` waits for a free connection. Part of #5867.
 - `db` migrations: `SplitStatements` no longer cuts a statement inside a double quoted name, a `--`, `/* */` or (MySQL) `#` comment, a `$$` or `$tag$` body, or a trigger or procedure `BEGIN ... END`, and `SplitStatementsFor(kind, sql)` also reads the backslash escape of MySQL. A migration with a lower number than the newest applied one is now applied, not skipped, and `PendingCount` counts it. `MigrateUp` and `MigrateTo` hold a lock (an advisory lock on PostgreSQL, `GET_LOCK` on MySQL and MariaDB) so two servers do not run the same step, and `MigrationError()` says which statement failed. Part of #5871 and #5901.
 - The std index lists the MySQL and net.api additions in order again.

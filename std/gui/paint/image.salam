@@ -16,6 +16,10 @@ package paint
 import mem
 import math
 
+const _LIVE_EVEN := 0x00FF00FF as u32
+const _LIVE_ODD := 0xFF00FF00 as u32
+const _LIVE_HALF := 0x00800080 as u32
+
 func _taps(src_n: int, dst_n: int, v0: int, vn: int, st: int*, cnt: int*, wts: int*, maxt: int):
     s := src_n as i64
     d := dst_n as i64
@@ -304,6 +308,82 @@ func _image_affine(
     cv.state.i_affine = false
 end
 
+inline func _live_mix(p: u32, q: u32, f: u32): u32:
+    g := (256 as u32) - f
+    even := ((p & _LIVE_EVEN) * g + (q & _LIVE_EVEN) * f + _LIVE_HALF) >> 8
+    odd := ((p >> 8) & _LIVE_EVEN) * g + ((q >> 8) & _LIVE_EVEN) * f + _LIVE_HALF
+    ret (even & _LIVE_EVEN) | (odd & _LIVE_ODD)
+end
+
+func _live_spot(i: int, src_n: int, dst_n: int): int:
+    at := ((((2 as i64) * (i as i64) + (1 as i64)) * (src_n as i64) * (256 as i64)) /
+        ((2 as i64) * (dst_n as i64)) - (128 as i64)) as int
+    if at <= 0:
+        ret 0
+    end
+    if at >= (src_n - 1) * 256:
+        ret (src_n - 2) * 512 + 256
+    end
+    ret (at >> 8) * 512 + (at & 255)
+end
+
+func _live_row(row: u32*, spots: int*, n: int, out: u32*):
+    repeat n in i:
+        s := spots[i]
+        at := s >> 9
+        out[i] = _live_mix(row[at], row[at + 1], (s & 511) as u32)
+    end
+end
+
+func _live_blend(a: u32*, b: u32*, f: u32, n: int, out: u32*):
+    repeat n in i:
+        out[i] = _live_mix(a[i], b[i], f)
+    end
+end
+
+func _scale_live(
+    src: u32*,
+    sspx: int,
+    sw: int,
+    sh_: int,
+    dw: int,
+    dh: int,
+    vx0: int,
+    vy0: int,
+    vw: int,
+    vh: int,
+    out: u32*
+):
+    spots := mem.Allocate((vw * 4) as u64) as int*
+    room := mem.Allocate((vw * 8) as u64) as u32*
+    repeat vw in i:
+        spots[i] = _live_spot(vx0 + i, sw, dw)
+    end
+    mut above := room
+    mut below := ((room as usize) + ((vw * 4) as usize)) as u32*
+    mut have := -2
+    repeat vh in j:
+        s := _live_spot(vy0 + j, sh_, dh)
+        y := s >> 9
+        if y != have:
+            if y == have + 1:
+                t := above
+                above = below
+                below = t
+            else:
+                _live_row(((src as usize) + ((y * sspx * 4) as usize)) as u32*, spots, vw, above)
+            end
+            _live_row(((src as usize) + (((y + 1) * sspx * 4) as usize)) as u32*, spots, vw, below)
+            have = y
+        end
+        _live_blend(
+            above, below, (s & 511) as u32, vw, ((out as usize) + ((j * vw * 4) as usize)) as u32*
+        )
+    end
+    mem.Free(room as void*)
+    mem.Free(spots as void*)
+end
+
 func _cv_image(
     cv &: Canvas, src &: Canvas, part: IntRect, dst: Rect, tile: Rect, opacity: f64, tiled: bool
 ):
@@ -384,7 +464,11 @@ func _cv_image(
             vw := vx1 - vx0
             vh := vy1 - vy0
             tmp = mem.AllocateZeroed(((vw as i64) * (vh as i64) * (4 as i64)) as u64) as u32*
-            _resample(sp, sspx, pw, ph, dw, dh, vx0 - d[0], vy0 - d[1], vw, vh, tmp, vw)
+            if cv.state.i_live and pw > 1 and ph > 1 and dw * 2 >= pw and dh * 2 >= ph:
+                _scale_live(sp, sspx, pw, ph, dw, dh, vx0 - d[0], vy0 - d[1], vw, vh, tmp)
+            else:
+                _resample(sp, sspx, pw, ph, dw, dh, vx0 - d[0], vy0 - d[1], vw, vh, tmp, vw)
+            end
             cv.state.i_pix = tmp
             cv.state.i_spx = vw
             cv.state.i_ox = vx0

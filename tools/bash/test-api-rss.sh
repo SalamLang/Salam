@@ -189,7 +189,8 @@ kind "repeated key" 422 POST /orders '{"name":"n","labels":{"a":"1","a":"2"}}'
 kind "refused late" 422 POST /orders '{"name":"n","tags":["a","b"],"lines":[{"title":""}]}'
 big '{"name":"n","labels":{"a":"' '"}}'
 kind "large map value" 200 POST /orders "@" 40
-trip='"first":{"city":"Qom"},"back":{"city":"Yazd","unit":"mile"},"days":[{"Origin":{"by":"me"},"leg":{"city":"Rey"}},{"Origin":{"by":"you","source":"app"},"leg":{"city":"Bam","stops":5},"title":"t"}]'
+trip='"first":{"city":"Qom"},"back":{"city":"Yazd","unit":"mile"},'
+trip=$trip'"days":[{"Origin":{"by":"me"},"leg":{"city":"Rey"}},{"Origin":{"by":"you","source":"app"},"leg":{"city":"Bam","stops":5},"title":"t"}]'
 expect='"Sara web, Qom km 2, back Yazd mile 2, day Rey km 2 me web, t Bam km 5 you app"'
 kind "kept defaults" 200 POST /trips "{\"by\":\"Sara\",$trip}"
 expect='"field":"by"'

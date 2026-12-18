@@ -1,0 +1,305 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import net.api
+import net.http
+import net.router
+import net.tcp
+import compress
+import encoding.protobuf
+import mem
+
+const SCHEMA := `package shop.v1
+route POST NewUser UserView /users
+route PUT EditUser UserView /users/:id
+route GET - UserViewList /users
+route GET - StringValue /name
+message NewUser
+field name = 1 string
+field age = 2 int32 optional
+field tags = 4 string repeated
+field address = 5 Address optional
+field friends = 6 Friend repeated
+message Address
+field city = 1 string
+message Friend
+field first_name = 1 string
+field last_name = 2 string
+field phone_number = 3 string
+field city_of_birth = 4 string
+message EditUser
+field id = 1 int32
+field name = 2 string
+message UserView
+field id = 1 int32
+field full_name = 2 string
+field score = 3 double
+field counts = 4 map<string,int32>
+message UserViewList
+field items = 1 UserView repeated
+message StringValue
+field value = 1 string
+message Tree
+field name = 1 string
+field kids = 2 Tree repeated
+`
+
+struct Address:
+    pub city: str
+end
+
+struct Friend:
+    pub first_name: str = ""
+    pub last_name: str = ""
+    pub phone_number: str = ""
+    pub city_of_birth: str = ""
+end
+
+struct NewUser:
+    pub name: str
+    pub age: int = 18
+    pub tags: Vector<str> = Vector {}
+    pub address: Address = Address { city = "none" }
+    pub friends: Vector<Friend> = Vector {}
+end
+
+struct EditUser:
+    pub id: int
+    pub name: str
+end
+
+struct UserView:
+    pub id: int
+    pub full_name: str
+    pub score: f64 = 0.0
+    pub counts: HashMap<str, int> = HashMap {}
+end
+
+func create(req: api.Request): UserView throw:
+    mut args := NewUser { name = "" }
+    try api.Read(req, args, "name")
+    if args.name.Len() == 0: throw api.FieldError("name", "required") end
+    req.SetStatus(201)
+    mut v := UserView { id = args.age, full_name = args.name + "/" + args.address.city, score = 2.5 }
+    v.counts.Put("tags", args.tags.Len())
+    v.counts.Put("friends", args.friends.Len())
+    ret v
+end
+
+func edit(req: api.Request): UserView throw:
+    mut args := EditUser { id = 0, name = "" }
+    try api.Read(req, args, "id,name")
+    ret UserView { id = args.id, full_name = args.name }
+end
+
+func list(_req: api.Request): Vector<UserView>:
+    mut out := Vector {} as Vector<UserView>
+    out.Push(UserView { id = 1, full_name = "Sara" })
+    out.Push(UserView { id = 2, full_name = "Ali" })
+    ret out
+end
+
+func w_create(h: i64):
+    req := api.Begin(h, "POST", "/users")
+    try:
+        r := create(req)
+        api.Send(req, r)
+    catch e:
+        api.WriteProblem(req, api.ProblemOf(req, e, false))
+    end
+    api.End(req)
+end
+
+func w_edit(h: i64):
+    req := api.Begin(h, "PUT", "/users/:id")
+    try:
+        r := edit(req)
+        api.Send(req, r)
+    catch e:
+        api.WriteProblem(req, api.ProblemOf(req, e, false))
+    end
+    api.End(req)
+end
+
+func w_list(h: i64):
+    req := api.Begin(h, "GET", "/users")
+    api.Send(req, list(req))
+    api.End(req)
+end
+
+func w_name(h: i64):
+    req := api.Begin(h, "GET", "/name")
+    api.Send(req, "Sara")
+    api.End(req)
+end
+
+func w_other(h: i64):
+    req := api.Begin(h, "POST", "/other")
+    try:
+        r := create(req)
+        api.Send(req, r)
+    catch e:
+        api.WriteProblem(req, api.ProblemOf(req, e, false))
+    end
+    api.End(req)
+end
+
+func head_end(b: compress.ByteBuf): int:
+    repeat b.len - 3 in i:
+        if compress.BufGet(b, i) == 13 and compress.BufGet(b, i + 1) == 10 and compress.BufGet(b, i + 2) == 13: ret i + 4 end
+    end
+    ret b.len
+end
+
+func send(port: int, method: str, path: str, ct: str, accept: str, body: compress.ByteBuf, message: str):
+    c := tcp.Dial("127.0.0.1", port)
+    head := method + " " + path + " HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: " + ct + "\r\nAccept: " + accept + "\r\nContent-Length: " + body.len + "\r\n\r\n"
+    _w1 := tcp.Write(c, head)
+    if body.len > 0: _w2 := tcp.WriteBytes(c, body.data, body.len) end
+    mut got := compress.NewByteBuf()
+    part := mem.Allocate(4096 as u64)
+    mut n := tcp.ReadBytes(c, part, 4096)
+    until n > 0:
+        compress.BufPushBytes(got, part, n)
+        n = tcp.ReadBytes(c, part, 4096)
+    end
+    mem.Free(part)
+    tcp.Close(c)
+    text := compress.BufToStrUnsafe(got)
+    at := head_end(got)
+    mut kind := ""
+    each line in text.Split("\r\n"):
+        if line.StartsWith("Content-Type: "): kind = line.Substr(14, line.Len() - 14) end
+    end
+    print method, path, text.Substr(9, 3), kind, ""
+    mut r := compress.NewByteReader(((got.data as i64) + (at as i64)) as void*, got.len - at)
+    mut out := compress.RdBytes(r, got.len - at)
+    if kind.Includes("protobuf"):
+        try:
+            println api.ProtoToJson(SCHEMA, message, out)
+        catch e:
+            println "failed", e.message
+        end
+    else:
+        println compress.BufToStrUnsafe(out)
+    end
+    compress.BufFree(out)
+    compress.BufFree(got)
+end
+
+func pack(message: str, json: str): compress.ByteBuf:
+    try:
+        ret api.JsonToProto(SCHEMA, message, json)
+    catch e:
+        println "pack failed:", e.message
+    end
+    ret compress.NewByteBuf()
+end
+
+func bytes(text: str): compress.ByteBuf:
+    mut b := compress.NewByteBuf()
+    each x in text.Split(" "):
+        compress.BufPush(b, x.ToInt())
+    end
+    ret b
+end
+
+func decode(label: str, message: str, b: compress.ByteBuf):
+    try:
+        println label, api.ProtoToJson(SCHEMA, message, b)
+    catch e:
+        println label, "refused:", e.message
+    end
+end
+
+func tree(levels: int): compress.ByteBuf:
+    mut inner := compress.NewByteBuf()
+    repeat levels:
+        mut outer := compress.NewByteBuf()
+        protobuf.WriteTag(outer, 2, protobuf.WT_LEN)
+        protobuf.WriteLenPrefixedBytes(outer, inner.data, inner.len)
+        compress.BufFree(inner)
+        inner = outer
+    end
+    ret inner
+end
+
+func main:
+    mut s := api.Settings { request_id = false, access_log = false, body_limit = "1kb" }
+    s.errors.log = false
+    s.formats.Push("protobuf")
+    s.output.envelope = "data"
+    s.output.keys = "camel"
+    api.Configure(s)
+    println "schema", api.UseProto(SCHEMA).Len()
+    mut r := router.NewRouter()
+    router.Post(r, "/users", w_create)
+    router.Put(r, "/users/:id", w_edit)
+    router.Get(r, "/users", w_list)
+    router.Get(r, "/name", w_name)
+    router.Post(r, "/other", w_other)
+    mut srv := http.NewServer(0)
+    http.Use(srv, r)
+    port := http.RunBackgroundPort(srv)
+    xp := "application/x-protobuf"
+    none := compress.NewByteBuf()
+    full := pack("NewUser", `{"name":"Sara","age":30,"tags":["a","b"],"address":{"city":"Tehran"},"friends":[{"first_name":"Ali"}]}`)
+    send(port, "POST", "/users", xp, xp, full, "UserView")
+    send(port, "POST", "/users", "application/protobuf", "application/protobuf", pack("NewUser", `{"name":"Zero","age":0}`), "UserView")
+    send(port, "POST", "/users", xp, "application/json", pack("NewUser", `{"name":"Ali"}`), "UserView")
+    send(port, "POST", "/users", "application/json", xp, compress.BufFromStr(`{"name":"Reza"}`), "UserView")
+    send(port, "PUT", "/users/12", xp, xp, pack("EditUser", `{"name":"Mina"}`), "UserView")
+    send(port, "PUT", "/users/12", xp, xp, pack("EditUser", `{"id":13,"name":"Mina"}`), "UserView")
+    send(port, "PUT", "/users/12", xp, xp, none, "UserView")
+    send(port, "GET", "/users", xp, xp, none, "UserViewList")
+    send(port, "GET", "/users", xp, "*/*", none, "UserViewList")
+    send(port, "GET", "/users", xp, "application/json;q=0.5, application/x-protobuf", none, "UserViewList")
+    send(port, "GET", "/name", xp, xp, none, "StringValue")
+    send(port, "POST", "/users", xp, xp, none, "UserView")
+    send(port, "POST", "/other", xp, "application/json", full, "UserView")
+    send(port, "POST", "/other", "application/json", xp, compress.BufFromStr(`{"name":"Reza"}`), "UserView")
+    mut cut := compress.BufClone(full)
+    cut.len -= 3
+    send(port, "POST", "/users", xp, xp, cut, "UserView")
+    send(port, "POST", "/users", xp, xp, bytes("10 255 255 255 255 7 65"), "UserView")
+    send(port, "POST", "/users", xp, xp, bytes("10 255 255 255 255 255 255 255 255 127 65"), "UserView")
+    send(port, "POST", "/users", xp, xp, bytes("10 3 65 0 66"), "UserView")
+    send(port, "POST", "/users", xp, xp, bytes("16 1 15"), "UserView")
+    mut groups := compress.NewByteBuf()
+    repeat 400:
+        compress.BufPush(groups, 123)
+    end
+    send(port, "POST", "/users", xp, xp, groups, "UserView")
+    mut big := compress.NewByteBuf()
+    repeat 1100:
+        compress.BufPush(big, 65)
+    end
+    send(port, "POST", "/users", xp, xp, big, "UserView")
+    mut many := compress.NewByteBuf()
+    repeat 500:
+        compress.BufPush(many, 50)
+        compress.BufPush(many, 0)
+    end
+    send(port, "POST", "/users", xp, "application/json", many, "UserView")
+    decode("tree 2", "Tree", tree(2))
+    decode("tree 40", "Tree", tree(40))
+    decode("tree 5000", "Tree", tree(5000))
+    decode("length", "Tree", bytes("18 255 255 255 255 15"))
+    decode("wire type", "Tree", bytes("8 1"))
+    s.formats.Clear()
+    api.Configure(s)
+    send(port, "POST", "/users", xp, "application/json", full, "UserView")
+    send(port, "GET", "/users", xp, xp, none, "UserViewList")
+end

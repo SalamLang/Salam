@@ -116,7 +116,7 @@ static void nfc_ended(int gen, int state)
         nfc_state = state;
         nfc_message = nil;
         if (nfc_write_state == NFC_WRITE_WAITING) {
-            nfc_write_state = NFC_WRITE_FAILED;
+            nfc_write_state = state == NFC_CANCELLED ? NFC_WRITE_IDLE : NFC_WRITE_FAILED;
         }
     }
     pthread_mutex_unlock(&nfc_mu);
@@ -181,7 +181,7 @@ static SalamNfc *nfc_reader;
     pthread_mutex_unlock(&nfc_mu);
     if (bytes != nil) {
         if (!writable || bytes.length > capacity) {
-            nfc_written(gen, !writable ? NFC_WRITE_READ_ONLY : NFC_WRITE_TOO_SMALL);
+            nfc_written(gen, writable ? NFC_WRITE_TOO_SMALL : (status == NFCNDEFStatusReadOnly ? NFC_WRITE_READ_ONLY : NFC_WRITE_FAILED));
             [session restartPolling];
             return;
         }
@@ -237,6 +237,8 @@ int salam_host_nfc_start(const char *message)
     NSString *text = [NSString stringWithUTF8String:message];
     pthread_mutex_lock(&nfc_mu);
     nfc_state = NFC_RUNNING;
+    nfc_write_state = NFC_WRITE_IDLE;
+    nfc_message = nil;
     int gen = ++nfc_gen;
     pthread_mutex_unlock(&nfc_mu);
     dispatch_async(dispatch_get_main_queue(), ^{

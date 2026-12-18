@@ -78,6 +78,8 @@ object Nfc {
         val gen =
             synchronized(lock) {
                 state = RUNNING
+                writeState = WRITE_IDLE
+                message = null
                 ++generation
             }
         val flags =
@@ -165,6 +167,7 @@ object Nfc {
             } catch (e: Exception) {
                 null
             }
+        release(tag)
         synchronized(lock) {
             if (generation != gen || state != RUNNING) return
             if (m != null && message === m) {
@@ -179,13 +182,23 @@ object Nfc {
         Host.nativeDevice(EVENT)
     }
 
+    /* The tag is still in the field: without this the system opens it in another app once reader mode ends. */
+    private fun release(tag: Tag) {
+        if (Build.VERSION.SDK_INT < 24) return
+        try {
+            adapter()?.ignore(tag, 1000, null, null)
+        } catch (e: Exception) {
+            return
+        }
+    }
+
     private fun describe(tag: Tag, written: NdefMessage?): String {
         val ndef = Ndef.get(tag)
-        val formatable = NdefFormatable.get(tag) != null
+        val blank = NdefFormatable.get(tag) != null
         val m = written ?: ndef?.cachedNdefMessage
         return listOf(
             hex(tag.id ?: ByteArray(0)),
-            if (ndef?.isWritable ?: formatable) "1" else "0",
+            if (ndef?.isWritable ?: blank) "1" else "0",
             (ndef?.maxSize ?: 0).toString(),
             tag.techList.joinToString(",") { it.substringAfterLast('.') },
             if (m != null) hex(m.toByteArray()) else "",
@@ -196,7 +209,7 @@ object Nfc {
         val ndef = Ndef.get(tag)
         try {
             if (ndef == null) {
-                val f = NdefFormatable.get(tag) ?: return WRITE_READ_ONLY
+                val f = NdefFormatable.get(tag) ?: return WRITE_FAILED
                 f.use {
                     it.connect()
                     it.format(m)

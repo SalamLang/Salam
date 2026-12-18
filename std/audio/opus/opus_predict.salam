@@ -1,0 +1,435 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed factor Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package opus
+
+import math
+
+func _lag_matrix(b &: _Bench, at: int, n: int, k: int):
+    x := b.res
+    m := b.xx
+    base := k * 25
+    mut e := _strength(x, at + 4, n)
+    m[base] = e
+    repeat 1 to 4 in j:
+        e += x[at + 4 - j] * x[at + 4 - j] - x[at + 4 + n - j] * x[at + 4 + n - j]
+        m[base + j * 6] = e
+    end
+    repeat 1 to 4 in lag:
+        low := at + 4 - lag
+        e = _product(x, at + 4, x, low, n)
+        m[base + lag * 5] = e
+        m[base + lag] = e
+        mut j := 1
+        until j < 5 - lag:
+            e += x[at + 4 - j] * x[low - j] - x[at + 4 + n - j] * x[low + n - j]
+            m[base + (lag + j) * 5 + j] = e
+            m[base + j * 5 + lag + j] = e
+            j++
+        end
+    end
+end
+
+func _lag_fit(v &: _Speech, b &: _Bench):
+    n := v.sub
+    repeat v.subframes in k:
+        own := v.history + k * n
+        at := own - b.pitch[k] - 2
+        _lag_matrix(b, at, n, k)
+        e := _strength(b.res, own, n + 5)
+        scale := 1.0 / math.Max(e, 0.03 * 0.5 * (b.xx[k * 25] + b.xx[k * 25 + 24]) + 1.0)
+        repeat 25 in i:
+            b.matrix[k * 25 + i] = _near(b.xx[k * 25 + i] * scale * 131072.0)
+        end
+        repeat 5 in i:
+            b.vector[k * 5 + i] = _near(_product(b.res, at + 4 - i, b.res, own, n) * scale * 131072.0)
+        end
+    end
+end
+
+func _taps_search(b &: _Bench, k: int, at: int, count: int, n: int, most: int, nrg &: int, rate &: int, gain &: int): int:
+    mut found := 0
+    nrg = 2147483647
+    rate = 2147483647
+    repeat count in c:
+        row := (at + c) * 5
+        total := _LTP_SUM[at + c]
+        mut sum := 32801
+        repeat 5 in i:
+            mut part := _sub(0, _shl(b.vector[k * 5 + i], 7))
+            repeat 4 - i in j:
+                part = _add(part, _wrap_mul(b.matrix[k * 25 + i * 6 + j + 1], _LTP_VQ[row + i + j + 1]))
+            end
+            part = _add(_shl(part, 1), _wrap_mul(b.matrix[k * 25 + i * 6], _LTP_VQ[row + i]))
+            sum = _macwb(sum, part, _LTP_VQ[row + i])
+        end
+        if sum >= 0:
+            e := _add(sum, _shl(_imax(total - most, 0), 11))
+            bits := n * _short(_linear_to_log(e) - 1920) + (_LTP_COST[at + c] << 2)
+            if bits <= rate:
+                rate = bits
+                nrg = e
+                found = c
+                gain = total
+            end
+        end
+    end
+    ret found
+end
+
+func _taps_pick(v &: _Speech, b &: _Bench):
+    n := v.subframes
+    mut least := 2147483647
+    mut best_sum := 0
+    mut left := 0
+    repeat 3 in book:
+        mut sum := v.ltp_sum
+        mut nrg := 0
+        mut rate := 0
+        repeat n in k:
+            most := _log_to_linear(5333 - sum + 896) - 51
+            mut part := 0
+            mut cost := 0
+            mut gain := 0
+            b.pick[k] = _taps_search(b, k, _LTP_GAIN_AT[book], 8 << book, v.sub, most, part, cost, gain)
+            nrg = _add_pos(nrg, part)
+            rate = _add_pos(rate, cost)
+            sum = _imax(0, sum + _linear_to_log(51 + gain) - 896)
+        end
+        left = nrg
+        if rate <= least:
+            least = rate
+            best_sum = sum
+            v.index[_I_PERIOD] = book
+            _copy(v.index, _I_LTP, b.pick, 0, n)
+        end
+    end
+    v.ltp_sum = best_sum
+    repeat n in k:
+        row := (_LTP_GAIN_AT[v.index[_I_PERIOD]] + v.index[_I_LTP + k]) * 5
+        repeat 5 in i:
+            b.ltp[k * 5 + i] = _LTP_VQ[row + i] << 7
+        end
+    end
+    b.ltp_gain = ((_short(_linear_to_log(left >> (n == 2 ? 1 : 2)) - 1920) * -3) as f64) * 0.0078125
+end
+
+func _without_pitch(v &: _Speech, b &: _Bench):
+    n := v.sub + v.order
+    repeat v.subframes in k:
+        from := v.history - v.order + k * v.sub
+        lag := from - b.pitch[k]
+        inv := 1.0 / b.gain[k]
+        repeat n in i:
+            mut x := v.x[from + i]
+            repeat 5 in j:
+                x -= (b.ltp[k * 5 + j] as f64) * 0.00006103515625 * v.x[lag + i + 2 - j]
+            end
+            b.pre[k * n + i] = x * inv
+        end
+    end
+end
+
+func _burg(b &: _Bench, at: int, floor: f64, n: int, parts: int, order: int, out: f64*): f64:
+    x := b.pre
+    first := b.first_row
+    last := b.last_row
+    f := b.fore
+    r := b.back
+    a := b.filter
+    mut total := _strength(x, at, parts * n)
+    _fill(first, 0, 24, 0.0)
+    repeat parts in s:
+        repeat 1 to order in k:
+            first[k - 1] += _product(x, at + s * n, x, at + s * n + k, n - k)
+        end
+    end
+    repeat 24 in k:
+        last[k] = first[k]
+    end
+    f[0] = total + 0.00001 * total + 1.0e-9
+    r[0] = f[0]
+    mut inv := 1.0
+    mut capped := false
+    repeat order in m:
+        repeat parts in s:
+            p := at + s * n
+            e := p + n
+            x0 := x[p + m]
+            x1 := x[e - m - 1]
+            mut u := x0
+            mut w := x1
+            repeat m in k:
+                first[k] -= x0 * x[p + m - k - 1]
+                last[k] -= x1 * x[e - m + k]
+                u += x[p + m - k - 1] * a[k]
+                w += x[e - m + k] * a[k]
+            end
+            repeat m + 1 in k:
+                f[k] -= u * x[p + m - k]
+                r[k] -= w * x[e - m + k - 1]
+            end
+        end
+        mut u := first[m]
+        mut w := last[m]
+        repeat m in k:
+            u += last[m - k - 1] * a[k]
+            w += first[m - k - 1] * a[k]
+        end
+        f[m + 1] = u
+        r[m + 1] = w
+        mut num := w
+        mut eb := r[0]
+        mut ef := f[0]
+        repeat m in k:
+            num += r[m - k] * a[k]
+            eb += r[k + 1] * a[k]
+            ef += f[k + 1] * a[k]
+        end
+        mut rc := (-2.0 * num) / (ef + eb)
+        next := inv * (1.0 - rc * rc)
+        if next <= floor:
+            rc = math.Sqrt(1.0 - floor / inv)
+            if num > 0.0:
+                rc = -rc
+            end
+            inv = floor
+            capped = true
+        else:
+            inv = next
+        end
+        repeat (m + 1) >> 1 in k:
+            y := a[k]
+            z := a[m - k - 1]
+            a[k] = y + rc * z
+            a[m - k - 1] = z + rc * y
+        end
+        a[m] = rc
+        if capped:
+            mut k := m + 1
+            until k < order:
+                a[k] = 0.0
+                k++
+            end
+            break
+        end
+        repeat m + 2 in k:
+            y := f[k]
+            f[k] += rc * r[m - k + 1]
+            r[m - k + 1] += rc * y
+        end
+    end
+    repeat order in k:
+        out[k] = -a[k]
+    end
+    if capped:
+        repeat parts in s:
+            total -= _strength(x, at + s * n, order)
+        end
+        ret total * inv
+    end
+    mut e := f[0]
+    mut sum := 1.0
+    repeat order in k:
+        e += f[k + 1] * a[k]
+        sum += a[k] * a[k]
+    end
+    ret e - 0.00001 * total * sum
+end
+
+func _filter_to_nlsf(b &: _Bench, a: f64*, order: int):
+    repeat order in i:
+        b.wide[i] = _near(a[i] * 65536.0)
+    end
+    _lpc_to_nlsf(b.lsf, b.target, b.wide, order)
+end
+
+func _filter_fit(v &: _Speech, b &: _Bench, floor: f64):
+    order := v.order
+    n := v.sub + order
+    v.index[_I_INTERP] = 4
+    mut e := _burg(b, 0, floor, n, v.subframes, order, b.poly)
+    if v.blending and not v.fresh and v.subframes == 4:
+        e -= _burg(b, 2 * n, floor, n, 2, order, b.poly2)
+        _filter_to_nlsf(b, b.poly2, order)
+        mut before := 3.4028234663852886e38
+        repeat 3 to 0 in k:
+            _blend(b.between, v.lsf, b.target, k, order)
+            _nlsf_to_lpc(b.lsf, b.half, 0, b.between, order)
+            repeat order in i:
+                b.poly2[i] = (b.half[i] as f64) * 0.000244140625
+            end
+            _residue(b.post, b.poly2, 0, b.pre, 0, 2 * n, order)
+            now := _strength(b.post, order, v.sub) + _strength(b.post, order + n, v.sub)
+            if now < e:
+                e = now
+                v.index[_I_INTERP] = k
+            else now > before:
+                break
+            end
+            before = now
+        end
+    end
+    if v.index[_I_INTERP] == 4:
+        _filter_to_nlsf(b, b.poly, order)
+    end
+end
+
+func _filter_code(v &: _Speech, b &: _Bench):
+    order := v.order
+    mut mu := _macwb(3146, -268434, v.activity)
+    if v.subframes == 2:
+        mu += mu >> 1
+    end
+    _nlsf_weights(b.weight, b.target, order)
+    part := v.index[_I_INTERP]
+    blended := v.blending and part < 4
+    if blended:
+        _blend(b.between, v.lsf, b.target, part, order)
+        _nlsf_weights(b.weight2, b.between, order)
+        share := (part * part) << 11
+        repeat order in i:
+            b.weight[i] = _short((b.weight[i] >> 1) + ((b.weight2[i] * share) >> 16))
+        end
+    end
+    _nlsf_encode(b, b.target, order, mu, v.survivors, v.index[_I_KIND])
+    _copy(v.index, _I_LSF, b.choice, 0, 17)
+    _nlsf_to_lpc(b.lsf, b.lpc, 16, b.target, order)
+    if blended:
+        _blend(b.between, v.lsf, b.target, part, order)
+        _nlsf_to_lpc(b.lsf, b.lpc, 0, b.between, order)
+    else:
+        _copy(b.lpc, 0, b.lpc, 16, order)
+    end
+    _copy(v.lsf, 0, b.target, 0, order)
+end
+
+func _filter_left(v &: _Speech, b &: _Bench):
+    n := v.sub + v.order
+    repeat v.subframes >> 1 in half:
+        repeat v.order in i:
+            b.poly[i] = (b.lpc[half * 16 + i] as f64) * 0.000244140625
+        end
+        _residue(b.post, b.poly, 0, b.pre, 2 * half * n, 2 * n, v.order)
+        repeat 2 in i:
+            k := 2 * half + i
+            b.nrg[k] = b.gain[k] * b.gain[k] * _strength(b.post, v.order + i * n, v.sub)
+        end
+    end
+end
+
+func _predict_filters(v &: _Speech, b &: _Bench, coding: int):
+    v.index[_I_SCALE] = 0
+    if v.index[_I_KIND] == 2:
+        _lag_fit(v, b)
+        _taps_pick(v, b)
+        if coding == 0:
+            risk := ((v.loss + v.frames) as f64) * b.ltp_gain * 0.1
+            v.index[_I_SCALE] = math.Max(0.0, math.Min(2.0, risk)) as int
+        end
+        _without_pitch(v, b)
+    else:
+        n := v.sub + v.order
+        repeat v.subframes in k:
+            inv := 1.0 / b.gain[k]
+            from := v.history - v.order + k * v.sub
+            repeat n in i:
+                b.pre[k * n + i] = inv * v.x[from + i]
+            end
+        end
+        _zero(b.ltp, 0, 20)
+        b.ltp_gain = 0.0
+        v.ltp_sum = 0
+    end
+    mut floor := 0.01
+    if not v.fresh:
+        floor = math.Pow(2.0, b.ltp_gain / 3.0) / 10000.0
+        floor /= 0.25 + 0.75 * b.coding_quality
+    end
+    _filter_fit(v, b, floor)
+    _filter_code(v, b)
+    _filter_left(v, b)
+end
+
+func _gains_quant(index: int*, gain: int*, last: int, conditional: bool, n: int): int:
+    mut prev := last
+    repeat n in k:
+        mut i := _mulwb(2251, _linear_to_log(gain[k]) - 2090)
+        if i < prev:
+            i++
+        end
+        i = _iclamp(i, 0, 63)
+        if k == 0 and not conditional:
+            i = _iclamp(i, prev - 4, 63)
+            prev = i
+        else:
+            i -= prev
+            most := 8 + prev
+            if i > most:
+                i = most + ((i - most + 1) >> 1)
+            end
+            i = _iclamp(i, -4, 36)
+            prev = i > most ? _imin(prev + 2 * i - most, 63) : prev + i
+            i += 4
+        end
+        index[_I_GAIN + k] = i
+        gain[k] = _log_to_linear(_imin(_mulwb(1907825, prev) + 2090, 3967))
+    end
+    ret prev
+end
+
+func _gains_restore(index: int*, at: int, gain: int*, last: int, conditional: bool, n: int): int:
+    mut prev := last
+    repeat n in k:
+        i := index[at + _I_GAIN + k]
+        if k == 0 and not conditional:
+            prev = _imax(i, prev - 16)
+        else:
+            most := 8 + prev
+            prev += i - 4 > most ? 2 * (i - 4) - most : i - 4
+        end
+        prev = _iclamp(prev, 0, 63)
+        gain[k] = _log_to_linear(_imin(_mulwb(1907825, prev) + 2090, 3967))
+    end
+    ret prev
+end
+
+func _gains_settle(v &: _Speech, b &: _Bench, coding: int):
+    voiced := v.index[_I_KIND] == 2
+    n := v.subframes
+    if voiced:
+        cut := 1.0 - 0.5 / (1.0 + math.Exp(-(0.25 * (b.ltp_gain - 12.0))))
+        repeat n in k:
+            b.gain[k] *= cut
+        end
+    end
+    most := math.Pow(2.0, 0.33 * (21.0 - (v.snr as f64) * 0.0078125)) / (v.sub as f64)
+    repeat n in k:
+        g := b.gain[k]
+        b.gain[k] = math.Min(math.Sqrt(g * g + b.nrg[k] * most), 32767.0)
+        b.gain_fix[k] = (b.gain[k] * 65536.0) as int
+        b.gain_raw[k] = b.gain_fix[k]
+    end
+    b.last_gain = v.last_gain
+    v.last_gain = _gains_quant(v.index, b.gain_fix, v.last_gain, coding == 2, n)
+    if voiced:
+        v.index[_I_OFFSET] = b.ltp_gain + (v.tilt as f64) * 0.000030517578125 > 1.0 ? 0 : 1
+    end
+    offset := (_QUANT_OFFSET[(v.index[_I_KIND] >> 1) * 2 + v.index[_I_OFFSET]] as f64) * 0.0009765625
+    b.lambda = 1.2 - 0.05 * (v.states as f64)
+    b.lambda += -0.2 * (v.activity as f64) * 0.00390625
+    b.lambda += -0.1 * b.input_quality
+    b.lambda += -0.2 * b.coding_quality
+    b.lambda += 0.8 * offset
+end

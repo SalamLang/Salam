@@ -1,0 +1,537 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package opus
+
+import math
+import mem
+
+const _BAND_RATE := [9000, 9000, 11000, 12000]
+const _BAND_VOICE := [0, 0, 2500, 2000]
+const _BAND_HOLD := [700, 700, 1000, 2000]
+const _BAND_STOP := [13, 17, 17, 19, 21]
+const _SPARE_RATE := [12000, 14000, 16000, 20000, 22000]
+const _JOINT_RATE := [0, 12000, 16000, 20000, 24000, 32000, 64000]
+const _JOINT_VOICE := [0, 10000, 13500, 16000, 18000, 22000, 38000]
+const _JOINT_SPARE := [0, 11000, 15000, 18000, 21000, 28000, 50000]
+
+struct _EncState:
+    pub rate: int = 0
+    pub channels: int = 0
+    pub frame: int = 0
+    pub bitrate: int = 0
+    pub vbr: bool = true
+    pub complexity: int = 9
+    pub loss: int = 0
+    pub app: int = 0
+    pub signal: int = 0
+    pub fec: bool = false
+    pub rest: bool = false
+    pub voice: int = 48
+    pub celt: _CeltEnc = _CeltEnc {}
+    pub silk: _SilkEnc = _SilkEnc {}
+    pub work: _Work = _Work {}
+    pub coder: _RangeCoder = _RangeCoder {}
+    pub coded: int = 1
+    pub before: int = 0
+    pub mode: int = ModeHybrid
+    pub prev_mode: int = 0
+    pub band: int = 4
+    pub auto_band: int = 4
+    pub forced_mode: int = 0
+    pub forced_band: int = -1
+    pub forced_coded: int = 0
+    pub first: bool = true
+    pub width: int = 16384
+    pub high: f64 = 1.0
+    pub smooth: int = 0
+    pub hp0: f64 = 0.0
+    pub hp1: f64 = 0.0
+    pub hp2: f64 = 0.0
+    pub hp3: f64 = 0.0
+    pub xx: f64 = 0.0
+    pub xy: f64 = 0.0
+    pub yy: f64 = 0.0
+    pub spread: f64 = 0.0
+    pub follow: f64 = 0.0
+    pub switching: bool = false
+    pub partial: bool = false
+    pub quiet: int = 0
+    pub still: bool = false
+    pub empty: bool = false
+    pub most: int = 0
+    pub bps: int = 0
+    pub equiv: int = 0
+    pub redundant: bool = false
+    pub to_speech: bool = false
+    pub to_celt: bool = false
+    pub prefill: int = 0
+    pub extra: int = 0
+    pub pcm: f64* = null
+    pub input: f64* = null
+    pub delay: f64* = null
+    pub lead: f64* = null
+    pub words: int* = null
+    pub parts: u8* = null
+    pub out: u8* = null
+    pub scrap: u8* = null
+    pub sizes: int* = null
+    pub range: u32 = 0 as u32
+end
+
+func _encoder_init(st &: _EncState, rate: int, channels: int):
+    st.rate = rate
+    st.channels = channels
+    st.frame = rate / 50
+    _celt_enc_init(st.celt, channels, 48000 / rate)
+    _silk_enc_init(st.silk)
+    st.silk.api = rate
+    st.silk.channels = channels
+    _work_init(st.work)
+    st.pcm = _floats(5760)
+    st.input = _floats(6144)
+    st.delay = _floats(960)
+    st.lead = _floats(240)
+    st.words = _ints(5760)
+    st.parts = mem.AllocateZeroed(3840 as u64) as u8*
+    st.out = mem.AllocateZeroed(3840 as u64) as u8*
+    st.scrap = mem.AllocateZeroed(8 as u64) as u8*
+    st.sizes = _ints(3)
+    _encoder_reset(st)
+end
+
+func _encoder_reset(st &: _EncState):
+    if st.pcm == null:
+        ret
+    end
+    _celt_enc_reset(st.celt)
+    _silk_enc_reset(st.silk)
+    st.silk.mono = false
+    st.silk.spare = false
+    st.silk.can_switch = false
+    st.silk.allowed = false
+    st.silk.wide = false
+    st.silk.width = 0
+    st.coded = st.channels
+    st.before = 0
+    st.mode = ModeHybrid
+    st.prev_mode = 0
+    st.band = 4
+    st.auto_band = 4
+    st.first = true
+    st.width = 16384
+    st.high = 1.0
+    st.smooth = _linear_to_log(60) << 8
+    st.hp0 = 0.0
+    st.hp1 = 0.0
+    st.hp2 = 0.0
+    st.hp3 = 0.0
+    st.xx = 0.0
+    st.xy = 0.0
+    st.yy = 0.0
+    st.spread = 0.0
+    st.follow = 0.0
+    st.switching = false
+    st.partial = false
+    st.quiet = 0
+    st.range = 0 as u32
+    _fill(st.delay, 0, 960, 0.0)
+end
+
+func _encoder_free(st &: _EncState):
+    if st.pcm == null:
+        ret
+    end
+    _celt_enc_free(st.celt)
+    _silk_enc_free(st.silk)
+    _work_free(st.work)
+    _release(st.pcm)
+    _release(st.input)
+    _release(st.delay)
+    _release(st.lead)
+    _release_ints(st.words)
+    mem.Free(st.parts as void*)
+    mem.Free(st.out as void*)
+    mem.Free(st.scrap as void*)
+    _release_ints(st.sizes)
+    st.pcm = null
+end
+
+func _fair_rate(st &: _EncState, ch: int, frames: int, mode: int): int:
+    mut v := st.bps
+    if frames > 50:
+        v -= (40 * ch + 20) * (frames - 50)
+    end
+    if not st.vbr:
+        v -= v / 12
+    end
+    v = (v * (90 + st.complexity)) / 100
+    if mode == ModeCelt:
+        ret st.complexity < 5 ? (v * 9) / 10 : v
+    end
+    if mode == 0:
+        ret v - (v * st.loss) / (12 * st.loss + 20)
+    end
+    if st.complexity < 2:
+        v = (v * 4) / 5
+    end
+    ret v - (v * st.loss) / (6 * st.loss + 10)
+end
+
+func _side_width(st &: _EncState, at: int, frame: int): f64:
+    frames := st.rate / frame
+    alpha := 1.0 - 25.0 / (_imax(50, frames) as f64)
+    mut xx := 0.0
+    mut xy := 0.0
+    mut yy := 0.0
+    mut i := 0
+    until i < frame - 3:
+        mut pxx := 0.0
+        mut pxy := 0.0
+        mut pyy := 0.0
+        repeat 4 in k:
+            x := st.pcm[at + 2 * (i + k)]
+            y := st.pcm[at + 2 * (i + k) + 1]
+            pxx += x * x
+            pxy += x * y
+            pyy += y * y
+        end
+        xx += pxx
+        xy += pxy
+        yy += pyy
+        i += 4
+    end
+    st.xx = math.Max(0.0, st.xx + alpha * (xx - st.xx))
+    st.xy = math.Max(0.0, st.xy + alpha * (xy - st.xy))
+    st.yy = math.Max(0.0, st.yy + alpha * (yy - st.yy))
+    if math.Max(st.xx, st.yy) > 0.0008:
+        sx := math.Sqrt(st.xx)
+        sy := math.Sqrt(st.yy)
+        qx := math.Sqrt(sx)
+        qy := math.Sqrt(sy)
+        st.xy = math.Min(st.xy, sx * sy)
+        corr := st.xy / (1.0e-15 + sx * sy)
+        apart := math.Abs(qx - qy) / (1.0e-15 + qx + qy)
+        width := math.Sqrt(1.0 - corr * corr) * apart
+        st.spread += (width - st.spread) / (frames as f64)
+        st.follow = math.Max(st.follow - 0.02 / (frames as f64), st.spread)
+    end
+    ret math.Min(1.0, 20.0 * st.follow)
+end
+
+func _budget(st &: _EncState, frame: int, room: int):
+    frames := st.rate / frame
+    st.most = _imin(1276, room)
+    mut bitrate := st.bitrate > 0 ? st.bitrate : 60 * frames + st.rate * st.channels
+    bitrate = _imax(bitrate, 24 * frames)
+    if not st.vbr:
+        twelfth := (12 * st.rate) / frame
+        st.most = _imin((12 * bitrate / 8 + twelfth / 2) / twelfth, st.most)
+        bitrate = (st.most * twelfth * 8) / 12
+    end
+    st.bps = bitrate
+end
+
+func _pick_voice(st &: _EncState):
+    st.voice = 48
+    if st.signal == 1:
+        st.voice = 127
+    else st.signal == 2:
+        st.voice = 0
+    else st.app == 1:
+        st.voice = 115
+    end
+end
+
+func _pick_channels(st &: _EncState, frames: int):
+    if st.channels == 1 or st.forced_coded > 0:
+        st.coded = st.channels == 1 ? 1 : st.forced_coded
+        ret
+    end
+    limit := 17000 + ((st.voice * st.voice * 2000) >> 14)
+    rate := _fair_rate(st, 2, frames, 0)
+    st.coded = rate > limit + (st.coded == 2 ? -1000 : 1000) ? 2 : 1
+end
+
+func _pick_mode(st &: _EncState, frame: int, wide: f64):
+    frames := st.rate / frame
+    if st.app == 2:
+        st.mode = ModeCelt
+    else st.forced_mode > 0:
+        st.mode = st.forced_mode
+    else:
+        speech := ((1.0 - wide) * 64000.0 + wide * 44000.0) as int
+        music := ((1.0 - wide) * 10000.0 + wide * 10000.0) as int
+        mut limit := music + ((st.voice * st.voice * (speech - music)) >> 14)
+        if st.app == 1:
+            limit += 8000
+        end
+        if st.prev_mode > 0:
+            limit += st.prev_mode == ModeCelt ? -4000 : 4000
+        end
+        st.mode = _fair_rate(st, st.coded, frames, 0) >= limit ? ModeCelt : ModeSilk
+        if st.fec and st.loss > (128 - st.voice) >> 4:
+            st.mode = ModeSilk
+        end
+        if st.silk.rest and st.voice > 100:
+            st.mode = ModeSilk
+        end
+        if st.most < ((frames > 50 ? 9000 : 6000) * frame) / (st.rate * 8):
+            st.mode = ModeCelt
+        end
+    end
+    if frame < st.rate / 100:
+        st.mode = ModeCelt
+    end
+end
+
+func _pick_change(st &: _EncState, frame: int):
+    st.redundant = false
+    st.to_speech = false
+    st.to_celt = false
+    st.prefill = 0
+    celt := st.mode == ModeCelt
+    if st.prev_mode > 0 and celt != (st.prev_mode == ModeCelt):
+        st.to_speech = not celt
+        st.redundant = st.to_speech or frame >= st.rate / 100
+        if celt and st.redundant:
+            st.mode = st.prev_mode
+            st.to_celt = true
+        end
+    end
+    st.silk.mono = st.coded == 1 and st.before == 2 and not st.silk.mono and st.mode != ModeCelt and st.prev_mode != ModeCelt
+    if st.silk.mono:
+        st.coded = 2
+    end
+end
+
+func _pick_band(st &: _EncState):
+    mut band := 4
+    until band > 0:
+        mut limit := _BAND_RATE[band - 1] + ((st.voice * st.voice * _BAND_VOICE[band - 1]) >> 14)
+        if not st.first:
+            limit += st.auto_band >= band ? -_BAND_HOLD[band - 1] : _BAND_HOLD[band - 1]
+        end
+        if st.equiv >= limit:
+            break
+        end
+        band--
+    end
+    if band == 1:
+        band = 2
+    end
+    st.auto_band = band
+    st.band = band
+    if not st.first and st.mode != ModeCelt and not st.silk.wide:
+        st.band = _imin(band, 2)
+    end
+end
+
+func _pick_spare(st &: _EncState): bool:
+    if not st.fec or st.loss == 0 or st.mode == ModeCelt:
+        ret false
+    end
+    mut band := st.band
+    until band >= 0:
+        limit := _SPARE_RATE[band] + (st.silk.spare ? -1000 : 1000)
+        if st.equiv > _mulwb(limit * (125 - _imin(st.loss, 25)), 655):
+            st.band = band
+            ret true
+        end
+        if st.loss <= 5:
+            st.band = band
+            ret false
+        end
+        band--
+    end
+    ret false
+end
+
+func _is_still(st &: _EncState, at: int, frame: int): bool:
+    if st.complexity < 7 or st.rate < 16000:
+        ret false
+    end
+    repeat frame * st.channels in i:
+        if st.pcm[at + i] != 0.0:
+            ret false
+        end
+    end
+    ret true
+end
+
+func _decide(st &: _EncState, at: int, frame: int, room: int):
+    frames := st.rate / frame
+    st.still = _is_still(st, at, frame)
+    wide := st.channels == 2 and st.forced_coded != 1 ? _side_width(st, at, frame) : 0.0
+    _budget(st, frame, room)
+    _pick_voice(st)
+    _pick_channels(st, frames)
+    st.silk.rest = st.rest and not st.still
+    _pick_mode(st, frame, wide)
+    _pick_change(st, frame)
+    st.equiv = _fair_rate(st, st.coded, frames, st.mode)
+    if st.mode != ModeCelt and st.prev_mode == ModeCelt:
+        _silk_enc_reset(st.silk)
+        st.prefill = 1
+    end
+    if st.mode == ModeCelt or st.first or st.silk.allowed:
+        _pick_band(st)
+    end
+    if st.forced_band >= 0:
+        st.band = st.forced_band
+    end
+    if st.mode != ModeCelt and frames * st.most * 8 < 15000:
+        st.band = _imin(st.band, 2)
+    end
+    highest := st.rate <= 8000 ? 0 : (st.rate <= 12000 ? 1 : (st.rate <= 16000 ? 2 : (st.rate <= 24000 ? 3 : 4)))
+    st.band = _imin(st.band, highest)
+    st.silk.spare = _pick_spare(st)
+    if st.mode == ModeCelt and st.band == 1:
+        st.band = 2
+    end
+    if st.mode != ModeCelt:
+        st.mode = st.band > 2 ? ModeHybrid : ModeSilk
+    end
+end
+
+func _joint_level(i: int, spare: bool): int:
+    if spare:
+        ret _JOINT_SPARE[i]
+    end
+    ret _JOINT_VOICE[i]
+end
+
+func _joint_rate(st &: _EncState, total: int, band: int): int:
+    rate := total / st.coded
+    mut i := 1
+    until i < 7 and _JOINT_RATE[i] <= rate:
+        i++
+    end
+    low := _joint_level(i - 1, st.silk.spare)
+    mut v := 0
+    if i == 7:
+        v = low + (rate - 64000) / 2
+    else:
+        high := _joint_level(i, st.silk.spare)
+        x0 := _JOINT_RATE[i - 1]
+        x1 := _JOINT_RATE[i]
+        v = (low * (x1 - rate) + high * (rate - x0)) / (x1 - x0)
+    end
+    if not st.vbr:
+        v += 100
+    end
+    if band == 3:
+        v += 300
+    end
+    v *= st.coded
+    ret st.coded == 2 and rate >= 12000 ? v - 1000 : v
+end
+
+func _extra_bytes(st &: _EncState, frames: int): int:
+    base := 40 * st.coded + 20
+    want := ((3 * (st.bps + base * (200 - frames))) / 2) / 1600
+    free := st.most * 8 - 2 * base
+    bytes := _imin(want, ((free * 240) / (240 + 48000 / frames) + base) / 8)
+    ret bytes > 4 + 8 * st.coded ? _imin(257, bytes) : 0
+end
+
+func _fade(st &: _EncState, x: f64*, at: int, g0: f64, g1: f64, frame: int):
+    step := 48000 / st.rate
+    repeat frame in i:
+        mut g := g1
+        if i * step < 120:
+            w := _WINDOW[i * step] * _WINDOW[i * step]
+            g = w * g1 + (1.0 - w) * g0
+        end
+        repeat st.channels in c:
+            x[at + i * st.channels + c] *= g
+        end
+    end
+end
+
+func _narrow_stereo(st &: _EncState, frame: int):
+    if st.mode != ModeHybrid or st.coded == 1:
+        if st.equiv > 32000:
+            st.silk.width = 16384
+        else st.equiv < 16000:
+            st.silk.width = 0
+        else:
+            st.silk.width = 16384 - (2048 * (32000 - st.equiv)) / (st.equiv - 14000)
+        end
+    end
+    width := st.silk.width
+    if st.channels == 2 and (st.width < 16384 or width < 16384):
+        g0 := 1.0 - (st.width as f64) / 16384.0
+        g1 := 1.0 - (width as f64) / 16384.0
+        step := 48000 / st.rate
+        repeat frame in i:
+            mut g := g1
+            if i * step < 120:
+                w := _WINDOW[i * step] * _WINDOW[i * step]
+                g = w * g1 + (1.0 - w) * g0
+            end
+            d := g * (0.5 * (st.input[2 * i] - st.input[2 * i + 1]))
+            st.input[2 * i] -= d
+            st.input[2 * i + 1] += d
+        end
+        st.width = width
+    end
+end
+
+func _reject_dc(st &: _EncState, at: int, dst: int, frame: int, c: int, memory: f64): f64:
+    coef := 18.9 / (st.rate as f64)
+    mut m := memory
+    repeat frame in i:
+        k := i * st.channels + c
+        x := st.pcm[at + k]
+        st.input[dst + k] = x - m
+        m = coef * x + 1.0e-30 + (1.0 - coef) * m
+    end
+    ret m
+end
+
+func _high_pass(st &: _EncState, at: int, dst: int, frame: int, c: int, hz: int, s0 &: f64, s1 &: f64):
+    unit := 1.0 / 268435456.0
+    fc := (2471 * hz) / (st.rate / 1000)
+    r := 268435456 - 471 * fc
+    r22 := r >> 6
+    b0 := (r as f64) * unit
+    b1 := (-(r << 1) as f64) * unit
+    a0 := (_mulww(r22, _mulww(fc, fc) - 8388608) as f64) * unit
+    a1 := (_mulww(r22, r22) as f64) * unit
+    repeat frame in i:
+        k := i * st.channels + c
+        x := st.pcm[at + k]
+        y := s0 + b0 * x
+        s0 = s1 - y * a0 + b1 * x
+        s1 = -y * a1 + b0 * x + 1.0e-30
+        st.input[dst + k] = y
+    end
+end
+
+func _filter_input(st &: _EncState, at: int, dst: int, frame: int):
+    goal := st.mode == ModeCelt ? _linear_to_log(60) << 8 : st.silk.mid.cutoff
+    st.smooth = _macwb(st.smooth, goal - st.smooth, 983)
+    hz := _log_to_linear(st.smooth >> 8)
+    if st.app == 1:
+        _high_pass(st, at, dst, frame, 0, hz, st.hp0, st.hp1)
+        if st.channels == 2:
+            _high_pass(st, at, dst, frame, 1, hz, st.hp2, st.hp3)
+        end
+        ret
+    end
+    st.hp0 = _reject_dc(st, at, dst, frame, 0, st.hp0)
+    if st.channels == 2:
+        st.hp2 = _reject_dc(st, at, dst, frame, 1, st.hp2)
+    end
+end

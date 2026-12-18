@@ -41,6 +41,8 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     mut _ev_wait := 0
     mut _ev_count := 0
     mut _ev_read := null as u8*
+    mut _ev_text := null as u8*
+    mut _ev_root := ""
 
     struct _Node:
         pub path: str = ""
@@ -69,20 +71,23 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     end
 
     func _root(tail: str): str:
-        ret env.Get("SALAM_GAMEPAD") + tail
+        ret _ev_root + tail
     end
 
-    func _small(path: str): str:
+    func _small(base: str, name: str): str:
+        path := base + name
         fd := open(path, 0x80000)
-        if fd < 0:
-            ret ""
+        mem.Free(path as void*)
+        mut n := 0
+        if fd >= 0:
+            n = read(fd, _ev_text as void*, 1023 as usize) as int
+            close(fd)
         end
-        buf := mem.AllocateZeroed(1024 as u64)
-        n := read(fd, buf, 1023 as usize) as int
-        close(fd)
-        out := n > 0 ? str.Trim(buf as str) : ""
-        mem.Free(buf)
-        ret out
+        until n > 0 and (_ev_text[n - 1] as int) <= 32:
+            n--
+        end
+        _ev_text[n > 0 ? n : 0] = 0 as u8
+        ret _ev_text as str
     end
 
     func _hex(text: str): int:
@@ -163,12 +168,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         s[_HIGH + axis] = hat ? 1 : (half ? 255 : 32767)
     end
 
-    func _open_node(n: int):
-        base := "/sys/class/input/event" + str.FromInt(n) + "/device/"
-        caps := _small(_root(base + "capabilities/key"))
-        if caps.Len() == 0 or not _is_pad(caps, _word()):
-            ret
-        end
+    func _add_node(n: int, base: str):
         path := _root("/dev/input/event" + str.FromInt(n))
         mut fd := open(path, 0x80802)
         can_write := fd >= 0
@@ -176,13 +176,15 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             fd = open(path, 0x80800)
         end
         if fd < 0:
+            mem.Free(path as void*)
             ret
         end
         s := mem.AllocateZeroed((_SHAPE * 4) as u64) as int*
+        caps := _small(base, "capabilities/key")
         repeat 0x100 to 0x2ff in code:
             s[_HAS + code] = _bit_at(caps, code, _word()) ? 1 : 0
         end
-        axes := _small(_root(base + "capabilities/abs"))
+        axes := _small(base, "capabilities/abs")
         repeat 0x2f in axis:
             if _bit_at(axes, axis, _word()):
                 s[_AXIS + axis] = 1
@@ -190,28 +192,43 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             end
         end
         _refresh(fd, s, true)
-        driver := _driver(_small(_root(base + "device/uevent")))
-        vendor := _hex(_small(_root(base + "id/vendor")))
+        driver := _driver(_small(base, "device/uevent"))
+        vendor := _hex(_small(base, "id/vendor"))
+        product := _hex(_small(base, "id/product"))
+        name := _clean(_small(base, "name"))
+        shakes := _bit_at(_small(base, "capabilities/ff"), 80, _word())
         _ev_count++
         _ev_nodes.Push(_Node {
             path = path,
             key = "ev" + str.FromInt(_ev_count),
-            name = _clean(_small(_root(base + "name"))),
+            name = name,
             fd = fd,
             state = s,
             vendor = vendor,
-            product = _hex(_small(_root(base + "id/product"))),
+            product = product,
             by_letter = _labels_by_letter(driver, vendor),
             standard = _is_standard(driver, vendor, s),
-            can_write = can_write and _bit_at(_small(_root(base + "capabilities/ff")), 80, _word())
+            can_write = can_write and shakes
         })
         _ev_flags = 3
+    end
+
+    func _open_node(n: int):
+        base := _root("/sys/class/input/event" + str.FromInt(n) + "/device/")
+        caps := _small(base, "capabilities/key")
+        if caps.Len() > 0 and _is_pad(caps, _word()):
+            _add_node(n, base)
+        end
+        mem.Free(base as void*)
     end
 
     func _drop_node(i: int):
         node := _ev_nodes.Get(i)
         close(node.fd)
         mem.Free(node.state as void*)
+        mem.Free(node.path as void*)
+        mem.Free(node.key as void*)
+        mem.Free(node.name as void*)
         _ev_nodes.RemoveAt(i)
         _ev_flags = 3
     end
@@ -372,7 +389,9 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     func _os_start(): bool:
         if _ev_read == null:
             _ev_read = mem.AllocateZeroed(4096 as u64) as u8*
+            _ev_text = mem.AllocateZeroed(1024 as u64) as u8*
         end
+        _ev_root = env.Get("SALAM_GAMEPAD")
         _ev_notify = inotify_init1(0x80800)
         if _ev_notify < 0:
             ret false

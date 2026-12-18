@@ -1,0 +1,245 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package passkey
+
+if defined(SALAM_JS):
+    import dom
+    import encoding.json
+    import str
+
+    extern:
+        func salam_js_new(ctor: i64, ...): i64
+        func salam_js_call(obj: i64, method: str, ...): i64
+        func salam_js_invoke(fn: i64, ...): i64
+        func salam_js_is_nullish(v: i64): bool
+        func salam_js_to_bool(v: i64): bool
+    end
+
+    const _DIGITS := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+    mut _control := 0 as i64
+
+    func _credentials(): i64:
+        nav := dom.Global("navigator")
+        if salam_js_is_nullish(nav) or salam_js_is_nullish(dom.Global("PublicKeyCredential")):
+            ret 0
+        end
+        box := dom.GetProp(nav, "credentials")
+        ret salam_js_is_nullish(box) ? 0 as i64 : box
+    end
+
+    func _os_supported(): bool:
+        ret _credentials() != 0 and dom.GetBool(dom.Window(), "isSecureContext")
+    end
+
+    func _bound(hook: func (i64)): i64:
+        binder := dom.Global("__salam_bind")
+        if salam_js_is_nullish(binder):
+            ret salam_js_invoke(dom.Global("Object"), hook)
+        end
+        ret salam_js_invoke(binder, hook)
+    end
+
+    func _then(promise: i64, good: func (i64), bad: func (i64)):
+        _p := salam_js_call(promise, "then", _bound(good), _bound(bad))
+    end
+
+    func _os_has_device(done: func (bool)):
+        kind := dom.Global("PublicKeyCredential")
+        if not _os_supported() or salam_js_is_nullish(
+            dom.GetProp(kind, "isUserVerifyingPlatformAuthenticatorAvailable")
+        ):
+            done(false)
+            ret
+        end
+        asked := dom.Call0(kind, "isUserVerifyingPlatformAuthenticatorAvailable")
+        _then(asked, (yes: i64): done(salam_js_to_bool(yes)) end, (_e: i64): done(false) end)
+    end
+
+    func _digit(c: int): int:
+        if c >= 65 and c <= 90:
+            ret c - 65
+        end
+        if c >= 97 and c <= 122:
+            ret c - 71
+        end
+        if c >= 48 and c <= 57:
+            ret c + 4
+        end
+        if c == 45 or c == 43:
+            ret 62
+        end
+        ret c == 95 or c == 47 ? 63 : -1
+    end
+
+    func _to_bytes(holder: i64, key: str): bool:
+        text := dom.GetStr(holder, key)
+        n := text.Len()
+        if n == 0 or n % 4 == 1:
+            ret false
+        end
+        out := salam_js_new(dom.Global("Uint8Array"), n * 3 / 4)
+        mut bits := 0
+        mut held := 0
+        mut at := 0
+        repeat n in i:
+            d := _digit((text[i] as int) & 255)
+            if d < 0:
+                ret false
+            end
+            held = held * 64 + d
+            bits += 6
+            if bits >= 8:
+                bits -= 8
+                dom.SetNum(out, str.FromInt(at as i64), ((held >> bits) & 255) as f64)
+                held &= (1 << bits) - 1
+                at++
+            end
+        end
+        dom.SetProp(holder, key, out)
+        ret true
+    end
+
+    func _list_to_bytes(options: i64, key: str): bool:
+        list := dom.GetProp(options, key)
+        if salam_js_is_nullish(list):
+            ret true
+        end
+        repeat dom.CountOf(list) as int in i:
+            if not _to_bytes(dom.ItemAt(list, i as i64), "id"):
+                ret false
+            end
+        end
+        ret true
+    end
+
+    func _base64url(holder: i64, key: str): str:
+        raw := dom.GetProp(holder, key)
+        if salam_js_is_nullish(raw):
+            ret ""
+        end
+        view := salam_js_new(dom.Global("Uint8Array"), raw)
+        n := dom.GetNum(view, "length") as int
+        mut out := ""
+        mut bits := 0
+        mut held := 0
+        repeat n in i:
+            held = held * 256 + (dom.GetNum(view, str.FromInt(i as i64)) as int)
+            bits += 8
+            until bits >= 6:
+                bits -= 6
+                out += str.Substr(_DIGITS, held >> bits, 1)
+                held &= (1 << bits) - 1
+            end
+        end
+        if bits > 0:
+            out += str.Substr(_DIGITS, held << (6 - bits), 1)
+        end
+        ret out
+    end
+
+    func _transports(response: i64): str:
+        if salam_js_is_nullish(dom.GetProp(response, "getTransports")):
+            ret "[]"
+        end
+        list := dom.Call0(response, "getTransports")
+        mut out := ""
+        repeat dom.CountOf(list) as int in i:
+            out += (i > 0 ? "," : "") + json.Str(dom.GetStr(list, str.FromInt(i as i64)))
+        end
+        ret "[" + out + "]"
+    end
+
+    func _describe(made: i64, create: bool): str:
+        response := dom.GetProp(made, "response")
+        mut parts := `"clientDataJSON":"` + _base64url(response, "clientDataJSON") + `"`
+        if create:
+            parts += `,"attestationObject":"` + _base64url(response, "attestationObject") +
+                `","transports":` + _transports(response)
+        else:
+            parts += `,"authenticatorData":"` + _base64url(response, "authenticatorData") +
+                `","signature":"` + _base64url(response, "signature") + `"`
+            handle := _base64url(response, "userHandle")
+            if handle.Len() > 0:
+                parts += `,"userHandle":"` + handle + `"`
+            end
+        end
+        id := _base64url(made, "rawId")
+        ret `{"id":"` + id + `","rawId":"` + id + `","type":"public-key","response":{` + parts + "}}"
+    end
+
+    func _ready(options: i64, create: bool): bool:
+        if salam_js_is_nullish(options) or not _to_bytes(options, "challenge"):
+            ret false
+        end
+        if not create:
+            ret _list_to_bytes(options, "allowCredentials")
+        end
+        user := dom.GetProp(options, "user")
+        ret not salam_js_is_nullish(user) and _to_bytes(user, "id") and
+            _list_to_bytes(options, "excludeCredentials")
+    end
+
+    func _os_ask(create: bool, options: str, done: func (Answer)):
+        if not _os_supported():
+            done(_refusal(Problem.Unsupported, "this browser has no passkeys"))
+            ret
+        end
+        if json.Get(options, "challenge").Len() == 0:
+            done(_refusal(Problem.BadOptions, "the options have no challenge"))
+            ret
+        end
+        parsed := dom.CallS1(dom.Global("JSON"), "parse", options)
+        if not _ready(parsed, create):
+            done(_refusal(Problem.BadOptions, "the options are not the JSON of a passkey request"))
+            ret
+        end
+        _closed := _os_cancel()
+        control := salam_js_new(dom.Global("AbortController"))
+        _control = control
+        request := salam_js_new(dom.Global("Object"))
+        dom.SetProp(request, "publicKey", parsed)
+        dom.SetProp(request, "signal", dom.GetProp(control, "signal"))
+        asked := salam_js_call(_credentials(), create ? "create" : "get", request)
+        _then(
+            asked,
+            (made: i64):
+            if _control == control:
+                _control = 0
+            end
+            if salam_js_is_nullish(made):
+                done(_refusal(Problem.Cancelled, ""))
+                ret
+            end
+            done(Answer { ok = true, response = _describe(made, create) })
+            end,
+            (e: i64):
+            if _control == control:
+                _control = 0
+            end
+            done(_refusal(_problem_of(dom.GetStr(e, "name")), dom.GetStr(e, "message")))
+            end
+        )
+    end
+
+    func _os_cancel(): bool:
+        control := _control
+        _control = 0
+        if control == 0:
+            ret false
+        end
+        _r := dom.Call0(control, "abort")
+        ret true
+    end
+end

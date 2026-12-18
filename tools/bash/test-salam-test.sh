@@ -102,6 +102,19 @@ step test panics --verbose
 step test panics --format=teamcity
 step test panics --backend=vm
 step test panics --count=2 --verbose
+mkdir skipcrash
+{
+    printf 'func test_ok():\n    testing.AssertEqInt(1, 1)\nend\nfunc test_skip() throw:\n    try testing.Skip("later")\nend\n'
+    printf 'func test_boom():\n    printerrln "before the panic"\n    testing.ExpectPanic()\n    mut v := Vector {} as Vector<int>\n'
+    printf '    defer v.Free()\n    testing.AssertEqInt(v.Pop(), 0)\nend\nfunc test_end():\n    testing.AssertEqInt(1, 1)\nend\n'
+    printf 'func far(n: int): int:\n    ret n * 3\nend\nfunc test_index():\n    testing.ExpectPanic()\n    v := [1, 2]\n'
+    printf '    testing.AssertEqInt(v[far(2)], 0)\nend\n'
+} >skipcrash/skip_test.salam
+step test skipcrash
+step test skipcrash --verbose --report=skipcrash.tsv
+printf 'skip and crash report: '
+cat skipcrash.tsv
+step test skipcrash --verbose --backend=vm
 mkdir partial
 {
     printf 'func test_pop():\n    print "about to pop"\n    testing.ExpectPanic()\n'
@@ -133,6 +146,10 @@ mkdir buildfail
 printf 'func test_types():\n    testing.AssertEqInt(1, "one")\nend\n' >buildfail/types_test.salam
 printf 'func main:\n    println missing_name\nend\n' >buildfail/script_test.salam
 step test buildfail
+mkdir badflag
+printf '// FLAGS: --no-such-option\nfunc main:\nend\n' >badflag/flag.test.salam
+step test badflag
+step test badflag --format=json
 mkdir -p expect
 printf '// EXPECT: hello\n// EXPECT-NOT: goodbye\n// EXPECT-EXIT: 0\nfunc main:\n    println "hello"\nend\n' >expect/out.test.salam
 step test expect/out.test.salam
@@ -222,6 +239,13 @@ step test gold
 step test gold --update --verbose
 step test gold --update --verbose
 step test gold
+printf 'func test_more():\n    println "updated by hand"\n    testing.AssertGolden("more", "a\\n")\nend\n' >gold/more_test.salam
+step test gold --update
+step test gold --update
+rm gold/testdata/more.golden
+step test gold --update --backend=vm
+rm gold/testdata/more.golden
+step test gold/more_test.salam --update --format=teamcity
 echo "== drift files"
 cat drift/lines.out drift/expect.test.salam
 step test drift
@@ -413,6 +437,7 @@ end
 EOT
 step test coverlines
 step test coverlines --cover
+step test coverlines --backend=vm
 mkdir coverabs "$work/elsewhere"
 printf 'pub func half(n: int): int:\n    if n == 0: ret 0 end\n    a := [1, 2]\n    ret a[n * 3]\nend\n' >"$work/elsewhere/half.salam"
 printf 'include half "%s/elsewhere/half.salam"\n\nfunc test_half():\n    testing.AssertEqInt(half.half(0), 0)\n    testing.AssertEqInt(half.half(1), 0)\nend\n' \
@@ -459,6 +484,17 @@ mkdir gold
 printf '// تعریف: EXTRA\n// ثابت: LEVEL=4\n// پرچم: --log-level=error\nfunc main:\n    println LEVEL\nend\n' >gold/level.salam
 printf '4\n' >gold/level.out
 step test gold
+printf '// زبان: فارسی\n// ثابت: حد=۴۲\nتابع آزمون حد():\n    آزمایش.ادعای برابری عدد(حد، ۴۲)\nپایان\n' >gold/ثابت_test.salam
+step test gold/ثابت_test.salam
+mkdir names
+{
+    printf '// زبان: فارسی\nتابع آزمون جمع\342\200\214بندی():\n    آزمایش.ادعای برابری عدد(۱، ۱)\n    آزمایش.اجرای زیرآزمون("نیم\342\200\214خط"، ():\n'
+    printf '        آزمایش.ادعای برابری عدد(۱، ۱)\n    پایان)\nپایان\n\nتابع آزمون دیگر():\n    آزمایش.ادعای برابری عدد(۱، ۲)\nپایان\n'
+} >names/names_test.salam
+zwnj=$(printf '\342\200\214')
+step test names/names_test.salam "--run=جمع${zwnj}بندی" --verbose
+step test names/names_test.salam "--run=جمع بندی/نیم${zwnj}خط" --verbose
+step test names/names_test.salam
 mkdir cover
 cat >cover/calc.salam <<'EOT'
 // زبان: فارسی

@@ -170929,11 +170929,11 @@ end
 end
 package device
 if not defined(SALAM_JS) and SALAM_OS_MAC and not defined(SALAM_OS_IOS):
-import conv
 import gui.notify
 import mem
 import os
 import os.dl
+import os.power
 import os.process
 import str
 import time
@@ -171059,26 +171059,15 @@ end
 ret dark ? "1" : "0"
 end
 text := _m_battery_text()
-at := str.IndexOf(text, "InternalBattery")
-if at < 0:
-ret key == "battery" ? "-1" : "0"
+st := power.ParsePmset(text)
+full := st.status_text == "charged"
+if st.status_text.Len() > 0:
+mem.Free(st.status_text as void*)
 end
-if key == "charging":
-ret str.Contains(text, "'AC Power'") ? "1" : "0"
+if key == "battery":
+ret str.FromInt(st.percent as i64)
 end
-rest := text.Substr(at, text.Len() - at)
-pct := str.IndexOf(rest, "%")
-if pct <= 0:
-ret "-1"
-end
-mut start := pct
-until start > 0 and (rest as u8*)[start - 1] >= (48 as u8) and (rest as u8*)[start - 1] <= (57 as u8):
-start--
-end
-if start == pct:
-ret "-1"
-end
-ret str.FromInt(conv.AtoiOr(rest.Substr(start, pct - start), -1) as i64)
+ret st.charging or full ? "1" : "0"
 end
 func _m_port_kind(iface: str): int:
 if _m_ports.Len() == 0:
@@ -475797,6 +475786,1273 @@ tunnel.SetResolver(rd.router, DohResolver { resolver = _opts.resolver }, 300000 
 end
 ret rd
 end
+package sdp
+import mem
+import str
+@en "Codec"
+@fa "رمزگذار"
+pub struct Codec:
+@en "payload"
+@fa "نوع بار"
+pub payload: int = 0
+@en "name"
+@fa "نام"
+pub name: str = ""
+@en "clock_rate"
+@fa "نرخ ساعت"
+pub clock_rate: int = 0
+@en "channels"
+@fa "کانال ها"
+pub channels: int = 1
+@en "params"
+@fa "پارامترها"
+pub params: str = ""
+@en "feedback"
+@fa "بازخوردها"
+pub feedback: Vector<str> = Vector {}
+pub _own: Vector<i64> = Vector {}
+@en "Param"
+@fa "پارامتر"
+pub func Param(name: str): str:
+mut at := 0
+text := this.params
+until at < text.Len():
+stop := _index(text, 59, at)
+until at < stop and (text[at] as int) == _SPACE:
+at++
+end
+equal := _index(text, 61, at)
+if equal < stop and _same_piece(text, at, equal, name):
+ret text.Substr(equal + 1, stop - equal - 1)
+end
+at = stop + 1
+end
+ret ""
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+this.feedback.Free()
+_drop(this._own)
+end
+end
+@en "Extension"
+@fa "افزونه"
+pub struct Extension:
+@en "id"
+@fa "شناسه"
+pub id: int = 0
+@en "uri"
+@fa "نشانی افزونه"
+pub uri: str = ""
+@en "direction"
+@fa "جهت افزونه"
+pub direction: str = ""
+pub _own: Vector<i64> = Vector {}
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+_drop(this._own)
+end
+end
+@en "Msid"
+@fa "شناسه‌جریان"
+pub struct Msid:
+@en "stream"
+@fa "جریان"
+pub stream: str = ""
+@en "track"
+@fa "شیار"
+pub track: str = ""
+pub _own: Vector<i64> = Vector {}
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+_drop(this._own)
+end
+end
+func _payload_rest(value: str, payload: int): int:
+space := _index(value, _SPACE, 0)
+if space >= value.Len():
+ret -1
+end
+ret _number_in(value, 0, space, 127) == (payload as i64) ? space + 1 : -1
+end
+func _static_codec(c &: Codec):
+switch c.payload:
+0:
+c.name = "PCMU"
+break
+end
+8:
+c.name = "PCMA"
+break
+end
+9:
+c.name = "G722"
+break
+end
+13:
+c.name = "CN"
+break
+end
+else: ret end
+end
+c.clock_rate = 8000
+end
+func _read_rtpmap(c &: Codec, value: str, from: int): bool:
+slash := _index(value, 47, from)
+second := _index(value, 47, slash + 1)
+rate := _number_in(value, slash + 1, second, 2147483647)
+if slash == from or rate < 1:
+ret false
+end
+if second < value.Len():
+channels := _number_in(value, second + 1, value.Len(), 255)
+if channels < 1:
+ret false
+end
+c.channels = channels as int
+end
+c.name = _keep(c._own, value, from, slash)
+c.clock_rate = rate as int
+ret true
+end
+func _read_codec(c &: Codec, items: Vector<Attribute>): bool:
+each a in items:
+wild := a.name == "rtcp-fb" and a.value.StartsWith("* ")
+rest := wild ? 2 : _payload_rest(a.value, c.payload)
+if rest < 0:
+continue
+end
+switch a.name:
+"rtpmap":
+if c.name == "" and not _read_rtpmap(c, a.value, rest):
+ret false
+end
+break
+end
+"fmtp":
+if c.params == "":
+c.params = _keep(c._own, a.value, rest, a.value.Len())
+end
+break
+end
+"rtcp-fb":
+c.feedback.Push(_keep(c._own, a.value, rest, a.value.Len()))
+break
+end
+end
+end
+if c.name == "":
+_static_codec(c)
+end
+ret c.name != ""
+end
+func _add_codec(out &: Vector<Codec>, items: Vector<Attribute>, format: str) throw:
+payload := _number(format, 127)
+if payload < 0:
+throw Error.New(ErrorKind.Syntax, "a payload type is not a number from 0 to 127")
+end
+each c in out:
+if c.payload == (payload as int):
+throw Error.New(ErrorKind.Syntax, "a payload type is listed twice")
+end
+end
+mut c := Codec { payload = payload as int }
+if not _read_codec(c, items):
+c.Free()
+throw Error.New(ErrorKind.Syntax, "a payload type has no usable rtpmap line")
+end
+out.Push(c)
+end
+func _read_extension(value: str): Extension throw:
+space := _index(value, _SPACE, 0)
+mut slash := _index(value, 47, 0)
+if slash > space:
+slash = space
+end
+id := _number_in(value, 0, slash, 4351)
+stop := _index(value, _SPACE, space + 1)
+if id < 1 or stop <= space + 1:
+throw Error.New(ErrorKind.Syntax, "an extmap line is malformed")
+end
+mut out := Extension { id = id as int }
+out.uri = _keep(out._own, value, space + 1, stop)
+out.direction = _keep(out._own, value, slash + 1, space)
+ret out
+end
+@en "FreeCodecs"
+@fa "آزادسازی رمزگذارها"
+pub func FreeCodecs(list &: Vector<Codec>):
+repeat list.Len() in i:
+list.Ref(i).Free()
+end
+list.Free()
+end
+@en "FreeExtensions"
+@fa "آزادسازی افزونه ها"
+pub func FreeExtensions(list &: Vector<Extension>):
+repeat list.Len() in i:
+list.Ref(i).Free()
+end
+list.Free()
+end
+@en "net/webrtc/sdp"
+@fa "اس دی پی"
+package sdp
+import mem
+import str
+import crypto
+const _MAX_TEXT := 1048576
+const _CR := 13
+const _LF := 10
+const _SPACE := 32
+@en "MEDIA_PROTOCOL"
+@fa "پروتکل رسانه"
+pub const MEDIA_PROTOCOL := "UDP/TLS/RTP/SAVPF"
+@en "DATA_PROTOCOL"
+@fa "پروتکل داده"
+pub const DATA_PROTOCOL := "UDP/DTLS/SCTP"
+@en "Attribute"
+@fa "ویژگی"
+pub struct Attribute:
+@en "name"
+@fa "نام"
+pub name: str = ""
+@en "value"
+@fa "مقدار"
+pub value: str = ""
+end
+@en "Attributes"
+@fa "ویژگی‌ها"
+pub struct Attributes:
+@en "items"
+@fa "فهرست"
+pub items: Vector<Attribute> = Vector {}
+pub _own: Vector<i64> = Vector {}
+@en "Has"
+@fa "دارد"
+pub func Has(name: str): bool:
+ret _find(this.items, name) >= 0
+end
+@en "Value"
+@fa "مقدار ویژگی"
+pub func Value(name: str): str:
+at := _find(this.items, name)
+ret at < 0 ? "" : this.items.Get(at).value
+end
+@en "All"
+@fa "همه مقدارها"
+pub func All(name: str): Vector<str>:
+mut out := Vector {} as Vector<str>
+each a in this.items:
+if a.name == name:
+out.Push(a.value)
+end
+end
+ret out
+end
+@en "Add"
+@fa "افزودن"
+pub func Add(name: str, value: str):
+this.items.Push(Attribute {
+name = _keep(this._own, name, 0, name.Len()),
+value = _keep(this._own, value, 0, value.Len())
+})
+end
+@en "Set"
+@fa "تنظیم"
+pub func Set(name: str, value: str):
+at := _find(this.items, name)
+if at < 0:
+this.Add(name, value)
+ret
+end
+mut item := this.items.Get(at)
+item.value = _keep(this._own, value, 0, value.Len())
+this.items.Set(at, item)
+end
+@en "Remove"
+@fa "حذف"
+pub func Remove(name: str):
+mut i := 0
+until i < this.items.Len():
+if this.items.Get(i).name == name:
+this.items.RemoveAt(i)
+else:
+i++
+end
+end
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+_drop(this._own)
+this.items.Free()
+end
+end
+@en "Media"
+@fa "رسانه"
+pub struct Media:
+@en "kind"
+@fa "نوع"
+pub kind: str = ""
+@en "port"
+@fa "درگاه"
+pub port: int = 9
+@en "protocol"
+@fa "پروتکل"
+pub protocol: str = MEDIA_PROTOCOL
+@en "formats"
+@fa "قالب ها"
+pub formats: Vector<str> = Vector {}
+@en "connection"
+@fa "اتصال"
+pub connection: str = ""
+@en "bandwidth"
+@fa "پهنای باند"
+pub bandwidth: Vector<str> = Vector {}
+@en "attributes"
+@fa "ویژگی های رسانه"
+pub attributes: Attributes = Attributes {}
+@en "Mid"
+@fa "شناسه رسانه"
+pub func Mid(): str:
+ret this.attributes.Value("mid")
+end
+@en "SctpPort"
+@fa "درگاه اس سی تی پی"
+pub func SctpPort(): int:
+n := _number(this.attributes.Value("sctp-port"), 65535)
+ret n < 0 ? 0 : n as int
+end
+@en "Codecs"
+@fa "رمزگذارها"
+pub func Codecs(): Vector<Codec> throw:
+mut out := Vector {} as Vector<Codec>
+if not _is_rtp(this.protocol):
+ret out
+end
+try:
+repeat this.formats.Len() in i:
+try _add_codec(out, this.attributes.items, this.formats.Get(i))
+end
+catch e:
+FreeCodecs(out)
+throw e
+end
+ret out
+end
+@en "AddCodec"
+@fa "افزودن رمزگذار"
+pub func AddCodec(codec: Codec):
+payload := str.FromInt(codec.payload as i64)
+this.formats.Push(_keep(this.attributes._own, payload, 0, payload.Len()))
+mut map := payload + " " + codec.name + "/" + codec.clock_rate
+if codec.channels > 1:
+map += "/" + codec.channels
+end
+this.attributes.Add("rtpmap", map)
+each f in codec.feedback:
+this.attributes.Add("rtcp-fb", payload + " " + f)
+end
+if codec.params != "":
+this.attributes.Add("fmtp", payload + " " + codec.params)
+end
+end
+@en "Extensions"
+@fa "افزونه ها"
+pub func Extensions(): Vector<Extension> throw:
+mut out := Vector {} as Vector<Extension>
+try:
+each a in this.attributes.items:
+if a.name == "extmap":
+out.Push(try _read_extension(a.value))
+end
+end
+catch e:
+FreeExtensions(out)
+throw e
+end
+ret out
+end
+@en "AddExtension"
+@fa "افزودن افزونه"
+pub func AddExtension(extension: Extension):
+mut line := str.FromInt(extension.id as i64)
+if extension.direction != "":
+line += "/" + extension.direction
+end
+this.attributes.Add("extmap", line + " " + extension.uri)
+end
+@en "Candidates"
+@fa "نامزدها"
+pub func Candidates(): Vector<Candidate> throw:
+mut out := Vector {} as Vector<Candidate>
+try:
+each a in this.attributes.items:
+if a.name == "candidate":
+out.Push(try _read_candidate(a.value, 0))
+end
+end
+catch e:
+FreeCandidates(out)
+throw e
+end
+ret out
+end
+@en "AddCandidate"
+@fa "افزودن نامزد"
+pub func AddCandidate(candidate: Candidate):
+line := _candidate_text(candidate, "")
+this.attributes.Add("candidate", line)
+mem.Free(line as void*)
+end
+@en "GetMsid"
+@fa "گرفتن شناسه جریان"
+pub func GetMsid(): Msid:
+mut out := Msid {}
+value := this.attributes.Value("msid")
+at := _index(value, _SPACE, 0)
+out.stream = _keep(out._own, value, 0, at)
+out.track = _keep(out._own, value, at + 1, value.Len())
+ret out
+end
+@en "SetTransport"
+@fa "تنظیم انتقال"
+pub func SetTransport(transport: Transport):
+this.attributes.Set("ice-ufrag", transport.ufrag)
+this.attributes.Set("ice-pwd", transport.password)
+this.attributes.Remove("fingerprint")
+each f in transport.fingerprints:
+digest := f.Text()
+this.attributes.Add("fingerprint", f.hash + " " + digest)
+mem.Free(digest as void*)
+end
+if transport.setup != "":
+this.attributes.Set("setup", transport.setup)
+end
+if transport.rtcp_mux:
+this.attributes.Set("rtcp-mux", "")
+else:
+this.attributes.Remove("rtcp-mux")
+end
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+this.formats.Free()
+this.bandwidth.Free()
+this.attributes.Free()
+end
+end
+@en "Session"
+@fa "نشست"
+pub struct Session:
+@en "user"
+@fa "کاربر"
+pub user: str = "-"
+@en "id"
+@fa "شناسه"
+pub id: u64 = 0 as u64
+@en "revision"
+@fa "ویرایش"
+pub revision: u64 = 1 as u64
+@en "address"
+@fa "نشانی"
+pub address: str = "127.0.0.1"
+@en "name"
+@fa "نام نشست"
+pub name: str = "-"
+@en "connection"
+@fa "اتصال"
+pub connection: str = ""
+@en "bandwidth"
+@fa "پهنای باند"
+pub bandwidth: Vector<str> = Vector {}
+@en "attributes"
+@fa "ویژگی های نشست"
+pub attributes: Attributes = Attributes {}
+@en "media"
+@fa "رسانه ها"
+pub media: Vector<Media> = Vector {}
+pub _text: void* = null
+@en "Find"
+@fa "یافتن"
+pub func Find(mid: str): int:
+repeat this.media.Len() in i:
+m := this.media.Get(i)
+if m.attributes.Has("mid") and m.Mid() == mid:
+ret i
+end
+end
+ret -1
+end
+@en "Bundle"
+@fa "دسته"
+pub func Bundle(): Vector<int>:
+mut out := Vector {} as Vector<int>
+each a in this.attributes.items:
+if a.name == "group" and a.value.StartsWith("BUNDLE "):
+_read_group(this.media, a.value, out)
+break
+end
+end
+ret out
+end
+@en "SetBundle"
+@fa "تنظیم دسته"
+pub func SetBundle(sections: Vector<int>):
+mut line := "BUNDLE"
+each i in sections:
+line += " " + this.media.Get(i).Mid()
+end
+this.attributes.Set("group", line)
+end
+@en "Direction"
+@fa "جهت"
+pub func Direction(section: int): str:
+own := _direction(this.media.Get(section).attributes.items)
+if own != "":
+ret own
+end
+shared := _direction(this.attributes.items)
+ret shared == "" ? "sendrecv" : shared
+end
+@en "GetTransport"
+@fa "گرفتن انتقال"
+pub func GetTransport(section: int): Transport throw:
+own := this.media.Get(section).attributes.items
+mut first := own
+mut group := this.Bundle()
+if group.Len() > 0 and _holds(group, section):
+first = this.media.Get(group.Get(0)).attributes.items
+end
+group.Free()
+ret try _read_transport(own, this.attributes.items, first)
+end
+@en "Text"
+@fa "متن"
+pub func Text(): str throw:
+mut sb := str.NewBuilder()
+str.BufAppend(sb, "v=0\r\no=")
+str.BufAppend(sb, this.user)
+str.BufAppend(sb, " " + this.id + " " + this.revision)
+str.BufAppend(sb, _index(this.address, 58, 0) < this.address.Len() ? " IN IP6 " : " IN IP4 ")
+str.BufAppend(sb, this.address)
+_line(sb, "\r\ns=", this.name)
+mut lines := 3
+_shared(sb, this.connection, this.bandwidth, lines)
+_line(sb, "t=", "0 0")
+lines++
+_attributes(sb, this.attributes.items, lines)
+each m in this.media:
+str.BufAppend(sb, "m=" + m.kind + " " + m.port + " " + m.protocol)
+each f in m.formats:
+str.BufAppend(sb, " ")
+str.BufAppend(sb, f)
+end
+_line(sb, "", "")
+lines++
+_shared(sb, m.connection, m.bandwidth, lines)
+_attributes(sb, m.attributes.items, lines)
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+if _line_count(out) != lines:
+mem.Free(out as void*)
+throw Error.New(ErrorKind.InvalidArgument, "a value contains a line break")
+end
+ret out
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+repeat this.media.Len() in i:
+this.media.Ref(i).Free()
+end
+this.media.Free()
+this.bandwidth.Free()
+this.attributes.Free()
+mem.Free(this._text)
+this._text = null
+end
+end
+func _fail(why: str, line: int): Error:
+mut e := Error.New(ErrorKind.Syntax, why)
+e.line = line
+ret e
+end
+func _find(items: Vector<Attribute>, name: str): int:
+repeat items.Len() in i:
+if items.Get(i).name == name:
+ret i
+end
+end
+ret -1
+end
+func _keep(own &: Vector<i64>, text: str, from: int, stop: int): str:
+n := (stop < text.Len() ? stop : text.Len()) - from
+if n <= 0:
+ret ""
+end
+p := mem.AllocateZeroed((n + 1) as u64)
+mem.Copy(p, ((text as void* as i64) + (from as i64)) as void*, n as u64)
+own.Push(p as i64)
+ret p as str
+end
+func _drop(own &: Vector<i64>):
+each p in own:
+mem.Free(p as void*)
+end
+own.Free()
+end
+func _index(s: str, c: int, from: int): int:
+n := s.Len()
+p := s as void* as u8*
+mut i := from
+until i < n:
+if (p[i] as int) == c:
+ret i
+end
+i++
+end
+ret n
+end
+func _number_in(s: str, from: int, stop: int, max: i64): i64:
+if stop <= from or stop - from > 19:
+ret -1
+end
+p := s as void* as u8*
+mut out := 0 as i64
+mut i := from
+until i < stop:
+d := (p[i] as int) - 48
+if d < 0 or d > 9:
+ret -1
+end
+if out > (9223372036854775807 as i64 - (d as i64)) / 10:
+ret -1
+end
+out = out * 10 + (d as i64)
+i++
+end
+ret out > max ? -1 as i64 : out
+end
+func _number(s: str, max: i64): i64:
+ret _number_in(s, 0, s.Len(), max)
+end
+func _is_rtp(protocol: str): bool:
+ret str.Contains(protocol, "RTP/")
+end
+func _holds(list: Vector<int>, x: int): bool:
+each i in list:
+if i == x:
+ret true
+end
+end
+ret false
+end
+func _direction(items: Vector<Attribute>): str:
+each a in items:
+switch a.name:
+"sendrecv", "sendonly", "recvonly", "inactive": ret a.name end
+end
+end
+ret ""
+end
+func _read_group(media: Vector<Media>, value: str, out &: Vector<int>):
+mut at := 7
+until at < value.Len():
+stop := _index(value, _SPACE, at)
+repeat media.Len() in i:
+if _same_piece(value, at, stop, media.Get(i).Mid()) and not _holds(out, i):
+out.Push(i)
+break
+end
+end
+at = stop + 1
+end
+end
+func _same_piece(s: str, from: int, stop: int, want: str): bool:
+if want == "" or stop - from != want.Len():
+ret false
+end
+repeat want.Len() in i:
+if s[from + i] != want[i]:
+ret false
+end
+end
+ret true
+end
+func _line(sb &: str.StringBuilder, head: str, value: str):
+str.BufAppend(sb, head)
+str.BufAppend(sb, value)
+str.BufAppend(sb, "\r\n")
+end
+func _shared(sb &: str.StringBuilder, connection: str, bandwidth: Vector<str>, lines &: int):
+if connection != "":
+_line(sb, "c=", connection)
+lines++
+end
+each b in bandwidth:
+_line(sb, "b=", b)
+lines++
+end
+end
+func _attributes(sb &: str.StringBuilder, items: Vector<Attribute>, lines &: int):
+each a in items:
+str.BufAppend(sb, "a=")
+str.BufAppend(sb, a.name)
+_line(sb, a.value == "" ? "" : ":", a.value)
+lines++
+end
+end
+func _line_count(s: str): int:
+p := s as void* as u8*
+mut lf := 0
+mut cr := 0
+repeat s.Len() in i:
+if (p[i] as int) == _LF:
+lf++
+else (p[i] as int) == _CR:
+cr++
+end
+end
+ret lf == cr ? lf : -1
+end
+func _at(p: u8*, i: int): str:
+ret ((p as i64) + (i as i64)) as void* as str
+end
+func _cut(p: u8*, from &: int, stop: int, separator: int): str:
+start := from
+if start >= stop:
+ret _at(p, stop)
+end
+mut i := from
+until i < stop and (p[i] as int) != separator:
+i++
+end
+if i < stop:
+p[i] = 0 as u8
+end
+from = i + 1
+ret _at(p, start)
+end
+func _read_origin(s &: Session, p: u8*, from: int, stop: int, line: int) throw:
+mut at := from
+s.user = _cut(p, at, stop, _SPACE)
+id := _number(_cut(p, at, stop, _SPACE), 9223372036854775807 as i64)
+revision := _number(_cut(p, at, stop, _SPACE), 9223372036854775807 as i64)
+if at >= stop or id < 0 or revision < 0 or s.user == "":
+throw _fail("the o= line is malformed", line)
+end
+s.id = id as u64
+s.revision = revision as u64
+net := _cut(p, at, stop, _SPACE)
+kind := at < stop ? _cut(p, at, stop, _SPACE) : ""
+if net == "" or kind == "" or at >= stop:
+throw _fail("the o= line is malformed", line)
+end
+s.address = _at(p, at)
+if _index(s.address, _SPACE, 0) < s.address.Len():
+throw _fail("the o= line is malformed", line)
+end
+end
+func _read_media(p: u8*, from: int, stop: int, line: int): Media throw:
+mut m := Media {}
+mut at := from
+m.kind = _cut(p, at, stop, _SPACE)
+port := at < stop ? _cut(p, at, stop, _SPACE) : ""
+protocol := at < stop ? _cut(p, at, stop, _SPACE) : ""
+slash := _index(port, 47, 0)
+number := _number_in(port, 0, slash, 65535)
+if m.kind == "" or protocol == "" or number < 0 or at >= stop:
+throw _fail("the m= line is malformed", line)
+end
+if slash < port.Len() and _number_in(port, slash + 1, port.Len(), 65535) < 1:
+throw _fail("the m= line is malformed", line)
+end
+m.port = number as int
+m.protocol = protocol
+until at < stop:
+format := _cut(p, at, stop, _SPACE)
+if format == "":
+m.formats.Free()
+throw _fail("the m= line is malformed", line)
+end
+m.formats.Push(format)
+end
+ret m
+end
+func _read_attribute(p: u8*, from: int, stop: int, line: int): Attribute throw:
+mut at := from
+name := _cut(p, at, stop, 58)
+if name == "":
+throw _fail("an a= line has no name", line)
+end
+ret Attribute { name = name, value = at < stop ? _at(p, at) : "" }
+end
+func _check_connection(value: str, line: int) throw:
+one := _index(value, _SPACE, 0)
+two := _index(value, _SPACE, one + 1)
+if one == 0 or two <= one + 1 or two + 1 >= value.Len() or _index(
+value, _SPACE, two + 1
+) < value.Len():
+throw _fail("a c= line is malformed", line)
+end
+end
+func _check_bandwidth(value: str, line: int) throw:
+colon := _index(value, 58, 0)
+if colon == 0 or _number_in(value, colon + 1, value.Len(), 9223372036854775807 as i64) < 0:
+throw _fail("a b= line is malformed", line)
+end
+end
+func _read_line(s &: Session, p: u8*, from: int, stop: int, line: int) throw:
+if stop - from < 2 or (p[from + 1] as int) != 61:
+throw _fail("a line does not start with a letter and '='", line)
+end
+letter := p[from] as char
+at := from + 2
+if line == 1 and (letter != 'v' or _at(p, at) != "0"):
+throw _fail("the description does not start with v=0", line)
+end
+if (line == 2 and letter != 'o') or (line == 3 and letter != 's'):
+throw _fail("the o= and s= lines are not where they must be", line)
+end
+inside := s.media.Len() > 0
+current := inside ? s.media.Ref(s.media.Len() - 1) : null as Media*
+switch letter:
+'v', 'o', 's':
+if line > 3:
+throw _fail("a v=, o= or s= line appears twice", line)
+end
+if line == 2:
+try _read_origin(s, p, at, stop, line)
+else line == 3:
+s.name = _at(p, at)
+end
+break
+end
+'m':
+s.media.Push(try _read_media(p, at, stop, line))
+break
+end
+'c':
+try _check_connection(_at(p, at), line)
+if current != null:
+current.connection = _at(p, at)
+else:
+s.connection = _at(p, at)
+end
+break
+end
+'b':
+try _check_bandwidth(_at(p, at), line)
+if current != null:
+current.bandwidth.Push(_at(p, at))
+else:
+s.bandwidth.Push(_at(p, at))
+end
+break
+end
+'a':
+a := try _read_attribute(p, at, stop, line)
+if current != null:
+current.attributes.items.Push(a)
+else:
+s.attributes.items.Push(a)
+end
+break
+end
+'i', 'k': break end
+'u', 'e', 'p', 't', 'r', 'z':
+if current != null:
+throw _fail("a session line follows an m= line", line)
+end
+break
+end
+else: throw _fail("a line has an unknown letter", line) end
+end
+end
+func _read_lines(s &: Session, p: u8*, n: int) throw:
+mut at := 0
+mut line := 0
+until at < n:
+line++
+mut stop := at
+until stop < n and (p[stop] as int) != _LF and (p[stop] as int) != _CR:
+stop++
+end
+mut next := stop + 1
+if stop < n and (p[stop] as int) == _CR:
+if next >= n or (p[next] as int) != _LF:
+throw _fail("a carriage return is not followed by a line feed", line)
+end
+next++
+end
+if stop < n:
+p[stop] = 0 as u8
+end
+try _read_line(s, p, at, stop, line)
+at = next
+end
+if line < 3:
+throw _fail("the description has no v=, o= and s= lines", line)
+end
+end
+@en "Parse"
+@fa "تجزیه"
+pub func Parse(text: str): Session throw:
+n := text.Len()
+if n > _MAX_TEXT:
+throw Error.New(ErrorKind.OutOfRange, "the description is longer than 1 MiB")
+end
+mut s := Session { _text = mem.AllocateZeroed((n + 1) as u64) }
+mem.Copy(s._text, text as void*, n as u64)
+try:
+try _read_lines(s, s._text as u8*, n)
+catch e:
+s.Free()
+throw e
+end
+ret s
+end
+@en "NewSession"
+@fa "نشست تازه"
+pub func NewSession(): Session:
+mut s := Session {}
+p := mem.AllocateZeroed(8 as u64)
+crypto.RandomBytes(p, 8)
+s.id = (p as u64*)[0] >> (1 as u64)
+mem.Free(p)
+ret s
+end
+@en "NewMedia"
+@fa "رسانه تازه"
+pub func NewMedia(kind: str, mid: str): Media:
+mut m := Media { kind = kind, connection = "IN IP4 0.0.0.0" }
+if kind == "application":
+m.protocol = DATA_PROTOCOL
+m.formats.Push("webrtc-datachannel")
+end
+m.attributes.Add("mid", mid)
+ret m
+end
+package sdp
+import mem
+import str
+@en "Candidate"
+@fa "نامزد"
+pub struct Candidate:
+@en "foundation"
+@fa "بنیاد"
+pub foundation: str = ""
+@en "component"
+@fa "جزء"
+pub component: int = 1
+@en "protocol"
+@fa "پروتکل"
+pub protocol: str = "udp"
+@en "priority"
+@fa "اولویت"
+pub priority: u32 = 0 as u32
+@en "host"
+@fa "میزبان"
+pub host: str = ""
+@en "port"
+@fa "درگاه"
+pub port: int = 0
+@en "kind"
+@fa "نوع"
+pub kind: str = "host"
+@en "related_host"
+@fa "میزبان وابسته"
+pub related_host: str = ""
+@en "related_port"
+@fa "درگاه وابسته"
+pub related_port: int = 0
+@en "extra"
+@fa "افزوده ها"
+pub extra: str = ""
+pub _own: Vector<i64> = Vector {}
+@en "Extra"
+@fa "افزوده"
+pub func Extra(name: str): str:
+text := this.extra
+mut at := 0
+until at < text.Len():
+stop := _index(text, _SPACE, at)
+next := _index(text, _SPACE, stop + 1)
+if _same_piece(text, at, stop, name) and stop < text.Len():
+ret text.Substr(stop + 1, next - stop - 1)
+end
+at = next + 1
+end
+ret ""
+end
+@en "Text"
+@fa "متن"
+pub func Text(): str:
+ret _candidate_text(this[0], "candidate:")
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+_drop(this._own)
+end
+end
+@en "Fingerprint"
+@fa "اثر‌انگشت"
+pub struct Fingerprint:
+@en "hash"
+@fa "درهم"
+pub hash: str = "sha-256"
+@en "value"
+@fa "مقدار"
+pub value: Vector<u8> = Vector {}
+@en "Text"
+@fa "متن"
+pub func Text(): str:
+digits := "0123456789ABCDEF"
+mut sb := str.NewBuilder()
+repeat this.value.Len() in i:
+b := this.value.Get(i) as int
+if i > 0:
+str.BufAppend(sb, ":")
+end
+str.BufAppendChar(sb, digits[b >> 4] as int)
+str.BufAppendChar(sb, digits[b & 15] as int)
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+end
+@en "Transport"
+@fa "انتقال"
+pub struct Transport:
+@en "ufrag"
+@fa "تکه نام کاربری"
+pub ufrag: str = ""
+@en "password"
+@fa "گذرواژه"
+pub password: str = ""
+@en "setup"
+@fa "نقش"
+pub setup: str = ""
+@en "rtcp_mux"
+@fa "آر تی سی پی مشترک"
+pub rtcp_mux: bool = true
+@en "fingerprints"
+@fa "اثرهای انگشت"
+pub fingerprints: Vector<Fingerprint> = Vector {}
+pub _own: Vector<i64> = Vector {}
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+repeat this.fingerprints.Len() in i:
+this.fingerprints.Ref(i).value.Free()
+end
+this.fingerprints.Free()
+_drop(this._own)
+end
+end
+func _candidate_text(c: Candidate, prefix: str): str:
+mut out := prefix + c.foundation + " " + c.component + " " + c.protocol + " " + c.priority + " " + c.host + " " + c.port + " typ " + c.kind
+if c.related_host != "":
+out += " raddr " + c.related_host + " rport " + c.related_port
+end
+if c.extra != "":
+out += " " + c.extra
+end
+ret out
+end
+func _is_ice_text(s: str, least: int, most: int): bool:
+if s.Len() < least or s.Len() > most:
+ret false
+end
+repeat s.Len() in i:
+c := s[i] as int
+letter := (c >= 97 and c <= 122) or (c >= 65 and c <= 90)
+if not letter and not (c >= 48 and c <= 57) and c != 43 and c != 47:
+ret false
+end
+end
+ret true
+end
+func _next(own &: Vector<i64>, text: str, at &: int): str:
+stop := _index(text, _SPACE, at)
+word := _keep(own, text, at, stop)
+at = stop + 1
+ret word
+end
+func _next_number(text: str, at &: int, max: i64): i64:
+stop := _index(text, _SPACE, at)
+value := _number_in(text, at, stop, max)
+at = stop + 1
+ret value
+end
+func _skip_word(text: str, at &: int, word: str): bool:
+stop := _index(text, _SPACE, at)
+if not _same_piece(text, at, stop, word):
+ret false
+end
+at = stop + 1
+ret true
+end
+func _fill_candidate(c &: Candidate, text: str, from: int): bool:
+mut at := from
+c.foundation = _next(c._own, text, at)
+component := _next_number(text, at, 256)
+c.protocol = _next(c._own, text, at)
+priority := _next_number(text, at, 4294967295)
+c.host = _next(c._own, text, at)
+port := _next_number(text, at, 65535)
+if not _is_ice_text(c.foundation, 1, 32) or component < 1 or priority < 0 or port < 0:
+ret false
+end
+if c.protocol == "" or c.host == "" or not _skip_word(text, at, "typ"):
+ret false
+end
+c.component = component as int
+c.priority = priority as u32
+c.port = port as int
+c.kind = _next(c._own, text, at)
+if _skip_word(text, at, "raddr"):
+c.related_host = _next(c._own, text, at)
+if c.related_host == "":
+ret false
+end
+end
+if _skip_word(text, at, "rport"):
+related := _next_number(text, at, 65535)
+if related < 0:
+ret false
+end
+c.related_port = related as int
+end
+if at < text.Len():
+c.extra = _keep(c._own, text, at, text.Len())
+end
+ret c.kind != ""
+end
+func _read_candidate(text: str, from: int): Candidate throw:
+mut c := Candidate {}
+if not _fill_candidate(c, text, from):
+c.Free()
+throw Error.New(ErrorKind.Syntax, "a candidate line is malformed")
+end
+ret c
+end
+func _hex_digit(c: int): int:
+switch c:
+48 to 57: ret c - 48 end
+65 to 70: ret c - 55 end
+97 to 102: ret c - 87 end
+end
+ret -1
+end
+func _read_fingerprint(text: str, out &: Transport): bool:
+space := _index(text, _SPACE, 0)
+n := text.Len() - space
+if space == 0 or n < 3 or n % 3 != 0 or n > 64 * 3:
+ret false
+end
+mut f := Fingerprint { hash = _keep(out._own, text, 0, space) }
+mut good := true
+repeat n / 3 in i:
+at := space + 1 + i * 3
+high := _hex_digit(text[at] as int)
+low := _hex_digit(text[at + 1] as int)
+if high < 0 or low < 0 or (at + 2 < text.Len() and (text[at + 2] as int) != 58):
+good = false
+break
+end
+f.value.Push((high * 16 + low) as u8)
+end
+if not good:
+f.value.Free()
+ret false
+end
+out.fingerprints.Push(f)
+ret true
+end
+func _pick(name: str, own: Vector<Attribute>, session: Vector<Attribute>, first: Vector<Attribute>): str:
+mut at := _find(own, name)
+if at >= 0:
+ret own.Get(at).value
+end
+at = _find(session, name)
+if at >= 0:
+ret session.Get(at).value
+end
+at = _find(first, name)
+ret at < 0 ? "" : first.Get(at).value
+end
+func _fill_transport(
+t &: Transport, own: Vector<Attribute>, session: Vector<Attribute>, first: Vector<Attribute>
+): bool:
+ufrag := _pick("ice-ufrag", own, session, first)
+password := _pick("ice-pwd", own, session, first)
+setup := _pick("setup", own, session, first)
+if ufrag != "" and not _is_ice_text(ufrag, 4, 256):
+ret false
+end
+if password != "" and not _is_ice_text(password, 22, 256):
+ret false
+end
+switch setup:
+"", "active", "passive", "actpass", "holdconn": break end
+else: ret false end
+end
+t.ufrag = _keep(t._own, ufrag, 0, ufrag.Len())
+t.password = _keep(t._own, password, 0, password.Len())
+t.setup = _keep(t._own, setup, 0, setup.Len())
+t.rtcp_mux = _find(own, "rtcp-mux") >= 0 or _find(first, "rtcp-mux") >= 0
+each list in [own, session, first]:
+each a in list:
+if a.name == "fingerprint" and not _read_fingerprint(a.value, t):
+ret false
+end
+end
+if t.fingerprints.Len() > 0:
+break
+end
+end
+ret true
+end
+func _read_transport(
+own: Vector<Attribute>, session: Vector<Attribute>, first: Vector<Attribute>
+): Transport throw:
+mut t := Transport {}
+if not _fill_transport(t, own, session, first):
+t.Free()
+throw Error.New(ErrorKind.Syntax, "an ICE, setup or fingerprint line is malformed")
+end
+ret t
+end
+@en "ParseCandidate"
+@fa "تجزیه نامزد"
+pub func ParseCandidate(text: str): Candidate throw:
+mut at := 0
+if text.StartsWith("a="):
+at = 2
+end
+if text.Substr(at, 10) != "candidate:":
+throw Error.New(ErrorKind.Syntax, "a candidate line does not start with candidate:")
+end
+ret try _read_candidate(text, at + 10)
+end
+@en "FreeCandidates"
+@fa "آزادسازی نامزدها"
+pub func FreeCandidates(list &: Vector<Candidate>):
+repeat list.Len() in i:
+list.Ref(i).Free()
+end
+list.Free()
+end
 package stun
 import mem
 import time
@@ -485230,7 +486486,7 @@ import os
 import mem
 import str
 import conv
-import os.shell
+import os.internal.tool
 @en "AccessibilityInfo"
 @fa "اطلاعات دسترسی‌پذیری"
 pub struct AccessibilityInfo:
@@ -485257,32 +486513,25 @@ end
 @fa "کنتراست بالا ترجیحی"
 pub func PrefersHighContrast(): bool:
 if SALAM_OS_WINDOWS:
-r := shell.Exec(
-"powershell -NoProfile -Command \"if([System.Windows.Forms.SystemInformation]::HighContrast){'1'}else{'0'}\" 2>nul"
+out := tool.Read(
+"powershell",
+[
+"-NoProfile", "-Command",
+"Add-Type -AssemblyName System.Windows.Forms; if([System.Windows.Forms.SystemInformation]::HighContrast){'1'}else{'0'}"
+]
 )
-out := str.Trim(r.out)
 ok := out == "1"
 mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
 ret ok
 else SALAM_OS_MAC:
-r := shell.Exec("defaults read com.apple.universalaccess increaseContrast 2>/dev/null")
-out := str.Trim(r.out)
+out := tool.Read("defaults", ["read", "com.apple.universalaccess", "increaseContrast"])
 ok := out == "1"
 mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
 ret ok
 else:
-r := shell.Exec("gsettings get org.gnome.desktop.a11y.interface high-contrast 2>/dev/null")
-out := str.Trim(r.out)
-low := str.Lower(out)
-ok := str.Contains(low, "true")
-mem.Free(low as void*)
+out := tool.Read("gsettings", ["get", "org.gnome.desktop.a11y.interface", "high-contrast"])
+ok := str.Contains(out, "true")
 mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
 ret ok
 end
 end
@@ -485292,12 +486541,9 @@ pub func HighContrastKnown(): bool:
 if SALAM_OS_WINDOWS or SALAM_OS_MAC:
 ret true
 else:
-r := shell.Exec("gsettings get org.gnome.desktop.a11y.interface high-contrast 2>/dev/null")
-out := str.Trim(r.out)
-ok := r.code == 0 and out.Len() > 0
+out := tool.Read("gsettings", ["get", "org.gnome.desktop.a11y.interface", "high-contrast"])
+ok := out.Len() > 0
 mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
 ret ok
 end
 end
@@ -485305,30 +486551,21 @@ end
 @fa "کاهش حرکت ترجیحی"
 pub func PrefersReducedMotion(): bool:
 if SALAM_OS_WINDOWS:
-r := shell.Exec("reg query HKCU\\Control Panel\\Desktop\\WindowMetrics /v MinAnimate 2>nul")
-out := str.Trim(r.out)
-ok := str.Contains(out, "0")
+out := tool.Read("reg", ["query", "HKCU\\Control Panel\\Desktop\\WindowMetrics", "/v", "MinAnimate"])
+value := tool.RegistryValue(out)
+ok := value == "0"
 mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+mem.Free(value as void*)
 ret ok
 else SALAM_OS_MAC:
-r := shell.Exec("defaults read com.apple.universalaccess reduceMotion 2>/dev/null")
-out := str.Trim(r.out)
+out := tool.Read("defaults", ["read", "com.apple.universalaccess", "reduceMotion"])
 ok := out == "1"
 mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
 ret ok
 else:
-r := shell.Exec("gsettings get org.gnome.desktop.interface enable-animations 2>/dev/null")
-out := str.Trim(r.out)
-low := str.Lower(out)
-ok := str.Contains(low, "false")
-mem.Free(low as void*)
+out := tool.Read("gsettings", ["get", "org.gnome.desktop.interface", "enable-animations"])
+ok := str.Contains(out, "false")
 mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
 ret ok
 end
 end
@@ -485338,18 +486575,11 @@ pub func ReducedMotionKnown(): bool:
 if SALAM_OS_MAC:
 ret true
 else SALAM_OS_WINDOWS:
-r := shell.Exec("reg query HKCU\\Control Panel\\Desktop\\WindowMetrics /v MinAnimate 2>nul")
-ok := r.code == 0
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret ok
+ret tool.Code("reg", ["query", "HKCU\\Control Panel\\Desktop\\WindowMetrics", "/v", "MinAnimate"]) == 0
 else:
-r := shell.Exec("gsettings get org.gnome.desktop.interface enable-animations 2>/dev/null")
-out := str.Trim(r.out)
-ok := r.code == 0 and out.Len() > 0
+out := tool.Read("gsettings", ["get", "org.gnome.desktop.interface", "enable-animations"])
+ok := out.Len() > 0
 mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
 ret ok
 end
 end
@@ -485357,16 +486587,11 @@ end
 @fa "نشانه صفحه‌خوان"
 pub func ScreenReaderHint(): bool:
 if SALAM_OS_LINUX:
-r := shell.Exec(
-"gsettings get org.gnome.desktop.a11y.applications screen-reader-enabled 2>/dev/null"
+out := tool.Read(
+"gsettings", ["get", "org.gnome.desktop.a11y.applications", "screen-reader-enabled"]
 )
-out := str.Trim(r.out)
-low := str.Lower(out)
-ok := str.Contains(low, "true")
-mem.Free(low as void*)
+ok := str.Contains(out, "true")
 mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
 ret ok
 else:
 ret false
@@ -485404,7 +486629,7 @@ package appearance
 import os
 import mem
 import str
-import os.shell
+import os.internal.tool
 @en "AppearanceInfo"
 @fa "اطلاعات نمایه"
 pub struct AppearanceInfo:
@@ -485463,42 +486688,38 @@ end
 this.initialized = false
 end
 end
-func _norm_hex(s: str): str:
-t := str.Trim(s)
-if t.Len() == 0: ret t end
-low := str.Lower(t)
-if str.StartsWith(low, "0x") and low.Len() >= 8:
-mid := low.Substr(2, 6)
-defer mem.Free(mid as void*)
-mem.Free(low as void*)
-mem.Free(t as void*)
-ret str.Concat("#", mid)
+func _abgr_hex(value: str): str:
+low := str.Lower(value)
+defer mem.Free(low as void*)
+if not str.StartsWith(low, "0x"):
+ret str.Clone("")
 end
-mem.Free(low as void*)
-if str.StartsWith(t, "#"):
-ret t
-end
-ret t
+hex := "00000000" + low.Substr(2, low.Len() - 2)
+n := hex.Len()
+out := "#" + hex.Substr(n - 2, 2) + hex.Substr(n - 4, 2) + hex.Substr(n - 6, 2)
+mem.Free(hex as void*)
+ret out
 end
 @en "PrefersDarkMode"
 @fa "حالت تیره ترجیحی"
 pub func PrefersDarkMode(): bool:
 if SALAM_OS_MAC:
-r := shell.Exec("defaults read -g AppleInterfaceStyle 2>/dev/null")
-out := str.Trim(r.out)
+out := tool.Read("defaults", ["read", "-g", "AppleInterfaceStyle"])
 ok := out == "Dark"
 mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
 ret ok
 else SALAM_OS_WINDOWS:
-r := shell.Exec(
-"reg query HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize /v AppsUseLightTheme 2>nul"
+out := tool.Read(
+"reg",
+[
+"query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "/v",
+"AppsUseLightTheme"
+]
 )
-out := r.out
-ok := str.Contains(out, "0x0")
+value := tool.RegistryValue(out)
+ok := value == "0x0"
 mem.Free(out as void*)
-mem.Free(r.err as void*)
+mem.Free(value as void*)
 ret ok
 else:
 scheme := os.Env("GTK_THEME")
@@ -485509,26 +486730,18 @@ mem.Free(low_scheme as void*)
 ret true
 end
 mem.Free(low_scheme as void*)
-r := shell.Exec("gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null")
-out := str.Trim(r.out)
-low := str.Lower(out)
-mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-if str.Contains(low, "prefer-dark") or str.Contains(low, "dark"):
-mem.Free(low as void*)
+scheme_now := tool.Read("gsettings", ["get", "org.gnome.desktop.interface", "color-scheme"])
+dark := str.Contains(scheme_now, "dark")
+mem.Free(scheme_now as void*)
+if dark:
 ret true
 end
+theme := tool.Read("gsettings", ["get", "org.gnome.desktop.interface", "gtk-theme"])
+low := str.Lower(theme)
+ok := str.Contains(low, "dark")
+mem.Free(theme as void*)
 mem.Free(low as void*)
-r2 := shell.Exec("gsettings get org.gnome.desktop.interface gtk-theme 2>/dev/null")
-out2 := str.Trim(r2.out)
-low2 := str.Lower(out2)
-mem.Free(out2 as void*)
-mem.Free(r2.out as void*)
-mem.Free(r2.err as void*)
-ok2 := str.Contains(low2, "dark")
-mem.Free(low2 as void*)
-ret ok2
+ret ok
 end
 end
 @en "Theme"
@@ -485541,71 +486754,35 @@ end
 @fa "رنگ تاکیدی"
 pub func AccentColor(): str:
 if SALAM_OS_WINDOWS:
-r := shell.Exec("reg query HKCU\\Software\\Microsoft\\Windows\\DWM /v AccentColor 2>nul")
-out := str.Trim(r.out)
-idx := str.IndexOf(out, "0x")
-if idx >= 0:
-raw := out.Substr(idx, out.Len() - idx)
-norm := _norm_hex(raw)
-mem.Free(raw as void*)
+out := tool.Read("reg", ["query", "HKCU\\Software\\Microsoft\\Windows\\DWM", "/v", "AccentColor"])
+value := tool.RegistryValue(out)
+color := _abgr_hex(value)
 mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret norm
-end
-mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret str.Clone("")
+mem.Free(value as void*)
+ret color
 else SALAM_OS_MAC:
-r := shell.Exec("defaults read -g AppleAccentColor 2>/dev/null")
-out := str.Trim(r.out)
+out := tool.Read("defaults", ["read", "-g", "AppleAccentColor"])
+mut color := ""
 if out == "-1":
-mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret str.Clone("#007aff")
-end
-if out == "0":
-mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret str.Clone("#ff3b30")
-end
-if out == "1":
-mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret str.Clone("#ff9500")
-end
-if out == "5":
-mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret str.Clone("#af52de")
-end
-if out == "6":
-mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret str.Clone("#ff2d55")
+color = "#007aff"
+else out == "0":
+color = "#ff3b30"
+else out == "1":
+color = "#ff9500"
+else out == "5":
+color = "#af52de"
+else out == "6":
+color = "#ff2d55"
 end
 mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret str.Clone("")
+ret str.Clone(color)
 else:
-r := shell.Exec("gsettings get org.gnome.desktop.interface accent-color 2>/dev/null")
-out := str.Trim(r.out)
-if out.Len() > 0 and out != "''":
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret out
-end
+out := tool.Read("gsettings", ["get", "org.gnome.desktop.interface", "accent-color"])
+if out == "''":
 mem.Free(out as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
 ret str.Clone("")
+end
+ret out
 end
 end
 @en "Get"
@@ -486815,7 +487992,7 @@ import mem
 import str
 import filepath
 import os.user
-import os.shell
+import os.internal.tool
 import os.desktop.paths
 import os.shell.open
 import os.desktop.recent
@@ -486823,27 +488000,6 @@ import os.desktop.associations
 import os.desktop.capabilities
 import os.desktop.appearance
 import os.desktop.display
-func _quote_sh(s: str): str:
-if s.Len() == 0: ret str.Clone("''") end
-mut sb := str.NewBuilder()
-str.BufAppendChar(sb, 39)
-n := s.Len()
-mut i := 0
-until i < n:
-ch := s.Substr(i, 1)
-if ch == "'":
-str.BufAppend(sb, "'\\''")
-else:
-str.BufAppend(sb, ch)
-end
-mem.Free(ch as void*)
-i++
-end
-str.BufAppendChar(sb, 39)
-out := str.BufStr(sb)
-str.BufFree(sb)
-ret out
-end
 func _quote_cmd(s: str): str:
 mut sb := str.NewBuilder()
 str.BufAppendChar(sb, 34)
@@ -486940,10 +488096,7 @@ ret v
 end
 mem.Free(v as void*)
 end
-r := shell.Exec("hostname 2>/dev/null")
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+out := tool.ReadList("hostname", Vector {} as Vector<str>)
 if str.Len(out) > 0: ret out end
 mem.Free(out as void*)
 ret str.Clone("")
@@ -487191,17 +488344,11 @@ v3 := os.Env("LANG")
 if str.Len(v3) > 0: ret v3 end
 mem.Free(v3 as void*)
 if SALAM_OS_WINDOWS:
-r := shell.Exec("powershell -NoProfile -Command \"(Get-Culture).Name\" 2>nul")
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+out := tool.Read("powershell", ["-NoProfile", "-Command", "(Get-Culture).Name"])
 if str.Len(out) > 0: ret out end
 mem.Free(out as void*)
 else SALAM_OS_MAC:
-r := shell.Exec("defaults read -g AppleLocale 2>/dev/null")
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+out := tool.Read("defaults", ["read", "-g", "AppleLocale"])
 if str.Len(out) > 0: ret out end
 mem.Free(out as void*)
 end
@@ -487214,17 +488361,11 @@ tz := os.Env("TZ")
 if str.Len(tz) > 0: ret tz end
 mem.Free(tz as void*)
 if SALAM_OS_WINDOWS:
-r := shell.Exec("powershell -NoProfile -Command \"(Get-TimeZone).Id\" 2>nul")
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+out := tool.Read("powershell", ["-NoProfile", "-Command", "(Get-TimeZone).Id"])
 if str.Len(out) > 0: ret out end
 mem.Free(out as void*)
 else SALAM_OS_MAC:
-r := shell.Exec("readlink /etc/localtime 2>/dev/null")
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+out := tool.Read("readlink", ["/etc/localtime"])
 if str.Len(out) > 0:
 idx := str.LastIndex(out, "zoneinfo/")
 if idx >= 0:
@@ -487243,10 +488384,7 @@ mem.Free(raw as void*)
 if str.Len(t) > 0: ret t end
 mem.Free(t as void*)
 end
-r := shell.Exec("readlink /etc/localtime 2>/dev/null")
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+out := tool.Read("readlink", ["/etc/localtime"])
 if str.Len(out) > 0:
 idx := str.LastIndex(out, "zoneinfo/")
 if idx >= 0:
@@ -487274,30 +488412,30 @@ end
 @fa "مرورگر پیش‌فرض"
 pub func GetDefaultBrowser(): str:
 if SALAM_OS_WINDOWS:
-r := shell.Exec(
-"reg query HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\http\\UserChoice /v ProgId 2>nul"
+out := tool.Read(
+"reg",
+[
+"query",
+"HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\http\\UserChoice", "/v",
+"ProgId"
+]
 )
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-if str.Len(out) > 0: ret out end
+value := tool.RegistryValue(out)
 mem.Free(out as void*)
-ret str.Clone("")
+ret value
 else SALAM_OS_MAC:
-r := shell.Exec(
-"python3 -c \"from LaunchServices import LSGetApplicationForURL, kLSRolesAll; import CoreFoundation as CF; u=CF.CFURLCreateWithString(None,'http://example.com',None); r=LSGetApplicationForURL(u,kLSRolesAll,None,None); print(r[1] if r and r[1] else '')\" 2>/dev/null"
+out := tool.Read(
+"python3",
+[
+"-c",
+"from LaunchServices import LSGetApplicationForURL, kLSRolesAll; import CoreFoundation as CF; u=CF.CFURLCreateWithString(None,'http://example.com',None); r=LSGetApplicationForURL(u,kLSRolesAll,None,None); print(r[1] if r and r[1] else '')"
+]
 )
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
 if str.Len(out) > 0: ret out end
 mem.Free(out as void*)
 ret str.Clone("")
 else:
-r := shell.Exec("xdg-settings get default-web-browser 2>/dev/null")
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+out := tool.Read("xdg-settings", ["get", "default-web-browser"])
 if str.Len(out) > 0: ret out end
 mem.Free(out as void*)
 ret str.Clone("")
@@ -487307,22 +488445,21 @@ end
 @fa "رایانامه پیش‌فرض"
 pub func GetDefaultMailClient(): str:
 if SALAM_OS_WINDOWS:
-r := shell.Exec(
-"reg query HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\mailto\\UserChoice /v ProgId 2>nul"
+out := tool.Read(
+"reg",
+[
+"query",
+"HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\mailto\\UserChoice",
+"/v", "ProgId"
+]
 )
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-if str.Len(out) > 0: ret out end
+value := tool.RegistryValue(out)
 mem.Free(out as void*)
-ret str.Clone("")
+ret value
 else SALAM_OS_MAC:
 ret str.Clone("")
 else:
-r := shell.Exec("xdg-settings get default-url-scheme-handler mailto 2>/dev/null")
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+out := tool.Read("xdg-settings", ["get", "default-url-scheme-handler", "mailto"])
 if str.Len(out) > 0: ret out end
 mem.Free(out as void*)
 ret str.Clone("")
@@ -487335,14 +488472,7 @@ if str.Len(scheme_or_mime) == 0: ret str.Clone("") end
 if scheme_or_mime == "http" or scheme_or_mime == "https": ret GetDefaultBrowser() end
 if scheme_or_mime == "mailto": ret GetDefaultMailClient() end
 if SALAM_OS_LINUX or SALAM_OS_BSD:
-q := _quote_sh(scheme_or_mime)
-cmd := "xdg-mime query default ".Concat(q).Concat(" 2>/dev/null")
-defer mem.Free(q as void*)
-defer mem.Free(cmd as void*)
-r := shell.Exec(cmd)
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+out := tool.Read("xdg-mime", ["query", "default", scheme_or_mime])
 if str.Len(out) > 0: ret out end
 mem.Free(out as void*)
 end
@@ -487352,34 +488482,32 @@ end
 @fa "اطلاعات نمایشگر"
 pub func GetDisplayInfo(): str:
 if SALAM_OS_WINDOWS:
-r := shell.Exec(
-"powershell -NoProfile -Command \"Get-CimInstance Win32_VideoController | Select-Object -First 1 Name,CurrentHorizontalResolution,CurrentVerticalResolution | Format-List\""
+out := tool.Read(
+"powershell",
+[
+"-NoProfile", "-Command",
+"Get-CimInstance Win32_VideoController | Select-Object -First 1 Name,CurrentHorizontalResolution,CurrentVerticalResolution | Format-List"
+]
 )
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
 if str.Len(out) > 0: ret out end
 mem.Free(out as void*)
 ret str.Clone("")
 else SALAM_OS_MAC:
-r := shell.Exec("system_profiler SPDisplaysDataType 2>/dev/null | sed -n '1,40p'")
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+out_all := tool.Read("system_profiler", ["SPDisplaysDataType"])
+out := tool.Matching(out_all, "", 40)
+mem.Free(out_all as void*)
 if str.Len(out) > 0: ret out end
 mem.Free(out as void*)
 ret str.Clone("")
 else:
-r := shell.Exec("xrandr --current 2>/dev/null | grep '*' | head -n 5")
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+out_all := tool.Read("xrandr", ["--current"])
+out := tool.Matching(out_all, "*", 5)
+mem.Free(out_all as void*)
 if str.Len(out) > 0: ret out end
 mem.Free(out as void*)
-r2 := shell.Exec("wlr-randr 2>/dev/null | sed -n '1,40p'")
-out2 := str.Trim(r2.out)
-mem.Free(r2.out as void*)
-mem.Free(r2.err as void*)
+out2_all := tool.ReadList("wlr-randr", Vector {} as Vector<str>)
+out2 := tool.Matching(out2_all, "", 40)
+mem.Free(out2_all as void*)
 if str.Len(out2) > 0: ret out2 end
 mem.Free(out2 as void*)
 ret str.Clone("")
@@ -487454,7 +488582,7 @@ import os
 import mem
 import str
 import conv
-import os.shell
+import os.internal.tool
 @en "Rect"
 @fa "ناحیه"
 pub struct Rect:
@@ -487583,28 +488711,17 @@ end
 @fa "ضریب مقیاس"
 pub func ScaleFactor(): f64:
 if SALAM_OS_WINDOWS:
-r := shell.Exec(
-"powershell -NoProfile -Command \"try { Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Width | Out-Null; 1.0 } catch { 1.0 }\" 2>nul"
-)
 dpi := os.Env("SALAM_UI_SCALE")
+mut v := 1.0
 if dpi.Len() > 0:
-v := conv.ParseFloatOr(dpi, 1.0)
-mem.Free(dpi as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret v
+v = conv.ParseFloatOr(dpi, 1.0)
 end
 mem.Free(dpi as void*)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
-ret 1.0
+ret v
 else SALAM_OS_MAC:
-r := shell.Exec(
-"system_profiler SPDisplaysDataType 2>/dev/null | grep -i -m1 'Retina\\|UI Looks like' || true"
-)
-sc := _parse_scale_from_text(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+all := tool.Read("system_profiler", ["SPDisplaysDataType"])
+sc := _parse_scale_from_text(all)
+mem.Free(all as void*)
 ret sc
 else:
 gdk := os.Env("GDK_SCALE")
@@ -487621,10 +488738,11 @@ mem.Free(qt as void*)
 ret v
 end
 mem.Free(qt as void*)
-r := shell.Exec("xrandr --current 2>/dev/null | head -n 5")
-sc := _parse_scale_from_text(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+all := tool.Read("xrandr", ["--current"])
+head := tool.Matching(all, "", 5)
+sc := _parse_scale_from_text(head)
+mem.Free(all as void*)
+mem.Free(head as void*)
 ret sc
 end
 end
@@ -487638,12 +488756,13 @@ width = -1,
 height = -1
 }
 if SALAM_OS_WINDOWS:
-r := shell.Exec(
-"powershell -NoProfile -Command \"$s=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; \\\"$($s.Width)x$($s.Height)\\\"\" 2>nul"
+text := tool.Read(
+"powershell",
+[
+"-NoProfile", "-Command",
+"Add-Type -AssemblyName System.Windows.Forms; $s=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; '{0}x{1}' -f $s.Width,$s.Height"
+]
 )
-text := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
 idx := str.IndexOf(text, "x")
 if idx > 0:
 w := text.Substr(0, idx)
@@ -487655,12 +488774,11 @@ mem.Free(h as void*)
 end
 mem.Free(text as void*)
 else SALAM_OS_MAC:
-r := shell.Exec(
-"system_profiler SPDisplaysDataType 2>/dev/null | grep -m1 'Resolution:' | sed 's/.*Resolution: //'"
-)
-text := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+all := tool.Read("system_profiler", ["SPDisplaysDataType"])
+line := tool.Matching(all, "Resolution:", 1)
+text := str.Trim(str.Replace(line, "Resolution:", ""))
+mem.Free(all as void*)
+mem.Free(line as void*)
 parts := text.Split(" x ")
 defer parts.Free()
 if parts.Len() >= 2:
@@ -487669,10 +488787,13 @@ out.height = _parse_first_int(parts.Get(1))
 end
 mem.Free(text as void*)
 else:
-r := shell.Exec("xrandr --current 2>/dev/null | grep '*' | head -n1 | awk '{print $1}'")
-text := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+all := tool.Read("xrandr", ["--current"])
+line := tool.Matching(all, "*", 1)
+words := str.Fields(line)
+defer words.Free()
+text := words.Len() > 0 ? str.Clone(words.Get(0)) : str.Clone("")
+mem.Free(all as void*)
+mem.Free(line as void*)
 idx := str.IndexOf(text, "x")
 if idx > 0:
 w := text.Substr(0, idx)
@@ -487691,12 +488812,13 @@ end
 pub func WorkArea(): Rect:
 mut wa := PrimaryResolution()
 if SALAM_OS_WINDOWS:
-r := shell.Exec(
-"powershell -NoProfile -Command \"$s=[System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea; \\\"$($s.X),$($s.Y),$($s.Width),$($s.Height)\\\"\" 2>nul"
+text := tool.Read(
+"powershell",
+[
+"-NoProfile", "-Command",
+"Add-Type -AssemblyName System.Windows.Forms; $s=[System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea; '{0},{1},{2},{3}' -f $s.X,$s.Y,$s.Width,$s.Height"
+]
 )
-text := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
 parts := text.Split(",")
 defer parts.Free()
 if parts.Len() == 4:
@@ -487721,10 +488843,9 @@ m.bounds = res
 m.work_area = WorkArea()
 list.Push(m)
 if SALAM_OS_LINUX or SALAM_OS_BSD:
-r := shell.Exec("xrandr --query 2>/dev/null | grep ' connected'")
-trimmed := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+all := tool.Read("xrandr", ["--query"])
+trimmed := tool.Matching(all, " connected", 64)
+mem.Free(all as void*)
 lines := str.Split(trimmed, "\n")
 defer lines.Free()
 mem.Free(trimmed as void*)
@@ -488855,7 +489976,7 @@ import io
 import mem
 import str
 import conv
-import os.shell
+import os.internal.tool
 import os.platform
 import os.user
 @en "SystemInfo"
@@ -488903,20 +490024,15 @@ end
 @fa "نام سیستم عامل"
 pub func OSName(): str:
 if SALAM_OS_WINDOWS:
-r := shell.Exec(
-"powershell -NoProfile -Command \"(Get-CimInstance Win32_OperatingSystem).Caption\" 2>nul"
+out := tool.Read(
+"powershell",
+["-NoProfile", "-Command", "(Get-CimInstance Win32_OperatingSystem).Caption"]
 )
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
 if out.Len() > 0: ret out end
 mem.Free(out as void*)
 ret str.Clone("Windows")
 else SALAM_OS_MAC:
-r := shell.Exec("sw_vers -productName 2>/dev/null")
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+out := tool.Read("sw_vers", ["-productName"])
 if out.Len() > 0: ret out end
 mem.Free(out as void*)
 ret str.Clone("macOS")
@@ -488955,20 +490071,15 @@ end
 @fa "نسخه سیستم عامل"
 pub func OSVersion(): str:
 if SALAM_OS_WINDOWS:
-r := shell.Exec(
-"powershell -NoProfile -Command \"(Get-CimInstance Win32_OperatingSystem).Version\" 2>nul"
+out := tool.Read(
+"powershell",
+["-NoProfile", "-Command", "(Get-CimInstance Win32_OperatingSystem).Version"]
 )
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
 if out.Len() > 0: ret out end
 mem.Free(out as void*)
 ret str.Clone("")
 else SALAM_OS_MAC:
-r := shell.Exec("sw_vers -productVersion 2>/dev/null")
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+out := tool.Read("sw_vers", ["-productVersion"])
 if out.Len() > 0: ret out end
 mem.Free(out as void*)
 ret str.Clone("")
@@ -488997,10 +490108,7 @@ i++
 end
 mem.Free(data as void*)
 end
-r := shell.Exec("uname -r 2>/dev/null")
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+out := tool.Read("uname", ["-r"])
 if out.Len() > 0: ret out end
 mem.Free(out as void*)
 ret str.Clone("")
@@ -489028,10 +490136,7 @@ ret s
 end
 mem.Free(v as void*)
 end
-r := shell.Exec("hostname 2>/dev/null")
-out := str.Trim(r.out)
-mem.Free(r.out as void*)
-mem.Free(r.err as void*)
+out := tool.ReadList("hostname", Vector {} as Vector<str>)
 if out.Len() > 0: ret out end
 mem.Free(out as void*)
 ret str.Clone("")
@@ -490451,6 +491556,84 @@ b.data = null
 b.len = 0
 b.cap = 0
 end
+@en "os/internal/tool"
+@fa "ابزار سامانه"
+package tool
+import mem
+import os.shell
+import str
+@en "ReadList"
+@fa "خواندن با فهرست"
+pub func ReadList(program: str, args: Vector<str>): str:
+r := shell.Run(program, args)
+out := r.code == 0 ? str.Trim(r.out) : str.Clone("")
+mem.Free(r.out as void*)
+mem.Free(r.err as void*)
+ret out
+end
+@en "Read"
+@fa "خواندن"
+pub func Read(program: str, args: str[]): str:
+mut list := Vector {} as Vector<str>
+defer list.Free()
+each a in args:
+list.Push(a)
+end
+ret ReadList(program, list)
+end
+@en "Code"
+@fa "کد خروج"
+pub func Code(program: str, args: str[]): int:
+mut list := Vector {} as Vector<str>
+defer list.Free()
+each a in args:
+list.Push(a)
+end
+r := shell.Run(program, list)
+mem.Free(r.out as void*)
+mem.Free(r.err as void*)
+ret r.code
+end
+@en "Matching"
+@fa "خط های دارای"
+pub func Matching(text: str, part: str, max: int): str:
+lines := text.Split("\n")
+defer lines.Free()
+mut b := str.NewBuilder()
+mut n := 0
+each line in lines:
+if n < max and (part.Len() == 0 or str.Contains(line, part)):
+if n > 0:
+str.BufAppendChar(b, 10)
+end
+str.BufAppend(b, line)
+n++
+end
+end
+joined := str.BufStr(b)
+str.BufFree(b)
+defer mem.Free(joined as void*)
+ret str.Trim(joined)
+end
+@en "RegistryValue"
+@fa "مقدار رجیستری"
+pub func RegistryValue(text: str): str:
+at := str.IndexOf(text, "REG_")
+if at < 0:
+ret str.Clone("")
+end
+rest := text.Substr(at, text.Len() - at)
+defer mem.Free(rest as void*)
+line := Matching(rest, "", 1)
+defer mem.Free(line as void*)
+gap := str.IndexOf(line, " ")
+if gap < 0:
+ret str.Clone("")
+end
+tail := line.Substr(gap, line.Len() - gap)
+defer mem.Free(tail as void*)
+ret str.Trim(tail)
+end
 @en "lockfile"
 @fa "پرونده قفل"
 package lockfile
@@ -491531,6 +492714,8 @@ package power
 import io
 import mem
 import os
+import os.internal.tool
+import os.process
 import os.shell
 import str
 import conv
@@ -491549,7 +492734,7 @@ mut _power_last_error := ""
 mut _sleep_inhibited := false
 mut _sleep_inhibit_refs := 0
 mut _inhibit_cookie := ""
-mut _caffeinate_pid := 0
+mut _caffeinate := process.Process {}
 @en "PowerStatus"
 @fa "وضعیت توان"
 pub struct PowerStatus:
@@ -491750,6 +492935,47 @@ ret false
 end
 ret Hibernate()
 end
+@en "ParsePmset"
+@fa "تحلیل خروجی باتری مک"
+pub func ParsePmset(text: str): PowerStatus:
+mut st := PowerStatus { source = "mac" }
+st.on_ac = str.Contains(text, "AC Power")
+at := str.IndexOf(text, "InternalBattery")
+if at < 0:
+ret st
+end
+st.has_battery = true
+rest := text.Substr(at, text.Len() - at)
+defer mem.Free(rest as void*)
+line := tool.Matching(rest, "", 1)
+defer mem.Free(line as void*)
+fields := line.Split(";")
+defer fields.Free()
+pct := str.IndexOf(line, "%")
+mut start := pct
+bytes := line as u8*
+until start > 0 and bytes[start - 1] >= (48 as u8) and bytes[start - 1] <= (57 as u8):
+start--
+end
+if start < pct:
+st.percent = conv.AtoiOr(line.Substr(start, pct - start), -1)
+end
+if str.Contains(line, "not charging"):
+st.status_text = str.Clone("not charging")
+else fields.Len() > 1:
+st.status_text = str.Trim(fields.Get(1))
+end
+if st.status_text == "discharging":
+st.on_ac = false
+else st.status_text == "charging" or st.status_text == "finishing charge":
+st.charging = true
+st.on_ac = true
+else st.status_text == "charged":
+st.on_ac = true
+end
+st.low_power = st.percent >= 0 and st.percent <= 20 and not st.charging
+ret st
+end
 @en "IsAvailable"
 @fa "در دسترس است"
 pub func IsAvailable(): bool:
@@ -491870,27 +493096,30 @@ if SALAM_OS_MAC:
 @en "PreventSleep"
 @fa "جلوگیری از خواب"
 pub func PreventSleep(): bool:
-r := shell.Exec(
-"command -v caffeinate >/dev/null 2>&1 && nohup caffeinate -dimsu >/dev/null 2>&1 & echo $!"
-)
-if r.code != 0:
+if _caffeinate.pid > 0:
+ret _ok()
+end
+mut args := Vector {} as Vector<str>
+args.Push("-dimsu")
+_caffeinate = process.Start("caffeinate", args)
+args.Free()
+if _caffeinate.pid <= 0:
+_caffeinate = process.Process {}
 _set_error("caffeinate not available")
 ret false
 end
-_caffeinate_pid = conv.AtoiOr(r.out, 0)
 _sleep_inhibited = true
 ret _ok()
 end
 @en "AllowSleep"
 @fa "اجازه خواب"
 pub func AllowSleep(): bool:
-if _caffeinate_pid > 0:
-_ignored := shell.Exec(
-"kill " + str.FromInt(_caffeinate_pid as i64) + " >/dev/null 2>&1"
-)
-_caffeinate_pid = 0
+if _caffeinate.pid > 0:
+_stopped := process.Terminate(_caffeinate)
+_code := process.Wait(_caffeinate)
+_caffeinate = process.Process {}
 else:
-_ignored := shell.Exec("pkill -f 'caffeinate -dimsu' >/dev/null 2>&1")
+_other := tool.Code("pkill", ["-f", "caffeinate -dimsu"])
 end
 _sleep_inhibited = false
 ret _ok()
@@ -491898,8 +493127,7 @@ end
 @en "Shutdown"
 @fa "خاموش کردن"
 pub func Shutdown(): bool:
-r := shell.Exec("osascript -e 'tell app \"System Events\" to shut down'")
-if r.code != 0:
+if tool.Code("osascript", ["-e", "tell app \"System Events\" to shut down"]) != 0:
 _set_error("shutdown request failed")
 ret false
 end
@@ -491908,8 +493136,7 @@ end
 @en "Restart"
 @fa "راه‌اندازی دوباره"
 pub func Restart(): bool:
-r := shell.Exec("osascript -e 'tell app \"System Events\" to restart'")
-if r.code != 0:
+if tool.Code("osascript", ["-e", "tell app \"System Events\" to restart"]) != 0:
 _set_error("restart request failed")
 ret false
 end
@@ -491918,8 +493145,7 @@ end
 @en "Logout"
 @fa "خروج از نشست"
 pub func Logout(): bool:
-r := shell.Exec("osascript -e 'tell app \"System Events\" to log out'")
-if r.code != 0:
+if tool.Code("osascript", ["-e", "tell app \"System Events\" to log out"]) != 0:
 _set_error("logout request failed")
 ret false
 end
@@ -491928,8 +493154,7 @@ end
 @en "Sleep"
 @fa "خواب"
 pub func Sleep(): bool:
-r := shell.Exec("pmset sleepnow")
-if r.code != 0:
+if tool.Code("pmset", ["sleepnow"]) != 0:
 _set_error("sleep request failed")
 ret false
 end
@@ -491938,8 +493163,7 @@ end
 @en "Hibernate"
 @fa "خواب زمستانی"
 pub func Hibernate(): bool:
-r := shell.Exec("pmset hibernatemode 25 && pmset sleepnow")
-if r.code != 0:
+if tool.Code("pmset", ["hibernatemode", "25"]) != 0 or tool.Code("pmset", ["sleepnow"]) != 0:
 _set_error("hibernate request failed")
 ret false
 end
@@ -491948,56 +493172,9 @@ end
 @en "Status"
 @fa "وضعیت"
 pub func Status(): PowerStatus:
-mut st := PowerStatus { source = "mac" }
-out := os.Output("pmset -g batt 2>/dev/null")
-if str.Contains(out, "InternalBattery") or str.Contains(out, "Battery"):
-st.has_battery = true
-end
-if str.Contains(out, "AC Power"):
-st.on_ac = true
-end
-if str.Contains(
-out, " charging"
-) or str.Contains(out, "charging;") or str.Contains(out, "charging,"):
-st.charging = true
-end
-if str.Contains(out, "discharging"):
-st.on_ac = false
-st.status_text = str.Clone("discharging")
-else str.Contains(out, "charging"):
-st.status_text = str.Clone("charging")
-else str.Contains(out, "charged"):
-st.status_text = str.Clone("charged")
-st.on_ac = true
-end
-pct := str.IndexOf(out, "%")
-if pct > 0:
-mut i := pct - 1
-mut digits := str.Clone("")
-until i >= 0:
-ch := out.Substr(i, 1)
-if ch >= "0" and ch <= "9":
-tmp := ch.Concat(digits)
-mem.Free(digits as void*)
-digits = tmp
-i--
-else:
-if digits.Len() > 0:
-i = -1
-else:
-i--
-end
-end
-mem.Free(ch as void*)
-end
-if digits.Len() > 0:
-st.percent = conv.AtoiOr(digits, -1)
-end
-mem.Free(digits as void*)
-end
-if st.percent >= 0 and st.percent <= 20 and not st.charging:
-st.low_power = true
-end
+out := tool.Read("pmset", ["-g", "batt"])
+st := ParsePmset(out)
+mem.Free(out as void*)
 _ok()
 ret st
 end
@@ -492177,7 +493354,7 @@ out := _run_sh(
 "command -v upower >/dev/null 2>&1 && upower -i $(upower -e | grep BAT | head -n1) 2>/dev/null"
 )
 if out.code == 0 and out.out.Len() > 0:
-if str.Contains(out.out, "state:") and str.Contains(out.out, "charging"):
+if str.Contains(out.out, "state:") and str.Contains(out.out, "charging") and not str.Contains(out.out, "discharging"):
 st.charging = true
 end
 pct := str.IndexOf(out.out, "%")

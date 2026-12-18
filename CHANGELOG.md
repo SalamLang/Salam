@@ -87,6 +87,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Programs that start threads now link for Android before 5.0 with the built-in linker. The C library there has no `dprintf`, so the app brings its own.
 - The native backend could skip the place where a value from several branches comes together, so a struct field set in one branch held garbage afterwards. It showed as a wrong status in translated `net.api` errors on AArch64, ARM, RISC-V and i686.
 - LLVM and native backends: a callback held in a parameter, a local variable or a variable captured by a lambda is called even when another package has a function with the same name. Before, that function was called instead, so a program could give a wrong answer or crash. In the site app this removed every custom header from the requests of `net.http`, because a page package had a function named `keep`.
 - A fresh container whose elements are owned (the pieces of `str.Split`) that is never freed or handed on, or whose backing array is freed while one piece is handed out, is reported as W344 with a fix (#5509). `@leak "reason"` (Persian `@نشت`) before a function opts out of the leak reports for that function.

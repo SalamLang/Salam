@@ -436,8 +436,15 @@ if uses_host_call salam_host_sensor_start || uses_host_call salam_host_sensor_av
 fi
 if uses_host_call salam_host_gamepad_start; then
     HOST_DEFS="$HOST_DEFS -DSALAM_HOST_GAMEPAD=1"
-    HOST_LIBS="$HOST_LIBS -framework GameController -weak_framework CoreHaptics"
-    HOST_FWS="$HOST_FWS GameController CoreHaptics"
+    HOST_LIBS="$HOST_LIBS -framework GameController"
+    HOST_FWS="$HOST_FWS GameController"
+    case " $HOST_FWS " in
+    *" CoreHaptics "*) ;;
+    *)
+        HOST_LIBS="$HOST_LIBS -weak_framework CoreHaptics"
+        HOST_FWS="$HOST_FWS CoreHaptics"
+        ;;
+    esac
 fi
 CAMERA=0
 for call in supported list open close state torch seq read; do

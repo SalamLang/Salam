@@ -44,11 +44,14 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
 
     const _REPLY_MS := 3000
     const _RESUME_MS := 2000
+    const _PROBE_MS := 1000
+    const _SPAWN_MS := 30000
+    const _NONBLOCK := 0o4000
 
     mut _fd := -1
     mut _found := false
-    mut _looked := false
-    mut _spawned := false
+    mut _looked_at := 0 as i64
+    mut _spawned_at := 0 as i64
     mut _in := str.NewBuilder()
     mut _rows := 0
     mut _row_id := 0
@@ -60,6 +63,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     mut _reply := 0
     mut _say_id := 0
     mut _say_state := 0
+    mut _begun := false
     mut _resuming := false
     mut _resume_at := 0 as i64
     mut _done := 0
@@ -94,7 +98,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         repeat n in i:
             addr[2 + i] = path[i] as u8
         end
-        fd := socket(1, 0o2000001, 0)
+        fd := socket(1, 0o2000001 | _NONBLOCK, 0)
         if fd < 0:
             ret -1
         end
@@ -133,23 +137,36 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         ret false
     end
 
-    func _ready(wait_ms: int): bool:
+    func _poll(events: int, wait_ms: int): int:
         if _fd < 0:
-            ret false
+            ret 0
         end
         pfd := mem.AllocateZeroed(8 as u64) as i32*
         defer mem.Free(pfd as void*)
         pfd[0] = _fd
-        (pfd as i16*)[2] = 1 as i16
-        ret poll(pfd as void*, 1 as usize, wait_ms) > 0
+        (pfd as i16*)[2] = events as i16
+        ret poll(pfd as void*, 1 as usize, wait_ms) > 0 ? (pfd as i16*)[3] as int : 0
+    end
+
+    func _ready(wait_ms: int): bool:
+        ret _poll(1, wait_ms) != 0
+    end
+
+    func _left(end_at: i64): int:
+        left := end_at - sync.NowMs()
+        ret left > (0 as i64) ? left as int : 0
     end
 
     func _due(): bool:
         ret _resuming or _fd < 0 or _events.Len() > 0 or _ready(0)
     end
 
+    func _active(): bool:
+        ret _say_state == 1 or _say_state == 2 or _say_state == 5
+    end
+
     func _follow():
-        want := _say_state == 1 or _say_state == 2 or _say_state == 5
+        want := _active()
         if want and _watch == 0:
             _watch = device.Watch(40, (): ret _due() end)
         else not want and _watch != 0:
@@ -164,7 +181,6 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             _fd = -1
         end
         str.BufReset(_in)
-        _events.Clear()
         _event_id = 0
         _early = 0
         _set_language = ""
@@ -248,10 +264,26 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     end
 
     func _over(count: int): bool:
+        mut waking := _resuming
         mut i := 0
         until i + 1 < count:
             code := _events.Get(i)
-            if _say_id != 0 and _events.Get(i + 1) == _say_id and (code == 702 or code == 703):
+            if _say_id != 0 and _events.Get(i + 1) == _say_id:
+                if code == 701 or code == 705:
+                    waking = false
+                else code == 703 or (code == 702 and not waking):
+                    ret true
+                end
+            end
+            i += 2
+        end
+        ret false
+    end
+
+    func _has(code: int): bool:
+        mut i := 0
+        until i + 1 < _events.Len():
+            if _say_id != 0 and _events.Get(i) == code and _events.Get(i + 1) == _say_id:
                 ret true
             end
             i += 2
@@ -264,8 +296,12 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         until i + 1 < count:
             code := _events.Get(i)
             if _say_id != 0 and _events.Get(i + 1) == _say_id:
-                if code == 701 and _say_state == 1:
-                    _say_state = 2
+                if code == 701:
+                    _begun = true
+                    _resuming = false
+                    if _say_state == 1:
+                        _say_state = 2
+                    end
                 else code == 702 and not _resuming and _say_state != 5:
                     _done++
                     _ended(0)
@@ -291,14 +327,16 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
 
     func _send(text: str): bool:
         n := text.Len()
+        end_at := sync.NowMs() + (_REPLY_MS as i64)
         mut sent := 0
         until sent < n and _fd >= 0:
             got := _sys_send(_fd, ((text as void*) as i64 + sent as i64) as void*, n - sent)
-            if got <= 0:
+            if got > 0:
+                sent += got
+            else _poll(4, _left(end_at)) != 4:
                 _drop()
                 ret false
             end
-            sent += got
         end
         ret _fd >= 0
     end
@@ -312,12 +350,12 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         end
         end_at := sync.NowMs() + (_REPLY_MS as i64)
         until _reply == 0 and _fd >= 0:
-            left := end_at - sync.NowMs()
-            if left <= (0 as i64):
+            left := _left(end_at)
+            if left == 0:
                 _drop()
                 ret 0
             end
-            _f := _fill(left as int)
+            _f := _fill(left)
         end
         ret _reply
     end
@@ -334,21 +372,33 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         ret code >= 200 and code < 300
     end
 
-    func _open(start: bool): bool:
+    func _spawn():
+        now := sync.NowMs()
+        if not _installed() or (_spawned_at != 0 as i64 and now - _spawned_at < (_SPAWN_MS as i64)):
+            ret
+        end
+        _spawned_at = now
+        mut args := Vector {} as Vector<str>
+        args.Push("--spawn")
+        _r := process.RunTimeout("speech-dispatcher", args, "", _REPLY_MS)
+        args.Free()
+        _fd = _dial()
+    end
+
+    func _open(): bool:
         if _fd >= 0:
             _m := _fill(0)
         end
         if _fd >= 0:
             ret true
         end
+        if _active():
+            ret false
+        end
+        _events.Clear()
         _fd = _dial()
-        if _fd < 0 and start and not _spawned and _installed():
-            _spawned = true
-            mut args := Vector {} as Vector<str>
-            args.Push("--spawn")
-            _r := process.RunTimeout("speech-dispatcher", args, "", _REPLY_MS)
-            args.Free()
-            _fd = _dial()
+        if _fd < 0:
+            _spawn()
         end
         if _fd < 0:
             ret false
@@ -428,8 +478,9 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     end
 
     func _os_can_speak(): bool:
-        if not _looked:
-            _looked = true
+        now := sync.NowMs()
+        if not _found and (_looked_at == 0 as i64 or now - _looked_at > (_PROBE_MS as i64)):
+            _looked_at = now
             _found = _installed()
             if not _found:
                 fd := _dial()
@@ -443,40 +494,60 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     end
 
     func _os_speak_stop(): bool:
-        was := _say_state
-        waking := _resuming
-        _ended(0)
-        if _fd < 0 or (was != 1 and was != 2 and was != 5):
+        live := _active()
+        held := _say_state == 5 or _resuming
+        code := live and _fd >= 0 ? _ask("CANCEL SELF") : 0
+        if code != 0 and code != 213:
             ret false
         end
-        ok := _ask("CANCEL SELF") != 0
-        if ok and (was == 5 or waking):
+        _ended(0)
+        if code != 0 and held:
             _r := _ask("RESUME SELF")
         end
         _settle(_events.Len())
-        ret ok
+        ret code != 0
     end
 
-    func _os_speak(text: str, o: Options): bool:
-        _s := _os_speak_stop()
-        if (o.language.Len() == 0 and _set_language.Len() > 0) or (o.voice.Len() == 0 and _set_voice.Len() > 0):
-            _drop()
-        end
-        if not _open(true):
-            _say_state = 4
-            ret false
-        end
+    func _choose(o: Options): bool:
+        mut clean := true
         if o.language.Len() > 0 and o.language != _set_language:
             if _set_tag(o.language):
                 _set_language = o.language
+            else _set_language.Len() > 0:
+                clean = false
             end
         end
         if o.voice.Len() > 0 and o.voice != _set_voice:
             voice := _plain(o.voice)
             if _set("SYNTHESIS_VOICE", voice):
                 _set_voice = o.voice
+            else _set_voice.Len() > 0:
+                clean = false
             end
             mem.Free(voice as void*)
+        end
+        ret clean
+    end
+
+    func _os_speak(text: str, o: Options): bool:
+        _s := _os_speak_stop()
+        if _active():
+            ret false
+        end
+        if (o.language.Len() == 0 and _set_language.Len() > 0) or (o.voice.Len() == 0 and _set_voice.Len() > 0):
+            _drop()
+        end
+        mut ready := _open()
+        if ready and not _choose(o):
+            _drop()
+            ready = _open()
+            if ready:
+                _c := _choose(o)
+            end
+        end
+        if not ready:
+            _say_state = 4
+            ret false
         end
         _a := _set_number("RATE", _scale(o.rate, 0.47, 2.3))
         _b := _set_number("PITCH", _scale(o.pitch, 0.0, 2.0))
@@ -492,6 +563,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         end
         _say_id = _row_id
         _say_state = 1
+        _begun = false
         _follow()
         ret true
     end
@@ -504,21 +576,25 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             _r := _ask("RESUME SELF")
             ret false
         end
+        _settle(_early)
         _say_state = 5
+        _resuming = false
         ret true
     end
 
     func _os_speak_resume(): bool:
-        if _say_state != 5:
+        if _say_state != 5 or _has(703):
             ret false
         end
-        _resuming = true
+        _begun = _begun or _has(701)
+        _events.Clear()
+        _resuming = _begun
         _resume_at = sync.NowMs()
         if _ask("RESUME SELF") != 212:
             _resuming = false
             ret false
         end
-        _say_state = 2
+        _say_state = _begun ? 2 : 1
         ret true
     end
 
@@ -534,8 +610,21 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         ret _lost
     end
 
+    func _variant(name: str, tail: str): bool:
+        at := name.Len() - tail.Len()
+        if at < 2 or name[at - 1] as int != 43:
+            ret false
+        end
+        repeat tail.Len() in i:
+            if name[at + i] != tail[i]:
+                ret false
+            end
+        end
+        ret true
+    end
+
     func _os_voices(): str:
-        if _voices.Len() > 0 or not _open(false):
+        if _voices.Len() > 0 or not _open():
             ret _voices
         end
         _keep = true
@@ -547,7 +636,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             mut b := str.NewBuilder()
             each row in rows.Split("\n"):
                 f := row.Split("\t")
-                if f.Len() >= 2 and (f.Len() < 3 or f.Get(2) == "none" or f.Get(2).Len() == 0):
+                if f.Len() >= 2 and not (f.Len() > 2 and _variant(f.Get(0), f.Get(2))):
                     str.BufAppend(b, f.Get(0))
                     str.BufAppendChar(b, 31)
                     str.BufAppend(b, f.Get(0))
@@ -593,7 +682,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             any = true
         end
         _settle(_events.Len())
-        if _say_state == 1 or _say_state == 2 or _say_state == 5:
+        if _active():
             if _fd < 0:
                 _ended(4)
             else _resuming and sync.NowMs() - _resume_at > (_RESUME_MS as i64):

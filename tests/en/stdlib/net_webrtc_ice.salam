@@ -531,8 +531,7 @@ func addresses() throw:
     a.Free()
 end
 
-func crowded() throw:
-    mut a := ice.NewAgent(true)
+func fill(a &: ice.Agent): int throw:
     mut added := 0
     repeat 4 in i:
         at := try a.AddSocket("192.0.2.1", 4001 + i)
@@ -545,12 +544,49 @@ func crowded() throw:
             added++
         end
     end
+    ret added
+end
+
+func crowded() throw:
+    mut a := ice.NewAgent(true)
+    added := try fill(a)
     println "crowded", added, try a.AddRemote(candidate("host", "192.0.2.2", 4002))
     try a.SetPeer("abcd", "0123456789012345678901")
     a.Tick(1000 as i64)
     mut one := a.Poll()
     println "best pair first", one.host
     one.Free()
+    a.Free()
+end
+
+func overflow() throw:
+    mut a := ice.NewAgent(true)
+    added := try fill(a)
+    mut last := candidate("host", "192.0.2.2", 4002)
+    last.priority = 1 as u32
+    known := try a.AddRemote(last)
+    a.EndRemote()
+    try a.SetPeer("abcd", "0123456789012345678901")
+    mut now := 1000 as i64
+    mut turns := 0
+    mut asked := 0
+    until turns < 5000 and a.Status() != ice.State.Failed:
+        turns++
+        due := a.Deadline()
+        if due > now:
+            now = due
+        end
+        a.Tick(now)
+        mut one := a.Poll()
+        until one.data.Len() > 0:
+            if one.host == "192.0.2.2":
+                asked++
+            end
+            one.Free()
+            one = a.Poll()
+        end
+    end
+    println "after the full list", added, known, asked, a.Status() == ice.State.Failed
     a.Free()
 end
 
@@ -653,6 +689,42 @@ func ferry(a &: ice.Agent, b &: ice.Agent, now: i64):
         one.Free()
         one = b.Poll()
     end
+end
+
+func stale() throw:
+    mut a := ice.NewAgent(true)
+    mut b := ice.NewAgent(false)
+    try couple(a, b, true)
+    mut net := Net {}
+    run(a, b, net, 5000, true)
+    mut now := net.now
+    mut one := a.Poll()
+    until one.data.Len() == 0 and now < net.now + 20000:
+        now += 100
+        a.Tick(now)
+        one = a.Poll()
+    end
+    b.Feed(0, "192.0.2.1", 4001, one.data, now)
+    mut back := b.Poll()
+    origin := now
+    until now < origin + 31000:
+        now += 100
+        a.Tick(now)
+        if now <= origin + 25000:
+            ferry(a, b, now)
+        end
+    end
+    alive := a.Status() == ice.State.Connected
+    a.Feed(0, "192.0.2.2", 4002, back.data, now)
+    until now < origin + 56000:
+        now += 100
+        a.Tick(now)
+    end
+    println "answer kept back", back.data.Len() > 0, alive, a.Status() == ice.State.Failed
+    back.Free()
+    one.Free()
+    a.Free()
+    b.Free()
 end
 
 func timers() throw:
@@ -813,10 +885,12 @@ func main:
         try junk()
         try addresses()
         try crowded()
+        try overflow()
         try servers()
         try nothing()
         try far_away()
         try too_late()
+        try stale()
         try timers()
         try links()
         try named()

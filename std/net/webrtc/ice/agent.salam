@@ -67,6 +67,11 @@ func _random_number(): u64:
     ret out
 end
 
+func _drop_probes(c &: Core):
+    c.probes.Clear()
+    c.probe_times.Clear()
+end
+
 func _consent_gap(): i64:
     ret 4000 + ((_random_number() % (2001 as u64)) as i64)
 end
@@ -296,32 +301,76 @@ func _weakest(c: Core, force: bool): int:
     ret worst
 end
 
+func _new_pair(c: Core, local: int, remote: int): Pair:
+    mut p := Pair {}
+    p.local = local
+    p.remote = remote
+    _order_pair(c, p)
+    ret p
+end
+
+func _forget_put_off(c &: Core, local: int, remote: int):
+    repeat c.put_off.Len() in i:
+        if c.put_off.Get(i) == local * _MAX_CANDIDATES + remote:
+            c.put_off.RemoveAt(i)
+            ret
+        end
+    end
+end
+
+func _put_off(c &: Core, local: int, remote: int):
+    _forget_put_off(c, local, remote)
+    c.put_off.Push(local * _MAX_CANDIDATES + remote)
+end
+
 func _admit(c &: Core, local: int, remote: int, force: bool): int:
     here := c.locals.Get(local).host
     there := c.remotes.Get(remote).host
     if _is_six(here) != _is_six(there) or _is_link_local(here) != _is_link_local(there):
         ret -1
     end
-    mut p := Pair {}
-    p.local = local
-    p.remote = remote
-    _order_pair(c, p)
+    p := _new_pair(c, local, remote)
     if c.pairs.Len() < _MAX_PAIRS:
         c.pairs.Push(p)
         ret c.pairs.Len() - 1
     end
     at := _weakest(c, force)
     if at < 0:
+        _put_off(c, local, remote)
         ret -1
     end
     mut old := c.pairs.Get(at)
     if not force and old.state != _BAD and not _better(p, old):
+        _put_off(c, local, remote)
         ret -1
     end
+    if old.state != _BAD:
+        _put_off(c, old.local, old.remote)
+    end
+    _forget_put_off(c, local, remote)
     old.id.Free()
     old.wire.Free()
     c.pairs.Set(at, p)
     ret at
+end
+
+func _take_put_off(c &: Core):
+    until c.put_off.Len() > 0 and c.chosen < 0:
+        at := _weakest(c, false)
+        if at < 0 or c.pairs.Get(at).state != _BAD:
+            ret
+        end
+        mut best := _new_pair(
+            c, c.put_off.Get(0) / _MAX_CANDIDATES, c.put_off.Get(0) % _MAX_CANDIDATES
+        )
+        each key in c.put_off:
+            p := _new_pair(c, key / _MAX_CANDIDATES, key % _MAX_CANDIDATES)
+            if _better(p, best):
+                best = p
+            end
+        end
+        _admit(c, best.local, best.remote, false)
+    end
 end
 
 func _pair_local(c &: Core, local: int):
@@ -554,7 +603,7 @@ func _choose(c &: Core, at: int, now: i64):
     c.status = State.Connected
     c.consent_ok = now
     c.consent_next = now + _consent_gap()
-    c.probes.Clear()
+    _drop_probes(c)
 end
 
 func _answer(c &: Core, m: stun.Message, local: int, host: str, port: int, welcome: bool):
@@ -731,6 +780,11 @@ func _take_probe(c &: Core, at: int):
     repeat _ID_SIZE:
         c.probes.RemoveAt(at * _ID_SIZE)
     end
+    c.probe_times.RemoveAt(at)
+end
+
+func _is_old_probe(c: Core, at: int, now: i64): bool:
+    ret now - c.probe_times.Get(at) >= (_CONSENT_DEAD as i64)
 end
 
 func _on_consent(
@@ -741,7 +795,11 @@ func _on_consent(
     ) or local != c.path_local or port != c.path_port or host != c.path_host:
         ret
     end
+    old := _is_old_probe(c, at, now)
     _take_probe(c, at)
+    if old:
+        ret
+    end
     if m.class == stun.Class.Success:
         if now - c.consent_ok < (_CONSENT_DEAD as i64):
             c.consent_ok = now
@@ -770,6 +828,7 @@ func _on_checked(c &: Core, m: stun.Message, at: int, local: int, host: str, por
         there.host != host:
         p.state = _BAD
         c.pairs.Set(at, p)
+        _take_put_off(c)
         ret
     end
     p.state = _GOOD
@@ -914,12 +973,13 @@ func _keep_consent(c &: Core, now: i64):
     end
     mut m := _request(c, c.path_local, false)
     mut wire := _encode(m, c.peer_secret)
-    if c.probes.Len() >= _MAX_PROBES * _ID_SIZE:
+    if c.probe_times.Len() >= _MAX_PROBES:
         _take_probe(c, 0)
     end
     each b in m.id:
         c.probes.Push(b)
     end
+    c.probe_times.Push(now)
     m.Free()
     _queue(c, c.path_local, c.path_host, c.path_port, wire)
     wire.Free()
@@ -947,6 +1007,7 @@ func _tick(c &: Core, now: i64):
             c.pairs.Set(i, p)
         end
     end
+    _take_put_off(c)
     if c.last_sent < 0 or now - c.last_sent >= (_PACE as i64):
         _act(c, now)
     end
@@ -1026,7 +1087,8 @@ func _clear_pairs(c &: Core):
     c.pairs.Clear()
     c.chosen = -1
     c.good_at = -1
-    c.probes.Clear()
+    c.put_off.Clear()
+    _drop_probes(c)
 end
 
 func _clear_places(list &: Vector<Place>):
@@ -1069,6 +1131,8 @@ func _free_core(c &: Core):
     c.gather_id.Free()
     c.gather_wire.Free()
     c.probes.Free()
+    c.probe_times.Free()
+    c.put_off.Free()
     _drop_text(c.name)
     _drop_text(c.secret)
     _drop_text(c.peer_name)

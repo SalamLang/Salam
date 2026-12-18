@@ -1,0 +1,869 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ice
+
+import str
+import mem
+import crypto
+import net.internal.rawsock
+import net.webrtc.sdp
+import net.webrtc.stun
+
+func _drop_text(text: str):
+    if text.Len() > 0:
+        mem.Free(text as void*)
+    end
+end
+
+func _swap(old: str, value: str): str:
+    _drop_text(old)
+    if value.Len() == 0:
+        ret ""
+    end
+    ret str.Clone(value)
+end
+
+func _copy(src: Vector<u8>): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    out.Reserve(src.Len())
+    each b in src:
+        out.Push(b)
+    end
+    ret out
+end
+
+func _same(a: Vector<u8>, b: Vector<u8>): bool:
+    if a.Len() != b.Len() or a.Len() == 0:
+        ret false
+    end
+    repeat a.Len() in i:
+        if a.Get(i) != b.Get(i):
+            ret false
+        end
+    end
+    ret true
+end
+
+func _random_number(): u64:
+    mut out := 0 as u64
+    crypto.RandomBytes((&out) as void*, 8)
+    ret out
+end
+
+func _consent_gap(): i64:
+    ret 4000 + ((_random_number() % (2001 as u64)) as i64)
+end
+
+func _new_names(c &: Core):
+    _drop_text(c.name)
+    _drop_text(c.secret)
+    c.name = crypto.RandomToken(4)
+    c.secret = crypto.RandomToken(16)
+end
+
+func _is_ip(host: str): bool:
+    if host == "0.0.0.0" or host == "::":
+        ret false
+    end
+    ret rawsock.IsIPv4(host) or rawsock.IsIPv6(host)
+end
+
+func _is_udp(protocol: str): bool:
+    ret protocol == "udp" or protocol == "UDP"
+end
+
+func _is_six(host: str): bool:
+    repeat host.Len() in i:
+        if host[i] as int == 58:
+            ret true
+        end
+    end
+    ret false
+end
+
+func _is_link_local(host: str): bool:
+    ret host.Len() > 4 and host.Substr(0, 4) == "fe80"
+end
+
+func _kind_of(kind: str): int:
+    if kind == "srflx":
+        ret _KIND_REFLEXIVE
+    end
+    if kind == "prflx":
+        ret _KIND_PEER
+    end
+    if kind == "relay":
+        ret _KIND_RELAY
+    end
+    ret _KIND_HOST
+end
+
+func _kind_text(kind: int): str:
+    if kind == _KIND_REFLEXIVE:
+        ret "srflx"
+    end
+    if kind == _KIND_PEER:
+        ret "prflx"
+    end
+    if kind == _KIND_RELAY:
+        ret "relay"
+    end
+    ret "host"
+end
+
+func _rank(kind: int, order: int): i64:
+    mut first := 126 as i64
+    if kind == _KIND_REFLEXIVE:
+        first = 100
+    end
+    if kind == _KIND_PEER:
+        first = 110
+    end
+    if kind == _KIND_RELAY:
+        first = 0
+    end
+    ret (first << (24 as i64)) | (((65535 - order) as i64) << (8 as i64)) | (255 as i64)
+end
+
+func _foundation(kind: int, base: str, server: str): str:
+    mut h := 2166136261 as u64
+    h = ((h ^ (kind as u64)) * (16777619 as u64)) & (0xFFFFFFFF as u64)
+    repeat base.Len() in i:
+        h = ((h ^ (base[i] as u64)) * (16777619 as u64)) & (0xFFFFFFFF as u64)
+    end
+    repeat server.Len() in i:
+        h = ((h ^ (server[i] as u64)) * (16777619 as u64)) & (0xFFFFFFFF as u64)
+    end
+    ret str.FromInt64(h as i64)
+end
+
+func _refusal(code: int): Error:
+    if code == -2:
+        ret Error.New(ErrorKind.OutOfRange, "this agent already holds 32 candidates")
+    end
+    ret Error.New(ErrorKind.InvalidArgument, "a candidate needs an IP address and a port")
+end
+
+func _find(list: Vector<Place>, host: str, port: int): int:
+    repeat list.Len() in i:
+        one := list.Get(i)
+        if one.port == port and one.host == host:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _is_socket(c: Core, at: int): bool:
+    ret at >= 0 and at < c.locals.Len() and c.locals.Get(at).base == at
+end
+
+func _better(a: Pair, b: Pair): bool:
+    if a.low != b.low:
+        ret a.low > b.low
+    end
+    if a.high != b.high:
+        ret a.high > b.high
+    end
+    ret a.tip and not b.tip
+end
+
+func _order_pair(c: Core, p &: Pair):
+    mine := c.locals.Get(p.local).priority
+    theirs := c.remotes.Get(p.remote).priority
+    p.low = mine < theirs ? mine : theirs
+    p.high = mine < theirs ? theirs : mine
+    p.tip = c.leads ? mine > theirs : theirs > mine
+end
+
+func _find_pair(c: Core, local: int, remote: int): int:
+    repeat c.pairs.Len() in i:
+        one := c.pairs.Get(i)
+        if one.local == local and one.remote == remote:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _make_pairs(c &: Core):
+    repeat c.locals.Len() in l:
+        if not _is_socket(c, l):
+            continue
+        end
+        here := c.locals.Get(l).host
+        repeat c.remotes.Len() in r:
+            there := c.remotes.Get(r).host
+            if c.pairs.Len() >= _MAX_PAIRS or _is_six(here) != _is_six(there) or
+                _is_link_local(here) != _is_link_local(there) or _find_pair(c, l, r) >= 0:
+                continue
+            end
+            mut p := Pair {}
+            p.local = l
+            p.remote = r
+            _order_pair(c, p)
+            c.pairs.Push(p)
+        end
+    end
+end
+
+func _set_role(c &: Core, leads: bool):
+    if c.leads == leads:
+        ret
+    end
+    c.leads = leads
+    repeat c.pairs.Len() in i:
+        mut p := c.pairs.Get(i)
+        _order_pair(c, p)
+        c.pairs.Set(i, p)
+    end
+end
+
+func _add_local(c &: Core, host: str, port: int, kind: int, base: int): int:
+    if not _is_ip(host) or port < 1 or port > 65535:
+        ret -1
+    end
+    mut one := Place {}
+    one.host = rawsock.CanonIP(host)
+    known := _find(c.locals, one.host, port)
+    if known >= 0 or c.locals.Len() >= _MAX_CANDIDATES:
+        _drop_text(one.host)
+        ret known >= 0 ? known : -2
+    end
+    at := c.locals.Len()
+    one.kind = kind
+    one.port = port
+    one.base = base < 0 ? at : base
+    one.priority = _rank(kind, one.base)
+    from := base < 0 ? one.host : c.locals.Get(base).host
+    one.foundation = _foundation(kind, from, kind == _KIND_REFLEXIVE ? c.gather_host : "")
+    c.locals.Push(one)
+    _make_pairs(c)
+    ret at
+end
+
+func _add_remote(c &: Core, host: str, port: int, kind: int, priority: i64): int:
+    if not _is_ip(host) or port < 1 or port > 65535:
+        ret -1
+    end
+    mut one := Place {}
+    one.host = rawsock.CanonIP(host)
+    known := _find(c.remotes, one.host, port)
+    if known >= 0 or c.remotes.Len() >= _MAX_CANDIDATES:
+        _drop_text(one.host)
+        ret known >= 0 ? known : -2
+    end
+    one.kind = kind
+    one.port = port
+    one.priority = priority > 0 ? priority : _rank(kind, 0)
+    c.remotes.Push(one)
+    _make_pairs(c)
+    ret c.remotes.Len() - 1
+end
+
+func _local_candidate(c: Core, at: int): sdp.Candidate:
+    one := c.locals.Get(at)
+    mut out := sdp.Candidate {}
+    out.foundation = one.foundation
+    out.priority = one.priority as u32
+    out.host = one.host
+    out.port = one.port
+    out.kind = _kind_text(one.kind)
+    if one.base != at:
+        base := c.locals.Get(one.base)
+        out.related_host = base.host
+        out.related_port = base.port
+    end
+    ret out
+end
+
+func _queue(c &: Core, local: int, host: str, port: int, data: Vector<u8>):
+    if c.out.Len() >= _MAX_OUT:
+        mut old := c.out.RemoveAt(0)
+        old.Free()
+    end
+    mut one := Datagram {}
+    one.local = local
+    one.host = str.Clone(host)
+    one.port = port
+    one.data = _copy(data)
+    c.out.Push(one)
+end
+
+func _encode(m: stun.Message, secret: str): Vector<u8>:
+    mut key := Vector {} as Vector<u8>
+    if secret.Len() > 0:
+        key = stun.ShortTermKey(secret)
+    end
+    mut wire := Vector {} as Vector<u8>
+    try:
+        wire = try m.Encode(key, true)
+    catch _:
+        wire.Clear()
+    end
+    key.Free()
+    ret wire
+end
+
+func _gather(c &: Core, local: int, host: str, port: int, now: i64): bool:
+    mut m := stun.NewRequest(stun.BINDING)
+    c.gather_wire.Free()
+    c.gather_wire = _encode(m, "")
+    c.gather_id.Free()
+    c.gather_id = _copy(m.id)
+    m.Free()
+    if c.gather_wire.Len() == 0:
+        ret false
+    end
+    server := rawsock.CanonIP(host)
+    c.gather_host = _swap(c.gather_host, server)
+    _drop_text(server)
+    c.gather_port = port
+    c.gather_from = local
+    c.gather_at = now
+    c.gather_wait = _WAIT_FIRST
+    c.gather_tries = 1
+    c.gathering = true
+    _queue(c, local, c.gather_host, port, c.gather_wire)
+    ret true
+end
+
+func _request(c: Core, local: int, ask: bool): stun.Message:
+    mut m := stun.NewRequest(stun.BINDING)
+    user := c.peer_name + ":" + c.name
+    m.AddText(stun.USERNAME, user)
+    _drop_text(user)
+    own := c.locals.Get(local).priority & (0xFFFFFF as i64)
+    m.AddNumber(stun.PRIORITY, ((110 as i64) << (24 as i64) | own) as u32)
+    m.AddNumber64(c.leads ? stun.ICE_CONTROLLING : stun.ICE_CONTROLLED, c.tiebreak)
+    if ask:
+        m.AddBytes(stun.USE_CANDIDATE, Vector {})
+    end
+    ret m
+end
+
+func _start_check(c &: Core, at: int, now: i64):
+    mut p := c.pairs.Get(at)
+    mut m := _request(c, p.local, p.asked)
+    p.wire.Free()
+    p.wire = _encode(m, c.peer_secret)
+    p.id.Free()
+    p.id = _copy(m.id)
+    m.Free()
+    p.state = _SENT
+    p.sent_at = now
+    p.wait = _WAIT_FIRST
+    p.tries = 1
+    p.led = c.leads
+    p.hot = false
+    c.pairs.Set(at, p)
+    there := c.remotes.Get(p.remote)
+    _queue(c, p.local, there.host, there.port, p.wire)
+    c.last_sent = now
+    if c.status == State.New:
+        c.status = State.Checking
+    end
+end
+
+func _longer(wait: i64): i64:
+    ret wait * 2 > (_WAIT_MOST as i64) ? _WAIT_MOST as i64 : wait * 2
+end
+
+func _repeat_check(c &: Core, at: int, now: i64):
+    mut p := c.pairs.Get(at)
+    p.sent_at = now
+    p.wait = _longer(p.wait)
+    p.tries++
+    c.pairs.Set(at, p)
+    there := c.remotes.Get(p.remote)
+    _queue(c, p.local, there.host, there.port, p.wire)
+    c.last_sent = now
+end
+
+func _fail(c &: Core, reason: str):
+    c.status = State.Failed
+    c.reason = reason
+    c.open = false
+end
+
+func _choose(c &: Core, at: int, now: i64):
+    p := c.pairs.Get(at)
+    if c.chosen == at or (c.chosen >= 0 and not _better(p, c.pairs.Get(c.chosen))):
+        ret
+    end
+    there := c.remotes.Get(p.remote)
+    c.chosen = at
+    c.path_local = p.local
+    c.path_host = _swap(c.path_host, there.host)
+    c.path_port = there.port
+    c.open = true
+    c.status = State.Connected
+    c.consent_ok = now
+    c.consent_next = now + _consent_gap()
+end
+
+func _answer(c &: Core, m: stun.Message, local: int, host: str, port: int, welcome: bool):
+    mut out := stun.NewReply(m, welcome)
+    if welcome:
+        try:
+            try out.AddAddress(stun.XOR_MAPPED_ADDRESS, stun.Address { host = host, port = port })
+        catch _:
+            out.Free()
+            ret
+        end
+    else:
+        out.AddError(_ROLE_CONFLICT, "Role Conflict")
+    end
+    mut wire := _encode(out, c.secret)
+    out.Free()
+    if wire.Len() > 0:
+        _queue(c, local, host, port, wire)
+    end
+    wire.Free()
+end
+
+func _signed(m: stun.Message, secret: str): bool:
+    if secret.Len() == 0:
+        ret false
+    end
+    mut key := stun.ShortTermKey(secret)
+    good := m.CheckIntegrity(key)
+    key.Free()
+    ret good
+end
+
+func _number(m: stun.Message, kind: int, fallback: u64): u64:
+    try:
+        ret try m.Number(kind)
+    catch _:
+        ret fallback
+    end
+    ret fallback
+end
+
+func _for_us(c: Core, m: stun.Message): bool:
+    user := m.Bytes(stun.USERNAME)
+    own := c.name.Len()
+    if user.Len() <= own:
+        ret false
+    end
+    repeat own in i:
+        if user.Get(i) as int != c.name[i] as int:
+            ret false
+        end
+    end
+    if user.Get(own) as int != 58:
+        ret false
+    end
+    if c.peer_name.Len() == 0:
+        ret true
+    end
+    if user.Len() != own + 1 + c.peer_name.Len():
+        ret false
+    end
+    repeat c.peer_name.Len() in i:
+        if user.Get(own + 1 + i) as int != c.peer_name[i] as int:
+            ret false
+        end
+    end
+    ret true
+end
+
+func _settle_role(c &: Core, m: stun.Message): bool:
+    if c.leads and m.Has(stun.ICE_CONTROLLING):
+        if c.tiebreak >= _number(m, stun.ICE_CONTROLLING, 0 as u64):
+            ret false
+        end
+        _set_role(c, false)
+    else not c.leads and m.Has(stun.ICE_CONTROLLED):
+        if c.tiebreak < _number(m, stun.ICE_CONTROLLED, ~(0 as u64)):
+            ret false
+        end
+        _set_role(c, true)
+    end
+    ret true
+end
+
+func _on_request(c &: Core, m: stun.Message, local: int, host: str, port: int, now: i64):
+    if not _for_us(c, m) or not _signed(m, c.secret):
+        ret
+    end
+    if not _settle_role(c, m):
+        _answer(c, m, local, host, port, false)
+        ret
+    end
+    mut remote := _find(c.remotes, host, port)
+    if remote < 0:
+        remote = _add_remote(
+            c, host, port, _KIND_PEER, _number(m, stun.PRIORITY, 0 as u64) as i64 &
+                (0x7FFFFFFF as i64)
+        )
+    end
+    if remote < 0:
+        ret
+    end
+    _answer(c, m, local, host, port, true)
+    at := _find_pair(c, local, remote)
+    if at < 0:
+        ret
+    end
+    mut p := c.pairs.Get(at)
+    if m.Has(stun.USE_CANDIDATE) and not c.leads:
+        p.nominated = true
+    end
+    if p.state == _WAITING or p.state == _BAD:
+        p.state = _WAITING
+        p.hot = true
+    end
+    c.pairs.Set(at, p)
+    if p.nominated and p.state == _GOOD and not c.leads:
+        _choose(c, at, now)
+    end
+end
+
+func _learn(c &: Core, m: stun.Message, kind: int, base: int):
+    try:
+        seen := try m.MappedAddress()
+        _add_local(c, seen.host, seen.port, kind, base)
+        _drop_text(seen.host)
+    catch _:
+        ret
+    end
+end
+
+func _on_gathered(c &: Core, m: stun.Message, host: str, port: int):
+    if port != c.gather_port or host != c.gather_host:
+        ret
+    end
+    c.gathering = false
+    if m.class != stun.Class.Success:
+        ret
+    end
+    _learn(c, m, _KIND_REFLEXIVE, c.gather_from)
+end
+
+func _on_consent(c &: Core, m: stun.Message, local: int, host: str, port: int, now: i64):
+    if not _signed(m, c.peer_secret) or local != c.path_local or port != c.path_port or
+        host != c.path_host:
+        ret
+    end
+    if m.class == stun.Class.Success:
+        c.consent_ok = now
+    else m.ErrorCode() == _CONSENT_REFUSED:
+        _fail(c, "the other side asked us to stop sending")
+    end
+end
+
+func _on_checked(c &: Core, m: stun.Message, at: int, local: int, host: str, port: int, now: i64):
+    if not _signed(m, c.peer_secret):
+        ret
+    end
+    mut p := c.pairs.Get(at)
+    there := c.remotes.Get(p.remote)
+    if m.class != stun.Class.Success and m.ErrorCode() == _ROLE_CONFLICT:
+        _set_role(c, not p.led)
+        p = c.pairs.Get(at)
+        p.state = _WAITING
+        p.hot = true
+        p.asked = false
+        c.pairs.Set(at, p)
+        ret
+    end
+    if m.class != stun.Class.Success or p.local != local or there.port != port or there.host != host:
+        p.state = _BAD
+        c.pairs.Set(at, p)
+        ret
+    end
+    p.state = _GOOD
+    c.pairs.Set(at, p)
+    if c.good_at < 0:
+        c.good_at = now
+    end
+    _learn(c, m, _KIND_PEER, p.local)
+    if c.leads ? p.asked and p.led : p.nominated:
+        _choose(c, at, now)
+    end
+end
+
+func _on_reply(c &: Core, m: stun.Message, local: int, host: str, port: int, now: i64):
+    if c.gathering and local == c.gather_from and _same(m.id, c.gather_id):
+        _on_gathered(c, m, host, port)
+        ret
+    end
+    if c.chosen >= 0 and _same(m.id, c.consent_id):
+        _on_consent(c, m, local, host, port, now)
+        ret
+    end
+    repeat c.pairs.Len() in i:
+        one := c.pairs.Get(i)
+        if one.state == _SENT and _same(m.id, one.id):
+            _on_checked(c, m, i, local, host, port, now)
+            ret
+        end
+    end
+end
+
+func _take(c &: Core, local: int, host: str, port: int, data: Vector<u8>):
+    on_path := c.open and local == c.path_local and port == c.path_port and host == c.path_host
+    if not on_path and (c.status == State.Failed or _find(c.remotes, host, port) < 0):
+        ret
+    end
+    if c.inbox.Len() >= _MAX_IN:
+        ret
+    end
+    mut one := Datagram {}
+    one.local = local
+    one.data = _copy(data)
+    c.inbox.Push(one)
+end
+
+func _feed(c &: Core, local: int, host: str, port: int, data: Vector<u8>, now: i64):
+    if not _is_socket(c, local) or data.Len() == 0 or port < 1 or port > 65535:
+        ret
+    end
+    source := rawsock.CanonIP(host)
+    defer _drop_text(source)
+    if not stun.IsMessage(data):
+        _take(c, local, source, port, data)
+        ret
+    end
+    mut m := stun.Message {}
+    try:
+        m = try stun.Decode(data)
+    catch _:
+        ret
+    end
+    if m.method == stun.BINDING and c.status != State.Failed:
+        if m.class == stun.Class.Request:
+            _on_request(c, m, local, source, port, now)
+        else m.class != stun.Class.Indication:
+            _on_reply(c, m, local, source, port, now)
+        end
+    end
+    m.Free()
+end
+
+func _nominee(c: Core, now: i64): int:
+    if not c.leads or c.chosen >= 0:
+        ret -1
+    end
+    mut best := -1
+    repeat c.pairs.Len() in i:
+        p := c.pairs.Get(i)
+        if p.state == _SENT and p.asked:
+            ret -1
+        end
+        if p.state == _GOOD and (best < 0 or _better(p, c.pairs.Get(best))):
+            best = i
+        end
+    end
+    if best < 0 or now - c.good_at >= (_HOLD as i64):
+        ret best
+    end
+    repeat c.pairs.Len() in i:
+        p := c.pairs.Get(i)
+        if (p.state == _WAITING or p.state == _SENT) and _better(p, c.pairs.Get(best)):
+            ret -1
+        end
+    end
+    ret best
+end
+
+func _act(c &: Core, now: i64):
+    if c.peer_secret.Len() == 0 or (c.leads and c.chosen >= 0):
+        ret
+    end
+    mut hot := -1
+    mut next := -1
+    repeat c.pairs.Len() in i:
+        p := c.pairs.Get(i)
+        if p.state == _SENT and now - p.sent_at >= p.wait:
+            _repeat_check(c, i, now)
+            ret
+        end
+        if p.state == _WAITING and p.hot and hot < 0:
+            hot = i
+        end
+        if p.state == _WAITING and c.chosen < 0 and (next < 0 or _better(p, c.pairs.Get(next))):
+            next = i
+        end
+    end
+    if hot >= 0:
+        next = hot
+    end
+    if next >= 0:
+        _start_check(c, next, now)
+        ret
+    end
+    at := _nominee(c, now)
+    if at >= 0:
+        mut p := c.pairs.Get(at)
+        p.asked = true
+        c.pairs.Set(at, p)
+        _start_check(c, at, now)
+    end
+end
+
+func _keep_consent(c &: Core, now: i64):
+    if now - c.consent_ok >= (_CONSENT_DEAD as i64):
+        _fail(c, "the other side stopped answering")
+        ret
+    end
+    if now < c.consent_next:
+        ret
+    end
+    mut m := _request(c, c.path_local, false)
+    mut wire := _encode(m, c.peer_secret)
+    c.consent_id.Free()
+    c.consent_id = _copy(m.id)
+    m.Free()
+    _queue(c, c.path_local, c.path_host, c.path_port, wire)
+    wire.Free()
+    c.consent_next = now + _consent_gap()
+end
+
+func _tick(c &: Core, now: i64):
+    if c.status == State.Failed:
+        ret
+    end
+    if c.gathering and now - c.gather_at >= c.gather_wait:
+        if c.gather_tries >= _TRIES:
+            c.gathering = false
+        else:
+            c.gather_tries++
+            c.gather_at = now
+            c.gather_wait = _longer(c.gather_wait)
+            _queue(c, c.gather_from, c.gather_host, c.gather_port, c.gather_wire)
+        end
+    end
+    mut alive := false
+    repeat c.pairs.Len() in i:
+        mut p := c.pairs.Get(i)
+        if p.state == _SENT and p.tries >= _TRIES and now - p.sent_at >= p.wait:
+            p.state = _BAD
+            c.pairs.Set(i, p)
+        end
+        if p.state != _BAD:
+            alive = true
+        end
+    end
+    if c.last_sent < 0 or now - c.last_sent >= (_PACE as i64):
+        _act(c, now)
+    end
+    if c.chosen >= 0:
+        _keep_consent(c, now)
+        ret
+    end
+    if c.open and now - c.consent_ok >= (_CONSENT_DEAD as i64):
+        c.open = false
+    end
+    if c.sealed and not c.gathering and not alive:
+        _fail(c, "no pair of addresses worked")
+    end
+end
+
+func _earlier(a: i64, b: i64): i64:
+    ret a < 0 or b < a ? b : a
+end
+
+func _deadline(c: Core): i64:
+    if c.status == State.Failed:
+        ret -1
+    end
+    mut at := -1 as i64
+    if c.gathering:
+        at = _earlier(at, c.gather_at + c.gather_wait)
+    end
+    if c.chosen >= 0:
+        at = _earlier(at, c.consent_next)
+        at = _earlier(at, c.consent_ok + (_CONSENT_DEAD as i64))
+    end
+    if c.peer_secret.Len() == 0 or (c.leads and c.chosen >= 0):
+        ret at
+    end
+    soon := c.last_sent < 0 ? 0 as i64 : c.last_sent + (_PACE as i64)
+    repeat c.pairs.Len() in i:
+        p := c.pairs.Get(i)
+        if p.state == _WAITING and (p.hot or c.chosen < 0):
+            at = _earlier(at, soon)
+        end
+        if p.state == _SENT:
+            due := p.sent_at + p.wait
+            at = _earlier(at, due > soon ? due : soon)
+        end
+        if p.state == _GOOD and c.leads:
+            at = _earlier(at, soon)
+        end
+    end
+    ret at
+end
+
+func _clear_pairs(c &: Core):
+    repeat c.pairs.Len() in i:
+        mut p := c.pairs.Get(i)
+        p.id.Free()
+        p.wire.Free()
+    end
+    c.pairs.Clear()
+    c.chosen = -1
+    c.good_at = -1
+end
+
+func _clear_places(list &: Vector<Place>):
+    repeat list.Len() in i:
+        one := list.Get(i)
+        _drop_text(one.host)
+        _drop_text(one.foundation)
+    end
+    list.Clear()
+end
+
+func _restart(c &: Core):
+    _clear_pairs(c)
+    _clear_places(c.remotes)
+    _new_names(c)
+    c.peer_name = _swap(c.peer_name, "")
+    c.peer_secret = _swap(c.peer_secret, "")
+    c.sealed = false
+    c.status = State.New
+    c.reason = ""
+end
+
+func _free_core(c &: Core):
+    _clear_pairs(c)
+    c.pairs.Free()
+    _clear_places(c.locals)
+    c.locals.Free()
+    _clear_places(c.remotes)
+    c.remotes.Free()
+    repeat c.out.Len() in i:
+        mut one := c.out.Get(i)
+        one.Free()
+    end
+    c.out.Free()
+    repeat c.inbox.Len() in i:
+        mut one := c.inbox.Get(i)
+        one.Free()
+    end
+    c.inbox.Free()
+    c.gather_id.Free()
+    c.gather_wire.Free()
+    c.consent_id.Free()
+    _drop_text(c.name)
+    _drop_text(c.secret)
+    _drop_text(c.peer_name)
+    _drop_text(c.peer_secret)
+    _drop_text(c.gather_host)
+    _drop_text(c.path_host)
+end

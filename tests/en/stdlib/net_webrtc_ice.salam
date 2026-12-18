@@ -1,0 +1,524 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import net.webrtc.ice
+import net.webrtc.sdp
+import net.webrtc.stun
+
+struct Net:
+    pub now: i64 = 1000
+    pub sent: int = 0
+    pub lost_at: int = -1
+    pub twice: bool = false
+    pub cut_a: bool = false
+    pub cut_b: bool = false
+    pub delay: i64 = 0
+end
+
+struct Late:
+    pub at: i64 = 0
+    pub one: ice.Datagram = ice.Datagram {}
+end
+
+func bytes(text: str): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    repeat text.Len() in i:
+        out.Push(text[i] as u8)
+    end
+    ret out
+end
+
+func candidate(kind: str, host: str, port: int): sdp.Candidate:
+    mut c := sdp.Candidate {}
+    c.kind = kind
+    c.host = host
+    c.port = port
+    c.priority = 2130706431 as u32
+    ret c
+end
+
+func is_up(a: ice.Agent, b: ice.Agent): bool:
+    ret a.Status() == ice.State.Connected and b.Status() == ice.State.Connected
+end
+
+func pass(
+    src &: ice.Agent, dst &: ice.Agent, net &: Net, held &: Vector<Late>, host: str, port: int,
+    cut: bool
+):
+    mut one := src.Poll()
+    until one.data.Len() > 0:
+        net.sent++
+        if cut or net.sent == net.lost_at:
+            one.Free()
+        else:
+            held.Push(Late { at = net.now + net.delay, one = one })
+        end
+        one = src.Poll()
+    end
+    until held.Len() > 0 and held.Get(0).at <= net.now:
+        mut first := held.RemoveAt(0)
+        dst.Feed(0, host, port, first.one.data, net.now)
+        if net.twice:
+            dst.Feed(0, host, port, first.one.data, net.now)
+        end
+        first.one.Free()
+    end
+end
+
+func run(a &: ice.Agent, b &: ice.Agent, net &: Net, millis: int, stop: bool):
+    mut to_a := Vector {} as Vector<Late>
+    mut to_b := Vector {} as Vector<Late>
+    last := net.now + (millis as i64)
+    until net.now < last and not (stop and is_up(a, b)):
+        a.Tick(net.now)
+        b.Tick(net.now)
+        pass(a, b, net, to_b, "192.0.2.1", 4001, net.cut_a)
+        pass(b, a, net, to_a, "192.0.2.2", 4002, net.cut_b)
+        net.now += 10
+    end
+    each item in to_a:
+        mut one := item.one
+        one.Free()
+    end
+    each item in to_b:
+        mut one := item.one
+        one.Free()
+    end
+    to_a.Free()
+    to_b.Free()
+end
+
+func introduce(a &: ice.Agent, b &: ice.Agent, tell_b: bool) throw:
+    try a.SetPeer(b.Ufrag(), b.Password())
+    try b.SetPeer(a.Ufrag(), a.Password())
+    mut known := try a.AddRemote(candidate("host", "192.0.2.2", 4002))
+    if tell_b:
+        known = known and try b.AddRemote(candidate("host", "192.0.2.1", 4001))
+    end
+    if not known:
+        println "a candidate was ignored"
+    end
+end
+
+func couple(a &: ice.Agent, b &: ice.Agent, tell_b: bool) throw:
+    first := try a.AddSocket("192.0.2.1", 4001)
+    second := try b.AddSocket("192.0.2.2", 4002)
+    if first + second != 0:
+        println "the first socket is not number 0"
+    end
+    try introduce(a, b, tell_b)
+end
+
+func exchange(a &: ice.Agent, b &: ice.Agent, net &: Net): int throw:
+    mut hello := bytes("salam")
+    try a.Send(hello)
+    hello.Free()
+    run(a, b, net, 400, false)
+    mut got := b.Read()
+    n := got.Len()
+    got.Free()
+    ret n
+end
+
+func connect() throw:
+    mut a := ice.NewAgent(true)
+    mut b := ice.NewAgent(false)
+    println "names", a.Ufrag().Len(), a.Password().Len(), a.Ufrag() != b.Ufrag()
+    try couple(a, b, true)
+    println "deadline", a.Deadline() >= 0
+    mut net := Net {}
+    run(a, b, net, 5000, true)
+    println "connected", is_up(a, b), net.now < 2000
+    println "chosen", a.SelectedLocal(), a.SelectedHost(), a.SelectedPort(), b.SelectedPort()
+    println "carried", try exchange(a, b, net), try exchange(b, a, net)
+    println "deadline", a.Deadline() > net.now
+    a.Free()
+    b.Free()
+end
+
+func learned() throw:
+    mut a := ice.NewAgent(true)
+    mut b := ice.NewAgent(false)
+    try couple(a, b, false)
+    mut net := Net {}
+    run(a, b, net, 5000, true)
+    println "learned from a check", is_up(a, b), b.SelectedHost(), b.SelectedPort()
+    a.Free()
+    b.Free()
+end
+
+func early() throw:
+    mut a := ice.NewAgent(true)
+    mut b := ice.NewAgent(false)
+    try couple(a, b, true)
+    mut late := ice.NewAgent(false)
+    println "before the answer", late.Deadline(), late.Status() == ice.State.New
+    late.Free()
+    mut net := Net {}
+    net.cut_b = true
+    run(a, b, net, 300, true)
+    net.cut_b = false
+    run(a, b, net, 5000, true)
+    println "answers late", is_up(a, b)
+    a.Free()
+    b.Free()
+end
+
+func roles() throw:
+    each both in [true, false]:
+        mut a := ice.NewAgent(both)
+        mut b := ice.NewAgent(both)
+        try couple(a, b, true)
+        mut net := Net {}
+        run(a, b, net, 8000, true)
+        println "same role", both, is_up(a, b), a.Controlling() != b.Controlling()
+        a.Free()
+        b.Free()
+    end
+end
+
+func losses() throw:
+    mut good := 0
+    repeat 1 to 12 in k:
+        mut a := ice.NewAgent(true)
+        mut b := ice.NewAgent(false)
+        try couple(a, b, true)
+        mut net := Net {}
+        net.lost_at = k
+        net.twice = k % 2 == 0
+        run(a, b, net, 10000, true)
+        if is_up(a, b):
+            good++
+        end
+        a.Free()
+        b.Free()
+    end
+    println "one datagram lost", good
+end
+
+func slow() throw:
+    mut a := ice.NewAgent(true)
+    mut b := ice.NewAgent(false)
+    try couple(a, b, true)
+    mut net := Net {}
+    net.delay = 700
+    run(a, b, net, 20000, true)
+    println "a path of 1400 ms", is_up(a, b)
+    run(a, b, net, 60000, false)
+    println "still up", is_up(a, b)
+    a.Free()
+    b.Free()
+end
+
+func consent() throw:
+    mut a := ice.NewAgent(true)
+    mut b := ice.NewAgent(false)
+    try couple(a, b, true)
+    mut net := Net {}
+    run(a, b, net, 5000, true)
+    run(a, b, net, 90000, false)
+    println "after 90 s", is_up(a, b)
+    net.cut_b = true
+    run(a, b, net, 20000, false)
+    println "20 s of silence", a.Status() == ice.State.Connected
+    run(a, b, net, 15000, false)
+    println "35 s of silence", a.Status() == ice.State.Failed, a.Reason()
+    mut hello := bytes("salam")
+    try:
+        try a.Send(hello)
+        println "sent without consent"
+    catch e:
+        println "send", e.kind
+    end
+    hello.Free()
+    println "deadline", a.Deadline()
+    a.Free()
+    b.Free()
+end
+
+func restart() throw:
+    mut a := ice.NewAgent(true)
+    mut b := ice.NewAgent(false)
+    try couple(a, b, true)
+    mut net := Net {}
+    run(a, b, net, 5000, true)
+    mut old := bytes(a.Password())
+    a.Restart()
+    b.Restart()
+    mut new := bytes(a.Password())
+    println "restart", a.Status() == ice.State.New, old.Len() == new.Len(), same(old, new)
+    old.Free()
+    new.Free()
+    println "old path still carries", try exchange(a, b, net)
+    try introduce(a, b, true)
+    run(a, b, net, 5000, true)
+    println "connected again", is_up(a, b), try exchange(a, b, net)
+    a.Free()
+    b.Free()
+end
+
+func same(a: Vector<u8>, b: Vector<u8>): bool:
+    repeat a.Len() in i:
+        if i >= b.Len() or a.Get(i) != b.Get(i):
+            ret false
+        end
+    end
+    ret a.Len() == b.Len()
+end
+
+func trickle() throw:
+    mut a := ice.NewAgent(true)
+    mut b := ice.NewAgent(false)
+    first := try a.AddSocket("192.0.2.1", 4001)
+    second := try b.AddSocket("192.0.2.2", 4002)
+    try a.SetPeer(b.Ufrag(), b.Password())
+    try b.SetPeer(a.Ufrag(), a.Password())
+    mut net := Net {}
+    run(a, b, net, 2000, false)
+    println "nothing known", first + second, a.Status() == ice.State.New
+    println "dead address", try a.AddRemote(candidate("srflx", "198.51.100.9", 9))
+    net.cut_a = true
+    run(a, b, net, 20000, false)
+    net.cut_a = false
+    println "waits for more", a.Status() == ice.State.Checking
+    println "late candidate", try a.AddRemote(candidate("host", "192.0.2.2", 4002))
+    a.EndRemote()
+    run(a, b, net, 5000, true)
+    println "connected", is_up(a, b)
+    a.Free()
+    b.Free()
+end
+
+func hopeless() throw:
+    mut a := ice.NewAgent(true)
+    mut b := ice.NewAgent(false)
+    try couple(a, b, true)
+    a.EndRemote()
+    mut net := Net {}
+    net.cut_a = true
+    net.cut_b = true
+    run(a, b, net, 20000, false)
+    println "no answer", a.Status() == ice.State.Failed, a.Reason(), b.Status() == ice.State.Checking
+    a.Free()
+    b.Free()
+end
+
+func ignored() throw:
+    mut a := ice.NewAgent(true)
+    mut c := candidate("host", "192.0.2.2", 4002)
+    c.protocol = "tcp"
+    tcp := try a.AddRemote(c)
+    c.protocol = "udp"
+    c.component = 2
+    second := try a.AddRemote(c)
+    hidden := try a.AddRemote(candidate("host", "0c5e7a2b.local", 4002))
+    println "ignored", tcp, second, hidden
+    each port in [0, 65536]:
+        try:
+            println "taken", try a.AddRemote(candidate("host", "192.0.2.2", port))
+        catch e:
+            println "port", port, e.kind
+        end
+    end
+    try:
+        println "taken", try a.AddSocket("0.0.0.0", 5000)
+    catch e:
+        println "wildcard", e.kind
+    end
+    try:
+        try a.SetPeer("abcd", "short")
+    catch e:
+        println "password", e.kind
+    end
+    mut room := 0
+    try:
+        repeat 1 to 40 in i:
+            if try a.AddRemote(candidate("host", "192.0.2.2", 5000 + i)):
+                room++
+            end
+        end
+    catch e:
+        println "full", room, e.kind
+    end
+    a.Free()
+end
+
+func sixes() throw:
+    mut a := ice.NewAgent(true)
+    mut b := ice.NewAgent(false)
+    four := try a.AddSocket("192.0.2.1", 4001)
+    six := try a.AddSocket("2001:DB8:0:0::1", 4001)
+    peer := try b.AddSocket("2001:db8::2", 4002)
+    try a.SetPeer(b.Ufrag(), b.Password())
+    try b.SetPeer(a.Ufrag(), a.Password())
+    println "added", try a.AddRemote(candidate("host", "2001:db8:0:0:0:0:0:2", 4002))
+    mut now := 1000 as i64
+    mut strays := 0
+    until now < 6000 and not is_up(a, b):
+        a.Tick(now)
+        b.Tick(now)
+        mut one := a.Poll()
+        until one.data.Len() > 0:
+            if one.local != six:
+                strays++
+            end
+            b.Feed(peer, "2001:db8:0::1", 4001, one.data, now)
+            one.Free()
+            one = a.Poll()
+        end
+        one = b.Poll()
+        until one.data.Len() > 0:
+            a.Feed(six, "2001:0db8::2", 4002, one.data, now)
+            one.Free()
+            one = b.Poll()
+        end
+        now += 10
+    end
+    println "ipv6", is_up(a, b), a.SelectedLocal() == six, a.SelectedHost(), four, strays
+    a.Free()
+    b.Free()
+end
+
+func gathered() throw:
+    mut a := ice.NewAgent(true)
+    at := try a.AddSocket("192.0.2.1", 4001)
+    try a.Gather(at, "203.0.113.5", 3478, 1000 as i64)
+    mut first := a.Poll()
+    a.Tick(1600 as i64)
+    mut again := a.Poll()
+    println "asked", first.host, first.port, "the same request", same(first.data, again.data)
+    again.Free()
+    mut request := try stun.Decode(first.data)
+    mut reply := stun.NewReply(request, true)
+    try reply.AddAddress(
+        stun.XOR_MAPPED_ADDRESS, stun.Address { host = "198.51.100.7", port = 40404 }
+    )
+    mut none := Vector {} as Vector<u8>
+    mut wire := try reply.Encode(none, true)
+    a.Feed(at, "203.0.113.6", 3478, wire, 1700 as i64)
+    println "from a stranger", a.LocalCount()
+    a.Feed(at, "203.0.113.5", 3478, wire, 1700 as i64)
+    println "gathered", a.LocalCount(), a.Gathering()
+    repeat a.LocalCount() in i:
+        one := try a.Local(i)
+        text := one.Text()
+        back := try sdp.ParseCandidate(text)
+        println back.kind, back.host, back.port, back.priority, back.related_host, back.related_port
+    end
+    wire.Free()
+    reply.Free()
+    request.Free()
+    first.Free()
+    try a.Gather(at, "203.0.113.5", 3478, 2000 as i64)
+    mut now := 2000 as i64
+    until now < 20000:
+        a.Tick(now)
+        now += 50
+    end
+    println "server is silent", a.Gathering()
+    try:
+        try a.Gather(at, "stun.example.org", 3478, 1000 as i64)
+    catch e:
+        println "a name", e.kind
+    end
+    a.Free()
+end
+
+func forged(b &: ice.Agent, user: str, secret: str, host: str, use: bool): int throw:
+    mut m := stun.NewRequest(stun.BINDING)
+    m.AddText(stun.USERNAME, user)
+    m.AddNumber(stun.PRIORITY, 1 as u32)
+    m.AddNumber64(stun.ICE_CONTROLLING, 5 as u64)
+    if use:
+        mut none := Vector {} as Vector<u8>
+        m.AddBytes(stun.USE_CANDIDATE, none)
+    end
+    mut key := Vector {} as Vector<u8>
+    if secret.Len() > 0:
+        key = stun.ShortTermKey(secret)
+    end
+    mut wire := try m.Encode(key, true)
+    b.Feed(0, host, 4001, wire, 1000 as i64)
+    mut out := b.Poll()
+    n := out.data.Len()
+    out.Free()
+    wire.Free()
+    key.Free()
+    m.Free()
+    ret n
+end
+
+func junk() throw:
+    mut a := ice.NewAgent(true)
+    mut b := ice.NewAgent(false)
+    try couple(a, b, true)
+    user := b.Ufrag() + ":" + a.Ufrag()
+    wrong := b.Ufrag() + ":nobody"
+    println "no password", try forged(b, user, "", "192.0.2.1", true)
+    println "wrong password", try forged(b, user, "this is not the password", "192.0.2.1", true)
+    println "wrong name", try forged(b, wrong, b.Password(), "192.0.2.1", true)
+    println "good", try forged(b, user, b.Password(), "192.0.2.1", true) > 20
+    println "chosen too early", b.Status() == ice.State.Connected, b.SelectedPort()
+    mut net := Net {}
+    a.Tick(net.now)
+    mut one := a.Poll()
+    repeat one.data.Len() in n:
+        mut part := Vector {} as Vector<u8>
+        repeat n in i:
+            part.Push(one.data.Get(i))
+        end
+        b.Feed(0, "192.0.2.77", 4001, part, net.now)
+        if n > 0:
+            part.Set(n - 1, part.Get(n - 1) ^ (0x55 as u8))
+            b.Feed(0, "192.0.2.77", 4001, part, net.now)
+        end
+        part.Free()
+    end
+    b.Feed(7, "192.0.2.1", 4001, one.data, net.now)
+    b.Feed(-1, "192.0.2.1", 4001, one.data, net.now)
+    one.Free()
+    mut out := b.Poll()
+    println "cut short", out.data.Len()
+    out.Free()
+    mut hello := bytes("not from a candidate")
+    b.Feed(0, "192.0.2.99", 1, hello, net.now)
+    hello.Free()
+    mut got := b.Read()
+    println "stranger", got.Len()
+    got.Free()
+    run(a, b, net, 5000, true)
+    println "connected anyway", is_up(a, b)
+    a.Free()
+    b.Free()
+end
+
+func main:
+    try:
+        try connect()
+        try learned()
+        try early()
+        try roles()
+        try losses()
+        try slow()
+        try consent()
+        try restart()
+        try trickle()
+        try hopeless()
+        try ignored()
+        try sixes()
+        try gathered()
+        try junk()
+    catch e:
+        println "failed", e.kind, e.message
+    end
+end

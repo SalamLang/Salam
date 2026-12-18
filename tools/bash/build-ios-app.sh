@@ -487,6 +487,11 @@ if uses_host_call salam_host_gamepad_start; then
         ;;
     esac
 fi
+MEDIA=0
+if uses_host_call salam_host_media_open; then
+    MEDIA=1
+    HOST_DEFS="$HOST_DEFS -DSALAM_HOST_MEDIA=1"
+fi
 if uses_host_call salam_host_midi_start; then
     HOST_DEFS="$HOST_DEFS -DSALAM_HOST_MIDI=1"
     HOST_LIBS="$HOST_LIBS -framework CoreMIDI"
@@ -500,6 +505,8 @@ for call in supported list open close state torch seq read; do
 done
 if [ "$CAMERA" = 1 ]; then
     HOST_DEFS="$HOST_DEFS -DSALAM_HOST_CAMERA=1"
+fi
+if [ "$CAMERA" = 1 ] || [ "$MEDIA" = 1 ]; then
     HOST_LIBS="$HOST_LIBS -framework CoreMedia -framework CoreVideo"
     HOST_FWS="$HOST_FWS CoreMedia CoreVideo"
 fi

@@ -6,5 +6,6 @@
 #include "feature_gamepad.m"
 #include "feature_haptic.m"
 #include "feature_location.m"
+#include "feature_media.m"
 #include "feature_midi.m"
 #include "feature_sensor.m"

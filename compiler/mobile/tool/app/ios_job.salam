@@ -1,0 +1,168 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package app
+
+import os.platform
+import str
+
+const IOS_VALUES := "out id name icon splash-color splash-icon version build min-ios orientation category config team profile sign-identity linker sim-arch"
+const IOS_FLAGS := "dry-run device simulator ipa native"
+const IOS_CONFIG := "id name version build splash-color min-ios orientation category"
+const IOS_PATHS := "icon splash-icon"
+
+func digit(c: int): bool:
+    ret c >= 48 and c <= 57
+end
+
+func ios_version(text: str): bool:
+    parts := text.Split(".")
+    if parts.Len() > 2:
+        ret false
+    end
+    each part in parts:
+        n := part.Len()
+        bytes := part as void* as u8*
+        if n < 1 or n > 2 or not digit(bytes[0] as int) or not digit(bytes[n - 1] as int):
+            ret false
+        end
+    end
+    ret true
+end
+
+func MinMajor(job: Job): int:
+    version := job.Get("min-ios")
+    dot := str.Find(version, ".")
+    ret (dot < 0 ? version : version.Substr(0, dot)).ToInt()
+end
+
+func team_ok(team: str): bool:
+    bytes := team as void* as u8*
+    repeat team.Len() in i:
+        c := bytes[i] as int
+        if not digit(c) and not (c >= 65 and c <= 90):
+            ret false
+        end
+    end
+    ret team.Len() == 10
+end
+
+func check_linker(job: Job):
+    linker := job.Get("linker")
+    if linker.Len() == 0:
+        ret
+    end
+    if not Listed("builtin system", linker):
+        Stop(2, "--linker wants builtin or system, not '" + linker + "'")
+    end
+end
+
+func check_sim_arch(job &: Job):
+    arch := job.Get("sim-arch")
+    if arch.Len() == 0:
+        job.Set("sim-arch", platform.IsMac() and platform.IsX64() ? "x86_64" : "arm64")
+        ret
+    end
+    if not Listed("arm64 x86_64", arch):
+        Stop(2, "--sim-arch wants arm64 or x86_64, not '" + arch + "'")
+    end
+    if job.Has("device"):
+        Stop(2, "--sim-arch is for simulator builds; a phone is always arm64")
+    end
+end
+
+func check_signing(job: Job):
+    if job.Has("team") and not team_ok(job.Get("team")):
+        Stop(2, "--team wants the 10 character team id, not '" + job.Get("team") + "'")
+    end
+    if job.Has("profile") and not IsFile(Local(job.Get("profile"))):
+        Stop(2, "no such provisioning profile: " + job.Get("profile"))
+    end
+    if not job.Has("device") and (job.Has("team") or job.Has("profile") or job.Has("sign-identity")):
+        Stop(2, "--team, --profile and --sign-identity only apply to a --device build")
+    end
+end
+
+func IosJob(args: Vector<str>): Job:
+    mut job := ParseArgs(args, IOS_VALUES, IOS_FLAGS)
+    if job.app.Len() == 0 or not job.Has("out"):
+        Stop(
+            2,
+            "give the program and the folder: APP.salam --out DIR [--device] [--id ID] [--name LABEL]"
+        )
+    end
+    if not IsFile(job.app):
+        Stop(2, "no such file: " + job.app)
+    end
+    if job.Has("ipa"):
+        job.Set("device", "1")
+    end
+    if job.Has("device") and job.Has("simulator"):
+        Stop(2, "--device and --simulator cannot go together")
+    end
+    if not job.Has("simulator") and XcodeRoot("iphonesimulator").Len() == 0:
+        job.Set("device", "1")
+    end
+    phone := job.Has("device")
+    ApplyConfig(
+        job,
+        "ios",
+        phone ? IOS_CONFIG + " team sign-identity" : IOS_CONFIG,
+        phone ? IOS_PATHS + " profile" : IOS_PATHS
+    )
+    CheckWhole(job, "build")
+    if not job.Has("min-ios"):
+        job.Set("min-ios", "15.0")
+    end
+    if not ios_version(job.Get("min-ios")):
+        Stop(2, "--min-ios wants a version such as 15.0, not '" + job.Get("min-ios") + "'")
+    end
+    if MinMajor(job) < 12:
+        Stop(
+            2,
+            "--min-ios must be 12.0 or newer, the oldest iOS that Xcode still builds for, not '" +
+                job.Get("min-ios") + "'"
+        )
+    end
+    check_linker(job)
+    check_sim_arch(job)
+    check_signing(job)
+    CheckLook(job)
+    CheckPermissions(job)
+    each option in ["icon", "splash-icon"]:
+        if job.Has(option):
+            CheckIcon(Local(job.Get(option)))
+        end
+    end
+    if job.Has("splash-color"):
+        CheckColor("splash-color", job.Get("splash-color"))
+    end
+    ret job
+end
+
+func ShowIos(job: Job):
+    LineOf("id", job.Get("id"))
+    LineOf("name", job.Get("name"))
+    LineOf("version", job.Get("version"))
+    LineOf("build", job.Get("build"))
+    LineOf("icon", job.Get("icon"))
+    LineOf("splash_color", job.Get("splash-color"))
+    LineOf("splash_icon", job.Get("splash-icon"))
+    LineOf("min_ios", job.Get("min-ios"))
+    LineOf("orientation", job.Get("orientation"))
+    LineOf("category", job.Get("category"))
+    LineOf("permissions", Text(job.perms, " "))
+    LineOf("team", job.Get("team"))
+    LineOf("profile", job.Get("profile"))
+    LineOf("sign_identity", job.Get("sign-identity"))
+end

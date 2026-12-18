@@ -1,0 +1,318 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package keystore
+
+if defined(SALAM_JS):
+    import dom
+
+    extern:
+        func salam_js_new(ctor: i64, ...): i64
+        func salam_js_call(obj: i64, method: str, ...): i64
+        func salam_js_is_nullish(value: i64): bool
+        func salam_js_array0(): i64
+        func salam_js_obj0(): i64
+    end
+
+    const _STORE := "keys"
+
+    mut _web_started := false
+    mut _web_ready := false
+    mut _web_db := 0 as i64
+    mut _web_names := Vector {} as Vector<str>
+    mut _web_keys := Vector {} as Vector<i64>
+    mut _web_points := Vector {} as Vector<str>
+    mut _web_create := 0
+    mut _web_sign := 0
+    mut _web_signature := ""
+    mut _web_next_create := ""
+    mut _web_next_sign := ""
+    mut _web_next_message := ""
+
+    func _web_wake():
+        _changed()
+        win := dom.Window()
+        if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+            _r := dom.Call0(win, "__salam_invalidate")
+        end
+    end
+
+    func _web_subtle(): i64:
+        box := dom.Global("crypto")
+        ret salam_js_is_nullish(box) ? box : dom.GetProp(box, "subtle")
+    end
+
+    func _web_text(buffer: i64): str:
+        bytes := salam_js_new(dom.Global("Uint8Array"), buffer)
+        n := dom.GetNum(bytes, "length") as int
+        mut data := Vector {} as Vector<u8>
+        repeat n in i:
+            data.Push((dom.GetNum(bytes, str.FromInt(i)) as int) as u8)
+        end
+        ret n > 0 ? encoding.Base64EncodeBytes(data.Ref(0) as void*, n) : ""
+    end
+
+    func _web_bytes(text: str): i64:
+        n := text.Len()
+        if n == 0:
+            ret salam_js_new(dom.Global("Uint8Array"), 0)
+        end
+        mut data := Vector {} as Vector<u8>
+        repeat n:
+            data.Push(0 as u8)
+        end
+        mut size := 0
+        try:
+            size = encoding.Base64DecodeBytes(text, data.Ref(0) as void*, n)
+        catch _e:
+            size = 0
+        end
+        bytes := salam_js_new(dom.Global("Uint8Array"), size)
+        repeat size in i:
+            dom.SetNum(bytes, str.FromInt(i), data[i] as f64)
+        end
+        ret bytes
+    end
+
+    func _web_curve(): i64:
+        out := salam_js_obj0()
+        dom.SetStr(out, "name", "ECDSA")
+        dom.SetStr(out, "namedCurve", "P-256")
+        ret out
+    end
+
+    func _web_find(name: str): int:
+        each i, known in _web_names:
+            if known == name:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _web_keep(name: str, key: i64, point: str):
+        _web_names.Push(name)
+        _web_keys.Push(key)
+        _web_points.Push(point)
+    end
+
+    func _web_created(code: int):
+        if _web_create != 1:
+            ret
+        end
+        _web_create = code
+        _web_wake()
+    end
+
+    func _web_signed(code: int, signature: str):
+        if _web_sign != 1:
+            ret
+        end
+        _web_sign = code
+        _web_signature = signature
+        _web_wake()
+    end
+
+    func _web_box(mode: str): i64:
+        ret salam_js_call(salam_js_call(_web_db, "transaction", _STORE, mode), "objectStore", _STORE)
+    end
+
+    func _web_store(name: str, pair: i64, point: str):
+        key := dom.GetProp(pair, "privateKey")
+        entry := salam_js_obj0()
+        dom.SetStr(entry, "name", name)
+        dom.SetProp(entry, "key", key)
+        dom.SetStr(entry, "point", point)
+        box := _web_box("readwrite")
+        work := dom.GetProp(box, "transaction")
+        dom.OnEventE(
+            work, "complete", (_e: i64):
+            _web_keep(name, key, point)
+            _web_created(_READY)
+            end
+        )
+        dom.OnEventE(
+            work, "abort", (_e: i64):
+            problem := dom.GetProp(work, "error")
+            taken := not salam_js_is_nullish(problem) and dom.GetStr(problem, "name") == "ConstraintError"
+            _web_created(taken ? _EXISTS : _FAILED)
+            end
+        )
+        _r := salam_js_call(box, "add", entry)
+    end
+
+    func _web_make(name: str):
+        if _web_find(name) >= 0:
+            _web_created(_EXISTS)
+            ret
+        end
+        uses := salam_js_array0()
+        _a := salam_js_call(uses, "push", "sign", "verify")
+        subtle := _web_subtle()
+        made := salam_js_call(subtle, "generateKey", _web_curve(), false, uses)
+        _p := salam_js_call(
+            made, "then", (pair: i64):
+            asked := salam_js_call(subtle, "exportKey", "raw", dom.GetProp(pair, "publicKey"))
+            _q := salam_js_call(
+                asked, "then", (raw: i64): _web_store(name, pair, _web_text(raw)) end,
+                (_e: i64): _web_created(_FAILED) end
+            )
+            end,
+            (_e: i64): _web_created(_FAILED) end
+        )
+    end
+
+    func _web_use(name: str, message: str):
+        at := _web_find(name)
+        if at < 0:
+            _web_signed(_MISSING, "")
+            ret
+        end
+        how := salam_js_obj0()
+        dom.SetStr(how, "name", "ECDSA")
+        dom.SetStr(how, "hash", "SHA-256")
+        asked := salam_js_call(_web_subtle(), "sign", how, _web_keys[at], _web_bytes(message))
+        _p := salam_js_call(
+            asked, "then", (raw: i64): _web_signed(_READY, _web_text(raw)) end,
+            (_e: i64): _web_signed(_FAILED, "") end
+        )
+    end
+
+    func _web_loaded(list: i64):
+        repeat dom.GetNum(list, "length") as int in i:
+            entry := dom.GetProp(list, str.FromInt(i))
+            _web_keep(dom.GetStr(entry, "name"), dom.GetProp(entry, "key"), dom.GetStr(entry, "point"))
+        end
+        _web_ready = true
+        if _web_create == 1:
+            _web_make(_web_next_create)
+        end
+        if _web_sign == 1:
+            _web_use(_web_next_sign, _web_next_message)
+        end
+        _web_wake()
+    end
+
+    func _web_broken():
+        _web_db = 0
+        _web_ready = true
+        _web_created(_FAILED)
+        _web_signed(_FAILED, "")
+        _web_wake()
+    end
+
+    func _web_opened(db: i64):
+        _web_db = db
+        all := dom.Call0(_web_box("readonly"), "getAll")
+        dom.OnEventE(all, "success", (_e: i64): _web_loaded(dom.GetProp(all, "result")) end)
+        dom.OnEventE(all, "error", (_e: i64): _web_broken() end)
+    end
+
+    func _web_load():
+        if _web_started or not _os_supported():
+            ret
+        end
+        _web_started = true
+        request := salam_js_call(dom.Global("indexedDB"), "open", "salam-keystore", 1)
+        dom.OnEventE(
+            request, "upgradeneeded", (_e: i64):
+            how := salam_js_obj0()
+            dom.SetStr(how, "keyPath", "name")
+            _s := salam_js_call(dom.GetProp(request, "result"), "createObjectStore", _STORE, how)
+            end
+        )
+        dom.OnEventE(request, "error", (_e: i64): _web_broken() end)
+        dom.OnEventE(request, "success", (_e: i64): _web_opened(dom.GetProp(request, "result")) end)
+    end
+
+    func _os_supported(): bool:
+        ret not salam_js_is_nullish(dom.Global("indexedDB")) and not salam_js_is_nullish(
+            _web_subtle()
+        )
+    end
+
+    func _os_ready(): bool:
+        _web_load()
+        ret _web_ready
+    end
+
+    func _os_level(): int:
+        ret _os_supported() ? 1 : 0
+    end
+
+    func _os_can_confirm(): bool:
+        ret false
+    end
+
+    func _os_create(name: str, software: bool, _confirm: bool): bool:
+        ready := _os_ready()
+        if not software or (ready and _web_db == 0):
+            _web_create = _FAILED
+            ret false
+        end
+        _web_create = 1
+        if ready:
+            _web_make(name)
+        else:
+            _web_next_create = name
+        end
+        ret true
+    end
+
+    func _os_create_state(): int:
+        ret _web_create
+    end
+
+    func _os_sign(name: str, message: str, _reason: str): bool:
+        _web_signature = ""
+        _web_sign = 1
+        if _os_ready():
+            _web_use(name, message)
+        else:
+            _web_next_sign = name
+            _web_next_message = str.Clone(message)
+        end
+        ret true
+    end
+
+    func _os_sign_state(): int:
+        ret _web_sign
+    end
+
+    func _os_signature(): str:
+        ret str.Clone(_web_signature)
+    end
+
+    func _os_info(name: str): str:
+        _ready := _os_ready()
+        at := _web_find(name)
+        ret at < 0 ? "" : "1\x1f0\x1f" + _web_points[at]
+    end
+
+    func _os_list(): str:
+        _ready := _os_ready()
+        ret str.Join(_web_names, "\x1e")
+    end
+
+    func _os_delete(name: str): bool:
+        at := _web_find(name)
+        if at < 0 or _web_db == 0:
+            ret false
+        end
+        _r := salam_js_call(_web_box("readwrite"), "delete", name)
+        _web_names.RemoveAt(at)
+        _web_keys.RemoveAt(at)
+        _web_points.RemoveAt(at)
+        ret true
+    end
+end

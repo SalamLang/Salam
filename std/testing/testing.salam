@@ -39,8 +39,7 @@ mut _tfilter := ""
 mut _tskip := ""
 mut _tafter := ""
 mut _tafter_owned := false
-mut _tfatal := ""
-mut _tfatal_owned := false
+mut _tkept := Vector {} as Vector<str>
 mut _bn := 0 as i64
 mut _bi := 0 as i64
 mut _bstart := 0 as i64
@@ -50,6 +49,7 @@ mut _tsuite := 0 as i64
 mut _tskips := 0
 mut _tline := 0
 mut _tat := 0
+mut _tat_file := ""
 mut _tskipped := false
 mut _tskip_reason := ""
 mut _tthrown := 0
@@ -58,6 +58,7 @@ mut _tcleanups := Vector {} as Vector<func ()>
 mut _ttemps := Vector {} as Vector<str>
 mut _ttemp_n := 0
 mut _texpect_line := -1
+mut _texpect_file := ""
 mut _bgoal := 100000000 as i64
 mut _lon := false
 mut _ldone := false
@@ -80,7 +81,8 @@ func where_at(): str:
     end
     line := _tat > 0 ? _tat : _tline
     if line > 0:
-        ret _tfile + ":" + conv.FormatInt(line as i64) + ": "
+        shown := str.Len(_tat_file) > 0 and _tat > 0 ? _tat_file : _tfile
+        ret shown + ":" + conv.FormatInt(line as i64) + ": "
     end
     ret _tfile + ": "
 end
@@ -142,17 +144,19 @@ func record(cond: bool, msg: str):
     end
 end
 
-func report_at(msg: str, line: int):
+func report_at(msg: str, line: int, file: str):
     _tat = line
+    _tat_file = file
     report(msg)
     _tat = 0
+    _tat_file = ""
 end
 
-func record_at(cond: bool, msg: str, line: int):
+func record_at(cond: bool, msg: str, line: int, file: str):
     if cond:
         _tpass++
     else:
-        report_at(msg, line)
+        report_at(msg, line, file)
     end
 end
 
@@ -164,23 +168,19 @@ func control_err(e: Error): bool:
 end
 
 func err_text(e: Error): str:
-    mut text := e.message
     if str.Len(e.context) > 0:
-        text = e.context + ": " + text
+        ret e.context + ": " + e.message
     end
-    if str.Len(text) == 0:
-        text = e.code
+    if str.Len(e.message) == 0:
+        ret str.Clone(e.code)
     end
-    ret text
+    ret str.Clone(e.message)
 end
 
-func keep_fatal(head: str, text: str): str:
-    if _tfatal_owned:
-        mem.Free(_tfatal as void*)
-    end
-    _tfatal = head + text
-    _tfatal_owned = true
-    ret _tfatal
+func keep_text(head: str, text: str): str:
+    kept := head + text
+    _tkept.Push(kept)
+    ret kept
 end
 
 func drop_after():
@@ -191,40 +191,35 @@ func drop_after():
     _tafter_owned = false
 end
 
-func hex_digit(n: int): str:
-    ret str.Substr("0123456789abcdef", n, 1)
+func hex_code(n: int): int:
+    ret n < 10 ? 48 + n : 87 + n
 end
 
 func quote(s: str): str:
     mut b := str.NewBuilder()
     defer str.BufFree(b)
-    str.BufAppend(b, "\"")
-    n := str.Len(s)
-    mut start := 0
-    repeat n in i:
+    str.BufAppendChar(b, 34)
+    repeat str.Len(s) in i:
         c := s[i] as int
-        mut esc := ""
         if c == 34:
-            esc = "\\\""
+            str.BufAppend(b, "\\\"")
         else c == 92:
-            esc = "\\\\"
+            str.BufAppend(b, "\\\\")
         else c == 10:
-            esc = "\\n"
+            str.BufAppend(b, "\\n")
         else c == 13:
-            esc = "\\r"
+            str.BufAppend(b, "\\r")
         else c == 9:
-            esc = "\\t"
+            str.BufAppend(b, "\\t")
         else c < 32 or c == 127:
-            esc = "\\x" + hex_digit(c / 16) + hex_digit(c % 16)
-        end
-        if str.Len(esc) > 0:
-            str.BufAppend(b, str.Substr(s, start, i - start))
-            str.BufAppend(b, esc)
-            start = i + 1
+            str.BufAppend(b, "\\x")
+            str.BufAppendChar(b, hex_code(c / 16))
+            str.BufAppendChar(b, hex_code(c % 16))
+        else:
+            str.BufAppendChar(b, c)
         end
     end
-    str.BufAppend(b, str.Substr(s, start, n - start))
-    str.BufAppend(b, "\"")
+    str.BufAppendChar(b, 34)
     ret str.BufStr(b)
 end
 
@@ -246,13 +241,13 @@ func show_value(s: str): str:
     ret plain_value(s) ? s : quote(s)
 end
 
-func fail_label(msg: str, text: str, line: int):
+func fail_label(msg: str, text: str, line: int, file: str):
     if str.Len(msg) == 0:
-        report_at(text, line)
+        report_at(text, line, file)
         ret
     end
     full := msg + ": " + text
-    report_at(full, line)
+    report_at(full, line, file)
 end
 
 func line_diff(head: str, got: str, want: str): str:
@@ -377,6 +372,20 @@ func golden_path(name: str): str:
     ret dir + "/testdata/" + name + ".golden"
 end
 
+func golden_name_ok(name: str): bool:
+    if str.Len(name) == 0 or str.StartsWith(name, "/") or str.Contains(name, "\\") or str.Contains(name, ":"):
+        ret false
+    end
+    parts := str.Split(name, "/")
+    defer drop_strs(parts)
+    each part in parts:
+        if str.Equals(part, ".."):
+            ret false
+        end
+    end
+    ret true
+end
+
 func filter_part(depth: int): str:
     if not str.Contains(_tfilter, "/"):
         ret str.Clone(depth == 0 ? _tfilter : "")
@@ -451,21 +460,21 @@ func tc_escape(s: str): str:
     ret str.Replace(out, "]", "|]")
 end
 
-func fail_cmp(msg: str, a: str, op: str, b: str, line: int):
-    fail_label(msg, "expected " + show_value(a) + " " + op + " " + show_value(b), line)
+func fail_cmp(msg: str, a: str, op: str, b: str, line: int, file: str):
+    fail_label(msg, "expected " + show_value(a) + " " + op + " " + show_value(b), line, file)
 end
 
-func fail_index(msg: str, at: int, g: str, w: str, lens: str, line: int):
+func fail_index(msg: str, at: int, g: str, w: str, lens: str, line: int, file: str):
     fail_label(
         msg,
         "vectors differ at index " + conv.FormatInt(at as i64) + ": got " + show_value(g) + " want " +
             show_value(w) + lens,
-        line
+        line, file
     )
 end
 
-func fail_pair(label: str, got: str, want: str, line: int):
-    report_at(label + got + " want " + want, line)
+func fail_pair(label: str, got: str, want: str, line: int, file: str):
+    report_at(label + got + " want " + want, line, file)
 end
 
 func dur_text(nanos: i64): str:
@@ -493,181 +502,202 @@ end
 @en "Assert"
 @fa "ادعا"
 @caller_line "line"
-pub func Assert(cond: bool, line: int = 0): record_at(cond, "assertion failed", line) end
+@caller_file "file"
+pub func Assert(cond: bool, line: int = 0, file: str = ""): record_at(cond, "assertion failed", line, file) end
 
 @en "AssertMsg"
 @fa "ادعا با پیام"
 @caller_line "line"
-pub func AssertMsg(cond: bool, msg: str, line: int = 0): record_at(cond, msg, line) end
+@caller_file "file"
+pub func AssertMsg(cond: bool, msg: str, line: int = 0, file: str = ""): record_at(cond, msg, line, file) end
 
 @en "AssertTrue"
 @fa "ادعای درستی"
 @caller_line "line"
-pub func AssertTrue(cond: bool, line: int = 0): record_at(cond, "expected true", line) end
+@caller_file "file"
+pub func AssertTrue(cond: bool, line: int = 0, file: str = ""): record_at(cond, "expected true", line, file) end
 
 @en "AssertFalse"
 @fa "ادعای نادرستی"
 @caller_line "line"
-pub func AssertFalse(cond: bool, line: int = 0): record_at(cond == false, "expected false", line) end
+@caller_file "file"
+pub func AssertFalse(cond: bool, line: int = 0, file: str = ""): record_at(cond == false, "expected false", line, file) end
 
 @en "AssertEqInt"
 @fa "ادعای برابری عدد"
 @caller_line "line"
-pub func AssertEqInt(got: int, want: int, line: int = 0):
+@caller_file "file"
+pub func AssertEqInt(got: int, want: int, line: int = 0, file: str = ""):
     if got == want:
         _tpass++
         ret
     end
-    fail_pair("ints differ: got ", conv.FormatInt(got as i64), conv.FormatInt(want as i64), line)
+    fail_pair("ints differ: got ", conv.FormatInt(got as i64), conv.FormatInt(want as i64), line, file)
 end
 
 @en "AssertEqInt64"
 @fa "ادعای برابری عدد۶۴"
 @caller_line "line"
-pub func AssertEqInt64(got: i64, want: i64, line: int = 0):
+@caller_file "file"
+pub func AssertEqInt64(got: i64, want: i64, line: int = 0, file: str = ""):
     if got == want:
         _tpass++
         ret
     end
-    fail_pair("ints differ: got ", conv.FormatInt(got), conv.FormatInt(want), line)
+    fail_pair("ints differ: got ", conv.FormatInt(got), conv.FormatInt(want), line, file)
 end
 
 @en "AssertEqFloat"
 @fa "ادعای برابری اعشار"
 @caller_line "line"
-pub func AssertEqFloat(got: f64, want: f64, eps: f64, line: int = 0):
+@caller_file "file"
+pub func AssertEqFloat(got: f64, want: f64, eps: f64, line: int = 0, file: str = ""):
     mut diff := got - want
     if diff < 0.0: diff = -diff end
     if diff <= eps:
         _tpass++
         ret
     end
-    fail_pair("floats differ: got ", conv.FormatFloat(got), conv.FormatFloat(want), line)
+    fail_pair("floats differ: got ", conv.FormatFloat(got), conv.FormatFloat(want), line, file)
 end
 
 @en "AssertContains"
 @fa "ادعای شامل بودن"
 @caller_line "line"
-pub func AssertContains(hay: str, needle: str, line: int = 0):
+@caller_file "file"
+pub func AssertContains(hay: str, needle: str, line: int = 0, file: str = ""):
     if hay.Find(needle) >= 0:
         _tpass++
         ret
     end
-    fail_pair("string does not contain: got ", quote(hay), quote(needle), line)
+    fail_pair("string does not contain: got ", quote(hay), quote(needle), line, file)
 end
 
 @en "AssertEqStr"
 @fa "ادعای برابری رشته"
 @caller_line "line"
-pub func AssertEqStr(got: str, want: str, line: int = 0):
+@caller_file "file"
+pub func AssertEqStr(got: str, want: str, line: int = 0, file: str = ""):
     if got == want:
         _tpass++
         ret
     end
-    report_at(strings_differ(got, want), line)
+    report_at(strings_differ(got, want), line, file)
 end
 
 @en "AssertEqBool"
 @fa "ادعای برابری منطقی"
 @caller_line "line"
-pub func AssertEqBool(got: bool, want: bool, line: int = 0):
-    record_at(got == want, "bools differ", line)
+@caller_file "file"
+pub func AssertEqBool(got: bool, want: bool, line: int = 0, file: str = ""):
+    record_at(got == want, "bools differ", line, file)
 end
 
 @en "AssertNeInt"
 @fa "ادعای نابرابری عدد"
 @caller_line "line"
-pub func AssertNeInt(a: int, b: int, line: int = 0):
-    record_at(a != b, "ints unexpectedly equal", line)
+@caller_file "file"
+pub func AssertNeInt(a: int, b: int, line: int = 0, file: str = ""):
+    record_at(a != b, "ints unexpectedly equal", line, file)
 end
 
 @en "AssertNeStr"
 @fa "ادعای نابرابری رشته"
 @caller_line "line"
-pub func AssertNeStr(a: str, b: str, line: int = 0):
-    record_at((a == b) == false, "strings unexpectedly equal", line)
+@caller_file "file"
+pub func AssertNeStr(a: str, b: str, line: int = 0, file: str = ""):
+    record_at((a == b) == false, "strings unexpectedly equal", line, file)
 end
 
 @en "AssertNil"
 @fa "ادعای خالی بودن"
 @caller_line "line"
-pub func AssertNil(p: void*, line: int = 0): record_at(p == null, "expected nil", line) end
+@caller_file "file"
+pub func AssertNil(p: void*, line: int = 0, file: str = ""): record_at(p == null, "expected nil", line, file) end
 
 @en "AssertNotNil"
 @fa "ادعای خالی نبودن"
 @caller_line "line"
-pub func AssertNotNil(p: void*, line: int = 0): record_at((p == null) == false, "expected non-nil", line) end
+@caller_file "file"
+pub func AssertNotNil(p: void*, line: int = 0, file: str = ""): record_at((p == null) == false, "expected non-nil", line, file) end
 
 @en "AssertEq"
 @fa "ادعای برابری"
 @caller_line "line"
-pub func AssertEq<T: Equatable>(got: T, want: T, msg: str = "", line: int = 0):
+@caller_file "file"
+pub func AssertEq<T: Equatable>(got: T, want: T, msg: str = "", line: int = 0, file: str = ""):
     if got == want:
         _tpass++
         ret
     end
-    fail_label(msg, values_differ("values differ", "${{got}}", "${{want}}"), line)
+    fail_label(msg, values_differ("values differ", "${{got}}", "${{want}}"), line, file)
 end
 
 @en "AssertNe"
 @fa "ادعای نابرابری"
 @caller_line "line"
-pub func AssertNe<T: Equatable>(got: T, other: T, msg: str = "", line: int = 0):
+@caller_file "file"
+pub func AssertNe<T: Equatable>(got: T, other: T, msg: str = "", line: int = 0, file: str = ""):
     if got != other:
         _tpass++
         ret
     end
-    fail_label(msg, "values are equal: " + show_value("${{got}}"), line)
+    fail_label(msg, "values are equal: " + show_value("${{got}}"), line, file)
 end
 
 @en "AssertLt"
 @fa "ادعای کمتر بودن"
 @caller_line "line"
-pub func AssertLt<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0):
+@caller_file "file"
+pub func AssertLt<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0, file: str = ""):
     if a < b:
         _tpass++
         ret
     end
-    fail_cmp(msg, "${{a}}", "<", "${{b}}", line)
+    fail_cmp(msg, "${{a}}", "<", "${{b}}", line, file)
 end
 
 @en "AssertLe"
 @fa "ادعای بیشتر نبودن"
 @caller_line "line"
-pub func AssertLe<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0):
+@caller_file "file"
+pub func AssertLe<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0, file: str = ""):
     if a <= b:
         _tpass++
         ret
     end
-    fail_cmp(msg, "${{a}}", "<=", "${{b}}", line)
+    fail_cmp(msg, "${{a}}", "<=", "${{b}}", line, file)
 end
 
 @en "AssertGt"
 @fa "ادعای بیشتر بودن"
 @caller_line "line"
-pub func AssertGt<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0):
+@caller_file "file"
+pub func AssertGt<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0, file: str = ""):
     if a > b:
         _tpass++
         ret
     end
-    fail_cmp(msg, "${{a}}", ">", "${{b}}", line)
+    fail_cmp(msg, "${{a}}", ">", "${{b}}", line, file)
 end
 
 @en "AssertGe"
 @fa "ادعای کمتر نبودن"
 @caller_line "line"
-pub func AssertGe<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0):
+@caller_file "file"
+pub func AssertGe<T: Ordered>(a: T, b: T, msg: str = "", line: int = 0, file: str = ""):
     if a >= b:
         _tpass++
         ret
     end
-    fail_cmp(msg, "${{a}}", ">=", "${{b}}", line)
+    fail_cmp(msg, "${{a}}", ">=", "${{b}}", line, file)
 end
 
 @en "AssertNear"
 @fa "ادعای نزدیکی"
 @caller_line "line"
-pub func AssertNear(got: f64, want: f64, tol: f64, msg: str = "", line: int = 0):
+@caller_file "file"
+pub func AssertNear(got: f64, want: f64, tol: f64, msg: str = "", line: int = 0, file: str = ""):
     mut ok := false
     if got != got or want != want:
         ok = got != got and want != want
@@ -689,14 +719,15 @@ pub func AssertNear(got: f64, want: f64, tol: f64, msg: str = "", line: int = 0)
         msg,
         "floats not near: got " + conv.FormatFloat(got) + " want " + conv.FormatFloat(want) +
             " (tolerance " + conv.FormatFloat(tol) + ")",
-        line
+        line, file
     )
 end
 
 @en "AssertEqVector"
 @fa "ادعای برابری وکتور"
 @caller_line "line"
-pub func AssertEqVector<T: Equatable>(got: Vector<T>, want: Vector<T>, msg: str = "", line: int = 0):
+@caller_file "file"
+pub func AssertEqVector<T: Equatable>(got: Vector<T>, want: Vector<T>, msg: str = "", line: int = 0, file: str = ""):
     gn := got.Len()
     wn := want.Len()
     mut at := 0
@@ -711,16 +742,17 @@ pub func AssertEqVector<T: Equatable>(got: Vector<T>, want: Vector<T>, msg: str 
     if at < gn and at < wn:
         g := got.Get(at)
         w := want.Get(at)
-        fail_index(msg, at, "${{g}}", "${{w}}", lens, line)
+        fail_index(msg, at, "${{g}}", "${{w}}", lens, line, file)
         ret
     end
-    fail_label(msg, "vectors differ in length" + lens, line)
+    fail_label(msg, "vectors differ in length" + lens, line, file)
 end
 
 @en "AssertLen"
 @fa "ادعای تعداد عضوها"
 @caller_line "line"
-pub func AssertLen<T>(v: Vector<T>, n: int, msg: str = "", line: int = 0):
+@caller_file "file"
+pub func AssertLen<T>(v: Vector<T>, n: int, msg: str = "", line: int = 0, file: str = ""):
     if v.Len() == n:
         _tpass++
         ret
@@ -729,41 +761,44 @@ pub func AssertLen<T>(v: Vector<T>, n: int, msg: str = "", line: int = 0):
         msg,
         "length differs: got " + conv.FormatInt(v.Len() as i64) + " want " +
             conv.FormatInt(n as i64),
-        line
+        line, file
     )
 end
 
 @en "AssertStartsWith"
 @fa "ادعای شروع شدن با"
 @caller_line "line"
-pub func AssertStartsWith(s: str, prefix: str, msg: str = "", line: int = 0):
+@caller_file "file"
+pub func AssertStartsWith(s: str, prefix: str, msg: str = "", line: int = 0, file: str = ""):
     if str.StartsWith(s, prefix):
         _tpass++
         ret
     end
-    fail_label(msg, "string does not start with " + quote(prefix) + ": got " + quote(s), line)
+    fail_label(msg, "string does not start with " + quote(prefix) + ": got " + quote(s), line, file)
 end
 
 @en "AssertEndsWith"
 @fa "ادعای ختم شدن با"
 @caller_line "line"
-pub func AssertEndsWith(s: str, suffix: str, msg: str = "", line: int = 0):
+@caller_file "file"
+pub func AssertEndsWith(s: str, suffix: str, msg: str = "", line: int = 0, file: str = ""):
     if str.EndsWith(s, suffix):
         _tpass++
         ret
     end
-    fail_label(msg, "string does not end with " + quote(suffix) + ": got " + quote(s), line)
+    fail_label(msg, "string does not end with " + quote(suffix) + ": got " + quote(s), line, file)
 end
 
 @en "AssertNotContains"
 @fa "ادعای شامل نبودن"
 @caller_line "line"
-pub func AssertNotContains(hay: str, needle: str, msg: str = "", line: int = 0):
+@caller_file "file"
+pub func AssertNotContains(hay: str, needle: str, msg: str = "", line: int = 0, file: str = ""):
     if hay.Find(needle) < 0:
         _tpass++
         ret
     end
-    fail_label(msg, "string contains " + quote(needle) + ": got " + quote(hay), line)
+    fail_label(msg, "string contains " + quote(needle) + ": got " + quote(hay), line, file)
 end
 
 @en "Loop"
@@ -813,7 +848,12 @@ end
 @en "AssertGolden"
 @fa "ادعای خروجی مرجع"
 @caller_line "line"
-pub func AssertGolden(name: str, got: str, line: int = 0):
+@caller_file "file"
+pub func AssertGolden(name: str, got: str, line: int = 0, file: str = ""):
+    if not golden_name_ok(name):
+        report_at("golden name " + quote(name) + " must be a relative path inside testdata/", line, file)
+        ret
+    end
     path := golden_path(name)
     if str.Equals(os.Env("SALAM_TEST_UPDATE"), "1"):
         mut cut := 0
@@ -826,12 +866,12 @@ pub func AssertGolden(name: str, got: str, line: int = 0):
         if os.WriteFile(path, got) >= 0:
             _tpass++
         else:
-            report_at("golden " + path + ": cannot write the file", line)
+            report_at("golden " + path + ": cannot write the file", line, file)
         end
         ret
     end
     if not os.Exists(path):
-        report_at("golden " + path + " is missing; run salam test --update to create it", line)
+        report_at("golden " + path + " is missing; run salam test --update to create it", line, file)
         ret
     end
     want := os.ReadFile(path)
@@ -841,35 +881,37 @@ pub func AssertGolden(name: str, got: str, line: int = 0):
         ret
     end
     if str.Contains(got, "\n") or str.Contains(want, "\n"):
-        report_at(line_diff("golden " + path + " differs", got, want), line)
+        report_at(line_diff("golden " + path + " differs", got, want), line, file)
         ret
     end
-    report_at("golden " + path + " differs: got " + quote(got) + " want " + quote(want), line)
+    report_at("golden " + path + " differs: got " + quote(got) + " want " + quote(want), line, file)
 end
 
 @en "Fail"
 @fa "ثبت شکست"
 @caller_line "line"
-pub func Fail(msg: str, line: int = 0):
-    report_at(msg, line)
+@caller_file "file"
+pub func Fail(msg: str, line: int = 0, file: str = ""):
+    report_at(msg, line, file)
 end
 
 @en "Fatal"
 @fa "شکست قطعی"
 @caller_line "line"
-pub func Fatal(msg: str, line: int = 0) throw:
-    report_at(msg, line)
+@caller_file "file"
+pub func Fatal(msg: str, line: int = 0, file: str = "") throw:
+    report_at(msg, line, file)
     _tthrown = 1
-    throw Error { code = _T_FATAL, message = keep_fatal("", msg) }
+    throw Error { code = _T_FATAL, message = keep_text("", msg) }
 end
 
 @en "Skip"
 @fa "رد کردن آزمون"
 pub func Skip(reason: str) throw:
     _tskipped = true
-    _tskip_reason = reason
+    _tskip_reason = keep_text("", reason)
     _tthrown = 2
-    throw Error { code = _T_SKIP, message = keep_fatal("skipped: ", reason) }
+    throw Error { code = _T_SKIP, message = keep_text("skipped: ", reason) }
 end
 
 @en "Skipped"
@@ -883,8 +925,10 @@ pub func SkipReason(): str: ret _tskip_reason end
 @en "ExpectPanic"
 @fa "انتظار خطای مرگبار"
 @caller_line "line"
-pub func ExpectPanic(line: int = 0):
+@caller_file "file"
+pub func ExpectPanic(line: int = 0, file: str = ""):
     _texpect_line = line
+    _texpect_file = file
     if _tformat == 1:
         println "##teamcity[message text='expect panic']"
     else:
@@ -899,13 +943,16 @@ pub func FailErr(e: Error):
     if control_err(e):
         ret
     end
-    report("unexpected error: " + err_text(e))
+    text := err_text(e)
+    report("unexpected error: " + text)
+    mem.Free(text as void*)
 end
 
 @en "AssertThrows"
 @fa "ادعای بروز خطا"
 @caller_line "line"
-pub func AssertThrows(fn: func () throw, msg: str = "", line: int = 0):
+@caller_file "file"
+pub func AssertThrows(fn: func () throw, msg: str = "", line: int = 0, file: str = ""):
     try:
         fn()
     catch e:
@@ -914,13 +961,14 @@ pub func AssertThrows(fn: func () throw, msg: str = "", line: int = 0):
         end
         ret
     end
-    fail_label(msg, "expected an error, none was thrown", line)
+    fail_label(msg, "expected an error, none was thrown", line, file)
 end
 
 @en "AssertThrowsCode"
 @fa "ادعای بروز خطا با کد"
 @caller_line "line"
-pub func AssertThrowsCode(fn: func () throw, code: str, msg: str = "", line: int = 0):
+@caller_file "file"
+pub func AssertThrowsCode(fn: func () throw, code: str, msg: str = "", line: int = 0, file: str = ""):
     try:
         fn()
     catch e:
@@ -930,22 +978,25 @@ pub func AssertThrowsCode(fn: func () throw, code: str, msg: str = "", line: int
         if e.code == code:
             _tpass++
         else:
-            fail_label(msg, "error code differs: got " + quote(e.code) + " want " + quote(code), line)
+            fail_label(msg, "error code differs: got " + quote(e.code) + " want " + quote(code), line, file)
         end
         ret
     end
-    fail_label(msg, "expected an error with code " + quote(code) + ", none was thrown", line)
+    fail_label(msg, "expected an error with code " + quote(code) + ", none was thrown", line, file)
 end
 
 @en "AssertNoThrow"
 @fa "ادعای نبود خطا"
 @caller_line "line"
-pub func AssertNoThrow(fn: func () throw, msg: str = "", line: int = 0):
+@caller_file "file"
+pub func AssertNoThrow(fn: func () throw, msg: str = "", line: int = 0, file: str = ""):
     try:
         fn()
     catch e:
         if not control_err(e):
-            fail_label(msg, "unexpected error: " + err_text(e), line)
+            text := err_text(e)
+            fail_label(msg, "unexpected error: " + text, line, file)
+            mem.Free(text as void*)
         end
         ret
     end
@@ -955,45 +1006,49 @@ end
 @en "RequireTrue"
 @fa "الزام درستی"
 @caller_line "line"
-pub func RequireTrue(cond: bool, line: int = 0) throw:
+@caller_file "file"
+pub func RequireTrue(cond: bool, line: int = 0, file: str = "") throw:
     if cond:
         _tpass++
         ret
     end
-    try Fatal("expected true", line)
+    try Fatal("expected true", line, file)
 end
 
 @en "RequireFalse"
 @fa "الزام نادرستی"
 @caller_line "line"
-pub func RequireFalse(cond: bool, line: int = 0) throw:
+@caller_file "file"
+pub func RequireFalse(cond: bool, line: int = 0, file: str = "") throw:
     if not cond:
         _tpass++
         ret
     end
-    try Fatal("expected false", line)
+    try Fatal("expected false", line, file)
 end
 
 @en "RequireEq"
 @fa "الزام برابری"
 @caller_line "line"
-pub func RequireEq<T: Equatable>(got: T, want: T, line: int = 0) throw:
+@caller_file "file"
+pub func RequireEq<T: Equatable>(got: T, want: T, line: int = 0, file: str = "") throw:
     if got == want:
         _tpass++
         ret
     end
-    try Fatal(values_differ("values differ", "${{got}}", "${{want}}"), line)
+    try Fatal(values_differ("values differ", "${{got}}", "${{want}}"), line, file)
 end
 
 @en "RequireNe"
 @fa "الزام نابرابری"
 @caller_line "line"
-pub func RequireNe<T: Equatable>(got: T, other: T, line: int = 0) throw:
+@caller_file "file"
+pub func RequireNe<T: Equatable>(got: T, other: T, line: int = 0, file: str = "") throw:
     if got != other:
         _tpass++
         ret
     end
-    try Fatal("values are equal: " + show_value("${{got}}"), line)
+    try Fatal("values are equal: " + show_value("${{got}}"), line, file)
 end
 
 @en "Log"
@@ -1205,7 +1260,8 @@ pub func End():
     if _texpect_line >= 0:
         at := _texpect_line
         _texpect_line = -1
-        report_at("expected a panic", at)
+        report_at("expected a panic", at, _texpect_file)
+        _texpect_file = ""
     end
     ns := time.MonoNanos() - _tstart
     _tcount++
@@ -1324,16 +1380,24 @@ end
 @en "CoverDump"
 @fa "ذخیره پوشش"
 pub func CoverDump(path: str):
-    mut text := ""
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
     if os.Exists(path):
-        text = os.ReadFile(path)
+        old := os.ReadFile(path)
+        str.BufAppend(b, old)
+        mem.Free(old as void*)
     end
     repeat _cov.Len() in i:
         if _cov.Get(i) > 0:
-            text = text + conv.FormatInt(i as i64) + " " + conv.FormatInt(_cov.Get(i) as i64) + "\n"
+            str.BufAppendInt(b, i as i64)
+            str.BufAppend(b, " ")
+            str.BufAppendInt(b, _cov.Get(i) as i64)
+            str.BufAppend(b, "\n")
         end
     end
+    text := str.BufStr(b)
     _w := os.WriteFile(path, text)
+    mem.Free(text as void*)
 end
 
 @en "BenchSkipped"

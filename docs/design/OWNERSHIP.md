@@ -461,8 +461,8 @@ whose summary says `elemf`) and that is never freed or handed on is reported as
 W344 ("is never freed or handed on"). When the compiler can free only the
 backing array because a piece is handed out (`parts := str.Split(line, ",")`
 then `ret parts.Get(0)`), it frees that array and warns that the other pieces
-leak. Both are warnings in every mode, not errors, and both skip `std/` and
-`compiler/`. To keep a leak on purpose, put `@leak "reason"` (Persian `@نشت`)
+leak. Both are errors (E345) in the default ownership mode and warnings (W344)
+under `--ownership=warn`, and both skip `std/` and `compiler/`. To keep a leak on purpose, put `@leak "reason"` (Persian `@نشت`)
 before the function: the leak checks and these two reports skip it. Copying the
 piece you keep with `str.Clone` and calling `FreeAll()` on the container is the
 fix that frees everything.

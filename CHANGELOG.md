@@ -114,6 +114,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The route name tests carry their `build` route in git again, so they pass in a fresh checkout.
+
 - The pull request labeler gives `source-code` to `.salam` files too, so a change that only touches the compiler or std is labelled. The labeler workflows stay switched off in the repository settings. Part of #4919.
 - The sandbox image workflow skips the deploy, as the Workers deploy does, when Cloudflare says Containers is not enabled for the account, instead of failing. Part of #1519.
 - Hook revisions are current: typos 1.53.0, biome 2.6.10, shfmt 3.15.0-1, check-jsonschema 0.40.0 and zizmor 1.33.1, so the hook update check passes.

@@ -1,7 +1,9 @@
 /* midi: ports through CoreMIDI (see docs/design/DEVICE_APIS.md). Received bytes
  * wait here as "id \x1f seconds \x1f hex" records, and one SALAM_EV_DEVICE is
- * posted until the app reads them. build-ios-app.sh sets SALAM_HOST_MIDI and
- * links CoreMIDI when the app calls these functions. */
+ * posted until the app reads them. The app tool sets SALAM_HOST_MIDI and links
+ * CoreMIDI when the app calls these functions. */
+
+#include "salam_host_ios.h"
 
 #if SALAM_HOST_MIDI
 #import <CoreMIDI/CoreMIDI.h>

@@ -87,6 +87,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Casting the address of a function to a `func` type (`&name as func (int) int`) is E023 now. It compiled before, and calling the value crashed on the c, llvm and native backends. Use a lambda that calls the function, or cast to `extern func (...)` for a C callback.
 - A `str` passed by reference to a private function that assigns it on some paths only, or that reads the old text first, is freed: before, the old text leaked each time the function replaced it. The function and all of its callers are rewritten together, and only when every call is known and passes a plain local variable. Part of #4453.
 - Passing a `Vector` or `HashMap` to a method of a `dyn` value that grows it is seen by the ownership check: a `.Ref()` pointer, a copy or an element bound to a name that is used after the call is E258. When every implementation only reads the container, passing it by value no longer counts as moving it, which was a false E259. Part of #5391.
 - A string passed to a `dyn` method named like a C library function (`rename`, `open`, `remove`, `stat` and others) was freed by the caller even when the method kept it, so the kept text was overwritten later. Such a call is treated like any other `dyn` call now.

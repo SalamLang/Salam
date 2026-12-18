@@ -505,6 +505,17 @@ if [ "$CAMERA" = 1 ] || [ "$MEDIA" = 1 ]; then
     HOST_LIBS="$HOST_LIBS -framework CoreMedia -framework CoreVideo"
     HOST_FWS="$HOST_FWS CoreMedia CoreVideo"
 fi
+SPEECH=0
+for call in info control speak listen text; do
+    if uses_host_call "salam_host_speech_$call"; then
+        SPEECH=1
+    fi
+done
+if [ "$SPEECH" = 1 ]; then
+    HOST_DEFS="$HOST_DEFS -DSALAM_HOST_SPEECH=1"
+    HOST_LIBS="$HOST_LIBS -framework Speech"
+    HOST_FWS="$HOST_FWS Speech"
+fi
 FILES=0
 for call in open save gallery; do
     if uses_host_call "salam_host_files_$call"; then
@@ -587,6 +598,10 @@ add_category() {
 }
 if uses_host_call salam_host_audio_capture_start; then
     add_usage NSMicrophoneUsageDescription "$NAME uses the microphone."
+fi
+if uses_host_call salam_host_speech_listen; then
+    add_usage NSMicrophoneUsageDescription "$NAME listens to what you say and turns it into text."
+    add_usage NSSpeechRecognitionUsageDescription "$NAME turns what you say into text."
 fi
 if uses_host_call salam_host_auth_request; then
     add_usage NSFaceIDUsageDescription "$NAME uses Face ID to confirm it is you."

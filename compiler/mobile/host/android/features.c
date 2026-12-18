@@ -8,3 +8,4 @@
 #include "feature_location.c"
 #include "feature_media.c"
 #include "feature_sensor.c"
+#include "feature_speech.c"

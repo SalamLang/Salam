@@ -1,0 +1,116 @@
+import env
+import fs
+import fs.dir
+import gui.clipboard
+import io
+import os
+import str
+import time
+
+func check(name: str, got: str, want: str):
+    if got != want:
+        println "wrong", name
+        println "  got ", got
+        println "  want", want
+    end
+end
+
+func yes(value: bool): str:
+    ret value ? "yes" : "no"
+end
+
+func stub(folder: str, name: str, body: str):
+    path := folder + "/bin/" + name
+    log := "{ printf '%s' " + name + "; for a in \"$@\"; do printf ' [%s]' \"$a\"; done; echo; } >> '" + folder + "/log'\n"
+    _n := io.WriteFile(path, "#!/bin/sh\n" + log + body + "\n")
+    _c := fs.Chmod(path, 493)
+end
+
+func calls(folder: str): str:
+    mut tries := 0
+    until not io.ReadFile(folder + "/log").EndsWith("\n") and tries < 250:
+        time.Sleep(20)
+        tries++
+    end
+    text := io.ReadFile(folder + "/log").Trim()
+    _r := os.Remove(folder + "/log")
+    ret text
+end
+
+func test_wayland(folder: str):
+    check("none", yes(clipboard.IsSupported()) + clipboard.GetText() + yes(clipboard.SetText("x")), "nono")
+    check("why", yes(clipboard.LastError().Len() > 0), "yes")
+    _w := env.Set("WAYLAND_DISPLAY", "wayland-9")
+    stub(folder, "wl-copy", "/bin/cat > '" + folder + "/store'")
+    stub(folder, "wl-paste", "[ -f '" + folder + "/store' ] && /bin/cat '" + folder + "/store'")
+    check("backend", clipboard.Backend() + clipboard.SessionKind() + yes(clipboard.HasDisplaySession()), "wayland-wl-clipboardwaylandyes")
+    text := "a 'b' \"c\"; $(touch bad)\nسلام"
+    check("set", yes(clipboard.SetText(text)), "yes")
+    check("set call", calls(folder), "wl-copy")
+    check("get", clipboard.GetText(), text)
+    check("get call", calls(folder), "wl-paste [--no-newline]")
+    check("has", yes(clipboard.HasText() and clipboard.SupportsText() and clipboard.IsSupported()), "yes")
+    check("copy", yes(clipboard.CopyText("one")) + clipboard.PasteText(), "yesone")
+    before := clipboard.Snapshot()
+    check("same", yes(clipboard.HasChangedSince(before)), "no")
+    _p := clipboard.PollChanged()
+    _c := clipboard.SetText("three")
+    check("changed", yes(clipboard.HasChangedSince(before)) + yes(clipboard.PollChanged()), "yesyes")
+    _rest := calls(folder)
+    check("html", yes(clipboard.SetHTML("<b>x</b>")), "yes")
+    check("html call", calls(folder), "wl-copy [--type] [text/html]")
+    check("html back", clipboard.GetHTML() + yes(clipboard.HasHTML()), "<b>x</b>yes")
+    check("rich", yes(clipboard.SetRichText("<i>y</i>", "y")) + clipboard.GetRichText(), "yes<i>y</i>")
+    check("html support", yes(clipboard.SupportsHTML() and clipboard.CanReadHTML() and clipboard.CanWriteHTML()), "yes")
+    _more := calls(folder)
+    mime := "image/png; touch bad $(touch bad)"
+    check("image", yes(clipboard.SetImageBytes("PNG", mime)), "yes")
+    check("image call", calls(folder), "wl-copy [--type] [" + mime + "]")
+    check("image back", clipboard.GetImageBytes(), "PNG")
+    check("image back call", calls(folder), "wl-paste [--type] [image/png]")
+    check("image support", yes(clipboard.SupportsImages() and clipboard.CanReadImage() and clipboard.CanWriteImage()), "yes")
+    picture := folder + "/a b.png"
+    _n := io.WriteFile(picture, "PNG")
+    check("picture", yes(clipboard.SetImagePath(picture) and clipboard.SetImageFromPath(picture)), "yes")
+    check("picture path", clipboard.GetImagePath(), picture)
+    check("picture hint", clipboard.GetImageAsPathHint(), picture)
+    check("status", yes(clipboard.CapabilityStatus().Len() > 0 and clipboard.HasImage()), "yes")
+    check("clear", yes(clipboard.Clear()), "yes")
+    _last := calls(folder)
+end
+
+func test_x11(folder: str):
+    _w := env.Unset("WAYLAND_DISPLAY")
+    _d := env.Set("DISPLAY", ":9")
+    stub(folder, "xclip", "[ \"$5\" = '-i' ] || /bin/cat > '" + folder + "/store'")
+    check("x backend", clipboard.Backend(), "x11-xclip")
+    check("x set", yes(clipboard.SetText("a;b")), "yes")
+    check("x call", calls(folder), "xclip [-selection] [clipboard]")
+    check("x image", yes(clipboard.SetImageBytes("PNG", "image/a b;c")), "yes")
+    line := calls(folder)
+    check("x image call", yes(line.StartsWith("xclip [-selection] [clipboard] [-t] [image/a b;c] [-i] [" + os.TempDir())), "yes")
+    check("no command ran", yes(os.Exists("bad") or os.Exists(folder + "/bad")), "no")
+end
+
+func main:
+    if SALAM_OS_LINUX:
+        folder := os.RealPath(os.TempDir()) + "/salam-clipboard-" + str.FromInt(os.Pid() as i64)
+        _bin := os.MkdirAll(folder + "/bin")
+        each name in ["DISPLAY", "WAYLAND_DISPLAY", "PREFIX"]:
+            _u := env.Unset(name)
+        end
+        real := env.Get("PATH")
+        set := env.Set("PATH", folder + "/bin")
+        _h := env.Set("HOME", folder)
+        if not set or env.Get("PATH") != folder + "/bin" or env.Get("HOME") != folder:
+            println "cannot set PATH"
+            ret 1
+        end
+        test_wayland(folder)
+        test_x11(folder)
+        _back := env.Set("PATH", real)
+        _gone := dir.RemoveAll(folder)
+    end
+    println "clipboard commands checked"
+    ret 0
+end

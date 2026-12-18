@@ -113,6 +113,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `db` migrations: `SplitStatements` no longer cuts a statement inside a double quoted name, a `--`, `/* */` or (MySQL) `#` comment, a `$$` or `$tag$` body, or a trigger or procedure `BEGIN ... END`, and `SplitStatementsFor(kind, sql)` also reads the backslash escape of MySQL. A migration with a lower number than the newest applied one is now applied, not skipped, and `PendingCount` counts it. `MigrateUp` and `MigrateTo` hold a lock (an advisory lock on PostgreSQL, `GET_LOCK` on MySQL and MariaDB) so two servers do not run the same step, and `MigrationError()` says which statement failed. Part of #5871 and #5901.
 - The test client of an API project can send headers: `api.CallWith(method, path, body, lang, headers)` and `api.CallRpcWith(method, params, lang, headers)` take a list of names and values, so routes behind a guard can be tested with `Authorization` or any other header.
 - In an API project, a message written for a validated type, such as `"Price.range"` in `[messages]`, is used for every field of that type. Before, the key was accepted but never read.
 - A folder of `routes/` named `build`, `dist`, `out`, `target`, `vendor`, `test`, `tests` or `__tests__` is a route like any other, so `/vendor/items` answers and `"/vendor" = ["session"]` in `[middleware]` finds it. Before, such a folder was skipped without a message. Folders that start with a dot and `node_modules` are still skipped.

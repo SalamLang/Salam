@@ -1,0 +1,246 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package nfc
+
+if defined(SALAM_JS):
+    import dom
+
+    extern:
+        func salam_js_new(ctor: i64, ...): i64
+        func salam_js_call(obj: i64, method: str, ...): i64
+        func salam_js_is_nullish(value: i64): bool
+        func salam_js_array0(): i64
+        func salam_js_obj0(): i64
+        func salam_js_to_str(value: i64): str
+    end
+
+    mut _web_gen := 0
+    mut _web_state := 0
+    mut _web_reader := 0 as i64
+    mut _web_abort := 0 as i64
+    mut _web_seq := 0
+    mut _web_tag := ""
+    mut _web_write_gen := 0
+    mut _web_write := 0
+
+    func _web_wake():
+        _changed()
+        win := dom.Window()
+        if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+            _r := dom.Call0(win, "__salam_invalidate")
+        end
+    end
+
+    func _web_bytes(view: i64): Vector<u8>:
+        mut out := Vector {} as Vector<u8>
+        if salam_js_is_nullish(view):
+            ret out
+        end
+        n := dom.GetNum(view, "byteLength") as int
+        bytes := salam_js_new(dom.Global("Uint8Array"), dom.GetProp(view, "buffer"), dom.GetNum(view, "byteOffset"), n)
+        repeat n in i:
+            out.Push((dom.GetNum(bytes, str.FromInt(i)) as int) as u8)
+        end
+        ret out
+    end
+
+    func _web_text(r: i64, name: str, fallback: str): str:
+        ret salam_js_is_nullish(dom.GetProp(r, name)) ? str.Clone(fallback) : dom.GetStr(r, name)
+    end
+
+    func _web_words(view: i64, encoding: str): str:
+        if salam_js_is_nullish(view):
+            ret str.Clone("")
+        end
+        words := salam_js_new(dom.Global("TextDecoder"), encoding)
+        ret salam_js_to_str(salam_js_call(words, "decode", view))
+    end
+
+    func _web_record(r: i64): Record:
+        kind := dom.GetStr(r, "recordType")
+        data := dom.GetProp(r, "data")
+        if kind == "empty":
+            ret Record {}
+        else kind == "text":
+            ret TextRecord(_web_words(data, _web_text(r, "encoding", "utf-8")), _web_text(r, "lang", "en"))
+        else kind == "url":
+            ret UriRecord(_web_words(data, "utf-8"))
+        else kind == "absolute-url":
+            ret Record { format = Format.AbsoluteUri, kind = _web_words(data, "utf-8") }
+        else kind == "mime":
+            ret MimeRecord(_web_text(r, "mediaType", "application/octet-stream"), _web_bytes(data))
+        else kind == "smart-poster":
+            ret Record { format = Format.WellKnown, kind = "Sp", payload = _web_bytes(data) }
+        else kind == "unknown":
+            ret Record { format = Format.Unknown, payload = _web_bytes(data) }
+        else kind.StartsWith(":"):
+            ret Record { format = Format.WellKnown, kind = kind.Substr(1, kind.Len() - 1), payload = _web_bytes(data) }
+        end
+        ret ExternalRecord(kind, _web_bytes(data))
+    end
+
+    func _web_reading(gen: int, ev: i64):
+        if gen != _web_gen or _web_state != 1:
+            ret
+        end
+        message := dom.GetProp(ev, "message")
+        list := salam_js_is_nullish(message) ? message : dom.GetProp(message, "records")
+        count := salam_js_is_nullish(list) ? 0 : dom.GetNum(list, "length") as int
+        mut records := Vector {} as Vector<Record>
+        repeat count in i:
+            records.Push(_web_record(dom.GetProp(list, str.FromInt(i))))
+        end
+        mut hex := ""
+        if count > 0:
+            try:
+                data := try Build(records)
+                hex = _hex(data)
+            catch _e:
+                hex = "ff"
+            end
+        end
+        serial := str.Replace(_web_text(ev, "serialNumber", ""), ":", "")
+        _web_seq++
+        _web_tag = _web_seq + "\x1f" + serial + "\x1f1\x1f0\x1fndef\x1f" + hex
+        _web_wake()
+    end
+
+    func _web_refused(gen: int, e: i64):
+        if gen != _web_gen or _web_state != 1:
+            ret
+        end
+        _web_state = salam_js_is_nullish(e) or dom.GetStr(e, "name") != "NotAllowedError" ? 5 : 4
+        if _web_write == 1:
+            _web_write = 5
+        end
+        _web_wake()
+    end
+
+    func _web_written(gen: int, state: int):
+        if gen != _web_write_gen or _web_write != 1:
+            ret
+        end
+        _web_write = state
+        _web_wake()
+    end
+
+    func _os_status(): int:
+        ret salam_js_is_nullish(dom.Global("NDEFReader")) ? 0 : 2
+    end
+
+    func _os_settings(): bool:
+        ret false
+    end
+
+    func _os_start(_message: str): bool:
+        _web_gen++
+        gen := _web_gen
+        _web_state = 1
+        _web_reader = salam_js_new(dom.Global("NDEFReader"))
+        _web_abort = salam_js_new(dom.Global("AbortController"))
+        dom.OnEventE(_web_reader, "reading", (ev: i64): _web_reading(gen, ev) end)
+        options := salam_js_obj0()
+        dom.SetProp(options, "signal", dom.GetProp(_web_abort, "signal"))
+        p := salam_js_call(_web_reader, "scan", options)
+        _q := salam_js_call(p, "catch", (e: i64): _web_refused(gen, e) end)
+        ret true
+    end
+
+    func _os_stop(): bool:
+        _web_gen++
+        _web_write_gen++
+        if _web_state == 1:
+            _r := dom.Call0(_web_abort, "abort")
+        end
+        _web_state = 0
+        if _web_write == 1:
+            _web_write = 0
+        end
+        ret true
+    end
+
+    func _os_state(): int:
+        ret _web_state
+    end
+
+    func _os_tag(): str:
+        ret str.Clone(_web_tag)
+    end
+
+    func _web_array(data: Vector<u8>): i64:
+        bytes := salam_js_new(dom.Global("Uint8Array"), data.Len())
+        repeat data.Len() in i:
+            _r := salam_js_call(bytes, "fill", data[i] as int, i, i + 1)
+        end
+        ret bytes
+    end
+
+    func _web_entry(r: Record): i64:
+        out := salam_js_obj0()
+        if IsText(r):
+            dom.SetStr(out, "recordType", "text")
+            dom.SetStr(out, "lang", LanguageOf(r))
+            dom.SetStr(out, "data", TextOf(r))
+            ret out
+        else r.format == Format.AbsoluteUri:
+            dom.SetStr(out, "recordType", "absolute-url")
+            dom.SetStr(out, "data", UriOf(r))
+            ret out
+        else IsUri(r):
+            dom.SetStr(out, "recordType", "url")
+            dom.SetStr(out, "data", UriOf(r))
+            ret out
+        else r.format == Format.Empty:
+            dom.SetStr(out, "recordType", "empty")
+            ret out
+        else r.format == Format.Mime:
+            dom.SetStr(out, "recordType", "mime")
+            dom.SetStr(out, "mediaType", r.kind)
+        else r.format == Format.External:
+            dom.SetStr(out, "recordType", r.kind)
+        else r.format == Format.WellKnown:
+            dom.SetStr(out, "recordType", ":" + r.kind)
+        else:
+            dom.SetStr(out, "recordType", "unknown")
+        end
+        dom.SetProp(out, "data", _web_array(r.payload))
+        ret out
+    end
+
+    func _os_write(message: str): bool:
+        list := salam_js_array0()
+        try:
+            records := try Parse(_unhex(message))
+            each r in records:
+                _n := salam_js_call(list, "push", _web_entry(r))
+            end
+        catch _e:
+            ret false
+        end
+        body := salam_js_obj0()
+        dom.SetProp(body, "records", list)
+        options := salam_js_obj0()
+        dom.SetProp(options, "signal", dom.GetProp(_web_abort, "signal"))
+        _web_write_gen++
+        gen := _web_write_gen
+        _web_write = 1
+        p := salam_js_call(_web_reader, "write", body, options)
+        _q := salam_js_call(p, "then", (_v: i64): _web_written(gen, 2) end, (_e: i64): _web_written(gen, 5) end)
+        ret true
+    end
+
+    func _os_write_state(): int:
+        ret _web_write
+    end
+end

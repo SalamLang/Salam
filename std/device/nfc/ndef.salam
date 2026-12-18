@@ -1,0 +1,442 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package nfc
+
+mut _prefixes := [
+    "", "http://www.", "https://www.", "http://", "https://", "tel:", "mailto:",
+    "ftp://anonymous:anonymous@", "ftp://ftp.", "ftps://", "sftp://", "smb://", "nfs://", "ftp://",
+    "dav://", "news:", "telnet://", "imap:", "rtsp://", "urn:", "pop:", "sip:", "sips:", "tftp:",
+    "btspp://", "btl2cap://", "btgoep://", "tcpobex://", "irdaobex://", "file://", "urn:epc:id:",
+    "urn:epc:tag:", "urn:epc:pat:", "urn:epc:raw:", "urn:epc:", "urn:nfc:"
+]
+
+@en "Format"
+@fa "قالب‌رکورد"
+pub enum Format:
+    @en "Empty"
+    @fa "تهی"
+    Empty, @en "WellKnown"
+    @fa "شناخته شده"
+    WellKnown, @en "Mime"
+    @fa "رسانه"
+    Mime, @en "AbsoluteUri"
+    @fa "نشانی کامل"
+    AbsoluteUri, @en "External"
+    @fa "بیرونی"
+    External, @en "Unknown"
+    @fa "ناشناخته"
+    Unknown
+end
+
+@en "Record"
+@fa "رکورد"
+pub struct Record:
+    @en "format"
+    @fa "قالب"
+    pub format: Format = Format.Empty
+    @en "kind"
+    @fa "نوع"
+    pub kind: str = ""
+    @en "id"
+    @fa "شناسه"
+    pub id: str = ""
+    @en "payload"
+    @fa "محتوا"
+    pub payload: Vector<u8> = Vector {}
+end
+
+func _bad(text: str): Error:
+    ret Error.New(ErrorKind.InvalidArgument, "NDEF: " + text).OwnMessage().WithCode("nfc.ndef").Wrap("nfc")
+end
+
+func _format_of(tnf: int): Format:
+    ret match tnf:
+        1: Format.WellKnown end
+        2: Format.Mime end
+        3: Format.AbsoluteUri end
+        4: Format.External end
+        5: Format.Unknown end
+        else: Format.Empty end
+    end
+end
+
+func _tnf_of(f: Format): int:
+    ret match f:
+        Format.WellKnown: 1 end
+        Format.Mime: 2 end
+        Format.AbsoluteUri: 3 end
+        Format.External: 4 end
+        Format.Unknown: 5 end
+        else: 0 end
+    end
+end
+
+func _ascii(data: Vector<u8>, at: int, n: int): str throw:
+    mut b := str.NewBuilder()
+    repeat n in i:
+        c := data[at + i] as int
+        if c < 32 or c > 126:
+            str.BufFree(b)
+            throw _bad("a type or id has a byte that is not printable")
+        end
+        str.BufAppendChar(b, c)
+    end
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret out
+end
+
+func _add_text(out &: Vector<u8>, s: str):
+    repeat s.Len() in i:
+        out.Push(s[i] as u8)
+    end
+end
+
+func _only_ascii(s: str): bool:
+    repeat s.Len() in i:
+        c := (s[i] as u8) as int
+        if c < 32 or c > 126:
+            ret false
+        end
+    end
+    ret true
+end
+
+func _utf8(data: Vector<u8>, from: int): str:
+    mut b := str.NewBuilder()
+    mut i := from
+    until i < data.Len():
+        c := data[i] as int
+        mut n := 1
+        mut cp := c
+        mut least := 0
+        if c >= 0xF0:
+            n = 4
+            cp = c & 7
+            least = 0x10000
+        else c >= 0xE0:
+            n = 3
+            cp = c & 15
+            least = 0x800
+        else c >= 0xC0:
+            n = 2
+            cp = c & 31
+            least = 0x80
+        end
+        mut good := c < 0x80 or (c >= 0xC2 and c <= 0xF4 and i + n <= data.Len())
+        if good:
+            repeat n - 1 in k:
+                t := data[i + k + 1] as int
+                good = good and (t & 0xC0) == 0x80
+                cp = cp * 64 + (t & 63)
+            end
+            good = good and cp >= least and cp <= 0x10FFFF and not (cp >= 0xD800 and cp <= 0xDFFF)
+        end
+        if not good:
+            str.BufAppendCp(b, 0xFFFD)
+            i++
+        else:
+            if cp != 0:
+                str.BufAppendCp(b, cp)
+            end
+            i += n
+        end
+    end
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret out
+end
+
+func _utf16(data: Vector<u8>, from: int): str:
+    mut b := str.NewBuilder()
+    mut i := from
+    mut little := false
+    if i + 1 < data.Len():
+        mark := (data[i] as int) * 256 + (data[i + 1] as int)
+        if mark == 0xFFFE or mark == 0xFEFF:
+            little = mark == 0xFFFE
+            i += 2
+        end
+    end
+    mut high := 0
+    until i + 1 < data.Len():
+        hi := data[little ? i + 1 : i] as int
+        lo := data[little ? i : i + 1] as int
+        u := hi * 256 + lo
+        i += 2
+        if high != 0 and u >= 0xDC00 and u <= 0xDFFF:
+            str.BufAppendCp(b, 0x10000 + (high - 0xD800) * 1024 + (u - 0xDC00))
+            high = 0
+            continue
+        end
+        if high != 0:
+            str.BufAppendCp(b, 0xFFFD)
+            high = 0
+        end
+        if u >= 0xD800 and u <= 0xDBFF:
+            high = u
+        else u >= 0xDC00 and u <= 0xDFFF:
+            str.BufAppendCp(b, 0xFFFD)
+        else u != 0:
+            str.BufAppendCp(b, u)
+        end
+    end
+    if high != 0 or i < data.Len():
+        str.BufAppendCp(b, 0xFFFD)
+    end
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret out
+end
+
+@en "Parse"
+@fa "تجزیه"
+pub func Parse(data: Vector<u8>): Vector<Record> throw:
+    mut out := Vector {} as Vector<Record>
+    total := data.Len() as i64
+    mut at := 0 as i64
+    mut open := false
+    mut ended := false
+    mut pending := Record {}
+    until at < total:
+        if ended:
+            throw _bad("data after the last record")
+        end
+        head := data[at as int] as int
+        tnf := head & 7
+        first := (head & 0x80) != 0
+        last := (head & 0x40) != 0
+        more := (head & 0x20) != 0
+        short := (head & 0x10) != 0
+        has_id := (head & 0x08) != 0
+        if first != (at == 0):
+            throw _bad("the first record mark is wrong")
+        end
+        fixed := 2 + (short ? 1 : 4) + (has_id ? 1 : 0)
+        if total - at < fixed as i64:
+            throw _bad("a record header is cut off")
+        end
+        mut p := at + 1
+        type_len := data[p as int] as i64
+        p++
+        mut size := 0 as i64
+        repeat short ? 1 : 4:
+            size = size * 256 + (data[p as int] as i64)
+            p++
+        end
+        mut id_len := 0 as i64
+        if has_id:
+            id_len = data[p as int] as i64
+            p++
+        end
+        if type_len + id_len > total - p or size > total - p - type_len - id_len:
+            throw _bad("a record is longer than the data")
+        end
+        if tnf == 7:
+            throw _bad("a reserved record format")
+        end
+        if (tnf == 6) != open:
+            throw _bad("a chunk is out of place")
+        end
+        if tnf == 0 and (type_len > 0 or id_len > 0 or size > 0 or more):
+            throw _bad("an empty record has content")
+        end
+        if (tnf == 5 or tnf == 6) and type_len > 0:
+            throw _bad("a record with no type has one")
+        end
+        if tnf >= 1 and tnf <= 4 and type_len == 0:
+            throw _bad("a record has no type")
+        end
+        if open and id_len > 0:
+            throw _bad("a chunk has an id")
+        end
+        if more and last:
+            throw _bad("the last chunk is missing")
+        end
+        if not open:
+            pending = Record {
+                format = _format_of(tnf),
+                kind = try _ascii(data, p as int, type_len as int),
+                id = try _ascii(data, (p + type_len) as int, id_len as int)
+            }
+        end
+        body := (p + type_len + id_len) as int
+        repeat size as int in i:
+            pending.payload.Push(data[body + i])
+        end
+        open = more
+        if not more:
+            out.Push(pending)
+            pending = Record {}
+        end
+        ended = last
+        at = (body as i64) + size
+    end
+    if not ended:
+        throw _bad("the last record is missing")
+    end
+    ret out
+end
+
+@en "Build"
+@fa "ساخت"
+pub func Build(records: Vector<Record>): Vector<u8> throw:
+    if records.Len() == 0:
+        throw _bad("a message needs a record")
+    end
+    mut out := Vector {} as Vector<u8>
+    repeat records.Len() in i:
+        r := records[i]
+        tnf := _tnf_of(r.format)
+        typed := tnf >= 1 and tnf <= 4
+        if r.kind.Len() > 255 or r.id.Len() > 255 or not _only_ascii(r.kind) or not _only_ascii(r.id):
+            throw _bad("a type or id is too long or not plain text")
+        end
+        if typed != (r.kind.Len() > 0) or (tnf == 0 and (r.id.Len() > 0 or r.payload.Len() > 0)):
+            throw _bad("the type does not fit the format")
+        end
+        n := r.payload.Len()
+        mut head := tnf
+        if i == 0:
+            head |= 0x80
+        end
+        if i == records.Len() - 1:
+            head |= 0x40
+        end
+        if n < 256:
+            head |= 0x10
+        end
+        if r.id.Len() > 0:
+            head |= 0x08
+        end
+        out.Push(head as u8)
+        out.Push(r.kind.Len() as u8)
+        if n < 256:
+            out.Push(n as u8)
+        else:
+            out.Push(((n >> 24) & 255) as u8)
+            out.Push(((n >> 16) & 255) as u8)
+            out.Push(((n >> 8) & 255) as u8)
+            out.Push((n & 255) as u8)
+        end
+        if r.id.Len() > 0:
+            out.Push(r.id.Len() as u8)
+        end
+        _add_text(out, r.kind)
+        _add_text(out, r.id)
+        each b in r.payload:
+            out.Push(b)
+        end
+    end
+    ret out
+end
+
+@en "TextRecord"
+@fa "رکورد متن"
+pub func TextRecord(text: str, language: str = "en"): Record:
+    lang := language.Len() > 0 and language.Len() < 64 and _only_ascii(language) ? language : "en"
+    mut r := Record { format = Format.WellKnown, kind = "T" }
+    r.payload.Push(lang.Len() as u8)
+    _add_text(r.payload, lang)
+    _add_text(r.payload, text)
+    ret r
+end
+
+@en "UriRecord"
+@fa "رکورد نشانی"
+pub func UriRecord(uri: str): Record:
+    mut code := 0
+    repeat _prefixes.Len() in i:
+        if i > 0 and uri.StartsWith(_prefixes[i]) and _prefixes[i].Len() > _prefixes[code].Len():
+            code = i
+        end
+    end
+    skip := _prefixes[code].Len()
+    mut r := Record { format = Format.WellKnown, kind = "U" }
+    r.payload.Push(code as u8)
+    _add_text(r.payload, uri.Substr(skip, uri.Len() - skip))
+    ret r
+end
+
+@en "MimeRecord"
+@fa "رکورد رسانه"
+pub func MimeRecord(mime: str, data: Vector<u8>): Record:
+    ret Record { format = Format.Mime, kind = str.Clone(mime), payload = data.Copy() }
+end
+
+@en "ExternalRecord"
+@fa "رکورد بیرونی"
+pub func ExternalRecord(kind: str, data: Vector<u8>): Record:
+    ret Record { format = Format.External, kind = str.Clone(kind), payload = data.Copy() }
+end
+
+@en "IsText"
+@fa "متن است"
+pub func IsText(r: Record): bool:
+    ret r.format == Format.WellKnown and r.kind == "T"
+end
+
+@en "IsUri"
+@fa "نشانی است"
+pub func IsUri(r: Record): bool:
+    ret r.format == Format.AbsoluteUri or (r.format == Format.WellKnown and r.kind == "U")
+end
+
+@en "TextOf"
+@fa "متن رکورد"
+pub func TextOf(r: Record): str:
+    if not IsText(r) or r.payload.Len() == 0:
+        ret str.Clone("")
+    end
+    status := r.payload[0] as int
+    from := 1 + (status & 63)
+    if from > r.payload.Len():
+        ret str.Clone("")
+    end
+    ret (status & 0x80) != 0 ? _utf16(r.payload, from) : _utf8(r.payload, from)
+end
+
+@en "LanguageOf"
+@fa "زبان رکورد"
+pub func LanguageOf(r: Record): str:
+    if not IsText(r) or r.payload.Len() == 0:
+        ret str.Clone("")
+    end
+    n := (r.payload[0] as int) & 63
+    if 1 + n > r.payload.Len():
+        ret str.Clone("")
+    end
+    try:
+        ret try _ascii(r.payload, 1, n)
+    catch _e:
+        ret str.Clone("")
+    end
+end
+
+@en "UriOf"
+@fa "نشانی رکورد"
+pub func UriOf(r: Record): str:
+    if r.format == Format.AbsoluteUri:
+        ret str.Clone(r.kind)
+    end
+    if not IsUri(r) or r.payload.Len() == 0:
+        ret str.Clone("")
+    end
+    code := r.payload[0] as int
+    rest := _utf8(r.payload, 1)
+    if code == 0 or code >= _prefixes.Len():
+        ret rest
+    end
+    ret str.Concat(_prefixes[code], rest)
+end

@@ -2,4 +2,5 @@
 #include "feature_audio.m"
 #include "feature_ble.m"
 #include "feature_camera.m"
+#include "feature_nfc.m"
 #include "feature_sensor.m"

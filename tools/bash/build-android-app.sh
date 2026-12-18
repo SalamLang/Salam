@@ -776,6 +776,16 @@ if uses_host_call salam_host_camera_open; then
         mv "$MANIFEST.new" "$MANIFEST"
     }
 fi
+if uses_host_call salam_host_nfc_start; then
+    declare_permission NFC
+    grep -q 'android.hardware.nfc"' "$MANIFEST" || {
+        awk '{ print } /android.permission.NFC"/ && !done {
+            print "    <uses-feature android:name=\"android.hardware.nfc\" android:required=\"false\" />"
+            done = 1
+        }' "$MANIFEST" >"$MANIFEST.new"
+        mv "$MANIFEST.new" "$MANIFEST"
+    }
+fi
 if uses_host_call salam_host_audio_capture_start; then
     declare_permission RECORD_AUDIO
 fi

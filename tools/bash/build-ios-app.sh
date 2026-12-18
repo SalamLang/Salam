@@ -445,6 +445,13 @@ if [ "$CAMERA" = 1 ]; then
     HOST_LIBS="$HOST_LIBS -framework CoreMedia -framework CoreVideo"
     HOST_FWS="$HOST_FWS CoreMedia CoreVideo"
 fi
+NFC=0
+if uses_host_call salam_host_nfc_start && [ -d "$SYSROOT/System/Library/Frameworks/CoreNFC.framework" ]; then
+    NFC=1
+    HOST_DEFS="$HOST_DEFS -DSALAM_HOST_NFC=1"
+    HOST_LIBS="$HOST_LIBS -framework CoreNFC"
+    HOST_FWS="$HOST_FWS CoreNFC"
+fi
 # shellcheck disable=SC2086
 $CC -O2 -fobjc-arc -Werror=unguarded-availability-new $HOST_DEFS $NATIVE_DEFS -c "$MOBILE/host/ios/salam_host.m" -o "$work/obj/salam_host_ios.o"
 $CC -O2 -c "$MOBILE/host/common/salam_host_common.c" -o "$work/obj/salam_host_common.o"
@@ -522,6 +529,9 @@ if [ "$CONTACTS" = 1 ]; then
 fi
 if [ "$SENSOR" = 1 ]; then
     add_usage NSMotionUsageDescription "$NAME reads the motion sensors and counts steps."
+fi
+if [ "$NFC" = 1 ]; then
+    add_usage NFCReaderUsageDescription "$NAME reads and writes NFC tags."
 fi
 if [ "$BLUETOOTH" = 1 ]; then
     add_usage NSBluetoothAlwaysUsageDescription "$NAME uses Bluetooth to find and connect to nearby devices."
@@ -745,13 +755,20 @@ else
         }
         /usr/libexec/PlistBuddy -x -c "Print :Entitlements" "$work/profile.plist" >"$ENT"
     else
+        NFC_ENT=
+        if [ "$NFC" = 1 ]; then
+            NFC_OLD=
+            [ "$MINMAJOR" -ge 13 ] || NFC_OLD='<string>NDEF</string>'
+            NFC_ENT="
+<key>com.apple.developer.nfc.readersession.formats</key><array>$NFC_OLD<string>TAG</string></array>"
+        fi
         cat >"$ENT" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>application-identifier</key><string>$TEAM.$ID</string>
 <key>com.apple.developer.team-identifier</key><string>$TEAM</string>
-<key>get-task-allow</key><true/>
+<key>get-task-allow</key><true/>$NFC_ENT
 </dict></plist>
 PLIST
     fi

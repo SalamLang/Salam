@@ -1,0 +1,331 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "nfc"
+@fa "ان اف سی"
+package nfc
+
+import conv
+import gui.device
+import mem
+import str
+
+mut _hook := (_t: Tag): ret end
+mut _hook_set := false
+mut _change_hook := (): ret end
+mut _change_set := false
+mut _listening := false
+mut _state_last := 0
+mut _write_last := 0
+mut _seen := 0
+mut _last := Tag {}
+mut _for_write := false
+
+@en "Status"
+@fa "وضعیت‌سخت‌افزار"
+pub enum Status:
+    @en "Unsupported"
+    @fa "پشتیبانی نشده"
+    Unsupported, @en "Off"
+    @fa "خاموش"
+    Off, @en "On"
+    @fa "روشن"
+    On
+end
+
+@en "State"
+@fa "حالت‌نشست"
+pub enum State:
+    @en "Idle"
+    @fa "بیکار"
+    Idle, @en "Scanning"
+    @fa "در جستجو"
+    Scanning, @en "Cancelled"
+    @fa "لغو شده"
+    Cancelled, @en "Denied"
+    @fa "رد شده"
+    Denied, @en "Failed"
+    @fa "ناموفق"
+    Failed
+end
+
+@en "WriteState"
+@fa "حالت‌نوشتن"
+pub enum WriteState:
+    @en "Idle"
+    @fa "بیکار"
+    Idle, @en "Waiting"
+    @fa "در انتظار"
+    Waiting, @en "Ready"
+    @fa "آماده"
+    Ready, @en "ReadOnly"
+    @fa "فقط خواندنی"
+    ReadOnly, @en "TooSmall"
+    @fa "کم ظرفیت"
+    TooSmall, @en "Failed"
+    @fa "ناموفق"
+    Failed
+end
+
+@en "Tag"
+@fa "برچسب"
+pub struct Tag:
+    @en "id"
+    @fa "شناسه"
+    pub id: str = ""
+    @en "technologies"
+    @fa "فناوری ها"
+    pub technologies: str = ""
+    @en "writable"
+    @fa "نوشتنی"
+    pub writable: bool = false
+    @en "capacity"
+    @fa "ظرفیت"
+    pub capacity: int = 0
+    @en "valid"
+    @fa "معتبر"
+    pub valid: bool = false
+    @en "records"
+    @fa "رکوردها"
+    pub records: Vector<Record> = Vector {}
+    @en "raw"
+    @fa "داده خام"
+    pub raw: Vector<u8> = Vector {}
+end
+
+func _hex(data: Vector<u8>): str:
+    digits := "0123456789abcdef"
+    mut b := str.NewBuilder()
+    each x in data:
+        v := x as int
+        str.BufAppendChar(b, (digits[v >> 4] as u8) as int)
+        str.BufAppendChar(b, (digits[v & 15] as u8) as int)
+    end
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret out
+end
+
+func _digit(c: int): int:
+    if c >= 48 and c <= 57:
+        ret c - 48
+    end
+    ret c >= 97 and c <= 102 ? c - 87 : -1
+end
+
+func _unhex(text: str): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    mut i := 0
+    until i + 1 < text.Len():
+        hi := _digit((text[i] as u8) as int)
+        lo := _digit((text[i + 1] as u8) as int)
+        if hi < 0 or lo < 0:
+            ret out
+        end
+        out.Push((hi * 16 + lo) as u8)
+        i += 2
+    end
+    ret out
+end
+
+func _tag_of(text: str): Tag:
+    mut t := Tag {}
+    fields := text.Split("\x1f")
+    defer fields.FreeAll()
+    if fields.Len() != 6:
+        ret t
+    end
+    t.id = str.Clone(fields[1])
+    t.writable = fields[2] == "1"
+    t.capacity = conv.AtoiOr(fields[3], 0)
+    t.technologies = str.Clone(fields[4])
+    t.raw = _unhex(fields[5])
+    if t.raw.Len() == 0:
+        t.valid = true
+        ret t
+    end
+    try:
+        t.records = try Parse(t.raw)
+        t.valid = true
+    catch _e:
+        t.valid = false
+    end
+    ret t
+end
+
+func _changed():
+    text := _os_tag()
+    mark := str.IndexOf(text, "\x1f")
+    seq := mark > 0 ? conv.AtoiOr(text.Substr(0, mark), 0) : 0
+    if seq > 0 and seq != _seen:
+        _seen = seq
+        _last = _tag_of(text)
+        if _hook_set:
+            _hook(_last)
+        end
+    end
+    mem.Free(text as void*)
+    w := _os_write_state()
+    if _for_write and w != 1:
+        _for_write = false
+        _ok := _os_stop()
+    end
+    s := _os_state()
+    if s != _state_last or w != _write_last:
+        _state_last = s
+        _write_last = w
+        if _change_set:
+            _change_hook()
+        end
+    end
+end
+
+func _listen():
+    if not _listening:
+        _listening = true
+        device.Listen((): _changed() end)
+    end
+end
+
+func _begin(message: str): bool:
+    if _os_status() != 2:
+        ret false
+    end
+    _listen()
+    ok := _os_start(message)
+    _state_last = ok ? 1 : _os_state()
+    ret ok
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+    ret _os_status() != 0
+end
+
+@en "HardwareStatus"
+@fa "وضعیت ان اف سی"
+pub func HardwareStatus(): Status:
+    ret match _os_status():
+        1: Status.Off end
+        2: Status.On end
+        else: Status.Unsupported end
+    end
+end
+
+@en "OpenSettings"
+@fa "باز کردن تنظیمات"
+pub func OpenSettings(): bool:
+    ret _os_settings()
+end
+
+@en "Start"
+@fa "شروع"
+pub func Start(message: str = ""): bool:
+    if _os_state() == 1:
+        _for_write = false
+        ret true
+    end
+    ret _begin(message)
+end
+
+@en "Stop"
+@fa "توقف"
+pub func Stop():
+    _for_write = false
+    _ok := _os_stop()
+    _state_last = _os_state()
+    _write_last = _os_write_state()
+end
+
+@en "CurrentState"
+@fa "وضعیت نشست"
+pub func CurrentState(): State:
+    ret match _os_state():
+        1: State.Scanning end
+        3: State.Cancelled end
+        4: State.Denied end
+        5: State.Failed end
+        else: State.Idle end
+    end
+end
+
+@en "IsRunning"
+@fa "روشن است"
+pub func IsRunning(): bool:
+    ret _os_state() == 1
+end
+
+@en "Last"
+@fa "آخرین برچسب"
+pub func Last(): Tag:
+    ret _last
+end
+
+@en "OnTag"
+@fa "هنگام برچسب"
+pub func OnTag(hook: func (Tag)):
+    _hook = hook
+    _hook_set = true
+    _listen()
+end
+
+@en "OnChange"
+@fa "هنگام تغییر"
+pub func OnChange(hook: func ()):
+    _change_hook = hook
+    _change_set = true
+    _listen()
+end
+
+@en "RequestWrite"
+@fa "درخواست نوشتن"
+pub func RequestWrite(records: Vector<Record>, message: str = ""): bool:
+    if _os_status() != 2 or _os_write_state() == 1:
+        ret false
+    end
+    mut hex := ""
+    try:
+        data := try Build(records)
+        hex = _hex(data)
+        data.Free()
+    catch _e:
+        ret false
+    end
+    started := _os_state() != 1
+    if started and not _begin(message):
+        ret false
+    end
+    if not _os_write(hex):
+        if started:
+            _ok := _os_stop()
+        end
+        ret false
+    end
+    _for_write = started
+    _write_last = 1
+    ret true
+end
+
+@en "CurrentWrite"
+@fa "وضعیت نوشتن"
+pub func CurrentWrite(): WriteState:
+    ret match _os_write_state():
+        1: WriteState.Waiting end
+        2: WriteState.Ready end
+        3: WriteState.ReadOnly end
+        4: WriteState.TooSmall end
+        5: WriteState.Failed end
+        else: WriteState.Idle end
+    end
+end

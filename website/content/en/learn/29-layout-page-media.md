@@ -2,7 +2,7 @@
 title: Links, images and media
 part: Web pages
 summary: Links and anchors, images with alt text and responsive sources, image maps, audio and video with subtitles, frames, embeds, canvas, SVG and math
-seo_title: HTML links, images, audio, video, iframe and canvas in Salam | Lesson 27
+seo_title: HTML links, images, audio, video, iframe and canvas in Salam | Salam course
 description: How to add links, images, picture and srcset, image maps, audio, video and subtitle tracks, iframes, embed and object, canvas, SVG and MathML to a web page in Salam's page language, with every element, every attribute and a working example for each.
 keywords:
 lead: A page is more than text: it links to other pages, shows pictures, plays sound and video and draws shapes. This lesson covers the elements for all of that, and the attributes that make them fast, accessible and safe.

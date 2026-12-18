@@ -1,0 +1,339 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import device.system
+import env
+import mem
+import os
+import os.dbus
+import thread
+import time
+
+extern:
+    func socket(domain: int, kind: int, protocol: int): int
+    func bind(fd: int, addr: void*, size: u32): int
+    func listen(fd: int, backlog: int): int
+    func accept(fd: int, addr: void*, size: void*): int
+    func shutdown(fd: int, how: int): int
+    func close(fd: int): int
+    func read(fd: int, buf: void*, n: usize): size
+    func write(fd: int, buf: void*, n: usize): size
+end
+
+const UPOWER := "/org/freedesktop/UPower"
+const UDISKS := "/org/freedesktop/UDisks2"
+
+mut listener := -1
+mut client := -1
+mut root := ""
+mut on_battery := false
+mut percent := 80.0
+mut profile := "balanced"
+mut mounted := false
+
+func read_bytes(n: int, out &: Vector<u8>): bool:
+    buf := mem.MustAllocateZeroed(1 as u64) as u8*
+    defer mem.Free(buf as void*)
+    repeat n:
+        if read(client, buf as void*, 1 as usize) != 1:
+            ret false
+        end
+        out.Push(buf[0])
+    end
+    ret true
+end
+
+func read_line(): bool:
+    mut line := Vector {} as Vector<u8>
+    defer line.Free()
+    until read_bytes(1, line):
+        if line.Get(line.Len() - 1) == (10 as u8):
+            ret true
+        end
+    end
+    ret false
+end
+
+func send(m &: dbus.Message):
+    m.serial = 9 as u32
+    try:
+        data := try dbus.EncodeMessage(m)
+        defer data.Free()
+        buf := mem.MustAllocateZeroed(data.Len() as u64) as u8*
+        defer mem.Free(buf as void*)
+        repeat data.Len() in i:
+            buf[i] = data.Get(i)
+        end
+        _n := write(client, buf as void*, data.Len() as usize)
+    catch e:
+        println "FAIL encode", e.message
+        e.Release()
+    end
+    dbus.FreeMessage(m)
+end
+
+func put(dict &: dbus.Value, name: str, value: dbus.Value):
+    dict.Put(dbus.String(name), dbus.Variant(value))
+end
+
+func mount_points(): Vector<dbus.Value>:
+    mut points := Vector {} as Vector<dbus.Value>
+    if mounted:
+        mut bytes := Vector {} as Vector<dbus.Value>
+        text := "/media/my stick"
+        repeat text.Len() in i:
+            bytes.Push(dbus.Byte(text[i] as u8))
+        end
+        bytes.Push(dbus.Byte(0 as u8))
+        points.Push(dbus.Array("y", bytes))
+    end
+    ret points
+end
+
+func objects(): dbus.Value:
+    mut drive := dbus.Dict("s", "v")
+    put(drive, "Model", dbus.String("Test Stick"))
+    put(drive, "Removable", dbus.Bool(true))
+    mut drive_faces := dbus.Dict("s", "a{sv}")
+    drive_faces.Put(dbus.String("org.freedesktop.UDisks2.Drive"), drive)
+    mut system_disk := false
+    mut tree := dbus.Dict("o", "a{sa{sv}}")
+    tree.Put(dbus.ObjectPath(UDISKS + "/drives/stick"), drive_faces)
+    repeat 2 in n:
+        system_disk = n == 1
+        mut block := dbus.Dict("s", "v")
+        put(block, "Drive", dbus.ObjectPath(UDISKS + "/drives/stick"))
+        put(block, "IdLabel", dbus.String(system_disk ? "root" : ""))
+        put(block, "Size", dbus.Uint64(4096 as u64))
+        put(block, "HintSystem", dbus.Bool(system_disk))
+        mut files := dbus.Dict("s", "v")
+        if system_disk:
+            mut slash := Vector {} as Vector<dbus.Value>
+            slash.Push(dbus.Byte(47 as u8))
+            mut own := Vector {} as Vector<dbus.Value>
+            own.Push(dbus.Array("y", slash))
+            put(files, "MountPoints", dbus.Array("ay", own))
+        else:
+            put(files, "MountPoints", dbus.Array("ay", mount_points()))
+        end
+        mut faces := dbus.Dict("s", "a{sv}")
+        faces.Put(dbus.String("org.freedesktop.UDisks2.Block"), block)
+        faces.Put(dbus.String("org.freedesktop.UDisks2.Filesystem"), files)
+        tree.Put(dbus.ObjectPath(UDISKS + (system_disk ? "/block_devices/sda1" : "/block_devices/sdb1")), faces)
+    end
+    ret tree
+end
+
+func property(name: str): dbus.Value:
+    ret match name:
+        "OnBattery": dbus.Bool(on_battery) end
+        "IsPresent": dbus.Bool(true) end
+        "Percentage": dbus.Double(percent) end
+        "State": dbus.Uint32((on_battery ? 2 : 1) as u32) end
+        else: dbus.String(profile) end
+    end
+end
+
+func answer(m: dbus.Message):
+    mut reply := dbus.Message { kind = dbus.MessageKind.MethodReturn, reply_serial = m.serial }
+    if m.member == "Hello":
+        reply.body.Push(dbus.String(":1.7"))
+    else m.member == "GetManagedObjects":
+        reply.body.Push(objects())
+    else m.member == "Get" and m.body.Len() == 2:
+        reply.body.Push(dbus.Variant(property(m.body.Get(1).s)))
+    end
+    send(reply)
+end
+
+func serve():
+    client = accept(listener, null, null)
+    if client < 0 or not read_line():
+        ret
+    end
+    _n := write(client, "OK 1234\r\n" as void*, 9 as usize)
+    mut going := read_line()
+    until going:
+        mut data := Vector {} as Vector<u8>
+        going = read_bytes(16, data)
+        if going:
+            fields := (data.Get(12) as int) + (data.Get(13) as int) * 256
+            body := (data.Get(4) as int) + (data.Get(5) as int) * 256
+            going = read_bytes((fields + 7) / 8 * 8 + body, data)
+        end
+        if going:
+            try:
+                mut m := try dbus.DecodeMessage(data)
+                answer(m)
+                dbus.FreeMessage(m)
+            catch e:
+                println "FAIL decode", e.message
+                e.Release()
+            end
+        end
+        data.Free()
+    end
+end
+
+func start_bus(): thread.Thread:
+    name := "salam-system-" + os.Pid()
+    addr := mem.MustAllocateZeroed(110 as u64) as u8*
+    defer mem.Free(addr as void*)
+    addr[0] = 1 as u8
+    repeat name.Len() in i:
+        addr[3 + i] = name[i] as u8
+    end
+    listener = socket(1, 1, 0)
+    if bind(listener, addr as void*, (3 + name.Len()) as u32) != 0 or listen(listener, 1) != 0:
+        println "FAIL listen"
+    end
+    _s := env.Set("DBUS_SYSTEM_BUS_ADDRESS", "unix:abstract=" + name)
+    ret thread.New(spawn(serve))
+end
+
+func signal(path: str, iface: str, member: str):
+    mut m := dbus.NewSignal(path, iface, member)
+    send(m)
+end
+
+func sleeping(starts: bool):
+    mut m := dbus.NewSignal("/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep")
+    m.body.Push(dbus.Bool(starts))
+    send(m)
+end
+
+func file(path: str, text: str):
+    _w := os.WriteFile(root + path, text)
+end
+
+func settle(name: str):
+    mut turns := 0
+    until turns < 500 and not system.Update():
+        time.Sleep(10)
+        turns++
+    end
+    if turns >= 500:
+        println "FAIL nothing changed:", name
+    end
+end
+
+func show():
+    p := system.CurrentPower()
+    println "  power", p.source as int, p.percent, p.charging, p.saver, "thermal", system.CurrentThermal() as int
+    shown := system.Displays()
+    each d in shown:
+        println "  display", d.id, d.name, d.width, d.height, d.primary
+    end
+    shown.Free()
+    drives := system.Drives()
+    each d in drives:
+        println "  drive", d.id, d.name, d.path, d.size, d.removable
+    end
+    drives.Free()
+end
+
+func reports():
+    print "reports"
+    repeat 6 in i:
+        print "", system.Reports(i as system.Topic)
+    end
+    println ""
+end
+
+func prepare():
+    temp := os.TempDir()
+    defer mem.Free(temp as void*)
+    root = temp + "/salam-system-" + os.Pid()
+    _a := os.MkdirAll(root + "/sys/class/thermal/thermal_zone0")
+    _b := os.MkdirAll(root + "/sys/class/thermal/cooling_device0")
+    _c := os.MkdirAll(root + "/sys/class/drm/card0-HDMI-A-1")
+    _d := os.MkdirAll(root + "/sys/class/drm/card0-eDP-1")
+    _e := os.MkdirAll(root + "/sys/class/power_supply/AC")
+    _f := os.MkdirAll(root + "/sys/class/power_supply/BAT0")
+    _g := os.MkdirAll(root + "/sys/class/power_supply/mouse")
+    file("/sys/class/thermal/thermal_zone0/temp", "45000\n")
+    file("/sys/class/thermal/thermal_zone0/trip_point_0_type", "critical\n")
+    file("/sys/class/thermal/thermal_zone0/trip_point_0_temp", "100000\n")
+    file("/sys/class/thermal/thermal_zone0/trip_point_1_type", "passive\n")
+    file("/sys/class/thermal/thermal_zone0/trip_point_1_temp", "80000\n")
+    file("/sys/class/drm/card0-eDP-1/status", "connected\n")
+    file("/sys/class/drm/card0-eDP-1/modes", "1920x1080\n1280x720\n")
+    file("/sys/class/drm/card0-HDMI-A-1/status", "disconnected\n")
+    file("/sys/class/drm/card0-HDMI-A-1/modes", "")
+    file("/sys/class/power_supply/AC/type", "Mains\n")
+    file("/sys/class/power_supply/AC/online", "0\n")
+    file("/sys/class/power_supply/BAT0/type", "Battery\n")
+    file("/sys/class/power_supply/BAT0/capacity", "37\n")
+    file("/sys/class/power_supply/BAT0/status", "Discharging\n")
+    file("/sys/class/power_supply/mouse/type", "Battery\n")
+    file("/sys/class/power_supply/mouse/scope", "Device\n")
+    file("/sys/class/power_supply/mouse/capacity", "5\n")
+    _s := env.Set("SALAM_SYSTEM", root)
+end
+
+func main:
+    prepare()
+    system.OnSleep((): println "sleep" end)
+    system.OnWake((): println "wake" end)
+    system.OnPower((p: system.Power): println "on power", p.source as int, p.percent, p.charging, p.saver end)
+    system.OnThermal((t: system.ThermalState): println "on thermal", t as int end)
+    system.OnDisplays((): println "on displays" end)
+    system.OnMount((d: system.Drive): println "on mount", d.name, d.path, d.size, d.removable end)
+    system.OnUnmount((d: system.Drive): println "on unmount", d.path end)
+
+    bus := start_bus()
+    println "start", system.IsSupported(), system.Start(), system.Start(), system.IsRunning()
+    reports()
+    show()
+    sleeping(true)
+    settle("sleep")
+    sleeping(false)
+    settle("wake")
+    sleeping(true)
+    sleeping(false)
+    settle("both")
+    on_battery = true
+    percent = 41.4
+    profile = "power-saver"
+    signal(UPOWER, dbus.properties_interface, "PropertiesChanged")
+    settle("power")
+    mounted = true
+    signal(UDISKS, "org.freedesktop.DBus.ObjectManager", "InterfacesAdded")
+    settle("mount")
+    show()
+    mounted = false
+    signal(UDISKS + "/block_devices/sdb1", dbus.properties_interface, "PropertiesChanged")
+    settle("unmount")
+    file("/sys/class/thermal/thermal_zone0/temp", "98000\n")
+    settle("thermal")
+    file("/sys/class/drm/card0-HDMI-A-1/modes", "2560x1440\n")
+    file("/sys/class/drm/card0-HDMI-A-1/status", "connected\n")
+    settle("displays")
+    show()
+    _x := shutdown(client, 2)
+    thread.Join(bus)
+    _y := close(client)
+    _z := close(listener)
+    settle("lost bus")
+    reports()
+    system.Stop()
+    println "stopped", system.IsRunning(), system.Update()
+    reports()
+
+    _s := env.Set("DBUS_SYSTEM_BUS_ADDRESS", "unix:abstract=salam-system-nobody")
+    println "no bus", system.Start()
+    reports()
+    show()
+    system.Stop()
+    _r := os.RemoveAll(root)
+end

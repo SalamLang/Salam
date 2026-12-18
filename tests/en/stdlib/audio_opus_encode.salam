@@ -1,0 +1,278 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import audio.opus
+import math
+import mem
+import testing
+
+struct Run:
+    pub pcm: Vector<i16> = Vector {}
+    pub packets: int = 0
+    pub bytes: int = 0
+    pub least: int = 0
+    pub most: int = 0
+    pub mark: u32 = 0 as u32
+    pub matched: bool = true
+end
+
+func sweep(rate: int, channels: int, n: int, from_hz: f64, to_hz: f64): Vector<i16>:
+    mut out := Vector {} as Vector<i16>
+    span := (n as f64) / (rate as f64)
+    repeat n in i:
+        t := (i as f64) / (rate as f64)
+        phase := 2.0 * math.PI * (from_hz * t + (to_hz - from_hz) * t * t / (2.0 * span))
+        repeat channels in c:
+            out.Push(math.Floor(0.5 + 13106.8 * math.Sin(phase + (c as f64) * 0.7)) as i16)
+        end
+    end
+    ret out
+end
+
+func noise(n: int): Vector<i16>:
+    mut out := Vector {} as Vector<i16>
+    mut seed := 1 as u32
+    repeat n:
+        seed = (seed * (1664525 as u32)) + (1013904223 as u32)
+        out.Push((((seed >> 16) as int) * 8000 / 32768 - 8000) as i16)
+    end
+    ret out
+end
+
+func silence(n: int): Vector<i16>:
+    mut out := Vector {} as Vector<i16>
+    repeat n:
+        out.Push(0 as i16)
+    end
+    ret out
+end
+
+func part(all: Vector<i16>, at: int, n: int): Vector<i16>:
+    mut out := Vector {} as Vector<i16>
+    repeat n in i:
+        out.Push(all[at + i])
+    end
+    ret out
+end
+
+func quality(want: Vector<i16>, got: Vector<i16>, delay: int, first: int): f64:
+    mut signal := 0.0
+    mut error := 0.0
+    mut i := first
+    until i < want.Len() and i + delay < got.Len():
+        a := want[i] as f64
+        d := a - (got[i + delay] as f64)
+        signal += a * a
+        error += d * d
+        i++
+    end
+    ret 10.0 * math.Log10(signal / (error + 1.0))
+end
+
+func run(e &: opus.Encoder, pcm: Vector<i16>): Run:
+    mut out := Run { least = 1000000 }
+    mut d := opus.NewDecoder(e.rate, e.channels)
+    size := e.FrameSamples() * e.channels
+    mut at := 0
+    until at + size <= pcm.Len():
+        mut block := part(pcm, at, size)
+        mut ok := false
+        packet := e.Encode(block, ok)
+        testing.AssertTrue(ok)
+        testing.AssertTrue(packet.len > 0)
+        mut back := d.Decode(packet.data, packet.len, ok)
+        testing.AssertTrue(ok)
+        testing.AssertEqInt(back.Len(), size)
+        if d.FinalRange() != e.FinalRange():
+            out.matched = false
+        end
+        each s in back:
+            out.pcm.Push(s)
+        end
+        out.packets++
+        out.bytes += packet.len
+        out.least = math.MinI(out.least, packet.len)
+        out.most = math.MaxI(out.most, packet.len)
+        out.mark = (out.mark * (31 as u32)) ^ e.FinalRange()
+        back.Free()
+        mem.Free(packet.data)
+        block.Free()
+        at += size
+    end
+    d.Free()
+    testing.AssertTrue(out.matched)
+    ret out
+end
+
+func shown(name: str, value: f64, least: f64):
+    testing.AssertMsg(value > least, name + " quality " + value)
+    println name, value > least
+end
+
+func trip(name: str, rate: int, channels: int, bitrate: int, pcm: Vector<i16>, least: f64):
+    mut e := opus.NewEncoder(rate, channels)
+    testing.AssertTrue(e.Ready())
+    testing.AssertEqInt(e.rate, rate)
+    testing.AssertEqInt(e.channels, channels)
+    testing.AssertEqInt(e.FrameSamples(), rate / 50)
+    e.SetBitrate(bitrate)
+    mut r := run(e, pcm)
+    shown(name, quality(pcm, r.pcm, e.Delay() * channels, rate / 20 * channels), least)
+    r.pcm.Free()
+    e.Free()
+end
+
+func refused(e &: opus.Encoder, samples: int):
+    mut pcm := silence(samples)
+    mut ok := true
+    packet := e.Encode(pcm, ok)
+    testing.AssertFalse(ok)
+    testing.AssertEqInt(packet.len, 0)
+    mem.Free(packet.data)
+    pcm.Free()
+end
+
+func main: int:
+    println "bad settings"
+    each rate in [0, 7999, 11025, 44100, 96000]:
+        mut e := opus.NewEncoder(rate, 1)
+        testing.AssertFalse(e.Ready())
+        testing.AssertFalse(e.SetFrame(20.0))
+        refused(e, 0)
+        e.Free()
+    end
+    repeat 0 to 3 in channels:
+        mut e := opus.NewEncoder(48000, channels)
+        testing.AssertTrue(e.Ready() == (channels == 1 or channels == 2))
+        e.Free()
+    end
+
+    println "round trips"
+    mut tone := sweep(48000, 1, 14400, 200.0, 12000.0)
+    trip("sweep", 48000, 1, 96000, tone, 18.0)
+    pair := sweep(48000, 2, 14400, 200.0, 6000.0)
+    trip("stereo sweep", 48000, 2, 128000, pair, 18.0)
+    hiss := noise(14400)
+    trip("noise", 48000, 1, 256000, hiss, 7.0)
+    each rate in [8000, 12000, 16000, 24000]:
+        mut low := sweep(rate, 1, rate * 3 / 10, 200.0, (rate as f64) * 0.3)
+        trip("sweep at " + rate, rate, 1, 64000, low, 12.0)
+        low.Free()
+    end
+
+    println "silence"
+    quiet := silence(9600)
+    mut still := opus.NewEncoder(48000, 1)
+    mut hush := run(still, quiet)
+    mut peak := 0
+    each s in hush.pcm:
+        peak = math.MaxI(peak, math.AbsI(s as int))
+    end
+    println "stays silent", peak <= 1, "in tiny packets", hush.most <= 4
+    hush.pcm.Free()
+    still.Free()
+
+    println "frame sizes"
+    each ms in [2.5, 5.0, 10.0, 20.0, 40.0, 60.0]:
+        mut e := opus.NewEncoder(48000, 2)
+        testing.AssertTrue(e.SetFrame(ms))
+        e.SetBitrate(96000)
+        mut r := run(e, pair)
+        shown(ms + " ms, " + e.FrameSamples() + " samples, " + r.packets + " packets", quality(pair, r.pcm, 2 * e.Delay(), 4800), 9.0)
+        r.pcm.Free()
+        e.Free()
+    end
+
+    println "constant rate"
+    mut c := opus.NewEncoder(48000, 1)
+    each ms in [1.0, 3.0, 15.0, 80.0, 1000000000000.0, -20.0]:
+        testing.AssertFalse(c.SetFrame(ms))
+    end
+    testing.AssertEqInt(c.FrameSamples(), 960)
+    c.SetVBR(false)
+    c.SetBitrate(64000)
+    mut even := run(c, tone)
+    println even.least, even.most
+    even.pcm.Free()
+
+    println "bitrate changes while running"
+    c.SetBitrate(24000)
+    mut small := run(c, tone)
+    c.SetBitrate(128000)
+    mut big := run(c, tone)
+    println small.least, small.most, big.least, big.most
+    small.pcm.Free()
+    big.pcm.Free()
+    c.SetVBR(true)
+    c.SetBitrate(0)
+    mut free := run(c, tone)
+    testing.AssertTrue(free.bytes > 0)
+    free.pcm.Free()
+    refused(c, 0)
+    refused(c, 959)
+    refused(c, 961)
+    c.Free()
+    c.Free()
+    refused(c, 960)
+
+    println "complexity and loss"
+    repeat 0 to 10 by 5 in level:
+        mut e := opus.NewEncoder(48000, 2)
+        e.SetComplexity(level)
+        e.SetLoss(level * 2)
+        mut r := run(e, pair)
+        shown("complexity " + level, quality(pair, r.pcm, 2 * e.Delay(), 4800), 9.0)
+        r.pcm.Free()
+        e.Free()
+    end
+
+    println "reset"
+    mut e := opus.NewEncoder(48000, 1)
+    e.SetBitrate(48000)
+    first := run(e, tone)
+    second := run(e, tone)
+    e.Reset()
+    third := run(e, tone)
+    println "same after reset", first.mark == third.mark, first.mark == second.mark
+    e.Free()
+
+    println "a packet goes missing"
+    mut sender := opus.NewEncoder(48000, 1)
+    sender.SetLoss(20)
+    sender.SetFrame(10.0)
+    mut listener := opus.NewDecoder(48000, 1)
+    mut heard := Vector {} as Vector<i16>
+    repeat 30 in i:
+        mut block := part(tone, i * 480, 480)
+        mut ok := false
+        packet := sender.Encode(block, ok)
+        mut back := i % 10 == 7 ? listener.DecodeLost(480) : listener.Decode(packet.data, packet.len, ok)
+        each s in back:
+            heard.Push(s)
+        end
+        back.Free()
+        mem.Free(packet.data)
+        block.Free()
+    end
+    testing.AssertEqInt(heard.Len(), tone.Len())
+    shown("still recognisable", quality(tone, heard, 120, 4800), 2.0)
+    sender.Free()
+    listener.Free()
+
+    each v in [tone, pair, hiss, quiet, heard, first.pcm, second.pcm, third.pcm]:
+        v.Free()
+    end
+    ret testing.Summary()
+end

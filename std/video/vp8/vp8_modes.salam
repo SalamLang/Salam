@@ -1,0 +1,305 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package vp8
+
+const _VP8_ZERO := 5
+
+const _VP8_NEAR := 6
+
+const _VP8_SPLIT := 7
+
+const _VP8_INTRA4 := 4
+
+func _vp8_mv_part(br &: _Vp8Br, p: u8*, at: int): int:
+    mut x := 0
+    if _vp8_bit(br, p[at] as int) == 1:
+        repeat 3 in i:
+            x += _vp8_bit(br, p[at + 9 + i] as int) << i
+        end
+        repeat 9 to 4 in i:
+            x += _vp8_bit(br, p[at + 9 + i] as int) << i
+        end
+        if (x & 65520) == 0 or _vp8_bit(br, p[at + 12] as int) == 1:
+            x += 8
+        end
+    else _vp8_bit(br, p[at + 2] as int) == 0:
+        if _vp8_bit(br, p[at + 3] as int) == 0:
+            x = _vp8_bit(br, p[at + 4] as int)
+        else:
+            x = 2 + _vp8_bit(br, p[at + 5] as int)
+        end
+    else _vp8_bit(br, p[at + 6] as int) == 0:
+        x = 4 + _vp8_bit(br, p[at + 7] as int)
+    else:
+        x = 6 + _vp8_bit(br, p[at + 8] as int)
+    end
+    if x != 0 and _vp8_bit(br, p[at + 1] as int) == 1:
+        x = -x
+    end
+    ret x * 2
+end
+
+func _vp8_read_mv(br &: _Vp8Br, p: u8*, best: int): int:
+    row := _vp8_mv_part(br, p, 0) + (best >> 16)
+    col := _vp8_mv_part(br, p, 19) + _vp8_i16(best)
+    ret _vp8_pack(row, col)
+end
+
+func _vp8_bound_mv(st &: _Vp8State, mv: int, mx: int, my: int): int:
+    row := _vp8_sclip(mv >> 16, -(my + 1) * 128, (st.mbh - my) * 128)
+    col := _vp8_sclip(_vp8_i16(mv), -(mx + 1) * 128, (st.mbw - mx) * 128)
+    ret _vp8_pack(row, col)
+end
+
+func _vp8_turn(mv: int): int:
+    ret _vp8_pack(-(mv >> 16), -_vp8_i16(mv))
+end
+
+func _vp8_split(st &: _Vp8State, br &: _Vp8Br, at: int, best: int):
+    mut kind := 3
+    if _vp8_bit(br, 110) == 1:
+        kind = 2
+        if _vp8_bit(br, 111) == 1:
+            kind = _vp8_bit(br, 150)
+        end
+    end
+    parts := kind == 3 ? 16 : (kind == 2 ? 4 : 2)
+    each_n := 16 / parts
+    own := at * 16
+    left := at - 1
+    above := at - st.mis
+    repeat parts in j:
+        k := _VP8_SPLIT_FILL[kind * 16 + j * each_n]
+        mut lm := 0
+        if (k & 3) != 0:
+            lm = st.subs[own + k - 1]
+        else st.modes[left] as int == _VP8_SPLIT:
+            lm = st.subs[left * 16 + k + 3]
+        else:
+            lm = st.mvs[left]
+        end
+        mut am := 0
+        if k > 3:
+            am = st.subs[own + k - 4]
+        else st.modes[above] as int == _VP8_SPLIT:
+            am = st.subs[above * 16 + k + 12]
+        else:
+            am = st.mvs[above]
+        end
+        ctx := ((am == 0 ? 4 : 0) + (lm == 0 ? 2 : 0) + (lm == am ? 1 : 0)) * 3
+        mut mv := lm
+        if _vp8_bit(br, _VP8_SPLIT_PROB[ctx]) == 1:
+            mv = am
+            if _vp8_bit(br, _VP8_SPLIT_PROB[ctx + 1]) == 1:
+                mv = 0
+                if _vp8_bit(br, _VP8_SPLIT_PROB[ctx + 2]) == 1:
+                    mv = _vp8_read_mv(br, st.mvp, best)
+                end
+            end
+        end
+        repeat each_n in i:
+            st.subs[own + _VP8_SPLIT_FILL[kind * 16 + j * each_n + i]] = mv
+        end
+    end
+    st.mvs[at] = st.subs[own + 15]
+    st.modes[at] = _VP8_SPLIT as u8
+end
+
+func _vp8_signs(st &: _Vp8State, ref: int): bool:
+    ret ref == 2 ? st.sign_golden : (ref == 3 ? st.sign_alt : false)
+end
+
+func _vp8_inter_mode(st &: _Vp8State, br &: _Vp8Br, at: int, mx: int, my: int, ref: int):
+    mut found := [0, 0, 0, 0]
+    mut count := [0, 0, 0, 0]
+    mut n := 0
+    flip := _vp8_signs(st, ref)
+    above := at - st.mis
+    repeat 3 in k:
+        near := k == 0 ? above : (k == 1 ? at - 1 : above - 1)
+        weight := k == 2 ? 1 : 2
+        nref := st.refs[near] as int
+        if nref > 0:
+            mut mv := st.mvs[near]
+            if mv == 0:
+                count[0] += weight
+            else:
+                if _vp8_signs(st, nref) != flip:
+                    mv = _vp8_turn(mv)
+                end
+                if n == 0 or mv != found[n]:
+                    n++
+                    found[n] = mv
+                end
+                count[n] += weight
+            end
+        end
+    end
+    if _vp8_bit(br, _VP8_MODE_CTX[count[0] * 4]) == 0:
+        st.modes[at] = _VP8_ZERO as u8
+        st.mvs[at] = 0
+        ret
+    end
+    if count[3] > 0 and found[n] == found[1]:
+        count[1]++
+    end
+    if count[2] > count[1]:
+        c := count[1]
+        count[1] = count[2]
+        count[2] = c
+        m := found[1]
+        found[1] = found[2]
+        found[2] = m
+    end
+    st.modes[at] = _VP8_NEAR as u8
+    if _vp8_bit(br, _VP8_MODE_CTX[count[1] * 4 + 1]) == 0:
+        st.mvs[at] = _vp8_bound_mv(st, found[1], mx, my)
+        ret
+    end
+    if _vp8_bit(br, _VP8_MODE_CTX[count[2] * 4 + 2]) == 0:
+        st.mvs[at] = _vp8_bound_mv(st, found[2], mx, my)
+        ret
+    end
+    best := _vp8_bound_mv(st, count[1] >= count[0] ? found[1] : 0, mx, my)
+    mut splits := 0
+    if st.modes[above] as int == _VP8_SPLIT:
+        splits += 2
+    end
+    if st.modes[at - 1] as int == _VP8_SPLIT:
+        splits += 2
+    end
+    if st.modes[above - 1] as int == _VP8_SPLIT:
+        splits++
+    end
+    if _vp8_bit(br, _VP8_MODE_CTX[splits * 4 + 3]) == 1:
+        _vp8_split(st, br, at, best)
+    else:
+        st.mvs[at] = _vp8_read_mv(br, st.mvp, best)
+    end
+end
+
+func _vp8_tree4(br &: _Vp8Br, at: int): int:
+    if _vp8_bit(br, _VP8_BMODES[at]) == 0:
+        ret 0
+    end
+    if _vp8_bit(br, _VP8_BMODES[at + 1]) == 0:
+        ret 1
+    end
+    if _vp8_bit(br, _VP8_BMODES[at + 2]) == 0:
+        ret 2
+    end
+    if _vp8_bit(br, _VP8_BMODES[at + 3]) == 0:
+        if _vp8_bit(br, _VP8_BMODES[at + 4]) == 0:
+            ret 3
+        end
+        ret 4 + _vp8_bit(br, _VP8_BMODES[at + 5])
+    end
+    if _vp8_bit(br, _VP8_BMODES[at + 6]) == 0:
+        ret 6
+    end
+    if _vp8_bit(br, _VP8_BMODES[at + 7]) == 0:
+        ret 7
+    end
+    ret 8 + _vp8_bit(br, _VP8_BMODES[at + 8])
+end
+
+func _vp8_key_mode(st &: _Vp8State, br &: _Vp8Br, mx: int): int:
+    if _vp8_bit(br, 145) == 1:
+        mut mode := 0
+        if _vp8_bit(br, 156) == 1:
+            mode = _vp8_bit(br, 128) == 1 ? 1 : 3
+        else:
+            mode = _vp8_bit(br, 163) == 1 ? 2 : 0
+        end
+        repeat 4 in i:
+            st.intra_t[mx * 4 + i] = mode as u8
+            st.intra_l[i] = mode
+        end
+        ret mode
+    end
+    repeat 4 in yy:
+        mut m := st.intra_l[yy]
+        repeat 4 in xx:
+            m = _vp8_tree4(br, ((st.intra_t[mx * 4 + xx] as int) * 10 + m) * 9)
+            st.intra_t[mx * 4 + xx] = m as u8
+            st.small[yy * 4 + xx] = m
+        end
+        st.intra_l[yy] = m
+    end
+    ret _VP8_INTRA4
+end
+
+func _vp8_chroma_mode(br &: _Vp8Br, p0: int, p1: int, p2: int): int:
+    if _vp8_bit(br, p0) == 0:
+        ret 0
+    end
+    if _vp8_bit(br, p1) == 0:
+        ret 2
+    end
+    ret _vp8_bit(br, p2) == 1 ? 1 : 3
+end
+
+func _vp8_intra_mode(st &: _Vp8State, br &: _Vp8Br): int:
+    p := st.ymp
+    if _vp8_bit(br, p[0] as int) == 0:
+        ret 0
+    end
+    if _vp8_bit(br, p[1] as int) == 0:
+        ret _vp8_bit(br, p[2] as int) == 0 ? 2 : 3
+    end
+    if _vp8_bit(br, p[3] as int) == 0:
+        ret 1
+    end
+    repeat 16 in i:
+        st.small[i] = _vp8_tree4(br, 900)
+    end
+    ret _VP8_INTRA4
+end
+
+func _vp8_modes_mb(st &: _Vp8State, br &: _Vp8Br, mx: int, my: int, at: int):
+    if st.map_on:
+        mut seg := 0
+        if _vp8_bit(br, st.tree0) == 0:
+            seg = _vp8_bit(br, st.tree1)
+        else:
+            seg = 2 + _vp8_bit(br, st.tree2)
+        end
+        st.segs[at] = seg as u8
+    else st.key:
+        st.segs[at] = 0 as u8
+    end
+    st.skip = st.skip_on and _vp8_bit(br, st.skip_p) == 1
+    if st.key:
+        st.refs[at] = 0 as u8
+        st.mvs[at] = 0
+        st.modes[at] = _vp8_key_mode(st, br, mx) as u8
+        st.chroma = _vp8_chroma_mode(br, 142, 114, 183)
+        ret
+    end
+    if _vp8_bit(br, st.p_intra) == 0:
+        st.refs[at] = 0 as u8
+        st.mvs[at] = 0
+        st.modes[at] = _vp8_intra_mode(st, br) as u8
+        st.chroma = _vp8_chroma_mode(
+            br, st.ymp[4] as int, st.ymp[5] as int, st.ymp[6] as int
+        )
+        ret
+    end
+    mut ref := 1
+    if _vp8_bit(br, st.p_last) == 1:
+        ref = 2 + _vp8_bit(br, st.p_golden)
+    end
+    st.refs[at] = ref as u8
+    _vp8_inter_mode(st, br, at, mx, my, ref)
+end

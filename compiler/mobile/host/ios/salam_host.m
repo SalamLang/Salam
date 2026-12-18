@@ -1520,6 +1520,7 @@ static NSMutableDictionary<NSString *, NSString *> *g_bt_records;
 static int g_bt_scanning;
 static int g_bt_wanted;
 static int g_bt_round;
+static void ble_radio_changed(void);
 
 static void bt_end(void)
 {
@@ -1565,6 +1566,7 @@ static void bt_open(void)
     } else if (central.state != CBManagerStateUnknown && central.state != CBManagerStateResetting && (g_bt_wanted > 0 || g_bt_scanning)) {
         bt_end();
     }
+    ble_radio_changed();
     salam_host_post(SALAM_EV_DEVICE, 1, 0, 0, 0, 0, NULL);
 }
 

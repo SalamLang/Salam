@@ -1,0 +1,625 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package sctp
+
+func _prepare(c &: Core, settings: Settings):
+    c.set = settings
+    c.table = _crc_table()
+    c.secret = _random(32)
+    c.tag = _random32()
+    if c.tag == 0:
+        c.tag = 1 as i64
+    end
+    c.next_tsn = _random32()
+    c.acked = _plus(c.next_tsn, -1 as i64)
+    c.ask_seq = c.next_tsn
+    c.cwnd = PACKET_SIZE * 4
+end
+
+func _adopt(c &: Core, p: Peer, now: i64):
+    c.peer_tag = p.tag
+    c.window = p.window
+    c.threshold = p.window
+    c.outs = c.set.streams < p.ins ? c.set.streams : p.ins
+    c.ins = c.set.streams < p.outs ? c.set.streams : p.outs
+    c.seen = _plus(p.tsn, -1 as i64)
+    c.peer_seq = p.tsn
+    c.skips = p.skips
+    c.resets = p.resets
+    c.beat_at = now + ((_BEAT_EVERY + c.rto) as i64)
+end
+
+func _hello(c: Core, kind: int): Vector<u8>:
+    mut out := _chunk(kind, 0)
+    _put32(out, c.tag)
+    _put32(out, c.set.receive_buffer as i64)
+    _put16(out, c.set.streams)
+    _put16(out, c.set.streams)
+    _put32(out, c.next_tsn)
+    _put16(out, _PARAM_FORWARD)
+    _put16(out, 4)
+    _put16(out, _PARAM_EXTENSIONS)
+    _put16(out, 6)
+    out.Push(_RECONFIG as u8)
+    out.Push(_FORWARD as u8)
+    _pad(out)
+    ret out
+end
+
+func _say_init(c &: Core, now: i64):
+    mut e := _hello(c, _INIT)
+    _sized(e)
+    _emit(c, 0 as i64, e)
+    c.open_at = now + (c.rto as i64)
+end
+
+func _say_cookie(c &: Core, now: i64):
+    mut e := _chunk(_COOKIE_ECHO, 0)
+    _add_bytes(e, c.cookie, 0, c.cookie.Len())
+    _sized(e)
+    _emit(c, c.peer_tag, e)
+    c.open_at = now + (c.rto as i64)
+end
+
+func _start(c &: Core, now: i64):
+    c.step = _AT_WAIT
+    c.status = State.Connecting
+    c.open_tries = 0
+    _say_init(c, now)
+end
+
+func _open(c &: Core):
+    c.step = _AT_OPEN
+    c.status = State.Connected
+    c.open_at = -1
+    c.errors = 0
+    c.rto = _RTO_FIRST
+    c.cookie.Free()
+    c.cookie = Vector {} as Vector<u8>
+end
+
+func _quiet(c &: Core):
+    c.open_at = -1
+    c.data_at = -1
+    c.sack_at = -1
+    c.ask_at = -1
+    c.beat_at = -1
+    c.close_at = -1
+    c.guard_at = -1
+    repeat c.queue.Len() - c.queue_at in i:
+        mut m := c.queue.Get(c.queue_at + i)
+        m.data.Free()
+    end
+    c.queue.Clear()
+    c.queue_at = 0
+    repeat c.flight.Len() in i:
+        mut p := c.flight.Get(i)
+        p.data.Free()
+    end
+    c.flight.Clear()
+    repeat c.parts.Len() in i:
+        _drop_part(c, c.parts.Get(i))
+    end
+    c.parts.Clear()
+    _forget_waiting(c, -1)
+    repeat c.control.Len() in i:
+        mut e := c.control.Get(i)
+        e.Free()
+    end
+    c.control.Clear()
+    c.packet.Free()
+    c.packet = Vector {} as Vector<u8>
+    c.ask.Free()
+    c.ask = Vector {} as Vector<u8>
+    c.ask_streams.Clear()
+    c.wanted.Clear()
+    c.hold.Clear()
+    c.hold_tsn = -1
+    c.cookie.Free()
+    c.cookie = Vector {} as Vector<u8>
+    c.flying = 0
+    c.queued = 0
+    c.step = _AT_END
+end
+
+func _fail(c &: Core, why: str):
+    if c.step == _AT_END:
+        ret
+    end
+    _quiet(c)
+    c.status = State.Failed
+    c.reason = why
+end
+
+func _end(c &: Core):
+    _quiet(c)
+    c.status = State.Closed
+end
+
+func _abort(c &: Core, cause: int, why: str):
+    if c.step == _AT_END:
+        ret
+    end
+    if c.step >= _AT_ECHOED:
+        mut e := _chunk(_ABORT, 0)
+        _put16(e, cause)
+        _put16(e, 4)
+        _sized(e)
+        _emit(c, c.peer_tag, e)
+    end
+    _fail(c, why)
+end
+
+func _read_hello(d: Vector<u8>, at: int, n: int, unknown &: Vector<u8>): Peer:
+    mut p := Peer {}
+    p.tag = _get32(d, at)
+    p.window = _get32(d, at + 4)
+    p.outs = _get16(d, at + 8)
+    p.ins = _get16(d, at + 10)
+    p.tsn = _get32(d, at + 12)
+    mut pos := 16
+    until pos + 4 <= n:
+        kind := _get16(d, at + pos)
+        size := _get16(d, at + pos + 2)
+        if size < 4 or pos + size > n:
+            break
+        end
+        if kind == _PARAM_FORWARD:
+            p.skips = true
+        else kind == _PARAM_EXTENSIONS:
+            repeat size - 4 in i:
+                if d.Get(at + pos + 4 + i) as int == _RECONFIG:
+                    p.resets = true
+                end
+            end
+        else kind == _PARAM_COOKIE:
+            p.cookie_at = at + pos + 4
+            p.cookie_size = size - 4
+        else kind > 13 or kind < 5 or kind == 10:
+            if (kind & 0x4000) != 0 and unknown.Len() + size + 8 <= 256:
+                _put16(unknown, _PARAM_UNKNOWN)
+                _put16(unknown, 4 + size)
+                _add_bytes(unknown, d, at + pos, size)
+                _pad(unknown)
+            end
+            if (kind & 0x8000) == 0:
+                break
+            end
+        end
+        pos += _padded(size)
+    end
+    ret p
+end
+
+func _on_init(c &: Core, d: Vector<u8>, at: int, n: int, now: i64):
+    if c.step > _AT_ECHOED or n < 16:
+        ret
+    end
+    mut unknown := Vector {} as Vector<u8>
+    p := _read_hello(d, at, n, unknown)
+    if p.tag == 0 or p.outs == 0 or p.ins == 0:
+        unknown.Free()
+        ret
+    end
+    mut cookie := _make_cookie(c, p, now)
+    mut e := _hello(c, _INIT_ACK)
+    _put16(e, _PARAM_COOKIE)
+    _put16(e, 4 + cookie.Len())
+    _add_bytes(e, cookie, 0, cookie.Len())
+    _add_bytes(e, unknown, 0, unknown.Len())
+    _sized(e)
+    _emit(c, p.tag, e)
+    cookie.Free()
+    unknown.Free()
+end
+
+func _on_init_ack(c &: Core, d: Vector<u8>, at: int, n: int, now: i64):
+    if c.step != _AT_WAIT or n < 16:
+        ret
+    end
+    mut unknown := Vector {} as Vector<u8>
+    p := _read_hello(d, at, n, unknown)
+    unknown.Free()
+    if p.tag == 0 or p.outs == 0 or p.ins == 0 or p.cookie_size < 1 or p.cookie_size > _MAX_COOKIE:
+        ret
+    end
+    _adopt(c, p, now)
+    c.beat_at = -1
+    c.cookie.Free()
+    c.cookie = _part_of(d, p.cookie_at, p.cookie_size)
+    c.step = _AT_ECHOED
+    c.open_tries = 0
+    c.rto = _RTO_FIRST
+    _say_cookie(c, now)
+end
+
+func _on_cookie(c &: Core, d: Vector<u8>, at: int, n: int, tag: i64, now: i64): bool:
+    if tag != c.tag or not _is_my_cookie(c, d, at, n):
+        ret false
+    end
+    p := _cookie_peer(d, at)
+    if c.step >= _AT_OPEN:
+        if c.step == _AT_END or p.tag != c.peer_tag:
+            ret false
+        end
+        mut again := _chunk(_COOKIE_ACK, 0)
+        _tell(c, again)
+        ret true
+    end
+    age := now - _cookie_time(d, at)
+    if age < 0 or age > (_COOKIE_LIFE as i64):
+        mut old := _chunk(_ERROR, 0)
+        _put16(old, 3)
+        _put16(old, 8)
+        _put32(old, 0 as i64)
+        _sized(old)
+        _emit(c, p.tag, old)
+        ret false
+    end
+    _adopt(c, p, now)
+    _open(c)
+    mut e := _chunk(_COOKIE_ACK, 0)
+    _tell(c, e)
+    ret true
+end
+
+func _on_error(c &: Core, d: Vector<u8>, at: int, n: int, now: i64):
+    if c.step == _AT_ECHOED and n >= 4 and _get16(d, at) == 3:
+        c.step = _AT_WAIT
+        _say_init(c, now)
+    end
+end
+
+func _on_beat(c &: Core, d: Vector<u8>, at: int, n: int):
+    if c.step < _AT_OPEN:
+        ret
+    end
+    mut e := _chunk(_HEARTBEAT_ACK, 0)
+    _add_bytes(e, d, at, n)
+    _sized(e)
+    _tell(c, e)
+end
+
+func _on_beat_ack(c &: Core, d: Vector<u8>, at: int, n: int, now: i64):
+    if c.beat_sent < 0 or n != 4 + c.beat.Len():
+        ret
+    end
+    repeat c.beat.Len() in i:
+        if d.Get(at + 4 + i) != c.beat.Get(i):
+            ret
+        end
+    end
+    _measure(c, now - c.beat_sent)
+    c.beat_sent = -1
+    c.errors = 0
+end
+
+func _beat(c &: Core, now: i64):
+    if c.beat_sent >= 0:
+        c.errors++
+        if c.errors > _TRIES:
+            _fail(c, "the other side stopped answering")
+            ret
+        end
+    end
+    c.beat.Free()
+    c.beat = _random(8)
+    c.beat_sent = now
+    mut e := _chunk(_HEARTBEAT, 0)
+    _put16(e, 1)
+    _put16(e, 4 + c.beat.Len())
+    _add_bytes(e, c.beat, 0, c.beat.Len())
+    _sized(e)
+    _tell(c, e)
+    c.beat_at = now + ((_BEAT_EVERY + c.rto) as i64)
+end
+
+func _shut(c &: Core, now: i64):
+    if c.step < _AT_OPEN:
+        _end(c)
+        ret
+    end
+    if c.step != _AT_OPEN:
+        ret
+    end
+    c.step = _AT_PENDING
+    c.status = State.Closing
+    c.guard_at = now + (_CLOSE_GUARD as i64)
+    _flush(c, now)
+end
+
+func _say_shutdown(c &: Core, now: i64):
+    mut e := _chunk(c.step == _AT_SENT ? _SHUTDOWN : _SHUTDOWN_ACK, 0)
+    if c.step == _AT_SENT:
+        _put32(e, c.seen)
+    end
+    _sized(e)
+    _need(c, e.Len())
+    _add_bytes(c.packet, e, 0, e.Len())
+    e.Free()
+    c.close_at = now + (c.rto as i64)
+end
+
+func _move_shutdown(c &: Core, now: i64):
+    if c.flight.Len() > 0 or _has_queued(c):
+        ret
+    end
+    if c.step == _AT_PENDING:
+        c.step = _AT_SENT
+        c.beat_at = -1
+        _say_shutdown(c, now)
+    else c.step == _AT_RECEIVED:
+        c.step = _AT_ACK_SENT
+        c.beat_at = -1
+        _say_shutdown(c, now)
+    end
+end
+
+func _say_done(c &: Core):
+    mut e := _chunk(_SHUTDOWN_DONE, 0)
+    _emit(c, c.peer_tag, e)
+end
+
+func _on_shutdown(c &: Core, d: Vector<u8>, at: int, n: int, now: i64):
+    if n < 4 or c.step < _AT_OPEN or c.step == _AT_END:
+        ret
+    end
+    _take_ack(c, d, 0, -1, _get32(d, at), 0 as i64, now)
+    if c.step == _AT_OPEN or c.step == _AT_PENDING:
+        c.step = _AT_RECEIVED
+        c.status = State.Closing
+        if c.guard_at < 0:
+            c.guard_at = now + (_CLOSE_GUARD as i64)
+        end
+    else c.step == _AT_SENT:
+        c.step = _AT_ACK_SENT
+        c.close_tries = 0
+        _say_shutdown(c, now)
+    else c.step == _AT_ACK_SENT:
+        _say_shutdown(c, now)
+    end
+end
+
+func _on_chunk(
+    c &: Core, d: Vector<u8>, kind: int, flags: int, at: int, n: int, now: i64
+): bool:
+    if kind == _DATA:
+        _on_data(c, d, at, n, flags)
+    else kind == _SACK:
+        _on_sack(c, d, at, n, now)
+    else kind == _INIT_ACK:
+        _on_init_ack(c, d, at, n, now)
+        ret false
+    else kind == _HEARTBEAT:
+        _on_beat(c, d, at, n)
+    else kind == _HEARTBEAT_ACK:
+        _on_beat_ack(c, d, at, n, now)
+    else kind == _SHUTDOWN:
+        _on_shutdown(c, d, at, n, now)
+    else kind == _SHUTDOWN_ACK:
+        if c.step == _AT_SENT or c.step == _AT_ACK_SENT:
+            _end(c)
+            _say_done(c)
+        end
+        ret false
+    else kind == _ERROR:
+        _on_error(c, d, at, n, now)
+    else kind == _COOKIE_ACK:
+        if c.step == _AT_ECHOED:
+            _open(c)
+            c.beat_at = now + ((_BEAT_EVERY + c.rto) as i64)
+        end
+    else kind == _RECONFIG:
+        _on_reconfig(c, d, at, n)
+    else kind == _FORWARD:
+        _on_forward(c, d, at, n)
+    else kind != _INIT and kind != _COOKIE_ECHO and kind != _SHUTDOWN_DONE:
+        if (kind & 0x40) != 0 and c.step >= _AT_OPEN and n <= 256:
+            mut e := _chunk(_ERROR, 0)
+            _put16(e, 6)
+            _put16(e, 8 + n)
+            _add_bytes(e, d, at - 4, n + 4)
+            _sized(e)
+            _tell(c, e)
+        end
+        ret (kind & 0x80) != 0
+    end
+    ret c.step != _AT_END
+end
+
+func _take_single(
+    c &: Core, d: Vector<u8>, kind: int, flags: int, n: int, tag: i64, now: i64
+): bool:
+    if kind == _INIT:
+        if tag == 0 and _HEADER + _padded(n + 4) >= d.Len():
+            _on_init(c, d, 16, n, now)
+        end
+        ret true
+    end
+    if kind == _ABORT or kind == _SHUTDOWN_DONE:
+        mine := (flags & 1) == 0 ? tag == c.tag : tag == c.peer_tag and c.peer_tag != 0
+        if mine and kind == _ABORT and c.step != _AT_NEW:
+            _fail(c, "the other side ended the association")
+        else mine and kind == _SHUTDOWN_DONE and c.step == _AT_ACK_SENT:
+            _end(c)
+        end
+        ret true
+    end
+    if c.step == _AT_END:
+        if kind == _SHUTDOWN_ACK and tag == c.tag and c.status == State.Closed and c.peer_tag != 0:
+            _say_done(c)
+        end
+        ret true
+    end
+    ret false
+end
+
+func _feed(c &: Core, d: Vector<u8>, now: i64):
+    if d.Len() < _HEADER + 4 or d.Len() > 65535:
+        ret
+    end
+    if _get16(d, 0) != c.set.remote_port or _get16(d, 2) != c.set.local_port:
+        ret
+    end
+    if not _is_sound(c.table, d):
+        ret
+    end
+    tag := _get32(d, 4)
+    mut pos := _HEADER
+    c.arrived = false
+    until pos + 4 <= d.Len():
+        kind := d.Get(pos) as int
+        flags := d.Get(pos + 1) as int
+        size := _get16(d, pos + 2)
+        if size < 4 or pos + size > d.Len():
+            break
+        end
+        if pos == _HEADER and _take_single(c, d, kind, flags, size - 4, tag, now):
+            ret
+        end
+        if kind == _COOKIE_ECHO:
+            if pos != _HEADER or not _on_cookie(c, d, pos + 4, size - 4, tag, now):
+                break
+            end
+        else tag != c.tag or kind == _ABORT:
+            if tag == c.tag:
+                _fail(c, "the other side ended the association")
+            end
+            break
+        else not _on_chunk(c, d, kind, flags, pos + 4, size - 4, now):
+            break
+        end
+        pos += _padded(size)
+    end
+    if c.arrived and c.step == _AT_SENT:
+        _say_shutdown(c, now)
+    end
+    if c.arrived and not c.sack_now:
+        c.fresh++
+        if c.fresh >= 2:
+            c.sack_now = true
+        else:
+            c.sack_at = now + (_SACK_DELAY as i64)
+        end
+    end
+    _flush(c, now)
+end
+
+func _due(at: i64, now: i64): bool:
+    ret at >= 0 and now >= at
+end
+
+func _longer(c &: Core):
+    c.rto *= 2 > _RTO_MOST ? _RTO_MOST : c.rto * 2
+end
+
+func _tick(c &: Core, now: i64):
+    if c.step == _AT_NEW or c.step == _AT_END:
+        ret
+    end
+    if _due(c.open_at, now):
+        c.open_tries++
+        if c.open_tries > _TRIES_OPEN:
+            _fail(c, "the other side did not answer")
+            ret
+        end
+        _longer(c)
+        if c.step == _AT_WAIT:
+            _say_init(c, now)
+        else:
+            _say_cookie(c, now)
+        end
+    end
+    if _due(c.guard_at, now):
+        _abort(c, 12, "the other side did not finish the shutdown")
+        ret
+    end
+    if _due(c.sack_at, now):
+        c.sack_now = true
+    end
+    if _due(c.data_at, now):
+        _data_timeout(c, now)
+    end
+    if _due(c.ask_at, now):
+        c.ask_tries++
+        if c.ask_tries > _TRIES:
+            _fail(c, "the other side did not answer a stream reset")
+            ret
+        end
+        _write_ask(c, now)
+    end
+    if _due(c.beat_at, now):
+        _beat(c, now)
+    end
+    if _due(c.close_at, now):
+        c.close_tries++
+        if c.close_tries > _TRIES:
+            if c.step == _AT_ACK_SENT:
+                _end(c)
+            else:
+                _fail(c, "the other side did not finish the shutdown")
+            end
+            ret
+        end
+        _longer(c)
+        _say_shutdown(c, now)
+    end
+    _flush(c, now)
+end
+
+func _earlier(a: i64, b: i64): i64:
+    if b < 0:
+        ret a
+    end
+    ret a < 0 or b < a ? b : a
+end
+
+func _deadline(c: Core): i64:
+    mut at := _earlier(c.open_at, c.data_at)
+    at = _earlier(at, c.sack_at)
+    at = _earlier(at, c.ask_at)
+    at = _earlier(at, c.beat_at)
+    at = _earlier(at, c.close_at)
+    ret _earlier(at, c.guard_at)
+end
+
+func _free_core(c &: Core):
+    _quiet(c)
+    repeat c.out.Len() - c.out_at in i:
+        mut one := c.out.Get(c.out_at + i)
+        one.Free()
+    end
+    repeat c.events.Len() - c.events_at in i:
+        mut one := c.events.Get(c.events_at + i)
+        one.Free()
+    end
+    c.table.Free()
+    c.secret.Free()
+    c.out.Free()
+    c.control.Free()
+    c.events.Free()
+    c.queue.Free()
+    c.flight.Free()
+    c.out_ssn.Free()
+    c.closing.Free()
+    c.ranges.Free()
+    c.repeats.Free()
+    c.parts.Free()
+    c.waiting.Free()
+    c.in_ssn.Free()
+    c.ask_streams.Free()
+    c.wanted.Free()
+    c.hold.Free()
+    c.beat.Free()
+end

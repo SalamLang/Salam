@@ -506336,6 +506336,2329 @@ end
 _append(p.payload, data, start, stop - start)
 ret p
 end
+package sctp
+func _prepare(c &: Core, settings: Settings):
+c.set = settings
+c.table = _crc_table()
+c.secret = _random(32)
+c.tag = _random32()
+if c.tag == 0:
+c.tag = 1 as i64
+end
+c.next_tsn = _random32()
+c.acked = _plus(c.next_tsn, -1 as i64)
+c.ask_seq = c.next_tsn
+c.cwnd = PACKET_SIZE * 4
+end
+func _adopt(c &: Core, p: Peer, now: i64):
+c.peer_tag = p.tag
+c.window = p.window
+c.threshold = p.window
+c.outs = c.set.streams < p.ins ? c.set.streams : p.ins
+c.ins = c.set.streams < p.outs ? c.set.streams : p.outs
+c.seen = _plus(p.tsn, -1 as i64)
+c.peer_seq = p.tsn
+c.skips = p.skips
+c.resets = p.resets
+c.beat_at = now + ((_BEAT_EVERY + c.patience) as i64)
+end
+func _hello(c: Core, kind: int): Vector<u8>:
+mut out := _chunk(kind, 0)
+_put32(out, c.tag)
+_put32(out, c.set.receive_buffer as i64)
+_put16(out, c.set.streams)
+_put16(out, c.set.streams)
+_put32(out, c.next_tsn)
+_put16(out, _PARAM_FORWARD)
+_put16(out, 4)
+_put16(out, _PARAM_EXTENSIONS)
+_put16(out, 6)
+out.Push(_RECONFIG as u8)
+out.Push(_FORWARD as u8)
+_pad(out)
+ret out
+end
+func _say_init(c &: Core, now: i64):
+mut e := _hello(c, _INIT)
+_sized(e)
+_emit(c, 0 as i64, e)
+c.open_at = now + (c.patience as i64)
+end
+func _say_cookie(c &: Core, now: i64):
+mut e := _chunk(_COOKIE_ECHO, 0)
+_add_bytes(e, c.cookie, 0, c.cookie.Len())
+_sized(e)
+_emit(c, c.peer_tag, e)
+c.open_at = now + (c.patience as i64)
+end
+func _start(c &: Core, now: i64):
+c.step = _AT_WAIT
+c.status = State.Connecting
+c.open_tries = 0
+_say_init(c, now)
+end
+func _open(c &: Core):
+c.step = _AT_OPEN
+c.status = State.Connected
+c.open_at = -1
+c.errors = 0
+c.patience = _PATIENCE_FIRST
+c.cookie.Free()
+c.cookie = Vector {} as Vector<u8>
+end
+func _quiet(c &: Core):
+c.open_at = -1
+c.data_at = -1
+c.sack_at = -1
+c.ask_at = -1
+c.beat_at = -1
+c.probe_at = -1
+c.close_at = -1
+c.guard_at = -1
+repeat c.queue.Len() - c.queue_at in i:
+mut m := c.queue.Get(c.queue_at + i)
+m.data.Free()
+end
+c.queue.Clear()
+c.queue_at = 0
+repeat c.flight.Len() in i:
+mut p := c.flight.Get(i)
+p.data.Free()
+end
+c.flight.Clear()
+repeat c.parts.Len() in i:
+_drop_part(c, c.parts.Get(i))
+end
+c.parts.Clear()
+_forget_waiting(c, -1)
+repeat c.control.Len() in i:
+mut e := c.control.Get(i)
+e.Free()
+end
+c.control.Clear()
+c.packet.Free()
+c.packet = Vector {} as Vector<u8>
+c.ask.Free()
+c.ask = Vector {} as Vector<u8>
+c.ask_streams.Clear()
+c.wanted.Clear()
+c.hold.Clear()
+c.hold_tsn = -1
+c.cookie.Free()
+c.cookie = Vector {} as Vector<u8>
+c.flying = 0
+c.queued = 0
+c.step = _AT_END
+end
+func _fail(c &: Core, why: str):
+if c.step == _AT_END:
+ret
+end
+_quiet(c)
+c.status = State.Failed
+c.reason = why
+end
+func _end(c &: Core):
+_quiet(c)
+c.status = State.Closed
+end
+func _abort(c &: Core, cause: int, why: str):
+if c.step == _AT_END:
+ret
+end
+if c.step >= _AT_ECHOED:
+mut e := _chunk(_ABORT, 0)
+_put16(e, cause)
+_put16(e, 4)
+_sized(e)
+_emit(c, c.peer_tag, e)
+end
+_fail(c, why)
+end
+func _read_hello(d: Vector<u8>, at: int, n: int, unknown &: Vector<u8>): Peer:
+mut p := Peer {}
+p.tag = _get32(d, at)
+p.window = _get32(d, at + 4)
+p.outs = _get16(d, at + 8)
+p.ins = _get16(d, at + 10)
+p.tsn = _get32(d, at + 12)
+mut pos := 16
+until pos + 4 <= n:
+kind := _get16(d, at + pos)
+size := _get16(d, at + pos + 2)
+if size < 4 or pos + size > n:
+break
+end
+if kind == _PARAM_FORWARD:
+p.skips = true
+else kind == _PARAM_EXTENSIONS:
+repeat size - 4 in i:
+if d.Get(at + pos + 4 + i) as int == _RECONFIG:
+p.resets = true
+end
+end
+else kind == _PARAM_COOKIE:
+p.cookie_at = at + pos + 4
+p.cookie_size = size - 4
+else kind > 13 or kind < 5 or kind == 10:
+if (kind & 0x4000) != 0 and unknown.Len() + size + 8 <= 256:
+_put16(unknown, _PARAM_UNKNOWN)
+_put16(unknown, 4 + size)
+_add_bytes(unknown, d, at + pos, size)
+_pad(unknown)
+end
+if (kind & 0x8000) == 0:
+break
+end
+end
+pos += _padded(size)
+end
+ret p
+end
+func _on_init(c &: Core, d: Vector<u8>, at: int, n: int, now: i64):
+if c.step > _AT_ECHOED or n < 16:
+ret
+end
+mut unknown := Vector {} as Vector<u8>
+p := _read_hello(d, at, n, unknown)
+if p.tag == 0 or p.outs == 0 or p.ins == 0:
+unknown.Free()
+ret
+end
+mut cookie := _make_cookie(c, p, now)
+mut e := _hello(c, _INIT_ACK)
+_put16(e, _PARAM_COOKIE)
+_put16(e, 4 + cookie.Len())
+_add_bytes(e, cookie, 0, cookie.Len())
+_add_bytes(e, unknown, 0, unknown.Len())
+_sized(e)
+_emit(c, p.tag, e)
+cookie.Free()
+unknown.Free()
+end
+func _on_init_ack(c &: Core, d: Vector<u8>, at: int, n: int, now: i64):
+if c.step != _AT_WAIT or n < 16:
+ret
+end
+mut unknown := Vector {} as Vector<u8>
+p := _read_hello(d, at, n, unknown)
+unknown.Free()
+if p.tag == 0 or p.outs == 0 or p.ins == 0 or p.cookie_size < 1 or p.cookie_size > _MAX_COOKIE:
+ret
+end
+_adopt(c, p, now)
+c.beat_at = -1
+c.cookie.Free()
+c.cookie = _part_of(d, p.cookie_at, p.cookie_size)
+c.step = _AT_ECHOED
+c.open_tries = 0
+c.patience = _PATIENCE_FIRST
+_say_cookie(c, now)
+end
+func _on_cookie(c &: Core, d: Vector<u8>, at: int, n: int, tag: i64, now: i64): bool:
+if tag != c.tag or not _is_my_cookie(c, d, at, n):
+ret false
+end
+p := _cookie_peer(d, at)
+if c.step >= _AT_OPEN:
+if c.step == _AT_END or p.tag != c.peer_tag:
+ret false
+end
+mut again := _chunk(_COOKIE_ACK, 0)
+_tell(c, again)
+ret true
+end
+age := now - _cookie_time(d, at)
+if age < 0 or age > (_COOKIE_LIFE as i64):
+mut old := _chunk(_ERROR, 0)
+_put16(old, 3)
+_put16(old, 8)
+_put32(old, 0 as i64)
+_sized(old)
+_emit(c, p.tag, old)
+ret false
+end
+_adopt(c, p, now)
+_open(c)
+mut e := _chunk(_COOKIE_ACK, 0)
+_tell(c, e)
+ret true
+end
+func _on_error(c &: Core, d: Vector<u8>, at: int, n: int, now: i64):
+if c.step == _AT_ECHOED and n >= 4 and _get16(d, at) == 3:
+c.stale++
+if c.stale > _TRIES_OPEN:
+_fail(c, "the other side keeps refusing its own cookie")
+ret
+end
+c.step = _AT_WAIT
+_say_init(c, now)
+end
+end
+func _on_beat(c &: Core, d: Vector<u8>, at: int, n: int):
+if c.step < _AT_OPEN:
+ret
+end
+mut e := _chunk(_HEARTBEAT_ACK, 0)
+_add_bytes(e, d, at, n)
+_sized(e)
+_tell(c, e)
+end
+func _on_beat_ack(c &: Core, d: Vector<u8>, at: int, n: int, now: i64):
+if c.beat_sent < 0 or n != 4 + c.beat.Len():
+ret
+end
+repeat c.beat.Len() in i:
+if d.Get(at + 4 + i) != c.beat.Get(i):
+ret
+end
+end
+_measure(c, now - c.beat_sent)
+c.beat_sent = -1
+c.errors = 0
+c.probe_at = -1
+soon := now + (c.patience as i64)
+if c.data_at > soon:
+c.data_at = soon
+end
+end
+func _beat(c &: Core, now: i64):
+if c.beat_sent >= 0:
+c.errors++
+if c.errors > _TRIES:
+_fail(c, "the other side stopped answering")
+ret
+end
+end
+_ask_beat(c, now)
+end
+func _probe(c &: Core, now: i64):
+if c.step >= _AT_SENT:
+c.probe_at = -1
+ret
+end
+c.probe_at = now + (c.probe_gap as i64)
+c.probe_gap = c.probe_gap * 2 > _PATIENCE_MOST ? _PATIENCE_MOST : c.probe_gap * 2
+_ask_beat(c, now)
+end
+func _ask_beat(c &: Core, now: i64):
+c.beat.Free()
+c.beat = _random(8)
+c.beat_sent = now
+mut e := _chunk(_HEARTBEAT, 0)
+_put16(e, 1)
+_put16(e, 4 + c.beat.Len())
+_add_bytes(e, c.beat, 0, c.beat.Len())
+_sized(e)
+_tell(c, e)
+c.beat_at = now + ((_BEAT_EVERY + c.patience) as i64)
+end
+func _shut(c &: Core, now: i64):
+if c.step < _AT_OPEN:
+_end(c)
+ret
+end
+if c.step != _AT_OPEN:
+ret
+end
+c.step = _AT_PENDING
+c.status = State.Closing
+c.guard_at = now + (_CLOSE_GUARD as i64)
+_flush(c, now)
+end
+func _say_shutdown(c &: Core, now: i64):
+mut e := _chunk(c.step == _AT_SENT ? _SHUTDOWN : _SHUTDOWN_ACK, 0)
+if c.step == _AT_SENT:
+_put32(e, c.seen)
+end
+_sized(e)
+_need(c, e.Len())
+_add_bytes(c.packet, e, 0, e.Len())
+e.Free()
+c.close_at = now + (c.patience as i64)
+end
+func _move_shutdown(c &: Core, now: i64):
+if c.flight.Len() > 0 or _has_queued(c):
+ret
+end
+if c.step == _AT_PENDING:
+c.step = _AT_SENT
+c.beat_at = -1
+_say_shutdown(c, now)
+else c.step == _AT_RECEIVED:
+c.step = _AT_ACK_SENT
+c.beat_at = -1
+_say_shutdown(c, now)
+end
+end
+func _say_done(c &: Core):
+mut e := _chunk(_SHUTDOWN_DONE, 0)
+_emit(c, c.peer_tag, e)
+end
+func _on_shutdown(c &: Core, d: Vector<u8>, at: int, n: int, now: i64):
+if n < 4 or c.step < _AT_OPEN or c.step == _AT_END:
+ret
+end
+_take_ack(c, d, 0, -1, _get32(d, at), 0 as i64, now)
+if c.step == _AT_OPEN or c.step == _AT_PENDING:
+c.step = _AT_RECEIVED
+c.status = State.Closing
+if c.guard_at < 0:
+c.guard_at = now + (_CLOSE_GUARD as i64)
+end
+else c.step == _AT_SENT:
+c.step = _AT_ACK_SENT
+c.close_tries = 0
+_say_shutdown(c, now)
+else c.step == _AT_ACK_SENT:
+_say_shutdown(c, now)
+end
+end
+func _on_chunk(
+c &: Core, d: Vector<u8>, kind: int, flags: int, at: int, n: int, now: i64
+): bool:
+if kind == _DATA:
+_on_data(c, d, at, n, flags)
+else kind == _SACK:
+_on_sack(c, d, at, n, now)
+else kind == _INIT_ACK:
+_on_init_ack(c, d, at, n, now)
+ret false
+else kind == _HEARTBEAT:
+_on_beat(c, d, at, n)
+else kind == _HEARTBEAT_ACK:
+_on_beat_ack(c, d, at, n, now)
+else kind == _SHUTDOWN:
+_on_shutdown(c, d, at, n, now)
+else kind == _SHUTDOWN_ACK:
+if c.step == _AT_SENT or c.step == _AT_ACK_SENT:
+_end(c)
+_say_done(c)
+end
+ret false
+else kind == _ERROR:
+_on_error(c, d, at, n, now)
+else kind == _COOKIE_ACK:
+if c.step == _AT_ECHOED:
+_open(c)
+c.beat_at = now + ((_BEAT_EVERY + c.patience) as i64)
+end
+else kind == _RECONFIG:
+_on_reconfig(c, d, at, n)
+else kind == _FORWARD:
+_on_forward(c, d, at, n)
+else kind != _INIT and kind != _COOKIE_ECHO and kind != _SHUTDOWN_DONE:
+if (kind & 0x40) != 0 and c.step >= _AT_OPEN and n <= 256:
+mut e := _chunk(_ERROR, 0)
+_put16(e, 6)
+_put16(e, 8 + n)
+_add_bytes(e, d, at - 4, n + 4)
+_sized(e)
+_tell(c, e)
+end
+ret (kind & 0x80) != 0
+end
+ret c.step != _AT_END
+end
+func _take_single(
+c &: Core, d: Vector<u8>, kind: int, flags: int, n: int, tag: i64, now: i64
+): bool:
+if kind == _INIT:
+if tag == 0 and _HEADER + _padded(n + 4) >= d.Len():
+_on_init(c, d, 16, n, now)
+end
+ret true
+end
+if kind == _ABORT or kind == _SHUTDOWN_DONE:
+mine := (flags & 1) == 0 ? tag == c.tag : tag == c.peer_tag and c.peer_tag != 0
+if mine and kind == _ABORT and c.step != _AT_NEW:
+_fail(c, "the other side ended the association")
+else mine and kind == _SHUTDOWN_DONE and c.step == _AT_ACK_SENT:
+_end(c)
+end
+ret true
+end
+if c.step == _AT_END:
+if kind == _SHUTDOWN_ACK and tag == c.tag and c.status == State.Closed and c.peer_tag != 0:
+_say_done(c)
+end
+ret true
+end
+ret false
+end
+func _feed(c &: Core, d: Vector<u8>, now: i64):
+if d.Len() < _HEADER + 4 or d.Len() > 65535:
+ret
+end
+if _get16(d, 0) != c.set.remote_port or _get16(d, 2) != c.set.local_port:
+ret
+end
+if not _is_sound(c.table, d):
+ret
+end
+tag := _get32(d, 4)
+mut pos := _HEADER
+c.arrived = false
+until pos + 4 <= d.Len():
+kind := d.Get(pos) as int
+flags := d.Get(pos + 1) as int
+size := _get16(d, pos + 2)
+if size < 4 or pos + size > d.Len():
+break
+end
+if pos == _HEADER and _take_single(c, d, kind, flags, size - 4, tag, now):
+ret
+end
+if kind == _COOKIE_ECHO:
+if pos != _HEADER or not _on_cookie(c, d, pos + 4, size - 4, tag, now):
+break
+end
+else tag != c.tag or kind == _ABORT:
+if tag == c.tag:
+_fail(c, "the other side ended the association")
+end
+break
+else not _on_chunk(c, d, kind, flags, pos + 4, size - 4, now):
+break
+end
+pos += _padded(size)
+end
+if c.arrived and c.step == _AT_SENT:
+_say_shutdown(c, now)
+end
+if c.arrived and not c.sack_now:
+c.fresh++
+if c.fresh >= 2:
+c.sack_now = true
+else:
+c.sack_at = now + (_SACK_DELAY as i64)
+end
+end
+_flush(c, now)
+end
+func _due(at: i64, now: i64): bool:
+ret at >= 0 and now >= at
+end
+func _longer(c &: Core):
+twice := c.patience * 2
+c.patience = twice > _PATIENCE_MOST ? _PATIENCE_MOST : twice
+end
+func _tick(c &: Core, now: i64):
+if c.step == _AT_NEW or c.step == _AT_END:
+ret
+end
+if _due(c.open_at, now):
+c.open_tries++
+if c.open_tries > _TRIES_OPEN:
+_fail(c, "the other side did not answer")
+ret
+end
+_longer(c)
+if c.step == _AT_WAIT:
+_say_init(c, now)
+else:
+_say_cookie(c, now)
+end
+end
+if _due(c.guard_at, now):
+_abort(c, 12, "the other side did not finish the shutdown")
+ret
+end
+if _due(c.sack_at, now):
+c.sack_now = true
+end
+if _due(c.data_at, now):
+_data_timeout(c, now)
+end
+if _due(c.ask_at, now):
+c.ask_tries++
+if c.ask_tries > _TRIES:
+_fail(c, "the other side did not answer a stream reset")
+ret
+end
+_write_ask(c, now)
+end
+if _due(c.beat_at, now):
+_beat(c, now)
+end
+if _due(c.probe_at, now):
+_probe(c, now)
+end
+if _due(c.close_at, now):
+c.close_tries++
+if c.close_tries > _TRIES:
+if c.step == _AT_ACK_SENT:
+_end(c)
+else:
+_fail(c, "the other side did not finish the shutdown")
+end
+ret
+end
+_longer(c)
+_say_shutdown(c, now)
+end
+_flush(c, now)
+end
+func _earlier(a: i64, b: i64): i64:
+if b < 0:
+ret a
+end
+ret a < 0 or b < a ? b : a
+end
+func _deadline(c: Core): i64:
+mut at := _earlier(c.open_at, c.data_at)
+at = _earlier(at, c.sack_at)
+at = _earlier(at, c.ask_at)
+at = _earlier(at, c.beat_at)
+at = _earlier(at, c.probe_at)
+at = _earlier(at, c.close_at)
+ret _earlier(at, c.guard_at)
+end
+func _free_core(c &: Core):
+_quiet(c)
+repeat c.out.Len() - c.out_at in i:
+mut one := c.out.Get(c.out_at + i)
+one.Free()
+end
+repeat c.events.Len() - c.events_at in i:
+mut one := c.events.Get(c.events_at + i)
+one.Free()
+end
+c.table.Free()
+c.secret.Free()
+c.out.Free()
+c.control.Free()
+c.events.Free()
+c.queue.Free()
+c.flight.Free()
+c.out_ssn.Free()
+c.closing.Free()
+c.ranges.Free()
+c.repeats.Free()
+c.parts.Free()
+c.waiting.Free()
+c.in_ssn.Free()
+c.ask_streams.Free()
+c.wanted.Free()
+c.hold.Free()
+c.beat.Free()
+end
+package sctp
+func _next_event(c &: Core): Event:
+one := c.events.Get(c.events_at)
+c.events_at++
+if c.events_at == c.events.Len():
+c.events.Clear()
+c.events_at = 0
+else c.events_at > 64 and c.events_at * 2 > c.events.Len():
+left := c.events.Len() - c.events_at
+repeat left in i:
+c.events.Set(i, c.events.Get(c.events_at + i))
+end
+repeat c.events_at:
+c.events.Pop()
+end
+c.events_at = 0
+end
+if one.kind == EventKind.Message:
+c.held -= one.data.Len() + _COST
+_open_window(c)
+end
+ret one
+end
+func _notify(c &: Core, kind: EventKind, stream: int):
+c.events.Push(Event { kind = kind, stream = stream })
+end
+func _my_window(c: Core): i64:
+left := c.set.receive_buffer - c.held
+ret left > 0 ? left as i64 : 0 as i64
+end
+func _open_window(c &: Core):
+if c.step < _AT_OPEN or c.step > _AT_SENT:
+ret
+end
+half := (c.set.receive_buffer / 2) as i64
+if c.told < half and _my_window(c) >= half:
+mut chunk := _sack(c)
+_emit(c, c.peer_tag, chunk)
+end
+end
+func _sack(c &: Core): Vector<u8>:
+mut out := _chunk(_SACK, 0)
+c.told = _my_window(c)
+gaps := c.ranges.Len() < _MAX_SACK_GAPS ? c.ranges.Len() : _MAX_SACK_GAPS
+_put32(out, c.seen)
+_put32(out, c.told)
+_put16(out, gaps)
+_put16(out, c.repeats.Len())
+repeat gaps in i:
+r := c.ranges.Get(i)
+_put16(out, _ahead(r.first, c.seen) as int)
+_put16(out, _ahead(r.last, c.seen) as int)
+end
+each tsn in c.repeats:
+_put32(out, tsn)
+end
+_sized(out)
+c.repeats.Clear()
+c.sack_now = false
+c.sack_at = -1
+c.fresh = 0
+ret out
+end
+func _swallow(c &: Core):
+until c.ranges.Len() > 0 and not _after(c.ranges.Get(0).first, _plus(c.seen, 1)):
+r := c.ranges.RemoveAt(0)
+if _after(r.last, c.seen):
+c.seen = r.last
+end
+end
+end
+func _is_seen(c: Core, tsn: i64): bool:
+if not _after(tsn, c.seen):
+ret true
+end
+each r in c.ranges:
+if not _after(r.first, tsn) and not _after(tsn, r.last):
+ret true
+end
+end
+ret false
+end
+func _highest(c: Core): i64:
+ret c.ranges.Len() > 0 ? c.ranges.Get(c.ranges.Len() - 1).last : c.seen
+end
+func _mark(c &: Core, tsn: i64): bool:
+if c.ranges.Len() == 0 and tsn == _plus(c.seen, 1):
+c.seen = tsn
+ret true
+end
+mut at := c.ranges.Len()
+until at > 0 and _after(c.ranges.Get(at - 1).first, tsn):
+at--
+end
+if at > 0 and _plus(c.ranges.Get(at - 1).last, 1) == tsn:
+mut r := c.ranges.Get(at - 1)
+r.last = tsn
+if at < c.ranges.Len() and c.ranges.Get(at).first == _plus(tsn, 1):
+r.last = c.ranges.RemoveAt(at).last
+end
+c.ranges.Set(at - 1, r)
+else at < c.ranges.Len() and c.ranges.Get(at).first == _plus(tsn, 1):
+mut r := c.ranges.Get(at)
+r.first = tsn
+c.ranges.Set(at, r)
+else:
+if c.ranges.Len() >= _MAX_GAPS:
+ret false
+end
+c.ranges.Insert(at, Range { first = tsn, last = tsn })
+end
+_swallow(c)
+ret true
+end
+func _get_ssn(list: Vector<int>, stream: int): int:
+ret stream < list.Len() ? list.Get(stream) : 0
+end
+func _set_ssn(list &: Vector<int>, stream: int, ssn: int):
+until list.Len() <= stream:
+list.Push(0)
+end
+list.Set(stream, ssn & 0xFFFF)
+end
+func _deliver(c &: Core, p: Part):
+c.events.Push(
+Event {
+kind = EventKind.Message,
+stream = p.stream,
+protocol = p.protocol as u32,
+ordered = (p.flags & _FLAG_LOOSE) == 0,
+data = p.data
+}
+)
+end
+func _drop_part(c &: Core, p: Part):
+mut data := p.data
+c.held -= data.Len() + _COST
+data.Free()
+end
+func _deliver_waiting(c &: Core, stream: int):
+mut found := true
+until found:
+found = false
+repeat c.waiting.Len() in i:
+p := c.waiting.Get(i)
+if p.stream == stream and p.ssn == _get_ssn(c.in_ssn, stream):
+c.waiting.RemoveAt(i)
+_set_ssn(c.in_ssn, stream, p.ssn + 1)
+_deliver(c, p)
+found = true
+break
+end
+end
+end
+end
+func _arrive(c &: Core, p: Part):
+if (p.flags & _FLAG_LOOSE) != 0:
+_deliver(c, p)
+ret
+end
+ahead := (p.ssn - _get_ssn(c.in_ssn, p.stream)) & 0xFFFF
+if ahead == 0:
+_set_ssn(c.in_ssn, p.stream, p.ssn + 1)
+_deliver(c, p)
+_deliver_waiting(c, p.stream)
+else ahead < 0x8000:
+c.waiting.Push(p)
+else:
+_drop_part(c, p)
+end
+end
+func _place(c: Core, tsn: i64): int:
+mut low := 0
+mut high := c.parts.Len()
+until low < high:
+mid := (low + high) / 2
+if _after(c.parts.Get(mid).tsn, tsn):
+high = mid
+else:
+low = mid + 1
+end
+end
+ret low
+end
+func _fits(a: Part, b: Part): bool:
+ret _plus(a.tsn, 1) == b.tsn and (a.flags & _FLAG_LAST) == 0 and (b.flags & _FLAG_FIRST) == 0 and a.stream == b.stream and (a.flags & _FLAG_LOOSE) == (b.flags & _FLAG_LOOSE) and ((a.flags & _FLAG_LOOSE) != 0 or a.ssn == b.ssn)
+end
+func _assemble(c &: Core, at: int): bool:
+heavy := c.held > c.set.max_message
+mut last := at
+until last + 1 < c.parts.Len() and _fits(c.parts.Get(last), c.parts.Get(last + 1)):
+last++
+end
+ends := (c.parts.Get(last).flags & _FLAG_LAST) != 0
+if not ends and not heavy:
+ret true
+end
+mut first := at
+until first > 0 and _fits(c.parts.Get(first - 1), c.parts.Get(first)):
+first--
+end
+mut size := 0
+repeat last - first + 1 in i:
+size += c.parts.Get(first + i).data.Len()
+end
+if size > c.set.max_message:
+ret false
+end
+if not ends or (c.parts.Get(first).flags & _FLAG_FIRST) == 0:
+ret true
+end
+n := last - first + 1
+mut whole := c.parts.Get(first)
+if n > 1:
+mut data := Vector {} as Vector<u8>
+data.Reserve(size)
+repeat n in i:
+mut one := c.parts.Get(first + i).data
+_add_bytes(data, one, 0, one.Len())
+one.Free()
+end
+whole.data = data
+c.held -= (n - 1) * _COST
+end
+repeat c.parts.Len() - last - 1 in i:
+c.parts.Set(first + i, c.parts.Get(last + 1 + i))
+end
+repeat n:
+c.parts.Pop()
+end
+_arrive(c, whole)
+ret true
+end
+func _on_data(c &: Core, d: Vector<u8>, at: int, n: int, flags: int):
+if c.step < _AT_OPEN or c.step > _AT_SENT:
+ret
+end
+if n <= _DATA_HEADER - 4:
+_abort(c, 9, "the other side sent a message without data")
+ret
+end
+tsn := _get32(d, at)
+size := n - 12
+if (flags & _FLAG_NOW) != 0 or c.step == _AT_SENT:
+c.sack_now = true
+end
+if _is_seen(c, tsn):
+if c.repeats.Len() < _MAX_REPEATS:
+c.repeats.Push(tsn)
+end
+c.sack_now = true
+ret
+end
+fills := not _after(tsn, _highest(c))
+limit := (c.set.receive_buffer as i64) * (fills ? 3 as i64 : 2 as i64)
+full := not fills and _my_window(c) == 0
+if full or _ahead(tsn, c.seen) > (_MAX_SPAN as i64) or ((c.held + size + _COST) as i64) > limit:
+c.sack_now = true
+ret
+end
+if not _mark(c, tsn):
+c.sack_now = true
+ret
+end
+if c.ranges.Len() > 0:
+c.sack_now = true
+end
+c.arrived = true
+mut p := Part {}
+p.tsn = tsn
+p.stream = _get16(d, at + 4)
+p.ssn = _get16(d, at + 6)
+p.protocol = _get32(d, at + 8)
+p.flags = flags
+if p.stream >= c.ins:
+mut e := _chunk(_ERROR, 0)
+_put16(e, 1)
+_put16(e, 8)
+_put16(e, p.stream)
+_put16(e, 0)
+_sized(e)
+_tell(c, e)
+ret
+end
+p.data = _part_of(d, at + 12, size)
+c.held += size + _COST
+if (flags & (_FLAG_FIRST | _FLAG_LAST)) == (_FLAG_FIRST | _FLAG_LAST):
+if size > c.set.max_message:
+_drop_part(c, p)
+_abort(c, 13, "the other side sent a message that is too large")
+ret
+end
+_arrive(c, p)
+ret
+end
+place := _place(c, tsn)
+c.parts.Insert(place, p)
+if not _assemble(c, place):
+_abort(c, 13, "the other side sent a message that is too large")
+end
+end
+func _on_forward(c &: Core, d: Vector<u8>, at: int, n: int):
+if c.step < _AT_OPEN or c.step > _AT_SENT or n < 4:
+ret
+end
+c.sack_now = true
+goal := _get32(d, at)
+if not _after(goal, c.seen):
+ret
+end
+c.seen = goal
+_swallow(c)
+mut kept := 0
+repeat c.parts.Len() in i:
+p := c.parts.Get(i)
+if _after(p.tsn, goal):
+c.parts.Set(kept, p)
+kept++
+else:
+_drop_part(c, p)
+end
+end
+until c.parts.Len() > kept:
+c.parts.Pop()
+end
+repeat (n - 4) / 4 in k:
+stream := _get16(d, at + 4 + k * 4)
+ssn := _get16(d, at + 6 + k * 4)
+if stream < c.ins and ((ssn - _get_ssn(c.in_ssn, stream)) & 0xFFFF) < 0x8000:
+_skip_to(c, stream, ssn)
+end
+end
+end
+func _skip_to(c &: Core, stream: int, ssn: int):
+mut from := _get_ssn(c.in_ssn, stream)
+mut more := true
+until more:
+more = false
+mut best := -1
+mut gap := 0x10000
+repeat c.waiting.Len() in i:
+p := c.waiting.Get(i)
+ahead := (p.ssn - from) & 0xFFFF
+if p.stream == stream and ahead <= ((ssn - from) & 0xFFFF) and ahead < gap:
+best = i
+gap = ahead
+end
+end
+if best >= 0:
+p := c.waiting.RemoveAt(best)
+_deliver(c, p)
+from = (p.ssn + 1) & 0xFFFF
+more = p.ssn != ssn
+end
+end
+_set_ssn(c.in_ssn, stream, ssn + 1)
+_deliver_waiting(c, stream)
+end
+func _answer_reset(c &: Core, seq: i64, result: int):
+mut e := _chunk(_RECONFIG, 0)
+_put16(e, _PARAM_RESET_ANSWER)
+_put16(e, 12)
+_put32(e, seq)
+_put32(e, result as i64)
+_sized(e)
+_tell(c, e)
+end
+func _forget_waiting(c &: Core, stream: int):
+mut kept := 0
+repeat c.waiting.Len() in i:
+p := c.waiting.Get(i)
+if stream >= 0 and p.stream != stream:
+c.waiting.Set(kept, p)
+kept++
+else:
+_drop_part(c, p)
+end
+end
+until c.waiting.Len() > kept:
+c.waiting.Pop()
+end
+end
+func _try_hold(c &: Core): bool:
+if c.hold_tsn < 0:
+ret false
+end
+if _after(c.hold_tsn, c.seen) or c.events.Len() - c.events_at + c.hold.Len() >= _MAX_EVENTS:
+ret false
+end
+if c.hold_all:
+_forget_waiting(c, -1)
+c.in_ssn.Clear()
+_notify(c, EventKind.PeerReset, -1)
+end
+each stream in c.hold:
+_forget_waiting(c, stream)
+if stream < c.in_ssn.Len():
+c.in_ssn.Set(stream, 0)
+end
+_notify(c, EventKind.PeerReset, stream)
+end
+c.hold.Clear()
+c.hold_all = false
+c.hold_tsn = -1
+c.peer_result = 1
+_answer_reset(c, c.peer_seq, 1)
+c.peer_seq = _plus(c.peer_seq, 1)
+ret true
+end
+func _on_reset(c &: Core, d: Vector<u8>, at: int, n: int):
+if n < 12 or n % 2 != 0:
+ret
+end
+seq := _get32(d, at)
+if _plus(seq, 1) == c.peer_seq:
+_answer_reset(c, seq, c.peer_result)
+ret
+end
+if seq != c.peer_seq:
+_answer_reset(c, seq, 5)
+ret
+end
+if c.hold_tsn < 0:
+mut wrong := false
+repeat (n - 12) / 2 in i:
+if _get16(d, at + 12 + i * 2) >= c.ins:
+wrong = true
+end
+end
+if wrong or (n - 12) / 2 > _MAX_RESETS * 4:
+_answer_reset(c, seq, 3)
+c.peer_result = 3
+c.peer_seq = _plus(c.peer_seq, 1)
+ret
+end
+repeat (n - 12) / 2 in i:
+c.hold.Push(_get16(d, at + 12 + i * 2))
+end
+c.hold_all = n == 12
+c.hold_tsn = _get32(d, at + 8)
+end
+if not _try_hold(c):
+_answer_reset(c, seq, 6)
+end
+end
+func _on_reconfig(c &: Core, d: Vector<u8>, at: int, n: int):
+if c.step < _AT_OPEN or c.step > _AT_RECEIVED:
+ret
+end
+mut pos := 0
+mut count := 0
+until pos + 4 <= n and count < 2:
+kind := _get16(d, at + pos)
+size := _get16(d, at + pos + 2)
+if size < 8 or pos + size > n:
+ret
+end
+seq := _get32(d, at + pos + 4)
+if kind == _PARAM_RESET:
+_on_reset(c, d, at + pos + 4, size - 4)
+else kind == _PARAM_RESET_ANSWER:
+if size >= 12:
+_on_reset_answer(c, seq, _get32(d, at + pos + 8))
+end
+else seq == c.peer_seq and c.hold_tsn < 0:
+c.peer_result = 2
+c.peer_seq = _plus(c.peer_seq, 1)
+_answer_reset(c, seq, 2)
+else _plus(seq, 1) == c.peer_seq:
+_answer_reset(c, seq, c.peer_result)
+end
+pos += _padded(size)
+count++
+end
+end
+@en "net/webrtc/sctp"
+@fa "اس سی تی پی"
+package sctp
+@en "PACKET_SIZE"
+@fa "اندازه‌بسته"
+pub const PACKET_SIZE := 1152
+const _HEADER := 12
+const _DATA_HEADER := 16
+const _MAX_DATA := 1124
+const _COST := 128
+const _MAX_OUT := 1200
+const _MAX_CONTROL := 64
+const _MAX_FLIGHT := 1024
+const _MAX_QUEUE := 4096
+const _MAX_SPAN := 8192
+const _MAX_GAPS := 256
+const _MAX_SACK_GAPS := 240
+const _MAX_REPEATS := 16
+const _MAX_SKIPS := 240
+const _MAX_RESETS := 240
+const _MAX_EVENTS := 4096
+const _MAX_COOKIE := 1024
+const _PATIENCE_FIRST := 1000
+const _PATIENCE_LEAST := 1000
+const _PATIENCE_MOST := 60000
+const _SACK_DELAY := 200
+const _COOKIE_LIFE := 60000
+const _BEAT_EVERY := 30000
+const _CLOSE_GUARD := 300000
+const _TRIES_OPEN := 8
+const _TRIES := 10
+const _DATA := 0
+const _INIT := 1
+const _INIT_ACK := 2
+const _SACK := 3
+const _HEARTBEAT := 4
+const _HEARTBEAT_ACK := 5
+const _ABORT := 6
+const _SHUTDOWN := 7
+const _SHUTDOWN_ACK := 8
+const _ERROR := 9
+const _COOKIE_ECHO := 10
+const _COOKIE_ACK := 11
+const _SHUTDOWN_DONE := 14
+const _RECONFIG := 130
+const _FORWARD := 192
+const _PARAM_COOKIE := 7
+const _PARAM_UNKNOWN := 8
+const _PARAM_RESET := 13
+const _PARAM_RESET_ANSWER := 16
+const _PARAM_EXTENSIONS := 0x8008
+const _PARAM_FORWARD := 0xC000
+const _FLAG_LAST := 1
+const _FLAG_FIRST := 2
+const _FLAG_LOOSE := 4
+const _FLAG_NOW := 8
+const _AT_NEW := 0
+const _AT_WAIT := 1
+const _AT_ECHOED := 2
+const _AT_OPEN := 3
+const _AT_PENDING := 4
+const _AT_SENT := 5
+const _AT_RECEIVED := 6
+const _AT_ACK_SENT := 7
+const _AT_END := 8
+const _FLYING := 0
+const _LOST := 1
+const _HELD := 2
+const _GIVEN_UP := 3
+@en "State"
+@fa "حالت"
+pub enum State:
+@en "New"
+@fa "نو"
+New
+@en "Connecting"
+@fa "در‌حال‌اتصال"
+Connecting
+@en "Connected"
+@fa "برقرار"
+Connected
+@en "Closing"
+@fa "در‌حال‌بستن"
+Closing
+@en "Closed"
+@fa "بسته‌شده"
+Closed
+@en "Failed"
+@fa "ناکام"
+Failed
+end
+@en "EventKind"
+@fa "نوع‌رویداد"
+pub enum EventKind:
+@en "Nothing"
+@fa "هیچ"
+Nothing
+@en "Message"
+@fa "پیام"
+Message
+@en "PeerReset"
+@fa "بازنشانی‌همتا"
+PeerReset
+@en "ResetDone"
+@fa "بازنشانی‌انجام‌شد"
+ResetDone
+@en "ResetRefused"
+@fa "بازنشانی‌رد‌شد"
+ResetRefused
+end
+@en "Event"
+@fa "رویداد"
+pub struct Event:
+@en "kind"
+@fa "نوع"
+pub kind: EventKind = EventKind.Nothing
+@en "stream"
+@fa "جریان"
+pub stream: int = -1
+@en "protocol"
+@fa "پروتکل"
+pub protocol: u32 = 0 as u32
+@en "ordered"
+@fa "مرتب"
+pub ordered: bool = true
+@en "data"
+@fa "داده"
+pub data: Vector<u8> = Vector {}
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+this.data.Free()
+this.kind = EventKind.Nothing
+end
+end
+@en "Settings"
+@fa "تنظیمات"
+pub struct Settings:
+@en "local_port"
+@fa "درگاه خودی"
+pub local_port: int = 5000
+@en "remote_port"
+@fa "درگاه همتا"
+pub remote_port: int = 5000
+@en "streams"
+@fa "شمار جریان ها"
+pub streams: int = 1024
+@en "max_message"
+@fa "بیشینه پیام"
+pub max_message: int = 262144
+@en "receive_buffer"
+@fa "میانگیر دریافت"
+pub receive_buffer: int = 1048576
+@en "send_buffer"
+@fa "میانگیر فرستادن"
+pub send_buffer: int = 1048576
+end
+@en "Delivery"
+@fa "تحویل"
+pub struct Delivery:
+@en "ordered"
+@fa "مرتب"
+pub ordered: bool = true
+@en "retransmits"
+@fa "شمار بازفرستادن"
+pub retransmits: int = -1
+@en "lifetime"
+@fa "عمر"
+pub lifetime: int = -1
+end
+struct Outgoing:
+pub id: i64 = 0
+pub stream: int = 0
+pub protocol: i64 = 0
+pub data: Vector<u8> = Vector {}
+pub taken: int = 0
+pub loose: bool = false
+pub retransmits: int = -1
+pub expires: i64 = -1
+pub ssn: int = -1
+end
+struct Piece:
+pub id: i64 = 0
+pub tsn: i64 = 0
+pub stream: int = 0
+pub ssn: int = 0
+pub protocol: i64 = 0
+pub flags: int = 0
+pub data: Vector<u8> = Vector {}
+pub state: int = 0
+pub tries: int = 0
+pub misses: int = 0
+pub hurried: bool = false
+pub round: int = 0
+pub retransmits: int = -1
+pub expires: i64 = -1
+end
+struct Part:
+pub tsn: i64 = 0
+pub stream: int = 0
+pub ssn: int = 0
+pub protocol: i64 = 0
+pub flags: int = 0
+pub data: Vector<u8> = Vector {}
+end
+struct Range:
+pub first: i64 = 0
+pub last: i64 = 0
+end
+struct Peer:
+pub tag: i64 = 0
+pub window: i64 = 0
+pub outs: int = 0
+pub ins: int = 0
+pub tsn: i64 = 0
+pub skips: bool = false
+pub resets: bool = false
+pub cookie_at: int = 0
+pub cookie_size: int = 0
+end
+struct Core:
+pub set: Settings = Settings {}
+pub table: Vector<u32> = Vector {}
+pub secret: Vector<u8> = Vector {}
+pub status: State = State.New
+pub reason: str = ""
+pub step: int = _AT_NEW
+pub tag: i64 = 0
+pub peer_tag: i64 = 0
+pub outs: int = 0
+pub ins: int = 0
+pub skips: bool = false
+pub resets: bool = false
+pub cookie: Vector<u8> = Vector {}
+pub out: Vector<Vector<u8>> = Vector {}
+pub out_at: int = 0
+pub control: Vector<Vector<u8>> = Vector {}
+pub packet: Vector<u8> = Vector {}
+pub events: Vector<Event> = Vector {}
+pub events_at: int = 0
+pub queue: Vector<Outgoing> = Vector {}
+pub queue_at: int = 0
+pub last_id: i64 = 0
+pub flight: Vector<Piece> = Vector {}
+pub next_tsn: i64 = 0
+pub acked: i64 = 0
+pub flying: int = 0
+pub queued: int = 0
+pub window: i64 = 0
+pub cwnd: int = 0
+pub threshold: i64 = 0
+pub partial: int = 0
+pub round: int = 0
+pub recovering: bool = false
+pub recover_to: i64 = 0
+pub hurry: bool = false
+pub skip_due: bool = false
+pub out_ssn: Vector<int> = Vector {}
+pub closing: Vector<bool> = Vector {}
+pub patience: int = _PATIENCE_FIRST
+pub srtt: int = -1
+pub rttvar: int = 0
+pub timed: i64 = -1
+pub timed_at: i64 = 0
+pub errors: int = 0
+pub seen: i64 = 0
+pub ranges: Vector<Range> = Vector {}
+pub repeats: Vector<i64> = Vector {}
+pub parts: Vector<Part> = Vector {}
+pub waiting: Vector<Part> = Vector {}
+pub held: int = 0
+pub in_ssn: Vector<int> = Vector {}
+pub told: i64 = 0
+pub fresh: int = 0
+pub arrived: bool = false
+pub sack_now: bool = false
+pub ask_seq: i64 = 0
+pub ask: Vector<u8> = Vector {}
+pub ask_streams: Vector<int> = Vector {}
+pub ask_tries: int = 0
+pub wanted: Vector<int> = Vector {}
+pub peer_seq: i64 = 0
+pub peer_result: int = 1
+pub hold: Vector<int> = Vector {}
+pub hold_all: bool = false
+pub hold_tsn: i64 = -1
+pub beat: Vector<u8> = Vector {}
+pub beat_sent: i64 = -1
+pub probe_at: i64 = -1
+pub probe_gap: int = _PATIENCE_LEAST
+pub open_at: i64 = -1
+pub open_tries: int = 0
+pub stale: int = 0
+pub data_at: i64 = -1
+pub sack_at: i64 = -1
+pub ask_at: i64 = -1
+pub beat_at: i64 = -1
+pub close_at: i64 = -1
+pub close_tries: int = 0
+pub guard_at: i64 = -1
+end
+@en "Association"
+@fa "پیوند"
+pub struct Association:
+pub _core: Core = Core {}
+@en "Connect"
+@fa "وصل شدن"
+pub func Connect(now: i64) throw:
+mut c := this._core
+if c.step != _AT_NEW:
+throw Error.New(ErrorKind.Unavailable, "the association was started already")
+end
+_start(c, now)
+this._core = c
+end
+@en "Feed"
+@fa "دریافت"
+pub func Feed(packet: Vector<u8>, now: i64):
+mut c := this._core
+_feed(c, packet, now)
+this._core = c
+end
+@en "Tick"
+@fa "رسیدگی به زمان"
+pub func Tick(now: i64):
+mut c := this._core
+_tick(c, now)
+this._core = c
+end
+@en "Deadline"
+@fa "مهلت"
+pub func Deadline(): i64:
+ret _deadline(this._core)
+end
+@en "Poll"
+@fa "برداشت"
+pub func Poll(): Vector<u8>:
+mut c := this._core
+if c.out_at >= c.out.Len():
+ret Vector {}
+end
+one := c.out.Get(c.out_at)
+c.out_at++
+if c.out_at == c.out.Len():
+c.out.Clear()
+c.out_at = 0
+end
+this._core = c
+ret one
+end
+@en "Send"
+@fa "فرستادن"
+pub func Send(
+stream: int, protocol: u32, data: Vector<u8>, delivery: Delivery, now: i64
+) throw:
+mut c := this._core
+if c.step != _AT_OPEN:
+throw Error.New(ErrorKind.Unavailable, "the association is not connected")
+end
+if stream < 0 or stream >= c.outs:
+throw Error.New(ErrorKind.OutOfRange, "there is no stream with that number")
+end
+if data.Len() < 1 or data.Len() > c.set.max_message:
+throw Error.New(
+ErrorKind.OutOfRange, "a message must hold 1 byte up to the largest message size"
+)
+end
+if _is_closing(c, stream):
+throw Error.New(ErrorKind.Unavailable, "this stream is being reset")
+end
+if c.queued + data.Len() > c.set.send_buffer or c.queue.Len() - c.queue_at >= _MAX_QUEUE:
+throw Error.New(
+ErrorKind.Unavailable, "the queue is full, wait until the other side took some"
+)
+end
+_enqueue(c, stream, protocol as i64, data, delivery, now)
+_flush(c, now)
+this._core = c
+end
+@en "Read"
+@fa "خواندن"
+pub func Read(): Event:
+mut c := this._core
+if c.events_at >= c.events.Len():
+ret Event {}
+end
+one := _next_event(c)
+this._core = c
+ret one
+end
+@en "ResetStream"
+@fa "بازنشانی جریان"
+pub func ResetStream(stream: int, now: i64) throw:
+mut c := this._core
+if c.step != _AT_OPEN:
+throw Error.New(ErrorKind.Unavailable, "the association is not connected")
+end
+if not c.resets:
+throw Error.New(ErrorKind.Unsupported, "the other side cannot reset streams")
+end
+if stream < 0 or stream >= c.outs:
+throw Error.New(ErrorKind.OutOfRange, "there is no stream with that number")
+end
+if not _is_closing(c, stream):
+_want_reset(c, stream)
+_flush(c, now)
+end
+this._core = c
+end
+@en "Queued"
+@fa "بایت های مانده"
+pub func Queued(): int:
+ret this._core.queued
+end
+@en "Streams"
+@fa "جریان ها"
+pub func Streams(): int:
+ret this._core.outs
+end
+@en "Status"
+@fa "وضعیت"
+pub func Status(): State:
+ret this._core.status
+end
+@en "Reason"
+@fa "علت خطا"
+pub func Reason(): str:
+ret this._core.reason
+end
+@en "Shutdown"
+@fa "خاتمه دادن"
+pub func Shutdown(now: i64):
+mut c := this._core
+_shut(c, now)
+this._core = c
+end
+@en "Abort"
+@fa "قطع"
+pub func Abort():
+mut c := this._core
+if c.step != _AT_END:
+_abort(c, 12, "this side ended the association")
+end
+this._core = c
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+mut c := this._core
+_free_core(c)
+this._core = Core {}
+end
+end
+@en "NewAssociation"
+@fa "پیوند تازه"
+pub func NewAssociation(settings: Settings): Association throw:
+if settings.local_port < 1 or settings.local_port > 65535 or settings.remote_port < 1 or settings.remote_port > 65535:
+throw Error.New(ErrorKind.InvalidArgument, "a port is a number from 1 to 65535")
+end
+if settings.streams < 1 or settings.streams > 65535:
+throw Error.New(ErrorKind.InvalidArgument, "an association has 1 to 65535 streams")
+end
+if settings.max_message < 1 or settings.max_message > 16777216:
+throw Error.New(ErrorKind.InvalidArgument, "the largest message is 1 byte up to 16 MB")
+end
+if settings.receive_buffer < 65536 or settings.receive_buffer > 67108864 or settings.receive_buffer / 2 < settings.max_message:
+throw Error.New(
+ErrorKind.InvalidArgument,
+"the receive buffer is 64 KB up to 64 MB and holds two of the largest messages"
+)
+end
+if settings.send_buffer < settings.max_message or settings.send_buffer > 67108864:
+throw Error.New(
+ErrorKind.InvalidArgument,
+"the send buffer holds the largest message and is at most 64 MB"
+)
+end
+mut a := Association {}
+mut c := a._core
+_prepare(c, settings)
+a._core = c
+ret a
+end
+package sctp
+func _is_closing(c: Core, stream: int): bool:
+ret stream < c.closing.Len() and c.closing.Get(stream)
+end
+func _mark_closing(c &: Core, stream: int, busy: bool):
+until c.closing.Len() <= stream:
+c.closing.Push(false)
+end
+c.closing.Set(stream, busy)
+end
+func _want_reset(c &: Core, stream: int):
+_mark_closing(c, stream, true)
+c.wanted.Push(stream)
+end
+func _enqueue(
+c &: Core, stream: int, protocol: i64, data: Vector<u8>, delivery: Delivery, now: i64
+):
+mut m := Outgoing {}
+c.last_id++
+m.id = c.last_id
+m.stream = stream
+m.protocol = protocol
+m.data = _part_of(data, 0, data.Len())
+m.loose = not delivery.ordered
+if c.skips:
+m.retransmits = delivery.retransmits
+m.expires = delivery.lifetime >= 0 ? now + (delivery.lifetime as i64) : -1 as i64
+end
+c.queued += data.Len()
+c.queue.Push(m)
+end
+func _pop_queue(c &: Core):
+c.queue_at++
+if c.queue_at == c.queue.Len():
+c.queue.Clear()
+c.queue_at = 0
+else c.queue_at > 64 and c.queue_at * 2 > c.queue.Len():
+left := c.queue.Len() - c.queue_at
+repeat left in i:
+c.queue.Set(i, c.queue.Get(c.queue_at + i))
+end
+repeat c.queue_at:
+c.queue.Pop()
+end
+c.queue_at = 0
+end
+end
+func _has_queued(c: Core): bool:
+ret c.queue_at < c.queue.Len()
+end
+func _drop_piece(c &: Core, p &: Piece):
+if p.state == _FLYING:
+c.flying -= p.data.Len()
+end
+c.queued -= p.data.Len()
+p.data.Free()
+p.data = Vector {} as Vector<u8>
+end
+func _give_up(c &: Core, id: i64):
+repeat c.flight.Len() in i:
+mut p := c.flight.Get(i)
+if p.id == id and p.state != _GIVEN_UP:
+_drop_piece(c, p)
+p.state = _GIVEN_UP
+c.flight.Set(i, p)
+end
+end
+if _has_queued(c) and c.queue.Get(c.queue_at).id == id:
+mut m := c.queue.Get(c.queue_at)
+c.queued -= m.data.Len() - m.taken
+if m.taken > 0:
+mut p := Piece {}
+p.id = id
+p.tsn = c.next_tsn
+c.next_tsn = _plus(c.next_tsn, 1)
+p.stream = m.stream
+p.ssn = m.ssn
+p.flags = _FLAG_LAST | (m.loose ? _FLAG_LOOSE : 0)
+p.state = _GIVEN_UP
+c.flight.Push(p)
+end
+m.data.Free()
+_pop_queue(c)
+end
+c.skip_due = true
+end
+func _lose(c &: Core, at: int, now: i64):
+mut p := c.flight.Get(at)
+if p.state == _FLYING:
+c.flying -= p.data.Len()
+end
+p.state = _LOST
+p.misses = 0
+c.flight.Set(at, p)
+if c.timed == p.tsn:
+c.timed = -1
+end
+if (p.retransmits >= 0 and p.tries > p.retransmits) or (p.expires >= 0 and now >= p.expires):
+_give_up(c, p.id)
+end
+end
+func _write_piece(c &: Core, at: int, now: i64):
+mut p := c.flight.Get(at)
+n := p.data.Len()
+_need(c, _DATA_HEADER + n)
+c.packet.Push(_DATA as u8)
+c.packet.Push(p.flags as u8)
+_put16(c.packet, _DATA_HEADER + n)
+_put32(c.packet, p.tsn)
+_put16(c.packet, p.stream)
+_put16(c.packet, p.ssn)
+_put32(c.packet, p.protocol)
+_add_bytes(c.packet, p.data, 0, n)
+_pad(c.packet)
+if p.state != _FLYING or p.tries == 0:
+c.flying += n
+end
+p.state = _FLYING
+p.tries++
+c.flight.Set(at, p)
+if c.data_at < 0:
+c.data_at = now + (c.patience as i64)
+end
+c.beat_at = now + ((_BEAT_EVERY + c.patience) as i64)
+end
+func _clean_queue(c &: Core, now: i64):
+until _has_queued(c):
+m := c.queue.Get(c.queue_at)
+if m.expires < 0 or now < m.expires:
+ret
+end
+_give_up(c, m.id)
+end
+end
+func _can_send_new(c: Core): bool:
+if not _has_queued(c) or c.flight.Len() >= _MAX_FLIGHT or c.flying >= c.cwnd:
+ret false
+end
+m := c.queue.Get(c.queue_at)
+left := m.data.Len() - m.taken
+n := left > _MAX_DATA ? _MAX_DATA : left
+ret c.flight.Len() == 0 or c.window >= (n as i64)
+end
+func _take_piece(c &: Core, now: i64):
+mut m := c.queue.Get(c.queue_at)
+left := m.data.Len() - m.taken
+n := left > _MAX_DATA ? _MAX_DATA : left
+if m.taken == 0 and not m.loose:
+m.ssn = _get_ssn(c.out_ssn, m.stream)
+_set_ssn(c.out_ssn, m.stream, m.ssn + 1)
+end
+mut p := Piece {}
+p.id = m.id
+p.tsn = c.next_tsn
+p.stream = m.stream
+p.ssn = m.loose ? 0 : m.ssn
+p.protocol = m.protocol
+p.flags = (m.taken == 0 ? _FLAG_FIRST : 0) | (n == left ? _FLAG_LAST : 0) | (m.loose ? _FLAG_LOOSE : 0)
+p.retransmits = m.retransmits
+p.expires = m.expires
+p.data = _part_of(m.data, m.taken, n)
+c.next_tsn = _plus(c.next_tsn, 1)
+c.window = c.window > (n as i64) ? c.window - (n as i64) : 0 as i64
+if c.timed < 0:
+c.timed = p.tsn
+c.timed_at = now
+end
+c.flight.Push(p)
+m.taken += n
+if m.taken == m.data.Len():
+m.data.Free()
+_pop_queue(c)
+else:
+c.queue.Set(c.queue_at, m)
+end
+_write_piece(c, c.flight.Len() - 1, now)
+end
+func _write_skip(c &: Core, now: i64):
+c.skip_due = false
+if c.flight.Len() == 0 or c.flight.Get(0).state != _GIVEN_UP:
+ret
+end
+mut streams := Vector {} as Vector<int>
+mut numbers := Vector {} as Vector<int>
+mut goal := c.acked
+mut at := 0
+until at < c.flight.Len() and c.flight.Get(at).state == _GIVEN_UP:
+p := c.flight.Get(at)
+if (p.flags & _FLAG_LOOSE) == 0:
+mut known := -1
+repeat streams.Len() in i:
+if streams.Get(i) == p.stream:
+known = i
+end
+end
+if known >= 0:
+numbers.Set(known, p.ssn)
+else streams.Len() >= _MAX_SKIPS:
+break
+else:
+streams.Push(p.stream)
+numbers.Push(p.ssn)
+end
+end
+goal = p.tsn
+at++
+end
+mut e := _chunk(_FORWARD, 0)
+_put32(e, goal)
+repeat streams.Len() in i:
+_put16(e, streams.Get(i))
+_put16(e, numbers.Get(i))
+end
+_sized(e)
+streams.Free()
+numbers.Free()
+_need(c, e.Len())
+_add_bytes(c.packet, e, 0, e.Len())
+e.Free()
+if c.data_at < 0:
+c.data_at = now + (c.patience as i64)
+end
+end
+func _has_waiting_for(c: Core, stream: int): bool:
+repeat c.queue.Len() - c.queue_at in i:
+if c.queue.Get(c.queue_at + i).stream == stream:
+ret true
+end
+end
+ret false
+end
+func _build_reset(c &: Core, now: i64):
+if c.ask.Len() > 0 or c.wanted.Len() == 0:
+ret
+end
+mut kept := 0
+repeat c.wanted.Len() in i:
+stream := c.wanted.Get(i)
+if c.ask_streams.Len() < _MAX_RESETS and not _has_waiting_for(c, stream):
+c.ask_streams.Push(stream)
+else:
+c.wanted.Set(kept, stream)
+kept++
+end
+end
+until c.wanted.Len() > kept:
+c.wanted.Pop()
+end
+if c.ask_streams.Len() == 0:
+ret
+end
+mut e := _chunk(_RECONFIG, 0)
+_put16(e, _PARAM_RESET)
+_put16(e, 16 + c.ask_streams.Len() * 2)
+_put32(e, c.ask_seq)
+_put32(e, _plus(c.peer_seq, -1 as i64))
+_put32(e, _plus(c.next_tsn, -1 as i64))
+each stream in c.ask_streams:
+_put16(e, stream)
+end
+_sized(e)
+c.ask = e
+c.ask_tries = 0
+_write_ask(c, now)
+end
+func _write_ask(c &: Core, now: i64):
+_need(c, c.ask.Len())
+_add_bytes(c.packet, c.ask, 0, c.ask.Len())
+c.ask_at = now + (c.patience as i64)
+end
+func _on_reset_answer(c &: Core, seq: i64, result: i64):
+if c.ask.Len() == 0 or seq != c.ask_seq:
+ret
+end
+if result == 6:
+c.ask_tries = 0
+ret
+end
+done := result == 0 or result == 1
+each stream in c.ask_streams:
+if done:
+_set_ssn(c.out_ssn, stream, 0)
+end
+_mark_closing(c, stream, false)
+_notify(c, done ? EventKind.ResetDone : EventKind.ResetRefused, stream)
+end
+c.ask.Free()
+c.ask = Vector {} as Vector<u8>
+c.ask_streams.Clear()
+c.ask_seq = _plus(c.ask_seq, 1)
+c.ask_at = -1
+end
+func _flush(c &: Core, now: i64):
+if c.step < _AT_OPEN or c.step >= _AT_END:
+ret
+end
+_try_hold(c)
+_clean_queue(c, now)
+repeat c.control.Len() in i:
+mut e := c.control.Get(i)
+_need(c, e.Len())
+_add_bytes(c.packet, e, 0, e.Len())
+e.Free()
+end
+c.control.Clear()
+if c.sack_now or (c.sack_at >= 0 and _can_send_new(c)):
+mut e := _sack(c)
+_need(c, e.Len())
+_add_bytes(c.packet, e, 0, e.Len())
+e.Free()
+end
+mut sent := 0
+mut at := 0
+until at < c.flight.Len():
+p := c.flight.Get(at)
+if p.state == _LOST:
+if c.flying + p.data.Len() > c.cwnd and not ((c.hurry or c.flying == 0) and sent + p.data.Len() + _DATA_HEADER <= PACKET_SIZE - _HEADER):
+break
+end
+_write_piece(c, at, now)
+sent += p.data.Len() + _DATA_HEADER
+end
+at++
+end
+c.hurry = false
+if c.skip_due:
+_write_skip(c, now)
+end
+until at >= c.flight.Len() and _can_send_new(c) and c.out.Len() - c.out_at < _MAX_OUT:
+_take_piece(c, now)
+at = c.flight.Len()
+_clean_queue(c, now)
+at = c.flight.Len()
+end
+if c.skip_due:
+_write_skip(c, now)
+end
+_build_reset(c, now)
+_move_shutdown(c, now)
+_finish(c)
+end
+func _measure(c &: Core, took: i64):
+r := took > (_PATIENCE_MOST as i64) ? _PATIENCE_MOST : took as int
+if c.srtt < 0:
+c.srtt = r
+c.rttvar = r / 2
+else:
+off := c.srtt > r ? c.srtt - r : r - c.srtt
+c.rttvar = (3 * c.rttvar + off) / 4
+c.srtt = (7 * c.srtt + r) / 8
+end
+mut patience := c.srtt + (c.rttvar > 0 ? 4 * c.rttvar : 1)
+if patience < _PATIENCE_LEAST:
+patience = _PATIENCE_LEAST
+end
+c.patience = patience > _PATIENCE_MOST ? _PATIENCE_MOST : patience
+end
+func _grow(c &: Core, taken: int, before: int):
+if c.recovering or before + PACKET_SIZE <= c.cwnd:
+ret
+end
+if (c.cwnd as i64) <= c.threshold:
+c.cwnd += taken < PACKET_SIZE ? taken : PACKET_SIZE
+else:
+c.partial += taken
+if c.partial >= c.cwnd:
+c.partial -= c.cwnd
+c.cwnd += PACKET_SIZE
+end
+end
+if c.cwnd > c.set.send_buffer + PACKET_SIZE * 4:
+c.cwnd = c.set.send_buffer + PACKET_SIZE * 4
+end
+end
+func _half(c &: Core):
+least := PACKET_SIZE * 4
+c.threshold = (c.cwnd / 2 > least ? c.cwnd / 2 : least) as i64
+c.partial = 0
+end
+func _ack_piece(c &: Core, p &: Piece, now: i64):
+if p.state == _FLYING:
+c.flying -= p.data.Len()
+end
+if c.timed == p.tsn:
+if p.tries == 1:
+_measure(c, now - c.timed_at)
+end
+c.timed = -1
+end
+end
+func _take_ack(
+c &: Core, d: Vector<u8>, gaps_at: int, gaps: int, goal: i64, window: i64, now: i64
+):
+last := _plus(c.next_tsn, -1 as i64)
+if _after(c.acked, goal) or _after(goal, last):
+ret
+end
+before := c.flying
+mut fresh := 0
+k := _ahead(goal, c.acked) as int
+repeat k in i:
+mut p := c.flight.Get(i)
+if p.state != _GIVEN_UP:
+if p.state != _HELD:
+fresh += p.data.Len()
+end
+_ack_piece(c, p, now)
+c.queued -= p.data.Len()
+end
+p.data.Free()
+end
+if k > 0:
+left := c.flight.Len() - k
+repeat left in i:
+c.flight.Set(i, c.flight.Get(k + i))
+end
+repeat k:
+c.flight.Pop()
+end
+c.acked = goal
+c.errors = 0
+c.data_at = c.flight.Len() > 0 ? now + (c.patience as i64) : -1 as i64
+c.beat_at = now + ((_BEAT_EVERY + c.patience) as i64)
+end
+if gaps >= 0:
+c.round++
+mut top := -1
+repeat gaps in g:
+from := _get16(d, gaps_at + g * 4)
+to_at := _get16(d, gaps_at + g * 4 + 2)
+if from < 1 or to_at < from or to_at > c.flight.Len():
+continue
+end
+repeat to_at - from + 1 in j:
+at := from - 1 + j
+mut p := c.flight.Get(at)
+if p.state == _GIVEN_UP or p.round == c.round:
+continue
+end
+if p.state != _HELD:
+_ack_piece(c, p, now)
+fresh += p.data.Len()
+p.state = _HELD
+top = at > top ? at : top
+end
+p.round = c.round
+c.flight.Set(at, p)
+end
+end
+mut missing := false
+repeat c.flight.Len() in i:
+mut p := c.flight.Get(i)
+if p.state == _HELD and p.round != c.round:
+p.state = _LOST
+c.flight.Set(i, p)
+else p.state == _FLYING and i < top:
+p.misses++
+if p.misses >= 3 and not p.hurried:
+p.hurried = true
+c.flight.Set(i, p)
+_lose(c, i, now)
+missing = true
+else:
+c.flight.Set(i, p)
+end
+end
+end
+if missing and not c.recovering:
+_half(c)
+c.cwnd = c.threshold as int
+c.recovering = true
+c.recover_to = last
+c.hurry = true
+end
+if fresh > 0:
+c.errors = 0
+end
+c.window = window > (c.flying as i64) ? window - (c.flying as i64) : 0 as i64
+if window == 0:
+c.errors = 0
+end
+end
+if c.recovering and not _after(c.recover_to, c.acked):
+c.recovering = false
+end
+if k > 0:
+_grow(c, fresh, before)
+end
+if c.flight.Len() > 0 and c.flight.Get(0).state == _GIVEN_UP:
+c.skip_due = true
+end
+end
+func _on_sack(c &: Core, d: Vector<u8>, at: int, n: int, now: i64):
+if c.step < _AT_OPEN or n < 12:
+ret
+end
+gaps := _get16(d, at + 8)
+repeats := _get16(d, at + 10)
+if n < 12 + (gaps + repeats) * 4:
+ret
+end
+_take_ack(c, d, at + 12, gaps, _get32(d, at), _get32(d, at + 4), now)
+end
+func _data_timeout(c &: Core, now: i64):
+c.data_at = -1
+if c.flight.Len() == 0:
+ret
+end
+c.errors++
+if c.errors > _TRIES:
+_fail(c, "the other side stopped answering")
+ret
+end
+_half(c)
+c.cwnd = PACKET_SIZE
+c.recovering = false
+_longer(c)
+if c.probe_at < 0:
+c.probe_at = now
+c.probe_gap = _PATIENCE_LEAST
+end
+repeat c.flight.Len() in i:
+if c.flight.Get(i).state == _FLYING:
+_lose(c, i, now)
+end
+end
+c.skip_due = true
+end
+package sctp
+import mem
+import crypto
+const _POLY := 0x82F63B78
+const _MASK := 0xFFFFFFFF as i64
+const _HALF := 0x80000000 as i64
+const _COOKIE_BODY := 36
+const _TAG := 32
+func _crc_table(): Vector<u32>:
+mut out := Vector {} as Vector<u32>
+out.Reserve(256)
+repeat 256 in i:
+mut c := i as u32
+repeat 8:
+c = (c & (1 as u32)) != (0 as u32) ? (c >> 1) ^ (_POLY as u32) : c >> 1
+end
+out.Push(c)
+end
+ret out
+end
+func _crc(table: Vector<u32>, d: Vector<u8>): u32:
+mut c := 0xFFFFFFFF as u32
+repeat d.Len() in i:
+b := i >= 8 and i < _HEADER ? 0 as u32 : d.Get(i) as u32
+c = table.Get(((c ^ b) & (255 as u32)) as int) ^ (c >> 8)
+end
+ret c ^ (0xFFFFFFFF as u32)
+end
+func _seal(table: Vector<u32>, d &: Vector<u8>):
+c := _crc(table, d)
+repeat 4 in i:
+d.Set(8 + i, ((c >> ((i * 8) as u32)) & (255 as u32)) as u8)
+end
+end
+func _is_sound(table: Vector<u32>, d: Vector<u8>): bool:
+c := _crc(table, d)
+repeat 4 in i:
+if d.Get(8 + i) != (((c >> ((i * 8) as u32)) & (255 as u32)) as u8):
+ret false
+end
+end
+ret true
+end
+func _get16(d: Vector<u8>, at: int): int:
+ret ((d.Get(at) as int) << 8) | (d.Get(at + 1) as int)
+end
+func _get32(d: Vector<u8>, at: int): i64:
+ret ((_get16(d, at) as i64) << 16) | (_get16(d, at + 2) as i64)
+end
+func _put16(out &: Vector<u8>, v: int):
+out.Push(((v >> 8) & 255) as u8)
+out.Push((v & 255) as u8)
+end
+func _put32(out &: Vector<u8>, v: i64):
+_put16(out, ((v >> 16) & (0xFFFF as i64)) as int)
+_put16(out, (v & (0xFFFF as i64)) as int)
+end
+func _set16(d &: Vector<u8>, at: int, v: int):
+d.Set(at, ((v >> 8) & 255) as u8)
+d.Set(at + 1, (v & 255) as u8)
+end
+func _pad(d &: Vector<u8>):
+until d.Len() % 4 != 0:
+d.Push(0 as u8)
+end
+end
+func _padded(n: int): int:
+ret (n + 3) / 4 * 4
+end
+func _add_bytes(out &: Vector<u8>, src: Vector<u8>, at: int, n: int):
+out.Reserve(out.Len() + n)
+repeat n in i:
+out.Push(src.Get(at + i))
+end
+end
+func _part_of(src: Vector<u8>, at: int, n: int): Vector<u8>:
+mut out := Vector {} as Vector<u8>
+_add_bytes(out, src, at, n)
+ret out
+end
+func _chunk(kind: int, flags: int): Vector<u8>:
+mut out := Vector {} as Vector<u8>
+out.Push(kind as u8)
+out.Push(flags as u8)
+_put16(out, 4)
+ret out
+end
+func _sized(d &: Vector<u8>):
+_set16(d, 2, d.Len())
+_pad(d)
+end
+func _plus(a: i64, n: i64): i64:
+ret (a + n) & _MASK
+end
+func _ahead(a: i64, b: i64): i64:
+ret (a - b) & _MASK
+end
+func _after(a: i64, b: i64): bool:
+d := _ahead(a, b)
+ret d > 0 and d < _HALF
+end
+func _random(n: int): Vector<u8>:
+mut out := Vector {} as Vector<u8>
+raw := mem.AllocateZeroed(n as u64)
+crypto.RandomBytes(raw, n)
+bytes := raw as u8*
+repeat n in i:
+out.Push(bytes[i])
+end
+mem.Free(raw)
+ret out
+end
+func _random32(): i64:
+mut d := _random(4)
+v := _get32(d, 0)
+d.Free()
+ret v
+end
+func _add_tag(d &: Vector<u8>, secret: Vector<u8>):
+n := d.Len()
+tag := mem.AllocateZeroed(_TAG as u64)
+crypto.HmacSha256Raw(secret.data as void*, secret.Len(), d.data as void*, n, tag)
+bytes := tag as u8*
+repeat _TAG in i:
+d.Push(bytes[i])
+end
+mem.Free(tag)
+end
+func _make_cookie(c: Core, p: Peer, now: i64): Vector<u8>:
+mut out := Vector {} as Vector<u8>
+_put32(out, c.tag)
+_put32(out, p.tag)
+_put32(out, p.window)
+_put32(out, p.tsn)
+_put16(out, p.outs)
+_put16(out, p.ins)
+_put16(out, (p.skips ? 1 : 0) | (p.resets ? 2 : 0))
+_put16(out, c.set.local_port)
+_put32(out, (now >> 32) & _MASK)
+_put32(out, now & _MASK)
+_put32(out, _random32())
+_add_tag(out, c.secret)
+ret out
+end
+func _is_my_cookie(c: Core, d: Vector<u8>, at: int, n: int): bool:
+if n != _COOKIE_BODY + _TAG:
+ret false
+end
+mut body := _part_of(d, at, _COOKIE_BODY)
+_add_tag(body, c.secret)
+mut wrong := 0
+repeat _TAG in i:
+wrong |= ((body.Get(_COOKIE_BODY + i) as int) ^ (d.Get(
+at + _COOKIE_BODY + i
+) as int))
+end
+body.Free()
+ret wrong == 0
+end
+func _cookie_peer(d: Vector<u8>, at: int): Peer:
+mut p := Peer {}
+p.tag = _get32(d, at + 4)
+p.window = _get32(d, at + 8)
+p.tsn = _get32(d, at + 12)
+p.outs = _get16(d, at + 16)
+p.ins = _get16(d, at + 18)
+marks := _get16(d, at + 20)
+p.skips = (marks & 1) != 0
+p.resets = (marks & 2) != 0
+ret p
+end
+func _cookie_time(d: Vector<u8>, at: int): i64:
+ret (_get32(d, at + 24) << 32) | _get32(d, at + 28)
+end
+func _begin(c: Core, tag: i64): Vector<u8>:
+mut out := Vector {} as Vector<u8>
+out.Reserve(PACKET_SIZE)
+_put16(out, c.set.local_port)
+_put16(out, c.set.remote_port)
+_put32(out, tag)
+_put32(out, 0 as i64)
+ret out
+end
+func _hand_over(c &: Core, packet &: Vector<u8>):
+if c.out.Len() - c.out_at >= _MAX_OUT:
+packet.Free()
+ret
+end
+_seal(c.table, packet)
+if c.out_at > 64 and c.out_at * 2 > c.out.Len():
+left := c.out.Len() - c.out_at
+repeat left in i:
+c.out.Set(i, c.out.Get(c.out_at + i))
+end
+repeat c.out_at:
+c.out.Pop()
+end
+c.out_at = 0
+end
+c.out.Push(packet)
+end
+func _emit(c &: Core, tag: i64, chunk &: Vector<u8>):
+mut packet := _begin(c, tag)
+_add_bytes(packet, chunk, 0, chunk.Len())
+chunk.Free()
+_hand_over(c, packet)
+end
+func _finish(c &: Core):
+if c.packet.Len() == 0:
+ret
+end
+mut done := c.packet
+c.packet = Vector {} as Vector<u8>
+_hand_over(c, done)
+end
+func _need(c &: Core, n: int):
+if c.packet.Len() > 0 and c.packet.Len() + _padded(n) > PACKET_SIZE:
+_finish(c)
+end
+if c.packet.Len() == 0:
+c.packet = _begin(c, c.peer_tag)
+end
+end
+func _tell(c &: Core, chunk &: Vector<u8>):
+if c.control.Len() >= _MAX_CONTROL or chunk.Len() > PACKET_SIZE - _HEADER:
+chunk.Free()
+ret
+end
+c.control.Push(chunk)
+end
 package sdp
 import mem
 import str
@@ -515281,12 +517604,15 @@ end
 mut m := Message {
 kind = MessageKind.MethodReturn, reply_serial = call.serial, destination = call.sender
 }
+mut reason := Vector {} as Vector<Value>
+defer reason.Free()
 if reply.error_name != "":
 m.kind = MessageKind.ErrorReply
 m.error_name = reply.error_name
 if reply.error_message != "":
-m.body.Push(Value { sig = "s", s = reply.error_message })
+reason.Push(Value { sig = "s", s = reply.error_message })
 end
+m.body = reason
 else:
 m.body = reply.values
 end
@@ -515297,8 +517623,11 @@ data = try EncodeMessage(m)
 catch e:
 m.kind = MessageKind.ErrorReply
 m.error_name = "org.freedesktop.DBus.Error.Failed"
-m.body = Vector {} as Vector<Value>
-m.body.Push(Value { sig = "s", s = e.message })
+defer e.Release()
+mut failed := Vector {} as Vector<Value>
+defer failed.Free()
+failed.Push(Value { sig = "s", s = e.message })
+m.body = failed
 data = try EncodeMessage(m)
 end
 defer data.Free()
@@ -515313,7 +517642,7 @@ mut ifaces := Vector {} as Vector<str>
 defer ifaces.Free()
 mut children := Vector {} as Vector<str>
 defer children.Free()
-prefix := path == "/" ? "/" : path + "/"
+below := path == "/" ? 1 : path.Len() + 1
 each ex in this.exports:
 if ex.path == path:
 mut seen := false
@@ -515325,17 +517654,21 @@ end
 if not seen:
 ifaces.Push(ex.iface)
 end
-else ex.path.StartsWith(prefix):
-rest := ex.path.Substr(prefix.Len(), ex.path.Len() - prefix.Len())
-cut := rest.Find("/")
-child := cut < 0 ? rest : rest.Substr(0, cut)
+else ex.path.StartsWith(path) and (path == "/" or (ex.path.Len() > below and ex.path[below - 1] == '/')):
+mut stop := below
+until stop < ex.path.Len() and ex.path[stop] != '/':
+stop++
+end
+child := ex.path.Substr(below, stop - below)
 mut seen := false
 each name in children:
 if name == child:
 seen = true
 end
 end
-if not seen:
+if seen:
+mem.Free(child as void*)
+else:
 children.Push(child)
 end
 end
@@ -515345,21 +517678,34 @@ sb,
 "  <interface name=\"org.freedesktop.DBus.Introspectable\">\n    <method name=\"Introspect\">\n      <arg name=\"xml_data\" type=\"s\" direction=\"out\"/>\n    </method>\n  </interface>\n  <interface name=\"org.freedesktop.DBus.Peer\">\n    <method name=\"Ping\"/>\n  </interface>\n"
 )
 each name in ifaces:
-str.BufAppend(sb, "  <interface name=\"" + name + "\">\n")
+str.BufAppend(sb, "  <interface name=\"")
+str.BufAppend(sb, name)
+str.BufAppend(sb, "\">\n")
 each ex in this.exports:
 if ex.path == path and ex.iface == name:
-str.BufAppend(sb, "    <method name=\"" + ex.member + "\"/>\n")
+str.BufAppend(sb, "    <method name=\"")
+str.BufAppend(sb, ex.member)
+str.BufAppend(sb, "\"/>\n")
 end
 end
 str.BufAppend(sb, "  </interface>\n")
 end
 each child in children:
-str.BufAppend(sb, "  <node name=\"" + child + "\"/>\n")
+str.BufAppend(sb, "  <node name=\"")
+str.BufAppend(sb, child)
+str.BufAppend(sb, "\"/>\n")
+mem.Free(child as void*)
 end
 str.BufAppend(sb, "</node>\n")
 out := str.BufStr(sb)
 str.BufFree(sb)
 ret out
+end
+mut func _drop_export(i: int): ex := this.exports.Get(i)
+this.exports.RemoveAt(i)
+mem.Free(ex.path as void*)
+mem.Free(ex.iface as void*)
+mem.Free(ex.member as void*)
 end
 mut func _handle_call(m: Message) throw:
 if m.iface == peer_interface and m.member == "Ping":
@@ -515368,11 +517714,11 @@ ret
 end
 if m.iface == introspectable_interface and m.member == "Introspect":
 xml := this._introspect(m.path)
+defer mem.Free(xml as void*)
 mut r := Reply {}
+defer r.values.Free()
 r.values.Push(Value { sig = "s", s = xml })
 try this._reply(m, r)
-r.values.Free()
-mem.Free(xml as void*)
 ret
 end
 mut known_path := false
@@ -515385,19 +517731,21 @@ ret
 end
 end
 end
+mut sb := str.NewBuilder()
 if known_path:
-try this._reply(
-m,
-Fail(
-"org.freedesktop.DBus.Error.UnknownMethod",
-"no method " + m.member + " on interface " + m.iface
-)
-)
+str.BufAppend(sb, "no method ")
+str.BufAppend(sb, m.member)
+str.BufAppend(sb, " on interface ")
+str.BufAppend(sb, m.iface)
 else:
-try this._reply(
-m, Fail("org.freedesktop.DBus.Error.UnknownObject", "no object at path " + m.path)
-)
+str.BufAppend(sb, "no object at path ")
+str.BufAppend(sb, m.path)
 end
+text := str.BufStr(sb)
+str.BufFree(sb)
+defer mem.Free(text as void*)
+name := known_path ? "org.freedesktop.DBus.Error.UnknownMethod" : "org.freedesktop.DBus.Error.UnknownObject"
+try this._reply(m, Reply { error_name = name, error_message = text })
 end
 mut func _incoming(timeout_ms: int, want_reply: u32): Message throw:
 if this.fd < 0:
@@ -515423,7 +517771,12 @@ continue
 end
 switch m.kind:
 MessageKind.MethodCall:
+try:
 try this._handle_call(m)
+catch e:
+FreeMessage(m)
+throw e
+end
 FreeMessage(m)
 break
 end
@@ -515611,6 +517964,18 @@ if this.guid != "":
 mem.Free(this.guid as void*)
 this.guid = ""
 end
+until this.exports.Len() > 0:
+this._drop_export(0)
+end
+this.exports.Free()
+this.exports = Vector {} as Vector<_Export>
+repeat this.subs.Len() in i:
+sub := this.subs.Get(i)
+mem.Free(sub.iface as void*)
+mem.Free(sub.member as void*)
+end
+this.subs.Free()
+this.subs = Vector {} as Vector<_Sub>
 this._abandon()
 end
 @en "Send"
@@ -515842,7 +518207,7 @@ pub mut func Unexport(path: str): int: mut removed := 0
 mut i := 0
 until i < this.exports.Len():
 if this.exports.Get(i).path == path:
-this.exports.RemoveAt(i)
+this._drop_export(i)
 removed++
 else:
 i++
@@ -515913,7 +518278,10 @@ mut m := try this.Next(wait)
 if m.kind == MessageKind.Invalid:
 break
 end
-each sub in this.subs:
+mut i := 0
+until i < this.subs.Len():
+sub := this.subs.Get(i)
+i++
 if (sub.iface == "" or sub.iface == m.iface) and (sub.member == "" or sub.member == m.member):
 sub.handler(m)
 count++

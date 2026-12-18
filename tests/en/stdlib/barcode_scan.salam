@@ -1,0 +1,150 @@
+import compress
+import encoding.barcode
+import image
+import mem
+
+func show(name: str, result: barcode.Decoded):
+    mut d := result
+    if not d.found:
+        barcode.FreeDecoded(d)
+        println name, "nothing"
+        ret
+    end
+    println name, d.text, d.start_x, d.start_y, d.end_x, d.end_y
+    barcode.FreeDecoded(d)
+end
+
+func round(text: str, format: barcode.Format, scale: int):
+    try:
+        mut c := try barcode.Encode(text, format)
+        mut img := barcode.ToImage(c, scale, 24, 10)
+        mut d := barcode.Decode(img)
+        println d.text == c.text, d.format == format, d.text
+        barcode.FreeDecoded(d)
+        if d.found or d.text != "": println "not cleared" end
+        image.Free(img)
+        barcode.Free(c)
+    catch e:
+        println "error:", e.message
+    end
+end
+
+func two_codes():
+    try:
+        mut long := try barcode.Encode("Salam-2026", barcode.Format.Code128)
+        mut short := try barcode.Encode("9638507", barcode.Format.EAN8)
+        mut a := barcode.ToImage(long, 2, 1, 10)
+        mut b := barcode.ToImage(short, 2, 1, 10)
+        luma := mem.Allocate((a.width * 4) as u64) as u8*
+        repeat a.width * 4 in i:
+            luma[i] = 255 as u8
+        end
+        first := a.pixels as u8*
+        second := b.pixels as u8*
+        repeat a.width in x:
+            luma[a.width * 2 + x] = first[x * 4]
+            if x < b.width: luma[a.width + x] = second[x * 4] end
+        end
+        show("two codes", barcode.DecodeLuma(luma, a.width, 4, a.width))
+        show("far step", barcode.DecodeLine(luma, 65535, 32770))
+        show("far step back", barcode.DecodeLine(luma, 65535, -32770))
+        mem.Free(luma as void*)
+        image.Free(b)
+        image.Free(a)
+        barcode.Free(short)
+        barcode.Free(long)
+    catch e:
+        println "error:", e.message
+    end
+end
+
+func empty_code():
+    widths := "92112141131411141312331112" + "9"
+    mut line := Vector {} as Vector<u8>
+    repeat widths.Len() in i:
+        repeat ((widths[i] as int) - 48) * 2:
+            line.Push((i % 2 == 0 ? 255 : 0) as u8)
+        end
+    end
+    show("no data", barcode.DecodeLine(line.data, line.Len(), 1))
+    line.Free()
+end
+
+func main:
+    round("Salam-2026", barcode.Format.Code128, 1)
+    round("98765432100123456789", barcode.Format.Code128, 2)
+    round("mixed 1234567 Case\tx", barcode.Format.Code128, 1)
+    round("A-1. $/+%Z", barcode.Format.Code39, 2)
+    round("590123412345", barcode.Format.EAN13, 1)
+    round("400638133393", barcode.Format.EAN13, 3)
+    round("9638507", barcode.Format.EAN8, 2)
+    round("03600029145", barcode.Format.UPCA, 2)
+    try:
+        mut c := try barcode.Encode("590123412345", barcode.Format.EAN13)
+        mut img := barcode.ToImage(c, 3, 120, 10)
+        show("plain", barcode.Decode(img))
+        mut right := image.RotateCW(img)
+        show("right", barcode.Decode(right))
+        mut half := image.Rotate180(img)
+        show("half turn", barcode.Decode(half))
+        mut soft := image.Blurred(img, 1)
+        show("blurred", barcode.Decode(soft))
+        mut big := image.Scale(img, 1.6)
+        mut scaled := barcode.Decode(big)
+        println "scaled", scaled.text
+        barcode.FreeDecoded(scaled)
+        mut file := image.Encode(img, image.FormatJPEG, 60)
+        mut opened := false
+        mut photo := image.Decode(file.data, file.len, opened)
+        mut jpeg := barcode.Decode(photo)
+        println "jpeg", opened, jpeg.text
+        barcode.FreeDecoded(jpeg)
+        image.Free(photo)
+        compress.BufFree(file)
+
+        stride := img.width + 12
+        luma := mem.Allocate((stride * img.height) as u64) as u8*
+        src := img.pixels as u8*
+        repeat stride * img.height in i:
+            luma[i] = 128 as u8
+        end
+        repeat img.height in y:
+            repeat img.width in x:
+                v := src[(y * img.width + x) * 4] as int
+                luma[y * stride + x] = (40 + v / 3) as u8
+            end
+        end
+        show("luma", barcode.DecodeLuma(luma, img.width, img.height, stride))
+        show("line", barcode.DecodeLine(luma, img.width, 1))
+        show("rgba", barcode.DecodeRGBA(src, img.width, img.height, img.width * 4))
+        show("bad stride", barcode.DecodeLuma(luma, img.width, img.height, 10))
+        show("null", barcode.DecodeLine(null, 100, 1))
+        show("huge stride", barcode.DecodeLuma(luma, img.width, img.height, 2000000000))
+        mem.Free(luma as void*)
+
+        mut empty := image.NewFilled(200, 100, image.Color { r = 128 as u8 })
+        show("no code", barcode.Decode(empty))
+        two_codes()
+        empty_code()
+        mut thin := barcode.ToImage(c, 3, 4, 10)
+        show("four rows", barcode.Decode(thin))
+        dots := thin.pixels as u8*
+        repeat thin.width * 4 in i:
+            dots[i] = 255 as u8
+            dots[thin.width * 4 + i] = 255 as u8
+            dots[thin.width * 12 + i] = 255 as u8
+        end
+        show("one row of four", barcode.Decode(thin))
+        image.Free(thin)
+        println "too big", image.IsEmpty(barcode.ToImage(c, 64103991, 1, 0))
+        image.Free(empty)
+        image.Free(big)
+        image.Free(soft)
+        image.Free(half)
+        image.Free(right)
+        image.Free(img)
+        barcode.Free(c)
+    catch e:
+        println "error:", e.message
+    end
+end

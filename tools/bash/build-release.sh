@@ -26,7 +26,7 @@ mkdir -p "$DIST/bin" "$DIST/doc" "$DIST/tests"
 cp salam "$DIST/bin/" 2>/dev/null || cp salam.exe "$DIST/bin/"
 cp README.md "$DIST/" 2>/dev/null || true
 cp doc/*.md "$DIST/doc/" 2>/dev/null || true
-EXAMPLE_DIRS="apps basics data editor-selected features games interop stdlib types webframework"
+EXAMPLE_DIRS="apps basics data editor-selected features games interop stdlib types"
 for lang in en fa; do
     mkdir -p "$DIST/tests/$lang"
     for d in $EXAMPLE_DIRS; do

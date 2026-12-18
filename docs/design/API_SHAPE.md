@@ -1,6 +1,7 @@
 # One shape for every Salam backend
 
-Status: accepted design (2026-12-17), not implemented. Builds on
+Status: accepted design (2026-12-17), implemented on 2026-12-18 except for the
+points listed under "Not done yet" in section 18. Builds on
 `APP_SHAPE.md`, `ROUTING.md` and `SERVER.md`. `APP_SHAPE.md` covers front
 projects (`type = "dsl"`); this file covers back projects (`type = "api"`).
 The front stays a separate project, as `SERVER.md` says.
@@ -48,7 +49,7 @@ The test for the whole design:
 17. A complete example
 18. Order of work
 
-## Where things are (2026-12-17)
+## Where things were before this design (2026-12-17)
 
 - `salam init --type=http` writes one `main.salam` (`tpl_http_main` in
   `compiler/cli/cli_init.salam`).
@@ -56,7 +57,7 @@ The test for the whole design:
   is an `i64` (`std/net/router`). `ai/backend` has 149 such lines.
 - A handler takes the raw request id `ctx: i64` and builds its JSON by
   concatenation, as in ``send(ctx, 200, `{"sub":"` + t.claims.sub + `"}`)``
-  (`tests/en/webframework/authapi.salam`). A value with a quote in it breaks
+  (`tests/en/apps/auth/api_refresh.salam`). A value with a quote in it breaks
   the JSON.
 - Nothing separates what is stored from what is sent: a handler that returns a
   stored row sends every field of it.
@@ -963,10 +964,10 @@ formats = ["json", "msgpack", "form"]
 | `json`     | `application/json`                                             | `encoding/json`       | yes       | yes |
 | `msgpack`  | `application/msgpack`                                          | `encoding/msgpack`    | yes       | yes |
 | `xml`      | `application/xml`                                              | `encoding/xml`        | yes       | yes |
-| `protobuf` | `application/x-protobuf`                                       | `encoding/protobuf`   | yes       | yes |
 | `form`     | `application/x-www-form-urlencoded`, `multipart/form-data`     | `encoding/query`      | yes       | no  |
 | `csv`      | `text/csv`                                                     | `encoding/csv`        | no        | a `Vector` or `api.Page` of a flat output |
 
+- `protobuf` is served over gRPC (below), not over plain HTTP.
 - `json` is always on and is the default. The body is decoded by its
   `Content-Type` (415 for a format not listed), and the answer is encoded by
   `Accept` (406 when nothing listed fits).
@@ -1234,13 +1235,15 @@ metrics = ""             # "" turns it off; off by default outside salam run
   `compiler/sal_layout/layout_pages.salam`; attaching folders and the
   placement checks reuse `layout_project.salam`.
 
-Memory: a backend runs for months. The wrapper frees what it decodes and what
-it encodes when the call ends, with a call scoped free list like
-`ssrpage.PageKeep` and `PageEnd`. Strings given to a header are handed over
-with `http.Own`. Messages come from the built-in table and are not copied.
-`tools/bash/test-api-rss.sh` builds the starter, sends 20,000 calls (valid and
-invalid inputs, three languages, JSON and gRPC) and fails when the resident
-set grows by more than 1 MB.
+Memory: a backend runs for months, so the wrapper has to free what it decodes
+and what it encodes when the call ends. Strings given to a header are handed
+over with `http.Own`. Messages come from the built-in table and are not copied.
+Today the wrapper frees the encoded answer, the request's own strings and the
+parts of an upload, but not the strings and lists that `req.Input()` decodes: a
+handler may have stored one of them, and nothing tells. So each call that sends
+text in its input keeps that text in memory, about 900 kB for a 900 kB field.
+A `tools/bash/test-api-rss.sh` that sends 20,000 calls and fails when the
+resident set grows by more than 1 MB comes with that fix.
 
 What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
 
@@ -2145,7 +2148,19 @@ three violations in its `BadRequest` details.
 | 7 | `rpc/`: gRPC and JSON-RPC, `rpc.lock`, `--proto`, the error mapping, `api.CallRpc`; E375 |
 | 8 | OpenAPI at build time and `/_docs`, `--client=salam` and `--client=ts`, the in process test client, `migrations/` and `salam migrate` |
 | 9 | size rules W368 to W370, `salam fix --structure` for API projects, the language server |
-| 10 | `tests/en/webframework` moves to `tests/en/api/<name>/`; a part of `ai/backend` moves once a release ships batches 1 to 5; the warnings become errors in the next minor release |
+| 10 | the old web framework test programs move to `tests/en/api/<name>/`; a part of `ai/backend` moves once a release ships batches 1 to 5; the warnings become errors in the next minor release |
+
+### Not done yet
+
+Batches 1 to 9 are merged, except for these points:
+
+- batch 2: decoded input is not freed and there is no memory check (section 12);
+- batch 6: `protobuf` bodies over plain HTTP (`formats` accepts the name, and it
+  has no effect);
+- batch 9: `salam fix --structure` leaves `os.Env` reads where they are when
+  `main.salam` stays;
+- batch 10: `ai/backend` and the change from warnings to errors wait for a
+  release.
 
 New syntax (the settings in a type body, `as` that checks, `as` between
 structs) can be used by projects as soon as it is merged. Std, the site and

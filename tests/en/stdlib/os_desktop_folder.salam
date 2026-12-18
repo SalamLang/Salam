@@ -1,0 +1,149 @@
+import env
+import fs
+import fs.dir
+import io
+import os
+import os.desktop
+import str
+
+func check(name: str, got: str, want: str):
+    if got != want:
+        println "wrong", name
+        println "  got ", got
+        println "  want", want
+    end
+end
+
+func yes(value: bool): str:
+    ret value ? "yes" : "no"
+end
+
+func stub(folder: str, name: str, body: str):
+    path := folder + "/bin/" + name
+    log := "{ printf '%s' " + name + "; for a in \"$@\"; do printf ' [%s]' \"$a\"; done; echo; } >> '" + folder + "/log'\n"
+    _n := io.WriteFile(path, "#!/bin/sh\n" + log + body + "\n")
+    _c := fs.Chmod(path, 493)
+end
+
+func calls(folder: str): str:
+    text := io.ReadFile(folder + "/log").Trim()
+    _r := os.Remove(folder + "/log")
+    ret text
+end
+
+func test_folders(home: str):
+    check("home", desktop.HomeDir(), home)
+    check("config", desktop.GetConfigDir(), home + "/.config")
+    check("cache", desktop.GetCacheDir(), home + "/.cache")
+    check("data", desktop.GetDataDir(), home + "/.local/share")
+    check("state", desktop.GetStateDir(), home + "/.local/state")
+    check("log", yes(desktop.GetLogDir().StartsWith(home)), "yes")
+    check("app data base", desktop.GetAppDataDir(), home + "/.local/share")
+    check("app config", desktop.GetAppConfigDir("demo"), home + "/.config/demo")
+    check("app cache", desktop.GetAppCacheDir("demo"), home + "/.cache/demo")
+    check("app data", desktop.GetAppDataDirFor("demo"), home + "/.local/share/demo")
+    check("app state", desktop.GetAppStateDir("demo"), home + "/.local/state/demo")
+    check("app log", yes(str.Contains(desktop.GetAppLogDir("demo"), "demo")), "yes")
+    check("app runtime", yes(str.Contains(desktop.GetAppRuntimeDir("demo"), "demo")), "yes")
+    check("temp", desktop.TempDir(), os.TempDir())
+end
+
+func test_files(home: str):
+    inner := desktop.JoinPath(home, "a b")
+    check("join", inner, home + "/a b")
+    check("ensure", yes(desktop.EnsureDir(inner) and desktop.EnsureDir(inner)), "yes")
+    note := desktop.JoinPath(inner, "note.txt")
+    check("write", yes(desktop.WriteTextFile(note, "hello")), "yes")
+    check("read", desktop.ReadTextFile(note), "hello")
+    check("exists", yes(desktop.PathExists(note)) + yes(desktop.PathExists(note + "x")), "yesno")
+    check("normal", desktop.NormalizePath(home + "/x/../a b/note.txt"), note)
+    check("real", desktop.RealPath(note), os.RealPath(note))
+    check("recent file", yes(desktop.AddRecentFile("demo", note)), "yes")
+    check("recent folder", yes(desktop.AddRecentDirectory("demo", inner)), "yes")
+    files := desktop.RecentFiles("demo")
+    folders := desktop.RecentDirectories("demo")
+    check("recent", files.Len() == 1 and folders.Len() == 1 ? files.Get(0) + "|" + folders.Get(0) : "", note + "|" + inner)
+    check("program", yes(desktop.ExecutablePath().StartsWith(desktop.ExecutableDir())), "yes")
+end
+
+func test_session():
+    _l := env.Set("LC_ALL", "fa_IR.UTF-8")
+    check("locale", desktop.SystemLocale(), "fa_IR.UTF-8")
+    _z := env.Set("TZ", "Asia/Tehran")
+    check("zone", desktop.SystemTimezone(), "Asia/Tehran")
+    _u := env.Unset("TZ")
+    check("zone from the system", yes(desktop.SystemTimezone().StartsWith("/")), "no")
+    _t := env.Set("TZ", "Asia/Tehran")
+    _d := env.Set("XDG_CURRENT_DESKTOP", "GNOME")
+    check("environment", desktop.DesktopEnvironment(), "GNOME")
+    _w := env.Set("WAYLAND_DISPLAY", "wayland-0")
+    check("wayland", yes(desktop.IsWaylandSession()) + yes(desktop.IsX11Session()) + desktop.SessionKind(), "yesnowayland")
+    _v := env.Set("USER", "ali")
+    check("user", desktop.Username(), "ali")
+    check("env", desktop.GetEnv("USER") + desktop.GetEnvOr("SALAM_NO_SUCH_NAME", "other"), "aliother")
+    check("env note", yes(desktop.SetEnvNote().Len() > 0), "yes")
+    check("supported", yes(desktop.IsSupported() and desktop.Reason("theme").Len() > 0), "yes")
+    check("capability", desktop.GetCapabilityStatus("theme").feature, "theme")
+    _g := env.Set("GTK_THEME", "Adwaita:dark")
+    check("theme", desktop.SystemTheme() + yes(desktop.PrefersDarkMode()), "darkyes")
+    check("no screen", desktop.PrimaryDisplaySummary(), "")
+end
+
+func test_opening(folder: str, home: str):
+    odd := home + "/a b/x'y;$(touch bad) \"z\".txt"
+    _n := io.WriteFile(odd, "x")
+    inner := home + "/a b"
+    stub(folder, "xdg-open", "exit 0")
+    check("open", yes(desktop.OpenPath(odd) and desktop.OpenFile(odd) and desktop.OpenFolder(inner)), "yes")
+    line := "xdg-open [" + odd + "]"
+    check("open calls", calls(folder), line + "\n" + line + "\nxdg-open [" + inner + "]")
+    url := "https://example.com/?q=a b&c='$(id)'"
+    check("url", yes(desktop.OpenURL(url) and desktop.OpenMail("ali@example.com")), "yes")
+    check("url calls", calls(folder), "xdg-open [" + url + "]\nxdg-open [mailto:ali@example.com]")
+    stub(folder, "nautilus", "exit 0")
+    check("reveal", yes(desktop.Reveal(odd) and desktop.RevealInFileManager(odd) and desktop.ShowInFolder(odd)), "yes")
+    select := "nautilus [--select] [" + odd + "]"
+    check("reveal calls", calls(folder), select + "\n" + select + "\n" + select)
+    stub(folder, "gio", "exit 0")
+    check("trash", yes(desktop.Trash(odd) and desktop.MoveToTrash(odd)), "yes")
+    check("trash calls", calls(folder), "gio [trash] [" + odd + "]\ngio [trash] [" + odd + "]")
+    check("trash info", desktop.TrashInfo(odd).info_path, home + "/.local/share/Trash/info")
+    check("open with nothing", yes(desktop.OpenWith("", odd)), "no")
+    stub(folder, "xdg-mime", "[ \"$1\" = query ] && echo demo.desktop; exit 0")
+    check("association", desktop.QueryFileAssociation("txt").mime, "text/plain")
+    made := desktop.RegisterFileAssociation("txt", "demo", "Demo", "demo %f")
+    check("registered", yes(made.supported and os.Exists(home + "/.local/share/applications/demo.desktop")), "yes")
+    check("no command ran", yes(os.Exists("bad") or os.Exists(home + "/bad")), "no")
+end
+
+func main:
+    if SALAM_OS_LINUX:
+        folder := os.RealPath(os.TempDir()) + "/salam-desktop-folder-" + str.FromInt(os.Pid() as i64)
+        home := folder + "/home"
+        _made := os.MkdirAll(home)
+        _bin := os.MkdirAll(folder + "/bin")
+        each name in [
+            "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "DISPLAY"
+        ]:
+            _u := env.Unset(name)
+        end
+        real := env.Get("PATH")
+        set := env.Set("PATH", folder + "/bin")
+        _h := env.Set("HOME", home)
+        if not set or env.Get("PATH") != folder + "/bin" or env.Get("HOME") != home:
+            println "cannot set PATH"
+            ret 1
+        end
+        test_folders(home)
+        test_files(home)
+        test_session()
+        test_opening(folder, home)
+        _back := env.Set("PATH", real)
+        _gone := dir.RemoveAll(folder)
+    end
+    if desktop.GetEnv("SALAM_NO_SUCH_NAME").Len() > 0:
+        desktop.PrintCapabilities()
+    end
+    println "desktop folder checked"
+    ret 0
+end

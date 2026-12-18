@@ -1,0 +1,201 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package vp8
+
+func _vp8_mulhi(v: int, c: int): int:
+    ret (v * c) >> 8
+end
+
+func _vp8_clip8(v: int): int:
+    ret (v & (-16384)) == 0 ? v >> 6 : (v < 0 ? 0 : 255)
+end
+
+func _vp8_rgb(bp: u8*, i: int, y: int, u: int, v: int):
+    bp[i] = _vp8_clip8(_vp8_mulhi(y, 19077) + _vp8_mulhi(v, 26149) - 14234) as u8
+    bp[i + 1] = _vp8_clip8(
+        _vp8_mulhi(y, 19077) - _vp8_mulhi(u, 6419) - _vp8_mulhi(v, 13320) + 8708
+    ) as u8
+    bp[i + 2] = _vp8_clip8(_vp8_mulhi(y, 19077) + _vp8_mulhi(u, 33050) - 17685) as u8
+    bp[i + 3] = 255 as u8
+end
+
+func _vp8_line(
+    bp: u8*,
+    w: int,
+    row: int,
+    y: u8*,
+    yrow: int,
+    tu: int,
+    tv: int,
+    cu: int,
+    cv: int,
+    u: u8*,
+    v: u8*,
+    bottom: bool
+):
+    out := row * w * 4
+    mut tl_u := u[tu] as int
+    mut tl_v := v[tv] as int
+    mut l_u := u[cu] as int
+    mut l_v := v[cv] as int
+    if bottom:
+        _vp8_rgb(bp, out, y[yrow] as int, (3 * l_u + tl_u + 2) >> 2, (3 * l_v + tl_v + 2) >> 2)
+    else:
+        _vp8_rgb(bp, out, y[yrow] as int, (3 * tl_u + l_u + 2) >> 2, (3 * tl_v + l_v + 2) >> 2)
+    end
+    last := (w - 1) >> 1
+    mut x := 1
+    until x <= last:
+        t_u := u[tu + x] as int
+        t_v := v[tv + x] as int
+        c_u := u[cu + x] as int
+        c_v := v[cv + x] as int
+        avg_u := tl_u + t_u + l_u + c_u + 8
+        avg_v := tl_v + t_v + l_v + c_v + 8
+        d12_u := (avg_u + 2 * (t_u + l_u)) >> 3
+        d12_v := (avg_v + 2 * (t_v + l_v)) >> 3
+        d03_u := (avg_u + 2 * (tl_u + c_u)) >> 3
+        d03_v := (avg_v + 2 * (tl_v + c_v)) >> 3
+        if bottom:
+            _vp8_rgb(
+                bp,
+                out + (2 * x - 1) * 4,
+                y[yrow + 2 * x - 1] as int,
+                (d03_u + l_u) >> 1,
+                (d03_v + l_v) >> 1
+            )
+            _vp8_rgb(
+                bp, out + 2 * x * 4, y[yrow + 2 * x] as int, (d12_u + c_u) >> 1, (d12_v + c_v) >> 1
+            )
+        else:
+            _vp8_rgb(
+                bp,
+                out + (2 * x - 1) * 4,
+                y[yrow + 2 * x - 1] as int,
+                (d12_u + tl_u) >> 1,
+                (d12_v + tl_v) >> 1
+            )
+            _vp8_rgb(
+                bp, out + 2 * x * 4, y[yrow + 2 * x] as int, (d03_u + t_u) >> 1, (d03_v + t_v) >> 1
+            )
+        end
+        tl_u = t_u
+        tl_v = t_v
+        l_u = c_u
+        l_v = c_v
+        x++
+    end
+    if (w & 1) == 0:
+        if bottom:
+            _vp8_rgb(
+                bp,
+                out + (w - 1) * 4,
+                y[yrow + w - 1] as int,
+                (3 * l_u + tl_u + 2) >> 2,
+                (3 * l_v + tl_v + 2) >> 2
+            )
+        else:
+            _vp8_rgb(
+                bp,
+                out + (w - 1) * 4,
+                y[yrow + w - 1] as int,
+                (3 * tl_u + l_u + 2) >> 2,
+                (3 * tl_v + l_v + 2) >> 2
+            )
+        end
+    end
+end
+
+func _vp8_upsample(bp: u8*, st &: _Vp8State):
+    f := st.frame
+    w := st.width
+    h := st.height
+    ya := st.yat
+    ys := st.ys
+    ua := st.uat
+    va := st.vat
+    _vp8_line(bp, w, 0, f, ya, ua, va, ua, va, f, f, false)
+    mut k := 1
+    until 2 * k <= h - 1:
+        top := (k - 1) * st.cs
+        cur := k * st.cs
+        _vp8_line(
+            bp,
+            w,
+            2 * k - 1,
+            f,
+            ya + (2 * k - 1) * ys,
+            ua + top,
+            va + top,
+            ua + cur,
+            va + cur,
+            f,
+            f,
+            false
+        )
+        _vp8_line(
+            bp, w, 2 * k, f, ya + 2 * k * ys, ua + top, va + top, ua + cur, va + cur, f, f, true
+        )
+        k++
+    end
+    if (h & 1) == 0 and h > 1:
+        last := (h / 2 - 1) * st.cs
+        _vp8_line(
+            bp,
+            w,
+            h - 1,
+            f,
+            ya + (h - 1) * ys,
+            ua + last,
+            va + last,
+            ua + last,
+            va + last,
+            f,
+            f,
+            false
+        )
+    end
+end
+
+@en "StillSize"
+@fa "اندازه تصویر ثابت"
+pub func StillSize(p: void*, n: int, width &: int, height &: int): bool:
+    mut plan := _Vp8Plan {}
+    width = 0
+    height = 0
+    if p == null or not _vp8_tag(p as u8*, n, plan):
+        ret false
+    end
+    if not plan.key or plan.version > 3 or not plan.shown:
+        ret false
+    end
+    width = plan.width
+    height = plan.height
+    ret true
+end
+
+@en "DecodeStill"
+@fa "کدگشایی تصویر ثابت"
+pub func DecodeStill(p: void*, n: int, rgba: void*): bool:
+    mut st := _Vp8State {}
+    if p == null or rgba == null or not _vp8_state(st, true, 0, 0):
+        ret false
+    end
+    good := _vp8_decode(st, p as u8*, n) and not st.damaged
+    if good:
+        _vp8_upsample(rgba as u8*, st)
+    end
+    _vp8_free(st)
+    ret good
+end

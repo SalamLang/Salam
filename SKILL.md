@@ -2170,6 +2170,9 @@ SubscribeReplier` with `NextMsg(nc, sub, ms)`, `Unsubscribe AutoUnsubscribe`,
   **`audio.codec`**: `Open Save Decode Encode Probe ProbeFile CanDecode CanEncode`, the format-agnostic entry points. They live in their own package because a parent cannot import its own children; it carries WAV, AIFF, au, FLAC and Opus.
   8-, 16- and 24-bit PCM round-trip a `Clip` bit for bit; a true 32-bit integer source loses its low 8 bits to the f32 significand.
   Free every `Clip` with `audio.Free` and every `ByteBuf` with `compress.BufFree`; `Blocks`, `Headers`, `Notes`, `Scale` and friends return vectors the caller frees.
+- Video: **`video.vp8`** decodes VP8, the video of WebRTC calls, in pure Salam: `NewDecoder(max_width, max_height)` then `Decode(p, n, ok): Frame Ready Reset Free`, one decoder for each stream, whole frames in order.
+  A `Frame` is NV12 (`pixels width height stride key shown damaged`), belongs to the decoder until its next call, and its fields go straight into `ui.VideoFrame`; skip it when `shown` is false.
+  `Joiner {}` joins RTP payloads: `Push(payload, sequence, timestamp, marker)` is true when `data` is a whole frame, and after `TakeLost()` ask the sender for a key frame. `ParseFrame` and `ParsePayload` read headers only. There is no video encoder yet.
 - Native media: **`image`** (`Open Save SaveQuality New Resize Crop DrawText ...`, RGBA; GIF reads frame one; JPEG drops alpha), **`opencv`** (needs the
   `salam_opencv_shim` library and OpenCV 4; `Color` is RGB while a `Mat` is
   BGR; free every `Mat`), **`graph`** (`Dijkstra ShortestPath PageRank Components ...`; unreachable is `GRAPH_INF`, and `Dijkstra` returns false
@@ -4001,7 +4004,8 @@ Common packages: `str` `رشته`, `math` `ریاضی`, `os` `سیستم عام�
 `audio/flac` `فلاک`, `audio/mp3` `ام‌پی‌تری`, `audio/opus` `اوپوس`,
 `audio/aiff` `ایف`,
 `audio/au` `ای‌یو`, `audio/tag` `برچسب صدا`, `audio/music` `موسیقی`,
-`audio/synth` `صداساز`, `audio/midi` `میدی` (each imported under `صدا.`).
+`audio/synth` `صداساز`, `audio/midi` `میدی` (each imported under `صدا.`),
+`video/vp8` `وی پی هشت` (imported as `ویدیو.وی پی هشت`).
 
 A few function names, to show the style: `str.Len` `طول`, `str.Split`
 `تفکیک کردن`, `str.Join` `بپیوند`, `str.Trim` `پیرایش`, `str.Replace`

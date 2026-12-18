@@ -3230,6 +3230,16 @@ func child_format_of(format: str): str:
     ret format
 end
 
+func no_report_lines(path: str, reason: str, teamcity: bool): str:
+    if not teamcity:
+        ret "FAIL " + path + ": " + reason + "\n"
+    end
+    name := tc_value(pth.PathBase(path))
+    ret "##teamcity[testStarted name='" + name + "' locationHint='salam://" + tc_value(path) +
+        ":1']\n##teamcity[testFailed name='" + name + "' message='" + tc_value(reason) +
+        "']\n##teamcity[testFinished name='" + name + "']\n"
+end
+
 func run_worker():
     mut running := true
     until running:
@@ -3273,6 +3283,9 @@ func run_worker():
                 cmd.Arg("--timeout=" + conv.FormatInt(g_rt_opt.timeout_ms as i64))
             end
             forward_args(cmd, g_rt_opt)
+            if str.Len(g_rt_opt.msg_lang) > 0 or g_rt_opt.lang_set or str.Equals(i18.MsgLang(), "fa"):
+                cmd.Arg("--error-lang=" + i18.MsgLang())
+            end
             flags := file_flags(path)
             each fl in flags:
                 cmd.Arg(fl)
@@ -3298,11 +3311,17 @@ func run_worker():
                 status = status_failed(res.status) ? "fail" : "pass"
                 reason = status == "pass" ? "" : status_reason(res.status)
             end
+            silent := str.Equals(status, "fail") and (str.Len(rep.status) == 0 or rep.tests == 0)
+            child_text := silent ? res.stdout + no_report_lines(
+                path, reason, str.Equals(child_format, "teamcity")
+            ) : str.Clone(res.stdout)
+            child_out := unmap_overlay(child_text, path)
+            mem.Free(child_text as void*)
             mut r := JobResult {
                 path = path,
                 status = status,
                 reason = reason,
-                out = unmap_overlay(res.stdout, path),
+                out = child_out,
                 err = unmap_overlay(res.stderr, path),
                 tests = rep.tests,
                 passed = rep.passed,
@@ -4136,6 +4155,84 @@ func print_empty_report(format: str):
     end
 end
 
+func number_free(text: str, numbers &: Vector<str>): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    n := str.Len(text)
+    mut i := 0
+    until i < n:
+        mut j := i
+        until j < n and co.ByteAt(text, j) >= 48 and co.ByteAt(text, j) <= 57:
+            j++
+        end
+        if j > i:
+            numbers.Push(str.Substr(text, i, j - i))
+            str.BufAppend(b, "%d")
+            i = j
+        else:
+            str.BufAppendChar(b, co.ByteAt(text, i))
+            i++
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func status_text(text: str): str:
+    mut body := text
+    mut took := ""
+    mut cut := -1
+    mut k := str.IndexOf(text, " (")
+    until k >= 0:
+        cut = k
+        k = str.IndexFrom(text, " (", k + 2)
+    end
+    if cut > 0 and str.EndsWith(text, "s)"):
+        body = str.Substr(text, 0, cut)
+        took = str.Substr(text, cut, str.Len(text) - cut)
+    end
+    mut numbers := Vector {} as Vector<str>
+    defer numbers.Free()
+    plain := number_free(body, numbers)
+    mut out := i18.Tr(plain)
+    if str.Equals(out, plain):
+        ret text
+    end
+    each num in numbers:
+        at := str.IndexOf(out, "%d")
+        if at >= 0:
+            out = str.Substr(out, 0, at) + num + str.Substr(out, at + 2, str.Len(out) - at - 2)
+        end
+    end
+    ret out + took
+end
+
+func status_lines(out: str, path: str): str:
+    if not str.Equals(i18.MsgLang(), "fa"):
+        ret str.Clone(out)
+    end
+    lines := str.Split(out, "\n")
+    defer lines.Free()
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    repeat lines.Len() in i:
+        line := lines.Get(i)
+        mut cut := 0
+        each head in ["ok   ", "FAIL ", "?    "]:
+            if str.StartsWith(line, head + path + ": "):
+                cut = str.Len(head) + str.Len(path) + 2
+            end
+        end
+        str.BufAppend(b, str.Substr(line, 0, cut))
+        rest := str.Substr(line, cut, str.Len(line) - cut)
+        str.BufAppend(b, cut > 0 ? status_text(rest) : rest)
+        mem.Free(rest as void*)
+        if i + 1 < lines.Len():
+            str.BufAppend(b, "\n")
+        end
+    end
+    ret str.BufStr(b)
+end
+
 func run_test_files(
     opt &: Dr, files: Vector<str>, file_runs: HashMap<str, str>, machine: bool
 ): int:
@@ -4221,7 +4318,7 @@ func run_test_files(
         if str.Len(r.status) == 0:
             not_run++
             if not teamcity and not machine and not dev_stopped():
-                println "?    " + g_rt_paths.Get(i) + ": not run"
+                println "?    " + g_rt_paths.Get(i) + ": " + status_text("not run")
             end
         else machine:
             if str.Equals(r.status, "pass"):
@@ -4240,13 +4337,15 @@ func run_test_files(
                 printerr r.err
             end
             if str.Len(r.out) > 0:
+                told := teamcity ? str.Clone(r.out) : status_lines(r.out, g_rt_paths.Get(i))
                 if quiet:
-                    shown := quiet_output(r.out)
+                    shown := quiet_output(told)
                     print shown
                     mem.Free(shown as void*)
                 else:
-                    print r.out
+                    print told
                 end
+                mem.Free(told as void*)
             end
             if str.Len(r.err) > 0 and (not quiet or is_fail) and not str.Equals(
                 r.reason, "build failed"

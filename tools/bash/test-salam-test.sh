@@ -146,6 +146,10 @@ mkdir buildfail
 printf 'func test_types():\n    testing.AssertEqInt(1, "one")\nend\n' >buildfail/types_test.salam
 printf 'func main:\n    println missing_name\nend\n' >buildfail/script_test.salam
 step test buildfail
+mkdir badflag
+printf '// FLAGS: --no-such-option\nfunc main:\nend\n' >badflag/flag.test.salam
+step test badflag
+step test badflag --format=json
 mkdir -p expect
 printf '// EXPECT: hello\n// EXPECT-NOT: goodbye\n// EXPECT-EXIT: 0\nfunc main:\n    println "hello"\nend\n' >expect/out.test.salam
 step test expect/out.test.salam

@@ -966,8 +966,9 @@ formats = ["json", "msgpack", "form"]
 | `xml`      | `application/xml`                                              | `encoding/xml`        | yes       | yes |
 | `form`     | `application/x-www-form-urlencoded`, `multipart/form-data`     | `encoding/query`      | yes       | no  |
 | `csv`      | `text/csv`                                                     | `encoding/csv`        | no        | a `Vector` or `api.Page` of a flat output |
+| `protobuf` | `application/x-protobuf`, `application/protobuf`                 | `encoding/protobuf`   | POST, PUT and PATCH | yes |
 
-- `protobuf` is served over gRPC (below), not over plain HTTP.
+- The names are checked: one that is not in this table is E376.
 - `json` is always on and is the default. The body is decoded by its
   `Content-Type` (415 for a format not listed), and the answer is encoded by
   `Accept` (406 when nothing listed fits).
@@ -984,6 +985,38 @@ formats = ["json", "msgpack", "form"]
   The OpenAPI document lists it as a binary answer, the generated clients leave
   the route out, and an `rpc/` method cannot return it (E363). Bytes made in
   memory are sent with `req.Raw()`.
+
+### Protobuf over HTTP
+
+`formats = ["protobuf"]` reads and writes the same messages as gRPC, with no
+need for an `rpc/` folder. The field numbers come from `rpc.lock` (below), and
+from nowhere else: the input of every POST, PUT and PATCH route and the result
+of every route join the same file as the types of `rpc/`, so a struct used by
+both has one message and one set of numbers.
+
+- A check or a build writes `rpc.lock`. Commit it: without it the numbers are
+  given again, in the order of the fields.
+- A result that is not a struct is wrapped, as protobuf has only messages:
+  `Vector<UserView>` is `UserViewList { repeated UserView items = 1; }`, and
+  `str`, `int`, `i64`, `bool` and `float` are `StringValue`, `Int32Value`,
+  `Int64Value`, `BoolValue` and `DoubleValue` with the field `value = 1`, which
+  have the same bytes as the types of `google/protobuf/wrappers.proto`.
+- `[api.output]` (`keys`, `envelope`, `omit_empty`) shapes the text formats
+  only. An error answer is JSON, whatever the `Accept`.
+- proto3 does not send zero values, so a required field that is left out is
+  read as `""`, 0 or `false`, as over gRPC. Use a validated type to refuse it.
+  A field that the path fills (`[id]`) may be left out; sent in both places it
+  is `duplicate_key`.
+- A `char` is a `string`, as in JSON. A `u64` in an input above the largest
+  `i64` is refused, also as in JSON.
+- A type with no protobuf form in a route is E375. A route with an
+  `api.Upload` input takes no protobuf body (415), and one that returns
+  `api.FileResponse` sends the file.
+- `body_limit` counts the body after `Content-Encoding`. A body that is cut
+  short, declares a length past its end, has a zero byte in a string or nests
+  deeper than 32 messages is 400 `malformed_body`. Memory follows the bytes
+  that came, never a declared length, and a small body that would unpack to
+  more than 16 times `body_limit` is 413.
 
 ### gRPC and JSON-RPC: `rpc/`
 
@@ -1016,6 +1049,8 @@ jsonrpc_path = "/rpc"
   `/shop.v1.Users/GetUser`, served by `std/grpc` over HTTP/2. The same methods
   answer JSON-RPC 2.0 (`std/rpc`) at `POST /rpc` with
   `{"method": "Users.GetUser", "params": {...}}`.
+- The folder of a file is not part of the name, so `rpc/users.salam` and
+  `rpc/admin/users.salam` are the same service, which is E364.
 - A project may have both `routes/` and `rpc/`. Both call the same `services`
   with the same inputs and outputs, so the logic is written once; a handler is
   a few lines in each folder.
@@ -1024,7 +1059,7 @@ jsonrpc_path = "/rpc"
 
 ### Protobuf messages and their field numbers
 
-`salam build --proto=DIR` writes the `.proto` file of every service, built from
+`salam build --proto=FILE` writes the `.proto` file of every service, built from
 the inputs, outputs and validated types (a validated type is its base type,
 with its settings as comments). Protobuf needs a field number that never
 changes, so the numbers are kept in `rpc.lock`, written by the compiler and
@@ -1046,6 +1081,27 @@ without the old source.
 - A change of a field's type that is not wire compatible is E375.
 
 So reordering the fields of a struct, or adding one, never breaks a client.
+Renaming a struct starts a new message, whose numbers begin again at 1.
+
+A `.proto` file takes ASCII names only. A package part, service, method or
+message whose name is not an identifier is written in Latin letters, followed
+by `_` and eight hex digits (the 32 bit FNV-1a hash of its UTF-8 text), with
+the real name in a comment:
+
+```proto
+// کاربران
+service Karbran_6d4caeeb {
+  // یافتن
+  rpc Yaftn_86558394(Karbr_f37c8029) returns (Nmay_karbr_7b11c6dc);
+}
+```
+
+The name depends on the text alone, not on the order or on the other names, so
+it stays until the name itself changes. The server answers both
+`/shop.v1.Karbran_6d4caeeb/Yaftn_86558394` and the path with the Persian names.
+A field becomes `field_<number>` with its real name as `json_name`. A message
+with the name of a service gets `Message` at its end, since a `.proto` file
+cannot hold both; message names do not travel on the wire.
 
 ### Errors over gRPC and JSON-RPC
 
@@ -1326,9 +1382,14 @@ What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
   struct a message, `api.Page<T>` a message `TPage`, a field with a default
   or `T?` optional, no input or no result `Empty`), merged with `rpc.lock`
   by the rules of `api.LockMerge`, and kept as `__API_SCHEMA` and
-  `__API_LOCK`. A check or a build writes `rpc.lock` back when gRPC is on or
-  the file exists. An incompatible change, and with gRPC on a type with no
-  protobuf form (a `Vector` of `Vector`s), is E375.
+  `__API_LOCK`. A check or a build writes `rpc.lock` back when gRPC or the
+  `protobuf` format is on or the file exists; the language server does not.
+  An incompatible change, and with gRPC or `protobuf` on a type with no
+  protobuf form (a `Vector` of `Vector`s, a type the project does not
+  declare), is E375.
+- With `protobuf` in `formats` the schema has a `route` line for each route,
+  and `__salam_api_register` calls `api.UseProto(__API_SCHEMA)`, so a project
+  with its own `main` gets it too.
 - `__salam_api_spec()` builds the OpenAPI document with `api.NewDoc` (the
   package name and version) and one `api.DocRoute` per route form, or
   `swagger.Route` with `DocInput`, `DocOutput`, `DocNoResult` and
@@ -1540,7 +1601,7 @@ api.ConfigFromEnv<T>(prefix: str, out &: T, required: str) throw
 - Formats. Input: JSON always; `form` adds urlencoded and multipart,
   `msgpack` and `xml` add those. Anything else is 415. Output follows
   `Accept` with q values and specificity, ties go to JSON: JSON always,
-  and MessagePack, XML and CSV when listed in `formats`; 406 when nothing
+  and MessagePack, XML, CSV and protobuf when listed in `formats`; 406 when nothing
   fits. The converters work on the marshalled JSON in one pass: XML has a
   `<response>` root with `<item>` for array members; CSV takes an array of
   flat objects or the items of a `Page`, quotes `,`, `"`, CR and LF, and
@@ -1665,6 +1726,8 @@ api.CallRpc(method: str, params: str, lang: str): api.CallResult
   package shop.v1
   service Users
   rpc GetUser UserRef UserView
+  route POST NewUser UserView /users
+  route GET - UserViewList /users
   message UserRef
   field id = 1 int64
   field tags = 4 string repeated
@@ -1675,7 +1738,10 @@ api.CallRpc(method: str, params: str, lang: str): api.CallResult
 
   A number of 0 means not given yet (`LockMerge` fills it). Types are the
   protobuf scalars, a message name, or `map<K,V>`. An embedded struct must
-  be written flat. Lines starting with `#` are skipped.
+  be written flat; a JSON answer nests it under the name of the struct, and
+  its fields are found there. Lines starting with `#` are skipped. A `route` line names
+  the body and the answer of an HTTP route for the `protobuf` format, `-` for
+  none, with the path given to `api.Begin` last.
 - Presence: a field marked `optional` (it has a default) is left out when
   absent; any other field is written as its zero value (`""`, 0, false, `[]`,
   `{}`, an empty message) when the protobuf message does not carry it, as
@@ -1689,9 +1755,8 @@ api.CallRpc(method: str, params: str, lang: str): api.CallResult
   string and bytes; a message and another message or bytes; maps by key and
   value; repeated and single only for length-delimited types. Other changes
   are listed in `problems` (E375 in the compiler).
-- `.proto`: a field name that is not an identifier becomes `field_<n>` with
-  `json_name`, and a message name that is not one becomes `Message<i>` with
-  the real name in a comment.
+- `.proto`: names that are not identifiers are written as section 9 says,
+  and `UseProto` answers the paths made of them besides the real ones.
 - OpenAPI: `DocRoute` adds the route and calls `DocInput`, `DocOutput` or
   `DocNoResult`, and `DocErrors` with 400, the validation status, 413 and
   415 for a body, the given statuses and 500. Path parameters get their
@@ -1712,8 +1777,8 @@ api.CallRpc(method: str, params: str, lang: str): api.CallResult
   `format` and `enum` from its settings, so the document and the checks cannot
   drift apart. Served at `[api] docs`; `salam build --openapi=FILE` writes it.
   A doc comment above a handler becomes its summary.
-- **Proto.** `salam build --proto=DIR` writes the `.proto` files of `rpc/`
-  (section 9).
+- **Proto.** `salam build --proto=FILE` writes the `.proto` file of `rpc/` and
+  of the routes when `protobuf` is in `formats` (section 9).
 - **Clients.** `salam build --client=salam:DIR` writes a Salam package with one
   typed function per call (`shop.GetUser(UserRef { id = 1 })`), the inputs,
   the outputs and the error type, for a front project's `server func` or
@@ -1938,6 +2003,8 @@ which reports it where it is included.
 
 ## 16. Diagnostics
 
+E364 also covers two `rpc/` files with one service name, as `'rpc Users'`.
+
 The codes below were free on main on 2026-12-17. Check again with
 `git grep -ohE "[EW]3[6-7][0-9]" origin/main -- compiler` and the help text in
 `compiler/cli/cli_api.salam` before taking them.
@@ -1960,6 +2027,7 @@ The codes below were free on main on 2026-12-17. Check again with
 | E373 | error   | `'%s' has no field '%s' of type %s to fill '%s.%s'`                                  |
 | E374 | error   | `middleware '%s' does not exist` / `'%s' in [middleware] matches no route or service` |
 | E375 | error   | `field '%s' changed type; protobuf clients would read it wrong` / `'%s' has no protobuf form` |
+| E376 | error   | `[api] formats has no format named '%s'`                                             |
 | W360 | warning | `'%s' belongs in routes/`                                                            |
 | W361 | warning | `'%s' uses '%s'; data access belongs in store/`                                      |
 | W362 | warning | `services/ uses '%s'; protocols belong in routes/ and rpc/`                          |
@@ -2214,8 +2282,6 @@ three violations in its `BadRequest` details.
 Batches 1 to 9 are merged, except for these points:
 
 - batch 2: a list that a handler makes and returns is not freed (section 12);
-- batch 6: `protobuf` bodies over plain HTTP (`formats` accepts the name, and it
-  has no effect);
 - batch 10: `ai/backend` and the change from warnings to errors wait for a
   release.
 

@@ -144,6 +144,26 @@ $cerrs"
         wk_check "$expabs" "$got"
     }
 
+    wk_apifix() {
+        jobdir="$WORK/apifixjob_${jobid}_$$"
+        mkdir -p "$jobdir/app"
+        cp -R "$fabs/." "$jobdir/app/"
+        first=$( (cd "$jobdir/app" && "$SALAM_ABS" fix --structure --no-color --lang="$lang") 2>&1 | tr -d '\r')
+        again=$( (cd "$jobdir/app" && "$SALAM_ABS" fix --structure --no-color --lang="$lang") 2>&1 | tr -d '\r')
+        if ! (cd "$jobdir/app" && "$SALAM_ABS" check . --no-color --lang="$lang") >"$jobdir/check.log" 2>&1; then
+            echo "FAIL $label (salam check fails after the fix)"
+            head -12 "$jobdir/check.log" | sed 's/^/  /'
+            rm -rf "$jobdir"
+            return
+        fi
+        files=$(cd "$jobdir/app" && find . -type f | LC_ALL=C sort | while IFS= read -r p; do
+            printf '== %s\n' "${p#./}"
+            cat "$p"
+        done)
+        rm -rf "$jobdir"
+        wk_check "$expabs" "$(printf '%s\n--- again\n%s\n%s' "$first" "$again" "$files")"
+    }
+
     wk_api() {
         jobdir="$WORK/apijob_${jobid}_$$"
         mkdir -p "$jobdir"
@@ -910,6 +930,7 @@ EOF_LAYOUT_NOT
         init) wk_init ;;
         project) wk_project ;;
         api) wk_api ;;
+        apifix) wk_apifix ;;
         checkcmd) wk_checkcmd ;;
         checkfix) wk_checkfix ;;
         lib) wk_lib ;;
@@ -1185,6 +1206,12 @@ if want api; then
             exp=-
             [ -f "tests/$lang/api/$name.out" ] && exp="tests/$lang/api/$name.out"
             add_job api "api/$lang/$name" "tests/$lang/api/$name" "$lang" "$exp"
+        done
+        for f in tests/"$lang"/api/fix/*.out; do
+            [ -e "$f" ] || continue
+            name=$(basename "$f" .out)
+            [ -d "tests/$lang/api/fix/$name" ] || continue
+            add_job apifix "api/fix/$lang/$name" "tests/$lang/api/fix/$name" "$lang" "$f"
         done
         [ -d std/net/api ] && add_job script "api/$lang/tools" "tools/bash/test-api-tools.sh" "$lang" "tests/$lang/api/tools.out"
     done

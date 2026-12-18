@@ -1,0 +1,604 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import device.ble
+import gui.device
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import env
+    import mem
+    import os
+    import os.dbus
+    import str
+    import thread
+    import time
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func socket(domain: int, kind: int, protocol: int): int
+        func bind(fd: int, addr: void*, size: u32): int
+        func listen(fd: int, backlog: int): int
+        func accept(fd: int, addr: void*, size: void*): int
+        func shutdown(fd: int, side: int): int
+        func close(fd: int): int
+        func read(fd: int, buf: void*, n: u64): i64
+        func write(fd: int, buf: void*, n: u64): i64
+    end
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    const base := "-0000-1000-8000-00805f9b34fb"
+    const root := "/org/bluez/hci0"
+    const strap := "AA:BB:CC:DD:EE:01"
+    const strap_path := "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01"
+    const other := "AA:BB:CC:DD:EE:02"
+    const other_path := "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_02"
+end
+
+mut passed := 0
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    mut listener := -1
+    mut conn := -1
+    mut owner := ":1.5"
+    mut beats := Vector {} as Vector<int>
+    mut events := 0
+    mut closes := 0
+    mut busy := false
+end
+
+func check(name: str, ok: bool):
+    if ok:
+        passed++
+    else:
+        println "FAIL", name
+    end
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    func read_bytes(fd: int, n: int, out &: Vector<u8>): bool:
+        buf := mem.MustAllocateZeroed(1 as u64) as u8*
+        defer mem.Free(buf as void*)
+        repeat n:
+            if read(fd, buf as void*, 1 as u64) != 1:
+                ret false
+            end
+            out.Push(buf[0])
+        end
+        ret true
+    end
+
+    func read_line(fd: int): bool:
+        mut line := Vector {} as Vector<u8>
+        defer line.Free()
+        until read_bytes(fd, 1, line):
+            if line.Get(line.Len() - 1) == (10 as u8):
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func word(v: Vector<u8>, at: int): int:
+        a := v.Get(at) as int
+        b := v.Get(at + 1) as int
+        ret a + b * 256
+    end
+
+    func send(fd: int, m &: dbus.Message):
+        m.serial = 9 as u32
+        try:
+            data := try dbus.EncodeMessage(m)
+            defer data.Free()
+            n := data.Len()
+            buf := mem.MustAllocateZeroed(n as u64) as u8*
+            defer mem.Free(buf as void*)
+            repeat n in i:
+                buf[i] = data.Get(i)
+            end
+            _n := write(fd, buf as void*, n as u64)
+        catch e:
+            println "FAIL encode", e.message
+        end
+        dbus.FreeMessage(m)
+    end
+
+    func reply(fd: int, call: dbus.Message, body: Vector<dbus.Value>):
+        mut m := dbus.Message { kind = dbus.MessageKind.MethodReturn, reply_serial = call.serial, body = body }
+        if call.destination == "org.bluez":
+            m.sender = str.Clone(owner)
+        end
+        send(fd, m)
+    end
+
+    func refuse(fd: int, call: dbus.Message, name: str):
+        mut m := dbus.Message { kind = dbus.MessageKind.ErrorReply, reply_serial = call.serial }
+        m.error_name = str.Clone(name)
+        m.sender = str.Clone(owner)
+        send(fd, m)
+    end
+
+    func none(): Vector<dbus.Value>:
+        ret Vector {}
+    end
+
+    func one(v: dbus.Value): Vector<dbus.Value>:
+        mut out := none()
+        out.Push(v)
+        ret out
+    end
+
+    func prop(d &: dbus.Value, name: str, v: dbus.Value):
+        d.Put(dbus.String(name), dbus.Variant(v))
+    end
+
+    func signal(fd: int, path: str, iface: str, member: str, sender: str, body: Vector<dbus.Value>):
+        mut m := dbus.NewSignal(path, iface, member)
+        m.sender = str.Clone(sender)
+        m.body = body
+        send(fd, m)
+    end
+
+    func change(fd: int, path: str, iface: str, name: str, v: dbus.Value, sender: str):
+        mut d := dbus.Dict("s", "v")
+        prop(d, name, v)
+        mut body := one(dbus.String(iface))
+        body.Push(d)
+        body.Push(dbus.Array("s", none()))
+        signal(fd, path, "org.freedesktop.DBus.Properties", "PropertiesChanged", sender, body)
+    end
+
+    func faces(iface: str, props: dbus.Value): dbus.Value:
+        mut f := dbus.Dict("s", "a{sv}")
+        f.Put(dbus.String(iface), props)
+        ret f
+    end
+
+    func added(fd: int, path: str, iface: str, props: dbus.Value):
+        mut body := one(dbus.ObjectPath(path))
+        body.Push(faces(iface, props))
+        signal(fd, "/", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded", owner, body)
+    end
+
+    func adapter(lit: bool): dbus.Value:
+        mut d := dbus.Dict("s", "v")
+        prop(d, "Powered", dbus.Bool(lit))
+        ret d
+    end
+
+    func gadget(address: str, name: str, rssi: int, paired: bool): dbus.Value:
+        mut d := dbus.Dict("s", "v")
+        prop(d, "Address", dbus.String(address))
+        prop(d, "Name", dbus.String(name))
+        prop(d, "Paired", dbus.Bool(paired))
+        prop(d, "Connected", dbus.Bool(false))
+        if rssi != 0:
+            prop(d, "RSSI", dbus.Int16(rssi as i16))
+        end
+        ret d
+    end
+
+    func node(uuid: str, flags: str): dbus.Value:
+        mut d := dbus.Dict("s", "v")
+        prop(d, "UUID", dbus.String("0000" + uuid + base))
+        if flags != "":
+            mut items := none()
+            parts := flags.Split(",")
+            each p in parts:
+                items.Push(dbus.String(p))
+            end
+            parts.FreeAll()
+            prop(d, "Flags", dbus.Array("s", items))
+        end
+        ret d
+    end
+
+    func objects(): dbus.Value:
+        mut all := dbus.Dict("o", "a{sa{sv}}")
+        all.Put(dbus.ObjectPath(strap_path), faces("org.bluez.Device1", gadget(strap, "Strap\x1e\x1f 1", 0, false)))
+        all.Put(dbus.ObjectPath(root), faces("org.bluez.Adapter1", adapter(true)))
+        ret all
+    end
+
+    func ascii(text: str): dbus.Value:
+        mut items := none()
+        repeat text.Len() in i:
+            items.Push(dbus.Byte(text[i] as u8))
+        end
+        ret dbus.Array("y", items)
+    end
+
+    func heard(fd: int, chr: str, text: str):
+        path := strap_path + "/service0001/" + chr
+        change(fd, path, "org.bluez.GattCharacteristic1", "Value", ascii(text), owner)
+    end
+
+    func open_strap(fd: int):
+        svc := strap_path + "/service0001"
+        change(fd, strap_path, "org.bluez.Device1", "Connected", dbus.Bool(true), owner)
+        added(fd, strap_path + "/service0002", "org.bluez.GattService1", node("180f", ""))
+        added(fd, svc, "org.bluez.GattService1", node("180d", ""))
+        added(fd, svc + "/char0008", "org.bluez.GattCharacteristic1", node("2a39", "write,write-without-response"))
+        added(fd, svc + "/char0002", "org.bluez.GattCharacteristic1", node("2a37", "read,notify"))
+        added(fd, svc + "/char0004", "org.bluez.GattCharacteristic1", node("2a38", "read"))
+        added(fd, svc + "/char0006", "org.bluez.GattCharacteristic1", node("2a3a", "read,indicate"))
+        added(fd, svc + "/char000a", "org.bluez.GattCharacteristic1", node("2a3b", "read"))
+        change(fd, strap_path, "org.bluez.Device1", "ServicesResolved", dbus.Bool(true), owner)
+    end
+
+    func new_owner(fd: int, before: str, after: str):
+        mut body := one(dbus.String("org.bluez"))
+        body.Push(dbus.String(before))
+        body.Push(dbus.String(after))
+        signal(fd, "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged", "org.freedesktop.DBus", body)
+    end
+
+    func written(fd: int, m: dbus.Message):
+        mut text := str.NewBuilder()
+        each b in m.body.Get(0).items:
+            str.BufAppendChar(text, b.n as int)
+        end
+        order := str.Clone(str.BufStr(text))
+        str.BufFree(text)
+        mut kind := ""
+        try:
+            kind = try (try m.body.Get(1).Get("type")).Str()
+        catch e:
+            println "FAIL write type", e.message
+        end
+        switch order:
+            "off":
+                change(fd, root, "org.bluez.Adapter1", "Powered", dbus.Bool(false), owner)
+                break
+            end
+            "on":
+                change(fd, root, "org.bluez.Adapter1", "Powered", dbus.Bool(true), owner)
+                break
+            end
+            "share":
+                busy = true
+                change(fd, other_path, "org.bluez.Device1", "Connected", dbus.Bool(true), owner)
+                change(fd, other_path, "org.bluez.Device1", "ServicesResolved", dbus.Bool(true), owner)
+                reply(fd, m, none())
+                break
+            end
+            "lost":
+                change(fd, strap_path, "org.bluez.Device1", "Connected", dbus.Bool(false), owner)
+                break
+            end
+            "restart":
+                new_owner(fd, owner, "")
+                owner = ":1.6"
+                new_owner(fd, "", owner)
+                break
+            end
+            else: heard(fd, "char0002", kind == "request" ? "\x01R" : "\x01C") reply(fd, m, none()) end
+        end
+        mem.Free(order as void*)
+    end
+
+    func read_value(fd: int, m: dbus.Message):
+        if m.path.EndsWith("char0002"):
+            heard(fd, "char0002", "\x01A")
+            heard(fd, "char0002", "\x01B")
+            reply(fd, m, one(ascii("\x01B")))
+        else m.path.EndsWith("char0004"):
+            reply(fd, m, one(ascii("hello")))
+        else m.path.EndsWith("char0006"):
+            refuse(fd, m, "org.bluez.Error.NotPermitted")
+        else m.path.EndsWith("char000a"):
+            mut big := none()
+            repeat 600:
+                big.Push(dbus.Byte(7 as u8))
+            end
+            reply(fd, m, one(dbus.Array("y", big)))
+        end
+    end
+
+    func discover(fd: int):
+        change(fd, strap_path, "org.bluez.Device1", "RSSI", dbus.Int16(-60 as i16), owner)
+        change(fd, strap_path, "org.bluez.Device1", "RSSI", dbus.Int16(-1 as i16), ":1.66")
+        added(fd, other_path, "org.bluez.Device1", gadget(other, "Other", -80, true))
+        added(fd, root + "/dev_bad", "org.bluez.Device1", gadget("not an address", "Bad", -10, false))
+    end
+
+    func answer(fd: int, m: dbus.Message): bool:
+        switch m.member:
+            "Hello": reply(fd, m, one(dbus.String(":1.7"))) break end
+            "GetNameOwner": reply(fd, m, one(dbus.String(owner))) break end
+            "GetManagedObjects": reply(fd, m, one(objects())) break end
+            "StartDiscovery": reply(fd, m, none()) discover(fd) break end
+            "Connect":
+                if m.path == strap_path:
+                    open_strap(fd)
+                    reply(fd, m, none())
+                else busy:
+                    refuse(fd, m, "org.bluez.Error.AlreadyConnected")
+                else:
+                    refuse(fd, m, "org.bluez.Error.Failed")
+                end
+                break
+            end
+            "Disconnect":
+                closes++
+                change(fd, m.path, "org.bluez.Device1", "Connected", dbus.Bool(false), owner)
+                reply(fd, m, none())
+                break
+            end
+            "Get": reply(fd, m, one(dbus.Variant(dbus.Uint16(185 as u16)))) break end
+            "ReadValue": read_value(fd, m) break end
+            "WriteValue": written(fd, m) break end
+            "StartNotify":
+                reply(fd, m, none())
+                if m.path.EndsWith("char0002"):
+                    heard(fd, "char0002", "\x01H")
+                end
+                break
+            end
+            else: reply(fd, m, none()) end
+        end
+        ret true
+    end
+
+    func talk(fd: int):
+        mut going := read_line(fd)
+        if going:
+            _n := write(fd, "OK 1234\r\n" as void*, 9 as u64)
+            going = read_line(fd)
+        end
+        until going:
+            mut data := Vector {} as Vector<u8>
+            going = read_bytes(fd, 16, data)
+            if going:
+                going = read_bytes(fd, (word(data, 12) + 7) / 8 * 8 + word(data, 4), data)
+            end
+            if going:
+                try:
+                    mut m := try dbus.DecodeMessage(data)
+                    going = answer(fd, m)
+                    dbus.FreeMessage(m)
+                catch e:
+                    println "FAIL decode", e.message
+                end
+            end
+            data.Free()
+        end
+        close(fd)
+    end
+
+    func serve():
+        until true:
+            fd := accept(listener, null, null)
+            if fd < 0:
+                ret
+            end
+            conn = fd
+            talk(fd)
+        end
+    end
+
+    func start_bus(): str:
+        pid := str.FromInt(os.Pid())
+        name := "salam-ble-" + pid
+        mem.Free(pid as void*)
+        addr := mem.MustAllocateZeroed(110 as u64) as u8*
+        defer mem.Free(addr as void*)
+        addr[0] = 1 as u8
+        repeat name.Len() in i:
+            addr[3 + i] = name[i] as u8
+        end
+        listener = socket(1, 1, 0)
+        check("bind", bind(listener, addr as void*, (3 + name.Len()) as u32) == 0)
+        check("listen", listen(listener, 4) == 0)
+        address := "unix:abstract=" + name
+        mem.Free(name as void*)
+        ret address
+    end
+
+    func settle(done: func () bool): bool:
+        until_ms := time.MonoMillis() + 10000
+        until time.MonoMillis() < until_ms:
+            if device.WatchReady():
+                device.Notify()
+            end
+            if done():
+                ret true
+            end
+            time.Sleep(2)
+        end
+        ret false
+    end
+
+    func linked(want: ble.ConnectionState): bool:
+        ret settle((): ret ble.State(strap) == want end)
+    end
+
+    func text_of(chr: str): str:
+        raw := ble.Value(strap, "180d", chr)
+        mut b := str.NewBuilder()
+        each x in raw:
+            str.BufAppendChar(b, x as int)
+        end
+        raw.Free()
+        out := str.Clone(str.BufStr(b))
+        str.BufFree(b)
+        ret out
+    end
+
+    func on_beat(value: Vector<u8>):
+        beats.Push(value.Len() == 2 ? value.Get(1) as int : -1)
+        value.Free()
+    end
+
+    func put(text: str, response: bool): bool:
+        mut raw := Vector {} as Vector<u8>
+        repeat text.Len() in i:
+            raw.Push(text[i] as u8)
+        end
+        ok := ble.Write(strap, "180d", "2a39", raw, response)
+        raw.Free()
+        ret ok
+    end
+
+    func saw(text: str): bool:
+        mut same := beats.Len() == text.Len()
+        each i, b in beats:
+            same = same and b == text[i] as int
+        end
+        beats.Clear()
+        ret same
+    end
+
+    func free_devices(all: Vector<device.BluetoothDevice>):
+        each d in all:
+            mem.Free(d.id as void*)
+            mem.Free(d.name as void*)
+        end
+        all.Free()
+    end
+
+    func seen(): int:
+        all := device.BluetoothDevices()
+        n := all.Len()
+        free_devices(all)
+        ret n
+    end
+
+    func scans():
+        check("on", device.BluetoothStatus() == device.BluetoothState.On)
+        check("allowed", device.CheckPermission(device.Permission.Bluetooth) == device.PermissionState.Granted)
+        check("supported", ble.IsSupported())
+        check("unknown device", not ble.Connect("11:22:33:44:55:66"))
+        check("not scanning", not device.IsScanningBluetooth() and not device.StopBluetoothScan())
+        check("scan", device.ScanBluetooth(30) and device.IsScanningBluetooth())
+        _two := settle((): ret seen() == 2 end)
+        found := device.BluetoothDevices()
+        check("two found", found.Len() == 2)
+        if found.Len() == 2:
+            a := found.Get(0)
+            b := found.Get(1)
+            check("first", a.id == strap and a.name == "Strap 1" and a.signal == -60 and not a.paired)
+            check("second", b.id == other and b.name == "Other" and b.signal == -80 and b.paired)
+        end
+        free_devices(found)
+        check("stop", device.StopBluetoothScan() and not device.IsScanningBluetooth())
+        check("short scan", device.ScanBluetooth(1))
+        check("scan ends by itself", settle((): ret not device.IsScanningBluetooth() end))
+    end
+
+    func connects():
+        check("idle", ble.State(strap) == ble.ConnectionState.Disconnected and ble.Mtu(strap) == 0)
+        check("no read before", not ble.Read(strap, "180d", "2a38"))
+        check("connect", ble.Connect(strap) and ble.State(strap) != ble.ConnectionState.Disconnected)
+        check("connected", linked(ble.ConnectionState.Connected))
+        check("again", ble.Connect(strap))
+        all := ble.Services(strap)
+        check("services", all.Len() == 2 and ble.SameUuid(all.Get(0).uuid, "180d") and ble.SameUuid(all.Get(1).uuid, "180f"))
+        chrs := all.Get(0).characteristics
+        check("characteristics", chrs.Len() == 5 and all.Get(1).characteristics.Len() == 0)
+        check("order", ble.SameUuid(chrs.Get(0).uuid, "2a37") and ble.SameUuid(chrs.Get(3).uuid, "2a39"))
+        check("flags", chrs.Get(0).properties == 18 and chrs.Get(3).properties == 12 and chrs.Get(2).properties == 34)
+        each svc in all:
+            each c in svc.characteristics:
+                mem.Free(c.uuid as void*)
+            end
+            svc.characteristics.Free()
+            mem.Free(svc.uuid as void*)
+        end
+        all.Free()
+        check("mtu", settle((): ret ble.Mtu(strap) == 185 end) and ble.RequestMtu(strap, 100))
+        check("rssi", ble.Rssi(strap) == -60 and not ble.RequestRssi(strap))
+        check("other fails", ble.Connect(other) and settle((): ret ble.State(other) == ble.ConnectionState.Failed end))
+    end
+
+    func talks():
+        check("read", ble.Read(strap, "180d", "2a38") and ble.ReadStatus(strap, "180d", "2a38") != ble.OperationState.Idle)
+        check("read ready", settle((): ret ble.ReadStatus(strap, "180d", "2a38") == ble.OperationState.Ready end))
+        check("value", text_of("2a38") == "hello")
+        check("denied", ble.Read(strap, "180d", "2a3a") and settle((): ret ble.ReadStatus(strap, "180d", "2a3a") == ble.OperationState.Denied end))
+        check("too big", ble.Read(strap, "180d", "2a3b") and settle((): ret ble.ReadStatus(strap, "180d", "2a3b") == ble.OperationState.Failed end))
+        check("missing", not ble.Read(strap, "180d", "2a99") and not ble.Read(strap, "1800", "2a37"))
+        check("subscribe", ble.Subscribe(strap, "180d", "2a37", (value: Vector<u8>): on_beat(value) end))
+        check("first beat", settle((): ret beats.Len() > 0 end) and saw("H"))
+        check("read beside", ble.Read(strap, "180d", "2a37"))
+        check("read beside ready", settle((): ret ble.ReadStatus(strap, "180d", "2a37") == ble.OperationState.Ready end))
+        _seen := settle((): ret beats.Len() > 0 end)
+        check("read is no notification", saw("A") and text_of("2a37") == "\x01B")
+        check("write", put("x", true) and put("y", false))
+        check("written", settle((): ret ble.WriteStatus(strap, "180d", "2a39") == ble.OperationState.Ready end))
+        _both := settle((): ret beats.Len() >= 2 end)
+        check("both kinds", saw("RC"))
+        check("unsubscribe", ble.Unsubscribe(strap, "180d", "2a37") and put("x", true))
+        check("sent", settle((): ret ble.WriteStatus(strap, "180d", "2a39") == ble.OperationState.Ready end))
+        check("quiet", beats.Len() == 0)
+    end
+
+    func losses():
+        check("write while lost", put("lost", true))
+        queued := ble.Read(strap, "180d", "2a38")
+        check("gone", linked(ble.ConnectionState.Disconnected))
+        check("open write failed", ble.WriteStatus(strap, "180d", "2a39") == ble.OperationState.Failed)
+        check("open read failed", not queued or ble.ReadStatus(strap, "180d", "2a38") == ble.OperationState.Failed)
+        check("reconnect", ble.Connect(strap) and linked(ble.ConnectionState.Connected))
+        check("disconnect", ble.Disconnect(strap) and ble.State(strap) == ble.ConnectionState.Disconnected)
+        check("disconnect once", not ble.Disconnect(strap) and ble.Services(strap).Len() == 0)
+        check("connect and stop", ble.Connect(strap) and ble.Disconnect(strap))
+        repeat 20:
+            _n := device.WatchReady()
+            time.Sleep(2)
+        end
+        check("late answer ignored", ble.State(strap) == ble.ConnectionState.Disconnected)
+        check("third time", ble.Connect(strap) and linked(ble.ConnectionState.Connected))
+        before := closes
+        check("close", ble.Disconnect(strap))
+        check("at once again", ble.Connect(strap) and linked(ble.ConnectionState.Connected))
+        check("ours to close", ble.Disconnect(strap) and settle((): ret closes == before + 2 end))
+        check("fourth time", ble.Connect(strap) and linked(ble.ConnectionState.Connected))
+        check("other is busy", put("share", true) and settle((): ret ble.WriteStatus(strap, "180d", "2a39") == ble.OperationState.Ready end))
+        check("join", ble.Connect(other) and settle((): ret ble.State(other) == ble.ConnectionState.Connected end))
+        check("leave", ble.Disconnect(other) and put("x", true))
+        check("left open", settle((): ret ble.WriteStatus(strap, "180d", "2a39") == ble.OperationState.Ready end) and closes == before + 2)
+        check("service restart", put("restart", true) and linked(ble.ConnectionState.Disconnected))
+        check("back", settle((): ret device.BluetoothStatus() == device.BluetoothState.On end))
+        check("new owner", ble.Connect(strap) and linked(ble.ConnectionState.Connected))
+        check("off", put("off", true) and linked(ble.ConnectionState.Disconnected))
+        check("status off", device.BluetoothStatus() == device.BluetoothState.Off and ble.IsSupported())
+        check("no scan when off", not device.ScanBluetooth(5) and not ble.Connect(strap))
+    end
+end
+
+func main:
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        address := start_bus()
+        _set := env.Set("DBUS_SYSTEM_BUS_ADDRESS", address)
+        server := thread.New(spawn(serve))
+        device.OnChange((): events++ end)
+        scans()
+        connects()
+        talks()
+        losses()
+        check("told", events > 5)
+        shutdown(listener, 2)
+        shutdown(conn, 2)
+        thread.Join(server)
+        close(listener)
+        check("bus lost", settle((): ret device.BluetoothStatus() == device.BluetoothState.Unsupported end))
+        mem.Free(address as void*)
+        check("count", passed == 69)
+    end
+    check("no such id", not ble.Connect("") and ble.State("x") == ble.ConnectionState.Disconnected)
+    println passed > 0 ? "ble ok" : "nothing ran"
+end

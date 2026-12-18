@@ -1077,6 +1077,9 @@ fi
 export SALAM_C_STRICT
 : "${SALAM_EXEC_TIMEOUT_MS:=120000}"
 export SALAM_EXEC_TIMEOUT_MS
+# No test may reach the real system bus (Bluetooth, network, power) of this machine.
+DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent/salam-system-bus
+export DBUS_SYSTEM_BUS_ADDRESS
 
 case "$(uname -s 2>/dev/null)" in
 Linux) HOST_OS=linux ;;
@@ -1699,7 +1702,10 @@ if want db; then
                     continue
                     ;;
                 esac
-                add_job build "db/$lang/$name" "$f" "$lang" "$exp" "--cc=$DBCC -DSALAM_DB_MOCK"
+                # a test that links the mock includes _linkmock, the others talk to a server of their own
+                dbflags="--cc=$DBCC"
+                grep -q '_linkmock' "$f" && dbflags="$dbflags -DSALAM_DB_MOCK"
+                add_job build "db/$lang/$name" "$f" "$lang" "$exp" "$dbflags"
             done
         else
             note_result "SKIP db/$lang/* (no C compiler/ar to build the mysql mock)" "db/$lang/all"

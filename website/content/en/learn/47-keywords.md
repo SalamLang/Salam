@@ -2,7 +2,7 @@
 title: The English and Persian glossary
 part: Reference
 summary: Every Salam keyword, type, built-in function, built-in method and compile-time constant in both languages
-seo_title: Salam keywords in English and Persian | Lesson 45 of the Salam course
+seo_title: Salam keywords in English and Persian | Salam course
 description: The complete glossary of Salam in English and Persian: keywords, context words, types, built-in functions such as spawn, join and len, built-in methods of strings, vectors and maps, compile-time constants, and translating code automatically with salam translate.
 keywords:
 lead: Every Salam program can be written in English or in Persian. The two spellings go through the same compiler and follow the same rules, so this glossary is all you need to read a program in the other language or move one across.

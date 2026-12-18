@@ -2,7 +2,7 @@
 title: Pages and text
 part: Web pages
 summary: The shape of a page, headings, paragraphs, line breaks and every text level element: emphasis, quotes, code, edits, dates, abbreviations and mixed direction text
-seo_title: HTML text elements in Salam: headings, paragraphs, emphasis and quotes | Lesson 25
+seo_title: HTML text elements in Salam: headings, paragraphs, emphasis and quotes | Salam course
 description: Writing the text of a web page in Salam's page language: the page block and its settings, headings, paragraphs, line breaks, bold, strong, italic, emphasis, mark, code, keyboard, quotes, block quotes, preformatted text, time, edits, abbreviations, ruby and bidirectional text, with every element, attribute and an example for each.
 keywords:
 lead: Most of a web page is text, and HTML has an element for every kind of text: a heading, a paragraph, a quotation, a piece of code, a date. In Salam you write them with plain readable names and the compiler turns them into the HTML tags. This lesson shows each one with an example you can run.

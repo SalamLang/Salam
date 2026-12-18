@@ -1,0 +1,208 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package system
+
+if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
+    import fs.meta
+    import gui.device
+    import mem
+    import os
+    import os.dl
+    import sort
+    import str
+    import time
+end
+
+if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
+    link dynamic "objc"
+
+    extern:
+        func objc_getClass(name: str): void*
+        func sel_registerName(name: str): void*
+        func objc_msgSend(receiver: void*, selector: void*): void*
+        func mach_absolute_time(): u64
+        func mach_continuous_time(): u64
+        func mach_timebase_info(info: void*): int
+    end
+
+    mut _mac_watch := 0
+    mut _mac_flags := 0
+    mut _mac_next := 0 as i64
+    mut _mac_slept := 0 as i64
+    mut _mac_power_lib := null as void*
+    mut _mac_screen_lib := null as void*
+    mut _mac_percent := -1
+    mut _mac_percent_at := 0 as i64
+    mut _mac_source := PowerSource.Unknown
+    mut _mac_charging := false
+
+    func _mac_info(): void*:
+        kind := objc_getClass("NSProcessInfo")
+        if kind == null:
+            ret null
+        end
+        send := (&objc_msgSend) as extern func (void*, void*) void*
+        ret send(kind, sel_registerName("processInfo"))
+    end
+
+    func _mac_knows(recv: void*, name: str): bool:
+        if recv == null:
+            ret false
+        end
+        ask := (&objc_msgSend) as extern func (void*, void*, void*) u8
+        ret (ask(recv, sel_registerName("respondsToSelector:"), sel_registerName(name)) as int) != 0
+    end
+
+    func _mac_sleep_time(): i64:
+        cell := mem.AllocateZeroed(8 as u64) as u32*
+        _r := mach_timebase_info(cell as void*)
+        gap := mach_continuous_time() - mach_absolute_time()
+        ms := cell[1] == (0 as u32) ? 0.0 : (gap as f64) * (cell[0] as f64) / (cell[1] as f64) / 1000000.0
+        mem.Free(cell as void*)
+        ret ms as i64
+    end
+
+    func _mac_pump():
+        now := time.MonoMillis()
+        if now < _mac_next:
+            ret
+        end
+        _mac_next = now + (1000 as i64)
+        slept := _mac_sleep_time()
+        if slept > _mac_slept + (1500 as i64):
+            _mac_flags |= _SLEEP | _WAKE
+        end
+        _mac_slept = slept
+        _mac_flags |= _POWER | _THERMAL | _DISPLAYS | _DRIVES
+    end
+
+    func _os_supported(): bool:
+        ret true
+    end
+
+    func _os_reports(topic: Topic): bool:
+        ret match topic:
+            Topic.Power: _mac_power_lib != null end
+            Topic.Thermal: _mac_knows(_mac_info(), "thermalState") end
+            Topic.Displays: _mac_screen_lib != null end
+            else: true end
+        end
+    end
+
+    func _os_start(): bool:
+        _mac_power_lib = dl.Open("/System/Library/Frameworks/IOKit.framework/IOKit")
+        _mac_screen_lib = dl.Open("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        _mac_flags = 0
+        _mac_next = 0 as i64
+        _mac_slept = _mac_sleep_time()
+        _mac_watch = device.Watch(1000, ():
+            _mac_pump()
+            ret _mac_flags != 0
+        end)
+        ret true
+    end
+
+    func _os_stop():
+        device.Unwatch(_mac_watch)
+        _mac_watch = 0
+    end
+
+    func _os_poll(): int:
+        _mac_pump()
+        flags := _mac_flags
+        _mac_flags = 0
+        ret flags
+    end
+
+    func _os_power(): Power:
+        mut p := Power {}
+        left := dl.Sym(_mac_power_lib, "IOPSGetTimeRemainingEstimate")
+        if left != null:
+            estimate := left as extern func () f64
+            p.source = estimate() < -1.5 ? PowerSource.Mains : PowerSource.Battery
+        end
+        now := time.MonoMillis()
+        if _mac_percent_at == (0 as i64) or now - _mac_percent_at > (30000 as i64) or p.source != _mac_source:
+            _mac_percent_at = now
+            _mac_source = p.source
+            _mac_percent = device.BatteryLevel()
+            _mac_charging = _mac_percent >= 0 and p.source == PowerSource.Mains and device.IsCharging()
+        end
+        p.percent = _mac_percent
+        p.charging = _mac_charging
+        info := _mac_info()
+        if _mac_knows(info, "isLowPowerModeEnabled"):
+            ask := (&objc_msgSend) as extern func (void*, void*) u8
+            p.saver = (ask(info, sel_registerName("isLowPowerModeEnabled")) as int) != 0
+        end
+        ret p
+    end
+
+    func _os_thermal(): ThermalState:
+        info := _mac_info()
+        if not _mac_knows(info, "thermalState"):
+            ret ThermalState.Unknown
+        end
+        ask := (&objc_msgSend) as extern func (void*, void*) i64
+        ret match ask(info, sel_registerName("thermalState")) as int:
+            0: ThermalState.Nominal end
+            1: ThermalState.Fair end
+            2: ThermalState.Serious end
+            else: ThermalState.Critical end
+        end
+    end
+
+    func _os_displays(): str:
+        mut list := str.NewBuilder()
+        active := dl.Sym(_mac_screen_lib, "CGGetActiveDisplayList")
+        main_one := dl.Sym(_mac_screen_lib, "CGMainDisplayID")
+        wide_of := dl.Sym(_mac_screen_lib, "CGDisplayPixelsWide")
+        high_of := dl.Sym(_mac_screen_lib, "CGDisplayPixelsHigh")
+        if active == null or main_one == null or wide_of == null or high_of == null:
+            ret _built(list)
+        end
+        ids := mem.AllocateZeroed(128 as u64) as u32*
+        count := mem.AllocateZeroed(4 as u64) as u32*
+        if (active as extern func (u32, void*, void*) i32)(32 as u32, ids as void*, count as void*) == 0:
+            first := (main_one as extern func () u32)()
+            repeat count[0] as int in i:
+                id := str.FromInt(ids[i] as i64)
+                wide := str.FromInt((wide_of as extern func (u32) usize)(ids[i]) as i64)
+                high := str.FromInt((high_of as extern func (u32) usize)(ids[i]) as i64)
+                name := "Display " + id
+                _add(list, [id, name, wide, high, ids[i] == first ? "1" : "0"])
+                mem.Free(id as void*)
+                mem.Free(wide as void*)
+                mem.Free(high as void*)
+            end
+        end
+        mem.Free(ids as void*)
+        mem.Free(count as void*)
+        ret _built(list)
+    end
+
+    func _os_drives(): str:
+        mut list := str.NewBuilder()
+        names := os.ListDir("/Volumes")
+        sort.Sort(names)
+        each name in names:
+            at := "/Volumes/" + name
+            if not name.StartsWith(".") and os.IsDir(at) and not meta.IsSymlink(at):
+                _add(list, [at, name, at, "0", "1"])
+            end
+        end
+        names.FreeAll()
+        ret _built(list)
+    end
+end

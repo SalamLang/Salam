@@ -1,0 +1,256 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package system
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    import gui.device
+    import mem
+    import str
+    import time
+end
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    extern:
+        func LoadLibraryA(name: str): void*
+        func GetProcAddress(module: void*, name: str): void*
+        func WideCharToMultiByte(
+            code_page: u32,
+            flags: u32,
+            wide: void*,
+            wide_len: i32,
+            out: void*,
+            out_len: i32,
+            def: void*,
+            used: void*
+        ): i32
+    end
+
+    mut _win_watch := 0
+    mut _win_flags := 0
+    mut _win_next := 0 as i64
+    mut _win_slept := 0 as i64
+
+    func _win_proc(library: str, name: str): void*:
+        module := LoadLibraryA(library)
+        ret module == null ? null : GetProcAddress(module, name)
+    end
+
+    func _win_at(p: void*, offset: int): void*:
+        ret ((p as i64) + (offset as i64)) as void*
+    end
+
+    func _win_text(wide: void*): str:
+        n := WideCharToMultiByte(65001 as u32, 0 as u32, wide, -1 as i32, null, 0 as i32, null, null)
+        if n <= 1:
+            ret str.Clone("")
+        end
+        buf := mem.AllocateZeroed((n + 1) as u64)
+        _w := WideCharToMultiByte(65001 as u32, 0 as u32, wide, -1 as i32, buf, n, null, null)
+        ret buf as str
+    end
+
+    func _win_sleep_time(): i64:
+        ticks := _win_proc("kernel32.dll", "GetTickCount64")
+        awake := _win_proc("kernel32.dll", "QueryUnbiasedInterruptTime")
+        if ticks == null or awake == null:
+            ret -1
+        end
+        get_ticks := ticks as extern stdcall func () u64
+        get_awake := awake as extern stdcall func (u64*) i32
+        cell := mem.AllocateZeroed(8 as u64) as u64*
+        ok := get_awake(cell) != 0
+        slept := (get_ticks() as i64) - (cell[0] / (10000 as u64)) as i64
+        mem.Free(cell as void*)
+        if not ok:
+            ret -1
+        end
+        ret slept
+    end
+
+    func _win_pump():
+        now := time.MonoMillis()
+        if now < _win_next:
+            ret
+        end
+        _win_next = now + (1000 as i64)
+        slept := _win_sleep_time()
+        if slept >= (0 as i64):
+            if slept > _win_slept + (1500 as i64):
+                _win_flags |= _SLEEP | _WAKE
+            end
+            _win_slept = slept
+        end
+        _win_flags |= _POWER | _DISPLAYS | _DRIVES
+    end
+
+    func _os_supported(): bool:
+        ret true
+    end
+
+    func _os_reports(topic: Topic): bool:
+        ret match topic:
+            Topic.Sleep: _win_sleep_time() >= (0 as i64) end
+            Topic.Wake: _win_sleep_time() >= (0 as i64) end
+            Topic.Thermal: false end
+            else: true end
+        end
+    end
+
+    func _os_start(): bool:
+        _win_flags = 0
+        _win_next = 0 as i64
+        _win_slept = _win_sleep_time()
+        _win_watch = device.Watch(1000, ():
+            _win_pump()
+            ret _win_flags != 0
+        end)
+        ret true
+    end
+
+    func _os_stop():
+        device.Unwatch(_win_watch)
+        _win_watch = 0
+    end
+
+    func _os_poll(): int:
+        _win_pump()
+        flags := _win_flags
+        _win_flags = 0
+        ret flags
+    end
+
+    func _os_power(): Power:
+        mut p := Power {}
+        proc := _win_proc("kernel32.dll", "GetSystemPowerStatus")
+        if proc == null:
+            ret p
+        end
+        read := proc as extern stdcall func (void*) i32
+        cell := mem.AllocateZeroed(16 as u64) as u8*
+        if read(cell as void*) != 0:
+            if cell[0] == (1 as u8):
+                p.source = PowerSource.Mains
+            else cell[0] == (0 as u8):
+                p.source = PowerSource.Battery
+            end
+            known := cell[1] != (255 as u8) and (cell[1] & (128 as u8)) == (0 as u8)
+            if known:
+                p.charging = (cell[1] & (8 as u8)) != (0 as u8)
+                if cell[2] <= (100 as u8):
+                    p.percent = cell[2] as int
+                end
+            end
+            p.saver = cell[3] == (1 as u8)
+        end
+        mem.Free(cell as void*)
+        ret p
+    end
+
+    func _os_thermal(): ThermalState:
+        ret ThermalState.Unknown
+    end
+
+    func _os_displays(): str:
+        mut list := str.NewBuilder()
+        devices := _win_proc("user32.dll", "EnumDisplayDevicesW")
+        modes := _win_proc("user32.dll", "EnumDisplaySettingsW")
+        if devices == null or modes == null:
+            ret _built(list)
+        end
+        next := devices as extern stdcall func (void*, u32, void*, u32) i32
+        read := modes as extern stdcall func (void*, u32, void*) i32
+        repeat 32 in i:
+            info := mem.AllocateZeroed(840 as u64)
+            mode := mem.AllocateZeroed(220 as u64)
+            (info as u32*)[0] = 840 as u32
+            (_win_at(mode, 68) as u16*)[0] = 220 as u16
+            there := next(null, i as u32, info, 0 as u32) != 0
+            state := (_win_at(info, 324) as u32*)[0] as int
+            if there and (state & 1) != 0 and read(_win_at(info, 4), 0xFFFFFFFF as u32, mode) != 0:
+                id := _win_text(_win_at(info, 4))
+                name := _win_text(_win_at(info, 68))
+                wide := str.FromInt((_win_at(mode, 172) as u32*)[0] as i64)
+                high := str.FromInt((_win_at(mode, 176) as u32*)[0] as i64)
+                _add(list, [id, name, wide, high, (state & 4) != 0 ? "1" : "0"])
+                mem.Free(id as void*)
+                mem.Free(name as void*)
+                mem.Free(wide as void*)
+                mem.Free(high as void*)
+            end
+            mem.Free(info)
+            mem.Free(mode)
+            if not there:
+                break
+            end
+        end
+        ret _built(list)
+    end
+
+    func _win_drive(letter: int, list &: str.StringBuilder):
+        kind_of := _win_proc("kernel32.dll", "GetDriveTypeW") as extern stdcall func (void*) u32
+        volume_of := _win_proc("kernel32.dll", "GetVolumeInformationW") as extern stdcall func (void*, void*, u32, void*, void*, void*, void*, u32) i32
+        space_of := _win_proc("kernel32.dll", "GetDiskFreeSpaceExW") as extern stdcall func (void*, void*, void*, void*) i32
+        root := mem.AllocateZeroed(8 as u64) as u16*
+        root[0] = (65 + letter) as u16
+        root[1] = 58 as u16
+        root[2] = 92 as u16
+        kind := kind_of(root as void*) as int
+        label := mem.AllocateZeroed(524 as u64)
+        if (kind == 2 or kind == 3) and volume_of(root as void*, label, 260 as u32, null, null, null, null, 0 as u32) != 0:
+            space := mem.AllocateZeroed(8 as u64) as u64*
+            _s := space_of(root as void*, null, space as void*, null)
+            at := _win_text(root as void*)
+            name := _win_text(label)
+            size := str.FromInt(space[0] as i64)
+            _add(list, [at, name, at, size, kind == 2 ? "1" : "0"])
+            mem.Free(at as void*)
+            mem.Free(name as void*)
+            mem.Free(size as void*)
+            mem.Free(space as void*)
+        end
+        mem.Free(label)
+        mem.Free(root as void*)
+    end
+
+    func _os_drives(): str:
+        mut list := str.NewBuilder()
+        letters := _win_proc("kernel32.dll", "GetLogicalDrives")
+        home := _win_proc("kernel32.dll", "GetWindowsDirectoryW")
+        quiet := _win_proc("kernel32.dll", "SetThreadErrorMode")
+        if letters == null or home == null:
+            ret _built(list)
+        end
+        cell := mem.AllocateZeroed(8 as u64) as u32*
+        if quiet != null:
+            hush := quiet as extern stdcall func (u32, void*) i32
+            _h := hush(1 as u32, cell as void*)
+        end
+        mask := (letters as extern stdcall func () u32)()
+        folder := mem.AllocateZeroed(524 as u64) as u16*
+        _n := (home as extern stdcall func (void*, u32) u32)(folder as void*, 260 as u32)
+        own := folder[0] as int - 65
+        mem.Free(folder as void*)
+        repeat 26 in i:
+            if i != own and (mask & ((1 as u32) << (i as u32))) != (0 as u32):
+                _win_drive(i, list)
+            end
+        end
+        if quiet != null:
+            back := quiet as extern stdcall func (u32, void*) i32
+            _b := back(cell[0], null)
+        end
+        mem.Free(cell as void*)
+        ret _built(list)
+    end
+end

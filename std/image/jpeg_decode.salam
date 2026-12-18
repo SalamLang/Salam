@@ -432,6 +432,9 @@ end
 
 func _jd_plane(cp: _JdComp, plane: u8*, sw: int, hx: int, vx: int, width: int, height: int): u8*:
     out := mem.AllocateZeroed((width * height) as u64) as u8*
+    if out == null:
+        ret out
+    end
     dw := cp.dw
     dh := cp.dh
     if hx == 1 and vx == 1:
@@ -541,7 +544,7 @@ func _jd_u16(bp: u8*, at: int): int:
     ret ((bp[at] as int) << 8) | (bp[at + 1] as int)
 end
 
-func _jd_decode_all(p: void*, n: int, ok &: bool): Image:
+func _jd_decode_all(p: void*, n: int, limit: int, ok &: bool): Image:
     ok = false
     bp := p as u8*
     if n < 4 or bp[0] as int != 255 or bp[1] as int != 216:
@@ -665,8 +668,7 @@ func _jd_decode_all(p: void*, n: int, ok &: bool): Image:
             height = _jd_u16(bp, seg + 1)
             width = _jd_u16(bp, seg + 3)
             nc := bp[seg + 5] as int
-            if width == 0 or height == 0 or (nc != 1 and nc != 3 and nc != 4) or len < 8 + nc * 3 or
-                (width as i64) * (height as i64) > (268435456 as i64):
+            if (nc != 1 and nc != 3 and nc != 4) or len < 8 + nc * 3 or not _fits(width, height, limit):
                 bad = true
                 break
             end
@@ -704,8 +706,14 @@ func _jd_decode_all(p: void*, n: int, ok &: bool): Image:
                 cp.bh = mcuy * cp.v
                 cp.dw = (width * cp.h + hmax - 1) / hmax
                 cp.dh = (height * cp.v + vmax - 1) / vmax
-                cp.coef = mem.AllocateZeroed((cp.bw * cp.bh * 64 * 4) as u64) as int*
+                if not bad:
+                    cp.coef = mem.AllocateZeroed((cp.bw * cp.bh * 64 * 4) as u64) as int*
+                    bad = cp.coef == null
+                end
                 comps.Set(i, cp)
+            end
+            if bad:
+                break
             end
             frame = true
         else marker >= 195 and marker <= 207 and marker != 196 and marker != 200 and marker != 204:
@@ -863,6 +871,7 @@ func _jd_decode_all(p: void*, n: int, ok &: bool): Image:
     end
     nc := comps.Len()
     mut planes := Vector {} as Vector<i64>
+    mut whole := true
     repeat nc in i:
         mut cp := comps.Get(i)
         if not cp.latched:
@@ -874,6 +883,10 @@ func _jd_decode_all(p: void*, n: int, ok &: bool): Image:
         end
         sw := cp.bw * 8
         plane := mem.AllocateZeroed((sw * cp.bh * 8) as u64) as u8*
+        if plane == null:
+            whole = false
+            break
+        end
         repeat cp.bh in yb:
             repeat cp.bw in bx:
                 _jd_idct(cp.coef, (yb * cp.bw + bx) * 64, cp.q, plane, sw, bx * 8, yb * 8)
@@ -881,9 +894,27 @@ func _jd_decode_all(p: void*, n: int, ok &: bool): Image:
         end
         full := _jd_plane(cp, plane, sw, hmax / cp.h, vmax / cp.v, width, height)
         mem.Free(plane as void*)
+        if full == null:
+            whole = false
+            break
+        end
         planes.Push(full as i64)
     end
-    img := New(width, height)
+    img := New(whole ? width : 0, height)
+    if img.pixels == null:
+        repeat planes.Len() in i:
+            mem.Free(planes.Get(i) as void*)
+        end
+        planes.Free()
+        _jd_free_comps(comps)
+        _jd_free_tables(tables)
+        repeat 4 in i:
+            mut q := qt.Get(i)
+            q.Free()
+        end
+        qt.Free()
+        ret img
+    end
     dst := img.pixels as u8*
     p0 := planes.Get(0) as u8*
     total := width * height

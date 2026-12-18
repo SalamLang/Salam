@@ -2,7 +2,7 @@
 title: Head, scripts and global attributes
 part: Web pages
 summary: The settings of the page, the head with meta and links, scripts, templates and shadow trees, the attributes every element has, ARIA, data attributes and splitting a site into files
-seo_title: The head, scripts and global attributes of a web page in Salam | Lesson 30
+seo_title: The head, scripts and global attributes of a web page in Salam | Salam course
 description: What goes around the visible part of a web page in Salam's page language: title, language, direction and icon, meta tags, head links, base, script elements, noscript, template and slot with shadow trees, the global attributes, ARIA, data attributes, components, include and repeat, with every element and attribute explained and shown.
 keywords:
 lead: A web page is more than what you see. It has a title, a language, a direction, descriptions for search engines, scripts, and a set of attributes that any element can carry. This lesson covers all of that: the head of the page, scripts and templates, the global attributes, ARIA for assistive technology, data attributes, and how to split a site into reusable parts.

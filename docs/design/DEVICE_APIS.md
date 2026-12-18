@@ -180,5 +180,7 @@ compiler/mobile/host/ios/feature_<name>.m
 | gamepad | 190 to 199 |
 | midiport | 200 to 209 |
 | speech | 210 to 219 |
+| system | 220 to 229 |
+| launcher | 230 to 239 |
 | media session | 240 to 249 |
 | next feature | take the next free block of ten and add it here |

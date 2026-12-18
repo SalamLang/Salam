@@ -2,7 +2,7 @@
 title: State, the DOM and timers
 part: Web pages
 summary: How the pieces of an interactive page fit: state in variables, reading and changing elements, classes and styles, creating and removing elements, timers, storage, dialogs, components with handlers and how to debug
-seo_title: Interactive pages in Salam: state, the DOM, timers and storage | Lesson 43
+seo_title: Interactive pages in Salam: state, the DOM, timers and storage | Salam course
 description: How to make a Salam web page interactive: keeping state in variables, finding and changing elements with the dom package, classes, styles and attributes, creating and removing elements, timeouts, intervals and animation frames, local storage, dialogs, components with handlers, organising the code and debugging, with thirteen working examples.
 keywords:
 lead: The last three lessons showed single events. A real page puts them together: it remembers something, reacts to a click or a key, and then updates what the reader sees. This lesson teaches that loop with small complete pages, a counter, a todo list, tabs, a stopwatch, a quiz, and the dom functions each one needs.

@@ -12,5 +12,6 @@
 #include "feature_haptic.m"
 #include "feature_media.m"
 #include "feature_midi.m"
+#include "feature_nfc.m"
 #include "feature_sensor.m"
 #endif

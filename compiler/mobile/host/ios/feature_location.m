@@ -126,7 +126,18 @@ static SalamLocationWatch *location_object(void)
 
 int salam_host_location_watch(int accuracy, double min_distance, int min_interval_ms)
 {
-    if (accuracy < 0 || accuracy > 2 || location_auth_state() != 1) {
+    if (accuracy < 0 || accuracy > 2) {
+        return 0;
+    }
+    if (location_auth_state() != 1) {
+        pthread_mutex_lock(&location_mu);
+        location_state = 3;
+        pthread_mutex_unlock(&location_mu);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SalamLocationWatch *w = location_object();
+            [[w lm] stopUpdatingLocation];
+            w.updating = NO;
+        });
         return 0;
     }
     pthread_mutex_lock(&location_mu);

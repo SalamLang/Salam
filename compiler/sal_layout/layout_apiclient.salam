@@ -34,6 +34,7 @@ struct LoClDecl:
     pub params: str = ""
     pub lines: Vector<str> = Vector {}
     pub used: bool = false
+    pub boxed: bool = false
 end
 
 struct LoClField:
@@ -58,6 +59,7 @@ struct LoClGen:
     pub need_rpc: bool = false
     pub need_decode: bool = false
     pub need_encoding: bool = false
+    pub need_paging: bool = false
 end
 
 func lo_cl_indent(line: str): int:
@@ -150,8 +152,19 @@ func lo_cl_header(line: str, kind &: int, name &: str, base &: str, params &: st
     ret name.Len() > 0 and base.Len() > 0
 end
 
+func lo_cl_marks(line: str): str:
+    quote := str.IndexOf(line, "\"")
+    if quote < 0:
+        ret str.Replace(line, "؟", "?")
+    end
+    ret str.Replace(str.Substr(line, 0, quote), "؟", "?") + str.Substr(line, quote, line.Len() - quote)
+end
+
 func lo_cl_scan_file(g &: LoClGen, text: str):
-    lines := str.Split(text, "\n")
+    mut lines := Vector {} as Vector<str>
+    each raw in str.Split(text, "\n"):
+        lines.Push(lo_cl_marks(raw))
+    end
     mut i := 0
     until i < lines.Len():
         line := str.TrimRight(lines.Get(i))
@@ -263,6 +276,77 @@ func lo_cl_use(g &: LoClGen, text: str):
     end
 end
 
+func lo_cl_box(g &: LoClGen, text: str):
+    mut grew := true
+    mut seen := text
+    until grew:
+        grew = false
+        repeat g.decls.Len() in i:
+            mut d := g.decls.Get(i)
+            if d.boxed or not lo_cl_mentions(seen, d.name):
+                continue
+            end
+            d.boxed = true
+            g.decls.Set(i, d)
+            seen += "\n" + lo_cl_body(d)
+            grew = true
+        end
+    end
+end
+
+func lo_cl_body(d: LoClDecl): str:
+    mut out := d.base
+    each line in d.lines:
+        if lo_cl_indent(line) > 0:
+            out += "\n" + line
+        end
+    end
+    ret out
+end
+
+func lo_cl_boxes(p &: LoApiProj, g &: LoClGen):
+    mut deep := ""
+    mut flat := Vector {} as Vector<int>
+    defer flat.Free()
+    each c in p.calls:
+        if not lo_cl_rpc_ok(p, g, c):
+            continue
+        end
+        deep += "\n" + c.output
+        root := lo_cl_find(g, str.Trim(c.input))
+        if root < 0:
+            continue
+        end
+        deep += "\n" + lo_cl_body(g.decls.Get(root))
+        if str.Equals(c.method, "GET") or str.Equals(c.method, "DELETE") or c.segs.Len() > 0:
+            flat.Push(root)
+        end
+    end
+    lo_cl_box(g, deep)
+    each i in flat:
+        mut d := g.decls.Get(i)
+        d.boxed = false
+        g.decls.Set(i, d)
+    end
+    mut lines := Vector {} as Vector<str>
+    defer lines.Free()
+    repeat g.decls.Len() in k:
+        if g.decls.Get(k).used and g.decls.Get(k).kind == 1:
+            lo_cl_field_lines(g, k, 0, lines)
+        end
+    end
+    name := g.fa ? "برگه‌بندی" : "Paging"
+    if g.need_paging and lo_cl_find(g, name) < 0:
+        mut own := LoClDecl { name = name, kind = 1, used = true }
+        own.lines.Push((g.fa ? "همگانی ساختار " : "pub struct ") + name + ":")
+        each pl in lo_cl_rt_paging(g.fa):
+            own.lines.Push(pl)
+        end
+        own.lines.Push(g.fa ? "پایان" : "end")
+        g.decls.Push(own)
+    end
+end
+
 func lo_cl_is_func_line(t: str): bool:
     each w in ["func ", "pub func ", "static ", "pub static ", "inline ", "pub inline ", "noinline ", "pub noinline ",
         "mut func ", "pub mut ", "pure ", "pub pure ", "تابع ", "همگانی تابع ", "ایستا ", "همگانی ایستا ", "درخط ",
@@ -281,6 +365,11 @@ func lo_cl_embed_of(t: str): str:
         rest = lo_cl_after(s, "شامل")
     end
     ret rest
+end
+
+func lo_cl_embed_name(emb: str): str:
+    dot := str.LastIndex(emb, ".")
+    ret str.Substr(emb, dot + 1, emb.Len() - dot - 1)
 end
 
 func lo_cl_is_paging(name: str): bool:
@@ -362,6 +451,13 @@ func lo_cl_field_lines(g &: LoClGen, idx: int, depth: int, out &: Vector<str>):
             continue
         end
         emb := lo_cl_embed_of(t)
+        if emb.Len() > 0 and (depth > 0 or d.boxed):
+            if lo_cl_is_paging(emb):
+                g.need_paging = true
+            end
+            out.Push((g.fa ? "    همگانی شامل " : "    pub use ") + lo_cl_embed_name(emb))
+            continue
+        end
         if emb.Len() > 0:
             if lo_cl_is_paging(emb):
                 each pl in lo_cl_rt_paging(g.fa):
@@ -456,7 +552,10 @@ func lo_cl_fields(g &: LoClGen, idx: int): Vector<LoClField>:
             attrs.Push(t)
             continue
         end
-        if lo_cl_is_field(t):
+        emb := lo_cl_embed_of(t)
+        if emb.Len() > 0:
+            out.Push(LoClField { name = emb, ty = emb, key = g.camel ? lo_cl_camel(api_fa_name(emb)) : api_fa_name(emb) })
+        else lo_cl_is_field(t):
             out.Push(lo_cl_parse_field(t, attrs, g.camel))
         end
         attrs.Clear()
@@ -1246,6 +1345,7 @@ pub func ApiClient(log: lg.Logger, dir: str, spec: str): int:
         end
     end
     lo_cl_use(g, sig)
+    lo_cl_boxes(p, g)
     lo_cl_rt_names(g)
     pkg := lo_cl_pkg_name(p.title)
     ts := str.Equals(kind, "ts")

@@ -21,7 +21,7 @@ single `page:` file next to a `salam.toml`.
 
 ## Run one
 
-You need a `salam` compiler and, for Android, the Android NDK. `salam run` also
+You need a Salam release folder; Android needs nothing more. `salam run` also
 needs `adb`; without it, build the APK, copy it to the phone and open it. See
 [docs/MOBILE.md](../../docs/MOBILE.md).
 

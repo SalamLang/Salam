@@ -59,7 +59,8 @@ static struct midi_port *midi_find_locked(const char *id)
     return NULL;
 }
 
-/* Removes one port, or every port when id is NULL, and stops its input. */
+/* Removes one port, or every port when id is NULL, and stops its input. The
+ * id may be the text of the port itself, so it is not read after the free. */
 static void midi_forget_locked(const char *id)
 {
     struct midi_port **at = &midi_opened;
@@ -78,6 +79,9 @@ static void midi_forget_locked(const char *id)
         }
         free(p->id);
         free(p);
+        if (id != NULL) {
+            return;
+        }
     }
 }
 

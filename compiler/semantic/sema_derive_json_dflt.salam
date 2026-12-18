@@ -1,0 +1,91 @@
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+
+func jd_dflt_members(s &: Sema, t: int): int:
+    if t < 0 or ty_at(s, t).kind != TY_STRUCT or type_distinct_sym(s, t) != 0 or opt_inner(s, t) != TYPE_NONE:
+        ret 0
+    end
+    sym := ty_at(s, t).decl
+    if sym == 0 or sym_at(s, sym).members == 0 or derive_method_sig(s, sym, "from_json", 1) != 0:
+        ret 0
+    end
+    if derive_seq_elem(s, sym) != TYPE_NONE or derive_map_cursor(s, sym) != 0:
+        ret 0
+    end
+    ret sym_at(s, sym).members
+end
+
+func jd_dflt_bare(s &: Sema, a &: at.Ast, f: int): bool:
+    fv := sym_at(s, f)
+    ret fv.kind == SYM_FIELD and fv.decl != 0 and at.Get(a, fv.decl).a == 0
+end
+
+func jd_dflt_has(s &: Sema, a &: at.Ast, t: int, depth: int): bool:
+    msc := jd_dflt_members(s, t)
+    if msc == 0 or depth > 8:
+        ret false
+    end
+    mems := scope_at(s, msc).symbols
+    repeat mems.Len() in i:
+        fv := sym_at(s, mems.Get(i))
+        if fv.kind != SYM_FIELD or fv.decl == 0:
+            continue
+        end
+        if at.Get(a, fv.decl).a != 0 or jd_dflt_has(s, a, fv.ty, depth + 1):
+            ret true
+        end
+    end
+    ret false
+end
+
+func jd_dflt_deep(s &: Sema, a &: at.Ast, t: int): bool:
+    msc := jd_dflt_members(s, t)
+    if msc == 0:
+        ret false
+    end
+    mems := scope_at(s, msc).symbols
+    repeat mems.Len() in i:
+        if jd_dflt_bare(s, a, mems.Get(i)) and jd_dflt_has(s, a, sym_at(s, mems.Get(i)).ty, 1):
+            ret true
+        end
+    end
+    ret false
+end
+
+func derive_json_dflt(s &: Sema, a &: at.Ast, t: int, home: int, sp: co.SrcSpan): str:
+    spelling := derive_type_spelling(s, t)
+    if s.program == 0 or str.Len(spelling) == 0 or not jd_dflt_has(s, a, t, 0):
+        ret ""
+    end
+    fname := derive_json_name(s, "_jsondflt_", t)
+    if derive_registry_find(s, fname) != 0:
+        ret fname
+    end
+    if scope_lookup_local(s, s.global, fname) != 0:
+        ret ""
+    end
+    derive_registry_claim(s, fname)
+    mut body := ""
+    mems := scope_at(s, jd_dflt_members(s, t)).symbols
+    repeat mems.Len() in i:
+        f := mems.Get(i)
+        if not jd_dflt_bare(s, a, f):
+            continue
+        end
+        inner := derive_json_dflt(s, a, sym_at(s, f).ty, home, sp)
+        if str.Len(inner) > 0:
+            body = body + JIND + "_v." + derive_ident(sym_at(s, f).name) + " = " + inner + "()\n"
+        end
+    end
+    mut out := "func " + fname + "(): " + spelling + ":\n"
+    if str.Len(body) == 0:
+        out = out + JIND + "ret " + spelling + " {}\nend\n"
+    else:
+        out = out + JIND + "mut _v := " + spelling + " {}\n" + body + JIND + "ret _v\nend\n"
+    end
+    ret derive_json_finish(s, a, out, fname, home)
+end

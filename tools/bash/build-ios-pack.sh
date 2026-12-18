@@ -14,7 +14,7 @@
 # No file of Apple's is copied.
 #
 # Every system symbol the host objects need has to be in pack.syms, or the build
-# stops. --refresh writes pack.syms again: it asks Apple's linker which library
+# stops and prints the lines to add. --refresh writes pack.syms again: it asks Apple's linker which library
 # has each symbol that the host code, std or a common C program calls.
 
 set -eu
@@ -28,7 +28,7 @@ if [ "${1:-}" = --refresh ]; then
 fi
 OUT=${1:?usage: build-ios-pack.sh [--refresh] OUT}
 MIN=14.0
-FEATURES="contacts:CONTACTS bluetooth:BLUETOOTH camera:CAMERA files:FILES gamepad:GAMEPAD haptic:HAPTICS sensor:SENSOR"
+FEATURES="contacts:CONTACTS bluetooth:BLUETOOTH camera:CAMERA files:FILES gamepad:GAMEPAD haptic:HAPTICS media:MEDIA sensor:SENSOR"
 FRAMEWORKS="UIKit Foundation CoreFoundation CoreGraphics QuartzCore AVFoundation AudioToolbox CoreLocation PhotosUI
 UserNotifications Security Network LocalAuthentication Contacts CoreBluetooth CoreMedia CoreVideo Photos
 UniformTypeIdentifiers GameController CoreHaptics CoreMotion"
@@ -114,11 +114,21 @@ if [ "$REFRESH" = 1 ]; then
 fi
 
 awk '$1 == "sym" { print $3 }' "$SYMS" | sort -u >"$tmp/known"
+if [ "$REFRESH" = 0 ]; then
+    sort -u "$tmp/need.iphoneos" "$tmp/need.iphonesimulator" >"$tmp/want"
+    resolve "$tmp/want" "$tmp/found" "$tmp/libs"
+    awk '$1 == "sym" { print $2, $3 }' "$SYMS" | sort -u >"$tmp/listed"
+    comm -23 "$tmp/found" "$tmp/listed" | while read -r lib sym; do
+        echo "build-ios-pack: note: this SDK has $sym in $lib, pack.syms does not say so"
+    done
+fi
 for platform in iphoneos iphonesimulator; do
     comm -23 "$tmp/need.$platform" "$tmp/known" >"$tmp/missing"
     if [ -s "$tmp/missing" ]; then
-        echo "build-ios-pack: these symbols are not in compiler/mobile/ios/pack.syms; run this script with --refresh" >&2
-        cat "$tmp/missing" >&2
+        echo "build-ios-pack: these symbols are not in compiler/mobile/ios/pack.syms; run this script with --refresh or add" >&2
+        resolve "$tmp/missing" "$tmp/found" "$tmp/libs"
+        sed 's/^/sym /' "$tmp/found" >&2
+        cut -d' ' -f2 "$tmp/found" | sort -u | comm -23 "$tmp/missing" - | sed 's/^/no library has /' >&2
         exit 1
     fi
     target=arm64-ios

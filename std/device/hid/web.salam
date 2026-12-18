@@ -1,0 +1,448 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package hid
+
+if defined(SALAM_JS):
+    import dom
+    import str
+
+    extern:
+        func salam_js_is_nullish(value: i64): bool
+        func salam_js_typeof(value: i64): str
+        func salam_js_new(ctor: i64, ...): i64
+        func salam_js_call(obj: i64, method: str, ...): i64
+        func salam_js_obj0(): i64
+        func salam_js_array0(): i64
+    end
+
+    const _WAITING_MOST := 256
+
+    mut _web_state := 0
+    mut _web_turn := 0
+    mut _web_left := 0
+    mut _web_fault := 0
+    mut _web_flags := 0
+    mut _web_count := 0
+    mut _web_bound := false
+    mut _web_frame := false
+    mut _web_ids := Vector {} as Vector<str>
+    mut _web_devs := Vector {} as Vector<i64>
+    mut _web_shut := Vector {} as Vector<i64>
+    mut _web_lost := Vector {} as Vector<int>
+    mut _web_heard := Vector {} as Vector<bool>
+    mut _web_ready := Vector {} as Vector<Report>
+
+    func _web_api(): i64:
+        nav := dom.Global("navigator")
+        ret salam_js_is_nullish(nav) ? nav : dom.GetProp(nav, "hid")
+    end
+
+    func _web_redraw():
+        _web_frame = false
+        win := dom.Window()
+        if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+            _r := dom.Call0(win, "__salam_invalidate")
+        end
+    end
+
+    func _web_wake(flag: int):
+        _web_flags |= flag
+        _done := _sync()
+        if not _web_frame:
+            _web_frame = true
+            dom.RequestFrame((_t: f64): _web_redraw() end)
+        end
+    end
+
+    func _web_find(id: str): int:
+        repeat _web_ids.Len() in i:
+            if _web_ids[i] == id:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _web_find_dev(dev: i64): int:
+        repeat _web_devs.Len() in i:
+            if _web_devs[i] == dev:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _web_hear(dev: i64, ev: i64):
+        i := _web_find_dev(dev)
+        view := dom.GetProp(ev, "data")
+        if i < 0 or salam_js_is_nullish(view):
+            ret
+        end
+        id := str.Clone(_web_ids[i])
+        if _run_of(id) == 0:
+            ret
+        end
+        mut waiting := 0
+        mut oldest := -1
+        each k, r in _web_ready:
+            if r.device == id:
+                waiting++
+                if oldest < 0:
+                    oldest = k
+                end
+            end
+        end
+        if waiting >= _WAITING_MOST:
+            _web_ready.RemoveAt(oldest)
+            _web_lost.Set(i, _web_lost[i] + 1)
+        end
+        _web_ready.Push(Report {
+            device = id,
+            id = dom.GetNum(ev, "reportId") as int,
+            data = _web_bytes(view),
+            time = dom.GetNum(ev, "timeStamp") / 1000.0
+        })
+        _web_wake(1)
+    end
+
+    func _web_bytes(view: i64): Vector<u8>:
+        mut out := Vector {} as Vector<u8>
+        repeat dom.GetNum(view, "byteLength") as int in k:
+            if k < _MOST + 1:
+                out.Push((salam_js_call(view, "getUint8", k as f64) as int) as u8)
+            end
+        end
+        ret out
+    end
+
+    func _web_add(dev: i64):
+        if _web_find_dev(dev) < 0:
+            _web_count++
+            _web_ids.Push("hid" + str.FromInt(_web_count))
+            _web_devs.Push(dev)
+            _web_shut.Push(0 as i64)
+            _web_lost.Push(0)
+            _web_heard.Push(false)
+            _web_flags |= 2
+        end
+    end
+
+    func _web_add_all(list: i64):
+        if not salam_js_is_nullish(list):
+            repeat dom.CountOf(list) as int in i:
+                _web_add(dom.ItemAt(list, i as i64))
+            end
+        end
+    end
+
+    func _web_remove(dev: i64):
+        i := _web_find_dev(dev)
+        if i >= 0:
+            _web_ids.RemoveAt(i)
+            _web_devs.RemoveAt(i)
+            _web_shut.RemoveAt(i)
+            _web_lost.RemoveAt(i)
+            _web_heard.RemoveAt(i)
+            _web_wake(2)
+        end
+    end
+
+    func _web_settle(turn: int, vendor: int, product: int):
+        if turn != _web_turn:
+            ret
+        end
+        _web_left--
+        if _web_left > 0:
+            ret
+        end
+        mut found := false
+        each dev in _web_devs:
+            v := dom.GetNum(dev, "vendorId") as int
+            p := dom.GetNum(dev, "productId") as int
+            if vendor == 0 or (v == vendor and (product == 0 or p == product)):
+                found = true
+            end
+        end
+        _web_state = found ? 2 : _web_fault
+        _web_wake(2)
+    end
+
+    func _web_bind():
+        if not _web_bound:
+            _web_bound = true
+            dom.OnEventE(_web_api(), "connect", (e: i64):
+                if _web_state != 0:
+                    _web_add(dom.GetProp(e, "device"))
+                    _web_wake(2)
+                end
+            end)
+            dom.OnEventE(_web_api(), "disconnect", (e: i64): _web_remove(dom.GetProp(e, "device")) end)
+        end
+    end
+
+    func _web_collect(d &: Descriptor, list: i64, deep: int):
+        if salam_js_is_nullish(list) or deep > 8:
+            ret
+        end
+        repeat dom.CountOf(list) as int in i:
+            one := dom.ItemAt(list, i as i64)
+            _web_reports(d, dom.GetProp(one, "inputReports"), ReportKind.Input)
+            _web_reports(d, dom.GetProp(one, "outputReports"), ReportKind.Output)
+            _web_reports(d, dom.GetProp(one, "featureReports"), ReportKind.Feature)
+            _web_collect(d, dom.GetProp(one, "children"), deep + 1)
+        end
+    end
+
+    func _web_reports(d &: Descriptor, list: i64, kind: ReportKind):
+        if salam_js_is_nullish(list):
+            ret
+        end
+        repeat dom.CountOf(list) as int in i:
+            one := dom.ItemAt(list, i as i64)
+            items := dom.GetProp(one, "items")
+            mut bits := 0.0
+            if not salam_js_is_nullish(items):
+                repeat dom.CountOf(items) as int in k:
+                    item := dom.ItemAt(items, k as i64)
+                    bits += dom.GetNum(item, "reportSize") * dom.GetNum(item, "reportCount")
+                end
+            end
+            if bits > 0.0 and bits <= (_MOST * 8) as f64:
+                if not _grow(d, kind, dom.GetNum(one, "reportId") as int, bits as int):
+                    d.valid = false
+                end
+            end
+        end
+    end
+
+    func _web_shape(dev: i64): Descriptor:
+        mut d := Descriptor {}
+        list := dom.GetProp(dev, "collections")
+        if not salam_js_is_nullish(list):
+            if dom.CountOf(list) > 0:
+                top := dom.ItemAt(list, 0 as i64)
+                d.valid = true
+                d.usage_page = dom.GetNum(top, "usagePage") as int
+                d.usage = dom.GetNum(top, "usage") as int
+                _web_collect(d, list, 0)
+            end
+        end
+        ret d
+    end
+
+    func _web_opened(id: str, run: int, state: int):
+        _set_open(id, run, state)
+        _web_wake(4)
+    end
+
+    func _web_array(bytes: Vector<u8>): i64:
+        list := salam_js_array0()
+        each x in bytes:
+            _n := dom.Call1(list, "push", (x as int) as f64)
+        end
+        ret salam_js_new(dom.Global("Uint8Array"), list)
+    end
+
+    func _os_supported(): bool:
+        api := _web_api()
+        ret not salam_js_is_nullish(api) and
+            salam_js_typeof(dom.GetProp(api, "requestDevice")) == "function"
+    end
+
+    func _os_request(vendor: int, product: int): bool:
+        _web_bind()
+        _web_turn++
+        turn := _web_turn
+        _web_state = 1
+        _web_left = 2
+        _web_fault = 3
+        filters := salam_js_array0()
+        if vendor != 0:
+            one := salam_js_obj0()
+            dom.SetNum(one, "vendorId", vendor as f64)
+            if product != 0:
+                dom.SetNum(one, "productId", product as f64)
+            end
+            _n := salam_js_call(filters, "push", one)
+        end
+        how := salam_js_obj0()
+        dom.SetProp(how, "filters", filters)
+        picked := salam_js_call(_web_api(), "requestDevice", how)
+        _a := salam_js_call(picked, "then", (list: i64):
+            if turn == _web_turn:
+                _web_add_all(list)
+                _web_settle(turn, vendor, product)
+            end
+        end, (e: i64):
+            if turn == _web_turn:
+                name := dom.GetStr(e, "name")
+                _web_fault = name == "SecurityError" or name == "NotAllowedError" ? 3 : 4
+                _web_settle(turn, vendor, product)
+            end
+        end)
+        known := dom.Call0(_web_api(), "getDevices")
+        _b := salam_js_call(known, "then", (list: i64):
+            if turn == _web_turn:
+                _web_add_all(list)
+                _web_settle(turn, vendor, product)
+            end
+        end, (_e: i64): _web_settle(turn, vendor, product) end)
+        ret true
+    end
+
+    func _os_state(): int:
+        ret _web_state
+    end
+
+    func _os_end():
+        each dev in _web_devs:
+            if dom.GetBool(dev, "opened"):
+                done := dom.Call0(dev, "close")
+                _q := salam_js_call(done, "catch", (_e: i64): ret end)
+            end
+        end
+        _web_turn++
+        _web_state = 0
+        _web_flags = 0
+        _web_ids.Clear()
+        _web_devs.Clear()
+        _web_shut.Clear()
+        _web_lost.Clear()
+        _web_heard.Clear()
+        _web_ready.Clear()
+    end
+
+    func _os_poll(): int:
+        flags := _web_flags
+        _web_flags = 0
+        ret flags
+    end
+
+    func _os_devices(out &: Vector<Device>, shapes &: Vector<Descriptor>):
+        repeat _web_devs.Len() in i:
+            dev := _web_devs[i]
+            d := _web_shape(dev)
+            out.Push(Device {
+                id = str.Clone(_web_ids[i]),
+                name = dom.GetStr(dev, "productName"),
+                vendor = dom.GetNum(dev, "vendorId") as int,
+                product = dom.GetNum(dev, "productId") as int,
+                usage_page = d.usage_page,
+                usage = d.usage
+            })
+            shapes.Push(d)
+        end
+    end
+
+    func _os_open(id: str, run: int): int:
+        i := _web_find(id)
+        if i < 0:
+            ret 4
+        end
+        dev := _web_devs[i]
+        _web_lost.Set(i, 0)
+        if not _web_heard[i]:
+            _web_heard.Set(i, true)
+            dom.OnEventE(dev, "inputreport", (ev: i64): _web_hear(dev, ev) end)
+        end
+        ending := _web_shut[i]
+        mut opened := 0 as i64
+        if salam_js_is_nullish(ending) or ending == 0:
+            if dom.GetBool(dev, "opened"):
+                ret 2
+            end
+            opened = dom.Call0(dev, "open")
+        else:
+            opened = salam_js_call(ending, "then", (_v: i64): ret dom.Call0(dev, "open") end)
+        end
+        _a := salam_js_call(opened, "then", (_v: i64): _web_opened(id, run, 2) end, (e: i64):
+            _web_opened(id, run, dom.GetStr(e, "name") == "NotAllowedError" ? 3 : 4)
+        end)
+        ret 1
+    end
+
+    func _os_close(id: str):
+        i := _web_find(id)
+        if i < 0:
+            ret
+        end
+        mut k := _web_ready.Len() - 1
+        until k >= 0:
+            if _web_ready[k].device == id:
+                _web_ready.RemoveAt(k)
+            end
+            k--
+        end
+        done := dom.Call0(_web_devs[i], "close")
+        _web_shut.Set(i, salam_js_call(done, "catch", (_e: i64): ret end))
+    end
+
+    func _os_dropped(id: str): int:
+        i := _web_find(id)
+        ret i < 0 ? 0 : _web_lost[i]
+    end
+
+    func _os_take(): Vector<Report>:
+        mut out := Vector {} as Vector<Report>
+        each r in _web_ready:
+            out.Push(r)
+        end
+        _web_ready.Clear()
+        ret out
+    end
+
+    func _os_send(id: str, run: int, turn: int, feature: bool, report: int, bytes: Vector<u8>): int:
+        i := _web_find(id)
+        if i < 0:
+            ret 4
+        end
+        done := salam_js_call(
+            _web_devs[i], feature ? "sendFeatureReport" : "sendReport", report as f64, _web_array(bytes)
+        )
+        _a := salam_js_call(done, "then", (_v: i64):
+            _set_sent(id, run, turn, 2)
+            _web_wake(4)
+        end, (_e: i64):
+            _set_sent(id, run, turn, 4)
+            _web_wake(4)
+        end)
+        ret 1
+    end
+
+    func _os_feature(id: str, run: int, report: int, size: int):
+        i := _web_find(id)
+        if i < 0:
+            _set_feature(false, Vector {} as Vector<u8>)
+            ret
+        end
+        turn := _feature_turn
+        asked := salam_js_call(_web_devs[i], "receiveFeatureReport", report as f64)
+        _a := salam_js_call(asked, "then", (view: i64):
+            if turn == _feature_turn and _feature_state == 1 and _run_of(id) == run:
+                mut bytes := _web_bytes(view)
+                if report != 0 and bytes.Len() > size and (bytes[0] as int) == report:
+                    bytes.RemoveAt(0)
+                end
+                _set_feature(true, bytes)
+                _web_wake(4)
+            end
+        end, (_e: i64):
+            if turn == _feature_turn and _feature_state == 1:
+                _set_feature(false, Vector {} as Vector<u8>)
+                _web_wake(4)
+            end
+        end)
+    end
+end

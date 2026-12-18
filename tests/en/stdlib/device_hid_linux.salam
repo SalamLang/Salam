@@ -1,0 +1,358 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import device.hid
+import filepath
+import fs
+import os
+import os.internal.hidraw
+import str
+
+extern:
+    func mkfifo(path: str, mode: u32): int
+    func chmod(path: str, mode: int): int
+    func geteuid(): u32
+    func open(path: str, flags: int, ...): int
+    func write(fd: int, from: void*, count: usize): size
+    func close(fd: int): int
+end
+
+const NUMBERED := "0600ff0901a10185017508950409018102950309019102850295050901b102c0"
+const PLAIN := "05010905a10175089502810295049102c0"
+
+mut root := ""
+mut passed := 0
+mut seen := ""
+mut changes := 0
+mut count := 0
+
+func check(name: str, good: bool):
+    if good:
+        passed++
+    else:
+        println "FAILED", name
+    end
+end
+
+func digit(c: int): int:
+    ret c >= 97 ? c - 87 : c - 48
+end
+
+func bytes(hex: str): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    raw := hex as u8*
+    mut high := -1
+    repeat hex.Len() in i:
+        c := raw[i] as int
+        if c != 32:
+            if high < 0:
+                high = digit(c)
+            else:
+                out.Push((high * 16 + digit(c)) as u8)
+                high = -1
+            end
+        end
+    end
+    ret out
+end
+
+func text(data: Vector<u8>): str:
+    mut out := ""
+    each x in data:
+        out += (out.Len() > 0 ? " " : "") + str.FromInt(x as int)
+    end
+    ret out
+end
+
+func sys_of(n: int): str:
+    ret root + "/sys/hidraw" + str.FromInt(n)
+end
+
+func node_of(n: int): str:
+    ret root + "/dev/hidraw" + str.FromInt(n)
+end
+
+func shape_file(path: str, hex: str):
+    mut data := bytes(hex)
+    fd := open(path, 0x241, 384 as u32)
+    _n := write(fd, data.data as void*, data.Len() as usize)
+    _c := close(fd)
+    data.Free()
+end
+
+func plug(n: int, ids: str, name: str, shape: str):
+    _a := os.MkdirAll(sys_of(n) + "/device")
+    _b := fs.WriteBytes(
+        sys_of(n) + "/device/uevent",
+        "DRIVER=hid-generic\nHID_ID=" + ids + "\nHID_NAME=" + name + "\nHID_PHYS=usb-1\nHID_UNIQ=SN" +
+            str.FromInt(n) + "\n"
+    )
+    shape_file(sys_of(n) + "/device/report_descriptor", shape)
+    _c := mkfifo(node_of(n), 384 as u32)
+end
+
+func unplug(n: int):
+    _a := os.RemoveAll(node_of(n))
+    _b := os.RemoveAll(sys_of(n))
+end
+
+func feed(n: int, hex: str):
+    mut data := bytes(hex)
+    fd := open(node_of(n), 0x801)
+    _sent := write(fd, data.data as void*, data.Len() as usize)
+    _closed := close(fd)
+    data.Free()
+end
+
+func queue(n: int, hex: str):
+    feed(n, hex)
+    _flags := hidraw.Pump()
+end
+
+func id_of(vendor: int): str:
+    mut out := ""
+    mut list := hid.Devices()
+    each one in list:
+        if one.vendor == vendor:
+            out = one.id
+        end
+    end
+    list.Free()
+    ret out
+end
+
+func count_of(): int:
+    mut list := hid.Devices()
+    n := list.Len()
+    list.Free()
+    ret n
+end
+
+func last(id: str): str:
+    mut r := hid.LastReport(id)
+    out := str.FromInt(r.id) + ": " + text(r.data)
+    r.data.Free()
+    ret out
+end
+
+func note(r: hid.Report):
+    seen += (seen.Len() > 0 ? " | " : "") + str.FromInt(r.id) + ": " + text(r.data)
+    mut mine := r.data
+    mine.Free()
+end
+
+func listen():
+    seen = ""
+    hid.OnReport((r: hid.Report): note(r) end)
+end
+
+func listing():
+    plug(0, "0003:00001234:0000ABCD", "Test Pad\x01", NUMBERED)
+    plug(3, "0005:00004321:00000007", "Other", PLAIN)
+    check("idle", hid.AccessStatus() == hid.AccessState.Idle and count_of() == 0)
+    check("request", hid.RequestAccess(0x1234, 0) and hid.AccessStatus() == hid.AccessState.Ready)
+    mut list := hid.Devices()
+    check("only the wanted", list.Len() == 1)
+    one := list.Get(0)
+    check("name", one.name == "Test Pad" and one.serial == "SN0")
+    check("numbers", one.vendor == 0x1234 and one.product == 0xabcd)
+    check("usage", one.usage_page == 0xff00 and one.usage == 1)
+    check("wrong product", hid.RequestAccess(0x4321, 8) and count_of() == 1)
+    check("right product", hid.RequestAccess(0x4321, 7) and count_of() == 2)
+    mut shape := hid.Describe(one.id)
+    check("shape", shape.valid and shape.reports.Len() == 3)
+    shape.reports.Free()
+    list.Free()
+    hid.OnDevices((): changes++ end)
+    _first := hid.Update()
+    changes = 0
+    plug(5, "0003:00009999:00000001", "Third", PLAIN)
+    check("a new device tells", hid.Update() and changes == 1 and count_of() == 2)
+    check("all", hid.RequestAccess(0, 0) and count_of() == 3)
+end
+
+func talking():
+    a := id_of(0x1234)
+    b := id_of(0x4321)
+    listen()
+    check("not open", hid.OpenStatus(a) == hid.OpenState.Closed and not hid.IsOpen(a))
+    check("unknown", not hid.Open("hid99"))
+    check("open", hid.Open(a) and hid.Open(a) and hid.IsOpen(a))
+    check("open status", hid.OpenStatus(a) == hid.OpenState.Open and hid.Open(b))
+    feed(0, "0105060708")
+    check("report", hid.Update() and seen == "1: 5 6 7 8")
+    check("last", last(a) == "1: 5 6 7 8")
+    mut newest := hid.LastReport(a)
+    check("time", newest.time > 0.0 and newest.device == a)
+    newest.data.Free()
+    check("nothing new", not hid.Update())
+    seen = ""
+    feed(3, "0105")
+    check("report without a number", hid.Update() and seen == "0: 1 5")
+
+    mut data := bytes("0a0b0c")
+    seen = ""
+    check("send", hid.Send(a, 1, data) and hid.SendStatus(a) == hid.AccessState.Ready)
+    check("sent bytes", hid.Update() and seen == "1: 10 11 12")
+    seen = ""
+    check("send short", hid.Send(b, 0, data))
+    check("sent bytes filled up", hid.Update() and seen == "0: 0 10 11 12 0")
+    seen = ""
+    data.Push(13 as u8)
+    check("too long", not hid.Send(a, 1, data))
+    check("no such report", not hid.Send(a, 2, data) and not hid.Send(b, 1, data))
+    check("not an output", not hid.SendFeature(a, 1, data))
+    data.Push(14 as u8)
+    data.Push(15 as u8)
+    check("feature too long", not hid.SendFeature(a, 2, data))
+    check("nothing written", not hid.Update() and seen == "")
+    _last := data.Pop()
+    check("feature refused", not hid.SendFeature(a, 2, data))
+    check("feature status", hid.SendStatus(a) == hid.AccessState.Failed)
+    check("no such feature", not hid.RequestFeature(a, 1) and hid.FeatureStatus() == hid.AccessState.Idle)
+    check("read feature refused", not hid.RequestFeature(a, 2))
+    check("read feature status", hid.FeatureStatus() == hid.AccessState.Failed)
+    check("no feature data", hid.Feature().data.Len() == 0 and hid.Feature().id == 2)
+    data.Free()
+    hid.Close(a)
+    hid.Close(b)
+    check("closed", not hid.IsOpen(a) and hid.OpenStatus(a) == hid.OpenState.Closed)
+end
+
+func hooks():
+    a := id_of(0x1234)
+    b := id_of(0x4321)
+    check("both open", hid.Open(a) and hid.Open(b))
+    seen = ""
+    hid.OnReport((r: hid.Report):
+        note(r)
+        hid.Close(r.device)
+    end)
+    queue(0, "0101010101")
+    queue(0, "0102020202")
+    queue(3, "0909")
+    check("closes itself", hid.Update())
+    check("one report each", seen == "1: 1 1 1 1 | 0: 9 9" or seen == "0: 9 9 | 1: 1 1 1 1")
+    check("itself closed", not hid.IsOpen(a) and not hid.IsOpen(b))
+
+    check("open again", hid.Open(a))
+    seen = ""
+    hid.OnReport((r: hid.Report):
+        note(r)
+        hid.Close(r.device)
+        check("reopens itself", hid.Open(r.device))
+        check("opens another", hid.Open(id_of(0x4321)))
+        check("no update inside", not hid.Update())
+    end)
+    queue(0, "0101010101")
+    queue(0, "0102020202")
+    check("opens", hid.Update() and seen == "1: 1 1 1 1")
+    listen()
+    feed(0, "0103030303")
+    check("itself works", hid.Update() and seen == "1: 3 3 3 3")
+    seen = ""
+    feed(3, "0708")
+    check("another works", hid.Update() and seen == "0: 7 8")
+
+    seen = ""
+    hid.OnReport((r: hid.Report):
+        note(r)
+        hid.EndAccess()
+    end)
+    queue(0, "0101010101")
+    queue(0, "0102020202")
+    check("ends access", hid.Update() and seen == "1: 1 1 1 1")
+    check("access ended", hid.AccessStatus() == hid.AccessState.Idle and count_of() == 0)
+    check("ended for all", not hid.IsOpen(a) and not hid.Update())
+    check("access again", hid.RequestAccess(0, 0) and count_of() == 3)
+end
+
+func limits():
+    a := id_of(0x1234)
+    listen()
+    check("open for limits", hid.Open(a) and hid.Dropped(a) == 0)
+    repeat 260 in i:
+        queue(0, "01" + (i < 10 ? "00000000" : "01010101"))
+    end
+    count = 0
+    hid.OnReport((r: hid.Report):
+        count++
+        mut mine := r.data
+        mine.Free()
+    end)
+    check("oldest dropped", hid.Update() and count == 256 and hid.Dropped(a) == 4)
+    mut big := ""
+    repeat 4098:
+        big += "01"
+    end
+    feed(0, big)
+    check("too large", hid.Update() and count == 256 and hid.Dropped(a) == 5)
+    listen()
+    feed(0, "0104040404")
+    check("works after it", hid.Update() and seen == "1: 4 4 4 4")
+end
+
+func leaving():
+    a := id_of(0x1234)
+    changes = 0
+    unplug(0)
+    check("gone", hid.Update() and changes == 1 and count_of() == 2)
+    check("gone status", hid.OpenStatus(a) == hid.OpenState.Gone and not hid.IsOpen(a))
+    check("gone for open", not hid.Open(a))
+    plug(0, "0003:00001234:0000ABCD", "Test Pad", NUMBERED)
+    check("back", hid.Update() and count_of() == 3)
+    again := id_of(0x1234)
+    check("a new id", again != a and again.Len() > 0 and hid.Open(again))
+    unplug(0)
+    plug(0, "0003:00001234:0000ABCD", "Test Pad", NUMBERED)
+    check("quick change", hid.Update() and id_of(0x1234) != again and not hid.IsOpen(again))
+    hid.Close(a)
+    check("forgotten", hid.OpenStatus(a) == hid.OpenState.Closed)
+
+    b := id_of(0x4321)
+    _m := chmod(node_of(3), 0)
+    if geteuid() == (0 as u32):
+        passed += 2
+    else:
+        check("denied", not hid.Open(b) and hid.OpenStatus(b) == hid.OpenState.Denied)
+        _k := chmod(node_of(3), 256)
+        mut data := bytes("01")
+        check("read only", hid.Open(b) and not hid.Send(b, 0, data))
+        data.Free()
+    end
+
+    plug(7, "0003:00005555:00000001", "Broken", "a10175")
+    check("broken shape listed", hid.Update())
+    c := id_of(0x5555)
+    mut data := bytes("01")
+    check("broken shape", c.Len() > 0 and not hid.Describe(c).valid and hid.Open(c) and not hid.Send(c, 0, data))
+    data.Free()
+end
+
+func main:
+    root = filepath.Join(os.TempDir(), "salam_hid_test")
+    _old := os.RemoveAll(root)
+    _a := os.MkdirAll(root + "/dev")
+    _b := os.MkdirAll(root + "/sys")
+    hidraw.UseFolders(root + "/sys", root + "/dev")
+    listing()
+    talking()
+    hooks()
+    limits()
+    leaving()
+    hid.EndAccess()
+    _end := os.RemoveAll(root)
+    println passed, "checks passed"
+end

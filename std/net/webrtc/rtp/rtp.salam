@@ -1,0 +1,359 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "net/webrtc/rtp"
+@fa "آر تی پی"
+package rtp
+
+import mem
+
+const _HEADER_SIZE := 12
+const _MAX_PACKET := 65535
+const _ONE_BYTE := 0xBEDE
+const _TWO_BYTE := 0x1000
+
+@en "Extension"
+@fa "افزونه"
+pub struct Extension:
+    @en "id"
+    @fa "شناسه"
+    pub id: int = 0
+    @en "data"
+    @fa "داده"
+    pub data: Vector<u8> = Vector {}
+end
+
+@en "Packet"
+@fa "بسته‌آر‌تی‌پی"
+pub struct Packet:
+    @en "marker"
+    @fa "نشان"
+    pub marker: bool = false
+    @en "payload_type"
+    @fa "نوع بار"
+    pub payload_type: int = 0
+    @en "sequence"
+    @fa "شماره ترتیب"
+    pub sequence: int = 0
+    @en "timestamp"
+    @fa "زمان"
+    pub timestamp: u32 = 0 as u32
+    @en "ssrc"
+    @fa "منبع"
+    pub ssrc: u32 = 0 as u32
+    @en "sources"
+    @fa "منبع های آمیخته"
+    pub sources: Vector<u32> = Vector {}
+    @en "profile"
+    @fa "نمایه"
+    pub profile: int = -1
+    @en "extensions"
+    @fa "افزونه ها"
+    pub extensions: Vector<Extension> = Vector {}
+    @en "raw_extension"
+    @fa "افزونه خام"
+    pub raw_extension: Vector<u8> = Vector {}
+    @en "payload"
+    @fa "بار"
+    pub payload: Vector<u8> = Vector {}
+    @en "padding"
+    @fa "لایی"
+    pub padding: int = 0
+
+    @en "HasExtension"
+    @fa "افزونه دارد"
+    pub func HasExtension(id: int): bool:
+        ret _find(this.extensions, id) >= 0
+    end
+
+    @en "GetExtension"
+    @fa "گرفتن افزونه"
+    pub func GetExtension(id: int): Vector<u8>:
+        mut out := Vector {} as Vector<u8>
+        at := _find(this.extensions, id)
+        if at >= 0:
+            data := this.extensions.Get(at).data
+            _append(out, data, 0, data.Len())
+        end
+        ret out
+    end
+
+    @en "SetExtension"
+    @fa "تنظیم افزونه"
+    pub func SetExtension(id: int, data: Vector<u8>):
+        mut e := Extension { id = id }
+        _append(e.data, data, 0, data.Len())
+        at := _find(this.extensions, id)
+        if at < 0:
+            this.extensions.Push(e)
+            ret
+        end
+        mut old := this.extensions.Get(at).data
+        old.Free()
+        this.extensions.Set(at, e)
+    end
+
+    @en "Encode"
+    @fa "رمزگذاری"
+    pub func Encode(): Vector<u8> throw:
+        if this.payload_type < 0 or this.payload_type > 127:
+            throw _invalid("an RTP payload type is a number from 0 to 127")
+        end
+        if this.sequence < 0 or this.sequence > 65535:
+            throw _invalid("an RTP sequence number is a number from 0 to 65535")
+        end
+        if this.sources.Len() > 15:
+            throw _invalid("an RTP packet lists at most 15 mixed sources")
+        end
+        if this.padding < 0 or this.padding > 255:
+            throw _invalid("RTP padding is at most 255 bytes")
+        end
+        mut profile := this.profile
+        mut block := try _encode_extensions(this[0], profile)
+        defer block.Free()
+        mut out := Vector {} as Vector<u8>
+        out.Push(
+            (128 | (this.padding > 0 ? 32 : 0) | (profile >= 0 ? 16 : 0) | this.sources.Len()) as u8
+        )
+        out.Push(((this.marker ? 128 : 0) | this.payload_type) as u8)
+        _put16(out, this.sequence)
+        _put32(out, this.timestamp)
+        _put32(out, this.ssrc)
+        each s in this.sources:
+            _put32(out, s)
+        end
+        if profile >= 0:
+            _put16(out, profile)
+            _put16(out, block.Len() / 4)
+            _append(out, block, 0, block.Len())
+        end
+        _append(out, this.payload, 0, this.payload.Len())
+        if this.padding > 0:
+            repeat this.padding - 1:
+                out.Push(0 as u8)
+            end
+            out.Push(this.padding as u8)
+        end
+        if out.Len() > _MAX_PACKET:
+            out.Free()
+            throw _invalid("an RTP packet is longer than 65535 bytes")
+        end
+        ret out
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        repeat this.extensions.Len() in i:
+            mut data := this.extensions.Get(i).data
+            data.Free()
+        end
+        this.extensions.Free()
+        this.sources.Free()
+        this.raw_extension.Free()
+        this.payload.Free()
+    end
+end
+
+func _bad(why: str): Error:
+    ret Error.New(ErrorKind.Syntax, why)
+end
+
+func _invalid(why: str): Error:
+    ret Error.New(ErrorKind.InvalidArgument, why)
+end
+
+func _find(list: Vector<Extension>, id: int): int:
+    repeat list.Len() in i:
+        if list.Get(i).id == id:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _append(out &: Vector<u8>, from: Vector<u8>, at: int, n: int):
+    if n <= 0:
+        ret
+    end
+    start := out.Len()
+    out.Reserve(start + n)
+    repeat n in i:
+        out.Push(from.Get(at + i))
+    end
+end
+
+func _get16(v: Vector<u8>, at: int): int:
+    ret ((v.Get(at) as int) << 8) | (v.Get(at + 1) as int)
+end
+
+func _get32(v: Vector<u8>, at: int): u32:
+    ret ((_get16(v, at) as u32) << (16 as u32)) | (_get16(v, at + 2) as u32)
+end
+
+func _put16(v &: Vector<u8>, n: int):
+    v.Push(((n >> 8) & 255) as u8)
+    v.Push((n & 255) as u8)
+end
+
+func _put32(v &: Vector<u8>, n: u32):
+    _put16(v, (n >> (16 as u32)) as int)
+    _put16(v, (n & (0xFFFF as u32)) as int)
+end
+
+func _is_two_byte(profile: int): bool:
+    ret (profile & 0xFFF0) == _TWO_BYTE
+end
+
+func _fits_one_byte(list: Vector<Extension>): bool:
+    each e in list:
+        if e.id > 14 or e.data.Len() < 1 or e.data.Len() > 16:
+            ret false
+        end
+    end
+    ret true
+end
+
+func _encode_extensions(p: Packet, profile &: int): Vector<u8> throw:
+    mut out := Vector {} as Vector<u8>
+    if p.extensions.IsEmpty() and p.raw_extension.Len() > 0:
+        if profile < 0 or profile > 65535 or p.raw_extension.Len() % 4 != 0:
+            throw _invalid("a raw RTP extension needs a profile and a multiple of 4 bytes")
+        end
+        _append(out, p.raw_extension, 0, p.raw_extension.Len())
+        ret out
+    end
+    if p.extensions.IsEmpty():
+        ret out
+    end
+    each e in p.extensions:
+        if e.id < 1 or e.id > 255 or e.data.Len() > 255:
+            throw _invalid("an RTP extension has an id from 1 to 255 and at most 255 bytes")
+        end
+    end
+    if p.raw_extension.Len() > 0 or
+        (profile >= 0 and profile != _ONE_BYTE and not _is_two_byte(profile)):
+        throw _invalid("an RTP packet has either a raw extension or a list of extensions")
+    end
+    if profile < 0 or profile == _ONE_BYTE:
+        profile = _fits_one_byte(p.extensions) ? _ONE_BYTE : _TWO_BYTE
+    end
+    each e in p.extensions:
+        if profile == _ONE_BYTE:
+            out.Push(((e.id << 4) | (e.data.Len() - 1)) as u8)
+        else:
+            out.Push(e.id as u8)
+            out.Push(e.data.Len() as u8)
+        end
+        _append(out, e.data, 0, e.data.Len())
+    end
+    until out.Len() % 4 != 0:
+        out.Push(0 as u8)
+    end
+    ret out
+end
+
+func _read_extensions(p &: Packet, data: Vector<u8>, from: int, stop: int): bool:
+    one := p.profile == _ONE_BYTE
+    mut at := from
+    until at < stop:
+        head := data.Get(at) as int
+        at++
+        if head == 0:
+            continue
+        end
+        mut id := head
+        mut n := 0
+        if one:
+            id = head >> 4
+            n = (head & 15) + 1
+            if id == 15 or id == 0:
+                ret true
+            end
+        else:
+            if at >= stop:
+                ret false
+            end
+            n = data.Get(at) as int
+            at++
+        end
+        if n > stop - at:
+            ret false
+        end
+        mut e := Extension { id = id }
+        _append(e.data, data, at, n)
+        p.extensions.Push(e)
+        at += n
+    end
+    ret true
+end
+
+@en "HeaderLength"
+@fa "طول سرآیند"
+pub func HeaderLength(data: Vector<u8>): int:
+    n := data.Len()
+    if n < _HEADER_SIZE or ((data.Get(0) as int) >> 6) != 2:
+        ret -1
+    end
+    first := data.Get(0) as int
+    mut at := _HEADER_SIZE + (first & 15) * 4
+    if (first & 16) != 0:
+        if at + 4 > n:
+            ret -1
+        end
+        at += 4 + _get16(data, at + 2) * 4
+    end
+    ret at > n ? -1 : at
+end
+
+@en "Decode"
+@fa "رمزگشایی"
+pub func Decode(data: Vector<u8>): Packet throw:
+    start := HeaderLength(data)
+    if start < 0:
+        throw _bad("the RTP header is cut short or is not version 2")
+    end
+    first := data.Get(0) as int
+    mut stop := data.Len()
+    mut padding := 0
+    if (first & 32) != 0:
+        padding = data.Get(stop - 1) as int
+        if padding < 1 or padding > stop - start:
+            throw _bad("the RTP padding is longer than the packet")
+        end
+        stop -= padding
+    end
+    mut p := Packet {
+        marker = (data.Get(1) as int) >= 128,
+        payload_type = (data.Get(1) as int) & 127,
+        sequence = _get16(data, 2),
+        timestamp = _get32(data, 4),
+        ssrc = _get32(data, 8),
+        padding = padding
+    }
+    repeat first & 15 in i:
+        p.sources.Push(_get32(data, _HEADER_SIZE + i * 4))
+    end
+    if (first & 16) != 0:
+        at := _HEADER_SIZE + (first & 15) * 4
+        p.profile = _get16(data, at)
+        if p.profile != _ONE_BYTE and not _is_two_byte(p.profile):
+            _append(p.raw_extension, data, at + 4, start - at - 4)
+        else not _read_extensions(p, data, at + 4, start):
+            p.Free()
+            throw _bad("an RTP header extension runs past its block")
+        end
+    end
+    _append(p.payload, data, start, stop - start)
+    ret p
+end

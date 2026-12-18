@@ -1,0 +1,404 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package window
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not SALAM_BACKEND_WAYLAND:
+    import os.dl
+
+    extern:
+        func XQueryExtension(
+            display: void*, name: str, opcode: void*, event: void*, error: void*
+        ): int
+        func XGetEventData(display: void*, cookie: void*): int
+        func XFreeEventData(display: void*, cookie: void*)
+    end
+
+    mut _xi_ready := false
+    mut _xi_opcode := 0
+    mut _xi_query := null as void*
+    mut _xi_free := null as void*
+    mut _xi_select := null as void*
+    mut _xi_open := null as void*
+    mut _xi_close := null as void*
+    mut _xi_select_old := null as void*
+    mut _x_pens := Vector {} as Vector<_XPen>
+    mut _x_pen_now := -1
+
+    struct _XiCookie:
+        pub kind: i32 = 0
+        pub serial: usize = 0 as usize
+        pub send: i32 = 0
+        pub display: void* = null
+        pub extension: i32 = 0
+        pub evtype: i32 = 0
+        pub cookie: u32 = 0 as u32
+        pub data: void* = null
+    end
+
+    struct _XiMask:
+        pub count: i32 = 0
+        pub bits: void* = null
+    end
+
+    struct _XiEvent:
+        pub kind: i32 = 0
+        pub serial: usize = 0 as usize
+        pub send: i32 = 0
+        pub display: void* = null
+        pub extension: i32 = 0
+        pub evtype: i32 = 0
+        pub time: usize = 0 as usize
+        pub device: i32 = 0
+        pub source: i32 = 0
+        pub detail: i32 = 0
+        pub root: usize = 0 as usize
+        pub event: usize = 0 as usize
+        pub child: usize = 0 as usize
+        pub root_x: f64 = 0.0
+        pub root_y: f64 = 0.0
+        pub x: f64 = 0.0
+        pub y: f64 = 0.0
+        pub flags: i32 = 0
+        pub buttons: _XiMask = _XiMask {}
+        pub axes: _XiMask = _XiMask {}
+        pub values: void* = null
+    end
+
+    struct _XiDevice:
+        pub device: i32 = 0
+        pub name: void* = null
+        pub use: i32 = 0
+        pub attachment: i32 = 0
+        pub enabled: i32 = 0
+        pub count: i32 = 0
+        pub classes: void* = null
+    end
+
+    struct _XiAxis:
+        pub kind: i32 = 0
+        pub source: i32 = 0
+        pub number: i32 = 0
+        pub label: usize = 0 as usize
+        pub low: f64 = 0.0
+        pub high: f64 = 0.0
+        pub value: f64 = 0.0
+        pub resolution: i32 = 0
+        pub mode: i32 = 0
+    end
+
+    struct _XiSelect:
+        pub device: i32 = 0
+        pub count: i32 = 0
+        pub bits: void* = null
+    end
+
+    struct _XiOld:
+        pub device: usize = 0 as usize
+        pub count: i32 = 0
+        pub classes: void* = null
+    end
+
+    struct _XPenAxis:
+        pub number: int = -1
+        pub low: f64 = 0.0
+        pub high: f64 = 0.0
+    end
+
+    struct _XPen:
+        pub device: int = 0
+        pub handle: void* = null
+        pub eraser: bool = false
+        pub range_in: int = -1
+        pub range_out: int = -1
+        pub pressure: _XPenAxis = _XPenAxis {}
+        pub tilt_x: _XPenAxis = _XPenAxis {}
+        pub tilt_y: _XPenAxis = _XPenAxis {}
+        pub twist: _XPenAxis = _XPenAxis {}
+        pub at: PointerPoint = PointerPoint {}
+        pub time: usize = 0 as usize
+    end
+
+    func _x_pen_start():
+        lib := dl.Open("libXi.so.6")
+        if lib == null:
+            ret
+        end
+        found := mem.AllocateZeroed(16 as u64) as i32*
+        defer mem.Free(found as void*)
+        if XQueryExtension(
+            _xd,
+            "XInputExtension",
+            found as void*,
+            ((found as i64) + (4 as i64)) as void*,
+            ((found as i64) + (8 as i64)) as void*
+        ) == 0:
+            ret
+        end
+        _xi_opcode = found[0]
+        version := dl.Sym(lib, "XIQueryVersion")
+        _xi_query = dl.Sym(lib, "XIQueryDevice")
+        _xi_free = dl.Sym(lib, "XIFreeDeviceInfo")
+        _xi_select = dl.Sym(lib, "XISelectEvents")
+        _xi_open = dl.Sym(lib, "XOpenDevice")
+        _xi_close = dl.Sym(lib, "XCloseDevice")
+        _xi_select_old = dl.Sym(lib, "XSelectExtensionEvent")
+        if version == null or _xi_query == null or _xi_free == null or _xi_select == null or
+            _xi_open == null or
+            _xi_close == null or
+            _xi_select_old == null:
+            ret
+        end
+        found[0] = 2
+        found[1] = 0
+        f := version as extern func (void*, void*, void*) int
+        if f(_xd, found as void*, ((found as i64) + (4 as i64)) as void*) != 0:
+            ret
+        end
+        _xi_ready = true
+        _xi_listen(_x_root, 0, 1 << 11)
+        _x_pen_scan()
+    end
+
+    func _xi_listen(win: usize, device: int, wanted: int):
+        bits := mem.AllocateZeroed(4 as u64) as u32*
+        ask := mem.AllocateZeroed(size(_XiSelect) as u64) as _XiSelect*
+        repeat 4 in i:
+            (bits as u8*)[i] = ((wanted >> (i * 8)) & 255) as u8
+        end
+        ask[0].device = device
+        ask[0].count = 4
+        ask[0].bits = bits as void*
+        f := _xi_select as extern func (void*, usize, void*, int) int
+        _r := f(_xd, win, ask as void*, 1)
+        mem.Free(ask as void*)
+        mem.Free(bits as void*)
+    end
+
+    func _x_pen_forget():
+        f := _xi_close as extern func (void*, void*) int
+        each p in _x_pens:
+            if p.handle != null:
+                _r := f(_xd, p.handle)
+            end
+        end
+        _x_pens.Clear()
+        _x_pen_now = -1
+    end
+
+    func _x_pen_scan():
+        _x_pen_forget()
+        count := mem.AllocateZeroed(4 as u64) as i32*
+        defer mem.Free(count as void*)
+        ask := _xi_query as extern func (void*, int, void*) void*
+        list := ask(_xd, 0, count as void*)
+        if list == null:
+            ret
+        end
+        repeat count[0] in i:
+            d := (list as _XiDevice*)[i]
+            if d.use == 3 and d.enabled != 0:
+                _x_pen_consider(d)
+            end
+        end
+        done := _xi_free as extern func (void*)
+        done(list)
+        repeat _x_wins.Len() in i:
+            if _x_wins[i].open:
+                _x_pen_window(_x_wins[i].win)
+            end
+        end
+    end
+
+    func _x_not_a_pen(name: str): bool:
+        ret str.EndsWith(name, " pad") or str.EndsWith(name, " cursor") or
+            str.EndsWith(name, " touch") or
+            str.Contains(name, " Mouse (") or
+            str.Contains(name, " Lens (")
+    end
+
+    func _x_pen_consider(d: _XiDevice):
+        name := d.name as str
+        if _x_not_a_pen(name):
+            ret
+        end
+        mut pen := _XPen { device = d.device }
+        repeat d.count in i:
+            item := (d.classes as void**)[i]
+            if (item as i32*)[0] == 2:
+                a := (item as _XiAxis*)[0]
+                axis := _XPenAxis { number = a.number, low = a.low, high = a.high }
+                if a.label == _x_atom("Abs Pressure"):
+                    pen.pressure = axis
+                else a.label == _x_atom("Abs Tilt X"):
+                    pen.tilt_x = axis
+                else a.label == _x_atom("Abs Tilt Y"):
+                    pen.tilt_y = axis
+                else a.label == _x_atom("Abs Rotary Z"):
+                    pen.twist = axis
+                end
+            end
+        end
+        if pen.pressure.number < 0:
+            ret
+        end
+        open := _xi_open as extern func (void*, usize) void*
+        pen.handle = open(_xd, (d.device as i64) as usize)
+        if pen.handle == null:
+            ret
+        end
+        old := (pen.handle as _XiOld*)[0]
+        repeat old.count in i:
+            at := (old.classes as i64) + ((i * 2) as i64)
+            if (at as u8*)[0] == (4 as u8):
+                pen.range_in = (at as u8*)[1] as int
+                pen.range_out = pen.range_in + 1
+            end
+        end
+        if pen.range_in < 0:
+            close := _xi_close as extern func (void*, void*) int
+            _r := close(_xd, pen.handle)
+            ret
+        end
+        lower := str.Lower(name)
+        pen.eraser = str.Contains(lower, "eraser")
+        mem.Free(lower as void*)
+        _x_pens.Push(pen)
+    end
+
+    func _x_pen_window(win: usize):
+        if not _xi_ready or _x_pens.Len() == 0:
+            ret
+        end
+        list := mem.AllocateZeroed(((_x_pens.Len() * 2) * _x_word()) as u64) as usize*
+        each i, p in _x_pens:
+            _xi_listen(win, p.device, (1 << 4) | (1 << 5) | (1 << 6))
+            list[i * 2] = ((p.device << 8) | p.range_in) as usize
+            list[i * 2 + 1] = ((p.device << 8) | p.range_out) as usize
+        end
+        f := _xi_select_old as extern func (void*, usize, void*, int) int
+        _r := f(_xd, win, list as void*, _x_pens.Len() * 2)
+        mem.Free(list as void*)
+    end
+
+    func _x_pen_part(axis: _XPenAxis, number: int, value: f64, scale: f64, now: f64): f64:
+        if axis.number != number or axis.high <= axis.low:
+            ret now
+        end
+        mut v := value
+        if v < axis.low:
+            v = axis.low
+        end
+        if v > axis.high:
+            v = axis.high
+        end
+        if scale == 0.0:
+            ret v
+        end
+        ret ((v - axis.low) / (axis.high - axis.low)) * scale
+    end
+
+    func _x_pen_sample(data: void*):
+        e := (data as _XiEvent*)[0]
+        repeat _x_pens.Len() in i:
+            mut p := _x_pens[i]
+            if p.device == e.device:
+                mut at := 0
+                repeat e.axes.count * 8 in n:
+                    if ((e.axes.bits as u8*)[n / 8] & ((1 << (n % 8)) as u8)) != (0 as u8):
+                        v := (e.values as f64*)[at]
+                        at++
+                        p.at.pressure = _x_pen_part(p.pressure, n, v, 1.0, p.at.pressure)
+                        p.at.tilt_x = _x_pen_part(p.tilt_x, n, v, 0.0, p.at.tilt_x)
+                        p.at.tilt_y = _x_pen_part(p.tilt_y, n, v, 0.0, p.at.tilt_y)
+                        p.at.twist = _x_pen_part(p.twist, n, v, 360.0, p.at.twist)
+                    end
+                end
+                if p.at.twist >= 360.0:
+                    p.at.twist = 0.0
+                end
+                p.time = e.time
+                _x_pens[i] = p
+                _x_pen_now = i
+                ret
+            end
+        end
+    end
+
+    func _x_pen_fill(e &: Event, time: usize):
+        if _x_pen_now < 0 or _x_pen_now >= _x_pens.Len() or _x_pens[_x_pen_now].time != time:
+            ret
+        end
+        p := _x_pens[_x_pen_now]
+        e.pointer_kind = PointerKind.Pen
+        e.pointer = p.device
+        e.eraser = p.eraser
+        e.pressure = p.at.pressure
+        e.tilt_x = p.at.tilt_x
+        e.tilt_y = p.at.tilt_y
+        e.twist = p.at.twist
+    end
+
+    func _x_pen_left(p: _XPen, ev: void*):
+        id := _x_find(_x_long(ev, 4))
+        if id < 0 or not _alive(id):
+            ret
+        end
+        base := _x_word() * 9
+        s := _wins[id].scale
+        _x_pen_now = -1
+        _push(Event {
+            kind = EventKind.PointerLeave,
+            window = id,
+            x = _logical(_x_int(ev, base), s),
+            y = _logical(_x_int(ev, base + 4), s),
+            pointer = p.device,
+            pointer_kind = PointerKind.Pen,
+            eraser = p.eraser
+        })
+    end
+
+    func _x_pen_event(ev: void*): bool:
+        if not _xi_ready:
+            ret false
+        end
+        kind := _x_int(ev, 0)
+        if kind == 35:
+            c := ev as _XiCookie*
+            if c[0].extension == _xi_opcode and XGetEventData(_xd, ev) != 0:
+                what := c[0].evtype
+                if what >= 4 and what <= 6:
+                    _x_pen_sample(c[0].data)
+                end
+                XFreeEventData(_xd, ev)
+                if what == 11:
+                    _x_pen_scan()
+                end
+            end
+            ret true
+        end
+        if kind < 64:
+            ret false
+        end
+        each p in _x_pens:
+            if (kind == p.range_in or kind == p.range_out) and
+                _x_long(ev, 5) == ((p.device as i64) as usize):
+                if kind == p.range_out:
+                    _x_pen_left(p, ev)
+                end
+                ret true
+            end
+        end
+        ret false
+    end
+end

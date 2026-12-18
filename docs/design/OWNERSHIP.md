@@ -181,8 +181,36 @@ The result of a function or method that hands back a struct value (`ret
 this.cfg`) is a copy of the source struct: growing `c.items` afterwards is
 reported when `shelf.cfg.items` is read, like the container results above.
 
-Not covered: growth through a function value or a `dyn` call is not summarized,
-because the callee is not known, so passing a row to one is treated as a read.
+A call through a `dyn` value uses the join of the summaries of every method
+that can run there: the methods of each `impl` of the interface, and of each
+struct that is converted to that `dyn` type somewhere in the program. If one of
+them grows a container argument, the call counts as growing it, also when it
+happens inside a function that only passes the container on. If every one of
+them only reads the argument, a by-value container is not moved by the call.
+Only growth and this read-only case use the join. What the compiler frees by
+itself does not: a string passed to a `dyn` method is still treated as kept.
+Types converted to `dyn` after a package was analyzed are not seen inside that
+package, so a growth there can be missed.
+
+A local callback has one known callee: a name bound once, without `mut`, to a
+lambda, and only ever called in the same function. Its calls use what the
+lambda body does (`sema_owncb.salam`):
+
+- growing a `Vector` or `HashMap` parameter counts as growth of the argument,
+  and a parameter that is only read does not move the argument;
+- a lambda captures by value, so a captured container is a copy of the header
+  made where the lambda is written. Growing it inside the lambda leaves the
+  outer name on the old storage, and a later use of the outer name is E258, as
+  is returning while `this`, a parameter or a global still names that storage.
+
+A parameter or capture that the lambda assigns, uses in a nested lambda or
+shadows is not followed, and neither is a captured struct that holds a
+container.
+
+Not covered: growth through any other function value (a parameter, a field, a
+`mut` or reassigned variable, a callback that is also passed on, `&name`) is
+not summarized, because the callee is not known, so passing a row to one is
+treated as a read.
 
 E176 covers user code only (not `std/`). `input`, `trim`, `upper`, `lower`,
 `repeat`, `substr` and `concat` count as returning a new string, so
@@ -691,7 +719,26 @@ the ones with a call it cannot prove, and the functions that call those, until n
 error always starts at some `throw`, so a group of functions that is left over only throws fresh
 errors. A catch body that drops the error on a path without a `throw` still leaks it there.
 
-Throwing a stored `Error` (`throw held`) is never released and never cloned by the compiler: the
+An error also counts as built where it is thrown, so a function that throws only such errors is
+fresh, when the compiler can see after type checking that the thrown expression is one of these:
+
+- Any `str`: `throw name + " not found"`, `throw text`. Only a join is owned by the error; a text
+  that comes from a variable is borrowed, and releasing the error does not free it.
+- `Error.New(...)`, `Error.At(...)` or `Error { ... }` written in the `throw`, also under `Wrap`,
+  `WithCode`, `WithPath`, `WithPosition` and `Locate`. `OwnMessage()` and `OwnPath()` are accepted
+  there only over a join or a literal written in the same expression. Over a variable they are not,
+  because that text may have another owner.
+- A local that cannot be reassigned, is built that way and is named nowhere else in the function:
+  `made := Error.New(...).OwnMessage()` and then `throw made` outside any `try:` block. The error
+  moves out, with no copy and no new allocation.
+
+A `throw` of this kind inside a `try:` block also lets the `catch` of that block release it. A
+function may also hold a `try:` block whose `catch` throws nothing, or a `try f() catch fallback`:
+their errors stop there and say nothing about what the function throws. The error that a fallback
+drops is itself still not freed. The message of `throw Error.New(kind, "a" + b)` without
+`OwnMessage()` is not owned, so it leaks as before.
+
+Throwing any other stored `Error` (`throw held`) is never released and never cloned by the compiler: the
 texts belong to `held`, whoever caught a copy must not free them, and every context that is built
 on the way (`over: ...`) stays allocated. Write `throw held.Clone()` instead when the error should
 leave without a second owner. `Clone()` copies the message, path and context into new strings that
@@ -1049,8 +1096,10 @@ W346 rather than E259.
 
 Each item below is a phase on the roadmap, or a deliberate limit:
 
-- **Globals and indirect calls.** Effects through global variables, function
-  values and `dyn` calls are not summarized.
+- **Globals and indirect calls.** Effects through global variables are not
+  summarized, and neither are calls through a function value, except a local
+  callback with one known lambda. A `dyn` call is summarized for growth of its
+  container arguments and for arguments that are only read, not for frees.
 - **Element ownership.** Freeing a `Vector<str>` frees the buffer only, as
   today.
 - **Raw pointers from `mem.Allocate`/`extern`.** Tracked like any other token,

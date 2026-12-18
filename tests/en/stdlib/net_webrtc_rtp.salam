@@ -1,0 +1,451 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import net.webrtc.rtp
+
+func unhex(text: str): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    mut half := -1
+    repeat text.Len() in i:
+        c := text[i] as int
+        if c == 32:
+            continue
+        end
+        digit := c >= 97 ? c - 87 : c - 48
+        if half < 0:
+            half = digit
+        else:
+            out.Push((half * 16 + digit) as u8)
+            half = -1
+        end
+    end
+    ret out
+end
+
+func hex(data: Vector<u8>): str:
+    digits := "0123456789abcdef"
+    mut out := ""
+    repeat data.Len() in i:
+        b := data.Get(i) as int
+        if i > 0 and i % 4 == 0:
+            out += " "
+        end
+        out += digits.Substr(b >> 4, 1) + digits.Substr(b & 15, 1)
+    end
+    ret out
+end
+
+func bytes(size: int, start: int): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    repeat size in i:
+        out.Push((start + i) as u8)
+    end
+    ret out
+end
+
+func show(name: str, text: str):
+    mut data := unhex(text)
+    try:
+        mut p := try rtp.Decode(data)
+        println name,
+            p.marker,
+            p.payload_type,
+            p.sequence,
+            p.timestamp,
+            p.ssrc,
+            p.sources,
+            p.padding
+        println "  profile", p.profile, "raw", hex(p.raw_extension), "payload", hex(p.payload)
+        each e in p.extensions:
+            println "  extension", e.id, hex(e.data)
+        end
+        mut again := try p.Encode()
+        println "  header", rtp.HeaderLength(data), "same", hex(again) == hex(data)
+        again.Free()
+        p.Free()
+    catch e:
+        println name, e.kind, e.message
+    end
+    data.Free()
+end
+
+func packets():
+    show("plain", "8060 0001 00000002 00000003 aabbcc")
+    show("marker", "80ef ffff ffffffff fffffffe")
+    show("sources", "8200 0007 00000000 00000001 0000000a 0000000b 99")
+    show("padding", "a000 0007 00000000 00000001 99000003")
+    show("only padding", "a000 0007 00000000 00000001 00000004")
+    show("one byte", "9000 0007 00000000 00000001 bede0003 10aa21bb cc000033 01020304 ff")
+    show("one byte fifteen", "9000 0007 00000000 00000001 bede0002 10aaf501 20bb0000 ff")
+    show("one byte zero", "9000 0007 00000000 00000001 bede0002 10aa0301 20bb0000 ff")
+    show("two byte", "9000 0007 00000000 00000001 10000002 0100 1403 01020300 ff")
+    show("two byte appbits", "9000 0007 00000000 00000001 100f0001 01010900 ff")
+    show("no extension words", "9000 0007 00000000 00000001 bede0000 ff")
+    show("other profile", "9000 0007 00000000 00000001 abcd0001 01020304 ff")
+end
+
+func malformed():
+    show("empty", "")
+    show("short", "8000 0007 00000000 000000")
+    show("version", "4000 0007 00000000 00000001")
+    show("sources cut", "8200 0007 00000000 00000001 0000000a 0000")
+    show("extension head cut", "9000 0007 00000000 00000001 bede")
+    show("extension cut", "9000 0007 00000000 00000001 bede0002 10aa0000")
+    show("extension huge", "9000 0007 00000000 00000001 bedeffff 10aa0000")
+    show("element cut", "9000 0007 00000000 00000001 bede0001 10aa2f00")
+    show("two byte cut", "9000 0007 00000000 00000001 10000001 00000001")
+    show("two byte long", "9000 0007 00000000 00000001 10000001 01ff0000 ffffffff")
+    show("padding zero", "a000 0007 00000000 00000001 99000000")
+    show("padding long", "a000 0007 00000000 00000001 99000005")
+    show("padding nothing", "a000 0007 00000000 00000001")
+    show("padding in extension", "b000 0007 00000000 00000001 bede0001 10000001")
+end
+
+func refused(name: str, p: rtp.Packet):
+    try:
+        mut data := try p.Encode()
+        println name, "accepted", data.Len()
+        data.Free()
+    catch e:
+        println name, e.kind, e.message
+    end
+end
+
+func building() throw:
+    mut p := rtp.Packet {
+        payload_type = 111,
+        sequence = 65535,
+        marker = true,
+        ssrc = 4294967295
+    }
+    p.timestamp = 4000000000
+    p.sources.Push(9 as u32)
+    mut value := bytes(3, 1)
+    p.SetExtension(4, value)
+    p.SetExtension(2, bytes(16, 0))
+    p.SetExtension(4, bytes(1, 9))
+    p.payload = bytes(5, 240)
+    p.padding = 3
+    mut data := try p.Encode()
+    println "one byte", hex(data)
+    mut back := try rtp.Decode(data)
+    println back.HasExtension(4),
+        hex(back.GetExtension(4)),
+        back.HasExtension(5),
+        back.GetExtension(5).Len()
+    back.SetExtension(200, bytes(0, 0))
+    data.Free()
+    data = try back.Encode()
+    println "two byte", hex(data)
+    back.Free()
+    back = try rtp.Decode(data)
+    println back.profile, back.extensions.Len(), back.HasExtension(200), back.payload.Len()
+    back.Free()
+    data.Free()
+    p.SetExtension(15, value)
+    refused("id fifteen", p)
+    p.SetExtension(256, value)
+    refused("id large", p)
+    p.Free()
+    value.Free()
+end
+
+func limits():
+    refused("payload type", rtp.Packet { payload_type = 128 })
+    refused("sequence", rtp.Packet { sequence = 65536 })
+    refused("padding", rtp.Packet { padding = 256 })
+    mut p := rtp.Packet {}
+    repeat 16:
+        p.sources.Push(1 as u32)
+    end
+    refused("sources", p)
+    p.Free()
+    p = rtp.Packet { profile = 5 }
+    p.raw_extension.Push(1 as u8)
+    refused("raw size", p)
+    p.SetExtension(1, bytes(2, 0))
+    refused("raw and list", p)
+    p.Free()
+    p = rtp.Packet { profile = 5 }
+    p.SetExtension(1, bytes(2, 0))
+    refused("list with profile", p)
+    p.Free()
+    p = rtp.Packet {}
+    p.SetExtension(1, bytes(256, 0))
+    refused("long extension", p)
+    p.Free()
+    p = rtp.Packet { payload = bytes(65523, 0) }
+    refused("largest", p)
+    p.payload.Push(0 as u8)
+    refused("too large", p)
+    p.Free()
+end
+
+func describe(c: rtp.Control) throw:
+    println c.Kind(), c.packet_type, c.count, c.body.Len(), c.Sender(), c.Target()
+    switch c.Kind():
+        rtp.ControlKind.SenderReport, rtp.ControlKind.ReceiverReport:
+            mut r := try c.GetReport()
+            println "  ", r.sender, r.ssrc, r.ntp, r.timestamp, r.packets, r.octets
+            each b in r.blocks:
+                println "  ",
+                    b.ssrc,
+                    b.fraction_lost,
+                    b.lost,
+                    b.highest,
+                    b.jitter,
+                    b.last_report,
+                    b.delay
+            end
+            r.Free()
+            break
+        end
+        rtp.ControlKind.Sources:
+            mut list := try c.GetSources()
+            println "  ", list
+            rtp.FreeSources(list)
+            break
+        end
+        rtp.ControlKind.Goodbye:
+            mut f := try c.GetFarewell()
+            println "  ", f.sources, f.reason
+            f.Free()
+            break
+        end
+        rtp.ControlKind.Nack: println "  ", try c.GetLost() break end
+        rtp.ControlKind.FullIntra: println "  ", try c.GetIntraRequests() break end
+        rtp.ControlKind.PictureLoss, rtp.ControlKind.Other: break end
+    end
+end
+
+func control(name: str, text: str):
+    println name
+    mut data := unhex(text)
+    try:
+        mut list := try rtp.DecodeControl(data)
+        each c in list:
+            try describe(c)
+        end
+        mut again := try rtp.EncodeControl(list)
+        println "  same", hex(again) == hex(data)
+        again.Free()
+        rtp.FreeControl(list)
+    catch e:
+        println "  ", e.kind, e.message
+    end
+    data.Free()
+end
+
+func reports():
+    control(
+        "compound",
+        "81c8000c 00000001 83aa7e80 80000000 00000064 00000002 00000003 " +
+            "00000009 40ffffff 00010005 00000007 00000008 00000009 " +
+            "81ca0004 00000001 01036162 63020178 00000000 81cb0002 00000001 02627900"
+    )
+    control("receiver", "80c90001 00000005")
+    control("two sources", "82ca0005 00000001 01016100 00000002 06017801 02626200")
+    control("nack", "81cd0003 00000001 00000002 ffff8001")
+    control("picture loss", "81ce0002 00000001 00000002")
+    control("full intra", "84ce0004 00000001 00000000 00000007 ff000000")
+    control("other", "8fce0002 00000001 00000002 80d00000")
+    control("padding", "a1cb0002 00000001 00000004")
+end
+
+func broken():
+    control("empty", "")
+    control("head cut", "80c900")
+    control("version", "40c90001 00000005")
+    control("length", "80c90002 00000005")
+    control("length huge", "80c9ffff 00000005")
+    control("trailing", "80c90001 00000005 80")
+    control("padding zero", "a0c90001 00000000")
+    control("padding odd", "a0c90001 00000003")
+    control("padding long", "a0c90001 00000008")
+    control("padding early", "a0c90001 00000004 80c90001 00000005")
+    control("padding empty", "a0c90000")
+    control("report empty", "80c90000")
+    control("report cut", "81c90002 00000005 00000001")
+    control("sender cut", "80c80001 00000005")
+    control("source missing", "81ca0000")
+    control("source cut", "81ca0002 00000001 01ff6162")
+    control("source no end", "81ca0002 00000001 01026162")
+    control("goodbye cut", "82cb0001 00000001")
+    control("goodbye reason", "81cb0002 00000001 04616263")
+    control("nack empty", "81cd0002 00000001 00000002")
+    control("intra empty", "84ce0002 00000001 00000002")
+    control("intra odd", "84ce0003 00000001 00000002 00000003")
+end
+
+func written() throw:
+    mut list := Vector {} as Vector<rtp.Control>
+    mut r := rtp.Report {
+        sender = true,
+        ssrc = 1,
+        ntp = 0x83AA7E8012345678,
+        timestamp = 5,
+        packets = 6
+    }
+    r.octets = 4294967295
+    r.blocks.Push(rtp.ReportBlock {
+        ssrc = 2,
+        fraction_lost = 255,
+        lost = -8388608,
+        highest = 70000
+    })
+    r.blocks.Push(rtp.ReportBlock {
+        ssrc = 3,
+        lost = 8388607,
+        jitter = 1,
+        last_report = 2,
+        delay = 3
+    })
+    list.Push(try rtp.NewReport(r))
+    mut sources := Vector {} as Vector<rtp.Source>
+    sources.Push(
+        rtp.Source { ssrc = 1, cname = "abc" }
+    )
+    sources.Push(rtp.Source { ssrc = 2, cname = "" })
+    list.Push(try rtp.NewSources(sources))
+    mut lost := Vector {} as Vector<int>
+    each n in [65530, 65531, 10, 11, 12, 12, 40]:
+        lost.Push(n)
+    end
+    list.Push(try rtp.NewNack(1, 2, lost))
+    list.Push(rtp.NewPictureLoss(1, 2))
+    mut requests := Vector {} as Vector<rtp.IntraRequest>
+    requests.Push(
+        rtp.IntraRequest { ssrc = 2, sequence = 255 }
+    )
+    requests.Push(rtp.IntraRequest { ssrc = 3, sequence = 1 })
+    list.Push(try rtp.NewFullIntra(1, requests))
+    mut gone := Vector {} as Vector<u32>
+    gone.Push(1 as u32)
+    list.Push(try rtp.NewFarewell(gone, "done"))
+    list.Push(try rtp.NewFarewell(gone, ""))
+    mut data := try rtp.EncodeControl(list)
+    println hex(data)
+    mut back := try rtp.DecodeControl(data)
+    each c in back:
+        try describe(c)
+    end
+    rtp.FreeControl(back)
+    rtp.FreeControl(list)
+    data.Free()
+end
+
+func not_written(name: str, which: int):
+    mut c := rtp.Control { packet_type = 201 }
+    try:
+        switch which:
+            0:
+                mut r := rtp.Report {}
+                r.blocks.Push(rtp.ReportBlock { lost = 8388608 })
+                c = try rtp.NewReport(r)
+                break
+            end
+            1:
+                c = try rtp.NewNack(1, 2, Vector {} as Vector<int>)
+                break
+            end
+            2:
+                mut lost := Vector {} as Vector<int>
+                lost.Push(65536)
+                c = try rtp.NewNack(1, 2, lost)
+                break
+            end
+            3:
+                c = try rtp.NewFullIntra(1, Vector {} as Vector<rtp.IntraRequest>)
+                break
+            end
+            4:
+                c = try rtp.NewFarewell(Vector {} as Vector<u32>, "x".Repeat(256))
+                break
+            end
+            5:
+                mut sources := Vector {} as Vector<rtp.Source>
+                sources.Push(
+                    rtp.Source { cname = "x".Repeat(256) }
+                )
+                c = try rtp.NewSources(sources)
+                break
+            end
+            6: c.packet_type = 96 break end
+            7: c.count = 32 break end
+            8: c.body.Push(1 as u8) break end
+            else: println try c.GetLost() break end
+        end
+        mut list := Vector {} as Vector<rtp.Control>
+        list.Push(c)
+        mut data := try rtp.EncodeControl(list)
+        println name, "accepted", data.Len()
+        data.Free()
+    catch e:
+        println name, e.kind, e.message
+    end
+end
+
+func cut_everywhere():
+    mut data := unhex(
+        "81c8000c 00000001 83aa7e80 80000000 00000064 00000002 00000003 " +
+            "00000009 40ffffff 00010005 00000007 00000008 00000009 " +
+            "81ca0004 00000001 01036162 63020178 00000000 81cb0002 00000001 02627900"
+    )
+    mut taken := 0
+    mut left := 0
+    repeat data.Len() in n:
+        mut piece := Vector {} as Vector<u8>
+        repeat n in i:
+            piece.Push(data.Get(i))
+        end
+        mut list := try rtp.DecodeControl(
+            piece
+        ) catch Vector {} as Vector<rtp.Control>
+        if list.IsEmpty():
+            left++
+        else:
+            taken++
+        end
+        rtp.FreeControl(list)
+        mut p := try rtp.Decode(piece) catch rtp.Packet {}
+        p.Free()
+        piece.Free()
+    end
+    println "cut", taken, left
+    data.Free()
+end
+
+func main:
+    packets()
+    malformed()
+    limits()
+    reports()
+    broken()
+    cut_everywhere()
+    not_written("loss", 0)
+    not_written("no packets", 1)
+    not_written("packet number", 2)
+    not_written("no sources", 3)
+    not_written("long reason", 4)
+    not_written("long cname", 5)
+    not_written("type", 6)
+    not_written("count", 7)
+    not_written("odd body", 8)
+    not_written("wrong kind", 9)
+    try:
+        try building()
+        try written()
+    catch e:
+        println "failed", e.message
+    end
+end

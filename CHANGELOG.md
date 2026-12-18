@@ -116,6 +116,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam lsp` analyses a file of an API project with the whole project around it, so types, functions and includes from other folders are no longer reported as unknown (#5891)
 - In an API project, a missing required key no longer hides the other errors of the input: `{"name":"","price":5}` now reports the missing `title` and the length of `name` in one answer. Part of #5884.
 - `crypto.Pbkdf2HmacSha256Hex`, `HashPassword` and `VerifyPassword` are about six times faster: the PBKDF2 loop now works on 32 bit words without allocating per round. 600000 rounds took 3.4 s of CPU in the default build and 1.7 s in `--release`; they now take about 0.55 s and 0.35 s on a busy machine. The default of `HashPassword` stays at 1000 rounds for now, because that is still more than 0.3 s per login. Part of #5866.
 - `db.Pool` has a lock of its own: `Acquire`, `Release`, `Add`, `DropDead` and `CloseAll` are safe from several threads, and two threads never get the same connection. `AcquireTimeout(p, ms)` waits for a free connection. Part of #5867.

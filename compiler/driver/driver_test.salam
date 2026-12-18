@@ -130,6 +130,7 @@ end
 struct FileRun:
     pub built: bool = true
     pub res: process.RunResult = process.RunResult {}
+    pub asserted: bool = false
 end
 
 struct JobResult:
@@ -1752,6 +1753,7 @@ func round_env(cmd &: process.Command, after: str, prior: str, t0: i64):
     cmd.Env("SALAM_TEST_PRIOR_SKIPS", conv.FormatInt(g_round_skips as i64))
     cmd.Env("SALAM_TEST_T0", t0 > 0 ? conv.FormatInt(t0) : "")
     cmd.Env("SALAM_TEST_UPDATED", g_round_updates)
+    cmd.Env("SALAM_TEST_FAILED", "")
     cmd.Env("SALAM_TEST_LIMIT", g_round_limit > 0 ? conv.FormatInt(g_round_limit as i64) : "")
     cmd.Env("SALAM_TEST_DONE", g_round_done)
     if str.Len(g_round_done) > 0 and os.Exists(g_round_done):
@@ -1847,8 +1849,11 @@ func run_test_exe(
     ret r
 end
 
-func run_program(exe: str, timeout_ms: int, stdin_text: str, merge: bool): process.RunResult:
+func run_program(
+    exe: str, timeout_ms: int, stdin_text: str, merge: bool, failed_at: str
+): process.RunResult:
     mut cmd := process.NewCommand(exe)
+    cmd.Env("SALAM_TEST_FAILED", failed_at)
     if merge:
         cmd.stderr_mode = 3
     end
@@ -1942,7 +1947,9 @@ func panic_expected(tf: TestFile, format: str, out: str, name: str): bool:
         ret false
     end
     teamcity := str.Equals(format, "teamcity")
-    mark := teamcity ? "##teamcity[message text='expect panic']" : "--- EXPECT PANIC: " + name
+    mark := teamcity ? "##teamcity[message text='expect panic only']" : "--- EXPECT PANIC ONLY: " + name
+    off := teamcity ? "##teamcity[message text='expect panic off']" : "--- EXPECT PANIC OFF: "
+    mut armed := false
     mut k := from + 1
     until k < lines.Len():
         mut line := lines.Get(k)
@@ -1953,8 +1960,10 @@ func panic_expected(tf: TestFile, format: str, out: str, name: str): bool:
         if pos >= 0:
             rest := pos + str.Len(mark)
             if teamcity or rest == str.Len(line) or co.ByteAt(line, rest) == 47:
-                ret true
+                armed = true
             end
+        else str.Contains(line, off):
+            armed = false
         end
         each f in tf.fns:
             if begun_in_line(format, line, f.name):
@@ -1962,6 +1971,40 @@ func panic_expected(tf: TestFile, format: str, out: str, name: str): bool:
             end
         end
         k++
+    end
+    ret armed
+end
+
+func fatal_signal(n: int): bool:
+    if SALAM_OS_LINUX:
+        ret (n >= 4 and n <= 8) or n == 11
+    else:
+        ret (n >= 4 and n <= 6) or n == 8 or n == 10 or n == 11
+    end
+end
+
+func real_panic(r: process.RunResult): bool:
+    if r.status.signaled:
+        ret fatal_signal(r.status.signal)
+    end
+    code := r.status.code
+    if code == 0:
+        ret false
+    end
+    if SALAM_OS_WINDOWS:
+        if code >= -1073741824 and code < -805306368:
+            ret true
+        end
+    end
+    lines := str.Split(r.stderr, "\n")
+    defer lines.Free()
+    repeat lines.Len() in i:
+        line := str.Trim(lines.Get(i))
+        if str.StartsWith(line, "salam panic: ") or str.StartsWith(line, "salam: fatal signal ") or
+            str.Contains(line, "ERROR: AddressSanitizer") or
+            (str.Contains(line, "[DRIVER][ERROR] ") and str.Len(interp_panic(line)) > 0):
+            ret true
+        end
     end
     ret false
 end
@@ -2207,7 +2250,19 @@ func run_round(
     ret r
 end
 
+func take_failed(path: str): bool:
+    if not os.Exists(path):
+        ret false
+    end
+    text := os.ReadFile(path)
+    defer mem.Free(text as void*)
+    _rm := os.Remove(path)
+    ret str.Len(text) > 0
+end
+
 func run_captured(opt &: Dr, path: str, timeout_ms: int, stdin_text: str, merge: bool): FileRun:
+    failed_at := test_temp(".failed")
+    defer mem.Free(failed_at as void*)
     if opt.interp:
         mut cmd := process.NewCommand(test_self_exe())
         cmd.Arg("run")
@@ -2226,17 +2281,18 @@ func run_captured(opt &: Dr, path: str, timeout_ms: int, stdin_text: str, merge:
         if merge:
             cmd.stderr_mode = 3
         end
+        cmd.Env("SALAM_TEST_FAILED", failed_at)
         r := run_child(cmd, stdin_text, parent_timeout(timeout_ms), false, true)
         cmd.Free()
-        ret FileRun { built = true, res = r }
+        ret FileRun { built = true, res = r, asserted = take_failed(failed_at) }
     end
     exe := build_test_exe(opt, path)
     if str.Len(exe) == 0:
         ret FileRun { built = false }
     end
-    r := run_program(exe, timeout_ms, stdin_text, merge)
+    r := run_program(exe, timeout_ms, stdin_text, merge, failed_at)
     _rm2 := os.Remove(exe)
-    ret FileRun { built = true, res = r }
+    ret FileRun { built = true, res = r, asserted = take_failed(failed_at) }
 end
 
 func has_line(hay: str, want: str): bool:
@@ -2705,6 +2761,7 @@ func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
         want = parse_int_text(exit_text)
     end
     mut bad_end := false
+    asserted := fr.asserted and not golden_on and want <= 0
     mut ended_well := res.started and not res.timed_out
     if want >= 0:
         ended_well = ended_well and not res.status.signaled and res.status.code == want
@@ -2717,7 +2774,7 @@ func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
         bad_end = crashed and not records_crash(kept)
         ended_well = ended_well and not bad_end
     end
-    update := opt.test_update and ended_well
+    update := opt.test_update and ended_well and not asserted
     if update and has_out_items(ex):
         old_text := os.ReadFile(path)
         new_text := expect_rewrite(old_text, res.stdout)
@@ -2777,6 +2834,10 @@ func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
     else bad_end or (not golden_on and status_failed(res.status)):
         failed++
         reason = status_reason(res.status)
+    end
+    if asserted and str.Len(reason) == 0:
+        failed++
+        reason = "an assertion failed"
     end
     if failed > 0 and str.Len(reason) == 0:
         reason = conv.FormatInt(failed as i64) + " check(s) failed"
@@ -3306,7 +3367,8 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
         )
         rounds++
         again := str.Len(name) > 0 and str.Equals(name, after)
-        expected := str.Len(name) > 0 and panic_expected(tf, opt.test_format, res.stdout, name)
+        expected := str.Len(name) > 0 and
+            panic_expected(tf, opt.test_format, res.stdout, name) and real_panic(res)
         err_part := tidy_stderr(res.stderr, opt.interp, expected)
         str.BufAppend(all_err, err_part)
         mem.Free(err_part as void*)

@@ -18,13 +18,17 @@ Two names are recognised, in English and Persian projects alike:
 - `*_test.salam` (for example `math_test.salam`)
 - `*.test.salam` (for example `parser.test.salam`)
 
+The translated copy that `salam translate` writes beside a test file, such as
+`math_test.fa.salam` or `math_test.en.salam`, is a test file too.
+
 A program `name.salam` that has a golden output file beside it (`name.out`, see
 [Golden files](#golden-files)) is a test too, unless its name starts with `_`.
 This is how the example programs under `tests/` are found. Such a file is run
 as a program even when it also has `test_` functions.
 
 Directories named `.git`, `node_modules`, `build`, `out`, `target`, `dist`,
-`vendor`, `bin` and `obj` are skipped. Files are sorted and de-duplicated, so
+`vendor`, `bin` and `obj` are skipped. Files are sorted, and a file that is
+named twice (`a` and `./a`, or a directory and one inside it) runs once, so
 the output is stable. `salam test --list` prints the discovered files without
 running anything.
 
@@ -182,7 +186,7 @@ comment inside a function body is not a directive.
 | `ARGS` / `آرگومانها` | Extra arguments for the compiler in check mode |
 | `FLAGS` / `پرچم` | Compiler options for this file, as on the command line (`--ownership=error`, `--backend=vm`); only the first one counts |
 | `DEFINE` / `تعریف` | Define a name for conditional compilation, like `-DNAME` |
-| `CONST` / `ثابت` | Define a constant, like `-dNAME=VALUE`; the name is written in ASCII capitals, digits and `_` (`LIMIT=۴۲` is fine in a Persian file) |
+| `CONST` / `ثابت` | Define a constant, like `-dNAME=VALUE`; an English name is written in capitals, digits and `_` (`LIMIT=42`), a Persian name as it is in the program (`حد=۴۲`) |
 | `EXPECT-BASE` / `انتظار پایه` | Same as `EXPECT` for a program (`run-tests.sh` uses it to check the whole page of a web test) |
 
 The words of a Persian directive may be separated by a space, a hyphen, a
@@ -317,7 +321,11 @@ a `bench_` function, the benchmark runs, as with `--bench`.
 
 Every run remembers its failures, per working directory, in a small file under
 the system temporary directory. `salam test --rerun-failed` runs only those
-tests, and says so when the last run had none.
+tests, and says so when the last run had none. When a recorded test is no
+longer in its file, for example after a rename, the whole file runs. When the
+file is gone or has no tests left, the normal selection runs. A failure stays
+recorded until a run in which it passes, and a `--rerun-failed` that runs
+nothing ends with exit code 1.
 
 ## Order and repetition
 
@@ -838,8 +846,12 @@ and `--bench` are refused.
 
 ## Exit codes
 
-- `0`: every selected test passed (skipped files do not fail the run)
-- `1`: at least one test failed, or `--run` matched nothing
+- `0`: every selected test passed (skipped files do not fail the run).
+  When a named file or directory holds no test, the run prints `no tests to run`
+  (or that it found no test files) and also ends with `0`. A `--run=parent/sub`
+  whose `sub` matches no subtest runs the parent and says so.
+- `1`: at least one test failed, or `--run`, `--fuzz` or `--rerun-failed` found
+  no test to run
 - `2`: the command itself is wrong (a file cannot be read, an unknown
   `--format`, a `FILE:LINE` that no test function holds)
 - `130`: stopped with Ctrl+C (or `SIGTERM`) on Linux and macOS; the running tests
@@ -865,6 +877,9 @@ In `fail`, `message` is the first line of the first failure of the test, and
 failure in a subtest has the subtest's name before the message. `line` is the
 line of the test function. JUnit puts the same text in `<failure>`, and
 TeamCity in the `details` attribute of `testFailed`.
+
+JSON and JUnit output is always valid UTF-8: a byte that is not becomes U+FFFD,
+and so does a NUL byte. In JUnit other control characters become `?`.
 
 A whole-program or compile-check file is one test named after the file.
 `--format=junit` prints a JUnit XML report on standard output, one

@@ -31,6 +31,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
 
     mut _chip_fd := -1
     mut _chip_path := ""
+    mut _chip_set := false
     mut _chip_lines := 0
     mut _line_fd := HashMap {} as HashMap<int, int>
     mut _line_cfg := HashMap {} as HashMap<int, int>
@@ -39,6 +40,10 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
     mut _said := Vector {} as Vector<str>
     mut _ports := HashMap {} as HashMap<int, serial.Port>
     mut _port_paths := HashMap {} as HashMap<int, str>
+    mut _i2c_fd := HashMap {} as HashMap<int, int>
+    mut _i2c_at := HashMap {} as HashMap<int, int>
+    mut _i2c_plain := HashMap {} as HashMap<int, bool>
+    mut _i2c_paths := HashMap {} as HashMap<int, str>
 
     func _errno(): int:
         ret (__errno_location() as i32*)[0]
@@ -62,7 +67,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
                 ret
             end
         end
-        _said.Push(text)
+        _said.Push(_err)
         msg := "hw: " + text + "\n"
         fdio.WriteAll(2 as i64, msg as void*, msg.Len())
     end
@@ -78,6 +83,10 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
             ret path + " is not " + kind
         end
         ret path + ": system error " + str.FromInt(e)
+    end
+
+    func _turn_on(what: str, part: str): str:
+        ret what + "; turn on " + part + " in raspi-config (Interface Options) or with a dtoverlay, or set SALAM_HW_SIM=1 to use the simulator"
     end
 
     func _chip_info(fd: int): void*:
@@ -131,7 +140,8 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
     func _default_chip(): str:
         env := _os_env("SALAM_GPIO_CHIP")
         if env.Len() > 0:
-            ret _chip_name(env)
+            path := _chip_name(env)
+            ret path.Len() > 0 ? path : env
         end
         rp1 := _chip_by_label("pinctrl-rp1")
         if rp1.Len() > 0:
@@ -142,7 +152,9 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
 
     func _os_gpio_set_chip(name: str): bool:
         path := _chip_name(name)
+        _chip_set = true
         if path.Len() == 0:
+            _chip_path = name
             _note("no GPIO chip is named or labelled " + name)
             ret false
         end
@@ -157,8 +169,20 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
         ret _chip_path
     end
 
+    func _os_gpio_has_chip(): bool:
+        ret _chip_set or _os_env("SALAM_GPIO_CHIP").Len() > 0
+    end
+
+    func _os_gpio_present(): bool:
+        ret access(_os_gpio_chip(), 0) == 0
+    end
+
     func _os_gpio_open(): int:
         path := _os_gpio_chip()
+        if not path.StartsWith("/"):
+            _note("no GPIO chip is named or labelled " + path)
+            ret 1
+        end
         fd := open(path, 2 | 0x80000)
         if fd < 0:
             e := _errno()
@@ -342,11 +366,9 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
     func _os_uart_open(port: int, baud: int): int:
         path := _uart_path(port)
         if path.Len() == 0:
-            _note(
-                "no serial port for UART " + str.FromInt(port) + " (/dev/serial" + str.FromInt(
-                    port
-                ) + " does not exist); pick one with board.SetUartPath"
-            )
+            n := str.FromInt(port)
+            what := "no serial port for UART " + n + " (/dev/serial" + n + " does not exist); pick one with board.SetUartPath"
+            _note(_turn_on(what, "the serial port"))
             ret 1
         end
         if _ports.Has(port):
@@ -393,5 +415,375 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
             ret false
         end
         ret fdio.PollRead(_ports.Get(port).handle, 0) > 0
+    end
+
+    func _i2c_path(bus: int): str:
+        if _i2c_paths.Has(bus):
+            ret _i2c_paths.Get(bus)
+        end
+        path := "/dev/i2c-" + str.FromInt(bus)
+        if bus == 0 and access(path, 0) != 0 and access("/dev/i2c-1", 0) == 0:
+            ret "/dev/i2c-1"
+        end
+        ret path
+    end
+
+    func _hex(n: int): str:
+        digits := "0123456789abcdef"
+        low := digits.Substr((n >> 4) & 15, 1) + digits.Substr(n & 15, 1)
+        ret n > 255 ? "0x" + digits.Substr((n >> 8) & 15, 1) + low : "0x" + low
+    end
+
+    func _os_i2c_has_path(bus: int): bool:
+        ret _i2c_paths.Has(bus)
+    end
+
+    func _i2c_close(bus: int):
+        if _i2c_fd.Has(bus):
+            close(_i2c_fd.Get(bus))
+            _i2c_fd.Remove(bus)
+            _i2c_at.Remove(bus)
+            _i2c_plain.Remove(bus)
+        end
+    end
+
+    func _os_i2c_set_path(bus: int, path: str): int:
+        _i2c_close(bus)
+        _i2c_paths.Put(bus, path)
+        ret 0
+    end
+
+    func _os_i2c_reset(): int:
+        each _, fd in _i2c_fd:
+            close(fd)
+        end
+        _i2c_fd.Free()
+        _i2c_at.Free()
+        _i2c_plain.Free()
+        _i2c_fd = HashMap {} as HashMap<int, int>
+        _i2c_at = HashMap {} as HashMap<int, int>
+        _i2c_plain = HashMap {} as HashMap<int, bool>
+        ret 0
+    end
+
+    func _os_i2c_open(bus: int): int:
+        path := _i2c_path(bus)
+        fd := open(path, 2 | 0x80000)
+        if fd < 0:
+            e := _errno()
+            why := _why(path, e, "i2c", "an I2C bus")
+            _note(e == 2 and not _i2c_paths.Has(bus) ? _turn_on(why, "I2C") : why)
+            ret e == 2 ? 1 : 2
+        end
+        funcs := mem.AllocateZeroed(8 as u64)
+        defer mem.Free(funcs)
+        if ioctl(fd, linuxabi.I2C_FUNCS as usize, funcs) < 0:
+            e := _errno()
+            close(fd)
+            _note(_why(path, e == 0 ? 25 : e, "i2c", "an I2C bus"))
+            ret 2
+        end
+        _i2c_plain.Put(bus, (linuxabi.ReadU32(funcs, 0) & 1 as u32) != 0 as u32)
+        _i2c_fd.Put(bus, fd)
+        ret 0
+    end
+
+    func _i2c_target(bus: int, addr: int): int:
+        if not _i2c_fd.Has(bus):
+            ret -1
+        end
+        fd := _i2c_fd.Get(bus)
+        if _i2c_at.Has(bus) and _i2c_at.Get(bus) == addr:
+            ret fd
+        end
+        if ioctl(fd, linuxabi.I2C_SLAVE as usize, addr) < 0:
+            e := _errno()
+            dev := "address " + _hex(addr) + " on " + _i2c_path(bus)
+            _os_say(_why(dev, e, "i2c", "a valid I2C address"))
+            _i2c_at.Remove(bus)
+            ret -1
+        end
+        _i2c_at.Put(bus, addr)
+        ret fd
+    end
+
+    func _smbus(fd: int, read: bool, command: int, size: int, data: void*): int:
+        args := mem.AllocateZeroed(16 as u64)
+        defer mem.Free(args)
+        linuxabi.PutSmbus(args, linuxabi.PointerSize(), read, command, size, data)
+        ret ioctl(fd, linuxabi.I2C_SMBUS as usize, args)
+    end
+
+    func _os_i2c_read(bus: int, addr: int, reg: int, size: int): int:
+        fd := _i2c_target(bus, addr)
+        if fd < 0:
+            ret -1
+        end
+        data := mem.AllocateZeroed(34 as u64)
+        defer mem.Free(data)
+        kind := size == 2 ? linuxabi.SMBUS_WORD_DATA : linuxabi.SMBUS_BYTE_DATA
+        if _smbus(fd, true, reg & 255, kind, data) < 0:
+            ret -1
+        end
+        lo := linuxabi.ReadByte(data, 0)
+        if size == 2:
+            ret lo | (linuxabi.ReadByte(data, 1) << 8)
+        end
+        ret lo
+    end
+
+    func _os_i2c_write(bus: int, addr: int, reg: int, value: int, size: int): int:
+        fd := _i2c_target(bus, addr)
+        if fd < 0:
+            ret -1
+        end
+        data := mem.AllocateZeroed(34 as u64)
+        defer mem.Free(data)
+        raw := data as u8*
+        raw[0] = (value & 255) as u8
+        raw[1] = ((value >> 8) & 255) as u8
+        kind := size == 2 ? linuxabi.SMBUS_WORD_DATA : linuxabi.SMBUS_BYTE_DATA
+        if _smbus(fd, false, reg & 255, kind, data) < 0:
+            ret -1
+        end
+        ret 0
+    end
+
+    func _rdwr(fd: int, addr: int, out: void*, out_n: int, into: void*, into_n: int): bool:
+        ptr := linuxabi.PointerSize()
+        msgs := mem.AllocateZeroed((2 * linuxabi.I2cMessageSize(ptr)) as u64)
+        defer mem.Free(msgs)
+        args := mem.AllocateZeroed(16 as u64)
+        defer mem.Free(args)
+        mut n := 0
+        if out_n > 0:
+            linuxabi.PutI2cMessage(msgs, ptr, n, addr, 0, out_n, out)
+            n++
+        end
+        if into_n > 0:
+            linuxabi.PutI2cMessage(msgs, ptr, n, addr, linuxabi.I2C_READ_FLAG, into_n, into)
+            n++
+        end
+        linuxabi.PutI2cRdwr(args, ptr, msgs, n)
+        ret ioctl(fd, linuxabi.I2C_RDWR as usize, args) >= 0
+    end
+
+    func _os_i2c_read_block(bus: int, addr: int, reg: int, count: int): Vector<int>:
+        out := Vector {} as Vector<int>
+        n := count < 0 ? 0 : count
+        fd := _i2c_target(bus, addr)
+        buf := mem.AllocateZeroed((n + 34) as u64)
+        defer mem.Free(buf)
+        mut ok := fd >= 0
+        if ok and n > 0:
+            if _i2c_plain.Has(bus) and _i2c_plain.Get(bus):
+                cmd := mem.AllocateZeroed(1 as u64)
+                defer mem.Free(cmd)
+                (cmd as u8*)[0] = (reg & 255) as u8
+                ok = _rdwr(fd, addr, cmd, 1, buf, n)
+            else:
+                data := mem.AllocateZeroed(34 as u64)
+                defer mem.Free(data)
+                mut done := 0
+                until ok and done < n:
+                    part := n - done < linuxabi.SMBUS_BLOCK_MAX ? n - done : linuxabi.SMBUS_BLOCK_MAX
+                    (data as u8*)[0] = part as u8
+                    if _smbus(fd, true, (reg + done) & 255, linuxabi.SMBUS_I2C_BLOCK, data) < 0:
+                        ok = false
+                    else:
+                        repeat part in i:
+                            (buf as u8*)[done + i] = (data as u8*)[i + 1]
+                        end
+                        done += part
+                    end
+                end
+            end
+        end
+        repeat n in i:
+            out.Push(ok ? linuxabi.ReadByte(buf, i) : -1)
+        end
+        ret out
+    end
+
+    func _os_i2c_write_block(bus: int, addr: int, reg: int, values: Vector<int>): int:
+        fd := _i2c_target(bus, addr)
+        if fd < 0:
+            ret -1
+        end
+        n := values.Len()
+        if _i2c_plain.Has(bus) and _i2c_plain.Get(bus):
+            buf := mem.AllocateZeroed((n + 1) as u64)
+            defer mem.Free(buf)
+            raw := buf as u8*
+            raw[0] = (reg & 255) as u8
+            repeat n in i:
+                raw[i + 1] = (values.Get(i) & 255) as u8
+            end
+            ret _rdwr(fd, addr, buf, n + 1, null, 0) ? 0 : -1
+        end
+        data := mem.AllocateZeroed(34 as u64)
+        defer mem.Free(data)
+        raw := data as u8*
+        mut done := 0
+        until done < n:
+            part := n - done < linuxabi.SMBUS_BLOCK_MAX ? n - done : linuxabi.SMBUS_BLOCK_MAX
+            raw[0] = part as u8
+            repeat part in i:
+                raw[i + 1] = (values.Get(done + i) & 255) as u8
+            end
+            if _smbus(fd, false, (reg + done) & 255, linuxabi.SMBUS_I2C_BLOCK, data) < 0:
+                ret -1
+            end
+            done += part
+        end
+        ret 0
+    end
+
+    func _os_spi_open(bus: int, cs: int, mode: int, speed_hz: int, bits: int): int:
+        path := "/dev/spidev" + str.FromInt(bus) + "." + str.FromInt(cs)
+        fd := open(path, 2 | 0x80000)
+        if fd < 0:
+            e := _errno()
+            why := _why(path, e, "spi", "an SPI device")
+            _note(e == 2 ? _turn_on(why, "SPI") : why)
+            ret e == 2 ? -1 : -2
+        end
+        arg := mem.AllocateZeroed(8 as u64)
+        defer mem.Free(arg)
+        raw := arg as u8*
+        raw[0] = (mode & 3) as u8
+        mut ok := ioctl(fd, linuxabi.SpiWriteMode(), arg) >= 0
+        if ok and bits > 0:
+            raw[0] = bits as u8
+            ok = ioctl(fd, linuxabi.SpiWriteBits(), arg) >= 0
+        end
+        if ok and speed_hz > 0:
+            (arg as u32*)[0] = speed_hz as u32
+            ok = ioctl(fd, linuxabi.SpiWriteSpeed(), arg) >= 0
+        end
+        if not ok:
+            e := _errno()
+            close(fd)
+            _note(_why(path, e == 0 ? 25 : e, "spi", "an SPI device that takes this mode, word size and speed"))
+            ret -2
+        end
+        ret fd
+    end
+
+    func _os_spi_transfer(fd: int, values: Vector<int>): Vector<int>:
+        out := Vector {} as Vector<int>
+        n := values.Len()
+        if n == 0:
+            ret out
+        end
+        tx := mem.AllocateZeroed(n as u64)
+        defer mem.Free(tx)
+        rx := mem.AllocateZeroed(n as u64)
+        defer mem.Free(rx)
+        repeat n in i:
+            (tx as u8*)[i] = (values.Get(i) & 255) as u8
+        end
+        xfer := mem.AllocateZeroed(linuxabi.SPI_TRANSFER_SIZE as u64)
+        defer mem.Free(xfer)
+        linuxabi.PutSpiTransfer(xfer, tx, rx, n, 0, 0)
+        if ioctl(fd, linuxabi.SpiMessage(1), xfer) < 0:
+            e := _errno()
+            _os_say(_why("SPI transfer", e, "spi", "possible on this device"))
+            ret out
+        end
+        repeat n in i:
+            out.Push(linuxabi.ReadByte(rx, i))
+        end
+        ret out
+    end
+
+    func _os_spi_close(fd: int): int:
+        ret close(fd)
+    end
+
+    func _pwm_dir(chip: int, channel: int): str:
+        ret "/sys/class/pwm/pwmchip" + str.FromInt(chip) + "/pwm" + str.FromInt(channel)
+    end
+
+    func _put_text(path: str, text: str): int:
+        fd := open(path, 1 | 0x80000)
+        if fd < 0:
+            ret _errno()
+        end
+        ok := fdio.WriteAll(fd as i64, text as void*, text.Len())
+        e := ok ? 0 : _errno()
+        close(fd)
+        ret ok ? 0 : (e == 0 ? 5 : e)
+    end
+
+    func _put_num(path: str, value: i64): int:
+        text := str.FromInt(value)
+        e := _put_text(path, text)
+        mem.Free(text as void*)
+        ret e
+    end
+
+    func _os_pwm_open(chip: int, channel: int): int:
+        base := "/sys/class/pwm/pwmchip" + str.FromInt(chip)
+        if access(base, 0) != 0:
+            _note(base + " was not found; enable a PWM overlay first (dtoverlay=pwm on a Raspberry Pi), or set SALAM_HW_SIM=1 to use the simulator")
+            ret 1
+        end
+        enable := _pwm_dir(chip, channel) + "/enable"
+        if access(enable, 0) != 0:
+            e := _put_num(base + "/export", channel as i64)
+            if e != 0 and e != 16:
+                _note(_why(base + "/export", e, "gpio", "a PWM channel"))
+                ret 2
+            end
+        end
+        mut tries := 0
+        until access(enable, 2) != 0 and tries < 50:
+            time.Sleep(20)
+            tries++
+        end
+        if access(enable, 2) != 0:
+            _note(_why(enable, _errno(), "gpio", "writable"))
+            ret 2
+        end
+        ret 0
+    end
+
+    func _os_pwm_set(chip: int, channel: int, period_ns: i64, duty_ns: i64): int:
+        dir := _pwm_dir(chip, channel)
+        period := dir + "/period"
+        duty := dir + "/duty_cycle"
+        if _put_num(period, period_ns) != 0:
+            mut e := _put_num(duty, duty_ns)
+            if e == 0:
+                e = _put_num(period, period_ns)
+            end
+            if e != 0:
+                _os_say(_why(period, e, "gpio", "a period this channel takes"))
+                ret -1
+            end
+            ret 0
+        end
+        e := _put_num(duty, duty_ns)
+        if e != 0:
+            _os_say(_why(duty, e, "gpio", "a duty cycle this channel takes"))
+            ret -1
+        end
+        ret 0
+    end
+
+    func _os_pwm_enable(chip: int, channel: int, enabled: bool): int:
+        path := _pwm_dir(chip, channel) + "/enable"
+        e := _put_text(path, enabled ? "1" : "0")
+        if e != 0:
+            _os_say(_why(path, e, "gpio", "able to start; set a period first"))
+            ret -1
+        end
+        ret 0
+    end
+
+    func _os_pwm_close(chip: int, channel: int): int:
+        _put_text(_pwm_dir(chip, channel) + "/enable", "0")
+        ret _put_num("/sys/class/pwm/pwmchip" + str.FromInt(chip) + "/unexport", channel as i64)
     end
 end

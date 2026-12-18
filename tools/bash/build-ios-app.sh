@@ -420,11 +420,23 @@ if uses_host_call salam_host_contacts || wants_permission contacts; then
     HOST_LIBS="$HOST_LIBS -framework Contacts"
     HOST_FWS="$HOST_FWS Contacts"
 fi
-if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan || wants_permission bluetooth; then
+if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan || uses_host_call salam_host_ble_connect ||
+    wants_permission bluetooth; then
     BLUETOOTH=1
     HOST_DEFS="$HOST_DEFS -DSALAM_HOST_BLUETOOTH=1"
     HOST_LIBS="$HOST_LIBS -framework CoreBluetooth"
     HOST_FWS="$HOST_FWS CoreBluetooth"
+fi
+CAMERA=0
+for call in supported list open close state torch seq read; do
+    if uses_host_call "salam_host_camera_$call"; then
+        CAMERA=1
+    fi
+done
+if [ "$CAMERA" = 1 ]; then
+    HOST_DEFS="$HOST_DEFS -DSALAM_HOST_CAMERA=1"
+    HOST_LIBS="$HOST_LIBS -framework CoreMedia -framework CoreVideo"
+    HOST_FWS="$HOST_FWS CoreMedia CoreVideo"
 fi
 # shellcheck disable=SC2086
 $CC -O2 -fobjc-arc -Werror=unguarded-availability-new $HOST_DEFS $NATIVE_DEFS -c "$MOBILE/host/ios/salam_host.m" -o "$work/obj/salam_host_ios.o"
@@ -481,6 +493,9 @@ add_usage() {
 if uses_host_call salam_host_location_request; then
     add_usage NSLocationWhenInUseUsageDescription "$NAME uses your location."
 fi
+if [ "$CAMERA" = 1 ]; then
+    add_usage NSCameraUsageDescription "$NAME shows and reads the live camera picture."
+fi
 if uses_host_call salam_host_photo_request; then
     add_usage NSCameraUsageDescription "$NAME uses the camera to take photos."
     add_usage NSPhotoLibraryUsageDescription "$NAME reads photos you choose."
@@ -489,6 +504,9 @@ add_category() {
     USAGE_KEYS="$USAGE_KEYS
     <key>LSApplicationCategoryType</key><string>public.app-category.$1</string>"
 }
+if uses_host_call salam_host_audio_capture_start; then
+    add_usage NSMicrophoneUsageDescription "$NAME uses the microphone."
+fi
 if uses_host_call salam_host_auth_request; then
     add_usage NSFaceIDUsageDescription "$NAME uses Face ID to confirm it is you."
 fi
@@ -496,7 +514,7 @@ if [ "$CONTACTS" = 1 ]; then
     add_usage NSContactsUsageDescription "$NAME reads your contacts."
 fi
 if [ "$BLUETOOTH" = 1 ]; then
-    add_usage NSBluetoothAlwaysUsageDescription "$NAME uses Bluetooth to find nearby devices."
+    add_usage NSBluetoothAlwaysUsageDescription "$NAME uses Bluetooth to find and connect to nearby devices."
 fi
 for name in $PERMS; do
     case $name in

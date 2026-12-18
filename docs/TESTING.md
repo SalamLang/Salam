@@ -97,7 +97,11 @@ end
 ### 2. Whole-program tests: `func main`
 
 A file with `main` and no test functions is run as a program. Its exit code is
-the test result (0 = pass), and `// EXPECT` directives check its output.
+the test result (0 = pass), and `// EXPECT` directives check its output. A failed
+`testing` assertion fails the file even when the program ends with 0, unless the
+file has an expected output file (`.out`), expects an exit code other than 0, or
+the program called `testing.Reset()` after the failure. `salam run` ends with the
+program's own exit code.
 
 ```salam
 // EXPECT: hello
@@ -218,7 +222,7 @@ after the program:
 | `name.linux.out`, `name.linux.x64.out` | Used instead of `name.out` on that OS (`linux`, `mac`, `windows`) or OS and architecture (`x64`, `arm64`, `x86`, `arm`) |
 | `name.err` | The exact standard error; with it, `name.out` holds standard output only |
 | `name.in` | Fed to the program as standard input |
-| `name.exit` | The exit code the program must end with |
+| `name.exit` | The exit code the program must end with; 0 without this file, and 128 plus the number for a signal (134 for an abort) |
 | `name.timeout` | Deadline in seconds, when there is no `TIMEOUT` directive |
 | `name.network`, `name.interactive` | Skip the test unless `SALAM_TEST_NETWORK=1` or `SALAM_TEST_INTERACTIVE=1` |
 | `name.posix` | Skip the test on Windows |
@@ -229,9 +233,9 @@ after the program:
 Before the comparison, carriage returns and trailing newlines are dropped from
 both sides and the version in a `<meta name="generator" content="Salam/...">`
 tag is replaced by `VERSION`. With a `.out` file and no `.exit` or
-`EXPECT-EXIT`, the exit code is not checked, as in `tools/bash/run-tests.sh`,
-but a program killed by a signal fails even when its output matches, unless the
-golden file itself records the crash (a `salam panic:` line).
+`EXPECT-EXIT`, the program has to end with exit code 0 (`tools/bash/run-tests.sh`
+does not check that). A program that crashes fails even when its output matches,
+unless the golden file itself records the crash (a `salam panic:` line).
 A mismatch prints the first line that differs:
 
 ```
@@ -544,12 +548,14 @@ end
 ```
 
 A test that checks a crash (an index out of range, a `Pop` on an empty
-`Vector`, a failed `rule`) calls `testing.ExpectPanic()` first. It prints a
-`--- EXPECT PANIC: name` line; when the program then crashes in that test,
-`salam test` reports the test as passed and goes on with the next one, on every
-backend. A test that returns normally after `ExpectPanic` fails with
-`expected a panic`. Call it in the test function itself, not in a subtest. With
-`--count=N` the test has to panic in every repetition.
+`Vector`, a failed `rule`) calls `testing.ExpectPanic()` first; when the program
+then crashes in that test, `salam test` reports the test as passed and goes on
+with the next one, on every backend. The test passes only if the crash came and
+nothing else failed: a failed assertion or subtest, before or after
+`ExpectPanic`, still fails it. Only a panic or a fatal signal counts as a crash;
+a call to `os.Exit` does not. A test that returns normally after `ExpectPanic`
+fails with `expected a panic`. Call it in the test function itself, not in a
+subtest. With `--count=N` the test has to panic in every repetition.
 
 ```salam fragment
 func test_pop_empty():
@@ -632,9 +638,9 @@ functions keep setup out of the measurement:
   counted. The setup itself still runs again on every iteration, so a slow
   setup makes the benchmark slow to finish; use `Loop` when the setup is heavy.
 
-A benchmark whose assertion fails stops early and prints no timing. An assertion
-that fails several times on the same line is printed once, with a count at the
-end: `add_test.salam:5: failed 100 times`.
+A benchmark whose assertion fails during the timed work stops early and prints no
+timing. An assertion that fails several times on the same line is printed once,
+with a count at the end: `add_test.salam:5: failed 100 times`.
 
 ```salam fragment
 func bench_sum():
@@ -900,9 +906,10 @@ ended before its tests finished`.
 
 In `fail`, `message` is the first line of the first failure of the test, and
 `details` lists every failure as `file:line: message`, one after the other; a
-failure in a subtest has the subtest's name before the message. `line` is the
-line of the test function. JUnit puts the same text in `<failure>`, and
-TeamCity in the `details` attribute of `testFailed`.
+failure in a subtest has the subtest's name before the message. When the test
+then crashed or ran out of time, that is the last line. `line` is the line of
+the test function. JUnit puts the same text in `<failure>`, and TeamCity in the
+`details` attribute of `testFailed`.
 
 JSON and JUnit output is always valid UTF-8: a byte that is not becomes U+FFFD,
 and so does a NUL byte. In JUnit other control characters become `?`.

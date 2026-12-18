@@ -548,14 +548,14 @@ end
 ```
 
 A test that checks a crash (an index out of range, a `Pop` on an empty
-`Vector`, a failed `rule`) calls `testing.ExpectPanic()` first. It prints a
-`--- EXPECT PANIC ONLY: name` line; when the program then crashes in that test,
-`salam test` reports the test as passed and goes on with the next one, on every
-backend. The test passes only if the crash came and nothing else failed: a failed
-assertion or subtest, before or after `ExpectPanic`, still fails it. Only a panic
-or a fatal signal counts as a crash; a call to `os.Exit` does not. A test that returns normally after `ExpectPanic` fails with
-`expected a panic`. Call it in the test function itself, not in a subtest. With
-`--count=N` the test has to panic in every repetition.
+`Vector`, a failed `rule`) calls `testing.ExpectPanic()` first; when the program
+then crashes in that test, `salam test` reports the test as passed and goes on
+with the next one, on every backend. The test passes only if the crash came and
+nothing else failed: a failed assertion or subtest, before or after
+`ExpectPanic`, still fails it. Only a panic or a fatal signal counts as a crash;
+a call to `os.Exit` does not. A test that returns normally after `ExpectPanic`
+fails with `expected a panic`. Call it in the test function itself, not in a
+subtest. With `--count=N` the test has to panic in every repetition.
 
 ```salam fragment
 func test_pop_empty():
@@ -906,9 +906,10 @@ ended before its tests finished`.
 
 In `fail`, `message` is the first line of the first failure of the test, and
 `details` lists every failure as `file:line: message`, one after the other; a
-failure in a subtest has the subtest's name before the message. `line` is the
-line of the test function. JUnit puts the same text in `<failure>`, and
-TeamCity in the `details` attribute of `testFailed`.
+failure in a subtest has the subtest's name before the message. When the test
+then crashed or ran out of time, that is the last line. `line` is the line of
+the test function. JUnit puts the same text in `<failure>`, and TeamCity in the
+`details` attribute of `testFailed`.
 
 JSON and JUnit output is always valid UTF-8: a byte that is not becomes U+FFFD,
 and so does a NUL byte. In JUnit other control characters become `?`.

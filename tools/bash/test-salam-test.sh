@@ -892,6 +892,58 @@ done
 kill -TERM "$runner"
 wait "$runner"
 echo "== stopped watch: exit $?"
+echo "== a failed assertion before a crash"
+mkdir "$work/cut" "$work/cut/hook" && cd "$work/cut" || exit 1
+cat >cut_test.salam <<'EOT'
+import os
+
+func pop_empty():
+    mut v := Vector {} as Vector<int>
+    defer v.Free()
+    _x := v.Pop()
+end
+
+func test_ended():
+    testing.AssertEqInt(1, 2)
+end
+
+func test_then_panics():
+    testing.AssertMsg(false, "it's [one] | two\nسلام")
+    testing.Run("row", (): testing.AssertEqInt(3, 4) end)
+    print "no newline"
+    testing.AssertEqInt(5, 6)
+    pop_empty()
+end
+
+func test_only_panics():
+    pop_empty()
+end
+
+func test_then_exits():
+    testing.AssertEqInt(7, 8)
+    os.Exit(0)
+end
+
+func test_exit_not_panic():
+    testing.ExpectPanic()
+    print "same line "
+    os.Exit(0)
+end
+
+func test_good():
+    println "--- EXPECT PANIC ONLY: my own text"
+    testing.AssertEqInt(9, 9)
+end
+EOT
+printf 'import os\n\nfunc setup():\n    testing.AssertEqInt(1, 2)\n    os.Exit(0)\nend\n\nfunc test_one():\n    testing.AssertEqInt(1, 1)\nend\n' >hook/hook_test.salam
+for b in native vm; do
+    step test cut_test.salam --verbose "--backend=$b"
+    step test cut_test.salam --format=json "--backend=$b"
+done
+step test cut_test.salam --format=junit
+step test cut_test.salam --format=teamcity
+step test hook
+step test hook --format=json
 mkdir "$work/strict" && cd "$work/strict" || exit 1
 mkdir panic prog
 cat >panic/panic_test.salam <<'EOT'

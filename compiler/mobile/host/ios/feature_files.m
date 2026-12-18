@@ -54,6 +54,14 @@ static void files_finish_save(int gen, int state)
     }
 }
 
+static BOOL files_live(int gen, BOOL save)
+{
+    pthread_mutex_lock(&files_mu);
+    BOOL live = save ? files_save_gen == gen && files_save_state == FILES_WAITING : files_pick_gen == gen && files_pick_state == FILES_WAITING;
+    pthread_mutex_unlock(&files_mu);
+    return live;
+}
+
 static int files_begin_save(void)
 {
     pthread_mutex_lock(&files_mu);
@@ -148,7 +156,7 @@ static void files_deliver(int gen, NSString *dir, NSArray *records)
     }
 }
 
-@interface SalamFilesDelegate : NSObject <UIDocumentPickerDelegate, PHPickerViewControllerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate, UIAdaptivePresentationControllerDelegate>
+@interface SalamFilesDelegate : NSObject <UIDocumentPickerDelegate, PHPickerViewControllerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate, UIPopoverPresentationControllerDelegate>
 @property(nonatomic) int gen;
 @property(nonatomic) BOOL saving;
 @property(nonatomic, weak) UIViewController *shown;
@@ -200,6 +208,12 @@ static SalamFilesDelegate *files_save_delegate;
     [self cancelled];
 }
 
+/* iOS 12; later versions call presentationControllerDidDismiss. */
+- (void)popoverPresentationControllerDidDismissPopover:(UIPopoverPresentationController *)controller
+{
+    [self cancelled];
+}
+
 - (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results API_AVAILABLE(ios(14.0))
 {
     int gen = self.gen;
@@ -211,9 +225,11 @@ static SalamFilesDelegate *files_save_delegate;
     NSString *dir = files_new_dir(gen);
     NSMutableArray *records = [NSMutableArray array];
     dispatch_group_t group = dispatch_group_create();
-    for (PHPickerResult *r in results) {
-        NSUInteger at = records.count;
+    for (NSUInteger i = 0; i < results.count; i++) {
         [records addObject:NSNull.null];
+    }
+    for (NSUInteger at = 0; at < results.count; at++) {
+        PHPickerResult *r = results[at];
         NSString *type = nil;
         for (NSString *name in r.itemProvider.registeredTypeIdentifiers) {
             UTType *t = files_type(name);
@@ -275,7 +291,10 @@ static BOOL files_present(UIViewController *c, SalamFilesDelegate *d)
     }
     d.shown = c;
     if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad && [c isKindOfClass:UIImagePickerController.class]) {
-        c.modalPresentationStyle = UIModalPresentationFullScreen;
+        c.modalPresentationStyle = UIModalPresentationPopover;
+        c.popoverPresentationController.sourceView = top.view;
+        c.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(top.view.bounds), CGRectGetMidY(top.view.bounds), 1, 1);
+        c.popoverPresentationController.permittedArrowDirections = 0;
     }
     [top presentViewController:c animated:YES completion:nil];
     c.presentationController.delegate = d;
@@ -368,7 +387,7 @@ int salam_host_files_open(const char *types, int multiple, int media)
         return 0;
     }
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (files_pick_gen != gen) {
+        if (!files_live(gen, NO)) {
             return;
         }
         SalamFilesDelegate *d = [SalamFilesDelegate new];
@@ -443,7 +462,7 @@ int salam_host_files_save(const char *path, const char *name, const char *mime)
             return;
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (files_save_gen != gen) {
+            if (!files_live(gen, YES)) {
                 return;
             }
             SalamFilesDelegate *d = [SalamFilesDelegate new];
@@ -500,6 +519,9 @@ int salam_host_files_gallery(const char *path, const char *name, const char *mim
     if (@available(iOS 14.0, *)) {
         [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly
                                                    handler:^(PHAuthorizationStatus s) {
+                                                       if (!files_live(gen, YES)) {
+                                                           return;
+                                                       }
                                                        if (s == PHAuthorizationStatusAuthorized || s == PHAuthorizationStatusLimited) {
                                                            files_to_photos(gen, url, wanted, video);
                                                        } else {

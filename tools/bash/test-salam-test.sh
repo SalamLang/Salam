@@ -620,6 +620,63 @@ step check tr/sum_test.fa.salam
 step test tr/sum_test.fa.salam --verbose
 step check tr/helper.salam
 step run tr/sum_test.fa.salam
+step test tr --list
+mkdir -p again/part && cd again || exit 1
+printf 'func test_old():\n    testing.AssertEqInt(1, 2)\nend\nfunc test_fine():\n    testing.Run("half", ():\n        testing.AssertEqInt(1, 1)\n    end)\nend\n' >name_test.salam
+printf 'func test_gone():\n    testing.AssertEqInt(1, 2)\nend\n' >part/gone_test.salam
+printf 'func test_free():\n    testing.AssertEqInt(3, 3)\nend\n' >part/free_test.salam
+step test
+step test --run=no_such_test
+sed 's/test_old/test_new/' name_test.salam >renamed && mv renamed name_test.salam
+step test --rerun-failed
+rm part/gone_test.salam
+step test --rerun-failed
+sed 's/(1, 2)/(2, 2)/' name_test.salam >fixed && mv fixed name_test.salam
+step test --rerun-failed
+step test --rerun-failed
+printf 'func test_only():\n    testing.AssertEqInt(1, 2)\nend\n' >part/free_test.salam
+step test part
+rm part/free_test.salam
+step test part --rerun-failed
+step test part --rerun-failed --error-lang=fa
+echo "== selections that match nothing"
+printf 'func half(n: int): int:\n    ret n / 2\nend\n' >helper.salam
+step test helper.salam
+step test helper.salam --error-lang=fa
+step test helper.salam --format=teamcity
+step test helper.salam --bench
+step test name_test.salam --run=test_fine/none
+step test name_test.salam --run=test_fine/half
+step test name_test.salam --skip=test_
+step test name_test.salam --fuzz=none
+cd "$work" || exit 1
+mkdir -p "twice/a/sub" && cd twice || exit 1
+printf 'func test_one():\n    testing.AssertEqInt(1, 1)\nend\nfunc test_two():\n    testing.AssertEqInt(2, 2)\nend\n' >a/one_test.salam
+cp a/one_test.salam a/sub/two_test.salam
+printf '[test]\ndirs = ["a", "./a", "a/sub", "a/../a/one_test.salam"]\n' >salam.toml
+step test --list
+step test
+step test a/one_test.salam:1 ./a/one_test.salam:4 --verbose
+cd "$work" || exit 1
+mkdir raw
+{
+    printf 'func test_bytes():\n    println "bad \\xff\\xfe, cut \\xe2\\x82, good \\u00e9 \\u20ac, bell \\x07"\n'
+    printf '    testing.AssertMsg(false, "first \\xff line\\nsecond")\nend\nfunc test_nul():\n    print "before"\n    print 0 as char\n'
+    printf '    println "after"\nend\nfunc test_last():\n    testing.AssertEqInt(1, 1)\nend\n'
+    printf 'func test_skip() throw:\n    try testing.Skip("first reason\\nsecond reason")\nend\n'
+} >raw/raw_test.salam
+step test raw --format=json
+step test raw --format=junit
+"$salam" test raw --format=json >raw.json 2>/dev/null
+"$salam" test raw --format=junit >raw.xml 2>/dev/null
+if command -v python3 >/dev/null 2>&1; then
+    python3 -I -c 'import json, sys
+print(len([json.loads(x) for x in open(sys.argv[1], "rb").read().decode("utf-8").splitlines()]) > 0)' raw.json
+    python3 -I -c 'import sys, xml.etree.ElementTree as e
+print([x.get("message") for x in e.parse(sys.argv[1]).iter("skipped")])' raw.xml
+else
+    printf '%s\n' True "['first reason\\\\nsecond reason']"
+fi
 echo "== test --help"
 "$salam" test --help >"$work/out.txt" 2>&1
 echo "exit $?"

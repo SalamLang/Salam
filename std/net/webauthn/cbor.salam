@@ -1,0 +1,171 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package webauthn
+
+const _CBOR_DEPTH := 8
+const _CBOR_LENGTH_MAX := 0x7FFFFFFF
+
+struct Cbor:
+    pub data: Vector<u8> = Vector {}
+    pub at: int = 0
+    pub end: int = 0
+    pub bad: bool = false
+end
+
+struct Span:
+    pub at: int = 0
+    pub n: int = 0
+    pub found: bool = false
+end
+
+func _cbor(data: Vector<u8>, at: int, n: int): Cbor:
+    ret Cbor { data = data, at = at, end = at + n }
+end
+
+func _cbor_byte(c &: Cbor): int:
+    if c.bad or c.at >= c.end:
+        c.bad = true
+        ret 0
+    end
+    b := c.data.Get(c.at) as int
+    c.at++
+    ret b
+end
+
+func _cbor_size(c &: Cbor, info: int): i64:
+    if info < 24:
+        ret info
+    end
+    if info > 27:
+        c.bad = true
+        ret 0
+    end
+    width := 1 << (info - 24)
+    mut n := 0 as i64
+    repeat width:
+        b := _cbor_byte(c)
+        if n > (_CBOR_LENGTH_MAX as i64):
+            c.bad = true
+            ret 0
+        end
+        n = n * (256 as i64) + (b as i64)
+    end
+    if n > (_CBOR_LENGTH_MAX as i64):
+        c.bad = true
+        ret 0
+    end
+    smallest := info == 24 ? 24 as i64 : (1 as i64) << ((width * 4) as i64)
+    if n < smallest:
+        c.bad = true
+    end
+    ret n
+end
+
+func _cbor_head(c &: Cbor, major: int): i64:
+    b := _cbor_byte(c)
+    if c.bad or b >> 5 != major:
+        c.bad = true
+        ret 0
+    end
+    n := _cbor_size(c, b & 31)
+    ret c.bad ? 0 as i64 : n
+end
+
+func _cbor_span(c &: Cbor, major: int): Span:
+    n := _cbor_head(c, major)
+    if c.bad or n > ((c.end - c.at) as i64):
+        c.bad = true
+        ret Span {}
+    end
+    s := Span { at = c.at, n = n as int, found = true }
+    c.at += n as int
+    ret s
+end
+
+func _cbor_map(c &: Cbor): int:
+    n := _cbor_head(c, 5)
+    if c.bad or n > (((c.end - c.at) / 2) as i64):
+        c.bad = true
+        ret 0
+    end
+    ret n as int
+end
+
+func _cbor_int(c &: Cbor): i64:
+    if c.bad or c.at >= c.end:
+        c.bad = true
+        ret 0
+    end
+    major := (c.data.Get(c.at) as int) >> 5
+    if major != 0 and major != 1:
+        c.bad = true
+        ret 0
+    end
+    n := _cbor_head(c, major)
+    ret major == 0 ? n : (-1 as i64) - n
+end
+
+func _cbor_skip(c &: Cbor, depth: int):
+    if c.bad or depth > _CBOR_DEPTH or c.at >= c.end:
+        c.bad = true
+        ret
+    end
+    b := c.data.Get(c.at) as int
+    major := b >> 5
+    if major == 0 or major == 1:
+        _n := _cbor_int(c)
+        ret
+    end
+    if major == 2 or major == 3:
+        _s := _cbor_span(c, major)
+        ret
+    end
+    if major == 7:
+        info := b & 31
+        c.at++
+        if info >= 20 and info <= 22:
+            ret
+        end
+        if info < 25 or info > 27 or c.end - c.at < (1 << (info - 24)):
+            c.bad = true
+            ret
+        end
+        c.at += 1 << (info - 24)
+        ret
+    end
+    n := _cbor_head(c, major)
+    each_item := major == 5 ? 2 : 1
+    if c.bad or major == 6 or n > (((c.end - c.at) / each_item) as i64):
+        c.bad = true
+        ret
+    end
+    mut left := (n as int) * each_item
+    until left > 0 and not c.bad:
+        _cbor_skip(c, depth + 1)
+        left--
+    end
+end
+
+func _span_is(data: Vector<u8>, s: Span, text: str): bool:
+    if not s.found or s.n != text.Len():
+        ret false
+    end
+    bytes := (text as void*) as u8*
+    repeat s.n in i:
+        if data.Get(s.at + i) != bytes[i]:
+            ret false
+        end
+    end
+    ret true
+end

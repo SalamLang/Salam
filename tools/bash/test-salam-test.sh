@@ -365,3 +365,11 @@ func test_helper_file():
 end
 EOT
 step test inc
+mkdir want
+printf '// EXPECT-CODE: E060\nfunc main:\n    unused := 1\nend\n' >want/code_test.salam
+printf '// EXPECT-EXIT: 2\nfunc main:\n    ret 3\nend\n' >want/exit_test.salam
+step test want
+echo "== test --help"
+"$salam" test --help >"$work/out.txt" 2>&1
+echo "exit $?"
+head -n 1 "$work/out.txt"

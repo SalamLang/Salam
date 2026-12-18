@@ -1,0 +1,467 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package qrcode
+
+import str
+
+@en "Point"
+@fa "نقطه"
+pub struct Point:
+    @en "x"
+    @fa "ایکس"
+    pub x: f64 = 0.0
+    @en "y"
+    @fa "ایگرگ"
+    pub y: f64 = 0.0
+end
+
+@en "Decoded"
+@fa "خوانده‌شده"
+pub struct Decoded:
+    @en "found"
+    @fa "یافت شد"
+    pub found: bool = false
+    @en "text"
+    @fa "متن"
+    pub text: str = ""
+    @en "version"
+    @fa "نسخه"
+    pub version: int = 0
+    @en "level"
+    @fa "سطح"
+    pub level: Level = Level.M
+    @en "mask"
+    @fa "ماسک"
+    pub mask: int = 0
+    @en "corrected"
+    @fa "تصحیح‌شده"
+    pub corrected: int = 0
+    @en "top_left"
+    @fa "بالا چپ"
+    pub top_left: Point = Point {}
+    @en "top_right"
+    @fa "بالا راست"
+    pub top_right: Point = Point {}
+    @en "bottom_right"
+    @fa "پایین راست"
+    pub bottom_right: Point = Point {}
+    @en "bottom_left"
+    @fa "پایین چپ"
+    pub bottom_left: Point = Point {}
+end
+
+struct _Bits:
+    pub data: Vector<int> = Vector {}
+    pub pos: int = 0
+end
+
+func _bits_left(r: _Bits): int:
+    ret r.data.Len() * 8 - r.pos
+end
+
+func _bits_read(r &: _Bits, n: int): int:
+    mut v := 0
+    repeat n:
+        if r.pos < r.data.Len() * 8:
+            bit := (r.data.Get(r.pos >> 3) >> (7 - (r.pos & 7))) & 1
+            v = (v << 1) | bit
+        else:
+            v <<= 1
+        end
+        r.pos++
+    end
+    ret v
+end
+
+func _hamming(a: int, b: int): int:
+    mut x := a ^ b
+    mut n := 0
+    until x != 0:
+        n += x & 1
+        x >>= 1
+    end
+    ret n
+end
+
+func _read_format(g: _Grid): int:
+    s := g.size
+    mut a := 0
+    mut b := 0
+    repeat 6 in i:
+        if _dark(g, 8, i): a |= 1 << i end
+    end
+    if _dark(g, 8, 7): a |= 1 << 6 end
+    if _dark(g, 8, 8): a |= 1 << 7 end
+    if _dark(g, 7, 8): a |= 1 << 8 end
+    repeat 9 to 14 in i:
+        if _dark(g, 14 - i, 8): a |= 1 << i end
+    end
+    repeat 8 in i:
+        if _dark(g, s - 1 - i, 8): b |= 1 << i end
+    end
+    repeat 8 to 14 in i:
+        if _dark(g, 8, s - 15 + i): b |= 1 << i end
+    end
+    mut best := -1
+    mut best_d := 4
+    repeat 4 in lvl:
+        repeat 8 in mask:
+            f := _format_bits(lvl, mask)
+            mut d := _hamming(f, a)
+            db := _hamming(f, b)
+            if db < d: d = db end
+            if d < best_d:
+                best_d = d
+                best = lvl * 8 + mask
+            end
+        end
+    end
+    ret best
+end
+
+func _read_version(g: _Grid): int:
+    s := g.size
+    mut a := 0
+    mut b := 0
+    repeat 18 in i:
+        x := s - 11 + i % 3
+        y := i / 3
+        if _dark(g, x, y): a |= 1 << i end
+        if _dark(g, y, x): b |= 1 << i end
+    end
+    mut best := -1
+    mut best_d := 4
+    repeat 7 to 40 in v:
+        f := _version_bits(v)
+        mut d := _hamming(f, a)
+        db := _hamming(f, b)
+        if db < d: d = db end
+        if d < best_d:
+            best_d = d
+            best = v
+        end
+    end
+    ret best
+end
+
+func _read_codewords(g: _Grid, out &: Vector<int>):
+    s := g.size
+    out.Clear()
+    mut acc := 0
+    mut nbits := 0
+    mut right := s - 1
+    until right >= 1:
+        if right == 6: right = 5 end
+        upward := ((right + 1) & 2) == 0
+        repeat s in vert:
+            y := if upward: s - 1 - vert else: vert end
+            repeat 2 in j:
+                idx := y * s + right - j
+                if g.fn.Get(idx) == (0 as u8):
+                    acc = (acc << 1) | (g.mods.Get(idx) as int)
+                    nbits++
+                    if nbits == 8:
+                        out.Push(acc)
+                        acc = 0
+                        nbits = 0
+                    end
+                end
+            end
+        end
+        right -= 2
+    end
+end
+
+func _deinterleave(g: _GF, raw: Vector<int>, version: int, lvl: int, out &: Vector<int>): int:
+    nb := _num_blocks(lvl, version)
+    ecl := _ecc_per_block(lvl, version)
+    total := _raw_modules(version) / 8
+    short := nb - total % nb
+    short_len := total / nb
+    stride := short_len + 1
+    mut blocks := Vector {} as Vector<int>
+    repeat nb * stride:
+        blocks.Push(0)
+    end
+    mut k := 0
+    repeat stride in i:
+        repeat nb in j:
+            if i != short_len - ecl or j >= short:
+                if k < raw.Len(): blocks.Set(j * stride + i, raw.Get(k)) end
+                k++
+            end
+        end
+    end
+    out.Clear()
+    mut blk := Vector {} as Vector<int>
+    mut work := Vector {} as Vector<int>
+    mut fixed := 0
+    repeat nb in j:
+        mut dlen := short_len - ecl
+        if j >= short: dlen++ end
+        blk.Clear()
+        repeat dlen in i:
+            blk.Push(blocks.Get(j * stride + i))
+        end
+        repeat ecl in i:
+            blk.Push(blocks.Get(j * stride + short_len - ecl + 1 + i))
+        end
+        r := _rs_correct(g, blk, ecl, work)
+        if r < 0:
+            fixed = -1
+            break
+        end
+        fixed += r
+        repeat dlen in i:
+            out.Push(blk.Get(i))
+        end
+    end
+    work.Free()
+    blk.Free()
+    blocks.Free()
+    ret fixed
+end
+
+func _utf8_valid(b: Vector<u8>): bool:
+    n := b.Len()
+    mut i := 0
+    until i < n:
+        c := b.Get(i) as int
+        mut extra := 0
+        if c < 0x80:
+            extra = 0
+        else c >= 0xC2 and c < 0xE0:
+            extra = 1
+        else c >= 0xE0 and c < 0xF0:
+            extra = 2
+        else c >= 0xF0 and c < 0xF5:
+            extra = 3
+        else:
+            ret false
+        end
+        if i + extra >= n and extra > 0: ret false end
+        repeat extra in q:
+            if ((b.Get(i + 1 + q) as int) & 0xC0) != 0x80: ret false end
+        end
+        i += extra + 1
+    end
+    ret true
+end
+
+func _flush_bytes(sb &: str.StringBuilder, b &: Vector<u8>, latin: bool):
+    n := b.Len()
+    if n == 0: ret end
+    if latin or not _utf8_valid(b):
+        repeat n in i:
+            str.BufAppendCp(sb, b.Get(i) as int)
+        end
+    else:
+        mut i := 0
+        until i < n:
+            c := b.Get(i) as int
+            if c < 0x80:
+                str.BufAppendCp(sb, c)
+                i++
+            else c < 0xE0:
+                str.BufAppendCp(sb, ((c & 0x1F) << 6) | ((b.Get(i + 1) as int) & 0x3F))
+                i += 2
+            else c < 0xF0:
+                mid := ((b.Get(i + 1) as int) & 0x3F) << 6
+                str.BufAppendCp(sb, ((c & 0x0F) << 12) | mid | ((b.Get(i + 2) as int) & 0x3F))
+                i += 3
+            else:
+                hi := ((c & 0x07) << 18) | (((b.Get(i + 1) as int) & 0x3F) << 12)
+                mid := ((b.Get(i + 2) as int) & 0x3F) << 6
+                str.BufAppendCp(sb, hi | mid | ((b.Get(i + 3) as int) & 0x3F))
+                i += 4
+            end
+        end
+    end
+    b.Clear()
+end
+
+func _parse_data(data: Vector<int>, version: int, text &: str): bool:
+    mut r := _Bits {}
+    r.data = data.Copy()
+    mut sb := str.NewBuilder()
+    mut bytes := Vector {} as Vector<u8>
+    mut latin := false
+    mut ok := true
+    mut done := false
+    until not done and _bits_left(r) >= 4:
+        mode := _bits_read(r, 4)
+        switch mode:
+            0:
+                done = true
+                break
+            end
+            1:
+                mut n := _bits_read(r, _count_bits(1, version))
+                until n >= 3:
+                    v := _bits_read(r, 10)
+                    if v >= 1000: ok = false end
+                    bytes.Push((48 + v / 100) as u8)
+                    bytes.Push((48 + v / 10 % 10) as u8)
+                    bytes.Push((48 + v % 10) as u8)
+                    n -= 3
+                end
+                if n == 2:
+                    v := _bits_read(r, 7)
+                    if v >= 100: ok = false end
+                    bytes.Push((48 + v / 10) as u8)
+                    bytes.Push((48 + v % 10) as u8)
+                else n == 1:
+                    v := _bits_read(r, 4)
+                    if v >= 10: ok = false end
+                    bytes.Push((48 + v) as u8)
+                end
+                break
+            end
+            2:
+                mut n := _bits_read(r, _count_bits(2, version))
+                until n >= 2:
+                    v := _bits_read(r, 11)
+                    if v >= 2025: ok = false end
+                    bytes.Push(_ALNUM[(v / 45) % 45] as u8)
+                    bytes.Push(_ALNUM[v % 45] as u8)
+                    n -= 2
+                end
+                if n == 1:
+                    v := _bits_read(r, 6)
+                    if v >= 45: ok = false end
+                    bytes.Push(_ALNUM[v % 45] as u8)
+                end
+                break
+            end
+            4:
+                n := _bits_read(r, _count_bits(4, version))
+                if n * 8 > _bits_left(r): ok = false end
+                repeat n:
+                    bytes.Push(_bits_read(r, 8) as u8)
+                end
+                break
+            end
+            7:
+                _flush_bytes(sb, bytes, latin)
+                first := _bits_read(r, 8)
+                mut eci := first
+                if (first & 0x80) == 0:
+                    eci = first
+                else (first & 0xC0) == 0x80:
+                    eci = ((first & 0x3F) << 8) | _bits_read(r, 8)
+                else:
+                    eci = ((first & 0x1F) << 16) | _bits_read(r, 16)
+                end
+                latin = eci == 1 or eci == 3
+                break
+            end
+            8:
+                mut cc := 8
+                if version >= 10: cc = 10 end
+                if version >= 27: cc = 12 end
+                n := _bits_read(r, cc)
+                _flush_bytes(sb, bytes, latin)
+                repeat n:
+                    _kanji := _bits_read(r, 13)
+                    str.BufAppendCp(sb, 0xFFFD)
+                end
+                break
+            end
+            3:
+                _sa := _bits_read(r, 16)
+                break
+            end
+            5:
+                break
+            end
+            9:
+                _app := _bits_read(r, 8)
+                break
+            end
+            else:
+                ok = false
+                done = true
+            end
+        end
+        if not ok: done = true end
+    end
+    _flush_bytes(sb, bytes, latin)
+    bytes.Free()
+    r.data.Free()
+    if ok:
+        text = str.BufStr(sb)
+    end
+    str.BufFree(sb)
+    ret ok
+end
+
+func _decode_grid(g &: _Grid, out &: Decoded): bool:
+    s := g.size
+    if s < 21 or s > 177 or (s - 17) % 4 != 0: ret false end
+    version := (s - 17) / 4
+    if version >= 7:
+        v := _read_version(g)
+        if v < 0: ret false end
+        if v != version: ret false end
+    end
+    fmt := _read_format(g)
+    if fmt < 0: ret false end
+    lvl := fmt / 8
+    mask := fmt % 8
+    mut fnmap := _grid_new(s)
+    _draw_function_patterns(fnmap, version, lvl)
+    g.fn.Free()
+    g.fn = fnmap.fn
+    fnmap.mods.Free()
+    _apply_mask(g, mask)
+    mut raw := Vector {} as Vector<int>
+    _read_codewords(g, raw)
+    _apply_mask(g, mask)
+    mut gf := _gf_new()
+    mut data := Vector {} as Vector<int>
+    fixed := _deinterleave(gf, raw, version, lvl, data)
+    _gf_free(gf)
+    raw.Free()
+    mut ok := fixed >= 0
+    if ok:
+        mut text := ""
+        ok = _parse_data(data, version, text)
+        if ok:
+            out.found = true
+            out.text = text
+            out.version = version
+            out.level = _level_of(lvl)
+            out.mask = mask
+            out.corrected = fixed
+        end
+    end
+    data.Free()
+    ret ok
+end
+
+@en "DecodeCode"
+@fa "خواندن کد"
+pub func DecodeCode(code: Code): Decoded:
+    mut out := Decoded {}
+    s := code.size
+    if s <= 0 or code.modules.Len() != s * s: ret out end
+    mut g := _grid_new(s)
+    repeat s * s in i:
+        g.mods.Set(i, code.modules.Get(i))
+    end
+    _decode_grid(g, out)
+    g.mods.Free()
+    g.fn.Free()
+    ret out
+end

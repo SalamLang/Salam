@@ -101803,6 +101803,14 @@ end
 func _my_store_result(conn: void*): void*:
 ret mysql_store_result(conn)
 end
+func _my_res_mark(res: void*):
+if res == null:
+ret
+end
+end
+func _my_res_overflowed(res: void*): bool:
+ret res == null and false
+end
 func _my_free_result(result: void*):
 mysql_free_result(result)
 end
@@ -101917,6 +101925,7 @@ struct _MyRes:
 pub nfields: int = 0
 pub nrows: i64 = 0
 pub pos: i64 = 0
+pub overflow: bool = false
 pub names: void* = null
 pub types: void* = null
 pub rows: Vector<i64> = Vector {} as Vector<i64>
@@ -102697,6 +102706,17 @@ r := c[0].pending
 c[0].pending = null
 ret r
 end
+func _my_res_mark(res: void*):
+if res != null:
+(res as _MyRes*)[0].overflow = true
+end
+end
+func _my_res_overflowed(res: void*): bool:
+if res == null:
+ret false
+end
+ret (res as _MyRes*)[0].overflow
+end
 func _my_fetch_row(res: void*): void*:
 r := res as _MyRes*
 if r[0].pos >= r[0].nrows:
@@ -103002,8 +103022,20 @@ cell := _cell(Result { handle = this.handle, row = this.row }, col)
 if cell == 0:
 ret 0
 end
-ret _my_int(cell as void* as str)
+ret _my_int(this.handle, cell as void* as str)
 end
+@en "UInt64"
+@fa "طبیعی۶۴"
+pub func UInt64(col: int): u64:
+cell := _cell(Result { handle = this.handle, row = this.row }, col)
+if cell == 0:
+ret 0
+end
+ret _my_uint(this.handle, cell as void* as str)
+end
+@en "Overflowed"
+@fa "سرریز شده"
+pub func Overflowed(): bool: ret _my_res_overflowed(this.handle) end
 @en "Float"
 @fa "عدد اعشار"
 pub func Float(col: int): f64:
@@ -103065,12 +103097,54 @@ d := Database { handle = this.handle }
 ret d.Exec("ROLLBACK")
 end
 end
-func _my_int(s: str): i64:
+func _my_whole(s: str): bool:
+n := s.Len()
+mut i := 0
+if n > 0 and s[0] == '-':
+i = 1
+end
+if i >= n:
+ret false
+end
+until i < n:
+if s[i] < '0' or s[i] > '9':
+ret false
+end
+i++
+end
+ret true
+end
+func _my_int(res: void*, s: str): i64:
 try:
 ret conv.ParseInt(s)
 catch:
+if _my_whole(s):
+_my_res_mark(res)
+if s[0] == '-':
+ret -9223372036854775807 - 1
+end
+ret 9223372036854775807
+end
 ret conv.ParseFloatOr(s, 0.0) as i64
 end
+end
+func _my_uint(res: void*, s: str): u64:
+n := s.Len()
+if n == 0 or s[0] == '-' or not _my_whole(s):
+ret conv.ParseFloatOr(s, 0.0) as u64
+end
+mut v := 0 as u64
+mut i := 0
+until i < n:
+d := ((s[i] as int) - 48) as u64
+if v > ((18446744073709551615 as u64) - d) / (10 as u64):
+_my_res_mark(res)
+ret 18446744073709551615
+end
+v = v * (10 as u64) + d
+i++
+end
+ret v
 end
 func _cell(res: Result, col: int): i64:
 if res.row == null:
@@ -103389,7 +103463,22 @@ if cell == 0:
 ret 0
 end
 s := cell as void* as str
-ret _my_int(s)
+ret _my_int(res.handle, s)
+end
+@en "UInt64"
+@fa "طبیعی۶۴"
+pub func UInt64(res: Result, col: int): u64:
+cell := _cell(res, col)
+if cell == 0:
+ret 0
+end
+s := cell as void* as str
+ret _my_uint(res.handle, s)
+end
+@en "Overflowed"
+@fa "سرریز شده"
+pub func Overflowed(res: Result): bool:
+ret _my_res_overflowed(res.handle)
 end
 @en "Float"
 @fa "عدد اعشار"
@@ -108577,6 +108666,12 @@ if res == null:
 ret
 end
 r := res as _PgResult*
+if r[0].cmd_tuples.Len() > 0:
+mem.Free(r[0].cmd_tuples as void*)
+end
+if r[0].cmd_status.Len() > 0:
+mem.Free(r[0].cmd_status as void*)
+end
 _pq_free_strs(r[0].names)
 _pq_free_strs(r[0].values)
 r[0].types.Free()
@@ -109190,6 +109285,12 @@ tag := _copy_str(p, body, _cstr_len(p, body, body + blen))
 if cur == null or cur[0].status != PGRES_TUPLES_OK:
 _pq_clear(cur as void*)
 cur = _pq_result_new(PGRES_COMMAND_OK)
+end
+if cur[0].cmd_tuples.Len() > 0:
+mem.Free(cur[0].cmd_tuples as void*)
+end
+if cur[0].cmd_status.Len() > 0:
+mem.Free(cur[0].cmd_status as void*)
 end
 cur[0].cmd_tuples = _tag_count(tag)
 cur[0].cmd_status = tag
@@ -114338,37 +114439,84 @@ end
 i++
 end
 end
-func emit_args(sb &: str.StringBuilder, a: Analysis, names: Vector<str>):
-str.BufAppend(sb, "    mut a := sql.NewArgs()\n")
+func numbered(a: Analysis): bool:
+if a.params.Len() == 0:
+ret false
+end
 mut i := 0
 until i < a.params.Len():
 p := a.params.Get(i)
+if p.marker.Len() < 2 or p.marker[0] != '$' or p.ordinal < 1:
+ret false
+end
+i++
+end
+ret true
+end
+func arg_plan(a: Analysis): Vector<int>:
+mut plan := Vector {} as Vector<int>
+if not numbered(a):
+mut i := 0
+until i < a.params.Len():
+plan.Push(i)
+i++
+end
+ret plan
+end
+mut highest := 0
+mut j := 0
+until j < a.params.Len():
+if a.params.Get(j).ordinal > highest:
+highest = a.params.Get(j).ordinal
+end
+j++
+end
+mut want := 1
+until want <= highest:
+mut i := 0
+until i < a.params.Len():
+if a.params.Get(i).ordinal == want:
+plan.Push(i)
+break
+end
+i++
+end
+want++
+end
+ret plan
+end
+func emit_args(sb &: str.StringBuilder, a: Analysis, names: Vector<str>, plan: Vector<int>):
+str.BufAppend(sb, "    mut a := sql.NewArgs()\n")
+str.BufAppend(sb, "    defer sql.FreeArgs(a)\n")
+mut i := 0
+until i < plan.Len():
+p := a.params.Get(plan.Get(i))
 str.BufAppend(sb, "    sql." + adder_of(p.kind) + "(a, " + names.Get(i) + ")\n")
 i++
 end
 end
-func param_list(a: Analysis, names: Vector<str>): str:
+func param_list(a: Analysis, names: Vector<str>, plan: Vector<int>): str:
 mut sb := str.NewBuilder()
 mut i := 0
-until i < a.params.Len():
-str.BufAppend(sb, ", " + names.Get(i) + ": " + plain_type(a.params.Get(i).kind))
+until i < plan.Len():
+str.BufAppend(sb, ", " + names.Get(i) + ": " + plain_type(a.params.Get(plan.Get(i)).kind))
 i++
 end
 out := str.BufStr(sb)
 str.BufFree(sb)
 ret out
 end
-func name_set(a: Analysis, want_results: bool, fallback: str): Vector<str>:
+func name_set(a: Analysis, want_results: bool, fallback: str, plan: Vector<int>): Vector<str>:
 mut taken := Vector {} as Vector<str>
 mut out := Vector {} as Vector<str>
-n := want_results ? a.results.Len() : a.params.Len()
+n := want_results ? a.results.Len() : plan.Len()
 mut i := 0
 until i < n:
 mut raw := ""
 if want_results:
 raw = a.results.Get(i).name
 else:
-raw = a.params.Get(i).column
+raw = a.params.Get(plan.Get(i)).column
 end
 safe := safe_name(raw, fallback, i + 1)
 out.Push(unique_name(taken, safe))
@@ -114520,6 +114668,7 @@ end
 @fa "تولید کد"
 pub func Generate(pkg: str, queries: Vector<Query>, c: Catalog, err &: Report): str:
 mut analyses := Vector {} as Vector<Analysis>
+mut noplan := Vector {} as Vector<int>
 mut i := 0
 until i < queries.Len():
 q := queries.Get(i)
@@ -114539,8 +114688,8 @@ until k < queries.Len():
 q := queries.Get(k)
 a := analyses.Get(k)
 if q.kind == Q_ONE or q.kind == Q_MANY:
-mut fields := name_set(a, true, "col")
-str.BufAppend(sb, "struct " + q.name + "Row:\n")
+mut fields := name_set(a, true, "col", noplan)
+str.BufAppend(sb, "pub struct " + q.name + "Row:\n")
 mut f := 0
 until f < a.results.Len():
 rc := a.results.Get(f)
@@ -114566,9 +114715,15 @@ end
 k++
 end
 if queries.Len() > 0:
-str.BufAppend(sb, "func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str:\n")
+str.BufAppend(sb, "func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str throw:\n")
 str.BufAppend(sb, "    mut rep := sql.Report {}\n")
 str.BufAppend(sb, "    out := sql.Fill(raw, a, sql.DialectNamed(c.Kind()), rep)\n")
+str.BufAppend(sb, "    if rep.errors > 0:\n")
+str.BufAppend(sb, "        mem.Free(out as void*)\n")
+str.BufAppend(sb, "        e := Error.New(ErrorKind.InvalidArgument, rep.items.Get(0).message).OwnMessage()\n")
+str.BufAppend(sb, "        sql.FreeReport(rep)\n")
+str.BufAppend(sb, "        throw e\n")
+str.BufAppend(sb, "    end\n")
 str.BufAppend(sb, "    sql.FreeReport(rep)\n")
 str.BufAppend(sb, "    ret out\n")
 str.BufAppend(sb, "end\n\n")
@@ -114577,61 +114732,60 @@ mut m := 0
 until m < queries.Len():
 q := queries.Get(m)
 a := analyses.Get(m)
-mut pnames := name_set(a, false, "arg")
-mut fields := name_set(a, true, "col")
-plist := param_list(a, pnames)
+plan := arg_plan(a)
+mut pnames := name_set(a, false, "arg", plan)
+mut fields := name_set(a, true, "col", noplan)
+plist := param_list(a, pnames, plan)
 sig := "pub func " + q.name + "(c: dyn db.Connection" + plist
 if q.kind == Q_ONE:
-str.BufAppend(sb, sig + ", ok &: bool): " + q.name + "Row:\n")
+str.BufAppend(sb, sig + ", ok &: bool): " + q.name + "Row throw:\n")
 else q.kind == Q_MANY:
-str.BufAppend(sb, sig + "): Vector<" + q.name + "Row>:\n")
+str.BufAppend(sb, sig + "): Vector<" + q.name + "Row> throw:\n")
 else q.kind == Q_EXECROWS:
-str.BufAppend(sb, sig + "): i64:\n")
+str.BufAppend(sb, sig + "): i64 throw:\n")
 else:
-str.BufAppend(sb, sig + "): bool:\n")
+str.BufAppend(sb, sig + "): bool throw:\n")
 end
 mem.Free(plist as void*)
-emit_args(sb, a, pnames)
-str.BufAppend(sb, "    q := fill_query(c, " + salam_string(q.text) + ", a)\n")
-str.BufAppend(sb, "    sql.FreeArgs(a)\n")
+emit_args(sb, a, pnames, plan)
+str.BufAppend(sb, "    q := try fill_query(c, " + salam_string(q.text) + ", a)\n")
+str.BufAppend(sb, "    defer mem.Free(q as void*)\n")
 if q.kind == Q_ONE:
 str.BufAppend(sb, "    mut out := " + q.name + "Row {}\n")
 str.BufAppend(sb, "    ok = false\n")
 str.BufAppend(sb, "    r := c.Query(q)\n")
-str.BufAppend(sb, "    if r.Ok():\n")
-str.BufAppend(sb, "        if r.Next():\n")
-emit_reads(sb, a, fields, "            ")
-str.BufAppend(sb, "            ok = true\n")
-str.BufAppend(sb, "        end\n")
-str.BufAppend(sb, "        r.Close()\n")
+str.BufAppend(sb, "    if not r.Ok():\n")
+str.BufAppend(sb, "        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()\n")
 str.BufAppend(sb, "    end\n")
-str.BufAppend(sb, "    mem.Free(q as void*)\n")
+str.BufAppend(sb, "    if r.Next():\n")
+emit_reads(sb, a, fields, "        ")
+str.BufAppend(sb, "        ok = true\n")
+str.BufAppend(sb, "    end\n")
+str.BufAppend(sb, "    r.Close()\n")
 str.BufAppend(sb, "    ret out\n")
 else q.kind == Q_MANY:
 str.BufAppend(sb, "    mut rows := Vector {} as Vector<" + q.name + "Row>\n")
 str.BufAppend(sb, "    r := c.Query(q)\n")
-str.BufAppend(sb, "    if r.Ok():\n")
-str.BufAppend(sb, "        until r.Next():\n")
-str.BufAppend(sb, "            mut out := " + q.name + "Row {}\n")
-emit_reads(sb, a, fields, "            ")
-str.BufAppend(sb, "            rows.Push(out)\n")
-str.BufAppend(sb, "        end\n")
-str.BufAppend(sb, "        r.Close()\n")
+str.BufAppend(sb, "    if not r.Ok():\n")
+str.BufAppend(sb, "        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()\n")
 str.BufAppend(sb, "    end\n")
-str.BufAppend(sb, "    mem.Free(q as void*)\n")
+str.BufAppend(sb, "    until r.Next():\n")
+str.BufAppend(sb, "        mut out := " + q.name + "Row {}\n")
+emit_reads(sb, a, fields, "        ")
+str.BufAppend(sb, "        rows.Push(out)\n")
+str.BufAppend(sb, "    end\n")
+str.BufAppend(sb, "    r.Close()\n")
 str.BufAppend(sb, "    ret rows\n")
 else q.kind == Q_EXECROWS:
-str.BufAppend(sb, "    rc := c.Exec(q)\n")
-str.BufAppend(sb, "    mut n := 0 as i64\n")
-str.BufAppend(sb, "    if rc == 0:\n")
-str.BufAppend(sb, "        n = c.Changes()\n")
+str.BufAppend(sb, "    if c.Exec(q) != 0:\n")
+str.BufAppend(sb, "        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()\n")
 str.BufAppend(sb, "    end\n")
-str.BufAppend(sb, "    mem.Free(q as void*)\n")
-str.BufAppend(sb, "    ret n\n")
+str.BufAppend(sb, "    ret c.Changes()\n")
 else:
-str.BufAppend(sb, "    done := c.Exec(q) == 0\n")
-str.BufAppend(sb, "    mem.Free(q as void*)\n")
-str.BufAppend(sb, "    ret done\n")
+str.BufAppend(sb, "    if c.Exec(q) != 0:\n")
+str.BufAppend(sb, "        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()\n")
+str.BufAppend(sb, "    end\n")
+str.BufAppend(sb, "    ret true\n")
 end
 str.BufAppend(sb, "end\n")
 if m + 1 < queries.Len():
@@ -114639,6 +114793,7 @@ str.BufAppend(sb, "\n")
 end
 free_names(pnames)
 free_names(fields)
+plan.Free()
 m++
 end
 out := str.BufStr(sb)
@@ -114650,6 +114805,7 @@ FreeAnalysis(a)
 z++
 end
 analyses.Free()
+noplan.Free()
 ret out
 end
 package sql
@@ -128235,6 +128391,485 @@ end
 wanted := ms > 0 and (strong > 0.0 or weak > 0.0)
 _xi_quiet.Set(i, wanted ? time.MonoMillis() + (ms as i64) : 0 as i64)
 ret wanted ? _xi_motors(i, strong, weak) : _xi_motors(i, 0.0, 0.0)
+end
+end
+@en "launcher"
+@fa "راه انداز"
+package launcher
+import conv
+import device.files
+import gui.device
+import mem
+import str
+const _MAX_TITLE := 1000
+const _MAX_TEXT := 100000
+const _MAX_LINK := 4000
+const _MAX_FILES := 20
+mut _share_hook := (): ret end
+mut _share_hook_set := false
+mut _shortcut_hook := (_link: str): ret end
+mut _shortcut_hook_set := false
+mut _listening := false
+mut _share_told := 0
+mut _shortcut_told := 0
+mut _own_count := 0
+mut _own_at := 0
+mut _own_share := ""
+@en "Share"
+@fa "هم‌رسانی"
+pub struct Share:
+@en "title"
+@fa "عنوان"
+pub title: str = ""
+@en "text"
+@fa "متن"
+pub text: str = ""
+@en "link"
+@fa "پیوند"
+pub link: str = ""
+@en "files"
+@fa "پرونده ها"
+pub files: Vector<files.PickedFile> = Vector {}
+@en "skipped"
+@fa "کنار گذاشته"
+pub skipped: int = 0
+end
+func _byte(s: str, i: int): int:
+ret (s[i] as u8) as int
+end
+func _cut(s: str, most: int): int:
+if s.Len() <= most:
+ret s.Len()
+end
+mut at := most
+until at > 0 and _byte(s, at) & 0xC0 == 0x80:
+at--
+end
+ret at
+end
+func _clean(s: str, most: int, lines: bool): str:
+mut b := str.NewBuilder()
+n := _cut(s, most)
+repeat n in i:
+c := _byte(s, i)
+if c >= 32 and c != 127:
+str.BufAppendChar(b, c)
+else c == 13 and i + 1 < n and _byte(s, i + 1) == 10:
+continue
+else c >= 9 and c <= 13:
+str.BufAppendChar(b, not lines ? 32 : (c == 9 ? 9 : 10))
+end
+end
+out := str.BufStr(b)
+str.BufFree(b)
+ret out
+end
+func _word(c: int): bool:
+ret (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+end
+func _host_at(s: str, start: int): int:
+n := s.Len()
+mut at := start
+each want in ["h", "t", "t", "p"]:
+if at >= n or (_byte(s, at) | 32) != _byte(want, 0):
+ret -1
+end
+at++
+end
+if at < n and (_byte(s, at) | 32) == 115:
+at++
+end
+if at + 3 >= n or s[at] != ':' or s[at + 1] != '/' or s[at + 2] != '/':
+ret -1
+end
+c := _byte(s, at + 3)
+ret _word(c) or c >= 128 or c == 91 ? at + 3 : -1
+end
+func _link_stop(s: str, start: int): int:
+mut last := s.Len()
+if last > start + _MAX_LINK + 1:
+last = start + _MAX_LINK + 1
+end
+mut at := start
+until at < last:
+c := _byte(s, at)
+if c <= 32 or c == 127 or c == 34 or c == 60 or c == 62 or c == 92 or c == 96:
+ret at
+end
+next := at + 1 < s.Len() ? _byte(s, at + 1) : 0
+if c == 0xE2 and (next == 0x80 or next == 0x81):
+ret at
+end
+if (c == 0xC2 and (next == 0xAB or next == 0xBB or next == 0xA0)) or (c == 0xD8 and (next == 0x8C or next == 0x9B or next == 0x9F)):
+ret at
+end
+at++
+end
+ret at
+end
+func _link_trim(s: str, start: int, stop: int): int:
+mut round := 0
+mut square := 0
+repeat stop - start in i:
+c := _byte(s, start + i)
+round += c == 40 ? 1 : (c == 41 ? -1 : 0)
+square += c == 91 ? 1 : (c == 93 ? -1 : 0)
+end
+mut at := stop
+until at > start:
+c := _byte(s, at - 1)
+if c == 41 and round < 0:
+round++
+else c == 93 and square < 0:
+square++
+else not (c == 46 or c == 44 or c == 58 or c == 59 or c == 33 or c == 63 or c == 39 or c == 125):
+ret at
+end
+at--
+end
+ret at
+end
+func _link_of(url: str, text: str): str:
+bare := str.Trim(url)
+defer mem.Free(bare as void*)
+if _host_at(bare, 0) >= 0 and bare.Len() <= _MAX_LINK and _link_stop(bare, 0) == bare.Len():
+ret str.Clone(bare)
+end
+found := FindLink(bare)
+if found.Len() > 0:
+ret found
+end
+mem.Free(found as void*)
+ret FindLink(text)
+end
+func _kind_of(mime: str): str:
+bare := _clean(mime, 127, false)
+kind := str.Lower(bare)
+mem.Free(bare as void*)
+if str.IndexOf(kind, "/") > 0 and str.IndexOf(kind, " ") < 0:
+ret kind
+end
+mem.Free(kind as void*)
+ret str.Clone("application/octet-stream")
+end
+func _file_of(record: str, out &: Share):
+fields := record.Split("\x1f")
+defer fields.FreeAll()
+if fields.Len() != 4 or fields[0].Len() == 0:
+ret
+end
+if out.files.Len() >= _MAX_FILES:
+out.skipped++
+ret
+end
+size := conv.ParseIntOr(fields[3], 0)
+out.files.Push(files.PickedFile {
+path = str.Clone(fields[0]),
+name = files.SafeName(fields[1]),
+mime = _kind_of(fields[2]),
+size = size > 0 ? size : 0
+})
+end
+func _share_of(record: str): Share:
+mut out := Share {}
+records := record.Split("\x1e")
+defer records.FreeAll()
+repeat records.Len() in i:
+if i > 0:
+_file_of(records[i], out)
+continue
+end
+head := records[0].Split("\x1f")
+if head.Len() == 4:
+out.title = _clean(head[0], _MAX_TITLE, false)
+out.text = _clean(head[1], _MAX_TEXT, true)
+out.link = _link_of(head[2], head[1])
+out.skipped = conv.ParseIntOr(head[3], 0) as int
+end
+head.FreeAll()
+end
+ret out
+end
+func _own(): bool:
+ret _own_share.Len() > 0 and _own_at == _os_share_count()
+end
+func _record(): str:
+ret _own() ? str.Clone(_own_share) : _os_share()
+end
+func _count(): int:
+ret _own_count + _os_share_count()
+end
+func _tell():
+n := _count()
+if _share_hook_set and n != _share_told and HasShare():
+_share_told = n
+_share_hook()
+end
+m := _os_shortcut_count()
+if _shortcut_hook_set and m != _shortcut_told:
+_shortcut_told = m
+_shortcut_hook(_os_shortcut())
+end
+end
+func _listen():
+if not _listening:
+_listening = true
+device.Listen((): _tell() end)
+_heard := _os_listen()
+end
+end
+func _plain(b &: str.StringBuilder, s: str, last: str):
+repeat s.Len() in i:
+c := _byte(s, i)
+if c != 30 and c != 31:
+str.BufAppendChar(b, c)
+end
+end
+str.BufAppend(b, last)
+end
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+ret _os_receives() or _os_has_badge() or _os_has_shortcuts()
+end
+@en "CanReceive"
+@fa "می تواند دریافت کند"
+pub func CanReceive(): bool:
+ret _os_receives()
+end
+@en "HasBadge"
+@fa "نشان دارد"
+pub func HasBadge(): bool:
+ret _os_has_badge()
+end
+@en "HasShortcuts"
+@fa "میانبر دارد"
+pub func HasShortcuts(): bool:
+ret _os_has_shortcuts()
+end
+@en "FindLink"
+@fa "یافتن پیوند"
+pub func FindLink(text: str): str:
+mut i := 0
+until i < text.Len():
+c := _byte(text, i)
+if (c == 104 or c == 72) and (i == 0 or not _word(_byte(text, i - 1))):
+host := _host_at(text, i)
+if host >= 0:
+end_at := _link_stop(text, i)
+stop := _link_trim(text, i, end_at)
+if stop > host and stop - i <= _MAX_LINK:
+ret text.Substr(i, stop - i)
+end
+i = end_at
+end
+end
+i++
+end
+ret str.Clone("")
+end
+@en "HasShare"
+@fa "هم رسانی دارد"
+pub func HasShare(): bool:
+ret _own() or _os_has_share()
+end
+@en "Received"
+@fa "دریافت شده"
+pub func Received(): Share:
+record := _record()
+out := _share_of(record)
+mem.Free(record as void*)
+ret out
+end
+@en "OnShare"
+@fa "هنگام هم رسانی"
+pub func OnShare(hook: func ()):
+_share_hook = hook
+_share_hook_set = true
+_share_told = 0
+_listen()
+_tell()
+end
+@en "ClearShare"
+@fa "پاک کردن هم رسانی"
+pub func ClearShare():
+if _own_share.Len() > 0:
+mem.Free(_own_share as void*)
+_own_share = ""
+end
+_freed := _os_clear_share()
+end
+@en "Simulate"
+@fa "شبیه سازی هم رسانی"
+pub func Simulate(share: Share):
+mut b := str.NewBuilder()
+_plain(b, share.title, "\x1f")
+_plain(b, share.text, "\x1f")
+_plain(b, share.link, "\x1f")
+str.BufAppendInt(b, share.skipped as i64)
+each f in share.files:
+str.BufAppend(b, "\x1e")
+_plain(b, f.path, "\x1f")
+_plain(b, f.name, "\x1f")
+_plain(b, f.mime, "\x1f")
+str.BufAppendInt(b, f.size)
+end
+ClearShare()
+_own_share = str.BufStr(b)
+str.BufFree(b)
+_own_at = _os_share_count()
+_own_count++
+_tell()
+end
+@en "LastShortcut"
+@fa "آخرین میانبر"
+pub func LastShortcut(): str:
+ret _os_shortcut()
+end
+@en "OnShortcut"
+@fa "هنگام میانبر"
+pub func OnShortcut(hook: func (str)):
+_shortcut_hook = hook
+_shortcut_hook_set = true
+_listen()
+_tell()
+end
+@en "SetBadge"
+@fa "گذاشتن نشان"
+pub func SetBadge(count: int): bool:
+if count < 0 or not _os_has_badge():
+ret false
+end
+ret _os_badge(count)
+end
+@en "ClearBadge"
+@fa "پاک کردن نشان"
+pub func ClearBadge(): bool:
+ret _os_has_badge() and _os_badge(0)
+end
+package launcher
+if not defined(SALAM_JS):
+func _os_receives(): bool:
+ret false
+end
+func _os_has_badge(): bool:
+ret false
+end
+func _os_has_shortcuts(): bool:
+ret false
+end
+func _os_listen(): bool:
+ret false
+end
+func _os_share_count(): int:
+ret 0
+end
+func _os_has_share(): bool:
+ret false
+end
+func _os_share(): str:
+ret str.Clone("")
+end
+func _os_clear_share(): bool:
+ret false
+end
+func _os_shortcut_count(): int:
+ret 0
+end
+func _os_shortcut(): str:
+ret str.Clone("")
+end
+func _os_badge(_shown: int): bool:
+ret false
+end
+end
+package launcher
+if defined(SALAM_JS):
+import dom
+extern:
+func salam_js_call(obj: i64, method: str, ...): i64
+func salam_js_invoke(fn: i64, ...): i64
+func salam_js_is_nullish(value: i64): bool
+func salam_js_to_str(value: i64): str
+end
+func _web_box(): i64:
+box := dom.Global("__salam_launch")
+ret salam_js_is_nullish(box) ? 0 as i64 : box
+end
+func _web_flag(name: str): bool:
+box := _web_box()
+ret box != 0 and dom.GetBool(box, name)
+end
+func _web_count(name: str): int:
+box := _web_box()
+ret box == 0 ? 0 : dom.GetNum(box, name) as int
+end
+func _web_bound(hook: func (i64)): i64:
+binder := dom.Global("__salam_bind")
+if salam_js_is_nullish(binder):
+ret salam_js_invoke(dom.Global("Object"), hook)
+end
+ret salam_js_invoke(binder, hook)
+end
+func _web_wake():
+_tell()
+win := dom.Window()
+if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+_r := dom.Call0(win, "__salam_invalidate")
+end
+end
+func _os_receives(): bool:
+ret _web_flag("receives")
+end
+func _os_has_badge(): bool:
+nav := dom.Global("navigator")
+ret not salam_js_is_nullish(nav) and not salam_js_is_nullish(dom.GetProp(nav, "setAppBadge"))
+end
+func _os_has_shortcuts(): bool:
+ret _web_flag("shortcuts")
+end
+func _os_listen(): bool:
+win := dom.Global("window")
+if salam_js_is_nullish(win):
+ret false
+end
+_r := salam_js_call(
+win, "addEventListener", "salam-launch", _web_bound((_event: i64): _web_wake() end)
+)
+ret true
+end
+func _os_share_count(): int:
+ret _web_count("shares")
+end
+func _os_has_share(): bool:
+box := _web_box()
+ret box != 0 and not salam_js_is_nullish(dom.GetProp(box, "share"))
+end
+func _os_share(): str:
+box := _web_box()
+ret box == 0 ? str.Clone("") : salam_js_to_str(salam_js_call(box, "record"))
+end
+func _os_clear_share(): bool:
+box := _web_box()
+if box == 0:
+ret false
+end
+_r := salam_js_call(box, "clear")
+ret true
+end
+func _os_shortcut_count(): int:
+ret _web_count("opened")
+end
+func _os_shortcut(): str:
+box := _web_box()
+ret box == 0 ? str.Clone("") : dom.GetStr(box, "shortcut")
+end
+func _os_badge(count: int): bool:
+asked := salam_js_call(dom.Global("navigator"), "setAppBadge", count)
+if not salam_js_is_nullish(asked):
+_r := salam_js_call(asked, "then", _web_bound((_v: i64): ret end), _web_bound((_e: i64): ret end))
+end
+ret true
 end
 end
 package mediasession
@@ -442309,6 +442944,9 @@ ErrorKind.Unsupported: 501 end
 else: 500 end
 end
 end
+func _server_kind(kind: ErrorKind): bool:
+ret kind == ErrorKind.Unavailable or kind == ErrorKind.Internal or kind == ErrorKind.Timeout
+end
 func _code_of_kind(kind: ErrorKind): str:
 ret match kind:
 ErrorKind.NotFound: "not_found" end
@@ -442469,9 +443107,11 @@ fp.params = params
 kp := _key_path(f.field)
 fmt := _param_of(names, vals, "format")
 deflang := _cfg.i18n.default
-mut tpl := _field_template(c, c.lang, f, kp, fmt, c.lang == deflang)
+mut named := f
+if named.type_name.Len() == 0: named.type_name = _param_of(names, vals, "type") end
+mut tpl := _field_template(c, c.lang, named, kp, fmt, c.lang == deflang)
 if tpl.Len() == 0 and c.lang != deflang:
-tpl = _field_template(c, deflang, f, kp, fmt, true)
+tpl = _field_template(c, deflang, named, kp, fmt, true)
 end
 if tpl.Len() == 0: tpl = _builtin(c.lang, "invalid") end
 if tpl.Len() == 0: tpl = _en("invalid") end
@@ -442722,7 +443362,7 @@ fields.Push(_field_problem(c, f))
 end
 p.message = _count_text(c, fields.Len())
 p.fields = fields
-else from_guard:
+else from_guard and not _server_kind(e.kind):
 if e.kind == ErrorKind.PermissionDenied:
 p.status = 403
 p.code = "forbidden"
@@ -445210,7 +445850,7 @@ else _raw_is(s, t, te, "integer"):
 nd.kind = _K_INT
 f := _find(s, n, p, "format")
 if f >= 0 and _raw_is(s, f, _str_end(s, n, f), "int64"): nd.wide = true end
-if _num_is(s, n, _find(s, n, p, "minimum"), "0"): nd.unsigned = true end
+if _num_is(s, n, _find(s, n, p, "minimum"), "0") and _find(s, n, p, "maximum") < 0: nd.unsigned = true end
 else _raw_is(s, t, te, "number"):
 nd.kind = _K_NUM
 else _raw_is(s, t, te, "boolean"):
@@ -449333,9 +449973,21 @@ end
 @en "Call"
 @fa "تماس"
 pub func Call(method: str, path: str, body: str, lang: str): CallResult:
+mut none := Vector {} as Vector<str>
+defer none.Free()
+ret CallWith(method, path, body, lang, none)
+end
+@en "CallWith"
+@fa "تماس با سرصفحه"
+pub func CallWith(method: str, path: str, body: str, lang: str, headers: Vector<str>): CallResult:
 mut r := _new_result()
 h := http.NewLocal(str.Upper(method), path, body)
 if lang.Len() > 0: http.LocalHeader(h, "Accept-Language", lang) end
+mut k := 0
+until k + 1 < headers.Len():
+http.LocalHeader(h, headers.Get(k), headers.Get(k + 1))
+k += 2
+end
 if body.Len() > 0: http.LocalHeader(h, "Content-Type", "application/json") end
 if _test_router_set:
 http.DispatchLocal(_test_router, h)
@@ -449361,6 +450013,13 @@ end
 @en "CallRpc"
 @fa "تماس آر پی سی"
 pub func CallRpc(method: str, params: str, lang: str): CallResult:
+mut none := Vector {} as Vector<str>
+defer none.Free()
+ret CallRpcWith(method, params, lang, none)
+end
+@en "CallRpcWith"
+@fa "تماس آر پی سی با سرصفحه"
+pub func CallRpcWith(method: str, params: str, lang: str, headers: Vector<str>): CallResult:
 mut r := _new_result()
 mut names := Vector {} as Vector<str>
 defer names.Free()
@@ -449369,6 +450028,12 @@ defer vals.Free()
 if lang.Len() > 0:
 names.Push("Accept-Language")
 vals.Push(lang)
+end
+mut k := 0
+until k + 1 < headers.Len():
+names.Push(headers.Get(k))
+vals.Push(headers.Get(k + 1))
+k += 2
 end
 fn := _rpc_fn(method)
 mut rp := _rpc_new("jsonrpc")
@@ -472239,6 +472904,19 @@ func _pg_byte(s: str, i: int): int:
 p := (s as void*) as u8*
 ret p[i] as int
 end
+func _pg_data_image(t: str): bool:
+kinds := ["png", "jpeg", "gif", "webp", "avif"]
+each k in kinds:
+p := "data:image/" + k
+if str.StartsWith(t, p) and t.Len() > p.Len():
+c := _pg_byte(t, p.Len())
+if c == 59 or c == 44:
+ret true
+end
+end
+end
+ret false
+end
 func _pg_style_hash(text: str): str:
 mut h := 2166136261 as u64
 n := str.ByteLen(text)
@@ -473072,7 +473750,7 @@ t := str.Lower(joined)
 mem.Free(joined as void*)
 bad := str.StartsWith(
 t, "javascript:"
-) or str.StartsWith(t, "vbscript:") or str.StartsWith(t, "data:")
+) or str.StartsWith(t, "vbscript:") or (str.StartsWith(t, "data:") and not _pg_data_image(t))
 mem.Free(t as void*)
 if bad:
 ret str.Clone("#")

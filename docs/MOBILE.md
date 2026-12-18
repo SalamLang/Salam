@@ -301,7 +301,7 @@ A system function that is missing from the stubs stops the build with its name. 
 An iPhone only runs an app signed with a certificate from Apple, so this part needs an account in
 the paid Apple Developer Program: Apple's site gives certificates to its members only.
 
-1. Make a key and a certificate request: `salam build --platform=ios --new-key keys --name "Your Name"`
+1. Make a key and a certificate request: `salam build --platform=ios -- --new-key keys --name "Your Name"`
    writes `keys/key.pem` and `keys/request.certSigningRequest`. Keep the key private.
 2. On <https://developer.apple.com/account/resources>, upload the request under Certificates (iOS App
    Development for your own phones) and download the `.cer` file.

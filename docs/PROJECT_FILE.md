@@ -60,17 +60,17 @@ hides the files in IndexedDB but does not delete them.
 and the service worker `sw.js` next to the page. The name, icon, description,
 orientation and category come from `[app]`.
 
-| key                | meaning                                                                                |
-| ------------------ | -------------------------------------------------------------------------------------- |
-| `pwa`              | `true` writes the manifest and the worker, `false` removes them from browsers          |
-| `short_name`       | the name under the icon; the app name by default                                       |
-| `theme_color`      | the color of the window frame                                                          |
-| `background_color` | the color shown while the app starts; `splash_color` of `[app]` by default             |
-| `display`          | `standalone` (the default), `fullscreen`, `minimal-ui` or `browser`                    |
-| `shortcuts`        | a table of names and paths for the menu of the icon                                    |
-| `share_target`     | the path that receives a shared `title`, `text` and `url` as query parameters          |
-| `precache`         | more files or folders of the output to save for offline use                            |
-| `offline`          | a path to show when a page that was not saved is opened offline                        |
+| key                | meaning                                                                       |
+| ------------------ | ----------------------------------------------------------------------------- |
+| `pwa`              | `true` writes the manifest and the worker, `false` removes them from browsers |
+| `short_name`       | the name under the icon; the app name by default                              |
+| `theme_color`      | the color of the window frame                                                 |
+| `background_color` | the color shown while the app starts; `splash_color` of `[app]` by default    |
+| `display`          | `standalone` (the default), `fullscreen`, `minimal-ui` or `browser`           |
+| `shortcuts`        | a table of names and paths for the menu of the icon                           |
+| `share_target`     | the path that receives a shared `title`, `text` and `url` as query parameters |
+| `precache`         | more files or folders of the output to save for offline use                   |
+| `offline`          | a path to show when a page that was not saved is opened offline               |
 
 The worker saves the pages, scripts and styles of the build. With a connection
 every page still comes from the network, so a visitor never gets an old page

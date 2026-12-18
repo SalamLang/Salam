@@ -188,9 +188,11 @@ async function installable(browser, site) {
   site.dir = "off";
   await page.reload();
   await page.evaluate(() =>
-    navigator.serviceWorker.getRegistrations().then((all) =>
-      Promise.all(all.map((one) => one.update().catch(() => {}))),
-    ),
+    navigator.serviceWorker
+      .getRegistrations()
+      .then((all) =>
+        Promise.all(all.map((one) => one.update().catch(() => {}))),
+      ),
   );
   let left = "";
   for (let i = 0; i < 50; i++) {
@@ -237,8 +239,7 @@ const record = (page) =>
     (key) =>
       new Promise((done) => {
         const open = indexedDB.open("salam-fs", 1);
-        open.onupgradeneeded = () =>
-          open.result.createObjectStore("files");
+        open.onupgradeneeded = () => open.result.createObjectStore("files");
         open.onsuccess = () => {
           const get = open.result
             .transaction("files")
@@ -270,10 +271,7 @@ async function storage(browser, site) {
   const context = await browser.newContext({ serviceWorkers: "block" });
   let page = await context.newPage();
   await page.goto(site.base + "/icon-that-is-not-there.png");
-  await page.evaluate(
-    (n) => localStorage.setItem(n, "x".repeat(300000)),
-    FILE,
-  );
+  await page.evaluate((n) => localStorage.setItem(n, "x".repeat(300000)), FILE);
   await page.goto(site.base + "/");
   check(
     "a file an older build saved is still there",
@@ -318,9 +316,8 @@ async function storage(browser, site) {
   await other.waitForTimeout(200);
   check(
     "and the next big one",
-    (
-      (await other.evaluate((n) => window.__salam_store.getItem(n), FILE)) || ""
-    ).length === 600000,
+    ((await other.evaluate((n) => window.__salam_store.getItem(n), FILE)) || "")
+      .length === 600000,
   );
   await other.close();
 
@@ -360,16 +357,13 @@ async function storage(browser, site) {
   page = await context.newPage();
   await page.goto(site.base + "/");
   check("and it is back later", await until(page, "line", "600000"));
-  const gone = await page.evaluate(
-    (name) => {
-      const store = window.__salam_store;
-      store.removeItem(name);
-      return new Promise((done) =>
-        store.flush((good) => done(good + " " + store.getItem(name))),
-      );
-    },
-    FILE,
-  );
+  const gone = await page.evaluate((name) => {
+    const store = window.__salam_store;
+    store.removeItem(name);
+    return new Promise((done) =>
+      store.flush((good) => done(good + " " + store.getItem(name))),
+    );
+  }, FILE);
   check("a removed file is gone", gone === "true null", gone);
   await page.reload();
   check("also after a reload", await until(page, "line", "none"));
@@ -378,7 +372,10 @@ async function storage(browser, site) {
   await page.evaluate(fill);
   await page.goto(site.base + "/");
   await page.click("#small");
-  check("a full localStorage is no limit", await until(page, "line", "5 saved"));
+  check(
+    "a full localStorage is no limit",
+    await until(page, "line", "5 saved"),
+  );
   await page.click("#flush");
   await until(page, "kept", "kept");
   await page.reload();

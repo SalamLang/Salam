@@ -20,16 +20,6 @@ static jclass location_class(JNIEnv *env)
     return location_cls;
 }
 
-/* A full event queue refuses the event; then the next reading posts again. */
-static void location_tell(int kind, int *posted)
-{
-    if (!salam_host_device_changed(kind)) {
-        pthread_mutex_lock(&location_mu);
-        *posted = 0;
-        pthread_mutex_unlock(&location_mu);
-    }
-}
-
 /* kind 0: ()Z, 1: (ID)Z with gen, d, 2: (IIDI)Z with gen, i, d, j */
 static int location_call(const char *name, int kind, int gen, int i, double d, int j)
 {
@@ -164,7 +154,7 @@ JNIEXPORT void JNICALL Java_ir_salamlang_host_LocationWatch_nativeFix(JNIEnv *en
     location_posted = 1;
     pthread_mutex_unlock(&location_mu);
     if (post) {
-        location_tell(130, &location_posted);
+        salam_host_device_changed(130);
     }
 }
 
@@ -217,6 +207,6 @@ JNIEXPORT void JNICALL Java_ir_salamlang_host_LocationWatch_nativeHeading(JNIEnv
     location_heading_posted = 1;
     pthread_mutex_unlock(&location_mu);
     if (post) {
-        location_tell(132, &location_heading_posted);
+        salam_host_device_changed(132);
     }
 }

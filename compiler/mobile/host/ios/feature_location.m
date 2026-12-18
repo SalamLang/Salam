@@ -13,16 +13,6 @@ static int location_heading_gen;
 static int location_heading_posted;
 static double location_heading_val[5];
 
-/* A full event queue refuses the event; then the next reading posts again. */
-static void location_tell(int kind, int *posted)
-{
-    if (!salam_host_post(SALAM_EV_DEVICE, kind, 0, 0, 0, 0, NULL)) {
-        pthread_mutex_lock(&location_mu);
-        *posted = 0;
-        pthread_mutex_unlock(&location_mu);
-    }
-}
-
 @interface SalamLocationWatch : NSObject <CLLocationManagerDelegate>
 @property(strong, nonatomic) CLLocationManager *manager;
 @property(assign, nonatomic) BOOL updating;
@@ -87,7 +77,7 @@ static SalamLocationWatch *location_watch;
     }
     pthread_mutex_unlock(&location_mu);
     if (post) {
-        location_tell(130, &location_posted);
+        salam_host_post(SALAM_EV_DEVICE, 130, 0, 0, 0, 0, NULL);
     }
 }
 
@@ -109,7 +99,7 @@ static SalamLocationWatch *location_watch;
     }
     pthread_mutex_unlock(&location_mu);
     if (post) {
-        location_tell(132, &location_heading_posted);
+        salam_host_post(SALAM_EV_DEVICE, 132, 0, 0, 0, 0, NULL);
     }
 }
 

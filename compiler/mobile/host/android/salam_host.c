@@ -480,9 +480,9 @@ char *salam_jni_utf8(JNIEnv *env, jstring s)
     return utf8_from_jstring(env, s);
 }
 
-int salam_host_device_changed(int kind)
+void salam_host_device_changed(int kind)
 {
-    return salam_host_post(SALAM_EV_DEVICE, kind, 0, 0, 0, 0, NULL);
+    salam_host_post(SALAM_EV_DEVICE, kind, 0, 0, 0, 0, NULL);
 }
 
 static int call_bool_string(jmethodID mid, const char *s)

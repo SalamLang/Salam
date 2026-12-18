@@ -16,7 +16,7 @@ enum {
     SALAM_EV_DEVICE = 10
 };
 
-int salam_host_post(double kind, double a, double b, double c, double d, double e, const char *text);
+void salam_host_post(double kind, double a, double b, double c, double d, double e, const char *text);
 void salam_host_set_surface(int w, int h, double density);
 
 int salam_host_poll(double *out);

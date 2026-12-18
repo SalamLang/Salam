@@ -1,0 +1,377 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package testing
+
+import conv
+import io
+import mem
+import os
+import str
+import time
+
+const _F_MAX_LEN := 4096
+const _F_DEFAULT_NS := 10000000000 as i64
+const _F_TOKENS := "0\x1f1\x1f-1\x1f255\x1f256\x1f65535\x1f2147483647\x1f-2147483648\x1f9223372036854775807\x1f-9223372036854775808\x1f1e308\x1f-0.0\x1fNaN\x1f\n\x1f\r\n\x1f\t\x1f \x1f\"\x1f'\x1f\\\x1f/\x1f{\x1f}\x1f[\x1f]\x1f(\x1f)\x1f<\x1f>\x1f:\x1f,\x1f.\x1f%s\x1f%d\x1f${\x1ftrue\x1fnull\x1f\u200c\x1f\u200f\x1f۰\x1f۹\x1f٫\x1fی\x1fي\x1fك\x1f😀"
+
+mut _ftokens := Vector {} as Vector<str>
+
+func fuzz_hex8(h: i64): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    mut v := h
+    mut digits := Vector {} as Vector<int>
+    defer digits.Free()
+    repeat 8:
+        digits.Push((v % 16) as int)
+        v /= 16
+    end
+    repeat 8 in i:
+        d := digits.Get(7 - i)
+        str.BufAppendChar(b, d < 10 ? 48 + d : 87 + d)
+    end
+    ret str.BufStr(b)
+end
+
+func fuzz_hash(s: str): str:
+    mut a := 0 as i64
+    mut b := 7 as i64
+    repeat str.Len(s) in i:
+        c := (s[i] as int & 255) as i64
+        a = (a * 131 + c) % 2147483647
+        b = (b * 257 + c + 1) % 2147483629
+    end
+    left := fuzz_hex8(a)
+    right := fuzz_hex8(b)
+    out := left + right
+    mem.Free(left as void*)
+    mem.Free(right as void*)
+    ret out
+end
+
+func fuzz_dir(name: str): str:
+    mut cut := -1
+    repeat str.Len(_tfile) in i:
+        c := _tfile[i] as int
+        if c == 47 or c == 92:
+            cut = i
+        end
+    end
+    if cut < 0:
+        ret "testdata/fuzz/" + name
+    end
+    dir := _tfile.Substr(0, cut)
+    out := dir + "/testdata/fuzz/" + name
+    mem.Free(dir as void*)
+    ret out
+end
+
+func fuzz_seed_names(dir: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    if not os.IsDir(dir):
+        ret out
+    end
+    names := os.ListDir(dir)
+    each n in names:
+        if str.Len(n) > 0 and not str.StartsWith(n, ".") and not os.IsDir(dir + "/" + n):
+            out.Push(n)
+        else:
+            mem.Free(n as void*)
+        end
+    end
+    names.Free()
+    mut i := 1
+    until i < out.Len():
+        x := out.Get(i)
+        mut j := i
+        until j > 0 and str.Compare(out.Get(j - 1), x) > 0:
+            out.Set(j, out.Get(j - 1))
+            j--
+        end
+        out.Set(j, x)
+        i++
+    end
+    ret out
+end
+
+func fuzz_shell_word(s: str): str:
+    mut plain := str.Len(s) > 0
+    repeat str.Len(s) in i:
+        c := s[i] as int & 255
+        ok := (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or
+            c == 45 or c == 46 or c == 47 or c == 61 or c >= 128
+        if not ok:
+            plain = false
+        end
+    end
+    if plain:
+        ret str.Clone(s)
+    end
+    ret "'" + str.Replace(s, "'", "'\\''") + "'"
+end
+
+func fuzz_note(msg: str):
+    pad := indent(_tdepth + 1)
+    println pad + msg
+    mem.Free(pad as void*)
+    io.Flush()
+end
+
+func fuzz_token(): str:
+    if _ftokens.Len() == 0:
+        _ftokens = str.Split(_F_TOKENS, "\x1f")
+    end
+    ret GenPick(_ftokens)
+end
+
+func fuzz_part(b &: str.StringBuilder, s: str, from: int, n: int):
+    if n <= 0:
+        ret
+    end
+    part := str.Substr(s, from, n)
+    str.BufAppend(b, part)
+    mem.Free(part as void*)
+end
+
+func fuzz_insert(s: str, at: int, piece: str): str:
+    n := str.Len(s)
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    fuzz_part(b, s, 0, at)
+    str.BufAppend(b, piece)
+    fuzz_part(b, s, at, n - at)
+    ret str.BufStr(b)
+end
+
+func fuzz_fa_piece(): str:
+    kind := GenInt(0, 3)
+    if kind == 0:
+        ret str.Clone("\u200c")
+    else kind == 1:
+        ret pick_char(_P_FA_DIGITS)
+    else kind == 2:
+        ret pick_char(_P_OTHER)
+    end
+    ret GenFaChar()
+end
+
+func fuzz_mutate(s: str, corpus: Vector<str>): str:
+    n := str.Len(s)
+    mut op := GenInt(0, 7)
+    if n == 0 and op != 1 and op != 2 and op != 6:
+        op = 5
+    end
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    if op == 0:
+        at := GenInt(0, n - 1)
+        fuzz_part(b, s, 0, at)
+        str.BufAppendChar(b, GenInt(1, 255))
+        fuzz_part(b, s, at + 1, n - at - 1)
+        ret str.BufStr(b)
+    else op == 1:
+        c := GenChar()
+        out := fuzz_insert(s, GenInt(0, n), c)
+        mem.Free(c as void*)
+        ret out
+    else op == 2:
+        c := fuzz_fa_piece()
+        out := fuzz_insert(s, GenInt(0, n), c)
+        mem.Free(c as void*)
+        ret out
+    else op == 3:
+        at := GenInt(0, n - 1)
+        most := n - at < 8 ? n - at : 8
+        cut := GenInt(1, most)
+        fuzz_part(b, s, 0, at)
+        fuzz_part(b, s, at + cut, n - at - cut)
+        ret str.BufStr(b)
+    else op == 4:
+        at := GenInt(0, n - 1)
+        most := n - at < 8 ? n - at : 8
+        span := str.Substr(s, at, GenInt(1, most))
+        out := fuzz_insert(s, GenInt(0, n), span)
+        mem.Free(span as void*)
+        ret out
+    else op == 6 and corpus.Len() > 0:
+        other := GenPick(corpus)
+        m := str.Len(other)
+        keep := GenInt(0, n)
+        from := GenInt(0, m)
+        fuzz_part(b, s, 0, keep)
+        fuzz_part(b, other, from, m - from)
+        ret str.BufStr(b)
+    else op == 7:
+        fuzz_part(b, s, 0, GenInt(0, n - 1))
+        ret str.BufStr(b)
+    end
+    ret fuzz_insert(s, GenInt(0, n), fuzz_token())
+end
+
+func fuzz_fresh(): str:
+    kind := GenInt(0, 3)
+    if kind == 0:
+        ret GenText(64)
+    else kind == 1:
+        ret GenStr(32)
+    else kind == 2:
+        mut b := str.NewBuilder()
+        defer str.BufFree(b)
+        repeat GenInt(0, 32):
+            str.BufAppendChar(b, GenInt(1, 255))
+        end
+        ret str.BufStr(b)
+    end
+    mut b2 := str.NewBuilder()
+    defer str.BufFree(b2)
+    repeat GenInt(1, 4):
+        str.BufAppend(b2, fuzz_token())
+    end
+    ret str.BufStr(b2)
+end
+
+func fuzz_generate(base: i64, k: i64, corpus: Vector<str>): str:
+    Seed(base + k * 7919)
+    mut cur := ""
+    if corpus.Len() > 0 and GenInt(0, 9) < 7:
+        cur = str.Clone(GenPick(corpus))
+        repeat GenInt(1, 4):
+            next := fuzz_mutate(cur, corpus)
+            mem.Free(cur as void*)
+            cur = next
+        end
+    else:
+        cur = fuzz_fresh()
+    end
+    if str.Len(cur) > _F_MAX_LEN:
+        cut := str.Substr(cur, 0, _F_MAX_LEN)
+        mem.Free(cur as void*)
+        ret cut
+    end
+    ret cur
+end
+
+func fuzz_keep(name: str, dir: str, given: str):
+    _m := os.MkdirAll(dir)
+    hash := fuzz_hash(given)
+    path := dir + "/" + hash
+    if os.WriteFile(path, given) < 0:
+        fuzz_note("fuzz: cannot write the failing input to " + path)
+        ret
+    end
+    fuzz_note("fuzz: the failing input is saved as " + path)
+    file := fuzz_shell_word(_tfile)
+    run := fuzz_shell_word("--run=" + name + "/" + hash)
+    fuzz_note("fuzz: rerun it with: salam test " + file + " " + run)
+    mem.Free(file as void*)
+    mem.Free(run as void*)
+    mem.Free(hash as void*)
+end
+
+func fuzz_seed(): i64:
+    env := os.Env("SALAM_TEST_SEED")
+    if str.Len(env) > 0:
+        ret conv.ParseIntOr(env, 1)
+    end
+    ret time.NowMicros() % 1000000000 + 1
+end
+
+func fuzz_loop(name: str, dir: str, seeds: Vector<str>, fn: func (str) throw):
+    mut corpus := Vector {} as Vector<str>
+    each sn in seeds:
+        corpus.Push(os.ReadFile(dir + "/" + sn))
+    end
+    span_text := os.Env("SALAM_TEST_FUZZTIME")
+    mut span := conv.ParseIntOr(span_text, 0)
+    if span <= 0:
+        span = _F_DEFAULT_NS
+    end
+    input_path := os.Env("SALAM_TEST_FUZZ_INPUT")
+    keep_last := str.Len(input_path) > 0
+    mut last := null as File*
+    if keep_last:
+        last = os.Open(input_path, "wb")
+    end
+    base := fuzz_seed()
+    start := time.MonoNanos()
+    mut k := 0 as i64
+    mut skipped := 0 as i64
+    mut running := true
+    until running:
+        if k >= corpus.Len() as i64 and time.MonoNanos() - start >= span:
+            running = false
+            continue
+        end
+        given := k < corpus.Len() as i64 ? str.Clone(corpus.Get(k as int)) : fuzz_generate(base, k, corpus)
+        if keep_last and last != null:
+            framed := conv.FormatInt(str.Len(given) as i64) + "\n" + given
+            _s := io.Seek(last, 0, 0)
+            _w := io.Write(last, framed)
+            mem.Free(framed as void*)
+        end
+        fail_at := _tfail
+        try:
+            fn(given)
+        catch e:
+            FailErr(e)
+        end
+        k++
+        if _tfail > fail_at:
+            fuzz_keep(name, dir, given)
+            running = false
+        else _tskipped:
+            skipped++
+        end
+        _tskipped = false
+        _tskip_reason = ""
+        _tthrown = 0
+        mem.Free(given as void*)
+    end
+    if keep_last and last != null:
+        io.Close(last)
+    end
+    mut line := "fuzz " + name + ": " + conv.FormatInt(k) + " inputs, " +
+        conv.FormatInt(corpus.Len() as i64) + " seed files"
+    if skipped > 0:
+        line += ", " + conv.FormatInt(skipped) + " skipped"
+    end
+    line += ", seed " + conv.FormatInt(base)
+    if _tformat == 1:
+        println "##teamcity[buildStatisticValue key='" + tc_escape(name) + " inputs' value='" +
+            conv.FormatInt(k) + "']"
+    end
+    println line
+    io.Flush()
+    mem.Free(line as void*)
+    drop_strs(corpus)
+end
+
+@en "Fuzz"
+@fa "فازینگ"
+pub func Fuzz(name: str, fn: func (str) throw):
+    dir := fuzz_dir(name)
+    defer mem.Free(dir as void*)
+    seeds := fuzz_seed_names(dir)
+    defer drop_strs(seeds)
+    mode := os.Env("SALAM_TEST_FUZZ")
+    defer mem.Free(mode as void*)
+    if str.Equals(mode, name):
+        fuzz_loop(name, dir, seeds, fn)
+        ret
+    end
+    each sn in seeds:
+        data := os.ReadFile(dir + "/" + sn)
+        Run(sn, (): try fn(data) end)
+        mem.Free(data as void*)
+    end
+end

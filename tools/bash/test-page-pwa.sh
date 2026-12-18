@@ -1,8 +1,8 @@
 #!/bin/sh
 # Builds tests/$SALAM_TEST_LANG/pwa/site (en by default) as an installable app,
 # as a later version, with pwa = false and without the keys, the routes_split page
-# as an installable app, and tests/$SALAM_TEST_LANG/pwa/share in three ways (shares
-# with files, without files and with the hash router), then runs tools/js/test-page-pwa.js on the folders
+# as an installable app, and tests/$SALAM_TEST_LANG/pwa/share in four ways (shares
+# with files and without, each also with the hash router), then runs tools/js/test-page-pwa.js on the folders
 # (CHROME, and playwright-core on NODE_PATH).
 
 set -u
@@ -49,14 +49,17 @@ build plain
 from=share
 cp -R "$root/tests/$lang/pwa/share" share
 build share sw.js manifest.webmanifest
-grep -q "https://example.com/" share.log || {
-    echo "FAIL the build says nothing about a shortcut that leaves the app"
+for away in https://example.com/ /../outside /a/%2E%2e/.%2e/b; do
+    grep -qF "'$away'" share.log && continue
+    echo "FAIL the build says nothing about the shortcut $away, which leaves the app"
     cat share.log
     exit 1
-}
+done
 sed -i.bak '/^share_files/d' share/salam.toml
 build shareget sw.js manifest.webmanifest
-printf 'share_files = ["*/*"]\nrouter = "hash"\n' >>share/salam.toml
+printf 'router = "hash"\n' >>share/salam.toml
+build sharegethash sw.js manifest.webmanifest
+printf 'share_files = ["*/*"]\n' >>share/salam.toml
 build sharehash sw.js manifest.webmanifest
 
 # a page with one script for each route, built inside its folder, that also reads a file

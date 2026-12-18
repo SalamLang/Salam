@@ -1,6 +1,6 @@
 // Usage: node test-page-pwa.js DIR
-// DIR holds the folders one, two, off, plain, split, share, shareget and
-// sharehash written by
+// DIR holds the folders one, two, off, plain, split, share, shareget,
+// sharegethash and sharehash written by
 // tools/bash/test-page-pwa.sh.
 const fs = require("fs");
 const http = require("http");
@@ -677,6 +677,8 @@ async function shared(browser, site) {
   for (const [query, opened, came] of [
     ["salam-shortcut=0", "/new", "0"],
     ["salam-shortcut=2", "none", "0"],
+    ["salam-shortcut=3", "none", "0"],
+    ["salam-shortcut=4", "none", "0"],
     ["salam-shortcut=99", "none", "0"],
     ["salam-shortcut=length", "none", "0"],
     ["salam-share=abc", "none", "0"],
@@ -756,6 +758,28 @@ async function sharedText(browser, site) {
   await page.context().close();
 }
 
+async function sharedTextHash(browser, site) {
+  const page = await sharePage(browser, site, "sharegethash");
+  await page.goto(site.base + "/?title=Draft#/");
+  await page.waitForTimeout(200);
+  check(
+    "another hash route leaves its own address alone",
+    (await text(page, "came")) === "0" &&
+      page.url() === site.base + "/?title=Draft#/",
+    page.url(),
+  );
+  await page.goto(site.base + "/?title=Hi#/new");
+  check(
+    "a plain share reaches its hash route",
+    (await until(page, "title", "Hi")) &&
+      (await text(page, "where")) === fresh &&
+      page.url() === site.base + "/#/new",
+    page.url(),
+  );
+  check("and no errors there", page.errors.length === 0, page.errors.join());
+  await page.context().close();
+}
+
 async function sharedHash(browser, site) {
   const manifest = manifestOf("sharehash");
   check(
@@ -796,6 +820,7 @@ async function sharedHash(browser, site) {
     await split(browser, site);
     await shared(browser, site);
     await sharedText(browser, site);
+    await sharedTextHash(browser, site);
     await sharedHash(browser, site);
   } finally {
     await browser.close();

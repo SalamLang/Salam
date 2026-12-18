@@ -41304,6 +41304,9 @@ pub balance: int = 0
 pub intensity: int = 0
 pub dual: bool = false
 pub coded: int = 0
+pub encode: bool = false
+pub prev: int = 0
+pub wide: int = 0
 end
 func _width(i: int): int:
 ret _BANDS[i + 1] - _BANDS[i]
@@ -41441,7 +41444,15 @@ left -= bins * per
 rem := _imax(left - (_BANDS[j] - _BANDS[start]), 0)
 mut bits := a.pulses[j] + per * _width(j) + rem
 if bits >= _imax(a.thresh[j], floor + 8):
-if _ec_bit(ec, 1):
+mut stop := false
+if a.encode:
+depth := coded > 17 ? (j < a.prev ? 7 : 9) : 0
+stop = coded <= start + 2 or (bits > ((depth * _width(j)) << (lm + 3)) >> 4 and j <= a.wide)
+_ec_put_bit(ec, stop, 1)
+else:
+stop = _ec_bit(ec, 1)
+end
+if stop:
 break
 end
 sum += 8
@@ -41461,16 +41472,27 @@ end
 coded--
 end
 a.coded = coded
-a.intensity = 0
 if irsv > 0:
-a.intensity = start + (_ec_uint(ec, (coded + 1 - start) as u32) as int)
+steps := (coded + 1 - start) as u32
+if a.encode:
+a.intensity = _imin(a.intensity, coded)
+_ec_put_uint(ec, (a.intensity - start) as u32, steps)
+else:
+a.intensity = start + (_ec_uint(ec, steps) as int)
+end
+else:
+a.intensity = 0
 end
 mut drsv := dual_rsv
 if a.intensity <= start:
 total += drsv
 drsv = 0
 end
+if drsv > 0 and a.encode:
+_ec_put_bit(ec, a.dual, 1)
+else:
 a.dual = drsv > 0 and _ec_bit(ec, 1)
+end
 _alloc_spread(a, start, total - sum)
 _alloc_fine(a, start, end_band, ch, lm)
 end
@@ -41574,6 +41596,11 @@ pub tf: int = 0
 pub remaining: int = 0
 pub seed: u32 = 0 as u32
 pub no_invert: bool = false
+pub encode: bool = false
+pub quiet: bool = false
+pub round: int = 0
+pub split_guard: bool = false
+pub power: f64* = null
 end
 struct _Split:
 pub invert: bool = false
@@ -41628,6 +41655,11 @@ repeat 1 to 177 in k:
 at := n * 178 + k
 u[at] = u[at - 178] + u[at - 1] + u[at - 179]
 end
+end
+end
+func _negate(v: f64*, at: int, n: int):
+repeat n in i:
+v[at + i] = -v[at + i]
 end
 end
 func _pulses_decode(c &: _Band, ec &: _RangeCoder, dim: int, pulses: int): f64:
@@ -41720,7 +41752,7 @@ v[at + i] = c * a - s * b
 i--
 end
 end
-func _unspread(v: f64*, at: int, len: int, blocks: int, k: int, spread: int):
+func _spread(v: f64*, at: int, len: int, blocks: int, k: int, spread: int, forward: bool):
 if 2 * k >= len or spread == 0:
 ret
 end
@@ -41737,19 +41769,33 @@ end
 end
 n := len / blocks
 repeat blocks in i:
-if stride > 0:
-_rotate(v, at + i * n, n, stride, s, c)
+if forward:
+_rotate(v, at + i * n, n, 1, c, -s)
 end
+if stride > 0:
+_rotate(v, at + i * n, n, stride, s, forward ? -c : c)
+end
+if not forward:
 _rotate(v, at + i * n, n, 1, c, s)
 end
 end
-func _unquantize(c &: _Band, ec &: _RangeCoder, at: int, n: int, k: int, blocks: int, gain: f64): int:
-energy := _pulses_decode(c, ec, n, k)
+end
+func _quantize(c &: _Band, ec &: _RangeCoder, at: int, n: int, k: int, blocks: int, gain: f64): int:
+mut energy := 0.0
+if c.encode:
+_spread(c.v, at, n, blocks, k, c.spread, true)
+energy = _pulses_search(c, at, n, k)
+_pulses_encode(c, ec, n, k)
+else:
+energy = _pulses_decode(c, ec, n, k)
+end
+if not c.quiet:
 g := gain / math.Sqrt(energy)
 repeat n in i:
 c.v[at + i] = g * (c.iy[i] as f64)
 end
-_unspread(c.v, at, n, blocks, k, c.spread)
+_spread(c.v, at, n, blocks, k, c.spread, false)
+end
 if blocks <= 1:
 ret 1
 end
@@ -41823,7 +41869,37 @@ end
 steps := _EXP_TABLE[q & 7] >> (14 - (q >> 3))
 ret ((steps + 1) >> 1) << 1
 end
-func _theta(s &: _Split, c &: _Band, ec &: _RangeCoder, n: int, blocks: int, b0: int, lm: int, stereo: bool):
+func _theta_decode(ec &: _RangeCoder, qn: int, n: int, b0: int, stereo: bool): int:
+h := qn >> 1
+if stereo and n > 2:
+ft := 3 * (h + 1) + h
+fs := _ec_decode(ec, ft)
+edge := (h + 1) * 3
+if fs < edge:
+v := fs / 3
+_ec_update(ec, 3 * v, 3 * v + 3, ft)
+ret v
+end
+_ec_update(ec, fs, fs + 1, ft)
+ret h + 1 + fs - edge
+end
+if b0 > 1 or stereo:
+ret _ec_uint(ec, (qn + 1) as u32) as int
+end
+ft := (h + 1) * (h + 1)
+fm := _ec_decode(ec, ft)
+if fm < ((h * (h + 1)) >> 1):
+v := (_isqrt((8 * fm + 1) as u32) - 1) >> 1
+fl := (v * (v + 1)) >> 1
+_ec_update(ec, fl, fl + v + 1, ft)
+ret v
+end
+v := (2 * (qn + 1) - _isqrt((8 * (ft - fm - 1) + 1) as u32)) >> 1
+fl := ft - (((qn + 1 - v) * (qn + 2 - v)) >> 1)
+_ec_update(ec, fl, fl + qn + 1 - v, ft)
+ret v
+end
+func _theta(s &: _Split, c &: _Band, ec &: _RangeCoder, x: int, y: int, n: int, blocks: int, b0: int, lm: int, stereo: bool):
 cap := _LOG_N[c.i] + lm * 8
 offset := (cap >> 1) - (stereo and n == 2 ? 16 : 4)
 mut qn := _theta_steps(n, s.b, offset, cap, stereo)
@@ -41832,43 +41908,42 @@ qn = 1
 end
 mut theta := 0
 mut invert := false
+if c.encode:
+theta = _split_angle(c.v, x, y, n, stereo)
+end
 tell := _ec_tell_frac(ec)
 if qn != 1:
-if stereo and n > 2:
-x0 := qn / 2
-ft := 3 * (x0 + 1) + x0
-fs := _ec_decode(ec, ft)
-edge := (x0 + 1) * 3
-if fs < edge:
-theta = fs / 3
-_ec_update(ec, 3 * theta, 3 * theta + 3, ft)
+if c.encode:
+theta = _theta_round(c, theta, qn, n, s.b, stereo)
+_theta_encode(ec, theta, qn, n, b0, stereo)
 else:
-theta = x0 + 1 + fs - edge
-_ec_update(ec, fs, fs + 1, ft)
-end
-else b0 > 1 or stereo:
-theta = _ec_uint(ec, (qn + 1) as u32) as int
-else:
-h := qn >> 1
-ft := (h + 1) * (h + 1)
-fm := _ec_decode(ec, ft)
-mut fs := 0
-mut fl := 0
-if fm < ((h * (h + 1)) >> 1):
-theta = (_isqrt((8 * fm + 1) as u32) - 1) >> 1
-fs = theta + 1
-fl = (theta * (theta + 1)) >> 1
-else:
-theta = (2 * (qn + 1) - _isqrt((8 * (ft - fm - 1) + 1) as u32)) >> 1
-fs = qn + 1 - theta
-fl = ft - (((qn + 1 - theta) * (qn + 2 - theta)) >> 1)
-end
-_ec_update(ec, fl, fl + fs, ft)
+theta = _theta_decode(ec, qn, n, b0, stereo)
 end
 theta = (theta * 16384) / qn
-else stereo:
-if s.b > 16 and c.remaining > 16:
+if c.encode and stereo:
+if theta == 0:
+_intensity_mix(c, x, y, n)
+else:
+_mid_side(c.v, x, y, n)
+end
+end
+else:
+if c.encode and stereo:
+invert = theta > 8192 and not c.no_invert
+if invert:
+_negate(c.v, y, n)
+end
+_intensity_mix(c, x, y, n)
+end
+theta = 0
+if stereo and s.b > 16 and c.remaining > 16:
+if c.encode:
+_ec_put_bit(ec, invert, 2)
+else:
 invert = _ec_bit(ec, 2)
+end
+else:
+invert = false
 end
 if c.no_invert:
 invert = false
@@ -41900,10 +41975,17 @@ mut at := x
 repeat (y >= 0 ? 2 : 1):
 mut negative := false
 if c.remaining >= 8:
+if c.encode:
+negative = c.v[at] < 0.0
+_ec_put_bits(ec, negative ? 1 : 0, 1)
+else:
 negative = _ec_bits(ec, 1) != 0
+end
 c.remaining -= 8
 end
+if not c.quiet:
 c.v[at] = negative ? -1.0 : 1.0
+end
 at = y
 end
 if low_out >= 0:
@@ -41942,7 +42024,7 @@ if b == 1:
 s.fill = (filled & 1) | (filled << 1)
 end
 b = (b + 1) >> 1
-_theta(s, c, ec, n, b, blocks, lm, false)
+_theta(s, c, ec, x, x + n, n, b, blocks, lm, false)
 mut delta := s.delta
 mid := (s.mid as f64) / 32768.0
 side := (s.side as f64) / 32768.0
@@ -41987,7 +42069,10 @@ c.remaining -= cost
 end
 if q != 0:
 k := q < 8 ? q : (8 + (q & 7)) << ((q >> 3) - 1)
-ret _unquantize(c, ec, x, n, k, b, gain)
+ret _quantize(c, ec, x, n, k, b, gain)
+end
+if c.quiet:
+ret 0
 end
 full := (1 << b) - 1
 fill := filled & full
@@ -42032,6 +42117,9 @@ end
 low = scratch
 end
 repeat recombine in k:
+if c.encode:
+_haar(c.v, x, n >> k, 1 << k)
+end
 if low >= 0:
 _haar(c.v, low, n >> k, 1 << k)
 end
@@ -42040,6 +42128,9 @@ end
 b >>= recombine
 nb <<= recombine
 until (nb & 1) == 0 and tf < 0:
+if c.encode:
+_haar(c.v, x, nb, b)
+end
 if low >= 0:
 _haar(c.v, low, nb, b)
 end
@@ -42051,10 +42142,18 @@ tf++
 end
 b0 := b
 nb0 := nb
-if b0 > 1 and low >= 0:
+if b0 > 1:
+if c.encode:
+_deinterleave(c, x, nb >> recombine, b0 << recombine, long)
+end
+if low >= 0:
 _deinterleave(c, low, nb >> recombine, b0 << recombine, long)
 end
+end
 mut mask := _partition(c, ec, x, n, bits, b, low, lm, gain, fill)
+if c.quiet:
+ret mask
+end
 if b0 > 1:
 _interleave(c, x, nb >> recombine, b0 << recombine, long)
 end
@@ -42109,7 +42208,7 @@ if n == 1:
 ret _band_single(c, ec, x, y, low_out)
 end
 mut s := _Split { b = bits, fill = filled }
-_theta(s, c, ec, n, blocks, blocks, lm, true)
+_theta(s, c, ec, x, y, n, blocks, blocks, lm, true)
 mid := (s.mid as f64) / 32768.0
 side := (s.side as f64) / 32768.0
 mut mask := 0
@@ -42121,10 +42220,22 @@ c.remaining -= s.cost + sbits
 x2 := swapped ? y : x
 y2 := swapped ? x : y
 mut sign := 1.0
-if sbits > 0 and _ec_bits(ec, 1) != 0:
+if sbits > 0:
+mut bit := 0
+if c.encode:
+bit = c.v[x2] * c.v[y2 + 1] - c.v[x2 + 1] * c.v[y2] < 0.0 ? 1 : 0
+_ec_put_bits(ec, bit, 1)
+else:
+bit = _ec_bits(ec, 1)
+end
+if bit != 0:
 sign = -1.0
 end
+end
 mask = _band_mono(c, ec, x2, n, mbits, blocks, low, lm, low_out, 1.0, scratch, filled)
+if c.quiet:
+ret mask
+end
 c.v[y2] = -(sign * c.v[x2 + 1])
 c.v[y2 + 1] = sign * c.v[x2]
 repeat 2 in j:
@@ -42153,12 +42264,13 @@ mbits += spare - 24
 end
 mask |= _band_mono(c, ec, x, n, mbits, blocks, low, lm, low_out, 1.0, scratch, s.fill)
 end
+if c.quiet:
+ret mask
+end
 _merge(c.v, x, y, mid, n)
 end
 if s.invert:
-repeat n in j:
-c.v[y + j] = -c.v[y + j]
-end
+_negate(c.v, y, n)
 end
 ret mask
 end
@@ -42168,6 +42280,233 @@ n2 := (_BANDS[start + 2] - _BANDS[start + 1]) << lm
 repeat _imax(0, n2 - n1) in i:
 v[norm + n1 + i] = v[norm + 2 * n1 - n2 + i]
 end
+end
+package opus
+import math
+func _pulses_search(c &: _Band, at: int, n: int, k: int): f64:
+x := 180
+y := c.tmp
+iy := c.iy
+mut xy := 0.0
+mut yy := 0.0
+mut left := k
+repeat n in j:
+y[x + j] = math.Abs(c.v[at + j])
+y[j] = 0.0
+iy[j] = 0
+end
+if k > (n >> 1):
+mut sum := 0.0
+repeat n in j:
+sum += y[x + j]
+end
+if not (sum > 1.0e-15 and sum < 64.0):
+_fill(y, x, n, 0.0)
+y[x] = 1.0
+sum = 1.0
+end
+scale := ((k as f64) + 0.8) / sum
+repeat n in j:
+q := (scale * y[x + j]) as int
+v := q as f64
+iy[j] = q
+yy += v * v
+xy += y[x + j] * v
+y[j] = 2.0 * v
+left -= q
+end
+end
+if left > n + 3:
+t := left as f64
+yy += t * t + t * y[0]
+iy[0] += left
+left = 0
+end
+repeat left:
+yy++
+mut best := 0
+mut top := (xy + y[x]) * (xy + y[x])
+mut den := yy + y[0]
+repeat n in j:
+a := xy + y[x + j]
+num := a * a
+d := yy + y[j]
+if den * num > d * top:
+den = d
+top = num
+best = j
+end
+end
+xy += y[x + best]
+yy += y[best]
+y[best] += 2.0
+iy[best]++
+end
+repeat n in j:
+if c.v[at + j] < 0.0:
+iy[j] = -iy[j]
+end
+end
+ret yy
+end
+func _pulses_encode(c &: _Band, ec &: _RangeCoder, n: int, k: int):
+u := c.u
+iy := c.iy
+mut j := n - 1
+mut i := (iy[j] < 0 ? 1 : 0) as u32
+mut sum := _iabs(iy[j])
+until j > 0:
+j--
+i += _pvq_u(u, n - j, sum)
+sum += _iabs(iy[j])
+if iy[j] < 0:
+i += _pvq_u(u, n - j, sum + 1)
+end
+end
+_ec_put_uint(ec, i, _pvq_u(u, n, k) + _pvq_u(u, n, k + 1))
+end
+func _split_angle(v: f64*, x: int, y: int, n: int, stereo: bool): int:
+mut a := 1.0e-15
+mut b := 1.0e-15
+repeat n in i:
+l := v[x + i]
+r := v[y + i]
+if stereo:
+m := 0.5 * (l + r)
+s := 0.5 * (l - r)
+a += m * m
+b += s * s
+else:
+a += l * l
+b += r * r
+end
+end
+mid := math.Sqrt(a)
+side := math.Sqrt(b)
+mut angle := 0.0
+if a + b >= 1.0e-18:
+if a < b:
+angle = 1.5707963267948966 - mid * side * (b + 0.43157974 * a) / ((b + 0.67848403 * a) * (b + 0.08595542 * a))
+else:
+angle = mid * side * (a + 0.43157974 * b) / ((a + 0.67848403 * b) * (a + 0.08595542 * b))
+end
+end
+ret math.Floor(0.5 + 16384.0 * 0.63662 * angle) as int
+end
+func _theta_round(c &: _Band, theta: int, qn: int, n: int, b: int, stereo: bool): int:
+if stereo and c.round != 0:
+bias := theta > 8192 ? 32767 / qn : -(32767 / qn)
+down := _iclamp((theta * qn + bias) >> 14, 0, qn - 1)
+ret c.round < 0 ? down : down + 1
+end
+q := (theta * qn + 8192) >> 14
+if not stereo and c.split_guard and q > 0 and q < qn:
+angle := (q * 16384) / qn
+delta := _fmul((n - 1) << 7, _exact_tan(_exact_cos(16384 - angle), _exact_cos(angle)))
+if delta > b:
+ret qn
+end
+if delta < -b:
+ret 0
+end
+end
+ret q
+end
+func _theta_encode(ec &: _RangeCoder, v: int, qn: int, n: int, b0: int, stereo: bool):
+h := qn >> 1
+if stereo and n > 2:
+ft := 3 * (h + 1) + h
+if v <= h:
+_ec_encode(ec, 3 * v, 3 * v + 3, ft)
+else:
+fl := v - 1 - h + (h + 1) * 3
+_ec_encode(ec, fl, fl + 1, ft)
+end
+else b0 > 1 or stereo:
+_ec_put_uint(ec, v as u32, (qn + 1) as u32)
+else:
+ft := (h + 1) * (h + 1)
+fs := v <= h ? v + 1 : qn + 1 - v
+fl := v <= h ? (v * (v + 1)) >> 1 : ft - (((qn + 1 - v) * (qn + 2 - v)) >> 1)
+_ec_encode(ec, fl, fl + fs, ft)
+end
+end
+func _intensity_mix(c &: _Band, x: int, y: int, n: int):
+l := c.power[c.i]
+r := c.power[21 + c.i]
+norm := 1.0e-15 + math.Sqrt(1.0e-15 + l * l + r * r)
+a := l / norm
+b := r / norm
+repeat n in j:
+c.v[x + j] = a * c.v[x + j] + b * c.v[y + j]
+end
+end
+func _mid_side(v: f64*, x: int, y: int, n: int):
+repeat n in j:
+l := _HALF_SQRT * v[x + j]
+r := _HALF_SQRT * v[y + j]
+v[x + j] = l + r
+v[y + j] = r - l
+end
+end
+func _copy(a: f64*, ao: int, b: f64*, bo: int, n: int):
+repeat n in i:
+b[bo + i] = a[ao + i]
+end
+end
+func _bytes_copy(a: u8*, ao: int, b: u8*, bo: int, n: int):
+repeat n in i:
+b[bo + i] = a[ao + i]
+end
+end
+func _band_search(c &: _Band, ec &: _RangeCoder, spare: u8*, x: int, y: int, n: int, b: int, blocks: int, low: int, lm: int, out: int, scratch: int, filled: int, hybrid: bool): int:
+ex := c.power[c.i]
+ey := c.power[21 + c.i]
+small := (ex < ey ? ex : ey) / 3.0
+wx := ex + small
+wy := ey + small
+keep := 3500
+band := c
+coder := ec
+_copy(c.v, x, c.v, keep, n)
+_copy(c.v, y, c.v, keep + 180, n)
+c.round = -1
+mask := _band_stereo(c, ec, x, y, n, b, blocks, low, lm, out, scratch, filled)
+first := wx * _inner(c.v, keep, c.v, x, n) + wy * _inner(c.v, keep + 180, c.v, y, n)
+band2 := c
+coder2 := ec
+_copy(c.v, x, c.v, keep + 360, n)
+_copy(c.v, y, c.v, keep + 540, n)
+if out >= 0:
+_copy(c.v, out, c.v, keep + 720, n)
+end
+from := coder.base + coder.offs
+size := coder.storage - coder.offs
+_bytes_copy(ec.buf, from, spare, 0, size)
+ec = coder
+c = band
+_copy(c.v, keep, c.v, x, n)
+_copy(c.v, keep + 180, c.v, y, n)
+if hybrid:
+_hybrid_fold(c.v, 2000, 17, lm)
+end
+c.round = 1
+mask2 := _band_stereo(c, ec, x, y, n, b, blocks, low, lm, out, scratch, filled)
+second := wx * _inner(c.v, keep, c.v, x, n) + wy * _inner(c.v, keep + 180, c.v, y, n)
+c.round = 0
+if first + 1.0e-9 < second:
+ret mask2
+end
+ec = coder2
+c = band2
+c.round = 0
+_copy(c.v, keep + 360, c.v, x, n)
+_copy(c.v, keep + 540, c.v, y, n)
+if out >= 0:
+_copy(c.v, keep + 720, c.v, out, n)
+end
+_bytes_copy(spare, 0, ec.buf, from, size)
+ret mask
 end
 package opus
 import math
@@ -42233,8 +42572,8 @@ func _exp2(x: f64): f64:
 ret math.Exp(0.6931471805599453 * x)
 end
 func _work_init(w &: _Work):
-w.v = _floats(3600)
-w.tmp = _floats(180)
+w.v = _floats(4400)
+w.tmp = _floats(360)
 w.iy = _ints(200)
 w.u = mem.AllocateZeroed(10680 as u64) as u32*
 w.freq = _floats(960)
@@ -42458,28 +42797,25 @@ a.tf[i] = _TF_SELECT[row + select + a.tf[i]]
 i++
 end
 end
-func _bands_decode(st &: _Celt, w &: _Work, ec &: _RangeCoder, total: int, short_blocks: bool, spread: int, ch: int, lm: int):
+func _bands_code(st &: _Celt, w &: _Work, ec &: _RangeCoder, c &: _Band, spare: u8*, total: int, short_blocks: bool, ch: int, lm: int):
 m := 1 << lm
 blocks := short_blocks ? m : 1
 n_total := 120 * m
 norm := 2000
 norm_offset := m * _BANDS[st.start]
 norm2 := norm + m * _BANDS[20] - norm_offset
-mut c := _Band {
-v = w.v,
-tmp = w.tmp,
-iy = w.iy,
-u = w.u,
-spread = spread,
-intensity = w.alloc.intensity,
-seed = st.rng,
-no_invert = st.channels == 1
-}
+c.v = w.v
+c.tmp = w.tmp
+c.iy = w.iy
+c.u = w.u
+c.intensity = w.alloc.intensity
+c.seed = st.rng
+search := c.encode and not c.quiet
 mut dual := w.alloc.dual
 mut balance := w.alloc.balance
 mut low_band := 0
 mut update := true
-mut scratch := m * _BANDS[20]
+mut scratch := c.encode ? 3300 : m * _BANDS[20]
 mut i := st.start
 until i < st.end_band:
 c.i = i
@@ -42498,7 +42834,7 @@ if i <= w.alloc.coded - 1:
 share := balance / _imin(3, w.alloc.coded - i)
 b = _imax(0, _imin(16383, _imin(left + 1, w.alloc.pulses[i] + share)))
 end
-if (x - n >= m * _BANDS[st.start] or i == st.start + 1) and (update or low_band == 0):
+if not c.quiet and (x - n >= m * _BANDS[st.start] or i == st.start + 1) and (update or low_band == 0):
 low_band = i
 end
 if i == st.start + 1:
@@ -42509,13 +42845,13 @@ end
 end
 tf := w.alloc.tf[i]
 c.tf = tf
-if last:
+if last and not search:
 scratch = -1
 end
 mut low := -1
 mut xm := (1 << blocks) - 1
 mut ym := xm
-if low_band != 0 and (spread != 3 or blocks > 1 or tf < 0):
+if low_band != 0 and (c.spread != 3 or blocks > 1 or tf < 0):
 low = _imax(0, m * _BANDS[low_band] - norm_offset - n)
 mut first := low_band - 1
 until m * _BANDS[first] > low + norm_offset:
@@ -42551,7 +42887,9 @@ out2 := last ? -1 : norm2 + x - norm_offset
 xm = _band_mono(c, ec, x, n, b / 2, blocks, low_x, lm, out, 1.0, scratch, xm)
 ym = _band_mono(c, ec, y, n, b / 2, blocks, low_y, lm, out2, 1.0, scratch, ym)
 else:
-if ch == 2:
+if ch == 2 and search and i < c.intensity:
+xm = _band_search(c, ec, spare, x, y, n, b, blocks, low_x, lm, out, scratch, xm | ym, st.start != 0 and i == st.start + 1)
+else ch == 2:
 xm = _band_stereo(c, ec, x, y, n, b, blocks, low_x, lm, out, scratch, xm | ym)
 else:
 xm = _band_mono(c, ec, x, n, b, blocks, low_x, lm, out, 1.0, scratch, xm | ym)
@@ -42562,6 +42900,7 @@ w.alloc.masks[i * ch] = xm
 w.alloc.masks[i * ch + ch - 1] = ym
 balance += w.alloc.pulses[i] + tell
 update = b > (n << 3)
+c.split_guard = false
 i++
 end
 st.rng = c.seed
@@ -42813,7 +43152,8 @@ bits -= reserve
 _alloc_run(w.alloc, ec, st.start, st.end_band, trim, bits, ch, lm)
 _energy_fine(st, ec, w.alloc, ch)
 _celt_shift(st, n)
-_bands_decode(st, w, ec, (len << 6) - reserve, transient, spread, ch, lm)
+mut band := _Band { spread = spread, no_invert = st.channels == 1 }
+_bands_code(st, w, ec, band, null, (len << 6) - reserve, transient, ch, lm)
 anti := reserve > 0 and _ec_bits(ec, 1) != 0
 _energy_final(st, ec, w.alloc, total - _ec_tell(ec), ch)
 if anti:
@@ -42829,6 +43169,680 @@ st.rng = ec.rng
 _deemphasis(st, n, pcm, at)
 st.losses = 0
 ret _ec_tell(ec) <= total
+end
+package opus
+import math
+import mem
+const _INTENSITY_RATE := [
+1, 2, 3, 4, 5, 6, 7, 8, 16, 24, 36, 44, 50, 56, 62, 67, 72, 79, 88, 106, 134
+]
+const _INTENSITY_HOLD := [1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3, 3, 4, 5, 6, 8, 8]
+func _celt_enc_reset(e &: _CeltEnc):
+e.core.rng = 0 as u32
+_fill(e.core.energy, 0, 42, 0.0)
+_fill(e.core.log1, 0, 42, -28.0)
+_fill(e.core.log2, 0, 42, -28.0)
+_fill(e.residue, 0, 42, 0.0)
+_fill(e.history, 0, 2048, 0.0)
+_fill(e.edge, 0, 240, 0.0)
+e.spread = 2
+e.delayed = 1.0
+e.tonal = 256
+e.last_bands = 0
+e.hf = 0
+e.tapset = 0
+e.pf_period = 0
+e.pf_gain = 0.0
+e.pf_tapset = 0
+e.transients = 0
+e.pre0 = 0.0
+e.pre1 = 0.0
+e.reservoir = 0
+e.drift = 0
+e.offset = 0
+e.count = 0
+e.peak = 0.0
+e.saving = 0.0
+e.intensity = 0
+e.average = 0.0
+end
+func _celt_enc_init(e &: _CeltEnc, channels: int, up: int):
+e.core.channels = channels
+e.core.coded = channels
+e.core.down = up
+e.core.energy = _floats(42)
+e.core.log1 = _floats(42)
+e.core.log2 = _floats(42)
+e.best = _ints(2)
+e.weight = _ints(21)
+e.value = _ints(21)
+e.paths = _ints(63)
+e.spare = mem.AllocateZeroed(1280 as u64) as u8*
+e.history = _floats(2048)
+e.edge = _floats(240)
+e.input = _floats(2160)
+e.past = _floats(3968)
+e.freq = _floats(1920)
+e.turn = _floats(960)
+e.power = _floats(42)
+e.log = _floats(42)
+e.long = _floats(42)
+e.error = _floats(42)
+e.residue = _floats(42)
+e.trial = _floats(84)
+e.tmp = _floats(1080)
+e.band.encode = true
+e.band.power = e.power
+_celt_enc_reset(e)
+end
+func _celt_enc_free(e &: _CeltEnc):
+_release(e.core.energy)
+_release(e.core.log1)
+_release(e.core.log2)
+_release_ints(e.best)
+_release_ints(e.weight)
+_release_ints(e.value)
+_release_ints(e.paths)
+mem.Free(e.spare as void*)
+_release(e.history)
+_release(e.edge)
+_release(e.input)
+_release(e.past)
+_release(e.freq)
+_release(e.turn)
+_release(e.power)
+_release(e.log)
+_release(e.long)
+_release(e.error)
+_release(e.residue)
+_release(e.trial)
+_release(e.tmp)
+end
+func _preemphasis(e &: _CeltEnc, pcm: f64*, at: int, n: int, c: int, memory: f64): f64:
+up := e.core.down
+channels := e.core.channels
+dst := c * (n + 120) + 120
+mut m := memory
+repeat n in i:
+x := i % up == 0 ? pcm[at + (i / up) * channels + c] * 32768.0 : 0.0
+e.input[dst + i] = x - m
+m = 0.8500061035 * x
+end
+ret m
+end
+func _spectrum(e &: _CeltEnc, w &: _Work, transient: bool, ch: int, lm: int):
+n := 120 << lm
+blocks := transient ? 1 << lm : 1
+size := transient ? 120 : n
+shift := transient ? 3 : 3 - lm
+channels := e.core.channels
+up := e.core.down
+repeat channels in c:
+repeat blocks in b:
+_mdct_forward(w.mdct, e.input, c * (n + 120) + b * size, e.freq, b + c * n, e.turn, shift, blocks)
+end
+end
+if channels == 2 and ch == 1:
+repeat n in i:
+e.freq[i] = 0.5 * (e.freq[i] + e.freq[n + i])
+end
+end
+if up != 1:
+bound := n / up
+repeat ch in c:
+repeat bound in i:
+e.freq[c * n + i] *= up as f64
+end
+_fill(e.freq, c * n + bound, n - bound, 0.0)
+end
+end
+end
+func _band_powers(e &: _CeltEnc, log: f64*, ch: int, lm: int):
+n := 120 << lm
+repeat ch in c:
+repeat e.core.end_band in i:
+at := c * n + (_BANDS[i] << lm)
+v := math.Sqrt(1.0e-27 + _inner(e.freq, at, e.freq, at, _width(i) << lm))
+e.power[c * 21 + i] = v
+log[c * 21 + i] = _log2(v) - _ENERGY_MEAN[i]
+end
+end
+end
+func _coarse_pass(e &: _CeltEnc, ec &: _RangeCoder, old: f64*, error: f64*, at: int, intra: bool, budget: int, ch: int, lm: int, decay: f64): int:
+coef := intra ? 0.0 : _ENERGY_PRED[lm]
+beta := intra ? 0.149993896484375 : _ENERGY_BETA[lm]
+prob := lm * 84 + (intra ? 42 : 0)
+start := e.core.start
+stop := e.core.end_band
+mut bad := 0
+mut prev0 := 0.0
+mut prev1 := 0.0
+if _ec_tell(ec) + 3 <= budget:
+_ec_put_bit(ec, intra, 3)
+end
+repeat start to stop - 1 in i:
+repeat ch in c:
+k := c * 21 + i
+x := e.log[k]
+last := math.Max(-9.0, old[k])
+prev := c == 0 ? prev0 : prev1
+f := x - coef * last - prev
+mut q := _floor(0.5 + f)
+bound := math.Max(-28.0, old[k]) - decay
+if q < 0 and x < bound:
+q = _imin(0, q + ((bound - x) as int))
+end
+want := q
+left := budget - _ec_tell(ec)
+spare := left - 3 * ch * (stop - i)
+if i != start and spare < 30:
+if spare < 24:
+q = _imin(1, q)
+end
+if spare < 16:
+q = _imax(-1, q)
+end
+end
+if left >= 15:
+p := prob + 2 * _imin(i, 20)
+q = _ec_put_laplace(ec, q, _ENERGY_PROB[p] << 7, _ENERGY_PROB[p + 1] << 6)
+else left >= 2:
+q = _iclamp(q, -1, 1)
+_ec_put_icdf(ec, q < 0 ? 1 : 2 * q, _ENERGY_ICDF, 0, 2)
+else left >= 1:
+q = _imin(0, q)
+_ec_put_bit(ec, q != 0, 1)
+else:
+q = -1
+end
+step := q as f64
+error[at + k] = f - step
+bad += _iabs(want - q)
+old[k] = coef * last + prev + step
+next := prev + step - beta * step
+if c == 0:
+prev0 = next
+else:
+prev1 = next
+end
+end
+end
+ret bad
+end
+func _coarse(e &: _CeltEnc, ec &: _RangeCoder, budget: int, ch: int, lm: int, bytes: int):
+start := e.core.start
+stop := e.core.end_band
+old := e.core.energy
+mut twice := e.complexity >= 4
+mut intra := e.force_intra or (not twice and e.delayed > ((2 * ch * (stop - start)) as f64) and bytes > (stop - start) * ch)
+bias := ((budget as f64) * e.delayed * (e.loss as f64) / ((ch * 512) as f64)) as int
+mut change := 0.0
+repeat ch in c:
+repeat start to stop - 1 in i:
+d := e.log[c * 21 + i] - old[c * 21 + i]
+change += d * d
+end
+end
+change = math.Min(200.0, change)
+if _ec_tell(ec) + 3 > budget:
+twice = false
+intra = false
+end
+decay := stop - start > 10 ? math.Min(16.0, 0.125 * (bytes as f64)) : 16.0
+before := ec
+mut bad := 0
+if twice or intra:
+_copy(old, 0, e.trial, 0, 42)
+bad = _coarse_pass(e, ec, e.trial, e.trial, 42, true, budget, ch, lm, decay)
+end
+if not intra:
+tell := _ec_tell_frac(ec)
+after := ec
+from := before.base + before.offs
+used := after.offs - before.offs
+_bytes_copy(ec.buf, from, e.spare, 0, used)
+ec = before
+bad2 := _coarse_pass(e, ec, old, e.error, 0, false, budget, ch, lm, decay)
+if twice and (bad < bad2 or (bad == bad2 and _ec_tell_frac(ec) + bias > tell)):
+ec = after
+_bytes_copy(e.spare, 0, ec.buf, from, used)
+intra = true
+end
+end
+if intra:
+_copy(e.trial, 0, old, 0, ch * 21)
+_copy(e.trial, 42, e.error, 0, ch * 21)
+e.delayed = change
+else:
+e.delayed = _ENERGY_PRED[lm] * _ENERGY_PRED[lm] * e.delayed + change
+end
+end
+func _fine(e &: _CeltEnc, ec &: _RangeCoder, a &: _Alloc, ch: int):
+repeat e.core.start to e.core.end_band - 1 in i:
+bits := a.fine[i]
+if bits > 0:
+steps := 1 << bits
+repeat ch in c:
+k := c * 21 + i
+q := _iclamp(_floor((e.error[k] + 0.5) * (steps as f64)), 0, steps - 1)
+_ec_put_bits(ec, q, bits)
+offset := ((q as f64) + 0.5) / (steps as f64) - 0.5
+e.core.energy[k] += offset
+e.error[k] -= offset
+end
+end
+end
+end
+func _finish(e &: _CeltEnc, ec &: _RangeCoder, a &: _Alloc, bits: int, ch: int):
+mut left := bits
+repeat 2 in prio:
+mut i := e.core.start
+until i < e.core.end_band and left >= ch:
+if a.fine[i] < 8 and a.priority[i] == prio:
+repeat ch in c:
+k := c * 21 + i
+q := e.error[k] < 0.0 ? 0 : 1
+_ec_put_bits(ec, q, 1)
+offset := ((q as f64) - 0.5) / ((2 << a.fine[i]) as f64)
+e.core.energy[k] += offset
+e.error[k] -= offset
+left--
+end
+end
+i++
+end
+end
+end
+func _tf_encode(e &: _CeltEnc, ec &: _RangeCoder, tf: int*, transient: bool, choice: int, lm: int):
+mut budget := ec.storage * 8
+mut tell := _ec_tell(ec)
+mut logp := transient ? 2 : 4
+reserve := lm > 0 and tell + logp + 1 <= budget
+if reserve:
+budget--
+end
+mut changed := 0
+mut curr := 0
+start := e.core.start
+stop := e.core.end_band
+repeat start to stop - 1 in i:
+if tell + logp <= budget:
+_ec_put_bit(ec, tf[i] != curr, logp)
+tell = _ec_tell(ec)
+curr = tf[i]
+changed |= curr
+else:
+tf[i] = curr
+end
+logp = transient ? 4 : 5
+end
+row := lm * 8 + (transient ? 4 : 0)
+mut select := 0
+if reserve and _TF_SELECT[row + changed] != _TF_SELECT[row + 2 + changed]:
+_ec_put_bit(ec, choice != 0, 1)
+select = 2 * choice
+end
+repeat start to stop - 1 in i:
+tf[i] = _TF_SELECT[row + select + tf[i]]
+end
+end
+func _put_boosts(e &: _CeltEnc, ec &: _RangeCoder, a &: _Alloc, total: int, ch: int, lm: int): int:
+mut logp := 6
+mut sum := 0
+mut tell := _ec_tell_frac(ec)
+repeat e.core.start to e.core.end_band - 1 in i:
+width := (ch * _width(i)) << lm
+quanta := _imin(width << 3, _imax(48, width))
+mut loop_logp := logp
+mut boost := 0
+mut j := 0
+until tell + (loop_logp << 3) < total - sum and boost < a.caps[i]:
+flag := j < a.offsets[i]
+_ec_put_bit(ec, flag, loop_logp)
+tell = _ec_tell_frac(ec)
+if not flag:
+break
+end
+boost += quanta
+sum += quanta
+loop_logp = 1
+j++
+end
+if j > 0:
+logp = _imax(2, logp - 1)
+end
+a.offsets[i] = boost
+end
+ret sum
+end
+func _pick_intensity(e &: _CeltEnc, rate: int):
+v := rate / 1000
+prev := e.intensity
+mut i := 0
+until i < 21 and v >= _INTENSITY_RATE[i]:
+i++
+end
+if i > prev and v < _INTENSITY_RATE[prev] + _INTENSITY_HOLD[prev]:
+i = prev
+end
+if i < prev and v > _INTENSITY_RATE[prev - 1] - _INTENSITY_HOLD[prev - 1]:
+i = prev
+end
+e.intensity = _imin(e.core.end_band, _imax(e.core.start, i))
+end
+func _vbr_target(e &: _CeltEnc, base: int, rate: int, depth: f64, drive: f64, ch: int, lm: int): int:
+bands := e.last_bands != 0 ? e.last_bands : 21
+mut bins := _BANDS[bands] << lm
+stereo := _imin(e.intensity, bands)
+mut target := base
+if ch == 2:
+bins += _BANDS[stereo] << lm
+dof := (_BANDS[stereo] << lm) - stereo
+most := 0.8 * (dof as f64) / (bins as f64)
+saving := math.Min(e.saving, 1.0)
+target -= math.Min(most * (target as f64), (saving - 0.1) * ((dof << 3) as f64)) as int
+end
+target += e.boost - (19 << lm)
+target += ((e.estimate - 0.044) * (target as f64)) as int
+floor := _imax(((((ch * _BANDS[19]) << (lm + 3)) as f64) * depth) as int, target >> 2)
+target = _imin(target, floor)
+if e.constrained:
+target = base + ((0.67 * ((target - base) as f64)) as int)
+end
+if e.estimate < 0.2:
+amount := 0.0000031 * (_iclamp(96000 - rate, 0, 32000) as f64)
+target += (drive * amount * (target as f64)) as int
+end
+ret _imin(2 * base, target)
+end
+func _vbr_settle(e &: _CeltEnc, ec &: _RangeCoder, rate: int, equiv: int, boosted: int, limit: int, depth: f64, drive: f64, silence: bool, ch: int, lm: int): int:
+tell := _ec_tell_frac(ec)
+most := _imin(limit, 1275 >> (3 - lm))
+mut base := rate - ((40 * ch + 20) << 3)
+if e.constrained:
+base += e.offset >> (3 - lm)
+end
+mut target := _vbr_target(e, base, equiv, depth, drive, ch, lm) + tell
+least := ((tell + boosted + 63) >> 6) + 2
+mut bytes := _imin(most, _imax(least, (target + 32) >> 6))
+mut delta := target - rate
+target = bytes << 6
+if silence:
+bytes = 2
+target = 128
+delta = 0
+end
+mut alpha := 0.001
+if e.count < 970:
+e.count++
+alpha = 1.0 / ((e.count + 20) as f64)
+end
+if e.constrained:
+e.reservoir += target - rate
+e.drift += (alpha * ((delta * (1 << (3 - lm)) - e.offset - e.drift) as f64)) as int
+e.offset = -e.drift
+if e.reservoir < 0:
+if not silence:
+bytes += -e.reservoir / 64
+end
+e.reservoir = 0
+end
+end
+ret _imin(most, bytes)
+end
+func _loudness(e &: _CeltEnc, transient: bool, ch: int, lm: int): f64:
+start := e.core.start
+stop := e.core.end_band
+offset := transient ? 0.5 * (lm as f64) : 0.0
+mut follow := -10.0
+mut sum := 0.0
+repeat start to stop - 1 in i:
+follow = math.Max(follow - 1.0, e.log[i] - offset)
+if ch == 2:
+follow = math.Max(follow, e.log[21 + i] - offset)
+end
+sum += follow
+end
+v := math.Min(3.0, math.Max(-1.5, sum / ((stop - start) as f64) - e.average))
+e.average += 0.02 * v
+ret v
+end
+func _peak(pcm: f64*, at: int, n: int): f64:
+mut top := 0.0
+repeat n in i:
+top = math.Max(top, math.Abs(pcm[at + i]))
+end
+ret top
+end
+func _put_prefilter(e &: _CeltEnc, ec &: _RangeCoder, w &: _Work, n: int, total: int, silence: bool, bytes: int, ch: int):
+plain := e.core.start == 0
+tapset := e.tapset
+enabled := plain and bytes > 12 * ch and not silence and not e.plain and e.complexity >= 5
+if _prefilter(e, w, n, enabled, bytes):
+_ec_put_bit(ec, true, 1)
+v := e.pitch + 1
+octave := _ilog(v as u32) - 5
+_ec_put_uint(ec, octave as u32, 6 as u32)
+_ec_put_bits(ec, v - (16 << octave), 4 + octave)
+_ec_put_bits(ec, e.quant, 3)
+_ec_put_icdf(ec, tapset, _TAPSET_ICDF, 0, 2)
+ret
+end
+if plain and _ec_tell(ec) + 16 <= total:
+_ec_put_bit(ec, false, 1)
+end
+end
+func _celt_remember(e &: _CeltEnc, tapset: int, transient: bool, silence: bool, ch: int):
+channels := e.core.channels
+old := e.core.energy
+start := e.core.start
+stop := e.core.end_band
+_fill(e.residue, 0, 42, 0.0)
+repeat ch in c:
+repeat start to stop - 1 in i:
+e.residue[c * 21 + i] = math.Max(-0.5, math.Min(0.5, e.error[c * 21 + i]))
+end
+end
+if silence:
+_fill(old, 0, ch * 21, -28.0)
+end
+if channels == 2 and ch == 1:
+_copy(old, 0, old, 21, 21)
+end
+repeat channels * 21 in i:
+if transient:
+e.core.log1[i] = math.Min(e.core.log1[i], old[i])
+else:
+e.core.log2[i] = e.core.log1[i]
+e.core.log1[i] = old[i]
+end
+if i % 21 < start or i % 21 >= stop:
+old[i] = 0.0
+e.core.log1[i] = -28.0
+e.core.log2[i] = -28.0
+end
+end
+e.pf_period = e.pitch
+e.pf_gain = e.gain
+e.pf_tapset = tapset
+end
+func _tf_choose(e &: _CeltEnc, x: f64*, tf: int*, transient: bool, bytes: int, ch: int, lm: int): int:
+if bytes >= 15 * ch and e.complexity >= 2:
+ret _tf_analysis(e, x, tf, transient, _imax(80, 20480 / bytes + 2), lm)
+end
+repeat e.core.end_band in i:
+tf[i] = transient ? 1 : 0
+end
+ret 0
+end
+func _choose_spread(e &: _CeltEnc, x: f64*, transient: bool, update: bool, bytes: int, ch: int, lm: int):
+if e.complexity == 0:
+e.spread = 0
+else transient or e.complexity < 3 or bytes < 10 * ch:
+e.spread = 2
+else:
+e.spread = _spreading(e, x, update, ch, lm)
+end
+end
+func _celt_encode(e &: _CeltEnc, w &: _Work, ec &: _RangeCoder, pcm: f64*, at: int, frame: int, limit: int): int:
+up := e.core.down
+channels := e.core.channels
+ch := e.core.coded
+start := e.core.start
+stop := e.core.end_band
+n := frame * up
+lm := n >= 960 ? 3 : (n >= 480 ? 2 : (n >= 240 ? 1 : 0))
+mut bytes := _imin(limit, MaxPacket)
+mut effective := bytes
+mut rate := 0
+if e.vbr and e.bitrate > 0:
+rate = (e.bitrate * n + 3000) / 6000
+effective = rate >> 6
+end
+over := (40 * ch + 20) * ((400 >> lm) - 50)
+mut equiv := ((bytes * 400) >> (3 - lm)) - over
+if e.bitrate > 0:
+equiv = _imin(equiv, e.bitrate - over)
+end
+if rate > 0 and e.constrained:
+allowed := _imax(2, (2 * rate - e.reservoir) >> 6)
+if allowed < bytes:
+bytes = allowed
+_ec_shrink(ec, bytes)
+end
+end
+mut available := bytes
+mut total := bytes * 8
+head := (channels * (n - 120)) / up
+tail := (channels * 120) / up
+mut top := math.Max(e.peak, _peak(pcm, at, head))
+e.peak = _peak(pcm, at + head, tail)
+top = math.Max(top, e.peak)
+silence := top <= 0.0000152587890625
+_ec_put_bit(ec, silence, 15)
+if silence:
+if rate > 0:
+bytes = _imin(bytes, 2)
+effective = bytes
+available = 2
+total = bytes * 8
+_ec_shrink(ec, bytes)
+end
+ec.total += total - _ec_tell(ec)
+end
+e.pre0 = _preemphasis(e, pcm, at, n, 0, e.pre0)
+if channels == 2:
+e.pre1 = _preemphasis(e, pcm, at, n, 1, e.pre1)
+end
+tapset := e.tapset
+_put_prefilter(e, ec, w, n, total, silence, available, ch)
+mut transient := false
+e.estimate = 0.0
+e.chan = 0
+if e.complexity >= 1:
+transient = _transient(e, n + 120, channels, false)
+end
+blocked := lm == 0 or _ec_tell(ec) + 3 > total
+if blocked:
+transient = false
+end
+twice := transient and e.complexity >= 8
+if twice:
+_spectrum(e, w, false, ch, lm)
+_band_powers(e, e.long, ch, lm)
+repeat ch * 21 in i:
+e.long[i] += 0.5 * (lm as f64)
+end
+end
+_spectrum(e, w, transient, ch, lm)
+if channels == 2 and ch == 1:
+e.chan = 0
+end
+_band_powers(e, e.log, ch, lm)
+drive := _loudness(e, transient, ch, lm)
+if not twice:
+_copy(e.log, 0, e.long, 0, ch * 21)
+end
+if not blocked and not transient and e.complexity >= 5 and _transient_late(e, ch):
+transient = true
+_spectrum(e, w, true, ch, lm)
+_band_powers(e, e.log, ch, lm)
+repeat ch * 21 in i:
+e.long[i] += 0.5 * (lm as f64)
+end
+e.estimate = 0.2
+end
+if not blocked:
+_ec_put_bit(ec, transient, 3)
+end
+x := w.v
+repeat ch in c:
+repeat stop in i:
+g := 1.0 / (1.0e-27 + e.power[c * 21 + i])
+from := c * n + (_BANDS[i] << lm)
+repeat _width(i) << lm in j:
+x[from + j] = e.freq[from + j] * g
+end
+end
+end
+depth := _dynalloc(e, w.alloc.offsets, transient, effective, ch, lm)
+choice := _tf_choose(e, x, w.alloc.tf, transient, effective, ch, lm)
+repeat ch in c:
+repeat start to stop - 1 in i:
+k := c * 21 + i
+if math.Abs(e.log[k] - e.core.energy[k]) < 2.0:
+e.log[k] -= 0.25 * e.residue[k]
+end
+end
+end
+_coarse(e, ec, total, ch, lm, available)
+_tf_encode(e, ec, w.alloc.tf, transient, choice, lm)
+if _ec_tell(ec) + 4 <= total:
+_choose_spread(e, x, transient, e.gain > 0.0 and not transient, available, ch, lm)
+_ec_put_icdf(ec, e.spread, _SPREAD_ICDF, 0, 5)
+end
+_alloc_caps(w.alloc, lm, ch)
+boosted := _put_boosts(e, ec, w.alloc, total << 3, ch, lm)
+mut dual := false
+if ch == 2:
+dual = lm != 0 and _dual_better(x, lm)
+_pick_intensity(e, equiv)
+end
+mut trim := 5
+if _ec_tell_frac(ec) + 48 <= (total << 3) - boosted:
+trim = _alloc_trim(e, x, equiv, ch, lm)
+_ec_put_icdf(ec, trim, _TRIM_ICDF, 0, 7)
+end
+if rate > 0:
+bytes = _vbr_settle(e, ec, rate, equiv, boosted, bytes, depth, drive, silence, ch, lm)
+_ec_shrink(ec, bytes)
+end
+mut bits := (bytes << 6) - _ec_tell_frac(ec) - 1
+reserve := transient and lm >= 2 and bits >= ((lm + 2) << 3) ? 8 : 0
+bits -= reserve
+w.alloc.encode = true
+w.alloc.intensity = e.intensity
+w.alloc.dual = dual
+w.alloc.prev = e.last_bands
+w.alloc.wide = stop - 1
+_alloc_run(w.alloc, ec, start, stop, trim, bits, ch, lm)
+e.intensity = w.alloc.intensity
+coded := w.alloc.coded
+e.last_bands = e.last_bands != 0 ? _imin(e.last_bands + 1, _imax(e.last_bands - 1, coded)) : coded
+_fine(e, ec, w.alloc, ch)
+e.band.spread = e.spread
+e.band.split_guard = transient
+e.band.quiet = not (ch == 2 and not w.alloc.dual and e.complexity >= 8)
+_bands_code(e.core, w, ec, e.band, e.spare, (bytes << 6) - reserve, transient, ch, lm)
+if reserve > 0:
+_ec_put_bits(ec, e.transients < 2 ? 1 : 0, 1)
+end
+_finish(e, ec, w.alloc, bytes * 8 - _ec_tell(ec), ch)
+_celt_remember(e, tapset, transient, silence, ch)
+e.transients = transient or blocked ? e.transients + 1 : 0
+e.core.rng = ec.rng
+_ec_done(ec)
+ret ec.failed ? 0 : bytes
 end
 package opus
 import math
@@ -43129,6 +44143,612 @@ end
 st.losses++
 end
 package opus
+import math
+const _TRANSIENT := [
+255, 255, 156, 110, 86, 70, 59, 51, 45, 40, 37, 33, 31, 28, 26, 25, 23, 22, 21, 20, 19, 18, 17, 16,
+16, 15, 15, 14, 13, 13, 12, 12, 12, 12, 11, 11, 11, 10, 10, 10, 9, 9, 9, 9, 9, 9, 8, 8, 8, 8, 8, 7,
+7, 7, 7, 7, 7, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3,
+3, 3, 3, 3, 3, 3, 3, 3, 3, 2
+]
+const _SECOND_CHECK := [0, 0, 3, 2, 3, 2, 5, 2, 3, 2, 3, 2, 5, 2, 3, 2]
+struct _CeltEnc:
+pub core: _Celt = _Celt {}
+pub band: _Band = _Band {}
+pub complexity: int = 9
+pub bitrate: int = -1
+pub vbr: bool = false
+pub constrained: bool = true
+pub loss: int = 0
+pub force_intra: bool = false
+pub plain: bool = false
+pub spread: int = 2
+pub delayed: f64 = 1.0
+pub tonal: int = 256
+pub last_bands: int = 0
+pub hf: int = 0
+pub tapset: int = 0
+pub pf_period: int = 0
+pub pf_gain: f64 = 0.0
+pub pf_tapset: int = 0
+pub transients: int = 0
+pub pre0: f64 = 0.0
+pub pre1: f64 = 0.0
+pub reservoir: int = 0
+pub drift: int = 0
+pub offset: int = 0
+pub count: int = 0
+pub peak: f64 = 0.0
+pub saving: f64 = 0.0
+pub intensity: int = 0
+pub average: f64 = 0.0
+pub weak: bool = false
+pub chan: int = 0
+pub estimate: f64 = 0.0
+pub boost: int = 0
+pub pitch: int = 15
+pub gain: f64 = 0.0
+pub quant: int = 0
+pub best: int* = null
+pub weight: int* = null
+pub value: int* = null
+pub paths: int* = null
+pub spare: u8* = null
+pub history: f64* = null
+pub edge: f64* = null
+pub input: f64* = null
+pub past: f64* = null
+pub freq: f64* = null
+pub turn: f64* = null
+pub power: f64* = null
+pub log: f64* = null
+pub long: f64* = null
+pub error: f64* = null
+pub residue: f64* = null
+pub trial: f64* = null
+pub tmp: f64* = null
+end
+func _floor(v: f64): int:
+ret math.Floor(v) as int
+end
+func _log2(v: f64): f64:
+ret 1.4426950408889634 * math.Log(v)
+end
+func _transient(e &: _CeltEnc, len: int, channels: int, weak: bool): bool:
+half := len / 2
+decay := weak ? 0.03125 : 0.0625
+tmp := e.tmp
+mut metric := 0
+e.weak = false
+e.chan = 0
+repeat channels in c:
+mut mem0 := 0.0
+mut mem1 := 0.0
+repeat len in i:
+x := e.input[c * len + i]
+y := mem0 + x
+mem0 = mem1 + y - 2.0 * x
+mem1 = x - 0.5 * y
+tmp[i] = y
+end
+_fill(tmp, 0, 12, 0.0)
+mut mean := 0.0
+mem0 = 0.0
+repeat half in i:
+v := tmp[2 * i] * tmp[2 * i] + tmp[2 * i + 1] * tmp[2 * i + 1]
+mean += v
+mem0 += decay * (v - mem0)
+tmp[i] = mem0
+end
+mem0 = 0.0
+mut top := 0.0
+mut i := half - 1
+until i >= 0:
+mem0 += 0.125 * (tmp[i] - mem0)
+tmp[i] = mem0
+top = math.Max(top, mem0)
+i--
+end
+mean = math.Sqrt(mean * top * 0.5 * (half as f64))
+norm := (half as f64) / (1.0e-15 + mean)
+mut sum := 0
+i = 12
+until i < half - 5:
+at := math.Max(0.0, math.Min(127.0, math.Floor(64.0 * norm * (tmp[i] + 1.0e-15))))
+sum += _TRANSIENT[at as int]
+i += 4
+end
+sum = (256 * sum) / (6 * (half - 17))
+if sum > metric:
+e.chan = c
+metric = sum
+end
+end
+mut hit := metric > 200
+if weak and hit and metric < 600:
+hit = false
+e.weak = true
+end
+most := math.Max(0.0, math.Sqrt(27.0 * (metric as f64)) - 42.0)
+e.estimate = math.Sqrt(math.Max(0.0, 0.0069 * math.Min(163.0, most) - 0.139))
+ret hit
+end
+func _transient_late(e &: _CeltEnc, ch: int): bool:
+start := e.core.start
+stop := e.core.end_band
+old := e.core.energy
+f := e.tmp
+repeat start to stop - 1 in i:
+mut v := old[i]
+if ch == 2:
+v = math.Max(v, old[21 + i])
+end
+f[i] = i == start ? v : math.Max(f[i - 1] - 1.0, v)
+end
+mut i := stop - 2
+until i >= start:
+f[i] = math.Max(f[i], f[i + 1] - 1.0)
+i--
+end
+first := _imax(2, start)
+mut sum := 0.0
+repeat ch in c:
+repeat first to stop - 2 in k:
+x := math.Max(0.0, e.log[c * 21 + k])
+sum += math.Max(0.0, x - math.Max(0.0, f[k]))
+end
+end
+ret sum / ((ch * (stop - 1 - first)) as f64) > 1.0
+end
+func _remove_doubling(x: f64*, n: int, found: int, last: int, last_gain: f64, yy: f64*, gain &: f64): int:
+at := 512
+half := n / 2
+prev := last / 2
+t0 := _imin(found / 2, 511)
+mut t := t0
+xx := _inner(x, at, x, at, half)
+mut xy := _inner(x, at, x, at - t0, half)
+yy[0] = xx
+mut sum := xx
+repeat 1 to 512 in i:
+sum += x[at - i] * x[at - i] - x[at + half - i] * x[at + half - i]
+yy[i] = math.Max(0.0, sum)
+end
+mut best_xy := xy
+mut best_yy := yy[t0]
+g0 := xy / math.Sqrt(1.0 + xx * best_yy)
+mut g := g0
+repeat 2 to 15 in k:
+t1 := (2 * t0 + k) / (2 * k)
+if t1 < 7:
+break
+end
+mut t2 := (2 * _SECOND_CHECK[k] * t0 + k) / (2 * k)
+if k == 2:
+t2 = t1 + t0 > 512 ? t0 : t0 + t1
+end
+xy = 0.5 * (_inner(x, at, x, at - t1, half) + _inner(x, at, x, at - t2, half))
+energy := 0.5 * (yy[t1] + yy[t2])
+g1 := xy / math.Sqrt(1.0 + xx * energy)
+near := _iabs(t1 - prev)
+mut bonus := 0.0
+if near <= 1:
+bonus = last_gain
+else near <= 2 and 5 * k * k < t0:
+bonus = 0.5 * last_gain
+end
+mut limit := math.Max(0.3, 0.7 * g0 - bonus)
+if t1 < 21:
+limit = math.Max(0.4, 0.85 * g0 - bonus)
+end
+if g1 > limit:
+best_xy = xy
+best_yy = energy
+t = t1
+g = g1
+end
+end
+best_xy = math.Max(0.0, best_xy)
+p := best_yy <= best_xy ? 1.0 : best_xy / (best_yy + 1.0)
+a := _inner(x, at, x, at - t + 1, half)
+b := _inner(x, at, x, at - t, half)
+c := _inner(x, at, x, at - t - 1, half)
+mut step := 0
+if c - a > 0.7 * (b - a):
+step = 1
+else a - c > 0.7 * (b - c):
+step = -1
+end
+gain = math.Min(p, g)
+ret _imax(15, 2 * t + step)
+end
+func _prefilter(e &: _CeltEnc, w &: _Work, n: int, enabled: bool, bytes: int): bool:
+channels := e.core.channels
+size := n + 120
+total := n + 1024
+repeat channels in c:
+_copy(e.history, c * 1024, e.past, c * total, 1024)
+_copy(e.input, c * size + 120, e.past, c * total + 1024, n)
+end
+mut gain := 0.0
+mut pitch := 15
+if enabled:
+_pitch_lowpass(e.past, 0, channels, total, w.s1, total, w.s3, w.freq)
+found := _pitch_search(w.s1, 512, w.s1, n, 979, w.s2, w.s3, w.freq, e.best)
+pitch = _remove_doubling(w.s1, n, 1024 - found, e.pf_period, e.pf_gain, w.s2, gain)
+pitch = _imin(pitch, 1022)
+gain *= 0.7
+if e.loss > 2:
+gain *= 0.5
+end
+if e.loss > 4:
+gain *= 0.5
+end
+if e.loss > 8:
+gain = 0.0
+end
+end
+mut limit := 0.2
+if _iabs(pitch - e.pf_period) * 10 > pitch:
+limit += 0.2
+end
+if bytes < 25:
+limit += 0.1
+end
+if bytes < 35:
+limit += 0.1
+end
+if e.pf_gain > 0.4:
+limit -= 0.1
+end
+if e.pf_gain > 0.55:
+limit -= 0.1
+end
+hit := gain >= math.Max(limit, 0.2)
+e.quant = 0
+if hit:
+if math.Abs(gain - e.pf_gain) < 0.1:
+gain = e.pf_gain
+end
+e.quant = _iclamp(_floor(0.5 + gain * 32.0 / 3.0) - 1, 0, 7)
+gain = 0.09375 * ((e.quant + 1) as f64)
+else:
+gain = 0.0
+end
+e.pf_period = _imax(e.pf_period, 15)
+repeat channels in c:
+_copy(e.edge, c * 120, e.input, c * size, 120)
+_comb(e.input, c * size + 120, e.past, c * total + 1024, e.pf_period, pitch, n, -e.pf_gain, -gain, e.pf_tapset, e.tapset, 120)
+_copy(e.input, c * size + n, e.edge, c * 120, 120)
+_copy(e.past, c * total + n, e.history, c * 1024, 1024)
+end
+e.gain = gain
+e.pitch = pitch
+ret hit
+end
+func _flatness(tmp: f64*, at: int, n: int, weight: f64): f64:
+mut sum := 0.0
+repeat n in i:
+sum += math.Abs(tmp[at + i])
+end
+ret sum + weight * sum
+end
+func _tf_metric(e &: _CeltEnc, x: f64*, i: int, transient: bool, lm: int, bias: f64): int:
+n := _width(i) << lm
+narrow := _width(i) == 1
+from := (e.chan * 120 + _BANDS[i]) << lm
+tmp := e.tmp
+_copy(x, from, tmp, 0, n)
+mut best := _flatness(tmp, 0, n, transient ? (lm as f64) * bias : 0.0)
+mut level := 0
+if transient and not narrow:
+_copy(tmp, 0, tmp, 200, n)
+_haar(tmp, 200, n >> lm, 1 << lm)
+v := _flatness(tmp, 200, n, ((lm + 1) as f64) * bias)
+if v < best:
+best = v
+level = -1
+end
+end
+repeat lm + (transient or narrow ? 0 : 1) in k:
+_haar(tmp, 0, n >> k, 1 << k)
+b := transient ? lm - k - 1 : k + 1
+v := _flatness(tmp, 0, n, (b as f64) * bias)
+if v < best:
+best = v
+level = k + 1
+end
+end
+mut metric := transient ? 2 * level : -2 * level
+if narrow and (metric == 0 or metric == -2 * lm):
+metric--
+end
+ret metric
+end
+func _tf_analysis(e &: _CeltEnc, x: f64*, tf: int*, transient: bool, lambda: int, lm: int): int:
+len := e.core.end_band
+bias := 0.04 * math.Max(-0.25, 0.5 - e.estimate)
+repeat len in i:
+e.paths[i] = _tf_metric(e, x, i, transient, lm, bias)
+end
+row := lm * 8 + (transient ? 4 : 0)
+mut select := 0
+mut first := 0
+repeat 3 in pass:
+sel := pass == 2 ? select : pass
+a := 2 * _TF_SELECT[row + 2 * sel]
+b := 2 * _TF_SELECT[row + 2 * sel + 1]
+mut cost0 := 0
+mut cost1 := transient ? 0 : lambda
+repeat len in i:
+if i > 0:
+e.paths[21 + i] = cost0 < cost1 + lambda ? 0 : 1
+e.paths[42 + i] = cost0 + lambda < cost1 ? 0 : 1
+next := _imin(cost0, cost1 + lambda)
+cost1 = _imin(cost0 + lambda, cost1)
+cost0 = next
+end
+cost0 += e.value[i] * _iabs(e.paths[i] - a)
+cost1 += e.value[i] * _iabs(e.paths[i] - b)
+end
+least := _imin(cost0, cost1)
+if pass == 0:
+first = least
+else pass == 1:
+select = least < first and transient ? 1 : 0
+else:
+tf[len - 1] = cost0 < cost1 ? 0 : 1
+end
+end
+mut i := len - 2
+until i >= 0:
+tf[i] = e.paths[(tf[i + 1] == 1 ? 42 : 21) + i + 1]
+i--
+end
+ret select
+end
+func _median3(p: f64*, at: int): f64:
+lo := math.Min(p[at], p[at + 1])
+hi := math.Max(p[at], p[at + 1])
+ret math.Max(lo, math.Min(hi, p[at + 2]))
+end
+func _median5(p: f64*, at: int): f64:
+a := math.Min(p[at], p[at + 1])
+b := math.Max(p[at], p[at + 1])
+c := math.Min(p[at + 3], p[at + 4])
+d := math.Max(p[at + 3], p[at + 4])
+lo := math.Max(a, c)
+hi := math.Min(b, d)
+least := math.Min(lo, hi)
+most := math.Max(lo, hi)
+ret math.Max(least, math.Min(most, p[at + 2]))
+end
+func _follow(e &: _CeltEnc, f: f64*, noise: int, at: int, last &: int):
+p := e.long
+stop := e.core.end_band
+f[at] = p[at]
+repeat 1 to stop - 1 in i:
+if p[at + i] > p[at + i - 1] + 0.5:
+last = i
+end
+f[at + i] = math.Min(f[at + i - 1] + 1.5, p[at + i])
+end
+mut k := last - 1
+until k >= 0:
+f[at + k] = math.Min(f[at + k], math.Min(f[at + k + 1] + 2.0, p[at + k]))
+k--
+end
+repeat 2 to stop - 3 in i:
+f[at + i] = math.Max(f[at + i], _median5(p, at + i - 2) - 1.0)
+end
+low := _median3(p, at) - 1.0
+f[at] = math.Max(f[at], low)
+f[at + 1] = math.Max(f[at + 1], low)
+high := _median3(p, at + stop - 3) - 1.0
+f[at + stop - 2] = math.Max(f[at + stop - 2], high)
+f[at + stop - 1] = math.Max(f[at + stop - 1], high)
+repeat stop in i:
+f[at + i] = math.Max(f[at + i], f[noise + i])
+end
+end
+func _dynalloc(e &: _CeltEnc, offsets: int*, transient: bool, bytes: int, ch: int, lm: int): f64:
+start := e.core.start
+stop := e.core.end_band
+f := e.tmp
+noise := 60
+mask := 90
+sig := 120
+mut depth := -31.9
+repeat stop in i:
+offsets[i] = 0
+f[noise + i] = 0.0625 * (_LOG_N[i] as f64) - 6.5 - _ENERGY_MEAN[i] + 0.0062 * (((i + 5) * (i + 5)) as f64)
+mut v := e.log[i] - f[noise + i]
+if ch == 2:
+v = math.Max(v, e.log[21 + i] - f[noise + i])
+end
+depth = math.Max(depth, v)
+f[sig + i] = v
+f[mask + i] = i > 0 ? math.Max(v, f[mask + i - 1] - 2.0) : v
+end
+mut k := stop - 2
+until k >= 0:
+f[mask + k] = math.Max(f[mask + k], f[mask + k + 1] - 3.0)
+k--
+end
+repeat stop in i:
+ratio := f[sig + i] - math.Max(math.Max(0.0, depth - 12.0), f[mask + i])
+e.weight[i] = 32 >> _iclamp(-_floor(0.5 + ratio), 0, 5)
+end
+e.boost = 0
+if bytes <= 50 or lm < 1:
+repeat stop in i:
+e.value[i] = 13
+end
+ret depth
+end
+mut last := 0
+repeat ch in c:
+_follow(e, f, noise, c * 21, last)
+end
+halve := (not e.vbr or e.constrained) and not transient
+strict := not e.vbr or (e.constrained and not transient)
+cap := ((2 * bytes) / 3) << 6
+mut full := false
+repeat start to stop - 1 in i:
+mut v := 0.0
+if ch == 2:
+r := math.Max(f[21 + i], f[i] - 4.0)
+l := math.Max(f[i], r - 4.0)
+v = 0.5 * (math.Max(0.0, e.log[i] - l) + math.Max(0.0, e.log[21 + i] - r))
+else:
+v = math.Max(0.0, e.log[i] - f[i])
+end
+e.value[i] = _floor(0.5 + 13.0 * _exp2(math.Min(v, 4.0)))
+if halve:
+v *= 0.5
+end
+if i < 8:
+v *= 2.0
+end
+if i >= 12:
+v *= 0.5
+end
+v = math.Min(v, 4.0) + 1.0e-9
+width := (ch * _width(i)) << lm
+mut boost := 0
+mut bits := 0
+if width < 6:
+boost = v as int
+bits = (boost * width) << 3
+else width > 48:
+boost = (v * 8.0) as int
+bits = ((boost * width) << 3) / 8
+else:
+boost = (v * (width as f64) / 6.0) as int
+bits = (boost * 6) << 3
+end
+if not full:
+if strict and ((e.boost + bits) >> 6) > (2 * bytes) / 3:
+offsets[i] = cap - e.boost
+e.boost = cap
+full = true
+else:
+offsets[i] = boost
+e.boost += bits
+end
+end
+end
+ret depth
+end
+func _spreading(e &: _CeltEnc, x: f64*, update: bool, ch: int, lm: int): int:
+stop := e.core.end_band
+if (_width(stop - 1) << lm) <= 8:
+ret 0
+end
+mut sum := 0
+mut bands := 0
+mut high := 0
+repeat ch in c:
+repeat stop in i:
+n := _width(i) << lm
+if n > 8:
+at := (c * 120 + _BANDS[i]) << lm
+mut t0 := 0
+mut t1 := 0
+mut t2 := 0
+repeat n in j:
+v := x[at + j] * x[at + j] * (n as f64)
+if v < 0.25:
+t0++
+if v < 0.0625:
+t1++
+if v < 0.015625:
+t2++
+end
+end
+end
+end
+if i > 17:
+high += (32 * (t1 + t0)) / n
+end
+score := (2 * t2 >= n ? 1 : 0) + (2 * t1 >= n ? 1 : 0) + (2 * t0 >= n ? 1 : 0)
+sum += score * e.weight[i]
+bands += e.weight[i]
+end
+end
+end
+if update:
+if high > 0:
+high /= ch * (stop - 17)
+end
+e.hf = (e.hf + high) >> 1
+level := e.hf + (e.tapset == 2 ? 4 : (e.tapset == 0 ? -4 : 0))
+e.tapset = level > 22 ? 2 : (level > 18 ? 1 : 0)
+end
+sum = ((sum << 8) / bands + e.tonal) >> 1
+e.tonal = sum
+sum = (3 * sum + ((3 - e.spread) << 7) + 66) >> 2
+if sum < 80:
+ret 3
+end
+if sum < 256:
+ret 2
+end
+ret sum < 384 ? 1 : 0
+end
+func _alloc_trim(e &: _CeltEnc, x: f64*, rate: int, ch: int, lm: int): int:
+stop := e.core.end_band
+mut trim := 5.0
+if rate < 64000:
+trim = 4.0
+else rate < 80000:
+trim = 4.0 + (((rate - 64000) >> 10) as f64) / 16.0
+end
+if ch == 2:
+n := 120 << lm
+mut sum := 0.0
+mut least := 0.0
+repeat _imax(8, e.intensity) in i:
+at := _BANDS[i] << lm
+v := _inner(x, at, x, n + at, _width(i) << lm)
+if i < 8:
+sum += v
+least = math.Min(1.0, math.Abs(0.125 * sum))
+else:
+least = math.Min(least, math.Abs(v))
+end
+end
+sum = math.Min(1.0, math.Abs(0.125 * sum))
+a := _log2(1.001 - sum * sum)
+b := math.Max(0.5 * a, _log2(1.001 - least * least))
+trim += math.Max(-4.0, 0.75 * a)
+e.saving = math.Min(e.saving + 0.25, -(0.5 * b))
+end
+mut diff := 0.0
+repeat ch in c:
+repeat stop - 1 in i:
+diff += e.log[c * 21 + i] * ((2 + 2 * i - stop) as f64)
+end
+end
+diff /= (ch * (stop - 1)) as f64
+trim -= math.Max(-2.0, math.Min(2.0, (diff + 1.0) / 6.0))
+trim -= 2.0 * e.estimate
+ret _iclamp(_floor(0.5 + trim), 0, 10)
+end
+func _dual_better(x: f64*, lm: int): bool:
+mut lr := 1.0e-15
+mut ms := 1.0e-15
+n := 120 << lm
+repeat _BANDS[13] << lm in j:
+l := x[j]
+r := x[n + j]
+lr += math.Abs(l) + math.Abs(r)
+ms += math.Abs(l + r) + math.Abs(l - r)
+end
+bins := _BANDS[13] << (lm + 1)
+ret ((bins + (lm <= 1 ? 5 : 13)) as f64) * 0.707107 * ms > (bins as f64) * lr
+end
+package opus
 const _WINDOW := [
 6.7286966e-05, 0.00060551348, 0.001681597, 0.0032947962, 0.0054439943, 0.0081276923, 0.011344001,
 0.015090633, 0.019364886, 0.024163635, 0.029483315, 0.035319905, 0.041668911, 0.048525347,
@@ -43252,6 +44872,394 @@ const _ENERGY_PRED := [
 const _ENERGY_BETA := [
 0.920013427734375, 0.67999267578125, 0.3699951171875, 0.20001220703125
 ]
+package opus
+import compress
+import mem
+const _BAND_RATE := [9000, 9000, 11000, 12000]
+const _BAND_VOICE := [0, 0, 2500, 2000]
+const _BAND_HOLD := [700, 700, 1000, 2000]
+const _BAND_STOP := [13, 17, 17, 19, 21]
+struct _EncState:
+pub rate: int = 0
+pub channels: int = 0
+pub frame: int = 0
+pub bitrate: int = 0
+pub vbr: bool = true
+pub complexity: int = 9
+pub loss: int = 0
+pub voice: int = 48
+pub celt: _CeltEnc = _CeltEnc {}
+pub work: _Work = _Work {}
+pub coder: _RangeCoder = _RangeCoder {}
+pub coded: int = 1
+pub band: int = 4
+pub auto_band: int = 4
+pub first: bool = true
+pub width: int = 16384
+pub dc0: f64 = 0.0
+pub dc1: f64 = 0.0
+pub pcm: f64* = null
+pub input: f64* = null
+pub parts: u8* = null
+pub out: u8* = null
+pub sizes: int* = null
+pub range: u32 = 0 as u32
+end
+@en "Encoder"
+@fa "کدگذار"
+pub struct Encoder:
+@en "rate"
+@fa "نرخ"
+pub rate: int = 0
+@en "channels"
+@fa "کانال ها"
+pub channels: int = 0
+@en "state"
+@fa "وضعیت"
+pub state: _EncState = _EncState {}
+@en "Ready"
+@fa "آماده است"
+pub func Ready(): bool:
+ret this.state.pcm != null
+end
+@en "SetBitrate"
+@fa "تنظیم نرخ بیت"
+pub func SetBitrate(bits: int):
+this.state.bitrate = bits <= 0 ? 0 : _iclamp(bits, 6000, 300000 * _imax(1, this.channels))
+end
+@en "SetFrame"
+@fa "تنظیم فریم"
+pub func SetFrame(ms: f64): bool:
+if not (ms >= 2.5 and ms <= 60.0):
+ret false
+end
+samples := ((ms * (this.rate as f64)) / 1000.0) as int
+ret _set_frame(this.state, samples)
+end
+@en "SetComplexity"
+@fa "تنظیم پیچیدگی"
+pub func SetComplexity(level: int):
+this.state.complexity = _iclamp(level, 0, 10)
+end
+@en "SetVBR"
+@fa "تنظیم نرخ متغیر"
+pub func SetVBR(enabled: bool):
+this.state.vbr = enabled
+end
+@en "SetLoss"
+@fa "تنظیم گم‌شدن"
+pub func SetLoss(percent: int):
+this.state.loss = _iclamp(percent, 0, 100)
+end
+@en "FrameSamples"
+@fa "نمونه های فریم"
+pub func FrameSamples(): int:
+ret this.state.frame
+end
+@en "Delay"
+@fa "تاخیر"
+pub func Delay(): int:
+ret this.rate / 400
+end
+@en "Encode"
+@fa "کدگذاری"
+pub func Encode(pcm: Vector<i16>, ok &: bool): compress.ByteBuf:
+ok = this.Ready() and pcm.Len() == this.state.frame * this.channels
+ret _encode_take(this.state, pcm, ok)
+end
+@en "FinalRange"
+@fa "دامنه پایانی"
+pub func FinalRange(): u32:
+ret this.state.range
+end
+@en "Reset"
+@fa "بازنشانی"
+pub func Reset():
+_encoder_reset(this.state)
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+_encoder_free(this.state)
+end
+end
+func _set_frame(st &: _EncState, samples: int): bool:
+unit := st.rate / 400
+if unit == 0 or samples % unit != 0:
+ret false
+end
+count := samples / unit
+if count != 1 and count != 2 and count != 4 and count != 8 and count != 16 and count != 24:
+ret false
+end
+st.frame = samples
+ret true
+end
+func _fair_rate(st &: _EncState, bitrate: int, ch: int, frames: int, celt: bool): int:
+mut v := bitrate
+if frames > 50:
+v -= (40 * ch + 20) * (frames - 50)
+end
+if not st.vbr:
+v -= v / 12
+end
+v = (v * (90 + st.complexity)) / 100
+if celt:
+ret st.complexity < 5 ? (v * 9) / 10 : v
+end
+ret v - (v * st.loss) / (12 * st.loss + 20)
+end
+func _pick_channels(st &: _EncState, bitrate: int, frames: int):
+if st.channels == 2:
+limit := 17000 + ((st.voice * st.voice * 2000) >> 14)
+rate := _fair_rate(st, bitrate, 2, frames, false)
+st.coded = rate > limit + (st.coded == 2 ? -1000 : 1000) ? 2 : 1
+end
+end
+func _pick_band(st &: _EncState, rate: int):
+mut band := 4
+until band > 0:
+mut limit := _BAND_RATE[band - 1] + ((st.voice * st.voice * _BAND_VOICE[band - 1]) >> 14)
+if not st.first:
+limit += st.auto_band >= band ? -_BAND_HOLD[band - 1] : _BAND_HOLD[band - 1]
+end
+if rate >= limit:
+break
+end
+band--
+end
+if band == 1:
+band = 2
+end
+st.auto_band = band
+most := st.rate <= 8000 ? 0 : (st.rate <= 16000 ? 2 : (st.rate <= 24000 ? 3 : 4))
+st.band = _imin(band, most)
+end
+func _narrow_stereo(st &: _EncState, frame: int, rate: int):
+mut width := 16384
+if rate < 16000:
+width = 0
+else rate <= 32000:
+width = 16384 - (2048 * (32000 - rate)) / (rate - 14000)
+end
+if st.channels == 2 and (st.width < 16384 or width < 16384):
+g0 := 1.0 - (st.width as f64) / 16384.0
+g1 := 1.0 - (width as f64) / 16384.0
+step := 48000 / st.rate
+repeat frame in i:
+mut g := g1
+if i * step < 120:
+w := _WINDOW[i * step] * _WINDOW[i * step]
+g = w * g1 + (1.0 - w) * g0
+end
+d := g * 0.5 * (st.input[2 * i] - st.input[2 * i + 1])
+st.input[2 * i] -= d
+st.input[2 * i + 1] += d
+end
+st.width = width
+end
+end
+func _reject_dc(st &: _EncState, at: int, frame: int, c: int, memory: f64): f64:
+coef := 18.9 / (st.rate as f64)
+mut m := memory
+repeat frame in i:
+k := i * st.channels + c
+x := st.pcm[at + k]
+st.input[k] = x - m
+m = coef * x + 1.0e-30 + (1.0 - coef) * m
+end
+ret m
+end
+func _celt_toc(st &: _EncState, frame: int): int:
+units := (frame * 400) / st.rate
+size := units >= 8 ? 3 : units >> 1
+ret 128 | (_imax(0, st.band - 1) << 5) | (size << 3) | (st.coded == 2 ? 4 : 0)
+end
+func _encode_frame(st &: _EncState, at: int, frame: int, dst: int, room: int, fixed: bool): int:
+frames := st.rate / frame
+mut most := _imin(1276, room)
+mut bitrate := st.bitrate > 0 ? st.bitrate : 60 * frames + st.rate * st.channels
+bitrate = _imax(bitrate, 24 * frames)
+if not st.vbr:
+most = _imin((12 * bitrate / 8 + 6 * frames) / (12 * frames), most)
+bitrate = most * frames * 8
+end
+if not fixed:
+_pick_channels(st, bitrate, frames)
+_pick_band(st, _fair_rate(st, bitrate, st.coded, frames, true))
+end
+rate := _fair_rate(st, bitrate, st.coded, frames, true)
+st.dc0 = _reject_dc(st, at, frame, 0, st.dc0)
+if st.channels == 2:
+st.dc1 = _reject_dc(st, at, frame, 1, st.dc1)
+end
+_narrow_stereo(st, frame, rate)
+st.celt.core.coded = st.coded
+st.celt.core.end_band = _BAND_STOP[st.band]
+st.celt.complexity = st.complexity
+st.celt.loss = st.loss
+st.celt.vbr = st.vbr
+st.celt.bitrate = st.vbr ? bitrate : -1
+_ec_enc_init(st.coder, st.parts, dst + 1, most - 1)
+size := _celt_encode(st.celt, st.work, st.coder, st.input, 0, frame, most - 1)
+st.parts[dst] = _celt_toc(st, frame) as u8
+st.range = st.celt.core.rng
+st.first = false
+ret size + 1
+end
+func _put_size(out: u8*, at: int, size: int): int:
+if size < 252:
+out[at] = size as u8
+ret at + 1
+end
+first := 252 + (size & 3)
+out[at] = first as u8
+out[at + 1] = ((size - first) >> 2) as u8
+ret at + 2
+end
+func _join(st &: _EncState, count: int, stride: int, target: int): int:
+out := st.out
+toc := (st.parts[0] as int) & 252
+mut same := true
+mut body := 0
+repeat count in i:
+st.sizes[i]--
+body += st.sizes[i]
+if st.sizes[i] != st.sizes[0]:
+same = false
+end
+end
+mut at := 1
+mut plain := count + 1
+if count == 2 and not same:
+at = _put_size(out, at, st.sizes[0])
+plain = 2
+end
+if count == 1:
+plain = 0
+else count == 2 and same:
+plain = 1
+end
+if count > 2 or at + body < target:
+mut head := 2
+if not same:
+repeat count - 1 in i:
+head += st.sizes[i] < 252 ? 1 : 2
+end
+end
+pad := _imax(0, target - head - body)
+out[1] = (count | (same ? 0 : 128) | (pad > 0 ? 64 : 0)) as u8
+at = 2
+if pad > 0:
+repeat (pad - 1) / 255:
+out[at] = 255 as u8
+at++
+end
+out[at] = ((pad - 1) % 255) as u8
+at++
+end
+if not same:
+repeat count - 1 in i:
+at = _put_size(out, at, st.sizes[i])
+end
+end
+plain = 3
+end
+out[0] = (toc | plain) as u8
+repeat count in i:
+_bytes_copy(st.parts, i * stride + 1, out, at, st.sizes[i])
+at += st.sizes[i]
+end
+until at < target:
+out[at] = 0 as u8
+at++
+end
+ret at
+end
+func _encode_packet(st &: _EncState): int:
+short := st.rate / 50
+if st.frame <= short:
+size := _encode_frame(st, 0, st.frame, 0, 1276, false)
+_bytes_copy(st.parts, 0, st.out, 0, size)
+ret size
+end
+count := st.frame / short
+mut target := 0
+mut room := 1276
+if not st.vbr:
+bitrate := st.bitrate > 0 ? st.bitrate : 3000 + st.rate * st.channels
+target = (bitrate * count) / 400
+room = _imin(1276, 1 + (target - (count == 2 ? 3 : 2 * count)) / count)
+end
+repeat count in i:
+st.sizes[i] = _encode_frame(st, i * short * st.channels, short, i * 1276, room, i > 0)
+end
+ret _join(st, count, 1276, target)
+end
+func _encode_take(st &: _EncState, pcm: Vector<i16>, ok: bool): compress.ByteBuf:
+mut b := compress.ByteBuf {}
+if ok:
+repeat st.frame * st.channels in i:
+st.pcm[i] = (pcm[i] as f64) / 32768.0
+end
+size := _encode_packet(st)
+b = compress.NewByteBufCap(size)
+compress.BufPushBytes(b, st.out as void*, size)
+end
+ret b
+end
+func _encoder_init(st &: _EncState, rate: int, channels: int):
+st.rate = rate
+st.channels = channels
+st.coded = channels
+st.frame = rate / 50
+_celt_enc_init(st.celt, channels, 48000 / rate)
+_work_init(st.work)
+st.pcm = _floats(5760)
+st.input = _floats(1920)
+st.parts = mem.AllocateZeroed(3840 as u64) as u8*
+st.out = mem.AllocateZeroed(3840 as u64) as u8*
+st.sizes = _ints(3)
+end
+func _encoder_reset(st &: _EncState):
+if st.pcm == null:
+ret
+end
+_celt_enc_reset(st.celt)
+st.coded = st.channels
+st.band = 4
+st.auto_band = 4
+st.first = true
+st.width = 16384
+st.dc0 = 0.0
+st.dc1 = 0.0
+st.range = 0 as u32
+end
+func _encoder_free(st &: _EncState):
+if st.pcm == null:
+ret
+end
+_celt_enc_free(st.celt)
+_work_free(st.work)
+_release(st.pcm)
+_release(st.input)
+mem.Free(st.parts as void*)
+mem.Free(st.out as void*)
+_release_ints(st.sizes)
+st.pcm = null
+end
+@en "NewEncoder"
+@fa "کدگذار نو"
+pub func NewEncoder(rate: int, channels: int): Encoder:
+mut e := Encoder {}
+known := rate == 8000 or rate == 12000 or rate == 16000 or rate == 24000 or rate == 48000
+if known and (channels == 1 or channels == 2):
+e.rate = rate
+e.channels = channels
+_encoder_init(e.state, rate, channels)
+end
+ret e
+end
 package opus
 func _add(a: int, b: int): int:
 ret ((a as u32) + (b as u32)) as int
@@ -43658,6 +45666,45 @@ w1 := _WINDOW[i]
 w2 := _WINDOW[119 - i]
 y[dst + i] = w2 * x2 - w1 * x1
 y[dst + 119 - i] = w1 * x2 + w2 * x1
+end
+end
+func _mdct_forward(t &: _Mdct, x: f64*, src: int, y: f64*, dst: int, f: f64*, shift: int, stride: int):
+n2 := 960 >> shift
+n4 := n2 >> 1
+trig := _mdct_trig(shift)
+rev := _mdct_bitrev(shift)
+scale := 1.0 / (n4 as f64)
+repeat n4 in i:
+a := src + 60 + 2 * i
+b := src + n2 + 59 - 2 * i
+mut re := x[b]
+mut im := x[a]
+if i < 30:
+w1 := _WINDOW[60 + 2 * i]
+w2 := _WINDOW[59 - 2 * i]
+re = w2 * x[a + n2] + w1 * x[b]
+im = w1 * x[a] - w2 * x[b - n2]
+else i >= n4 - 30:
+k := 2 * (i - n4 + 30)
+w1 := _WINDOW[k]
+w2 := _WINDOW[119 - k]
+re = w2 * x[b] - w1 * x[a - n2]
+im = w2 * x[a] + w1 * x[b + n2]
+end
+t0 := t.trig[trig + i]
+t1 := t.trig[trig + n4 + i]
+r := 2 * t.bitrev[rev + i]
+f[r] = scale * (re * t0 - im * t1)
+f[r + 1] = scale * (im * t0 + re * t1)
+end
+_fft_run(t, f, 0, shift)
+repeat n4 in i:
+t0 := t.trig[trig + i]
+t1 := t.trig[trig + n4 + i]
+re := f[2 * i]
+im := f[2 * i + 1]
+y[dst + 2 * stride * i] = im * t1 - re * t0
+y[dst + stride * (n2 - 1 - 2 * i)] = re * t1 + im * t0
 end
 end
 package opus
@@ -44184,6 +46231,211 @@ end
 end
 _ec_update(ec, fl, _imin(fl + fs, 32768), 32768)
 ret val
+end
+package opus
+func _ec_put(ec &: _RangeCoder, v: int):
+if ec.offs + ec.end_offs >= ec.storage:
+ec.failed = true
+ret
+end
+ec.buf[ec.base + ec.offs] = v as u8
+ec.offs++
+end
+func _ec_put_end(ec &: _RangeCoder, v: int):
+if ec.offs + ec.end_offs >= ec.storage:
+ec.failed = true
+ret
+end
+ec.end_offs++
+ec.buf[ec.base + ec.storage - ec.end_offs] = v as u8
+end
+func _ec_carry(ec &: _RangeCoder, c: int):
+if c == 255:
+ec.ext++
+ret
+end
+carry := c >> 8
+if ec.rem >= 0:
+_ec_put(ec, (ec.rem + carry) & 255)
+end
+until ec.ext > (0 as u32):
+_ec_put(ec, (255 + carry) & 255)
+ec.ext--
+end
+ec.rem = c & 255
+end
+func _ec_push(ec &: _RangeCoder):
+until ec.rng <= _EC_BOTTOM:
+_ec_carry(ec, (ec.val >> 23) as int)
+ec.val = (ec.val << 8) & _EC_TOP_MASK
+ec.rng <<= 8
+ec.total += 8
+end
+end
+func _ec_enc_init(ec &: _RangeCoder, buf: u8*, base: int, size: int):
+ec.buf = buf
+ec.base = base
+ec.storage = size
+ec.offs = 0
+ec.end_offs = 0
+ec.end_window = 0 as u32
+ec.end_bits = 0
+ec.total = 33
+ec.rng = _EC_TOP_MASK + (1 as u32)
+ec.rem = -1
+ec.val = 0 as u32
+ec.ext = 0 as u32
+ec.failed = false
+end
+func _ec_narrow(ec &: _RangeCoder, r: u32, fl: int, fh: int, ft: int):
+if fl > 0:
+ec.val += ec.rng - r * ((ft - fl) as u32)
+ec.rng = r * ((fh - fl) as u32)
+else:
+ec.rng -= r * ((ft - fh) as u32)
+end
+_ec_push(ec)
+end
+func _ec_encode(ec &: _RangeCoder, fl: int, fh: int, ft: int):
+_ec_narrow(ec, ec.rng / (ft as u32), fl, fh, ft)
+end
+func _ec_encode_bin(ec &: _RangeCoder, fl: int, fh: int, bits: int):
+_ec_narrow(ec, ec.rng >> bits, fl, fh, 1 << bits)
+end
+func _ec_put_bit(ec &: _RangeCoder, hit: bool, logp: int):
+s := ec.rng >> logp
+r := ec.rng - s
+if hit:
+ec.val += r
+ec.rng = s
+else:
+ec.rng = r
+end
+_ec_push(ec)
+end
+func _ec_put_icdf(ec &: _RangeCoder, s: int, table: int[], at: int, ftb: int):
+r := ec.rng >> ftb
+if s > 0:
+top := table[at + s - 1]
+ec.val += ec.rng - r * (top as u32)
+ec.rng = r * ((top - table[at + s]) as u32)
+else:
+ec.rng -= r * (table[at] as u32)
+end
+_ec_push(ec)
+end
+func _ec_put_bits(ec &: _RangeCoder, v: int, bits: int):
+mut window := ec.end_window
+mut used := ec.end_bits
+if used + bits > 32:
+until used >= 8:
+_ec_put_end(ec, (window & (255 as u32)) as int)
+window >>= 8
+used -= 8
+end
+end
+ec.end_window = window | ((v as u32) << used)
+ec.end_bits = used + bits
+ec.total += bits
+end
+func _ec_put_uint(ec &: _RangeCoder, v: u32, total: u32):
+top := total - (1 as u32)
+mut ftb := _ilog(top)
+if ftb > 8:
+ftb -= 8
+ft := ((top >> ftb) as int) + 1
+fl := (v >> ftb) as int
+_ec_encode(ec, fl, fl + 1, ft)
+_ec_put_bits(ec, (v & (((1 as u32) << ftb) - (1 as u32))) as int, ftb)
+ret
+end
+_ec_encode(ec, v as int, (v as int) + 1, total as int)
+end
+func _ec_put_laplace(ec &: _RangeCoder, value: int, first: int, decay: int): int:
+mut fs := first
+mut fl := 0
+mut coded := value
+if value != 0:
+s := value < 0 ? -1 : 0
+size := _iabs(value)
+fl = fs
+fs = ((32768 - 32 - fs) * (16384 - decay)) >> 15
+mut i := 1
+until fs > 0 and i < size:
+fs *= 2
+fl += fs + 2
+fs = (fs * decay) >> 15
+i++
+end
+if fs == 0:
+most := (32768 - fl - s) >> 1
+di := _imin(size - i, most - 1)
+fl += 2 * di + 1 + s
+fs = _imin(1, 32768 - fl)
+coded = value < 0 ? -(i + di) : i + di
+else:
+fs++
+if value > 0:
+fl += fs
+end
+end
+end
+_ec_encode_bin(ec, fl, fl + fs, 15)
+ret coded
+end
+func _ec_shrink(ec &: _RangeCoder, size: int):
+from := ec.base + ec.storage - ec.end_offs
+dst := ec.base + size - ec.end_offs
+repeat ec.end_offs in i:
+ec.buf[dst + i] = ec.buf[from + i]
+end
+ec.storage = size
+end
+func _ec_done(ec &: _RangeCoder):
+mut l := 32 - _ilog(ec.rng)
+mut mask := _EC_TOP_MASK >> l
+mut stop := (ec.val + mask) & ~mask
+if (stop | mask) >= ec.val + ec.rng:
+l++
+mask >>= 1
+stop = (ec.val + mask) & ~mask
+end
+until l > 0:
+_ec_carry(ec, (stop >> 23) as int)
+stop = (stop << 8) & _EC_TOP_MASK
+l -= 8
+end
+if ec.rem >= 0 or ec.ext > (0 as u32):
+_ec_carry(ec, 0)
+end
+mut window := ec.end_window
+mut used := ec.end_bits
+until used >= 8:
+_ec_put_end(ec, (window & (255 as u32)) as int)
+window >>= 8
+used -= 8
+end
+if ec.failed:
+ret
+end
+mut i := ec.offs
+until i < ec.storage - ec.end_offs:
+ec.buf[ec.base + i] = 0 as u8
+i++
+end
+if used > 0:
+if ec.end_offs >= ec.storage:
+ec.failed = true
+ret
+end
+l = -l
+if ec.offs + ec.end_offs >= ec.storage and l < used:
+window &= ((1 as u32) << l) - (1 as u32)
+ec.failed = true
+end
+at := ec.base + ec.storage - ec.end_offs - 1
+ec.buf[at] = ((ec.buf[at] as int) | ((window & (255 as u32)) as int)) as u8
+end
 end
 package opus
 const _DELAY_DEC := [4, 0, 2, 0, 0, 0, 9, 4, 7, 4, 0, 3, 12, 7, 7]
@@ -117109,9 +119361,10 @@ mem.Free(size as void*)
 ret path + "\x1f2\x1f" + sizes + "\x1f" + str.FromInt(low) + "\x1f" + str.FromInt(high)
 end
 func _follow():
-if _cam_fd >= 0 and _cam_watch == 0:
+want := _cam_fd >= 0 or _cam_news
+if want and _cam_watch == 0:
 _cam_watch = device.Watch(10, (): ret _due() end)
-else _cam_fd < 0 and _cam_watch != 0:
+else not want and _cam_watch != 0:
 device.Unwatch(_cam_watch)
 _cam_watch = 0
 end
@@ -117254,14 +119507,15 @@ end
 end
 mem.Free(buf as void*)
 if failed:
-_stop(4)
 _cam_news = true
+_stop(4)
 end
 end
 func _due(): bool:
 _pump()
 news := _cam_news
 _cam_news = false
+_follow()
 ret news
 end
 func _scale(v: int, middle: int, span: int, base: int): u8:
@@ -117345,8 +119599,8 @@ end
 ret out
 end
 func _os_open(_facing: int, width: int, height: int, fps: int): bool:
-_stop(0)
 _cam_news = false
+_stop(0)
 fd := _first()
 if fd < 0:
 _cam_state = fd == -2 ? 3 : 4
@@ -117364,6 +119618,7 @@ ret true
 end
 func _os_close(): bool:
 was := _cam_fd >= 0
+_cam_news = false
 _stop(0)
 ret was
 end
@@ -118000,6 +120255,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
 const _EAGAIN := -11
 const _EPIPE := -32
 const _PREPARED := 2
+const _RUNNING := 3
 mut _lib := null as void*
 mut _lib_tried := false
 mut _found := -1
@@ -118076,6 +120332,10 @@ f := _a("snd_pcm_recover") as extern func (void*, int, int) int
 ret f(p, err, 1) >= 0
 end
 func _pcm_run(p: void*): bool:
+state := _a("snd_pcm_state") as extern func (void*) int
+if state(p) == _RUNNING:
+ret true
+end
 f := _a("snd_pcm_start") as extern func (void*) int
 ret f(p) >= 0
 end
@@ -118084,7 +120344,7 @@ f := _a("snd_pcm_avail_update") as extern func (void*) size
 ret f(p) as int
 end
 func _follow():
-want := _cap != null or _play != null
+want := _cap != null or _play != null or _changed
 if want and _watch == 0:
 _watch = device.Watch(20, (): ret _due() end)
 else not want and _watch != 0:
@@ -118117,8 +120377,8 @@ if err == _EPIPE:
 _cap_lost += _cap_buffer
 end
 if not _pcm_recover(_cap, err) or not _pcm_run(_cap):
-_cap_end(4)
 _changed = true
+_cap_end(4)
 end
 end
 func _cap_avail(): int:
@@ -118138,8 +120398,8 @@ _play_dry++
 end
 _play_fed = false
 if not _pcm_recover(_play, err):
-_play_end(4)
 _changed = true
+_play_end(4)
 ret false
 end
 ret true
@@ -118183,6 +120443,7 @@ _pump()
 ready := _cap_avail() > 0
 news := _changed
 _changed = false
+_follow()
 ret ready or news
 end
 func _os_supported(): bool:
@@ -544313,6 +546574,216 @@ _bufset(em, skip, _bufat(em, skip) & topmask)
 _putbuf(em, hpr)
 _put8(em, 0xbc)
 ret _rsa_private_op(crt, em.p, em.len, sigout, klen)
+end
+package tls
+import crypto
+import mem
+import time
+const _SS_DAY := 86400
+const _SS_MAX_DAYS := 36500
+const _SS_MAX_NAME := 64
+const _SS_SERIAL := 16
+const _SS_OID_COMMON_NAME := "0603550403"
+const _SS_ALG_ECDSA_SHA256 := "300a06082a8648ce3d040302"
+const _SS_ALG_P256 := "301306072a8648ce3d020106082a8648ce3d030107"
+@en "Identity"
+@fa "شناسنامه"
+pub struct Identity:
+@en "cert"
+@fa "گواهی"
+pub cert: Vector<u8> = Vector {}
+@en "key"
+@fa "کلید"
+pub key: PrivateKey = PrivateKey {}
+@en "Fingerprint"
+@fa "اثر انگشت"
+pub func Fingerprint(): Vector<u8>:
+ret _ss_digest(this.cert)
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+FreePrivateKey(this.key)
+this.cert.Free()
+end
+end
+func _ss_digest(der: Vector<u8>): Vector<u8>:
+mut out := Vector {} as Vector<u8>
+out.Alloc(SHA256_SIZE)
+_sha256(der.data as void*, der.Len(), out.data as void*)
+ret out
+end
+func _ss_wrap(out &: Buf, tag: int, body: Buf):
+_put8(out, tag)
+if body.len < 0x80:
+_put8(out, body.len)
+else body.len < 0x100:
+_put8(out, 0x81)
+_put8(out, body.len)
+else:
+_put8(out, 0x82)
+_put16(out, body.len)
+end
+_putbuf(out, body)
+end
+func _ss_puthex(out &: Buf, text: str):
+mut b := _hexbuf(text)
+_putbuf(out, b)
+_buf_free(b)
+end
+func _ss_put_digits(out &: Buf, value: int, width: int):
+mut scale := 1
+repeat width - 1:
+scale *= 10
+end
+until scale > 0:
+_put8(out, 48 + value / scale % 10)
+scale /= 10
+end
+end
+func _ss_put_time(out &: Buf, at: i64):
+mut t := _newbuf(16)
+defer _buf_free(t)
+year := time.Year(at)
+modern := year < 2050
+_ss_put_digits(t, modern ? year % 100 : year, modern ? 2 : 4)
+_ss_put_digits(t, time.Month(at), 2)
+_ss_put_digits(t, time.Day(at), 2)
+_ss_put_digits(t, time.Hour(at), 2)
+_ss_put_digits(t, time.Minute(at), 2)
+_ss_put_digits(t, time.Second(at), 2)
+_put8(t, 90)
+_ss_wrap(out, modern ? ASN1_UTCTIME : ASN1_GENERALIZEDTIME, t)
+end
+func _ss_put_name(out &: Buf, name: str):
+mut text := _newbuf(name.Len())
+defer _buf_free(text)
+_putstr(text, name)
+mut pair := _newbuf(96)
+defer _buf_free(pair)
+_ss_puthex(pair, _SS_OID_COMMON_NAME)
+_ss_wrap(pair, ASN1_UTF8STRING, text)
+mut entry := _newbuf(96)
+defer _buf_free(entry)
+_ss_wrap(entry, ASN1_SEQUENCE, pair)
+mut part := _newbuf(96)
+defer _buf_free(part)
+_ss_wrap(part, ASN1_SET, entry)
+_ss_wrap(out, ASN1_SEQUENCE, part)
+end
+func _ss_put_bits(out &: Buf, bits: Buf):
+mut b := _newbuf(bits.len + 1)
+defer _buf_free(b)
+_put8(b, 0)
+_putbuf(b, bits)
+_ss_wrap(out, ASN1_BITSTRING, b)
+end
+func _ss_scalar_ok(cv: Curve, scalar: Buf): bool:
+k := _fe_from_bytes(scalar.p, cv.nb)
+ret not _fe_is_zero(k, cv.nl) and _fe_lt(k, cv.n, cv.nl)
+end
+func _ss_p256_generate(scalar &: Buf, point &: Buf): bool:
+cv := _curve_p256()
+mut x := _newbuf(cv.nb)
+defer _buf_free(x)
+mut y := _newbuf(cv.nb)
+defer _buf_free(y)
+_putzeros(x, cv.nb)
+_putzeros(y, cv.nb)
+repeat 16:
+_bufreset(scalar)
+_putzeros(scalar, cv.nb)
+crypto.RandomBytes(scalar.p, cv.nb)
+if _ss_scalar_ok(cv, scalar) and _p256_base_mul(scalar.p, x.p, y.p):
+_bufreset(point)
+_put8(point, 0x04)
+_putbuf(point, x)
+_putbuf(point, y)
+ret not scalar.bad and not point.bad
+end
+end
+ret false
+end
+func _ss_tbs(name: str, days: int, point: Buf, out &: Buf):
+mut body := _newbuf(512)
+defer _buf_free(body)
+_ss_puthex(body, "a003020102")
+mut serial := _newbuf(_SS_SERIAL)
+defer _buf_free(serial)
+_putzeros(serial, _SS_SERIAL)
+crypto.RandomBytes(serial.p, _SS_SERIAL)
+_bufset(serial, 0, (_bufat(serial, 0) & 0x3F) | 0x40)
+_ss_wrap(body, ASN1_INTEGER, serial)
+_ss_puthex(body, _SS_ALG_ECDSA_SHA256)
+_ss_put_name(body, name)
+now := time.Now()
+mut validity := _newbuf(64)
+defer _buf_free(validity)
+_ss_put_time(validity, now - (_SS_DAY as i64))
+_ss_put_time(validity, now + (days as i64) * (_SS_DAY as i64))
+_ss_wrap(body, ASN1_SEQUENCE, validity)
+_ss_put_name(body, name)
+mut spki := _newbuf(128)
+defer _buf_free(spki)
+_ss_puthex(spki, _SS_ALG_P256)
+_ss_put_bits(spki, point)
+_ss_wrap(body, ASN1_SEQUENCE, spki)
+_ss_wrap(out, ASN1_SEQUENCE, body)
+end
+func _ss_sign(scalar: Buf, content: Buf, sig &: Buf): bool:
+mut digest := _newbuf(SHA256_SIZE)
+defer _buf_free(digest)
+_putzeros(digest, SHA256_SIZE)
+_sha256(content.p, content.len, digest.p)
+mut r := _newbuf(32)
+defer _buf_free(r)
+mut s := _newbuf(32)
+defer _buf_free(s)
+_putzeros(r, 32)
+_putzeros(s, 32)
+if not _ecdsa_p256_sign(scalar.p, digest.p, SHA256_SIZE, r.p, s.p):
+ret false
+end
+_ecdsa_der_encode(r.p, s.p, 32, sig)
+ret not sig.bad
+end
+@en "SelfSigned"
+@fa "شناسنامه خود امضا"
+pub func SelfSigned(name: str, days: int): Identity throw:
+if name.Len() == 0 or name.Len() > _SS_MAX_NAME:
+throw Error.New(ErrorKind.InvalidArgument, "the certificate name must have 1 to 64 bytes")
+end
+if days < 1 or days > _SS_MAX_DAYS:
+throw Error.New(ErrorKind.OutOfRange, "the certificate must last 1 to 36500 days")
+end
+mut scalar := _newbuf(32)
+defer _buf_wipe(scalar)
+mut point := _newbuf(65)
+defer _buf_free(point)
+mut body := _newbuf(600)
+defer _buf_free(body)
+mut sig := _newbuf(80)
+defer _buf_free(sig)
+if not _ss_p256_generate(scalar, point):
+throw Error.New(ErrorKind.Internal, "could not make a P-256 key")
+end
+_ss_tbs(name, days, point, body)
+if body.bad or not _ss_sign(scalar, body, sig):
+throw Error.New(ErrorKind.Internal, "could not sign the certificate")
+end
+_ss_puthex(body, _SS_ALG_ECDSA_SHA256)
+_ss_put_bits(body, sig)
+mut der := _newbuf(700)
+defer _buf_free(der)
+_ss_wrap(der, ASN1_SEQUENCE, body)
+mut id := Identity {}
+id.cert.Alloc(der.len)
+mem.Copy(id.cert.data as void*, der.p, der.len as u64)
+id.key.pk_alg = PK_EC_P256
+id.key.ec_scalar = _newbuf(32)
+_putbuf(id.key.ec_scalar, scalar)
+id.key.ok = true
+ret id
 end
 package tls
 mut _st_fails := 0

@@ -1,5 +1,7 @@
 # Testing Salam programs
 
+Most of this page needs a release newer than 0.7.6 (`salam version` prints yours).
+
 `salam test` discovers and runs test files. It needs no configuration: point it
 at a directory (the default is the current one) and it walks it recursively.
 
@@ -225,9 +227,11 @@ FAIL drift/lines.salam: 1 check(s) failed (40.2ms)
 `salam test --update` rewrites what the program produced into the golden files
 instead of failing: every `.out` and `.err` file that differs, and the
 `// EXPECT:` lines of a program that has them, one line of output per comment,
-in the place of the old ones. Each file it changes is listed with `updated`.
-Unit test processes run with `SALAM_TEST_UPDATE=1` in their environment, so a
-test can rewrite its own golden files. Read the diff before you commit it.
+in the place of the old ones. A program that times out or ends with the wrong
+exit code is not updated, because its output may be cut short. Each file that
+changes is listed with `updated`. Unit test processes run with
+`SALAM_TEST_UPDATE=1` in their environment, so a test can rewrite its own golden
+files. Read the diff before you commit it.
 
 ## Options
 
@@ -307,7 +311,8 @@ runs `test_x` and, inside it, only the subtests whose name contains `case_1`.
 with a `/` skips only the subtests, never the parent.
 
 `salam test math_test.salam:23` runs the test whose function holds line 23, which
-is what an editor sends for "run the test under the cursor".
+is what an editor sends for "run the test under the cursor". When that line is in
+a `bench_` function, the benchmark runs, as with `--bench`.
 
 Every run remembers its failures, per working directory, in a small file under
 the system temporary directory. `salam test --rerun-failed` runs only those
@@ -348,8 +353,8 @@ PASS: 3 tests in 1 files
 ```
 
 It checks the modification time and size of the files about twice a second, so
-it works the same on every system. Ctrl+C stops it; a round that is running
-stops starting new files.
+it works the same on every system. Ctrl+C stops it, and the tests that are
+running with it.
 
 ## Assertions
 
@@ -802,6 +807,8 @@ and `--bench` are refused.
 - `1`: at least one test failed, or `--run` matched nothing
 - `2`: the command itself is wrong (a file cannot be read, an unknown
   `--format`, a `FILE:LINE` that no test function holds)
+- `130`: stopped with Ctrl+C (or `SIGTERM`) on Linux and macOS; the running tests
+  are ended and their temporary files removed
 
 ## Reporting
 

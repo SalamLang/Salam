@@ -73,6 +73,8 @@ const media = Object.assign(new EventTarget(), {
   },
 });
 
+if (!globalThis.navigator) globalThis.navigator = {};
+
 Object.defineProperty(globalThis.navigator, "mediaDevices", {
   configurable: true,
   get: () => (fake.mode === "insecure" ? undefined : media),

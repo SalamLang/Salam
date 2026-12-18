@@ -87657,6 +87657,10 @@ _salam_argv = argv
 end
 func salam_args(out_count: void*): void*:
 oc := out_count as int*
+if SALAM_OS_WINDOWS and not SALAM_FREESTANDING:
+wide := _windows_args(oc)
+if wide != null: ret wide end
+end
 n := _salam_argc
 mut slots := n
 if slots < 1: slots = 1 end
@@ -87791,6 +87795,8 @@ extern:
 func FindFirstFileW(pat: void*, data: void*): void*
 func FindNextFileW(h: void*, data: void*): int
 func FindClose(h: void*): int
+func GetCommandLineW(): void*
+func GetEnvironmentVariableW(name: void*, buf: void*, size: u32): u32
 func _wopen(path: void*, flags: int, mode: int): int
 func _fdopen(fd: int, mode: str): void*
 func MultiByteToWideChar(
@@ -87851,6 +87857,106 @@ buf := mem.MustAllocateZeroed((n + 1) as u64)
 WideCharToMultiByte(65001 as u32, 0 as u32, w, -1, buf, n, null, null)
 ret buf as str
 end
+func _windows_env(name: str): str:
+key := _str_to_wide(name)
+need := GetEnvironmentVariableW(key, null, 0 as u32)
+if need == (0 as u32):
+mem.Free(key)
+ret str.Clone("")
+end
+buf := mem.MustAllocateZeroed(((need as u64) + (1 as u64)) * (2 as u64))
+GetEnvironmentVariableW(key, buf, need)
+mem.Free(key)
+out := _wide_to_utf8(buf)
+mem.Free(buf)
+ret out
+end
+func _windows_line_is_ascii(line: u16*): bool:
+mut i := 0
+until line[i] != (0 as u16):
+if line[i] > (127 as u16): ret false end
+i++
+end
+ret true
+end
+func _windows_split_line(line: u16*): Vector<str>:
+mut out := Vector {} as Vector<str>
+mut n := 0
+until line[n] != (0 as u16): n++ end
+word := mem.MustAllocateZeroed(((n + 1) as u64) * (2 as u64)) as u16*
+mut i := 0
+mut len := 0
+mut quoted := false
+until line[i] != (0 as u16) and (quoted or line[i] > (32 as u16)):
+if line[i] == (34 as u16):
+quoted = not quoted
+else:
+word[len] = line[i]
+len++
+end
+i++
+end
+word[len] = 0 as u16
+out.Push(_wide_to_utf8(word as void*))
+until true:
+until line[i] == (32 as u16) or line[i] == (9 as u16): i++ end
+if line[i] == (0 as u16): break end
+len = 0
+quoted = false
+until line[i] != (0 as u16):
+c := line[i]
+if not quoted and (c == (32 as u16) or c == (9 as u16)): break end
+if c == (92 as u16):
+mut slashes := 0
+until line[i] == (92 as u16):
+slashes++
+i++
+end
+before_quote := line[i] == (34 as u16)
+repeat before_quote ? slashes / 2 : slashes:
+word[len] = 92 as u16
+len++
+end
+if before_quote and slashes % 2 == 1:
+word[len] = 34 as u16
+len++
+i++
+end
+continue
+end
+if c == (34 as u16):
+if quoted and line[i + 1] == (34 as u16):
+word[len] = 34 as u16
+len++
+i += 2
+continue
+end
+quoted = not quoted
+i++
+continue
+end
+word[len] = c
+len++
+i++
+end
+word[len] = 0 as u16
+out.Push(_wide_to_utf8(word as void*))
+end
+mem.Free(word as void*)
+ret out
+end
+func _windows_args(out_count: int*): void*:
+line := GetCommandLineW() as u16*
+if line == null: ret null end
+if _windows_line_is_ascii(line): ret null end
+words := _windows_split_line(line)
+n := words.Len()
+arr := mem.MustAllocate((n as u64) * (size(str) as u64)) as str*
+repeat n in i: arr[i] = words.Get(i) end
+words.Free()
+out_count[0] = n
+ret arr as void*
+end
 func _wopen_flags(mode: str): int:
 O_RDONLY := 0
 O_WRONLY := 1
@@ -87873,9 +87979,13 @@ end
 end
 export:
 func salam_env(name: str): str:
+if SALAM_OS_WINDOWS:
+ret _windows_env(name)
+else:
 v := getenv(name)
 if v == null: ret str.Clone("") end
 ret str.Clone(v as str)
+end
 end
 func salam_open(path: str, mode: str): File*:
 if SALAM_OS_WINDOWS:
@@ -158011,15 +158121,32 @@ import io
 import fs.path
 import encoding.envfile
 if SALAM_OS_WINDOWS:
+import mem
+import text
+end
+if SALAM_OS_WINDOWS:
 extern:
-func getenv(name: str): void*
 func _putenv_s(name: str, value: str): int
+func GetEnvironmentVariableW(name: void*, buf: void*, size: u32): u32
+func SetEnvironmentVariableW(name: void*, value: void*): int
+func salam_env(name: str): str
 end
 else:
 extern:
 func getenv(name: str): void*
 func setenv(name: str, value: str, overwrite: int): int
 func unsetenv(name: str): int
+end
+end
+if SALAM_OS_WINDOWS:
+func _set_wide(name: str, value: str): bool:
+if _putenv_s(name, value) != 0: ret false end
+key := text.ToUtf16(name)
+wide := text.ToUtf16(value)
+ok := SetEnvironmentVariableW(key, value.Len() > 0 ? wide : null)
+mem.Free(key)
+mem.Free(wide)
+ret ok != 0 or value.Len() == 0
 end
 end
 func _base_from_names(names: Vector<str>): envfile.Doc:
@@ -158066,9 +158193,13 @@ end
 @en "Get"
 @fa "دریافت"
 pub func Get(name: str): str:
+if SALAM_OS_WINDOWS:
+ret salam_env(name)
+else:
 v := getenv(name)
 if v == null: ret "" end
 ret str.Clone(v as str)
+end
 end
 @en "GetOr"
 @fa "دریافت با پیش فرض"
@@ -158079,7 +158210,16 @@ ret v
 end
 @en "Has"
 @fa "دارد"
-pub func Has(name: str): bool: ret getenv(name) != null end
+pub func Has(name: str): bool:
+if SALAM_OS_WINDOWS:
+key := text.ToUtf16(name)
+size := GetEnvironmentVariableW(key, null, 0 as u32)
+mem.Free(key)
+ret size > (0 as u32)
+else:
+ret getenv(name) != null
+end
+end
 @en "GetInt"
 @fa "دریافت صحیح"
 pub func GetInt(name: str, def: i64): i64:
@@ -158104,10 +158244,10 @@ end
 if SALAM_OS_WINDOWS:
 @en "Set"
 @fa "تنظیم"
-pub func Set(name: str, value: str): bool: ret _putenv_s(name, value) == 0 end
+pub func Set(name: str, value: str): bool: ret _set_wide(name, value) end
 @en "Unset"
 @fa "حذف"
-pub func Unset(name: str): bool: ret _putenv_s(name, "") == 0 end
+pub func Unset(name: str): bool: ret _set_wide(name, "") end
 else:
 @en "Set"
 @fa "تنظیم"
@@ -162190,8 +162330,11 @@ package filepath
 import mem
 import str
 if SALAM_OS_WINDOWS:
+import text
+end
+if SALAM_OS_WINDOWS:
 extern:
-func GetCurrentDirectoryA(sz: int, buf: void*): int
+func GetCurrentDirectoryW(sz: int, buf: void*): int
 end
 else:
 extern:
@@ -162225,9 +162368,9 @@ func _fp_cwd(): str:
 buf := mem.Allocate(2048 as u64)
 mut s := str.Clone("")
 if SALAM_OS_WINDOWS:
-n := GetCurrentDirectoryA(2048, buf)
-if n > 0 and n < 2048:
-t := str.Clone(buf as str)
+n := GetCurrentDirectoryW(1024, buf)
+if n > 0 and n < 1024:
+t := text.FromUtf16(buf)
 mem.Free(s as void*)
 s = t
 end
@@ -164840,6 +164983,9 @@ import str
 import filepath
 import os.error
 import mem
+if SALAM_OS_WINDOWS:
+import text
+end
 extern:
 func fread(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
 func fwrite(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
@@ -164852,7 +164998,7 @@ func fflush(stream: void*): int
 end
 if SALAM_OS_WINDOWS:
 extern:
-func MoveFileExA(existing: str, new_path: str, flags: int): int
+func MoveFileExW(existing: void*, new_path: void*, flags: u32): int
 func _fileno(fp: void*): int
 func _commit(fd: int): int
 end
@@ -164912,8 +165058,12 @@ end
 end
 if SALAM_OS_WINDOWS:
 func _atomic_rename(tmp: str, path: str): int:
-if MoveFileExA(tmp, path, 9) == 0: ret -1 end
-ret 0
+from := text.ToUtf16(tmp)
+dest := text.ToUtf16(path)
+moved := MoveFileExW(from, dest, 9 as u32)
+mem.Free(from)
+mem.Free(dest)
+ret moved == 0 ? -1 : 0
 end
 else:
 func _atomic_rename(tmp: str, path: str): int:
@@ -434203,6 +434353,14 @@ keys.Push(k)
 end
 end
 defer _free_strs(embeds)
+mut flat := Vector {} as Vector<str>
+defer _free_strs(flat)
+each em in embeds:
+each inner in _sub_keys(all, em):
+flat.Push(inner)
+keys.Push(inner)
+end
+end
 _absorb_all(d, env, root_name)
 mut names := Vector {} as Vector<str>
 defer _free_strs(names)
@@ -437799,20 +437957,6 @@ end
 end
 ret str.BufStr(b)
 end
-func _snake(s: str): str:
-mut b := str.NewBuilder()
-defer str.BufFree(b)
-repeat s.Len() in i:
-c := _byte(s, i)
-if _is_upper(c):
-str.BufAppendChar(b, 95)
-str.BufAppendChar(b, c + 32)
-else:
-str.BufAppendChar(b, c)
-end
-end
-ret str.BufStr(b)
-end
 func _prop_index(d: _Def, key: str): int:
 repeat d.props.Len() in i:
 if _name_is(key, d.props.Get(i).name): ret i end
@@ -438496,10 +438640,6 @@ if mode == 1:
 nk := _camel(key)
 _jkey(b, nk)
 mem.Free(nk as void*)
-else mode == 2:
-nk := _snake(key)
-_jkey(b, nk)
-mem.Free(nk as void*)
 else:
 _jkey(b, key)
 end
@@ -438530,9 +438670,54 @@ p := _ws(s, n, 0)
 if _rekey_into(b, s, n, p, mode, omit, 0) < 0: ret str.Clone(s) end
 ret str.BufStr(b)
 end
-func _value_into(b &: str.StringBuilder, m: _Mem):
+func _named_into(b &: str.StringBuilder, sc: _Schema*, ni: int, s: str, a: int, e: int, depth: int):
+nd := sc.nodes.Get(ni)
+c := _byte(s, a)
+if c == 91 and nd.kind == _K_ARR:
+str.BufAppendChar(b, 91)
+its := _items(s, e, a)
+repeat its.Len() in i:
+if i > 0: str.BufAppendChar(b, 44) end
+ia := its.Get(i)
+_named_into(b, sc, nd.item, s, ia, _val_end(s, e, ia, depth + 1), depth + 1)
+end
+its.Free()
+str.BufAppendChar(b, 93)
+ret
+end
+if c != 123 or (nd.kind != _K_MAP and (nd.kind != _K_OBJ or nd.def < 0)):
+_span_into(b, s, a, e)
+ret
+end
+str.BufAppendChar(b, 123)
+ks := _keys_at(s, e, a)
+repeat ks.Len() in i:
+k := ks.Get(i)
+vs := _value_after_key(s, e, k)
+ve := _val_end(s, e, vs, depth + 1)
+if i > 0: str.BufAppendChar(b, 44) end
+key := _unq(s, k, _str_end(s, e, k))
+pi := nd.kind == _K_OBJ ? _prop_index(sc.defs.Get(nd.def), key) : -1
+if pi >= 0:
+pr := sc.defs.Get(nd.def).props.Get(pi)
+_jkey(b, pr.name)
+_named_into(b, sc, pr.node, s, vs, ve, depth + 1)
+else:
+_jkey(b, key)
+if nd.kind == _K_MAP:
+_named_into(b, sc, nd.item, s, vs, ve, depth + 1)
+else:
+_span_into(b, s, vs, ve)
+end
+end
+mem.Free(key as void*)
+end
+ks.Free()
+str.BufAppendChar(b, 125)
+end
+func _value_into(b &: str.StringBuilder, sc: _Schema*, ni: int, m: _Mem):
 if _cfg.output.keys == "camel":
-_rekey_into(b, m.text, m.b, m.a, 2, false, 1)
+_named_into(b, sc, ni, m.text, m.a, m.b, 1)
 else:
 _span_into(b, m.text, m.a, m.b)
 end
@@ -438547,7 +438732,7 @@ if m.bad or m.prop < 0 or m.embed.Len() > 0: continue end
 if not first: str.BufAppendChar(b, 44) end
 first = false
 _jkey(b, d.props.Get(m.prop).name)
-_value_into(b, m)
+_value_into(b, sc, d.props.Get(m.prop).node, m)
 end
 mut done := Vector {} as Vector<str>
 defer done.Free()
@@ -438566,7 +438751,7 @@ if x.bad or x.embed != m.embed: continue end
 if not inner_first: str.BufAppendChar(b, 44) end
 inner_first = false
 _jkey(b, ed.props.Get(x.prop).name)
-_value_into(b, x)
+_value_into(b, sc, ed.props.Get(x.prop).node, x)
 end
 str.BufAppendChar(b, 125)
 end
@@ -518047,7 +518232,7 @@ import filepath
 extern:
 func salam_open(path: str, mode: str): File*
 func salam_os_listdir(path: str, out_count: void*): void*
-func getenv(name: str): void*
+func salam_env(name: str): str
 noret func exit(code: int)
 noret func abort()
 func remove(path: str): int
@@ -518380,9 +518565,7 @@ pub func Env(name: str): str:
 if defined(SALAM_JS):
 ret str.Clone("")
 else:
-v := getenv(name)
-if v == null: ret str.Clone("") end
-ret str.Clone(v as str)
+ret salam_env(name)
 end
 end
 @en "Remove"
@@ -518533,10 +518716,9 @@ if defined(SALAM_JS):
 ret str.Clone("/tmp")
 else:
 each name in ["TEMP", "TMP", "TMPDIR"]:
-v := getenv(name)
-if v != null and (v as str).Len() > 0:
-ret str.Clone(v as str)
-end
+v := salam_env(name)
+if v.Len() > 0: ret v end
+mem.Free(v as void*)
 end
 ret str.Clone("/tmp")
 end
@@ -519533,8 +519715,9 @@ extern:
 func CreatePipe(rd: void*, wr: void*, attr: void*, size: u32): int
 func SetHandleInformation(h: void*, mask: u32, flags: u32): int
 func GetStdHandle(which: i32): void*
-func SetEnvironmentVariableA(name: str, value: void*): int
-func GetEnvironmentVariableA(name: str, buf: void*, size: u32): u32
+func SetEnvironmentVariableW(name: void*, value: void*): int
+func GetEnvironmentVariableW(name: void*, buf: void*, size: u32): u32
+func salam_env(name: str): str
 func Sleep(ms: int)
 end
 else:
@@ -520168,35 +520351,41 @@ end
 block[pos] = 0 as u16
 ret block as void*
 end
+func _win_env_set(name: str, value: str, present: bool):
+key := _spawn_wide(name)
+if present:
+wide := _spawn_wide(value)
+SetEnvironmentVariableW(key, wide)
+mem.Free(wide)
+else:
+SetEnvironmentVariableW(key, null)
+end
+mem.Free(key)
+end
+func _win_env_save(saved &: Vector<str>, name: str):
+key := _spawn_wide(name)
+present := GetEnvironmentVariableW(key, null, 0 as u32) > (0 as u32)
+mem.Free(key)
+saved.Push(name)
+saved.Push(salam_env(name))
+saved.Push(present ? "1" : "0")
+end
 func _win_env_apply(c: Command): Vector<str>:
 mut saved := Vector {} as Vector<str>
-buf := mem.AllocateZeroed(32768 as u64)
 each name, value in c.env:
-n := GetEnvironmentVariableA(name, buf, 32767 as u32)
-saved.Push(name)
-saved.Push(n > (0 as u32) ? str.Clone(buf as str) : "")
-saved.Push(n > (0 as u32) ? "1" : "0")
-_s := SetEnvironmentVariableA(name, value as void*)
+_win_env_save(saved, name)
+_win_env_set(name, value, true)
 end
 each name in c.unset_env:
-n := GetEnvironmentVariableA(name, buf, 32767 as u32)
-saved.Push(name)
-saved.Push(n > (0 as u32) ? str.Clone(buf as str) : "")
-saved.Push(n > (0 as u32) ? "1" : "0")
-_u := SetEnvironmentVariableA(name, null)
+_win_env_save(saved, name)
+_win_env_set(name, "", false)
 end
-mem.Free(buf)
 ret saved
 end
 func _win_env_restore(saved: Vector<str>):
 mut i := 0
 until i + 2 < saved.Len():
-name := saved.Get(i)
-if saved.Get(i + 2) == "1":
-_r := SetEnvironmentVariableA(name, saved.Get(i + 1) as void*)
-else:
-_r2 := SetEnvironmentVariableA(name, null)
-end
+_win_env_set(saved.Get(i), saved.Get(i + 1), saved.Get(i + 2) == "1")
 i += 3
 end
 end
@@ -520712,18 +520901,6 @@ import os.temp
 if SALAM_OS_WINDOWS:
 link dynamic "kernel32"
 extern:
-func CreateProcessA(
-app: void*,
-cmdline: void*,
-pattr: void*,
-tattr: void*,
-inherit: int,
-flags: int,
-envp: void*,
-cwd: void*,
-si: void*,
-pi: void*
-): int
 func WaitForSingleObject(h: void*, ms: int): int
 func GetExitCodeProcess(h: void*, code: void*): int
 func TerminateProcess(h: void*, code: int): int
@@ -521039,11 +521216,13 @@ if SALAM_OS_WINDOWS:
 pub func Start(path: str, args: Vector<str>): Process:
 error.Clear()
 cmdline := _build_cmdline(path, args)
+wide := _spawn_wide(cmdline)
 si := mem.AllocateZeroed(_si_size() as u64)
 _u32_set(si, 0, _si_size() as u32)
 pi := mem.AllocateZeroed(24 as u64)
-ok := CreateProcessA(null, cmdline as void*, null, null, 0, 0, null, null, si, pi)
+ok := CreateProcessW(null, wide, null, null, 0, 0, null, null, si, pi)
 mem.Free(cmdline as void*)
+mem.Free(wide)
 mem.Free(si)
 mut p := Process {}
 if ok == 0:
@@ -521063,12 +521242,12 @@ end
 @fa "شروع با خط فرمان"
 pub func StartCommandLine(command_line: str): Process:
 error.Clear()
-cmdline := str.Clone(command_line)
+wide := _spawn_wide(command_line)
 si := mem.AllocateZeroed(_si_size() as u64)
 _u32_set(si, 0, _si_size() as u32)
 pi := mem.AllocateZeroed(24 as u64)
-ok := CreateProcessA(null, cmdline as void*, null, null, 0, 0, null, null, si, pi)
-mem.Free(cmdline as void*)
+ok := CreateProcessW(null, wide, null, null, 0, 0, null, null, si, pi)
+mem.Free(wide)
 mem.Free(si)
 mut p := Process {}
 if ok == 0:
@@ -521122,6 +521301,7 @@ p.stderr_path = ""
 ret p
 end
 cmdline := _build_cmdline(path, args)
+wide := _spawn_wide(cmdline)
 si := mem.AllocateZeroed(_si_size() as u64)
 _u32_set(si, 0, _si_size() as u32)
 _u32_set(si, _si_flags_at(), 256 as u32)
@@ -521129,8 +521309,9 @@ _ptr_set(si, _si_handles_at(), in_h)
 _ptr_set(si, _si_handles_at() + _word(), out_h)
 _ptr_set(si, _si_handles_at() + _word() * 2, err_h)
 pi := mem.AllocateZeroed(24 as u64)
-ok := CreateProcessA(null, cmdline as void*, null, null, 1, 0, null, null, si, pi)
+ok := CreateProcessW(null, wide, null, null, 1, 0, null, null, si, pi)
 mem.Free(cmdline as void*)
+mem.Free(wide)
 mem.Free(si)
 CloseHandle(in_h)
 CloseHandle(out_h)

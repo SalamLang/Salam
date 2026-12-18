@@ -19,6 +19,7 @@ import str
 import conv
 import mem
 import db
+import db.sql
 
 const CONNECTION_OK := 0
 
@@ -109,6 +110,49 @@ pub struct Database:
             ret db.FreshRows(Rows { handle = null })
         end
         res := _pq_exec(this.handle, sql)
+        if res == null:
+            ret db.FreshRows(Rows { handle = null })
+        end
+        if _pq_result_status(res) != PGRES_TUPLES_OK:
+            _pq_clear(res)
+            ret db.FreshRows(Rows { handle = null })
+        end
+        ret db.FreshRows(Rows { handle = res, row = -1, count = _pq_ntuples(res) })
+    end
+
+    @en "ExecArgs"
+    @fa "اجرا با مقدارها"
+    pub func ExecArgs(query: str, args: sql.Args): int:
+        this.affected = 0
+        if this.handle == null:
+            ret -1
+        end
+        res := _run_args(this.handle, query, args)
+        if res == null:
+            ret -1
+        end
+        st := _pq_result_status(res)
+        if st == PGRES_COMMAND_OK or st == PGRES_TUPLES_OK:
+            n := str.Clone(_pq_cmd_tuples(res))
+            if n != "":
+                this.affected = conv.ParseIntOr(n, 0)
+            end
+            mem.Free(n as void*)
+        end
+        _pq_clear(res)
+        if st == PGRES_COMMAND_OK or st == PGRES_TUPLES_OK or st == PGRES_EMPTY_QUERY:
+            ret 0
+        end
+        ret -1
+    end
+
+    @en "QueryArgs"
+    @fa "پرسمان با مقدارها"
+    pub func QueryArgs(query: str, args: sql.Args): dyn db.Rows:
+        if this.handle == null:
+            ret db.FreshRows(Rows { handle = null })
+        end
+        res := _run_args(this.handle, query, args)
         if res == null:
             ret db.FreshRows(Rows { handle = null })
         end
@@ -356,6 +400,20 @@ pub struct Txn:
         ret d.Query(sql)
     end
 
+    @en "ExecArgs"
+    @fa "اجرا با مقدارها"
+    pub func ExecArgs(query: str, args: sql.Args): int:
+        d := Database { handle = this.handle }
+        ret d.ExecArgs(query, args)
+    end
+
+    @en "QueryArgs"
+    @fa "پرسمان با مقدارها"
+    pub func QueryArgs(query: str, args: sql.Args): dyn db.Rows:
+        d := Database { handle = this.handle }
+        ret d.QueryArgs(query, args)
+    end
+
     @en "Commit"
     @fa "ثبت تراکنش"
     pub func Commit(): int:
@@ -380,6 +438,43 @@ pub struct Txn:
         d := Database { handle = this.handle }
         ret d.Exec("ROLLBACK")
     end
+end
+
+func _split_args(a: sql.Args, values &: Vector<str>, nulls &: Vector<bool>):
+    mut i := 0
+    until i < a.kinds.Len():
+        kind := a.kinds.Get(i)
+        nulls.Push(kind == 0)
+        if kind == 1:
+            values.Push(str.FromInt(a.ints.Get(i)))
+        else kind == 2:
+            values.Push(str.FromFloat(a.floats.Get(i)))
+        else kind == 3:
+            values.Push(str.Clone(a.texts.Get(i)))
+        else kind == 4:
+            values.Push(str.Clone(a.bools.Get(i) ? "t" : "f"))
+        else:
+            values.Push(str.Clone(""))
+        end
+        i++
+    end
+end
+
+func _free_split(values &: Vector<str>, nulls &: Vector<bool>):
+    each v in values:
+        mem.Free(v as void*)
+    end
+    values.Free()
+    nulls.Free()
+end
+
+func _run_args(handle: void*, query: str, a: sql.Args): void*:
+    mut values := Vector {} as Vector<str>
+    mut nulls := Vector {} as Vector<bool>
+    _split_args(a, values, nulls)
+    res := _pq_exec_params(handle, query, values, nulls)
+    _free_split(values, nulls)
+    ret res
 end
 
 func _pg_int(s: str): i64:
@@ -524,6 +619,16 @@ pub func Query(d: Database, sql: str): Rows:
         ret Rows { handle = null }
     end
     ret Rows { handle = res, row = -1, count = _pq_ntuples(res) }
+end
+
+@en "ExecArgs"
+@fa "اجرا با مقدارها"
+pub func ExecArgs(d: Database, query: str, args: sql.Args): int: ret d.ExecArgs(query, args) end
+
+@en "QueryArgs"
+@fa "پرسمان با مقدارها"
+pub func QueryArgs(d: Database, query: str, args: sql.Args): dyn db.Rows:
+    ret d.QueryArgs(query, args)
 end
 
 @en "Quote"

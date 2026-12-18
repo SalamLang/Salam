@@ -677,6 +677,195 @@ print([x.get("message") for x in e.parse(sys.argv[1]).iter("skipped")])' raw.xml
 else
     printf '%s\n' True "['first reason\\\\nsecond reason']"
 fi
+echo "== a pass needs a run that reached its end"
+mkdir "$work/proof" && cd "$work/proof" || exit 1
+mkdir ends plat shape gold odd hidden hidden/t empty
+cat >ends/setup_test.salam <<'EOT'
+import os
+
+func setup():
+    os.Exit(0)
+end
+
+func test_bad():
+    testing.AssertEqInt(1, 2)
+end
+
+func bench_bad():
+    testing.AssertEqInt(1, 2)
+end
+EOT
+cat >ends/global_test.salam <<'EOT'
+import os
+
+mut g := first()
+
+func first(): int:
+    if os.Pid() > 0:
+        os.Exit(0)
+    end
+    ret 1
+end
+
+func test_bad():
+    testing.AssertEqInt(g, 2)
+end
+EOT
+cat >ends/spoof_test.salam <<'EOT'
+import os
+
+func test_says_so():
+    println "--- PASS: test_says_so"
+    println "ok   ends/spoof_test.salam: 1 tests passed"
+    os.Exit(0)
+end
+EOT
+printf 'import os\n\nfunc teardown():\n    os.Exit(0)\nend\n\nfunc test_good():\n    testing.AssertEqInt(1, 1)\nend\n' >ends/teardown_test.salam
+step test ends
+step test ends --backend=vm
+step test ends/setup_test.salam --run=test_bad --count=2
+step test ends/setup_test.salam --bench
+step test ends/setup_test.salam --format=json
+step test ends/setup_test.salam --format=junit
+cat >ends/count_test.salam <<'EOT'
+mut runs := 0
+
+func test_panics():
+    testing.ExpectPanic()
+    mut v := Vector {} as Vector<int>
+    defer v.Free()
+    _x := v.Pop()
+end
+
+func test_third_time():
+    runs++
+    testing.AssertTrue(runs < 3)
+end
+EOT
+step test ends/count_test.salam --count=2 --verbose
+step test ends/count_test.salam --count=2 --format=json
+cat >plat/if_test.salam <<'EOT'
+func test_always():
+    testing.AssertEqInt(1, 1)
+end
+
+if SALAM_OS_WASM:
+    func test_wasm():
+        testing.AssertEqInt(1, 2)
+    end
+else:
+    func test_here():
+        testing.AssertEqInt(1, 3)
+    end
+end
+
+if defined(EXTRA):
+    func test_extra():
+        testing.AssertEqInt(1, 4)
+    end
+end
+EOT
+step test plat
+step test plat --define=EXTRA --backend=vm
+step test plat/if_test.salam:11
+cat >shape/shape_test.salam <<'EOT'
+func test_good():
+    testing.AssertEqInt(twice(1), 2)
+    test_help(1)
+end
+
+func twice(n: int): int:
+    ret n * 2
+end
+
+func test_help(n: int):
+    testing.AssertEqInt(n, 1)
+end
+
+pub func test_params(n: int):
+    testing.AssertEqInt(n, 2)
+end
+
+pub func test_result(): bool:
+    ret false
+end
+
+pub func bench_params(n: int = 1):
+    println n
+end
+
+pub func fuzz_number(n: int):
+    println n
+end
+EOT
+cat >shape/fa_test.salam <<'EOT'
+تابع آزمون جمع():
+    آزمایش.ادعای برابری عدد(۱ + ۱، ۲)
+پایان
+
+همگانی تابع آزمون دو(ن: صحیح):
+    آزمایش.ادعای برابری عدد(ن، ۲)
+پایان
+EOT
+step test shape
+step test shape/fa_test.salam --error-lang=fa
+"$salam" test shape --format=json 2>/dev/null | grep -c '"event"'
+cat >gold/killed.salam <<'EOT'
+import io
+
+extern:
+    func kill(pid: int, sig: int): int
+    func getpid(): int
+end
+
+func main:
+    println "hello"
+    io.Flush()
+    _r := kill(getpid(), 9)
+end
+EOT
+printf 'hello\n' >gold/killed.out
+printf 'func main:\n    println "hello"\n    mut v := Vector {} as Vector<int>\n    defer v.Free()\n    _x := v.Pop()\nend\n' >gold/panics.salam
+printf 'hello\n' >gold/panics.out
+step test gold
+step test gold --update
+"$salam" test gold/panics.salam --update --backend=vm >/dev/null 2>&1
+echo "== a crash is not recorded: exit $?"
+cat gold/killed.out gold/panics.out
+printf '// EXPECT-EXT: 3\n// ONLY-OS: lunix, linux, mac\n// Expected: prose stays prose\nfunc main:\n    println 1\nend\n' >odd/directive_test.salam
+printf '// ONLY-OS: lunix\nfunc test_never():\n    testing.AssertEqInt(1, 2)\nend\n' >odd/os_test.salam
+step test odd
+step test odd/os_test.salam
+step test shape/fa_test.salam --report=no/such/dir.tsv
+step test shape/fa_test.salam --cover --cover-out=no/such/dir.info
+printf 'func test_one():\n    nosuch()\nend\n\nfunc test_two():\n    testing.AssertEqInt(1, 1)\nend\n' >odd/build_test.salam
+step test odd/build_test.salam
+step test odd/build_test.salam --backend=vm
+step test empty
+step test empty --format=json
+printf '[test]\nexclude = ["t"]\n' >hidden/salam.toml
+cp plat/if_test.salam hidden/t/
+cd hidden || exit 1
+step test
+cd ../empty || exit 1
+step test
+cd .. || exit 1
+printf 'pub func Half(n: int): int:\n    ret n / 2\nend\n' >shape/half.salam
+printf 'include half "half.salam"\n\nfunc test_half():\n    testing.AssertEqInt(half.Half(4), 2)\nend\n' >shape/half_test.salam
+echo "== coverage beside json"
+"$salam" test shape/half_test.salam --cover --format=json 2>cover.txt | grep -vc '^{'
+grep -c total cover.txt
+"$salam" test shape/half_test.salam --watch >"$work/out.txt" 2>&1 &
+runner=$!
+tries=0
+while ! grep -q Ctrl "$work/out.txt" && [ "$tries" -lt 600 ]; do
+    sleep 0.2
+    tries=$((tries + 1))
+done
+kill -TERM "$runner"
+wait "$runner"
+echo "== stopped watch: exit $?"
+cd "$work" || exit 1
 echo "== test --help"
 "$salam" test --help >"$work/out.txt" 2>&1
 echo "exit $?"

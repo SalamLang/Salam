@@ -1,0 +1,145 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package websocket
+
+if not defined(SALAM_JS):
+    func _os_ws_supported(): bool:
+        ret true
+    end
+
+    func _os_ws_blocks(): bool:
+        ret true
+    end
+
+    func _os_ws_open(id: int):
+        mut s := _clients.Get(id)
+        s.dialed = false
+        _clients.Set(id, s)
+    end
+
+    func _os_ws_retry(id: int, ms: int):
+        mut s := _clients.Get(id)
+        s.retry_at = time.MonoMillis() + (ms as i64)
+        s.dialed = false
+        _clients.Set(id, s)
+    end
+
+    func _ws_dial(id: int):
+        mut s := _clients.Get(id)
+        s.dialed = true
+        s.waiting = false
+        s.retry_at = 0
+        s.conn = s.secure ? DialWSS(s.host, s.port, s.path) : Dial(s.host, s.port, s.path)
+        ok := s.conn.open
+        if not ok:
+            Close(s.conn)
+        end
+        _clients.Set(id, s)
+        if ok:
+            _ws_opened(id)
+            ret
+        end
+        _ws_failed(id, "could not connect")
+        _ws_closed(id, 1006, "")
+    end
+
+    func _ws_finish(id: int, code: int, reason: str):
+        mut s := _clients.Get(id)
+        Close(s.conn)
+        s.dialed = false
+        _clients.Set(id, s)
+        _ws_closed(id, code, reason)
+    end
+
+    func _ws_step(id: int, timeout_ms: int):
+        s := _clients.Get(id)
+        if s.state == 0 and not s.dialed:
+            wait := s.retry_at - time.MonoMillis()
+            if s.retry_at > 0 and wait > 0:
+                mut nap := wait
+                if timeout_ms >= 0 and (timeout_ms as i64) < wait:
+                    nap = timeout_ms as i64
+                end
+                time.Sleep(nap as int)
+                ret
+            end
+            _ws_dial(id)
+            ret
+        end
+        if s.state != 1 and s.state != 2:
+            ret
+        end
+        mut conn := s.conn
+        m := Poll(conn, timeout_ms)
+        mut now := _clients.Get(id)
+        now.conn = conn
+        _clients.Set(id, now)
+        if m.kind == TEXT or m.kind == BINARY:
+            _ws_message(id, m)
+            mem.Free(m.text as void*)
+            ret
+        end
+        if m.kind == PONG:
+            mem.Free(m.text as void*)
+            ret
+        end
+        if m.kind == TIMEOUT:
+            if s.state == 2 and time.MonoMillis() >= s.retry_at:
+                _ws_finish(id, s.code, s.reason)
+            end
+            ret
+        end
+        mut code := m.kind == CLOSE ? m.code : 1006
+        if s.state == 2 and (m.kind != CLOSE or m.code == 1005):
+            code = s.code
+        end
+        _ws_finish(id, code, s.state == 2 ? s.reason : "")
+    end
+
+    func _os_ws_pump(id: int, timeout_ms: int): bool:
+        _ws_step(id, timeout_ms)
+        ret _clients.Get(id).state != 3
+    end
+
+    func _os_ws_close(id: int):
+        mut s := _clients.Get(id)
+        if s.state != 1:
+            s.state = 3
+            _clients.Set(id, s)
+            _ws_closed(id, s.code, s.reason)
+            ret
+        end
+        n := 2 + s.reason.Len()
+        buf := mem.Allocate(n as u64)
+        _bput(buf, 0, s.code / 256)
+        _bput(buf, 1, s.code % 256)
+        _copy_raw(buf, 2, s.reason as void*, s.reason.Len())
+        _send_frame_raw(s.conn, 8, buf, n)
+        mem.Free(buf)
+        s.state = 2
+        s.retry_at = time.MonoMillis() + 2000
+        _clients.Set(id, s)
+    end
+
+    func _os_ws_send(id: int, text: str): bool:
+        mut s := _clients.Get(id)
+        ret SendText(s.conn, text) >= 0
+    end
+
+    func _os_ws_send_bytes(id: int, data: void*, n: int): bool:
+        mut s := _clients.Get(id)
+        ret SendBinaryBytes(s.conn, data, n) >= 0
+    end
+end

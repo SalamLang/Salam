@@ -123163,6 +123163,857 @@ end
 pub func SkipField(r &: compress.ByteReader, wireType: int) throw:
 try SkipFieldFor(r, 0, wireType)
 end
+package qrcode
+struct _Grid:
+pub size: int = 0
+pub mods: Vector<u8> = Vector {}
+pub fn: Vector<u8> = Vector {}
+end
+func _grid_new(size: int): _Grid:
+mut g := _Grid { size = size }
+n := size * size
+g.mods.Reserve(n)
+g.fn.Reserve(n)
+repeat n:
+g.mods.Push(0 as u8)
+g.fn.Push(0 as u8)
+end
+ret g
+end
+func _set_fn(g &: _Grid, x: int, y: int, dark: bool):
+i := y * g.size + x
+g.mods.Set(i, if dark: 1 as u8 else: 0 as u8 end)
+g.fn.Set(i, 1 as u8)
+end
+inline func _dark(g: _Grid, x: int, y: int): bool:
+ret g.mods.Get(y * g.size + x) != (0 as u8)
+end
+func _abs(v: int): int:
+if v < 0: ret -v end
+ret v
+end
+func _draw_finder(g &: _Grid, cx: int, cy: int):
+mut dy := -4
+until dy <= 4:
+mut dx := -4
+until dx <= 4:
+x := cx + dx
+y := cy + dy
+if x >= 0 and y >= 0 and x < g.size and y < g.size:
+mut d := _abs(dx)
+if _abs(dy) > d: d = _abs(dy) end
+_set_fn(g, x, y, d != 2 and d != 4)
+end
+dx++
+end
+dy++
+end
+end
+func _draw_alignment(g &: _Grid, cx: int, cy: int):
+mut dy := -2
+until dy <= 2:
+mut dx := -2
+until dx <= 2:
+mut d := _abs(dx)
+if _abs(dy) > d: d = _abs(dy) end
+_set_fn(g, cx + dx, cy + dy, d != 1)
+dx++
+end
+dy++
+end
+end
+func _draw_format(g &: _Grid, lvl: int, mask: int):
+bits := _format_bits(lvl, mask)
+s := g.size
+repeat 6 in i:
+_set_fn(g, 8, i, ((bits >> i) & 1) != 0)
+end
+_set_fn(g, 8, 7, ((bits >> 6) & 1) != 0)
+_set_fn(g, 8, 8, ((bits >> 7) & 1) != 0)
+_set_fn(g, 7, 8, ((bits >> 8) & 1) != 0)
+repeat 9 to 14 in i:
+_set_fn(g, 14 - i, 8, ((bits >> i) & 1) != 0)
+end
+repeat 8 in i:
+_set_fn(g, s - 1 - i, 8, ((bits >> i) & 1) != 0)
+end
+repeat 8 to 14 in i:
+_set_fn(g, 8, s - 15 + i, ((bits >> i) & 1) != 0)
+end
+_set_fn(g, 8, s - 8, true)
+end
+func _draw_version(g &: _Grid, version: int):
+if version < 7: ret end
+bits := _version_bits(version)
+repeat 18 in i:
+dark := ((bits >> i) & 1) != 0
+a := g.size - 11 + i % 3
+b := i / 3
+_set_fn(g, a, b, dark)
+_set_fn(g, b, a, dark)
+end
+end
+func _draw_function_patterns(g &: _Grid, version: int, lvl: int):
+s := g.size
+repeat s in i:
+_set_fn(g, 6, i, i % 2 == 0)
+_set_fn(g, i, 6, i % 2 == 0)
+end
+_draw_finder(g, 3, 3)
+_draw_finder(g, s - 4, 3)
+_draw_finder(g, 3, s - 4)
+mut pos := Vector {} as Vector<int>
+_align_positions(version, pos)
+k := pos.Len()
+repeat k in i:
+repeat k in j:
+corner := (i == 0 and j == 0) or (i == 0 and j == k - 1) or (i == k - 1 and j == 0)
+if not corner:
+_draw_alignment(g, pos.Get(i), pos.Get(j))
+end
+end
+end
+pos.Free()
+_draw_format(g, lvl, 0)
+_draw_version(g, version)
+end
+func _draw_codewords(g &: _Grid, data: Vector<int>):
+s := g.size
+total := data.Len() * 8
+mut i := 0
+mut right := s - 1
+until right >= 1:
+if right == 6: right = 5 end
+upward := ((right + 1) & 2) == 0
+repeat s in vert:
+y := if upward: s - 1 - vert else: vert end
+repeat 2 in j:
+x := right - j
+idx := y * s + x
+if g.fn.Get(idx) == (0 as u8) and i < total:
+bit := (data.Get(i >> 3) >> (7 - (i & 7))) & 1
+g.mods.Set(idx, bit as u8)
+i++
+end
+end
+end
+right -= 2
+end
+end
+func _mask_hit(mask: int, x: int, y: int): bool:
+if mask == 0: ret (x + y) % 2 == 0 end
+if mask == 1: ret y % 2 == 0 end
+if mask == 2: ret x % 3 == 0 end
+if mask == 3: ret (x + y) % 3 == 0 end
+if mask == 4: ret (x / 3 + y / 2) % 2 == 0 end
+if mask == 5: ret x * y % 2 + x * y % 3 == 0 end
+if mask == 6: ret (x * y % 2 + x * y % 3) % 2 == 0 end
+ret ((x + y) % 2 + x * y % 3) % 2 == 0
+end
+func _apply_mask(g &: _Grid, mask: int):
+s := g.size
+repeat s in y:
+repeat s in x:
+idx := y * s + x
+if g.fn.Get(idx) == (0 as u8) and _mask_hit(mask, x, y):
+g.mods.Set(idx, g.mods.Get(idx) ^ (1 as u8))
+end
+end
+end
+end
+func _hist_add(h &: Vector<int>, run: int, size: int):
+mut r := run
+if h.Get(0) == 0: r += size end
+mut i := 6
+until i >= 1:
+h.Set(i, h.Get(i - 1))
+i--
+end
+h.Set(0, r)
+end
+func _hist_count(h: Vector<int>): int:
+n := h.Get(1)
+core := n > 0 and h.Get(2) == n and h.Get(3) == n * 3 and h.Get(4) == n and h.Get(5) == n
+mut c := 0
+if core and h.Get(0) >= n * 4 and h.Get(6) >= n: c++ end
+if core and h.Get(6) >= n * 4 and h.Get(0) >= n: c++ end
+ret c
+end
+func _hist_finish(h &: Vector<int>, dark: bool, run: int, size: int): int:
+mut r := run
+if dark:
+_hist_add(h, r, size)
+r = 0
+end
+r += size
+_hist_add(h, r, size)
+ret _hist_count(h)
+end
+func _line_penalty(g: _Grid, h &: Vector<int>, vertical: bool): int:
+s := g.size
+mut score := 0
+repeat s in a:
+mut color := false
+mut run := 0
+repeat 7 in k:
+h.Set(k, 0)
+end
+repeat s in b:
+d := if vertical: _dark(g, a, b) else: _dark(g, b, a) end
+if d == color:
+run++
+if run == 5:
+score += 3
+else run > 5:
+score++
+end
+else:
+_hist_add(h, run, s)
+if not color:
+score += _hist_count(h) * 40
+end
+color = d
+run = 1
+end
+end
+score += _hist_finish(h, color, run, s) * 40
+end
+ret score
+end
+func _penalty(g: _Grid, h &: Vector<int>): int:
+s := g.size
+mut score := _line_penalty(g, h, false) + _line_penalty(g, h, true)
+mut dark := 0
+repeat s in y:
+repeat s in x:
+c := g.mods.Get(y * s + x)
+if c != (0 as u8): dark++ end
+if x + 1 < s and y + 1 < s:
+below := (y + 1) * s + x
+same_row := c == g.mods.Get(y * s + x + 1)
+if same_row and c == g.mods.Get(below) and c == g.mods.Get(below + 1):
+score += 3
+end
+end
+end
+end
+total := s * s
+k := (_abs(dark * 20 - total * 10) + total - 1) / total - 1
+score += k * 10
+ret score
+end
+func _choose_mask(g &: _Grid, lvl: int): int:
+mut h := Vector {} as Vector<int>
+repeat 7:
+h.Push(0)
+end
+mut best := 0
+mut best_score := -1
+repeat 8 in m:
+_apply_mask(g, m)
+_draw_format(g, lvl, m)
+p := _penalty(g, h)
+if best_score < 0 or p < best_score:
+best = m
+best_score = p
+end
+_apply_mask(g, m)
+end
+h.Free()
+ret best
+end
+@en "qrcode"
+@fa "کیو‌آر‌کد"
+package qrcode
+@en "Level"
+@fa "سطح‌تصحیح"
+pub enum Level:
+@en "L"
+@fa "کم"
+L, @en "M"
+@fa "متوسط"
+M, @en "Q"
+@fa "زیاد"
+Q, @en "H"
+@fa "بالا"
+H
+end
+@en "Options"
+@fa "گزینه‌ها"
+pub struct Options:
+@en "level"
+@fa "سطح"
+pub level: Level = Level.M
+@en "min_version"
+@fa "کمینه نسخه"
+pub min_version: int = 1
+@en "max_version"
+@fa "بیشینه نسخه"
+pub max_version: int = 40
+@en "mask"
+@fa "ماسک"
+pub mask: int = -1
+@en "boost"
+@fa "تقویت"
+pub boost: bool = true
+@en "eci"
+@fa "ای سی آی"
+pub eci: bool = true
+end
+@en "Code"
+@fa "کد"
+pub struct Code:
+@en "size"
+@fa "اندازه"
+pub size: int = 0
+@en "version"
+@fa "نسخه"
+pub version: int = 0
+@en "level"
+@fa "سطح"
+pub level: Level = Level.M
+@en "mask"
+@fa "ماسک"
+pub mask: int = 0
+@en "modules"
+@fa "ماژول‌ها"
+pub modules: Vector<u8> = Vector {}
+@en "Get"
+@fa "تیره است"
+pub func Get(x: int, y: int): bool:
+if x < 0 or y < 0 or x >= this.size or y >= this.size: ret false end
+ret this.modules.Get(y * this.size + x) != (0 as u8)
+end
+end
+func _lvl(l: Level): int:
+ret match l:
+Level.L: 0 end
+Level.M: 1 end
+Level.Q: 2 end
+Level.H: 3 end
+end
+end
+func _level_of(i: int): Level:
+if i == 0: ret Level.L end
+if i == 2: ret Level.Q end
+if i == 3: ret Level.H end
+ret Level.M
+end
+func _byte(s: str, i: int): int:
+ret (s[i] as int) & 255
+end
+func _pick_mode(text: str): int:
+n := text.Len()
+mut numeric := true
+mut alnum := true
+repeat n in i:
+c := _byte(text, i)
+if c < 48 or c > 57: numeric = false end
+if _alnum_value(c) < 0:
+alnum = false
+ret 4
+end
+end
+if numeric: ret 1 end
+if alnum: ret 2 end
+ret 4
+end
+func _has_high(text: str): bool:
+repeat text.Len() in i:
+if _byte(text, i) >= 128: ret true end
+end
+ret false
+end
+func _bit_len(mode: int, n: int, version: int, eci: bool): int:
+if n == 0: ret 0 end
+cc := _count_bits(mode, version)
+if n >= (1 << cc): ret -1 end
+mut bits := 4 + cc
+if mode == 1:
+bits += (n / 3) * 10
+if n % 3 == 1: bits += 4 end
+if n % 3 == 2: bits += 7 end
+else mode == 2:
+bits += (n / 2) * 11 + (n % 2) * 6
+else:
+bits += n * 8
+end
+if eci: bits += 12 end
+ret bits
+end
+func _put(bits &: Vector<u8>, v: int, n: int):
+mut i := n - 1
+until i >= 0:
+bits.Push(((v >> i) & 1) as u8)
+i--
+end
+end
+func _write_data(bits &: Vector<u8>, text: str, mode: int, version: int, eci: bool):
+n := text.Len()
+if n == 0: ret end
+if eci:
+_put(bits, 7, 4)
+_put(bits, 26, 8)
+end
+_put(bits, mode, 4)
+_put(bits, n, _count_bits(mode, version))
+if mode == 1:
+mut i := 0
+until i < n:
+mut k := n - i
+if k > 3: k = 3 end
+mut v := 0
+repeat k in j:
+v = v * 10 + _byte(text, i + j) - 48
+end
+_put(bits, v, k * 3 + 1)
+i += k
+end
+else mode == 2:
+mut i := 0
+until i + 1 < n:
+_put(bits, _alnum_value(_byte(text, i)) * 45 + _alnum_value(_byte(text, i + 1)), 11)
+i += 2
+end
+if i < n: _put(bits, _alnum_value(_byte(text, i)), 6) end
+else:
+repeat n in i:
+_put(bits, _byte(text, i), 8)
+end
+end
+end
+func _codewords(text: str, mode: int, version: int, lvl: int, eci: bool, out &: Vector<int>):
+cap := _data_codewords(version, lvl) * 8
+mut bits := Vector {} as Vector<u8>
+bits.Reserve(cap)
+_write_data(bits, text, mode, version, eci)
+mut term := cap - bits.Len()
+if term > 4: term = 4 end
+_put(bits, 0, term)
+until bits.Len() % 8 != 0:
+bits.Push(0 as u8)
+end
+out.Clear()
+mut i := 0
+until i < bits.Len():
+mut v := 0
+repeat 8 in j:
+v = (v << 1) | (bits.Get(i + j) as int)
+end
+out.Push(v)
+i += 8
+end
+bits.Free()
+mut pad := 0xEC
+until out.Len() < cap / 8:
+out.Push(pad)
+pad ^= 0xEC ^ 0x11
+end
+end
+func _interleave(data: Vector<int>, version: int, lvl: int, out &: Vector<int>):
+nb := _num_blocks(lvl, version)
+ecl := _ecc_per_block(lvl, version)
+raw := _raw_modules(version) / 8
+short := nb - raw % nb
+short_len := raw / nb
+stride := short_len + 1
+mut g := _gf_new()
+mut div := Vector {} as Vector<int>
+_rs_divisor(g, ecl, div)
+mut rem := Vector {} as Vector<int>
+mut blocks := Vector {} as Vector<int>
+total := nb * stride
+blocks.Reserve(total)
+mut k := 0
+repeat nb in i:
+mut dlen := short_len - ecl
+if i >= short: dlen++ end
+repeat dlen in j:
+blocks.Push(data.Get(k + j))
+end
+if i < short: blocks.Push(0) end
+_rs_remainder(g, data, k, dlen, div, rem)
+repeat ecl in j:
+blocks.Push(rem.Get(j))
+end
+k += dlen
+end
+out.Clear()
+out.Reserve(raw)
+repeat stride in i:
+repeat nb in j:
+if i != short_len - ecl or j >= short:
+out.Push(blocks.Get(j * stride + i))
+end
+end
+end
+blocks.Free()
+rem.Free()
+div.Free()
+_gf_free(g)
+end
+func _fail(msg: str): Error:
+ret Error.New(ErrorKind.InvalidArgument, msg).Wrap("qrcode")
+end
+@en "EncodeWith"
+@fa "کدگذاری با گزینه‌ها"
+pub func EncodeWith(text: str, opts: Options): Code throw:
+if opts.min_version < 1 or opts.max_version > 40 or opts.min_version > opts.max_version:
+throw _fail("version range must be within 1 to 40")
+end
+if opts.mask < -1 or opts.mask > 7:
+throw _fail("mask must be -1 or 0 to 7")
+end
+n := text.Len()
+mode := _pick_mode(text)
+eci := opts.eci and mode == 4 and _has_high(text)
+mut lvl := _lvl(opts.level)
+mut version := opts.min_version
+mut used := _bit_len(mode, n, version, eci)
+until used < 0 or used > _data_codewords(version, lvl) * 8:
+if version >= opts.max_version:
+throw _fail("text is too long for a QR code")
+end
+version++
+used = _bit_len(mode, n, version, eci)
+end
+if opts.boost:
+mut l := lvl + 1
+until l <= 3:
+if used <= _data_codewords(version, l) * 8: lvl = l end
+l++
+end
+end
+mut data := Vector {} as Vector<int>
+_codewords(text, mode, version, lvl, eci, data)
+mut all := Vector {} as Vector<int>
+_interleave(data, version, lvl, all)
+data.Free()
+mut g := _grid_new(version * 4 + 17)
+_draw_function_patterns(g, version, lvl)
+_draw_codewords(g, all)
+all.Free()
+mut mask := opts.mask
+if mask < 0: mask = _choose_mask(g, lvl) end
+_apply_mask(g, mask)
+_draw_format(g, lvl, mask)
+g.fn.Free()
+mut code := Code {
+size = g.size,
+version = version,
+level = _level_of(lvl),
+mask = mask
+}
+code.modules = g.mods
+ret code
+end
+@en "Encode"
+@fa "کدگذاری"
+pub func Encode(text: str, level: Level): Code throw:
+ret try EncodeWith(text, Options { level = level })
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free(code &: Code):
+code.modules.Free()
+code.size = 0
+code.version = 0
+end
+package qrcode
+import str
+import image
+@en "ToSVG"
+@fa "به اس وی جی"
+pub func ToSVG(code: Code, scale: int, border: int): str:
+s := code.size
+mut b := border
+if b < 0: b = 0 end
+mut k := scale
+if k < 1: k = 1 end
+full := s + b * 2
+mut sb := str.NewBuilder()
+str.BufAppend(sb, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+str.BufAppendInt(sb, (full * k) as i64)
+str.BufAppend(sb, "\" height=\"")
+str.BufAppendInt(sb, (full * k) as i64)
+str.BufAppend(sb, "\" viewBox=\"0 0 ")
+str.BufAppendInt(sb, full as i64)
+str.BufAppendChar(sb, 32)
+str.BufAppendInt(sb, full as i64)
+str.BufAppend(sb, "\" shape-rendering=\"crispEdges\">")
+str.BufAppend(sb, "<rect width=\"100%\" height=\"100%\" fill=\"#fff\"/>")
+str.BufAppend(sb, "<path fill=\"#000\" d=\"")
+repeat s in y:
+mut x := 0
+until x < s:
+if code.Get(x, y):
+mut e := x + 1
+until e < s and code.Get(e, y):
+e++
+end
+str.BufAppendChar(sb, 77)
+str.BufAppendInt(sb, (x + b) as i64)
+str.BufAppendChar(sb, 32)
+str.BufAppendInt(sb, (y + b) as i64)
+str.BufAppendChar(sb, 104)
+str.BufAppendInt(sb, (e - x) as i64)
+str.BufAppend(sb, "v1h-")
+str.BufAppendInt(sb, (e - x) as i64)
+str.BufAppendChar(sb, 122)
+x = e
+else:
+x++
+end
+end
+end
+str.BufAppend(sb, "\"/></svg>")
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+@en "ToImage"
+@fa "به تصویر"
+pub func ToImage(code: Code, scale: int, border: int): image.Image:
+mut b := border
+if b < 0: b = 0 end
+mut k := scale
+if k < 1: k = 1 end
+full := (code.size + b * 2) * k
+img := image.NewFilled(full, full, image.Color { r = 255 as u8, g = 255 as u8, b = 255 as u8 })
+if image.IsEmpty(img): ret img end
+bp := img.pixels as u8*
+repeat code.size in y:
+repeat code.size in x:
+if code.Get(x, y):
+px := (x + b) * k
+py := (y + b) * k
+repeat k in dy:
+mut off := ((py + dy) * full + px) * 4
+repeat k:
+bp[off] = 0 as u8
+bp[off + 1] = 0 as u8
+bp[off + 2] = 0 as u8
+off += 4
+end
+end
+end
+end
+end
+ret img
+end
+@en "ToText"
+@fa "به متن"
+pub func ToText(code: Code, border: int): str:
+mut b := border
+if b < 0: b = 0 end
+full := code.size + b * 2
+mut sb := str.NewBuilder()
+mut y := 0
+until y < full:
+repeat full in x:
+top := code.Get(x - b, y - b)
+bottom := code.Get(x - b, y + 1 - b)
+if top and bottom:
+str.BufAppendCp(sb, 0x2588)
+else top:
+str.BufAppendCp(sb, 0x2580)
+else bottom:
+str.BufAppendCp(sb, 0x2584)
+else:
+str.BufAppendChar(sb, 32)
+end
+end
+str.BufAppendChar(sb, 10)
+y += 2
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+package qrcode
+struct _GF:
+pub exp: Vector<int> = Vector {}
+pub log: Vector<int> = Vector {}
+end
+func _gf_new(): _GF:
+mut g := _GF {}
+mut x := 1
+repeat 255:
+g.exp.Push(x)
+x <<= 1
+if x >= 256: x ^= 0x11D end
+end
+repeat 257 in i:
+g.exp.Push(g.exp.Get(i))
+end
+repeat 256:
+g.log.Push(0)
+end
+repeat 255 in k:
+g.log.Set(g.exp.Get(k), k)
+end
+ret g
+end
+func _gf_free(g &: _GF):
+g.exp.Free()
+g.log.Free()
+end
+inline func _gf_mul(g: _GF, a: int, b: int): int:
+if a == 0 or b == 0: ret 0 end
+ret g.exp.Get(g.log.Get(a) + g.log.Get(b))
+end
+func _rs_divisor(g: _GF, degree: int, out &: Vector<int>):
+out.Clear()
+repeat degree:
+out.Push(0)
+end
+out.Set(degree - 1, 1)
+mut root := 1
+repeat degree:
+repeat degree in j:
+mut v := _gf_mul(g, out.Get(j), root)
+if j + 1 < degree: v ^= out.Get(j + 1) end
+out.Set(j, v)
+end
+root = _gf_mul(g, root, 2)
+end
+end
+func _rs_remainder(
+g: _GF, data: Vector<int>, start: int, n: int, div: Vector<int>, out &: Vector<int>
+):
+degree := div.Len()
+out.Clear()
+repeat degree:
+out.Push(0)
+end
+repeat n in k:
+factor := data.Get(start + k) ^ out.Get(0)
+repeat degree - 1 in i:
+out.Set(i, out.Get(i + 1))
+end
+out.Set(degree - 1, 0)
+if factor != 0:
+lf := g.log.Get(factor)
+repeat degree in i:
+d := div.Get(i)
+if d != 0:
+out.Set(i, out.Get(i) ^ g.exp.Get(g.log.Get(d) + lf))
+end
+end
+end
+end
+end
+package qrcode
+const _ECC_PER_BLOCK := [
+0, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28
+28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30
+0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26
+26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28
+0, 13, 22, 18, 26, 18, 24, 18, 22, 20, 24, 28, 26, 24, 20, 30, 24, 28, 28, 26, 30
+28, 30, 30, 30, 30, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30
+0, 17, 28, 22, 16, 22, 28, 26, 26, 24, 28, 24, 28, 22, 24, 24, 30, 28, 28, 26, 28
+30, 24, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30
+]
+const _NUM_BLOCKS := [
+0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8
+8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25
+0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16
+17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49
+0, 1, 1, 2, 2, 4, 4, 6, 6, 8, 8, 8, 10, 12, 16, 12, 17, 16, 18, 21, 20
+23, 23, 25, 27, 29, 34, 34, 35, 38, 40, 43, 45, 48, 51, 53, 56, 59, 62, 65, 68
+0, 1, 1, 2, 4, 4, 4, 5, 6, 8, 8, 11, 11, 16, 16, 18, 16, 19, 21, 25, 25
+25, 34, 30, 32, 35, 37, 40, 42, 45, 48, 51, 54, 57, 60, 63, 66, 70, 74, 77, 81
+]
+func _ecc_per_block(lvl: int, version: int): int:
+ret _ECC_PER_BLOCK[lvl * 41 + version]
+end
+func _num_blocks(lvl: int, version: int): int:
+ret _NUM_BLOCKS[lvl * 41 + version]
+end
+func _raw_modules(version: int): int:
+mut n := (16 * version + 128) * version + 64
+if version >= 2:
+k := version / 7 + 2
+n -= (25 * k - 10) * k - 55
+if version >= 7: n -= 36 end
+end
+ret n
+end
+func _data_codewords(version: int, lvl: int): int:
+ret _raw_modules(version) / 8 - _ecc_per_block(lvl, version) * _num_blocks(lvl, version)
+end
+func _align_positions(version: int, out &: Vector<int>):
+out.Clear()
+if version == 1: ret end
+k := version / 7 + 2
+step := (version * 8 + k * 3 + 5) / (k * 4 - 4) * 2
+mut i := 0
+until i < k:
+out.Push(0)
+i++
+end
+out.Set(0, 6)
+mut pos := version * 4 + 10
+mut j := k - 1
+until j >= 1:
+out.Set(j, pos)
+pos -= step
+j--
+end
+end
+func _format_bits(lvl: int, mask: int): int:
+mut f := 1
+if lvl == 1: f = 0 end
+if lvl == 2: f = 3 end
+if lvl == 3: f = 2 end
+data := (f << 3) | mask
+mut rem := data
+repeat 10:
+rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+end
+ret ((data << 10) | rem) ^ 0x5412
+end
+func _version_bits(version: int): int:
+mut rem := version
+repeat 12:
+rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+end
+ret (version << 12) | rem
+end
+func _count_bits(mode: int, version: int): int:
+mut g := 0
+if version >= 10: g = 1 end
+if version >= 27: g = 2 end
+if mode == 1:
+if g == 0: ret 10 end
+if g == 1: ret 12 end
+ret 14
+end
+if mode == 2:
+if g == 0: ret 9 end
+if g == 1: ret 11 end
+ret 13
+end
+if mode == 4:
+if g == 0: ret 8 end
+ret 16
+end
+ret 0
+end
+func _alnum_value(c: int): int:
+if c >= 48 and c <= 57: ret c - 48 end
+if c >= 65 and c <= 90: ret c - 55 end
+if c == 32: ret 36 end
+if c == 36: ret 37 end
+if c == 37: ret 38 end
+if c == 42: ret 39 end
+if c == 43: ret 40 end
+if c == 45: ret 41 end
+if c == 46: ret 42 end
+if c == 47: ret 43 end
+if c == 58: ret 44 end
+ret -1
+end
 @en "query"
 @fa "پرس‌وجو"
 package query
@@ -161644,6 +162495,7 @@ end
 package grpc
 import compress
 import conv
+import mem
 import net.http2
 import net.internal.rawsock
 import tls
@@ -161725,6 +162577,7 @@ if not rawsock.Ok(sock):
 ch.last_error = "connect failed"
 ret ch
 end
+rawsock.SetNoDelay(sock, true)
 ch.conn = http2.NewConn(http2.PlainTransport(sock.fd), false)
 _finish_channel(ch)
 ret ch
@@ -161787,15 +162640,29 @@ http2.HeadersAdd(hl, ":authority", ch.authority)
 http2.HeadersAdd(hl, "content-type", GRPC_CONTENT_TYPE_PROTO)
 http2.HeadersAdd(hl, "user-agent", ch.user_agent)
 http2.HeadersAdd(hl, "te", "trailers")
+mut tmo := ""
 if ch.timeout_ms > 0:
-http2.HeadersAdd(hl, "grpc-timeout", _timeout_header(ch.timeout_ms))
+tmo = _timeout_header(ch.timeout_ms)
+http2.HeadersAdd(hl, "grpc-timeout", tmo)
 end
 if ch.use_gzip:
 http2.HeadersAdd(hl, "grpc-encoding", "gzip")
 end
 http2.HeadersAdd(hl, "grpc-accept-encoding", "identity,gzip")
+base := hl.items.Len()
 MDToHeaders(md, hl)
-if not http2.SendHeaders(ch.conn, sid, hl, false):
+sent := http2.SendHeaders(ch.conn, sid, hl, false)
+mut i := 0
+until i < md.items.Len():
+if md.items.Get(i).binary:
+v := hl.items.Get(base + i).value
+if v.Len() > 0: mem.Free(v as void*) end
+end
+i++
+end
+hl.items.Free()
+if tmo.Len() > 0: mem.Free(tmo as void*) end
+if not sent:
 ch.last_error = "failed to send headers"
 ret 0
 end
@@ -162047,11 +162914,15 @@ package grpc
 import mem
 import compress
 import encoding
+import str
+import sync
 import net.http2
 import net.internal.rawsock
+const _IDLE_POLL_MS := 100
+const _STOP_CALL := -2
 mut _methods := MethodTable {}
-mut _calls := CallTable {}
-mut _conn := http2.Conn {}
+mut _methods_mu := sync.NewMutex()
+mut _fallback := 0 as i64
 @en "Server"
 @fa "سرور جی آر پی سی"
 pub struct Server:
@@ -162067,6 +162938,55 @@ pub running: bool = false
 @en "served"
 @fa "شمار اتصال پاسخ‌داده"
 pub served: int = 0
+@en "max_conns"
+@fa "بیشینه اتصال‌ها"
+pub max_conns: int = 1024
+@en "state"
+@fa "حالت درونی"
+pub state: i64 = 0
+end
+struct _GState:
+pub stop: i64* = null
+pub serving: i64* = null
+pub live: i64* = null
+pub served: i64* = null
+pub forced: i64* = null
+pub grace: i64 = 0
+pub listen_fd: i64 = -1
+pub max_conns: int = 1024
+pub mu: sync.Mutex = sync.Mutex {}
+pub jobs: Vector<i64> = Vector {}
+pub loop: i64 = 0
+end
+struct _GJob:
+pub fd: i64 = -1
+pub handle: i64 = 0
+pub done: bool = false
+pub st: _GState* = null
+end
+struct _GConn:
+pub conn: http2.Conn = http2.Conn {}
+pub stop: i64* = null
+end
+struct _GCall:
+pub call: CallCtx = CallCtx {}
+pub gc: _GConn* = null
+end
+func _cell(): i64*:
+ret mem.AllocateZeroed(8 as u64) as i64*
+end
+func _lookup(path: str, fn &: i64): bool:
+sync.Lock(_methods_mu)
+mut hit := false
+each m in _methods.items:
+if m.path == path:
+fn = m.fn
+hit = true
+break
+end
+end
+sync.Unlock(_methods_mu)
+ret hit
 end
 func _find_method(path: str): int:
 mut i := 0
@@ -162076,113 +162996,278 @@ i++
 end
 ret -1
 end
-func _alloc_call(): int:
-mut i := 0
-until i < _calls.items.Len():
-if not _calls.items.Get(i).busy:
-mut c := CallCtx {}
-c.busy = true
-c.recv = compress.NewByteBuf()
-_calls.items.Set(i, c)
-ret i
+func _slot(slot: i64): _GCall*:
+ret (slot as void*) as _GCall*
 end
-i++
-end
-mut c := CallCtx {}
-c.busy = true
-c.recv = compress.NewByteBuf()
-_calls.items.Push(c)
-ret _calls.items.Len() - 1
-end
-func _call_at(slot: i64): CallCtx:
-i := slot as int
-if i < 0 or i >= _calls.items.Len(): ret CallCtx {} end
-ret _calls.items.Get(i)
-end
-func _call_store(slot: i64, c: CallCtx):
-i := slot as int
-if i < 0 or i >= _calls.items.Len(): ret end
-_calls.items.Set(i, c)
-end
-func _release_call(slot: int):
-if slot < 0 or slot >= _calls.items.Len(): ret end
-c := _calls.items.Get(slot)
-compress.BufFree(c.recv)
-mut tr := c.trailers.items
+func _release(cp: _GCall*):
+compress.BufFree(cp.call.recv)
+mut tr := cp.call.trailers.items
 each e in tr:
 mem.Free(e.key as void*)
-if e.binary: mem.Free(e.value as void*) end
+mem.Free(e.value as void*)
 end
 tr.Free()
-_calls.items.Set(slot, CallCtx {})
+mem.Free(cp.call.status.message as void*)
+mem.Free(cp as void*)
 end
-func _sync_recv(slot: i64):
-mut c := _call_at(slot)
-s := http2.StreamAt(_conn, c.stream_id)
-have := compress.BufLen(c.recv)
+func _sync_recv(cp: _GCall*):
+s := http2.StreamAt(cp.gc.conn, cp.call.stream_id)
+have := compress.BufLen(cp.call.recv)
 total := compress.BufLen(s.data)
 if total > have:
 mut i := have
 until i < total:
-compress.BufPush(c.recv, compress.BufGet(s.data, i))
+compress.BufPush(cp.call.recv, compress.BufGet(s.data, i))
 i++
 end
 end
-if s.end_stream: c.client_done = true end
-_call_store(slot, c)
+if s.end_stream: cp.call.client_done = true end
 end
-func _send_response_headers(slot: i64):
-mut c := _call_at(slot)
-if c.sent_headers: ret end
+func _set_status(cp: _GCall*, code: int, message: str):
+mem.Free(cp.call.status.message as void*)
+cp.call.status = Status { code = code, message = str.Clone(message) }
+end
+func _send_response_headers(cp: _GCall*):
+if cp.call.sent_headers: ret end
 mut hl := http2.HeaderList {}
 http2.HeadersAdd(hl, ":status", "200")
 http2.HeadersAdd(hl, "content-type", GRPC_CONTENT_TYPE_PROTO)
 http2.HeadersAdd(hl, "grpc-accept-encoding", "identity,gzip")
-http2.SendHeaders(_conn, c.stream_id, hl, false)
-c.sent_headers = true
-_call_store(slot, c)
+http2.SendHeaders(cp.gc.conn, cp.call.stream_id, hl, false)
+hl.items.Free()
+cp.call.sent_headers = true
 end
-func _send_trailers(slot: i64):
-c := _call_at(slot)
+func _send_trailers(cp: _GCall*):
 mut hl := http2.HeaderList {}
-if not c.sent_headers:
+if not cp.call.sent_headers:
 http2.HeadersAdd(hl, ":status", "200")
 http2.HeadersAdd(hl, "content-type", GRPC_CONTENT_TYPE_PROTO)
 end
-http2.HeadersAdd(hl, "grpc-status", FormatStatusCode(c.status.code))
-if c.status.message != "":
-http2.HeadersAdd(hl, "grpc-message", EncodeStatusMessage(c.status.message))
+code := FormatStatusCode(cp.call.status.code)
+http2.HeadersAdd(hl, "grpc-status", code)
+mut msg := ""
+if cp.call.status.message.Len() > 0:
+msg = EncodeStatusMessage(cp.call.status.message)
+http2.HeadersAdd(hl, "grpc-message", msg)
 end
-each e in c.trailers.items:
+each e in cp.call.trailers.items:
 http2.HeadersAdd(hl, e.key, e.value)
 end
-http2.SendTrailers(_conn, c.stream_id, hl)
+http2.SendTrailers(cp.gc.conn, cp.call.stream_id, hl)
+hl.items.Free()
+mem.Free(code as void*)
+if msg.Len() > 0: mem.Free(msg as void*) end
 end
-func _next_call(last: int): int:
+func _idle_stop(gc: _GConn*): bool:
+if gc.stop == null: ret false end
+sock := rawsock.FromFd(gc.conn.tx.fd)
+until not rawsock.WaitReadable(sock, _IDLE_POLL_MS):
+if atomic_load(gc.stop) != 0: ret true end
+end
+ret false
+end
+func _next_call(gc: _GConn*, last: int): int:
 mut guard := 0
 until guard < GRPC_MAX_FRAMES:
 mut next := 0
-each st in _conn.streams.items:
+each st in gc.conn.streams.items:
 if st.got_headers and st.id > last and (next == 0 or st.id < next): next = st.id end
 end
 if next > 0: ret next end
-if _conn.goaway: ret http2.H2_POLL_ERROR end
-if http2.Poll(_conn) == http2.H2_POLL_ERROR: ret http2.H2_POLL_ERROR end
+if gc.conn.goaway: ret http2.H2_POLL_ERROR end
+if _idle_stop(gc): ret _STOP_CALL end
+if http2.Poll(gc.conn) == http2.H2_POLL_ERROR: ret http2.H2_POLL_ERROR end
 guard++
 end
 ret http2.H2_POLL_ERROR
 end
-func _drop_streams(last: int):
+func _drop_streams(gc: _GConn*, last: int):
+mut ids := Vector {} as Vector<int>
+each st in gc.conn.streams.items:
+if st.id <= last: ids.Push(st.id) end
+end
+each id in ids:
+http2.ReleaseStream(gc.conn, id)
+end
+ids.Free()
+end
+func _serve_call(gc: _GConn*, sid: int):
+st := http2.StreamAt(gc.conn, sid)
+path := http2.HeadersGet(st.headers, ":path")
+cp := mem.AllocateZeroed(size(_GCall) as u64) as _GCall*
+cp[0] = _GCall { gc = gc }
+cp.call.stream_id = sid
+cp.call.method = path
+cp.call.headers = st.headers
+cp.call.recv = compress.NewByteBuf()
+cp.call.busy = true
+cp.call.status = Status { code = GRPC_OK, message = str.Clone("") }
+slot := (cp as void*) as i64
+mut fn := 0 as i64
+if _lookup(path, fn):
+callhandler(fn, slot)
+else:
+why := "unknown method " + path
+_set_status(cp, GRPC_UNIMPLEMENTED, why)
+mem.Free(why as void*)
+if _fallback != 0: callhandler(_fallback, slot) end
+end
+_send_trailers(cp)
+_release(cp)
+end
+func _serve_fd(fd: i64, stop: i64*, job: _GJob*): int:
+rawsock.SetNoDelay(rawsock.FromFd(fd), true)
+gc := mem.AllocateZeroed(size(_GConn) as u64) as _GConn*
+gc[0] = _GConn { conn = http2.NewConn(http2.PlainTransport(fd), true), stop = stop }
+mut handled := 0
+if http2.ServerHandshake(gc.conn):
+mut last := 0
+until true:
+sid := _next_call(gc, last)
+if sid == _STOP_CALL:
+http2.SendGoAway(gc.conn, http2.H2_NO_ERROR, "")
+break
+end
+if sid == http2.H2_POLL_ERROR: break end
+last = sid
+_serve_call(gc, sid)
+_drop_streams(gc, last)
+handled++
+if gc.conn.goaway: break end
+end
+end
+if job != null:
+sync.Lock(job.st.mu)
+http2.CloseConn(gc.conn)
+job.done = true
+sync.Unlock(job.st.mu)
+else:
+http2.CloseConn(gc.conn)
+end
+mem.Free(gc as void*)
+ret handled
+end
+func _conn_main(job: _GJob*):
+_serve_fd(job.fd, job.st.stop, job)
+end
+func _state_new(fd: i64, max_conns: int): _GState*:
+st := mem.AllocateZeroed(size(_GState) as u64) as _GState*
+st[0] = _GState {
+stop = _cell(),
+serving = _cell(),
+live = _cell(),
+served = _cell(),
+forced = _cell(),
+listen_fd = fd,
+max_conns = max_conns,
+mu = sync.NewMutex()
+}
+ret st
+end
+func _state_free(st: _GState*):
+mem.Free(st.stop as void*)
+mem.Free(st.serving as void*)
+mem.Free(st.live as void*)
+mem.Free(st.served as void*)
+mem.Free(st.forced as void*)
+st.jobs.Free()
+sync.Destroy(st.mu)
+mem.Free(st as void*)
+end
+func _start_conn(st: _GState*, fd: i64):
+if atomic_load(st.live) >= (st.max_conns as i64):
+rawsock.Close(rawsock.FromFd(fd))
+ret
+end
+job := mem.AllocateZeroed(size(_GJob) as u64) as _GJob*
+job[0] = _GJob { fd = fd, st = st }
+_l := atomic_add(st.live, 1 as i64)
+sync.Lock(st.mu)
+st.jobs.Push((job as void*) as i64)
+sync.Unlock(st.mu)
+h := spawn(_conn_main, job)
+if h == 0:
+sync.Lock(st.mu)
 mut i := 0
-until i < _conn.streams.items.Len():
-st := _conn.streams.items.Get(i)
-if st.id <= last:
-compress.BufFree(st.data)
-_gone := _conn.streams.items.RemoveAt(i)
+until i < st.jobs.Len():
+if st.jobs.Get(i) == (job as void*) as i64:
+_gone := st.jobs.RemoveAt(i)
+break
+end
+i++
+end
+sync.Unlock(st.mu)
+rawsock.Close(rawsock.FromFd(fd))
+mem.Free(job as void*)
+_d := atomic_add(st.live, -1 as i64)
+ret
+end
+job.handle = h
+_s := atomic_add(st.served, 1 as i64)
+end
+func _reap(st: _GState*, all: bool):
+mut gone := Vector {} as Vector<i64>
+sync.Lock(st.mu)
+mut i := 0
+until i < st.jobs.Len():
+jp := (st.jobs.Get(i) as void*) as _GJob*
+if all or jp.done:
+gone.Push(st.jobs.Get(i))
+_r := st.jobs.RemoveAt(i)
 else:
 i++
 end
 end
+sync.Unlock(st.mu)
+each g in gone:
+jp := (g as void*) as _GJob*
+join(jp.handle)
+mem.Free(jp as void*)
+_d := atomic_add(st.live, -1 as i64)
+end
+gone.Free()
+end
+func _drain(st: _GState*):
+deadline := sync.NowMs() + st.grace
+_reap(st, false)
+until atomic_load(st.live) > 0 and sync.NowMs() < deadline:
+sync.SleepMs(10)
+_reap(st, false)
+end
+if atomic_load(st.live) > 0:
+atomic_store(st.forced, 1 as i64)
+sync.Lock(st.mu)
+each j in st.jobs:
+jp := (j as void*) as _GJob*
+if not jp.done: rawsock.Shutdown(rawsock.FromFd(jp.fd)) end
+end
+sync.Unlock(st.mu)
+end
+_reap(st, true)
+end
+func _accept_loop(st: _GState*): int:
+lsock := rawsock.FromFd(st.listen_fd)
+until atomic_load(st.stop) == 0:
+if rawsock.WaitReadable(lsock, _IDLE_POLL_MS) and atomic_load(st.stop) == 0:
+c := rawsock.Accept(lsock)
+if rawsock.Ok(c): _start_conn(st, c.fd) end
+end
+_reap(st, false)
+end
+_drain(st)
+n := atomic_load(st.served) as int
+atomic_store(st.serving, 0 as i64)
+ret n
+end
+func _loop_main(st: _GState*):
+_n := _accept_loop(st)
+end
+func _warm():
+mut empty := compress.NewByteBuf()
+mut ok := false
+mut out := http2.HuffmanDecodeBuf(empty, ok)
+compress.BufFree(out)
+compress.BufFree(empty)
 end
 @en "NewServer"
 @fa "سرور جدید"
@@ -162194,81 +163279,108 @@ end
 @en "RegisterMethod"
 @fa "ثبت متد"
 pub func RegisterMethod(path: str, fn: i64):
+sync.Lock(_methods_mu)
 idx := _find_method(path)
 mut m := MethodDesc {}
 m.path = path
 m.fn = fn
 if idx >= 0:
 _methods.items.Set(idx, m)
-ret
-end
+else:
 _methods.items.Push(m)
+end
+sync.Unlock(_methods_mu)
 end
 @en "RegisterStreamMethod"
 @fa "ثبت متد جریانی"
 pub func RegisterStreamMethod(path: str, fn: i64, client_stream: bool, server_stream: bool):
 RegisterMethod(path, fn)
+sync.Lock(_methods_mu)
 idx := _find_method(path)
-if idx < 0: ret end
+if idx >= 0:
 mut m := _methods.items.Get(idx)
 m.client_stream = client_stream
 m.server_stream = server_stream
 _methods.items.Set(idx, m)
 end
+sync.Unlock(_methods_mu)
+end
+@en "RegisterFallback"
+@fa "ثبت متد پیش‌فرض"
+pub func RegisterFallback(fn: i64):
+_fallback = fn
+end
 @en "MethodCount"
 @fa "تعداد متدها"
 pub func MethodCount(): int:
-ret _methods.items.Len()
+sync.Lock(_methods_mu)
+n := _methods.items.Len()
+sync.Unlock(_methods_mu)
+ret n
 end
 @en "HasMethod"
 @fa "متد دارد"
 pub func HasMethod(path: str): bool:
-ret _find_method(path) >= 0
+mut fn := 0 as i64
+ret _lookup(path, fn)
 end
 @en "ResetMethods"
 @fa "بازنشانی متدها"
 pub func ResetMethods():
+sync.Lock(_methods_mu)
+_methods.items.Free()
 _methods = MethodTable {}
+sync.Unlock(_methods_mu)
+_fallback = 0
 end
 @en "CallPath"
 @fa "مسیر فراخوان"
 pub func CallPath(slot: i64): str:
-ret _call_at(slot).method
+if slot == 0: ret "" end
+ret _slot(slot).call.method
 end
 @en "CallMetadata"
 @fa "فراداده فراخوان"
 pub func CallMetadata(slot: i64): Metadata:
-ret MDFromHeaders(_call_at(slot).headers)
+if slot == 0: ret Metadata {} end
+ret MDFromHeaders(_slot(slot).call.headers)
+end
+@en "CallStatus"
+@fa "وضعیت فراخوان"
+pub func CallStatus(slot: i64): Status:
+if slot == 0: ret Status {} end
+ret _slot(slot).call.status
 end
 @en "Recv"
 @fa "دریافت"
 pub func Recv(slot: i64, ok &: bool): compress.ByteBuf:
+ok = false
+if slot == 0: ret compress.NewByteBuf() end
+cp := _slot(slot)
 mut guard := 0
 until guard < GRPC_MAX_FRAMES:
-_sync_recv(slot)
-mut c := _call_at(slot)
-if HasMessage(c.recv, c.recv_pos):
-mut pos := c.recv_pos
+_sync_recv(cp)
+if HasMessage(cp.call.recv, cp.call.recv_pos):
+mut pos := cp.call.recv_pos
 mut mok := false
-msg := NextMessage(c.recv, pos, mok)
-c.recv_pos = pos
-_call_store(slot, c)
+msg := NextMessage(cp.call.recv, pos, mok)
+cp.call.recv_pos = pos
 ok = mok
 ret msg
 end
-if c.client_done:
-ok = false
+if cp.call.client_done:
+if compress.BufLen(cp.call.recv) > cp.call.recv_pos and not cp.call.failed:
+cp.call.failed = true
+_set_status(cp, GRPC_INTERNAL, "the request ended in the middle of a message")
+end
 ret compress.NewByteBuf()
 end
-if http2.Poll(_conn) == http2.H2_POLL_ERROR:
-c.failed = true
-_call_store(slot, c)
-ok = false
+if http2.Poll(cp.gc.conn) == http2.H2_POLL_ERROR:
+cp.call.failed = true
 ret compress.NewByteBuf()
 end
 guard++
 end
-ok = false
 ret compress.NewByteBuf()
 end
 @en "RecvStr"
@@ -162282,10 +163394,11 @@ end
 @en "Send"
 @fa "ارسال"
 pub func Send(slot: i64, msg: compress.ByteBuf): bool:
-_send_response_headers(slot)
-c := _call_at(slot)
+if slot == 0: ret false end
+cp := _slot(slot)
+_send_response_headers(cp)
 mut framed := FrameMessage(msg, false)
-ok := http2.SendData(_conn, c.stream_id, framed, false)
+ok := http2.SendData(cp.gc.conn, cp.call.stream_id, framed, false)
 compress.BufFree(framed)
 ret ok
 end
@@ -162300,9 +163413,8 @@ end
 @en "SetStatus"
 @fa "تنظیم وضعیت"
 pub func SetStatus(slot: i64, code: int, message: str):
-mut c := _call_at(slot)
-c.status = NewStatus(code, message)
-_call_store(slot, c)
+if slot == 0: ret end
+_set_status(_slot(slot), code, message)
 end
 @en "Fail"
 @fa "شکست"
@@ -162312,21 +163424,29 @@ end
 @en "SetTrailer"
 @fa "تنظیم دنباله"
 pub func SetTrailer(slot: i64, key: str, value: str): bool:
+if slot == 0: ret false end
 k := _lower(key)
-if not _valid_key(k) or not _valid_text(value) or _is_reserved(k) or _ends_bin(k): ret false end
-mut c := _call_at(slot)
-c.trailers.items.Push(MDEntry { key = k, value = value })
-_call_store(slot, c)
+if not _valid_key(k) or not _valid_text(value) or _is_reserved(k) or _ends_bin(k):
+mem.Free(k as void*)
+ret false
+end
+cp := _slot(slot)
+cp.call.trailers.items.Push(MDEntry { key = k, value = str.Clone(value) })
 ret true
 end
 @en "SetTrailerBinary"
 @fa "تنظیم دنباله دودویی"
 pub func SetTrailerBinary(slot: i64, key: str, data: compress.ByteBuf): bool:
+if slot == 0: ret false end
 k := _lower(key)
-if not _valid_key(k) or _is_reserved(k) or not _ends_bin(k): ret false end
-mut c := _call_at(slot)
-c.trailers.items.Push(MDEntry { key = k, value = encoding.Base64EncodeBytes(data.data, data.len), binary = true })
-_call_store(slot, c)
+if not _valid_key(k) or _is_reserved(k) or not _ends_bin(k):
+mem.Free(k as void*)
+ret false
+end
+cp := _slot(slot)
+cp.call.trailers.items.Push(
+MDEntry { key = k, value = encoding.Base64EncodeBytes(data.data, data.len), binary = true }
+)
 ret true
 end
 @en "Listen"
@@ -162334,9 +163454,13 @@ end
 pub func Listen(s &: Server): bool:
 sock := rawsock.Listen(s.port)
 if not rawsock.Ok(sock): ret false end
+_warm()
 s.listen_fd = sock.fd
 s.port = rawsock.LocalPort(sock)
 s.running = true
+if s.state == 0:
+s.state = (_state_new(sock.fd, s.max_conns) as void*) as i64
+end
 ret true
 end
 @en "Port"
@@ -162347,42 +163471,7 @@ end
 @en "ServeConn"
 @fa "خدمت به اتصال"
 pub func ServeConn(fd: i64): int:
-_conn = http2.NewConn(http2.PlainTransport(fd), true)
-if not http2.ServerHandshake(_conn):
-http2.CloseConn(_conn)
-ret 0
-end
-mut handled := 0
-mut last := 0
-mut guard := 0
-until guard < GRPC_MAX_FRAMES:
-sid := _next_call(last)
-if sid == http2.H2_POLL_ERROR: break end
-last = sid
-st := http2.StreamAt(_conn, sid)
-path := http2.HeadersGet(st.headers, ":path")
-slot := _alloc_call()
-mut c := _calls.items.Get(slot)
-c.stream_id = sid
-c.method = path
-c.headers = st.headers
-_calls.items.Set(slot, c)
-idx := _find_method(path)
-if idx < 0:
-SetStatus(slot as i64, GRPC_UNIMPLEMENTED, "unknown method " + path)
-else:
-fn := _methods.items.Get(idx).fn
-callhandler(fn, slot as i64)
-end
-_send_trailers(slot as i64)
-_release_call(slot)
-_drop_streams(last)
-handled++
-if _conn.goaway: break end
-guard++
-end
-http2.CloseConn(_conn)
-ret handled
+ret _serve_fd(fd, null, null)
 end
 @en "ServeCount"
 @fa "خدمت به تعداد"
@@ -162406,21 +163495,58 @@ pub func Serve(s &: Server):
 if not s.running:
 if not Listen(s): ret end
 end
-until s.running:
-c := rawsock.Accept(rawsock.FromFd(s.listen_fd))
-if not rawsock.Ok(c): continue end
-ServeConn(c.fd)
-s.served++
+st := (s.state as void*) as _GState*
+atomic_store(st.serving, 1 as i64)
+s.served += _accept_loop(st)
 end
+@en "ServeBackground"
+@fa "خدمت در پس‌زمینه"
+pub func ServeBackground(s &: Server): bool:
+if not s.running:
+if not Listen(s): ret false end
 end
-@en "StopServer"
-@fa "توقف سرور"
-pub func StopServer(s &: Server):
+st := (s.state as void*) as _GState*
+if atomic_load(st.serving) != 0: ret true end
+atomic_store(st.serving, 1 as i64)
+h := spawn(_loop_main, st)
+if h == 0:
+atomic_store(st.serving, 0 as i64)
+ret false
+end
+st.loop = h
+ret true
+end
+@en "Shutdown"
+@fa "خاموش کردن سرور"
+pub func Shutdown(s &: Server, wait_ms: int): bool:
 s.running = false
+mut clean := true
+if s.state != 0:
+st := (s.state as void*) as _GState*
+st.grace = wait_ms as i64
+atomic_store(st.stop, 1 as i64)
+if st.loop != 0:
+join(st.loop)
+st.loop = 0
+else:
+until atomic_load(st.serving) != 0:
+sync.SleepMs(5)
+end
+end
+clean = atomic_load(st.forced) == 0
+_state_free(st)
+s.state = 0
+end
 if s.listen_fd >= 0:
 rawsock.Close(rawsock.FromFd(s.listen_fd))
 s.listen_fd = -1
 end
+ret clean
+end
+@en "StopServer"
+@fa "توقف سرور"
+pub func StopServer(s &: Server):
+_ok := Shutdown(s, 0)
 end
 package grpc
 import encoding
@@ -162588,14 +163714,9 @@ end
 package grpc
 import conv
 import str
-func _hexdig(v: int): str:
-if v < 10: ret conv.FormatInt(v as i64) end
-if v == 10: ret "A" end
-if v == 11: ret "B" end
-if v == 12: ret "C" end
-if v == 13: ret "D" end
-if v == 14: ret "E" end
-ret "F"
+func _hexchar(v: int): int:
+if v < 10: ret 48 + v end
+ret 55 + v
 end
 func _hexval(c: int): int:
 if c >= 48 and c <= 57: ret c - 48 end
@@ -162608,13 +163729,6 @@ bp := (s as void*) as i8*
 mut v := bp[i] as int
 if v < 0: v += 256 end
 ret v
-end
-func _chr(v: int): str:
-mut sb := str.NewBuilder()
-str.BufAppendChar(sb, v)
-out := str.BufStr(sb)
-str.BufFree(sb)
-ret out
 end
 @en "StatusName"
 @fa "نام وضعیت"
@@ -162641,17 +163755,21 @@ end
 @en "EncodeStatusMessage"
 @fa "کدگذاری پیام وضعیت"
 pub func EncodeStatusMessage(msg: str): str:
-mut out := ""
+mut sb := str.NewBuilder()
 mut i := 0
 until i < msg.Len():
 c := _byte_of(msg, i)
 if c < 32 or c > 126 or c == 37:
-out = out + "%" + _hexdig((c >> 4) & 15) + _hexdig(c & 15)
+str.BufAppendChar(sb, 37)
+str.BufAppendChar(sb, _hexchar((c >> 4) & 15))
+str.BufAppendChar(sb, _hexchar(c & 15))
 else:
-out += _chr(c)
+str.BufAppendChar(sb, c)
 end
 i++
 end
+out := str.BufStr(sb)
+str.BufFree(sb)
 ret out
 end
 @en "DecodeStatusMessage"
@@ -232660,6 +233778,16 @@ mut _dht_fall := 0 as i64
 mut _dht_q := Vector {} as Vector<int>
 mut _dht_pos := 0
 mut _links := HashMap {} as HashMap<int, int>
+mut _hw_mode := -1
+mut _sim_forced := false
+mut _gpio_explicit := false
+mut _gpio_be := 0
+mut _err := ""
+mut _uart_be := HashMap {} as HashMap<int, int>
+mut _watch := HashMap {} as HashMap<int, int>
+mut _events := Vector {} as Vector<int>
+mut _event_ns := Vector {} as Vector<u64>
+mut _edge_ns := 0 as u64
 end
 func _fit(pin: int): bool:
 ret pin >= 0 and pin < MAX_PINS
@@ -232677,6 +233805,140 @@ if not SALAM_FREESTANDING:
 until _levels.Len() < MAX_PINS:
 _levels.Push(0)
 _modes.Push(0)
+end
+end
+ret
+end
+func _note(text: str):
+if not SALAM_FREESTANDING:
+_err = text
+end
+ret
+end
+func _board_arch(): bool:
+ret SALAM_ARCH_ARM64 or SALAM_ARCH_ARM or SALAM_ARCH_RISCV64
+end
+func _mode(): int:
+if SALAM_FREESTANDING:
+ret 2
+else:
+if _hw_mode < 0:
+v := _os_env("SALAM_HW_SIM")
+if v == "1":
+_hw_mode = 1
+_sim_forced = true
+else v == "0":
+_hw_mode = 2
+else _board_arch():
+_hw_mode = 0
+else:
+_hw_mode = 1
+end
+end
+ret _hw_mode
+end
+end
+func _wanted(explicit: bool): int:
+m := _mode()
+if SALAM_FREESTANDING:
+ret m
+else:
+if m == 1 and explicit and not _sim_forced:
+ret 0
+end
+ret m
+end
+end
+func _pick(r: int, m: int): int:
+if r == 0:
+ret 2
+end
+if r == 1 and m == 0:
+ret 1
+end
+if not SALAM_FREESTANDING:
+_os_say(_err)
+end
+ret 3
+end
+func _gpio_use(): int:
+if SALAM_FREESTANDING:
+ret 2
+else:
+if _gpio_be == 0:
+m := _wanted(_gpio_explicit or _os_env("SALAM_GPIO_CHIP") != "")
+if m == 1:
+_gpio_be = 1
+else:
+_gpio_be = _pick(_os_gpio_open(), m)
+end
+end
+ret _gpio_be
+end
+end
+func _line_ok(pin: int): bool:
+lines := _os_gpio_lines()
+if pin >= 0 and pin < lines:
+ret true
+end
+_os_say(_os_line_range(pin, lines))
+ret false
+end
+func _uart_use(port: int, baud: int): int:
+if SALAM_FREESTANDING:
+ret 2
+else:
+if _uart_be.Has(port) and baud <= 0:
+ret _uart_be.Get(port)
+end
+mut b := 1
+m := _wanted(_os_uart_has_path(port))
+if m != 1:
+b = _pick(_os_uart_open(port, baud > 0 ? baud : 115200), m)
+end
+_uart_be.Put(port, b)
+ret b
+end
+end
+func _real_wait(us: u64):
+target := time.MonoMicros() + us as i64
+if us > 3000 as u64:
+time.Sleep(((us - 2000 as u64) / 1000 as u64) as int)
+end
+until time.MonoMicros() < target:
+continue
+end
+end
+func _real_pulse(pin: int, level: int, timeout_us: u64): u64:
+start := time.MonoMicros()
+limit := timeout_us as i64
+want := level != 0 ? 1 : 0
+until _os_gpio_read(pin) == want:
+if time.MonoMicros() - start > limit:
+ret 0
+end
+end
+until _os_gpio_read(pin) != want:
+if time.MonoMicros() - start > limit:
+ret 0
+end
+end
+began := time.MonoMicros()
+until _os_gpio_read(pin) == want:
+if time.MonoMicros() - start > limit:
+ret 0
+end
+end
+ret (time.MonoMicros() - began) as u64
+end
+func _sim_edge(pin: int, before: int, after: int):
+if not SALAM_FREESTANDING:
+if before != after and _watch.Has(pin):
+kind := after != 0 ? 1 : 2
+if (_watch.Get(pin) & kind) != 0:
+_events.Push(pin * 4 + kind)
+_event_ns.Push(Micros() * 1000 as u64)
+end
 end
 end
 ret
@@ -232951,55 +234213,139 @@ end
 end
 ret
 end
+@en "UseSimulator"
+@fa "استفاده از شبیه‌ساز"
+pub func UseSimulator():
+if not SALAM_FREESTANDING:
+_os_gpio_reset()
+_os_uart_reset()
+_hw_mode = 1
+_sim_forced = true
+_gpio_be = 1
+_uart_be.Free()
+_uart_be = HashMap {} as HashMap<int, int>
+_err = ""
+end
+ret
+end
+@en "UseDevice"
+@fa "استفاده از سخت‌افزار"
+pub func UseDevice():
+if not SALAM_FREESTANDING:
+_hw_mode = 2
+_sim_forced = false
+_gpio_be = 0
+_uart_be.Free()
+_uart_be = HashMap {} as HashMap<int, int>
+end
+ret
+end
+@en "LastError"
+@fa "آخرین خطا"
+pub func LastError(): str:
+if SALAM_FREESTANDING:
+ret ""
+else:
+ret _err
+end
+end
 @en "Simulated"
 @fa "شبیه‌سازی شده"
 pub func Simulated(): bool:
+ret _gpio_use() == 1
+end
+@en "SetGpioChip"
+@fa "انتخاب تراشه پایه"
+pub func SetGpioChip(name: str): bool:
 if SALAM_FREESTANDING:
 ret false
 else:
-ret true
+_os_gpio_reset()
+_gpio_explicit = true
+if not _sim_forced:
+_gpio_be = 0
+end
+ret _os_gpio_set_chip(name)
+end
+end
+@en "GpioChip"
+@fa "تراشه پایه"
+pub func GpioChip(): str:
+if SALAM_FREESTANDING:
+ret ""
+else:
+ret _os_gpio_chip()
 end
 end
 @en "GpioMode"
 @fa "حالت پایه"
 pub func GpioMode(pin: int, mode: int):
-if not _fit(pin):
-ret
-end
 if SALAM_FREESTANDING:
+if _fit(pin):
 salam_rt_gpio_mode(pin, mode)
+end
 else:
+b := _gpio_use()
+if b == 2:
+if _line_ok(pin):
+_os_gpio_mode(pin, mode)
+end
+else b == 1 and _fit(pin):
 _ensure()
+before := _levels.Get(pin)
 _modes.Set(pin, mode)
 if mode == 2:
 _levels.Set(pin, 1)
+else mode == 3:
+_levels.Set(pin, 0)
 end
+_sim_edge(pin, before, _levels.Get(pin))
 _wire(pin)
+end
 end
 end
 @en "GpioWrite"
 @fa "نوشتن پایه"
 pub func GpioWrite(pin: int, level: int):
-if not _fit(pin):
-ret
-end
 if SALAM_FREESTANDING:
+if _fit(pin):
 salam_rt_gpio_write(pin, level)
+end
 else:
+b := _gpio_use()
+if b == 2:
+if _line_ok(pin):
+_os_gpio_write(pin, level != 0 ? 1 : 0)
+end
+else b == 1 and _fit(pin):
 _ensure()
+before := _levels.Get(pin)
 _levels.Set(pin, level != 0 ? 1 : 0)
+_sim_edge(pin, before, _levels.Get(pin))
 _wire(pin)
+end
 end
 end
 @en "GpioRead"
 @fa "خواندن پایه"
 pub func GpioRead(pin: int): int:
+if SALAM_FREESTANDING:
 if not _fit(pin):
 ret 0
 end
-if SALAM_FREESTANDING:
 ret salam_rt_gpio_read(pin)
 else:
+b := _gpio_use()
+if b == 2:
+if not _line_ok(pin):
+ret 0
+end
+r := _os_gpio_read(pin)
+ret r < 0 ? 0 : r
+end
+if b != 1 or not _fit(pin):
+ret 0
+end
 _ensure()
 if pin == _ow_pin:
 ret _ow_level()
@@ -233010,12 +234356,91 @@ end
 ret _levels.Get(pin)
 end
 end
+@en "GpioWaitEdge"
+@fa "انتظار لبه پایه"
+pub func GpioWaitEdge(pin: int, edges: int, timeout_ms: int): int:
+if SALAM_FREESTANDING:
+if not _fit(pin) or (edges & 3) == 0:
+ret -1
+end
+t0 := salam_rt_micros()
+limit := ((timeout_ms < 0 ? 0 : timeout_ms) as u64) * (1000 as u64)
+mut last := salam_rt_gpio_read(pin)
+until true:
+v := salam_rt_gpio_read(pin)
+if v != last:
+last = v
+kind := v != 0 ? 1 : 2
+if (edges & kind) != 0:
+ret kind
+end
+end
+if timeout_ms >= 0 and salam_rt_micros() - t0 >= limit:
+ret 0
+end
+end
+else:
+if (edges & 3) == 0:
+ret -1
+end
+b := _gpio_use()
+if b == 2:
+if not _line_ok(pin):
+ret -1
+end
+ret _os_gpio_wait(pin, edges & 3, timeout_ms)
+end
+if b != 1 or not _fit(pin):
+ret -1
+end
+_watch.Put(pin, edges & 3)
+repeat _events.Len() in i:
+e := _events.Get(i)
+if e / 4 == pin:
+_events.RemoveAt(i)
+_edge_ns = _event_ns.RemoveAt(i)
+ret e % 4
+end
+end
+if timeout_ms > 0:
+_clock += (timeout_ms as u64) * (1000 as u64)
+end
+ret 0
+end
+end
+@en "GpioEdgeNanos"
+@fa "زمان لبه پایه"
+pub func GpioEdgeNanos(): u64:
+if SALAM_FREESTANDING:
+ret salam_rt_micros() * 1000 as u64
+else:
+if _gpio_be == 2:
+ret _os_gpio_edge_ns()
+end
+ret _edge_ns
+end
+end
+@en "GpioRelease"
+@fa "رها کردن پایه"
+pub func GpioRelease(pin: int):
+if not SALAM_FREESTANDING:
+if _gpio_be == 2:
+_os_gpio_release(pin)
+else:
+_watch.Remove(pin)
+end
+end
+ret
+end
 @en "Micros"
 @fa "میکروثانیه"
 pub func Micros(): u64:
 if SALAM_FREESTANDING:
 ret salam_rt_micros()
 else:
+if _gpio_use() >= 2:
+ret time.MonoMicros() as u64
+end
 ret _clock + time.MonoMicros() as u64
 end
 end
@@ -233028,7 +234453,11 @@ until salam_rt_micros() - start < us:
 continue
 end
 else:
+if _gpio_use() >= 2:
+_real_wait(us)
+else:
 _clock += us
+end
 end
 end
 @en "PulseIn"
@@ -233037,6 +234466,16 @@ pub func PulseIn(pin: int, level: int, timeout_us: u64): u64:
 if SALAM_FREESTANDING:
 ret salam_rt_pulse_in(pin, level, timeout_us)
 else:
+b := _gpio_use()
+if b == 2:
+if not _line_ok(pin):
+ret 0
+end
+ret _real_pulse(pin, level, timeout_us)
+end
+if b != 1:
+ret 0
+end
 if pin == _dht_pin:
 ret _dht_pulse(level, timeout_us)
 end
@@ -233081,13 +234520,24 @@ end
 ret _regs.Get(key)
 end
 end
+@en "SetUartPath"
+@fa "انتخاب مسیر یوآرت"
+pub func SetUartPath(port: int, path: str):
+if not SALAM_FREESTANDING:
+_os_uart_set_path(port, path)
+_uart_be.Remove(port)
+end
+ret
+end
 @en "UartConfig"
 @fa "پیکربندی یوآرت"
 pub func UartConfig(port: int, baud: int):
 if SALAM_FREESTANDING:
 salam_rt_uart_config(port, baud)
 else:
+if _uart_use(port, baud) == 1:
 _baud = baud
+end
 end
 end
 @en "UartWrite"
@@ -233096,7 +234546,12 @@ pub func UartWrite(port: int, value: int):
 if SALAM_FREESTANDING:
 salam_rt_uart_write(port, value)
 else:
+b := _uart_use(port, 0)
+if b == 2:
+_os_uart_write(port, value & 255)
+else b == 1:
 _tx.Push(port * 256 + (value & 255))
+end
 end
 end
 @en "UartRead"
@@ -233105,6 +234560,13 @@ pub func UartRead(port: int): int:
 if SALAM_FREESTANDING:
 ret salam_rt_uart_read(port)
 else:
+b := _uart_use(port, 0)
+if b == 2:
+ret _os_uart_read(port)
+end
+if b != 1:
+ret -1
+end
 i := _find(_rx, port)
 if i < 0:
 ret -1
@@ -233118,7 +234580,11 @@ pub func UartPeek(port: int): bool:
 if SALAM_FREESTANDING:
 ret salam_rt_uart_peek(port) != 0
 else:
-ret _find(_rx, port) >= 0
+b := _uart_use(port, 0)
+if b == 2:
+ret _os_uart_peek(port)
+end
+ret b == 1 and _find(_rx, port) >= 0
 end
 end
 @en "SimInject"
@@ -233371,6 +234837,424 @@ end
 ret -1
 else:
 ret -1
+end
+end
+package board
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
+import hw.internal.linuxabi
+import hw.serial
+import mem
+import os.internal.fdio
+import str
+extern:
+func open(path: str, flags: int, ...): int
+func close(fd: int): int
+func ioctl(fd: int, req: usize, ...): int
+func access(path: str, mode: int): int
+func getenv(name: str): void*
+func __errno_location(): void*
+end
+mut _chip_fd := -1
+mut _chip_path := ""
+mut _chip_lines := 0
+mut _line_fd := HashMap {} as HashMap<int, int>
+mut _line_cfg := HashMap {} as HashMap<int, int>
+mut _line_want := HashMap {} as HashMap<int, int>
+mut _line_edge_ns := 0 as u64
+mut _said := Vector {} as Vector<str>
+mut _ports := HashMap {} as HashMap<int, serial.Port>
+mut _port_paths := HashMap {} as HashMap<int, str>
+func _errno(): int:
+ret (__errno_location() as i32*)[0]
+end
+func _os_env(name: str): str:
+v := getenv(name)
+if v == null:
+ret ""
+end
+ret v as str
+end
+func _os_say(text: str):
+_note(text)
+if text.Len() == 0:
+ret
+end
+each s in _said:
+if s == text:
+ret
+end
+end
+_said.Push(text)
+msg := "hw: " + text + "\n"
+fdio.WriteAll(2 as i64, msg as void*, msg.Len())
+end
+func _why(path: str, e: int, group: str, kind: str): str:
+if e == 2:
+ret path + " was not found"
+else e == 13 or e == 1:
+ret path + ": permission denied; add your user to the " + group + " group (sudo usermod -aG " + group + " $USER, then log in again), or set SALAM_HW_SIM=1 to use the simulator"
+else e == 16:
+ret path + " is busy: a kernel driver or another program is using it"
+else e == 25 or e == 22:
+ret path + " is not " + kind
+end
+ret path + ": system error " + str.FromInt(e)
+end
+func _chip_info(fd: int): void*:
+info := mem.AllocateZeroed(linuxabi.CHIP_INFO_SIZE as u64)
+if ioctl(fd, linuxabi.ChipInfoRequest(), info) < 0:
+mem.Free(info)
+ret null
+end
+ret info
+end
+func _chip_by_label(label: str): str:
+repeat 64 in i:
+path := "/dev/gpiochip" + str.FromInt(i)
+fd := open(path, 0x80000)
+if fd >= 0:
+info := _chip_info(fd)
+close(fd)
+if info != null:
+name := linuxabi.ChipText(info, true)
+mem.Free(info)
+if name == label:
+ret path
+end
+end
+end
+end
+ret ""
+end
+func _chip_name(name: str): str:
+if name.StartsWith("/"):
+ret name
+end
+if name.StartsWith("gpiochip"):
+ret "/dev/" + name
+end
+mut digits := name.Len() > 0
+repeat name.Len() in i:
+c := name[i] as int
+if c < 48 or c > 57:
+digits = false
+end
+end
+if digits:
+ret "/dev/gpiochip" + name
+end
+ret _chip_by_label(name)
+end
+func _default_chip(): str:
+env := _os_env("SALAM_GPIO_CHIP")
+if env.Len() > 0:
+ret _chip_name(env)
+end
+rp1 := _chip_by_label("pinctrl-rp1")
+if rp1.Len() > 0:
+ret rp1
+end
+ret "/dev/gpiochip0"
+end
+func _os_gpio_set_chip(name: str): bool:
+path := _chip_name(name)
+if path.Len() == 0:
+_note("no GPIO chip is named or labelled " + name)
+ret false
+end
+_chip_path = path
+ret true
+end
+func _os_gpio_chip(): str:
+if _chip_path.Len() == 0:
+_chip_path = _default_chip()
+end
+ret _chip_path
+end
+func _os_gpio_open(): int:
+path := _os_gpio_chip()
+fd := open(path, 2 | 0x80000)
+if fd < 0:
+e := _errno()
+_note(_why(path, e, "gpio", "a GPIO chip"))
+ret e == 2 ? 1 : 2
+end
+info := _chip_info(fd)
+if info == null:
+e := _errno()
+close(fd)
+_note(_why(path, e == 0 ? 25 : e, "gpio", "a GPIO chip"))
+ret 2
+end
+_chip_lines = linuxabi.ChipLines(info)
+mem.Free(info)
+_chip_fd = fd
+ret 0
+end
+func _os_gpio_lines(): int:
+ret _chip_lines
+end
+func _os_num(n: int): str:
+ret str.FromInt(n)
+end
+func _os_line_range(pin: int, lines: int): str:
+ret "pin " + str.FromInt(pin) + " is not a line of " + _chip_path + ", which has lines 0 to " + str.FromInt(
+lines - 1
+)
+end
+func _line_fail(pin: int, what: str): int:
+e := _errno()
+line := _chip_path + " line " + str.FromInt(pin)
+_os_say(_why(line, e, "gpio", what))
+ret -1
+end
+func _line_apply(pin: int, mode: int, edges: int): int:
+if _line_fd.Has(pin) and _line_cfg.Get(pin) == (mode + 1) * 4 + edges:
+ret 0
+end
+flags := linuxabi.LineFlags(mode, edges)
+level := _line_want.Has(pin) ? _line_want.Get(pin) : 0
+if _line_fd.Has(pin):
+cfg := mem.AllocateZeroed(linuxabi.LINE_CONFIG_SIZE as u64)
+defer mem.Free(cfg)
+linuxabi.PutLineConfig(cfg, flags, level)
+if ioctl(_line_fd.Get(pin), linuxabi.LineSetConfig(), cfg) < 0:
+ret _line_fail(pin, "able to use this mode")
+end
+else:
+req := mem.AllocateZeroed(linuxabi.LINE_REQUEST_SIZE as u64)
+defer mem.Free(req)
+linuxabi.PutLineRequest(req, pin, flags, level, "salam")
+if ioctl(_chip_fd, linuxabi.LineRequest(), req) < 0:
+ret _line_fail(pin, "able to use this mode")
+end
+_line_fd.Put(pin, linuxabi.RequestFd(req))
+end
+_line_cfg.Put(pin, (mode + 1) * 4 + edges)
+ret 0
+end
+func _os_gpio_mode(pin: int, mode: int): int:
+ret _line_apply(pin, mode, 0)
+end
+func _os_gpio_write(pin: int, level: int): int:
+_line_want.Put(pin, level)
+if not _line_fd.Has(pin) or _line_cfg.Get(pin) / 4 != 2:
+ret 0
+end
+vals := mem.AllocateZeroed(linuxabi.LINE_VALUES_SIZE as u64)
+defer mem.Free(vals)
+linuxabi.PutValues(vals, level as u64, 1 as u64)
+if ioctl(_line_fd.Get(pin), linuxabi.LineSetValues(), vals) < 0:
+ret _line_fail(pin, "an output")
+end
+ret 0
+end
+func _os_gpio_read(pin: int): int:
+if not _line_fd.Has(pin):
+if _line_apply(pin, -1, 0) < 0:
+ret -1
+end
+end
+vals := mem.AllocateZeroed(linuxabi.LINE_VALUES_SIZE as u64)
+defer mem.Free(vals)
+linuxabi.PutValues(vals, 0 as u64, 1 as u64)
+if ioctl(_line_fd.Get(pin), linuxabi.LineGetValues(), vals) < 0:
+ret _line_fail(pin, "readable")
+end
+ret (linuxabi.ReadU64(vals, 0) & 1 as u64) as int
+end
+func _os_gpio_wait(pin: int, edges: int, timeout_ms: int): int:
+mut mode := -1
+if _line_fd.Has(pin):
+m := _line_cfg.Get(pin) / 4 - 1
+if m != 1:
+mode = m
+end
+end
+if _line_apply(pin, mode, edges) < 0:
+ret -1
+end
+fd := _line_fd.Get(pin) as i64
+if fdio.PollRead(fd, timeout_ms) <= 0:
+ret 0
+end
+ev := mem.AllocateZeroed(linuxabi.LINE_EVENT_SIZE as u64)
+defer mem.Free(ev)
+if fdio.ReadRaw(fd, ev, linuxabi.LINE_EVENT_SIZE) != linuxabi.LINE_EVENT_SIZE:
+ret _line_fail(pin, "able to report edges")
+end
+_line_edge_ns = linuxabi.EventNanos(ev)
+ret linuxabi.EventKind(ev)
+end
+func _os_gpio_edge_ns(): u64:
+ret _line_edge_ns
+end
+func _os_gpio_release(pin: int): int:
+if _line_fd.Has(pin):
+close(_line_fd.Get(pin))
+_line_fd.Remove(pin)
+_line_cfg.Remove(pin)
+end
+_line_want.Remove(pin)
+ret 0
+end
+func _os_gpio_reset(): int:
+each _, fd in _line_fd:
+close(fd)
+end
+_line_fd.Free()
+_line_cfg.Free()
+_line_want.Free()
+_line_fd = HashMap {} as HashMap<int, int>
+_line_cfg = HashMap {} as HashMap<int, int>
+_line_want = HashMap {} as HashMap<int, int>
+if _chip_fd >= 0:
+close(_chip_fd)
+_chip_fd = -1
+end
+_chip_lines = 0
+ret 0
+end
+func _uart_path(port: int): str:
+if _port_paths.Has(port):
+ret _port_paths.Get(port)
+end
+path := "/dev/serial" + str.FromInt(port)
+if access(path, 0) == 0:
+ret path
+end
+ret ""
+end
+func _os_uart_has_path(port: int): bool:
+ret _port_paths.Has(port)
+end
+func _os_uart_set_path(port: int, path: str): int:
+if _ports.Has(port):
+mut p := _ports.Get(port)
+serial.Close(p)
+_ports.Remove(port)
+end
+_port_paths.Put(port, path)
+ret 0
+end
+func _os_uart_open(port: int, baud: int): int:
+path := _uart_path(port)
+if path.Len() == 0:
+_note(
+"no serial port for UART " + str.FromInt(port) + " (/dev/serial" + str.FromInt(
+port
+) + " does not exist); pick one with board.SetUartPath"
+)
+ret 1
+end
+if _ports.Has(port):
+mut old := _ports.Get(port)
+serial.Close(old)
+_ports.Remove(port)
+end
+p := serial.Open(path, baud)
+if not p.ok:
+e := _errno()
+_note(_why(path, e, "dialout", "a serial port"))
+ret e == 2 ? 1 : 2
+end
+_ports.Put(port, p)
+ret 0
+end
+func _os_uart_reset(): int:
+each _, p in _ports:
+mut q := p
+serial.Close(q)
+end
+_ports.Free()
+_ports = HashMap {} as HashMap<int, serial.Port>
+ret 0
+end
+func _os_uart_write(port: int, value: int): int:
+if _ports.Has(port) and serial.WriteByte(_ports.Get(port), value):
+ret 0
+end
+ret -1
+end
+func _os_uart_read(port: int): int:
+if not _ports.Has(port):
+ret -1
+end
+ret serial.ReadByte(_ports.Get(port), 0)
+end
+func _os_uart_peek(port: int): bool:
+if not _ports.Has(port):
+ret false
+end
+ret fdio.PollRead(_ports.Get(port).handle, 0) > 0
+end
+end
+package board
+if not (SALAM_OS_LINUX and not SALAM_OS_ANDROID):
+func _os_env(_name: str): str:
+ret ""
+end
+func _os_say(text: str):
+_note(text)
+end
+func _os_gpio_open(): int:
+_note("this system has no GPIO device backend")
+ret 1
+end
+func _os_gpio_reset(): int:
+ret -1
+end
+func _os_gpio_set_chip(_name: str): bool:
+ret false
+end
+func _os_gpio_chip(): str:
+ret ""
+end
+func _os_gpio_lines(): int:
+ret 0
+end
+func _os_line_range(_pin: int, _lines: int): str:
+ret ""
+end
+func _os_gpio_mode(_pin: int, _how: int): int:
+ret -1
+end
+func _os_gpio_write(_pin: int, _level: int): int:
+ret -1
+end
+func _os_gpio_read(_pin: int): int:
+ret -1
+end
+func _os_gpio_wait(_pin: int, _edges: int, _timeout_ms: int): int:
+ret -1
+end
+func _os_gpio_edge_ns(): u64:
+ret 0
+end
+func _os_gpio_release(_pin: int): int:
+ret -1
+end
+func _os_uart_open(_port: int, _baud: int): int:
+_note("this system has no UART device backend")
+ret 1
+end
+func _os_uart_reset(): int:
+ret -1
+end
+func _os_uart_has_path(_port: int): bool:
+ret false
+end
+func _os_uart_set_path(_port: int, _path: str): int:
+ret -1
+end
+func _os_uart_write(_port: int, _value: int): int:
+ret -1
+end
+func _os_uart_read(_port: int): int:
+ret -1
+end
+func _os_uart_peek(_port: int): bool:
+ret false
 end
 end
 @en "dht"
@@ -233941,12 +235825,24 @@ pub const OUTPUT := 1
 @en "INPUT_PULLUP"
 @fa "ورودی بالاکش"
 pub const INPUT_PULLUP := 2
+@en "INPUT_PULLDOWN"
+@fa "ورودی‌پایین‌کش"
+pub const INPUT_PULLDOWN := 3
 @en "LOW"
 @fa "پایین"
 pub const LOW := 0
 @en "HIGH"
 @fa "بالا"
 pub const HIGH := 1
+@en "RISING"
+@fa "لبه‌بالارو"
+pub const RISING := 1
+@en "FALLING"
+@fa "لبه‌پایین‌رو"
+pub const FALLING := 2
+@en "BOTH"
+@fa "هردو‌لبه"
+pub const BOTH := 3
 @en "Pin"
 @fa "پایه"
 pub struct Pin:
@@ -233956,6 +235852,16 @@ pub number: int = 0
 @en "mode"
 @fa "حالت"
 pub mode: int = 0
+end
+@en "Edge"
+@fa "لبه"
+pub struct Edge:
+@en "kind"
+@fa "نوع"
+pub kind: int = 0
+@en "nanos"
+@fa "نانوثانیه"
+pub nanos: u64 = 0
 end
 @en "Open"
 @fa "باز کردن"
@@ -233988,6 +235894,20 @@ end
 @fa "بالا است"
 pub func IsHigh(p: Pin): bool:
 ret board.GpioRead(p.number) != 0
+end
+@en "WaitEdge"
+@fa "انتظار لبه"
+pub func WaitEdge(p: Pin, edges: int, timeout_ms: int): Edge:
+kind := board.GpioWaitEdge(p.number, edges, timeout_ms)
+if kind <= 0:
+ret Edge { kind = kind }
+end
+ret Edge { kind = kind, nanos = board.GpioEdgeNanos() }
+end
+@en "Release"
+@fa "رها کردن"
+pub func Release(p: Pin):
+board.GpioRelease(p.number)
 end
 @en "hcsr04"
 @fa "التراسونیک"
@@ -234097,6 +236017,289 @@ ret false
 end
 end
 ret true
+end
+@en "linuxabi"
+@fa "رابط لینوکس"
+package linuxabi
+import mem
+@en "CHIP_INFO_SIZE"
+@fa "اندازه‌اطلاعات‌تراشه"
+pub const CHIP_INFO_SIZE := 68
+@en "LINE_CONFIG_SIZE"
+@fa "اندازه‌پیکربندی‌خط"
+pub const LINE_CONFIG_SIZE := 272
+@en "LINE_REQUEST_SIZE"
+@fa "اندازه‌درخواست‌خط"
+pub const LINE_REQUEST_SIZE := 592
+@en "LINE_VALUES_SIZE"
+@fa "اندازه‌مقادیر‌خط"
+pub const LINE_VALUES_SIZE := 16
+@en "LINE_EVENT_SIZE"
+@fa "اندازه‌رویداد‌خط"
+pub const LINE_EVENT_SIZE := 48
+@en "SPI_TRANSFER_SIZE"
+@fa "اندازه‌تبادل‌اس‌پی‌آی"
+pub const SPI_TRANSFER_SIZE := 32
+@en "I2C_SLAVE"
+@fa "آی‌دو‌سی‌پیرو"
+pub const I2C_SLAVE := 0x0703
+@en "I2C_FUNCS"
+@fa "آی‌دو‌سی‌توانایی‌ها"
+pub const I2C_FUNCS := 0x0705
+@en "I2C_RDWR"
+@fa "آی‌دو‌سی‌تراکنش"
+pub const I2C_RDWR := 0x0707
+@en "I2C_SMBUS"
+@fa "آی‌دو‌سی‌اس‌ام‌باس"
+pub const I2C_SMBUS := 0x0720
+@en "I2C_READ_FLAG"
+@fa "پرچم‌خواندن‌آی‌دو‌سی"
+pub const I2C_READ_FLAG := 1
+@en "SMBUS_BYTE_DATA"
+@fa "اس‌ام‌باس‌بایت"
+pub const SMBUS_BYTE_DATA := 2
+@en "SMBUS_WORD_DATA"
+@fa "اس‌ام‌باس‌کلمه"
+pub const SMBUS_WORD_DATA := 3
+@en "SMBUS_I2C_BLOCK"
+@fa "اس‌ام‌باس‌بلوک"
+pub const SMBUS_I2C_BLOCK := 8
+@en "SMBUS_BLOCK_MAX"
+@fa "بیشینه‌بلوک‌اس‌ام‌باس"
+pub const SMBUS_BLOCK_MAX := 32
+func _at(buf: void*, off: int): i64:
+ret (buf as i64) + off as i64
+end
+func _put8(buf: void*, off: int, v: int):
+p := _at(buf, off) as u8*
+p[0] = (v & 255) as u8
+end
+func _put16(buf: void*, off: int, v: int):
+p := _at(buf, off) as u16*
+p[0] = (v & 65535) as u16
+end
+func _put32(buf: void*, off: int, v: u32):
+p := _at(buf, off) as u32*
+p[0] = v
+end
+func _put64(buf: void*, off: int, v: u64):
+p := _at(buf, off) as u64*
+p[0] = v
+end
+func _addr(p: void*): u64:
+ret p as u64
+end
+func _put_ptr(buf: void*, off: int, ptr: int, p: void*):
+if ptr == 4:
+_put32(buf, off, (_addr(p) & 0xFFFFFFFF as u64) as u32)
+else:
+_put64(buf, off, _addr(p))
+end
+end
+@en "Ioc"
+@fa "کد کنترل"
+pub func Ioc(dir: int, kind: int, nr: int, size: int): usize:
+d := (dir & 3) as usize
+s := (size & 0x3FFF) as usize
+k := (kind & 255) as usize
+n := (nr & 255) as usize
+ret (d << 30 as usize) | (s << 16 as usize) | (k << 8 as usize) | n
+end
+@en "ChipInfoRequest"
+@fa "درخواست اطلاعات تراشه"
+pub func ChipInfoRequest(): usize:
+ret Ioc(2, 0xB4, 0x01, CHIP_INFO_SIZE)
+end
+@en "LineRequest"
+@fa "درخواست خط"
+pub func LineRequest(): usize:
+ret Ioc(3, 0xB4, 0x07, LINE_REQUEST_SIZE)
+end
+@en "LineSetConfig"
+@fa "درخواست پیکربندی خط"
+pub func LineSetConfig(): usize:
+ret Ioc(3, 0xB4, 0x0D, LINE_CONFIG_SIZE)
+end
+@en "LineGetValues"
+@fa "درخواست خواندن مقادیر"
+pub func LineGetValues(): usize:
+ret Ioc(3, 0xB4, 0x0E, LINE_VALUES_SIZE)
+end
+@en "LineSetValues"
+@fa "درخواست نوشتن مقادیر"
+pub func LineSetValues(): usize:
+ret Ioc(3, 0xB4, 0x0F, LINE_VALUES_SIZE)
+end
+@en "SpiMessage"
+@fa "درخواست پیام اس‌پی‌آی"
+pub func SpiMessage(count: int): usize:
+ret Ioc(1, 0x6B, 0, SPI_TRANSFER_SIZE * count)
+end
+@en "SpiWriteMode"
+@fa "درخواست حالت اس‌پی‌آی"
+pub func SpiWriteMode(): usize:
+ret Ioc(1, 0x6B, 1, 1)
+end
+@en "SpiWriteBits"
+@fa "درخواست بیت اس‌پی‌آی"
+pub func SpiWriteBits(): usize:
+ret Ioc(1, 0x6B, 3, 1)
+end
+@en "SpiWriteSpeed"
+@fa "درخواست سرعت اس‌پی‌آی"
+pub func SpiWriteSpeed(): usize:
+ret Ioc(1, 0x6B, 4, 4)
+end
+@en "PointerSize"
+@fa "اندازه اشاره‌گر"
+pub func PointerSize(): int:
+wide := (~(0 as usize)) as u64
+ret wide > 0xFFFFFFFF as u64 ? 8 : 4
+end
+@en "LineFlags"
+@fa "پرچم های خط"
+pub func LineFlags(mode: int, edges: int): u64:
+mut f := 0 as u64
+if mode == 1:
+f = 8 as u64
+else:
+f = 4 as u64
+if mode == 2:
+f |= 256 as u64
+else mode == 3:
+f |= 512 as u64
+else mode == 0:
+f |= 1024 as u64
+end
+if (edges & 1) != 0:
+f |= 16 as u64
+end
+if (edges & 2) != 0:
+f |= 32 as u64
+end
+end
+ret f
+end
+@en "PutLineConfig"
+@fa "نوشتن پیکربندی خط"
+pub func PutLineConfig(buf: void*, flags: u64, level: int):
+_put64(buf, 0, flags)
+if (flags & 8 as u64) != 0:
+_put32(buf, 8, 1 as u32)
+_put32(buf, 32, 2 as u32)
+_put64(buf, 40, level != 0 ? 1 as u64 : 0 as u64)
+_put64(buf, 48, 1 as u64)
+else:
+_put32(buf, 8, 0 as u32)
+end
+end
+@en "PutLineRequest"
+@fa "نوشتن درخواست خط"
+pub func PutLineRequest(buf: void*, offset: int, flags: u64, level: int, consumer: str):
+_put32(buf, 0, offset as u32)
+n := consumer.Len() < 31 ? consumer.Len() : 31
+repeat n in i:
+_put8(buf, 256 + i, consumer[i] as int)
+end
+PutLineConfig(_at(buf, 288) as void*, flags, level)
+_put32(buf, 560, 1 as u32)
+end
+@en "RequestFd"
+@fa "پرونده درخواست خط"
+pub func RequestFd(buf: void*): int:
+p := _at(buf, 588) as i32*
+ret p[0]
+end
+@en "PutValues"
+@fa "نوشتن مقادیر خط"
+pub func PutValues(buf: void*, bits: u64, mask: u64):
+_put64(buf, 0, bits)
+_put64(buf, 8, mask)
+end
+@en "ReadByte"
+@fa "خواندن بایت حافظه"
+pub func ReadByte(buf: void*, off: int): int:
+p := _at(buf, off) as u8*
+ret p[0] as int
+end
+@en "ReadU32"
+@fa "خواندن کلمه حافظه"
+pub func ReadU32(buf: void*, off: int): u32:
+p := _at(buf, off) as u32*
+ret p[0]
+end
+@en "ReadU64"
+@fa "خواندن کلمه بلند حافظه"
+pub func ReadU64(buf: void*, off: int): u64:
+p := _at(buf, off) as u64*
+ret p[0]
+end
+@en "ChipLines"
+@fa "تعداد خطوط تراشه"
+pub func ChipLines(buf: void*): int:
+ret ReadU32(buf, 64) as int
+end
+@en "ChipText"
+@fa "متن تراشه"
+pub func ChipText(buf: void*, label: bool): str:
+base := label ? 32 : 0
+out := mem.AllocateZeroed(33 as u64)
+raw := out as u8*
+repeat 32 in i:
+c := ReadByte(buf, base + i)
+if c == 0:
+break
+end
+raw[i] = c as u8
+end
+ret out as str
+end
+@en "EventKind"
+@fa "نوع رویداد خط"
+pub func EventKind(buf: void*): int:
+ret ReadU32(buf, 8) as int
+end
+@en "EventNanos"
+@fa "زمان رویداد خط"
+pub func EventNanos(buf: void*): u64:
+ret ReadU64(buf, 0)
+end
+@en "I2cMessageSize"
+@fa "اندازه پیام آی‌دو‌سی"
+pub func I2cMessageSize(ptr: int): int:
+ret ptr == 4 ? 12 : 16
+end
+@en "PutI2cMessage"
+@fa "نوشتن پیام آی‌دو‌سی"
+pub func PutI2cMessage(buf: void*, ptr: int, index: int, addr: int, flags: int, len: int, data: void*):
+off := index * I2cMessageSize(ptr)
+_put16(buf, off, addr)
+_put16(buf, off + 2, flags)
+_put16(buf, off + 4, len)
+_put_ptr(buf, off + 8, ptr, data)
+end
+@en "PutI2cRdwr"
+@fa "نوشتن تراکنش آی‌دو‌سی"
+pub func PutI2cRdwr(buf: void*, ptr: int, msgs: void*, count: int):
+_put_ptr(buf, 0, ptr, msgs)
+_put32(buf, ptr, count as u32)
+end
+@en "PutSmbus"
+@fa "نوشتن فرمان اس‌ام‌باس"
+pub func PutSmbus(buf: void*, ptr: int, read: bool, command: int, size: int, data: void*):
+_put8(buf, 0, read ? 1 : 0)
+_put8(buf, 1, command)
+_put32(buf, 4, size as u32)
+_put_ptr(buf, 8, ptr, data)
+end
+@en "PutSpiTransfer"
+@fa "نوشتن تبادل اس‌پی‌آی"
+pub func PutSpiTransfer(buf: void*, tx: void*, rx: void*, len: int, speed_hz: int, bits: int):
+_put64(buf, 0, _addr(tx))
+_put64(buf, 8, _addr(rx))
+_put32(buf, 16, len as u32)
+_put32(buf, 20, speed_hz as u32)
+_put8(buf, 26, bits)
 end
 @en "pir"
 @fa "حسگر حرکت"
@@ -406504,7 +408707,7 @@ const _MAX_PB_DEPTH := 32
 mut _gproto := _PSchema {}
 mut _gproto_set := false
 mut _gsrv := grpc.Server {}
-mut _glast := 0 as i64
+mut _grunning := false
 func _pb_err(what: str): Error:
 ret Error.New(ErrorKind.Syntax, what)
 end
@@ -407006,23 +409209,7 @@ if hit: ret i end
 end
 ret -1
 end
-func _grpc_entry(slot: i64):
-if _glast != 0:
-_rpc_free((_glast as void*) as _Rpc*)
-_glast = 0
-end
-ri := _find_rpc(grpc.CallPath(slot))
-if ri < 0:
-grpc.SetStatus(slot, grpc.GRPC_UNIMPLEMENTED, "unknown method")
-ret
-end
-rc := _gproto.rpcs.Get(ri)
-name := rc.service + "." + rc.method
-defer mem.Free(name as void*)
-mut names := Vector {} as Vector<str>
-defer names.Free()
-mut vals := Vector {} as Vector<str>
-defer vals.Free()
+func _grpc_names(slot: i64, names &: Vector<str>, vals &: Vector<str>): grpc.Metadata:
 md := grpc.CallMetadata(slot)
 each e in md.items:
 if not e.binary:
@@ -407030,9 +409217,43 @@ names.Push(e.key)
 vals.Push(e.value)
 end
 end
+ret md
+end
+func _grpc_log_only(slot: i64, name: str, status: int, code: str):
+mut names := Vector {} as Vector<str>
+defer names.Free()
+mut vals := Vector {} as Vector<str>
+defer vals.Free()
+mut md := _grpc_names(slot, names, vals)
+defer md.items.Free()
+rp := _rpc_fail("grpc", 0, name, names, vals, status, code)
+_rpc_free(rp)
+end
+func _grpc_entry(slot: i64):
+ri := _find_rpc(grpc.CallPath(slot))
+if ri < 0:
+_grpc_log_only(slot, "", 404, "method_not_found")
+ret
+end
+rc := _gproto.rpcs.Get(ri)
+name := rc.service + "." + rc.method
+defer mem.Free(name as void*)
 mut ok := false
 mut msg := grpc.Recv(slot, ok)
 defer compress.BufFree(msg)
+if not ok:
+if grpc.CallStatus(slot).code == grpc.GRPC_OK:
+grpc.SetStatus(slot, grpc.GRPC_UNIMPLEMENTED, "the method takes exactly one request")
+end
+_grpc_log_only(slot, name, 400, "malformed_body")
+ret
+end
+mut names := Vector {} as Vector<str>
+defer names.Free()
+mut vals := Vector {} as Vector<str>
+defer vals.Free()
+mut md := _grpc_names(slot, names, vals)
+defer md.items.Free()
 mut r := compress.ReaderFromBuf(msg)
 mut b := str.NewBuilder()
 defer str.BufFree(b)
@@ -407055,7 +409276,7 @@ params := str.BufStr(b)
 _rpc_run(fn, rp, 0, name, params, names, vals)
 mem.Free(params as void*)
 end
-_glast = (rp as void*) as i64
+defer _rpc_free(rp)
 repeat rp.hnames.Len() in i:
 grpc.SetTrailer(slot, rp.hnames.Get(i), rp.hvals.Get(i))
 end
@@ -407084,9 +409305,6 @@ grpc.SetStatus(slot, grpc.GRPC_INTERNAL, "the answer does not fit its message")
 ret
 end
 grpc.Send(slot, reply)
-end
-func _grpc_loop():
-grpc.Serve(_gsrv)
 end
 @en "ProtoToJson"
 @fa "پروتو به جیسون"
@@ -407129,6 +409347,7 @@ end
 @en "UseProto"
 @fa "به کارگیری پروتو"
 pub func UseProto(schema: str): str:
+if _grunning: ret str.Clone("stop the gRPC server before changing its schema") end
 mut sc := _parse_proto(schema)
 if sc.err.Len() > 0:
 err := str.Clone(sc.err)
@@ -407142,15 +409361,25 @@ each r in sc.rpcs:
 p := _rpc_path(sc, r)
 grpc.RegisterMethod(p, _grpc_entry)
 end
+grpc.RegisterFallback(_grpc_entry)
 ret ""
 end
 @en "RunGrpc"
 @fa "اجرای جی آر پی سی"
 pub func RunGrpc(port: int): int:
+if _grunning: ret grpc.Port(_gsrv) end
 _gsrv = grpc.NewServer(port)
-if not grpc.Listen(_gsrv): ret 0 end
-_t := spawn(_grpc_loop)
+if not grpc.ServeBackground(_gsrv): ret 0 end
+_grunning = true
 ret grpc.Port(_gsrv)
+end
+@en "StopGrpc"
+@fa "توقف جی آر پی سی"
+pub func StopGrpc(wait_ms: int): bool:
+if not _grunning: ret true end
+clean := grpc.Shutdown(_gsrv, wait_ms)
+_grunning = false
+ret clean
 end
 package api
 import net.http
@@ -424630,6 +426859,11 @@ s.live = true
 c.streams.items.Push(s)
 ret c.streams.items.Len() - 1
 end
+func _stream_free(s &: Stream, owned: bool):
+compress.BufFree(s.data)
+_hl_free(s.headers, owned)
+_hl_free(s.trailers, owned)
+end
 func _store(c &: Conn, idx: int, s: Stream):
 c.streams.items.Set(idx, s)
 end
@@ -424662,6 +426896,8 @@ c.pending_block = compress.NewByteBuf()
 c.pending_stream = 0
 mut s := c.streams.items.Get(idx)
 if not ok:
+mut bad := hl
+_hl_free(bad, c.dec.owns)
 c.last_error = H2_COMPRESSION_ERROR
 c.ok = false
 s.reset = true
@@ -424670,6 +426906,7 @@ _store(c, idx, s)
 ret id
 end
 if c.pending_trailers:
+if s.got_trailers: _hl_free(s.trailers, c.dec.owns) end
 s.trailers = hl
 s.got_trailers = true
 else:
@@ -424835,6 +427072,8 @@ c.dec = NewDynTable(H2_DEFAULT_TABLE_SIZE)
 c.local = DefaultSettings()
 c.remote = DefaultSettings()
 c.pending_block = compress.NewByteBuf()
+c.enc.owns = true
+c.dec.owns = true
 if is_server:
 c.local.enable_push = 0
 c.next_id = 2
@@ -425053,16 +427292,31 @@ n++
 end
 ret H2_POLL_ERROR
 end
+@en "ReleaseStream"
+@fa "رها کردن جریان"
+pub func ReleaseStream(c &: Conn, stream_id: int): bool:
+idx := _find_stream(c, stream_id)
+if idx < 0: ret false end
+mut s := c.streams.items.Get(idx)
+_stream_free(s, c.dec.owns)
+_gone := c.streams.items.RemoveAt(idx)
+ret true
+end
 @en "CloseConn"
 @fa "بستن اتصال"
 pub func CloseConn(c &: Conn):
 compress.BufFree(c.pending_block)
+c.pending_block = compress.ByteBuf {}
 mut i := 0
 until i < c.streams.items.Len():
-s := c.streams.items.Get(i)
-compress.BufFree(s.data)
+mut s := c.streams.items.Get(i)
+_stream_free(s, c.dec.owns)
 i++
 end
+c.streams.items.Free()
+c.streams.items = Vector {} as Vector<Stream>
+_dyn_free(c.enc)
+_dyn_free(c.dec)
 CloseTransport(c.tx)
 c.ok = false
 end
@@ -425189,6 +427443,7 @@ _tls_conns.items.Set(t.sec_id, c)
 end
 else:
 if t.fd >= 0: rawsock.Close(rawsock.FromFd(t.fd)) end
+t.fd = -1
 end
 t.ok = false
 end
@@ -425493,6 +427748,8 @@ _put_setting(out, id, v)
 end
 package http2
 import compress
+import mem
+import str
 const _STATIC := [
 ":authority", ""
 ":method", "GET"
@@ -425576,16 +427833,47 @@ until i < t.items.Len():
 fresh.Push(t.items.Get(i))
 i++
 end
+t.items.Free()
 t.items = fresh
 t.head = 0
+end
+func _hdr_drop(h: Header):
+mem.Free(h.name as void*)
+mem.Free(h.value as void*)
+end
+func _hdr_clone(h: Header): Header:
+ret Header { name = str.Clone(h.name), value = str.Clone(h.value), sensitive = h.sensitive }
 end
 func _dyn_evict_to(t &: DynTable, limit: int):
 until t.size > limit and _dyn_count(t) > 0:
 oldest := t.items.Get(t.head)
 t.size -= _entry_size(oldest)
+if t.owns: _hdr_drop(oldest) end
 t.head++
 end
 _dyn_compact(t)
+end
+func _dyn_free(t &: DynTable):
+if t.owns:
+mut i := t.head
+until i < t.items.Len():
+_hdr_drop(t.items.Get(i))
+i++
+end
+end
+t.items.Free()
+t.items = Vector {} as Vector<Header>
+t.head = 0
+t.size = 0
+end
+func _hl_free(hl &: HeaderList, owned: bool):
+if owned:
+each h in hl.items:
+_hdr_drop(h)
+end
+end
+hl.items.Free()
+hl.items = Vector {} as Vector<Header>
 end
 func _enc_int(out &: compress.ByteBuf, mask: int, prefix_bits: int, value: int):
 limit := (1 << prefix_bits) - 1
@@ -425715,7 +428003,11 @@ _dyn_evict_to(t, -1)
 ret
 end
 _dyn_evict_to(t, t.max_size - sz)
+if t.owns:
+t.items.Push(_hdr_clone(h))
+else:
 t.items.Push(h)
+end
 t.size += sz
 end
 @en "DynSetMaxSize"
@@ -425837,7 +428129,11 @@ if not gok:
 ok = false
 ret out
 end
+if t.owns:
+out.items.Push(_hdr_clone(h))
+else:
 out.items.Push(h)
+end
 continue
 end
 if (b & 64) != 0:
@@ -425862,10 +428158,12 @@ if not gok:
 ok = false
 ret out
 end
+if t.owns: h.name = str.Clone(h.name) end
 end
 mut vok := false
 h.value = _dec_string(block, pos, vok)
 if not vok:
+if t.owns: mem.Free(h.name as void*) end
 ok = false
 ret out
 end
@@ -425906,10 +428204,12 @@ if not gok:
 ok = false
 ret out
 end
+if t.owns: h.name = str.Clone(h.name) end
 end
 mut vok := false
 h.value = _dec_string(block, pos, vok)
 if not vok:
+if t.owns: mem.Free(h.name as void*) end
 ok = false
 ret out
 end
@@ -426333,6 +428633,9 @@ pub size: int = 0
 @en "max_size"
 @fa "بیشترین اندازه"
 pub max_size: int = 4096
+@en "owns"
+@fa "مالک رشته‌ها"
+pub owns: bool = false
 end
 @en "HufTables"
 @fa "جدول‌های هافمن"
@@ -474095,6 +476398,2594 @@ info.enabled = IsEnabledEntry(app_id, scope)
 info.path = EntryPath(app_id, scope)
 ret info
 end
+package dbus
+import mem
+import os
+import str
+import time
+@en "Address"
+@fa "نشانی"
+pub struct Address:
+@en "transport"
+@fa "انتقال"
+pub transport: str = ""
+@en "path"
+@fa "مسیر"
+pub path: str = ""
+@en "abstract"
+@fa "انتزاعی"
+pub abstract: str = ""
+@en "guid"
+@fa "شناسه سرور"
+pub guid: str = ""
+end
+struct _Export:
+pub path: str = ""
+pub iface: str = ""
+pub member: str = ""
+pub handler: func (Message) Reply
+end
+struct _Sub:
+pub iface: str = ""
+pub member: str = ""
+pub handler: func (Message)
+end
+@en "Bus"
+@fa "گذرگاه"
+pub struct Bus:
+fd: int = -1
+@en "unique_name"
+@fa "نام یکتا"
+pub unique_name: str = ""
+@en "guid"
+@fa "شناسه سرور"
+pub guid: str = ""
+@en "timeout_ms"
+@fa "مهلت میلی ثانیه"
+pub timeout_ms: int = 25000
+serial: u32 = 0
+rbuf: Vector<u8> = Vector {}
+rpos: int = 0
+queue: Vector<Message> = Vector {}
+exports: Vector<_Export> = Vector {}
+subs: Vector<_Sub> = Vector {}
+@en "IsOpen"
+@fa "باز است"
+pub func IsOpen(): bool:
+ret this.fd >= 0
+end
+@en "Fd"
+@fa "توصیفگر"
+pub func Fd(): int:
+ret this.fd
+end
+@en "Pending"
+@fa "تعداد منتظر"
+pub func Pending(): int:
+ret this.queue.Len()
+end
+mut func _closed(): Error: if this.fd >= 0:
+_closed := _os_close(this.fd)
+this.fd = -1
+end
+ret Error.New(ErrorKind.Unavailable, "the bus connection is closed").Wrap("dbus")
+end
+mut func _fill(timeout_ms: int): bool throw:
+if this.fd < 0:
+throw this._closed()
+end
+if this.rpos > 0 and this.rpos == this.rbuf.Len():
+this.rbuf.Clear()
+this.rpos = 0
+else this.rpos > 65536:
+mut rest := Vector {} as Vector<u8>
+repeat this.rbuf.Len() - this.rpos in i:
+rest.Push(this.rbuf.Get(this.rpos + i))
+end
+this.rbuf.Free()
+this.rbuf = rest
+this.rpos = 0
+end
+got := _os_read(this.fd, this.rbuf, timeout_ms)
+if got < 0:
+throw this._closed()
+end
+ret got > 0
+end
+mut func _take(): Message throw:
+size := _frame_size(this.rbuf, this.rpos)
+if size < 0:
+_bad := this._closed()
+throw _data_error("the bus sent data that is not a D-Bus message")
+end
+if size == 0 or this.rbuf.Len() - this.rpos < size:
+ret Message {}
+end
+at := this.rpos
+this.rpos += size
+ret try _decode_at(this.rbuf, at, size)
+end
+mut func _write(data: Vector<u8>) throw:
+if this.fd < 0 or not _os_write(this.fd, data):
+throw this._closed()
+end
+end
+mut func _line(timeout_ms: int): str throw:
+deadline := time.NowMillis() + (timeout_ms as i64)
+until true:
+mut i := this.rpos
+until i + 1 < this.rbuf.Len():
+if this.rbuf.Get(i) == (13 as u8) and this.rbuf.Get(i + 1) == (10 as u8):
+mut sb := str.NewBuilder()
+repeat i - this.rpos in k:
+str.BufAppendChar(sb, this.rbuf.Get(this.rpos + k) as int)
+end
+this.rpos = i + 2
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+i++
+end
+left := deadline - time.NowMillis()
+if left <= 0:
+throw Error.New(ErrorKind.Timeout, "the bus did not answer the login").Wrap("dbus")
+end
+_got := try this._fill(left as int)
+end
+ret ""
+end
+mut func _auth() throw:
+uid := str.FromInt(_os_uid() as i64)
+defer mem.Free(uid as void*)
+mut out := Vector {} as Vector<u8>
+defer out.Free()
+out.Push(0 as u8)
+_push_text(out, "AUTH EXTERNAL ")
+digits := "0123456789abcdef"
+repeat uid.Len() in i:
+c := (uid[i] as u8) as int
+out.Push(digits[c >> 4] as u8)
+out.Push(digits[c & 15] as u8)
+end
+_push_text(out, "\r\n")
+try this._write(out)
+answer := try this._line(this.timeout_ms)
+defer mem.Free(answer as void*)
+if not answer.StartsWith("OK "):
+throw Error.New(
+ErrorKind.PermissionDenied, "the bus refused the login: " + answer
+).OwnMessage().Wrap("dbus")
+end
+this.guid = answer.Substr(3, answer.Len() - 3)
+out.Clear()
+_push_text(out, "BEGIN\r\n")
+try this._write(out)
+end
+mut func _next_serial(): u32: this.serial++
+if this.serial == (0 as u32):
+this.serial = 1
+end
+ret this.serial
+end
+mut func _reply(call: Message, reply: Reply) throw:
+if call.NoReplyExpected():
+ret
+end
+mut m := Message {
+kind = MessageKind.MethodReturn, reply_serial = call.serial, destination = call.sender
+}
+if reply.error_name != "":
+m.kind = MessageKind.ErrorReply
+m.error_name = reply.error_name
+if reply.error_message != "":
+m.body.Push(Value { sig = "s", s = reply.error_message })
+end
+else:
+m.body = reply.values
+end
+m.serial = this._next_serial()
+mut data := Vector {} as Vector<u8>
+try:
+data = try EncodeMessage(m)
+catch e:
+m.kind = MessageKind.ErrorReply
+m.error_name = "org.freedesktop.DBus.Error.Failed"
+m.body = Vector {} as Vector<Value>
+m.body.Push(Value { sig = "s", s = e.message })
+data = try EncodeMessage(m)
+end
+defer data.Free()
+try this._write(data)
+end
+mut func _introspect(path: str): str: mut sb := str.NewBuilder()
+str.BufAppend(
+sb,
+"<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n<node>\n"
+)
+mut ifaces := Vector {} as Vector<str>
+defer ifaces.Free()
+mut children := Vector {} as Vector<str>
+defer children.Free()
+prefix := path == "/" ? "/" : path + "/"
+each ex in this.exports:
+if ex.path == path:
+mut seen := false
+each name in ifaces:
+if name == ex.iface:
+seen = true
+end
+end
+if not seen:
+ifaces.Push(ex.iface)
+end
+else ex.path.StartsWith(prefix):
+rest := ex.path.Substr(prefix.Len(), ex.path.Len() - prefix.Len())
+cut := rest.Find("/")
+child := cut < 0 ? rest : rest.Substr(0, cut)
+mut seen := false
+each name in children:
+if name == child:
+seen = true
+end
+end
+if not seen:
+children.Push(child)
+end
+end
+end
+str.BufAppend(
+sb,
+"  <interface name=\"org.freedesktop.DBus.Introspectable\">\n    <method name=\"Introspect\">\n      <arg name=\"xml_data\" type=\"s\" direction=\"out\"/>\n    </method>\n  </interface>\n  <interface name=\"org.freedesktop.DBus.Peer\">\n    <method name=\"Ping\"/>\n  </interface>\n"
+)
+each name in ifaces:
+str.BufAppend(sb, "  <interface name=\"" + name + "\">\n")
+each ex in this.exports:
+if ex.path == path and ex.iface == name:
+str.BufAppend(sb, "    <method name=\"" + ex.member + "\"/>\n")
+end
+end
+str.BufAppend(sb, "  </interface>\n")
+end
+each child in children:
+str.BufAppend(sb, "  <node name=\"" + child + "\"/>\n")
+end
+str.BufAppend(sb, "</node>\n")
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+mut func _handle_call(m: Message) throw:
+if m.iface == peer_interface and m.member == "Ping":
+try this._reply(m, Reply {})
+ret
+end
+if m.iface == introspectable_interface and m.member == "Introspect":
+xml := this._introspect(m.path)
+mut r := Reply {}
+r.values.Push(Value { sig = "s", s = xml })
+try this._reply(m, r)
+r.values.Free()
+mem.Free(xml as void*)
+ret
+end
+mut known_path := false
+each ex in this.exports:
+if ex.path == m.path:
+known_path = true
+if ex.member == m.member and (m.iface == "" or m.iface == ex.iface):
+try this._reply(m, ex.handler(m))
+ret
+end
+end
+end
+if known_path:
+try this._reply(
+m,
+Fail(
+"org.freedesktop.DBus.Error.UnknownMethod",
+"no method " + m.member + " on interface " + m.iface
+)
+)
+else:
+try this._reply(
+m, Fail("org.freedesktop.DBus.Error.UnknownObject", "no object at path " + m.path)
+)
+end
+end
+mut func _incoming(timeout_ms: int, want_reply: u32): Message throw:
+if this.fd < 0:
+throw this._closed()
+end
+deadline := time.NowMillis() + (timeout_ms as i64)
+until true:
+mut m := try this._take()
+if m.kind == MessageKind.Invalid:
+left := deadline - time.NowMillis()
+if left <= 0 and timeout_ms >= 0:
+ret m
+end
+wait := timeout_ms < 0 ? -1 : left as int
+_got := try this._fill(wait)
+continue
+end
+switch m.kind:
+MessageKind.MethodCall:
+try this._handle_call(m)
+FreeMessage(m)
+break
+end
+MessageKind.Signal:
+if want_reply == (0 as u32):
+ret m
+end
+this.queue.Push(m)
+break
+end
+else:
+if want_reply != (0 as u32) and m.reply_serial == want_reply:
+ret m
+end
+FreeMessage(m)
+end
+end
+end
+ret Message {}
+end
+@en "Dial"
+@fa "اتصال"
+pub static func Dial(address: Address): Bus throw:
+if not _os_supported():
+throw Error.New(
+ErrorKind.Unsupported, "D-Bus is only available on Linux desktops"
+).WithCode("dbus.unsupported").Wrap("dbus")
+end
+if address.transport != "unix" or (address.path == "" and address.abstract == ""):
+throw Error.New(
+ErrorKind.Unsupported, "unsupported transport '" + address.transport + "'"
+).OwnMessage().Wrap("dbus")
+end
+abstract := address.path == ""
+name := abstract ? address.abstract : address.path
+fd := _os_connect(name, abstract)
+if fd < 0:
+throw Error.New(
+ErrorKind.Unavailable, "cannot connect to " + (abstract ? "@" + name : name)
+).OwnMessage().Wrap("dbus")
+end
+mut bus := Bus { fd = fd }
+try:
+try bus._auth()
+out := try bus.Call(bus_name, bus_path, bus_name, "Hello", Vector {} as Vector<Value>)
+if out.Len() == 1 and out.Get(0).sig == "s":
+bus.unique_name = out.Get(0).s
+end
+out.Free()
+if bus.unique_name == "":
+throw Error.New(ErrorKind.Unavailable, "the bus did not answer Hello").Wrap("dbus")
+end
+catch e:
+bus.Close()
+throw e
+end
+ret bus
+end
+@en "Close"
+@fa "بستن"
+pub mut func Close(): if this.fd >= 0:
+_closed := _os_close(this.fd)
+this.fd = -1
+end
+repeat this.queue.Len() in i:
+mut m := this.queue.Get(i)
+FreeMessage(m)
+end
+this.queue.Free()
+this.queue = Vector {} as Vector<Message>
+this.rbuf.Free()
+this.rbuf = Vector {} as Vector<u8>
+this.rpos = 0
+end
+@en "Send"
+@fa "فرستادن"
+pub mut func Send(m: Message): u32 throw:
+mut out := m
+out.serial = this._next_serial()
+data := try EncodeMessage(out)
+defer data.Free()
+try this._write(data)
+ret out.serial
+end
+@en "CallMessage"
+@fa "ارسال با انتظار پاسخ"
+pub mut func CallMessage(m: Message, timeout_ms: int): Message throw:
+serial := try this.Send(m)
+if m.NoReplyExpected():
+ret Message {}
+end
+reply := try this._incoming(timeout_ms, serial)
+if reply.kind == MessageKind.Invalid:
+throw Error.New(
+ErrorKind.Timeout, "no reply to " + m.iface + "." + m.member + " in time"
+).OwnMessage().WithCode("org.freedesktop.DBus.Error.NoReply").Wrap("dbus")
+end
+if reply.kind == MessageKind.ErrorReply:
+mut text := reply.error_name
+if reply.body.Len() > 0 and reply.body.Get(0).sig == "s":
+text = reply.body.Get(0).s
+end
+throw Error.New(_error_kind(reply.error_name), text).WithCode(reply.error_name).Wrap(
+"dbus"
+)
+end
+ret reply
+end
+@en "Call"
+@fa "فراخوان متد"
+pub mut func Call(
+destination: str, path: str, iface: str, member: str, args: Vector<Value>
+): Vector<Value> throw:
+m := Message {
+kind = MessageKind.MethodCall,
+destination = destination,
+path = path,
+iface = iface,
+member = member,
+body = args
+}
+mut reply := try this.CallMessage(m, this.timeout_ms)
+body := reply.body
+reply.body = Vector {} as Vector<Value>
+FreeMessage(reply)
+ret body
+end
+@en "Emit"
+@fa "انتشار"
+pub mut func Emit(path: str, iface: str, member: str, args: Vector<Value>) throw:
+m := Message {
+kind = MessageKind.Signal,
+path = path,
+iface = iface,
+member = member,
+body = args
+}
+_serial := try this.Send(m)
+end
+@en "GetProperty"
+@fa "خواندن ویژگی"
+pub mut func GetProperty(destination: str, path: str, iface: str, name: str): Value throw:
+args := _pair(Value { sig = "s", s = iface }, Value { sig = "s", s = name })
+defer args.Free()
+out := try this.Call(destination, path, properties_interface, "Get", args)
+if out.Len() != 1 or out.Get(0).sig != "v":
+throw _mismatch("variant reply", SignatureOf(out))
+end
+inner := out.Get(0).items.Get(0)
+out.Get(0).items.Free()
+out.Free()
+ret inner
+end
+@en "GetAllProperties"
+@fa "خواندن همه ویژگی ها"
+pub mut func GetAllProperties(destination: str, path: str, iface: str): Value throw:
+args := _one(Value { sig = "s", s = iface })
+defer args.Free()
+out := try this.Call(destination, path, properties_interface, "GetAll", args)
+if out.Len() != 1 or out.Get(0).sig != "a{sv}":
+throw _mismatch("a{sv} reply", SignatureOf(out))
+end
+dict := out.Get(0)
+out.Free()
+ret dict
+end
+@en "SetProperty"
+@fa "نوشتن ویژگی"
+pub mut func SetProperty(
+destination: str, path: str, iface: str, name: str, value: Value
+) throw:
+mut args := _pair(Value { sig = "s", s = iface }, Value { sig = "s", s = name })
+defer args.Free()
+args.Push(Variant(value))
+out := try this.Call(destination, path, properties_interface, "Set", args)
+_free_values(out)
+end
+@en "AddMatch"
+@fa "افزودن قاعده"
+pub mut func AddMatch(rule: str) throw:
+args := _one(Value { sig = "s", s = rule })
+defer args.Free()
+out := try this.Call(bus_name, bus_path, bus_name, "AddMatch", args)
+_free_values(out)
+end
+@en "RemoveMatch"
+@fa "حذف قاعده"
+pub mut func RemoveMatch(rule: str) throw:
+args := _one(Value { sig = "s", s = rule })
+defer args.Free()
+out := try this.Call(bus_name, bus_path, bus_name, "RemoveMatch", args)
+_free_values(out)
+end
+@en "RequestName"
+@fa "درخواست نام"
+pub mut func RequestName(name: str, flags: int): int throw:
+args := _pair(Value { sig = "s", s = name }, Uint32(flags as u32))
+defer args.Free()
+out := try this.Call(bus_name, bus_path, bus_name, "RequestName", args)
+if out.Len() != 1:
+throw _mismatch("uint32 reply", SignatureOf(out))
+end
+code := (try out.Get(0).Int()) as int
+_free_values(out)
+ret code
+end
+@en "ReleaseName"
+@fa "رها کردن نام"
+pub mut func ReleaseName(name: str): int throw:
+args := _one(Value { sig = "s", s = name })
+defer args.Free()
+out := try this.Call(bus_name, bus_path, bus_name, "ReleaseName", args)
+if out.Len() != 1:
+throw _mismatch("uint32 reply", SignatureOf(out))
+end
+code := (try out.Get(0).Int()) as int
+_free_values(out)
+ret code
+end
+@en "ListNames"
+@fa "فهرست نام ها"
+pub mut func ListNames(): Vector<str> throw:
+out := try this.Call(bus_name, bus_path, bus_name, "ListNames", Vector {} as Vector<Value>)
+if out.Len() != 1 or out.Get(0).sig != "as":
+throw _mismatch("as reply", SignatureOf(out))
+end
+names := out.Get(0).Strings()
+out.Get(0).items.Free()
+out.Free()
+ret names
+end
+@en "Export"
+@fa "صادر کردن"
+pub mut func Export(path: str, iface: str, member: str, handler: func (Message) Reply) throw:
+if not ValidObjectPath(path) or not ValidInterface(iface) or not ValidMember(member):
+throw Error.New(
+ErrorKind.InvalidArgument,
+"cannot export " + path + " " + iface + "." + member + ": bad name"
+).OwnMessage().Wrap("dbus")
+end
+this.exports.Push(
+_Export {
+path = str.Clone(path),
+iface = str.Clone(iface),
+member = str.Clone(member),
+handler = handler
+}
+)
+end
+@en "Unexport"
+@fa "لغو صادر کردن"
+pub mut func Unexport(path: str): int: mut removed := 0
+mut i := 0
+until i < this.exports.Len():
+if this.exports.Get(i).path == path:
+this.exports.RemoveAt(i)
+removed++
+else:
+i++
+end
+end
+ret removed
+end
+@en "OnSignal"
+@fa "هنگام سیگنال"
+pub mut func OnSignal(iface: str, member: str, handler: func (Message)): this.subs.Push(
+_Sub { iface = str.Clone(iface), member = str.Clone(member), handler = handler }
+)
+end
+@en "Next"
+@fa "پیام بعدی"
+pub mut func Next(timeout_ms: int): Message throw:
+if this.queue.Len() > 0:
+m := this.queue.Get(0)
+this.queue.RemoveAt(0)
+ret m
+end
+ret try this._incoming(timeout_ms, 0)
+end
+@en "Dispatch"
+@fa "پخش"
+pub mut func Dispatch(timeout_ms: int): int throw:
+mut count := 0
+mut wait := timeout_ms
+until true:
+mut m := try this.Next(wait)
+if m.kind == MessageKind.Invalid:
+break
+end
+each sub in this.subs:
+if (sub.iface == "" or sub.iface == m.iface) and (sub.member == "" or sub.member == m.member):
+sub.handler(m)
+count++
+end
+end
+FreeMessage(m)
+wait = 0
+end
+ret count
+end
+end
+func _free_values(values: Vector<Value>):
+repeat values.Len() in i:
+mut v := values.Get(i)
+FreeValue(v)
+end
+values.Free()
+end
+func _push_text(out &: Vector<u8>, text: str):
+repeat text.Len() in i:
+out.Push(text[i] as u8)
+end
+end
+func _error_kind(name: str): ErrorKind:
+if name.EndsWith(".ServiceUnknown") or name.EndsWith(".UnknownObject") or name.EndsWith(
+".UnknownMethod"
+) or name.EndsWith(".UnknownInterface") or name.EndsWith(".UnknownProperty") or name.EndsWith(
+".NameHasNoOwner"
+):
+ret ErrorKind.NotFound
+end
+if name.EndsWith(".AccessDenied") or name.EndsWith(".AuthFailed") or name.EndsWith(
+".InteractiveAuthorizationRequired"
+):
+ret ErrorKind.PermissionDenied
+end
+if name.EndsWith(".NoReply") or name.EndsWith(".Timeout") or name.EndsWith(".TimedOut"):
+ret ErrorKind.Timeout
+end
+if name.EndsWith(".InvalidArgs") or name.EndsWith(".InvalidSignature") or name.EndsWith(
+".PropertyReadOnly"
+):
+ret ErrorKind.InvalidArgument
+end
+if name.EndsWith(".NotSupported"):
+ret ErrorKind.Unsupported
+end
+if name.EndsWith(".NoServer") or name.EndsWith(".Disconnected") or name.EndsWith(".NoNetwork"):
+ret ErrorKind.Unavailable
+end
+ret ErrorKind.Other
+end
+func _unescape(s: str): str:
+mut sb := str.NewBuilder()
+mut i := 0
+until i < s.Len():
+c := (s[i] as u8) as int
+if c == 37 and i + 2 < s.Len():
+hi := _hex_value((s[i + 1] as u8) as int)
+lo := _hex_value((s[i + 2] as u8) as int)
+if hi >= 0 and lo >= 0:
+str.BufAppendChar(sb, hi * 16 + lo)
+i += 3
+continue
+end
+end
+str.BufAppendChar(sb, c)
+i++
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+func _hex_value(c: int): int:
+if c >= 48 and c <= 57:
+ret c - 48
+end
+if c >= 97 and c <= 102:
+ret c - 87
+end
+if c >= 65 and c <= 70:
+ret c - 55
+end
+ret -1
+end
+func _open(addresses: Vector<Address>, what: str): Bus throw:
+if not _os_supported():
+throw Error.New(
+ErrorKind.Unsupported, "D-Bus is only available on Linux desktops"
+).WithCode("dbus.unsupported").Wrap("dbus")
+end
+if addresses.Len() == 0:
+throw Error.New(ErrorKind.NotFound, "no " + what + " bus address").OwnMessage().Wrap("dbus")
+end
+mut last := ""
+each a in addresses:
+try:
+ret try Bus.Dial(a)
+catch e:
+last = e.message
+end
+end
+throw Error.New(ErrorKind.Unavailable, "cannot open the " + what + " bus: " + last).OwnMessage().Wrap(
+"dbus"
+)
+end
+func _open_text(text: str, what: str, owned: bool): Bus throw:
+if not _os_supported():
+throw Error.New(
+ErrorKind.Unsupported, "D-Bus is only available on Linux desktops"
+).WithCode("dbus.unsupported").Wrap("dbus")
+end
+addresses := ParseAddress(text)
+defer _free_addresses(addresses)
+if owned and text != "":
+mem.Free(text as void*)
+end
+ret try _open(addresses, what)
+end
+func _free_strs(items: Vector<str>):
+each s in items:
+mem.Free(s as void*)
+end
+items.Free()
+end
+func _free_addresses(addresses: Vector<Address>):
+each a in addresses:
+each s in [a.transport, a.path, a.abstract, a.guid]:
+if s != "":
+mem.Free(s as void*)
+end
+end
+end
+addresses.Free()
+end
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+ret _os_supported()
+end
+@en "ParseAddress"
+@fa "تجزیه نشانی"
+pub func ParseAddress(text: str): Vector<Address>:
+mut out := Vector {} as Vector<Address>
+entries := text.Split(";")
+each entry in entries:
+colon := entry.Find(":")
+if colon <= 0:
+continue
+end
+mut a := Address { transport = entry.Substr(0, colon) }
+rest := entry.Substr(colon + 1, entry.Len() - colon - 1)
+params := rest.Split(",")
+mem.Free(rest as void*)
+each p in params:
+sep := p.Find("=")
+if sep <= 0:
+continue
+end
+key := p.Substr(0, sep)
+raw := p.Substr(sep + 1, p.Len() - sep - 1)
+val := _unescape(raw)
+mem.Free(raw as void*)
+switch key:
+"path": a.path = val break end
+"abstract": a.abstract = val break end
+"guid": a.guid = val break end
+else: mem.Free(val as void*) end
+end
+mem.Free(key as void*)
+end
+_free_strs(params)
+out.Push(a)
+end
+_free_strs(entries)
+ret out
+end
+@en "SessionAddress"
+@fa "نشانی نشست"
+pub func SessionAddress(): str:
+env := os.Env("DBUS_SESSION_BUS_ADDRESS")
+if env != "":
+ret env
+end
+runtime := os.Env("XDG_RUNTIME_DIR")
+if runtime != "":
+ret "unix:path=" + runtime + "/bus"
+end
+ret ""
+end
+@en "SystemAddress"
+@fa "نشانی سیستم"
+pub func SystemAddress(): str:
+env := os.Env("DBUS_SYSTEM_BUS_ADDRESS")
+if env != "":
+ret env
+end
+ret str.Clone("unix:path=/var/run/dbus/system_bus_socket")
+end
+@en "Open"
+@fa "باز کردن"
+pub func Open(address: str): Bus throw:
+ret try _open_text(address, "requested", false)
+end
+@en "SessionBus"
+@fa "گذرگاه نشست"
+pub func SessionBus(): Bus throw:
+ret try _open_text(SessionAddress(), "session", true)
+end
+@en "SystemBus"
+@fa "گذرگاه سیستم"
+pub func SystemBus(): Bus throw:
+ret try _open_text(SystemAddress(), "system", true)
+end
+@en "SignalRule"
+@fa "قاعده سیگنال"
+pub func SignalRule(sender: str, path: str, iface: str, member: str): str:
+mut sb := str.NewBuilder()
+str.BufAppend(sb, "type='signal'")
+if sender != "":
+str.BufAppend(sb, ",sender='" + sender + "'")
+end
+if path != "":
+str.BufAppend(sb, ",path='" + path + "'")
+end
+if iface != "":
+str.BufAppend(sb, ",interface='" + iface + "'")
+end
+if member != "":
+str.BufAppend(sb, ",member='" + member + "'")
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+@en "os/dbus"
+@fa "دی باس"
+package dbus
+import conv
+import mem
+import str
+import sync
+@en "flag_no_reply_expected"
+@fa "پرچم‌بی‌پاسخ"
+pub const flag_no_reply_expected := 1
+@en "flag_no_auto_start"
+@fa "پرچم‌بی‌راه‌اندازی"
+pub const flag_no_auto_start := 2
+@en "flag_allow_interactive_authorization"
+@fa "پرچم‌اجازه‌تعاملی"
+pub const flag_allow_interactive_authorization := 4
+@en "name_allow_replacement"
+@fa "نام‌جایگزین‌پذیر"
+pub const name_allow_replacement := 1
+@en "name_replace_existing"
+@fa "نام‌جایگزین‌کن"
+pub const name_replace_existing := 2
+@en "name_do_not_queue"
+@fa "نام‌بی‌صف"
+pub const name_do_not_queue := 4
+@en "reply_primary_owner"
+@fa "مالک‌اصلی"
+pub const reply_primary_owner := 1
+@en "reply_in_queue"
+@fa "صف‌شده"
+pub const reply_in_queue := 2
+@en "reply_exists"
+@fa "موجود"
+pub const reply_exists := 3
+@en "reply_already_owner"
+@fa "مالک‌فعلی"
+pub const reply_already_owner := 4
+@en "bus_name"
+@fa "نام‌گذرگاه"
+pub const bus_name := "org.freedesktop.DBus"
+@en "bus_path"
+@fa "مسیرگذرگاه"
+pub const bus_path := "/org/freedesktop/DBus"
+@en "properties_interface"
+@fa "رابط‌ویژگی‌ها"
+pub const properties_interface := "org.freedesktop.DBus.Properties"
+@en "introspectable_interface"
+@fa "رابط‌درون‌نگری"
+pub const introspectable_interface := "org.freedesktop.DBus.Introspectable"
+@en "peer_interface"
+@fa "رابط‌همتا"
+pub const peer_interface := "org.freedesktop.DBus.Peer"
+if not defined(SALAM_JS):
+mut _sig_lock := sync.NewMutex()
+end
+mut _sigs := HashMap {} as HashMap<str, str>
+@en "MessageKind"
+@fa "نوع‌پیام"
+pub enum MessageKind:
+@en "Invalid"
+@fa "نامعتبر"
+Invalid, @en "MethodCall"
+@fa "درخواست متد"
+MethodCall, @en "MethodReturn"
+@fa "پاسخ متد"
+MethodReturn, @en "ErrorReply"
+@fa "پاسخ خطا"
+ErrorReply, @en "Signal"
+@fa "سیگنال"
+Signal
+end
+@en "Value"
+@fa "مقدارباس"
+pub struct Value:
+@en "sig"
+@fa "امضای نوع"
+pub sig: str = ""
+@en "n"
+@fa "عدد"
+pub n: i64 = 0
+@en "f"
+@fa "اعشاری"
+pub f: f64 = 0.0
+@en "s"
+@fa "متن"
+pub s: str = ""
+@en "items"
+@fa "اجزا"
+pub items: Vector<Value> = Vector {}
+@en "Kind"
+@fa "نوع"
+pub func Kind(): str:
+ret this.sig
+end
+@en "IsInteger"
+@fa "عددی است"
+pub func IsInteger(): bool:
+ret this.sig.Len() == 1 and str.Contains("ybnqiuxth", this.sig)
+end
+@en "Bool"
+@fa "درستی"
+pub func Bool(): bool throw:
+if this.sig != "b":
+throw _mismatch("boolean", this.sig)
+end
+ret this.n != 0
+end
+@en "Int"
+@fa "عدد صحیح"
+pub func Int(): i64 throw:
+if not this.IsInteger():
+throw _mismatch("integer", this.sig)
+end
+ret this.n
+end
+@en "Uint"
+@fa "عدد بی علامت"
+pub func Uint(): u64 throw:
+if not this.IsInteger():
+throw _mismatch("integer", this.sig)
+end
+ret this.n as u64
+end
+@en "Float"
+@fa "عدد اعشاری"
+pub func Float(): f64 throw:
+if this.sig == "d":
+ret this.f
+end
+if this.IsInteger():
+ret this.n as f64
+end
+throw _mismatch("double", this.sig)
+end
+@en "Str"
+@fa "متن مقدار"
+pub func Str(): str throw:
+if this.sig != "s" and this.sig != "o" and this.sig != "g":
+throw _mismatch("string", this.sig)
+end
+ret this.s
+end
+@en "Len"
+@fa "طول اجزا"
+pub func Len(): int:
+ret this.items.Len()
+end
+@en "At"
+@fa "جزء"
+pub func At(index: int): Value throw:
+if this.items.Len() == 0 and not this.sig.StartsWith("a") and not this.sig.StartsWith(
+"("
+) and not this.sig.StartsWith("{") and this.sig != "v":
+throw _mismatch("container", this.sig)
+end
+if index < 0 or index >= this.items.Len():
+throw Error.New(
+ErrorKind.OutOfRange,
+"index " + str.FromInt(index as i64) + " is outside " + str.FromInt(
+this.items.Len() as i64
+) + " items"
+).OwnMessage().Wrap("dbus")
+end
+ret this.items.Get(index)
+end
+@en "Inner"
+@fa "درونی"
+pub func Inner(): Value throw:
+if this.sig != "v" or this.items.Len() != 1:
+throw _mismatch("variant", this.sig)
+end
+ret this.items.Get(0)
+end
+@en "IsDict"
+@fa "دیکشنری است"
+pub func IsDict(): bool:
+ret this.sig.StartsWith("a{")
+end
+@en "Has"
+@fa "کلید دارد"
+pub func Has(key: str): bool:
+if not this.IsDict():
+ret false
+end
+each entry in this.items:
+k := entry.items.Get(0)
+if k.s == key:
+ret true
+end
+end
+ret false
+end
+@en "Get"
+@fa "مقدار کلید"
+pub func Get(key: str): Value throw:
+if not this.IsDict():
+throw _mismatch("dictionary", this.sig)
+end
+each entry in this.items:
+k := entry.items.Get(0)
+if k.s == key:
+v := entry.items.Get(1)
+if v.sig == "v" and v.items.Len() == 1:
+ret v.items.Get(0)
+end
+ret v
+end
+end
+throw Error.New(ErrorKind.MissingKey, "missing key '" + key + "'").OwnMessage().Wrap(
+"dbus"
+)
+end
+@en "Keys"
+@fa "کلیدها"
+pub func Keys(): Vector<str>:
+mut out := Vector {} as Vector<str>
+if this.IsDict():
+each entry in this.items:
+out.Push(entry.items.Get(0).s)
+end
+end
+ret out
+end
+@en "Strings"
+@fa "متن ها"
+pub func Strings(): Vector<str>:
+mut out := Vector {} as Vector<str>
+each item in this.items:
+if item.sig == "s" or item.sig == "o" or item.sig == "g":
+out.Push(item.s)
+end
+end
+ret out
+end
+@en "Text"
+@fa "نمایش"
+pub func Text(): str:
+mut sb := str.NewBuilder()
+me := Value { sig = this.sig, n = this.n, f = this.f, s = this.s, items = this.items }
+_print(sb, me, true)
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+@en "Push"
+@fa "افزودن جزء"
+pub mut func Push(item: Value): this.items.Push(item)
+end
+@en "Put"
+@fa "گذاشتن کلید"
+pub mut func Put(key: Value, item: Value): entry := Value { sig = _intern_owned("{" + key.sig + item.sig + "}"), items = _pair(key, item) }
+this.items.Push(entry)
+end
+end
+@en "Message"
+@fa "پیام"
+pub struct Message:
+@en "kind"
+@fa "نوع"
+pub kind: MessageKind = MessageKind.Invalid
+@en "flags"
+@fa "پرچم ها"
+pub flags: int = 0
+@en "serial"
+@fa "شماره"
+pub serial: u32 = 0
+@en "reply_serial"
+@fa "شماره پاسخ"
+pub reply_serial: u32 = 0
+@en "path"
+@fa "مسیر"
+pub path: str = ""
+@en "iface"
+@fa "رابط"
+pub iface: str = ""
+@en "member"
+@fa "عضو"
+pub member: str = ""
+@en "error_name"
+@fa "نام خطا"
+pub error_name: str = ""
+@en "destination"
+@fa "مقصد"
+pub destination: str = ""
+@en "sender"
+@fa "فرستنده"
+pub sender: str = ""
+@en "signature"
+@fa "امضای بدنه"
+pub signature: str = ""
+@en "unix_fds"
+@fa "توصیفگرها"
+pub unix_fds: int = 0
+@en "big_endian"
+@fa "بزرگ‌انتها"
+pub big_endian: bool = false
+@en "body"
+@fa "بدنه"
+pub body: Vector<Value> = Vector {}
+@en "Arg"
+@fa "آرگومان"
+pub func Arg(index: int): Value throw:
+if index < 0 or index >= this.body.Len():
+throw Error.New(
+ErrorKind.OutOfRange,
+"the message has " + str.FromInt(this.body.Len() as i64) + " arguments"
+).OwnMessage().Wrap("dbus")
+end
+ret this.body.Get(index)
+end
+@en "NoReplyExpected"
+@fa "بی پاسخ"
+pub func NoReplyExpected(): bool:
+ret (this.flags & flag_no_reply_expected) != 0
+end
+@en "Is"
+@fa "همین است"
+pub func Is(iface: str, member: str): bool:
+ret this.iface == iface and this.member == member
+end
+end
+@en "Reply"
+@fa "پاسخ"
+pub struct Reply:
+@en "values"
+@fa "مقادیر"
+pub values: Vector<Value> = Vector {}
+@en "error_name"
+@fa "نام خطا"
+pub error_name: str = ""
+@en "error_message"
+@fa "پیام خطا"
+pub error_message: str = ""
+end
+func _one(a: Value): Vector<Value>:
+mut out := Vector {} as Vector<Value>
+out.Push(a)
+ret out
+end
+func _pair(a: Value, b: Value): Vector<Value>:
+mut out := Vector {} as Vector<Value>
+out.Push(a)
+out.Push(b)
+ret out
+end
+func _mismatch(want: str, got: str): Error:
+shown := if got == "": "nothing" else: "'" + got + "'" end
+ret Error.New(
+ErrorKind.TypeMismatch, "expected a " + want + ", got " + shown
+).OwnMessage().Wrap(
+"dbus"
+)
+end
+func _lock_sigs(take: bool):
+if not defined(SALAM_JS):
+if take:
+sync.Lock(_sig_lock)
+else:
+sync.Unlock(_sig_lock)
+end
+end
+end
+func _intern(sig: str): str:
+_lock_sigs(true)
+if _sigs.Has(sig):
+out := _sigs.Get(sig)
+_lock_sigs(false)
+ret out
+end
+own := str.Clone(sig)
+_sigs.Put(own, own)
+_lock_sigs(false)
+ret own
+end
+func _intern_owned(sig: str): str:
+out := _intern(sig)
+mem.Free(sig as void*)
+ret out
+end
+func _one_type(sig: str): bool:
+ret sig.Len() > 0 and _skip(sig, 0, 0, 0) == sig.Len()
+end
+func _basic_sig(c: int): str:
+ret match c:
+121: "y" end
+98: "b" end
+110: "n" end
+113: "q" end
+105: "i" end
+117: "u" end
+120: "x" end
+116: "t" end
+100: "d" end
+115: "s" end
+111: "o" end
+103: "g" end
+104: "h" end
+118: "v" end
+else: "" end
+end
+end
+func _is_basic(c: int): bool:
+ret c != 118 and _basic_sig(c) != ""
+end
+func _sig_char(sig: str, i: int): int:
+if i < 0 or i >= sig.Len():
+ret 0
+end
+ret (sig[i] as u8) as int
+end
+func _skip(sig: str, at: int, arrays: int, structs: int): int:
+c := _sig_char(sig, at)
+if c == 0:
+ret -1
+end
+if _basic_sig(c) != "":
+ret at + 1
+end
+if c == 97:
+if arrays >= 32:
+ret -1
+end
+if _sig_char(sig, at + 1) == 123:
+if structs >= 32 or not _is_basic(_sig_char(sig, at + 2)):
+ret -1
+end
+value_end := _skip(sig, at + 3, arrays + 1, structs + 1)
+if value_end < 0 or _sig_char(sig, value_end) != 125:
+ret -1
+end
+ret value_end + 1
+end
+ret _skip(sig, at + 1, arrays + 1, structs)
+end
+if c == 40:
+if structs >= 32 or _sig_char(sig, at + 1) == 41:
+ret -1
+end
+mut p := at + 1
+until _sig_char(sig, p) != 41:
+p = _skip(sig, p, arrays, structs + 1)
+if p < 0:
+ret -1
+end
+end
+ret p + 1
+end
+ret -1
+end
+func _align(c: int): int:
+ret match c:
+110, 113: 2 end
+98, 105, 117, 104, 115, 111, 97: 4 end
+120, 116, 100, 40, 123: 8 end
+else: 1 end
+end
+end
+func _quote(sb &: str.StringBuilder, s: str):
+q := if str.Contains(s, "'") and not str.Contains(s, "\""): 34 else: 39 end
+str.BufAppendChar(sb, q)
+repeat s.Len() in i:
+c := (s[i] as u8) as int
+if c == q or c == 92:
+str.BufAppendChar(sb, 92)
+str.BufAppendChar(sb, c)
+else c == 10:
+str.BufAppend(sb, "\\n")
+else c == 9:
+str.BufAppend(sb, "\\t")
+else c < 32:
+str.BufAppend(sb, "\\u00")
+str.BufAppendChar(sb, _hex_digit(c >> 4))
+str.BufAppendChar(sb, _hex_digit(c & 15))
+else:
+str.BufAppendChar(sb, c)
+end
+end
+str.BufAppendChar(sb, q)
+end
+func _hex_digit(d: int): int:
+ret if d < 10: 48 + d else: 87 + d end
+end
+func _double_text(f: f64): str:
+text := str.FromFloat(f)
+if str.Contains(text, ".") or str.Contains(text, "e") or str.Contains(text, "n") or str.Contains(text, "i"):
+ret text
+end
+defer mem.Free(text as void*)
+ret text + ".0"
+end
+func _print(sb &: str.StringBuilder, v: Value, annotate: bool):
+c := _sig_char(v.sig, 0)
+switch c:
+121:
+str.BufAppend(sb, "byte 0x")
+str.BufAppendChar(sb, _hex_digit(((v.n >> 4) & 15) as int))
+str.BufAppendChar(sb, _hex_digit((v.n & 15) as int))
+break
+end
+98:
+str.BufAppend(sb, v.n != 0 ? "true" : "false")
+break
+end
+110, 113, 105, 117, 120, 116, 104:
+if annotate and c != 105:
+str.BufAppend(
+sb,
+match c:
+110: "int16 " end
+113: "uint16 " end
+117: "uint32 " end
+120: "int64 " end
+116: "uint64 " end
+else: "handle " end
+end
+)
+end
+if c == 116 and v.n < 0:
+text := conv.FormatUint(v.n as u64)
+str.BufAppend(sb, text)
+mem.Free(text as void*)
+else:
+str.BufAppendInt(sb, v.n)
+end
+break
+end
+100:
+text := _double_text(v.f)
+str.BufAppend(sb, text)
+mem.Free(text as void*)
+break
+end
+115:
+_quote(sb, v.s)
+break
+end
+111, 103:
+if annotate:
+str.BufAppend(sb, c == 111 ? "objectpath " : "signature ")
+end
+_quote(sb, v.s)
+break
+end
+118:
+str.BufAppend(sb, "<")
+if v.items.Len() == 1:
+_print(sb, v.items.Get(0), true)
+end
+str.BufAppend(sb, ">")
+break
+end
+97:
+if v.items.Len() == 0:
+if annotate:
+str.BufAppend(sb, "@")
+str.BufAppend(sb, v.sig)
+str.BufAppend(sb, " ")
+end
+str.BufAppend(sb, _sig_char(v.sig, 1) == 123 ? "{}" : "[]")
+break
+end
+dict := _sig_char(v.sig, 1) == 123
+str.BufAppend(sb, dict ? "{" : "[")
+each i, item in v.items:
+if i > 0:
+str.BufAppend(sb, ", ")
+end
+if dict:
+_print(sb, item.items.Get(0), annotate and i == 0)
+str.BufAppend(sb, ": ")
+_print(sb, item.items.Get(1), annotate and i == 0)
+else:
+_print(sb, item, annotate and i == 0)
+end
+end
+str.BufAppend(sb, dict ? "}" : "]")
+break
+end
+40, 123:
+str.BufAppend(sb, c == 40 ? "(" : "{")
+each i, item in v.items:
+if i > 0:
+str.BufAppend(sb, c == 123 ? ": " : ", ")
+end
+_print(sb, item, annotate)
+end
+if c == 40 and v.items.Len() == 1:
+str.BufAppend(sb, ",")
+end
+str.BufAppend(sb, c == 40 ? ")" : "}")
+break
+end
+else:
+str.BufAppend(sb, "<invalid>")
+end
+end
+end
+func _name_char(c: int): bool:
+ret (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95
+end
+func _dotted(name: str, allow_dash: bool, allow_digit_start: bool): bool:
+n := name.Len()
+if n == 0 or n > 255:
+ret false
+end
+mut parts := 1
+mut start := true
+repeat n in i:
+c := _sig_char(name, i)
+if c == 46:
+if start:
+ret false
+end
+parts++
+start = true
+else:
+if not _name_char(c) and not (allow_dash and c == 45):
+ret false
+end
+if start and c >= 48 and c <= 57 and not allow_digit_start:
+ret false
+end
+start = false
+end
+end
+ret parts >= 2 and not start
+end
+@en "ValidSignature"
+@fa "امضای معتبر"
+pub func ValidSignature(sig: str): bool:
+if sig.Len() > 255:
+ret false
+end
+mut p := 0
+until p < sig.Len():
+p = _skip(sig, p, 0, 0)
+if p < 0:
+ret false
+end
+end
+ret true
+end
+@en "SignatureTypes"
+@fa "انواع امضا"
+pub func SignatureTypes(sig: str): Vector<str>:
+mut out := Vector {} as Vector<str>
+mut p := 0
+until p < sig.Len():
+q := _skip(sig, p, 0, 0)
+if q < 0:
+ret out
+end
+out.Push(_intern_owned(sig.Substr(p, q - p)))
+p = q
+end
+ret out
+end
+@en "ValidObjectPath"
+@fa "مسیر شیء معتبر"
+pub func ValidObjectPath(path: str): bool:
+n := path.Len()
+if n == 0 or _sig_char(path, 0) != 47:
+ret false
+end
+if n == 1:
+ret true
+end
+if _sig_char(path, n - 1) == 47:
+ret false
+end
+repeat n in i:
+c := _sig_char(path, i)
+if c == 47:
+if i > 0 and _sig_char(path, i - 1) == 47:
+ret false
+end
+else not _name_char(c):
+ret false
+end
+end
+ret true
+end
+@en "ValidInterface"
+@fa "رابط معتبر"
+pub func ValidInterface(name: str): bool:
+ret _dotted(name, false, false)
+end
+@en "ValidBusName"
+@fa "نام گذرگاه معتبر"
+pub func ValidBusName(name: str): bool:
+if name.StartsWith(":"):
+ret _dotted(name.Substr(1, name.Len() - 1), true, true)
+end
+ret _dotted(name, true, false)
+end
+@en "ValidMember"
+@fa "عضو معتبر"
+pub func ValidMember(name: str): bool:
+n := name.Len()
+if n == 0 or n > 255:
+ret false
+end
+c0 := _sig_char(name, 0)
+if c0 >= 48 and c0 <= 57:
+ret false
+end
+repeat n in i:
+if not _name_char(_sig_char(name, i)):
+ret false
+end
+end
+ret true
+end
+@en "Byte"
+@fa "بایت"
+pub func Byte(v: u8): Value:
+ret Value { sig = "y", n = v as i64 }
+end
+@en "Bool"
+@fa "مقدار منطقی"
+pub func Bool(v: bool): Value:
+ret Value { sig = "b", n = v ? 1 : 0 }
+end
+@en "Int16"
+@fa "عدد کوتاه"
+pub func Int16(v: i16): Value:
+ret Value { sig = "n", n = v as i64 }
+end
+@en "Uint16"
+@fa "عدد کوتاه مثبت"
+pub func Uint16(v: u16): Value:
+ret Value { sig = "q", n = v as i64 }
+end
+@en "Int32"
+@fa "عدد میانه"
+pub func Int32(v: i32): Value:
+ret Value { sig = "i", n = v as i64 }
+end
+@en "Uint32"
+@fa "عدد میانه مثبت"
+pub func Uint32(v: u32): Value:
+ret Value { sig = "u", n = v as i64 }
+end
+@en "Int64"
+@fa "عدد بلند"
+pub func Int64(v: i64): Value:
+ret Value { sig = "x", n = v }
+end
+@en "Uint64"
+@fa "عدد بلند مثبت"
+pub func Uint64(v: u64): Value:
+ret Value { sig = "t", n = v as i64 }
+end
+@en "Double"
+@fa "دقت مضاعف"
+pub func Double(v: f64): Value:
+ret Value { sig = "d", f = v }
+end
+@en "String"
+@fa "متن باس"
+pub func String(v: str): Value:
+ret Value { sig = "s", s = str.Clone(v) }
+end
+@en "ObjectPath"
+@fa "مسیر شیء"
+pub func ObjectPath(v: str): Value:
+ret Value { sig = "o", s = str.Clone(v) }
+end
+@en "Signature"
+@fa "امضا"
+pub func Signature(v: str): Value:
+ret Value { sig = "g", s = str.Clone(v) }
+end
+@en "UnixFd"
+@fa "توصیفگر یونیکس"
+pub func UnixFd(index: u32): Value:
+ret Value { sig = "h", n = index as i64 }
+end
+@en "Variant"
+@fa "متغیرباس"
+pub func Variant(inner: Value): Value:
+ret Value { sig = "v", items = _one(inner) }
+end
+@en "Struct"
+@fa "ترکیب"
+pub func Struct(fields: Vector<Value>): Value:
+mut sb := str.NewBuilder()
+str.BufAppend(sb, "(")
+each f in fields:
+str.BufAppend(sb, f.sig)
+end
+str.BufAppend(sb, ")")
+sig := str.BufStr(sb)
+str.BufFree(sb)
+defer mem.Free(sig as void*)
+ret Value { sig = _intern(sig), items = fields }
+end
+@en "Array"
+@fa "آرایه"
+pub func Array(element_sig: str, elements: Vector<Value>): Value:
+ret Value { sig = _intern_owned("a" + element_sig), items = elements }
+end
+@en "Dict"
+@fa "دیکشنری"
+pub func Dict(key_sig: str, value_sig: str): Value:
+ret Value { sig = _intern_owned("a{" + key_sig + value_sig + "}") }
+end
+@en "StringArray"
+@fa "آرایه متن"
+pub func StringArray(items: Vector<str>): Value:
+mut out := Value { sig = "as" }
+each s in items:
+out.items.Push(String(s))
+end
+ret out
+end
+@en "StructOf"
+@fa "ترکیب از فهرست"
+pub func StructOf(fields: Value[]): Value:
+mut v := Vector {} as Vector<Value>
+each f in fields:
+v.Push(f)
+end
+ret Struct(v)
+end
+@en "ArrayOf"
+@fa "آرایه از فهرست"
+pub func ArrayOf(element_sig: str, elements: Value[]): Value:
+mut v := Vector {} as Vector<Value>
+each f in elements:
+v.Push(f)
+end
+ret Array(element_sig, v)
+end
+@en "Values"
+@fa "فهرست مقادیر"
+pub func Values(items: Value[]): Vector<Value>:
+mut v := Vector {} as Vector<Value>
+each f in items:
+v.Push(f)
+end
+ret v
+end
+@en "SignatureOf"
+@fa "امضای مقادیر"
+pub func SignatureOf(values: Vector<Value>): str:
+mut sb := str.NewBuilder()
+each v in values:
+str.BufAppend(sb, v.sig)
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+@en "FreeValue"
+@fa "آزادسازی مقدار"
+pub func FreeValue(v &: Value):
+if v.s != "":
+mem.Free(v.s as void*)
+v.s = ""
+end
+repeat v.items.Len() in i:
+mut item := v.items.Get(i)
+FreeValue(item)
+end
+v.items.Free()
+v.items = Vector {} as Vector<Value>
+end
+@en "Return"
+@fa "بازگرداندن"
+pub func Return(values: Vector<Value>): Reply:
+ret Reply { values = values }
+end
+@en "Fail"
+@fa "شکست"
+pub func Fail(error_name: str, message: str): Reply:
+ret Reply { error_name = error_name, error_message = message }
+end
+@en "NewMethodCall"
+@fa "درخواست متد تازه"
+pub func NewMethodCall(destination: str, path: str, iface: str, member: str): Message:
+ret Message {
+kind = MessageKind.MethodCall,
+destination = str.Clone(destination),
+path = str.Clone(path),
+iface = str.Clone(iface),
+member = str.Clone(member)
+}
+end
+@en "NewSignal"
+@fa "سیگنال تازه"
+pub func NewSignal(path: str, iface: str, member: str): Message:
+ret Message {
+kind = MessageKind.Signal,
+path = str.Clone(path),
+iface = str.Clone(iface),
+member = str.Clone(member)
+}
+end
+@en "FreeMessage"
+@fa "آزادسازی پیام"
+pub func FreeMessage(m &: Message):
+each s in [m.path, m.iface, m.member, m.error_name, m.destination, m.sender]:
+if s != "":
+mem.Free(s as void*)
+end
+end
+m.path = ""
+m.iface = ""
+m.member = ""
+m.error_name = ""
+m.destination = ""
+m.sender = ""
+repeat m.body.Len() in i:
+mut item := m.body.Get(i)
+FreeValue(item)
+end
+m.body.Free()
+m.body = Vector {} as Vector<Value>
+end
+package dbus
+import mem
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
+extern:
+func socket(domain: int, kind: int, protocol: int): int
+func connect(fd: int, addr: void*, size: u32): int
+func close(fd: int): int
+func poll(fds: void*, nfds: usize, timeout: int): int
+func getuid(): u32
+end
+if SALAM_ARCH_X86 or SALAM_ARCH_ARM:
+extern:
+func send(fd: int, buf: void*, n: u32, flags: int): int
+func recv(fd: int, buf: void*, n: u32, flags: int): int
+end
+else:
+extern:
+func send(fd: int, buf: void*, n: u64, flags: int): i64
+func recv(fd: int, buf: void*, n: u64, flags: int): i64
+end
+end
+if SALAM_ARCH_X86 or SALAM_ARCH_ARM:
+func _sys_send(fd: int, buf: void*, n: int): int: ret send(fd, buf, n as u32, 16384) end
+func _sys_recv(fd: int, buf: void*, n: int): int: ret recv(fd, buf, n as u32, 0) end
+else:
+func _sys_send(fd: int, buf: void*, n: int): int:
+ret send(fd, buf, n as u64, 16384) as int
+end
+func _sys_recv(fd: int, buf: void*, n: int): int: ret recv(fd, buf, n as u64, 0) as int end
+end
+func _os_supported(): bool:
+ret true
+end
+func _os_uid(): int:
+ret getuid() as int
+end
+func _os_connect(name: str, abstract: bool): int:
+n := name.Len()
+if n == 0 or n > 106:
+ret -1
+end
+addr := mem.AllocateZeroed(110 as u64) as u8*
+defer mem.Free(addr as void*)
+addr[0] = 1 as u8
+start := abstract ? 3 : 2
+repeat n in i:
+addr[start + i] = name[i] as u8
+end
+size := abstract ? 3 + n : 2 + n + 1
+fd := socket(1, 0o2000001, 0)
+if fd < 0:
+ret -1
+end
+if connect(fd, addr as void*, size as u32) != 0:
+close(fd)
+ret -1
+end
+ret fd
+end
+func _os_close(fd: int): bool:
+ret close(fd) == 0
+end
+func _os_write(fd: int, data: Vector<u8>): bool:
+n := data.Len()
+if n == 0:
+ret true
+end
+buf := mem.Allocate(n as u64) as u8*
+defer mem.Free(buf as void*)
+repeat n in i:
+buf[i] = data.Get(i)
+end
+mut sent := 0
+until sent < n:
+got := _sys_send(fd, ((buf as i64) + (sent as i64)) as void*, n - sent)
+if got <= 0:
+ret false
+end
+sent += got
+end
+ret true
+end
+func _wait(fd: int, events: int, timeout_ms: int): int:
+pfd := mem.AllocateZeroed(8 as u64) as i32*
+defer mem.Free(pfd as void*)
+pfd[0] = fd
+(pfd as i16*)[2] = events as i16
+r := poll(pfd as void*, 1 as usize, timeout_ms)
+if r <= 0:
+ret 0
+end
+rev := (pfd as i16*)[3] as int
+if (rev & events) == 0 and (rev & 0x38) != 0:
+ret -1
+end
+ret r
+end
+func _os_read(fd: int, out &: Vector<u8>, timeout_ms: int): int:
+ready := _wait(fd, 1, timeout_ms)
+if ready == 0:
+ret 0
+end
+buf := mem.Allocate(65536 as u64) as u8*
+defer mem.Free(buf as void*)
+got := _sys_recv(fd, buf as void*, 65536)
+if got <= 0:
+ret -1
+end
+repeat got in i:
+out.Push(buf[i])
+end
+ret got
+end
+end
+package dbus
+import mem
+import str
+const _MAX_ARRAY := 67108864
+const _MAX_MESSAGE := 134217728
+struct _Enc:
+pub buf: Vector<u8> = Vector {}
+pub big: bool = false
+pub err: str = ""
+end
+struct _Dec:
+pub data: Vector<u8> = Vector {}
+pub base: int = 0
+pub pos: int = 0
+pub stop: int = 0
+pub big: bool = false
+pub err: str = ""
+end
+func _fail(e &: _Enc, msg: str):
+if e.err == "":
+e.err = msg
+end
+end
+func _pad(e &: _Enc, align: int):
+until e.buf.Len() % align != 0:
+e.buf.Push(0 as u8)
+end
+end
+func _put_uint(e &: _Enc, v: u64, size: int):
+_pad(e, size)
+repeat size in i:
+shift := e.big ? (size - 1 - i) * 8 : i * 8
+e.buf.Push(((v >> (shift as u64)) & (0xFF as u64)) as u8)
+end
+end
+func _put_text(e &: _Enc, s: str, short: bool):
+n := s.Len()
+if short:
+if n > 255:
+_fail(e, "signature is longer than 255 bytes")
+ret
+end
+e.buf.Push(n as u8)
+else:
+_put_uint(e, n as u64, 4)
+end
+repeat n in i:
+e.buf.Push(s[i] as u8)
+end
+e.buf.Push(0 as u8)
+end
+func _f64_bits(f: f64): u64:
+p := mem.AllocateZeroed(8 as u64)
+(p as f64*)[0] = f
+out := (p as u64*)[0]
+mem.Free(p)
+ret out
+end
+func _bits_f64(b: u64): f64:
+p := mem.AllocateZeroed(8 as u64)
+(p as u64*)[0] = b
+out := (p as f64*)[0]
+mem.Free(p)
+ret out
+end
+func _put(e &: _Enc, v: Value, depth: int):
+if e.err != "":
+ret
+end
+if depth > 64:
+_fail(e, "values are nested deeper than 64 levels")
+ret
+end
+c := _sig_char(v.sig, 0)
+switch c:
+121:
+e.buf.Push((v.n & 0xFF) as u8)
+break
+end
+98:
+_put_uint(e, v.n != 0 ? 1 as u64 : 0 as u64, 4)
+break
+end
+110, 113:
+_put_uint(e, (v.n as u64) & (0xFFFF as u64), 2)
+break
+end
+105, 117, 104:
+_put_uint(e, (v.n as u64) & (0xFFFFFFFF as u64), 4)
+break
+end
+120, 116:
+_put_uint(e, v.n as u64, 8)
+break
+end
+100:
+_put_uint(e, _f64_bits(v.f), 8)
+break
+end
+115, 111:
+if c == 111 and not ValidObjectPath(v.s):
+_fail(e, "'" + v.s + "' is not a valid object path")
+ret
+end
+_put_text(e, v.s, false)
+break
+end
+103:
+if not ValidSignature(v.s):
+_fail(e, "'" + v.s + "' is not a valid signature")
+ret
+end
+_put_text(e, v.s, true)
+break
+end
+118:
+if v.items.Len() != 1:
+_fail(e, "a variant must hold exactly one value")
+ret
+end
+inner := v.items.Get(0)
+if not _one_type(inner.sig) or not ValidSignature(inner.sig):
+_fail(e, "a variant holds a value with the bad signature '" + inner.sig + "'")
+ret
+end
+_put_text(e, inner.sig, true)
+_put(e, inner, depth + 1)
+break
+end
+97:
+elem := v.sig.Substr(1, v.sig.Len() - 1)
+defer mem.Free(elem as void*)
+_pad(e, 4)
+at := e.buf.Len()
+_put_uint(e, 0 as u64, 4)
+_pad(e, _align(_sig_char(elem, 0)))
+start := e.buf.Len()
+each item in v.items:
+if item.sig != elem:
+_fail(e, "an array of '" + elem + "' holds a '" + item.sig + "'")
+ret
+end
+_put(e, item, depth + 1)
+end
+n := e.buf.Len() - start
+if n > _MAX_ARRAY:
+_fail(e, "an array is larger than 64 MiB")
+ret
+end
+repeat 4 in i:
+shift := e.big ? (3 - i) * 8 : i * 8
+e.buf.Set(at + i, ((n >> shift) & 0xFF) as u8)
+end
+break
+end
+40, 123:
+_pad(e, 8)
+mut sb := str.NewBuilder()
+str.BufAppendChar(sb, c)
+each item in v.items:
+str.BufAppend(sb, item.sig)
+end
+str.BufAppendChar(sb, c == 40 ? 41 : 125)
+got := str.BufStr(sb)
+str.BufFree(sb)
+defer mem.Free(got as void*)
+if got != v.sig:
+_fail(e, "a container of '" + v.sig + "' holds '" + got + "'")
+ret
+end
+each item in v.items:
+_put(e, item, depth + 1)
+end
+break
+end
+else:
+_fail(e, "a value has the bad signature '" + v.sig + "'")
+end
+end
+end
+func _dfail(d &: _Dec, msg: str):
+if d.err == "":
+d.err = msg
+end
+end
+func _dpad(d &: _Dec, align: int):
+until (d.pos - d.base) % align != 0:
+if d.pos >= d.stop:
+_dfail(d, "the data ends inside padding")
+ret
+end
+if d.data.Get(d.pos) != (0 as u8):
+_dfail(d, "padding bytes are not zero")
+ret
+end
+d.pos++
+end
+end
+func _get_uint(d &: _Dec, size: int): u64:
+_dpad(d, size)
+if d.err != "":
+ret 0
+end
+if d.pos + size > d.stop:
+_dfail(d, "the data ends inside a value")
+ret 0
+end
+mut v := 0 as u64
+repeat size in i:
+b := d.data.Get(d.pos + i) as u64
+shift := d.big ? (size - 1 - i) * 8 : i * 8
+v |= b << (shift as u64)
+end
+d.pos += size
+ret v
+end
+func _get_text(d &: _Dec, n: int): str:
+if n < 0 or d.pos + n + 1 > d.stop:
+_dfail(d, "the data ends inside a string")
+ret ""
+end
+mut sb := str.NewBuilder()
+repeat n in i:
+b := d.data.Get(d.pos + i)
+if b == (0 as u8):
+str.BufFree(sb)
+_dfail(d, "a string holds a zero byte")
+ret ""
+end
+str.BufAppendChar(sb, b as int)
+end
+if d.data.Get(d.pos + n) != (0 as u8):
+str.BufFree(sb)
+_dfail(d, "a string is not followed by a zero byte")
+ret ""
+end
+d.pos += n + 1
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+func _get(d &: _Dec, sig: str, depth: int): Value:
+if d.err != "":
+ret Value {}
+end
+if depth > 64:
+_dfail(d, "values are nested deeper than 64 levels")
+ret Value {}
+end
+c := _sig_char(sig, 0)
+switch c:
+121:
+if d.pos >= d.stop:
+_dfail(d, "the data ends inside a byte")
+ret Value {}
+end
+b := d.data.Get(d.pos)
+d.pos++
+ret Value { sig = "y", n = b as i64 }
+end
+98:
+u := _get_uint(d, 4)
+if u > (1 as u64):
+_dfail(d, "a boolean is not 0 or 1")
+end
+ret Value { sig = "b", n = u as i64 }
+end
+110:
+u := _get_uint(d, 2)
+ret Value { sig = "n", n = ((u as u16) as i16) as i64 }
+end
+113:
+ret Value { sig = "q", n = _get_uint(d, 2) as i64 }
+end
+105:
+u := _get_uint(d, 4)
+ret Value { sig = "i", n = ((u as u32) as i32) as i64 }
+end
+117, 104:
+ret Value { sig = _basic_sig(c), n = _get_uint(d, 4) as i64 }
+end
+120, 116:
+ret Value { sig = _basic_sig(c), n = _get_uint(d, 8) as i64 }
+end
+100:
+ret Value { sig = "d", f = _bits_f64(_get_uint(d, 8)) }
+end
+115, 111:
+n := _get_uint(d, 4)
+if d.err != "":
+ret Value {}
+end
+if n > (_MAX_MESSAGE as u64):
+_dfail(d, "a string is too long")
+ret Value {}
+end
+s := _get_text(d, n as int)
+if d.err != "":
+ret Value {}
+end
+if c == 111 and not ValidObjectPath(s):
+mem.Free(s as void*)
+_dfail(d, "an object path is not valid")
+ret Value {}
+end
+ret Value { sig = _basic_sig(c), s = s }
+end
+103, 118:
+if d.pos >= d.stop:
+_dfail(d, "the data ends inside a signature")
+ret Value {}
+end
+n := d.data.Get(d.pos) as int
+d.pos++
+s := _get_text(d, n)
+if d.err != "":
+ret Value {}
+end
+if not ValidSignature(s):
+mem.Free(s as void*)
+_dfail(d, "a signature is not valid")
+ret Value {}
+end
+if c == 103:
+ret Value { sig = "g", s = s }
+end
+inner_sig := _intern(s)
+mem.Free(s as void*)
+if not _one_type(inner_sig):
+_dfail(d, "a variant signature is not one complete type")
+ret Value {}
+end
+inner := _get(d, inner_sig, depth + 1)
+ret Value { sig = "v", items = _one(inner) }
+end
+97:
+n := _get_uint(d, 4)
+if d.err != "":
+ret Value {}
+end
+if n > (_MAX_ARRAY as u64):
+_dfail(d, "an array is larger than 64 MiB")
+ret Value {}
+end
+elem := _intern_owned(sig.Substr(1, sig.Len() - 1))
+_dpad(d, _align(_sig_char(elem, 0)))
+start := d.pos
+stop := start + (n as int)
+if stop > d.stop:
+_dfail(d, "the data ends inside an array")
+ret Value {}
+end
+mut out := Value { sig = _intern(sig) }
+until d.pos < stop and d.err == "":
+out.items.Push(_get(d, elem, depth + 1))
+end
+if d.err == "" and d.pos != stop:
+_dfail(d, "an array element runs past the array length")
+end
+ret out
+end
+40, 123:
+_dpad(d, 8)
+mut out := Value { sig = _intern(sig) }
+mut p := 1
+until p < sig.Len() - 1 and d.err == "":
+q := _skip(sig, p, 0, 0)
+if q < 0:
+_dfail(d, "a signature is not valid")
+break
+end
+part := _intern_owned(sig.Substr(p, q - p))
+out.items.Push(_get(d, part, depth + 1))
+p = q
+end
+ret out
+end
+else:
+_dfail(d, "unknown type code in signature '" + sig + "'")
+end
+end
+ret Value {}
+end
+func _decode_values(d &: _Dec, signature: str): Vector<Value>:
+mut out := Vector {} as Vector<Value>
+mut types := SignatureTypes(signature)
+defer types.Free()
+each t in types:
+out.Push(_get(d, t, 0))
+if d.err != "":
+break
+end
+end
+ret out
+end
+func _header_field(code: int, v: Value): Value:
+ret Struct(_pair(Byte(code as u8), Variant(v)))
+end
+func _kind_code(kind: MessageKind): int:
+ret match kind:
+MessageKind.MethodCall: 1 end
+MessageKind.MethodReturn: 2 end
+MessageKind.ErrorReply: 3 end
+MessageKind.Signal: 4 end
+MessageKind.Invalid: 0 end
+end
+end
+func _kind_of(code: int): MessageKind:
+ret match code:
+1: MessageKind.MethodCall end
+2: MessageKind.MethodReturn end
+3: MessageKind.ErrorReply end
+4: MessageKind.Signal end
+else: MessageKind.Invalid end
+end
+end
+func _check_message(m: Message): str:
+if m.kind == MessageKind.Invalid:
+ret "the message has no kind"
+end
+if m.path != "" and not ValidObjectPath(m.path):
+ret "'" + m.path + "' is not a valid object path"
+end
+if m.iface != "" and not ValidInterface(m.iface):
+ret "'" + m.iface + "' is not a valid interface name"
+end
+if m.member != "" and not ValidMember(m.member):
+ret "'" + m.member + "' is not a valid member name"
+end
+if m.error_name != "" and not ValidInterface(m.error_name):
+ret "'" + m.error_name + "' is not a valid error name"
+end
+if m.destination != "" and not ValidBusName(m.destination):
+ret "'" + m.destination + "' is not a valid bus name"
+end
+if m.sender != "" and not ValidBusName(m.sender):
+ret "'" + m.sender + "' is not a valid bus name"
+end
+if m.kind == MessageKind.MethodCall and (m.path == "" or m.member == ""):
+ret "a method call needs a path and a member"
+end
+if m.kind == MessageKind.Signal and (m.path == "" or m.iface == "" or m.member == ""):
+ret "a signal needs a path, an interface and a member"
+end
+if m.kind == MessageKind.ErrorReply and m.error_name == "":
+ret "an error reply needs an error name"
+end
+if (m.kind == MessageKind.ErrorReply or m.kind == MessageKind.MethodReturn) and m.reply_serial == (0 as u32):
+ret "a reply needs the serial of the call it answers"
+end
+ret ""
+end
+func _codec_error(msg: str): Error:
+ret Error.New(ErrorKind.InvalidArgument, msg).Wrap("dbus")
+end
+func _data_error(msg: str): Error:
+ret Error.New(ErrorKind.Syntax, msg).Wrap("dbus")
+end
+func _frame_size(data: Vector<u8>, at: int): int:
+if data.Len() - at < 16:
+ret 0
+end
+e := data.Get(at) as int
+if e != 108 and e != 66:
+ret -1
+end
+mut d := _Dec {
+data = data,
+base = at,
+pos = at + 4,
+stop = at + 16,
+big = e == 66
+}
+body := _get_uint(d, 4)
+_serial := _get_uint(d, 4)
+fields := _get_uint(d, 4)
+if body > (_MAX_MESSAGE as u64) or fields > (_MAX_ARRAY as u64):
+ret -1
+end
+head := 16 + (fields as int)
+head_padded := head + ((8 - head % 8) % 8)
+total := head_padded + (body as int)
+if total > _MAX_MESSAGE:
+ret -1
+end
+ret total
+end
+func _decode_at(data: Vector<u8>, at: int, n: int): Message throw:
+if n < 16:
+throw _data_error("a message is shorter than its 16 byte header")
+end
+e := data.Get(at) as int
+if e != 108 and e != 66:
+throw _data_error("a message starts with an unknown byte order mark")
+end
+mut d := _Dec {
+data = data,
+base = at,
+pos = at + 1,
+stop = at + n,
+big = e == 66
+}
+kind_code := data.Get(at + 1) as int
+flags := data.Get(at + 2) as int
+if data.Get(at + 3) != (1 as u8):
+throw _data_error("a message has an unknown protocol version")
+end
+d.pos = at + 4
+body_len := _get_uint(d, 4)
+serial := _get_uint(d, 4)
+fields := _get(d, "a(yv)", 0)
+_dpad(d, 8)
+if d.err != "":
+throw _data_error(d.err)
+end
+if (d.stop - d.pos) as u64 != body_len:
+throw _data_error("a message body length does not match its header")
+end
+if serial == (0 as u64):
+throw _data_error("a message has serial 0")
+end
+mut m := Message {
+kind = _kind_of(kind_code),
+flags = flags,
+serial = serial as u32,
+big_endian = e == 66
+}
+each f in fields.items:
+code := f.items.Get(0).n
+inner := f.items.Get(1).items.Get(0)
+want := match code:
+1: "o" end
+2, 3, 4, 6, 7: "s" end
+5, 9: "u" end
+8: "g" end
+else: "" end
+end
+if want != "" and inner.sig != want:
+throw _data_error("a header field has the wrong type")
+end
+switch code:
+1: m.path = inner.s break end
+2: m.iface = inner.s break end
+3: m.member = inner.s break end
+4: m.error_name = inner.s break end
+5: m.reply_serial = inner.n as u32 break end
+6: m.destination = inner.s break end
+7: m.sender = inner.s break end
+8:
+m.signature = _intern(inner.s)
+mem.Free(inner.s as void*)
+break
+end
+9: m.unix_fds = inner.n as int break end
+else:
+mut skip := inner
+FreeValue(skip)
+end
+end
+end
+each f in fields.items:
+f.items.Get(1).items.Free()
+f.items.Free()
+end
+fields.items.Free()
+if m.kind != MessageKind.Invalid:
+problem := _check_message(m)
+if problem != "":
+throw _codec_error(problem)
+end
+end
+d.base = d.pos
+m.body = _decode_values(d, m.signature)
+if d.err == "" and d.pos != d.stop:
+d.err = "a message body is longer than its signature"
+end
+if d.err != "":
+throw _data_error(d.err)
+end
+ret m
+end
+@en "EncodeBody"
+@fa "رمزگذاری بدنه"
+pub func EncodeBody(values: Vector<Value>, big_endian: bool): Vector<u8> throw:
+mut e := _Enc { big = big_endian }
+each v in values:
+_put(e, v, 0)
+end
+if e.err != "":
+e.buf.Free()
+throw _codec_error(e.err)
+end
+ret e.buf
+end
+@en "DecodeBody"
+@fa "رمزگشایی بدنه"
+pub func DecodeBody(signature: str, data: Vector<u8>, big_endian: bool): Vector<Value> throw:
+if not ValidSignature(signature):
+throw _codec_error("'" + signature + "' is not a valid signature")
+end
+mut d := _Dec { data = data, stop = data.Len(), big = big_endian }
+out := _decode_values(d, signature)
+if d.err == "" and d.pos != d.stop:
+d.err = "there are bytes left after the last value"
+end
+if d.err != "":
+throw _data_error(d.err)
+end
+ret out
+end
+@en "EncodeMessage"
+@fa "رمزگذاری پیام"
+pub func EncodeMessage(m: Message): Vector<u8> throw:
+problem := _check_message(m)
+if problem != "":
+throw _codec_error(problem)
+end
+if m.serial == (0 as u32):
+throw _codec_error("a message needs a serial other than 0")
+end
+body := try EncodeBody(m.body, m.big_endian)
+defer body.Free()
+sig := SignatureOf(m.body)
+defer mem.Free(sig as void*)
+mut fields := Array("(yv)", Vector {} as Vector<Value>)
+if m.path != "":
+fields.Push(_header_field(1, Value { sig = "o", s = m.path }))
+end
+if m.iface != "":
+fields.Push(_header_field(2, Value { sig = "s", s = m.iface }))
+end
+if m.member != "":
+fields.Push(_header_field(3, Value { sig = "s", s = m.member }))
+end
+if m.error_name != "":
+fields.Push(_header_field(4, Value { sig = "s", s = m.error_name }))
+end
+if m.reply_serial != (0 as u32):
+fields.Push(_header_field(5, Uint32(m.reply_serial)))
+end
+if m.destination != "":
+fields.Push(_header_field(6, Value { sig = "s", s = m.destination }))
+end
+if m.sender != "":
+fields.Push(_header_field(7, Value { sig = "s", s = m.sender }))
+end
+if sig != "":
+fields.Push(_header_field(8, Value { sig = "g", s = sig }))
+end
+if m.unix_fds > 0:
+fields.Push(_header_field(9, Uint32(m.unix_fds as u32)))
+end
+mut e := _Enc { big = m.big_endian }
+e.buf.Push((m.big_endian ? 66 : 108) as u8)
+e.buf.Push(_kind_code(m.kind) as u8)
+e.buf.Push((m.flags & 0xFF) as u8)
+e.buf.Push(1 as u8)
+_put_uint(e, body.Len() as u64, 4)
+_put_uint(e, m.serial as u64, 4)
+_put(e, fields, 0)
+each f in fields.items:
+f.items.Get(1).items.Free()
+f.items.Free()
+end
+fields.items.Free()
+_pad(e, 8)
+each b in body:
+e.buf.Push(b)
+end
+if e.err != "":
+e.buf.Free()
+throw _codec_error(e.err)
+end
+if e.buf.Len() > _MAX_MESSAGE:
+e.buf.Free()
+throw _codec_error("a message is larger than 128 MiB")
+end
+ret e.buf
+end
+@en "DecodeMessage"
+@fa "رمزگشایی پیام"
+pub func DecodeMessage(data: Vector<u8>): Message throw:
+size := _frame_size(data, 0)
+if size < 0:
+throw _data_error("the data does not start with a valid message header")
+end
+if size == 0 or size > data.Len():
+throw Error.New(ErrorKind.UnexpectedEnd, "the message is cut short").Wrap("dbus")
+end
+if size != data.Len():
+throw _data_error("there are bytes left after the message")
+end
+ret try _decode_at(data, 0, size)
+end
+package dbus
+if not (SALAM_OS_LINUX and not SALAM_OS_ANDROID):
+func _os_supported(): bool:
+ret false
+end
+func _os_uid(): int:
+ret -1
+end
+func _os_connect(_name: str, _abstract: bool): int:
+ret -1
+end
+func _os_close(_fd: int): bool:
+ret false
+end
+func _os_write(_fd: int, _data: Vector<u8>): bool:
+ret false
+end
+func _os_read(_fd: int, _out &: Vector<u8>, _timeout_ms: int): int:
+ret -1
+end
+end
 @en "accessibility"
 @fa "دسترسی‌پذیری"
 package accessibility
@@ -506962,39 +511853,34 @@ end
 _tafter = ""
 _tafter_owned = false
 end
-func hex_digit(n: int): str:
-ret str.Substr("0123456789abcdef", n, 1)
+func hex_code(n: int): int:
+ret n < 10 ? 48 + n : 87 + n
 end
 func quote(s: str): str:
 mut b := str.NewBuilder()
 defer str.BufFree(b)
-str.BufAppend(b, "\"")
-n := str.Len(s)
-mut start := 0
-repeat n in i:
+str.BufAppendChar(b, 34)
+repeat str.Len(s) in i:
 c := s[i] as int
-mut esc := ""
 if c == 34:
-esc = "\\\""
+str.BufAppend(b, "\\\"")
 else c == 92:
-esc = "\\\\"
+str.BufAppend(b, "\\\\")
 else c == 10:
-esc = "\\n"
+str.BufAppend(b, "\\n")
 else c == 13:
-esc = "\\r"
+str.BufAppend(b, "\\r")
 else c == 9:
-esc = "\\t"
+str.BufAppend(b, "\\t")
 else c < 32 or c == 127:
-esc = "\\x" + hex_digit(c / 16) + hex_digit(c % 16)
+str.BufAppend(b, "\\x")
+str.BufAppendChar(b, hex_code(c / 16))
+str.BufAppendChar(b, hex_code(c % 16))
+else:
+str.BufAppendChar(b, c)
 end
-if str.Len(esc) > 0:
-str.BufAppend(b, str.Substr(s, start, i - start))
-str.BufAppend(b, esc)
-start = i + 1
 end
-end
-str.BufAppend(b, str.Substr(s, start, n - start))
-str.BufAppend(b, "\"")
+str.BufAppendChar(b, 34)
 ret str.BufStr(b)
 end
 func plain_value(s: str): bool:
@@ -507130,6 +512016,19 @@ end
 end
 dir := cut >= 0 ? _tfile.Substr(0, cut) : "."
 ret dir + "/testdata/" + name + ".golden"
+end
+func golden_name_ok(name: str): bool:
+if str.Len(name) == 0 or str.StartsWith(name, "/") or str.Contains(name, "\\") or str.Contains(name, ":"):
+ret false
+end
+parts := str.Split(name, "/")
+defer drop_strs(parts)
+each part in parts:
+if str.Equals(part, ".."):
+ret false
+end
+end
+ret true
 end
 func filter_part(depth: int): str:
 if not str.Contains(_tfilter, "/"):
@@ -507556,6 +512455,10 @@ end
 @caller_line "line"
 @caller_file "file"
 pub func AssertGolden(name: str, got: str, line: int = 0, file: str = ""):
+if not golden_name_ok(name):
+report_at("golden name " + quote(name) + " must be a relative path inside testdata/", line, file)
+ret
+end
 path := golden_path(name)
 if str.Equals(os.Env("SALAM_TEST_UPDATE"), "1"):
 mut cut := 0

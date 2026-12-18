@@ -41,7 +41,7 @@ import db
 import db.sql
 import mem
 
-struct GetUserRow:
+pub struct GetUserRow:
     pub id: i64 = 0 as i64
     pub email: str = ""
     pub name: str? = null
@@ -49,99 +49,107 @@ struct GetUserRow:
     pub paid: bool = false
 end
 
-struct UsersOlderThanRow:
+pub struct UsersOlderThanRow:
     pub id: i64 = 0 as i64
     pub email: str = ""
     pub total: f64? = null
 end
 
-func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str:
+func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str throw:
     mut rep := sql.Report {}
     out := sql.Fill(raw, a, sql.DialectNamed(c.Kind()), rep)
+    if rep.errors > 0:
+        mem.Free(out as void*)
+        e := Error.New(ErrorKind.InvalidArgument, rep.items.Get(0).message).OwnMessage()
+        sql.FreeReport(rep)
+        throw e
+    end
     sql.FreeReport(rep)
     ret out
 end
 
-pub func GetUser(c: dyn db.Connection, email: str, ok &: bool): GetUserRow:
+pub func GetUser(c: dyn db.Connection, email: str, ok &: bool): GetUserRow throw:
     mut a := sql.NewArgs()
+    defer sql.FreeArgs(a)
     sql.AddText(a, email)
-    q := fill_query(c, "SELECT id, email, name, age, paid FROM users WHERE email = ?", a)
-    sql.FreeArgs(a)
+    q := try fill_query(c, "SELECT id, email, name, age, paid FROM users WHERE email = ?", a)
+    defer mem.Free(q as void*)
     mut out := GetUserRow {}
     ok = false
     r := c.Query(q)
-    if r.Ok():
-        if r.Next():
-            out.id = r.Int64(0)
-            out.email = r.Text(1)
-            if r.IsNull(2):
-                out.name = null
-            else:
-                out.name = r.Text(2)
-            end
-            if r.IsNull(3):
-                out.age = null
-            else:
-                out.age = r.Int64(3)
-            end
-            out.paid = r.Int64(4) != 0
-            ok = true
-        end
-        r.Close()
+    if not r.Ok():
+        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()
     end
-    mem.Free(q as void*)
+    if r.Next():
+        out.id = r.Int64(0)
+        out.email = r.Text(1)
+        if r.IsNull(2):
+            out.name = null
+        else:
+            out.name = r.Text(2)
+        end
+        if r.IsNull(3):
+            out.age = null
+        else:
+            out.age = r.Int64(3)
+        end
+        out.paid = r.Int64(4) != 0
+        ok = true
+    end
+    r.Close()
     ret out
 end
 
-pub func UsersOlderThan(c: dyn db.Connection, age: i64): Vector<UsersOlderThanRow>:
+pub func UsersOlderThan(c: dyn db.Connection, age: i64): Vector<UsersOlderThanRow> throw:
     mut a := sql.NewArgs()
+    defer sql.FreeArgs(a)
     sql.AddInt(a, age)
-    q := fill_query(c, "SELECT u.id, u.email, o.total FROM users u LEFT JOIN orders o ON o.user_id = u.id WHERE u.age > ?", a)
-    sql.FreeArgs(a)
+    q := try fill_query(c, "SELECT u.id, u.email, o.total FROM users u LEFT JOIN orders o ON o.user_id = u.id WHERE u.age > ?", a)
+    defer mem.Free(q as void*)
     mut rows := Vector {} as Vector<UsersOlderThanRow>
     r := c.Query(q)
-    if r.Ok():
-        until r.Next():
-            mut out := UsersOlderThanRow {}
-            out.id = r.Int64(0)
-            out.email = r.Text(1)
-            if r.IsNull(2):
-                out.total = null
-            else:
-                out.total = r.Float(2)
-            end
-            rows.Push(out)
-        end
-        r.Close()
+    if not r.Ok():
+        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()
     end
-    mem.Free(q as void*)
+    until r.Next():
+        mut out := UsersOlderThanRow {}
+        out.id = r.Int64(0)
+        out.email = r.Text(1)
+        if r.IsNull(2):
+            out.total = null
+        else:
+            out.total = r.Float(2)
+        end
+        rows.Push(out)
+    end
+    r.Close()
     ret rows
 end
 
-pub func AddUser(c: dyn db.Connection, email: str, name: str): bool:
+pub func AddUser(c: dyn db.Connection, email: str, name: str): bool throw:
     mut a := sql.NewArgs()
+    defer sql.FreeArgs(a)
     sql.AddText(a, email)
     sql.AddText(a, name)
-    q := fill_query(c, "INSERT INTO users (email, name) VALUES (?, ?)", a)
-    sql.FreeArgs(a)
-    done := c.Exec(q) == 0
-    mem.Free(q as void*)
-    ret done
+    q := try fill_query(c, "INSERT INTO users (email, name) VALUES (?, ?)", a)
+    defer mem.Free(q as void*)
+    if c.Exec(q) != 0:
+        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()
+    end
+    ret true
 end
 
-pub func TouchUser(c: dyn db.Connection, name: str, id: i64): i64:
+pub func TouchUser(c: dyn db.Connection, name: str, id: i64): i64 throw:
     mut a := sql.NewArgs()
+    defer sql.FreeArgs(a)
     sql.AddText(a, name)
     sql.AddInt(a, id)
-    q := fill_query(c, "UPDATE users SET name = ? WHERE id = ?", a)
-    sql.FreeArgs(a)
-    rc := c.Exec(q)
-    mut n := 0 as i64
-    if rc == 0:
-        n = c.Changes()
+    q := try fill_query(c, "UPDATE users SET name = ? WHERE id = ?", a)
+    defer mem.Free(q as void*)
+    if c.Exec(q) != 0:
+        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()
     end
-    mem.Free(q as void*)
-    ret n
+    ret c.Changes()
 end
 
 -- names the generator has to clean up
@@ -151,47 +159,54 @@ import db
 import db.sql
 import mem
 
-struct OddRow:
+pub struct OddRow:
     pub col1: i64 = 0 as i64
     pub col2: str = ""
     pub id: str? = null
     pub id_2: i64? = null
 end
 
-func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str:
+func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str throw:
     mut rep := sql.Report {}
     out := sql.Fill(raw, a, sql.DialectNamed(c.Kind()), rep)
+    if rep.errors > 0:
+        mem.Free(out as void*)
+        e := Error.New(ErrorKind.InvalidArgument, rep.items.Get(0).message).OwnMessage()
+        sql.FreeReport(rep)
+        throw e
+    end
     sql.FreeReport(rep)
     ret out
 end
 
-pub func Odd(c: dyn db.Connection, id: i64, ok &: bool): OddRow:
+pub func Odd(c: dyn db.Connection, id: i64, ok &: bool): OddRow throw:
     mut a := sql.NewArgs()
+    defer sql.FreeArgs(a)
     sql.AddInt(a, id)
-    q := fill_query(c, "SELECT id AS type, email AS until, name AS id, age AS id FROM users WHERE id = ?", a)
-    sql.FreeArgs(a)
+    q := try fill_query(c, "SELECT id AS type, email AS until, name AS id, age AS id FROM users WHERE id = ?", a)
+    defer mem.Free(q as void*)
     mut out := OddRow {}
     ok = false
     r := c.Query(q)
-    if r.Ok():
-        if r.Next():
-            out.col1 = r.Int64(0)
-            out.col2 = r.Text(1)
-            if r.IsNull(2):
-                out.id = null
-            else:
-                out.id = r.Text(2)
-            end
-            if r.IsNull(3):
-                out.id_2 = null
-            else:
-                out.id_2 = r.Int64(3)
-            end
-            ok = true
-        end
-        r.Close()
+    if not r.Ok():
+        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()
     end
-    mem.Free(q as void*)
+    if r.Next():
+        out.col1 = r.Int64(0)
+        out.col2 = r.Text(1)
+        if r.IsNull(2):
+            out.id = null
+        else:
+            out.id = r.Text(2)
+        end
+        if r.IsNull(3):
+            out.id_2 = null
+        else:
+            out.id_2 = r.Int64(3)
+        end
+        ok = true
+    end
+    r.Close()
     ret out
 end
 
@@ -202,32 +217,39 @@ import db
 import db.sql
 import mem
 
-struct NothingRow:
+pub struct NothingRow:
     pub col1: i64 = 0 as i64
 end
 
-func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str:
+func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str throw:
     mut rep := sql.Report {}
     out := sql.Fill(raw, a, sql.DialectNamed(c.Kind()), rep)
+    if rep.errors > 0:
+        mem.Free(out as void*)
+        e := Error.New(ErrorKind.InvalidArgument, rep.items.Get(0).message).OwnMessage()
+        sql.FreeReport(rep)
+        throw e
+    end
     sql.FreeReport(rep)
     ret out
 end
 
-pub func Nothing(c: dyn db.Connection, ok &: bool): NothingRow:
+pub func Nothing(c: dyn db.Connection, ok &: bool): NothingRow throw:
     mut a := sql.NewArgs()
-    q := fill_query(c, "SELECT 1", a)
-    sql.FreeArgs(a)
+    defer sql.FreeArgs(a)
+    q := try fill_query(c, "SELECT 1", a)
+    defer mem.Free(q as void*)
     mut out := NothingRow {}
     ok = false
     r := c.Query(q)
-    if r.Ok():
-        if r.Next():
-            out.col1 = r.Int64(0)
-            ok = true
-        end
-        r.Close()
+    if not r.Ok():
+        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()
     end
-    mem.Free(q as void*)
+    if r.Next():
+        out.col1 = r.Int64(0)
+        ok = true
+    end
+    r.Close()
     ret out
 end
 
@@ -237,3 +259,76 @@ bad  (generate)
        help: did you mean "total"?
 bad  (generate)
      SQL317 3:16 NoTable: no table named "nope"
+
+-- numbered placeholders out of order and repeated
+package store
+
+import db
+import db.sql
+import mem
+
+pub struct InCityRow:
+    pub id: i64 = 0 as i64
+    pub name: str = ""
+end
+
+pub struct FindUserRow:
+    pub id: i64 = 0 as i64
+    pub name: str = ""
+end
+
+func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str throw:
+    mut rep := sql.Report {}
+    out := sql.Fill(raw, a, sql.DialectNamed(c.Kind()), rep)
+    if rep.errors > 0:
+        mem.Free(out as void*)
+        e := Error.New(ErrorKind.InvalidArgument, rep.items.Get(0).message).OwnMessage()
+        sql.FreeReport(rep)
+        throw e
+    end
+    sql.FreeReport(rep)
+    ret out
+end
+
+pub func InCity(c: dyn db.Connection, name: str, city: str): Vector<InCityRow> throw:
+    mut a := sql.NewArgs()
+    defer sql.FreeArgs(a)
+    sql.AddText(a, name)
+    sql.AddText(a, city)
+    q := try fill_query(c, "SELECT id, name FROM users WHERE city = $2 AND name = $1", a)
+    defer mem.Free(q as void*)
+    mut rows := Vector {} as Vector<InCityRow>
+    r := c.Query(q)
+    if not r.Ok():
+        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()
+    end
+    until r.Next():
+        mut out := InCityRow {}
+        out.id = r.Int64(0)
+        out.name = r.Text(1)
+        rows.Push(out)
+    end
+    r.Close()
+    ret rows
+end
+
+pub func FindUser(c: dyn db.Connection, name: str, ok &: bool): FindUserRow throw:
+    mut a := sql.NewArgs()
+    defer sql.FreeArgs(a)
+    sql.AddText(a, name)
+    q := try fill_query(c, "SELECT id, name FROM users WHERE name = $1 OR city = $1", a)
+    defer mem.Free(q as void*)
+    mut out := FindUserRow {}
+    ok = false
+    r := c.Query(q)
+    if not r.Ok():
+        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()
+    end
+    if r.Next():
+        out.id = r.Int64(0)
+        out.name = r.Text(1)
+        ok = true
+    end
+    r.Close()
+    ret out
+end

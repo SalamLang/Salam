@@ -88,6 +88,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - A `str` passed by reference to a private function that assigns it on some paths only, or that reads the old text first, is freed: before, the old text leaked each time the function replaced it. The function and all of its callers are rewritten together, and only when every call is known and passes a plain local variable. Part of #4453.
+- An error rethrown with `throw e` or `throw e.Wrap(...)` is now released by the outermost `catch` in three more shapes: a `throw` in each branch of an `if` in the `catch`, a `try:` block inside another one, and functions that call themselves or each other. Before, one such function kept the message and every context of the error allocated in all of its callers. Nothing changes when a branch stores the error or when a stored `Error` can arrive. Part of #4452.
 - macOS programs linked by the built-in linker without an Apple SDK, such as those built on Linux, start again when they use Foundation or AppKit: the linker named version A of every framework, but those two are version C.
 - Programs that start threads now link for Android before 5.0 with the built-in linker. The C library there has no `dprintf`, so the app brings its own.
 - The native backend could skip the place where a value from several branches comes together, so a struct field set in one branch held garbage afterwards. It showed as a wrong status in translated `net.api` errors on AArch64, ARM, RISC-V and i686.

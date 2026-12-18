@@ -244,7 +244,9 @@ omit_empty = false
 - With `envelope = "data"` it is `{"data": {...}, "meta": {"request_id":
   "...", "lang": "fa"}}`, and a page puts `next` and `total` in `meta`.
 - `keys = "camel"` renames keys at the edge, for inputs and outputs, so Salam
-  code keeps `snake_case` and a JavaScript client gets `camelCase`.
+  code keeps `snake_case` and a JavaScript client gets `camelCase`. Only
+  struct fields are renamed; the keys of a `HashMap` are data and stay as
+  they are.
 - Errors have their own fixed shape (section 7), whatever the envelope.
 
 ## 3. Routes

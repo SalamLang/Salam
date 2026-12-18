@@ -75,6 +75,30 @@ func _is_expired(s: Session, now: i64): bool:
     ret (now - s.last_seen) > (s.max_age as i64)
 end
 
+func _copy_items(src: HashMap<str, str>): HashMap<str, str>:
+    mut out := HashMap {} as HashMap<str, str>
+    it := src.Iter()
+    until it.HasNext():
+        out.Put(it.Key(), it.Value())
+        it.Next()
+    end
+    ret out
+end
+
+func _copy_session(s: Session): Session:
+    mut c := s
+    c.data = SessionData { items = _copy_items(s.data.items) }
+    ret c
+end
+
+func _drop_stored(id: str):
+    if _sessions.Has(id):
+        old := _sessions.Get(id)
+        old.data.items.Free()
+        _sessions.Remove(id)
+    end
+end
+
 func _ensure_mu():
     if _mu.handle == null:
         _mu = sync.NewMutex()
@@ -84,14 +108,16 @@ end
 func _store_put(id: str, s: Session):
     _ensure_mu()
     sync.Lock(_mu)
-    _sessions.Put(id, s)
+    c := _copy_session(s)
+    _drop_stored(id)
+    _sessions.Put(id, c)
     sync.Unlock(_mu)
 end
 
 func _store_delete(id: str):
     _ensure_mu()
     sync.Lock(_mu)
-    _sessions.Remove(id)
+    _drop_stored(id)
     sync.Unlock(_mu)
 end
 
@@ -104,11 +130,13 @@ func _store_touch(id: str, ok &: bool): Session:
     if found:
         s = _sessions.Get(id)
         if _is_expired(s, now):
-            _sessions.Remove(id)
+            _drop_stored(id)
             found = false
+            s = Session {}
         else:
             s.last_seen = now
             _sessions.Put(id, s)
+            s = _copy_session(s)
         end
     end
     sync.Unlock(_mu)
@@ -130,7 +158,7 @@ func _cleanup_expired(): int:
         it.Next()
     end
     repeat dead.Len() in i:
-        _sessions.Remove(dead.Get(i))
+        _drop_stored(dead.Get(i))
     end
     sync.Unlock(_mu)
     n := dead.Len()
@@ -201,6 +229,21 @@ pub func Save(s: Session): _store_put(s.id, s) end
 @en "Destroy"
 @fa "نابودسازی"
 pub func Destroy(id: str): _store_delete(id) end
+
+@en "StoreValue"
+@fa "ذخیره مقدار"
+pub func StoreValue(id: str, key: str, value: str): bool:
+    _ensure_mu()
+    sync.Lock(_mu)
+    found := _sessions.Has(id)
+    if found:
+        mut s := _sessions.Get(id)
+        s.data.items.Put(key, value)
+        _sessions.Put(id, s)
+    end
+    sync.Unlock(_mu)
+    ret found
+end
 
 @en "Value"
 @fa "مقدار"

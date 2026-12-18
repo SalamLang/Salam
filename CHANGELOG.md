@@ -21,7 +21,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `gui.device` works on Windows, Linux and macOS desktops (notifications, secure storage, battery, keep awake, dark mode and more) and does more in the browser (secure storage, identity check, contacts). New calls: `WatchLocation` and `WatchHeading` for continuous location and compass, and `PlayPattern` and `PlayEffect` for haptics.
 - `video` and `audio` elements play in native pages on Android, iOS and Linux, and a native canvas can show live video frames.
 - WebRTC building blocks in pure Salam: `net.webrtc.stun`, `sdp`, `rtp`, `srtp`, `sctp` and `channel` (data channels), and DTLS 1.2 in `tls`. They have not been tried against a browser yet.
-- Media codecs in pure Salam: `audio.opus` (decoder, encoder and `.opus` files) and `video.vp8` (decoder).
+- Media codecs in pure Salam: `audio.opus` (decoder, encoder and `.opus` files) and `video.vp8` (decoder and encoder).
 - `encoding.qrcode` and `encoding.barcode` make and read QR codes, Code 128, Code 39 and EAN, from pictures and camera frames.
 - Passkeys: `web.passkey` in the page and `net.webauthn` on the server. `web.pwa` and `web.storage` make web builds installable and keep data in IndexedDB.
 - `net.websocket` has a client with hooks that runs the same natively and in a browser, and `web.browser` reads Server-Sent Events.
@@ -29,7 +29,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Brotli in `compress`, and `Accept-Encoding` negotiation in `net.http`.
 - API projects: routes, middleware, validated types, JSON-RPC, gRPC, OpenAPI, generated clients and migrations, with `net.api` as their runtime. See `docs/design/API_SHAPE.md`.
 - `process.Command` has `max_output`, a limit for the output that is kept; `truncated` on the result says that it was reached.
-- `video.vp8` (Persian `ویدیو.وی پی هشت`) decodes VP8 video, the format of WebRTC calls, to NV12 frames for a live `gui.ui` canvas, and joins RTP payloads into frames. It is written in Salam and shares its code with the lossy WebP reader and writer of `image`. There is no video encoder yet.
+- `video.vp8` (Persian `ویدیو.وی پی هشت`) decodes VP8 video, the format of WebRTC calls, to NV12 frames for a live `gui.ui` canvas, and joins RTP payloads into frames. It is written in Salam and shares its code with the lossy WebP reader and writer of `image`. `vp8.NewEncoder` encodes NV12 frames to VP8 with a bitrate or a fixed quality, a size limit per frame and key frames on request, and `vp8.Splitter` cuts a frame into RTP payloads. Part of #5652.
 - `image.DecodeOptions` and `image.OpenOptions` (Persian `کدگشایی با گزینه`, `بازکردن با گزینه`) read a picture with a limit for its size, `ReadOptions.max_pixels`, which is checked before memory is taken for the picture.
 - The Android build is a Salam program now (`compiler/mobile/tool`) instead of a shell script, with the same options and the same APK. With no NDK installed it uses the native backend by itself, so `salam build --platform=android` needs no option and no Android tools. Icons are scaled to every size by Salam; before, without `sips` or ImageMagick, the full picture was stored in every size. Arrays in `salam.toml` may span several lines.
 - `build-ios-app.sh --sim-arch arm64|x86_64` picks the processor of a simulator build. The default is now the processor of the Mac, so an Intel Mac gets an app its simulator can run; before, every simulator build was arm64.

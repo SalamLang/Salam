@@ -1,23 +1,23 @@
 pkg.en = video/vp8
 pkg.name = video.vp8
 pkg.group = Graphics and games
-pkg.summary = Decoding VP8 video, the format of WebRTC calls.
-pkg.title = The video.vp8 package in Salam | VP8 video decoder
-pkg.description = The video.vp8 package in Salam: decode VP8 video frames to NV12 for a live canvas, join the RTP packets of a call into frames, read frame headers and limit the size of untrusted video, with examples.
+pkg.summary = Decoding and encoding VP8 video, the format of WebRTC calls.
+pkg.title = The video.vp8 package in Salam | VP8 video decoder and encoder
+pkg.description = The video.vp8 package in Salam: decode VP8 video frames to NV12 for a live canvas, encode camera pictures for a call with a bitrate and a size limit, turn frames into RTP packets and back, read frame headers and limit the size of untrusted video, with examples.
 pkg.import = video.vp8
 group.Still.title = Still pictures
 group.Still = The key frame inside a lossy WebP file. <a href="/std/image/">image</a> uses these; a program normally calls <code>image</code>.
 group.Parse.title = Headers
 group.Parse = Looking at a packet without decoding it.
 pkg.intro <<
-<p>VP8 is a video format every WebRTC browser understands. <code>video.vp8</code> decodes it, as RFC 6386 describes: key frames and the frames between them, all four profiles, hidden frames and odd sizes. It is written in Salam, so there is no library to install, and it runs on every target the compiler has, the browser included.</p>
+<p>VP8 is a video format every WebRTC browser understands. <code>video.vp8</code> decodes and encodes it, as RFC 6386 describes. The decoder takes key frames and the frames between them, all four profiles, hidden frames and odd sizes. The encoder makes frames for a live call. It is written in Salam, so there is no library to install, and it runs on every target the compiler has, the browser included.</p>
 <h3>Things to know</h3>
 <ul>
-<li>It decodes only. There is no video encoder yet, except for the single key frame of a WebP picture.</li>
 <li>Give the decoder whole frames in the order they were sent. It does not read video files such as WebM.</li>
 <li>One decoder holds the state of one stream. Use one for each person in a call.</li>
 <li>Pixels are NV12: the brightness of every pixel first, then the colour of every square of four pixels. They belong to the decoder and stay valid until its next <code>Decode</code> or <code>Free</code>.</li>
-<li>It runs on one processor core.</li>
+<li>The encoder builds each frame on the one before it. It does not use the golden frame, hidden frames or split motion, so a tool made for files packs more into the same size.</li>
+<li>Both run on one processor core. How large a picture an encoder can keep up with depends on the machine, so measure it on the slowest device you care about.</li>
 </ul>
 <h2 id="guide-decode">Decode frames</h2>
 <p>Make a decoder with the largest size you accept. A frame that says it is larger is refused before any memory is taken for it, which matters when the video comes from a stranger. When <code>ok</code> is false the frame could not be used. After a key frame that was refused, for example because it is larger than the limit, the decoder waits for the next key frame, since the frames that follow are built on the refused one. In every other case it is as it was before the call. The example decodes two frames of 32 by 32 pixels and refuses a packet that was cut.</p>
@@ -28,6 +28,13 @@ pkg.intro <<
 <h2 id="guide-calls">Video from a call</h2>
 <p>A call sends a frame in several RTP packets, each with a short VP8 header in front (RFC 7741). A <code>Joiner</code> takes the payloads <a href="/std/net/webrtc/rtp/">net.webrtc.rtp</a> gives you, in order, and returns true when <code>data</code> holds a whole frame. When a packet is missing it drops that frame and <code>TakeLost</code> says so; ask the sender for a key frame then, because the next frames are built on the lost one. Give it every packet of the stream, also those with an empty payload: they carry only padding, and the numbering counts them. One packet with a number far from the others is ignored. When two packets in a row have such numbers, the sender has started again: the joiner follows it from the second one, and <code>TakeLost</code> is true.</p>
 {{example.vp8-Join}}
+<h2 id="guide-encode">Encode for a call</h2>
+<p>An encoder takes pictures in NV12, the same layout the decoder gives, and <a href="/std/device/camera/">device.camera</a> gives them with <code>LastNV12</code>. Set <code>bitrate</code> to what the connection carries and change it with <code>SetBitrate</code> as that changes. Scenes that stand still cost very little: parts that do not change are skipped, and what the bitrate leaves over makes them sharper step by step. Only the bits of a few frames are saved up in a quiet scene, so a sudden change does not send one very large frame.</p>
+<p>No frame is larger than <code>max_frame</code>. A call sends a frame right away, so one large frame holds up everything behind it. A lower limit means less delay, and a blurrier picture just after a key frame or a cut. Every later frame needs the one before it: when a receiver lost one, or you did not send one, call <code>RequestKeyFrame</code>.</p>
+{{example.vp8-Encode}}
+<h2 id="guide-send">Send it</h2>
+<p>A <code>Splitter</code> cuts a frame into payloads that fit in one network packet. Put each in an RTP packet with the next sequence number and the same time, and set the marker on the last one.</p>
+{{example.vp8-Split}}
 <h2 id="guide-damage">Damaged video</h2>
 <p>If the header of a frame is sound but its data ends too early, the frame is still decoded and <code>damaged</code> is true: it shows what there was, with errors in the rest. Damaged and later frames may look wrong until the next key frame.</p>
 >>
@@ -80,6 +87,64 @@ doc.Decoder.Free = Releases the memory. Calling it twice is harmless.
 ex.Decoder.Free = vp8-Decode
 doc.NewDecoder = Makes a decoder that accepts frames up to this width and height, each from 1 to <code>MaxSize</code>. Memory for the pictures is taken at the first key frame.
 ex.NewDecoder = vp8-Decode
+doc.EncoderSettings = What an encoder should make.
+ex.EncoderSettings = vp8-Encode
+doc.EncoderSettings.width = Width of every picture in pixels, 1 to <code>MaxSize</code>.
+ex.EncoderSettings.width = vp8-Encode
+doc.EncoderSettings.height = Height of every picture in pixels, 1 to <code>MaxSize</code>.
+ex.EncoderSettings.height = vp8-Encode
+doc.EncoderSettings.frame_rate = How many pictures a second you will give, 1 to 240. Only used to share out the bits.
+ex.EncoderSettings.frame_rate = vp8-Encode
+doc.EncoderSettings.bitrate = Bits per second to aim at, or 0 for a fixed quality.
+ex.EncoderSettings.bitrate = vp8-Encode
+doc.EncoderSettings.quality = Quality from 0 to 100. Only used when <code>bitrate</code> is 0.
+ex.EncoderSettings.quality = -
+doc.EncoderSettings.max_frame = The most bytes one frame may take, key frames included. 0 means 0.3 seconds of the bitrate, or no more than 8 MB when the quality is fixed.
+ex.EncoderSettings.max_frame = vp8-Encode
+doc.Packet = One encoded frame. The bytes belong to the encoder.
+ex.Packet = vp8-Encode
+doc.Packet.data = The bytes. Valid until the next <code>Encode</code> or <code>Free</code>.
+ex.Packet.data = vp8-Encode
+doc.Packet.size = How many bytes there are.
+ex.Packet.size = vp8-Encode
+doc.Packet.key = True for a key frame.
+ex.Packet.key = vp8-Encode
+doc.Packet.quantizer = How coarse the frame is, 0 to 127. Smaller is finer.
+ex.Packet.quantizer = -
+doc.Encoder = Turns pictures into the frames of one VP8 stream.
+ex.Encoder = vp8-Encode
+doc.Encoder.state = What the encoder remembers between frames. Leave it alone.
+ex.Encoder.state = -
+doc.Encoder.Ready = True when the encoder can be used: the settings were valid and it has not been freed.
+ex.Encoder.Ready = -
+doc.Encoder.Encode = Encodes one NV12 picture. <code>stride</code> is the bytes from one row to the next, at least the width rounded up to even; the colour rows follow after <code>height</code> rows. Sets <code>ok</code> to false when it cannot.
+ex.Encoder.Encode = vp8-Encode
+doc.Encoder.RequestKeyFrame = Makes the next frame a key frame. Call it when a receiver asks for one.
+ex.Encoder.RequestKeyFrame = vp8-Encode
+doc.Encoder.SetBitrate = Changes the bitrate from the next frame on. False when it is below 1, or when the encoder was made for a fixed quality.
+ex.Encoder.SetBitrate = -
+doc.Encoder.SetFrameRate = Changes the number of pictures a second. False outside 1 to 240.
+ex.Encoder.SetFrameRate = -
+doc.Encoder.SetMaxFrame = Changes the largest size of one frame in bytes; 0 goes back to the default. False when it is less than <code>MinMaxFrame</code>.
+ex.Encoder.SetMaxFrame = -
+doc.Encoder.MinMaxFrame = The smallest limit this picture size can always keep: 200 bytes and half a byte for every 16 by 16 pixels.
+ex.Encoder.MinMaxFrame = -
+doc.Encoder.Reset = Starts over: the next frame is a key frame and the saved and owed bits are forgotten.
+ex.Encoder.Reset = -
+doc.Encoder.Free = Releases the memory. Calling it twice is harmless.
+ex.Encoder.Free = vp8-Encode
+doc.NewEncoder = Makes an encoder. When a setting is not valid, or memory runs out, <code>Ready</code> is false.
+ex.NewEncoder = vp8-Encode
+doc.Splitter = Cuts encoded frames into RTP payloads, the counterpart of <code>Joiner</code>.
+ex.Splitter = vp8-Split
+doc.Splitter.max_payload = The most bytes in one payload, its VP8 header included.
+ex.Splitter.max_payload = -
+doc.Splitter.picture = The number of the current picture, 0 to 32767, or -1 to send none. Set it before the first frame; it counts up by itself.
+ex.Splitter.picture = vp8-Split
+doc.Splitter.Split = Takes one frame and returns how many payloads it needs. 0 when the packet is empty or <code>max_payload</code> leaves no room.
+ex.Splitter.Split = vp8-Split
+doc.Splitter.Payload = Payload number <code>index</code>, from 0. Free it when it has been sent. Read all of them before the next <code>Encode</code>.
+ex.Splitter.Payload = vp8-Split
 doc.ParseFrame = Reads the header of a frame into a <code>FrameInfo</code>. False when the bytes do not start a VP8 frame.
 ex.ParseFrame = -
 doc.PayloadInfo = What the VP8 header in front of an RTP payload says.

@@ -379,6 +379,45 @@ echo "== lcov"
 cat cover.lcov
 step test cover --cover --backend=vm
 step test cover --cover --bench
+mkdir coverlines
+cat >coverlines/checks.salam <<'EOT'
+import testing
+
+pub func check_total(n: int):
+    a := n + 1
+    b := a + 1
+    testing.AssertEq(b, 0, "total")
+end
+EOT
+cat >coverlines/stack.salam <<'EOT'
+pub func take_two(v &: Vector<int>): int:
+    a := v.Pop()
+    b := v.Pop()
+    ret a + b
+end
+EOT
+cat >coverlines/lines_test.salam <<'EOT'
+include checks "checks.salam"
+include stack "stack.salam"
+
+func test_total():
+    checks.check_total(1)
+end
+
+func test_take():
+    mut v := Vector {} as Vector<int>
+    defer v.Free()
+    v.Push(1)
+    testing.AssertEqInt(stack.take_two(v), 1)
+end
+EOT
+step test coverlines
+step test coverlines --cover
+mkdir coverabs "$work/elsewhere"
+printf 'pub func half(n: int): int:\n    if n == 0: ret 0 end\n    a := [1, 2]\n    ret a[n * 3]\nend\n' >"$work/elsewhere/half.salam"
+printf 'include half "%s/elsewhere/half.salam"\n\nfunc test_half():\n    testing.AssertEqInt(half.half(0), 0)\n    testing.AssertEqInt(half.half(1), 0)\nend\n' \
+    "$work" >coverabs/abs_test.salam
+step test coverabs --cover
 mkdir -p proj/tests/slow
 printf '[test]\ndirs = ["tests", "extra_test.salam"]\nexclude = ["tests/slow", "*_wip_test.salam"]\nbackend = "vm"\nflags = ["--define=EXTRA"]\n' >proj/salam.toml
 printf 'func test_a():\n    testing.AssertEqInt(1, 1)\nend\n' >proj/tests/a_test.salam
@@ -536,6 +575,15 @@ mkdir want
 printf '// EXPECT-CODE: E060\nfunc main:\n    unused := 1\nend\n' >want/code_test.salam
 printf '// EXPECT-EXIT: 2\nfunc main:\n    ret 3\nend\n' >want/exit_test.salam
 step test want
+mkdir tr
+printf 'import testing\n\nfunc test_sum():\n    testing.AssertEqInt(1 + 1, 2)\nend\n' >tr/sum_test.salam
+printf 'func helper(): int:\n    ret 1\nend\n' >tr/helper.salam
+step translate fa tr/sum_test.salam
+cat tr/sum_test.fa.salam
+step check tr/sum_test.fa.salam
+step test tr/sum_test.fa.salam --verbose
+step check tr/helper.salam
+step run tr/sum_test.fa.salam
 echo "== test --help"
 "$salam" test --help >"$work/out.txt" 2>&1
 echo "exit $?"

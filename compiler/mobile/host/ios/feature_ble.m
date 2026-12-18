@@ -8,6 +8,7 @@
 
 #define BLE_US @"\x1f"
 #define BLE_RS @"\x1e"
+#define BLE_CONNECT_SECONDS 30
 
 @interface SalamBleLink : NSObject
 @property(nonatomic, strong) CBPeripheral *peripheral;
@@ -25,6 +26,7 @@
 
 static NSMutableDictionary<NSString *, SalamBleLink *> *ble_links;
 static NSMutableDictionary<NSString *, NSNumber *> *ble_ops;
+static NSMutableDictionary<NSString *, NSNumber *> *ble_waiting;
 static NSMutableDictionary<NSString *, NSString *> *ble_values;
 static NSMutableArray<NSString *> *ble_inbox;
 static SalamBlePeripheral *ble_delegate;
@@ -41,6 +43,7 @@ static void ble_setup(void)
     if (ble_links == nil) {
         ble_links = [NSMutableDictionary new];
         ble_ops = [NSMutableDictionary new];
+        ble_waiting = [NSMutableDictionary new];
         ble_values = [NSMutableDictionary new];
         ble_inbox = [NSMutableArray new];
         ble_delegate = [SalamBlePeripheral new];
@@ -144,6 +147,26 @@ static int ble_status(NSError *error)
     return 4;
 }
 
+static void ble_asked(NSString *op)
+{
+    ble_waiting[op] = @(ble_waiting[op].intValue + 1);
+    ble_ops[op] = @1;
+}
+
+/* The state of a characteristic is the state of its last request. Returns 0 when none was waiting. */
+static int ble_answered(NSString *op, NSError *error)
+{
+    int n = ble_waiting[op].intValue;
+    if (n <= 0) {
+        return 0;
+    }
+    ble_waiting[op] = @(n - 1);
+    if (n == 1) {
+        ble_ops[op] = @(ble_status(error));
+    }
+    return 1;
+}
+
 static void ble_fail_ops(SalamBleLink *link)
 {
     NSString *prefix0 = [NSString stringWithFormat:@"0|%@|", link.key];
@@ -151,6 +174,7 @@ static void ble_fail_ops(SalamBleLink *link)
     for (NSString *k in ble_ops.allKeys) {
         if (ble_ops[k].intValue == 1 && ([k hasPrefix:prefix0] || [k hasPrefix:prefix1])) {
             ble_ops[k] = @4;
+            ble_waiting[k] = @0;
         }
     }
 }
@@ -196,6 +220,15 @@ static void ble_start(SalamBleLink *link, int tries)
         link.peripheral = p;
         p.delegate = ble_delegate;
         [g_central connectPeripheral:p options:nil];
+        /* iOS itself never gives up on a connection. */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(BLE_CONNECT_SECONDS * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (link.state != 1 || ble_links[link.key] != link) {
+                return;
+            }
+            link.state = 3;
+            [g_central cancelPeripheralConnection:p];
+            ble_post(140);
+        });
         return;
     }
     if ((g_central.state == CBManagerStateUnknown || g_central.state == CBManagerStateResetting) && tries < 20) {
@@ -206,6 +239,23 @@ static void ble_start(SalamBleLink *link, int tries)
     }
     link.state = 3;
     ble_post(140);
+}
+
+/* iOS drops every connection without a didDisconnect call when Bluetooth is switched off. */
+static void ble_radio_changed(void)
+{
+    if (g_central.state == CBManagerStatePoweredOn || g_central.state == CBManagerStateUnknown) {
+        return;
+    }
+    for (SalamBleLink *link in ble_links.allValues) {
+        if (link.peripheral == nil || (link.state != 1 && link.state != 2)) {
+            continue;
+        }
+        link.state = link.state == 2 ? 0 : 3;
+        link.peripheral = nil;
+        ble_fail_ops(link);
+        ble_post(140);
+    }
 }
 
 @interface SalamBluetooth (Ble)
@@ -240,6 +290,11 @@ static void ble_start(SalamBleLink *link, int tries)
 {
     SalamBleLink *link = ble_link_of(peripheral);
     if (link == nil) {
+        return;
+    }
+    if (link.state == 1 && error == nil) {
+        /* The end of an earlier connection, closed by Disconnect just before this Connect. */
+        [central connectPeripheral:peripheral options:nil];
         return;
     }
     link.state = link.state == 2 || link.state == 0 ? 0 : 3;
@@ -294,8 +349,7 @@ static void ble_start(SalamBleLink *link, int tries)
     NSString *key = ble_key(link, c);
     NSString *op = [@"0|" stringByAppendingString:key];
     NSString *hex = ble_hex(c.value != nil ? c.value : [NSData data]);
-    if (ble_ops[op].intValue == 1) {
-        ble_ops[op] = @(ble_status(error));
+    if (ble_answered(op, error)) {
         if (error == nil) {
             ble_values[key] = hex;
         }
@@ -322,8 +376,9 @@ static void ble_start(SalamBleLink *link, int tries)
     if (link == nil) {
         return;
     }
-    ble_ops[[@"1|" stringByAppendingString:ble_key(link, c)]] = @(ble_status(error));
-    ble_post(143);
+    if (ble_answered([@"1|" stringByAppendingString:ble_key(link, c)], error)) {
+        ble_post(143);
+    }
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral didReadRSSI:(NSNumber *)rssi error:(NSError *)error
@@ -475,7 +530,7 @@ int salam_host_ble_read(const char *id, const char *service, const char *charact
         if (c == nil) {
             return;
         }
-        ble_ops[op] = @1;
+        ble_asked(op);
         [link.peripheral readValueForCharacteristic:c];
         r = 1;
     });
@@ -506,11 +561,13 @@ int salam_host_ble_write(const char *id, const char *service, const char *charac
             return;
         }
         if (response) {
-            ble_ops[op] = @1;
+            ble_asked(op);
             [link.peripheral writeValue:data forCharacteristic:c type:CBCharacteristicWriteWithResponse];
         } else {
             [link.peripheral writeValue:data forCharacteristic:c type:CBCharacteristicWriteWithoutResponse];
-            ble_ops[op] = @2;
+            if (ble_waiting[op].intValue == 0) {
+                ble_ops[op] = @2;
+            }
             ble_post(143);
         }
         r = 1;

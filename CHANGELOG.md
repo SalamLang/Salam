@@ -111,6 +111,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- In an API project, a middleware `Guard` that throws `Unavailable`, `Internal` or `Timeout` now answers 503, 500 or 504 and logs like a handler does. Before, every such error became 401 and the real cause was lost; errors about the caller still give 401, and `PermissionDenied` gives 403.
 - A text constant given with `-d` or `--const` works as the value of a style property, such as `direction = SITE_DIR`. Before, only an expression with it was accepted, and the plain name was an error.
 - JavaScript output keeps the parentheses around an operand that is itself an expression: the shift count in `v >> (c ? 1 : 2)` and `v <<= c ? 1 : 2`, a 64-bit remainder in `w * (w % 7)`, a ternary that is cast to `bool` or from a `bool` or `uchar`, a 64-bit loop step, the argument of `concat`, and the operands of host calls such as `strcmp`. Before, these gave wrong results with no error (`1000 >> (n == 2 ? 1 : 2)` gave 2, not 250) or stopped the script.
 - `salam build --emit-c` no longer looks for, downloads or compiles the C libraries a program links, since it only writes C files. This stopped an Android app with SQLite from building on Windows.

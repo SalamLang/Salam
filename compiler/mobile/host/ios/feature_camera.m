@@ -76,10 +76,32 @@ static void camera_read_orientation(void)
     __atomic_store_n(&camera_orientation, o, __ATOMIC_RELAXED);
 }
 
-static void camera_post_state(int s)
+/* Open and Close take a new number first, so work for an older one cannot change the state any more. */
+static int camera_next_generation(void)
 {
-    camera_set_live(s == 1 || s == 2);
-    camera_set_state(s);
+    pthread_mutex_lock(&camera_mu);
+    int gen = __atomic_add_fetch(&camera_generation, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&camera_mu);
+    return gen;
+}
+
+static BOOL camera_enter_state(int gen, int s)
+{
+    pthread_mutex_lock(&camera_mu);
+    BOOL current = gen == __atomic_load_n(&camera_generation, __ATOMIC_SEQ_CST);
+    if (current) {
+        camera_live = s == 1 || s == 2;
+        camera_state_now = s;
+    }
+    pthread_mutex_unlock(&camera_mu);
+    return current;
+}
+
+static void camera_post_state(int gen, int s)
+{
+    if (!camera_enter_state(gen, s)) {
+        return;
+    }
     salam_host_post(SALAM_EV_DEVICE, CAMERA_EV_STATE, 0, 0, 0, 0, NULL);
 }
 
@@ -110,7 +132,7 @@ static void camera_session_news(AVCaptureSession *s, int from, int to)
         if (to == 4) {
             camera_stop_now();
         }
-        camera_post_state(to);
+        camera_post_state(camera_session_generation, to);
     });
 }
 
@@ -186,7 +208,9 @@ static void camera_start(int gen, AVCaptureDevice *d, int w, int h, int fps)
         return;
     }
     camera_stop_now();
-    camera_set_live(1);
+    if (!camera_enter_state(gen, 1)) {
+        return;
+    }
     AVCaptureSession *s = [AVCaptureSession new];
     [s beginConfiguration];
     NSString *preset = camera_preset(w, h);
@@ -202,7 +226,7 @@ static void camera_start(int gen, AVCaptureDevice *d, int w, int h, int fps)
     [output setSampleBufferDelegate:camera_delegate queue:camera_frames_queue];
     if (input == nil || ![s canAddInput:input] || ![s canAddOutput:output]) {
         [s commitConfiguration];
-        camera_post_state(4);
+        camera_post_state(gen, 4);
         return;
     }
     [s addInput:input];
@@ -229,11 +253,11 @@ static void camera_start(int gen, AVCaptureDevice *d, int w, int h, int fps)
     }
     if (!s.isRunning && !s.isInterrupted) {
         camera_stop_now();
-        camera_post_state(4);
+        camera_post_state(gen, 4);
         return;
     }
     /* Started while another app holds the camera: iOS runs the session when that ends. */
-    camera_post_state(s.isRunning ? 2 : 1);
+    camera_post_state(gen, s.isRunning ? 2 : 1);
 }
 
 @implementation SalamCameraOutput
@@ -339,9 +363,9 @@ int salam_host_camera_open(int facing, int width, int height, int fps)
     }
     camera_init_queues();
     /* camera_start lets frames in once the old session is closed. */
+    int gen = camera_next_generation();
     camera_forget();
     camera_set_state(1);
-    int gen = __atomic_add_fetch(&camera_generation, 1, __ATOMIC_SEQ_CST);
     dispatch_async(dispatch_get_main_queue(), ^{
         camera_watch();
         camera_read_orientation();
@@ -354,7 +378,7 @@ int salam_host_camera_open(int facing, int width, int height, int fps)
 
 int salam_host_camera_close(void)
 {
-    __atomic_add_fetch(&camera_generation, 1, __ATOMIC_SEQ_CST);
+    camera_next_generation();
     camera_forget();
     if (camera_queue != nil) {
         dispatch_sync(camera_queue, ^{

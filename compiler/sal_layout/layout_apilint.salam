@@ -1,0 +1,1086 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package layout
+
+import str
+import os
+import io
+import encoding.toml
+import encoding.value
+
+include pth "../sal_path.salam"
+include co "../sal_core.salam"
+include lg "../logger.salam"
+include i18 "../i18n.salam"
+include lp "../langpack.salam"
+include at "../ast.salam"
+include sm "../semantic/semantic.salam"
+include tok "../token.salam"
+
+const K_AL_BUILTIN := " required type unknown duplicate length range format pattern values needs oneof anyof allornone atmostone too_large invalid malformed_body duplicate_key body_too_large unsupported_media_type not_acceptable not_found method_not_allowed too_many_requests timeout unauthorized forbidden internal invalid_param invalid_argument already_exists unavailable unsupported invalid_request method_not_found invalid_params error "
+const K_AL_FILLS := " label field min max count values "
+const K_AL_SECRET_EN := "password token secret hash key"
+const K_AL_SECRET_FA := "گذرواژه رمز توکن درهم کلید راز"
+const K_AL_CRED_EN := "session token login auth credential"
+const K_AL_CRED_FA := "نشست توکن ورود هویت"
+const K_AL_SINKS := " Send SendText SendJson SendJSON Json JSON Text Write Ctx_json Ctx_text "
+
+mut g_al_sizes := Vector {} as Vector<LoApiLintSize>
+mut g_al_codes := Vector {} as Vector<LoApiLintCode>
+mut g_al_with := Vector {} as Vector<str>
+mut g_al_with_dyn := false
+mut g_al_code_dyn := false
+
+struct LoApiLintSize:
+    pub handler: bool = false
+    pub name: str = ""
+    pub file: str = ""
+    pub line: int = 1
+    pub col: int = 1
+    pub count: int = 0
+end
+
+struct LoApiLintCode:
+    pub fail: bool = false
+    pub code: str = ""
+    pub file: str = ""
+    pub line: int = 1
+    pub col: int = 1
+end
+
+struct LoApiLintFile:
+    pub file: str = ""
+    pub rel: str = ""
+    pub folder: str = ""
+    pub warn: bool = false
+    pub fn_name: str = ""
+    pub imports: Vector<str> = Vector {}
+    pub seen: Vector<str> = Vector {}
+end
+
+struct LoApiLocale:
+    pub lang: str = ""
+    pub path: str = ""
+    pub text: str = ""
+    pub keys: Vector<str> = Vector {}
+    pub vals: Vector<str> = Vector {}
+    pub labels: Vector<bool> = Vector {}
+end
+
+func al_warn(p &: LoApiProj, file: str, line: int, col: int, help: str, msg: str):
+    lg.LogAtHelp(p.log, lg.PH_DRIVER, lg.LOG_WARN, file, line, col, help, msg)
+end
+
+func al_folder(rel: str): str:
+    slash := str.IndexOf(rel, "/")
+    if slash < 0:
+        ret rel
+    end
+    ret str.Substr(rel, 0, slash)
+end
+
+func al_is_data(folder: str): bool:
+    ret str.Equals(folder, "types") or str.Equals(folder, "inputs") or str.Equals(folder, "outputs") or
+        str.Equals(folder, "models")
+end
+
+func al_answers(folder: str): bool:
+    ret str.Equals(folder, "routes") or str.Equals(folder, "rpc") or str.Equals(folder, "middleware")
+end
+
+func al_is_db(name: str): bool:
+    ret str.Equals(name, "db") or str.StartsWith(name, "db.")
+end
+
+func al_is_proto(name: str): bool:
+    if str.StartsWith(name, "net.http") or str.Equals(name, "net.router") or str.Equals(name, "net.websocket") or
+        str.Equals(name, "net.socketio"):
+        ret true
+    end
+    ret str.Equals(name, "web") or str.Equals(name, "grpc") or str.Equals(name, "rpc") or str.Equals(name, "graphql")
+end
+
+func al_is_io(name: str): bool:
+    if al_is_db(name) or al_is_proto(name):
+        ret true
+    end
+    if str.Equals(name, "os") or str.StartsWith(name, "os.") or str.Equals(name, "io") or str.Equals(name, "fs") or
+        str.Equals(name, "log"):
+        ret true
+    end
+    ret str.StartsWith(name, "net.") and not str.Equals(name, "net.api")
+end
+
+func al_import_name(p &: LoApiProj, a &: at.Ast, did: int): str:
+    d := at.Get(a, did)
+    if d.value_kind == tok.TV_STRING or d.is_extern or d.name.Len() == 0:
+        ret ""
+    end
+    if lo_proj_ascii(d.name):
+        ret d.name
+    end
+    path := str.Replace(sm.ResolveImportNode(a, p.dir, did, "fa"), "\\", "/")
+    at_i := str.LastIndex(path, "/std/")
+    if at_i < 0:
+        ret ""
+    end
+    rest := str.Substr(path, at_i + 5, path.Len() - at_i - 5)
+    if str.EndsWith(rest, ".salam"):
+        ret str.Replace(pth.PathDir(rest), "/", ".")
+    end
+    ret str.Replace(rest, "/", ".")
+end
+
+func al_ident(a &: at.Ast, nid: int): str:
+    if nid == 0:
+        ret ""
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_IDENTIFIER:
+        ret n.name
+    end
+    ret ""
+end
+
+func al_lit(a &: at.Ast, nid: int, out &: str): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_LITERAL and n.value_kind == tok.TV_STRING:
+        out = n.value_str
+        ret true
+    end
+    ret false
+end
+
+func al_is_api(name: str): bool:
+    ret str.Equals(name, "api") or lp.IdentEqual(name, "رابط‌برنامه")
+end
+
+func al_named(name: str, en: str, fa: str): bool:
+    ret str.Equals(name, en) or lp.IdentEqual(name, fa)
+end
+
+func al_has_req(a &: at.Ast, fid: int, with_res: bool): str:
+    repeat at.ChildCount(a, fid) in i:
+        t := api_param_type(a, fid, i)
+        s := api_short(t)
+        if api_is_req(t):
+            ret s
+        end
+        if with_res and (str.Equals(s, "Response") or str.Equals(s, "پاسخ")):
+            ret s
+        end
+    end
+    ret ""
+end
+
+func al_first_req(a &: at.Ast, fid: int): bool:
+    ret at.ChildCount(a, fid) >= 1 and api_is_req(api_param_type(a, fid, 0))
+end
+
+func al_count(a &: at.Ast, nid: int): int:
+    if nid == 0:
+        ret 0
+    end
+    n := at.Get(a, nid)
+    mut total := 0
+    if n.kind == at.AST_BLOCK:
+        each ch in n.list:
+            total += 1 + al_count(a, ch)
+        end
+        ret total
+    end
+    total += al_count(a, n.a) + al_count(a, n.b) + al_count(a, n.c) + al_count(a, n.d)
+    each ch2 in n.list:
+        total += al_count(a, ch2)
+    end
+    ret total
+end
+
+func al_concat(a &: at.Ast, nid: int, lits &: Vector<str>): int:
+    if nid == 0:
+        ret 0
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_BINARY and n.op == tok.TK_PLUS:
+        ret al_concat(a, n.a, lits) + al_concat(a, n.b, lits)
+    end
+    mut s := ""
+    if al_lit(a, nid, s):
+        lits.Push(s)
+        ret 0
+    end
+    ret 1
+end
+
+func al_hand_json(a &: at.Ast, nid: int): bool:
+    if nid == 0 or at.Get(a, nid).kind != at.AST_BINARY:
+        ret false
+    end
+    mut lits := Vector {} as Vector<str>
+    defer lits.Free()
+    parts := al_concat(a, nid, lits)
+    if parts == 0:
+        ret false
+    end
+    each l in lits:
+        if str.Contains(l, "{\"") or str.Contains(l, "\":"):
+            ret true
+        end
+    end
+    ret false
+end
+
+func al_seen(f &: LoApiLintFile, key: str): bool:
+    if api_has(f.seen, key):
+        ret true
+    end
+    f.seen.Push(key)
+    ret false
+end
+
+func al_env_call(f &: LoApiLintFile, obj: str, name: str): bool:
+    if obj.Len() == 0:
+        ret str.Equals(name, "env") or str.Equals(name, "getenv") or lp.IdentEqual(name, "متغیر‌محیطی")
+    end
+    if (str.Equals(obj, "os") or lp.IdentEqual(obj, "سیستم عامل")) and al_named(name, "Env", "متغیر محیطی"):
+        ret true
+    end
+    ret (str.Equals(obj, "env") or lp.IdentEqual(obj, "محیط")) and api_has(f.imports, "env")
+end
+
+func al_call(p &: LoApiProj, a &: at.Ast, nid: int, f &: LoApiLintFile):
+    n := at.Get(a, nid)
+    if n.a == 0:
+        ret
+    end
+    callee := at.Get(a, n.a)
+    mut obj := ""
+    mut name := ""
+    if callee.kind == at.AST_MEMBER:
+        obj = al_ident(a, callee.a)
+        name = callee.name
+    else callee.kind == at.AST_IDENTIFIER:
+        name = callee.name
+    else:
+        ret
+    end
+    mut code := ""
+    fail := al_is_api(obj) and al_named(name, "Fail", "شکست")
+    field := al_is_api(obj) and (al_named(name, "FieldError", "خطای فیلد") or al_named(name, "Invalid", "نامعتبر"))
+    if fail or field:
+        at_i := al_named(name, "Invalid", "نامعتبر") ? 0 : 1
+        if n.list.Len() > at_i:
+            if al_lit(a, n.list.Get(at_i), code):
+                g_al_codes.Push(LoApiLintCode {
+                    fail = fail,
+                    code = code,
+                    file = f.file,
+                    line = n.begin_line as int,
+                    col = n.begin_col as int
+                })
+            else:
+                g_al_code_dyn = true
+            end
+        end
+    else callee.kind == at.AST_MEMBER and al_named(name, "T", "ترجمه") and n.list.Len() == 1:
+        if not al_lit(a, n.list.Get(0), code):
+            g_al_code_dyn = true
+        end
+    else callee.kind == at.AST_MEMBER and al_named(name, "With", "با") and n.list.Len() >= 2:
+        w_at := al_is_api(obj) ? 1 : 0
+        if n.list.Len() > w_at and al_lit(a, n.list.Get(w_at), code):
+            g_al_with.Push(code)
+        else:
+            g_al_with_dyn = true
+        end
+    end
+    if not f.warn:
+        ret
+    end
+    if not str.Equals(f.rel, "config.salam") and al_env_call(f, obj, name):
+        who := f.fn_name.Len() > 0 ? f.fn_name : f.rel
+        al_warn(
+            p,
+            f.file,
+            n.begin_line as int,
+            n.begin_col as int,
+            i18.Tr("add a field to Config in config.salam; it is read from the environment once at start, and code reads it from config"),
+            co.Format1(i18.Tr("W367: '%s' reads the environment; make it a field of Config"), co.ArgStr(who))
+        )
+    end
+    if al_answers(f.folder) and str.Contains(K_AL_SINKS, " " + name + " "):
+        each arg in n.list:
+            if al_hand_json(a, arg):
+                al_json_warn(p, a, arg, f)
+            end
+        end
+    end
+end
+
+func al_json_warn(p &: LoApiProj, a &: at.Ast, nid: int, f &: LoApiLintFile):
+    n := at.Get(a, nid)
+    al_warn(
+        p,
+        f.file,
+        n.begin_line as int,
+        n.begin_col as int,
+        i18.Tr("declare a struct in outputs/ and return it; the answer is encoded for you, quotes and all"),
+        i18.Tr("W365: this JSON is built by hand; return an output")
+    )
+end
+
+func al_walk(p &: LoApiProj, a &: at.Ast, nid: int, f &: LoApiLintFile):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_CALL:
+        al_call(p, a, nid, f)
+    else n.kind == at.AST_RETURN and (str.Equals(f.folder, "routes") or str.Equals(f.folder, "rpc")):
+        if f.warn and al_hand_json(a, n.a):
+            al_json_warn(p, a, n.a, f)
+        end
+    else n.kind == at.AST_MEMBER and f.warn and al_is_data(f.folder) and n.a != 0:
+        o := al_ident(a, n.a)
+        if o.Len() > 0 and (api_folder_is("store", o) or api_folder_is("services", o)) and not al_seen(f, "m:" + o):
+            al_uses_data(p, f, n.begin_line as int, n.begin_col as int, o)
+        end
+    end
+    al_walk(p, a, n.a, f)
+    al_walk(p, a, n.b, f)
+    al_walk(p, a, n.c, f)
+    al_walk(p, a, n.d, f)
+    each ch in n.list:
+        al_walk(p, a, ch, f)
+    end
+end
+
+func al_uses_data(p &: LoApiProj, f &: LoApiLintFile, line: int, col: int, what: str):
+    al_warn(
+        p,
+        f.file,
+        line,
+        col,
+        i18.Tr("keep fields, rules and a check here; move the code that uses it to services/ or store/"),
+        co.Format2(
+            i18.Tr("W363: '%s' uses '%s'; types, inputs, outputs and models hold data only"),
+            co.ArgStr(f.rel),
+            co.ArgStr(what)
+        )
+    )
+end
+
+func al_import(p &: LoApiProj, a &: at.Ast, did: int, f &: LoApiLintFile):
+    d := at.Get(a, did)
+    name := al_import_name(p, a, did)
+    if name.Len() == 0:
+        ret
+    end
+    f.imports.Push(name)
+    if not f.warn:
+        ret
+    end
+    line := d.begin_line as int
+    col := d.begin_col as int
+    if al_is_db(name) and (al_answers(f.folder) or str.Equals(f.folder, "services")):
+        al_warn(
+            p,
+            f.file,
+            line,
+            col,
+            i18.Tr("move the queries to a func of store/ and call it as store.Name(...)"),
+            co.Format2(
+                i18.Tr("W361: '%s' uses '%s'; data access belongs in store/"),
+                co.ArgStr(f.rel),
+                co.ArgStr(d.name)
+            )
+        )
+    else al_is_proto(name) and str.Equals(f.folder, "services"):
+        al_warn(
+            p,
+            f.file,
+            line,
+            col,
+            i18.Tr("take the values a rule needs as parameters; the handler reads them from the request"),
+            co.Format1(i18.Tr("W362: services/ uses '%s'; protocols belong in routes/ and rpc/"), co.ArgStr(d.name))
+        )
+    else al_is_proto(name) and str.Equals(f.folder, "store"):
+        al_warn(
+            p,
+            f.file,
+            line,
+            col,
+            i18.Tr("take plain values as parameters; the handler reads the request"),
+            co.Format1(i18.Tr("W364: store/ uses '%s'; protocols belong in routes/ and rpc/"), co.ArgStr(d.name))
+        )
+    else al_is_io(name) and al_is_data(f.folder):
+        al_uses_data(p, f, line, col, d.name)
+    end
+end
+
+func al_func(p &: LoApiProj, a &: at.Ast, did: int, f &: LoApiLintFile):
+    d := at.Get(a, did)
+    line := d.begin_line as int
+    col := d.begin_col as int
+    folder := f.folder
+    if str.Equals(folder, "routes") and d.is_pub and api_method(d.name).Len() > 0 and al_first_req(a, did):
+        al_size(true, d, f)
+    else str.Equals(folder, "rpc") and d.is_pub and al_first_req(a, did):
+        al_size(true, d, f)
+    else str.Equals(folder, "services") or str.Equals(folder, "store"):
+        al_size(false, d, f)
+    end
+    if al_answers(folder):
+        ret
+    end
+    req := al_has_req(a, did, false)
+    if str.Equals(folder, "main.salam") and req.Len() > 0 or api_method(d.name).Len() > 0 and req.Len() > 0:
+        al_warn(
+            p,
+            f.file,
+            line,
+            col,
+            i18.Tr("a handler answers one method of one path; move it to the file of routes/ named after its path, or to rpc/"),
+            co.Format1(i18.Tr("W360: '%s' belongs in routes/"), co.ArgStr(d.name))
+        )
+        ret
+    end
+    other := al_has_req(a, did, true)
+    if other.Len() == 0:
+        ret
+    end
+    if str.Equals(folder, "services"):
+        al_warn(
+            p,
+            f.file,
+            line,
+            col,
+            i18.Tr("take the values a rule needs as parameters; the handler reads them from the request"),
+            co.Format1(i18.Tr("W362: services/ uses '%s'; protocols belong in routes/ and rpc/"), co.ArgStr(other))
+        )
+    else str.Equals(folder, "store"):
+        al_warn(
+            p,
+            f.file,
+            line,
+            col,
+            i18.Tr("take plain values as parameters; the handler reads the request"),
+            co.Format1(i18.Tr("W364: store/ uses '%s'; protocols belong in routes/ and rpc/"), co.ArgStr(other))
+        )
+    else al_is_data(folder):
+        al_uses_data(p, f, line, col, other)
+    end
+end
+
+func al_size(handler: bool, d: at.Node, f &: LoApiLintFile):
+    g_al_sizes.Push(LoApiLintSize {
+        handler = handler,
+        name = d.name,
+        file = f.file,
+        line = d.begin_line as int,
+        col = d.begin_col as int,
+        count = 0
+    })
+end
+
+func al_word_in(list: str, w: str): bool:
+    each item in str.Split(list, " "):
+        if item.Len() > 0 and lp.IdentEqual(item, w):
+            ret true
+        end
+    end
+    ret false
+end
+
+func al_last_word(name: str): str:
+    mut s := str.Replace(name, "\u200c", " ")
+    s = str.Replace(s, "_", " ")
+    sp := str.LastIndex(s, " ")
+    if sp < 0:
+        ret s
+    end
+    ret str.Substr(s, sp + 1, s.Len() - sp - 1)
+end
+
+func al_camel_tail(name: str): str:
+    mut i := name.Len() - 1
+    until i > 0:
+        c := str.Substr(name, i, 1)
+        if not str.Equals(str.Lower(c), c):
+            ret str.Lower(str.Substr(name, i, name.Len() - i))
+        end
+        i--
+    end
+    ret str.Lower(name)
+end
+
+func al_secret(st: str, field: str): bool:
+    mut word := str.Lower(al_last_word(field))
+    if lo_proj_ascii(field) and str.Equals(word, str.Lower(field)) and not str.Contains(field, "_"):
+        word = al_camel_tail(field)
+    end
+    en := al_word_in(K_AL_SECRET_EN, word)
+    fa := al_word_in(K_AL_SECRET_FA, word)
+    if not en and not fa:
+        ret false
+    end
+    if str.Equals(word, "token") or str.Equals(word, "key") or lp.IdentEqual(word, "توکن") or lp.IdentEqual(word, "کلید"):
+        low := str.Lower(st)
+        each c in str.Split(K_AL_CRED_EN, " "):
+            if str.Contains(low, c):
+                ret false
+            end
+        end
+        each c2 in str.Split(K_AL_CRED_FA, " "):
+            if str.Contains(str.Replace(st, "\u200c", " "), c2):
+                ret false
+            end
+        end
+    end
+    ret true
+end
+
+func al_output(p &: LoApiProj, a &: at.Ast, did: int, f &: LoApiLintFile):
+    d := at.Get(a, did)
+    each fid in d.list:
+        fl := at.Get(a, fid)
+        if fl.kind != at.AST_FIELD or fl.is_embedded:
+            continue
+        end
+        if al_secret(d.name, fl.name):
+            al_warn(
+                p,
+                f.file,
+                fl.begin_line as int,
+                fl.begin_col as int,
+                i18.Tr("leave the field out of the output; keep it in a model, which stays on the server"),
+                co.Format2(
+                    i18.Tr("W373: output '%s' has a field '%s'; outputs are sent to clients"),
+                    co.ArgStr(d.name),
+                    co.ArgStr(fl.name)
+                )
+            )
+        end
+    end
+end
+
+func al_file(p &: LoApiProj, a &: at.Ast, abs: str, rel: str, ids: Vector<int>):
+    mut f := LoApiLintFile { file = abs, rel = rel, folder = al_folder(rel), warn = p.build }
+    defer f.imports.Free()
+    defer f.seen.Free()
+    each id in ids:
+        if at.Get(a, id).kind == at.AST_IMPORT:
+            al_import(p, a, id, f)
+        end
+    end
+    each did in ids:
+        d := at.Get(a, did)
+        if d.synthetic or d.kind == at.AST_IMPORT:
+            continue
+        end
+        f.fn_name = ""
+        if d.kind == at.AST_FUNC_DEF and d.a != 0 and not d.is_extern:
+            f.fn_name = d.name
+            before := g_al_sizes.Len()
+            if f.warn:
+                al_func(p, a, did, f)
+            end
+            if g_al_sizes.Len() > before:
+                mut s := g_al_sizes.Get(before)
+                s.count = al_count(a, d.a)
+                g_al_sizes.Set(before, s)
+            end
+        else d.kind == at.AST_VAR_DECL and d.is_mut and f.warn and not str.Equals(f.folder, "store"):
+            al_warn(
+                p,
+                abs,
+                d.begin_line as int,
+                d.begin_col as int,
+                i18.Tr("move it to a file of store/ with the funcs that change it, behind a lock"),
+                co.Format1(
+                    i18.Tr("W366: shared state '%s' belongs in store/ (handlers run on many threads)"),
+                    co.ArgStr(d.name)
+                )
+            )
+        else d.kind == at.AST_STRUCT_DEF and f.warn and str.Equals(f.folder, "outputs"):
+            al_output(p, a, did, f)
+        end
+        al_walk(p, a, did, f)
+    end
+end
+
+func api_lint_file(p &: LoApiProj, a &: at.Ast, abs: str, rel: str, fprog: int):
+    mut ids := Vector {} as Vector<int>
+    defer ids.Free()
+    repeat at.ChildCount(a, fprog) in i:
+        ids.Push(at.Child(a, fprog, i))
+    end
+    al_file(p, a, abs, rel, ids)
+end
+
+func api_lint_main(p &: LoApiProj, a &: at.Ast, root: int):
+    if not p.build:
+        ret
+    end
+    mut ids := Vector {} as Vector<int>
+    defer ids.Free()
+    repeat at.ChildCount(a, root) in i:
+        id := at.Child(a, root, i)
+        sf := at.Get(a, id).src_file
+        if sf.Len() == 0 or str.Equals(sf, p.main_file) or str.Equals(pth.PathBase(sf), "main.salam") and
+            str.Equals(pth.PathDir(sf), pth.PathDir(p.main_file)):
+            ids.Push(id)
+        end
+    end
+    al_file(p, a, p.main_file, "main.salam", ids)
+end
+
+func al_limit(p &: LoApiProj, tbl: value.Value, key: str, dflt: int): int:
+    mut ok := false
+    v := value.ObjectGetOk(tbl, key, ok)
+    if not ok:
+        ret dflt
+    end
+    if value.IsInt(v) and value.AsInt(v) > 0:
+        ret value.AsInt(v) as int
+    end
+    api_err(
+        p,
+        api_toml_path(p),
+        api_toml_line(p, "lint", key),
+        1,
+        i18.Tr("write a whole number above the default to raise the limit, or remove the key to keep the default"),
+        co.Format1(
+            i18.Tr("salam.toml: [lint] %s must be a whole number of 1 or more; a size limit can be raised, not turned off"),
+            co.ArgStr(key)
+        )
+    )
+    ret dflt
+end
+
+func al_sizes(p &: LoApiProj):
+    mut max_handler := 30
+    mut max_routes := 5
+    mut max_func := 60
+    path := api_toml_path(p)
+    mut doc := value.NewValueObject()
+    mut good := true
+    try:
+        doc = toml.Decode(io.ReadFile(path))
+    catch:
+        good = false
+    end
+    mut ok := false
+    mut tbl := doc
+    if good:
+        tbl = value.ObjectGetOk(doc, "lint", ok)
+    end
+    if good and ok and value.IsObject(tbl):
+        max_handler = al_limit(p, tbl, "max_handler", 30)
+        max_routes = al_limit(p, tbl, "max_routes", 5)
+        max_func = al_limit(p, tbl, "max_func", 60)
+    end
+    if not p.build:
+        ret
+    end
+    each s in g_al_sizes:
+        if s.handler and s.count > max_handler:
+            al_warn(
+                p,
+                s.file,
+                s.line,
+                s.col,
+                i18.Tr("move the rules to services/, or raise max_handler in [lint] of salam.toml"),
+                co.Format2(
+                    i18.Tr("W368: this handler has %d statements, more than %d"),
+                    co.ArgInt(s.count as i64),
+                    co.ArgInt(max_handler as i64)
+                )
+            )
+        else not s.handler and s.count > max_func:
+            al_warn(
+                p,
+                s.file,
+                s.line,
+                s.col,
+                i18.Tr("split it into smaller funcs, or raise max_func in [lint] of salam.toml"),
+                co.Format3(
+                    i18.Tr("W370: '%s' has %d statements, more than %d"),
+                    co.ArgStr(s.name),
+                    co.ArgInt(s.count as i64),
+                    co.ArgInt(max_func as i64)
+                )
+            )
+        end
+    end
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    each c in p.calls:
+        if api_has(files, c.file):
+            continue
+        end
+        files.Push(c.file)
+        mut n := 0
+        each c2 in p.calls:
+            if str.Equals(c2.file, c.file):
+                n++
+            end
+        end
+        if n > max_routes:
+            al_warn(
+                p,
+                c.file,
+                1,
+                1,
+                i18.Tr("split the file, or raise max_routes in [lint] of salam.toml"),
+                co.Format3(
+                    i18.Tr("W369: '%s' has %d handlers, more than %d"),
+                    co.ArgStr(c.rel),
+                    co.ArgInt(n as i64),
+                    co.ArgInt(max_routes as i64)
+                )
+            )
+        end
+    end
+end
+
+func al_flatten(t: value.Value, prefix: str, depth: int, label: bool, loc &: LoApiLocale):
+    keys := value.ObjectKeys(t)
+    each k in keys:
+        v := value.ObjectGet(t, k)
+        if value.IsString(v):
+            loc.keys.Push(prefix + k)
+            loc.vals.Push(value.AsString(v))
+            loc.labels.Push(label)
+        else value.IsObject(v) and depth < 4:
+            al_flatten(v, prefix + k + ".", depth + 1, label, loc)
+        end
+    end
+end
+
+func al_locales(p &: LoApiProj, out &: Vector<LoApiLocale>):
+    ldir := pth.PathJoin(p.dir, "locales")
+    if not os.IsDir(ldir):
+        ret
+    end
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    entries := os.ListDir(ldir)
+    each e in entries:
+        if str.EndsWith(e, ".toml"):
+            files.Push(e)
+        end
+    end
+    lo_pg_sort(files)
+    each fname in files:
+        mut loc := LoApiLocale { lang = str.Substr(fname, 0, fname.Len() - 5), path = pth.PathJoin(ldir, fname) }
+        loc.text = io.ReadFile(loc.path)
+        mut doc := value.NewValueObject()
+        mut good := true
+        try:
+            doc = toml.Decode(loc.text)
+        catch:
+            good = false
+        end
+        if not good:
+            continue
+        end
+        each sect in ["messages", "labels"]:
+            mut ok := false
+            t := value.ObjectGetOk(doc, sect, ok)
+            if ok and value.IsObject(t):
+                al_flatten(t, "", 0, str.Equals(sect, "labels"), loc)
+            end
+        end
+        out.Push(loc)
+    end
+end
+
+func al_key_line(text: str, key: str): int:
+    lines := str.Split(text, "\n")
+    repeat lines.Len() in i:
+        ln := str.TrimLeft(lines.Get(i))
+        if str.StartsWith(ln, "\"" + key + "\"") or str.StartsWith(ln, key + " ") or str.StartsWith(ln, key + "="):
+            ret i + 1
+        end
+    end
+    ret 1
+end
+
+func al_has_key(loc: LoApiLocale, key: str, label: bool): bool:
+    repeat loc.keys.Len() in i:
+        if loc.labels.Get(i) == label and str.Equals(loc.keys.Get(i), key):
+            ret true
+        end
+    end
+    ret false
+end
+
+func al_has_code(loc: LoApiLocale, code: str): bool:
+    repeat loc.keys.Len() in i:
+        k := loc.keys.Get(i)
+        if not loc.labels.Get(i) and (str.Equals(k, code) or str.EndsWith(k, "." + code)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func al_builtin(code: str): bool:
+    ret str.Contains(K_AL_BUILTIN, " " + code + " ") or str.StartsWith(code, "format.") or
+        str.StartsWith(code, "validation_failed.")
+end
+
+func al_source_text(dir: str, depth: int): str:
+    if depth > 8:
+        ret ""
+    end
+    mut out := ""
+    entries := os.ListDir(dir)
+    each name in entries:
+        if name.Len() == 0 or str.StartsWith(name, "."):
+            continue
+        end
+        full := pth.PathJoin(dir, name)
+        if os.IsDir(full):
+            if str.Equals(name, "build") or str.Equals(name, "node_modules") or str.Equals(name, "dist"):
+                continue
+            end
+            out += al_source_text(full, depth + 1)
+        else str.EndsWith(name, ".salam"):
+            out += io.ReadFile(full) + "\n"
+        end
+    end
+    ret out
+end
+
+func al_quoted(text: str, s: str): bool:
+    ret str.Contains(text, "\"" + s + "\"") or str.Contains(text, "`" + s + "`")
+end
+
+func al_fill_ok(name: str, text: str): bool:
+    if str.Contains(K_AL_FILLS, " " + name + " ") or api_has(g_al_with, name):
+        ret true
+    end
+    ret al_quoted(text, name)
+end
+
+func al_placeholder(name: str): bool:
+    if name.Len() == 0:
+        ret false
+    end
+    each bad in [" ", "\"", "'", ":", ",", "\t"]:
+        if str.Contains(name, bad):
+            ret false
+        end
+    end
+    ret true
+end
+
+func al_check_fill(p &: LoApiProj, loc: LoApiLocale, key: str, tpl: str, text: str):
+    n := tpl.Len()
+    mut i := 0
+    until i < n:
+        if str.Equals(str.Substr(tpl, i, 1), "{"):
+            mut j := i + 1
+            until j < n and not str.Equals(str.Substr(tpl, j, 1), "}") and not str.Equals(str.Substr(tpl, j, 1), "{"):
+                j++
+            end
+            if j < n and str.Equals(str.Substr(tpl, j, 1), "}"):
+                name := str.Substr(tpl, i + 1, j - i - 1)
+                if al_placeholder(name) and not al_fill_ok(name, text):
+                    api_err(
+                        p,
+                        loc.path,
+                        al_key_line(loc.text, key),
+                        1,
+                        i18.Tr("a message can use {label}, {field}, {min}, {max}, {count}, {values} and the names given with With"),
+                        co.Format2(
+                            i18.Tr("E370: message '%s' uses {%s}, which it cannot fill"),
+                            co.ArgStr(key),
+                            co.ArgStr(name)
+                        )
+                    )
+                    ret
+                end
+                i = j + 1
+                continue
+            end
+        end
+        i++
+    end
+end
+
+func al_typed_key(p &: LoApiProj, key: str): bool:
+    dot := str.IndexOf(key, ".")
+    if dot <= 0:
+        ret false
+    end
+    head := str.Substr(key, 0, dot)
+    each n in p.st_name:
+        if lp.IdentEqual(n, head):
+            ret true
+        end
+    end
+    each t in p.types:
+        if lp.IdentEqual(t, head):
+            ret true
+        end
+    end
+    ret false
+end
+
+func al_used(p &: LoApiProj, key: str, text: str): bool:
+    mut code := key
+    if str.StartsWith(key, "error."):
+        code = str.Substr(key, 6, key.Len() - 6)
+    else al_typed_key(p, key):
+        ret true
+    end
+    if al_builtin(code) or al_quoted(text, code) or al_quoted(text, key):
+        ret true
+    end
+    each c in g_al_codes:
+        if str.Equals(c.code, code):
+            ret true
+        end
+    end
+    ret false
+end
+
+func al_locale_checks(p &: LoApiProj):
+    mut locs := Vector {} as Vector<LoApiLocale>
+    defer locs.Free()
+    al_locales(p, locs)
+    mut deflang := "en"
+    each s in p.sets:
+        if str.StartsWith(s, "s\ti18n.default\t"):
+            deflang = str.Substr(s, 15, s.Len() - 15)
+        end
+    end
+    mut di := -1
+    repeat locs.Len() in i:
+        if str.Equals(locs.Get(i).lang, deflang):
+            di = i
+        end
+    end
+    text := locs.Len() > 0 or g_al_codes.Len() > 0 ? al_source_text(p.dir, 0) : ""
+    if not g_al_with_dyn:
+        each loc in locs:
+            repeat loc.keys.Len() in k:
+                if not loc.labels.Get(k):
+                    al_check_fill(p, loc, loc.keys.Get(k), loc.vals.Get(k), text)
+                end
+            end
+        end
+    end
+    each c in g_al_codes:
+        if al_builtin(c.code):
+            continue
+        end
+        mut found := false
+        if di >= 0:
+            dl := locs.Get(di)
+            found = c.fail ? al_has_key(dl, "error." + c.code, false) : al_has_code(dl, c.code)
+        end
+        if not found:
+            help := c.fail ? "add \"error.%s\" = \"...\" to [messages] of locales/%s.toml" : "add \"%s\" = \"...\" to [messages] of locales/%s.toml"
+            api_err(
+                p,
+                c.file,
+                c.line,
+                c.col,
+                co.Format2(i18.Tr(help), co.ArgStr(c.code), co.ArgStr(deflang)),
+                co.Format2(i18.Tr("E371: error code '%s' has no message in %s"), co.ArgStr(c.code), co.ArgStr(deflang))
+            )
+        end
+    end
+    if not p.build:
+        ret
+    end
+    if di >= 0:
+        dl2 := locs.Get(di)
+        each other in locs:
+            if str.Equals(other.lang, deflang):
+                continue
+            end
+            repeat dl2.keys.Len() in k2:
+                key := dl2.keys.Get(k2)
+                if not al_has_key(other, key, dl2.labels.Get(k2)):
+                    al_warn(
+                        p,
+                        other.path,
+                        1,
+                        1,
+                        co.Format1(i18.Tr("add the key to locales/%s.toml"), co.ArgStr(other.lang)),
+                        co.Format3(
+                            i18.Tr("W371: '%s' has no %s text; the %s text is shown"),
+                            co.ArgStr(key),
+                            co.ArgStr(other.lang),
+                            co.ArgStr(deflang)
+                        )
+                    )
+                end
+            end
+        end
+    end
+    if g_al_code_dyn:
+        ret
+    end
+    mut done := Vector {} as Vector<str>
+    defer done.Free()
+    mut order := Vector {} as Vector<int>
+    defer order.Free()
+    if di >= 0:
+        order.Push(di)
+    end
+    repeat locs.Len() in oi:
+        if oi != di:
+            order.Push(oi)
+        end
+    end
+    each li in order:
+        loc2 := locs.Get(li)
+        repeat loc2.keys.Len() in k3:
+            key2 := loc2.keys.Get(k3)
+            if loc2.labels.Get(k3) or api_has(done, key2):
+                continue
+            end
+            done.Push(key2)
+            if not al_used(p, key2, text):
+                al_warn(
+                    p,
+                    loc2.path,
+                    al_key_line(loc2.text, key2),
+                    1,
+                    i18.Tr("remove it from locales/, or use the code it names"),
+                    co.Format1(i18.Tr("W372: message '%s' is never used"), co.ArgStr(key2))
+                )
+            end
+        end
+    end
+end
+
+func api_lint_end(p &: LoApiProj):
+    al_sizes(p)
+    al_locale_checks(p)
+    g_al_sizes.Clear()
+    g_al_codes.Clear()
+    g_al_with.Clear()
+    g_al_with_dyn = false
+    g_al_code_dyn = false
+end

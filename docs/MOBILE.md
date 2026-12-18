@@ -48,7 +48,12 @@ not keep the stack 16-byte aligned and SSE code would crash on a real CPU. SQLit
 sources that runs on Android; the others link desktop system libraries.
 
 Checked on emulators for Android 4.0.4 (API 15, x86) and 5.0 (API 21,
-x86_64); ARM phones before 7.0 were not tried.
+x86_64). On ARM, CI runs about 250 programs per ABI and loads the SQLite
+page's library with the C library and dynamic linker of the official system
+images: Android 7.0 for arm64-v8a, on an ARM processor, and Android 4.0.4 for
+armeabi-v7a, under qemu. That covers the native backend, the built-in linker
+and the C library calls. It does not start the Java side or draw anything, and
+no ARM phone before 7.0 was tried.
 
 ## Build and run
 
@@ -245,6 +250,12 @@ AppIcon asset catalog with actool, or written as loose PNG files when actool is 
 catalog; without them the launch screen is the system background.
 Needs a compiler built from the current tree.
 
+### Simulators on Intel Macs
+
+A simulator build is for the processor of the Mac it runs on: arm64 on Apple
+silicon, x86_64 on an Intel Mac. `--sim-arch arm64` or `--sim-arch x86_64`
+picks one. Apple silicon runs the x86_64 app through Rosetta.
+
 ### Older iOS versions
 
 `--min-ios VERSION` takes 12.0 or newer; 12.0 is the oldest iOS that current
@@ -258,7 +269,7 @@ before iOS 14, location and Bluetooth permission use the older status calls,
 the default background is white or black before iOS 13, and hardware key codes
 are not reported before iOS 13.4. The host is compiled with
 `-Werror=unguarded-availability-new`, so an unchecked newer call stops the
-build. The Arm simulator starts at iOS 14, so a simulator build always gets
+build. The Arm simulator starts at iOS 14, so an arm64 simulator build always gets
 14.0 as its compile target. CI builds the smoke page for iOS 12.0 and runs it on
 the current simulator, which takes the app delegate path; no iOS 12 or 13
 system was run.

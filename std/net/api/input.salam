@@ -229,6 +229,13 @@ func _hex4(s: str, p: int): int:
     ret v
 end
 
+func _cut(s: str, a: int, e: int): str:
+    n := e > a ? e - a : 0
+    r := mem.MustAllocateZeroed((n + 1) as u64)
+    if n > 0: mem.Copy(r, ((s as void*) as i64 + (a as i64)) as void*, n as u64) end
+    ret r as str
+end
+
 func _unq(s: str, a: int, e: int): str:
     mut plain := true
     mut i := a + 1
@@ -239,7 +246,7 @@ func _unq(s: str, a: int, e: int): str:
         end
         i++
     end
-    if plain: ret s.Substr(a + 1, e - a - 2) end
+    if plain: ret _cut(s, a + 1, e - 1) end
     mut b := str.NewBuilder()
     defer str.BufFree(b)
     i = a + 1
@@ -871,8 +878,12 @@ func _check_val(c: _Call*, sc: _Schema*, ni: int, s: str, a: int, e: int, path: 
         if _members(s, e, a, mems) < 0:
             _fault(c, path, "type", "")
         else k == _K_MAP:
+            mut seen := HashMap {} as HashMap<str, bool>
+            defer seen.Free()
             each m in mems:
                 p2 := _path_join(path, m.key)
+                if seen.Has(m.key): _fault(c, p2, "duplicate", "") end
+                seen.Put(m.key, true)
                 _check_val(c, sc, nd.item, s, m.a, m.b, p2, np, req, depth + 1)
                 mem.Free(p2 as void*)
             end
@@ -883,6 +894,15 @@ func _check_val(c: _Call*, sc: _Schema*, ni: int, s: str, a: int, e: int, path: 
     end
 end
 
+func _repeated(c: _Call*, mems &: Vector<_Mem>, i: int, path: str):
+    mut m := mems.Get(i)
+    f := _path_join(path, m.key)
+    _fault(c, f, "duplicate", "")
+    mem.Free(f as void*)
+    m.bad = true
+    mems.Set(i, m)
+end
+
 func _check_obj(c: _Call*, sc: _Schema*, di: int, mems &: Vector<_Mem>, path: str, np: str, req: Vector<str>, root: bool):
     d := sc.defs.Get(di)
     mut present := Vector {} as Vector<str>
@@ -891,21 +911,13 @@ func _check_obj(c: _Call*, sc: _Schema*, di: int, mems &: Vector<_Mem>, path: st
     defer _free_strs(inner_present)
     repeat mems.Len() in i:
         mut m := mems.Get(i)
-        mut dup := false
-        repeat i in j:
-            if _name_is(m.key, mems.Get(j).key) or _name_is(mems.Get(j).key, m.key): dup = true end
-        end
-        if dup:
-            f := _path_join(path, m.key)
-            _fault(c, f, "duplicate", "")
-            mem.Free(f as void*)
-            m.bad = true
-            mems.Set(i, m)
-            continue
-        end
         pi := _prop_index(d, m.key)
         if pi >= 0:
             pr := d.props.Get(pi)
+            if _has_str(present, pr.name):
+                _repeated(c, mems, i, path)
+                continue
+            end
             m.prop = pi
             mems.Set(i, m)
             present.Push(pr.name)
@@ -929,6 +941,13 @@ func _check_obj(c: _Call*, sc: _Schema*, di: int, mems &: Vector<_Mem>, path: st
             ep := d.props.Get(ei)
             ed := sc.defs.Get(sc.nodes.Get(ep.node).def)
             ip := ed.props.Get(inner)
+            full := ep.name + "." + ip.name
+            again := _has_str(inner_present, full)
+            mem.Free(full as void*)
+            if again:
+                _repeated(c, mems, i, path)
+                continue
+            end
             m.embed = ep.name
             m.prop = inner
             mems.Set(i, m)
@@ -1492,12 +1511,14 @@ pub func Read<T>(req: Request, out &: T, required: str) throw:
     end
     text := _rebuild(sc, d, mems)
     defer mem.Free(text as void*)
+    mut was := out
     mut failed := false
     try:
         json.UnmarshalLenient(text, out)
     catch _e:
         failed = true
     end
+    json._claim(out, was, c.owned)
     if failed:
         _fault(c, "", "type", "")
         throw _validation()

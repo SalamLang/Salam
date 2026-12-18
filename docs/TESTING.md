@@ -615,7 +615,7 @@ Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
 
 ## Fuzz tests: `fuzz_` functions
 
-A function named `fuzz_...` (Persian: a name starting with `فازینگ`) that
+A function named `fuzz_...` (Persian: a name whose first word is `فازینگ`) that
 takes one `str` parameter and returns nothing (`throw` is allowed) is a fuzz
 test. It states something that must hold for every input: it must not crash,
 and its assertions must pass.

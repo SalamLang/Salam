@@ -512,6 +512,199 @@ func junk() throw:
     b.Free()
 end
 
+func addresses() throw:
+    mut a := ice.NewAgent(true)
+    each text in ["[::]", "0:0::0", "::%eth0"]:
+        try:
+            println "taken", try a.AddSocket(text, 5000)
+        catch e:
+            println text, e.kind
+        end
+    end
+    try a.SetPeer("abcd", "0123456789012345678901")
+    at := try a.AddSocket("FE80::1%eth0", 4001)
+    println "scoped", at, try a.AddRemote(candidate("host", "fe80::2%eth0", 4002))
+    a.Tick(1000 as i64)
+    mut one := a.Poll()
+    println "checked", one.host, one.port
+    one.Free()
+    a.Free()
+end
+
+func crowded() throw:
+    mut a := ice.NewAgent(true)
+    mut added := 0
+    repeat 4 in i:
+        at := try a.AddSocket("192.0.2.1", 4001 + i)
+        added += at
+    end
+    repeat 25 in i:
+        mut c := candidate("relay", "198.51.100.9", 5000 + i)
+        c.priority = 100 as u32
+        if try a.AddRemote(c):
+            added++
+        end
+    end
+    println "crowded", added, try a.AddRemote(candidate("host", "192.0.2.2", 4002))
+    try a.SetPeer("abcd", "0123456789012345678901")
+    a.Tick(1000 as i64)
+    mut one := a.Poll()
+    println "best pair first", one.host
+    one.Free()
+    a.Free()
+end
+
+func servers() throw:
+    mut a := ice.NewAgent(true)
+    at := try a.AddSocket("192.0.2.1", 4001)
+    try a.Gather(at, "203.0.113.5", 3478, 1000 as i64)
+    mut first := a.Poll()
+    mut request := try stun.Decode(first.data)
+    none := Vector {} as Vector<u8>
+    mut empty := stun.NewReply(request, true)
+    mut bare := try empty.Encode(none, true)
+    a.Feed(at, "203.0.113.5", 3478, bare, 1100 as i64)
+    println "no address inside", a.Gathering(), a.LocalCount()
+    mut reply := stun.NewReply(request, true)
+    try reply.AddAddress(
+        stun.XOR_MAPPED_ADDRESS, stun.Address { host = "198.51.100.7", port = 40404 }
+    )
+    mut wire := try reply.Encode(none, true)
+    a.Feed(at, "203.0.113.5", 3478, wire, 1200 as i64)
+    println "with an address", a.Gathering(), a.LocalCount()
+    number := try a.AddSocket("198.51.100.7", 40404)
+    try a.Gather(number, "203.0.113.5", 3478, 1300 as i64)
+    println "a socket there too", number, a.Gathering()
+    wire.Free()
+    reply.Free()
+    bare.Free()
+    empty.Free()
+    request.Free()
+    first.Free()
+    a.Free()
+end
+
+func nothing() throw:
+    mut a := ice.NewAgent(true)
+    at := try a.AddSocket("192.0.2.1", 4001)
+    waiting := a.Deadline()
+    a.EndRemote()
+    println "nothing to try", waiting, a.Deadline()
+    a.Tick(1000 as i64)
+    println "gave up", a.Status() == ice.State.Failed, a.Deadline()
+    try:
+        try a.Gather(at, "203.0.113.5", 3478, 1000 as i64)
+        println "asked after a failure"
+    catch e:
+        println "gather", e.kind
+    end
+    a.Free()
+end
+
+func far_away() throw:
+    mut a := ice.NewAgent(true)
+    mut b := ice.NewAgent(false)
+    try couple(a, b, true)
+    mut net := Net {}
+    run(a, b, net, 5000, true)
+    net.delay = 3500
+    run(a, b, net, 90000, false)
+    println "answers after 7 s", is_up(a, b)
+    a.Free()
+    b.Free()
+end
+
+func too_late() throw:
+    mut a := ice.NewAgent(true)
+    mut b := ice.NewAgent(false)
+    try couple(a, b, true)
+    mut net := Net {}
+    run(a, b, net, 5000, true)
+    mut now := net.now
+    mut one := a.Poll()
+    until one.data.Len() == 0 and now < net.now + 20000:
+        now += 100
+        a.Tick(now)
+        one = a.Poll()
+    end
+    b.Feed(0, "192.0.2.1", 4001, one.data, now)
+    mut back := b.Poll()
+    a.Feed(0, "192.0.2.2", 4002, back.data, now + 31000)
+    a.Tick(now + 31000)
+    println "answer after 31 s", back.data.Len() > 0, a.Status() == ice.State.Failed
+    back.Free()
+    one.Free()
+    a.Free()
+    b.Free()
+end
+
+func ferry(a &: ice.Agent, b &: ice.Agent, now: i64):
+    mut one := a.Poll()
+    until one.data.Len() > 0:
+        if one.host == "192.0.2.2":
+            b.Feed(0, "192.0.2.1", 4001, one.data, now)
+        end
+        one.Free()
+        one = a.Poll()
+    end
+    one = b.Poll()
+    until one.data.Len() > 0:
+        a.Feed(0, "192.0.2.2", 4002, one.data, now)
+        one.Free()
+        one = b.Poll()
+    end
+end
+
+func timers() throw:
+    mut a := ice.NewAgent(true)
+    mut b := ice.NewAgent(false)
+    first := try a.AddSocket("192.0.2.1", 4001)
+    second := try b.AddSocket("192.0.2.2", 4002)
+    try a.SetPeer(b.Ufrag(), b.Password())
+    try b.SetPeer(a.Ufrag(), a.Password())
+    mut low := candidate("relay", "192.0.2.2", 4002)
+    low.priority = 100 as u32
+    dead := try a.AddRemote(candidate("host", "192.0.2.9", 4009))
+    live := try a.AddRemote(low)
+    mut now := 1000 as i64
+    mut turns := 0
+    mut stuck := 0
+    until turns < 60 and a.Status() != ice.State.Connected:
+        turns++
+        due := a.Deadline()
+        if due > now:
+            now = due
+        end
+        a.Tick(now)
+        b.Tick(now)
+        ferry(a, b, now)
+        next := a.Deadline()
+        if next >= 0 and next <= now:
+            stuck++
+        end
+    end
+    println "by deadlines", first + second, dead, live, a.Status() == ice.State.Connected, stuck
+    ferry(a, b, now)
+    a.Restart()
+    mut hello := bytes("salam")
+    try a.Send(hello)
+    ends := a.Deadline()
+    println "old path ends", ends > now and ends <= now + 30000
+    a.Tick(ends)
+    mut left := a.Poll()
+    println "left over", left.data.Len(), a.Deadline()
+    left.Free()
+    try:
+        try a.Send(hello)
+        println "sent on the old path"
+    catch e:
+        println "send", e.kind
+    end
+    hello.Free()
+    a.Free()
+    b.Free()
+end
+
 func main:
     try:
         try connect()
@@ -528,6 +721,13 @@ func main:
         try sixes()
         try gathered()
         try junk()
+        try addresses()
+        try crowded()
+        try servers()
+        try nothing()
+        try far_away()
+        try too_late()
+        try timers()
     catch e:
         println "failed", e.kind, e.message
     end

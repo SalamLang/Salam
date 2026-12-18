@@ -79,10 +79,13 @@ func _new_names(c &: Core):
 end
 
 func _is_ip(host: str): bool:
-    if host == "0.0.0.0" or host == "::":
+    if not rawsock.IsIPv4(host) and not rawsock.IsIPv6(host):
         ret false
     end
-    ret rawsock.IsIPv4(host) or rawsock.IsIPv6(host)
+    plain := rawsock.CanonIP(host)
+    wild := plain == "0.0.0.0" or plain == "::" or plain.StartsWith("::%")
+    _drop_text(plain)
+    ret not wild
 end
 
 func _is_udp(protocol: str): bool:
@@ -99,7 +102,14 @@ func _is_six(host: str): bool:
 end
 
 func _is_link_local(host: str): bool:
-    ret host.Len() > 4 and host.Substr(0, 4) == "fe80"
+    if host.Len() < 5 or host[4] as int != 58:
+        ret false
+    end
+    if (host[0] as int | 32) != 102 or (host[1] as int | 32) != 101:
+        ret false
+    end
+    third := host[2] as int | 32
+    ret third == 56 or third == 57 or third == 97 or third == 98
 end
 
 func _kind_of(kind: str): int:
@@ -175,6 +185,16 @@ func _is_socket(c: Core, at: int): bool:
     ret at >= 0 and at < c.locals.Len() and c.locals.Get(at).base == at
 end
 
+func _find_socket(c: Core, host: str, port: int): int:
+    repeat c.locals.Len() in i:
+        one := c.locals.Get(i)
+        if one.base == i and one.port == port and one.host == host:
+            ret i
+        end
+    end
+    ret -1
+end
+
 func _better(a: Pair, b: Pair): bool:
     if a.low != b.low:
         ret a.low > b.low
@@ -203,23 +223,66 @@ func _find_pair(c: Core, local: int, remote: int): int:
     ret -1
 end
 
-func _make_pairs(c &: Core):
-    repeat c.locals.Len() in l:
-        if not _is_socket(c, l):
+func _weakest(c: Core): int:
+    mut worst := -1
+    repeat c.pairs.Len() in i:
+        p := c.pairs.Get(i)
+        if i == c.chosen or p.hot or p.nominated or (p.state != _WAITING and p.state != _BAD):
             continue
         end
-        here := c.locals.Get(l).host
-        repeat c.remotes.Len() in r:
-            there := c.remotes.Get(r).host
-            if c.pairs.Len() >= _MAX_PAIRS or _is_six(here) != _is_six(there) or
-                _is_link_local(here) != _is_link_local(there) or _find_pair(c, l, r) >= 0:
-                continue
-            end
-            mut p := Pair {}
-            p.local = l
-            p.remote = r
-            _order_pair(c, p)
-            c.pairs.Push(p)
+        if worst < 0:
+            worst = i
+            continue
+        end
+        other := c.pairs.Get(worst)
+        if p.state == other.state ? _better(other, p) : p.state == _BAD:
+            worst = i
+        end
+    end
+    ret worst
+end
+
+func _admit(c &: Core, local: int, remote: int): int:
+    here := c.locals.Get(local).host
+    there := c.remotes.Get(remote).host
+    if _is_six(here) != _is_six(there) or _is_link_local(here) != _is_link_local(there):
+        ret -1
+    end
+    mut p := Pair {}
+    p.local = local
+    p.remote = remote
+    _order_pair(c, p)
+    if c.pairs.Len() < _MAX_PAIRS:
+        c.pairs.Push(p)
+        ret c.pairs.Len() - 1
+    end
+    at := _weakest(c)
+    if at < 0:
+        ret -1
+    end
+    mut old := c.pairs.Get(at)
+    if old.state != _BAD and not _better(p, old):
+        ret -1
+    end
+    old.id.Free()
+    old.wire.Free()
+    c.pairs.Set(at, p)
+    ret at
+end
+
+func _pair_local(c &: Core, local: int):
+    if not _is_socket(c, local):
+        ret
+    end
+    repeat c.remotes.Len() in r:
+        _admit(c, local, r)
+    end
+end
+
+func _pair_remote(c &: Core, remote: int):
+    repeat c.locals.Len() in l:
+        if _is_socket(c, l):
+            _admit(c, l, remote)
         end
     end
 end
@@ -242,7 +305,7 @@ func _add_local(c &: Core, host: str, port: int, kind: int, base: int): int:
     end
     mut one := Place {}
     one.host = rawsock.CanonIP(host)
-    known := _find(c.locals, one.host, port)
+    known := base < 0 ? _find_socket(c, one.host, port) : _find(c.locals, one.host, port)
     if known >= 0 or c.locals.Len() >= _MAX_CANDIDATES:
         _drop_text(one.host)
         ret known >= 0 ? known : -2
@@ -255,7 +318,7 @@ func _add_local(c &: Core, host: str, port: int, kind: int, base: int): int:
     from := base < 0 ? one.host : c.locals.Get(base).host
     one.foundation = _foundation(kind, from, kind == _KIND_REFLEXIVE ? c.gather_host : "")
     c.locals.Push(one)
-    _make_pairs(c)
+    _pair_local(c, at)
     ret at
 end
 
@@ -274,7 +337,7 @@ func _add_remote(c &: Core, host: str, port: int, kind: int, priority: i64): int
     one.port = port
     one.priority = priority > 0 ? priority : _rank(kind, 0)
     c.remotes.Push(one)
-    _make_pairs(c)
+    _pair_remote(c, c.remotes.Len() - 1)
     ret c.remotes.Len() - 1
 end
 
@@ -397,10 +460,24 @@ func _repeat_check(c &: Core, at: int, now: i64):
     c.last_sent = now
 end
 
+func _close_path(c &: Core):
+    c.open = false
+    mut i := 0
+    until i < c.out.Len():
+        if c.out.Get(i)._payload:
+            mut old := c.out.RemoveAt(i)
+            old.Free()
+        else:
+            i++
+        end
+    end
+end
+
 func _fail(c &: Core, reason: str):
     c.status = State.Failed
     c.reason = reason
-    c.open = false
+    c.gathering = false
+    _close_path(c)
 end
 
 func _choose(c &: Core, at: int, now: i64):
@@ -417,6 +494,7 @@ func _choose(c &: Core, at: int, now: i64):
     c.status = State.Connected
     c.consent_ok = now
     c.consent_next = now + _consent_gap()
+    c.probes.Clear()
 end
 
 func _answer(c &: Core, m: stun.Message, local: int, host: str, port: int, welcome: bool):
@@ -518,7 +596,10 @@ func _on_request(c &: Core, m: stun.Message, local: int, host: str, port: int, n
         ret
     end
     _answer(c, m, local, host, port, true)
-    at := _find_pair(c, local, remote)
+    mut at := _find_pair(c, local, remote)
+    if at < 0:
+        at = _admit(c, local, remote)
+    end
     if at < 0:
         ret
     end
@@ -536,13 +617,14 @@ func _on_request(c &: Core, m: stun.Message, local: int, host: str, port: int, n
     end
 end
 
-func _learn(c &: Core, m: stun.Message, kind: int, base: int):
+func _learn(c &: Core, m: stun.Message, kind: int, base: int): bool:
     try:
         seen := try m.MappedAddress()
-        _add_local(c, seen.host, seen.port, kind, base)
+        at := _add_local(c, seen.host, seen.port, kind, base)
         _drop_text(seen.host)
+        ret at != -1
     catch:
-        ret
+        ret false
     end
 end
 
@@ -550,21 +632,48 @@ func _on_gathered(c &: Core, m: stun.Message, host: str, port: int):
     if port != c.gather_port or host != c.gather_host:
         ret
     end
-    c.gathering = false
-    if m.class != stun.Class.Success:
-        ret
+    if m.class != stun.Class.Success or _learn(c, m, _KIND_REFLEXIVE, c.gather_from):
+        c.gathering = false
     end
-    _learn(c, m, _KIND_REFLEXIVE, c.gather_from)
 end
 
-func _on_consent(c &: Core, m: stun.Message, local: int, host: str, port: int, now: i64):
+func _find_probe(c: Core, id: Vector<u8>): int:
+    if id.Len() != _ID_SIZE:
+        ret -1
+    end
+    repeat c.probes.Len() / _ID_SIZE in k:
+        mut equal := true
+        repeat _ID_SIZE in i:
+            if c.probes.Get(k * _ID_SIZE + i) != id.Get(i):
+                equal = false
+            end
+        end
+        if equal:
+            ret k
+        end
+    end
+    ret -1
+end
+
+func _take_probe(c &: Core, at: int):
+    repeat _ID_SIZE:
+        c.probes.RemoveAt(at * _ID_SIZE)
+    end
+end
+
+func _on_consent(
+    c &: Core, m: stun.Message, at: int, local: int, host: str, port: int, now: i64
+):
     if not _signed(
         m, c.peer_secret
     ) or local != c.path_local or port != c.path_port or host != c.path_host:
         ret
     end
+    _take_probe(c, at)
     if m.class == stun.Class.Success:
-        c.consent_ok = now
+        if now - c.consent_ok < (_CONSENT_DEAD as i64):
+            c.consent_ok = now
+        end
     else m.ErrorCode() == _CONSENT_REFUSED:
         _fail(c, "the other side asked us to stop sending")
     end
@@ -607,8 +716,9 @@ func _on_reply(c &: Core, m: stun.Message, local: int, host: str, port: int, now
         _on_gathered(c, m, host, port)
         ret
     end
-    if c.chosen >= 0 and _same(m.id, c.consent_id):
-        _on_consent(c, m, local, host, port, now)
+    probe := c.chosen >= 0 ? _find_probe(c, m.id) : -1
+    if probe >= 0:
+        _on_consent(c, m, probe, local, host, port, now)
         ret
     end
     repeat c.pairs.Len() in i:
@@ -729,8 +839,12 @@ func _keep_consent(c &: Core, now: i64):
     end
     mut m := _request(c, c.path_local, false)
     mut wire := _encode(m, c.peer_secret)
-    c.consent_id.Free()
-    c.consent_id = _copy(m.id)
+    if c.probes.Len() >= _MAX_PROBES * _ID_SIZE:
+        _take_probe(c, 0)
+    end
+    each b in m.id:
+        c.probes.Push(b)
+    end
     m.Free()
     _queue(c, c.path_local, c.path_host, c.path_port, wire)
     wire.Free()
@@ -751,15 +865,11 @@ func _tick(c &: Core, now: i64):
             _queue(c, c.gather_from, c.gather_host, c.gather_port, c.gather_wire)
         end
     end
-    mut alive := false
     repeat c.pairs.Len() in i:
         mut p := c.pairs.Get(i)
         if p.state == _SENT and p.tries >= _TRIES and now - p.sent_at >= p.wait:
             p.state = _BAD
             c.pairs.Set(i, p)
-        end
-        if p.state != _BAD:
-            alive = true
         end
     end
     if c.last_sent < 0 or now - c.last_sent >= (_PACE as i64):
@@ -770,15 +880,24 @@ func _tick(c &: Core, now: i64):
         ret
     end
     if c.open and now - c.consent_ok >= (_CONSENT_DEAD as i64):
-        c.open = false
+        _close_path(c)
     end
-    if c.sealed and not c.gathering and not alive:
+    if c.sealed and not c.gathering and not _hopeful(c):
         _fail(c, "no pair of addresses worked")
     end
 end
 
 func _earlier(a: i64, b: i64): i64:
     ret a < 0 or b < a ? b : a
+end
+
+func _hopeful(c: Core): bool:
+    repeat c.pairs.Len() in i:
+        if c.pairs.Get(i).state != _BAD:
+            ret true
+        end
+    end
+    ret false
 end
 
 func _deadline(c: Core): i64:
@@ -791,7 +910,12 @@ func _deadline(c: Core): i64:
     end
     if c.chosen >= 0:
         at = _earlier(at, c.consent_next)
+    end
+    if c.chosen >= 0 or c.open:
         at = _earlier(at, c.consent_ok + (_CONSENT_DEAD as i64))
+    end
+    if c.sealed and not c.gathering and c.chosen < 0 and not _hopeful(c):
+        ret 0
     end
     if c.peer_secret.Len() == 0 or (c.leads and c.chosen >= 0):
         ret at
@@ -806,8 +930,13 @@ func _deadline(c: Core): i64:
             due := p.sent_at + p.wait
             at = _earlier(at, due > soon ? due : soon)
         end
-        if p.state == _GOOD and c.leads:
+    end
+    if c.leads and c.good_at >= 0:
+        held := c.good_at + (_HOLD as i64)
+        if _nominee(c, soon) >= 0:
             at = _earlier(at, soon)
+        else _nominee(c, held) >= 0:
+            at = _earlier(at, held > soon ? held : soon)
         end
     end
     ret at
@@ -822,6 +951,7 @@ func _clear_pairs(c &: Core):
     c.pairs.Clear()
     c.chosen = -1
     c.good_at = -1
+    c.probes.Clear()
 end
 
 func _clear_places(list &: Vector<Place>):
@@ -863,7 +993,7 @@ func _free_core(c &: Core):
     c.inbox.Free()
     c.gather_id.Free()
     c.gather_wire.Free()
-    c.consent_id.Free()
+    c.probes.Free()
     _drop_text(c.name)
     _drop_text(c.secret)
     _drop_text(c.peer_name)

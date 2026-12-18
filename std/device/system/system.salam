@@ -1,0 +1,486 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "system"
+@fa "سامانه"
+package system
+
+import conv
+import gui.device
+import mem
+import str
+
+const _SLEEP := 1
+const _WAKE := 2
+const _POWER := 4
+const _THERMAL := 8
+const _DISPLAYS := 16
+const _DRIVES := 32
+
+mut _running := false
+mut _listening := false
+mut _session := 0
+mut _names := Vector {} as Vector<str>
+mut _power := Power {}
+mut _thermal := ThermalState.Unknown
+mut _display_text := ""
+mut _drive_text := ""
+mut _displays := Vector {} as Vector<Display>
+mut _drives := Vector {} as Vector<Drive>
+mut _on_sleep := Vector {} as Vector<func ()>
+mut _on_wake := Vector {} as Vector<func ()>
+mut _on_power := Vector {} as Vector<func (Power)>
+mut _on_thermal := Vector {} as Vector<func (ThermalState)>
+mut _on_displays := Vector {} as Vector<func ()>
+mut _on_mount := Vector {} as Vector<func (Drive)>
+mut _on_unmount := Vector {} as Vector<func (Drive)>
+
+@en "Topic"
+@fa "موضوع"
+pub enum Topic:
+    @en "Sleep"
+    @fa "خواب"
+    Sleep, @en "Wake"
+    @fa "بیداری"
+    Wake, @en "Power"
+    @fa "توان"
+    Power, @en "Thermal"
+    @fa "گرما"
+    Thermal, @en "Displays"
+    @fa "نمایشگرها"
+    Displays, @en "Drives"
+    @fa "درایوها"
+    Drives
+end
+
+@en "PowerSource"
+@fa "منبع توان"
+pub enum PowerSource:
+    @en "Unknown"
+    @fa "ناشناخته"
+    Unknown, @en "Mains"
+    @fa "برق شهر"
+    Mains, @en "Battery"
+    @fa "باتری"
+    Battery
+end
+
+@en "ThermalState"
+@fa "وضعیت گرما"
+pub enum ThermalState:
+    @en "Unknown"
+    @fa "ناشناخته"
+    Unknown, @en "Nominal"
+    @fa "عادی"
+    Nominal, @en "Fair"
+    @fa "گرم"
+    Fair, @en "Serious"
+    @fa "داغ"
+    Serious, @en "Critical"
+    @fa "بحرانی"
+    Critical
+end
+
+@en "Power"
+@fa "توان"
+pub struct Power:
+    @en "source"
+    @fa "منبع"
+    pub source: PowerSource = PowerSource.Unknown
+    @en "percent"
+    @fa "درصد"
+    pub percent: int = -1
+    @en "charging"
+    @fa "شارژ می شود"
+    pub charging: bool = false
+    @en "saver"
+    @fa "صرفه جویی"
+    pub saver: bool = false
+end
+
+@en "Display"
+@fa "نمایشگر"
+pub struct Display:
+    @en "id"
+    @fa "شناسه"
+    pub id: str = ""
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "width"
+    @fa "پهنا"
+    pub width: int = 0
+    @en "height"
+    @fa "بلندا"
+    pub height: int = 0
+    @en "primary"
+    @fa "اصلی"
+    pub primary: bool = false
+end
+
+@en "Drive"
+@fa "درایو"
+pub struct Drive:
+    @en "id"
+    @fa "شناسه"
+    pub id: str = ""
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "path"
+    @fa "مسیر"
+    pub path: str = ""
+    @en "size"
+    @fa "اندازه"
+    pub size: i64 = 0
+    @en "removable"
+    @fa "جداشدنی"
+    pub removable: bool = false
+end
+
+func _keep(text: str): str:
+    each known in _names:
+        if known == text:
+            ret known
+        end
+    end
+    own := str.Clone(text)
+    _names.Push(own)
+    ret own
+end
+
+func _add(b &: str.StringBuilder, fields: str[]):
+    if not str.BufIsEmpty(b):
+        str.BufAppendChar(b, 30)
+    end
+    repeat fields.len in i:
+        if i > 0:
+            str.BufAppendChar(b, 31)
+        end
+        field := fields[i]
+        bytes := field as u8*
+        repeat field.Len() in at:
+            c := bytes[at] as int
+            str.BufAppendChar(b, c < 32 ? 32 : c)
+        end
+    end
+end
+
+func _built(b &: str.StringBuilder): str:
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret out
+end
+
+func _read_displays():
+    _displays.Clear()
+    records := _display_text.Split("\x1e")
+    each record in records:
+        f := record.Split("\x1f")
+        if f.Len() == 5 and f[0].Len() > 0:
+            _displays.Push(
+                Display {
+                    id = _keep(f[0]),
+                    name = _keep(f[1]),
+                    width = conv.AtoiOr(f[2], 0),
+                    height = conv.AtoiOr(f[3], 0),
+                    primary = f[4] == "1"
+                }
+            )
+        end
+        f.FreeAll()
+    end
+    records.FreeAll()
+end
+
+func _read_drives(): Vector<Drive>:
+    mut out := Vector {} as Vector<Drive>
+    records := _drive_text.Split("\x1e")
+    each record in records:
+        f := record.Split("\x1f")
+        if f.Len() == 5 and f[0].Len() > 0:
+            out.Push(
+                Drive {
+                    id = _keep(f[0]),
+                    name = _keep(f[1]),
+                    path = _keep(f[2]),
+                    size = conv.ParseIntOr(f[3], 0),
+                    removable = f[4] == "1"
+                }
+            )
+        end
+        f.FreeAll()
+    end
+    records.FreeAll()
+    ret out
+end
+
+func _swap(text &: str, fresh: str): bool:
+    if text == fresh:
+        mem.Free(fresh as void*)
+        ret false
+    end
+    if text.Len() > 0:
+        mem.Free(text as void*)
+    end
+    if fresh.Len() > 0:
+        text = fresh
+    else:
+        mem.Free(fresh as void*)
+        text = ""
+    end
+    ret true
+end
+
+func _has_drive(list: Vector<Drive>, d: Drive): bool:
+    each one in list:
+        if one.id == d.id and one.path == d.path:
+            ret true
+        end
+    end
+    ret false
+end
+
+func _drives_changed():
+    mine := _session
+    old := _drives
+    now := _read_drives()
+    _drives = now.Copy()
+    each d in old:
+        if _session == mine and _on_unmount.Len() > 0 and not _has_drive(now, d):
+            hook := _on_unmount.Get(0)
+            hook(d)
+        end
+    end
+    each d in now:
+        if _session == mine and _on_mount.Len() > 0 and not _has_drive(old, d):
+            hook := _on_mount.Get(0)
+            hook(d)
+        end
+    end
+    old.Free()
+    now.Free()
+end
+
+func _same_power(a: Power, b: Power): bool:
+    ret a.source == b.source and a.percent == b.percent and a.charging == b.charging and a.saver == b.saver
+end
+
+func _call(hooks: Vector<func ()>):
+    if hooks.Len() > 0:
+        hook := hooks.Get(0)
+        hook()
+    end
+end
+
+func _sync(): bool:
+    if not _running:
+        ret false
+    end
+    mine := _session
+    flags := _os_poll()
+    mut changed := (flags & (_SLEEP | _WAKE)) != 0
+    if (flags & _SLEEP) != 0:
+        _call(_on_sleep)
+    end
+    if (flags & _WAKE) != 0 and _session == mine:
+        _call(_on_wake)
+    end
+    if (flags & _POWER) != 0 and _session == mine:
+        now := _os_power()
+        if not _same_power(now, _power):
+            changed = true
+            _power = now
+            if _on_power.Len() > 0:
+                hook := _on_power.Get(0)
+                hook(now)
+            end
+        end
+    end
+    if (flags & _THERMAL) != 0 and _session == mine:
+        now := _os_thermal()
+        if now != _thermal:
+            changed = true
+            _thermal = now
+            if _on_thermal.Len() > 0:
+                hook := _on_thermal.Get(0)
+                hook(now)
+            end
+        end
+    end
+    if (flags & _DISPLAYS) != 0 and _session == mine and _swap(_display_text, _os_displays()):
+        changed = true
+        _read_displays()
+        _call(_on_displays)
+    end
+    if (flags & _DRIVES) != 0 and _session == mine and _swap(_drive_text, _os_drives()):
+        changed = true
+        _drives_changed()
+    end
+    ret changed
+end
+
+@en "JudgeHeat"
+@fa "سنجش گرما"
+pub func JudgeHeat(degrees: f64, warm: f64, critical: f64): ThermalState:
+    if critical <= 0.0:
+        ret ThermalState.Unknown
+    end
+    if degrees >= critical - 3.0:
+        ret ThermalState.Critical
+    end
+    if degrees >= critical - 10.0:
+        ret ThermalState.Serious
+    end
+    if warm > 0.0 and warm < critical and degrees >= warm:
+        ret ThermalState.Fair
+    end
+    ret ThermalState.Nominal
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+    ret _os_supported()
+end
+
+@en "Reports"
+@fa "گزارش می دهد"
+pub func Reports(topic: Topic): bool:
+    ret _running and _os_reports(topic)
+end
+
+@en "Start"
+@fa "شروع"
+pub func Start(): bool:
+    if _running:
+        ret true
+    end
+    if not _os_start():
+        ret false
+    end
+    if not _listening:
+        _listening = true
+        device.Listen(():
+            _done := _sync()
+        end)
+    end
+    _running = true
+    _session++
+    _power = _os_power()
+    _thermal = _os_thermal()
+    if _swap(_display_text, _os_displays()):
+        _read_displays()
+    end
+    if _swap(_drive_text, _os_drives()):
+        _drives.Free()
+        _drives = _read_drives()
+    end
+    ret true
+end
+
+@en "Stop"
+@fa "توقف"
+pub func Stop():
+    if not _running:
+        ret
+    end
+    _running = false
+    _session++
+    _os_stop()
+end
+
+@en "IsRunning"
+@fa "فعال است"
+pub func IsRunning(): bool:
+    ret _running
+end
+
+@en "Update"
+@fa "به روز کردن"
+pub func Update(): bool:
+    ret _sync()
+end
+
+@en "CurrentPower"
+@fa "توان کنونی"
+pub func CurrentPower(): Power:
+    ret _power
+end
+
+@en "CurrentThermal"
+@fa "گرمای کنونی"
+pub func CurrentThermal(): ThermalState:
+    ret _thermal
+end
+
+@en "Displays"
+@fa "نمایشگرها"
+pub func Displays(): Vector<Display>:
+    ret _displays.Copy()
+end
+
+@en "Drives"
+@fa "درایوها"
+pub func Drives(): Vector<Drive>:
+    ret _drives.Copy()
+end
+
+@en "OnSleep"
+@fa "هنگام خواب"
+pub func OnSleep(hook: func ()):
+    _on_sleep.Clear()
+    _on_sleep.Push(hook)
+end
+
+@en "OnWake"
+@fa "هنگام بیداری"
+pub func OnWake(hook: func ()):
+    _on_wake.Clear()
+    _on_wake.Push(hook)
+end
+
+@en "OnPower"
+@fa "هنگام تغییر توان"
+pub func OnPower(hook: func (Power)):
+    _on_power.Clear()
+    _on_power.Push(hook)
+end
+
+@en "OnThermal"
+@fa "هنگام تغییر گرما"
+pub func OnThermal(hook: func (ThermalState)):
+    _on_thermal.Clear()
+    _on_thermal.Push(hook)
+end
+
+@en "OnDisplays"
+@fa "هنگام تغییر نمایشگرها"
+pub func OnDisplays(hook: func ()):
+    _on_displays.Clear()
+    _on_displays.Push(hook)
+end
+
+@en "OnMount"
+@fa "هنگام وصل درایو"
+pub func OnMount(hook: func (Drive)):
+    _on_mount.Clear()
+    _on_mount.Push(hook)
+end
+
+@en "OnUnmount"
+@fa "هنگام جدا شدن درایو"
+pub func OnUnmount(hook: func (Drive)):
+    _on_unmount.Clear()
+    _on_unmount.Push(hook)
+end

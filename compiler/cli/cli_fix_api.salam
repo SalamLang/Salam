@@ -124,6 +124,25 @@ func af_refs(counts: HashMap<str, int>, name: str): int:
     ret counts.Has(key) ? counts.Get(key) : 0
 end
 
+func af_names(a &: at.Ast, nid: int, name: str): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind != at.AST_MEMBER and n.kind != at.AST_FIELD and n.name.Len() > 0 and lp.IdentEqual(n.name, name):
+        ret true
+    end
+    if af_names(a, n.a, name) or af_names(a, n.b, name) or af_names(a, n.c, name) or af_names(a, n.d, name):
+        ret true
+    end
+    each ch in n.list:
+        if af_names(a, ch, name):
+            ret true
+        end
+    end
+    ret false
+end
+
 func af_has_kind(a &: at.Ast, nid: int, kinds: Vector<int>): bool:
     if nid == 0:
         ret false
@@ -781,6 +800,19 @@ func af_env_pass(fa: bool, prefix: str): int:
     if os.Exists("config.salam"):
         af_config_fields(io.ReadFile("config.salam"), have, glob)
     end
+    if not os.Exists("config.salam"):
+        repeat parsed.Len() in qi:
+            mut q := parsed.Get(qi)
+            if af_names(q.a, q.prog, glob) or af_names(q.a, q.prog, fa ? "پیکربندی" : "Config"):
+                println co.Format2(
+                    i18.Tr("left the environment reads where they are: '%s' is already a name in %s"),
+                    co.ArgStr(glob),
+                    co.ArgStr(q.path)
+                )
+                ret 0
+            end
+        end
+    end
     mut fields := Vector {} as Vector<AfField>
     defer fields.Free()
     each h in have:
@@ -922,7 +954,7 @@ func af_handler_text(f &: AfFile, spans: Vector<sf.TopSpan>, r: AfReg, fid: int,
     mfunc := af_method_func(r.method, fa)
     pnode := at.Get(f.a, at.Child(f.a, fid, 0))
     mut rp := fa ? "ری" : "req"
-    if lp.IdentEqual(pnode.name, rp):
+    if af_names(f.a, fid, rp):
         rp = fa ? "ری دوم" : "request"
     end
     head := (fa ? "همگانی تابع " : "pub func ") + mfunc + "(" + rp + (fa ? ": درخواست):\n" : ": Request):\n")
@@ -935,6 +967,13 @@ func af_handler_text(f &: AfFile, spans: Vector<sf.TopSpan>, r: AfReg, fid: int,
     lead := str.Substr(f.text, s.start, s.head - s.start)
     full := str.Substr(f.text, s.head, s.stop - s.head)
     nl := str.IndexOf(full, "\n")
+    if nl < 0:
+        list := at.Get(f.a, at.Get(f.a, fid).a).list
+        b1 := at.Get(f.a, list.Get(0)).begin_index as int
+        b2 := at.Get(f.a, list.Get(list.Len() - 1)).end_index as int
+        ret lead + head + "    " + pnode.name + " := " + raw + "\n    " + str.Substr(f.text, b1, b2 - b1) +
+            (fa ? "\nپایان" : "\nend")
+    end
     last_nl := str.LastIndex(full, "\n")
     body := str.Substr(full, nl + 1, last_nl - nl)
     tail := str.Trim(str.Substr(full, last_nl + 1, full.Len() - last_nl - 1))
@@ -949,8 +988,11 @@ func af_can_move_body(f &: AfFile, spans: Vector<sf.TopSpan>, name: str): bool:
     s := spans.Get(si)
     full := str.Substr(f.text, s.head, s.stop - s.head)
     nl := str.IndexOf(full, "\n")
+    if nl < 0:
+        ret at.Get(f.a, at.Get(f.a, af_find_func(f, name)).a).list.Len() > 0
+    end
     last_nl := str.LastIndex(full, "\n")
-    if nl < 0 or last_nl <= nl:
+    if last_nl <= nl or not str.EndsWith(str.TrimRight(str.Substr(full, 0, nl)), ":"):
         ret false
     end
     tail := str.Trim(str.Substr(full, last_nl + 1, full.Len() - last_nl - 1))
@@ -1010,6 +1052,7 @@ func af_reg_of(f &: AfFile, stmt: int, ralias: str, out &: AfReg): bool:
     end
     mut tail := ""
     if not af_str_lit(f.a, c.list.Get(at_path), tail):
+        out.shown = af_span_text(f, c.list.Get(at_path))
         out.why = i18.Tr("its path is not written as text")
         ret true
     end
@@ -1036,7 +1079,11 @@ func af_reg_of(f &: AfFile, stmt: int, ralias: str, out &: AfReg): bool:
         ret true
     end
     mut why := ""
-    out.target = af_target(str.Equals(path, "/") ? path : str.TrimSuffix(path, "/"), why)
+    if str.Contains(path, "//") or (path.Len() > 1 and str.EndsWith(path, "/")):
+        out.why = i18.Tr("a route file cannot keep the extra '/' of its path")
+        ret true
+    end
+    out.target = af_target(path, why)
     if out.target.Len() == 0:
         out.why = why
     end
@@ -1176,9 +1223,16 @@ func fix_api_structure(): int:
             else:
                 mut member2 := ""
                 c2 := af_call_of(f.a, st)
-                if af_member_call(f.a, c2, halias, member2) and
-                    (af_word_is(member2, "Use", "استفاده") or af_word_is(member2, "Run", "اجرا")):
-                    kind = 2
+                if af_member_call(f.a, c2, halias, member2):
+                    args := at.Get(f.a, c2).list
+                    serves := args.Len() > 0 and svar.Len() > 0 and lp.IdentEqual(af_ident(f.a, args.Get(0)), svar)
+                    if serves and af_word_is(member2, "Run", "اجرا") and args.Len() == 1:
+                        kind = 2
+                    end
+                    if serves and af_word_is(member2, "Use", "استفاده") and args.Len() == 2 and rvar.Len() > 0 and
+                        lp.IdentEqual(af_ident(f.a, args.Get(1)), rvar):
+                        kind = 2
+                    end
                 end
             end
             if kind == 0:
@@ -1254,7 +1308,7 @@ func fix_api_structure(): int:
             moved_funcs.Push(r3.handler)
         else:
             println co.Format2(
-                i18.Tr("kept '%s' in main.salam, since more than one place uses it; %s calls it with the raw request"),
+                i18.Tr("kept '%s' in main.salam; %s calls it with the raw request"),
                 co.ArgStr(r3.handler),
                 co.ArgStr(r3.target)
             )
@@ -1312,7 +1366,7 @@ func fix_api_structure(): int:
             main_gone = true
             println i18.Tr("removed func main: the generated main reads salam.toml and serves the routes")
         else:
-            mut first := true
+            mut first := not str.Contains(entry, "__salam_api_register(")
             each r4 in regs:
                 if r4.why.Len() > 0:
                     continue
@@ -1365,7 +1419,7 @@ func fix_api_structure(): int:
                 ret 1
             end
         end
-    else str.Contains(entry, "Env("):
+    else str.Contains(entry, "Env(") or str.Contains(entry, "متغیر محیطی("):
         println i18.Tr("left the environment reads where they are: Config is filled only by the generated main")
     end
     if moved == 0 and env_moved == 0 and str.Equals(toml_before, toml_now):

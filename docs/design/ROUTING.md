@@ -147,7 +147,18 @@ with 200 and redirects the slashless form to them, and links, `page.route.GoTo`,
 `page.route.Redirect` and the browser history use them. A path whose last part
 contains a dot, such as `/logo.svg`, never gets a slash. `page.route.path` and
 the route patterns stay slashless. The default is `false`, which redirects a
-trailing slash address to the slashless one. Hash routes ignore the setting.
+trailing slash address to the slashless one. A page server (`web = "ssr"`) sends this redirect
+as `301` in both directions, with the query kept in `Location`, so search engines keep one address;
+a redirect that the page code asks for (`page.route.GoTo`, `Redirect`) stays `302`. Hash routes ignore
+the setting.
+
+## Response headers of a page server
+
+A page server (`web = "ssr"`) reads `public/_headers` when it starts. Each line is `Name: value`; empty lines
+and lines that start with `#` are skipped. These headers are added to every page, static file and 404
+answer (HSTS, a Content-Security-Policy, `X-Frame-Options`, `Referrer-Policy` and so on). The file itself is
+never served. `Server` and `X-Powered-By` name only `Salam`, without the version. A `[web.headers]` table
+in `salam.toml` and a per route override are not there yet.
 
 ## Diagnostics
 

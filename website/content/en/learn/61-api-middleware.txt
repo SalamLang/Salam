@@ -1,0 +1,438 @@
+lesson.part = API projects
+lesson.title = Middleware, auth and the settings every call shares
+lesson.summary = Guard, Before, After and OnError in the middleware folder, wiring them in salam.toml, req.Auth() as T, salam routes, and the built-in behaviour of every call: rate limit, CORS, security headers, request id, access log, body limit, timeout, ETag, compression and the operations routes
+lesson.seo_title = Middleware and auth in Salam API projects: Guard, Before, After, OnError, rate limit, CORS and compression | Lesson
+lesson.description = Middleware in the Salam programming language for API projects (type = "api"): the middleware folder, Guard and req.Auth() as T, Before, After and OnError, the [middleware] table of salam.toml with "-name", salam routes, the errors E361, E365, E366 and E374, and the shared settings: [api.rate_limit], cors, secure_headers, request_id, access_log, body_limit, timeout, etag, [api.compression] and /_health, /_ready and /_metrics.
+lesson.lead = Some work belongs to many calls at once: who is calling, how often they may call, what every answer carries. In an API project this work does not sit in the handlers. It is either a middleware, a small file of the middleware folder that you wire to paths in salam.toml, or a setting that the runtime already applies to every call. This lesson shows both: the four hooks, the order they run in, the checks that stop a guard from being lost, and each built-in behaviour with the request that proves it.
+lesson.body <<
+<h2 id="why">Two kinds of shared work</h2>
+<p>A handler answers one method of one path (see <a href="/learn/api-routes/">the routes lesson</a>). Everything around it falls into two groups:</p>
+<ul>
+<li><strong>Middleware</strong> is code you write: a sign-in check, an audit line, a change to an error answer. One file in <code dir="ltr">middleware/</code> per middleware, and a table in <code dir="ltr">salam.toml</code> says which calls use it. The compiler knows the table, so <code dir="ltr">salam routes</code> can print who reaches what.</li>
+<li><strong>Settings</strong> are behaviour every call shares and that needs no code: CORS, security headers, the request id, the access log, the body limit, the timeout, ETag, compression and the rate limit. They live in <code dir="ltr">[api]</code> and its tables, with safe defaults.</li>
+</ul>
+<p>Every example below is one small project, <code dir="ltr">notes</code>, which was built and called with <code dir="ltr">curl</code>. The output shown is what it printed; only the <code dir="ltr">Server</code>, <code dir="ltr">X-Powered-By</code> and <code dir="ltr">Connection</code> header lines are left out. The project has <code dir="ltr">type = "api"</code>, a <code dir="ltr">main.salam</code> with a <code dir="ltr">Start</code> func, and these files (the other lessons of this part explain <code dir="ltr">inputs/</code>, <code dir="ltr">outputs/</code> and <code dir="ltr">services/</code>):</p>
+<pre class="code" dir="ltr"><code>notes/
+  salam.toml
+  main.salam
+  models/session.salam
+  inputs/notes.salam
+  outputs/notes.salam
+  middleware/auth.salam
+  middleware/admin_only.salam
+  middleware/require_client.salam
+  middleware/audit.salam
+  middleware/errors.salam
+  routes/notes/index.salam
+  routes/admin/stats.salam
+  routes/report.salam
+  routes/slow.salam
+  services/sessions.salam</code></pre>
+
+<h2 id="files">The middleware folder</h2>
+<p>A middleware file is named after the middleware: <code dir="ltr">middleware/auth.salam</code> is <code dir="ltr">auth</code> in the table. It may define up to four <code dir="ltr">pub</code> funcs, each with a fixed name and signature, plus private helpers (a func without <code dir="ltr">pub</code>). Nothing else is allowed in the file.</p>
+<div class="table-wrap"><table>
+<tr><th>func</th><th>signature</th><th>runs</th></tr>
+<tr><td><code dir="ltr">Guard</code></td><td><code dir="ltr">Guard(req: Request): T throw</code></td><td>before the handler; returns who is calling, as a value of type <code dir="ltr">T</code>, or throws to refuse</td></tr>
+<tr><td><code dir="ltr">Before</code></td><td><code dir="ltr">Before(req: Request)</code> (may be marked <code dir="ltr">throw</code>)</td><td>before the handler and after the guards; throws to stop the call</td></tr>
+<tr><td><code dir="ltr">After</code></td><td><code dir="ltr">After(req: Request, res &amp;: Response)</code></td><td>after the handler, and also after an error; may set headers</td></tr>
+<tr><td><code dir="ltr">OnError</code></td><td><code dir="ltr">OnError(req: Request, p &amp;: Problem)</code></td><td>when the answer is an error; may change it or add keys</td></tr>
+</table></div>
+<p>A file may define any of the four. A file that defines <code dir="ltr">Before</code> and <code dir="ltr">After</code> together is normal (a timer, for example). The first parameter must be <code dir="ltr">req: Request</code>; a hook that has another shape is error E361 (see the checks below). A parameter you do not use must start with <code dir="ltr">_</code>, as in <code dir="ltr">_req</code>, or the compiler reports it as unused (E062).</p>
+
+<h2 id="guard">Guard: who is calling</h2>
+<p>A guard reads the request and returns a value that describes the caller, or throws. It is where authentication lives. Here the session type is a plain struct of <code dir="ltr">models/</code>, and the guard turns the <code dir="ltr">Authorization</code> header into one:</p>
+<pre class="code" dir="ltr"><code>pub struct Session:
+    pub user: str
+    pub admin: bool = false
+end
+
+pub struct Admin:
+    pub user: str
+end</code></pre>
+<pre class="code" dir="ltr"><code>pub func Guard(req: Request): Session throw:
+    ret try services.SessionFromToken(req.Header("Authorization"))
+end</code></pre>
+<pre class="code" dir="ltr"><code>pub func SessionFromToken(header: str): Session throw:
+    if header == "Bearer ada":
+        ret Session { user = "ada" }
+    end
+    if header == "Bearer root":
+        ret Session { user = "root", admin = true }
+    end
+    throw api.Fail(401, "unauthorized")
+end</code></pre>
+<p>The first file is <code dir="ltr">middleware/auth.salam</code>, the second <code dir="ltr">services/sessions.salam</code>. (A real project verifies a signed token there, as the <code dir="ltr">authapi</code> test project of the compiler does with <code dir="ltr">jwt</code>; two fixed tokens keep this lesson short.) A handler that comes after the guard in the chain reads the result with <code dir="ltr">req.Auth() as Session</code>:</p>
+<pre class="code" dir="ltr"><code>pub func Post(req: Request): NoteView throw:
+    args := try req.Input() as NewNote
+    me := req.Auth() as Session
+    req.SetStatus(201)
+    ret NoteView { id = 2, text = args.text, by = me.user }
+end</code></pre>
+<p>The type after <code dir="ltr">as</code> is the key: <code dir="ltr">req.Auth() as Session</code> returns what the guard that returns <code dir="ltr">Session</code> produced. A guard with no <code dir="ltr">throw</code> mark cannot refuse a call. A guard may also call <code dir="ltr">req.SetLang(lang)</code> to answer in the language of the signed-in user.</p>
+<p>When a guard throws, the handler does not run. A thrown <code dir="ltr">api.Fail(401, "unauthorized")</code> becomes the error answer with that status. A guard that throws any other error answers 401, or 403 for a permission error, as the status table of <a href="/learn/api-errors/">the errors lesson</a> says. Called without a token:</p>
+<pre class="code" dir="ltr"><code>$ curl -si -X POST -H 'Content-Type: application/json' -d '{"text":"x"}' localhost:PORT/notes
+HTTP/1.1 401 Unauthorized
+Content-Length: 171
+Content-Type: application/json
+X-Request-Id: 8ade71ea-2
+Content-Language: en
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+Referrer-Policy: no-referrer
+Vary: Accept-Encoding
+
+{"error":{"status":401,"code":"unauthorized","lang":"en","message":"Sign in to continue","request_id":"8ade71ea-2","help":"https://notes.example.com/errors/unauthorized"}}</code></pre>
+<p>The <code dir="ltr">help</code> key comes from the <code dir="ltr">OnError</code> middleware shown below.</p>
+
+<h2 id="chain">A guard that builds on an earlier one</h2>
+<p>A second guard may read what an earlier guard of the same chain returned. <code dir="ltr">admin_only</code> reads the <code dir="ltr">Session</code> of <code dir="ltr">auth</code> and returns an <code dir="ltr">Admin</code>:</p>
+<pre class="code" dir="ltr"><code>pub func Guard(req: Request): Admin throw:
+    s := req.Auth() as Session
+    if not s.admin:
+        throw api.Fail(403, "forbidden")
+    end
+    ret Admin { user = s.user }
+end</code></pre>
+<p>A handler or an <code dir="ltr">After</code> later in the chain reads it with <code dir="ltr">req.Auth() as Admin</code>. Each guard keeps its own value under its own type, so the chain <code dir="ltr">auth, admin_only</code> gives the handler both a <code dir="ltr">Session</code> and an <code dir="ltr">Admin</code>. The compiler checks that the guard you read from exists earlier in the chain (E366, below), so the order in <code dir="ltr">salam.toml</code> is part of the program.</p>
+
+<h2 id="before-after">Before, After and OnError</h2>
+<p><code dir="ltr">Before</code> runs after the guards and before the handler. It returns nothing; it either lets the call go on or throws to stop it:</p>
+<pre class="code" dir="ltr"><code>pub func Before(req: Request) throw:
+    if req.Header("X-Client") == "":
+        throw api.Fail(400, "invalid_request")
+    end
+end</code></pre>
+<p><code dir="ltr">After</code> runs when the handler is done. It gets the <code dir="ltr">Response</code> by reference, can read the status with <code dir="ltr">res.Status()</code> and set headers with <code dir="ltr">res.SetHeader(name, value)</code>. It also runs after an error answer, and then a guard that never ran has left its type empty, so check the status first:</p>
+<pre class="code" dir="ltr"><code>pub func After(req: Request, res &amp;: Response):
+    admin := req.Auth() as Admin
+    if res.Status() == 200:
+        res.SetHeader("X-Audited-By", admin.user)
+    end
+end</code></pre>
+<p>Without the <code dir="ltr">if</code>, a user who is signed in but not an admin gets a 403 and the header <code dir="ltr">X-Audited-By</code> with an empty value, because <code dir="ltr">admin_only</code> threw before it produced an <code dir="ltr">Admin</code>. This is what a call as <code dir="ltr">ada</code> and as <code dir="ltr">root</code> shows with the code above:</p>
+<pre class="code" dir="ltr"><code>$ curl -si -H 'Authorization: Bearer ada' localhost:PORT/admin/stats | head -1
+HTTP/1.1 403 Forbidden
+$ curl -si -H 'Authorization: Bearer root' localhost:PORT/admin/stats
+HTTP/1.1 200 OK
+Content-Length: 11
+Content-Type: application/json
+X-Request-Id: 8ade71ea-5
+Content-Language: en
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+Referrer-Policy: no-referrer
+ETag: W/"b-3dd3f65a02ab6570"
+Vary: Accept-Encoding
+X-Audited-By: root
+
+{"notes":2}</code></pre>
+<p><code dir="ltr">OnError</code> runs for every error answer of the calls it is wired to, before the answer is written. It receives the answer as a <code dir="ltr">Problem</code> with <code dir="ltr">status</code>, <code dir="ltr">code</code>, <code dir="ltr">message</code>, <code dir="ltr">lang</code>, <code dir="ltr">request_id</code> and <code dir="ltr">fields</code>. It may change any of them, and <code dir="ltr">p.Set(name, value)</code> adds a string key next to <code dir="ltr">code</code> and <code dir="ltr">message</code>:</p>
+<pre class="code" dir="ltr"><code>pub func OnError(_req: Request, p &amp;: Problem):
+    p.Set("help", "https://notes.example.com/errors/" + p.code)
+end</code></pre>
+<p>That is where the <code dir="ltr">help</code> key of the 401 above comes from. Wired to <code dir="ltr">"/admin"</code> only, it would change only the errors under <code dir="ltr">/admin</code>. The built-in errors of the runtime (a 429 from the rate limit, a 413 from the body limit, a 415) go through it as well.</p>
+
+<h2 id="wiring">Wiring: the middleware table</h2>
+<p>Which calls use which middleware is written once, in <code dir="ltr">salam.toml</code>. A file of <code dir="ltr">middleware/</code> that no key mentions never runs.</p>
+<pre class="code" dir="ltr"><code>[middleware]
+"*" = ["rate_limit", "errors"]
+"/notes" = ["auth"]
+"GET /notes" = ["-auth"]
+"POST /notes" = ["require_client"]
+"/admin" = ["auth", "admin_only", "audit"]</code></pre>
+<ul>
+<li><strong>Keys.</strong> <code dir="ltr">"*"</code> is every call. <code dir="ltr">"/admin"</code> is that path and every path below it. <code dir="ltr">"POST /notes"</code> is one method of one path. A key may name a route with its parameters, written <code dir="ltr">"/users/:id"</code> or <code dir="ltr">"/users/[id]"</code> (<code dir="ltr">salam routes</code> prints the first form). <code dir="ltr">"rpc:Users"</code> is a service of <code dir="ltr">rpc/</code> and <code dir="ltr">"rpc:Users.DeleteUser"</code> one of its methods.</li>
+<li><strong>Lists add up</strong> from the most general key to the most specific, in the order written. <code dir="ltr">POST /notes</code> gets <code dir="ltr">rate_limit</code> and <code dir="ltr">errors</code> from <code dir="ltr">"*"</code>, <code dir="ltr">auth</code> from <code dir="ltr">"/notes"</code> and <code dir="ltr">require_client</code> from its own key.</li>
+<li><strong>A name that starts with <code dir="ltr">-</code> removes</strong> one that a more general key added. <code dir="ltr">"GET /notes" = ["-auth"]</code> makes the list of notes public under a protected <code dir="ltr">/notes</code>.</li>
+<li><code dir="ltr">rate_limit</code> is built in: it has no file and is configured in <code dir="ltr">[api.rate_limit]</code> (see below). A project file may not use that name.</li>
+</ul>
+<p>The order of one call is fixed: first the <strong>guards</strong> of the chain, then the <strong>Before</strong> funcs, then the handler, then the <strong>After</strong> funcs in the reverse order; the <strong>OnError</strong> funcs run in the order of the chain if the answer is an error. A small project (<code dir="ltr">order</code>) with <code dir="ltr">"*" = ["first", "gate", "second"]</code>, where <code dir="ltr">first</code> and <code dir="ltr">second</code> each have a <code dir="ltr">Before</code> and an <code dir="ltr">After</code> and <code dir="ltr">gate</code> has a <code dir="ltr">Guard</code>, printed this for one call to <code dir="ltr">/ping</code>:</p>
+<pre class="code" dir="ltr"><code>gate: guard
+first: before
+second: before
+handler
+second: after
+first: after</code></pre>
+<p>The guard ran first although <code dir="ltr">gate</code> is second in the list, because all guards come before all <code dir="ltr">Before</code> funcs.</p>
+
+<h2 id="routes">salam routes: who can reach what</h2>
+<p><code dir="ltr">salam routes</code> prints every call with its input, its output and its chain. It is the table to read in a review or an audit, and it runs without building:</p>
+<pre class="code" dir="ltr"><code>$ salam routes
+GET    /admin/stats    -       -> Stats      rate_limit, errors, auth, admin_only, audit
+GET    /notes          -       -> NoteView   rate_limit, errors
+POST   /notes          NewNote -> NoteView   rate_limit, errors, auth, require_client
+GET    /report         -       -> Report     rate_limit, errors
+GET    /slow           -       -> Report     rate_limit, errors</code></pre>
+<p>Read the chain left to right as the order the guards and the <code dir="ltr">Before</code> funcs run in. <code dir="ltr">GET /notes</code> has no <code dir="ltr">auth</code> because of the <code dir="ltr">-auth</code> key. A service of <code dir="ltr">rpc/</code> is listed with the word <code dir="ltr">rpc</code> in the method column and the same chain (the test project <code dir="ltr">rpc</code> of the compiler has <code dir="ltr">"rpc:Users" = ["auth"]</code> and <code dir="ltr">"rpc:Users.Ping" = ["-auth"]</code>, and its table shows <code dir="ltr">Users.Ping</code> with no <code dir="ltr">auth</code>). The files of <code dir="ltr">public/</code> go through the same table: <code dir="ltr">"*"</code> covers them, a key such as <code dir="ltr">"/private"</code> covers one folder, and <code dir="ltr">salam routes</code> lists them as <code dir="ltr">GET /files/:id/*  -> public/</code> with their chain.</p>
+
+<h2 id="checks">What the compiler checks</h2>
+<p>A guard that silently stops guarding is the worst bug of an API, so the table is checked against the files and the routes. All of these are errors; each output below was printed by <code dir="ltr">salam check .</code> on a copy of the project with one change.</p>
+<p><strong>E374</strong>: a name in <code dir="ltr">[middleware]</code> with no file and no built-in of that name.</p>
+<pre class="code" dir="ltr"><code>[middleware]
+"/notes" = ["auth", "logger"]</code></pre>
+<pre class="code" dir="ltr"><code>error[E374]: middleware 'logger' does not exist
+ --> ./salam.toml:10:1
+   |
+10 | "/notes" = ["auth", "logger"]
+   | ^
+   |
+   = help: add middleware/logger.salam, or use a built-in: rate_limit</code></pre>
+<p><strong>E374</strong> again: a key that matches no route and no service. A renamed route cannot lose its guard without a word.</p>
+<pre class="code" dir="ltr"><code>error[E374]: 'GET /nowhere' in [middleware] matches no route or service
+ --> ./salam.toml:11:1
+   |
+11 | "GET /nowhere" = ["audit"]
+   | ^
+   |
+   = help: fix the key or remove it; a renamed route keeps its middleware only when the key follows it</code></pre>
+<p><strong>E374</strong> a third time: a file named like a built-in, here <code dir="ltr">middleware/rate_limit.salam</code>.</p>
+<pre class="code" dir="ltr"><code>error[E374]: middleware/rate_limit.salam uses the name of a built-in middleware
+ --> middleware/rate_limit.salam:1:1
+  |
+1 | pub func Guard(req: Request): Session throw:
+  | ^
+  |
+  = help: rename the file; rate_limit is set in [api.rate_limit] of salam.toml</code></pre>
+<p><strong>E365</strong>: a public func other than the four hooks in a middleware file. Shared code belongs in <code dir="ltr">services/</code> or <code dir="ltr">lib/</code>.</p>
+<pre class="code" dir="ltr"><code>pub func Report():
+    println "report"
+end</code></pre>
+<pre class="code" dir="ltr"><code>error[E365]: a middleware may define only Guard, Before, After and OnError; move 'Report'
+ --> middleware/audit.salam:8:5
+  |
+8 | pub func Report():
+  |     ^
+  |
+  = help: put shared code in services/ or lib/; a private helper func without 'pub' may stay</code></pre>
+<p><strong>E366</strong>: <code dir="ltr">req.Auth() as T</code> with no guard returning <code dir="ltr">T</code> earlier in the chain. It is raised in a handler (when the <code dir="ltr">"/notes" = ["auth"]</code> key is removed, so <code dir="ltr">POST /notes</code> has no guard) and in a guard that reads a type no earlier guard returns (when <code dir="ltr">"/admin"</code> lists <code dir="ltr">admin_only</code> without <code dir="ltr">auth</code>):</p>
+<pre class="code" dir="ltr"><code>error[E366]: req.Auth() as Session needs a Guard in this chain that returns Session
+ --> routes/notes/index.salam:7:11
+  |
+7 |     me := req.Auth() as Session
+  |           ^
+  |
+  = help: wire a middleware whose Guard returns Session before it, in [middleware] of salam.toml</code></pre>
+<pre class="code" dir="ltr"><code>error[E366]: req.Auth() as Session needs a Guard in this chain that returns Session
+ --> middleware/admin_only.salam:2:10
+  |
+2 |     s := req.Auth() as Session
+  |          ^
+  |
+  = help: wire a middleware whose Guard returns Session before it, in [middleware] of salam.toml</code></pre>
+<p><strong>E361</strong>: a hook with the wrong signature. A guard without <code dir="ltr">req</code> prints (an E366 may follow, because the guard no longer counts):</p>
+<pre class="code" dir="ltr"><code>error[E361]: a Guard takes one parameter, req: Request, and returns who is calling
+ --> middleware/auth.salam:1:5
+  |
+1 | pub func Guard(): Session throw:
+  |     ^
+  |
+  = help: a middleware hook has a fixed signature; see the middleware section of docs/design/API_SHAPE.md</code></pre>
+<p>The other three hooks have their own text: <code dir="ltr">a Before takes one parameter, req: Request</code>, <code dir="ltr">an After takes req: Request and res &amp;: Response</code> and <code dir="ltr">an OnError takes req: Request and p &amp;: Problem</code>.</p>
+
+<h2 id="settings">Settings instead of middleware</h2>
+<p>The behaviour that every call shares is a setting, not a middleware. The runtime applies it to routes, to the files of <code dir="ltr">public/</code> and to calls of <code dir="ltr">rpc/</code> alike. This is the part of <code dir="ltr">salam.toml</code> the next sections use, with the values of the <code dir="ltr">notes</code> project:</p>
+<pre class="code" dir="ltr"><code>[api]
+cors = ["https://notes.example.com"]
+body_limit = "1kb"
+timeout = "1s"
+access_log = true
+
+[api.rate_limit]
+requests = 100
+per = "1m"
+
+[api.compression]
+min_size = "1kb"
+skip = ["/slow"]
+
+[api.ops]
+metrics = "/_metrics"</code></pre>
+<p>The defaults are the safe ones. A project that writes nothing gets: CORS closed, security headers on, request ids on, the access log on, a 1 MB body limit, a 10 MB upload limit, a 30 second timeout, ETags on, compression on, 60 calls per minute per client, and <code dir="ltr">/_health</code>, <code dir="ltr">/_ready</code> and <code dir="ltr">/_docs</code> served. Each of <code dir="ltr">access_log</code>, <code dir="ltr">secure_headers</code>, <code dir="ltr">request_id</code> and <code dir="ltr">etag</code> can be set to <code dir="ltr">false</code>, and <code dir="ltr">compression.enabled = false</code> turns compression off; each one was tried in a build of <code dir="ltr">notes</code> and the header, the log line or the encoding was gone.</p>
+<div class="table-wrap"><table>
+<tr><th>setting</th><th>default</th><th>effect</th></tr>
+<tr><td><code dir="ltr">cors</code></td><td><code dir="ltr">[]</code></td><td>origins that may call from a browser; empty keeps CORS closed</td></tr>
+<tr><td><code dir="ltr">secure_headers</code></td><td><code dir="ltr">true</code></td><td>three safety headers on every answer</td></tr>
+<tr><td><code dir="ltr">request_id</code></td><td><code dir="ltr">true</code></td><td>an id per call, sent as <code dir="ltr">X-Request-Id</code></td></tr>
+<tr><td><code dir="ltr">access_log</code></td><td><code dir="ltr">true</code></td><td>one log line per call</td></tr>
+<tr><td><code dir="ltr">body_limit</code></td><td><code dir="ltr">"1mb"</code></td><td>largest request body; above it is 413</td></tr>
+<tr><td><code dir="ltr">upload_limit</code></td><td><code dir="ltr">"10mb"</code></td><td>largest file of a multipart upload</td></tr>
+<tr><td><code dir="ltr">timeout</code></td><td><code dir="ltr">"30s"</code></td><td>deadline of a call; after it the answer is 504</td></tr>
+<tr><td><code dir="ltr">etag</code></td><td><code dir="ltr">true</code></td><td>weak ETag on GET answers, 304 for a match</td></tr>
+<tr><td><code dir="ltr">[api.rate_limit]</code></td><td><code dir="ltr">60</code> per <code dir="ltr">"1m"</code>, <code dir="ltr">by = "client"</code></td><td>429 above the limit</td></tr>
+<tr><td><code dir="ltr">[api.compression]</code></td><td>on, <code dir="ltr">min_size = "1kb"</code></td><td>Brotli, Zstandard or gzip by <code dir="ltr">Accept-Encoding</code></td></tr>
+<tr><td><code dir="ltr">[api.ops]</code></td><td><code dir="ltr">/_health</code>, <code dir="ltr">/_ready</code>, no metrics</td><td>paths of the operations routes</td></tr>
+</table></div>
+
+<h2 id="rate-limit">Rate limit</h2>
+<p><code dir="ltr">rate_limit</code> is the one built-in middleware. Name it in <code dir="ltr">[middleware]</code> where you want it (the starter project of <code dir="ltr">salam init --type=api</code> has <code dir="ltr">"*" = ["rate_limit"]</code>) and set the numbers in its table:</p>
+<pre class="code" dir="ltr"><code>[api.rate_limit]
+requests = 5
+per = "1m"
+by = "client"</code></pre>
+<p><code dir="ltr">requests</code> is the number of calls one key may make in one window of length <code dir="ltr">per</code> (<code dir="ltr">"30s"</code>, <code dir="ltr">"1m"</code>). The windows are fixed: they are cut from the clock, not from the first call. <code dir="ltr">by = "client"</code> counts per client address; <code dir="ltr">by = "user"</code> counts per <code dir="ltr">Authorization</code> value and falls back to the address when the header is missing. A value of <code dir="ltr">requests = 0</code> turns the check off. With the limit at 5, seven calls to <code dir="ltr">GET /notes</code> in a row answered:</p>
+<pre class="code" dir="ltr"><code>200
+200
+200
+200
+200
+429
+429</code></pre>
+<pre class="code" dir="ltr"><code>$ curl -si localhost:PORT/notes
+HTTP/1.1 429 Too Many Requests
+Content-Length: 196
+Content-Type: application/json
+X-Request-Id: 8ae0b68f-c
+Retry-After: 4
+Content-Language: en
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+Referrer-Policy: no-referrer
+Vary: Accept-Encoding
+
+{"error":{"status":429,"code":"too_many_requests","lang":"en","message":"Too many requests; try again later","request_id":"8ae0b68f-c","help":"https://notes.example.com/errors/too_many_requests"}}</code></pre>
+<p><code dir="ltr">Retry-After</code> is the number of seconds until the window ends. The counts are kept in memory of one process: with several copies of a server behind a balancer, each counts for itself. The operations routes (below) are not counted.</p>
+
+<h2 id="cors">CORS</h2>
+<p>CORS is closed by default: no answer carries <code dir="ltr">Access-Control-Allow-Origin</code>. List the origins that may call from a browser, or <code dir="ltr">"*"</code> for any:</p>
+<pre class="code" dir="ltr"><code>[api]
+cors = ["https://notes.example.com"]</code></pre>
+<pre class="code" dir="ltr"><code>$ curl -si -H 'Origin: https://notes.example.com' localhost:PORT/notes | grep -i "access-control\|vary\|HTTP"
+HTTP/1.1 200 OK
+Access-Control-Allow-Origin: https://notes.example.com
+Vary: Origin, Accept-Encoding
+$ curl -si -H 'Origin: https://evil.example.com' localhost:PORT/notes | grep -i "access-control\|vary\|HTTP"
+HTTP/1.1 200 OK
+Vary: Accept-Encoding</code></pre>
+<p>A listed origin is echoed back with <code dir="ltr">Vary: Origin</code>; any other origin gets nothing, and the browser refuses the answer. An <code dir="ltr">OPTIONS</code> request to a path answers 204 with an <code dir="ltr">Allow</code> header that lists the methods of the path (<code dir="ltr">Allow: GET, HEAD, POST, OPTIONS</code> for <code dir="ltr">/notes</code>), and a method the path does not have answers 405 with the same header.</p>
+
+<h2 id="headers">Security headers and the request id</h2>
+<p>With <code dir="ltr">secure_headers = true</code> (the default) every answer that the runtime writes carries three headers, which you can see in every output of this lesson:</p>
+<div class="table-wrap"><table>
+<tr><th>header</th><th>value</th></tr>
+<tr><td><code dir="ltr">X-Content-Type-Options</code></td><td><code dir="ltr">nosniff</code></td></tr>
+<tr><td><code dir="ltr">X-Frame-Options</code></td><td><code dir="ltr">DENY</code></td></tr>
+<tr><td><code dir="ltr">Referrer-Policy</code></td><td><code dir="ltr">no-referrer</code></td></tr>
+</table></div>
+<p>Set <code dir="ltr">secure_headers = false</code> only when a proxy in front adds its own. <code dir="ltr">request_id = true</code> gives every call an id that is sent back as <code dir="ltr">X-Request-Id</code>, written into error answers as <code dir="ltr">request_id</code> and into the access log, and read by a handler with <code dir="ltr">req.Id()</code>. A client may send its own id, and the server keeps it when it has 1 to 64 characters from letters, digits, <code dir="ltr">-</code>, <code dir="ltr">.</code> and <code dir="ltr">_</code>; any other value is replaced by a generated one (a per-process prefix and a counter, such as <code dir="ltr">8ade71ea-2</code>). So one id can follow a call through a proxy, this server and the logs.</p>
+
+<h2 id="access-log">Access log</h2>
+<p><code dir="ltr">access_log = true</code> (the default) writes one line per call through <code dir="ltr">std/log</code>: method, path, status, milliseconds, id and language. This is the log of the calls above, including the one that timed out:</p>
+<pre class="code" dir="ltr"><code>2026-12-18 20:36:03 [INFO] api method=GET path=/notes status=200 ms=0 id=8ade71ea-1 lang=en
+2026-12-18 20:36:03 [INFO] api method=POST path=/notes status=401 ms=0 id=8ade71ea-2 lang=en
+2026-12-18 20:36:03 [INFO] api method=POST path=/notes status=201 ms=0 id=8ade71ea-3 lang=en
+2026-12-18 20:40:40 [INFO] api method=GET path=/slow status=504 ms=1500 id=8ae2a4e3-7 lang=en</code></pre>
+<p>A server that handles many calls should call <code dir="ltr">log.StartAsync</code> in <code dir="ltr">Start</code> so the write stays off the call. A call of <code dir="ltr">rpc/</code> is logged with <code dir="ltr">method=RPC</code>, the method name and the protocol.</p>
+
+<h2 id="limits">Body limit and timeout</h2>
+<p><code dir="ltr">body_limit</code> caps the request body that <code dir="ltr">req.Input()</code> reads; a larger body is answered 413 <code dir="ltr">body_too_large</code> and the handler never sees it. The cap counts the decoded size, so a small compressed body cannot grow past it. Sizes are strings: <code dir="ltr">"512kb"</code>, <code dir="ltr">"1mb"</code>. With <code dir="ltr">body_limit = "1kb"</code>, a 2000 byte text in <code dir="ltr">POST /notes</code> answers:</p>
+<pre class="code" dir="ltr"><code>HTTP/1.1 413 Content Too Large
+Content-Length: 185
+Content-Type: application/json
+X-Request-Id: 8ae0b68f-2
+Content-Language: en
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+Referrer-Policy: no-referrer
+Vary: Accept-Encoding
+
+{"error":{"status":413,"code":"body_too_large","lang":"en","message":"The request body is too large","request_id":"8ae0b68f-2","help":"https://notes.example.com/errors/body_too_large"}}</code></pre>
+<p>A body of the wrong type is 415 <code dir="ltr">unsupported_media_type</code>. File uploads have their own cap, <code dir="ltr">upload_limit</code>, which is added to <code dir="ltr">body_limit</code> for a multipart body (see <a href="/learn/api-protocols/">the protocols lesson</a>).</p>
+<p><code dir="ltr">timeout</code> gives each call a deadline. The handler is not killed: a running handler cannot be interrupted. Instead <code dir="ltr">req.Context()</code> is cancelled at the deadline so a long database query or client call can stop, and the answer becomes 504 <code dir="ltr">timeout</code> as soon as the handler reads, sends or returns after the deadline. An error thrown after the deadline keeps its own status. The route below sleeps 1500 ms under <code dir="ltr">timeout = "1s"</code>:</p>
+<pre class="code" dir="ltr"><code>import sync
+
+pub func Get(req: Request): Report:
+    sync.SleepMs(1500)
+    ret Report { text = req.Id() }
+end</code></pre>
+<pre class="code" dir="ltr"><code>$ curl -si localhost:PORT/slow
+HTTP/1.1 504 Gateway Timeout
+Content-Length: 117
+Content-Type: application/json
+X-Request-Id: 8ae2a4e3-7
+Content-Language: en
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+Referrer-Policy: no-referrer
+
+{"error":{"status":504,"code":"timeout","lang":"en","message":"The request took too long","request_id":"8ae2a4e3-7"}}</code></pre>
+<p>The 504 took 1500 ms in the log above, since the handler had to finish first. Hand the context to the work you can stop (<code dir="ltr">req.Context()</code> is a <code dir="ltr">ctx.Context</code>) to make the answer come near the deadline.</p>
+
+<h2 id="compression">ETag and compression</h2>
+<p>With <code dir="ltr">etag = true</code> every 200 answer to GET or HEAD gets a weak <code dir="ltr">ETag</code> of the encoded body, and a request whose <code dir="ltr">If-None-Match</code> matches (a list, <code dir="ltr">*</code> and <code dir="ltr">W/</code> tags are understood) gets 304 and no body. Using <code dir="ltr">GET /report</code>, which returns a text of 2000 bytes:</p>
+<pre class="code" dir="ltr"><code>pub func Get(_req: Request): Report:
+    ret Report { text = "note ".Repeat(400) }
+end</code></pre>
+<pre class="code" dir="ltr"><code>$ curl -si -H 'If-None-Match: W/"7db-1567e80ee3f3742f"' localhost:PORT/report | head -3
+HTTP/1.1 304 Not Modified
+Content-Length: 0
+Connection: keep-alive</code></pre>
+<p>Compression is on by default. The server picks the encoding from the <code dir="ltr">Accept-Encoding</code> header and its q values; when the client accepts several equally, the order of <code dir="ltr">encodings</code> decides (<code dir="ltr">br</code>, then <code dir="ltr">zstd</code>, then <code dir="ltr">gzip</code>). An answer carries <code dir="ltr">Vary: Accept-Encoding</code>. Only answers worth it are compressed: at least <code dir="ltr">min_size</code> bytes, of a compressible type (JSON, text, XML; MessagePack and protobuf are sent as they are), and not already encoded. Error answers are compressed too. The 2011 byte answer of <code dir="ltr">/report</code>, asked in four ways:</p>
+<div class="table-wrap"><table>
+<tr><th>Accept-Encoding</th><th>Content-Encoding</th><th>Content-Length</th></tr>
+<tr><td>(none)</td><td>(none)</td><td>2011</td></tr>
+<tr><td><code dir="ltr">gzip</code></td><td><code dir="ltr">gzip</code></td><td>50</td></tr>
+<tr><td><code dir="ltr">br, gzip</code></td><td><code dir="ltr">br</code></td><td>30</td></tr>
+<tr><td><code dir="ltr">zstd</code></td><td><code dir="ltr">zstd</code></td><td>37</td></tr>
+</table></div>
+<p>The text is very repetitive, so the sizes are far smaller than real data would give. Settings of the table:</p>
+<pre class="code" dir="ltr"><code>[api.compression]
+encodings = ["br", "gzip"]
+min_size = "1kb"
+skip = ["/report", "/exports/*"]</code></pre>
+<ul>
+<li><code dir="ltr">encodings</code> is the offer, in order of preference, from <code dir="ltr">br</code>, <code dir="ltr">zstd</code> and <code dir="ltr">gzip</code>. Empty means all three. <code dir="ltr">enabled = false</code> turns compression off: the same call with <code dir="ltr">Accept-Encoding: br</code> then got the plain 2011 bytes.</li>
+<li><code dir="ltr">skip</code> lists paths that never compress: a path matches exactly, or as a prefix when it ends with <code dir="ltr">*</code>. With <code dir="ltr">skip = ["/report"]</code> the same call with <code dir="ltr">Accept-Encoding: br</code> got the plain 2011 bytes. An answer that holds a secret and also repeats what the client sent can leak the secret through its compressed size (the BREACH attack), so such a route belongs in <code dir="ltr">skip</code>.</li>
+<li>A request body sent with <code dir="ltr">Content-Encoding: gzip</code>, <code dir="ltr">br</code> or <code dir="ltr">zstd</code> is decoded before <code dir="ltr">req.Input()</code>. A gzip body <code dir="ltr">{"text":"zipped"}</code> to <code dir="ltr">POST /notes</code> answered 201 with <code dir="ltr">{"id":2,"text":"zipped","by":"ada"}</code>; an unknown encoding (<code dir="ltr">rot13</code>) answered 415.</li>
+<li>The files of <code dir="ltr">public/</code> get <code dir="ltr">.br</code>, <code dir="ltr">.zst</code> and <code dir="ltr">.gz</code> copies at <code dir="ltr">salam build</code> time and are served from them.</li>
+</ul>
+
+<h2 id="ops">Health, readiness and metrics</h2>
+<p>Three routes answer without a file in <code dir="ltr">routes/</code>, outside the <code dir="ltr">prefix</code>, and they do not go through the middleware table or the rate limit:</p>
+<div class="table-wrap"><table>
+<tr><th>path</th><th>answers</th></tr>
+<tr><td><code dir="ltr">/_health</code></td><td>200 <code dir="ltr">{"status":"ok"}</code> while the process runs</td></tr>
+<tr><td><code dir="ltr">/_ready</code></td><td>200 <code dir="ltr">{"status":"ready"}</code> when <code dir="ltr">Ready()</code> of <code dir="ltr">main.salam</code> is true (or it has none), else 503</td></tr>
+<tr><td><code dir="ltr">/_metrics</code></td><td>Prometheus text; off unless <code dir="ltr">[api.ops] metrics</code> names a path</td></tr>
+</table></div>
+<pre class="code" dir="ltr"><code>[api.ops]
+health = "/_health"
+ready = "/_ready"
+metrics = "/_metrics"</code></pre>
+<p>Give a path an empty string to leave the route out. <code dir="ltr">/_ready</code> is for a load balancer or an orchestrator: it should say "not yet" while the database is still opening (the layers lesson shows <code dir="ltr">Ready</code>). The documents route <code dir="ltr">/_docs</code> is set by <code dir="ltr">[api] docs</code> (<code dir="ltr">""</code> turns it off). The metrics are counted per method, route pattern (<code dir="ltr">unmatched</code> for none) and status:</p>
+<pre class="code" dir="ltr"><code>$ curl -s localhost:PORT/_metrics | head -5
+# HELP api_requests_total Calls answered, by method, route and status.
+# TYPE api_requests_total counter
+api_requests_total{method="GET",route="/report",status="200"} 5
+api_requests_total{method="GET",route="/report",status="429"} 1
+api_requests_total{method="GET",route="/slow",status="429"} 1</code></pre>
+<p>The other series are <code dir="ltr">api_errors_total</code> (status 500 and above) and <code dir="ltr">api_request_duration_seconds</code>, a histogram with buckets from 5 ms to 10 s.</p>
+
+<h2 id="mistakes">Common mistakes</h2>
+<ul>
+<li><strong>Writing the guard and forgetting the key.</strong> A file in <code dir="ltr">middleware/</code> with no key in <code dir="ltr">[middleware]</code> never runs, and nothing warns; <code dir="ltr">salam routes</code> shows the empty chain. Read that table after each change.</li>
+<li><strong>Reading <code dir="ltr">req.Auth()</code> in an <code dir="ltr">After</code> without a status check.</strong> After an error the guard may not have run; the value is empty, not an error.</li>
+<li><strong>Putting shared code in a middleware file.</strong> A public func besides the four hooks is E365. Put it in <code dir="ltr">services/</code>.</li>
+<li><strong>Using a custom code in <code dir="ltr">api.Fail</code> without a message.</strong> A code that is not built in needs a text in <code dir="ltr">locales/</code> (error E371, see <a href="/learn/api-errors/">the errors lesson</a>). The guards above use the built-in codes <code dir="ltr">unauthorized</code>, <code dir="ltr">forbidden</code> and <code dir="ltr">invalid_request</code>.</li>
+<li><strong>Trusting a rate limit across servers.</strong> It counts in memory of one process.</li>
+<li><strong>An unused parameter.</strong> <code dir="ltr">pub func OnError(req: Request, ...)</code> that never reads <code dir="ltr">req</code> is E062; write <code dir="ltr">_req</code>.</li>
+<li><strong>Putting a secret next to user input in a compressed answer.</strong> Add the path to <code dir="ltr">skip</code>.</li>
+</ul>
+
+<h2 id="summary">Summary</h2>
+<div class="table-wrap"><table>
+<tr><th>you want</th><th>use</th></tr>
+<tr><td>to know who is calling</td><td><code dir="ltr">Guard</code> in <code dir="ltr">middleware/NAME.salam</code>, read with <code dir="ltr">req.Auth() as T</code></td></tr>
+<tr><td>to refuse a call early</td><td><code dir="ltr">Before</code> that throws, or a <code dir="ltr">Guard</code></td></tr>
+<tr><td>to add a header to the answer</td><td><code dir="ltr">After</code> with <code dir="ltr">res.SetHeader</code></td></tr>
+<tr><td>to change every error answer</td><td><code dir="ltr">OnError</code> with <code dir="ltr">p.Set</code></td></tr>
+<tr><td>to choose which calls use it</td><td><code dir="ltr">[middleware]</code> keys: <code dir="ltr">"*"</code>, <code dir="ltr">"/path"</code>, <code dir="ltr">"GET /path"</code>, <code dir="ltr">"rpc:Service.Method"</code>, and <code dir="ltr">"-name"</code> to remove</td></tr>
+<tr><td>to see the result</td><td><code dir="ltr">salam routes</code></td></tr>
+<tr><td>to limit the rate</td><td><code dir="ltr">"rate_limit"</code> in the table, <code dir="ltr">[api.rate_limit]</code> for the numbers (429, <code dir="ltr">Retry-After</code>)</td></tr>
+<tr><td>to allow a browser origin</td><td><code dir="ltr">cors = [...]</code></td></tr>
+<tr><td>to cap and time calls</td><td><code dir="ltr">body_limit</code> (413), <code dir="ltr">timeout</code> (504, <code dir="ltr">req.Context()</code>)</td></tr>
+<tr><td>to make answers smaller</td><td><code dir="ltr">[api.compression]</code>, <code dir="ltr">etag</code></td></tr>
+<tr><td>to watch the server</td><td><code dir="ltr">access_log</code>, <code dir="ltr">X-Request-Id</code>, <code dir="ltr">/_health</code>, <code dir="ltr">/_ready</code>, <code dir="ltr">/_metrics</code></td></tr>
+</table></div>
+<p>Errors of this lesson: E361 (a hook with the wrong signature), E365 (an extra public func in a middleware file), E366 (<code dir="ltr">req.Auth() as T</code> without a guard that returns <code dir="ltr">T</code>), E374 (an unknown middleware, a key that matches nothing, or a file named like a built-in). The next lesson, <a href="/learn/api-layers/">layers and the project layout</a>, shows where the code behind a guard lives and how the compiler keeps it there.</p>
+>>

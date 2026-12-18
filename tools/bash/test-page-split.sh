@@ -3,8 +3,8 @@
 set -eu
 
 SALAM="${1:-./salam}"
-ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
-SALAM="$(CDPATH= cd -- "$(dirname -- "$SALAM")" && pwd)/$(basename -- "$SALAM")"
+ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)"
+SALAM="$(CDPATH='' cd -- "$(dirname -- "$SALAM")" && pwd)/$(basename -- "$SALAM")"
 export SALAM_STD="${SALAM_STD:-$ROOT/std}"
 
 dir="$(mktemp -d)"

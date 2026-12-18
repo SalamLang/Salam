@@ -115,6 +115,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - `db.Pool` has a lock of its own: `Acquire`, `Release`, `Add`, `DropDead` and `CloseAll` are safe from several threads, and two threads never get the same connection. `AcquireTimeout(p, ms)` waits for a free connection. Part of #5867.
+- The std index lists the MySQL and net.api additions in order again.
 - The route name tests carry their `build` route in git again, so they pass in a fresh checkout.
 
 - The pull request labeler gives `source-code` to `.salam` files too, so a change that only touches the compiler or std is labelled. The labeler workflows stay switched off in the repository settings. Part of #4919.

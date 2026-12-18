@@ -1,0 +1,326 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package files
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import filepath
+    import fs
+    import os.dbus
+
+    const _PORTAL := "org.freedesktop.portal.Desktop"
+    const _PORTAL_PATH := "/org/freedesktop/portal/desktop"
+    const _CHOOSER := "org.freedesktop.portal.FileChooser"
+    const _REQUEST := "org.freedesktop.portal.Request"
+
+    mut _lx_bus := dbus.Bus {}
+    mut _lx_found := -1
+    mut _lx_watch := 0
+    mut _lx_news := false
+    mut _lx_token := 0
+    mut _lx_pick := 0
+    mut _lx_pick_path := ""
+    mut _lx_records := ""
+    mut _lx_store := 0
+    mut _lx_store_path := ""
+    mut _lx_source := ""
+
+    func _lx_live(): bool:
+        if _lx_bus.IsOpen():
+            ret true
+        end
+        try:
+            _lx_bus = try dbus.SessionBus()
+            _lx_bus.timeout_ms = 5000
+            _lx_bus.OnSignal(_REQUEST, "Response", (m: dbus.Message): _lx_response(m) end)
+            ret true
+        catch _e:
+            ret false
+        end
+    end
+
+    func _lx_probe(): bool:
+        if not _lx_live():
+            ret false
+        end
+        try:
+            v := try _lx_bus.GetProperty(_PORTAL, _PORTAL_PATH, _CHOOSER, "version")
+            ret v.IsInteger()
+        catch _e:
+            ret false
+        end
+    end
+
+    func _lx_path(uri: str): str:
+        if not uri.StartsWith("file://"):
+            ret ""
+        end
+        rest := uri.Substr(7, uri.Len() - 7)
+        slash := str.IndexOf(rest, "/")
+        host := rest.Substr(0, slash > 0 ? slash : 0)
+        if slash < 0 or (host != "" and host != "localhost"):
+            ret ""
+        end
+        mut b := str.NewBuilder()
+        mut i := slash
+        until i < rest.Len():
+            c := (rest[i] as u8) as int
+            if c == 37:
+                v := i + 2 < rest.Len() ? conv.ParseHexOr(rest.Substr(i + 1, 2), 0) : 0
+                if v < 32:
+                    str.BufFree(b)
+                    ret ""
+                end
+                str.BufAppendChar(b, v as int)
+                i += 3
+            else:
+                str.BufAppendChar(b, c)
+                i++
+            end
+        end
+        out := str.BufStr(b)
+        str.BufFree(b)
+        ret out
+    end
+
+    func _lx_uris(m: dbus.Message): Vector<str>:
+        mut out := Vector {} as Vector<str>
+        try:
+            results := try m.Arg(1)
+            if results.Has("uris"):
+                mut inner := try results.Get("uris")
+                if inner.Kind() == "v":
+                    inner = try inner.Inner()
+                end
+                each uri in inner.Strings():
+                    out.Push(_lx_path(uri))
+                end
+            end
+        catch _e:
+            out.Clear()
+        end
+        ret out
+    end
+
+    func _lx_code(m: dbus.Message): int:
+        try:
+            ret (try (try m.Arg(0)).Int()) as int
+        catch _e:
+            ret 2
+        end
+    end
+
+    func _lx_take(paths: Vector<str>): bool:
+        mut all := ""
+        repeat paths.Len() in i:
+            p := paths[i]
+            if p == "" or not os.Exists(p) or os.IsDir(p):
+                ret false
+            end
+            record := p + "\x1f" + p + "\x1f" + mime.MimeType(p) + "\x1f" + fs.Size(p)
+            all = i == 0 ? record : all + "\x1e" + record
+        end
+        _lx_records = all
+        ret paths.Len() > 0
+    end
+
+    func _lx_copy(source: str, target: str): bool:
+        old := os.Exists(target)
+        place := old ? os.RealPath(target) : str.Clone(target)
+        if old and place == os.RealPath(source):
+            ret true
+        end
+        part := filepath.Dir(place) + "/.salam-" + os.Pid() + "-" + _lx_token + ".part"
+        if os.Exists(part):
+            ret false
+        end
+        mode := old ? fs.Permissions(place) : -1
+        mut ok := fs.Copy(source, part) == 0
+        if ok and mode >= 0:
+            _m := fs.Chmod(part, mode)
+        end
+        ok = ok and os.Move(part, place) == 0
+        if not ok:
+            _r := os.Remove(part)
+        end
+        ret ok
+    end
+
+    func _lx_response(m: dbus.Message):
+        code := _lx_code(m)
+        if _lx_pick == 1 and m.path == _lx_pick_path:
+            paths := _lx_uris(m)
+            _lx_pick = code == 1 ? 3 : (code == 0 and _lx_take(paths) ? 2 : 5)
+            _lx_news = true
+        else _lx_store == 1 and m.path == _lx_store_path:
+            paths := _lx_uris(m)
+            if code == 1:
+                _lx_store = 3
+            else:
+                good := code == 0 and paths.Len() == 1 and paths[0] != ""
+                _lx_store = good and _lx_copy(_lx_source, paths[0]) ? 2 : 5
+            end
+            _lx_news = true
+        end
+        _lx_follow()
+    end
+
+    func _lx_due(): bool:
+        _lx_news = false
+        try:
+            _n := try _lx_bus.Dispatch(0)
+        catch _e:
+            _lx_bus.Close()
+            if _lx_pick == 1:
+                _lx_pick = 5
+            end
+            if _lx_store == 1:
+                _lx_store = 5
+            end
+            _lx_news = true
+            _lx_follow()
+        end
+        ret _lx_news
+    end
+
+    func _lx_follow():
+        want := _lx_pick == 1 or _lx_store == 1
+        if want and _lx_watch == 0:
+            _lx_watch = device.Watch(100, (): ret _lx_due() end)
+        else not want and _lx_watch != 0:
+            device.Unwatch(_lx_watch)
+            _lx_watch = 0
+        end
+    end
+
+    func _lx_filters(types: str): dbus.Value:
+        mut rules := Vector {} as Vector<dbus.Value>
+        each t in types.Split(","):
+            rules.Push(dbus.StructOf([dbus.Uint32(1 as u32), dbus.String(t)]))
+        end
+        one := dbus.StructOf([dbus.String(types), dbus.Array("(us)", rules)])
+        ret dbus.ArrayOf("(sa(us))", [one])
+    end
+
+    func _lx_ask(member: str, title: str, types: str, multiple: bool, name: str): str:
+        if not _lx_live():
+            ret ""
+        end
+        _lx_token++
+        token := "salam" + _lx_token
+        mut options := dbus.Dict("s", "v")
+        options.Put(dbus.String("handle_token"), dbus.Variant(dbus.String(token)))
+        if multiple:
+            options.Put(dbus.String("multiple"), dbus.Variant(dbus.Bool(true)))
+        end
+        if types != "" and types != "*/*":
+            options.Put(dbus.String("filters"), dbus.Variant(_lx_filters(types)))
+        end
+        if name != "":
+            options.Put(dbus.String("current_name"), dbus.Variant(dbus.String(name)))
+        end
+        sender := str.Replace(_lx_bus.unique_name.Substr(1, _lx_bus.unique_name.Len() - 1), ".", "_")
+        path := _PORTAL_PATH + "/request/" + sender + "/" + token
+        try:
+            try _lx_bus.AddMatch(dbus.SignalRule(_PORTAL, path, _REQUEST, "Response"))
+            args := dbus.Values([dbus.String(""), dbus.String(title), options])
+            _out := try _lx_bus.Call(_PORTAL, _PORTAL_PATH, _CHOOSER, member, args)
+            ret path
+        catch _e:
+            ret ""
+        end
+    end
+
+    func _lx_close(path: str):
+        try:
+            _out := try _lx_bus.Call(_PORTAL, path, _REQUEST, "Close", Vector {} as Vector<dbus.Value>)
+        catch _e:
+            ret
+        end
+    end
+
+    func _os_supported(): bool:
+        if _lx_found < 0:
+            _lx_found = _lx_probe() ? 1 : 0
+        end
+        ret _lx_found == 1
+    end
+
+    func _os_gallery(): bool:
+        ret false
+    end
+
+    func _os_replaces(): bool:
+        ret false
+    end
+
+    func _os_readable(path: str): bool:
+        ret os.Exists(path) and not os.IsDir(path)
+    end
+
+    func _os_open(types: str, multiple: bool, _media: bool): bool:
+        path := _lx_ask("OpenFile", "", types, multiple, "")
+        _lx_records = ""
+        _lx_pick_path = path
+        _lx_pick = path == "" ? 5 : 1
+        _lx_follow()
+        ret path != ""
+    end
+
+    func _os_pick_state(): int:
+        ret _lx_pick
+    end
+
+    func _os_picked(): str:
+        ret str.Clone(_lx_records)
+    end
+
+    func _os_save(path: str, name: str, _mime: str): bool:
+        asked := _lx_ask("SaveFile", "", "", false, name)
+        _lx_source = str.Clone(path)
+        _lx_store_path = asked
+        _lx_store = asked == "" ? 5 : 1
+        _lx_follow()
+        ret asked != ""
+    end
+
+    func _os_store(_path: str, _name: str, _mime: str): bool:
+        ret false
+    end
+
+    func _os_save_state(): int:
+        ret _lx_store
+    end
+
+    func _os_cancel(): bool:
+        if _lx_pick == 1:
+            _lx_pick = 0
+            _lx_close(_lx_pick_path)
+        end
+        if _lx_store == 1:
+            _lx_store = 0
+            _lx_close(_lx_store_path)
+        end
+        _lx_follow()
+        ret true
+    end
+
+    func _os_clear(): bool:
+        if _lx_pick == 1:
+            ret false
+        end
+        _lx_pick = 0
+        _lx_records = ""
+        ret true
+    end
+end

@@ -849,6 +849,16 @@ step test gold --update
 "$salam" test gold/panics.salam --update --backend=vm >/dev/null 2>&1
 echo "== a crash is not recorded: exit $?"
 cat gold/killed.out gold/panics.out
+mkdir code
+printf 'func main: int:\n    println "hello"\n    ret 3\nend\n' >code/three.salam
+printf 'hello\n' >code/three.out
+step test code
+step test code --update
+printf '3\n' >code/three.exit
+cp gold/killed.salam code/nine.salam
+printf 'hello\n' >code/nine.out
+printf '137\n' >code/nine.exit
+step test code
 printf '// EXPECT-EXT: 3\n// ONLY-OS: lunix, linux, mac\n// Expected: prose stays prose\nfunc main:\n    println 1\nend\n' >odd/directive_test.salam
 printf '// ONLY-OS: lunix\nfunc test_never():\n    testing.AssertEqInt(1, 2)\nend\n' >odd/os_test.salam
 step test odd
@@ -882,6 +892,134 @@ done
 kill -TERM "$runner"
 wait "$runner"
 echo "== stopped watch: exit $?"
+echo "== a failed assertion before a crash"
+mkdir "$work/cut" "$work/cut/hook" && cd "$work/cut" || exit 1
+cat >cut_test.salam <<'EOT'
+import os
+
+func pop_empty():
+    mut v := Vector {} as Vector<int>
+    defer v.Free()
+    _x := v.Pop()
+end
+
+func test_ended():
+    testing.AssertEqInt(1, 2)
+end
+
+func test_then_panics():
+    testing.AssertMsg(false, "it's [one] | two\nسلام")
+    testing.Run("row", (): testing.AssertEqInt(3, 4) end)
+    print "no newline"
+    testing.AssertEqInt(5, 6)
+    pop_empty()
+end
+
+func test_only_panics():
+    pop_empty()
+end
+
+func test_then_exits():
+    testing.AssertEqInt(7, 8)
+    os.Exit(0)
+end
+
+func test_exit_not_panic():
+    testing.ExpectPanic()
+    print "same line "
+    os.Exit(0)
+end
+
+func test_good():
+    println "--- EXPECT PANIC ONLY: my own text"
+    testing.AssertEqInt(9, 9)
+end
+EOT
+printf 'import os\n\nfunc setup():\n    testing.AssertEqInt(1, 2)\n    os.Exit(0)\nend\n\nfunc test_one():\n    testing.AssertEqInt(1, 1)\nend\n' >hook/hook_test.salam
+for b in native vm; do
+    step test cut_test.salam --verbose "--backend=$b"
+    step test cut_test.salam --format=json "--backend=$b"
+done
+step test cut_test.salam --format=junit
+step test cut_test.salam --format=teamcity
+step test hook
+step test hook --format=json
+mkdir "$work/strict" && cd "$work/strict" || exit 1
+mkdir panic prog
+cat >panic/panic_test.salam <<'EOT'
+import os
+import testing
+
+func pop_empty():
+    mut v := Vector {} as Vector<int>
+    defer v.Free()
+    _x := v.Pop()
+end
+
+func test_fails_before():
+    testing.AssertEqInt(1, 2)
+    testing.ExpectPanic()
+    pop_empty()
+end
+
+func test_fails_after():
+    testing.ExpectPanic()
+    testing.AssertEqInt(3, 4)
+    pop_empty()
+end
+
+func test_subtest_fails():
+    testing.Run("row", (): testing.AssertEqInt(5, 6) end)
+    testing.ExpectPanic()
+    pop_empty()
+end
+
+func test_exit_zero():
+    testing.ExpectPanic()
+    os.Exit(0)
+end
+
+func test_exit_one():
+    testing.ExpectPanic()
+    os.Exit(1)
+end
+
+func test_fails_and_returns():
+    testing.ExpectPanic()
+    testing.AssertEqInt(7, 8)
+end
+
+func test_panics():
+    testing.AssertEqInt(1, 1)
+    testing.ExpectPanic()
+    pop_empty()
+end
+
+func test_last():
+    testing.AssertEqInt(2, 2)
+end
+EOT
+for b in native c vm tree; do
+    step test panic --verbose "--backend=$b"
+done
+step test panic --format=json
+printf 'import testing\n\nfunc main:\n    testing.AssertEq(1, 2)\nend\n' >prog/silent_test.salam
+printf 'import os\nimport testing\n\nfunc stop():\n    os.Exit(0)\nend\n\nfunc main:\n    testing.AssertEq(1, 2)\n    stop()\nend\n' >prog/exits_test.salam
+printf 'import testing\n\nfunc main:\n    repeat 256 in i:\n        testing.AssertEq(i, -1)\n    end\n    ret testing.Summary()\nend\n' >prog/wraps_test.salam
+printf 'import testing\n\nfunc main:\n    testing.AssertEq(1, 2)\n    testing.Reset()\n    testing.AssertEq(2, 2)\nend\n' >prog/reset_test.salam
+printf '// EXPECT-EXIT: 1\nimport testing\n\nfunc main:\n    testing.AssertEq(1, 2)\n    ret testing.Summary()\nend\n' >prog/wanted_test.salam
+printf 'import testing\n\nfunc main:\n    testing.AssertEq(1, 2)\n    println "done"\nend\n' >prog/golden.salam
+printf 'FAIL: values differ: got 1 want 2\ndone\n' >prog/golden.out
+for b in native c vm tree; do
+    for f in silent exits; do
+        step test "prog/${f}_test.salam" "--backend=$b"
+    done
+done
+step test prog/silent_test.salam --format=json
+"$salam" test prog/wraps_test.salam >/dev/null 2>&1
+echo "256 failures: exit $?"
+step test prog/reset_test.salam prog/wanted_test.salam prog/golden.salam --no-parallel
+step run prog/silent_test.salam
 cd "$work" || exit 1
 echo "== test --help"
 "$salam" test --help >"$work/out.txt" 2>&1

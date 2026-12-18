@@ -113,6 +113,10 @@ func _dt_build_client_hello(st &: DtlsState, out &: Buf):
     m4 := _ext_open(body, EXT_EXTENDED_MASTER_SECRET)
     _ext_close(body, m4)
 
+    m5 := _ext_open(body, EXT_RENEGOTIATION_INFO)
+    _put8(body, 0)
+    _ext_close(body, m5)
+
     _dt_put_profiles(body, st.offer)
     _patch16(body, extmark, body.len - extstart)
     _dt_message(st, HS_CLIENT_HELLO, body, out)
@@ -142,6 +146,11 @@ func _dt_build_server_hello(st &: DtlsState, out &: Buf):
     if st.ems:
         m1 := _ext_open(body, EXT_EXTENDED_MASTER_SECRET)
         _ext_close(body, m1)
+    end
+    if st.reneg:
+        m2 := _ext_open(body, EXT_RENEGOTIATION_INFO)
+        _put8(body, 0)
+        _ext_close(body, m2)
     end
     if st.profile != 0:
         mut chosen := _newbuf(2)
@@ -304,6 +313,10 @@ func _dt_parse_server_hello(st &: DtlsState, msg: Reader): bool:
                 if not _dt_read_profile(st, body, true):
                     ret _dt_fail(st, "the server chose an SRTP profile that was not offered")
                 end
+            else id == EXT_RENEGOTIATION_INFO:
+                if body.len != 1 or _rdat(body, 0) != 0:
+                    ret _dt_fail(st, "the server tried to renegotiate")
+                end
             end
         end
     end
@@ -350,6 +363,12 @@ func _dt_parse_client_hello(st &: DtlsState, msg: Reader, cookie_ok &: bool): bo
     prefs[1] = TLS12_ECDHE_ECDSA_AES256_GCM_SHA384
     prefs[2] = TLS12_ECDHE_ECDSA_CHACHA20_SHA256
     mut chosen := 0
+    st.reneg = false
+    repeat suites.len / 2 in k:
+        if _rdat(suites, 2 * k) == 0 and _rdat(suites, 2 * k + 1) == 0xFF:
+            st.reneg = true
+        end
+    end
     repeat 3 in p:
         mut i := 0
         until i + 1 < suites.len and chosen == 0:
@@ -380,6 +399,11 @@ func _dt_parse_client_hello(st &: DtlsState, msg: Reader, cookie_ok &: bool): bo
                 st.ems = true
             else id == _DT_EXT_USE_SRTP:
                 _dt_read_profile(st, body, false)
+            else id == EXT_RENEGOTIATION_INFO:
+                if body.len != 1 or _rdat(body, 0) != 0:
+                    ret _dt_fail(st, "the client tried to renegotiate")
+                end
+                st.reneg = true
             end
         end
     end

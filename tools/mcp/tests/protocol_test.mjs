@@ -1160,6 +1160,71 @@ async function testArguments() {
   }
 }
 
+async function testCompilerLimits() {
+  console.log("compiler start and time limit");
+  if (process.platform === "win32") return;
+  const folder = mkdtempSync(join(tmpdir(), "salam-mcp-limit-"));
+  const slow = join(folder, "salam");
+  const source = "func main:\n    ret 0\nend\n";
+  writeFileSync(slow, "#!/bin/sh\necho started\nexec sleep 30\n");
+  chmodSync(slow, 0o755);
+  let child;
+  try {
+    const { raw } = await converse(
+      [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { _meta: meta, name: "salam_check", arguments: { source } },
+        },
+      ],
+      { SALAM_MCP_BIN: join(folder, "missing") },
+    );
+    const missing = parseLines(raw)[0];
+    check("a missing compiler is an error", missing?.result?.isError === true, JSON.stringify(missing));
+    check("a missing compiler is named", textOf(missing).includes("missing"), textOf(missing));
+
+    const port = await freePort();
+    child = spawn(serverPath, ["--http"], {
+      env: {
+        ...process.env,
+        SALAM_MCP_ROOT: repoRoot,
+        SALAM_MCP_BIN: slow,
+        SALAM_MCP_HOST: "127.0.0.1",
+        SALAM_MCP_PORT: String(port),
+        SALAM_MCP_TIMEOUT: "1",
+      },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    const base = `http://127.0.0.1:${port}`;
+    let up = false;
+    for (let i = 0; i < 100 && !up; i += 1) {
+      up = await fetch(`${base}/health`).then(
+        (res) => res.ok,
+        () => false,
+      );
+      if (!up) await new Promise((res) => setTimeout(res, 100));
+    }
+    const res = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { _meta: meta, name: "salam_check", arguments: { source } },
+      }),
+    });
+    const late = (await res.json()).result;
+    check("the hosted time limit stops the compiler", late?.structuredContent?.timedOut === true, JSON.stringify(late));
+    check("the hosted time limit gives code 124", late?.structuredContent?.exitCode === 124, JSON.stringify(late));
+  } finally {
+    child?.kill();
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
 // --- runner ------------------------------------------------------------
 
 const suites = [
@@ -1169,6 +1234,7 @@ const suites = [
   testTools,
   testWorkspace,
   testArguments,
+  testCompilerLimits,
   testResources,
   testKeywords,
   testAgentTools,

@@ -25,6 +25,7 @@ struct Pair:
     pub a: channel.Channels = channel.Channels {}
     pub b: channel.Channels = channel.Channels {}
     pub now: i64 = 1000
+    pub delay: int = 20
     pub sent: int = 0
     pub lost: int = 0
     pub lost_at: int = -1
@@ -64,6 +65,7 @@ struct Bare:
     pub a: channel.Channels = channel.Channels {}
     pub raw: sctp.Association = sctp.Association {}
     pub now: i64 = 1000
+    pub narrow: bool = false
 
     pub func Start(client: bool, limit: int) throw:
         this.a = try channel.NewChannels(channel.Settings { client = client, channels = limit })
@@ -83,6 +85,11 @@ struct Bare:
             one.Free()
             one = this.raw.Poll()
             until one.Len() > 0:
+                if this.narrow and one.Get(12) == 2 as u8:
+                    one.Set(26, 0 as u8)
+                    one.Set(27, 1 as u8)
+                    sign(one)
+                end
                 this.a.Feed(one, this.now)
                 one.Free()
                 one = this.raw.Poll()
@@ -139,6 +146,24 @@ func forget(list &: Vector<channel.Event>):
         one.Free()
     end
     list.Clear()
+end
+
+func checksum(d: Vector<u8>, skip: bool): i64:
+    mut c := 0xFFFFFFFF as i64
+    repeat d.Len() in i:
+        c ^= (skip and i >= 8 and i < 12 ? 0 as i64 : d.Get(i) as i64)
+        repeat 8:
+            c = (c & (1 as i64)) != 0 ? (c >> 1) ^ (0x82F63B78 as i64) : c >> 1
+        end
+    end
+    ret c ^ (0xFFFFFFFF as i64)
+end
+
+func sign(d &: Vector<u8>):
+    c := checksum(d, true)
+    repeat 4 in i:
+        d.Set(8 + i, ((c >> (i * 8)) & (255 as i64)) as u8)
+    end
 end
 
 func digit(c: int): int:
@@ -200,9 +225,11 @@ func load(p &: Pair, to_b: bool):
         else:
             late := p.swap and p.sent % 3 == 0 ? 35 : 0
             if p.twice:
-                p.way.Push(Parcel { at = p.now + (27 as i64), to_b = to_b, data = one.Copy() })
+                p.way.Push(
+                    Parcel { at = p.now + ((p.delay + 7) as i64), to_b = to_b, data = one.Copy() }
+                )
             end
-            p.way.Push(Parcel { at = p.now + ((20 + late) as i64), to_b = to_b, data = one })
+            p.way.Push(Parcel { at = p.now + ((p.delay + late) as i64), to_b = to_b, data = one })
         end
         one = to_b ? p.a.Poll() : p.b.Poll()
     end
@@ -426,6 +453,45 @@ func damaged() throw:
     t.Free()
 end
 
+func lopsided() throw:
+    mut t := Bare { narrow = true }
+    try t.Start(true, 8)
+    try t.Say(3, 50, "030001000000000000000000")
+    try t.Say(2, 50, "030001000000000000000000")
+    try t.Say(3, 53, "0102")
+    t.Events("streams without a way back")
+    only := try t.a.Open(channel.Channel {}, t.now)
+    t.Pump(4)
+    println "one way", only, t.a.StateOf(3), t.a.StateOf(2), t.a.Queued(), t.a.Status()
+    try:
+        try t.a.Open(channel.Channel {}, t.now)
+    catch e:
+        println e.message
+    end
+    t.Free()
+end
+
+func hasty() throw:
+    mut p := Pair { delay = 300 }
+    try p.Start(8)
+    try p.a.Connect(p.now)
+    travel(p, 5000)
+    id := try p.a.Open(channel.Channel { label = "gone", lifetime = 0 }, p.now)
+    travel(p, 10)
+    p.a.Close(id, p.now)
+    println "closed before the answer", p.a.StateOf(id)
+    travel(p, 5000)
+    show("a", p.heard_a)
+    show("b", p.heard_b)
+    once := try p.b.Open(channel.Channel { label = "once", lifetime = 0 }, p.now)
+    travel(p, 3000)
+    p.Forget()
+    try p.a.SendText(once, "one try", p.now)
+    travel(p, 3000)
+    show("b hears", p.heard_b)
+    p.Free()
+end
+
 func both() throw:
     mut p := Pair {}
     try p.Start(8)
@@ -482,12 +548,12 @@ func story(p &: Pair): bool throw:
     try p.a.Connect(p.now)
     try p.b.Connect(p.now)
     mut turns := 0
-    until turns < 600 and p.a.StateOf(first) != channel.State.Open:
+    until turns < 2000 and p.a.StateOf(first) != channel.State.Open:
         turns++
         travel(p, 100)
     end
     second := try p.b.Open(channel.Channel { label = "second", ordered = false }, p.now)
-    until turns < 600 and
+    until turns < 2000 and
         (p.b.StateOf(second) != channel.State.Open or p.a.StateOf(second) != channel.State.Open):
         turns++
         travel(p, 100)
@@ -502,7 +568,7 @@ func story(p &: Pair): bool throw:
     end
     p.a.Close(first, p.now)
     p.b.Close(second, p.now)
-    until turns < 600 and (p.heard_b.Len() < 6 or p.heard_a.Len() < 10):
+    until turns < 2000 and (p.heard_b.Len() < 6 or p.heard_a.Len() < 10):
         turns++
         travel(p, 100)
     end
@@ -522,7 +588,7 @@ func story(p &: Pair): bool throw:
         closed += e.kind == channel.EventKind.Closed ? 1 : 0
     end
     third := try p.a.Open(channel.Channel { label = "third" }, p.now)
-    until turns < 600 and p.b.StateOf(third) != channel.State.Open:
+    until turns < 2000 and p.b.StateOf(third) != channel.State.Open:
         turns++
         travel(p, 100)
     end
@@ -546,6 +612,9 @@ func weather() throw:
     mut twice := Pair { twice = true, swap = true }
     println "twice and out of order", try story(twice)
     twice.Free()
+    mut far := Pair { delay = 1500 }
+    println "3 seconds round trip", try story(far)
+    far.Free()
     mut storms := 0
     repeat 10 in k:
         mut p := Pair {
@@ -609,6 +678,8 @@ func main:
         try wire()
         try hostile()
         try damaged()
+        try lopsided()
+        try hasty()
         try both()
         try weather()
         try mistakes()

@@ -37,6 +37,10 @@ const _UP := 2
 const _SHUT := 3
 const _DEAD := 4
 
+const _DONE := 0
+const _LATER := 1
+const _NEVER := 2
+
 @en "State"
 @fa "حالت"
 pub enum State:
@@ -292,7 +296,7 @@ pub struct Channels:
     @en "StateOf"
     @fa "حالت کانال"
     pub func StateOf(id: int): State:
-        if not _has(this._core, id) or this._core.over:
+        if not _has(this._core, id) or this._core.over or this._core.slots.Get(id).hidden:
             ret State.Closed
         end
         phase := this._core.slots.Get(id).phase
@@ -515,7 +519,7 @@ func _open_message(s: Slot): Vector<u8>:
     ret out
 end
 
-func _say(c &: Core, id: int, s: Slot, now: i64): bool:
+func _say(c &: Core, id: int, s: Slot, now: i64): int:
     mut m := Vector {} as Vector<u8>
     if s.owes == _SAY_OPEN:
         m.Free()
@@ -523,14 +527,23 @@ func _say(c &: Core, id: int, s: Slot, now: i64): bool:
     else:
         m.Push(_SAY_ACK as u8)
     end
-    mut sent := true
+    mut result := _DONE
     try:
         try c.link.Send(id, _CONTROL as u32, m, sctp.Delivery {}, now)
-    catch:
-        sent = false
+    catch e:
+        result = e.kind == ErrorKind.Unavailable ? _LATER : _NEVER
     end
     m.Free()
-    ret sent
+    ret result
+end
+
+func _reset(c &: Core, id: int, now: i64): int:
+    try:
+        try c.link.ResetStream(id, now)
+    catch e:
+        ret e.kind == ErrorKind.Unavailable ? _LATER : _NEVER
+    end
+    ret _DONE
 end
 
 func _settle(c &: Core, now: i64):
@@ -540,31 +553,20 @@ func _settle(c &: Core, now: i64):
     c.owing = false
     repeat c.slots.Len() in id:
         mut s := c.slots.Get(id)
+        mut result := _DONE
         if s.owes != 0:
-            if _say(c, id, s, now):
-                s.owes = 0
-            else:
-                c.owing = true
-            end
-            c.slots.Set(id, s)
+            result = _say(c, id, s, now)
+            s.owes = result == _DONE ? 0 : s.owes
         end
-        if s.owes == 0 and s.want_reset:
-            mut refused := false
-            mut sent := true
-            try:
-                try c.link.ResetStream(id, now)
-            catch e:
-                sent = false
-                refused = e.kind == ErrorKind.Unsupported
-            end
-            if sent:
-                s.want_reset = false
-                c.slots.Set(id, s)
-            else refused:
-                _finish(c, id, _DEAD)
-            else:
-                c.owing = true
-            end
+        if result == _DONE and s.want_reset:
+            result = _reset(c, id, now)
+            s.want_reset = result != _DONE
+        end
+        c.slots.Set(id, s)
+        if result == _LATER:
+            c.owing = true
+        else result == _NEVER:
+            _finish(c, id, _DEAD)
         end
     end
 end
@@ -651,8 +653,9 @@ func _send(c &: Core, id: int, data: Vector<u8>, is_text: bool, now: i64) throw:
         throw Error.New(ErrorKind.OutOfRange, "the message is larger than the other side accepts")
     end
     s := c.slots.Get(id)
+    once := s.lifetime == 0
     how := sctp.Delivery {
-        ordered = s.ordered, retransmits = s.retransmits, lifetime = s.lifetime
+        ordered = s.ordered, retransmits = once ? 0 : s.retransmits, lifetime = once ? -1 : s.lifetime
     }
     if data.Len() > 0:
         try c.link.Send(id, (is_text ? _TEXT : _BYTES) as u32, data, how, now)
@@ -700,7 +703,8 @@ func _on_control(c &: Core, id: int, d: Vector<u8>):
         end
         ret
     end
-    if kind != _SAY_OPEN or (id < c.slots.Len() and c.slots.Get(id).phase == _DEAD):
+    if kind != _SAY_OPEN or id >= c.link.Streams() or
+        (id < c.slots.Len() and c.slots.Get(id).phase == _DEAD):
         ret
     end
     if _has(c, id):

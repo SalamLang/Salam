@@ -87,6 +87,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Growing a `Vector` or `HashMap` inside a lambda that is bound once and only called in the same function is seen by the ownership check. A lambda captures by value, so a captured container that the lambda grows leaves the outer name on freed storage, and using it afterwards is E258 now. A callback that only reads its container argument no longer counts as moving it, which was a false E259. Part of #5391.
 - macOS programs linked by the built-in linker without an Apple SDK, such as those built on Linux, start again when they use Foundation or AppKit: the linker named version A of every framework, but those two are version C.
 - Programs that start threads now link for Android before 5.0 with the built-in linker. The C library there has no `dprintf`, so the app brings its own.
 - The native backend could skip the place where a value from several branches comes together, so a struct field set in one branch held garbage afterwards. It showed as a wrong status in translated `net.api` errors on AArch64, ARM, RISC-V and i686.

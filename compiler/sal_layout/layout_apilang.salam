@@ -1,0 +1,139 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package layout
+
+import os
+import str
+
+include pth "../sal_path.salam"
+include src "../source.salam"
+include lp "../langpack.salam"
+include lx "../lexer/lexer.salam"
+include at "../ast.salam"
+include cc "../condcomp.salam"
+include sm "../semantic/semantic.salam"
+
+const K_API_CFG_MARK := "__api_cfg"
+
+func api_lang_vote(path: str): int:
+    mut sf := src.New()
+    if not src.Load(path, sf):
+        ret 0
+    end
+    pack := lx.Detect(sf, lp.LP_EN)
+    sure := pack == lx.Detect(sf, lp.LP_FA)
+    src.Free(sf)
+    ret sure ? pack : 0
+end
+
+func api_mark_lang(a &: at.Ast, prog: int, code: str):
+    repeat at.ChildCount(a, prog) in i:
+        id := at.Child(a, prog, i)
+        mut d := at.Get(a, id)
+        d.origin_lang = code
+        at.Put(a, id, d)
+        if d.kind != at.AST_STRUCT_DEF:
+            continue
+        end
+        each mid in d.list:
+            mut m := at.Get(a, mid)
+            if m.kind == at.AST_FUNC_DEF:
+                m.origin_lang = code
+                at.Put(a, mid, m)
+            end
+        end
+    end
+end
+
+func api_cfg_point(a &: at.Ast, nid: int, marked: str, target: str):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_IDENTIFIER and str.Equals(n.name, marked):
+        at.SetName(a, nid, target)
+    end
+    api_cfg_point(a, n.a, marked, target)
+    api_cfg_point(a, n.b, marked, target)
+    api_cfg_point(a, n.c, marked, target)
+    api_cfg_point(a, n.d, marked, target)
+    each ch in n.list:
+        api_cfg_point(a, ch, marked, target)
+    end
+end
+
+func api_cfg_name(fa: bool): str:
+    ret fa ? "تنظیمات" : "config"
+end
+
+func api_load(p &: LoApiProj, a &: at.Ast, abs: str): int:
+    mut pack := p.pack
+    mut sf := src.New()
+    if src.LoadShared(abs, sf):
+        pack = lx.Detect(sf, p.pack)
+    end
+    mut ct := p.ct
+    cc.TableSetPack(ct, pack)
+    prog := lo_pg_load(p.log, pack, ct, a, abs)
+    if prog == 0 or pack == p.pack:
+        ret prog
+    end
+    p.mixed = true
+    sm.SetFileLang(abs, pack)
+    api_mark_lang(a, prog, lp.Code(pack))
+    if os.Exists(pth.PathJoin(p.dir, "config.salam")):
+        own := api_cfg_name(not p.fa)
+        mut names := Vector {} as Vector<str>
+        defer names.Free()
+        names.Push(own)
+        mut hidden := Vector {} as Vector<str>
+        defer hidden.Free()
+        repeat at.ChildCount(a, prog) in i:
+            id := at.Child(a, prog, i)
+            lo_hp_rename(a, id, names, hidden, K_API_CFG_MARK)
+            api_cfg_point(a, id, own + K_API_CFG_MARK, api_cfg_name(p.fa))
+        end
+    end
+    ret prog
+end
+
+pub func ApiProjectLang(dir: str): str:
+    root := dir.Len() == 0 ? "." : dir
+    mut pack := api_lang_vote(pth.PathJoin(root, "main.salam"))
+    if pack != 0:
+        ret lp.Code(pack)
+    end
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    if os.Exists(pth.PathJoin(root, "config.salam")):
+        files.Push("config.salam")
+    end
+    g_lo_proj_seen.Clear()
+    each folder in [
+        "routes", "rpc", "middleware", "inputs", "outputs", "models", "types", "services", "store", "lib"
+    ]:
+        fdir := pth.PathJoin(root, folder)
+        if os.IsDir(fdir):
+            lo_proj_list(fdir, folder + "/", 0, files)
+        end
+    end
+    mut en := 0
+    mut fa := 0
+    each rel in files:
+        pack = api_lang_vote(pth.PathJoin(root, rel))
+        en += pack == lp.LP_EN ? 1 : 0
+        fa += pack == lp.LP_FA ? 1 : 0
+    end
+    ret fa > en ? "fa" : "en"
+end

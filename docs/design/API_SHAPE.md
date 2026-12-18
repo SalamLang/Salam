@@ -119,6 +119,15 @@ Only `routes/` or `rpc/` is required; a folder that is not needed is left out.
   in these folders has no `package` line; the folder decides it. A func
   without `pub` is private to its folder.
 - Folder names stay ASCII in Persian projects, as `pages/` does.
+- Each source file is read in its own language: a `// زبان: فارسی` or
+  `// lang: en` line first, else the keywords it uses, as for a single file.
+  A file that does not show one takes the language of the project: that of
+  `main.salam`, else `--lang`, else the language most of the other files use,
+  else English. So a Persian project needs neither the line nor the flag, and
+  there is no key for it in `salam.toml`. This is about the source only; the
+  language of an answer is section 8.
+- A file may use another language than `main.salam`. It then writes the names
+  of its own language (`Request` and `config`, or `درخواست` and `تنظیمات`).
 
 ### Dependency direction
 

@@ -95,6 +95,8 @@ struct LoApiProj:
     pub dir: str = ""
     pub main_file: str = ""
     pub fa: bool = false
+    pub fa_here: bool = false
+    pub mixed: bool = false
     pub build: bool = false
     pub errors: int = 0
     pub prefix: str = ""
@@ -574,7 +576,7 @@ end
 
 func api_data_file(p &: LoApiProj, a &: at.Ast, root: int, rel: str, folder: str):
     abs := sm.ResolveImport(p.dir, rel)
-    fprog := lo_pg_load(p.log, p.pack, p.ct, a, abs)
+    fprog := api_load(p, a, abs)
     if fprog == 0:
         p.errors++
         ret
@@ -585,7 +587,7 @@ func api_data_file(p &: LoApiProj, a &: at.Ast, root: int, rel: str, folder: str
         if str.Equals(folder, "config") and d.kind == at.AST_STRUCT_DEF and
             (lp.IdentEqual(d.name, "Config") or lp.IdentEqual(d.name, "پیکربندی")):
             p.cfg_type = d.name
-            p.cfg_global = p.fa ? "تنظیمات" : "config"
+            p.cfg_global = api_cfg_name(p.fa)
         end
         if d.kind == at.AST_STRUCT_DEF or d.kind == at.AST_TYPE_ALIAS or d.kind == at.AST_ENUM_DEF:
             if str.Equals(folder, "inputs"):
@@ -652,7 +654,7 @@ func api_pkg_folder(p &: LoApiProj, a &: at.Ast, root: int, folder: str):
     mut pubs := Vector {} as Vector<str>
     each rel in files:
         abs := sm.ResolveImport(p.dir, rel)
-        fprog := lo_pg_load(p.log, p.pack, p.ct, a, abs)
+        fprog := api_load(p, a, abs)
         if fprog == 0:
             p.errors++
             continue
@@ -785,7 +787,7 @@ func api_mw_file(p &: LoApiProj, a &: at.Ast, root: int, rel: str):
         )
         ret
     end
-    fprog := lo_pg_load(p.log, p.pack, p.ct, a, abs)
+    fprog := api_load(p, a, abs)
     if fprog == 0:
         p.errors++
         ret
@@ -1027,7 +1029,7 @@ func api_route_file(p &: LoApiProj, a &: at.Ast, root: int, rel: str):
             end
         end
     end
-    fprog := lo_pg_load(p.log, p.pack, p.ct, a, abs)
+    fprog := api_load(p, a, abs)
     if fprog == 0:
         p.errors++
         ret
@@ -2196,10 +2198,10 @@ end
 func api_alias_target(p &: LoApiProj, name: str): str:
     each pair in ["Request|درخواست", "Response|پاسخ", "Problem|مشکل"]:
         f := str.Split(pair, "|")
-        if p.fa and lp.IdentEqual(name, f.Get(1)):
+        if p.fa_here and lp.IdentEqual(name, f.Get(1)):
             ret "رابط برنامه." + f.Get(1)
         end
-        if not p.fa and str.Equals(name, f.Get(0)):
+        if not p.fa_here and str.Equals(name, f.Get(0)):
             ret "api." + f.Get(0)
         end
     end
@@ -2211,6 +2213,10 @@ func api_qualify_types(p &: LoApiProj, a &: at.Ast, nid: int, own &: Vector<str>
         ret
     end
     n := at.Get(a, nid)
+    was := p.fa_here
+    if n.origin_lang.Len() > 0:
+        p.fa_here = str.Equals(n.origin_lang, "fa")
+    end
     if n.kind == at.AST_TYPE and not api_has(own, n.name):
         q := api_alias_target(p, n.name)
         if q.Len() > 0:
@@ -2225,6 +2231,7 @@ func api_qualify_types(p &: LoApiProj, a &: at.Ast, nid: int, own &: Vector<str>
     each ch in n.list:
         api_qualify_types(p, a, ch, own)
     end
+    p.fa_here = was
 end
 
 func api_inject(p &: LoApiProj, a &: at.Ast, root: int):
@@ -2236,6 +2243,7 @@ func api_inject(p &: LoApiProj, a &: at.Ast, root: int):
             own.Push(od.name)
         end
     end
+    p.fa_here = p.fa
     api_qualify_types(p, a, root, own)
     text := api_source(p)
     g_api_source = api_real(p, text)
@@ -2280,6 +2288,9 @@ func api_inject(p &: LoApiProj, a &: at.Ast, root: int):
             end
         end
     end
+    if p.mixed:
+        wanted.Push(p.fa ? "net.api" : "شبکه.رابط‌برنامه")
+    end
     mut fresh := Vector {} as Vector<int>
     defer fresh.Free()
     each want in wanted:
@@ -2296,6 +2307,9 @@ func api_inject(p &: LoApiProj, a &: at.Ast, root: int):
             mut idn := at.Get(a, id)
             idn.synthetic = true
             idn.src_file = vpath.Copy()
+            if p.mixed:
+                idn.origin_lang = byte_at(want, 0) > 127 ? "fa" : "en"
+            end
             at.Put(a, id, idn)
             fresh.Push(id)
         end
@@ -2423,6 +2437,7 @@ func lo_api_prepare(log: lg.Logger, pack: lp.Langpack, ct: cc.Table, a &: at.Ast
     end
     g_api_done_uid = a.uid
     g_api_done_root = prog
+    sm.ClearFileLangs()
     saved_root := g_lo_root_file
     saved_dir := g_lo_proj_dir
     g_lo_root_file = file
@@ -2455,10 +2470,10 @@ pub func ApiDiagSource(log &: lg.Logger):
     end
 end
 
-pub func ApiRoutes(log: lg.Logger, dir: str, show_source: bool): int:
+pub func ApiRoutes(log: lg.Logger, dir: str, show_source: bool, lang: str): int:
     d := dir.Len() == 0 ? "." : dir
     main_file := pth.PathJoin(d, "main.salam")
-    mut pack := lp.Load("en")
+    mut pack := lp.Load(lang)
     mut sf := src.New()
     if src.Load(main_file, sf):
         pack = lx.Detect(sf, pack)
@@ -2472,7 +2487,8 @@ pub func ApiRoutes(log: lg.Logger, dir: str, show_source: bool): int:
     g_lo_root_file = main_file.Copy()
     g_lo_proj_dir = d
     lo_hp_enter(a, root)
-    ct := cc.TableBuild("", Vector {} as Vector<str>)
+    mut ct := cc.TableBuild("", Vector {} as Vector<str>)
+    cc.TableSetPack(ct, pack)
     mut p := LoApiProj { log = log, pack = pack, ct = ct, dir = d, main_file = main_file.Copy() }
     p.fa = pack == lp.LP_FA
     p.ex = LoExpand { log = log, pack = pack, cctab = ct }

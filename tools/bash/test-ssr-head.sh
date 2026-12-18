@@ -50,6 +50,12 @@ for out in dist/public single; do
         head_of "$out/$page"
     done
 done
+for out in dist/public single; do
+    echo "== $out/dutch/index.html"
+    grep -oE '<html[^>]*>' "$out/dutch/index.html"
+    echo "== $out/plain/index.html"
+    grep -oE '<html[^>]*>' "$out/plain/index.html"
+done
 echo "== dist/public/404.html"
 head_of dist/public/404.html
 
@@ -62,10 +68,11 @@ while [ -z "$url" ] && [ "$tries" -lt 100 ]; do
     url=$(sed -n 's/^listening on \(http[^ ]*\).*/\1/p' server.log)
     tries=$((tries + 1))
 done
-for path in / /about /plain /article/three /post/hello /post/lost /nowhere /note/first /note/none; do
+for path in /dutch / /about /plain /article/three /post/hello /post/lost /nowhere /note/first /note/none; do
     echo "== server $path"
     curl -s -o served.html -w '%{http_code}\n' "$url$path"
     head_of served.html
+    grep -oE '<html[^>]*>' served.html
     grep -oE '<script type="application/ld\+json">[^<]*</script>' served.html
 done
 

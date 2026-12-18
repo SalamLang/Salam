@@ -21,6 +21,7 @@ import fs
 import mem
 import str
 import filepath
+import os.internal.tool
 import os.user
 
 if SALAM_OS_WINDOWS:
@@ -163,51 +164,10 @@ if SALAM_OS_WINDOWS:
     end
 
     func _build_cmd(exec_path: str, args: Vector<str>): str:
-        mut sb := str.NewBuilder()
-        str.BufAppendChar(sb, 34)
-        // quote embedded quotes in path defensively
-        pn := exec_path.Len()
-        mut pi := 0
-        until pi < pn:
-            ch := exec_path.Substr(pi, 1)
-            if ch == "\"":
-                str.BufAppend(sb, "\"\"")
-            else:
-                str.BufAppend(sb, ch)
-            end
-            mem.Free(ch as void*)
-            pi++
+        mut out := tool.Quoted(exec_path)
+        each a in args:
+            out += " " + tool.Quoted(a)
         end
-        str.BufAppendChar(sb, 34)
-        n := args.Len()
-        mut i := 0
-        until i < n:
-            a := args.Get(i)
-            str.BufAppendChar(sb, 32)
-            // Quote when needed (spaces, tabs, quotes, empty)
-            if a.Len() == 0 or str.Contains(a, " ") or str.Contains(a, "\t") or
-                str.Contains(a, "\""):
-                str.BufAppendChar(sb, 34)
-                an := a.Len()
-                mut j := 0
-                until j < an:
-                    ch := a.Substr(j, 1)
-                    if ch == "\"":
-                        str.BufAppend(sb, "\"\"")
-                    else:
-                        str.BufAppend(sb, ch)
-                    end
-                    mem.Free(ch as void*)
-                    j++
-                end
-                str.BufAppendChar(sb, 34)
-            else:
-                str.BufAppend(sb, a)
-            end
-            i++
-        end
-        out := str.BufStr(sb)
-        str.BufFree(sb)
         ret out
     end
 
@@ -426,60 +386,70 @@ if SALAM_OS_LINUX or SALAM_OS_FREEBSD or SALAM_OS_OPENBSD or SALAM_OS_NETBSD:
     end
 
     func _desktop_escape_value(s: str): str:
-        // Basic escaping for .desktop values
-        t := str.Replace(s, "\\", "\\\\")
-        defer mem.Free(t as void*)
-        t2 := str.Replace(t, "\n", "\\n")
-        ret t2
+        mut sb := str.NewBuilder()
+        bytes := s as u8*
+        repeat s.Len() in i:
+            c := bytes[i] as int
+            if c == 92:
+                str.BufAppend(sb, "\\\\")
+            else c == 10:
+                str.BufAppend(sb, "\\n")
+            else c == 13:
+                str.BufAppend(sb, "\\r")
+            else c == 9:
+                str.BufAppend(sb, "\\t")
+            else:
+                str.BufAppendChar(sb, c)
+            end
+        end
+        out := str.BufStr(sb)
+        str.BufFree(sb)
+        ret out
+    end
+
+    func _plain_exec_arg(a: str): bool:
+        bytes := a as u8*
+        repeat a.Len() in i:
+            c := bytes[i] as int
+            word := (c >= 64 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c > 127
+            sign := (c >= 43 and c <= 58) or c == 37 or c == 61
+            if not word and not sign:
+                ret false
+            end
+        end
+        ret a.Len() > 0
     end
 
     func _quote_exec_arg(a: str): str:
-        // Exec= follows freedesktop argument quoting rules (best-effort)
-        needs := str.Contains(a, " ") or str.Contains(a, "\t") or str.Contains(a, "\"") or
-            str.Contains(a, "'") or str.Contains(a, "\\") or str.Contains(a, "$") or
-            str.Contains(a, "`") or str.Contains(a, "%") or str.Contains(a, ">") or
-            str.Contains(a, "<") or str.Contains(a, "|") or str.Contains(a, "&") or
-            str.Contains(a, ";") or str.Contains(a, "(") or str.Contains(a, ")")
-        if needs == false:
-            ret str.Clone(a)
-        end
+        plain := _plain_exec_arg(a)
         mut sb := str.NewBuilder()
-        str.BufAppendChar(sb, 34)
-        n := a.Len()
-        mut i := 0
-        until i < n:
-            ch := a.Substr(i, 1)
-            // In .desktop Exec, backslash escapes " ` $ \ and sometimes others; keep conservative.
-            if ch == "\"" or ch == "\\" or ch == "$" or ch == "`":
-                str.BufAppendChar(sb, 92)
-            end
-            str.BufAppend(sb, ch)
-            mem.Free(ch as void*)
-            i++
+        bytes := a as u8*
+        if not plain:
+            str.BufAppendChar(sb, 34)
         end
-        str.BufAppendChar(sb, 34)
+        repeat a.Len() in i:
+            c := bytes[i] as int
+            if c == 34 or c == 36 or c == 92 or c == 96:
+                str.BufAppendChar(sb, 92)
+            else c == 37:
+                str.BufAppendChar(sb, 37)
+            end
+            str.BufAppendChar(sb, c)
+        end
+        if not plain:
+            str.BufAppendChar(sb, 34)
+        end
         out := str.BufStr(sb)
         str.BufFree(sb)
         ret out
     end
 
     func _build_exec(exec_path: str, args: Vector<str>): str:
-        mut sb := str.NewBuilder()
-        q0 := _quote_exec_arg(exec_path)
-        str.BufAppend(sb, q0)
-        mem.Free(q0 as void*)
-        n := args.Len()
-        mut i := 0
-        until i < n:
-            str.BufAppendChar(sb, 32)
-            qa := _quote_exec_arg(args.Get(i))
-            str.BufAppend(sb, qa)
-            mem.Free(qa as void*)
-            i++
+        mut line := _quote_exec_arg(exec_path)
+        each a in args:
+            line += " " + _quote_exec_arg(a)
         end
-        out := str.BufStr(sb)
-        str.BufFree(sb)
-        ret out
+        ret _desktop_escape_value(line)
     end
 
     func _build_desktop(e: Entry): str:
@@ -532,6 +502,22 @@ if SALAM_OS_LINUX or SALAM_OS_FREEBSD or SALAM_OS_OPENBSD or SALAM_OS_NETBSD:
     end
 end
 
+func _good_id(id: str): bool:
+    if id.Len() == 0:
+        ret false
+    end
+    if not SALAM_OS_WINDOWS:
+        bytes := id as u8*
+        repeat id.Len() in i:
+            c := bytes[i] as int
+            if c < 32 or c == 47 or c == 127:
+                ret false
+            end
+        end
+    end
+    ret true
+end
+
 @en "Supported"
 @fa "پشتیبانی می‌شود"
 pub func Supported(): bool:
@@ -545,7 +531,7 @@ end
 @en "EntryPath"
 @fa "مسیر ورودی"
 pub func EntryPath(app_id: str, scope: Scope = Scope.User): str:
-    if app_id.Len() == 0: ret "" end
+    if not _good_id(app_id): ret "" end
     if SALAM_OS_WINDOWS:
         // No file path; registry Run value under HKCU/HKLM.
         if scope == Scope.System:
@@ -564,7 +550,7 @@ end
 @en "EnableEntry"
 @fa "فعال‌سازی ورودی"
 pub func EnableEntry(e: Entry): bool:
-    if e.id.Len() == 0 or e.exec_path.Len() == 0: ret false end
+    if not _good_id(e.id) or e.exec_path.Len() == 0: ret false end
     if SALAM_OS_WINDOWS:
         // System scope requires admin privileges; best-effort.
         cmd := _build_cmd(e.exec_path, e.args)
@@ -596,7 +582,7 @@ end
 @en "DisableEntry"
 @fa "غیرفعال‌سازی ورودی"
 pub func DisableEntry(app_id: str, scope: Scope = Scope.User): bool:
-    if app_id.Len() == 0: ret false end
+    if not _good_id(app_id): ret false end
     if SALAM_OS_WINDOWS:
         ret _reg_delete(app_id, scope)
     else SALAM_OS_MAC:
@@ -617,7 +603,7 @@ end
 @en "IsEnabledEntry"
 @fa "ورودی فعال است"
 pub func IsEnabledEntry(app_id: str, scope: Scope = Scope.User): bool:
-    if app_id.Len() == 0: ret false end
+    if not _good_id(app_id): ret false end
     if SALAM_OS_WINDOWS:
         ret _reg_exists(app_id, scope)
     else SALAM_OS_MAC:
@@ -697,7 +683,7 @@ pub func Status(app_id: str): str:
 end
 
 @en "StatusInfoFor"
-@fa "اطلاعات وضعیت"
+@fa "اطلاعات وضعیت برنامه"
 pub func StatusInfoFor(app_id: str, scope: Scope = Scope.User): StatusInfo:
     mut info := StatusInfo {}
     info.supported = Supported()

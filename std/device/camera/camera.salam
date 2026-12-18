@@ -1,0 +1,465 @@
+@en "camera"
+@fa "دوربین"
+package camera
+
+import conv
+import gui.device
+import mem
+import str
+
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+mut _frame_hook := (_f: Frame): ret end
+mut _frame_hook_set := false
+mut _change_hook := (): ret end
+mut _change_hook_set := false
+mut _listening := false
+mut _waiting := false
+mut _denied := false
+mut _want_facing := 0
+mut _want_width := 0
+mut _want_height := 0
+mut _want_fps := 0
+mut _last_state := 0
+mut _delivered := 0.0
+mut _info := null as f64*
+mut _rgba := null as u8*
+mut _rgba_cap := 0
+mut _rgba_frame := Frame {}
+mut _yuv := null as u8*
+mut _yuv_cap := 0
+mut _yuv_frame := Frame {}
+
+@en "Facing"
+@fa "سمت‌دوربین"
+pub enum Facing:
+    @en "Back"
+    @fa "پشتی"
+    Back, @en "Front"
+    @fa "جلویی"
+    Front, @en "External"
+    @fa "بیرونی"
+    External
+end
+
+@en "CameraState"
+@fa "وضعیت‌دوربین"
+pub enum CameraState:
+    @en "Idle"
+    @fa "بیکار"
+    Idle, @en "Starting"
+    @fa "راه اندازی"
+    Starting, @en "Running"
+    @fa "فعال"
+    Running, @en "Denied"
+    @fa "رد شده"
+    Denied, @en "Failed"
+    @fa "ناموفق"
+    Failed
+end
+
+@en "PixelFormat"
+@fa "قالب‌پیکسل"
+pub enum PixelFormat:
+    @en "RGBA"
+    @fa "قرمز سبز آبی آلفا"
+    RGBA, @en "NV12"
+    @fa "وای یو وی"
+    NV12
+end
+
+@en "FrameSize"
+@fa "اندازه‌قاب"
+pub struct FrameSize:
+    @en "width"
+    @fa "پهنا"
+    pub width: int = 0
+    @en "height"
+    @fa "بلندی"
+    pub height: int = 0
+end
+
+@en "CameraInfo"
+@fa "مشخصات‌دوربین"
+pub struct CameraInfo:
+    @en "id"
+    @fa "شناسه"
+    pub id: str = ""
+    @en "facing"
+    @fa "سمت"
+    pub facing: Facing = Facing.Back
+    @en "sizes"
+    @fa "اندازه ها"
+    pub sizes: Vector<FrameSize> = Vector {}
+    @en "min_fps"
+    @fa "کمینه نرخ قاب"
+    pub min_fps: int = 0
+    @en "max_fps"
+    @fa "بیشینه نرخ قاب"
+    pub max_fps: int = 0
+end
+
+@en "Frame"
+@fa "قاب‌تصویر"
+pub struct Frame:
+    @en "width"
+    @fa "پهنا"
+    pub width: int = 0
+    @en "height"
+    @fa "بلندی"
+    pub height: int = 0
+    @en "stride"
+    @fa "گام ردیف"
+    pub stride: int = 0
+    @en "rotation"
+    @fa "چرخش"
+    pub rotation: int = 0
+    @en "timestamp"
+    @fa "زمان ثبت"
+    pub timestamp: i64 = 0
+    @en "sequence"
+    @fa "شماره"
+    pub sequence: int = 0
+    @en "format"
+    @fa "قالب"
+    pub format: PixelFormat = PixelFormat.RGBA
+    @en "pixels"
+    @fa "پیکسل ها"
+    pub pixels: u8* = null
+end
+
+func _facing_code(f: Facing): int:
+    ret match f:
+        Facing.Front: 1 end
+        Facing.External: 2 end
+        else: 0 end
+    end
+end
+
+func _facing_of(code: int): Facing:
+    ret match code:
+        1: Facing.Front end
+        2: Facing.External end
+        else: Facing.Back end
+    end
+end
+
+func _state_code(): int:
+    if not _os_supported():
+        ret 0
+    end
+    if _waiting:
+        ret 1
+    end
+    if _denied:
+        ret 3
+    end
+    ret _os_state()
+end
+
+func _byte(t: int): u8:
+    if t < 0:
+        ret 0
+    end
+    v := t >> 16
+    if v > 255:
+        ret 255
+    end
+    ret v as u8
+end
+
+func _start(): bool:
+    if _os_open(_want_facing, _want_width, _want_height, _want_fps):
+        ret true
+    end
+    if _os_state() == 3:
+        _denied = true
+    end
+    ret false
+end
+
+func _read(format: int): Frame:
+    seq := _os_seq()
+    if seq <= 0.0:
+        ret Frame {}
+    end
+    if format == 1 and _yuv_frame.sequence as f64 == seq:
+        ret _yuv_frame
+    end
+    if format == 0 and _rgba_frame.sequence as f64 == seq:
+        ret _rgba_frame
+    end
+    if _info == null:
+        _info = mem.AllocateZeroed(40 as u64) as f64*
+    end
+    mut buf := format == 1 ? _yuv : _rgba
+    mut cap := format == 1 ? _yuv_cap : _rgba_cap
+    mut n := _os_read(buf, cap, format, _info)
+    if n < 0:
+        buf = mem.Reallocate(buf as void*, (-n) as u64) as u8*
+        if buf == null:
+            ret Frame {}
+        end
+        cap = -n
+        if format == 1:
+            _yuv = buf
+            _yuv_cap = cap
+        else:
+            _rgba = buf
+            _rgba_cap = cap
+        end
+        n = _os_read(buf, cap, format, _info)
+    end
+    if n <= 0:
+        ret Frame {}
+    end
+    w := _info[1] as int
+    f := Frame {
+        width = w,
+        height = _info[2] as int,
+        stride = format == 1 ? w : w * 4,
+        rotation = _info[3] as int,
+        timestamp = _info[4] as i64,
+        sequence = _info[0] as int,
+        format = format == 1 ? PixelFormat.NV12 : PixelFormat.RGBA,
+        pixels = buf
+    }
+    if format == 1:
+        _yuv_frame = f
+    else:
+        _rgba_frame = f
+    end
+    ret f
+end
+
+func _changed():
+    if _waiting:
+        p := device.CheckPermission(device.Permission.Camera)
+        if p == device.PermissionState.Granted:
+            _waiting = false
+            _ok := _start()
+        else p == device.PermissionState.Denied:
+            _waiting = false
+            _denied = true
+        end
+    end
+    s := _state_code()
+    if s != _last_state:
+        _last_state = s
+        if _change_hook_set:
+            _change_hook()
+        end
+    end
+    if _frame_hook_set and s == 2 and _os_seq() > _delivered:
+        f := _read(0)
+        if f.pixels != null:
+            _delivered = f.sequence as f64
+            _frame_hook(f)
+        end
+    end
+end
+
+func _listen():
+    if not _listening:
+        _listening = true
+        device.Listen((): _changed() end)
+    end
+end
+
+func _free_buffers():
+    if _rgba != null:
+        mem.Free(_rgba as void*)
+    end
+    if _yuv != null:
+        mem.Free(_yuv as void*)
+    end
+    _rgba = null
+    _rgba_cap = 0
+    _yuv = null
+    _yuv_cap = 0
+    _rgba_frame = Frame {}
+    _yuv_frame = Frame {}
+    _delivered = 0.0
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+    ret _os_supported()
+end
+
+@en "Cameras"
+@fa "دوربین ها"
+pub func Cameras(): Vector<CameraInfo>:
+    mut out := Vector {} as Vector<CameraInfo>
+    if not _os_supported():
+        ret out
+    end
+    all := _os_list()
+    if all.Len() == 0:
+        ret out
+    end
+    records := all.Split("\x1e")
+    defer records.Free()
+    each record in records:
+        fields := record.Split("\x1f")
+        if fields.Len() == 5:
+            mut sizes := Vector {} as Vector<FrameSize>
+            if fields[2].Len() > 0:
+                pairs := fields[2].Split(",")
+                each pair in pairs:
+                    wh := pair.Split("x")
+                    if wh.Len() == 2:
+                        sizes.Push(FrameSize { width = conv.AtoiOr(wh[0], 0), height = conv.AtoiOr(wh[1], 0) })
+                    end
+                    wh.Free()
+                end
+                pairs.Free()
+            end
+            out.Push(CameraInfo {
+                id = str.Clone(fields[0]),
+                facing = _facing_of(conv.AtoiOr(fields[1], 0)),
+                sizes = sizes,
+                min_fps = conv.AtoiOr(fields[3], 0),
+                max_fps = conv.AtoiOr(fields[4], 0)
+            })
+        end
+        fields.Free()
+    end
+    ret out
+end
+
+@en "Open"
+@fa "باز کردن"
+pub func Open(facing: Facing, width: int, height: int, fps: int): bool:
+    if not _os_supported() or width <= 0 or height <= 0 or width > 8192 or height > 8192:
+        ret false
+    end
+    _listen()
+    _waiting = false
+    _denied = false
+    _want_facing = _facing_code(facing)
+    _want_width = width
+    _want_height = height
+    _want_fps = fps < 0 ? 0 : (fps > 240 ? 240 : fps)
+    p := device.CheckPermission(device.Permission.Camera)
+    if p == device.PermissionState.Granted:
+        ret _start()
+    end
+    if p == device.PermissionState.Denied:
+        _denied = true
+        ret false
+    end
+    if not device.RequestPermission(device.Permission.Camera):
+        _denied = true
+        ret false
+    end
+    _waiting = true
+    ret true
+end
+
+@en "Close"
+@fa "بستن"
+pub func Close():
+    _waiting = false
+    _denied = false
+    _closed := _os_close()
+    _free_buffers()
+end
+
+@en "State"
+@fa "وضعیت"
+pub func State(): CameraState:
+    ret match _state_code():
+        1: CameraState.Starting end
+        2: CameraState.Running end
+        3: CameraState.Denied end
+        4: CameraState.Failed end
+        else: CameraState.Idle end
+    end
+end
+
+@en "IsRunning"
+@fa "روشن است"
+pub func IsRunning(): bool:
+    ret _state_code() == 2
+end
+
+@en "Torch"
+@fa "چراغ قوه"
+pub func Torch(enabled: bool): bool:
+    if _state_code() != 2:
+        ret false
+    end
+    ret _os_torch(enabled)
+end
+
+@en "Last"
+@fa "آخرین قاب"
+pub func Last(): Frame:
+    if _state_code() != 2:
+        ret Frame {}
+    end
+    ret _read(0)
+end
+
+@en "LastNV12"
+@fa "آخرین قاب وای یو وی"
+pub func LastNV12(): Frame:
+    if _state_code() != 2:
+        ret Frame {}
+    end
+    ret _read(1)
+end
+
+@en "OnFrame"
+@fa "هنگام قاب"
+pub func OnFrame(hook: func (Frame)):
+    _frame_hook = hook
+    _frame_hook_set = true
+    _listen()
+end
+
+@en "OnChange"
+@fa "هنگام تغییر"
+pub func OnChange(hook: func ()):
+    _change_hook = hook
+    _change_hook_set = true
+    _listen()
+end
+
+@en "NV12ToRGBA"
+@fa "تبدیل وای یو وی به رنگی"
+pub func NV12ToRGBA(src: u8*, width: int, height: int, out: u8*): bool:
+    if src == null or out == null or width <= 0 or height <= 0:
+        ret false
+    end
+    row := ((width + 1) / 2) * 2
+    plane := width * height
+    repeat height in j:
+        c := plane + (j / 2) * row
+        repeat width in i:
+            y := ((src[j * width + i] as int) << 16) + 32768
+            k := c + (i / 2) * 2
+            u := (src[k] as int) - 128
+            v := (src[k + 1] as int) - 128
+            o := (j * width + i) * 4
+            out[o] = _byte(y + 91881 * v)
+            out[o + 1] = _byte(y - 22554 * u - 46802 * v)
+            out[o + 2] = _byte(y + 116130 * u)
+            out[o + 3] = 255
+        end
+    end
+    ret true
+end

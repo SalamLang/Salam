@@ -1007,6 +1007,8 @@ both has one message and one set of numbers.
   read as `""`, 0 or `false`, as over gRPC. Use a validated type to refuse it.
   A field that the path fills (`[id]`) may be left out; sent in both places it
   is `duplicate_key`.
+- A `char` is a `string`, as in JSON. A `u64` in an input above the largest
+  `i64` is refused, also as in JSON.
 - A type with no protobuf form in a route is E375. A route with an
   `api.Upload` input takes no protobuf body (415), and one that returns
   `api.FileResponse` sends the file.
@@ -1691,7 +1693,8 @@ api.CallRpc(method: str, params: str, lang: str): api.CallResult
 
   A number of 0 means not given yet (`LockMerge` fills it). Types are the
   protobuf scalars, a message name, or `map<K,V>`. An embedded struct must
-  be written flat. Lines starting with `#` are skipped. A `route` line names
+  be written flat; a JSON answer nests it under the name of the struct, and
+  its fields are found there. Lines starting with `#` are skipped. A `route` line names
   the body and the answer of an HTTP route for the `protobuf` format, `-` for
   none, with the path given to `api.Begin` last.
 - Presence: a field marked `optional` (it has a default) is left out when

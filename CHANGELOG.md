@@ -87,6 +87,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- On Windows, command-line arguments and environment variables are read as Unicode. `os.Args`, `os.Env`, `os.TempDir`, the `env` package and the `env` of a `process.Command` went through the system's ANSI code page, so a Persian folder name or username arrived as question marks and `salam build` could not open a file in such a folder.
 - Passing a `Vector` or `HashMap` to a method of a `dyn` value that grows it is seen by the ownership check: a `.Ref()` pointer, a copy or an element bound to a name that is used after the call is E258. When every implementation only reads the container, passing it by value no longer counts as moving it, which was a false E259. Part of #5391.
 - A string passed to a `dyn` method named like a C library function (`rename`, `open`, `remove`, `stat` and others) was freed by the caller even when the method kept it, so the kept text was overwritten later. Such a call is treated like any other `dyn` call now.
 - Growing a `Vector` or `HashMap` inside a lambda that is bound once and only called in the same function is seen by the ownership check. A lambda captures by value, so a captured container that the lambda grows leaves the outer name on freed storage, and using it afterwards is E258 now. A callback that only reads its container argument no longer counts as moving it, which was a false E259. Part of #5391.

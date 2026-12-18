@@ -30,8 +30,10 @@ because that was the simplest correct shape.
 
 ### Where the time goes
 
-Measured with callgrind on `tests/en/webframework/authapi.salam` (about a
-thousand functions, nearly all from `std`), native backend, development build.
+Measured with callgrind on `authapi`, a JWT login service written with the raw
+router (about a thousand functions, nearly all from `std`), native backend,
+development build. `tests/en/api/authapi/` is the same service as an API
+project.
 
 | Build                    | Instructions | User CPU, 4 runs on a loaded machine |
 | ------------------------ | ------------ | ------------------------------------ |

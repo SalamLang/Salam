@@ -753,9 +753,8 @@ subdirectories of `testdata`. A name that starts with `/`, has a `..` part,
 or contains `\` or `:` is a failure, so a test never reads or writes a file
 outside `testdata`. Run the tests with `SALAM_TEST_UPDATE=1`
 (what `salam test --update` sets) to write the files instead. A file whose
-content changes gets an `updated <path>` line in the test's output
-(`--verbose` shows it for a passing test). Review the change with `git diff`
-and commit the files with the test.
+content changes is listed with `updated <path>`, as for `.out` files. Review the
+change with `git diff` and commit the files with the test.
 
 ```salam fragment
 func test_render_report():

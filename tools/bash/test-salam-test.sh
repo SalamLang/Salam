@@ -235,6 +235,13 @@ step test gold
 step test gold --update --verbose
 step test gold --update --verbose
 step test gold
+printf 'func test_more():\n    println "updated by hand"\n    testing.AssertGolden("more", "a\\n")\nend\n' >gold/more_test.salam
+step test gold --update
+step test gold --update
+rm gold/testdata/more.golden
+step test gold --update --backend=vm
+rm gold/testdata/more.golden
+step test gold/more_test.salam --update --format=teamcity
 echo "== drift files"
 cat drift/lines.out drift/expect.test.salam
 step test drift

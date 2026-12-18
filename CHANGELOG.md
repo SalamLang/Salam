@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `api.CallFrom(method, path, body, lang, headers, peer)` runs a test call with the address the caller seems to come from, so `Client()` and limits per address can be tested; `http.LocalPeer(h, addr)` sets it on a local request. Part of #5886.
 - `db.postgres` has `ExecArgs` and `QueryArgs` (on `Database`, `Txn` and as package functions). They take a `sql.Args` and send the values apart from the SQL text with the extended protocol, as `$1`, `$2`, so a value never becomes part of the statement. The shared `db.Connection` and `db.Tx` interfaces do not have them yet, and a query time limit is still open. Part of #5868.
 - `crypto.HashPasswordRounds(password, rounds)` hashes with a number of PBKDF2 rounds you choose, `PasswordRounds(encoded)` reads it back and `NeedsRehash(encoded)` is true for a hash with fewer than `RecommendedPasswordRounds` (600000) rounds, so a program can upgrade a hash after a successful login. Old hashes keep verifying. `HashPassword` still uses 1000 rounds until the PBKDF2 loop is fast enough for 600000 per login. Part of #5866.
 - Device packages with one shape on every system: `IsSupported()` says whether the target has a backend, and other targets build and report no support. None of them has been tried on real phones or boards yet, so please report what you see.

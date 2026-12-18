@@ -443317,6 +443317,7 @@ import io
 import os
 import crypto
 import compress
+import net.internal.dnswire
 import net.udp
 import net.internal.rawsock
 @en "TypeA"
@@ -443481,70 +443482,31 @@ func _put_u16(b &: compress.ByteBuf, v: int):
 compress.BufPush(b, (v / 256) & 255)
 compress.BufPush(b, v & 255)
 end
-func _encode_name(b &: compress.ByteBuf, name: str):
-if name.Len() == 0:
-compress.BufPush(b, 0)
-ret
+func _encode_name(b &: compress.ByteBuf, name: str): bool:
+mut labels := str.Split(name, ".")
+last := labels.Len() - 1
+if last >= 0 and labels.Get(last).Len() == 0:
+mem.Free(labels.Get(last) as void*)
+labels.RemoveAt(last)
 end
-labels := str.Split(name, ".")
-mut i := 0
-until i < labels.Len():
-lbl := labels.Get(i)
-compress.BufPush(b, lbl.Len())
-compress.BufPushBytes(b, lbl as void*, lbl.Len())
-i++
-end
-compress.BufPush(b, 0)
+ok := dnswire.PutLabels(b, labels)
+dnswire.FreeLabels(labels)
+ret ok
 end
 func _decode_name(data: void*, n: int, start: int, out_consumed &: int): str:
-mut labels := Vector {} as Vector<str>
-mut pos := start
-mut jumped := false
-mut consumed := 0
-mut safety := 0
-mut done := false
-until not done:
-safety++
-if safety > 128 or pos < 0 or pos >= n:
-done = true
-continue
+mut next := 0
+mut labels := dnswire.ReadLabels(data, n, start, next)
+out_consumed = next < 0 ? 0 : next - start
+mut sb := str.NewBuilder()
+repeat labels.Len() in i:
+if i > 0:
+str.BufAppend(sb, ".")
 end
-b0 := _ub(data, pos)
-if (b0 & 192) == 192:
-if pos + 1 >= n:
-done = true
-continue
+str.BufAppend(sb, labels.Get(i))
 end
-b1 := _ub(data, pos + 1)
-offset := ((b0 & 63) * 256) + b1
-if not jumped:
-consumed = (pos - start) + 2
-end
-jumped = true
-pos = offset
-else b0 == 0:
-if not jumped:
-consumed = (pos - start) + 1
-end
-done = true
-else:
-label_start := pos + 1
-if label_start + b0 > n:
-done = true
-continue
-end
-labels.Push(_bytes_to_str((data as i64 + label_start) as void*, b0))
-pos = label_start + b0
-end
-end
-out_consumed = consumed
-mut name := ""
-mut i := 0
-until i < labels.Len():
-if i > 0: name += "." end
-name += labels.Get(i)
-i++
-end
+dnswire.FreeLabels(labels)
+name := str.BufStr(sb)
+str.BufFree(sb)
 ret name
 end
 func _format_ipv4(data: void*, pos: int): str:
@@ -443599,6 +443561,10 @@ func _decode_rr(data: void*, n: int, pos: int, out_next &: int): Record:
 mut rec := Record {}
 mut consumed := 0
 rec.name = _decode_name(data, n, pos, consumed)
+if consumed <= 0:
+out_next = 0
+ret rec
+end
 p := pos + consumed
 if p + 10 > n:
 out_next = n
@@ -443606,7 +443572,7 @@ ret rec
 end
 rec.rtype = (_ub(data, p) * 256) + _ub(data, p + 1)
 rec.rclass = (_ub(data, p + 2) * 256) + _ub(data, p + 3)
-rec.ttl = (_ub(data, p + 4) * 16777216) + (_ub(data, p + 5) * 65536) + (_ub(data, p + 6) * 256) + _ub(data, p + 7)
+rec.ttl = dnswire.GetTTL(data, p + 4)
 rdlength := (_ub(data, p + 8) * 256) + _ub(data, p + 9)
 rdata_start := p + 10
 if rdata_start + rdlength > n:
@@ -443704,7 +443670,10 @@ _put_u16(b, 1)
 _put_u16(b, 0)
 _put_u16(b, 0)
 _put_u16(b, 0)
-_encode_name(b, name)
+if not _encode_name(b, name):
+compress.BufReset(b)
+ret b
+end
 _put_u16(b, qtype)
 _put_u16(b, ClassIN)
 ret b
@@ -443800,7 +443769,9 @@ if not udp.Ok(sock): ret msg end
 defer udp.Close(sock)
 udp.SetTimeout(sock, timeout_ms)
 id := _random_id()
-q := EncodeQuery(name, qtype, id)
+mut q := EncodeQuery(name, qtype, id)
+defer compress.BufFree(q)
+if q.len == 0: ret msg end
 sent := udp.SendBytes(sock, server, 53, q.data, q.len)
 if sent < 0: ret msg end
 cap := 4096
@@ -444499,6 +444470,10 @@ wire_id = 0
 end
 mut wire := dns.EncodeQuery(name, qtype, wire_id)
 defer compress.BufFree(wire)
+if wire.len == 0:
+r.err = "the name is not a valid DNS name"
+ret r
+end
 start := time.MonoMillis()
 mut raw := compress.NewByteBuf()
 mut err := ""
@@ -461746,6 +461721,128 @@ sync.SleepMs(1000)
 end
 ret true
 end
+@en "net/internal/dnswire"
+@fa "سیم‌دی‌ان‌اس"
+package dnswire
+import compress
+import mem
+import str
+@en "MaxName"
+@fa "بیشینه نام"
+pub const MaxName := 255
+@en "MaxLabel"
+@fa "بیشینه برچسب"
+pub const MaxLabel := 63
+func _label(data: void*, at: int, n: int): str:
+p := ((data as i64) + (at as i64)) as i8*
+repeat n in i:
+if p[i] == (0 as i8):
+ret ""
+end
+end
+out := mem.Allocate((n + 1) as u64)
+mem.Copy(out, p as void*, n as u64)
+(out as i8*)[n] = 0 as i8
+ret out as str
+end
+@en "Byte"
+@fa "بایت"
+pub func Byte(data: void*, at: int): int:
+v := ((data as i64) + (at as i64)) as i8*
+ret (v[0] as int) & 255
+end
+@en "Get16"
+@fa "خواندن شانزده بیت"
+pub func Get16(data: void*, at: int): int:
+ret Byte(data, at) * 256 + Byte(data, at + 1)
+end
+@en "GetTTL"
+@fa "خواندن زمان ماندگاری"
+pub func GetTTL(data: void*, at: int): int:
+if Byte(data, at) >= 128:
+ret 0
+end
+ret Get16(data, at) * 65536 + Get16(data, at + 2)
+end
+@en "FreeLabels"
+@fa "آزادسازی برچسب‌ها"
+pub func FreeLabels(labels &: Vector<str>):
+repeat labels.Len() in i:
+mem.Free(labels.Get(i) as void*)
+end
+labels.Free()
+end
+@en "ReadLabels"
+@fa "خواندن برچسب‌ها"
+pub func ReadLabels(data: void*, n: int, start: int, next &: int): Vector<str>:
+mut labels := Vector {} as Vector<str>
+mut at := start
+mut piece := start
+mut total := 1
+mut end_at := -1
+mut ok := false
+next = -1
+until at >= 0 and at < n:
+size := Byte(data, at)
+if size == 0:
+if end_at < 0:
+end_at = at + 1
+end
+ok = true
+break
+end
+if size >= 192:
+if at + 1 >= n:
+break
+end
+target := (size & 63) * 256 + Byte(data, at + 1)
+if end_at < 0:
+end_at = at + 2
+end
+if target >= piece:
+break
+end
+piece = target
+at = target
+continue
+end
+total += size + 1
+if size > MaxLabel or total > MaxName or at + 1 + size > n:
+break
+end
+text := _label(data, at + 1, size)
+if text.Len() == 0:
+break
+end
+labels.Push(text)
+at += size + 1
+end
+if ok:
+next = end_at
+ret labels
+end
+FreeLabels(labels)
+ret Vector {}
+end
+@en "PutLabels"
+@fa "نوشتن برچسب‌ها"
+pub func PutLabels(b &: compress.ByteBuf, labels: Vector<str>): bool:
+mut total := 1
+repeat labels.Len() in i:
+size := labels.Get(i).Len()
+total += size + 1
+if size == 0 or size > MaxLabel or total > MaxName:
+ret false
+end
+end
+repeat labels.Len() in i:
+text := labels.Get(i)
+compress.BufPush(b, text.Len())
+compress.BufPushBytes(b, text as void*, text.Len())
+end
+compress.BufPush(b, 0)
+ret true
+end
 @en "net/internal/errors"
 @fa "خطاها"
 package errors
@@ -463531,6 +463628,32 @@ end
 @fa "شنود روی"
 pub func ListenOn(host: str, port: int, socktype: int): Socket:
 ret _listen_host(host, port, socktype, -1)
+end
+@en "BindShared"
+@fa "پیوند مشترک"
+pub func BindShared(host: str, port: int): Socket:
+if SALAM_OS_WINDOWS:
+_net_init()
+end
+fd := _s_open(AF_INET, SOCK_DGRAM)
+if fd < 0:
+ret Socket { fd = -1, family = AF_INET }
+end
+if SALAM_OS_WINDOWS:
+_set_int_opt(fd, 65535, 4, 1)
+else SALAM_OS_MAC or SALAM_OS_BSD:
+_set_int_opt(fd, 65535, 4, 1)
+_set_int_opt(fd, 65535, 512, 1)
+else:
+_set_int_opt(fd, 1, 2, 1)
+end
+sa := _make_sa4(host.Len() == 0 ? 0 : _resolve_addr4(host), port)
+defer mem.Free(sa)
+if _s_bind(fd, sa, 16) != 0:
+_s_close(fd)
+ret Socket { fd = -1, family = AF_INET }
+end
+ret Socket { fd = fd, family = AF_INET }
 end
 @en "ListenV6"
 @fa "شنود آی‌پی۶"
@@ -465857,6 +465980,853 @@ end
 @fa "متن خطا"
 pub func ErrorText(): str:
 ret _error
+end
+package mdns
+import net.internal.rawsock
+import time
+const _MAX_FOUND := 64
+const _MAX_HELD := 512
+if defined(SALAM_JS):
+func _has_sockets(): bool:
+ret false
+end
+else:
+func _has_sockets(): bool:
+ret true
+end
+end
+func _lower(c: int): int:
+ret c >= 65 and c <= 90 ? c + 32 : c
+end
+func _same_name(a: Vector<str>, b: Vector<str>): bool:
+if a.Len() != b.Len():
+ret false
+end
+repeat a.Len() in i:
+x := a.Get(i)
+y := b.Get(i)
+if x.Len() != y.Len():
+ret false
+end
+repeat x.Len() in k:
+if _lower(x[k] as int) != _lower(y[k] as int):
+ret false
+end
+end
+end
+ret true
+end
+func _copy_labels(from: Vector<str>): Vector<str>:
+mut out := Vector {} as Vector<str>
+each label in from:
+out.Push(str.Clone(label))
+end
+ret out
+end
+func _local_name(dotted: str): Vector<str>:
+mut out := str.Split(dotted, ".")
+out.Push(str.Clone("local"))
+ret out
+end
+func _service_name(name: str, kind: str): Vector<str>:
+mut out := Vector {} as Vector<str>
+out.Push(str.Clone(name))
+mut rest := _local_name(kind)
+each label in rest:
+out.Push(label)
+end
+rest.Free()
+ret out
+end
+func _dotted(labels: Vector<str>): str:
+mut sb := str.NewBuilder()
+repeat labels.Len() in i:
+if i > 0:
+str.BufAppend(sb, ".")
+end
+str.BufAppend(sb, labels.Get(i))
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+func _option(sock: rawsock.Socket, name: int, value: int, second: int, size: int): bool:
+p := mem.Allocate(8 as u64)
+defer mem.Free(p)
+(p as int*)[0] = value
+(p as int*)[1] = second
+ret rawsock.SetOpt(sock, 0, name, p, size) == 0
+end
+func _is_group(address: str): bool:
+first := rawsock.ResolveAddr4Raw(address) & 255
+ret first >= 224 and first < 240
+end
+func _prepare(sock: rawsock.Socket, config: Config, join: bool): bool:
+if not _is_group(config.group):
+ret true
+end
+shared := SALAM_OS_WINDOWS or SALAM_OS_MAC or SALAM_OS_BSD
+from := config.interface == "" ? 0 : rawsock.ResolveAddr4Raw(config.interface)
+_ttl := _option(sock, shared ? 10 : 33, 255, 0, 4)
+if from != 0 and not _option(sock, shared ? 9 : 32, from, 0, 4):
+ret false
+end
+ret not join or _option(sock, shared ? 12 : 35, rawsock.ResolveAddr4Raw(config.group), from, 8)
+end
+func _send(sock: rawsock.Socket, host: str, port: int, p: Packet) throw:
+mut b := try Encode(p)
+defer compress.BufFree(b)
+if rawsock.SendToBytes(sock, host, port, b.data, b.len) != b.len:
+throw Error.New(ErrorKind.Unavailable, "the packet could not be sent").Wrap("mdns")
+end
+end
+func _ask(sock: rawsock.Socket, config: Config, name: Vector<str>, rtype: int) throw:
+mut p := Packet {}
+defer FreePacket(p)
+p.questions.Push(Question { name = _copy_labels(name), rtype = rtype })
+try _send(sock, config.group, config.port, p)
+end
+func _ask_again(sock: rawsock.Socket, config: Config, name: Vector<str>):
+try:
+try _ask(sock, config, name, TypeAny)
+catch e:
+e.Release()
+end
+end
+func _free_host(host &: str):
+if host.Len() > 0:
+mem.Free(host as void*)
+host = ""
+end
+end
+func _known(held: Vector<Record>, r: Record): bool:
+each h in held:
+if h.rtype == r.rtype and h.port == r.port and h.address == r.address and _same_name(h.name, r.name) and _same_name(h.target, r.target):
+ret true
+end
+end
+ret false
+end
+func _find_record(held: Vector<Record>, name: Vector<str>, rtype: int): int:
+repeat held.Len() in i:
+if held.Get(i).rtype == rtype and _same_name(held.Get(i).name, name):
+ret i
+end
+end
+ret -1
+end
+func _take(held &: Vector<Record>, p &: Packet):
+repeat p.records.Len() in i:
+mut r := p.records.Get(i)
+wanted := r.rtype == dns.TypePTR or r.rtype == TypeSRV or r.rtype == dns.TypeTXT or r.rtype == dns.TypeA
+if wanted and r.ttl > 0 and held.Len() < _MAX_HELD and not _known(held, r):
+held.Push(r)
+else:
+_free_record(r)
+end
+end
+p.records.Clear()
+end
+func _collect(held: Vector<Record>, kind: str, wanted: Vector<str>): Vector<Service>:
+mut out := Vector {} as Vector<Service>
+each h in held:
+if h.rtype != dns.TypePTR or h.target.Len() < 2 or not _same_name(h.name, wanted):
+continue
+end
+at := _find_record(held, h.target, TypeSRV)
+if at < 0 or out.Len() >= _MAX_FOUND:
+continue
+end
+srv := held.Get(at)
+mut s := Service {
+name = str.Clone(h.target.Get(0)),
+kind = str.Clone(kind),
+host = _dotted(srv.target),
+port = srv.port
+}
+box := _find_record(held, srv.target, dns.TypeA)
+if box >= 0:
+s.address = str.Clone(held.Get(box).address)
+end
+note := _find_record(held, h.target, dns.TypeTXT)
+if note >= 0:
+each v in held.Get(note).text:
+s.text.Push(v)
+end
+end
+out.Push(s)
+end
+ret out
+end
+@en "IsSupported"
+@fa "پشتیبانی می‌شود"
+pub func IsSupported(): bool:
+ret _has_sockets() and not SALAM_OS_WASM
+end
+@en "FreeServices"
+@fa "آزادسازی خدمت‌ها"
+pub func FreeServices(list &: Vector<Service>):
+repeat list.Len() in i:
+mut s := list.Get(i)
+mem.Free(s.name as void*)
+mem.Free(s.kind as void*)
+mem.Free(s.host as void*)
+if s.address.Len() > 0:
+mem.Free(s.address as void*)
+end
+s.text.Free()
+end
+list.Free()
+end
+@en "Find"
+@fa "یافتن"
+pub func Find(kind: str, wait_ms: int, config: Config): Vector<Service> throw:
+mut wanted := _local_name(kind)
+defer dnswire.FreeLabels(wanted)
+sock := rawsock.BindShared(config.interface, 0)
+if not rawsock.Ok(sock) or not _prepare(sock, config, false):
+rawsock.Close(sock)
+throw Error.New(ErrorKind.Unavailable, "no socket for the local network").Wrap("mdns")
+end
+defer rawsock.Close(sock)
+try _ask(sock, config, wanted, dns.TypePTR)
+mut held := Vector {} as Vector<Record>
+buf := mem.Allocate(_MAX_PACKET as u64)
+defer mem.Free(buf)
+start := time.MonoMillis()
+mut seen := 0
+mut asked := 0
+mut left := wait_ms
+until left > 0 and rawsock.WaitReadable(sock, left):
+mut host := ""
+mut port := 0
+n := rawsock.RecvFromBytes(sock, buf, _MAX_PACKET, host, port)
+_free_host(host)
+if n > 0 and port == config.port:
+try:
+mut p := try Decode(buf, n)
+if p.response:
+_take(held, p)
+end
+FreePacket(p)
+catch e:
+e.Release()
+end
+repeat held.Len() in i:
+h := held.Get(i)
+if asked < _MAX_FOUND and i >= seen and h.rtype == dns.TypePTR and _same_name(h.name, wanted) and _find_record(held, h.target, TypeSRV) < 0:
+_ask_again(sock, config, h.target)
+asked++
+end
+end
+seen = held.Len()
+end
+left = wait_ms - ((time.MonoMillis() - start) as int)
+end
+out := _collect(held, kind, wanted)
+repeat held.Len() in i:
+mut h := held.Get(i)
+_free_record(h)
+end
+held.Free()
+ret out
+end
+@en "net/mdns"
+@fa "ام‌دی‌ان‌اس"
+package mdns
+import compress
+import mem
+import net.dns
+import net.internal.dnswire
+import str
+@en "Port"
+@fa "درگاه"
+pub const Port := 5353
+@en "Group"
+@fa "گروه"
+pub const Group := "224.0.0.251"
+@en "TypeSRV"
+@fa "نوع اس آر وی"
+pub const TypeSRV := 33
+@en "TypeAny"
+@fa "نوع همه"
+pub const TypeAny := 255
+const _MAX_PACKET := 9000
+const _MAX_RECORDS := 256
+const _MAX_TEXT := 1300
+@en "Question"
+@fa "پرسش"
+pub struct Question:
+@en "name"
+@fa "نام"
+pub name: Vector<str> = Vector {}
+@en "rtype"
+@fa "نوع رکورد"
+pub rtype: int = 0
+@en "unicast"
+@fa "پاسخ مستقیم"
+pub unicast: bool = false
+end
+@en "Record"
+@fa "رکورد"
+pub struct Record:
+@en "name"
+@fa "نام"
+pub name: Vector<str> = Vector {}
+@en "rtype"
+@fa "نوع رکورد"
+pub rtype: int = 0
+@en "ttl"
+@fa "زمان ماندگاری"
+pub ttl: int = 0
+@en "flush"
+@fa "جایگزین قبلی"
+pub flush: bool = false
+@en "target"
+@fa "مقصد"
+pub target: Vector<str> = Vector {}
+@en "port"
+@fa "درگاه"
+pub port: int = 0
+@en "address"
+@fa "نشانی"
+pub address: str = ""
+@en "text"
+@fa "متن"
+pub text: Vector<u8> = Vector {}
+end
+@en "Packet"
+@fa "بسته"
+pub struct Packet:
+@en "id"
+@fa "شناسه"
+pub id: int = 0
+@en "response"
+@fa "پاسخ است"
+pub response: bool = false
+@en "truncated"
+@fa "بریده شده"
+pub truncated: bool = false
+@en "questions"
+@fa "پرسش‌ها"
+pub questions: Vector<Question> = Vector {}
+@en "records"
+@fa "رکوردها"
+pub records: Vector<Record> = Vector {}
+end
+@en "Config"
+@fa "پیکربندی"
+pub struct Config:
+@en "interface"
+@fa "رابط شبکه"
+pub interface: str = ""
+@en "group"
+@fa "گروه"
+pub group: str = Group
+@en "port"
+@fa "درگاه"
+pub port: int = Port
+end
+@en "Service"
+@fa "خدمت"
+pub struct Service:
+@en "name"
+@fa "نام"
+pub name: str = ""
+@en "kind"
+@fa "نوع"
+pub kind: str = ""
+@en "host"
+@fa "میزبان"
+pub host: str = ""
+@en "port"
+@fa "درگاه"
+pub port: int = 0
+@en "address"
+@fa "نشانی"
+pub address: str = ""
+@en "text"
+@fa "متن"
+pub text: Vector<u8> = Vector {}
+end
+package mdns
+const _MAX_SERVICES := 32
+const _MAX_ANSWERS := 200
+@en "Responder"
+@fa "پاسخ‌گو"
+pub struct Responder:
+@en "fd"
+@fa "توصیفگر"
+pub fd: i64 = -1
+@en "config"
+@fa "پیکربندی"
+pub config: Config = Config {}
+@en "services"
+@fa "خدمت‌ها"
+pub services: Vector<Service> = Vector {}
+_window: i64 = 0
+_answers: int = 0
+@en "Add"
+@fa "افزودن"
+pub mut func Add(s: Service) throw:
+mut p := Packet { response = true }
+defer FreePacket(p)
+_service_records(s, 120, true, p)
+mut bytes := try Encode(p)
+compress.BufFree(bytes)
+if this.services.Len() >= _MAX_SERVICES or s.port < 1 or s.port > 65535:
+throw Error.New(ErrorKind.InvalidArgument, "too many services, or a port outside 1 to 65535").Wrap("mdns")
+end
+mut own := Service {
+name = str.Clone(s.name),
+kind = str.Clone(s.kind),
+host = str.Clone(s.host),
+port = s.port
+}
+if s.address.Len() > 0:
+own.address = str.Clone(s.address)
+end
+each v in s.text:
+own.text.Push(v)
+end
+this.services.Push(own)
+try _send(rawsock.FromFd(this.fd), this.config.group, this.config.port, p)
+end
+@en "Step"
+@fa "گام"
+pub mut func Step(wait_ms: int): bool: sock := rawsock.FromFd(this.fd)
+if this.fd < 0 or not rawsock.WaitReadable(sock, wait_ms):
+ret false
+end
+buf := mem.Allocate(_MAX_PACKET as u64)
+defer mem.Free(buf)
+mut host := ""
+mut port := 0
+n := rawsock.RecvFromBytes(sock, buf, _MAX_PACKET, host, port)
+defer _free_host(host)
+if n <= 0 or port == 0 or not _is_local(host):
+ret false
+end
+try:
+mut asked := try Decode(buf, n)
+hit := not asked.response and this._answer(sock, asked, host, port)
+FreePacket(asked)
+ret hit
+catch e:
+e.Release()
+end
+ret false
+end
+mut func _answer(sock: rawsock.Socket, asked: Packet, host: str, port: int): bool: now := time.MonoMillis()
+if now - this._window >= 1000:
+this._window = now
+this._answers = 0
+end
+direct := port != this.config.port
+mut any := false
+each s in this.services:
+mut at := -1
+repeat asked.questions.Len() in i:
+if at < 0 and _asks_for(asked.questions.Get(i), s):
+at = i
+end
+end
+if at < 0 or this._answers >= _MAX_ANSWERS:
+continue
+end
+mut answer := Packet { response = true }
+_service_records(s, direct ? 10 : 120, not direct, answer)
+if direct:
+answer.id = asked.id
+q := asked.questions.Get(at)
+answer.questions.Push(Question { name = _copy_labels(q.name), rtype = q.rtype })
+end
+this._answers++
+any = _try_send(sock, direct ? host : this.config.group, port, answer) or any
+FreePacket(answer)
+end
+ret any
+end
+@en "Close"
+@fa "بستن"
+pub mut func Close(): if this.fd < 0:
+ret
+end
+sock := rawsock.FromFd(this.fd)
+each s in this.services:
+mut p := Packet { response = true }
+_service_records(s, 0, true, p)
+_bye := _try_send(sock, this.config.group, this.config.port, p)
+FreePacket(p)
+end
+rawsock.Close(sock)
+this.fd = -1
+FreeServices(this.services)
+end
+end
+func _try_send(sock: rawsock.Socket, host: str, port: int, p: Packet): bool:
+try:
+try _send(sock, host, port, p)
+ret true
+catch e:
+e.Release()
+end
+ret false
+end
+func _is_local(address: str): bool:
+raw := rawsock.ResolveAddr4Raw(address)
+a := raw & 255
+b := (raw >> 8) & 255
+ret a == 127 or a == 10 or (a == 192 and b == 168) or (a == 169 and b == 254) or (a == 172 and b >= 16 and b < 32)
+end
+func _service_records(s: Service, ttl: int, flush: bool, out &: Packet):
+out.records.Push(Record {
+name = _local_name(s.kind),
+rtype = dns.TypePTR,
+ttl = ttl,
+target = _service_name(s.name, s.kind)
+})
+out.records.Push(Record {
+name = _service_name(s.name, s.kind),
+rtype = TypeSRV,
+ttl = ttl,
+flush = flush,
+port = s.port,
+target = str.Split(s.host, ".")
+})
+mut note := Record { name = _service_name(s.name, s.kind), rtype = dns.TypeTXT, ttl = ttl, flush = flush }
+each v in s.text:
+note.text.Push(v)
+end
+out.records.Push(note)
+if s.address.Len() > 0:
+out.records.Push(Record {
+name = str.Split(s.host, "."),
+rtype = dns.TypeA,
+ttl = ttl,
+flush = flush,
+address = str.Clone(s.address)
+})
+end
+end
+func _asks_for(q: Question, s: Service): bool:
+mut kind := _local_name(s.kind)
+mut full := _service_name(s.name, s.kind)
+mut host := str.Split(s.host, ".")
+any := q.rtype == TypeAny
+hit := ((any or q.rtype == dns.TypePTR) and _same_name(q.name, kind)) or ((any or q.rtype == TypeSRV or q.rtype == dns.TypeTXT) and _same_name(q.name, full)) or ((any or q.rtype == dns.TypeA) and _same_name(q.name, host))
+dnswire.FreeLabels(kind)
+dnswire.FreeLabels(full)
+dnswire.FreeLabels(host)
+ret hit
+end
+@en "NewResponder"
+@fa "پاسخ‌گوی جدید"
+pub func NewResponder(config: Config): Responder throw:
+sock := rawsock.BindShared(_is_group(config.group) ? "" : config.group, config.port)
+if not rawsock.Ok(sock) or not _prepare(sock, config, true):
+rawsock.Close(sock)
+throw Error.New(ErrorKind.Unavailable, "the discovery port could not be opened").Wrap("mdns")
+end
+mut own := config
+own.port = rawsock.LocalPort(sock)
+ret Responder { fd = sock.fd, config = own }
+end
+package mdns
+func _wrong(why: str): Error:
+ret Error.New(ErrorKind.Syntax, why).Wrap("mdns")
+end
+func _address4(data: void*, at: int): str:
+mut sb := str.NewBuilder()
+repeat 4 in i:
+if i > 0:
+str.BufAppend(sb, ".")
+end
+part := str.FromInt(dnswire.Byte(data, at + i) as i64)
+str.BufAppend(sb, part)
+mem.Free(part as void*)
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+func _free_record(r &: Record):
+dnswire.FreeLabels(r.name)
+dnswire.FreeLabels(r.target)
+if r.address.Len() > 0:
+mem.Free(r.address as void*)
+r.address = ""
+end
+r.text.Free()
+end
+func _read_record(data: void*, n: int, at: int, next &: int, why &: str): Record:
+mut r := Record {}
+mut p := 0
+r.name = dnswire.ReadLabels(data, n, at, p)
+if p < 0 or p + 10 > n:
+why = "a record name is malformed"
+ret r
+end
+r.rtype = dnswire.Get16(data, p)
+r.flush = dnswire.Byte(data, p + 2) >= 128
+r.ttl = dnswire.GetTTL(data, p + 4)
+size := dnswire.Get16(data, p + 8)
+start := p + 10
+stop := start + size
+if stop > n:
+why = "a record runs past the end of the packet"
+ret r
+end
+mut used := stop
+switch r.rtype:
+1:
+if size != 4:
+why = "an address record has the wrong size"
+ret r
+end
+r.address = _address4(data, start)
+break
+end
+12, 33:
+mut from := start
+if r.rtype == TypeSRV:
+if size < 7:
+why = "a service record is too short"
+ret r
+end
+r.port = dnswire.Get16(data, start + 4)
+from = start + 6
+end
+r.target = dnswire.ReadLabels(data, stop, from, used)
+if used != stop:
+why = "the target of a record is malformed"
+ret r
+end
+break
+end
+16:
+if size > _MAX_TEXT:
+why = "a text record is larger than 1300 bytes"
+ret r
+end
+repeat size in i:
+r.text.Push(dnswire.Byte(data, start + i) as u8)
+end
+break
+end
+end
+next = stop
+ret r
+end
+func _put16(b &: compress.ByteBuf, v: int):
+compress.BufPush(b, (v >> 8) & 255)
+compress.BufPush(b, v & 255)
+end
+func _put_address4(b &: compress.ByteBuf, address: str): bool:
+mut parts := str.Split(address, ".")
+defer parts.FreeAll()
+if parts.Len() != 4:
+ret false
+end
+repeat 4 in i:
+mut ok := false
+v := str.ToInt64(parts.Get(i), ok)
+if not ok or v < 0 or v > 255:
+ret false
+end
+compress.BufPush(b, v as int)
+end
+ret true
+end
+func _put_data(b &: compress.ByteBuf, r: Record): bool:
+if r.rtype == dns.TypeA:
+ret _put_address4(b, r.address)
+end
+if r.rtype == dns.TypePTR:
+ret dnswire.PutLabels(b, r.target)
+end
+if r.rtype == TypeSRV:
+_put16(b, 0)
+_put16(b, 0)
+_put16(b, r.port)
+ret dnswire.PutLabels(b, r.target)
+end
+if r.rtype == dns.TypeTXT and r.text.Len() <= _MAX_TEXT:
+if r.text.Len() == 0:
+compress.BufPush(b, 0)
+end
+each v in r.text:
+compress.BufPush(b, v as int)
+end
+ret true
+end
+ret false
+end
+func _put_record(b &: compress.ByteBuf, r: Record): bool:
+if not dnswire.PutLabels(b, r.name):
+ret false
+end
+_put16(b, r.rtype)
+_put16(b, r.flush ? 32769 : 1)
+_put16(b, (r.ttl >> 16) & 32767)
+_put16(b, r.ttl & 65535)
+size_at := b.len
+_put16(b, 0)
+start := b.len
+if not _put_data(b, r):
+ret false
+end
+size := b.len - start
+compress.BufSet(b, size_at, size >> 8)
+compress.BufSet(b, size_at + 1, size & 255)
+ret true
+end
+func _same_key(text: Vector<u8>, at: int, size: int, key: str): bool:
+n := key.Len()
+if size < n or (size > n and text.Get(at + n) != (61 as u8)):
+ret false
+end
+repeat n in i:
+mut a := text.Get(at + i) as int
+mut b := (key[i] as int) & 255
+if a >= 65 and a <= 90: a += 32 end
+if b >= 65 and b <= 90: b += 32 end
+if a != b:
+ret false
+end
+end
+ret true
+end
+@en "FreePacket"
+@fa "آزادسازی بسته"
+pub func FreePacket(p &: Packet):
+repeat p.questions.Len() in i:
+mut q := p.questions.Get(i)
+dnswire.FreeLabels(q.name)
+end
+p.questions.Free()
+repeat p.records.Len() in i:
+mut r := p.records.Get(i)
+_free_record(r)
+end
+p.records.Free()
+end
+@en "Decode"
+@fa "کدگشایی"
+pub func Decode(data: void*, n: int): Packet throw:
+if n < 12:
+throw _wrong("a packet is shorter than its 12 byte header")
+end
+if n > _MAX_PACKET:
+throw _wrong("a packet is larger than 9000 bytes")
+end
+mut out := Packet {
+id = dnswire.Get16(data, 0),
+response = dnswire.Byte(data, 2) >= 128,
+truncated = (dnswire.Byte(data, 2) & 2) != 0
+}
+asked := dnswire.Get16(data, 4)
+given := dnswire.Get16(data, 6) + dnswire.Get16(data, 8) + dnswire.Get16(data, 10)
+if asked + given > _MAX_RECORDS:
+throw _wrong("a packet has more than 256 questions and records")
+end
+mut at := 12
+mut why := ""
+repeat asked:
+mut p := 0
+mut name := dnswire.ReadLabels(data, n, at, p)
+if p < 0 or p + 4 > n:
+dnswire.FreeLabels(name)
+why = "a question is malformed"
+break
+end
+out.questions.Push(Question {
+name = name, rtype = dnswire.Get16(data, p), unicast = dnswire.Byte(data, p + 2) >= 128
+})
+at = p + 4
+end
+mut left := given
+until left > 0 and why == "":
+mut r := _read_record(data, n, at, at, why)
+if why == "":
+out.records.Push(r)
+else:
+_free_record(r)
+end
+left--
+end
+if why != "":
+FreePacket(out)
+throw _wrong(why)
+end
+ret out
+end
+@en "Encode"
+@fa "کدگذاری"
+pub func Encode(p: Packet): compress.ByteBuf throw:
+mut b := compress.NewByteBuf()
+_put16(b, p.id)
+_put16(b, (p.response ? 33792 : 0) + (p.truncated ? 512 : 0))
+_put16(b, p.questions.Len())
+_put16(b, p.records.Len())
+_put16(b, 0)
+_put16(b, 0)
+mut ok := p.questions.Len() + p.records.Len() <= _MAX_RECORDS
+each q in p.questions:
+ok = ok and dnswire.PutLabels(b, q.name)
+_put16(b, q.rtype)
+_put16(b, q.unicast ? 32769 : 1)
+end
+each r in p.records:
+ok = ok and _put_record(b, r)
+end
+if not ok or b.len > _MAX_PACKET:
+compress.BufFree(b)
+throw _wrong("a name, an address or the size of the packet is not valid")
+end
+ret b
+end
+@en "AddText"
+@fa "افزودن متن"
+pub func AddText(text &: Vector<u8>, key: str, value: str): bool:
+size := key.Len() + 1 + value.Len()
+if key.Len() == 0 or key.Includes("=") or size > 255 or text.Len() + size + 1 > _MAX_TEXT:
+ret false
+end
+text.Push(size as u8)
+repeat key.Len() in i:
+text.Push(key[i] as u8)
+end
+text.Push(61 as u8)
+repeat value.Len() in i:
+text.Push(value[i] as u8)
+end
+ret true
+end
+@en "GetText"
+@fa "گرفتن متن"
+pub func GetText(text: Vector<u8>, key: str, found &: bool): str:
+found = false
+mut at := 0
+mut sb := str.NewBuilder()
+until at < text.Len() and not found:
+size := text.Get(at) as int
+if at + 1 + size > text.Len():
+break
+end
+if key.Len() > 0 and _same_key(text, at + 1, size, key):
+found = true
+mut from := at + 2 + key.Len()
+until from < at + 1 + size:
+str.BufAppendChar(sb, text.Get(from) as int)
+from++
+end
+end
+at += size + 1
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
 end
 @en "net/mime"
 @fa "مایم"
@@ -504068,6 +505038,10 @@ mut id := _free_slot()
 if id < 0:
 id = _clients.Len()
 _clients.Push(ClientSlot {})
+else:
+closed := _clients.Get(id)
+mem.Free(closed.host as void*)
+mem.Free(closed.path as void*)
 end
 round := _clients.Get(id).round + 1
 _clients.Set(id, ClientSlot {

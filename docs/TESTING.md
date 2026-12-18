@@ -533,7 +533,7 @@ end
 
 | Function | Persian | Meaning |
 | --- | --- | --- |
-| `testing.Log(msg)` | `ثبت گزارش` | print a note at once, indented under the test like a failure |
+| `testing.Log(msg)` | `ثبت گزارش` | print a note at once, indented under the test with the file and line of the call, like a failure |
 | `testing.TempDir()` | `پوشه موقت آزمون` | create a new, empty directory under the system temp directory; every call gives a different one, and it is removed when the test ends |
 | `testing.Cleanup(fn)` | `پاک سازی` | run `fn` when the test (or subtest) ends; functions run in reverse order of registration |
 | `testing.Run(name, fn)` | `اجرای زیرآزمون` | run `fn` as a subtest named `parent/name`, with its own verdict; returns `true` when it passed |
@@ -598,7 +598,8 @@ functions keep setup out of the measurement:
   loop is timed; `Loop` grows the count itself and prints the `bench` line.
 - `testing.BenchReset()` (Persian `بازنشانی زمان محک`): call it after the setup
   in a body without `Loop`, and the time spent so far in that iteration is not
-  counted.
+  counted. The setup itself still runs again on every iteration, so a slow
+  setup makes the benchmark slow to finish; use `Loop` when the setup is heavy.
 
 ```salam fragment
 func bench_sum():
@@ -720,8 +721,10 @@ prints a line diff when they differ. `name` may contain `/` to use
 subdirectories of `testdata`. A name that starts with `/`, has a `..` part,
 or contains `\` or `:` is a failure, so a test never reads or writes a file
 outside `testdata`. Run the tests with `SALAM_TEST_UPDATE=1`
-(what `salam test --update` sets) to write the files instead; review the
-change with `git diff` and commit the files with the test.
+(what `salam test --update` sets) to write the files instead. A file whose
+content changes gets an `updated <path>` line in the test's output
+(`--verbose` shows it for a passing test). Review the change with `git diff`
+and commit the files with the test.
 
 ```salam fragment
 func test_render_report():

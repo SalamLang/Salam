@@ -39,6 +39,10 @@ const _K_ENUM := 8
 
 const _K_CHAR := 9
 
+const _K_CASE := 10
+
+const _DATA_MARK := 31
+
 const _FROM_PATH := 1
 
 const _FROM_QUERY := 2
@@ -76,6 +80,7 @@ struct _Def:
     pub props: Vector<_Prop> = Vector {}
     pub vals: Vector<str> = Vector {}
     pub is_enum: bool = false
+    pub is_case: bool = false
     pub rules: Vector<_Rule> = Vector {}
 end
 
@@ -406,6 +411,7 @@ func _parse_node(sc &: _Schema, s: str, n: int, p: int): int:
             nd.def = d
             nd.kind = _K_OBJ
             if sc.defs.Get(d).is_enum: nd.kind = _K_ENUM end
+            if sc.defs.Get(d).is_case: nd.kind = _K_CASE end
         end
         ret _push_node(sc, nd)
     end
@@ -437,7 +443,7 @@ func _parse_node(sc &: _Schema, s: str, n: int, p: int): int:
             nd.kind = _K_INT
             f := _find(s, n, p, "format")
             if f >= 0 and _raw_is(s, f, _str_end(s, n, f), "int64"): nd.wide = true end
-            if _num_is(s, n, _find(s, n, p, "minimum"), "0"): nd.unsigned = true end
+            if _num_is(s, n, _find(s, n, p, "minimum"), "0") and _find(s, n, p, "maximum") < 0: nd.unsigned = true end
         else _raw_is(s, t, te, "number"):
             nd.kind = _K_NUM
         else _raw_is(s, t, te, "boolean"):
@@ -514,10 +520,7 @@ func _parse_rules(d &: _Def, s: str, n: int, p: int):
     end
 end
 
-func _parse_def(sc &: _Schema, di: int, s: str, n: int, p: int):
-    mut d := sc.defs.Get(di)
-    d.title = _str_at(s, n, _find(s, n, p, "title"))
-    if d.title.Len() == 0: d.title = d.name end
+func _parse_members(sc &: _Schema, d &: _Def, s: str, n: int, p: int):
     en := _find(s, n, p, "enum")
     if en >= 0:
         its := _items(s, n, en)
@@ -536,6 +539,20 @@ func _parse_def(sc &: _Schema, di: int, s: str, n: int, p: int):
         end
         ks.Free()
     end
+end
+
+func _parse_def(sc &: _Schema, di: int, s: str, n: int, p: int):
+    mut d := sc.defs.Get(di)
+    d.title = _str_at(s, n, _find(s, n, p, "title"))
+    if d.title.Len() == 0: d.title = d.name end
+    _parse_members(sc, d, s, n, p)
+    if d.is_case:
+        arms := _items(s, n, _find(s, n, p, "oneOf"))
+        each arm in arms:
+            _parse_members(sc, d, s, n, arm)
+        end
+        arms.Free()
+    end
     _parse_rules(d, s, n, p)
     sc.defs.Set(di, d)
 end
@@ -548,7 +565,7 @@ func _parse_schema(env: str): _Schema:
     defer ks.Free()
     each k in ks:
         body := _value_after_key(env, n, k)
-        sc.defs.Push(_Def { name = _str_at(env, n, k), is_enum = _find(env, n, body, "enum") >= 0 })
+        sc.defs.Push(_Def { name = _str_at(env, n, k), is_enum = _find(env, n, body, "enum") >= 0, is_case = _find(env, n, body, "oneOf") >= 0 })
     end
     repeat ks.Len() in i:
         _parse_def(sc, i, env, n, _value_after_key(env, n, ks.Get(i)))
@@ -620,21 +637,6 @@ func _camel(s: str): str:
     ret str.BufStr(b)
 end
 
-func _snake(s: str): str:
-    mut b := str.NewBuilder()
-    defer str.BufFree(b)
-    repeat s.Len() in i:
-        c := _byte(s, i)
-        if _is_upper(c):
-            str.BufAppendChar(b, 95)
-            str.BufAppendChar(b, c + 32)
-        else:
-            str.BufAppendChar(b, c)
-        end
-    end
-    ret str.BufStr(b)
-end
-
 func _prop_index(d: _Def, key: str): int:
     repeat d.props.Len() in i:
         if _name_is(key, d.props.Get(i).name): ret i end
@@ -668,10 +670,40 @@ func _path_join(path: str, key: str): str:
     ret path + "." + key
 end
 
+func _has_byte(s: str, b: int): bool:
+    repeat s.Len() in i:
+        if _byte(s, i) == b: ret true end
+    end
+    ret false
+end
+
+func _swap_byte(s: str, old: int, new: int): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    repeat s.Len() in i:
+        c := _byte(s, i)
+        str.BufAppendChar(b, c == old ? new : c)
+    end
+    ret str.BufStr(b)
+end
+
+func _data_join(path: str, key: str): str:
+    if _cfg.output.keys != "camel" or not _has_byte(key, 95): ret _path_join(path, key) end
+    kept := _swap_byte(key, 95, _DATA_MARK)
+    defer mem.Free(kept as void*)
+    ret _path_join(path, kept)
+end
+
 func _fault(c: _Call*, field: str, code: str, ctx: str):
     mut f := field
     if f.Len() > 64: f = f.Substr(0, 64) else: f = str.Clone(f) end
-    c.faults.Push(_Fault { field = _own(c, f), code = code, context = ctx })
+    if _cfg.output.keys != "camel" or not _has_byte(f, _DATA_MARK):
+        c.faults.Push(_Fault { field = _own(c, f), code = code, context = ctx })
+        ret
+    end
+    marked := _own(c, f)
+    named := _own(c, _camel(marked))
+    c.faults.Push(_Fault { field = _own(c, _swap_byte(marked, _DATA_MARK, 95)), shown = _own(c, _swap_byte(named, _DATA_MARK, 95)), code = code, context = ctx })
 end
 
 func _values_ctx(c: _Call*, vals: Vector<str>): str:
@@ -816,6 +848,41 @@ func _free_mems(v &: Vector<_Mem>):
     v.Free()
 end
 
+func _check_case(c: _Call*, sc: _Schema*, di: int, s: str, a: int, e: int, path: str, np: str, req: Vector<str>, depth: int):
+    d := sc.defs.Get(di)
+    mut mems := Vector {} as Vector<_Mem>
+    defer _free_mems(mems)
+    if _members(s, e, a, mems) < 0 or mems.Len() != 1:
+        _fault(c, path, "type", "")
+        ret
+    end
+    m := mems.Get(0)
+    pi := _prop_index(d, m.key)
+    if pi < 0:
+        f := _path_join(path, m.key)
+        _fault(c, f, "unknown", "")
+        mem.Free(f as void*)
+        ret
+    end
+    pr := d.props.Get(pi)
+    f := _data_join(path, pr.name)
+    n2 := _path_join(np, pr.name)
+    mut need := req.Copy()
+    mut own := Vector {} as Vector<str>
+    each ip in sc.defs.Get(sc.nodes.Get(pr.node).def).props:
+        if not sc.nodes.Get(ip.node).nullable:
+            key := _path_join(n2, ip.name)
+            own.Push(key)
+            need.Push(key)
+        end
+    end
+    _check_val(c, sc, pr.node, s, m.a, m.b, f, n2, need, depth + 1)
+    need.Free()
+    _free_strs(own)
+    mem.Free(f as void*)
+    mem.Free(n2 as void*)
+end
+
 func _check_val(c: _Call*, sc: _Schema*, ni: int, s: str, a: int, e: int, path: str, np: str, req: Vector<str>, depth: int):
     nd := sc.nodes.Get(ni)
     ch := _byte(s, a)
@@ -844,7 +911,9 @@ func _check_val(c: _Call*, sc: _Schema*, ni: int, s: str, a: int, e: int, path: 
         if ch != 45 and (ch < 48 or ch > 57): _fault(c, path, "type", "") end
     else k == _K_BOOL:
         if ch != 116 and ch != 102: _fault(c, path, "type", "") end
-    else k == _K_ENUM:
+    else k == _K_CASE and ch == 123:
+        _check_case(c, sc, nd.def, s, a, e, path, np, req, depth)
+    else k == _K_ENUM or k == _K_CASE:
         if ch != 34:
             _fault(c, path, "type", "")
         else:
@@ -881,7 +950,7 @@ func _check_val(c: _Call*, sc: _Schema*, ni: int, s: str, a: int, e: int, path: 
             mut seen := HashMap {} as HashMap<str, bool>
             defer seen.Free()
             each m in mems:
-                p2 := _path_join(path, m.key)
+                p2 := _data_join(path, m.key)
                 if seen.Has(m.key): _fault(c, p2, "duplicate", "") end
                 seen.Put(m.key, true)
                 _check_val(c, sc, nd.item, s, m.a, m.b, p2, np, req, depth + 1)
@@ -1052,7 +1121,7 @@ func _coerce(sc: _Schema*, ni: int, v: str, ok &: bool): str:
     if ni < 0: ret _quote(v) end
     nd := sc.nodes.Get(ni)
     k := nd.kind
-    if k == _K_STR or k == _K_CHAR or k == _K_ENUM or k == _K_ANY: ret _quote(v) end
+    if k == _K_STR or k == _K_CHAR or k == _K_ENUM or k == _K_CASE or k == _K_ANY: ret _quote(v) end
     if k == _K_INT or k == _K_NUM:
         t := str.ToEnglishDigits(v)
         n := t.Len()
@@ -1316,7 +1385,25 @@ func _span_into(b &: str.StringBuilder, s: str, a: int, e: int):
     end
 end
 
-func _rekey_into(b &: str.StringBuilder, s: str, n: int, p: int, mode: int, omit: bool, depth: int): int:
+func _item_node(sc: _Schema*, ni: int): int:
+    if ni < 0: ret -1 end
+    nd := sc.nodes.Get(ni)
+    ret nd.kind == _K_ARR or nd.kind == _K_MAP ? nd.item : -1
+end
+
+func _has_props(nd: _Node): bool:
+    ret nd.def >= 0 and (nd.kind == _K_OBJ or nd.kind == _K_CASE)
+end
+
+func _key_node(sc: _Schema*, ni: int, key: str): int:
+    if ni < 0: ret -1 end
+    nd := sc.nodes.Get(ni)
+    if not _has_props(nd): ret -1 end
+    pi := _prop_index(sc.defs.Get(nd.def), key)
+    ret pi < 0 ? -1 : sc.defs.Get(nd.def).props.Get(pi).node
+end
+
+func _rekey_into(b &: str.StringBuilder, sc: _Schema*, ni: int, s: str, n: int, p: int, camel: bool, omit: bool, depth: int): int:
     e := _val_end(s, n, p, depth)
     if e < 0: ret -1 end
     c := _byte(s, p)
@@ -1329,7 +1416,7 @@ func _rekey_into(b &: str.StringBuilder, s: str, n: int, p: int, mode: int, omit
         its := _items(s, e, p)
         repeat its.Len() in i:
             if i > 0: str.BufAppendChar(b, 44) end
-            _rekey_into(b, s, e, its.Get(i), mode, omit, depth + 1)
+            _rekey_into(b, sc, _item_node(sc, ni), s, e, its.Get(i), camel, omit, depth + 1)
         end
         its.Free()
         str.BufAppendChar(b, 93)
@@ -1345,19 +1432,17 @@ func _rekey_into(b &: str.StringBuilder, s: str, n: int, p: int, mode: int, omit
         if not first: str.BufAppendChar(b, 44) end
         first = false
         key := _unq(s, k, _str_end(s, e, k))
-        if mode == 1:
+        data := ni >= 0 and sc.nodes.Get(ni).kind == _K_MAP
+        if camel and not data and (ni < 0 or sc.nodes.Get(ni).kind != _K_CASE):
             nk := _camel(key)
-            _jkey(b, nk)
-            mem.Free(nk as void*)
-        else mode == 2:
-            nk := _snake(key)
             _jkey(b, nk)
             mem.Free(nk as void*)
         else:
             _jkey(b, key)
         end
+        child := data ? _item_node(sc, ni) : _key_node(sc, ni, key)
         mem.Free(key as void*)
-        _rekey_into(b, s, e, vs, mode, omit, depth + 1)
+        _rekey_into(b, sc, child, s, e, vs, camel, omit, depth + 1)
     end
     ks.Free()
     str.BufAppendChar(b, 125)
@@ -1377,18 +1462,67 @@ func _is_empty(s: str, a: int, e: int): bool:
     ret false
 end
 
-func _rekey(s: str, mode: int, omit: bool): str:
+func _rekey(sc: _Schema*, s: str, omit: bool): str:
     mut b := str.NewBuilder()
     defer str.BufFree(b)
     n := s.Len()
     p := _ws(s, n, 0)
-    if _rekey_into(b, s, n, p, mode, omit, 0) < 0: ret str.Clone(s) end
+    camel := sc != null
+    mut root := -1
+    if camel: root = sc.root end
+    if _rekey_into(b, sc, root, s, n, p, camel, omit, 0) < 0: ret str.Clone(s) end
     ret str.BufStr(b)
 end
 
-func _value_into(b &: str.StringBuilder, m: _Mem):
+func _named_into(b &: str.StringBuilder, sc: _Schema*, ni: int, s: str, a: int, e: int, depth: int):
+    nd := sc.nodes.Get(ni)
+    c := _byte(s, a)
+    if c == 91 and nd.kind == _K_ARR:
+        str.BufAppendChar(b, 91)
+        its := _items(s, e, a)
+        repeat its.Len() in i:
+            if i > 0: str.BufAppendChar(b, 44) end
+            ia := its.Get(i)
+            _named_into(b, sc, nd.item, s, ia, _val_end(s, e, ia, depth + 1), depth + 1)
+        end
+        its.Free()
+        str.BufAppendChar(b, 93)
+        ret
+    end
+    if c != 123 or (nd.kind != _K_MAP and not _has_props(nd)):
+        _span_into(b, s, a, e)
+        ret
+    end
+    str.BufAppendChar(b, 123)
+    ks := _keys_at(s, e, a)
+    repeat ks.Len() in i:
+        k := ks.Get(i)
+        vs := _value_after_key(s, e, k)
+        ve := _val_end(s, e, vs, depth + 1)
+        if i > 0: str.BufAppendChar(b, 44) end
+        key := _unq(s, k, _str_end(s, e, k))
+        pi := _has_props(nd) ? _prop_index(sc.defs.Get(nd.def), key) : -1
+        if pi >= 0:
+            pr := sc.defs.Get(nd.def).props.Get(pi)
+            _jkey(b, pr.name)
+            _named_into(b, sc, pr.node, s, vs, ve, depth + 1)
+        else:
+            _jkey(b, key)
+            if nd.kind == _K_MAP:
+                _named_into(b, sc, nd.item, s, vs, ve, depth + 1)
+            else:
+                _span_into(b, s, vs, ve)
+            end
+        end
+        mem.Free(key as void*)
+    end
+    ks.Free()
+    str.BufAppendChar(b, 125)
+end
+
+func _value_into(b &: str.StringBuilder, sc: _Schema*, ni: int, m: _Mem):
     if _cfg.output.keys == "camel":
-        _rekey_into(b, m.text, m.b, m.a, 2, false, 1)
+        _named_into(b, sc, ni, m.text, m.a, m.b, 1)
     else:
         _span_into(b, m.text, m.a, m.b)
     end
@@ -1404,7 +1538,7 @@ func _rebuild(sc: _Schema*, d: _Def, mems: Vector<_Mem>): str:
         if not first: str.BufAppendChar(b, 44) end
         first = false
         _jkey(b, d.props.Get(m.prop).name)
-        _value_into(b, m)
+        _value_into(b, sc, d.props.Get(m.prop).node, m)
     end
     mut done := Vector {} as Vector<str>
     defer done.Free()
@@ -1423,7 +1557,7 @@ func _rebuild(sc: _Schema*, d: _Def, mems: Vector<_Mem>): str:
             if not inner_first: str.BufAppendChar(b, 44) end
             inner_first = false
             _jkey(b, ed.props.Get(x.prop).name)
-            _value_into(b, x)
+            _value_into(b, sc, ed.props.Get(x.prop).node, x)
         end
         str.BufAppendChar(b, 125)
     end

@@ -485,6 +485,7 @@ end
     `router.Get(r, "/", home)`. For a `void*` slot, or to cast to a typed C
     function pointer, use **`&fn`** instead. For a _typed_ Salam callback
     (`func (int) int`), pass a **lambda**: `apply((x: int): ret inc(x) end, 3)`.
+    `&fn as func (int) int` is E023: a `func` value is not a plain address.
   - **A generic function becomes a typed value when its type arguments are
     written:** `f := id<int>` is a `func (int) int` (so `f(3)`, `apply(id<int>, 4)`,
     a struct field or `Vector<func (int) int>` all work, on every backend). The
@@ -2001,10 +2002,11 @@ end
   frees corrupt silently; `salam memcheck` finds them for `Allocate`
   blocks), every allocator except the `Must*` forms can return null, and memory from a C library
   goes back to that library's free, never `mem.Free`.
-- **`testing`**: `AssertTrue AssertFalse AssertEqInt AssertEqStr AssertEqFloat AssertEqBool AssertEqInt64 AssertNeInt AssertNeStr AssertContains AssertNil AssertNotNil AssertMsg Passed Failed Reset Summary()` (`ret testing.Summary()` from `main`). A failure says what differed, not where
-  (put the case name in `AssertMsg`); an exit code keeps 8 bits, so 256
-  failures read as 0; counters are unlocked globals (assert from the main
-  thread).
+- **`testing`**: assertions (`AssertEq AssertNe AssertLt AssertLe AssertGt AssertGe AssertNear
+AssertLen AssertEqVector AssertContains AssertTrue AssertThrows ...`), `Require*`, `Fatal`,
+  `Skip`, `Run`, `TempDir`, `Cleanup`, properties, fuzzing and benchmarks. Run them with
+  `salam test`; the full list is under "Testing: `salam test`" in §10. In a plain program end
+  `main` with `ret testing.Summary()`. Counters are unlocked globals: assert from the main thread.
 
 ### Networking & web
 
@@ -2160,14 +2162,17 @@ SubscribeReplier` with `NextMsg(nc, sub, ms)`, `Unsubscribe AutoUnsubscribe`,
   **`audio.au`**: `OpenAU SaveAU EncodeAU EncodeAUEncoding DecodeAU ProbeAU ReadHeader`. A 24-byte big-endian header; 8-bit is signed here too.
   **`audio.flac`**: `OpenFLAC SaveFLAC SaveFLACLevel EncodeFLAC EncodeFLACLevel DecodeFLAC ProbeFLAC ReadStreamInfo ReadFrameHeader Blocks VerifyFLAC CRC8 CRC16`. Real lossless compression both ways; the decoder handles constant, verbatim, fixed and LPC subframes and all four channel assignments. `FreeStreamInfo` releases the MD5.
   **`audio.mp3`**: `ParseHeader FindSync CountFrames Headers FrameAt SeekToSecond ReadVbrInfo ProbeMP3 AudioStart IsMP3`. Frame and VBR-header parsing only; **mp3 audio decoding is not implemented**, and `codec.CanDecode(FormatMP3)` says so.
-  **`audio.opus`**: `NewEncoder(rate, channels)` then `SetBitrate SetFrame(ms) SetComplexity SetVBR SetLoss SetFEC SetDTX SetApplication(AppAudio|AppVoice|AppLowDelay) SetSignal(SignalAuto|SignalVoice|SignalMusic) FrameSamples Delay Encode(pcm, ok): compress.ByteBuf Reset Free`; `NewDecoder(rate, channels)` then `Decode(p, n, ok) DecodeLost(samples) DecodeFEC(p, n, samples, ok) LastSamples FinalRange Reset Free`, plus `ParsePacket IsSupported`. Interleaved `Vector<i16>` at 8 to 48 kHz to Opus packets and back; pure Salam, every target. Use `AppVoice` for calls. There are no Ogg files yet.
+  **`audio.opus`**: `NewEncoder(rate, channels)` then `SetBitrate SetFrame(ms) SetComplexity SetVBR SetLoss SetFEC SetDTX SetApplication(AppAudio|AppVoice|AppLowDelay) SetSignal(SignalAuto|SignalVoice|SignalMusic) FrameSamples Delay Encode(pcm, ok): compress.ByteBuf Reset Free`; `NewDecoder(rate, channels)` then `Decode(p, n, ok) DecodeLost(samples) DecodeFEC(p, n, samples, ok) LastSamples FinalRange Reset Free`, plus `ParsePacket IsSupported`. Interleaved `Vector<i16>` at 8 to 48 kHz to Opus packets and back; pure Salam, every target. Use `AppVoice` for calls. Files: `OpenOpus SaveOpus SaveOpusBitrate ProbeFileOpus`, in memory `IsOpus DecodeOpus EncodeOpus EncodeOpusBitrate EncodeOpusWith(clip, encoder) ProbeOpus`; a decoded clip is always 48 kHz.
   **`audio.tag`**: `ReadTags ReadTagsFile FreeTags WriteID3v1 WriteID3v2 ReadID3v1 ReadID3v2 ReadVorbisComment WriteVorbisComment ReadFlacTags StripTags AudioStart AudioEnd`. ID3v1, ID3v2.2-2.4 in all four encodings, Vorbis comments and cover art; text always comes back UTF-8. Every string is owned, so call `FreeTags`.
   **`audio.music`**: `NoteToFreq FreqToNote NoteName ParseNote Scale ScaleNotes Chord ChordNotes Transpose Interval Cents JustRatio PythagoreanRatio BeatSeconds`. Persian modes are in **cents**, not semitones: `Dastgah DastgahFreqs NoteToFreqCents KoronCents SoriCents`, because a dastgah does not fall on the twelve-tone grid.
   **`audio.synth`**: `Tone ToneEnvelope Chord NewOsc OscNext WaveValue ADSRAt ADSRTotal NoiseWhite NoisePink NoiseBrown FMTone Additive KarplusStrong NoteAt RenderNotes`.
   **`audio.midi`**: `NewSong NewTrack AddTrack AddNote AddTempo AddProgram AddControl EncodeMIDI DecodeMIDI OpenMIDI SaveMIDI TicksToSeconds Bpm TotalTicks Notes Render FreeSong`. `Render` plays a song through `audio.synth`.
-  **`audio.codec`**: `Open Save Decode Encode Probe ProbeFile CanDecode CanEncode`, the format-agnostic entry points. They live in their own package because a parent cannot import its own children; it carries WAV, AIFF, au and FLAC.
+  **`audio.codec`**: `Open Save Decode Encode Probe ProbeFile CanDecode CanEncode`, the format-agnostic entry points. They live in their own package because a parent cannot import its own children; it carries WAV, AIFF, au, FLAC and Opus.
   8-, 16- and 24-bit PCM round-trip a `Clip` bit for bit; a true 32-bit integer source loses its low 8 bits to the f32 significand.
   Free every `Clip` with `audio.Free` and every `ByteBuf` with `compress.BufFree`; `Blocks`, `Headers`, `Notes`, `Scale` and friends return vectors the caller frees.
+- Video: **`video.vp8`** decodes VP8, the video of WebRTC calls, in pure Salam: `NewDecoder(max_width, max_height)` then `Decode(p, n, ok): Frame Ready Reset Free`, one decoder for each stream, whole frames in order.
+  A `Frame` is NV12 (`pixels width height stride key shown damaged`), belongs to the decoder until its next call, and its fields go straight into `ui.VideoFrame`; skip it when `shown` is false.
+  `Joiner {}` joins RTP payloads: `Push(payload, sequence, timestamp, marker)` is true when `data` is a whole frame, and after `TakeLost()` ask the sender for a key frame. `ParseFrame` and `ParsePayload` read headers only. There is no video encoder yet.
 - Native media: **`image`** (`Open Save SaveQuality New Resize Crop DrawText ...`, RGBA; GIF reads frame one; JPEG drops alpha), **`opencv`** (needs the
   `salam_opencv_shim` library and OpenCV 4; `Color` is RGB while a `Mat` is
   BGR; free every `Mat`), **`graph`** (`Dijkstra ShortestPath PageRank Components ...`; unreachable is `GRAPH_INF`, and `Dijkstra` returns false
@@ -3407,6 +3412,98 @@ Before calling anything impossible, look in `tests/`, `std/` and `docs/`:
   `lint`, `errors`, `repl`, `api`, `webview_cef`; also `tests/kernel`,
   `tests/lsp` and `tests/fixtures`.
 
+### Testing: `salam test`
+
+`salam test` finds and runs every `*_test.salam` and `*.test.salam` file under the folder, in
+parallel, each in its own process. Most of this needs a release newer than 0.7.6. The complete
+document is `docs/TESTING.md`; the course is at `/learn/testing/`.
+
+```salam
+import testing
+
+func double(x: int): int:
+    ret x * 2
+end
+
+func test_double():
+    testing.AssertEq(double(4), 8)
+    testing.AssertEq(double(0), 0, "zero")
+end
+
+func test_rows() throw:
+    rows := [1, 2, 3]
+    try testing.RequireEq(len(rows), 3)
+    testing.Run("first row", (): testing.AssertEq(rows[0], 1) end)
+end
+```
+
+- **Where**: in the same file as `main` (run it by name: `salam test app.salam`; `build` and `run`
+  drop the tests), beside the code as `calc_test.salam` with `include calc "calc.salam"`, or in
+  `tests/`. Never write a `main` next to `test_` functions just to call them. A file with `main` and no
+  tests is run as a whole program.
+- **Names**: `test_x` (`آزمون`), `bench_x` (`محک`), `fuzz_x(text: str)` (`فازینگ`), `setup`
+  (`آماده سازی`) and `teardown` (`پاک سازی`), once per file. No parameters, no result. Only
+  `test_` and `fuzz_` functions may be `throw`; an uncaught error fails the test.
+- **Assert, the test goes on**: `AssertEq(got, want) AssertNe AssertLt AssertLe AssertGt AssertGe`
+  (numbers, `str`, `char`, `bool`; not structs, enums or Vectors: use `AssertTrue(a == b)`),
+  `AssertNear(got, want, tol)` for floats, `AssertLen(v, n)` and `AssertEqVector(got, want)` for a
+  `Vector` (an array literal `[1, 2]` is not one), `AssertContains(text, part) AssertNotContains
+AssertStartsWith AssertEndsWith AssertTrue AssertFalse AssertMsg(cond, text) AssertNil
+AssertNotNil AssertGolden(name, got)`. The last argument of `AssertEq` and the other new ones is
+  an optional label. `got` comes first, `want` second.
+- **Stop the test**: `try testing.RequireEq(...)`, `RequireNe RequireTrue RequireFalse`,
+  `try testing.Fatal(text)`, `try testing.Skip(reason)`; the test must be `throw`. `Fail(text)`
+  records a failure and goes on.
+- **Errors and crashes**: `AssertThrows((): _x := try f() end)`, `AssertThrowsCode(fn, "code")`,
+  `AssertNoThrow(fn)`; `testing.ExpectPanic()` before the line that has to crash.
+- **Helpers**: `Run(name, fn)` (a subtest; returns whether it passed), `Log`, `TempDir()`,
+  `Cleanup(fn)`. Mark your own check function `@caller_line "line"` with a last parameter
+  `line: int = 0` and pass it on, so a failure shows the line of the test.
+- **Random input**: `Property(name, runs, fn)`, `PropertyInt PropertyStr PropertyInts` (these
+  shrink the failing input), `GenInt GenInt64 GenF64 GenBool GenStr GenText GenChar GenFaChar GenInts
+GenPick Seed`. `salam test f_test.salam --fuzz=fuzz_x --fuzztime=30s` searches for a failing
+  text and saves it in `testdata/fuzz/fuzz_x/`, which every later run tries again.
+- **Benchmarks**: `until testing.Loop():` times only the loop body. `salam test --bench`,
+  `--benchmem`, `--benchtime=2s`, `--count=5`.
+- **Whole programs**: comments before the code, `// EXPECT: text`, `EXPECT-NOT EXPECT-LINE
+EXPECT-STDERR EXPECT-EXIT EXPECT-FILE TIMEOUT SKIP ONLY-OS FLAGS`; or files beside `name.salam`:
+  `name.out` (exact output), `name.err`, `name.in`, `name.exit`. `// EXPECT-CODE: E059` makes it a
+  compile check that passes when the compiler reports that error.
+
+```sh
+salam test                            # everything below this folder
+salam test math_test.salam:23         # the test that holds line 23
+salam test --run='^test_add$|parse'   # by name; parent/sub for a subtest; --skip=NAME
+salam test --rerun-failed             # what failed last time here
+salam test --watch                    # again after every change
+salam test --update                   # write golden files and EXPECT lines; read the diff
+salam test --cover                    # lines of included files that no test ran
+salam test --leaks                    # fail tests that leak (Linux, gcc or clang)
+salam test --shuffle --count=20       # find tests that depend on order or luck
+salam test --format=json              # or junit, teamcity; --report=FILE
+```
+
+Exit code 0: all passed; 1: a failure, or nothing ran; 2: a wrong command. The `[test]` table of
+`salam.toml` takes `dirs`, `exclude`, `backend` and `flags`.
+
+In Persian the package is `آزمایش`:
+
+```salam
+واردسازی آزمایش
+
+تابع دوبرابر(ن: صحیح): صحیح:
+    برگشت ن * ۲
+پایان
+
+تابع آزمون دوبرابر():
+    آزمایش.ادعای برابری(دوبرابر(۴)، ۸)
+پایان
+```
+
+`AssertEq` is `ادعای برابری`, `AssertTrue` `ادعای درستی`, `RequireEq` `الزام برابری`, `Run`
+`اجرای زیرآزمون`, `Skip` `رد کردن آزمون`, `Loop` `حلقه محک`; `// EXPECT:` is `// انتظار:`. The table
+with every name is at `/learn/testing-reference/`.
+
 ### Packages from GitHub (the package manager)
 
 Everything in §5 ships with the compiler and needs no command. The package
@@ -3426,9 +3523,7 @@ salam deps keygen alice --key=alice.key     # make a publisher signing key, prin
 salam deps sign github.com/alice/t@v1.0.0 --key=alice.key   # print the registry/sigs.txt line
 salam add pkg --require-signatures          # unsigned packages become errors (or [build] require-signatures = true)
 salam search words                          # std library + registry/index.toml
-salam test                                  # runs every *_test.salam and *.test.salam (parallel)
-salam test --bench                          # runs bench_ functions (Persian: محک) and prints ns/op
-salam test --cover [--cover-out=f.lcov]     # statement line coverage of the files a test file includes
+salam test                                  # run the tests; see "Testing: salam test" above
 salam bind foo.h [--link=foo] [-o foo.salam]  # extern declarations from a simple C header
 salam install github.com/owner/tool         # build its main.salam into ~/.salam/bin; salam uninstall
 ```
@@ -3909,7 +4004,8 @@ Common packages: `str` `رشته`, `math` `ریاضی`, `os` `سیستم عام�
 `audio/flac` `فلاک`, `audio/mp3` `ام‌پی‌تری`, `audio/opus` `اوپوس`,
 `audio/aiff` `ایف`,
 `audio/au` `ای‌یو`, `audio/tag` `برچسب صدا`, `audio/music` `موسیقی`,
-`audio/synth` `صداساز`, `audio/midi` `میدی` (each imported under `صدا.`).
+`audio/synth` `صداساز`, `audio/midi` `میدی` (each imported under `صدا.`),
+`video/vp8` `وی پی هشت` (imported as `ویدیو.وی پی هشت`).
 
 A few function names, to show the style: `str.Len` `طول`, `str.Split`
 `تفکیک کردن`, `str.Join` `بپیوند`, `str.Trim` `پیرایش`, `str.Replace`

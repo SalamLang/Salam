@@ -44,8 +44,10 @@ tools/bash/build-ios-app.sh app.salam --out out
 xcrun simctl install booted out/App.app
 ```
 
-Needs a Mac with Xcode. The default is the simulator; `--device` builds for a
-phone and the app still has to be signed in Xcode. iOS uses the same window
+On a Mac with Xcode the default is the simulator and `--device` builds for a
+phone. Without Xcode, also on Linux and Windows, it builds for a phone from
+`mobile/ios-pack` (our host objects and link stubs), and Salam signs the app
+with your certificate. iOS uses the same window
 backend as Android (`std/gui/window/mobile.salam`) over the same C calls; the
 UIKit side is `compiler/mobile/host/ios/salam_host.m`. `SALAM_OS_IOS` is defined by
 the compiler for iOS targets, and std tests it as `defined(SALAM_OS_IOS)`.

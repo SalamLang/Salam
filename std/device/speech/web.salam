@@ -1,0 +1,323 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package speech
+
+if defined(SALAM_JS):
+    import dom
+    import str
+
+    extern:
+        func salam_js_is_nullish(value: i64): bool
+        func salam_js_typeof(value: i64): str
+        func salam_js_new(ctor: i64, ...): i64
+        func salam_js_call(obj: i64, method: str, ...): i64
+    end
+
+    mut _say := 0
+    mut _say_state := 0
+    mut _say_now := 0 as i64
+    mut _say_begun := false
+    mut _done := 0
+    mut _lost := 0
+    mut _voices_asked := false
+    mut _rec := 0 as i64
+    mut _rec_no := 0
+    mut _rec_state := 0
+    mut _rec_final := 0
+    mut _texts := ""
+    mut _woken := false
+
+    func _web_wake():
+        if _woken:
+            ret
+        end
+        _woken = true
+        _id := dom.SetTimeout(():
+            _woken = false
+            _on_host()
+            win := dom.Window()
+            if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+                _r := dom.Call0(win, "__salam_invalidate")
+            end
+        end, 0 as i64)
+    end
+
+    func _web_on(target: i64, event: str, hook: func (i64)):
+        _r := salam_js_call(target, "addEventListener", event, hook)
+    end
+
+    func _web_synth(): i64:
+        ret dom.Global("speechSynthesis")
+    end
+
+    func _web_voices_changed():
+        synth := _web_synth()
+        if _voices_asked or salam_js_is_nullish(synth):
+            ret
+        end
+        _voices_asked = true
+        if salam_js_typeof(dom.GetProp(synth, "addEventListener")) == "function":
+            _web_on(synth, "voiceschanged", (_e: i64): _web_wake() end)
+        end
+    end
+
+    func _web_said(no: int, state: int):
+        if no != _say or _say_state == 0 or _say_state == 4:
+            ret
+        end
+        _say_state = state
+        if state == 0:
+            _done++
+            _say_now = 0 as i64
+        else state == 4:
+            _lost++
+            _say_now = 0 as i64
+        end
+        _web_wake()
+    end
+
+    func _web_began(no: int):
+        if no != _say:
+            ret
+        end
+        _say_begun = true
+        if _say_state == 1:
+            _web_said(no, 2)
+        end
+    end
+
+    func _web_voice(id: str): i64:
+        list := dom.Call0(_web_synth(), "getVoices")
+        repeat dom.CountOf(list) as int in i:
+            v := dom.ItemAt(list, i as i64)
+            if dom.GetStr(v, "voiceURI") == id:
+                ret v
+            end
+        end
+        ret 0
+    end
+
+    func _os_can_speak(): bool:
+        ret not salam_js_is_nullish(_web_synth()) and not salam_js_is_nullish(dom.Global("SpeechSynthesisUtterance"))
+    end
+
+    func _os_speak_stop(): bool:
+        was := _say_state
+        _say++
+        _say_state = 0
+        _say_now = 0 as i64
+        if not _os_can_speak() or (was != 1 and was != 2 and was != 5):
+            ret false
+        end
+        synth := _web_synth()
+        _c := dom.Call0(synth, "cancel")
+        if was == 5:
+            _r := dom.Call0(synth, "resume")
+        end
+        ret true
+    end
+
+    func _os_speak(text: str, o: Options): bool:
+        _s := _os_speak_stop()
+        no := _say
+        u := salam_js_new(dom.Global("SpeechSynthesisUtterance"), text)
+        if o.language.Len() > 0:
+            dom.SetStr(u, "lang", o.language)
+        end
+        if o.voice.Len() > 0:
+            v := _web_voice(o.voice)
+            if v != 0 as i64:
+                dom.SetProp(u, "voice", v)
+            end
+        end
+        dom.SetNum(u, "rate", o.rate)
+        dom.SetNum(u, "pitch", o.pitch)
+        dom.SetNum(u, "volume", o.volume)
+        _web_on(u, "start", (_e: i64): _web_began(no) end)
+        _web_on(u, "end", (_e: i64): _web_said(no, 0) end)
+        _web_on(u, "error", (_e: i64): _web_said(no, 4) end)
+        _say_now = u
+        _say_begun = false
+        _say_state = 1
+        _r := salam_js_call(_web_synth(), "speak", u)
+        ret true
+    end
+
+    func _os_speak_pause(): bool:
+        if _say_state != 1 and _say_state != 2:
+            ret false
+        end
+        _r := dom.Call0(_web_synth(), "pause")
+        _say_state = 5
+        ret true
+    end
+
+    func _os_speak_resume(): bool:
+        if _say_state != 5:
+            ret false
+        end
+        _say_state = _say_begun ? 2 : 1
+        _r := dom.Call0(_web_synth(), "resume")
+        ret true
+    end
+
+    func _os_speak_state(): int:
+        ret _say_state
+    end
+
+    func _os_spoken(): int:
+        ret _done
+    end
+
+    func _os_broken(): int:
+        ret _lost
+    end
+
+    func _os_voices(): str:
+        if not _os_can_speak():
+            ret ""
+        end
+        _web_voices_changed()
+        list := dom.Call0(_web_synth(), "getVoices")
+        mut out := ""
+        repeat dom.CountOf(list) as int in i:
+            v := dom.ItemAt(list, i as i64)
+            out += dom.GetStr(v, "voiceURI") + "\x1f" + dom.GetStr(v, "name") + "\x1f" + dom.GetStr(v, "lang") + "\x1e"
+        end
+        ret out
+    end
+
+    func _web_listener(): i64:
+        plain := dom.Global("SpeechRecognition")
+        ret salam_js_is_nullish(plain) ? dom.Global("webkitSpeechRecognition") : plain
+    end
+
+    func _web_result(no: int, ev: i64):
+        if no != _rec_no:
+            ret
+        end
+        list := dom.GetProp(ev, "results")
+        if salam_js_is_nullish(list):
+            ret
+        end
+        mut part := ""
+        repeat dom.CountOf(list) as int in i:
+            r := dom.ItemAt(list, i as i64)
+            if i < _rec_final or salam_js_is_nullish(r):
+                continue
+            end
+            best := dom.ItemAt(r, 0 as i64)
+            if salam_js_is_nullish(best):
+                continue
+            end
+            text := str.Trim(dom.GetStr(best, "transcript"))
+            if dom.GetBool(r, "isFinal"):
+                _rec_final = i + 1
+                if text.Len() > 0:
+                    _texts += "1" + text + "\x1e"
+                end
+            else text.Len() > 0:
+                part += part.Len() > 0 ? " " + text : text
+            end
+        end
+        if part.Len() > 0:
+            _texts += "0" + part + "\x1e"
+        end
+        _web_wake()
+    end
+
+    func _web_rec_state(no: int, state: int):
+        if no != _rec_no or _rec_state == 3 or _rec_state == 4:
+            ret
+        end
+        _rec_state = state
+        if state == 0:
+            _rec = 0 as i64
+        end
+        _web_wake()
+    end
+
+    func _web_rec_error(no: int, ev: i64):
+        name := dom.GetStr(ev, "error")
+        if name == "not-allowed" or name == "service-not-allowed":
+            _web_rec_state(no, 3)
+        else name != "no-speech" and name != "aborted":
+            _web_rec_state(no, 4)
+        end
+    end
+
+    func _os_can_listen(): bool:
+        ret not salam_js_is_nullish(_web_listener())
+    end
+
+    func _os_listen_cancel(): bool:
+        old := _rec
+        _rec_no++
+        _rec = 0 as i64
+        _rec_state = 0
+        _texts = ""
+        if old == 0 as i64:
+            ret false
+        end
+        _r := dom.Call0(old, "abort")
+        ret true
+    end
+
+    func _os_listen_start(language: str): bool:
+        _s := _os_listen_cancel()
+        no := _rec_no
+        rec := salam_js_new(_web_listener())
+        if language.Len() > 0:
+            dom.SetStr(rec, "lang", language)
+        end
+        dom.SetBool(rec, "continuous", true)
+        dom.SetBool(rec, "interimResults", true)
+        _web_on(rec, "start", (_e: i64):
+            if _rec_state == 1:
+                _web_rec_state(no, 2)
+            end
+        end)
+        _web_on(rec, "result", (ev: i64): _web_result(no, ev) end)
+        _web_on(rec, "error", (ev: i64): _web_rec_error(no, ev) end)
+        _web_on(rec, "end", (_e: i64): _web_rec_state(no, 0) end)
+        _rec = rec
+        _rec_final = 0
+        _rec_state = 1
+        _r := dom.Call0(rec, "start")
+        ret true
+    end
+
+    func _os_listen_stop(): bool:
+        if _rec == 0 as i64 or (_rec_state != 1 and _rec_state != 2):
+            ret false
+        end
+        _rec_state = 6
+        _r := dom.Call0(_rec, "stop")
+        ret true
+    end
+
+    func _os_listen_state(): int:
+        ret _rec_state == 6 ? 1 : _rec_state
+    end
+
+    func _os_transcripts(): str:
+        out := _texts
+        _texts = ""
+        ret out
+    end
+
+    func _os_tick(): bool:
+        ret false
+    end
+end

@@ -15,16 +15,216 @@ jobs:
     with:
       paths: |
         compiler/mobile/host/*
+        compiler/mobile/ios/*
+        compiler/mobile/tool/*
+        compiler/mobile/apk/*
+        compiler/cli/cli_app.salam
         compiler/nativelink/*
         compiler/nativegen/*
         compiler/driver/driver_native*
         std/gui/*
         examples/mobile/*
+        tools/bash/app-tool.sh
+        tools/bash/ios-host-check.sh
+        tools/bash/ios-test-identity.sh
+        tools/bash/ios-sign-check.sh
         tools/bash/build-ios-app.sh
+        tools/bash/build-ios-pack.sh
         tools/bash/ios-smoke.sh
         tools/bash/build-selfhost.sh
         .github/workflows/_changes.yml
         .github/workflows/app-native-ios-build.yml
+  pack:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    name: Build the files for iOS apps made without Xcode
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the pack
+        run: |
+          set -eu
+          refresh=
+          [ -s compiler/mobile/ios/pack.syms ] || refresh=--refresh
+          sh tools/bash/build-ios-pack.sh $refresh "$RUNNER_TEMP/ios-pack"
+          find "$RUNNER_TEMP/ios-pack" -type f | sort
+          tar -czf "$RUNNER_TEMP/ios-pack.tar.gz" -C "$RUNNER_TEMP/ios-pack" .
+          cp compiler/mobile/ios/pack.syms "$RUNNER_TEMP/"
+
+      - name: Upload the pack
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-pack
+          path: |
+            ${{ runner.temp }}/ios-pack.tar.gz
+            ${{ runner.temp }}/pack.syms
+          retention-days: 7
+
+  hosts:
+    needs: pack
+    name: Build iOS apps on Linux with Salam only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Salam
+        id: salam
+        uses: ./.github/actions/setup-salam # zizmor: ignore[self-repository]
+
+      - name: Download the pack
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ios-pack
+          path: ${{ runner.temp }}/pack
+
+      - name: Install the mingw-w64 runtime for the Windows package
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+
+      - name: Package the compiler for Linux and Windows
+        env:
+          SEED: ${{ steps.salam.outputs.salam }}
+          SALAM_STD: ${{ github.workspace }}/std
+          SALAM_LINKER: builtin
+        run: |
+          set -eu
+          "$SEED" build compiler/main.salam --backend=native --output="$RUNNER_TEMP/salam-head" --log-level=error
+          "$RUNNER_TEMP/salam-head" build compiler/main.salam --backend=native \
+            --target=x86_64-w64-windows-gnu --output="$RUNNER_TEMP/salam.exe" --log-level=error
+          unset ANDROID_NDK_HOME
+          cp "$RUNNER_TEMP/pack/ios-pack.tar.gz" compiler/mobile/ios/
+          for spec in salam-head:x86_64-linux-gnu:linux-x64 salam.exe:x86_64-w64-windows-gnu:windows-x64; do
+            rest=${spec#*:}
+            sh tools/bash/package-native.sh "$RUNNER_TEMP/${spec%%:*}" "${rest%%:*}" "${rest#*:}" packages
+            sh tools/bash/stage-mobile.sh "packages/salam-native-${rest#*:}"
+          done
+          tar -czf packages/windows.tar.gz -C packages salam-native-windows-x64
+
+      - name: Upload the Windows package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-windows-package
+          path: packages/windows.tar.gz
+          retention-days: 1
+
+      - name: Build the apps
+        run: |
+          set -eu
+          sh tools/bash/ios-test-identity.sh "$RUNNER_TEMP/identity"
+          IDENTITY="$RUNNER_TEMP/identity" \
+            sh tools/bash/ios-host-check.sh packages/salam-native-linux-x64/salam "$RUNNER_TEMP/apps" --examples
+          mkdir -p "$RUNNER_TEMP/apps/identity"
+          cp "$RUNNER_TEMP/identity/key.pem" "$RUNNER_TEMP/identity/cert.pem" "$RUNNER_TEMP/apps/identity/"
+
+      - name: Upload the apps
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-apps-linux
+          path: |
+            ${{ runner.temp }}/apps/*.ipa
+            ${{ runner.temp }}/apps/*.tar
+            ${{ runner.temp }}/apps/identity
+          retention-days: 3
+
+  windows:
+    needs: hosts
+    name: Build iOS apps on Windows with Salam only
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ios-windows-package
+          path: package
+
+      - name: Build the apps
+        shell: bash
+        run: |
+          set -eu
+          tar -xzf package/windows.tar.gz -C package
+          sh tools/bash/ios-host-check.sh package/salam-native-windows-x64/salam.exe "$RUNNER_TEMP/apps"
+
+      - name: Upload the apps
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-apps-windows
+          path: |
+            ${{ runner.temp }}/apps/*.ipa
+            ${{ runner.temp }}/apps/*.tar
+          retention-days: 3
+
+  run-apps:
+    needs: [hosts, windows]
+    name: Run the apps built without Xcode
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the apps
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ios-apps-*
+          path: ${{ runner.temp }}/apps
+
+      - name: Check the phone apps
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/apps"
+          for ipa in */*.ipa; do
+            dir="$RUNNER_TEMP/open/${ipa%.ipa}"
+            mkdir -p "$dir"
+            unzip -q "$ipa" -d "$dir"
+            app="$dir/Payload/App.app/App"
+            echo "== $ipa"
+            test -x "$app"
+            plutil -lint "$dir/Payload/App.app/Info.plist"
+            otool -l "$app" | grep -A5 LC_BUILD_VERSION | tee "$dir/version.txt"
+            grep -q "sdk $(xcrun --sdk iphoneos --show-sdk-version)" "$dir/version.txt"
+            codesign --verify --verbose "$app"
+            xcrun dyld_info -validate_only "$app"
+          done
+
+      - name: Check the signature with codesign
+        run: sh tools/bash/ios-sign-check.sh "$RUNNER_TEMP/apps/ios-apps-linux/iossigned.ipa" "$RUNNER_TEMP/apps/ios-apps-linux/identity"
+
+      - name: Tap the pages on the simulator
+        run: |
+          set -eu
+          for host in linux windows; do
+            mkdir -p "$RUNNER_TEMP/run/$host"
+            tar -xf "$RUNNER_TEMP/apps/ios-apps-$host/iossim.app.tar" -C "$RUNNER_TEMP/run/$host"
+            sh tools/bash/ios-smoke.sh "$RUNNER_TEMP/run/$host/App.app" app.salam.iossim "$RUNNER_TEMP/result/$host"
+          done
+
+      - name: Upload the screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-host-apps-smoke
+          path: ${{ runner.temp }}/result
+          if-no-files-found: ignore
+
   build:
     needs: changes
     if: needs.changes.outputs.run == 'true'
@@ -110,7 +310,7 @@ jobs:
           set -eu
           sdk=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun --sdk iphoneos clang -target arm64-apple-ios12.0 -isysroot "$sdk" -fobjc-arc \
-            -Werror=unguarded-availability-new -DSALAM_HOST_CONTACTS=1 -DSALAM_HOST_BLUETOOTH=1 -DSALAM_HOST_SENSOR=1 -DSALAM_HOST_HAPTICS=1 -DSALAM_HOST_FILES=1 -DSALAM_HOST_GAMEPAD=1 \
+            -Werror=unguarded-availability-new -DSALAM_HOST_CONTACTS=1 -DSALAM_HOST_BLUETOOTH=1 -DSALAM_HOST_SENSOR=1 -DSALAM_HOST_HAPTICS=1 -DSALAM_HOST_FILES=1 -DSALAM_HOST_GAMEPAD=1 -DSALAM_HOST_MEDIA=1 -DSALAM_HOST_NFC=1 \
             -DSALAM_NATIVE_PROGRAM=1 -fsyntax-only compiler/mobile/host/ios/salam_host.m
           sh tools/bash/build-ios-app.sh compiler/mobile/host/ios/smoke.salam --native --device \
             --min-ios 12.0 --splash-color "#204060" --out "$RUNNER_TEMP/ios12-device"

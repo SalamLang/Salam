@@ -1,0 +1,105 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package apk
+
+import compress
+import io
+import os
+import str
+
+const BUNDLETOOL_VERSION := "1.18.1"
+
+func abi_number(abi: str): int:
+    switch abi:
+        "armeabi-v7a": ret 2 end
+        "arm64-v8a": ret 3 end
+        "x86": ret 4 end
+        "x86_64": ret 5 end
+        else: Fail("no bundle form for the ABI " + abi) end
+    end
+    ret 0
+end
+
+func bundle_config(): compress.ByteBuf:
+    mut tool := pb_new()
+    PbText(tool, 2, BUNDLETOOL_VERSION)
+    ret pb_wrap(1, tool)
+end
+
+func native_targets(abis: Vector<str>): compress.ByteBuf:
+    mut out := pb_new()
+    each abi in abis:
+        mut dir := pb_new()
+        PbText(dir, 1, "lib/" + abi)
+        PbBytes(dir, 2, pb_wrap(1, pb_number(1, abi_number(abi) as i64)))
+        PbBytes(out, 1, dir)
+    end
+    ret out
+end
+
+func bundle_resources(z &: Zip, t: Table, app_id: str):
+    each e in t.entries:
+        if e.kind != ENTRY_FILE:
+            continue
+        end
+        if str.EndsWithFold(e.source, ".xml"):
+            none := Vector {} as Vector<Extra>
+            ZipAdd(
+                z, "base/" + e.path, ProtoXml(os.ReadFile(e.source), t, none), true
+            )
+        else:
+            mut data := ReadBinary(e.source)
+            ZipAdd(z, "base/" + e.path, data, false)
+            compress.BufFree(data)
+        end
+    end
+    ZipAdd(z, "base/resources.pb", ProtoTable(t, app_id), true)
+end
+
+pub func Bundle(o: Options):
+    app_id := required(o, "id")
+    t := LoadTable(o)
+    mut z := NewZip()
+    z.v1 = o.values.Has("key")
+    ZipAdd(z, "BundleConfig.pb", bundle_config(), true)
+    ZipAdd(
+        z,
+        "base/manifest/AndroidManifest.xml",
+        ProtoXml(ManifestText(o, app_id), t, manifest_extras(o, app_id)),
+        true
+    )
+    add_dex(z, required(o, "dex"), "base/dex/")
+    add_libs(z, required(o, "lib"), required(o, "abi"), "base/")
+    bundle_resources(z, t, app_id)
+    add_tree(z, option(o, "assets", ""), "base/assets/")
+    wanted := required(o, "abi").Split(",")
+    ZipAdd(z, "base/native.pb", native_targets(wanted), true)
+    wanted.FreeAll()
+    mut first := NewZip()
+    if o.values.Has("key"):
+        signer := LoadSigner(required(o, "key"), required(o, "cert"))
+        if str.Equals(signer_extension(signer), "EC"):
+            io.EPrintln(
+                "salam build: note: Google Play takes RSA upload keys only, and this one is not RSA"
+            )
+        end
+        first = V1Entries(z, signer, false)
+    end
+    whole := JoinZips(first, z)
+    mut out := compress.NewByteBufCap(whole.body.len + whole.central.len + 64)
+    PutBuf(out, whole.body)
+    PutBuf(out, whole.central)
+    PutBuf(out, ZipEnd(whole, whole.body.len))
+    WriteBinary(required(o, "out"), out)
+end

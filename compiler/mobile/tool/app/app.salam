@@ -64,6 +64,16 @@ func pack(c: Chain, job: Job, out: str, abis: str, target: str):
         o.values.Put("key", Local(job.Get("key")))
         o.values.Put("cert", Local(job.Get("cert")))
     end
+    if job.Has("aab"):
+        apk.Bundle(o)
+        println "aab: " + target + " " + SizeText(target)
+        if not job.Has("key"):
+            Say(
+                "the bundle is not signed; Google Play needs --key KEY.pem --cert CERT.pem (--new-key DIR makes them)"
+            )
+        end
+        ret
+    end
     apk.Pack(o)
     ShowApk(target)
 end
@@ -131,6 +141,8 @@ func build_android(job &: Job):
     end
     if c.gradle:
         GradlePack(c, job, out)
+    else job.Has("aab"):
+        pack(c, job, out, job.Get("abi"), out + "/app.aab")
     else job.Has("split"):
         each abi in job.abis:
             pack(c, job, out, abi, out + "/app-" + abi + ".apk")
@@ -143,11 +155,69 @@ func build_android(job &: Job):
     end
 end
 
+func option_value(args: Vector<str>, name: str): str:
+    repeat args.Len() in i:
+        if str.Equals(args.Get(i), name):
+            ret i + 1 < args.Len() ? args.Get(i + 1) : "-"
+        end
+    end
+    ret ""
+end
+
+func new_key(folder: str, label: str):
+    if str.StartsWith(folder, "-") or str.StartsWith(label, "-"):
+        Stop(2, "--new-key takes a folder and, if you like, --name LABEL")
+    end
+    dir := Local(folder)
+    owner := label.Len() > 0 ? label : "Salam App"
+    Say("making an RSA key, this takes up to a minute")
+    if not apk.NewKey(dir, owner):
+        Stop(1, "cannot write the key in " + dir)
+    end
+    println "key: " + dir + "/key.pem"
+    println "certificate: " + dir + "/cert.pem"
+    println "Keep both files safe and private: an app can only be updated with the same key."
+end
+
+func new_request(folder: str, label: str):
+    if str.StartsWith(folder, "-") or str.StartsWith(label, "-"):
+        Stop(2, "--new-key takes a folder and, if you like, --name LABEL")
+    end
+    dir := Local(folder)
+    owner := label.Len() > 0 ? label : "Salam App"
+    Say("making an RSA key, this takes up to a minute")
+    if not apk.NewRequest(dir, owner):
+        Stop(1, "cannot write the key in " + dir)
+    end
+    println "key: " + dir + "/key.pem"
+    println "certificate request: " + dir + "/request.certSigningRequest"
+    println "Upload the request at developer.apple.com (Certificates, then +), and build with"
+    println "--key key.pem --cert FILE.cer --profile FILE.mobileprovision. Keep key.pem private."
+end
+
 pub func Run:
     mut args := os.Args()
     _program := args.RemoveAt(0)
-    if args.Len() == 0 or not str.Equals(args.RemoveAt(0), "android"):
-        Stop(2, "name a platform first: android")
+    target := args.Len() > 0 ? args.RemoveAt(0) : ""
+    ios := str.Equals(target, "ios")
+    if ios:
+        tool_name = "build-ios-app"
+    end
+    if not ios and not str.Equals(target, "android"):
+        Stop(2, "name a platform first: android or ios")
+    end
+    folder := option_value(args, "--new-key")
+    if folder.Len() > 0 and ios:
+        new_request(folder, option_value(args, "--name"))
+        ret
+    end
+    if folder.Len() > 0:
+        new_key(folder, option_value(args, "--name"))
+        ret
+    end
+    if ios:
+        RunIos(args)
+        ret
     end
     mut job := AndroidJob(args)
     if job.Has("dry-run"):

@@ -2,7 +2,7 @@
 title: Media, animation and other events
 part: Web pages
 summary: Audio and video events, a custom player, animation and transition events, slot changes, captions, canvas context loss and security policy violations
-seo_title: Media, animation and transition events in Salam pages | Lesson 42
+seo_title: Media, animation and transition events in Salam pages | Salam course
 description: The events of audio and video from load start to ended, a custom player with time update and volume change, seeking and rate change, captions with cue change, animation and transition events, slot change, canvas context lost and restored, and security policy violation, with tested examples.
 keywords:
 lead: Sound, video, animations and transitions all report what they are doing through events, and so do a few special parts of the page: slots, canvases and the security policy. This lesson covers the 33 events for them, builds a small player, and says exactly when the browser fires the ones you cannot trigger by hand.

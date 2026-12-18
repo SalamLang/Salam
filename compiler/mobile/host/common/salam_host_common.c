@@ -7,6 +7,7 @@
 #include <time.h>
 
 #define QCAP 512
+#define LATE_KINDS 256
 
 typedef struct {
     double v[SALAM_HOST_NV];
@@ -16,6 +17,11 @@ typedef struct {
 static Ev q[QCAP];
 static int qh;
 static int qt;
+/* Device events that found the queue full, one flag per kind. They carry no
+ * data and some are posted only once until the app reads, so they must not
+ * get lost. salam_host_poll hands them out once the queue is empty. */
+static unsigned char late[LATE_KINDS];
+static int late_count;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static int woken;
@@ -40,6 +46,10 @@ void salam_host_post(double kind, double a, double b, double c, double d, double
     pthread_mutex_lock(&mu);
     int n = (qt + 1) % QCAP;
     if (n == qh) {
+        if (kind == SALAM_EV_DEVICE && a >= 0 && a < LATE_KINDS && !late[(int)a]) {
+            late[(int)a] = 1;
+            late_count++;
+        }
         pthread_mutex_unlock(&mu);
         return;
     }
@@ -78,6 +88,17 @@ int salam_host_poll(double *out)
         memcpy(cur_text, q[qh].text, SALAM_HOST_TCAP);
         kind = (int)q[qh].v[0];
         qh = (qh + 1) % QCAP;
+    } else if (late_count > 0) {
+        int i = 0;
+        while (!late[i]) {
+            i++;
+        }
+        late[i] = 0;
+        late_count--;
+        memset(out, 0, sizeof(double) * (SALAM_HOST_NV - 1));
+        out[0] = i;
+        cur_text[0] = 0;
+        kind = SALAM_EV_DEVICE;
     }
     pthread_mutex_unlock(&mu);
     return kind;
@@ -91,7 +112,7 @@ const char *salam_host_text(void)
 void salam_host_wait(int ms)
 {
     pthread_mutex_lock(&mu);
-    if (qh == qt && !woken && ms != 0) {
+    if (qh == qt && late_count == 0 && !woken && ms != 0) {
         if (ms < 0) {
             pthread_cond_wait(&cv, &mu);
         } else {

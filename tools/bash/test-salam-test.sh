@@ -484,6 +484,17 @@ mkdir gold
 printf '// تعریف: EXTRA\n// ثابت: LEVEL=4\n// پرچم: --log-level=error\nfunc main:\n    println LEVEL\nend\n' >gold/level.salam
 printf '4\n' >gold/level.out
 step test gold
+printf '// زبان: فارسی\n// ثابت: حد=۴۲\nتابع آزمون حد():\n    آزمایش.ادعای برابری عدد(حد، ۴۲)\nپایان\n' >gold/ثابت_test.salam
+step test gold/ثابت_test.salam
+mkdir names
+{
+    printf '// زبان: فارسی\nتابع آزمون جمع\342\200\214بندی():\n    آزمایش.ادعای برابری عدد(۱، ۱)\n    آزمایش.اجرای زیرآزمون("نیم\342\200\214خط"، ():\n'
+    printf '        آزمایش.ادعای برابری عدد(۱، ۱)\n    پایان)\nپایان\n\nتابع آزمون دیگر():\n    آزمایش.ادعای برابری عدد(۱، ۲)\nپایان\n'
+} >names/names_test.salam
+zwnj=$(printf '\342\200\214')
+step test names/names_test.salam "--run=جمع${zwnj}بندی" --verbose
+step test names/names_test.salam "--run=جمع بندی/نیم${zwnj}خط" --verbose
+step test names/names_test.salam
 mkdir cover
 cat >cover/calc.salam <<'EOT'
 // زبان: فارسی

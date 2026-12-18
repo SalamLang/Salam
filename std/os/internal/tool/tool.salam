@@ -1,0 +1,240 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "os/internal/tool"
+@fa "ابزار سامانه"
+package tool
+
+import mem
+import os
+import os.shell
+import str
+
+if SALAM_OS_WINDOWS:
+    link dynamic "shell32"
+    extern:
+        func MultiByteToWideChar(
+            code_page: u32, flags: u32, mb_str: str, mb_len: i32, wide_buf: void*, wide_len: i32
+        ): i32
+        func ShellExecuteW(
+            window: void*, verb: void*, file: void*, params: void*, folder: void*, show: int
+        ): void*
+    end
+
+    func _wide(s: str): void*:
+        needed := MultiByteToWideChar(65001 as u32, 0 as u32, s, -1, null, 0)
+        buf := mem.AllocateZeroed(((needed + 1) as u64) * (2 as u64))
+        _n := MultiByteToWideChar(65001 as u32, 0 as u32, s, -1, buf, needed + 1)
+        ret buf
+    end
+end
+
+@en "ReadList"
+@fa "خواندن با فهرست"
+pub func ReadList(program: str, args: Vector<str>): str:
+    r := shell.Run(program, args)
+    out := r.code == 0 ? str.Trim(r.out) : str.Clone("")
+    mem.Free(r.out as void*)
+    mem.Free(r.err as void*)
+    ret out
+end
+
+@en "Read"
+@fa "خواندن"
+pub func Read(program: str, args: str[]): str:
+    mut list := Vector {} as Vector<str>
+    defer list.Free()
+    each a in args:
+        list.Push(a)
+    end
+    ret ReadList(program, list)
+end
+
+@en "Code"
+@fa "کد خروج"
+pub func Code(program: str, args: str[]): int:
+    mut list := Vector {} as Vector<str>
+    defer list.Free()
+    each a in args:
+        list.Push(a)
+    end
+    r := shell.Run(program, list)
+    mem.Free(r.out as void*)
+    mem.Free(r.err as void*)
+    ret r.code
+end
+
+@en "Matching"
+@fa "خط های دارای"
+pub func Matching(text: str, part: str, max: int): str:
+    lines := text.Split("\n")
+    defer lines.Free()
+    mut b := str.NewBuilder()
+    mut n := 0
+    each line in lines:
+        if n < max and (part.Len() == 0 or str.Contains(line, part)):
+            if n > 0:
+                str.BufAppendChar(b, 10)
+            end
+            str.BufAppend(b, line)
+            n++
+        end
+    end
+    joined := str.BufStr(b)
+    str.BufFree(b)
+    defer mem.Free(joined as void*)
+    ret str.Trim(joined)
+end
+
+@en "RegistryValue"
+@fa "مقدار رجیستری"
+pub func RegistryValue(text: str): str:
+    at := str.IndexOf(text, "REG_")
+    if at < 0:
+        ret str.Clone("")
+    end
+    rest := text.Substr(at, text.Len() - at)
+    defer mem.Free(rest as void*)
+    line := Matching(rest, "", 1)
+    defer mem.Free(line as void*)
+    gap := str.IndexOf(line, " ")
+    if gap < 0:
+        ret str.Clone("")
+    end
+    tail := line.Substr(gap, line.Len() - gap)
+    defer mem.Free(tail as void*)
+    ret str.Trim(tail)
+end
+
+@en "Script"
+@fa "اجرای متن ثابت"
+pub func Script(text: str, args: str[]): shell.CmdResult:
+    mut list := Vector {} as Vector<str>
+    defer list.Free()
+    list.Push("-c")
+    list.Push(text)
+    list.Push("sh")
+    each a in args:
+        list.Push(a)
+    end
+    ret shell.Run("/bin/sh", list)
+end
+
+@en "Has"
+@fa "یافت شدن"
+pub func Has(program: str): bool:
+    if program.Len() == 0:
+        ret false
+    end
+    if str.Contains(program, "/"):
+        ret os.Exists(program) and not os.IsDir(program)
+    end
+    path := os.Env("PATH")
+    defer mem.Free(path as void*)
+    folders := path.Split(SALAM_OS_WINDOWS ? ";" : ":")
+    defer folders.Free()
+    mut found := false
+    each folder in folders:
+        if folder.Len() > 0 and not found:
+            full := folder + "/" + program
+            found = os.Exists(full) and not os.IsDir(full)
+            mem.Free(full as void*)
+        end
+        mem.Free(folder as void*)
+    end
+    ret found
+end
+
+@en "Detach"
+@fa "اجرای جدا"
+pub func Detach(program: str, args: Vector<str>): bool:
+    if not Has(program):
+        ret false
+    end
+    mut list := Vector {} as Vector<str>
+    defer list.Free()
+    list.Push("-c")
+    list.Push("\"$0\" \"$@\" >/dev/null 2>&1 </dev/null &")
+    list.Push(program)
+    each a in args:
+        list.Push(a)
+    end
+    r := shell.Run("/bin/sh", list)
+    mem.Free(r.out as void*)
+    mem.Free(r.err as void*)
+    ret r.code == 0
+end
+
+@en "Words"
+@fa "واژه های فرمان"
+pub func Words(command: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    mut b := str.NewBuilder()
+    mut quote := 0
+    mut open := false
+    bytes := command as u8*
+    n := command.Len()
+    mut i := 0
+    until i < n:
+        c := bytes[i] as int
+        if quote != 0:
+            if c == quote:
+                quote = 0
+            else c == 92 and quote == 34 and i + 1 < n:
+                i++
+                str.BufAppendChar(b, bytes[i] as int)
+            else:
+                str.BufAppendChar(b, c)
+            end
+        else c == 34 or c == 39:
+            quote = c
+            open = true
+        else c == 92 and i + 1 < n:
+            i++
+            str.BufAppendChar(b, bytes[i] as int)
+            open = true
+        else c == 32 or c == 9:
+            if open:
+                out.Push(str.BufStr(b))
+                str.BufReset(b)
+                open = false
+            end
+        else:
+            str.BufAppendChar(b, c)
+            open = true
+        end
+        i++
+    end
+    if open:
+        out.Push(str.BufStr(b))
+    end
+    str.BufFree(b)
+    ret out
+end
+
+@en "ShellOpen"
+@fa "گشودن با پوسته ویندوز"
+pub func ShellOpen(file: str, params: str): bool:
+    if SALAM_OS_WINDOWS:
+        verb := _wide("open")
+        name := _wide(file)
+        line := _wide(params)
+        done := ShellExecuteW(null, verb, name, line, null, 1)
+        mem.Free(verb)
+        mem.Free(name)
+        mem.Free(line)
+        ret (done as i64) > (32 as i64)
+    else:
+        ret file.Len() < 0 and params.Len() < 0
+    end
+end

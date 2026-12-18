@@ -1,0 +1,324 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package opus
+
+import math
+
+const _PLC_HISTORY := 1024
+const _PLC_ORDER := 24
+
+func _autocorr(x: f64*, at: int, ac: f64*, lag: int, n: int):
+    repeat lag + 1 in k:
+        mut d := 0.0
+        repeat k to n - 1 in i:
+            d += x[at + i] * x[at + i - k]
+        end
+        ac[k] = d
+    end
+end
+
+func _lpc_solve(lpc: f64*, at: int, ac: f64*, order: int):
+    _fill(lpc, at, order, 0.0)
+    if ac[0] == 0.0:
+        ret
+    end
+    mut error := ac[0]
+    repeat order in i:
+        mut rr := 0.0
+        repeat i in j:
+            rr += lpc[at + j] * ac[i - j]
+        end
+        rr += ac[i + 1]
+        r := -(rr / error)
+        lpc[at + i] = r
+        repeat (i + 1) >> 1 in j:
+            a := lpc[at + j]
+            b := lpc[at + i - 1 - j]
+            lpc[at + j] = a + r * b
+            lpc[at + i - 1 - j] = b + r * a
+        end
+        error -= r * r * error
+        if error < 0.001 * ac[0]:
+            break
+        end
+    end
+end
+
+func _inner(x: f64*, xo: int, y: f64*, yo: int, n: int): f64:
+    mut s := 0.0
+    repeat n in i:
+        s += x[xo + i] * y[yo + i]
+    end
+    ret s
+end
+
+func _best_pitch(corr: f64*, y: f64*, yo: int, len: int, count: int, best: int*):
+    mut syy := 1.0 + _inner(y, yo, y, yo, len)
+    mut num0 := -1.0
+    mut num1 := -1.0
+    mut den0 := 0.0
+    mut den1 := 0.0
+    best[0] = 0
+    best[1] = 1
+    repeat count in i:
+        if corr[i] > 0.0:
+            num := corr[i] * corr[i]
+            if num * den1 > num1 * syy:
+                if num * den0 > num0 * syy:
+                    num1 = num0
+                    den1 = den0
+                    best[1] = best[0]
+                    num0 = num
+                    den0 = syy
+                    best[0] = i
+                else:
+                    num1 = num
+                    den1 = syy
+                    best[1] = i
+                end
+            end
+        end
+        syy += y[yo + i + len] * y[yo + i + len] - y[yo + i] * y[yo + i]
+        syy = math.Max(1.0, syy)
+    end
+end
+
+func _pitch_lowpass(x: f64*, at: int, channels: int, step: int, out: f64*, len: int, ac: f64*, lpc: f64*):
+    half := len >> 1
+    repeat half in i:
+        mut v := 0.0
+        repeat channels in c:
+            p := at + c * step + 2 * i
+            left := i > 0 ? x[p - 1] : 0.0
+            v += 0.25 * (left + x[p + 1]) + 0.5 * x[p]
+        end
+        out[i] = v
+    end
+    _autocorr(out, 0, ac, 4, half)
+    ac[0] *= 1.0001
+    repeat 1 to 4 in i:
+        f := 0.008 * (i as f64)
+        ac[i] -= ac[i] * f * f
+    end
+    _lpc_solve(lpc, 0, ac, 4)
+    mut t := 1.0
+    repeat 4 in i:
+        t *= 0.9
+        lpc[i] *= t
+    end
+    n0 := lpc[0] + 0.8
+    n1 := lpc[1] + 0.8 * lpc[0]
+    n2 := lpc[2] + 0.8 * lpc[1]
+    n3 := lpc[3] + 0.8 * lpc[2]
+    n4 := 0.8 * lpc[3]
+    mut m0 := 0.0
+    mut m1 := 0.0
+    mut m2 := 0.0
+    mut m3 := 0.0
+    mut m4 := 0.0
+    repeat half in i:
+        v := out[i]
+        out[i] = v + n0 * m0 + n1 * m1 + n2 * m2 + n3 * m3 + n4 * m4
+        m4 = m3
+        m3 = m2
+        m2 = m1
+        m1 = m0
+        m0 = v
+    end
+end
+
+func _pitch_search(x: f64*, xo: int, y: f64*, len: int, range: int, t1: f64*, t2: f64*, corr: f64*, best: int*): int:
+    quarter := len >> 2
+    repeat quarter in j:
+        t1[j] = x[xo + 2 * j]
+    end
+    repeat (len + range) >> 2 in j:
+        t2[j] = y[2 * j]
+    end
+    repeat range >> 2 in i:
+        corr[i] = _inner(t1, 0, t2, i, quarter)
+    end
+    _best_pitch(corr, t2, 0, quarter, range >> 2, best)
+    half := range >> 1
+    b0 := 2 * best[0]
+    b1 := 2 * best[1]
+    repeat half in i:
+        corr[i] = 0.0
+        if _iabs(i - b0) <= 2 or _iabs(i - b1) <= 2:
+            corr[i] = math.Max(-1.0, _inner(x, xo, y, i, len >> 1))
+        end
+    end
+    _best_pitch(corr, y, 0, len >> 1, half, best)
+    p := best[0]
+    mut offset := 0
+    if p > 0 and p < half - 1:
+        a := corr[p - 1]
+        b := corr[p]
+        c := corr[p + 1]
+        if c - a > 0.7 * (b - a):
+            offset = 1
+        else a - c > 0.7 * (b - c):
+            offset = -1
+        end
+    end
+    ret 2 * p - offset
+end
+
+func _conceal_noise(st &: _Celt, w &: _Work, n: int, lm: int):
+    decay := st.losses == 0 ? 1.5 : 0.5
+    ch := st.channels
+    repeat ch in c:
+        mut i := st.start
+        until i < st.end_band:
+            at := c * 21 + i
+            st.energy[at] = math.Max(st.floor[at], st.energy[at] - decay)
+            i++
+        end
+    end
+    mut seed := st.rng
+    repeat ch in c:
+        mut i := st.start
+        until i < st.end_band:
+            at := n * c + (_BANDS[i] << lm)
+            size := _width(i) << lm
+            repeat size in j:
+                seed = _lcg(seed)
+                w.v[at + j] = ((seed as int) >> 20) as f64
+            end
+            _renormalize(w.v, at, size, 1.0)
+            i++
+        end
+    end
+    st.rng = seed
+    _celt_shift(st, n)
+    _synthesis(st, w, ch, false, lm, false)
+end
+
+func _conceal_lpc(st &: _Celt, w &: _Work, c: int):
+    exc := w.s1
+    ac := w.s3
+    repeat _PLC_HISTORY in i:
+        w.s2[i] = exc[_PLC_ORDER + i]
+    end
+    repeat 120 in i:
+        w.s2[i] *= _WINDOW[i]
+        w.s2[1023 - i] *= _WINDOW[i]
+    end
+    _autocorr(w.s2, 0, ac, _PLC_ORDER, _PLC_HISTORY)
+    ac[0] *= 1.0001
+    repeat 1 to _PLC_ORDER in i:
+        k := i as f64
+        ac[i] -= ac[i] * 0.000064 * k * k
+    end
+    _lpc_solve(st.lpc, c * _PLC_ORDER, ac, _PLC_ORDER)
+end
+
+func _conceal_filter(st &: _Celt, w &: _Work, c: int, out: int, total: int):
+    order := _PLC_ORDER
+    hist := w.s2
+    repeat order in i:
+        hist[i] = st.sig[out - order + i]
+    end
+    repeat total in i:
+        mut sum := st.sig[out + i]
+        repeat order in j:
+            sum -= st.lpc[c * order + j] * hist[order + i - 1 - j]
+        end
+        hist[order + i] = sum
+        st.sig[out + i] = sum
+    end
+end
+
+func _conceal_pitch(st &: _Celt, w &: _Work, n: int):
+    mut fade := 1.0
+    if st.losses == 0:
+        _pitch_lowpass(st.sig, 0, st.channels, 2168, w.s1, 2048, w.s3, w.tmp)
+        st.last_pitch = 720 - _pitch_search(w.s1, 360, w.s1, 1328, 620, w.s2, w.freq, w.s3, w.iy)
+    else:
+        fade = 0.8
+    end
+    pitch := st.last_pitch
+    span := _imin(2 * pitch, _PLC_HISTORY)
+    exc := w.s1
+    order := _PLC_ORDER
+    top := order + _PLC_HISTORY
+    repeat st.channels in c:
+        base := c * 2168
+        repeat top in i:
+            exc[i] = st.sig[base + 2048 - top + i]
+        end
+        if st.losses == 0:
+            _conceal_lpc(st, w, c)
+        end
+        repeat span in i:
+            mut sum := exc[top - span + i]
+            repeat order in j:
+                sum += st.lpc[c * order + j] * exc[top - span + i - 1 - j]
+            end
+            w.s2[i] = sum
+        end
+        repeat span in i:
+            exc[top - span + i] = w.s2[i]
+        end
+        half := span >> 1
+        mut e1 := 1.0 + _inner(exc, top - half, exc, top - half, half)
+        e2 := 1.0 + _inner(exc, top - 2 * half, exc, top - 2 * half, half)
+        e1 = math.Min(e1, e2)
+        decay := math.Sqrt(e1 / e2)
+        repeat 2048 - n in i:
+            st.sig[base + i] = st.sig[base + n + i]
+        end
+        offset := _PLC_HISTORY - pitch
+        total := n + 120
+        out := base + 2048 - n
+        mut gain := fade * decay
+        mut s1 := 0.0
+        mut j := 0
+        repeat total in i:
+            if j >= pitch:
+                j -= pitch
+                gain *= decay
+            end
+            st.sig[out + i] = gain * exc[order + offset + j]
+            t := st.sig[out - _PLC_HISTORY + offset + j]
+            s1 += t * t
+            j++
+        end
+        _conceal_filter(st, w, c, out, total)
+        s2 := _inner(st.sig, out, st.sig, out, total)
+        if not (s1 > 0.2 * s2):
+            _fill(st.sig, out, total, 0.0)
+        else s1 < s2:
+            ratio := math.Sqrt((s1 + 1.0) / (s2 + 1.0))
+            repeat total in i:
+                g := i < 120 ? 1.0 - _WINDOW[i] * (1.0 - ratio) : ratio
+                st.sig[out + i] *= g
+            end
+        end
+        tail := base + 2048
+        _comb(w.tmp, 0, st.sig, tail, st.period, st.period, 120, -st.gain, -st.gain, st.tapset, st.tapset, 0)
+        repeat 60 in i:
+            st.sig[tail + i] = _WINDOW[i] * w.tmp[119 - i] + _WINDOW[119 - i] * w.tmp[i]
+        end
+    end
+end
+
+func _celt_conceal(st &: _Celt, w &: _Work, n: int, lm: int):
+    if st.losses >= 5 or st.start != 0 or st.skip_plc:
+        _conceal_noise(st, w, n, lm)
+    else:
+        _conceal_pitch(st, w, n)
+    end
+    st.losses++
+end

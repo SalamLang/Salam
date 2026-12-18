@@ -58,6 +58,8 @@ mut g_srv_pre_take := false
 mut g_srv_pre_attached := false
 
 mut g_srv_note_calls := Vector {} as Vector<int>
+mut g_srv_fresh_fid := Vector {} as Vector<int>
+mut g_srv_fresh_name := Vector {} as Vector<str>
 
 func srv_result_type(
     s &: Sema, t: int
@@ -882,6 +884,10 @@ func srv_wrapper_source(s &: Sema, a &: at.Ast, fid: int, idx: int): str:
             mut rfresh := Vector {} as Vector<str>
             defer rfresh.Free()
             srv_result_fresh_fields(s, a, fn.a, rtype, rfresh)
+            repeat rfresh.Len() in rk2:
+                g_srv_fresh_fid.Push(fid)
+                g_srv_fresh_name.Push(str.Clone(rfresh.Get(rk2)))
+            end
             repeat rfresh.Len() in rk:
                 inner += g_srv_pg + ".PageDropFrom(__r." + rfresh.Get(rk) + ", \"\")\n"
             end
@@ -1355,6 +1361,192 @@ func srv_install_native_stubs(s &: Sema, a &: at.Ast, funcs: Vector<int>):
         g_srv_orig_body.Push(fv.a)
         fv.a = at.Get(a, at.Child(a, bp, 0)).a
         at.Put(a, fid, fv)
+    end
+end
+
+func srv_ws_assigns(a &: at.Ast, nid: int, name: str, out &: Vector<int>):
+    if nid == 0:
+        ret
+    end
+    n := at.At(a, nid)
+    if n.kind == at.AST_ASSIGN and n.a != 0 and at.KindOf(a, n.a) == at.AST_IDENTIFIER and
+        str.Equals(at.At(a, n.a).name, name):
+        out.Push(nid)
+    end
+    srv_ws_assigns(a, n.a, name, out)
+    srv_ws_assigns(a, n.b, name, out)
+    srv_ws_assigns(a, n.c, name, out)
+    srv_ws_assigns(a, n.d, name, out)
+    repeat n.list.Len() in i:
+        srv_ws_assigns(a, n.list.Get(i), name, out)
+    end
+end
+
+func srv_ws_call_of(a &: at.Ast, rhs: int): int:
+    mut cur := rhs
+    until cur != 0:
+        k := at.KindOf(a, cur)
+        if k == at.AST_CALL:
+            ret cur
+        end
+        if k != at.AST_CAST and k != at.AST_TRY_PREFIX:
+            ret 0
+        end
+        cur = at.At(a, cur).a
+    end
+    ret 0
+end
+
+func srv_ws_read_only(a &: at.Ast, name: str, strs: Vector<str>): bool:
+    mut pm := HashMap {} as HashMap<int, int>
+    defer pm.Free()
+    su_par_build(a, g_srv_prog, 0, pm)
+    mut refs := Vector {} as Vector<int>
+    defer refs.Free()
+    su_collect_refs(a, g_srv_prog, name, refs)
+    repeat refs.Len() in i:
+        r := refs.Get(i)
+        if su_in_lambda(a, pm, r):
+            ret false
+        end
+        m := su_parent(pm, r)
+        if m == 0:
+            ret false
+        end
+        mn := at.At(a, m)
+        if mn.kind == at.AST_ASSIGN and mn.a == r and mn.op == tok.TK_ASSIGN:
+            continue
+        end
+        if mn.kind == at.AST_CALL and mn.a != r:
+            callee := at.At(a, mn.a)
+            if callee.kind == at.AST_IDENTIFIER and str.StartsWith(callee.name, "salamWsFreeOld"):
+                continue
+            end
+            ret false
+        end
+        if mn.kind != at.AST_MEMBER or mn.a != r:
+            ret false
+        end
+        up := su_parent(pm, m)
+        if up != 0 and at.KindOf(a, up) == at.AST_EXPR_STMT and str.StartsWith(at.At(a, up).name, SF_MARK):
+            continue
+        end
+        mut is_str := false
+        repeat strs.Len() in k:
+            if str.Equals(strs.Get(k), mn.name):
+                is_str = true
+            end
+        end
+        if is_str and not srv_field_use_ok(a, pm, m):
+            ret false
+        end
+    end
+    ret true
+end
+
+func srv_ws_struct_fields(s &: Sema, a &: at.Ast, v: int, out &: Vector<str>): bool:
+    if g_srv_prog == 0 or v == 0 or at.KindOf(a, v) != at.AST_IDENTIFIER:
+        ret false
+    end
+    name := at.At(a, v).name
+    mut strs := Vector {} as Vector<str>
+    defer strs.Free()
+    mut sites := Vector {} as Vector<int>
+    defer sites.Free()
+    srv_ws_assigns(a, g_srv_prog, name, sites)
+    if sites.Len() == 0:
+        ret false
+    end
+    mut agreed := Vector {} as Vector<str>
+    defer agreed.Free()
+    repeat sites.Len() in i:
+        site := at.At(a, sites.Get(i))
+        if site.op != tok.TK_ASSIGN:
+            ret false
+        end
+        call := srv_ws_call_of(a, site.b)
+        if call == 0 or at.At(a, call).a == 0 or at.KindOf(a, at.At(a, call).a) != at.AST_IDENTIFIER:
+            ret false
+        end
+        fid := srv_find_plain(a, at.At(a, at.At(a, call).a).name)
+        if fid == 0:
+            ret false
+        end
+        rtype := srv_result_type(s, sig_at(s, srv_find_sig(s, fid, at.At(a, fid).name)).ret_type)
+        if i == 0 and not srv_flat_str_fields(s, rtype, strs):
+            ret false
+        end
+        mut fresh := Vector {} as Vector<str>
+        defer fresh.Free()
+        repeat g_srv_fresh_fid.Len() in ci:
+            if g_srv_fresh_fid.Get(ci) == fid:
+                fresh.Push(g_srv_fresh_name.Get(ci))
+            end
+        end
+        if fresh.Len() == 0:
+            ret false
+        end
+        if i == 0:
+            repeat fresh.Len() in k:
+                agreed.Push(fresh.Get(k))
+            end
+        else:
+            if fresh.Len() != agreed.Len():
+                ret false
+            end
+            repeat fresh.Len() in k:
+                if not str.Equals(fresh.Get(k), agreed.Get(k)):
+                    ret false
+                end
+            end
+        end
+    end
+    if not srv_ws_read_only(a, name, strs):
+        ret false
+    end
+    repeat agreed.Len() in m:
+        out.Push(agreed.Get(m))
+    end
+    ret true
+end
+
+func srv_ws_own_struct(s &: Sema, a &: at.Ast, v: int): bool:
+    mut fields := Vector {} as Vector<str>
+    defer fields.Free()
+    ret srv_ws_struct_fields(s, a, v, fields)
+end
+
+func srv_ws_free_struct(s &: Sema, a &: at.Ast, blk: int, j: int, v: int):
+    mut fields := Vector {} as Vector<str>
+    defer fields.Free()
+    if not srv_ws_struct_fields(s, a, v, fields):
+        ret
+    end
+    st := at.Child(a, blk, j)
+    sp := span_of(a, st)
+    repeat fields.Len() in k:
+        mem := ea_node(a, at.AST_MEMBER, sp)
+        mut mv := at.Get(a, mem)
+        mv.a = at.Clone(a, v)
+        mv.name = fields.Get(k)
+        mv.type_str = "str"
+        mv.sema_type = sema_ty(s, TY_STR)
+        mv.synthetic = true
+        at.Put(a, mem, mv)
+        mut mk := st
+        if k > 0:
+            mk = ea_node(a, at.AST_EXPR_STMT, sp)
+        end
+        mut ev := at.Get(a, mk)
+        ev.name = SF_MARK
+        ev.a = mem
+        ev.synthetic = true
+        at.Put(a, mk, ev)
+        if k > 0:
+            mut bv := at.Get(a, blk)
+            bv.list.Insert(j + k, mk)
+            at.Put(a, blk, bv)
+        end
     end
 end
 

@@ -1,0 +1,311 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package opus
+
+import math
+import mem
+
+const _FFT_FACTORS := [
+    5, 96, 3, 32, 4, 8, 2, 4, 4, 1, 5, 48, 3, 16, 4, 4, 4, 1, 0, 0, 5, 24, 3, 8, 2, 4, 4, 1, 0, 0,
+    5, 12, 3, 4, 4, 1, 0, 0, 0, 0
+]
+const _HALF_SQRT := 0.7071067811865476
+
+struct _Mdct:
+    pub twiddle: f64* = null
+    pub trig: f64* = null
+    pub bitrev: int* = null
+end
+
+func _fft_bitrev(t: int*, at: int, fout: int, stride: int, factors: int):
+    p := _FFT_FACTORS[factors]
+    m := _FFT_FACTORS[factors + 1]
+    mut f := at
+    if m == 1:
+        repeat p in j:
+            t[f] = fout + j
+            f += stride
+        end
+    else:
+        repeat p in j:
+            _fft_bitrev(t, f, fout + j * m, stride * p, factors + 2)
+            f += stride
+        end
+    end
+end
+
+func _fft2(f: f64*, base: int, n: int):
+    mut a := base
+    repeat n:
+        repeat 4 in k:
+            b := a + 8 + 2 * k
+            c := a + 2 * k
+            xr := f[b]
+            xi := f[b + 1]
+            mut tr := xr
+            mut ti := xi
+            if k == 1:
+                tr = (xr + xi) * _HALF_SQRT
+                ti = (xi - xr) * _HALF_SQRT
+            else k == 2:
+                tr = xi
+                ti = -xr
+            else k == 3:
+                tr = (xi - xr) * _HALF_SQRT
+                ti = -((xi + xr) * _HALF_SQRT)
+            end
+            f[b] = f[c] - tr
+            f[b + 1] = f[c + 1] - ti
+            f[c] += tr
+            f[c + 1] += ti
+        end
+        a += 16
+    end
+end
+
+func _fft4(f: f64*, base: int, tw: f64*, stride: int, m: int, n: int, mm: int):
+    repeat n in i:
+        mut a := base + 2 * i * mm
+        repeat m in j:
+            b := a + 2 * m
+            c := b + 2 * m
+            d := c + 2 * m
+            w1 := 2 * j * stride
+            w2 := 2 * w1
+            w3 := w1 + w2
+            br := f[b] * tw[w1] - f[b + 1] * tw[w1 + 1]
+            bi := f[b] * tw[w1 + 1] + f[b + 1] * tw[w1]
+            cr := f[c] * tw[w2] - f[c + 1] * tw[w2 + 1]
+            ci := f[c] * tw[w2 + 1] + f[c + 1] * tw[w2]
+            dr := f[d] * tw[w3] - f[d + 1] * tw[w3 + 1]
+            di := f[d] * tw[w3 + 1] + f[d + 1] * tw[w3]
+            er := f[a] - cr
+            ei := f[a + 1] - ci
+            gr := f[a] + cr
+            gi := f[a + 1] + ci
+            hr := br + dr
+            hi := bi + di
+            kr := br - dr
+            ki := bi - di
+            f[c] = gr - hr
+            f[c + 1] = gi - hi
+            f[a] = gr + hr
+            f[a + 1] = gi + hi
+            f[b] = er + ki
+            f[b + 1] = ei - kr
+            f[d] = er - ki
+            f[d + 1] = ei + kr
+            a += 2
+        end
+    end
+end
+
+func _fft3(f: f64*, base: int, tw: f64*, stride: int, m: int, n: int, mm: int):
+    e := tw[2 * stride * m + 1]
+    repeat n in i:
+        mut a := base + 2 * i * mm
+        repeat m in j:
+            b := a + 2 * m
+            c := b + 2 * m
+            w1 := 2 * j * stride
+            w2 := 2 * w1
+            br := f[b] * tw[w1] - f[b + 1] * tw[w1 + 1]
+            bi := f[b] * tw[w1 + 1] + f[b + 1] * tw[w1]
+            cr := f[c] * tw[w2] - f[c + 1] * tw[w2 + 1]
+            ci := f[c] * tw[w2 + 1] + f[c + 1] * tw[w2]
+            sr := br + cr
+            si := bi + ci
+            dr := (br - cr) * e
+            di := (bi - ci) * e
+            hr := f[a] - 0.5 * sr
+            hi := f[a + 1] - 0.5 * si
+            f[a] += sr
+            f[a + 1] += si
+            f[c] = hr + di
+            f[c + 1] = hi - dr
+            f[b] = hr - di
+            f[b + 1] = hi + dr
+            a += 2
+        end
+    end
+end
+
+func _fft5(f: f64*, base: int, tw: f64*, stride: int, m: int, n: int, mm: int):
+    yar := tw[2 * stride * m]
+    yai := tw[2 * stride * m + 1]
+    ybr := tw[4 * stride * m]
+    ybi := tw[4 * stride * m + 1]
+    repeat n in i:
+        mut a := base + 2 * i * mm
+        repeat m in u:
+            p1 := a + 2 * m
+            p2 := p1 + 2 * m
+            p3 := p2 + 2 * m
+            p4 := p3 + 2 * m
+            w1 := 2 * u * stride
+            w2 := 2 * w1
+            w3 := w1 + w2
+            w4 := 2 * w2
+            r0 := f[a]
+            i0 := f[a + 1]
+            r1 := f[p1] * tw[w1] - f[p1 + 1] * tw[w1 + 1]
+            i1 := f[p1] * tw[w1 + 1] + f[p1 + 1] * tw[w1]
+            r2 := f[p2] * tw[w2] - f[p2 + 1] * tw[w2 + 1]
+            i2 := f[p2] * tw[w2 + 1] + f[p2 + 1] * tw[w2]
+            r3 := f[p3] * tw[w3] - f[p3 + 1] * tw[w3 + 1]
+            i3 := f[p3] * tw[w3 + 1] + f[p3 + 1] * tw[w3]
+            r4 := f[p4] * tw[w4] - f[p4 + 1] * tw[w4 + 1]
+            i4 := f[p4] * tw[w4 + 1] + f[p4 + 1] * tw[w4]
+            r7 := r1 + r4
+            i7 := i1 + i4
+            r10 := r1 - r4
+            i10 := i1 - i4
+            r8 := r2 + r3
+            i8 := i2 + i3
+            r9 := r2 - r3
+            i9 := i2 - i3
+            f[a] = r0 + r7 + r8
+            f[a + 1] = i0 + i7 + i8
+            r5 := r0 + r7 * yar + r8 * ybr
+            i5 := i0 + i7 * yar + i8 * ybr
+            r6 := i10 * yai + i9 * ybi
+            i6 := -(r10 * yai + r9 * ybi)
+            f[p1] = r5 - r6
+            f[p1 + 1] = i5 - i6
+            f[p4] = r5 + r6
+            f[p4 + 1] = i5 + i6
+            r11 := r0 + r7 * ybr + r8 * yar
+            i11 := i0 + i7 * ybr + i8 * yar
+            r12 := i9 * yai - i10 * ybi
+            i12 := r10 * ybi - r9 * yai
+            f[p2] = r11 + r12
+            f[p2 + 1] = i11 + i12
+            f[p3] = r11 - r12
+            f[p3 + 1] = i11 - i12
+            a += 2
+        end
+    end
+end
+
+func _fft_run(t &: _Mdct, f: f64*, base: int, shift: int):
+    first := shift * 10
+    mut count := 0
+    until _FFT_FACTORS[first + 2 * count + 1] != 1:
+        count++
+    end
+    mut m := 1
+    mut i := count
+    until i >= 0:
+        p := _FFT_FACTORS[first + 2 * i]
+        m2 := i > 0 ? _FFT_FACTORS[first + 2 * i - 1] : 1
+        mut stride := 1
+        repeat i in k:
+            stride *= _FFT_FACTORS[first + 2 * k]
+        end
+        if p == 2:
+            _fft2(f, base, stride)
+        else p == 3:
+            _fft3(f, base, t.twiddle, stride << shift, m, stride, m2)
+        else p == 4:
+            _fft4(f, base, t.twiddle, stride << shift, m, stride, m2)
+        else:
+            _fft5(f, base, t.twiddle, stride << shift, m, stride, m2)
+        end
+        m = m2
+        i--
+    end
+end
+
+func _mdct_trig(shift: int): int:
+    ret 1920 - (1920 >> shift)
+end
+
+func _mdct_bitrev(shift: int): int:
+    ret 960 - (960 >> shift)
+end
+
+func _mdct_init(t &: _Mdct):
+    t.twiddle = mem.AllocateZeroed(7680 as u64) as f64*
+    t.trig = mem.AllocateZeroed(14400 as u64) as f64*
+    t.bitrev = mem.AllocateZeroed(3600 as u64) as int*
+    tau := 2.0 * math.PI
+    repeat 480 in i:
+        angle := -tau * (i as f64) / 480.0
+        t.twiddle[2 * i] = math.Cos(angle)
+        t.twiddle[2 * i + 1] = math.Sin(angle)
+    end
+    repeat 4 in shift:
+        n := 1920 >> shift
+        at := _mdct_trig(shift)
+        repeat n / 2 in i:
+            t.trig[at + i] = math.Cos(tau * ((i as f64) + 0.125) / (n as f64))
+        end
+        _fft_bitrev(t.bitrev, _mdct_bitrev(shift), 0, 1, shift * 10)
+    end
+end
+
+func _mdct_free(t &: _Mdct):
+    mem.Free(t.twiddle as void*)
+    mem.Free(t.trig as void*)
+    mem.Free(t.bitrev as void*)
+    t.twiddle = null
+    t.trig = null
+    t.bitrev = null
+end
+
+func _mdct_inverse(t &: _Mdct, x: f64*, src: int, y: f64*, dst: int, shift: int, stride: int):
+    n2 := 960 >> shift
+    n4 := n2 >> 1
+    trig := _mdct_trig(shift)
+    rev := _mdct_bitrev(shift)
+    mid := dst + 60
+    mut p1 := src
+    mut p2 := src + stride * (n2 - 1)
+    repeat n4 in i:
+        r := mid + 2 * t.bitrev[rev + i]
+        t0 := t.trig[trig + i]
+        t1 := t.trig[trig + n4 + i]
+        y[r + 1] = x[p2] * t0 + x[p1] * t1
+        y[r] = x[p1] * t0 - x[p2] * t1
+        p1 += 2 * stride
+        p2 -= 2 * stride
+    end
+    _fft_run(t, y, mid, shift)
+    mut a := mid
+    mut b := mid + n2 - 2
+    repeat (n4 + 1) >> 1 in i:
+        ar := y[a + 1]
+        ai := y[a]
+        br := y[b + 1]
+        bi := y[b]
+        t0 := t.trig[trig + i]
+        t1 := t.trig[trig + n4 + i]
+        t2 := t.trig[trig + n4 - i - 1]
+        t3 := t.trig[trig + n2 - i - 1]
+        y[a] = ar * t0 + ai * t1
+        y[b + 1] = ar * t1 - ai * t0
+        y[b] = br * t2 + bi * t3
+        y[a + 1] = br * t3 - bi * t2
+        a += 2
+        b -= 2
+    end
+    repeat 60 in i:
+        x1 := y[dst + 119 - i]
+        x2 := y[dst + i]
+        w1 := _WINDOW[i]
+        w2 := _WINDOW[119 - i]
+        y[dst + i] = w2 * x2 - w1 * x1
+        y[dst + 119 - i] = w1 * x2 + w2 * x1
+    end
+end

@@ -1,5 +1,7 @@
 # Testing Salam programs
 
+Most of this page needs a release newer than 0.7.6 (`salam version` prints yours).
+
 `salam test` discovers and runs test files. It needs no configuration: point it
 at a directory (the default is the current one) and it walks it recursively.
 
@@ -141,7 +143,7 @@ end
   `salam build`, `salam run`, `salam check` or the editor. Helpers that only
   tests call are not reported either. The same goes for `setup` and
   `teardown` (Persian `آماده سازی`, `پاک سازی`) with no parameters and no
-  result.
+  result, when the program has at least one test or benchmark.
 - `main` never calls the tests, so the native and C backends leave them, and
   code that only they reach, out of the executable.
 - `salam test app.salam` runs them: it compiles a copy of the file in which

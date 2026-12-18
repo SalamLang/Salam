@@ -32,17 +32,13 @@ func _dt_hold_drop(st &: DtlsState, idx: int):
     _buf_free(m.mask)
 end
 
-func _dt_store_rx(st &: DtlsState, epoch: int, keys: DtlsKeys):
-    if epoch == 0:
-        st.rx0 = keys
-        ret
-    end
-    st.rx1 = keys
-end
-
 func _dt_fragment(
-    st &: DtlsState, typ: int, seq: int, total: int, offset: int, flen: int, data: Reader
+    st &: DtlsState, epoch: int, typ: int, seq: int, total: int, offset: int, flen: int,
+    data: Reader
 ): bool:
+    if epoch != (typ == HS_FINISHED ? 1 : 0):
+        ret false
+    end
     if total < 0 or total > _DT_MAX_MSG or flen < 0 or offset < 0:
         ret false
     end
@@ -50,7 +46,12 @@ func _dt_fragment(
         ret false
     end
     if seq < st.next_recv:
-        st.resend = true
+        if seq == st.next_recv - 1 and offset + flen == total:
+            st.resend = st.server or not st.ready
+        end
+        ret false
+    end
+    if st.ready:
         ret false
     end
     if seq >= st.next_recv + _DT_MAX_AHEAD:
@@ -117,11 +118,13 @@ func _dt_client_flight4(st &: DtlsState, now: i64): bool:
     mut m := _newbuf(1024)
     defer _buf_free(m)
 
-    _dt_build_certificate(st, m)
-    if not _dt_transcript(st, m.p, m.len):
-        ret false
+    if st.cert_req:
+        _dt_build_certificate(st, m)
+        if not _dt_transcript(st, m.p, m.len):
+            ret false
+        end
+        _dt_part(st, _DT_PART_HS, 0, m)
     end
-    _dt_part(st, _DT_PART_HS, 0, m)
 
     _dt_build_cke(st, m)
     if not _dt_transcript(st, m.p, m.len):
@@ -133,12 +136,14 @@ func _dt_client_flight4(st &: DtlsState, now: i64): bool:
         ret _dt_fail(st, "could not install the DTLS keys")
     end
 
-    if not _dt_build_cert_verify(st, m):
-        ret _dt_fail(st, "could not sign CertificateVerify")
-    end
-    _dt_part(st, _DT_PART_HS, 0, m)
-    if not _dt_transcript(st, m.p, m.len):
-        ret false
+    if st.cert_req:
+        if not _dt_build_cert_verify(st, m):
+            ret _dt_fail(st, "could not sign CertificateVerify")
+        end
+        _dt_part(st, _DT_PART_HS, 0, m)
+        if not _dt_transcript(st, m.p, m.len):
+            ret false
+        end
     end
 
     mut empty := _newbuf(1)
@@ -267,6 +272,7 @@ func _dt_handle_server(st &: DtlsState, typ: int, r: Reader, now: i64): bool:
             _dt_part(st, _DT_PART_HS, 0, m)
             ret _dt_send_flight(st, now, false)
         end
+        st.step = 1
         ret _dt_server_flight3(st, now)
     end
     if typ == HS_CERTIFICATE:
@@ -303,7 +309,37 @@ func _dt_handle_server(st &: DtlsState, typ: int, r: Reader, now: i64): bool:
     ret _dt_fail(st, "the client sent a handshake message we did not expect")
 end
 
+func _dt_expected(st: DtlsState, typ: int): bool:
+    if st.server:
+        if st.step == 0: ret typ == HS_CLIENT_HELLO end
+        if st.step == 1: ret typ == HS_CERTIFICATE end
+        if st.step == 2: ret typ == HS_CLIENT_KEY_EXCHANGE end
+        if st.step == 3: ret typ == HS_CERTIFICATE_VERIFY end
+        ret st.step == 4 and typ == HS_FINISHED
+    end
+    if st.step == 0: ret typ == HS_SERVER_HELLO or typ == _DT_HS_HELLO_VERIFY end
+    if st.step == 1: ret typ == HS_CERTIFICATE end
+    if st.step == 2: ret typ == HS_SERVER_KEY_EXCHANGE end
+    if st.step == 3 and typ == HS_CERTIFICATE_REQUEST: ret true end
+    if st.step == 3 or st.step == 4: ret typ == HS_SERVER_HELLO_DONE end
+    ret st.step == 5 and typ == HS_FINISHED
+end
+
+func _dt_advance(st &: DtlsState, typ: int):
+    if typ == HS_CLIENT_HELLO or typ == _DT_HS_HELLO_VERIFY:
+        ret
+    end
+    if typ == HS_SERVER_HELLO_DONE:
+        st.step = 5
+        ret
+    end
+    st.step++
+end
+
 func _dt_handle(st &: DtlsState, typ: int, seq: int, body: Buf, now: i64): bool:
+    if not _dt_expected(st, typ):
+        ret _dt_fail(st, "a handshake message arrived out of order")
+    end
     skip := typ == _DT_HS_HELLO_VERIFY
     late := typ == HS_CERTIFICATE_VERIFY or typ == HS_FINISHED
     if not skip and not late:
@@ -321,6 +357,7 @@ func _dt_handle(st &: DtlsState, typ: int, seq: int, body: Buf, now: i64): bool:
     if not ok:
         ret false
     end
+    _dt_advance(st, typ)
     if late:
         if not _dt_tr_msg(st, typ, seq, body):
             ret false
@@ -365,7 +402,7 @@ func _dt_deliver(st &: DtlsState, typ: int, epoch: int, plain: Buf, now: i64):
             if hr.bad:
                 break
             end
-            _dt_fragment(st, mtyp, mseq, total, offset, flen, data)
+            _dt_fragment(st, epoch, mtyp, mseq, total, offset, flen, data)
         end
         _dt_drain(st, now)
         ret
@@ -377,14 +414,29 @@ func _dt_deliver(st &: DtlsState, typ: int, epoch: int, plain: Buf, now: i64):
         ret
     end
     if typ == REC_ALERT:
-        if plain.len >= 2 and _bufat(plain, 0) == 2:
-            _dt_fail(st, "the other side closed the handshake with an alert")
+        if plain.len != 2 or (epoch == 0 and st.rx_epoch == 1):
+            ret
+        end
+        if _bufat(plain, 1) == 0:
+            st.closed = true
+            if not st.ready:
+                st.told = true
+                _dt_fail(st, "the other side closed the connection")
+            end
+            ret
+        end
+        if _bufat(plain, 0) == 2:
+            st.told = true
+            _dt_fail(st, "the other side refused the connection with an alert")
         end
         ret
     end
     if typ == REC_APPLICATION_DATA:
-        if st.ready and epoch == 1:
-            _putbuf(st.app, plain)
+        if st.ready and not st.closed and epoch == 1 and plain.len > 0 and
+            st.inbox.Len() < _DT_MAX_INBOX:
+            mut kept := _newbuf(plain.len)
+            _putbuf(kept, plain)
+            st.inbox.Push(kept)
         end
     end
 end
@@ -417,7 +469,7 @@ func _dt_records(st &: DtlsState, dg: Reader, now: i64):
         if epoch != 0:
             keys = st.rx1
         end
-        if _dt_seen(keys, seq):
+        if epoch == 1 and _dt_seen(keys, seq):
             continue
         end
         mut plain := _newbuf(length + 1)
@@ -428,8 +480,10 @@ func _dt_records(st &: DtlsState, dg: Reader, now: i64):
             ok = _dt_open(keys, typ, epoch, seq, body, plain)
         end
         if ok and not plain.bad:
-            _dt_mark(keys, seq)
-            _dt_store_rx(st, epoch, keys)
+            if epoch == 1:
+                _dt_mark(keys, seq)
+                st.rx1 = keys
+            end
             _dt_deliver(st, typ, epoch, plain, now)
         end
         _buf_free(plain)
@@ -462,6 +516,10 @@ func _dt_feed(st &: DtlsState, dg: Reader, now: i64): bool:
     st.resend = false
     _dt_records(st, dg, now)
     if st.failed:
+        if not st.told:
+            st.told = true
+            _dt_alert(st, 2, st.fail_kind == 1 ? 42 : 40)
+        end
         ret false
     end
     if st.resend and st.flight.Len() > 0:
@@ -558,7 +616,6 @@ func _dt_setup(
     st.srand = _newbuf(32)
     st.cookie = _newbuf(32)
     st.transcript = _newbuf(1024)
-    st.app = _newbuf(64)
     st.master = _newbuf(MASTER_SECRET_LEN)
     st.shared = _newbuf(32)
     st.ecpriv = _newbuf(32)

@@ -22,6 +22,7 @@ const _DT_MAX_TRANSCRIPT := 32768
 const _DT_MAX_RETRIES := 8
 const _DT_TIMER_START := 1000
 const _DT_TIMER_MAX := 60000
+const _DT_MAX_INBOX := 256
 const _DT_MTU := 1200
 const _DT_MAX_DATAGRAM := 2048
 const _DT_COOKIE_LEN := 20
@@ -87,7 +88,9 @@ struct DtlsState:
     pub cert_req: bool = false
     pub flight: Vector<DtlsPart> = Vector {}
     pub out: Vector<Buf> = Vector {}
-    pub app: Buf = Buf {}
+    pub inbox: Vector<Buf> = Vector {}
+    pub closed: bool = false
+    pub told: bool = false
     pub held: Vector<DtlsMsg> = Vector {}
     pub held_bytes: int = 0
     pub deadline: i64 = 0
@@ -103,6 +106,7 @@ func _dt_fail(st &: DtlsState, msg: str): bool:
         st.err = msg
     end
     st.failed = true
+    st.ready = false
     ret false
 end
 
@@ -121,6 +125,10 @@ func _dt_state_free(st &: DtlsState):
         _buf_free(st.out.Ref(i))
     end
     st.out.Free()
+    repeat st.inbox.Len() in i:
+        _buf_free(st.inbox.Ref(i))
+    end
+    st.inbox.Free()
     repeat st.held.Len() in i:
         mut m := st.held.Get(i)
         _buf_free(m.body)
@@ -144,7 +152,6 @@ func _dt_state_free(st &: DtlsState):
     _buf_free(st.srand)
     _buf_free(st.transcript)
     _buf_free(st.peer_cert)
-    _buf_free(st.app)
     FreePrivateKey(st.key)
 end
 
@@ -273,6 +280,26 @@ func _dt_emit(st &: DtlsState): bool:
     end
     _dt_flush(st, dg)
     ret not st.failed
+end
+
+func _dt_alert(st &: DtlsState, level: int, what: int):
+    mut sealed := false
+    repeat st.flight.Len() in i:
+        if st.flight.Get(i).epoch == 1:
+            sealed = st.tx1.live
+        end
+    end
+    mut keys := sealed ? st.tx1 : st.tx0
+    mut body := _newbuf(2)
+    defer _buf_free(body)
+    _put8(body, level)
+    _put8(body, what)
+    mut dg := _newbuf(64)
+    defer _buf_free(dg)
+    if _dt_seal(keys, REC_ALERT, body.p, body.len, dg):
+        _dt_store_tx(st, sealed ? 1 : 0, keys)
+        _dt_flush(st, dg)
+    end
 end
 
 func _dt_send_flight(st &: DtlsState, now: i64, timed: bool): bool:

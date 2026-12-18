@@ -20,6 +20,9 @@ struct Link:
     pub reverse: bool = false
     pub tamper_at: int = -1
     pub mtu: int = 0
+    pub cut: bool = false
+    pub flip_at: int = -1
+    pub flip_byte: int = 0
     pub sent: int = 0
     pub lost: int = 0
     pub biggest: int = 0
@@ -91,7 +94,7 @@ end
 func carry(src &: tls.Dtls, dst &: tls.Dtls, now: i64, link &: Link): bool throw:
     mut box := Vector {} as Vector<Vector<u8>>
     mut dg := src.Poll()
-    until dg.Len() == 0:
+    until dg.Len() > 0:
         box.Push(dg)
         dg = src.Poll()
     end
@@ -109,6 +112,19 @@ func carry(src &: tls.Dtls, dst &: tls.Dtls, now: i64, link &: Link): bool throw
         else:
             if link.sent == link.tamper_at and one.Len() > 14:
                 one.Set(one.Len() - 1, one.Get(one.Len() - 1) ^ (1 as u8))
+            end
+            if link.sent == link.flip_at:
+                spot := link.flip_byte % one.Len()
+                one.Set(spot, one.Get(spot) ^ (0x41 as u8))
+            end
+            if link.cut:
+                each n in [1, 12, 13, 14, 24, 25, 40, one.Len() / 2, one.Len() - 1]:
+                    if n < one.Len():
+                        mut part := slice(one, 0, n)
+                        try dst.Feed(part, now)
+                        part.Free()
+                    end
+                end
             end
             try dst.Feed(one, now)
             if link.duplicate:
@@ -168,13 +184,14 @@ func pair(id &: tls.Identity, link &: Link, steps &: int, keys &: bool, profile 
     ret ok
 end
 
-func clean(id &: tls.Identity) throw:
+func clean(id &: tls.Identity): int throw:
     mut link := Link {}
     mut steps := 0
     mut keys := false
     mut profile := 0
     ok := try pair(id, link, steps, keys, profile)
-    println "handshake", ok, "datagrams", link.sent, "keys", keys, "profile", profile
+    println "handshake", ok, "keys", keys, "profile", profile
+    ret link.sent
 end
 
 func fragments(id &: tls.Identity) throw:
@@ -188,10 +205,10 @@ func fragments(id &: tls.Identity) throw:
     println "fragments", ok, keys, "fits", link.biggest <= 300, "pieces", link.sent > 8
 end
 
-func losses(id &: tls.Identity) throw:
+func losses(id &: tls.Identity, total: int) throw:
     mut good := 0
     mut tried := 0
-    repeat 1 to 10 in k:
+    repeat 1 to total in k:
         mut link := Link {}
         link.drop_at = k
         mut steps := 0
@@ -202,18 +219,45 @@ func losses(id &: tls.Identity) throw:
             good++
         end
     end
-    println "with one datagram dropped", good, "of", tried
+    println "every datagram lost once", tried > 4, good == tried
+end
+
+func damage(id &: tls.Identity, total: int) throw:
+    mut safe := 0
+    mut tried := 0
+    mut done := 0
+    repeat 1 to total in k:
+        each spot in [2, 11, 15, 40, 170]:
+            mut link := Link {}
+            link.flip_at = k
+            link.flip_byte = spot
+            mut steps := 0
+            mut keys := false
+            mut profile := 0
+            tried++
+            try:
+                ok := try pair(id, link, steps, keys, profile)
+                if ok: done++ end
+                if not ok or keys: safe++ end
+            catch _:
+                safe++
+            end
+        end
+    end
+    println "one byte changed", safe == tried, done > 0
 end
 
 func shapes(id &: tls.Identity) throw:
-    each mode in [0, 1, 2]:
+    each mode in [0, 1, 2, 3]:
         mut link := Link {}
         if mode == 0:
             link.duplicate = true
         else mode == 1:
             link.reverse = true
-        else:
+        else mode == 2:
             link.tamper_at = 3
+        else:
+            link.cut = true
         end
         mut steps := 0
         mut keys := false
@@ -237,7 +281,20 @@ func wrong_print(id &: tls.Identity) throw:
     catch e:
         println "wrong fingerprint", e.kind, e.message
     end
-    println "no keys", c.Profile(), s.Profile()
+    try:
+        moved := try carry(c, s, 0 as i64, link)
+        println "no alert", moved
+    catch e:
+        println "told", e.message
+    end
+    try:
+        mut k := try c.Keys()
+        println "keys came out", k.Len()
+        k.Free()
+    catch e:
+        println "no keys", e.message
+    end
+    println "ready", c.Ready(), s.Ready(), c.Profile(), s.Profile()
     c.Free()
     s.Free()
     offer.Free()
@@ -284,6 +341,52 @@ func early(id &: tls.Identity) throw:
     mark.Free()
 end
 
+func record(kind: int, epoch: int, seq: int, body: Vector<u8>): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    out.Push(kind as u8)
+    out.Push(254 as u8)
+    out.Push(253 as u8)
+    out.Push(0 as u8)
+    out.Push(epoch as u8)
+    repeat 4:
+        out.Push(0 as u8)
+    end
+    out.Push((seq >> 8) as u8)
+    out.Push((seq & 255) as u8)
+    out.Push((body.Len() >> 8) as u8)
+    out.Push((body.Len() & 255) as u8)
+    each b in body:
+        out.Push(b)
+    end
+    ret out
+end
+
+func inject(d &: tls.Dtls, kind: int, epoch: int, seq: int, body &: Vector<u8>) throw:
+    mut wire := record(kind, epoch, seq, body)
+    body.Free()
+    try d.Feed(wire, 0 as i64)
+    wire.Free()
+end
+
+func piece(kind: int, total: int, seq: int, offset: int, n: int): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    out.Push(kind as u8)
+    out.Push(((total >> 16) & 255) as u8)
+    out.Push(((total >> 8) & 255) as u8)
+    out.Push((total & 255) as u8)
+    out.Push((seq >> 8) as u8)
+    out.Push((seq & 255) as u8)
+    each v in [offset, n]:
+        out.Push(((v >> 16) & 255) as u8)
+        out.Push(((v >> 8) & 255) as u8)
+        out.Push((v & 255) as u8)
+    end
+    repeat n:
+        out.Push(7 as u8)
+    end
+    ret out
+end
+
 func garbage(id &: tls.Identity) throw:
     mut mark := id.Fingerprint()
     mut offer := profiles()
@@ -306,6 +409,20 @@ func garbage(id &: tls.Identity) throw:
     fake.Push(255 as u8)
     fake.Push(255 as u8)
     try s.Feed(fake, 0 as i64)
+    repeat 40 in k:
+        mut huge := piece(1, 16777215, k, 0, 8)
+        try inject(s, 22, 0, k, huge)
+        mut wide := piece(1, 16384, k, 0, 8)
+        try inject(s, 22, 0, k, wide)
+        mut beyond := piece(11, 100, k + 1, 96, 8)
+        try inject(s, 22, 0, k, beyond)
+        mut late := piece(20, 12, k, 0, 12)
+        try inject(s, 22, 0, k, late)
+    end
+    mut plain := bytes("not encrypted")
+    try inject(s, 23, 0, 99, plain)
+    mut sealed := bytes("not really sealed by anyone")
+    try inject(s, 23, 1, 99, sealed)
     mut got := s.Read()
     println "garbage", s.Ready(), s.Profile(), got.Len()
     got.Free()
@@ -336,6 +453,36 @@ func data(id &: tls.Identity) throw:
     replayed := again.Len()
     println "data", ok, first, "replay", replayed
     again.Free()
+    dg.Set(dg.Len() - 1, dg.Get(dg.Len() - 1) ^ (1 as u8))
+    dg.Set(10, 9 as u8)
+    try s.Feed(dg, 0 as i64)
+    mut plain := bytes("not encrypted")
+    try inject(s, 23, 0, 99, plain)
+    mut alert := Vector {} as Vector<u8>
+    alert.Push(2 as u8)
+    alert.Push(40 as u8)
+    try inject(s, 21, 0, 100, alert)
+    mut forged := s.Read()
+    println "forged", forged.Len(), s.Ready()
+    forged.Free()
+    mut one := bytes("one")
+    mut two := bytes("three")
+    try s.Send(one)
+    try s.Send(two)
+    one.Free()
+    two.Free()
+    if try carry(s, c, 0 as i64, link):
+        mut a := c.Read()
+        mut b := c.Read()
+        mut none := c.Read()
+        println "kept apart", a.Len(), b.Len(), none.Len()
+        a.Free()
+        b.Free()
+        none.Free()
+    end
+    c.Close()
+    told := try carry(c, s, 0 as i64, link)
+    println "closed", told, c.Closed(), s.Closed()
     dg.Free()
     mirror.Free()
     hello.Free()
@@ -397,13 +544,14 @@ end
 func main:
     try:
         mut id := try tls.SelfSigned("peer", 30)
-        try clean(id)
+        total := try clean(id)
         try data(id)
         try early(id)
         try garbage(id)
         try fragments(id)
         try shapes(id)
-        try losses(id)
+        try losses(id, total)
+        try damage(id, total)
         try wrong_print(id)
         try empty_print(id)
         try media(id)

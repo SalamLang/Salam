@@ -641,6 +641,11 @@ func th_call_result(s &: Sema, a &: at.Ast, nid: int, t: int): int:
     mut body := Vector {} as Vector<int>
     if ci >= 0:
         c := s.try_ctx.Get(ci)
+        if str.Len(c.err_var) == 0 and (th_user_callee(s, a, nc) != 0 or th_releasable_callee(
+            s, a, nc
+        )):
+            body.Push(th_drop_error(s, a, sp, ci, ename))
+        end
         th_fail_stmts(a, sp, c, try_ident(a, sp, ename), body)
         m := th_err_match(a, sp, tname, ename, body)
         check_stmt(s, a, m)
@@ -715,6 +720,7 @@ func th_check_fallback(s &: Sema, a &: at.Ast, nid: int): int:
     })
     et := sema_check_expr(s, a, n.a)
     mut done := s.try_ctx.Pop()
+    th_settle_drops(s, done, false)
     done.user_calls.Free()
     s.loop_depth--
     mut group := s.pre_stmts
@@ -1599,15 +1605,7 @@ func th_err_all_stay(a &: at.Ast, ids: Vector<int>, name: str, uses &: int): boo
     ret true
 end
 
-func th_release_after_catch(s &: Sema, a &: at.Ast, body: int, name: str): int:
-    if str.Len(name) == 0 or sema_stmt_terminates(s, a, body):
-        ret 0
-    end
-    mut uses := 0
-    if not th_err_stays(a, body, name, uses) or uses == 0:
-        ret 0
-    end
-    sp := span_of(a, body)
+func th_release_stmt(a &: at.Ast, sp: co.SrcSpan, name: str): int:
     mem := new_node_at(a, at.AST_MEMBER, sp)
     at.SetName(a, mem, "Release")
     mut mv := at.Get(a, mem)
@@ -1619,8 +1617,111 @@ func th_release_after_catch(s &: Sema, a &: at.Ast, body: int, name: str): int:
     ev.synthetic = true
     ev.view_glue = true
     at.Put(a, es, ev)
-    at.AddChild(a, body, es)
     ret es
+end
+
+func th_drop_error(s &: Sema, a &: at.Ast, sp: co.SrcSpan, ci: int, name: str): int:
+    es := th_release_stmt(a, sp, name)
+    mut none := Vector {} as Vector<int>
+    th_gate_release(s, a, es, none)
+    none.Free()
+    mut c := s.try_ctx.Get(ci)
+    c.drops.Push(at.At(a, es).a)
+    s.try_ctx.Set(ci, c)
+    ret es
+end
+
+func th_settle_drops(s &: Sema, ctx: TryCtx, never: bool):
+    repeat ctx.drops.Len() in i:
+        flag := ctx.drops.Get(i)
+        if never or ctx.other_errs:
+            s.rel_flags.Push(flag)
+            s.rel_decls.Push(-1)
+        end
+        repeat ctx.user_calls.Len() in k:
+            s.rel_flags.Push(flag)
+            s.rel_decls.Push(ctx.user_calls.Get(k))
+        end
+    end
+    mut used := ctx.drops
+    used.Free()
+end
+
+func th_leaves(a &: at.Ast, nid: int, name: str): bool:
+    k := at.KindOf(a, nid)
+    ret (k == at.AST_RETURN or k == at.AST_BREAK or k == at.AST_CONTINUE) and th_count_name(
+        a, nid, name
+    ) == 0
+end
+
+func th_redeclared(a &: at.Ast, nid: int, name: str): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_VAR_DECL and su_ident_eq(n.name, name):
+        ret true
+    end
+    if th_redeclared(a, n.a, name) or th_redeclared(a, n.b, name) or th_redeclared(a, n.c, name) or
+        th_redeclared(a, n.d, name):
+        ret true
+    end
+    repeat n.list.Len() in i:
+        if th_redeclared(a, n.list.Get(i), name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func th_exit_blocks(a &: at.Ast, nid: int, name: str, out &: Vector<int>):
+    if nid == 0:
+        ret
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_IF:
+        th_exit_blocks(a, n.b, name, out)
+        th_exit_blocks(a, n.c, name, out)
+        ret
+    end
+    if n.kind != at.AST_BLOCK or n.list.Len() == 0:
+        ret
+    end
+    repeat n.list.Len() in i:
+        th_exit_blocks(a, n.list.Get(i), name, out)
+    end
+    if th_leaves(a, n.list.Get(n.list.Len() - 1), name):
+        out.Push(nid)
+    end
+end
+
+func th_release_after_catch(
+    s &: Sema, a &: at.Ast, body: int, name: str, rethrow: bool, callees: Vector<int>
+):
+    if str.Len(name) == 0 or th_redeclared(a, body, name):
+        ret
+    end
+    mut uses := 0
+    if not rethrow and (not th_err_stays(a, body, name, uses) or uses == 0):
+        ret
+    end
+    sp := span_of(a, body)
+    mut exits := Vector {} as Vector<int>
+    defer exits.Free()
+    th_exit_blocks(a, body, name, exits)
+    falls := not sema_stmt_terminates(s, a, body)
+    each blk in exits:
+        es := th_release_stmt(a, sp, name)
+        mut bv := at.Get(a, blk)
+        bv.list.Insert(bv.list.Len() - 1, es)
+        at.Put(a, blk, bv)
+        th_gate_release(s, a, es, callees)
+    end
+    if falls:
+        es2 := th_release_stmt(a, sp, name)
+        at.AddChild(a, body, es2)
+        th_gate_release(s, a, es2, callees)
+    end
 end
 
 func th_note_outer(s &: Sema, ctx: TryCtx, clean: bool):
@@ -1740,11 +1841,9 @@ func th_check_try_block(s &: Sema, a &: at.Ast, nid: int):
         th_note_rethrow(s, a, sites, sp, ctx)
     end
     if ctx.owned_errs and not ctx.other_errs and not n.view_glue:
-        released := th_release_after_catch(s, a, n.b, n.name)
-        if released != 0:
-            th_gate_release(s, a, released, ctx.user_calls)
-        end
+        th_release_after_catch(s, a, n.b, n.name, rethrow, ctx.user_calls)
     end
+    th_settle_drops(s, ctx, n.view_glue)
     mut used := ctx.user_calls
     used.Free()
     if str.Len(errv) > 0:

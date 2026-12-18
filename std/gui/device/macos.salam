@@ -37,6 +37,8 @@ if not defined(SALAM_JS) and SALAM_OS_MAC and not defined(SALAM_OS_IOS):
     mut _m_ports := ""
     mut _m_batt := ""
     mut _m_batt_at := 0 as i64
+    mut _m_net := 0
+    mut _m_net_at := 0 as i64
 
     func _m_msg(recv: void*, name: str): void*:
         if recv == null:
@@ -103,7 +105,11 @@ if not defined(SALAM_JS) and SALAM_OS_MAC and not defined(SALAM_OS_IOS):
             mut args := Vector {} as Vector<str>
             args.Push("-g")
             args.Push("batt")
+            old := _m_batt
             _m_batt = _dk_output("/usr/bin/pmset", args)
+            if old.Len() > 0:
+                mem.Free(old as void*)
+            end
             args.Free()
             _m_batt_at = now
         end
@@ -148,7 +154,11 @@ if not defined(SALAM_JS) and SALAM_OS_MAC and not defined(SALAM_OS_IOS):
         if key == "dark":
             defaults := _m_msg(objc_getClass("NSUserDefaults"), "standardUserDefaults")
             style := _m_text(_m_msg1(defaults, "stringForKey:", _m_ns("AppleInterfaceStyle")))
-            ret style == "Dark" ? "1" : "0"
+            dark := style == "Dark"
+            if style.Len() > 0:
+                mem.Free(style as void*)
+            end
+            ret dark ? "1" : "0"
         end
         text := _m_battery_text()
         at := str.IndexOf(text, "InternalBattery")
@@ -173,48 +183,68 @@ if not defined(SALAM_JS) and SALAM_OS_MAC and not defined(SALAM_OS_IOS):
         ret str.FromInt(conv.AtoiOr(rest.Substr(start, pct - start), -1) as i64)
     end
 
-    func _dk_network(): int:
-        mut args := Vector {} as Vector<str>
-        args.Push("-n")
-        args.Push("get")
-        args.Push("default")
-        route := _dk_output("/sbin/route", args)
-        args.Free()
-        at := str.IndexOf(route, "interface:")
-        if at < 0:
-            ret 0
-        end
-        tail := route.Substr(at + 10, route.Len() - at - 10)
-        line_end := str.IndexOf(tail, "\n")
-        iface := str.Trim(line_end >= 0 ? tail.Substr(0, line_end) : tail)
-        if iface.Len() == 0:
-            ret 0
-        end
+    func _m_port_kind(iface: str): int:
         if _m_ports.Len() == 0:
             mut list := Vector {} as Vector<str>
             list.Push("-listallhardwareports")
             _m_ports = _dk_output("/usr/sbin/networksetup", list)
             list.Free()
         end
+        key := "Device: " + iface + "\n"
         blocks := _m_ports.Split("Hardware Port: ")
-        defer blocks.Free()
+        mut kind := 4
         each block in blocks:
-            if str.Contains(block, "Device: " + iface + "\n"):
+            if str.Contains(block, key):
                 name := str.Lower(block)
                 if str.Contains(name, "wi-fi") or str.Contains(name, "airport"):
-                    ret 1
-                end
-                if str.Contains(name, "iphone") or str.Contains(name, "wwan"):
-                    ret 2
-                end
-                if str.Contains(name, "ethernet") or str.Contains(name, "thunderbolt") or
+                    kind = 1
+                else str.Contains(name, "iphone") or str.Contains(name, "wwan"):
+                    kind = 2
+                else str.Contains(name, "ethernet") or str.Contains(name, "thunderbolt") or
                     str.Contains(name, "lan"):
-                    ret 3
+                    kind = 3
                 end
-                ret 4
+                mem.Free(name as void*)
+                break
             end
         end
-        ret 4
+        _dk_free_all(blocks)
+        mem.Free(key as void*)
+        ret kind
+    end
+
+    func _m_network_now(): int:
+        mut args := Vector {} as Vector<str>
+        args.Push("-n")
+        args.Push("get")
+        args.Push("default")
+        route := _dk_output("/sbin/route", args)
+        args.Free()
+        lines := route.Split("\n")
+        if route.Len() > 0:
+            mem.Free(route as void*)
+        end
+        mut kind := 0
+        each line in lines:
+            trimmed := str.Trim(line)
+            if trimmed.StartsWith("interface: "):
+                iface := trimmed.Substr(11, trimmed.Len() - 11)
+                kind = _m_port_kind(iface)
+                mem.Free(iface as void*)
+            end
+            mem.Free(trimmed as void*)
+        end
+        _dk_free_all(lines)
+        ret kind
+    end
+
+    func _dk_network(): int:
+        now := time.Now()
+        if _m_net_at == 0 as i64 or now - _m_net_at > 3 as i64:
+            _m_net = _m_network_now()
+            _m_net_at = now
+        end
+        ret _m_net
     end
 
     func _dk_notify_show(id: int, title: str, body: str): bool:

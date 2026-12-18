@@ -28,32 +28,46 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
     mut _lx_awake := process.Process {}
     mut _lx_dark := false
     mut _lx_dark_at := 0 as i64
+    mut _lx_net := 0
+    mut _lx_net_at := 0 as i64
+    mut _lx_level := -1
+    mut _lx_charging := false
+    mut _lx_power_at := 0 as i64
 
     func _lx_read(path: str): str:
         if not os.Exists(path):
-            ret ""
+            ret str.Clone("")
         end
-        ret str.Trim(io.ReadFile(path))
+        raw := io.ReadFile(path)
+        out := str.Trim(raw)
+        mem.Free(raw as void*)
+        ret out
     end
 
     func _lx_os_release(field: str): str:
         data := io.ReadFile("/etc/os-release")
-        if data.Len() == 0:
-            ret ""
-        end
         lines := data.Split("\n")
-        defer lines.Free()
+        mem.Free(data as void*)
         prefix := field + "="
+        mut out := str.Clone("")
         each line in lines:
             if line.StartsWith(prefix):
-                mut v := str.Trim(line.Substr(prefix.Len(), line.Len() - prefix.Len()))
+                raw := line.Substr(prefix.Len(), line.Len() - prefix.Len())
+                v := str.Trim(raw)
+                mem.Free(raw as void*)
+                mem.Free(out as void*)
                 if v.Len() >= 2 and (v.StartsWith("\"") or v.StartsWith("'")):
-                    v = v.Substr(1, v.Len() - 2)
+                    out = v.Substr(1, v.Len() - 2)
+                    mem.Free(v as void*)
+                else:
+                    out = v
                 end
-                ret v
+                break
             end
         end
-        ret ""
+        mem.Free(prefix as void*)
+        _dk_free_all(lines)
+        ret out
     end
 
     func _lx_locale_tag(raw: str): str:
@@ -200,27 +214,78 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
         ret false
     end
 
-    func _lx_default_iface(): str:
-        routes := io.ReadFile("/proc/net/route")
-        lines := routes.Split("\n")
-        defer lines.Free()
+    func _lx_route_iface(path: str, dest_col: int, dest: str, iface_col: int): str:
+        data := io.ReadFile(path)
+        lines := data.Split("\n")
+        mem.Free(data as void*)
+        mut out := str.Clone("")
         each line in lines:
             cols := str.Fields(line)
-            if cols.Len() >= 2 and cols[1] == "00000000" and cols[0] != "lo":
-                ret cols[0]
+            if cols.Len() > iface_col and cols.Len() > dest_col and cols[dest_col] == dest and
+                cols[iface_col] != "lo" and (dest_col == 1 or cols[1] == "00"):
+                mem.Free(out as void*)
+                out = str.Clone(cols[iface_col])
+            end
+            _dk_free_all(cols)
+            if out.Len() > 0:
+                break
             end
         end
-        routes6 := io.ReadFile("/proc/net/ipv6_route")
-        lines6 := routes6.Split("\n")
-        defer lines6.Free()
-        each line in lines6:
-            cols := str.Fields(line)
-            if cols.Len() >= 10 and cols[0] == "00000000000000000000000000000000" and cols[1] == "00" and
-                cols[9] != "lo":
-                ret cols[9]
-            end
+        _dk_free_all(lines)
+        ret out
+    end
+
+    func _lx_default_iface(): str:
+        v4 := _lx_route_iface("/proc/net/route", 1, "00000000", 0)
+        if v4.Len() > 0:
+            ret v4
         end
-        ret ""
+        mem.Free(v4 as void*)
+        ret _lx_route_iface("/proc/net/ipv6_route", 0, "00000000000000000000000000000000", 9)
+    end
+
+    func _lx_network_now(): int:
+        iface := _lx_default_iface()
+        if iface.Len() == 0:
+            mem.Free(iface as void*)
+            ret 0
+        end
+        base := "/sys/class/net/" + iface
+        mem.Free(iface as void*)
+        wireless := base + "/wireless"
+        phy := base + "/phy80211"
+        device := base + "/device"
+        uevent_path := base + "/uevent"
+        uevent := _lx_read(uevent_path)
+        mut kind := 4
+        if os.Exists(wireless) or os.Exists(phy):
+            kind = 1
+        else str.Contains(uevent, "DEVTYPE=wwan"):
+            kind = 2
+        else os.Exists(device):
+            kind = 3
+        end
+        mem.Free(base as void*)
+        mem.Free(wireless as void*)
+        mem.Free(phy as void*)
+        mem.Free(device as void*)
+        mem.Free(uevent as void*)
+        mem.Free(uevent_path as void*)
+        ret kind
+    end
+
+    func _lx_read_power():
+        now := time.Now()
+        if _lx_power_at != 0 as i64 and now - _lx_power_at <= 5 as i64:
+            ret
+        end
+        _lx_power_at = now
+        st := power.Status()
+        _lx_level = st.has_battery ? st.percent : -1
+        _lx_charging = st.has_battery and (st.charging or st.on_ac)
+        if st.status_text.Len() > 0:
+            mem.Free(st.status_text as void*)
+        end
     end
 
     func _dk_platform(): str:
@@ -257,38 +322,26 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
     func _dk_live_info(key: str): str:
         if key == "dark":
             now := time.Now()
-            if _lx_dark_at == 0 as i64 or now - _lx_dark_at > 2 as i64:
+            if _lx_dark_at == 0 as i64 or now - _lx_dark_at > 30 as i64:
                 _lx_dark = _lx_dark_now()
                 _lx_dark_at = now
             end
             ret _lx_dark ? "1" : "0"
         end
-        st := power.Status()
-        if not st.has_battery:
-            ret key == "battery" ? "-1" : "0"
-        end
+        _lx_read_power()
         if key == "battery":
-            ret str.FromInt(st.percent as i64)
+            ret str.FromInt(_lx_level as i64)
         end
-        ret st.charging or st.on_ac ? "1" : "0"
+        ret _lx_charging ? "1" : "0"
     end
 
     func _dk_network(): int:
-        iface := _lx_default_iface()
-        if iface.Len() == 0:
-            ret 0
+        now := time.Now()
+        if _lx_net_at == 0 as i64 or now - _lx_net_at > 3 as i64:
+            _lx_net = _lx_network_now()
+            _lx_net_at = now
         end
-        base := "/sys/class/net/" + iface
-        if os.Exists(base + "/wireless") or os.Exists(base + "/phy80211"):
-            ret 1
-        end
-        if str.Contains(io.ReadFile(base + "/uevent"), "DEVTYPE=wwan"):
-            ret 2
-        end
-        if os.Exists(base + "/device"):
-            ret 3
-        end
-        ret 4
+        ret _lx_net
     end
 
     func _lx_quote(text: str): str:
@@ -383,19 +436,22 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
     end
 
     func _dk_open(url: str): bool:
-        mut args := Vector {} as Vector<str>
-        args.Push(url)
-        code := _dk_run("xdg-open", args)
-        args.Free()
-        if code == 0:
-            ret true
-        end
         mut gio := Vector {} as Vector<str>
         gio.Push("open")
         gio.Push(url)
-        code2 := _dk_run("gio", gio)
+        code := _dk_run("gio", gio)
         gio.Free()
-        ret code2 == 0
+        if code == 0:
+            ret true
+        end
+        mut args := Vector {} as Vector<str>
+        args.Push("-c")
+        args.Push("command -v xdg-open >/dev/null 2>&1 || exit 1; xdg-open \"$1\" >/dev/null 2>&1 & exit 0")
+        args.Push("sh")
+        args.Push(url)
+        launched := _dk_run("/bin/sh", args)
+        args.Free()
+        ret launched == 0
     end
 
     func _dk_settings(): bool:
@@ -420,6 +476,9 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
         end
         if _lx_awake.pid > 0:
             ret true
+        end
+        if not os.Exists("/run/dbus/system_bus_socket") and not os.Exists("/var/run/dbus/system_bus_socket"):
+            ret false
         end
         mut args := Vector {} as Vector<str>
         args.Push("--what=idle:sleep")

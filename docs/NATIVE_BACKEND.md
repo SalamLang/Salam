@@ -282,8 +282,8 @@ prefix, and a Win32 function the frontend marks `x86_stdcallcc` is named
 `esp` right after the call to keep its fixed argument area in place.
 The loop vectorizer is off on these targets for now. i686 Linux objects carry `.eh_frame` (frames are `esp`-based, so a debugger cannot walk them otherwise); armhf objects carry ARM EHABI tables instead (see "32-bit ARM"). On i686 the straight-line (SLP) vectorizer runs, so unrolled `f32`/`f64` kernels use SSE2 pairs and quads, and so does the sum-reduction vectorizer: an `i64` total comes out of `paddq` lanes as two `movd` halves.
 Built for `i686-linux-musl` and run natively, the `basics`, `features`,
-`types`, `data`, `general`, `match`, `switch`, `llvm`, `stdlib`, `apps`,
-`interop` and `webframework` tests match their expected output except those
+`types`, `data`, `general`, `match`, `switch`, `llvm`, `stdlib`, `apps` and
+`interop` tests match their expected output except those
 that need `-D` flags, a database library or a trapping release-mode
 division, `types/size_type` (whose output assumes a 64-bit `usize`) and a UDP
 test that also fails when clang compiles the same IR. The same groups built

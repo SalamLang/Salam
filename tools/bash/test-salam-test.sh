@@ -849,6 +849,13 @@ step test gold --update
 "$salam" test gold/panics.salam --update --backend=vm >/dev/null 2>&1
 echo "== a crash is not recorded: exit $?"
 cat gold/killed.out gold/panics.out
+mkdir code
+printf 'func main: int:\n    println "hello"\n    ret 3\nend\n' >code/three.salam
+printf 'hello\n' >code/three.out
+step test code
+step test code --update
+printf '3\n' >code/three.exit
+step test code
 printf '// EXPECT-EXT: 3\n// ONLY-OS: lunix, linux, mac\n// Expected: prose stays prose\nfunc main:\n    println 1\nend\n' >odd/directive_test.salam
 printf '// ONLY-OS: lunix\nfunc test_never():\n    testing.AssertEqInt(1, 2)\nend\n' >odd/os_test.salam
 step test odd

@@ -21,6 +21,9 @@ jobs:
         tools/bash/build-android-dex.sh
         tools/bash/stage-android-sysroot.sh
         tools/bash/android-smoke.sh
+        tools/bash/android-arm-tests.sh
+        tools/android-arm/*
+        compiler/nativegen/*
         compiler/mobile/apk/*
         compiler/mobile/android/*
         compiler/nativelink/*
@@ -231,6 +234,30 @@ jobs:
           test -s "$RUNNER_TEMP/sqlite-arm15/app.apk"
           test -d "$RUNNER_TEMP/cache/salam/android-sysroot/sysroot/usr/lib/arm-linux-androideabi/14"
 
+      - name: Build programs and the smoke page for Android on ARM
+        env:
+          SALAM_STD: ${{ github.workspace }}/std
+        run: |
+          set -eu
+          sh tools/bash/android-arm-tests.sh build "$RUNNER_TEMP/salam-head" \
+            "$RUNNER_TEMP/android-sysroot" "$ANDROID_NDK_HOME" "$RUNNER_TEMP/arm"
+          for spec in 24:arm64-v8a 15:armeabi-v7a; do
+            api=${spec%%:*}
+            abi=${spec##*:}
+            SALAM="$RUNNER_TEMP/salam-head" SALAM_ANDROID_SYSROOT="$RUNNER_TEMP/android-sysroot" \
+              sh tools/bash/build-android-app.sh tests/en/ui/android_sqlite.salam --native --no-apk \
+              --out "$RUNNER_TEMP/arm-app-$abi" --abi "$abi" --min-sdk "$api" --target-sdk "$api"
+            cp "$RUNNER_TEMP/arm-app-$abi/project/app/src/main/jniLibs/$abi/libsalamapp.so" "$RUNNER_TEMP/arm/$abi/"
+          done
+          tar -czf "$RUNNER_TEMP/arm.tar.gz" -C "$RUNNER_TEMP" arm
+
+      - name: Upload the ARM programs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-arm-programs
+          path: ${{ runner.temp }}/arm.tar.gz
+          retention-days: 3
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
@@ -305,3 +332,45 @@ jobs:
             ${{ runner.temp }}/smoke-result-api15-sqlite
             ${{ runner.temp }}/smoke-result-api21-sqlite
           if-no-files-found: ignore
+  arm:
+    needs: smoke
+    name: Run programs with Android's C library on ARM
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the ARM programs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-arm-programs
+          path: ${{ runner.temp }}
+
+      - name: Get the Android 7.0 and 4.0.4 system images
+        run: |
+          set -eu
+          tar -xzf "$RUNNER_TEMP/arm.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          base=https://dl.google.com/android/repository/sys-img/android
+          curl -fsSL --retry 3 -o a64.zip "$base/arm64-v8a-24_r09.zip"
+          curl -fsSL --retry 3 -o a32.zip "$base/armeabi-v7a-15_r05.zip"
+          echo "e88ebdf4533efa0370603ee4ab0e7834e0cc364f  a64.zip" | sha1sum -c -
+          echo "03d7ed95a9d3b107e3f2e5b166d017ea12529e70  a32.zip" | sha1sum -c -
+          unzip -q a64.zip arm64-v8a/system.img
+          unzip -q a32.zip armeabi-v7a/system.img
+
+      - name: Run the 64-bit programs on Android 7.0
+        run: |
+          sudo sh tools/bash/android-arm-tests.sh run "$RUNNER_TEMP/arm" arm64-v8a \
+            "$RUNNER_TEMP/arm64-v8a/system.img"
+
+      - name: Run the 32-bit programs on Android 4.0.4
+        if: always()
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user-static >/dev/null
+          sudo sh tools/bash/android-arm-tests.sh run "$RUNNER_TEMP/arm" armeabi-v7a \
+            "$RUNNER_TEMP/armeabi-v7a/system.img"

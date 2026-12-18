@@ -11,7 +11,7 @@
 # stdlib/jit_demo, stdlib/jit_calls_demo and stdlib/dl_float_demo need dlopen, which a static musl program cannot do.
 # stdlib/gui_tray, the stdlib/gui_window_* tests, stdlib/net_wifi and stdlib/os_secret link X11, gio or libdl,
 # which have no static archive in the musl sysroot.
-# stdlib/gui_device, device_ble, device_camera, device_sound and device_sound_linux open system libraries with dlopen.
+# The stdlib/gui_device* and stdlib/device_* tests open system libraries with dlopen.
 # A test with a name.linux.out or name.windows.out file uses it instead of name.out on that system.
 # stdlib/os_api is skipped under qemu, which prints a message when the forked child aborts.
 # Each test gets the flags its comment lines ask for
@@ -67,8 +67,8 @@ esac
 case "$TRIPLE" in
 *musl*) DEFAULT_SKIP="$DEFAULT_SKIP stdlib/jit_demo stdlib/jit_calls_demo stdlib/dl_float_demo stdlib/net_wifi stdlib/gui_tray
 stdlib/gui_window_events stdlib/gui_window_insets stdlib/gui_window_present stdlib/gui_window_state
-stdlib/gui_window_text stdlib/gui_window_timers stdlib/gui_window_x11 stdlib/os_secret stdlib/gui_device
-stdlib/device_ble stdlib/device_camera stdlib/device_sound stdlib/device_sound_linux" ;;
+stdlib/gui_window_text stdlib/gui_window_timers stdlib/gui_window_x11 stdlib/os_secret stdlib/gui_device*
+stdlib/device_*" ;;
 esac
 case "$TRIPLE" in
 riscv64*) DEFAULT_SKIP="$DEFAULT_SKIP general/condcomp_unused_arch" ;;

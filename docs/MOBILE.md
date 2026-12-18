@@ -86,10 +86,24 @@ a phone only updates an app that is signed with the same key. `--key KEY.pem
 pair is made with:
 
 ```
-openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 10000 -subj /CN=Me
+salam build --platform=android -- --new-key mykey --name "My Name"
 ```
 
-Gradle is still used for `--aab`, `--keystore`, and with
+which writes `mykey/key.pem` and `mykey/cert.pem`. Keep both safe and private, and
+never publish `key.pem`.
+
+`--aab` makes the App Bundle that Google Play asks for, also without Java or the
+SDK. Google Play only takes a signed bundle, so give it your key:
+
+```
+salam build --platform=android app.salam -o out -- --aab --key mykey/key.pem --cert mykey/cert.pem
+```
+
+This key is the upload key of Google Play; Google signs the apps it hands out with
+the app signing key that you set up in the Play Console. Without `--key` the
+bundle is written unsigned, and the build says so.
+
+Gradle is still used for `--keystore`, and with
 `--gradle`. It needs the Android SDK and a JDK 21. When `JAVA_HOME` is not set
 the build looks for a JDK 21 from the system, Homebrew or Android Studio before
 trying `java` on the `PATH`. A source checkout, and a package built from source
@@ -132,7 +146,8 @@ emulator and starts it. Other options:
 | `--release --key key.pem --cert cert.pem` | release APK signed with your key |
 | `--release --keystore my.jks --keystore-pass P --key-alias A` | release APK signed with a Java keystore (Gradle) |
 | `--gradle` | build with Gradle instead of the Salam packager |
-| `--aab` | App Bundle for Google Play |
+| `--aab --key key.pem --cert cert.pem` | signed App Bundle for Google Play, `out/app.aab` |
+| `--new-key DIR` | only make a new `key.pem` and `cert.pem` in `DIR`; `--name` is the name in the certificate |
 | `--native` | build the program's code with Salam's native backend and built-in linker; the C host and the stubs come from the NDK or from `mobile/android-sysroot` (arm64-v8a, armeabi-v7a, x86_64 and x86) |
 | `--llvm` | like `--native`, but the program's code comes from the LLVM backend; the built-in linker still links it |
 

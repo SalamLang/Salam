@@ -6,7 +6,7 @@
  * audio_captured() and take playback samples from audio_pull(); both rings
  * are guarded by one mutex. Salam drains the capture ring on the UI thread
  * when it gets the AUDIO_EV_SAMPLES device event, which is posted at most once
- * until the ring has been emptied again.
+ * until the ring has been read.
  */
 #ifndef SALAM_AUDIO_CORE_H
 #define SALAM_AUDIO_CORE_H
@@ -204,6 +204,10 @@ static void audio_route_changed(void)
 static void audio_set_interrupted(int on)
 {
     pthread_mutex_lock(&audio_lock);
+    if (audio_interrupted == on) {
+        pthread_mutex_unlock(&audio_lock);
+        return;
+    }
     audio_interrupted = on;
     audio_interrupt_serial++;
     pthread_mutex_unlock(&audio_lock);
@@ -261,9 +265,7 @@ int salam_host_audio_capture_read(int16_t *out, int max)
     if (audio_in.cap > 0) {
         n = audio_ring_take(&audio_in, out, max);
     }
-    if (audio_in.count == 0) {
-        audio_in_posted = 0;
-    }
+    audio_in_posted = 0;
     pthread_mutex_unlock(&audio_lock);
     return n;
 }
@@ -357,6 +359,9 @@ int salam_host_audio_info(int what)
         break;
     case 8:
         v = audio_interrupt_serial;
+        break;
+    case 9:
+        v = audio_in.count;
         break;
     default:
         break;

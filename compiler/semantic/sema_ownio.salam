@@ -1,0 +1,611 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package semantic
+
+import str
+
+include at "../ast.salam"
+include tok "../token.salam"
+
+include co "../sal_core.salam"
+
+mut g_io_on := HashMap {} as HashMap<i64, int>
+
+struct IoCand:
+    pub fnid: int = 0
+    pub slot: int = 0
+    pub fi: int = 0
+    pub ok: bool = true
+    pub sites: int = 0
+end
+
+struct IoSite:
+    pub cand: int = 0
+    pub call: int = 0
+    pub fi: int = 0
+    pub lam: bool = false
+end
+
+func io_key(fnid: int, slot: int): i64:
+    ret (fnid as i64) * 4096 + (slot as i64)
+end
+
+func io_takes(s &: Sema, a &: at.Ast, call: int, r: int): bool:
+    if g_io_on.Size() == 0 or call == 0 or at.KindOf(a, call) != at.AST_CALL:
+        ret false
+    end
+    d := su_call_decl(s, call)
+    if d == 0:
+        ret false
+    end
+    repeat at.ChildCount(a, call) in i:
+        if at.Child(a, call, i) == r:
+            ret g_io_on.Has(io_key(d, i + 1))
+        end
+    end
+    ret false
+end
+
+func io_own_first(s &: Sema, a &: at.Ast, c: SfCand, sp: co.SrcSpan): int:
+    un := at.Get(a, c.use)
+    neg := ea_node(a, at.AST_UNARY, sp)
+    mut nv := at.Get(a, neg)
+    nv.op = tok.TK_NOT
+    nv.a = sf_flag_ident(s, a, sf_acc_flag(c), sp)
+    nv.type_str = "bool"
+    nv.sema_type = sema_ty(s, TY_BOOL)
+    at.Put(a, neg, nv)
+    from := ea_ident(a, c.name, sp)
+    sf_typed(a, from, un.type_str, un.sema_type)
+    dst := ea_ident(a, c.name, sp)
+    sf_typed(a, dst, un.type_str, un.sema_type)
+    set := ea_node(a, at.AST_ASSIGN, sp)
+    mut sv := at.Get(a, set)
+    sv.op = tok.TK_ASSIGN
+    sv.a = dst
+    sv.b = of_copy(a, from)
+    sv.type_str = un.type_str
+    sv.sema_type = un.sema_type
+    at.Put(a, set, sv)
+    blk := ea_node(a, at.AST_BLOCK, sp)
+    at.AddChild(a, blk, set)
+    ifn := ea_node(a, at.AST_IF, sp)
+    mut iv := at.Get(a, ifn)
+    iv.a = neg
+    iv.b = blk
+    at.Put(a, ifn, iv)
+    ret ifn
+end
+
+func io_in_match(a &: at.Ast, pm &: HashMap<int, int>, nid: int): bool:
+    mut cur := su_parent(pm, nid)
+    until cur != 0:
+        if at.KindOf(a, cur) == at.AST_MATCH:
+            ret true
+        end
+        cur = su_parent(pm, cur)
+    end
+    ret false
+end
+
+func io_subject(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    mut cur := r
+    mut p := su_parent(pm, cur)
+    until p != 0 and (at.KindOf(a, p) == at.AST_CAST or at.KindOf(a, p) == at.AST_TERNARY):
+        cur = p
+        p = su_parent(pm, cur)
+    end
+    if p == 0:
+        ret false
+    end
+    k := at.KindOf(a, p)
+    ret k == at.AST_FOR or k == at.AST_SWITCH or k == at.AST_MATCH
+end
+
+func io_names(a &: at.Ast, nid: int, seen &: Vector<str>, dup &: Vector<str>):
+    if nid == 0:
+        ret
+    end
+    n := at.At(a, nid)
+    k := n.kind
+    if (k == at.AST_VAR_DECL or k == at.AST_CONST_DECL or k == at.AST_PARAM or k == at.AST_REPEAT or
+        k == at.AST_FOR) and str.Len(n.name) > 0:
+        if ow_str_in(seen, n.name):
+            dup.Push(n.name)
+        else:
+            seen.Push(n.name)
+        end
+    end
+    io_names(a, n.a, seen, dup)
+    io_names(a, n.b, seen, dup)
+    io_names(a, n.c, seen, dup)
+    io_names(a, n.d, seen, dup)
+    repeat at.ChildCount(a, nid) in i:
+        io_names(a, at.Child(a, nid, i), seen, dup)
+    end
+end
+
+func io_has_site(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, refs: Vector<int>): bool:
+    each r in refs:
+        if at.At(a, r).ref_arg and io_takes(s, a, su_parent(pm, r), r):
+            ret true
+        end
+    end
+    ret false
+end
+
+func io_locals(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, nid: int, dup: Vector<str>,
+    cs &: Vector<SfCand>
+):
+    if nid == 0:
+        ret
+    end
+    k := at.KindOf(a, nid)
+    if k == at.AST_LAMBDA or k == at.AST_MATCH:
+        ret
+    end
+    if k == at.AST_BLOCK:
+        repeat at.ChildCount(a, nid) in j:
+            c := at.Child(a, nid, j)
+            if c == 0 or at.KindOf(a, c) != at.AST_VAR_DECL or not at.At(a, c).is_mut:
+                continue
+            end
+            name := at.At(a, c).name
+            init := at.At(a, c).a
+            if init == 0 or not str.Equals(at.At(a, init).type_str, "str") or str.Equals(name, "_") or
+                sf_is_try_temp(name) or ow_str_in(dup, name):
+                continue
+            end
+            mut refs := Vector {} as Vector<int>
+            su_collect_refs(a, body, name, refs)
+            mut take := io_has_site(s, a, pm, refs)
+            each r in refs:
+                if io_subject(a, pm, r):
+                    take = false
+                end
+            end
+            refs.Free()
+            if take:
+                cs.Push(SfCand {
+                    name = name,
+                    decl = c,
+                    blk = nid,
+                    idx = j,
+                    kind = 3,
+                    acc = true,
+                    fresh = sf_fresh_init(s, a, body, init)
+                })
+            end
+        end
+    end
+    na := at.At(a, nid).a
+    nb := at.At(a, nid).b
+    nc := at.At(a, nid).c
+    nd := at.At(a, nid).d
+    io_locals(s, a, pm, body, na, dup, cs)
+    io_locals(s, a, pm, body, nb, dup, cs)
+    io_locals(s, a, pm, body, nc, dup, cs)
+    io_locals(s, a, pm, body, nd, dup, cs)
+    repeat at.ChildCount(a, nid) in i:
+        io_locals(s, a, pm, body, at.Child(a, nid, i), dup, cs)
+    end
+end
+
+func io_eval(
+    s &: Sema, a &: at.Ast, fnid: int, pm &: HashMap<int, int>, cs &: Vector<SfCand>,
+    mvd &: Vector<int>, mvs &: Vector<int>
+):
+    body := at.At(a, fnid).a
+    mut seen := Vector {} as Vector<str>
+    mut dup := Vector {} as Vector<str>
+    io_names(a, fnid, seen, dup)
+    io_locals(s, a, pm, body, body, dup, cs)
+    seen.Free()
+    dup.Free()
+    repeat cs.Len() in i:
+        before := mvd.Len()
+        mut c := sf_acc_eval(s, a, pm, body, cs.Get(i), i, mvd, mvs)
+        c.moved = mvd.Len() > before
+        cs.Set(i, c)
+    end
+end
+
+func io_borrowed(a &: at.Ast, body: int, e: int): bool:
+    if not sf_borrowed_expr(a, e):
+        ret false
+    end
+    mut locals := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_VAR_DECL, locals)
+    mut ok := true
+    each d in locals:
+        mut refs := Vector {} as Vector<int>
+        su_collect_refs(a, e, at.At(a, d).name, refs)
+        if refs.Len() > 0:
+            ok = false
+        end
+        refs.Free()
+    end
+    locals.Free()
+    ret ok
+end
+
+func io_body_ok(s &: Sema, a &: at.Ast, c: IoCand): bool:
+    body := at.At(a, c.fnid).a
+    name := at.At(a, at.Child(a, c.fnid, c.slot - 1)).name
+    mut seen := Vector {} as Vector<str>
+    mut dup := Vector {} as Vector<str>
+    io_names(a, c.fnid, seen, dup)
+    mut ok := not ow_str_in(dup, name)
+    seen.Free()
+    dup.Free()
+    if not ok:
+        ret false
+    end
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut sets := 0
+    each r in refs:
+        rn := at.At(a, r)
+        p := su_parent(pm, r)
+        if p == 0 or su_in_lambda(a, pm, r) or rn.ref_arg_ptr or io_subject(a, pm, r):
+            ok = false
+            break
+        end
+        if rn.ref_arg:
+            if not io_takes(s, a, p, r) or not sf_out_arg_ok(s, a, pm, r, name):
+                ok = false
+                break
+            end
+            sets++
+            continue
+        end
+        if at.KindOf(a, p) == at.AST_ASSIGN and at.At(a, p).a == r:
+            rhs := at.At(a, p).b
+            if io_in_match(a, pm, p) or not sf_acc_assign_ok(s, a, pm, body, p, name) or
+                (at.At(a, p).op == tok.TK_ASSIGN and not sf_owned_expr(s, a, body, rhs, 0) and
+                    not io_borrowed(a, body, rhs)):
+                ok = false
+                break
+            end
+            sets++
+            continue
+        end
+        mut d := 0
+        mut via := false
+        mut assigned := false
+        if su_classify0(s, a, pm, r, d, via, assigned) != SU_READ or
+            su_classify(s, a, pm, r) != SU_READ or sf_wrapped_leaks(s, a, pm, body, r, 0, false):
+            ok = false
+            break
+        end
+    end
+    refs.Free()
+    pm.Free()
+    ret ok and sets > 0
+end
+
+func io_site_ok(s &: Sema, a &: at.Ast, c: IoCand, t: IoSite): bool:
+    fnid := s.own_fns.Get(t.fi)
+    r := at.Child(a, t.call, c.slot - 1)
+    if t.lam or s.own_derive.Get(t.fi) or r == 0 or at.KindOf(a, r) != at.AST_IDENTIFIER or
+        not at.At(a, r).ref_arg:
+        ret false
+    end
+    name := at.At(a, r).name
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, at.At(a, fnid).a, 0, pm)
+    mut ok := false
+    slot := su_slot_of(a, fnid, r)
+    if slot >= 0:
+        ok = g_io_on.Has(io_key(fnid, slot)) and sf_out_arg_ok(s, a, pm, r, name)
+    else:
+        mut cs := Vector {} as Vector<SfCand>
+        mut mvd := Vector {} as Vector<int>
+        mut mvs := Vector {} as Vector<int>
+        io_eval(s, a, fnid, pm, cs, mvd, mvs)
+        each e in cs:
+            if str.Equals(e.name, name) and e.ok and e.use != 0 and
+                su_in_scope(a, pm, e.decl, r):
+                ok = true
+            end
+        end
+        cs.Free()
+        mvd.Free()
+        mvs.Free()
+    end
+    pm.Free()
+    ret ok
+end
+
+func io_calls(
+    s &: Sema, a &: at.Ast, nid: int, fi: int, lam: bool, firsts &: HashMap<int, int>,
+    cands &: Vector<IoCand>, sites &: Vector<IoSite>, known &: HashMap<int, int>
+):
+    if nid == 0:
+        ret
+    end
+    n := at.At(a, nid)
+    k := n.kind
+    in_lam := lam or k == at.AST_LAMBDA
+    if k == at.AST_CALL and n.a != 0 and at.KindOf(a, n.a) == at.AST_IDENTIFIER:
+        d := su_call_decl(s, nid)
+        if d != 0:
+            again := known.Has(nid)
+            known.Put(nid, 1)
+            known.Put(n.a, 1)
+            mut ci := firsts.GetOr(d, -1)
+            until ci >= 0 and ci < cands.Len() and cands.Get(ci).fnid == d:
+                mut c := cands.Get(ci)
+                c.sites++
+                if again:
+                    c.ok = false
+                end
+                cands.Set(ci, c)
+                sites.Push(IoSite { cand = ci, call = nid, fi = fi, lam = in_lam })
+                ci++
+            end
+        end
+    end
+    na := n.a
+    nb := n.b
+    nc := n.c
+    nd := n.d
+    io_calls(s, a, na, fi, in_lam, firsts, cands, sites, known)
+    io_calls(s, a, nb, fi, in_lam, firsts, cands, sites, known)
+    io_calls(s, a, nc, fi, in_lam, firsts, cands, sites, known)
+    io_calls(s, a, nd, fi, in_lam, firsts, cands, sites, known)
+    repeat at.ChildCount(a, nid) in i:
+        io_calls(s, a, at.Child(a, nid, i), fi, in_lam, firsts, cands, sites, known)
+    end
+end
+
+func io_mentions(a &: at.Ast, cands &: Vector<IoCand>, known &: HashMap<int, int>):
+    mut names := HashMap {} as HashMap<str, int>
+    repeat cands.Len() in i:
+        nm := at.At(a, cands.Get(i).fnid).name
+        names.Put(nm, 1)
+        names.Put(co.Share(su_alt_spelling(nm)), 1)
+    end
+    mut bad := HashMap {} as HashMap<str, int>
+    total := at.Count(a)
+    repeat total in nid:
+        if nid == 0:
+            continue
+        end
+        n := at.At(a, nid)
+        if str.Len(n.name) == 0 or n.kind == at.AST_FUNC_DEF or not names.Has(n.name) or
+            known.Has(nid):
+            continue
+        end
+        if str.Len(n.src_file) > 0 and of_std(n.src_file):
+            continue
+        end
+        bad.Put(n.name, 1)
+    end
+    repeat cands.Len() in j:
+        mut c := cands.Get(j)
+        nm2 := at.At(a, c.fnid).name
+        if bad.Has(nm2) or bad.Has(su_alt_spelling(nm2)):
+            c.ok = false
+            cands.Set(j, c)
+        end
+    end
+    names.Free()
+    bad.Free()
+end
+
+func io_cands(s &: Sema, a &: at.Ast, start: int, total: int, cands &: Vector<IoCand>):
+    mut fi := start
+    until fi < total:
+        fnid := s.own_fns.Get(fi)
+        f := at.At(a, fnid)
+        plain := f.kind == at.AST_FUNC_DEF and f.a != 0 and not f.is_pub and not f.is_throws and
+            not f.is_server and not f.is_extern and not f.synthetic and not f.is_variadic and
+            not s.own_derive.Get(fi) and at.Typarams(a, f.ext).Len() == 0 and
+            not s.g_inst_owner.Has(f.name) and not str.Equals(f.name, "main") and
+            not of_std(s.own_file.Get(fi))
+        if plain and at.KindOf(a, f.a) == at.AST_BLOCK:
+            repeat at.ChildCount(a, fnid) in i:
+                pn := at.Child(a, fnid, i)
+                if pn == 0 or at.KindOf(a, pn) != at.AST_PARAM or not at.At(a, pn).is_ref:
+                    continue
+                end
+                ptype := at.At(a, pn).ty
+                if ptype == 0 or not str.Equals(at.At(a, ptype).type_str, "str") or
+                    i + 1 >= su_np(s, fi) or s.sp_out.Get(s.sum_off.Get(fi) + i + 1):
+                    continue
+                end
+                cands.Push(IoCand { fnid = fnid, slot = i + 1, fi = fi })
+            end
+        end
+        fi++
+    end
+end
+
+func io_place(s &: Sema, fi: int):
+    s.file = s.own_file.Get(fi)
+    s.global = s.own_glob.Get(fi)
+    s.in_derive = s.own_derive.Get(fi)
+end
+
+func io_rewrite_callers(s &: Sema, a &: at.Ast, fi: int):
+    fnid := s.own_fns.Get(fi)
+    body := at.At(a, fnid).a
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    mut cs := Vector {} as Vector<SfCand>
+    mut mvd := Vector {} as Vector<int>
+    mut mvs := Vector {} as Vector<int>
+    io_eval(s, a, fnid, pm, cs, mvd, mvs)
+    mut i := cs.Len()
+    until i > 0:
+        i--
+        c := cs.Get(i)
+        if c.ok and c.use != 0:
+            sf_insert_acc(s, a, c)
+        end
+    end
+    sf_clear_flags(s, a, pm, cs, mvd, mvs)
+    each d in cs:
+        if d.ok and d.use != 0:
+            sf_acc_rewrite(s, a, pm, body, d)
+        end
+    end
+    pm.Free()
+    cs.Free()
+    mvd.Free()
+    mvs.Free()
+end
+
+func io_ref_ident(a &: at.Ast, name: str, ts: str, st: int, sp: co.SrcSpan): int:
+    id := ea_ident(a, name, sp)
+    mut v := at.Get(a, id)
+    v.type_str = ts
+    v.sema_type = st
+    v.is_ref = true
+    at.Put(a, id, v)
+    ret id
+end
+
+func io_rewrite_callee(s &: Sema, a &: at.Ast, c: IoCand):
+    body := at.At(a, c.fnid).a
+    name := at.At(a, at.Child(a, c.fnid, c.slot - 1)).name
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    each r in refs:
+        p := su_parent(pm, r)
+        if p == 0 or at.KindOf(a, p) != at.AST_ASSIGN or at.At(a, p).a != r:
+            continue
+        end
+        blk := su_parent(pm, p)
+        sp := span_of(a, p)
+        rts := at.At(a, r).type_str
+        rst := at.At(a, r).sema_type
+        mut pn := at.Get(a, p)
+        mut rhs := pn.b
+        if pn.op == tok.TK_PLUS_EQ:
+            lhs := io_ref_ident(a, name, rts, rst, sp)
+            rhs = ea_binary(a, tok.TK_PLUS, lhs, rhs, sp)
+            sf_typed(a, rhs, "str", rst)
+        else not sf_owned_expr(s, a, body, rhs, 0):
+            rhs = of_copy(a, rhs)
+        end
+        nm := co.Share("__io" + str.FromInt(p as i64))
+        d := ea_decl(a, nm, rhs, false, sp)
+        sf_typed(a, d, "str", rst)
+        old := io_ref_ident(a, name, rts, rst, sp)
+        mk := ea_node(a, at.AST_EXPR_STMT, sp)
+        mut mv := at.Get(a, mk)
+        mv.name = SF_MARK
+        mv.a = old
+        at.Put(a, mk, mv)
+        now := ea_ident(a, nm, sp)
+        sf_typed(a, now, "str", rst)
+        pn.op = tok.TK_ASSIGN
+        pn.b = now
+        at.Put(a, p, pn)
+        mut bv := at.Get(a, blk)
+        mut pos := 0
+        repeat bv.list.Len() in q:
+            if bv.list.Get(q) == p:
+                pos = q
+            end
+        end
+        bv.list.Insert(pos, mk)
+        bv.list.Insert(pos, d)
+        at.Put(a, blk, bv)
+    end
+    refs.Free()
+    pm.Free()
+end
+
+func io_run(s &: Sema, a &: at.Ast, start: int, total: int):
+    mut cands := Vector {} as Vector<IoCand>
+    io_cands(s, a, start, total, cands)
+    if cands.Len() == 0:
+        cands.Free()
+        ret
+    end
+    mut firsts := HashMap {} as HashMap<int, int>
+    repeat cands.Len() in bi:
+        if not firsts.Has(cands.Get(bi).fnid):
+            firsts.Put(cands.Get(bi).fnid, bi)
+        end
+    end
+    mut sites := Vector {} as Vector<IoSite>
+    mut known := HashMap {} as HashMap<int, int>
+    mut fi := start
+    until fi < total:
+        io_calls(s, a, at.At(a, s.own_fns.Get(fi)).a, fi, false, firsts, cands, sites, known)
+        fi++
+    end
+    io_mentions(a, cands, known)
+    known.Free()
+    firsts.Free()
+    g_io_on.Free()
+    g_io_on = HashMap {} as HashMap<i64, int>
+    each c0 in cands:
+        if c0.ok and c0.sites > 0:
+            g_io_on.Put(io_key(c0.fnid, c0.slot), 1)
+        end
+    end
+    mut changed := g_io_on.Size() > 0
+    until changed:
+        changed = false
+        repeat cands.Len() in i:
+            c := cands.Get(i)
+            key := io_key(c.fnid, c.slot)
+            if not g_io_on.Has(key):
+                continue
+            end
+            io_place(s, c.fi)
+            mut ok := io_body_ok(s, a, c)
+            each t in sites:
+                if ok and t.cand == i:
+                    io_place(s, t.fi)
+                    ok = io_site_ok(s, a, c, t)
+                end
+            end
+            if not ok:
+                g_io_on.Remove(key)
+                changed = true
+            end
+        end
+    end
+    if g_io_on.Size() > 0:
+        mut last := -1
+        each u in sites:
+            uc := cands.Get(u.cand)
+            if u.fi != last and g_io_on.Has(io_key(uc.fnid, uc.slot)):
+                last = u.fi
+                io_place(s, u.fi)
+                io_rewrite_callers(s, a, u.fi)
+            end
+        end
+        each w in cands:
+            if g_io_on.Has(io_key(w.fnid, w.slot)):
+                io_place(s, w.fi)
+                io_rewrite_callee(s, a, w)
+            end
+        end
+    end
+    g_io_on.Free()
+    g_io_on = HashMap {} as HashMap<i64, int>
+    cands.Free()
+    sites.Free()
+end

@@ -194,6 +194,8 @@ static void audio_give_up(void)
         audio_play_on = 0;
         audio_set_state(1, AUDIO_FAILED);
     }
+    audio_voice_in = 0;
+    audio_voice_out = 0;
     audio_teardown();
 }
 

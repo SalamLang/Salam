@@ -477,7 +477,7 @@ function appears under a neighbour. On iOS SIGTERM flushes the output and exits.
   time (`--orientation` still sets the start).
   `device.Contacts` reads names, phone numbers and email addresses, and
   `device.BluetoothStatus`, `device.ScanBluetooth` and `device.BluetoothDevices`
-  find Bluetooth Low Energy devices nearby (no connecting or data transfer yet).
+  find Bluetooth Low Energy devices nearby; `device.ble` connects to them.
   The build declares what these need when you call them.
   `device.CanAuthenticate`, `device.Authenticate` and `device.AuthStatus` show
   the fingerprint or face prompt (Android 10 and newer, and iOS); the build

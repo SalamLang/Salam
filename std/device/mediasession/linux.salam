@@ -1,0 +1,443 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mediasession
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import gui.device
+    import mem
+    import os
+    import os.dbus
+    import str
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    const _LX_PATH := "/org/mpris/MediaPlayer2"
+    const _LX_ROOT := "org.mpris.MediaPlayer2"
+    const _LX_PLAYER := "org.mpris.MediaPlayer2.Player"
+    const _LX_NO_TRACK := "/org/mpris/MediaPlayer2/TrackList/NoTrack"
+    const _LX_BAD := "org.freedesktop.DBus.Error.InvalidArgs"
+    const _LX_MICRO := 1.0e6
+
+    mut _lx_bus := dbus.Bus {}
+    mut _lx_on_bus := false
+    mut _lx_watch := 0
+    mut _lx_title := ""
+    mut _lx_shown := Playback.Stopped
+    mut _lx_shown_rate := 1.0
+    mut _lx_held := Vector {} as Vector<dbus.Value>
+
+    func _lx_answer(values: Vector<dbus.Value>): dbus.Reply:
+        dbus.FreeValues(_lx_held)
+        _lx_held = values
+        ret dbus.Return(values)
+    end
+
+    func _lx_done(): dbus.Reply:
+        ret _lx_answer(Vector {} as Vector<dbus.Value>)
+    end
+
+    func _lx_element(name: str): str:
+        mut b := str.NewBuilder()
+        repeat name.Len() in i:
+            c := _byte(name, i)
+            letter := (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+            digit := c >= 48 and c <= 57
+            if i < 64 and (letter or digit):
+                if digit and str.BufIsEmpty(b):
+                    str.BufAppendChar(b, 95)
+                end
+                str.BufAppendChar(b, c)
+            end
+        end
+        if str.BufIsEmpty(b):
+            str.BufAppend(b, "salam")
+        end
+        out := str.BufStr(b)
+        str.BufFree(b)
+        ret out
+    end
+
+    func _lx_address(artwork: str): str:
+        if artwork.Len() == 0:
+            ret str.Clone("")
+        end
+        each scheme in ["https://", "http://", "file://", "data:image/"]:
+            if artwork.StartsWith(scheme):
+                ret str.Clone(artwork)
+            end
+        end
+        if artwork.Includes("://"):
+            ret str.Clone("")
+        end
+        mut b := str.NewBuilder()
+        str.BufAppend(b, "file://")
+        if not artwork.StartsWith("/"):
+            here := os.Cwd()
+            _lx_escape(b, here)
+            mem.Free(here as void*)
+            str.BufAppend(b, "/")
+        end
+        _lx_escape(b, artwork)
+        out := str.BufStr(b)
+        str.BufFree(b)
+        ret out
+    end
+
+    func _lx_escape(b &: str.StringBuilder, path: str):
+        digits := "0123456789ABCDEF"
+        repeat path.Len() in i:
+            c := _byte(path, i)
+            plain := (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 45 and c <= 57) or c == 95 or c == 126
+            if plain:
+                str.BufAppendChar(b, c)
+            else:
+                str.BufAppendChar(b, 37)
+                str.BufAppendChar(b, (digits[c >> 4] as u8) as int)
+                str.BufAppendChar(b, (digits[c & 15] as u8) as int)
+            end
+        end
+    end
+
+    func _lx_micro(seconds: f64): i64:
+        ret (seconds * _LX_MICRO) as i64
+    end
+
+    func _lx_track(): str:
+        if _info.title.Len() == 0 and _info.artist.Len() == 0 and _info.album.Len() == 0:
+            ret str.Clone(_LX_NO_TRACK)
+        end
+        ret "/org/salamlang/track/" + str.FromInt(_track)
+    end
+
+    func _lx_put(d &: dbus.Value, key: str, v: dbus.Value):
+        d.Put(dbus.String(key), dbus.Variant(v))
+    end
+
+    func _lx_metadata(): dbus.Value:
+        mut d := dbus.Dict("s", "v")
+        track := _lx_track()
+        _lx_put(d, "mpris:trackid", dbus.ObjectPath(track))
+        mem.Free(track as void*)
+        if _info.duration > 0.0:
+            _lx_put(d, "mpris:length", dbus.Int64(_lx_micro(_info.duration)))
+        end
+        address := _lx_address(_info.artwork)
+        if address.Len() > 0:
+            _lx_put(d, "mpris:artUrl", dbus.String(address))
+        end
+        mem.Free(address as void*)
+        if _info.title.Len() > 0:
+            _lx_put(d, "xesam:title", dbus.String(_info.title))
+        end
+        if _info.album.Len() > 0:
+            _lx_put(d, "xesam:album", dbus.String(_info.album))
+        end
+        if _info.artist.Len() > 0:
+            _lx_put(d, "xesam:artist", dbus.ArrayOf("s", [dbus.String(_info.artist)]))
+        end
+        ret d
+    end
+
+    func _lx_status(): str:
+        ret match _state:
+            Playback.Playing: "Playing" end
+            Playback.Paused: "Paused" end
+            else: "Stopped" end
+        end
+    end
+
+    func _lx_value(iface: str, name: str, found &: bool): dbus.Value:
+        found = true
+        none := Vector {} as Vector<dbus.Value>
+        toggle := _accepts(Command.Toggle)
+        if iface == _LX_ROOT:
+            switch name:
+                "Identity": ret dbus.String(_lx_title) end
+                "CanQuit", "CanRaise", "HasTrackList": ret dbus.Bool(false) end
+                "SupportedUriSchemes", "SupportedMimeTypes": ret dbus.Array("s", none) end
+            end
+        else iface == _LX_PLAYER:
+            switch name:
+                "PlaybackStatus": ret dbus.String(_lx_status()) end
+                "Rate": ret dbus.Double(_rate) end
+                "MinimumRate": ret dbus.Double(_rate < 1.0 ? _rate : 1.0) end
+                "MaximumRate": ret dbus.Double(_rate > 1.0 ? _rate : 1.0) end
+                "Volume": ret dbus.Double(1.0) end
+                "Position": ret dbus.Int64(_lx_micro(_now_at())) end
+                "Metadata": ret _lx_metadata() end
+                "CanGoNext": ret dbus.Bool(_accepts(Command.Next)) end
+                "CanGoPrevious": ret dbus.Bool(_accepts(Command.Previous)) end
+                "CanPlay": ret dbus.Bool(toggle or _accepts(Command.Play)) end
+                "CanPause": ret dbus.Bool(toggle or _accepts(Command.Pause)) end
+                "CanSeek": ret dbus.Bool(_accepts(Command.SeekTo) or _accepts(Command.SkipForward) or _accepts(Command.SkipBack)) end
+                "CanControl": ret dbus.Bool(true) end
+            end
+        end
+        found = false
+        ret dbus.Value {}
+    end
+
+    func _lx_gather(iface: str, names: str[]): dbus.Value:
+        mut d := dbus.Dict("s", "v")
+        each name in names:
+            mut found := false
+            v := _lx_value(iface, name, found)
+            if found:
+                _lx_put(d, name, v)
+            end
+        end
+        ret d
+    end
+
+    func _lx_everything(iface: str): dbus.Value:
+        if iface == _LX_ROOT:
+            ret _lx_gather(
+                iface,
+                ["Identity", "CanQuit", "CanRaise", "HasTrackList", "SupportedUriSchemes", "SupportedMimeTypes"]
+            )
+        end
+        ret _lx_gather(
+            iface,
+            [
+                "PlaybackStatus", "Rate", "MinimumRate", "MaximumRate", "Volume", "Position", "Metadata", "CanGoNext",
+                "CanGoPrevious", "CanPlay", "CanPause", "CanSeek", "CanControl"
+            ]
+        )
+    end
+
+    func _lx_text(m: dbus.Message, i: int): str:
+        ret i < m.body.Len() and m.body.Get(i).sig == "s" ? m.body.Get(i).s : ""
+    end
+
+    func _lx_known(iface: str): bool:
+        ret iface == _LX_ROOT or iface == _LX_PLAYER
+    end
+
+    func _lx_get(m: dbus.Message): dbus.Reply:
+        mut found := false
+        if m.body.Len() == 2:
+            v := _lx_value(_lx_text(m, 0), _lx_text(m, 1), found)
+            if found:
+                ret _lx_answer(dbus.Values([dbus.Variant(v)]))
+            end
+        end
+        ret dbus.Fail("org.freedesktop.DBus.Error.UnknownProperty", "no such property")
+    end
+
+    func _lx_get_all(m: dbus.Message): dbus.Reply:
+        iface := _lx_text(m, 0)
+        if m.body.Len() != 1 or not _lx_known(iface):
+            ret dbus.Fail("org.freedesktop.DBus.Error.UnknownInterface", "no such interface")
+        end
+        ret _lx_answer(dbus.Values([_lx_everything(iface)]))
+    end
+
+    func _lx_set(_m: dbus.Message): dbus.Reply:
+        ret dbus.Fail("org.freedesktop.DBus.Error.PropertyReadOnly", "the player decides this itself")
+    end
+
+    func _lx_seek(m: dbus.Message): dbus.Reply:
+        if m.body.Len() != 1 or m.body.Get(0).sig != "x":
+            ret dbus.Fail(_LX_BAD, "Seek takes one int64")
+        end
+        shift := (m.body.Get(0).n as f64) / _LX_MICRO
+        if shift > 0.0 and _info.duration > 0.0 and _now_at() + shift > _info.duration and _accepts(Command.Next):
+            _n := _give(Command.Next, 0.0)
+        else shift > 0.0:
+            _f := _give(Command.SkipForward, shift)
+        else shift < 0.0:
+            _b := _give(Command.SkipBack, -shift)
+        end
+        ret _lx_done()
+    end
+
+    func _lx_place(m: dbus.Message): dbus.Reply:
+        if m.body.Len() != 2 or m.body.Get(0).sig != "o" or m.body.Get(1).sig != "x":
+            ret dbus.Fail(_LX_BAD, "SetPosition takes a track and an int64")
+        end
+        at := (m.body.Get(1).n as f64) / _LX_MICRO
+        track := _lx_track()
+        same := m.body.Get(0).s == track and track != _LX_NO_TRACK
+        mem.Free(track as void*)
+        if same and at >= 0.0 and (_info.duration <= 0.0 or at <= _info.duration):
+            _s := _give(Command.SeekTo, at)
+        end
+        ret _lx_done()
+    end
+
+    func _lx_plain(command: Command): dbus.Reply:
+        _c := _give(command, 0.0)
+        ret _lx_done()
+    end
+
+    func _lx_export() throw:
+        face := dbus.properties_interface
+        try _lx_bus.Export(_LX_PATH, face, "Get", (m: dbus.Message): ret _lx_get(m) end)
+        try _lx_bus.Export(_LX_PATH, face, "GetAll", (m: dbus.Message): ret _lx_get_all(m) end)
+        try _lx_bus.Export(_LX_PATH, face, "Set", (m: dbus.Message): ret _lx_set(m) end)
+        try _lx_bus.Export(_LX_PATH, _LX_ROOT, "Raise", (_m: dbus.Message): ret _lx_done() end)
+        try _lx_bus.Export(_LX_PATH, _LX_ROOT, "Quit", (_m: dbus.Message): ret _lx_done() end)
+        try _lx_bus.Export(_LX_PATH, _LX_PLAYER, "Play", (_m: dbus.Message): ret _lx_plain(Command.Play) end)
+        try _lx_bus.Export(_LX_PATH, _LX_PLAYER, "Pause", (_m: dbus.Message): ret _lx_plain(Command.Pause) end)
+        try _lx_bus.Export(_LX_PATH, _LX_PLAYER, "PlayPause", (_m: dbus.Message): ret _lx_plain(Command.Toggle) end)
+        try _lx_bus.Export(_LX_PATH, _LX_PLAYER, "Stop", (_m: dbus.Message): ret _lx_plain(Command.Stop) end)
+        try _lx_bus.Export(_LX_PATH, _LX_PLAYER, "Next", (_m: dbus.Message): ret _lx_plain(Command.Next) end)
+        try _lx_bus.Export(_LX_PATH, _LX_PLAYER, "Previous", (_m: dbus.Message): ret _lx_plain(Command.Previous) end)
+        try _lx_bus.Export(_LX_PATH, _LX_PLAYER, "Seek", (m: dbus.Message): ret _lx_seek(m) end)
+        try _lx_bus.Export(_LX_PATH, _LX_PLAYER, "SetPosition", (m: dbus.Message): ret _lx_place(m) end)
+        try _lx_bus.Export(_LX_PATH, _LX_PLAYER, "OpenUri", (_m: dbus.Message):
+            ret dbus.Fail("org.freedesktop.DBus.Error.NotSupported", "this player opens its own files")
+        end)
+    end
+
+    func _lx_claim(name: str) throw:
+        plain := _LX_ROOT + "." + name
+        defer mem.Free(plain as void*)
+        got := try _lx_bus.RequestName(plain, dbus.name_do_not_queue)
+        if got != dbus.reply_primary_owner and got != dbus.reply_already_owner:
+            own := plain + ".instance" + str.FromInt(os.Pid())
+            defer mem.Free(own as void*)
+            _second := try _lx_bus.RequestName(own, dbus.name_do_not_queue)
+        end
+    end
+
+    func _lx_lost():
+        _lx_bus.Close()
+        _e := _lx_bus.Unexport(_LX_PATH)
+        _lx_bus = dbus.Bus {}
+        _lx_on_bus = false
+        dbus.FreeValues(_lx_held)
+        _lx_held = Vector {} as Vector<dbus.Value>
+        device.Unwatch(_lx_watch)
+        _lx_watch = 0
+        _forget(_lx_title)
+        _lx_title = ""
+    end
+
+    func _lx_pump(): bool:
+        mut left := _lx_on_bus ? 100 : 0
+        until left > 0:
+            left--
+            try:
+                mut m := try _lx_bus.Next(0)
+                if m.kind == dbus.MessageKind.Invalid:
+                    left = 0
+                end
+                dbus.FreeMessage(m)
+            catch e:
+                e.Release()
+                _lx_lost()
+                left = 0
+            end
+        end
+        ret _queue.Len() > 0
+    end
+
+    func _lx_emit(face: str, member: str, values: Vector<dbus.Value>):
+        if _lx_on_bus:
+            try:
+                try _lx_bus.Emit(_LX_PATH, face, member, values)
+            catch e:
+                e.Release()
+                _lx_lost()
+            end
+        end
+        dbus.FreeValues(values)
+    end
+
+    func _lx_changed(names: str[]):
+        none := Vector {} as Vector<dbus.Value>
+        _lx_emit(
+            dbus.properties_interface,
+            "PropertiesChanged",
+            dbus.Values([dbus.String(_LX_PLAYER), _lx_gather(_LX_PLAYER, names), dbus.Array("s", none)])
+        )
+    end
+
+    func _os_supported(): bool:
+        address := dbus.SessionAddress()
+        mut there := address.Len() > 0
+        if address.StartsWith("unix:path="):
+            cut := address.Find(",")
+            path := address.Substr(10, (cut < 0 ? address.Len() : cut) - 10)
+            there = os.Exists(path)
+            mem.Free(path as void*)
+        end
+        mem.Free(address as void*)
+        ret there
+    end
+
+    func _os_start(name: str): bool:
+        try:
+            _lx_bus = try dbus.SessionBus()
+            _lx_bus.timeout_ms = 2000
+            _lx_on_bus = true
+            _lx_title = str.Clone(name)
+            try _lx_export()
+            short := _lx_element(name)
+            defer mem.Free(short as void*)
+            try _lx_claim(short)
+        catch e:
+            e.Release()
+            if _lx_on_bus:
+                _lx_lost()
+            end
+            ret false
+        end
+        _lx_shown = _state
+        _lx_shown_rate = _rate
+        _lx_watch = device.Watch(100, (): ret _lx_pump() end)
+        ret true
+    end
+
+    func _os_stop(): bool:
+        if _lx_on_bus:
+            _lx_lost()
+        end
+        ret true
+    end
+
+    func _os_alive(): bool:
+        ret _lx_on_bus
+    end
+
+    func _os_info(): bool:
+        _lx_changed(["Metadata"])
+        ret true
+    end
+
+    func _os_playback(jumped: bool): bool:
+        if _state != _lx_shown:
+            _lx_shown = _state
+            _lx_changed(["PlaybackStatus"])
+        end
+        if _rate != _lx_shown_rate:
+            _lx_shown_rate = _rate
+            _lx_changed(["Rate", "MinimumRate", "MaximumRate"])
+        end
+        if jumped:
+            _lx_emit(_LX_PLAYER, "Seeked", dbus.Values([dbus.Int64(_lx_micro(_position))]))
+        end
+        ret true
+    end
+
+    func _os_commands(): bool:
+        _lx_changed(["CanGoNext", "CanGoPrevious", "CanPlay", "CanPause", "CanSeek"])
+        ret true
+    end
+
+    func _os_tick(): bool:
+        ret _lx_pump()
+    end
+end

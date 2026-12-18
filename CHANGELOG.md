@@ -113,6 +113,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Building over a program that is still running replaces the file with the native backend, as on Linux and macOS a new file is renamed over the old one. When the output file cannot be written at all, the build stops with that reason and does not build again with the C backend (#5888).
 - The C backend builds an array literal of enum values with data when it is an argument, as in `run("a", [T("x"), T("y")])` (#5889).
 - A `not try f(x) or y` is an error that asks for parentheses. `try` takes everything to its right, so `y` was inside the `not`: write `not (try f(x)) or y` or `not try (f(x) or y)` (#5879).
 - On the vm and tree backends, a list made by `Split` can be put into another `Vector` or `HashMap`, and has `Set`. Before, it was empty in the container and `Set` stopped the program (#5951).

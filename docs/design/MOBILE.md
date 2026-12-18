@@ -32,10 +32,10 @@ Options: `--abi arm64-v8a,x86_64` (release builds default to arm64-v8a, armeabi-
 `--release` and `--run` (install and start on the connected device). What a
 program prints goes to logcat: `adb logcat -s salam`.
 
-Needs a `salam` compiler, the Android NDK, a JDK and the Android SDK. The page
-is the same file that runs on the web and on the desktop. The script emits C
-per ABI, builds `libsalamapp.so` with the NDK and packages it with the
-Gradle project in `compiler/mobile/host/android/project`.
+Needs a Salam release folder. The page is the same file that runs on the web and
+on the desktop. The Salam program in `compiler/mobile/tool` builds
+`libsalamapp.so` per ABI with the native backend (or through C with an NDK),
+then writes and signs the APK. [docs/MOBILE.md](../MOBILE.md) has the details.
 
 ## Building for iOS
 

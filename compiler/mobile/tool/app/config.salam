@@ -1,0 +1,174 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package app
+
+import filepath
+import io
+import mem
+import os
+import str
+
+const CATEGORIES := "game social productivity utilities education finance health lifestyle music news photo travel weather business entertainment sports books food maps video reference"
+const CONFIG_KEYS := "id name version build description author publisher icon icon_bg splash_color splash_icon orientation category permissions permission main assets engine runtime copyright fonts scheme link_host min_sdk target_sdk abi keystore key_alias min_ios team profile sign_identity ipa"
+const SECRET_KEYS := "keystore_pass keystore_password key_pass key_password password storepass"
+const DESKTOP_KEYS := "assets main engine runtime"
+
+struct Config:
+    pub dir: str = ""
+    pub values: HashMap<str, str> = HashMap {}
+end
+
+func Listed(words: str, word: str): bool:
+    ret str.Contains(" " + words + " ", " " + word + " ")
+end
+
+func table_rank(name: str, target: str): int:
+    if str.Equals(name, "app"):
+        ret 1
+    end
+    if str.Equals(name, "app.mobile"):
+        ret 2
+    end
+    if str.Equals(name, "app." + target):
+        ret 3
+    end
+    ret str.Equals(name, target) ? 4 : 0
+end
+
+func table_name(line: str): str:
+    stop := str.Find(line, "]")
+    ret str.Trim(line.Substr(1, (stop < 0 ? line.Len() : stop) - 1))
+end
+
+func key_ok(key: str): bool:
+    if key.Len() == 0 or key.Len() > 64:
+        ret false
+    end
+    bytes := key as void* as u8*
+    repeat key.Len() in i:
+        c := bytes[i] as int
+        letter := (c | 32) >= 97 and (c | 32) <= 122 or c == 95
+        if not letter and (i == 0 or not (c >= 48 and c <= 57) and c != 45):
+            ret false
+        end
+    end
+    ret true
+end
+
+func quoted(raw: str, at: int, next &: int): str:
+    stop := str.IndexFrom(raw, `"`, at)
+    if stop < 0:
+        next = raw.Len()
+        ret raw.Substr(at, raw.Len() - at)
+    end
+    next = stop + 1
+    ret raw.Substr(at, stop - at)
+end
+
+func config_value(raw: str): str:
+    mut next := 0
+    if str.StartsWith(raw, `"`):
+        ret quoted(raw, 1, next)
+    end
+    if str.StartsWith(raw, "["):
+        mut words := Vector {} as Vector<str>
+        defer words.Free()
+        mut at := str.Find(raw, `"`)
+        until at >= 0:
+            words.Push(quoted(raw, at + 1, next))
+            at = str.IndexFrom(raw, `"`, next)
+        end
+        ret Text(words, " ")
+    end
+    hash := str.Find(raw, "#")
+    ret str.Trim(hash < 0 ? raw : raw.Substr(0, hash))
+end
+
+func config_lines(path: str): Vector<str>:
+    mut text := os.ReadFile(path)
+    if str.StartsWith(text, "\xEF\xBB\xBF"):
+        text = text.Substr(3, text.Len() - 3)
+    end
+    ret str.Replace(text, "\r", "").Split("\n")
+end
+
+func warn_key(path: str, table: str, key: str):
+    if Listed(SECRET_KEYS, key):
+        io.EPrintln(
+            path + ": warning: " + key +
+                " is ignored, secrets do not belong in salam.toml (use SALAM_KEYSTORE_PASS and SALAM_KEY_PASS)"
+        )
+    else not Listed(CONFIG_KEYS, key):
+        io.EPrintln(path + ": warning: unknown key " + key + " in [" + table + "]")
+    end
+end
+
+func LoadConfig(path: str, target: str): Config:
+    out := Config { dir = filepath.Dir(path), values = HashMap {} as HashMap<str, str> }
+    mut seen := HashMap {} as HashMap<str, int>
+    defer seen.Free()
+    mut table := ""
+    mut rank := 0
+    lines := config_lines(path)
+    mut i := 0
+    until i < lines.Len():
+        line := str.Trim(lines.Get(i))
+        i++
+        if str.StartsWith(line, "["):
+            table = table_name(line)
+            rank = table_rank(table, target)
+            continue
+        end
+        mark := str.Find(line, "=")
+        if rank == 0 or mark < 1:
+            continue
+        end
+        key := str.Trim(line.Substr(0, mark))
+        if not key_ok(key):
+            mem.Free(key as void*)
+            continue
+        end
+        warn_key(path, table, key)
+        mut raw := str.Trim(line.Substr(mark + 1, line.Len() - mark - 1))
+        until str.StartsWith(raw, "[") and not str.Contains(raw, "]") and i < lines.Len():
+            raw = raw + " " + str.Trim(lines.Get(i))
+            i++
+        end
+        value := config_value(raw)
+        desktop := rank == 1 and (
+            Listed(
+                DESKTOP_KEYS, key
+            ) or str.Equals(key, "category") and not Listed(CATEGORIES, value)
+        )
+        if not desktop and (not seen.Has(key) or rank >= seen.Get(key)):
+            seen.Put(key, rank)
+            out.values.Put(key, value)
+        else:
+            mem.Free(key as void*)
+        end
+    end
+    ret out
+end
+
+func ConfigGet(c: Config, key: str): str:
+    ret c.values.Has(key) ? c.values.Get(key) : ""
+end
+
+func ConfigPath(c: Config, key: str): str:
+    value := ConfigGet(c, key)
+    if value.Len() == 0 or filepath.IsAbs(value):
+        ret value
+    end
+    ret c.dir + "/" + value
+end

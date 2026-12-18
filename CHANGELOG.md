@@ -114,6 +114,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- In an API project, a missing required key no longer hides the other errors of the input: `{"name":"","price":5}` now reports the missing `title` and the length of `name` in one answer. Part of #5884.
 - The test client of an API project can send headers: `api.CallWith(method, path, body, lang, headers)` and `api.CallRpcWith(method, params, lang, headers)` take a list of names and values, so routes behind a guard can be tested with `Authorization` or any other header.
 - In an API project, a message written for a validated type, such as `"Price.range"` in `[messages]`, is used for every field of that type. Before, the key was accepted but never read.
 - A folder of `routes/` named `build`, `dist`, `out`, `target`, `vendor`, `test`, `tests` or `__tests__` is a route like any other, so `/vendor/items` answers and `"/vendor" = ["session"]` in `[middleware]` finds it. Before, such a folder was skipped without a message. Folders that start with a dot and `node_modules` are still skipped.

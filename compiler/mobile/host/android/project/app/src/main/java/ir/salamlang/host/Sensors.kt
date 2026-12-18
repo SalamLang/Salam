@@ -9,6 +9,8 @@ import android.hardware.SensorManager
 object Sensors : SensorEventListener {
     @JvmStatic external fun nativeReading(kind: Int, x: Double, y: Double, z: Double, w: Double, accuracy: Int, time: Double)
 
+    @JvmStatic external fun nativeFlush()
+
     private val types = intArrayOf(
         Sensor.TYPE_ACCELEROMETER,
         Sensor.TYPE_GYROSCOPE,
@@ -30,6 +32,8 @@ object Sensors : SensorEventListener {
     private var altitudeBase = Double.NaN
     private var paused = false
     private var watching = false
+    private var flushing = false
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
 
     private fun manager(a: Activity): SensorManager? = a.getSystemService(android.content.Context.SENSOR_SERVICE) as? SensorManager
 
@@ -110,6 +114,7 @@ object Sensors : SensorEventListener {
             override fun onActivityDestroyed(activity: Activity) {
             }
         })
+        paused = !Host.resumed
     }
 
     @JvmStatic
@@ -124,7 +129,7 @@ object Sensors : SensorEventListener {
     fun start(kind: Int, hz: Int): Boolean {
         val a = Host.activity ?: return false
         if (!available(kind)) return false
-        a.runOnUiThread { watch(a) }
+        watch(a)
         unregister(a, kind)
         rates[kind] = hz.coerceIn(1, 1000)
         if (kind == STEPS) stepBase = -1.0
@@ -187,5 +192,12 @@ object Sensors : SensorEventListener {
             }
         }
         nativeReading(kind, x, y, z, w, event.accuracy, t)
+        if (!flushing) {
+            flushing = true
+            main.postDelayed({
+                flushing = false
+                nativeFlush()
+            }, 16)
+        }
     }
 }

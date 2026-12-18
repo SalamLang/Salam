@@ -1,7 +1,7 @@
 /* sensor: motion and environment sensors (see docs/design/DEVICE_APIS.md).
- * Kotlin side: Sensors.kt. Readings are kept per kind; one SALAM_EV_DEVICE
- * (kind 100) is posted until Salam reads them, so the UI wakes once per frame
- * at most. */
+ * Kotlin side: Sensors.kt. The newest reading of each kind is kept here, and
+ * Sensors.kt calls nativeFlush at most once per frame, which posts one
+ * SALAM_EV_DEVICE unless the last one was not read yet. */
 
 #include <jni.h>
 #include <pthread.h>
@@ -121,6 +121,14 @@ JNIEXPORT void JNICALL Java_ir_salamlang_host_Sensors_nativeReading(JNIEnv *env,
     v[4] = accuracy;
     v[5] = time;
     sensor_seq[kind]++;
+    pthread_mutex_unlock(&sensor_mu);
+}
+
+JNIEXPORT void JNICALL Java_ir_salamlang_host_Sensors_nativeFlush(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    pthread_mutex_lock(&sensor_mu);
     int post = !sensor_posted;
     sensor_posted = 1;
     pthread_mutex_unlock(&sensor_mu);

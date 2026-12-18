@@ -9,12 +9,15 @@
 
 #define SENSOR_KINDS 10
 #define SENSOR_EVENT 100
+#define SENSOR_FRAME_NS (16 * NSEC_PER_MSEC)
 #define SENSOR_G 9.80665
 
 static pthread_mutex_t sensor_mu = PTHREAD_MUTEX_INITIALIZER;
 static double sensor_values[SENSOR_KINDS][6];
 static int sensor_seq[SENSOR_KINDS];
 static int sensor_posted;
+static int sensor_flushing;
+static double sensor_altitude_base;
 static int sensor_rates[SENSOR_KINDS];
 static int sensor_paused;
 static int sensor_watching;
@@ -23,6 +26,18 @@ static CMPedometer *sensor_pedometer;
 static CMAltimeter *sensor_altimeter;
 static NSOperationQueue *sensor_queue;
 static id sensor_proximity_observer;
+
+static void sensor_flush(void)
+{
+    pthread_mutex_lock(&sensor_mu);
+    sensor_flushing = 0;
+    int post = !sensor_posted;
+    sensor_posted = 1;
+    pthread_mutex_unlock(&sensor_mu);
+    if (post) {
+        salam_host_post(SALAM_EV_DEVICE, SENSOR_EVENT, 0, 0, 0, 0, NULL);
+    }
+}
 
 static void sensor_put(int kind, double x, double y, double z, double w, int accuracy, double t)
 {
@@ -35,11 +50,13 @@ static void sensor_put(int kind, double x, double y, double z, double w, int acc
     v[4] = accuracy;
     v[5] = t;
     sensor_seq[kind]++;
-    int post = !sensor_posted;
-    sensor_posted = 1;
+    int schedule = !sensor_flushing;
+    sensor_flushing = 1;
     pthread_mutex_unlock(&sensor_mu);
-    if (post) {
-        salam_host_post(SALAM_EV_DEVICE, SENSOR_EVENT, 0, 0, 0, 0, NULL);
+    if (schedule) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)SENSOR_FRAME_NS), dispatch_get_main_queue(), ^{
+            sensor_flush();
+        });
     }
 }
 
@@ -197,11 +214,12 @@ static int sensor_hw_start(int kind)
         return 1;
     case 6:
         if (sensor_altimeter == nil) {
+            double base = sensor_altitude_base;
             sensor_altimeter = [CMAltimeter new];
             [sensor_altimeter startRelativeAltitudeUpdatesToQueue:sensor_queue
                                                       withHandler:^(CMAltitudeData *d, NSError *err) {
                                                           if (d != nil) {
-                                                              sensor_put(6, d.pressure.doubleValue * 10.0, d.relativeAltitude.doubleValue, 0, 0, 3, d.timestamp);
+                                                              sensor_put(6, d.pressure.doubleValue * 10.0, base + d.relativeAltitude.doubleValue, 0, 0, 3, d.timestamp);
                                                           }
                                                       }];
         }
@@ -258,6 +276,8 @@ static void sensor_hw_stop(int kind)
     case 5:
         if (sensor_motion_hz() <= 0 || sensor_paused) {
             [m stopDeviceMotionUpdates];
+        } else {
+            m.deviceMotionUpdateInterval = 1.0 / sensor_motion_hz();
         }
         break;
     case 6:
@@ -286,12 +306,16 @@ static void sensor_watch(void)
         return;
     }
     sensor_watching = 1;
+    sensor_paused = [UIApplication sharedApplication].applicationState == UIApplicationStateBackground ? 1 : 0;
     NSNotificationCenter *c = [NSNotificationCenter defaultCenter];
     [c addObserverForName:UIApplicationDidEnterBackgroundNotification
                    object:nil
                     queue:[NSOperationQueue mainQueue]
                usingBlock:^(NSNotification *n) {
                    sensor_paused = 1;
+                   pthread_mutex_lock(&sensor_mu);
+                   sensor_altitude_base = sensor_values[6][1];
+                   pthread_mutex_unlock(&sensor_mu);
                    for (int k = 0; k < SENSOR_KINDS; k++) {
                        if (sensor_rates[k] > 0 && k != 9) {
                            sensor_hw_stop(k);
@@ -340,6 +364,15 @@ int salam_host_sensor_start(int kind, int hz)
             return;
         }
         sensor_watch();
+        if (kind == 6 || kind == 9) {
+            sensor_hw_stop(kind);
+        }
+        if (kind == 6) {
+            pthread_mutex_lock(&sensor_mu);
+            sensor_values[6][1] = 0;
+            sensor_altitude_base = 0;
+            pthread_mutex_unlock(&sensor_mu);
+        }
         sensor_rates[kind] = hz;
         if (sensor_paused) {
             r = 1;

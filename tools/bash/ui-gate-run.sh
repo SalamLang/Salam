@@ -48,7 +48,7 @@ rc=$?
 tail -40 "$LOG" >&2
 
 if ! grep -qE '^RESULT: ' "$LOG"; then
-    echo "::error::the $SECTION $LANG run did not finish (exit $rc)"
+    echo "::error::the $SECTION $LANG_ run did not finish (exit $rc)"
     exit 1
 fi
 
@@ -64,7 +64,7 @@ total=$(wc -l <"$LOG.failed" | tr -d ' ')
 fresh=$(wc -l <"$LOG.new" | tr -d ' ')
 echo "failing: $total, not in the known list: $fresh"
 if [ "$fresh" -gt 0 ]; then
-    echo "::error::new failures in $SECTION $LANG"
+    echo "::error::new failures in $SECTION $LANG_"
     cat "$LOG.new"
     exit 1
 fi

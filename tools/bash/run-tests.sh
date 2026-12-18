@@ -1077,6 +1077,9 @@ fi
 export SALAM_C_STRICT
 : "${SALAM_EXEC_TIMEOUT_MS:=120000}"
 export SALAM_EXEC_TIMEOUT_MS
+# No test may reach the real system bus (Bluetooth, network, power) of this machine.
+DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent/salam-system-bus
+export DBUS_SYSTEM_BUS_ADDRESS
 
 case "$(uname -s 2>/dev/null)" in
 Linux) HOST_OS=linux ;;
@@ -1319,6 +1322,8 @@ if want tools; then
     [ "$(uname -s 2>/dev/null)" = Linux ] && add_job script "tools/en/no-toolchain" "tools/bash/test-no-toolchain.sh" "en" "tests/en/tools/no_toolchain.out"
     [ "$(uname -s 2>/dev/null)" = Linux ] && add_job script "tools/en/signing" "tools/bash/test-signing.sh" "en" "tests/en/tools/signing.out"
     add_job script "tools/en/build-dir" "tools/bash/test-build-dir.sh" "en" "tests/en/tools/build_dir.out"
+    [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/en/build-busy" "tools/bash/test-build-busy.sh" "en" "tests/en/tools/build_busy.out"
+    [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/fa/build-busy" "tools/bash/test-build-busy.sh" "fa" "tests/fa/tools/build_busy.out"
     add_job script "tools/en/time-report" "tools/bash/test-time-report.sh" "en" "tests/en/tools/time_report.out"
     add_job script "tools/en/bind" "tools/bash/test-bind.sh" "en" "tests/en/tools/bind.out"
     add_job script "tools/en/build-cache" "tools/bash/test-build-cache.sh" "en" "tests/en/tools/build_cache.out"
@@ -1406,7 +1411,9 @@ fi
 if want ui && [ "$HOST_OS" = linux ]; then
     case "$HOST_ARCH:$LANGS" in
     x64:*en*)
+        add_job script "ui/en/web_diag_source" "tools/bash/test-web-diag-source.sh" "en" "tests/en/ui/web_diag_source.out"
         add_job script "ui/en/web_build_time" "tools/bash/test-web-build-time.sh" "en" "tests/en/ui/web_build_time.out"
+        add_job script "ui/en/web_output_dir" "tools/bash/test-web-output-dir.sh" "en" "tests/en/ui/web_output_dir.out"
         ;;
     esac
 fi
@@ -1700,7 +1707,10 @@ if want db; then
                     continue
                     ;;
                 esac
-                add_job build "db/$lang/$name" "$f" "$lang" "$exp" "--cc=$DBCC -DSALAM_DB_MOCK"
+                # a test that links the mock includes _linkmock, the others talk to a server of their own
+                dbflags="--cc=$DBCC"
+                grep -q '_linkmock' "$f" && dbflags="$dbflags -DSALAM_DB_MOCK"
+                add_job build "db/$lang/$name" "$f" "$lang" "$exp" "$dbflags"
             done
         else
             note_result "SKIP db/$lang/* (no C compiler/ar to build the mysql mock)" "db/$lang/all"

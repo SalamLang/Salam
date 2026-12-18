@@ -268,21 +268,70 @@ func emit_reads(sb &: str.StringBuilder, a: Analysis, names: Vector<str>, pad: s
     end
 end
 
-func emit_args(sb &: str.StringBuilder, a: Analysis, names: Vector<str>):
-    str.BufAppend(sb, "    mut a := sql.NewArgs()\n")
+func numbered(a: Analysis): bool:
+    if a.params.Len() == 0:
+        ret false
+    end
     mut i := 0
     until i < a.params.Len():
         p := a.params.Get(i)
+        if p.marker.Len() < 2 or p.marker[0] != '$' or p.ordinal < 1:
+            ret false
+        end
+        i++
+    end
+    ret true
+end
+
+func arg_plan(a: Analysis): Vector<int>:
+    mut plan := Vector {} as Vector<int>
+    if not numbered(a):
+        mut i := 0
+        until i < a.params.Len():
+            plan.Push(i)
+            i++
+        end
+        ret plan
+    end
+    mut highest := 0
+    mut j := 0
+    until j < a.params.Len():
+        if a.params.Get(j).ordinal > highest:
+            highest = a.params.Get(j).ordinal
+        end
+        j++
+    end
+    mut want := 1
+    until want <= highest:
+        mut i := 0
+        until i < a.params.Len():
+            if a.params.Get(i).ordinal == want:
+                plan.Push(i)
+                break
+            end
+            i++
+        end
+        want++
+    end
+    ret plan
+end
+
+func emit_args(sb &: str.StringBuilder, a: Analysis, names: Vector<str>, plan: Vector<int>):
+    str.BufAppend(sb, "    mut a := sql.NewArgs()\n")
+    str.BufAppend(sb, "    defer sql.FreeArgs(a)\n")
+    mut i := 0
+    until i < plan.Len():
+        p := a.params.Get(plan.Get(i))
         str.BufAppend(sb, "    sql." + adder_of(p.kind) + "(a, " + names.Get(i) + ")\n")
         i++
     end
 end
 
-func param_list(a: Analysis, names: Vector<str>): str:
+func param_list(a: Analysis, names: Vector<str>, plan: Vector<int>): str:
     mut sb := str.NewBuilder()
     mut i := 0
-    until i < a.params.Len():
-        str.BufAppend(sb, ", " + names.Get(i) + ": " + plain_type(a.params.Get(i).kind))
+    until i < plan.Len():
+        str.BufAppend(sb, ", " + names.Get(i) + ": " + plain_type(a.params.Get(plan.Get(i)).kind))
         i++
     end
     out := str.BufStr(sb)
@@ -290,17 +339,17 @@ func param_list(a: Analysis, names: Vector<str>): str:
     ret out
 end
 
-func name_set(a: Analysis, want_results: bool, fallback: str): Vector<str>:
+func name_set(a: Analysis, want_results: bool, fallback: str, plan: Vector<int>): Vector<str>:
     mut taken := Vector {} as Vector<str>
     mut out := Vector {} as Vector<str>
-    n := want_results ? a.results.Len() : a.params.Len()
+    n := want_results ? a.results.Len() : plan.Len()
     mut i := 0
     until i < n:
         mut raw := ""
         if want_results:
             raw = a.results.Get(i).name
         else:
-            raw = a.params.Get(i).column
+            raw = a.params.Get(plan.Get(i)).column
         end
         safe := safe_name(raw, fallback, i + 1)
         out.Push(unique_name(taken, safe))
@@ -456,6 +505,7 @@ end
 @fa "تولید کد"
 pub func Generate(pkg: str, queries: Vector<Query>, c: Catalog, err &: Report): str:
     mut analyses := Vector {} as Vector<Analysis>
+    mut noplan := Vector {} as Vector<int>
     mut i := 0
     until i < queries.Len():
         q := queries.Get(i)
@@ -475,8 +525,8 @@ pub func Generate(pkg: str, queries: Vector<Query>, c: Catalog, err &: Report): 
         q := queries.Get(k)
         a := analyses.Get(k)
         if q.kind == Q_ONE or q.kind == Q_MANY:
-            mut fields := name_set(a, true, "col")
-            str.BufAppend(sb, "struct " + q.name + "Row:\n")
+            mut fields := name_set(a, true, "col", noplan)
+            str.BufAppend(sb, "pub struct " + q.name + "Row:\n")
             mut f := 0
             until f < a.results.Len():
                 rc := a.results.Get(f)
@@ -502,9 +552,15 @@ pub func Generate(pkg: str, queries: Vector<Query>, c: Catalog, err &: Report): 
         k++
     end
     if queries.Len() > 0:
-        str.BufAppend(sb, "func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str:\n")
+        str.BufAppend(sb, "func fill_query(c: dyn db.Connection, raw: str, a: sql.Args): str throw:\n")
         str.BufAppend(sb, "    mut rep := sql.Report {}\n")
         str.BufAppend(sb, "    out := sql.Fill(raw, a, sql.DialectNamed(c.Kind()), rep)\n")
+        str.BufAppend(sb, "    if rep.errors > 0:\n")
+        str.BufAppend(sb, "        mem.Free(out as void*)\n")
+        str.BufAppend(sb, "        e := Error.New(ErrorKind.InvalidArgument, rep.items.Get(0).message).OwnMessage()\n")
+        str.BufAppend(sb, "        sql.FreeReport(rep)\n")
+        str.BufAppend(sb, "        throw e\n")
+        str.BufAppend(sb, "    end\n")
         str.BufAppend(sb, "    sql.FreeReport(rep)\n")
         str.BufAppend(sb, "    ret out\n")
         str.BufAppend(sb, "end\n\n")
@@ -513,61 +569,60 @@ pub func Generate(pkg: str, queries: Vector<Query>, c: Catalog, err &: Report): 
     until m < queries.Len():
         q := queries.Get(m)
         a := analyses.Get(m)
-        mut pnames := name_set(a, false, "arg")
-        mut fields := name_set(a, true, "col")
-        plist := param_list(a, pnames)
+        plan := arg_plan(a)
+        mut pnames := name_set(a, false, "arg", plan)
+        mut fields := name_set(a, true, "col", noplan)
+        plist := param_list(a, pnames, plan)
         sig := "pub func " + q.name + "(c: dyn db.Connection" + plist
         if q.kind == Q_ONE:
-            str.BufAppend(sb, sig + ", ok &: bool): " + q.name + "Row:\n")
+            str.BufAppend(sb, sig + ", ok &: bool): " + q.name + "Row throw:\n")
         else q.kind == Q_MANY:
-            str.BufAppend(sb, sig + "): Vector<" + q.name + "Row>:\n")
+            str.BufAppend(sb, sig + "): Vector<" + q.name + "Row> throw:\n")
         else q.kind == Q_EXECROWS:
-            str.BufAppend(sb, sig + "): i64:\n")
+            str.BufAppend(sb, sig + "): i64 throw:\n")
         else:
-            str.BufAppend(sb, sig + "): bool:\n")
+            str.BufAppend(sb, sig + "): bool throw:\n")
         end
         mem.Free(plist as void*)
-        emit_args(sb, a, pnames)
-        str.BufAppend(sb, "    q := fill_query(c, " + salam_string(q.text) + ", a)\n")
-        str.BufAppend(sb, "    sql.FreeArgs(a)\n")
+        emit_args(sb, a, pnames, plan)
+        str.BufAppend(sb, "    q := try fill_query(c, " + salam_string(q.text) + ", a)\n")
+        str.BufAppend(sb, "    defer mem.Free(q as void*)\n")
         if q.kind == Q_ONE:
             str.BufAppend(sb, "    mut out := " + q.name + "Row {}\n")
             str.BufAppend(sb, "    ok = false\n")
             str.BufAppend(sb, "    r := c.Query(q)\n")
-            str.BufAppend(sb, "    if r.Ok():\n")
-            str.BufAppend(sb, "        if r.Next():\n")
-            emit_reads(sb, a, fields, "            ")
-            str.BufAppend(sb, "            ok = true\n")
-            str.BufAppend(sb, "        end\n")
-            str.BufAppend(sb, "        r.Close()\n")
+            str.BufAppend(sb, "    if not r.Ok():\n")
+            str.BufAppend(sb, "        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()\n")
             str.BufAppend(sb, "    end\n")
-            str.BufAppend(sb, "    mem.Free(q as void*)\n")
+            str.BufAppend(sb, "    if r.Next():\n")
+            emit_reads(sb, a, fields, "        ")
+            str.BufAppend(sb, "        ok = true\n")
+            str.BufAppend(sb, "    end\n")
+            str.BufAppend(sb, "    r.Close()\n")
             str.BufAppend(sb, "    ret out\n")
         else q.kind == Q_MANY:
             str.BufAppend(sb, "    mut rows := Vector {} as Vector<" + q.name + "Row>\n")
             str.BufAppend(sb, "    r := c.Query(q)\n")
-            str.BufAppend(sb, "    if r.Ok():\n")
-            str.BufAppend(sb, "        until r.Next():\n")
-            str.BufAppend(sb, "            mut out := " + q.name + "Row {}\n")
-            emit_reads(sb, a, fields, "            ")
-            str.BufAppend(sb, "            rows.Push(out)\n")
-            str.BufAppend(sb, "        end\n")
-            str.BufAppend(sb, "        r.Close()\n")
+            str.BufAppend(sb, "    if not r.Ok():\n")
+            str.BufAppend(sb, "        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()\n")
             str.BufAppend(sb, "    end\n")
-            str.BufAppend(sb, "    mem.Free(q as void*)\n")
+            str.BufAppend(sb, "    until r.Next():\n")
+            str.BufAppend(sb, "        mut out := " + q.name + "Row {}\n")
+            emit_reads(sb, a, fields, "        ")
+            str.BufAppend(sb, "        rows.Push(out)\n")
+            str.BufAppend(sb, "    end\n")
+            str.BufAppend(sb, "    r.Close()\n")
             str.BufAppend(sb, "    ret rows\n")
         else q.kind == Q_EXECROWS:
-            str.BufAppend(sb, "    rc := c.Exec(q)\n")
-            str.BufAppend(sb, "    mut n := 0 as i64\n")
-            str.BufAppend(sb, "    if rc == 0:\n")
-            str.BufAppend(sb, "        n = c.Changes()\n")
+            str.BufAppend(sb, "    if c.Exec(q) != 0:\n")
+            str.BufAppend(sb, "        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()\n")
             str.BufAppend(sb, "    end\n")
-            str.BufAppend(sb, "    mem.Free(q as void*)\n")
-            str.BufAppend(sb, "    ret n\n")
+            str.BufAppend(sb, "    ret c.Changes()\n")
         else:
-            str.BufAppend(sb, "    done := c.Exec(q) == 0\n")
-            str.BufAppend(sb, "    mem.Free(q as void*)\n")
-            str.BufAppend(sb, "    ret done\n")
+            str.BufAppend(sb, "    if c.Exec(q) != 0:\n")
+            str.BufAppend(sb, "        throw Error.New(ErrorKind.Io, c.Error()).OwnMessage()\n")
+            str.BufAppend(sb, "    end\n")
+            str.BufAppend(sb, "    ret true\n")
         end
         str.BufAppend(sb, "end\n")
         if m + 1 < queries.Len():
@@ -575,6 +630,7 @@ pub func Generate(pkg: str, queries: Vector<Query>, c: Catalog, err &: Report): 
         end
         free_names(pnames)
         free_names(fields)
+        plan.Free()
         m++
     end
     out := str.BufStr(sb)
@@ -586,5 +642,6 @@ pub func Generate(pkg: str, queries: Vector<Query>, c: Catalog, err &: Report): 
         z++
     end
     analyses.Free()
+    noplan.Free()
     ret out
 end

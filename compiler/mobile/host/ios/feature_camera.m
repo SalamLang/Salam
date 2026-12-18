@@ -1,4 +1,7 @@
 /* camera: live frames through AVCaptureSession. See docs/design/DEVICE_APIS.md. */
+
+#include "salam_host_ios.h"
+
 #if SALAM_HOST_CAMERA
 #include "../common/camera_frames.h"
 

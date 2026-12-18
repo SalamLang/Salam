@@ -120,7 +120,35 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         send(fd, m)
     end
 
-    func answer(fd: int, m: dbus.Message, held &: Vector<u32>): bool:
+    func poke(fd: int, path: str, iface: str, member: str):
+        mut m := dbus.NewMethodCall("a.b", path, iface, member)
+        send(fd, m)
+    end
+
+    func tell(m: dbus.Message, told &: int):
+        text := m.body.Len() == 1 ? m.body.Get(0).s : ""
+        if m.error_name == "org.freedesktop.DBus.Error.UnknownObject" and text == "no object at path /none":
+            told++
+        else m.error_name == "org.freedesktop.DBus.Error.UnknownMethod" and text == "no method Nope on interface a.b":
+            told += 10
+        else m.error_name == "a.b.No" and text == "refused":
+            told += 100
+        else m.error_name == "org.freedesktop.DBus.Error.Failed" and text != "":
+            told += 1000
+        else text.Includes("<node name=\"x\"/>\n  <node name=\"y\"/>\n</node>") and text.Includes("<method name=\"Good\"/>"):
+            told += 10000
+        else text == "fine":
+            told += 100000
+        else:
+            println "FAIL told", m.error_name, text
+        end
+    end
+
+    func answer(fd: int, m: dbus.Message, held &: Vector<u32>, told &: int): bool:
+        if m.kind != dbus.MessageKind.MethodCall:
+            tell(m, told)
+            ret true
+        end
         switch m.member:
             "Hello": say(fd, m.serial, ":1.7", "") break end
             "Boom": refuse(fd, m.serial, "org.freedesktop.DBus.Error.AccessDenied") break end
@@ -142,6 +170,22 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
                 say(fd, m.serial, "once more", ":1.9")
                 break
             end
+            "Poke":
+                poke(fd, "/none", "a.b", "Good")
+                poke(fd, "/a", "a.b", "Nope")
+                poke(fd, "/a", "a.b", "No")
+                poke(fd, "/a", "a.b", "Bad")
+                poke(fd, "/a", dbus.introspectable_interface, "Introspect")
+                poke(fd, "/a", "a.b", "Good")
+                say(fd, m.serial, "poked", "")
+                break
+            end
+            "Told":
+                text := str.FromInt(told)
+                say(fd, m.serial, text, "")
+                mem.Free(text as void*)
+                break
+            end
             "Bye": ret false end
             else: say(fd, m.serial, "one text", "") end
         end
@@ -150,6 +194,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
 
     func talk(fd: int):
         mut held := Vector {} as Vector<u32>
+        mut told := 0
         mut going := read_line(fd)
         if going:
             _n := write(fd, "OK 1234\r\n" as void*, 9 as u64)
@@ -164,7 +209,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             if going:
                 try:
                     mut m := try dbus.DecodeMessage(data)
-                    going = answer(fd, m, held)
+                    going = answer(fd, m, held, told)
                     dbus.FreeMessage(m)
                 catch e:
                     println "FAIL decode", e.message
@@ -374,6 +419,40 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         end
     end
 
+    func exported() throw:
+        mut fine := dbus.Values([dbus.String("fine")])
+        defer fine.Free()
+        mut wrong := dbus.Values([dbus.ObjectPath("not a path")])
+        defer wrong.Free()
+        try bus.Export("/a", "a.b", "Good", (_m: dbus.Message): ret dbus.Return(fine) end)
+        try bus.Export("/a", "a.b", "Bad", (_m: dbus.Message): ret dbus.Return(wrong) end)
+        try bus.Export("/a", "a.b", "No", (_m: dbus.Message): ret dbus.Fail("a.b.No", "refused") end)
+        try bus.Export("/a/x", "a.b", "Good", (_m: dbus.Message): ret dbus.Return(fine) end)
+        try bus.Export("/a/x/z", "a.b", "Good", (_m: dbus.Message): ret dbus.Return(fine) end)
+        try bus.Export("/a/y", "a.b", "Good", (_m: dbus.Message): ret dbus.Return(fine) end)
+        try bus.Export("/ab", "a.b", "Good", (_m: dbus.Message): ret dbus.Return(fine) end)
+        bus.OnSignal("a.b", "Tick", (_m: dbus.Message): bus.Close() end)
+        bus.OnSignal("a.b", "Tick", (_m: dbus.Message): seen.Push(9) end)
+        repeat 2:
+            text := try ask("Poke")
+            check("poked", text == "poked")
+            mem.Free(text as void*)
+        end
+        told := try ask("Told")
+        check("what the caller was told", told == "222222")
+        mem.Free(told as void*)
+        check("unexport", bus.Unexport("/a") == 3 and bus.Unexport("/a") == 0)
+        _a := try later("Hold", 2000)
+        mem.Free(try ask("Release") as void*)
+        try:
+            _n := try bus.Dispatch(0)
+            println "FAIL closed in a signal"
+        catch e:
+            check("close from a signal", saw([1]) and bus.Unexport("/ab") == 0)
+            e.Release()
+        end
+    end
+
     func lost() throw:
         _a := try later("Hold", 2000)
         _b := try later("Bye", 2000)
@@ -419,6 +498,8 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         bus = try dbus.Open(address)
         try full()
         bus = try dbus.Open(address)
+        try exported()
+        bus = try dbus.Open(address)
         try lost()
     end
 end
@@ -437,7 +518,7 @@ func main:
         close(listener)
         mem.Free(address as void*)
         seen.Free()
-        check("count", passed == 27)
+        check("count", passed == 32)
     end
     check("limit is known", dbus.max_open_calls == 256)
     println passed > 0 ? "later ok" : "nothing ran"

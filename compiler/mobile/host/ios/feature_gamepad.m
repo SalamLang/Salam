@@ -3,6 +3,8 @@
  * at most. build-ios-app.sh sets SALAM_HOST_GAMEPAD and links GameController
  * and CoreHaptics when the app calls these functions. */
 
+#include "salam_host_ios.h"
+
 #if SALAM_HOST_GAMEPAD
 #import <CoreHaptics/CoreHaptics.h>
 #import <GameController/GameController.h>

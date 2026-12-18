@@ -1,0 +1,573 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package sctp
+
+func _next_event(c &: Core): Event:
+    one := c.events.Get(c.events_at)
+    c.events_at++
+    if c.events_at == c.events.Len():
+        c.events.Clear()
+        c.events_at = 0
+    else c.events_at > 64 and c.events_at * 2 > c.events.Len():
+        left := c.events.Len() - c.events_at
+        repeat left in i:
+            c.events.Set(i, c.events.Get(c.events_at + i))
+        end
+        repeat c.events_at:
+            c.events.Pop()
+        end
+        c.events_at = 0
+    end
+    if one.kind == EventKind.Message:
+        c.held -= one.data.Len() + _COST
+        _open_window(c)
+    end
+    ret one
+end
+
+func _notify(c &: Core, kind: EventKind, stream: int):
+    c.events.Push(Event { kind = kind, stream = stream })
+end
+
+func _my_window(c: Core): i64:
+    left := c.set.receive_buffer - c.held
+    ret left > 0 ? left as i64 : 0 as i64
+end
+
+func _open_window(c &: Core):
+    if c.step < _AT_OPEN or c.step > _AT_SENT:
+        ret
+    end
+    half := (c.set.receive_buffer / 2) as i64
+    if c.told < half and _my_window(c) >= half:
+        mut chunk := _sack(c)
+        _emit(c, c.peer_tag, chunk)
+    end
+end
+
+func _sack(c &: Core): Vector<u8>:
+    mut out := _chunk(_SACK, 0)
+    c.told = _my_window(c)
+    gaps := c.ranges.Len() < _MAX_SACK_GAPS ? c.ranges.Len() : _MAX_SACK_GAPS
+    _put32(out, c.seen)
+    _put32(out, c.told)
+    _put16(out, gaps)
+    _put16(out, c.repeats.Len())
+    repeat gaps in i:
+        r := c.ranges.Get(i)
+        _put16(out, _ahead(r.first, c.seen) as int)
+        _put16(out, _ahead(r.last, c.seen) as int)
+    end
+    each tsn in c.repeats:
+        _put32(out, tsn)
+    end
+    _sized(out)
+    c.repeats.Clear()
+    c.sack_now = false
+    c.sack_at = -1
+    c.fresh = 0
+    ret out
+end
+
+func _swallow(c &: Core):
+    until c.ranges.Len() > 0 and not _after(c.ranges.Get(0).first, _plus(c.seen, 1)):
+        r := c.ranges.RemoveAt(0)
+        if _after(r.last, c.seen):
+            c.seen = r.last
+        end
+    end
+end
+
+func _is_seen(c: Core, tsn: i64): bool:
+    if not _after(tsn, c.seen):
+        ret true
+    end
+    each r in c.ranges:
+        if not _after(r.first, tsn) and not _after(tsn, r.last):
+            ret true
+        end
+    end
+    ret false
+end
+
+func _highest(c: Core): i64:
+    ret c.ranges.Len() > 0 ? c.ranges.Get(c.ranges.Len() - 1).last : c.seen
+end
+
+func _mark(c &: Core, tsn: i64): bool:
+    if c.ranges.Len() == 0 and tsn == _plus(c.seen, 1):
+        c.seen = tsn
+        ret true
+    end
+    mut at := c.ranges.Len()
+    until at > 0 and _after(c.ranges.Get(at - 1).first, tsn):
+        at--
+    end
+    if at > 0 and _plus(c.ranges.Get(at - 1).last, 1) == tsn:
+        mut r := c.ranges.Get(at - 1)
+        r.last = tsn
+        if at < c.ranges.Len() and c.ranges.Get(at).first == _plus(tsn, 1):
+            r.last = c.ranges.RemoveAt(at).last
+        end
+        c.ranges.Set(at - 1, r)
+    else at < c.ranges.Len() and c.ranges.Get(at).first == _plus(tsn, 1):
+        mut r := c.ranges.Get(at)
+        r.first = tsn
+        c.ranges.Set(at, r)
+    else:
+        if c.ranges.Len() >= _MAX_GAPS:
+            ret false
+        end
+        c.ranges.Insert(at, Range { first = tsn, last = tsn })
+    end
+    _swallow(c)
+    ret true
+end
+
+func _get_ssn(list: Vector<int>, stream: int): int:
+    ret stream < list.Len() ? list.Get(stream) : 0
+end
+
+func _set_ssn(list &: Vector<int>, stream: int, ssn: int):
+    until list.Len() <= stream:
+        list.Push(0)
+    end
+    list.Set(stream, ssn & 0xFFFF)
+end
+
+func _deliver(c &: Core, p: Part):
+    c.events.Push(
+        Event {
+            kind = EventKind.Message,
+            stream = p.stream,
+            protocol = p.protocol as u32,
+            ordered = (p.flags & _FLAG_LOOSE) == 0,
+            data = p.data
+        }
+    )
+end
+
+func _store(c &: Core, p: Part): int:
+    if c.unused.Len() == 0:
+        c.store.Push(p)
+        ret c.store.Len() - 1
+    end
+    at := c.unused.Pop()
+    c.store.Set(at, p)
+    ret at
+end
+
+func _lift(c &: Core, at: int): Part:
+    c.unused.Push(at)
+    ret c.store.Get(at)
+end
+
+func _drop_part(c &: Core, p: Part):
+    mut data := p.data
+    c.held -= data.Len() + _COST
+    data.Free()
+end
+
+func _cut(list &: Vector<int>, first: int, n: int):
+    if n < 1:
+        ret
+    end
+    repeat list.Len() - first - n in i:
+        list.Set(first + i, list.Get(first + n + i))
+    end
+    repeat n:
+        list.Pop()
+    end
+end
+
+func _seat(c: Core, stream: int, base: int, ahead: int): int:
+    mut low := 0
+    mut high := c.waiting.Len()
+    until low < high:
+        mid := (low + high) / 2
+        p := c.store.Get(c.waiting.Get(mid))
+        if p.stream < stream or (p.stream == stream and ((p.ssn - base) & 0xFFFF) < ahead):
+            low = mid + 1
+        else:
+            high = mid
+        end
+    end
+    ret low
+end
+
+func _release(c &: Core, first: int, n: int):
+    repeat n in i:
+        p := _lift(c, c.waiting.Get(first + i))
+        _deliver(c, p)
+    end
+    _cut(c.waiting, first, n)
+end
+
+func _deliver_waiting(c &: Core, stream: int):
+    mut next := _get_ssn(c.in_ssn, stream)
+    first := _seat(c, stream, next, 0)
+    mut n := 0
+    mut more := true
+    until more and first + n < c.waiting.Len():
+        p := c.store.Get(c.waiting.Get(first + n))
+        more = p.stream == stream and p.ssn == next
+        if more:
+            next = (next + 1) & 0xFFFF
+            n++
+        end
+    end
+    if n > 0:
+        _release(c, first, n)
+        _set_ssn(c.in_ssn, stream, next)
+    end
+end
+
+func _arrive(c &: Core, p: Part):
+    if (p.flags & _FLAG_LOOSE) != 0:
+        _deliver(c, p)
+        ret
+    end
+    base := _get_ssn(c.in_ssn, p.stream)
+    ahead := (p.ssn - base) & 0xFFFF
+    if ahead == 0:
+        _set_ssn(c.in_ssn, p.stream, p.ssn + 1)
+        _deliver(c, p)
+        _deliver_waiting(c, p.stream)
+    else ahead < 0x8000:
+        at := _seat(c, p.stream, base, ahead)
+        mut twice := false
+        if at < c.waiting.Len():
+            there := c.store.Get(c.waiting.Get(at))
+            twice = there.stream == p.stream and there.ssn == p.ssn
+        end
+        if twice:
+            _drop_part(c, p)
+        else:
+            c.waiting.Insert(at, _store(c, p))
+        end
+    else:
+        _drop_part(c, p)
+    end
+end
+
+func _place(c: Core, tsn: i64): int:
+    mut low := 0
+    mut high := c.parts.Len()
+    until low < high:
+        mid := (low + high) / 2
+        if _after(c.store.Get(c.parts.Get(mid)).tsn, tsn):
+            high = mid
+        else:
+            low = mid + 1
+        end
+    end
+    ret low
+end
+
+func _fits(a: Part, b: Part): bool:
+    ret _plus(a.tsn, 1) == b.tsn and (a.flags & _FLAG_LAST) == 0 and
+        (b.flags & _FLAG_FIRST) == 0 and a.stream == b.stream and
+        (a.flags & _FLAG_LOOSE) == (b.flags & _FLAG_LOOSE) and
+        ((a.flags & _FLAG_LOOSE) != 0 or a.ssn == b.ssn)
+end
+
+func _part(c: Core, at: int): Part:
+    ret c.store.Get(c.parts.Get(at))
+end
+
+func _note_run(c &: Core, first: int, last: int, size: int):
+    each at in [c.parts.Get(first), c.parts.Get(last)]:
+        mut p := c.store.Get(at)
+        p.run = last - first + 1
+        p.run_size = size
+        c.store.Set(at, p)
+    end
+end
+
+func _count_first_run(c &: Core):
+    if c.parts.Len() == 0:
+        ret
+    end
+    mut last := 0
+    mut size := _part(c, 0).data.Len()
+    until last + 1 < c.parts.Len() and _fits(_part(c, last), _part(c, last + 1)):
+        last++
+        size += _part(c, last).data.Len()
+    end
+    _note_run(c, 0, last, size)
+end
+
+func _assemble(c &: Core, at: int): bool:
+    mut first := at
+    mut last := at
+    p := _part(c, at)
+    mut size := p.data.Len()
+    if at > 0 and _fits(_part(c, at - 1), p):
+        first -= _part(c, at - 1).run
+        size += _part(c, at - 1).run_size
+    end
+    if at + 1 < c.parts.Len() and _fits(p, _part(c, at + 1)):
+        last += _part(c, at + 1).run
+        size += _part(c, at + 1).run_size
+    end
+    if size > c.set.max_message:
+        ret false
+    end
+    if (_part(c, first).flags & _FLAG_FIRST) == 0 or (_part(c, last).flags & _FLAG_LAST) == 0:
+        _note_run(c, first, last, size)
+        ret true
+    end
+    n := last - first + 1
+    mut whole := _lift(c, c.parts.Get(first))
+    if n > 1:
+        mut data := Vector {} as Vector<u8>
+        data.Reserve(size)
+        mut one := whole.data
+        _add_bytes(data, one, 0, one.Len())
+        one.Free()
+        repeat 1 to n - 1 in i:
+            one = _lift(c, c.parts.Get(first + i)).data
+            _add_bytes(data, one, 0, one.Len())
+            one.Free()
+        end
+        whole.data = data
+        c.held -= (n - 1) * _COST
+    end
+    _cut(c.parts, first, n)
+    _arrive(c, whole)
+    ret true
+end
+
+func _on_data(c &: Core, d: Vector<u8>, at: int, n: int, flags: int):
+    if c.step < _AT_OPEN or c.step > _AT_SENT:
+        ret
+    end
+    if n <= _DATA_HEADER - 4:
+        _abort(c, 9, "the other side sent a message without data")
+        ret
+    end
+    tsn := _get32(d, at)
+    size := n - 12
+    if (flags & _FLAG_NOW) != 0 or c.step == _AT_SENT:
+        c.sack_now = true
+    end
+    if _is_seen(c, tsn):
+        if c.repeats.Len() < _MAX_REPEATS:
+            c.repeats.Push(tsn)
+        end
+        c.sack_now = true
+        ret
+    end
+    fills := not _after(tsn, _highest(c))
+    limit := (c.set.receive_buffer as i64) * (fills ? 3 as i64 : 2 as i64)
+    full := not fills and _my_window(c) == 0
+    if full or _ahead(tsn, c.seen) > (_MAX_SPAN as i64) or ((c.held + size + _COST) as i64) > limit:
+        c.sack_now = true
+        ret
+    end
+    if not _mark(c, tsn):
+        c.sack_now = true
+        ret
+    end
+    if c.ranges.Len() > 0:
+        c.sack_now = true
+    end
+    c.arrived = true
+    mut p := Part {}
+    p.tsn = tsn
+    p.stream = _get16(d, at + 4)
+    p.ssn = _get16(d, at + 6)
+    p.protocol = _get32(d, at + 8)
+    p.flags = flags
+    if p.stream >= c.ins:
+        mut e := _chunk(_ERROR, 0)
+        _put16(e, 1)
+        _put16(e, 8)
+        _put16(e, p.stream)
+        _put16(e, 0)
+        _sized(e)
+        _tell(c, e)
+        ret
+    end
+    p.data = _part_of(d, at + 12, size)
+    c.held += size + _COST
+    if (flags & (_FLAG_FIRST | _FLAG_LAST)) == (_FLAG_FIRST | _FLAG_LAST):
+        if size > c.set.max_message:
+            _drop_part(c, p)
+            _abort(c, 13, "the other side sent a message that is too large")
+            ret
+        end
+        _arrive(c, p)
+        ret
+    end
+    place := _place(c, tsn)
+    c.parts.Insert(place, _store(c, p))
+    if not _assemble(c, place):
+        _abort(c, 13, "the other side sent a message that is too large")
+    end
+end
+
+func _on_forward(c &: Core, d: Vector<u8>, at: int, n: int):
+    if c.step < _AT_OPEN or c.step > _AT_SENT or n < 4:
+        ret
+    end
+    c.sack_now = true
+    goal := _get32(d, at)
+    if not _after(goal, c.seen):
+        ret
+    end
+    c.seen = goal
+    _swallow(c)
+    mut old := 0
+    until old < c.parts.Len() and not _after(_part(c, old).tsn, goal):
+        _drop_part(c, _lift(c, c.parts.Get(old)))
+        old++
+    end
+    if old > 0:
+        _cut(c.parts, 0, old)
+        _count_first_run(c)
+    end
+    repeat (n - 4) / 4 in k:
+        stream := _get16(d, at + 4 + k * 4)
+        ssn := _get16(d, at + 6 + k * 4)
+        if stream < c.ins and ((ssn - _get_ssn(c.in_ssn, stream)) & 0xFFFF) < 0x8000:
+            _skip_to(c, stream, ssn)
+        end
+    end
+end
+
+func _skip_to(c &: Core, stream: int, ssn: int):
+    base := _get_ssn(c.in_ssn, stream)
+    first := _seat(c, stream, base, 0)
+    n := _seat(c, stream, base, ((ssn - base) & 0xFFFF) + 1) - first
+    _release(c, first, n)
+    _set_ssn(c.in_ssn, stream, ssn + 1)
+    _deliver_waiting(c, stream)
+end
+
+func _answer_reset(c &: Core, seq: i64, result: int):
+    mut e := _chunk(_RECONFIG, 0)
+    _put16(e, _PARAM_RESET_ANSWER)
+    _put16(e, 12)
+    _put32(e, seq)
+    _put32(e, result as i64)
+    _sized(e)
+    _tell(c, e)
+end
+
+func _forget_waiting(c &: Core, stream: int):
+    base := _get_ssn(c.in_ssn, stream < 0 ? 0 : stream)
+    first := stream < 0 ? 0 : _seat(c, stream, base, 0)
+    n := (stream < 0 ? c.waiting.Len() : _seat(c, stream, base, 0x10000)) - first
+    repeat n in i:
+        _drop_part(c, _lift(c, c.waiting.Get(first + i)))
+    end
+    _cut(c.waiting, first, n)
+end
+
+func _try_hold(c &: Core): bool:
+    if c.hold_tsn < 0:
+        ret false
+    end
+    if _after(c.hold_tsn, c.seen) or c.events.Len() - c.events_at + c.hold.Len() >= _MAX_EVENTS:
+        ret false
+    end
+    if c.hold_all:
+        _forget_waiting(c, -1)
+        c.in_ssn.Clear()
+        _notify(c, EventKind.PeerReset, -1)
+    end
+    each stream in c.hold:
+        _forget_waiting(c, stream)
+        if stream < c.in_ssn.Len():
+            c.in_ssn.Set(stream, 0)
+        end
+        _notify(c, EventKind.PeerReset, stream)
+    end
+    c.hold.Clear()
+    c.hold_all = false
+    c.hold_tsn = -1
+    c.peer_result = 1
+    _answer_reset(c, c.peer_seq, 1)
+    c.peer_seq = _plus(c.peer_seq, 1)
+    ret true
+end
+
+func _on_reset(c &: Core, d: Vector<u8>, at: int, n: int):
+    if n < 12 or n % 2 != 0:
+        ret
+    end
+    seq := _get32(d, at)
+    if _plus(seq, 1) == c.peer_seq:
+        _answer_reset(c, seq, c.peer_result)
+        ret
+    end
+    if seq != c.peer_seq:
+        _answer_reset(c, seq, 5)
+        ret
+    end
+    if c.hold_tsn < 0:
+        mut wrong := false
+        repeat (n - 12) / 2 in i:
+            if _get16(d, at + 12 + i * 2) >= c.ins:
+                wrong = true
+            end
+        end
+        if wrong or (n - 12) / 2 > _MAX_RESETS * 4:
+            _answer_reset(c, seq, 3)
+            c.peer_result = 3
+            c.peer_seq = _plus(c.peer_seq, 1)
+            ret
+        end
+        repeat (n - 12) / 2 in i:
+            c.hold.Push(_get16(d, at + 12 + i * 2))
+        end
+        c.hold_all = n == 12
+        c.hold_tsn = _get32(d, at + 8)
+    end
+    if not _try_hold(c):
+        _answer_reset(c, seq, 6)
+    end
+end
+
+func _on_reconfig(c &: Core, d: Vector<u8>, at: int, n: int):
+    if c.step < _AT_OPEN or c.step > _AT_RECEIVED:
+        ret
+    end
+    mut pos := 0
+    mut count := 0
+    until pos + 4 <= n and count < 2:
+        kind := _get16(d, at + pos)
+        size := _get16(d, at + pos + 2)
+        if size < 8 or pos + size > n:
+            ret
+        end
+        seq := _get32(d, at + pos + 4)
+        if kind == _PARAM_RESET:
+            _on_reset(c, d, at + pos + 4, size - 4)
+        else kind == _PARAM_RESET_ANSWER:
+            if size >= 12:
+                _on_reset_answer(c, seq, _get32(d, at + pos + 8))
+            end
+        else seq == c.peer_seq and c.hold_tsn < 0:
+            c.peer_result = 2
+            c.peer_seq = _plus(c.peer_seq, 1)
+            _answer_reset(c, seq, 2)
+        else _plus(seq, 1) == c.peer_seq:
+            _answer_reset(c, seq, c.peer_result)
+        end
+        pos += _padded(size)
+        count++
+    end
+end

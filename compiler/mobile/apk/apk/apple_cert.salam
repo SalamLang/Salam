@@ -1,0 +1,126 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package apk
+
+import compress
+import str
+import tls
+
+const OID_COMMON_NAME := "550403"
+const OID_UNIT_NAME := "55040b"
+const OID_CA_ISSUERS := "2b06010505073002"
+
+struct AppleCert:
+    pub der: compress.ByteBuf = compress.ByteBuf {}
+    pub issuer: compress.ByteBuf = compress.ByteBuf {}
+    pub subject: compress.ByteBuf = compress.ByteBuf {}
+    pub expires: str = ""
+    pub name: str = ""
+    pub team: str = ""
+    pub issuer_url: str = ""
+
+    pub func OwnIssuer(): bool:
+        ret compress.BufEquals(this.issuer, this.subject)
+    end
+end
+
+func find_bytes(hay: compress.ByteBuf, needle: compress.ByteBuf, from: int): int:
+    mut at := from
+    until at + needle.len <= hay.len:
+        mut same := true
+        repeat needle.len in i:
+            if At(hay, at + i) != At(needle, i):
+                same = false
+                break
+            end
+        end
+        if same:
+            ret at
+        end
+        at++
+    end
+    ret -1
+end
+
+func slice_text(b: compress.ByteBuf, start: int, stop: int): str:
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    repeat stop - start in i:
+        str.BufAppendChar(sb, At(b, start + i))
+    end
+    ret str.BufStr(sb)
+end
+
+func value_after(b: compress.ByteBuf, oid: str): str:
+    key := der(0x06, from_hex(oid))
+    found := find_bytes(b, key, 0)
+    if found < 0:
+        ret ""
+    end
+    mut content := 0
+    at := found + key.len
+    size := element_size(b, at, content)
+    ret slice_text(b, content, at + size)
+end
+
+func cert_time(b: compress.ByteBuf, at: int): str:
+    mut content := 0
+    size := element_size(b, at, content)
+    text := slice_text(b, content, at + size)
+    ret At(b, at) == 0x17 ? (text.Substr(0, 2).ToInt() < 50 ? "20" : "19") + text : text
+end
+
+func cert_der(path: str): compress.ByteBuf:
+    data := ReadBinary(path)
+    if data.len > 0 and At(data, 0) == 0x30:
+        ret data
+    end
+    ret pem_body(slice_text(data, 0, data.len), "CERTIFICATE")
+end
+
+func ParseAppleCert(data: compress.ByteBuf): AppleCert:
+    mut c := AppleCert { der = data }
+    mut at := 0
+    element_size(data, 0, at)
+    mut field := 0
+    element_size(data, at, field)
+    mut inner := 0
+    if At(data, field) == 0xa0:
+        field += element_size(data, field, inner)
+    end
+    field += element_size(data, field, inner)
+    field += element_size(data, field, inner)
+    issuer_size := element_size(data, field, inner)
+    c.issuer = Slice(data, field, issuer_size)
+    field += issuer_size
+    mut dates := 0
+    dates_size := element_size(data, field, dates)
+    c.expires = cert_time(data, dates + element_size(data, dates, inner))
+    field += dates_size
+    c.subject = Slice(data, field, element_size(data, field, inner))
+    c.name = value_after(c.subject, OID_COMMON_NAME)
+    c.team = value_after(c.subject, OID_UNIT_NAME)
+    c.issuer_url = value_after(data, OID_CA_ISSUERS)
+    ret c
+end
+
+func key_matches(key_pem: str, cert: compress.ByteBuf): bool:
+    key := tls.ParsePrivateKeyPEM(key_pem)
+    if not key.ok or key.pk_alg != 1:
+        Fail("give the RSA private key of the certificate as an unencrypted PEM file")
+    end
+    mut half := compress.NewByteBufCap(600)
+    compress.BufPushBytes(half, key.rsa_n.p, key.rsa_n.len)
+    ret holds_bytes(public_key_of(cert), half)
+end

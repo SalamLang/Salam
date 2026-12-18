@@ -109,12 +109,13 @@ tests/            tests with the in process client
 public/           files served as they are (optional)
 ```
 
-Only `routes/` or `rpc/` is required; a folder that is not needed is left out.
+`main.salam` is required (an empty file is enough) and so is `routes/` or
+`rpc/`; a folder that is not needed is left out.
 
 - Declarations of `types/`, `inputs/`, `outputs/` and `models/` join the entry
   program, like the types in `server/` of a front project: code writes
   `CreateUser` and `Email`, not `inputs.CreateUser`. A name used twice across
-  these folders is an error that names both files.
+  these folders is E001 (redefinition), which names one of the files.
 - `services/` is one package `services` and `store/` is one package `store`,
   spread over their files the way `std/net/http` is one package `http`. A file
   in these folders has no `package` line; the folder decides it. A func
@@ -142,7 +143,8 @@ Only `routes/` or `rpc/` is required; a folder that is not needed is left out.
 | `inputs/`, `models/`      | types                                                  |
 | `types/`                  | lib                                                    |
 
-The direction is checked on the import graph, so a cycle cannot be written.
+The direction is checked by the placement warnings W360 to W367 and W373, not
+on an import graph: `store/` calling `services/` compiles.
 `routes/` may call `store` directly, so a plain read needs no service in
 between; a rule of the business still belongs in `services/`. `services/`
 returns models; turning a model into an output is the handler's job, so
@@ -284,8 +286,8 @@ as in `pages/`, so each file can have its own `Get`.
 - HEAD is answered by `Get`, without the body.
 - OPTIONS is answered with the methods the file defines.
 - Any other method gets 405 with an `Allow` header.
-- A handler marked `deprecated` (an existing Salam word) answers with a
-  `Deprecation` header and is marked in the OpenAPI document.
+- `deprecated` on a handler is planned: today it adds no `Deprecation` header
+  and no OpenAPI mark, and it raises a spurious W013.
 
 ### Optional segments
 
@@ -1164,7 +1166,8 @@ per = "1m"
 by = "client"                # or "user": one count per Authorization value
 
 [api.compression]
-encodings = ["br", "zstd", "gzip"]   # [] turns compression off
+encodings = ["br", "zstd", "gzip"]   # [] means the default list; enabled = false turns it off
+enabled = true
 min_size = "1kb"
 skip = []                    # paths that never compress
 ```
@@ -1194,8 +1197,8 @@ Compression is on by default, with Brotli, Zstandard and gzip:
 - Files of `public/` are compressed once at build time at the highest level
   (`.br`, `.zst`, `.gz` next to each file) and served from those copies, the
   way `editor.salamlang.ir` serves its `.br` bundle today.
-- Request bodies sent with `Content-Encoding: br`, `zstd` or `gzip` are
-  decoded before `req.Input()`, and `body_limit` applies to the decoded size,
+- Request bodies of routes sent with `Content-Encoding: br`, `zstd` or `gzip` are
+  decoded before `req.Input()` (not for `/rpc`, which answers -32700), and `body_limit` applies to the decoded size,
   so a small compressed body cannot expand into a huge one.
 - `skip` lists paths that never compress. An answer that holds a secret and
   also repeats what the client sent can leak the secret through its
@@ -1591,9 +1594,9 @@ api.ConfigFromEnv<T>(prefix: str, out &: T, required: str) throw
   call `api.Configure` first, then register the routes with
   `api.JoinPrefix(prefix, pattern)`, then call `api.TrailingSlash(r)`,
   `api.MountOps(r, (): ret Ready() end)` (or `(): ret true end` when the
-  project has no `Ready`) and `api.MountDocs(r, docs, spec)`. Today it
-  calls only `api.Configure`; making these calls, and reading the
-  `ops.*` keys of `salam.toml`, is still to do in the compiler.
+  project has no `Ready`) and `api.MountDocs(r, docs, spec)`. The generated
+  main makes these calls and reads the `ops.*` keys, `trailing_slash` and
+  `docs` of `salam.toml`.
 - `access_log` writes one line per call with `log.InfoKV("api", ...)`:
   method, path, status, ms, id and lang. The line goes through `std/log`,
   so a server should call `log.StartAsync` to keep the write off the call.
@@ -1606,7 +1609,7 @@ api.ConfigFromEnv<T>(prefix: str, out &: T, required: str) throw
   the encoded body (before compression). `If-None-Match` with a list, `*`
   or `W/` tags gets 304 with no body.
 - `[api.compression]` compresses answers with `http.CompressBody`: the
-  offer is `encodings` (empty means br, zstd, gzip, deflate), `min_size`
+  offer is `encodings` (empty means br, zstd, gzip), `min_size`
   is parsed as a size, and `skip` matches a path exactly or as a prefix
   when it ends with `*`. Types that do not compress well (MessagePack) are
   sent as they are. Error answers are compressed too. A request body with
@@ -1705,6 +1708,8 @@ api.DocRoute<In, Out>(d &: swagger.Doc, method: str, pattern: str, required: str
 api.UseRouter(r: router.Router)
 api.Call(method: str, path: str, body: str, lang: str): api.CallResult
 api.CallRpc(method: str, params: str, lang: str): api.CallResult
+api.CallWith(method: str, path: str, body: str, lang: str, headers: Vector<str>): api.CallResult
+api.CallRpcWith(method: str, params: str, lang: str, headers: Vector<str>): api.CallResult
 ```
 
 - An rpc wrapper is the HTTP wrapper with `api.BeginRpc(ctx, "Svc.Method")`
@@ -1896,7 +1901,7 @@ end
   fields go in the path (an optional segment is left out when its field is
   empty), GET and DELETE send the rest in the query (arrays as repeated keys),
   and POST, PUT and PATCH send it as JSON. An rpc call is a JSON-RPC 2.0
-  request to `[rpc] path`.
+  request to `[rpc] jsonrpc_path`.
 - The client declares only what its calls use: the inputs, the outputs, the
   types they mention and `Page<T>`. An embedded struct is written out flat in
   the input of a call, because the server reads it flat there. In an answer
@@ -2325,3 +2330,20 @@ later.
 - A `count` setting for lists, which needs distinct types built on `Vector`.
 - Persian spellings of the `Request` methods are chosen with batch 1, under
   the naming standard.
+
+### Known gaps found while writing the lessons (2026-12-18)
+
+- A wrong value in `salam.toml` (an unknown `[api]` key, `trailing_slash =
+  "sideways"`, `body_limit = "lots"`) is accepted silently; only `formats` is
+  checked (E376).
+- `api.Paging` does not enforce limit 1..100: 0 and 500 are accepted.
+- A Persian field name with a ZWNJ becomes a JSON key with a plain space, and
+  that key is then reported as `unknown`.
+- A key sent with a value equal to its default is not checked.
+- A duplicate key or broken TOML in a `locales/` file makes every code report
+  E371.
+- OpenAPI inlines the limits of a validated type into each struct's schema
+  instead of naming the type.
+- `<Type>.<code>` message keys are never looked up.
+- `salam build` writes `.br`, `.gz` and `.zst` copies into the source
+  `public/` folder.

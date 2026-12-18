@@ -701,6 +701,8 @@ end
 func tc_value(s: str): str:
     mut out := str.Replace(s, "|", "||")
     out = str.Replace(out, "'", "|'")
+    out = str.Replace(out, "\n", "|n")
+    out = str.Replace(out, "\r", "|r")
     out = str.Replace(out, "[", "|[")
     ret str.Replace(out, "]", "|]")
 end
@@ -1504,15 +1506,20 @@ func panic_expected(tf: TestFile, format: str, out: str, name: str): bool:
     if from < 0:
         ret false
     end
-    mut mark := "--- EXPECT PANIC: "
-    if str.Equals(format, "teamcity"):
-        mark = "##teamcity[message text='expect panic']"
-    end
+    teamcity := str.Equals(format, "teamcity")
+    mark := teamcity ? "##teamcity[message text='expect panic']" : "--- EXPECT PANIC: " + name
     mut k := from + 1
     until k < lines.Len():
-        line := lines.Get(k)
-        if str.StartsWith(line, mark):
-            ret true
+        mut line := lines.Get(k)
+        if str.EndsWith(line, "\r"):
+            line = str.Substr(line, 0, str.Len(line) - 1)
+        end
+        pos := str.IndexOf(line, mark)
+        if pos >= 0:
+            rest := pos + str.Len(mark)
+            if teamcity or rest == str.Len(line) or co.ByteAt(line, rest) == 47:
+                ret true
+            end
         end
         each f in tf.fns:
             if begun_in_line(format, line, f.name):
@@ -3284,22 +3291,33 @@ func location_line(loc: str): int:
     ret conv.ParseIntOr(str.Substr(loc, c + 1, str.Len(loc) - c - 1), 0) as int
 end
 
-func append_output(cases &: Vector<CaseRun>, at: int, file_out &: str.StringBuilder, text: str):
+func append_output(
+    at: int, case_out &: str.StringBuilder, file_out &: str.StringBuilder, text: str
+):
     if str.Len(text) == 0:
         ret
     end
     if at >= 0:
-        mut c := cases.Get(at)
-        c.output += text
-        cases.Set(at, c)
+        str.BufAppend(case_out, text)
     else:
         str.BufAppend(file_out, text)
     end
 end
 
+func flush_case_output(cases &: Vector<CaseRun>, at: int, case_out &: str.StringBuilder):
+    if at >= 0 and str.BufLen(case_out) > 0:
+        mut c := cases.Get(at)
+        c.output = str.BufStr(case_out)
+        cases.Set(at, c)
+    end
+    str.BufReset(case_out)
+end
+
 func parse_cases(out: str, cases &: Vector<CaseRun>, file_out &: str.StringBuilder):
     lines := str.Split(out, "\n")
     defer lines.Free()
+    mut case_out := str.NewBuilder()
+    defer str.BufFree(case_out)
     mut cur := -1
     last := lines.Len() - 1
     repeat lines.Len() in li:
@@ -3310,11 +3328,13 @@ func parse_cases(out: str, cases &: Vector<CaseRun>, file_out &: str.StringBuild
         mut m := TcMsg {}
         if not tc_parse(line, m):
             if li < last or str.Len(line) > 0:
-                append_output(cases, cur, file_out, line + "\n")
+                append_output(cur, case_out, file_out, line)
+                append_output(cur, case_out, file_out, "\n")
             end
         else:
-            append_output(cases, cur, file_out, m.before)
+            append_output(cur, case_out, file_out, m.before)
             if str.Equals(m.kind, "testStarted"):
+                flush_case_output(cases, cur, case_out)
                 cases.Push(CaseRun { name = m.name, line = location_line(m.location) })
                 cur = cases.Len() - 1
             else str.Equals(m.kind, "testFailed") or str.Equals(m.kind, "testIgnored"):
@@ -3336,11 +3356,13 @@ func parse_cases(out: str, cases &: Vector<CaseRun>, file_out &: str.StringBuild
                     cases.Set(at, c)
                 end
                 if at == cur:
+                    flush_case_output(cases, cur, case_out)
                     cur = -1
                 end
             end
         end
     end
+    flush_case_output(cases, cur, case_out)
 end
 
 func print_json_file(path: str, r: JobResult, counts &: Vector<int>):
@@ -4292,33 +4314,33 @@ pub func Test(opt0 &: Dr): int:
             ret 2
         end
     end
-    mut file_runs := HashMap {} as HashMap<str, str>
-    if str.Equals(opt.test_format, "teamcity"):
-        cwd := os.Cwd()
-        repeat raw.Len() in fi:
-            given := raw.Get(fi)
-            if not pth.PathIsAbs(given):
-                full := pth.PathJoin(cwd, given)
-                if runs.Has(given):
-                    file_runs.Put(full, runs.Get(given))
-                end
-                raw.Set(fi, full)
-            else runs.Has(given):
-                file_runs.Put(given, runs.Get(given))
-            end
-        end
-    else:
-        each rp in raw:
-            if runs.Has(rp):
-                file_runs.Put(rp, runs.Get(rp))
-            end
-        end
-    end
     mut picked := Vector {} as Vector<str>
     defer picked.Free()
     each rp in raw:
         if excludes.Len() == 0 or not test_excluded(rp, excludes):
             picked.Push(rp)
+        end
+    end
+    mut file_runs := HashMap {} as HashMap<str, str>
+    if str.Equals(opt.test_format, "teamcity"):
+        cwd := os.Cwd()
+        repeat picked.Len() in fi:
+            given := picked.Get(fi)
+            if not pth.PathIsAbs(given):
+                full := pth.PathJoin(cwd, given)
+                if runs.Has(given):
+                    file_runs.Put(full, runs.Get(given))
+                end
+                picked.Set(fi, full)
+            else runs.Has(given):
+                file_runs.Put(given, runs.Get(given))
+            end
+        end
+    else:
+        each rp in picked:
+            if runs.Has(rp):
+                file_runs.Put(rp, runs.Get(rp))
+            end
         end
     end
     sort_paths(picked)

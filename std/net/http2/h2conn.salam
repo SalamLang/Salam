@@ -153,6 +153,12 @@ func _ensure_stream(c &: Conn, id: int): int:
     ret c.streams.items.Len() - 1
 end
 
+func _stream_free(s &: Stream, owned: bool):
+    compress.BufFree(s.data)
+    _hl_free(s.headers, owned)
+    _hl_free(s.trailers, owned)
+end
+
 func _store(c &: Conn, idx: int, s: Stream):
     c.streams.items.Set(idx, s)
 end
@@ -187,6 +193,8 @@ func _deliver_block(c &: Conn): int:
     c.pending_stream = 0
     mut s := c.streams.items.Get(idx)
     if not ok:
+        mut bad := hl
+        _hl_free(bad, c.dec.owns)
         c.last_error = H2_COMPRESSION_ERROR
         c.ok = false
         s.reset = true
@@ -195,6 +203,7 @@ func _deliver_block(c &: Conn): int:
         ret id
     end
     if c.pending_trailers:
+        if s.got_trailers: _hl_free(s.trailers, c.dec.owns) end
         s.trailers = hl
         s.got_trailers = true
     else:
@@ -368,6 +377,8 @@ pub func NewConn(t: Transport, is_server: bool): Conn:
     c.local = DefaultSettings()
     c.remote = DefaultSettings()
     c.pending_block = compress.NewByteBuf()
+    c.enc.owns = true
+    c.dec.owns = true
     if is_server:
         c.local.enable_push = 0
         c.next_id = 2
@@ -602,16 +613,32 @@ pub func AwaitAnyHeaders(c &: Conn, max_frames: int): int:
     ret H2_POLL_ERROR
 end
 
+@en "ReleaseStream"
+@fa "رها کردن جریان"
+pub func ReleaseStream(c &: Conn, stream_id: int): bool:
+    idx := _find_stream(c, stream_id)
+    if idx < 0: ret false end
+    mut s := c.streams.items.Get(idx)
+    _stream_free(s, c.dec.owns)
+    _gone := c.streams.items.RemoveAt(idx)
+    ret true
+end
+
 @en "CloseConn"
 @fa "بستن اتصال"
 pub func CloseConn(c &: Conn):
     compress.BufFree(c.pending_block)
+    c.pending_block = compress.ByteBuf {}
     mut i := 0
     until i < c.streams.items.Len():
-        s := c.streams.items.Get(i)
-        compress.BufFree(s.data)
+        mut s := c.streams.items.Get(i)
+        _stream_free(s, c.dec.owns)
         i++
     end
+    c.streams.items.Free()
+    c.streams.items = Vector {} as Vector<Stream>
+    _dyn_free(c.enc)
+    _dyn_free(c.dec)
     CloseTransport(c.tx)
     c.ok = false
 end

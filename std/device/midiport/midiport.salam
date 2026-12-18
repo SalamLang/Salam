@@ -1,0 +1,317 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+@en "midiport"
+@fa "درگاه میدی"
+package midiport
+
+import audio.midi
+import gui.device
+import str
+
+@en "KeyPressure"
+@fa "فشار‌کلید"
+pub const KeyPressure := 160
+
+@en "ChannelPressure"
+@fa "فشار‌کانال"
+pub const ChannelPressure := 208
+
+@en "PitchBend"
+@fa "خم‌زیروبمی"
+pub const PitchBend := 224
+
+@en "SystemExclusive"
+@fa "ویژه‌سامانه"
+pub const SystemExclusive := 240
+
+@en "SongPosition"
+@fa "جای‌آهنگ"
+pub const SongPosition := 242
+
+@en "Clock"
+@fa "ساعت"
+pub const Clock := 248
+
+mut _listening := false
+mut _session := 0
+mut _asked := false
+mut _opened := Vector {} as Vector<str>
+mut _on_message := Vector {} as Vector<func (Message)>
+mut _on_ports := Vector {} as Vector<func ()>
+
+@en "AccessState"
+@fa "وضعیت‌دسترسی"
+pub enum AccessState:
+    @en "Idle"
+    @fa "بیکار"
+    Idle, @en "Waiting"
+    @fa "منتظر"
+    Waiting, @en "Ready"
+    @fa "آماده"
+    Ready, @en "Denied"
+    @fa "رد شده"
+    Denied, @en "Failed"
+    @fa "ناموفق"
+    Failed
+end
+
+@en "Port"
+@fa "درگاه"
+pub struct Port:
+    @en "id"
+    @fa "شناسه"
+    pub id: str = ""
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "receives"
+    @fa "گیرنده"
+    pub receives: bool = false
+end
+
+@en "Message"
+@fa "پیام"
+pub struct Message:
+    @en "port"
+    @fa "درگاه"
+    pub port: str = ""
+    @en "event"
+    @fa "رویداد"
+    pub event: midi.Event = midi.Event {}
+    @en "data"
+    @fa "داده"
+    pub data: Vector<u8> = Vector {}
+    @en "time"
+    @fa "زمان"
+    pub time: f64 = 0.0
+end
+
+func _wanted(id: str): bool:
+    each one in _opened:
+        if one == id:
+            ret true
+        end
+    end
+    ret false
+end
+
+func _forget(id: str):
+    mut i := _opened.Len() - 1
+    until i >= 0:
+        if _opened[i] == id:
+            _opened.RemoveAt(i)
+        end
+        i--
+    end
+end
+
+func _sync(): bool:
+    if not _asked:
+        ret false
+    end
+    mine := _session
+    flags := _os_poll()
+    if flags == 0:
+        ret false
+    end
+    if (flags & 1) != 0:
+        got := _os_take()
+        defer got.Free()
+        each m in got:
+            if _session != mine:
+                ret true
+            end
+            if _wanted(m.port) and _on_message.Len() > 0:
+                hook := _on_message.Get(0)
+                hook(m)
+            end
+        end
+    end
+    if (flags & 2) != 0 and _session == mine and _on_ports.Len() > 0:
+        hook := _on_ports.Get(0)
+        hook()
+    end
+    ret true
+end
+
+func _listen():
+    if not _listening:
+        _listening = true
+        device.Listen(():
+            _done := _sync()
+        end)
+    end
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+    ret _os_supported()
+end
+
+@en "RequestAccess"
+@fa "درخواست دسترسی"
+pub func RequestAccess(exclusive: bool): bool:
+    if not _os_supported():
+        ret false
+    end
+    _listen()
+    if not _asked:
+        _session++
+    end
+    _asked = true
+    if _os_request(exclusive) == 4:
+        _asked = false
+        ret false
+    end
+    ret true
+end
+
+@en "AccessStatus"
+@fa "وضعیت دسترسی"
+pub func AccessStatus(): AccessState:
+    ret match _os_state():
+        1: AccessState.Waiting end
+        2: AccessState.Ready end
+        3: AccessState.Denied end
+        4: AccessState.Failed end
+        else: AccessState.Idle end
+    end
+end
+
+@en "EndAccess"
+@fa "رها کردن دسترسی"
+pub func EndAccess():
+    if _asked:
+        _asked = false
+        _session++
+        _opened.Clear()
+        _os_end()
+    end
+end
+
+@en "Update"
+@fa "به روز کردن"
+pub func Update(): bool:
+    ret _sync()
+end
+
+@en "Ports"
+@fa "درگاه ها"
+pub func Ports(): Vector<Port>:
+    mut out := Vector {} as Vector<Port>
+    if not _asked:
+        ret out
+    end
+    records := _os_ports().Split("\x1e")
+    defer records.FreeAll()
+    each record in records:
+        f := record.Split("\x1f")
+        if f.Len() == 3 and f[0].Len() > 0:
+            out.Push(Port { id = str.Clone(f[0]), name = str.Clone(f[1]), receives = f[2] == "1" })
+        end
+        f.FreeAll()
+    end
+    ret out
+end
+
+@en "Open"
+@fa "گشودن"
+pub func Open(id: str): bool:
+    if not _asked or id.Len() == 0 or not _os_open(id):
+        ret false
+    end
+    if not _wanted(id):
+        _opened.Push(str.Clone(id))
+    end
+    ret true
+end
+
+@en "Close"
+@fa "بستن"
+pub func Close(id: str):
+    if _wanted(id):
+        _forget(id)
+        _os_close(id)
+    end
+end
+
+@en "IsOpen"
+@fa "گشوده است"
+pub func IsOpen(id: str): bool:
+    ret _wanted(id) and _os_is_open(id)
+end
+
+@en "OnMessage"
+@fa "هنگام پیام"
+pub func OnMessage(hook: func (Message)):
+    _on_message.Clear()
+    _on_message.Push(hook)
+end
+
+@en "OnPorts"
+@fa "هنگام تغییر درگاه ها"
+pub func OnPorts(hook: func ()):
+    _on_ports.Clear()
+    _on_ports.Push(hook)
+end
+
+@en "Encode"
+@fa "کدگذاری"
+pub func Encode(event: midi.Event): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    s := event.status
+    if s < 0x80 or s == 0xf0 or s == 0xf4 or s == 0xf5 or s == 0xf7 or s == 0xf9 or s >= 0xfd:
+        ret out
+    end
+    lead := s < 0xf0 ? (s & 0xf0) | (event.channel & 15) : s
+    out.Push(lead as u8)
+    if s < 0xf6:
+        n := _length(s)
+        if n > 0:
+            out.Push((event.data1 & 127) as u8)
+        end
+        if n > 1:
+            out.Push((event.data2 & 127) as u8)
+        end
+    end
+    ret out
+end
+
+@en "Decode"
+@fa "کدگشایی"
+pub func Decode(parser &: Parser, bytes: Vector<u8>, time: f64): Vector<Message>:
+    mut out := Vector {} as Vector<Message>
+    each x in bytes:
+        _feed(parser, x as int, "", time, out)
+    end
+    ret out
+end
+
+@en "Send"
+@fa "فرستادن"
+pub func Send(id: str, event: midi.Event): bool:
+    bytes := Encode(event)
+    ret bytes.Len() > 0 and _wanted(id) and _os_send(id, bytes)
+end
+
+@en "SendBytes"
+@fa "فرستادن بایت ها"
+pub func SendBytes(id: str, bytes: Vector<u8>): bool:
+    if not _wanted(id) or bytes.Len() == 0 or (bytes[0] as int) < 0x80:
+        ret false
+    end
+    ret _os_send(id, bytes)
+end

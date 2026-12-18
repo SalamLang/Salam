@@ -434,6 +434,11 @@ if uses_host_call salam_host_sensor_start || uses_host_call salam_host_sensor_av
     HOST_LIBS="$HOST_LIBS -framework CoreMotion"
     HOST_FWS="$HOST_FWS CoreMotion"
 fi
+if uses_host_call salam_host_midi_start; then
+    HOST_DEFS="$HOST_DEFS -DSALAM_HOST_MIDI=1"
+    HOST_LIBS="$HOST_LIBS -framework CoreMIDI"
+    HOST_FWS="$HOST_FWS CoreMIDI"
+fi
 CAMERA=0
 for call in supported list open close state torch seq read; do
     if uses_host_call "salam_host_camera_$call"; then

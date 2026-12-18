@@ -3,4 +3,5 @@
 #include "feature_ble.c"
 #include "feature_camera.c"
 #include "feature_location.c"
+#include "feature_midi.c"
 #include "feature_sensor.c"

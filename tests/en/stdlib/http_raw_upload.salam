@@ -1,0 +1,81 @@
+package main
+
+import compress
+import crypto
+import mem
+import net.http
+import net.mime
+import net.router
+import str
+
+func hex_of(p: void*, n: int): str:
+    digits := "0123456789abcdef" as void* as u8*
+    bytes := p as u8*
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    repeat n in i:
+        b := bytes[i] as int
+        str.BufAppendChar(sb, digits[(b >> 4) & 15] as int)
+        str.BufAppendChar(sb, digits[b & 15] as int)
+    end
+    ret str.BufStr(sb)
+end
+
+func sha_hex(p: void*, n: int): str:
+    out := mem.Allocate(32 as u64)
+    defer mem.Free(out)
+    crypto.Sha256Bytes(p, n, out)
+    ret hex_of(out, 32)
+end
+
+func raw(ctx: i64):
+    n := http.BodyLen(ctx)
+    http.Text(ctx, "len=" + n + " sha=" + sha_hex(http.BodyBytes(ctx), n))
+end
+
+func echo(ctx: i64):
+    http.Bytes(ctx, "application/octet-stream", http.BodyBytes(ctx), http.BodyLen(ctx))
+end
+
+func upload(ctx: i64):
+    mut parts := http.Multipart(ctx)
+    defer mime.FreeMultipart(parts)
+    i := mime.PartIndex(parts, "photo")
+    if i < 0:
+        http.SetStatus(ctx, 400)
+        http.Text(ctx, "missing photo")
+        ret
+    end
+    f := parts.items.Get(i)
+    out := "index=" + i + " note=" + mime.PartValue(parts, "note") + " file=" + f.filename +
+        " type=" + f.content_type + " len=" + compress.BufLen(f.body) + " sha=" + sha_hex(f.body.data, f.body.len)
+    http.Text(ctx, out)
+end
+
+func send_form(base: str, field: str):
+    mut w := mime.NewMultipartWriter()
+    mime.WriteField(w, "note", "hi")
+    mime.WriteFileStr(w, field, "cat.png", "image/png", "content")
+    body := mime.CloseWriter(w)
+    mut headers := http.NewHeaders()
+    headers.Insert("Content-Type", "multipart/form-data; boundary=" + w.boundary)
+    res := http.PostWith(base + "/upload", compress.BufToStrUnsafe(body), headers)
+    println field, http.Status(res), http.Body(res)
+end
+
+func main:
+    mut r := router.NewRouter()
+    router.Post(r, "/raw", raw)
+    router.Post(r, "/echo", echo)
+    router.Post(r, "/upload", upload)
+    mut s := http.NewServer(0)
+    http.Use(s, r)
+    base := "http://127.0.0.1:" + http.RunBackgroundPort(s)
+    mut plain := http.NewHeaders()
+    plain.Insert("Content-Type", "application/octet-stream")
+    println http.Body(http.PostWith(base + "/raw", "abc", plain))
+    res := http.PostWith(base + "/echo", "salam سلام", plain)
+    println http.GetHeader(res, "Content-Type"), http.Body(res)
+    send_form(base, "photo")
+    send_form(base, "other")
+end

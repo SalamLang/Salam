@@ -14,6 +14,7 @@
 package main
 
 import audio.opus
+import compress
 import math
 import mem
 import testing
@@ -99,6 +100,80 @@ func take(all &: Vector<i16>, some: Vector<i16>):
         all.Push(s)
     end
     some.Free()
+end
+
+func level(pcm: Vector<i16>, at: int): f64:
+    mut sum := 1.0
+    repeat 320 in i:
+        v := pcm[at + i] as f64
+        sum += v * v
+    end
+    ret 10.0 * math.Log10(sum / 320.0)
+end
+
+func scene(pause: bool): Vector<i16>:
+    mut pcm := voice(16000, 1, 22400)
+    repeat pcm.Len() in i:
+        t := (i as f64) / 16000.0
+        if i < 9600:
+            pcm[i] = (12000.0 * math.Sin(2.0 * math.PI * 440.0 * t) + 9000.0 * math.Sin(2.0 * math.PI * 1500.0 * t)) as i16
+        else i >= 19200:
+            pcm[i] = (500.0 * math.Sin(2.0 * math.PI * 600.0 * t)) as i16
+        else pause:
+            pcm[i] = 0 as i16
+        end
+    end
+    ret pcm
+end
+
+func switched(pcm: Vector<i16>, first: int, last: int, inside: int, outside: int, rest: bool): Vector<i16>:
+    mut e := opus.NewEncoder(16000, 1)
+    mut d := opus.NewDecoder(16000, 1)
+    mut all := Vector {} as Vector<i16>
+    e.SetBitrate(16000)
+    e.SetVBR(false)
+    e.SetDTX(rest)
+    repeat pcm.Len() / 320 in k:
+        e.SetSignal(k >= first and k < last ? inside : outside)
+        mut block := part(pcm, k * 320, 320)
+        mut ok := false
+        mut packet := e.Encode(block, ok)
+        testing.AssertTrue(ok)
+        take(all, d.Decode(packet.data, packet.len, ok))
+        testing.AssertTrue(ok)
+        block.Free()
+        compress.BufFree(packet)
+    end
+    mut out := part(all, e.Delay(), all.Len() - e.Delay())
+    all.Free()
+    e.Free()
+    d.Free()
+    ret out
+end
+
+func after_switch(pause: bool): f64:
+    mut pcm := scene(pause)
+    mut out := switched(pcm, 30, pause ? 45 : 60, opus.SignalVoice, opus.SignalMusic, pause)
+    mut worst := 0.0
+    repeat 6 in j:
+        at := (61 + j) * 320
+        worst = math.Max(worst, math.Abs(level(out, at) - level(pcm, at)))
+    end
+    out.Free()
+    pcm.Free()
+    ret worst
+end
+
+func after_blink(): f64:
+    mut pcm := voice(16000, 1, 22400)
+    mut want := part(pcm, 0, 46 * 320)
+    mut plain := switched(pcm, 0, 0, opus.SignalVoice, opus.SignalVoice, false)
+    mut out := switched(pcm, 40, 41, opus.SignalMusic, opus.SignalVoice, false)
+    lost := quality(want, plain, 0, 41 * 320) - quality(want, out, 0, 41 * 320)
+    each v in [pcm, want, plain, out]:
+        v.Free()
+    end
+    ret lost
 end
 
 func count(h &: Heard, p: void*, n: int):
@@ -250,6 +325,12 @@ func main: int:
     testing.AssertMsg(scores[1] > scores[0] + 2.0, "repair " + scores[0] + " " + scores[1])
     println "the copies help", scores[1] > scores[0] + 2.0
     scores.Free()
+
+    println "switches without room for a bridge"
+    each gap in [after_switch(false), after_switch(true), after_blink()]:
+        testing.AssertMsg(gap < 2.0, "off by " + gap)
+        println "the sound stays", gap < 2.0
+    end
 
     println "silence"
     quiet := silence(32000)

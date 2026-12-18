@@ -2,7 +2,7 @@
 title: Page structure and lists
 part: Web pages
 summary: Landmarks such as header, nav, main and footer, then lists, definition lists, details, dialogs, figures and addresses, and how to build a whole blog page from them
-seo_title: HTML page structure in Salam: landmarks, lists, details and dialog | Lesson 26
+seo_title: HTML page structure in Salam: landmarks, lists, details and dialog | Salam course
 description: How to give a web page a structure that people and screen readers can follow in Salam's page language: box and span, header, nav, main, section, article, aside, footer, search, ordered and unordered lists, definition lists, details, dialog, figure and address, with every element, attribute and an example for each.
 keywords:
 lead: A page that only uses boxes looks fine in a browser and is a maze for everyone who cannot see it. This lesson shows the elements that name the parts of a page, the elements for lists, and the ones for things that open and close, and it ends with a complete blog page built from them.

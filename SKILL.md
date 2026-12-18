@@ -2002,10 +2002,11 @@ end
   frees corrupt silently; `salam memcheck` finds them for `Allocate`
   blocks), every allocator except the `Must*` forms can return null, and memory from a C library
   goes back to that library's free, never `mem.Free`.
-- **`testing`**: `AssertTrue AssertFalse AssertEqInt AssertEqStr AssertEqFloat AssertEqBool AssertEqInt64 AssertNeInt AssertNeStr AssertContains AssertNil AssertNotNil AssertMsg Passed Failed Reset Summary()` (`ret testing.Summary()` from `main`). A failure says what differed, not where
-  (put the case name in `AssertMsg`); an exit code keeps 8 bits, so 256
-  failures read as 0; counters are unlocked globals (assert from the main
-  thread).
+- **`testing`**: assertions (`AssertEq AssertNe AssertLt AssertLe AssertGt AssertGe AssertNear
+AssertLen AssertEqVector AssertContains AssertTrue AssertThrows ...`), `Require*`, `Fatal`,
+  `Skip`, `Run`, `TempDir`, `Cleanup`, properties, fuzzing and benchmarks. Run them with
+  `salam test`; the full list is under "Testing: `salam test`" in §10. In a plain program end
+  `main` with `ret testing.Summary()`. Counters are unlocked globals: assert from the main thread.
 
 ### Networking & web
 
@@ -3408,6 +3409,98 @@ Before calling anything impossible, look in `tests/`, `std/` and `docs/`:
   `lint`, `errors`, `repl`, `api`, `webview_cef`; also `tests/kernel`,
   `tests/lsp` and `tests/fixtures`.
 
+### Testing: `salam test`
+
+`salam test` finds and runs every `*_test.salam` and `*.test.salam` file under the folder, in
+parallel, each in its own process. Most of this needs a release newer than 0.7.6. The complete
+document is `docs/TESTING.md`; the course is at `/learn/testing/`.
+
+```salam
+import testing
+
+func double(x: int): int:
+    ret x * 2
+end
+
+func test_double():
+    testing.AssertEq(double(4), 8)
+    testing.AssertEq(double(0), 0, "zero")
+end
+
+func test_rows() throw:
+    rows := [1, 2, 3]
+    try testing.RequireEq(len(rows), 3)
+    testing.Run("first row", (): testing.AssertEq(rows[0], 1) end)
+end
+```
+
+- **Where**: in the same file as `main` (run it by name: `salam test app.salam`; `build` and `run`
+  drop the tests), beside the code as `calc_test.salam` with `include calc "calc.salam"`, or in
+  `tests/`. Never write a `main` next to `test_` functions just to call them. A file with `main` and no
+  tests is run as a whole program.
+- **Names**: `test_x` (`آزمون`), `bench_x` (`محک`), `fuzz_x(text: str)` (`فازینگ`), `setup`
+  (`آماده سازی`) and `teardown` (`پاک سازی`), once per file. No parameters, no result. Only
+  `test_` and `fuzz_` functions may be `throw`; an uncaught error fails the test.
+- **Assert, the test goes on**: `AssertEq(got, want) AssertNe AssertLt AssertLe AssertGt AssertGe`
+  (numbers, `str`, `char`, `bool`; not structs, enums or Vectors: use `AssertTrue(a == b)`),
+  `AssertNear(got, want, tol)` for floats, `AssertLen(v, n)` and `AssertEqVector(got, want)` for a
+  `Vector` (an array literal `[1, 2]` is not one), `AssertContains(text, part) AssertNotContains
+AssertStartsWith AssertEndsWith AssertTrue AssertFalse AssertMsg(cond, text) AssertNil
+AssertNotNil AssertGolden(name, got)`. The last argument of `AssertEq` and the other new ones is
+  an optional label. `got` comes first, `want` second.
+- **Stop the test**: `try testing.RequireEq(...)`, `RequireNe RequireTrue RequireFalse`,
+  `try testing.Fatal(text)`, `try testing.Skip(reason)`; the test must be `throw`. `Fail(text)`
+  records a failure and goes on.
+- **Errors and crashes**: `AssertThrows((): _x := try f() end)`, `AssertThrowsCode(fn, "code")`,
+  `AssertNoThrow(fn)`; `testing.ExpectPanic()` before the line that has to crash.
+- **Helpers**: `Run(name, fn)` (a subtest; returns whether it passed), `Log`, `TempDir()`,
+  `Cleanup(fn)`. Mark your own check function `@caller_line "line"` with a last parameter
+  `line: int = 0` and pass it on, so a failure shows the line of the test.
+- **Random input**: `Property(name, runs, fn)`, `PropertyInt PropertyStr PropertyInts` (these
+  shrink the failing input), `GenInt GenInt64 GenF64 GenBool GenStr GenText GenChar GenFaChar GenInts
+GenPick Seed`. `salam test f_test.salam --fuzz=fuzz_x --fuzztime=30s` searches for a failing
+  text and saves it in `testdata/fuzz/fuzz_x/`, which every later run tries again.
+- **Benchmarks**: `until testing.Loop():` times only the loop body. `salam test --bench`,
+  `--benchmem`, `--benchtime=2s`, `--count=5`.
+- **Whole programs**: comments before the code, `// EXPECT: text`, `EXPECT-NOT EXPECT-LINE
+EXPECT-STDERR EXPECT-EXIT EXPECT-FILE TIMEOUT SKIP ONLY-OS FLAGS`; or files beside `name.salam`:
+  `name.out` (exact output), `name.err`, `name.in`, `name.exit`. `// EXPECT-CODE: E059` makes it a
+  compile check that passes when the compiler reports that error.
+
+```sh
+salam test                            # everything below this folder
+salam test math_test.salam:23         # the test that holds line 23
+salam test --run='^test_add$|parse'   # by name; parent/sub for a subtest; --skip=NAME
+salam test --rerun-failed             # what failed last time here
+salam test --watch                    # again after every change
+salam test --update                   # write golden files and EXPECT lines; read the diff
+salam test --cover                    # lines of included files that no test ran
+salam test --leaks                    # fail tests that leak (Linux, gcc or clang)
+salam test --shuffle --count=20       # find tests that depend on order or luck
+salam test --format=json              # or junit, teamcity; --report=FILE
+```
+
+Exit code 0: all passed; 1: a failure, or nothing ran; 2: a wrong command. The `[test]` table of
+`salam.toml` takes `dirs`, `exclude`, `backend` and `flags`.
+
+In Persian the package is `آزمایش`:
+
+```salam
+واردسازی آزمایش
+
+تابع دوبرابر(ن: صحیح): صحیح:
+    برگشت ن * ۲
+پایان
+
+تابع آزمون دوبرابر():
+    آزمایش.ادعای برابری(دوبرابر(۴)، ۸)
+پایان
+```
+
+`AssertEq` is `ادعای برابری`, `AssertTrue` `ادعای درستی`, `RequireEq` `الزام برابری`, `Run`
+`اجرای زیرآزمون`, `Skip` `رد کردن آزمون`, `Loop` `حلقه محک`; `// EXPECT:` is `// انتظار:`. The table
+with every name is at `/learn/testing-reference/`.
+
 ### Packages from GitHub (the package manager)
 
 Everything in §5 ships with the compiler and needs no command. The package
@@ -3427,9 +3520,7 @@ salam deps keygen alice --key=alice.key     # make a publisher signing key, prin
 salam deps sign github.com/alice/t@v1.0.0 --key=alice.key   # print the registry/sigs.txt line
 salam add pkg --require-signatures          # unsigned packages become errors (or [build] require-signatures = true)
 salam search words                          # std library + registry/index.toml
-salam test                                  # runs every *_test.salam and *.test.salam (parallel)
-salam test --bench                          # runs bench_ functions (Persian: محک) and prints ns/op
-salam test --cover [--cover-out=f.lcov]     # statement line coverage of the files a test file includes
+salam test                                  # run the tests; see "Testing: salam test" above
 salam bind foo.h [--link=foo] [-o foo.salam]  # extern declarations from a simple C header
 salam install github.com/owner/tool         # build its main.salam into ~/.salam/bin; salam uninstall
 ```

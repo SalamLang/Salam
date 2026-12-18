@@ -218,7 +218,7 @@ one file or folder per concern (`model`, `parse`, `store`, `render`),
 joined with `include "name.salam"` or imported as a package folder. Each file
 has one reason to change. Tests live next to the code in `*_test.salam` or
 `*.test.salam`, as `test_` functions or as whole programs with `// EXPECT`
-directives, and run with `salam test`. `salam new name` scaffolds the
+directives, and run with `salam test` (section 16). `salam new name` scaffolds the
 layout. A script of under about 40 lines may stay in one file.
 
 **5. Use the language, not a transliteration.** `repeat`/`each` instead of
@@ -888,6 +888,52 @@ end
   `str` parameter right after it; a call in an included file (not the entry
   file) gets that file's path there, filled only together with the line.
 
+## 16. Tests: write them with the code, run them with `salam test`
+
+When you write or change code that computes something, write its test too and
+run it. `salam test` writes the `main`, runs each file in its own process and
+prints the line of every failed check. Most of this needs a release newer than
+0.7.6; SKILL.md section 10 has the full list and `docs/TESTING.md` every detail.
+
+```salam
+import testing
+
+func port_of(line: str): int throw:
+    if not line.StartsWith("port="):
+        throw Error { code = "no_port", message = "no port in the line" }
+    end
+    ret line.Len() - 5
+end
+
+func test_port() throw:
+    testing.AssertEq(try port_of("port=80"), 2)
+end
+
+func test_no_port():
+    testing.AssertThrowsCode((): _n := try port_of("host=x") end, "no_port")
+end
+```
+
+- Put tests in `name_test.salam`, or beside `main` in a one-file program and
+  run `salam test app.salam`. Do not write a `main` that calls the tests.
+- `testing.AssertEq(got, want)`: the result first, the expected value second.
+  It takes numbers, text, characters and booleans. For structs and enums use
+  `AssertTrue(a == b)`, for floats `AssertNear(got, want, tol)`, for a `Vector`
+  `AssertEqVector`.
+- An `Assert` records a failure and goes on. `try testing.RequireEq(...)`,
+  `Fatal` and `Skip` stop the test, which then has to be declared `throw`.
+- A table of cases: loop over it and call `testing.Run(c.name, (): ... end)`,
+  or pass `c.name` as the label, the last argument of `AssertEq`.
+- A crash that is right: `testing.ExpectPanic()` before the line. Files:
+  `testing.TempDir()`, never a fixed path, because files run in parallel.
+- `bench_` functions run with `--bench`, `fuzz_` functions with `--fuzz=NAME`.
+- Whole programs: `// EXPECT: text` comments at the top, or `name.out` beside
+  `name.salam`. `--update` writes the real output there, so read the diff and
+  never use it just to make a failing test pass.
+- One test: `salam test --run=NAME` or `salam test file_test.salam:23`. For
+  tools: `--format=json`, one event per line.
+- Exit code 1 also means that nothing ran, for example after a wrong `--run`.
+
 ## Changing the standard library
 
 If the task adds to `std/`, the change is not done until every public symbol
@@ -1009,8 +1055,6 @@ salam check  hello.salam     # all of build before codegen, imports included; ex
 salam check  hello.salam --fix                  # apply the safe compiler fixes in place
 salam check  hello.salam --error-format=json    # diagnostics with machine-readable fixes
 salam run    hello.salam     # build and execute
-salam test                   # run every *_test.salam and *.test.salam file (parallel)
-salam test --jobs=2 --list   # limit parallelism, or just list the files found
-salam test --run=parse --format=teamcity   # filter by name, CI output
+salam test                   # run every *_test.salam and *.test.salam file; section 16
 salam format hello.salam --check
 ```

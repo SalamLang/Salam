@@ -2,7 +2,7 @@
 title: Display components
 part: Design system
 summary: Cards, badges, alerts, separators, progress bars and meters, skeletons, spinners, avatars, aspect ratios, tables, typography, empty states, entries, breadcrumbs, pagination and scroll areas of the shadcn design
-seo_title: Salam display components: card, badge, alert, table, avatar, pagination | Lesson 54
+seo_title: Salam display components: card, badge, alert, table, avatar, pagination | Salam course
 description: Every display component of Salam's shadcn design system: card, badge, alert, separator, progress, meter, skeleton, spinner, avatar, aspect ratio, table, typography, empty, entry, breadcrumb, pagination and scroll area, each with its parts, its variants and a live example.
 keywords:
 lead: These components show content and status: they do not take input. Each one is a page element that looks right with no styling of your own, once the page sets the shadcn design. Every example below is live, so you can see each variant as the visitor does.

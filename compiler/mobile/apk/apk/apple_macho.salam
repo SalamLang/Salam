@@ -1,0 +1,87 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package apk
+
+import compress
+
+const LC_SEGMENT_64 := 0x19
+const LC_CODE_SIGNATURE := 0x1d
+
+struct Binary:
+    pub bytes: compress.ByteBuf = compress.ByteBuf {}
+    pub limit: int = 0
+    pub signature_at: int = 0
+    pub linkedit_at: int = 0
+    pub linkedit_start: int = 0
+    pub text_size: int = 0
+end
+
+func word_at(b: compress.ByteBuf, at: int): int:
+    ret At(b, at) | (At(b, at + 1) << 8) | (At(b, at + 2) << 16) | (At(b, at + 3) << 24)
+end
+
+func segment_named(b: compress.ByteBuf, at: int, name: str): bool:
+    want := name as void* as u8*
+    repeat name.Len() in i:
+        if At(b, at + 8 + i) != want[i] as int:
+            ret false
+        end
+    end
+    ret At(b, at + 8 + name.Len()) == 0
+end
+
+func OpenProgram(path: str): Binary:
+    mut p := Binary { bytes = ReadBinary(path) }
+    if p.bytes.len < 32 or word_at(p.bytes, 0) != 0xfeedfacf as int:
+        Fail(path + " is not a 64-bit iOS program")
+    end
+    mut at := 32
+    repeat word_at(p.bytes, 16):
+        kind := word_at(p.bytes, at)
+        if kind == LC_SEGMENT_64 and segment_named(p.bytes, at, "__LINKEDIT"):
+            p.linkedit_at = at
+            p.linkedit_start = word_at(p.bytes, at + 40)
+        else kind == LC_SEGMENT_64 and segment_named(p.bytes, at, "__TEXT"):
+            p.text_size = word_at(p.bytes, at + 48)
+        else kind == LC_CODE_SIGNATURE:
+            p.signature_at = at
+            p.limit = word_at(p.bytes, at + 8)
+        end
+        at += word_at(p.bytes, at + 4)
+    end
+    if p.signature_at == 0 or p.linkedit_at == 0:
+        Fail(path + " has no room for a signature")
+    end
+    ret p
+end
+
+func round_up(n: int, unit: int): int:
+    ret (n + unit - 1) / unit * unit
+end
+
+func reserve(p &: Binary, room: int):
+    Patch32(p.bytes, p.signature_at + 12, room)
+    size := p.limit + room - p.linkedit_start
+    Patch32(p.bytes, p.linkedit_at + 48, size)
+    Patch32(p.bytes, p.linkedit_at + 32, round_up(size, 16384))
+    p.bytes.len = p.limit
+end
+
+func WriteSigned(p &: Binary, signature: compress.ByteBuf, room: int, path: str):
+    PutBuf(p.bytes, signature)
+    repeat room - signature.len:
+        Put8(p.bytes, 0)
+    end
+    WriteBinary(path, p.bytes)
+end

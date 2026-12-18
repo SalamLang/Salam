@@ -1,0 +1,467 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "files"
+@fa "پرونده ها"
+package files
+
+import conv
+import gui.device
+import mem
+import net.mime
+import os
+import str
+
+mut _hook := (): ret end
+mut _hook_set := false
+mut _listening := false
+mut _pick_last := 0
+mut _save_last := 0
+
+@en "State"
+@fa "وضعیت‌درخواست"
+pub enum State:
+    @en "Idle"
+    @fa "بیکار"
+    Idle, @en "Waiting"
+    @fa "در انتظار"
+    Waiting, @en "Ready"
+    @fa "آماده"
+    Ready, @en "Cancelled"
+    @fa "لغو شده"
+    Cancelled, @en "Denied"
+    @fa "رد شده"
+    Denied, @en "Failed"
+    @fa "ناموفق"
+    Failed
+end
+
+@en "Media"
+@fa "نوع‌رسانه"
+pub enum Media:
+    @en "Images"
+    @fa "تصویرها"
+    Images, @en "Videos"
+    @fa "ویدیوها"
+    Videos, @en "Both"
+    @fa "هردو"
+    Both
+end
+
+@en "PickedFile"
+@fa "پرونده‌انتخابی"
+pub struct PickedFile:
+    @en "path"
+    @fa "مسیر"
+    pub path: str = ""
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "mime"
+    @fa "نوع محتوا"
+    pub mime: str = ""
+    @en "size"
+    @fa "اندازه"
+    pub size: i64 = 0
+end
+
+func _changed():
+    p := _os_pick_state()
+    s := _os_save_state()
+    if p == _pick_last and s == _save_last:
+        ret
+    end
+    _pick_last = p
+    _save_last = s
+    if _hook_set:
+        _hook()
+    end
+end
+
+func _listen():
+    if not _listening:
+        _listening = true
+        device.Listen((): _changed() end)
+    end
+end
+
+func _state_of(code: int): State:
+    ret match code:
+        1: State.Waiting end
+        2: State.Ready end
+        3: State.Cancelled end
+        4: State.Denied end
+        5: State.Failed end
+        else: State.Idle end
+    end
+end
+
+func _type_char(c: int): bool:
+    if (c >= 97 and c <= 122) or (c >= 48 and c <= 57):
+        ret true
+    end
+    ret c == 43 or c == 45 or c == 46 or c == 95
+end
+
+func _type_ok(t: str): bool:
+    n := t.Len()
+    if n < 3 or n > 127:
+        ret false
+    end
+    mut slash := -1
+    repeat n in i:
+        c := (t[i] as u8) as int
+        if c == 47:
+            if slash >= 0 or i == 0 or i == n - 1:
+                ret false
+            end
+            slash = i
+        else c == 42:
+            alone := (i == 0 and t == "*/*") or (slash == i - 1 and i == n - 1 and i > 0)
+            if not alone:
+                ret false
+            end
+        else not _type_char(c):
+            ret false
+        end
+    end
+    ret slash > 0
+end
+
+func _types(list: str): str:
+    if list == "":
+        ret str.Clone("*/*")
+    end
+    mut out := Vector {} as Vector<str>
+    defer out.FreeAll()
+    parts := list.Split(",")
+    defer parts.FreeAll()
+    each part in parts:
+        bare := str.Trim(part)
+        t := str.Lower(bare)
+        mem.Free(bare as void*)
+        if not _type_ok(t):
+            mem.Free(t as void*)
+            ret str.Clone("")
+        end
+        out.Push(t)
+    end
+    ret str.Join(out, ",")
+end
+
+func _mime_for(name: str, given: str): str:
+    lower := str.Lower(given)
+    if _type_ok(lower) and not str.Contains(lower, "*"):
+        ret lower
+    end
+    mem.Free(lower as void*)
+    found := mime.MimeType(name)
+    semi := str.IndexOf(found, ";")
+    if semi >= 0:
+        ret found.Substr(0, semi)
+    end
+    ret str.Clone(found)
+end
+
+func _rune_len(s: str, i: int): int:
+    c := (s[i] as u8) as int
+    mut n := 0
+    mut least := 0
+    mut cp := 0
+    if c < 0x80:
+        ret 1
+    else c >= 0xC2 and c <= 0xDF:
+        n = 2
+        least = 0x80
+        cp = c & 0x1F
+    else c >= 0xE0 and c <= 0xEF:
+        n = 3
+        least = 0x800
+        cp = c & 0x0F
+    else c >= 0xF0 and c <= 0xF4:
+        n = 4
+        least = 0x10000
+        cp = c & 0x07
+    else:
+        ret 0
+    end
+    if i + n > s.Len():
+        ret 0
+    end
+    repeat n - 1 in k:
+        b := (s[i + k + 1] as u8) as int
+        if b & 0xC0 != 0x80:
+            ret 0
+        end
+        cp = cp * 64 + (b & 0x3F)
+    end
+    if cp < least or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF):
+        ret 0
+    end
+    ret n
+end
+
+func _hidden_mark(s: str, i: int, n: int): bool:
+    if n != 3 or (s[i] as u8) as int != 0xE2:
+        ret false
+    end
+    b := (s[i + 1] as u8) as int
+    c := (s[i + 2] as u8) as int
+    ret (b == 0x80 and (c == 0x8E or c == 0x8F or (c >= 0xA8 and c <= 0xAE))) or (b == 0x81 and c >= 0xA6 and c <= 0xA9)
+end
+
+func _bad_char(c: int): bool:
+    ret c == 34 or c == 42 or c == 58 or c == 60 or c == 62 or c == 63 or c == 124
+end
+
+func _reserved(name: str): bool:
+    dot := str.IndexOf(name, ".")
+    stem := dot >= 0 ? name.Substr(0, dot) : str.Clone(name)
+    up := str.Upper(stem)
+    mem.Free(stem as void*)
+    mut hit := false
+    each word in ["CON", "PRN", "AUX", "NUL"]:
+        hit = hit or up == word
+    end
+    if up.Len() == 4 and (up.StartsWith("COM") or up.StartsWith("LPT")):
+        d := (up[3] as u8) as int
+        hit = hit or (d >= 48 and d <= 57)
+    end
+    mem.Free(up as void*)
+    ret hit
+end
+
+func _cut(s: str, most: int): int:
+    mut at := most
+    until at > 0 and ((s[at] as u8) as int) & 0xC0 == 0x80:
+        at--
+    end
+    ret at
+end
+
+func _shorten(name: str, most: int): str:
+    if name.Len() <= most:
+        ret str.Clone(name)
+    end
+    dot := str.LastIndex(name, ".")
+    tail := name.Len() - dot
+    if dot > 0 and tail <= 16:
+        stem := name.Substr(0, _cut(name, most - tail))
+        ext := name.Substr(dot, tail)
+        out := str.Concat(stem, ext)
+        mem.Free(stem as void*)
+        mem.Free(ext as void*)
+        ret out
+    end
+    ret name.Substr(0, _cut(name, most))
+end
+
+func _open(types: str, multiple: bool, media: bool): bool:
+    if types == "" or not _os_supported():
+        ret false
+    end
+    if _os_pick_state() == 1 and not _os_replaces():
+        ret false
+    end
+    _listen()
+    ok := _os_open(types, multiple, media)
+    _pick_last = ok ? 1 : _os_pick_state()
+    ret ok
+end
+
+func _can_save(path: str): bool:
+    if not _os_supported() or _os_save_state() == 1 or not _os_readable(path):
+        ret false
+    end
+    _listen()
+    ret true
+end
+
+func _asked(ok: bool, name: str, kind: str): bool:
+    _save_last = ok ? 1 : _os_save_state()
+    mem.Free(name as void*)
+    mem.Free(kind as void*)
+    ret ok
+end
+
+@en "SafeName"
+@fa "نام امن"
+pub func SafeName(name: str): str:
+    mut start := 0
+    repeat name.Len() in i:
+        if name[i] == '/' or name[i] == '\\':
+            start = i + 1
+        end
+    end
+    mut b := str.NewBuilder()
+    mut i := start
+    until i < name.Len():
+        n := _rune_len(name, i)
+        c := (name[i] as u8) as int
+        if n == 0 or (n == 1 and _bad_char(c)):
+            str.BufAppendChar(b, 95)
+        else n == 1:
+            if c >= 32 and c != 127:
+                str.BufAppendChar(b, c)
+            end
+        else not _hidden_mark(name, i, n):
+            repeat n in k:
+                str.BufAppendChar(b, (name[i + k] as u8) as int)
+            end
+        end
+        i += n == 0 ? 1 : n
+    end
+    all := str.BufStr(b)
+    str.BufFree(b)
+    mut first := 0
+    mut last := all.Len()
+    until first < last and (all[first] == ' ' or all[first] == '.'):
+        first++
+    end
+    until last > first and (all[last - 1] == ' ' or all[last - 1] == '.'):
+        last--
+    end
+    bare := all.Substr(first, last - first)
+    mem.Free(all as void*)
+    if bare.Len() == 0:
+        mem.Free(bare as void*)
+        ret str.Clone("file")
+    end
+    out := _shorten(bare, 120)
+    mem.Free(bare as void*)
+    if _reserved(out):
+        marked := str.Concat("_", out)
+        kept := _shorten(marked, 120)
+        mem.Free(out as void*)
+        mem.Free(marked as void*)
+        ret kept
+    end
+    ret out
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+    ret _os_supported()
+end
+
+@en "HasGallery"
+@fa "گالری دارد"
+pub func HasGallery(): bool:
+    ret _os_gallery()
+end
+
+@en "OnChange"
+@fa "هنگام تغییر"
+pub func OnChange(hook: func ()):
+    _hook = hook
+    _hook_set = true
+    _listen()
+end
+
+@en "RequestOpen"
+@fa "درخواست باز کردن"
+pub func RequestOpen(types: str = "*/*", multiple: bool = false): bool:
+    list := _types(types)
+    ok := _open(list, multiple, false)
+    mem.Free(list as void*)
+    ret ok
+end
+
+@en "RequestMedia"
+@fa "درخواست رسانه"
+pub func RequestMedia(media: Media = Media.Both, multiple: bool = false): bool:
+    types := match media:
+        Media.Images: "image/*" end
+        Media.Videos: "video/*" end
+        else: "image/*,video/*" end
+    end
+    ret _open(types, multiple, true)
+end
+
+@en "PickState"
+@fa "وضعیت انتخاب"
+pub func PickState(): State:
+    ret _state_of(_os_pick_state())
+end
+
+@en "Picked"
+@fa "انتخاب شده ها"
+pub func Picked(): Vector<PickedFile>:
+    mut out := Vector {} as Vector<PickedFile>
+    if _os_pick_state() != 2:
+        ret out
+    end
+    all := _os_picked()
+    records := all.Split("\x1e")
+    mem.Free(all as void*)
+    defer records.FreeAll()
+    each record in records:
+        fields := record.Split("\x1f")
+        if fields.Len() == 4 and fields[0].Len() > 0:
+            name := SafeName(fields[1])
+            out.Push(PickedFile {
+                path = str.Clone(fields[0]),
+                name = name,
+                mime = _mime_for(name, fields[2]),
+                size = conv.ParseIntOr(fields[3], 0)
+            })
+        end
+        fields.FreeAll()
+    end
+    ret out
+end
+
+@en "ClearPicked"
+@fa "پاک کردن انتخاب شده ها"
+pub func ClearPicked():
+    _ok := _os_clear()
+    _pick_last = _os_pick_state()
+end
+
+@en "RequestSave"
+@fa "درخواست ذخیره"
+pub func RequestSave(path: str, name: str, mime: str = ""): bool:
+    if not _can_save(path):
+        ret false
+    end
+    safe := SafeName(name)
+    kind := _mime_for(safe, mime)
+    ret _asked(_os_save(path, safe, kind), safe, kind)
+end
+
+@en "RequestSaveToGallery"
+@fa "درخواست ذخیره در گالری"
+pub func RequestSaveToGallery(path: str, name: str, mime: str = ""): bool:
+    if not _os_gallery() or not _can_save(path):
+        ret false
+    end
+    safe := SafeName(name)
+    kind := _mime_for(safe, mime)
+    picture := kind.StartsWith("image/") or kind.StartsWith("video/")
+    ret _asked(picture and _os_store(path, safe, kind), safe, kind)
+end
+
+@en "SaveState"
+@fa "وضعیت ذخیره"
+pub func SaveState(): State:
+    ret _state_of(_os_save_state())
+end
+
+@en "Cancel"
+@fa "لغو"
+pub func Cancel():
+    _ok := _os_cancel()
+    _pick_last = _os_pick_state()
+    _save_last = _os_save_state()
+end

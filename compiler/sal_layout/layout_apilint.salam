@@ -27,6 +27,9 @@ include lp "../langpack.salam"
 include at "../ast.salam"
 include sm "../semantic/semantic.salam"
 include tok "../token.salam"
+include src "../source.salam"
+include lx "../lexer/lexer.salam"
+include cc "../condcomp.salam"
 
 const K_AL_BUILTIN := " required type unknown duplicate length range format pattern values needs oneof anyof allornone atmostone too_large invalid malformed_body duplicate_key body_too_large unsupported_media_type not_acceptable not_found method_not_allowed too_many_requests timeout unauthorized forbidden internal invalid_param invalid_argument already_exists unavailable unsupported invalid_request method_not_found invalid_params error "
 const K_AL_FILLS := " label field min max count values "
@@ -284,7 +287,9 @@ func al_call(p &: LoApiProj, a &: at.Ast, nid: int, f &: LoApiLintFile):
     if fail or field:
         at_i := al_named(name, "Invalid", "نامعتبر") ? 0 : 1
         if n.list.Len() > at_i:
-            if al_lit(a, n.list.Get(at_i), code):
+            if not al_lit(a, n.list.Get(at_i), code):
+                g_al_code_dyn = true
+            else not str.Equals(f.folder, "lib"):
                 g_al_codes.Push(LoApiLintCode {
                     fail = fail,
                     code = code,
@@ -292,8 +297,6 @@ func al_call(p &: LoApiProj, a &: at.Ast, nid: int, f &: LoApiLintFile):
                     line = n.begin_line as int,
                     col = n.begin_col as int
                 })
-            else:
-                g_al_code_dyn = true
             end
         end
     else callee.kind == at.AST_MEMBER and al_named(name, "T", "ترجمه") and n.list.Len() == 1:
@@ -303,7 +306,7 @@ func al_call(p &: LoApiProj, a &: at.Ast, nid: int, f &: LoApiLintFile):
     else callee.kind == at.AST_MEMBER and al_named(name, "With", "با") and n.list.Len() >= 2:
         w_at := al_is_api(obj) ? 1 : 0
         if n.list.Len() > w_at and al_lit(a, n.list.Get(w_at), code):
-            g_al_with.Push(code)
+            g_al_with.Push(str.Clone(code))
         else:
             g_al_with_dyn = true
         end
@@ -318,7 +321,7 @@ func al_call(p &: LoApiProj, a &: at.Ast, nid: int, f &: LoApiLintFile):
             f.file,
             n.begin_line as int,
             n.begin_col as int,
-            i18.Tr("add a field to Config in config.salam; it is read from the environment once at start, and code reads it from config"),
+            str.Equals(f.folder, "lib") ? i18.Tr("add a field to Config in config.salam and take its value as a parameter; a file of lib/ does not see config") : i18.Tr("add a field to Config in config.salam; it is read from the environment once at start, and code reads it from config"),
             co.Format1(i18.Tr("W367: '%s' reads the environment; make it a field of Config"), co.ArgStr(who))
         )
     end
@@ -396,7 +399,7 @@ func al_import(p &: LoApiProj, a &: at.Ast, did: int, f &: LoApiLintFile):
     end
     line := d.begin_line as int
     col := d.begin_col as int
-    if al_is_db(name) and (al_answers(f.folder) or str.Equals(f.folder, "services")):
+    if al_is_db(name) and (al_answers(f.folder) or str.Equals(f.folder, "services") or str.Equals(f.folder, "lib")):
         al_warn(
             p,
             f.file,
@@ -444,7 +447,7 @@ func al_func(p &: LoApiProj, a &: at.Ast, did: int, f &: LoApiLintFile):
     else str.Equals(folder, "services") or str.Equals(folder, "store"):
         al_size(false, d, f)
     end
-    if al_answers(folder):
+    if al_answers(folder) or str.Equals(folder, "lib"):
         ret
     end
     req := al_has_req(a, did, false)
@@ -647,6 +650,32 @@ func api_lint_main(p &: LoApiProj, a &: at.Ast, root: int):
         end
     end
     al_file(p, a, p.main_file, "main.salam", ids)
+end
+
+func api_lint_lib(p &: LoApiProj):
+    mut files := Vector {} as Vector<str>
+    defer files.Free()
+    if not p.build or not api_list(p, "lib", files):
+        ret
+    end
+    quiet := lg.New(lg.LOG_OFF, false)
+    each rel in files:
+        abs := sm.ResolveImport(p.dir, rel)
+        mut pack := p.pack
+        mut sf := src.New()
+        if src.Load(abs, sf):
+            pack = lx.Detect(sf, p.base != lp.LP_NONE ? p.base : p.pack)
+            src.Free(sf)
+        end
+        mut ct := cc.TableBuild("", Vector {} as Vector<str>)
+        cc.TableSetPack(ct, pack)
+        mut a := at.NewAst()
+        prog := lo_pg_load(quiet, pack, ct, a, abs)
+        if prog != 0:
+            api_lint_file(p, a, abs, rel, prog)
+        end
+        at.FreeAst(a)
+    end
 end
 
 func al_limit(p &: LoApiProj, tbl: value.Value, key: str, dflt: int): int:

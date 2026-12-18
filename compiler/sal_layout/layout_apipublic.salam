@@ -18,6 +18,8 @@ import str
 
 include pth "../sal_path.salam"
 include lp "../langpack.salam"
+include i18 "../i18n.salam"
+include co "../sal_core.salam"
 
 func api_is_file(t: str): bool:
     if not str.Contains(t, "."):
@@ -31,65 +33,276 @@ func api_pub_on(p &: LoApiProj): bool:
     ret os.IsDir(pth.PathJoin(p.dir, "public"))
 end
 
-func api_pub_path(key: str): str:
-    if str.StartsWith(key, "rpc:"):
-        ret ""
-    end
-    mut path := key
-    sp := str.IndexOf(key, " ")
-    if sp > 0:
-        if not str.Equals(str.Upper(str.Trim(str.Substr(key, 0, sp))), "GET"):
-            ret ""
-        end
-        path = str.Trim(str.Substr(key, sp + 1, key.Len() - sp - 1))
-    end
-    mut out := ""
+func api_pub_parts(path: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
     each part in str.Split(path, "/"):
-        if part.Len() == 0:
-            continue
+        if part.Len() > 0:
+            out.Push(part)
         end
-        if str.StartsWith(part, ":") or str.StartsWith(part, "[") or str.Contains(part, "*"):
-            ret ""
-        end
-        out += "/" + part
     end
     ret out
 end
 
+func api_pub_wild(part: str): bool:
+    ret str.StartsWith(part, ":") or str.StartsWith(part, "*")
+end
+
+func api_pub_same(a: str, b: str): bool:
+    if a.Len() != b.Len():
+        ret false
+    end
+    repeat a.Len() in i:
+        x := byte_at(a, i)
+        y := byte_at(b, i)
+        if (x >= 65 and x <= 90 ? x + 32 : x) != (y >= 65 and y <= 90 ? y + 32 : y):
+            ret false
+        end
+    end
+    ret true
+end
+
+func api_pub_seg(part: str, last: bool, opt &: bool): str:
+    mut s := part
+    opt = false
+    if str.StartsWith(s, "([") and str.EndsWith(s, "])"):
+        opt = true
+        s = str.Substr(s, 1, s.Len() - 2)
+    end
+    if str.StartsWith(s, "[") and str.EndsWith(s, "]"):
+        inner := str.Substr(s, 1, s.Len() - 2)
+        s = str.StartsWith(inner, "...") ? "*" + str.Substr(inner, 3, inner.Len() - 3) : ":" + inner
+    else api_pub_wild(s) and str.EndsWith(s, "?"):
+        opt = true
+        s = str.Substr(s, 0, s.Len() - 1)
+    end
+    if str.Equals(s, "*"):
+        ret last ? s : ""
+    end
+    if api_pub_wild(s):
+        fits := last or str.StartsWith(s, ":")
+        ret fits and lo_pg_name_ok(str.Substr(s, 1, s.Len() - 1)) ? s : ""
+    end
+    each bad in ["*", ":", "\\"]:
+        if str.Contains(s, bad):
+            ret ""
+        end
+    end
+    if str.StartsWith(s, "[") or str.Equals(s, ".") or str.Equals(s, ".."):
+        ret ""
+    end
+    ret s
+end
+
+func api_pub_forms(key: str, out &: Vector<str>): bool:
+    if str.Equals(key, "*"):
+        out.Push("")
+        ret true
+    end
+    if str.StartsWith(key, "rpc:"):
+        ret true
+    end
+    mut path := key
+    sp := str.IndexOf(key, " ")
+    if sp > 0 and not str.StartsWith(key, "/"):
+        if not str.Equals(str.Upper(str.Trim(str.Substr(key, 0, sp))), "GET"):
+            ret true
+        end
+        path = str.Trim(str.Substr(key, sp + 1, key.Len() - sp - 1))
+    end
+    parts := api_pub_parts(path)
+    out.Push("")
+    repeat parts.Len() in i:
+        mut opt := false
+        seg := api_pub_seg(parts.Get(i), i == parts.Len() - 1, opt)
+        if seg.Len() == 0 or out.Len() > 64:
+            out.Clear()
+            ret false
+        end
+        repeat out.Len() in j:
+            if opt:
+                out.Push(out.Get(j))
+            end
+            out.Set(j, out.Get(j) + "/" + seg)
+        end
+    end
+    ret true
+end
+
+func api_pub_over(form: str, path: str): bool:
+    want := api_pub_parts(form)
+    have := api_pub_parts(path)
+    if want.Len() > have.Len():
+        ret false
+    end
+    repeat want.Len() in i:
+        if not api_pub_wild(want.Get(i)) and not api_pub_same(want.Get(i), have.Get(i)):
+            ret false
+        end
+    end
+    ret true
+end
+
+func api_pub_rank(key: str, path: str): int:
+    if str.Equals(key, "*"):
+        ret 0
+    end
+    mut forms := Vector {} as Vector<str>
+    defer forms.Free()
+    if not api_pub_forms(key, forms):
+        ret -1
+    end
+    mut best := -1
+    each form in forms:
+        if api_pub_over(form, path):
+            mut rank := str.StartsWith(key, "/") or not str.Contains(key, " ") ? 1 : 2
+            each part in api_pub_parts(form):
+                rank += 1000 + (str.StartsWith(part, "*") ? 0 : (str.StartsWith(part, ":") ? 2 : 4))
+            end
+            best = rank > best ? rank : best
+        end
+    end
+    ret best
+end
+
+func api_pub_meet(a: str, b: str, out &: str): bool:
+    x := api_pub_parts(a)
+    y := api_pub_parts(b)
+    mut path := ""
+    repeat (x.Len() > y.Len() ? x.Len() : y.Len()) in i:
+        if i >= x.Len():
+            path += "/" + y.Get(i)
+        else i >= y.Len():
+            path += "/" + x.Get(i)
+        else str.StartsWith(
+            x.Get(i), "*"
+        ) or (api_pub_wild(x.Get(i)) and not api_pub_wild(y.Get(i))):
+            path += "/" + y.Get(i)
+        else api_pub_wild(y.Get(i)) or api_pub_same(x.Get(i), y.Get(i)):
+            path += "/" + x.Get(i)
+        else:
+            ret false
+        end
+    end
+    out = path
+    ret true
+end
+
+func api_pub_add(areas &: Vector<str>, path: str):
+    each have in areas:
+        if api_pub_over(have, path) and api_pub_over(path, have):
+            ret
+        end
+    end
+    areas.Push(path)
+end
+
+func api_pub_find(dir: str, parts &: Vector<str>, i: int): bool:
+    if i >= parts.Len():
+        ret true
+    end
+    if not os.IsDir(dir):
+        ret false
+    end
+    each name in os.ListDir(dir):
+        seen := not str.StartsWith(name, ".") or str.Equals(name, ".well-known")
+        if seen and (api_pub_wild(parts.Get(i)) or api_pub_same(parts.Get(i), name)):
+            if api_pub_find(pth.PathJoin(dir, name), parts, i + 1):
+                ret true
+            end
+        end
+    end
+    ret false
+end
+
 func api_pub_there(p &: LoApiProj, path: str): bool:
-    ret path.Len() > 0 and os.Exists(pth.PathJoin(p.dir, "public" + path))
+    mut parts := api_pub_parts(path)
+    defer parts.Free()
+    ret api_pub_find(pth.PathJoin(p.dir, "public"), parts, 0)
 end
 
 func api_pub_call(path: str): LoApiCall:
+    parts := api_pub_parts(path)
+    open := parts.Len() > 0 and str.StartsWith(parts.Get(parts.Len() - 1), "*")
     ret LoApiCall {
         method = "GET",
         path = path.Len() > 0 ? path : "/",
-        shown = path + "/*",
+        shown = open ? path : path + "/*",
         output = "public/"
     }
+end
+
+func api_pub_err(p &: LoApiProj, k: int, help: str, msg: str):
+    api_err(
+        p,
+        api_toml_path(p),
+        p.mw_lines.Get(k),
+        1,
+        help,
+        co.Format1(msg, co.ArgStr(p.mw_keys.Get(k)))
+    )
+end
+
+func api_pub_areas(p &: LoApiProj, used &: Vector<bool>): Vector<str>:
+    mut areas := Vector {} as Vector<str>
+    areas.Push("")
+    repeat p.mw_keys.Len() in k:
+        mut forms := Vector {} as Vector<str>
+        defer forms.Free()
+        if not api_pub_forms(p.mw_keys.Get(k), forms):
+            used.Set(k, true)
+            api_pub_err(
+                p,
+                k,
+                i18.Tr(
+                    "write each part as a name, :name or [name]; only the last part may be *name or [...name]"
+                ),
+                i18.Tr("E374: '%s' in [middleware] cannot guard the files of public/")
+            )
+        end
+        each form in forms:
+            api_pub_add(areas, form)
+            if api_pub_there(p, form):
+                used.Set(k, true)
+            end
+        end
+        mut i := 1
+        until i < areas.Len() and areas.Len() <= 256:
+            repeat i in j:
+                mut both := ""
+                if api_pub_meet(areas.Get(i), areas.Get(j), both):
+                    api_pub_add(areas, both)
+                end
+            end
+            i++
+        end
+        if areas.Len() > 256:
+            api_pub_err(
+                p,
+                k,
+                i18.Tr("use fewer patterns, or start them with a plain name"),
+                i18.Tr(
+                    "E374: '%s' in [middleware] overlaps the other patterns in too many ways to guard public/"
+                )
+            )
+            ret areas
+        end
+    end
+    ret areas
 end
 
 func api_pub_chains(p &: LoApiProj, used &: Vector<bool>):
     if not api_pub_on(p):
         ret
     end
-    mut seen := Vector {} as Vector<str>
-    defer seen.Free()
     mut aside := Vector {} as Vector<bool>
     defer aside.Free()
-    seen.Push("")
-    repeat p.mw_keys.Len() in k:
+    repeat p.mw_keys.Len():
         aside.Push(false)
-        path := api_pub_path(p.mw_keys.Get(k))
-        if path.Len() > 0 and not api_has(seen, path):
-            seen.Push(path)
-        end
-        if str.Equals(p.mw_keys.Get(k), "*") or api_pub_there(p, path):
-            used.Set(k, true)
-        end
     end
-    each s in seen:
-        mut c := api_pub_call(s)
+    mut areas := api_pub_areas(p, used)
+    defer areas.Free()
+    each path in areas:
+        mut c := api_pub_call(path)
         c.chain = api_chain_of(p, c, aside)
         p.pub_calls.Push(c)
     end
@@ -122,10 +335,16 @@ func api_pub_mount(p &: LoApiProj): str:
     if api_pub_guarded(p):
         repeat p.pub_calls.Len() in i:
             n := str.FromInt((p.calls.Len() + i) as i64)
-            text += "    api.RoutePublic(" + api_q(p.pub_calls.Get(i).path) + ", __api_w_" + n + ")\n"
+            text += "    api.RoutePublic(" + api_q(
+                p.pub_calls.Get(i).path
+            ) + ", __api_w_" + n + ")\n"
         end
     end
     ret text
+end
+
+func api_pub_check(p &: LoApiProj): str:
+    ret api_pub_on(p) ? "    _public := api.CheckPublic()\n" : ""
 end
 
 func api_pub_rows(p &: LoApiProj, rows &: Vector<LoApiCall>):

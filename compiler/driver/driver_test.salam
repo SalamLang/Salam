@@ -1432,6 +1432,16 @@ func stop_child(ch &: process.Child, gentle: bool):
     drain_child(ch)
 end
 
+func pipe_text(raw: str): str:
+    if SALAM_OS_WINDOWS:
+        text := str.Replace(raw, "\r\n", "\n")
+        mem.Free(raw as void*)
+        ret text
+    else:
+        ret raw
+    end
+end
+
 func run_child(c: process.Command, text: str, timeout_ms: int, gentle: bool): process.RunResult:
     mut cmd := c
     cmd.stdin_mode = 1
@@ -1499,8 +1509,8 @@ func run_child(c: process.Command, text: str, timeout_ms: int, gentle: bool): pr
     status.timed_out = cut
     out_n := ch.out_buf.len
     err_n := ch.err_buf.len
-    out := fdio.Take(ch.out_buf, out_n)
-    err := fdio.Take(ch.err_buf, err_n)
+    out := pipe_text(fdio.Take(ch.out_buf, out_n))
+    err := pipe_text(fdio.Take(ch.err_buf, err_n))
     ch.Close()
     ret process.RunResult {
         started = true, status = status, stdout = out, stderr = err, timed_out = cut
@@ -1590,11 +1600,7 @@ func begun_in_line(format: str, line: str, name: str): bool:
     if str.Equals(format, "teamcity"):
         ret str.Contains(line, "##teamcity[testStarted name='" + tc_value(name) + "'")
     end
-    mut text := line
-    if str.EndsWith(text, "\r"):
-        text = str.Substr(text, 0, str.Len(text) - 1)
-    end
-    ret marker_in_line(text, "=== RUN   " + name)
+    ret marker_in_line(line, "=== RUN   " + name)
 end
 
 func crashed_test(tf: TestFile, format: str, out: str): str:
@@ -2272,7 +2278,19 @@ func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
     mut updated := Vector {} as Vector<str>
     defer updated.Free()
     mut cur := ex
-    if opt.test_update and has_out_items(ex):
+    mut want := expected_exit(ex)
+    exit_text := str.Trim(sidecar_text(path, ".exit"))
+    if want < 0 and str.Len(exit_text) > 0:
+        want = parse_int_text(exit_text)
+    end
+    mut ended_well := res.started and not res.timed_out
+    if want >= 0:
+        ended_well = ended_well and not res.status.signaled and res.status.code == want
+    else not golden_on:
+        ended_well = ended_well and not status_failed(res.status)
+    end
+    update := opt.test_update and ended_well
+    if update and has_out_items(ex):
         old_text := os.ReadFile(path)
         new_text := expect_rewrite(old_text, res.stdout)
         if not str.Equals(old_text, new_text):
@@ -2290,7 +2308,7 @@ func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
         want_out := golden_norm(os.ReadFile(golden))
         got_out := golden_norm(res.stdout)
         if not str.Equals(want_out, got_out):
-            if opt.test_update:
+            if update:
                 _wg := io.WriteFile(golden, str.Len(got_out) > 0 ? got_out + "\n" : "")
                 updated.Push(golden)
             else:
@@ -2306,7 +2324,7 @@ func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
         want_err := golden_norm(os.ReadFile(err_file))
         got_err := golden_norm(res.stderr)
         if not str.Equals(want_err, got_err):
-            if opt.test_update:
+            if update:
                 _we := io.WriteFile(err_file, str.Len(got_err) > 0 ? got_err + "\n" : "")
                 updated.Push(err_file)
             else:
@@ -2315,11 +2333,6 @@ func run_script_file(opt &: Dr, path: str, ex: Expectations): int:
                     first_difference(want_err, got_err) + "\n"
             end
         end
-    end
-    mut want := expected_exit(cur)
-    exit_text := str.Trim(sidecar_text(path, ".exit"))
-    if want < 0 and str.Len(exit_text) > 0:
-        want = parse_int_text(exit_text)
     end
     mut reason := ""
     if res.timed_out:

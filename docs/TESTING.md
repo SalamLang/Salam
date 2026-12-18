@@ -1,5 +1,7 @@
 # Testing Salam programs
 
+Most of this page needs a release newer than 0.7.6 (`salam version` prints yours).
+
 `salam test` discovers and runs test files. It needs no configuration: point it
 at a directory (the default is the current one) and it walks it recursively.
 
@@ -141,7 +143,7 @@ end
   `salam build`, `salam run`, `salam check` or the editor. Helpers that only
   tests call are not reported either. The same goes for `setup` and
   `teardown` (Persian `آماده سازی`, `پاک سازی`) with no parameters and no
-  result.
+  result, when the program has at least one test or benchmark.
 - `main` never calls the tests, so the native and C backends leave them, and
   code that only they reach, out of the executable.
 - `salam test app.salam` runs them: it compiles a copy of the file in which
@@ -225,9 +227,11 @@ FAIL drift/lines.salam: 1 check(s) failed (40.2ms)
 `salam test --update` rewrites what the program produced into the golden files
 instead of failing: every `.out` and `.err` file that differs, and the
 `// EXPECT:` lines of a program that has them, one line of output per comment,
-in the place of the old ones. Each file it changes is listed with `updated`.
-Unit test processes run with `SALAM_TEST_UPDATE=1` in their environment, so a
-test can rewrite its own golden files. Read the diff before you commit it.
+in the place of the old ones. A program that times out or ends with the wrong
+exit code is not updated, because its output may be cut short. Each file that
+changes is listed with `updated`. Unit test processes run with
+`SALAM_TEST_UPDATE=1` in their environment, so a test can rewrite its own golden
+files. Read the diff before you commit it.
 
 ## Options
 

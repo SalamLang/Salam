@@ -54,6 +54,7 @@ unset DEMO_DATABASE_URL
 [ -f env.db ] && echo "env.db exists"
 run migrate sideways
 run migrate status --database=mysql://u@h/db
+run migrate status --database=mysql://u:hidden@h/db
 run check .
 rm -f migrations/001_users.down.sql
 run migrate up

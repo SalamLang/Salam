@@ -26,6 +26,8 @@ include co "../sal_core.salam"
 include src "../source.salam"
 include lo "../sal_layout/sal_layout.salam"
 
+const K_MIG_TARGET := "SALAM_MIGRATE_TARGET"
+
 struct MigStep:
     pub version: int = 0
     pub name: str = ""
@@ -146,6 +148,34 @@ func mig_url(opt &: Dr, dir: str, var_name &: str): str:
     ret lo.ApiConfigDefault(dir, "database_url")
 end
 
+func mig_shown(url: str): str:
+    word := str.IndexOf(url, "password=")
+    if word >= 0:
+        ret str.Substr(url, 0, word + 9) + "***"
+    end
+    scheme := str.IndexOf(url, "://")
+    if scheme < 0:
+        ret url.Copy()
+    end
+    start := scheme + 3
+    mut colon := -1
+    mut at_i := -1
+    mut i := start
+    until i < url.Len():
+        c := byte_at(url, i)
+        if c == 64:
+            at_i = i
+        else c == 58 and colon < 0:
+            colon = i
+        end
+        i++
+    end
+    if at_i < 0 or colon < 0 or colon > at_i:
+        ret url.Copy()
+    end
+    ret str.Substr(url, 0, colon + 1) + "***" + str.Substr(url, at_i, url.Len() - at_i)
+end
+
 func mig_kind(url: str, dir: str, target &: str): str:
     if str.StartsWith(url, "postgres://") or str.StartsWith(url, "postgresql://"):
         target = url
@@ -168,9 +198,9 @@ func mig_kind(url: str, dir: str, target &: str): str:
     ret "sqlite"
 end
 
-func mig_program(kind: str, target: str, action: str, steps: Vector<MigStep>): str:
-    mut t := "import db\nimport db." + kind + "\nimport str\n\nfunc main:\n"
-    t += "    d := " + kind + ".Open(" + mig_q(target) + ")\n"
+func mig_program(kind: str, action: str, steps: Vector<MigStep>): str:
+    mut t := "import db\nimport db." + kind + "\nimport os\nimport str\n\nfunc main:\n"
+    t += "    d := " + kind + ".Open(os.Env(" + mig_q(K_MIG_TARGET) + "))\n"
     t += "    if not " + kind + ".Ok(d):\n        println \"O\"\n        ret 2\n    end\n"
     t += "    c := " + kind + ".Conn(d)\n    mut m := db.NewMigrator()\n"
     each s in steps:
@@ -299,7 +329,7 @@ pub func Migrate(opt &: Dr): int:
     if kind.Len() == 0:
         ret mig_err(co.Format1(
             i18.Tr("salam migrate: '%s' is not a database address salam migrate knows; use sqlite:FILE or postgres://..."),
-            co.ArgStr(url)
+            co.ArgStr(mig_shown(url))
         ))
     end
     if steps.Len() == 0 and not str.Equals(action, "down"):
@@ -307,7 +337,7 @@ pub func Migrate(opt &: Dr): int:
         ret 0
     end
     vpath := test_temp(".salam")
-    src.SetOverlay(vpath, mig_program(kind, target, action, steps))
+    src.SetOverlay(vpath, mig_program(kind, action, steps))
     exe := test_temp(SALAM_OS_WINDOWS ? ".exe" : "")
     defer mem.Free(exe as void*)
     mut child := opt
@@ -326,13 +356,14 @@ pub func Migrate(opt &: Dr): int:
     end
     built := child.exe_path.Len() > 0 ? child.exe_path : exe
     mut cmd := process.NewCommand(built)
+    cmd.Env(K_MIG_TARGET, target)
     r := process.RunCommand(cmd, "", -1)
     cmd.Free()
     _rm := os.Remove(built)
     if not r.started:
         ret mig_err(i18.Tr("salam migrate: the migration program did not build"))
     end
-    rc := mig_report(action, r.stdout, steps, url)
+    rc := mig_report(action, r.stdout, steps, mig_shown(url))
     if rc == 0 and (r.status.signaled or r.status.code != 0):
         io.EPrint(r.stderr)
         ret 1

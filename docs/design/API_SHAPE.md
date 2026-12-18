@@ -1658,7 +1658,9 @@ api.CallRpc(method: str, params: str, lang: str): api.CallResult
     small program that imports `db` and `db.sqlite` or `db.postgres`, holds
     the SQL of each step, and calls `db.AddMigration`, `db.IsApplied`,
     `db.MigrateUp` and `db.Rollback`. It builds and runs that program once
-    and prints its report in the language of the command line. sqlite
+    and prints its report in the language of the command line. The database
+    address is passed to it in the environment (`SALAM_MIGRATE_TARGET`), never
+    written into the program, and a password in it is shown as `***`. sqlite
     needs `libsqlite3` where it is built, as any program using `db.sqlite`.
   - A step numbered below the last applied one is reported as skipped, as
     `db.MigrateUp` skips it. A down without its `.down.sql` file is refused.

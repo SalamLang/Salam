@@ -114,7 +114,7 @@ expect 2 "no test function contains line 1 " -- mix_test.salam:1
 expect 1 '"event":"pass","file":"mix_test.salam","test":"test_last"' \
     '"test":"test_crash","line":22,"message":"ints differ: got 3 want 4","details":"mix_test.salam:23: ints differ: got 3 want 4\nsalam panic: Vector.pop: empty' \
     '"event":"skip","file":"mix_test.salam","test":"test_skipped","reason":"not today"' \
-    '"tests":9,"failed":4,"skipped":1}' '!##teamcity' -- mix_test.salam --format=json
+    '"tests":9,"failed":4,"skipped":1,"errors":0}' '!##teamcity' -- mix_test.salam --format=json
 expect 1 '<testsuites name="salam test" tests="9" failures="4"' '<skipped message="not today"' \
     '</testsuites>' '!##teamcity' -- mix_test.salam --format=junit
 
@@ -231,6 +231,51 @@ tr -d '\r' <gold/three.out | grep -qx hello || {
 expect 0 "ok   gold/three.salam" -- gold/three.salam
 printf '4\n' >gold/three.exit
 expect 1 "exit code 3, want 4" -- gold/three.salam
+
+mkdir inc inc/lib
+printf 'import testing\n\npub func test_hidden():\n    testing.AssertEqInt(1, 2)\nend\n\npub func One(): int:\n    ret 1\nend\n' >inc/lib/h.salam
+printf 'import testing\n\ninclude h "lib/h.salam"\n\nfunc test_one():\n    testing.AssertEqInt(h.One(), 1)\nend\n' >inc/a_test.salam
+hidden="inc/lib/h.salam:3: 'test_hidden' is not run from inc/a_test.salam; run it with: salam test inc/lib/h.salam"
+expect 0 "$hidden" "PASS: 1 tests in 1 files" -- inc/a_test.salam
+expect 0 "$hidden" '"errors":0}' -- inc/a_test.salam --format=json
+expect 1 "inc/lib/h.salam:4: ints differ: got 1 want 2" "!is not run from" -- inc/a_test.salam inc/lib/h.salam
+expect 1 '"event":"error","message":"no test matches --run=typo"' '"errors":1}' -- inc/a_test.salam --format=json --run=typo
+
+mkdir kid
+printf 'import testing\n\nfunc main:\n    testing.AssertEq(1, 2)\nend\n' >kid/kid.salam
+# shellcheck disable=SC2086
+$runner "$salam" build kid/kid.salam --output=kid/kid.exe >out.txt 2>&1 || sed 's/^/    /' out.txt
+cat >kid/parent_test.salam <<'EOT'
+import os.process
+
+func main:
+    mut cmd := process.NewCommand("kid/kid.exe")
+    r := process.RunCommand(cmd, "", 60000)
+    cmd.Free()
+    println "the child said:", r.stderr.Trim()
+end
+EOT
+cat >kid/both_test.salam <<'EOT'
+import os.process
+import testing
+
+func main:
+    testing.AssertEq(5, 6)
+    mut cmd := process.NewCommand("kid/kid.exe")
+    r := process.RunCommand(cmd, "", 60000)
+    cmd.Free()
+    println "the child said:", r.stderr.Trim()
+end
+EOT
+# The interpreters cannot start a process on Windows, so only the compiled
+# program is checked there.
+backends="native vm"
+case "$(uname -s)$runner" in MINGW* | MSYS* | CYGWIN* | *wine*) backends=native ;; esac
+for backend in $backends; do
+    expect 0 "the child said: FAIL: values differ: got 1 want 2" -- kid/parent_test.salam --verbose "--backend=$backend"
+    expect 1 "the child said: FAIL: values differ: got 1 want 2" "an assertion failed" \
+        -- kid/both_test.salam --verbose "--backend=$backend"
+done
 
 echo "salam test on this host: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

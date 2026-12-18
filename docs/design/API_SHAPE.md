@@ -1708,6 +1708,8 @@ api.DocRoute<In, Out>(d &: swagger.Doc, method: str, pattern: str, required: str
 api.UseRouter(r: router.Router)
 api.Call(method: str, path: str, body: str, lang: str): api.CallResult
 api.CallRpc(method: str, params: str, lang: str): api.CallResult
+api.CallWith(method: str, path: str, body: str, lang: str, headers: Vector<str>): api.CallResult
+api.CallRpcWith(method: str, params: str, lang: str, headers: Vector<str>): api.CallResult
 ```
 
 - An rpc wrapper is the HTTP wrapper with `api.BeginRpc(ctx, "Svc.Method")`

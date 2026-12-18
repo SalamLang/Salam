@@ -1,0 +1,214 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import device.speech
+import env
+import gui.device
+import mem
+import os
+import str
+import sync
+import thread
+
+mut log := ""
+mut hooks := ""
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func socket(domain: int, kind: int, protocol: int): int
+        func bind(fd: int, addr: void*, size: u32): int
+        func listen(fd: int, backlog: int): int
+        func accept(fd: int, addr: void*, size: void*): int
+        func read(fd: int, buf: void*, n: usize): isize
+        func write(fd: int, buf: void*, n: usize): isize
+        func close(fd: int): int
+    end
+
+    mut server := -1
+    mut number := 0
+
+    func reply(fd: int, text: str):
+        out := text.Replace("\n", "\r\n")
+        _n := write(fd, out as void*, out.Len() as usize)
+    end
+
+    func event(code: str, name: str): str:
+        id := str.FromInt(number as i64)
+        ret code + "-" + id + "\n" + code + "-9\n" + code + " " + name + "\n"
+    end
+
+    func spoken(fd: int, text: str): bool:
+        number++
+        id := str.FromInt(number as i64)
+        mut out := "225-" + id + "\n225 OK MESSAGE QUEUED\n" + event("701", "BEGIN")
+        if text.StartsWith("short"):
+            out += event("702", "END")
+        else text.StartsWith("cut"):
+            out += event("703", "CANCELED")
+        end
+        reply(fd, out)
+        ret not text.StartsWith("bye")
+    end
+
+    func answer(fd: int, line: str):
+        if line == "LIST SYNTHESIS_VOICES":
+            reply(fd, "249-Persian\tfa\tnone\n249-Persian+Adam\tfa\tAdam\n249-English (America)\ten-US\tnone\n249 OK VOICE LIST SENT\n")
+        else line.StartsWith("LIST SYNTHESIS_VOICES en-US"):
+            reply(fd, "249-English (America)\ten-US\tnone\n249 OK VOICE LIST SENT\n")
+        else line.StartsWith("LIST"):
+            reply(fd, "249 OK VOICE LIST SENT\n")
+        else line == "SPEAK":
+            reply(fd, "230 OK RECEIVING DATA\n")
+        else line == "PAUSE SELF":
+            reply(fd, "211 OK PAUSED\n" + event("702", "END"))
+        else line == "RESUME SELF":
+            reply(fd, "212 OK RESUMED\n" + event("702", "END") + event("705", "RESUMED") + event("702", "END"))
+        else line == "CANCEL SELF":
+            reply(fd, event("703", "CANCELED") + "213 OK CANCELED\n")
+        else:
+            reply(fd, "208 OK SET\n")
+        end
+    end
+
+    func serve(fd: int):
+        buf := mem.Allocate(1 as u64) as u8*
+        defer mem.Free(buf as void*)
+        mut line := StringBuilder {}
+        defer str.BufFree(line)
+        mut text := ""
+        mut body := false
+        until read(fd, buf as void*, 1 as usize) == (1 as isize):
+            c := buf[0] as int
+            if c != 10:
+                if c != 13:
+                    str.BufAppendChar(line, c)
+                end
+                continue
+            end
+            l := str.BufStr(line)
+            str.BufReset(line)
+            log += l + "|"
+            if not body:
+                body = l == "SPEAK"
+                text = ""
+                answer(fd, l)
+            else l == ".":
+                body = false
+                if not spoken(fd, text):
+                    ret
+                end
+            else:
+                text += l
+            end
+        end
+    end
+
+    func work(_arg: void*):
+        until true:
+            fd := accept(server, null, null)
+            if fd < 0:
+                break
+            end
+            serve(fd)
+            close(fd)
+        end
+    end
+
+    func start(path: str): bool:
+        addr := mem.AllocateZeroed(110 as u64) as u8*
+        defer mem.Free(addr as void*)
+        addr[0] = 1 as u8
+        repeat path.Len() in i:
+            addr[2 + i] = path[i] as u8
+        end
+        server = socket(1, 1, 0)
+        if bind(server, addr as void*, (path.Len() + 3) as u32) != 0 or listen(server, 4) != 0:
+            ret false
+        end
+        ret thread.Valid(thread.SpawnStack(work, null, 0 as u64))
+    end
+
+    func settle(want: int):
+        end_at := sync.NowMs() + (5000 as i64)
+        until hooks.Len() < want and sync.NowMs() < end_at:
+            if device.WatchReady():
+                device.Notify()
+            end
+            sync.SleepMs(2)
+        end
+    end
+
+    func say(text: str, o: speech.Options): str:
+        log = ""
+        hooks = ""
+        ret speech.Speak(text, o) ? "ok" : "refused"
+    end
+
+    func show(name: str):
+        println name, "hooks [" + hooks + "]", speech.SpeakState() == speech.State.Idle, speech.SpeakState() == speech.State.Failed, device.WatchInterval()
+        println "  " + log
+    end
+
+    func run():
+        path := os.TempDir() + "/salam-speech-" + str.FromInt(sync.NowMs()) + ".sock"
+        if not start(path):
+            println "no server"
+            ret
+        end
+        _e := env.Set("SPEECHD_ADDRESS", "unix_socket:" + path)
+        speech.OnSpoken((ok: bool): hooks += ok ? "+" : "-" end)
+        println "supported", speech.IsSupported(), speech.CanListen()
+        each v in speech.Voices():
+            println "  voice", v.name, v.language
+        end
+        println "persian", speech.VoicesFor("fa-IR").Len()
+        println say("short\n.dot\r\nend", speech.Options { language = "fa_IR", voice = "Persian", rate = 2.3, pitch = 0.5, volume = 0.5 })
+        settle(1)
+        show("finished")
+        println say("short", speech.Options { language = "en-US", rate = 0.2 })
+        settle(1)
+        show("new connection")
+        println say("long", speech.Options { language = "en-US" })
+        println "pause", speech.PauseSpeaking(), speech.PauseSpeaking(), speech.SpeakState() == speech.State.Paused, speech.IsSpeaking()
+        println "resume", speech.ResumeSpeaking(), speech.ResumeSpeaking()
+        settle(1)
+        show("resumed")
+        println say("long", speech.Options { language = "en-US" })
+        println "pause", speech.PauseSpeaking()
+        println "replace", speech.Speak("short", speech.Options { language = "en-US" })
+        settle(1)
+        show("replaced")
+        println say("long", speech.Options { language = "en-US" })
+        speech.StopSpeaking()
+        device.Notify()
+        show("stopped")
+        println say("cut", speech.Options { language = "en-US" })
+        settle(1)
+        show("cut off")
+        println say("bye", speech.Options { language = "en-US" })
+        settle(1)
+        show("server gone")
+        println say("short", speech.Options {})
+        settle(1)
+        show("back again")
+        _r := os.Remove(path)
+    end
+else:
+    func run():
+        println "linux only"
+    end
+end
+
+func main:
+    run()
+end

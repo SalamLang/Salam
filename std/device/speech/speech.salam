@@ -1,0 +1,315 @@
+@en "speech"
+@fa "گفتار"
+package speech
+
+import gui.device
+
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+mut _listening := false
+mut _spoken_hook := (_ok: bool): ret end
+mut _spoken_hook_set := false
+mut _spoken_seen := 0
+mut _broken_seen := 0
+mut _text_hook := (_t: str, _done: bool): ret end
+mut _text_hook_set := false
+mut _partial := false
+mut _ear := 0
+mut _last := ""
+
+@en "State"
+@fa "وضعیت"
+pub enum State:
+    @en "Idle"
+    @fa "بیکار"
+    Idle, @en "Waiting"
+    @fa "منتظر"
+    Waiting, @en "Ready"
+    @fa "آماده"
+    Ready, @en "Denied"
+    @fa "رد شده"
+    Denied, @en "Failed"
+    @fa "ناموفق"
+    Failed, @en "Paused"
+    @fa "مکث کرده"
+    Paused
+end
+
+@en "Voice"
+@fa "گوینده"
+pub struct Voice:
+    @en "id"
+    @fa "شناسه"
+    pub id: str = ""
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "language"
+    @fa "زبان"
+    pub language: str = ""
+end
+
+@en "Options"
+@fa "گزینه‌ها"
+pub struct Options:
+    @en "language"
+    @fa "زبان"
+    pub language: str = ""
+    @en "voice"
+    @fa "گوینده"
+    pub voice: str = ""
+    @en "rate"
+    @fa "تندی"
+    pub rate: f64 = 1.0
+    @en "pitch"
+    @fa "زیری"
+    pub pitch: f64 = 1.0
+    @en "volume"
+    @fa "بلندی"
+    pub volume: f64 = 1.0
+end
+
+func _state(n: int): State:
+    ret match n:
+        1: State.Waiting end
+        2: State.Ready end
+        3: State.Denied end
+        4: State.Failed end
+        5: State.Paused end
+        else: State.Idle end
+    end
+end
+
+func _clamp(v: f64, low: f64, high: f64): f64:
+    if v < low:
+        ret low
+    end
+    ret v > high ? high : v
+end
+
+func _tag(language: str): str:
+    ret str.ToLower(str.Trim(language)).Replace("_", "-")
+end
+
+func _base(tag: str): str:
+    at := tag.IndexOf("-")
+    ret at < 0 ? tag : tag.Substr(0, at)
+end
+
+func _heard(text: str, final: bool):
+    if text.Len() == 0 or (not final and not _partial):
+        ret
+    end
+    _last = text
+    if _text_hook_set:
+        _text_hook(text, final)
+    end
+end
+
+func _on_host():
+    _t := _os_tick()
+    done := _os_spoken()
+    broken := _os_broken()
+    if done != _spoken_seen or broken != _broken_seen:
+        ok := done != _spoken_seen
+        _spoken_seen = done
+        _broken_seen = broken
+        if _spoken_hook_set:
+            _spoken_hook(ok)
+        end
+    end
+    ear := _ear
+    each line in _os_transcripts().Split("\x1e"):
+        if line.Len() > 1 and ear == _ear:
+            _heard(line.Substr(1, line.Len() - 1), line.StartsWith("1"))
+        end
+    end
+end
+
+func _listen():
+    if _listening:
+        ret
+    end
+    _listening = true
+    device.Listen((): _on_host() end)
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می‌شود"
+pub func IsSupported(): bool:
+    ret _os_can_speak()
+end
+
+@en "Speak"
+@fa "گفتن"
+pub func Speak(text: str, options: Options): bool:
+    if str.Trim(text).Len() == 0 or not _os_can_speak():
+        ret false
+    end
+    _listen()
+    ok := _os_speak(text, Options {
+        language = str.Trim(options.language).Replace("_", "-"),
+        voice = options.voice,
+        rate = _clamp(options.rate, 0.1, 10.0),
+        pitch = _clamp(options.pitch, 0.0, 2.0),
+        volume = _clamp(options.volume, 0.0, 1.0)
+    })
+    _spoken_seen = _os_spoken()
+    _broken_seen = _os_broken()
+    ret ok
+end
+
+@en "StopSpeaking"
+@fa "توقف گفتن"
+pub func StopSpeaking():
+    _s := _os_speak_stop()
+    _spoken_seen = _os_spoken()
+    _broken_seen = _os_broken()
+end
+
+@en "PauseSpeaking"
+@fa "مکث گفتن"
+pub func PauseSpeaking(): bool:
+    ret _os_speak_pause()
+end
+
+@en "ResumeSpeaking"
+@fa "ادامه گفتن"
+pub func ResumeSpeaking(): bool:
+    ret _os_speak_resume()
+end
+
+@en "SpeakState"
+@fa "وضعیت گفتن"
+pub func SpeakState(): State:
+    ret _state(_os_speak_state())
+end
+
+@en "IsSpeaking"
+@fa "مشغول گفتن"
+pub func IsSpeaking(): bool:
+    n := _os_speak_state()
+    ret n == 1 or n == 2
+end
+
+@en "OnSpoken"
+@fa "هنگام اتمام گفتن"
+pub func OnSpoken(hook: func (bool)):
+    _spoken_hook = hook
+    _spoken_hook_set = true
+    _listen()
+end
+
+@en "MatchesLanguage"
+@fa "همخوانی زبان"
+pub func MatchesLanguage(language: str, wanted: str): bool:
+    a := _tag(language)
+    b := _tag(wanted)
+    if b.Len() == 0 or a == b:
+        ret true
+    end
+    if a.Len() == 0 or _base(a) != _base(b):
+        ret false
+    end
+    ret _base(a) == a or _base(b) == b
+end
+
+@en "Voices"
+@fa "گویندگان"
+pub func Voices(): Vector<Voice>:
+    mut out := Vector {} as Vector<Voice>
+    each line in _os_voices().Split("\x1e"):
+        f := line.Split("\x1f")
+        if f.Len() >= 3 and f.Get(0).Len() > 0:
+            out.Push(Voice { id = f.Get(0), name = f.Get(1), language = f.Get(2) })
+        end
+    end
+    ret out
+end
+
+@en "VoicesFor"
+@fa "گویندگان زبان"
+pub func VoicesFor(language: str): Vector<Voice>:
+    mut out := Vector {} as Vector<Voice>
+    each v in Voices():
+        if MatchesLanguage(v.language, language):
+            out.Push(v)
+        end
+    end
+    ret out
+end
+
+@en "CanListen"
+@fa "توان شنیدن"
+pub func CanListen(): bool:
+    ret _os_can_listen()
+end
+
+@en "StartListening"
+@fa "شروع شنیدن"
+pub func StartListening(language: str, partial: bool): bool:
+    _ear++
+    _partial = partial
+    _last = ""
+    if not _os_can_listen():
+        ret false
+    end
+    _listen()
+    ret _os_listen_start(str.Trim(language).Replace("_", "-"))
+end
+
+@en "StopListening"
+@fa "توقف شنیدن"
+pub func StopListening():
+    _s := _os_listen_stop()
+end
+
+@en "CancelListening"
+@fa "لغو شنیدن"
+pub func CancelListening():
+    _ear++
+    _s := _os_listen_cancel()
+end
+
+@en "ListenState"
+@fa "وضعیت شنیدن"
+pub func ListenState(): State:
+    ret _state(_os_listen_state())
+end
+
+@en "IsListening"
+@fa "مشغول شنیدن"
+pub func IsListening(): bool:
+    ret _os_listen_state() == 2
+end
+
+@en "OnTranscript"
+@fa "هنگام شنیدن متن"
+pub func OnTranscript(hook: func (str, bool)):
+    _text_hook = hook
+    _text_hook_set = true
+    _listen()
+end
+
+@en "LastTranscript"
+@fa "آخرین متن"
+pub func LastTranscript(): str:
+    ret _last
+end
+
+@en "Feed"
+@fa "خوراندن"
+pub func Feed(text: str, final: bool):
+    _heard(text, final)
+end

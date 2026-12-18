@@ -1402,6 +1402,7 @@ api.With(e: Error, name: str, value: str): Error
 api.StatusOf(e: Error): int
 api.MountPublic(r &: router.Router, dir: str)
 api.RoutePublic(prefix: str, fn: i64)
+api.CheckPublic(): bool
 api.SendPublic(req: api.Request)
 api.File(path: str): api.FileResponse throw
 api.FileIn(dir: str, path: str): api.FileResponse throw
@@ -1415,13 +1416,36 @@ api.SendFile(req: api.Request, f: api.FileResponse)
   folder answers with its `index.html` and is never listed; without the last
   slash it redirects (308). Anything else is `api.NotFound`. Names that start with `.`, `..`, `\`, `:` and `%00` are
   refused, and the file must stay inside the folder after links are
-  followed. `public/` is read from the working directory of the server.
-- The files go through `[middleware]` like routes: `"*"` covers them, and a
-  key of plain names such as `"/private"` covers that folder of `public/`. The
-  generated code registers one wrapper per key with `api.RoutePublic`, and
-  each wrapper runs its guards before `api.SendPublic`. A key that only names a
-  folder or file of `public/` is not E374. `salam routes` lists the folder as
-  `GET /*  -> public/` with its middleware.
+  followed. The server looks for `public/` in its working directory first and
+  then next to its executable (links to the executable are followed). When
+  neither has it, the generated main prints one line at start, from
+  `api.CheckPublic()`, and the server goes on without the files.
+- The files go through `[middleware]` like routes. `"*"` covers them, a plain
+  key such as `"/private"` covers that folder, and in a pattern `:id` or
+  `[id]` is any one name and a last `*rest` or `[...rest]` is one name or more,
+  so `"/files/:id"` covers `files/plan.txt` and everything deeper. `:id?`,
+  `*rest?` and `([id])` may be absent. `"GET /x"` covers GET and HEAD, and
+  `"-name"` removes a name. A key with more parts is the more specific one; with
+  as many parts a plain name comes after `:id`, and `:id` after `*rest`. Case is
+  ignored for the letters A to Z.
+- A key is compared with the path of the file that would be sent, after
+  decoding: `/files/` is `files/index.html`, and `/notes.txt.br` is guarded like
+  `/notes.txt`, unless a key names the copy. A path with a doubled slash is 404.
+  On Windows and macOS, when a key other than `"*"` covers files, the path must
+  spell each name as the folder has it, so a short name or another spelling is
+  404 and cannot pass a guard.
+- A key written for a route also covers the files at that address: with
+  `"/:id" = ["auth"]` every file of `public/` needs `auth`. Give the open ones a
+  more specific key, such as `"/assets" = ["-auth"]`. The values of a pattern are
+  not set for a file.
+- A key that cannot be followed for files is E374 when the project has
+  `public/`: a part such as `*.txt`, or a `*rest` that is not last. So are keys
+  that overlap in more than 256 ways, and a key that matches no route, service
+  or file of `public/`.
+- The generated code registers one wrapper per key, and per overlap of two
+  keys, with `api.RoutePublic`; each wrapper runs its guards before
+  `api.SendPublic`. `salam routes` lists each one that has files as
+  `GET /files/:id/*  -> public/` with its middleware.
 - An answer from `public/` has the content type of its name, an `ETag` (with
   `[api] etag`) and 304, one `Range` with 206 or 416, and
   `Cache-Control: no-cache`, so a browser asks again and gets the 304. An

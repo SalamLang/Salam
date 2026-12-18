@@ -1,0 +1,88 @@
+import env
+import fs
+import fs.dir
+import gui.drag
+import io
+import os
+import str
+import time
+
+func check(name: str, got: str, want: str):
+    if got != want:
+        println "wrong", name
+        println "  got ", got
+        println "  want", want
+    end
+end
+
+func yes(value: bool): str:
+    ret value ? "yes" : "no"
+end
+
+func stub(folder: str, name: str, body: str):
+    path := folder + "/bin/" + name
+    log := "{ printf '%s' " + name + "; for a in \"$@\"; do printf ' [%s]' \"$a\"; done; echo; } >> '" + folder + "/log'\n"
+    _n := io.WriteFile(path, "#!/bin/sh\n" + log + body + "\n")
+    _c := fs.Chmod(path, 493)
+end
+
+func calls(folder: str): str:
+    mut tries := 0
+    until not io.ReadFile(folder + "/log").EndsWith("\n") and tries < 250:
+        time.Sleep(20)
+        tries++
+    end
+    text := io.ReadFile(folder + "/log").Trim()
+    _r := os.Remove(folder + "/log")
+    ret text
+end
+
+func test_drag(folder: str):
+    files := Vector {} as Vector<str>
+    files.Push("/a b/x'y;$(touch bad).txt")
+    files.Push("plain.txt")
+    check("no helper", yes(drag.StartDragFiles(null, files) or drag.CanStartDrag() or drag.IsSupported()), "no")
+    check("why", yes(drag.LastError().StartsWith("No drag helper")), "yes")
+    stub(folder, "ripdrag", "exit 0")
+    check("helper", yes(drag.Supported() and drag.SupportsFiles() and drag.SupportsTextFallback()), "yes")
+    check("files", yes(drag.StartDragFiles(null, files)), "yes")
+    check("files call", calls(folder), "ripdrag [-a] [-s] [48] [" + files.Get(0) + "] [plain.txt]")
+    check("last", str.FromInt(drag.LastPayloadKind() as i64) + str.FromInt(drag.LastPayloadCount() as i64), "12")
+    stub(folder, "dragon", "for a in \"$@\"; do [ -f \"$a\" ] && read -r line <\"$a\"; done; echo \"$line\" > '" + folder + "/text'")
+    check("image", yes(drag.StartDragImagePath(null, "a b.png")), "yes")
+    check("image call", calls(folder), "dragon [--and-exit] [a b.png]")
+    check("text", yes(drag.StartDragText(null, "hello `id`")), "yes")
+    check("text call", yes(calls(folder).StartsWith("dragon [--and-exit] [" + os.TempDir())), "yes")
+    check("link", yes(drag.StartDragURI(null, "https://example.com")), "yes")
+    check("link call", yes(calls(folder).StartsWith("dragon [--and-exit] [" + os.TempDir())), "yes")
+    check("empty", yes(drag.StartDrag(null, drag.DragPayload {})), "no")
+    words := drag.NewTextPayload("abc")
+    link := drag.NewURIPayload("https://example.com")
+    image := drag.NewImagePathPayload("a.png")
+    list := drag.NewFilesPayload(files)
+    check("kinds", str.FromInt((words.kind + link.kind + image.kind + list.kind) as i64), "15")
+    check("summary", yes(drag.PayloadSummary(words).Len() > 0 and drag.CapabilityStatus().Len() > 0 and drag.Note().Len() > 0), "yes")
+    check("no command ran", yes(os.Exists("bad") or os.Exists(folder + "/bad")), "no")
+end
+
+func main:
+    if SALAM_OS_LINUX:
+        folder := os.RealPath(os.TempDir()) + "/salam-drag-" + str.FromInt(os.Pid() as i64)
+        _bin := os.MkdirAll(folder + "/bin")
+        each name in ["DISPLAY", "WAYLAND_DISPLAY"]:
+            _u := env.Unset(name)
+        end
+        real := env.Get("PATH")
+        set := env.Set("PATH", folder + "/bin")
+        _h := env.Set("HOME", folder)
+        if not set or env.Get("PATH") != folder + "/bin" or env.Get("HOME") != folder:
+            println "cannot set PATH"
+            ret 1
+        end
+        test_drag(folder)
+        _back := env.Set("PATH", real)
+        _gone := dir.RemoveAll(folder)
+    end
+    println "drag commands checked"
+    ret 0
+end

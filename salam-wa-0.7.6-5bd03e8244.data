@@ -110749,6 +110749,1112 @@ st[0].order.Free()
 st[0].resolving.Free()
 mem.Free(st as void*)
 end
+@en "ble"
+@fa "بلوتوث"
+package ble
+import conv
+import gui.device
+import str
+@en "prop_broadcast"
+@fa "ویژگی‌پخش"
+pub const prop_broadcast := 1
+@en "prop_read"
+@fa "ویژگی‌خواندنی"
+pub const prop_read := 2
+@en "prop_write_no_response"
+@fa "ویژگی‌نوشتن‌بی‌پاسخ"
+pub const prop_write_no_response := 4
+@en "prop_write"
+@fa "ویژگی‌نوشتنی"
+pub const prop_write := 8
+@en "prop_notify"
+@fa "ویژگی‌اعلان"
+pub const prop_notify := 16
+@en "prop_indicate"
+@fa "ویژگی‌اعلان‌تاییدی"
+pub const prop_indicate := 32
+@en "prop_signed_write"
+@fa "ویژگی‌نوشتن‌امضاشده"
+pub const prop_signed_write := 64
+@en "prop_extended"
+@fa "ویژگی‌گسترده"
+pub const prop_extended := 128
+@en "max_value"
+@fa "بیشینه‌مقدار"
+pub const max_value := 512
+@en "heart_rate_service"
+@fa "سرویس‌ضربان‌قلب"
+pub const heart_rate_service := "0000180d-0000-1000-8000-00805f9b34fb"
+@en "heart_rate_measurement"
+@fa "اندازه‌ضربان‌قلب"
+pub const heart_rate_measurement := "00002a37-0000-1000-8000-00805f9b34fb"
+mut _listening := false
+mut _sub_keys := Vector {} as Vector<str>
+mut _sub_hooks := Vector {} as Vector<func (Vector<u8>)>
+@en "ConnectionState"
+@fa "وضعیت‌اتصال"
+pub enum ConnectionState:
+@en "Disconnected"
+@fa "قطع شده"
+Disconnected, @en "Connecting"
+@fa "وصل شونده"
+Connecting, @en "Connected"
+@fa "وصل شده"
+Connected, @en "Failed"
+@fa "ناموفق"
+Failed
+end
+@en "OperationState"
+@fa "وضعیت‌عملیات"
+pub enum OperationState:
+@en "Idle"
+@fa "بیکار"
+Idle, @en "Waiting"
+@fa "منتظر"
+Waiting, @en "Ready"
+@fa "آماده"
+Ready, @en "Denied"
+@fa "رد شده"
+Denied, @en "Failed"
+@fa "ناموفق"
+Failed
+end
+@en "Characteristic"
+@fa "مشخصه"
+pub struct Characteristic:
+@en "uuid"
+@fa "شناسه یکتا"
+pub uuid: str = ""
+@en "properties"
+@fa "ویژگی ها"
+pub properties: int = 0
+@en "CanRead"
+@fa "خواندنی است"
+pub func CanRead(): bool:
+ret (this.properties & prop_read) != 0
+end
+@en "CanWrite"
+@fa "نوشتنی است"
+pub func CanWrite(): bool:
+ret (this.properties & (prop_write | prop_write_no_response)) != 0
+end
+@en "CanNotify"
+@fa "اعلان دارد"
+pub func CanNotify(): bool:
+ret (this.properties & (prop_notify | prop_indicate)) != 0
+end
+end
+@en "Service"
+@fa "سرویس"
+pub struct Service:
+@en "uuid"
+@fa "شناسه یکتا"
+pub uuid: str = ""
+@en "characteristics"
+@fa "مشخصه ها"
+pub characteristics: Vector<Characteristic> = Vector {}
+end
+@en "HeartRate"
+@fa "ضربان‌قلب"
+pub struct HeartRate:
+@en "bpm"
+@fa "ضربان"
+pub bpm: int = 0
+@en "contact"
+@fa "تماس"
+pub contact: bool = true
+@en "energy"
+@fa "انرژی"
+pub energy: int = -1
+@en "intervals"
+@fa "فاصله ها"
+pub intervals: Vector<int> = Vector {}
+end
+func _hex_value(c: int): int:
+if c >= 48 and c <= 57:
+ret c - 48
+end
+if c >= 97 and c <= 102:
+ret c - 87
+end
+if c >= 65 and c <= 70:
+ret c - 55
+end
+ret -1
+end
+func _hex(data: Vector<u8>): str:
+digits := "0123456789abcdef" as u8*
+mut b := str.NewBuilder()
+each x in data:
+v := x as int
+str.BufAppendChar(b, digits[v >> 4] as int)
+str.BufAppendChar(b, digits[v & 15] as int)
+end
+out := str.Clone(str.BufStr(b))
+str.BufFree(b)
+ret out
+end
+func _unhex(text: str): Vector<u8>:
+mut out := Vector {} as Vector<u8>
+n := text.Len()
+raw := text as u8*
+mut i := 0
+until i + 1 < n:
+hi := _hex_value(raw[i] as int)
+lo := _hex_value(raw[i + 1] as int)
+if hi < 0 or lo < 0:
+ret out
+end
+out.Push(((hi << 4) | lo) as u8)
+i += 2
+end
+ret out
+end
+func _key(id: str, service: str, characteristic: str): str:
+ret id + "|" + FullUuid(service) + "|" + FullUuid(characteristic)
+end
+func _op_state(code: int): OperationState:
+ret match code:
+1: OperationState.Waiting end
+2: OperationState.Ready end
+3: OperationState.Denied end
+4: OperationState.Failed end
+else: OperationState.Idle end
+end
+end
+func _drain():
+all := _os_take()
+if all.Len() == 0:
+ret
+end
+records := all.Split("\x1e")
+defer records.Free()
+each record in records:
+fields := record.Split("\x1f")
+if fields.Len() == 4:
+k := _key(fields[0], fields[1], fields[2])
+each i, sk in _sub_keys:
+if sk == k:
+hook := _sub_hooks.Get(i)
+hook(_unhex(fields[3]))
+end
+end
+end
+fields.Free()
+end
+end
+func _listen():
+if not _listening:
+_listening = true
+device.Listen((): _drain() end)
+end
+end
+@en "ValidUuid"
+@fa "شناسه یکتای معتبر"
+pub func ValidUuid(uuid: str): bool:
+n := uuid.Len()
+if n != 4 and n != 8 and n != 36:
+ret false
+end
+raw := uuid as u8*
+repeat n in i:
+c := raw[i] as int
+if n == 36 and (i == 8 or i == 13 or i == 18 or i == 23):
+if c != 45:
+ret false
+end
+else _hex_value(c) < 0:
+ret false
+end
+end
+ret true
+end
+@en "FullUuid"
+@fa "شناسه یکتای کامل"
+pub func FullUuid(uuid: str): str:
+if not ValidUuid(uuid):
+ret ""
+end
+low := str.Lower(uuid)
+if uuid.Len() == 4:
+ret "0000" + low + "-0000-1000-8000-00805f9b34fb"
+end
+if uuid.Len() == 8:
+ret low + "-0000-1000-8000-00805f9b34fb"
+end
+ret low
+end
+@en "SameUuid"
+@fa "شناسه یکتای یکسان"
+pub func SameUuid(a: str, b: str): bool:
+fa := FullUuid(a)
+ret fa.Len() > 0 and fa == FullUuid(b)
+end
+@en "ParseHeartRate"
+@fa "تجزیه ضربان قلب"
+pub func ParseHeartRate(data: Vector<u8>): HeartRate:
+mut out := HeartRate {}
+n := data.Len()
+if n < 2:
+ret out
+end
+flags := data.Get(0) as int
+mut at := 2
+if (flags & 1) != 0:
+if n < 3:
+ret out
+end
+out.bpm = (data.Get(1) as int) | ((data.Get(2) as int) << 8)
+at = 3
+else:
+out.bpm = data.Get(1) as int
+end
+out.contact = (flags & 4) == 0 or (flags & 2) != 0
+if (flags & 8) != 0:
+if at + 1 < n:
+out.energy = (data.Get(at) as int) | ((data.Get(at + 1) as int) << 8)
+end
+at += 2
+end
+if (flags & 16) != 0:
+until at + 1 < n:
+raw := (data.Get(at) as int) | ((data.Get(at + 1) as int) << 8)
+out.intervals.Push((raw * 1000 + 512) / 1024)
+at += 2
+end
+end
+ret out
+end
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+ret _os_supported()
+end
+@en "Connect"
+@fa "وصل کردن"
+pub func Connect(id: str): bool:
+if id.Len() == 0:
+ret false
+end
+_listen()
+ret _os_connect(id)
+end
+@en "Disconnect"
+@fa "قطع کردن"
+pub func Disconnect(id: str): bool:
+if id.Len() == 0:
+ret false
+end
+ret _os_disconnect(id)
+end
+@en "State"
+@fa "وضعیت"
+pub func State(id: str): ConnectionState:
+ret match _os_state(id):
+1: ConnectionState.Connecting end
+2: ConnectionState.Connected end
+3: ConnectionState.Failed end
+else: ConnectionState.Disconnected end
+end
+end
+@en "Services"
+@fa "سرویس ها"
+pub func Services(id: str): Vector<Service>:
+mut out := Vector {} as Vector<Service>
+all := _os_services(id)
+if all.Len() == 0:
+ret out
+end
+records := all.Split("\x1e")
+defer records.Free()
+each record in records:
+fields := record.Split("\x1f")
+if fields.Len() == 3:
+su := FullUuid(fields[0])
+if out.Len() == 0 or out.Get(out.Len() - 1).uuid != su:
+out.Push(Service { uuid = su })
+end
+if fields[1].Len() > 0:
+mut last := out.Get(out.Len() - 1)
+last.characteristics.Push(Characteristic {
+uuid = FullUuid(fields[1]), properties = conv.AtoiOr(fields[2], 0)
+})
+out.Set(out.Len() - 1, last)
+end
+end
+fields.Free()
+end
+ret out
+end
+@en "Read"
+@fa "خواندن"
+pub func Read(id: str, service: str, characteristic: str): bool:
+if id.Len() == 0 or not ValidUuid(service) or not ValidUuid(characteristic):
+ret false
+end
+_listen()
+ret _os_read(id, FullUuid(service), FullUuid(characteristic))
+end
+@en "ReadStatus"
+@fa "وضعیت خواندن"
+pub func ReadStatus(id: str, service: str, characteristic: str): OperationState:
+ret _op_state(_os_op_state(id, FullUuid(service), FullUuid(characteristic), 0))
+end
+@en "Value"
+@fa "مقدار"
+pub func Value(id: str, service: str, characteristic: str): Vector<u8>:
+ret _unhex(_os_value(id, FullUuid(service), FullUuid(characteristic)))
+end
+@en "Write"
+@fa "نوشتن"
+pub func Write(id: str, service: str, characteristic: str, data: Vector<u8>, with_response: bool): bool:
+if id.Len() == 0 or not ValidUuid(service) or not ValidUuid(characteristic):
+ret false
+end
+if data.Len() > max_value:
+ret false
+end
+_listen()
+ret _os_write(id, FullUuid(service), FullUuid(characteristic), _hex(data), with_response)
+end
+@en "WriteStatus"
+@fa "وضعیت نوشتن"
+pub func WriteStatus(id: str, service: str, characteristic: str): OperationState:
+ret _op_state(_os_op_state(id, FullUuid(service), FullUuid(characteristic), 1))
+end
+@en "Subscribe"
+@fa "مشترک شدن"
+pub func Subscribe(id: str, service: str, characteristic: str, hook: func (Vector<u8>)): bool:
+if id.Len() == 0 or not ValidUuid(service) or not ValidUuid(characteristic):
+ret false
+end
+_listen()
+k := _key(id, service, characteristic)
+mut found := false
+each i, sk in _sub_keys:
+if sk == k:
+_sub_hooks.Set(i, hook)
+found = true
+end
+end
+if not found:
+_sub_keys.Push(k)
+_sub_hooks.Push(hook)
+end
+ret _os_subscribe(id, FullUuid(service), FullUuid(characteristic), true)
+end
+@en "Unsubscribe"
+@fa "لغو اشتراک"
+pub func Unsubscribe(id: str, service: str, characteristic: str): bool:
+k := _key(id, service, characteristic)
+each i, sk in _sub_keys:
+if sk == k:
+_sub_keys.Set(i, "")
+end
+end
+if id.Len() == 0 or not ValidUuid(service) or not ValidUuid(characteristic):
+ret false
+end
+ret _os_subscribe(id, FullUuid(service), FullUuid(characteristic), false)
+end
+@en "RequestMtu"
+@fa "درخواست اندازه انتقال"
+pub func RequestMtu(id: str, size: int): bool:
+if id.Len() == 0 or size < 23 or size > 517:
+ret false
+end
+ret _os_request_mtu(id, size)
+end
+@en "Mtu"
+@fa "اندازه انتقال"
+pub func Mtu(id: str): int:
+ret _os_mtu(id)
+end
+@en "RequestRssi"
+@fa "درخواست توان نشانه"
+pub func RequestRssi(id: str): bool:
+if id.Len() == 0:
+ret false
+end
+ret _os_request_rssi(id)
+end
+@en "Rssi"
+@fa "توان نشانه"
+pub func Rssi(id: str): int:
+ret _os_rssi(id)
+end
+package ble
+import str
+if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
+extern:
+func salam_host_ble_supported(): int
+func salam_host_ble_connect(id: str): int
+func salam_host_ble_disconnect(id: str): int
+func salam_host_ble_state(id: str): int
+func salam_host_ble_services(id: str): str
+func salam_host_ble_read(id: str, service: str, characteristic: str): int
+func salam_host_ble_write(id: str, service: str, characteristic: str, hex: str, response: int): int
+func salam_host_ble_op_state(id: str, service: str, characteristic: str, kind: int): int
+func salam_host_ble_value(id: str, service: str, characteristic: str): str
+func salam_host_ble_subscribe(id: str, service: str, characteristic: str, enable: int): int
+func salam_host_ble_take(): str
+func salam_host_ble_request_mtu(id: str, size: int): int
+func salam_host_ble_mtu(id: str): int
+func salam_host_ble_request_rssi(id: str): int
+func salam_host_ble_rssi(id: str): int
+end
+func _os_supported(): bool:
+ret salam_host_ble_supported() != 0
+end
+func _os_connect(id: str): bool:
+ret salam_host_ble_connect(id) != 0
+end
+func _os_disconnect(id: str): bool:
+ret salam_host_ble_disconnect(id) != 0
+end
+func _os_state(id: str): int:
+ret salam_host_ble_state(id)
+end
+func _os_services(id: str): str:
+ret str.Clone(salam_host_ble_services(id))
+end
+func _os_read(id: str, service: str, characteristic: str): bool:
+ret salam_host_ble_read(id, service, characteristic) != 0
+end
+func _os_write(id: str, service: str, characteristic: str, data: str, response: bool): bool:
+ret salam_host_ble_write(id, service, characteristic, data, response ? 1 : 0) != 0
+end
+func _os_op_state(id: str, service: str, characteristic: str, kind: int): int:
+ret salam_host_ble_op_state(id, service, characteristic, kind)
+end
+func _os_value(id: str, service: str, characteristic: str): str:
+ret str.Clone(salam_host_ble_value(id, service, characteristic))
+end
+func _os_subscribe(id: str, service: str, characteristic: str, enable: bool): bool:
+ret salam_host_ble_subscribe(id, service, characteristic, enable ? 1 : 0) != 0
+end
+func _os_take(): str:
+ret str.Clone(salam_host_ble_take())
+end
+func _os_request_mtu(id: str, size: int): bool:
+ret salam_host_ble_request_mtu(id, size) != 0
+end
+func _os_mtu(id: str): int:
+ret salam_host_ble_mtu(id)
+end
+func _os_request_rssi(id: str): bool:
+ret salam_host_ble_request_rssi(id) != 0
+end
+func _os_rssi(id: str): int:
+ret salam_host_ble_rssi(id)
+end
+end
+package ble
+if not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS):
+func _os_supported(): bool:
+ret false
+end
+func _os_connect(_id: str): bool:
+ret false
+end
+func _os_disconnect(_id: str): bool:
+ret false
+end
+func _os_state(_id: str): int:
+ret 0
+end
+func _os_services(_id: str): str:
+ret ""
+end
+func _os_read(_id: str, _service: str, _characteristic: str): bool:
+ret false
+end
+func _os_write(_id: str, _service: str, _characteristic: str, _data: str, _response: bool): bool:
+ret false
+end
+func _os_op_state(_id: str, _service: str, _characteristic: str, _kind: int): int:
+ret 0
+end
+func _os_value(_id: str, _service: str, _characteristic: str): str:
+ret ""
+end
+func _os_subscribe(_id: str, _service: str, _characteristic: str, _enable: bool): bool:
+ret false
+end
+func _os_take(): str:
+ret ""
+end
+func _os_request_mtu(_id: str, _size: int): bool:
+ret false
+end
+func _os_mtu(_id: str): int:
+ret 0
+end
+func _os_request_rssi(_id: str): bool:
+ret false
+end
+func _os_rssi(_id: str): int:
+ret 0
+end
+end
+@en "device"
+@fa "دستگاه"
+package device
+package sound
+import mem
+if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
+extern:
+func salam_host_audio_capture_start(rate: int, channels: int, voice: int): int
+func salam_host_audio_capture_stop(): int
+func salam_host_audio_capture_read(out: i16*, max: int): int
+func salam_host_audio_play_start(rate: int, channels: int, voice: int): int
+func salam_host_audio_play_write(data: i16*, n: int): int
+func salam_host_audio_play_stop(): int
+func salam_host_audio_route(route: int): int
+func salam_host_audio_info(what: int): int
+end
+mut _io := null as i16*
+func _io_buf(): i16*:
+if _io == null:
+_io = mem.AllocateZeroed((Chunk * 2) as u64) as i16*
+end
+ret _io
+end
+func _os_supported(): bool:
+ret true
+end
+func _os_capture_start(rate: int, channels: int, voice: bool): bool:
+ret salam_host_audio_capture_start(rate, channels, voice ? 1 : 0) != 0
+end
+func _os_capture_stop(): bool:
+ret salam_host_audio_capture_stop() != 0
+end
+func _os_capture_read(out &: Vector<i16>): int:
+out.Clear()
+p := _io_buf()
+n := salam_host_audio_capture_read(p, Chunk)
+repeat n in i:
+out.Push(p[i])
+end
+ret n
+end
+func _os_play_start(rate: int, channels: int, voice: bool): bool:
+ret salam_host_audio_play_start(rate, channels, voice ? 1 : 0) != 0
+end
+func _os_play_write(samples: Vector<i16>): int:
+p := _io_buf()
+total := samples.Len()
+mut done := 0
+until done < total:
+mut n := total - done
+if n > Chunk:
+n = Chunk
+end
+repeat n in i:
+p[i] = samples.Get(done + i)
+end
+took := salam_host_audio_play_write(p, n)
+done += took
+if took < n:
+ret done
+end
+end
+ret done
+end
+func _os_play_stop(): bool:
+ret salam_host_audio_play_stop() != 0
+end
+func _os_route(r: int): bool:
+ret salam_host_audio_route(r) != 0
+end
+func _os_info(what: int): int:
+ret salam_host_audio_info(what)
+end
+end
+package sound
+if not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS):
+func _os_supported(): bool:
+ret false
+end
+func _os_capture_start(_rate: int, _channels: int, _voice: bool): bool:
+ret false
+end
+func _os_capture_stop(): bool:
+ret false
+end
+func _os_capture_read(out &: Vector<i16>): int:
+out.Clear()
+ret 0
+end
+func _os_play_start(_rate: int, _channels: int, _voice: bool): bool:
+ret false
+end
+func _os_play_write(_samples: Vector<i16>): int:
+ret 0
+end
+func _os_play_stop(): bool:
+ret false
+end
+func _os_route(_r: int): bool:
+ret false
+end
+func _os_info(_what: int): int:
+ret 0
+end
+end
+@en "sound"
+@fa "صوت"
+package sound
+import audio
+import audio.wav
+import gui.device
+import math
+@en "Chunk"
+@fa "تکه"
+pub const Chunk := 4096
+mut _listening := false
+mut _voice := false
+mut _hook := (_s: Vector<i16>): ret end
+mut _hook_set := false
+mut _route_hook := (_r: Route): ret end
+mut _route_hook_set := false
+mut _route_seen := 0
+mut _route_last := 0
+mut _interrupt_hook := (_down: bool): ret end
+mut _interrupt_hook_set := false
+mut _interrupt_seen := 0
+mut _last := Vector {} as Vector<i16>
+mut _buf := Vector {} as Vector<i16>
+mut _level := 0.0
+mut _rate := 0
+mut _channels := 0
+mut _recording := false
+mut _rec_path := ""
+mut _rec := Vector {} as Vector<i16>
+@en "State"
+@fa "وضعیت"
+pub enum State:
+@en "Idle"
+@fa "بیکار"
+Idle, @en "Waiting"
+@fa "منتظر"
+Waiting, @en "Ready"
+@fa "آماده"
+Ready, @en "Denied"
+@fa "رد شده"
+Denied, @en "Failed"
+@fa "ناموفق"
+Failed
+end
+@en "Route"
+@fa "مسیر"
+pub enum Route:
+@en "Default"
+@fa "پیش‌فرض"
+Default, @en "Speaker"
+@fa "بلندگو"
+Speaker, @en "Earpiece"
+@fa "گوشی"
+Earpiece, @en "Headset"
+@fa "هدست"
+Headset, @en "Bluetooth"
+@fa "بلوتوث"
+Bluetooth
+end
+func _state(n: int): State:
+ret match n:
+1: State.Waiting end
+2: State.Ready end
+3: State.Denied end
+4: State.Failed end
+else: State.Idle end
+end
+end
+func _route(n: int): Route:
+ret match n:
+1: Route.Speaker end
+2: Route.Earpiece end
+3: Route.Headset end
+4: Route.Bluetooth end
+else: Route.Default end
+end
+end
+func _route_code(r: Route): int:
+ret match r:
+Route.Speaker: 1 end
+Route.Earpiece: 2 end
+Route.Headset: 3 end
+Route.Bluetooth: 4 end
+else: 0 end
+end
+end
+func _deliver(samples: Vector<i16>):
+if samples.Len() == 0:
+ret
+end
+_level = LevelOf(samples)
+_last.Clear()
+each s in samples:
+_last.Push(s)
+end
+if _recording:
+each s in samples:
+_rec.Push(s)
+end
+end
+if _hook_set:
+_hook(samples)
+end
+end
+func _on_host():
+until _os_capture_read(_buf) > 0:
+_deliver(_buf)
+end
+rs := _os_info(3)
+if rs != _route_seen:
+_route_seen = rs
+now := _os_info(2)
+if now != _route_last:
+_route_last = now
+if _route_hook_set:
+_route_hook(_route(now))
+end
+end
+end
+is := _os_info(8)
+if is != _interrupt_seen:
+_interrupt_seen = is
+if _interrupt_hook_set:
+_interrupt_hook(_os_info(4) != 0)
+end
+end
+end
+func _listen():
+if _listening:
+ret
+end
+_listening = true
+_route_seen = _os_info(3)
+_route_last = _os_info(2)
+_interrupt_seen = _os_info(8)
+device.Listen((): _on_host() end)
+end
+@en "IsSupported"
+@fa "پشتیبانی می‌شود"
+pub func IsSupported(): bool:
+ret _os_supported()
+end
+@en "SetVoiceMode"
+@fa "تنظیم حالت گفتگو"
+pub func SetVoiceMode(enabled: bool):
+_voice = enabled
+end
+@en "VoiceMode"
+@fa "حالت گفتگو"
+pub func VoiceMode(): bool:
+ret _voice
+end
+@en "StartCapture"
+@fa "شروع ضبط"
+pub func StartCapture(rate: int, channels: int): bool:
+if rate < 8000 or rate > 48000 or channels < 1 or channels > 2:
+ret false
+end
+_listen()
+_rate = rate
+_channels = channels
+_level = 0.0
+ret _os_capture_start(rate, channels, _voice)
+end
+@en "StopCapture"
+@fa "توقف ضبط"
+pub func StopCapture():
+_s := _os_capture_stop()
+_level = 0.0
+end
+@en "CaptureState"
+@fa "وضعیت ضبط"
+pub func CaptureState(): State:
+ret _state(_os_info(0))
+end
+@en "IsCapturing"
+@fa "مشغول ضبط"
+pub func IsCapturing(): bool:
+ret _os_info(0) == 2
+end
+@en "OnSamples"
+@fa "هنگام نمونه ها"
+pub func OnSamples(hook: func (Vector<i16>)):
+_hook = hook
+_hook_set = true
+_listen()
+end
+@en "LastSamples"
+@fa "آخرین نمونه ها"
+pub func LastSamples(): Vector<i16>:
+mut out := Vector {} as Vector<i16>
+each s in _last:
+out.Push(s)
+end
+ret out
+end
+@en "Level"
+@fa "سطح"
+pub func Level(): f64:
+ret _level
+end
+@en "StartPlayback"
+@fa "شروع پخش"
+pub func StartPlayback(rate: int, channels: int): bool:
+if rate < 8000 or rate > 48000 or channels < 1 or channels > 2:
+ret false
+end
+_listen()
+ret _os_play_start(rate, channels, _voice)
+end
+@en "Write"
+@fa "نوشتن"
+pub func Write(samples: Vector<i16>): int:
+ret _os_play_write(samples)
+end
+@en "Buffered"
+@fa "بافر شده"
+pub func Buffered(): int:
+ret _os_info(5)
+end
+@en "StopPlayback"
+@fa "توقف پخش"
+pub func StopPlayback():
+_s := _os_play_stop()
+end
+@en "PlaybackState"
+@fa "وضعیت پخش"
+pub func PlaybackState(): State:
+ret _state(_os_info(1))
+end
+@en "IsPlaying"
+@fa "مشغول پخش"
+pub func IsPlaying(): bool:
+ret _os_info(1) == 2
+end
+@en "Underruns"
+@fa "کمبودها"
+pub func Underruns(): int:
+ret _os_info(7)
+end
+@en "Dropped"
+@fa "دورریخته ها"
+pub func Dropped(): int:
+ret _os_info(6)
+end
+@en "SetRoute"
+@fa "تنظیم مسیر"
+pub func SetRoute(r: Route): bool:
+ret _os_route(_route_code(r))
+end
+@en "CurrentRoute"
+@fa "مسیر کنونی"
+pub func CurrentRoute(): Route:
+ret _route(_os_info(2))
+end
+@en "OnRouteChange"
+@fa "هنگام تغییر مسیر"
+pub func OnRouteChange(hook: func (Route)):
+_route_hook = hook
+_route_hook_set = true
+_listen()
+end
+@en "IsInterrupted"
+@fa "قطع شده"
+pub func IsInterrupted(): bool:
+ret _os_info(4) != 0
+end
+@en "OnInterrupt"
+@fa "هنگام قطع"
+pub func OnInterrupt(hook: func (bool)):
+_interrupt_hook = hook
+_interrupt_hook_set = true
+_listen()
+end
+@en "Feed"
+@fa "خوراندن"
+pub func Feed(samples: Vector<i16>):
+_deliver(samples)
+end
+@en "StartRecording"
+@fa "شروع ضبط پرونده"
+pub func StartRecording(path: str, rate: int, channels: int): bool:
+if path.Len() == 0:
+ret false
+end
+_rec.Clear()
+_rec_path = path
+_recording = true
+_rate = rate
+_channels = channels
+if not _os_supported():
+ret true
+end
+if StartCapture(rate, channels):
+ret true
+end
+_recording = false
+ret false
+end
+@en "IsRecording"
+@fa "مشغول ضبط پرونده"
+pub func IsRecording(): bool:
+ret _recording
+end
+@en "StopRecording"
+@fa "توقف ضبط پرونده"
+pub func StopRecording(): bool:
+if not _recording:
+ret false
+end
+_recording = false
+if _os_supported():
+_on_host()
+StopCapture()
+end
+ok := SaveWav(_rec, _rate, _channels, _rec_path)
+_rec.Clear()
+ret ok
+end
+@en "RecordedSamples"
+@fa "نمونه های ضبط شده"
+pub func RecordedSamples(): int:
+ret _rec.Len()
+end
+@en "LevelOf"
+@fa "سطح نمونه ها"
+pub func LevelOf(samples: Vector<i16>): f64:
+n := samples.Len()
+if n == 0:
+ret 0.0
+end
+mut sum := 0.0
+each s in samples:
+v := (s as f64) / 32768.0
+sum += v * v
+end
+ret math.Sqrt(sum / (n as f64))
+end
+@en "PeakOf"
+@fa "قله نمونه ها"
+pub func PeakOf(samples: Vector<i16>): f64:
+mut peak := 0
+each s in samples:
+a := if s < 0: -(s as int) else: s as int end
+if a > peak:
+peak = a
+end
+end
+ret (peak as f64) / 32768.0
+end
+@en "Resample"
+@fa "بازنمونه برداری"
+pub func Resample(samples: Vector<i16>, channels: int, from_rate: int, to_rate: int): Vector<i16>:
+mut out := Vector {} as Vector<i16>
+if channels < 1 or from_rate <= 0 or to_rate <= 0:
+ret out
+end
+frames := samples.Len() / channels
+if frames == 0:
+ret out
+end
+if from_rate == to_rate:
+repeat frames * channels in i:
+out.Push(samples.Get(i))
+end
+ret out
+end
+count := ((frames as i64) * (to_rate as i64) / (from_rate as i64)) as int
+step := (from_rate as f64) / (to_rate as f64)
+repeat count in k:
+pos := (k as f64) * step
+mut i := pos as int
+if i >= frames - 1:
+i = frames - 1
+end
+frac := pos - (i as f64)
+j := if i + 1 < frames: i + 1 else: i end
+repeat channels in c:
+a := samples.Get(i * channels + c) as f64
+b := samples.Get(j * channels + c) as f64
+v := a + (b - a) * frac
+out.Push(math.Round(v) as i16)
+end
+end
+ret out
+end
+@en "ToMono"
+@fa "به تک کاناله"
+pub func ToMono(samples: Vector<i16>, channels: int): Vector<i16>:
+mut out := Vector {} as Vector<i16>
+if channels < 1:
+ret out
+end
+frames := samples.Len() / channels
+repeat frames in f:
+mut sum := 0
+repeat channels in c:
+sum += samples.Get(f * channels + c) as int
+end
+out.Push((sum / channels) as i16)
+end
+ret out
+end
+@en "ToClip"
+@fa "به قطعه"
+pub func ToClip(samples: Vector<i16>, rate: int, channels: int): audio.Clip:
+if channels < 1:
+ret audio.Clip {}
+end
+frames := samples.Len() / channels
+mut c := audio.New(rate, channels, frames)
+if audio.IsEmpty(c):
+ret c
+end
+repeat frames in f:
+repeat channels in ch:
+audio.SetSample(c, f, ch, (samples.Get(f * channels + ch) as f64) / 32768.0)
+end
+end
+ret c
+end
+@en "FromClip"
+@fa "از قطعه"
+pub func FromClip(c: audio.Clip): Vector<i16>:
+mut out := Vector {} as Vector<i16>
+if audio.IsEmpty(c):
+ret out
+end
+repeat c.frames in f:
+repeat c.channels in ch:
+mut v := audio.Sample(c, f, ch) * 32768.0
+if v > 32767.0:
+v = 32767.0
+end
+if v < -32768.0:
+v = -32768.0
+end
+out.Push(math.Round(v) as i16)
+end
+end
+ret out
+end
+@en "SaveWav"
+@fa "ذخیره ویو"
+pub func SaveWav(samples: Vector<i16>, rate: int, channels: int, path: str): bool:
+if rate <= 0 or channels < 1 or path.Len() == 0:
+ret false
+end
+mut c := ToClip(samples, rate, channels)
+ok := wav.SaveWAV(c, path)
+audio.Free(c)
+ret ok
+end
 @en "dom"
 @fa "دام"
 package dom
@@ -511832,14 +512938,13 @@ end
 ret _tthrown == 2 and _tskipped and e.code == _T_SKIP
 end
 func err_text(e: Error): str:
-mut text := e.message
 if str.Len(e.context) > 0:
-text = e.context + ": " + text
+ret e.context + ": " + e.message
 end
-if str.Len(text) == 0:
-text = e.code
+if str.Len(e.message) == 0:
+ret str.Clone(e.code)
 end
-ret text
+ret str.Clone(e.message)
 end
 func keep_text(head: str, text: str): str:
 kept := head + text
@@ -512541,7 +513646,9 @@ pub func FailErr(e: Error):
 if control_err(e):
 ret
 end
-report("unexpected error: " + err_text(e))
+text := err_text(e)
+report("unexpected error: " + text)
+mem.Free(text as void*)
 end
 @en "AssertThrows"
 @fa "ادعای بروز خطا"
@@ -512587,7 +513694,9 @@ try:
 fn()
 catch e:
 if not control_err(e):
-fail_label(msg, "unexpected error: " + err_text(e), line, file)
+text := err_text(e)
+fail_label(msg, "unexpected error: " + text, line, file)
+mem.Free(text as void*)
 end
 ret
 end
@@ -512940,16 +514049,24 @@ end
 @en "CoverDump"
 @fa "ذخیره پوشش"
 pub func CoverDump(path: str):
-mut text := ""
+mut b := str.NewBuilder()
+defer str.BufFree(b)
 if os.Exists(path):
-text = os.ReadFile(path)
+old := os.ReadFile(path)
+str.BufAppend(b, old)
+mem.Free(old as void*)
 end
 repeat _cov.Len() in i:
 if _cov.Get(i) > 0:
-text = text + conv.FormatInt(i as i64) + " " + conv.FormatInt(_cov.Get(i) as i64) + "\n"
+str.BufAppendInt(b, i as i64)
+str.BufAppend(b, " ")
+str.BufAppendInt(b, _cov.Get(i) as i64)
+str.BufAppend(b, "\n")
 end
 end
+text := str.BufStr(b)
 _w := os.WriteFile(path, text)
+mem.Free(text as void*)
 end
 @en "BenchSkipped"
 @fa "محک نادیده"

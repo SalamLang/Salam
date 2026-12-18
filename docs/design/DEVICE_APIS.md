@@ -78,7 +78,7 @@ compiler/mobile/host/android/project/app/src/main/java/ir/salamlang/host/<Name>.
   and the other features, so two `static void init(void)` would clash.
 - Use the helpers in `salam_host_jni.h`: `salam_jni_env` / `salam_jni_done`
   around every call from a Salam thread, `salam_jni_class(env,
-"ir.salamlang.host.<Name>")` once to get the Kotlin object (plain
+  "ir.salamlang.host.<Name>")` once to get the Kotlin object (plain
   `FindClass` fails on threads the JVM did not start), `salam_jni_str` and
   `salam_jni_utf8` for strings, and `salam_host_device_changed(kind)` to wake
   the UI after new data arrives.
@@ -165,19 +165,19 @@ compiler/mobile/host/ios/feature_<name>.m
 
 ## Event kinds
 
-| Feature                                                       | Kinds                                           |
-| ------------------------------------------------------------- | ----------------------------------------------- |
-| gui/device (existing)                                         | 1 to 99                                         |
-| sensor                                                        | 100 to 109                                      |
-| camera                                                        | 110 to 119                                      |
-| audio (mic and playback)                                      | 120 to 129                                      |
-| location watch                                                | 130 to 139                                      |
-| ble                                                           | 140 to 149                                      |
-| nfc                                                           | 150 to 159                                      |
-| usb                                                           | 160 to 169                                      |
-| files                                                         | 170 to 179                                      |
-| video and audio elements (`std/gui/ui`, `salam_host_media_*`) | 180 to 189                                      |
-| gamepad                                                       | 190 to 199                                      |
-| speech                                                        | 210 to 219                                      |
-| media session                                                 | 240 to 249                                      |
-| next feature                                                  | take the next free block of ten and add it here |
+| Feature | Kinds |
+| --- | --- |
+| gui/device (existing) | 1 to 99 |
+| sensor | 100 to 109 |
+| camera | 110 to 119 |
+| audio (mic and playback) | 120 to 129 |
+| location watch | 130 to 139 |
+| ble | 140 to 149 |
+| nfc | 150 to 159 |
+| usb | 160 to 169 |
+| files | 170 to 179 |
+| video and audio elements (`std/gui/ui`, `salam_host_media_*`) | 180 to 189 |
+| gamepad | 190 to 199 |
+| speech | 210 to 219 |
+| media session | 240 to 249 |
+| next feature | take the next free block of ten and add it here |

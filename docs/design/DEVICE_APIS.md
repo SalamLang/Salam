@@ -164,5 +164,6 @@ compiler/mobile/host/ios/feature_<name>.m
 | files | 170 to 179 |
 | video and audio elements (`std/gui/ui`, `salam_host_media_*`) | 180 to 189 |
 | gamepad | 190 to 199 |
+| speech | 210 to 219 |
 | system | 220 to 229 |
 | next feature | take the next free block of ten and add it here |

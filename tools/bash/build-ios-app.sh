@@ -420,7 +420,8 @@ if uses_host_call salam_host_contacts || wants_permission contacts; then
     HOST_LIBS="$HOST_LIBS -framework Contacts"
     HOST_FWS="$HOST_FWS Contacts"
 fi
-if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan || wants_permission bluetooth; then
+if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan || uses_host_call salam_host_ble_connect ||
+    wants_permission bluetooth; then
     BLUETOOTH=1
     HOST_DEFS="$HOST_DEFS -DSALAM_HOST_BLUETOOTH=1"
     HOST_LIBS="$HOST_LIBS -framework CoreBluetooth"
@@ -499,7 +500,7 @@ if [ "$CONTACTS" = 1 ]; then
     add_usage NSContactsUsageDescription "$NAME reads your contacts."
 fi
 if [ "$BLUETOOTH" = 1 ]; then
-    add_usage NSBluetoothAlwaysUsageDescription "$NAME uses Bluetooth to find nearby devices."
+    add_usage NSBluetoothAlwaysUsageDescription "$NAME uses Bluetooth to find and connect to nearby devices."
 fi
 for name in $PERMS; do
     case $name in

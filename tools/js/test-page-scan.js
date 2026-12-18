@@ -109,6 +109,33 @@ const watch = () => {
   };
 };
 
+// One code that stays in view, and a clock that makes each search look like it
+// took more than a second.
+const slowAndStill = (rows) => {
+  const now = performance.now.bind(performance);
+  window.asked = 0;
+  performance.now = () => now() + 1100 * window.asked++;
+  navigator.mediaDevices.getUserMedia = async () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 640;
+    canvas.height = 480;
+    const ctx = canvas.getContext("2d");
+    const draw = () => {
+      ctx.fillStyle = "#ddd";
+      ctx.fillRect(0, 0, 640, 480);
+      ctx.fillStyle = "#111";
+      rows.forEach((row, y) => {
+        [...row].forEach((dot, x) => {
+          if (dot === "#") ctx.fillRect(215 + x * 10, 135 + y * 10, 10, 10);
+        });
+      });
+    };
+    draw();
+    setInterval(draw, 50);
+    return canvas.captureStream(20);
+  };
+};
+
 (async () => {
   const server = http.createServer((_req, res) => {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -126,13 +153,14 @@ const watch = () => {
     ],
   });
   const errors = [];
-  const visit = async (allowed) => {
+  const visit = async (allowed, still) => {
     const context = await browser.newContext();
     if (allowed) await context.grantPermissions(["camera"], { origin: home });
     const page = await context.newPage();
     page.setDefaultTimeout(15000);
     page.on("pageerror", (e) => errors.push(e.message));
     await page.addInitScript(watch);
+    if (still) await page.addInitScript(slowAndStill, QR);
     await page.goto(home);
     return page;
   };
@@ -182,18 +210,16 @@ const watch = () => {
     await page.click("#keep");
     check("keeps reading", await until(page, "count", "3"));
     check("stays open", (await text(page, "state")) === "running");
-    const seen = await page.evaluate(
-      () =>
-        new Promise((done) => {
-          const all = new Set();
-          const look = () => {
-            all.add(document.getElementById("text").textContent);
-            if (all.size > 1) done([...all].sort());
-            else requestAnimationFrame(look);
-          };
-          look();
-        }),
-    );
+    const seen = await page
+      .waitForFunction(() => {
+        window.read ??= new Set();
+        window.read.add(document.getElementById("text").textContent);
+        return window.read.size > 1 && [...window.read].sort();
+      })
+      .then(
+        (all) => all.jsonValue(),
+        () => [],
+      );
     check(
       "reads both codes",
       String(seen) === String([BAR_TEXT, QR_TEXT]),
@@ -229,6 +255,26 @@ const watch = () => {
           () => true,
           () => false,
         ),
+    );
+    await page.context().close();
+
+    page = await visit(true, true);
+    await page.click("#keep");
+    check("finds the code in view", await until(page, "count", "1"));
+    const asked = await page.evaluate(() => window.asked);
+    check(
+      "goes on searching",
+      await page
+        .waitForFunction((n) => window.asked >= n, asked + 6)
+        .then(
+          () => true,
+          () => false,
+        ),
+    );
+    check(
+      "reports a code in view once",
+      (await text(page, "count")) === "1",
+      await text(page, "count"),
     );
     await page.context().close();
 

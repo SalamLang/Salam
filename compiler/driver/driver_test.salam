@@ -336,7 +336,6 @@ func discover_tests(path: str, tf &: TestFile): bool:
     tf.parsed = lexed and parsed
     entry := lp.Entry(tf.pack)
     mut first := -1
-    mut last_import := -1
     each nid in at.Get(a, prog).list:
         n := at.Get(a, nid)
         if n.synthetic:
@@ -346,7 +345,6 @@ func discover_tests(path: str, tf &: TestFile): bool:
             first = n.begin_index as int
         end
         if n.kind == at.AST_IMPORT:
-            last_import = n.begin_index as int
             spec := n.value_kind == tok.TV_STRING ? n.value_str : n.name
             if str.Equals(spec, "testing") or lp.IdentEqual(spec, "آزمایش"):
                 tf.has_testing = true
@@ -378,9 +376,7 @@ func discover_tests(path: str, tf &: TestFile): bool:
         end
     end
     at.FreeAst(a)
-    if last_import >= 0:
-        tf.insert_at = last_import
-    else first >= 0:
+    if first >= 0:
         tf.insert_at = first
     end
     ret true
@@ -810,15 +806,6 @@ func test_line_start(text: str, i: int): int:
         k--
     end
     ret k
-end
-
-func test_next_line(text: str, i: int): int:
-    n := str.Len(text)
-    mut k := i
-    until k < n and co.ByteAt(text, k) != 10:
-        k++
-    end
-    ret k < n ? k + 1 : n
 end
 
 func salam_quote(s: str): str:
@@ -1761,6 +1748,9 @@ func forward_args(cmd &: process.Command, o: Dr):
     end
     if o.test_benchtime > 0:
         cmd.Arg("--benchtime=" + conv.FormatInt(o.test_benchtime) + "ns")
+    end
+    if o.test_benchmem:
+        cmd.Arg("--benchmem")
     end
     if str.Len(o.test_fuzz) > 0:
         cmd.Arg("--fuzz=" + o.test_fuzz)
@@ -2825,6 +2815,10 @@ func run_unit_file(opt &: Dr, path: str, tf0: TestFile, ex: Expectations): int:
     if opt.test_leaks:
         bopt.asan = true
         bopt.debug_info = true
+    end
+    if opt.test_benchmem:
+        bopt.defines = opt.defines.Copy()
+        bopt.defines.Push("SALAM_BENCHMEM")
     end
     exe := opt.interp ? "" : build_test_exe(bopt, vpath)
     if not opt.interp and str.Len(exe) == 0:
@@ -4239,6 +4233,21 @@ func run_test_files(
     ret failed > 0 ? 1 : 0
 end
 
+func benchmem_refused(opt &: Dr): bool:
+    if not opt.test_benchmem:
+        ret false
+    end
+    if opt.interp:
+        io.EPrintln(i18.Tr("salam test: --benchmem needs a compiled backend, not vm or tree"))
+        ret true
+    end
+    if opt.test_leaks:
+        io.EPrintln(i18.Tr("salam test: --benchmem and --leaks cannot be combined"))
+        ret true
+    end
+    ret false
+end
+
 func pick_fuzz_target(opt &: Dr, files &: Vector<str>): int:
     mut hit_files := Vector {} as Vector<str>
     defer hit_files.Free()
@@ -4341,6 +4350,10 @@ pub func TestOne(opt &: Dr): int:
         if tf.benches.Len() == 0 or (tf.has_main and not inline_ok):
             write_report(opt, "nomatch", 0, 0, 0, "no benchmarks")
             ret 0
+        end
+        if benchmem_refused(opt):
+            write_report(opt, "fail", 0, 0, 1, "--benchmem cannot run with these flags")
+            ret 2
         end
         tf.others = tf.fns
         tf.fns = tf.benches
@@ -4561,6 +4574,9 @@ pub func Test(opt0 &: Dr): int:
     end
     if opt.test_cover and opt.test_bench:
         io.EPrintln(i18.Tr("salam test: --cover and --bench cannot be combined"))
+        ret 2
+    end
+    if benchmem_refused(opt):
         ret 2
     end
     if str.Len(opt.test_fuzz) > 0:

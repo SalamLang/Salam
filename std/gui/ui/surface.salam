@@ -1,0 +1,335 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import math
+import gui.device
+import gui.paint
+import gui.window
+
+const _SF_SETTLE := 250 as i64
+
+mut _sf_seq := 0 as i64
+mut _sf_notifying := false
+mut _sf_fed := false
+mut _sf_late := 0 as i64
+
+@en "FrameFormat"
+@fa "قالب‌قاب"
+pub enum FrameFormat:
+    @en "RGBA"
+    @fa "قرمز سبز آبی آلفا"
+    RGBA, @en "NV12"
+    @fa "وای یو وی"
+    NV12
+end
+
+@en "VideoFrame"
+@fa "قاب‌ویدیو"
+pub struct VideoFrame:
+    @en "pixels"
+    @fa "پیکسل ها"
+    pub pixels: u8* = null
+    @en "width"
+    @fa "پهنا"
+    pub width: int = 0
+    @en "height"
+    @fa "بلندی"
+    pub height: int = 0
+    @en "stride"
+    @fa "گام ردیف"
+    pub stride: int = 0
+    @en "format"
+    @fa "قالب"
+    pub format: FrameFormat = FrameFormat.RGBA
+    @en "rotation"
+    @fa "چرخش"
+    pub rotation: int = 0
+    @en "mirror"
+    @fa "آینه"
+    pub mirror: bool = false
+end
+
+struct _Surface:
+    pub uid: int = 0
+    pub seq: i64 = 0
+    pub canvas: paint.Canvas = paint.Canvas {}
+end
+
+func _sf_find(node: int): int:
+    if _e.surfaces.Len() == 0 or node < 0 or node >= _e.ctl.Len():
+        ret -1
+    end
+    uid := _e.ctl[node].uid
+    repeat _e.surfaces.Len() in i:
+        if _e.surfaces[i].uid == uid:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _sf_key(node: int): i64:
+    i := _sf_find(node)
+    ret i < 0 ? 0 : _e.surfaces[i].seq
+end
+
+func _sf_drop(i: int):
+    mut s := _e.surfaces.Ref(i)
+    s.canvas.Free()
+    _e.surfaces.RemoveAt(i)
+end
+
+func _sf_free():
+    until _e.surfaces.Len() > 0:
+        _sf_drop(_e.surfaces.Len() - 1)
+    end
+    _e.surfaces.Free()
+    _sf_late = 0
+end
+
+func _sf_sweep():
+    if _e.surfaces.Len() == 0:
+        ret
+    end
+    mut i := _e.surfaces.Len() - 1
+    until i >= 0:
+        uid := _e.surfaces[i].uid
+        mut found := false
+        repeat math.MinI(_e.dom.nodes.Len(), _e.ctl.Len()) in n:
+            if _e.ctl[n].uid == uid and _live(n):
+                found = true
+                break
+            end
+        end
+        if not found:
+            _sf_drop(i)
+        end
+        i--
+    end
+end
+
+func _sf_natural(node: int, w &: f64, h &: f64): bool:
+    i := _sf_find(node)
+    if i < 0:
+        ret false
+    end
+    w = _e.surfaces[i].canvas.width as f64
+    h = _e.surfaces[i].canvas.height as f64
+    ret true
+end
+
+inline func _sf_byte(t: int): u32:
+    ret t < 0 ? 0 : (t > 16777215 ? 255 : (t >> 16) as u32)
+end
+
+func _sf_rgba(f: VideoFrame, stride: int, out: u32*, base: int, dx: int, dy: int):
+    repeat f.height in y:
+        mut s := y * stride
+        mut d := base + y * dy
+        repeat f.width:
+            a := f.pixels[s + 3] as u32
+            mut r := f.pixels[s] as u32
+            mut g := f.pixels[s + 1] as u32
+            mut b := f.pixels[s + 2] as u32
+            if a < 255:
+                r = (r * a + 127) / 255
+                g = (g * a + 127) / 255
+                b = (b * a + 127) / 255
+            end
+            out[d] = (a << 24) | (r << 16) | (g << 8) | b
+            s += 4
+            d += dx
+        end
+    end
+end
+
+func _sf_nv12(f: VideoFrame, stride: int, out: u32*, base: int, dx: int, dy: int):
+    chroma := stride * f.height
+    step := math.MaxI(stride, ((f.width + 1) / 2) * 2)
+    opaque := 0xFF000000 as u32
+    repeat f.height in y:
+        row := y * stride
+        uv := chroma + (y / 2) * step
+        mut d := base + y * dy
+        mut x := 0
+        until x < f.width:
+            u := (f.pixels[uv + x] as int) - 128
+            v := (f.pixels[uv + x + 1] as int) - 128
+            r := 91881 * v + 32768
+            g := 32768 - 22554 * u - 46802 * v
+            b := 116130 * u + 32768
+            y0 := (f.pixels[row + x] as int) << 16
+            out[d] = opaque | (_sf_byte(y0 + r) << 16) | (_sf_byte(y0 + g) << 8) | _sf_byte(y0 + b)
+            d += dx
+            if x + 1 < f.width:
+                y1 := (f.pixels[row + x + 1] as int) << 16
+                out[d] = opaque | (_sf_byte(y1 + r) << 16) | (_sf_byte(y1 + g) << 8) | _sf_byte(y1 + b)
+                d += dx
+            end
+            x += 2
+        end
+    end
+end
+
+func _sf_fill(f: VideoFrame, stride: int, turn: int, out: u32*):
+    w := f.width
+    h := f.height
+    mut base := 0
+    mut dx := 1
+    mut dy := w
+    switch turn:
+        90:
+            base = f.mirror ? 0 : h - 1
+            dx = h
+            dy = f.mirror ? 1 : -1
+            break
+        end
+        180:
+            base = f.mirror ? (h - 1) * w : w * h - 1
+            dx = f.mirror ? 1 : -1
+            dy = -w
+            break
+        end
+        270:
+            base = f.mirror ? w * h - 1 : (w - 1) * h
+            dx = -h
+            dy = f.mirror ? -1 : 1
+            break
+        end
+        else:
+            if f.mirror:
+                base = w - 1
+                dx = -1
+            end
+            break
+        end
+    end
+    if f.format == FrameFormat.NV12:
+        _sf_nv12(f, stride, out, base, dx, dy)
+    else:
+        _sf_rgba(f, stride, out, base, dx, dy)
+    end
+end
+
+func _sf_wake():
+    if _sf_notifying:
+        _sf_fed = true
+    else:
+        window.Wake()
+    end
+end
+
+func _sf_draw(at: int, f: VideoFrame, stride: int, turn: int):
+    _sf_seq++
+    mut s := _e.surfaces.Ref(at)
+    s.seq = _sf_seq
+    _sf_fill(f, stride, turn, s.canvas.pixels as u32*)
+end
+
+func _sf_resize(at: int, w: int, h: int): bool:
+    fresh := paint.NewCanvas(w, h)
+    mut s := _e.surfaces.Ref(at)
+    if fresh.pixels == null:
+        if s.canvas.pixels == null:
+            _sf_drop(at)
+        end
+        ret false
+    end
+    s.canvas.Free()
+    s.canvas = fresh
+    ret true
+end
+
+func _sf_measure(node: int):
+    _sync_flow(node)
+    if node < _e.fid.Len() and _e.fid[node] >= 0:
+        _e.tree.MarkDirty(_e.fid[node])
+    end
+    _e.dirty_layout = true
+end
+
+func _sf_show(node: int, f: VideoFrame): bool:
+    if node < 0 or _e.dom.nodes[node].kind != "canvas" or f.pixels == null:
+        ret false
+    end
+    if f.width <= 0 or f.height <= 0 or f.width > 8192 or f.height > 8192:
+        ret false
+    end
+    least := f.format == FrameFormat.NV12 ? f.width : f.width * 4
+    stride := f.stride == 0 ? least : f.stride
+    turn := ((f.rotation % 360) + 360) % 360
+    if stride < least or turn % 90 != 0:
+        ret false
+    end
+    turned := turn == 90 or turn == 270
+    w := turned ? f.height : f.width
+    h := turned ? f.width : f.height
+    mut at := _sf_find(node)
+    if at < 0:
+        _e.surfaces.Push(_Surface { uid = _e.ctl[node].uid })
+        at = _e.surfaces.Len() - 1
+    end
+    old := _e.surfaces[at].canvas
+    if old.width != w or old.height != h:
+        if not _sf_resize(at, w, h):
+            ret false
+        end
+        _sf_measure(node)
+    end
+    _sf_draw(at, f, stride, turn)
+    _sf_wake()
+    ret true
+end
+
+func _sf_clear(node: int):
+    at := _sf_find(node)
+    if at >= 0:
+        _sf_drop(at)
+        _sf_measure(node)
+        window.Wake()
+    end
+end
+
+func _device_changed():
+    _sf_fed = false
+    _sf_notifying = true
+    device.Notify()
+    _sf_notifying = false
+    if not _sf_fed:
+        Invalidate()
+        ret
+    end
+    if _sc_active():
+        _e.dirty_view = true
+    end
+    if _sf_late == 0:
+        _sf_late = window.Clock() + _SF_SETTLE
+    end
+end
+
+func _sf_settle():
+    if _sf_late > 0 and window.Clock() >= _sf_late:
+        _sf_late = 0
+        Invalidate()
+    end
+end
+
+func _sf_wait(ms: int): int:
+    if _sf_late == 0:
+        ret ms
+    end
+    left := math.MaxI(1, (_sf_late - window.Clock()) as int)
+    ret ms > 0 and ms < left ? ms : left
+end

@@ -19,7 +19,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
   - `device.mediasession` (media keys and "now playing") on the web and Linux, `device.system` (sleep, power source, heat, displays, drives) on Linux, Windows and macOS.
 - `gui.device` works on Windows, Linux and macOS desktops (notifications, secure storage, battery, keep awake, dark mode and more) and does more in the browser (secure storage, identity check, contacts). New calls: `WatchLocation` and `WatchHeading` for continuous location and compass, and `PlayPattern` and `PlayEffect` for haptics.
 - `video` and `audio` elements play in native pages on Android, iOS and Linux, and a native canvas can show live video frames.
-- WebRTC building blocks in pure Salam: `net.webrtc.stun`, `sdp`, `rtp`, `srtp`, `sctp` and `channel` (data channels), and DTLS 1.2 in `tls`. They have not been tried against a browser yet.
+- WebRTC building blocks in pure Salam: `net.webrtc.stun`, `turn` (a client for relay servers), `sdp`, `rtp`, `srtp`, `sctp` and `channel` (data channels), and DTLS 1.2 in `tls`. They have not been tried against a browser yet.
 - Media codecs in pure Salam: `audio.opus` (decoder, encoder and `.opus` files) and `video.vp8` (decoder).
 - `encoding.qrcode` and `encoding.barcode` make and read QR codes, Code 128, Code 39 and EAN, from pictures and camera frames.
 - Passkeys: `web.passkey` in the page and `net.webauthn` on the server. `web.pwa` and `web.storage` make web builds installable and keep data in IndexedDB.

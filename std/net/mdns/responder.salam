@@ -1,0 +1,205 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package mdns
+
+const _MAX_SERVICES := 64
+const _MAX_ANSWERS := 50
+
+@en "Responder"
+@fa "پاسخ‌گو"
+pub struct Responder:
+    @en "fd"
+    @fa "توصیفگر"
+    pub fd: i64 = -1
+    @en "config"
+    @fa "پیکربندی"
+    pub config: Config = Config {}
+    @en "services"
+    @fa "خدمت‌ها"
+    pub services: Vector<Service> = Vector {}
+    _window: i64 = 0
+    _answers: int = 0
+
+    @en "Add"
+    @fa "افزودن"
+    pub mut func Add(s: Service) throw:
+        mut p := Packet { response = true }
+        defer FreePacket(p)
+        _service_records(s, 120, true, p)
+        mut bytes := try Encode(p)
+        compress.BufFree(bytes)
+        if this.services.Len() >= _MAX_SERVICES or s.port < 1 or s.port > 65535:
+            throw Error.New(ErrorKind.InvalidArgument, "too many services, or a port outside 1 to 65535").Wrap("mdns")
+        end
+        mut own := Service {
+            name = str.Clone(s.name),
+            kind = str.Clone(s.kind),
+            host = str.Clone(s.host),
+            port = s.port
+        }
+        if s.address.Len() > 0:
+            own.address = str.Clone(s.address)
+        end
+        each v in s.text:
+            own.text.Push(v)
+        end
+        this.services.Push(own)
+        try _send(rawsock.FromFd(this.fd), this.config.group, this.config.port, p)
+    end
+
+    @en "Step"
+    @fa "گام"
+    pub mut func Step(wait_ms: int): bool throw:
+        sock := rawsock.FromFd(this.fd)
+        if not rawsock.WaitReadable(sock, wait_ms):
+            ret false
+        end
+        buf := mem.Allocate(_MAX_PACKET as u64)
+        defer mem.Free(buf)
+        mut host := ""
+        mut port := 0
+        n := rawsock.RecvFromBytes(sock, buf, _MAX_PACKET, host, port)
+        now := time.MonoMillis()
+        if now - this._window >= 1000:
+            this._window = now
+            this._answers = 0
+        end
+        if n <= 0 or this._answers >= _MAX_ANSWERS or not _is_local(host):
+            ret false
+        end
+        mut asked := Packet {}
+        try:
+            asked = try Decode(buf, n)
+        catch e:
+            e.Release()
+            ret false
+        end
+        defer FreePacket(asked)
+        if asked.response:
+            ret false
+        end
+        direct := port != this.config.port
+        mut answer := Packet { response = true }
+        defer FreePacket(answer)
+        each s in this.services:
+            mut hit := false
+            each q in asked.questions:
+                hit = hit or _asks_for(q, s)
+            end
+            if hit:
+                _service_records(s, direct ? 10 : 120, not direct, answer)
+            end
+        end
+        if answer.records.Len() == 0:
+            ret false
+        end
+        if direct:
+            answer.id = asked.id
+            each q in asked.questions:
+                answer.questions.Push(Question { name = _copy_labels(q.name), rtype = q.rtype })
+            end
+        end
+        this._answers++
+        try _send(sock, direct ? host : this.config.group, port, answer)
+        ret true
+    end
+
+    @en "Close"
+    @fa "بستن"
+    pub mut func Close():
+        if this.fd < 0:
+            ret
+        end
+        sock := rawsock.FromFd(this.fd)
+        each s in this.services:
+            mut p := Packet { response = true }
+            _service_records(s, 0, true, p)
+            try:
+                try _send(sock, this.config.group, this.config.port, p)
+            catch e:
+                e.Release()
+            end
+            FreePacket(p)
+        end
+        rawsock.Close(sock)
+        this.fd = -1
+        FreeServices(this.services)
+    end
+end
+
+func _is_local(address: str): bool:
+    raw := rawsock.ResolveAddr4Raw(address)
+    a := raw & 255
+    b := (raw >> 8) & 255
+    ret a == 127 or a == 10 or (a == 192 and b == 168) or (a == 169 and b == 254) or
+        (a == 172 and b >= 16 and b < 32)
+end
+
+func _service_records(s: Service, ttl: int, flush: bool, out &: Packet):
+    out.records.Push(Record {
+        name = _local_name(s.kind),
+        rtype = dns.TypePTR,
+        ttl = ttl,
+        target = _service_name(s.name, s.kind)
+    })
+    out.records.Push(Record {
+        name = _service_name(s.name, s.kind),
+        rtype = TypeSRV,
+        ttl = ttl,
+        flush = flush,
+        port = s.port,
+        target = str.Split(s.host, ".")
+    })
+    mut note := Record { name = _service_name(s.name, s.kind), rtype = dns.TypeTXT, ttl = ttl, flush = flush }
+    each v in s.text:
+        note.text.Push(v)
+    end
+    out.records.Push(note)
+    if s.address.Len() > 0:
+        out.records.Push(Record {
+            name = str.Split(s.host, "."),
+            rtype = dns.TypeA,
+            ttl = ttl,
+            flush = flush,
+            address = str.Clone(s.address)
+        })
+    end
+end
+
+func _asks_for(q: Question, s: Service): bool:
+    mut kind := _local_name(s.kind)
+    mut full := _service_name(s.name, s.kind)
+    mut host := str.Split(s.host, ".")
+    any := q.rtype == TypeAny
+    hit := ((any or q.rtype == dns.TypePTR) and _same_name(q.name, kind)) or
+        ((any or q.rtype == TypeSRV or q.rtype == dns.TypeTXT) and _same_name(q.name, full)) or
+        ((any or q.rtype == dns.TypeA) and _same_name(q.name, host))
+    dnswire.FreeLabels(kind)
+    dnswire.FreeLabels(full)
+    dnswire.FreeLabels(host)
+    ret hit
+end
+
+@en "NewResponder"
+@fa "پاسخ‌گوی جدید"
+pub func NewResponder(config: Config): Responder throw:
+    sock := rawsock.BindShared(_is_group(config.group) ? "" : config.group, config.port)
+    if not rawsock.Ok(sock) or not _prepare(sock, config, true):
+        rawsock.Close(sock)
+        throw Error.New(ErrorKind.Unavailable, "the discovery port could not be opened").Wrap("mdns")
+    end
+    mut own := config
+    own.port = rawsock.LocalPort(sock)
+    ret Responder { fd = sock.fd, config = own }
+end

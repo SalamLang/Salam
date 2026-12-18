@@ -94,8 +94,8 @@ const char *salam_host_camera_list(void)
 int salam_host_camera_open(int facing, int width, int height, int fps)
 {
     int ok;
+    /* Camera.open reports STARTING, which lets frames in, once the old session is closed. */
     camera_forget();
-    camera_set_live(1);
     camera_set_state(1);
     ok = camera_call_bool(camera_open_mid, facing, width, height, fps, 4);
     if (!ok) {

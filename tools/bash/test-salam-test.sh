@@ -218,6 +218,14 @@ step test drift --update
 echo "== drift files"
 cat drift/lines.out drift/expect.test.salam
 step test drift
+mkdir nodrift
+printf 'import io\nimport time\n\nfunc main:\n    println "part"\n    io.Flush()\n    time.Sleep(60000)\nend\n' >nodrift/slow.salam
+printf 'part\nrest\n' >nodrift/slow.out
+printf '2\n' >nodrift/slow.timeout
+printf '// EXPECT: whole\nfunc main: int:\n    println "half"\n    ret 4\nend\n' >nodrift/exit.test.salam
+step test nodrift --update
+echo "== nodrift files"
+cat nodrift/slow.out nodrift/exit.test.salam
 mkdir bench
 {
     printf 'func bench_add():\n    mut s := 0\n    repeat 50 in i:\n        s += i\n    end\n'

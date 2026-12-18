@@ -577,10 +577,7 @@ async function main() {
     activeEditor = undefined;
     sentText.length = 0;
     commands.get(id)(en.uri.fsPath, name);
-    await waitFor(
-      () => sentText.length >= 2,
-      `${id} lens starts a task`,
-    );
+    await waitFor(() => sentText.length >= 2, `${id} lens starts a task`);
     assert.strictEqual(sentText[0], `cd ${q(work)}`);
     assert.strictEqual(sentText[1], expectLast);
   };
@@ -694,19 +691,13 @@ async function main() {
     };
     sentText.length = 0;
     commands.get("salam.run")();
-    await waitFor(
-      () => sentText.length >= 2,
-      "project run starts a task",
-    );
+    await waitFor(() => sentText.length >= 2, "project run starts a task");
     assert.strictEqual(sentText[0], `cd ${q(proj)}`);
     assert.strictEqual(sentText[1], `${fc} run ${q("--platform=web")}`);
     await commands.get("salam.selectPlatform")();
     sentText.length = 0;
     commands.get("salam.build")();
-    await waitFor(
-      () => sentText.length >= 2,
-      "project build starts a task",
-    );
+    await waitFor(() => sentText.length >= 2, "project build starts a task");
     assert.strictEqual(sentText[1], `${fc} build ${q("--platform=web")}`);
   }
 
@@ -855,7 +846,7 @@ main()
   .finally(() => {
     fs.rmSync(work, { recursive: true, force: true });
     if (failures.length > 0) {
-      for (const f of failures) console.error(f && f.stack ? f.stack : f);
+      for (const f of failures) console.error(f?.stack ? f.stack : f);
       console.error(`FAIL: ${failures.length} error(s) in ${extPath}`);
       process.exit(1);
     }

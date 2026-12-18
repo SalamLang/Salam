@@ -533,7 +533,7 @@ SRC
 // زبان: فارسی
 همگانی بخش تابلو:
     جعبه:
-        جهت = SITE_DIR
+        جهت = (SITE_DIR برابر "rtl") ? "راست به چپ" : "چپ به راست"
         پاراگراف:
             محتوا = "سلام"
         پایان
@@ -550,7 +550,7 @@ SRC
     cat >"$site/components/board.salam" <<'SRC'
 pub component Board:
     box:
-        direction = SITE_DIR
+        direction = SITE_DIR == "rtl" ? "rtl" : "ltr"
         paragraph:
             content = "hi"
         end
@@ -558,12 +558,12 @@ pub component Board:
 end
 SRC
 fi
-broken "constants without salam.cfg" . site/components/board.salam SITE_DIR
+broken "constants without salam.cfg" . site/components/board.salam SITE_LANG
 printf 'const SITE_LANG = "%s"\nconst SITE_DIR = "ltr"\n' "$lang" >"$site/salam.cfg"
 clean "component with constants of salam.cfg" . site/components/board.salam
 clean "component with constants from inside" site/components board.salam
 clean "main with constants of salam.cfg" site main.salam
-if run . check site/components/board.salam '-dSITE_DIR="upwards"'; then
+if run . check site/components/board.salam '-dSITE_LANG="upwards"'; then
     fail "a constant given with -d wins"
 else
     echo "a constant given with -d wins: ok"

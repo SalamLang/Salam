@@ -18,13 +18,17 @@ Two names are recognised, in English and Persian projects alike:
 - `*_test.salam` (for example `math_test.salam`)
 - `*.test.salam` (for example `parser.test.salam`)
 
+The translated copy that `salam translate` writes beside a test file, such as
+`math_test.fa.salam` or `math_test.en.salam`, is a test file too.
+
 A program `name.salam` that has a golden output file beside it (`name.out`, see
 [Golden files](#golden-files)) is a test too, unless its name starts with `_`.
 This is how the example programs under `tests/` are found. Such a file is run
 as a program even when it also has `test_` functions.
 
 Directories named `.git`, `node_modules`, `build`, `out`, `target`, `dist`,
-`vendor`, `bin` and `obj` are skipped. Files are sorted and de-duplicated, so
+`vendor`, `bin` and `obj` are skipped. Files are sorted, and a file that is
+named twice (`a` and `./a`, or a directory and one inside it) runs once, so
 the output is stable. `salam test --list` prints the discovered files without
 running anything.
 
@@ -182,7 +186,7 @@ comment inside a function body is not a directive.
 | `ARGS` / `آرگومانها` | Extra arguments for the compiler in check mode |
 | `FLAGS` / `پرچم` | Compiler options for this file, as on the command line (`--ownership=error`, `--backend=vm`); only the first one counts |
 | `DEFINE` / `تعریف` | Define a name for conditional compilation, like `-DNAME` |
-| `CONST` / `ثابت` | Define a constant, like `-dNAME=VALUE`; the name is written in ASCII capitals, digits and `_` (`LIMIT=۴۲` is fine in a Persian file) |
+| `CONST` / `ثابت` | Define a constant, like `-dNAME=VALUE`; an English name is written in capitals, digits and `_` (`LIMIT=42`), a Persian name as it is in the program (`حد=۴۲`) |
 | `EXPECT-BASE` / `انتظار پایه` | Same as `EXPECT` for a program (`run-tests.sh` uses it to check the whole page of a web test) |
 
 The words of a Persian directive may be separated by a space, a hyphen, a
@@ -253,6 +257,7 @@ files. Read the diff before you commit it.
 | `--update` | Rewrite `.out`, `.err` and `// EXPECT:` lines from the actual output (see Golden files) |
 | `--verbose` | Also print the `=== RUN` and `--- PASS` lines and the output of passing tests and programs |
 | `--bench` | Run the `bench_` functions instead of the tests and print `ns/op` for each (see Benchmarks) |
+| `--benchmem` | Run the benchmarks and also print bytes and allocations per op (see Benchmarks) |
 | `--benchtime=DURATION` | With `--bench`, run each benchmark for about this long (`2s`, `500ms`, `1.5s`; default `100ms`) |
 | `--fuzz=NAME` | Fuzz the one `fuzz_` function whose name matches `NAME` (same patterns as `--run`) with generated inputs (see Fuzz tests) |
 | `--fuzztime=DURATION` | With `--fuzz`, stop after about this long (default `10s`) |
@@ -316,7 +321,11 @@ a `bench_` function, the benchmark runs, as with `--bench`.
 
 Every run remembers its failures, per working directory, in a small file under
 the system temporary directory. `salam test --rerun-failed` runs only those
-tests, and says so when the last run had none.
+tests, and says so when the last run had none. When a recorded test is no
+longer in its file, for example after a rename, the whole file runs. When the
+file is gone or has no tests left, the normal selection runs. A failure stays
+recorded until a run in which it passes, and a `--rerun-failed` that runs
+nothing ends with exit code 1.
 
 ## Order and repetition
 
@@ -499,9 +508,18 @@ did not open, a value that the next steps index into).
 
 `AssertThrows`, `AssertThrowsCode` and `AssertNoThrow` take a lambda declared
 `throw` (or one with no `throw`, which never throws) and an optional label.
-The lambda runs once; the test goes on either way. A `Require` or `Fatal` that
-fails inside the lambda has already reported its failure, so it counts neither
-as the expected error nor as an unexpected one, and only the lambda stops.
+The lambda runs once; the test goes on either way.
+
+`Require`, `Fatal` and `Skip` inside that lambda stop only the lambda, not the
+test around it:
+
+- A `Require` or `Fatal` that fails there has already reported its failure. It
+  counts neither as the expected error nor as an unexpected one, and the test
+  still fails.
+- `Skip` there also counts as neither. The lines after the assertion still run,
+  and the test ends as skipped unless something in it fails.
+
+To stop the whole test, call them outside the lambda.
 
 ```salam fragment
 func test_parse_errors():
@@ -620,6 +638,27 @@ visible. `--run=NAME` picks benchmarks by name and
 Use `--backend=c`, `llvm` or `native` for real numbers; the interpreters
 (`vm`, `tree`) run the same code much slower.
 
+`--benchmem` runs the benchmarks (it implies `--bench`) and adds the memory one
+iteration asks for, rounded down, to each line:
+
+```
+bench bench_join: 41.7 ns/op (2097152 runs), 64 B/op, 1 allocs/op
+```
+
+`Loop` and `BenchReset` leave the setup out of these numbers as well, and
+`--format=teamcity` emits them as two more `buildStatisticValue` messages.
+
+- The count is built into the test program only with `--benchmem`, so other runs
+  pay nothing. Compare times from runs without it.
+- It counts what goes through `std/mem`: strings, `new`, closures, `Vector`,
+  `HashMap` and calls such as `mem.Allocate`. Memory that a foreign C function
+  or an `extern` call to `malloc` takes is not seen.
+- A reallocation counts as one allocation of the new size, and memory that is
+  freed again still counts.
+- The counters are not atomic. In a benchmark that allocates on several threads
+  the numbers are approximate.
+- The interpreters (`--backend=vm` and `tree`) and `--leaks` refuse it.
+
 ## Fuzz tests: `fuzz_` functions
 
 A function named `fuzz_...` (Persian: a name whose first word is `فازینگ`) that
@@ -722,9 +761,8 @@ subdirectories of `testdata`. A name that starts with `/`, has a `..` part,
 or contains `\` or `:` is a failure, so a test never reads or writes a file
 outside `testdata`. Run the tests with `SALAM_TEST_UPDATE=1`
 (what `salam test --update` sets) to write the files instead. A file whose
-content changes gets an `updated <path>` line in the test's output
-(`--verbose` shows it for a passing test). Review the change with `git diff`
-and commit the files with the test.
+content changes is listed with `updated <path>`, as for `.out` files. Review the
+change with `git diff` and commit the files with the test.
 
 ```salam fragment
 func test_render_report():
@@ -748,7 +786,7 @@ A missing file fails the test with a hint to run with `--update`.
 | `testing.GenChar()`, `GenFaChar()` | one character as a `str`: printable ASCII from the `GenStr` set, or a Persian letter |
 | `testing.GenText(maxlen)` | a string of at most `maxlen` characters mixing ASCII, Persian letters and digits, ZWNJ, punctuation, other scripts and emoji |
 | `testing.GenF64(lo, hi)` | a float in `lo..hi` (`hi` excluded) |
-| `testing.GenPick(v)` | one item of a non-empty `Vector<T>` |
+| `testing.GenPick(v)` | one item of a `Vector<T>`, which must not be empty: an empty one stops the program with an index out of range |
 | `testing.GenInts(maxlen, lo, hi)` | a `Vector<int>` of at most `maxlen` numbers; the caller frees it |
 | `testing.Property(name, runs, prop)` | call `prop(case)` `runs` times, each time with a fresh seed derived from a base seed; the first `false` fails the test and names the case |
 | `testing.PropertyInt(name, runs, lo, hi, prop)` | call `prop(x)` with numbers in `lo..hi`; a failing number is shrunk toward the value of the range nearest 0 |
@@ -792,7 +830,8 @@ need it later. A property failure points at the line of the `Property*` call.
 
 `salam test --cover` rewrites the source files a unit test file pulls in with
 `include "file.salam"` (recursively) so that every statement that starts its own
-line counts how often it runs. The test files themselves, the standard library
+line counts how often it runs. Line numbers in failures and panics stay those of
+your files. The test files themselves, the standard library
 and `pure` or `server` functions are not instrumented. After the run it prints
 one line per file with the covered and total statement lines, the lines that
 never ran, and a total. `--cover-out=FILE` also writes the numbers as an lcov
@@ -807,8 +846,12 @@ and `--bench` are refused.
 
 ## Exit codes
 
-- `0`: every selected test passed (skipped files do not fail the run)
-- `1`: at least one test failed, or `--run` matched nothing
+- `0`: every selected test passed (skipped files do not fail the run).
+  When a named file or directory holds no test, the run prints `no tests to run`
+  (or that it found no test files) and also ends with `0`. A `--run=parent/sub`
+  whose `sub` matches no subtest runs the parent and says so.
+- `1`: at least one test failed, or `--run`, `--fuzz` or `--rerun-failed` found
+  no test to run
 - `2`: the command itself is wrong (a file cannot be read, an unknown
   `--format`, a `FILE:LINE` that no test function holds)
 - `130`: stopped with Ctrl+C (or `SIGTERM`) on Linux and macOS; the running tests
@@ -835,6 +878,9 @@ failure in a subtest has the subtest's name before the message. `line` is the
 line of the test function. JUnit puts the same text in `<failure>`, and
 TeamCity in the `details` attribute of `testFailed`.
 
+JSON and JUnit output is always valid UTF-8: a byte that is not becomes U+FFFD,
+and so does a NUL byte. In JUnit other control characters become `?`.
+
 A whole-program or compile-check file is one test named after the file.
 `--format=junit` prints a JUnit XML report on standard output, one
 `<testsuite>` per file and one `<testcase>` per test with its `file` and
@@ -849,8 +895,9 @@ salam test --format=junit > report.xml
 messages for editors and CI. TeamCity output is never shortened: passing tests
 are reported too. `--report=FILE`
 writes one tab-separated line per file: status (`pass`/`fail`/`skip`/`nomatch`/
-`notrun`), path, test count, passed, failed, and a reason. It is useful from
-scripts that need a summary without parsing text. A single-file run (`--one`)
+`notrun`), path, test count, passed, failed, and a reason. Skipped tests are in
+the count but not in `passed`. It is useful from scripts that need a summary
+without parsing text. A single-file run (`--one`)
 writes the same information in the older three-line form instead.
 
 ## Backend conformance

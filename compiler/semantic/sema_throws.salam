@@ -822,11 +822,139 @@ func th_wrap_return(s &: Sema, a &: at.Ast, nid: int):
     at.Put(a, nid, nv)
 end
 
-func th_verify_clone_throw(s &: Sema, a &: at.Ast, expr: int):
+func th_core_method(s &: Sema, a &: at.Ast, call: int): str:
+    if call == 0 or at.KindOf(a, call) != at.AST_CALL or not s.call_decl.Has(call):
+        ret ""
+    end
+    d := s.call_decl.Get(call)
+    if d <= 0 or not str.Contains(at.At(a, d).src_file, "std/core/core.salam"):
+        ret ""
+    end
+    ret at.At(a, d).name
+end
+
+func th_join_node(a &: at.Ast, nid: int): bool:
+    n := at.Get(a, nid)
+    ret n.kind == at.AST_BINARY and n.op == tok.TK_PLUS and str.Equals(n.type_str, "str")
+end
+
+func th_built_field(s &: Sema, a &: at.Ast, nid: int, field: str): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_STRUCT_LIT:
+        repeat n.list.Len() in i:
+            fi := at.Get(a, n.list.Get(i))
+            if str.Equals(fi.name, field):
+                ret th_join_node(a, fi.a)
+            end
+        end
+        ret false
+    end
+    name := th_core_method(s, a, nid)
+    if str.Equals(name, "New") or str.Equals(name, "At"):
+        ret str.Equals(field, "message") and n.list.Len() > 1 and th_join_node(a, n.list.Get(1))
+    end
+    if str.Equals(field, "path") and str.Equals(name, "WithPath"):
+        ret n.list.Len() > 0 and th_join_node(a, n.list.Get(0))
+    end
+    if name == "" or at.KindOf(a, n.a) != at.AST_MEMBER:
+        ret false
+    end
+    ret th_built_field(s, a, at.At(a, n.a).a, field)
+end
+
+func th_built_error(s &: Sema, a &: at.Ast, nid: int): bool:
+    if nid == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_STRUCT_LIT:
+        errt := th_error_type(s)
+        if errt < 0 or n.sema_type != errt:
+            ret false
+        end
+        repeat n.list.Len() in i:
+            fi := at.At(a, n.list.Get(i))
+            if fi.kind != at.AST_FIELD_INIT or str.StartsWith(fi.name, "heap_") or
+                str.StartsWith(fi.name, "owns_") or str.StartsWith(fi.name, "made_"):
+                ret false
+            end
+        end
+        ret true
+    end
+    name := th_core_method(s, a, nid)
+    if str.Equals(name, "New") or str.Equals(name, "At"):
+        ret true
+    end
+    if name == "" or at.KindOf(a, n.a) != at.AST_MEMBER:
+        ret false
+    end
+    recv := at.At(a, n.a).a
+    if str.Equals(name, "Clone"):
+        ret true
+    end
+    if str.Equals(name, "OwnMessage"):
+        ret th_built_field(s, a, recv, "message") and th_built_error(s, a, recv)
+    end
+    if str.Equals(name, "OwnPath"):
+        ret th_built_field(s, a, recv, "path") and th_built_error(s, a, recv)
+    end
+    if str.Equals(name, "Wrap") or str.StartsWith(name, "_Wrap") or str.StartsWith(name, "With") or
+        str.Equals(name, "Locate"):
+        ret th_built_error(s, a, recv)
+    end
+    ret false
+end
+
+func th_count_name(a &: at.Ast, nid: int, name: str): int:
+    if nid == 0:
+        ret 0
+    end
+    n := at.Get(a, nid)
+    mut total := n.kind == at.AST_IDENTIFIER and su_ident_eq(n.name, name) ? 1 : 0
+    total += th_count_name(a, n.a, name) + th_count_name(a, n.b, name) + th_count_name(a, n.c, name) +
+        th_count_name(a, n.d, name)
+    repeat n.list.Len() in i:
+        total += th_count_name(a, n.list.Get(i), name)
+    end
+    ret total
+end
+
+func th_caught_base(s &: Sema, a &: at.Ast, nid: int): bool:
+    mut cur := nid
+    until cur != 0 and at.KindOf(a, cur) == at.AST_CALL and at.At(a, cur).a != 0 and
+        at.KindOf(a, at.At(a, cur).a) == at.AST_MEMBER:
+        cur = at.At(a, at.At(a, cur).a).a
+    end
+    if cur == 0 or at.KindOf(a, cur) != at.AST_IDENTIFIER:
+        ret false
+    end
+    init := th_local_init(s, a, cur, true)
+    ret init != 0 and at.KindOf(a, init) == at.AST_IDENTIFIER and str.StartsWith(
+        at.At(a, init).name, "__te"
+    )
+end
+
+func th_fresh_throw(s &: Sema, a &: at.Ast, expr: int, et: int, ci: int): bool:
+    if ty_at(s, et).kind == TY_STR or th_built_error(s, a, expr):
+        ret true
+    end
+    if ci >= 0 or s.lam.Len() > 0 or s.cur_func == 0 or at.KindOf(a, expr) != at.AST_IDENTIFIER:
+        ret false
+    end
+    d := sig_at(s, s.cur_func).decl
+    ret d != 0 and th_built_error(s, a, th_local_init(s, a, expr, true)) and th_count_name(
+        a, at.At(a, d).a, at.At(a, expr).name
+    ) == 1
+end
+
+func th_verify_throw(s &: Sema, a &: at.Ast, expr: int, fresh: bool):
     if not s.pass_throwers.Has(s.cur_func):
         ret
     end
-    if s.lam.Len() == 0 and th_clone_base(s, a, expr):
+    if s.lam.Len() == 0 and (fresh or th_caught_base(s, a, expr)):
         ret
     end
     fnid := s.pass_throwers.Get(s.cur_func)
@@ -859,13 +987,14 @@ func th_check_throw(s &: Sema, a &: at.Ast, nid: int):
     end
     tag := str.FromInt(nid as i64)
     tmp := "__th" + tag
-    clone_shape := th_clone_shape(a, n.a)
+    own_text := th_leftmost_text(a, n.a)
     et := sema_check_expr(s, a, n.a)
     if type_is_error(s, et):
         ret
     end
-    if clone_shape:
-        th_verify_clone_throw(s, a, n.a)
+    fresh := th_fresh_throw(s, a, n.a, et, ci)
+    if not own_text:
+        th_verify_throw(s, a, n.a, fresh)
     end
     errt := th_error_type(s)
     mut val := 0
@@ -912,7 +1041,7 @@ func th_check_throw(s &: Sema, a &: at.Ast, nid: int):
         ret
     end
     if ci >= 0:
-        th_note_source(s, ci, false)
+        th_note_source(s, ci, fresh)
         c := s.try_ctx.Get(ci)
         mut stmts := Vector {} as Vector<int>
         th_fail_stmts(a, sp, c, val, stmts)
@@ -956,17 +1085,6 @@ func th_core_clone(s &: Sema, a &: at.Ast, call: int): bool:
     ret str.Equals(at.At(a, d).name, "Clone")
 end
 
-func th_clone_base(s &: Sema, a &: at.Ast, nid: int): bool:
-    n := at.Get(a, nid)
-    if n.kind != at.AST_CALL or n.a == 0 or at.KindOf(a, n.a) != at.AST_MEMBER:
-        ret false
-    end
-    if th_core_clone(s, a, nid):
-        ret true
-    end
-    ret th_core_wrap(s, a, nid) and th_clone_base(s, a, at.At(a, n.a).a)
-end
-
 func th_wrap_variant(s &: Sema, a &: at.Ast, call: int, callee: int, m: int): str:
     d := sym_at(s, m).decl
     if d <= 0 or at.ChildCount(a, call) != 1 or not str.Equals(at.At(a, d).name, "Wrap") or
@@ -1008,24 +1126,6 @@ func th_scan_clean(a &: at.Ast, nid: int, name: str): bool:
         end
     end
     ret true
-end
-
-func th_clone_shape(a &: at.Ast, nid: int): bool:
-    if nid == 0:
-        ret false
-    end
-    n := at.Get(a, nid)
-    if n.kind != at.AST_CALL or n.a == 0 or at.KindOf(a, n.a) != at.AST_MEMBER:
-        ret false
-    end
-    m := at.At(a, n.a)
-    if th_err_name_is(m.name, "Clone", "همسان") and at.ChildCount(a, nid) == 0:
-        ret th_scan_clean(a, m.a, "")
-    end
-    if th_err_name_is(m.name, "Wrap", "بپیچ") and at.ChildCount(a, nid) == 1:
-        ret th_scan_clean(a, at.Child(a, nid, 0), "") and th_clone_shape(a, m.a)
-    end
-    ret false
 end
 
 func th_rethrow_expr(a &: at.Ast, nid: int, name: str): bool:
@@ -1146,11 +1246,17 @@ func th_throws_own_text(a &: at.Ast, nid: int, pass: bool): bool:
     if n.kind == at.AST_TRY_BLOCK and pass and th_catch_rethrow(a, nid):
         ret th_throws_own_text(a, n.a, pass)
     end
+    if n.kind == at.AST_TRY_PREFIX and pass:
+        ret th_scan_clean(a, n.a, "") and th_scan_clean(a, n.b, "")
+    end
+    if n.kind == at.AST_TRY_BLOCK and pass and th_scan_clean(a, n.b, ""):
+        ret th_throws_own_text(a, n.a, pass)
+    end
     if n.kind == at.AST_TRY or n.kind == at.AST_TRY_PREFIX or n.kind == at.AST_TRY_BLOCK:
         ret false
     end
     if n.kind == at.AST_THROW and not th_leftmost_text(a, n.a):
-        ret pass and th_clone_shape(a, n.a)
+        ret pass and n.a != 0 and th_scan_clean(a, n.a, "")
     end
     if not (th_throws_own_text(a, n.a, pass) and th_throws_own_text(a, n.b, pass) and th_throws_own_text(
         a, n.c, pass
@@ -1184,7 +1290,7 @@ func th_count_prefix(a &: at.Ast, nid: int): int:
         ret 0
     end
     n := at.Get(a, nid)
-    if n.kind == at.AST_TRY_BLOCK:
+    if n.kind == at.AST_TRY_BLOCK or (n.kind == at.AST_TRY_PREFIX and n.b != 0):
         ret 0
     end
     mut total := n.kind == at.AST_TRY_PREFIX ? 1 : 0

@@ -1,0 +1,500 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package opus
+
+import archive
+import audio
+import compress
+import math
+import str
+
+const _OGG_CONTINUED := 1
+const _OGG_FIRST := 2
+const _OGG_LAST := 4
+
+struct _OggPage:
+    pub flags: int = 0
+    pub granule: i64 = 0 as i64
+    pub serial: int = 0
+    pub number: int = 0
+    pub segments: int = 0
+    pub body: int = 0
+    pub next: int = 0
+end
+
+struct _OggFile:
+    pub channels: int = 0
+    pub skip: int = 0
+    pub gain: f64 = 1.0
+    pub frames: int = 0
+    pub samples: int = 0
+    pub data: compress.ByteBuf = compress.ByteBuf {}
+    pub sizes: Vector<int> = Vector {}
+end
+
+struct _OggWriter:
+    pub out: compress.ByteBuf = compress.ByteBuf {}
+    pub body: compress.ByteBuf = compress.ByteBuf {}
+    pub lacing: compress.ByteBuf = compress.ByteBuf {}
+    pub number: int = 0
+end
+
+func _crc_table(): Vector<u32>:
+    mut out := Vector {} as Vector<u32>
+    repeat 256 in i:
+        mut v := (i as u32) << 24
+        repeat 8:
+            high := (v >> 31) != 0 as u32
+            v <<= 1
+            if high:
+                v ^= 79764919 as u32
+            end
+        end
+        out.Push(v)
+    end
+    ret out
+end
+
+func _crc(table: Vector<u32>, p: u8*, at: int, n: int, hole: int): u32:
+    mut v := 0 as u32
+    repeat n in i:
+        b := i >= hole and i < hole + 4 ? 0 : p[at + i] as int
+        v = (v << 8) ^ table[((v >> 24) as int) ^ b]
+    end
+    ret v
+end
+
+func _le(p: u8*, at: int, n: int): u32:
+    mut v := 0 as u32
+    repeat n in i:
+        v |= (p[at + i] as u32) << (8 * i)
+    end
+    ret v
+end
+
+func _add_bytes(b &: compress.ByteBuf, p: u8*, at: int, n: int):
+    repeat n in i:
+        compress.BufPush(b, p[at + i] as int)
+    end
+end
+
+func _matches(p: u8*, at: int, text: str): bool:
+    repeat text.Len() in i:
+        if (p[at + i] as int) != (text[i] as int):
+            ret false
+        end
+    end
+    ret true
+end
+
+func _page_read(p: u8*, n: int, at: int, table: Vector<u32>, page &: _OggPage): bool:
+    if n - at < 27 or not _matches(p, at, "OggS") or p[at + 4] != 0 as u8:
+        ret false
+    end
+    page.segments = p[at + 26] as int
+    page.body = at + 27 + page.segments
+    if page.body > n:
+        ret false
+    end
+    mut size := 0
+    repeat page.segments in i:
+        size += p[at + 27 + i] as int
+    end
+    if size > n - page.body:
+        ret false
+    end
+    page.next = page.body + size
+    page.flags = p[at + 5] as int
+    page.granule = (_le(p, at + 6, 4) as i64) | ((_le(p, at + 10, 4) as i64) << 32)
+    page.serial = _le(p, at + 14, 4) as int
+    page.number = _le(p, at + 18, 4) as int
+    ret _crc(table, p, at, page.next - at, 22) == _le(p, at + 22, 4)
+end
+
+func _page_find(p: u8*, n: int, from: int, table: Vector<u32>, page &: _OggPage): bool:
+    mut at := from
+    until at + 27 <= n:
+        if p[at] == 79 as u8 and _page_read(p, n, at, table, page):
+            ret true
+        end
+        at++
+    end
+    ret false
+end
+
+func _head_read(f &: _OggFile, p: u8*, at: int, n: int): bool:
+    if n < 19 or not _matches(p, at, "OpusHead") or (p[at + 8] as int) > 15:
+        ret false
+    end
+    f.channels = p[at + 9] as int
+    f.skip = _le(p, at + 10, 2) as int
+    level := _le(p, at + 16, 2) as int
+    f.gain = math.Pow(10.0, ((level >= 32768 ? level - 65536 : level) as f64) / 5120.0)
+    family := p[at + 18] as int
+    if family == 0:
+        ret f.channels == 1 or f.channels == 2
+    end
+    ret family == 1 and f.channels == 1 and n >= 22 and p[at + 19] == 1 as u8
+end
+
+func _packet_samples(p: void*, n: int): int:
+    mut info := PacketInfo {}
+    if not ParsePacket(p, n, info):
+        ret 0
+    end
+    ret info.frames * info.frame_samples
+end
+
+func _file_free(f &: _OggFile):
+    compress.BufFree(f.data)
+    f.sizes.Free()
+end
+
+func _packet_end(f &: _OggFile, piece &: compress.ByteBuf, count: int, fine &: bool):
+    if count == 0:
+        fine = _head_read(f, piece.data as u8*, 0, piece.len)
+    else count > 1:
+        f.sizes.Push(piece.len)
+        compress.BufPushBuf(f.data, piece)
+        f.samples += _packet_samples(piece.data, piece.len)
+        fine = f.samples <= audio.MaxSamples / f.channels
+    end
+    compress.BufReset(piece)
+end
+
+func _file_read(p: void*, n: int, f &: _OggFile): bool:
+    bytes := p as u8*
+    table := _crc_table()
+    mut piece := compress.NewByteBuf()
+    mut page := _OggPage {}
+    mut at := 0
+    mut serial := 0
+    mut count := 0
+    mut fine := true
+    mut torn := false
+    mut start := 0 as i64
+    until fine and _page_find(bytes, n, at, table, page):
+        first := count == 0 and piece.len == 0
+        starts := (page.flags & _OGG_FIRST) != 0
+        at = page.next
+        if first:
+            if not starts or not _matches(bytes, page.body, "OpusHead"):
+                continue
+            end
+            serial = page.serial
+        else starts:
+            break
+        end
+        if page.serial != serial:
+            continue
+        end
+        if (page.flags & _OGG_CONTINUED) == 0:
+            compress.BufReset(piece)
+            torn = false
+        else piece.len == 0:
+            torn = true
+        end
+        before := f.samples
+        mut from := page.body
+        repeat page.segments in i:
+            size := bytes[page.body - page.segments + i] as int
+            if not torn:
+                _add_bytes(piece, bytes, from, size)
+            end
+            from += size
+            if size < 255:
+                if not torn and fine:
+                    _packet_end(f, piece, count, fine)
+                    count++
+                end
+                torn = false
+            end
+        end
+        last := (page.flags & _OGG_LAST) != 0
+        if page.granule >= 0 as i64 and f.samples > 0:
+            if before == 0 and not last:
+                start = page.granule - (f.samples as i64)
+                if start < 0 as i64:
+                    start = 0 as i64
+                end
+            end
+            length := page.granule - start
+            if length >= 0 as i64:
+                f.frames = length < f.samples as i64 ? length as int : f.samples
+            end
+        end
+        if last:
+            break
+        end
+    end
+    f.frames = _imax(0, f.frames - f.skip)
+    compress.BufFree(piece)
+    table.Free()
+    ret fine and f.sizes.Len() > 0
+end
+
+func _page_write(w &: _OggWriter, table: Vector<u32>, flags: int, granule: i64):
+    at := w.out.len
+    _put_text(w.out, "OggS")
+    compress.BufPush(w.out, 0)
+    compress.BufPush(w.out, flags)
+    _put_le(w.out, granule, 8)
+    _put_le(w.out, 1937010801 as i64, 4)
+    _put_le(w.out, w.number as i64, 4)
+    _put_le(w.out, 0 as i64, 4)
+    compress.BufPush(w.out, w.lacing.len)
+    compress.BufPushBuf(w.out, w.lacing)
+    compress.BufPushBuf(w.out, w.body)
+    sum := _crc(table, w.out.data as u8*, at, w.out.len - at, 22)
+    repeat 4 in i:
+        compress.BufSet(w.out, at + 22 + i, ((sum >> (8 * i)) & (255 as u32)) as int)
+    end
+    compress.BufReset(w.lacing)
+    compress.BufReset(w.body)
+    w.number++
+end
+
+func _put_text(b &: compress.ByteBuf, text: str):
+    repeat text.Len() in i:
+        compress.BufPush(b, text[i] as int)
+    end
+end
+
+func _put_le(b &: compress.ByteBuf, v: i64, n: int):
+    repeat n in i:
+        compress.BufPush(b, ((v >> (8 * i)) & (255 as i64)) as int)
+    end
+end
+
+func _packet_add(w &: _OggWriter, p: void*, n: int):
+    repeat n / 255:
+        compress.BufPush(w.lacing, 255)
+    end
+    compress.BufPush(w.lacing, n % 255)
+    compress.BufPushBytes(w.body, p, n)
+end
+
+func _writer_start(w &: _OggWriter, table: Vector<u32>, e &: Encoder):
+    w.out = compress.NewByteBuf()
+    w.body = compress.NewByteBuf()
+    w.lacing = compress.NewByteBuf()
+    mut head := compress.NewByteBuf()
+    _put_text(head, "OpusHead")
+    compress.BufPush(head, 1)
+    compress.BufPush(head, e.channels)
+    _put_le(head, (e.Delay() * (48000 / e.rate)) as i64, 2)
+    _put_le(head, e.rate as i64, 4)
+    _put_le(head, 0 as i64, 3)
+    _packet_add(w, head.data, head.len)
+    _page_write(w, table, _OGG_FIRST, 0 as i64)
+    compress.BufReset(head)
+    _put_text(head, "OpusTags")
+    _put_le(head, 5 as i64, 4)
+    _put_text(head, "Salam")
+    _put_le(head, 0 as i64, 4)
+    _packet_add(w, head.data, head.len)
+    _page_write(w, table, 0, 0 as i64)
+    compress.BufFree(head)
+end
+
+func _clip_block(c: audio.Clip, at: int, n: int): Vector<i16>:
+    mut out := Vector {} as Vector<i16>
+    src := audio.Data(c)
+    repeat n * c.channels in i:
+        k := at * c.channels + i
+        mut v := 0.0
+        if k < c.frames * c.channels:
+            v = math.Max(-32768.0, math.Min(32767.0, math.Floor(0.5 + (src[k] as f64) * 32768.0)))
+        end
+        out.Push(v as i16)
+    end
+    ret out
+end
+
+@en "IsOpus"
+@fa "اوپوس است"
+pub func IsOpus(p: void*, n: int): bool:
+    bytes := p as u8*
+    if n < 47 or not _matches(bytes, 0, "OggS"):
+        ret false
+    end
+    body := 27 + (bytes[26] as int)
+    ret n >= body + 19 and _matches(bytes, body, "OpusHead")
+end
+
+@en "ProbeOpus"
+@fa "بررسی اوپوس"
+pub func ProbeOpus(p: void*, n: int, ok &: bool): audio.Info:
+    mut f := _OggFile {}
+    mut info := audio.Info {}
+    ok = _file_read(p, n, f)
+    if ok:
+        info.format = audio.FormatOpus
+        info.rate = 48000
+        info.channels = f.channels
+        info.bits = 16
+        info.frames = f.frames
+        info.vbr = true
+        info.duration = (f.frames as f64) / 48000.0
+        if f.frames > 0:
+            info.bitrate = ((f.data.len as f64) * 8.0 / info.duration) as int
+        end
+    end
+    _file_free(f)
+    ret info
+end
+
+@en "DecodeOpus"
+@fa "کدگشایی اوپوس"
+pub func DecodeOpus(p: void*, n: int, ok &: bool): audio.Clip:
+    mut f := _OggFile {}
+    ok = _file_read(p, n, f)
+    if not ok:
+        _file_free(f)
+        ret audio.Clip {}
+    end
+    mut out := audio.New(48000, f.channels, f.frames)
+    out.bits = 16
+    dst := audio.Data(out)
+    mut d := NewDecoder(48000, f.channels)
+    mut packet := compress.NewByteBuf()
+    mut from := 0
+    mut at := -f.skip
+    each size in f.sizes:
+        compress.BufReset(packet)
+        _add_bytes(packet, f.data.data as u8*, from, size)
+        mut fine := false
+        mut pcm := d.Decode(packet.data, size, fine)
+        if not fine:
+            pcm.Free()
+            pcm = d.DecodeLost(_packet_samples(packet.data, size))
+        end
+        count := pcm.Len() / f.channels
+        repeat count in i:
+            if at + i >= 0 and at + i < f.frames:
+                repeat f.channels in c:
+                    dst[(at + i) * f.channels + c] = ((pcm[i * f.channels + c] as f64) * f.gain / 32768.0) as f32
+                end
+            end
+        end
+        at += count
+        from += size
+        pcm.Free()
+    end
+    d.Free()
+    compress.BufFree(packet)
+    _file_free(f)
+    ret out
+end
+
+@en "EncodeOpusWith"
+@fa "کدگذاری اوپوس با"
+pub func EncodeOpusWith(c: audio.Clip, e &: Encoder): compress.ByteBuf:
+    if audio.IsEmpty(c) or not e.Ready() or c.rate != e.rate or c.channels != e.channels:
+        ret compress.NewByteBuf()
+    end
+    e.Reset()
+    table := _crc_table()
+    mut w := _OggWriter {}
+    _writer_start(w, table, e)
+    step := 48000 / e.rate
+    size := e.FrameSamples()
+    finish := ((c.frames + e.Delay()) as i64) * (step as i64)
+    mut at := 0
+    mut since := 0
+    until at < c.frames + e.Delay():
+        mut block := _clip_block(c, at, size)
+        mut fine := false
+        mut packet := e.Encode(block, fine)
+        if since > 0 and (since + size * step > 48000 or w.lacing.len + packet.len / 255 + 1 > 255):
+            _page_write(w, table, 0, (at as i64) * (step as i64))
+            since = 0
+        end
+        _packet_add(w, packet.data, packet.len)
+        compress.BufFree(packet)
+        block.Free()
+        at += size
+        since += size * step
+    end
+    _page_write(w, table, _OGG_LAST, finish)
+    compress.BufFree(w.body)
+    compress.BufFree(w.lacing)
+    table.Free()
+    ret w.out
+end
+
+@en "EncodeOpusBitrate"
+@fa "کدگذاری اوپوس با نرخ بیت"
+pub func EncodeOpusBitrate(c: audio.Clip, bitrate: int): compress.ByteBuf:
+    direct := c.rate == 8000 or c.rate == 12000 or c.rate == 16000 or c.rate == 24000 or c.rate == 48000
+    mut same := direct ? c : audio.ToRate(c, 48000)
+    mut e := NewEncoder(same.rate, same.channels)
+    e.SetBitrate(bitrate)
+    out := EncodeOpusWith(same, e)
+    e.Free()
+    if not direct:
+        audio.Free(same)
+    end
+    ret out
+end
+
+@en "EncodeOpus"
+@fa "کدگذاری اوپوس"
+pub func EncodeOpus(c: audio.Clip): compress.ByteBuf:
+    ret EncodeOpusBitrate(c, 0)
+end
+
+@en "OpenOpus"
+@fa "بازکردن اوپوس"
+pub func OpenOpus(path: str, ok &: bool): audio.Clip:
+    mut read_ok := false
+    mut buf := archive.ReadBinaryFile(path, read_ok)
+    ok = false
+    if not read_ok:
+        ret audio.Clip {}
+    end
+    out := DecodeOpus(buf.data, buf.len, ok)
+    compress.BufFree(buf)
+    ret out
+end
+
+@en "ProbeFileOpus"
+@fa "بررسی پرونده اوپوس"
+pub func ProbeFileOpus(path: str, ok &: bool): audio.Info:
+    mut read_ok := false
+    mut buf := archive.ReadBinaryFile(path, read_ok)
+    ok = false
+    if not read_ok:
+        ret audio.Info {}
+    end
+    out := ProbeOpus(buf.data, buf.len, ok)
+    compress.BufFree(buf)
+    ret out
+end
+
+@en "SaveOpusBitrate"
+@fa "ذخیره اوپوس با نرخ بیت"
+pub func SaveOpusBitrate(c: audio.Clip, path: str, bitrate: int): bool:
+    mut buf := EncodeOpusBitrate(c, bitrate)
+    ok := buf.len > 0 and archive.WriteBinaryFileBuf(path, buf)
+    compress.BufFree(buf)
+    ret ok
+end
+
+@en "SaveOpus"
+@fa "ذخیره اوپوس"
+pub func SaveOpus(c: audio.Clip, path: str): bool:
+    ret SaveOpusBitrate(c, path, 0)
+end

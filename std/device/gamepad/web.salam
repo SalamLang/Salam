@@ -1,0 +1,250 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package gamepad
+
+if defined(SALAM_JS):
+    import dom
+    import str
+
+    extern:
+        func salam_js_is_nullish(value: i64): bool
+        func salam_js_typeof(value: i64): str
+        func salam_js_call(obj: i64, method: str, ...): i64
+        func salam_js_obj0(): i64
+    end
+
+    mut _web_on := false
+    mut _web_bound := false
+    mut _web_frame := false
+    mut _web_flags := 0
+    mut _web_count := 0
+    mut _web_keys := Vector {} as Vector<str>
+    mut _web_pads := Vector {} as Vector<i64>
+    mut _web_vals := Vector {} as Vector<f64>
+
+    func _web_api(): i64:
+        ret dom.Global("navigator")
+    end
+
+    func _web_num(obj: i64, name: str): f64:
+        v := dom.GetNum(obj, name)
+        ret v == v ? v : 0.0
+    end
+
+    func _web_size(list: i64): int:
+        ret salam_js_is_nullish(list) ? 0 : dom.CountOf(list) as int
+    end
+
+    func _web_standard(pad: i64): bool:
+        ret dom.GetStr(pad, "mapping") == "standard"
+    end
+
+    func _web_motor(pad: i64): i64:
+        ret dom.GetProp(pad, "vibrationActuator")
+    end
+
+    func _web_put(at: int, v: f64):
+        if _web_vals[at] != v:
+            _web_vals.Set(at, v)
+            _web_flags |= 1
+        end
+    end
+
+    func _web_values(slot: int, pad: i64):
+        base := slot * _STRIDE
+        buttons := dom.GetProp(pad, "buttons")
+        axes := dom.GetProp(pad, "axes")
+        repeat _web_size(buttons) in k:
+            if k < _RAW_BUTTONS:
+                one := dom.ItemAt(buttons, k as i64)
+                v := salam_js_is_nullish(one) ? 0.0 : _web_num(one, "value")
+                _web_put(base + _STANDARD + k, v)
+                if k < _BUTTONS:
+                    _web_put(base + k, v)
+                end
+            end
+        end
+        repeat _web_size(axes) in k:
+            if k < _RAW_AXES:
+                v := _web_num(axes, str.FromInt(k))
+                _web_put(base + _STANDARD + _RAW_BUTTONS + k, v)
+                if k < _STANDARD - _BUTTONS:
+                    _web_put(base + _BUTTONS + k, v)
+                end
+            end
+        end
+    end
+
+    func _web_scan():
+        list := dom.Call0(_web_api(), "getGamepads")
+        repeat _web_keys.Len() in i:
+            pad := i < _web_size(list) ? dom.ItemAt(list, i as i64) : 0 as i64
+            mut here := i < _web_size(list) and not salam_js_is_nullish(pad)
+            if here:
+                here = dom.GetBool(pad, "connected")
+            end
+            if here != (_web_keys[i].Len() > 0):
+                _web_count++
+                _web_keys.Set(i, here ? "web" + str.FromInt(_web_count) : "")
+                _web_flags = 3
+                repeat _STRIDE in k:
+                    _web_vals.Set(i * _STRIDE + k, 0.0)
+                end
+            end
+            if here:
+                _web_pads.Set(i, pad)
+                _web_values(i, pad)
+            end
+        end
+    end
+
+    func _web_busy(): bool:
+        each key in _web_keys:
+            if key.Len() > 0:
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func _web_loop():
+        if _web_on and not _web_frame:
+            _web_frame = true
+            dom.RequestFrame((_t: f64):
+                _web_frame = false
+                _web_tick()
+            end)
+        end
+    end
+
+    func _web_tick():
+        if not _web_on:
+            ret
+        end
+        _web_scan()
+        if _web_flags != 0:
+            _done := _sync()
+            win := dom.Window()
+            if _web_on and not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+                _r := dom.Call0(win, "__salam_invalidate")
+            end
+        end
+        if _web_busy():
+            _web_loop()
+        end
+    end
+
+    func _web_find(key: str): int:
+        repeat _web_keys.Len() in i:
+            if _web_keys[i] == key:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _os_supported(): bool:
+        nav := _web_api()
+        ret not salam_js_is_nullish(nav) and salam_js_typeof(dom.GetProp(nav, "getGamepads")) == "function"
+    end
+
+    func _os_start(): bool:
+        if not _os_supported():
+            ret false
+        end
+        if _web_keys.Len() == 0:
+            repeat 4:
+                _web_keys.Push("")
+                _web_pads.Push(0 as i64)
+            end
+            repeat 4 * _STRIDE:
+                _web_vals.Push(0.0)
+            end
+        end
+        _web_on = true
+        if not _web_bound:
+            _web_bound = true
+            dom.OnWindowE("gamepadconnected", (_e: i64): _web_tick() end)
+            dom.OnWindowE("gamepaddisconnected", (_e: i64): _web_tick() end)
+        end
+        _web_loop()
+        ret true
+    end
+
+    func _os_stop():
+        _web_on = false
+        _web_flags = 0
+        repeat _web_keys.Len() in i:
+            _web_keys.Set(i, "")
+        end
+    end
+
+    func _os_poll(): int:
+        _web_scan()
+        flags := _web_flags
+        _web_flags = 0
+        ret flags
+    end
+
+    func _os_list(): str:
+        mut out := ""
+        repeat _web_keys.Len() in i:
+            if _web_keys[i].Len() > 0:
+                pad := _web_pads[i]
+                buttons := _web_size(dom.GetProp(pad, "buttons"))
+                axes := _web_size(dom.GetProp(pad, "axes"))
+                if out.Len() > 0:
+                    out += "\x1e"
+                end
+                out += _web_keys[i] + "\x1f" + dom.GetStr(pad, "id") + "\x1f0\x1f0\x1f" +
+                    (_web_standard(pad) ? "1" : "0") + "\x1f" +
+                    (salam_js_is_nullish(_web_motor(pad)) ? "0" : "1") + "\x1f" + str.FromInt(buttons) +
+                    "\x1f" + str.FromInt(axes)
+            end
+        end
+        ret out
+    end
+
+    func _os_read(key: str, out: f64*): bool:
+        slot := _web_find(key)
+        if slot < 0:
+            ret false
+        end
+        repeat _STRIDE in k:
+            out[k] = _web_vals[slot * _STRIDE + k]
+        end
+        ret true
+    end
+
+    func _os_rumble(key: str, strong: f64, weak: f64, ms: int): bool:
+        slot := _web_find(key)
+        if slot < 0:
+            ret false
+        end
+        motor := _web_motor(_web_pads[slot])
+        if salam_js_is_nullish(motor) or salam_js_typeof(dom.GetProp(motor, "playEffect")) != "function":
+            ret false
+        end
+        how := salam_js_obj0()
+        dom.SetNum(how, "duration", ms as f64)
+        dom.SetNum(how, "strongMagnitude", strong)
+        dom.SetNum(how, "weakMagnitude", weak)
+        done := salam_js_call(motor, "playEffect", "dual-rumble", how)
+        if not salam_js_is_nullish(done):
+            _quiet := salam_js_call(done, "catch", (_e: i64): ret end)
+        end
+        ret true
+    end
+end

@@ -127,7 +127,13 @@ jobs:
       - name: Compile the shell
         run: sh tools/bash/build-android-dex.sh
 
-      - name: Upload the dex
+      - name: Collect the Android sysroot for every bundle
+        run: |
+          set -eu
+          sh tools/bash/stage-android-sysroot.sh "$RUNNER_TEMP/android-sysroot" "$ANDROID_NDK_HOME"
+          tar -czf compiler/mobile/host/android/dex/android-sysroot.tar.gz -C "$RUNNER_TEMP/android-sysroot" .
+
+      - name: Upload the dex and the sysroot
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-dex
@@ -1110,7 +1116,7 @@ jobs:
           name: salam-macos-intel
           path: salam
   build-windows:
-    needs: changes
+    needs: [changes, build-android-dex]
     if: needs.changes.outputs.run == 'true'
     name: Build Salam for Windows (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -1461,6 +1467,12 @@ jobs:
           path: salam-windows/tcc
           key: tcc-bundle-windows-x86_64-${{ hashFiles('tools/ci/tinycc-ref.txt', 'tools/ci/build-tcc.sh') }}-v1
 
+      - name: Fetch the Android shell
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-dex
+          path: compiler/mobile/host/android/dex
+
       - name: Stage self-contained bundle
         shell: bash
         run: |
@@ -1469,6 +1481,7 @@ jobs:
           mkdir -p "$DIST"
           cp salam.exe "$DIST/"
           cp -r std    "$DIST/std"
+          sh tools/bash/stage-mobile.sh "$DIST"
           "$DIST/tcc/tcc.exe" -v
           cp README.md LICENSE "$DIST/" 2>/dev/null || true
           {
@@ -1543,6 +1556,10 @@ jobs:
           fi
           rm -f smoke.salam smoke*.exe smoke_x86_64 smoke_aarch64 smoke_i686 smoke_arm smoke.o salam_mod_*.c salam_mod_*.h
           cd ..
+
+      - name: Build Android apps with the bundle and nothing else
+        shell: bash
+        run: sh tools/bash/app-host-check.sh salam-windows/salam.exe "$RUNNER_TEMP/apps"
 
       - name: Install native libraries for full test suite (sqlite3)
         if: startsWith(github.event.head_commit.message, 'release:') || (github.event_name == 'workflow_dispatch' && inputs.nightly)
@@ -1643,7 +1660,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     continue-on-error: true
-    needs: [changes, build-linux]
+    needs: [changes, build-linux, build-android-dex]
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1833,6 +1850,12 @@ jobs:
         with:
           path: salam-windows-i686/tcc
           key: tcc-bundle-windows-i686-cross-${{ hashFiles('tools/ci/tinycc-ref.txt', 'tools/ci/build-tcc.sh') }}-v1
+      - name: Fetch the Android shell
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-dex
+          path: compiler/mobile/host/android/dex
+
       - name: Stage 32-bit bundle
         run: |
           set -eu
@@ -1840,6 +1863,7 @@ jobs:
           mkdir -p "$DIST"
           cp salam.exe "$DIST/"
           cp -r std    "$DIST/std"
+          sh tools/bash/stage-mobile.sh "$DIST"
           if [ -f "$DIST/tcc/tcc.exe" ] \
              && [ -n "$(find "$DIST/tcc" -name libtcc1.a 2>/dev/null | head -1)" ]; then
             echo "reusing cached tcc bundle at $DIST/tcc"
@@ -1923,7 +1947,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     continue-on-error: true
-    needs: [changes, build-linux]
+    needs: [changes, build-linux, build-android-dex]
     env:
       LLVM_MINGW: llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64
       LLVM_BUILD_MINGW: llvm-mingw-20260616-ucrt-ubuntu-22.04-x86_64
@@ -2076,10 +2100,17 @@ jobs:
             exit 1
           fi
 
+      - name: Fetch the Android shell
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-dex
+          path: compiler/mobile/host/android/dex
+
       - name: Package salam.exe, std and the aarch64 runtime
         run: |
           set -eu
           sh tools/bash/package-winarm.sh salam.exe "/tmp/${LLVM_MINGW}" salam-windows-arm64
+          sh tools/bash/stage-mobile.sh salam-windows-arm64
           cp VERSION salam-windows-arm64/
           cp README.md salam-windows-arm64/
           {
@@ -2162,6 +2193,9 @@ jobs:
             "$salam" llvm smoke.salam --target="$target" --emit-obj -o "$target.o" --log-level=warn
             [ -s "$target.o" ] || { echo "::error::no object for $target"; exit 1; }
           done
+      - name: Build Android apps with the bundle and nothing else
+        shell: bash
+        run: sh tools/bash/app-host-check.sh bundle/salam-windows-arm64/salam.exe "$RUNNER_TEMP/apps"
       - name: Upload the tested Windows on Arm bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -14,6 +14,7 @@ single `page:` file next to a `salam.toml`.
 | [bluetooth](bluetooth/main.salam)     | Bluetooth state, scanning for Low Energy devices, paired devices                               | Bluetooth, and location on Android 11 and older |
 | [recorder](recorder/main.salam)       | microphone level meter, recording a wav file, playing it back, loopback with echo cancellation | microphone, audio settings                      |
 | [camera](camera/main.salam)           | live camera frames: back and front camera, frame size and rate, torch                          | camera                                          |
+| [gamepad](gamepad/main.salam)         | controllers: list, buttons, sticks, triggers and rumble                                        | vibrate                                         |
 | [scan](scan/main.salam)               | reads a QR code or a barcode with the camera and shows the text                                | camera                                          |
 | [documents](documents/main.salam)     | picking PDFs and pictures, editing a picture, saving to the gallery or as a file               | storage, only on Android 9 and older            |
 

@@ -1,0 +1,517 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+@en "gamepad"
+@fa "دسته بازی"
+package gamepad
+
+import conv
+import gui.device
+import mem
+import str
+
+const _SLOTS := 16
+const _BUTTONS := 17
+const _STANDARD := 21
+const _RAW_BUTTONS := 64
+const _RAW_AXES := 32
+const _STRIDE := 117
+const _PRESSED := 0.1176
+
+mut _running := false
+mut _listening := false
+mut _session := 0
+mut _keys := Vector {} as Vector<str>
+mut _pads := Vector {} as Vector<Pad>
+mut _now := Vector {} as Vector<f64>
+mut _buf := null as f64*
+mut _on_connect := Vector {} as Vector<func (Pad)>
+mut _on_disconnect := Vector {} as Vector<func (Pad)>
+mut _on_button := Vector {} as Vector<func (int, Button, bool)>
+mut _on_change := Vector {} as Vector<func (int)>
+
+@en "Button"
+@fa "دکمه"
+pub enum Button:
+    @en "South"
+    @fa "جنوب"
+    South, @en "East"
+    @fa "شرق"
+    East, @en "West"
+    @fa "غرب"
+    West, @en "North"
+    @fa "شمال"
+    North, @en "LeftShoulder"
+    @fa "شانه چپ"
+    LeftShoulder, @en "RightShoulder"
+    @fa "شانه راست"
+    RightShoulder, @en "LeftTrigger"
+    @fa "ماشه چپ"
+    LeftTrigger, @en "RightTrigger"
+    @fa "ماشه راست"
+    RightTrigger, @en "Select"
+    @fa "گزینش"
+    Select, @en "Start"
+    @fa "آغاز"
+    Start, @en "LeftStick"
+    @fa "اهرم چپ"
+    LeftStick, @en "RightStick"
+    @fa "اهرم راست"
+    RightStick, @en "Up"
+    @fa "بالا"
+    Up, @en "Down"
+    @fa "پایین"
+    Down, @en "Left"
+    @fa "چپ"
+    Left, @en "Right"
+    @fa "راست"
+    Right, @en "Home"
+    @fa "خانه"
+    Home
+end
+
+@en "Axis"
+@fa "محور"
+pub enum Axis:
+    @en "LeftX"
+    @fa "چپ افقی"
+    LeftX, @en "LeftY"
+    @fa "چپ عمودی"
+    LeftY, @en "RightX"
+    @fa "راست افقی"
+    RightX, @en "RightY"
+    @fa "راست عمودی"
+    RightY
+end
+
+@en "Pad"
+@fa "دسته"
+pub struct Pad:
+    @en "id"
+    @fa "شناسه"
+    pub id: int = 0
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "vendor"
+    @fa "سازنده"
+    pub vendor: int = 0
+    @en "product"
+    @fa "محصول"
+    pub product: int = 0
+    @en "standard"
+    @fa "استاندارد"
+    pub standard: bool = true
+    @en "rumble"
+    @fa "لرزش"
+    pub rumble: bool = false
+    @en "raw_buttons"
+    @fa "دکمه های خام"
+    pub raw_buttons: int = 0
+    @en "raw_axes"
+    @fa "محورهای خام"
+    pub raw_axes: int = 0
+end
+
+func _init():
+    if _buf != null:
+        ret
+    end
+    _buf = mem.AllocateZeroed((_STRIDE * 8) as u64) as f64*
+    repeat _SLOTS:
+        _keys.Push("")
+        _pads.Push(Pad {})
+    end
+    repeat _SLOTS * _STRIDE:
+        _now.Push(0.0)
+    end
+end
+
+func _has(id: int): bool:
+    ret id >= 0 and id < _keys.Len() and _keys[id].Len() > 0
+end
+
+func _at(id: int, k: int): f64:
+    ret _has(id) ? _now[id * _STRIDE + k] : 0.0
+end
+
+func _is_fed(id: int): bool:
+    ret _keys[id].StartsWith("feed:")
+end
+
+func _unit(v: f64, low: f64): f64:
+    if v > low and v < 1.0:
+        ret v
+    end
+    ret v >= 1.0 ? 1.0 : (v <= low ? low : 0.0)
+end
+
+func _connect(id: int, key: str, pad: Pad):
+    mut p := pad
+    p.id = id
+    p.raw_buttons = p.raw_buttons < 0 ? 0 : (p.raw_buttons > _RAW_BUTTONS ? _RAW_BUTTONS : p.raw_buttons)
+    p.raw_axes = p.raw_axes < 0 ? 0 : (p.raw_axes > _RAW_AXES ? _RAW_AXES : p.raw_axes)
+    repeat _STRIDE in k:
+        _now.Set(id * _STRIDE + k, 0.0)
+    end
+    _keys.Set(id, key)
+    _pads.Set(id, p)
+    if _on_connect.Len() > 0:
+        hook := _on_connect.Get(0)
+        hook(p)
+    end
+end
+
+func _disconnect(id: int):
+    gone := _pads.Get(id)
+    _keys.Set(id, "")
+    if _on_disconnect.Len() > 0:
+        hook := _on_disconnect.Get(0)
+        hook(gone)
+    end
+end
+
+func _apply(id: int):
+    key := _keys.Get(id)
+    mut changed := false
+    mut edges := Vector {} as Vector<int>
+    repeat _STRIDE in k:
+        axis := (k >= _BUTTONS and k < _STANDARD) or k >= _STANDARD + _RAW_BUTTONS
+        v := _unit(_buf[k], axis ? -1.0 : 0.0)
+        at := id * _STRIDE + k
+        old := _now[at]
+        if v != old:
+            changed = true
+            _now.Set(at, v)
+            if k < _BUTTONS and (v > _PRESSED) != (old > _PRESSED):
+                edges.Push(k * 2 + (v > _PRESSED ? 1 : 0))
+            end
+        end
+    end
+    each e in edges:
+        if _on_button.Len() > 0 and _keys[id] == key:
+            hook := _on_button.Get(0)
+            hook(id, (e / 2) as Button, e % 2 == 1)
+        end
+    end
+    edges.Free()
+    if changed and _on_change.Len() > 0 and _keys[id] == key:
+        hook := _on_change.Get(0)
+        hook(id)
+    end
+end
+
+func _slot_of(key: str): int:
+    repeat _SLOTS in i:
+        if _keys[i] == key:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _listed_at(record: str): int:
+    f := record.Split("\x1f")
+    i := f[0].Len() > 0 ? _slot_of(f[0]) : -1
+    f.FreeAll()
+    ret i
+end
+
+func _join(record: str):
+    f := record.Split("\x1f")
+    free := f.Len() == 8 and f[0].Len() > 0 and _slot_of(f[0]) < 0 ? _slot_of("") : -1
+    if free >= 0:
+        _connect(
+            free,
+            str.Clone(f[0]),
+            Pad {
+                name = str.Clone(f[1]),
+                vendor = conv.AtoiOr(f[2], 0),
+                product = conv.AtoiOr(f[3], 0),
+                standard = f[4] == "1",
+                rumble = f[5] == "1",
+                raw_buttons = conv.AtoiOr(f[6], 0),
+                raw_axes = conv.AtoiOr(f[7], 0)
+            }
+        )
+    end
+    f.FreeAll()
+end
+
+func _relist():
+    mine := _session
+    all := _os_list()
+    records := all.Split("\x1e")
+    defer records.FreeAll()
+    mut here := Vector {} as Vector<bool>
+    defer here.Free()
+    repeat _SLOTS:
+        here.Push(false)
+    end
+    each record in records:
+        i := _listed_at(record)
+        if i >= 0:
+            here.Set(i, true)
+        end
+    end
+    repeat _SLOTS in i:
+        if _has(i) and not _is_fed(i) and not here[i]:
+            _disconnect(i)
+            if _session != mine:
+                ret
+            end
+        end
+    end
+    each record in records:
+        _join(record)
+        if _session != mine:
+            ret
+        end
+    end
+end
+
+func _sync(): bool:
+    if not _running:
+        ret false
+    end
+    mine := _session
+    flags := _os_poll()
+    if flags == 0:
+        ret false
+    end
+    if (flags & 2) != 0:
+        _relist()
+    end
+    repeat _SLOTS in i:
+        if _session != mine:
+            ret true
+        end
+        if _has(i) and not _is_fed(i):
+            repeat _STRIDE in k:
+                _buf[k] = 0.0
+            end
+            if _os_read(_keys[i], _buf):
+                _apply(i)
+            end
+        end
+    end
+    ret true
+end
+
+func _listen():
+    if not _listening:
+        _listening = true
+        device.Listen(():
+            _done := _sync()
+        end)
+    end
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+    ret _os_supported()
+end
+
+@en "Start"
+@fa "شروع"
+pub func Start(): bool:
+    _init()
+    if _running:
+        ret true
+    end
+    _listen()
+    if not _os_start():
+        ret false
+    end
+    _running = true
+    _session++
+    _first := _sync()
+    ret true
+end
+
+@en "Stop"
+@fa "توقف"
+pub func Stop():
+    if not _running:
+        ret
+    end
+    _running = false
+    _session++
+    repeat _SLOTS in i:
+        if _has(i) and not _is_fed(i):
+            if _pads[i].rumble:
+                _quiet := _os_rumble(_keys[i], 0.0, 0.0, 0)
+            end
+            _keys.Set(i, "")
+        end
+    end
+    _os_stop()
+end
+
+@en "IsRunning"
+@fa "فعال است"
+pub func IsRunning(): bool:
+    ret _running
+end
+
+@en "Update"
+@fa "به روز کردن"
+pub func Update(): bool:
+    ret _sync()
+end
+
+@en "Pads"
+@fa "دسته ها"
+pub func Pads(): Vector<Pad>:
+    mut out := Vector {} as Vector<Pad>
+    repeat _keys.Len() in i:
+        if _has(i):
+            out.Push(_pads.Get(i))
+        end
+    end
+    ret out
+end
+
+@en "IsConnected"
+@fa "وصل است"
+pub func IsConnected(id: int): bool:
+    ret _has(id)
+end
+
+@en "IsDown"
+@fa "فشرده است"
+pub func IsDown(id: int, button: Button): bool:
+    ret _at(id, button as int) > _PRESSED
+end
+
+@en "Value"
+@fa "مقدار"
+pub func Value(id: int, button: Button): f64:
+    ret _at(id, button as int)
+end
+
+@en "AxisValue"
+@fa "مقدار محور"
+pub func AxisValue(id: int, axis: Axis): f64:
+    ret _at(id, _BUTTONS + (axis as int))
+end
+
+@en "RawButton"
+@fa "دکمه خام"
+pub func RawButton(id: int, index: int): f64:
+    if index < 0 or index >= _RAW_BUTTONS:
+        ret 0.0
+    end
+    ret _at(id, _STANDARD + index)
+end
+
+@en "RawAxis"
+@fa "محور خام"
+pub func RawAxis(id: int, index: int): f64:
+    if index < 0 or index >= _RAW_AXES:
+        ret 0.0
+    end
+    ret _at(id, _STANDARD + _RAW_BUTTONS + index)
+end
+
+@en "OnConnect"
+@fa "هنگام وصل شدن"
+pub func OnConnect(hook: func (Pad)):
+    _on_connect.Clear()
+    _on_connect.Push(hook)
+end
+
+@en "OnDisconnect"
+@fa "هنگام قطع شدن"
+pub func OnDisconnect(hook: func (Pad)):
+    _on_disconnect.Clear()
+    _on_disconnect.Push(hook)
+end
+
+@en "OnButton"
+@fa "هنگام دکمه"
+pub func OnButton(hook: func (int, Button, bool)):
+    _on_button.Clear()
+    _on_button.Push(hook)
+end
+
+@en "OnChange"
+@fa "هنگام تغییر"
+pub func OnChange(hook: func (int)):
+    _on_change.Clear()
+    _on_change.Push(hook)
+end
+
+@en "Rumble"
+@fa "لرزاندن"
+pub func Rumble(id: int, strong: f64, weak: f64, ms: int): bool:
+    if not _has(id) or _is_fed(id) or not _pads[id].rumble:
+        ret false
+    end
+    ret _os_rumble(_keys[id], _unit(strong, 0.0), _unit(weak, 0.0), ms < 0 ? 0 : (ms > 5000 ? 5000 : ms))
+end
+
+@en "StopRumble"
+@fa "توقف لرزش"
+pub func StopRumble(id: int): bool:
+    ret Rumble(id, 0.0, 0.0, 0)
+end
+
+@en "Feed"
+@fa "خوراندن"
+pub func Feed(pad: Pad, buttons: Vector<f64>, axes: Vector<f64>): bool:
+    _init()
+    id := pad.id
+    if id < 0 or id >= _SLOTS or (_has(id) and not _is_fed(id)):
+        ret false
+    end
+    if not _has(id):
+        mut p := pad
+        p.raw_buttons = buttons.Len()
+        p.raw_axes = axes.Len()
+        _connect(id, "feed:" + str.FromInt(id), p)
+    end
+    repeat _STRIDE in k:
+        _buf[k] = 0.0
+    end
+    each i, v in buttons:
+        if i < _BUTTONS:
+            _buf[i] = v
+        end
+        if i < _RAW_BUTTONS:
+            _buf[_STANDARD + i] = v
+        end
+    end
+    each i, v in axes:
+        if i < _STANDARD - _BUTTONS:
+            _buf[_BUTTONS + i] = v
+        end
+        if i < _RAW_AXES:
+            _buf[_STANDARD + _RAW_BUTTONS + i] = v
+        end
+    end
+    _apply(id)
+    ret true
+end
+
+@en "Unplug"
+@fa "جدا کردن"
+pub func Unplug(id: int): bool:
+    if not _has(id) or not _is_fed(id):
+        ret false
+    end
+    _disconnect(id)
+    ret true
+end

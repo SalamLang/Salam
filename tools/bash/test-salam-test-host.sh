@@ -252,7 +252,7 @@ func main:
     mut cmd := process.NewCommand("kid/kid.exe")
     r := process.RunCommand(cmd, "", 60000)
     cmd.Free()
-    println "the child said: ", r.stderr.Trim()
+    println "the child said:", r.stderr.Trim()
 end
 EOT
 cat >kid/both_test.salam <<'EOT'
@@ -264,7 +264,7 @@ func main:
     mut cmd := process.NewCommand("kid/kid.exe")
     r := process.RunCommand(cmd, "", 60000)
     cmd.Free()
-    println "the child said: ", r.stderr.Trim()
+    println "the child said:", r.stderr.Trim()
 end
 EOT
 for backend in native vm; do

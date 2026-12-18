@@ -102,5 +102,9 @@ ask "a file by name" /data/report.csv
 ask "a file that is not there" /data/none.csv
 ask "a name above the folder" /data/..%2fsalam.toml
 stop
+echo "== salam test"
+"$salam" test --no-color --lang="$lang" --format=json >"$work/test.txt" 2>&1
+echo "exit $?"
+grep -oE '"event":"(pass|fail|skip)","file":"[^"]*","test":"[^"]*"' "$work/test.txt" | sed -E 's/"event":"([a-z]*)","file":"([^"]*)","test":"([^"]*)"/\1 \3/'
 echo "== access log"
 grep -c 'app\.svg' "$work/server.log"

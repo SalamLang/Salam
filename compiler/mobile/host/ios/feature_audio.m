@@ -184,22 +184,55 @@ static BOOL audio_rebuild(void)
     return YES;
 }
 
+static void audio_give_up(void)
+{
+    if (audio_cap_on) {
+        audio_cap_on = 0;
+        audio_set_state(0, AUDIO_FAILED);
+    }
+    if (audio_play_on) {
+        audio_play_on = 0;
+        audio_set_state(1, AUDIO_FAILED);
+    }
+    audio_voice_in = 0;
+    audio_voice_out = 0;
+    audio_teardown();
+}
+
 static void audio_restart(void)
 {
-    if (!audio_cap_on && !audio_play_on) {
+    if ((audio_cap_on || audio_play_on) && !audio_rebuild()) {
+        audio_give_up();
+    }
+}
+
+static BOOL audio_is_interrupted(void)
+{
+    return salam_host_audio_info(4) != 0;
+}
+
+/* iOS stops the engine when it suspends the app and does not always report
+ * the end of an interruption, so look again when the app is back. While a
+ * call still holds the audio the streams wait for the end of it. */
+static void audio_resume(void)
+{
+    if ((!audio_cap_on && !audio_play_on) || audio_engine.isRunning) {
         return;
     }
-    if (!audio_rebuild()) {
-        if (audio_cap_on) {
-            audio_cap_on = 0;
-            audio_set_state(0, AUDIO_FAILED);
-        }
-        if (audio_play_on) {
-            audio_play_on = 0;
-            audio_set_state(1, AUDIO_FAILED);
-        }
-        audio_teardown();
+    if (audio_rebuild()) {
+        audio_set_interrupted(0);
+    } else if (!audio_is_interrupted()) {
+        audio_give_up();
     }
+}
+
+static BOOL audio_was_suspended(NSNotification *n)
+{
+    if (@available(iOS 14.5, *)) {
+        NSNumber *reason = n.userInfo[AVAudioSessionInterruptionReasonKey];
+        return reason != nil && reason.unsignedIntegerValue == 1;
+    }
+    return NO;
 }
 
 static void audio_observe(void)
@@ -222,7 +255,11 @@ static void audio_observe(void)
                 usingBlock:^(NSNotification *n) {
                     NSNumber *type = n.userInfo[AVAudioSessionInterruptionTypeKey];
                     if (type.unsignedIntegerValue == AVAudioSessionInterruptionTypeBegan) {
-                        audio_set_interrupted(1);
+                        if (audio_was_suspended(n)) {
+                            audio_resume();
+                        } else {
+                            audio_set_interrupted(1);
+                        }
                     } else {
                         audio_set_interrupted(0);
                         audio_restart();
@@ -232,9 +269,16 @@ static void audio_observe(void)
                     object:nil
                      queue:NSOperationQueue.mainQueue
                 usingBlock:^(NSNotification *n) {
-                    if (n.object == audio_engine) {
+                    if (n.object == audio_engine && !audio_is_interrupted()) {
                         audio_restart();
                     }
+                }];
+    [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+                    object:nil
+                     queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *n) {
+                    (void)n;
+                    audio_resume();
                 }];
 }
 
@@ -255,6 +299,8 @@ static int audio_os_capture_start(int rate, int channels, int voice)
             audio_cap_on = 0;
             audio_voice_in = 0;
             audio_restart();
+        } else {
+            audio_set_interrupted(0);
         }
     });
     return ok ? AUDIO_READY : AUDIO_FAILED;
@@ -290,6 +336,8 @@ static int audio_os_play_start(int rate, int channels, int voice)
             audio_play_on = 0;
             audio_voice_out = 0;
             audio_restart();
+        } else {
+            audio_set_interrupted(0);
         }
     });
     return ok ? AUDIO_READY : AUDIO_FAILED;

@@ -8,10 +8,15 @@
 #       [--orientation portrait|landscape|auto] [--category NAME] [--config FILE]
 #       [--ipa] [--team TEAM_ID] [--profile FILE.mobileprovision] [--sign-identity NAME]
 #       [--permission NAME]... [--scheme NAME]... [--native] [--linker builtin|system]
+#       [--sim-arch arm64|x86_64]
 #
-# Salam emits C for arm64, clang builds it with the host shim in
+# Salam emits C, clang builds it with the host shim in
 # compiler/mobile/host/ios, and DIR/App.app is the result. The default target is the
 # simulator; --device builds for a phone and still needs signing in Xcode.
+#
+# --sim-arch picks the processor of a simulator build: the one of this Mac by
+# default, so x86_64 on an Intel Mac. An Apple silicon Mac runs x86_64 apps
+# through Rosetta.
 #
 # --native compiles the program with Salam's native backend instead of C; Xcode's
 # clang still builds the host and links the app. With --native, --linker builtin
@@ -101,6 +106,7 @@ CONFIG=
 DRY=0
 NATIVE=0
 LINKER=system
+SIMARCH=
 TEAM=
 PROFILE=
 IDENTITY=
@@ -125,6 +131,14 @@ while [ $# -gt 0 ]; do
         ;;
     --linker=*)
         LINKER=${1#--linker=}
+        shift
+        ;;
+    --sim-arch)
+        SIMARCH=$2
+        shift 2
+        ;;
+    --sim-arch=*)
+        SIMARCH=${1#--sim-arch=}
         shift
         ;;
     --device)
@@ -231,6 +245,22 @@ builtin)
     ;;
 *)
     echo "build-ios-app: --linker wants builtin or system, not '$LINKER'" >&2
+    exit 2
+    ;;
+esac
+case $SIMARCH in
+"")
+    SIMARCH=arm64
+    [ "$(uname -sm)" != "Darwin x86_64" ] || SIMARCH=x86_64
+    ;;
+arm64 | x86_64)
+    [ "$DEVICE" = 0 ] || {
+        echo "build-ios-app: --sim-arch is for simulator builds; a phone is always arm64" >&2
+        exit 2
+    }
+    ;;
+*)
+    echo "build-ios-app: --sim-arch wants arm64 or x86_64, not '$SIMARCH'" >&2
     exit 2
     ;;
 esac
@@ -342,6 +372,8 @@ if [ "$DEVICE" = 0 ] && { [ -n "$TEAM" ] || [ -n "$PROFILE" ] || [ -n "$IDENTITY
     echo "build-ios-app: --team, --profile and --sign-identity only apply to a --device build" >&2
     exit 2
 fi
+CAPS='
+    <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>'
 if [ "$DEVICE" = 1 ]; then
     SDK=iphoneos
     PLATFORM=iPhoneOS
@@ -350,8 +382,12 @@ else
     SDK=iphonesimulator
     PLATFORM=iPhoneSimulator
     SIMMIN=$MINIOS
-    [ "$MINMAJOR" -ge 14 ] || SIMMIN=14.0
-    TRIPLE=arm64-apple-ios$SIMMIN-simulator
+    if [ "$SIMARCH" = x86_64 ]; then
+        CAPS=
+    elif [ "$MINMAJOR" -lt 14 ]; then
+        SIMMIN=14.0
+    fi
+    TRIPLE=$SIMARCH-apple-ios$SIMMIN-simulator
 fi
 if [ "$DRY" = 1 ]; then
     for kv in "id=$ID" "name=$NAME" "version=$VERSION" "build=$BUILDNUM" "icon=$ICON" \
@@ -419,6 +455,11 @@ if uses_host_call salam_host_contacts || wants_permission contacts; then
     HOST_DEFS="$HOST_DEFS -DSALAM_HOST_CONTACTS=1"
     HOST_LIBS="$HOST_LIBS -framework Contacts"
     HOST_FWS="$HOST_FWS Contacts"
+fi
+if uses_host_call salam_host_haptic_play || uses_host_call salam_host_haptic_caps; then
+    HOST_DEFS="$HOST_DEFS -DSALAM_HOST_HAPTICS=1"
+    HOST_LIBS="$HOST_LIBS -weak_framework CoreHaptics"
+    HOST_FWS="$HOST_FWS CoreHaptics"
 fi
 if uses_host_call salam_host_bt_state || uses_host_call salam_host_bt_scan || uses_host_call salam_host_ble_connect ||
     wants_permission bluetooth; then
@@ -666,8 +707,7 @@ cat >"$OUT/App.app/Info.plist" <<PLIST
     <key>MinimumOSVersion</key><string>$MINIOS</string>
     $LAUNCH_KEYS$USAGE_KEYS$URL_TYPES$SCENE_KEYS
     <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
-    <key>CFBundleSupportedPlatforms</key><array><string>$PLATFORM</string></array>
-    <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
+    <key>CFBundleSupportedPlatforms</key><array><string>$PLATFORM</string></array>$CAPS
     <key>UISupportedInterfaceOrientations</key>
     <array>
         $ORIENT_KEYS

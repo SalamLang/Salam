@@ -14,13 +14,14 @@ single `page:` file next to a `salam.toml`.
 | [bluetooth](bluetooth/main.salam)     | Bluetooth state, scanning for Low Energy devices, paired devices                               | Bluetooth, and location on Android 11 and older |
 | [recorder](recorder/main.salam)       | microphone level meter, recording a wav file, playing it back, loopback with echo cancellation | microphone, audio settings                      |
 | [camera](camera/main.salam)           | live camera frames: back and front camera, frame size and rate, torch                          | camera                                          |
+| [gamepad](gamepad/main.salam)         | controllers: list, buttons, sticks, triggers and rumble                                        | vibrate                                         |
 | [scan](scan/main.salam)               | reads a QR code or a barcode with the camera and shows the text                                | camera                                          |
 | [documents](documents/main.salam)     | picking PDFs and pictures, editing a picture, saving to the gallery or as a file               | storage, only on Android 9 and older            |
 | [nfc](nfc/main.salam)                 | reading the links and texts of an NFC tag and writing one                                      | NFC, given without a question                   |
 
 ## Run one
 
-You need a `salam` compiler and, for Android, the Android NDK. `salam run` also
+You need a Salam release folder; Android needs nothing more. `salam run` also
 needs `adb`; without it, build the APK, copy it to the phone and open it. See
 [docs/MOBILE.md](../../docs/MOBILE.md).
 

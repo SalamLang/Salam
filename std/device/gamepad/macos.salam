@@ -1,0 +1,250 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package gamepad
+
+if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
+    import gui.device
+    import mem
+    import os.dl
+    import str
+
+    link dynamic "objc"
+
+    extern:
+        func objc_getClass(name: str): void*
+        func sel_registerName(name: str): void*
+        func objc_msgSend(receiver: void*, selector: void*): void*
+        func objc_retain(value: void*): void*
+        func objc_release(value: void*)
+        func objc_autoreleasePoolPush(): void*
+        func objc_autoreleasePoolPop(pool: void*)
+    end
+
+    mut _gc_class := null as void*
+    mut _gc_tried := false
+    mut _gc_watch := 0
+    mut _gc_flags := 0
+    mut _gc_count := 0
+    mut _gc_pads := Vector {} as Vector<void*>
+    mut _gc_keys := Vector {} as Vector<str>
+    mut _gc_vals := Vector {} as Vector<f64>
+
+    func _send(recv: void*, name: str): void*:
+        if recv == null:
+            ret null
+        end
+        f := (&objc_msgSend) as extern func (void*, void*) void*
+        ret f(recv, sel_registerName(name))
+    end
+
+    func _knows(recv: void*, name: str): bool:
+        if recv == null:
+            ret false
+        end
+        f := (&objc_msgSend) as extern func (void*, void*, void*) u8
+        ret (f(recv, sel_registerName("respondsToSelector:"), sel_registerName(name)) as int) != 0
+    end
+
+    func _part(pad: void*, name: str): void*:
+        ret _knows(pad, name) ? _send(pad, name) : null
+    end
+
+    func _amount(part: void*): f64:
+        if part == null:
+            ret 0.0
+        end
+        f := (&objc_msgSend) as extern func (void*, void*) f32
+        ret f(part, sel_registerName("value")) as f64
+    end
+
+    func _gc_ready(): bool:
+        if not _gc_tried:
+            _gc_tried = true
+            lib := dl.Open("/System/Library/Frameworks/GameController.framework/GameController")
+            if lib != null:
+                _gc_class = objc_getClass("GCController")
+            end
+        end
+        ret _gc_class != null
+    end
+
+    func _gc_item(list: void*, i: int): void*:
+        f := (&objc_msgSend) as extern func (void*, void*, usize) void*
+        ret f(list, sel_registerName("objectAtIndex:"), i as usize)
+    end
+
+    func _gc_len(list: void*): int:
+        if list == null:
+            ret 0
+        end
+        f := (&objc_msgSend) as extern func (void*, void*) usize
+        ret f(list, sel_registerName("count")) as int
+    end
+
+    func _gc_values(controller: void*, out: f64*):
+        pad := _send(controller, "extendedGamepad")
+        names := [
+            "buttonA", "buttonB", "buttonX", "buttonY", "leftShoulder", "rightShoulder", "leftTrigger",
+            "rightTrigger", "buttonOptions", "buttonMenu", "leftThumbstickButton", "rightThumbstickButton"
+        ]
+        repeat 12 in i:
+            out[i] = _amount(_part(pad, names[i]))
+        end
+        cross := _part(pad, "dpad")
+        sides := ["up", "down", "left", "right"]
+        repeat 4 in i:
+            out[12 + i] = _amount(_part(cross, sides[i]))
+        end
+        out[16] = _amount(_part(pad, "buttonHome"))
+        left := _part(pad, "leftThumbstick")
+        right := _part(pad, "rightThumbstick")
+        out[17] = _amount(_part(left, "xAxis"))
+        out[18] = -_amount(_part(left, "yAxis"))
+        out[19] = _amount(_part(right, "xAxis"))
+        out[20] = -_amount(_part(right, "yAxis"))
+    end
+
+    func _gc_drop(i: int):
+        objc_release(_gc_pads[i])
+        _gc_pads.RemoveAt(i)
+        _gc_keys.RemoveAt(i)
+        repeat _STANDARD:
+            _gc_vals.RemoveAt(i * _STANDARD)
+        end
+        _gc_flags = 3
+    end
+
+    func _gc_scan(list: void*):
+        n := _gc_len(list)
+        mut i := _gc_pads.Len() - 1
+        until i >= 0:
+            mut here := false
+            repeat n in k:
+                if _gc_item(list, k) == _gc_pads[i]:
+                    here = true
+                end
+            end
+            if not here:
+                _gc_drop(i)
+            end
+            i--
+        end
+        repeat n in k:
+            one := _gc_item(list, k)
+            mut known := false
+            each p in _gc_pads:
+                if p == one:
+                    known = true
+                end
+            end
+            if not known and _send(one, "extendedGamepad") != null:
+                _gc_count++
+                _gc_pads.Push(objc_retain(one))
+                _gc_keys.Push("gc" + str.FromInt(_gc_count))
+                repeat _STANDARD:
+                    _gc_vals.Push(0.0)
+                end
+                _gc_flags = 3
+            end
+        end
+    end
+
+    func _pump():
+        pool := objc_autoreleasePoolPush()
+        _gc_scan(_send(_gc_class, "controllers"))
+        cell := mem.AllocateZeroed((_STANDARD * 8) as u64) as f64*
+        repeat _gc_pads.Len() in i:
+            _gc_values(_gc_pads[i], cell)
+            repeat _STANDARD in k:
+                if _gc_vals[i * _STANDARD + k] != cell[k]:
+                    _gc_vals.Set(i * _STANDARD + k, cell[k])
+                    _gc_flags |= 1
+                end
+            end
+        end
+        mem.Free(cell as void*)
+        objc_autoreleasePoolPop(pool)
+    end
+
+    func _gc_name(controller: void*): str:
+        pool := objc_autoreleasePoolPush()
+        raw := _send(_send(controller, "vendorName"), "UTF8String")
+        out := raw == null ? "Controller" : str.Clone(raw as str)
+        objc_autoreleasePoolPop(pool)
+        ret out
+    end
+
+    func _os_supported(): bool:
+        ret _gc_ready()
+    end
+
+    func _os_start(): bool:
+        if not _gc_ready():
+            ret false
+        end
+        _gc_watch = device.Watch(8, ():
+            _pump()
+            ret _gc_flags != 0
+        end)
+        ret true
+    end
+
+    func _os_stop():
+        if _gc_watch != 0:
+            device.Unwatch(_gc_watch)
+            _gc_watch = 0
+        end
+        until _gc_pads.Len() > 0:
+            _gc_drop(_gc_pads.Len() - 1)
+        end
+        _gc_flags = 0
+    end
+
+    func _os_poll(): int:
+        _pump()
+        flags := _gc_flags
+        _gc_flags = 0
+        ret flags
+    end
+
+    func _os_list(): str:
+        mut out := ""
+        repeat _gc_pads.Len() in i:
+            if out.Len() > 0:
+                out += "\x1e"
+            end
+            out += _gc_keys[i] + "\x1f" + _gc_name(_gc_pads[i]) + "\x1f0\x1f0\x1f1\x1f0\x1f17\x1f4"
+        end
+        ret out
+    end
+
+    func _os_read(key: str, out: f64*): bool:
+        repeat _gc_keys.Len() in i:
+            if _gc_keys[i] == key:
+                repeat _STANDARD in k:
+                    v := _gc_vals[i * _STANDARD + k]
+                    out[k] = v
+                    out[k < _BUTTONS ? _STANDARD + k : _STANDARD + _RAW_BUTTONS + k - _BUTTONS] = v
+                end
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func _os_rumble(_key: str, _strong: f64, _weak: f64, _ms: int): bool:
+        ret false
+    end
+end

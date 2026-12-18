@@ -49,6 +49,8 @@ func _celt_enc_reset(e &: _CeltEnc):
     e.saving = 0.0
     e.intensity = 0
     e.average = 0.0
+    e.voice = 0
+    e.voice_offset = 0
 end
 
 func _celt_enc_init(e &: _CeltEnc, channels: int, up: int):
@@ -413,15 +415,32 @@ func _vbr_target(e &: _CeltEnc, base: int, rate: int, depth: f64, drive: f64, ch
     ret _imin(2 * base, target)
 end
 
-func _vbr_settle(e &: _CeltEnc, ec &: _RangeCoder, rate: int, equiv: int, boosted: int, limit: int, depth: f64, drive: f64, silence: bool, ch: int, lm: int): int:
+func _joint_target(e &: _CeltEnc, base: int, lm: int): int:
+    mut target := base
+    if e.voice_offset < 100:
+        target += 96 >> (3 - lm)
+    end
+    if e.voice_offset > 100:
+        target -= 144 >> (3 - lm)
+    end
+    target += ((e.estimate - 0.25) * 400.0) as int
+    ret e.estimate > 0.7 ? _imax(target, 400) : target
+end
+
+func _vbr_settle(e &: _CeltEnc, ec &: _RangeCoder, rate: int, equiv: int, boosted: int, limit: int, depth: f64, drive: f64, silence: bool, ch: int, lm: int, early: int): int:
+    joint := e.core.start > 0
     tell := _ec_tell_frac(ec)
     most := _imin(limit, 1275 >> (3 - lm))
-    mut base := rate - ((40 * ch + 20) << 3)
+    mut base := joint ? _imax(0, rate - ((9 * ch + 4) << 3)) : rate - ((40 * ch + 20) << 3)
     if e.constrained:
         base += e.offset >> (3 - lm)
     end
-    mut target := _vbr_target(e, base, equiv, depth, drive, ch, lm) + tell
-    least := ((tell + boosted + 63) >> 6) + 2
+    mut target := joint ? _joint_target(e, base, lm) : _vbr_target(e, base, equiv, depth, drive, ch, lm)
+    target += tell
+    mut least := ((tell + boosted + 63) >> 6) + 2
+    if joint:
+        least = _imax(least, (early + 296 + boosted + 63) >> 6)
+    end
     mut bytes := _imin(most, _imax(least, (target + 32) >> 6))
     mut delta := target - rate
     target = bytes << 6
@@ -530,18 +549,22 @@ func _celt_remember(e &: _CeltEnc, tapset: int, transient: bool, silence: bool, 
 end
 
 func _tf_choose(e &: _CeltEnc, x: f64*, tf: int*, transient: bool, bytes: int, ch: int, lm: int): int:
-    if bytes >= 15 * ch and e.complexity >= 2:
+    joint := e.core.start > 0
+    if bytes >= 15 * ch and e.complexity >= 2 and not joint:
         ret _tf_analysis(e, x, tf, transient, _imax(80, 20480 / bytes + 2), lm)
     end
+    late := joint and not e.weak and bytes < 15 and e.voice != 2
     repeat e.core.end_band in i:
-        tf[i] = transient ? 1 : 0
+        tf[i] = (transient and not late) or (joint and e.weak) ? 1 : 0
     end
-    ret 0
+    ret late and transient ? 1 : 0
 end
 
 func _choose_spread(e &: _CeltEnc, x: f64*, transient: bool, update: bool, bytes: int, ch: int, lm: int):
     if e.complexity == 0:
         e.spread = 0
+    else e.core.start > 0:
+        e.spread = transient ? 2 : 3
     else transient or e.complexity < 3 or bytes < 10 * ch:
         e.spread = 2
     else:
@@ -557,8 +580,12 @@ func _celt_encode(e &: _CeltEnc, w &: _Work, ec &: _RangeCoder, pcm: f64*, at: i
     stop := e.core.end_band
     n := frame * up
     lm := n >= 960 ? 3 : (n >= 480 ? 2 : (n >= 240 ? 1 : 0))
+    joint := start > 0
+    early := _ec_tell(ec)
+    early_frac := _ec_tell_frac(ec)
+    filled := (early + 4) >> 3
     mut bytes := _imin(limit, MaxPacket)
-    mut effective := bytes
+    mut effective := bytes - filled
     mut rate := 0
     if e.vbr and e.bitrate > 0:
         rate = (e.bitrate * n + 3000) / 6000
@@ -570,24 +597,26 @@ func _celt_encode(e &: _CeltEnc, w &: _Work, ec &: _RangeCoder, pcm: f64*, at: i
         equiv = _imin(equiv, e.bitrate - over)
     end
     if rate > 0 and e.constrained:
-        allowed := _imax(2, (2 * rate - e.reservoir) >> 6)
-        if allowed < bytes:
-            bytes = allowed
+        allowed := _imax(early == 1 ? 2 : 0, (2 * rate - e.reservoir) >> 6)
+        if allowed < bytes - filled:
+            bytes = filled + allowed
             _ec_shrink(ec, bytes)
         end
     end
-    mut available := bytes
+    mut available := bytes - filled
     mut total := bytes * 8
     head := (channels * (n - 120)) / up
     tail := (channels * 120) / up
     mut top := math.Max(e.peak, _peak(pcm, at, head))
     e.peak = _peak(pcm, at + head, tail)
     top = math.Max(top, e.peak)
-    silence := top <= 0.0000152587890625
-    _ec_put_bit(ec, silence, 15)
+    silence := early == 1 and top <= 0.0000152587890625
+    if early == 1:
+        _ec_put_bit(ec, silence, 15)
+    end
     if silence:
         if rate > 0:
-            bytes = _imin(bytes, 2)
+            bytes = _imin(bytes, filled + 2)
             effective = bytes
             available = 2
             total = bytes * 8
@@ -604,8 +633,9 @@ func _celt_encode(e &: _CeltEnc, w &: _Work, ec &: _RangeCoder, pcm: f64*, at: i
     mut transient := false
     e.estimate = 0.0
     e.chan = 0
+    e.weak = false
     if e.complexity >= 1:
-        transient = _transient(e, n + 120, channels, false)
+        transient = _transient(e, n + 120, channels, joint and effective < 15 and e.voice != 2)
     end
     blocked := lm == 0 or _ec_tell(ec) + 3 > total
     if blocked:
@@ -628,7 +658,7 @@ func _celt_encode(e &: _CeltEnc, w &: _Work, ec &: _RangeCoder, pcm: f64*, at: i
     if not twice:
         _copy(e.log, 0, e.long, 0, ch * 21)
     end
-    if not blocked and not transient and e.complexity >= 5 and _transient_late(e, ch):
+    if not blocked and not transient and e.complexity >= 5 and not joint and _transient_late(e, ch):
         transient = true
         _spectrum(e, w, true, ch, lm)
         _band_powers(e, e.log, ch, lm)
@@ -675,11 +705,15 @@ func _celt_encode(e &: _CeltEnc, w &: _Work, ec &: _RangeCoder, pcm: f64*, at: i
     end
     mut trim := 5
     if _ec_tell_frac(ec) + 48 <= (total << 3) - boosted:
-        trim = _alloc_trim(e, x, equiv, ch, lm)
+        if joint:
+            e.saving = 0.0
+        else:
+            trim = _alloc_trim(e, x, equiv, ch, lm)
+        end
         _ec_put_icdf(ec, trim, _TRIM_ICDF, 0, 7)
     end
     if rate > 0:
-        bytes = _vbr_settle(e, ec, rate, equiv, boosted, bytes, depth, drive, silence, ch, lm)
+        bytes = _vbr_settle(e, ec, rate, equiv, boosted, bytes, depth, drive, silence, ch, lm, early_frac)
         _ec_shrink(ec, bytes)
     end
     mut bits := (bytes << 6) - _ec_tell_frac(ec) - 1

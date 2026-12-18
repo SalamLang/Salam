@@ -24,6 +24,8 @@ import tls
 import time
 
 const _READ_SIZE := 16384
+const _HANDSHAKE_MS := 10000
+const _REPLY_MS := 2000
 const WS_GUID := "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 @en "NONE"
@@ -69,6 +71,9 @@ pub struct Server:
     @en "port"
     @fa "درگاه"
     pub port: int = 0
+    @en "handshake_timeout_ms"
+    @fa "مهلت دست دادن"
+    pub handshake_timeout_ms: int = 10000
 end
 
 @en "Conn"
@@ -311,6 +316,22 @@ func _readable(c &: Conn, timeout_ms: int): bool:
     ret rawsock.WaitReadable(rawsock.FromFd(c.fd), timeout_ms)
 end
 
+func _socket(c &: Conn): rawsock.Socket:
+    if c.secure:
+        ret rawsock.FromFd(c.tls_idx < 0 ? -1 as i64 : tls.Fd(_tls_get(c.tls_idx)))
+    end
+    ret rawsock.FromFd(c.fd)
+end
+
+func _time_left(start: i64, limit_ms: int): int:
+    left := (limit_ms as i64) - (time.MonoMillis() - start)
+    ret left > 0 ? left as int : 0
+end
+
+func _handshake_ms(ms: int): int:
+    ret ms > 0 ? ms : _HANDSHAKE_MS
+end
+
 func _bin_ensure(c &: Conn, need: int):
     if need <= c.bincap:
         ret
@@ -357,10 +378,14 @@ func _bin_append(c &: Conn, off: int, plen: int, masked: bool, moff: int):
     c.binlen += plen
 end
 
-func _dial_wss(host: str, port: int, path: str, extra: str, insecure: bool): Conn:
+func _dial_wss(
+    host: str, port: int, path: str, extra: str, insecure: bool, handshake_timeout_ms: int
+): Conn:
+    limit := _handshake_ms(handshake_timeout_ms)
     mut cfg := tls.NewConfig(host)
     cfg.insecure_skip_verify = insecure
-    mut tc := tls.Dial(host, port, cfg)
+    cfg.handshake_timeout_ms = limit
+    mut tc := tls.WrapClient(rawsock.ConnectTimeout(host, port, limit).fd, cfg)
     mut c := _new_conn(-1, true)
     c.secure = true
     c.tls_idx = _tls_store(tc)
@@ -379,7 +404,7 @@ func _dial_wss(host: str, port: int, path: str, extra: str, insecure: bool): Con
         _shutdown(c)
         ret c
     end
-    hdr := _read_headers(c)
+    hdr := _read_headers(c, limit)
     c.hdr = hdr
     if not str.Contains(hdr, " 101 "):
         _shutdown(c)
@@ -426,8 +451,16 @@ func _drop_buffer(c &: Conn):
     end
 end
 
+func _unblock(c &: Conn):
+    sock := _socket(c)
+    if rawsock.Ok(sock) and not rawsock.WaitWritable(sock, 0):
+        rawsock.Shutdown(sock)
+    end
+end
+
 func _shutdown(c &: Conn):
     if c.secure and c.tls_idx >= 0:
+        _unblock(c)
         mut tc := _tls_get(c.tls_idx)
         tls.Close(tc)
         _tls_put(c.tls_idx, tc)
@@ -479,7 +512,11 @@ func _find_hdr_end(c &: Conn, from: int): int:
     ret -1
 end
 
-func _read_headers(c &: Conn): str:
+func _read_headers(c &: Conn, limit_ms: int): str:
+    start := time.MonoMillis()
+    if c.secure:
+        rawsock.SetTimeout(_socket(c), limit_ms)
+    end
     mut hdr := ""
     mut going := true
     mut from := 0
@@ -494,12 +531,15 @@ func _read_headers(c &: Conn): str:
                 going = false
             else:
                 from = c.blen > 3 ? c.blen - 3 : 0
-                n := _fill(c)
-                if n <= 0:
+                left := _time_left(start, limit_ms)
+                if left == 0 or not _readable(c, left) or _fill(c) <= 0:
                     going = false
                 end
             end
         end
+    end
+    if c.secure:
+        rawsock.SetTimeout(_socket(c), 0)
     end
     ret hdr
 end
@@ -654,6 +694,14 @@ func _send_frame_raw(c &: Conn, opcode: int, payload: void*, plen: int): int:
     ret 0
 end
 
+func _send_reply(c &: Conn, opcode: int, payload: void*, plen: int, wait_ms: int): int:
+    wait := wait_ms < 0 or wait_ms > _REPLY_MS ? _REPLY_MS : wait_ms
+    if not rawsock.WaitWritable(_socket(c), wait):
+        ret -1
+    end
+    ret _send_frame_raw(c, opcode, payload, plen)
+end
+
 func _header_value(headers: str, name_lower: str): str:
     lower := str.Lower(headers)
     idx := str.Find(lower, name_lower)
@@ -751,18 +799,18 @@ end
 @fa "پذیرش"
 pub func Accept(srv: Server): Conn:
     t := rawsock.Accept(rawsock.FromFd(srv.fd))
-    ret AcceptConn(t.fd)
+    ret AcceptConn(t.fd, srv.handshake_timeout_ms)
 end
 
 @en "AcceptConn"
 @fa "پذیرش اتصال"
-pub func AcceptConn(fd: i64): Conn:
+pub func AcceptConn(fd: i64, handshake_timeout_ms: int = 10000): Conn:
     mut c := _new_conn(fd, false)
     if fd < 0:
         ret c
     end
     _no_delay(fd)
-    hdr := _read_headers(c)
+    hdr := _read_headers(c, _handshake_ms(handshake_timeout_ms))
     resp := HandshakeResponse(hdr)
     if resp == "":
         if hdr.Len() > 0: mem.Free(hdr as void*) end
@@ -797,7 +845,10 @@ pub func AcceptWSS(srv: Server): Conn:
         ret c
     end
     _no_delay(t.fd)
-    mut tc := tls.WrapServer(t.fd, _wss_cfg)
+    limit := _handshake_ms(srv.handshake_timeout_ms)
+    mut cfg := _wss_cfg
+    cfg.handshake_timeout_ms = limit
+    mut tc := tls.WrapServer(t.fd, cfg)
     c.secure = true
     c.tls_idx = _tls_store(tc)
     if not tls.ConnOk(tc):
@@ -805,7 +856,7 @@ pub func AcceptWSS(srv: Server): Conn:
         tls.FreeError(tc)
         ret c
     end
-    hdr := _read_headers(c)
+    hdr := _read_headers(c, limit)
     resp := HandshakeResponse(hdr)
     if resp == "":
         if hdr.Len() > 0: mem.Free(hdr as void*) end
@@ -829,14 +880,17 @@ end
 
 @en "Dial"
 @fa "شماره گیری"
-pub func Dial(host: str, port: int, path: str): Conn:
-    ret DialWith(host, port, path, "")
+pub func Dial(host: str, port: int, path: str, handshake_timeout_ms: int = 10000): Conn:
+    ret DialWith(host, port, path, "", handshake_timeout_ms)
 end
 
 @en "DialWith"
 @fa "شماره گیری با سربرگ"
-pub func DialWith(host: str, port: int, path: str, extra: str): Conn:
-    s := rawsock.Connect(host, port)
+pub func DialWith(
+    host: str, port: int, path: str, extra: str, handshake_timeout_ms: int = 10000
+): Conn:
+    limit := _handshake_ms(handshake_timeout_ms)
+    s := rawsock.ConnectTimeout(host, port, limit)
     mut c := _new_conn(s.fd, true)
     if s.fd < 0:
         ret c
@@ -851,7 +905,7 @@ pub func DialWith(host: str, port: int, path: str, extra: str): Conn:
         _shutdown(c)
         ret c
     end
-    hdr := _read_headers(c)
+    hdr := _read_headers(c, limit)
     c.hdr = hdr
     if not str.Contains(hdr, " 101 "):
         _shutdown(c)
@@ -871,20 +925,24 @@ end
 
 @en "DialWSS"
 @fa "شماره گیری امن"
-pub func DialWSS(host: str, port: int, path: str): Conn:
-    ret DialWSSWith(host, port, path, "")
+pub func DialWSS(host: str, port: int, path: str, handshake_timeout_ms: int = 10000): Conn:
+    ret DialWSSWith(host, port, path, "", handshake_timeout_ms)
 end
 
 @en "DialWSSWith"
 @fa "شماره گیری امن با سربرگ"
-pub func DialWSSWith(host: str, port: int, path: str, extra: str): Conn:
-    ret _dial_wss(host, port, path, extra, false)
+pub func DialWSSWith(
+    host: str, port: int, path: str, extra: str, handshake_timeout_ms: int = 10000
+): Conn:
+    ret _dial_wss(host, port, path, extra, false, handshake_timeout_ms)
 end
 
 @en "DialWSSUnverified"
 @fa "شماره گیری امن بدون بررسی"
-pub func DialWSSUnverified(host: str, port: int, path: str, extra: str): Conn:
-    ret _dial_wss(host, port, path, extra, true)
+pub func DialWSSUnverified(
+    host: str, port: int, path: str, extra: str, handshake_timeout_ms: int = 10000
+): Conn:
+    ret _dial_wss(host, port, path, extra, true, handshake_timeout_ms)
 end
 
 @en "IsOpen"
@@ -908,6 +966,7 @@ pub func Poll(c &: Conn, timeout_ms: int): Message:
     end
     start := time.MonoMillis()
     mut pinged := false
+    mut stalled := false
     mut going := true
     until going:
         fsize := _frame_size(c)
@@ -966,7 +1025,11 @@ pub func Poll(c &: Conn, timeout_ms: int): Message:
                     _bput(echo, i, masked ? _xor8(b, _bget(c.buf, moff + (i % 4))) : b)
                 end
                 _consume(c, fsize)
-                _send_frame_raw(c, 10, echo, plen)
+                mut wait := timeout_ms < 0 ? -1 : _time_left(start, timeout_ms)
+                if stalled:
+                    wait = 0
+                end
+                stalled = _send_reply(c, 10, echo, plen, wait) < 0
                 mem.Free(echo)
                 pinged = true
             else opcode == 10:
@@ -986,13 +1049,14 @@ pub func Poll(c &: Conn, timeout_ms: int): Message:
                     code = hi * 256 + lo
                 end
                 _consume(c, fsize)
+                wait := timeout_ms < 0 ? -1 : _time_left(start, timeout_ms)
                 if code == 1005:
-                    _send_frame(c, 8, "")
+                    _send_reply(c, 8, null, 0, wait)
                 else:
                     echo := mem.Allocate(2 as u64)
                     _bput(echo, 0, code / 256)
                     _bput(echo, 1, code % 256)
-                    _send_frame_raw(c, 8, echo, 2)
+                    _send_reply(c, 8, echo, 2, wait)
                     mem.Free(echo)
                 end
                 _shutdown(c)
@@ -1098,7 +1162,7 @@ end
 @fa "بستن"
 pub func Close(c &: Conn):
     if c.open:
-        _send_frame(c, 8, "")
+        _send_reply(c, 8, null, 0, _REPLY_MS)
     end
     _shutdown(c)
     held := c.hdr
@@ -1124,9 +1188,10 @@ end
 @fa "توقف"
 pub func Stop(c &: Conn):
     if c.open:
-        _send_frame(c, 8, "")
+        _send_reply(c, 8, null, 0, _REPLY_MS)
     end
     if c.secure and c.tls_idx >= 0:
+        _unblock(c)
         mut tc := _tls_get(c.tls_idx)
         tls.Close(tc)
         _tls_put(c.tls_idx, tc)

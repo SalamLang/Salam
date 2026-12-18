@@ -230,6 +230,7 @@ after the program:
 | `name.timeout` | Deadline in seconds, when there is no `TIMEOUT` directive |
 | `name.network`, `name.interactive` | Skip the test unless `SALAM_TEST_NETWORK=1` or `SALAM_TEST_INTERACTIVE=1` |
 | `name.posix` | Skip the test on Windows |
+| `name.linux` | `run-tests.sh` skips the test on systems other than Linux; for `salam test` use the `ONLY-OS` directive |
 | `name.redis` | Skip the test unless `SALAM_TEST_REDIS=1` (or `REDIS_OK=1`, which `run-tests.sh` sets when a Redis server answers on port 6379) |
 | `name.ipv6` | Skip the test when the host has no IPv6 loopback (`::1`) |
 | `name.x11` | Skip the test unless it runs on Linux with `DISPLAY` set |

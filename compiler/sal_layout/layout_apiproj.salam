@@ -147,6 +147,9 @@ struct LoApiProj:
     pub rpc_jsonrpc: bool = true
     pub rpc_port: int = 50051
     pub rpc_path: str = "/rpc"
+    pub has_rpc: bool = false
+    pub pb_http: bool = false
+    pub enums: Vector<str> = Vector {}
     pub rpc_in: Vector<str> = Vector {}
     pub rpc_out: Vector<str> = Vector {}
     pub pb_names: Vector<str> = Vector {}
@@ -602,7 +605,9 @@ func api_data_file(p &: LoApiProj, a &: at.Ast, root: int, rel: str, folder: str
                 p.models.Push(d.name)
             end
         end
-        if d.kind == at.AST_TYPE_ALIAS:
+        if d.kind == at.AST_ENUM_DEF:
+            p.enums.Push(d.name)
+        else d.kind == at.AST_TYPE_ALIAS:
             p.types.Push(d.name)
             p.type_base.Push(api_ty(a, d.ty))
         else d.kind == at.AST_STRUCT_DEF:
@@ -1202,6 +1207,8 @@ func api_settings_table(p &: LoApiProj, tbl: value.Value, head: str):
             p.sets.Push("b\t" + field + "\t" + (value.AsBool(v) ? "true" : "false"))
         else str.Equals(kind, "i") and value.IsInt(v):
             p.sets.Push("i\t" + field + "\t" + str.FromInt(value.AsInt(v)))
+        else str.Equals(field, "formats") and value.IsArray(v):
+            api_formats(p, v)
         else str.Equals(kind, "l") and value.IsArray(v):
             mut items := ""
             repeat value.ArrayLen(v) in ai:
@@ -2012,7 +2019,7 @@ func api_dump_source(p &: LoApiProj): str:
         text += "        if io.WriteFile(proto_path, api.ProtoFile(__API_SCHEMA, __API_LOCK)) < 0:\n"
         text += "            printerrln \"salam: cannot write \" + proto_path\n            ret 1\n        end\n"
     else:
-        text += "        printerrln \"salam: \" + proto_path + \": this project has no rpc/ methods\"\n        ret 1\n"
+        text += "        printerrln \"salam: \" + proto_path + \": this project has no rpc/ methods and no protobuf format\"\n        ret 1\n"
     end
     text += "    end\n    ret 0\nend\n\n"
     ret text
@@ -2045,13 +2052,13 @@ func api_main_source(p &: LoApiProj): str:
     else:
         text += "    api.MountOps(r, (): ret true end)\n"
     end
-    if p.schema.Len() > 0 and p.rpc_jsonrpc:
+    if p.has_rpc and p.rpc_jsonrpc:
         text += "    api.MountJsonRpc(r, " + api_q(p.rpc_path) + ")\n"
     end
     if p.docs_path.Len() > 0:
         text += "    api.MountDocs(r, " + api_q(p.docs_path) + ", __salam_api_spec())\n"
     end
-    if p.schema.Len() > 0 and p.rpc_grpc:
+    if p.has_rpc and p.rpc_grpc and not p.pb_http:
         text += "    proto_err := api.UseProto(__API_SCHEMA)\n    if proto_err != \"\":\n"
         text += "        printerrln \"salam: rpc schema: \" + proto_err\n        ret 2\n    end\n"
     end
@@ -2064,7 +2071,7 @@ func api_main_source(p &: LoApiProj): str:
     text += "    got := http.RunBackgroundPort(srv)\n    if got <= 0:\n"
     text += "        printerrln \"salam: cannot listen on \" + host + \":\" + port\n        ret 2\n    end\n"
     text += "    println \"listening on http://\" + host + \":\" + got\n"
-    if p.schema.Len() > 0 and p.rpc_grpc:
+    if p.has_rpc and p.rpc_grpc:
         gport := str.FromInt(p.rpc_port as i64)
         text += "    mut grpc_port := " + gport + "\n    grpc_text := os.Env(\"GRPC_PORT\")\n"
         text += "    if grpc_text != \"\":\n        grpc_port = conv.ParseIntOr(grpc_text, " + gport + ") as int\n    end\n"
@@ -2074,7 +2081,7 @@ func api_main_source(p &: LoApiProj): str:
     end
     text += "    if signal.WaitSignal(sigs) == signal.WaitInvalid:\n"
     text += "        until true:\n            time.Sleep(60000)\n        end\n    end\n"
-    if p.schema.Len() > 0 and p.rpc_grpc:
+    if p.has_rpc and p.rpc_grpc:
         text += "    _grpc_clean := api.StopGrpc(10000)\n"
     end
     if p.stop_name.Len() > 0:
@@ -2171,7 +2178,7 @@ func api_source(p &: LoApiProj): str:
             end
         end
     end
-    reg += api_pub_mount(p)
+    reg += api_pub_mount(p) + api_pb_mount(p)
     text += reg + "end\n\n"
     text += api_docs_source(p) + api_extra_source(p)
     if not p.has_main:
@@ -2390,6 +2397,7 @@ func api_collect(p &: LoApiProj, a &: at.Ast, root: int):
     api_check_auth(p)
     api_check_types(p)
     api_check_clash(p)
+    api_check_services(p)
     api_rpc_schema(p)
     api_lint_end(p)
 end

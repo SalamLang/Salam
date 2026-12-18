@@ -49,7 +49,7 @@ end
 mut _power_last_error := ""
 mut _sleep_inhibited := false
 mut _sleep_inhibit_refs := 0
-mut _inhibit_cookie := ""
+mut _inhibitor := process.Child {}
 mut _caffeinate := process.Process {}
 
 @en "PowerStatus"
@@ -93,6 +93,19 @@ func _run_sh(script: str): shell.CmdResult:
     args.Push("-c")
     args.Push(script)
     ret shell.Run("/bin/sh", args)
+end
+
+if SALAM_OS_LINUX or SALAM_OS_FREEBSD or SALAM_OS_ANDROID or SALAM_OS_WASM:
+    func _stop_inhibitor():
+        _asked := _inhibitor.Terminate()
+        st := _inhibitor.Wait(2000)
+        if st.timed_out:
+            _forced := _inhibitor.Kill()
+            _last := _inhibitor.Wait(2000)
+        end
+        _inhibitor.Close()
+        _inhibitor = process.Child {}
+    end
 end
 
 @en "LastError"
@@ -306,6 +319,9 @@ pub func ParsePmset(text: str): PowerStatus:
         st.status_text = str.Clone("not charging")
     else fields.Len() > 1:
         st.status_text = str.Trim(fields.Get(1))
+    end
+    each field in fields:
+        mem.Free(field as void*)
     end
     if st.status_text == "discharging":
         st.on_ac = false
@@ -544,48 +560,40 @@ if SALAM_OS_LINUX or SALAM_OS_FREEBSD or SALAM_OS_ANDROID or SALAM_OS_WASM:
     @en "PreventSleep"
     @fa "جلوگیری از خواب"
     pub func PreventSleep(): bool:
-        // Best-effort: prefer systemd-inhibit if available.
-        r := _run_sh(
-            "command -v systemd-inhibit >/dev/null 2>&1 && systemd-inhibit --what=idle:sleep --why='Salam power inhibit' sleep infinity >/dev/null 2>&1 & echo $!"
-        )
-        if r.code == 0 and str.Trim(r.out).Len() > 0:
-            if _inhibit_cookie.Len() > 0:
-                mem.Free(_inhibit_cookie as void*)
-            end
-            _inhibit_cookie = str.Trim(r.out)
-            mem.Free(r.out as void*)
-            mem.Free(r.err as void*)
-            _sleep_inhibited = true
+        if _inhibitor.pid > 0 and _inhibitor.Poll():
             ret _ok()
         end
-        mem.Free(r.out as void*)
-        mem.Free(r.err as void*)
-        _set_error("No supported sleep inhibitor available (systemd-inhibit/loginctl)")
-        ret false
+        _inhibitor.Close()
+        mut c := process.NewCommand("systemd-inhibit")
+        defer c.Free()
+        c.stdin_mode = process.Null
+        c.stdout_mode = process.Pipe
+        c.stderr_mode = process.Null
+        c.Arg("--what=idle:sleep")
+        c.Arg("--why=Salam power inhibit")
+        c.Arg("/bin/sh")
+        c.Arg("-c")
+        c.Arg("echo ready; exec sleep infinity >/dev/null")
+        _inhibitor = process.Launch(c)
+        mut line := _inhibitor.ReadLine(10000)
+        ready := str.StartsWith(line.data, "ready")
+        line.Free()
+        if not ready:
+            _stop_inhibitor()
+            _set_error("No supported sleep inhibitor available (systemd-inhibit/loginctl)")
+            ret false
+        end
+        _sleep_inhibited = true
+        ret _ok()
     end
 
     @en "AllowSleep"
     @fa "اجازه خواب"
     pub func AllowSleep(): bool:
-        pid := conv.AtoiOr(_inhibit_cookie, 0)
-        if pid > 0:
-            args_kill := "kill " + str.FromInt(pid as i64) + " >/dev/null 2>&1"
-            _ignored := _run_sh(args_kill)
-            mem.Free(args_kill as void*)
-            mem.Free(_ignored.out as void*)
-            mem.Free(_ignored.err as void*)
-            if _inhibit_cookie.Len() > 0:
-                mem.Free(_inhibit_cookie as void*)
-            end
-            _inhibit_cookie = ""
+        if _inhibitor.pid > 0:
+            _stop_inhibitor()
         else:
-            _ignored := _run_sh("pkill -f 'systemd-inhibit .*sleep infinity' >/dev/null 2>&1")
-            mem.Free(_ignored.out as void*)
-            mem.Free(_ignored.err as void*)
-            if _inhibit_cookie.Len() > 0:
-                mem.Free(_inhibit_cookie as void*)
-            end
-            _inhibit_cookie = ""
+            _other := tool.Code("pkill", ["-f", "systemd-inhibit .*sleep infinity"])
         end
         _sleep_inhibited = false
         ret _ok()

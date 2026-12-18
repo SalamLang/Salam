@@ -1,0 +1,88 @@
+import env
+import fs
+import fs.dir
+import io
+import os
+import os.service
+import str
+import time
+
+func check(name: str, got: str, want: str):
+    if got != want:
+        println "wrong", name
+        println "  got ", got
+        println "  want", want
+    end
+end
+
+func yes(value: bool): str:
+    ret value ? "yes" : "no"
+end
+
+func stub(folder: str, name: str, body: str):
+    path := folder + "/bin/" + name
+    log := "{ printf '%s' '" + name + "'; for a in \"$@\"; do printf ' [%s]' \"$a\"; done; echo; } >> '" + folder + "/log'\n"
+    _n := io.WriteFile(path, "#!/bin/sh\n" + log + body + "\n")
+    _c := fs.Chmod(path, 493)
+end
+
+func calls(folder: str): str:
+    mut tries := 0
+    until not io.ReadFile(folder + "/log").EndsWith("\n") and tries < 250:
+        time.Sleep(20)
+        tries++
+    end
+    text := io.ReadFile(folder + "/log").Trim()
+    _r := os.Remove(folder + "/log")
+    ret text
+end
+
+func test_service(folder: str):
+    stub(folder, "systemctl", "case \"$*\" in *is-active*) exit 3;; esac")
+    stub(folder, "bad", "")
+    id := "demo;bad $(bad) 'x'"
+    unit := "[--] [" + id + ".service]"
+    mut args := Vector {} as Vector<str>
+    args.Push("a b")
+    agent := service.NewUserAgent(id, "/opt/demo app", args.Copy())
+    check("not yet", service.Status(id, agent.kind) + yes(service.IsInstalled(id, agent.kind)), "not-installedno")
+    check("install", yes(service.Install(agent)), "yes")
+    check("install calls", calls(folder), "systemctl [--user] [daemon-reload]\nsystemctl [--user] [enable] " + unit)
+    check("file", yes(str.Contains(io.ReadFile(service.ConfigPath(id, agent.kind)), "ExecStart='/opt/demo app' 'a b'")), "yes")
+    check("status", service.Status(id, agent.kind) + yes(service.IsInstalled(id, agent.kind)), "stoppedyes")
+    check("status call", calls(folder), "systemctl [--user] [is-active] " + unit)
+    check("start", yes(service.Start(id, agent.kind) and service.Stop(id, agent.kind) and service.Restart(id, agent.kind)), "yes")
+    check("start calls", calls(folder), "systemctl [--user] [start] " + unit + "\nsystemctl [--user] [stop] " + unit + "\nsystemctl [--user] [restart] " + unit)
+    stub(folder, "systemctl", "")
+    check("running", service.Status(id, agent.kind), "running")
+    _seen := calls(folder)
+    check("uninstall", yes(service.Uninstall(id, agent.kind)) + yes(service.IsInstalled(id, agent.kind)), "yesno")
+    check("uninstall calls", calls(folder), "systemctl [--user] [stop] " + unit + "\nsystemctl [--user] [disable] " + unit + "\nsystemctl [--user] [daemon-reload]")
+    system := service.NewSystemService("demo", "/opt/demo", args.Copy())
+    check("system", yes(service.Start("demo", system.kind)), "yes")
+    check("system call", calls(folder), "systemctl [start] [--] [demo.service]")
+    check("support", yes(service.Supported()) + yes(service.NewSpec("a", "b", args).keep_alive), "yesno")
+    check("no command ran", yes(os.Exists("bad")), "no")
+end
+
+func main:
+    if SALAM_OS_LINUX:
+        folder := os.RealPath(os.TempDir()) + "/salam-service-" + str.FromInt(os.Pid() as i64)
+        _bin := os.MkdirAll(folder + "/bin")
+        each name in ["DISPLAY", "WAYLAND_DISPLAY", "XDG_CONFIG_HOME"]:
+            _u := env.Unset(name)
+        end
+        real := env.Get("PATH")
+        set := env.Set("PATH", folder + "/bin")
+        _h := env.Set("HOME", folder)
+        if not set or env.Get("PATH") != folder + "/bin" or env.Get("HOME") != folder:
+            println "cannot set PATH"
+            ret 1
+        end
+        test_service(folder)
+        _back := env.Set("PATH", real)
+        _gone := dir.RemoveAll(folder)
+    end
+    println "service commands checked"
+    ret 0
+end

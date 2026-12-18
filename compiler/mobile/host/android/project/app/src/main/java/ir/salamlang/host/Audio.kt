@@ -35,9 +35,11 @@ object Audio {
 
     private val lock = Object()
 
-    @Volatile private var capturing = false
+    // Each stream thread runs until its number is no longer the current one,
+    // so a thread that outlives the wait in stop never joins the next stream.
+    @Volatile private var captureRun = 0
 
-    @Volatile private var playing = false
+    @Volatile private var playRun = 0
 
     private var captureThread: Thread? = null
     private var playThread: Thread? = null
@@ -47,7 +49,8 @@ object Audio {
     private var listening = false
     private var deviceCallback: Any? = null
     private var focusRequest: Any? = null
-    private var focusListener: AudioManager.OnAudioFocusChangeListener? = null
+
+    @Volatile private var focusListener: AudioManager.OnAudioFocusChangeListener? = null
 
     private fun manager(): AudioManager? = Host.activity?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
@@ -101,21 +104,24 @@ object Audio {
             }
             if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                 rec.release()
-                return -1
+                return 0
             }
             voiceCapture = voice != 0
             updateMode(am)
             listen(am)
-            capturing = true
+            // Without playback nobody holds a focus whose return would clear it.
+            if (focusListener == null) nativeInterrupted(0)
+            val run = captureRun
             val t = Thread({
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
                 val buf = ShortArray(frame)
-                while (capturing) {
+                while (captureRun == run) {
                     val n = rec.read(buf, 0, buf.size)
+                    if (captureRun != run) break
                     if (n > 0) {
                         nativeCaptured(buf, n)
                     } else if (n < 0) {
-                        if (capturing) nativeState(0, FAILED)
+                        nativeState(0, FAILED)
                         break
                     }
                 }
@@ -132,7 +138,7 @@ object Audio {
     }
 
     private fun stopCapture() {
-        capturing = false
+        captureRun++
         captureThread?.join(1000)
         captureThread = null
         voiceCapture = false
@@ -183,15 +189,15 @@ object Audio {
             updateMode(am)
             listen(am)
             requestFocus(am, attrs)
-            playing = true
+            val run = playRun
             val t = Thread({
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
                 val buf = ShortArray(frame)
-                while (playing) {
+                while (playRun == run) {
                     nativePull(buf, buf.size)
                     val w = track.write(buf, 0, buf.size)
                     if (w < 0) {
-                        if (playing) nativeState(1, FAILED)
+                        if (playRun == run) nativeState(1, FAILED)
                         break
                     }
                 }
@@ -208,7 +214,7 @@ object Audio {
     }
 
     private fun stopPlay() {
-        playing = false
+        playRun++
         playThread?.join(1000)
         playThread = null
         voicePlay = false
@@ -235,14 +241,17 @@ object Audio {
     @Suppress("DEPRECATION")
     private fun requestFocus(am: AudioManager, attrs: AudioAttributes) {
         if (focusListener != null) return
-        val l = AudioManager.OnAudioFocusChangeListener { change ->
-            when (change) {
-                AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> nativeInterrupted(1)
-                AudioManager.AUDIOFOCUS_GAIN -> nativeInterrupted(0)
+        val l = object : AudioManager.OnAudioFocusChangeListener {
+            override fun onAudioFocusChange(change: Int) {
+                if (focusListener !== this) return
+                when (change) {
+                    AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> nativeInterrupted(1)
+                    AudioManager.AUDIOFOCUS_GAIN -> nativeInterrupted(0)
+                }
             }
         }
         focusListener = l
-        if (Build.VERSION.SDK_INT >= 26) {
+        val got = if (Build.VERSION.SDK_INT >= 26) {
             val req = android.media.AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(attrs)
                 .setOnAudioFocusChangeListener(l)
@@ -253,6 +262,7 @@ object Audio {
             val stream = if (voicePlay) AudioManager.STREAM_VOICE_CALL else AudioManager.STREAM_MUSIC
             am.requestAudioFocus(l, stream, AudioManager.AUDIOFOCUS_GAIN)
         }
+        if (got == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) nativeInterrupted(0)
     }
 
     @Suppress("DEPRECATION")

@@ -739,10 +739,10 @@ declare_permission() {
 uses_host_call() {
     grep -qsw "$1" "$OUT"/work/*/.salam-build/*.c
 }
-if uses_host_call salam_host_vibrate; then
+if uses_host_call salam_host_vibrate || uses_host_call salam_host_haptic_play || uses_host_call salam_host_haptic_effect; then
     declare_permission VIBRATE
 fi
-if uses_host_call salam_host_location_request; then
+if uses_host_call salam_host_location_request || uses_host_call salam_host_location_watch; then
     declare_permission ACCESS_FINE_LOCATION
     declare_permission ACCESS_COARSE_LOCATION
 fi

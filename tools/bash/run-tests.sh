@@ -1699,7 +1699,10 @@ if want db; then
                     continue
                     ;;
                 esac
-                add_job build "db/$lang/$name" "$f" "$lang" "$exp" "--cc=$DBCC -DSALAM_DB_MOCK"
+                # a test that links the mock includes _linkmock, the others talk to a server of their own
+                dbflags="--cc=$DBCC"
+                grep -q '_linkmock' "$f" && dbflags="$dbflags -DSALAM_DB_MOCK"
+                add_job build "db/$lang/$name" "$f" "$lang" "$exp" "$dbflags"
             done
         else
             note_result "SKIP db/$lang/* (no C compiler/ar to build the mysql mock)" "db/$lang/all"

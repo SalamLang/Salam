@@ -91405,23 +91405,6 @@ outer_hash_dst := ((outer_buf as i64) + 64) as void*
 mem.Copy(outer_hash_dst, inner_hash, 32 as u64)
 _sha256_core(outer_buf, 96, outp)
 end
-func _hmac_fixed96_block2_init(blk2: void*):
-_bput(blk2, 32, 128)
-repeat 33 to 61 in z:
-_bput(blk2, z, 0)
-end
-_bput(blk2, 62, 3)
-_bput(blk2, 63, 0)
-end
-func _hmac_sha256_apply32_fast(
-mid_ipad: Sha256State, mid_opad: Sha256State, blk2: void*, msg32: void*, outp: void*
-):
-mem.Copy(blk2, msg32, 32 as u64)
-inner_final := _sha256_compress_block(mid_ipad, blk2)
-_sha256_write_state(inner_final, blk2)
-outer_final := _sha256_compress_block(mid_opad, blk2)
-_sha256_write_state(outer_final, outp)
-end
 func _pbkdf2_hmac_sha256_core(
 password: void*, plen: int, salt: void*, slen: int, iterations: int, outp: void*, dklen: int
 ):
@@ -91430,11 +91413,6 @@ defer mem.Free(ipad)
 opad := mem.Allocate(64 as u64)
 defer mem.Free(opad)
 _hmac_sha256_prep(password, plen, ipad, opad)
-mid_ipad := _sha256_compress_block(_sha256_iv(), ipad)
-mid_opad := _sha256_compress_block(_sha256_iv(), opad)
-blk2 := mem.Allocate(64 as u64)
-defer mem.Free(blk2)
-_hmac_fixed96_block2_init(blk2)
 block_salt := mem.Allocate((slen + 4) as u64)
 defer mem.Free(block_salt)
 mem.Copy(block_salt, salt, slen as u64)
@@ -91453,14 +91431,7 @@ _hmac_sha256_apply(ipad, opad, block_salt, slen + 4, u)
 repeat 32 in ci:
 _bput(acc, ci, _bget(u, ci))
 end
-mut iter := 1
-until iter < iterations:
-_hmac_sha256_apply32_fast(mid_ipad, mid_opad, blk2, u, u)
-repeat 32 in cj:
-_bput(acc, cj, _xor8(_bget(acc, cj), _bget(u, cj)))
-end
-iter++
-end
+_pbkdf2_sha256_rounds(ipad, opad, u, acc, iterations - 1)
 mut take := 32
 if dklen - produced < 32:
 take = dklen - produced
@@ -92372,6 +92343,104 @@ s.h[4] += e
 s.h[5] += f
 s.h[6] += g
 s.h[7] += hh
+end
+func _sha2_c256(h: u32*, w: u32*, out: u32*):
+repeat 48 in k:
+t := k + 16
+x15 := w[t - 15]
+x2 := w[t - 2]
+s0 := _sha2_rotr32(x15, 7 as u32) ^ _sha2_rotr32(x15, 18 as u32) ^ (x15 >> (3 as u32))
+s1 := _sha2_rotr32(x2, 17 as u32) ^ _sha2_rotr32(x2, 19 as u32) ^ (x2 >> (10 as u32))
+w[t] = w[t - 16] + s0 + w[t - 7] + s1
+end
+mut a := h[0]
+mut b := h[1]
+mut c := h[2]
+mut d := h[3]
+mut e := h[4]
+mut f := h[5]
+mut g := h[6]
+mut hh := h[7]
+repeat 64 in t:
+bigs1 := _sha2_rotr32(e, 6 as u32) ^ _sha2_rotr32(e, 11 as u32) ^ _sha2_rotr32(e, 25 as u32)
+ch := (e & f) ^ ((~e) & g)
+t1 := hh + bigs1 + ch + SHA2_K256[t] + w[t]
+bigs0 := _sha2_rotr32(a, 2 as u32) ^ _sha2_rotr32(a, 13 as u32) ^ _sha2_rotr32(a, 22 as u32)
+maj := (a & b) ^ (a & c) ^ (b & c)
+hh = g
+g = f
+f = e
+e = d + t1
+d = c
+c = b
+b = a
+a = t1 + bigs0 + maj
+end
+out[0] = h[0] + a
+out[1] = h[1] + b
+out[2] = h[2] + c
+out[3] = h[3] + d
+out[4] = h[4] + e
+out[5] = h[5] + f
+out[6] = h[6] + g
+out[7] = h[7] + hh
+end
+func _sha2_words_of(p: void*, w: u32*, n: int):
+repeat n in t:
+o := t * 4
+w[t] = ((_bget(p, o) as u32) << (24 as u32)) | ((_bget(p, o + 1) as u32) << (16 as u32)) | ((_bget(p, o + 2) as u32) << (8 as u32)) | (_bget(p, o + 3) as u32)
+end
+end
+func _pbkdf2_sha256_rounds(ipad: void*, opad: void*, u: void*, acc: void*, rounds: int):
+buf := mem.Allocate(((64 + 8 + 8 + 8 + 8 + 8) * 4) as u64) as u32*
+defer mem.Free(buf as void*)
+w := buf
+mid_i := ((buf as i64) + 256) as u32*
+mid_o := ((buf as i64) + 288) as u32*
+uw := ((buf as i64) + 320) as u32*
+tw := ((buf as i64) + 352) as u32*
+aw := ((buf as i64) + 384) as u32*
+iv := mem.Allocate(32 as u64) as u32*
+defer mem.Free(iv as void*)
+repeat 8 in i:
+iv[i] = SHA2_IV256[i]
+end
+_sha2_words_of(ipad, w, 16)
+_sha2_c256(iv, w, mid_i)
+_sha2_words_of(opad, w, 16)
+_sha2_c256(iv, w, mid_o)
+_sha2_words_of(u, uw, 8)
+_sha2_words_of(acc, aw, 8)
+w[8] = 0x80000000 as u32
+repeat 6 in z:
+w[9 + z] = 0 as u32
+end
+w[15] = 768 as u32
+repeat rounds:
+repeat 8 in i:
+w[i] = uw[i]
+end
+_sha2_c256(mid_i, w, tw)
+repeat 8 in i:
+w[i] = tw[i]
+end
+_sha2_c256(mid_o, w, uw)
+repeat 8 in i:
+aw[i] ^= uw[i]
+end
+end
+repeat 8 in i:
+x := uw[i]
+y := aw[i]
+_bput(u, i * 4, ((x >> (24 as u32)) & (0xFF as u32)) as int)
+_bput(u, i * 4 + 1, ((x >> (16 as u32)) & (0xFF as u32)) as int)
+_bput(u, i * 4 + 2, ((x >> (8 as u32)) & (0xFF as u32)) as int)
+_bput(u, i * 4 + 3, (x & (0xFF as u32)) as int)
+_bput(acc, i * 4, ((y >> (24 as u32)) & (0xFF as u32)) as int)
+_bput(acc, i * 4 + 1, ((y >> (16 as u32)) & (0xFF as u32)) as int)
+_bput(acc, i * 4 + 2, ((y >> (8 as u32)) & (0xFF as u32)) as int)
+_bput(acc, i * 4 + 3, (y & (0xFF as u32)) as int)
+end
 end
 func _sha256_update(s &: Sha256, p: void*, n: int):
 mut i := 0
@@ -101489,6 +101558,7 @@ import str
 @en "MIGRATION_TABLE"
 @fa "جدول مهاجرت"
 pub const MIGRATION_TABLE := "schema_migrations"
+mut _migration_error := ""
 @en "Migration"
 @fa "مهاجرت"
 pub struct Migration:
@@ -101529,6 +101599,111 @@ end
 func _IsSpace(c: char): bool:
 ret c == ' ' or c == '\t' or c == '\n' or c == '\r'
 end
+func _IsIdent(c: char): bool:
+ret (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
+end
+func _Lc(c: char): int:
+if c >= 'A' and c <= 'Z':
+ret (c as int) + 32
+end
+ret c as int
+end
+func _WordIs(sql: str, start: int, stop: int, w: str): bool:
+if stop - start != len(w):
+ret false
+end
+repeat len(w) in k:
+if _Lc(sql[start + k]) != (w[k] as int):
+ret false
+end
+end
+ret true
+end
+func _WordEnd(sql: str, start: int): int:
+mut j := start
+until j < len(sql) and _IsIdent(sql[j]):
+j++
+end
+ret j
+end
+func _PeekCloser(sql: str, from: int): bool:
+mut j := from
+until j < len(sql) and _IsSpace(sql[j]):
+j++
+end
+e := _WordEnd(sql, j)
+ret _WordIs(sql, j, e, "if") or _WordIs(sql, j, e, "loop") or _WordIs(sql, j, e, "while") or _WordIs(
+sql, j, e, "repeat"
+)
+end
+func _SkipQuoted(sql: str, start: int, q: char, backslash: bool): int:
+n := len(sql)
+mut j := start + 1
+until j < n:
+c := sql[j]
+if backslash and c == '\\':
+j += 2
+else c == q:
+if j + 1 < n and sql[j + 1] == q:
+j += 2
+else:
+ret j + 1
+end
+else:
+j++
+end
+end
+ret n
+end
+func _SkipLine(sql: str, start: int): int:
+mut j := start
+until j < len(sql) and sql[j] != '\n':
+j++
+end
+ret j
+end
+func _SkipBlock(sql: str, start: int): int:
+n := len(sql)
+mut j := start + 2
+until j + 1 < n:
+if sql[j] == '*' and sql[j + 1] == '/':
+ret j + 2
+end
+j++
+end
+ret n
+end
+func _SkipDollar(sql: str, start: int): int:
+n := len(sql)
+mut k := start + 1
+if k < n and sql[k] != '$':
+c := sql[k]
+if not ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'):
+ret start + 1
+end
+k = _WordEnd(sql, k)
+end
+if k >= n or sql[k] != '$':
+ret start + 1
+end
+taglen := k + 1 - start
+mut p := k + 1
+until p + taglen <= n:
+if sql[p] == '$':
+mut same := true
+repeat taglen in t:
+if sql[p + t] != sql[start + t]:
+same = false
+end
+end
+if same:
+ret p + taglen
+end
+end
+p++
+end
+ret n
+end
 func _PushStatement(out &: Vector<str>, current &: str.StringBuilder):
 text := str.BufStr(current)
 trimmed := _TrimSpace(text)
@@ -101547,24 +101722,156 @@ end
 statements.Free()
 end
 func _ApplyUp(m: Migrator, c: dyn Connection, step: Migration): bool:
-mut stmts := SplitStatements(step.up)
+mut stmts := SplitStatementsFor(c.Kind(), step.up)
 defer _FreeStatements(stmts)
 stmts.Push(
 "INSERT INTO " + m.table + " (version, name, applied_at) VALUES (" + conv.FormatInt(
 step.version as i64
 ) + ", " + c.Quote(step.name) + ", CURRENT_TIMESTAMP)"
 )
-ret InTx(c, stmts)
+ret _RunTx(c, stmts)
 end
 func _ApplyDown(m: Migrator, c: dyn Connection, step: Migration): bool:
 if step.down == "":
 ret false
 end
-mut stmts := SplitStatements(step.down)
+mut stmts := SplitStatementsFor(c.Kind(), step.down)
 defer _FreeStatements(stmts)
 stmts.Push("DELETE FROM " + m.table + " WHERE version = " + conv.FormatInt(step.version as i64))
-ret InTx(c, stmts)
+ret _RunTx(c, stmts)
 end
+func _RunTx(c: dyn Connection, stmts: Vector<str>): bool:
+t := c.Begin()
+if not t.Ok():
+_migration_error = c.Error()
+_release(t)
+ret false
+end
+mut i := 0
+until i < stmts.Len():
+if t.Exec(stmts.Get(i)) != 0:
+_migration_error = "statement " + conv.FormatInt((i + 1) as i64) + " failed: " + c.Error() + ": " + stmts.Get(
+i
+)
+t.Rollback()
+_release(t)
+ret false
+end
+i++
+end
+done := t.Commit() == 0
+if not done:
+_migration_error = c.Error()
+end
+_release(t)
+ret done
+end
+func _Applied(m: Migrator, c: dyn Connection): Vector<int>:
+mut out := Vector {} as Vector<int>
+r := c.Query("SELECT version FROM " + m.table + " ORDER BY version")
+if r.Ok():
+until r.Next():
+out.Push(r.Int(0))
+end
+r.Close()
+end
+_release(r)
+ret out
+end
+func _Has(v: Vector<int>, x: int): bool:
+repeat v.Len() in i:
+if v.Get(i) == x:
+ret true
+end
+end
+ret false
+end
+func _LockName(m: Migrator): str:
+ret "salam_migrate_" + m.table
+end
+func _LockKey(m: Migrator): i64:
+mut h := 7 as i64
+repeat len(m.table) in i:
+h = (h * 31 + (m.table[i] as i64)) % 2147483647
+end
+ret h
+end
+func _Lock(m: Migrator, c: dyn Connection): bool:
+kind := c.Kind()
+if kind == POSTGRES:
+QueryInt(c, "SELECT pg_advisory_lock(" + conv.FormatInt(_LockKey(m)) + ")")
+else kind == MYSQL:
+if QueryInt(c, "SELECT GET_LOCK(" + c.Quote(_LockName(m)) + ", 60)") != 1:
+_migration_error = "could not get the migration lock"
+ret false
+end
+end
+ret true
+end
+func _Unlock(m: Migrator, c: dyn Connection):
+kind := c.Kind()
+if kind == POSTGRES:
+QueryInt(c, "SELECT pg_advisory_unlock(" + conv.FormatInt(_LockKey(m)) + ")")
+else kind == MYSQL:
+QueryInt(c, "SELECT RELEASE_LOCK(" + c.Quote(_LockName(m)) + ")")
+end
+end
+func _UpLocked(m: Migrator, c: dyn Connection): int:
+applied := _Applied(m, c)
+defer applied.Free()
+mut done := 0
+mut i := 0
+until i < m.items.Len():
+step := m.items.Get(i)
+if not _Has(applied, step.version):
+if not _ApplyUp(m, c, step):
+ret done
+end
+done++
+end
+i++
+end
+ret done
+end
+func _NextUp(m: Migrator, c: dyn Connection, target: int): int:
+applied := _Applied(m, c)
+mut found := -1
+mut i := 0
+until i < m.items.Len():
+v := m.items.Get(i).version
+if v <= target and not _Has(applied, v):
+found = i
+i = m.items.Len()
+else:
+i++
+end
+end
+applied.Free()
+ret found
+end
+func _ToLocked(m: Migrator, c: dyn Connection, target: int): int:
+mut moved := 0
+mut idx := _NextUp(m, c, target)
+until idx >= 0:
+if not _ApplyUp(m, c, m.items.Get(idx)):
+ret moved
+end
+moved++
+idx = _NextUp(m, c, target)
+end
+mut at := SchemaVersion(m, c)
+until at > target:
+if not Rollback(m, c):
+ret moved
+end
+moved++
+at = SchemaVersion(m, c)
+end
+ret moved
+end
+@en "MigrationError"
+@fa "خطای مهاجرت"
+pub func MigrationError(): str: ret str.Clone(_migration_error) end
 @en "NewMigrator"
 @fa "مهاجرت گر جدید"
 pub func NewMigrator(): Migrator:
@@ -101605,24 +101912,87 @@ pub func MigrationCount(m: Migrator): int: ret m.items.Len() end
 @en "SplitStatements"
 @fa "جداکردن دستورها"
 pub func SplitStatements(sql: str): Vector<str>:
+ret SplitStatementsFor("", sql)
+end
+@en "SplitStatementsFor"
+@fa "جداکردن دستورها برای"
+pub func SplitStatementsFor(kind: str, sql: str): Vector<str>:
 mut out := Vector {} as Vector<str>
 mut cur := str.NewBuilder()
 defer str.BufFree(cur)
-mut inquote := false
+mysql := kind == MYSQL
+n := len(sql)
+mut meaningful := false
+mut words := 0
+mut is_create := false
+mut routine := false
+mut paren := false
+mut depth := 0
 mut i := 0
-until i < len(sql):
+until i < n:
 ch := sql[i]
-if ch == ';' and not inquote:
+mut j := i + 1
+if ch == ';' and depth == 0:
+if meaningful:
 _PushStatement(out, cur)
 else:
-if ch == '\'':
-inquote = not inquote
+str.BufReset(cur)
 end
-str.BufAppendChar(cur, ch as int)
+meaningful = false
+words = 0
+is_create = false
+routine = false
+paren = false
+i++
+continue
 end
+if ch == '\'' or ch == '"' or ch == '`':
+j = _SkipQuoted(sql, i, ch, mysql and ch != '`')
+meaningful = true
+else ch == '-' and i + 1 < n and sql[i + 1] == '-' and (not mysql or (i + 2 < n and _IsSpace(sql[i + 2]))):
+j = _SkipLine(sql, i)
+else ch == '#' and mysql:
+j = _SkipLine(sql, i)
+else ch == '/' and i + 1 < n and sql[i + 1] == '*':
+j = _SkipBlock(sql, i)
+else ch == '$' and not mysql and (i == 0 or not _IsIdent(sql[i - 1])):
+j = _SkipDollar(sql, i)
+meaningful = true
+else _IsIdent(ch):
+j = _WordEnd(sql, i)
+meaningful = true
+words++
+if words == 1:
+is_create = _WordIs(sql, i, j, "create")
+else is_create and not paren and not routine:
+routine = _WordIs(sql, i, j, "trigger") or _WordIs(sql, i, j, "procedure") or _WordIs(
+sql, i, j, "function"
+) or _WordIs(sql, i, j, "event")
+else routine:
+if _WordIs(sql, i, j, "begin") or _WordIs(sql, i, j, "case"):
+depth++
+else _WordIs(sql, i, j, "end"):
+if depth > 0 and not _PeekCloser(sql, j):
+depth--
+end
+end
+end
+else:
+if ch == '(':
+paren = true
+end
+if not _IsSpace(ch):
+meaningful = true
+end
+end
+until i < j:
+str.BufAppendChar(cur, sql[i] as int)
 i++
 end
+end
+if meaningful:
 _PushStatement(out, cur)
+end
 ret out
 end
 @en "EnsureTable"
@@ -101649,11 +102019,13 @@ end
 @en "PendingCount"
 @fa "تعداد در انتظار"
 pub func PendingCount(m: Migrator, c: dyn Connection): int:
-at := SchemaVersion(m, c)
+EnsureTable(m, c)
+applied := _Applied(m, c)
+defer applied.Free()
 mut n := 0
 mut i := 0
 until i < m.items.Len():
-if m.items.Get(i).version > at:
+if not _Has(applied, m.items.Get(i).version):
 n++
 end
 i++
@@ -101663,19 +102035,13 @@ end
 @en "MigrateUp"
 @fa "مهاجرت به بالا"
 pub func MigrateUp(m: Migrator, c: dyn Connection): int:
-at := SchemaVersion(m, c)
-mut done := 0
-mut i := 0
-until i < m.items.Len():
-step := m.items.Get(i)
-if step.version > at:
-if not _ApplyUp(m, c, step):
-ret done
+_migration_error = ""
+EnsureTable(m, c)
+if not _Lock(m, c):
+ret 0
 end
-done++
-end
-i++
-end
+done := _UpLocked(m, c)
+_Unlock(m, c)
 ret done
 end
 @en "Rollback"
@@ -101698,36 +102064,13 @@ end
 @en "MigrateTo"
 @fa "مهاجرت به"
 pub func MigrateTo(m: Migrator, c: dyn Connection, target: int): int:
-mut moved := 0
-mut at := SchemaVersion(m, c)
-until at < target:
-mut i := 0
-mut ran := false
-until i < m.items.Len():
-step := m.items.Get(i)
-if step.version > at and step.version <= target:
-if not _ApplyUp(m, c, step):
-ret moved
+_migration_error = ""
+EnsureTable(m, c)
+if not _Lock(m, c):
+ret 0
 end
-moved++
-ran = true
-i = m.items.Len()
-else:
-i++
-end
-end
-if not ran:
-ret moved
-end
-at = SchemaVersion(m, c)
-end
-until at > target:
-if not Rollback(m, c):
-ret moved
-end
-moved++
-at = SchemaVersion(m, c)
-end
+moved := _ToLocked(m, c, target)
+_Unlock(m, c)
 ret moved
 end
 package mysql
@@ -108184,6 +108527,7 @@ if o.version >= 0: _os_qadd(q, "version", conv.FormatInt(o.version)) end
 if o.require_alias: _os_qadd(q, "require_alias", "true") end
 end
 package db
+import sync
 @en "NO_LEASE"
 @fa "بدون اجاره"
 pub const NO_LEASE := -1
@@ -108199,27 +108543,14 @@ pub taken: Vector<int>
 @en "limit"
 @fa "حد"
 pub limit: int = 0
+@en "lock"
+@fa "قفل"
+pub lock: sync.Mutex
+@en "ready"
+@fa "آماده"
+pub ready: sync.CondVar
 end
-@en "NewPool"
-@fa "استخر جدید"
-pub func NewPool(limit: int): Pool:
-ret Pool {
-conns = Vector {} as Vector<dyn Connection> taken = Vector {} as Vector<int> limit = limit
-}
-end
-@en "Add"
-@fa "افزودن"
-pub func Add(p &: Pool, c: dyn Connection): bool:
-if p.limit > 0 and p.conns.Len() >= p.limit:
-ret false
-end
-p.conns.Push(c)
-p.taken.Push(0)
-ret true
-end
-@en "Acquire"
-@fa "گرفتن"
-pub func Acquire(p &: Pool): int:
+func _TakeFree(p &: Pool): int:
 mut i := 0
 until i < p.conns.Len():
 if p.taken.Get(i) == 0:
@@ -108229,6 +108560,54 @@ end
 i++
 end
 ret NO_LEASE
+end
+@en "NewPool"
+@fa "استخر جدید"
+pub func NewPool(limit: int): Pool:
+ret Pool {
+conns = Vector {} as Vector<dyn Connection> taken = Vector {} as Vector<int> limit = limit
+lock = sync.NewMutex()
+ready = sync.NewCondVar()
+}
+end
+@en "Add"
+@fa "افزودن"
+pub func Add(p &: Pool, c: dyn Connection): bool:
+sync.Lock(p.lock)
+if p.limit > 0 and p.conns.Len() >= p.limit:
+sync.Unlock(p.lock)
+ret false
+end
+p.conns.Push(c)
+p.taken.Push(0)
+sync.Signal(p.ready)
+sync.Unlock(p.lock)
+ret true
+end
+@en "Acquire"
+@fa "گرفتن"
+pub func Acquire(p &: Pool): int:
+sync.Lock(p.lock)
+lease := _TakeFree(p)
+sync.Unlock(p.lock)
+ret lease
+end
+@en "AcquireTimeout"
+@fa "گرفتن با مهلت"
+pub func AcquireTimeout(p &: Pool, ms: int): int:
+deadline := sync.NowMs() + (ms as i64)
+sync.Lock(p.lock)
+mut lease := _TakeFree(p)
+until lease == NO_LEASE:
+left := deadline - sync.NowMs()
+if left <= 0:
+break
+end
+sync.WaitCondTimeout(p.ready, p.lock, left)
+lease = _TakeFree(p)
+end
+sync.Unlock(p.lock)
+ret lease
 end
 @en "Leased"
 @fa "اجاره شده"
@@ -108244,7 +108623,10 @@ pub func Release(p &: Pool, lease: int):
 if lease < 0 or lease >= p.taken.Len():
 ret
 end
+sync.Lock(p.lock)
 p.taken.Set(lease, 0)
+sync.Signal(p.ready)
+sync.Unlock(p.lock)
 end
 @en "Size"
 @fa "اندازه"
@@ -108268,6 +108650,7 @@ pub func InUse(p: Pool): int: ret Size(p) - Idle(p) end
 @en "DropDead"
 @fa "حذف مرده ها"
 pub func DropDead(p &: Pool): int:
+sync.Lock(p.lock)
 mut removed := 0
 mut i := 0
 until i < p.conns.Len():
@@ -108280,11 +108663,13 @@ else:
 i++
 end
 end
+sync.Unlock(p.lock)
 ret removed
 end
 @en "CloseAll"
 @fa "بستن همه"
 pub func CloseAll(p &: Pool):
+sync.Lock(p.lock)
 mut i := 0
 until i < p.conns.Len():
 p.conns.Get(i).Close()
@@ -108292,6 +108677,7 @@ i++
 end
 p.conns.Clear()
 p.taken.Clear()
+sync.Unlock(p.lock)
 end
 @en "Free"
 @fa "آزادکردن"
@@ -108299,9 +108685,12 @@ pub func Free(p &: Pool):
 CloseAll(p)
 p.conns.Free()
 p.taken.Free()
+sync.Destroy(p.lock)
+sync.DestroyCondVar(p.ready)
 end
 package postgres
 if SALAM_DB_MOCK:
+import mem
 extern:
 func PQconnectdb(conninfo: str): void*
 func PQstatus(conn: void*): int
@@ -108309,6 +108698,7 @@ func PQfinish(conn: void*)
 func PQreset(conn: void*)
 func PQerrorMessage(conn: void*): str
 func PQexec(conn: void*, query: str): void*
+func PQexecArgs(conn: void*, query: str, count: int, values: void*, nulls: void*): void*
 func PQresultStatus(res: void*): int
 func PQntuples(res: void*): int
 func PQnfields(res: void*): int
@@ -108345,6 +108735,25 @@ ret PQerrorMessage(conn)
 end
 func _pq_exec(conn: void*, query: str): void*:
 ret PQexec(conn, query)
+end
+func _pq_exec_params(conn: void*, query: str, values: Vector<str>, nulls: Vector<bool>): void*:
+n := values.Len()
+vals := mem.AllocateZeroed(((n + 1) * 8) as u64)
+flags := mem.AllocateZeroed((n + 1) as u64)
+vp := vals as str*
+fp := flags as u8*
+mut i := 0
+until i < n:
+vp[i] = values.Get(i)
+if nulls.Get(i):
+fp[i] = 1 as u8
+end
+i++
+end
+res := PQexecArgs(conn, query, n, vals, flags)
+mem.Free(vals)
+mem.Free(flags)
+ret res
 end
 func _pq_result_status(res: void*): int:
 ret PQresultStatus(res)
@@ -109229,6 +109638,9 @@ r := _pq_result_new(_PG_FATAL_ERROR)
 r[0].err = c[0].err
 ret r as void*
 end
+ret _pq_collect(c)
+end
+func _pq_collect(c: _PgConn*): void*:
 mut cur := null as _PgResult*
 mut failed := null as _PgResult*
 until true:
@@ -109318,6 +109730,66 @@ if cur == null:
 cur = _pq_result_new(PGRES_EMPTY_QUERY)
 end
 ret cur as void*
+end
+func _out_i16(o &: _PgOut, v: int):
+_out_byte(o, (v / 256) % 256)
+_out_byte(o, v % 256)
+end
+func _pq_exec_params(conn: void*, sql: str, values: Vector<str>, nulls: Vector<bool>): void*:
+c := conn as _PgConn*
+if not c[0].ok:
+r := _pq_result_new(_PG_FATAL_ERROR)
+r[0].err = c[0].err
+ret r as void*
+end
+n := values.Len()
+if n > 65535:
+r := _pq_result_new(_PG_FATAL_ERROR)
+r[0].err = "ERROR:  too many parameters\n"
+ret r as void*
+end
+c[0].err = ""
+mut o := _out_new()
+defer mem.Free(o.p)
+mut at := _out_begin(o, 80)
+_out_cstr(o, "")
+_out_cstr(o, sql)
+_out_i16(o, 0)
+_out_end(o, at)
+at = _out_begin(o, 66)
+_out_cstr(o, "")
+_out_cstr(o, "")
+_out_i16(o, 0)
+_out_i16(o, n)
+mut i := 0
+until i < n:
+if nulls.Get(i):
+_out_i32(o, -1 as i64 + 4294967296)
+else:
+v := values.Get(i)
+_out_i32(o, v.Len() as i64)
+_out_str(o, v)
+end
+i++
+end
+_out_i16(o, 0)
+_out_end(o, at)
+at = _out_begin(o, 68)
+_out_byte(o, 80)
+_out_cstr(o, "")
+_out_end(o, at)
+at = _out_begin(o, 69)
+_out_cstr(o, "")
+_out_i32(o, 0)
+_out_end(o, at)
+at = _out_begin(o, 83)
+_out_end(o, at)
+if not _pg_send(c, o):
+r := _pq_result_new(_PG_FATAL_ERROR)
+r[0].err = c[0].err
+ret r as void*
+end
+ret _pq_collect(c)
 end
 func _pq_result_status(res: void*): int:
 r := res as _PgResult*
@@ -109455,6 +109927,7 @@ import str
 import conv
 import mem
 import db
+import db.sql
 const CONNECTION_OK := 0
 const PGRES_EMPTY_QUERY := 0
 const PGRES_COMMAND_OK := 1
@@ -109536,6 +110009,47 @@ if this.handle == null:
 ret db.FreshRows(Rows { handle = null })
 end
 res := _pq_exec(this.handle, sql)
+if res == null:
+ret db.FreshRows(Rows { handle = null })
+end
+if _pq_result_status(res) != PGRES_TUPLES_OK:
+_pq_clear(res)
+ret db.FreshRows(Rows { handle = null })
+end
+ret db.FreshRows(Rows { handle = res, row = -1, count = _pq_ntuples(res) })
+end
+@en "ExecArgs"
+@fa "اجرا با مقدارها"
+pub func ExecArgs(query: str, args: sql.Args): int:
+this.affected = 0
+if this.handle == null:
+ret -1
+end
+res := _run_args(this.handle, query, args)
+if res == null:
+ret -1
+end
+st := _pq_result_status(res)
+if st == PGRES_COMMAND_OK or st == PGRES_TUPLES_OK:
+n := str.Clone(_pq_cmd_tuples(res))
+if n != "":
+this.affected = conv.ParseIntOr(n, 0)
+end
+mem.Free(n as void*)
+end
+_pq_clear(res)
+if st == PGRES_COMMAND_OK or st == PGRES_TUPLES_OK or st == PGRES_EMPTY_QUERY:
+ret 0
+end
+ret -1
+end
+@en "QueryArgs"
+@fa "پرسمان با مقدارها"
+pub func QueryArgs(query: str, args: sql.Args): dyn db.Rows:
+if this.handle == null:
+ret db.FreshRows(Rows { handle = null })
+end
+res := _run_args(this.handle, query, args)
 if res == null:
 ret db.FreshRows(Rows { handle = null })
 end
@@ -109759,6 +110273,18 @@ pub func Query(sql: str): dyn db.Rows:
 d := Database { handle = this.handle }
 ret d.Query(sql)
 end
+@en "ExecArgs"
+@fa "اجرا با مقدارها"
+pub func ExecArgs(query: str, args: sql.Args): int:
+d := Database { handle = this.handle }
+ret d.ExecArgs(query, args)
+end
+@en "QueryArgs"
+@fa "پرسمان با مقدارها"
+pub func QueryArgs(query: str, args: sql.Args): dyn db.Rows:
+d := Database { handle = this.handle }
+ret d.QueryArgs(query, args)
+end
 @en "Commit"
 @fa "ثبت تراکنش"
 pub func Commit(): int:
@@ -109782,6 +110308,40 @@ end
 d := Database { handle = this.handle }
 ret d.Exec("ROLLBACK")
 end
+end
+func _split_args(a: sql.Args, values &: Vector<str>, nulls &: Vector<bool>):
+mut i := 0
+until i < a.kinds.Len():
+kind := a.kinds.Get(i)
+nulls.Push(kind == 0)
+if kind == 1:
+values.Push(str.FromInt(a.ints.Get(i)))
+else kind == 2:
+values.Push(str.FromFloat(a.floats.Get(i)))
+else kind == 3:
+values.Push(str.Clone(a.texts.Get(i)))
+else kind == 4:
+values.Push(str.Clone(a.bools.Get(i) ? "t" : "f"))
+else:
+values.Push(str.Clone(""))
+end
+i++
+end
+end
+func _free_split(values &: Vector<str>, nulls &: Vector<bool>):
+each v in values:
+mem.Free(v as void*)
+end
+values.Free()
+nulls.Free()
+end
+func _run_args(handle: void*, query: str, a: sql.Args): void*:
+mut values := Vector {} as Vector<str>
+mut nulls := Vector {} as Vector<bool>
+_split_args(a, values, nulls)
+res := _pq_exec_params(handle, query, values, nulls)
+_free_split(values, nulls)
+ret res
 end
 func _pg_int(s: str): i64:
 whole := conv.ParseIntOr(s, 0)
@@ -109911,6 +110471,14 @@ _pq_clear(res)
 ret Rows { handle = null }
 end
 ret Rows { handle = res, row = -1, count = _pq_ntuples(res) }
+end
+@en "ExecArgs"
+@fa "اجرا با مقدارها"
+pub func ExecArgs(d: Database, query: str, args: sql.Args): int: ret d.ExecArgs(query, args) end
+@en "QueryArgs"
+@fa "پرسمان با مقدارها"
+pub func QueryArgs(d: Database, query: str, args: sql.Args): dyn db.Rows:
+ret d.QueryArgs(query, args)
 end
 @en "Quote"
 @fa "نقل قول"
@@ -124789,7 +125357,7 @@ ret out
 end
 one := env.Get("SALAM_CAMERA")
 if one.Len() > 0:
-out.Push(str.Clone(one))
+out.Push(one)
 ret out
 end
 repeat 64 in i:
@@ -130857,6 +131425,217 @@ end
 func _os_write_state(): int:
 ret _web_write
 end
+end
+@en "scanner"
+@fa "اسکنر"
+package scanner
+import device.camera
+import encoding.barcode
+import encoding.qrcode
+import gui.ui
+import mem
+import time
+const _REST := 250000000
+mut _canvas := ""
+mut _options := Options {}
+mut _hook := (_r: Result): ret end
+mut _running := false
+mut _next := 0 as i64
+mut _seen := 0 as i64
+mut _gone := 0 as i64
+mut _last := Result {}
+@en "Kind"
+@fa "نوع‌کد"
+pub enum Kind:
+@en "QRCode"
+@fa "کیوآر"
+QRCode, @en "Barcode"
+@fa "بارکد"
+Barcode
+end
+@en "Result"
+@fa "نتیجه‌اسکن"
+pub struct Result:
+@en "found"
+@fa "یافت شد"
+pub found: bool = false
+@en "kind"
+@fa "نوع"
+pub kind: Kind = Kind.QRCode
+@en "text"
+@fa "متن"
+pub text: str = ""
+@en "format"
+@fa "قالب"
+pub format: barcode.Format = barcode.Format.Code128
+end
+@en "Options"
+@fa "گزینه‌ها"
+pub struct Options:
+@en "facing"
+@fa "سمت"
+pub facing: camera.Facing = camera.Facing.Back
+@en "qr_codes"
+@fa "کیوآرها"
+pub qr_codes: bool = true
+@en "barcodes"
+@fa "بارکدها"
+pub barcodes: bool = true
+@en "keep_open"
+@fa "باز بماند"
+pub keep_open: bool = false
+@en "guide"
+@fa "راهنما"
+pub guide: bool = true
+end
+func _rect(f: camera.Frame, x: int, y: int, w: int, h: int, lit: bool):
+red := (lit ? 34 : 255) as u8
+green := (lit ? 197 : 255) as u8
+blue := (lit ? 94 : 255) as u8
+repeat h in j:
+row := (y + j) * f.stride + x * 4
+repeat w in i:
+f.pixels[row + i * 4] = red
+f.pixels[row + i * 4 + 1] = green
+f.pixels[row + i * 4 + 2] = blue
+end
+end
+end
+func _corners(f: camera.Frame, lit: bool):
+least := f.width < f.height ? f.width : f.height
+side := least * 5 / 8
+thick := least / 90 + 2
+arm := side / 6 + thick
+if side < arm * 2:
+ret
+end
+left := (f.width - side) / 2
+top := (f.height - side) / 2
+right := left + side
+bottom := top + side
+_rect(f, left, top, arm, thick, lit)
+_rect(f, left, top, thick, arm, lit)
+_rect(f, right - arm, top, arm, thick, lit)
+_rect(f, right - thick, top, thick, arm, lit)
+_rect(f, left, bottom - thick, arm, thick, lit)
+_rect(f, left, bottom - arm, thick, arm, lit)
+_rect(f, right - arm, bottom - thick, arm, thick, lit)
+_rect(f, right - thick, bottom - arm, thick, arm, lit)
+end
+func _drop(r: Result):
+if r.found:
+mem.Free(r.text as void*)
+end
+end
+func _decode(f: camera.Frame, qr_codes: bool, barcodes: bool): Result:
+if f.pixels == null or f.format != camera.PixelFormat.RGBA:
+ret Result {}
+end
+if qr_codes:
+code := qrcode.DecodeRGBA(f.pixels, f.width, f.height, f.stride)
+if code.found:
+ret Result { found = true, kind = Kind.QRCode, text = code.text }
+end
+end
+if barcodes:
+bar := barcode.DecodeRGBA(f.pixels, f.width, f.height, f.stride)
+if bar.found:
+ret Result { found = true, kind = Kind.Barcode, text = bar.text, format = bar.format }
+end
+end
+ret Result {}
+end
+func _search(f: camera.Frame): bool:
+from := time.MonoNanos()
+r := _decode(f, _options.qr_codes, _options.barcodes)
+cost := (time.MonoNanos() - from) * 2
+_next = f.timestamp + (cost > _REST ? cost : _REST as i64)
+if not r.found:
+if _gone == 0:
+_gone = f.timestamp
+end
+ret false
+end
+stayed := _gone == 0 or f.timestamp - _gone < 2000000000
+again := stayed and _last.found and _last.kind == r.kind and _last.text == r.text
+_seen = f.timestamp
+_gone = 0
+if again:
+_drop(r)
+ret false
+end
+_drop(_last)
+_last = r
+ret true
+end
+func _look(f: camera.Frame):
+if not _running:
+ret
+end
+fresh := f.timestamp >= _next ? _search(f) : false
+if _options.guide:
+_corners(f, _last.found and f.timestamp - _seen < 600000000)
+end
+_shown := ui.ById(_canvas).ShowFrame(ui.VideoFrame {
+pixels = f.pixels,
+width = f.width,
+height = f.height,
+stride = f.stride,
+rotation = f.rotation,
+mirror = _options.facing == camera.Facing.Front
+})
+if fresh:
+if not _options.keep_open:
+_running = false
+camera.Close()
+end
+_hook(_last)
+end
+end
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+ret camera.IsSupported()
+end
+@en "Start"
+@fa "شروع"
+pub func Start(canvas: str, hook: func (Result), options: Options = Options {}): bool:
+_drop(_last)
+_last = Result {}
+_canvas = canvas
+_hook = hook
+_options = options
+_next = 0
+_seen = 0
+_gone = 0
+camera.OnFrame((f: camera.Frame): _look(f) end)
+_running = camera.Open(options.facing, 1280, 720, 30)
+ret _running
+end
+@en "Stop"
+@fa "توقف"
+pub func Stop():
+_running = false
+camera.Close()
+if _canvas != "":
+ui.ById(_canvas).ClearFrame()
+end
+end
+@en "State"
+@fa "وضعیت"
+pub func State(): camera.CameraState:
+ret camera.State()
+end
+@en "Read"
+@fa "خواندن"
+pub func Read(frame: camera.Frame): Result:
+ret _decode(frame, true, true)
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free(result &: Result):
+_drop(result)
+result = Result {}
 end
 package sensor
 import mem
@@ -389335,7 +390114,7 @@ const crypto_SHA2_IV512 = [7640891576956012808n, 13503953896175478587n, 43546855
 crypto_SHA2_IV384208
 const crypto_SHA2_IV384 = [14680500436340154072n, 7105036623409894663n, 10473403895298186519n, 1526699215303891257n, 7436329637833083697n, 10282925794625328401n, 15784041429090275239n, 5167115440072839076n];
 3
-15414
+15514
 __salz_U64Pair61
 function __salz_U64Pair() {
     return { hi: 0n, lo: 0n };
@@ -389923,37 +390702,12 @@ function crypto__hmac_sha256_apply(ipad, opad, msg, mlen, outp) {
     mem_Free(inner_hash);
     mem_Free(inner_buf);
 }
-32
-crypto__hmac_fixed96_block2_init224
-function crypto__hmac_fixed96_block2_init(blk2) {
-    crypto__bput(blk2, 32, 128);
-    for (let z = 33; z <= 61; z++) {
-        crypto__bput(blk2, z, 0);
-    }
-    crypto__bput(blk2, 62, 3);
-    crypto__bput(blk2, 63, 0);
-}
-32
-crypto__hmac_sha256_apply32_fast567
-function crypto__hmac_sha256_apply32_fast(mid_ipad, mid_opad, blk2, msg32, outp) {
-    mid_ipad = __salc_crypto_2eSha256State_1320028713(mid_ipad);
-    mid_opad = __salc_crypto_2eSha256State_1320028713(mid_opad);
-    mem_Copy(blk2, msg32, 32n);
-    let inner_final = __salc_crypto_2eSha256State_1320028713(crypto__sha256_compress_block(mid_ipad, blk2));
-    crypto__sha256_write_state(inner_final, blk2);
-    let outer_final = __salc_crypto_2eSha256State_1320028713(crypto__sha256_compress_block(mid_opad, blk2));
-    crypto__sha256_write_state(outer_final, outp);
-}
 31
-crypto__pbkdf2_hmac_sha256_core2321
+crypto__pbkdf2_hmac_sha256_core1722
 function crypto__pbkdf2_hmac_sha256_core(password, plen, salt, slen, iterations, outp, dklen) {
     let ipad = new Uint8Array(__sal_hn(64n));
     let opad = new Uint8Array(__sal_hn(64n));
     crypto__hmac_sha256_prep(password, plen, ipad, opad);
-    let mid_ipad = __salc_crypto_2eSha256State_1320028713(crypto__sha256_compress_block(crypto__sha256_iv(), ipad));
-    let mid_opad = __salc_crypto_2eSha256State_1320028713(crypto__sha256_compress_block(crypto__sha256_iv(), opad));
-    let blk2 = new Uint8Array(__sal_hn(64n));
-    crypto__hmac_fixed96_block2_init(blk2);
     let block_salt = new Uint8Array(__sal_hn(BigInt.asUintN(64, BigInt(__sal_o32(slen + 4)))));
     mem_Copy(block_salt, salt, BigInt.asUintN(64, BigInt(slen)));
     let u = new Uint8Array(__sal_hn(32n));
@@ -389969,14 +390723,7 @@ function crypto__pbkdf2_hmac_sha256_core(password, plen, salt, slen, iterations,
         for (let ci = 0; ci < 32; ci++) {
             crypto__bput(acc, ci, crypto__bget(u, ci));
         }
-        let iter = 1;
-        while (iter < iterations) {
-            crypto__hmac_sha256_apply32_fast(mid_ipad, mid_opad, blk2, u, u);
-            for (let cj = 0; cj < 32; cj++) {
-                crypto__bput(acc, cj, crypto__xor8(crypto__bget(acc, cj), crypto__bget(u, cj)));
-            }
-            iter = __sal_o32(iter + 1);
-        }
+        crypto__pbkdf2_sha256_rounds(ipad, opad, u, acc, __sal_o32(iterations - 1, 1));
         let take = 32;
         if (__sal_o32(dklen - produced, 1) < 32) {
             take = __sal_o32(dklen - produced, 1);
@@ -389990,7 +390737,6 @@ function crypto__pbkdf2_hmac_sha256_core(password, plen, salt, slen, iterations,
     mem_Free(acc);
     mem_Free(u);
     mem_Free(block_salt);
-    mem_Free(blk2);
     mem_Free(opad);
     mem_Free(ipad);
 }
@@ -390929,6 +391675,110 @@ function crypto__sha256_block(s) {
     s[0].h[5] = ((s[0].h[5] + f) >>> 0);
     s[0].h[6] = ((s[0].h[6] + g) >>> 0);
     s[0].h[7] = ((s[0].h[7] + hh) >>> 0);
+}
+17
+crypto__sha2_c2561683
+function crypto__sha2_c256(h, w, out) {
+    for (let k = 0; k < 48; k++) {
+        let t = __sal_o32(k + 16);
+        let x15 = w[__sal_o32(t - 15, 1)];
+        let x2 = w[__sal_o32(t - 2, 1)];
+        let s0 = ((((crypto__sha2_rotr32(x15, 7) ^ crypto__sha2_rotr32(x15, 18)) >>> 0) ^ ((x15 >>> 3) >>> 0)) >>> 0);
+        let s1 = ((((crypto__sha2_rotr32(x2, 17) ^ crypto__sha2_rotr32(x2, 19)) >>> 0) ^ ((x2 >>> 10) >>> 0)) >>> 0);
+        w[t] = ((((((w[__sal_o32(t - 16, 1)] + s0) >>> 0) + w[__sal_o32(t - 7, 1)]) >>> 0) + s1) >>> 0);
+    }
+    let a = h[0];
+    let b = h[1];
+    let c = h[2];
+    let d = h[3];
+    let e = h[4];
+    let f = h[5];
+    let g = h[6];
+    let hh = h[7];
+    for (let t = 0; t < 64; t++) {
+        let bigs1 = ((((crypto__sha2_rotr32(e, 6) ^ crypto__sha2_rotr32(e, 11)) >>> 0) ^ crypto__sha2_rotr32(e, 25)) >>> 0);
+        let ch = ((((e & f) >>> 0) ^ ((((~e) >>> 0) & g) >>> 0)) >>> 0);
+        let t1 = ((((((((hh + bigs1) >>> 0) + ch) >>> 0) + crypto_SHA2_K256[t]) >>> 0) + w[t]) >>> 0);
+        let bigs0 = ((((crypto__sha2_rotr32(a, 2) ^ crypto__sha2_rotr32(a, 13)) >>> 0) ^ crypto__sha2_rotr32(a, 22)) >>> 0);
+        let maj = ((((((a & b) >>> 0) ^ ((a & c) >>> 0)) >>> 0) ^ ((b & c) >>> 0)) >>> 0);
+        hh = g;
+        g = f;
+        f = e;
+        e = ((d + t1) >>> 0);
+        d = c;
+        c = b;
+        b = a;
+        a = ((((t1 + bigs0) >>> 0) + maj) >>> 0);
+    }
+    out[0] = ((h[0] + a) >>> 0);
+    out[1] = ((h[1] + b) >>> 0);
+    out[2] = ((h[2] + c) >>> 0);
+    out[3] = ((h[3] + d) >>> 0);
+    out[4] = ((h[4] + e) >>> 0);
+    out[5] = ((h[5] + f) >>> 0);
+    out[6] = ((h[6] + g) >>> 0);
+    out[7] = ((h[7] + hh) >>> 0);
+}
+21
+crypto__sha2_words_of381
+function crypto__sha2_words_of(p, w, n) {
+    for (let t = 0; t < n; t++) {
+        let o = __sal_o32(t * 4, 2);
+        w[t] = ((((((((((crypto__bget(p, o)) >>> 0) << 24) >>> 0) | ((((crypto__bget(p, __sal_o32(o + 1))) >>> 0) << 16) >>> 0)) >>> 0) | ((((crypto__bget(p, __sal_o32(o + 2))) >>> 0) << 8) >>> 0)) >>> 0) | ((crypto__bget(p, __sal_o32(o + 3))) >>> 0)) >>> 0);
+    }
+}
+28
+crypto__pbkdf2_sha256_rounds2159
+function crypto__pbkdf2_sha256_rounds(ipad, opad, u, acc, rounds) {
+    let buf = __sal_parr(new Uint8Array(__sal_hn(416n)), 4, 4);
+    let w = buf;
+    let mid_i = __sal_o64(__sal_hb(buf) + 256n);
+    let mid_o = __sal_o64(__sal_hb(buf) + 288n);
+    let uw = __sal_o64(__sal_hb(buf) + 320n);
+    let tw = __sal_o64(__sal_hb(buf) + 352n);
+    let aw = __sal_o64(__sal_hb(buf) + 384n);
+    let iv = __sal_parr(new Uint8Array(__sal_hn(32n)), 4, 4);
+    for (let i = 0; i < 8; i++) {
+        iv[i] = crypto_SHA2_IV256[i];
+    }
+    crypto__sha2_words_of(ipad, w, 16);
+    crypto__sha2_c256(iv, w, mid_i);
+    crypto__sha2_words_of(opad, w, 16);
+    crypto__sha2_c256(iv, w, mid_o);
+    crypto__sha2_words_of(u, uw, 8);
+    crypto__sha2_words_of(acc, aw, 8);
+    w[8] = 2147483648;
+    for (let z = 0; z < 6; z++) {
+        w[__sal_o32(9 + z)] = 0;
+    }
+    w[15] = 768;
+    for (let i = 0; i < rounds; i++) {
+        for (let i2 = 0; i2 < 8; i2++) {
+            w[i2] = uw[i2];
+        }
+        crypto__sha2_c256(mid_i, w, tw);
+        for (let i3 = 0; i3 < 8; i3++) {
+            w[i3] = tw[i3];
+        }
+        crypto__sha2_c256(mid_o, w, uw);
+        for (let i4 = 0; i4 < 8; i4++) {
+            aw[i4] = ((aw[i4] ^ uw[i4]) >>> 0);
+        }
+    }
+    for (let i = 0; i < 8; i++) {
+        let x = uw[i];
+        let y = aw[i];
+        crypto__bput(u, __sal_o32(i * 4, 2), ((((((x >>> 24) >>> 0) & 255) >>> 0)) | 0));
+        crypto__bput(u, __sal_o32(__sal_o32(i * 4, 2) + 1), ((((((x >>> 16) >>> 0) & 255) >>> 0)) | 0));
+        crypto__bput(u, __sal_o32(__sal_o32(i * 4, 2) + 2), ((((((x >>> 8) >>> 0) & 255) >>> 0)) | 0));
+        crypto__bput(u, __sal_o32(__sal_o32(i * 4, 2) + 3), ((((x & 255) >>> 0)) | 0));
+        crypto__bput(acc, __sal_o32(i * 4, 2), ((((((y >>> 24) >>> 0) & 255) >>> 0)) | 0));
+        crypto__bput(acc, __sal_o32(__sal_o32(i * 4, 2) + 1), ((((((y >>> 16) >>> 0) & 255) >>> 0)) | 0));
+        crypto__bput(acc, __sal_o32(__sal_o32(i * 4, 2) + 2), ((((((y >>> 8) >>> 0) & 255) >>> 0)) | 0));
+        crypto__bput(acc, __sal_o32(__sal_o32(i * 4, 2) + 3), ((((y & 255) >>> 0)) | 0));
+    }
+    mem_Free(iv);
+    mem_Free(buf);
 }
 21
 crypto__sha256_update821
@@ -446993,7 +447843,13 @@ if code.Len() > 0:
 throw Fail(_status_for(code), code)
 end
 _check_obj(c, sc, root.def, mems, "", "", req_keys, true)
-if c.faults.Len() > 0:
+mut only_missing := c.faults.Len() > 0
+each f in c.faults:
+if f.code != "required":
+only_missing = false
+end
+end
+if c.faults.Len() > 0 and not only_missing:
 throw _validation()
 end
 text := _rebuild(sc, d, mems)
@@ -447007,13 +447863,24 @@ failed = true
 end
 json._claim(out, was, c.owned)
 if failed:
+if only_missing:
+throw _validation()
+end
 _fault(c, "", "type", "")
 throw _validation()
 end
 mut errs := _validate(out)
 repeat errs.Len() in i:
 mut e := errs.Get(i)
-if not _is_rule_code(e.code):
+mut seen := false
+if only_missing:
+each f in c.faults:
+if f.field == e.path:
+seen = true
+end
+end
+end
+if not _is_rule_code(e.code) and not seen:
 c.faults.Push(_Fault { field = _own(c, str.Clone(e.path)), code = _own(c, str.Clone(e.code)), context = _own(c, str.Clone(e.context)), message = _own(c, str.Clone(e.message)) })
 end
 e.Release()
@@ -449980,8 +450847,14 @@ end
 @en "CallWith"
 @fa "تماس با سرصفحه"
 pub func CallWith(method: str, path: str, body: str, lang: str, headers: Vector<str>): CallResult:
+ret CallFrom(method, path, body, lang, headers, "")
+end
+@en "CallFrom"
+@fa "تماس از نشانی"
+pub func CallFrom(method: str, path: str, body: str, lang: str, headers: Vector<str>, peer: str): CallResult:
 mut r := _new_result()
 h := http.NewLocal(str.Upper(method), path, body)
+if peer.Len() > 0: http.LocalPeer(h, peer) end
 if lang.Len() > 0: http.LocalHeader(h, "Accept-Language", lang) end
 mut k := 0
 until k + 1 < headers.Len():
@@ -455623,6 +456496,7 @@ else:
 @en "ClientAddr"
 @fa "نشانی کارخواه"
 pub func ClientAddr(h: i64): str:
+if _rc(h).fd < 0: ret _rc(h).peer end
 a := rawsock.PeerHost(rawsock.FromFd(_rc(h).fd))
 if a.Len() == 0: ret "" end
 ret _ctx_own(h, a)
@@ -455708,6 +456582,7 @@ pub req_hdrs: Vector<_KV> = Vector {}
 pub path_params: Vector<_KV> = Vector {}
 pub resp_hdrs: Vector<_KV> = Vector {}
 pub keep_alive: bool = true
+pub peer: str = ""
 pub owned: Vector<i64> = Vector {}
 pub raw: str = ""
 pub hdr_pos: int = 0
@@ -459746,6 +460621,12 @@ ret
 end
 end
 c.req_hdrs.Push(_KV { k = k, v = v })
+end
+@en "LocalPeer"
+@fa "نشانی همتای محلی"
+pub func LocalPeer(h: i64, addr: str):
+c := _rc(h)
+c.peer = _ctx_own(h, str.Clone(addr))
 end
 @en "DispatchLocal"
 @fa "فرستادن محلی"
@@ -473150,7 +474031,56 @@ out := str.BufStr(sb)
 str.BufFree(sb)
 ret out
 end
+func _pg_head_html(head: str, name: str, value: str): str:
+open := head.Find("<html")
+if open < 0: ret str.Clone(head) end
+close := str.IndexFrom(head, ">", open)
+if close < 0: ret str.Clone(head) end
+front := head.Substr(0, open)
+tag := head.Substr(open, close - open)
+back := head.Substr(close, head.Len() - close)
+lead := str.Concat(" ", name)
+key := str.Concat(lead, "=\"")
+from := tag.Find(key)
+mut sb := str.NewBuilder()
+str.BufAppend(sb, front)
+if from < 0:
+str.BufAppend(sb, tag)
+str.BufAppend(sb, key)
+str.BufAppend(sb, value)
+str.BufAppend(sb, "\"")
+else:
+start := from + key.Len()
+stop := str.IndexFrom(tag, "\"", start)
+if stop < 0:
+str.BufAppend(sb, tag)
+else:
+cut := tag.Substr(0, start)
+tail := tag.Substr(stop, tag.Len() - stop)
+str.BufAppend(sb, cut)
+str.BufAppend(sb, value)
+str.BufAppend(sb, tail)
+mem.Free(cut as void*)
+mem.Free(tail as void*)
+end
+end
+str.BufAppend(sb, back)
+out := str.BufStr(sb)
+str.BufFree(sb)
+mem.Free(front as void*)
+mem.Free(tag as void*)
+mem.Free(back as void*)
+mem.Free(lead as void*)
+mem.Free(key as void*)
+ret out
+end
 func _pg_head_put(head: str, kind: str, value: str): str:
+if kind.StartsWith("html:"):
+attr := kind.Substr(5, kind.Len() - 5)
+out := _pg_head_html(head, attr, value)
+mem.Free(attr as void*)
+ret out
+end
 link := kind.StartsWith("link:")
 name := kind.Substr(5, kind.Len() - 5)
 keyed := link ? "rel" : (kind.StartsWith("prop:") ? "property" : "name")

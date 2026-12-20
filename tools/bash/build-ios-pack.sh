@@ -86,9 +86,9 @@ resolve() {
     # shellcheck disable=SC2086
     xcrun --sdk iphoneos clang -target "arm64-apple-ios$MIN" -isysroot "$sdk" -dynamiclib -o "$tmp/probe.dylib" \
         "$tmp/probe.s" $fws -lobjc -lsqlite3 -lz -Wl,-undefined,dynamic_lookup 2>"$tmp/probe.log" || {
-        cat "$tmp/probe.log" >&2
-        exit 1
-    }
+            cat "$tmp/probe.log" >&2
+            exit 1
+        }
     nm -m "$tmp/probe.dylib" | sed -n 's/^ *(undefined) .*external \([^ ]*\) (from \([^)]*\))$/\2 \1/p' | sort -u >"$2"
     otool -L "$tmp/probe.dylib" |
         sed -n 's/^[[:space:]]*\([^ ]*\) (compatibility version \([0-9.]*\), current version \([0-9.]*\).*/\1 \3 \2/p' |

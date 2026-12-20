@@ -33,6 +33,7 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
     mut _gc_bus := dbus.Bus {}
     mut _gc_client := ""
     mut _gc_found := -1
+    mut _gc_found_at := 0 as i64
     mut _gc_running := false
     mut _gc_starting := 0 as u32
     mut _gc_level := 0
@@ -44,8 +45,12 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
     mut _gc_watch_level := 0
     mut _gc_watch_distance := 0
     mut _gc_watch_seconds := 0
+    mut _gc_last := Location {}
     mut _gc_fix := Location {}
     mut _gc_seq := 0
+    mut _gc_has := false
+    mut _gc_asks := Vector {} as Vector<u32>
+    mut _gc_tell := false
     mut _gc_poll := 0
     mut _gc_news := false
 
@@ -82,29 +87,41 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
         end
     end
 
-    func _gc_listed(member: str): bool:
+    func _gc_listed(member: str): int:
         try:
             out := try _gc_bus.Call(_gc_bus_name, _gc_bus_path, _gc_bus_name, member, _gc_none())
             defer dbus.FreeValues(out)
             if out.Len() != 1:
-                ret false
+                ret -1
             end
             names := out.Get(0).Strings()
             defer names.Free()
             each n in names:
                 if n == _gc_name:
-                    ret true
+                    ret 1
                 end
             end
+            ret 0
         catch e:
             e.Release()
         end
-        ret false
+        ret -1
     end
 
     func _gc_present(): bool:
-        if _gc_found < 0 and _gc_live():
-            _gc_found = _gc_listed("ListNames") or _gc_listed("ListActivatableNames") ? 1 : 0
+        if _gc_found == 1 or (_gc_found == 0 and time.MonoMillis() < _gc_found_at + (_gc_wait_ms as i64)):
+            ret _gc_found == 1
+        end
+        if not _gc_live():
+            ret false
+        end
+        running := _gc_listed("ListNames")
+        known := running == 1 ? 1 : _gc_listed("ListActivatableNames")
+        if running == 1 or known == 1:
+            _gc_found = 1
+        else running == 0 and known == 0:
+            _gc_found = 0
+            _gc_found_at = time.MonoMillis()
         end
         ret _gc_found == 1
     end
@@ -139,11 +156,14 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
     end
 
     func _gc_halt():
+        _gc_asks.Clear()
         if (_gc_running or _gc_starting != (0 as u32)) and _gc_client != "":
             try:
                 dbus.FreeValues(try _gc_bus.Call(_gc_name, _gc_client, _gc_client_iface, "Stop", _gc_none()))
             catch e:
                 e.Release()
+                _gc_bus.Close()
+                _gc_forget()
             end
         end
         _gc_running = false
@@ -168,6 +188,7 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
         if a.ok:
             _gc_running = true
         else:
+            _gc_forget()
             _gc_failed()
         end
     end
@@ -200,6 +221,7 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
             ret true
         catch e:
             e.Release()
+            _gc_forget()
             ret false
         end
     end
@@ -232,7 +254,9 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
                 if t.Len() == 2:
                     secs := try (try t.At(0)).Uint()
                     micros := try (try t.At(1)).Uint()
-                    ret (secs * (1000 as u64) + micros / (1000 as u64)) as i64
+                    if secs < (4000000000000 as u64) and micros < (1000000 as u64):
+                        ret (secs * (1000 as u64) + micros / (1000 as u64)) as i64
+                    end
                 end
             end
         catch e:
@@ -241,20 +265,30 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
         ret 0
     end
 
+    func _gc_asked(serial: u32): bool:
+        repeat _gc_asks.Len() in i:
+            if _gc_asks[i] == serial:
+                _gc_asks.RemoveAt(i)
+                ret true
+            end
+        end
+        ret false
+    end
+
     func _gc_read(a: dbus.Answer):
-        if not a.ok or a.values.Len() != 1 or not a.values.Get(0).IsDict():
+        if not _gc_asked(a.serial) or not a.ok or a.values.Len() != 1 or not a.values.Get(0).IsDict():
             ret
         end
         props := a.values.Get(0)
         lat := _gc_number(props, "Latitude", 1000.0)
         lon := _gc_number(props, "Longitude", 1000.0)
-        if lat < -90.0 or lat > 90.0 or lon < -180.0 or lon > 180.0:
+        if not (lat >= -90.0 and lat <= 90.0 and lon >= -180.0 and lon <= 180.0):
             ret
         end
         alt := _gc_number(props, "Altitude", 0.0)
         speed := _gc_number(props, "Speed", -1.0)
         heading := _gc_number(props, "Heading", -1.0)
-        _gc_fix = Location {
+        _gc_last = Location {
             latitude = lat,
             longitude = lon,
             accuracy = _gc_number(props, "Accuracy", 0.0),
@@ -264,13 +298,15 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
             timestamp = _gc_stamp(props),
             provider = "geoclue"
         }
-        _gc_seq++
         _gc_news = true
         if _gc_once == 1:
-            _gc_once = 2
+            _gc_once = time.MonoMillis() > _gc_until ? 3 : 2
         end
-        if _gc_watching == 1:
+        if _gc_watching == 1 or _gc_watching == 2:
             _gc_watching = 2
+            _gc_fix = _gc_last
+            _gc_has = true
+            _gc_seq++
         end
         _gc_settle()
     end
@@ -287,16 +323,18 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
             mut args := Vector {} as Vector<dbus.Value>
             args.Push(dbus.String(_gc_fix_iface))
             defer dbus.FreeValues(args)
-            _s := try _gc_bus.CallLater(
+            serial := try _gc_bus.CallLater(
                 _gc_name, next.s, _gc_props_iface, "GetAll", args, 5000, (a: dbus.Answer): _gc_read(a) end
             )
+            _gc_asks.Push(serial)
         catch e:
             e.Release()
         end
     end
 
     func _gc_due(): bool:
-        _gc_news = false
+        _gc_news = _gc_tell
+        _gc_tell = false
         try:
             _n := try _gc_bus.Dispatch(0)
         catch e:
@@ -332,8 +370,9 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
         if _gc_once == 1:
             ret true
         end
-        if (_gc_watching == 2 or _gc_watching == 1) and _gc_seq > 0:
+        if _gc_watching == 2 and _gc_has:
             _gc_once = 2
+            _gc_tell = true
             ret true
         end
         _gc_once = 1
@@ -352,7 +391,7 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
     end
 
     func _dk_location(): Location:
-        ret _gc_fix
+        ret _gc_last
     end
 
     func _dk_watch_supported(): bool:
@@ -364,6 +403,8 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
         _gc_watch_distance = min_distance > 0.0 ? min_distance as int : 0
         _gc_watch_seconds = min_interval_ms > 0 ? min_interval_ms / 1000 : 0
         _gc_watching = 1
+        _gc_has = false
+        _gc_halt()
         if not _gc_apply(_gc_watch_level, _gc_watch_distance, _gc_watch_seconds):
             _gc_watching = 3
             ret false

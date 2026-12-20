@@ -1253,6 +1253,9 @@ if want api; then
         if command -v curl >/dev/null 2>&1 && [ -d /proc/self ]; then
             add_job script "api/$lang/memory" "tools/bash/test-api-rss.sh" "$lang" "tests/$lang/api/memory.out"
         fi
+        if [ "$(uname -s 2>/dev/null)" = Linux ] && [ -d std/net/api ]; then
+            add_job script "api/$lang/lists" "tools/bash/test-api-lists.sh" "$lang" "tests/$lang/api/lists.out"
+        fi
         [ -d std/net/api ] && add_job script "api/$lang/tools" "tools/bash/test-api-tools.sh" "$lang" "tests/$lang/api/tools.out"
         for f in tests/"$lang"/api/fix/*.out; do
             [ -e "$f" ] || continue

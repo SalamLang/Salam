@@ -3,8 +3,10 @@
 # of each kind and compares the resident set size. With ASAN=1 the server is
 # built with the address sanitizer, so reading or freeing memory twice fails;
 # sizes are not compared then.
-# A list that a handler makes and returns is not freed (API_SHAPE.md, section
-# 12); "list" and "handler grows it" stay under the limit with it.
+# A list that a handler makes and returns in its output is freed when the call
+# ends if the compiler can show the call made it (API_SHAPE.md, section 12); the
+# routes of tests/<lang>/api/output_lists send lists of 40 items that would grow
+# the resident set past the limit if they stayed, and some that the store keeps.
 #   usage: SALAM_TEST_LANG=fa test-api-rss.sh [salam] [calls] [limit-kb]
 
 set -u
@@ -150,6 +152,24 @@ big "{\"$mail_key\":\"bad\",\"$word_key\":\"x\",\"$name_key\":\"" '"}'
 kind "large refused body" 422 POST /users "@" 40
 expect='"Sara"'
 kind "kept user" 200 GET /users/1 ""
+stop
+
+cp -R "$root/tests/$lang/api/output_lists" "$work/lists"
+start lists "$work/lists"
+expect="39"
+kind "fresh page" 200 GET /fresh ""
+expect="39"
+kind "page made in the handler" 200 GET /direct ""
+expect="39"
+kind "fresh list" 200 GET /vec ""
+expect="39"
+kind "page of the list store keeps" 200 GET /kept ""
+expect="39"
+kind "list store keeps" 200 GET /kept_vec ""
+expect="39"
+kind "page of a list store keeps a copy of" 200 GET /stored ""
+expect="39"
+kind "page that gets the list of the store" 200 GET /assigned ""
 stop
 
 start inputs "$work/inputs"

@@ -1,0 +1,130 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+import net.http
+import net.router
+import net.http.session
+import net.internal.rawsock
+import str
+import time
+import net.tcp
+
+mut web_port := 0
+mut saves := 0
+
+struct CountStore:
+    pub inner: session.MemoryStore = session.MemoryStore {}
+
+    pub func Load(id: str): session.Session:
+        ret this.inner.Load(id)
+    end
+
+    pub func Save(s: session.Session):
+        saves++
+        this.inner.Save(s)
+    end
+
+    pub func Delete(id: str):
+        this.inner.Delete(id)
+    end
+
+    pub func Touch(id: str, now: i64):
+        this.inner.Touch(id, now)
+    end
+
+    pub func Cleanup(now: i64): int:
+        ret this.inner.Cleanup(now)
+    end
+end
+
+func peek_h(ctx: i64):
+    s := session.StartLazy(ctx)
+    http.Text(ctx, "user=" + session.Value(s, "user"))
+end
+
+func put_h(ctx: i64):
+    mut s := session.StartLazy(ctx)
+    session.SetValue(s, "user", "ali")
+    session.Commit(ctx, s)
+    http.Text(ctx, "saved")
+end
+
+func run_web():
+    mut r := router.NewRouter()
+    router.Get(r, "/peek", peek_h)
+    router.Get(r, "/put", put_h)
+    mut s := http.NewServer(web_port)
+    http.Use(s, r)
+    http.Run(s)
+end
+
+func send_raw(req: str): str:
+    mut sock := rawsock.Connect("127.0.0.1", web_port)
+    mut tries := 0
+    until not rawsock.Ok(sock) and tries < 200:
+        time.Sleep(10)
+        sock = rawsock.Connect("127.0.0.1", web_port)
+        tries++
+    end
+    if not rawsock.Ok(sock):
+        ret ""
+    end
+    rawsock.Send(sock, req)
+    resp := rawsock.Recv(sock, 8192)
+    rawsock.Close(sock)
+    ret resp
+end
+
+func get(path: str, cookie: str): str:
+    mut head := "GET " + path + " HTTP/1.0\r\nHost: localhost\r\n"
+    if cookie != "":
+        head += "Cookie: " + cookie + "\r\n"
+    end
+    ret send_raw(head + "\r\n")
+end
+
+func extract_cookie(resp: str, name: str): str:
+    needle := "Set-Cookie: " + name + "="
+    pos := resp.Find(needle)
+    if pos < 0:
+        ret ""
+    end
+    start := pos + needle.Len()
+    rest := resp.Substr(start, resp.Len() - start)
+    semi := rest.Find(";")
+    if semi < 0:
+        ret ""
+    end
+    ret name + "=" + rest.Substr(0, semi)
+end
+
+func main:
+    session.UseStore(CountStore {})
+    web_port = tcp.FreePort()
+    _t := spawn(run_web)
+
+    r1 := get("/peek", "")
+    println str.Contains(r1, "user="), str.Contains(r1, "Set-Cookie: salam_sid"), saves
+
+    r2 := get("/peek", "salam_sid=nosuchsession")
+    println str.Contains(r2, "Set-Cookie: salam_sid"), saves
+
+    r3 := get("/put", "")
+    ck := extract_cookie(r3, "salam_sid")
+    println str.Contains(r3, "saved"), ck.Len() > 0, saves
+
+    r4 := get("/peek", ck)
+    println str.Contains(r4, "user=ali"), str.Contains(r4, "Set-Cookie: salam_sid"), saves
+    session.UseMemoryStore()
+end

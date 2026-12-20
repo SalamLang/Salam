@@ -124873,6 +124873,541 @@ st[0].order.Free()
 st[0].resolving.Free()
 mem.Free(st as void*)
 end
+@en "authsession"
+@fa "نشست احراز هویت"
+package authsession
+import gui.device
+import mem
+import str
+const _MAX_URL := 8192
+const _MAX_CALLBACK := 2048
+mut _change_hook := (): ret end
+mut _change_set := false
+mut _listening := false
+mut _callback := ""
+@en "State"
+@fa "وضعیت"
+pub enum State:
+@en "Idle"
+@fa "بیکار"
+Idle, @en "Running"
+@fa "جاری"
+Running, @en "Done"
+@fa "تمام شده"
+Done, @en "Cancelled"
+@fa "لغو شده"
+Cancelled, @en "Failed"
+@fa "ناموفق"
+Failed
+end
+@en "Options"
+@fa "گزینه‌ها"
+pub struct Options:
+@en "ephemeral"
+@fa "گذرا"
+pub ephemeral: bool = false
+@en "timeout_seconds"
+@fa "مهلت ثانیه"
+pub timeout_seconds: int = 300
+end
+func _keep(slot &: str, value: str):
+old := slot
+slot = value.Len() > 0 ? str.Clone(value) : ""
+if old.Len() > 0:
+mem.Free(old as void*)
+end
+end
+func _changed():
+if _change_set:
+_change_hook()
+end
+end
+func _listen():
+if not _listening:
+_listening = true
+device.Listen((): _changed() end)
+end
+end
+func _lower(c: int): int:
+ret c >= 65 and c <= 90 ? c + 32 : c
+end
+func _plain(text: str): bool:
+p := (text as void*) as u8*
+repeat text.Len() in i:
+c := p[i] as int
+if c <= 32 or c == 127:
+ret false
+end
+end
+ret true
+end
+func _scheme_end(url: str): int:
+p := (url as void*) as u8*
+n := url.Len()
+if n == 0:
+ret -1
+end
+first := _lower(p[0] as int)
+if first < 97 or first > 122:
+ret -1
+end
+repeat n in i:
+c := _lower(p[i] as int)
+if c == 58:
+ret i >= 2 ? i : -1
+end
+letter := c >= 97 and c <= 122
+digit := c >= 48 and c <= 57
+if not letter and not digit and c != 43 and c != 45 and c != 46:
+ret -1
+end
+end
+ret -1
+end
+func _scheme(url: str): str:
+at := _scheme_end(url)
+if at < 0:
+ret str.Clone("")
+end
+head := str.Substr(url, 0, at)
+low := str.Lower(head)
+mem.Free(head as void*)
+ret low
+end
+func _cut(text: str, stops: str): int:
+p := (text as void*) as u8*
+s := (stops as void*) as u8*
+repeat text.Len() in i:
+repeat stops.Len() in j:
+if p[i] == s[j]:
+ret i
+end
+end
+end
+ret text.Len()
+end
+func _target(url: str, authority &: str, path &: str): bool:
+at := _scheme_end(url)
+if at < 0:
+ret false
+end
+rest := str.Substr(url, at + 1, url.Len() - at - 1)
+defer mem.Free(rest as void*)
+mut tail := ""
+if str.StartsWith(rest, "//"):
+after := str.Substr(rest, 2, rest.Len() - 2)
+end_at := _cut(after, "/?#")
+host := str.Substr(after, 0, end_at)
+authority = str.Lower(host)
+mem.Free(host as void*)
+tail = str.Substr(after, end_at, after.Len() - end_at)
+mem.Free(after as void*)
+else:
+authority = str.Clone("")
+tail = str.Clone(rest)
+end
+path = str.Substr(tail, 0, _cut(tail, "?#"))
+mem.Free(tail as void*)
+ret true
+end
+func _same_target(got: str, want: str): bool:
+a := _scheme(got)
+b := _scheme(want)
+defer mem.Free(a as void*)
+defer mem.Free(b as void*)
+if a.Len() == 0 or a != b:
+ret false
+end
+mut ga := ""
+mut gp := ""
+mut wa := ""
+mut wp := ""
+ok := _target(got, ga, gp) and _target(want, wa, wp)
+same := ok and ga == wa and gp == wp
+mem.Free(ga as void*)
+mem.Free(gp as void*)
+mem.Free(wa as void*)
+mem.Free(wp as void*)
+ret same
+end
+func _auth_url_ok(url: str): bool:
+if url.Len() < 9 or url.Len() > _MAX_URL or not _plain(url) or not str.StartsWithFold(url, "https://"):
+ret false
+end
+p := (url as void*) as u8*
+c := p[8] as int
+ret c != 47 and c != 63 and c != 35 and c != 64
+end
+func _custom_ok(callback: str): bool:
+if callback.Len() > _MAX_CALLBACK or not _plain(callback):
+ret false
+end
+scheme := _scheme(callback)
+defer mem.Free(scheme as void*)
+if scheme.Len() == 0:
+ret false
+end
+banned := ["http", "https", "file", "content", "javascript", "data", "about", "intent", "blob", "ftp", "ws", "wss", "mailto", "tel", "sms", "android-app", "market"]
+each b in banned:
+if scheme == b:
+ret false
+end
+end
+ret callback.Len() > scheme.Len() + 1
+end
+func _state_of(code: int): State:
+ret match code:
+1: State.Running end
+2: State.Done end
+3: State.Cancelled end
+4: State.Failed end
+else: State.Idle end
+end
+end
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+ret _os_supported()
+end
+@en "Loopback"
+@fa "نشانی محلی"
+pub func Loopback(path: str): str:
+if path.Len() < 1 or path.Len() > 200 or not str.StartsWith(path, "/") or not _plain(path) or _cut(path, "?#%\\") < path.Len():
+ret str.Clone("")
+end
+ret _os_loopback(path)
+end
+@en "Start"
+@fa "شروع"
+pub func Start(url: str, callback: str, options: Options = Options {}): bool:
+if not _os_supported() or not _auth_url_ok(url) or _os_status() == 1:
+ret false
+end
+if not _os_callback_ok(callback) or options.timeout_seconds < 10 or options.timeout_seconds > 3600:
+ret false
+end
+_listen()
+_keep(_callback, callback)
+ret _os_start(url, callback, options.ephemeral, options.timeout_seconds)
+end
+@en "Status"
+@fa "حال"
+pub func Status(): State:
+code := _os_status()
+if code != 2:
+ret _state_of(code)
+end
+got := _os_result()
+defer mem.Free(got as void*)
+ret _same_target(got, _callback) ? State.Done : State.Failed
+end
+@en "Result"
+@fa "نتیجه"
+pub func Result(): str:
+if Status() != State.Done:
+ret str.Clone("")
+end
+ret _os_result()
+end
+@en "Error"
+@fa "خطا"
+pub func Error(): str:
+code := _os_status()
+if code == 2 and Status() == State.Failed:
+ret str.Clone("the redirect did not match the callback")
+end
+ret code == 4 ? _os_error() : str.Clone("")
+end
+@en "Cancel"
+@fa "لغو"
+pub func Cancel(): bool:
+if _os_status() != 1:
+_closed := _os_release()
+ret false
+end
+ret _os_cancel()
+end
+@en "Explain"
+@fa "توضیح"
+pub func Explain(state: State): str:
+text := match state:
+State.Running: "the sign-in page is open" end
+State.Done: "finished; Result has the address the page sent back" end
+State.Cancelled: "the user closed the page, or Cancel was called" end
+State.Failed: "stopped by an error; see Error" end
+else: "no sign-in was started" end
+end
+ret str.Clone(text)
+end
+@en "OnChange"
+@fa "هنگام تغییر"
+pub func OnChange(hook: func ()):
+_change_hook = hook
+_change_set = true
+_listen()
+end
+package authsession
+if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM_OS_WINDOWS or (SALAM_OS_MAC and not defined(SALAM_OS_IOS))):
+import net.internal.rawsock
+import os.desktop.launch
+import time
+const _DK_MAX_REQUEST := 8192
+mut _dk_sock := rawsock.Socket {}
+mut _dk_port := 0
+mut _dk_uri := ""
+mut _dk_path := ""
+mut _dk_state := 0
+mut _dk_result := ""
+mut _dk_error := ""
+mut _dk_deadline := 0 as i64
+mut _dk_watch := 0
+func _dk_close():
+if _dk_sock.fd >= 0:
+rawsock.Close(_dk_sock)
+_dk_sock = rawsock.Socket {}
+end
+if _dk_watch > 0:
+device.Unwatch(_dk_watch)
+_dk_watch = 0
+end
+end
+func _dk_end(state: int, error: str):
+_dk_state = state
+_keep(_dk_error, error)
+_dk_close()
+end
+func _dk_read(c: rawsock.Socket): str:
+mut got := str.Clone("")
+until got.Len() < _DK_MAX_REQUEST and not str.Contains(got, "\r\n\r\n"):
+part := rawsock.Recv(c, 4096)
+if part.Len() == 0:
+mem.Free(part as void*)
+break
+end
+next := got + part
+mem.Free(got as void*)
+mem.Free(part as void*)
+got = next
+end
+ret got
+end
+func _dk_host_ok(value: str): bool:
+port := str.FromInt(_dk_port as i64)
+defer mem.Free(port as void*)
+a := "127.0.0.1:" + port
+b := "localhost:" + port
+low := str.Lower(value)
+ok := low == a or low == b
+mem.Free(a as void*)
+mem.Free(b as void*)
+mem.Free(low as void*)
+ret ok
+end
+func _dk_check(request: str): str:
+first_end := str.Find(request, "\r\n")
+if first_end < 0 or not str.Contains(request, "\r\n\r\n"):
+ret str.Clone("")
+end
+line := str.Substr(request, 0, first_end)
+defer mem.Free(line as void*)
+if not str.StartsWith(line, "GET /") or not (line.EndsWith(" HTTP/1.1") or line.EndsWith(" HTTP/1.0")):
+ret str.Clone("")
+end
+target := str.Substr(line, 4, line.Len() - 13)
+path := str.Substr(target, 0, _cut(target, "?#"))
+good_target := _plain(target) and path == _dk_path
+mem.Free(path as void*)
+if not good_target:
+mem.Free(target as void*)
+ret str.Clone("")
+end
+head := str.Substr(request, first_end + 2, str.Find(request, "\r\n\r\n") - first_end - 2)
+defer mem.Free(head as void*)
+lines := head.Split("\r\n")
+defer lines.FreeAll()
+mut hosts := 0
+mut host_ok := false
+each h in lines:
+if str.StartsWithFold(h, "host:"):
+hosts++
+raw := str.Substr(h, 5, h.Len() - 5)
+value := str.Trim(raw)
+host_ok = _dk_host_ok(value)
+mem.Free(raw as void*)
+mem.Free(value as void*)
+end
+end
+if hosts != 1 or not host_ok:
+mem.Free(target as void*)
+ret str.Clone("")
+end
+ret target
+end
+func _dk_poll(): bool:
+if _dk_state != 1:
+ret false
+end
+if time.NowMillis() > _dk_deadline:
+_dk_end(4, "no answer came back before the timeout")
+ret true
+end
+c := rawsock.Accept(_dk_sock)
+if c.fd < 0:
+ret false
+end
+rawsock.SetNonBlocking(c, false)
+rawsock.SetTimeout(c, 500)
+request := _dk_read(c)
+target := _dk_check(request)
+mem.Free(request as void*)
+if target.Len() == 0:
+_sent := rawsock.Send(c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+rawsock.Close(c)
+mem.Free(target as void*)
+ret false
+end
+page := "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Signed in</title></head><body><p>The sign-in is finished. You can close this tab.</p></body></html>"
+size := str.FromInt(page.Len() as i64)
+reply := "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: " + size + "\r\n\r\n" + page
+_sent := rawsock.Send(c, reply)
+mem.Free(size as void*)
+mem.Free(reply as void*)
+rawsock.Close(c)
+port := str.FromInt(_dk_port as i64)
+whole := "http://127.0.0.1:" + port + target
+_keep(_dk_result, whole)
+mem.Free(port as void*)
+mem.Free(whole as void*)
+mem.Free(target as void*)
+_dk_end(2, "")
+ret true
+end
+func _os_supported(): bool:
+ret true
+end
+func _os_callback_ok(callback: str): bool:
+ret _dk_sock.fd >= 0 and _dk_uri.Len() > 0 and callback == _dk_uri
+end
+func _os_loopback(path: str): str:
+if _dk_state == 1:
+ret str.Clone("")
+end
+_dk_close()
+s := rawsock.ListenOn("127.0.0.1", 0, rawsock.SOCK_STREAM)
+if s.fd < 0:
+ret str.Clone("")
+end
+rawsock.SetNonBlocking(s, true)
+_dk_sock = s
+_dk_port = rawsock.LocalPort(s)
+port := str.FromInt(_dk_port as i64)
+uri := "http://127.0.0.1:" + port + path
+_keep(_dk_uri, uri)
+_keep(_dk_path, path)
+mem.Free(port as void*)
+_dk_state = 0
+ret uri
+end
+func _os_start(url: str, _callback: str, _ephemeral: bool, timeout: int): bool:
+_keep(_dk_result, "")
+_keep(_dk_error, "")
+if not launch.OpenURL(url):
+_dk_end(4, "no browser could be opened")
+ret false
+end
+_dk_state = 1
+_dk_deadline = time.NowMillis() + (timeout as i64) * 1000
+_dk_watch = device.Watch(100, (): ret _dk_poll() end)
+ret true
+end
+func _os_status(): int:
+ret _dk_state
+end
+func _os_result(): str:
+ret str.Clone(_dk_result)
+end
+func _os_error(): str:
+ret str.Clone(_dk_error)
+end
+func _os_cancel(): bool:
+_dk_end(3, "")
+ret true
+end
+func _os_release(): bool:
+open := _dk_sock.fd >= 0
+_dk_close()
+ret open
+end
+end
+package authsession
+if not defined(SALAM_JS) and (SALAM_OS_ANDROID or defined(SALAM_OS_IOS)):
+extern:
+func salam_host_authsession_supported(): int
+func salam_host_authsession_start(url: str, callback: str, ephemeral: int): int
+func salam_host_authsession_status(): int
+func salam_host_authsession_result(): str
+func salam_host_authsession_error(): str
+func salam_host_authsession_cancel()
+end
+func _os_supported(): bool:
+ret salam_host_authsession_supported() != 0
+end
+func _os_callback_ok(callback: str): bool:
+ret _custom_ok(callback)
+end
+func _os_loopback(_path: str): str:
+ret str.Clone("")
+end
+func _os_start(url: str, callback: str, ephemeral: bool, _timeout: int): bool:
+ret salam_host_authsession_start(url, callback, ephemeral ? 1 : 0) != 0
+end
+func _os_status(): int:
+ret salam_host_authsession_status()
+end
+func _os_result(): str:
+ret str.Clone(salam_host_authsession_result())
+end
+func _os_error(): str:
+ret str.Clone(salam_host_authsession_error())
+end
+func _os_cancel(): bool:
+salam_host_authsession_cancel()
+ret true
+end
+func _os_release(): bool:
+ret false
+end
+end
+package authsession
+if defined(SALAM_JS) or not (SALAM_OS_LINUX or SALAM_OS_WINDOWS or SALAM_OS_MAC or SALAM_OS_ANDROID or defined(SALAM_OS_IOS)):
+func _os_supported(): bool:
+ret false
+end
+func _os_callback_ok(_callback: str): bool:
+ret false
+end
+func _os_loopback(_path: str): str:
+ret str.Clone("")
+end
+func _os_start(_url: str, _callback: str, _ephemeral: bool, _timeout: int): bool:
+ret false
+end
+func _os_status(): int:
+ret 0
+end
+func _os_result(): str:
+ret str.Clone("")
+end
+func _os_error(): str:
+ret str.Clone("")
+end
+func _os_cancel(): bool:
+ret false
+end
+func _os_release(): bool:
+ret false
+end
+end
 @en "ble"
 @fa "بلوتوث"
 package ble

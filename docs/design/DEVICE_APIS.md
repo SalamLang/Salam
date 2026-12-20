@@ -185,5 +185,5 @@ compiler/mobile/host/ios/feature_<name>.m
 | system | 220 to 229 |
 | launcher | 230 to 239 |
 | media session | 240 to 249 |
-| keystore | 250 to 251 (the queue for late events holds kinds up to 255) |
+| keystore | 250 to 251 |
 | next feature | take the next free block of ten and add it here |

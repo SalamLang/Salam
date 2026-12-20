@@ -988,6 +988,16 @@ whole call graph:
 - **returns an alias** of parameter _i_: for example
   `At(a, id): Node* ... ret a.nodes.Ref(id)`.
 
+- **fresh lists in the result** (`sema_apiown.salam`): every `ret` hands back
+  a `Vector` or `HashMap` that the function made, or a struct whose list
+  fields are all made there: a literal whose lists are fresh, a call that has
+  the fact, or a local that is only read, grown and returned. A list held by
+  `store/` or a global, passed to a function that keeps it, assigned into a
+  field from something not fresh, captured by a lambda or copied into another
+  name has no fact. The only user is the wrapper of an API handler, which
+  frees `items` of an `api.Page<T>` or the `Vector<T>` it got after the
+  answer is sent, when the fact holds (`docs/design/API_SHAPE.md`, section 12).
+
 Sema records the resolved target of every call, so overloads, methods, package
 functions and generic instances all map to the right summary. Interface (`dyn`)
 calls and externs are unknown. A short list of libc readers (`memcpy`,

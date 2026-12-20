@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `static_pages = true` in the `[web]` table of `salam.toml` lets a `--ssr` build leave `index.js` and the hydration state out of a route that needs neither: plain markup with no state, handler, guard, hook, theme or PWA script anywhere on the page. The generated server answers such a route from its `index.html` (listed in `public/.noscript`), links on it are normal navigations, and the current link gets `aria-current` at build time. Off by default. Part of #5937.
 - `db.mysql` and `db.postgres` have `SetTimeout(db, ms)`: a limit in milliseconds on every read from or write to the server of one connection, so a lost network no longer blocks a handler for ever. After the limit passes the call fails and the connection is closed (a postgres one can be opened again with `Reset`). Part of #5868 and #5900.
 - `db.mysql` has `ExecArgs` and `QueryArgs` (on `Database`, `Txn` and as package functions) for MySQL and MariaDB. They take a `sql.Args` and send the values apart from the SQL text, as `?`, with the binary protocol (prepare, execute, close on every call), so a value never becomes part of the statement. Checked against MariaDB 11.8 and MySQL 8.4. The shared `db.Connection` and `db.Tx` interfaces do not have them yet. Part of #5900.
 - `sqlite.SetWAL(db, enabled)` and `sqlite.SetForeignKeys(db, enabled)` (also as methods) turn the write-ahead log and the checking of foreign keys on or off; SQLite leaves both off. Part of #5902.

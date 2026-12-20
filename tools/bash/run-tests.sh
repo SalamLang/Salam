@@ -1367,6 +1367,7 @@ if want ssr && command -v curl >/dev/null 2>&1; then
     for lang in $LANGS; do
         add_job script "ssr/$lang/flow" "tools/bash/test-ssr.sh" "$lang" "tests/$lang/ssr/flow.out"
         add_job script "ssr/$lang/lazy" "tools/bash/test-ssr-lazy.sh" "$lang" "tests/$lang/ssr/lazy.out"
+        add_job script "ssr/$lang/static" "tools/bash/test-ssr-static.sh" "$lang" "tests/$lang/ssr/static.out"
         add_job script "ssr/$lang/head" "tools/bash/test-ssr-head.sh" "$lang" "tests/$lang/ssr/head.out"
         add_job script "ssr/$lang/sitemap" "tools/bash/test-ssr-sitemap.sh" "$lang" "tests/$lang/ssr/sitemap.out"
         add_job script "ssr/$lang/assets" "tools/bash/test-ssr-assets.sh" "$lang" "tests/$lang/ssr/assets.out"

@@ -1,0 +1,627 @@
+/* transfer: background downloads with a background URLSession, so iOS goes on with them while
+ * the app is suspended or closed, and wakes the app when they end. See docs/design/DEVICE_APIS.md. */
+
+#include "salam_host_ios.h"
+
+#if SALAM_HOST_TRANSFER
+
+#define TRANSFER_CHANGED 260
+#define TRANSFER_MAX 100
+
+enum {
+    TRANSFER_QUEUED = 1,
+    TRANSFER_RUNNING,
+    TRANSFER_PAUSED,
+    TRANSFER_WAITING,
+    TRANSFER_DONE,
+    TRANSFER_FAILED,
+    TRANSFER_CANCELLED
+};
+
+@interface SalamTransfer : NSObject <NSURLSessionDownloadDelegate>
+@end
+
+static NSURLSession *transfer_session;
+static NSMutableDictionary<NSString *, NSMutableDictionary *> *transfer_records;
+static NSObject *transfer_lock;
+static void (^transfer_wake_done)(void);
+static double transfer_posted;
+
+static NSString *transfer_root(void)
+{
+    NSString *dir = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir.stringByStandardizingPath;
+}
+
+/* Kept in Library, outside the folder that downloads go to, and out of backups as it may hold request headers. */
+static NSString *transfer_store_dir(void)
+{
+    NSString *lib = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *dir = [lib stringByAppendingPathComponent:@"Salam Transfer"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:dir]) {
+        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        [[NSURL fileURLWithPath:dir] setResourceValue:@YES forKey:@"NSURLIsExcludedFromBackupKey" error:nil];
+    }
+    return dir;
+}
+
+static NSString *transfer_store_file(void)
+{
+    return [transfer_store_dir() stringByAppendingPathComponent:@"records.plist"];
+}
+
+static NSString *transfer_resume_file(NSString *tid)
+{
+    return [transfer_store_dir() stringByAppendingPathComponent:[tid stringByAppendingString:@".resume"]];
+}
+
+/* The place of a download inside the app's own folder, or nil when the path leaves it. */
+static NSString *transfer_target(NSString *path)
+{
+    if (path.length == 0 || path.length > 512 || [path hasPrefix:@"/"] || [path containsString:@"\\"]) {
+        return nil;
+    }
+    for (NSString *part in [path componentsSeparatedByString:@"/"]) {
+        if (part.length == 0 || part.length > 255 || [part isEqualToString:@"."] || [part isEqualToString:@".."]) {
+            return nil;
+        }
+    }
+    for (NSUInteger i = 0; i < path.length; i++) {
+        unichar c = [path characterAtIndex:i];
+        if (c < 32 || c == 127) {
+            return nil;
+        }
+    }
+    NSString *root = transfer_root();
+    NSString *file = [root stringByAppendingPathComponent:path].stringByStandardizingPath;
+    return [file hasPrefix:[root stringByAppendingString:@"/"]] ? file : nil;
+}
+
+static NSString *transfer_staging(NSString *file, NSString *tid)
+{
+    return [file.stringByDeletingLastPathComponent
+        stringByAppendingPathComponent:[NSString stringWithFormat:@".salam-%@.part", tid]];
+}
+
+static int transfer_finished(int state)
+{
+    return state == TRANSFER_DONE || state == TRANSFER_FAILED || state == TRANSFER_CANCELLED;
+}
+
+/* Call with transfer_lock held. */
+static void transfer_save(void)
+{
+    [transfer_records writeToFile:transfer_store_file() atomically:YES];
+}
+
+static void transfer_post(int always)
+{
+    double now = [NSDate timeIntervalSinceReferenceDate];
+    if (!always && now - transfer_posted < 0.25) {
+        return;
+    }
+    transfer_posted = now;
+    salam_host_post(SALAM_EV_DEVICE, TRANSFER_CHANGED, 0, 0, 0, 0, NULL);
+}
+
+/* A callback of the system may still finish a download that the launch check marked as failed. */
+static int transfer_closed(int state)
+{
+    return state == TRANSFER_DONE || state == TRANSFER_CANCELLED;
+}
+
+static void transfer_set(NSMutableDictionary *r, int state, NSString *error)
+{
+    r[@"state"] = @(state);
+    r[@"error"] = error != nil ? error : @"";
+}
+
+static NSURLSession *transfer_get_session(void);
+
+/* Only the downloads saved by an earlier launch are checked: a download started now is not in the answer yet. */
+static void transfer_check_tasks(NSArray<NSString *> *earlier)
+{
+    [transfer_session getAllTasksWithCompletionHandler:^(NSArray<__kindof NSURLSessionTask *> *tasks) {
+        NSMutableSet *alive = [NSMutableSet set];
+        for (NSURLSessionTask *t in tasks) {
+            if (t.taskDescription != nil) {
+                [alive addObject:t.taskDescription];
+            }
+        }
+        int changed = 0;
+        @synchronized(transfer_lock) {
+            for (NSString *tid in earlier) {
+                NSMutableDictionary *r = transfer_records[tid];
+                int state = [r[@"state"] intValue];
+                if (r != nil && !transfer_finished(state) && state != TRANSFER_PAUSED && ![alive containsObject:tid]) {
+                    transfer_set(r, TRANSFER_FAILED, @"the system stopped the download");
+                    changed = 1;
+                }
+            }
+            if (changed) {
+                transfer_save();
+            }
+        }
+        if (changed) {
+            transfer_post(1);
+        }
+    }];
+}
+
+static NSURLSession *transfer_get_session(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        transfer_lock = [NSObject new];
+        transfer_records = [NSMutableDictionary dictionary];
+        NSDictionary *saved = [NSDictionary dictionaryWithContentsOfFile:transfer_store_file()];
+        for (NSString *tid in saved) {
+            if ([saved[tid] isKindOfClass:NSDictionary.class]) {
+                transfer_records[tid] = [saved[tid] mutableCopy];
+            }
+        }
+        NSString *name = [NSBundle.mainBundle.bundleIdentifier stringByAppendingString:@".salam.transfer"];
+        NSURLSessionConfiguration *c = [NSURLSessionConfiguration backgroundSessionConfigurationWithIdentifier:name];
+        c.sessionSendsLaunchEvents = YES;
+        c.discretionary = NO;
+        NSOperationQueue *q = [NSOperationQueue new];
+        q.maxConcurrentOperationCount = 1;
+        NSArray<NSString *> *earlier = transfer_records.allKeys;
+        transfer_session = [NSURLSession sessionWithConfiguration:c delegate:[SalamTransfer new] delegateQueue:q];
+        transfer_check_tasks(earlier);
+    });
+    return transfer_session;
+}
+
+static NSURLSessionDownloadTask *transfer_task(NSString *tid, NSMutableDictionary *r)
+{
+    NSData *resume = [NSData dataWithContentsOfFile:transfer_resume_file(tid)];
+    [NSFileManager.defaultManager removeItemAtPath:transfer_resume_file(tid) error:nil];
+    NSURLSessionDownloadTask *t = nil;
+    if (resume != nil) {
+        t = [transfer_session downloadTaskWithResumeData:resume];
+    }
+    if (t == nil) {
+        NSMutableURLRequest *q = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:r[@"url"]]];
+        for (NSString *line in [r[@"headers"] componentsSeparatedByString:@"\n"]) {
+            NSRange at = [line rangeOfString:@":"];
+            if (at.location != NSNotFound && at.location > 0) {
+                NSString *value = [[line substringFromIndex:at.location + 1]
+                    stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                [q setValue:value forHTTPHeaderField:[line substringToIndex:at.location]];
+            }
+        }
+        if ([r[@"wifi"] boolValue]) {
+            q.allowsCellularAccess = NO;
+            if (@available(iOS 13.0, *)) {
+                q.allowsExpensiveNetworkAccess = NO;
+                q.allowsConstrainedNetworkAccess = NO;
+            }
+        }
+        t = [transfer_session downloadTaskWithRequest:q];
+    }
+    t.taskDescription = tid;
+    return t;
+}
+
+static void transfer_find(NSString *tid, void (^fn)(NSURLSessionTask *t))
+{
+    [transfer_session getAllTasksWithCompletionHandler:^(NSArray<__kindof NSURLSessionTask *> *tasks) {
+        for (NSURLSessionTask *t in tasks) {
+            if ([t.taskDescription isEqualToString:tid]) {
+                fn(t);
+            }
+        }
+    }];
+}
+
+static NSString *transfer_clean(NSString *text)
+{
+    NSMutableString *s = [NSMutableString stringWithString:text != nil ? text : @""];
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c < 32 || c == 127) {
+            [s replaceCharactersInRange:NSMakeRange(i, 1) withString:@" "];
+        }
+    }
+    return s;
+}
+
+static NSString *transfer_line(NSString *tid, NSDictionary *r)
+{
+    return [NSString stringWithFormat:@"%@\x1f%@\x1f%@\x1f%d\x1f%lld\x1f%lld\x1f%@", tid, transfer_clean(r[@"url"]),
+                                      transfer_clean(r[@"path"]), [r[@"state"] intValue], [r[@"done"] longLongValue],
+                                      [r[@"total"] longLongValue], transfer_clean(r[@"error"])];
+}
+
+static const char *transfer_keep(NSString *s, char **copy)
+{
+    free(*copy);
+    *copy = strdup(s != nil ? s.UTF8String : "");
+    return *copy != NULL ? *copy : "";
+}
+
+static NSString *transfer_string(const char *s)
+{
+    NSString *r = s != NULL ? [NSString stringWithUTF8String:s] : nil;
+    return r != nil ? r : @"";
+}
+
+@implementation SalamTransfer
+
+- (void)URLSession:(NSURLSession *)session
+                 downloadTask:(NSURLSessionDownloadTask *)task
+                 didWriteData:(int64_t)bytes
+            totalBytesWritten:(int64_t)written
+    totalBytesExpectedToWrite:(int64_t)expected
+{
+    int first = 0;
+    @synchronized(transfer_lock) {
+        NSMutableDictionary *r = task.taskDescription != nil ? transfer_records[task.taskDescription] : nil;
+        int state = [r[@"state"] intValue];
+        if (r == nil || transfer_closed(state) || state == TRANSFER_PAUSED) {
+            return;
+        }
+        first = state != TRANSFER_RUNNING;
+        r[@"state"] = @(TRANSFER_RUNNING);
+        r[@"done"] = @(written);
+        r[@"total"] = @(expected > 0 ? expected : -1);
+        if (first) {
+            transfer_save();
+        }
+    }
+    transfer_post(first);
+}
+
+- (void)URLSession:(NSURLSession *)session taskIsWaitingForConnectivity:(NSURLSessionTask *)task API_AVAILABLE(ios(11.0))
+{
+    @synchronized(transfer_lock) {
+        NSMutableDictionary *r = task.taskDescription != nil ? transfer_records[task.taskDescription] : nil;
+        int state = [r[@"state"] intValue];
+        if (r == nil || transfer_closed(state) || state == TRANSFER_PAUSED) {
+            return;
+        }
+        r[@"state"] = @(TRANSFER_WAITING);
+        transfer_save();
+    }
+    transfer_post(1);
+}
+
+/* The file at location is gone when this returns, so it is moved here, before anything else. */
+- (void)URLSession:(NSURLSession *)session
+                 downloadTask:(NSURLSessionDownloadTask *)task
+    didFinishDownloadingToURL:(NSURL *)location
+{
+    NSString *tid = task.taskDescription;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    @synchronized(transfer_lock) {
+        NSMutableDictionary *r = tid != nil ? transfer_records[tid] : nil;
+        if (r == nil || transfer_closed([r[@"state"] intValue])) {
+            return;
+        }
+        NSInteger code = [task.response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)task.response).statusCode
+                                                                                : 200;
+        NSString *file = transfer_target(r[@"path"]);
+        if (code >= 400) {
+            transfer_set(r, TRANSFER_FAILED, [NSString stringWithFormat:@"the server answered %ld", (long)code]);
+        } else if (file == nil) {
+            transfer_set(r, TRANSFER_FAILED, @"the path is not inside the app's folder");
+        } else {
+            NSString *part = transfer_staging(file, tid);
+            [fm createDirectoryAtPath:file.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil
+                                error:nil];
+            [fm removeItemAtPath:part error:nil];
+            if ([fm moveItemAtPath:location.path toPath:part error:nil] &&
+                rename(part.fileSystemRepresentation, file.fileSystemRepresentation) == 0) {
+                long long size = [[fm attributesOfItemAtPath:file error:nil] fileSize];
+                transfer_set(r, TRANSFER_DONE, nil);
+                r[@"done"] = @(size);
+                r[@"total"] = @(size);
+            } else {
+                [fm removeItemAtPath:part error:nil];
+                transfer_set(r, TRANSFER_FAILED, @"the file could not be moved into place");
+            }
+        }
+        transfer_save();
+    }
+    transfer_post(1);
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error
+{
+    NSString *tid = task.taskDescription;
+    if (error == nil || tid == nil) {
+        return;
+    }
+    @synchronized(transfer_lock) {
+        NSMutableDictionary *r = transfer_records[tid];
+        int state = [r[@"state"] intValue];
+        if (r == nil || transfer_closed(state) || state == TRANSFER_PAUSED) {
+            return;
+        }
+        NSData *resume = error.userInfo[@"NSURLSessionDownloadTaskResumeData"];
+        if ([resume isKindOfClass:NSData.class]) {
+            [resume writeToFile:transfer_resume_file(tid) atomically:YES];
+        }
+        transfer_set(r, TRANSFER_FAILED, error.localizedDescription);
+        transfer_save();
+    }
+    transfer_post(1);
+}
+
+- (void)URLSessionDidFinishEventsForBackgroundURLSession:(NSURLSession *)session
+{
+    dispatch_async(dispatch_get_main_queue(), ^{
+        void (^done)(void) = transfer_wake_done;
+        transfer_wake_done = nil;
+        if (done != nil) {
+            done();
+        }
+    });
+}
+
+@end
+
+int salam_host_transfer_supported(void)
+{
+    return 1;
+}
+
+int salam_host_transfer_can_pause(void)
+{
+    return 1;
+}
+
+void salam_host_transfer_events(NSString *identifier, void (^done)(void))
+{
+    NSString *name = [NSBundle.mainBundle.bundleIdentifier stringByAppendingString:@".salam.transfer"];
+    if (![identifier isEqualToString:name]) {
+        done();
+        return;
+    }
+    transfer_wake_done = done;
+    transfer_get_session();
+}
+
+/* The texts below are static buffers, valid until the next call of the same function. */
+const char *salam_host_transfer_download(const char *url, const char *path, const char *headers, const char *title,
+                                         int wifi, int charging)
+{
+    static char *copy;
+    (void)title;
+    (void)charging;
+    transfer_get_session();
+    NSString *u = transfer_string(url);
+    NSString *p = transfer_string(path);
+    NSURL *link = [NSURL URLWithString:u];
+    NSString *scheme = link.scheme.lowercaseString;
+    if (link == nil || link.host.length == 0 || !([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) ||
+        transfer_target(p) == nil) {
+        return transfer_keep(@"", &copy);
+    }
+    NSString *tid = NSUUID.UUID.UUIDString;
+    NSMutableDictionary *r = [@{
+        @"url" : u,
+        @"path" : p,
+        @"headers" : transfer_string(headers),
+        @"wifi" : @(wifi != 0),
+        @"state" : @(TRANSFER_QUEUED),
+        @"done" : @0,
+        @"total" : @(-1),
+        @"error" : @""
+    } mutableCopy];
+    @synchronized(transfer_lock) {
+        if (transfer_records.count >= TRANSFER_MAX) {
+            return transfer_keep(@"", &copy);
+        }
+        for (NSString *other in transfer_records) {
+            NSDictionary *o = transfer_records[other];
+            if ([o[@"path"] isEqualToString:p] && !transfer_finished([o[@"state"] intValue])) {
+                return transfer_keep(@"", &copy);
+            }
+        }
+        NSURLSessionDownloadTask *t = transfer_task(tid, r);
+        if (t == nil) {
+            return transfer_keep(@"", &copy);
+        }
+        transfer_records[tid] = r;
+        transfer_save();
+        [t resume];
+    }
+    transfer_post(1);
+    return transfer_keep(tid, &copy);
+}
+
+int salam_host_transfer_pause(const char *id)
+{
+    transfer_get_session();
+    NSString *tid = transfer_string(id);
+    @synchronized(transfer_lock) {
+        NSMutableDictionary *r = transfer_records[tid];
+        int state = [r[@"state"] intValue];
+        if (r == nil || transfer_finished(state) || state == TRANSFER_PAUSED) {
+            return 0;
+        }
+        transfer_set(r, TRANSFER_PAUSED, nil);
+        transfer_save();
+    }
+    transfer_find(tid, ^(NSURLSessionTask *t) {
+        if ([t isKindOfClass:NSURLSessionDownloadTask.class]) {
+            [(NSURLSessionDownloadTask *)t cancelByProducingResumeData:^(NSData *data) {
+                @synchronized(transfer_lock) {
+                    NSMutableDictionary *r = transfer_records[tid];
+                    if (data != nil && [r[@"state"] intValue] == TRANSFER_PAUSED) {
+                        [data writeToFile:transfer_resume_file(tid) atomically:YES];
+                    }
+                }
+            }];
+        } else {
+            [t cancel];
+        }
+    });
+    transfer_post(1);
+    return 1;
+}
+
+/* Goes on with a paused or failed download, from where it stopped when the server allows it. */
+int salam_host_transfer_resume(const char *id)
+{
+    transfer_get_session();
+    NSString *tid = transfer_string(id);
+    @synchronized(transfer_lock) {
+        NSMutableDictionary *r = transfer_records[tid];
+        int state = [r[@"state"] intValue];
+        if (r == nil || (state != TRANSFER_PAUSED && state != TRANSFER_FAILED)) {
+            return 0;
+        }
+        NSURLSessionDownloadTask *t = transfer_task(tid, r);
+        if (t == nil) {
+            return 0;
+        }
+        transfer_set(r, TRANSFER_QUEUED, nil);
+        transfer_save();
+        [t resume];
+    }
+    transfer_post(1);
+    return 1;
+}
+
+static void transfer_drop(NSString *tid, NSDictionary *r)
+{
+    transfer_find(tid, ^(NSURLSessionTask *t) {
+        [t cancel];
+    });
+    [NSFileManager.defaultManager removeItemAtPath:transfer_resume_file(tid) error:nil];
+    NSString *file = transfer_target(r[@"path"]);
+    if (file != nil) {
+        [NSFileManager.defaultManager removeItemAtPath:transfer_staging(file, tid) error:nil];
+    }
+}
+
+/* Stops the download and removes what was written so far. */
+int salam_host_transfer_cancel(const char *id)
+{
+    transfer_get_session();
+    NSString *tid = transfer_string(id);
+    @synchronized(transfer_lock) {
+        NSMutableDictionary *r = transfer_records[tid];
+        if (r == nil || transfer_finished([r[@"state"] intValue])) {
+            return 0;
+        }
+        transfer_set(r, TRANSFER_CANCELLED, nil);
+        transfer_drop(tid, r);
+        transfer_save();
+    }
+    transfer_post(1);
+    return 1;
+}
+
+/* Drops the record. An unfinished download is stopped and its partial data removed; a finished file stays. */
+int salam_host_transfer_forget(const char *id)
+{
+    transfer_get_session();
+    NSString *tid = transfer_string(id);
+    @synchronized(transfer_lock) {
+        NSMutableDictionary *r = transfer_records[tid];
+        if (r == nil) {
+            return 0;
+        }
+        transfer_drop(tid, r);
+        [transfer_records removeObjectForKey:tid];
+        transfer_save();
+    }
+    transfer_post(1);
+    return 1;
+}
+
+const char *salam_host_transfer_get(const char *id)
+{
+    static char *copy;
+    transfer_get_session();
+    NSString *tid = transfer_string(id);
+    @synchronized(transfer_lock) {
+        NSDictionary *r = transfer_records[tid];
+        return transfer_keep(r != nil ? transfer_line(tid, r) : @"", &copy);
+    }
+}
+
+const char *salam_host_transfer_list(void)
+{
+    static char *copy;
+    transfer_get_session();
+    NSMutableArray *lines = [NSMutableArray array];
+    @synchronized(transfer_lock) {
+        for (NSString *tid in transfer_records) {
+            [lines addObject:transfer_line(tid, transfer_records[tid])];
+        }
+    }
+    return transfer_keep([lines componentsJoinedByString:@"\x1e"], &copy);
+}
+
+#else
+
+int salam_host_transfer_supported(void)
+{
+    return 0;
+}
+
+int salam_host_transfer_can_pause(void)
+{
+    return 0;
+}
+
+void salam_host_transfer_events(NSString *identifier, void (^done)(void))
+{
+    (void)identifier;
+    done();
+}
+
+const char *salam_host_transfer_download(const char *url, const char *path, const char *headers, const char *title,
+                                         int wifi, int charging)
+{
+    (void)url;
+    (void)path;
+    (void)headers;
+    (void)title;
+    (void)wifi;
+    (void)charging;
+    return "";
+}
+
+int salam_host_transfer_pause(const char *id)
+{
+    (void)id;
+    return 0;
+}
+
+int salam_host_transfer_resume(const char *id)
+{
+    (void)id;
+    return 0;
+}
+
+int salam_host_transfer_cancel(const char *id)
+{
+    (void)id;
+    return 0;
+}
+
+int salam_host_transfer_forget(const char *id)
+{
+    (void)id;
+    return 0;
+}
+
+const char *salam_host_transfer_get(const char *id)
+{
+    (void)id;
+    return "";
+}
+
+const char *salam_host_transfer_list(void)
+{
+    return "";
+}
+
+#endif

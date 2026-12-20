@@ -1115,6 +1115,13 @@ static void crash_show_last(NSString *docs)
     return YES;
 }
 
+- (void)application:(UIApplication *)application
+    handleEventsForBackgroundURLSession:(NSString *)identifier
+                      completionHandler:(void (^)(void))completionHandler
+{
+    salam_host_transfer_events(identifier, completionHandler);
+}
+
 - (BOOL)application:(UIApplication *)application openURL:(NSURL *)url options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options
 {
     url_store(url, 0);

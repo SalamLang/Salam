@@ -1,0 +1,176 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package driver
+
+import str
+
+const k_ns_state_open := "<script type=\"application/json\" id=\"__salam\">"
+const k_ns_state_empty := "\"calls\":{}}</script>"
+
+mut g_dr_static_pages := false
+mut g_dr_ns_ok := false
+
+func ns_count(doc: str, needle: str): int:
+    mut n := 0
+    mut at_ := str.IndexOf(doc, needle)
+    until at_ >= 0:
+        n++
+        at_ = str.IndexFrom(doc, needle, at_ + str.Len(needle))
+    end
+    ret n
+end
+
+func ns_lower(b: int): bool:
+    ret b >= 97 and b <= 122
+end
+
+func ns_has_event_attr(doc: str): bool:
+    n := str.ByteLen(doc)
+    mut i := 0
+    until i + 4 < n:
+        b := byte_at(doc, i)
+        if (b == 32 or b == 9 or b == 10 or b == 13) and byte_at(doc, i + 1) == 111 and
+            byte_at(doc, i + 2) == 110:
+            mut j := i + 3
+            until j < n and ns_lower(byte_at(doc, j)):
+                j++
+            end
+            if j > i + 3 and j < n and byte_at(doc, j) == 61:
+                ret true
+            end
+        end
+        i++
+    end
+    ret false
+end
+
+func ns_regions_marked(doc: str): bool:
+    lead := "<!--salam:"
+    mut at_ := str.IndexOf(doc, lead)
+    until at_ >= 0:
+        tail := str.IndexFrom(doc, "-->", at_)
+        if tail < 0:
+            ret false
+        end
+        after := tail + 3
+        if str.IndexFrom(doc, "<!--salam-page:", after) != after:
+            ret false
+        end
+        at_ = str.IndexFrom(doc, lead, after)
+    end
+    ret true
+end
+
+func ns_doc_ok(doc: str): bool:
+    if str.IndexOf(doc, "<body") < 0:
+        ret false
+    end
+    total := ns_count(doc, "<script")
+    bundles := ns_count(doc, "<script src=")
+    state := ns_count(doc, k_ns_state_open)
+    if bundles != 1 or state > 1 or total != bundles + state:
+        ret false
+    end
+    if state == 1 and not str.Contains(doc, k_ns_state_empty):
+        ret false
+    end
+    each bad in ["data-salam", "data-key", "contenteditable", "javascript:", "<template", "<iframe"]:
+        if str.Contains(doc, bad):
+            ret false
+        end
+    end
+    if ns_has_event_attr(doc):
+        ret false
+    end
+    ret ns_regions_marked(doc)
+end
+
+func ns_cut_script(doc: str, lead: str): str:
+    k := str.IndexOf(doc, lead)
+    if k < 0:
+        ret doc
+    end
+    e := str.IndexFrom(doc, "</script>", k)
+    if e < 0:
+        ret doc
+    end
+    ret str.Substr(doc, 0, k) + str.Substr(doc, e + 9, str.Len(doc) - e - 9)
+end
+
+func ns_norm(p: str): str:
+    if str.Len(p) > 1 and str.EndsWith(p, "/"):
+        ret str.Substr(p, 0, str.Len(p) - 1)
+    end
+    ret p
+end
+
+func ns_inside_region(doc: str, pos: int): bool:
+    lead := "<!--salam:"
+    mut at_ := str.IndexOf(doc, lead)
+    until at_ >= 0 and at_ <= pos:
+        tail := str.IndexFrom(doc, "-->", at_)
+        if tail < 0:
+            ret true
+        end
+        id := str.Substr(doc, at_ + str.Len(lead), tail - at_ - str.Len(lead))
+        stop := str.IndexFrom(doc, "<!--/salam:" + id + "-->", tail)
+        if stop < 0 or pos < stop:
+            ret true
+        end
+        at_ = str.IndexFrom(doc, lead, tail)
+    end
+    ret false
+end
+
+func ns_mark_links(doc: str, want: str): str:
+    mut out := ""
+    mut last := 0
+    mut pos := str.IndexOf(doc, "<a ")
+    until pos >= 0:
+        end_tag := str.IndexFrom(doc, ">", pos)
+        if end_tag < 0:
+            break
+        end
+        tag := str.Substr(doc, pos, end_tag - pos)
+        href := head_attr(tag, "href")
+        if str.Len(href) > 0 and str.Equals(ns_norm(href), want) and
+            not str.Contains(tag, " aria-current="):
+            if ns_inside_region(doc, pos):
+                ret ""
+            end
+            out += str.Substr(doc, last, pos + 2 - last) + " aria-current=\"page\""
+            last = pos + 2
+        end
+        pos = str.IndexFrom(doc, "<a ", end_tag)
+    end
+    ret out + str.Substr(doc, last, str.Len(doc) - last)
+end
+
+func ns_page(doc: str, path: str, base: str): str:
+    if not g_dr_ns_ok or not ns_doc_ok(doc):
+        ret ""
+    end
+    mut want := base
+    if not str.Equals(path, "/"):
+        want = base + path
+    end
+    if str.Len(want) == 0:
+        want = "/"
+    end
+    marked := ns_mark_links(doc, ns_norm(want))
+    if str.Len(marked) == 0:
+        ret ""
+    end
+    ret ns_cut_script(ns_cut_script(marked, k_ns_state_open), "<script src=")
+end

@@ -84,6 +84,8 @@ mut _ttl := _DEFAULT_TTL
 mut _static_dir := ""
 mut _hdr_names := Vector {} as Vector<str>
 mut _hdr_values := Vector {} as Vector<str>
+mut _hdr_paths := Vector {} as Vector<str>
+mut _tokens_dropped := false
 
 mut _render_fn := 0 as i64
 
@@ -813,15 +815,17 @@ func _serve_static(c: i64): bool:
     else:
         http.SetHeader(c, "Cache-Control", "public, max-age=0, must-revalidate")
     end
+    _apply_headers(c, path)
     if _etag_matches(http.Header(c, "If-None-Match"), etag):
         http.SetStatus(c, 304)
         http.Text(c, "")
         _free(target)
         ret true
     end
-    if str.EndsWith(target, ".woff2") or str.EndsWith(target, ".woff") or str.EndsWith(target, ".ttf"):
+    if (str.EndsWith(target, ".woff2") or str.EndsWith(target, ".woff") or str.EndsWith(target, ".ttf")) and not _hdr_off(path, "Access-Control-Allow-Origin"):
         http.SetHeader(c, "Access-Control-Allow-Origin", "*")
     end
+    _apply_headers(c, path)
     stamp := http.Own(c, time.FormatHTTPDate(fs.ModTime(target)))
     http.SetHeader(c, "Last-Modified", stamp)
     if not use_gz:
@@ -879,11 +883,45 @@ func _px_serve(c: i64, hit: int, path: str):
     end
 end
 
-func _apply_headers(c: i64):
+func _hdr_match(pat: str, path: str): bool:
+    if pat == "/*" or pat == "*": ret true end
+    if str.EndsWith(pat, "/*"):
+        ret str.StartsWith(path, pat.Substr(0, pat.Len() - 1))
+    end
+    if str.StartsWith(pat, "*"):
+        ret str.EndsWith(path, pat.Substr(1, pat.Len() - 1))
+    end
+    ret pat == path
+end
+
+func _hdr_off(path: str, name: str): bool:
+    mut off := false
     mut i := 0
     until i < _hdr_names.Len():
-        http.SetHeader(c, _hdr_names.Get(i), _hdr_values.Get(i))
+        pat := _hdr_paths.Get(i)
+        if (pat.Len() == 0 or _hdr_match(pat, path)) and str.EqualFold(_hdr_names.Get(i), name):
+            off = _hdr_values.Get(i) == "none"
+        end
         i++
+    end
+    ret off
+end
+
+func _apply_headers(c: i64, path: str):
+    mut round := 0
+    until round < 2:
+        mut i := 0
+        until i < _hdr_names.Len():
+            pat := _hdr_paths.Get(i)
+            is_global := pat.Len() == 0
+            if (round == 0) == is_global and (is_global or _hdr_match(pat, path)):
+                if _hdr_values.Get(i) != "none":
+                    http.SetHeader(c, _hdr_names.Get(i), _hdr_values.Get(i))
+                end
+            end
+            i++
+        end
+        round++
     end
 end
 
@@ -901,7 +939,7 @@ func _fallback(c: i64):
         ret
     end
     if method == "GET" or method == "HEAD":
-        _apply_headers(c)
+        _apply_headers(c, path)
         if _serve_static(c): ret end
         if _render_fn != (0 as i64):
             budget := rendergate.Budget()
@@ -1356,24 +1394,43 @@ end
 @fa "تنظیم سرصفحه ها"
 pub func SetHeaders(text: str):
     mut lines := text.Split("\n")
+    mut cur := ""
     mut i := 0
     until i < lines.Len():
-        line := lines.Get(i).Trim()
+        raw := lines.Get(i)
+        line := raw.Trim()
+        indented := raw.Len() > 0 and (raw.Substr(0, 1) == " " or raw.Substr(0, 1) == "\t")
         at := line.Find(":")
-        if line.Len() > 0 and not str.StartsWith(line, "#") and at > 0:
-            name := line.Substr(0, at).Trim()
-            value := line.Substr(at + 1, line.Len() - at - 1).Trim()
-            if name.Len() > 0 and value.Len() > 0 and name.Find(" ") < 0:
-                _hdr_names.Push(str.Clone(name))
-                _hdr_values.Push(str.Clone(value))
+        if line.Len() > 0 and not str.StartsWith(line, "#"):
+            if not indented and (str.StartsWith(line, "/") or str.StartsWith(line, "*")) and at < 0:
+                cur = str.Clone(line)
+            else at > 0:
+                if not indented: cur = "" end
+                name := line.Substr(0, at).Trim()
+                value := line.Substr(at + 1, line.Len() - at - 1).Trim()
+                if name.Len() > 0 and value.Len() > 0 and name.Find(" ") < 0:
+                    if cur.Len() == 0 and value == "none" and (str.EqualFold(name, "Server") or str.EqualFold(name, "X-Powered-By")):
+                        _tokens_dropped = true
+                    else:
+                        _hdr_names.Push(str.Clone(name))
+                        _hdr_values.Push(str.Clone(value))
+                        _hdr_paths.Push(str.Clone(cur))
+                    end
+                end
+                _free(name)
+                _free(value)
             end
-            _free(name)
-            _free(value)
         end
         _free(line)
         i++
     end
     _free_all(lines)
+end
+
+@en "TokensDropped"
+@fa "توکن ها حذف شده"
+pub func TokensDropped(): bool:
+    ret _tokens_dropped
 end
 
 @en "LoadHeaders"

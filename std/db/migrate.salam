@@ -22,6 +22,7 @@ import str
 pub const MIGRATION_TABLE := "schema_migrations"
 
 mut _migration_error := ""
+mut _migration_warning := ""
 
 @en "Migration"
 @fa "مهاجرت"
@@ -200,15 +201,136 @@ func _FreeStatements(statements &: Vector<str>):
     statements.Free()
 end
 
+func _StartedTable(m: Migrator): str:
+    ret m.table + "_started"
+end
+
+func _FirstWordAt(sql: str): int:
+    n := len(sql)
+    mut i := 0
+    until i < n:
+        c := sql[i]
+        if _IsSpace(c):
+            i++
+        else c == '-' and i + 1 < n and sql[i + 1] == '-':
+            i = _SkipLine(sql, i)
+        else c == '#':
+            i = _SkipLine(sql, i)
+        else c == '/' and i + 1 < n and sql[i + 1] == '*':
+            i = _SkipBlock(sql, i)
+        else:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _IsSchemaStmt(sql: str): bool:
+    at := _FirstWordAt(sql)
+    if at < 0:
+        ret false
+    end
+    e := _WordEnd(sql, at)
+    ret _WordIs(sql, at, e, "create") or _WordIs(sql, at, e, "alter") or _WordIs(sql, at, e, "drop") or _WordIs(
+        sql, at, e, "rename"
+    ) or _WordIs(sql, at, e, "truncate")
+end
+
+func _SchemaCount(stmts: Vector<str>, upto: int): int:
+    mut n := 0
+    repeat upto in i:
+        if _IsSchemaStmt(stmts.Get(i)):
+            n++
+        end
+    end
+    ret n
+end
+
+func _Warn(text: str):
+    if _migration_warning != "":
+        _migration_warning += "\n"
+    end
+    _migration_warning += text
+end
+
+func _Blocked(m: Migrator, c: dyn Connection): bool:
+    if c.Kind() != MYSQL:
+        ret false
+    end
+    v := StartedVersion(m, c)
+    if v > 0:
+        _migration_error = "migration " + conv.FormatInt(v as i64) + " was started and did not finish; its first statements may be applied. Check the database by hand, then delete its row from " + _StartedTable(m) + " or call ClearStarted(" + conv.FormatInt(
+            v as i64
+        ) + ")"
+        ret true
+    end
+    ret false
+end
+
+func _RunGuarded(m: Migrator, c: dyn Connection, step: Migration, stmts: Vector<str>, steps: int): bool:
+    if c.Kind() != MYSQL:
+        mut failed := -1
+        ret _RunTxAt(c, stmts, failed)
+    end
+    if _Blocked(m, c):
+        ret false
+    end
+    schema := _SchemaCount(stmts, steps)
+    if schema > 1:
+        _Warn(
+            "migration " + conv.FormatInt(step.version as i64) + " " + step.name + " has " + conv.FormatInt(
+                schema as i64
+            ) + " CREATE, ALTER or DROP statements; MySQL and MariaDB cannot roll them back, so keep one per file"
+        )
+    end
+    st := _StartedTable(m)
+    marker := c.Exec(
+        "INSERT INTO " + st + " (version, name, started_at) VALUES (" + conv.FormatInt(step.version as i64) + ", " + c.Quote(
+            step.name
+        ) + ", CURRENT_TIMESTAMP)"
+    )
+    if marker != 0:
+        _migration_error = c.Error()
+        ret false
+    end
+    mut run := Vector {} as Vector<str>
+    defer run.Free()
+    repeat steps in i:
+        run.Push(stmts.Get(i))
+    end
+    run.Push("DELETE FROM " + st + " WHERE version = " + conv.FormatInt(step.version as i64))
+    run.Push(stmts.Get(steps))
+    mut failed := -1
+    ok := _RunTxAt(c, run, failed)
+    if ok:
+        ret true
+    end
+    msg := str.Clone(_migration_error)
+    defer mem.Free(msg as void*)
+    done := failed > 0 ? _SchemaCount(stmts, failed < steps ? failed : steps) : 0
+    if done > 0:
+        _migration_error = msg + "; " + conv.FormatInt(failed as i64) + " earlier statement(s) were already applied and cannot be rolled back, so migration " + conv.FormatInt(
+            step.version as i64
+        ) + " stays marked as started. Check the database by hand, then delete its row from " + _StartedTable(m) + " or call ClearStarted(" + conv.FormatInt(
+            step.version as i64
+        ) + ")"
+    else:
+        c.Exec("DELETE FROM " + st + " WHERE version = " + conv.FormatInt(step.version as i64))
+        _migration_error = msg
+    end
+    ret false
+end
+
 func _ApplyUp(m: Migrator, c: dyn Connection, step: Migration): bool:
     mut stmts := SplitStatementsFor(c.Kind(), step.up)
     defer _FreeStatements(stmts)
+    n := stmts.Len()
     stmts.Push(
         "INSERT INTO " + m.table + " (version, name, applied_at) VALUES (" + conv.FormatInt(
             step.version as i64
         ) + ", " + c.Quote(step.name) + ", CURRENT_TIMESTAMP)"
     )
-    ret _RunTx(c, stmts)
+    ret _RunGuarded(m, c, step, stmts, n)
 end
 
 func _ApplyDown(m: Migrator, c: dyn Connection, step: Migration): bool:
@@ -217,11 +339,13 @@ func _ApplyDown(m: Migrator, c: dyn Connection, step: Migration): bool:
     end
     mut stmts := SplitStatementsFor(c.Kind(), step.down)
     defer _FreeStatements(stmts)
+    n := stmts.Len()
     stmts.Push("DELETE FROM " + m.table + " WHERE version = " + conv.FormatInt(step.version as i64))
-    ret _RunTx(c, stmts)
+    ret _RunGuarded(m, c, step, stmts, n)
 end
 
-func _RunTx(c: dyn Connection, stmts: Vector<str>): bool:
+func _RunTxAt(c: dyn Connection, stmts: Vector<str>, failed &: int): bool:
+    failed = -1
     t := c.Begin()
     if not t.Ok():
         _migration_error = c.Error()
@@ -234,6 +358,7 @@ func _RunTx(c: dyn Connection, stmts: Vector<str>): bool:
             _migration_error = "statement " + conv.FormatInt((i + 1) as i64) + " failed: " + c.Error() + ": " + stmts.Get(
                 i
             )
+            failed = i
             t.Rollback()
             _release(t)
             ret false
@@ -497,11 +622,42 @@ end
 @en "EnsureTable"
 @fa "ساخت جدول"
 pub func EnsureTable(m: Migrator, c: dyn Connection): int:
-    ret c.Exec(
+    rc := c.Exec(
         "CREATE TABLE IF NOT EXISTS " + m.table +
             " (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)"
     )
+    if rc == 0 and c.Kind() == MYSQL:
+        ret c.Exec(
+            "CREATE TABLE IF NOT EXISTS " + _StartedTable(m) +
+                " (version INTEGER PRIMARY KEY, name VARCHAR(255) NOT NULL, started_at VARCHAR(40) NOT NULL)"
+        )
+    end
+    ret rc
 end
+
+@en "StartedVersion"
+@fa "نسخه شروع شده"
+pub func StartedVersion(m: Migrator, c: dyn Connection): int:
+    if c.Kind() != MYSQL:
+        ret 0
+    end
+    EnsureTable(m, c)
+    ret QueryInt(c, "SELECT COALESCE(MIN(version), 0) FROM " + _StartedTable(m))
+end
+
+@en "ClearStarted"
+@fa "پاک کردن شروع شده"
+pub func ClearStarted(m: Migrator, c: dyn Connection, version: int): bool:
+    if c.Kind() != MYSQL:
+        ret false
+    end
+    EnsureTable(m, c)
+    ret c.Exec("DELETE FROM " + _StartedTable(m) + " WHERE version = " + conv.FormatInt(version as i64)) == 0
+end
+
+@en "MigrationWarning"
+@fa "هشدار مهاجرت"
+pub func MigrationWarning(): str: ret str.Clone(_migration_warning) end
 
 @en "SchemaVersion"
 @fa "نسخه طرح‌واره"
@@ -540,6 +696,7 @@ end
 @fa "مهاجرت به بالا"
 pub func MigrateUp(m: Migrator, c: dyn Connection): int:
     _migration_error = ""
+    _migration_warning = ""
     EnsureTable(m, c)
     if not _Lock(m, c):
         ret 0
@@ -571,6 +728,7 @@ end
 @fa "مهاجرت به"
 pub func MigrateTo(m: Migrator, c: dyn Connection, target: int): int:
     _migration_error = ""
+    _migration_warning = ""
     EnsureTable(m, c)
     if not _Lock(m, c):
         ret 0

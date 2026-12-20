@@ -294,7 +294,7 @@ int salam_host_midi_start(void)
         }
         /* Flag 4 tells the program that MIDI could not start. */
         pthread_mutex_lock(&midi_mu);
-        int post = midi_mark_locked(4);
+        int post = midi_running && session == midi_session ? midi_mark_locked(4) : 0;
         pthread_mutex_unlock(&midi_mu);
         if (post) {
             midi_raise();

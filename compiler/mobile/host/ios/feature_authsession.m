@@ -113,8 +113,10 @@ int salam_host_authsession_start(const char *url, const char *callback, int ephe
                                           completionHandler:^(NSURL *got, NSError *err) {
                                               auth_finish(gen, got, err);
                                           }];
-        s.presentationContextProvider = auth_anchor;
-        s.prefersEphemeralWebBrowserSession = ephemeral != 0;
+        if (@available(iOS 13.0, *)) {
+            s.presentationContextProvider = auth_anchor;
+            s.prefersEphemeralWebBrowserSession = ephemeral != 0;
+        }
         pthread_mutex_lock(&auth_mu);
         auth_session = s;
         pthread_mutex_unlock(&auth_mu);

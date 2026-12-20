@@ -39,6 +39,16 @@ mut g_lay_valgen_canon := Vector {} as Vector<str>
 mut g_lay_valgen_gen := Vector {} as Vector<str>
 mut g_lay_schema_errors := Vector {} as Vector<str>
 
+mut g_lay_attr_ix := LayIndex {}
+mut g_lay_elem_ix := LayIndex {}
+mut g_lay_aalias_ix := LayIndex {}
+mut g_lay_ealias_ix := LayIndex {}
+
+struct LayIndex:
+    pub first: HashMap<str, int> = HashMap {} as HashMap<str, int>
+    pub next: Vector<int> = Vector {}
+end
+
 struct LayElem:
     pub key: str = ""
     pub tag: str = ""
@@ -125,6 +135,73 @@ func lay_cat_bit(name: str): u64:
     ret bit
 end
 
+func lay_ix_add(ix &: LayIndex, key: str):
+    i := ix.next.Len()
+    ix.next.Push(-1)
+    if not ix.first.Has(key):
+        ix.first.Put(key, i)
+        ret
+    end
+    mut last := ix.first.Get(key)
+    until ix.next.Get(last) >= 0:
+        last = ix.next.Get(last)
+    end
+    ix.next.Set(last, i)
+end
+
+func lay_ix_first(ix &: LayIndex, key: str): int:
+    if not ix.first.Has(key):
+        ret -1
+    end
+    ret ix.first.Get(key)
+end
+
+func lay_ix_clear(ix &: LayIndex):
+    ix.first.Free()
+    ix.first = HashMap {} as HashMap<str, int>
+    ix.next.Clear()
+end
+
+func lay_index_reset():
+    lay_ix_clear(g_lay_attr_ix)
+    lay_ix_clear(g_lay_elem_ix)
+    lay_ix_clear(g_lay_aalias_ix)
+    lay_ix_clear(g_lay_ealias_ix)
+end
+
+func lay_attr_first(key: str): int:
+    until g_lay_attr_ix.next.Len() < g_lay_attrs.Len():
+        lay_ix_add(g_lay_attr_ix, g_lay_attrs.Get(g_lay_attr_ix.next.Len()).key)
+    end
+    ret lay_ix_first(g_lay_attr_ix, key)
+end
+
+func lay_attr_next(i: int): int:
+    ret g_lay_attr_ix.next.Get(i)
+end
+
+func lay_aalias_first(loose: str): int:
+    until g_lay_aalias_ix.next.Len() < g_lay_aalias_loose.Len():
+        lay_ix_add(g_lay_aalias_ix, g_lay_aalias_loose.Get(g_lay_aalias_ix.next.Len()))
+    end
+    ret lay_ix_first(g_lay_aalias_ix, loose)
+end
+
+func lay_aalias_next(i: int): int:
+    ret g_lay_aalias_ix.next.Get(i)
+end
+
+func lay_ealias_first(loose: str): int:
+    until g_lay_ealias_ix.next.Len() < g_lay_ealias_loose.Len():
+        lay_ix_add(g_lay_ealias_ix, g_lay_ealias_loose.Get(g_lay_ealias_ix.next.Len()))
+    end
+    ret lay_ix_first(g_lay_ealias_ix, loose)
+end
+
+func lay_ealias_next(i: int): int:
+    ret g_lay_ealias_ix.next.Get(i)
+end
+
 func lay_elem_add_alias(spelling: str, ei: int, lang: int):
     l := lay_loose(spelling)
     if str.Len(l) == 0:
@@ -145,13 +222,13 @@ end
 func lay_elem_spelling(name: str): str:
     l := lay_loose(name)
     mut best := ""
-    repeat g_lay_ealias_loose.Len() in i:
-        if str.Equals(g_lay_ealias_loose.Get(i), l):
-            sp := g_lay_ealias_spell.Get(i)
-            if str.Len(best) == 0 or (str.Contains(sp, " ") and not str.Contains(best, " ")):
-                best = sp
-            end
+    mut i := lay_ealias_first(l)
+    until i >= 0:
+        sp := g_lay_ealias_spell.Get(i)
+        if str.Len(best) == 0 or (str.Contains(sp, " ") and not str.Contains(best, " ")):
+            best = sp
         end
+        i = lay_ealias_next(i)
     end
     ret best
 end
@@ -210,21 +287,19 @@ end
 func lay_elem_candidates(name: str): Vector<int>:
     mut out := Vector {} as Vector<int>
     l := lay_loose(name)
-    repeat g_lay_ealias_loose.Len() in i:
-        if str.Equals(g_lay_ealias_loose.Get(i), l):
-            out.Push(g_lay_ealias_idx.Get(i))
-        end
+    mut i := lay_ealias_first(l)
+    until i >= 0:
+        out.Push(g_lay_ealias_idx.Get(i))
+        i = lay_ealias_next(i)
     end
     ret out
 end
 
 func lay_elem_by_key(key: str): int:
-    repeat g_lay_elems.Len() in i:
-        if str.Equals(g_lay_elems.Get(i).key, key):
-            ret i
-        end
+    until g_lay_elem_ix.next.Len() < g_lay_elems.Len():
+        lay_ix_add(g_lay_elem_ix, g_lay_elems.Get(g_lay_elem_ix.next.Len()).key)
     end
-    ret -1
+    ret lay_ix_first(g_lay_elem_ix, key)
 end
 
 func lay_elem_lookup(name: str): int:
@@ -241,13 +316,11 @@ func lay_elem_lookup(name: str): int:
 end
 
 func lay_attr_key_exact(name: str): str:
-    l := lay_loose(name)
-    repeat g_lay_aalias_loose.Len() in i:
-        if str.Equals(g_lay_aalias_loose.Get(i), l):
-            ret g_lay_aalias_key.Get(i)
-        end
+    i := lay_aalias_first(lay_loose(name))
+    if i < 0:
+        ret ""
     end
-    ret ""
+    ret g_lay_aalias_key.Get(i)
 end
 
 func lay_handler_name_of(attr: int): str:
@@ -260,11 +333,12 @@ func lay_handler_name_of(attr: int): str:
 end
 
 func lay_key_unscoped(key: str): bool:
-    repeat g_lay_attrs.Len() in i:
-        av := g_lay_attrs.Get(i)
-        if str.Equals(av.key, key) and str.Len(av.scope) == 0:
+    mut i := lay_attr_first(key)
+    until i >= 0:
+        if str.Len(g_lay_attrs.Get(i).scope) == 0:
             ret true
         end
+        i = lay_attr_next(i)
     end
     ret false
 end
@@ -273,39 +347,36 @@ func lay_attr_key_for(ei: int, name: str): str:
     if ei >= 0:
         ekey := g_lay_elems.Get(ei).key
         l := lay_loose(name)
-        repeat g_lay_aalias_loose.Len() in i:
-            if str.Equals(g_lay_aalias_loose.Get(i), l):
-                cand := g_lay_aalias_key.Get(i)
-                ai := lay_attr_for(ei, cand)
-                if ai >= 0 and str.Len(g_lay_attrs.Get(ai).scope) > 0 and lay_csv_has(
-                    g_lay_attrs.Get(ai).scope, ekey
-                ):
-                    ret cand
-                end
+        mut i := lay_aalias_first(l)
+        until i >= 0:
+            cand := g_lay_aalias_key.Get(i)
+            ai := lay_attr_for(ei, cand)
+            if ai >= 0 and str.Len(g_lay_attrs.Get(ai).scope) > 0 and lay_csv_has(
+                g_lay_attrs.Get(ai).scope, ekey
+            ):
+                ret cand
             end
+            i = lay_aalias_next(i)
         end
     end
     ret lay_attr_key(name)
 end
 
 func lay_attr_key(name: str): str:
-    repeat g_lay_attrs.Len() in i:
-        if str.Equals(g_lay_attrs.Get(i).key, name):
-            ret name
-        end
+    if lay_attr_first(name) >= 0:
+        ret name
     end
-    l := lay_loose(name)
     mut first := ""
-    repeat g_lay_aalias_loose.Len() in j:
-        if str.Equals(g_lay_aalias_loose.Get(j), l):
-            cand := g_lay_aalias_key.Get(j)
-            if lay_key_unscoped(cand):
-                ret cand
-            end
-            if str.Len(first) == 0:
-                first = cand
-            end
+    mut j := lay_aalias_first(lay_loose(name))
+    until j >= 0:
+        cand := g_lay_aalias_key.Get(j)
+        if lay_key_unscoped(cand):
+            ret cand
         end
+        if str.Len(first) == 0:
+            first = cand
+        end
+        j = lay_aalias_next(j)
     end
     if str.Len(first) > 0:
         ret first
@@ -319,17 +390,13 @@ func lay_attr_lookup(name: str): int:
     if str.Len(key) == 0:
         ret -1
     end
-    mut first := -1
-    repeat g_lay_attrs.Len() in i:
-        av := g_lay_attrs.Get(i)
-        if str.Equals(av.key, key):
-            if str.Len(av.scope) == 0:
-                ret i
-            end
-            if first < 0:
-                first = i
-            end
+    first := lay_attr_first(key)
+    mut i := first
+    until i >= 0:
+        if str.Len(g_lay_attrs.Get(i).scope) == 0:
+            ret i
         end
+        i = lay_attr_next(i)
     end
     ret first
 end
@@ -337,38 +404,34 @@ end
 func lay_attr_for(ei: int, key: str): int:
     mut global := -1
     ekey := ei >= 0 ? g_lay_elems.Get(ei).key : ""
-    repeat g_lay_attrs.Len() in i:
-        av := g_lay_attrs.Get(i)
-        if not str.Equals(av.key, key):
-            continue
-        end
-        if str.Len(av.scope) == 0:
+    mut i := lay_attr_first(key)
+    until i >= 0:
+        scope := g_lay_attrs.Get(i).scope
+        if str.Len(scope) == 0:
             if global < 0:
                 global = i
             end
-        else str.Len(ekey) > 0 and lay_csv_has(av.scope, ekey):
+        else str.Len(ekey) > 0 and lay_csv_has(scope, ekey):
             ret i
         end
+        i = lay_attr_next(i)
     end
     ret global
 end
 
 func lay_attr_known(key: str): bool:
-    repeat g_lay_attrs.Len() in i:
-        if str.Equals(g_lay_attrs.Get(i).key, key):
-            ret true
-        end
-    end
-    ret false
+    ret lay_attr_first(key) >= 0
 end
 
 func lay_attr_display(key: str): str:
     if str.Equals(i18.Lang(), "fa"):
-        repeat g_lay_attrs.Len() in i:
-            av := g_lay_attrs.Get(i)
-            if str.Equals(av.key, key) and str.Len(av.fa_name) > 0:
-                ret av.fa_name
+        mut i := lay_attr_first(key)
+        until i >= 0:
+            fa_name := g_lay_attrs.Get(i).fa_name
+            if str.Len(fa_name) > 0:
+                ret fa_name
             end
+            i = lay_attr_next(i)
         end
     end
     ret key

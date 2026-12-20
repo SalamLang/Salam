@@ -285,8 +285,19 @@ int salam_host_midi_start(void)
 {
     int session = midi_reset(1);
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (midi_is_current(session) && midi_connect_client()) {
+        if (!midi_is_current(session)) {
+            return;
+        }
+        if (midi_connect_client()) {
             midi_tell();
+            return;
+        }
+        /* Flag 4 tells the program that MIDI could not start. */
+        pthread_mutex_lock(&midi_mu);
+        int post = midi_running && session == midi_session ? midi_mark_locked(4) : 0;
+        pthread_mutex_unlock(&midi_mu);
+        if (post) {
+            midi_raise();
         }
     });
     return 1;
@@ -435,20 +446,63 @@ int salam_host_midi_is_open(const char *id)
     return r;
 }
 
+/* Where the message that starts at `at` ends. The bytes were checked by the
+ * program, so every message starts with its status byte. */
+static NSUInteger midi_message_end(const Byte *b, NSUInteger n, NSUInteger at)
+{
+    Byte s = b[at];
+    NSUInteger e = at + 1;
+    if (s == 0xF0) {
+        while (e < n && b[e] != 0xF7) {
+            e++;
+        }
+        return e < n ? e + 1 : n;
+    }
+    if (s < 0xF0) {
+        e += ((s & 0xF0) == 0xC0 || (s & 0xF0) == 0xD0) ? 1 : 2;
+    } else if (s == 0xF2) {
+        e += 2;
+    } else if (s == 0xF1 || s == 0xF3) {
+        e += 1;
+    }
+    return MIN(e, n);
+}
+
+static int midi_packet(MIDIEndpointRef item, const Byte *bytes, NSUInteger n)
+{
+    Byte room[MIDI_PACKET_MAX + 64] __attribute__((aligned(8)));
+    MIDIPacketList *list = (MIDIPacketList *)room;
+    MIDIPacket *p = MIDIPacketListInit(list);
+    p = MIDIPacketListAdd(list, sizeof(room), p, 0, n, bytes);
+    return p != NULL && MIDISend(midi_out, item, list) == noErr;
+}
+
+/* Core MIDI wants whole short messages in a packet, and a system exclusive
+ * message in packets of its own. */
 static void midi_write(MIDIEndpointRef item, NSData *data)
 {
     const Byte *bytes = data.bytes;
+    NSUInteger n = data.length;
     NSUInteger at = 0;
-    while (at < data.length) {
-        NSUInteger n = MIN(data.length - at, (NSUInteger)MIDI_PACKET_MAX);
-        Byte room[MIDI_PACKET_MAX + 64] __attribute__((aligned(8)));
-        MIDIPacketList *list = (MIDIPacketList *)room;
-        MIDIPacket *p = MIDIPacketListInit(list);
-        p = MIDIPacketListAdd(list, sizeof(room), p, 0, n, bytes + at);
-        if (p == NULL || MIDISend(midi_out, item, list) != noErr) {
+    while (at < n) {
+        NSUInteger stop = midi_message_end(bytes, n, at);
+        if (bytes[at] == 0xF0) {
+            while (at < stop) {
+                NSUInteger piece = MIN(stop - at, (NSUInteger)MIDI_PACKET_MAX);
+                if (!midi_packet(item, bytes + at, piece)) {
+                    return;
+                }
+                at += piece;
+            }
+            continue;
+        }
+        while (stop < n && bytes[stop] != 0xF0 && midi_message_end(bytes, n, stop) - at <= MIDI_PACKET_MAX) {
+            stop = midi_message_end(bytes, n, stop);
+        }
+        if (!midi_packet(item, bytes + at, stop - at)) {
             return;
         }
-        at += n;
+        at = stop;
     }
 }
 

@@ -431,6 +431,36 @@ that address, once. Builds without `--ssr` keep every route in the script.
 Each such route still costs a few hundred bytes of script for its pattern,
 title and hash.
 
+## Pages that need no script
+
+`static_pages = true` in the `[web]` table of `salam.toml` lets a `--ssr` build leave `index.js` and the
+hydration state block (`<script type="application/json" id="__salam">`) out of a route that needs neither.
+It is off by default, because every link of such a page is then a normal navigation: a full load of the next
+page, with no client router, no kept scroll position and no page cache. The build writes the page without
+the two tags into the route's `index.html`, and lists its pattern in `public/.noscript`. The generated server
+answers a listed pattern with that file; every other request is drawn as before.
+
+The proof is a chain of checks, and any doubt keeps the script:
+
+- the whole build: history routes, no PWA, no `<script` in the page or the head, no script of the design
+  system or the theme (the generated layout script is empty), no hook (`mount`, window and key events), no
+  `window.__salam_store`, and page code that does not reach the DOM through `salam_js`, `document.` or
+  `innerHTML`;
+- the route: its pattern has no parameter, neither it nor a layout has a `page.Guard`, and it is plain markup
+  (the rule of the section above). Its pre-rendered page must have every region marked by `salam-page`, so a
+  frame outside `Outlet` that has state, a computed text or anything drawn again on its own keeps the script
+  of all routes;
+- the final page: no `on...=` attribute (a handler, even one without state, is in the script), no `data-salam`
+  or `data-key` attribute, no `contenteditable`, `javascript:`, `<template>` or `<iframe>`, and exactly one
+  script tag (the bundle) next to at most one empty state block;
+- the server: it also needs a 200 status and no server func call while drawing the page.
+
+`_404`, the shell, parameter routes and `prerender` paths are never listed. The router marks the link of the
+current page with `aria-current="page"` when the script runs; the build writes the same attribute into the
+page for each link whose address is the route. A matching link inside a region would change the hash that
+other pages check, so such a page keeps its script. The markers `<!--salam:N-->` and `<!--salam-page:...-->`
+stay, because the client router of another page fetches this file and takes the content between them.
+
 ## Decisions
 
 | # | decision |

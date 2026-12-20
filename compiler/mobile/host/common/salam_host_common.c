@@ -45,8 +45,11 @@ static void post_ev(const Ev *ev)
         return;
     }
     /* A newer move of the same pointer replaces one the app has not read yet.
-     * Hover moves (3) of a pen are joined the same way. */
-    if (kind == SALAM_EV_POINTER && (a == 2 || a == 3) && qh != qt) {
+     * Pen samples (flags in v[6]) are kept apart, because each one carries
+     * its own pressure and tilt, unless the queue is three quarters full. */
+    int used = (qt - qh + QCAP) % QCAP;
+    int join = ev->v[6] == 0 || used >= QCAP * 3 / 4;
+    if (kind == SALAM_EV_POINTER && (a == 2 || a == 3) && qh != qt && join) {
         Ev *last = &q[(qt + QCAP - 1) % QCAP];
         if (last->v[0] == SALAM_EV_POINTER && last->v[1] == a && last->v[2] == ev->v[2] && last->v[6] == ev->v[6]) {
             *last = *ev;

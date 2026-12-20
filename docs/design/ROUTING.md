@@ -174,6 +174,17 @@ The server gives a file with a hash in the name a year of caching (`immutable`),
 code is a new address and nothing stale is served. Files of `public/` keep their names. Lazy chunks
 (`index.r1.js`) and the static, single file and `spa` builds keep their fixed names.
 
+## sitemap.xml and robots.txt
+
+`sitemap = "https://example.com"` in the `[web]` table of `salam.toml` makes the build of a page project
+(`web = "ssr"` or `"static"` with history routes) write `sitemap.xml` from the pages it writes: the home
+page when it is static, every static route and every path of a `prerender` list. A page with a `canonical`
+is listed under that address, `alternate` values become `xhtml:link` alternates, and a page with
+`robots = "noindex"` is left out. Guarded routes and parameter routes without a list are not known at build
+time and are not listed. It also writes a `robots.txt` that allows everything and names the sitemap. A
+`sitemap.xml` or `robots.txt` that is in `public/` (not written by salam) is never replaced. Hash routes
+have no pages and get no sitemap.
+
 ## Diagnostics
 
 | code | kind | message |

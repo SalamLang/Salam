@@ -201699,6 +201699,11 @@ mut _gc_asks := Vector {} as Vector<u32>
 mut _gc_tell := false
 mut _gc_poll := 0
 mut _gc_news := false
+mut _gc_setting := false
+mut _gc_asking := 0 as u32
+mut _gc_fresh := false
+mut _gc_pending := Vector {} as Vector<u32>
+mut _gc_stopping := 0 as u32
 func _gc_none(): Vector<dbus.Value>:
 ret Vector {}
 end
@@ -201709,6 +201714,9 @@ end
 _gc_client = ""
 _gc_running = false
 _gc_starting = 0 as u32
+_gc_setting = false
+_gc_asking = 0 as u32
+_gc_pending.Clear()
 end
 func _gc_live(): bool:
 if _gc_bus.IsOpen():
@@ -201766,38 +201774,32 @@ _gc_found_at = time.MonoMillis()
 end
 ret _gc_found == 1
 end
-func _gc_set(name: str, value: dbus.Value) throw:
-try _gc_bus.SetProperty(_gc_name, _gc_client, _gc_client_iface, name, value)
+func _gc_stopped(a: dbus.Answer):
+if a.serial != _gc_stopping:
+ret
 end
-func _gc_client_ready(): bool:
-if _gc_client != "" and _gc_bus.IsOpen():
-ret true
-end
-if not _gc_live():
-ret false
-end
-try:
-out := try _gc_bus.Call(_gc_name, _gc_manager, _gc_manager_iface, "GetClient", _gc_none())
-defer dbus.FreeValues(out)
-if out.Len() != 1 or out.Get(0).sig != "o" or not dbus.ValidObjectPath(out.Get(0).s):
-ret false
-end
-_gc_client = str.Clone(out.Get(0).s)
-id := dbus.String(_dk_app_id())
-defer mem.Free(id.s as void*)
-try _gc_set("DesktopId", id)
-ret true
-catch e:
-e.Release()
+_gc_stopping = 0 as u32
+idle := not _gc_running and _gc_starting == (0 as u32) and not _gc_setting
+if not a.ok and idle:
+_gc_bus.Close()
 _gc_forget()
-ret false
 end
 end
 func _gc_halt():
 _gc_asks.Clear()
+_gc_pending.Clear()
+_gc_setting = false
 if (_gc_running or _gc_starting != (0 as u32)) and _gc_client != "":
 try:
-dbus.FreeValues(try _gc_bus.Call(_gc_name, _gc_client, _gc_client_iface, "Stop", _gc_none()))
+_gc_stopping = try _gc_bus.CallLater(
+_gc_name,
+_gc_client,
+_gc_client_iface,
+"Stop",
+_gc_none(),
+5000,
+(a: dbus.Answer): _gc_stopped(a) end
+)
 catch e:
 e.Release()
 _gc_bus.Close()
@@ -201828,22 +201830,38 @@ _gc_forget()
 _gc_failed()
 end
 end
-func _gc_apply(level: int, distance: int, seconds: int): bool:
-if not _gc_client_ready():
-ret false
+func _gc_abort():
+_gc_forget()
+_gc_failed()
 end
-busy := _gc_running or _gc_starting != (0 as u32)
-if busy and level == _gc_level and distance == _gc_distance and seconds == _gc_seconds:
+func _gc_took(serial: u32): bool:
+repeat _gc_pending.Len() in i:
+if _gc_pending[i] == serial:
+_gc_pending.RemoveAt(i)
 ret true
 end
-_gc_halt()
+end
+ret false
+end
+func _gc_set_later(name: str, value: dbus.Value) throw:
+mut args := Vector {} as Vector<dbus.Value>
+args.Push(dbus.String(_gc_client_iface))
+args.Push(dbus.String(name))
+args.Push(dbus.Variant(value))
+defer dbus.FreeValues(args)
+serial := try _gc_bus.CallLater(
+_gc_name,
+_gc_client,
+_gc_props_iface,
+"Set",
+args,
+5000,
+(a: dbus.Answer): _gc_set_done(a) end
+)
+_gc_pending.Push(serial)
+end
+func _gc_begin():
 try:
-try _gc_set("RequestedAccuracyLevel", dbus.Uint32(level as u32))
-try _gc_set("DistanceThreshold", dbus.Uint32(distance as u32))
-try _gc_set("TimeThreshold", dbus.Uint32(seconds as u32))
-_gc_level = level
-_gc_distance = distance
-_gc_seconds = seconds
 _gc_starting = try _gc_bus.CallLater(
 _gc_name,
 _gc_client,
@@ -201853,12 +201871,85 @@ _gc_none(),
 _gc_start_ms,
 (a: dbus.Answer): _gc_started(a) end
 )
-ret true
 catch e:
 e.Release()
-_gc_forget()
+_gc_abort()
+end
+end
+func _gc_set_done(a: dbus.Answer):
+if not _gc_took(a.serial):
+ret
+end
+if not a.ok:
+_gc_abort()
+ret
+end
+if _gc_pending.Len() == 0 and _gc_setting:
+_gc_setting = false
+_gc_begin()
+end
+end
+func _gc_configure():
+try:
+if _gc_fresh:
+_gc_fresh = false
+try _gc_set_later("DesktopId", dbus.String(_dk_app_id()))
+end
+try _gc_set_later("RequestedAccuracyLevel", dbus.Uint32(_gc_level as u32))
+try _gc_set_later("DistanceThreshold", dbus.Uint32(_gc_distance as u32))
+try _gc_set_later("TimeThreshold", dbus.Uint32(_gc_seconds as u32))
+catch e:
+e.Release()
+_gc_abort()
+end
+end
+func _gc_got(a: dbus.Answer):
+if a.serial != _gc_asking:
+ret
+end
+_gc_asking = 0 as u32
+if not a.ok or a.values.Len() != 1 or a.values.Get(0).sig != "o" or not dbus.ValidObjectPath(a.values.Get(0).s):
+_gc_abort()
+ret
+end
+_gc_client = str.Clone(a.values.Get(0).s)
+_gc_fresh = true
+if _gc_setting:
+_gc_configure()
+end
+end
+func _gc_apply(level: int, distance: int, seconds: int): bool:
+if not _gc_live():
 ret false
 end
+busy := _gc_running or _gc_starting != (0 as u32) or _gc_setting
+if busy and level == _gc_level and distance == _gc_distance and seconds == _gc_seconds:
+ret true
+end
+_gc_halt()
+_gc_level = level
+_gc_distance = distance
+_gc_seconds = seconds
+_gc_setting = true
+if _gc_client != "":
+_gc_configure()
+else _gc_asking == (0 as u32):
+try:
+_gc_asking = try _gc_bus.CallLater(
+_gc_name,
+_gc_manager,
+_gc_manager_iface,
+"GetClient",
+_gc_none(),
+25000,
+(a: dbus.Answer): _gc_got(a) end
+)
+catch e:
+e.Release()
+_gc_abort()
+end
+end
+ret _gc_setting or _gc_starting != (0 as u32)
 end
 func _gc_settle():
 if _gc_watching == 1 or _gc_watching == 2:

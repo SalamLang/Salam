@@ -28,7 +28,7 @@ const PF_LINUX := "gpg_key:s "
 
 const PF_SERVE := "proxy:m proxy_strip:b "
 
-const PF_WEB := "router:s base:s server:s pwa:b short_name:s theme_color:s background_color:s display:s shortcuts:m share_target:s share_files:l precache:l offline:s storage:s sitemap:s "
+const PF_WEB := "router:s base:s server:s pwa:b short_name:s theme_color:s background_color:s display:s shortcuts:m share_target:s share_files:l precache:l offline:s storage:s headers:m security:s sitemap:s "
 
 const PF_LINT := "max_elements:i max_depth:i max_handler:i max_props:i max_routes:i max_func:i "
 
@@ -258,6 +258,34 @@ func pf_shortcuts(wt: value.Value, out &: PwaInfo):
     end
 end
 
+func pf_header_name_ok(name: str): bool:
+    if name.Len() == 0:
+        ret false
+    end
+    each ch in [" ", ":", "\n", "\r", "\t"]:
+        if name.Find(ch) >= 0:
+            ret false
+        end
+    end
+    ret true
+end
+
+func pf_header_value_ok(v: str): bool:
+    ret v.Trim().Len() > 0 and v.Find("\n") < 0 and v.Find("\r") < 0
+end
+
+func pf_text_has_header(text: str, lname: str): bool:
+    lines := text.Split("\n")
+    defer lines.Free()
+    each line in lines:
+        at := line.Find(":")
+        if at > 0 and str.Lower(line.Substr(0, at).Trim()) == lname:
+            ret true
+        end
+    end
+    ret false
+end
+
 func pf_app_info(doc: value.Value, out &: PkgInfo):
     mut ok := false
     app := value.ObjectGetOk(doc, "app", ok)
@@ -360,6 +388,10 @@ pub func ProjectIssues(dir: str, out &: Vector<str>):
         if storage.Len() > 0 and storage != "localstorage" and storage != "indexeddb":
             out.Push("choice\tweb\tstorage\tlocalstorage, indexeddb")
         end
+        sec := toml_str(wt, "security")
+        if sec.Len() > 0 and sec != "strict":
+            out.Push("choice\tweb\tsecurity\tstrict")
+        end
         display := toml_str(wt, "display")
         if display.Len() > 0 and not pf_is_display(display):
             out.Push("choice\tweb\tdisplay\tstandalone, fullscreen, minimal-ui, browser")
@@ -449,6 +481,54 @@ pub func ReadServeProxy(dir: str, rules &: Vector<str>, strip &: bool): bool:
         end
     end
     ret true
+end
+
+pub func ReadWebHeaders(dir: str, existing: str, out &: Vector<str>): bool:
+    path := pth.PathJoin(dir, MANIFEST_FILE)
+    if not os.Exists(path):
+        ret false
+    end
+    mut doc := value.NewValueObject()
+    try:
+        doc = toml.Decode(os.ReadFile(path))
+    catch:
+        ret false
+    end
+    web := pf_table(doc, "web")
+    mut seen := "|"
+    mut ok := false
+    tbl := value.ObjectGetOk(web, "headers", ok)
+    if ok and value.IsObject(tbl):
+        names := value.ObjectKeys(tbl)
+        defer names.Free()
+        each name in names:
+            v := value.ObjectGet(tbl, name)
+            if not value.IsString(v) or not pf_header_name_ok(name):
+                continue
+            end
+            text := value.AsString(v)
+            ln := str.Lower(name)
+            if pf_header_value_ok(text) and not pf_text_has_header(existing, ln):
+                out.Push(name + ": " + text.Trim())
+                seen += ln + "|"
+            end
+        end
+    end
+    if toml_str(web, "security") == "strict":
+        presets := [
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY",
+            "Referrer-Policy: strict-origin-when-cross-origin",
+            "Content-Security-Policy: frame-ancestors 'none'"
+        ]
+        each line in presets:
+            ln := str.Lower(line.Substr(0, line.Find(":")))
+            if seen.Find("|" + ln + "|") < 0 and not pf_text_has_header(existing, ln):
+                out.Push(line)
+            end
+        end
+    end
+    ret out.Len() > 0
 end
 
 pub func ReadPackageInfo(dir: str, out &: PkgInfo): bool:

@@ -166,6 +166,14 @@ The build writes them into `_headers` of the output next to the lines of `public
 `public/_headers` already has wins over the table, and a name in the table wins over the preset, so a project
 can loosen one line of the preset. A per route override and dropping `Server` completely are not there yet.
 
+## Asset names of a page server
+
+`salam build --platform=web --ssr` writes the script and the style sheet as `index.<hash>.js` and
+`index.<hash>.css`, where the hash is ten hex digits of the file content, and the page shell points at them.
+The server gives a file with a hash in the name a year of caching (`immutable`), so a rebuild with changed
+code is a new address and nothing stale is served. Files of `public/` keep their names. Lazy chunks
+(`index.r1.js`) and the static, single file and `spa` builds keep their fixed names.
+
 ## Diagnostics
 
 | code | kind | message |

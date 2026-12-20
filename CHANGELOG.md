@@ -138,6 +138,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The lazy chunks of a split page build are named `index.r1.<hash>.js` (the hash the chunk registers itself with, eight hex digits with at least one digit) and the loader asks for that name instead of `index.r1.js?h=<hash>`, so a page server caches a chunk for a year and a changed chunk is a new address. Part of #5941.
 - `salam.toml` of a page server project has more response header settings in `[web]`: `server_header = false` leaves `Server` and `X-Powered-By` out of every answer, `cors = "https://example.com"` (or `"*"`, `"none"`) sets `Access-Control-Allow-Origin` for `/assets/*` and font files, and `long_cache = ["fonts", "/img/"]` gives the files of those folders a year of `immutable` caching. A sub table of `[web.headers]` (`[web.headers."/admin/*"]`) sets headers for the paths that match only. They are written as route blocks into the `_headers` of the output. Needs the route blocks and `none` of the page server. Part of #5934 and #5941.
 
 - `salam serve --render` copies a changed, added or removed file of `public/` into the running build and keeps the server, so a static asset shows up at once and no longer costs a full page build and a restart. A file that the build itself writes or rewrites, `_headers`, the service worker, the manifest, `sitemap.xml` and `robots.txt` still go through a full rebuild. Part of #6020.

@@ -187,4 +187,5 @@ compiler/mobile/host/ios/feature_<name>.m
 | launcher | 230 to 239 |
 | media session | 240 to 249 |
 | keystore | 250 to 251 |
+| transfer | 260 to 269 |
 | next feature | take the next free block of ten and add it here |

@@ -51,6 +51,11 @@ mut _manual := false
 mut _manual_now := 0 as i64
 mut _wake_cell := null as i64*
 mut _last_text := ""
+mut _pool := Vector {} as Vector<PointerPoint>
+mut _pool_head := 0
+mut _pool_counts := Vector {} as Vector<int>
+mut _staged := Vector {} as Vector<PointerPoint>
+mut _points := Vector {} as Vector<PointerPoint>
 mut _last_owned := false
 mut _scheme_dark := false
 mut _inset_top := 0.0
@@ -89,6 +94,9 @@ struct _Win:
     pub redraw: bool = false
     pub focused: bool = false
     pub inside: bool = false
+    pub held: int = 0
+    pub pen_held: int = 0
+    pub pen_out: bool = false
     pub cursor: Cursor = Cursor.Default
     pub fullscreen: bool = false
     pub minimized: bool = false
@@ -586,6 +594,29 @@ pub struct Options:
     pub scale: f64 = 0.0
 end
 
+@en "PointerPoint"
+@fa "نقطه اشاره گر"
+pub struct PointerPoint:
+    @en "x"
+    @fa "ایکس"
+    pub x: f64 = 0.0
+    @en "y"
+    @fa "ایگرگ"
+    pub y: f64 = 0.0
+    @en "pressure"
+    @fa "فشار"
+    pub pressure: f64 = 0.0
+    @en "tilt_x"
+    @fa "کجی افقی"
+    pub tilt_x: f64 = 0.0
+    @en "tilt_y"
+    @fa "کجی عمودی"
+    pub tilt_y: f64 = 0.0
+    @en "twist"
+    @fa "چرخش قلم"
+    pub twist: f64 = 0.0
+end
+
 @en "Event"
 @fa "رویداد"
 pub struct Event:
@@ -622,6 +653,24 @@ pub struct Event:
     @en "pointer_kind"
     @fa "نوع اشاره گر"
     pub pointer_kind: PointerKind = PointerKind.Mouse
+    @en "pressure"
+    @fa "فشار"
+    pub pressure: f64 = 0.0
+    @en "tilt_x"
+    @fa "کجی افقی"
+    pub tilt_x: f64 = 0.0
+    @en "tilt_y"
+    @fa "کجی عمودی"
+    pub tilt_y: f64 = 0.0
+    @en "twist"
+    @fa "چرخش قلم"
+    pub twist: f64 = 0.0
+    @en "hover"
+    @fa "شناور"
+    pub hover: bool = false
+    @en "eraser"
+    @fa "پاک کن"
+    pub eraser: bool = false
     @en "inset_top"
     @fa "حاشیه امن بالا"
     pub inset_top: f64 = 0.0
@@ -1086,10 +1135,17 @@ end
 
 func _pop(): Event:
     e := _queue[_queue_head]
+    repeat _pool_counts[_queue_head]:
+        _points.Push(_pool[_pool_head])
+        _pool_head++
+    end
     _queue_head++
     if _queue_head >= _queue.Len():
         _queue.Clear()
         _queue_head = 0
+        _pool_counts.Clear()
+        _pool.Clear()
+        _pool_head = 0
     end
     if e.text.Len() > 0:
         _last_text = e.text
@@ -1099,6 +1155,7 @@ func _pop(): Event:
 end
 
 func _drop_last():
+    _points.Clear()
     if _last_owned:
         mem.Free(_last_text as void*)
         _last_text = ""
@@ -1153,6 +1210,7 @@ func _apply(e &: Event):
         ret
     end
     mut w := _wins[id]
+    _apply_pressure(w, e)
     switch e.kind:
         EventKind.Resized:
             if e.physical_width <= 0:
@@ -1213,8 +1271,115 @@ func _apply(e &: Event):
     end
 end
 
+func _is_contact(e: Event): bool:
+    ret e.kind == EventKind.PointerDown or e.kind == EventKind.PointerMove or
+        e.kind == EventKind.PointerUp
+end
+
+func _held_after(held: int, e: Event): int:
+    bit := 1 << (e.button as int)
+    if e.kind == EventKind.PointerDown:
+        ret held | bit
+    end
+    if e.kind == EventKind.PointerUp:
+        ret held & (255 ^ bit)
+    end
+    ret held
+end
+
+func _apply_pen(w &: _Win, e &: Event):
+    w.pen_held = e.kind == EventKind.PointerLeave ? 0 : _held_after(w.pen_held, e)
+    moving := e.kind == EventKind.PointerMove or e.kind == EventKind.PointerEnter
+    e.hover = moving and w.pen_held == 0
+    if w.pen_held == 0:
+        e.pressure = 0.0
+    end
+end
+
+func _apply_pressure(w &: _Win, e &: Event):
+    if e.pointer_kind == PointerKind.Pen:
+        _apply_pen(w, e)
+        ret
+    end
+    if not _is_contact(e):
+        ret
+    end
+    mut down := e.kind != EventKind.PointerUp
+    if e.pointer_kind == PointerKind.Mouse:
+        w.held = _held_after(w.held, e)
+        down = w.held != 0
+    end
+    if not down:
+        e.pressure = 0.0
+    else e.pressure <= 0.0:
+        e.pressure = 0.5
+    end
+end
+
+func _enter_again(e: Event): bool:
+    if e.window < 0 or e.window >= _wins.Len():
+        ret true
+    end
+    mut w := _wins[e.window]
+    if e.kind == EventKind.PointerLeave:
+        if w.pen_out:
+            ret false
+        end
+        w.pen_out = e.pointer_kind == PointerKind.Pen
+        _wins[e.window] = w
+        ret true
+    end
+    if w.pen_out and (_is_contact(e) or e.kind == EventKind.PointerEnter):
+        w.pen_out = false
+        _wins[e.window] = w
+        if e.kind != EventKind.PointerEnter:
+            _push(Event {
+                kind = EventKind.PointerEnter,
+                window = e.window,
+                x = e.x,
+                y = e.y,
+                pointer = e.pointer,
+                pointer_kind = e.pointer_kind,
+                tilt_x = e.tilt_x,
+                tilt_y = e.tilt_y,
+                twist = e.twist,
+                eraser = e.eraser,
+                modifiers = e.modifiers
+            })
+        end
+    end
+    ret true
+end
+
+func _pool_points(e: Event): int:
+    if e.pointer_kind != PointerKind.Pen or not _is_contact(e):
+        ret 0
+    end
+    each p in _staged:
+        mut q := p
+        if e.hover:
+            q.pressure = 0.0
+        end
+        _pool.Push(q)
+    end
+    _pool.Push(PointerPoint {
+        x = e.x,
+        y = e.y,
+        pressure = e.pressure,
+        tilt_x = e.tilt_x,
+        tilt_y = e.tilt_y,
+        twist = e.twist
+    })
+    n := _staged.Len() + 1
+    _staged.Clear()
+    ret n
+end
+
 func _push(src: Event):
     mut e := src
+    if not _enter_again(e):
+        ret
+    end
     _apply(e)
     if e.kind == EventKind.RedrawRequested:
         ret
@@ -1231,6 +1396,7 @@ func _push(src: Event):
     else:
         e.text = ""
     end
+    _pool_counts.Push(_pool_points(e))
     _queue.Push(e)
 end
 
@@ -1882,6 +2048,33 @@ end
 pub func Inject(event: Event):
     _setup()
     _push(event)
+end
+
+@en "InjectPoints"
+@fa "تزریق رویداد با نقطه ها"
+pub func InjectPoints(event: Event, earlier: Vector<PointerPoint>):
+    _setup()
+    _staged.Clear()
+    each p in earlier:
+        _staged.Push(p)
+    end
+    _push(event)
+    _staged.Clear()
+end
+
+@en "CoalescedCount"
+@fa "شمار نقطه های ادغام شده"
+pub func CoalescedCount(): int:
+    ret _points.Len()
+end
+
+@en "CoalescedPoint"
+@fa "نقطه ادغام شده"
+pub func CoalescedPoint(index: int): PointerPoint:
+    if index < 0 or index >= _points.Len():
+        ret PointerPoint {}
+    end
+    ret _points[index]
 end
 
 @en "SetTimer"

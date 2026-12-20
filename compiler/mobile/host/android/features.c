@@ -13,3 +13,4 @@
 #include "feature_nfc.c"
 #include "feature_sensor.c"
 #include "feature_session.c"
+#include "feature_transfer.c"

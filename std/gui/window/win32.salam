@@ -139,6 +139,12 @@ if SALAM_OS_WINDOWS:
     mut _w32_msg := null as void*
     mut _w32_proc := null as void*
     mut _w32_dpi_for_window := null as void*
+    mut _w32_pointer_type := null as void*
+    mut _w32_pen_info := null as void*
+    mut _w32_pen_history := null as void*
+    mut _w32_pen_id := -1
+    mut _w32_pen_button := MouseButton.None
+    mut _w32_pen_last := Event {}
     mut _w32_dark := false
     mut _w32_cursors := Vector {} as Vector<void*>
 
@@ -478,6 +484,9 @@ if SALAM_OS_WINDOWS:
     func _nat_init(): bool:
         _w32_dpi_aware()
         _w32_dpi_for_window = _w32_symbol("user32.dll", "GetDpiForWindow")
+        _w32_pointer_type = _w32_symbol("user32.dll", "GetPointerType")
+        _w32_pen_info = _w32_symbol("user32.dll", "GetPointerPenInfo")
+        _w32_pen_history = _w32_symbol("user32.dll", "GetPointerPenInfoHistory")
         _w32_proc = _w32_thunk(&salam_window_w32_proc, 4)
         _w32_msg = mem.AllocateZeroed(64 as u64)
         cls := mem.AllocateZeroed(size(_WClass) as u64) as _WClass*
@@ -947,6 +956,152 @@ if SALAM_OS_WINDOWS:
         _w32_point(id, down ? EventKind.PointerDown : EventKind.PointerUp, lparam, button)
     end
 
+    func _w32_is_pen(pointer: int): bool:
+        if _w32_pointer_type == null or _w32_pen_info == null:
+            ret false
+        end
+        kind := mem.AllocateZeroed(4 as u64) as i32*
+        defer mem.Free(kind as void*)
+        f := _w32_pointer_type as extern stdcall func (u32, void*) i32
+        ret f(pointer as u32, kind as void*) != 0 and kind[0] == 3
+    end
+
+    func _w32_pen_int(at: i64, offset: int): int:
+        ret ((at + (offset as i64)) as i32*)[0]
+    end
+
+    func _w32_pen_point(id: int, hwnd: void*, at: i64): PointerPoint:
+        word := size(usize) as int
+        pen := word * 2 + 80
+        point := mem.AllocateZeroed(8 as u64) as i32*
+        defer mem.Free(point as void*)
+        point[0] = _w32_pen_int(at, word * 2 + 16)
+        point[1] = _w32_pen_int(at, word * 2 + 20)
+        ScreenToClient(hwnd, point as void*)
+        s := _wins[id].scale
+        has := _w32_pen_int(at, pen + 4)
+        touching := (_w32_pen_int(at, 12) & 4) != 0
+        ret PointerPoint {
+            x = _logical(point[0], s),
+            y = _logical(point[1], s),
+            pressure = (has & 1) != 0 ? (_w32_pen_int(at, pen + 8) as f64) / 1024.0 : (touching ? 0.5 : 0.0),
+            twist = (has & 2) != 0 ? _w32_pen_int(at, pen + 12) as f64 : 0.0,
+            tilt_x = (has & 4) != 0 ? _w32_pen_int(at, pen + 16) as f64 : 0.0,
+            tilt_y = (has & 8) != 0 ? _w32_pen_int(at, pen + 20) as f64 : 0.0
+        }
+    end
+
+    func _w32_pen_stage(id: int, hwnd: void*, pointer: int, count: int):
+        if _w32_pen_history == null or count < 2:
+            ret
+        end
+        stride := (size(usize) as int) * 2 + 104
+        room := count > 256 ? 256 : count
+        list := mem.AllocateZeroed((room * stride) as u64)
+        defer mem.Free(list)
+        got := mem.AllocateZeroed(4 as u64) as u32*
+        defer mem.Free(got as void*)
+        got[0] = room as u32
+        f := _w32_pen_history as extern stdcall func (u32, void*, void*) i32
+        if f(pointer as u32, got as void*, list) == 0:
+            ret
+        end
+        mut i := (got[0] as int) < room ? (got[0] as int) - 1 : room - 1
+        until i > 0:
+            _staged.Push(_w32_pen_point(id, hwnd, (list as i64) + ((i * stride) as i64)))
+            i--
+        end
+    end
+
+    func _w32_pen_end(id: int, kind: EventKind):
+        mut e := _w32_pen_last
+        e.kind = kind
+        e.window = id
+        e.button = kind == EventKind.PointerUp ? _w32_pen_button : MouseButton.None
+        e.modifiers = _w32_mods()
+        _w32_pen_button = MouseButton.None
+        if kind == EventKind.PointerLeave:
+            _w32_pen_id = -1
+        end
+        _push(e)
+    end
+
+    func _w32_pen(id: int, hwnd: void*, m: int, wparam: usize): bool:
+        pointer := ((wparam as i64) & (0xFFFF as i64)) as int
+        if m == 0x24A or m == 0x24C:
+            if pointer != _w32_pen_id:
+                ret false
+            end
+            if m == 0x24C:
+                _w32_pen_last.x = -1.0
+                _w32_pen_last.y = -1.0
+            end
+            if _w32_pen_button != MouseButton.None:
+                _w32_pen_end(id, EventKind.PointerUp)
+            end
+            _w32_pen_end(id, EventKind.PointerLeave)
+            ret true
+        end
+        if (m != 0x245 and m != 0x246 and m != 0x247 and m != 0x249) or not _w32_is_pen(pointer):
+            ret false
+        end
+        info := mem.AllocateZeroed(128 as u64)
+        defer mem.Free(info)
+        f := _w32_pen_info as extern stdcall func (u32, void*) i32
+        if f(pointer as u32, info) == 0:
+            ret false
+        end
+        at := info as i64
+        word := size(usize) as int
+        p := _w32_pen_point(id, hwnd, at)
+        mut e := Event {
+            kind = EventKind.PointerMove,
+            window = id,
+            x = p.x,
+            y = p.y,
+            pointer = pointer,
+            pointer_kind = PointerKind.Pen,
+            pressure = p.pressure,
+            tilt_x = p.tilt_x,
+            tilt_y = p.tilt_y,
+            twist = p.twist,
+            eraser = (_w32_pen_int(at, word * 2 + 80) & 6) != 0,
+            modifiers = _w32_mods()
+        }
+        _w32_pen_id = pointer
+        _w32_pen_last = e
+        switch m:
+            0x249:
+                if _wins[id].inside:
+                    ret true
+                end
+                e.kind = EventKind.PointerEnter
+                break
+            end
+            0x246:
+                _w32_pen_button = (_w32_pen_int(at, 12) & 0x30) == 0x20 ? MouseButton.Right : MouseButton.Left
+                e.kind = EventKind.PointerDown
+                e.button = _w32_pen_button
+                break
+            end
+            0x247:
+                if _w32_pen_button == MouseButton.None:
+                    ret true
+                end
+                e.kind = EventKind.PointerUp
+                e.button = _w32_pen_button
+                _w32_pen_button = MouseButton.None
+                break
+            end
+            else:
+                _w32_pen_stage(id, hwnd, pointer, _w32_pen_int(at, word * 2 + 52))
+                break
+            end
+        end
+        _push(e)
+        ret true
+    end
+
     func _w32_wheel(id: int, hwnd: void*, wparam: usize, lparam: size, horizontal: bool):
         point := mem.AllocateZeroed(16 as u64) as i32*
         l := lparam as i64
@@ -1116,6 +1271,9 @@ if SALAM_OS_WINDOWS:
             ret DefWindowProcW(hwnd, msg, wparam, lparam)
         end
         m := msg as int
+        if m >= 0x245 and m <= 0x24C and _w32_pen(id, hwnd, m, wparam):
+            ret 0
+        end
         switch m:
             0x10:
                 _push(Event { kind = EventKind.CloseRequested, window = id })

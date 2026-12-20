@@ -197075,7 +197075,6 @@ mut _dk_lock := sync.Mutex {}
 mut _dk_jobs := HashMap {} as HashMap<int, i64>
 mut _dk_info_cache := HashMap {} as HashMap<str, str>
 mut _dk_app := ""
-mut _dk_asked_photo := false
 struct _DkJob:
 pub id: int = 0
 pub ms: int = 0
@@ -197421,15 +197420,14 @@ end
 func _os_heading(): CompassHeading:
 ret CompassHeading {}
 end
-func _os_photo_request(_camera: bool): bool:
-_dk_asked_photo = true
-ret false
+func _os_photo_request(camera: bool): bool:
+ret _dk_photo_request(camera)
 end
 func _os_photo_state(): int:
-ret _dk_asked_photo ? 3 : 0
+ret _dk_photo_state()
 end
 func _os_photo_path(): str:
-ret ""
+ret _dk_photo_path()
 end
 func _os_contacts(): str:
 ret ""
@@ -199416,6 +199414,7 @@ func sel_registerName(name: str): void*
 func objc_msgSend(receiver: void*, selector: void*): void*
 func sysctlbyname(name: str, oldp: void*, oldlenp: void*, newp: void*, newlen: usize): int
 end
+mut _dk_asked_photo := false
 mut _dk_asked_location := false
 mut _dk_asked_watch := false
 mut _m_awake := process.Process {}
@@ -199650,6 +199649,16 @@ _m_awake = process.Process {}
 ret false
 end
 ret true
+end
+func _dk_photo_request(_camera: bool): bool:
+_dk_asked_photo = true
+ret false
+end
+func _dk_photo_state(): int:
+ret _dk_asked_photo ? 3 : 0
+end
+func _dk_photo_path(): str:
+ret ""
 end
 func _dk_media_permission(camera: bool): int:
 _lib := dl.Open("/System/Library/Frameworks/AVFoundation.framework/AVFoundation")
@@ -200132,6 +200141,207 @@ ret false
 end
 func _os_bt_devices(): str:
 ret ""
+end
+end
+package device
+if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
+import conv
+import filepath
+import fs
+import mem
+import os
+import os.dbus
+import str
+const _pp_portal := "org.freedesktop.portal.Desktop"
+const _pp_root := "/org/freedesktop/portal/desktop"
+const _pp_chooser := "org.freedesktop.portal.FileChooser"
+const _pp_request := "org.freedesktop.portal.Request"
+mut _pp_bus := dbus.Bus {}
+mut _pp_state := 0
+mut _pp_handle := ""
+mut _pp_photo := ""
+mut _pp_poll := 0
+mut _pp_token := 0
+mut _pp_news := false
+func _pp_drop(text: str):
+if text != "":
+mem.Free(text as void*)
+end
+end
+func _pp_live(): bool:
+if _pp_bus.IsOpen():
+ret true
+end
+try:
+_pp_bus = try dbus.SessionBus()
+_pp_bus.timeout_ms = 5000
+rule := dbus.SignalRule(_pp_portal, "", _pp_request, "Response")
+defer mem.Free(rule as void*)
+try _pp_bus.AddMatch(rule)
+_pp_bus.OnSignal(_pp_request, "Response", (m: dbus.Message): _pp_response(m) end)
+ret true
+catch e:
+e.Release()
+_pp_bus.Close()
+ret false
+end
+end
+func _pp_file(uri: str): str:
+if not uri.StartsWith("file://"):
+ret ""
+end
+rest := uri.Substr(7, uri.Len() - 7)
+defer mem.Free(rest as void*)
+slash := str.IndexOf(rest, "/")
+if slash < 0:
+ret ""
+end
+host := rest.Substr(0, slash)
+defer mem.Free(host as void*)
+if host != "" and host != "localhost":
+ret ""
+end
+mut b := str.NewBuilder()
+mut i := slash
+until i < rest.Len():
+c := (rest[i] as u8) as int
+if c == 37:
+hex := i + 2 < rest.Len() ? rest.Substr(i + 1, 2) : str.Clone("")
+v := conv.ParseHexOr(hex, 0)
+mem.Free(hex as void*)
+if v < 32:
+str.BufFree(b)
+ret ""
+end
+str.BufAppendChar(b, v as int)
+i += 3
+else:
+str.BufAppendChar(b, c)
+i++
+end
+end
+out := str.BufStr(b)
+str.BufFree(b)
+ret out
+end
+func _pp_keep(source: str): bool:
+if source == "" or not os.Exists(source) or os.IsDir(source):
+ret false
+end
+folder := _os_path(1)
+defer mem.Free(folder as void*)
+ext := filepath.Ext(source)
+defer mem.Free(ext as void*)
+_pp_token++
+low := str.Lower(ext)
+defer mem.Free(low as void*)
+name := "photo-" + os.Pid() + "-" + _pp_token + low
+defer mem.Free(name as void*)
+target := filepath.Join(folder, name)
+if fs.Copy(source, target) != 0:
+mem.Free(target as void*)
+ret false
+end
+_pp_drop(_pp_photo)
+_pp_photo = target
+ret true
+end
+func _pp_response(m: dbus.Message):
+if _pp_state != 1 or m.path != _pp_handle:
+ret
+end
+mut ok := false
+try:
+code := try (try m.Arg(0)).Int()
+results := try m.Arg(1)
+if code == 0 and results.Has("uris"):
+mut inner := try results.Get("uris")
+if inner.Kind() == "v":
+inner = try inner.Inner()
+end
+uris := inner.Strings()
+defer uris.Free()
+if uris.Len() > 0:
+path := _pp_file(uris[0])
+ok = _pp_keep(path)
+_pp_drop(path)
+end
+end
+catch e:
+e.Release()
+end
+_pp_state = ok ? 2 : 3
+_pp_news = true
+end
+func _pp_due(): bool:
+_pp_news = false
+try:
+_n := try _pp_bus.Dispatch(0)
+catch e:
+e.Release()
+_pp_bus.Close()
+if _pp_state == 1:
+_pp_state = 3
+_pp_news = true
+end
+end
+_pp_follow()
+ret _pp_news
+end
+func _pp_follow():
+if _pp_state == 1 and _pp_poll == 0:
+_pp_poll = Watch(100, (): ret _pp_due() end)
+else _pp_state != 1 and _pp_poll != 0:
+Unwatch(_pp_poll)
+_pp_poll = 0
+end
+end
+func _pp_ask(): bool:
+if not _pp_live():
+ret false
+end
+_pp_token++
+mut options := dbus.Dict("s", "v")
+token := "salam" + _pp_token
+defer mem.Free(token as void*)
+options.Put(dbus.String("handle_token"), dbus.Variant(dbus.String(token)))
+options.Put(dbus.String("modal"), dbus.Variant(dbus.Bool(true)))
+rule := dbus.StructOf([dbus.Uint32(1 as u32), dbus.String("image/*")])
+filter := dbus.StructOf([dbus.String("Images"), dbus.ArrayOf("(us)", [rule])])
+options.Put(dbus.String("filters"), dbus.Variant(dbus.ArrayOf("(sa(us))", [filter])))
+args := dbus.Values([dbus.String(""), dbus.String("Pick a photo"), options])
+defer dbus.FreeValues(args)
+try:
+out := try _pp_bus.Call(_pp_portal, _pp_root, _pp_chooser, "OpenFile", args)
+defer dbus.FreeValues(out)
+if out.Len() != 1 or out.Get(0).sig != "o":
+ret false
+end
+_pp_drop(_pp_handle)
+_pp_handle = str.Clone(out.Get(0).s)
+ret true
+catch e:
+e.Release()
+ret false
+end
+end
+func _dk_photo_request(camera: bool): bool:
+if _pp_state == 1:
+ret false
+end
+if camera or not _pp_ask():
+_pp_state = 3
+ret false
+end
+_pp_state = 1
+_pp_follow()
+ret true
+end
+func _dk_photo_state(): int:
+ret _pp_state
+end
+func _dk_photo_path(): str:
+ret str.Clone(_pp_photo)
 end
 end
 package device
@@ -200642,6 +200852,7 @@ def: void*,
 used: void*
 ): i32
 end
+mut _dk_asked_photo := false
 mut _dk_asked_location := false
 mut _dk_asked_watch := false
 func _w_wide(text: str): void*:
@@ -200954,6 +201165,16 @@ end
 f := p as extern stdcall func (u32) u32
 flags := enable ? 0x80000003 as u32 : 0x80000000 as u32
 ret f(flags) != (0 as u32)
+end
+func _dk_photo_request(_camera: bool): bool:
+_dk_asked_photo = true
+ret false
+end
+func _dk_photo_state(): int:
+ret _dk_asked_photo ? 3 : 0
+end
+func _dk_photo_path(): str:
+ret ""
 end
 func _dk_media_permission(camera: bool): int:
 ret _w_consent(camera ? "webcam" : "microphone")

@@ -1,0 +1,68 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+import db
+import db.mysql
+import os
+import str
+import conv
+
+
+func main throw:
+    p := os.Env("SALAM_TEST_MYSQL").Split(" ")
+    defer p.FreeAll()
+    d := mysql.Open(p.Get(0), p.Get(2), p.Get(3), p.Get(4), try conv.Atoi(p.Get(1)))
+    c := mysql.Conn(d)
+    each t in ["mymig_a", "mymig_b", "mymig_c", "mymig_log", "mymig_s", "mymig_s_started"]:
+        c.Exec("DROP TABLE IF EXISTS " + t)
+    end
+    c.Exec("DROP TRIGGER IF EXISTS mymig_trg")
+    mut m := db.NewMigratorIn("mymig_s")
+    db.AddMigration(m, 1, "broken", "CREATE TABLE mymig_a (id INT); CREATE TABLE mymig_b (id NOSUCHTYPE)", "DROP TABLE mymig_a")
+    println db.MigrateUp(m, c), db.SchemaVersion(m, c), db.StartedVersion(m, c)
+    err := db.MigrationError()
+    println str.Contains(err, "statement 2 failed"), str.Contains(err, "already applied"), str.Contains(err, "ClearStarted(1)")
+    println str.Contains(db.MigrationWarning(), "keep one per file")
+    println db.QueryInt(c, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'mymig_a'")
+    println db.MigrateUp(m, c), str.Contains(db.MigrationError(), "was started and did not finish")
+    println db.ClearStarted(m, c, 1), db.StartedVersion(m, c)
+    c.Exec("DROP TABLE mymig_a")
+    db.FreeMigrator(m)
+
+    mut one := db.NewMigratorIn("mymig_s")
+    db.AddMigration(one, 1, "first_bad", "CREATE TABLE mymig_a (id NOSUCHTYPE)", "")
+    println db.MigrateUp(one, c), db.StartedVersion(one, c), db.MigrationWarning() == ""
+    db.FreeMigrator(one)
+
+    mut dml := db.NewMigratorIn("mymig_s")
+    db.AddMigration(dml, 1, "log", "CREATE TABLE mymig_log (id INT PRIMARY KEY)", "DROP TABLE mymig_log")
+    println db.MigrateUp(dml, c)
+    db.AddMigration(dml, 2, "rows", "INSERT INTO mymig_log VALUES (1); INSERT INTO mymig_log VALUES (1)", "")
+    println db.MigrateUp(dml, c), db.StartedVersion(dml, c), db.QueryInt(c, "SELECT COUNT(*) FROM mymig_log")
+    db.FreeMigrator(dml)
+
+    mut good := db.NewMigratorIn("mymig_s")
+    db.AddMigration(good, 1, "log", "CREATE TABLE mymig_log (id INT PRIMARY KEY)", "DROP TABLE mymig_log")
+    db.AddMigration(good, 2, "trigger", "CREATE TABLE mymig_c (id INT); CREATE TRIGGER mymig_trg BEFORE INSERT ON mymig_c FOR EACH ROW BEGIN INSERT INTO mymig_log VALUES (NEW.id); SET NEW.id = NEW.id + 1; END", "DROP TRIGGER mymig_trg")
+    println db.MigrateUp(good, c), db.SchemaVersion(good, c), db.StartedVersion(good, c)
+    println str.Contains(db.MigrationWarning(), "keep one per file")
+    c.Exec("INSERT INTO mymig_c VALUES (5)")
+    println db.QueryInt(c, "SELECT id FROM mymig_c"), db.QueryInt(c, "SELECT id FROM mymig_log")
+    println db.MigrateTo(good, c, 0), db.SchemaVersion(good, c)
+    db.FreeMigrator(good)
+    each t in ["mymig_a", "mymig_b", "mymig_c", "mymig_log", "mymig_s", "mymig_s_started"]:
+        c.Exec("DROP TABLE IF EXISTS " + t)
+    end
+    mysql.Close(d)
+end

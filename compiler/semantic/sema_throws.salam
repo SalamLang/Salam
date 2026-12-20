@@ -970,6 +970,15 @@ func th_verify_throw(s &: Sema, a &: at.Ast, expr: int, fresh: bool):
     s.pass_expect.Put(fnid, (s.pass_expect.Has(fnid) ? s.pass_expect.Get(fnid) : 0) + 1)
 end
 
+func th_new_join(s &: Sema, a &: at.Ast, nid: int): bool:
+    name := th_core_method(s, a, nid)
+    if not str.Equals(name, "New") and not str.Equals(name, "At"):
+        ret false
+    end
+    n := at.Get(a, nid)
+    ret n.list.Len() > 1 and th_join_node(a, n.list.Get(1))
+end
+
 func th_check_throw(s &: Sema, a &: at.Ast, nid: int):
     n := at.Get(a, nid)
     sp := span_of(a, nid)
@@ -1006,8 +1015,9 @@ func th_check_throw(s &: Sema, a &: at.Ast, nid: int):
     errt := th_error_type(s)
     mut val := 0
     sugar := ty_at(s, et).kind == TY_STR
+    joined := not sugar and errt >= 0 and type_assignable(s, errt, et) and th_new_join(s, a, n.a)
     saved_skip := s.skip_lang
-    if sugar:
+    if sugar or joined:
         s.skip_lang = true
     end
     if sugar:
@@ -1034,6 +1044,15 @@ func th_check_throw(s &: Sema, a &: at.Ast, nid: int):
     else errt >= 0 and type_assignable(s, errt, et):
         s.pre_stmts.Push(th_checked_decl(s, a, sp, tmp, n.a, et))
         val = try_ident(a, sp, tmp)
+        if joined:
+            om := new_node_at(a, at.AST_MEMBER, sp)
+            at.SetName(a, om, "OwnMessage")
+            mut ov := at.Get(a, om)
+            ov.a = val
+            ov.canon = true
+            at.Put(a, om, ov)
+            val = th_call0(a, sp, om)
+        end
     else:
         serr(
             s,
@@ -1654,6 +1673,51 @@ func th_leaves(a &: at.Ast, nid: int, name: str): bool:
     ) == 0
 end
 
+func th_ret_scalar(a &: at.Ast, nid: int, name: str): bool:
+    if nid == 0 or th_count_name(a, nid, name) == 0:
+        ret false
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_MEMBER:
+        ret th_err_object(a, nid, name) and (th_err_name_is(n.name, "kind", "نوع") or
+            th_err_name_is(n.name, "offset", "جایگاه") or
+            th_err_name_is(n.name, "line", "خط") or th_err_name_is(n.name, "column", "ستون"))
+    end
+    if n.kind == at.AST_CALL and n.a != 0 and at.KindOf(a, n.a) == at.AST_MEMBER:
+        mname := at.At(a, n.a).name
+        mut read := false
+        if th_err_text_field(a, at.At(a, n.a).a, name):
+            read = th_err_name_is(mname, "Len", "طول") or th_err_name_is(
+                mname, "Includes", "دربردارد"
+            ) or th_err_name_is(mname, "StartsWith", "شروع با") or th_err_name_is(
+                mname, "EndsWith", "ختم با"
+            )
+        else th_err_object(a, n.a, name):
+            read = th_err_name_is(mname, "Is", "است")
+        end
+        if not read or n.b != 0 or n.c != 0 or n.d != 0:
+            ret false
+        end
+        repeat n.list.Len() in i:
+            if th_count_name(a, n.list.Get(i), name) > 0:
+                ret false
+            end
+        end
+        ret true
+    end
+    if n.kind == at.AST_BINARY and (n.op == tok.TK_EQ or n.op == tok.TK_NE or n.op == tok.TK_LT or
+        n.op == tok.TK_GT or n.op == tok.TK_LE or n.op == tok.TK_GE or n.op == tok.TK_AND or
+        n.op == tok.TK_OR):
+        ret (th_count_name(a, n.a, name) == 0 or th_ret_scalar(a, n.a, name)) and
+            (th_count_name(a, n.b, name) == 0 or th_ret_scalar(a, n.b, name))
+    end
+    ret false
+end
+
+func th_leaves_use(a &: at.Ast, nid: int, name: str): bool:
+    ret at.KindOf(a, nid) == at.AST_RETURN and th_ret_scalar(a, at.At(a, nid).a, name)
+end
+
 func th_redeclared(a &: at.Ast, nid: int, name: str): bool:
     if nid == 0:
         ret false
@@ -1690,7 +1754,9 @@ func th_exit_blocks(a &: at.Ast, nid: int, name: str, out &: Vector<int>):
     repeat n.list.Len() in i:
         th_exit_blocks(a, n.list.Get(i), name, out)
     end
-    if th_leaves(a, n.list.Get(n.list.Len() - 1), name):
+    if th_leaves(a, n.list.Get(n.list.Len() - 1), name) or th_leaves_use(
+        a, n.list.Get(n.list.Len() - 1), name
+    ):
         out.Push(nid)
     end
 end
@@ -1713,6 +1779,14 @@ func th_release_after_catch(
     each blk in exits:
         es := th_release_stmt(a, sp, name)
         mut bv := at.Get(a, blk)
+        last := bv.list.Get(bv.list.Len() - 1)
+        if th_leaves_use(a, last, name):
+            keep := "__rr" + str.FromInt(last as i64)
+            mut rv := at.Get(a, last)
+            bv.list.Insert(bv.list.Len() - 1, th_decl(a, sp, keep, rv.a, false))
+            rv.a = try_ident(a, sp, keep)
+            at.Put(a, last, rv)
+        end
         bv.list.Insert(bv.list.Len() - 1, es)
         at.Put(a, blk, bv)
         th_gate_release(s, a, es, callees)

@@ -558,6 +558,13 @@ statement and then freed by the rules above. That happens only when:
   in it may pass a variable by reference, build a lambda or hold a `match`
   (then only literals may come before it).
 
+In a function that throws, a plain `ret f(x + "a")` hands its value to the caller inside an `Ok` result.
+The hoisting looks through that wrapper, so `ret size("p" + i)` and `ret size(try fresh(i))` free their
+temporaries like they do in a function that does not throw. A `try` call whose result is a new `str`,
+used as one side of a join (`size(try fresh(i) + "x")`), is hoisted into a local the same way.
+A function value (a parameter or a field of type `func (..) str`) that is called in an argument position
+is still not freed: the callee is unknown, and a lambda may return a text it does not own.
+
 Results of `str.FromInt` and the other `numfmt` conversions are still not
 freed: `numfmt` allocates with libc `malloc` (it sits below `mem`), so its
 results are not `mem.Free` blocks.
@@ -791,8 +798,9 @@ fresh, when the compiler can see after type checking that the thrown expression 
 
 A `throw` of this kind inside a `try:` block also lets the `catch` of that block release it. A
 function may also hold a `try:` block whose `catch` throws nothing, or a `try f() catch fallback`:
-their errors stop there and say nothing about what the function throws. The message of `throw Error.New(kind, "a" + b)` without
-`OwnMessage()` is not owned, so it leaks as before.
+their errors stop there and say nothing about what the function throws. The message of `throw Error.New(kind, "a" + b)` (also
+`Error.At`) is a join built at the `throw`, so it is handed to the error with `OwnMessage()` like `throw "a" + b`.
+A message that is a variable, or a join inside a longer chain such as `.WithCode(3)`, is not owned and stays as it was.
 
 An error that nobody sees is released too. `try f() catch fallback`, and a `try:` block whose
 `catch:` has no name, release the error where the failed call hands it over, when every call in the
@@ -801,8 +809,12 @@ tried code is proven to throw fresh errors by the rules above. One call that can
 
 In a named `catch e:` the release runs before each `ret`, `break` or `continue` that ends the body
 or a branch of an `if` in it, and at the end of the body when that is reached, also in a body that
-rethrows on its other paths. A `ret` that reads `e` itself (`ret e.message.Len()`) is left alone and
-still leaks on that path, and so is a body that declares another variable with the name of the error.
+rethrows on its other paths. A `ret` that reads `e` is handled when its value is a number or a bool that cannot refer to the
+error's texts: `ret e.message.Len()`, `ret e.message.StartsWith("x")`, `ret e.Is(kind)`, `ret e.kind`,
+`ret e.line`, or a comparison or `and`/`or` of such values. The compiler evaluates the value into a local,
+releases the error and returns the local. Any other `ret` that reads `e` (`ret e.message`, `ret e.ToStr()`)
+is left alone and still leaks on that path, and so is a body that declares another variable with the name of
+the error.
 
 Throwing any other stored `Error` (`throw held`) is never released and never cloned by the compiler: the
 texts belong to `held`, whoever caught a copy must not free them, and every context that is built

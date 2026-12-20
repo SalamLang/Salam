@@ -134,6 +134,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `e.Wrap(what)` where `what` is a local joined text (`what := "ctx " + i`) that is used only there is owned by the error, so `Release()` and the automatic release at the end of a `catch` free it. Before, the text of every such call leaked. Part of #4452.
 - `sitemap = "https://example.com"` in the `[web]` table of `salam.toml` makes a page project build write `sitemap.xml` (every static route and every path of a `prerender` list, the `canonical` address when a page has one, `xhtml:link` alternates from `alternate`, no `robots = "noindex"` page, no 404) and a `robots.txt` with a `Sitemap:` line. A `sitemap.xml` or `robots.txt` in `public/` is left alone. Part of #5939.
 - `salam build --platform=web --ssr` writes the script and the style sheet as `index.<hash>.js` and `index.<hash>.css` (ten hex digits of the content) and the pages point at them, so the server caches them for a year as immutable files and a rebuild with changed code gets a new address. Lazy chunks keep their names. Part of #5941.
 - A page server project can set response headers in `salam.toml`: a `[web.headers]` table (`Name = "value"`) and `security = "strict"` under `[web]` for `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` and a `frame-ancestors 'none'` policy. The build merges them with `public/_headers`; a real request test covers pages, static files and 404 answers in both languages. Part of #5934.

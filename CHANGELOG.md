@@ -22,9 +22,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
   - `device.launcher` on the web: an installed page takes what other apps share (text, links and files, set with `share_target` and `share_files` in `salam.toml`), learns which icon shortcut opened it, and sets the number on its icon.
 - Pen input on the pointer events of `gui.window`, `gui.ui` and `dom`: pressure, tilt, twist, hover, the eraser end and the points joined into one event, in web pages and on Linux (X11), Windows and macOS. Not yet tried with a real pen.
 - `gui.device` works on Windows, Linux and macOS desktops (notifications, secure storage, battery, keep awake, dark mode and more) and does more in the browser (secure storage, identity check, contacts). New calls: `WatchLocation` and `WatchHeading` for continuous location and compass, and `PlayPattern` and `PlayEffect` for haptics.
+- `gui.device` finds the location on Linux through GeoClue: `RequestLocation`, `WatchLocation` and the `Location` permission work there now.
 - `video` and `audio` elements play in native pages on Android, iOS and Linux, and a native canvas can show live video frames.
 - WebRTC building blocks in pure Salam: `net.webrtc.stun`, `sdp`, `rtp`, `srtp`, `sctp` and `channel` (data channels), and DTLS 1.2 in `tls`. They have not been tried against a browser yet.
-- Media codecs in pure Salam: `audio.opus` (decoder, encoder and `.opus` files) and `video.vp8` (decoder).
+- Media codecs in pure Salam: `audio.opus` (decoder, encoder and `.opus` files) and `video.vp8` (decoder and encoder).
 - `encoding.qrcode` and `encoding.barcode` make and read QR codes, Code 128, Code 39 and EAN, from pictures and camera frames.
 - Passkeys: `web.passkey` in the page and `net.webauthn` on the server. `web.pwa` and `web.storage` make web builds installable and keep data in IndexedDB.
 - `net.websocket` has a client with hooks that runs the same natively and in a browser, and `web.browser` reads Server-Sent Events.
@@ -32,7 +33,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Brotli in `compress`, and `Accept-Encoding` negotiation in `net.http`.
 - API projects: routes, middleware, validated types, JSON-RPC, gRPC, OpenAPI, generated clients and migrations, with `net.api` as their runtime. See `docs/design/API_SHAPE.md`.
 - `process.Command` has `max_output`, a limit for the output that is kept; `truncated` on the result says that it was reached.
-- `video.vp8` (Persian `ویدیو.وی پی هشت`) decodes VP8 video, the format of WebRTC calls, to NV12 frames for a live `gui.ui` canvas, and joins RTP payloads into frames. It is written in Salam and shares its code with the lossy WebP reader and writer of `image`. There is no video encoder yet.
+- `video.vp8` (Persian `ویدیو.وی پی هشت`) decodes VP8 video, the format of WebRTC calls, to NV12 frames for a live `gui.ui` canvas, and joins RTP payloads into frames. It is written in Salam and shares its code with the lossy WebP reader and writer of `image`. `vp8.NewEncoder` encodes NV12 frames to VP8 with a bitrate or a fixed quality, a size limit per frame and key frames on request, and `vp8.Splitter` cuts a frame into RTP payloads. Part of #5652.
 - `image.DecodeOptions` and `image.OpenOptions` (Persian `کدگشایی با گزینه`, `بازکردن با گزینه`) read a picture with a limit for its size, `ReadOptions.max_pixels`, which is checked before memory is taken for the picture.
 - The Android build is a Salam program now (`compiler/mobile/tool`) instead of a shell script, with the same options and the same APK. With no NDK installed it uses the native backend by itself, so `salam build --platform=android` needs no option and no Android tools. Icons are scaled to every size by Salam; before, without `sips` or ImageMagick, the full picture was stored in every size. Arrays in `salam.toml` may span several lines.
 - `build-ios-app.sh --sim-arch arm64|x86_64` picks the processor of a simulator build. The default is now the processor of the Mac, so an Intel Mac gets an app its simulator can run; before, every simulator build was arm64.
@@ -117,6 +118,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The on demand route browser test allows the cached trailing slash redirect, so the UI gate passes again.
+
+- A lambda that only reads its argument is no longer reported as E259 when the same name is handed to another function and also called directly with the same container. Part of #5391.
 - `lang` and `dir` written in a route component now set `<html lang dir>` of that page in a server render, in a prerendered page and after a client navigation (and go back to the page values on the next route). They were accepted and dropped. Part of #5938.
 - `salam lsp` analyses a file of an API project with the whole project around it, so types, functions and includes from other folders are no longer reported as unknown (#5891)
 - In an API project, a missing required key no longer hides the other errors of the input: `{"name":"","price":5}` now reports the missing `title` and the length of `name` in one answer. Part of #5884.
@@ -124,7 +128,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `db.Pool` has a lock of its own: `Acquire`, `Release`, `Add`, `DropDead` and `CloseAll` are safe from several threads, and two threads never get the same connection. `AcquireTimeout(p, ms)` waits for a free connection. Part of #5867.
 - `db` migrations: `SplitStatements` no longer cuts a statement inside a double quoted name, a `--`, `/* */` or (MySQL) `#` comment, a `$$` or `$tag$` body, or a trigger or procedure `BEGIN ... END`, and `SplitStatementsFor(kind, sql)` also reads the backslash escape of MySQL. A migration with a lower number than the newest applied one is now applied, not skipped, and `PendingCount` counts it. `MigrateUp` and `MigrateTo` hold a lock (an advisory lock on PostgreSQL, `GET_LOCK` on MySQL and MariaDB) so two servers do not run the same step, and `MigrationError()` says which statement failed. Part of #5871 and #5901.
 - The std index lists the MySQL and net.api additions in order again.
-- The route name tests carry their `build` route in git again, so they pass in a fresh checkout.
+- The route name tests carry their `build` route in Git again, so they pass in a fresh checkout.
 - The pull request labeler gives `source-code` to `.salam` files too, so a change that only touches the compiler or std is labelled. The labeler workflows stay switched off in the repository settings. Part of #4919.
 - The sandbox image workflow skips the deploy, as the Workers deploy does, when Cloudflare says Containers is not enabled for the account, instead of failing. Part of #1519.
 - Hook revisions are current: typos 1.53.0, biome 2.6.10, shfmt 3.15.0-1, check-jsonschema 0.40.0 and zizmor 1.33.1, so the hook update check passes.
@@ -133,6 +137,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - A folder of `routes/` named `build`, `dist`, `out`, `target`, `vendor`, `test`, `tests` or `__tests__` is a route like any other, so `/vendor/items` answers and `"/vendor" = ["session"]` in `[middleware]` finds it. Before, such a folder was skipped without a message. Folders that start with a dot and `node_modules` are still skipped.
 - `salam sql generate` writes functions that `throw` when a query fails or `sql.Fill` refuses it, so a missing table or a lost connection is no longer the same as no rows, and the row structs are `pub`, which ends W333. With PostgreSQL, `$2` and `$1` give one parameter for each number in the order of the numbers, also when a number is used twice. Callers of generated functions now need `try`.
 - `db.postgres` frees the command text and the row count of each result, so a server that answers many queries no longer grows by about 32 to 64 bytes per call. A small growth that every `Query` shows, also on SQLite, is not part of this.
+  > > > > > > > origin/main
 - In an API project, a validated whole number type with `range = 0 to ...` answers a negative value with a `range` error, like a value that is too large. Before, `-1` was reported as the wrong type and the other fields were not checked.
 - In an API project, a middleware `Guard` that throws `Unavailable`, `Internal` or `Timeout` now answers 503, 500 or 504 and logs like a handler does. Before, every such error became 401 and the real cause was lost; errors about the caller still give 401, and `PermissionDenied` gives 403.
 - `mysql.Int64` no longer passes a whole number that does not fit in 64 bits (a large `BIGINT UNSIGNED`) off as a float and a wrong number without a sign. It still returns the nearest limit, but `Overflowed(result)` is now true, and the new `UInt64` reads such columns exactly. Part of #5903.

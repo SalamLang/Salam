@@ -63,6 +63,10 @@ mut _names := Vector {} as Vector<str>
 
 mut _fns := Vector {} as Vector<i64>
 
+mut _form_h := Vector {} as Vector<i64>
+
+mut _form_err := Vector {} as Vector<str>
+
 mut _cur_tid := Vector {} as Vector<i64>
 
 mut _cur_h := Vector {} as Vector<i64>
@@ -925,6 +929,306 @@ func _fallback(c: i64):
     http.Text(c, "not found")
 end
 
+func _html_text(s: str): str:
+    mut sb := str.NewBuilder()
+    n := str.ByteLen(s)
+    p := (s as void*) as i8*
+    mut i := 0
+    until i < n:
+        code := (p[i] as int) & 255
+        if code == 38:
+            str.BufAppend(sb, "&amp;")
+        else code == 60:
+            str.BufAppend(sb, "&lt;")
+        else code == 62:
+            str.BufAppend(sb, "&gt;")
+        else code == 34:
+            str.BufAppend(sb, "&quot;")
+        else code == 39:
+            str.BufAppend(sb, "&#x27;")
+        else:
+            str.BufAppendChar(sb, code)
+        end
+        i++
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _form_find(h: i64): int:
+    n := _form_h.Len()
+    mut i := 0
+    until i < n:
+        if _form_h.Get(i) == h: ret i end
+        i++
+    end
+    ret -1
+end
+
+func _form_active(h: i64): bool:
+    sync.Lock(_mu)
+    live := _form_find(h) >= 0
+    sync.Unlock(_mu)
+    ret live
+end
+
+func _form_begin(h: i64):
+    sync.Lock(_mu)
+    _form_h.Push(h)
+    _form_err.Push(str.Clone(""))
+    sync.Unlock(_mu)
+end
+
+func _form_end(h: i64):
+    sync.Lock(_mu)
+    i := _form_find(h)
+    if i >= 0:
+        last := _form_h.Len() - 1
+        old := _form_err.Get(i)
+        _form_h.Set(i, _form_h.Get(last))
+        _form_err.Set(i, _form_err.Get(last))
+        _form_h.Pop()
+        _form_err.Pop()
+        _free(old)
+    end
+    sync.Unlock(_mu)
+end
+
+func _form_errors(h: i64): str:
+    mut out := str.Clone("")
+    sync.Lock(_mu)
+    i := _form_find(h)
+    if i >= 0:
+        _free(out)
+        out = str.Clone(_form_err.Get(i))
+    end
+    sync.Unlock(_mu)
+    ret out
+end
+
+func _auth_of(url: str): str:
+    rest := _authority(url)
+    mut cut := rest.Len()
+    mut i := 0
+    until i < rest.Len():
+        ch := rest.Substr(i, 1)
+        if ch == "/" or ch == "?" or ch == "#":
+            cut = i
+            _free(ch)
+            break
+        end
+        _free(ch)
+        i++
+    end
+    out := rest.Substr(0, cut)
+    _free(rest)
+    ret out
+end
+
+func _form_origin(c: i64): bool:
+    site := http.Header(c, "Sec-Fetch-Site")
+    if site.Len() > 0 and site != "same-origin": ret false end
+    host := http.Header(c, "Host")
+    mut from := http.Header(c, "Origin")
+    if from.Len() == 0: from = http.Header(c, "Referer") end
+    if from.Len() == 0: ret true end
+    auth := _auth_of(from)
+    same := auth.Len() > 0 and host.Len() > 0 and str.EqualFold(auth, host)
+    _free(auth)
+    ret same
+end
+
+func _safe_target(t: str): bool:
+    n := str.ByteLen(t)
+    if n == 0: ret false end
+    p := (t as void*) as i8*
+    if (p[0] as int) != 47: ret false end
+    if n > 1 and ((p[1] as int) == 47 or (p[1] as int) == 92): ret false end
+    mut i := 0
+    until i < n:
+        code := (p[i] as int) & 255
+        if code < 32 or code == 127: ret false end
+        i++
+    end
+    ret true
+end
+
+func _form_back(c: i64): str:
+    ref := http.Header(c, "Referer")
+    host := http.Header(c, "Host")
+    if ref.Len() > 0:
+        auth := _auth_of(ref)
+        same := auth.Len() > 0 and host.Len() > 0 and str.EqualFold(auth, host)
+        if same:
+            rest := _authority(ref)
+            slash := rest.Find("/")
+            if slash >= 0:
+                tail := rest.Substr(slash, rest.Len() - slash)
+                _free(rest)
+                _free(auth)
+                if _safe_target(tail): ret tail end
+                _free(tail)
+                ret str.Clone("/")
+            end
+            _free(rest)
+        end
+        _free(auth)
+    end
+    ret str.Clone("/")
+end
+
+func _form_page(c: i64, status: int, title: str, items: str):
+    t := _html_text(title)
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, "<!doctype html><html><head><meta charset=\"utf-8\">")
+    str.BufAppend(sb, "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    str.BufAppend(sb, "<title>")
+    str.BufAppend(sb, t)
+    str.BufAppend(sb, "</title></head><body><h1>")
+    str.BufAppend(sb, t)
+    str.BufAppend(sb, "</h1>")
+    if items.Len() > 0:
+        str.BufAppend(sb, "<ul>")
+        str.BufAppend(sb, items)
+        str.BufAppend(sb, "</ul>")
+    end
+    back := _form_back(c)
+    bt := _html_text(back)
+    str.BufAppend(sb, "<p><a href=\"")
+    str.BufAppend(sb, bt)
+    str.BufAppend(sb, "\">Go back</a></p></body></html>")
+    body := str.BufStr(sb)
+    str.BufFree(sb)
+    _free(back)
+    _free(bt)
+    _free(t)
+    http.SetStatus(c, status)
+    http.SetHeader(c, "Cache-Control", "no-store")
+    http.SetHeader(c, "X-Content-Type-Options", "nosniff")
+    http.Html(c, http.Own(c, body))
+end
+
+func _form_ok(c: i64, value: str):
+    errs := _form_errors(c)
+    if errs.Len() > 0:
+        _form_page(c, 422, "The form was not accepted", errs)
+        _free(errs)
+        ret
+    end
+    _free(errs)
+    mut target := str.Clone("")
+    if str.StartsWith(value, "\""):
+        try:
+            json.Unmarshal(value, target)
+        catch _e:
+            target = str.Clone("")
+        end
+    end
+    if not _safe_target(target):
+        _free(target)
+        target = _form_back(c)
+    end
+    http.Redirect(c, http.Own(c, target))
+    http.SetStatus(c, 303)
+    http.SetHeader(c, "Cache-Control", "no-store")
+end
+
+func _form_args(body: str): str:
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, "{")
+    mut seen := Vector {} as Vector<str>
+    mut pairs := body.Split("&")
+    mut first := true
+    mut i := 0
+    until i < pairs.Len():
+        pair := pairs.Get(i)
+        at := pair.Find("=")
+        if at > 0:
+            kraw := pair.Substr(0, at)
+            vraw := pair.Substr(at + 1, pair.Len() - at - 1)
+            key := http.UrlDecode(kraw)
+            val := http.UrlDecode(vraw)
+            mut dup := false
+            mut k := 0
+            until k < seen.Len():
+                if seen.Get(k) == key: dup = true end
+                k++
+            end
+            if not dup and key.Len() > 0:
+                if not first: str.BufAppend(sb, ",") end
+                first = false
+                qk := json.Str(key)
+                qv := json.Str(val)
+                str.BufAppend(sb, qk)
+                str.BufAppend(sb, ":")
+                str.BufAppend(sb, qv)
+                _free(qk)
+                _free(qv)
+                seen.Push(key)
+            else:
+                _free(key)
+            end
+            _free(kraw)
+            _free(vraw)
+            _free(val)
+        end
+        i++
+    end
+    str.BufAppend(sb, "}")
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    _free_all(pairs)
+    _free_all(seen)
+    ret out
+end
+
+func _form_content(c: i64): bool:
+    header := http.Header(c, "Content-Type")
+    semi := header.Find(";")
+    mut n := header.Len()
+    if semi >= 0: n = semi end
+    part := header.Substr(0, n)
+    kind := str.Trim(part)
+    ok := str.EqualFold(kind, "application/x-www-form-urlencoded")
+    _free(part)
+    _free(kind)
+    ret ok
+end
+
+func _form_endpoint(c: i64):
+    if not _form_origin(c):
+        _form_page(c, 403, "Forbidden", "")
+        ret
+    end
+    name := _decode_segment(http.Param(c, "name"))
+    mut fn := 0 as i64
+    if name.Len() > 0: fn = _lookup(name) end
+    _free(name)
+    if fn == (0 as i64):
+        _form_page(c, 404, "Not found", "")
+        ret
+    end
+    if not _form_content(c):
+        _form_page(c, 415, "Unsupported form encoding", "")
+        ret
+    end
+    if http.BodyLen(c) > _max_body:
+        _form_page(c, 413, "The form is too large", "")
+        ret
+    end
+    args := _form_args(http.Body(c))
+    _form_begin(c)
+    _enter(c, args)
+    callhandler(fn, c)
+    done := _leave()
+    _form_end(c)
+    _free(args)
+    if not done:
+        _form_page(c, 500, "Internal error", "")
+    end
+end
+
 @en "SetDevProxy"
 @fa "تنظیم پروکسی توسعه"
 pub func SetDevProxy(rules: str, strip: bool):
@@ -1161,6 +1465,11 @@ end
 @en "Ok"
 @fa "پاسخ موفق"
 pub func Ok(c: i64, value: str):
+    if _form_active(c):
+        _form_ok(c, value)
+        _mark_done(c)
+        ret
+    end
     mut v := value
     if v.Len() == 0: v = "null" end
     if not json.Valid(v):
@@ -1175,6 +1484,11 @@ end
 @en "Fail"
 @fa "پاسخ خطا"
 pub func Fail(c: i64, message: str):
+    if _form_active(c):
+        _form_page(c, 500, "The form could not be processed", "")
+        _mark_done(c)
+        ret
+    end
     _reply(c, 200, _error_body(message))
     _mark_done(c)
 end
@@ -1182,6 +1496,15 @@ end
 @en "Reject"
 @fa "رد درخواست"
 pub func Reject(c: i64, status: int, message: str):
+    if _form_active(c):
+        item := _html_text(message)
+        li := _cat3("<li>", item, "</li>")
+        _form_page(c, status, "The form could not be processed", li)
+        _free(item)
+        _free(li)
+        _mark_done(c)
+        ret
+    end
     _reply(c, status, _error_body(message))
     _mark_done(c)
 end
@@ -1200,6 +1523,36 @@ pub func Respond(c: i64, status: int, html: str, redirect: str):
     _mark_done(c)
 end
 
+@en "FormError"
+@fa "خطای فرم"
+pub func FormError(field: str, message: str):
+    h := _current()
+    f := _html_text(field)
+    m := _html_text(message)
+    mut ib := str.NewBuilder()
+    str.BufAppend(ib, "<li>")
+    if f.Len() > 0:
+        str.BufAppend(ib, "<strong>")
+        str.BufAppend(ib, f)
+        str.BufAppend(ib, "</strong>: ")
+    end
+    str.BufAppend(ib, m)
+    str.BufAppend(ib, "</li>")
+    item := str.BufStr(ib)
+    str.BufFree(ib)
+    _free(f)
+    _free(m)
+    sync.Lock(_mu)
+    i := _form_find(h)
+    if i >= 0:
+        old := _form_err.Get(i)
+        _form_err.Set(i, _cat3(old, item, ""))
+        _free(old)
+    end
+    sync.Unlock(_mu)
+    _free(item)
+end
+
 @en "PagePath"
 @fa "مسیر صفحه"
 pub func PagePath(c: i64): str:
@@ -1211,6 +1564,7 @@ end
 pub func Mount(r &: router.Router):
     SetGzipFromEnv()
     router.Post(r, "/_salam/fn/:name", _fn_endpoint)
+    router.Post(r, "/_salam/form/:name", _form_endpoint)
     router.Get(r, "/_salam/session", _session_endpoint)
     router.SetFallback(r, _fallback)
 end

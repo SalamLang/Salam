@@ -129,6 +129,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam serve --render` and `build --platform=web --ssr` work when the compiler is started through a relative path such as `../x/salam`: the path is made absolute before the build moves to another folder, so it no longer fails with "not found". Fixes #6050.
 - The dev page no longer shows "The dev server stopped. Waiting for it to come back." while the server is up: the reload stream is held open for a while before it answers, so the browser reported it as down. The page now asks the server before it shows the message. Part of #6015.
 - A route file whose `pub component` has no content (a page you have only just created) no longer stops the build with a false E060 "the if branch is empty" in `main.salam`; the route shows an empty page.
 - The on demand route browser test allows the cached trailing slash redirect, so the UI gate passes again.

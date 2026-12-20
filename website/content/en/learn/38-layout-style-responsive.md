@@ -59,5 +59,22 @@ An `if` can change style attributes, as on `nav`, or show and hide elements, as 
 
 Because `page` names the window, it cannot be a variable, parameter or loop name inside a page or a component (E253), and an unknown property such as `page.size` is reported as E254. The short words `compact`, `wide`, `dark`, `screen width` and the others still work in a style `if`.
 
+## Other CSS at-rules {#at-rules}
+
+Some at-rules have a typed form in the page language: `@media` is the `if page...` conditions above, `@keyframes` is `animation`, `@font-face` is `font`, and `@import` is a `head link` with `rel = "stylesheet"`. The others, `@supports`, `@layer`, `@property`, `@page`, `@counter-style`, `@scope`, `@container` and `@font-palette-values`, have no typed form yet. Write them in a `style` element: the compiler adds its text to the page style sheet as it is, and the release build minifies it with the rest.
+
+```salam
+page:
+    style:
+        content = "@layer base, theme; @supports (display: grid) { .g { display: grid; } } @page { size: A4; margin: 1cm; }"
+    end
+    box:
+        content = "hello"
+    end
+end
+```
+
+The text is not checked by the compiler, and it comes after the rules that the compiler writes, so an `@import` or `@namespace` there would be ignored by the browser; use `head link` for a style sheet. A `style` element is for the web only.
+
 > [!NOTE]
 > Next: [states and transitions](/learn/layout/style/motion/).

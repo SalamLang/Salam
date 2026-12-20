@@ -1,0 +1,259 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import gui.device
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import env
+    import mem
+    import os
+    import os.dbus
+    import thread
+    import time
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func socket(domain: int, kind: int, protocol: int): int
+        func bind(fd: int, addr: void*, size: u32): int
+        func listen(fd: int, backlog: int): int
+        func accept(fd: int, addr: void*, size: void*): int
+        func close(fd: int): int
+        func read(fd: int, buf: void*, n: u64): i64
+        func write(fd: int, buf: void*, n: u64): i64
+    end
+end
+
+mut passed := 0
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    mut listener := -1
+    mut folder := ""
+    mut asked := 0
+    mut images := false
+    mut cancel := false
+    mut serving := thread.Thread {}
+end
+
+func check(name: str, ok: bool):
+    if ok:
+        passed++
+    else:
+        println "FAIL", name
+    end
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    func read_bytes(fd: int, n: int, out &: Vector<u8>): bool:
+        buf := mem.MustAllocateZeroed(1 as u64) as u8*
+        defer mem.Free(buf as void*)
+        repeat n:
+            if read(fd, buf as void*, 1 as u64) != 1:
+                ret false
+            end
+            out.Push(buf[0])
+        end
+        ret true
+    end
+
+    func read_line(fd: int): bool:
+        mut line := Vector {} as Vector<u8>
+        defer line.Free()
+        until read_bytes(fd, 1, line):
+            if line.Get(line.Len() - 1) == (10 as u8):
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func send(fd: int, m &: dbus.Message):
+        m.serial = 9 as u32
+        try:
+            data := try dbus.EncodeMessage(m)
+            defer data.Free()
+            n := data.Len()
+            buf := mem.MustAllocateZeroed(n as u64) as u8*
+            defer mem.Free(buf as void*)
+            repeat n in i:
+                buf[i] = data.Get(i)
+            end
+            _n := write(fd, buf as void*, n as u64)
+        catch e:
+            println "FAIL encode", e.message
+        end
+        dbus.FreeMessage(m)
+    end
+
+    func word(v: Vector<u8>, at: int): int:
+        a := v.Get(at) as int
+        b := v.Get(at + 1) as int
+        ret a + b * 256
+    end
+
+    func respond(fd: int, path: str, code: int, uri: str):
+        mut uris := Vector {} as Vector<dbus.Value>
+        uris.Push(dbus.String(uri))
+        mut results := dbus.Dict("s", "v")
+        results.Put(dbus.String("uris"), dbus.Variant(dbus.Array("s", uris)))
+        mut signal := dbus.NewSignal(path, "org.freedesktop.portal.Request", "Response")
+        signal.body.Push(dbus.Uint32(code as u32))
+        signal.body.Push(results)
+        send(fd, signal)
+    end
+
+    func answer(fd: int, m: dbus.Message):
+        mut reply := dbus.Message { kind = dbus.MessageKind.MethodReturn, reply_serial = m.serial }
+        if m.member == "Hello":
+            reply.body.Push(dbus.String(":1.7"))
+        end
+        if m.member != "OpenFile":
+            send(fd, reply)
+            ret
+        end
+        asked++
+        mut token := ""
+        try:
+            options := try m.Arg(2)
+            token = try (try options.Get("handle_token")).Str()
+            filters := try options.Get("filters")
+            text := filters.Text()
+            images = text.Includes("image/*")
+            mem.Free(text as void*)
+        catch e:
+            println "FAIL options", e.message
+        end
+        path := "/org/freedesktop/portal/desktop/request/1_7/" + token
+        reply.body.Push(dbus.ObjectPath(path))
+        send(fd, reply)
+        respond(fd, "/org/freedesktop/portal/desktop/request/1_7/other", 0, "file://" + folder + "/other.png")
+        if cancel:
+            respond(fd, path, 1, "")
+        else:
+            respond(fd, path, 0, "file://" + folder + "/my%20photo.PNG")
+        end
+    end
+
+    func serve():
+        fd := accept(listener, null, null)
+        if fd < 0 or not read_line(fd):
+            ret
+        end
+        _n := write(fd, "OK 1234\r\n" as void*, 9 as u64)
+        mut going := read_line(fd)
+        until going:
+            mut data := Vector {} as Vector<u8>
+            going = read_bytes(fd, 16, data)
+            if going:
+                fields := word(data, 12)
+                going = read_bytes(fd, (fields + 7) / 8 * 8 + word(data, 4), data)
+            end
+            if going:
+                try:
+                    mut m := try dbus.DecodeMessage(data)
+                    answer(fd, m)
+                    dbus.FreeMessage(m)
+                catch e:
+                    println "FAIL decode", e.message
+                end
+            end
+            data.Free()
+        end
+        close(fd)
+    end
+
+    func start_bus(): thread.Thread:
+        name := "salam-photo-" + os.Pid()
+        addr := mem.MustAllocateZeroed(110 as u64) as u8*
+        defer mem.Free(addr as void*)
+        addr[0] = 1 as u8
+        repeat name.Len() in i:
+            addr[3 + i] = name[i] as u8
+        end
+        listener = socket(1, 1, 0)
+        check("bind", bind(listener, addr as void*, (3 + name.Len()) as u32) == 0)
+        check("listen", listen(listener, 1) == 0)
+        _s := env.Set("DBUS_SESSION_BUS_ADDRESS", "unix:abstract=" + name)
+        ret thread.New(spawn(serve))
+    end
+
+    func settle():
+        mut turns := 0
+        until turns < 300 and device.PhotoStatus() == device.PhotoState.Pending:
+            time.Sleep(10)
+            if device.WatchReady():
+                device.Notify()
+            end
+            turns++
+        end
+    end
+
+    func nobody():
+        _s := env.Set("DBUS_SESSION_BUS_ADDRESS", "unix:abstract=salam-photo-none-" + os.Pid())
+        check("no bus", not device.PickPhoto())
+        check("no bus failed", device.PhotoStatus() == device.PhotoState.Failed)
+    end
+
+    func picking():
+        check("pick", device.PickPhoto())
+        check("pending", device.PhotoStatus() == device.PhotoState.Pending)
+        check("not twice", not device.PickPhoto())
+        settle()
+        check("ready", device.PhotoStatus() == device.PhotoState.Ready)
+        check("asked once", asked == 1 and images)
+        photo := device.LastPhoto()
+        prefix := folder + "/cache/"
+        check("copied", photo.StartsWith(prefix) and photo.EndsWith(".png"))
+        mem.Free(prefix as void*)
+        text := os.ReadFile(photo)
+        check("same bytes", text == "picture")
+        mem.Free(text as void*)
+        _r := os.Remove(photo)
+        mem.Free(photo as void*)
+        cancel = true
+        check("pick again", device.PickPhoto())
+        settle()
+        check("cancelled", device.PhotoStatus() == device.PhotoState.Failed)
+        check("no camera", not device.TakePhoto())
+        check("camera failed", device.PhotoStatus() == device.PhotoState.Failed)
+        check("asked twice", asked == 2)
+    end
+end
+
+func main:
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        temp := os.TempDir()
+        folder = temp + "/salam-photo-" + os.Pid()
+        mem.Free(temp as void*)
+        _d := os.Mkdir(folder)
+        _w := os.WriteFile(folder + "/my photo.PNG", "picture")
+        _o := os.WriteFile(folder + "/other.png", "other")
+        _c := env.Set("XDG_CACHE_HOME", folder + "/cache")
+        nobody()
+        serving = start_bus()
+        picking()
+        close(listener)
+        _a := os.Remove(folder + "/my photo.PNG")
+        _b := os.Remove(folder + "/other.png")
+        cache := device.CacheDir()
+        _e := os.Rmdir(cache)
+        mem.Free(cache as void*)
+        _f := os.Rmdir(folder + "/cache")
+        _g := os.Rmdir(folder)
+        check("failures", passed == 16)
+    end
+    check("other systems", device.PhotoState.Idle != device.PhotoState.Ready)
+    println passed > 0 ? "photo ok" : "nothing ran"
+end

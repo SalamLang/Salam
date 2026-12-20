@@ -22,6 +22,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
   - `device.gamepad` on every platform, `device.speech` (text to speech, and dictation where the browser has it) on the web, Linux, Windows and macOS.
   - `device.mediasession` (media keys and "now playing") on the web and Linux, `device.system` (sleep, power source, heat, displays, drives) on Linux, Windows and macOS.
   - `device.launcher` on the web: an installed page takes what other apps share (text, links and files, set with `share_target` and `share_files` in `salam.toml`), learns which icon shortcut opened it, and sets the number on its icon.
+- Pen input on the pointer events of `gui.window`, `gui.ui` and `dom`: pressure, tilt, twist, hover, the eraser end and the points joined into one event, in web pages and on Linux (X11), Windows and macOS. Not yet tried with a real pen.
 - `gui.device` works on Windows, Linux and macOS desktops (notifications, secure storage, battery, keep awake, dark mode and more) and does more in the browser (secure storage, identity check, contacts). New calls: `WatchLocation` and `WatchHeading` for continuous location and compass, and `PlayPattern` and `PlayEffect` for haptics.
 - `gui.device` picks photos on Linux through the desktop portal: `PickPhoto` opens a file chooser for pictures and keeps a copy in the app cache folder.
 - `gui.device` finds the location on Linux through GeoClue: `RequestLocation`, `WatchLocation` and the `Location` permission work there now.

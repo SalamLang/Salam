@@ -123,7 +123,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `db.Pool` has a lock of its own: `Acquire`, `Release`, `Add`, `DropDead` and `CloseAll` are safe from several threads, and two threads never get the same connection. `AcquireTimeout(p, ms)` waits for a free connection. Part of #5867.
 - `db` migrations: `SplitStatements` no longer cuts a statement inside a double quoted name, a `--`, `/* */` or (MySQL) `#` comment, a `$$` or `$tag$` body, or a trigger or procedure `BEGIN ... END`, and `SplitStatementsFor(kind, sql)` also reads the backslash escape of MySQL. A migration with a lower number than the newest applied one is now applied, not skipped, and `PendingCount` counts it. `MigrateUp` and `MigrateTo` hold a lock (an advisory lock on PostgreSQL, `GET_LOCK` on MySQL and MariaDB) so two servers do not run the same step, and `MigrationError()` says which statement failed. Part of #5871 and #5901.
 - The std index lists the MySQL and net.api additions in order again.
-- The route name tests carry their `build` route in git again, so they pass in a fresh checkout.
+- The route name tests carry their `build` route in Git again, so they pass in a fresh checkout.
 - The pull request labeler gives `source-code` to `.salam` files too, so a change that only touches the compiler or std is labelled. The labeler workflows stay switched off in the repository settings. Part of #4919.
 - The sandbox image workflow skips the deploy, as the Workers deploy does, when Cloudflare says Containers is not enabled for the account, instead of failing. Part of #1519.
 - Hook revisions are current: typos 1.53.0, biome 2.6.10, shfmt 3.15.0-1, check-jsonschema 0.40.0 and zizmor 1.33.1, so the hook update check passes.

@@ -1,0 +1,112 @@
+import compress
+import crypto
+import mem
+import net.http
+import net.mime
+import net.router
+import os
+import str
+
+func hex_of(p: void*, n: int): str:
+    digits := "0123456789abcdef" as void* as u8*
+    bytes := p as u8*
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    repeat n in i:
+        b := bytes[i] as int
+        str.BufAppendChar(sb, digits[(b >> 4) & 15] as int)
+        str.BufAppendChar(sb, digits[b & 15] as int)
+    end
+    ret str.BufStr(sb)
+end
+
+func sha_hex(p: void*, n: int): str:
+    out := mem.Allocate(32 as u64)
+    defer mem.Free(out)
+    crypto.Sha256Bytes(p, n, out)
+    ret hex_of(out, 32)
+end
+
+func make_data(n: int): str:
+    p := mem.Allocate((n + 1) as u64)
+    bytes := p as u8*
+    repeat n in i:
+        bytes[i] = ((i * 7 + i / 251) % 255 + 1) as u8
+    end
+    bytes[n] = 0 as u8
+    ret p as str
+end
+
+func raw(ctx: i64):
+    n := http.BodyLen(ctx)
+    spooled := http.Spooled(ctx)
+    http.Text(ctx, "spooled=" + spooled + " file=" + (http.BodyFile(ctx).Len() > 0) + " len=" + n + " sha=" + sha_hex(http.BodyBytes(ctx), n))
+end
+
+func upload(ctx: i64):
+    mut parts := http.Multipart(ctx)
+    defer mime.FreeMultipart(parts)
+    i := mime.PartIndex(parts, "video")
+    if i < 0:
+        http.SetStatus(ctx, 400)
+        http.Text(ctx, "missing video")
+        ret
+    end
+    f := parts.items.Get(i)
+    on_disk := f.path.Len() > 0
+    mut data := ""
+    if on_disk:
+        data = os.ReadFile(f.path)
+    else:
+        data = compress.BufToStrUnsafe(f.body)
+    end
+    out := "spooled=" + http.Spooled(ctx) + " note=" + mime.PartValue(parts, "note") +
+        " file=" + f.filename + " disk=" + on_disk + " size=" + f.size + " body=" + f.body.len +
+        " sha=" + sha_hex(data as void*, data.Len())
+    http.Text(ctx, out)
+end
+
+func leftovers(ctx: i64):
+    names := os.ListDir(os.TempDir() + "/salam_spool_en")
+    http.Text(ctx, "files=" + names.Len())
+end
+
+func post_form(base: str, path: str, data: str, n: int): str:
+    mut w := mime.NewMultipartWriter()
+    mime.WriteField(w, "note", "hello")
+    mime.WriteFileBytes(w, "video", "clip.mp4", "video/mp4", data as void*, n)
+    body := mime.CloseWriter(w)
+    mut headers := http.NewHeaders()
+    headers.Insert("Content-Type", "multipart/form-data; boundary=" + w.boundary)
+    res := http.PostWith(base + path, compress.BufToStrUnsafe(body), headers)
+    ret str.FromInt(http.Status(res) as i64) + " " + http.Body(res)
+end
+
+func main:
+    dir := os.TempDir() + "/salam_spool_en"
+    os.RemoveAll(dir)
+    http.SetSpoolDir(dir)
+    http.SetSpoolThreshold(4096)
+    http.SetRouteMaxBody("/tiny", 100)
+    mut r := router.NewRouter()
+    router.Post(r, "/raw", raw)
+    router.Post(r, "/tiny", raw)
+    router.Post(r, "/upload", upload)
+    router.Get(r, "/left", leftovers)
+    mut s := http.NewServer(0)
+    http.Use(s, r)
+    base := "http://127.0.0.1:" + http.RunBackgroundPort(s)
+    mut plain := http.NewHeaders()
+    plain.Insert("Content-Type", "application/octet-stream")
+    small := make_data(1000)
+    println http.Body(http.PostWith(base + "/raw", small, plain))
+    big := make_data(300000)
+    println http.Body(http.PostWith(base + "/raw", big, plain))
+    println "expect sha " + sha_hex(big as void*, 300000)
+    println post_form(base, "/upload", big, 300000)
+    println post_form(base, "/upload", small, 1000)
+    res := http.PostWith(base + "/tiny", small, plain)
+    println "tiny", http.Status(res)
+    println http.Body(http.Get(base + "/left"))
+    os.RemoveAll(dir)
+end

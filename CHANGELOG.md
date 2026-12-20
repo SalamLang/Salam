@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `sqlite.SetWAL(db, enabled)` and `sqlite.SetForeignKeys(db, enabled)` (also as methods) turn the write-ahead log and the checking of foreign keys on or off; SQLite leaves both off. Part of #5902.
+- `db.Rows` has `Failed()`, true when the rows stopped because of an error and not because the last row was read. `db.sqlite` had it; it is now in the shared interface and in `db.postgres`, `db.mysql`, `db.clickhouse`, `db.elasticsearch` and `db.opensearch` (the last two set it when a later page cannot be fetched; the others hold every row in memory, so it is always false). Part of #5902.
 - The layout style lesson lists which CSS at-rules have a typed form and says that `@supports`, `@layer`, `@property`, `@page`, `@counter-style`, `@scope` and `@container` go in a `style` element; a page test for each language pins that they reach the style sheet. Part of #901, #871, #864, #852, #778, #708.
 - `docs/GENERATED_FILES.md` lists every file and folder the compiler writes (program, `.salam-build`, web output, `dist`, `build/<platform>`, `salam.lock`, package and sysroot caches) and how to move or remove each. Fixes #1171.
 - `api.CallFrom(method, path, body, lang, headers, peer)` runs a test call with the address the caller seems to come from, so `Client()` and limits per address can be tested; `http.LocalPeer(h, addr)` sets it on a local request. Part of #5886.
@@ -129,6 +131,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Every `Query` on a database through the shared `db` interfaces kept the small box of its result (about 32 bytes, also after `Close`), so a server that answered queries for weeks grew. `db.FreeRows(rows)` closes the rows and gives the box back, and `db.FreeTx(tx)` does the same for a transaction; a loop of 80000 `Query` calls on PostgreSQL stays at 540 kB with it and grew from 1160 to 3040 kB without. `db.QueryInt` and the other helpers already did this. Part of #5887.
+- `net.http.session`: every `Get`, `Start` and `New` returns a copy with its own table of values and nothing freed it, about 300 bytes a request and up to 31 MB over 100000 requests on one session. `session.Free(s)` frees that table, and `ClearValues` frees the old one. The 28 MB the address sanitizer reported in the threads test were these copies, not the store. Part of #5909.
 - The dev page no longer shows "The dev server stopped. Waiting for it to come back." while the server is up: the reload stream is held open for a while before it answers, so the browser reported it as down. The page now asks the server before it shows the message. Part of #6015.
 - A route file whose `pub component` has no content (a page you have only just created) no longer stops the build with a false E060 "the if branch is empty" in `main.salam`; the route shows an empty page.
 - The on demand route browser test allows the cached trailing slash redirect, so the UI gate passes again.
@@ -293,6 +297,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- A type that implements `db.Rows` needs a `Failed(): bool` method (return `false` when the rows cannot fail midway). Part of #5902.
 - Programs that built with 0.7.6 can stop with E345 now, when the pieces of a `str.Split` or other owned elements are never freed. A common case is a word count that puts the pieces of a split into a `HashMap`. The program still has the leak it had before, and there are three ways to build it again: free the elements when nothing uses them any more (`words.FreeAll()`), write `@leak "reason"` before a function that keeps them on purpose, or build with `--ownership=warn`, which reports W344 instead. The next two entries have the details.
 - `hw.gpio`, `hw.uart`, `hw.i2c`, `hw.spi` and the new `hw.pwm` drive the real pins and buses on ARM and RISC-V Linux boards; before, every Linux program used the simulator. On a board with a GPIO chip a missing bus is an error that says how to turn it on. `SALAM_HW_SIM=1` or `board.UseSimulator()` brings the simulator back, and x86 machines still start with it (#5717, #5728, #5735).
 - `str.CharAt(s, i)` counts characters, like the `CharAt` method. It took a byte position before, which cut Persian letters in half. Code that walks bytes should read the bytes directly (#5641).

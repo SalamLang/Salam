@@ -117,6 +117,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The on demand route browser test allows the cached trailing slash redirect, so the UI gate passes again.
+
 - A lambda that only reads its argument is no longer reported as E259 when the same name is handed to another function and also called directly with the same container. Part of #5391.
 - `lang` and `dir` written in a route component now set `<html lang dir>` of that page in a server render, in a prerendered page and after a client navigation (and go back to the page values on the next route). They were accepted and dropped. Part of #5938.
 - `salam lsp` analyses a file of an API project with the whole project around it, so types, functions and includes from other folders are no longer reported as unknown (#5891)

@@ -3,6 +3,7 @@ static jclass transfer_cls;
 static jmethodID transfer_supported_mid;
 static jmethodID transfer_can_pause_mid;
 static jmethodID transfer_download_mid;
+static jmethodID transfer_upload_mid;
 static jmethodID transfer_pause_mid;
 static jmethodID transfer_resume_mid;
 static jmethodID transfer_cancel_mid;
@@ -25,6 +26,8 @@ static JNIEnv *transfer_env(int *attached)
             transfer_can_pause_mid = (*env)->GetStaticMethodID(env, cls, "canPause", "()Z");
             transfer_download_mid = (*env)->GetStaticMethodID(
                 env, cls, "download", "(" TRANSFER_STR TRANSFER_STR TRANSFER_STR TRANSFER_STR "ZZ)" TRANSFER_STR);
+            transfer_upload_mid = (*env)->GetStaticMethodID(
+                env, cls, "upload", "(" TRANSFER_STR TRANSFER_STR TRANSFER_STR TRANSFER_STR TRANSFER_STR "ZZ)" TRANSFER_STR);
             transfer_pause_mid = (*env)->GetStaticMethodID(env, cls, "pause", "(" TRANSFER_STR ")Z");
             transfer_resume_mid = (*env)->GetStaticMethodID(env, cls, "resume", "(" TRANSFER_STR ")Z");
             transfer_cancel_mid = (*env)->GetStaticMethodID(env, cls, "cancel", "(" TRANSFER_STR ")Z");
@@ -135,6 +138,37 @@ const char *salam_host_transfer_download(const char *url, const char *path, cons
     (*env)->DeleteLocalRef(env, jp);
     (*env)->DeleteLocalRef(env, jh);
     (*env)->DeleteLocalRef(env, jt);
+    salam_jni_done(attached);
+    return r;
+}
+
+const char *salam_host_transfer_upload(const char *path, const char *url, const char *headers, const char *title,
+                                       const char *method, int wifi, int charging)
+{
+    static char *copy;
+    int attached;
+    free(copy);
+    copy = NULL;
+    JNIEnv *env = transfer_env(&attached);
+    if (env == NULL) {
+        return "";
+    }
+    jstring jp = salam_jni_str(env, path != NULL ? path : "");
+    jstring ju = jp != NULL ? salam_jni_str(env, url != NULL ? url : "") : NULL;
+    jstring jh = ju != NULL ? salam_jni_str(env, headers != NULL ? headers : "") : NULL;
+    jstring jt = jh != NULL ? salam_jni_str(env, title != NULL ? title : "") : NULL;
+    jstring jm = jt != NULL ? salam_jni_str(env, method != NULL ? method : "") : NULL;
+    jstring s = NULL;
+    if (jm != NULL) {
+        s = (jstring)(*env)->CallStaticObjectMethod(env, transfer_cls, transfer_upload_mid, jp, ju, jh, jt, jm,
+                                                    wifi ? JNI_TRUE : JNI_FALSE, charging ? JNI_TRUE : JNI_FALSE);
+    }
+    const char *r = transfer_keep(env, s, &copy);
+    (*env)->DeleteLocalRef(env, jp);
+    (*env)->DeleteLocalRef(env, ju);
+    (*env)->DeleteLocalRef(env, jh);
+    (*env)->DeleteLocalRef(env, jt);
+    (*env)->DeleteLocalRef(env, jm);
     salam_jni_done(attached);
     return r;
 }

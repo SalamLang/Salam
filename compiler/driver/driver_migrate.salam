@@ -27,6 +27,11 @@ include src "../source.salam"
 include lo "../sal_layout/sal_layout.salam"
 
 const K_MIG_TARGET := "SALAM_MIGRATE_TARGET"
+const MIG_STARTED_TABLE := "schema_migrations_started"
+const K_MIG_PORT := "SALAM_MIGRATE_PORT"
+const K_MIG_USER := "SALAM_MIGRATE_USER"
+const K_MIG_PASS := "SALAM_MIGRATE_PASS"
+const K_MIG_DB := "SALAM_MIGRATE_DB"
 
 struct MigStep:
     pub version: int = 0
@@ -176,10 +181,91 @@ func mig_shown(url: str): str:
     ret str.Substr(url, 0, colon + 1) + "***" + str.Substr(url, at_i, url.Len() - at_i)
 end
 
+func mig_hex(c: int): int:
+    if c >= 48 and c <= 57:
+        ret c - 48
+    else c >= 97 and c <= 102:
+        ret c - 87
+    else c >= 65 and c <= 70:
+        ret c - 55
+    end
+    ret -1
+end
+
+func mig_unescape(s: str): str:
+    mut b := str.NewBuilder()
+    mut i := 0
+    until i < s.Len():
+        c := byte_at(s, i)
+        if c == 37 and i + 2 < s.Len() and mig_hex(byte_at(s, i + 1)) >= 0 and mig_hex(byte_at(s, i + 2)) >= 0:
+            str.BufAppendChar(b, mig_hex(byte_at(s, i + 1)) * 16 + mig_hex(byte_at(s, i + 2)))
+            i += 3
+        else:
+            str.BufAppendChar(b, c)
+            i++
+        end
+    end
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret out
+end
+
+func mig_my_parts(url: str, host &: str, port &: str, user &: str, pass &: str, dbname &: str):
+    start := str.IndexOf(url, "://") + 3
+    mut rest := str.Substr(url, start, url.Len() - start)
+    q := str.IndexOf(rest, "?")
+    if q >= 0:
+        rest = str.Substr(rest, 0, q)
+    end
+    mut auth := rest.Copy()
+    mut path := ""
+    slash := str.IndexOf(rest, "/")
+    if slash >= 0:
+        auth = str.Substr(rest, 0, slash)
+        path = str.Substr(rest, slash + 1, rest.Len() - slash - 1)
+    end
+    mut hostport := auth.Copy()
+    mut at_i := -1
+    repeat auth.Len() in i:
+        if byte_at(auth, i) == 64:
+            at_i = i
+        end
+    end
+    if at_i >= 0:
+        info := str.Substr(auth, 0, at_i)
+        hostport = str.Substr(auth, at_i + 1, auth.Len() - at_i - 1)
+        colon := str.IndexOf(info, ":")
+        if colon >= 0:
+            user = mig_unescape(str.Substr(info, 0, colon))
+            pass = mig_unescape(str.Substr(info, colon + 1, info.Len() - colon - 1))
+        else:
+            user = mig_unescape(info)
+        end
+    end
+    pc := str.IndexOf(hostport, ":")
+    if pc >= 0:
+        host = str.Substr(hostport, 0, pc)
+        port = str.Substr(hostport, pc + 1, hostport.Len() - pc - 1)
+    else:
+        host = hostport.Copy()
+    end
+    if host.Len() == 0:
+        host = "127.0.0.1"
+    end
+    if port.Len() == 0:
+        port = "3306"
+    end
+    dbname = mig_unescape(path)
+end
+
 func mig_kind(url: str, dir: str, target &: str): str:
     if str.StartsWith(url, "postgres://") or str.StartsWith(url, "postgresql://"):
         target = url
         ret "postgres"
+    end
+    if str.StartsWith(url, "mysql://") or str.StartsWith(url, "mariadb://"):
+        target = url
+        ret "mysql"
     end
     mut skip := -1
     if str.StartsWith(url, "sqlite://"):
@@ -199,19 +285,26 @@ func mig_kind(url: str, dir: str, target &: str): str:
 end
 
 func mig_program(kind: str, action: str, steps: Vector<MigStep>): str:
-    mut t := "import db\nimport db." + kind + "\nimport os\nimport str\n\nfunc main:\n"
-    t += "    d := " + kind + ".Open(os.Env(" + mig_q(K_MIG_TARGET) + "))\n"
+    mut t := "import db\nimport db." + kind + "\nimport os\nimport str\n" + (str.Equals(kind, "mysql") ? "import conv\n" : "") + "\nfunc main:\n"
+    if str.Equals(kind, "mysql"):
+        t += "    d := mysql.Open(os.Env(" + mig_q(K_MIG_TARGET) + "), os.Env(" + mig_q(K_MIG_USER) + "), os.Env("
+        t += mig_q(K_MIG_PASS) + "), os.Env(" + mig_q(K_MIG_DB) + "), conv.ParseIntOr(os.Env(" + mig_q(K_MIG_PORT)
+        t += "), 3306) as int)\n"
+    else:
+        t += "    d := " + kind + ".Open(os.Env(" + mig_q(K_MIG_TARGET) + "))\n"
+    end
     t += "    if not " + kind + ".Ok(d):\n        println \"O\"\n        ret 2\n    end\n"
     t += "    c := " + kind + ".Conn(d)\n    mut m := db.NewMigrator()\n"
     each s in steps:
         t += "    db.AddMigration(m, " + str.FromInt(s.version as i64) + ", " + mig_q(s.name) + ", " + mig_q(s.up)
         t += ", " + mig_q(s.down) + ")\n"
     end
-    t += str.Equals(action, "status") ? "    rc := 0\n" : "    mut rc := 0\n"
+    t += "    mut rc := 0\n"
     if str.Equals(action, "status"):
         t += "    repeat m.items.Len() in i:\n"
         t += "        mark := db.IsApplied(m, c, m.items.Get(i).version) ? \"A \" : \"P \"\n"
         t += "        println mark + str.FromInt(i as i64)\n    end\n"
+        t += "    if db.StartedVersion(m, c) > 0:\n        println \"H \" + str.FromInt(db.StartedVersion(m, c) as i64)\n        rc = 1\n    end\n"
     else str.Equals(action, "up"):
         t += "    repeat m.items.Len() in i:\n        step := m.items.Get(i)\n"
         t += "        if rc == 0 and not db.IsApplied(m, c, step.version):\n"
@@ -219,8 +312,11 @@ func mig_program(kind: str, action: str, steps: Vector<MigStep>): str:
         t += "                println \"S \" + str.FromInt(i as i64)\n            else:\n"
         t += "                mut one := db.NewMigrator()\n"
         t += "                db.AddMigration(one, step.version, step.name, step.up, step.down)\n"
-        t += "                if db.MigrateUp(one, c) == 1:\n                    println \"R \" + str.FromInt(i as i64)\n"
-        t += "                else:\n                    println \"E \" + str.FromInt(i as i64) + \" \" + c.Error()\n"
+        t += "                ran := db.MigrateUp(one, c)\n"
+        t += "                warn := str.Replace(db.MigrationWarning(), \"\\n\", \" \")\n"
+        t += "                if warn != \"\":\n                    println \"W \" + str.FromInt(i as i64) + \" \" + warn\n                end\n"
+        t += "                if ran == 1:\n                    println \"R \" + str.FromInt(i as i64)\n"
+        t += "                else:\n                    println \"E \" + str.FromInt(i as i64) + \" \" + str.Replace(db.MigrationError(), \"\\n\", \" \")\n"
         t += "                    rc = 1\n                end\n                db.FreeMigrator(one)\n            end\n        end\n    end\n"
     else:
         t += "    at := db.SchemaVersion(m, c)\n    mut idx := -1\n"
@@ -228,7 +324,7 @@ func mig_program(kind: str, action: str, steps: Vector<MigStep>): str:
         t += "    if at == 0:\n        println \"N\"\n    else idx < 0:\n        println \"M \" + str.FromInt(at as i64)\n        rc = 1\n"
         t += "    else m.items.Get(idx).down == \"\":\n        println \"X \" + str.FromInt(idx as i64)\n        rc = 1\n"
         t += "    else db.Rollback(m, c):\n        println \"U \" + str.FromInt(idx as i64)\n"
-        t += "    else:\n        println \"E \" + str.FromInt(idx as i64) + \" \" + c.Error()\n        rc = 1\n    end\n"
+        t += "    else:\n        println \"E \" + str.FromInt(idx as i64) + \" \" + str.Replace(db.MigrationError(), \"\\n\", \" \")\n        rc = 1\n    end\n"
     end
     t += "    db.FreeMigrator(m)\n    " + kind + ".Close(d)\n    ret rc\nend\n"
     ret t
@@ -267,6 +363,19 @@ func mig_report(action: str, out: str, steps: Vector<MigStep>, shown_url: str): 
             println co.Format1(i18.Tr("ran %s"), co.ArgStr(label))
         else str.Equals(tag, "S"):
             println co.Format1(i18.Tr("skipped %s: its number is below the last applied step"), co.ArgStr(label))
+        else str.Equals(tag, "W"):
+            sp := str.IndexFrom(line, " ", 2)
+            println co.Format1(
+                i18.Tr("salam migrate: warning: %s"),
+                co.ArgStr(sp < 0 ? "" : str.Substr(line, sp + 1, line.Len() - sp - 1))
+            )
+        else str.Equals(tag, "H"):
+            started := str.Substr(line, 2, line.Len() - 2)
+            rc = mig_err(co.Format2(
+                i18.Tr("salam migrate: migration %s was started and did not finish; check the database by hand, then delete its row from %s"),
+                co.ArgStr(started),
+                co.ArgStr(MIG_STARTED_TABLE)
+            ))
         else str.Equals(tag, "U"):
             println co.Format1(i18.Tr("undone %s"), co.ArgStr(label))
         else str.Equals(tag, "N"):
@@ -328,7 +437,7 @@ pub func Migrate(opt &: Dr): int:
     kind := mig_kind(url, dir, target)
     if kind.Len() == 0:
         ret mig_err(co.Format1(
-            i18.Tr("salam migrate: '%s' is not a database address salam migrate knows; use sqlite:FILE or postgres://..."),
+            i18.Tr("salam migrate: '%s' is not a database address salam migrate knows; use sqlite:FILE, postgres://... or mysql://..."),
             co.ArgStr(mig_shown(url))
         ))
     end
@@ -356,7 +465,21 @@ pub func Migrate(opt &: Dr): int:
     end
     built := child.exe_path.Len() > 0 ? child.exe_path : exe
     mut cmd := process.NewCommand(built)
-    cmd.Env(K_MIG_TARGET, target)
+    if str.Equals(kind, "mysql"):
+        mut my_host := ""
+        mut my_port := ""
+        mut my_user := ""
+        mut my_pass := ""
+        mut my_db := ""
+        mig_my_parts(target, my_host, my_port, my_user, my_pass, my_db)
+        cmd.Env(K_MIG_TARGET, my_host)
+        cmd.Env(K_MIG_PORT, my_port)
+        cmd.Env(K_MIG_USER, my_user)
+        cmd.Env(K_MIG_PASS, my_pass)
+        cmd.Env(K_MIG_DB, my_db)
+    else:
+        cmd.Env(K_MIG_TARGET, target)
+    end
     r := process.RunCommand(cmd, "", -1)
     cmd.Free()
     _rm := os.Remove(built)

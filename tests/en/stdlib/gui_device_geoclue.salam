@@ -1,0 +1,377 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import gui.device
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import env
+    import str
+    import mem
+    import os
+    import os.dbus
+    import thread
+    import time
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func socket(domain: int, kind: int, protocol: int): int
+        func bind(fd: int, addr: void*, size: u32): int
+        func listen(fd: int, backlog: int): int
+        func accept(fd: int, addr: void*, size: void*): int
+        func close(fd: int): int
+        func read(fd: int, buf: void*, n: u64): i64
+        func write(fd: int, buf: void*, n: u64): i64
+    end
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    const client := "/org/freedesktop/GeoClue2/Client/7"
+    const stranger := "/org/freedesktop/GeoClue2/Client/9"
+end
+
+mut passed := 0
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    mut listener := -1
+    mut deny := false
+    mut starts := 0
+    mut stops := 0
+    mut fixes := 0
+    mut strangers := 0
+    mut level := -1
+    mut distance := -1
+    mut seconds := -1
+    mut named := false
+    mut heard := 0
+end
+
+func check(name: str, ok: bool):
+    if ok:
+        passed++
+    else:
+        println "FAIL", name
+    end
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    func read_bytes(fd: int, n: int, out &: Vector<u8>): bool:
+        buf := mem.MustAllocateZeroed(1 as u64) as u8*
+        defer mem.Free(buf as void*)
+        repeat n:
+            if read(fd, buf as void*, 1 as u64) != 1:
+                ret false
+            end
+            out.Push(buf[0])
+        end
+        ret true
+    end
+
+    func read_line(fd: int): bool:
+        mut line := Vector {} as Vector<u8>
+        defer line.Free()
+        until read_bytes(fd, 1, line):
+            if line.Get(line.Len() - 1) == (10 as u8):
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func send(fd: int, m &: dbus.Message):
+        m.serial = 9 as u32
+        try:
+            data := try dbus.EncodeMessage(m)
+            defer data.Free()
+            n := data.Len()
+            buf := mem.MustAllocateZeroed(n as u64) as u8*
+            defer mem.Free(buf as void*)
+            repeat n in i:
+                buf[i] = data.Get(i)
+            end
+            _n := write(fd, buf as void*, n as u64)
+        catch e:
+            println "FAIL encode", e.message
+        end
+        dbus.FreeMessage(m)
+    end
+
+    func word(v: Vector<u8>, at: int): int:
+        a := v.Get(at) as int
+        b := v.Get(at + 1) as int
+        ret a + b * 256
+    end
+
+    func moved(fd: int, origin: str, place: str):
+        mut signal := dbus.NewSignal(origin, "org.freedesktop.GeoClue2.Client", "LocationUpdated")
+        signal.body.Push(dbus.ObjectPath("/"))
+        signal.body.Push(dbus.ObjectPath(place))
+        send(fd, signal)
+    end
+
+    func put(d &: dbus.Value, key: str, v: dbus.Value):
+        d.Put(dbus.String(key), dbus.Variant(v))
+    end
+
+    func position(path: str): dbus.Value:
+        mut d := dbus.Dict("s", "v")
+        if path.EndsWith("/Location/1"):
+            put(d, "Latitude", dbus.Double(35.6892))
+            put(d, "Longitude", dbus.Double(51.389))
+            put(d, "Accuracy", dbus.Double(25.0))
+            put(d, "Altitude", dbus.Double(-1.7976931348623157e308))
+            put(d, "Speed", dbus.Double(-1.0))
+            put(d, "Heading", dbus.Double(-1.0))
+            put(d, "Timestamp", dbus.StructOf([dbus.Uint64(1766000000 as u64), dbus.Uint64(123456 as u64)]))
+        else path.EndsWith("/Location/2"):
+            put(d, "Latitude", dbus.Double(200.0))
+            put(d, "Longitude", dbus.Double(51.4))
+        else:
+            put(d, "Latitude", dbus.Double(35.7))
+            put(d, "Longitude", dbus.Double(51.4))
+            put(d, "Accuracy", dbus.Double(8.0))
+            put(d, "Altitude", dbus.Double(1200.5))
+            put(d, "Speed", dbus.Double(3.5))
+            put(d, "Heading", dbus.Double(90.0))
+            put(d, "Timestamp", dbus.StructOf([dbus.Uint64(1766000010 as u64), dbus.Uint64(0 as u64)]))
+            put(d, "Description", dbus.String("wifi"))
+        end
+        ret d
+    end
+
+    func remember(m: dbus.Message):
+        try:
+            name := try (try m.Arg(1)).Str()
+            mut v := try m.Arg(2)
+            if v.Kind() == "v":
+                v = try v.Inner()
+            end
+            if name == "DesktopId":
+                named = (try v.Str()) != ""
+            else name == "RequestedAccuracyLevel":
+                level = (try v.Int()) as int
+            else name == "DistanceThreshold":
+                distance = (try v.Int()) as int
+            else name == "TimeThreshold":
+                seconds = (try v.Int()) as int
+            end
+        catch e:
+            println "FAIL set", e.message
+        end
+    end
+
+    func answer(fd: int, m: dbus.Message):
+        mut reply := dbus.Message { kind = dbus.MessageKind.MethodReturn, reply_serial = m.serial }
+        mut started := false
+        switch m.member:
+            "Hello":
+                reply.body.Push(dbus.String(":1.7"))
+                break
+            end
+            "ListNames":
+                mut names := Vector {} as Vector<str>
+                names.Push("org.freedesktop.DBus")
+                reply.body.Push(dbus.StringArray(names))
+                names.Free()
+                break
+            end
+            "ListActivatableNames":
+                mut names := Vector {} as Vector<str>
+                names.Push("org.freedesktop.GeoClue2")
+                reply.body.Push(dbus.StringArray(names))
+                names.Free()
+                break
+            end
+            "GetClient":
+                reply.body.Push(dbus.ObjectPath(client))
+                break
+            end
+            "Set":
+                remember(m)
+                break
+            end
+            "Start":
+                starts++
+                if deny:
+                    reply.kind = dbus.MessageKind.ErrorReply
+                    reply.error_name = str.Clone("org.freedesktop.DBus.Error.AccessDenied")
+                    reply.body.Push(dbus.String("not allowed"))
+                else:
+                    started = true
+                end
+                break
+            end
+            "Stop":
+                stops++
+                break
+            end
+            "GetAll":
+                if m.path.StartsWith(stranger):
+                    strangers++
+                end
+                reply.body.Push(position(m.path))
+                break
+            end
+        end
+        send(fd, reply)
+        if started:
+            moved(fd, stranger, stranger + "/Location/1")
+            fixes++
+            if fixes > 1:
+                moved(fd, client, client + "/Location/2")
+                moved(fd, client, client + "/Location/" + (fixes + 1))
+            else:
+                moved(fd, client, client + "/Location/1")
+            end
+        end
+    end
+
+    func serve():
+        fd := accept(listener, null, null)
+        if fd < 0 or not read_line(fd):
+            ret
+        end
+        _n := write(fd, "OK 1234\r\n" as void*, 9 as u64)
+        mut going := read_line(fd)
+        until going:
+            mut data := Vector {} as Vector<u8>
+            going = read_bytes(fd, 16, data)
+            if going:
+                fields := word(data, 12)
+                going = read_bytes(fd, (fields + 7) / 8 * 8 + word(data, 4), data)
+            end
+            if going:
+                try:
+                    mut m := try dbus.DecodeMessage(data)
+                    answer(fd, m)
+                    dbus.FreeMessage(m)
+                catch e:
+                    println "FAIL decode", e.message
+                end
+            end
+            data.Free()
+        end
+        close(fd)
+    end
+
+    func start_bus(): thread.Thread:
+        name := "salam-geoclue-" + os.Pid()
+        addr := mem.MustAllocateZeroed(110 as u64) as u8*
+        defer mem.Free(addr as void*)
+        addr[0] = 1 as u8
+        repeat name.Len() in i:
+            addr[3 + i] = name[i] as u8
+        end
+        listener = socket(1, 1, 0)
+        check("bind", bind(listener, addr as void*, (3 + name.Len()) as u32) == 0)
+        check("listen", listen(listener, 1) == 0)
+        _s := env.Set("DBUS_SYSTEM_BUS_ADDRESS", "unix:abstract=" + name)
+        ret thread.New(spawn(serve))
+    end
+
+    func settle(busy: func () bool):
+        mut turns := 0
+        until turns < 300 and busy():
+            time.Sleep(10)
+            if device.WatchReady():
+                device.Notify()
+            end
+            turns++
+        end
+    end
+
+    func nobody():
+        _s := env.Set("DBUS_SYSTEM_BUS_ADDRESS", "unix:abstract=salam-geoclue-none-" + os.Pid())
+        check("no bus permission", device.CheckPermission(device.Permission.Location) == device.PermissionState.Denied)
+        check("no bus watch", not device.CanWatchLocation())
+        check("no bus request", not device.RequestLocation())
+        check("no bus failed", device.LocationStatus() == device.LocationState.Failed)
+        check("no bus watch start", not device.WatchLocation(device.LocationAccuracy.High, 0.0, 0))
+        check("no bus watch failed", device.WatchStatus() == device.LocationState.Failed)
+    end
+
+    func once():
+        check("permission", device.CheckPermission(device.Permission.Location) == device.PermissionState.Granted)
+        check("can watch", device.CanWatchLocation())
+        check("request", device.RequestLocation())
+        check("pending", device.LocationStatus() == device.LocationState.Pending)
+        settle((): ret device.LocationStatus() == device.LocationState.Pending end)
+        check("ready", device.LocationStatus() == device.LocationState.Ready)
+        fix := device.LastLocation()
+        check("latitude", fix.latitude == 35.6892 and fix.longitude == 51.389)
+        check("accuracy", fix.accuracy == 25.0)
+        check("unknown altitude", fix.altitude == 0.0 and fix.altitude_accuracy == -1.0)
+        check("unknown speed", fix.speed == -1.0 and fix.bearing == -1.0)
+        check("time", fix.timestamp == (1766000000123 as i64))
+        check("provider", fix.provider == "geoclue")
+        check("named", named)
+        check("exact", level == 8 and distance == 0 and seconds == 0)
+        check("stopped after one", stops == 1 and starts == 1)
+        check("stranger ignored", strangers == 0)
+    end
+
+    func watching():
+        device.OnLocation((_l: device.Location): heard++ end)
+        check("watch", device.WatchLocation(device.LocationAccuracy.Balanced, 10.5, 2500))
+        check("watch pending", device.WatchStatus() == device.LocationState.Pending)
+        check("watching", device.IsWatching())
+        check("settings", level == 6 and distance == 10 and seconds == 2)
+        settle((): ret device.WatchedLocation().latitude != 35.7 end)
+        check("watch ready", device.WatchStatus() == device.LocationState.Ready)
+        fix := device.WatchedLocation()
+        check("watched", fix.latitude == 35.7 and fix.accuracy == 8.0 and fix.altitude == 1200.5)
+        check("moving", fix.speed == 3.5 and fix.bearing == 90.0 and fix.timestamp == (1766000010000 as i64))
+        check("heard", heard >= 1)
+        check("bad fix dropped", device.LastLocation().latitude == 35.7)
+        check("request while watching", device.RequestLocation())
+        check("answered at once", device.LocationStatus() == device.LocationState.Ready)
+        check("still running", stops == 1)
+        check("stop", device.StopWatch())
+        check("idle", device.WatchStatus() == device.LocationState.Idle and not device.IsWatching())
+        check("stopped", stops == 2)
+        check("stop twice", not device.StopWatch())
+    end
+
+    func refused():
+        deny = true
+        check("denied request", device.RequestLocation())
+        settle((): ret device.LocationStatus() == device.LocationState.Pending end)
+        check("denied", device.LocationStatus() == device.LocationState.Failed)
+        check("denied watch", device.WatchLocation(device.LocationAccuracy.Low, 0.0, 0))
+        check("low", level == 4)
+        settle((): ret device.WatchStatus() == device.LocationState.Pending end)
+        check("watch denied", device.WatchStatus() == device.LocationState.Failed and not device.IsWatching())
+        deny = false
+        check("again", device.RequestLocation())
+        settle((): ret device.LocationStatus() == device.LocationState.Pending end)
+        check("again ready", device.LocationStatus() == device.LocationState.Ready)
+        check("exact again", level == 8)
+        check("stranger never read", strangers == 0)
+    end
+end
+
+func main:
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        nobody()
+        _t := start_bus()
+        once()
+        watching()
+        refused()
+        close(listener)
+        check("failures", passed == 48)
+    end
+    check("other systems", device.LocationState.Idle != device.LocationState.Ready)
+    println passed > 0 ? "geoclue ok" : "nothing ran"
+end

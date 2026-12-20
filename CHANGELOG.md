@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.mysql` has `ExecArgs` and `QueryArgs` (on `Database`, `Txn` and as package functions) for MySQL and MariaDB. They take a `sql.Args` and send the values apart from the SQL text, as `?`, with the binary protocol (prepare, execute, close on every call), so a value never becomes part of the statement. Checked against MariaDB 11.8 and MySQL 8.4. The shared `db.Connection` and `db.Tx` interfaces do not have them yet. Part of #5900.
 - The layout style lesson lists which CSS at-rules have a typed form and says that `@supports`, `@layer`, `@property`, `@page`, `@counter-style`, `@scope` and `@container` go in a `style` element; a page test for each language pins that they reach the style sheet. Part of #901, #871, #864, #852, #778, #708.
 - `docs/GENERATED_FILES.md` lists every file and folder the compiler writes (program, `.salam-build`, web output, `dist`, `build/<platform>`, `salam.lock`, package and sysroot caches) and how to move or remove each. Fixes #1171.
 - `api.CallFrom(method, path, body, lang, headers, peer)` runs a test call with the address the caller seems to come from, so `Client()` and limits per address can be tested; `http.LocalPeer(h, addr)` sets it on a local request. Part of #5886.

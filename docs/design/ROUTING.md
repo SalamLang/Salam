@@ -157,8 +157,14 @@ the setting.
 A page server (`web = "ssr"`) reads `public/_headers` when it starts. Each line is `Name: value`; empty lines
 and lines that start with `#` are skipped. These headers are added to every page, static file and 404
 answer (HSTS, a Content-Security-Policy, `X-Frame-Options`, `Referrer-Policy` and so on). The file itself is
-never served. `Server` and `X-Powered-By` name only `Salam`, without the version. A `[web.headers]` table
-in `salam.toml` and a per route override are not there yet.
+never served. `Server` and `X-Powered-By` name only `Salam`, without the version.
+
+The `[web.headers]` table of `salam.toml` adds more, one `Name = "value"` per header, and `security = "strict"`
+in `[web]` adds `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+`Referrer-Policy: strict-origin-when-cross-origin` and `Content-Security-Policy: frame-ancestors 'none'`.
+The build writes them into `_headers` of the output next to the lines of `public/_headers`. A name that
+`public/_headers` already has wins over the table, and a name in the table wins over the preset, so a project
+can loosen one line of the preset. A per route override and dropping `Server` completely are not there yet.
 
 ## Asset names of a page server
 

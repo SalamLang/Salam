@@ -15,6 +15,8 @@ package db
 
 import sync
 
+const _OPEN_NEW := -2
+
 @en "NO_LEASE"
 @fa "بدون اجاره"
 pub const NO_LEASE := -1
@@ -37,6 +39,21 @@ pub struct Pool:
     @en "ready"
     @fa "آماده"
     pub ready: sync.CondVar
+    @en "last"
+    @fa "آخرین استفاده"
+    pub last: Vector<i64>
+    @en "openers"
+    @fa "بازکننده‌ها"
+    pub openers: Vector<func () dyn Connection>
+    @en "opening"
+    @fa "در حال باز شدن"
+    pub opening: int = 0
+    @en "check"
+    @fa "بررسی"
+    pub check: i64 = -1
+    @en "rollback"
+    @fa "بازگردانی"
+    pub rollback: bool = false
 end
 
 func _TakeFree(p &: Pool): int:
@@ -51,12 +68,89 @@ func _TakeFree(p &: Pool): int:
     ret NO_LEASE
 end
 
+func _TakeOrReserve(p &: Pool): int:
+    i := _TakeFree(p)
+    if i != NO_LEASE:
+        ret i
+    end
+    if p.openers.Len() > 0 and (p.limit <= 0 or p.conns.Len() + p.opening < p.limit):
+        p.opening++
+        ret _OPEN_NEW
+    end
+    ret NO_LEASE
+end
+
+func _OpenNew(p &: Pool): int:
+    open := p.openers.Get(0)
+    c := open()
+    sync.Lock(p.lock)
+    p.opening--
+    if not c.Ok():
+        c.Close()
+        sync.Signal(p.ready)
+        sync.Unlock(p.lock)
+        ret NO_LEASE
+    end
+    p.conns.Push(c)
+    p.taken.Push(1)
+    p.last.Push(sync.NowMs())
+    lease := p.conns.Len() - 1
+    sync.Unlock(p.lock)
+    ret lease
+end
+
+func _Vet(p &: Pool, lease: int): int:
+    if p.check < 0:
+        ret lease
+    end
+    sync.Lock(p.lock)
+    idle := sync.NowMs() - p.last.Get(lease)
+    current := p.conns.Get(lease)
+    sync.Unlock(p.lock)
+    if idle < p.check:
+        ret lease
+    end
+    if current.Ping():
+        ret lease
+    end
+    if p.openers.Len() == 0:
+        ret lease
+    end
+    open := p.openers.Get(0)
+    fresh := open()
+    sync.Lock(p.lock)
+    if not fresh.Ok():
+        fresh.Close()
+        p.taken.Set(lease, 0)
+        sync.Signal(p.ready)
+        sync.Unlock(p.lock)
+        ret NO_LEASE
+    end
+    old := p.conns.Get(lease)
+    p.conns.Set(lease, fresh)
+    sync.Unlock(p.lock)
+    old.Close()
+    ret lease
+end
+
+func _Finish(p &: Pool, lease: int): int:
+    if lease == _OPEN_NEW:
+        ret _OpenNew(p)
+    end
+    if lease >= 0:
+        ret _Vet(p, lease)
+    end
+    ret lease
+end
+
 @en "NewPool"
 @fa "استخر جدید"
 pub func NewPool(limit: int): Pool:
     ret Pool {
         conns = Vector {} as Vector<dyn Connection>
         taken = Vector {} as Vector<int>
+        last = Vector {} as Vector<i64>
+        openers = Vector {} as Vector<func () dyn Connection>
         limit = limit
         lock = sync.NewMutex()
         ready = sync.NewCondVar()
@@ -67,24 +161,45 @@ end
 @fa "افزودن"
 pub func Add(p &: Pool, c: dyn Connection): bool:
     sync.Lock(p.lock)
-    if p.limit > 0 and p.conns.Len() >= p.limit:
+    if p.limit > 0 and p.conns.Len() + p.opening >= p.limit:
         sync.Unlock(p.lock)
         ret false
     end
     p.conns.Push(c)
     p.taken.Push(0)
+    p.last.Push(sync.NowMs())
     sync.Signal(p.ready)
     sync.Unlock(p.lock)
     ret true
+end
+
+@en "NewPoolOpen"
+@fa "استخر باز کننده"
+pub func NewPoolOpen(limit: int, open: func () dyn Connection): Pool:
+    mut p := NewPool(limit)
+    p.openers.Push(open)
+    ret p
+end
+
+@en "SetIdleCheck"
+@fa "تنظیم بررسی بیکاری"
+pub func SetIdleCheck(p &: Pool, ms: int):
+    p.check = ms as i64
+end
+
+@en "SetRollbackOnRelease"
+@fa "تنظیم بازگردانی هنگام رهاکردن"
+pub func SetRollbackOnRelease(p &: Pool, enabled: bool):
+    p.rollback = enabled
 end
 
 @en "Acquire"
 @fa "گرفتن"
 pub func Acquire(p &: Pool): int:
     sync.Lock(p.lock)
-    lease := _TakeFree(p)
+    lease := _TakeOrReserve(p)
     sync.Unlock(p.lock)
-    ret lease
+    ret _Finish(p, lease)
 end
 
 @en "AcquireTimeout"
@@ -92,17 +207,17 @@ end
 pub func AcquireTimeout(p &: Pool, ms: int): int:
     deadline := sync.NowMs() + (ms as i64)
     sync.Lock(p.lock)
-    mut lease := _TakeFree(p)
+    mut lease := _TakeOrReserve(p)
     until lease == NO_LEASE:
         left := deadline - sync.NowMs()
         if left <= 0:
             break
         end
         sync.WaitCondTimeout(p.ready, p.lock, left)
-        lease = _TakeFree(p)
+        lease = _TakeOrReserve(p)
     end
     sync.Unlock(p.lock)
-    ret lease
+    ret _Finish(p, lease)
 end
 
 @en "Leased"
@@ -121,8 +236,18 @@ pub func Release(p &: Pool, lease: int):
     if lease < 0 or lease >= p.taken.Len():
         ret
     end
+    if p.rollback:
+        sync.Lock(p.lock)
+        held := p.conns.Get(lease)
+        sync.Unlock(p.lock)
+        kind := held.Kind()
+        if kind == "mysql" or kind == "postgres" or kind == "sqlite":
+            held.Exec("ROLLBACK")
+        end
+    end
     sync.Lock(p.lock)
     p.taken.Set(lease, 0)
+    p.last.Set(lease, sync.NowMs())
     sync.Signal(p.ready)
     sync.Unlock(p.lock)
 end
@@ -160,6 +285,7 @@ pub func DropDead(p &: Pool): int:
             p.conns.Get(i).Close()
             _dropped := p.conns.RemoveAt(i)
             _flag := p.taken.RemoveAt(i)
+            _stamp := p.last.RemoveAt(i)
             removed++
         else:
             i++
@@ -180,6 +306,7 @@ pub func CloseAll(p &: Pool):
     end
     p.conns.Clear()
     p.taken.Clear()
+    p.last.Clear()
     sync.Unlock(p.lock)
 end
 
@@ -189,6 +316,8 @@ pub func Free(p &: Pool):
     CloseAll(p)
     p.conns.Free()
     p.taken.Free()
+    p.last.Free()
+    p.openers.Free()
     sync.Destroy(p.lock)
     sync.DestroyCondVar(p.ready)
 end

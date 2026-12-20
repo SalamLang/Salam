@@ -57,6 +57,8 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     mut named := false
     mut heard := 0
     mut slow := false
+    mut deny_stop := false
+    mut closed := 0
 end
 
 func check(name: str, ok: bool):
@@ -219,6 +221,11 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             end
             "Stop":
                 stops++
+                if deny_stop:
+                    reply.kind = dbus.MessageKind.ErrorReply
+                    reply.error_name = str.Clone("org.freedesktop.DBus.Error.Failed")
+                    reply.body.Push(dbus.String("cannot stop"))
+                end
                 break
             end
             "GetAll":
@@ -243,10 +250,21 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     end
 
     func serve():
-        fd := accept(listener, null, null)
-        if fd < 0 or not read_line(fd):
-            ret
+        mut open := true
+        until open:
+            fd := accept(listener, null, null)
+            if fd < 0:
+                open = false
+            else read_line(fd):
+                talk(fd)
+                closed++
+            else:
+                close(fd)
+            end
         end
+    end
+
+    func talk(fd: int):
         _n := write(fd, "OK 1234\r\n" as void*, 9 as u64)
         mut going := read_line(fd)
         until going:
@@ -369,6 +387,28 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         check("exact again", level == 8)
         check("stranger never read", strangers == 0)
     end
+
+    func stopping():
+        check("watch again", device.WatchLocation(device.LocationAccuracy.High, 0.0, 0))
+        settle((): ret device.WatchStatus() == device.LocationState.Pending end)
+        check("watch again ready", device.WatchStatus() == device.LocationState.Ready)
+        deny_stop = true
+        check("replace", device.WatchLocation(device.LocationAccuracy.Low, 0.0, 0))
+        settle((): ret device.WatchStatus() == device.LocationState.Pending end)
+        check("replace failed", device.WatchStatus() == device.LocationState.Failed)
+        settle((): ret closed < 1 end)
+        check("closed after replace", closed == 1)
+        deny_stop = false
+        check("watch third", device.WatchLocation(device.LocationAccuracy.High, 0.0, 0))
+        settle((): ret device.WatchStatus() == device.LocationState.Pending end)
+        check("third ready", device.WatchStatus() == device.LocationState.Ready)
+        deny_stop = true
+        check("stop failing", device.StopWatch())
+        check("idle anyway", device.WatchStatus() == device.LocationState.Idle)
+        settle((): ret closed < 2 end)
+        check("closed after stop", closed == 2)
+        deny_stop = false
+    end
 end
 
 func main:
@@ -378,8 +418,9 @@ func main:
         once()
         watching()
         refused()
+        stopping()
         close(listener)
-        check("failures", passed == 49)
+        check("failures", passed == 59)
     end
     check("other systems", device.LocationState.Idle != device.LocationState.Ready)
     println passed > 0 ? "geoclue ok" : "nothing ran"

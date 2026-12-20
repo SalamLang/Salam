@@ -517550,7 +517550,21 @@ b.phase = _REFUSED
 b.asking = false
 b.renew_at = -1
 c.bonds.Set(at, b)
+where := _find_grant(c, b.host)
+mut g := c.grants.Get(where)
+if g.phase == _WAIT and not g.asking and not _is_binding(c, b.host):
+g.phase = _REFUSED
+c.grants.Set(where, g)
+end
 _tell(c, EventKind.Refused, b.host, b.port, code)
+end
+func _is_binding(c: Core, host: str): bool:
+each b in c.bonds:
+if b.asking and b.host == host:
+ret true
+end
+end
+ret false
 end
 func _number(m: stun.Message, kind: int): i64:
 value := try m.Number(kind) catch 0 as u64
@@ -517639,7 +517653,7 @@ func _log_in(c &: Core, m: stun.Message): bool:
 if not _is_plain(m.Bytes(stun.NONCE)):
 ret false
 end
-if _is_plain(m.Bytes(stun.REALM)):
+if c.key.Len() == 0 and _is_plain(m.Bytes(stun.REALM)):
 _drop(c.realm)
 c.realm = m.Text(stun.REALM)
 c.key.Free()
@@ -517724,15 +517738,18 @@ kind = EventKind.Data, peer = stun.Address { host = host, port = port }, data = 
 }
 )
 end
+func _hears(c: Core, host: str): bool:
+at := c.step == _READY ? _find_grant(c, host) : -1
+ret at >= 0 and c.grants.Get(at).phase != _REFUSED
+end
 func _on_relayed(c &: Core, m: stun.Message):
 if not m.Has(_PAYLOAD) or _has_strange(m):
 ret
 end
 from := try m.GetAddress(_PEER_ADDRESS) catch stun.Address {}
-at := from.host.Len() > 0 ? _find_grant(c, from.host) : -1
-if at >= 0 and c.grants.Get(at).phase != _REFUSED:
+if _hears(c, from.host):
 mut data := m.Bytes(_PAYLOAD).Copy()
-_keep_data(c, c.grants.Get(at).host, from.port, data)
+_keep_data(c, c.grants.Get(_find_grant(c, from.host)).host, from.port, data)
 end
 _drop_address(from)
 end
@@ -517743,7 +517760,7 @@ end
 if d.Get(0) >= (64 as u8):
 at := _get16(d, 0) - _FIRST_CHANNEL
 n := _get16(d, 2)
-if at < c.bonds.Len() and n <= d.Len() - 4:
+if at < c.bonds.Len() and n <= d.Len() - 4 and _hears(c, c.bonds.Get(at).host):
 b := c.bonds.Get(at)
 mut data := _part_of(d, 4, n)
 _keep_data(c, b.host, b.port, data)
@@ -517840,6 +517857,9 @@ none.Free()
 end
 _queue(c, packet, now)
 end
+func _renewal(asking: bool, at: i64): i64:
+ret asking ? -1 as i64 : at
+end
 func _due(at: i64, now: i64): bool:
 ret at >= (0 as i64) and now >= at
 end
@@ -517867,7 +517887,7 @@ _ask(c, _REFRESH, 0, 0, now)
 end
 repeat c.grants.Len() in i:
 mut g := c.grants.Get(i)
-if _due(g.renew_at, now) and not g.asking:
+if _due(_renewal(g.asking, g.renew_at), now):
 g.renew_at = -1
 g.asking = true
 c.grants.Set(i, g)
@@ -517876,7 +517896,7 @@ end
 end
 repeat c.bonds.Len() in i:
 mut b := c.bonds.Get(i)
-if _due(b.renew_at, now) and not b.asking:
+if _due(_renewal(b.asking, b.renew_at), now):
 b.renew_at = -1
 b.asking = true
 c.bonds.Set(i, b)
@@ -517931,10 +517951,10 @@ ret at
 end
 at = _sooner(at, c.renew_at)
 each g in c.grants:
-at = _sooner(at, g.renew_at)
+at = _sooner(at, _renewal(g.asking, g.renew_at))
 end
 each b in c.bonds:
-at = _sooner(at, b.renew_at)
+at = _sooner(at, _renewal(b.asking, b.renew_at))
 end
 ret c.set.stream ? at : _sooner(at, c.sent_at + (_QUIET as i64))
 end
@@ -518255,11 +518275,14 @@ k = c.bonds.Len()
 c.bonds.Push(Bond { host = g.host, port = peer.port, number = _FIRST_CHANNEL + k })
 end
 mut b := c.bonds.Get(k)
-if b.phase != _UP and not b.asking:
+if b.phase != _UP or g.phase != _UP:
+asked := b.asking
 b.phase = _WAIT
 b.asking = true
 c.bonds.Set(k, b)
+if not asked:
 _ask(c, _BIND, k, 0, now)
+end
 end
 this._core = c
 end

@@ -69,6 +69,7 @@ orientation and category come from `[app]`.
 | `display`          | `standalone` (the default), `fullscreen`, `minimal-ui` or `browser`           |
 | `shortcuts`        | a table of names and paths for the menu of the icon                           |
 | `share_target`     | the path that receives a shared `title`, `text` and `url` as query parameters |
+| `share_files`      | the file types to receive as well, such as `["image/*", ".pdf"]`              |
 | `precache`         | more files or folders of the output to save for offline use                   |
 | `offline`          | a path to show when a page that was not saved is opened offline               |
 
@@ -78,6 +79,12 @@ from a working server. Without one, or when the server takes over 5 seconds,
 the saved copy is shown. A new build is saved in the background and used once
 all tabs are closed, or at once through `web.pwa`. Server functions and other
 requests are never saved. The development server never installs a worker.
+
+A page that uses `device.launcher` reads shares and shortcuts through it, and it
+cleans the address afterwards. `share_files` needs that package: the service
+worker then takes the files and hands them to the page, and nothing of a share
+reaches the server. `shortcuts` and `share_target` must be paths of the app;
+the build leaves out anything else with a warning.
 
 To stop, write `pwa = false` and publish: `sw.js` then removes itself and the
 saved files from each browser that visits. Keep it published for some months.

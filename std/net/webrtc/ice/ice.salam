@@ -1,0 +1,406 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "net/webrtc/ice"
+@fa "آیس"
+package ice
+
+import net.webrtc.sdp
+
+const _MAX_CANDIDATES := 32
+const _MAX_PAIRS := 100
+const _MAX_OUT := 256
+const _MAX_PAYLOADS := 192
+const _MAX_PROBES := 8
+const _ID_SIZE := 12
+const _MAX_IN := 256
+const _MAX_DATAGRAM := 65507
+const _PACE := 50
+const _WAIT_FIRST := 500
+const _WAIT_MOST := 2000
+const _TRIES := 7
+const _HOLD := 1000
+const _CONSENT_DEAD := 30000
+const _ROLE_CONFLICT := 487
+const _CONSENT_REFUSED := 403
+
+const _KIND_HOST := 0
+const _KIND_REFLEXIVE := 1
+const _KIND_PEER := 2
+const _KIND_RELAY := 3
+
+const _WAITING := 0
+const _SENT := 1
+const _GOOD := 2
+const _BAD := 3
+
+@en "State"
+@fa "حالت"
+pub enum State:
+    @en "New"
+    @fa "نو"
+    New
+    @en "Checking"
+    @fa "در‌حال‌بررسی"
+    Checking
+    @en "Connected"
+    @fa "برقرار"
+    Connected
+    @en "Failed"
+    @fa "ناکام"
+    Failed
+end
+
+@en "Datagram"
+@fa "داده‌گرام"
+pub struct Datagram:
+    @en "local"
+    @fa "سوکت خودی"
+    pub local: int = -1
+    @en "host"
+    @fa "میزبان"
+    pub host: str = ""
+    @en "port"
+    @fa "درگاه"
+    pub port: int = 0
+    @en "data"
+    @fa "داده"
+    pub data: Vector<u8> = Vector {}
+    pub _payload: bool = false
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        this.data.Free()
+        if this.port > 0:
+            _drop_text(this.host)
+        end
+        this.host = ""
+        this.port = 0
+    end
+end
+
+struct Place:
+    pub kind: int = 0
+    pub host: str = ""
+    pub port: int = 0
+    pub priority: i64 = 0
+    pub foundation: str = ""
+    pub base: int = -1
+end
+
+struct Pair:
+    pub local: int = 0
+    pub remote: int = 0
+    pub state: int = 0
+    pub low: i64 = 0
+    pub high: i64 = 0
+    pub tip: bool = false
+    pub id: Vector<u8> = Vector {}
+    pub wire: Vector<u8> = Vector {}
+    pub sent_at: i64 = 0
+    pub wait: i64 = 0
+    pub tries: int = 0
+    pub nominated: bool = false
+    pub asked: bool = false
+    pub led: bool = false
+    pub hot: bool = false
+end
+
+struct Core:
+    pub leads: bool = false
+    pub tiebreak: u64 = 0 as u64
+    pub name: str = ""
+    pub secret: str = ""
+    pub peer_name: str = ""
+    pub peer_secret: str = ""
+    pub locals: Vector<Place> = Vector {}
+    pub remotes: Vector<Place> = Vector {}
+    pub pairs: Vector<Pair> = Vector {}
+    pub put_off: Vector<int> = Vector {}
+    pub out: Vector<Datagram> = Vector {}
+    pub inbox: Vector<Datagram> = Vector {}
+    pub status: State = State.New
+    pub reason: str = ""
+    pub chosen: int = -1
+    pub sealed: bool = false
+    pub last_sent: i64 = -1000
+    pub good_at: i64 = -1
+    pub gathering: bool = false
+    pub gather_from: int = 0
+    pub gather_host: str = ""
+    pub gather_port: int = 0
+    pub gather_id: Vector<u8> = Vector {}
+    pub gather_wire: Vector<u8> = Vector {}
+    pub gather_at: i64 = 0
+    pub gather_wait: i64 = 0
+    pub gather_tries: int = 0
+    pub probes: Vector<u8> = Vector {}
+    pub probe_times: Vector<i64> = Vector {}
+    pub consent_next: i64 = 0
+    pub consent_ok: i64 = 0
+    pub open: bool = false
+    pub path_local: int = -1
+    pub path_host: str = ""
+    pub path_port: int = 0
+end
+
+@en "Agent"
+@fa "کارگزار"
+pub struct Agent:
+    pub _core: Core = Core {}
+
+    @en "Ufrag"
+    @fa "نام کاربری"
+    pub func Ufrag(): str:
+        ret this._core.name
+    end
+
+    @en "Password"
+    @fa "گذرواژه"
+    pub func Password(): str:
+        ret this._core.secret
+    end
+
+    @en "Controlling"
+    @fa "کنترل کننده است"
+    pub func Controlling(): bool:
+        ret this._core.leads
+    end
+
+    @en "Status"
+    @fa "وضعیت"
+    pub func Status(): State:
+        ret this._core.status
+    end
+
+    @en "Reason"
+    @fa "علت خطا"
+    pub func Reason(): str:
+        ret this._core.reason
+    end
+
+    @en "AddSocket"
+    @fa "افزودن سوکت"
+    pub func AddSocket(host: str, port: int): int throw:
+        mut c := this._core
+        at := _add_local(c, host, port, _KIND_HOST, -1)
+        this._core = c
+        if at < 0:
+            throw _refusal(at)
+        end
+        ret at
+    end
+
+    @en "SetPeer"
+    @fa "تنظیم همتا"
+    pub func SetPeer(ufrag: str, password: str) throw:
+        if ufrag.Len() < 4 or ufrag.Len() > 256 or password.Len() < 22 or password.Len() > 256:
+            throw Error.New(
+                ErrorKind.InvalidArgument,
+                "an ICE name has 4 to 256 bytes and a password 22 to 256"
+            )
+        end
+        mut c := this._core
+        c.peer_name = _swap(c.peer_name, ufrag)
+        c.peer_secret = _swap(c.peer_secret, password)
+        this._core = c
+    end
+
+    @en "AddRemote"
+    @fa "افزودن نامزد همتا"
+    pub func AddRemote(candidate: sdp.Candidate): bool throw:
+        if candidate.component != 1 or not _is_udp(candidate.protocol):
+            ret false
+        end
+        if not _is_ip(candidate.host):
+            ret false
+        end
+        mut c := this._core
+        at := _add_remote(
+            c, candidate.host, candidate.port, _kind_of(candidate.kind), candidate.priority as i64
+        )
+        this._core = c
+        if at < 0:
+            throw _refusal(at)
+        end
+        ret true
+    end
+
+    @en "EndRemote"
+    @fa "نامزد دیگری نمی آید"
+    pub func EndRemote():
+        this._core.sealed = true
+    end
+
+    @en "Gather"
+    @fa "گردآوری"
+    pub func Gather(local: int, host: str, port: int, now: i64) throw:
+        mut c := this._core
+        if c.status == State.Failed:
+            throw Error.New(ErrorKind.Unavailable, "the agent has failed, restart it first")
+        end
+        if not _is_socket(c, local):
+            throw Error.New(ErrorKind.OutOfRange, "there is no local socket with that number")
+        end
+        if not _is_ip(host) or port < 1 or port > 65535:
+            throw Error.New(
+                ErrorKind.InvalidArgument, "a STUN server needs an IP address and a port"
+            )
+        end
+        ok := _gather(c, local, host, port, now)
+        this._core = c
+        if not ok:
+            throw Error.New(ErrorKind.Internal, "could not build the STUN request")
+        end
+    end
+
+    @en "Gathering"
+    @fa "در حال گردآوری"
+    pub func Gathering(): bool:
+        ret this._core.gathering
+    end
+
+    @en "LocalCount"
+    @fa "شمار نامزدهای خودی"
+    pub func LocalCount(): int:
+        ret this._core.locals.Len()
+    end
+
+    @en "Local"
+    @fa "نامزد خودی"
+    pub func Local(at: int): sdp.Candidate throw:
+        c := this._core
+        if at < 0 or at >= c.locals.Len():
+            throw Error.New(ErrorKind.OutOfRange, "there is no local candidate with that number")
+        end
+        ret _local_candidate(c, at)
+    end
+
+    @en "Feed"
+    @fa "دریافت"
+    pub func Feed(local: int, host: str, port: int, data: Vector<u8>, now: i64):
+        mut c := this._core
+        _feed(c, local, host, port, data, now)
+        this._core = c
+    end
+
+    @en "Tick"
+    @fa "رسیدگی به زمان"
+    pub func Tick(now: i64):
+        mut c := this._core
+        _tick(c, now)
+        this._core = c
+    end
+
+    @en "Deadline"
+    @fa "مهلت"
+    pub func Deadline(): i64:
+        ret _deadline(this._core)
+    end
+
+    @en "Poll"
+    @fa "برداشت"
+    pub func Poll(): Datagram:
+        mut c := this._core
+        if c.out.Len() == 0:
+            ret Datagram {}
+        end
+        out := c.out.RemoveAt(0)
+        this._core = c
+        ret out
+    end
+
+    @en "Send"
+    @fa "فرستادن"
+    pub func Send(data: Vector<u8>) throw:
+        mut c := this._core
+        if not c.open:
+            throw Error.New(ErrorKind.Unavailable, "no path to the other side is open")
+        end
+        if data.Len() < 1 or data.Len() > _MAX_DATAGRAM:
+            throw Error.New(ErrorKind.OutOfRange, "a datagram must hold 1 to 65507 bytes")
+        end
+        if c.out.Len() >= _MAX_PAYLOADS:
+            throw Error.New(
+                ErrorKind.Unavailable, "the queue is full, send what Poll returns first"
+            )
+        end
+        _queue(c, c.path_local, c.path_host, c.path_port, data)
+        mut last := c.out.Get(c.out.Len() - 1)
+        last._payload = true
+        c.out.Set(c.out.Len() - 1, last)
+        this._core = c
+    end
+
+    @en "Read"
+    @fa "خواندن"
+    pub func Read(): Vector<u8>:
+        mut c := this._core
+        if c.inbox.Len() == 0:
+            ret Vector {}
+        end
+        one := c.inbox.RemoveAt(0)
+        this._core = c
+        ret one.data
+    end
+
+    @en "SelectedLocal"
+    @fa "سوکت برگزیده"
+    pub func SelectedLocal(): int:
+        c := this._core
+        ret c.open ? c.path_local : -1
+    end
+
+    @en "SelectedHost"
+    @fa "میزبان برگزیده"
+    pub func SelectedHost(): str:
+        c := this._core
+        ret c.open ? c.path_host : ""
+    end
+
+    @en "SelectedPort"
+    @fa "درگاه برگزیده"
+    pub func SelectedPort(): int:
+        c := this._core
+        ret c.open ? c.path_port : 0
+    end
+
+    @en "Restart"
+    @fa "شروع دوباره"
+    pub func Restart():
+        mut c := this._core
+        _restart(c)
+        this._core = c
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        mut c := this._core
+        _free_core(c)
+        this._core = Core {}
+    end
+end
+
+@en "NewAgent"
+@fa "کارگزار تازه"
+pub func NewAgent(controlling: bool): Agent:
+    mut a := Agent {}
+    mut c := a._core
+    c.leads = controlling
+    c.tiebreak = _random_number()
+    _new_names(c)
+    a._core = c
+    ret a
+end

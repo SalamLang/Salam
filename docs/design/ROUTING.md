@@ -208,6 +208,34 @@ time and are not listed. It also writes a `robots.txt` that allows everything an
 `sitemap.xml` or `robots.txt` that is in `public/` (not written by salam) is never replaced. Hash routes
 have no pages and get no sitemap.
 
+## Content-Security-Policy
+
+By default a handler (`click = ...`) is written as an inline attribute such as `onclick="__sl_ev_1()"`, which a
+policy without `'unsafe-inline'` blocks. `csp = "strict"` in the `[web]` table of `salam.toml` writes it as
+`data-salam-on-click="__sl_ev_1()"` instead (the key of a table of handlers in the page script) and the script
+runs it from one `document` listener per event type. The HTML then has no inline handler attribute, also
+in server rendered pages and in parts the script renders later. Handlers of a component used more than once
+keep their own state: the server adds `data-salam-at` with the instance numbers.
+
+With `csp = "strict"` these headers are enough for a page that uses no inline script or style of its own:
+
+```toml
+[web.headers]
+Content-Security-Policy = "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'"
+```
+
+What the output needs, and the limits:
+
+- `script-src 'self'` for `index.js` (`web = "ssr"` and `"static"` write it as a file). A build with
+  `--inline` puts the script and the style in the HTML itself and needs a nonce or a hash: a strict policy
+  does not fit it.
+- `style-src 'self'` for `index.css`. The test page (a state value shown in a paragraph) needs nothing
+  more; a `style` attribute written by hand in HTML is not covered.
+- The state block `<script type="application/json" id="__salam">` is data, not code, and needs nothing.
+- The offline page of a PWA still has one inline `onclick` (reload button) and is not covered.
+- A handler written as a text (`click = "alert(1)"`) is run from the table too, so it needs no `unsafe-inline`
+  either, but it still needs `script-src` to allow the script file.
+
 ## Diagnostics
 
 | code | kind | message |
@@ -420,6 +448,36 @@ that address, once. Builds without `--ssr` keep every route in the script.
 
 Each such route still costs a few hundred bytes of script for its pattern,
 title and hash.
+
+## Pages that need no script
+
+`static_pages = true` in the `[web]` table of `salam.toml` lets a `--ssr` build leave `index.js` and the
+hydration state block (`<script type="application/json" id="__salam">`) out of a route that needs neither.
+It is off by default, because every link of such a page is then a normal navigation: a full load of the next
+page, with no client router, no kept scroll position and no page cache. The build writes the page without
+the two tags into the route's `index.html`, and lists its pattern in `public/.noscript`. The generated server
+answers a listed pattern with that file; every other request is drawn as before.
+
+The proof is a chain of checks, and any doubt keeps the script:
+
+- the whole build: history routes, no PWA, no `<script` in the page or the head, no script of the design
+  system or the theme (the generated layout script is empty), no hook (`mount`, window and key events), no
+  `window.__salam_store`, and page code that does not reach the DOM through `salam_js`, `document.` or
+  `innerHTML`;
+- the route: its pattern has no parameter, neither it nor a layout has a `page.Guard`, and it is plain markup
+  (the rule of the section above). Its pre-rendered page must have every region marked by `salam-page`, so a
+  frame outside `Outlet` that has state, a computed text or anything drawn again on its own keeps the script
+  of all routes;
+- the final page: no `on...=` attribute (a handler, even one without state, is in the script), no `data-salam`
+  or `data-key` attribute, no `contenteditable`, `javascript:`, `<template>` or `<iframe>`, and exactly one
+  script tag (the bundle) next to at most one empty state block;
+- the server: it also needs a 200 status and no server func call while drawing the page.
+
+`_404`, the shell, parameter routes and `prerender` paths are never listed. The router marks the link of the
+current page with `aria-current="page"` when the script runs; the build writes the same attribute into the
+page for each link whose address is the route. A matching link inside a region would change the hash that
+other pages check, so such a page keeps its script. The markers `<!--salam:N-->` and `<!--salam-page:...-->`
+stay, because the client router of another page fetches this file and takes the content between them.
 
 ## Decisions
 

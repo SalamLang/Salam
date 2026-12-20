@@ -48,6 +48,8 @@ end
 
 const _SHELL_FILE := ".shell.html"
 
+const _NOSCRIPT_FILE := ".noscript"
+
 const _STATE_OPEN := "<script type=\"application/json\" id=\"__salam\">"
 
 const _PG_STYLE_CAP := 512
@@ -61,6 +63,10 @@ mut _pg_owner := 0 as i64
 mut _pg_start := 0 as i64
 
 mut _pg_shell := ""
+
+mut _pg_ns_pat := Vector {} as Vector<str>
+
+mut _pg_ns_doc := Vector {} as Vector<str>
 
 mut _pg_base := ""
 
@@ -818,6 +824,50 @@ func _pg_run(render: i64):
     end
 end
 
+func _pg_ns_load(dir: str):
+    list := filepath.Join(dir, _NOSCRIPT_FILE)
+    if not os.Exists(list):
+        mem.Free(list as void*)
+        ret
+    end
+    text := fs.ReadText(list)
+    mem.Free(list as void*)
+    lines := str.Split(text, "\n")
+    each line in lines:
+        pat := str.Trim(line)
+        if pat.Len() == 0 or not str.StartsWith(pat, "/"):
+            mem.Free(pat as void*)
+            continue
+        end
+        rel := pat.Substr(1, pat.Len() - 1)
+        folder := filepath.Join(dir, rel)
+        file := filepath.Join(folder, "index.html")
+        if os.Exists(file) and not os.IsDir(file):
+            _pg_ns_pat.Push(pat)
+            _pg_ns_doc.Push(fs.ReadText(file))
+        else:
+            mem.Free(pat as void*)
+        end
+        mem.Free(rel as void*)
+        mem.Free(folder as void*)
+        mem.Free(file as void*)
+    end
+    mem.Free(text as void*)
+    each dead in lines:
+        mem.Free(dead as void*)
+    end
+    lines.Free()
+end
+
+func _pg_ns_find(pattern: str): int:
+    repeat _pg_ns_pat.Len() in i:
+        if _pg_ns_pat.Get(i) == pattern:
+            ret i
+        end
+    end
+    ret -1
+end
+
 @en "PageInit"
 @fa "آماده سازی صفحه"
 pub func PageInit(dir: str, base: str): bool:
@@ -828,6 +878,7 @@ pub func PageInit(dir: str, base: str): bool:
     end
     _pg_shell = fs.ReadText(shell)
     mem.Free(shell as void*)
+    _pg_ns_load(dir)
     if str.EndsWith(base, "/"):
         _pg_base = base.Substr(0, base.Len() - 1)
     else:
@@ -1355,6 +1406,20 @@ pub func PageRespond(c: i64, path: str, pattern: str, doc: str, calls: str):
     mut status := 200
     if pattern == "" or pattern == "*": status = 404 end
     status = _pg_status(doc, status)
+    if status == 200 and (calls.Len() == 0 or calls == "{}"):
+        k := _pg_ns_find(pattern)
+        if k >= 0:
+            fixed := _pg_ns_doc.Get(k)
+            if devreload.Enabled():
+                shown := devreload.Inject(fixed)
+                ssr.Respond(c, 200, shown, "")
+                mem.Free(shown as void*)
+            else:
+                ssr.Respond(c, 200, fixed, "")
+            end
+            ret
+        end
+    end
     mut cj := calls
     if cj.Len() == 0 or not json.Valid(cj): cj = "{}" end
     pj := _pg_json_text(path)

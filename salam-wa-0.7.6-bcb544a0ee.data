@@ -93717,6 +93717,11 @@ end
 pub func Next(): bool:
 ret this.rows.Next()
 end
+@en "Failed"
+@fa "ناموفق"
+pub func Failed(): bool:
+ret this.rows.Failed()
+end
 @en "ColumnCount"
 @fa "تعداد ستون"
 pub func ColumnCount(): int:
@@ -93912,6 +93917,11 @@ this.pos++
 _free_texts(this.cells)
 this.cells = json.Items(this.rows.Get(this.pos))
 ret true
+end
+@en "Failed"
+@fa "ناموفق"
+pub func Failed(): bool:
+ret false
 end
 @en "RowCount"
 @fa "تعداد ردیف"
@@ -94999,6 +95009,9 @@ func Ok(): bool
 @en "Next"
 @fa "بعدی"
 func Next(): bool
+@en "Failed"
+@fa "ناموفق"
+func Failed(): bool
 @en "ColumnCount"
 @fa "تعداد ستون"
 func ColumnCount(): int
@@ -95139,6 +95152,17 @@ pub func FreshTx(t: dyn Tx): dyn Tx:
 mut data := null as void*
 _mark(_tx_parts(t, data))
 ret t
+end
+@en "FreeRows"
+@fa "آزادکردن سطرها"
+pub func FreeRows(r: dyn Rows):
+r.Close()
+_release(r)
+end
+@en "FreeTx"
+@fa "آزادکردن تراکنش"
+pub func FreeTx(t: dyn Tx):
+_release(t)
 end
 @en "QueryInt"
 @fa "پرسمان عدد"
@@ -97529,6 +97553,7 @@ import encoding.json
 struct _SqlState:
 pub client: void* = null
 pub ok: bool = false
+pub failed: bool = false
 pub err: str = ""
 pub names: Vector<str> = Vector {}
 pub types: Vector<str> = Vector {}
@@ -97564,12 +97589,20 @@ s := _sq(this.handle)
 if not s[0].ok: ret false end
 if s[0].pos >= s[0].rows.Len():
 if s[0].cursor.Len() == 0: ret false end
-if not _sql_page(s): ret false end
+if not _sql_page(s):
+s[0].failed = true
+ret false
+end
 if s[0].rows.Len() == 0: ret false end
 end
 s[0].cells = json.Items(s[0].rows.Get(s[0].pos))
 s[0].pos++
 ret true
+end
+@en "Failed"
+@fa "ناموفق"
+pub func Failed(): bool:
+ret this.handle != null and _sq(this.handle)[0].failed
 end
 @en "ColumnCount"
 @fa "تعداد ستون"
@@ -102092,6 +102125,7 @@ func mysql_ping(conn: void*): int
 func mysql_select_db(conn: void*, db: str): int
 func mysql_set_character_set(conn: void*, csname: str): int
 func mysql_query(conn: void*, stmt: str): int
+func mysql_query_args(conn: void*, stmt: str, count: int, values: void*, nulls: void*): int
 func mysql_store_result(conn: void*): void*
 func mysql_free_result(result: void*)
 func mysql_fetch_row(result: void*): void*
@@ -102131,6 +102165,11 @@ end
 func _my_close(conn: void*):
 mysql_close(conn)
 end
+func _my_set_timeout(conn: void*, ms: int):
+if conn == null or ms < 0:
+ret
+end
+end
 func _my_ping(conn: void*): int:
 ret mysql_ping(conn)
 end
@@ -102142,6 +102181,41 @@ ret mysql_set_character_set(conn, csname)
 end
 func _my_query(conn: void*, stmt: str): int:
 ret mysql_query(conn, stmt)
+end
+func _my_query_args(conn: void*, query: str, a: sql.Args): int:
+n := a.kinds.Len()
+vals := mem.AllocateZeroed(((n + 1) * 8) as u64)
+flags := mem.AllocateZeroed((n + 1) as u64)
+vp := vals as str*
+fp := flags as u8*
+mut texts := Vector {} as Vector<str>
+repeat n in i:
+kind := a.kinds.Get(i)
+if kind == 0:
+fp[i] = 1 as u8
+vp[i] = ""
+else kind == 1:
+t := str.FromInt(a.ints.Get(i))
+texts.Push(t)
+vp[i] = t
+else kind == 2:
+t := str.FromFloat(a.floats.Get(i))
+texts.Push(t)
+vp[i] = t
+else kind == 4:
+vp[i] = a.bools.Get(i) ? "1" : "0"
+else:
+vp[i] = a.texts.Get(i)
+end
+end
+rc := mysql_query_args(conn, query, n, vals, flags)
+each t in texts:
+mem.Free(t as void*)
+end
+texts.Free()
+mem.Free(vals)
+mem.Free(flags)
+ret rc
 end
 func _my_store_result(conn: void*): void*:
 ret mysql_store_result(conn)
@@ -102336,6 +102410,15 @@ v = v * 256 + (_rd(p, at + (i as i64)) as i64)
 i--
 end
 ret v
+end
+func _rd_le64(p: void*, at: i64): i64:
+mut v := 0 as u64
+mut i := 7
+until i >= 0:
+v = (v << 8) | ((_rd(p, at + (i as i64)) as u64))
+i--
+end
+ret v as i64
 end
 func _rd_lenenc(p: void*, at &: i64): i64:
 b := _rd(p, at)
@@ -102849,7 +102932,195 @@ end
 r[0].rows.Free()
 mem.Free(res)
 end
-func _my_read_result(c: _MyConn*, keep: bool): int:
+func _bin_pad(sb &: str.StringBuilder, v: i64, width: int):
+d := str.FromInt(v)
+mut z := d.Len()
+until z < width:
+str.BufAppend(sb, "0")
+z++
+end
+str.BufAppend(sb, d)
+mem.Free(d as void*)
+end
+func _bin_float_text(x: f64, single: bool): str:
+if not single:
+ret str.FromFloat(x)
+end
+mut d := 0
+until d <= 12:
+t := conv.FormatFloatPrec(x, d)
+back := conv.ParseFloatOr(t, 0.0)
+if (back as f32) == (x as f32):
+ret t
+end
+mem.Free(t as void*)
+d++
+end
+ret str.FromFloat(x)
+end
+func _bin_temporal(q: void*, at &: i64, t: int, dec: int): str:
+mut sb := str.NewBuilder()
+defer str.BufFree(sb)
+tl := _rd(q, at)
+at++
+if t == 11:
+mut hours := 0 as i64
+mut mi := 0 as i64
+mut se := 0 as i64
+mut us := 0 as i64
+mut neg := false
+if tl >= 8:
+neg = _rd(q, at) != 0
+hours = _rd_le(q, at + 1, 4) * 24 + (_rd(q, at + 5) as i64)
+mi = _rd(q, at + 6) as i64
+se = _rd(q, at + 7) as i64
+end
+if tl >= 12:
+us = _rd_le(q, at + 8, 4)
+end
+at += tl as i64
+if neg:
+str.BufAppend(sb, "-")
+end
+_bin_pad(sb, hours, 2)
+str.BufAppend(sb, ":")
+_bin_pad(sb, mi, 2)
+str.BufAppend(sb, ":")
+_bin_pad(sb, se, 2)
+_bin_frac(sb, us, dec)
+ret str.BufStr(sb)
+end
+mut year := 0 as i64
+mut mo := 0 as i64
+mut dy := 0 as i64
+mut hh := 0 as i64
+mut mi := 0 as i64
+mut se := 0 as i64
+mut us := 0 as i64
+if tl >= 4:
+year = _rd_le(q, at, 2)
+mo = _rd(q, at + 2) as i64
+dy = _rd(q, at + 3) as i64
+end
+if tl >= 7:
+hh = _rd(q, at + 4) as i64
+mi = _rd(q, at + 5) as i64
+se = _rd(q, at + 6) as i64
+end
+if tl >= 11:
+us = _rd_le(q, at + 7, 4)
+end
+at += tl as i64
+_bin_pad(sb, year, 4)
+str.BufAppend(sb, "-")
+_bin_pad(sb, mo, 2)
+str.BufAppend(sb, "-")
+_bin_pad(sb, dy, 2)
+if t != 10:
+str.BufAppend(sb, " ")
+_bin_pad(sb, hh, 2)
+str.BufAppend(sb, ":")
+_bin_pad(sb, mi, 2)
+str.BufAppend(sb, ":")
+_bin_pad(sb, se, 2)
+_bin_frac(sb, us, dec)
+end
+ret str.BufStr(sb)
+end
+func _bin_frac(sb &: str.StringBuilder, us: i64, dec: int):
+if dec <= 0 or dec > 6:
+ret
+end
+full := str.FromInt(us)
+mut z := full.Len()
+mut digits := ""
+mut pad := str.NewBuilder()
+until z < 6:
+str.BufAppend(pad, "0")
+z++
+end
+str.BufAppend(pad, full)
+digits = str.BufStr(pad)
+str.BufFree(pad)
+mem.Free(full as void*)
+str.BufAppend(sb, ".")
+cut := str.SubstrIn(digits, 0, dec)
+str.BufAppend(sb, cut)
+mem.Free(cut as void*)
+mem.Free(digits as void*)
+end
+func _bin_cell(q: void*, at &: i64, t: int, unsigned: bool, dec: int): void*:
+if t == 1 or t == 2 or t == 3 or t == 9 or t == 13:
+mut w := 4
+if t == 1:
+w = 1
+else t == 2 or t == 13:
+w = 2
+end
+mut v := _rd_le(q, at, w)
+at += w as i64
+if not unsigned and t != 13:
+half := 1 << (w * 8 - 1)
+if v >= (half as i64):
+v -= (half as i64) * 2
+end
+end
+ret str.FromInt(v) as void*
+end
+if t == 8:
+v := _rd_le64(q, at)
+at += 8
+if unsigned:
+ret conv.FormatUint(v as u64) as void*
+end
+ret str.FromInt(v) as void*
+end
+if t == 4 or t == 5:
+mut w := 8
+if t == 4:
+w = 4
+end
+buf := mem.AllocateZeroed(8 as u64)
+mem.Copy(buf, (q as i64 + at) as void*, w as u64)
+at += w as i64
+mut x := 0.0
+if t == 4:
+fp := buf as f32*
+x = fp[0] as f64
+else:
+dp := buf as f64*
+x = dp[0]
+end
+mem.Free(buf)
+ret _bin_float_text(x, t == 4) as void*
+end
+if t == 7 or t == 10 or t == 11 or t == 12:
+ret _bin_temporal(q, at, t, dec) as void*
+end
+l := _rd_lenenc(q, at)
+out := _copy_bytes(q, at, l)
+at += l
+ret out
+end
+func _my_binary_row(q: void*, n: i64, nf: int, types: i64*, decs: i64*, cells: i64*):
+mut at := 1 as i64
+bitmap := at
+at += ((nf + 9) / 8) as i64
+repeat nf in j:
+bit := j + 2
+flag := 1 << (bit % 8)
+if (_rd(q, bitmap + ((bit / 8) as i64)) & flag) != 0:
+continue
+end
+if at >= n:
+break
+end
+t := (types[j] & 255) as int
+fl := (types[j] >> 8) as int
+cells[j] = _bin_cell(q, at, t, (fl & 32) != 0, decs[j] as int) as i64
+end
+end
+func _my_read_result(c: _MyConn*, keep: bool, binary: bool): int:
 mut pkt := _out_new()
 defer mem.Free(pkt.p)
 if not _my_read(c, pkt):
@@ -102866,7 +103137,7 @@ if head == 251:
 empty := _out_new()
 _my_send(c, empty)
 mem.Free(empty.p)
-ret _my_read_result(c, keep)
+ret _my_read_result(c, keep, binary)
 end
 if head == 0:
 mut at := 1 as i64
@@ -102886,6 +103157,8 @@ nf := _rd_lenenc(p, at0) as int
 r := _my_res_new(nf)
 names := r[0].names as i64*
 types := r[0].types as i64*
+decs := mem.AllocateZeroed((nf * 8 + 8) as u64) as i64*
+defer mem.Free(decs as void*)
 repeat nf in i:
 if not _my_read(c, pkt):
 _my_free_result(r as void*)
@@ -102905,6 +103178,9 @@ _rd_lenenc(pkt.p, at)
 at += 6
 if at + 3 <= pkt.len:
 types[i] = (_rd(pkt.p, at) as i64) | (_rd_le(pkt.p, at + 1, 2) << 8)
+if at + 3 < pkt.len:
+decs[i] = _rd(pkt.p, at + 3) as i64
+end
 else:
 types[i] = 253
 end
@@ -102934,6 +103210,12 @@ ret -1
 end
 cells := mem.AllocateZeroed((nf * 8 + 8) as u64) as i64*
 mut at := 0 as i64
+if binary:
+_my_binary_row(q, pkt.len, nf, types, decs, cells)
+r[0].rows.Push(cells as i64)
+r[0].nrows++
+continue
+end
 repeat nf in j:
 if _rd(q, at) == 251:
 at++
@@ -102974,17 +103256,174 @@ mem.Free(o.p)
 if not sent:
 ret 1
 end
-mut status := _my_read_result(c, true)
+mut status := _my_read_result(c, true, false)
 if status < 0:
 ret 1
 end
 until (status & _MY_MORE_RESULTS) != 0:
-status = _my_read_result(c, false)
+status = _my_read_result(c, false, false)
 if status < 0:
 ret 1
 end
 end
 ret 0
+end
+func _out_lenenc(o &: _MyOut, v: i64):
+if v < 251:
+_out_byte(o, v as int)
+else v < 65536:
+_out_byte(o, 252)
+_out_le(o, v, 2)
+else v < 16777216:
+_out_byte(o, 253)
+_out_le(o, v, 3)
+else:
+_out_byte(o, 254)
+_out_le(o, v, 8)
+end
+end
+func _my_stmt_skip(c: _MyConn*, count: int, pkt &: _MyOut): bool:
+if count <= 0:
+ret true
+end
+repeat count:
+if not _my_read(c, pkt):
+ret false
+end
+end
+ret _my_read(c, pkt)
+end
+func _my_stmt_close(c: _MyConn*, id: i64):
+c[0].seq = 0
+mut o := _out_new()
+_out_byte(o, 25)
+_out_le(o, id, 4)
+_my_send(c, o)
+mem.Free(o.p)
+end
+func _my_exec_body(c: _MyConn*, id: i64, a: sql.Args): int:
+n := a.kinds.Len()
+c[0].seq = 0
+mut o := _out_new()
+defer mem.Free(o.p)
+_out_byte(o, 23)
+_out_le(o, id, 4)
+_out_byte(o, 0)
+_out_le(o, 1, 4)
+if n > 0:
+nb := (n + 7) / 8
+mut bits := mem.AllocateZeroed((nb + 1) as u64) as u8*
+repeat n in i:
+if a.kinds.Get(i) == 0:
+bits[i / 8] = ((bits[i / 8] as int) | (1 << (i % 8))) as u8
+end
+end
+repeat nb in i:
+_out_byte(o, bits[i] as int)
+end
+mem.Free(bits as void*)
+_out_byte(o, 1)
+repeat n in i:
+kind := a.kinds.Get(i)
+if kind == 0:
+_out_byte(o, 6)
+else kind == 1:
+_out_byte(o, 8)
+else kind == 2:
+_out_byte(o, 5)
+else kind == 4:
+_out_byte(o, 1)
+else:
+_out_byte(o, 253)
+end
+_out_byte(o, 0)
+end
+repeat n in i:
+kind := a.kinds.Get(i)
+if kind == 1:
+v := a.ints.Get(i)
+repeat 8 in k:
+_out_byte(o, ((v >> (k * 8)) & 255) as int)
+end
+else kind == 2:
+buf := mem.AllocateZeroed(8 as u64)
+dp := buf as f64*
+dp[0] = a.floats.Get(i)
+_out_raw(o, buf, 8)
+mem.Free(buf)
+else kind == 3:
+t := a.texts.Get(i)
+_out_lenenc(o, t.Len() as i64)
+_out_str(o, t)
+else kind == 4:
+if a.bools.Get(i):
+_out_byte(o, 1)
+else:
+_out_byte(o, 0)
+end
+end
+end
+end
+if not _my_send(c, o):
+ret 1
+end
+mut status := _my_read_result(c, true, true)
+if status < 0:
+ret 1
+end
+until (status & _MY_MORE_RESULTS) != 0:
+status = _my_read_result(c, false, true)
+if status < 0:
+ret 1
+end
+end
+ret 0
+end
+func _my_query_args(conn: void*, query: str, a: sql.Args): int:
+c := conn as _MyConn*
+_my_free_result(c[0].pending)
+c[0].pending = null
+c[0].errno = 0
+c[0].err = ""
+c[0].field_count = 0
+if not c[0].ok:
+_my_fail(c, _MY_CR_SERVER_LOST, "MySQL server has gone away")
+ret 1
+end
+c[0].seq = 0
+mut o := _out_new()
+_out_byte(o, 22)
+_out_str(o, query)
+sent := _my_send(c, o)
+mem.Free(o.p)
+if not sent:
+ret 1
+end
+mut pkt := _out_new()
+defer mem.Free(pkt.p)
+if not _my_read(c, pkt):
+ret 1
+end
+if _rd(pkt.p, 0) == 255:
+_my_err_packet(c, pkt.p, pkt.len)
+ret 1
+end
+id := _rd_le(pkt.p, 1, 4)
+ncols := _rd_le(pkt.p, 5, 2) as int
+nparams := _rd_le(pkt.p, 7, 2) as int
+if not _my_stmt_skip(c, nparams, pkt) or not _my_stmt_skip(c, ncols, pkt):
+ret 1
+end
+if nparams != a.kinds.Len():
+_my_fail(c, 2034, "Invalid parameter number")
+_my_stmt_close(c, id)
+ret 1
+end
+rc := _my_exec_body(c, id, a)
+if c[0].ok:
+_my_stmt_close(c, id)
+end
+ret rc
 end
 func _my_init(_conn: void*): void*:
 c := mem.AllocateZeroed(size(_MyConn) as u64) as _MyConn*
@@ -103030,6 +103469,12 @@ _my_close_socket(c)
 _my_free_result(c[0].pending)
 mem.Free(c[0].rbuf)
 mem.Free(conn)
+end
+func _my_set_timeout(conn: void*, ms: int):
+c := conn as _MyConn*
+if c[0].ok and c[0].fd >= 0:
+rawsock.SetTimeout(rawsock.FromFd(c[0].fd), ms)
+end
 end
 func _my_ping(conn: void*): int:
 ret _my_command(conn as _MyConn*, 14, "")
@@ -103193,6 +103638,7 @@ import str
 import conv
 import mem
 import db
+import db.sql
 mut _connect_error := ""
 @en "Database"
 @fa "پایگاه داده"
@@ -103213,6 +103659,13 @@ if this.handle == null:
 ret false
 end
 ret _my_ping(this.handle) == 0
+end
+@en "SetTimeout"
+@fa "تنظیم مهلت"
+pub func SetTimeout(ms: int):
+if this.handle != null:
+_my_set_timeout(this.handle, ms)
+end
 end
 @en "Exec"
 @fa "اجرا"
@@ -103236,6 +103689,32 @@ if this.handle == null:
 ret db.FreshRows(Result { handle = null })
 end
 if _my_query(this.handle, sql) != 0:
+ret db.FreshRows(Result { handle = null })
+end
+ret db.FreshRows(Result { handle = _my_store_result(this.handle) })
+end
+@en "ExecArgs"
+@fa "اجرا با مقدارها"
+pub func ExecArgs(query: str, args: sql.Args): int:
+if this.handle == null:
+ret -1
+end
+if _my_query_args(this.handle, query, args) != 0:
+ret -1
+end
+res := _my_store_result(this.handle)
+if res != null:
+_my_free_result(res)
+end
+ret 0
+end
+@en "QueryArgs"
+@fa "پرسمان با مقدارها"
+pub func QueryArgs(query: str, args: sql.Args): dyn db.Rows:
+if this.handle == null:
+ret db.FreshRows(Result { handle = null })
+end
+if _my_query_args(this.handle, query, args) != 0:
 ret db.FreshRows(Result { handle = null })
 end
 ret db.FreshRows(Result { handle = _my_store_result(this.handle) })
@@ -103307,6 +103786,11 @@ ret false
 end
 this.row = _my_fetch_row(this.handle)
 ret this.row != null
+end
+@en "Failed"
+@fa "ناموفق"
+pub func Failed(): bool:
+ret false
 end
 @en "ColumnCount"
 @fa "تعداد ستون"
@@ -103420,6 +103904,18 @@ end
 pub func Query(sql: str): dyn db.Rows:
 d := Database { handle = this.handle }
 ret d.Query(sql)
+end
+@en "ExecArgs"
+@fa "اجرا با مقدارها"
+pub func ExecArgs(query: str, args: sql.Args): int:
+d := Database { handle = this.handle }
+ret d.ExecArgs(query, args)
+end
+@en "QueryArgs"
+@fa "پرسمان با مقدارها"
+pub func QueryArgs(query: str, args: sql.Args): dyn db.Rows:
+d := Database { handle = this.handle }
+ret d.QueryArgs(query, args)
 end
 @en "Commit"
 @fa "ثبت تراکنش"
@@ -103594,6 +104090,11 @@ ret false
 end
 ret _my_ping(db.handle) == 0
 end
+@en "SetTimeout"
+@fa "تنظیم مهلت"
+pub func SetTimeout(db: Database, ms: int):
+db.SetTimeout(ms)
+end
 @en "SelectDB"
 @fa "انتخاب پایگاه داده"
 pub func SelectDB(db: Database, name: str): int:
@@ -103710,6 +104211,14 @@ ret Result { handle = null, row = null }
 end
 res := _my_store_result(db.handle)
 ret Result { handle = res, row = null }
+end
+@en "ExecArgs"
+@fa "اجرا با مقدارها"
+pub func ExecArgs(d: Database, query: str, args: sql.Args): int: ret d.ExecArgs(query, args) end
+@en "QueryArgs"
+@fa "پرسمان با مقدارها"
+pub func QueryArgs(d: Database, query: str, args: sql.Args): dyn db.Rows:
+ret d.QueryArgs(query, args)
 end
 @en "QueryOk"
 @fa "پرسمان معتبر"
@@ -107718,6 +108227,7 @@ struct _OsSqlState:
 pub client: void* = null
 pub endpoint: str = ""
 pub ok: bool = false
+pub failed: bool = false
 pub err: str = ""
 pub names: Vector<str> = Vector {}
 pub types: Vector<str> = Vector {}
@@ -107759,12 +108269,20 @@ s := _os_sq(this.handle)
 if not s[0].ok: ret false end
 if s[0].pos >= s[0].rows.Len():
 if s[0].cursor.Len() == 0: ret false end
-if not _os_sql_page(s): ret false end
+if not _os_sql_page(s):
+s[0].failed = true
+ret false
+end
 if s[0].rows.Len() == 0: ret false end
 end
 s[0].cells = _os_items(s[0].rows.Get(s[0].pos))
 s[0].pos++
 ret true
+end
+@en "Failed"
+@fa "ناموفق"
+pub func Failed(): bool:
+ret this.handle != null and _os_sq(this.handle)[0].failed
 end
 @en "ColumnCount"
 @fa "تعداد ستون"
@@ -108528,6 +109046,7 @@ if o.require_alias: _os_qadd(q, "require_alias", "true") end
 end
 package db
 import sync
+const _OPEN_NEW := -2
 @en "NO_LEASE"
 @fa "بدون اجاره"
 pub const NO_LEASE := -1
@@ -108549,6 +109068,21 @@ pub lock: sync.Mutex
 @en "ready"
 @fa "آماده"
 pub ready: sync.CondVar
+@en "last"
+@fa "آخرین استفاده"
+pub last: Vector<i64>
+@en "openers"
+@fa "بازکننده‌ها"
+pub openers: Vector<func () dyn Connection>
+@en "opening"
+@fa "در حال باز شدن"
+pub opening: int = 0
+@en "check"
+@fa "بررسی"
+pub check: i64 = -1
+@en "rollback"
+@fa "بازگردانی"
+pub rollback: bool = false
 end
 func _TakeFree(p &: Pool): int:
 mut i := 0
@@ -108561,11 +109095,82 @@ i++
 end
 ret NO_LEASE
 end
+func _TakeOrReserve(p &: Pool): int:
+i := _TakeFree(p)
+if i != NO_LEASE:
+ret i
+end
+if p.openers.Len() > 0 and (p.limit <= 0 or p.conns.Len() + p.opening < p.limit):
+p.opening++
+ret _OPEN_NEW
+end
+ret NO_LEASE
+end
+func _OpenNew(p &: Pool): int:
+open := p.openers.Get(0)
+c := open()
+sync.Lock(p.lock)
+p.opening--
+if not c.Ok():
+c.Close()
+sync.Signal(p.ready)
+sync.Unlock(p.lock)
+ret NO_LEASE
+end
+p.conns.Push(c)
+p.taken.Push(1)
+p.last.Push(sync.NowMs())
+lease := p.conns.Len() - 1
+sync.Unlock(p.lock)
+ret lease
+end
+func _Vet(p &: Pool, lease: int): int:
+if p.check < 0:
+ret lease
+end
+sync.Lock(p.lock)
+idle := sync.NowMs() - p.last.Get(lease)
+current := p.conns.Get(lease)
+sync.Unlock(p.lock)
+if idle < p.check:
+ret lease
+end
+if current.Ping():
+ret lease
+end
+if p.openers.Len() == 0:
+ret lease
+end
+open := p.openers.Get(0)
+fresh := open()
+sync.Lock(p.lock)
+if not fresh.Ok():
+fresh.Close()
+p.taken.Set(lease, 0)
+sync.Signal(p.ready)
+sync.Unlock(p.lock)
+ret NO_LEASE
+end
+old := p.conns.Get(lease)
+p.conns.Set(lease, fresh)
+sync.Unlock(p.lock)
+old.Close()
+ret lease
+end
+func _Finish(p &: Pool, lease: int): int:
+if lease == _OPEN_NEW:
+ret _OpenNew(p)
+end
+if lease >= 0:
+ret _Vet(p, lease)
+end
+ret lease
+end
 @en "NewPool"
 @fa "استخر جدید"
 pub func NewPool(limit: int): Pool:
 ret Pool {
-conns = Vector {} as Vector<dyn Connection> taken = Vector {} as Vector<int> limit = limit
+conns = Vector {} as Vector<dyn Connection> taken = Vector {} as Vector<int> last = Vector {} as Vector<i64> openers = Vector {} as Vector<func () dyn Connection> limit = limit
 lock = sync.NewMutex()
 ready = sync.NewCondVar()
 }
@@ -108574,40 +109179,58 @@ end
 @fa "افزودن"
 pub func Add(p &: Pool, c: dyn Connection): bool:
 sync.Lock(p.lock)
-if p.limit > 0 and p.conns.Len() >= p.limit:
+if p.limit > 0 and p.conns.Len() + p.opening >= p.limit:
 sync.Unlock(p.lock)
 ret false
 end
 p.conns.Push(c)
 p.taken.Push(0)
+p.last.Push(sync.NowMs())
 sync.Signal(p.ready)
 sync.Unlock(p.lock)
 ret true
+end
+@en "NewPoolOpen"
+@fa "استخر باز کننده"
+pub func NewPoolOpen(limit: int, open: func () dyn Connection): Pool:
+mut p := NewPool(limit)
+p.openers.Push(open)
+ret p
+end
+@en "SetIdleCheck"
+@fa "تنظیم بررسی بیکاری"
+pub func SetIdleCheck(p &: Pool, ms: int):
+p.check = ms as i64
+end
+@en "SetRollbackOnRelease"
+@fa "تنظیم بازگردانی هنگام رهاکردن"
+pub func SetRollbackOnRelease(p &: Pool, enabled: bool):
+p.rollback = enabled
 end
 @en "Acquire"
 @fa "گرفتن"
 pub func Acquire(p &: Pool): int:
 sync.Lock(p.lock)
-lease := _TakeFree(p)
+lease := _TakeOrReserve(p)
 sync.Unlock(p.lock)
-ret lease
+ret _Finish(p, lease)
 end
 @en "AcquireTimeout"
 @fa "گرفتن با مهلت"
 pub func AcquireTimeout(p &: Pool, ms: int): int:
 deadline := sync.NowMs() + (ms as i64)
 sync.Lock(p.lock)
-mut lease := _TakeFree(p)
+mut lease := _TakeOrReserve(p)
 until lease == NO_LEASE:
 left := deadline - sync.NowMs()
 if left <= 0:
 break
 end
 sync.WaitCondTimeout(p.ready, p.lock, left)
-lease = _TakeFree(p)
+lease = _TakeOrReserve(p)
 end
 sync.Unlock(p.lock)
-ret lease
+ret _Finish(p, lease)
 end
 @en "Leased"
 @fa "اجاره شده"
@@ -108623,8 +109246,18 @@ pub func Release(p &: Pool, lease: int):
 if lease < 0 or lease >= p.taken.Len():
 ret
 end
+if p.rollback:
+sync.Lock(p.lock)
+held := p.conns.Get(lease)
+sync.Unlock(p.lock)
+kind := held.Kind()
+if kind == "mysql" or kind == "postgres" or kind == "sqlite":
+held.Exec("ROLLBACK")
+end
+end
 sync.Lock(p.lock)
 p.taken.Set(lease, 0)
+p.last.Set(lease, sync.NowMs())
 sync.Signal(p.ready)
 sync.Unlock(p.lock)
 end
@@ -108658,6 +109291,7 @@ if p.taken.Get(i) == 0 and not p.conns.Get(i).Ping():
 p.conns.Get(i).Close()
 _dropped := p.conns.RemoveAt(i)
 _flag := p.taken.RemoveAt(i)
+_stamp := p.last.RemoveAt(i)
 removed++
 else:
 i++
@@ -108677,6 +109311,7 @@ i++
 end
 p.conns.Clear()
 p.taken.Clear()
+p.last.Clear()
 sync.Unlock(p.lock)
 end
 @en "Free"
@@ -108685,6 +109320,8 @@ pub func Free(p &: Pool):
 CloseAll(p)
 p.conns.Free()
 p.taken.Free()
+p.last.Free()
+p.openers.Free()
 sync.Destroy(p.lock)
 sync.DestroyCondVar(p.ready)
 end
@@ -108726,6 +109363,11 @@ ret PQstatus(conn)
 end
 func _pq_finish(conn: void*):
 PQfinish(conn)
+end
+func _pq_set_timeout(conn: void*, ms: int):
+if conn == null or ms < 0:
+ret
+end
 end
 func _pq_reset(conn: void*):
 PQreset(conn)
@@ -109600,6 +110242,12 @@ _pg_close_socket(c)
 mem.Free(c[0].rbuf)
 mem.Free(conn)
 end
+func _pq_set_timeout(conn: void*, ms: int):
+c := conn as _PgConn*
+if c[0].ok and c[0].fd >= 0:
+rawsock.SetTimeout(rawsock.FromFd(c[0].fd), ms)
+end
+end
 func _pq_reset(conn: void*):
 c := conn as _PgConn*
 _pg_close_socket(c)
@@ -109960,6 +110608,13 @@ ret false
 end
 ret _pq_status(this.handle) == CONNECTION_OK
 end
+@en "SetTimeout"
+@fa "تنظیم مهلت"
+pub func SetTimeout(ms: int):
+if this.handle != null:
+_pq_set_timeout(this.handle, ms)
+end
+end
 @en "Ping"
 @fa "پینگ"
 pub func Ping(): bool:
@@ -110147,6 +110802,11 @@ if this.row + 1 < this.count:
 this.row++
 ret true
 end
+ret false
+end
+@en "Failed"
+@fa "ناموفق"
+pub func Failed(): bool:
 ret false
 end
 @en "ColumnCount"
@@ -110416,6 +111076,11 @@ pub func Ok(d: Database): bool: ret d.Ok() end
 @en "Ping"
 @fa "پینگ"
 pub func Ping(d: Database): bool: ret d.Ping() end
+@en "SetTimeout"
+@fa "تنظیم مهلت"
+pub func SetTimeout(d: Database, ms: int):
+d.SetTimeout(ms)
+end
 @en "Reset"
 @fa "بازنشانی"
 pub func Reset(d: Database):
@@ -119486,6 +120151,30 @@ ret -1
 end
 ret sqlite3_busy_timeout(this.handle, ms)
 end
+@en "SetWAL"
+@fa "تنظیم لاگ پیشاپیش"
+pub func SetWAL(enabled: bool): int:
+if this.handle == null:
+ret -1
+end
+mode := enabled ? "PRAGMA journal_mode = WAL" : "PRAGMA journal_mode = DELETE"
+if sqlite3_exec(this.handle, mode, null, null, null) == 0:
+ret 0
+end
+ret -1
+end
+@en "SetForeignKeys"
+@fa "تنظیم کلید خارجی"
+pub func SetForeignKeys(enabled: bool): int:
+if this.handle == null:
+ret -1
+end
+setting := enabled ? "PRAGMA foreign_keys = ON" : "PRAGMA foreign_keys = OFF"
+if sqlite3_exec(this.handle, setting, null, null, null) == 0:
+ret 0
+end
+ret -1
+end
 @en "Exec"
 @fa "اجرا"
 pub func Exec(sql: str): int:
@@ -119764,6 +120453,16 @@ end
 @fa "تنظیم زمان انتظار"
 pub func SetBusyTimeout(db: Database, ms: int): int:
 ret db.SetBusyTimeout(ms)
+end
+@en "SetWAL"
+@fa "تنظیم لاگ پیشاپیش"
+pub func SetWAL(db: Database, enabled: bool): int:
+ret db.SetWAL(enabled)
+end
+@en "SetForeignKeys"
+@fa "تنظیم کلید خارجی"
+pub func SetForeignKeys(db: Database, enabled: bool): int:
+ret db.SetForeignKeys(enabled)
 end
 @en "Ok"
 @fa "معتبر"
@@ -470865,6 +471564,13 @@ end
 @en "ClearValues"
 @fa "پاک کردن مقادیر"
 pub func ClearValues(s &: Session):
+s.data.items.Free()
+s.data = SessionData {}
+end
+@en "Free"
+@fa "آزادکردن"
+pub func Free(s &: Session):
+s.data.items.Free()
 s.data = SessionData {}
 end
 @en "Start"

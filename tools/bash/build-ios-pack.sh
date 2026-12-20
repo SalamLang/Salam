@@ -28,7 +28,7 @@ if [ "${1:-}" = --refresh ]; then
 fi
 OUT=${1:?usage: build-ios-pack.sh [--refresh] OUT}
 MIN=14.0
-FEATURES="contacts:CONTACTS bluetooth:BLUETOOTH camera:CAMERA files:FILES gamepad:GAMEPAD haptic:HAPTICS media:MEDIA midi:MIDI nfc:NFC sensor:SENSOR"
+FEATURES="contacts:CONTACTS bluetooth:BLUETOOTH camera:CAMERA files:FILES gamepad:GAMEPAD haptic:HAPTICS keystore:KEYSTORE media:MEDIA midi:MIDI nfc:NFC sensor:SENSOR"
 FRAMEWORKS="UIKit Foundation CoreFoundation CoreGraphics QuartzCore AVFoundation AudioToolbox CoreLocation PhotosUI
 UserNotifications Security Network LocalAuthentication Contacts CoreBluetooth CoreMedia CoreVideo Photos
 UniformTypeIdentifiers GameController CoreHaptics CoreMotion CoreMIDI CoreNFC"
@@ -86,9 +86,9 @@ resolve() {
     # shellcheck disable=SC2086
     xcrun --sdk iphoneos clang -target "arm64-apple-ios$MIN" -isysroot "$sdk" -dynamiclib -o "$tmp/probe.dylib" \
         "$tmp/probe.s" $fws -lobjc -lsqlite3 -lz -Wl,-undefined,dynamic_lookup 2>"$tmp/probe.log" || {
-        cat "$tmp/probe.log" >&2
-        exit 1
-    }
+            cat "$tmp/probe.log" >&2
+            exit 1
+        }
     nm -m "$tmp/probe.dylib" | sed -n 's/^ *(undefined) .*external \([^ ]*\) (from \([^)]*\))$/\2 \1/p' | sort -u >"$2"
     otool -L "$tmp/probe.dylib" |
         sed -n 's/^[[:space:]]*\([^ ]*\) (compatibility version \([0-9.]*\), current version \([0-9.]*\).*/\1 \3 \2/p' |

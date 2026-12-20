@@ -26,6 +26,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
   - `device.keystore` (signing keys that stay in the phone's secure hardware, with an honest answer about whether they are) on Android, iOS and, in software only, the web.
   - `device.transfer` (downloads and uploads that go on while the app is closed) on Android and iOS.
   - `device.scanner` (scan QR codes and barcodes live from the camera) in the browser.
+- Pen input on Android (stylus pressure, tilt, hover and the eraser end) and iOS (Apple Pencil pressure, tilt, hover and roll) in native page apps. Compiled in CI only, not yet tried on a device.
 - Pen input on the pointer events of `gui.window`, `gui.ui` and `dom`: pressure, tilt, twist, hover, the eraser end and the points joined into one event, in web pages and on Linux (X11), Windows and macOS. Not yet tried with a real pen.
 - `gui.device` works on Windows, Linux and macOS desktops (notifications, secure storage, battery, keep awake, dark mode and more) and does more in the browser (secure storage, identity check, contacts). New calls: `WatchLocation` and `WatchHeading` for continuous location and compass, and `PlayPattern` and `PlayEffect` for haptics.
 - `gui.device` picks photos on Windows with the system file dialog and keeps a copy in the app cache folder.

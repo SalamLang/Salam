@@ -21,7 +21,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
   - `device.files` (file and photo pickers, save as, the gallery) on Android, iOS, Linux and the web.
   - `device.gamepad` on every platform, `device.speech` (text to speech, and dictation where the browser has it) on the web, Linux, Windows and macOS.
   - `device.mediasession` (media keys and "now playing") on the web and Linux, `device.system` (sleep, power source, heat, displays, drives) on Linux, Windows and macOS.
-  - `device.launcher` on the web: an installed page takes what other apps share (text, links and files, set with `share_target` and `share_files` in `salam.toml`), learns which icon shortcut opened it, and sets the number on its icon.
+  - `device.launcher` on the web, Android and iOS: an installed page or app takes what other apps share (text, links and files; on the web with `share_target` and `share_files`, on Android with `share_types` in `salam.toml`; not yet on iOS), learns which icon shortcut opened it, sets the shortcuts of the icon (Android and iOS) and the number on it (web and iOS).
 - `gui.device` works on Windows, Linux and macOS desktops (notifications, secure storage, battery, keep awake, dark mode and more) and does more in the browser (secure storage, identity check, contacts). New calls: `WatchLocation` and `WatchHeading` for continuous location and compass, and `PlayPattern` and `PlayEffect` for haptics.
 - `gui.device` picks photos on Linux through the desktop portal: `PickPhoto` opens a file chooser for pictures and keeps a copy in the app cache folder.
 - `gui.device` finds the location on Linux through GeoClue: `RequestLocation`, `WatchLocation` and the `Location` permission work there now.

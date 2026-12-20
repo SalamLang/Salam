@@ -41,4 +41,8 @@ UIViewController *top_controller(void);
 int salam_ios_contacts_perm(int ask);
 int salam_ios_bluetooth_perm(int ask);
 
+/* Keeps the link of a shortcut of the app icon. launch is 1 when the shortcut
+ * started the app. NO when there is none or the app has no use for it. */
+BOOL salam_ios_shortcut(UIApplicationShortcutItem *item, int launch);
+
 #endif

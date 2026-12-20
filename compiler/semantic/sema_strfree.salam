@@ -1288,6 +1288,25 @@ func sf_callee_ok(s &: Sema, a &: at.Ast, callee: int, level: int): bool:
     ret sf_is_pkg_ident(s, a, obj) or (level == 1 and sf_local_ident(s, a, obj))
 end
 
+func sf_unwrap_node(a &: at.Ast, nid: int): bool:
+    ret nid != 0 and at.KindOf(a, nid) == at.AST_MATCH and at.At(a, nid).synthetic
+end
+
+func sf_join_unwrap(a &: at.Ast, nid: int): bool:
+    if not sf_is_concat(a, nid):
+        ret false
+    end
+    n := at.At(a, nid)
+    ret sf_unwrap_node(a, n.a) or sf_unwrap_node(a, n.b)
+end
+
+func sf_cmp_side(s &: Sema, a &: at.Ast, body: int, bin: int, t: int): bool:
+    if sf_is_concat(a, bin) and not sf_unwrap_node(a, t):
+        ret false
+    end
+    ret sf_cmp_operand(s, a, body, t)
+end
+
 func sf_tmp_cands(a &: at.Ast, nid: int, out &: Vector<int>):
     if nid == 0:
         ret
@@ -1312,7 +1331,7 @@ func sf_tmp_cands(a &: at.Ast, nid: int, out &: Vector<int>):
         ret
     end
     if k == at.AST_BINARY:
-        if sf_compare_op(n.op):
+        if sf_compare_op(n.op) or sf_join_unwrap(a, nid):
             out.Push(nid)
         end
         sf_tmp_cands(a, n.a, out)
@@ -1399,9 +1418,9 @@ func sf_has_tmp(s &: Sema, a &: at.Ast, body: int, e: int): bool:
     repeat calls.Len() in i:
         c := calls.Get(i)
         if at.KindOf(a, c) == at.AST_BINARY:
-            if sf_owned_expr(
-                s, a, body, at.At(a, c).a, 0
-            ) or sf_owned_expr(s, a, body, at.At(a, c).b, 0):
+            if sf_cmp_side(s, a, body, c, at.At(a, c).a) or sf_cmp_side(
+                s, a, body, c, at.At(a, c).b
+            ):
                 found = true
             end
             continue
@@ -1662,7 +1681,20 @@ func sf_passed_recv(s &: Sema, a &: at.Ast, member: int, t: int): bool:
     ret false
 end
 
+func sf_ok_payload(a &: at.Ast, st: int): int:
+    if st == 0 or at.KindOf(a, st) != at.AST_RETURN:
+        ret 0
+    end
+    rn := at.At(a, st)
+    if not rn.synthetic or rn.is_throws or rn.a == 0:
+        ret 0
+    end
+    pl := su_ret_payload(a, rn.a)
+    ret pl != rn.a ? pl : 0
+end
+
 func sf_tmp_valid(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, t: int): bool:
+    jump := sf_ok_payload(a, st)
     mut strict := 0
     if not sf_expr_pure(s, a, t):
         strict = sf_has_unsafe(a, t) ? 2 : 1
@@ -1671,6 +1703,9 @@ func sf_tmp_valid(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, st: int, t: i
     mut steps := 0
     until steps < 64:
         steps++
+        if jump != 0 and cur == jump:
+            cur = at.At(a, st).a
+        end
         p := su_parent(pm, cur)
         if p == 0:
             ret false
@@ -1945,7 +1980,11 @@ func sf_tmp_hoist(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
     if spilled > 0:
         ret spilled + sf_tmp_hoist(s, a, body, blk, idx + spilled)
     end
-    root := sk == at.AST_ASSIGN ? at.At(a, st).b : at.At(a, st).a
+    mut root := sk == at.AST_ASSIGN ? at.At(a, st).b : at.At(a, st).a
+    wrapped := sf_ok_payload(a, st)
+    if wrapped != 0:
+        root = wrapped
+    end
     mut calls := Vector {} as Vector<int>
     sf_tmp_cands(a, root, calls)
     mut cands := Vector {} as Vector<int>
@@ -1953,11 +1992,11 @@ func sf_tmp_hoist(s &: Sema, a &: at.Ast, body: int, blk: int, idx: int): int:
     repeat calls.Len() in ci:
         call := calls.Get(ci)
         if at.KindOf(a, call) == at.AST_BINARY:
-            if sf_cmp_operand(s, a, body, at.At(a, call).a):
+            if sf_cmp_side(s, a, body, call, at.At(a, call).a):
                 cands.Push(call)
                 cslot.Push(-2)
             end
-            if sf_cmp_operand(s, a, body, at.At(a, call).b):
+            if sf_cmp_side(s, a, body, call, at.At(a, call).b):
                 cands.Push(call)
                 cslot.Push(-3)
             end

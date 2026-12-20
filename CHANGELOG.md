@@ -129,6 +129,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Three memory leaks around errors and `try`: a temporary string inside the value of a `ret` in a function that throws (`ret size(try f())`, `ret size("a" + x)`) is freed, `throw Error.New(kind, "a" + b)` hands the joined message to the error like `throw "a" + b` does, so `e.Release()` and the automatic release free it, and a `catch e:` that ends with `ret e.message.Len()` (or a comparison or `e.Is(..)` that reads the error) releases the error before it returns. Passing a function value that returns a new `str` is still not freed, because the caller cannot know whether the text is shared. Part of #4452, #4453.
 - The dev page no longer shows "The dev server stopped. Waiting for it to come back." while the server is up: the reload stream is held open for a while before it answers, so the browser reported it as down. The page now asks the server before it shows the message. Part of #6015.
 - A route file whose `pub component` has no content (a page you have only just created) no longer stops the build with a false E060 "the if branch is empty" in `main.salam`; the route shows an empty page.
 - The on demand route browser test allows the cached trailing slash redirect, so the UI gate passes again.

@@ -164,7 +164,30 @@ in `[web]` adds `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
 `Referrer-Policy: strict-origin-when-cross-origin` and `Content-Security-Policy: frame-ancestors 'none'`.
 The build writes them into `_headers` of the output next to the lines of `public/_headers`. A name that
 `public/_headers` already has wins over the table, and a name in the table wins over the preset, so a project
-can loosen one line of the preset. A per route override and dropping `Server` completely are not there yet.
+can loosen one line of the preset.
+
+### Headers for some paths
+
+A line of `_headers` that starts with `/` or `*` and has no colon opens a route block. The indented
+`Name: value` lines under it are sent only for paths that match it, after the headers for every path, so they win:
+
+```
+/admin/*
+  X-Robots-Tag: noindex
+*.woff2
+  Access-Control-Allow-Origin: https://example.com
+/app.js
+  Cache-Control: public, max-age=60
+```
+
+`/prefix/*` matches a path that starts with the prefix, `*.ext` a path that ends with it, `/*` every path and
+anything else one exact path. The block applies to pages, static files and 404 answers, and it also replaces the
+`Cache-Control` and the `Access-Control-Allow-Origin` that the server picks for a static file.
+
+The value `none` keeps a header off. `Access-Control-Allow-Origin: none` removes the `*` that font files get,
+and `Server: none` together with `X-Powered-By: none` leaves both name headers out of every answer, also the
+fast path of files sent from a static folder (`http.DropTokens`, `ssr.TokensDropped`; the generated server
+calls it).
 
 ## Asset names of a page server
 
@@ -187,6 +210,34 @@ is listed under that address, `alternate` values become `xhtml:link` alternates,
 time and are not listed. It also writes a `robots.txt` that allows everything and names the sitemap. A
 `sitemap.xml` or `robots.txt` that is in `public/` (not written by salam) is never replaced. Hash routes
 have no pages and get no sitemap.
+
+## Content-Security-Policy
+
+By default a handler (`click = ...`) is written as an inline attribute such as `onclick="__sl_ev_1()"`, which a
+policy without `'unsafe-inline'` blocks. `csp = "strict"` in the `[web]` table of `salam.toml` writes it as
+`data-salam-on-click="__sl_ev_1()"` instead (the key of a table of handlers in the page script) and the script
+runs it from one `document` listener per event type. The HTML then has no inline handler attribute, also
+in server rendered pages and in parts the script renders later. Handlers of a component used more than once
+keep their own state: the server adds `data-salam-at` with the instance numbers.
+
+With `csp = "strict"` these headers are enough for a page that uses no inline script or style of its own:
+
+```toml
+[web.headers]
+Content-Security-Policy = "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'"
+```
+
+What the output needs, and the limits:
+
+- `script-src 'self'` for `index.js` (`web = "ssr"` and `"static"` write it as a file). A build with
+  `--inline` puts the script and the style in the HTML itself and needs a nonce or a hash: a strict policy
+  does not fit it.
+- `style-src 'self'` for `index.css`. The test page (a state value shown in a paragraph) needs nothing
+  more; a `style` attribute written by hand in HTML is not covered.
+- The state block `<script type="application/json" id="__salam">` is data, not code, and needs nothing.
+- The offline page of a PWA still has one inline `onclick` (reload button) and is not covered.
+- A handler written as a text (`click = "alert(1)"`) is run from the table too, so it needs no `unsafe-inline`
+  either, but it still needs `script-src` to allow the script file.
 
 ## Diagnostics
 

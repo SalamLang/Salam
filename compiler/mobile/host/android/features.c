@@ -6,6 +6,7 @@
 #include "feature_gamepad.c"
 #include "feature_haptic.c"
 #include "feature_keystore.c"
+#include "feature_launcher.c"
 #include "feature_location.c"
 #include "feature_media.c"
 #include "feature_nfc.c"

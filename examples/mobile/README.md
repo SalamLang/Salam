@@ -18,6 +18,7 @@ single `page:` file next to a `salam.toml`.
 | [gamepad](gamepad/main.salam)         | controllers: list, buttons, sticks, triggers and rumble                                        | vibrate                                         |
 | [scan](scan/main.salam)               | live camera picture, reads a QR code or a barcode in it and shows the text                     | camera                                          |
 | [documents](documents/main.salam)     | picking PDFs and pictures, editing a picture, saving to the gallery or as a file               | storage, only on Android 9 and older            |
+| [share](share/main.salam)             | receiving text, links and pictures from the share sheet, shortcuts of the app icon             | none                                            |
 | [nfc](nfc/main.salam)                 | reading the links and texts of an NFC tag and writing one                                      | NFC, given without a question                   |
 | [keystore](keystore/main.salam)       | a signing key in secure hardware: make, sign, delete, and where it is kept                     | biometric                                       |
 
@@ -77,6 +78,7 @@ salam build --platform=web main.salam --output=index.html
 | vault       | Does not build. A page has no keychain and no fingerprint prompt of its own.                                     |
 | contacts    | Does not build. A page cannot read the contact list.                                                             |
 | bluetooth   | Does not build. A page cannot scan for Bluetooth devices.                                                        |
+| share       | Builds. Shares arrive only in an installed app, and its shortcuts come from `salam.toml`.                        |
 
 The last three stop with error E350, which names the call. To share a program
 that uses one of those calls, put the call inside `if not defined(SALAM_JS):`.

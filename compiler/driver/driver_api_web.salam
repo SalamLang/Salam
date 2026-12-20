@@ -1,6 +1,7 @@
 package driver
 
 import os
+import io
 import mem
 import str
 import time
@@ -23,7 +24,11 @@ include co "../sal_core.salam"
 include lo "../sal_layout/sal_layout.salam"
 
 const k_ssr_shell := ".shell.html"
+const k_sitemap_mark := "<!-- written by salam -->"
+const k_robots_mark := "# written by salam"
 const k_embed_js := `(function(){if(typeof window==="undefined"||window.parent===window)return;var last=0;function size(){var d=document.documentElement,b=document.body,c=getComputedStyle(b),h=Math.ceil(b.getBoundingClientRect().height+(parseFloat(c.marginTop)||0)+(parseFloat(c.marginBottom)||0));if(d.scrollHeight>window.innerHeight)h=Math.max(h,d.scrollHeight);if(h===last)return;last=h;window.parent.postMessage({salamPreview:1,n:window.name,h:h},"*")}addEventListener("load",size);addEventListener("resize",size);if(window.ResizeObserver)new ResizeObserver(size).observe(document.body);size();document.addEventListener("click",function(e){var a=e.target&&e.target.closest&&e.target.closest("a[href]");if(a&&a.getAttribute("href").charAt(0)!=="#")e.preventDefault()},true);document.addEventListener("submit",function(e){e.preventDefault()},true)})();`
+
+mut g_dr_sitemap := ""
 
 func embed_font_css(address: str): str:
     if str.Contains(address, "\"") or str.Contains(address, "<") or str.Contains(address, "\\"):
@@ -108,7 +113,110 @@ func write_ssr_pages(lgr &: lg.Logger, shell_path: str): bool:
     ):
         ok = false
     end
+    write_sitemap(lgr, ".", html)
     ret ok
+end
+
+func sitemap_text(s: str): str:
+    ret str.Replace(
+        str.Replace(str.Replace(str.Replace(s, "&", "&amp;"), "<", "&lt;"), ">", "&gt;"),
+        "\"",
+        "&quot;"
+    )
+end
+
+func sitemap_path(path: str): str:
+    hex := "0123456789ABCDEF"
+    mut out := ""
+    repeat str.ByteLen(path) in i:
+        b := byte_at(path, i)
+        if b > 127 or b <= 32 or b == 34 or b == 60 or b == 62:
+            out += "%" + str.Substr(hex, b / 16, 1) + str.Substr(hex, b % 16, 1)
+        else:
+            out += str.Substr(path, i, 1)
+        end
+    end
+    ret out
+end
+
+func sitemap_tags(html: str, lead: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    mut at_ := 0
+    until at_ >= 0:
+        k := str.IndexFrom(html, lead, at_)
+        if k < 0:
+            break
+        end
+        e := str.IndexFrom(html, ">", k)
+        if e < 0:
+            break
+        end
+        out.Push(str.Substr(html, k, e - k))
+        at_ = e
+    end
+    ret out
+end
+
+func sitemap_entry(path: str, html: str): str:
+    each tag in sitemap_tags(html, "<meta name=\"robots\""):
+        if str.Contains(head_attr(tag, "content"), "noindex"):
+            ret ""
+        end
+    end
+    mut loc := sitemap_text(g_dr_sitemap + sitemap_path(path))
+    each tag in sitemap_tags(html, "<link rel=\"canonical\""):
+        if str.Len(head_attr(tag, "href")) > 0:
+            loc = head_attr(tag, "href")
+        end
+    end
+    mut e := "  <url>\n    <loc>" + loc + "</loc>\n"
+    each tag in sitemap_tags(html, "<link rel=\"alternate\" hreflang="):
+        lang := head_attr(tag, "hreflang")
+        href := head_attr(tag, "href")
+        if str.Len(lang) > 0 and str.Len(href) > 0:
+            e += "    <xhtml:link rel=\"alternate\" hreflang=\"" + lang + "\" href=\"" + href + "\"/>\n"
+        end
+    end
+    ret e + "  </url>\n"
+end
+
+func sitemap_free_to_write(path: str, mark: str): bool:
+    if not os.Exists(path) or os.IsDir(path):
+        ret true
+    end
+    ret str.Contains(io.ReadFile(path), mark)
+end
+
+func write_sitemap(lgr &: lg.Logger, root: str, html: str):
+    if str.Len(g_dr_sitemap) == 0 or not lo.RoutesActive() or lo.RoutesHash():
+        ret
+    end
+    mut body := ""
+    if lo.RoutesHomeStatic() or prerender_any():
+        body += sitemap_entry("/", home_page(html))
+    end
+    pats := lo.RoutesStatic()
+    repeat pats.Len() in i:
+        body += sitemap_entry(pats.Get(i), route_page(html, i))
+    end
+    target := join_path2(root, "sitemap.xml")
+    if sitemap_free_to_write(target, k_sitemap_mark):
+        _w := write_file(
+            lgr,
+            target,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" + k_sitemap_mark +
+                "\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">\n" +
+                body + "</urlset>\n"
+        )
+    end
+    robots := join_path2(root, "robots.txt")
+    if sitemap_free_to_write(robots, k_robots_mark):
+        _r := write_file(
+            lgr,
+            robots,
+            k_robots_mark + "\nUser-agent: *\nAllow: /\n\nSitemap: " + g_dr_sitemap + "/sitemap.xml\n"
+        )
+    end
 end
 
 func route_title_copy(html: str, title: str): str:
@@ -157,6 +265,7 @@ func write_route_pages(lgr &: lg.Logger, html_path: str):
     if prerender_any():
         _wi := write_file(lgr, html_path, home_page(html))
     end
+    write_sitemap(lgr, root, html)
 end
 
 func write_spa_files(lgr &: lg.Logger, html_path: str): bool:
@@ -1082,4 +1191,12 @@ end
 
 pub func ApplyProjectLint(elements: int, depth: int, handler: int, props: int):
     lo.SetProjectLint(elements, depth, handler, props)
+end
+
+pub func ApplyProjectSitemap(url: str):
+    mut base := str.Trim(url)
+    until str.EndsWith(base, "/"):
+        base = str.Substr(base, 0, str.Len(base) - 1)
+    end
+    g_dr_sitemap = base
 end

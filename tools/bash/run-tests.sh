@@ -1368,6 +1368,7 @@ if want ssr && command -v curl >/dev/null 2>&1; then
         add_job script "ssr/$lang/flow" "tools/bash/test-ssr.sh" "$lang" "tests/$lang/ssr/flow.out"
         add_job script "ssr/$lang/lazy" "tools/bash/test-ssr-lazy.sh" "$lang" "tests/$lang/ssr/lazy.out"
         add_job script "ssr/$lang/head" "tools/bash/test-ssr-head.sh" "$lang" "tests/$lang/ssr/head.out"
+        add_job script "ssr/$lang/sitemap" "tools/bash/test-ssr-sitemap.sh" "$lang" "tests/$lang/ssr/sitemap.out"
         add_job script "ssr/$lang/spa-assets" "tools/bash/test-spa-assets.sh" "$lang" "tests/$lang/ssr/spa_assets.out"
         if command -v python3 >/dev/null 2>&1; then
             add_job script "ssr/$lang/serve-render-relative" "tools/bash/test-serve-render-relative.sh" "$lang" "tests/$lang/ssr/serve_render_relative.out"

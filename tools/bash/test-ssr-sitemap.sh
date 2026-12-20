@@ -1,0 +1,85 @@
+#!/bin/sh
+# Builds tests/$SALAM_TEST_LANG/ssr/head (en by default) with `sitemap` set in
+# the [web] table of salam.toml and prints the generated sitemap.xml and
+# robots.txt: static and prerendered routes, canonical and alternate links, no
+# noindex route, no 404 and no guarded or parameter route without a list. Then
+# checks the answer of the server, that a file in public/ wins, and that a
+# project without the setting gets neither file.
+
+set -u
+
+salam=${1:-}
+lang=${SALAM_TEST_LANG:-en}
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+[ -n "$salam" ] || salam="$root/salam"
+case "$salam" in /* | [A-Za-z]:*) ;; *) salam="$root/$salam" ;; esac
+
+work=$(mktemp -d)
+pid=""
+cleanup() {
+    [ -z "$pid" ] || kill "$pid" 2>/dev/null
+    rm -rf "$work"
+}
+trap cleanup EXIT INT TERM
+export SALAM_STD="$root/std"
+cd "$work" || exit 1
+
+toml() {
+    printf '[package]\nname = "head"\nversion = "0.1.0"\n\n[project]\ntype = "dsl"\nplatforms = ["web"]\nweb = "ssr"\n'
+    [ -z "$1" ] || printf '\n[web]\nsitemap = "%s"\n' "$1"
+}
+
+build() {
+    "$salam" build "$1" --platform=web --ssr="$work/$2" --no-color --log-level=error --lang="$lang" >"$2.log" 2>&1 || {
+        cat "$2.log"
+        exit 1
+    }
+}
+
+cp -R "$root/tests/$lang/ssr/head" site
+toml "https://example.com/" >site/salam.toml
+build site dist
+echo "== sitemap.xml"
+cat dist/public/sitemap.xml
+echo "== robots.txt"
+cat dist/public/robots.txt
+
+PORT=0 HOST=127.0.0.1 dist/server >server.log 2>&1 &
+pid=$!
+url=""
+tries=0
+while [ -z "$url" ] && [ "$tries" -lt 100 ]; do
+    sleep 0.1
+    url=$(sed -n 's/^listening on \(http[^ ]*\).*/\1/p' server.log)
+    tries=$((tries + 1))
+done
+echo "== served"
+for path in /sitemap.xml /robots.txt; do
+    curl -s -o served.out -w "$path %{http_code} %{content_type}\n" "$url$path"
+    cmp -s served.out "dist/public$path" && echo "same as the file" || echo "differs from the file"
+done
+kill "$pid" 2>/dev/null
+wait "$pid" 2>/dev/null
+pid=""
+
+cp -R "$root/tests/$lang/ssr/head" own
+toml "https://example.com/" >own/salam.toml
+mkdir -p own/public
+printf 'my sitemap\n' >own/public/sitemap.xml
+printf 'my robots\n' >own/public/robots.txt
+build own dist_own
+echo "== own files"
+cat dist_own/public/sitemap.xml dist_own/public/robots.txt
+
+cp -R "$root/tests/$lang/ssr/head" none
+toml "" >none/salam.toml
+build none dist_none
+echo "== no setting"
+[ ! -e dist_none/public/sitemap.xml ] && echo "no sitemap.xml" || echo "sitemap.xml present"
+[ ! -e dist_none/public/robots.txt ] && echo "no robots.txt" || echo "robots.txt present"
+
+cp -R "$root/tests/$lang/ssr/lazy" lazy
+toml "https://example.com" >lazy/salam.toml
+build lazy dist_lazy
+echo "== non ASCII paths"
+grep -o '<loc>[^<]*</loc>' dist_lazy/public/sitemap.xml

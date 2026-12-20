@@ -160,6 +160,17 @@ answer (HSTS, a Content-Security-Policy, `X-Frame-Options`, `Referrer-Policy` an
 never served. `Server` and `X-Powered-By` name only `Salam`, without the version. A `[web.headers]` table
 in `salam.toml` and a per route override are not there yet.
 
+## sitemap.xml and robots.txt
+
+`sitemap = "https://example.com"` in the `[web]` table of `salam.toml` makes the build of a page project
+(`web = "ssr"` or `"static"` with history routes) write `sitemap.xml` from the pages it writes: the home
+page when it is static, every static route and every path of a `prerender` list. A page with a `canonical`
+is listed under that address, `alternate` values become `xhtml:link` alternates, and a page with
+`robots = "noindex"` is left out. Guarded routes and parameter routes without a list are not known at build
+time and are not listed. It also writes a `robots.txt` that allows everything and names the sitemap. A
+`sitemap.xml` or `robots.txt` that is in `public/` (not written by salam) is never replaced. Hash routes
+have no pages and get no sitemap.
+
 ## Diagnostics
 
 | code | kind | message |

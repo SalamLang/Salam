@@ -10,6 +10,7 @@ import android.os.Looper
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.Executors
 
 /* Downloads kept by the system DownloadManager, so they go on while the app is in the
  * background or closed. The system writes into the app's external folder; the file is
@@ -32,6 +33,8 @@ object Transfer {
     private var watching = false
     private var posting = false
     private val main by lazy { Handler(Looper.getMainLooper()) }
+    private val worker by lazy { Executors.newSingleThreadExecutor() }
+    private val moving = HashSet<String>()
 
     private fun context(): Context? = Host.activity?.applicationContext
 
@@ -115,7 +118,9 @@ object Transfer {
             else -> "the download failed ($reason)"
         }
 
-    private fun move(
+    /* Copies the finished file next to its place. The two folders are on different file systems,
+     * so this can take a while and runs on the worker. */
+    private fun stage(
         from: File,
         to: File,
         id: String,
@@ -124,20 +129,47 @@ object Transfer {
         if (!parent.isDirectory && !parent.mkdirs()) return false
         val part = staging(to, id)
         part.delete()
-        if (!from.renameTo(part)) {
-            try {
-                from.inputStream().use { input -> part.outputStream().use { input.copyTo(it) } }
-            } catch (e: Exception) {
-                part.delete()
-                return false
-            }
-            from.delete()
-        }
-        if (!part.renameTo(to)) {
+        if (from.renameTo(part)) return true
+        return try {
+            from.inputStream().use { input -> part.outputStream().use { input.copyTo(it) } }
+            true
+        } catch (e: Exception) {
             part.delete()
-            return false
+            false
         }
-        return true
+    }
+
+    /* Puts the file in place unless the download was cancelled or forgotten while it was copied. */
+    private fun finish(
+        c: Context,
+        id: String,
+        dm: Long,
+    ) {
+        val r0 = synchronized(lock) { load(c, id) } ?: return
+        val file = target(c, r0.optString("path"))
+        val from = temp(c, id)
+        val staged = file != null && from != null && stage(from, file, id)
+        synchronized(lock) {
+            moving.remove(id)
+            val r = load(c, id)
+            if (r == null || r.optInt("state") == CANCELLED || file == null) {
+                if (file != null) staging(file, id).delete()
+            } else if (staged && staging(file, id).renameTo(file)) {
+                r.put("state", DONE)
+                r.put("done", file.length())
+                r.put("total", file.length())
+                r.put("error", "")
+                save(c, id, r)
+            } else {
+                staging(file, id).delete()
+                r.put("state", FAILED)
+                r.put("error", "the file could not be moved into place")
+                save(c, id, r)
+            }
+            from?.delete()
+            manager(c)?.remove(dm)
+        }
+        post()
     }
 
     /* Reads the system's state of one download into its record, and finishes it when it is done. */
@@ -176,17 +208,11 @@ object Transfer {
             }
         when (next) {
             DONE -> {
-                val file = target(c, r.optString("path"))
-                val from = temp(c, id)
-                if (file != null && from != null && move(from, file, id)) {
-                    r.put("state", DONE)
-                    r.put("done", file.length())
-                    r.put("total", file.length())
-                } else {
-                    r.put("state", FAILED)
-                    r.put("error", "the file could not be moved into place")
+                r.put("state", RUNNING)
+                if (moving.add(id)) {
+                    val app = c.applicationContext
+                    worker.execute { finish(app, id, dm) }
                 }
-                m.remove(dm)
             }
             FAILED -> {
                 r.put("state", FAILED)

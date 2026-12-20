@@ -34,10 +34,15 @@ static NSString *transfer_root(void)
     return dir.stringByStandardizingPath;
 }
 
+/* Kept in Library, outside the folder that downloads go to, and out of backups as it may hold request headers. */
 static NSString *transfer_store_dir(void)
 {
-    NSString *dir = [transfer_root() stringByAppendingPathComponent:@".salam-transfer"];
-    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *lib = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *dir = [lib stringByAppendingPathComponent:@"Salam Transfer"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:dir]) {
+        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        [[NSURL fileURLWithPath:dir] setResourceValue:@YES forKey:@"NSURLIsExcludedFromBackupKey" error:nil];
+    }
     return dir;
 }
 
@@ -100,6 +105,12 @@ static void transfer_post(int always)
     salam_host_post(SALAM_EV_DEVICE, TRANSFER_CHANGED, 0, 0, 0, 0, NULL);
 }
 
+/* A callback of the system may still finish a download that the launch check marked as failed. */
+static int transfer_closed(int state)
+{
+    return state == TRANSFER_DONE || state == TRANSFER_CANCELLED;
+}
+
 static void transfer_set(NSMutableDictionary *r, int state, NSString *error)
 {
     r[@"state"] = @(state);
@@ -108,7 +119,8 @@ static void transfer_set(NSMutableDictionary *r, int state, NSString *error)
 
 static NSURLSession *transfer_get_session(void);
 
-static void transfer_check_tasks(void)
+/* Only the downloads saved by an earlier launch are checked: a download started now is not in the answer yet. */
+static void transfer_check_tasks(NSArray<NSString *> *earlier)
 {
     [transfer_session getAllTasksWithCompletionHandler:^(NSArray<__kindof NSURLSessionTask *> *tasks) {
         NSMutableSet *alive = [NSMutableSet set];
@@ -119,10 +131,10 @@ static void transfer_check_tasks(void)
         }
         int changed = 0;
         @synchronized(transfer_lock) {
-            for (NSString *tid in transfer_records) {
+            for (NSString *tid in earlier) {
                 NSMutableDictionary *r = transfer_records[tid];
                 int state = [r[@"state"] intValue];
-                if (!transfer_finished(state) && state != TRANSFER_PAUSED && ![alive containsObject:tid]) {
+                if (r != nil && !transfer_finished(state) && state != TRANSFER_PAUSED && ![alive containsObject:tid]) {
                     transfer_set(r, TRANSFER_FAILED, @"the system stopped the download");
                     changed = 1;
                 }
@@ -155,8 +167,9 @@ static NSURLSession *transfer_get_session(void)
         c.discretionary = NO;
         NSOperationQueue *q = [NSOperationQueue new];
         q.maxConcurrentOperationCount = 1;
+        NSArray<NSString *> *earlier = transfer_records.allKeys;
         transfer_session = [NSURLSession sessionWithConfiguration:c delegate:[SalamTransfer new] delegateQueue:q];
-        transfer_check_tasks();
+        transfer_check_tasks(earlier);
     });
     return transfer_session;
 }
@@ -246,10 +259,11 @@ static NSString *transfer_string(const char *s)
     int first = 0;
     @synchronized(transfer_lock) {
         NSMutableDictionary *r = task.taskDescription != nil ? transfer_records[task.taskDescription] : nil;
-        if (r == nil || transfer_finished([r[@"state"] intValue])) {
+        int state = [r[@"state"] intValue];
+        if (r == nil || transfer_closed(state) || state == TRANSFER_PAUSED) {
             return;
         }
-        first = [r[@"state"] intValue] != TRANSFER_RUNNING;
+        first = state != TRANSFER_RUNNING;
         r[@"state"] = @(TRANSFER_RUNNING);
         r[@"done"] = @(written);
         r[@"total"] = @(expected > 0 ? expected : -1);
@@ -264,7 +278,8 @@ static NSString *transfer_string(const char *s)
 {
     @synchronized(transfer_lock) {
         NSMutableDictionary *r = task.taskDescription != nil ? transfer_records[task.taskDescription] : nil;
-        if (r == nil || transfer_finished([r[@"state"] intValue])) {
+        int state = [r[@"state"] intValue];
+        if (r == nil || transfer_closed(state) || state == TRANSFER_PAUSED) {
             return;
         }
         r[@"state"] = @(TRANSFER_WAITING);
@@ -282,7 +297,7 @@ static NSString *transfer_string(const char *s)
     NSFileManager *fm = NSFileManager.defaultManager;
     @synchronized(transfer_lock) {
         NSMutableDictionary *r = tid != nil ? transfer_records[tid] : nil;
-        if (r == nil || transfer_finished([r[@"state"] intValue])) {
+        if (r == nil || transfer_closed([r[@"state"] intValue])) {
             return;
         }
         NSInteger code = [task.response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)task.response).statusCode
@@ -322,7 +337,7 @@ static NSString *transfer_string(const char *s)
     @synchronized(transfer_lock) {
         NSMutableDictionary *r = transfer_records[tid];
         int state = [r[@"state"] intValue];
-        if (r == nil || transfer_finished(state) || state == TRANSFER_PAUSED) {
+        if (r == nil || transfer_closed(state) || state == TRANSFER_PAUSED) {
             return;
         }
         NSData *resume = error.userInfo[@"NSURLSessionDownloadTaskResumeData"];

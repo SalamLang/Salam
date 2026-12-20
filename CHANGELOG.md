@@ -137,6 +137,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A page server reads route blocks from `public/_headers`: a line that starts with `/` or `*` (`/admin/*`, `*.woff2`, `/app.js`) followed by indented `Name: value` lines sends those headers only for matching paths, and they win over the headers for every path and over the `Cache-Control` and `Access-Control-Allow-Origin` the static file handler picks. The value `none` keeps a header off: `Access-Control-Allow-Origin: none` removes the `*` fonts got, and `Server: none` with `X-Powered-By: none` drops both name headers completely. `http.DropTokens(s)` does the same for any `http.Server`, including files sent from a `router.Static` folder, and `ssr.TokensDropped()` tells the generated server. Part of #5934 and #5941.
+
 - Page output can run under a strict Content-Security-Policy. `csp = "strict"` in the `[web]` table of `salam.toml` writes event handlers as `data-salam-on-*` attributes and runs them from one delegated listener in the page script, so the HTML has no inline `onclick` or other handler attribute and `script-src 'self'` is enough for scripts. The default output is unchanged. Part of #5935.
 - The std index lists the upload spooling names.
 

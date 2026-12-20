@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `api.CallFrom(method, path, body, lang, headers, peer)` runs a test call with the address the caller seems to come from, so `Client()` and limits per address can be tested; `http.LocalPeer(h, addr)` sets it on a local request. Part of #5886.
+- `db.postgres` has `ExecArgs` and `QueryArgs` (on `Database`, `Txn` and as package functions). They take a `sql.Args` and send the values apart from the SQL text with the extended protocol, as `$1`, `$2`, so a value never becomes part of the statement. The shared `db.Connection` and `db.Tx` interfaces do not have them yet, and a query time limit is still open. Part of #5868.
 - `crypto.HashPasswordRounds(password, rounds)` hashes with a number of PBKDF2 rounds you choose, `PasswordRounds(encoded)` reads it back and `NeedsRehash(encoded)` is true for a hash with fewer than `RecommendedPasswordRounds` (600000) rounds, so a program can upgrade a hash after a successful login. Old hashes keep verifying. `HashPassword` still uses 1000 rounds until the PBKDF2 loop is fast enough for 600000 per login. Part of #5866.
 - Device packages with one shape on every system: `IsSupported()` says whether the target has a backend, and other targets build and report no support. None of them has been tried on real phones or boards yet, so please report what you see.
   - `device.camera` (live frames) on Android, iOS, Linux and the web, and `device.sound` (microphone and playback) on Android, iOS and Linux.
@@ -17,6 +19,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
   - `device.files` (file and photo pickers, save as, the gallery) on Android, iOS, Linux and the web.
   - `device.gamepad` on every platform, `device.speech` (text to speech, and dictation where the browser has it) on the web, Linux, Windows and macOS.
   - `device.mediasession` (media keys and "now playing") on the web and Linux, `device.system` (sleep, power source, heat, displays, drives) on Linux, Windows and macOS.
+  - `device.launcher` on the web: an installed page takes what other apps share (text, links and files, set with `share_target` and `share_files` in `salam.toml`), learns which icon shortcut opened it, and sets the number on its icon.
 - `gui.device` works on Windows, Linux and macOS desktops (notifications, secure storage, battery, keep awake, dark mode and more) and does more in the browser (secure storage, identity check, contacts). New calls: `WatchLocation` and `WatchHeading` for continuous location and compass, and `PlayPattern` and `PlayEffect` for haptics.
 - `video` and `audio` elements play in native pages on Android, iOS and Linux, and a native canvas can show live video frames.
 - WebRTC building blocks in pure Salam: `net.webrtc.stun`, `sdp`, `rtp`, `srtp`, `sctp` and `channel` (data channels), and DTLS 1.2 in `tls`. They have not been tried against a browser yet.
@@ -113,11 +116,24 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A lambda that only reads its argument is no longer reported as E259 when the same name is handed to another function and also called directly with the same container. Part of #5391.
+- `lang` and `dir` written in a route component now set `<html lang dir>` of that page in a server render, in a prerendered page and after a client navigation (and go back to the page values on the next route). They were accepted and dropped. Part of #5938.
+- `salam lsp` analyses a file of an API project with the whole project around it, so types, functions and includes from other folders are no longer reported as unknown (#5891)
+- In an API project, a missing required key no longer hides the other errors of the input: `{"name":"","price":5}` now reports the missing `title` and the length of `name` in one answer. Part of #5884.
+- `crypto.Pbkdf2HmacSha256Hex`, `HashPassword` and `VerifyPassword` are about six times faster: the PBKDF2 loop now works on 32 bit words without allocating per round. 600000 rounds took 3.4 s of CPU in the default build and 1.7 s in `--release`; they now take about 0.55 s and 0.35 s on a busy machine. The default of `HashPassword` stays at 1000 rounds for now, because that is still more than 0.3 s per login. Part of #5866.
+- `db.Pool` has a lock of its own: `Acquire`, `Release`, `Add`, `DropDead` and `CloseAll` are safe from several threads, and two threads never get the same connection. `AcquireTimeout(p, ms)` waits for a free connection. Part of #5867.
+- `db` migrations: `SplitStatements` no longer cuts a statement inside a double quoted name, a `--`, `/* */` or (MySQL) `#` comment, a `$$` or `$tag$` body, or a trigger or procedure `BEGIN ... END`, and `SplitStatementsFor(kind, sql)` also reads the backslash escape of MySQL. A migration with a lower number than the newest applied one is now applied, not skipped, and `PendingCount` counts it. `MigrateUp` and `MigrateTo` hold a lock (an advisory lock on PostgreSQL, `GET_LOCK` on MySQL and MariaDB) so two servers do not run the same step, and `MigrationError()` says which statement failed. Part of #5871 and #5901.
+- The std index lists the MySQL and net.api additions in order again.
+- The route name tests carry their `build` route in git again, so they pass in a fresh checkout.
+- The pull request labeler gives `source-code` to `.salam` files too, so a change that only touches the compiler or std is labelled. The labeler workflows stay switched off in the repository settings. Part of #4919.
+- The sandbox image workflow skips the deploy, as the Workers deploy does, when Cloudflare says Containers is not enabled for the account, instead of failing. Part of #1519.
+- Hook revisions are current: typos 1.53.0, biome 2.6.10, shfmt 3.15.0-1, check-jsonschema 0.40.0 and zizmor 1.33.1, so the hook update check passes.
 - The test client of an API project can send headers: `api.CallWith(method, path, body, lang, headers)` and `api.CallRpcWith(method, params, lang, headers)` take a list of names and values, so routes behind a guard can be tested with `Authorization` or any other header.
 - In an API project, a message written for a validated type, such as `"Price.range"` in `[messages]`, is used for every field of that type. Before, the key was accepted but never read.
 - A folder of `routes/` named `build`, `dist`, `out`, `target`, `vendor`, `test`, `tests` or `__tests__` is a route like any other, so `/vendor/items` answers and `"/vendor" = ["session"]` in `[middleware]` finds it. Before, such a folder was skipped without a message. Folders that start with a dot and `node_modules` are still skipped.
 - `salam sql generate` writes functions that `throw` when a query fails or `sql.Fill` refuses it, so a missing table or a lost connection is no longer the same as no rows, and the row structs are `pub`, which ends W333. With PostgreSQL, `$2` and `$1` give one parameter for each number in the order of the numbers, also when a number is used twice. Callers of generated functions now need `try`.
 - `db.postgres` frees the command text and the row count of each result, so a server that answers many queries no longer grows by about 32 to 64 bytes per call. A small growth that every `Query` shows, also on SQLite, is not part of this.
+  > > > > > > > origin/main
 - In an API project, a validated whole number type with `range = 0 to ...` answers a negative value with a `range` error, like a value that is too large. Before, `-1` was reported as the wrong type and the other fields were not checked.
 - In an API project, a middleware `Guard` that throws `Unavailable`, `Internal` or `Timeout` now answers 503, 500 or 504 and logs like a handler does. Before, every such error became 401 and the real cause was lost; errors about the caller still give 401, and `PermissionDenied` gives 403.
 - `mysql.Int64` no longer passes a whole number that does not fit in 64 bits (a large `BIGINT UNSIGNED`) off as a float and a wrong number without a sign. It still returns the nearest limit, but `Overflowed(result)` is now true, and the new `UInt64` reads such columns exactly. Part of #5903.

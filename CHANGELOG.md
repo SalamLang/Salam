@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- The layout style lesson lists which CSS at-rules have a typed form and says that `@supports`, `@layer`, `@property`, `@page`, `@counter-style`, `@scope` and `@container` go in a `style` element; a page test for each language pins that they reach the style sheet. Part of #901, #871, #864, #852, #778, #708.
+- `docs/GENERATED_FILES.md` lists every file and folder the compiler writes (program, `.salam-build`, web output, `dist`, `build/<platform>`, `salam.lock`, package and sysroot caches) and how to move or remove each. Fixes #1171.
 - `api.CallFrom(method, path, body, lang, headers, peer)` runs a test call with the address the caller seems to come from, so `Client()` and limits per address can be tested; `http.LocalPeer(h, addr)` sets it on a local request. Part of #5886.
 - `db.postgres` has `ExecArgs` and `QueryArgs` (on `Database`, `Txn` and as package functions). They take a `sql.Args` and send the values apart from the SQL text with the extended protocol, as `$1`, `$2`, so a value never becomes part of the statement. The shared `db.Connection` and `db.Tx` interfaces do not have them yet, and a query time limit is still open. Part of #5868.
 - `crypto.HashPasswordRounds(password, rounds)` hashes with a number of PBKDF2 rounds you choose, `PasswordRounds(encoded)` reads it back and `NeedsRehash(encoded)` is true for a hash with fewer than `RecommendedPasswordRounds` (600000) rounds, so a program can upgrade a hash after a successful login. Old hashes keep verifying. `HashPassword` still uses 1000 rounds until the PBKDF2 loop is fast enough for 600000 per login. Part of #5866.
@@ -32,6 +34,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Brotli in `compress`, and `Accept-Encoding` negotiation in `net.http`.
 - API projects: routes, middleware, validated types, JSON-RPC, gRPC, OpenAPI, generated clients and migrations, with `net.api` as their runtime. See `docs/design/API_SHAPE.md`.
 - `process.Command` has `max_output`, a limit for the output that is kept; `truncated` on the result says that it was reached.
+- `device.hid` (Persian `دستگاه.هید`) lists, opens, reads and writes HID devices such as lamps, scanners, pedals and own boards: input, output and feature reports and the report descriptor. It uses hidraw on Linux, where the user needs a udev rule, and WebHID in the browser. Other systems report that it is not supported.
 - `video.vp8` (Persian `ویدیو.وی پی هشت`) decodes VP8 video, the format of WebRTC calls, to NV12 frames for a live `gui.ui` canvas, and joins RTP payloads into frames. It is written in Salam and shares its code with the lossy WebP reader and writer of `image`. `vp8.NewEncoder` encodes NV12 frames to VP8 with a bitrate or a fixed quality, a size limit per frame and key frames on request, and `vp8.Splitter` cuts a frame into RTP payloads. Part of #5652.
 - `image.DecodeOptions` and `image.OpenOptions` (Persian `کدگشایی با گزینه`, `بازکردن با گزینه`) read a picture with a limit for its size, `ReadOptions.max_pixels`, which is checked before memory is taken for the picture.
 - The Android build is a Salam program now (`compiler/mobile/tool`) instead of a shell script, with the same options and the same APK. With no NDK installed it uses the native backend by itself, so `salam build --platform=android` needs no option and no Android tools. Icons are scaled to every size by Salam; before, without `sips` or ImageMagick, the full picture was stored in every size. Arrays in `salam.toml` may span several lines.
@@ -116,6 +119,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - After a syntax error inside a function, the compiler no longer piles on the errors that error causes: unused variable and parameter (E059, E062), a missing final `ret` (E071), unreachable or no-effect statements (E070, E110), mixed array elements (E056) and unknown names (E001) are not reported for that function, and unused functions and imports (E066) are not reported while a syntax error is open. Other functions are still checked in full, so a real error elsewhere still shows.
 
 ### Fixed
+
+- A route file whose `pub component` has no content (a page you have only just created) no longer stops the build with a false E060 "the if branch is empty" in `main.salam`; the route shows an empty page.
+- The on demand route browser test allows the cached trailing slash redirect, so the UI gate passes again.
 
 - A lambda that only reads its argument is no longer reported as E259 when the same name is handed to another function and also called directly with the same container. Part of #5391.
 - `lang` and `dir` written in a route component now set `<html lang dir>` of that page in a server render, in a prerendered page and after a client navigation (and go back to the page values on the next route). They were accepted and dropped. Part of #5938.

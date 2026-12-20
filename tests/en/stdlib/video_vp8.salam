@@ -347,7 +347,9 @@ func stream():
     mut start := bytes([16, 1, 2])
     mut more := bytes([0, 3])
     mut padding := Vector {} as Vector<u8>
-    testing.AssertFalse(joiner.Push(padding, 65534, 1 as u32, false))
+    testing.AssertFalse(
+        joiner.Push(padding, 65534, 1 as u32, false)
+    )
     testing.AssertFalse(joiner.Push(start, 65535, 2 as u32, false))
     testing.AssertFalse(joiner.Push(padding, 0, 2 as u32, false))
     testing.AssertTrue(joiner.Push(more, 1, 2 as u32, true))
@@ -426,6 +428,228 @@ func still():
     mem.Free(pixels as void*)
 end
 
+func scene(p: u8*, w: int, h: int, stride: int, kind: int, t: int):
+    mut noise := (t * 7919 + 17) as u32
+    repeat h in y:
+        repeat w in x:
+            mut v := 60 + ((x * 5 + y * 3) & 63)
+            if kind == 1:
+                inside := x >= 4 + 2 * t and x < 24 + 2 * t and y >= 6 + t and y < 24 + t
+                v = inside ? 200 - ((x - 2 * t) * 3 & 31) : v
+            else kind == 2:
+                noise = noise * (1664525 as u32) + (1013904223 as u32)
+                v = (noise >> 24) as int
+            end
+            p[y * stride + x] = v as u8
+        end
+    end
+    repeat (h + 1) / 2 in y:
+        repeat (w + 1) / 2 in x:
+            at := (h + y) * stride + 2 * x
+            p[at] = (kind == 2 ? (x * 37 + y * 91) & 255 : 110 + (x & 15)) as u8
+            p[at + 1] = (kind == 1 ? 150 : 120 + (y & 7)) as u8
+        end
+    end
+end
+
+func far_off(p: u8*, stride: int, f: vp8.Frame): int:
+    mut sum := 0
+    repeat f.height + (f.height + 1) / 2 in y:
+        repeat y < f.height ? f.width : (f.width + 1) / 2 * 2 in x:
+            d := (p[y * stride + x] as int) - (f.pixels[y * f.stride + x] as int)
+            sum += d * d
+        end
+    end
+    ret sum / (f.width * (f.height + (f.height + 1) / 2))
+end
+
+func run_scene(
+    name: str,
+    settings: vp8.EncoderSettings,
+    kinds: int[],
+    each_kind: int,
+    ask: int,
+    most_error: int
+):
+    stride := settings.width + 9
+    rows := settings.height + (settings.height + 1) / 2
+    pixels := mem.AllocateZeroed((stride * rows) as u64) as u8*
+    mut e := vp8.NewEncoder(settings)
+    mut d := vp8.NewDecoder(settings.width, settings.height)
+    testing.AssertTrue(e.Ready())
+    mut keys := 0
+    mut largest := 0
+    mut total := 0
+    mut right := 0
+    mut near := 0
+    mut n := 0
+    each kind in kinds:
+        repeat each_kind in t:
+            scene(pixels, settings.width, settings.height, stride, kind, t)
+            if n == ask:
+                e.RequestKeyFrame()
+            end
+            mut ok := false
+            p := e.Encode(pixels, stride, ok)
+            mut good := false
+            f := d.Decode(p.data as void*, p.size, good)
+            if ok and good and not f.damaged and f.shown and f.key == p.key:
+                right++
+                near += far_off(pixels, stride, f) <= most_error ? 1 : 0
+            end
+            keys += p.key ? 1 : 0
+            largest = p.size > largest ? p.size : largest
+            total += p.size
+            n++
+        end
+    end
+    limit := settings.max_frame == 0 ? 1 << 30 : settings.max_frame
+    fits := settings.bitrate == 0 or total <= settings.bitrate / 8 * n / settings.frame_rate +
+        settings.bitrate / 16
+    println name,
+        n,
+        "right",
+        right,
+        "near",
+        near,
+        "keys",
+        keys,
+        "in limit",
+        largest <= limit,
+        "in rate",
+        fits
+    e.Free()
+    e.Free()
+    testing.AssertFalse(e.Ready())
+    d.Free()
+    mem.Free(pixels as void*)
+end
+
+func plan(width: int, height: int, bitrate: int, quality: int, max_frame: int): vp8.EncoderSettings:
+    ret vp8.EncoderSettings {
+        width = width,
+        height = height,
+        bitrate = bitrate,
+        quality = quality,
+        max_frame = max_frame
+    }
+end
+
+func refuse():
+    mut bad := 0
+    each s in [
+        plan(0, 10, 0, 75, 0), plan(10, 0, 0, 75, 0), plan(
+            16384, 16, 0, 75, 0
+        ), plan(16, 16, -1, 75, 0), plan(64, 64, 0, 75, 207), plan(64, 64, 0, 75, -1)
+    ]:
+        mut e := vp8.NewEncoder(s)
+        mut ok := true
+        pixels := mem.AllocateZeroed(64 as u64) as u8*
+        _ := e.Encode(pixels, 16, ok)
+        bad += e.Ready() or ok ? 1 : 0
+        mem.Free(pixels as void*)
+        e.Free()
+    end
+    mut slow := plan(16, 16, 1000, 75, 0)
+    slow.frame_rate = 0
+    mut none := vp8.NewEncoder(slow)
+    testing.AssertFalse(none.Ready())
+    none.Free()
+    mut e := vp8.NewEncoder(plan(64, 64, 100000, 75, 208))
+    testing.AssertEqInt(e.MinMaxFrame(), 208)
+    testing.AssertFalse(e.SetMaxFrame(207))
+    testing.AssertTrue(e.SetMaxFrame(0))
+    testing.AssertFalse(e.SetBitrate(0))
+    testing.AssertTrue(e.SetBitrate(50000))
+    testing.AssertFalse(e.SetFrameRate(241))
+    testing.AssertTrue(e.SetFrameRate(15))
+    mut ok := true
+    _ := e.Encode(null, 64, ok)
+    testing.AssertFalse(ok)
+    pixels := mem.AllocateZeroed((64 * 96) as u64) as u8*
+    _ := e.Encode(pixels, 63, ok)
+    testing.AssertFalse(ok)
+    first := e.Encode(pixels, 64, ok)
+    testing.AssertTrue(ok and first.key)
+    second := e.Encode(pixels, 64, ok)
+    testing.AssertTrue(ok and not second.key and second.size < 60)
+    e.Reset()
+    third := e.Encode(pixels, 64, ok)
+    testing.AssertTrue(ok and third.key and third.quantizer > 3)
+    e.Free()
+    mut fixed := vp8.NewEncoder(plan(64, 64, 0, 75, 0))
+    testing.AssertFalse(fixed.SetBitrate(1000))
+    fixed.Free()
+    mem.Free(pixels as void*)
+    println "refused", bad == 0
+end
+
+func split(picture: int, max_payload: int, lose: int):
+    pixels := mem.AllocateZeroed((73 * 63) as u64) as u8*
+    mut e := vp8.NewEncoder(plan(64, 42, 0, 90, 0))
+    mut d := vp8.NewDecoder(64, 42)
+    mut splitter := vp8.Splitter { picture = picture, max_payload = max_payload }
+    mut joiner := vp8.Joiner {}
+    mut sequence := 65500
+    mut whole := 0
+    mut lost := 0
+    mut small := true
+    mut last := -1
+    repeat 10 in n:
+        scene(pixels, 64, 42, 73, 1, n)
+        mut ok := false
+        p := e.Encode(pixels, 73, ok)
+        count := splitter.Split(p)
+        repeat count in i:
+            mut part := splitter.Payload(i)
+            small = small and part.Len() <= max_payload and part.Len() > 0
+            mut info := vp8.PayloadInfo {}
+            small = small and vp8.ParsePayload(part, info) and info.first == (i == 0)
+            last = info.picture
+            if n * 100 + i != lose and joiner.Push(
+                part, sequence, (n * 3000) as u32, i == count - 1
+            ):
+                f := d.Decode(joiner.data.data as void*, joiner.data.Len(), ok)
+                whole += ok and joiner.data.Len() == p.size and far_off(pixels, 73, f) < 60 ? 1 : 0
+            end
+            lost += joiner.TakeLost() ? 1 : 0
+            sequence = (sequence + 1) & 65535
+            part.Free()
+        end
+    end
+    mut none := splitter.Payload(-1)
+    testing.AssertEqInt(none.Len(), 0)
+    none.Free()
+    println "split", whole, "whole", lost, "lost", "fits", small, "picture", last
+    testing.AssertEqInt(splitter.Split(vp8.Packet {}), 0)
+    joiner.Free()
+    d.Free()
+    e.Free()
+    mem.Free(pixels as void*)
+end
+
+func encode():
+    run_scene("fixed", plan(51, 35, 0, 90, 0), [1], 12, 5, 40)
+    run_scene("one pixel", plan(1, 1, 0, 90, 0), [0, 2], 3, -1, 60)
+    run_scene("thin", plan(3, 70, 64000, 0, 0), [0, 1], 6, -1, 200)
+    run_scene("rate", plan(96, 64, 120000, 0, 0), [1], 30, 20, 120)
+    run_scene("noise", plan(96, 64, 60000, 0, 0), [2], 40, -1, 1 << 20)
+    run_scene("cap", plan(96, 64, 400000, 0, 700), [0, 2, 0], 20, 45, 1 << 20)
+    run_scene("least", plan(96, 64, 0, 100, 212), [2, 1, 2], 4, 6, 1 << 20)
+    refuse()
+    split(-1, 60, -1)
+    split(32765, 60, -1)
+    split(5, 60, 301)
+    mut tight := vp8.Splitter { max_payload = 1 }
+    one := mem.AllocateZeroed(4 as u64) as u8*
+    testing.AssertEqInt(tight.Split(vp8.Packet { data = one, size = 4 }), 0)
+    tight.max_payload = 20
+    testing.AssertEqInt(tight.Split(vp8.Packet { data = one, size = 4 }), 0)
+    tight.max_payload = 21
+    testing.AssertEqInt(tight.Split(vp8.Packet { data = one, size = 4 }), 1)
+    mem.Free(one as void*)
+end
+
 func main(): int:
     mut moving := load(MOVING)
     mut full_pixel := load(FULL_PIXEL)
@@ -466,6 +690,7 @@ func main(): int:
     late()
     stream()
     still()
+    encode()
 
     want.Free()
     want_full.Free()

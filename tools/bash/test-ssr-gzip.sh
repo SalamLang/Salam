@@ -31,6 +31,9 @@ cp -R "$root/tests/en/ssr/gzip" site
     exit 1
 }
 
+jsname=$(ls dist/public | grep -E '^index\.[0-9a-f]{10}\.js$' | head -1)
+cssname=$(ls dist/public | grep -E '^index\.[0-9a-f]{10}\.css$' | head -1)
+
 start() {
     PORT=0 HOST=127.0.0.1 "$@" ./dist/server >server.log 2>&1 &
     pid=$!
@@ -50,47 +53,49 @@ hdr() {
 }
 
 start env
-for path in / /index.js /index.css /small; do
-    echo "== $path gzip"
+for path in / "/$jsname" "/$cssname" /small; do
+    label=$(echo "$path" | sed -E 's/\.[0-9a-f]{10}\./\./')
+    echo "== $label gzip"
     hdr Content-Encoding -H 'Accept-Encoding: gzip' "$url$path"
     hdr Vary -H 'Accept-Encoding: gzip' "$url$path"
-    echo "== $path identity"
+    echo "== $label identity"
     hdr Content-Encoding "$url$path"
     hdr Vary "$url$path"
 done
-for path in /index.js /index.css; do
+for path in "/$jsname" "/$cssname"; do
+    label=$(echo "$path" | sed -E 's/\.[0-9a-f]{10}\./\./')
     curl -s -H 'Accept-Encoding: gzip' "$url$path" | gunzip >got.out
-    cmp -s got.out "dist/public$path" && echo "$path round trip ok" || echo "$path round trip differs"
+    cmp -s got.out "dist/public$path" && echo "$label round trip ok" || echo "$label round trip differs"
     plain=$(curl -s "$url$path" | wc -c)
     zipped=$(curl -s -H 'Accept-Encoding: gzip' "$url$path" | wc -c)
-    [ "$zipped" -lt "$plain" ] && echo "$path smaller" || echo "$path not smaller"
+    [ "$zipped" -lt "$plain" ] && echo "$label smaller" || echo "$label not smaller"
     declared=$(hdr Content-Length -H 'Accept-Encoding: gzip' "$url$path" | tr -d ' ')
-    [ "$declared" = "$zipped" ] && echo "$path length matches" || echo "$path length differs"
+    [ "$declared" = "$zipped" ] && echo "$label length matches" || echo "$label length differs"
 done
 echo "== q=0"
-hdr Content-Encoding -H 'Accept-Encoding: gzip;q=0' "$url/index.js"
+hdr Content-Encoding -H 'Accept-Encoding: gzip;q=0' "$url/$jsname"
 echo "== range"
-curl -s -o /dev/null -w '%{http_code} %{size_download}\n' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-9' "$url/index.js"
+curl -s -o /dev/null -w '%{http_code} %{size_download}\n' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-9' "$url/$jsname"
 echo "== etag"
-plain_tag=$(hdr ETag "$url/index.js" | tr -d ' ')
-gz_tag=$(hdr ETag -H 'Accept-Encoding: gzip' "$url/index.js" | tr -d ' ')
+plain_tag=$(hdr ETag "$url/$jsname" | tr -d ' ')
+gz_tag=$(hdr ETag -H 'Accept-Encoding: gzip' "$url/$jsname" | tr -d ' ')
 [ "$plain_tag" != "$gz_tag" ] && echo "tags differ" || echo "tags equal"
-curl -s -o /dev/null -w '%{http_code}\n' -H 'Accept-Encoding: gzip' -H "If-None-Match: $gz_tag" "$url/index.js"
-curl -s -o /dev/null -w '%{http_code}\n' -H 'Accept-Encoding: gzip' -H "If-None-Match: $plain_tag" "$url/index.js"
-curl -s -o /dev/null -w '%{http_code}\n' -H "If-None-Match: $plain_tag" "$url/index.js"
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Accept-Encoding: gzip' -H "If-None-Match: $gz_tag" "$url/$jsname"
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Accept-Encoding: gzip' -H "If-None-Match: $plain_tag" "$url/$jsname"
+curl -s -o /dev/null -w '%{http_code}\n' -H "If-None-Match: $plain_tag" "$url/$jsname"
 echo "== head"
-hdr Content-Encoding -X HEAD -H 'Accept-Encoding: gzip' "$url/index.js"
+hdr Content-Encoding -X HEAD -H 'Accept-Encoding: gzip' "$url/$jsname"
 stop
 
-gzip -k -9 dist/public/index.js
-touch -d '+1 minute' dist/public/index.js.gz
+gzip -k -9 dist/public/$jsname
+touch -d '+1 minute' dist/public/$jsname.gz
 echo "== precompressed"
 start env
-curl -s -H 'Accept-Encoding: gzip' "$url/index.js" | cmp -s - dist/public/index.js.gz && echo "uses index.js.gz" || echo "ignores index.js.gz"
+curl -s -H 'Accept-Encoding: gzip' "$url/$jsname" | cmp -s - dist/public/$jsname.gz && echo "uses index.js.gz" || echo "ignores index.js.gz"
 stop
 
 echo "== switched off"
 start env SALAM_GZIP=0
-hdr Content-Encoding -H 'Accept-Encoding: gzip' "$url/index.js"
+hdr Content-Encoding -H 'Accept-Encoding: gzip' "$url/$jsname"
 hdr Content-Encoding -H 'Accept-Encoding: gzip' "$url/"
 stop

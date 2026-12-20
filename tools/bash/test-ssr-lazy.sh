@@ -28,7 +28,9 @@ cp -R "$root/tests/$lang/ssr/lazy" site
     exit 1
 }
 echo "build ok"
-js=dist/public/index.js
+jsname=$(ls dist/public | grep -E '^index\.[0-9a-f]{10}\.js$' | head -1)
+cssname=$(ls dist/public | grep -E '^index\.[0-9a-f]{10}\.css$' | head -1)
+js=dist/public/$jsname
 
 if [ "$lang" = fa ]; then
     set -- "واژه‌های خانه" "واژه‌های درباره" "واژه‌های آغاز" "واژه‌های نصب" "فهرست مستندات" \

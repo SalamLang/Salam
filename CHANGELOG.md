@@ -116,6 +116,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A lambda that only reads its argument is no longer reported as E259 when the same name is handed to another function and also called directly with the same container. Part of #5391.
 - `lang` and `dir` written in a route component now set `<html lang dir>` of that page in a server render, in a prerendered page and after a client navigation (and go back to the page values on the next route). They were accepted and dropped. Part of #5938.
 - `salam lsp` analyses a file of an API project with the whole project around it, so types, functions and includes from other folders are no longer reported as unknown (#5891)
 - In an API project, a missing required key no longer hides the other errors of the input: `{"name":"","price":5}` now reports the missing `title` and the length of `name` in one answer. Part of #5884.
@@ -132,6 +133,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - A folder of `routes/` named `build`, `dist`, `out`, `target`, `vendor`, `test`, `tests` or `__tests__` is a route like any other, so `/vendor/items` answers and `"/vendor" = ["session"]` in `[middleware]` finds it. Before, such a folder was skipped without a message. Folders that start with a dot and `node_modules` are still skipped.
 - `salam sql generate` writes functions that `throw` when a query fails or `sql.Fill` refuses it, so a missing table or a lost connection is no longer the same as no rows, and the row structs are `pub`, which ends W333. With PostgreSQL, `$2` and `$1` give one parameter for each number in the order of the numbers, also when a number is used twice. Callers of generated functions now need `try`.
 - `db.postgres` frees the command text and the row count of each result, so a server that answers many queries no longer grows by about 32 to 64 bytes per call. A small growth that every `Query` shows, also on SQLite, is not part of this.
+  > > > > > > > origin/main
 - In an API project, a validated whole number type with `range = 0 to ...` answers a negative value with a `range` error, like a value that is too large. Before, `-1` was reported as the wrong type and the other fields were not checked.
 - In an API project, a middleware `Guard` that throws `Unavailable`, `Internal` or `Timeout` now answers 503, 500 or 504 and logs like a handler does. Before, every such error became 401 and the real cause was lost; errors about the caller still give 401, and `PermissionDenied` gives 403.
 - `mysql.Int64` no longer passes a whole number that does not fit in 64 bits (a large `BIGINT UNSIGNED`) off as a float and a wrong number without a sign. It still returns the nearest limit, but `Overflowed(result)` is now true, and the new `UInt64` reads such columns exactly. Part of #5903.

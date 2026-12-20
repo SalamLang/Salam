@@ -128961,6 +128961,2072 @@ _xi_quiet.Set(i, wanted ? time.MonoMillis() + (ms as i64) : 0 as i64)
 ret wanted ? _xi_motors(i, strong, weak) : _xi_motors(i, 0.0, 0.0)
 end
 end
+package hid
+const _DEEP := 16
+func _find_report(d: Descriptor, kind: ReportKind, id: int): int:
+repeat d.reports.Len() in i:
+if d.reports[i].id == id and d.reports[i].kind == kind:
+ret i
+end
+end
+ret -1
+end
+func _numbered(d: Descriptor): bool:
+each one in d.reports:
+if one.id != 0:
+ret true
+end
+end
+ret false
+end
+func _grow(d &: Descriptor, kind: ReportKind, id: int, bits: int): bool:
+i := _find_report(d, kind, id)
+if i < 0:
+d.reports.Push(ReportInfo { id = id, kind = kind, size = (bits + 7) / 8, bits = bits })
+ret bits <= _MOST * 8
+end
+mut one := d.reports.Get(i)
+if one.bits + bits > _MOST * 8:
+ret false
+end
+one.bits += bits
+one.size = (one.bits + 7) / 8
+d.reports.Set(i, one)
+ret true
+end
+func _parse(bytes: Vector<u8>): Descriptor:
+mut d := Descriptor {}
+mut kept := Vector {} as Vector<int>
+mut page := 0
+mut size := 0
+mut count := 0
+mut id := 0
+mut usage := -1
+mut usage_page := -1
+mut depth := 0
+mut whole := bytes.Len() > 0
+mut top := false
+mut at := 0
+until whole and at < bytes.Len():
+head := bytes[at] as int
+if head == 0xfe:
+if at + 2 >= bytes.Len():
+whole = false
+else:
+at += 3 + (bytes[at + 1] as int)
+whole = at <= bytes.Len()
+end
+continue
+end
+mut n := head & 3
+if n == 3:
+n = 4
+end
+if at + n >= bytes.Len():
+whole = false
+break
+end
+mut v := 0 as i64
+repeat n in k:
+v |= (bytes[at + 1 + k] as i64) << (k * 8)
+end
+at += 1 + n
+what := head & 0xfc
+if what == 0x04:
+page = (v & 0xffff) as int
+else what == 0x74:
+whole = v <= 256
+size = whole ? v as int : 0
+else what == 0x94:
+whole = v <= (_MOST * 8) as i64
+count = whole ? v as int : 0
+else what == 0x84:
+whole = v > 0 and v < 256
+id = whole ? v as int : 0
+else what == 0xa4:
+whole = kept.Len() < _DEEP * 4
+each x in [page, size, count, id]:
+kept.Push(x)
+end
+else what == 0xb4:
+whole = kept.Len() >= 4
+if whole:
+base := kept.Len() - 4
+page = kept[base]
+size = kept[base + 1]
+count = kept[base + 2]
+id = kept[base + 3]
+repeat 4:
+_gone := kept.Pop()
+end
+end
+else what == 0x08:
+if usage < 0:
+usage = (v & 0xffff) as int
+usage_page = n == 4 ? ((v >> 16) & 0xffff) as int : -1
+end
+else what == 0xa0:
+if depth == 0 and not top:
+top = true
+d.usage = usage < 0 ? 0 : usage
+d.usage_page = usage >= 0 and usage_page >= 0 ? usage_page : page
+end
+depth++
+usage = -1
+else what == 0xc0:
+depth--
+whole = depth >= 0
+usage = -1
+else what == 0x80 or what == 0x90 or what == 0xb0:
+kind := what == 0x80 ? ReportKind.Input : (what == 0x90 ? ReportKind.Output : ReportKind.Feature)
+if size > 0 and count > 0:
+whole = (size as i64) * (count as i64) <= (_MOST * 8) as i64
+if whole:
+whole = _grow(d, kind, id, size * count)
+end
+end
+usage = -1
+end
+end
+kept.Free()
+if not whole or depth != 0 or not top:
+d.reports.Free()
+ret Descriptor {}
+end
+d.valid = true
+ret d
+end
+func _fit(d: Descriptor, kind: ReportKind, report: int, data: Vector<u8>, out &: Vector<u8>): bool:
+out.Clear()
+i := _find_report(d, kind, report)
+if i < 0:
+ret false
+end
+if data.Len() > d.reports[i].size:
+ret false
+end
+each x in data:
+out.Push(x)
+end
+until out.Len() < d.reports[i].size:
+out.Push(0 as u8)
+end
+ret true
+end
+@en "hid"
+@fa "هید"
+package hid
+import gui.device
+const _MOST := 4096
+const _OPEN_MOST := 16
+const _HELD_MOST := 64
+mut _listening := false
+mut _session := 0
+mut _asked := false
+mut _inside := false
+mut _runs := 0
+mut _filters := Vector {} as Vector<int>
+mut _devices := Vector {} as Vector<Device>
+mut _shapes := Vector {} as Vector<Descriptor>
+mut _held := Vector {} as Vector<_Held>
+mut _feature := Report {}
+mut _feature_state := 0
+mut _feature_turn := 0
+mut _on_report := Vector {} as Vector<func (Report)>
+mut _on_devices := Vector {} as Vector<func ()>
+@en "AccessState"
+@fa "حالت‌دسترسی"
+pub enum AccessState:
+@en "Idle"
+@fa "بیکار"
+Idle, @en "Waiting"
+@fa "منتظر"
+Waiting, @en "Ready"
+@fa "آماده"
+Ready, @en "Denied"
+@fa "رد شده"
+Denied, @en "Failed"
+@fa "ناموفق"
+Failed
+end
+@en "OpenState"
+@fa "حالت‌گشودن"
+pub enum OpenState:
+@en "Closed"
+@fa "نا گشوده"
+Closed, @en "Opening"
+@fa "در حال گشودن"
+Opening, @en "Open"
+@fa "گشوده"
+Open, @en "Denied"
+@fa "رد شده"
+Denied, @en "Failed"
+@fa "ناموفق"
+Failed, @en "Gone"
+@fa "جدا شده"
+Gone
+end
+@en "ReportKind"
+@fa "نوع‌گزارش"
+pub enum ReportKind:
+@en "Input"
+@fa "ورودی"
+Input, @en "Output"
+@fa "خروجی"
+Output, @en "Feature"
+@fa "ویژگی"
+Feature
+end
+@en "ReportInfo"
+@fa "آگاهی‌گزارش"
+pub struct ReportInfo:
+@en "id"
+@fa "شناسه"
+pub id: int = 0
+@en "kind"
+@fa "نوع"
+pub kind: ReportKind = ReportKind.Input
+@en "size"
+@fa "اندازه"
+pub size: int = 0
+@en "bits"
+@fa "بیت ها"
+pub bits: int = 0
+end
+@en "Descriptor"
+@fa "توصیفگر"
+pub struct Descriptor:
+@en "valid"
+@fa "معتبر"
+pub valid: bool = false
+@en "usage_page"
+@fa "صفحه کاربرد"
+pub usage_page: int = 0
+@en "usage"
+@fa "کاربرد"
+pub usage: int = 0
+@en "reports"
+@fa "گزارش ها"
+pub reports: Vector<ReportInfo> = Vector {}
+end
+@en "Device"
+@fa "دستگاه"
+pub struct Device:
+@en "id"
+@fa "شناسه"
+pub id: str = ""
+@en "name"
+@fa "نام"
+pub name: str = ""
+@en "serial"
+@fa "سریال"
+pub serial: str = ""
+@en "vendor"
+@fa "سازنده"
+pub vendor: int = 0
+@en "product"
+@fa "محصول"
+pub product: int = 0
+@en "usage_page"
+@fa "صفحه کاربرد"
+pub usage_page: int = 0
+@en "usage"
+@fa "کاربرد"
+pub usage: int = 0
+end
+@en "Report"
+@fa "گزارش"
+pub struct Report:
+@en "device"
+@fa "دستگاه"
+pub device: str = ""
+@en "id"
+@fa "شناسه"
+pub id: int = 0
+@en "data"
+@fa "داده"
+pub data: Vector<u8> = Vector {}
+@en "time"
+@fa "زمان"
+pub time: f64 = 0.0
+end
+struct _Held:
+pub id: str = ""
+pub run: int = 0
+pub state: int = 0
+pub sent: int = 0
+pub turn: int = 0
+pub last: Report = Report {}
+end
+func _access(state: int): AccessState:
+ret match state:
+1: AccessState.Waiting end
+2: AccessState.Ready end
+3: AccessState.Denied end
+4: AccessState.Failed end
+else: AccessState.Idle end
+end
+end
+func _allowed(vendor: int, product: int): bool:
+repeat _filters.Len() / 2 in i:
+v := _filters[i * 2]
+p := _filters[i * 2 + 1]
+if v == 0 or (v == vendor and (p == 0 or p == product)):
+ret true
+end
+end
+ret false
+end
+func _find_device(id: str): int:
+repeat _devices.Len() in i:
+if _devices[i].id == id:
+ret i
+end
+end
+ret -1
+end
+func _find_held(id: str): int:
+repeat _held.Len() in i:
+if _held[i].id == id:
+ret i
+end
+end
+ret -1
+end
+func _run_of(id: str): int:
+i := _find_held(id)
+ret i >= 0 and _held[i].state == 2 ? _held[i].run : 0
+end
+func _set_open(id: str, run: int, state: int):
+i := _find_held(id)
+if i >= 0 and _held[i].run == run:
+mut h := _held.Get(i)
+h.state = state
+_held.Set(i, h)
+end
+end
+func _opening(id: str, run: int): bool:
+i := _find_held(id)
+ret i >= 0 and _held[i].run == run and _held[i].state == 1
+end
+func _holds(id: str): bool:
+i := _find_held(id)
+ret i >= 0 and (_held[i].state == 1 or _held[i].state == 2)
+end
+func _set_sent(id: str, run: int, turn: int, state: int):
+i := _find_held(id)
+if i >= 0 and _held[i].run == run and _held[i].turn == turn:
+mut h := _held.Get(i)
+h.sent = state
+_held.Set(i, h)
+end
+end
+func _set_feature(good: bool, bytes: Vector<u8>):
+_feature_state = good ? 2 : 4
+_feature.data.Clear()
+if good:
+each x in bytes:
+_feature.data.Push(x)
+end
+end
+end
+func _clear_shapes():
+each d in _shapes:
+d.reports.Free()
+end
+_shapes.Clear()
+end
+func _drop_held(i: int):
+mut h := _held.Get(i)
+h.last.data.Free()
+_held.RemoveAt(i)
+end
+func _look():
+_devices.Clear()
+_clear_shapes()
+_os_devices(_devices, _shapes)
+mut i := _devices.Len() - 1
+until i >= 0:
+if not _allowed(_devices[i].vendor, _devices[i].product):
+mut d := _shapes.Get(i)
+d.reports.Free()
+_devices.RemoveAt(i)
+_shapes.RemoveAt(i)
+end
+i--
+end
+repeat _held.Len() in k:
+if (_held[k].state == 1 or _held[k].state == 2) and _find_device(_held[k].id) < 0:
+mut h := _held.Get(k)
+h.state = 5
+_held.Set(k, h)
+if _feature_state == 1 and _feature.device == h.id:
+_feature_state = 4
+end
+end
+end
+end
+func _keep_last(r: Report):
+i := _find_held(r.device)
+if i >= 0:
+mut h := _held.Get(i)
+h.last.data.Free()
+h.last = Report { device = h.id, id = r.id, data = r.data.Copy(), time = r.time }
+_held.Set(i, h)
+end
+end
+func _sync(): bool:
+if not _asked or _inside:
+ret false
+end
+flags := _os_poll()
+if flags == 0:
+ret false
+end
+mine := _session
+_inside = true
+if (flags & 2) != 0:
+_look()
+end
+if (flags & 1) != 0:
+mut got := _os_take()
+defer got.Free()
+mut runs := Vector {} as Vector<int>
+defer runs.Free()
+each r in got:
+runs.Push(_run_of(r.device))
+end
+each k, r in got:
+mut wanted := _session == mine and runs[k] > 0 and _run_of(r.device) == runs[k]
+if wanted:
+_keep_last(r)
+wanted = _on_report.Len() > 0
+end
+if wanted:
+hook := _on_report.Get(0)
+hook(r)
+else:
+r.data.Free()
+end
+end
+end
+if (flags & 6) != 0 and _session == mine and _on_devices.Len() > 0:
+hook := _on_devices.Get(0)
+hook()
+end
+_inside = false
+ret true
+end
+func _listen():
+if not _listening:
+_listening = true
+device.Listen(
+():
+_done := _sync()
+end
+)
+end
+end
+func _ready(id: str): int:
+ret _run_of(id) > 0 ? _find_device(id) : -1
+end
+func _begin_send(h: int): int:
+mut one := _held.Get(h)
+one.turn++
+one.sent = 1
+turn := one.turn
+_held.Set(h, one)
+ret turn
+end
+func _send(id: str, kind: ReportKind, report: int, data: Vector<u8>): bool:
+at := _ready(id)
+if at < 0:
+ret false
+end
+mut whole := Vector {} as Vector<u8>
+defer whole.Free()
+if not _fit(_shapes[at], kind, report, data, whole):
+k := _find_held(id)
+_set_sent(id, _held[k].run, _begin_send(k), 4)
+ret false
+end
+h := _find_held(id)
+run := _held[h].run
+turn := _begin_send(h)
+state := _os_send(id, run, turn, kind == ReportKind.Feature, report, whole)
+if state != 1:
+_set_sent(id, run, turn, state)
+end
+ret state != 4
+end
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+ret _os_supported()
+end
+@en "RequestAccess"
+@fa "درخواست دسترسی"
+pub func RequestAccess(vendor: int, product: int): bool:
+if not _os_supported() or vendor < 0 or vendor > 0xffff or product < 0 or product > 0xffff or (vendor == 0 and product != 0):
+ret false
+end
+if _asked and _os_state() == 1:
+ret false
+end
+_listen()
+if not _asked:
+_session++
+_filters.Clear()
+end
+_asked = true
+mut known := false
+repeat _filters.Len() / 2 in i:
+if _filters[i * 2] == vendor and _filters[i * 2 + 1] == product:
+known = true
+end
+end
+if not known:
+_filters.Push(vendor)
+_filters.Push(product)
+end
+if not _os_request(vendor, product):
+if _filters.Len() <= 2:
+_asked = false
+end
+ret false
+end
+_look()
+ret true
+end
+@en "AccessStatus"
+@fa "وضعیت دسترسی"
+pub func AccessStatus(): AccessState:
+ret _access(_os_state())
+end
+@en "EndAccess"
+@fa "رها کردن دسترسی"
+pub func EndAccess():
+if _asked:
+_asked = false
+_session++
+until _held.Len() > 0:
+_drop_held(_held.Len() - 1)
+end
+_devices.Clear()
+_clear_shapes()
+_filters.Clear()
+if _feature_state == 1:
+_feature_state = 4
+end
+_os_end()
+end
+end
+@en "Update"
+@fa "به روز کردن"
+pub func Update(): bool:
+ret _sync()
+end
+@en "Devices"
+@fa "دستگاه ها"
+pub func Devices(): Vector<Device>:
+mut out := Vector {} as Vector<Device>
+each one in _devices:
+out.Push(one)
+end
+ret out
+end
+@en "OnDevices"
+@fa "هنگام تغییر دستگاه ها"
+pub func OnDevices(hook: func ()):
+_on_devices.Clear()
+_on_devices.Push(hook)
+end
+@en "Open"
+@fa "گشودن"
+pub func Open(id: str): bool:
+if not _asked or _find_device(id) < 0:
+ret false
+end
+i := _find_held(id)
+if i >= 0 and (_held[i].state == 1 or _held[i].state == 2):
+ret true
+end
+mut busy := 0
+mut idle := -1
+repeat _held.Len() in k:
+if _held[k].state == 1 or _held[k].state == 2:
+busy++
+else idle < 0:
+idle = k
+end
+end
+if i >= 0:
+_drop_held(i)
+else _held.Len() >= _HELD_MOST and idle >= 0:
+_drop_held(idle)
+end
+_runs++
+run := _runs
+_held.Push(_Held { id = _devices[_find_device(id)].id, run = run, state = 1 })
+state := busy < _OPEN_MOST ? _os_open(id, run) : 4
+if state != 1:
+_set_open(id, run, state)
+end
+ret state == 1 or state == 2
+end
+@en "Close"
+@fa "بستن"
+pub func Close(id: str):
+i := _find_held(id)
+if i >= 0:
+state := _held[i].state
+_drop_held(i)
+if _feature_state == 1 and _feature.device == id:
+_feature_state = 4
+end
+if state == 1 or state == 2:
+_os_close(id)
+end
+end
+end
+@en "IsOpen"
+@fa "گشوده است"
+pub func IsOpen(id: str): bool:
+ret _run_of(id) > 0
+end
+@en "OpenStatus"
+@fa "وضعیت گشودن"
+pub func OpenStatus(id: str): OpenState:
+i := _find_held(id)
+ret match i < 0 ? 0 : _held[i].state:
+1: OpenState.Opening end
+2: OpenState.Open end
+3: OpenState.Denied end
+4: OpenState.Failed end
+5: OpenState.Gone end
+else: OpenState.Closed end
+end
+end
+@en "Describe"
+@fa "شرح دستگاه"
+pub func Describe(id: str): Descriptor:
+i := _find_device(id)
+if i < 0:
+ret Descriptor {}
+end
+mut d := _shapes.Get(i)
+d.reports = d.reports.Copy()
+ret d
+end
+@en "ParseDescriptor"
+@fa "خواندن توصیفگر"
+pub func ParseDescriptor(bytes: Vector<u8>): Descriptor:
+ret _parse(bytes)
+end
+@en "OnReport"
+@fa "هنگام گزارش"
+pub func OnReport(hook: func (Report)):
+_on_report.Clear()
+_on_report.Push(hook)
+end
+@en "LastReport"
+@fa "واپسین گزارش"
+pub func LastReport(id: str): Report:
+i := _find_held(id)
+if i < 0:
+ret Report {}
+end
+mut r := _held[i].last
+r.data = r.data.Copy()
+ret r
+end
+@en "Dropped"
+@fa "گزارش های از دست رفته"
+pub func Dropped(id: str): int:
+ret _run_of(id) > 0 ? _os_dropped(id) : 0
+end
+@en "Send"
+@fa "فرستادن"
+pub func Send(id: str, report: int, data: Vector<u8>): bool:
+ret _send(id, ReportKind.Output, report, data)
+end
+@en "SendFeature"
+@fa "فرستادن ویژگی"
+pub func SendFeature(id: str, report: int, data: Vector<u8>): bool:
+ret _send(id, ReportKind.Feature, report, data)
+end
+@en "SendStatus"
+@fa "وضعیت فرستادن"
+pub func SendStatus(id: str): AccessState:
+i := _find_held(id)
+ret _access(i < 0 ? 0 : _held[i].sent)
+end
+@en "RequestFeature"
+@fa "درخواست ویژگی"
+pub func RequestFeature(id: str, report: int): bool:
+at := _ready(id)
+if at < 0 or _feature_state == 1:
+ret false
+end
+k := _find_report(_shapes[at], ReportKind.Feature, report)
+if k < 0:
+ret false
+end
+_feature_turn++
+_feature.data.Free()
+_feature = Report { device = _devices[at].id, id = report }
+_feature_state = 1
+_os_feature(id, _run_of(id), report, _shapes[at].reports[k].size)
+ret _feature_state != 4
+end
+@en "FeatureStatus"
+@fa "وضعیت ویژگی"
+pub func FeatureStatus(): AccessState:
+ret _access(_feature_state)
+end
+@en "Feature"
+@fa "ویژگی"
+pub func Feature(): Report:
+mut r := _feature
+r.data = r.data.Copy()
+ret r
+end
+package hid
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+import gui.device
+import os.internal.hidraw
+end
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+mut _raw_watch := 0
+mut _raw_on := false
+func _os_supported(): bool:
+ret true
+end
+func _os_request(_vendor: int, _product: int): bool:
+if not _raw_on:
+if not hidraw.Start():
+ret false
+end
+_raw_on = true
+_raw_watch = device.Watch(4, (): ret hidraw.Pump() != 0 end)
+end
+ret true
+end
+func _os_state(): int:
+ret _raw_on ? 2 : 0
+end
+func _os_end():
+if _raw_watch != 0:
+device.Unwatch(_raw_watch)
+_raw_watch = 0
+end
+_raw_on = false
+hidraw.Stop()
+end
+func _os_poll(): int:
+_flags := hidraw.Pump()
+ret hidraw.Flags()
+end
+func _os_devices(out &: Vector<Device>, shapes &: Vector<Descriptor>):
+repeat hidraw.Count() in i:
+node := hidraw.At(i)
+d := _parse(node.shape)
+out.Push(Device {
+id = node.id,
+name = node.name,
+serial = node.serial,
+vendor = node.vendor,
+product = node.product,
+usage_page = d.usage_page,
+usage = d.usage
+})
+shapes.Push(d)
+end
+end
+func _os_open(id: str, _run: int): int:
+ret hidraw.Open(id)
+end
+func _os_close(id: str):
+hidraw.Close(id)
+end
+func _os_dropped(id: str): int:
+ret hidraw.Dropped(id)
+end
+func _os_take(): Vector<Report>:
+mut out := Vector {} as Vector<Report>
+mut got := hidraw.Take()
+each p in got:
+mut r := Report { device = p.id, data = p.data, time = p.time }
+at := _find_device(p.id)
+if at >= 0 and _numbered(_shapes[at]):
+r.id = r.data[0] as int
+r.data.RemoveAt(0)
+end
+out.Push(r)
+end
+got.Free()
+ret out
+end
+func _os_send(id: str, _run: int, _turn: int, feature: bool, report: int, bytes: Vector<u8>): int:
+good := feature ? hidraw.SendFeature(id, report, bytes) : hidraw.Send(id, report, bytes)
+ret good ? 2 : 4
+end
+func _os_feature(id: str, _run: int, report: int, size: int):
+mut bytes := Vector {} as Vector<u8>
+good := hidraw.ReadFeature(id, report, size, bytes)
+_set_feature(good, bytes)
+bytes.Free()
+end
+end
+package hid
+if (not SALAM_OS_LINUX or SALAM_OS_ANDROID) and not defined(SALAM_JS):
+func _os_supported(): bool:
+ret false
+end
+func _os_request(_vendor: int, _product: int): bool:
+ret false
+end
+func _os_state(): int:
+ret 0
+end
+func _os_end():
+_nothing := false
+end
+func _os_poll(): int:
+ret 0
+end
+func _os_devices(out &: Vector<Device>, shapes &: Vector<Descriptor>):
+out.Clear()
+shapes.Clear()
+end
+func _os_open(_id: str, _run: int): int:
+ret 4
+end
+func _os_close(_id: str):
+_nothing := false
+end
+func _os_dropped(_id: str): int:
+ret 0
+end
+func _os_take(): Vector<Report>:
+ret Vector {}
+end
+func _os_send(_id: str, _run: int, _turn: int, _feature: bool, _report: int, _bytes: Vector<u8>): int:
+ret 4
+end
+func _os_feature(_id: str, _run: int, _report: int, _size: int):
+_set_feature(false, Vector {} as Vector<u8>)
+end
+end
+package hid
+if defined(SALAM_JS):
+import dom
+import str
+extern:
+func salam_js_is_nullish(value: i64): bool
+func salam_js_typeof(value: i64): str
+func salam_js_new(ctor: i64, ...): i64
+func salam_js_call(obj: i64, method: str, ...): i64
+func salam_js_obj0(): i64
+func salam_js_array0(): i64
+end
+const _WAITING_MOST := 256
+mut _web_state := 0
+mut _web_turn := 0
+mut _web_left := 0
+mut _web_fault := 0
+mut _web_flags := 0
+mut _web_count := 0
+mut _web_bound := false
+mut _web_frame := false
+mut _web_ids := Vector {} as Vector<str>
+mut _web_devs := Vector {} as Vector<i64>
+mut _web_shut := Vector {} as Vector<i64>
+mut _web_lost := Vector {} as Vector<int>
+mut _web_hooked := Vector {} as Vector<i64>
+mut _web_ready := Vector {} as Vector<Report>
+func _web_api(): i64:
+nav := dom.Global("navigator")
+ret salam_js_is_nullish(nav) ? nav : dom.GetProp(nav, "hid")
+end
+func _web_redraw():
+_web_frame = false
+win := dom.Window()
+if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+_r := dom.Call0(win, "__salam_invalidate")
+end
+end
+func _web_wake(flag: int):
+_web_flags |= flag
+_done := _sync()
+if not _web_frame:
+_web_frame = true
+dom.RequestFrame((_t: f64): _web_redraw() end)
+end
+end
+func _web_find(id: str): int:
+repeat _web_ids.Len() in i:
+if _web_ids[i] == id:
+ret i
+end
+end
+ret -1
+end
+func _web_find_dev(dev: i64): int:
+repeat _web_devs.Len() in i:
+if _web_devs[i] == dev:
+ret i
+end
+end
+ret -1
+end
+func _web_hear(dev: i64, ev: i64):
+i := _web_find_dev(dev)
+view := dom.GetProp(ev, "data")
+if i < 0 or salam_js_is_nullish(view):
+ret
+end
+id := str.Clone(_web_ids[i])
+if _run_of(id) == 0:
+ret
+end
+if dom.GetNum(view, "byteLength") > _MOST as f64:
+_web_lost.Set(i, _web_lost[i] + 1)
+ret
+end
+mut waiting := 0
+mut oldest := -1
+each k, r in _web_ready:
+if r.device == id:
+waiting++
+if oldest < 0:
+oldest = k
+end
+end
+end
+if waiting >= _WAITING_MOST:
+_web_ready.RemoveAt(oldest)
+_web_lost.Set(i, _web_lost[i] + 1)
+end
+_web_ready.Push(Report {
+device = id,
+id = dom.GetNum(ev, "reportId") as int,
+data = _web_bytes(view),
+time = dom.GetNum(ev, "timeStamp") / 1000.0
+})
+_web_wake(1)
+end
+func _web_bytes(view: i64): Vector<u8>:
+mut out := Vector {} as Vector<u8>
+repeat dom.GetNum(view, "byteLength") as int in k:
+if k < _MOST + 1:
+out.Push((salam_js_call(view, "getUint8", k as f64) as int) as u8)
+end
+end
+ret out
+end
+func _web_add(dev: i64):
+if _web_find_dev(dev) < 0:
+_web_count++
+_web_ids.Push("hid" + str.FromInt(_web_count))
+_web_devs.Push(dev)
+_web_shut.Push(0 as i64)
+_web_lost.Push(0)
+_web_flags |= 2
+end
+end
+func _web_add_all(list: i64):
+if not salam_js_is_nullish(list):
+repeat dom.CountOf(list) as int in i:
+_web_add(dom.ItemAt(list, i as i64))
+end
+end
+end
+func _web_remove(dev: i64):
+i := _web_find_dev(dev)
+if i >= 0:
+_web_ids.RemoveAt(i)
+_web_devs.RemoveAt(i)
+_web_shut.RemoveAt(i)
+_web_lost.RemoveAt(i)
+_web_wake(2)
+end
+end
+func _web_settle(turn: int, vendor: int, product: int):
+if turn != _web_turn:
+ret
+end
+_web_left--
+if _web_left > 0:
+ret
+end
+mut found := false
+each dev in _web_devs:
+v := dom.GetNum(dev, "vendorId") as int
+p := dom.GetNum(dev, "productId") as int
+if vendor == 0 or (v == vendor and (product == 0 or p == product)):
+found = true
+end
+end
+_web_state = found ? 2 : _web_fault
+_web_wake(2)
+end
+func _web_bind():
+if not _web_bound:
+_web_bound = true
+dom.OnEventE(
+_web_api(),
+"connect",
+(e: i64):
+if _web_state != 0:
+_web_add(dom.GetProp(e, "device"))
+_web_wake(2)
+end
+end
+)
+dom.OnEventE(_web_api(), "disconnect", (e: i64): _web_remove(dom.GetProp(e, "device")) end)
+end
+end
+func _web_collect(d &: Descriptor, list: i64, deep: int):
+if salam_js_is_nullish(list) or deep > 8:
+ret
+end
+repeat dom.CountOf(list) as int in i:
+one := dom.ItemAt(list, i as i64)
+_web_reports(d, dom.GetProp(one, "inputReports"), ReportKind.Input)
+_web_reports(d, dom.GetProp(one, "outputReports"), ReportKind.Output)
+_web_reports(d, dom.GetProp(one, "featureReports"), ReportKind.Feature)
+_web_collect(d, dom.GetProp(one, "children"), deep + 1)
+end
+end
+func _web_reports(d &: Descriptor, list: i64, kind: ReportKind):
+if salam_js_is_nullish(list):
+ret
+end
+repeat dom.CountOf(list) as int in i:
+one := dom.ItemAt(list, i as i64)
+items := dom.GetProp(one, "items")
+mut bits := 0.0
+if not salam_js_is_nullish(items):
+repeat dom.CountOf(items) as int in k:
+item := dom.ItemAt(items, k as i64)
+bits += dom.GetNum(item, "reportSize") * dom.GetNum(item, "reportCount")
+end
+end
+if bits > 0.0 and bits <= (_MOST * 8) as f64:
+if not _grow(d, kind, dom.GetNum(one, "reportId") as int, bits as int):
+d.valid = false
+end
+end
+end
+end
+func _web_shape(dev: i64): Descriptor:
+mut d := Descriptor {}
+list := dom.GetProp(dev, "collections")
+if not salam_js_is_nullish(list):
+if dom.CountOf(list) > 0:
+top := dom.ItemAt(list, 0 as i64)
+d.valid = true
+d.usage_page = dom.GetNum(top, "usagePage") as int
+d.usage = dom.GetNum(top, "usage") as int
+_web_collect(d, list, 0)
+end
+end
+ret d
+end
+func _web_opened(id: str, run: int, state: int):
+_set_open(id, run, state)
+_web_wake(4)
+end
+func _web_array(bytes: Vector<u8>): i64:
+list := salam_js_array0()
+each x in bytes:
+_n := dom.Call1(list, "push", (x as int) as f64)
+end
+ret salam_js_new(dom.Global("Uint8Array"), list)
+end
+func _os_supported(): bool:
+api := _web_api()
+ret not salam_js_is_nullish(api) and salam_js_typeof(dom.GetProp(api, "requestDevice")) == "function"
+end
+func _os_request(vendor: int, product: int): bool:
+_web_bind()
+_web_turn++
+turn := _web_turn
+_web_state = 1
+_web_left = 2
+_web_fault = 3
+filters := salam_js_array0()
+if vendor != 0:
+one := salam_js_obj0()
+dom.SetNum(one, "vendorId", vendor as f64)
+if product != 0:
+dom.SetNum(one, "productId", product as f64)
+end
+_n := salam_js_call(filters, "push", one)
+end
+how := salam_js_obj0()
+dom.SetProp(how, "filters", filters)
+picked := salam_js_call(_web_api(), "requestDevice", how)
+_a := salam_js_call(
+picked,
+"then",
+(list: i64):
+if turn == _web_turn:
+_web_add_all(list)
+_web_settle(turn, vendor, product)
+end
+end,
+(e: i64):
+if turn == _web_turn:
+name := dom.GetStr(e, "name")
+_web_fault = name == "SecurityError" or name == "NotAllowedError" ? 3 : 4
+_web_settle(turn, vendor, product)
+end
+end
+)
+known := dom.Call0(_web_api(), "getDevices")
+_b := salam_js_call(
+known,
+"then",
+(list: i64):
+if turn == _web_turn:
+_web_add_all(list)
+_web_settle(turn, vendor, product)
+end
+end,
+(_e: i64): _web_settle(turn, vendor, product) end
+)
+ret true
+end
+func _os_state(): int:
+ret _web_state
+end
+func _os_end():
+each dev in _web_devs:
+if dom.GetBool(dev, "opened"):
+done := dom.Call0(dev, "close")
+_q := salam_js_call(done, "catch", (_e: i64): ret end)
+end
+end
+_web_turn++
+_web_state = 0
+_web_flags = 0
+_web_ids.Clear()
+_web_devs.Clear()
+_web_shut.Clear()
+_web_lost.Clear()
+_web_ready.Clear()
+end
+func _os_poll(): int:
+flags := _web_flags
+_web_flags = 0
+ret flags
+end
+func _os_devices(out &: Vector<Device>, shapes &: Vector<Descriptor>):
+repeat _web_devs.Len() in i:
+dev := _web_devs[i]
+d := _web_shape(dev)
+out.Push(Device {
+id = str.Clone(_web_ids[i]),
+name = dom.GetStr(dev, "productName"),
+vendor = dom.GetNum(dev, "vendorId") as int,
+product = dom.GetNum(dev, "productId") as int,
+usage_page = d.usage_page,
+usage = d.usage
+})
+shapes.Push(d)
+end
+end
+func _os_open(id: str, run: int): int:
+i := _web_find(id)
+if i < 0:
+ret 4
+end
+dev := _web_devs[i]
+_web_lost.Set(i, 0)
+mut hooked := false
+each one in _web_hooked:
+if one == dev:
+hooked = true
+end
+end
+if not hooked:
+_web_hooked.Push(dev)
+dom.OnEventE(dev, "inputreport", (ev: i64): _web_hear(dev, ev) end)
+end
+ending := _web_shut[i]
+mut opened := 0 as i64
+if salam_js_is_nullish(ending) or ending == 0:
+if dom.GetBool(dev, "opened"):
+ret 2
+end
+opened = dom.Call0(dev, "open")
+else:
+opened = salam_js_call(
+ending,
+"then",
+(_v: i64):
+ret _opening(id, run) and not dom.GetBool(dev, "opened") ? dom.Call0(dev, "open") : 0 as i64
+end
+)
+end
+_a := salam_js_call(
+opened,
+"then",
+(_v: i64):
+if _opening(id, run):
+_web_opened(id, run, 2)
+else not _holds(id) and dom.GetBool(dev, "opened"):
+done := dom.Call0(dev, "close")
+_q := salam_js_call(done, "catch", (_e: i64): ret end)
+end
+end,
+(e: i64):
+_web_opened(id, run, dom.GetStr(e, "name") == "NotAllowedError" ? 3 : 4)
+end
+)
+ret 1
+end
+func _os_close(id: str):
+i := _web_find(id)
+if i < 0:
+ret
+end
+mut k := _web_ready.Len() - 1
+until k >= 0:
+if _web_ready[k].device == id:
+_web_ready.RemoveAt(k)
+end
+k--
+end
+done := dom.Call0(_web_devs[i], "close")
+_web_shut.Set(i, salam_js_call(done, "catch", (_e: i64): ret end))
+end
+func _os_dropped(id: str): int:
+i := _web_find(id)
+ret i < 0 ? 0 : _web_lost[i]
+end
+func _os_take(): Vector<Report>:
+mut out := Vector {} as Vector<Report>
+each r in _web_ready:
+out.Push(r)
+end
+_web_ready.Clear()
+ret out
+end
+func _os_send(id: str, run: int, turn: int, feature: bool, report: int, bytes: Vector<u8>): int:
+i := _web_find(id)
+if i < 0:
+ret 4
+end
+done := salam_js_call(
+_web_devs[i],
+feature ? "sendFeatureReport" : "sendReport",
+report as f64,
+_web_array(bytes)
+)
+_a := salam_js_call(
+done,
+"then",
+(_v: i64):
+_set_sent(id, run, turn, 2)
+_web_wake(4)
+end,
+(_e: i64):
+_set_sent(id, run, turn, 4)
+_web_wake(4)
+end
+)
+ret 1
+end
+func _os_feature(id: str, run: int, report: int, size: int):
+i := _web_find(id)
+if i < 0:
+_set_feature(false, Vector {} as Vector<u8>)
+ret
+end
+turn := _feature_turn
+asked := salam_js_call(_web_devs[i], "receiveFeatureReport", report as f64)
+_a := salam_js_call(
+asked,
+"then",
+(view: i64):
+if turn == _feature_turn and _feature_state == 1 and _run_of(id) == run:
+mut bytes := _web_bytes(view)
+if report != 0 and bytes.Len() > size and (bytes[0] as int) == report:
+bytes.RemoveAt(0)
+end
+_set_feature(true, bytes)
+_web_wake(4)
+end
+end,
+(_e: i64):
+if turn == _feature_turn and _feature_state == 1:
+_set_feature(false, Vector {} as Vector<u8>)
+_web_wake(4)
+end
+end
+)
+end
+end
+@en "keystore"
+@fa "نگهداری کلید"
+package keystore
+import conv
+import encoding
+import gui.device
+import mem
+import str
+const _WAITING := 1
+const _READY := 2
+const _NO_HARDWARE := 5
+const _EXISTS := 6
+const _MISSING := 7
+const _FAILED := 10
+const _CANNOT_CONFIRM := 11
+mut _change_hook := (): ret end
+mut _change_set := false
+mut _listening := false
+mut _create_early := -1
+mut _sign_early := -1
+mut _create_last := 0
+mut _sign_last := 0
+mut _ready_last := false
+@en "Level"
+@fa "سطح‌حفاظت"
+pub enum Level:
+@en "Unknown"
+@fa "نامعلوم"
+Unknown, @en "Software"
+@fa "نرم افزاری"
+Software, @en "Hardware"
+@fa "سخت افزاری"
+Hardware, @en "SecureElement"
+@fa "تراشه امن"
+SecureElement
+end
+@en "State"
+@fa "وضعیت"
+pub enum State:
+@en "Idle"
+@fa "بیکار"
+Idle, @en "Waiting"
+@fa "در انتظار"
+Waiting, @en "Ready"
+@fa "آماده"
+Ready, @en "Cancelled"
+@fa "لغو شده"
+Cancelled, @en "Denied"
+@fa "رد شده"
+Denied, @en "NoHardware"
+@fa "بدون سخت افزار"
+NoHardware, @en "Exists"
+@fa "از قبل هست"
+Exists, @en "Missing"
+@fa "پیدا نشد"
+Missing, @en "Locked"
+@fa "قفل است"
+Locked, @en "Invalidated"
+@fa "باطل شده"
+Invalidated, @en "Failed"
+@fa "ناموفق"
+Failed, @en "CannotConfirm"
+@fa "تایید ممکن نیست"
+CannotConfirm
+end
+@en "Options"
+@fa "گزینه‌ها"
+pub struct Options:
+@en "allow_software"
+@fa "نرم افزاری مجاز"
+pub allow_software: bool = false
+@en "confirm"
+@fa "تایید کاربر"
+pub confirm: bool = false
+end
+@en "Key"
+@fa "کلید"
+pub struct Key:
+@en "name"
+@fa "نام"
+pub name: str = ""
+@en "level"
+@fa "سطح"
+pub level: Level = Level.Unknown
+@en "confirm"
+@fa "تایید کاربر"
+pub confirm: bool = false
+@en "public_key"
+@fa "کلید عمومی"
+pub public_key: str = ""
+@en "InHardware"
+@fa "در سخت افزار است"
+pub func InHardware(): bool:
+ret match this.level:
+Level.Hardware: true end
+Level.SecureElement: true end
+else: false end
+end
+end
+end
+func _level_of(code: int): Level:
+ret match code:
+1: Level.Software end
+2: Level.Hardware end
+3: Level.SecureElement end
+else: Level.Unknown end
+end
+end
+func _state_of(code: int): State:
+ret match code:
+0: State.Idle end
+1: State.Waiting end
+2: State.Ready end
+3: State.Cancelled end
+4: State.Denied end
+5: State.NoHardware end
+6: State.Exists end
+7: State.Missing end
+8: State.Locked end
+9: State.Invalidated end
+11: State.CannotConfirm end
+else: State.Failed end
+end
+end
+func _create_code(): int:
+ret _create_early >= 0 ? _create_early : _os_create_state()
+end
+func _sign_code(): int:
+if _sign_early >= 0:
+ret _sign_early
+end
+code := _os_sign_state()
+if code != _READY:
+ret code
+end
+raw := _os_signature()
+good := raw.Len() > 0
+mem.Free(raw as void*)
+ret good ? code : _FAILED
+end
+func _changed():
+c := _create_code()
+s := _sign_code()
+ready := _os_ready()
+if c == _create_last and s == _sign_last and ready == _ready_last:
+ret
+end
+_create_last = c
+_sign_last = s
+_ready_last = ready
+if _change_set:
+_change_hook()
+end
+end
+func _listen():
+if not _listening:
+_listening = true
+_ready_last = _os_ready()
+device.Listen((): _changed() end)
+end
+end
+func _name_ok(name: str): bool:
+n := name.Len()
+if n < 1 or n > 64:
+ret false
+end
+repeat n in i:
+c := (name[i] as u8) as int
+letter := (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+if not letter and not (c >= 48 and c <= 57) and c != 45 and c != 46 and c != 95:
+ret false
+end
+end
+ret true
+end
+func _encode(data: Vector<u8>): str:
+n := data.Len()
+bytes := mem.Allocate((n + 1) as u64) as u8*
+defer mem.Free(bytes as void*)
+repeat n in i:
+bytes[i] = data[i]
+end
+ret encoding.Base64EncodeBytes(bytes as void*, n)
+end
+func _no_create(code: int): bool:
+_create_early = code
+_create_last = code
+ret false
+end
+func _no_sign(code: int): bool:
+_sign_early = code
+_sign_last = code
+ret false
+end
+func _has(name: str): bool:
+info := _os_info(name)
+found := info.Len() > 0
+mem.Free(info as void*)
+ret found
+end
+func _request_sign(name: str, message: str, reason: str): bool:
+if _sign_code() == _WAITING:
+ret false
+end
+if not _os_supported() or not _name_ok(name):
+ret _no_sign(_FAILED)
+end
+if _os_ready() and not _has(name):
+ret _no_sign(_MISSING)
+end
+_listen()
+_sign_early = -1
+if not _os_sign(name, message, reason):
+ret _no_sign(_FAILED)
+end
+_sign_last = _WAITING
+ret true
+end
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+ret _os_supported()
+end
+@en "IsReady"
+@fa "آماده است"
+pub func IsReady(): bool:
+_listen()
+ret _os_ready()
+end
+@en "HardwareLevel"
+@fa "سطح سخت افزار"
+pub func HardwareLevel(): Level:
+ret _level_of(_os_level())
+end
+@en "CanConfirm"
+@fa "تایید ممکن است"
+pub func CanConfirm(): bool:
+ret _os_can_confirm()
+end
+@en "RequestCreate"
+@fa "درخواست ساخت"
+pub func RequestCreate(name: str, options: Options = Options {}): bool:
+if _create_code() == _WAITING:
+ret false
+end
+if not _os_supported() or not _name_ok(name):
+ret _no_create(_FAILED)
+end
+if _os_ready() and _has(name):
+ret _no_create(_EXISTS)
+end
+if _os_level() == 1 and not options.allow_software:
+ret _no_create(_NO_HARDWARE)
+end
+if options.confirm and not _os_can_confirm():
+ret _no_create(_CANNOT_CONFIRM)
+end
+_listen()
+_create_early = -1
+if not _os_create(name, options.allow_software, options.confirm):
+ret _no_create(_FAILED)
+end
+_create_last = _WAITING
+ret true
+end
+@en "CreateState"
+@fa "وضعیت ساخت"
+pub func CreateState(): State:
+ret _state_of(_create_code())
+end
+@en "RequestSign"
+@fa "درخواست امضا"
+pub func RequestSign(name: str, message: str, reason: str = ""): bool:
+data := encoding.Base64EncodeBytes(message as void*, message.Len())
+ok := _request_sign(name, data, reason)
+mem.Free(data as void*)
+ret ok
+end
+@en "RequestSignBytes"
+@fa "درخواست امضای بایت ها"
+pub func RequestSignBytes(name: str, message: Vector<u8>, reason: str = ""): bool:
+data := _encode(message)
+ok := _request_sign(name, data, reason)
+mem.Free(data as void*)
+ret ok
+end
+@en "SignState"
+@fa "وضعیت امضا"
+pub func SignState(): State:
+ret _state_of(_sign_code())
+end
+@en "Signature"
+@fa "امضا"
+pub func Signature(): str:
+ret _sign_code() == _READY ? _os_signature() : str.Clone("")
+end
+@en "Get"
+@fa "گرفتن"
+pub func Get(name: str): Key:
+mut key := Key {}
+if not _os_supported() or not _name_ok(name):
+ret key
+end
+info := _os_info(name)
+fields := info.Split("\x1f")
+mem.Free(info as void*)
+defer fields.FreeAll()
+if fields.Len() != 3 or fields[2].Len() == 0:
+ret key
+end
+key.name = str.Clone(name)
+key.level = _level_of(conv.AtoiOr(fields[0], 0))
+key.confirm = fields[1] == "1"
+key.public_key = str.Clone(fields[2])
+ret key
+end
+@en "Has"
+@fa "دارد"
+pub func Has(name: str): bool:
+ret _os_supported() and _name_ok(name) and _has(name)
+end
+@en "List"
+@fa "فهرست"
+pub func List(): Vector<str>:
+mut out := Vector {} as Vector<str>
+if not _os_supported():
+ret out
+end
+all := _os_list()
+names := all.Split("\x1e")
+mem.Free(all as void*)
+defer names.FreeAll()
+each name in names:
+if _name_ok(name):
+out.Push(str.Clone(name))
+end
+end
+ret out
+end
+@en "Delete"
+@fa "پاک کردن"
+pub func Delete(name: str): bool:
+if not _os_supported() or not _name_ok(name) or _create_code() == _WAITING or _sign_code() == _WAITING:
+ret false
+end
+ret _has(name) and _os_delete(name)
+end
+@en "Explain"
+@fa "توضیح"
+pub func Explain(state: State): str:
+text := match state:
+State.Idle: "nothing was asked yet" end
+State.Waiting: "waiting for the system or the user" end
+State.Ready: "done" end
+State.Cancelled: "the user closed the question" end
+State.Denied: "the user was not recognised" end
+State.NoHardware: "this device does not keep the key in secure hardware; set allow_software = true in Options to accept a key kept by software" end
+State.Exists: "there is already a key with this name; use it, or delete it first" end
+State.Missing: "there is no key with this name" end
+State.Locked: "the device is locked" end
+State.Invalidated: "the system made this key useless because the screen lock or the fingerprints changed; delete it and make a new one" end
+State.CannotConfirm: "this device has no fingerprint, face or passcode set up to confirm with" end
+else: "the system could not do this" end
+end
+ret str.Clone(text)
+end
+@en "OnChange"
+@fa "هنگام تغییر"
+pub func OnChange(hook: func ()):
+_change_hook = hook
+_change_set = true
+_listen()
+end
+package keystore
+if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
+import os.internal.p256form
+extern:
+func salam_host_keystore_supported(): int
+func salam_host_keystore_level(): int
+func salam_host_keystore_can_confirm(): int
+func salam_host_keystore_create(name: str, software: int, confirm: int): int
+func salam_host_keystore_create_state(): int
+func salam_host_keystore_sign(name: str, message: str, reason: str): int
+func salam_host_keystore_sign_state(): int
+func salam_host_keystore_signature(): str
+func salam_host_keystore_info(name: str): str
+func salam_host_keystore_list(): str
+func salam_host_keystore_delete(name: str): int
+end
+func _os_supported(): bool:
+ret salam_host_keystore_supported() != 0
+end
+func _os_ready(): bool:
+ret true
+end
+func _os_level(): int:
+ret salam_host_keystore_level()
+end
+func _os_can_confirm(): bool:
+ret salam_host_keystore_can_confirm() != 0
+end
+func _os_create(name: str, software: bool, confirm: bool): bool:
+ret salam_host_keystore_create(name, software ? 1 : 0, confirm ? 1 : 0) != 0
+end
+func _os_create_state(): int:
+ret salam_host_keystore_create_state()
+end
+func _os_sign(name: str, message: str, reason: str): bool:
+ret salam_host_keystore_sign(name, message, reason) != 0
+end
+func _os_sign_state(): int:
+ret salam_host_keystore_sign_state()
+end
+func _os_signature(): str:
+ret p256form.RawOfDer(salam_host_keystore_signature())
+end
+func _os_info(name: str): str:
+text := salam_host_keystore_info(name)
+fields := text.Split("\x1f")
+defer fields.FreeAll()
+if fields.Len() != 3:
+ret str.Clone("")
+end
+point := p256form.IsPoint(fields[2]) ? str.Clone(fields[2]) : p256form.PointOfSpki(
+fields[2]
+)
+ret fields[0] + "\x1f" + fields[1] + "\x1f" + point
+end
+func _os_list(): str:
+ret str.Clone(salam_host_keystore_list())
+end
+func _os_delete(name: str): bool:
+ret salam_host_keystore_delete(name) != 0
+end
+end
+package keystore
+if not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
+func _os_supported(): bool:
+ret false
+end
+func _os_ready(): bool:
+ret true
+end
+func _os_level(): int:
+ret 0
+end
+func _os_can_confirm(): bool:
+ret false
+end
+func _os_create(_name: str, _software: bool, _confirm: bool): bool:
+ret false
+end
+func _os_create_state(): int:
+ret 0
+end
+func _os_sign(_name: str, _message: str, _reason: str): bool:
+ret false
+end
+func _os_sign_state(): int:
+ret 0
+end
+func _os_signature(): str:
+ret str.Clone("")
+end
+func _os_info(_name: str): str:
+ret str.Clone("")
+end
+func _os_list(): str:
+ret str.Clone("")
+end
+func _os_delete(_name: str): bool:
+ret false
+end
+end
+package keystore
+if defined(SALAM_JS):
+import dom
+extern:
+func salam_js_new(ctor: i64, ...): i64
+func salam_js_call(obj: i64, method: str, ...): i64
+func salam_js_is_nullish(value: i64): bool
+func salam_js_array0(): i64
+func salam_js_obj0(): i64
+end
+const _STORE := "keys"
+mut _web_started := false
+mut _web_ready := false
+mut _web_db := 0 as i64
+mut _web_names := Vector {} as Vector<str>
+mut _web_keys := Vector {} as Vector<i64>
+mut _web_points := Vector {} as Vector<str>
+mut _web_create := 0
+mut _web_sign := 0
+mut _web_signature := ""
+mut _web_next_create := ""
+mut _web_next_sign := ""
+mut _web_queued := false
+mut _web_failed := false
+mut _web_next_message := ""
+func _web_wake():
+_changed()
+win := dom.Window()
+if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+_r := dom.Call0(win, "__salam_invalidate")
+end
+end
+func _web_subtle(): i64:
+box := dom.Global("crypto")
+ret salam_js_is_nullish(box) ? box : dom.GetProp(box, "subtle")
+end
+func _web_text(buffer: i64): str:
+bytes := salam_js_new(dom.Global("Uint8Array"), buffer)
+n := dom.GetNum(bytes, "length") as int
+mut data := Vector {} as Vector<u8>
+repeat n in i:
+data.Push((dom.GetNum(bytes, str.FromInt(i)) as int) as u8)
+end
+ret _encode(data)
+end
+func _web_bytes(text: str): i64:
+n := text.Len()
+data := mem.Allocate((n + 1) as u64) as u8*
+defer mem.Free(data as void*)
+mut size := 0
+try:
+size = encoding.Base64DecodeBytes(text, data as void*, n)
+catch _e:
+size = 0
+end
+bytes := salam_js_new(dom.Global("Uint8Array"), size)
+repeat size in i:
+dom.SetNum(bytes, str.FromInt(i), data[i] as f64)
+end
+ret bytes
+end
+func _web_curve(): i64:
+out := salam_js_obj0()
+dom.SetStr(out, "name", "ECDSA")
+dom.SetStr(out, "namedCurve", "P-256")
+ret out
+end
+func _web_find(name: str): int:
+each i, known in _web_names:
+if known == name:
+ret i
+end
+end
+ret -1
+end
+func _web_keep(name: str, key: i64, point: str):
+_web_names.Push(name)
+_web_keys.Push(key)
+_web_points.Push(point)
+end
+func _web_created(code: int):
+if _web_create != 1:
+ret
+end
+_web_create = code
+_web_wake()
+end
+func _web_signed(code: int, signature: str):
+if _web_sign != 1:
+ret
+end
+_web_sign = code
+_web_signature = signature
+_web_wake()
+end
+func _web_box(mode: str): i64:
+ret salam_js_call(salam_js_call(_web_db, "transaction", _STORE, mode), "objectStore", _STORE)
+end
+func _web_store(name: str, pair: i64, point: str):
+key := dom.GetProp(pair, "privateKey")
+entry := salam_js_obj0()
+dom.SetStr(entry, "name", name)
+dom.SetProp(entry, "key", key)
+dom.SetStr(entry, "point", point)
+box := _web_box("readwrite")
+work := dom.GetProp(box, "transaction")
+dom.OnEventE(
+work, "complete", (_e: i64):
+_web_keep(name, key, point)
+_web_created(_READY)
+end
+)
+dom.OnEventE(
+work,
+"abort",
+(_e: i64):
+problem := dom.GetProp(work, "error")
+taken := not salam_js_is_nullish(problem) and dom.GetStr(problem, "name") == "ConstraintError"
+_web_created(taken ? _EXISTS : _FAILED)
+end
+)
+_r := salam_js_call(box, "add", entry)
+end
+func _web_make(name: str):
+if _web_find(name) >= 0:
+_web_created(_EXISTS)
+ret
+end
+uses := salam_js_array0()
+_a := salam_js_call(uses, "push", "sign", "verify")
+subtle := _web_subtle()
+made := salam_js_call(subtle, "generateKey", _web_curve(), false, uses)
+_p := salam_js_call(
+made,
+"then",
+(pair: i64):
+asked := salam_js_call(subtle, "exportKey", "raw", dom.GetProp(pair, "publicKey"))
+_q := salam_js_call(
+asked,
+"then",
+(raw: i64): _web_store(name, pair, _web_text(raw)) end,
+(_e: i64): _web_created(_FAILED) end
+)
+end,
+(_e: i64): _web_created(_FAILED) end
+)
+end
+func _web_use(name: str, message: str):
+at := _web_find(name)
+if at < 0:
+_web_signed(_MISSING, "")
+ret
+end
+how := salam_js_obj0()
+dom.SetStr(how, "name", "ECDSA")
+dom.SetStr(how, "hash", "SHA-256")
+asked := salam_js_call(_web_subtle(), "sign", how, _web_keys[at], _web_bytes(message))
+_p := salam_js_call(
+asked,
+"then",
+(raw: i64): _web_signed(_READY, _web_text(raw)) end,
+(_e: i64): _web_signed(_FAILED, "") end
+)
+end
+func _web_loaded(list: i64):
+repeat dom.GetNum(list, "length") as int in i:
+entry := dom.GetProp(list, str.FromInt(i))
+_web_keep(dom.GetStr(entry, "name"), dom.GetProp(entry, "key"), dom.GetStr(entry, "point"))
+end
+_web_ready = true
+if _web_create == 1:
+_web_make(_web_next_create)
+end
+if _web_queued:
+_web_queued = false
+_web_use(_web_next_sign, _web_next_message)
+end
+_web_wake()
+end
+func _web_broken():
+_web_db = 0
+_web_failed = true
+_web_queued = false
+_web_ready = true
+_web_created(_FAILED)
+_web_signed(_FAILED, "")
+_web_wake()
+end
+func _web_opened(db: i64):
+_web_db = db
+all := dom.Call0(_web_box("readonly"), "getAll")
+dom.OnEventE(all, "success", (_e: i64): _web_loaded(dom.GetProp(all, "result")) end)
+dom.OnEventE(all, "error", (_e: i64): _web_broken() end)
+end
+func _web_load():
+if _web_started or not _os_supported():
+ret
+end
+_web_started = true
+request := salam_js_call(dom.Global("indexedDB"), "open", "salam-keystore", 1)
+dom.OnEventE(
+request,
+"upgradeneeded",
+(_e: i64):
+how := salam_js_obj0()
+dom.SetStr(how, "keyPath", "name")
+_s := salam_js_call(dom.GetProp(request, "result"), "createObjectStore", _STORE, how)
+end
+)
+dom.OnEventE(request, "error", (_e: i64): _web_broken() end)
+dom.OnEventE(request, "success", (_e: i64): _web_opened(dom.GetProp(request, "result")) end)
+end
+func _os_supported(): bool:
+ret not _web_failed and not salam_js_is_nullish(dom.Global("indexedDB")) and not salam_js_is_nullish(
+_web_subtle()
+)
+end
+func _os_ready(): bool:
+_web_load()
+ret _web_ready
+end
+func _os_level(): int:
+ret _os_supported() ? 1 : 0
+end
+func _os_can_confirm(): bool:
+ret false
+end
+func _os_create(name: str, software: bool, _confirm: bool): bool:
+ready := _os_ready()
+if not software or (ready and _web_db == 0):
+_web_create = _FAILED
+ret false
+end
+_web_create = 1
+if ready:
+_web_make(name)
+else:
+_web_next_create = name
+end
+ret true
+end
+func _os_create_state(): int:
+ret _web_create
+end
+func _os_sign(name: str, message: str, _reason: str): bool:
+_web_signature = ""
+_web_sign = 1
+if _os_ready():
+_web_use(name, message)
+else:
+_web_queued = true
+_web_next_sign = name
+_web_next_message = str.Clone(message)
+end
+ret true
+end
+func _os_sign_state(): int:
+ret _web_sign
+end
+func _os_signature(): str:
+ret str.Clone(_web_signature)
+end
+func _os_info(name: str): str:
+_ready := _os_ready()
+at := _web_find(name)
+ret at < 0 ? str.Clone("") : "1\x1f0\x1f" + _web_points[at]
+end
+func _os_list(): str:
+_ready := _os_ready()
+ret str.Join(_web_names, "\x1e")
+end
+func _os_delete(name: str): bool:
+at := _web_find(name)
+if at < 0 or _web_db == 0:
+ret false
+end
+_r := salam_js_call(_web_box("readwrite"), "delete", name)
+_web_names.RemoveAt(at)
+_web_keys.RemoveAt(at)
+_web_points.RemoveAt(at)
+ret true
+end
+end
 @en "launcher"
 @fa "راه انداز"
 package launcher
@@ -195009,8 +197075,6 @@ mut _dk_lock := sync.Mutex {}
 mut _dk_jobs := HashMap {} as HashMap<int, i64>
 mut _dk_info_cache := HashMap {} as HashMap<str, str>
 mut _dk_app := ""
-mut _dk_asked_location := false
-mut _dk_asked_watch := false
 mut _dk_asked_photo := false
 struct _DkJob:
 pub id: int = 0
@@ -195024,20 +197088,29 @@ if _dk_app.Len() > 0:
 ret _dk_app
 end
 args := os.Args()
-mut name := "salam-app"
+_dk_app = str.Clone("salam-app")
 if args.Len() > 0 and args.Get(0).Len() > 0:
 base := filepath.Base(args.Get(0))
-if base.Len() > 4 and str.EndsWith(str.Lower(base), ".exe"):
-name = base.Substr(0, base.Len() - 4)
-else base.Len() > 0:
-name = base
+low := str.Lower(base)
+mut n := base.Len()
+if n > 4 and str.EndsWith(low, ".exe"):
+n -= 4
 end
-if name.StartsWith("salam-run-"):
-name = "salam-run"
+if n > 0:
+mem.Free(_dk_app as void*)
+_dk_app = base.Substr(0, n)
 end
+if _dk_app.StartsWith("salam-run-"):
+mem.Free(_dk_app as void*)
+_dk_app = str.Clone("salam-run")
+end
+mem.Free(low as void*)
+mem.Free(base as void*)
+end
+each a in args:
+mem.Free(a as void*)
 end
 args.Free()
-_dk_app = str.Clone(name)
 ret _dk_app
 end
 func _dk_free_all(list: Vector<str>):
@@ -195279,6 +197352,9 @@ end
 if name == "camera" or name == "microphone":
 ret _dk_media_permission(name == "camera")
 end
+if name == "location":
+ret _dk_location_permission()
+end
 if name == "bluetooth":
 state := _dk_bt_state()
 ret state == 2 or state == 3 ? 1 : 2
@@ -195301,33 +197377,31 @@ closed := _dk_notify_close(id)
 ret pending or closed
 end
 func _os_location_request(): bool:
-_dk_asked_location = true
-ret false
+ret _dk_location_request()
 end
 func _os_location_state(): int:
-ret _dk_asked_location ? 3 : 0
+ret _dk_location_state()
 end
 func _os_location(): Location:
-ret Location {}
+ret _dk_location()
 end
 func _os_watch_supported(): bool:
-ret false
+ret _dk_watch_supported()
 end
-func _os_watch_start(_accuracy: int, _min_distance: f64, _min_interval_ms: int): bool:
-_dk_asked_watch = true
-ret false
+func _os_watch_start(accuracy: int, min_distance: f64, min_interval_ms: int): bool:
+ret _dk_watch_start(accuracy, min_distance, min_interval_ms)
 end
 func _os_watch_stop(): bool:
-ret false
+ret _dk_watch_stop()
 end
 func _os_watch_state(): int:
-ret _dk_asked_watch ? 3 : 0
+ret _dk_watch_state()
 end
 func _os_watch_seq(): int:
-ret 0
+ret _dk_watch_seq()
 end
 func _os_watch_fix(): Location:
-ret Location {}
+ret _dk_watch_fix()
 end
 func _os_heading_supported(): bool:
 ret false
@@ -196420,6 +198494,404 @@ ret out
 end
 package device
 if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
+import mem
+import os.dbus
+import str
+import time
+const _gc_name := "org.freedesktop.GeoClue2"
+const _gc_manager := "/org/freedesktop/GeoClue2/Manager"
+const _gc_manager_iface := "org.freedesktop.GeoClue2.Manager"
+const _gc_client_iface := "org.freedesktop.GeoClue2.Client"
+const _gc_fix_iface := "org.freedesktop.GeoClue2.Location"
+const _gc_props_iface := "org.freedesktop.DBus.Properties"
+const _gc_bus_name := "org.freedesktop.DBus"
+const _gc_bus_path := "/org/freedesktop/DBus"
+const _gc_wait_ms := 30000
+const _gc_start_ms := 60000
+mut _gc_bus := dbus.Bus {}
+mut _gc_client := ""
+mut _gc_found := -1
+mut _gc_found_at := 0 as i64
+mut _gc_running := false
+mut _gc_starting := 0 as u32
+mut _gc_level := 0
+mut _gc_distance := 0
+mut _gc_seconds := 0
+mut _gc_once := 0
+mut _gc_until := 0 as i64
+mut _gc_watching := 0
+mut _gc_watch_level := 0
+mut _gc_watch_distance := 0
+mut _gc_watch_seconds := 0
+mut _gc_last := Location {}
+mut _gc_fix := Location {}
+mut _gc_seq := 0
+mut _gc_has := false
+mut _gc_asks := Vector {} as Vector<u32>
+mut _gc_tell := false
+mut _gc_poll := 0
+mut _gc_news := false
+func _gc_none(): Vector<dbus.Value>:
+ret Vector {}
+end
+func _gc_forget():
+if _gc_client != "":
+mem.Free(_gc_client as void*)
+end
+_gc_client = ""
+_gc_running = false
+_gc_starting = 0 as u32
+end
+func _gc_live(): bool:
+if _gc_bus.IsOpen():
+ret true
+end
+_gc_forget()
+try:
+_gc_bus = try dbus.SystemBus()
+_gc_bus.timeout_ms = 5000
+rule := dbus.SignalRule(_gc_name, "", _gc_client_iface, "LocationUpdated")
+defer mem.Free(rule as void*)
+try _gc_bus.AddMatch(rule)
+_gc_bus.OnSignal(_gc_client_iface, "LocationUpdated", (m: dbus.Message): _gc_updated(m) end)
+ret true
+catch e:
+e.Release()
+_gc_bus.Close()
+ret false
+end
+end
+func _gc_listed(member: str): int:
+try:
+out := try _gc_bus.Call(_gc_bus_name, _gc_bus_path, _gc_bus_name, member, _gc_none())
+defer dbus.FreeValues(out)
+if out.Len() != 1:
+ret -1
+end
+names := out.Get(0).Strings()
+defer names.Free()
+each n in names:
+if n == _gc_name:
+ret 1
+end
+end
+ret 0
+catch e:
+e.Release()
+end
+ret -1
+end
+func _gc_present(): bool:
+if _gc_found == 1 or (_gc_found == 0 and time.MonoMillis() < _gc_found_at + (_gc_wait_ms as i64)):
+ret _gc_found == 1
+end
+if not _gc_live():
+ret false
+end
+running := _gc_listed("ListNames")
+known := running == 1 ? 1 : _gc_listed("ListActivatableNames")
+if running == 1 or known == 1:
+_gc_found = 1
+else running == 0 and known == 0:
+_gc_found = 0
+_gc_found_at = time.MonoMillis()
+end
+ret _gc_found == 1
+end
+func _gc_set(name: str, value: dbus.Value) throw:
+try _gc_bus.SetProperty(_gc_name, _gc_client, _gc_client_iface, name, value)
+end
+func _gc_client_ready(): bool:
+if _gc_client != "" and _gc_bus.IsOpen():
+ret true
+end
+if not _gc_live():
+ret false
+end
+try:
+out := try _gc_bus.Call(_gc_name, _gc_manager, _gc_manager_iface, "GetClient", _gc_none())
+defer dbus.FreeValues(out)
+if out.Len() != 1 or out.Get(0).sig != "o" or not dbus.ValidObjectPath(out.Get(0).s):
+ret false
+end
+_gc_client = str.Clone(out.Get(0).s)
+id := dbus.String(_dk_app_id())
+defer mem.Free(id.s as void*)
+try _gc_set("DesktopId", id)
+ret true
+catch e:
+e.Release()
+_gc_forget()
+ret false
+end
+end
+func _gc_halt():
+_gc_asks.Clear()
+if (_gc_running or _gc_starting != (0 as u32)) and _gc_client != "":
+try:
+dbus.FreeValues(try _gc_bus.Call(_gc_name, _gc_client, _gc_client_iface, "Stop", _gc_none()))
+catch e:
+e.Release()
+_gc_bus.Close()
+_gc_forget()
+end
+end
+_gc_running = false
+_gc_starting = 0 as u32
+end
+func _gc_failed():
+if _gc_once == 1:
+_gc_once = 3
+end
+if _gc_watching == 1 or _gc_watching == 2:
+_gc_watching = 3
+end
+_gc_news = true
+end
+func _gc_started(a: dbus.Answer):
+if a.serial != _gc_starting:
+ret
+end
+_gc_starting = 0 as u32
+if a.ok:
+_gc_running = true
+else:
+_gc_forget()
+_gc_failed()
+end
+end
+func _gc_apply(level: int, distance: int, seconds: int): bool:
+if not _gc_client_ready():
+ret false
+end
+busy := _gc_running or _gc_starting != (0 as u32)
+if busy and level == _gc_level and distance == _gc_distance and seconds == _gc_seconds:
+ret true
+end
+_gc_halt()
+try:
+try _gc_set("RequestedAccuracyLevel", dbus.Uint32(level as u32))
+try _gc_set("DistanceThreshold", dbus.Uint32(distance as u32))
+try _gc_set("TimeThreshold", dbus.Uint32(seconds as u32))
+_gc_level = level
+_gc_distance = distance
+_gc_seconds = seconds
+_gc_starting = try _gc_bus.CallLater(
+_gc_name,
+_gc_client,
+_gc_client_iface,
+"Start",
+_gc_none(),
+_gc_start_ms,
+(a: dbus.Answer): _gc_started(a) end
+)
+ret true
+catch e:
+e.Release()
+_gc_forget()
+ret false
+end
+end
+func _gc_settle():
+if _gc_watching == 1 or _gc_watching == 2:
+if not _gc_apply(_gc_watch_level, _gc_watch_distance, _gc_watch_seconds):
+_gc_failed()
+end
+else _gc_once != 1:
+_gc_halt()
+end
+end
+func _gc_number(props: dbus.Value, name: str, unknown: f64): f64:
+try:
+if props.Has(name):
+ret try (try props.Get(name)).Float()
+end
+catch e:
+e.Release()
+end
+ret unknown
+end
+func _gc_stamp(props: dbus.Value): i64:
+try:
+if props.Has("Timestamp"):
+t := try props.Get("Timestamp")
+if t.Len() == 2:
+secs := try (try t.At(0)).Uint()
+micros := try (try t.At(1)).Uint()
+if secs < (4000000000000 as u64) and micros < (1000000 as u64):
+ret (secs * (1000 as u64) + micros / (1000 as u64)) as i64
+end
+end
+end
+catch e:
+e.Release()
+end
+ret 0
+end
+func _gc_asked(serial: u32): bool:
+repeat _gc_asks.Len() in i:
+if _gc_asks[i] == serial:
+_gc_asks.RemoveAt(i)
+ret true
+end
+end
+ret false
+end
+func _gc_read(a: dbus.Answer):
+if not _gc_asked(a.serial) or not a.ok or a.values.Len() != 1 or not a.values.Get(0).IsDict():
+ret
+end
+props := a.values.Get(0)
+lat := _gc_number(props, "Latitude", 1000.0)
+lon := _gc_number(props, "Longitude", 1000.0)
+if not (lat >= -90.0 and lat <= 90.0 and lon >= -180.0 and lon <= 180.0):
+ret
+end
+alt := _gc_number(props, "Altitude", 0.0)
+speed := _gc_number(props, "Speed", -1.0)
+heading := _gc_number(props, "Heading", -1.0)
+_gc_last = Location {
+latitude = lat,
+longitude = lon,
+accuracy = _gc_number(props, "Accuracy", 0.0),
+altitude = alt > -1.0e300 ? alt : 0.0,
+speed = speed >= 0.0 ? speed : -1.0,
+bearing = heading >= 0.0 and heading < 360.0 ? heading : -1.0,
+timestamp = _gc_stamp(props),
+provider = "geoclue"
+}
+_gc_news = true
+if _gc_once == 1:
+_gc_once = time.MonoMillis() > _gc_until ? 3 : 2
+end
+if _gc_watching == 1 or _gc_watching == 2:
+_gc_watching = 2
+_gc_fix = _gc_last
+_gc_has = true
+_gc_seq++
+end
+_gc_settle()
+end
+func _gc_updated(m: dbus.Message):
+if _gc_client == "" or m.path != _gc_client:
+ret
+end
+try:
+next := try m.Arg(1)
+if next.sig != "o" or not dbus.ValidObjectPath(next.s) or next.s == "/":
+ret
+end
+mut args := Vector {} as Vector<dbus.Value>
+args.Push(dbus.String(_gc_fix_iface))
+defer dbus.FreeValues(args)
+serial := try _gc_bus.CallLater(
+_gc_name,
+next.s,
+_gc_props_iface,
+"GetAll",
+args,
+5000,
+(a: dbus.Answer): _gc_read(a) end
+)
+_gc_asks.Push(serial)
+catch e:
+e.Release()
+end
+end
+func _gc_due(): bool:
+_gc_news = _gc_tell
+_gc_tell = false
+try:
+_n := try _gc_bus.Dispatch(0)
+catch e:
+e.Release()
+_gc_bus.Close()
+_gc_forget()
+_gc_failed()
+end
+if _gc_once == 1 and time.MonoMillis() > _gc_until:
+_gc_once = 3
+_gc_news = true
+_gc_settle()
+end
+_gc_follow()
+ret _gc_news
+end
+func _gc_follow():
+want := _gc_once == 1 or _gc_watching == 1 or _gc_watching == 2
+if want and _gc_poll == 0:
+_gc_poll = Watch(100, (): ret _gc_due() end)
+else not want and _gc_poll != 0:
+Unwatch(_gc_poll)
+_gc_poll = 0
+end
+end
+func _dk_location_permission(): int:
+ret _gc_present() ? 1 : 2
+end
+func _dk_location_request(): bool:
+if _gc_once == 1:
+ret true
+end
+if _gc_watching == 2 and _gc_has:
+_gc_once = 2
+_gc_tell = true
+ret true
+end
+_gc_once = 1
+_gc_until = time.MonoMillis() + (_gc_wait_ms as i64)
+watching := _gc_watching == 1 or _gc_watching == 2
+if not watching and not _gc_apply(8, 0, 0):
+_gc_once = 3
+ret false
+end
+_gc_follow()
+ret true
+end
+func _dk_location_state(): int:
+ret _gc_once
+end
+func _dk_location(): Location:
+ret _gc_last
+end
+func _dk_watch_supported(): bool:
+ret _gc_present()
+end
+func _dk_watch_start(accuracy: int, min_distance: f64, min_interval_ms: int): bool:
+_gc_watch_level = accuracy == 0 ? 8 : (accuracy == 1 ? 6 : 4)
+_gc_watch_distance = min_distance > 0.0 ? min_distance as int : 0
+_gc_watch_seconds = min_interval_ms > 0 ? min_interval_ms / 1000 : 0
+_gc_watching = 1
+_gc_has = false
+_gc_halt()
+if not _gc_apply(_gc_watch_level, _gc_watch_distance, _gc_watch_seconds):
+_gc_watching = 3
+ret false
+end
+_gc_follow()
+ret true
+end
+func _dk_watch_stop(): bool:
+if _gc_watching != 1 and _gc_watching != 2:
+ret false
+end
+_gc_watching = 0
+_gc_settle()
+_gc_follow()
+ret true
+end
+func _dk_watch_state(): int:
+ret _gc_watching
+end
+func _dk_watch_seq(): int:
+ret _gc_seq
+end
+func _dk_watch_fix(): Location:
+ret _gc_fix
+end
+end
+package device
+if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
 import conv
 import io
 import mem
@@ -196944,6 +199416,8 @@ func sel_registerName(name: str): void*
 func objc_msgSend(receiver: void*, selector: void*): void*
 func sysctlbyname(name: str, oldp: void*, oldlenp: void*, newp: void*, newlen: usize): int
 end
+mut _dk_asked_location := false
+mut _dk_asked_watch := false
 mut _m_awake := process.Process {}
 mut _m_ports := ""
 mut _m_batt := ""
@@ -197192,6 +199666,38 @@ if state == 0 as i64:
 ret 0
 end
 ret 2
+end
+func _dk_location_permission(): int:
+ret 2
+end
+func _dk_location_request(): bool:
+_dk_asked_location = true
+ret false
+end
+func _dk_location_state(): int:
+ret _dk_asked_location ? 3 : 0
+end
+func _dk_location(): Location:
+ret Location {}
+end
+func _dk_watch_supported(): bool:
+ret false
+end
+func _dk_watch_start(_accuracy: int, _min_distance: f64, _min_interval_ms: int): bool:
+_dk_asked_watch = true
+ret false
+end
+func _dk_watch_stop(): bool:
+ret false
+end
+func _dk_watch_state(): int:
+ret _dk_asked_watch ? 3 : 0
+end
+func _dk_watch_seq(): int:
+ret 0
+end
+func _dk_watch_fix(): Location:
+ret Location {}
 end
 func _dk_bt_state(): int:
 ret 1
@@ -198136,6 +200642,8 @@ def: void*,
 used: void*
 ): i32
 end
+mut _dk_asked_location := false
+mut _dk_asked_watch := false
 func _w_wide(text: str): void*:
 n := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, null, 0 as i32)
 buf := mem.AllocateZeroed(((n + 1) * 2) as u64)
@@ -198449,6 +200957,38 @@ ret f(flags) != (0 as u32)
 end
 func _dk_media_permission(camera: bool): int:
 ret _w_consent(camera ? "webcam" : "microphone")
+end
+func _dk_location_permission(): int:
+ret 2
+end
+func _dk_location_request(): bool:
+_dk_asked_location = true
+ret false
+end
+func _dk_location_state(): int:
+ret _dk_asked_location ? 3 : 0
+end
+func _dk_location(): Location:
+ret Location {}
+end
+func _dk_watch_supported(): bool:
+ret false
+end
+func _dk_watch_start(_accuracy: int, _min_distance: f64, _min_interval_ms: int): bool:
+_dk_asked_watch = true
+ret false
+end
+func _dk_watch_stop(): bool:
+ret false
+end
+func _dk_watch_state(): int:
+ret _dk_asked_watch ? 3 : 0
+end
+func _dk_watch_seq(): int:
+ret 0
+end
+func _dk_watch_fix(): Location:
+ret Location {}
 end
 func _dk_bt_state(): int:
 ret 1
@@ -536708,6 +539248,671 @@ if b.data != null: mem.Free(b.data) end
 b.data = null
 b.len = 0
 b.cap = 0
+end
+@en "os/internal/hidraw"
+@fa "هید لینوکس"
+package hidraw
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+import mem
+import str
+import time
+end
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+extern:
+func open(path: str, flags: int, ...): int
+func close(fd: int): int
+func read(fd: int, out: void*, count: usize): size
+func write(fd: int, from: void*, count: usize): size
+func ioctl(fd: int, req: usize, ...): int
+func inotify_init1(flags: int): int
+func inotify_add_watch(fd: int, path: str, mask: u32): int
+func __errno_location(): void*
+end
+const _nodes_max := 64
+const _waiting_max := 256
+const _report_max := 4096
+const _room := 8192
+mut _sys := "/sys/class/hidraw"
+mut _dev := "/dev"
+mut _nodes := Vector {} as Vector<Node>
+mut _files := Vector {} as Vector<_File>
+mut _buf := null as u8*
+mut _notify := -1
+mut _watched := false
+mut _wait := 0
+mut _count := 0
+mut _flags := 0
+@en "Node"
+@fa "گره"
+pub struct Node:
+@en "id"
+@fa "شناسه"
+pub id: str = ""
+@en "name"
+@fa "نام"
+pub name: str = ""
+@en "serial"
+@fa "سریال"
+pub serial: str = ""
+@en "vendor"
+@fa "سازنده"
+pub vendor: int = 0
+@en "product"
+@fa "محصول"
+pub product: int = 0
+@en "shape"
+@fa "شکل"
+pub shape: Vector<u8> = Vector {}
+@en "number"
+@fa "شماره"
+pub number: int = 0
+end
+@en "Packet"
+@fa "بسته داده"
+pub struct Packet:
+@en "id"
+@fa "شناسه"
+pub id: str = ""
+@en "data"
+@fa "داده"
+pub data: Vector<u8> = Vector {}
+@en "time"
+@fa "زمان"
+pub time: f64 = 0.0
+end
+struct _File:
+pub id: str = ""
+pub fd: int = -1
+pub writes: bool = false
+pub dropped: int = 0
+pub ready: Vector<Packet> = Vector {}
+end
+func _errno(): int:
+ret (__errno_location() as int*)[0]
+end
+func _load(path: str): int:
+fd := open(path, 0x80000)
+if fd < 0:
+ret -1
+end
+mut n := 0
+repeat 16:
+got := read(fd, ((_buf as i64) + (n as i64)) as void*, (_room - 1 - n) as usize) as int
+if got <= 0:
+break
+end
+n += got
+end
+close(fd)
+_buf[n] = 0 as u8
+ret n
+end
+func _exists(path: str): bool:
+fd := open(path, 0x280000)
+if fd >= 0:
+close(fd)
+end
+ret fd >= 0
+end
+func _hex(text: str): int:
+raw := text as u8*
+mut v := 0
+repeat text.Len() in i:
+c := raw[i] as int
+mut d := -1
+if c >= 48 and c <= 57:
+d = c - 48
+else c >= 65 and c <= 70:
+d = c - 55
+else c >= 97 and c <= 102:
+d = c - 87
+end
+if d < 0:
+ret v
+end
+v = ((v & 0xfff) << 4) | d
+end
+ret v
+end
+func _clean(text: str): str:
+mut b := str.NewBuilder()
+raw := text as u8*
+repeat text.Len() in i:
+if (raw[i] as int) >= 32 and (raw[i] as int) != 127:
+str.BufAppendChar(b, raw[i] as int)
+end
+end
+out := str.Clone(str.BufStr(b))
+str.BufFree(b)
+ret out
+end
+func _path(n: int): str:
+ret _dev + "/hidraw" + str.FromInt(n)
+end
+func _find_number(n: int): int:
+repeat _nodes.Len() in i:
+if _nodes[i].number == n:
+ret i
+end
+end
+ret -1
+end
+func _find(id: str): int:
+repeat _nodes.Len() in i:
+if _nodes[i].id == id:
+ret i
+end
+end
+ret -1
+end
+func _find_file(id: str): int:
+repeat _files.Len() in i:
+if _files[i].id == id:
+ret i
+end
+end
+ret -1
+end
+func _shut(i: int):
+close(_files[i].fd)
+mut f := _files.Get(i)
+each p in f.ready:
+p.data.Free()
+end
+f.ready.Free()
+_files.RemoveAt(i)
+end
+func _forget(i: int):
+mut node := _nodes.Get(i)
+node.shape.Free()
+_nodes.RemoveAt(i)
+end
+func _drop(i: int):
+at := _find_file(_nodes[i].id)
+if at >= 0:
+_shut(at)
+end
+_forget(i)
+_flags |= 2
+end
+func _add(n: int):
+base := _sys + "/hidraw" + str.FromInt(n) + "/device"
+if _load(base + "/uevent") < 0:
+ret
+end
+_count++
+mut name := ""
+mut serial := ""
+mut vendor := 0
+mut product := 0
+lines := (_buf as str).Split("\n")
+each line in lines:
+if line.StartsWith("HID_NAME="):
+name = line.Substr(9, line.Len() - 9)
+else line.StartsWith("HID_UNIQ="):
+serial = line.Substr(9, line.Len() - 9)
+else line.StartsWith("HID_ID="):
+parts := line.Split(":")
+if parts.Len() == 3:
+vendor = _hex(parts[1])
+product = _hex(parts[2])
+end
+parts.FreeAll()
+end
+end
+lines.FreeAll()
+mut node := Node {
+id = "hid" + str.FromInt(_count),
+name = _clean(name),
+serial = _clean(serial),
+vendor = vendor,
+product = product,
+number = n
+}
+size := _load(base + "/report_descriptor")
+if size > 0 and size <= _report_max:
+repeat size in k:
+node.shape.Push(_buf[k])
+end
+end
+_nodes.Push(node)
+_flags |= 2
+end
+func _scan():
+mut i := _nodes.Len() - 1
+until i >= 0:
+if not _exists(_path(_nodes[i].number)):
+_drop(i)
+end
+i--
+end
+repeat _nodes_max in n:
+if _find_number(n) < 0 and _exists(_path(n)):
+_add(n)
+end
+end
+end
+func _decimal(name: str): int:
+raw := name as u8*
+mut v := 0
+if name.Len() < 7 or name.Len() > 9:
+ret -1
+end
+repeat name.Len() - 6 in i:
+c := raw[6 + i] as int
+if c < 48 or c > 57:
+ret -1
+end
+v = v * 10 + c - 48
+end
+ret v
+end
+func _hotplug():
+if not _watched:
+_wait--
+if _wait > 0:
+ret
+end
+_wait = 200
+_watched = inotify_add_watch(_notify, _dev, 0x3c4 as u32) >= 0
+if _watched:
+_scan()
+end
+ret
+end
+mut news := false
+repeat 16:
+got := read(_notify, _buf as void*, 4096 as usize) as int
+if got <= 0:
+break
+end
+mut at := 0
+until at + 16 <= got:
+head := ((_buf as i64) + (at as i64)) as int*
+if (head[1] & 0x8000) != 0:
+_watched = false
+_wait = 1
+end
+if (head[1] & 0x4000) != 0:
+news = true
+end
+if head[3] > 6:
+name := ((_buf as i64) + ((at + 16) as i64)) as void* as str
+if name.StartsWith("hidraw"):
+news = true
+if (head[1] & 0x240) != 0:
+number := _decimal(name)
+gone := number < 0 ? -1 : _find_number(number)
+if gone >= 0:
+_drop(gone)
+end
+end
+end
+end
+at += 16 + head[3]
+end
+end
+if news:
+_scan()
+end
+end
+func _hear(i: int): bool:
+mut f := _files.Get(i)
+mut alive := true
+mut news := false
+repeat _waiting_max:
+got := read(f.fd, _buf as void*, (_report_max + 2) as usize) as int
+if got < 0:
+alive = _errno() == 11 or _errno() == 4
+break
+end
+if got == 0:
+break
+end
+news = true
+if got > _report_max + 1:
+f.dropped++
+continue
+end
+mut p := Packet { id = f.id, time = (time.MonoMicros() as f64) / 1000000.0 }
+repeat got in k:
+p.data.Push(_buf[k])
+end
+if f.ready.Len() >= _waiting_max:
+mut first := f.ready.Get(0)
+first.data.Free()
+f.ready.RemoveAt(0)
+f.dropped++
+end
+f.ready.Push(p)
+end
+if news:
+_flags |= 1
+_files.Set(i, f)
+end
+ret alive
+end
+func _ask(fd: int, req: i64): int:
+repeat 8:
+got := ioctl(fd, req as usize, _buf as void*)
+if got >= 0:
+ret got
+end
+if _errno() != 4:
+ret -1
+end
+end
+ret -1
+end
+func _fill(report: int, bytes: Vector<u8>): int:
+_buf[0] = (report & 255) as u8
+repeat bytes.Len() in k:
+_buf[k + 1] = bytes[k]
+end
+ret bytes.Len() + 1
+end
+@en "Start"
+@fa "آغاز"
+pub func Start(): bool:
+if _notify >= 0:
+ret true
+end
+if _buf == null:
+_buf = mem.AllocateZeroed(_room as u64) as u8*
+end
+if _buf == null:
+ret false
+end
+_notify = inotify_init1(0x80800)
+if _notify < 0:
+ret false
+end
+_watched = false
+_wait = 0
+_hotplug()
+ret true
+end
+@en "Stop"
+@fa "ایست"
+pub func Stop():
+until _files.Len() > 0:
+_shut(_files.Len() - 1)
+end
+until _nodes.Len() > 0:
+_forget(_nodes.Len() - 1)
+end
+if _notify >= 0:
+close(_notify)
+_notify = -1
+end
+_flags = 0
+end
+@en "UseFolders"
+@fa "به کار بردن پوشه ها"
+pub func UseFolders(sys: str, dev: str):
+Stop()
+_sys = str.Clone(sys)
+_dev = str.Clone(dev)
+end
+@en "Pump"
+@fa "خواندن تازه ها"
+pub func Pump(): int:
+if _notify < 0:
+ret 0
+end
+_hotplug()
+mut i := _files.Len() - 1
+until i >= 0:
+if not _hear(i):
+gone := _find(_files[i].id)
+if gone >= 0:
+_drop(gone)
+else:
+_shut(i)
+end
+end
+i--
+end
+ret _flags
+end
+@en "Flags"
+@fa "پرچم ها"
+pub func Flags(): int:
+flags := _flags
+_flags = 0
+ret flags
+end
+@en "Count"
+@fa "شمار"
+pub func Count(): int:
+ret _nodes.Len()
+end
+@en "At"
+@fa "گره شماره"
+pub func At(i: int): Node:
+ret _nodes.Get(i)
+end
+@en "Open"
+@fa "گشودن"
+pub func Open(id: str): int:
+i := _find(id)
+if i < 0:
+ret 4
+end
+if _find_file(id) >= 0:
+ret 2
+end
+path := _path(_nodes[i].number)
+mut fd := open(path, 0x80802)
+writes := fd >= 0
+if fd < 0:
+fd = open(path, 0x80800)
+end
+if fd < 0:
+ret _errno() == 13 or _errno() == 1 ? 3 : 4
+end
+_files.Push(_File { id = _nodes[i].id, fd = fd, writes = writes })
+ret 2
+end
+@en "Close"
+@fa "بستن"
+pub func Close(id: str):
+i := _find_file(id)
+if i >= 0:
+_shut(i)
+end
+end
+@en "Dropped"
+@fa "از دست رفته"
+pub func Dropped(id: str): int:
+i := _find_file(id)
+ret i < 0 ? 0 : _files[i].dropped
+end
+@en "Take"
+@fa "گرفتن"
+pub func Take(): Vector<Packet>:
+mut out := Vector {} as Vector<Packet>
+repeat _files.Len() in i:
+if _files[i].ready.Len() > 0:
+mut f := _files.Get(i)
+each p in f.ready:
+out.Push(p)
+end
+f.ready.Clear()
+_files.Set(i, f)
+end
+end
+ret out
+end
+@en "Send"
+@fa "فرستادن"
+pub func Send(id: str, report: int, bytes: Vector<u8>): bool:
+i := _find_file(id)
+if i < 0 or bytes.Len() > _report_max:
+ret false
+end
+if not _files[i].writes:
+ret false
+end
+n := _fill(report, bytes)
+repeat 8:
+if write(_files[i].fd, _buf as void*, n as usize) as int == n:
+ret true
+end
+if _errno() != 4:
+ret false
+end
+end
+ret false
+end
+@en "SendFeature"
+@fa "فرستادن ویژگی"
+pub func SendFeature(id: str, report: int, bytes: Vector<u8>): bool:
+i := _find_file(id)
+if i < 0 or bytes.Len() > _report_max:
+ret false
+end
+n := _fill(report, bytes)
+ret _ask(_files[i].fd, (0xc0004806 as i64) | ((n as i64) << 16)) >= 0
+end
+@en "ReadFeature"
+@fa "خواندن ویژگی"
+pub func ReadFeature(id: str, report: int, size: int, out &: Vector<u8>): bool:
+out.Clear()
+i := _find_file(id)
+if i < 0 or size < 0 or size > _report_max:
+ret false
+end
+n := size + 1
+repeat n in k:
+_buf[k] = 0 as u8
+end
+_buf[0] = (report & 255) as u8
+got := _ask(_files[i].fd, (0xc0004807 as i64) | ((n as i64) << 16))
+if got < 1 or got > n:
+ret false
+end
+repeat got - 1 in k:
+out.Push(_buf[k + 1])
+end
+ret true
+end
+end
+@en "os/internal/p256form"
+@fa "قالب‌پی۲۵۶"
+package p256form
+import encoding
+import mem
+import str
+const _POINT := 65
+const _SPKI := 91
+const _SCALAR := 32
+const _MAX_DER := 72
+const _PREFIX := "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE"
+func _decode(text: str, out: u8*, room: int): int:
+size := text.Len()
+if size == 0 or size % 4 != 0:
+ret 0
+end
+mut pad := 0
+if text[size - 1] as int == 61:
+pad++
+end
+if size > 1 and text[size - 2] as int == 61:
+pad++
+end
+if size / 4 * 3 - pad > room:
+ret 0
+end
+repeat size - pad in i:
+c := text[i] as int
+letter := (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57)
+if not letter and c != 43 and c != 47:
+ret 0
+end
+end
+mut n := 0
+try:
+n = encoding.Base64DecodeBytes(text, out as void*, room)
+catch _e:
+n = 0
+end
+ret n
+end
+func _scalar(data: u8*, size: int, at: int, out: u8*, skip: int): int:
+if at + 2 > size or data[at] as int != 2:
+ret -1
+end
+mut n := data[at + 1] as int
+mut from := at + 2
+if n < 1 or n > _SCALAR + 1 or from + n > size:
+ret -1
+end
+stop := from + n
+if data[from] as int >= 128:
+ret -1
+end
+if data[from] as int == 0:
+if n == 1 or (data[from + 1] as int) < 128:
+ret -1
+end
+from++
+n--
+end
+if n > _SCALAR:
+ret -1
+end
+repeat _SCALAR - n in i:
+out[skip + i] = 0 as u8
+end
+repeat n in i:
+out[skip + _SCALAR - n + i] = data[from + i]
+end
+ret stop
+end
+@en "PointOfSpki"
+@fa "نقطه از کلید عمومی"
+pub func PointOfSpki(spki: str): str:
+data := mem.Allocate(_SPKI as u64) as u8*
+defer mem.Free(data as void*)
+head := mem.Allocate(_SPKI as u64) as u8*
+defer mem.Free(head as void*)
+if _decode(spki, data, _SPKI) != _SPKI:
+ret str.Clone("")
+end
+repeat _decode(_PREFIX, head, _SPKI) in i:
+if data[i] != head[i]:
+ret str.Clone("")
+end
+end
+repeat _POINT in i:
+head[i] = data[_SPKI - _POINT + i]
+end
+ret encoding.Base64EncodeBytes(head as void*, _POINT)
+end
+@en "IsPoint"
+@fa "نقطه است"
+pub func IsPoint(point: str): bool:
+data := mem.Allocate(_POINT as u64) as u8*
+defer mem.Free(data as void*)
+ret _decode(point, data, _POINT) == _POINT and data[0] as int == 4
+end
+@en "RawOfDer"
+@fa "امضای خام از دی ای آر"
+pub func RawOfDer(signature: str): str:
+data := mem.Allocate(_MAX_DER as u64) as u8*
+defer mem.Free(data as void*)
+raw := mem.Allocate((_SCALAR * 2) as u64) as u8*
+defer mem.Free(raw as void*)
+size := _decode(signature, data, _MAX_DER)
+if size < 8 or data[0] as int != 48 or data[1] as int != size - 2:
+ret str.Clone("")
+end
+middle := _scalar(data, size, 2, raw, 0)
+if middle < 0 or _scalar(data, size, middle, raw, _SCALAR) != size:
+ret str.Clone("")
+end
+ret encoding.Base64EncodeBytes(raw as void*, _SCALAR * 2)
 end
 @en "os/internal/tool"
 @fa "ابزار سامانه"

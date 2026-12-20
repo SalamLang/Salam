@@ -49,6 +49,9 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         func GetProcAddress(module: void*, name: str): void*
         func VirtualAlloc(addr: void*, bytes: void*, kind: u32, protect: u32): void*
         func VirtualProtect(addr: void*, bytes: void*, protect: u32, old: void*): int
+        func VirtualFree(addr: void*, bytes: void*, kind: u32): int
+        func GetMessageTime(): i32
+        func GetTickCount(): u32
         func WideCharToMultiByte(
             code_page: u32, flags: u32, wide: void*, wide_len: i32, out: void*, out_len: i32, def: void*, used: void*
         ): i32
@@ -107,6 +110,8 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         pub id: str = ""
         pub handle: void* = null
         pub incoming: bool = false
+        pub index: int = -1
+        pub peers: int = 0
         pub closing: bool = false
         pub parser: Parser = Parser {}
         pub headers: Vector<void*> = Vector {}
@@ -122,7 +127,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         func _mm_thunk(fn: void*, words: int): void*:
             page := VirtualAlloc(null, (4096 as i64) as void*, 0x3000 as u32, 4 as u32)
             if page == null:
-                ret fn
+                ret null
             end
             code := page as u8*
             size_bytes := words * 4
@@ -148,8 +153,12 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
             code[at + 11] = size_bytes as u8
             code[at + 12] = 0 as u8
             old := mem.Allocate(8 as u64)
-            _done := VirtualProtect(page, (4096 as i64) as void*, 0x20 as u32, old)
+            done := VirtualProtect(page, (4096 as i64) as void*, 0x20 as u32, old)
             mem.Free(old)
+            if done == 0:
+                _f := VirtualFree(page, null, 0x8000 as u32)
+                ret null
+            end
             ret page
         end
     else:
@@ -221,33 +230,57 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         ret out
     end
 
-    func _mm_id(incoming: bool, index: int): str:
-        name := _mm_name(incoming, index)
+    func _mm_names(incoming: bool): Vector<str>:
+        mut out := Vector {} as Vector<str>
+        repeat _mm_count(incoming ? "midiInGetNumDevs" : "midiOutGetNumDevs") in i:
+            out.Push(_mm_name(incoming, i))
+        end
+        ret out
+    end
+
+    func _mm_same(names: Vector<str>, index: int, upto: int): int:
         mut same := 0
-        repeat index in i:
-            if _mm_name(incoming, i) == name:
+        repeat upto in i:
+            if names[i] == names[index]:
                 same++
             end
         end
-        ret (incoming ? "in:" : "out:") + name + (same > 0 ? "#" + str.FromInt(same + 1) : "")
+        ret same
+    end
+
+    func _mm_id(incoming: bool, names: Vector<str>, index: int): str:
+        same := _mm_same(names, index, index)
+        safe := str.Replace(names[index], "#", "##")
+        out := (incoming ? "in:" : "out:") + safe + (same > 0 ? "#" + str.FromInt(same + 1) : "")
+        mem.Free(safe as void*)
+        ret out
     end
 
     func _mm_scan(): str:
         mut out := ""
         repeat 2 in side:
             incoming := side == 0
-            repeat _mm_count(incoming ? "midiInGetNumDevs" : "midiOutGetNumDevs") in i:
-                out += (out.Len() > 0 ? "\x1e" : "") + _mm_id(incoming, i) + "\x1f" + _mm_name(incoming, i) +
-                    "\x1f" + (incoming ? "1" : "0")
+            names := _mm_names(incoming)
+            repeat names.Len() in i:
+                id := _mm_id(incoming, names, i)
+                out += (out.Len() > 0 ? "\x1e" : "") + id + "\x1f" + names[i] + "\x1f" + (incoming ? "1" : "0")
+                mem.Free(id as void*)
             end
+            names.FreeAll()
         end
         ret out
     end
 
-    func _mm_index(id: str): int:
+    func _mm_where(id: str, peers &: int): int:
         incoming := id.StartsWith("in:")
-        repeat _mm_count(incoming ? "midiInGetNumDevs" : "midiOutGetNumDevs") in i:
-            if _mm_id(incoming, i) == id:
+        names := _mm_names(incoming)
+        defer names.FreeAll()
+        repeat names.Len() in i:
+            one := _mm_id(incoming, names, i)
+            hit := one == id
+            mem.Free(one as void*)
+            if hit:
+                peers = _mm_same(names, i, names.Len())
                 ret i
             end
         end
@@ -263,9 +296,15 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         ret -1
     end
 
+    func _mm_arrival(): f64:
+        ago := (GetTickCount() - (GetMessageTime() as u32)) as int
+        now := (time.MonoMicros() as f64) / 1000000.0
+        ret ago >= 0 and ago < 60000 ? now - (ago as f64) / 1000.0 : now
+    end
+
     func _mm_hear(i: int, bytes: u8*, count: int):
         mut f := _mm_files.Get(i)
-        now := (time.MonoMicros() as f64) / 1000000.0
+        now := _mm_arrival()
         repeat count in k:
             _feed(f.parser, bytes[k] as int, f.id, now, _mm_ready)
         end
@@ -372,7 +411,9 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         _mm_flags |= 2
         mut i := _mm_files.Len() - 1
         until i >= 0:
-            if _mm_index(_mm_files[i].id) < 0:
+            mut peers := 0
+            at := _mm_where(_mm_files[i].id, peers)
+            if at < 0 or at != _mm_files[i].index or peers != _mm_files[i].peers:
                 _mm_drop(i)
             end
             i--
@@ -396,18 +437,28 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         instance := GetModuleHandleW(null)
         name := _mm_wide("SalamMidiWindow")
         if not _mm_class:
+            proc := _mm_thunk(&salam_midi_w32_proc, 4)
+            if proc == null:
+                mem.Free(name)
+                ret false
+            end
             cls := mem.AllocateZeroed(size(_MmClass) as u64) as _MmClass*
             cls[0].size = size(_MmClass) as u32
-            cls[0].proc = _mm_thunk(&salam_midi_w32_proc, 4)
+            cls[0].proc = proc
             cls[0].instance = instance
             cls[0].class_name = name
             _mm_class = (RegisterClassExW(cls as void*) as int) != 0
             mem.Free(cls as void*)
-            _mm_msg = mem.AllocateZeroed(64 as u64)
+            if _mm_msg == null:
+                _mm_msg = mem.AllocateZeroed(64 as u64)
+            end
         end
-        _mm_hwnd = CreateWindowExW(
-            0 as u32, name, name, 0 as u32, 0, 0, 0, 0, (-3 as i64) as void*, null, instance, null
-        )
+        if _mm_class:
+            _mm_hwnd = CreateWindowExW(
+                0 as u32, name, name, 0 as u32, 0, 0, 0, 0, (-3 as i64) as void*, null, instance, null
+            )
+        end
+        mem.Free(name)
         ret _mm_hwnd != null
     end
 
@@ -425,6 +476,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         _mm_rows = ""
         _mm_next = 0 as i64
         _mm_rescan()
+        _mm_flags |= 2
         _mm_watch = device.Watch(4, ():
             _pump()
             ret _mm_flags != 0
@@ -485,7 +537,8 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         if _mm_find(id) >= 0:
             ret true
         end
-        index := _mm_index(id)
+        mut peers := 0
+        index := _mm_where(id, peers)
         incoming := id.StartsWith("in:")
         p := _mm(incoming ? "midiInOpen" : "midiOutOpen")
         if index < 0 or p == null or _mm_hwnd == null:
@@ -495,7 +548,7 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         f := p as extern stdcall func (void*, u32, void*, void*, u32) u32
         hwnd := incoming ? _mm_hwnd : null as void*
         ok := f(cell as void*, index as u32, hwnd, null, incoming ? 0x10000 as u32 : 0 as u32) == (0 as u32)
-        mut file := _MmFile { id = str.Clone(id), handle = cell[0], incoming = incoming }
+        mut file := _MmFile { id = str.Clone(id), handle = cell[0], incoming = incoming, index = index, peers = peers }
         mem.Free(cell as void*)
         if not ok:
             ret false
@@ -524,29 +577,29 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         ret out
     end
 
-    func _mm_say(i: int, m: Message): bool:
-        if m.event.status != SystemExclusive:
+    func _mm_say(i: int, bytes: Vector<u8>, at: int, stop: int): bool:
+        if (bytes[at] as int) != 0xf0:
             p := _mm("midiOutShortMsg")
             if p == null:
                 ret false
             end
-            bytes := Encode(m.event)
             mut word := 0
-            each k, x in bytes:
-                word |= (x as int) << (k * 8)
+            repeat stop - at in k:
+                word |= (bytes[at + k] as int) << (k * 8)
             end
             f := p as extern stdcall func (void*, u32) u32
             ret f(_mm_files[i].handle, word as u32) == (0 as u32)
         end
         mut file := _mm_files.Get(i)
+        n := stop - at
         head := mem.AllocateZeroed(size(_MmHeader) as u64) as _MmHeader*
-        raw := mem.AllocateZeroed(m.data.Len() as u64) as u8*
-        each k, x in m.data:
-            raw[k] = x
+        raw := mem.AllocateZeroed(n as u64) as u8*
+        repeat n in k:
+            raw[k] = bytes[at + k]
         end
         head[0].data = raw as void*
-        head[0].room = m.data.Len() as u32
-        head[0].used = m.data.Len() as u32
+        head[0].room = n as u32
+        head[0].used = n as u32
         if not _mm_header("midiOutPrepareHeader", file.handle, head as void*):
             _mm_free(head as void*)
             ret false
@@ -566,11 +619,12 @@ if SALAM_OS_WINDOWS and not defined(SALAM_JS):
         if i < 0 or _mm_files[i].incoming:
             ret false
         end
-        mut parser := Parser {}
-        list := Decode(parser, bytes, 0.0)
-        mut ok := list.Len() > 0
-        each m in list:
-            ok = _mm_say(i, m) and ok
+        mut ok := true
+        mut at := 0
+        until ok and at < bytes.Len():
+            stop := _msg_end(bytes, at)
+            ok = _mm_say(i, bytes, at, stop)
+            at = stop
         end
         ret ok
     end

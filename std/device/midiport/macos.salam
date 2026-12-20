@@ -62,6 +62,7 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
     mut _cm_tick := 0.0
     mut _cm_watch := 0
     mut _cm_flags := 0
+    mut _cm_gap := false
 
     mut _cm_next := 0 as i64
     mut _cm_tags := 0
@@ -92,12 +93,12 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
             mut at := 0
             until at < count:
                 n := count - at > _PIECE ? _PIECE : count - at
-                head[0] = (tag << 16) | (n as i64)
+                head[0] = (tag << 16) | (n as i64) | (_cm_gap ? 0x8000 as i64 : 0 as i64)
                 head[1] = (packet as i64*)[0]
                 repeat n in k:
                     _cm_cell[_HEAD + k] = packet[10 + at + k]
                 end
-                _w := write(_cm_write, _cm_cell as void*, (_HEAD + n) as usize)
+                _cm_gap = (write(_cm_write, _cm_cell as void*, (_HEAD + n) as usize) as int) != _HEAD + n
                 at += n
             end
             p += (10 + count) as i64
@@ -114,7 +115,7 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
     func _cm_title(item: u32): str:
         key := _cm_name("displayName")
         cell := mem.AllocateZeroed(8 as u64) as void**
-        mut out := "MIDI"
+        mut out := ""
         if MIDIObjectGetStringProperty(item, key, cell as void*) == 0 and cell[0] != null:
             text := mem.AllocateZeroed(512 as u64) as u8*
             if (CFStringGetCString(cell[0], text as void*, 511 as size, _UTF8 as u32) as int) != 0:
@@ -132,7 +133,7 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
         end
         mem.Free(cell as void*)
         CFRelease(key)
-        ret out
+        ret out.Len() > 0 ? out : str.Clone("MIDI")
     end
 
     func _cm_uid(item: u32): int:
@@ -159,8 +160,10 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
             incoming := side == 0
             repeat _cm_total(incoming) in i:
                 item := _cm_item(incoming, i)
+                title := _cm_title(item)
                 out += (out.Len() > 0 ? "\x1e" : "") + (incoming ? "in:" : "out:") + str.FromInt(_cm_uid(item)) +
-                    "\x1f" + _cm_title(item) + "\x1f" + (incoming ? "1" : "0")
+                    "\x1f" + title + "\x1f" + (incoming ? "1" : "0")
+                mem.Free(title as void*)
             end
         end
         ret out
@@ -210,12 +213,24 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
         end
     end
 
+    func _cm_forget_partial():
+        repeat _cm_files.Len() in i:
+            mut f := _cm_files.Get(i)
+            f.parser._data.Free()
+            f.parser = Parser {}
+            _cm_files.Set(i, f)
+        end
+    end
+
     func _cm_drain():
         cell := mem.AllocateZeroed((_HEAD + _PIECE) as u64) as u8*
         until (read(_cm_read, cell as void*, _HEAD as usize) as int) == _HEAD:
             word := (cell as i64*)[0]
-            n := (word & (0xffff as i64)) as int
+            n := (word & (0x7fff as i64)) as int
             got := read(_cm_read, ((cell as i64) + (_HEAD as i64)) as void*, n as usize) as int
+            if (word & (0x8000 as i64)) != (0 as i64):
+                _cm_forget_partial()
+            end
             if got == n:
                 _cm_give((word >> 16) as int, ((cell as i64) + (_HEAD as i64)) as u8*, n, (cell as u64*)[1])
             end
@@ -386,24 +401,40 @@ if SALAM_OS_MAC and not defined(SALAM_OS_IOS) and not defined(SALAM_JS):
         ret out
     end
 
+    func _cm_packet(list: u8*, item: u32, bytes: Vector<u8>, at: int, n: int): bool:
+        (list as u32*)[0] = 1 as u32
+        list[12] = (n & 255) as u8
+        list[13] = (n >> 8) as u8
+        repeat n in k:
+            list[14 + k] = bytes[at + k]
+        end
+        ret MIDISend(_cm_out, item, list as void*) == 0
+    end
+
     func _os_send(id: str, bytes: Vector<u8>): bool:
         i := _cm_find(id)
         if i < 0 or _cm_files[i].incoming:
             ret false
         end
         list := mem.AllocateZeroed(1088 as u64) as u8*
+        item := _cm_files[i].item
         mut at := 0
         mut ok := true
         until ok and at < bytes.Len():
-            n := bytes.Len() - at > 1024 ? 1024 : bytes.Len() - at
-            (list as u32*)[0] = 1 as u32
-            list[12] = (n & 255) as u8
-            list[13] = (n >> 8) as u8
-            repeat n in k:
-                list[14 + k] = bytes[at + k]
+            mut stop := _msg_end(bytes, at)
+            if (bytes[at] as int) == 0xf0:
+                until ok and at < stop:
+                    n := stop - at > 1024 ? 1024 : stop - at
+                    ok = _cm_packet(list, item, bytes, at, n)
+                    at += n
+                end
+            else:
+                until stop < bytes.Len() and (bytes[stop] as int) != 0xf0 and _msg_end(bytes, stop) - at <= 1024:
+                    stop = _msg_end(bytes, stop)
+                end
+                ok = _cm_packet(list, item, bytes, at, stop - at)
+                at = stop
             end
-            ok = MIDISend(_cm_out, _cm_files[i].item, list as void*) == 0
-            at += n
         end
         mem.Free(list as void*)
         ret ok

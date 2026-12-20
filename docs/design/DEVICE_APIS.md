@@ -188,4 +188,5 @@ compiler/mobile/host/ios/feature_<name>.m
 | media session | 240 to 249 |
 | keystore | 250 to 251 |
 | transfer | 260 to 269 |
+| authsession | 270 to 279 |
 | next feature | take the next free block of ten and add it here |

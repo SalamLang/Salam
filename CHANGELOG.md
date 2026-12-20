@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.mysql` and `db.postgres` have `SetTimeout(db, ms)`: a limit in milliseconds on every read from or write to the server of one connection, so a lost network no longer blocks a handler for ever. After the limit passes the call fails and the connection is closed (a postgres one can be opened again with `Reset`). Part of #5868 and #5900.
 - The layout style lesson lists which CSS at-rules have a typed form and says that `@supports`, `@layer`, `@property`, `@page`, `@counter-style`, `@scope` and `@container` go in a `style` element; a page test for each language pins that they reach the style sheet. Part of #901, #871, #864, #852, #778, #708.
 - `docs/GENERATED_FILES.md` lists every file and folder the compiler writes (program, `.salam-build`, web output, `dist`, `build/<platform>`, `salam.lock`, package and sysroot caches) and how to move or remove each. Fixes #1171.
 - `api.CallFrom(method, path, body, lang, headers, peer)` runs a test call with the address the caller seems to come from, so `Client()` and limits per address can be tested; `http.LocalPeer(h, addr)` sets it on a local request. Part of #5886.

@@ -81,7 +81,7 @@ class SalamView(context: Context) : SurfaceView(context) {
         if (fillCfg == 0 || !value.isText || Host.imeCfg != fillCfg || !Host.imeShown) return
         val multi = (fillCfg and 65536) != 0
         val text = value.textValue.toString().filter { it >= ' ' || (multi && it == '\n') }
-        if (text.isEmpty()) return
+        if (text.isEmpty() || text.toByteArray(Charsets.UTF_8).size >= 512) return
         Host.nativeReplace(text, fillCfg)
     }
 

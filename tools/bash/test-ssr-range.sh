@@ -47,8 +47,8 @@ done
     exit 1
 }
 
-jsname=$(ls dist/public | grep -E '^index\.[0-9a-f]{10}\.js$' | head -1)
-cssname=$(ls dist/public | grep -E '^index\.[0-9a-f]{10}\.css$' | head -1)
+jsname=""
+for f in dist/public/index.??????????.js; do [ -e "$f" ] && jsname=${f##*/}; done
 file=dist/public/$jsname
 size=$(wc -c <"$file" | tr -d ' ')
 echo "size ok: $([ "$size" -gt 2000 ] && echo yes || echo no)"

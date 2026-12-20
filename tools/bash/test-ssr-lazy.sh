@@ -28,8 +28,8 @@ cp -R "$root/tests/$lang/ssr/lazy" site
     exit 1
 }
 echo "build ok"
-jsname=$(ls dist/public | grep -E '^index\.[0-9a-f]{10}\.js$' | head -1)
-cssname=$(ls dist/public | grep -E '^index\.[0-9a-f]{10}\.css$' | head -1)
+jsname=""
+for f in dist/public/index.??????????.js; do [ -e "$f" ] && jsname=${f##*/}; done
 js=dist/public/$jsname
 
 if [ "$lang" = fa ]; then

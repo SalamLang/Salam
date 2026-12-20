@@ -31,8 +31,10 @@ cp -R "$root/tests/en/ssr/gzip" site
     exit 1
 }
 
-jsname=$(ls dist/public | grep -E '^index\.[0-9a-f]{10}\.js$' | head -1)
-cssname=$(ls dist/public | grep -E '^index\.[0-9a-f]{10}\.css$' | head -1)
+jsname=""
+for f in dist/public/index.??????????.js; do [ -e "$f" ] && jsname=${f##*/}; done
+cssname=""
+for f in dist/public/index.??????????.css; do [ -e "$f" ] && cssname=${f##*/}; done
 
 start() {
     PORT=0 HOST=127.0.0.1 "$@" ./dist/server >server.log 2>&1 &

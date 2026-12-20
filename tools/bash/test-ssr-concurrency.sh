@@ -101,7 +101,8 @@ under() {
     fi
 }
 
-jsname=$(ls dist/public | grep -E '^index\.[0-9a-f]{10}\.js$' | head -1)
+jsname=""
+for f in dist/public/index.??????????.js; do [ -e "$f" ] && jsname=${f##*/}; done
 r=$(curl -s -m 10 -o /dev/null -w '%{http_code} %{time_total}\n' "$url/$jsname")
 echo "static file: ${r%% *}"
 under "static file" "${r##* }" 1

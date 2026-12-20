@@ -29,8 +29,10 @@ cp -R "$root/tests/$lang/ssr/assets" site
     exit 1
 }
 
-jsname=$(ls dist/public | grep -E '^index\.[0-9a-f]{10}\.js$' | head -1)
-cssname=$(ls dist/public | grep -E '^index\.[0-9a-f]{10}\.css$' | head -1)
+jsname=""
+for f in dist/public/index.??????????.js; do [ -e "$f" ] && jsname=${f##*/}; done
+cssname=""
+for f in dist/public/index.??????????.css; do [ -e "$f" ] && cssname=${f##*/}; done
 echo "== files"
 [ -n "$jsname" ] && echo "hashed script: yes" || echo "hashed script: no"
 [ -n "$cssname" ] && echo "hashed style: yes" || echo "hashed style: no"
@@ -72,8 +74,10 @@ sed -i.bak 's/margin: 0/margin: 1px/' site/main.salam
     cat build2.log
     exit 1
 }
-css2=$(ls dist2/public | grep -E '^index\.[0-9a-f]{10}\.css$' | head -1)
-js2=$(ls dist2/public | grep -E '^index\.[0-9a-f]{10}\.js$' | head -1)
+css2=""
+for f in dist2/public/index.??????????.css; do [ -e "$f" ] && css2=${f##*/}; done
+js2=""
+for f in dist2/public/index.??????????.js; do [ -e "$f" ] && js2=${f##*/}; done
 echo "== after a style change"
 [ "$css2" != "$cssname" ] && echo "style name changed: yes" || echo "style name changed: no"
 [ "$js2" = "$jsname" ] && echo "script name kept: yes" || echo "script name kept: no"

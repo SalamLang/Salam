@@ -88,7 +88,10 @@ compiler/mobile/host/android/project/app/src/main/java/ir/salamlang/host/<Name>.
   `external fun` declarations implemented in the feature C file as
   `Java_ir_salamlang_host_<Name>_native...`.
 - Device event kinds: `salam_host_device_changed(kind)` takes a number that
-  is unique per feature. Use the feature's block in the table below.
+  is unique per feature. Use the feature's block in the table below. Kinds
+  run from 1 to 1023: when the event queue is full, the host keeps one late
+  event per kind only below `LATE_KINDS` (1024) in
+  `compiler/mobile/host/common/salam_host_common.c`.
 
 ## iOS host
 

@@ -33,8 +33,8 @@ class SalamView(context: Context) : SurfaceView(context) {
         val way = event.getAxisValue(MotionEvent.AXIS_ORIENTATION, i).toDouble()
         val r = Math.sin(lean)
         val z = Math.cos(lean)
-        val tiltX = Math.toDegrees(Math.atan2(Math.sin(way) * r, z)).toFloat()
-        val tiltY = Math.toDegrees(Math.atan2(-Math.cos(way) * r, z)).toFloat()
+        val tiltX = Math.toDegrees(Math.atan2(-Math.sin(way) * r, z)).toFloat()
+        val tiltY = Math.toDegrees(Math.atan2(Math.cos(way) * r, z)).toFloat()
         val touching = action == 0 || action == 2
         val pressure = if (touching) event.getPressure(i).coerceIn(0f, 1f) else 0f
         Host.nativePen(action, event.getPointerId(i), event.getX(i), event.getY(i), flags, pressure, tiltX, tiltY, 0f)

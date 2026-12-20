@@ -9,5 +9,6 @@
 #include "feature_launcher.c"
 #include "feature_location.c"
 #include "feature_media.c"
+#include "feature_midi.c"
 #include "feature_nfc.c"
 #include "feature_sensor.c"

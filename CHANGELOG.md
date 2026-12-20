@@ -129,6 +129,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A page server project can set response headers in `salam.toml`: a `[web.headers]` table (`Name = "value"`) and `security = "strict"` under `[web]` for `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` and a `frame-ancestors 'none'` policy. The build merges them with `public/_headers`; a real request test covers pages, static files and 404 answers in both languages. Part of #5934.
 - The dev page no longer shows "The dev server stopped. Waiting for it to come back." while the server is up: the reload stream is held open for a while before it answers, so the browser reported it as down. The page now asks the server before it shows the message. Part of #6015.
 - A route file whose `pub component` has no content (a page you have only just created) no longer stops the build with a false E060 "the if branch is empty" in `main.salam`; the route shows an empty page.
 - The on demand route browser test allows the cached trailing slash redirect, so the UI gate passes again.

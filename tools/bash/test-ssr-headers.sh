@@ -41,8 +41,10 @@ while [ -z "$url" ] && [ "$tries" -lt 100 ]; do
     tries=$((tries + 1))
 done
 
+names="^(strict-transport-security|permissions-policy|referrer-policy|x-frame-options|"
+names="${names}x-content-type-options|content-security-policy|x-from-file):"
 for path in / /note.txt /nowhere /_headers; do
     echo "== $path"
     curl -s -D - -o /dev/null "$url$path" | tr -d '\r' | sed -n '1p' | sed 's/HTTP\/[0-9.]* //'
-    curl -s -D - -o /dev/null "$url$path" | tr -d '\r' | grep -iE '^(strict-transport-security|permissions-policy|referrer-policy|x-frame-options|x-content-type-options|content-security-policy|x-from-file):' | tr 'A-Z' 'a-z' | sort
+    curl -s -D - -o /dev/null "$url$path" | tr -d '\r' | grep -iE "$names" | tr '[:upper:]' '[:lower:]' | sort
 done

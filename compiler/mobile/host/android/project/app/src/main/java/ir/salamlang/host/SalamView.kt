@@ -85,27 +85,59 @@ class SalamView(context: Context) : SurfaceView(context) {
         Host.nativeReplace(text, fillCfg)
     }
 
+    private fun pen(event: MotionEvent, i: Int): Int {
+        return when (event.getToolType(i)) {
+            MotionEvent.TOOL_TYPE_STYLUS -> 1
+            MotionEvent.TOOL_TYPE_ERASER -> 3
+            else -> 0
+        }
+    }
+
+    private fun send(action: Int, event: MotionEvent, i: Int) {
+        val flags = pen(event, i)
+        if (flags == 0) {
+            Host.nativePointer(action, event.getPointerId(i), event.getX(i), event.getY(i))
+            return
+        }
+        val lean = event.getAxisValue(MotionEvent.AXIS_TILT, i).toDouble()
+        val way = event.getAxisValue(MotionEvent.AXIS_ORIENTATION, i).toDouble()
+        val r = Math.sin(lean)
+        val z = Math.cos(lean)
+        val tiltX = Math.toDegrees(Math.atan2(Math.sin(way) * r, z)).toFloat()
+        val tiltY = Math.toDegrees(Math.atan2(-Math.cos(way) * r, z)).toFloat()
+        val touching = action == 0 || action == 2
+        val pressure = if (touching) event.getPressure(i).coerceIn(0f, 1f) else 0f
+        Host.nativePen(action, event.getPointerId(i), event.getX(i), event.getY(i), flags, pressure, tiltX, tiltY, 0f)
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val a = event.actionMasked
         when (a) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
-                val i = event.actionIndex
-                Host.nativePointer(0, event.getPointerId(i), event.getX(i), event.getY(i))
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
-                val i = event.actionIndex
-                Host.nativePointer(1, event.getPointerId(i), event.getX(i), event.getY(i))
-            }
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> send(0, event, event.actionIndex)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> send(1, event, event.actionIndex)
             MotionEvent.ACTION_CANCEL -> {
                 for (i in 0 until event.pointerCount) {
-                    Host.nativePointer(1, event.getPointerId(i), event.getX(i), event.getY(i))
+                    send(1, event, i)
                 }
             }
             MotionEvent.ACTION_MOVE -> {
                 for (i in 0 until event.pointerCount) {
-                    Host.nativePointer(2, event.getPointerId(i), event.getX(i), event.getY(i))
+                    send(2, event, i)
                 }
             }
+        }
+        return true
+    }
+
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        if (event.pointerCount < 1 || pen(event, 0) == 0) {
+            return super.onHoverEvent(event)
+        }
+        when (event.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER -> send(5, event, 0)
+            MotionEvent.ACTION_HOVER_MOVE -> send(3, event, 0)
+            MotionEvent.ACTION_HOVER_EXIT -> send(4, event, 0)
+            else -> return super.onHoverEvent(event)
         }
         return true
     }

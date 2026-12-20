@@ -1336,6 +1336,13 @@ JNIEXPORT void JNICALL Java_ir_salamlang_host_Host_nativePointer(JNIEnv *env, jc
     salam_host_post(SALAM_EV_POINTER, action, id, x, y, 0, NULL);
 }
 
+JNIEXPORT void JNICALL Java_ir_salamlang_host_Host_nativePen(JNIEnv *env, jclass cls, jint action, jint id, jfloat x, jfloat y, jint flags, jfloat pressure, jfloat tilt_x, jfloat tilt_y, jfloat twist)
+{
+    (void)env;
+    (void)cls;
+    salam_host_post_pen(action, id, x, y, flags, pressure, tilt_x, tilt_y, twist);
+}
+
 JNIEXPORT void JNICALL Java_ir_salamlang_host_Host_nativeKey(JNIEnv *env, jclass cls, jint down, jint code, jint meta)
 {
     (void)env;

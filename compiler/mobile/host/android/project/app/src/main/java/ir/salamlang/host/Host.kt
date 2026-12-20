@@ -25,6 +25,18 @@ object Host {
 
     @JvmStatic external fun nativePointer(action: Int, id: Int, x: Float, y: Float)
 
+    @JvmStatic external fun nativePen(
+        action: Int,
+        id: Int,
+        x: Float,
+        y: Float,
+        flags: Int,
+        pressure: Float,
+        tiltX: Float,
+        tiltY: Float,
+        twist: Float
+    )
+
     @JvmStatic external fun nativeKey(down: Int, code: Int, meta: Int)
 
     @JvmStatic external fun nativeText(text: String)

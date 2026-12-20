@@ -33,6 +33,8 @@ if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
     end
 
     mut _host_on := false
+    mut _host_failed := false
+    mut _host_kept := Vector {} as Vector<str>
     mut _host_ids := Vector {} as Vector<str>
     mut _host_parsers := Vector {} as Vector<Parser>
 
@@ -47,6 +49,28 @@ if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
         ret _host_ids.Len() - 1
     end
 
+    func _host_reset(id: str):
+        at := _host_parser(id)
+        mut old := _host_parsers.Get(at)
+        old._data.Free()
+        _host_parsers.Set(at, Parser {})
+    end
+
+    func _host_pending(): Vector<str>:
+        mut out := _host_kept
+        _host_kept = Vector {} as Vector<str>
+        fresh := str.Clone(salam_host_midi_take())
+        if fresh.Len() > 0:
+            more := fresh.Split("\x1e")
+            each record in more:
+                out.Push(record)
+            end
+            more.Free()
+        end
+        mem.Free(fresh as void*)
+        ret out
+    end
+
     func _nibble(c: int): int:
         ret c >= 97 ? c - 87 : c - 48
     end
@@ -57,24 +81,33 @@ if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
 
     func _os_request(_long: bool): int:
         if not _host_on:
+            _host_failed = false
             _host_on = salam_host_midi_start() != 0
         end
         ret _host_on ? 2 : 4
     end
 
     func _os_state(): int:
-        ret _host_on ? 2 : 0
+        ret _host_failed ? 4 : _host_on ? 2 : 0
     end
 
     func _os_end():
         _host_on = false
+        _host_failed = false
+        _host_kept.FreeAll()
         _host_ids.Clear()
         _host_parsers.Clear()
         _ok := salam_host_midi_stop()
     end
 
     func _os_poll(): int:
-        ret salam_host_midi_poll()
+        flags := salam_host_midi_poll()
+        if (flags & 4) != 0:
+            _host_on = false
+            _host_failed = true
+            ret (flags & 3) | 2
+        end
+        ret flags
     end
 
     func _os_ports(): str:
@@ -82,12 +115,30 @@ if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
     end
 
     func _os_open(id: str): bool:
-        ret salam_host_midi_open(id) != 0
+        was := salam_host_midi_is_open(id) != 0
+        if salam_host_midi_open(id) == 0:
+            ret false
+        end
+        if not was:
+            _host_reset(id)
+        end
+        ret true
     end
 
     func _os_close(id: str):
         _ok := salam_host_midi_close(id)
-        _host_parsers.Set(_host_parser(id), Parser {})
+        _host_reset(id)
+        all := _host_pending()
+        mut keep := Vector {} as Vector<str>
+        each record in all:
+            if record.StartsWith(id + "\x1f"):
+                mem.Free(record as void*)
+            else:
+                keep.Push(record)
+            end
+        end
+        all.Free()
+        _host_kept = keep
     end
 
     func _os_is_open(id: str): bool:
@@ -96,7 +147,7 @@ if SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
 
     func _os_take(): Vector<Message>:
         mut out := Vector {} as Vector<Message>
-        records := str.Clone(salam_host_midi_take()).Split("\x1e")
+        records := _host_pending()
         defer records.FreeAll()
         each record in records:
             f := record.Split("\x1f")

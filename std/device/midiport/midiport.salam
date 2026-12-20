@@ -48,6 +48,11 @@ pub const Clock := 248
 mut _listening := false
 mut _session := 0
 mut _asked := false
+mut _failed := false
+mut _local := 0
+mut _wake := 0
+mut _sending := false
+mut _shut := Vector {} as Vector<str>
 mut _opened := Vector {} as Vector<str>
 mut _on_message := Vector {} as Vector<func (Message)>
 mut _on_ports := Vector {} as Vector<func ()>
@@ -99,13 +104,17 @@ pub struct Message:
     pub time: f64 = 0.0
 end
 
-func _wanted(id: str): bool:
-    each one in _opened:
+func _listed(list: Vector<str>, id: str): bool:
+    each one in list:
         if one == id:
             ret true
         end
     end
     ret false
+end
+
+func _wanted(id: str): bool:
+    ret _listed(_opened, id)
 end
 
 func _forget(id: str):
@@ -119,27 +128,50 @@ func _forget(id: str):
     end
 end
 
+func _quiet():
+    _local = 0
+    if _wake != 0:
+        device.Unwatch(_wake)
+        _wake = 0
+    end
+end
+
+func _poke():
+    _local |= 2
+    if _wake == 0:
+        _wake = device.Watch(50, ():
+            ret _local != 0
+        end)
+    end
+end
+
 func _sync(): bool:
     if not _asked:
         ret false
     end
     mine := _session
-    flags := _os_poll()
+    flags := _os_poll() | _local
+    _quiet()
     if flags == 0:
         ret false
     end
     if (flags & 1) != 0:
         got := _os_take()
         defer got.Free()
+        _sending = true
         each m in got:
             if _session != mine:
+                _sending = false
+                _shut.FreeAll()
                 ret true
             end
-            if _wanted(m.port) and _on_message.Len() > 0:
+            if _wanted(m.port) and not _listed(_shut, m.port) and _on_message.Len() > 0:
                 hook := _on_message.Get(0)
                 hook(m)
             end
         end
+        _sending = false
+        _shut.FreeAll()
     end
     if (flags & 2) != 0 and _session == mine and _on_ports.Len() > 0:
         hook := _on_ports.Get(0)
@@ -174,7 +206,8 @@ pub func RequestAccess(exclusive: bool): bool:
         _session++
     end
     _asked = true
-    if _os_request(exclusive) == 4:
+    _failed = _os_request(exclusive) == 4
+    if _failed:
         _asked = false
         ret false
     end
@@ -184,6 +217,9 @@ end
 @en "AccessStatus"
 @fa "وضعیت دسترسی"
 pub func AccessStatus(): AccessState:
+    if _failed:
+        ret AccessState.Failed
+    end
     ret match _os_state():
         1: AccessState.Waiting end
         2: AccessState.Ready end
@@ -196,6 +232,8 @@ end
 @en "EndAccess"
 @fa "رها کردن دسترسی"
 pub func EndAccess():
+    _failed = false
+    _quiet()
     if _asked:
         _asked = false
         _session++
@@ -232,11 +270,18 @@ end
 @en "Open"
 @fa "گشودن"
 pub func Open(id: str): bool:
-    if not _asked or id.Len() == 0 or not _os_open(id):
+    if not _asked or id.Len() == 0:
+        ret false
+    end
+    was := _os_is_open(id)
+    if not _os_open(id):
         ret false
     end
     if not _wanted(id):
         _opened.Push(str.Clone(id))
+    end
+    if not was:
+        _poke()
     end
     ret true
 end
@@ -247,6 +292,10 @@ pub func Close(id: str):
     if _wanted(id):
         _forget(id)
         _os_close(id)
+        _poke()
+        if _sending:
+            _shut.Push(str.Clone(id))
+        end
     end
 end
 

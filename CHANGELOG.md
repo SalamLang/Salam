@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- The layout style lesson lists which CSS at-rules have a typed form and says that `@supports`, `@layer`, `@property`, `@page`, `@counter-style`, `@scope` and `@container` go in a `style` element; a page test for each language pins that they reach the style sheet. Part of #901, #871, #864, #852, #778, #708.
 - `docs/GENERATED_FILES.md` lists every file and folder the compiler writes (program, `.salam-build`, web output, `dist`, `build/<platform>`, `salam.lock`, package and sysroot caches) and how to move or remove each. Fixes #1171.
 - `api.CallFrom(method, path, body, lang, headers, peer)` runs a test call with the address the caller seems to come from, so `Client()` and limits per address can be tested; `http.LocalPeer(h, addr)` sets it on a local request. Part of #5886.
 - `db.postgres` has `ExecArgs` and `QueryArgs` (on `Database`, `Txn` and as package functions). They take a `sql.Args` and send the values apart from the SQL text with the extended protocol, as `$1`, `$2`, so a value never becomes part of the statement. The shared `db.Connection` and `db.Tx` interfaces do not have them yet, and a query time limit is still open. Part of #5868.
@@ -119,6 +120,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A route file whose `pub component` has no content (a page you have only just created) no longer stops the build with a false E060 "the if branch is empty" in `main.salam`; the route shows an empty page.
 - The on demand route browser test allows the cached trailing slash redirect, so the UI gate passes again.
 
 - A lambda that only reads its argument is no longer reported as E259 when the same name is handed to another function and also called directly with the same container. Part of #5391.

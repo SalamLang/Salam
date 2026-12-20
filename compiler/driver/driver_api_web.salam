@@ -24,6 +24,7 @@ include co "../sal_core.salam"
 include lo "../sal_layout/sal_layout.salam"
 
 const k_ssr_shell := ".shell.html"
+const k_ns_list := ".noscript"
 const k_sitemap_mark := "<!-- written by salam -->"
 const k_robots_mark := "# written by salam"
 const k_embed_js := `(function(){if(typeof window==="undefined"||window.parent===window)return;var last=0;function size(){var d=document.documentElement,b=document.body,c=getComputedStyle(b),h=Math.ceil(b.getBoundingClientRect().height+(parseFloat(c.marginTop)||0)+(parseFloat(c.marginBottom)||0));if(d.scrollHeight>window.innerHeight)h=Math.max(h,d.scrollHeight);if(h===last)return;last=h;window.parent.postMessage({salamPreview:1,n:window.name,h:h},"*")}addEventListener("load",size);addEventListener("resize",size);if(window.ResizeObserver)new ResizeObserver(size).observe(document.body);size();document.addEventListener("click",function(e){var a=e.target&&e.target.closest&&e.target.closest("a[href]");if(a&&a.getAttribute("href").charAt(0)!=="#")e.preventDefault()},true);document.addEventListener("submit",function(e){e.preventDefault()},true)})();`
@@ -94,24 +95,45 @@ func write_ssr_pages(lgr &: lg.Logger, shell_path: str): bool:
     html := io.ReadFile(shell_path)
     pats := lo.RoutesStatic()
     mut ok := true
+    mut plain := ""
     if str.Contains(html, co.ROUTER_HISTORY_META):
         ok = write_fallback_page(lgr, ".", html)
     end
     repeat pats.Len() in i:
         rel := str.Substr(pats.Get(i), 1, str.Len(pats.Get(i)) - 1)
         pdir := join_path2(".", rel)
-        if os.MkdirAll(pdir) != 0 or not write_file(
-            lgr,
-            join_path2(pdir, "index.html"),
-            route_page(html, i)
-        ):
+        mut doc := route_page(html, i)
+        if str.Equals(lo.RoutesStaticPattern(i), pats.Get(i)):
+            bare := ns_page(doc, pats.Get(i), lo.RoutesBase())
+            if str.Len(bare) > 0:
+                doc = bare
+                plain += pats.Get(i) + "\n"
+            end
+        end
+        if os.MkdirAll(pdir) != 0 or not write_file(lgr, join_path2(pdir, "index.html"), doc):
             ok = false
         end
     end
-    if (lo.RoutesHomeStatic() or prerender_any()) and not write_file(
-        lgr, "index.html", home_page(html)
-    ):
-        ok = false
+    if lo.RoutesHomeStatic() or prerender_any():
+        mut home := home_page(html)
+        if lo.RoutesHomeStatic():
+            bare := ns_page(home, "/", lo.RoutesBase())
+            if str.Len(bare) > 0:
+                home = bare
+                plain += "/\n"
+            end
+        end
+        if not write_file(lgr, "index.html", home):
+            ok = false
+        end
+    end
+    mark := join_path2(".", k_ns_list)
+    if str.Len(plain) > 0:
+        if not write_file(lgr, mark, plain):
+            ok = false
+        end
+    else os.Exists(mark):
+        _gone := os.Remove(mark)
     end
     write_sitemap(lgr, ".", html)
     ret ok
@@ -548,6 +570,7 @@ pub func LayoutBuild(opt &: Dr): int:
         spl_begin(false)
         mut r := lo.Generate(lgr, diag, path, a, lb, minify_ws, lp.Code(modpack))
         r.css += lo.WebStateCss()
+        layout_js_empty := str.Len(r.js) == 0
         if lo.ExpandErrors() > gen_before:
             rc = 1
             nerr += lo.ExpandErrors() - gen_before
@@ -601,6 +624,11 @@ pub func LayoutBuild(opt &: Dr): int:
             r.js = str.Len(r.js) > 0 ? r.js + "\n;" + k_embed_js : k_embed_js
         end
         r.js = store_wrap(opt, r.js, minify_ws)
+        g_dr_ns_ok = g_dr_static_pages and opt.ssr and not multi and layout_js_empty and
+            lo.RoutesActive() and not lo.RoutesHash() and lo.HookCount() == 0 and
+            not lo.PruneOpen() and pwa_mode(opt, multi) == 0 and
+            not str.Contains(r.js, "__salam_store") and not str.Contains(r.html, "<script") and
+            not str.Contains(r.head, "<script")
         modules.Push(page_stem_of(path))
         htmls.Push(r.html)
         csss.Push(r.css)
@@ -1201,6 +1229,14 @@ end
 
 pub func ApplyProjectLint(elements: int, depth: int, handler: int, props: int):
     lo.SetProjectLint(elements, depth, handler, props)
+end
+
+pub func ApplyProjectCsp(mode: str):
+    lo.SetProjectCsp(mode)
+end
+
+pub func ApplyProjectStaticPages(enable: bool):
+    g_dr_static_pages = enable
 end
 
 pub func ApplyProjectSitemap(url: str):

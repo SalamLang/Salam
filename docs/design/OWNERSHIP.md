@@ -756,6 +756,12 @@ compiler joins all but the last text itself (`e.Wrap("b: a").Wrap("c")`), so no
 middle context is built. A middle context is still dropped, and leaks, when the
 error already had a context before the chain or a text is not a literal.
 
+`e.Wrap(what)` where `what` is a local made as `what := "a" + b`, never reassigned, named nowhere
+else in the function and not inside a loop or a lambda, hands the text to the error as `Wrap` of a
+join does: the error owns it and `Release()` frees it. A local with any other use (read again,
+passed on, built by a call) keeps the old behaviour: the context borrows the text and nothing
+frees it.
+
 The messages that `encoding`, `encoding.value`, `encoding.url`, `conv`, `time`,
 `csv`, `toml`, `serde`, `msgpack`, `protobuf`, `xml`, `xpath` and `onnx` build at
 runtime are marked with `OwnMessage()`, so `e.Release()` frees them too. An

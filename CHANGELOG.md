@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- The layout style lesson lists which CSS at-rules have a typed form and says that `@supports`, `@layer`, `@property`, `@page`, `@counter-style`, `@scope` and `@container` go in a `style` element; a page test for each language pins that they reach the style sheet. Part of #901, #871, #864, #852, #778, #708.
+- `docs/GENERATED_FILES.md` lists every file and folder the compiler writes (program, `.salam-build`, web output, `dist`, `build/<platform>`, `salam.lock`, package and sysroot caches) and how to move or remove each. Fixes #1171.
 - `api.CallFrom(method, path, body, lang, headers, peer)` runs a test call with the address the caller seems to come from, so `Client()` and limits per address can be tested; `http.LocalPeer(h, addr)` sets it on a local request. Part of #5886.
 - `db.postgres` has `ExecArgs` and `QueryArgs` (on `Database`, `Txn` and as package functions). They take a `sql.Args` and send the values apart from the SQL text with the extended protocol, as `$1`, `$2`, so a value never becomes part of the statement. The shared `db.Connection` and `db.Tx` interfaces do not have them yet, and a query time limit is still open. Part of #5868.
 - `crypto.HashPasswordRounds(password, rounds)` hashes with a number of PBKDF2 rounds you choose, `PasswordRounds(encoded)` reads it back and `NeedsRehash(encoded)` is true for a hash with fewer than `RecommendedPasswordRounds` (600000) rounds, so a program can upgrade a hash after a successful login. Old hashes keep verifying. `HashPassword` still uses 1000 rounds until the PBKDF2 loop is fast enough for 600000 per login. Part of #5866.
@@ -20,7 +22,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
   - `device.gamepad` on every platform, `device.speech` (text to speech, and dictation where the browser has it) on the web, Linux, Windows and macOS.
   - `device.mediasession` (media keys and "now playing") on the web and Linux, `device.system` (sleep, power source, heat, displays, drives) on Linux, Windows and macOS.
   - `device.launcher` on the web: an installed page takes what other apps share (text, links and files, set with `share_target` and `share_files` in `salam.toml`), learns which icon shortcut opened it, and sets the number on its icon.
+- Pen input on the pointer events of `gui.window`, `gui.ui` and `dom`: pressure, tilt, twist, hover, the eraser end and the points joined into one event, in web pages and on Linux (X11), Windows and macOS. Not yet tried with a real pen.
 - `gui.device` works on Windows, Linux and macOS desktops (notifications, secure storage, battery, keep awake, dark mode and more) and does more in the browser (secure storage, identity check, contacts). New calls: `WatchLocation` and `WatchHeading` for continuous location and compass, and `PlayPattern` and `PlayEffect` for haptics.
+- `gui.device` picks photos on Linux through the desktop portal: `PickPhoto` opens a file chooser for pictures and keeps a copy in the app cache folder.
 - `gui.device` finds the location on Linux through GeoClue: `RequestLocation`, `WatchLocation` and the `Location` permission work there now.
 - `video` and `audio` elements play in native pages on Android, iOS and Linux, and a native canvas can show live video frames.
 - WebRTC building blocks in pure Salam: `net.webrtc.stun`, `sdp`, `rtp`, `srtp`, `sctp` and `channel` (data channels), and DTLS 1.2 in `tls`. They have not been tried against a browser yet.
@@ -32,6 +36,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Brotli in `compress`, and `Accept-Encoding` negotiation in `net.http`.
 - API projects: routes, middleware, validated types, JSON-RPC, gRPC, OpenAPI, generated clients and migrations, with `net.api` as their runtime. See `docs/design/API_SHAPE.md`.
 - `process.Command` has `max_output`, a limit for the output that is kept; `truncated` on the result says that it was reached.
+- `device.hid` (Persian `دستگاه.هید`) lists, opens, reads and writes HID devices such as lamps, scanners, pedals and own boards: input, output and feature reports and the report descriptor. It uses hidraw on Linux, where the user needs a udev rule, and WebHID in the browser. Other systems report that it is not supported.
 - `video.vp8` (Persian `ویدیو.وی پی هشت`) decodes VP8 video, the format of WebRTC calls, to NV12 frames for a live `gui.ui` canvas, and joins RTP payloads into frames. It is written in Salam and shares its code with the lossy WebP reader and writer of `image`. `vp8.NewEncoder` encodes NV12 frames to VP8 with a bitrate or a fixed quality, a size limit per frame and key frames on request, and `vp8.Splitter` cuts a frame into RTP payloads. Part of #5652.
 - `image.DecodeOptions` and `image.OpenOptions` (Persian `کدگشایی با گزینه`, `بازکردن با گزینه`) read a picture with a limit for its size, `ReadOptions.max_pixels`, which is checked before memory is taken for the picture.
 - The Android build is a Salam program now (`compiler/mobile/tool`) instead of a shell script, with the same options and the same APK. With no NDK installed it uses the native backend by itself, so `salam build --platform=android` needs no option and no Android tools. Icons are scaled to every size by Salam; before, without `sips` or ImageMagick, the full picture was stored in every size. Arrays in `salam.toml` may span several lines.
@@ -117,6 +122,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The dev page no longer shows "The dev server stopped. Waiting for it to come back." while the server is up: the reload stream is held open for a while before it answers, so the browser reported it as down. The page now asks the server before it shows the message. Part of #6015.
+- A route file whose `pub component` has no content (a page you have only just created) no longer stops the build with a false E060 "the if branch is empty" in `main.salam`; the route shows an empty page.
 - The on demand route browser test allows the cached trailing slash redirect, so the UI gate passes again.
 
 - A lambda that only reads its argument is no longer reported as E259 when the same name is handed to another function and also called directly with the same container. Part of #5391.

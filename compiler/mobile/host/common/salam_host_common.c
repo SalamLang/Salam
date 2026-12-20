@@ -7,7 +7,7 @@
 #include <time.h>
 
 #define QCAP 512
-#define LATE_KINDS 256
+#define LATE_KINDS 1024
 
 typedef struct {
     double v[SALAM_HOST_NV];

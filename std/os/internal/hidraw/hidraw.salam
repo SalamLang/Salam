@@ -1,0 +1,602 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "os/internal/hidraw"
+@fa "هید لینوکس"
+package hidraw
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import mem
+    import str
+    import time
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func open(path: str, flags: int, ...): int
+        func close(fd: int): int
+        func read(fd: int, out: void*, count: usize): size
+        func write(fd: int, from: void*, count: usize): size
+        func ioctl(fd: int, req: usize, ...): int
+        func inotify_init1(flags: int): int
+        func inotify_add_watch(fd: int, path: str, mask: u32): int
+        func __errno_location(): void*
+    end
+
+    const _nodes_max := 64
+    const _waiting_max := 256
+    const _report_max := 4096
+    const _room := 8192
+
+    mut _sys := "/sys/class/hidraw"
+    mut _dev := "/dev"
+    mut _nodes := Vector {} as Vector<Node>
+    mut _files := Vector {} as Vector<_File>
+    mut _buf := null as u8*
+    mut _notify := -1
+    mut _watched := false
+    mut _wait := 0
+    mut _count := 0
+    mut _flags := 0
+
+    @en "Node"
+    @fa "گره"
+    pub struct Node:
+        @en "id"
+        @fa "شناسه"
+        pub id: str = ""
+        @en "name"
+        @fa "نام"
+        pub name: str = ""
+        @en "serial"
+        @fa "سریال"
+        pub serial: str = ""
+        @en "vendor"
+        @fa "سازنده"
+        pub vendor: int = 0
+        @en "product"
+        @fa "محصول"
+        pub product: int = 0
+        @en "shape"
+        @fa "شکل"
+        pub shape: Vector<u8> = Vector {}
+        @en "number"
+        @fa "شماره"
+        pub number: int = 0
+    end
+
+    @en "Packet"
+    @fa "بسته داده"
+    pub struct Packet:
+        @en "id"
+        @fa "شناسه"
+        pub id: str = ""
+        @en "data"
+        @fa "داده"
+        pub data: Vector<u8> = Vector {}
+        @en "time"
+        @fa "زمان"
+        pub time: f64 = 0.0
+    end
+
+    struct _File:
+        pub id: str = ""
+        pub fd: int = -1
+        pub writes: bool = false
+        pub dropped: int = 0
+        pub ready: Vector<Packet> = Vector {}
+    end
+
+    func _errno(): int:
+        ret (__errno_location() as int*)[0]
+    end
+
+    func _load(path: str): int:
+        fd := open(path, 0x80000)
+        if fd < 0:
+            ret -1
+        end
+        mut n := 0
+        repeat 16:
+            got := read(fd, ((_buf as i64) + (n as i64)) as void*, (_room - 1 - n) as usize) as int
+            if got <= 0:
+                break
+            end
+            n += got
+        end
+        close(fd)
+        _buf[n] = 0 as u8
+        ret n
+    end
+
+    func _exists(path: str): bool:
+        fd := open(path, 0x280000)
+        if fd >= 0:
+            close(fd)
+        end
+        ret fd >= 0
+    end
+
+    func _hex(text: str): int:
+        raw := text as u8*
+        mut v := 0
+        repeat text.Len() in i:
+            c := raw[i] as int
+            mut d := -1
+            if c >= 48 and c <= 57:
+                d = c - 48
+            else c >= 65 and c <= 70:
+                d = c - 55
+            else c >= 97 and c <= 102:
+                d = c - 87
+            end
+            if d < 0:
+                ret v
+            end
+            v = ((v & 0xfff) << 4) | d
+        end
+        ret v
+    end
+
+    func _clean(text: str): str:
+        mut b := str.NewBuilder()
+        raw := text as u8*
+        repeat text.Len() in i:
+            if (raw[i] as int) >= 32 and (raw[i] as int) != 127:
+                str.BufAppendChar(b, raw[i] as int)
+            end
+        end
+        out := str.Clone(str.BufStr(b))
+        str.BufFree(b)
+        ret out
+    end
+
+    func _path(n: int): str:
+        ret _dev + "/hidraw" + str.FromInt(n)
+    end
+
+    func _find_number(n: int): int:
+        repeat _nodes.Len() in i:
+            if _nodes[i].number == n:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _find(id: str): int:
+        repeat _nodes.Len() in i:
+            if _nodes[i].id == id:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _find_file(id: str): int:
+        repeat _files.Len() in i:
+            if _files[i].id == id:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _shut(i: int):
+        close(_files[i].fd)
+        mut f := _files.Get(i)
+        each p in f.ready:
+            p.data.Free()
+        end
+        f.ready.Free()
+        _files.RemoveAt(i)
+    end
+
+    func _forget(i: int):
+        mut node := _nodes.Get(i)
+        node.shape.Free()
+        _nodes.RemoveAt(i)
+    end
+
+    func _drop(i: int):
+        at := _find_file(_nodes[i].id)
+        if at >= 0:
+            _shut(at)
+        end
+        _forget(i)
+        _flags |= 2
+    end
+
+    func _add(n: int):
+        base := _sys + "/hidraw" + str.FromInt(n) + "/device"
+        if _load(base + "/uevent") < 0:
+            ret
+        end
+        _count++
+        mut name := ""
+        mut serial := ""
+        mut vendor := 0
+        mut product := 0
+        lines := (_buf as str).Split("\n")
+        each line in lines:
+            if line.StartsWith("HID_NAME="):
+                name = line.Substr(9, line.Len() - 9)
+            else line.StartsWith("HID_UNIQ="):
+                serial = line.Substr(9, line.Len() - 9)
+            else line.StartsWith("HID_ID="):
+                parts := line.Split(":")
+                if parts.Len() == 3:
+                    vendor = _hex(parts[1])
+                    product = _hex(parts[2])
+                end
+                parts.FreeAll()
+            end
+        end
+        lines.FreeAll()
+        mut node := Node {
+            id = "hid" + str.FromInt(_count),
+            name = _clean(name),
+            serial = _clean(serial),
+            vendor = vendor,
+            product = product,
+            number = n
+        }
+        size := _load(base + "/report_descriptor")
+        if size > 0 and size <= _report_max:
+            repeat size in k:
+                node.shape.Push(_buf[k])
+            end
+        end
+        _nodes.Push(node)
+        _flags |= 2
+    end
+
+    func _scan():
+        mut i := _nodes.Len() - 1
+        until i >= 0:
+            if not _exists(_path(_nodes[i].number)):
+                _drop(i)
+            end
+            i--
+        end
+        repeat _nodes_max in n:
+            if _find_number(n) < 0 and _exists(_path(n)):
+                _add(n)
+            end
+        end
+    end
+
+    func _decimal(name: str): int:
+        raw := name as u8*
+        mut v := 0
+        if name.Len() < 7 or name.Len() > 9:
+            ret -1
+        end
+        repeat name.Len() - 6 in i:
+            c := raw[6 + i] as int
+            if c < 48 or c > 57:
+                ret -1
+            end
+            v = v * 10 + c - 48
+        end
+        ret v
+    end
+
+    func _hotplug():
+        if not _watched:
+            _wait--
+            if _wait > 0:
+                ret
+            end
+            _wait = 200
+            _watched = inotify_add_watch(_notify, _dev, 0x3c4 as u32) >= 0
+            if _watched:
+                _scan()
+            end
+            ret
+        end
+        mut news := false
+        repeat 16:
+            got := read(_notify, _buf as void*, 4096 as usize) as int
+            if got <= 0:
+                break
+            end
+            mut at := 0
+            until at + 16 <= got:
+                head := ((_buf as i64) + (at as i64)) as int*
+                if (head[1] & 0x8000) != 0:
+                    _watched = false
+                    _wait = 1
+                end
+                if (head[1] & 0x4000) != 0:
+                    news = true
+                end
+                if head[3] > 6:
+                    name := ((_buf as i64) + ((at + 16) as i64)) as void* as str
+                    if name.StartsWith("hidraw"):
+                        news = true
+                        if (head[1] & 0x240) != 0:
+                            number := _decimal(name)
+                            gone := number < 0 ? -1 : _find_number(number)
+                            if gone >= 0:
+                                _drop(gone)
+                            end
+                        end
+                    end
+                end
+                at += 16 + head[3]
+            end
+        end
+        if news:
+            _scan()
+        end
+    end
+
+    func _hear(i: int): bool:
+        mut f := _files.Get(i)
+        mut alive := true
+        mut news := false
+        repeat _waiting_max:
+            got := read(f.fd, _buf as void*, (_report_max + 2) as usize) as int
+            if got < 0:
+                alive = _errno() == 11 or _errno() == 4
+                break
+            end
+            if got == 0:
+                break
+            end
+            news = true
+            if got > _report_max + 1:
+                f.dropped++
+                continue
+            end
+            mut p := Packet { id = f.id, time = (time.MonoMicros() as f64) / 1000000.0 }
+            repeat got in k:
+                p.data.Push(_buf[k])
+            end
+            if f.ready.Len() >= _waiting_max:
+                mut first := f.ready.Get(0)
+                first.data.Free()
+                f.ready.RemoveAt(0)
+                f.dropped++
+            end
+            f.ready.Push(p)
+        end
+        if news:
+            _flags |= 1
+            _files.Set(i, f)
+        end
+        ret alive
+    end
+
+    func _ask(fd: int, req: i64): int:
+        repeat 8:
+            got := ioctl(fd, req as usize, _buf as void*)
+            if got >= 0:
+                ret got
+            end
+            if _errno() != 4:
+                ret -1
+            end
+        end
+        ret -1
+    end
+
+    func _fill(report: int, bytes: Vector<u8>): int:
+        _buf[0] = (report & 255) as u8
+        repeat bytes.Len() in k:
+            _buf[k + 1] = bytes[k]
+        end
+        ret bytes.Len() + 1
+    end
+
+    @en "Start"
+    @fa "آغاز"
+    pub func Start(): bool:
+        if _notify >= 0:
+            ret true
+        end
+        if _buf == null:
+            _buf = mem.AllocateZeroed(_room as u64) as u8*
+        end
+        if _buf == null:
+            ret false
+        end
+        _notify = inotify_init1(0x80800)
+        if _notify < 0:
+            ret false
+        end
+        _watched = false
+        _wait = 0
+        _hotplug()
+        ret true
+    end
+
+    @en "Stop"
+    @fa "ایست"
+    pub func Stop():
+        until _files.Len() > 0:
+            _shut(_files.Len() - 1)
+        end
+        until _nodes.Len() > 0:
+            _forget(_nodes.Len() - 1)
+        end
+        if _notify >= 0:
+            close(_notify)
+            _notify = -1
+        end
+        _flags = 0
+    end
+
+    @en "UseFolders"
+    @fa "به کار بردن پوشه ها"
+    pub func UseFolders(sys: str, dev: str):
+        Stop()
+        _sys = str.Clone(sys)
+        _dev = str.Clone(dev)
+    end
+
+    @en "Pump"
+    @fa "خواندن تازه ها"
+    pub func Pump(): int:
+        if _notify < 0:
+            ret 0
+        end
+        _hotplug()
+        mut i := _files.Len() - 1
+        until i >= 0:
+            if not _hear(i):
+                gone := _find(_files[i].id)
+                if gone >= 0:
+                    _drop(gone)
+                else:
+                    _shut(i)
+                end
+            end
+            i--
+        end
+        ret _flags
+    end
+
+    @en "Flags"
+    @fa "پرچم ها"
+    pub func Flags(): int:
+        flags := _flags
+        _flags = 0
+        ret flags
+    end
+
+    @en "Count"
+    @fa "شمار"
+    pub func Count(): int:
+        ret _nodes.Len()
+    end
+
+    @en "At"
+    @fa "گره شماره"
+    pub func At(i: int): Node:
+        ret _nodes.Get(i)
+    end
+
+    @en "Open"
+    @fa "گشودن"
+    pub func Open(id: str): int:
+        i := _find(id)
+        if i < 0:
+            ret 4
+        end
+        if _find_file(id) >= 0:
+            ret 2
+        end
+        path := _path(_nodes[i].number)
+        mut fd := open(path, 0x80802)
+        writes := fd >= 0
+        if fd < 0:
+            fd = open(path, 0x80800)
+        end
+        if fd < 0:
+            ret _errno() == 13 or _errno() == 1 ? 3 : 4
+        end
+        _files.Push(_File { id = _nodes[i].id, fd = fd, writes = writes })
+        ret 2
+    end
+
+    @en "Close"
+    @fa "بستن"
+    pub func Close(id: str):
+        i := _find_file(id)
+        if i >= 0:
+            _shut(i)
+        end
+    end
+
+    @en "Dropped"
+    @fa "از دست رفته"
+    pub func Dropped(id: str): int:
+        i := _find_file(id)
+        ret i < 0 ? 0 : _files[i].dropped
+    end
+
+    @en "Take"
+    @fa "گرفتن"
+    pub func Take(): Vector<Packet>:
+        mut out := Vector {} as Vector<Packet>
+        repeat _files.Len() in i:
+            if _files[i].ready.Len() > 0:
+                mut f := _files.Get(i)
+                each p in f.ready:
+                    out.Push(p)
+                end
+                f.ready.Clear()
+                _files.Set(i, f)
+            end
+        end
+        ret out
+    end
+
+    @en "Send"
+    @fa "فرستادن"
+    pub func Send(id: str, report: int, bytes: Vector<u8>): bool:
+        i := _find_file(id)
+        if i < 0 or bytes.Len() > _report_max:
+            ret false
+        end
+        if not _files[i].writes:
+            ret false
+        end
+        n := _fill(report, bytes)
+        repeat 8:
+            if write(_files[i].fd, _buf as void*, n as usize) as int == n:
+                ret true
+            end
+            if _errno() != 4:
+                ret false
+            end
+        end
+        ret false
+    end
+
+    @en "SendFeature"
+    @fa "فرستادن ویژگی"
+    pub func SendFeature(id: str, report: int, bytes: Vector<u8>): bool:
+        i := _find_file(id)
+        if i < 0 or bytes.Len() > _report_max:
+            ret false
+        end
+        n := _fill(report, bytes)
+        ret _ask(_files[i].fd, (0xc0004806 as i64) | ((n as i64) << 16)) >= 0
+    end
+
+    @en "ReadFeature"
+    @fa "خواندن ویژگی"
+    pub func ReadFeature(id: str, report: int, size: int, out &: Vector<u8>): bool:
+        out.Clear()
+        i := _find_file(id)
+        if i < 0 or size < 0 or size > _report_max:
+            ret false
+        end
+        n := size + 1
+        repeat n in k:
+            _buf[k] = 0 as u8
+        end
+        _buf[0] = (report & 255) as u8
+        got := _ask(_files[i].fd, (0xc0004807 as i64) | ((n as i64) << 16))
+        if got < 1 or got > n:
+            ret false
+        end
+        repeat got - 1 in k:
+            out.Push(_buf[k + 1])
+        end
+        ret true
+    end
+end

@@ -1,0 +1,234 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package midiport
+
+if defined(SALAM_JS):
+    import dom
+    import str
+
+    extern:
+        func salam_js_is_nullish(value: i64): bool
+        func salam_js_typeof(value: i64): str
+        func salam_js_call(obj: i64, method: str, ...): i64
+        func salam_js_obj0(): i64
+        func salam_js_array0(): i64
+        func salam_js_set_prop(obj: i64, name: str, ...)
+    end
+
+    mut _web_access := 0 as i64
+    mut _web_state := 0
+    mut _web_turn := 0
+    mut _web_flags := 0
+    mut _web_frame := false
+    mut _web_ids := Vector {} as Vector<str>
+    mut _web_parsers := Vector {} as Vector<Parser>
+    mut _web_ready := Vector {} as Vector<Message>
+
+    func _web_redraw():
+        _web_frame = false
+        win := dom.Window()
+        if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+            _r := dom.Call0(win, "__salam_invalidate")
+        end
+    end
+
+    func _web_wake(flag: int):
+        _web_flags |= flag
+        _done := _sync()
+        if not _web_frame:
+            _web_frame = true
+            dom.RequestFrame((_t: f64): _web_redraw() end)
+        end
+    end
+
+    func _web_find(id: str): int:
+        each i, one in _web_ids:
+            if one == id:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _web_port(id: str): i64:
+        if _web_state != 2:
+            ret 0
+        end
+        incoming := id.StartsWith("in:")
+        skip := incoming ? 3 : 4
+        table := dom.GetProp(_web_access, incoming ? "inputs" : "outputs")
+        ret dom.CallS1(table, "get", id.Substr(skip, id.Len() - skip))
+    end
+
+    func _web_hear(id: str, ev: i64):
+        i := _web_find(id)
+        data := dom.GetProp(ev, "data")
+        if i < 0 or salam_js_is_nullish(data):
+            ret
+        end
+        mut p := _web_parsers.Get(i)
+        time := dom.GetNum(ev, "timeStamp") / 1000.0
+        repeat dom.GetNum(data, "length") as int in k:
+            _feed(p, dom.GetNum(data, str.FromInt(k)) as int, _web_ids[i], time, _web_ready)
+        end
+        _web_parsers.Set(i, p)
+        if _web_ready.Len() > 0:
+            _web_wake(1)
+        end
+    end
+
+    func _web_rows(incoming: bool): str:
+        mut out := ""
+        table := dom.GetProp(_web_access, incoming ? "inputs" : "outputs")
+        list := salam_js_call(dom.Global("Array"), "from", dom.Call0(table, "values"))
+        repeat dom.CountOf(list) as int in i:
+            port := dom.ItemAt(list, i as i64)
+            if dom.GetStr(port, "state") != "disconnected":
+                name := salam_js_is_nullish(dom.GetProp(port, "name")) ? "MIDI" : dom.GetStr(port, "name")
+                out += (out.Len() > 0 ? "\x1e" : "") + (incoming ? "in:" : "out:") + dom.GetStr(port, "id") +
+                    "\x1f" + name + "\x1f" + (incoming ? "1" : "0")
+            end
+        end
+        ret out
+    end
+
+    func _os_supported(): bool:
+        nav := dom.Global("navigator")
+        ret not salam_js_is_nullish(nav) and
+            salam_js_typeof(dom.GetProp(nav, "requestMIDIAccess")) == "function"
+    end
+
+    func _os_request(long: bool): int:
+        if _web_state == 1 or _web_state == 2:
+            ret _web_state
+        end
+        _web_turn++
+        mine := _web_turn
+        _web_state = 1
+        how := salam_js_obj0()
+        dom.SetBool(how, "sysex", long)
+        asked := salam_js_call(dom.Global("navigator"), "requestMIDIAccess", how)
+        _q := salam_js_call(asked, "then", (access: i64):
+            if mine == _web_turn:
+                _web_access = access
+                _web_state = 2
+                dom.OnEventE(access, "statechange", (_e: i64):
+                    if mine == _web_turn:
+                        _web_wake(2)
+                    end
+                end)
+                _web_wake(2)
+            end
+        end, (e: i64):
+            if mine == _web_turn:
+                name := dom.GetStr(e, "name")
+                _web_state = name == "SecurityError" or name == "NotAllowedError" ? 3 : 4
+                _web_wake(2)
+            end
+        end)
+        ret 1
+    end
+
+    func _os_state(): int:
+        ret _web_state
+    end
+
+    func _os_close(id: str):
+        i := _web_find(id)
+        if i >= 0:
+            _web_ids.RemoveAt(i)
+            _web_parsers.RemoveAt(i)
+            port := _web_port(id)
+            if not salam_js_is_nullish(port):
+                _r := dom.Call0(port, "close")
+            end
+        end
+    end
+
+    func _os_end():
+        until _web_ids.Len() > 0:
+            _os_close(str.Clone(_web_ids[_web_ids.Len() - 1]))
+        end
+        _web_turn++
+        _web_state = 0
+        _web_flags = 0
+        _web_ready.Clear()
+    end
+
+    func _os_poll(): int:
+        flags := _web_flags
+        _web_flags = 0
+        ret flags
+    end
+
+    func _os_ports(): str:
+        if _web_state != 2:
+            ret ""
+        end
+        ins := _web_rows(true)
+        outs := _web_rows(false)
+        ret ins + (ins.Len() > 0 and outs.Len() > 0 ? "\x1e" : "") + outs
+    end
+
+    func _os_is_open(id: str): bool:
+        if _web_find(id) < 0:
+            ret false
+        end
+        port := _web_port(id)
+        ret not salam_js_is_nullish(port) and dom.GetStr(port, "state") != "disconnected"
+    end
+
+    func _os_open(id: str): bool:
+        if _web_find(id) >= 0:
+            ret _os_is_open(id)
+        end
+        port := _web_port(id)
+        if salam_js_is_nullish(port) or dom.GetStr(port, "state") == "disconnected":
+            ret false
+        end
+        _web_ids.Push(str.Clone(id))
+        _web_parsers.Push(Parser {})
+        if id.StartsWith("in:"):
+            salam_js_set_prop(port, "onmidimessage", (ev: i64): _web_hear(id, ev) end)
+        end
+        ret true
+    end
+
+    func _os_take(): Vector<Message>:
+        mut out := Vector {} as Vector<Message>
+        each m in _web_ready:
+            out.Push(m)
+        end
+        _web_ready.Clear()
+        ret out
+    end
+
+    func _os_send(id: str, bytes: Vector<u8>): bool:
+        port := _web_port(id)
+        if salam_js_is_nullish(port) or dom.GetStr(port, "state") == "disconnected":
+            ret false
+        end
+        long := dom.GetBool(_web_access, "sysexEnabled")
+        list := salam_js_array0()
+        each x in bytes:
+            if (x as int) == 0xf0 and not long:
+                ret false
+            end
+            _n := dom.Call1(list, "push", (x as int) as f64)
+        end
+        _r := salam_js_call(port, "send", list)
+        ret true
+    end
+end

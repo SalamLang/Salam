@@ -342,6 +342,62 @@ else
 fi
 cp "$work/ping.salam" "$app/server/ping.salam"
 broken "server func body" . app/server/ping.salam "$lost"
+
+if [ "$lang" = fa ]; then
+    cat >"$app/lib/radio.salam" <<'SRC'
+// زبان: فارسی
+بسته رادیو
+
+واردسازی رابط گرافیکی.دستگاه
+
+همگانی تابع نزدیک(): صحیح:
+    یافته := دستگاه.دستگاه های بلوتوث()
+    ن := یافته.طول()
+    یافته.آزاد()
+    برگشت ن
+پایان
+SRC
+    cat >"$app/components/receiver.salam" <<'SRC'
+// زبان: فارسی
+فراخوانی رادیو "@/lib/radio"
+
+همگانی بخش گیرنده:
+    ن := 0
+    دکمه:
+        کلیک = (): ن = رادیو.نزدیک() پایان
+        محتوا = "نزدیک " + ن
+    پایان
+پایان
+SRC
+    nobrowser=خطا۳۵۰
+else
+    nobrowser=E350
+    cat >"$app/lib/radio.salam" <<'SRC'
+package radio
+
+import gui.device
+
+pub func nearby(): int:
+    found := device.BluetoothDevices()
+    n := found.Len()
+    found.Free()
+    ret n
+end
+SRC
+    cat >"$app/components/receiver.salam" <<'SRC'
+include radio "@/lib/radio"
+
+pub component Receiver:
+    n := 0
+    button:
+        click = (): n = radio.nearby() end
+        content = "near " + n
+    end
+end
+SRC
+fi
+broken "lib call a browser cannot make" . app/components/receiver.salam "$nobrowser" 'lib/radio.salam:'
+rm "$app/lib/radio.salam" "$app/components/receiver.salam"
 if (cd "$work" && "$salam" check app/server/ping.salam --log-level=off </dev/null) >"$work/out.log" 2>&1; then
     fail "server func body with logging off"
 else

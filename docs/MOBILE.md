@@ -529,6 +529,10 @@ function appears under a neighbour. On iOS SIGTERM flushes the output and exits.
   app links) to let links open the app: `device.LaunchURL` is the link that
   started it, `device.OnOpenURL` runs with links that arrive while it runs, and
   `device.OpenSettings` opens the settings page of the app.
+  `share_types = ["text/plain", "image/*"]` under `[app]` puts an Android app
+  in the share sheet for these types (`text/plain` is also text and links), and
+  `device.launcher` hands over what arrives. `launcher.SetShortcuts` sets the
+  shortcuts of the icon (Android 7.1 and newer).
   `device.KeepAwake`, `device.LockOrientation`, `device.Immersive`,
   `device.SetBarStyle` and `device.SetBrightness` control the screen at run
   time (`--orientation` still sets the start).

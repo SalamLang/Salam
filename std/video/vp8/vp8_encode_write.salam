@@ -1,0 +1,304 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package vp8
+
+import compress
+
+const _VP8E_PROBS := 1094
+
+func _vp8e_open(w &: _Vp8Bw):
+    compress.BufReset(w.buf)
+    w.range = 255
+    w.bottom = 0 as i64
+    w.count = 24
+end
+
+func _vp8e_prob(zeros: int, all: int): int:
+    if all == 0:
+        ret 128
+    end
+    half := (all >> 1) as i64
+    ret _vp8_sclip((((zeros as i64) * (256 as i64) + half) / (all as i64)) as int, 1, 255)
+end
+
+func _vp8e_inter_mode(e &: _Vp8Enc, w &: _Vp8Bw, mx: int, my: int, at: int):
+    _vp8_near(e.st, at, 1)
+    near := e.st.near
+    mv := e.st.mvs[at]
+    p0 := _VP8_MODE_CTX[near[0] * 4]
+    _vp8w_put(w, mv == 0 ? 0 : 1, p0)
+    if mv == 0:
+        ret
+    end
+    p1 := _VP8_MODE_CTX[near[1] * 4 + 1]
+    if mv == _vp8_bound_mv(e.st, near[5], mx, my):
+        _vp8w_put(w, 0, p1)
+        ret
+    end
+    _vp8w_put(w, 1, p1)
+    p2 := _VP8_MODE_CTX[near[2] * 4 + 2]
+    if mv == _vp8_bound_mv(e.st, near[6], mx, my):
+        _vp8w_put(w, 0, p2)
+        ret
+    end
+    _vp8w_put(w, 1, p2)
+    _vp8w_put(w, 0, 143)
+    _vp8e_mv(w, mv, _vp8_bound_mv(e.st, near[4], mx, my))
+end
+
+func _vp8e_modes(e &: _Vp8Enc, w &: _Vp8Bw):
+    key := e.st.key
+    top := e.st.intra_t
+    left := e.st.intra_l
+    repeat e.st.mbw * 4 in i:
+        top[i] = 0 as u8
+    end
+    repeat e.st.mbh in my:
+        repeat 4 in i:
+            left[i] = 0
+        end
+        repeat e.st.mbw in mx:
+            at := (my + 1) * e.st.cols + mx + 1
+            k := my * e.st.mbw + mx
+            mode := e.st.modes[at] as int
+            ref := e.st.refs[at] as int
+            if e.sharp_n > 0:
+                _vp8w_put(w, 0, 255)
+                _vp8w_put(w, e.st.segs[at] as int, e.p_sharp)
+            end
+            _vp8w_put(w, e.bare[k] as int, e.p_skip)
+            if not key:
+                _vp8w_put(w, ref, e.p_intra)
+            end
+            if ref == 1:
+                _vp8w_put(w, 0, 255)
+                _vp8e_inter_mode(e, w, mx, my, at)
+                continue
+            end
+            _vp8e_ymode(w, key, mode)
+            if mode == _VP8_INTRA4:
+                repeat 16 in b:
+                    m := e.sub[k * 16 + b] as int
+                    x := mx * 4 + (b & 3)
+                    _vp8_bmode_bits(
+                        w, m, key ? top[x] as int : 10, key ? left[b >> 2] : 0
+                    )
+                    top[x] = m as u8
+                    left[b >> 2] = m
+                end
+            else:
+                repeat 4 in i:
+                    top[mx * 4 + i] = mode as u8
+                    left[i] = mode
+                end
+            end
+            _vp8e_chroma(w, key, e.color[k] as int)
+        end
+    end
+end
+
+func _vp8e_tokens(e &: _Vp8Enc, w &: _Vp8Bw):
+    top := e.st.top_nz
+    left := e.st.left_nz
+    repeat e.st.mbw * 9 in i:
+        top[i] = 0 as u8
+    end
+    repeat e.st.mbh in my:
+        repeat 9 in i:
+            left[i] = 0
+        end
+        repeat e.st.mbw in mx:
+            k := my * e.st.mbw + mx
+            tn := mx * 9
+            whole := e.st.modes[(my + 1) * e.st.cols + mx + 1] as int != _VP8_INTRA4
+            if e.bare[k] as int == 1:
+                repeat whole ? 9 : 8 in i:
+                    left[i] = 0
+                    top[tn + i] = 0 as u8
+                end
+                continue
+            end
+            lb := k * 400
+            if whole:
+                n := _vp8w_coeffs(w, 1, (top[tn + 8] as int) + left[8], e.lv, lb, 0)
+                top[tn + 8] = n as u8
+                left[8] = n
+            end
+            repeat 24 in b:
+                luma := b < 16
+                x := luma ? b & 3 : 4 + ((b - 16) >> 2) * 2 + (b & 1)
+                y := luma ? b >> 2 : 4 + ((b - 16) >> 2) * 2 + ((b >> 1) & 1)
+                n := _vp8w_coeffs(
+                    w,
+                    luma ? (whole ? 0 : 3) : 2,
+                    (top[tn + x] as int) + left[y],
+                    e.lv,
+                    lb + (b + 1) * 16,
+                    luma and whole ? 1 : 0
+                )
+                top[tn + x] = n as u8
+                left[y] = n
+            end
+        end
+    end
+end
+
+func _vp8e_counts(e &: _Vp8Enc):
+    mut bare := 0
+    mut intra := 0
+    all := e.st.mbw * e.st.mbh
+    repeat e.st.mbh in my:
+        repeat e.st.mbw in mx:
+            bare += e.bare[my * e.st.mbw + mx] as int
+            intra += 1 - (e.st.refs[(my + 1) * e.st.cols + mx + 1] as int)
+        end
+    end
+    e.p_skip = _vp8e_prob(all - bare, all)
+    e.p_intra = _vp8e_prob(intra, all)
+    e.p_sharp = _vp8e_prob(all - e.sharp_n, all)
+    repeat _VP8E_PROBS in i:
+        e.stats.ones.Set(i, 0)
+        e.stats.seen.Set(i, 0)
+    end
+    _vp8e_tokens(e, e.stats)
+    if not e.st.key:
+        _vp8e_modes(e, e.stats)
+    end
+end
+
+func _vp8e_base(e &: _Vp8Enc, i: int): int:
+    if not e.st.key:
+        ret e.dry.probs.Get(i)
+    end
+    ret i < 1056 ? _VP8_PROBA0[i] : _VP8_MV_PROB[i - 1056]
+end
+
+func _vp8e_bits(ones: int, zeros: int, p: int): i64:
+    ret (ones as i64) * (_VP8_COST[256 - p] as i64) + (zeros as i64) * (_VP8_COST[p] as i64)
+end
+
+func _vp8e_choose(e &: _Vp8Enc):
+    repeat _VP8E_PROBS in i:
+        motion := i >= 1056
+        base := _vp8e_base(e, i)
+        ones := e.stats.ones.Get(i)
+        zeros := e.stats.seen.Get(i) - ones
+        mut p := _vp8e_prob(zeros, ones + zeros)
+        if motion:
+            p = _vp8_imax(p & 254, 1)
+        end
+        flag := motion ? _VP8_MV_UPDATE[i - 1056] : _VP8_UPDATE[i]
+        before := _vp8e_bits(ones, zeros, base) + (_VP8_COST[flag] as i64)
+        more := _VP8_COST[256 - flag] + (motion ? 7 : 8) * 256
+        after := _vp8e_bits(ones, zeros, p) + (more as i64)
+        use := ones + zeros > 0 and p != base and after < before
+        e.head.probs.Set(i, use ? p : base)
+        e.body.probs.Set(i, use ? p : base)
+    end
+end
+
+func _vp8e_segment(e &: _Vp8Enc, first: int, second: int, bits: int):
+    repeat 4 in i:
+        _vp8w_bits(e.head, i < 2 ? 1 : 0, 1)
+        if i < 2:
+            _vp8w_bits(e.head, i == 0 ? first : second, bits)
+            _vp8w_bits(e.head, 0, 1)
+        end
+    end
+end
+
+func _vp8e_head(e &: _Vp8Enc):
+    key := e.st.key
+    if key:
+        _vp8w_bits(e.head, 0, 2)
+    end
+    if e.sharp_n > 0:
+        _vp8w_bits(e.head, 15, 4)
+        _vp8e_segment(e, e.q, e.sharp_q, 7)
+        _vp8e_segment(e, e.st.level, e.sharp_level, 6)
+        _vp8w_bits(e.head, 1, 1)
+        _vp8w_bits(e.head, 255, 8)
+        _vp8w_bits(e.head, 1, 1)
+        _vp8w_bits(e.head, e.p_sharp, 8)
+        _vp8w_bits(e.head, 0, 1)
+    else:
+        _vp8w_bits(e.head, 0, 1)
+    end
+    _vp8w_bits(e.head, 0, 1)
+    _vp8w_bits(e.head, e.st.level, 6)
+    _vp8w_bits(e.head, 0, 3)
+    _vp8w_bits(e.head, 0, 3)
+    _vp8w_bits(e.head, e.q, 7)
+    _vp8w_bits(e.head, 0, 5)
+    if not key:
+        _vp8w_bits(e.head, 0, 8)
+    end
+    _vp8w_bits(e.head, 1, 1)
+    if not key:
+        _vp8w_bits(e.head, 1, 1)
+    end
+    repeat 1056 in i:
+        p := e.head.probs.Get(i)
+        use := p != _vp8e_base(e, i)
+        _vp8w_put(e.head, use ? 1 : 0, _VP8_UPDATE[i])
+        if use:
+            _vp8w_bits(e.head, p, 8)
+        end
+    end
+    _vp8w_bits(e.head, 1, 1)
+    _vp8w_bits(e.head, e.p_skip, 8)
+    if key:
+        ret
+    end
+    _vp8w_bits(e.head, e.p_intra, 8)
+    _vp8w_bits(e.head, 255, 8)
+    _vp8w_bits(e.head, 128, 8)
+    _vp8w_bits(e.head, 0, 2)
+    repeat 1056 to _VP8E_PROBS - 1 in i:
+        p := e.head.probs.Get(i)
+        use := p != _vp8e_base(e, i)
+        _vp8w_put(e.head, use ? 1 : 0, _VP8_MV_UPDATE[i - 1056])
+        if use:
+            _vp8w_bits(e.head, p >> 1, 7)
+        end
+    end
+end
+
+func _vp8e_write(e &: _Vp8Enc): bool:
+    _vp8e_counts(e)
+    _vp8e_choose(e)
+    _vp8e_open(e.head)
+    _vp8e_open(e.body)
+    _vp8e_head(e)
+    _vp8e_modes(e, e.head)
+    _vp8w_flush(e.head)
+    _vp8e_tokens(e, e.body)
+    _vp8w_flush(e.body)
+    first := e.head.buf.len
+    compress.BufReset(e.out)
+    tag := (e.st.key ? 0 : 1) | 16 | ((first & 524287) << 5)
+    repeat 3 in i:
+        compress.BufPush(e.out, (tag >> (i * 8)) & 255)
+    end
+    if e.st.key:
+        each v in [
+            157, 1, 42, e.st.width & 255, e.st.width >> 8, e.st.height & 255, e.st.height >> 8
+        ]:
+            compress.BufPush(e.out, v)
+        end
+    end
+    compress.BufPushBytes(e.out, e.head.buf.data, first)
+    compress.BufPushBytes(e.out, e.body.buf.data, e.body.buf.len)
+    ret first < 524288
+end

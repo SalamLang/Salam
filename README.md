@@ -324,7 +324,9 @@ Options for the Android and iOS app builder go after `--`, for example
 [docs/DESKTOP.md](docs/DESKTOP.md) and
 [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md). The defaults for the design,
 the installers, the Windows executable and the phone apps live in `salam.toml`;
-every key is listed in [docs/PROJECT_FILE.md](docs/PROJECT_FILE.md).
+every key is listed in [docs/PROJECT_FILE.md](docs/PROJECT_FILE.md). The files
+and folders a build writes are listed in
+[docs/GENERATED_FILES.md](docs/GENERATED_FILES.md).
 
 ### Packages
 

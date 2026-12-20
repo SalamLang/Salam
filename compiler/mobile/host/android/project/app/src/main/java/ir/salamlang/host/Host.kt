@@ -43,6 +43,8 @@ object Host {
 
     @JvmStatic external fun nativeCommit(text: String)
 
+    @JvmStatic external fun nativeReplace(text: String, config: Int)
+
     @JvmStatic external fun nativePreedit(text: String, cursor: Int)
 
     @JvmStatic external fun nativeInsets(top: Float, right: Float, bottom: Float, left: Float, keyboard: Float)
@@ -896,6 +898,9 @@ object Host {
     @Volatile
     var imeCfg = 0
 
+    @Volatile
+    var imeShown = false
+
     @JvmStatic
     fun setImeConfig(config: Int) {
         val a = activity ?: return
@@ -909,12 +914,14 @@ object Host {
             if (imm.isActive(target)) {
                 imm.restartInput(target)
             }
+            if (imeShown) (target as? SalamView)?.autofillField(config)
         }
     }
 
     @JvmStatic
     fun showIme(show: Boolean) {
         val a = activity ?: return
+        imeShown = show
         a.runOnUiThread {
             val v = a.window.decorView.findViewById<android.view.View>(android.R.id.content) ?: return@runOnUiThread
             val target = (v as? android.view.ViewGroup)?.getChildAt(0) ?: v
@@ -925,6 +932,7 @@ object Host {
             } else {
                 imm.hideSoftInputFromWindow(target.windowToken, 0)
             }
+            (target as? SalamView)?.autofillField(if (show) imeCfg else 0)
         }
     }
 

@@ -149,6 +149,16 @@ if not SALAM_DB_MOCK:
         ret v
     end
 
+    func _rd_le64(p: void*, at: i64): i64:
+        mut v := 0 as u64
+        mut i := 7
+        until i >= 0:
+            v = (v << 8) | ((_rd(p, at + (i as i64)) as u64))
+            i--
+        end
+        ret v as i64
+    end
+
     func _rd_lenenc(p: void*, at &: i64): i64:
         b := _rd(p, at)
         if b < 251:
@@ -684,7 +694,201 @@ if not SALAM_DB_MOCK:
         mem.Free(res)
     end
 
-    func _my_read_result(c: _MyConn*, keep: bool): int:
+    func _bin_pad(sb &: str.StringBuilder, v: i64, width: int):
+        d := str.FromInt(v)
+        mut z := d.Len()
+        until z < width:
+            str.BufAppend(sb, "0")
+            z++
+        end
+        str.BufAppend(sb, d)
+        mem.Free(d as void*)
+    end
+
+    func _bin_float_text(x: f64, single: bool): str:
+        if not single:
+            ret str.FromFloat(x)
+        end
+        mut d := 0
+        until d <= 12:
+            t := conv.FormatFloatPrec(x, d)
+            back := conv.ParseFloatOr(t, 0.0)
+            if (back as f32) == (x as f32):
+                ret t
+            end
+            mem.Free(t as void*)
+            d++
+        end
+        ret str.FromFloat(x)
+    end
+
+    func _bin_temporal(q: void*, at &: i64, t: int, dec: int): str:
+        mut sb := str.NewBuilder()
+        defer str.BufFree(sb)
+        tl := _rd(q, at)
+        at++
+        if t == 11:
+            mut hours := 0 as i64
+            mut mi := 0 as i64
+            mut se := 0 as i64
+            mut us := 0 as i64
+            mut neg := false
+            if tl >= 8:
+                neg = _rd(q, at) != 0
+                hours = _rd_le(q, at + 1, 4) * 24 + (_rd(q, at + 5) as i64)
+                mi = _rd(q, at + 6) as i64
+                se = _rd(q, at + 7) as i64
+            end
+            if tl >= 12:
+                us = _rd_le(q, at + 8, 4)
+            end
+            at += tl as i64
+            if neg:
+                str.BufAppend(sb, "-")
+            end
+            _bin_pad(sb, hours, 2)
+            str.BufAppend(sb, ":")
+            _bin_pad(sb, mi, 2)
+            str.BufAppend(sb, ":")
+            _bin_pad(sb, se, 2)
+            _bin_frac(sb, us, dec)
+            ret str.BufStr(sb)
+        end
+        mut year := 0 as i64
+        mut mo := 0 as i64
+        mut dy := 0 as i64
+        mut hh := 0 as i64
+        mut mi := 0 as i64
+        mut se := 0 as i64
+        mut us := 0 as i64
+        if tl >= 4:
+            year = _rd_le(q, at, 2)
+            mo = _rd(q, at + 2) as i64
+            dy = _rd(q, at + 3) as i64
+        end
+        if tl >= 7:
+            hh = _rd(q, at + 4) as i64
+            mi = _rd(q, at + 5) as i64
+            se = _rd(q, at + 6) as i64
+        end
+        if tl >= 11:
+            us = _rd_le(q, at + 7, 4)
+        end
+        at += tl as i64
+        _bin_pad(sb, year, 4)
+        str.BufAppend(sb, "-")
+        _bin_pad(sb, mo, 2)
+        str.BufAppend(sb, "-")
+        _bin_pad(sb, dy, 2)
+        if t != 10:
+            str.BufAppend(sb, " ")
+            _bin_pad(sb, hh, 2)
+            str.BufAppend(sb, ":")
+            _bin_pad(sb, mi, 2)
+            str.BufAppend(sb, ":")
+            _bin_pad(sb, se, 2)
+            _bin_frac(sb, us, dec)
+        end
+        ret str.BufStr(sb)
+    end
+
+    func _bin_frac(sb &: str.StringBuilder, us: i64, dec: int):
+        if dec <= 0 or dec > 6:
+            ret
+        end
+        full := str.FromInt(us)
+        mut z := full.Len()
+        mut digits := ""
+        mut pad := str.NewBuilder()
+        until z < 6:
+            str.BufAppend(pad, "0")
+            z++
+        end
+        str.BufAppend(pad, full)
+        digits = str.BufStr(pad)
+        str.BufFree(pad)
+        mem.Free(full as void*)
+        str.BufAppend(sb, ".")
+        cut := str.SubstrIn(digits, 0, dec)
+        str.BufAppend(sb, cut)
+        mem.Free(cut as void*)
+        mem.Free(digits as void*)
+    end
+
+    func _bin_cell(q: void*, at &: i64, t: int, unsigned: bool, dec: int): void*:
+        if t == 1 or t == 2 or t == 3 or t == 9 or t == 13:
+            mut w := 4
+            if t == 1:
+                w = 1
+            else t == 2 or t == 13:
+                w = 2
+            end
+            mut v := _rd_le(q, at, w)
+            at += w as i64
+            if not unsigned and t != 13:
+                half := 1 << (w * 8 - 1)
+                if v >= (half as i64):
+                    v -= (half as i64) * 2
+                end
+            end
+            ret str.FromInt(v) as void*
+        end
+        if t == 8:
+            v := _rd_le64(q, at)
+            at += 8
+            if unsigned:
+                ret conv.FormatUint(v as u64) as void*
+            end
+            ret str.FromInt(v) as void*
+        end
+        if t == 4 or t == 5:
+            mut w := 8
+            if t == 4:
+                w = 4
+            end
+            buf := mem.AllocateZeroed(8 as u64)
+            mem.Copy(buf, (q as i64 + at) as void*, w as u64)
+            at += w as i64
+            mut x := 0.0
+            if t == 4:
+                fp := buf as f32*
+                x = fp[0] as f64
+            else:
+                dp := buf as f64*
+                x = dp[0]
+            end
+            mem.Free(buf)
+            ret _bin_float_text(x, t == 4) as void*
+        end
+        if t == 7 or t == 10 or t == 11 or t == 12:
+            ret _bin_temporal(q, at, t, dec) as void*
+        end
+        l := _rd_lenenc(q, at)
+        out := _copy_bytes(q, at, l)
+        at += l
+        ret out
+    end
+
+    func _my_binary_row(q: void*, n: i64, nf: int, types: i64*, decs: i64*, cells: i64*):
+        mut at := 1 as i64
+        bitmap := at
+        at += ((nf + 9) / 8) as i64
+        repeat nf in j:
+            bit := j + 2
+            flag := 1 << (bit % 8)
+            if (_rd(q, bitmap + ((bit / 8) as i64)) & flag) != 0:
+                continue
+            end
+            if at >= n:
+                break
+            end
+            t := (types[j] & 255) as int
+            fl := (types[j] >> 8) as int
+            cells[j] = _bin_cell(q, at, t, (fl & 32) != 0, decs[j] as int) as i64
+        end
+    end
+
+    func _my_read_result(c: _MyConn*, keep: bool, binary: bool): int:
         mut pkt := _out_new()
         defer mem.Free(pkt.p)
         if not _my_read(c, pkt):
@@ -701,7 +905,7 @@ if not SALAM_DB_MOCK:
             empty := _out_new()
             _my_send(c, empty)
             mem.Free(empty.p)
-            ret _my_read_result(c, keep)
+            ret _my_read_result(c, keep, binary)
         end
         if head == 0:
             mut at := 1 as i64
@@ -721,6 +925,8 @@ if not SALAM_DB_MOCK:
         r := _my_res_new(nf)
         names := r[0].names as i64*
         types := r[0].types as i64*
+        decs := mem.AllocateZeroed((nf * 8 + 8) as u64) as i64*
+        defer mem.Free(decs as void*)
         repeat nf in i:
             if not _my_read(c, pkt):
                 _my_free_result(r as void*)
@@ -741,6 +947,9 @@ if not SALAM_DB_MOCK:
             at += 6
             if at + 3 <= pkt.len:
                 types[i] = (_rd(pkt.p, at) as i64) | (_rd_le(pkt.p, at + 1, 2) << 8)
+                if at + 3 < pkt.len:
+                    decs[i] = _rd(pkt.p, at + 3) as i64
+                end
             else:
                 types[i] = 253
             end
@@ -770,6 +979,12 @@ if not SALAM_DB_MOCK:
             end
             cells := mem.AllocateZeroed((nf * 8 + 8) as u64) as i64*
             mut at := 0 as i64
+            if binary:
+                _my_binary_row(q, pkt.len, nf, types, decs, cells)
+                r[0].rows.Push(cells as i64)
+                r[0].nrows++
+                continue
+            end
             repeat nf in j:
                 if _rd(q, at) == 251:
                     at++
@@ -811,17 +1026,179 @@ if not SALAM_DB_MOCK:
         if not sent:
             ret 1
         end
-        mut status := _my_read_result(c, true)
+        mut status := _my_read_result(c, true, false)
         if status < 0:
             ret 1
         end
         until (status & _MY_MORE_RESULTS) != 0:
-            status = _my_read_result(c, false)
+            status = _my_read_result(c, false, false)
             if status < 0:
                 ret 1
             end
         end
         ret 0
+    end
+
+    func _out_lenenc(o &: _MyOut, v: i64):
+        if v < 251:
+            _out_byte(o, v as int)
+        else v < 65536:
+            _out_byte(o, 252)
+            _out_le(o, v, 2)
+        else v < 16777216:
+            _out_byte(o, 253)
+            _out_le(o, v, 3)
+        else:
+            _out_byte(o, 254)
+            _out_le(o, v, 8)
+        end
+    end
+
+    func _my_stmt_skip(c: _MyConn*, count: int, pkt &: _MyOut): bool:
+        if count <= 0:
+            ret true
+        end
+        repeat count:
+            if not _my_read(c, pkt):
+                ret false
+            end
+        end
+        ret _my_read(c, pkt)
+    end
+
+    func _my_stmt_close(c: _MyConn*, id: i64):
+        c[0].seq = 0
+        mut o := _out_new()
+        _out_byte(o, 25)
+        _out_le(o, id, 4)
+        _my_send(c, o)
+        mem.Free(o.p)
+    end
+
+    func _my_exec_body(c: _MyConn*, id: i64, a: sql.Args): int:
+        n := a.kinds.Len()
+        c[0].seq = 0
+        mut o := _out_new()
+        defer mem.Free(o.p)
+        _out_byte(o, 23)
+        _out_le(o, id, 4)
+        _out_byte(o, 0)
+        _out_le(o, 1, 4)
+        if n > 0:
+            nb := (n + 7) / 8
+            mut bits := mem.AllocateZeroed((nb + 1) as u64) as u8*
+            repeat n in i:
+                if a.kinds.Get(i) == 0:
+                    bits[i / 8] = ((bits[i / 8] as int) | (1 << (i % 8))) as u8
+                end
+            end
+            repeat nb in i:
+                _out_byte(o, bits[i] as int)
+            end
+            mem.Free(bits as void*)
+            _out_byte(o, 1)
+            repeat n in i:
+                kind := a.kinds.Get(i)
+                if kind == 0:
+                    _out_byte(o, 6)
+                else kind == 1:
+                    _out_byte(o, 8)
+                else kind == 2:
+                    _out_byte(o, 5)
+                else kind == 4:
+                    _out_byte(o, 1)
+                else:
+                    _out_byte(o, 253)
+                end
+                _out_byte(o, 0)
+            end
+            repeat n in i:
+                kind := a.kinds.Get(i)
+                if kind == 1:
+                    v := a.ints.Get(i)
+                    repeat 8 in k:
+                        _out_byte(o, ((v >> (k * 8)) & 255) as int)
+                    end
+                else kind == 2:
+                    buf := mem.AllocateZeroed(8 as u64)
+                    dp := buf as f64*
+                    dp[0] = a.floats.Get(i)
+                    _out_raw(o, buf, 8)
+                    mem.Free(buf)
+                else kind == 3:
+                    t := a.texts.Get(i)
+                    _out_lenenc(o, t.Len() as i64)
+                    _out_str(o, t)
+                else kind == 4:
+                    if a.bools.Get(i):
+                        _out_byte(o, 1)
+                    else:
+                        _out_byte(o, 0)
+                    end
+                end
+            end
+        end
+        if not _my_send(c, o):
+            ret 1
+        end
+        mut status := _my_read_result(c, true, true)
+        if status < 0:
+            ret 1
+        end
+        until (status & _MY_MORE_RESULTS) != 0:
+            status = _my_read_result(c, false, true)
+            if status < 0:
+                ret 1
+            end
+        end
+        ret 0
+    end
+
+    func _my_query_args(conn: void*, query: str, a: sql.Args): int:
+        c := conn as _MyConn*
+        _my_free_result(c[0].pending)
+        c[0].pending = null
+        c[0].errno = 0
+        c[0].err = ""
+        c[0].field_count = 0
+        if not c[0].ok:
+            _my_fail(c, _MY_CR_SERVER_LOST, "MySQL server has gone away")
+            ret 1
+        end
+        c[0].seq = 0
+        mut o := _out_new()
+        _out_byte(o, 22)
+        _out_str(o, query)
+        sent := _my_send(c, o)
+        mem.Free(o.p)
+        if not sent:
+            ret 1
+        end
+        mut pkt := _out_new()
+        defer mem.Free(pkt.p)
+        if not _my_read(c, pkt):
+            ret 1
+        end
+        if _rd(pkt.p, 0) == 255:
+            _my_err_packet(c, pkt.p, pkt.len)
+            ret 1
+        end
+        id := _rd_le(pkt.p, 1, 4)
+        ncols := _rd_le(pkt.p, 5, 2) as int
+        nparams := _rd_le(pkt.p, 7, 2) as int
+        if not _my_stmt_skip(c, nparams, pkt) or not _my_stmt_skip(c, ncols, pkt):
+            ret 1
+        end
+        if nparams != a.kinds.Len():
+            _my_fail(c, 2034, "Invalid parameter number")
+            _my_stmt_close(c, id)
+            ret 1
+        end
+        rc := _my_exec_body(c, id, a)
+        if c[0].ok:
+            _my_stmt_close(c, id)
+        end
+        ret rc
     end
 
     func _my_init(_conn: void*): void*:
@@ -871,6 +1248,13 @@ if not SALAM_DB_MOCK:
         _my_free_result(c[0].pending)
         mem.Free(c[0].rbuf)
         mem.Free(conn)
+    end
+
+    func _my_set_timeout(conn: void*, ms: int):
+        c := conn as _MyConn*
+        if c[0].ok and c[0].fd >= 0:
+            rawsock.SetTimeout(rawsock.FromFd(c[0].fd), ms)
+        end
     end
 
     func _my_ping(conn: void*): int:

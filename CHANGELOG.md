@@ -113,6 +113,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A lambda that only reads its argument is no longer reported as E259 when the same name is handed to another function and also called directly with the same container. Part of #5391.
 - In an API project, a validated whole number type with `range = 0 to ...` answers a negative value with a `range` error, like a value that is too large. Before, `-1` was reported as the wrong type and the other fields were not checked.
 - In an API project, a middleware `Guard` that throws `Unavailable`, `Internal` or `Timeout` now answers 503, 500 or 504 and logs like a handler does. Before, every such error became 401 and the real cause was lost; errors about the caller still give 401, and `PermissionDenied` gives 403.
 - `mysql.Int64` no longer passes a whole number that does not fit in 64 bits (a large `BIGINT UNSIGNED`) off as a float and a wrong number without a sign. It still returns the nearest limit, but `Overflowed(result)` is now true, and the new `UInt64` reads such columns exactly. Part of #5903.

@@ -28,7 +28,7 @@ const PF_LINUX := "gpg_key:s "
 
 const PF_SERVE := "proxy:m proxy_strip:b "
 
-const PF_WEB := "router:s base:s server:s pwa:b short_name:s theme_color:s background_color:s display:s shortcuts:m share_target:s share_files:l precache:l offline:s storage:s headers:m security:s sitemap:s "
+const PF_WEB := "router:s base:s server:s pwa:b short_name:s theme_color:s background_color:s display:s shortcuts:m share_target:s share_files:l precache:l offline:s storage:s headers:m security:s sitemap:s server_header:b cors:s long_cache:l "
 
 const PF_LINT := "max_elements:i max_depth:i max_handler:i max_props:i max_routes:i max_func:i "
 
@@ -279,11 +279,53 @@ func pf_text_has_header(text: str, lname: str): bool:
     defer lines.Free()
     each line in lines:
         at := line.Find(":")
+        if str.StartsWith(line, " ") or str.StartsWith(line, "\t"):
+            continue
+        end
         if at > 0 and str.Lower(line.Substr(0, at).Trim()) == lname:
             ret true
         end
     end
     ret false
+end
+
+func pf_route_ok(path: str): bool:
+    if not (str.StartsWith(path, "/") or str.StartsWith(path, "*")):
+        ret false
+    end
+    each ch in [" ", ":", "\n", "\r", "\t"]:
+        if path.Find(ch) >= 0:
+            ret false
+        end
+    end
+    ret true
+end
+
+func pf_route_block(path: str, names: Vector<str>, values: Vector<str>, out &: Vector<str>):
+    if names.Len() == 0:
+        ret
+    end
+    out.Push(path)
+    repeat names.Len() in i:
+        out.Push("  " + names.Get(i) + ": " + values.Get(i))
+    end
+end
+
+func pf_long_cache_path(dir: str): str:
+    mut d := dir.Trim()
+    if str.EndsWith(d, "*"):
+        d = d.Substr(0, d.Len() - 1)
+    end
+    if not str.EndsWith(d, "/"):
+        d += "/"
+    end
+    if not str.StartsWith(d, "/"):
+        d = "/" + d
+    end
+    if d.Len() < 2:
+        ret ""
+    end
+    ret d + "*"
 end
 
 func pf_app_info(doc: value.Value, out &: PkgInfo):
@@ -526,6 +568,48 @@ pub func ReadWebHeaders(dir: str, existing: str, out &: Vector<str>): bool:
             if seen.Find("|" + ln + "|") < 0 and not pf_text_has_header(existing, ln):
                 out.Push(line)
             end
+        end
+    end
+    if not pf_bool(web, "server_header", true) and not pf_text_has_header(existing, "server"):
+        out.Push("Server: none")
+        out.Push("X-Powered-By: none")
+    end
+    cors := toml_str(web, "cors").Trim()
+    if cors.Len() > 0 and pf_header_value_ok(cors):
+        each pat in ["/assets/*", "*.woff2", "*.woff", "*.ttf"]:
+            out.Push(pat)
+            out.Push("  Access-Control-Allow-Origin: " + cors)
+        end
+    end
+    mut dirs := Vector {} as Vector<str>
+    pf_strs(web, "long_cache", dirs)
+    each dir in dirs:
+        pat := pf_long_cache_path(dir)
+        if pat.Len() > 0 and pf_route_ok(pat):
+            out.Push(pat)
+            out.Push("  Cache-Control: public, max-age=31536000, immutable")
+        end
+    end
+    if ok and value.IsObject(tbl):
+        rnames := value.ObjectKeys(tbl)
+        defer rnames.Free()
+        each rname in rnames:
+            rv := value.ObjectGet(tbl, rname)
+            if not value.IsObject(rv) or not pf_route_ok(rname):
+                continue
+            end
+            mut hn := Vector {} as Vector<str>
+            mut hv := Vector {} as Vector<str>
+            hkeys := value.ObjectKeys(rv)
+            each hk in hkeys:
+                hx := value.ObjectGet(rv, hk)
+                if value.IsString(hx) and pf_header_name_ok(hk) and pf_header_value_ok(value.AsString(hx)):
+                    hn.Push(hk)
+                    hv.Push(value.AsString(hx).Trim())
+                end
+            end
+            pf_route_block(rname, hn, hv, out)
+            hkeys.Free()
         end
     end
     ret out.Len() > 0

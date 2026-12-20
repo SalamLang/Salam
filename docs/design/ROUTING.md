@@ -164,7 +164,40 @@ in `[web]` adds `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
 `Referrer-Policy: strict-origin-when-cross-origin` and `Content-Security-Policy: frame-ancestors 'none'`.
 The build writes them into `_headers` of the output next to the lines of `public/_headers`. A name that
 `public/_headers` already has wins over the table, and a name in the table wins over the preset, so a project
-can loosen one line of the preset. A per route override and dropping `Server` completely are not there yet.
+can loosen one line of the preset.
+
+### Headers for some paths
+
+A line of `_headers` that starts with `/` or `*` and has no colon opens a route block. The indented
+`Name: value` lines under it are sent only for paths that match it, after the headers for every path, so they win:
+
+```
+/admin/*
+  X-Robots-Tag: noindex
+*.woff2
+  Access-Control-Allow-Origin: https://example.com
+/app.js
+  Cache-Control: public, max-age=60
+```
+
+`/prefix/*` matches a path that starts with the prefix, `*.ext` a path that ends with it, `/*` every path and
+anything else one exact path. The block applies to pages, static files and 404 answers, and it also replaces the
+`Cache-Control` and the `Access-Control-Allow-Origin` that the server picks for a static file. In `salam.toml` a
+sub table of `[web.headers]` is such a block: `[web.headers."/admin/*"]` with `X-Robots-Tag = "noindex"`.
+
+The value `none` keeps a header off. `Access-Control-Allow-Origin: none` removes the `*` that font files get,
+and `Server: none` together with `X-Powered-By: none` leaves both name headers out of every answer, also the
+fast path of files sent from a static folder. In `salam.toml`:
+
+| Setting in `[web]` | Writes |
+| --- | --- |
+| `server_header = false` | `Server: none` and `X-Powered-By: none` |
+| `cors = "https://example.com"` (or `"*"`, `"none"`) | a block with `Access-Control-Allow-Origin` for `/assets/*`, `*.woff2`, `*.woff` and `*.ttf` |
+| `long_cache = ["fonts", "/img/"]` | a block with `Cache-Control: public, max-age=31536000, immutable` per folder (`/fonts/*`, `/img/*`) |
+
+`long_cache` is for folders whose files never change under one name; `/assets/` and names with a hash already
+get that lifetime. A block written by hand in `public/_headers` or a sub table of `[web.headers]` comes later in
+the file than these three and wins over them.
 
 ## Asset names of a page server
 

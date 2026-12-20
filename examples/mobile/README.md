@@ -24,6 +24,7 @@ single `page:` file next to a `salam.toml`.
 | [nfc](nfc/main.salam)                 | reading the links and texts of an NFC tag and writing one                                      | NFC, given without a question                   |
 | [keystore](keystore/main.salam)       | a signing key in secure hardware: make, sign, delete, and where it is kept                     | biometric                                       |
 | [transfer](transfer/main.salam)       | a download or upload that goes on in the background and after the app is closed, with cancel   | none                                            |
+| [login](login/main.salam)             | a sign-in form that password managers can fill, and a code field for the code from an SMS      | none                                            |
 
 ## Run one
 
@@ -79,6 +80,7 @@ salam build --platform=web main.salam --output=index.html
 | nfc         | Works in Chrome on Android. Elsewhere it shows "This device has no NFC."                                         |
 | keystore    | Makes software keys, kept in the browser. "Make a key in hardware" says that there is no such hardware.          |
 | transfer    | Builds, and says that this system does not keep downloads or uploads going in the background.                    |
+| login       | Works as on a phone. The HTML `autocomplete` attribute is set, so the browser can fill the fields.               |
 | vault       | Does not build. A page has no keychain and no fingerprint prompt of its own.                                     |
 | contacts    | Does not build. A page cannot read the contact list.                                                             |
 | bluetooth   | Does not build. A page cannot scan for Bluetooth devices.                                                        |

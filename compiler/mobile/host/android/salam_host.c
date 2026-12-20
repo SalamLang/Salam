@@ -1350,7 +1350,7 @@ JNIEXPORT void JNICALL Java_ir_salamlang_host_Host_nativeKey(JNIEnv *env, jclass
     salam_host_post(SALAM_EV_KEY, down, code, meta, 0, 0, NULL);
 }
 
-static void text_event(JNIEnv *env, jstring s, double kind, double cursor)
+static void text_event(JNIEnv *env, jstring s, double kind, double cursor, double config)
 {
     char *u = utf8_from_jstring(env, s);
     char buf[TCAP];
@@ -1367,25 +1367,31 @@ static void text_event(JNIEnv *env, jstring s, double kind, double cursor)
         memcpy(buf, u, n);
         free(u);
     }
-    salam_host_post(kind, cursor, 0, 0, 0, 0, buf);
+    salam_host_post(kind, cursor, config, 0, 0, 0, buf);
 }
 
 JNIEXPORT void JNICALL Java_ir_salamlang_host_Host_nativeText(JNIEnv *env, jclass cls, jstring s)
 {
     (void)cls;
-    text_event(env, s, SALAM_EV_TEXT, 0);
+    text_event(env, s, SALAM_EV_TEXT, 0, 0);
 }
 
 JNIEXPORT void JNICALL Java_ir_salamlang_host_Host_nativeCommit(JNIEnv *env, jclass cls, jstring s)
 {
     (void)cls;
-    text_event(env, s, SALAM_EV_TEXT, 1);
+    text_event(env, s, SALAM_EV_TEXT, 1, 0);
+}
+
+JNIEXPORT void JNICALL Java_ir_salamlang_host_Host_nativeReplace(JNIEnv *env, jclass cls, jstring s, jint config)
+{
+    (void)cls;
+    text_event(env, s, SALAM_EV_TEXT, 2, config);
 }
 
 JNIEXPORT void JNICALL Java_ir_salamlang_host_Host_nativePreedit(JNIEnv *env, jclass cls, jstring s, jint cursor)
 {
     (void)cls;
-    text_event(env, s, SALAM_EV_PREEDIT, cursor);
+    text_event(env, s, SALAM_EV_PREEDIT, cursor, 0);
 }
 
 JNIEXPORT void JNICALL Java_ir_salamlang_host_Host_nativeInsets(JNIEnv *env, jclass cls, jfloat t, jfloat r, jfloat b, jfloat l, jfloat kb)

@@ -1,18 +1,88 @@
 package ir.salamlang.host
 
 import android.content.Context
+import android.os.Build
 import android.text.InputType
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceView
+import android.view.View
+import android.view.ViewStructure
+import android.view.autofill.AutofillManager
+import android.view.autofill.AutofillValue
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 
 class SalamView(context: Context) : SurfaceView(context) {
+    /* The IME config of the focused field while it takes part in Autofill, 0 otherwise. */
+    private var fillCfg = 0
+
     init {
         isFocusable = true
         isFocusableInTouchMode = true
+        if (Build.VERSION.SDK_INT >= 26) importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+    }
+
+    /* Hints for the field with this IME config. A password hint is only given to a type=password field, which the page masks. */
+    private fun hints(cfg: Int): Array<String> {
+        val masked = (cfg and 15) == 6
+        return when ((cfg shr 12) and 15) {
+            1 -> arrayOf(View.AUTOFILL_HINT_USERNAME)
+            2 -> if (masked) arrayOf(View.AUTOFILL_HINT_PASSWORD) else emptyArray()
+            3 -> if (masked) arrayOf("newPassword") else emptyArray()
+            4 -> arrayOf("smsOTPCode")
+            5 -> arrayOf(View.AUTOFILL_HINT_EMAIL_ADDRESS)
+            6 -> arrayOf(View.AUTOFILL_HINT_PHONE)
+            7 -> arrayOf(View.AUTOFILL_HINT_NAME)
+            else -> emptyArray()
+        }
+    }
+
+    /* Called on the UI thread when the focused text field changes; cfg is 0 when no text field has focus. */
+    fun autofillField(cfg: Int) {
+        if (Build.VERSION.SDK_INT < 26) return
+        val next = if (cfg != 0 && hints(cfg).isNotEmpty()) cfg else 0
+        if (next == fillCfg) return
+        val am = context.getSystemService(AutofillManager::class.java)
+        if (fillCfg != 0 && am != null) {
+            am.notifyViewExited(this)
+            am.cancel()
+        }
+        fillCfg = next
+        importantForAutofill = if (next != 0) View.IMPORTANT_FOR_AUTOFILL_YES else View.IMPORTANT_FOR_AUTOFILL_NO
+        if (next != 0 && am != null && hasFocus()) am.notifyViewEntered(this)
+    }
+
+    override fun getAutofillType(): Int = if (fillCfg != 0) View.AUTOFILL_TYPE_TEXT else View.AUTOFILL_TYPE_NONE
+
+    override fun getAutofillHints(): Array<String>? = if (fillCfg != 0) hints(fillCfg) else null
+
+    override fun getAutofillValue(): AutofillValue? = null
+
+    override fun onProvideAutofillStructure(
+        structure: ViewStructure,
+        flags: Int,
+    ) {
+        super.onProvideAutofillStructure(structure, flags)
+        if (fillCfg == 0) return
+        structure.setClassName("android.widget.EditText")
+        structure.setDataIsSensitive(true)
+        if (Build.VERSION.SDK_INT >= 28) {
+            val masked = (fillCfg and 15) == 6
+            structure.setInputType(
+                InputType.TYPE_CLASS_TEXT or if (masked) InputType.TYPE_TEXT_VARIATION_PASSWORD else InputType.TYPE_TEXT_VARIATION_NORMAL,
+            )
+        }
+    }
+
+    /* Puts a value from the Autofill service into the focused field, only if it is still the field the service was asked about. */
+    override fun autofill(value: AutofillValue) {
+        if (fillCfg == 0 || !value.isText || Host.imeCfg != fillCfg || !Host.imeShown) return
+        val multi = (fillCfg and 65536) != 0
+        val text = value.textValue.toString().filter { it >= ' ' || (multi && it == '\n') }
+        if (text.isEmpty() || text.toByteArray(Charsets.UTF_8).size >= 512) return
+        Host.nativeReplace(text, fillCfg)
     }
 
     private fun pen(event: MotionEvent, i: Int): Int {

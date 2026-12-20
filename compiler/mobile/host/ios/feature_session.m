@@ -32,6 +32,9 @@ static NSMutableDictionary *session_now;
 static NSMutableArray *session_targets;
 static NSString *session_artwork;
 static int session_state;
+static double session_at;
+static double session_rate;
+static double session_stamp;
 static id session_route;
 
 static void session_give(int command, double seconds)
@@ -132,8 +135,16 @@ static void session_close(void)
     [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
 }
 
+/* The system moves the shown time on from the last value it got, so each new value is the position now. */
 static void session_show(void)
 {
+    if (session_now != nil) {
+        double at = session_at;
+        if (session_state == 1) {
+            at += (CACurrentMediaTime() - session_stamp) * session_rate;
+        }
+        session_now[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(at);
+    }
     [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = session_state != 0 ? session_now : nil;
 }
 
@@ -229,7 +240,9 @@ int salam_host_session_playback(int state, double position, double rate)
             return;
         }
         session_state = state;
-        session_now[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(position);
+        session_at = position;
+        session_rate = rate;
+        session_stamp = CACurrentMediaTime();
         session_now[MPNowPlayingInfoPropertyPlaybackRate] = @(state == 1 ? rate : 0);
         session_show();
     });

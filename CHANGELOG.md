@@ -137,6 +137,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Page output can run under a strict Content-Security-Policy. `csp = "strict"` in the `[web]` table of `salam.toml` writes event handlers as `data-salam-on-*` attributes and runs them from one delegated listener in the page script, so the HTML has no inline `onclick` or other handler attribute and `script-src 'self'` is enough for scripts. The default output is unchanged. Part of #5935.
 - The std index lists the upload spooling names.
 
 - A plain HTML form can post to a server function in a page project without JavaScript: `POST /_salam/form/<Name>` takes the urlencoded fields as the `str` and `str?` arguments, answers 303 to the path the function returns (or back to the referring page), lists the problems reported with the new `ssr.FormError(field, message)` in a 422 page, and refuses a request from another site with 403. Part of #5936.

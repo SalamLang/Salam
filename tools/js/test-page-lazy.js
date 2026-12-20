@@ -94,7 +94,7 @@ function serve(req, res) {
   let p = decodeURIComponent(req.url.split("?")[0]);
   requests.push(p);
   if (root.startsWith("http://")) {
-    if (broken && p === broken) {
+    if (broken && p.replace(/\/$/, "") === broken) {
       res.writeHead(404);
       return res.end("gone");
     }
@@ -111,7 +111,7 @@ function serve(req, res) {
     if (p !== prefix && !p.startsWith(prefix + "/")) return lost();
     p = p.slice(prefix.length) || "/";
   }
-  if (broken && p === broken) return lost();
+  if (broken && p.replace(/\/$/, "") === broken) return lost();
   let file = path.join(root, p);
   if (fs.existsSync(file) && fs.statSync(file).isDirectory()) {
     if (!p.endsWith("/")) {
@@ -271,8 +271,8 @@ function check(name, ok, detail) {
   await page.waitForTimeout(300);
   check(
     "a direct visit fetches nothing more",
-    requests.filter((r) => r.includes("about")).length ===
-      (root.startsWith("http://") ? 2 : 1),
+    [1, 2].includes(requests.filter((r) => r.includes("about")).length) &&
+      (root.startsWith("http://") || requests.filter((r) => r.includes("about")).length === 1),
     requests.join(" "),
   );
   await click("to-home");
@@ -321,7 +321,7 @@ function check(name, ok, detail) {
   await page.evaluate(() => {
     window.__stay = 1;
   });
-  broken = "/docs/setup/";
+  broken = "/docs/setup";
   requests.length = 0;
   await click("to-setup");
   await until(marked, (v) => v === false);

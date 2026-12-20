@@ -1,0 +1,123 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+import audio.midi
+import device.midiport
+import env
+import filepath
+import fs
+import gui.device
+import mem
+import os
+import str
+
+extern:
+    func mkfifo(path: str, mode: u32): int
+    func open(path: str, flags: int, ...): int
+    func write(fd: int, from: void*, count: usize): size
+    func close(fd: int): int
+end
+
+mut root := ""
+
+func card(n: int, name: str, sides: str):
+    at := str.FromInt(n)
+    _a := os.MkdirAll(root + "/proc/asound/card" + at)
+    _b := fs.WriteBytes(root + "/proc/asound/card" + at + "/midi0", name + "\n\n" + sides)
+    node := root + "/dev/snd/midiC" + at + "D0"
+    if sides.StartsWith("Input"):
+        _c := mkfifo(node, 384 as u32)
+    else:
+        _d := fs.WriteBytes(node, "")
+    end
+end
+
+func play(n: int, hex: int[], count: int):
+    fd := open(root + "/dev/snd/midiC" + str.FromInt(n) + "D0", 0x801)
+    cell := mem.AllocateZeroed(count as u64) as u8*
+    repeat count in i:
+        cell[i] = hex[i] as u8
+    end
+    _sent := write(fd, cell as void*, count as usize)
+    mem.Free(cell as void*)
+    _closed := close(fd)
+end
+
+func raw(list: int[]): bool:
+    mut bytes := Vector {} as Vector<u8>
+    each x in list:
+        bytes.Push(x as u8)
+    end
+    ret midiport.SendBytes("out:C2D0", bytes)
+end
+
+func ports():
+    each p in midiport.Ports():
+        println "port", p.id, p.name, p.receives
+    end
+end
+
+func main:
+    root = filepath.Join(os.TempDir(), "salam_midi_test")
+    _old := os.RemoveAll(root)
+    _a := os.MkdirAll(root + "/dev/snd")
+    _b := env.Set("SALAM_MIDI", root)
+    card(1, "Test Keys", "Input 0\n  Rx bytes     : 0\n")
+    card(2, "Test Synth", "Output 0\n  Tx bytes     : 0\n")
+    _outside := fs.WriteBytes(root + "/secret", "")
+
+    midiport.OnPorts((): println "ports changed" end)
+    midiport.OnMessage((m: midiport.Message):
+        println "message", m.port, m.event.status, m.event.channel, m.event.data1, m.event.data2, m.data.Len(), m.time > 0.0
+    end)
+    println "supported", midiport.IsSupported()
+    println "ask", midiport.RequestAccess(false), midiport.AccessStatus() == midiport.AccessState.Ready, device.WatchInterval()
+    _first := midiport.Update()
+    ports()
+
+    println "open", midiport.Open("in:C1D0"), midiport.Open("in:C1D0"), midiport.Open("out:C2D0"), midiport.IsOpen("in:C1D0")
+    println "refused", midiport.Open("in:C9D0"), midiport.Open("out:/../../secret"), midiport.Open("out:"), midiport.Open("C1D0")
+
+    play(1, [0x90, 60, 64, 62, 65, 0xf8, 0xf0, 1, 2], 9)
+    println "update", midiport.Update()
+    play(1, [3, 0xf7, 0x80, 60], 4)
+    println "update", midiport.Update()
+    play(1, [0], 1)
+    println "ready", device.WatchReady()
+    device.Notify()
+    println "quiet", midiport.Update()
+
+    println "send", midiport.Send("out:C2D0", midi.Event { status = midi.NoteOn, channel = 2, data1 = 60, data2 = 100 })
+    mut whole := Vector {} as Vector<u8>
+    each x in [0xf0, 1, 2, 0xf7]:
+        whole.Push(x as u8)
+    end
+    println "send", midiport.SendBytes("out:C2D0", whole), midiport.SendBytes("in:C1D0", whole), midiport.SendBytes("out:C9D0", whole)
+    println "broken", raw([0x90, 60]), raw([60, 64]), raw([0x90, 60, 64, 62, 65]), raw([0xf0, 1, 2]), raw([0xf0, 1, 0x90, 0xf7]), raw([0xf7]), raw([0xf4])
+    println "several", raw([0xc1, 5, 0xf8, 0xf0, 3, 0xfe, 0xf7])
+    print "sent"
+    each x in fs.ReadAllBytes(root + "/dev/snd/midiC2D0"):
+        print "", x as int
+    end
+    println ""
+
+    card(3, "Second Keys", "Input 0\n")
+    println "plugged", midiport.Update()
+    ports()
+    midiport.Close("in:C1D0")
+    println "closed", midiport.IsOpen("in:C1D0"), midiport.Update()
+    midiport.EndAccess()
+    println "ended", midiport.AccessStatus() == midiport.AccessState.Idle, midiport.Ports().Len(), midiport.IsOpen("out:C2D0"), device.WatchInterval()
+    _end := os.RemoveAll(root)
+end

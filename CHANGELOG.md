@@ -23,6 +23,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
   - `device.mediasession` (media keys and "now playing") on the web and Linux, `device.system` (sleep, power source, heat, displays, drives) on Linux, Windows and macOS.
   - `device.launcher` on the web: an installed page takes what other apps share (text, links and files, set with `share_target` and `share_files` in `salam.toml`), learns which icon shortcut opened it, and sets the number on its icon.
 - `gui.device` works on Windows, Linux and macOS desktops (notifications, secure storage, battery, keep awake, dark mode and more) and does more in the browser (secure storage, identity check, contacts). New calls: `WatchLocation` and `WatchHeading` for continuous location and compass, and `PlayPattern` and `PlayEffect` for haptics.
+- `gui.device` picks photos on Linux through the desktop portal: `PickPhoto` opens a file chooser for pictures and keeps a copy in the app cache folder.
 - `gui.device` finds the location on Linux through GeoClue: `RequestLocation`, `WatchLocation` and the `Location` permission work there now.
 - `video` and `audio` elements play in native pages on Android, iOS and Linux, and a native canvas can show live video frames.
 - WebRTC building blocks in pure Salam: `net.webrtc.stun`, `sdp`, `rtp`, `srtp`, `sctp` and `channel` (data channels), and DTLS 1.2 in `tls`. They have not been tried against a browser yet.
@@ -120,6 +121,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The dev page no longer shows "The dev server stopped. Waiting for it to come back." while the server is up: the reload stream is held open for a while before it answers, so the browser reported it as down. The page now asks the server before it shows the message. Part of #6015.
 - A route file whose `pub component` has no content (a page you have only just created) no longer stops the build with a false E060 "the if branch is empty" in `main.salam`; the route shows an empty page.
 - The on demand route browser test allows the cached trailing slash redirect, so the UI gate passes again.
 

@@ -1,0 +1,577 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package midiport
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    import gui.device
+    import mem
+    import str
+    import time
+
+    link dynamic "user32"
+end
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    extern:
+        func GetModuleHandleW(name: void*): void*
+        func RegisterClassExW(cls: void*): u16
+        func CreateWindowExW(
+            ex_style: u32,
+            class_name: void*,
+            window_name: void*,
+            style: u32,
+            x: int,
+            y: int,
+            width: int,
+            height: int,
+            parent: void*,
+            menu: void*,
+            instance: void*,
+            param: void*
+        ): void*
+        func DestroyWindow(hwnd: void*): int
+        func DefWindowProcW(hwnd: void*, msg: u32, wparam: usize, lparam: size): size
+        func PeekMessageW(msg: void*, hwnd: void*, filter_min: u32, filter_max: u32, remove: u32): int
+        func DispatchMessageW(msg: void*): size
+        func LoadLibraryA(name: str): void*
+        func GetProcAddress(module: void*, name: str): void*
+        func VirtualAlloc(addr: void*, bytes: void*, kind: u32, protect: u32): void*
+        func VirtualProtect(addr: void*, bytes: void*, protect: u32, old: void*): int
+        func WideCharToMultiByte(
+            code_page: u32, flags: u32, wide: void*, wide_len: i32, out: void*, out_len: i32, def: void*, used: void*
+        ): i32
+    end
+
+    const _MM_BUFFERS := 4
+    const _MM_BUFFER := 4096
+
+    mut _mm_lib := null as void*
+    mut _mm_tried := false
+    mut _mm_hwnd := null as void*
+    mut _mm_class := false
+    mut _mm_msg := null as void*
+    mut _mm_watch := 0
+    mut _mm_flags := 0
+    mut _mm_next := 0 as i64
+    mut _mm_rows := ""
+    mut _mm_files := Vector {} as Vector<_MmFile>
+    mut _mm_ready := Vector {} as Vector<Message>
+
+    struct _MmClass:
+        pub size: u32 = 0 as u32
+        pub style: u32 = 0 as u32
+        pub proc: void* = null
+        pub class_extra: i32 = 0
+        pub window_extra: i32 = 0
+        pub instance: void* = null
+        pub icon: void* = null
+        pub cursor: void* = null
+        pub background: void* = null
+        pub menu_name: void* = null
+        pub class_name: void* = null
+        pub icon_small: void* = null
+    end
+
+    struct _MmHeader:
+        pub data: void* = null
+        pub room: u32 = 0 as u32
+        pub used: u32 = 0 as u32
+        pub user: void* = null
+        pub flags: u32 = 0 as u32
+        pub next: void* = null
+        pub reserved: void* = null
+        pub offset: u32 = 0 as u32
+        pub more0: void* = null
+        pub more1: void* = null
+        pub more2: void* = null
+        pub more3: void* = null
+        pub more4: void* = null
+        pub more5: void* = null
+        pub more6: void* = null
+        pub more7: void* = null
+    end
+
+    struct _MmFile:
+        pub id: str = ""
+        pub handle: void* = null
+        pub incoming: bool = false
+        pub closing: bool = false
+        pub parser: Parser = Parser {}
+        pub headers: Vector<void*> = Vector {}
+    end
+
+    export:
+        func salam_midi_w32_proc(hwnd: void*, msg: u32, wparam: usize, lparam: size): size:
+            ret _mm_message(hwnd, msg, wparam, lparam)
+        end
+    end
+
+    if SALAM_ARCH_X86:
+        func _mm_thunk(fn: void*, words: int): void*:
+            page := VirtualAlloc(null, (4096 as i64) as void*, 0x3000 as u32, 4 as u32)
+            if page == null:
+                ret fn
+            end
+            code := page as u8*
+            size_bytes := words * 4
+            mut at := 0
+            repeat words:
+                code[at] = 0xFF as u8
+                code[at + 1] = 0x74 as u8
+                code[at + 2] = 0x24 as u8
+                code[at + 3] = size_bytes as u8
+                at += 4
+            end
+            addr := fn as i64
+            code[at] = 0xB8 as u8
+            repeat 4 in i:
+                code[at + 1 + i] = ((addr >> (i * 8)) & (0xFF as i64)) as u8
+            end
+            code[at + 5] = 0xFF as u8
+            code[at + 6] = 0xD0 as u8
+            code[at + 7] = 0x83 as u8
+            code[at + 8] = 0xC4 as u8
+            code[at + 9] = size_bytes as u8
+            code[at + 10] = 0xC2 as u8
+            code[at + 11] = size_bytes as u8
+            code[at + 12] = 0 as u8
+            old := mem.Allocate(8 as u64)
+            _done := VirtualProtect(page, (4096 as i64) as void*, 0x20 as u32, old)
+            mem.Free(old)
+            ret page
+        end
+    else:
+        func _mm_thunk(fn: void*, _words: int): void*:
+            ret fn
+        end
+    end
+
+    func _mm(name: str): void*:
+        if not _mm_tried:
+            _mm_tried = true
+            _mm_lib = LoadLibraryA("winmm.dll")
+        end
+        ret _mm_lib == null ? null as void* : GetProcAddress(_mm_lib, name)
+    end
+
+    func _mm_count(name: str): int:
+        p := _mm(name)
+        if p == null:
+            ret 0
+        end
+        f := p as extern stdcall func () u32
+        ret f() as int
+    end
+
+    func _mm_two(name: str, handle: void*): bool:
+        p := _mm(name)
+        if p == null:
+            ret false
+        end
+        f := p as extern stdcall func (void*) u32
+        ret f(handle) == (0 as u32)
+    end
+
+    func _mm_header(name: str, handle: void*, header: void*): bool:
+        p := _mm(name)
+        if p == null:
+            ret false
+        end
+        f := p as extern stdcall func (void*, void*, u32) u32
+        ret f(handle, header, size(_MmHeader) as u32) == (0 as u32)
+    end
+
+    func _mm_wide(text: str): void*:
+        buf := mem.AllocateZeroed(((text.Len() + 1) * 2) as u64) as u16*
+        raw := text as u8*
+        repeat text.Len() in i:
+            buf[i] = raw[i] as u16
+        end
+        ret buf as void*
+    end
+
+    func _mm_name(incoming: bool, index: int): str:
+        p := _mm(incoming ? "midiInGetDevCapsW" : "midiOutGetDevCapsW")
+        if p == null:
+            ret ""
+        end
+        f := p as extern stdcall func (void*, void*, u32) u32
+        caps := mem.AllocateZeroed(96 as u64)
+        mut out := ""
+        if f(index as i64 as void*, caps, incoming ? 76 as u32 : 84 as u32) == (0 as u32):
+            text := mem.AllocateZeroed(128 as u64)
+            wide := ((caps as i64) + (8 as i64)) as void*
+            _n := WideCharToMultiByte(65001 as u32, 0 as u32, wide, -1 as i32, text, 127 as i32, null, null)
+            out = str.Clone(text as str)
+            mem.Free(text)
+        end
+        mem.Free(caps)
+        ret out
+    end
+
+    func _mm_id(incoming: bool, index: int): str:
+        name := _mm_name(incoming, index)
+        mut same := 0
+        repeat index in i:
+            if _mm_name(incoming, i) == name:
+                same++
+            end
+        end
+        ret (incoming ? "in:" : "out:") + name + (same > 0 ? "#" + str.FromInt(same + 1) : "")
+    end
+
+    func _mm_scan(): str:
+        mut out := ""
+        repeat 2 in side:
+            incoming := side == 0
+            repeat _mm_count(incoming ? "midiInGetNumDevs" : "midiOutGetNumDevs") in i:
+                out += (out.Len() > 0 ? "\x1e" : "") + _mm_id(incoming, i) + "\x1f" + _mm_name(incoming, i) +
+                    "\x1f" + (incoming ? "1" : "0")
+            end
+        end
+        ret out
+    end
+
+    func _mm_index(id: str): int:
+        incoming := id.StartsWith("in:")
+        repeat _mm_count(incoming ? "midiInGetNumDevs" : "midiOutGetNumDevs") in i:
+            if _mm_id(incoming, i) == id:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _mm_find(id: str): int:
+        repeat _mm_files.Len() in i:
+            if _mm_files[i].id == id:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func _mm_hear(i: int, bytes: u8*, count: int):
+        mut f := _mm_files.Get(i)
+        now := (time.MonoMicros() as f64) / 1000000.0
+        repeat count in k:
+            _feed(f.parser, bytes[k] as int, f.id, now, _mm_ready)
+        end
+        _mm_files.Set(i, f)
+        if _mm_ready.Len() > 0:
+            _mm_flags |= 1
+        end
+    end
+
+    func _mm_message(hwnd: void*, msg: u32, wparam: usize, lparam: size): size:
+        m := msg as int
+        if m != 0x3c3 and m != 0x3cc and m != 0x3c4 and m != 0x3c6:
+            ret DefWindowProcW(hwnd, msg, wparam, lparam)
+        end
+        repeat _mm_files.Len() in i:
+            if _mm_files[i].handle == wparam as void* and not _mm_files[i].closing:
+                if m == 0x3c3 or m == 0x3cc:
+                    word := lparam as i64
+                    cell := mem.AllocateZeroed(4 as u64) as u8*
+                    repeat 3 in k:
+                        cell[k] = ((word >> (k * 8)) & (255 as i64)) as u8
+                    end
+                    lead := cell[0] as int
+                    _mm_hear(i, cell, lead >= 0x80 ? 1 + _length(lead) : 0)
+                    mem.Free(cell as void*)
+                else:
+                    each h in _mm_files[i].headers:
+                        if h == lparam as void*:
+                            head := h as _MmHeader*
+                            if m == 0x3c4:
+                                _mm_hear(i, head[0].data as u8*, head[0].used as int)
+                            end
+                            head[0].used = 0 as u32
+                            _again := _mm_header("midiInAddBuffer", _mm_files[i].handle, h)
+                        end
+                    end
+                end
+                break
+            end
+        end
+        ret 0
+    end
+
+    func _mm_drain():
+        if _mm_hwnd == null:
+            ret
+        end
+        repeat 4096:
+            if PeekMessageW(_mm_msg, _mm_hwnd, 0x3c1 as u32, 0x3cc as u32, 1 as u32) == 0:
+                break
+            end
+            _r := DispatchMessageW(_mm_msg)
+        end
+    end
+
+    func _mm_free(header: void*):
+        mem.Free((header as _MmHeader*)[0].data)
+        mem.Free(header)
+    end
+
+    func _mm_sweep(i: int):
+        mut f := _mm_files.Get(i)
+        mut k := f.headers.Len() - 1
+        until k >= 0:
+            if ((f.headers[k] as _MmHeader*)[0].flags & (1 as u32)) != (0 as u32):
+                _u := _mm_header("midiOutUnprepareHeader", f.handle, f.headers[k])
+                _mm_free(f.headers[k])
+                f.headers.RemoveAt(k)
+            end
+            k--
+        end
+        _mm_files.Set(i, f)
+    end
+
+    func _mm_drop(i: int):
+        mut f := _mm_files.Get(i)
+        f.closing = true
+        _mm_files.Set(i, f)
+        if f.incoming:
+            _s := _mm_two("midiInStop", f.handle)
+        end
+        _r := _mm_two(f.incoming ? "midiInReset" : "midiOutReset", f.handle)
+        _mm_drain()
+        each h in f.headers:
+            _u := _mm_header(f.incoming ? "midiInUnprepareHeader" : "midiOutUnprepareHeader", f.handle, h)
+            _mm_free(h)
+        end
+        _c := _mm_two(f.incoming ? "midiInClose" : "midiOutClose", f.handle)
+        _mm_drain()
+        _mm_files.RemoveAt(i)
+    end
+
+    func _mm_rescan():
+        now := time.MonoMillis()
+        if now < _mm_next:
+            ret
+        end
+        _mm_next = now + (1000 as i64)
+        rows := _mm_scan()
+        if rows == _mm_rows:
+            ret
+        end
+        _mm_rows = rows
+        _mm_flags |= 2
+        mut i := _mm_files.Len() - 1
+        until i >= 0:
+            if _mm_index(_mm_files[i].id) < 0:
+                _mm_drop(i)
+            end
+            i--
+        end
+    end
+
+    func _pump():
+        _mm_drain()
+        repeat _mm_files.Len() in i:
+            if not _mm_files[i].incoming:
+                _mm_sweep(i)
+            end
+        end
+        _mm_rescan()
+    end
+
+    func _mm_window(): bool:
+        if _mm_hwnd != null:
+            ret true
+        end
+        instance := GetModuleHandleW(null)
+        name := _mm_wide("SalamMidiWindow")
+        if not _mm_class:
+            cls := mem.AllocateZeroed(size(_MmClass) as u64) as _MmClass*
+            cls[0].size = size(_MmClass) as u32
+            cls[0].proc = _mm_thunk(&salam_midi_w32_proc, 4)
+            cls[0].instance = instance
+            cls[0].class_name = name
+            _mm_class = (RegisterClassExW(cls as void*) as int) != 0
+            mem.Free(cls as void*)
+            _mm_msg = mem.AllocateZeroed(64 as u64)
+        end
+        _mm_hwnd = CreateWindowExW(
+            0 as u32, name, name, 0 as u32, 0, 0, 0, 0, (-3 as i64) as void*, null, instance, null
+        )
+        ret _mm_hwnd != null
+    end
+
+    func _os_supported(): bool:
+        ret _mm("midiInOpen") != null
+    end
+
+    func _os_request(_long: bool): int:
+        if _mm_watch != 0:
+            ret 2
+        end
+        if not _os_supported() or not _mm_window():
+            ret 4
+        end
+        _mm_rows = ""
+        _mm_next = 0 as i64
+        _mm_rescan()
+        _mm_watch = device.Watch(4, ():
+            _pump()
+            ret _mm_flags != 0
+        end)
+        ret 2
+    end
+
+    func _os_state(): int:
+        ret _mm_watch != 0 ? 2 : 0
+    end
+
+    func _os_end():
+        if _mm_watch != 0:
+            device.Unwatch(_mm_watch)
+            _mm_watch = 0
+        end
+        until _mm_files.Len() > 0:
+            _mm_drop(_mm_files.Len() - 1)
+        end
+        _mm_ready.Clear()
+        _mm_flags = 0
+        if _mm_hwnd != null:
+            _d := DestroyWindow(_mm_hwnd)
+            _mm_hwnd = null
+        end
+    end
+
+    func _os_poll(): int:
+        _pump()
+        flags := _mm_flags
+        _mm_flags = 0
+        ret flags
+    end
+
+    func _os_ports(): str:
+        ret _mm_rows
+    end
+
+    func _os_is_open(id: str): bool:
+        ret _mm_find(id) >= 0
+    end
+
+    func _mm_begin(f &: _MmFile): bool:
+        repeat _MM_BUFFERS:
+            head := mem.AllocateZeroed(size(_MmHeader) as u64) as _MmHeader*
+            head[0].data = mem.AllocateZeroed(_MM_BUFFER as u64)
+            head[0].room = _MM_BUFFER as u32
+            f.headers.Push(head as void*)
+            if not _mm_header("midiInPrepareHeader", f.handle, head as void*) or
+                not _mm_header("midiInAddBuffer", f.handle, head as void*):
+                ret false
+            end
+        end
+        ret _mm_two("midiInStart", f.handle)
+    end
+
+    func _os_open(id: str): bool:
+        if _mm_find(id) >= 0:
+            ret true
+        end
+        index := _mm_index(id)
+        incoming := id.StartsWith("in:")
+        p := _mm(incoming ? "midiInOpen" : "midiOutOpen")
+        if index < 0 or p == null or _mm_hwnd == null:
+            ret false
+        end
+        cell := mem.AllocateZeroed(8 as u64) as void**
+        f := p as extern stdcall func (void*, u32, void*, void*, u32) u32
+        hwnd := incoming ? _mm_hwnd : null as void*
+        ok := f(cell as void*, index as u32, hwnd, null, incoming ? 0x10000 as u32 : 0 as u32) == (0 as u32)
+        mut file := _MmFile { id = str.Clone(id), handle = cell[0], incoming = incoming }
+        mem.Free(cell as void*)
+        if not ok:
+            ret false
+        end
+        fine := not incoming or _mm_begin(file)
+        _mm_files.Push(file)
+        if not fine:
+            _mm_drop(_mm_files.Len() - 1)
+        end
+        ret fine
+    end
+
+    func _os_close(id: str):
+        i := _mm_find(id)
+        if i >= 0:
+            _mm_drop(i)
+        end
+    end
+
+    func _os_take(): Vector<Message>:
+        mut out := Vector {} as Vector<Message>
+        each m in _mm_ready:
+            out.Push(m)
+        end
+        _mm_ready.Clear()
+        ret out
+    end
+
+    func _mm_say(i: int, m: Message): bool:
+        if m.event.status != SystemExclusive:
+            p := _mm("midiOutShortMsg")
+            if p == null:
+                ret false
+            end
+            bytes := Encode(m.event)
+            mut word := 0
+            each k, x in bytes:
+                word |= (x as int) << (k * 8)
+            end
+            f := p as extern stdcall func (void*, u32) u32
+            ret f(_mm_files[i].handle, word as u32) == (0 as u32)
+        end
+        mut file := _mm_files.Get(i)
+        head := mem.AllocateZeroed(size(_MmHeader) as u64) as _MmHeader*
+        raw := mem.AllocateZeroed(m.data.Len() as u64) as u8*
+        each k, x in m.data:
+            raw[k] = x
+        end
+        head[0].data = raw as void*
+        head[0].room = m.data.Len() as u32
+        head[0].used = m.data.Len() as u32
+        if not _mm_header("midiOutPrepareHeader", file.handle, head as void*):
+            _mm_free(head as void*)
+            ret false
+        end
+        if not _mm_header("midiOutLongMsg", file.handle, head as void*):
+            _u := _mm_header("midiOutUnprepareHeader", file.handle, head as void*)
+            _mm_free(head as void*)
+            ret false
+        end
+        file.headers.Push(head as void*)
+        _mm_files.Set(i, file)
+        ret true
+    end
+
+    func _os_send(id: str, bytes: Vector<u8>): bool:
+        i := _mm_find(id)
+        if i < 0 or _mm_files[i].incoming:
+            ret false
+        end
+        mut parser := Parser {}
+        list := Decode(parser, bytes, 0.0)
+        mut ok := list.Len() > 0
+        each m in list:
+            ok = _mm_say(i, m) and ok
+        end
+        ret ok
+    end
+end

@@ -171,8 +171,11 @@ can loosen one line of the preset. A per route override and dropping `Server` co
 `salam build --platform=web --ssr` writes the script and the style sheet as `index.<hash>.js` and
 `index.<hash>.css`, where the hash is ten hex digits of the file content, and the page shell points at them.
 The server gives a file with a hash in the name a year of caching (`immutable`), so a rebuild with changed
-code is a new address and nothing stale is served. Files of `public/` keep their names. Lazy chunks
-(`index.r1.js`) and the static, single file and `spa` builds keep their fixed names.
+code is a new address and nothing stale is served. Files of `public/` keep their names. The static, single file and
+`spa` builds keep `index.js` and `index.css`. The lazy chunks of a split build (`--minify` with many route pages)
+are named `index.r1.<hash>.js`, where the hash is the one the chunk registers itself with (eight hex digits, at
+least one a digit), and the loader requests that name, so every chunk is cached for a year by the page server and
+a changed chunk is a new address.
 
 ## sitemap.xml and robots.txt
 

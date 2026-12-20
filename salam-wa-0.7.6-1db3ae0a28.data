@@ -132601,6 +132601,7 @@ mut _raw_watched := false
 mut _raw_wait := 0
 mut _raw_buf := null as u8*
 mut _raw_files := Vector {} as Vector<_File>
+mut _raw_dead := Vector {} as Vector<str>
 struct _File:
 pub id: str = ""
 pub path: str = ""
@@ -132655,11 +132656,21 @@ end
 end
 ret out
 end
+func _listed_now(id: str): bool:
+ret ("\x1e" + _raw_ports).Includes("\x1e" + id + "\x1f")
+end
 func _refresh():
 now := _scan()
 if now != _raw_ports:
 _raw_ports = now
 _raw_flags |= 2
+mut i := _raw_files.Len() - 1
+until i >= 0:
+if not _listed_now(_raw_files[i].id):
+_drop(i)
+end
+i--
+end
 end
 end
 func _hotplug():
@@ -132708,6 +132719,13 @@ func _drop(i: int):
 close(_raw_files[i].fd)
 mut f := _raw_files.Get(i)
 f.rest.Free()
+f.parser._data.Free()
+each m in f.ready:
+mut gone := m
+gone.data.Free()
+end
+f.ready.Free()
+_raw_dead.Push(f.id)
 _raw_files.Set(i, f)
 _raw_files.RemoveAt(i)
 _raw_flags |= 2
@@ -132798,6 +132816,7 @@ _raw_wait = 0
 _raw_ports = ""
 _raw_root = env.Get("SALAM_MIDI")
 _refresh()
+_raw_flags |= 2
 _raw_watch = device.Watch(
 4, ():
 _pump()
@@ -132825,6 +132844,7 @@ end
 _raw_flags = 0
 end
 func _os_poll(): int:
+_raw_dead.FreeAll()
 if _raw_notify < 0:
 ret 0
 end
@@ -132840,7 +132860,7 @@ func _os_open(id: str): bool:
 if _find(id) >= 0:
 ret true
 end
-if not ("\x1e" + _raw_ports).Includes("\x1e" + id + "\x1f"):
+if not _listed_now(id):
 ret false
 end
 incoming := id.StartsWith("in:")
@@ -132944,6 +132964,7 @@ mut _cm_cell := null as u8*
 mut _cm_tick := 0.0
 mut _cm_watch := 0
 mut _cm_flags := 0
+mut _cm_gap := false
 mut _cm_next := 0 as i64
 mut _cm_tags := 0
 mut _cm_rows := ""
@@ -132970,12 +132991,12 @@ count := (packet[8] as int) | ((packet[9] as int) << 8)
 mut at := 0
 until at < count:
 n := count - at > _PIECE ? _PIECE : count - at
-head[0] = (tag << 16) | (n as i64)
+head[0] = (tag << 16) | (n as i64) | (_cm_gap ? 0x8000 as i64 : 0 as i64)
 head[1] = (packet as i64*)[0]
 repeat n in k:
 _cm_cell[_HEAD + k] = packet[10 + at + k]
 end
-_w := write(_cm_write, _cm_cell as void*, (_HEAD + n) as usize)
+_cm_gap = (write(_cm_write, _cm_cell as void*, (_HEAD + n) as usize) as int) != _HEAD + n
 at += n
 end
 p += (10 + count) as i64
@@ -132990,7 +133011,7 @@ end
 func _cm_title(item: u32): str:
 key := _cm_name("displayName")
 cell := mem.AllocateZeroed(8 as u64) as void**
-mut out := "MIDI"
+mut out := ""
 if MIDIObjectGetStringProperty(item, key, cell as void*) == 0 and cell[0] != null:
 text := mem.AllocateZeroed(512 as u64) as u8*
 if (CFStringGetCString(cell[0], text as void*, 511 as size, _UTF8 as u32) as int) != 0:
@@ -133008,7 +133029,7 @@ CFRelease(cell[0])
 end
 mem.Free(cell as void*)
 CFRelease(key)
-ret out
+ret out.Len() > 0 ? out : str.Clone("MIDI")
 end
 func _cm_uid(item: u32): int:
 key := _cm_name("uniqueID")
@@ -133031,7 +133052,9 @@ repeat 2 in side:
 incoming := side == 0
 repeat _cm_total(incoming) in i:
 item := _cm_item(incoming, i)
-out += (out.Len() > 0 ? "\x1e" : "") + (incoming ? "in:" : "out:") + str.FromInt(_cm_uid(item)) + "\x1f" + _cm_title(item) + "\x1f" + (incoming ? "1" : "0")
+title := _cm_title(item)
+out += (out.Len() > 0 ? "\x1e" : "") + (incoming ? "in:" : "out:") + str.FromInt(_cm_uid(item)) + "\x1f" + title + "\x1f" + (incoming ? "1" : "0")
+mem.Free(title as void*)
 end
 end
 ret out
@@ -133076,12 +133099,23 @@ if _cm_ready.Len() > 0:
 _cm_flags |= 1
 end
 end
+func _cm_forget_partial():
+repeat _cm_files.Len() in i:
+mut f := _cm_files.Get(i)
+f.parser._data.Free()
+f.parser = Parser {}
+_cm_files.Set(i, f)
+end
+end
 func _cm_drain():
 cell := mem.AllocateZeroed((_HEAD + _PIECE) as u64) as u8*
 until (read(_cm_read, cell as void*, _HEAD as usize) as int) == _HEAD:
 word := (cell as i64*)[0]
-n := (word & (0xffff as i64)) as int
+n := (word & (0x7fff as i64)) as int
 got := read(_cm_read, ((cell as i64) + (_HEAD as i64)) as void*, n as usize) as int
+if (word & (0x8000 as i64)) != (0 as i64):
+_cm_forget_partial()
+end
 if got == n:
 _cm_give((word >> 16) as int, ((cell as i64) + (_HEAD as i64)) as u8*, n, (cell as u64*)[1])
 end
@@ -133239,24 +133273,39 @@ end
 _cm_ready.Clear()
 ret out
 end
-func _os_send(id: str, bytes: Vector<u8>): bool:
-i := _cm_find(id)
-if i < 0 or _cm_files[i].incoming:
-ret false
-end
-list := mem.AllocateZeroed(1088 as u64) as u8*
-mut at := 0
-mut ok := true
-until ok and at < bytes.Len():
-n := bytes.Len() - at > 1024 ? 1024 : bytes.Len() - at
+func _cm_packet(list: u8*, item: u32, bytes: Vector<u8>, at: int, n: int): bool:
 (list as u32*)[0] = 1 as u32
 list[12] = (n & 255) as u8
 list[13] = (n >> 8) as u8
 repeat n in k:
 list[14 + k] = bytes[at + k]
 end
-ok = MIDISend(_cm_out, _cm_files[i].item, list as void*) == 0
+ret MIDISend(_cm_out, item, list as void*) == 0
+end
+func _os_send(id: str, bytes: Vector<u8>): bool:
+i := _cm_find(id)
+if i < 0 or _cm_files[i].incoming:
+ret false
+end
+list := mem.AllocateZeroed(1088 as u64) as u8*
+item := _cm_files[i].item
+mut at := 0
+mut ok := true
+until ok and at < bytes.Len():
+mut stop := _msg_end(bytes, at)
+if (bytes[at] as int) == 0xf0:
+until ok and at < stop:
+n := stop - at > 1024 ? 1024 : stop - at
+ok = _cm_packet(list, item, bytes, at, n)
 at += n
+end
+else:
+until stop < bytes.Len() and (bytes[stop] as int) != 0xf0 and _msg_end(bytes, stop) - at <= 1024:
+stop = _msg_end(bytes, stop)
+end
+ok = _cm_packet(list, item, bytes, at, stop - at)
+at = stop
+end
 end
 mem.Free(list as void*)
 ret ok
@@ -133290,6 +133339,11 @@ pub const Clock := 248
 mut _listening := false
 mut _session := 0
 mut _asked := false
+mut _failed := false
+mut _local := 0
+mut _wake := 0
+mut _sending := false
+mut _shut := Vector {} as Vector<str>
 mut _opened := Vector {} as Vector<str>
 mut _on_message := Vector {} as Vector<func (Message)>
 mut _on_ports := Vector {} as Vector<func ()>
@@ -133337,13 +133391,16 @@ pub data: Vector<u8> = Vector {}
 @fa "زمان"
 pub time: f64 = 0.0
 end
-func _wanted(id: str): bool:
-each one in _opened:
+func _listed(list: Vector<str>, id: str): bool:
+each one in list:
 if one == id:
 ret true
 end
 end
 ret false
+end
+func _wanted(id: str): bool:
+ret _listed(_opened, id)
 end
 func _forget(id: str):
 mut i := _opened.Len() - 1
@@ -133355,27 +133412,50 @@ end
 i--
 end
 end
+func _quiet():
+_local = 0
+if _wake != 0:
+device.Unwatch(_wake)
+_wake = 0
+end
+end
+func _poke():
+_local |= 2
+if _wake == 0:
+_wake = device.Watch(
+50, ():
+ret _local != 0
+end
+)
+end
+end
 func _sync(): bool:
 if not _asked:
 ret false
 end
 mine := _session
-flags := _os_poll()
+flags := _os_poll() | _local
+_quiet()
 if flags == 0:
 ret false
 end
 if (flags & 1) != 0:
 got := _os_take()
 defer got.Free()
+_sending = true
 each m in got:
 if _session != mine:
+_sending = false
+_shut.FreeAll()
 ret true
 end
-if _wanted(m.port) and _on_message.Len() > 0:
+if _wanted(m.port) and not _listed(_shut, m.port) and _on_message.Len() > 0:
 hook := _on_message.Get(0)
 hook(m)
 end
 end
+_sending = false
+_shut.FreeAll()
 end
 if (flags & 2) != 0 and _session == mine and _on_ports.Len() > 0:
 hook := _on_ports.Get(0)
@@ -133409,7 +133489,8 @@ if not _asked:
 _session++
 end
 _asked = true
-if _os_request(exclusive) == 4:
+_failed = _os_request(exclusive) == 4
+if _failed:
 _asked = false
 ret false
 end
@@ -133418,6 +133499,9 @@ end
 @en "AccessStatus"
 @fa "وضعیت دسترسی"
 pub func AccessStatus(): AccessState:
+if _failed:
+ret AccessState.Failed
+end
 ret match _os_state():
 1: AccessState.Waiting end
 2: AccessState.Ready end
@@ -133429,6 +133513,8 @@ end
 @en "EndAccess"
 @fa "رها کردن دسترسی"
 pub func EndAccess():
+_failed = false
+_quiet()
 if _asked:
 _asked = false
 _session++
@@ -133462,11 +133548,18 @@ end
 @en "Open"
 @fa "گشودن"
 pub func Open(id: str): bool:
-if not _asked or id.Len() == 0 or not _os_open(id):
+if not _asked or id.Len() == 0:
+ret false
+end
+was := _os_is_open(id)
+if not _os_open(id):
 ret false
 end
 if not _wanted(id):
 _opened.Push(str.Clone(id))
+end
+if not was:
+_poke()
 end
 ret true
 end
@@ -133476,6 +133569,10 @@ pub func Close(id: str):
 if _wanted(id):
 _forget(id)
 _os_close(id)
+_poke()
+if _sending:
+_shut.Push(str.Clone(id))
+end
 end
 end
 @en "IsOpen"
@@ -133557,6 +133654,8 @@ func salam_host_midi_take(): str
 func salam_host_midi_send(id: str, bytes: u8*, count: int): int
 end
 mut _host_on := false
+mut _host_failed := false
+mut _host_kept := Vector {} as Vector<str>
 mut _host_ids := Vector {} as Vector<str>
 mut _host_parsers := Vector {} as Vector<Parser>
 func _host_parser(id: str): int:
@@ -133569,6 +133668,26 @@ _host_ids.Push(str.Clone(id))
 _host_parsers.Push(Parser {})
 ret _host_ids.Len() - 1
 end
+func _host_reset(id: str):
+at := _host_parser(id)
+mut old := _host_parsers.Get(at)
+old._data.Free()
+_host_parsers.Set(at, Parser {})
+end
+func _host_pending(): Vector<str>:
+mut out := _host_kept
+_host_kept = Vector {} as Vector<str>
+fresh := str.Clone(salam_host_midi_take())
+if fresh.Len() > 0:
+more := fresh.Split("\x1e")
+each record in more:
+out.Push(record)
+end
+more.Free()
+end
+mem.Free(fresh as void*)
+ret out
+end
 func _nibble(c: int): int:
 ret c >= 97 ? c - 87 : c - 48
 end
@@ -133577,38 +133696,65 @@ ret salam_host_midi_supported() != 0
 end
 func _os_request(_long: bool): int:
 if not _host_on:
+_host_failed = false
 _host_on = salam_host_midi_start() != 0
 end
 ret _host_on ? 2 : 4
 end
 func _os_state(): int:
-ret _host_on ? 2 : 0
+ret _host_failed ? 4 : _host_on ? 2 : 0
 end
 func _os_end():
 _host_on = false
+_host_failed = false
+_host_kept.FreeAll()
 _host_ids.Clear()
 _host_parsers.Clear()
 _ok := salam_host_midi_stop()
 end
 func _os_poll(): int:
-ret salam_host_midi_poll()
+flags := salam_host_midi_poll()
+if (flags & 4) != 0:
+_host_on = false
+_host_failed = true
+ret (flags & 3) | 2
+end
+ret flags
 end
 func _os_ports(): str:
 ret str.Clone(salam_host_midi_ports())
 end
 func _os_open(id: str): bool:
-ret salam_host_midi_open(id) != 0
+was := salam_host_midi_is_open(id) != 0
+if salam_host_midi_open(id) == 0:
+ret false
+end
+if not was:
+_host_reset(id)
+end
+ret true
 end
 func _os_close(id: str):
 _ok := salam_host_midi_close(id)
-_host_parsers.Set(_host_parser(id), Parser {})
+_host_reset(id)
+all := _host_pending()
+mut keep := Vector {} as Vector<str>
+each record in all:
+if record.StartsWith(id + "\x1f"):
+mem.Free(record as void*)
+else:
+keep.Push(record)
+end
+end
+all.Free()
+_host_kept = keep
 end
 func _os_is_open(id: str): bool:
 ret salam_host_midi_is_open(id) != 0
 end
 func _os_take(): Vector<Message>:
 mut out := Vector {} as Vector<Message>
-records := str.Clone(salam_host_midi_take()).Split("\x1e")
+records := _host_pending()
 defer records.FreeAll()
 each record in records:
 f := record.Split("\x1f")
@@ -133722,6 +133868,21 @@ end
 end
 end
 ret bytes.Len() > 0
+end
+func _msg_end(bytes: Vector<u8>, at: int): int:
+s := bytes[at] as int
+if s == 0xf0:
+mut e := at + 1
+until e < bytes.Len() and (bytes[e] as int) != 0xf7:
+e++
+end
+ret e < bytes.Len() ? e + 1 : bytes.Len()
+end
+if s >= 0xf8:
+ret at + 1
+end
+e := at + 1 + _length(s)
+ret e < bytes.Len() ? e : bytes.Len()
 end
 func _short(port: str, time: f64, status: int, a: int, b: int): Message:
 mut e := midi.Event { status = status, data1 = a, data2 = b }
@@ -133864,7 +134025,8 @@ repeat dom.CountOf(list) as int in i:
 port := dom.ItemAt(list, i as i64)
 if dom.GetStr(port, "state") != "disconnected":
 name := salam_js_is_nullish(dom.GetProp(port, "name")) ? "MIDI" : dom.GetStr(port, "name")
-out += (out.Len() > 0 ? "\x1e" : "") + (incoming ? "in:" : "out:") + dom.GetStr(port, "id") + "\x1f" + name + "\x1f" + (incoming ? "1" : "0")
+plain := str.Replace(str.Replace(name, "\x1e", " "), "\x1f", " ")
+out += (out.Len() > 0 ? "\x1e" : "") + (incoming ? "in:" : "out:") + dom.GetStr(port, "id") + "\x1f" + plain + "\x1f" + (incoming ? "1" : "0")
 end
 end
 ret out
@@ -134027,6 +134189,9 @@ func LoadLibraryA(name: str): void*
 func GetProcAddress(module: void*, name: str): void*
 func VirtualAlloc(addr: void*, bytes: void*, kind: u32, protect: u32): void*
 func VirtualProtect(addr: void*, bytes: void*, protect: u32, old: void*): int
+func VirtualFree(addr: void*, bytes: void*, kind: u32): int
+func GetMessageTime(): i32
+func GetTickCount(): u32
 func WideCharToMultiByte(
 code_page: u32,
 flags: u32,
@@ -134087,6 +134252,8 @@ struct _MmFile:
 pub id: str = ""
 pub handle: void* = null
 pub incoming: bool = false
+pub index: int = -1
+pub peers: int = 0
 pub closing: bool = false
 pub parser: Parser = Parser {}
 pub headers: Vector<void*> = Vector {}
@@ -134100,7 +134267,7 @@ if SALAM_ARCH_X86:
 func _mm_thunk(fn: void*, words: int): void*:
 page := VirtualAlloc(null, (4096 as i64) as void*, 0x3000 as u32, 4 as u32)
 if page == null:
-ret fn
+ret null
 end
 code := page as u8*
 size_bytes := words * 4
@@ -134126,8 +134293,12 @@ code[at + 10] = 0xC2 as u8
 code[at + 11] = size_bytes as u8
 code[at + 12] = 0 as u8
 old := mem.Allocate(8 as u64)
-_done := VirtualProtect(page, (4096 as i64) as void*, 0x20 as u32, old)
+done := VirtualProtect(page, (4096 as i64) as void*, 0x20 as u32, old)
 mem.Free(old)
+if done == 0:
+_f := VirtualFree(page, null, 0x8000 as u32)
+ret null
+end
 ret page
 end
 else:
@@ -134177,7 +134348,7 @@ end
 func _mm_name(incoming: bool, index: int): str:
 p := _mm(incoming ? "midiInGetDevCapsW" : "midiOutGetDevCapsW")
 if p == null:
-ret ""
+ret str.Clone("")
 end
 f := p as extern stdcall func (void*, void*, u32) u32
 caps := mem.AllocateZeroed(96 as u64)
@@ -134190,32 +134361,55 @@ out = str.Clone(text as str)
 mem.Free(text)
 end
 mem.Free(caps)
+ret out.Len() > 0 ? out : str.Clone("")
+end
+func _mm_names(incoming: bool): Vector<str>:
+mut out := Vector {} as Vector<str>
+repeat _mm_count(incoming ? "midiInGetNumDevs" : "midiOutGetNumDevs") in i:
+out.Push(_mm_name(incoming, i))
+end
 ret out
 end
-func _mm_id(incoming: bool, index: int): str:
-name := _mm_name(incoming, index)
+func _mm_same(names: Vector<str>, index: int, upto: int): int:
 mut same := 0
-repeat index in i:
-if _mm_name(incoming, i) == name:
+repeat upto in i:
+if names[i] == names[index]:
 same++
 end
 end
-ret (incoming ? "in:" : "out:") + name + (same > 0 ? "#" + str.FromInt(same + 1) : "")
+ret same
+end
+func _mm_id(incoming: bool, names: Vector<str>, index: int): str:
+same := _mm_same(names, index, index)
+safe := str.Replace(names[index], "#", "##")
+out := (incoming ? "in:" : "out:") + safe + (same > 0 ? "#" + str.FromInt(same + 1) : "")
+mem.Free(safe as void*)
+ret out
 end
 func _mm_scan(): str:
 mut out := ""
 repeat 2 in side:
 incoming := side == 0
-repeat _mm_count(incoming ? "midiInGetNumDevs" : "midiOutGetNumDevs") in i:
-out += (out.Len() > 0 ? "\x1e" : "") + _mm_id(incoming, i) + "\x1f" + _mm_name(incoming, i) + "\x1f" + (incoming ? "1" : "0")
+names := _mm_names(incoming)
+repeat names.Len() in i:
+id := _mm_id(incoming, names, i)
+out += (out.Len() > 0 ? "\x1e" : "") + id + "\x1f" + names[i] + "\x1f" + (incoming ? "1" : "0")
+mem.Free(id as void*)
 end
+names.FreeAll()
 end
 ret out
 end
-func _mm_index(id: str): int:
+func _mm_where(id: str, peers &: int): int:
 incoming := id.StartsWith("in:")
-repeat _mm_count(incoming ? "midiInGetNumDevs" : "midiOutGetNumDevs") in i:
-if _mm_id(incoming, i) == id:
+names := _mm_names(incoming)
+defer names.FreeAll()
+repeat names.Len() in i:
+one := _mm_id(incoming, names, i)
+hit := one == id
+mem.Free(one as void*)
+if hit:
+peers = _mm_same(names, i, names.Len())
 ret i
 end
 end
@@ -134229,9 +134423,14 @@ end
 end
 ret -1
 end
+func _mm_arrival(): f64:
+ago := (GetTickCount() - (GetMessageTime() as u32)) as int
+now := (time.MonoMicros() as f64) / 1000000.0
+ret ago >= 0 and ago < 60000 ? now - (ago as f64) / 1000.0 : now
+end
 func _mm_hear(i: int, bytes: u8*, count: int):
 mut f := _mm_files.Get(i)
-now := (time.MonoMicros() as f64) / 1000000.0
+now := _mm_arrival()
 repeat count in k:
 _feed(f.parser, bytes[k] as int, f.id, now, _mm_ready)
 end
@@ -134332,7 +134531,13 @@ _mm_rows = rows
 _mm_flags |= 2
 mut i := _mm_files.Len() - 1
 until i >= 0:
-if _mm_index(_mm_files[i].id) < 0:
+mut peers := 0
+at := _mm_where(_mm_files[i].id, peers)
+if at >= 0 and peers == 1 and _mm_files[i].peers == 1:
+mut f := _mm_files.Get(i)
+f.index = at
+_mm_files.Set(i, f)
+else at < 0 or at != _mm_files[i].index or peers != _mm_files[i].peers:
 _mm_drop(i)
 end
 i--
@@ -134354,18 +134559,39 @@ end
 instance := GetModuleHandleW(null)
 name := _mm_wide("SalamMidiWindow")
 if not _mm_class:
+proc := _mm_thunk(&salam_midi_w32_proc, 4)
+if proc == null:
+mem.Free(name)
+ret false
+end
 cls := mem.AllocateZeroed(size(_MmClass) as u64) as _MmClass*
 cls[0].size = size(_MmClass) as u32
-cls[0].proc = _mm_thunk(&salam_midi_w32_proc, 4)
+cls[0].proc = proc
 cls[0].instance = instance
 cls[0].class_name = name
 _mm_class = (RegisterClassExW(cls as void*) as int) != 0
 mem.Free(cls as void*)
+if _mm_msg == null:
 _mm_msg = mem.AllocateZeroed(64 as u64)
 end
+end
+if _mm_class:
 _mm_hwnd = CreateWindowExW(
-0 as u32, name, name, 0 as u32, 0, 0, 0, 0, (-3 as i64) as void*, null, instance, null
+0 as u32,
+name,
+name,
+0 as u32,
+0,
+0,
+0,
+0,
+(-3 as i64) as void*,
+null,
+instance,
+null
 )
+end
+mem.Free(name)
 ret _mm_hwnd != null
 end
 func _os_supported(): bool:
@@ -134381,6 +134607,7 @@ end
 _mm_rows = ""
 _mm_next = 0 as i64
 _mm_rescan()
+_mm_flags |= 2
 _mm_watch = device.Watch(
 4, ():
 _pump()
@@ -134435,7 +134662,8 @@ func _os_open(id: str): bool:
 if _mm_find(id) >= 0:
 ret true
 end
-index := _mm_index(id)
+mut peers := 0
+index := _mm_where(id, peers)
 incoming := id.StartsWith("in:")
 p := _mm(incoming ? "midiInOpen" : "midiOutOpen")
 if index < 0 or p == null or _mm_hwnd == null:
@@ -134445,7 +134673,7 @@ cell := mem.AllocateZeroed(8 as u64) as void**
 f := p as extern stdcall func (void*, u32, void*, void*, u32) u32
 hwnd := incoming ? _mm_hwnd : null as void*
 ok := f(cell as void*, index as u32, hwnd, null, incoming ? 0x10000 as u32 : 0 as u32) == (0 as u32)
-mut file := _MmFile { id = str.Clone(id), handle = cell[0], incoming = incoming }
+mut file := _MmFile { id = str.Clone(id), handle = cell[0], incoming = incoming, index = index, peers = peers }
 mem.Free(cell as void*)
 if not ok:
 ret false
@@ -134471,29 +134699,29 @@ end
 _mm_ready.Clear()
 ret out
 end
-func _mm_say(i: int, m: Message): bool:
-if m.event.status != SystemExclusive:
+func _mm_say(i: int, bytes: Vector<u8>, at: int, stop: int): bool:
+if (bytes[at] as int) != 0xf0:
 p := _mm("midiOutShortMsg")
 if p == null:
 ret false
 end
-bytes := Encode(m.event)
 mut word := 0
-each k, x in bytes:
-word |= (x as int) << (k * 8)
+repeat stop - at in k:
+word |= (bytes[at + k] as int) << (k * 8)
 end
 f := p as extern stdcall func (void*, u32) u32
 ret f(_mm_files[i].handle, word as u32) == (0 as u32)
 end
 mut file := _mm_files.Get(i)
+n := stop - at
 head := mem.AllocateZeroed(size(_MmHeader) as u64) as _MmHeader*
-raw := mem.AllocateZeroed(m.data.Len() as u64) as u8*
-each k, x in m.data:
-raw[k] = x
+raw := mem.AllocateZeroed(n as u64) as u8*
+repeat n in k:
+raw[k] = bytes[at + k]
 end
 head[0].data = raw as void*
-head[0].room = m.data.Len() as u32
-head[0].used = m.data.Len() as u32
+head[0].room = n as u32
+head[0].used = n as u32
 if not _mm_header("midiOutPrepareHeader", file.handle, head as void*):
 _mm_free(head as void*)
 ret false
@@ -134512,11 +134740,12 @@ i := _mm_find(id)
 if i < 0 or _mm_files[i].incoming:
 ret false
 end
-mut parser := Parser {}
-list := Decode(parser, bytes, 0.0)
-mut ok := list.Len() > 0
-each m in list:
-ok = _mm_say(i, m) and ok
+mut ok := true
+mut at := 0
+until ok and at < bytes.Len():
+stop := _msg_end(bytes, at)
+ok = _mm_say(i, bytes, at, stop)
+at = stop
 end
 ret ok
 end

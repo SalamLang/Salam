@@ -22,7 +22,7 @@ single `page:` file next to a `salam.toml`.
 | [share](share/main.salam)             | receiving text, links and pictures from the share sheet, shortcuts of the app icon             | none                                            |
 | [nfc](nfc/main.salam)                 | reading the links and texts of an NFC tag and writing one                                      | NFC, given without a question                   |
 | [keystore](keystore/main.salam)       | a signing key in secure hardware: make, sign, delete, and where it is kept                     | biometric                                       |
-| [transfer](transfer/main.salam)       | a download that goes on in the background and after the app is closed, with pause and cancel   | none                                            |
+| [transfer](transfer/main.salam)       | a download or upload that goes on in the background and after the app is closed, with cancel   | none                                            |
 
 ## Run one
 
@@ -77,7 +77,7 @@ salam build --platform=web main.salam --output=index.html
 | documents   | Picks files and saves by download. Editing a picked picture and the gallery are only there on a phone.           |
 | nfc         | Works in Chrome on Android. Elsewhere it shows "This device has no NFC."                                         |
 | keystore    | Makes software keys, kept in the browser. "Make a key in hardware" says that there is no such hardware.          |
-| transfer    | Builds, and says that this system does not keep downloads going in the background.                               |
+| transfer    | Builds, and says that this system does not keep downloads or uploads going in the background.                    |
 | vault       | Does not build. A page has no keychain and no fingerprint prompt of its own.                                     |
 | contacts    | Does not build. A page cannot read the contact list.                                                             |
 | bluetooth   | Does not build. A page cannot scan for Bluetooth devices.                                                        |

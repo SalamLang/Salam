@@ -101678,6 +101678,7 @@ import str
 @fa "جدول مهاجرت"
 pub const MIGRATION_TABLE := "schema_migrations"
 mut _migration_error := ""
+mut _migration_warning := ""
 @en "Migration"
 @fa "مهاجرت"
 pub struct Migration:
@@ -101840,15 +101841,129 @@ mem.Free(statements.Get(i) as void*)
 end
 statements.Free()
 end
+func _StartedTable(m: Migrator): str:
+ret m.table + "_started"
+end
+func _FirstWordAt(sql: str): int:
+n := len(sql)
+mut i := 0
+until i < n:
+c := sql[i]
+if _IsSpace(c):
+i++
+else c == '-' and i + 1 < n and sql[i + 1] == '-':
+i = _SkipLine(sql, i)
+else c == '#':
+i = _SkipLine(sql, i)
+else c == '/' and i + 1 < n and sql[i + 1] == '*':
+i = _SkipBlock(sql, i)
+else:
+ret i
+end
+end
+ret -1
+end
+func _IsSchemaStmt(sql: str): bool:
+at := _FirstWordAt(sql)
+if at < 0:
+ret false
+end
+e := _WordEnd(sql, at)
+ret _WordIs(sql, at, e, "create") or _WordIs(sql, at, e, "alter") or _WordIs(sql, at, e, "drop") or _WordIs(
+sql, at, e, "rename"
+) or _WordIs(sql, at, e, "truncate")
+end
+func _SchemaCount(stmts: Vector<str>, upto: int): int:
+mut n := 0
+repeat upto in i:
+if _IsSchemaStmt(stmts.Get(i)):
+n++
+end
+end
+ret n
+end
+func _Warn(text: str):
+if _migration_warning != "":
+_migration_warning += "\n"
+end
+_migration_warning += text
+end
+func _Blocked(m: Migrator, c: dyn Connection): bool:
+if c.Kind() != MYSQL:
+ret false
+end
+v := StartedVersion(m, c)
+if v > 0:
+_migration_error = "migration " + conv.FormatInt(v as i64) + " was started and did not finish; its first statements may be applied. Check the database by hand, then delete its row from " + _StartedTable(m) + " or call ClearStarted(" + conv.FormatInt(
+v as i64
+) + ")"
+ret true
+end
+ret false
+end
+func _RunGuarded(m: Migrator, c: dyn Connection, step: Migration, stmts: Vector<str>, steps: int): bool:
+if c.Kind() != MYSQL:
+mut failed := -1
+ret _RunTxAt(c, stmts, failed)
+end
+if _Blocked(m, c):
+ret false
+end
+schema := _SchemaCount(stmts, steps)
+if schema > 1:
+_Warn(
+"migration " + conv.FormatInt(step.version as i64) + " " + step.name + " has " + conv.FormatInt(
+schema as i64
+) + " CREATE, ALTER or DROP statements; MySQL and MariaDB cannot roll them back, so keep one per file"
+)
+end
+st := _StartedTable(m)
+marker := c.Exec(
+"INSERT INTO " + st + " (version, name, started_at) VALUES (" + conv.FormatInt(step.version as i64) + ", " + c.Quote(
+step.name
+) + ", CURRENT_TIMESTAMP)"
+)
+if marker != 0:
+_migration_error = c.Error()
+ret false
+end
+mut run := Vector {} as Vector<str>
+defer run.Free()
+repeat steps in i:
+run.Push(stmts.Get(i))
+end
+run.Push("DELETE FROM " + st + " WHERE version = " + conv.FormatInt(step.version as i64))
+run.Push(stmts.Get(steps))
+mut failed := -1
+ok := _RunTxAt(c, run, failed)
+if ok:
+ret true
+end
+msg := str.Clone(_migration_error)
+defer mem.Free(msg as void*)
+done := failed > 0 ? _SchemaCount(stmts, failed < steps ? failed : steps) : 0
+if done > 0:
+_migration_error = msg + "; " + conv.FormatInt(failed as i64) + " earlier statement(s) were already applied and cannot be rolled back, so migration " + conv.FormatInt(
+step.version as i64
+) + " stays marked as started. Check the database by hand, then delete its row from " + _StartedTable(m) + " or call ClearStarted(" + conv.FormatInt(
+step.version as i64
+) + ")"
+else:
+c.Exec("DELETE FROM " + st + " WHERE version = " + conv.FormatInt(step.version as i64))
+_migration_error = msg
+end
+ret false
+end
 func _ApplyUp(m: Migrator, c: dyn Connection, step: Migration): bool:
 mut stmts := SplitStatementsFor(c.Kind(), step.up)
 defer _FreeStatements(stmts)
+n := stmts.Len()
 stmts.Push(
 "INSERT INTO " + m.table + " (version, name, applied_at) VALUES (" + conv.FormatInt(
 step.version as i64
 ) + ", " + c.Quote(step.name) + ", CURRENT_TIMESTAMP)"
 )
-ret _RunTx(c, stmts)
+ret _RunGuarded(m, c, step, stmts, n)
 end
 func _ApplyDown(m: Migrator, c: dyn Connection, step: Migration): bool:
 if step.down == "":
@@ -101856,10 +101971,12 @@ ret false
 end
 mut stmts := SplitStatementsFor(c.Kind(), step.down)
 defer _FreeStatements(stmts)
+n := stmts.Len()
 stmts.Push("DELETE FROM " + m.table + " WHERE version = " + conv.FormatInt(step.version as i64))
-ret _RunTx(c, stmts)
+ret _RunGuarded(m, c, step, stmts, n)
 end
-func _RunTx(c: dyn Connection, stmts: Vector<str>): bool:
+func _RunTxAt(c: dyn Connection, stmts: Vector<str>, failed &: int): bool:
+failed = -1
 t := c.Begin()
 if not t.Ok():
 _migration_error = c.Error()
@@ -101872,6 +101989,7 @@ if t.Exec(stmts.Get(i)) != 0:
 _migration_error = "statement " + conv.FormatInt((i + 1) as i64) + " failed: " + c.Error() + ": " + stmts.Get(
 i
 )
+failed = i
 t.Rollback()
 _release(t)
 ret false
@@ -102117,10 +102235,37 @@ end
 @en "EnsureTable"
 @fa "ساخت جدول"
 pub func EnsureTable(m: Migrator, c: dyn Connection): int:
-ret c.Exec(
+rc := c.Exec(
 "CREATE TABLE IF NOT EXISTS " + m.table + " (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)"
 )
+if rc == 0 and c.Kind() == MYSQL:
+ret c.Exec(
+"CREATE TABLE IF NOT EXISTS " + _StartedTable(m) + " (version INTEGER PRIMARY KEY, name VARCHAR(255) NOT NULL, started_at VARCHAR(40) NOT NULL)"
+)
 end
+ret rc
+end
+@en "StartedVersion"
+@fa "نسخه شروع شده"
+pub func StartedVersion(m: Migrator, c: dyn Connection): int:
+if c.Kind() != MYSQL:
+ret 0
+end
+EnsureTable(m, c)
+ret QueryInt(c, "SELECT COALESCE(MIN(version), 0) FROM " + _StartedTable(m))
+end
+@en "ClearStarted"
+@fa "پاک کردن شروع شده"
+pub func ClearStarted(m: Migrator, c: dyn Connection, version: int): bool:
+if c.Kind() != MYSQL:
+ret false
+end
+EnsureTable(m, c)
+ret c.Exec("DELETE FROM " + _StartedTable(m) + " WHERE version = " + conv.FormatInt(version as i64)) == 0
+end
+@en "MigrationWarning"
+@fa "هشدار مهاجرت"
+pub func MigrationWarning(): str: ret str.Clone(_migration_warning) end
 @en "SchemaVersion"
 @fa "نسخه طرح‌واره"
 pub func SchemaVersion(m: Migrator, c: dyn Connection): int:
@@ -102155,6 +102300,7 @@ end
 @fa "مهاجرت به بالا"
 pub func MigrateUp(m: Migrator, c: dyn Connection): int:
 _migration_error = ""
+_migration_warning = ""
 EnsureTable(m, c)
 if not _Lock(m, c):
 ret 0
@@ -102184,6 +102330,7 @@ end
 @fa "مهاجرت به"
 pub func MigrateTo(m: Migrator, c: dyn Connection, target: int): int:
 _migration_error = ""
+_migration_warning = ""
 EnsureTable(m, c)
 if not _Lock(m, c):
 ret 0
@@ -467025,6 +467172,9 @@ pub hide_tokens: bool = false
 @en "access_log"
 @fa "گزارش‌دسترسی"
 pub access_log: bool = false
+@en "drop_tokens"
+@fa "حذف‌توکن"
+pub drop_tokens: bool = false
 end
 func _srv_init():
 if _srv_routers.Len() > 0:
@@ -467042,7 +467192,7 @@ _srv_hcl.Push("")
 _srv_hxp.Push("")
 end
 end
-func _srv_claim(r: router.Router, hide: bool, log: bool): int:
+func _srv_claim(r: router.Router, hide: bool, drop: bool, log: bool): int:
 sync.Lock(_srv_mu)
 _srv_init()
 mut slot := _srv_count
@@ -467057,11 +467207,18 @@ end
 _srv_routers.Set(slot, r)
 _srv_hide.Set(slot, hide)
 _srv_log.Set(slot, log)
+if drop:
+_srv_shdr.Set(slot, "")
+_srv_hka.Set(slot, "\r\nConnection: keep-alive")
+_srv_hcl.Set(slot, "\r\nConnection: close")
+_srv_hxp.Set(slot, "\r\n")
+else:
 shdr := _server_header(hide)
 _srv_shdr.Set(slot, shdr)
 _srv_hka.Set(slot, "\r\nConnection: keep-alive\r\nServer: ".Concat(shdr))
 _srv_hcl.Set(slot, "\r\nConnection: close\r\nServer: ".Concat(shdr))
 _srv_hxp.Set(slot, "\r\nX-Powered-By: ".Concat(shdr).Concat("\r\n"))
+end
 sync.Unlock(_srv_mu)
 ret slot
 end
@@ -468077,13 +468234,16 @@ str.BufAppendInt(hb, sz)
 str.BufAppend(hb, "\r\nContent-Type: ")
 str.BufAppend(hb, ct)
 if keep:
-str.BufAppend(hb, "\r\nConnection: keep-alive\r\nServer: ")
+str.BufAppend(hb, "\r\nConnection: keep-alive")
 else:
-str.BufAppend(hb, "\r\nConnection: close\r\nServer: ")
+str.BufAppend(hb, "\r\nConnection: close")
 end
+if server_hdr.Len() > 0:
+str.BufAppend(hb, "\r\nServer: ")
 str.BufAppend(hb, server_hdr)
 str.BufAppend(hb, "\r\nX-Powered-By: ")
 str.BufAppend(hb, server_hdr)
+end
 str.BufAppend(hb, "\r\n\r\n")
 hdr := str.BufStr(hb)
 str.BufFree(hb)
@@ -468622,8 +468782,8 @@ else:
 ret
 end
 end
-func _edge_serve(r: router.Router, hide: bool, log: bool):
-slot := _srv_claim(r, hide, log)
+func _edge_serve(r: router.Router, hide: bool, drop: bool, log: bool):
+slot := _srv_claim(r, hide, drop, log)
 if slot < 0: ret end
 req := _edge_read_request()
 ctx := salam_ctx_new(-1)
@@ -472157,6 +472317,11 @@ end
 pub func HideTokens(s &: Server):
 s.hide_tokens = true
 end
+@en "DropTokens"
+@fa "حذف توکن"
+pub func DropTokens(s &: Server):
+s.drop_tokens = true
+end
 @en "SetHost"
 @fa "تنظیم میزبان"
 pub func SetHost(s &: Server, host: str):
@@ -472171,13 +472336,13 @@ end
 @fa "اجرا"
 pub func Run(s: Server):
 if SALAM_OS_WASM:
-_edge_serve(s.router, s.hide_tokens, s.access_log)
+_edge_serve(s.router, s.hide_tokens, s.drop_tokens, s.access_log)
 else:
 lfd := _bind(s)
 if lfd < 0:
 ret
 end
-slot := _srv_claim(s.router, s.hide_tokens, s.access_log)
+slot := _srv_claim(s.router, s.hide_tokens, s.drop_tokens, s.access_log)
 if slot < 0:
 rawsock.Close(rawsock.FromFd(lfd))
 ret
@@ -472189,14 +472354,14 @@ end
 @fa "اجرا در پس زمینه"
 pub func RunBackground(s: Server): bool:
 if SALAM_OS_WASM:
-_edge_serve(s.router, s.hide_tokens, s.access_log)
+_edge_serve(s.router, s.hide_tokens, s.drop_tokens, s.access_log)
 ret true
 else:
 lfd := _bind(s)
 if lfd < 0:
 ret false
 end
-slot := _srv_claim(s.router, s.hide_tokens, s.access_log)
+slot := _srv_claim(s.router, s.hide_tokens, s.drop_tokens, s.access_log)
 if slot < 0:
 rawsock.Close(rawsock.FromFd(lfd))
 ret false
@@ -472208,14 +472373,14 @@ end
 @fa "اجرا در پس زمینه با درگاه"
 pub func RunBackgroundPort(s: Server): int:
 if SALAM_OS_WASM:
-_edge_serve(s.router, s.hide_tokens, s.access_log)
+_edge_serve(s.router, s.hide_tokens, s.drop_tokens, s.access_log)
 ret s.port
 else:
 lfd := _bind(s)
 if lfd < 0:
 ret 0
 end
-slot := _srv_claim(s.router, s.hide_tokens, s.access_log)
+slot := _srv_claim(s.router, s.hide_tokens, s.drop_tokens, s.access_log)
 if slot < 0:
 rawsock.Close(rawsock.FromFd(lfd))
 ret 0
@@ -472244,7 +472409,7 @@ lfd := _bind(s)
 if lfd < 0:
 ret 0
 end
-slot := _srv_claim(s.router, s.hide_tokens, s.access_log)
+slot := _srv_claim(s.router, s.hide_tokens, s.drop_tokens, s.access_log)
 if slot < 0:
 rawsock.Close(rawsock.FromFd(lfd))
 ret 0
@@ -472266,13 +472431,13 @@ end
 @fa "اجرای امن"
 pub func RunTLS(s: Server, cert_file: str, key_file: str):
 if SALAM_OS_WASM:
-_edge_serve(s.router, s.hide_tokens, s.access_log)
+_edge_serve(s.router, s.hide_tokens, s.drop_tokens, s.access_log)
 else:
 lfd := _bind(s)
 if lfd < 0:
 ret
 end
-slot := _srv_claim(s.router, s.hide_tokens, s.access_log)
+slot := _srv_claim(s.router, s.hide_tokens, s.drop_tokens, s.access_log)
 if slot < 0:
 rawsock.Close(rawsock.FromFd(lfd))
 ret
@@ -472290,8 +472455,11 @@ end
 package session
 import net.http
 import crypto
+import encoding
 import time
 import sync
+import conv
+import db
 @en "DefaultCookieName"
 @fa "نام پیش فرض کوکی"
 pub const DefaultCookieName := "salam_sid"
@@ -472301,11 +472469,13 @@ pub const DefaultMaxAge := 86400
 const _csrf_key := "_csrf_token"
 mut _sessions := HashMap {} as HashMap<str, Session>
 mut _mu := sync.Mutex {}
+mut _rmw := sync.Mutex {}
 mut _cookie_name := "salam_sid"
 mut _max_age := 86400
 mut _secure := false
 mut _same_site := "Lax"
 mut _gc_hits := 0
+mut _stores := Vector {} as Vector<dyn Store>
 @en "SessionData"
 @fa "داده نشست"
 pub struct SessionData:
@@ -472331,6 +472501,143 @@ pub last_seen: i64 = 0
 @en "max_age"
 @fa "بیشترین عمر"
 pub max_age: int = 0
+end
+@en "Store"
+@fa "انبار"
+pub interface Store:
+@en "Load"
+@fa "بارگذاری"
+func Load(id: str): Session
+@en "Save"
+@fa "ذخیره"
+func Save(s: Session)
+@en "Delete"
+@fa "حذف"
+func Delete(id: str)
+@en "Touch"
+@fa "لمس"
+func Touch(id: str, now: i64)
+@en "Cleanup"
+@fa "پاکسازی"
+func Cleanup(now: i64): int
+end
+@en "MemoryStore"
+@fa "انبار حافظه"
+pub struct MemoryStore:
+@en "label"
+@fa "برچسب"
+pub label: str = "memory"
+@en "Load"
+@fa "بارگذاری"
+pub func Load(id: str): Session: ret _mem_load(id) end
+@en "Save"
+@fa "ذخیره"
+pub func Save(s: Session): _mem_put(s.id, s) end
+@en "Delete"
+@fa "حذف"
+pub func Delete(id: str): _mem_delete(id) end
+@en "Touch"
+@fa "لمس"
+pub func Touch(id: str, now: i64): _mem_touch(id, now) end
+@en "Cleanup"
+@fa "پاکسازی"
+pub func Cleanup(now: i64): int: ret _mem_cleanup(now) end
+end
+@en "SqlStore"
+@fa "انبار اس کیو ال"
+pub struct SqlStore:
+@en "conn"
+@fa "اتصال"
+pub conn: dyn db.Connection
+@en "table"
+@fa "جدول"
+pub table: str = "salam_sessions"
+@en "lock"
+@fa "قفل"
+pub lock: sync.Mutex = sync.Mutex {}
+@en "CreateTable"
+@fa "ساخت جدول"
+pub func CreateTable(): bool:
+sync.Lock(this.lock)
+ok := this.conn.Exec(SqlStoreSchema(this.table)) == 0
+sync.Unlock(this.lock)
+ret ok
+end
+@en "Load"
+@fa "بارگذاری"
+pub func Load(id: str): Session:
+mut s := Session {}
+sync.Lock(this.lock)
+r := this.conn.Query(
+"SELECT id, data, created_at, last_seen, max_age FROM " + this.table + " WHERE id = " + this.conn.Quote(id)
+)
+if r.Ok():
+if r.Next():
+s.id = r.Text(0)
+s.data = SessionData { items = _decode_items(r.Text(1)) }
+s.created_at = r.Int64(2)
+s.last_seen = r.Int64(3)
+s.max_age = r.Int(4)
+end
+end
+db.FreeRows(r)
+sync.Unlock(this.lock)
+ret s
+end
+@en "Save"
+@fa "ذخیره"
+pub func Save(s: Session):
+data := this.conn.Quote(_encode_items(s.data.items))
+sync.Lock(this.lock)
+rc := this.conn.Exec(
+"UPDATE " + this.table + " SET data = " + data + ", created_at = " + conv.FormatInt(
+s.created_at
+) + ", last_seen = " + conv.FormatInt(
+s.last_seen
+) + ", max_age = " + conv.FormatInt(
+s.max_age as i64
+) + " WHERE id = " + this.conn.Quote(s.id)
+)
+if rc != 0 or this.conn.Changes() == 0:
+this.conn.Exec(
+"INSERT INTO " + this.table + " (id, data, created_at, last_seen, max_age) VALUES (" + this.conn.Quote(
+s.id
+) + ", " + data + ", " + conv.FormatInt(
+s.created_at
+) + ", " + conv.FormatInt(s.last_seen) + ", " + conv.FormatInt(
+s.max_age as i64
+) + ")"
+)
+end
+sync.Unlock(this.lock)
+end
+@en "Delete"
+@fa "حذف"
+pub func Delete(id: str):
+sync.Lock(this.lock)
+this.conn.Exec("DELETE FROM " + this.table + " WHERE id = " + this.conn.Quote(id))
+sync.Unlock(this.lock)
+end
+@en "Touch"
+@fa "لمس"
+pub func Touch(id: str, now: i64):
+sync.Lock(this.lock)
+this.conn.Exec(
+"UPDATE " + this.table + " SET last_seen = " + conv.FormatInt(now) + " WHERE id = " + this.conn.Quote(id)
+)
+sync.Unlock(this.lock)
+end
+@en "Cleanup"
+@fa "پاکسازی"
+pub func Cleanup(now: i64): int:
+sync.Lock(this.lock)
+this.conn.Exec(
+"DELETE FROM " + this.table + " WHERE max_age > 0 AND last_seen + max_age < " + conv.FormatInt(now)
+)
+n := this.conn.Changes() as int
+sync.Unlock(this.lock)
+ret n
+end
 end
 func _gen_id(): str:
 ret crypto.RandomToken(32)
@@ -472362,10 +472669,11 @@ end
 end
 func _ensure_mu():
 if _mu.handle == null:
+_rmw = sync.NewMutex()
 _mu = sync.NewMutex()
 end
 end
-func _store_put(id: str, s: Session):
+func _mem_put(id: str, s: Session):
 _ensure_mu()
 sync.Lock(_mu)
 c := _copy_session(s)
@@ -472373,36 +472681,33 @@ _drop_stored(id)
 _sessions.Put(id, c)
 sync.Unlock(_mu)
 end
-func _store_delete(id: str):
+func _mem_delete(id: str):
 _ensure_mu()
 sync.Lock(_mu)
 _drop_stored(id)
 sync.Unlock(_mu)
 end
-func _store_touch(id: str, ok &: bool): Session:
-now := time.Now()
+func _mem_load(id: str): Session:
 _ensure_mu()
 sync.Lock(_mu)
-mut found := _sessions.Has(id)
 mut s := Session {}
-if found:
-s = _sessions.Get(id)
-if _is_expired(s, now):
-_drop_stored(id)
-found = false
-s = Session {}
-else:
-s.last_seen = now
-_sessions.Put(id, s)
-s = _copy_session(s)
-end
+if _sessions.Has(id):
+s = _copy_session(_sessions.Get(id))
 end
 sync.Unlock(_mu)
-ok = found
 ret s
 end
-func _cleanup_expired(): int:
-now := time.Now()
+func _mem_touch(id: str, now: i64):
+_ensure_mu()
+sync.Lock(_mu)
+if _sessions.Has(id):
+mut s := _sessions.Get(id)
+s.last_seen = now
+_sessions.Put(id, s)
+end
+sync.Unlock(_mu)
+end
+func _mem_cleanup(now: i64): int:
 mut dead := Vector {} as Vector<str>
 _ensure_mu()
 sync.Lock(_mu)
@@ -472422,6 +472727,34 @@ n := dead.Len()
 defer dead.Free()
 ret n
 end
+func _active(): dyn Store:
+if _stores.Len() == 0:
+_stores.Push(MemoryStore {})
+end
+ret _stores.Get(0)
+end
+func _store_touch(id: str, ok &: bool): Session:
+st := _active()
+now := time.Now()
+mut s := st.Load(id)
+if s.id == "":
+ok = false
+ret s
+end
+if _is_expired(s, now):
+st.Delete(id)
+s.data.items.Free()
+ok = false
+ret Session {}
+end
+st.Touch(id, now)
+s.last_seen = now
+ok = true
+ret s
+end
+func _cleanup_expired(): int:
+ret _active().Cleanup(time.Now())
+end
 func _maybe_gc():
 _gc_hits++
 if _gc_hits < 100:
@@ -472438,6 +472771,37 @@ c.http_only = true
 c.path = "/"
 ret c
 end
+func _encode_items(items: HashMap<str, str>): str:
+mut out := ""
+it := items.Iter()
+until it.HasNext():
+if out != "":
+out += "&"
+end
+out += encoding.URLEncode(it.Key()) + "=" + encoding.URLEncode(it.Value())
+it.Next()
+end
+ret out
+end
+func _decode_items(text: str): HashMap<str, str>:
+mut out := HashMap {} as HashMap<str, str>
+if text == "":
+ret out
+end
+parts := text.Split("&")
+repeat parts.Len() in i:
+pair := parts.Get(i)
+at := pair.indexOf("=")
+if at > 0:
+out.Put(
+http.UrlDecode(pair.Substr(0, at)),
+http.UrlDecode(pair.Substr(at + 1, pair.Len() - at - 1))
+)
+end
+end
+parts.FreeAll()
+ret out
+end
 @en "Configure"
 @fa "پیکربندی"
 pub func Configure(cookie_name: str, max_age_seconds: int, secure: bool, same_site: str):
@@ -472445,6 +472809,18 @@ _cookie_name = cookie_name
 _max_age = max_age_seconds
 _secure = secure
 _same_site = same_site
+end
+@en "UseStore"
+@fa "استفاده از انبار"
+pub func UseStore(st: dyn Store):
+_stores.Clear()
+_stores.Push(st)
+end
+@en "UseMemoryStore"
+@fa "استفاده از انبار حافظه"
+pub func UseMemoryStore():
+_stores.Clear()
+_stores.Push(MemoryStore {})
 end
 @en "CleanupExpired"
 @fa "پاکسازی منقضی شده ها"
@@ -472460,7 +472836,7 @@ created_at = now,
 last_seen = now,
 max_age = _max_age
 }
-_store_put(s.id, s)
+_active().Save(s)
 ret s
 end
 @en "Get"
@@ -472474,23 +472850,26 @@ ret s
 end
 @en "Save"
 @fa "ذخیره"
-pub func Save(s: Session): _store_put(s.id, s) end
+pub func Save(s: Session): _active().Save(s) end
 @en "Destroy"
 @fa "نابودسازی"
-pub func Destroy(id: str): _store_delete(id) end
+pub func Destroy(id: str): _active().Delete(id) end
 @en "StoreValue"
 @fa "ذخیره مقدار"
 pub func StoreValue(id: str, key: str, value: str): bool:
+st := _active()
 _ensure_mu()
-sync.Lock(_mu)
-found := _sessions.Has(id)
-if found:
-mut s := _sessions.Get(id)
-s.data.items.Put(key, value)
-_sessions.Put(id, s)
+sync.Lock(_rmw)
+mut s := st.Load(id)
+if s.id == "":
+sync.Unlock(_rmw)
+ret false
 end
-sync.Unlock(_mu)
-ret found
+s.data.items.Put(key, value)
+st.Save(s)
+sync.Unlock(_rmw)
+s.data.items.Free()
+ret true
 end
 @en "Value"
 @fa "مقدار"
@@ -472575,6 +472954,43 @@ if token.Len() == 0: ret false end
 want := Value(s, _csrf_key)
 if want.Len() == 0: ret false end
 ret crypto.SecretEquals(want, token)
+end
+@en "SqlStoreSchema"
+@fa "طرح انبار اس کیو ال"
+pub func SqlStoreSchema(table: str): str:
+ret "CREATE TABLE IF NOT EXISTS " + table + " (id VARCHAR(64) PRIMARY KEY, data TEXT NOT NULL, created_at BIGINT NOT NULL, last_seen BIGINT NOT NULL, max_age INTEGER NOT NULL)"
+end
+@en "NewSqlStore"
+@fa "انبار اس کیو ال جدید"
+pub func NewSqlStore(conn: dyn db.Connection, table: str): SqlStore:
+ret SqlStore { conn = conn, table = table, lock = sync.NewMutex() }
+end
+@en "StartLazy"
+@fa "شروع تنبل"
+pub func StartLazy(h: i64): Session:
+sid := http.CookieValue(h, _cookie_name)
+mut ok := false
+mut s := Session {}
+if sid.Len() > 0:
+s = Get(sid, ok)
+end
+if ok:
+http.SetCookie(h, _cookie_for(s.id))
+ret s
+end
+now := time.Now()
+ret Session {
+id = _gen_id(),
+created_at = now,
+last_seen = now,
+max_age = _max_age
+}
+end
+@en "Commit"
+@fa "ثبت نشست"
+pub func Commit(h: i64, s: Session):
+Save(s)
+http.SetCookie(h, _cookie_for(s.id))
 end
 package http
 import net.tcp
@@ -472774,10 +473190,13 @@ str.BufAppend(hb, "HTTP/1.1 200 OK\r\nContent-Length: ")
 str.BufAppendInt(hb, sz)
 str.BufAppend(hb, "\r\nContent-Type: ")
 str.BufAppend(hb, ct)
-str.BufAppend(hb, "\r\nConnection: keep-alive\r\nServer: ")
+str.BufAppend(hb, "\r\nConnection: keep-alive")
+if server_hdr.Len() > 0:
+str.BufAppend(hb, "\r\nServer: ")
 str.BufAppend(hb, server_hdr)
 str.BufAppend(hb, "\r\nX-Powered-By: ")
 str.BufAppend(hb, server_hdr)
+end
 str.BufAppend(hb, "\r\n\r\n")
 head := str.BufStr(hb)
 str.BufFree(hb)
@@ -484952,6 +485371,7 @@ if port_text.Len() > 0: want = conv.ParseIntOr(port_text, 8080) as int end
 mut s := http.NewServer(want)
 http.SetHost(s, host)
 http.HideTokens(s)
+if ssr.TokensDropped(): http.DropTokens(s) end
 http.Use(s, r)
 mut workers := 1
 wtext := env.Get("SALAM_SSR_WORKERS")
@@ -500561,6 +500981,8 @@ mut _ttl := _DEFAULT_TTL
 mut _static_dir := ""
 mut _hdr_names := Vector {} as Vector<str>
 mut _hdr_values := Vector {} as Vector<str>
+mut _hdr_paths := Vector {} as Vector<str>
+mut _tokens_dropped := false
 mut _render_fn := 0 as i64
 mut _static_index := true
 mut _spa_shell := false
@@ -501234,15 +501656,17 @@ http.SetHeader(c, "Cache-Control", "public, max-age=31536000, immutable")
 else:
 http.SetHeader(c, "Cache-Control", "public, max-age=0, must-revalidate")
 end
+_apply_headers(c, path)
 if _etag_matches(http.Header(c, "If-None-Match"), etag):
 http.SetStatus(c, 304)
 http.Text(c, "")
 _free(target)
 ret true
 end
-if str.EndsWith(target, ".woff2") or str.EndsWith(target, ".woff") or str.EndsWith(target, ".ttf"):
+if (str.EndsWith(target, ".woff2") or str.EndsWith(target, ".woff") or str.EndsWith(target, ".ttf")) and not _hdr_off(path, "Access-Control-Allow-Origin"):
 http.SetHeader(c, "Access-Control-Allow-Origin", "*")
 end
+_apply_headers(c, path)
 stamp := http.Own(c, time.FormatHTTPDate(fs.ModTime(target)))
 http.SetHeader(c, "Last-Modified", stamp)
 if not use_gz:
@@ -501296,11 +501720,43 @@ else:
 _ok2 := http.ReverseProxy(c, target, path)
 end
 end
-func _apply_headers(c: i64):
+func _hdr_match(pat: str, path: str): bool:
+if pat == "/*" or pat == "*": ret true end
+if str.EndsWith(pat, "/*"):
+ret str.StartsWith(path, pat.Substr(0, pat.Len() - 1))
+end
+if str.StartsWith(pat, "*"):
+ret str.EndsWith(path, pat.Substr(1, pat.Len() - 1))
+end
+ret pat == path
+end
+func _hdr_off(path: str, name: str): bool:
+mut off := false
 mut i := 0
 until i < _hdr_names.Len():
-http.SetHeader(c, _hdr_names.Get(i), _hdr_values.Get(i))
+pat := _hdr_paths.Get(i)
+if (pat.Len() == 0 or _hdr_match(pat, path)) and str.EqualFold(_hdr_names.Get(i), name):
+off = _hdr_values.Get(i) == "none"
+end
 i++
+end
+ret off
+end
+func _apply_headers(c: i64, path: str):
+mut round := 0
+until round < 2:
+mut i := 0
+until i < _hdr_names.Len():
+pat := _hdr_paths.Get(i)
+is_global := pat.Len() == 0
+if (round == 0) == is_global and (is_global or _hdr_match(pat, path)):
+if _hdr_values.Get(i) != "none":
+http.SetHeader(c, _hdr_names.Get(i), _hdr_values.Get(i))
+end
+end
+i++
+end
+round++
 end
 end
 func _fallback(c: i64):
@@ -501317,7 +501773,7 @@ http.Text(c, "not found")
 ret
 end
 if method == "GET" or method == "HEAD":
-_apply_headers(c)
+_apply_headers(c, path)
 if _serve_static(c): ret end
 if _render_fn != (0 as i64):
 budget := rendergate.Budget()
@@ -501741,24 +502197,42 @@ end
 @fa "تنظیم سرصفحه ها"
 pub func SetHeaders(text: str):
 mut lines := text.Split("\n")
+mut cur := ""
 mut i := 0
 until i < lines.Len():
-line := lines.Get(i).Trim()
+raw := lines.Get(i)
+line := raw.Trim()
+indented := raw.Len() > 0 and (raw.Substr(0, 1) == " " or raw.Substr(0, 1) == "\t")
 at := line.Find(":")
-if line.Len() > 0 and not str.StartsWith(line, "#") and at > 0:
+if line.Len() > 0 and not str.StartsWith(line, "#"):
+if not indented and (str.StartsWith(line, "/") or str.StartsWith(line, "*")) and at < 0:
+cur = str.Clone(line)
+else at > 0:
+if not indented: cur = "" end
 name := line.Substr(0, at).Trim()
 value := line.Substr(at + 1, line.Len() - at - 1).Trim()
 if name.Len() > 0 and value.Len() > 0 and name.Find(" ") < 0:
+if cur.Len() == 0 and value == "none" and (str.EqualFold(name, "Server") or str.EqualFold(name, "X-Powered-By")):
+_tokens_dropped = true
+else:
 _hdr_names.Push(str.Clone(name))
 _hdr_values.Push(str.Clone(value))
+_hdr_paths.Push(str.Clone(cur))
+end
 end
 _free(name)
 _free(value)
+end
 end
 _free(line)
 i++
 end
 _free_all(lines)
+end
+@en "TokensDropped"
+@fa "توکن ها حذف شده"
+pub func TokensDropped(): bool:
+ret _tokens_dropped
 end
 @en "LoadHeaders"
 @fa "بارگذاری سرصفحه ها"

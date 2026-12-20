@@ -34,6 +34,8 @@
 #define run_main_sync salam_ios_main_sync
 #define top_controller salam_ios_top_controller
 void run_main_sync(void (^fn)(void));
+/* feature_transfer.m: iOS woke the app for its background downloads; done must be called once. */
+void salam_host_transfer_events(NSString *identifier, void (^done)(void));
 UIViewController *top_controller(void);
 
 /* The state of a permission as salam_host_perm_state gives it, or -1 when the

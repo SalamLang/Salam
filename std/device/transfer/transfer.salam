@@ -1,0 +1,437 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "transfer"
+@fa "انتقال پس‌زمینه"
+package transfer
+
+import conv
+import gui.device
+import mem
+import str
+
+const _MAX_URL := 4096
+const _MAX_PATH := 512
+const _MAX_HEADERS := 8192
+const _MAX_TITLE := 200
+
+mut _change_hook := (): ret end
+mut _change_set := false
+mut _listening := false
+
+@en "State"
+@fa "وضعیت"
+pub enum State:
+    @en "Unknown"
+    @fa "نامعلوم"
+    Unknown, @en "Queued"
+    @fa "صف شده"
+    Queued, @en "Running"
+    @fa "جاری"
+    Running, @en "Paused"
+    @fa "مکث شده"
+    Paused, @en "WaitingForNetwork"
+    @fa "منتظر شبکه"
+    WaitingForNetwork, @en "Done"
+    @fa "تمام شده"
+    Done, @en "Failed"
+    @fa "ناموفق"
+    Failed, @en "Cancelled"
+    @fa "لغو شده"
+    Cancelled
+end
+
+@en "Options"
+@fa "گزینه‌ها"
+pub struct Options:
+    @en "wifi_only"
+    @fa "فقط وای فای"
+    pub wifi_only: bool = false
+    @en "charging_only"
+    @fa "فقط هنگام شارژ"
+    pub charging_only: bool = false
+    @en "title"
+    @fa "عنوان"
+    pub title: str = ""
+    @en "headers"
+    @fa "سرآیندها"
+    pub headers: str = ""
+end
+
+@en "Transfer"
+@fa "انتقال"
+pub struct Transfer:
+    @en "id"
+    @fa "شناسه"
+    pub id: str = ""
+    @en "url"
+    @fa "نشانی"
+    pub url: str = ""
+    @en "path"
+    @fa "مسیر"
+    pub path: str = ""
+    @en "state"
+    @fa "وضعیت"
+    pub state: State = State.Unknown
+    @en "done_bytes"
+    @fa "بایت های انجام شده"
+    pub done_bytes: i64 = 0
+    @en "total_bytes"
+    @fa "کل بایت ها"
+    pub total_bytes: i64 = -1
+    @en "error"
+    @fa "خطا"
+    pub error: str = ""
+
+    @en "IsFinished"
+    @fa "تمام شده است"
+    pub func IsFinished(): bool:
+        ret match this.state:
+            State.Done: true end
+            State.Failed: true end
+            State.Cancelled: true end
+            else: false end
+        end
+    end
+
+    @en "Percent"
+    @fa "درصد"
+    pub func Percent(): int:
+        if this.total_bytes <= 0:
+            ret -1
+        end
+        done := this.done_bytes > this.total_bytes ? this.total_bytes : this.done_bytes
+        ret ((done * 100) / this.total_bytes) as int
+    end
+
+    @en "File"
+    @fa "پرونده"
+    pub func File(): str:
+        if this.path.Len() == 0:
+            ret str.Clone("")
+        end
+        dir := device.DataDir()
+        defer mem.Free(dir as void*)
+        ret dir + "/" + this.path
+    end
+end
+
+func _state_of(code: int): State:
+    ret match code:
+        1: State.Queued end
+        2: State.Running end
+        3: State.Paused end
+        4: State.WaitingForNetwork end
+        5: State.Done end
+        6: State.Failed end
+        7: State.Cancelled end
+        else: State.Unknown end
+    end
+end
+
+func _changed():
+    if _change_set:
+        _change_hook()
+    end
+end
+
+func _listen():
+    if not _listening:
+        _listening = true
+        device.Listen((): _changed() end)
+    end
+end
+
+func _plain(c: int): bool:
+    ret c >= 32 and c != 127
+end
+
+func _url_ok(url: str): bool:
+    n := url.Len()
+    if n < 8 or n > _MAX_URL:
+        ret false
+    end
+    mut at := 0
+    if str.StartsWithFold(url, "https://"):
+        at = 8
+    else str.StartsWithFold(url, "http://"):
+        at = 7
+    else:
+        ret false
+    end
+    if at >= n:
+        ret false
+    end
+    first := (url[at] as u8) as int
+    if first == 47 or first == 63 or first == 35:
+        ret false
+    end
+    repeat n in i:
+        c := (url[i] as u8) as int
+        if not _plain(c) or c == 32 or c == 92:
+            ret false
+        end
+    end
+    ret true
+end
+
+func _segment_ok(path: str, from: int, to_at: int): bool:
+    size := to_at - from
+    if size < 1 or size > 255:
+        ret false
+    end
+    if (path[from] as u8) as int == 46:
+        if size == 1:
+            ret false
+        end
+        if size == 2 and (path[from + 1] as u8) as int == 46:
+            ret false
+        end
+    end
+    ret true
+end
+
+func _path_ok(path: str): bool:
+    n := path.Len()
+    if n < 1 or n > _MAX_PATH or (path[0] as u8) as int == 47:
+        ret false
+    end
+    mut from := 0
+    repeat n in i:
+        c := (path[i] as u8) as int
+        if not _plain(c) or c == 92:
+            ret false
+        end
+        if c == 47:
+            if not _segment_ok(path, from, i):
+                ret false
+            end
+            from = i + 1
+        end
+    end
+    ret _segment_ok(path, from, n)
+end
+
+func _token(c: int): bool:
+    if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122):
+        ret true
+    end
+    ret c == 33 or c == 35 or c == 36 or c == 37 or c == 38 or c == 39 or c == 42 or c == 43 or c == 45 or c == 46 or c == 94 or c == 95 or c == 96 or c == 124 or c == 126
+end
+
+func _header_ok(line: str): bool:
+    n := line.Len()
+    mut colon := -1
+    repeat n in i:
+        c := (line[i] as u8) as int
+        if colon < 0:
+            if c == 58:
+                colon = i
+            else not _token(c):
+                ret false
+            end
+        else not _plain(c) and c != 9:
+            ret false
+        end
+    end
+    ret colon > 0
+end
+
+func _headers_ok(headers: str): bool:
+    if headers.Len() == 0:
+        ret true
+    end
+    if headers.Len() > _MAX_HEADERS:
+        ret false
+    end
+    lines := headers.Split("\n")
+    defer lines.FreeAll()
+    if lines.Len() > 32:
+        ret false
+    end
+    each line in lines:
+        if not _header_ok(line):
+            ret false
+        end
+    end
+    ret true
+end
+
+func _title_ok(title: str): bool:
+    n := title.Len()
+    if n > _MAX_TITLE:
+        ret false
+    end
+    repeat n in i:
+        if not _plain((title[i] as u8) as int):
+            ret false
+        end
+    end
+    ret true
+end
+
+func _id_ok(id: str): bool:
+    n := id.Len()
+    if n < 1 or n > 64:
+        ret false
+    end
+    repeat n in i:
+        c := (id[i] as u8) as int
+        if not ((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45):
+            ret false
+        end
+    end
+    ret true
+end
+
+func _parse(record: str): Transfer:
+    mut t := Transfer {}
+    fields := record.Split("\x1f")
+    defer fields.FreeAll()
+    if fields.Len() != 7 or not _id_ok(fields[0]):
+        ret t
+    end
+    t.id = str.Clone(fields[0])
+    t.url = str.Clone(fields[1])
+    t.path = str.Clone(fields[2])
+    t.state = _state_of(conv.AtoiOr(fields[3], 0))
+    t.done_bytes = conv.ParseIntOr(fields[4], 0)
+    t.total_bytes = conv.ParseIntOr(fields[5], -1)
+    t.error = str.Clone(fields[6])
+    ret t
+end
+
+func _path_busy(path: str): bool:
+    all := _os_list()
+    records := all.Split("\x1e")
+    mem.Free(all as void*)
+    defer records.FreeAll()
+    each record in records:
+        fields := record.Split("\x1f")
+        busy := fields.Len() == 7 and fields[2] == path and conv.AtoiOr(fields[3], 0) >= 1 and conv.AtoiOr(
+            fields[3], 0
+        ) <= 4
+        fields.FreeAll()
+        if busy:
+            ret true
+        end
+    end
+    ret false
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+    ret _os_supported()
+end
+
+@en "CanPause"
+@fa "مکث ممکن است"
+pub func CanPause(): bool:
+    ret _os_supported() and _os_can_pause()
+end
+
+@en "Download"
+@fa "بارگیری"
+pub func Download(url: str, path: str, options: Options = Options {}): str:
+    if not _os_supported() or not _url_ok(url) or not _path_ok(path):
+        ret str.Clone("")
+    end
+    if not _headers_ok(options.headers) or not _title_ok(options.title) or _path_busy(path):
+        ret str.Clone("")
+    end
+    _listen()
+    ret _os_download(url, path, options.headers, options.title, options.wifi_only, options.charging_only)
+end
+
+@en "Pause"
+@fa "مکث"
+pub func Pause(id: str): bool:
+    ret _os_supported() and _id_ok(id) and _os_pause(id)
+end
+
+@en "Resume"
+@fa "ادامه دادن"
+pub func Resume(id: str): bool:
+    ret _os_supported() and _id_ok(id) and _os_resume(id)
+end
+
+@en "Cancel"
+@fa "لغو"
+pub func Cancel(id: str): bool:
+    ret _os_supported() and _id_ok(id) and _os_cancel(id)
+end
+
+@en "Forget"
+@fa "فراموش کردن"
+pub func Forget(id: str): bool:
+    ret _os_supported() and _id_ok(id) and _os_forget(id)
+end
+
+@en "Get"
+@fa "گرفتن"
+pub func Get(id: str): Transfer:
+    if not _os_supported() or not _id_ok(id):
+        ret Transfer {}
+    end
+    _listen()
+    record := _os_get(id)
+    t := _parse(record)
+    mem.Free(record as void*)
+    ret t
+end
+
+@en "List"
+@fa "فهرست"
+pub func List(): Vector<Transfer>:
+    mut out := Vector {} as Vector<Transfer>
+    if not _os_supported():
+        ret out
+    end
+    _listen()
+    all := _os_list()
+    records := all.Split("\x1e")
+    mem.Free(all as void*)
+    defer records.FreeAll()
+    each record in records:
+        t := _parse(record)
+        if t.id.Len() > 0:
+            out.Push(t)
+        end
+    end
+    ret out
+end
+
+@en "Explain"
+@fa "توضیح"
+pub func Explain(state: State): str:
+    text := match state:
+        State.Queued: "waiting for its turn" end
+        State.Running: "moving data" end
+        State.Paused: "paused" end
+        State.WaitingForNetwork: "waiting for a network that the options allow" end
+        State.Done: "finished; the file is in place" end
+        State.Failed: "stopped by an error; see the error field" end
+        State.Cancelled: "cancelled; the partial file is gone" end
+        else: "there is no transfer with this id" end
+    end
+    ret str.Clone(text)
+end
+
+@en "OnChange"
+@fa "هنگام تغییر"
+pub func OnChange(hook: func ()):
+    _change_hook = hook
+    _change_set = true
+    _listen()
+end

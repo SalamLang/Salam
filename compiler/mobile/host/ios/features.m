@@ -15,4 +15,5 @@
 #include "feature_midi.m"
 #include "feature_nfc.m"
 #include "feature_sensor.m"
+#include "feature_transfer.m"
 #endif

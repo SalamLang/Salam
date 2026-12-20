@@ -20,6 +20,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Base64
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -68,6 +69,7 @@ object Session {
     private var duration = 0.0
     private var state = STOPPED
     private var position = 0.0
+    private var stamp = 0L
     private var rate = 1.0
     private var mask = 0
 
@@ -122,6 +124,7 @@ object Session {
             val same = s == state
             state = s
             position = at
+            stamp = SystemClock.elapsedRealtime()
             rate = speed
             if (same) tellState() else refresh()
         }
@@ -218,7 +221,7 @@ object Session {
                 else -> PlaybackState.STATE_PAUSED
             }
         val speed = if (state == PLAYING) rate.toFloat() else 0f
-        s.setPlaybackState(PlaybackState.Builder().setActions(can).setState(now, (position * 1000).toLong(), speed).build())
+        s.setPlaybackState(PlaybackState.Builder().setActions(can).setState(now, (position * 1000).toLong(), speed, stamp).build())
         s.isActive = state != STOPPED
     }
 

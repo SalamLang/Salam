@@ -44,4 +44,7 @@ int salam_ios_bluetooth_perm(int ask);
 /* Whether a session of device.mediasession runs; 0 when the app is built without it. */
 int salam_ios_session_running(void);
 
+/* Posted on the main thread when a session starts or stops, so players can check whether they may go on. */
+#define SALAM_IOS_SESSION_CHANGED @"SalamSessionChanged"
+
 #endif

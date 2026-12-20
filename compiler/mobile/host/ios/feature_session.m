@@ -181,6 +181,7 @@ int salam_host_session_start(const char *name)
         if (salam_host_session_alive()) {
             session_open();
         }
+        [NSNotificationCenter.defaultCenter postNotificationName:SALAM_IOS_SESSION_CHANGED object:nil];
     });
     return 1;
 }
@@ -192,6 +193,7 @@ int salam_host_session_stop(void)
         if (!salam_host_session_alive()) {
             session_close();
         }
+        [NSNotificationCenter.defaultCenter postNotificationName:SALAM_IOS_SESSION_CHANGED object:nil];
     });
     return 1;
 }

@@ -68,26 +68,26 @@ pub const link := LayoutElement {
 }
 ```
 
-| field                   | meaning                                                                                                                                         |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`                  | canonical name; needed when several variants share a spelling                                                                                   |
-| `generated_name`        | HTML tag                                                                                                                                        |
-| `kind`                  | `Normal` (`<x>...</x>`), `Void` (`<x>`, no children), `RawText` (unescaped text, for `script`/`style`), `Virtual` (no tag, a generator decides) |
-| `categories`            | WHATWG content categories this element belongs to                                                                                               |
-| `parents`               | allowed direct parents (element names or `#category`)                                                                                           |
-| `path`                  | exact parent chain, nearest first, e.g. `["row", "table header"]`                                                                               |
-| `ancestors`             | at least one ancestor must match                                                                                                                |
-| `children`              | allow-list for direct children; `"text"` permits text content, `"#transparent"` inherits the parent's rules, `"none"` allows nothing            |
-| `forbidden`             | deny-list for direct children (checked before `children`)                                                                                       |
-| `forbidden_descendants` | deny-list for the whole subtree                                                                                                                 |
-| `required`              | attributes that must be present (emitted first)                                                                                                 |
-| `when`                  | `"attr"` or `"attr=value"`: this variant applies only then                                                                                      |
-| `unique`                | `"parent"` or `"document"`: at most one there                                                                                                   |
-| `generator`             | `heading`, `media`, `style`, `global`, `script`, `font_face` (built-in) or a function in `std/layoutgen`                                        |
-| `placement`             | `"head"` sends the tag to `<head>`                                                                                                              |
-| `position`              | `"first"`: must be the first element inside its parent (E125)                                                                                   |
-| `styled`                | `false` rejects CSS attributes on this element                                                                                                  |
-| `native`                | `""` (portable), `"skip"` (web metadata, W166 and ignored with `--ui=native`) or `"no"` (needs a browser, E165 with `--ui=native`)              |
+| field                   | meaning                                                                                                                                                                 |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                  | canonical name; needed when several variants share a spelling                                                                                                           |
+| `generated_name`        | HTML tag                                                                                                                                                                |
+| `kind`                  | `Normal` (`<x>...</x>`), `Void` (`<x>`, no children), `RawText` (unescaped text, for `script`/`style`), `Virtual` (no tag, a generator decides)                         |
+| `categories`            | WHATWG content categories this element belongs to                                                                                                                       |
+| `parents`               | allowed direct parents (element names or `#category`)                                                                                                                   |
+| `path`                  | exact parent chain, nearest first, e.g. `["row", "table header"]`                                                                                                       |
+| `ancestors`             | at least one ancestor must match                                                                                                                                        |
+| `children`              | allow-list for direct children; `"text"` permits text content, `"#transparent"` inherits the parent's rules, `"none"` allows nothing                                    |
+| `forbidden`             | deny-list for direct children (checked before `children`)                                                                                                               |
+| `forbidden_descendants` | deny-list for the whole subtree                                                                                                                                         |
+| `required`              | attributes that must be present (emitted first)                                                                                                                         |
+| `when`                  | `"attr"` or `"attr=value"`: this variant applies only then                                                                                                              |
+| `unique`                | `"parent"` or `"document"`: at most one there                                                                                                                           |
+| `generator`             | `heading`, `media`, `supports`, `cascade_layer`, `scope_style`, `custom_property`, `style`, `global`, `script`, `font_face` (built-in) or a function in `std/layoutgen` |
+| `placement`             | `"head"` sends the tag to `<head>`                                                                                                                                      |
+| `position`              | `"first"`: must be the first element inside its parent (E125)                                                                                                           |
+| `styled`                | `false` rejects CSS attributes on this element                                                                                                                          |
+| `native`                | `""` (portable), `"skip"` (web metadata, W166 and ignored with `--ui=native`) or `"no"` (needs a browser, E165 with `--ui=native`)                                      |
 
 ### Context variants
 

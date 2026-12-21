@@ -168,6 +168,7 @@ pub struct Client:
     _host_copies: HashMap<str, str> = HashMap {} as HashMap<str, str>
     _own_vals: HashMap<str, str> = HashMap {} as HashMap<str, str>
     _own_keys: HashMap<str, str> = HashMap {} as HashMap<str, str>
+    _trace: str = ""
     @en "cookie_secure"
     @fa "امنیت‌کوکی"
     pub cookie_secure: HashMap<str, bool> = HashMap {} as HashMap<str, bool>
@@ -192,6 +193,30 @@ pub struct Client:
         this._lock()
         this.headers.Put(name, value)
         this._unlock()
+    end
+
+    @en "SetTraceParent"
+    @fa "تنظیم سرصفحه ردیابی"
+    pub func SetTraceParent(value: str): bool:
+        ok := TraceIdOf(value)
+        good := ok.Len() > 0
+        if good: mem.Free(ok as void*) end
+        this._lock()
+        this.headers.Remove("traceparent")
+        this._drop_trace()
+        if good:
+            this._trace = str.Clone(value)
+            this.headers.Put("traceparent", this._trace)
+        end
+        this._unlock()
+        ret good or value.Len() == 0
+    end
+
+    func _drop_trace():
+        if this._trace.Len() > 0:
+            mem.Free(this._trace as void*)
+            this._trace = ""
+        end
     end
 
     @en "SetCookie"
@@ -260,6 +285,7 @@ pub struct Client:
         this.mu = sync.Mutex {}
         this.cookies.Free()
         this.headers.Free()
+        this._drop_trace()
         this.cookie_hosts.Free()
         this._free_owned()
         this._free_host_copies()
@@ -705,6 +731,21 @@ pub struct Client:
     @en "Head"
     @fa "درخواست هد"
     pub func Head(url: str): Response: ret this.Request("HEAD", url, "") end
+end
+
+func _trace_byte(s: str, i: int): int:
+    p := s as u8*
+    ret p[i] as int
+end
+
+func _hex_run(s: str, from: int, n: int, nonzero: bool): bool:
+    mut zero := true
+    repeat n in i:
+        ch := _trace_byte(s, from + i)
+        if not ((ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 102)): ret false end
+        if ch != 48: zero = false end
+    end
+    ret not (nonzero and zero)
 end
 
 func _free_text(s: str):
@@ -1329,6 +1370,17 @@ func _simple_with(method: str, url_str: str, headers: HashMap<str, str>, body: s
     if bad.Len() > 0: ret Response { err = bad, url = url_str, err_owned = true } end
     defer _free_text(block)
     ret _simple(method, url_str, block, body)
+end
+
+@en "TraceIdOf"
+@fa "شناسه ردیابی سرصفحه"
+pub func TraceIdOf(header: str): str:
+    if header.Len() != 55: ret "" end
+    if _trace_byte(header, 0) != 48 or _trace_byte(header, 1) != 48: ret "" end
+    if _trace_byte(header, 2) != 45 or _trace_byte(header, 35) != 45 or _trace_byte(header, 52) != 45: ret "" end
+    if not _hex_run(header, 3, 32, true) or not _hex_run(header, 36, 16, true): ret "" end
+    if not _hex_run(header, 53, 2, false): ret "" end
+    ret header.Substr(3, 32)
 end
 
 @en "NewHeaders"

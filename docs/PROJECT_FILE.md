@@ -49,7 +49,7 @@ explained in [design/ROUTING.md](design/ROUTING.md) and in the lesson on
 | key               | meaning                                                                                                                        |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | `sitemap`         | the site address, such as `"https://example.com"`; writes `sitemap.xml` and a `robots.txt` that names it                       |
-| `sitemap_lastmod` | `"build"` or a date such as `"2026-12-01"`; adds a `lastmod` to every `sitemap.xml` entry                                      |
+| `sitemap_lastmod` | `"build"` or a date such as `"2026-12-01"`; adds a `lastmod` to `sitemap.xml`; `og updated time` on a route wins               |
 | `robots`          | `"noindex"` leaves a page out of the sitemap (set on the page); a `robots.txt` or `sitemap.xml` in `public/` is never replaced |
 | `csp`             | `"strict"` writes handlers as `data-salam-on-click` attributes, so a policy needs no `'unsafe-inline'`                         |
 | `static_pages`    | `true` leaves the script out of routes that are plain markup (`--ssr` builds)                                                  |

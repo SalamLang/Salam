@@ -118,7 +118,7 @@ response  {"ok": true,  "value": {...}}
 
 A form without JavaScript posts to `POST /_salam/form/<Name>` with
 `Content-Type: application/x-www-form-urlencoded` or `multipart/form-data` (text
-fields only; a part with a filename is skipped; any other type answers 415). A
+fields; a file never fills a parameter; any other type answers 415). A
 form may also post to a literal path: `POST /contact` reaches the server func
 `Contact` when no router route answers the POST (a page at that path keeps answering GET) (one path segment, the name matched
 exactly or, when that finds nothing, without regard to letter case and only if
@@ -130,7 +130,13 @@ makes the answer a 422 page that lists the problems. There is no token (a plain
 form cannot fetch one); the guard is stricter on origin instead: a
 `Sec-Fetch-Site` other than `same-origin`, or an `Origin` (else `Referer`) that
 does not match `Host`, answers 403. Requests with none of those headers are not
-browsers and pass. When the `Referer` names a page of the site that holds the form (its `action` is the path that was posted), the 422 answer is that page rendered again: each problem follows its field in `<span class="field-error" role="alert">`, a problem for no field of the form is listed before `</form>`, the posted values go back into text inputs, textareas, checkboxes and radios (never password or file), and a field with a problem gets `aria-invalid="true"`. Its scripts are left out: the client would route on the posted path and render over the errors. The page is rendered under the posted path with the path and query of the `Referer`. With no such page the answer is the small list page.
+browsers and pass. When the `Referer` names a page of the site that holds the form (its `action` is the path that was posted), the 422 answer is that page rendered again: each problem follows its field in `<span class="field-error" role="alert">`, a problem for no field of the form is listed before `</form>`, the posted values go back into text inputs, textareas, checkboxes and radios (never password or file), and a field with a problem gets `aria-invalid="true"`. Its scripts are left out: the client would route on the posted path and render over the errors. The page is rendered under the posted path with the path and query of the `Referer`. With no such page the answer is the small list page. The chosen option of a `select` is put back too; a `multiple` select is left as the page wrote it, since a func gets one value per field.
+
+A file sent with a multipart form is read inside the server func with `ssr.FormFile(field)`: `Found()`,
+`filename` (folders removed), `content_type` (as sent, not checked), `size`, `Text()` and `Save(path)`. It
+reads only the parts of the post being handled, so a JSON call to the same func finds nothing and a client
+cannot name a file on the server. The file is gone when the func returns. The body limit is the one of
+`ssr.SetMaxBody` (1 MiB by default, 413 above it). The form needs `enctype = "multipart/form-data"`.
 
 ## Server rendering
 
@@ -240,6 +246,7 @@ The cache keeps at most 512 pages and 32 MiB of text (`SALAM_SSR_CACHE_MB`, `ssr
 expires first leaves when a new one does not fit. A page gets tags from
 its rule (`tags:`) and from `ssr.CacheTag(name)` called while it renders (at most 64 bytes, no space or comma);
 `ssr.CachePurgeTag(name)` and `POST /_salam/cache/purge?tag=name` drop every page with that tag.
+A page that is still rendering when one of these purges it is sent to its visitor but not stored.
 `ssr.CachePurge(prefix)` and `ssr.CacheClear()` drop pages, so a
 server function can do it after a price changed. `POST /_salam/cache/purge?prefix=/shop/` does the same from outside
 when `SALAM_SSR_PURGE_TOKEN` (16 characters or more) is set and `X-Salam-Purge` has the same text; without that
@@ -257,8 +264,18 @@ for `/_salam/fn/<Name>` and `form` for `/_salam/form/<Name>`; a method outside t
 as `other`, so a client cannot grow the label set. Server code can register its own counters, gauges and
 histograms with `net.metrics` and they appear in the same answer. `SALAM_SSR_METRICS_TOKEN` makes the path
 need `Authorization: Bearer <token>`; without it the path is open, so keep it off a public listener (block it
-in the reverse proxy). Metrics are off unless the variable is set. Trace context (`traceparent`) is not
-read or sent yet.
+in the reverse proxy). Metrics are off unless the variable is set. The same answer carries the process numbers
+of `metrics.UpdateProcess()` (uptime, start time, resident memory, threads).
+
+### Access log and trace context
+
+`SALAM_SSR_ACCESS_LOG=1` makes the generated server write one `log` line per request it counts: method, path
+(control bytes replaced), kind, status and time in milliseconds. When the request carries a valid W3C
+`traceparent` header the line also has its trace id as `trace`. An outgoing call does not send the header by
+itself. A server function passes it on explicitly:
+`client.SetTraceParent(ssr.Header(ssr.Request(), "traceparent"))`. `SetTraceParent` copies the value, returns
+false for a value that is not a `traceparent` (the header is then left out) and removes the header for `""`.
+The header stays on the client until it is changed, so use one client per request, not a shared one.
 
 ## Generated server
 

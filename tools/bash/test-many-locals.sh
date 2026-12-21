@@ -50,3 +50,47 @@ elif [ "$rc" -eq 1 ] && [ -s "$work/out.log" ]; then
 else
     echo "80000 locals: unexpected exit $rc"
 fi
+
+case "$lang" in
+fa)
+    use='واردسازی رشته'
+    make='رشته.از عدد'
+    show='سرچاپ'
+    name='متن'
+    ;;
+*)
+    use='import str'
+    make='str.FromInt'
+    show='println'
+    name='s'
+    ;;
+esac
+
+{
+    echo "$use"
+    echo "$head"
+    awk -v n=8000 -v make="$make" -v show="$show" -v v="$name" 'BEGIN {
+        for (i = 0; i < n; i++) {
+            print "    " v i " := " make "(" i ")"
+            print "    " show " " v i
+        }
+    }'
+    echo "$tail"
+} >"$work/strings.salam"
+
+limit=40
+if command -v timeout >/dev/null 2>&1; then
+    timeout "$limit" "$salam" check "$work/strings.salam" --lang="$lang" --no-color >"$work/out.log" 2>&1
+    rc=$?
+else
+    "$salam" check "$work/strings.salam" --lang="$lang" --no-color >"$work/out.log" 2>&1
+    rc=$?
+fi
+
+if [ "$rc" -eq 124 ]; then
+    echo "8000 string locals: too slow"
+elif [ "$rc" -eq 0 ]; then
+    echo "8000 string locals: checked in time"
+else
+    echo "8000 string locals: unexpected exit $rc"
+fi

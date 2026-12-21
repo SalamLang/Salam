@@ -385,6 +385,111 @@ func dechunk(raw: str, ok &: bool): str:
     ret str.BufStr(b)
 end
 
+func array_elements(body: str, starts &: Vector<int>, ends &: Vector<int>):
+    bp := (body as void*) as u8*
+    n := body.Len()
+    mut depth := 0
+    mut quoted := false
+    mut i := 0
+    until i < n:
+        c := bp[i] as int
+        if quoted:
+            if c == 92:
+                i++
+            else c == 34:
+                quoted = false
+            end
+        else c == 34:
+            quoted = true
+        else c == 91 or c == 123:
+            if depth == 1:
+                starts.Push(i)
+            end
+            depth++
+        else c == 93 or c == 125:
+            depth--
+            if depth == 1:
+                ends.Push(i + 1)
+            end
+        end
+        i++
+    end
+end
+
+func asked_here(element: str, resumed: bool): bool:
+    info := json.Get(element, "info")
+    role := json.Get(info, "role")
+    mut found := role == "user"
+    release(info)
+    release(role)
+    if found and not resumed:
+        mut msg := try json.Decode(element) catch value.ValueNull()
+        found = not is_resume(msg)
+        free_value(msg)
+    end
+    ret found
+end
+
+func turn_tail(body: str, resumed: bool): str:
+    if body.Len() == 0 or body[0] as int != 91:
+        ret body
+    end
+    mut starts := Vector {} as Vector<int>
+    mut ends := Vector {} as Vector<int>
+    array_elements(body, starts, ends)
+    bp := (body as void*) as u8*
+    mut from := 0
+    mut i := ends.Len() - 1
+    until i >= 0 and ends.Len() == starts.Len():
+        start := starts.Get(i)
+        stop := ends.Get(i)
+        saved := bp[stop]
+        bp[stop] = 0 as u8
+        found := asked_here(view_at(body, start), resumed)
+        bp[stop] = saved
+        if found:
+            from = start - 1
+            break
+        end
+        i--
+    end
+    starts.Free()
+    ends.Free()
+    if from <= 0:
+        ret body
+    end
+    bp[from] = 91 as u8
+    ret view_at(body, from)
+end
+
+func replace_value(m &: HashMap<str, str>, sid: str, next: str):
+    mut old := ""
+    if m.Has(sid):
+        old = m.Get(sid)
+    end
+    m.Put(sid, next)
+    if old.Len() > 0:
+        release(old)
+    end
+end
+
+func drop_value(m &: HashMap<str, str>, sid: str):
+    if m.Has(sid):
+        old := m.Get(sid)
+        _r := m.Remove(sid)
+        if old.Len() > 0:
+            release(old)
+        end
+    end
+end
+
+func drop_turn(sid: str):
+    _l := sync.Lock(LOCK)
+    drop_value(SESSION_PROMPT, sid)
+    drop_value(SESSION_PARTS, sid)
+    _u := sync.Unlock(LOCK)
+end
+
 func call(method: str, path: str, body: str, wait_ms: int): Answer:
     mut out := Answer {}
     c := tcp.Dial(ENGINE_HOST, ENGINE_PORT)
@@ -648,11 +753,11 @@ func remember(
     SESSION_AGENT.Put(sid, agent)
     SESSION_VARIANT.Put(sid, variant)
     SESSION_MODEL.Put(sid, model)
-    SESSION_SYSTEM.Put(sid, system.Copy())
+    replace_value(SESSION_SYSTEM, sid, system.Copy())
     SESSION_TOOLS.Put(sid, tools)
     if fresh:
-        SESSION_PROMPT.Put(sid, text.Copy())
-        SESSION_PARTS.Put(sid, parts.Copy())
+        replace_value(SESSION_PROMPT, sid, text.Copy())
+        replace_value(SESSION_PARTS, sid, parts.Copy())
         SESSION_TRY.Put(sid, 0)
         _r := SESSION_RETRY_AT.Remove(sid)
         _q := SESSION_RESUMES.Remove(sid)
@@ -1187,7 +1292,7 @@ pub func Followup(sid: str, text: str): bool:
     _l := sync.Lock(LOCK)
     agent := SESSION_AGENT.Has(sid) ? SESSION_AGENT.Get(sid) : ENGINE_AGENT
     mut model := SESSION_MODEL.Has(sid) ? SESSION_MODEL.Get(sid) : ""
-    system := SESSION_SYSTEM.Has(sid) ? SESSION_SYSTEM.Get(sid) : SYSTEM
+    system := SESSION_SYSTEM.Has(sid) ? SESSION_SYSTEM.Get(sid).Copy() : SYSTEM.Copy()
     tools := SESSION_TOOLS.Has(sid) ? SESSION_TOOLS.Get(sid) : ""
     variant := SESSION_VARIANT.Has(sid) ? SESSION_VARIANT.Get(sid) : ""
     _u := sync.Unlock(LOCK)
@@ -1274,9 +1379,9 @@ pub func Retry(sid: str): bool:
     SESSION_TRY.Put(sid, tried + 1)
     SESSION_RETRY_AT.Put(sid, now)
     agent := SESSION_AGENT.Has(sid) ? SESSION_AGENT.Get(sid) : ENGINE_AGENT
-    text := SESSION_PROMPT.Get(sid)
-    parts := SESSION_PARTS.Has(sid) ? SESSION_PARTS.Get(sid) : ""
-    system := SESSION_SYSTEM.Has(sid) ? SESSION_SYSTEM.Get(sid) : SYSTEM
+    text := SESSION_PROMPT.Get(sid).Copy()
+    parts := SESSION_PARTS.Has(sid) ? SESSION_PARTS.Get(sid).Copy() : ""
+    system := SESSION_SYSTEM.Has(sid) ? SESSION_SYSTEM.Get(sid).Copy() : SYSTEM.Copy()
     tools := SESSION_TOOLS.Has(sid) ? SESSION_TOOLS.Get(sid) : ""
     _u := sync.Unlock(LOCK)
     seen := Poll(sid)
@@ -1307,7 +1412,7 @@ pub func Resume(sid: str, interrupted: bool): bool:
     SESSION_RESUME_AT.Put(sid, now)
     mut agent := SESSION_AGENT.Has(sid) ? SESSION_AGENT.Get(sid) : ""
     mut model := SESSION_MODEL.Has(sid) ? SESSION_MODEL.Get(sid) : ""
-    system := SESSION_SYSTEM.Has(sid) ? SESSION_SYSTEM.Get(sid) : SYSTEM
+    system := SESSION_SYSTEM.Has(sid) ? SESSION_SYSTEM.Get(sid).Copy() : SYSTEM.Copy()
     tools := SESSION_TOOLS.Has(sid) ? SESSION_TOOLS.Get(sid) : ""
     variant := SESSION_VARIANT.Has(sid) ? SESSION_VARIANT.Get(sid) : ""
     _u := sync.Unlock(LOCK)
@@ -1443,8 +1548,8 @@ end
 
 pub func Forget(sid: str):
     _l := sync.Lock(LOCK)
-    _p := SESSION_PROMPT.Remove(sid)
-    _q := SESSION_PARTS.Remove(sid)
+    drop_value(SESSION_PROMPT, sid)
+    drop_value(SESSION_PARTS, sid)
     _u := sync.Unlock(LOCK)
     drop_state(sid)
 end
@@ -1479,7 +1584,7 @@ pub func UsageOf(sid: str): Usage:
     if not ok_status(r):
         ret u
     end
-    mut list := try json.Decode(r.body) catch value.ValueNull()
+    mut list := try json.Decode(turn_tail(r.body, true)) catch value.ValueNull()
     if not value.IsArray(list):
         free_value(list)
         release(r.body)
@@ -1592,7 +1697,7 @@ pub func Poll(sid: str): Reply:
         out.done = out.failed
         ret out
     end
-    mut list := try json.Decode(r.body) catch value.ValueNull()
+    mut list := try json.Decode(turn_tail(r.body, false)) catch value.ValueNull()
     if not value.IsArray(list):
         free_value(list)
         release(r.body)
@@ -1694,6 +1799,9 @@ pub func Poll(sid: str): Reply:
         aimodels.Ok(used)
     end
     out.failed = out.done and emptied
+    if out.done and not out.failed:
+        drop_turn(sid)
+    end
     out.interrupted = not busy and out.started and not last_done
     if searching:
         out.phase = "searching"

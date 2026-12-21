@@ -258,6 +258,9 @@ const both = await api("POST", `/chats/${filesChat}/messages`, filesSession, { t
 check("a text file and an image are accepted", both.res.status === 201 && both.json.user.files?.length === 2, both.json);
 const bothAnswer = await answerOf(both);
 check("the image reaches the engine as a file part and the text inline", bothAnswer.body.includes("dot.png image/png") && bothAnswer.body.includes("config.json"), bothAnswer.body);
+const older = await api("POST", `/chats/${filesChat}/messages`, filesSession, { text: "answer with a long history" });
+const olderAnswer = await answerOf(older);
+check("only the current turn of a long session is answered", olderAnswer.body.includes("first half") && olderAnswer.body.includes("second half") && !olderAnswer.body.includes("OLD ANSWER"), olderAnswer.body);
 const reread = await api("GET", `/chats/${filesChat}`, filesSession);
 const savedFiles = reread.json.messages.find((m) => m.role === "user")?.files ?? [];
 check("the chat lists the attached files", savedFiles.map((f) => `${f.name}:${f.kind}`).join(",") === "config.json:text,dot.png:image", savedFiles);

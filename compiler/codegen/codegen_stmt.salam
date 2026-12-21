@@ -207,6 +207,49 @@ func cg_is_array_place(a &: at.Ast, n: int): bool:
         k == at.AST_CALL or k == at.AST_BINARY or k == at.AST_UNARY
 end
 
+func cg_array_needs_fill(a &: at.Ast, n: int): bool:
+    if n == 0 or str.Len(cg_array_ctype(at.Get(a, n).type_str)) == 0:
+        ret false
+    end
+    k := at.KindOf(a, n)
+    if k == at.AST_TERNARY:
+        ret true
+    end
+    if k != at.AST_ARRAY_LIT:
+        ret false
+    end
+    lit := at.Get(a, n)
+    repeat lit.list.Len() in i:
+        el := lit.list.Get(i)
+        if str.Len(cg_array_ctype(at.Get(a, el).type_str)) == 0:
+            continue
+        end
+        if at.KindOf(a, el) != at.AST_ARRAY_LIT or cg_array_needs_fill(a, el):
+            ret true
+        end
+    end
+    ret false
+end
+
+func cg_array_fill(g &: Cg, s &: sm.Sema, a &: at.Ast, dst: str, n: int):
+    nn := at.Get(a, n)
+    if nn.kind == at.AST_TERNARY:
+        cg_line(g, "if (" + cg_expr(g, s, a, nn.a) + ") {")
+        cg_array_fill(g, s, a, dst, nn.b)
+        cg_line(g, "} else {")
+        cg_array_fill(g, s, a, dst, nn.c)
+        cg_line(g, "}")
+    else nn.kind == at.AST_ARRAY_LIT:
+        repeat nn.list.Len() in i:
+            cg_array_fill(g, s, a, dst + "[" + i + "]", nn.list.Get(i))
+        end
+    else str.Len(cg_array_ctype(nn.type_str)) > 0:
+        cg_line(g, "salam_arrcpy(" + dst + ", " + cg_expr(g, s, a, n) + ", sizeof(" + dst + "));")
+    else:
+        cg_line(g, dst + " = " + cg_expr(g, s, a, n) + ";")
+    end
+end
+
 func cg_str_fill_code(s &: sm.Sema, lv: str, ts: str, depth: int): str:
     if depth > 8 or str.Len(ts) == 0:
         ret ""
@@ -661,6 +704,14 @@ func cg_assign_stmt(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int):
     nn := at.Get(a, n)
     if nn.op == tok.TK_ASSIGN and nn.a != 0 and nn.b != 0:
         lact := cg_array_ctype(at.Get(a, nn.a).type_str)
+        if str.Len(lact) > 0 and cg_array_needs_fill(a, nn.b):
+            g.tmpn++
+            tv := "__salam_fill" + co.I64Toa(g.tmpn as i64)
+            cg_line(g, cg_decl_cn(at.Get(a, nn.a).type_str, tv) + " = {0};")
+            cg_array_fill(g, s, a, tv, nn.b)
+            cg_line(g, "salam_arrcpy(" + cg_expr(g, s, a, nn.a) + ", " + tv + ", sizeof(" + lact + "));")
+            ret
+        end
         if str.Len(lact) > 0 and not cg_is_slice_ts(at.Get(a, nn.b).type_str):
             mut src := cg_expr(g, s, a, nn.b)
             if str.StartsWith(src, "{"):
@@ -824,6 +875,12 @@ func cg_stmt(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int):
             ret
         end
         act := cg_array_ctype(nn.type_str)
+        if str.Len(act) > 0 and cg_array_needs_fill(a, nn.a):
+            local_add(g, nn.name)
+            cg_line(g, cg_decl(nn.type_str, nn.name) + " = {0};")
+            cg_array_fill(g, s, a, cg_cident(nn.name), nn.a)
+            ret
+        end
         if str.Len(act) > 0 and nn.a != 0 and cg_is_array_place(a, nn.a):
             src := cg_expr(g, s, a, nn.a)
             local_add(g, nn.name)
@@ -846,6 +903,12 @@ func cg_stmt(g &: Cg, s &: sm.Sema, a &: at.Ast, n: int):
     if k == at.AST_CONST_DECL:
         cts := str.Len(nn.type_str) > 0 ? nn.type_str : "int32_t"
         decl := cg_decl(cts, nn.name)
+        if cg_array_needs_fill(a, nn.a):
+            local_add(g, nn.name)
+            cg_line(g, decl + " = {0};")
+            cg_array_fill(g, s, a, cg_cident(nn.name), nn.a)
+            ret
+        end
         cpfx := (str.StartsWith(cg_ctype(cts), "const ") or type_is_callable(cts)) ? "" : "const "
         cinit := cg_expr(g, s, a, nn.a)
         local_add(g, nn.name)

@@ -3588,6 +3588,77 @@ func sf_dup(s &: Sema, a &: at.Ast, e: int): int:
     ret bn
 end
 
+func sf_joined_value(a &: at.Ast, body: int, e: int): bool:
+    if at.KindOf(a, e) != at.AST_IDENTIFIER:
+        ret at.WasJoined(a, e)
+    end
+    mut decls := Vector {} as Vector<int>
+    su_decls_named(a, body, at.At(a, e).name, decls)
+    mut ok := false
+    if decls.Len() == 1:
+        d := decls.Get(0)
+        ok = not at.At(a, d).is_mut and at.WasJoined(a, at.At(a, d).a)
+    end
+    decls.Free()
+    ret ok
+end
+
+func sf_keeps_arg(name: str, kind: int): bool:
+    key := su_method_key(name)
+    if str.Equals(key, "insert"):
+        ret true
+    end
+    if kind == 2:
+        ret str.Equals(key, "put")
+    end
+    ret str.Equals(key, "push") or str.Equals(key, "set") or str.Equals(key, "resize_set") or
+        str.Equals(key, "operator_index_set")
+end
+
+func sf_dup_joined(s &: Sema, a &: at.Ast, body: int):
+    mut calls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_CALL, calls)
+    repeat calls.Len() in i:
+        call := calls.Get(i)
+        callee := at.At(a, call).a
+        if callee == 0 or at.KindOf(a, callee) != at.AST_MEMBER or at.At(a, callee).a == 0:
+            continue
+        end
+        kind := sf_cont_kind(at.At(a, at.At(a, callee).a).type_str)
+        if kind == 0 or not sf_keeps_arg(at.At(a, callee).name, kind):
+            continue
+        end
+        repeat at.ChildCount(a, call) in j:
+            arg := at.Child(a, call, j)
+            if arg != 0 and str.Equals(at.At(a, arg).type_str, "str") and
+                sf_joined_value(a, body, arg):
+                mut cv := at.Get(a, call)
+                cv.list.Set(j, sf_dup(s, a, arg))
+                at.Put(a, call, cv)
+            end
+        end
+    end
+    calls.Free()
+    mut sets := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_ASSIGN, sets)
+    repeat sets.Len() in k:
+        set := sets.Get(k)
+        ix := at.At(a, set).a
+        val := at.At(a, set).b
+        if at.At(a, set).op != tok.TK_ASSIGN or ix == 0 or val == 0 or
+            at.KindOf(a, ix) != at.AST_INDEX or at.At(a, ix).a == 0 or
+            sf_cont_kind(at.At(a, at.At(a, ix).a).type_str) == 0:
+            continue
+        end
+        if str.Equals(at.At(a, val).type_str, "str") and sf_joined_value(a, body, val):
+            mut av := at.Get(a, set)
+            av.b = sf_dup(s, a, val)
+            at.Put(a, set, av)
+        end
+    end
+    sets.Free()
+end
+
 func sf_borrowed_expr(a &: at.Ast, e: int): bool:
     k := at.KindOf(a, e)
     if k == at.AST_TERNARY:
@@ -4201,6 +4272,7 @@ pub func SemaAutoFreeStrings(s &: Sema, a &: at.Ast, fnid: int):
         ret
     end
     SuElemDup(s, a, fnid, body)
+    sf_dup_joined(s, a, body)
     sf_wrap_chain(s, a, body)
     su_cache_begin()
     sf_report_discarded(s, a, body)

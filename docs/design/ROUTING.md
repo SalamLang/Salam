@@ -223,8 +223,12 @@ have no pages and get no sitemap.
 
 `sitemap_lastmod` in the same table adds a `<lastmod>` to every entry: a date such as `"2026-12-01"` (a
 full date time starting with the date is fine too) or `"build"` for the day of the build. Another value
-gives a warning and no `lastmod`. A `lastmod` per route and routes taken from a `server func` are not
-done: the build does not run server funcs.
+gives a warning and no `lastmod`.
+
+A route component can set its own date with `og updated time = "2026-11-05"` (the `og:updated_time`
+meta tag). It replaces the `sitemap_lastmod` value for that route, and for every prerendered path of it.
+The value must be known at build time; a value that is not a date gives a warning. Routes taken from a
+`server func` are not done: the build does not run server funcs.
 
 ## Content-Security-Policy
 

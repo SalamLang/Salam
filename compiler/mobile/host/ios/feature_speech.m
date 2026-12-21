@@ -8,7 +8,7 @@
 #import <Speech/Speech.h>
 #include <math.h>
 
-static _Atomic int speech_say_state, speech_spoken, speech_broken, speech_ear_state, speech_ear, speech_begun;
+static _Atomic int speech_say_state, speech_spoken, speech_broken, speech_ear_state, speech_ear, speech_begun, speech_holds;
 
 @interface SalamSpeech : NSObject <AVSpeechSynthesizerDelegate>
 @property(nonatomic, strong) AVSpeechSynthesizer *synth;
@@ -114,6 +114,7 @@ static NSString *speech_ns(const char *s)
  * elements keeps the session, because switching it off would stop its players. */
 static void speech_release(void)
 {
+    speech_holds = 0;
     if (salam_ios_audio_running()) {
         salam_ios_audio_session();
     } else if (!salam_ios_media_built() && speech_say_state != 1 && speech_say_state != 2) {
@@ -210,6 +211,7 @@ static void speech_run(int mine, NSString *lang)
         speech_ear_to(mine, 4);
         return;
     }
+    speech_holds = 1;
     SFSpeechAudioBufferRecognitionRequest *ask = [[SFSpeechAudioBufferRecognitionRequest alloc] init];
     ask.shouldReportPartialResults = YES;
     AVAudioEngine *engine = [[AVAudioEngine alloc] init];
@@ -371,7 +373,7 @@ char *salam_host_speech_text(int what)
 
 int salam_ios_speech_running(void)
 {
-    return speech_ear_state == 1 || speech_ear_state == 2;
+    return speech_holds;
 }
 #else
 int salam_ios_speech_running(void)

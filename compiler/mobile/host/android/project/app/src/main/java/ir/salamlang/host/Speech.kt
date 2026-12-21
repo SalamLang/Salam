@@ -35,6 +35,7 @@ object Speech {
     private val texts = StringBuilder()
     private const val ASK = 4244
     private var waiting: Pair<Int, String>? = null
+    private var sent: String? = null
 
     private external fun nativeChanged(kind: Int)
 
@@ -127,6 +128,9 @@ object Speech {
         val engine = tts ?: return
         val j = job ?: return
         if (!ttsReady || (sayState != 1 && sayState != 2)) return
+        val key = "$no:$from"
+        if (sent == key) return
+        sent = key
         if (j.language.isNotEmpty()) engine.language = Locale.forLanguageTag(j.language) else engine.language = Locale.getDefault()
         if (j.voice.isNotEmpty()) engine.voices?.firstOrNull { it.name == j.voice }?.let { engine.voice = it }
         engine.setSpeechRate(j.rate)
@@ -179,6 +183,7 @@ object Speech {
         1 -> if (sayState == 1 || sayState == 2) {
             sayState = 5
             from = at
+            sent = null
             hush()
             true
         } else {
@@ -272,16 +277,25 @@ object Speech {
         override fun onResults(found: Bundle?) {
             heard(mine, found, true)
             earTo(mine, 0)
+            release(mine)
         }
 
-        override fun onError(code: Int) = earTo(
-            mine,
-            when (code) {
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> 3
-                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 0
-                else -> 4
-            },
-        )
+        override fun onError(code: Int) {
+            earTo(
+                mine,
+                when (code) {
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> 3
+                    SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 0
+                    else -> 4
+                },
+            )
+            release(mine)
+        }
+    }
+
+    /** Destroys the recognizer of a session that ended, never a newer one. Runs on the main thread. */
+    private fun release(mine: Int) {
+        if (mine == current()) close()
     }
 
     @JvmStatic

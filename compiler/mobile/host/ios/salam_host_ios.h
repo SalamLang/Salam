@@ -47,7 +47,7 @@ int salam_ios_bluetooth_perm(int ask);
 int salam_ios_audio_running(void);
 void salam_ios_audio_session(void);
 
-/* 1 while dictation of device.speech holds the audio session; 0 when the app is built without it. */
+/* 1 while a dictation engine of device.speech holds the audio session; 0 when the app is built without it. */
 int salam_ios_speech_running(void);
 
 /* 1 when the app is built with media elements (feature_media.m), whose players need the audio session. */

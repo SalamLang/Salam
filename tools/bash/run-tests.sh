@@ -1391,6 +1391,12 @@ if want crash && [ "$(uname -s 2>/dev/null)" = Linux ] && command -v python3 >/d
     esac
 fi
 
+if want ssr; then
+    for lang in $LANGS; do
+        add_job script "ssr/$lang/browser-only" "tools/bash/test-ssr-browser-only.sh" "$lang" "tests/$lang/ssr/browser_only.out"
+    done
+fi
+
 if want ssr && command -v curl >/dev/null 2>&1; then
     for lang in $LANGS; do
         add_job script "ssr/$lang/flow" "tools/bash/test-ssr.sh" "$lang" "tests/$lang/ssr/flow.out"

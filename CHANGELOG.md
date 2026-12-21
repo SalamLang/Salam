@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `tls.VerifySignature` checks RSA and ECDSA signatures with a public key or certificate, `tls.VerifyChainPEM` checks a certificate chain against roots you choose without a hostname, and `tls.CertExtensionPEM` reads a certificate extension, for attestation and signed challenges on a server. Part of #5690.
 - Autofill for payment and address inputs: `autocomplete` also takes `cc-number`, `cc-exp`, `cc-exp-month`, `cc-exp-year`, `cc-csc`, `postal-code` and `street-address`. Android 8 and newer gets the matching Autofill hint; iOS gets a content type for the card number, postal code and street address. Not tried on a device. Part of #5697.
 - `ai.ocr` reads the text in pictures, Persian included, through an installed Tesseract. Part of #5689.
 - `device.telephony` opens the dialer and the message composer on every platform, and on Android reads the SIM cards and call state, sends SMS and runs USSD codes. Not tried on a phone. Part of #5700.

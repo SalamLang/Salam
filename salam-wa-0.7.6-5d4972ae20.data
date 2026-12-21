@@ -90889,7 +90889,6 @@ const POW2 := [
 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608
 16777216, 33554432, 67108864, 134217728, 268435456, 536870912, 1073741824, 2147483648
 ]
-const PBKDF2_DEFAULT_ITERATIONS := 1000
 const SHA256_K := [
 1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221
 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580
@@ -92085,20 +92084,15 @@ end
 @en "HashPassword"
 @fa "درهم گذرواژه"
 pub func HashPassword(password: str): str:
-salt := RandomHex(16)
-dk := Pbkdf2HmacSha256Hex(password, salt, PBKDF2_DEFAULT_ITERATIONS, 32)
-rounds := conv.FormatInt(PBKDF2_DEFAULT_ITERATIONS as i64)
-ret "pbkdf2-sha256$" + rounds + "$" + salt + "$" + dk
+ret HashPasswordRounds(password, RecommendedPasswordRounds)
 end
 @en "HashPasswordRounds"
 @fa "درهم گذرواژه با دور"
 pub func HashPasswordRounds(password: str, rounds: int): str:
-if rounds < 1:
-ret HashPassword(password)
-end
+n := rounds < 1 ? RecommendedPasswordRounds : rounds
 salt := RandomHex(16)
-dk := Pbkdf2HmacSha256Hex(password, salt, rounds, 32)
-ret "pbkdf2-sha256$" + conv.FormatInt(rounds as i64) + "$" + salt + "$" + dk
+dk := Pbkdf2HmacSha256Hex(password, salt, n, 32)
+ret "pbkdf2-sha256$" + conv.FormatInt(n as i64) + "$" + salt + "$" + dk
 end
 @en "PasswordRounds"
 @fa "دورهای گذرواژه"
@@ -102439,6 +102433,44 @@ func mysql_server_init(argc: int, argv: void*, groups: void*): int
 func mysql_server_end()
 func mysql_get_server_info(conn: void*): str
 end
+struct _MockStream:
+pub res: void* = null
+pub row: void* = null
+end
+func _my_stream_open(conn: void*, query: str, a: sql.Args): void*:
+if _my_query_args(conn, query, a) != 0:
+ret null
+end
+res := _my_store_result(conn)
+if res == null:
+ret null
+end
+s := mem.AllocateZeroed(size(_MockStream) as u64) as _MockStream*
+s[0] = _MockStream {}
+s[0].res = res
+ret s as void*
+end
+func _my_stream_next(stream: void*): bool:
+s := stream as _MockStream*
+s[0].row = _my_fetch_row(s[0].res)
+ret s[0].row != null
+end
+func _my_stream_failed(stream: void*): bool:
+ret stream == null
+end
+func _my_stream_result(stream: void*): void*:
+s := stream as _MockStream*
+ret s[0].res
+end
+func _my_stream_row(stream: void*): void*:
+s := stream as _MockStream*
+ret s[0].row
+end
+func _my_stream_close(stream: void*):
+s := stream as _MockStream*
+_my_free_result(s[0].res)
+mem.Free(stream)
+end
 func _my_init(conn: void*): void*:
 ret mysql_init(conn)
 end
@@ -102611,6 +102643,7 @@ const _MY_CHARSET_UTF8MB4 := 45
 const _MY_READ_CHUNK := 16384
 const _MY_CR_CONN_HOST_ERROR := 2003
 const _MY_CR_SERVER_LOST := 2013
+const _MY_CR_OUT_OF_SYNC := 2014
 const _MY_CR_AUTH_PLUGIN := 2059
 const _MY_CONNECT_TIMEOUT_MS := 30000
 mut _my_threads := 0
@@ -102636,6 +102669,15 @@ pub field_count: int = 0
 pub status: int = 0
 pub pending: void* = null
 pub timeout_ms: int = 0
+pub stream: void* = null
+end
+struct _MyStream:
+pub conn: void* = null
+pub res: void* = null
+pub decs: void* = null
+pub stmt: i64 = 0
+pub done: bool = false
+pub failed: bool = false
 end
 struct _MyRes:
 pub nfields: int = 0
@@ -103419,6 +103461,62 @@ fl := (types[j] >> 8) as int
 cells[j] = _bin_cell(q, at, t, (fl & 32) != 0, decs[j] as int) as i64
 end
 end
+func _my_read_columns(c: _MyConn*, pkt &: _MyOut, nf: int, decs: i64*): _MyRes*:
+r := _my_res_new(nf)
+names := r[0].names as i64*
+types := r[0].types as i64*
+repeat nf in i:
+if not _my_read(c, pkt):
+_my_free_result(r as void*)
+ret null
+end
+mut at := 0 as i64
+repeat 4:
+l := _rd_lenenc(pkt.p, at)
+at += l
+end
+nl := _rd_lenenc(pkt.p, at)
+names[i] = _copy_bytes(pkt.p, at, nl) as i64
+at += nl
+ol := _rd_lenenc(pkt.p, at)
+at += ol
+_rd_lenenc(pkt.p, at)
+at += 6
+if at + 3 <= pkt.len:
+types[i] = (_rd(pkt.p, at) as i64) | (_rd_le(pkt.p, at + 1, 2) << 8)
+if at + 3 < pkt.len:
+decs[i] = _rd(pkt.p, at + 3) as i64
+end
+else:
+types[i] = 253
+end
+end
+if not _my_read(c, pkt):
+_my_free_result(r as void*)
+ret null
+end
+ret r
+end
+func _my_add_row(r: _MyRes*, q: void*, n: i64, types: i64*, decs: i64*, binary: bool):
+nf := r[0].nfields
+cells := mem.AllocateZeroed((nf * 8 + 8) as u64) as i64*
+if binary:
+_my_binary_row(q, n, nf, types, decs, cells)
+else:
+mut at := 0 as i64
+repeat nf in j:
+if _rd(q, at) == 251:
+at++
+else:
+l := _rd_lenenc(q, at)
+cells[j] = _copy_bytes(q, at, l) as i64
+at += l
+end
+end
+end
+r[0].rows.Push(cells as i64)
+r[0].nrows++
+end
 func _my_read_result(c: _MyConn*, keep: bool, binary: bool): int:
 mut pkt := _out_new()
 defer mem.Free(pkt.p)
@@ -103453,41 +103551,13 @@ ret status
 end
 mut at0 := 0 as i64
 nf := _rd_lenenc(p, at0) as int
-r := _my_res_new(nf)
-names := r[0].names as i64*
-types := r[0].types as i64*
 decs := mem.AllocateZeroed((nf * 8 + 8) as u64) as i64*
 defer mem.Free(decs as void*)
-repeat nf in i:
-if not _my_read(c, pkt):
-_my_free_result(r as void*)
+r := _my_read_columns(c, pkt, nf, decs)
+if r == null:
 ret -1
 end
-mut at := 0 as i64
-repeat 4:
-l := _rd_lenenc(pkt.p, at)
-at += l
-end
-nl := _rd_lenenc(pkt.p, at)
-names[i] = _copy_bytes(pkt.p, at, nl) as i64
-at += nl
-ol := _rd_lenenc(pkt.p, at)
-at += ol
-_rd_lenenc(pkt.p, at)
-at += 6
-if at + 3 <= pkt.len:
-types[i] = (_rd(pkt.p, at) as i64) | (_rd_le(pkt.p, at + 1, 2) << 8)
-if at + 3 < pkt.len:
-decs[i] = _rd(pkt.p, at + 3) as i64
-end
-else:
-types[i] = 253
-end
-end
-if not _my_read(c, pkt):
-_my_free_result(r as void*)
-ret -1
-end
+types := r[0].types as i64*
 mut status := 0
 until true:
 if not _my_read(c, pkt):
@@ -103507,25 +103577,7 @@ _my_err_packet(c, q, pkt.len)
 _my_free_result(r as void*)
 ret -1
 end
-cells := mem.AllocateZeroed((nf * 8 + 8) as u64) as i64*
-mut at := 0 as i64
-if binary:
-_my_binary_row(q, pkt.len, nf, types, decs, cells)
-r[0].rows.Push(cells as i64)
-r[0].nrows++
-continue
-end
-repeat nf in j:
-if _rd(q, at) == 251:
-at++
-else:
-l := _rd_lenenc(q, at)
-cells[j] = _copy_bytes(q, at, l) as i64
-at += l
-end
-end
-r[0].rows.Push(cells as i64)
-r[0].nrows++
+_my_add_row(r, q, pkt.len, types, decs, binary)
 end
 if keep:
 c[0].field_count = nf
@@ -103536,6 +103588,11 @@ _my_free_result(r as void*)
 end
 ret status
 end
+func _my_busy(c: _MyConn*):
+_my_fail(
+c, _MY_CR_OUT_OF_SYNC, "Commands out of sync: read or close the streaming rows first"
+)
+end
 func _my_command(c: _MyConn*, cmd: int, arg: str): int:
 _my_free_result(c[0].pending)
 c[0].pending = null
@@ -103544,6 +103601,10 @@ c[0].err = ""
 c[0].field_count = 0
 if not c[0].ok:
 _my_fail(c, _MY_CR_SERVER_LOST, "MySQL server has gone away")
+ret 1
+end
+if c[0].stream != null:
+_my_busy(c)
 ret 1
 end
 c[0].seq = 0
@@ -103600,7 +103661,7 @@ _out_le(o, id, 4)
 _my_send(c, o)
 mem.Free(o.p)
 end
-func _my_exec_body(c: _MyConn*, id: i64, a: sql.Args): int:
+func _my_send_exec(c: _MyConn*, id: i64, a: sql.Args): bool:
 n := a.kinds.Len()
 c[0].seq = 0
 mut o := _out_new()
@@ -103663,7 +103724,10 @@ end
 end
 end
 end
-if not _my_send(c, o):
+ret _my_send(c, o)
+end
+func _my_exec_body(c: _MyConn*, id: i64, a: sql.Args): int:
+if not _my_send_exec(c, id, a):
 ret 1
 end
 mut status := _my_read_result(c, true, true)
@@ -103678,6 +103742,38 @@ end
 end
 ret 0
 end
+func _my_prepare(c: _MyConn*, query: str, a: sql.Args, id &: i64): bool:
+c[0].seq = 0
+mut o := _out_new()
+_out_byte(o, 22)
+_out_str(o, query)
+sent := _my_send(c, o)
+mem.Free(o.p)
+if not sent:
+ret false
+end
+mut pkt := _out_new()
+defer mem.Free(pkt.p)
+if not _my_read(c, pkt):
+ret false
+end
+if _rd(pkt.p, 0) == 255:
+_my_err_packet(c, pkt.p, pkt.len)
+ret false
+end
+id = _rd_le(pkt.p, 1, 4)
+ncols := _rd_le(pkt.p, 5, 2) as int
+nparams := _rd_le(pkt.p, 7, 2) as int
+if not _my_stmt_skip(c, nparams, pkt) or not _my_stmt_skip(c, ncols, pkt):
+ret false
+end
+if nparams != a.kinds.Len():
+_my_fail(c, 2034, "Invalid parameter number")
+_my_stmt_close(c, id)
+ret false
+end
+ret true
+end
 func _my_query_args(conn: void*, query: str, a: sql.Args): int:
 c := conn as _MyConn*
 _my_free_result(c[0].pending)
@@ -103689,33 +103785,12 @@ if not c[0].ok:
 _my_fail(c, _MY_CR_SERVER_LOST, "MySQL server has gone away")
 ret 1
 end
-c[0].seq = 0
-mut o := _out_new()
-_out_byte(o, 22)
-_out_str(o, query)
-sent := _my_send(c, o)
-mem.Free(o.p)
-if not sent:
+if c[0].stream != null:
+_my_busy(c)
 ret 1
 end
-mut pkt := _out_new()
-defer mem.Free(pkt.p)
-if not _my_read(c, pkt):
-ret 1
-end
-if _rd(pkt.p, 0) == 255:
-_my_err_packet(c, pkt.p, pkt.len)
-ret 1
-end
-id := _rd_le(pkt.p, 1, 4)
-ncols := _rd_le(pkt.p, 5, 2) as int
-nparams := _rd_le(pkt.p, 7, 2) as int
-if not _my_stmt_skip(c, nparams, pkt) or not _my_stmt_skip(c, ncols, pkt):
-ret 1
-end
-if nparams != a.kinds.Len():
-_my_fail(c, 2034, "Invalid parameter number")
-_my_stmt_close(c, id)
+mut id := 0 as i64
+if not _my_prepare(c, query, a, id):
 ret 1
 end
 rc := _my_exec_body(c, id, a)
@@ -103723,6 +103798,176 @@ if c[0].ok:
 _my_stmt_close(c, id)
 end
 ret rc
+end
+func _my_stream_open(conn: void*, query: str, a: sql.Args): void*:
+c := conn as _MyConn*
+if c[0].stream != null:
+_my_busy(c)
+ret null
+end
+_my_free_result(c[0].pending)
+c[0].pending = null
+c[0].errno = 0
+c[0].err = ""
+c[0].field_count = 0
+if not c[0].ok:
+_my_fail(c, _MY_CR_SERVER_LOST, "MySQL server has gone away")
+ret null
+end
+mut id := 0 as i64
+if not _my_prepare(c, query, a, id):
+ret null
+end
+if not _my_send_exec(c, id, a):
+ret null
+end
+mut pkt := _out_new()
+defer mem.Free(pkt.p)
+if not _my_read(c, pkt):
+ret null
+end
+head := _rd(pkt.p, 0)
+if head == 255:
+_my_err_packet(c, pkt.p, pkt.len)
+_my_stmt_close(c, id)
+ret null
+end
+if head == 0:
+mut at := 1 as i64
+c[0].affected = _rd_lenenc(pkt.p, at)
+c[0].insert_id = _rd_lenenc(pkt.p, at)
+mut status := _rd_le(pkt.p, at, 2) as int
+c[0].status = status
+until (status & _MY_MORE_RESULTS) != 0:
+status = _my_read_result(c, false, true)
+if status < 0:
+ret null
+end
+end
+_my_stmt_close(c, id)
+ret null
+end
+mut at0 := 0 as i64
+nf := _rd_lenenc(pkt.p, at0) as int
+decs := mem.AllocateZeroed((nf * 8 + 8) as u64) as i64*
+r := _my_read_columns(c, pkt, nf, decs)
+if r == null:
+mem.Free(decs as void*)
+ret null
+end
+s := mem.AllocateZeroed(size(_MyStream) as u64) as _MyStream*
+s[0] = _MyStream {}
+s[0].conn = conn
+s[0].res = r as void*
+s[0].decs = decs as void*
+s[0].stmt = id
+c[0].stream = s as void*
+ret s as void*
+end
+func _my_stream_drop_row(r: _MyRes*):
+each row in r[0].rows:
+cells := row as i64*
+repeat r[0].nfields in j:
+if cells[j] != 0:
+mem.Free(cells[j] as void*)
+end
+end
+mem.Free(row as void*)
+end
+r[0].rows.Clear()
+r[0].nrows = 0
+end
+func _my_stream_end(s: _MyStream*):
+s[0].done = true
+if s[0].conn == null:
+ret
+end
+c := s[0].conn as _MyConn*
+c[0].stream = null
+if c[0].ok:
+_my_stmt_close(c, s[0].stmt)
+end
+end
+func _my_stream_step(s: _MyStream*, keep: bool): bool:
+if s[0].done or s[0].conn == null:
+ret false
+end
+c := s[0].conn as _MyConn*
+r := s[0].res as _MyRes*
+_my_stream_drop_row(r)
+mut pkt := _out_new()
+defer mem.Free(pkt.p)
+if not _my_read(c, pkt):
+s[0].failed = true
+_my_stream_end(s)
+ret false
+end
+q := pkt.p
+if _rd(q, 0) == 254 and pkt.len < 9:
+mut status := 0
+if pkt.len >= 5:
+status = _rd_le(q, 3, 2) as int
+c[0].status = status
+end
+until (status & _MY_MORE_RESULTS) != 0:
+status = _my_read_result(c, false, true)
+if status < 0:
+s[0].failed = true
+status = 0
+end
+end
+_my_stream_end(s)
+ret false
+end
+if _rd(q, 0) == 255:
+_my_err_packet(c, q, pkt.len)
+s[0].failed = true
+_my_stream_end(s)
+ret false
+end
+if keep:
+_my_add_row(r, q, pkt.len, r[0].types as i64*, s[0].decs as i64*, true)
+end
+ret true
+end
+func _my_stream_next(stream: void*): bool:
+ret _my_stream_step(stream as _MyStream*, true)
+end
+func _my_stream_failed(stream: void*): bool:
+s := stream as _MyStream*
+ret s[0].failed
+end
+func _my_stream_result(stream: void*): void*:
+s := stream as _MyStream*
+ret s[0].res
+end
+func _my_stream_row(stream: void*): void*:
+s := stream as _MyStream*
+r := s[0].res as _MyRes*
+if r[0].nrows == 0:
+ret null
+end
+ret r[0].rows.Get(0) as void*
+end
+func _my_stream_close(stream: void*):
+s := stream as _MyStream*
+mut more := true
+until more:
+more = _my_stream_step(s, false)
+end
+_my_free_result(s[0].res)
+mem.Free(s[0].decs)
+mem.Free(stream)
+end
+func _my_stream_detach(c: _MyConn*):
+if c[0].stream == null:
+ret
+end
+s := c[0].stream as _MyStream*
+s[0].conn = null
+s[0].done = true
+s[0].failed = true
+c[0].stream = null
 end
 func _my_init(_conn: void*): void*:
 c := mem.AllocateZeroed(size(_MyConn) as u64) as _MyConn*
@@ -103765,6 +104010,7 @@ _out_byte(o, 1)
 _my_send(c, o)
 mem.Free(o.p)
 end
+_my_stream_detach(c)
 _my_close_socket(c)
 _my_free_result(c[0].pending)
 mem.Free(c[0].rbuf)
@@ -104024,6 +104270,14 @@ ret db.FreshRows(Result { handle = null })
 end
 ret db.FreshRows(Result { handle = _my_store_result(this.handle) })
 end
+@en "StreamArgs"
+@fa "پرسمان جریانی با مقدارها"
+pub func StreamArgs(query: str, args: sql.Args): dyn db.Rows:
+if this.handle == null:
+ret db.FreshRows(Stream { handle = null })
+end
+ret db.FreshRows(Stream { handle = _my_stream_open(this.handle, query, args) })
+end
 @en "ExecArgsTimeout"
 @fa "اجرای مهلت دار با مقدارها"
 pub func ExecArgsTimeout(query: str, args: sql.Args, ms: int): int:
@@ -104221,6 +104475,90 @@ this.handle = null
 ret 0
 end
 end
+@en "Stream"
+@fa "ردیف های جریانی"
+pub struct Stream:
+@en "handle"
+@fa "دسته"
+pub handle: void* = null
+@en "Ok"
+@fa "معتبر"
+pub func Ok(): bool: ret this.handle != null end
+@en "Next"
+@fa "بعدی"
+pub func Next(): bool:
+if this.handle == null:
+ret false
+end
+ret _my_stream_next(this.handle)
+end
+@en "Failed"
+@fa "ناموفق"
+pub func Failed(): bool:
+if this.handle == null:
+ret false
+end
+ret _my_stream_failed(this.handle)
+end
+@en "ColumnCount"
+@fa "تعداد ستون"
+pub func ColumnCount(): int:
+row := _stream_view(this.handle)
+ret row.ColumnCount()
+end
+@en "ColumnName"
+@fa "نام ستون"
+pub func ColumnName(col: int): str:
+row := _stream_view(this.handle)
+ret row.ColumnName(col)
+end
+@en "ColumnType"
+@fa "نوع ستون"
+pub func ColumnType(col: int): int:
+row := _stream_view(this.handle)
+ret row.ColumnType(col)
+end
+@en "IsNull"
+@fa "خالی است"
+pub func IsNull(col: int): bool:
+row := _stream_view(this.handle)
+ret row.IsNull(col)
+end
+@en "Text"
+@fa "متن"
+pub func Text(col: int): str:
+row := _stream_view(this.handle)
+ret row.Text(col)
+end
+@en "Int"
+@fa "عدد صحیح"
+pub func Int(col: int): int:
+row := _stream_view(this.handle)
+ret row.Int(col)
+end
+@en "Int64"
+@fa "عدد صحیح۶۴"
+pub func Int64(col: int): i64:
+row := _stream_view(this.handle)
+ret row.Int64(col)
+end
+@en "Float"
+@fa "عدد اعشار"
+pub func Float(col: int): f64:
+row := _stream_view(this.handle)
+ret row.Float(col)
+end
+@en "Close"
+@fa "بستن"
+pub func Close(): int:
+if this.handle == null:
+ret -1
+end
+_my_stream_close(this.handle)
+this.handle = null
+ret 0
+end
+end
 @en "Txn"
 @fa "تراکنش"
 pub struct Txn:
@@ -104254,6 +104592,12 @@ pub func QueryArgs(query: str, args: sql.Args): dyn db.Rows:
 d := Database { handle = this.handle }
 ret d.QueryArgs(query, args)
 end
+@en "StreamArgs"
+@fa "پرسمان جریانی با مقدارها"
+pub func StreamArgs(query: str, args: sql.Args): dyn db.Rows:
+d := Database { handle = this.handle }
+ret d.StreamArgs(query, args)
+end
 @en "Commit"
 @fa "ثبت تراکنش"
 pub func Commit(): int:
@@ -104272,6 +104616,12 @@ end
 d := Database { handle = this.handle }
 ret d.Exec("ROLLBACK")
 end
+end
+func _stream_view(handle: void*): Result:
+if handle == null:
+ret Result { handle = null }
+end
+ret Result { handle = _my_stream_result(handle), row = _my_stream_row(handle) }
 end
 func _my_whole(s: str): bool:
 n := s.Len()
@@ -104566,6 +104916,11 @@ end
 @fa "پرسمان مهلت دار با مقدارها"
 pub func QueryArgsTimeout(d: Database, query: str, args: sql.Args, ms: int): dyn db.Rows:
 ret d.QueryArgsTimeout(query, args, ms)
+end
+@en "StreamArgs"
+@fa "پرسمان جریانی با مقدارها"
+pub func StreamArgs(d: Database, query: str, args: sql.Args): dyn db.Rows:
+ret d.StreamArgs(query, args)
 end
 @en "QueryOk"
 @fa "پرسمان معتبر"
@@ -109757,6 +110112,10 @@ func PQuser(conn: void*): str
 func PQhost(conn: void*): str
 func PQport(conn: void*): str
 end
+struct _MockStream:
+pub res: void* = null
+pub row: int = -1
+end
 func _pq_connectdb(conninfo: str): void*:
 ret PQconnectdb(conninfo)
 end
@@ -109815,6 +110174,44 @@ ret 0
 end
 func _pq_exec_cached(conn: void*, query: str, values: Vector<str>, nulls: Vector<bool>): void*:
 ret _pq_exec_params(conn, query, values, nulls)
+end
+func _pq_stream_open(conn: void*, query: str, values: Vector<str>, nulls: Vector<bool>): void*:
+res := _pq_exec_params(conn, query, values, nulls)
+if res == null:
+ret null
+end
+if PQresultStatus(res) != 2:
+PQclear(res)
+ret null
+end
+s := mem.AllocateZeroed(size(_MockStream) as u64) as _MockStream*
+s[0] = _MockStream {}
+s[0].res = res
+ret s as void*
+end
+func _pq_stream_next(stream: void*): bool:
+s := stream as _MockStream*
+if s[0].row + 1 >= PQntuples(s[0].res):
+ret false
+end
+s[0].row++
+ret true
+end
+func _pq_stream_failed(stream: void*): bool:
+ret stream == null
+end
+func _pq_stream_result(stream: void*): void*:
+s := stream as _MockStream*
+ret s[0].res
+end
+func _pq_stream_row(stream: void*): int:
+s := stream as _MockStream*
+ret s[0].row
+end
+func _pq_stream_close(stream: void*):
+s := stream as _MockStream*
+PQclear(s[0].res)
+mem.Free(stream)
 end
 func _pq_result_status(res: void*): int:
 ret PQresultStatus(res)
@@ -109910,6 +110307,7 @@ pub stmt_limit: int = 0
 pub stmt_seq: int = 0
 pub stmt_sql: Vector<str> = Vector {} as Vector<str>
 pub stmt_name: Vector<str> = Vector {} as Vector<str>
+pub stream: void* = null
 end
 struct _PgResult:
 pub status: int = 0
@@ -109923,6 +110321,12 @@ pub names: Vector<str> = Vector {} as Vector<str>
 pub types: Vector<int> = Vector {} as Vector<int>
 pub values: Vector<str> = Vector {} as Vector<str>
 pub nulls: Vector<bool> = Vector {} as Vector<bool>
+end
+struct _PgStream:
+pub conn: void* = null
+pub cur: void* = null
+pub done: bool = false
+pub failed: bool = false
 end
 struct _PgOut:
 pub p: void* = null
@@ -110675,6 +111079,22 @@ ret 0
 end
 ret 1
 end
+func _pg_detach(c: _PgConn*):
+if c[0].stream == null:
+ret
+end
+s := c[0].stream as _PgStream*
+s[0].conn = null
+s[0].done = true
+s[0].failed = true
+c[0].stream = null
+end
+func _pg_busy(c: _PgConn*): void*:
+c[0].err = "ERROR:  another command is already in progress: read or close the streaming rows first\n"
+r := _pq_result_new(_PG_FATAL_ERROR)
+r[0].err = c[0].err
+ret r as void*
+end
 func _pq_finish(conn: void*):
 c := conn as _PgConn*
 if c[0].ok:
@@ -110684,6 +111104,7 @@ _out_end(o, at)
 _pg_send(c, o)
 mem.Free(o.p)
 end
+_pg_detach(c)
 _pg_close_socket(c)
 _pq_stmt_forget(c)
 c[0].stmt_sql.Free()
@@ -110704,6 +111125,7 @@ ret c[0].timeout_ms
 end
 func _pq_reset(conn: void*):
 c := conn as _PgConn*
+_pg_detach(c)
 _pg_close_socket(c)
 _pq_stmt_forget(c)
 _pg_open(c)
@@ -110730,6 +111152,9 @@ r := _pq_result_new(_PG_FATAL_ERROR)
 r[0].err = c[0].err
 ret r as void*
 end
+if c[0].stream != null:
+ret _pg_busy(c)
+end
 c[0].err = ""
 mut o := _out_new()
 defer mem.Free(o.p)
@@ -110742,6 +111167,37 @@ r[0].err = c[0].err
 ret r as void*
 end
 ret _pq_collect(c)
+end
+func _pg_read_description(c: _PgConn*, cur: _PgResult*, body: i64, blen: i64):
+p := c[0].rbuf
+n := _rd_i16(p, body)
+cur[0].nfields = n
+mut i := body + 2
+repeat n:
+l := _cstr_len(p, i, body + blen)
+cur[0].names.Push(_copy_str(p, i, l))
+i = i + l + 1
+cur[0].types.Push(_rd_i32(p, i + 6) as int)
+i += 18
+end
+end
+func _pg_read_row(c: _PgConn*, cur: _PgResult*, body: i64):
+p := c[0].rbuf
+n := _rd_i16(p, body)
+mut i := body + 2
+repeat n:
+l := _rd_i32(p, i)
+i += 4
+if l < 0:
+cur[0].values.Push(_copy_str(p, i, 0))
+cur[0].nulls.Push(true)
+else:
+cur[0].values.Push(_copy_str(p, i, l))
+cur[0].nulls.Push(false)
+i += l
+end
+end
+cur[0].nrows++
 end
 func _pq_collect(c: _PgConn*): void*:
 mut cur := null as _PgResult*
@@ -110768,33 +111224,10 @@ end
 if kind == 84:
 _pq_clear(cur as void*)
 cur = _pq_result_new(PGRES_TUPLES_OK)
-n := _rd_i16(p, body)
-cur[0].nfields = n
-mut i := body + 2
-repeat n:
-l := _cstr_len(p, i, body + blen)
-cur[0].names.Push(_copy_str(p, i, l))
-i = i + l + 1
-cur[0].types.Push(_rd_i32(p, i + 6) as int)
-i += 18
-end
+_pg_read_description(c, cur, body, blen)
 else kind == 68:
 if cur != null:
-n := _rd_i16(p, body)
-mut i := body + 2
-repeat n:
-l := _rd_i32(p, i)
-i += 4
-if l < 0:
-cur[0].values.Push(_copy_str(p, i, 0))
-cur[0].nulls.Push(true)
-else:
-cur[0].values.Push(_copy_str(p, i, l))
-cur[0].nulls.Push(false)
-i += l
-end
-end
-cur[0].nrows++
+_pg_read_row(c, cur, body)
 end
 else kind == 67:
 tag := _copy_str(p, body, _cstr_len(p, body, body + blen))
@@ -110866,7 +111299,7 @@ c[0].stmt_limit = 0
 else:
 c[0].stmt_limit = limit
 end
-if c[0].stmt_limit == 0:
+if c[0].stmt_limit == 0 and c[0].stream == null:
 _pq_stmt_drop(c)
 end
 end
@@ -110901,6 +111334,9 @@ ret r[0].sqlstate == "26000" or r[0].sqlstate == "0A000"
 end
 func _pq_exec_cached(conn: void*, sql: str, values: Vector<str>, nulls: Vector<bool>): void*:
 c := conn as _PgConn*
+if c[0].ok and c[0].stream != null:
+ret _pg_busy(c)
+end
 if c[0].stmt_limit <= 0 or not c[0].ok:
 ret _pq_exec_params(conn, sql, values, nulls)
 end
@@ -110986,22 +111422,8 @@ ret r as void*
 end
 ret _pq_collect(c)
 end
-func _pq_exec_params(conn: void*, sql: str, values: Vector<str>, nulls: Vector<bool>): void*:
-c := conn as _PgConn*
-if not c[0].ok:
-r := _pq_result_new(_PG_FATAL_ERROR)
-r[0].err = c[0].err
-ret r as void*
-end
+func _pg_unnamed_packet(o &: _PgOut, sql: str, values: Vector<str>, nulls: Vector<bool>):
 n := values.Len()
-if n > 65535:
-r := _pq_result_new(_PG_FATAL_ERROR)
-r[0].err = "ERROR:  too many parameters\n"
-ret r as void*
-end
-c[0].err = ""
-mut o := _out_new()
-defer mem.Free(o.p)
 mut at := _out_begin(o, 80)
 _out_cstr(o, "")
 _out_cstr(o, sql)
@@ -111035,12 +111457,159 @@ _out_i32(o, 0)
 _out_end(o, at)
 at = _out_begin(o, 83)
 _out_end(o, at)
+end
+func _pq_exec_params(conn: void*, sql: str, values: Vector<str>, nulls: Vector<bool>): void*:
+c := conn as _PgConn*
+if not c[0].ok:
+r := _pq_result_new(_PG_FATAL_ERROR)
+r[0].err = c[0].err
+ret r as void*
+end
+n := values.Len()
+if n > 65535:
+r := _pq_result_new(_PG_FATAL_ERROR)
+r[0].err = "ERROR:  too many parameters\n"
+ret r as void*
+end
+if c[0].stream != null:
+ret _pg_busy(c)
+end
+c[0].err = ""
+mut o := _out_new()
+defer mem.Free(o.p)
+_pg_unnamed_packet(o, sql, values, nulls)
 if not _pg_send(c, o):
 r := _pq_result_new(_PG_FATAL_ERROR)
 r[0].err = c[0].err
 ret r as void*
 end
 ret _pq_collect(c)
+end
+func _pq_stream_open(conn: void*, sql: str, values: Vector<str>, nulls: Vector<bool>): void*:
+c := conn as _PgConn*
+if not c[0].ok:
+ret null
+end
+if c[0].stream != null:
+_pq_clear(_pg_busy(c))
+ret null
+end
+if values.Len() > 65535:
+c[0].err = "ERROR:  too many parameters\n"
+ret null
+end
+c[0].err = ""
+mut o := _out_new()
+defer mem.Free(o.p)
+_pg_unnamed_packet(o, sql, values, nulls)
+if not _pg_send(c, o):
+ret null
+end
+until true:
+mut kind := 0
+mut body := 0 as i64
+mut blen := 0 as i64
+if not _pg_next(c, kind, body, blen):
+ret null
+end
+if kind == 84:
+cur := _pq_result_new(PGRES_TUPLES_OK)
+_pg_read_description(c, cur, body, blen)
+s := mem.AllocateZeroed(size(_PgStream) as u64) as _PgStream*
+s[0] = _PgStream {}
+s[0].conn = conn
+s[0].cur = cur as void*
+c[0].stream = s as void*
+ret s as void*
+end
+if kind == 69:
+c[0].err = _pg_error_text(c[0].rbuf, body, blen)
+_pq_clear(_pq_collect(c))
+ret null
+end
+if kind == 110:
+_pq_clear(_pq_collect(c))
+ret null
+end
+if kind == 90:
+c[0].tx_status = _rd_u8(c[0].rbuf, body)
+ret null
+end
+end
+end
+func _pg_stream_drop_row(cur: _PgResult*):
+each v in cur[0].values:
+mem.Free(v as void*)
+end
+cur[0].values.Clear()
+cur[0].nulls.Clear()
+cur[0].nrows = 0
+end
+func _pg_stream_end(s: _PgStream*):
+s[0].done = true
+if s[0].conn == null:
+ret
+end
+c := s[0].conn as _PgConn*
+c[0].stream = null
+end
+func _pg_stream_step(s: _PgStream*, keep: bool): bool:
+if s[0].done or s[0].conn == null:
+ret false
+end
+c := s[0].conn as _PgConn*
+cur := s[0].cur as _PgResult*
+_pg_stream_drop_row(cur)
+until true:
+mut kind := 0
+mut body := 0 as i64
+mut blen := 0 as i64
+if not _pg_next(c, kind, body, blen):
+s[0].failed = true
+_pg_stream_end(s)
+ret false
+end
+if kind == 68:
+if keep:
+_pg_read_row(c, cur, body)
+end
+ret true
+end
+if kind == 69:
+s[0].failed = true
+c[0].err = _pg_error_text(c[0].rbuf, body, blen)
+end
+if kind == 90:
+c[0].tx_status = _rd_u8(c[0].rbuf, body)
+_pg_stream_end(s)
+ret false
+end
+end
+end
+func _pq_stream_next(stream: void*): bool:
+ret _pg_stream_step(stream as _PgStream*, true)
+end
+func _pq_stream_failed(stream: void*): bool:
+s := stream as _PgStream*
+ret s[0].failed
+end
+func _pq_stream_result(stream: void*): void*:
+s := stream as _PgStream*
+ret s[0].cur
+end
+func _pq_stream_row(stream: void*): int:
+s := stream as _PgStream*
+cur := s[0].cur as _PgResult*
+ret cur[0].nrows > 0 ? 0 : -1
+end
+func _pq_stream_close(stream: void*):
+s := stream as _PgStream*
+mut more := true
+until more:
+more = _pg_stream_step(s, false)
+end
+_pq_clear(s[0].cur)
+mem.Free(stream)
 end
 func _pq_result_status(res: void*): int:
 r := res as _PgResult*
@@ -111332,6 +111901,19 @@ ret db.FreshRows(Rows { handle = null })
 end
 ret db.FreshRows(Rows { handle = res, row = -1, count = _pq_ntuples(res) })
 end
+@en "StreamArgs"
+@fa "پرسمان جریانی با مقدارها"
+pub func StreamArgs(query: str, args: sql.Args): dyn db.Rows:
+if this.handle == null:
+ret db.FreshRows(Stream { handle = null })
+end
+mut values := Vector {} as Vector<str>
+mut nulls := Vector {} as Vector<bool>
+_split_args(args, values, nulls)
+open := _pq_stream_open(this.handle, query, values, nulls)
+_free_split(values, nulls)
+ret db.FreshRows(Stream { handle = open })
+end
 @en "ExecArgsTimeout"
 @fa "اجرای مهلت دار با مقدارها"
 pub func ExecArgsTimeout(query: str, args: sql.Args, ms: int): int:
@@ -111562,6 +112144,90 @@ this.handle = null
 ret 0
 end
 end
+@en "Stream"
+@fa "ردیف های جریانی"
+pub struct Stream:
+@en "handle"
+@fa "دسته"
+pub handle: void* = null
+@en "Ok"
+@fa "معتبر"
+pub func Ok(): bool: ret this.handle != null end
+@en "Next"
+@fa "بعدی"
+pub func Next(): bool:
+if this.handle == null:
+ret false
+end
+ret _pq_stream_next(this.handle)
+end
+@en "Failed"
+@fa "ناموفق"
+pub func Failed(): bool:
+if this.handle == null:
+ret false
+end
+ret _pq_stream_failed(this.handle)
+end
+@en "ColumnCount"
+@fa "تعداد ستون"
+pub func ColumnCount(): int:
+row := _stream_view(this.handle)
+ret row.ColumnCount()
+end
+@en "ColumnName"
+@fa "نام ستون"
+pub func ColumnName(col: int): str:
+row := _stream_view(this.handle)
+ret row.ColumnName(col)
+end
+@en "ColumnType"
+@fa "نوع ستون"
+pub func ColumnType(col: int): int:
+row := _stream_view(this.handle)
+ret row.ColumnType(col)
+end
+@en "IsNull"
+@fa "خالی است"
+pub func IsNull(col: int): bool:
+row := _stream_view(this.handle)
+ret row.IsNull(col)
+end
+@en "Text"
+@fa "متن"
+pub func Text(col: int): str:
+row := _stream_view(this.handle)
+ret row.Text(col)
+end
+@en "Int"
+@fa "عدد صحیح"
+pub func Int(col: int): int:
+row := _stream_view(this.handle)
+ret row.Int(col)
+end
+@en "Int64"
+@fa "عدد صحیح۶۴"
+pub func Int64(col: int): i64:
+row := _stream_view(this.handle)
+ret row.Int64(col)
+end
+@en "Float"
+@fa "عدد اعشار"
+pub func Float(col: int): f64:
+row := _stream_view(this.handle)
+ret row.Float(col)
+end
+@en "Close"
+@fa "بستن"
+pub func Close(): int:
+if this.handle == null:
+ret -1
+end
+_pq_stream_close(this.handle)
+this.handle = null
+ret 0
+end
+end
 @en "Txn"
 @fa "تراکنش"
 pub struct Txn:
@@ -111595,6 +112261,12 @@ pub func QueryArgs(query: str, args: sql.Args): dyn db.Rows:
 d := Database { handle = this.handle }
 ret d.QueryArgs(query, args)
 end
+@en "StreamArgs"
+@fa "پرسمان جریانی با مقدارها"
+pub func StreamArgs(query: str, args: sql.Args): dyn db.Rows:
+d := Database { handle = this.handle }
+ret d.StreamArgs(query, args)
+end
 @en "Commit"
 @fa "ثبت تراکنش"
 pub func Commit(): int:
@@ -111618,6 +112290,13 @@ end
 d := Database { handle = this.handle }
 ret d.Exec("ROLLBACK")
 end
+end
+func _stream_view(handle: void*): Rows:
+if handle == null:
+ret Rows { handle = null }
+end
+at := _pq_stream_row(handle)
+ret Rows { handle = _pq_stream_result(handle), row = at, count = at + 1 }
 end
 func _split_args(a: sql.Args, values &: Vector<str>, nulls &: Vector<bool>):
 mut i := 0
@@ -111812,6 +112491,11 @@ pub func ExecArgs(d: Database, query: str, args: sql.Args): int: ret d.ExecArgs(
 @fa "پرسمان با مقدارها"
 pub func QueryArgs(d: Database, query: str, args: sql.Args): dyn db.Rows:
 ret d.QueryArgs(query, args)
+end
+@en "StreamArgs"
+@fa "پرسمان جریانی با مقدارها"
+pub func StreamArgs(d: Database, query: str, args: sql.Args): dyn db.Rows:
+ret d.StreamArgs(query, args)
 end
 @en "Quote"
 @fa "نقل قول"
@@ -401474,12 +402158,9 @@ std/mem/mem.salam17
 std/str/str.salam19
 std/conv/conv.salam27
 std/encoding/encoding.salam2
-3211
+3111
 crypto_POW2285
 const crypto_POW2 = [1n, 2n, 4n, 8n, 16n, 32n, 64n, 128n, 256n, 512n, 1024n, 2048n, 4096n, 8192n, 16384n, 32768n, 65536n, 131072n, 262144n, 524288n, 1048576n, 2097152n, 4194304n, 8388608n, 16777216n, 33554432n, 67108864n, 134217728n, 268435456n, 536870912n, 1073741824n, 2147483648n];
-32
-crypto_PBKDF2_DEFAULT_ITERATIONS47
-const crypto_PBKDF2_DEFAULT_ITERATIONS = 1000;
 15
 crypto_SHA256_K842
 const crypto_SHA256_K = [1116352408n, 1899447441n, 3049323471n, 3921009573n, 961987163n, 1508970993n, 2453635748n, 2870763221n, 3624381080n, 310598401n, 607225278n, 1426881987n, 1925078388n, 2162078206n, 2614888103n, 3248222580n, 3835390401n, 4022224774n, 264347078n, 604807628n, 770255983n, 1249150122n, 1555081692n, 1996064986n, 2554220882n, 2821834349n, 2952996808n, 3210313671n, 3336571891n, 3584528711n, 113926993n, 338241895n, 666307205n, 773529912n, 1294757372n, 1396182291n, 1695183700n, 1986661051n, 2177026350n, 2456956037n, 2730485921n, 2820302411n, 3259730800n, 3345764771n, 3516065817n, 3600352804n, 4094571909n, 275423344n, 430227734n, 506948616n, 659060556n, 883997877n, 958139571n, 1322822218n, 1537002063n, 1747873779n, 1955562222n, 2024104815n, 2227730452n, 2361852424n, 2428436474n, 2756734187n, 3204031479n, 3329325298n];
@@ -402961,22 +403642,17 @@ function crypto_Pbkdf2HmacSha256Hex(password, salt, iterations, keylen) {
     return __retv12;
 }
 19
-crypto_HashPassword259
+crypto_HashPassword125
 function crypto_HashPassword(password) {
-    let salt = crypto_RandomHex(16);
-    let dk = crypto_Pbkdf2HmacSha256Hex(password, salt, crypto_PBKDF2_DEFAULT_ITERATIONS, 32);
-    let rounds = String(1000n);
-    return `pbkdf2-sha256$${rounds}$${salt}$${dk}`;
+    return crypto_HashPasswordRounds(password, crypto_RecommendedPasswordRounds);
 }
 25
-crypto_HashPasswordRounds305
+crypto_HashPasswordRounds289
 function crypto_HashPasswordRounds(password, rounds) {
-    if (rounds < 1) {
-        return crypto_HashPassword(password);
-    }
+    let n = rounds < 1 ? crypto_RecommendedPasswordRounds : rounds;
     let salt = crypto_RandomHex(16);
-    let dk = crypto_Pbkdf2HmacSha256Hex(password, salt, rounds, 32);
-    return `pbkdf2-sha256$${String(BigInt(rounds))}$${salt}$${dk}`;
+    let dk = crypto_Pbkdf2HmacSha256Hex(password, salt, n, 32);
+    return `pbkdf2-sha256$${String(BigInt(n))}$${salt}$${dk}`;
 }
 21
 crypto_PasswordRounds714
@@ -504326,6 +505002,8 @@ if _pc_cap_h.Get(i) == c:
 body = _pc_cap_body.Get(i)
 bad = _pc_cap_bad.Get(i)
 ctags = _pc_cap_tags.Get(i)
+_pc_cap_body.Set(i, "")
+_pc_cap_tags.Set(i, "")
 end
 i++
 end
@@ -505260,7 +505938,10 @@ close := _ci_find(p, n, e + 1, "</select")
 if close >= 0:
 mut ce := _tag_end(p, n, close)
 if ce < 0: ce = close end
-if name.Len() > 0 and json.Has(vals, name):
+mut many := Vector {} as Vector<int>
+multiple := _attr_at(tag, "multiple", many)
+many.Free()
+if not multiple and name.Len() > 0 and json.Has(vals, name):
 v := json.Get(vals, name)
 options := _options_pick(html, e + 1, close, v)
 str.BufAppend(sb, options)

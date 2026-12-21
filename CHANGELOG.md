@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- New page element `qr code` (Persian `کد کیوآر`) with `value` and `error correction`. It works on the web, also with a value taken from page state, and in native windows. Part of #5688.
+- New page elements `map view` and `map marker` (Persian `نمای نقشه` and `نشانگر نقشه`): a centre, a zoom level and markers that can be tapped. No tile server is used by default: give `tile url` and `attribution` to draw tiles (web only, native windows show the markers on a plain background). `map:` still means the HTML image map. Part of #5677.
 - `net.escl` scans from network scanners over eSCL (AirScan): capabilities, flatbed and document feeder, and a multi page PDF of the scans. Part of #5695.
 - `encoding.ical` reads and writes iCalendar (`.ics`) files: events, tasks and reminders, with Persian text, folded lines and dates. Part of #5678.
 - `encoding.datamatrix` makes DataMatrix (ECC 200) codes from any text as SVG or an image, and `encoding.barcode` makes and reads UPC-E. Checked against an independent reader. Part of #5688.

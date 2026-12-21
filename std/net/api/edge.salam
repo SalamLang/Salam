@@ -16,11 +16,10 @@ package api
 import ctx
 import log
 import net.http
+import net.metrics
 import str
 import mem
 import sync
-
-const _MB_STRIDE := 14
 
 const _API_SPOOL_BYTES := 1048576
 
@@ -36,13 +35,13 @@ mut _enc_min := 1024
 
 mut _metrics_on := false
 
-mut _m_mu := sync.NewMutex()
+mut _mx_ready := false
 
-mut _m_index := HashMap {} as HashMap<str, int>
+mut _mx_req := metrics.Counter {}
 
-mut _m_labels := Vector {} as Vector<str>
+mut _mx_err := metrics.Counter {}
 
-mut _m_vals := Vector {} as Vector<i64>
+mut _mx_dur := metrics.Histogram {}
 
 func _edge_apply(s: Settings):
     _timeout_ms = _parse_ms(s.timeout)
@@ -204,154 +203,39 @@ func _deliver(c: _Call*, status: int, p: void*, n: int, ct: str):
     _compress(c)
 end
 
-func _label_esc(b &: str.StringBuilder, s: str):
-    repeat s.Len() in i:
-        ch := _byte(s, i)
-        if ch == 34 or ch == 92:
-            str.BufAppendChar(b, 92)
-            str.BufAppendChar(b, ch)
-        else ch == 10:
-            str.BufAppend(b, "\\n")
-        else:
-            str.BufAppendChar(b, ch)
-        end
-    end
-end
-
-func _bucket_ms(i: int): i64:
-    ret match i:
-        0: 5 end
-        1: 10 end
-        2: 25 end
-        3: 50 end
-        4: 100 end
-        5: 250 end
-        6: 500 end
-        7: 1000 end
-        8: 2500 end
-        9: 5000 end
-        else: 10000 end
-    end
-end
-
-func _bucket_le(i: int): str:
-    ret match i:
-        0: "0.005" end
-        1: "0.01" end
-        2: "0.025" end
-        3: "0.05" end
-        4: "0.1" end
-        5: "0.25" end
-        6: "0.5" end
-        7: "1" end
-        8: "2.5" end
-        9: "5" end
-        10: "10" end
-        else: "+Inf" end
-    end
+func _metrics_init():
+    if _mx_ready: ret end
+    _mx_req = metrics.NewCounter("api_requests_total", "Calls answered, by method, route and status.")
+    _mx_err = metrics.NewCounter("api_errors_total", "Calls answered with a status of 500 or more.")
+    _mx_dur = metrics.NewHistogram("api_request_duration_seconds", "Time from the start of a call to its answer.")
+    _mx_ready = true
 end
 
 func _metric_add(method: str, pattern: str, status: int, ms: i64):
-    mut b := str.NewBuilder()
-    str.BufAppend(b, "method=\"")
-    _label_esc(b, method)
-    str.BufAppend(b, "\",route=\"")
-    if pattern.Len() == 0:
-        str.BufAppend(b, "unmatched")
-    else:
-        _label_esc(b, pattern)
+    _metrics_init()
+    m := metrics.Label("method", method)
+    defer mem.Free(m as void*)
+    mut route := "unmatched"
+    if pattern.Len() > 0: route = pattern end
+    r := metrics.Label("route", route)
+    defer mem.Free(r as void*)
+    st := str.FromInt(status as i64)
+    defer mem.Free(st as void*)
+    s := metrics.Label("status", st)
+    defer mem.Free(s as void*)
+    labels := m + "," + r + "," + s
+    defer mem.Free(labels as void*)
+    metrics.IncLabels(_mx_req, labels)
+    if status >= 500:
+        metrics.IncLabels(_mx_err, labels)
     end
-    str.BufAppend(b, "\",status=\"")
-    str.BufAppendInt(b, status as i64)
-    str.BufAppend(b, "\"")
-    key := str.BufStr(b)
-    str.BufFree(b)
-    sync.Lock(_m_mu)
-    mut row := -1
-    if _m_index.Has(key):
-        row = _m_index.Get(key)
-        mem.Free(key as void*)
-    else:
-        row = _m_labels.Len()
-        _m_labels.Push(key)
-        _m_index.Put(key, row)
-        repeat _MB_STRIDE:
-            _m_vals.Push(0 as i64)
-        end
-    end
-    base := row * _MB_STRIDE
-    _m_vals.Set(base, _m_vals.Get(base) + 1)
-    _m_vals.Set(base + 1, _m_vals.Get(base + 1) + ms)
-    repeat 12 in i:
-        if i == 11 or ms <= _bucket_ms(i):
-            _m_vals.Set(base + 2 + i, _m_vals.Get(base + 2 + i) + 1)
-        end
-    end
-    sync.Unlock(_m_mu)
-end
-
-func _secs(b &: str.StringBuilder, ms: i64):
-    str.BufAppendInt(b, ms / 1000)
-    rest := ms % 1000
-    if rest == 0: ret end
-    str.BufAppendChar(b, 46)
-    if rest < 100: str.BufAppendChar(b, 48) end
-    if rest < 10: str.BufAppendChar(b, 48) end
-    str.BufAppendInt(b, rest)
+    metrics.ObserveLabels(_mx_dur, labels, ms)
 end
 
 func _metrics_text(): str:
-    mut b := str.NewBuilder()
-    defer str.BufFree(b)
-    sync.Lock(_m_mu)
-    str.BufAppend(b, "# HELP api_requests_total Calls answered, by method, route and status.\n")
-    str.BufAppend(b, "# TYPE api_requests_total counter\n")
-    repeat _m_labels.Len() in r:
-        str.BufAppend(b, "api_requests_total{")
-        str.BufAppend(b, _m_labels.Get(r))
-        str.BufAppend(b, "} ")
-        str.BufAppendInt(b, _m_vals.Get(r * _MB_STRIDE))
-        str.BufAppendChar(b, 10)
-    end
-    str.BufAppend(b, "# HELP api_errors_total Calls answered with a status of 500 or more.\n")
-    str.BufAppend(b, "# TYPE api_errors_total counter\n")
-    repeat _m_labels.Len() in r:
-        l := _m_labels.Get(r)
-        if str.Contains(l, "status=\"5"):
-            str.BufAppend(b, "api_errors_total{")
-            str.BufAppend(b, l)
-            str.BufAppend(b, "} ")
-            str.BufAppendInt(b, _m_vals.Get(r * _MB_STRIDE))
-            str.BufAppendChar(b, 10)
-        end
-    end
-    str.BufAppend(b, "# HELP api_request_duration_seconds Time from the start of a call to its answer.\n")
-    str.BufAppend(b, "# TYPE api_request_duration_seconds histogram\n")
-    repeat _m_labels.Len() in r:
-        l := _m_labels.Get(r)
-        base := r * _MB_STRIDE
-        repeat 12 in i:
-            str.BufAppend(b, "api_request_duration_seconds_bucket{")
-            str.BufAppend(b, l)
-            str.BufAppend(b, ",le=\"")
-            str.BufAppend(b, _bucket_le(i))
-            str.BufAppend(b, "\"} ")
-            str.BufAppendInt(b, _m_vals.Get(base + 2 + i))
-            str.BufAppendChar(b, 10)
-        end
-        str.BufAppend(b, "api_request_duration_seconds_sum{")
-        str.BufAppend(b, l)
-        str.BufAppend(b, "} ")
-        _secs(b, _m_vals.Get(base + 1))
-        str.BufAppendChar(b, 10)
-        str.BufAppend(b, "api_request_duration_seconds_count{")
-        str.BufAppend(b, l)
-        str.BufAppend(b, "} ")
-        str.BufAppendInt(b, _m_vals.Get(base))
-        str.BufAppendChar(b, 10)
-    end
-    sync.Unlock(_m_mu)
-    ret str.BufStr(b)
+    _metrics_init()
+    metrics.UpdateProcess()
+    ret metrics.Render()
 end
 
 func _access_log(c: _Call*, status: int, ms: i64):

@@ -148,6 +148,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The expected output of `stdlib/sql/asserts` follows the `throw` that `salam sql generate` writes since #5988, and the one of `stdlib/video_vp8` (en and fa) counts the 186 checks the program runs. Fixes #6147.
 - `tools/bash/run-tests.sh` no longer drops every example after the first `.alsa` test on a host that has libasound: `alsa_available` reused the loop variable `dir`, so the rest of the section was looked up under `/sbin` and never run, while the run still ended with 0 failed. `run-tests.sh stdlib` ran 317 jobs before and runs 1878 now. Fixes #6105.
 - `println 0.1 as f32` and other constant f32 arguments printed the widened double (`0.10000000149011612`) on the c and native backends while a runtime f32 and the vm printed `0.1`. A constant f32 print argument is now formatted as an f32. Fixes #6080.
 - A layout with thousands of nested `if` or `each` blocks made `salam check` and `salam lsp --analyze` die with a stack overflow (SIGSEGV). Layout `if` and `each` now count against the same nesting limit as elements, and a layout `else` chain stops at 256 arms like the statement form. Both report an error instead. Fixes #6138.

@@ -166,6 +166,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A Persian struct can satisfy an interface of a std package, such as `session.Store` or `tui.Widget`, by giving its methods the Persian names the interface declares. Before, `check` reported every method as missing. (#6234)
 - `db.postgres` with a statement cache: a stale statement found inside a failed transaction is now released after the rollback. Before, the `DEALLOCATE` was refused and the statement stayed on the server until the connection closed. (#6252)
 - `db.Pool`: `db.Conn`, `db.Size`, `db.Idle` and `db.InUse` read the pool under its lock, so a thread can no longer read a freed list while another one adds a connection. They take the pool by reference. (#6198)
 - Sessions: `session.Save` and `Commit` no longer bring back a session that was destroyed after the request loaded it. The `Store` interface has a new method `Update(s): bool`, which changes a session only while it exists; `Save` creates one. A store you wrote yourself must add it, and `Session` has a `stored` field that says which of the two `session.Save` uses. (#6209)

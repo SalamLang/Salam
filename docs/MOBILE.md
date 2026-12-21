@@ -473,13 +473,14 @@ function appears under a neighbour. On iOS SIGTERM flushes the output and exits.
   `email`, `url`, `search`, `none`), `enterkeyhint` (`enter`, `done`, `go`,
   `next`, `previous`, `search`, `send`), `autocapitalize`, `autocorrect`,
   `spellcheck` and `autocomplete` (`username`, `password`, `new-password`,
-  `one-time-code`, `email`, `tel`, `name`) pick the Android `inputType` and
+  `one-time-code`, `email`, `tel`, `name`, `cc-number`, `cc-exp`,
+  `cc-exp-month`, `cc-exp-year`, `cc-csc`, `postal-code`, `street-address`) pick the Android `inputType` and
   `imeOptions` and the iOS keyboard type, return key, capitalization,
   correction, secure entry and content type. `inputmode = none` shows no
   keyboard. Enter in a single line input runs the hint: `next` and `previous`
   move the focus, `done` closes the keyboard, anything else submits the form.
   A textarea keeps Enter for a new line. `autocomplete` sets the iOS content
-  type. On Android 8 and newer it also gives the focused input an Autofill
+  type (iOS gets none for the card expiry and security code values). On Android 8 and newer it also gives the focused input an Autofill
   hint (one input at a time); `password` and `new-password` are only offered
   on a `type = "password"` input with no `inputmode`. `one-time-code` lets the keyboard offer a
   code from an SMS where the phone supports it, with no permission. Android

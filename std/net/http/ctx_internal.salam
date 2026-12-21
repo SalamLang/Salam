@@ -972,6 +972,38 @@ func _content_length(head: str, head_len: int): i64:
     ret 0
 end
 
+// True for an HTTP/1.1 head that carries "Expect: 100-continue": the client holds
+// the body back until it hears the interim answer.
+func _expects_continue(head: str, head_len: int): bool:
+    first_end := _scan_crlf(head, 0, head_len)
+    if first_end < 8 or not _eq_at(head, first_end - 8, "HTTP/1.1"): ret false end
+    mut pos := first_end + 2
+    until pos < head_len:
+        line_end := _scan_crlf(head, pos, head_len)
+        if line_end < 0 or line_end >= head_len: break end
+        colon := _scan_byte(head, pos, line_end, 58)
+        if colon >= 0 and colon - pos == 6 and _eq_at_fold(head, pos, "expect"):
+            mut vs := colon + 1
+            until vs < line_end and _ows_at(head, vs):
+                vs++
+            end
+            mut ve := line_end
+            until ve > vs and _ows_at(head, ve - 1):
+                ve--
+            end
+            if ve - vs == 12 and _eq_at_fold(head, vs, "100-continue"): ret true end
+        end
+        pos = line_end + 2
+    end
+    ret false
+end
+
+func _send_continue(fd: i64, head: str, head_len: int):
+    if _expects_continue(head, head_len):
+        _net_send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n")
+    end
+end
+
 // Joins alen bytes of a with blen bytes at b into a new NUL-terminated buffer.
 func _bytes_join(a: str, alen: int, b: void *, blen: int): str:
     r := mem.Allocate((alen + blen + 1) as u64)
@@ -1201,12 +1233,14 @@ func _read_request(
         end
         if _spool_threshold > 0 and cl > (_spool_threshold as i64):
             owned = true
+            if blen < head_len + (cl as int): _send_continue(fd, buf, head_len) end
             ret _spool_read(
                 fd, scratch, buf, blen, head_len, cl as int, pending, pending_len, req_len, spool
             )
         end
         need = head_len + (cl as int)
         if blen < need:
+            _send_continue(fd, buf, head_len)
             full := mem.Allocate((need + 1) as u64)
             mem.Copy(full, buf as void *, blen as u64)
             mem.Free(buf as void *)

@@ -483602,6 +483602,9 @@ pub func Param(h: i64, name: str): str: ret salam_ctx_kv_get(h, 1, name) end
 pub func Form(h: i64, field: str): str:
 ret _ctx_own(h, _query_parse(salam_ctx_get(h, 3), field))
 end
+pub func _free_with_request(h: i64, s: str):
+_owned := _ctx_own(h, s)
+end
 @en "SetStatus"
 @fa "تنظیم وضعیت"
 pub func SetStatus(h: i64, code: int): salam_ctx_set_status(h, code) end
@@ -490084,6 +490087,7 @@ import time
 import sync
 import conv
 import str
+import mem
 import db
 import db.redis
 @en "DefaultCookieName"
@@ -490111,6 +490115,7 @@ pub struct SessionData:
 @en "items"
 @fa "مقدارها"
 pub items: HashMap<str, str> = HashMap {} as HashMap<str, str>
+pub _owned: Vector<i64> = Vector {}
 end
 @en "Session"
 @fa "نشست"
@@ -490218,7 +490223,7 @@ r := this.conn.Query(
 if r.Ok():
 if r.Next():
 s.id = r.Text(0)
-s.data = SessionData { items = _decode_items(r.Text(1)) }
+s.data = _decode_data(r.Text(1))
 s.created_at = r.Int64(2)
 s.last_seen = r.Int64(3)
 s.max_age = r.Int(4)
@@ -490303,11 +490308,11 @@ sync.Lock(this.lock)
 r := this.conn.Query("SELECT id, data FROM " + this.table)
 if r.Ok():
 until r.Next():
-mut items := _decode_items(r.Text(1))
-if items.Has(key) and items.Get(key) == value:
+mut data := _decode_data(r.Text(1))
+if data.items.Has(key) and data.items.Get(key) == value:
 dead.Push(r.Text(0))
 end
-items.Free()
+_release(data)
 end
 end
 db.FreeRows(r)
@@ -490418,7 +490423,7 @@ if s.id != "" and s.data.items.Has(key) and s.data.items.Get(key) == value:
 redis.Del(c, name)
 n++
 end
-s.data.items.Free()
+_release(s.data)
 end
 redis.FreeReply(reply)
 if cursor == "0":
@@ -490439,7 +490444,7 @@ s.id = id
 s.created_at = conv.ParseIntOr(parts.Get(0), 0)
 s.last_seen = conv.ParseIntOr(parts.Get(1), 0)
 s.max_age = conv.ParseIntOr(parts.Get(2), 0) as int
-s.data = SessionData { items = _decode_items(parts.Get(3)) }
+s.data = _decode_data(parts.Get(3))
 end
 parts.FreeAll()
 ret s
@@ -490495,41 +490500,64 @@ if _absolute_age > 0 and (now - s.created_at) > (_absolute_age as i64): ret true
 if s.max_age <= 0: ret false end
 ret (now - s.last_seen) > (s.max_age as i64)
 end
-func _copy_items(src: HashMap<str, str>): HashMap<str, str>:
-mut out := HashMap {} as HashMap<str, str>
+func _clone_data(src: HashMap<str, str>): SessionData:
+mut out := SessionData {}
 it := src.Iter()
 until it.HasNext():
-out.Put(it.Key(), it.Value())
+key := str.Clone(it.Key())
+value := str.Clone(it.Value())
+out.items.Put(key, value)
+out._owned.Push((key as void*) as i64)
+out._owned.Push((value as void*) as i64)
 it.Next()
 end
 ret out
 end
-func _copy_session(s: Session): Session:
+func _release(data &: SessionData):
+repeat data._owned.Len() in i:
+mem.Free(data._owned.Get(i) as void*)
+end
+data._owned.Free()
+data.items.Free()
+data = SessionData {}
+end
+func _free_with_request(h: i64, s &: Session):
+repeat s.data._owned.Len() in i:
+http._free_with_request(h, (s.data._owned.Get(i) as void*) as str)
+end
+s.data._owned.Free()
+s.data._owned = Vector {} as Vector<i64>
+end
+func _stored_copy(s: Session): Session:
 mut c := s
-c.data = SessionData { items = _copy_items(s.data.items) }
+c.id = str.Clone(s.id)
+c.data = _clone_data(s.data.items)
+c.data._owned.Free()
+c.data._owned = Vector {} as Vector<i64>
 ret c
 end
 func _drop_stored(id: str):
 if _sessions.Has(id):
-old := _sessions.Get(id)
-old.data.items.Free()
+mut old := _sessions.Get(id)
 _sessions.Remove(id)
+old.data.items.FreeAll()
+mem.Free(old.id as void*)
 end
 end
 func _mem_put(id: str, s: Session):
 sync.Lock(_mu)
-c := _copy_session(s)
+c := _stored_copy(s)
 _drop_stored(id)
-_sessions.Put(id, c)
+_sessions.Put(c.id, c)
 sync.Unlock(_mu)
 end
 func _mem_update(id: str, s: Session): bool:
 sync.Lock(_mu)
 found := _sessions.Has(id)
 if found:
-c := _copy_session(s)
+c := _stored_copy(s)
 _drop_stored(id)
-_sessions.Put(id, c)
+_sessions.Put(c.id, c)
 end
 sync.Unlock(_mu)
 ret found
@@ -490543,7 +490571,9 @@ func _mem_load(id: str): Session:
 sync.Lock(_mu)
 mut s := Session {}
 if _sessions.Has(id):
-s = _copy_session(_sessions.Get(id))
+s = _sessions.Get(id)
+s.id = id
+s.data = _clone_data(s.data.items)
 end
 sync.Unlock(_mu)
 ret s
@@ -490614,7 +490644,7 @@ ret s
 end
 if _is_expired(s, now):
 st.Delete(id)
-s.data.items.Free()
+_release(s.data)
 ok = false
 ret Session {}
 end
@@ -490655,8 +490685,8 @@ it.Next()
 end
 ret out
 end
-func _decode_items(text: str): HashMap<str, str>:
-mut out := HashMap {} as HashMap<str, str>
+func _decode_data(text: str): SessionData:
+mut out := SessionData {}
 if text == "":
 ret out
 end
@@ -490665,10 +490695,15 @@ repeat parts.Len() in i:
 pair := parts.Get(i)
 at := pair.indexOf("=")
 if at > 0:
-out.Put(
-http.UrlDecode(pair.Substr(0, at)),
-http.UrlDecode(pair.Substr(at + 1, pair.Len() - at - 1))
-)
+raw_key := pair.Substr(0, at)
+raw_value := pair.Substr(at + 1, pair.Len() - at - 1)
+key := http.UrlDecode(raw_key)
+value := http.UrlDecode(raw_value)
+out.items.Put(key, value)
+out._owned.Push((key as void*) as i64)
+out._owned.Push((value as void*) as i64)
+mem.Free(raw_key as void*)
+mem.Free(raw_value as void*)
 end
 end
 parts.FreeAll()
@@ -490769,7 +490804,7 @@ end
 s.data.items.Put(key, value)
 saved := st.Update(s)
 sync.Unlock(_rmw)
-s.data.items.Free()
+_release(s.data)
 ret saved
 end
 @en "Value"
@@ -490797,13 +490832,12 @@ end
 @fa "پاک کردن مقادیر"
 pub func ClearValues(s &: Session):
 s.data.items.Free()
-s.data = SessionData {}
+s.data.items = HashMap {} as HashMap<str, str>
 end
 @en "Free"
 @fa "آزادکردن"
 pub func Free(s &: Session):
-s.data.items.Free()
-s.data = SessionData {}
+_release(s.data)
 end
 @en "Start"
 @fa "شروع"
@@ -490817,6 +490851,7 @@ end
 if ok == false:
 s = New()
 end
+_free_with_request(h, s)
 http.SetCookie(h, _cookie_for(s.id))
 ret s
 end
@@ -490883,6 +490918,7 @@ if sid.Len() > 0:
 s = Get(sid, ok)
 end
 if ok:
+_free_with_request(h, s)
 http.SetCookie(h, _cookie_for(s.id))
 ret s
 end
@@ -645352,6 +645388,421 @@ ret false
 end
 _r := dom.Call0(control, "abort")
 ret true
+end
+end
+package presentation
+if not defined(SALAM_JS):
+func _os_can_present(): bool:
+ret false
+end
+func _os_watch_screens(_url: str, changed: func (bool)):
+changed(false)
+end
+func _os_present(_url: str, done: func (bool)):
+done(false)
+end
+func _os_is_second_screen(): bool:
+ret false
+end
+func _os_is_connected(): bool:
+ret false
+end
+func _os_send(_text: str): bool:
+ret false
+end
+func _os_on_message(_hook: func (str)):
+_kept := _hook
+end
+func _os_on_change(_hook: func ()):
+_kept := _hook
+end
+func _os_stop(): bool:
+ret false
+end
+func _os_can_cast(_selector: str): bool:
+ret false
+end
+func _os_watch_media(_selector: str, changed: func (bool)):
+changed(false)
+end
+func _os_cast(_selector: str, done: func (bool)):
+done(false)
+end
+func _os_media_state(_selector: str): str:
+ret ""
+end
+func _os_last_error(): str:
+ret "NotSupportedError"
+end
+end
+@en "web/presentation"
+@fa "ارائه"
+package presentation
+@en "CanPresent"
+@fa "می‌توان ارائه داد"
+pub func CanPresent(): bool:
+ret _os_can_present()
+end
+@en "WatchScreens"
+@fa "پاییدن نمایشگرها"
+pub func WatchScreens(url: str, changed: func (bool)):
+_os_watch_screens(url, changed)
+end
+@en "Present"
+@fa "نمایش روی نمایشگر دوم"
+pub func Present(url: str, done: func (bool)):
+_os_present(url, done)
+end
+@en "IsSecondScreen"
+@fa "نمایشگر دوم است"
+pub func IsSecondScreen(): bool:
+ret _os_is_second_screen()
+end
+@en "IsConnected"
+@fa "وصل است"
+pub func IsConnected(): bool:
+ret _os_is_connected()
+end
+@en "Send"
+@fa "فرستادن"
+pub func Send(text: str): bool:
+ret _os_send(text)
+end
+@en "OnMessage"
+@fa "هنگام پیام"
+pub func OnMessage(hook: func (str)):
+_os_on_message(hook)
+end
+@en "OnChange"
+@fa "هنگام تغییر"
+pub func OnChange(hook: func ()):
+_os_on_change(hook)
+end
+@en "Stop"
+@fa "پایان ارائه"
+pub func Stop(): bool:
+ret _os_stop()
+end
+@en "CanCastMedia"
+@fa "می‌توان رسانه را فرستاد"
+pub func CanCastMedia(selector: str): bool:
+ret _os_can_cast(selector)
+end
+@en "WatchMedia"
+@fa "پاییدن دستگاه‌های پخش"
+pub func WatchMedia(selector: str, changed: func (bool)):
+_os_watch_media(selector, changed)
+end
+@en "CastMedia"
+@fa "فرستادن رسانه"
+pub func CastMedia(selector: str, done: func (bool)):
+_os_cast(selector, done)
+end
+@en "MediaState"
+@fa "وضعیت پخش رسانه"
+pub func MediaState(selector: str): str:
+ret _os_media_state(selector)
+end
+@en "LastError"
+@fa "آخرین خطا"
+pub func LastError(): str:
+ret _os_last_error()
+end
+package presentation
+if defined(SALAM_JS):
+import dom
+import str
+extern:
+func salam_js_new(ctor: i64, ...): i64
+func salam_js_call(obj: i64, method: str, ...): i64
+func salam_js_invoke(fn: i64, ...): i64
+func salam_js_is_nullish(v: i64): bool
+func salam_js_to_bool(v: i64): bool
+end
+mut _links := Vector {} as Vector<i64>
+mut _receiving := false
+mut _on_message := Vector {} as Vector<func (str)>
+mut _on_change := Vector {} as Vector<func ()>
+mut _error := ""
+func _bound(hook: func (i64)): i64:
+binder := dom.Global("__salam_bind")
+if salam_js_is_nullish(binder):
+ret salam_js_invoke(dom.Global("Object"), hook)
+end
+ret salam_js_invoke(binder, hook)
+end
+func _then(promise: i64, good: func (i64), bad: func (i64)):
+_p := salam_js_call(promise, "then", _bound(good), _bound(bad))
+end
+func _listen(target: i64, event: str, hook: func (i64)):
+_r := salam_js_call(target, "addEventListener", event, _bound(hook))
+end
+func _wake():
+win := dom.Window()
+if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+_r := dom.Call0(win, "__salam_invalidate")
+end
+end
+func _failed(why: i64):
+_error = salam_js_is_nullish(why) ? "" : dom.GetStr(why, "name")
+end
+func _presentation(): i64:
+nav := dom.Global("navigator")
+if salam_js_is_nullish(nav):
+ret 0
+end
+box := dom.GetProp(nav, "presentation")
+ret salam_js_is_nullish(box) ? 0 as i64 : box
+end
+func _receiver(): i64:
+box := _presentation()
+if box == 0:
+ret 0
+end
+receiver := dom.GetProp(box, "receiver")
+ret salam_js_is_nullish(receiver) ? 0 as i64 : receiver
+end
+func _changed():
+each hook in _on_change:
+hook()
+end
+_wake()
+end
+func _heard(event: i64):
+text := dom.GetStr(event, "data")
+each hook in _on_message:
+hook(text)
+end
+_wake()
+end
+func _attach(link: i64):
+_links.Push(link)
+_listen(link, "message", (event: i64): _heard(event) end)
+each name in "connect,close,terminate".Split(","):
+_listen(link, name, (_event: i64): _changed() end)
+end
+_changed()
+end
+func _receive():
+receiver := _receiver()
+if receiver == 0 or _receiving:
+ret
+end
+_receiving = true
+_then(
+dom.GetProp(receiver, "connectionList"),
+(list: i64):
+links := dom.GetProp(list, "connections")
+repeat dom.GetNum(links, "length") as int in i:
+_attach(dom.GetProp(links, str.FromInt(i as i64)))
+end
+_listen(list, "connectionavailable", (event: i64): _attach(dom.GetProp(event, "connection")) end)
+end,
+(why: i64): _failed(why) end
+)
+end
+func _request(url: str): i64:
+kind := dom.Global("PresentationRequest")
+if salam_js_is_nullish(kind):
+ret 0
+end
+ret salam_js_new(kind, url)
+end
+func _os_can_present(): bool:
+ret not salam_js_is_nullish(dom.Global("PresentationRequest"))
+end
+func _watch(source: i64, changed: func (bool)):
+changed(dom.GetBool(source, "value"))
+_listen(
+source, "change", (_event: i64):
+changed(dom.GetBool(source, "value"))
+_wake()
+end
+)
+_wake()
+end
+func _os_watch_screens(url: str, changed: func (bool)):
+request := _request(url)
+if request == 0:
+changed(false)
+ret
+end
+_then(
+dom.Call0(request, "getAvailability"),
+(found: i64): _watch(found, changed) end,
+(why: i64):
+_failed(why)
+changed(true)
+_wake()
+end
+)
+end
+func _os_present(url: str, done: func (bool)):
+request := _request(url)
+if request == 0:
+_error = "NotSupportedError"
+done(false)
+ret
+end
+_then(
+dom.Call0(request, "start"),
+(link: i64):
+_error = ""
+_links = Vector {} as Vector<i64>
+_attach(link)
+done(true)
+_wake()
+end,
+(why: i64):
+_failed(why)
+done(false)
+_wake()
+end
+)
+end
+func _os_is_second_screen(): bool:
+_receive()
+ret _receiver() != 0
+end
+func _open(link: i64): bool:
+ret dom.GetStr(link, "state") == "connected"
+end
+func _os_is_connected(): bool:
+_receive()
+each link in _links:
+if _open(link):
+ret true
+end
+end
+ret false
+end
+func _os_send(text: str): bool:
+_receive()
+mut sent := false
+each link in _links:
+if _open(link):
+_r := salam_js_call(link, "send", text)
+sent = true
+end
+end
+ret sent
+end
+func _os_on_message(hook: func (str)):
+_on_message.Push(hook)
+_receive()
+end
+func _os_on_change(hook: func ()):
+_on_change.Push(hook)
+_receive()
+end
+func _os_stop(): bool:
+mut stopped := false
+each link in _links:
+state := dom.GetStr(link, "state")
+if state == "connected" or state == "connecting" or state == "closed":
+_r := dom.Call0(link, "terminate")
+stopped = true
+end
+end
+ret stopped
+end
+func _media(selector: str): i64:
+element := dom.Query(selector)
+ret salam_js_is_nullish(element) ? 0 as i64 : element
+end
+func _remote(element: i64): i64:
+remote := dom.GetProp(element, "remote")
+ret salam_js_is_nullish(remote) ? 0 as i64 : remote
+end
+func _has_picker(element: i64): bool:
+ret not salam_js_is_nullish(dom.GetProp(element, "webkitShowPlaybackTargetPicker"))
+end
+func _os_can_cast(selector: str): bool:
+element := _media(selector)
+ret element != 0 and (_remote(element) != 0 or _has_picker(element))
+end
+func _os_watch_media(selector: str, changed: func (bool)):
+element := _media(selector)
+if element == 0:
+changed(false)
+ret
+end
+remote := _remote(element)
+if remote != 0:
+seen := _bound(
+(there: i64):
+changed(salam_js_to_bool(there))
+_wake()
+end
+)
+_then(
+salam_js_call(remote, "watchAvailability", seen),
+(_id: i64): _wake() end,
+(why: i64):
+_failed(why)
+changed(true)
+_wake()
+end
+)
+else _has_picker(element):
+_listen(
+element,
+"webkitplaybacktargetavailabilitychanged",
+(event: i64):
+changed(dom.GetStr(event, "availability") == "available")
+_wake()
+end
+)
+else:
+changed(false)
+end
+end
+func _os_cast(selector: str, done: func (bool)):
+element := _media(selector)
+if element != 0:
+remote := _remote(element)
+if remote != 0:
+_then(
+dom.Call0(remote, "prompt"),
+(_v: i64):
+_error = ""
+done(true)
+_wake()
+end,
+(why: i64):
+_failed(why)
+done(false)
+_wake()
+end
+)
+ret
+end
+if _has_picker(element):
+_r := dom.Call0(element, "webkitShowPlaybackTargetPicker")
+_error = ""
+done(true)
+ret
+end
+end
+_error = "NotSupportedError"
+done(false)
+end
+func _os_media_state(selector: str): str:
+element := _media(selector)
+if element == 0:
+ret ""
+end
+remote := _remote(element)
+if remote != 0:
+ret dom.GetStr(remote, "state")
+end
+if _has_picker(element):
+ret dom.GetBool(element, "webkitCurrentPlaybackTargetIsWireless") ? "connected" : "disconnected"
+end
+ret ""
+end
+func _os_last_error(): str:
+ret str.Clone(_error)
 end
 end
 package pwa

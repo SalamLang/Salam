@@ -120,7 +120,7 @@ A form without JavaScript posts to `POST /_salam/form/<Name>` with
 `Content-Type: application/x-www-form-urlencoded` or `multipart/form-data` (text
 fields; a file never fills a parameter; any other type answers 415). A
 form may also post to a literal path: `POST /contact` reaches the server func
-`Contact` when no router route answers the POST (a page at that path keeps answering GET) (one path segment, the name matched
+`Contact` when no router route answers the POST (a page at that path keeps answering GET) (the name is the last segment of the path, so `POST /en/contact` works too, matched
 exactly or, when that finds nothing, without regard to letter case and only if
 one func fits). The fields become the arguments of the server func of that name, so its
 parameters are `str` or `str?`. The answer is a page, as post/redirect/get: a
@@ -218,7 +218,7 @@ Not freed:
 when the resident set grows by more than 1 MB; it is not part of the default
 runner.
 
-Streaming and incremental regeneration are out of the first version.
+Incremental regeneration is out of the first version. Streaming has a first step, see Streamed routes.
 
 ### Render cache
 
@@ -254,7 +254,31 @@ variable the route answers 403. Each worker process (`SALAM_SSR_WORKERS`) has it
 worker the server writes every purge to a small private file in the temporary folder (`SALAM_SSR_PURGE_LOG`), which
 each worker reads before it serves or stores a page, so a purge reaches all of them; the number it returns counts
 only the pages of the process that made it. A render that reads state other than the request (a clock, a counter, a row that
-changes) is served as it was for `ttl` seconds: that is what the setting is for. Streaming is not done.
+changes) is served as it was for `ttl` seconds: that is what the setting is for.
+
+### Streamed routes
+
+A route listed in `public/_stream` (one pattern per line, `/slow/*`, same matching as `_headers`) sends the start of
+its answer before the render. The file is off by default and is not served. The first chunk is `<!doctype html>`,
+the charset and a `rel="preload"` link for the style sheet and the script of the page, so the browser fetches both
+while the server functions of the page run. The second chunk is the page as it would be sent without streaming,
+minus its doctype. The layout and the head are not flushed on their own yet: title, meta and `lang` can change until
+the render ends, so only the preload links are sent early.
+
+The status line and the headers leave before the render, so a streamed route has these limits:
+
+- The status is always `200`. A page that sets another status gets `<meta name="robots" content="noindex">`. Metrics
+  and the access log still record the status of the render.
+- A redirect asked for during the render becomes `<meta http-equiv="refresh">`, not `Location`.
+- A header or cookie set during the render is lost. Do not list such a route.
+- The page is not compressed.
+- A render over its budget sends the 504 page under status `200`.
+
+A request is answered without streaming when it is not an HTTP/1.1 `GET`, when the route has a render cache rule, or
+under the development server. A proxy that buffers answers hides the gain; `X-Accel-Buffering: no` is sent for nginx.
+Measured on one machine over loopback with a server function that sleeps one second, five requests each: time to
+first byte 0.5 to 10 ms streamed, 1001 to 1008 ms not streamed; total time about 1.00 s for both; 880 bytes against
+743.
 
 ### Metrics
 

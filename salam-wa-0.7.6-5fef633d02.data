@@ -471136,6 +471136,7 @@ pub cookie_hosts: HashMap<str, str> = HashMap {} as HashMap<str, str>
 _host_copies: HashMap<str, str> = HashMap {} as HashMap<str, str>
 _own_vals: HashMap<str, str> = HashMap {} as HashMap<str, str>
 _own_keys: HashMap<str, str> = HashMap {} as HashMap<str, str>
+_trace: str = ""
 @en "cookie_secure"
 @fa "امنیت‌کوکی"
 pub cookie_secure: HashMap<str, bool> = HashMap {} as HashMap<str, bool>
@@ -471157,6 +471158,28 @@ pub func SetHeader(name: str, value: str):
 this._lock()
 this.headers.Put(name, value)
 this._unlock()
+end
+@en "SetTraceParent"
+@fa "تنظیم سرصفحه ردیابی"
+pub func SetTraceParent(value: str): bool:
+ok := TraceIdOf(value)
+good := ok.Len() > 0
+if good: mem.Free(ok as void*) end
+this._lock()
+this.headers.Remove("traceparent")
+this._drop_trace()
+if good:
+this._trace = str.Clone(value)
+this.headers.Put("traceparent", this._trace)
+end
+this._unlock()
+ret good or value.Len() == 0
+end
+func _drop_trace():
+if this._trace.Len() > 0:
+mem.Free(this._trace as void*)
+this._trace = ""
+end
 end
 @en "SetCookie"
 @fa "تنظیم کوکی"
@@ -471218,6 +471241,7 @@ if this.mu.handle != null: sync.Destroy(this.mu) end
 this.mu = sync.Mutex {}
 this.cookies.Free()
 this.headers.Free()
+this._drop_trace()
 this.cookie_hosts.Free()
 this._free_owned()
 this._free_host_copies()
@@ -471642,6 +471666,19 @@ pub func Options(url: str): Response: ret this.Request("OPTIONS", url, "") end
 @en "Head"
 @fa "درخواست هد"
 pub func Head(url: str): Response: ret this.Request("HEAD", url, "") end
+end
+func _trace_byte(s: str, i: int): int:
+p := s as u8*
+ret p[i] as int
+end
+func _hex_run(s: str, from: int, n: int, nonzero: bool): bool:
+mut zero := true
+repeat n in i:
+ch := _trace_byte(s, from + i)
+if not ((ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 102)): ret false end
+if ch != 48: zero = false end
+end
+ret not (nonzero and zero)
 end
 func _free_text(s: str):
 if s.Len() > 0: mem.Free(s as void*) end
@@ -472234,6 +472271,16 @@ block := _block_of(headers, bad)
 if bad.Len() > 0: ret Response { err = bad, url = url_str, err_owned = true } end
 defer _free_text(block)
 ret _simple(method, url_str, block, body)
+end
+@en "TraceIdOf"
+@fa "شناسه ردیابی سرصفحه"
+pub func TraceIdOf(header: str): str:
+if header.Len() != 55: ret "" end
+if _trace_byte(header, 0) != 48 or _trace_byte(header, 1) != 48: ret "" end
+if _trace_byte(header, 2) != 45 or _trace_byte(header, 35) != 45 or _trace_byte(header, 52) != 45: ret "" end
+if not _hex_run(header, 3, 32, true) or not _hex_run(header, 36, 16, true): ret "" end
+if not _hex_run(header, 53, 2, false): ret "" end
+ret header.Substr(3, 32)
 end
 @en "NewHeaders"
 @fa "سرصفحه جدید"
@@ -488894,7 +488941,6 @@ end
 pub func UpdateProcess():
 now := sync.NowMs()
 if not _proc_ready:
-_proc_ready = true
 _proc_uptime = NewGauge("process_uptime_seconds", "Seconds since the process started.")
 _proc_started = NewGauge("process_start_time_seconds", "Start time of the process as seconds since the Unix epoch.")
 _proc_rss = NewGauge("process_resident_memory_bytes", "Resident memory in bytes (Linux).")
@@ -488904,6 +488950,7 @@ _proc_live = NewGauge("process_heap_live_bytes", "Live heap bytes (memory debug 
 _proc_peak = NewGauge("process_heap_peak_bytes", "Peak heap bytes (memory debug build).")
 end
 GaugeSet(_proc_started, _proc_start / 1000)
+_proc_ready = true
 end
 GaugeSet(_proc_uptime, (now - _proc_start) / 1000)
 text := io.ReadFile("/proc/self/status")
@@ -502799,6 +502846,7 @@ import net.router
 import net.mime
 import net.devreload
 import net.metrics
+import log
 import net.internal.rendergate
 import io
 import encoding.json
@@ -502900,6 +502948,7 @@ mut _pc_bg_lang := ""
 mut _pc_bg_key := ""
 mut _pc_bg_rule := 0
 mut _mx_on := false
+mut _access_log := false
 mut _mx_req := metrics.NewCounter("ssr_requests_total", "Requests answered, by method, kind and status.")
 mut _mx_time := metrics.NewHistogram("ssr_request_duration_seconds", "Time from the start of a request to its answer.")
 @en "RequestInfo"
@@ -505132,8 +505181,56 @@ ret match m:
 else: "other" end
 end
 end
+func _log_byte(s: str, i: int): int:
+p := s as u8*
+ret p[i] as int
+end
+func _log_path(path: str): str:
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+repeat path.Len() in i:
+ch := _log_byte(path, i)
+if ch < 32 or ch == 127:
+str.BufAppend(b, "?")
+else:
+str.BufAppendChar(b, ch)
+end
+end
+ret str.BufStr(b)
+end
+func _log_request(c: i64, kind: str, ms: i64):
+mut keys := Vector {} as Vector<str>
+mut vals := Vector {} as Vector<str>
+defer keys.Free()
+defer vals.Free()
+path := _log_path(http.Path(c))
+status := conv.FormatInt(http.Status(c) as i64)
+took := conv.FormatInt(ms)
+trace := http.TraceIdOf(http.Header(c, "traceparent"))
+keys.Push("method")
+vals.Push(_mx_method(http.Method(c)))
+keys.Push("path")
+vals.Push(path)
+keys.Push("kind")
+vals.Push(kind)
+keys.Push("status")
+vals.Push(status)
+keys.Push("ms")
+vals.Push(took)
+if trace.Len() > 0:
+keys.Push("trace")
+vals.Push(trace)
+end
+log.InfoKV("ssr", keys, vals)
+_free(path)
+_free(status)
+_free(took)
+if trace.Len() > 0: _free(trace) end
+end
 func _mx_done(c: i64, kind: str, began: i64):
 ms := sync.NowMs() - began
+if _access_log: _log_request(c, kind, ms) end
+if not _mx_on: ret end
 m := metrics.Label("method", _mx_method(http.Method(c)))
 k := metrics.Label("kind", kind)
 s := metrics.Label("status", conv.FormatInt(http.Status(c) as i64))
@@ -505146,7 +505243,7 @@ _free(s)
 _free(labels)
 end
 func _mx_fallback(c: i64):
-if not _mx_on:
+if not _mx_on and not _access_log:
 _fallback(c)
 ret
 end
@@ -505155,7 +505252,7 @@ _fallback(c)
 _mx_done(c, "page", began)
 end
 func _mx_fn(c: i64):
-if not _mx_on:
+if not _mx_on and not _access_log:
 _fn_endpoint(c)
 ret
 end
@@ -505164,7 +505261,7 @@ _fn_endpoint(c)
 _mx_done(c, "function", began)
 end
 func _mx_form(c: i64):
-if not _mx_on:
+if not _mx_on and not _access_log:
 _form_endpoint(c)
 ret
 end
@@ -505181,6 +505278,7 @@ _reject(c, 403, "forbidden")
 ret
 end
 end
+metrics.UpdateProcess()
 metrics.Handler(c)
 end
 @en "SetDevProxy"
@@ -505545,6 +505643,7 @@ end
 @fa "نصب"
 pub func Mount(r &: router.Router):
 SetGzipFromEnv()
+_access_log = env.Get("SALAM_SSR_ACCESS_LOG") == "1"
 path := env.Get("SALAM_SSR_METRICS")
 if str.StartsWith(path, "/") and not str.StartsWith(path, "/_salam/"):
 _mx_on = true

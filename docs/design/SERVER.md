@@ -250,8 +250,10 @@ A page that is still rendering when one of these purges it is sent to its visito
 `ssr.CachePurge(prefix)` and `ssr.CacheClear()` drop pages, so a
 server function can do it after a price changed. `POST /_salam/cache/purge?prefix=/shop/` does the same from outside
 when `SALAM_SSR_PURGE_TOKEN` (16 characters or more) is set and `X-Salam-Purge` has the same text; without that
-variable the route answers 403. Each worker process (`SALAM_SSR_WORKERS`) has its own cache and a purge reaches only
-the process that gets the request. A render that reads state other than the request (a clock, a counter, a row that
+variable the route answers 403. Each worker process (`SALAM_SSR_WORKERS`) has its own cache. With more than one
+worker the server writes every purge to a small private file in the temporary folder (`SALAM_SSR_PURGE_LOG`), which
+each worker reads before it serves or stores a page, so a purge reaches all of them; the number it returns counts
+only the pages of the process that made it. A render that reads state other than the request (a clock, a counter, a row that
 changes) is served as it was for `ttl` seconds: that is what the setting is for. Streaming is not done.
 
 ### Metrics

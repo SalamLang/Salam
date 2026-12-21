@@ -160,6 +160,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The HTTP server no longer drops a parked request body while its next bytes are already waiting to be read, and never blocks while sending the 408 for one. Part of #6115.
 - A refused form that is shown again keeps the chosen option of a `select`, and a checkbox or radio whose value holds `&`, `<`, `>` or a quote stays checked. Part of #5936.
 - The HTTP server on Linux (plain HTTP, event loop) no longer keeps a worker waiting for an in-memory request body: the connection is parked until more bytes arrive. A parked body that stops or arrives too slowly now gets 408 instead of reaching the handler cut short. Part of #6115.
 - `db.mysql`: `QueryArgs` returned every signed `INT` and `MEDIUMINT` value 4294967296 too large (1 read as 4294967297), so `Text`, `Int64` and `Float` were wrong while `Int` hid it by truncating. Checked against MariaDB 11.4 and MySQL 8.4. Fixes #6215.

@@ -169,6 +169,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam test --cover` also covers the files of a package directory and of a local package that a test reaches, writes function and branch records to the lcov file and the table, and has `--cover-min=PERCENT` to fail a run below a line coverage (#376).
 - web pages: `{name}` in a string of a component that uses itself now shows the value. Before, the braces stayed on the page as text (#6276).
 - `web.browser` frees the request headers it builds after a call on native platforms, and `salam check` of `net.ssr` and `web.browser` no longer reports those containers.
 - A struct method with a Persian name is no longer renamed to the English method of an imported interface. The struct keeps the method under its own name and gets the English one next to it, so direct calls and the program's own interfaces keep working. Fixes #6272.

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A program can read the feature names of its build: `SALAM_FEATURES` (the ones that are on) and `SALAM_KNOWN_FEATURES` (all of `[features]`). `salam check --all-profiles` checks the project once for every `[profile.NAME]`. Part of #5876.
 - Page server render cache: pages can carry tags (`tags:` in `public/_cache`, or `ssr.CacheTag(name)` while rendering) and `ssr.CachePurgeTag(name)` or the purge route with `?tag=` drops them. With `stale: n`, an expired page is now sent at once and rendered again in the background. Part of #5874.
 - `api`: a call reads a valid W3C `traceparent` header (or, with `request_id` on, starts a new trace), logs the trace id as `trace` in the access log, and `Request.TraceParent()` gives the header to send on a call to another service (same trace, new span id); `Request.TraceId()` gives the id. Part of #5875.
 - `metrics.UpdateProcess()` sets `process_uptime_seconds`, `process_start_time_seconds`, `process_resident_memory_bytes` and `process_threads` (and heap bytes in a memory debug build). The `api.ops` metrics route now keeps its numbers in `net.metrics` (same names and labels as before) and prints the process gauges, so API projects and page servers share one registry and one text writer. Part of #5875.

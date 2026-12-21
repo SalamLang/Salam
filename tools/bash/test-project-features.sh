@@ -1,7 +1,8 @@
 #!/bin/sh
 # [features] of salam.toml: the default set, --features, --no-default-features,
 # a feature that needs another one, unknown names, and that the text and the
-# functions of a feature that is off are not in the program.
+# functions of a feature that is off are not in the program. Also the feature
+# names at run time and check --all-profiles.
 
 set -u
 
@@ -160,6 +161,25 @@ else
     echo "off build: wrong"
 fi
 
+if [ "$lang" = fa ]; then
+    printf '// زبان: فارسی\nتابع ریشه:\n    سرچاپ "[" + سلام ویژگی‌ها + "]"\n    سرچاپ "[" + سلام همه ویژگی‌ها + "]"\nپایان\n' >list.salam
+else
+    printf 'func main:\n    println "[" + SALAM_FEATURES + "]"\n    println "[" + SALAM_KNOWN_FEATURES + "]"\nend\n' >list.salam
+fi
+echo "== the feature names at run time"
+run run list.salam
+run run list.salam --no-default-features --features="$f4"
+run run list.salam --no-default-features
+echo "== check every profile"
+run check main.salam --all-profiles
+echo "status of a failing profile: $("$salam" check main.salam --all-profiles --lang="$lang" >/dev/null 2>&1; echo $?)"
+run check main.salam --all-profiles --profile="$p1"
+run build main.salam --all-profiles
+cp salam.toml full.toml
+sed -e '/broken/,$d' full.toml >salam.toml
+run check main.salam --all-profiles
+echo "status when every profile passes: $("$salam" check main.salam --all-profiles --lang="$lang" >/dev/null 2>&1; echo $?)"
+
 echo "== a feature that lists an unknown one"
 cat >salam.toml <<EOF
 [features]
@@ -176,3 +196,7 @@ echo "== no [features] table"
 printf '[package]\nname = "feat"\n' >salam.toml
 run run --features="$f1"
 run run
+echo "== no names without a [features] table"
+run run list.salam
+echo "== no profiles to check"
+run check main.salam --all-profiles

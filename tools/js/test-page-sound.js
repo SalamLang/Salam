@@ -121,7 +121,9 @@ const watch = () => {
     check("16 kHz mono rate", mono[0], mono[1]);
     check(
       "no voice processing by default",
-      await page.evaluate(() => window.asked.includes('"echoCancellation":false')),
+      await page.evaluate(() =>
+        window.asked.includes('"echoCancellation":false'),
+      ),
     );
 
     await page.click("#stereo");
@@ -165,7 +167,11 @@ const watch = () => {
     check("buffer drains", await until("left", "0"), await text("left"));
     await page.click("#quiet");
     await page.click("#check");
-    check("playback stops", await until("played", "idle"), await text("played"));
+    check(
+      "playback stops",
+      await until("played", "idle"),
+      await text("played"),
+    );
     check("no page errors", errors.length === 0, errors);
   } finally {
     await browser.close();

@@ -131,6 +131,47 @@ echo
 state "$url/shop/1"
 echo "after clear: $code $how"
 
+echo "== tags"
+state "$url/shop/1"
+echo "shop 1: $code $how"
+state "$url/shop/2"
+echo "shop 2: $code $how"
+state "$url/item/7"
+echo "item 7: $code $how"
+state "$url/item/8"
+echo "item 8: $code $how"
+printf 'purge catalog: '
+curl -s -X POST -H "X-Salam-Purge: $token" "$url/_salam/cache/purge?tag=catalog"
+echo
+state "$url/shop/1"
+echo "shop 1: $code $how"
+state "$url/item/7"
+echo "item 7: $code $how"
+printf 'purge item-7: '
+curl -s -X POST -H "X-Salam-Purge: $token" "$url/_salam/cache/purge?tag=item-7"
+echo
+state "$url/item/7"
+echo "item 7: $code $how"
+state "$url/item/8"
+echo "item 8: $code $how"
+printf 'purge unknown: '
+curl -s -X POST -H "X-Salam-Purge: $token" "$url/_salam/cache/purge?tag=nothing"
+echo
+curl -s -o /dev/null -w "tag without token: %{http_code}\n" -X POST "$url/_salam/cache/purge?tag=item-8"
+
+echo "== stale while revalidate"
+state "$url/swr/1"
+echo "first: $code $how"
+a=$render
+sleep 1.3
+state "$url/swr/1"
+echo "after expiry: $code $how"
+[ "$render" = "$a" ] && echo "old page served: yes" || echo "old page served: no"
+sleep 0.7
+state "$url/swr/1"
+echo "after refresh: $code $how"
+[ "$render" != "$a" ] && echo "new page: yes" || echo "new page: no"
+
 echo "== files"
 curl -s -o /dev/null -w "_cache: %{http_code}\n" "$url/_cache"
 curl -s -o /dev/null -w "home: %{http_code}\n" "$url/"

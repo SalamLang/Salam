@@ -25,6 +25,7 @@ import io
 import encoding.json
 import crypto
 import sync
+import thread
 import time
 import conv
 import str
@@ -124,6 +125,10 @@ mut _pc_ttl := Vector {} as Vector<int>
 
 mut _pc_stale := Vector {} as Vector<int>
 
+mut _pc_rtags := Vector {} as Vector<str>
+
+mut _pc_tags := Vector {} as Vector<str>
+
 mut _pc_key := Vector {} as Vector<str>
 
 mut _pc_body := Vector {} as Vector<str>
@@ -145,6 +150,24 @@ mut _pc_cap_h := Vector {} as Vector<i64>
 mut _pc_cap_body := Vector {} as Vector<str>
 
 mut _pc_cap_bad := Vector {} as Vector<bool>
+
+mut _pc_cap_tags := Vector {} as Vector<str>
+
+mut _pc_bg_busy := false
+
+mut _pc_bg_thread := thread.Thread {}
+
+mut _pc_bg_path := ""
+
+mut _pc_bg_query := ""
+
+mut _pc_bg_host := ""
+
+mut _pc_bg_lang := ""
+
+mut _pc_bg_key := ""
+
+mut _pc_bg_rule := 0
 
 mut _mx_on := false
 
@@ -1031,9 +1054,11 @@ func _pc_drop(i: int):
     _free(_pc_key.Get(i))
     _free(_pc_body.Get(i))
     _free(_pc_etag.Get(i))
+    _free(_pc_tags.Get(i))
     _pc_key.RemoveAt(i)
     _pc_body.RemoveAt(i)
     _pc_etag.RemoveAt(i)
+    _pc_tags.RemoveAt(i)
     _pc_fresh.RemoveAt(i)
     _pc_keep.RemoveAt(i)
     _pc_ttls.RemoveAt(i)
@@ -1047,6 +1072,70 @@ func _pc_oldest(): int:
         i++
     end
     ret best
+end
+
+func _pc_has_tag(list: str, tag: str): bool:
+    needle := _cat3(",", tag, ",")
+    ok := list.Includes(needle)
+    _free(needle)
+    ret ok
+end
+
+func _pc_tag_ok(tag: str): bool:
+    n := tag.Len()
+    if n == 0 or n > 64: ret false end
+    p := (tag as void*) as i8*
+    mut i := 0
+    until i < n:
+        ch := (p[i] as int) & 255
+        if ch <= 32 or ch == 44 or ch >= 127: ret false end
+        i++
+    end
+    ret true
+end
+
+func _pc_add_tags(out: str, list: str): str:
+    if list.Len() == 0: ret out end
+    mut parts := list.Split(",")
+    mut cur := out
+    mut i := 0
+    until i < parts.Len():
+        one := parts.Get(i)
+        if one.Len() > 0 and not _pc_has_tag(cur, one):
+            next := _cat3(cur, one, ",")
+            _free(cur)
+            cur = next
+        end
+        i++
+    end
+    _free_all(parts)
+    ret cur
+end
+
+func _pc_join_tags(a: str, b: str): str:
+    first := _pc_add_tags(str.Clone(","), a)
+    ret _pc_add_tags(first, b)
+end
+
+func _pc_set_rule_tags(rule: int, text: str):
+    mut parts := text.Split(",")
+    mut out := str.Clone("")
+    mut i := 0
+    until i < parts.Len():
+        one := str.Trim(parts.Get(i))
+        wrapped := _cat3(",", out, "")
+        if _pc_tag_ok(one) and not _pc_has_tag(wrapped, one):
+            next := _cat3(out, one, ",")
+            _free(out)
+            out = next
+        end
+        _free(wrapped)
+        _free(one)
+        i++
+    end
+    _free_all(parts)
+    _free(_pc_rtags.Get(rule))
+    _pc_rtags.Set(rule, out)
 end
 
 func _pc_cache_control(ttl: int): str:
@@ -1071,7 +1160,7 @@ func _pc_send(c: i64, status: int, body: str, etag: str, ttl: int, how: str):
     end
 end
 
-func _pc_serve(c: i64, key: str, stale_ok: bool): bool:
+func _pc_serve(c: i64, key: str, stale_ok: bool, swr &: bool): bool:
     now := sync.NowMs()
     sync.Lock(_pc_mu)
     i := _pc_find(key)
@@ -1090,7 +1179,10 @@ func _pc_serve(c: i64, key: str, stale_ok: bool): bool:
     ttl := _pc_ttls.Get(i)
     sync.Unlock(_pc_mu)
     mut how := "hit"
-    if not fresh: how = "stale" end
+    if not fresh:
+        how = "stale"
+        swr = true
+    end
     _pc_send(c, 200, body, etag, ttl, how)
     _free(body)
     _free(etag)
@@ -1102,6 +1194,7 @@ func _pc_begin(c: i64):
     _pc_cap_h.Push(c)
     _pc_cap_body.Push("")
     _pc_cap_bad.Push(false)
+    _pc_cap_tags.Push("")
     sync.Unlock(_pc_mu)
 end
 
@@ -1136,7 +1229,7 @@ func _pc_capture(c: i64, status: int, html: str):
     sync.Unlock(_pc_mu)
 end
 
-func _pc_store(key: str, body: str, etag: str, ttl: int, stale: int):
+func _pc_store(key: str, body: str, etag: str, ttl: int, stale: int, tags: str):
     now := sync.NowMs()
     sync.Lock(_pc_mu)
     i := _pc_find(key)
@@ -1148,6 +1241,7 @@ func _pc_store(key: str, body: str, etag: str, ttl: int, stale: int):
         _pc_key.Push(str.Clone(key))
         _pc_body.Push(str.Clone(body))
         _pc_etag.Push(str.Clone(etag))
+        _pc_tags.Push(str.Clone(tags))
         _pc_fresh.Push(now + (ttl as i64) * (1000 as i64))
         _pc_keep.Push(now + ((ttl + stale) as i64) * (1000 as i64))
         _pc_ttls.Push(ttl)
@@ -1160,14 +1254,17 @@ func _pc_finish(c: i64, key: str, rule: int, done: bool):
     sync.Lock(_pc_mu)
     mut body := ""
     mut bad := true
+    mut ctags := ""
     mut i := 0
     until i < _pc_cap_h.Len():
         if _pc_cap_h.Get(i) == c:
             body = _pc_cap_body.Get(i)
             bad = _pc_cap_bad.Get(i)
+            ctags = _pc_cap_tags.Get(i)
             _r1 := _pc_cap_h.RemoveAt(i)
             _r2 := _pc_cap_body.RemoveAt(i)
             _r3 := _pc_cap_bad.RemoveAt(i)
+            _r4 := _pc_cap_tags.RemoveAt(i)
         else:
             i++
         end
@@ -1178,18 +1275,86 @@ func _pc_finish(c: i64, key: str, rule: int, done: bool):
         http.ResponseHeader(c, "Location").Len() == 0
     if body.Len() > 0 and not ok:
         _free(body)
+        if ctags.Len() > 0: _free(ctags) end
         ret
     end
-    if not ok: ret end
+    if not ok:
+        if ctags.Len() > 0: _free(ctags) end
+        ret
+    end
     mut ttl := _pc_ttl.Get(rule)
     if ttl > _CACHE_MAX_TTL: ttl = _CACHE_MAX_TTL end
     sum := crypto.HmacSha256Hex("salam-page-cache", body)
     etag := _cat3("W/\"", sum.Substr(0, 32), "\"")
-    _pc_store(key, body, etag, ttl, _pc_stale.Get(rule))
+    tags := _pc_join_tags(_pc_rtags.Get(rule), ctags)
+    _pc_store(key, body, etag, ttl, _pc_stale.Get(rule), tags)
     _pc_send(c, 200, body, etag, ttl, "miss")
+    _free(tags)
+    if ctags.Len() > 0: _free(ctags) end
     _free(sum)
     _free(etag)
     _free(body)
+end
+
+func _pc_bg_free():
+    _free(_pc_bg_path)
+    _free(_pc_bg_query)
+    _free(_pc_bg_host)
+    _free(_pc_bg_lang)
+    _free(_pc_bg_key)
+end
+
+func _pc_drop_expired(key: str):
+    sync.Lock(_pc_mu)
+    i := _pc_find(key)
+    if i >= 0 and sync.NowMs() >= _pc_fresh.Get(i): _pc_drop(i) end
+    sync.Unlock(_pc_mu)
+end
+
+func _pc_bg_main(_arg: void*):
+    budget := rendergate.Budget()
+    if rendergate.Enter(budget):
+        mut target := _pc_bg_path
+        if _pc_bg_query.Len() > 0: target = _cat3(_pc_bg_path, "?", _pc_bg_query) end
+        h := http.NewLocal("GET", target, "")
+        if _pc_bg_query.Len() > 0: _free(target) end
+        http.LocalHeader(h, "Host", _pc_bg_host)
+        http.LocalHeader(h, "Accept-Language", _pc_bg_lang)
+        _pc_begin(h)
+        _enter(h, "{}")
+        callhandler(_render_fn, h)
+        done := _leave()
+        rendergate.Leave()
+        _pc_finish(h, _pc_bg_key, _pc_bg_rule, done)
+        http.FreeLocal(h)
+        _pc_drop_expired(_pc_bg_key)
+    end
+    _pc_bg_free()
+    sync.Lock(_pc_mu)
+    _pc_bg_busy = false
+    sync.Unlock(_pc_mu)
+end
+
+func _pc_refresh(c: i64, path: str, key: str, rule: int):
+    sync.Lock(_pc_mu)
+    if _pc_bg_busy:
+        sync.Unlock(_pc_mu)
+        ret
+    end
+    if thread.Valid(_pc_bg_thread): thread.Join(_pc_bg_thread) end
+    _pc_bg_busy = true
+    _pc_bg_path = str.Clone(path)
+    _pc_bg_query = str.Clone(http.RawQuery(c))
+    _pc_bg_host = str.Clone(http.Header(c, "Host"))
+    _pc_bg_lang = str.Clone(http.Header(c, "Accept-Language"))
+    _pc_bg_key = str.Clone(key)
+    _pc_bg_rule = rule
+    _pc_bg_thread = thread.SpawnStack(_pc_bg_main, null, 0 as u64)
+    if not thread.Valid(_pc_bg_thread):
+        _pc_bg_free()
+        _pc_bg_busy = false
+    end
+    sync.Unlock(_pc_mu)
 end
 
 func _cache_endpoint(c: i64):
@@ -1199,8 +1364,11 @@ func _cache_endpoint(c: i64):
         ret
     end
     prefix := http.Query(c, "prefix")
+    tag := http.Query(c, "tag")
     mut n := 0
-    if prefix.Len() == 0:
+    if tag.Len() > 0:
+        n = CachePurgeTag(tag)
+    else prefix.Len() == 0:
         n = CacheClear()
     else:
         n = CachePurge(prefix)
@@ -1236,7 +1404,9 @@ func _fallback(c: i64):
             end
             if crule >= 0:
                 ckey = _pc_key_of(c, path)
-                if _pc_serve(c, ckey, false):
+                mut swr := false
+                if _pc_serve(c, ckey, _pc_stale.Get(crule) > 0, swr):
+                    if swr: _pc_refresh(c, path, ckey, crule) end
                     _free(ckey)
                     if _gzip_on:
                         _gz_hit := http.GzipBody(c, _gzip_min)
@@ -1246,7 +1416,8 @@ func _fallback(c: i64):
             end
             budget := rendergate.Budget()
             if not rendergate.Enter(budget):
-                if crule >= 0 and _pc_serve(c, ckey, true):
+                mut swr2 := false
+                if crule >= 0 and _pc_serve(c, ckey, true, swr2):
                     _free(ckey)
                     ret
                 end
@@ -1256,7 +1427,8 @@ func _fallback(c: i64):
                 http.Text(c, "busy")
                 ret
             end
-            if crule >= 0 and _pc_serve(c, ckey, false):
+            mut swr3 := false
+            if crule >= 0 and _pc_serve(c, ckey, false, swr3):
                 rendergate.Leave()
                 _free(ckey)
                 if _gzip_on:
@@ -2036,6 +2208,7 @@ pub func SetCache(text: str):
                 _pc_pat.Push(str.Clone(line))
                 _pc_ttl.Push(0)
                 _pc_stale.Push(0)
+                _pc_rtags.Push(str.Clone(""))
             else at > 0 and _pc_pat.Len() > 0:
                 name := str.Lower(line.Substr(0, at).Trim())
                 mut value := conv.ParseIntOr(line.Substr(at + 1, line.Len() - at - 1).Trim(), 0) as int
@@ -2043,6 +2216,11 @@ pub func SetCache(text: str):
                 if value < 0: value = 0 end
                 if name == "ttl": _pc_ttl.Set(last, value) end
                 if name == "stale": _pc_stale.Set(last, value) end
+                if name == "tags":
+                    rest := line.Substr(at + 1, line.Len() - at - 1)
+                    _pc_set_rule_tags(last, rest)
+                    _free(rest)
+                end
             end
         end
         _free(line)
@@ -2075,6 +2253,47 @@ pub func CachePurge(prefix: str): int:
     mut i := 0
     until i < _pc_key.Len():
         if str.StartsWith(_pc_key.Get(i), prefix):
+            _pc_drop(i)
+            n++
+        else:
+            i++
+        end
+    end
+    sync.Unlock(_pc_mu)
+    ret n
+end
+
+@en "CacheTag"
+@fa "برچسب حافظه نهان"
+pub func CacheTag(tag: str):
+    h := _current()
+    if h == (0 as i64) or not _pc_tag_ok(tag): ret end
+    sync.Lock(_pc_mu)
+    mut i := 0
+    until i < _pc_cap_h.Len():
+        if _pc_cap_h.Get(i) == h:
+            old := _pc_cap_tags.Get(i)
+            wrapped := _cat3(",", old, "")
+            if not _pc_has_tag(wrapped, tag):
+                next := _cat3(old, tag, ",")
+                if old.Len() > 0: _free(old) end
+                _pc_cap_tags.Set(i, next)
+            end
+            _free(wrapped)
+        end
+        i++
+    end
+    sync.Unlock(_pc_mu)
+end
+
+@en "CachePurgeTag"
+@fa "پاکسازی حافظه نهان با برچسب"
+pub func CachePurgeTag(tag: str): int:
+    mut n := 0
+    sync.Lock(_pc_mu)
+    mut i := 0
+    until i < _pc_key.Len():
+        if _pc_has_tag(_pc_tags.Get(i), tag):
             _pc_drop(i)
             n++
         else:

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A route component can give its own `sitemap.xml` date with `og updated time = "2026-11-05"` (Persian `زمان به روزرسانی اوپن گراف`). It writes the `og:updated_time` meta tag and wins over `sitemap_lastmod`; a value that is not a date gives a warning. Part of #5939.
 - A server func can read a file sent with a plain form: `ssr.FormFile(field)` (Persian `پرونده فرم`) gives its name, content type, size, `Text()` and `Save(path)` while the func runs. A file still never fills a parameter. Part of #5936.
 - An example API project that uses `db.Pool` with PostgreSQL (`tests/en/api/pgpool`, Persian twin `tests/fa/api/pgpool`): the pool opens its own connections, a handler waits for a free one with a time limit and gives it back, idle connections are checked, and values are escaped with `sql.Fill` because a pooled connection is a plain `db.Connection`. Run by hand against PostgreSQL 16; the test suite checks that it compiles and its route table. Fixes #5867.
 - `http.Client.SetTraceParent(value)` sends a W3C `traceparent` header with the requests of a client, and `http.TraceIdOf(header)` gives the trace id of one. A page server writes one log line per request with `SALAM_SSR_ACCESS_LOG=1`, with the incoming trace id, and its metrics path now includes the process gauges. Part of #5875.

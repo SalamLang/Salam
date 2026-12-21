@@ -8,6 +8,11 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `web.worker` starts a Web Worker from a Salam script and passes text both ways, so long work does not freeze the page. `docs/design/WEB_WORKERS.md` describes what is left for threads. Part of #5681.
+- `device.files` works on Windows: picking one or many files and "Save as" through the system's Open and Save dialogs. Cross compiled and linked, not run on Windows. Part of #5666.
+- `web.kv` is a key and value store on IndexedDB, and `web.opfs` reads and writes text files in the private file system of the browser. Both answer through a callback and report failure on targets without a browser. Part of #5679.
+- `device.transfer` works on Linux, Windows and macOS: downloads and uploads run in the running program, are kept on disk and go on at the next launch, and downloads continue with HTTP ranges. Windows was built, not run; macOS was only type checked. Part of #5691.
+- `device.printer` works on Windows: the printer list, printing a file with the program that owns it, and raw data (such as ESC/POS receipts) straight to the spooler. Paper, landscape and grayscale are refused for shell printing, because Windows takes them from that program. Built for x86-64 and x86 Windows, not run on Windows. Part of #5672.
 - Packages can bring Android code: a `[plugin.android]` table adds Java and Kotlin sources, Gradle dependencies and manifest entries to the app build, and `gui.plugin` (Persian `رابط گرافیکی.افزونه`) calls it. Part of #5685.
 - New page element `qr code` (Persian `کد کیوآر`) with `value` and `error correction`. It works on the web, also with a value taken from page state, and in native windows. Part of #5688.
 - New page elements `map view` and `map marker` (Persian `نمای نقشه` and `نشانگر نقشه`): a centre, a zoom level and markers that can be tapped. No tile server is used by default: give `tile url` and `attribution` to draw tiles (web only, native windows show the markers on a plain background). `map:` still means the HTML image map. Part of #5677.
@@ -206,6 +211,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The C backend builds programs that use `gui.device` on Linux together with `net.http` again: `os.dbus` declared `connect` with another type than the sockets of std.
 - `net.webrtc.peer` kept the fingerprint of a `SetRemoteDescription` that failed, so
   a second call could never connect.
 - `net.escl` looped for ever on a truncated or broken scanner answer.

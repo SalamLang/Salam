@@ -1,0 +1,355 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package attest
+
+import crypto
+import encoding
+import tls
+
+const _NONCE_OID := "1.2.840.113635.100.8.2"
+const _AUTH_FIXED := 37
+const _AUTH_ATTESTED := 55
+const _FLAG_ATTESTED := 64
+const _MAX_X5C := 4
+
+@en "AppAttestPolicy"
+@fa "سیاست اپ اتست"
+pub struct AppAttestPolicy:
+    @en "app_id"
+    @fa "شناسه برنامه"
+    pub app_id: str = ""
+    @en "challenge"
+    @fa "چالش"
+    pub challenge: str = ""
+    @en "key_id"
+    @fa "شناسه کلید"
+    pub key_id: str = ""
+    @en "allow_development"
+    @fa "اجازه آزمایشی"
+    pub allow_development: bool = false
+    @en "unix_seconds"
+    @fa "ثانیه یونیکس"
+    pub unix_seconds: i64 = 0
+end
+
+@en "AppAttest"
+@fa "اپ اتست"
+pub struct AppAttest:
+    @en "key_id"
+    @fa "شناسه کلید"
+    pub key_id: str = ""
+    @en "public_key"
+    @fa "کلید عمومی"
+    pub public_key: str = ""
+    @en "receipt"
+    @fa "رسید"
+    pub receipt: str = ""
+    @en "development"
+    @fa "آزمایشی"
+    pub development: bool = false
+end
+
+struct Attested:
+    pub fmt: Span = Span {}
+    pub auth: Span = Span {}
+    pub receipt: Span = Span {}
+    pub certs: Vector<Span> = Vector {}
+end
+
+struct Asserted:
+    pub sig: Span = Span {}
+    pub auth: Span = Span {}
+end
+
+func _statement(c &: Cbor, out &: Attested):
+    members := _cbor_map(c)
+    mut have_chain := false
+    repeat members:
+        if c.bad:
+            break
+        end
+        name := _cbor_span(c, 3)
+        if _span_is(c.data, name, "x5c") and not have_chain:
+            have_chain = true
+            count := _cbor_array(c)
+            if count < 1 or count > _MAX_X5C:
+                c.bad = true
+            end
+            repeat count:
+                if c.bad:
+                    break
+                end
+                out.certs.Push(_cbor_span(c, 2))
+            end
+        else _span_is(c.data, name, "receipt") and not out.receipt.found:
+            out.receipt = _cbor_span(c, 2)
+        else:
+            c.bad = true
+        end
+    end
+    if not have_chain or not out.receipt.found:
+        c.bad = true
+    end
+end
+
+func _attested(data: Vector<u8>): Attested throw:
+    mut c := _cbor(data, 0, data.Len())
+    mut out := Attested {}
+    mut statement := false
+    if _cbor_map(c) != 3:
+        c.bad = true
+    end
+    repeat 3:
+        if c.bad:
+            break
+        end
+        name := _cbor_span(c, 3)
+        if _span_is(data, name, "fmt") and not out.fmt.found:
+            out.fmt = _cbor_span(c, 3)
+        else _span_is(data, name, "authData") and not out.auth.found:
+            out.auth = _cbor_span(c, 2)
+        else _span_is(data, name, "attStmt") and not statement:
+            statement = true
+            _statement(c, out)
+        else:
+            c.bad = true
+        end
+    end
+    if c.bad or c.at != c.end:
+        throw _malformed("the attestation object")
+    end
+    ret out
+end
+
+func _counter(data: Vector<u8>, at: int): i64:
+    mut n := 0 as i64
+    repeat 4 in i:
+        n = n * (256 as i64) + (data.Get(at + i) as i64)
+    end
+    ret n
+end
+
+func _rp_matches(data: Vector<u8>, at: int, app_id: str): bool:
+    mut want := _room(32)
+    defer want.Free()
+    crypto.Sha256Bytes(app_id as void*, app_id.Len(), want.data as void*)
+    ret _same_bytes(data, at, want, 0, 32)
+end
+
+func _aaguid_is(data: Vector<u8>, at: int, development: bool): bool:
+    name := development ? "appattestdevelop" : "appattest"
+    bytes := (name as void*) as u8*
+    repeat 16 in i:
+        want := i < name.Len() ? bytes[i] : 0 as u8
+        if data.Get(at + i) != want:
+            ret false
+        end
+    end
+    ret true
+end
+
+func _nonce_extension(cert_pem: str): Vector<u8> throw:
+    text := tls.CertExtensionPEM(cert_pem, _NONCE_OID)
+    if text == "":
+        throw _refuse("nonce", "the leaf certificate has no nonce")
+    end
+    mut d := try _decode(text, "the nonce extension")
+    top := _tlv(d, 0, d.Len())
+    tagged := _inside(d, top)
+    inner := _inside(d, tagged)
+    if not _is_seq(top) or top.next != d.Len() or not _is(tagged, 2, 1) or not _is(inner, 0, 4):
+        d.Free()
+        throw _malformed("the nonce extension")
+    end
+    if inner.n != 32 or inner.next != tagged.next or tagged.next != top.next:
+        d.Free()
+        throw _malformed("the nonce extension")
+    end
+    mut out := _room(32)
+    repeat 32 in i:
+        out.Set(i, d.Get(inner.at + i))
+    end
+    d.Free()
+    ret out
+end
+
+func _expected_nonce(data: Vector<u8>, auth: Span, client: Vector<u8>): Vector<u8>:
+    mut hash := _sha256(client, 0, client.Len())
+    defer hash.Free()
+    mut joined := _room(auth.n + 32)
+    defer joined.Free()
+    repeat auth.n in i:
+        joined.Set(i, data.Get(auth.at + i))
+    end
+    repeat 32 in i:
+        joined.Set(auth.n + i, hash.Get(i))
+    end
+    ret _sha256(joined, 0, joined.Len())
+end
+
+func _check_auth_data(
+    data: Vector<u8>, auth: Span, policy: AppAttestPolicy, key_hash: Vector<u8>
+) throw:
+    if auth.n < _AUTH_ATTESTED:
+        throw _malformed("the authenticator data")
+    end
+    if not _rp_matches(data, auth.at, policy.app_id):
+        throw _refuse("app", "the attestation was made for another app")
+    end
+    flags := (data.Get(auth.at + 32) as int) & _FLAG_ATTESTED
+    if flags == 0:
+        throw _malformed("the authenticator data")
+    end
+    if _counter(data, auth.at + 33) != (0 as i64):
+        throw _refuse("counter", "a new attestation must start with counter 0")
+    end
+    development := _aaguid_is(data, auth.at + 37, true)
+    if not development and not _aaguid_is(data, auth.at + 37, false):
+        throw _refuse("environment", "the attestation does not come from the App Attest service")
+    end
+    if development and not policy.allow_development:
+        throw _refuse("environment", "the attestation was made in the development environment")
+    end
+    size := (data.Get(auth.at + 53) as int) * 256 + (data.Get(auth.at + 54) as int)
+    if size != 32 or auth.n < _AUTH_ATTESTED + 32:
+        throw _refuse("key", "the credential id is not a key id")
+    end
+    if not _same_bytes(data, auth.at + _AUTH_ATTESTED, key_hash, 0, 32):
+        throw _refuse("key", "the credential id is not the hash of the attested key")
+    end
+    mut c := _cbor(data, auth.at + _AUTH_ATTESTED + 32, auth.n - _AUTH_ATTESTED - 32)
+    _cbor_skip(c, 0)
+    if c.bad or c.at != c.end:
+        throw _malformed("the credential data")
+    end
+end
+
+func _asserted(data: Vector<u8>): Asserted throw:
+    mut c := _cbor(data, 0, data.Len())
+    mut out := Asserted {}
+    if _cbor_map(c) != 2:
+        c.bad = true
+    end
+    repeat 2:
+        if c.bad:
+            break
+        end
+        name := _cbor_span(c, 3)
+        if _span_is(data, name, "signature") and not out.sig.found:
+            out.sig = _cbor_span(c, 2)
+        else _span_is(data, name, "authenticatorData") and not out.auth.found:
+            out.auth = _cbor_span(c, 2)
+        else:
+            c.bad = true
+        end
+    end
+    if c.bad or c.at != c.end or out.auth.n != _AUTH_FIXED:
+        throw _malformed("the assertion")
+    end
+    ret out
+end
+
+@en "VerifyAppAttest"
+@fa "تایید اپ اتست"
+pub func VerifyAppAttest(attestation: str, roots_pem: str, policy: AppAttestPolicy): AppAttest throw:
+    if policy.app_id == "" or policy.challenge == "" or policy.key_id == "":
+        throw _misused("AppAttestPolicy needs app_id, challenge and key_id")
+    end
+    mut client := try _decode(policy.challenge, "the challenge")
+    defer client.Free()
+    mut claimed := try _decode(policy.key_id, "the key id")
+    defer claimed.Free()
+    mut data := try _decode(attestation, "the attestation object")
+    defer data.Free()
+    parts := try _attested(data)
+    if not _span_is(data, parts.fmt, "apple-appattest"):
+        throw _malformed("the attestation object")
+    end
+    mut chain := ""
+    each cert in parts.certs:
+        chain += _pem_of(data, cert.at, cert.n)
+    end
+    verdict := tls.VerifyChainPEM(chain, roots_pem, policy.unix_seconds)
+    if verdict != 0:
+        throw _refuse("chain", "the certificate chain is not trusted: " + tls.VerifyError(verdict))
+    end
+    mut leaf := try _cert_der(chain)
+    defer leaf.Free()
+    spki := _spki(leaf)
+    point := spki.ok ? _p256_point(leaf, spki) : -1
+    if point < 0:
+        throw _malformed("the leaf certificate")
+    end
+    mut key_hash := _sha256(leaf, point, 65)
+    defer key_hash.Free()
+    if claimed.Len() != 32 or not _same_bytes(claimed, 0, key_hash, 0, 32):
+        throw _refuse("key", "the attested key is not the key the app named")
+    end
+    mut nonce := try _nonce_extension(_first_cert(chain))
+    defer nonce.Free()
+    mut want := _expected_nonce(data, parts.auth, client)
+    defer want.Free()
+    if not _same_bytes(nonce, 0, want, 0, 32):
+        throw _refuse("nonce", "the attestation was made for another challenge")
+    end
+    try _check_auth_data(data, parts.auth, policy, key_hash)
+    ret AppAttest {
+        key_id = encoding.Base64EncodeBytes(key_hash.data as void*, 32),
+        public_key = encoding.Base64EncodeBytes(_place(leaf, point), 65),
+        receipt = encoding.Base64EncodeBytes(_place(data, parts.receipt.at), parts.receipt.n),
+        development = _aaguid_is(data, parts.auth.at + 37, true)
+    }
+end
+
+@en "VerifyAppAssertion"
+@fa "تایید امضای اپ اتست"
+pub func VerifyAppAssertion(
+    assertion: str, app_id: str, client_data: str, public_key: str, last_counter: i64
+): i64 throw:
+    if app_id == "" or client_data == "" or public_key == "":
+        throw _misused("VerifyAppAssertion needs app_id, client_data and public_key")
+    end
+    mut client := try _decode(client_data, "the client data")
+    defer client.Free()
+    mut point := try _decode(public_key, "the public key")
+    defer point.Free()
+    if point.Len() != 65 or point.Get(0) != (4 as u8):
+        throw _malformed("the public key")
+    end
+    mut data := try _decode(assertion, "the assertion")
+    defer data.Free()
+    parts := try _asserted(data)
+    if not _rp_matches(data, parts.auth.at, app_id):
+        throw _refuse("app", "the assertion was made for another app")
+    end
+    counter := _counter(data, parts.auth.at + 33)
+    if counter <= last_counter:
+        throw _refuse("counter", "the counter did not grow, so this assertion may be a replay")
+    end
+    mut nonce := _expected_nonce(data, parts.auth, client)
+    defer nonce.Free()
+    mut digest := _sha256(nonce, 0, 32)
+    defer digest.Free()
+    mut sig := _room(parts.sig.n)
+    defer sig.Free()
+    repeat parts.sig.n in i:
+        sig.Set(i, data.Get(parts.sig.at + i))
+    end
+    if not tls.P256VerifyDer(
+        point.data as void*, 65, digest.data as void*, sig.data as void*, sig.Len()
+    ):
+        throw _refuse("signature", "the signature does not match the attested key")
+    end
+    ret counter
+end

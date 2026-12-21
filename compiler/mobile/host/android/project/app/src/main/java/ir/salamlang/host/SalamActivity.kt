@@ -247,8 +247,18 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
         (Host.gamepads && Gamepads.onMotion(event)) || super.dispatchGenericMotionEvent(event)
 
+    private fun systemKey(code: Int): Boolean =
+        code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN ||
+            code == KeyEvent.KEYCODE_VOLUME_MUTE
+
+    private fun keyMeta(event: KeyEvent): Int {
+        val mode = resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
+        return if (mode == Configuration.UI_MODE_TYPE_TELEVISION) event.metaState or 0x40000000 else event.metaState
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        Host.nativeKey(1, keyCode, event.metaState)
+        if (systemKey(keyCode)) return super.onKeyDown(keyCode, event)
+        Host.nativeKey(1, keyCode, keyMeta(event))
         val ch = event.unicodeChar
         if (ch > 0 && !event.isCtrlPressed) {
             Host.nativeText(String(Character.toChars(ch)))
@@ -257,7 +267,8 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
-        Host.nativeKey(0, keyCode, event.metaState)
+        if (systemKey(keyCode)) return super.onKeyUp(keyCode, event)
+        Host.nativeKey(0, keyCode, keyMeta(event))
         return true
     }
 

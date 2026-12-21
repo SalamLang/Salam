@@ -1,0 +1,382 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package sound
+
+if defined(SALAM_JS):
+    import dom
+    import gui.device
+    import str
+
+    extern:
+        func salam_js_is_nullish(value: i64): bool
+        func salam_js_typeof(value: i64): str
+        func salam_js_new(ctor: i64, ...): i64
+        func salam_js_call(obj: i64, method: str, ...): i64
+        func salam_js_array0(): i64
+        func salam_js_obj0(): i64
+    end
+
+    mut _web_cap_run := 0
+    mut _web_cap_state := 0
+    mut _web_cap_channels := 1
+    mut _web_stream := 0 as i64
+    mut _web_mic := 0 as i64
+    mut _web_source := 0 as i64
+    mut _web_node := 0 as i64
+    mut _web_in := Vector {} as Vector<i16>
+    mut _web_in_head := 0
+    mut _web_lost := 0
+    mut _web_woken := false
+    mut _web_out := 0 as i64
+    mut _web_out_state := 0
+    mut _web_out_rate := 0
+    mut _web_out_channels := 1
+    mut _web_until := 0.0
+    mut _web_fed := false
+    mut _web_dry := 0
+
+    func _web_is_function(name: str): bool:
+        ret salam_js_typeof(dom.Global(name)) == "function"
+    end
+
+    func _web_media(): i64:
+        nav := dom.Global("navigator")
+        ret salam_js_is_nullish(nav) ? nav : dom.GetProp(nav, "mediaDevices")
+    end
+
+    func _web_redraw():
+        win := dom.Global("window")
+        if not salam_js_is_nullish(win) and not salam_js_is_nullish(
+            dom.GetProp(win, "__salam_invalidate")
+        ):
+            _r := dom.Call0(win, "__salam_invalidate")
+        end
+    end
+
+    func _web_wake():
+        if _web_woken:
+            ret
+        end
+        _web_woken = true
+        _t := dom.SetTimeout((): _web_woke() end, 10)
+    end
+
+    func _web_woke():
+        _web_woken = false
+        device.Notify()
+        _web_redraw()
+    end
+
+    func _web_quiet(promise: i64):
+        if not salam_js_is_nullish(promise):
+            _r := salam_js_call(promise, "catch", (_e: i64): ret end)
+        end
+    end
+
+    func _web_context(rate: int): i64:
+        if not _web_is_function("AudioContext"):
+            ret 0
+        end
+        how := salam_js_obj0()
+        if rate > 0:
+            dom.SetNum(how, "sampleRate", rate as f64)
+        end
+        ctx := salam_js_new(dom.Global("AudioContext"), how)
+        dom.OnEvent(ctx, "statechange", (): _web_wake() end)
+        _web_quiet(dom.Call0(ctx, "resume"))
+        ret ctx
+    end
+
+    func _web_end(stream: i64):
+        tracks := dom.Call0(stream, "getTracks")
+        repeat dom.CountOf(tracks) as int in i:
+            _r := dom.Call0(dom.ItemAt(tracks, i as i64), "stop")
+        end
+    end
+
+    func _web_cap_stop(state: int):
+        _web_cap_run++
+        _web_cap_state = state
+        if _web_source != 0:
+            _d := dom.Call0(_web_source, "disconnect")
+        end
+        if _web_stream != 0:
+            _web_end(_web_stream)
+        end
+        if _web_mic != 0:
+            _web_quiet(dom.Call0(_web_mic, "close"))
+        end
+        _web_source = 0
+        _web_node = 0
+        _web_stream = 0
+        _web_mic = 0
+        _web_in.Clear()
+        _web_in_head = 0
+    end
+
+    func _web_cap_fail(run: int, state: int):
+        if run == _web_cap_run:
+            _web_cap_stop(state)
+            _web_wake()
+        end
+    end
+
+    func _web_refused(run: int, e: i64):
+        name := salam_js_is_nullish(e) ? "" : dom.GetStr(e, "name")
+        _web_cap_fail(run, name == "NotAllowedError" or name == "SecurityError" ? 3 : 4)
+    end
+
+    func _web_heard(run: int, event: i64):
+        if run != _web_cap_run:
+            ret
+        end
+        data := dom.GetProp(event, "data")
+        n := dom.GetNum(data, "length") as int
+        if _web_in.Len() - _web_in_head + n > _web_out_limit(_rate, _web_cap_channels):
+            _web_lost += n
+            ret
+        end
+        repeat n in i:
+            _web_in.Push(dom.GetNum(data, str.FromInt(i)) as i16)
+        end
+        _web_wake()
+    end
+
+    func _web_out_limit(rate: int, channels: int): int:
+        ret rate * channels * 10
+    end
+
+    func _web_worklet(): str:
+        ret "class SalamMic extends AudioWorkletProcessor {" +
+            " constructor(o) { super(); const p = o.processorOptions; this.ch = p.channels;" +
+            " this.step = sampleRate / p.rate; this.size = Math.round(p.rate / 50) * p.channels;" +
+            " this.out = new Int16Array(this.size); this.n = 0; this.t = 0; this.count = 0;" +
+            " this.sum = [0, 0]; this.last = [0, 0]; }" +
+            " put(v) { this.out[this.n++] = Math.max(-32768, Math.min(32767, Math.round(v * 32768)));" +
+            " if (this.n === this.size) { this.port.postMessage(this.out, [this.out.buffer]);" +
+            " this.out = new Int16Array(this.size); this.n = 0; } }" +
+            " pick(input, c, i) { if (this.ch === 1 && input.length > 1) return (input[0][i] + input[1][i]) / 2;" +
+            " return input[Math.min(c, input.length - 1)][i]; }" +
+            " process(inputs) { const input = inputs[0]; if (!input.length) return true;" +
+            " for (let i = 0; i < input[0].length; i++) {" +
+            " if (this.step >= 1) { for (let c = 0; c < this.ch; c++) this.sum[c] += this.pick(input, c, i);" +
+            " this.count++; this.t++; if (this.t >= this.step) { this.t -= this.step;" +
+            " for (let c = 0; c < this.ch; c++) { this.put(this.sum[c] / this.count); this.sum[c] = 0; }" +
+            " this.count = 0; } } else { while (this.t < 1) { for (let c = 0; c < this.ch; c++) {" +
+            " const a = this.last[c]; this.put(a + (this.pick(input, c, i) - a) * this.t); }" +
+            " this.t += this.step; } this.t -= 1;" +
+            " for (let c = 0; c < this.ch; c++) this.last[c] = this.pick(input, c, i); } }" +
+            " return true; } }" + " registerProcessor('salam-mic', SalamMic);"
+    end
+
+    func _web_wire(run: int, rate: int, channels: int):
+        if run != _web_cap_run:
+            ret
+        end
+        options := salam_js_obj0()
+        dom.SetNum(options, "rate", rate as f64)
+        dom.SetNum(options, "channels", channels as f64)
+        how := salam_js_obj0()
+        dom.SetNum(how, "numberOfOutputs", 0.0)
+        dom.SetProp(how, "processorOptions", options)
+        _web_node = salam_js_new(dom.Global("AudioWorkletNode"), _web_mic, "salam-mic", how)
+        port := dom.GetProp(_web_node, "port")
+        _a := salam_js_call(port, "addEventListener", "message", (e: i64): _web_heard(run, e) end)
+        _s := dom.Call0(port, "start")
+        _web_source = salam_js_call(_web_mic, "createMediaStreamSource", _web_stream)
+        _c := salam_js_call(_web_source, "connect", _web_node)
+        _web_cap_state = 2
+        _web_wake()
+    end
+
+    func _web_begin(run: int, rate: int, channels: int, stream: i64):
+        if run != _web_cap_run:
+            _web_end(stream)
+            ret
+        end
+        _web_stream = stream
+        tracks := dom.Call0(stream, "getTracks")
+        if dom.CountOf(tracks) == 0:
+            _web_cap_fail(run, 4)
+            ret
+        end
+        dom.OnEvent(dom.ItemAt(tracks, 0), "ended", (): _web_cap_fail(run, 4) end)
+        _web_mic = _web_context(0)
+        if _web_mic == 0 or salam_js_is_nullish(dom.GetProp(_web_mic, "audioWorklet")):
+            _web_cap_fail(run, 4)
+            ret
+        end
+        parts := salam_js_array0()
+        _p := salam_js_call(parts, "push", _web_worklet())
+        kind := salam_js_obj0()
+        dom.SetStr(kind, "type", "application/javascript")
+        blob := salam_js_new(dom.Global("Blob"), parts, kind)
+        url := salam_js_call(dom.Global("URL"), "createObjectURL", blob)
+        loading := salam_js_call(dom.GetProp(_web_mic, "audioWorklet"), "addModule", url)
+        wired := salam_js_call(loading, "then", (_v: i64): _web_wire(run, rate, channels) end)
+        _r := salam_js_call(wired, "catch", (_e: i64): _web_cap_fail(run, 4) end)
+    end
+
+    func _web_play_stop(state: int):
+        if _web_out != 0:
+            _web_quiet(dom.Call0(_web_out, "close"))
+        end
+        _web_out = 0
+        _web_out_state = state
+        _web_until = 0.0
+        _web_fed = false
+    end
+
+    func _web_pending(): int:
+        if _web_out == 0:
+            ret 0
+        end
+        left := _web_until - dom.GetNum(_web_out, "currentTime")
+        if left <= 0.0:
+            ret 0
+        end
+        frames := (left * (_web_out_rate as f64) + 0.5) as int
+        ret frames * _web_out_channels
+    end
+
+    func _os_supported(): bool:
+        ret _web_is_function("AudioContext")
+    end
+
+    func _os_capture_start(rate: int, channels: int, voice: bool): bool:
+        _web_cap_stop(0)
+        _web_lost = 0
+        _web_cap_channels = channels
+        media := _web_media()
+        if salam_js_is_nullish(media) or not _os_supported():
+            _web_cap_state = _os_supported() ? 4 : 0
+            ret false
+        end
+        _web_cap_state = 1
+        run := _web_cap_run
+        audio_wanted := salam_js_obj0()
+        dom.SetBool(audio_wanted, "echoCancellation", voice)
+        dom.SetBool(audio_wanted, "noiseSuppression", voice)
+        dom.SetBool(audio_wanted, "autoGainControl", voice)
+        dom.SetNum(audio_wanted, "channelCount", channels as f64)
+        wanted := salam_js_obj0()
+        dom.SetProp(wanted, "audio", audio_wanted)
+        _r := salam_js_call(
+            salam_js_call(media, "getUserMedia", wanted),
+            "then",
+            (stream: i64): _web_begin(run, rate, channels, stream) end,
+            (e: i64): _web_refused(run, e) end
+        )
+        ret true
+    end
+
+    func _os_capture_stop(): bool:
+        _web_cap_stop(0)
+        ret true
+    end
+
+    func _os_capture_read(out &: Vector<i16>): int:
+        out.Clear()
+        left := _web_in.Len() - _web_in_head
+        n := left < Chunk ? left : Chunk
+        repeat n in i:
+            out.Push(_web_in[_web_in_head + i])
+        end
+        _web_in_head += n
+        if _web_in_head >= _web_in.Len():
+            _web_in.Clear()
+            _web_in_head = 0
+        end
+        ret n
+    end
+
+    func _os_play_start(rate: int, channels: int, _voice: bool): bool:
+        _web_play_stop(0)
+        _web_dry = 0
+        _web_out = _web_context(rate)
+        if _web_out == 0:
+            ret false
+        end
+        _web_out_rate = rate
+        _web_out_channels = channels
+        _web_out_state = 2
+        ret true
+    end
+
+    func _os_play_write(samples: Vector<i16>): int:
+        if _web_out == 0:
+            ret 0
+        end
+        room := _web_out_limit(_web_out_rate, _web_out_channels) - _web_pending()
+        mut took := samples.Len() < room ? samples.Len() : room
+        took -= took % _web_out_channels
+        if took <= 0:
+            ret 0
+        end
+        if dom.GetStr(_web_out, "state") == "suspended":
+            _web_quiet(dom.Call0(_web_out, "resume"))
+        end
+        frames := took / _web_out_channels
+        buffer := salam_js_call(_web_out, "createBuffer", _web_out_channels, frames, _web_out_rate)
+        repeat _web_out_channels in c:
+            data := salam_js_call(buffer, "getChannelData", c)
+            repeat frames in f:
+                dom.SetNum(
+                    data, str.FromInt(f), (samples[f * _web_out_channels + c] as f64) / 32768.0
+                )
+            end
+        end
+        source := dom.Call0(_web_out, "createBufferSource")
+        dom.SetProp(source, "buffer", buffer)
+        _c := salam_js_call(source, "connect", dom.GetProp(_web_out, "destination"))
+        now := dom.GetNum(_web_out, "currentTime")
+        if _web_until <= now:
+            if _web_fed:
+                _web_dry++
+            end
+            _web_until = now + 0.02
+        end
+        _s := salam_js_call(source, "start", _web_until)
+        _web_until += (frames as f64) / (_web_out_rate as f64)
+        _web_fed = true
+        ret took
+    end
+
+    func _os_play_stop(): bool:
+        _web_play_stop(0)
+        ret true
+    end
+
+    func _os_route(r: int): bool:
+        ret r == 0
+    end
+
+    func _os_tick(): bool:
+        ret _web_in.Len() > _web_in_head
+    end
+
+    func _os_info(what: int): int:
+        if what == 1 and _web_out != 0:
+            ret dom.GetStr(_web_out, "state") == "running" ? 2 : 1
+        end
+        ret match what:
+            0: _web_cap_state end
+            1: _web_out_state end
+            5: _web_pending() end
+            6: _web_lost end
+            7: _web_dry end
+            else: 0 end
+        end
+    end
+end

@@ -478,6 +478,12 @@ page, with no client router, no kept scroll position and no page cache. The buil
 the two tags into the route's `index.html`, and lists its pattern in `public/.noscript`. The generated server
 answers a listed pattern with that file; every other request is drawn as before.
 
+The build prints one line per route at the `info` log level, which is shown unless `--log-level` is higher, `static page /counter: ships script, <why>` or
+`static page /about: no script`, so a route that still ships script is not a guess. The reason names the
+check that failed (an event handler, state or server calls, a region drawn in the browser, a link to the page
+inside such a region, a route drawn at runtime by the server, a path of a prerender list) or the whole-build check (a layout script, a
+hook, hash routing, a PWA, a store).
+
 The proof is a chain of checks, and any doubt keeps the script:
 
 - the whole build: history routes, no PWA, no `<script` in the page or the head, no script of the design

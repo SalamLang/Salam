@@ -352,9 +352,9 @@ func one_file(
         )
         ret u
     end
-    u.name = name
+    u.name = name.Copy()
     u.size = size
-    u.raw = b64
+    u.raw = b64.Copy()
     total += size
     if total > MAX_TOTAL:
         problem = say(
@@ -388,7 +388,7 @@ func one_file(
         else:
             u.kind = "image"
             u.mime = kind
-            u.data = b64
+            u.data = u.raw
         end
         ret u
     end
@@ -414,7 +414,7 @@ func one_file(
         else:
             u.kind = "pdf"
             u.mime = kind
-            u.data = b64
+            u.data = u.raw
         end
         ret u
     end
@@ -474,6 +474,29 @@ func one_file(
             " is not supported. Images, text or code files, and ZIP are accepted."
     )
     ret u
+end
+
+func free_tree(v &: value.Value):
+    if v.kind == value.KindString:
+        if v.s.Len() > 0:
+            mem.Free(v.s as void*)
+        end
+    else v.kind == value.KindArray:
+        mut i := 0
+        until i < v.arr.Len():
+            mut child := v.arr.Get(i)
+            free_tree(child)
+            i++
+        end
+    else v.kind == value.KindObject:
+        mut it := v.obj.Iter()
+        until it.HasNext():
+            mut child := it.Value()
+            free_tree(child)
+            mem.Free(it.Key() as void*)
+            it.Next()
+        end
+    end
 end
 
 func json_text(v: value.Value, key: str): str:
@@ -646,7 +669,7 @@ pub func AdoptText(text: str, name: str, files &: Vector<Upload>, problem &: str
     u.kind = "text"
     u.mime = "text/plain"
     u.size = text.Len()
-    u.data = text
+    u.data = text.Copy()
     u.raw = encoding.Base64Encode(text)
     u.prompt = block(name, text)
     files.Push(u)
@@ -677,15 +700,32 @@ pub func Parse(
             mut i := 0
             until i < n and problem.Len() == 0:
                 u := one_file(value.ArrayGet(list, i), image_ok, pdf_ok, used, total, problem, en)
-                if problem.Len() == 0:
-                    out.Push(u)
-                end
+                out.Push(u)
                 i++
             end
         end
     end
+    free_tree(root)
     value.ValueFree(root)
+    if problem.Len() > 0:
+        Drop(out)
+    end
     ret problem.Len() == 0
+end
+
+pub func Drop(files &: Vector<Upload>):
+    each u in files:
+        if u.data.Len() > 0 and (u.data as void*) != (u.raw as void*):
+            mem.Free(u.data as void*)
+        end
+        if u.raw.Len() > 0:
+            mem.Free(u.raw as void*)
+        end
+        if u.prompt.Len() > 0:
+            mem.Free(u.prompt as void*)
+        end
+    end
+    files.Free()
 end
 
 pub func PromptText(text: str, files: Vector<Upload>): str:
@@ -712,11 +752,19 @@ pub func Parts(files: Vector<Upload>): str:
     each u in files:
         if u.kind == "image" or u.kind == "pdf":
             str.BufAppend(b, `, {"type": "file", "mime": `)
-            str.BufAppend(b, json.Str(u.mime))
+            mime := json.Str(u.mime)
+            str.BufAppend(b, mime)
+            mem.Free(mime as void*)
             str.BufAppend(b, `, "filename": `)
-            str.BufAppend(b, json.Str(u.name))
+            name := json.Str(u.name)
+            str.BufAppend(b, name)
+            mem.Free(name as void*)
             str.BufAppend(b, `, "url": `)
-            str.BufAppend(b, json.Str("data:" + u.mime + ";base64," + u.data))
+            url := "data:" + u.mime + ";base64," + u.data
+            quoted := json.Str(url)
+            str.BufAppend(b, quoted)
+            mem.Free(quoted as void*)
+            mem.Free(url as void*)
             str.BufAppend(b, "}")
         end
     end

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `net.http.session` has `RedisStore` (`NewRedisStore(client, prefix)`): one key per session on `db.redis`, the idle lifetime as its time to live, so sessions survive a restart and are shared by every process on that Redis. `SetAbsoluteMaxAge(seconds)` ends a session after a total age even while it is in use (memory, SQL and Redis stores). The docs say which store fits which deployment. Part of #5869.
 - `salam init --type=api` also writes a `Dockerfile`, a `compose.yaml` and a `.dockerignore`: a two stage image (build with `basemax/salam`, run the one static server file as a non-root user) that sets `HOST=0.0.0.0` and `PORT=8080`, so `docker compose up --build` serves the API. The image build needs a compiler that builds `salam.toml` API projects (after 0.7.6). Part of #1311.
 - The playground shows a failed run as a line above the output: the line and column of the first error, the compiler's message and its fix text. Clicking it puts the caret on the failing name and the line number in the gutter turns red. The status line also shows how long the run took, in milliseconds (compile and run together, the page cannot tell them apart). English and Persian. Part of #1255 and #1254.
 - The playground has a Share button that copies a link to the current program (`#code=<base64url>&lang=&mode=`), in English and Persian. The link opens the program as before; a program too long for a link is refused with a message, and a link fragment over 200000 characters is ignored. Part of #1257.
@@ -148,6 +149,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `net.http.session` no longer races on first use: the locks and the default store are made when the package starts and the active store is read under a lock, so threads that make their first session at the same time cannot corrupt the store list or each other's locks. Part of #5909.
 - The site build no longer stops on a repeated `ex.Args` key in the English `db` page, and the Persian site has the `crypto-signed-cookie` example the `crypto` page refers to.
 - A page that calls a browser only function (`dom.StoreGetStr` and the other browser only std functions) where the server of a `--ssr` build can run it, such as a global initializer or a function the server calls, is now a compile error at the call (`'dom.StoreGetStr' only works in the browser, ...`, with file, line and column) instead of `cannot link: undefined symbol 'salam_js_lsget_s'`. Calls only reachable from event handlers or `defined(SALAM_JS)` code still build. English and Persian message and tests (`tests/*/ssr/browser_only`). Fixes #6146.
 - On the js backend a package that declares its own `struct Error` no longer gets it as the thrown error: `throw "text"` and the error of a `try:` block in that package are built from the prelude `Error` (the struct literal is now bound by its checked type, as the C backend does). `tests/en/js/throws_error_shadow` and its Persian twin print `negative code` instead of `undefined: undefined at undefined`. Fixes #6140.

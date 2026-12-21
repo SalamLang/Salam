@@ -158,6 +158,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `db.mysql`: `QueryArgs` returned every signed `INT` and `MEDIUMINT` value 4294967296 too large (1 read as 4294967297), so `Text`, `Int64` and `Float` were wrong while `Int` hid it by truncating. Checked against MariaDB 11.4 and MySQL 8.4. Fixes #6215.
 - A global or constant initialized from another array or struct now gets its own copy in the `vm` and `tree` interpreters and with `--platform=js`, as in native and C builds. Before, writing to it also changed the source, even a constant. Fixes #6193.
 - The C backend no longer stops with `expected expression` when a program uses an array constant of another package, such as `x := util.Table`, `each v in util.Table` or `util.Table[1]`. Fixes #6192.
 - `sitemap_lastmod` in the `[web]` table of `salam.toml` (`"build"` or a date such as `"2026-12-01"`) adds a `lastmod` to every `sitemap.xml` entry; another value is a warning. Part of #5939.

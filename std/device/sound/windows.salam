@@ -1,0 +1,403 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package sound
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    import env
+    import gui.device
+    import mem
+end
+
+if SALAM_OS_WINDOWS and not defined(SALAM_JS):
+    extern:
+        func LoadLibraryW(name: void*): void*
+        func GetProcAddress(module: void*, name: str): void*
+    end
+
+    if SALAM_ARCH_X86:
+        const _HEADER_BYTES := 32
+    else:
+        const _HEADER_BYTES := 48
+    end
+
+    const _MAPPER := 4294967295
+    const _DONE := 1
+    const _HEADER := 64
+    const _CAP_BUFFERS := 16
+    const _PLAY_BUFFERS := 8
+
+    mut _lib := null as void*
+    mut _lib_tried := false
+    mut _watch := 0
+    mut _changed := false
+    mut _cap := null as void*
+    mut _cap_headers := Vector {} as Vector<_Header*>
+    mut _cap_next := 0
+    mut _cap_size := 0
+    mut _cap_state := 0
+    mut _cap_budget := 0
+    mut _cap_lost := 0
+    mut _play := null as void*
+    mut _play_headers := Vector {} as Vector<_Header*>
+    mut _play_busy := Vector {} as Vector<int>
+    mut _play_next := 0
+    mut _play_size := 0
+    mut _play_ch := 1
+    mut _play_state := 0
+    mut _play_dry := 0
+    mut _play_fed := false
+    mut _queue := Vector {} as Vector<i16>
+    mut _queue_head := 0
+    mut _queue_count := 0
+
+    struct _Header:
+        pub data: void* = null
+        pub room: u32 = 0 as u32
+        pub used: u32 = 0 as u32
+        pub user: void* = null
+        pub flags: u32 = 0 as u32
+        pub loops: u32 = 0 as u32
+        pub next: void* = null
+        pub reserved: void* = null
+    end
+
+    struct _Format:
+        pub tag: u16 = 1 as u16
+        pub channels: u16 = 0 as u16
+        pub rate: u32 = 0 as u32
+        pub bytes: u32 = 0 as u32
+        pub align: u16 = 0 as u16
+        pub bits: u16 = 16 as u16
+        pub extra: u16 = 0 as u16
+    end
+
+    func _a(name: str): void*:
+        if env.Has("SALAM_NO_AUDIO_DEVICE"):
+            ret null
+        end
+        if not _lib_tried:
+            _lib_tried = true
+            wide := mem.AllocateZeroed(20 as u64) as u16*
+            name := "winmm.dll" as u8*
+            repeat 9 in i:
+                wide[i] = name[i] as u16
+            end
+            _lib = LoadLibraryW(wide as void*)
+            mem.Free(wide as void*)
+        end
+        ret _lib == null ? null as void* : GetProcAddress(_lib, name)
+    end
+
+    func _count(name: str): int:
+        p := _a(name)
+        if p == null:
+            ret 0
+        end
+        f := p as extern stdcall func () u32
+        ret f() as int
+    end
+
+    func _on(name: str, handle: void*): bool:
+        f := _a(name) as extern stdcall func (void*) u32
+        ret f(handle) == (0 as u32)
+    end
+
+    func _with(name: str, handle: void*, header: _Header*): bool:
+        f := _a(name) as extern stdcall func (void*, void*, u32) u32
+        ret f(handle, header as void*, _HEADER_BYTES as u32) == (0 as u32)
+    end
+
+    func _wave_open(name: str, rate: int, channels: int): void*:
+        p := _a(name)
+        if p == null:
+            ret null
+        end
+        format := mem.AllocateZeroed(32 as u64) as _Format*
+        format[0].tag = 1 as u16
+        format[0].channels = channels as u16
+        format[0].rate = rate as u32
+        format[0].bytes = (rate * channels * 2) as u32
+        format[0].align = (channels * 2) as u16
+        format[0].bits = 16 as u16
+        format[0].extra = 0 as u16
+        cell := mem.AllocateZeroed(8 as u64) as size*
+        f := p as extern stdcall func (void*, u32, void*, usize, usize, u32) u32
+        r := f(cell as void*, _MAPPER as u32, format as void*, 0 as usize, 0 as usize, 0 as u32)
+        handle := cell[0] as void*
+        mem.Free(cell as void*)
+        mem.Free(format as void*)
+        ret r == (0 as u32) ? handle : null as void*
+    end
+
+    func _buffer(samples: int): _Header*:
+        h := mem.AllocateZeroed(_HEADER as u64) as _Header*
+        h[0].data = mem.AllocateZeroed((samples * 2) as u64)
+        h[0].room = (samples * 2) as u32
+        ret h
+    end
+
+    func _buffers_free(list &: Vector<_Header*>, handle: void*, unprepare: str):
+        each h in list:
+            _u := _with(unprepare, handle, h)
+            mem.Free(h[0].data)
+            mem.Free(h as void*)
+        end
+        list.Clear()
+    end
+
+    func _follow():
+        want := _cap != null or _play != null or _changed
+        if want and _watch == 0:
+            _watch = device.Watch(10, (): ret _due() end)
+        else not want and _watch != 0:
+            device.Unwatch(_watch)
+            _watch = 0
+        end
+    end
+
+    func _cap_end(state: int):
+        if _cap != null:
+            _r := _on("waveInReset", _cap)
+            _buffers_free(_cap_headers, _cap, "waveInUnprepareHeader")
+            _c := _on("waveInClose", _cap)
+            _cap = null
+        end
+        _cap_state = state
+        _cap_budget = 0
+        _follow()
+    end
+
+    func _play_end(state: int):
+        if _play != null:
+            _r := _on("waveOutReset", _play)
+            _buffers_free(_play_headers, _play, "waveOutUnprepareHeader")
+            _c := _on("waveOutClose", _play)
+            _play = null
+        end
+        _play_busy.Clear()
+        _play_state = state
+        _play_fed = false
+        _queue_head = 0
+        _queue_count = 0
+        _follow()
+    end
+
+    func _cap_done(): int:
+        if _cap == null:
+            ret 0
+        end
+        mut n := 0
+        until n < _CAP_BUFFERS and
+            (_cap_headers[(_cap_next + n) % _CAP_BUFFERS][0].flags as int) & _DONE != 0:
+            n++
+        end
+        ret n
+    end
+
+    func _in_flight(): int:
+        mut n := 0
+        each i, busy in _play_busy:
+            if busy > 0 and (_play_headers[i][0].flags as int) & _DONE == 0:
+                n++
+            end
+        end
+        ret n
+    end
+
+    func _pump():
+        if _play == null:
+            ret
+        end
+        mut flying := _in_flight()
+        if _play_fed and flying == 0:
+            _play_dry++
+            _play_fed = false
+        end
+        until _queue_count >= _play_ch:
+            h := _play_headers[_play_next]
+            if _play_busy[_play_next] > 0 and (h[0].flags as int) & _DONE == 0:
+                break
+            end
+            if _queue_count < _play_size and flying > 1:
+                break
+            end
+            mut n := _queue_count < _play_size ? _queue_count : _play_size
+            n -= n % _play_ch
+            out := h[0].data as i16*
+            repeat n in i:
+                out[i] = _queue[(_queue_head + i) % _queue.Len()]
+            end
+            h[0].room = (n * 2) as u32
+            h[0].flags = ((h[0].flags as int) & ~_DONE) as u32
+            if not _with("waveOutWrite", _play, h):
+                _changed = true
+                _play_end(4)
+                ret
+            end
+            _play_busy[_play_next] = n
+            _play_next = (_play_next + 1) % _PLAY_BUFFERS
+            _queue_head = (_queue_head + n) % _queue.Len()
+            _queue_count -= n
+            _play_fed = true
+            flying++
+        end
+    end
+
+    func _due(): bool:
+        _pump()
+        ready := _cap_done() > 0
+        news := _changed
+        _changed = false
+        _follow()
+        ret ready or news
+    end
+
+    func _os_supported(): bool:
+        ret _count("waveInGetNumDevs") > 0 or _count("waveOutGetNumDevs") > 0
+    end
+
+    func _os_capture_start(rate: int, channels: int, _voice: bool): bool:
+        _cap_end(0)
+        _cap_lost = 0
+        _cap = _wave_open("waveInOpen", rate, channels)
+        if _cap == null:
+            _cap_state = _os_supported() ? 4 : 0
+            ret false
+        end
+        _cap_size = rate / 50 * channels
+        _cap_next = 0
+        repeat _CAP_BUFFERS:
+            h := _buffer(_cap_size)
+            _cap_headers.Push(h)
+            if not _with("waveInPrepareHeader", _cap, h) or not _with("waveInAddBuffer", _cap, h):
+                _cap_end(4)
+                ret false
+            end
+        end
+        if not _on("waveInStart", _cap):
+            _cap_end(4)
+            ret false
+        end
+        _cap_state = 2
+        _follow()
+        ret true
+    end
+
+    func _os_capture_stop(): bool:
+        _cap_end(0)
+        ret true
+    end
+
+    func _os_capture_read(out &: Vector<i16>): int:
+        out.Clear()
+        if _cap == null or _cap_budget <= 0:
+            ret 0
+        end
+        _cap_budget--
+        h := _cap_headers[_cap_next]
+        n := (h[0].used as int) / 2
+        data := h[0].data as i16*
+        repeat n in i:
+            out.Push(data[i])
+        end
+        h[0].used = 0 as u32
+        h[0].flags = ((h[0].flags as int) & ~_DONE) as u32
+        _cap_next = (_cap_next + 1) % _CAP_BUFFERS
+        if not _with("waveInAddBuffer", _cap, h):
+            _changed = true
+            _cap_end(4)
+        end
+        ret n
+    end
+
+    func _os_play_start(rate: int, channels: int, voice: bool): bool:
+        _play_end(0)
+        _play_dry = 0
+        _play = _wave_open("waveOutOpen", rate, channels)
+        if _play == null:
+            _play_state = _os_supported() ? 4 : 0
+            ret false
+        end
+        _play_ch = channels
+        _play_size = rate / (voice ? 100 : 50) * channels
+        _play_next = 0
+        repeat _PLAY_BUFFERS:
+            h := _buffer(_play_size)
+            _play_headers.Push(h)
+            _play_busy.Push(0)
+            if not _with("waveOutPrepareHeader", _play, h):
+                _play_end(4)
+                ret false
+            end
+        end
+        _play_state = 2
+        _queue.Clear()
+        _queue.Zeros(rate * channels * 10)
+        _follow()
+        ret true
+    end
+
+    func _os_play_write(samples: Vector<i16>): int:
+        if _play == null:
+            ret 0
+        end
+        room := _queue.Len() - _queue_count
+        took := samples.Len() < room ? samples.Len() : room
+        repeat took in i:
+            _queue[(_queue_head + _queue_count + i) % _queue.Len()] = samples[i]
+        end
+        _queue_count += took
+        _pump()
+        ret took
+    end
+
+    func _os_play_stop(): bool:
+        _play_end(0)
+        ret true
+    end
+
+    func _os_route(r: int): bool:
+        ret r == 0
+    end
+
+    func _os_tick(): bool:
+        _pump()
+        _cap_budget = _cap_done()
+        if _cap_budget == _CAP_BUFFERS:
+            _cap_lost += _CAP_BUFFERS * _cap_size
+        end
+        ret _cap_budget > 0
+    end
+
+    func _play_left(): int:
+        mut n := _queue_count
+        each i, busy in _play_busy:
+            if busy > 0 and (_play_headers[i][0].flags as int) & _DONE == 0:
+                n += busy
+            end
+        end
+        ret n
+    end
+
+    func _os_info(what: int): int:
+        ret match what:
+            0: _cap_state end
+            1: _play_state end
+            5: _play_left() end
+            6: _cap_lost end
+            7: _play_dry end
+            else: 0 end
+        end
+    end
+end

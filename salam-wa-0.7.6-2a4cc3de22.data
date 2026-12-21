@@ -102457,6 +102457,12 @@ end
 func _my_close(conn: void*):
 mysql_close(conn)
 end
+func _my_get_timeout(conn: void*): int:
+if conn == null:
+ret 0
+end
+ret 0
+end
 func _my_set_timeout(conn: void*, ms: int):
 if conn == null or ms < 0:
 ret
@@ -102629,6 +102635,7 @@ pub insert_id: i64 = 0
 pub field_count: int = 0
 pub status: int = 0
 pub pending: void* = null
+pub timeout_ms: int = 0
 end
 struct _MyRes:
 pub nfields: int = 0
@@ -103746,6 +103753,7 @@ _my_close_socket(c)
 ret null
 end
 rawsock.SetTimeout(rawsock.FromFd(c[0].fd), 0)
+c[0].timeout_ms = 0
 ret conn
 end
 func _my_close(conn: void*):
@@ -103766,7 +103774,12 @@ func _my_set_timeout(conn: void*, ms: int):
 c := conn as _MyConn*
 if c[0].ok and c[0].fd >= 0:
 rawsock.SetTimeout(rawsock.FromFd(c[0].fd), ms)
+c[0].timeout_ms = ms
 end
+end
+func _my_get_timeout(conn: void*): int:
+c := conn as _MyConn*
+ret c[0].timeout_ms
 end
 func _my_ping(conn: void*): int:
 ret _my_command(conn as _MyConn*, 14, "")
@@ -104010,6 +104023,30 @@ if _my_query_args(this.handle, query, args) != 0:
 ret db.FreshRows(Result { handle = null })
 end
 ret db.FreshRows(Result { handle = _my_store_result(this.handle) })
+end
+@en "ExecArgsTimeout"
+@fa "اجرای مهلت دار با مقدارها"
+pub func ExecArgsTimeout(query: str, args: sql.Args, ms: int): int:
+if this.handle == null:
+ret -1
+end
+before := _my_get_timeout(this.handle)
+_my_set_timeout(this.handle, ms)
+rc := this.ExecArgs(query, args)
+_my_set_timeout(this.handle, before)
+ret rc
+end
+@en "QueryArgsTimeout"
+@fa "پرسمان مهلت دار با مقدارها"
+pub func QueryArgsTimeout(query: str, args: sql.Args, ms: int): dyn db.Rows:
+if this.handle == null:
+ret db.FreshRows(Result { handle = null })
+end
+before := _my_get_timeout(this.handle)
+_my_set_timeout(this.handle, ms)
+r := this.QueryArgs(query, args)
+_my_set_timeout(this.handle, before)
+ret r
 end
 @en "Begin"
 @fa "شروع تراکنش"
@@ -104519,6 +104556,16 @@ pub func ExecArgs(d: Database, query: str, args: sql.Args): int: ret d.ExecArgs(
 @fa "پرسمان با مقدارها"
 pub func QueryArgs(d: Database, query: str, args: sql.Args): dyn db.Rows:
 ret d.QueryArgs(query, args)
+end
+@en "ExecArgsTimeout"
+@fa "اجرای مهلت دار با مقدارها"
+pub func ExecArgsTimeout(d: Database, query: str, args: sql.Args, ms: int): int:
+ret d.ExecArgsTimeout(query, args, ms)
+end
+@en "QueryArgsTimeout"
+@fa "پرسمان مهلت دار با مقدارها"
+pub func QueryArgsTimeout(d: Database, query: str, args: sql.Args, ms: int): dyn db.Rows:
+ret d.QueryArgsTimeout(query, args, ms)
 end
 @en "QueryOk"
 @fa "پرسمان معتبر"
@@ -109711,6 +109758,12 @@ end
 func _pq_finish(conn: void*):
 PQfinish(conn)
 end
+func _pq_get_timeout(conn: void*): int:
+if conn == null:
+ret 0
+end
+ret 0
+end
 func _pq_set_timeout(conn: void*, ms: int):
 if conn == null or ms < 0:
 ret
@@ -109743,6 +109796,17 @@ res := PQexecArgs(conn, query, n, vals, flags)
 mem.Free(vals)
 mem.Free(flags)
 ret res
+end
+func _pq_set_stmt_cache(_conn: void*, limit: int):
+if limit < 0:
+ret
+end
+end
+func _pq_stmt_cache_size(_conn: void*): int:
+ret 0
+end
+func _pq_exec_cached(conn: void*, query: str, values: Vector<str>, nulls: Vector<bool>): void*:
+ret _pq_exec_params(conn, query, values, nulls)
 end
 func _pq_result_status(res: void*): int:
 ret PQresultStatus(res)
@@ -109832,10 +109896,17 @@ pub rlen: i64 = 0
 pub rcap: i64 = 0
 pub rpos: i64 = 0
 pub server_version: str = ""
+pub timeout_ms: int = 0
+pub tx_status: int = 0
+pub stmt_limit: int = 0
+pub stmt_seq: int = 0
+pub stmt_sql: Vector<str> = Vector {} as Vector<str>
+pub stmt_name: Vector<str> = Vector {} as Vector<str>
 end
 struct _PgResult:
 pub status: int = 0
 pub err: str = ""
+pub sqlstate: str = ""
 pub cmd_tuples: str = ""
 pub cmd_status: str = ""
 pub nfields: int = 0
@@ -110047,6 +110118,22 @@ out = out + "DETAIL:  " + detail + "\n"
 end
 ret out
 end
+func _pg_sqlstate(p: void*, at: i64, n: i64): str:
+mut i := at
+end_at := at + n
+until i < end_at:
+code := _rd_u8(p, i)
+if code == 0:
+break
+end
+l := _cstr_len(p, i + 1, end_at)
+if code == 67:
+ret _copy_str(p, i + 1, l)
+end
+i = i + l + 2
+end
+ret ""
+end
 func _pq_free_strs(v &: Vector<str>):
 each s in v:
 mem.Free(s as void*)
@@ -110069,6 +110156,9 @@ mem.Free(r[0].cmd_tuples as void*)
 end
 if r[0].cmd_status.Len() > 0:
 mem.Free(r[0].cmd_status as void*)
+end
+if r[0].sqlstate.Len() > 0:
+mem.Free(r[0].sqlstate as void*)
 end
 _pq_free_strs(r[0].names)
 _pq_free_strs(r[0].values)
@@ -110380,6 +110470,7 @@ _pg_close_socket(c)
 ret
 end
 rawsock.SetTimeout(sock, 0)
+c[0].timeout_ms = 0
 c[0].ok = true
 end
 func _pg_close_socket(c: _PgConn*):
@@ -110586,6 +110677,9 @@ _pg_send(c, o)
 mem.Free(o.p)
 end
 _pg_close_socket(c)
+_pq_stmt_forget(c)
+c[0].stmt_sql.Free()
+c[0].stmt_name.Free()
 mem.Free(c[0].rbuf)
 mem.Free(conn)
 end
@@ -110593,11 +110687,17 @@ func _pq_set_timeout(conn: void*, ms: int):
 c := conn as _PgConn*
 if c[0].ok and c[0].fd >= 0:
 rawsock.SetTimeout(rawsock.FromFd(c[0].fd), ms)
+c[0].timeout_ms = ms
 end
+end
+func _pq_get_timeout(conn: void*): int:
+c := conn as _PgConn*
+ret c[0].timeout_ms
 end
 func _pq_reset(conn: void*):
 c := conn as _PgConn*
 _pg_close_socket(c)
+_pq_stmt_forget(c)
 _pg_open(c)
 end
 func _pq_error_message(conn: void*): str:
@@ -110651,6 +110751,7 @@ ret r as void*
 end
 p := c[0].rbuf
 if kind == 90:
+c[0].tx_status = _rd_u8(p, body)
 break
 end
 if failed != null:
@@ -110707,6 +110808,7 @@ cur = _pq_result_new(PGRES_EMPTY_QUERY)
 else kind == 69:
 failed = _pq_result_new(_PG_FATAL_ERROR)
 failed[0].err = _pg_error_text(p, body, blen)
+failed[0].sqlstate = _pg_sqlstate(p, body, blen)
 c[0].err = failed[0].err
 else kind == 71:
 mut fo := _out_new()
@@ -110729,6 +110831,152 @@ end
 func _out_i16(o &: _PgOut, v: int):
 _out_byte(o, (v / 256) % 256)
 _out_byte(o, v % 256)
+end
+func _pq_stmt_forget(c: _PgConn*):
+each q in c[0].stmt_sql:
+mem.Free(q as void*)
+end
+each nm in c[0].stmt_name:
+mem.Free(nm as void*)
+end
+c[0].stmt_sql.Clear()
+c[0].stmt_name.Clear()
+end
+func _pq_stmt_drop(c: _PgConn*):
+if c[0].ok:
+each nm in c[0].stmt_name:
+res := _pq_exec(c as void*, "DEALLOCATE " + nm)
+_pq_clear(res)
+end
+end
+_pq_stmt_forget(c)
+end
+func _pq_set_stmt_cache(conn: void*, limit: int):
+c := conn as _PgConn*
+if limit < 0:
+c[0].stmt_limit = 0
+else:
+c[0].stmt_limit = limit
+end
+if c[0].stmt_limit == 0:
+_pq_stmt_drop(c)
+end
+end
+func _pq_stmt_cache_size(conn: void*): int:
+c := conn as _PgConn*
+ret c[0].stmt_sql.Len()
+end
+func _pq_prepare(c: _PgConn*, sql: str, name: str): void*:
+c[0].err = ""
+mut o := _out_new()
+defer mem.Free(o.p)
+mut at := _out_begin(o, 80)
+_out_cstr(o, name)
+_out_cstr(o, sql)
+_out_i16(o, 0)
+_out_end(o, at)
+at = _out_begin(o, 83)
+_out_end(o, at)
+if not _pg_send(c, o):
+r := _pq_result_new(_PG_FATAL_ERROR)
+r[0].err = c[0].err
+ret r as void*
+end
+ret _pq_collect(c)
+end
+func _pq_stale_stmt(res: void*): bool:
+r := res as _PgResult*
+if r[0].status != _PG_FATAL_ERROR:
+ret false
+end
+ret r[0].sqlstate == "26000" or r[0].sqlstate == "0A000"
+end
+func _pq_exec_cached(conn: void*, sql: str, values: Vector<str>, nulls: Vector<bool>): void*:
+c := conn as _PgConn*
+if c[0].stmt_limit <= 0 or not c[0].ok:
+ret _pq_exec_params(conn, sql, values, nulls)
+end
+mut res := _pq_run_named(c, sql, values, nulls)
+if _pq_stale_stmt(res):
+idle := c[0].tx_status == 73
+_pq_stmt_drop(c)
+if idle:
+_pq_clear(res)
+res = _pq_run_named(c, sql, values, nulls)
+end
+end
+ret res
+end
+func _pq_run_named(c: _PgConn*, sql: str, values: Vector<str>, nulls: Vector<bool>): void*:
+mut found := -1
+repeat c[0].stmt_sql.Len() in k:
+if c[0].stmt_sql.Get(k) == sql:
+found = k
+break
+end
+end
+if found < 0:
+if c[0].stmt_sql.Len() >= c[0].stmt_limit:
+ret _pq_exec_params(c as void*, sql, values, nulls)
+end
+c[0].stmt_seq++
+name := "salam_s" + conv.FormatInt(c[0].stmt_seq as i64)
+prep := _pq_prepare(c, sql, name)
+if _pq_result_status(prep) == _PG_FATAL_ERROR:
+mem.Free(name as void*)
+ret prep
+end
+_pq_clear(prep)
+c[0].stmt_sql.Push(str.Clone(sql))
+c[0].stmt_name.Push(name)
+found = c[0].stmt_sql.Len() - 1
+end
+ret _pq_exec_named(c, c[0].stmt_name.Get(found), values, nulls)
+end
+func _pq_exec_named(c: _PgConn*, name: str, values: Vector<str>, nulls: Vector<bool>): void*:
+n := values.Len()
+if n > 65535:
+r := _pq_result_new(_PG_FATAL_ERROR)
+r[0].err = "ERROR:  too many parameters\n"
+ret r as void*
+end
+c[0].err = ""
+mut o := _out_new()
+defer mem.Free(o.p)
+mut at := _out_begin(o, 66)
+_out_cstr(o, "")
+_out_cstr(o, name)
+_out_i16(o, 0)
+_out_i16(o, n)
+mut i := 0
+until i < n:
+if nulls.Get(i):
+_out_i32(o, -1 as i64 + 4294967296)
+else:
+v := values.Get(i)
+_out_i32(o, v.Len() as i64)
+_out_str(o, v)
+end
+i++
+end
+_out_i16(o, 0)
+_out_end(o, at)
+at = _out_begin(o, 68)
+_out_byte(o, 80)
+_out_cstr(o, "")
+_out_end(o, at)
+at = _out_begin(o, 69)
+_out_cstr(o, "")
+_out_i32(o, 0)
+_out_end(o, at)
+at = _out_begin(o, 83)
+_out_end(o, at)
+if not _pg_send(c, o):
+r := _pq_result_new(_PG_FATAL_ERROR)
+r[0].err = c[0].err
+ret r as void*
+end
+ret _pq_collect(c)
 end
 func _pq_exec_params(conn: void*, sql: str, values: Vector<str>, nulls: Vector<bool>): void*:
 c := conn as _PgConn*
@@ -110962,6 +111210,21 @@ if this.handle != null:
 _pq_set_timeout(this.handle, ms)
 end
 end
+@en "SetStatementCache"
+@fa "تنظیم حافظه دستورها"
+pub func SetStatementCache(limit: int):
+if this.handle != null:
+_pq_set_stmt_cache(this.handle, limit)
+end
+end
+@en "StatementCacheSize"
+@fa "اندازه حافظه دستورها"
+pub func StatementCacheSize(): int:
+if this.handle == null:
+ret 0
+end
+ret _pq_stmt_cache_size(this.handle)
+end
 @en "Ping"
 @fa "پینگ"
 pub func Ping(): bool:
@@ -111060,6 +111323,30 @@ _pq_clear(res)
 ret db.FreshRows(Rows { handle = null })
 end
 ret db.FreshRows(Rows { handle = res, row = -1, count = _pq_ntuples(res) })
+end
+@en "ExecArgsTimeout"
+@fa "اجرای مهلت دار با مقدارها"
+pub func ExecArgsTimeout(query: str, args: sql.Args, ms: int): int:
+if this.handle == null:
+ret -1
+end
+before := _pq_get_timeout(this.handle)
+_pq_set_timeout(this.handle, ms)
+rc := this.ExecArgs(query, args)
+_pq_set_timeout(this.handle, before)
+ret rc
+end
+@en "QueryArgsTimeout"
+@fa "پرسمان مهلت دار با مقدارها"
+pub func QueryArgsTimeout(query: str, args: sql.Args, ms: int): dyn db.Rows:
+if this.handle == null:
+ret db.FreshRows(Rows { handle = null })
+end
+before := _pq_get_timeout(this.handle)
+_pq_set_timeout(this.handle, ms)
+r := this.QueryArgs(query, args)
+_pq_set_timeout(this.handle, before)
+ret r
 end
 @en "Begin"
 @fa "شروع تراکنش"
@@ -111354,7 +111641,7 @@ func _run_args(handle: void*, query: str, a: sql.Args): void*:
 mut values := Vector {} as Vector<str>
 mut nulls := Vector {} as Vector<bool>
 _split_args(a, values, nulls)
-res := _pq_exec_params(handle, query, values, nulls)
+res := _pq_exec_cached(handle, query, values, nulls)
 _free_split(values, nulls)
 ret res
 end
@@ -111435,6 +111722,24 @@ pub func Ping(d: Database): bool: ret d.Ping() end
 @fa "تنظیم مهلت"
 pub func SetTimeout(d: Database, ms: int):
 d.SetTimeout(ms)
+end
+@en "SetStatementCache"
+@fa "تنظیم حافظه دستورها"
+pub func SetStatementCache(d: Database, limit: int):
+d.SetStatementCache(limit)
+end
+@en "StatementCacheSize"
+@fa "اندازه حافظه دستورها"
+pub func StatementCacheSize(d: Database): int: ret d.StatementCacheSize() end
+@en "ExecArgsTimeout"
+@fa "اجرای مهلت دار با مقدارها"
+pub func ExecArgsTimeout(d: Database, query: str, args: sql.Args, ms: int): int:
+ret d.ExecArgsTimeout(query, args, ms)
+end
+@en "QueryArgsTimeout"
+@fa "پرسمان مهلت دار با مقدارها"
+pub func QueryArgsTimeout(d: Database, query: str, args: sql.Args, ms: int): dyn db.Rows:
+ret d.QueryArgsTimeout(query, args, ms)
 end
 @en "Reset"
 @fa "بازنشانی"
@@ -473510,6 +473815,9 @@ func Touch(id: str, now: i64)
 @en "Cleanup"
 @fa "پاکسازی"
 func Cleanup(now: i64): int
+@en "DeleteByValue"
+@fa "حذف با مقدار"
+func DeleteByValue(key: str, value: str): int
 end
 @en "MemoryStore"
 @fa "انبار حافظه"
@@ -473532,6 +473840,9 @@ pub func Touch(id: str, now: i64): _mem_touch(id, now) end
 @en "Cleanup"
 @fa "پاکسازی"
 pub func Cleanup(now: i64): int: ret _mem_cleanup(now) end
+@en "DeleteByValue"
+@fa "حذف با مقدار"
+pub func DeleteByValue(key: str, value: str): int: ret _mem_delete_by_value(key, value) end
 end
 @en "SqlStore"
 @fa "انبار اس کیو ال"
@@ -473628,6 +473939,32 @@ n := this.conn.Changes() as int
 sync.Unlock(this.lock)
 ret n
 end
+@en "DeleteByValue"
+@fa "حذف با مقدار"
+pub func DeleteByValue(key: str, value: str): int:
+mut dead := Vector {} as Vector<str>
+sync.Lock(this.lock)
+r := this.conn.Query("SELECT id, data FROM " + this.table)
+if r.Ok():
+until r.Next():
+mut items := _decode_items(r.Text(1))
+if items.Has(key) and items.Get(key) == value:
+dead.Push(r.Text(0))
+end
+items.Free()
+end
+end
+db.FreeRows(r)
+repeat dead.Len() in i:
+this.conn.Exec(
+"DELETE FROM " + this.table + " WHERE id = " + this.conn.Quote(dead.Get(i))
+)
+end
+sync.Unlock(this.lock)
+n := dead.Len()
+defer dead.Free()
+ret n
+end
 end
 @en "RedisStore"
 @fa "انبار ردیس"
@@ -473680,6 +474017,29 @@ end
 pub func Cleanup(_now: i64): int:
 ret 0
 end
+@en "DeleteByValue"
+@fa "حذف با مقدار"
+pub func DeleteByValue(key: str, value: str): int:
+sync.Lock(this.lock)
+n := _redis_delete_by_value(this.client, this.prefix, key, value)
+sync.Unlock(this.lock)
+ret n
+end
+end
+func _redis_delete_by_value(c: redis.Client, prefix: str, key: str, value: str): int:
+mut n := 0
+keys := redis.Keys(c, prefix + "*")
+repeat keys.Len() in i:
+id := keys.Get(i).Substr(prefix.Len(), keys.Get(i).Len() - prefix.Len())
+mut s := _redis_load(c, prefix, id)
+if s.id != "" and s.data.items.Has(key) and s.data.items.Get(key) == value:
+redis.Del(c, prefix + id)
+n++
+end
+s.data.items.Free()
+end
+keys.FreeAll()
+ret n
 end
 func _redis_load(c: redis.Client, prefix: str, id: str): Session:
 mut s := Session {}
@@ -473778,6 +474138,25 @@ it := _sessions.Iter()
 until it.HasNext():
 s := it.Value()
 if _is_expired(s, now):
+dead.Push(it.Key())
+end
+it.Next()
+end
+repeat dead.Len() in i:
+_drop_stored(dead.Get(i))
+end
+sync.Unlock(_mu)
+n := dead.Len()
+defer dead.Free()
+ret n
+end
+func _mem_delete_by_value(key: str, value: str): int:
+mut dead := Vector {} as Vector<str>
+sync.Lock(_mu)
+it := _sessions.Iter()
+until it.HasNext():
+s := it.Value()
+if s.data.items.Has(key) and s.data.items.Get(key) == value:
 dead.Push(it.Key())
 end
 it.Next()
@@ -473929,6 +474308,9 @@ pub func Save(s: Session): _active().Save(s) end
 @en "Destroy"
 @fa "نابودسازی"
 pub func Destroy(id: str): _active().Delete(id) end
+@en "DestroyByValue"
+@fa "نابودسازی با مقدار"
+pub func DestroyByValue(key: str, value: str): int: ret _active().DeleteByValue(key, value) end
 @en "StoreValue"
 @fa "ذخیره مقدار"
 pub func StoreValue(id: str, key: str, value: str): bool:
@@ -486651,7 +487033,7 @@ end
 @en "PageUrl"
 @fa "نشانی صفحه"
 pub func PageUrl(c: i64): str:
-path := http.Path(c)
+path := ssr._ViewPath(c)
 mut rel := path
 mut cut := ""
 mut cut_owned := false
@@ -486666,7 +487048,7 @@ cut_owned = true
 rel = cut
 end
 end
-q := http.RawQuery(c)
+q := ssr._ViewQuery(c)
 mut out := ""
 if q.Len() > 0:
 mut sb := str.NewBuilder()
@@ -502440,6 +502822,16 @@ mut _names := Vector {} as Vector<str>
 mut _fns := Vector {} as Vector<i64>
 mut _form_h := Vector {} as Vector<i64>
 mut _form_err := Vector {} as Vector<str>
+mut _form_st := Vector {} as Vector<int>
+mut _form_fe := Vector {} as Vector<str>
+mut _form_vals := Vector {} as Vector<str>
+mut _vw_h := Vector {} as Vector<i64>
+mut _vw_path := Vector {} as Vector<str>
+mut _vw_query := Vector {} as Vector<str>
+mut _vw_act := Vector {} as Vector<str>
+mut _vw_fe := Vector {} as Vector<str>
+mut _vw_vals := Vector {} as Vector<str>
+mut _vw_state := Vector {} as Vector<int>
 mut _cur_tid := Vector {} as Vector<i64>
 mut _cur_h := Vector {} as Vector<i64>
 mut _cur_done := Vector {} as Vector<bool>
@@ -503484,6 +503876,7 @@ http.SetStatus(c, 404)
 http.Text(c, "not found")
 ret
 end
+if method == "POST" and _form_literal(c, path): ret end
 if method == "GET" or method == "HEAD":
 _apply_headers(c, path)
 if _serve_static(c): ret end
@@ -503582,7 +503975,8 @@ ret -1
 end
 func _form_active(h: i64): bool:
 sync.Lock(_mu)
-live := _form_find(h) >= 0
+i := _form_find(h)
+live := i >= 0 and _form_st.Get(i) == 0
 sync.Unlock(_mu)
 ret live
 end
@@ -503590,19 +503984,33 @@ func _form_begin(h: i64):
 sync.Lock(_mu)
 _form_h.Push(h)
 _form_err.Push(str.Clone(""))
+_form_st.Push(0)
+_form_fe.Push(str.Clone(""))
+_form_vals.Push(str.Clone(""))
 sync.Unlock(_mu)
 end
 func _form_end(h: i64):
+_form_flush(h)
 sync.Lock(_mu)
 i := _form_find(h)
 if i >= 0:
 last := _form_h.Len() - 1
 old := _form_err.Get(i)
+olde := _form_fe.Get(i)
+oldv := _form_vals.Get(i)
 _form_h.Set(i, _form_h.Get(last))
 _form_err.Set(i, _form_err.Get(last))
+_form_st.Set(i, _form_st.Get(last))
+_form_fe.Set(i, _form_fe.Get(last))
+_form_vals.Set(i, _form_vals.Get(last))
 _form_h.Pop()
 _form_err.Pop()
+_form_st.Pop()
+_form_fe.Pop()
+_form_vals.Pop()
 _free(old)
+_free(olde)
+_free(oldv)
 end
 sync.Unlock(_mu)
 end
@@ -503714,10 +504122,630 @@ http.SetHeader(c, "Cache-Control", "no-store")
 http.SetHeader(c, "X-Content-Type-Options", "nosniff")
 http.Html(c, http.Own(c, body))
 end
+func _app(sb &: str.StringBuilder, s: str, a: int, b: int):
+if b <= a: ret end
+part := s.Substr(a, b - a)
+str.BufAppend(sb, part)
+_free(part)
+end
+func _ci_find(p: i8*, n: int, from: int, lit: str): int:
+mut i := from
+until i < n:
+if ((p[i] as int) & 255) == 60 and _ci_at(p, n, i, lit): ret i end
+i++
+end
+ret -1
+end
+func _ci_at(p: i8*, n: int, i: int, lit: str): bool:
+ln := str.ByteLen(lit)
+if i + ln > n: ret false end
+lp := (lit as void*) as i8*
+mut k := 0
+until k < ln:
+mut a := (p[i + k] as int) & 255
+b := (lp[k] as int) & 255
+if a >= 65 and a <= 90: a += 32 end
+if a != b: ret false end
+k++
+end
+ret true
+end
+func _is_ws(ch: int): bool:
+ret ch == 32 or ch == 9 or ch == 10 or ch == 13 or ch == 12
+end
+func _tag_end(p: i8*, n: int, i: int): int:
+mut q := 0
+mut k := i + 1
+until k < n:
+ch := (p[k] as int) & 255
+if q != 0:
+if ch == q: q = 0 end
+else ch == 34 or ch == 39:
+q = ch
+else ch == 62:
+ret k
+end
+k++
+end
+ret -1
+end
+func _attr_at(tag: str, name: str, span &: Vector<int>): bool:
+n := str.ByteLen(tag)
+p := (tag as void*) as i8*
+mut i := 1
+until i < n:
+ch := (p[i] as int) & 255
+if _is_ws(ch) or ch == 62 or ch == 47: break end
+i++
+end
+until i < n:
+ws0 := i
+until i < n and _is_ws((p[i] as int) & 255):
+i++
+end
+if i >= n: ret false end
+c0 := (p[i] as int) & 255
+if c0 == 62: ret false end
+if c0 == 47 and i + 1 < n and ((p[i + 1] as int) & 255) == 62: ret false end
+ns := i
+until i < n:
+cc := (p[i] as int) & 255
+if _is_ws(cc) or cc == 61 or cc == 62 or cc == 47: break end
+i++
+end
+if i == ns:
+i++
+continue
+end
+nm := tag.Substr(ns, i - ns)
+mut vs := i
+mut ve := i
+mut stop := i
+mut j := i
+until j < n and _is_ws((p[j] as int) & 255):
+j++
+end
+if j < n and ((p[j] as int) & 255) == 61:
+j++
+until j < n and _is_ws((p[j] as int) & 255):
+j++
+end
+if j < n and (((p[j] as int) & 255) == 34 or ((p[j] as int) & 255) == 39):
+q := (p[j] as int) & 255
+vs = j + 1
+ve = vs
+until ve < n and ((p[ve] as int) & 255) != q:
+ve++
+end
+stop = ve + 1
+if ve >= n: stop = n end
+else:
+vs = j
+ve = j
+until ve < n:
+cv := (p[ve] as int) & 255
+if _is_ws(cv) or cv == 62: break end
+ve++
+end
+stop = ve
+end
+i = stop
+end
+if str.EqualFold(nm, name):
+_free(nm)
+span.Push(ws0)
+span.Push(stop)
+span.Push(vs)
+span.Push(ve)
+ret true
+end
+_free(nm)
+end
+ret false
+end
+func _attr_value(tag: str, name: str): str:
+mut sp := Vector {} as Vector<int>
+mut out := str.Clone("")
+if _attr_at(tag, name, sp):
+_free(out)
+out = tag.Substr(sp.Get(2), sp.Get(3) - sp.Get(2))
+end
+sp.Free()
+ret out
+end
+func _tag_set(tag: str, name: str, extra: str): str:
+mut sp := Vector {} as Vector<int>
+mut base := str.Clone(tag)
+if _attr_at(tag, name, sp):
+a := tag.Substr(0, sp.Get(0))
+b := tag.Substr(sp.Get(1), tag.Len() - sp.Get(1))
+_free(base)
+base = _cat3(a, b, "")
+_free(a)
+_free(b)
+end
+sp.Free()
+mut cut := base.Len() - 1
+if str.EndsWith(base, "/>"): cut = base.Len() - 2 end
+head := base.Substr(0, cut)
+tail := base.Substr(cut, base.Len() - cut)
+mut sb := str.NewBuilder()
+str.BufAppend(sb, head)
+if extra.Len() > 0:
+str.BufAppend(sb, " ")
+str.BufAppend(sb, extra)
+end
+str.BufAppend(sb, tail)
+out := str.BufStr(sb)
+str.BufFree(sb)
+_free(base)
+_free(head)
+_free(tail)
+ret out
+end
+func _fe_parse(fe: str, fields &: Vector<str>, messages &: Vector<str>):
+n := str.ByteLen(fe)
+p := (fe as void*) as i8*
+mut start := 0
+mut sep := -1
+mut i := 0
+until i < n:
+ch := (p[i] as int) & 255
+if ch == 31 and sep < 0:
+sep = i
+else ch == 30:
+if sep >= 0:
+fields.Push(fe.Substr(start, sep - start))
+messages.Push(fe.Substr(sep + 1, i - sep - 1))
+end
+start = i + 1
+sep = -1
+end
+i++
+end
+end
+func _form_clean(s: str): str:
+n := str.ByteLen(s)
+p := (s as void*) as i8*
+mut sb := str.NewBuilder()
+mut i := 0
+until i < n:
+mut code := (p[i] as int) & 255
+if code == 30 or code == 31: code = 32 end
+str.BufAppendChar(sb, code)
+i++
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+func _err_span(sb &: str.StringBuilder, message: str):
+m := _html_text(message)
+str.BufAppend(sb, "<span class=\"field-error\" role=\"alert\">")
+str.BufAppend(sb, m)
+str.BufAppend(sb, "</span>")
+_free(m)
+end
+func _err_after(sb &: str.StringBuilder, name: str, fields: Vector<str>, messages: Vector<str>, placed &: Vector<bool>):
+if name.Len() == 0: ret end
+mut k := 0
+until k < fields.Len():
+if fields.Get(k) == name:
+_err_span(sb, messages.Get(k))
+placed.Set(k, true)
+end
+k++
+end
+end
+func _err_rest(sb &: str.StringBuilder, fields: Vector<str>, messages: Vector<str>, placed &: Vector<bool>):
+mut opened := false
+mut k := 0
+until k < fields.Len():
+if not placed.Get(k):
+if not opened:
+str.BufAppend(sb, "<ul class=\"form-errors\" role=\"alert\">")
+opened = true
+end
+f := _html_text(fields.Get(k))
+m := _html_text(messages.Get(k))
+str.BufAppend(sb, "<li>")
+if f.Len() > 0:
+str.BufAppend(sb, "<strong>")
+str.BufAppend(sb, f)
+str.BufAppend(sb, "</strong>: ")
+end
+str.BufAppend(sb, m)
+str.BufAppend(sb, "</li>")
+_free(f)
+_free(m)
+placed.Set(k, true)
+end
+k++
+end
+if opened: str.BufAppend(sb, "</ul>") end
+end
+func _field_tag(tag: str, name: str, kind: str, vals: str, fields: Vector<str>): str:
+mut out := str.Clone(tag)
+mut bad := false
+mut k := 0
+until k < fields.Len():
+if name.Len() > 0 and fields.Get(k) == name: bad = true end
+k++
+end
+if bad:
+next := _tag_set(out, "aria-invalid", "aria-invalid=\"true\"")
+_free(out)
+out = next
+end
+has := name.Len() > 0 and json.Has(vals, name)
+if not has and (kind == "checkbox" or kind == "radio") and name.Len() > 0 and vals.Len() > 2:
+next := _tag_set(out, "checked", "")
+_free(out)
+out = next
+end
+if not has: ret out end
+value := json.Get(vals, name)
+if kind == "checkbox" or kind == "radio":
+mut mine := _attr_value(tag, "value")
+if mine.Len() == 0:
+_free(mine)
+mine = str.Clone("on")
+end
+mut extra := ""
+if mine == value: extra = "checked" end
+next := _tag_set(out, "checked", extra)
+_free(out)
+out = next
+_free(mine)
+else:
+e := _html_text(value)
+attr := _cat3("value=\"", e, "\"")
+next := _tag_set(out, "value", attr)
+_free(out)
+out = next
+_free(e)
+_free(attr)
+end
+_free(value)
+ret out
+end
+func _drop_scripts(html: str): str:
+n := str.ByteLen(html)
+p := (html as void*) as i8*
+mut sb := str.NewBuilder()
+mut copied := 0
+mut i := _ci_find(p, n, 0, "<script")
+until i >= 0:
+e := _tag_end(p, n, i)
+if e < 0: break end
+close := _ci_find(p, n, e + 1, "</script")
+if close < 0: break end
+ce := _tag_end(p, n, close)
+if ce < 0: break end
+tag := html.Substr(i, e - i + 1)
+kind := _attr_value(tag, "type")
+if kind.Len() == 0 or str.EqualFold(kind, "module") or str.EqualFold(kind, "text/javascript"):
+_app(sb, html, copied, i)
+copied = ce + 1
+end
+_free(kind)
+_free(tag)
+i = _ci_find(p, n, ce + 1, "<script")
+end
+_app(sb, html, copied, n)
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+func _form_decorate(source: str, act: str, fe: str, vals: str): str:
+mut fields := Vector {} as Vector<str>
+mut messages := Vector {} as Vector<str>
+_fe_parse(fe, fields, messages)
+mut placed := Vector {} as Vector<bool>
+mut pi := 0
+until pi < fields.Len():
+placed.Push(false)
+pi++
+end
+html := _drop_scripts(source)
+n := str.ByteLen(html)
+p := (html as void*) as i8*
+mut sb := str.NewBuilder()
+mut copied := 0
+mut found := false
+mut inform := false
+mut i := 0
+until i < n:
+if ((p[i] as int) & 255) != 60:
+i++
+continue
+end
+if inform and _ci_at(p, n, i, "</form"):
+_app(sb, html, copied, i)
+copied = i
+_err_rest(sb, fields, messages, placed)
+inform = false
+i += 6
+continue
+end
+if _ci_at(p, n, i, "<form") and i + 5 < n and (_is_ws((p[i + 5] as int) & 255) or ((p[i + 5] as int) & 255) == 62):
+e := _tag_end(p, n, i)
+if e < 0: break end
+tag := html.Substr(i, e - i + 1)
+raw := _attr_value(tag, "action")
+got := _decode_segment(raw)
+if got == act:
+inform = true
+found = true
+end
+_free(raw)
+_free(got)
+_free(tag)
+i = e + 1
+continue
+end
+if inform and (_ci_at(p, n, i, "<input") or _ci_at(p, n, i, "<textarea") or _ci_at(p, n, i, "<select")):
+mut kind := "input"
+mut tlen := 6
+if _ci_at(p, n, i, "<textarea"):
+kind = "textarea"
+tlen = 9
+else _ci_at(p, n, i, "<select"):
+kind = "select"
+tlen = 7
+end
+if i + tlen >= n or not (_is_ws((p[i + tlen] as int) & 255) or ((p[i + tlen] as int) & 255) == 62 or ((p[i + tlen] as int) & 255) == 47):
+i++
+continue
+end
+e := _tag_end(p, n, i)
+if e < 0: break end
+tag := html.Substr(i, e - i + 1)
+name := _attr_value(tag, "name")
+tyraw := _attr_value(tag, "type")
+mut ty := str.Lower(tyraw)
+_free(tyraw)
+if ty.Len() == 0:
+_free(ty)
+ty = str.Clone("text")
+end
+skip := ty == "password" or ty == "file" or ty == "submit" or ty == "button" or ty == "reset" or ty == "image" or ty == "hidden"
+_app(sb, html, copied, i)
+mut after := e + 1
+if kind == "input":
+if skip:
+str.BufAppend(sb, tag)
+else:
+nt := _field_tag(tag, name, ty, vals, fields)
+str.BufAppend(sb, nt)
+_free(nt)
+end
+if not skip: _err_after(sb, name, fields, messages, placed) end
+else kind == "textarea":
+close := _ci_find(p, n, e + 1, "</textarea")
+if close < 0:
+str.BufAppend(sb, tag)
+else:
+mut ce := _tag_end(p, n, close)
+if ce < 0: ce = close end
+nt := _field_tag(tag, name, "textarea", "{}", fields)
+str.BufAppend(sb, nt)
+_free(nt)
+if name.Len() > 0 and json.Has(vals, name):
+v := json.Get(vals, name)
+ev := _html_text(v)
+str.BufAppend(sb, ev)
+_free(v)
+_free(ev)
+else:
+_app(sb, html, e + 1, close)
+end
+_app(sb, html, close, ce + 1)
+_err_after(sb, name, fields, messages, placed)
+after = ce + 1
+end
+else:
+nt := _field_tag(tag, name, "select", "{}", fields)
+str.BufAppend(sb, nt)
+_free(nt)
+close := _ci_find(p, n, e + 1, "</select")
+if close >= 0:
+mut ce := _tag_end(p, n, close)
+if ce < 0: ce = close end
+_app(sb, html, e + 1, ce + 1)
+after = ce + 1
+end
+_err_after(sb, name, fields, messages, placed)
+end
+copied = after
+i = after
+_free(name)
+_free(ty)
+_free(tag)
+continue
+end
+i++
+end
+_app(sb, html, copied, n)
+out := str.BufStr(sb)
+str.BufFree(sb)
+_free_all(fields)
+_free_all(messages)
+placed.Free()
+_free(html)
+if not found:
+_free(out)
+ret str.Clone("")
+end
+ret out
+end
+func _view_find(h: i64): int:
+n := _vw_h.Len()
+mut i := 0
+until i < n:
+if _vw_h.Get(i) == h: ret i end
+i++
+end
+ret -1
+end
+func _view_active(h: i64): bool:
+sync.Lock(_mu)
+i := _view_find(h)
+live := i >= 0 and _vw_state.Get(i) == 0
+sync.Unlock(_mu)
+ret live
+end
+func _view_drop(h: i64): int:
+mut st := 2
+sync.Lock(_mu)
+i := _view_find(h)
+if i >= 0:
+st = _vw_state.Get(i)
+last := _vw_h.Len() - 1
+a := _vw_path.Get(i)
+b := _vw_query.Get(i)
+c := _vw_act.Get(i)
+d := _vw_fe.Get(i)
+e := _vw_vals.Get(i)
+_vw_h.Set(i, _vw_h.Get(last))
+_vw_path.Set(i, _vw_path.Get(last))
+_vw_query.Set(i, _vw_query.Get(last))
+_vw_act.Set(i, _vw_act.Get(last))
+_vw_fe.Set(i, _vw_fe.Get(last))
+_vw_vals.Set(i, _vw_vals.Get(last))
+_vw_state.Set(i, _vw_state.Get(last))
+_vw_h.Pop()
+_vw_path.Pop()
+_vw_query.Pop()
+_vw_act.Pop()
+_vw_fe.Pop()
+_vw_vals.Pop()
+_vw_state.Pop()
+_free(a)
+_free(b)
+_free(c)
+_free(d)
+_free(e)
+end
+sync.Unlock(_mu)
+ret st
+end
+func _view_respond(c: i64, status: int, html: str, redirect: str):
+mut act := str.Clone("")
+mut fe := str.Clone("")
+mut vals := str.Clone("")
+sync.Lock(_mu)
+i := _view_find(c)
+if i >= 0:
+_free(act)
+_free(fe)
+_free(vals)
+act = str.Clone(_vw_act.Get(i))
+fe = str.Clone(_vw_fe.Get(i))
+vals = str.Clone(_vw_vals.Get(i))
+end
+sync.Unlock(_mu)
+mut ok := false
+if redirect.Len() == 0 and status == 200 and i >= 0:
+page := _form_decorate(html, act, fe, vals)
+if page.Len() > 0:
+http.SetStatus(c, 422)
+http.SetHeader(c, "Cache-Control", "no-store")
+http.SetHeader(c, "X-Content-Type-Options", "nosniff")
+http.Html(c, http.Own(c, page))
+ok = true
+else:
+_free(page)
+end
+end
+sync.Lock(_mu)
+j := _view_find(c)
+if j >= 0: _vw_state.Set(j, ok ? 1 : 2) end
+sync.Unlock(_mu)
+_free(act)
+_free(fe)
+_free(vals)
+end
+func _form_rerender(c: i64, fe: str, vals: str): bool:
+if _render_fn == (0 as i64): ret false end
+ref := http.Header(c, "Referer")
+if ref.Len() == 0: ret false end
+back := _form_back(c)
+mut vpath := str.Clone(back)
+mut vquery := str.Clone("")
+at := back.Find("?")
+if at >= 0:
+_free(vpath)
+_free(vquery)
+vpath = back.Substr(0, at)
+vquery = back.Substr(at + 1, back.Len() - at - 1)
+end
+_free(back)
+act := _decode_segment(http.Path(c))
+sync.Lock(_mu)
+_vw_h.Push(c)
+_vw_path.Push(vpath)
+_vw_query.Push(vquery)
+_vw_act.Push(act)
+_vw_fe.Push(str.Clone(fe))
+_vw_vals.Push(str.Clone(vals))
+_vw_state.Push(0)
+sync.Unlock(_mu)
+mut ran := false
+budget := rendergate.Budget()
+if rendergate.Enter(budget):
+_enter(c, "{}")
+callhandler(_render_fn, c)
+_leave()
+rendergate.Leave()
+ran = true
+end
+st := _view_drop(c)
+ret ran and st == 1
+end
+func _form_hold(c: i64):
+args := str.Clone(Args(c))
+sync.Lock(_mu)
+i := _form_find(c)
+if i >= 0:
+old := _form_vals.Get(i)
+_form_vals.Set(i, args)
+_form_st.Set(i, 1)
+_free(old)
+else:
+_free(args)
+end
+sync.Unlock(_mu)
+end
+func _form_flush(c: i64):
+mut hold := false
+mut fe := str.Clone("")
+mut vals := str.Clone("")
+sync.Lock(_mu)
+i := _form_find(c)
+if i >= 0 and _form_st.Get(i) == 1:
+hold = true
+_form_st.Set(i, 2)
+_free(fe)
+_free(vals)
+fe = str.Clone(_form_fe.Get(i))
+vals = str.Clone(_form_vals.Get(i))
+end
+sync.Unlock(_mu)
+if hold:
+errs := _form_errors(c)
+if not _form_rerender(c, fe, vals):
+_form_page(c, 422, "The form was not accepted", errs)
+end
+_free(errs)
+end
+_free(fe)
+_free(vals)
+end
 func _form_ok(c: i64, value: str):
 errs := _form_errors(c)
 if errs.Len() > 0:
-_form_page(c, 422, "The form was not accepted", errs)
+_form_hold(c)
 _free(errs)
 ret
 end
@@ -503785,17 +504813,105 @@ end
 seen.Free()
 ret out
 end
-func _form_content(c: i64): bool:
+func _form_kind(c: i64): int:
 header := http.Header(c, "Content-Type")
 semi := header.Find(";")
 mut n := header.Len()
 if semi >= 0: n = semi end
 part := header.Substr(0, n)
 kind := str.Trim(part)
-ok := str.EqualFold(kind, "application/x-www-form-urlencoded")
+mut out := 0
+if str.EqualFold(kind, "application/x-www-form-urlencoded"):
+out = 1
+else str.EqualFold(kind, "multipart/form-data"):
+out = 2
+end
 _free(part)
 _free(kind)
-ret ok
+ret out
+end
+func _form_args_parts(c: i64): str:
+mut parts := http.Multipart(c)
+mut sb := str.NewBuilder()
+str.BufAppend(sb, "{")
+mut seen := HashMap {} as HashMap<str, bool>
+mut first := true
+n := parts.items.Len()
+mut i := 0
+until i < n:
+part := parts.items.Get(i)
+if part.filename.Len() == 0 and part.name.Len() > 0 and not seen.Has(part.name) and mime.PartIndex(parts, part.name) == i:
+val := mime.PartValue(parts, part.name)
+if not first: str.BufAppend(sb, ",") end
+first = false
+qk := json.Str(part.name)
+qv := json.Str(val)
+str.BufAppend(sb, qk)
+str.BufAppend(sb, ":")
+str.BufAppend(sb, qv)
+_free(qk)
+_free(qv)
+_free(val)
+seen.Put(str.Clone(part.name), true)
+end
+i++
+end
+str.BufAppend(sb, "}")
+out := str.BufStr(sb)
+str.BufFree(sb)
+it := seen.Iter()
+until it.HasNext():
+_free(it.Key())
+it.Next()
+end
+seen.Free()
+mime.FreeMultipart(parts)
+ret out
+end
+func _lookup_fold(name: str): i64:
+exact := _lookup(name)
+if exact != (0 as i64): ret exact end
+mut found := 0 as i64
+mut count := 0
+sync.Lock(_mu)
+n := _names.Len()
+mut i := 0
+until i < n:
+if str.EqualFold(_names.Get(i), name):
+found = _fns.Get(i)
+count++
+end
+i++
+end
+sync.Unlock(_mu)
+if count != 1: ret 0 end
+ret found
+end
+func _form_run(c: i64, fn: i64):
+kind := _form_kind(c)
+if kind == 0:
+_form_page(c, 415, "Unsupported form encoding", "")
+ret
+end
+if http.BodyLen(c) > _max_body:
+_form_page(c, 413, "The form is too large", "")
+ret
+end
+mut args := ""
+if kind == 2:
+args = _form_args_parts(c)
+else:
+args = _form_args(http.Body(c))
+end
+_form_begin(c)
+_enter(c, args)
+callhandler(fn, c)
+done := _leave()
+_form_end(c)
+_free(args)
+if not done:
+_form_page(c, 500, "Internal error", "")
+end
 end
 func _form_endpoint(c: i64):
 if not _form_origin(c):
@@ -503810,24 +504926,30 @@ if fn == (0 as i64):
 _form_page(c, 404, "Not found", "")
 ret
 end
-if not _form_content(c):
-_form_page(c, 415, "Unsupported form encoding", "")
-ret
+_form_run(c, fn)
 end
-if http.BodyLen(c) > _max_body:
-_form_page(c, 413, "The form is too large", "")
-ret
+func _form_literal(c: i64, path: str): bool:
+n := path.Len()
+if n < 2 or not str.StartsWith(path, "/"): ret false end
+mut stop := n
+if str.EndsWith(path, "/"): stop = n - 1 end
+raw := path.Substr(1, stop - 1)
+if raw.Len() == 0 or raw.Find("/") >= 0:
+_free(raw)
+ret false
 end
-args := _form_args(http.Body(c))
-_form_begin(c)
-_enter(c, args)
-callhandler(fn, c)
-done := _leave()
-_form_end(c)
-_free(args)
-if not done:
-_form_page(c, 500, "Internal error", "")
+name := _decode_segment(raw)
+_free(raw)
+mut fn := 0 as i64
+if name.Len() > 0: fn = _lookup_fold(name) end
+_free(name)
+if fn == (0 as i64): ret false end
+if not _form_origin(c):
+_form_page(c, 403, "Forbidden", "")
+ret true
 end
+_form_run(c, fn)
+ret true
 end
 func _mx_method(m: str): str:
 ret match m:
@@ -504169,6 +505291,11 @@ end
 @en "Respond"
 @fa "پاسخ صفحه"
 pub func Respond(c: i64, status: int, html: str, redirect: str):
+if _view_active(c):
+_view_respond(c, status, html, redirect)
+_mark_done(c)
+ret
+end
 if redirect.Len() > 0:
 http.Redirect(c, http.Own(c, str.Clone(redirect)))
 if status >= 300 and status < 400: http.SetStatus(c, status) end
@@ -504199,20 +505326,51 @@ item := str.BufStr(ib)
 str.BufFree(ib)
 _free(f)
 _free(m)
+fc := _form_clean(field)
+mc := _form_clean(message)
+mut rb := str.NewBuilder()
+str.BufAppend(rb, fc)
+str.BufAppendChar(rb, 31)
+str.BufAppend(rb, mc)
+str.BufAppendChar(rb, 30)
+rec := str.BufStr(rb)
+str.BufFree(rb)
+_free(fc)
+_free(mc)
 sync.Lock(_mu)
 i := _form_find(h)
 if i >= 0:
 old := _form_err.Get(i)
 _form_err.Set(i, _cat3(old, item, ""))
 _free(old)
+olde := _form_fe.Get(i)
+_form_fe.Set(i, _cat3(olde, rec, ""))
+_free(olde)
 end
 sync.Unlock(_mu)
+_free(rec)
 _free(item)
 end
 @en "PagePath"
 @fa "مسیر صفحه"
 pub func PagePath(c: i64): str:
-ret http.Path(c)
+ret _ViewPath(c)
+end
+pub func _ViewPath(c: i64): str:
+mut out := http.Path(c)
+sync.Lock(_mu)
+i := _view_find(c)
+if i >= 0: out = http.Own(c, str.Clone(_vw_path.Get(i))) end
+sync.Unlock(_mu)
+ret out
+end
+pub func _ViewQuery(c: i64): str:
+mut out := http.RawQuery(c)
+sync.Lock(_mu)
+i := _view_find(c)
+if i >= 0: out = http.Own(c, str.Clone(_vw_query.Get(i))) end
+sync.Unlock(_mu)
+ret out
 end
 @en "Mount"
 @fa "نصب"

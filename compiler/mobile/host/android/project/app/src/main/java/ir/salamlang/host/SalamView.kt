@@ -35,6 +35,13 @@ class SalamView(context: Context) : SurfaceView(context) {
             5 -> arrayOf(View.AUTOFILL_HINT_EMAIL_ADDRESS)
             6 -> arrayOf(View.AUTOFILL_HINT_PHONE)
             7 -> arrayOf(View.AUTOFILL_HINT_NAME)
+            8 -> arrayOf(View.AUTOFILL_HINT_CREDIT_CARD_NUMBER)
+            9 -> arrayOf(View.AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_DATE)
+            10 -> arrayOf(View.AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_MONTH)
+            11 -> arrayOf(View.AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_YEAR)
+            12 -> arrayOf(View.AUTOFILL_HINT_CREDIT_CARD_SECURITY_CODE)
+            13 -> arrayOf(View.AUTOFILL_HINT_POSTAL_CODE)
+            14 -> arrayOf(View.AUTOFILL_HINT_POSTAL_ADDRESS)
             else -> emptyArray()
         }
     }

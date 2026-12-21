@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Autofill for payment and address inputs: `autocomplete` also takes `cc-number`, `cc-exp`, `cc-exp-month`, `cc-exp-year`, `cc-csc`, `postal-code` and `street-address`. Android 8 and newer gets the matching Autofill hint; iOS gets a content type for the card number, postal code and street address. Not tried on a device. Part of #5697.
 - `ai.ocr` reads the text in pictures, Persian included, through an installed Tesseract. Part of #5689.
 - `device.telephony` opens the dialer and the message composer on every platform, and on Android reads the SIM cards and call state, sends SMS and runs USSD codes. Not tried on a phone. Part of #5700.
 - `net.escl` scans from network scanners over eSCL (AirScan): capabilities, flatbed and document feeder, and a multi page PDF of the scans. Part of #5695.

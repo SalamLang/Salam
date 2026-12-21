@@ -136,6 +136,11 @@ echo "status $(post "$contact" -H "Content-Type: application/json" -d '{}')"
 echo "status $(post nope -d 'x=1')"
 echo "status $(curl -s -m 10 -o /dev/null -w '%{http_code}' "$base/_salam/form/$contact")"
 
+echo "== a body of many distinct fields stays fast"
+awk -v n=80000 -v a="$f_name=Ann&$f_mail=a%40b.c&" 'BEGIN { printf "%s", a; for (i = 0; i < n; i++) printf "k%d=&", i; printf "x=1" }' >many.txt
+echo "status $(post "$contact" -m 10 --data-binary @many.txt)"
+echo "  location: $(loc)"
+
 echo "== the json call still works"
 tok=$(curl -s -m 10 "$base/_salam/session" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
 echo "status $(curl -s -m 10 -o body.html -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H "X-Salam-Token: $tok" -d "{\"args\":{\"$f_nj\":7}}" "$base/_salam/fn/$count")"

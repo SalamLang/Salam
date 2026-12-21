@@ -149,7 +149,7 @@ migrations/002_add_invoices.down.sql ساخته شد
 پایان
 ```
 
-- اولی `routes/orders/[id].salam` است، سپس `services/billing.salam`، `inputs/new_invoice.salam` (خروجی و مدل هم همین شکل را دارند)، `types/money.salam`، `middleware/audit.salam` و `rpc/orders.salam`. نام CamelCase به نام پرونده‌ی snake_case تبدیل می‌شود.
+- اولی `routes/orders/[id].salam` است، سپس `services/billing.salam`، `inputs/new_invoice.salam` (خروجی و مدل هم همین شکل را دارند)، `types/money.salam`، `middleware/audit.salam` و `rpc/orders.salam`. نام camelCase به نام پرونده‌ی snake_case تبدیل می‌شود.
 - آغازگر `rpc` یک متد دارد، `پینگ`، بی ورودی و بی نتیجه؛ پس به‌محض ساخته‌شدن روی gRPC هم سرو می‌شود. هر پرونده‌ی تازه `// زبان: فارسی` را در خط اول دارد.
 - مهاجرت تازه شماره‌ی بعدی را می‌گیرد و پرونده‌ی بالا و پرونده‌ی خالی پایین را می‌نویسد. `locale` بخش‌های `[messages]` و `[labels]` را با متن خالی می‌نویسد: کلید خالی تا پرشدنش هشدار W371 می‌دهد (`'taken' has no ar text; the en text is shown`).
 - گونه‌ها: `route`، `rpc`، `input`، `output`، `type`، `model`، `middleware`، `service`، `migration`، `locale`.
@@ -391,9 +391,10 @@ salam migrate: بگویید چه کند: up، down یا status
 
 - `up` هر گام مانده را در تراکنش خودش اعمال می‌کند. `down` آخرین گام اعمال‌شده را برمی‌گرداند. `status` هر دو دسته را فهرست می‌کند. پوشه همین‌جاست یا آرگومان است (`salam migrate status shop`).
 - پایگاه داده به این ترتیب پیدا می‌شود: `--database=URL`؛ متغیر محیطی که فیلد `database_url` در `پیکربندی` را پر می‌کند (`env_prefix` به‌اضافه‌ی `DATABASE_URL`، پس با پیشوند `SHOP_` می‌شود `SHOP_DATABASE_URL`)؛ مقدار پیش‌فرض آن فیلد در `config.salam`. `پیکربندی` آغازین چنین فیلدی ندارد، پس `--database` بدهید یا یک فیلد `database_url` اضافه کنید.
-- نشانی‌های شناخته‌شده: `sqlite:FILE` (و `sqlite://FILE` یا مسیری که به `.db`، `.sqlite`، `.sqlite3` ختم شود؛ نسبی به پروژه) و `postgres://user:pass@host/db`. طرح دیگر رد می‌شود و گذرواژه به‌صورت `***` نشان داده می‌شود: `'mysql://u:***@h/db' is not a database address salam migrate knows`.
+- نشانی‌های شناخته‌شده: `sqlite:FILE` (و `sqlite://FILE` یا مسیری که به `.db`، `.sqlite`، `.sqlite3` ختم شود؛ نسبی به پروژه)، `postgres://user:pass@host/db` و `mysql://user:pass@host:3306/db` (`mariadb://` همان است). طرح دیگر رد می‌شود و گذرواژه به‌صورت `***` نشان داده می‌شود: `salam migrate: 'ftp://u:***@h/db' is not a database address salam migrate knows; use sqlite:FILE, postgres://... or mysql://...`.
 - کامپایلر هیچ درایور پایگاه داده‌ای را پیوند نمی‌دهد. `salam migrate` برنامه‌ی کوچکی می‌نویسد که درایور و SQL هر گام را وارد می‌کند، می‌سازدش، یک بار اجرایش می‌کند و گزارشش را چاپ می‌کند. sqlite هر جا ساخته شود `libsqlite3` می‌خواهد. نشانی در محیط می‌رود (`SALAM_MIGRATE_TARGET`) و هیچ‌وقت در برنامه نوشته نمی‌شود.
 - گام پایین بی پرونده‌ی `.down.sql` رد می‌شود: `001_users has no down step; write migrations/001_users.down.sql`. گامی که شماره‌اش از آخرین اعمال‌شده کمتر باشد رد شده گزارش می‌شود.
+- MySQL و MariaDB نمی‌توانند `CREATE`، `ALTER` یا `DROP` را برگردانند: هر کدام همان لحظه ثبت می‌شود. پس `salam migrate` پیش از نخستین دستور هر گام آن را «آغازشده» نشان می‌کند (جدول `schema_migrations_started`) و وقتی گام تمام شد نشان برداشته می‌شود. اگر دستوری بعدی پس از ثبت دستور پیشین شکست بخورد، نشان می‌ماند: خطا می‌گوید چند دستور اعمال شده، هیچ گامی اجرا نمی‌شود و `salam migrate: migration 2 was started and did not finish; check the database by hand, then delete its row from schema_migrations_started` چاپ می‌شود (با `status` هم، با وضعیت خروج ۱). پایگاه داده را درست کنید و بعد ردیف را پاک کنید. گامی که بیش از یک `CREATE`، `ALTER` یا `DROP` داشته باشد هنگام اجرا `salam migrate: warning: ...` چاپ می‌کند، چون به‌تنهایی برگردانده نمی‌شود. در برنامه‌ی خودتان همین‌ها `db.StartedVersion`، `db.ClearStarted` و `db.MigrationWarning` هستند (به [db](/std/db/) نگاه کنید).
 - `store/` آغازین داده را در حافظه نگه می‌دارد، پس بی پایگاه داده ساخته می‌شود. انباری روی پایگاه داده همین پرونده‌ها را در `آغاز` با `std/db/migrate` اجرا می‌کند (برای هر جفت `db.AddMigration` و بعد `db.MigrateUp`).
 
 ## بردن بک‌اند قدیمی: salam fix --structure {#fix}

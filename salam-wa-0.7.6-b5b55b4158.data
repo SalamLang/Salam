@@ -469191,6 +469191,37 @@ if a.Len() == 0: ret "" end
 ret _ctx_own(h, a)
 end
 end
+@en "_StreamHead"
+@fa "_آغاز جریان"
+pub func _StreamHead(h: i64, first: str): bool:
+c := _rc(h)
+if c.fd < 0 or c.streamed or c.method != "GET" or c.hdr_pos < 10 or not _eq_at(c.raw, c.hdr_pos - 10, "HTTP/1.1"):
+ret false
+end
+mut b := str.NewBuilder()
+str.BufAppend(b, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n")
+if not c.keep_alive: str.BufAppend(b, "Connection: close\r\n") end
+repeat salam_ctx_kv_n(h, 2) in i:
+k := _hdr_clean(salam_ctx_kv_key(h, 2, i))
+v := _hdr_clean(salam_ctx_kv_val(h, 2, i))
+str.BufAppend(b, k)
+str.BufAppend(b, ": ")
+str.BufAppend(b, v)
+str.BufAppend(b, "\r\n")
+mem.Free(k as void *)
+mem.Free(v as void *)
+end
+str.BufAppend(b, "\r\n")
+_io_send(c.fd, b.data, b.len as int)
+str.BufFree(b)
+_chunk_send(c.fd, first as void *, first.Len())
+_io_flush(c.fd)
+c.streamed = true
+ret true
+end
+@en "_Streamed"
+@fa "_جریانی"
+pub func _Streamed(h: i64): bool: ret _rc(h).streamed end
 @en "Own"
 @fa "مالکیت"
 pub func Own(h: i64, s: str): str: ret _ctx_own_once(h, s) end
@@ -469301,6 +469332,7 @@ pub hdr_pos: int = 0
 pub hdr_end: int = 0
 pub bad_framing: bool = false
 pub bad_version: int = 0
+pub streamed: bool = false
 end
 @en "Context"
 @fa "زمینه"
@@ -469547,6 +469579,7 @@ c.hdr_pos = 0
 c.hdr_end = 0
 c.bad_framing = false
 c.bad_version = 0
+c.streamed = false
 c.method = ""
 c.path = ""
 c.query = ""
@@ -469994,6 +470027,31 @@ n = 0
 ret null
 end
 ret c.resp_body as void *
+end
+func _chunk_send(fd: i64, p: void *, n: int):
+if n <= 0: ret end
+mut b := str.NewBuilder()
+mut shift := 28
+until shift >= 0:
+d := (n >> shift) & 15
+if b.len > 0 or d != 0: str.BufAppendChar(b, d < 10 ? 48 + d : 87 + d) end
+shift -= 4
+end
+str.BufAppend(b, "\r\n")
+_io_send(fd, b.data, b.len as int)
+str.BufFree(b)
+_io_send(fd, p, n)
+_net_send_all(fd, "\r\n")
+end
+func _stream_finish(fd: i64, ctx: i64):
+mut n := 0
+p := _binary_body(ctx, n)
+if n > 0: _chunk_send(fd, p, n) end
+if _rc(ctx).resp_len < 0 and salam_ctx_get(ctx, 0) != "HEAD":
+body := salam_ctx_get(ctx, 5)
+_chunk_send(fd, body as void *, body.Len())
+end
+_net_send_all(fd, "0\r\n\r\n")
 end
 func _build_response(ctx: i64, slot: int): str:
 mut b := str.NewBuilder()
@@ -470949,7 +471007,9 @@ _spool_cleanup(_rc(ctx))
 if not routed:
 ret false
 end
-if salam_ctx_is_sent(ctx) == 0:
+if _rc(ctx).streamed:
+_stream_finish(fd, ctx)
+else salam_ctx_is_sent(ctx) == 0:
 mut b := str.NewBuilder()
 _fill_response(b, ctx, slot, keep)
 _io_send(fd, b.data, b.len as int)
@@ -488232,6 +488292,34 @@ end
 if os.Exists("public/index.html"): ret "public" end
 ret "dist/public"
 end
+func _pg_preload(sb &: str.StringBuilder, lead: str, kind: str):
+from := _pg_shell.Find(lead)
+if from < 0: ret end
+start := from + lead.Len()
+stop := str.IndexFrom(_pg_shell, "\"", start)
+if stop <= start: ret end
+url := _pg_shell.Substr(start, stop - start)
+str.BufAppend(sb, "<link rel=\"preload\" href=\"")
+str.BufAppend(sb, url)
+str.BufAppend(sb, "\" as=\"")
+str.BufAppend(sb, kind)
+str.BufAppend(sb, "\">")
+mem.Free(url as void*)
+end
+func _pg_stream_setup():
+file := filepath.Join(_pg_public_dir(), "_stream")
+if ssr._LoadStream(file):
+mut sb := str.NewBuilder()
+str.BufAppend(sb, "<!doctype html><meta charset=\"utf-8\">")
+_pg_preload(sb, "<link rel=\"stylesheet\" href=\"", "style")
+_pg_preload(sb, "<script src=\"", "script")
+head := str.BufStr(sb)
+str.BufFree(sb)
+ssr._SetStreamHead(head)
+mem.Free(head as void*)
+end
+mem.Free(file as void*)
+end
 func _pg_run(render: i64):
 ssr.SetRender(render)
 mut r := router.NewRouter()
@@ -488246,6 +488334,7 @@ mem.Free(hdrs as void*)
 cache_file := filepath.Join(_pg_public_dir(), "_cache")
 ssr.LoadCache(cache_file)
 mem.Free(cache_file as void*)
+_pg_stream_setup()
 mut host := env.Get("HOST")
 if host.Len() == 0: host = "127.0.0.1" end
 port_text := env.Get("PORT")
@@ -504399,6 +504488,8 @@ mut _pc_bg_host := ""
 mut _pc_bg_lang := ""
 mut _pc_bg_key := ""
 mut _pc_bg_rule := 0
+mut _st_pat := Vector {} as Vector<str>
+mut _st_head := ""
 mut _mx_on := false
 mut _access_log := false
 mut _mx_req := metrics.NewCounter("ssr_requests_total", "Requests answered, by method, kind and status.")
@@ -504767,7 +504858,7 @@ mut bad := false
 mut k := 0
 until k < segs.Len():
 s := segs.Get(k)
-if s == ".." or s == "_headers" or s == "_cache": bad = true end
+if s == ".." or s == "_headers" or s == "_cache" or s == "_stream": bad = true end
 if s.Len() > 0 and str.StartsWith(s, "."): bad = true end
 k++
 end
@@ -505712,6 +505803,37 @@ body := _cat3("{\"purged\":", t, "}")
 _free(t)
 _reply(c, 200, body)
 end
+func _st_start(c: i64, path: str):
+if _st_pat.Len() == 0 or _st_head.Len() == 0 or devreload.Enabled(): ret end
+mut i := 0
+until i < _st_pat.Len() and not _hdr_match(_st_pat.Get(i), path):
+i++
+end
+if i >= _st_pat.Len() or http.Method(c) != "GET": ret end
+http.SetHeader(c, "Content-Type", "text/html; charset=utf-8")
+http.SetHeader(c, "Cache-Control", "no-cache")
+http.SetHeader(c, "X-Accel-Buffering", "no")
+_sent := http._StreamHead(c, _st_head)
+end
+func _st_rest(c: i64, status: int, html: str, redirect: str):
+mut sb := str.NewBuilder()
+if redirect.Len() > 0:
+safe := _html_text(redirect)
+str.BufAppend(sb, "<meta http-equiv=\"refresh\" content=\"0;url=")
+str.BufAppend(sb, safe)
+str.BufAppend(sb, "\">")
+_free(safe)
+else:
+if status != 200: str.BufAppend(sb, "<meta name=\"robots\" content=\"noindex\">") end
+skip := str.StartsWith(html, "<!doctype html>") ? 15 : 0
+rest := html.Substr(skip, html.Len() - skip)
+str.BufAppend(sb, rest)
+_free(rest)
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+http.Html(c, http.Own(c, out))
+end
 func _fallback(c: i64):
 method := http.Method(c)
 path := http.Path(c)
@@ -505769,7 +505891,9 @@ _gz_hit2 := http.GzipBody(c, _gzip_min)
 end
 ret
 end
-if crule >= 0: _pc_begin(c, ckey) end
+if crule >= 0: _pc_begin(c, ckey) else:
+_st_start(c, path)
+end
 _enter(c, "{}")
 callhandler(_render_fn, c)
 done := _leave()
@@ -505782,7 +505906,7 @@ if not done:
 http.SetStatus(c, 500)
 http.Text(c, "internal error")
 end
-if _gzip_on:
+if _gzip_on and not http._Streamed(c):
 _gz_ok := http.GzipBody(c, _gzip_min)
 end
 ret
@@ -507453,7 +507577,10 @@ _view_respond(c, status, html, redirect)
 _mark_done(c)
 ret
 end
-if redirect.Len() > 0:
+if http._Streamed(c):
+http.SetStatus(c, status)
+_st_rest(c, status, html, redirect)
+else redirect.Len() > 0:
 http.Redirect(c, http.Own(c, str.Clone(redirect)))
 if status >= 300 and status < 400: http.SetStatus(c, status) end
 else:
@@ -507560,6 +507687,30 @@ router.Post(r, "/_salam/form/:name", _mx_form)
 router.Get(r, "/_salam/session", _session_endpoint)
 router.Post(r, "/_salam/cache/purge", _cache_endpoint)
 router.SetFallback(r, _mx_fallback)
+end
+@en "_LoadStream"
+@fa "_بارگذاری جریان"
+pub func _LoadStream(path: str): bool:
+if not os.Exists(path) or os.IsDir(path): ret false end
+text := io.ReadFile(path)
+mut lines := text.Split("\n")
+mut i := 0
+until i < lines.Len():
+line := str.Trim(lines.Get(i))
+if str.StartsWith(line, "/") or str.StartsWith(line, "*"):
+_st_pat.Push(str.Clone(line))
+end
+_free(line)
+i++
+end
+_free_all(lines)
+_free(text)
+ret true
+end
+@en "_SetStreamHead"
+@fa "_تنظیم سر جریان"
+pub func _SetStreamHead(html: str):
+_st_head = str.Clone(html)
 end
 @en "SetCache"
 @fa "تنظیم حافظه نهان"

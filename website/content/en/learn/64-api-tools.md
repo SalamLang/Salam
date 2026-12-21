@@ -468,8 +468,9 @@ The starter's store shows the pattern: the new user keeps copies, not the reques
 
 ```
 pub func Insert(name: str, email: str, password: str): User:
+    hash := crypto.HashPassword(password)
     _l := sync.Lock(g_lock)
-    u := User { id = g_next, name = str.Clone(name), email = str.Clone(email), password_hash = crypto.HashPassword(password) }
+    u := User { id = g_next, name = str.Clone(name), email = str.Clone(email), password_hash = hash }
     g_next++
     g_users.Push(u)
     _u := sync.Unlock(g_lock)

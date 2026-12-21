@@ -39,7 +39,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `docs/GENERATED_FILES.md` lists every file and folder the compiler writes (program, `.salam-build`, web output, `dist`, `build/<platform>`, `salam.lock`, package and sysroot caches) and how to move or remove each. Fixes #1171.
 - `api.CallFrom(method, path, body, lang, headers, peer)` runs a test call with the address the caller seems to come from, so `Client()` and limits per address can be tested; `http.LocalPeer(h, addr)` sets it on a local request. Part of #5886.
 - `db.postgres` has `ExecArgs` and `QueryArgs` (on `Database`, `Txn` and as package functions). They take a `sql.Args` and send the values apart from the SQL text with the extended protocol, as `$1`, `$2`, so a value never becomes part of the statement. The shared `db.Connection` and `db.Tx` interfaces do not have them yet, and a query time limit is still open. Part of #5868.
-- `crypto.HashPasswordRounds(password, rounds)` hashes with a number of PBKDF2 rounds you choose, `PasswordRounds(encoded)` reads it back and `NeedsRehash(encoded)` is true for a hash with fewer than `RecommendedPasswordRounds` (600000) rounds, so a program can upgrade a hash after a successful login. Old hashes keep verifying. `HashPassword` still uses 1000 rounds until the PBKDF2 loop is fast enough for 600000 per login. Part of #5866.
+- `crypto.HashPasswordRounds(password, rounds)` hashes with a number of PBKDF2 rounds you choose, `PasswordRounds(encoded)` reads it back and `NeedsRehash(encoded)` is true for a hash with fewer than `RecommendedPasswordRounds` (600000) rounds, so a program can upgrade a hash after a successful login. Old hashes keep verifying. Part of #5866.
 - Device packages with one shape on every system: `IsSupported()` says whether the target has a backend, and other targets build and report no support. None of them has been tried on real phones or boards yet, so please report what you see.
   - `device.camera` (live frames) on Android, iOS, Linux and the web, and `device.sound` (microphone and playback) on Android, iOS and Linux.
   - `device.ble` (connect, read, write, subscribe) on Android, iOS and Linux.
@@ -390,6 +390,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- `crypto.HashPassword` uses 600000 PBKDF2 rounds (`RecommendedPasswordRounds`) instead of 1000, so hashing a password and verifying such a hash each take about half a second of processor time. Stored hashes keep verifying, and `NeedsRehash` is true for the old 1000 round ones. Use `HashPasswordRounds(password, 1000)` where speed matters, for example in tests. The `vm` and `tree` interpreters run the PBKDF2 loop natively, because interpreted it would take minutes per hash. Fixes #5866.
 - Page server render cache: with `stale: n` in `public/_cache`, an expired page is now sent at once and rendered again in the background. Before, the old page was sent only when the render gate stayed busy. #6183.
 - The `net.http.session` `Store` interface has a new method, `DeleteByValue(key, value): int`. A store you wrote yourself must add it. (#6180)
 - A type that implements `db.Rows` needs a `Failed(): bool` method (return `false` when the rows cannot fail midway). Part of #5902.

@@ -1,6 +1,7 @@
 package tls
 
 import mem
+import sync
 import net.internal.rawsock
 
 @en "Config"
@@ -163,52 +164,108 @@ func _do_key_update(c &: Conn, requested: bool): bool:
     ret c.h.rec.txk.live
 end
 
+func _take_record(c &: Conn): bool:
+    mut typ := 0
+    mut p := null as void*
+    mut n := 0
+    if not _rec_open(c.h.rec, typ, p, n):
+        c.open = false
+        if c.h.rec.err.Len() > 0:
+            c.err = c.h.rec.err
+        end
+        ret false
+    end
+    frag := Buf {
+        p = p,
+        len = n,
+        cap = n,
+        bad = false
+    }
+    if typ == REC_APPLICATION_DATA:
+        c.pending = frag
+    else  typ == REC_ALERT:
+        c.open = false
+        if _bufat(frag, 1) == ALERT_CLOSE_NOTIFY:
+            c.rdone = true
+        end
+        if _bufat(frag, 1) != ALERT_CLOSE_NOTIFY:
+            _conn_alert(c, frag)
+        end
+        ret false
+    else  typ == REC_HANDSHAKE:
+        if frag.len >= 4:
+            if _bufat(frag, 0) == HS_KEY_UPDATE:
+                req := _bufat(frag, 4) == 1
+                if not _do_key_update(c, req):
+                    c.open = false
+                    c.err = "key update failed"
+                    ret false
+                end
+            end
+        end
+    end
+    ret true
+end
+
 func _fill_pending(c &: Conn): bool:
     mut guard := 0
     until c.pending.len == 0 and guard < 64:
         guard++
-        mut typ := 0
-        mut p := null as void*
-        mut n := 0
-        if not _rec_open(c.h.rec, typ, p, n):
-            c.open = false
-            if c.h.rec.err.Len() > 0:
-                c.err = c.h.rec.err
-            end
+        if not _take_record(c):
             ret false
-        end
-        frag := Buf {
-            p = p,
-            len = n,
-            cap = n,
-            bad = false
-        }
-        if typ == REC_APPLICATION_DATA:
-            c.pending = frag
-        else  typ == REC_ALERT:
-            c.open = false
-            if _bufat(frag, 1) == ALERT_CLOSE_NOTIFY:
-                c.rdone = true
-            end
-            if _bufat(frag, 1) != ALERT_CLOSE_NOTIFY:
-                _conn_alert(c, frag)
-            end
-            ret false
-        else  typ == REC_HANDSHAKE:
-            if frag.len >= 4:
-                if _bufat(frag, 0) == HS_KEY_UPDATE:
-                    req := _bufat(frag, 4) == 1
-                    if not _do_key_update(c, req):
-                        c.open = false
-                        c.err = "key update failed"
-                        ret false
-                    end
-                end
-            end
-            continue
         end
     end
     ret true
+end
+
+func _server_conn(fd: i64, cfg: ServerConfig): Conn:
+    mut c := Conn {}
+    if not cfg.ok:
+        c.err = "server config did not load (bad certificate or key file)"
+        ret c
+    end
+    c.h = Handshake {}
+    c.h.rec = _rec_new(fd)
+    c.h.priv = _newbuf(32)
+    c.h.pub_key = _newbuf(32)
+    c.h.shared = _newbuf(32)
+    c.h.hs_secret = _newbuf(48)
+    c.h.master = _newbuf(48)
+    c.h.c_hs_secret = _newbuf(48)
+    c.h.s_hs_secret = _newbuf(48)
+    c.h.c_ap_secret = _newbuf(48)
+    c.h.s_ap_secret = _newbuf(48)
+    c.h.certs = _newbuf(8192)
+    c.h.cert_off = _newbuf(128)
+    c.h.crand = _newbuf(32)
+    c.h.srand = _newbuf(32)
+    c.h.ecpriv = _newbuf(32)
+    c.h.ecpub = _newbuf(65)
+    c.h.rec.read_deadline_ms = _hs_read_ms(cfg.handshake_timeout_ms)
+    c.h.rec.read_until_ms = sync.NowMs() + (c.h.rec.read_deadline_ms as i64)
+    ret c
+end
+
+func _server_first(c &: Conn, cfg: ServerConfig): bool:
+    if not _server_flight(c, cfg):
+        ret false
+    end
+    if not _rec_flush(c.h.rec):
+        ret _conn_fail(c, "could not send the server flight")
+    end
+    c.h.flown = true
+    ret true
+end
+
+func _server_end(c &: Conn):
+    c.h.rec.read_deadline_ms = 0
+    c.h.rec.read_until_ms = 0
+    _rec_uncork(c.h.rec)
+    if SALAM_OS_LINUX:
+        if c.open:
+            _rec_ack_now(c.h.rec)
+        end
+    end
 end
 
 func _pending_take(c &: Conn, n: int):
@@ -320,38 +377,93 @@ end
 @en "WrapServer"
 @fa "پوشش کارساز"
 pub func WrapServer(fd: i64, cfg: ServerConfig): Conn:
-    mut c := Conn {}
+    mut c := _server_conn(fd, cfg)
     if not cfg.ok:
-        c.err = "server config did not load (bad certificate or key file)"
         ret c
     end
-    c.h = Handshake {}
-    c.h.rec = _rec_new(fd)
-    c.h.priv = _newbuf(32)
-    c.h.pub_key = _newbuf(32)
-    c.h.shared = _newbuf(32)
-    c.h.hs_secret = _newbuf(48)
-    c.h.master = _newbuf(48)
-    c.h.c_hs_secret = _newbuf(48)
-    c.h.s_hs_secret = _newbuf(48)
-    c.h.c_ap_secret = _newbuf(48)
-    c.h.s_ap_secret = _newbuf(48)
-    c.h.certs = _newbuf(8192)
-    c.h.cert_off = _newbuf(128)
-    c.h.crand = _newbuf(32)
-    c.h.srand = _newbuf(32)
-    c.h.ecpriv = _newbuf(32)
-    c.h.ecpub = _newbuf(65)
-    c.h.rec.read_deadline_ms = _hs_read_ms(cfg.handshake_timeout_ms)
-    _do_server_handshake(c, cfg)
-    c.h.rec.read_deadline_ms = 0
-    _rec_uncork(c.h.rec)
-    if SALAM_OS_LINUX:
-        if c.open:
-            _rec_ack_now(c.h.rec)
+    if _server_first(c, cfg):
+        _server_finish(c)
+    end
+    _server_end(c)
+    ret c
+end
+
+@en "ServerStart"
+@fa "آغاز کارساز"
+pub func ServerStart(fd: i64, cfg: ServerConfig): Conn:
+    ret _server_conn(fd, cfg)
+end
+
+@en "ServerStep"
+@fa "گام کارساز"
+pub func ServerStep(c &: Conn, cfg: ServerConfig): int:
+    if c.h.ok:
+        ret 1
+    end
+    if c.err.Len() > 0:
+        ret -1
+    end
+    until 1 == 1:
+        mut ready := false
+        until not ready:
+            if c.h.flown:
+                ready = _client_flight_in(c.h.rec, c.h.ver)
+            else:
+                ready = _client_hello_in(c.h.rec)
+            end
+            ready = ready or c.h.rec.eof or c.h.rec.rx.len - c.h.rec.rpos >= c.h.rec.rx.cap
+            if not ready and not _rec_pull(c.h.rec):
+                break
+            end
+        end
+        if _rec_late(c.h.rec):
+            _conn_fail(c, "timed out waiting for the peer")
+            _server_end(c)
+            ret -1
+        end
+        if not ready:
+            ret 0
+        end
+        if c.h.flown:
+            done := _server_finish(c)
+            _server_end(c)
+            if done:
+                ret 1
+            end
+            ret -1
+        end
+        if not _server_first(c, cfg):
+            _server_end(c)
+            ret -1
         end
     end
-    ret c
+end
+
+@en "ReadReady"
+@fa "آماده خواندن"
+pub func ReadReady(c &: Conn): bool:
+    mut records := 0
+    until c.open and c.pending.len == 0:
+        if _rec_whole_at(c.h.rec, c.h.rec.rpos) >= 0:
+            records++
+            if records > 64:
+                _conn_fail(c, "too many records without data")
+            else:
+                _take_record(c)
+            end
+        else c.h.rec.eof or c.h.rec.failed:
+            break
+        else not _rec_pull(c.h.rec):
+            ret false
+        end
+    end
+    ret true
+end
+
+@en "Unread"
+@fa "داده خوانده نشده"
+pub func Unread(c: Conn): int:
+    ret c.pending.len + c.h.rec.rx.len - c.h.rec.rpos
 end
 
 @en "FreeServerConfig"

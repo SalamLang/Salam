@@ -1013,9 +1013,15 @@ API_AVAILABLE(ios(13.0))
             url_store(a.webpageURL, 1);
         }
     }
+    salam_ios_shortcut(options.shortcutItem, 1);
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     self.window.rootViewController = [SalamController new];
     [self.window makeKeyAndVisible];
+}
+
+- (void)windowScene:(UIWindowScene *)scene performActionForShortcutItem:(UIApplicationShortcutItem *)item completionHandler:(void (^)(BOOL))done
+{
+    done(salam_ios_shortcut(item, 0));
 }
 
 - (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)contexts
@@ -1193,6 +1199,7 @@ static void crash_show_last(NSString *docs)
     crash_install(docs);
     crash_show_last(docs);
     salam_device_init();
+    BOOL opened = NO;
     if (NSBundle.mainBundle.infoDictionary[@"UIApplicationSceneManifest"] == nil) {
         NSURL *u = options[UIApplicationLaunchOptionsURLKey];
         if (u != nil) {
@@ -1204,11 +1211,17 @@ static void crash_show_last(NSString *docs)
             url_store(act.webpageURL, 1);
         }
         self.coldActivity = ad != nil;
+        opened = salam_ios_shortcut(options[UIApplicationLaunchOptionsShortcutItemKey], 1);
         self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
         self.window.rootViewController = [SalamController new];
         [self.window makeKeyAndVisible];
     }
-    return YES;
+    return !opened;
+}
+
+- (void)application:(UIApplication *)application performActionForShortcutItem:(UIApplicationShortcutItem *)item completionHandler:(void (^)(BOOL))done
+{
+    done(salam_ios_shortcut(item, 0));
 }
 
 - (void)application:(UIApplication *)application

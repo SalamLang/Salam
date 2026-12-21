@@ -1337,7 +1337,9 @@ How it works:
   follow keep today's behaviour: nothing is freed, so the list stays in memory
   (about 100 bytes for a short list on each call) and nothing is freed twice.
   Only the buffer of the list is freed, not what its items point to. An output
-  struct with list fields of its own is not covered yet.
+  struct of the project (not a generic one) frees each of its public `Vector`
+  fields the same way, when every field the handler sets is fresh and no local
+  list is named in two fields; a struct inside such a struct is not followed.
 - `tools/bash/test-api-rss.sh` builds the starter,
   `tests/en/api/input_memory` and `tests/en/api/output_lists`, sends thousands of valid, refused and large
   inputs and fails when the resident set grows. `ASAN=1` runs the same calls
@@ -2326,8 +2328,6 @@ three violations in its `BadRequest` details.
 
 Batches 1 to 9 are merged, except for these points:
 
-- batch 2: a list that a handler returns in an output struct with list fields
-  of its own is not freed (section 12);
 - batch 10: `ai/backend` and the change from warnings to errors wait for a
   release.
 

@@ -170,6 +170,10 @@ expect="39"
 kind "page of a list store keeps a copy of" 200 GET /stored ""
 expect="39"
 kind "page that gets the list of the store" 200 GET /assigned ""
+expect="39"
+kind "output with fresh lists" 200 GET /report ""
+expect="39"
+kind "output with a list store keeps" 200 GET /report_kept ""
 stop
 
 start inputs "$work/inputs"

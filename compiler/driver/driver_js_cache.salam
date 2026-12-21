@@ -16,13 +16,31 @@ package driver
 import io
 import str
 import mem
+import os
+import crypto
+import sort
 
 include pth "../sal_path.salam"
 include sm "../semantic/semantic.salam"
 include jg "../jsgen/jsgen.salam"
+include co "../sal_core.salam"
+include lg "../logger.salam"
 
 const K_DR_JSC_MAGIC := "salam-js-cache-3"
+const K_DR_JSD_MAGIC := "salam-js-disk-1"
+const K_DR_JSD_WAYS := 4
 
+mut g_dr_jsd_on := false
+mut g_dr_jsd_seed := ""
+mut g_dr_jsd_dir := ""
+mut g_dr_jsd_path := ""
+mut g_dr_jsd_slot := ""
+mut g_dr_jsd_key := ""
+mut g_dr_jsd_state := ""
+mut g_dr_jsd_keys0 := 0
+mut g_dr_jsd_hits := 0
+mut g_dr_jsd_misses := 0
+mut g_dr_jsd_stored := false
 mut g_dr_jsc_on := false
 mut g_dr_jsc_read := false
 mut g_dr_jsc_keys := Vector {} as Vector<str>
@@ -36,6 +54,20 @@ struct JsCached:
     pub global_texts: Vector<str> = Vector {}
     pub names: Vector<str> = Vector {}
     pub texts: Vector<str> = Vector {}
+end
+
+
+struct JsDiskEntry:
+    pub core: str = ""
+    pub deps: Vector<str> = Vector {}
+    pub globals_src: str = ""
+    pub global_names: Vector<str> = Vector {}
+    pub global_texts: Vector<str> = Vector {}
+    pub names: Vector<str> = Vector {}
+    pub texts: Vector<str> = Vector {}
+    pub last: str = ""
+    pub mk: Vector<str> = Vector {}
+    pub mv: Vector<str> = Vector {}
 end
 
 struct JsCacheReader:
@@ -264,6 +296,278 @@ func jsc_serialize(keys: Vector<str>, vals: Vector<JsCached>): str:
     out := str.BufStr(b)
     str.BufFree(b)
     ret out
+end
+
+func jsd_off(): bool:
+    e := str.Lower(os.Env("SALAM_NO_JS_CACHE"))
+    ret str.Len(e) > 0 and not str.Equals(e, "0") and not str.Equals(e, "false") and not str.Equals(
+        e, "off"
+    )
+end
+
+func jsd_feed(h &: crypto.Sha256, s: str):
+    n := str.ByteLen(s)
+    head := str.FromInt(n as i64) + ":"
+    pkg_feed(h, head, 0, str.ByteLen(head))
+    pkg_feed(h, s, 0, n)
+end
+
+func jsd_std_file(f: str): bool:
+    ret str.EndsWith(f, ".salam") or str.EndsWith(f, ".toml") or str.EndsWith(f, ".json")
+end
+
+func jsd_std_digest(root: str): str:
+    base := pth.PathJoin(root, "std")
+    if str.Len(root) == 0 or not os.IsDir(base):
+        ret ""
+    end
+    all := os.Walk(base)
+    mut files := Vector {} as Vector<str>
+    each f in all:
+        if jsd_std_file(f):
+            files.Push(f)
+        end
+    end
+    sort.SortBy(files, (a: str, b: str): ret str.Compare(a, b) < 0 end)
+    mut h := crypto.Sha256New()
+    mut ok := files.Len() > 0
+    each f in files:
+        text := os.ReadFile(f)
+        n := str.ByteLen(text)
+        if n as i64 != os.FileSize(f):
+            ok = false
+            mem.Free(text as void*)
+            break
+        end
+        jsd_feed(h, str.Substr(f, str.Len(base), str.Len(f) - str.Len(base)))
+        jsd_feed(h, text)
+        mem.Free(text as void*)
+    end
+    files.Free()
+    each f in all:
+        mem.Free(f as void*)
+    end
+    all.Free()
+    ret ok ? pkg_hex(h) : ""
+end
+
+func jsd_begin(opt &: Dr, minify_names: bool, minify_ws: bool):
+    g_dr_jsd_on = false
+    g_dr_jsd_path = ""
+    g_dr_jsd_hits = 0
+    g_dr_jsd_misses = 0
+    g_dr_jsd_stored = false
+    if g_dr_jsc_on or opt.check_only or jsd_off():
+        ret
+    end
+    root := pkg_cache_dir()
+    id := compiler_identity()
+    std := jsd_std_digest(sm.GetStdlibRoot())
+    if str.Len(root) == 0 or str.Len(id) == 0 or str.Len(std) == 0:
+        ret
+    end
+    mut h := crypto.Sha256New()
+    jsd_feed(h, K_DR_JSD_MAGIC)
+    jsd_feed(h, co.VERSION + "|" + co.GIT_COMMIT + co.GIT_DIRTY)
+    jsd_feed(h, id)
+    jsd_feed(h, std)
+    jsd_feed(h, opt.lang)
+    jsd_feed(h, str.FromInt(opt.ui_target as i64))
+    jsd_feed(h, minify_names ? "names" : "keep")
+    jsd_feed(h, minify_ws ? "min" : "pretty")
+    jsd_feed(h, opt.safe ? "safe" : "fast")
+    each d in opt.defines:
+        jsd_feed(h, d)
+    end
+    g_dr_jsd_seed = pkg_hex(h)
+    g_dr_jsd_dir = pth.PathJoin(root, "js")
+    g_dr_jsd_on = true
+end
+
+func jsd_state(mods &: JsMods): str:
+    mut h := crypto.Sha256New()
+    jsd_feed(h, mods.ml)
+    repeat mods.mk.Len() in i:
+        jsd_feed(h, mods.mk.Get(i))
+        jsd_feed(h, mods.mv.Get(i))
+    end
+    ret pkg_hex(h)
+end
+
+func jsd_hex_value(c: int): int:
+    ret c >= 97 ? c - 87 : c - 48
+end
+
+func jsd_applies(path: str): bool:
+    ret g_dr_jsd_on and sm.IsStdSource(path)
+end
+
+func jsd_slot_file(slot: str, state: str): str:
+    way := jsd_hex_value(byte_at(state, 0)) % K_DR_JSD_WAYS
+    ret pth.PathJoin(
+        pth.PathJoin(g_dr_jsd_dir, str.Substr(slot, 0, 2)), slot + "-" + str.FromInt(way as i64) + ".o"
+    )
+end
+
+func jsd_body_sum(body: str): str:
+    mut h := crypto.Sha256New()
+    pkg_feed(h, body, 0, str.ByteLen(body))
+    ret pkg_hex(h)
+end
+
+func jsd_parse(text: str, key: str, e &: JsDiskEntry): bool:
+    mut r := JsCacheReader {}
+    r.text = text
+    r.len = str.Len(text)
+    if not str.Equals(jsc_take(r), K_DR_JSD_MAGIC) or not str.Equals(jsc_take(r), key):
+        ret false
+    end
+    sum := jsc_take(r)
+    body := jsc_take(r)
+    if r.bad or r.pos != r.len or not str.Equals(sum, jsd_body_sum(body)):
+        ret false
+    end
+    mut b := JsCacheReader {}
+    b.text = body
+    b.len = str.Len(body)
+    e.core = jsc_take(b)
+    jsc_take_list(b, e.deps)
+    e.globals_src = jsc_take(b)
+    jsc_take_pairs(b, e.global_names, e.global_texts)
+    jsc_take_pairs(b, e.names, e.texts)
+    e.last = jsc_take(b)
+    jsc_take_pairs(b, e.mk, e.mv)
+    ret not b.bad and b.pos == b.len
+end
+
+func jsd_apply(path: str, work &: Vector<str>, mods &: JsMods, e &: JsDiskEntry):
+    if str.Len(mods.first_module) == 0:
+        mods.first_module = module_of(path)
+    end
+    each dep in e.deps:
+        jsc_queue(dep, work)
+    end
+    jsc_queue(e.core, work)
+    mods.globals.Push(e.globals_src)
+    repeat e.global_names.Len() in g:
+        mods.global_names.Push(e.global_names.Get(g))
+        mods.global_texts.Push(e.global_texts.Get(g))
+        mods.global_mod.Push(mods.count)
+    end
+    repeat e.names.Len() in i:
+        mods.fn_names.Push(e.names.Get(i))
+        mods.fn_texts.Push(e.texts.Get(i))
+        mods.seg_mod.Push(mods.count)
+    end
+    repeat e.mk.Len() in k:
+        mods.mk.Push(e.mk.Get(k))
+        mods.mv.Push(e.mv.Get(k))
+    end
+    mods.ml = e.last
+    mods.count++
+end
+
+func jsd_use(path: str, work &: Vector<str>, mods &: JsMods): bool:
+    if not jsd_applies(path):
+        ret false
+    end
+    mut h := crypto.Sha256New()
+    jsd_feed(h, g_dr_jsd_seed)
+    jsd_feed(h, path)
+    jsd_feed(h, work.Len() > 0 and str.Equals(work.Get(0), path) ? "entry" : "library")
+    slot := pkg_hex(h)
+    state := jsd_state(mods)
+    mut k := crypto.Sha256New()
+    jsd_feed(k, slot)
+    jsd_feed(k, state)
+    key := pkg_hex(k)
+    g_dr_jsd_path = path
+    g_dr_jsd_slot = slot.Copy()
+    g_dr_jsd_state = state.Copy()
+    g_dr_jsd_key = key.Copy()
+    g_dr_jsd_keys0 = mods.mk.Len()
+    file := jsd_slot_file(slot, state)
+    if not os.Exists(file):
+        g_dr_jsd_misses++
+        ret false
+    end
+    text := os.ReadFile(file)
+    mut e := JsDiskEntry {}
+    good := str.Len(text) > 0 and jsd_parse(text, key, e)
+    mem.Free(text as void*)
+    if not good:
+        g_dr_jsd_misses++
+        ret false
+    end
+    jsd_apply(path, work, mods, e)
+    g_dr_jsd_path = ""
+    g_dr_jsd_hits++
+    ret true
+end
+
+func jsd_keep(path: str, deps: Vector<str>, core: str, out &: jg.Output, mods &: JsMods):
+    if not g_dr_jsd_on or not str.Equals(path, g_dr_jsd_path) or out.uses_lang:
+        ret
+    end
+    g_dr_jsd_path = ""
+    mut body := str.NewBuilder()
+    jsc_put(body, core)
+    jsc_put_count(body, deps.Len())
+    each dep in deps:
+        jsc_put(body, dep)
+    end
+    jsc_put(body, out.globals_src)
+    jsc_put_pairs(body, out.global_names, out.global_texts)
+    jsc_put_pairs(body, out.fn_names, out.fn_texts)
+    jsc_put(body, mods.ml)
+    mut dk := Vector {} as Vector<str>
+    mut dv := Vector {} as Vector<str>
+    mut i := g_dr_jsd_keys0
+    until i < mods.mk.Len():
+        dk.Push(mods.mk.Get(i))
+        dv.Push(mods.mv.Get(i))
+        i++
+    end
+    jsc_put_pairs(body, dk, dv)
+    dk.Free()
+    dv.Free()
+    text := str.BufStr(body)
+    str.BufFree(body)
+    mut file := str.NewBuilder()
+    jsc_put(file, K_DR_JSD_MAGIC)
+    jsc_put(file, g_dr_jsd_key)
+    jsc_put(file, jsd_body_sum(text))
+    jsc_put(file, text)
+    whole := str.BufStr(file)
+    str.BufFree(file)
+    mem.Free(text as void*)
+    target := jsd_slot_file(g_dr_jsd_slot, g_dr_jsd_state)
+    if os.MkdirAll(pth.PathDir(target)) == 0:
+        tmp := target + pkg_temp_suffix()
+        wrote := os.WriteFile(tmp, whole) >= 0
+        pkg_publish(tmp, target, wrote)
+        if wrote:
+            g_dr_jsd_stored = true
+        end
+    end
+    mem.Free(whole as void*)
+end
+
+func jsd_report(lgr &: lg.Logger):
+    if not g_dr_jsd_on:
+        ret
+    end
+    lg.Log(
+        lgr,
+        lg.PH_DRIVER,
+        lg.LOG_INFO,
+        "js cache: " + str.FromInt(g_dr_jsd_hits as i64) + " std modules reused, " + str.FromInt(
+            g_dr_jsd_misses as i64
+        ) + " compiled"
+    )
+    if g_dr_jsd_stored:
+        pkg_trim_if_due(pkg_cache_dir(), false)
+    end
 end
 
 pub func ReuseStdScripts(enabled: bool):

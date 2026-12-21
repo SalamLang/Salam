@@ -305,6 +305,22 @@ EOF_AMSGS
                 return
             fi
         done
+        case "$name" in
+        api | apirpc)
+            for need in Dockerfile compose.yaml .dockerignore; do
+                if [ ! -f "$proj/$need" ]; then
+                    echo "FAIL $label (init wrote no $need)"
+                    rm -rf "$jobdir"
+                    return
+                fi
+            done
+            if ! grep -q 'HOST=0.0.0.0' "$proj/Dockerfile" || ! grep -q 'docker compose up' "$proj/README.md"; then
+                echo "FAIL $label (Dockerfile does not bind 0.0.0.0 or README does not name docker compose)"
+                rm -rf "$jobdir"
+                return
+            fi
+            ;;
+        esac
         mkdir -p "$jobdir/kept/.git"
         : >"$jobdir/kept/readme.txt"
         : >"$jobdir/kept/LICENSE"
@@ -874,8 +890,10 @@ EOF_LNOTS
             pflags=$(file_flags "$f")
             pmin=--no-minify
             grep -qE '^// MINIFIED' "$f" && pmin=
+            prn=
+            grep -qE '^// NO-RENAME' "$f" && prn=1
             # shellcheck disable=SC2086
-            "$SALAM_ABS" build "$f" --platform=web --inline $pmin --output="$html" --no-color --log-level=error --lang="$lang" $pflags >"$buildlog" 2>&1
+            SALAM_NO_RENAME="$prn" "$SALAM_ABS" build "$f" --platform=web --inline $pmin --output="$html" --no-color --log-level=error --lang="$lang" $pflags >"$buildlog" 2>&1
             lmiss=""
             lbad=""
             lfirst=""
@@ -1257,6 +1275,7 @@ if want api; then
             add_job script "api/$lang/lists" "tools/bash/test-api-lists.sh" "$lang" "tests/$lang/api/lists.out"
         fi
         [ -d std/net/api ] && add_job script "api/$lang/tools" "tools/bash/test-api-tools.sh" "$lang" "tests/$lang/api/tools.out"
+        [ -d std/net/api ] && add_job script "api/$lang/fields" "tools/bash/test-api-fields.sh" "$lang" "tests/$lang/api/fields.out"
         for f in tests/"$lang"/api/fix/*.out; do
             [ -e "$f" ] || continue
             name=$(basename "$f" .out)
@@ -1303,6 +1322,10 @@ if want tools; then
     add_job script "tools/en/project-web" "tools/bash/test-project-web.sh" "en" "tests/en/tools/project_web.out"
     add_job script "tools/en/project-check" "tools/bash/test-project-check.sh" "en" "tests/en/tools/project_check.out"
     add_job script "tools/fa/project-check" "tools/bash/test-project-check.sh" "fa" "tests/fa/tools/project_check.out"
+    add_job script "tools/en/diag-hints" "tools/bash/test-diag-hints.sh" "en" "tests/en/tools/diag_hints.out"
+    add_job script "tools/fa/diag-hints" "tools/bash/test-diag-hints.sh" "fa" "tests/fa/tools/diag_hints.out"
+    add_job script "tools/en/many-locals" "tools/bash/test-many-locals.sh" "en" "tests/en/tools/many_locals.out"
+    add_job script "tools/fa/many-locals" "tools/bash/test-many-locals.sh" "fa" "tests/fa/tools/many_locals.out"
     add_job script "tools/en/generator-error" "tools/bash/test-generator-error.sh" "en" "tests/en/tools/generator_error.out"
     add_job script "tools/en/generate-authors" "tools/bash/test-generate-authors.sh" "en" "tests/en/tools/generate_authors.out"
     add_job script "tools/en/js-std-lints" "tools/bash/test-js-std-lints.sh" "en" "tests/en/tools/js_std_lints.out"
@@ -1368,6 +1391,12 @@ if want crash && [ "$(uname -s 2>/dev/null)" = Linux ] && command -v python3 >/d
     esac
 fi
 
+if want ssr; then
+    for lang in $LANGS; do
+        add_job script "ssr/$lang/browser-only" "tools/bash/test-ssr-browser-only.sh" "$lang" "tests/$lang/ssr/browser_only.out"
+    done
+fi
+
 if want ssr && command -v curl >/dev/null 2>&1; then
     for lang in $LANGS; do
         add_job script "ssr/$lang/flow" "tools/bash/test-ssr.sh" "$lang" "tests/$lang/ssr/flow.out"
@@ -1385,6 +1414,7 @@ if want ssr && command -v curl >/dev/null 2>&1; then
         fi
         add_job script "ssr/$lang/split-names" "tools/bash/test-page-split-names.sh" "$lang" "tests/$lang/ssr/split_names.out"
         add_job script "ssr/$lang/spa-assets" "tools/bash/test-spa-assets.sh" "$lang" "tests/$lang/ssr/spa_assets.out"
+        add_job script "ssr/$lang/js-cache" "tools/bash/test-js-cache.sh" "$lang" "tests/$lang/ssr/js_cache.out"
         if command -v python3 >/dev/null 2>&1; then
             add_job script "ssr/$lang/serve-render-relative" "tools/bash/test-serve-render-relative.sh" "$lang" "tests/$lang/ssr/serve_render_relative.out"
             add_job script "ssr/$lang/serve-render-public" "tools/bash/test-serve-render-public.sh" "$lang" "tests/$lang/ssr/serve_render_public.out"
@@ -1496,8 +1526,8 @@ x11_available() {
 
 alsa_available() {
     [ "$HOST_OS" = linux ] || return 1
-    for dir in /sbin /usr/sbin ""; do
-        "${dir:+$dir/}ldconfig" -p 2>/dev/null | grep -q 'libasound\.so\.2' && return 0
+    for ldir in /sbin /usr/sbin ""; do
+        "${ldir:+$ldir/}ldconfig" -p 2>/dev/null | grep -q 'libasound\.so\.2' && return 0
     done
     return 1
 }

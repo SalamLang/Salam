@@ -391,4 +391,14 @@ int salam_host_media_read(int number, unsigned char *out, int cap, double *info)
 {
     return media_read(number, out, cap, info);
 }
+
+int salam_ios_media_built(void)
+{
+    return 1;
+}
+#else
+int salam_ios_media_built(void)
+{
+    return 0;
+}
 #endif

@@ -62,22 +62,108 @@ func ao_cf_callee(s &: Sema, a &: at.Ast, call: int): bool:
     ret s.sum_cfresh.Get(fi)
 end
 
+func ao_in_ret(a &: at.Ast, pm &: HashMap<int, int>, e: int): bool:
+    mut cur := e
+    repeat 12:
+        cur = su_parent(pm, cur)
+        if cur == 0 or at.KindOf(a, cur) == at.AST_BLOCK:
+            ret false
+        end
+        if at.KindOf(a, cur) == at.AST_RETURN:
+            ret true
+        end
+    end
+    ret false
+end
+
+func ao_lit_local(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str, lit: int, depth: int
+): bool:
+    if depth > 8 or str.Len(name) == 0 or not ao_in_ret(a, pm, lit):
+        ret false
+    end
+    mut decls := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
+    mut found := 0
+    mut decl := 0
+    repeat decls.Len() in i:
+        if str.Equals(at.At(a, decls.Get(i)).name, name):
+            found++
+            decl = decls.Get(i)
+        end
+    end
+    decls.Free()
+    if found != 1 or not su_fresh_expr(s, a, pm, body, at.At(a, decl).a, depth + 1):
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut ok := refs.Len() > 0
+    mut handed := 0
+    repeat refs.Len() in j:
+        r := refs.Get(j)
+        if su_in_lambda(a, pm, r) or not su_in_scope(a, pm, decl, r):
+            ok = false
+            break
+        end
+        up := su_parent(pm, r)
+        if up != 0 and at.KindOf(a, up) == at.AST_FIELD_INIT and at.At(a, up).a == r and
+            su_parent(pm, up) == lit:
+            handed++
+            continue
+        end
+        mut c := su_classify(s, a, pm, r)
+        if c == SU_GROW and sf_cont_kind(at.At(a, r).type_str) != 0:
+            c = SU_READ
+        end
+        if c != SU_READ:
+            ok = false
+            break
+        end
+        if up != 0 and at.KindOf(a, up) == at.AST_ASSIGN and at.At(a, up).a == r:
+            if at.At(a, up).op != tok.TK_ASSIGN or
+                not su_fresh_expr(s, a, pm, body, at.At(a, up).b, depth + 1):
+                ok = false
+                break
+            end
+        end
+    end
+    refs.Free()
+    ret ok and handed == 1
+end
+
 func ao_cf_lit(
     s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int, depth: int
 ): bool:
     if not ao_struct_ok(s, a, at.At(a, e).sema_type):
         ret false
     end
+    mut taken := Vector {} as Vector<str>
     repeat at.ChildCount(a, e) in i:
         f := at.Child(a, e, i)
         if f == 0 or at.KindOf(a, f) != at.AST_FIELD_INIT:
             continue
         end
         v := at.At(a, f).a
-        if ao_container(a, v) and not su_fresh_expr(s, a, pm, body, v, depth + 1):
+        if not ao_container(a, v):
+            continue
+        end
+        if not su_fresh_expr(s, a, pm, body, v, depth + 1) and not (
+            at.KindOf(a, v) == at.AST_IDENTIFIER and
+            ao_lit_local(s, a, pm, body, at.At(a, v).name, e, depth)
+        ):
+            taken.Free()
             ret false
         end
+        if at.KindOf(a, v) == at.AST_IDENTIFIER:
+            if ow_str_in(taken, at.At(a, v).name):
+                taken.Free()
+                ret false
+            end
+            taken.Push(at.At(a, v).name)
+        end
     end
+    taken.Free()
     ret true
 end
 
@@ -175,7 +261,7 @@ func ao_cf_fn(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: 
     if body == 0 or at.At(a, fnid).is_extern:
         ret false
     end
-    throws := at.At(a, fnid).is_throws
+    fn_throws := at.At(a, fnid).is_throws
     mut rets := Vector {} as Vector<int>
     su_collect_kind(a, body, at.AST_RETURN, rets)
     mut ok := false
@@ -186,7 +272,7 @@ func ao_cf_fn(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: 
             continue
         end
         mut e := at.At(a, r).a
-        if throws:
+        if fn_throws:
             v := su_ret_payload(a, e)
             if v == 0 and su_in_value_match(a, pm, r):
                 continue

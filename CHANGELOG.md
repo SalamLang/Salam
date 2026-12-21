@@ -175,6 +175,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `os.dbus`: a signal that arrives while a large message is being sent no longer closes the connection. A handler of an exported method can return values the bus frees after sending (`ReturnOwned`), so it no longer leaks on every call, and `Describe` gives the argument types that `Introspect` lists. Part of #5686.
 - The chat service no longer leaks memory with each message that carries files: the decoded upload, its copies and the earlier prompt of the session are released, a finished turn no longer keeps its prompt and images in memory, and only the current turn of the engine message list is parsed. Part of #4898.
 - `device.camera` on Linux finds a webcam that is plugged in after the program first asked: `IsSupported` no longer remembers that there was none. Part of #5649.
 - `video.vp8`: the encoder no longer stops the program with an integer overflow after about a second of busy video. Fixes #6311.

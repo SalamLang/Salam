@@ -165,6 +165,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The name of a function can be passed where a `func (...)` value is expected (`apply(double, 3)`, `f = double`, `ret double`, a `func` field). It failed with E012 about `i64`, also inside page click handlers
 - `gui.webview` programs pass `salam check` for FreeBSD, OpenBSD, NetBSD and WASI targets instead of failing with a list of undefined functions. There is no window backend on these platforms: `webview.Create` reports that in `webview.LastError()` at run time. Part of #6119.
 - `net.http`: in the event loop a request body that is written to disk (above the spool threshold, 1 MiB in API projects) no longer holds a worker while the client is not sending: the connection is parked and the temporary file is removed if it is dropped. With 300 uploads trickling in, probes went from 4 of 123 unanswered to none and peak threads from 306 to 45. Part of #6115.
 - `api`: an `upload_limit` of 2 GB or more (or one whose sum with `body_limit` passes it) works. A body above 64 MB was refused with 413, and the first multipart request stopped the server with `signed integer overflow`. With the fix a 1 GB upload to an API project peaks at about 2.3 MB of memory. Fixes #5872.

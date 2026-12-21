@@ -2231,20 +2231,28 @@ func g_func_value(s &: Sema, a &: at.Ast, nid: int, sym: int, sp: co.SrcSpan): i
             s, a, nid, sp, i18.Tr("variadic functions cannot become values")
         )
     end
-    mut params := Vector {} as Vector<int>
-    call := new_node_at(a, at.AST_CALL, sp)
-    callee := new_node_at(a, at.AST_IDENTIFIER, sp)
-    at.SetName(a, callee, sym_at(s, inst).name)
-    mut cn := at.Get(a, call)
-    cn.a = callee
-    at.Put(a, call, cn)
     repeat dn.list.Len() in i:
         if at.Get(a, dn.list.Get(i)).is_ref:
-            params.Free()
             ret g_func_value_fail(
                 s, a, nid, sp, i18.Tr("it has a reference parameter")
             )
         end
+    end
+    ret lambda_over_func(s, a, nid, isig, sym_at(s, inst).name, sp)
+end
+
+func lambda_over_func(
+    s &: Sema, a &: at.Ast, nid: int, isig: Sig, fname: str, sp: co.SrcSpan
+): int:
+    dn := at.Get(a, isig.decl)
+    mut params := Vector {} as Vector<int>
+    call := new_node_at(a, at.AST_CALL, sp)
+    callee := new_node_at(a, at.AST_IDENTIFIER, sp)
+    at.SetName(a, callee, fname)
+    mut cn := at.Get(a, call)
+    cn.a = callee
+    at.Put(a, call, cn)
+    repeat dn.list.Len() in i:
         pname := "_fv" + str.FromInt(i as i64)
         pid := new_node_at(a, at.AST_PARAM, sp)
         at.SetName(a, pid, pname)
@@ -2270,6 +2278,50 @@ func g_func_value(s &: Sema, a &: at.Ast, nid: int, sym: int, sp: co.SrcSpan): i
     nv.a = body
     nv.list = params
     nv.name = ""
+    nv.func_value = false
     at.Put(a, nid, nv)
     ret sema_check_expr(s, a, nid)
+end
+
+func fn_name_value(s &: Sema, a &: at.Ast, nid: int, want: int, got: int): int:
+    if nid == 0 or want < 0 or ty_at(s, want).kind != TY_FUNC:
+        ret got
+    end
+    n := at.Get(a, nid)
+    if n.kind != at.AST_IDENTIFIER or not n.func_value:
+        ret got
+    end
+    sym := scope_lookup(s, s.cur, n.name)
+    if sym == 0 or sym_at(s, sym).kind != SYM_FUNC or sym_at(s, sym).overloads.Len() != 1:
+        ret got
+    end
+    isig := sig_at(s, sym_at(s, sym).overloads.Get(0))
+    if isig.decl == 0 or isig.infer_ret or isig.variadic or
+        at.TyparamCount(a, isig.decl) > 0:
+        ret got
+    end
+    dn := at.Get(a, isig.decl)
+    if dn.is_throws or dn.is_server:
+        ret got
+    end
+    repeat dn.list.Len() in i:
+        if at.Get(a, dn.list.Get(i)).is_ref:
+            ret got
+        end
+    end
+    ret lambda_over_func(s, a, nid, isig, n.name, span_of(a, nid))
+end
+
+func fn_name_args(s &: Sema, a &: at.Ast, call: int, fsym: int, argtypes: Vector<int>):
+    if sym_at(s, fsym).overloads.Len() != 1:
+        ret
+    end
+    sg := sig_at(s, sym_at(s, fsym).overloads.Get(0))
+    repeat argtypes.Len() in i:
+        if i < sg.params.Len() and i < at.ChildCount(a, call):
+            argtypes.Set(
+                i, fn_name_value(s, a, at.Child(a, call, i), sg.params.Get(i), argtypes.Get(i))
+            )
+        end
+    end
 end

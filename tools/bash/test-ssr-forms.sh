@@ -169,6 +169,8 @@ echo "status $(postat "$lit" --form-string "$f_name=Ann" --form-string "$f_mail=
 echo "  location: $(loc)"
 echo "status $(post "$contact" --form-string "$f_name=Ann")"
 has "missing argument" missing-field
+echo "status $(post "$contact" -F "$f_name=@up.txt" --form-string "$f_name=Ann" --form-string "$f_mail=a@b.c")"
+has "missing argument" file-does-not-fill-a-field
 echo "status $(post "$contact" -H "Origin: http://evil.example" --form-string "$f_name=Ann" --form-string "$f_mail=a@b.c")"
 
 echo "== a body of many distinct fields stays fast"

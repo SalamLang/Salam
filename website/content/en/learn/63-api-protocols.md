@@ -97,7 +97,9 @@ pub func Get(_req: Request): api.FileResponse throw:
 end
 ```
 
-A missing file is the normal 404 answer. `api.FileIn(dir, name)` takes a file name that came from the client and keeps it inside the folder. The file is sent with `Range`, `ETag` and 304 support, from its compressed copy when one exists, and with `Content-Disposition: attachment` when a download name is set. `salam routes` prints such a route as `-> api.FileResponse`. An rpc method cannot return it (E363), and the OpenAPI document lists the answer as binary.
+A missing file is the normal 404 answer. `api.FileIn(dir, name)` takes a filename that came from the client and keeps it inside the folder. The file is sent with `Range`, `ETag` and 304 support, from its compressed copy when one exists, and with `Content-Disposition: attachment` when a download name is set. `salam routes` prints such a route as `-> api.FileResponse`. An rpc method cannot return it (E363), and the OpenAPI document lists the answer as binary.
+
+A large upload does not have to sit in memory. Call `http.SetSpoolThreshold(bytes)` from `net.http` once (for example in `Start`): a request body above that size is written to a temporary file while it arrives, and so are the file parts of a multipart body. `http.SetSpoolDir(dir)` picks the folder, the system temp folder otherwise. An `api.Upload` then has `OnDisk()` true and `path` set, and `Save(path)` moves the file instead of copying bytes; the temporary files are removed when the handler returns. `http.SetRouteMaxBody("/upload", bytes)` sets the body limit of one path prefix and is checked against `Content-Length` before any byte is read, so a too large body is answered 413 at once. Spooling is off by default. A 60 MB upload to a server with it off peaked at 176 MB of memory; with a 1 MiB threshold the peak stayed at 1.8 MB, also for a 1 GB upload (Linux x64, native build, `curl -F`).
 
 ## Protobuf over plain HTTP {#protobuf-http}
 
@@ -189,7 +191,7 @@ $ curl -s localhost:8080/rpc -d '{"jsonrpc":"2.0","id":5,"method":"Users.Create"
 - A batch is an array of requests and is answered with an array. A request without an `id` is a notification and gets no answer: a batch of two requests, one of them a notification, returns one element.
 - A body that is not JSON is `-32700` with 400 `malformed_body` in `data` and `"id":null`. `GET /rpc` is the usual 404: only POST is a call.
 - The JSON-RPC endpoint reads the body as it is: unlike routes it does not decode `Content-Encoding`, and it does not need a `Content-Type` header.
-- With the Persian source of the starter the method is `Users.یافتن`: the service name follows the file name (`users.salam`), the method name is the function's own.
+- With the Persian source of the starter the method is `Users.یافتن`: the service name follows the filename (`users.salam`), the method name is the function's own.
 
 ## gRPC {#grpc}
 
@@ -368,7 +370,7 @@ $ printf '{"name":"Zed","email":"z@example.com","password":"salam-salam-7"}' | g
 
 | Symptom                                     | Cause and fix                                                                                                                                |
 | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| 415 `unsupported_media_type` from `curl -d` | curl sends a form body. Add `-H 'Content-Type: application/json'`, or list `form`.                                                           |
+| 415 `unsupported_media_type` from `curl -d` | cURL sends a form body. Add `-H 'Content-Type: application/json'`, or list `form`.                                                           |
 | 406 `not_acceptable`                        | The `Accept` header names only formats the project does not serve. Add the format or fix the header.                                         |
 | E376 in `salam.toml`                        | A name in `formats` is not one of the six.                                                                                                   |
 | E375 on a handler                           | A type with no protobuf form (`Vector<Vector<int>>`). Change the type, or take `protobuf` and `grpc` out.                                    |

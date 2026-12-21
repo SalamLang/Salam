@@ -149,7 +149,7 @@ pub func Ping(req: Request):
 end
 ```
 
-- The first is `routes/orders/[id].salam`, then `services/billing.salam`, `inputs/new_invoice.salam` (outputs and models are the same shape), `types/money.salam`, `middleware/audit.salam` and `rpc/orders.salam`. A name in CamelCase becomes a snake_case file name.
+- The first is `routes/orders/[id].salam`, then `services/billing.salam`, `inputs/new_invoice.salam` (outputs and models are the same shape), `types/money.salam`, `middleware/audit.salam` and `rpc/orders.salam`. A name in camelCase becomes a snake_case filename.
 - The `rpc` starter has one method, `Ping`, with no input and no result, so it is served over gRPC as soon as it exists.
 - A new migration takes the next number and writes the up file and the empty down file. `locale` writes `[messages]` and `[labels]` with empty texts: a key left empty shows as warning W371 (`'taken' has no ar text; the en text is shown`) until you fill it.
 - Kinds: `route`, `rpc`, `input`, `output`, `type`, `model`, `middleware`, `service`, `migration`, `locale`.
@@ -394,9 +394,10 @@ salam migrate: say what to do: up, down or status
 
 - `up` applies every pending step, each in its own transaction. `down` undoes the last applied one. `status` lists both kinds. The folder is the current one or an argument (`salam migrate status shop`).
 - The database is, in this order: `--database=URL`; the environment variable that fills the `database_url` field of `Config` (`env_prefix` plus `DATABASE_URL`, so `SHOP_DATABASE_URL` with the prefix `SHOP_`); the default of that field in `config.salam`. The starter's `Config` has no such field, so pass `--database` or add `pub database_url: str = ""`.
-- Understood addresses: `sqlite:FILE` (also `sqlite://FILE` or a path ending in `.db`, `.sqlite`, `.sqlite3`; relative to the project) and `postgres://user:pass@host/db`. Another scheme is refused, and a password is shown as `***`: `'mysql://u:***@h/db' is not a database address salam migrate knows`.
+- Understood addresses: `sqlite:FILE` (also `sqlite://FILE` or a path ending in `.db`, `.sqlite`, `.sqlite3`; relative to the project), `postgres://user:pass@host/db` and `mysql://user:pass@host:3306/db` (`mariadb://` is the same). Another scheme is refused, and a password is shown as `***`: `salam migrate: 'ftp://u:***@h/db' is not a database address salam migrate knows; use sqlite:FILE, postgres://... or mysql://...`.
 - The compiler links no database driver. `salam migrate` writes a small program that imports the driver and the SQL of each step, builds it, runs it once and prints its report. sqlite needs `libsqlite3` where it is built. The address travels in the environment (`SALAM_MIGRATE_TARGET`), never in the program.
 - A down step with no `.down.sql` file is refused: `001_users has no down step; write migrations/001_users.down.sql`. A step numbered below the last applied one is reported as skipped.
+- MySQL and MariaDB cannot roll back a `CREATE`, `ALTER` or `DROP`: each one commits at once. So `salam migrate` marks a step as started (table `schema_migrations_started`) before its first statement, and the mark goes away when the step finishes. When a later statement fails after an earlier one was committed, the mark stays: the error says how many statements were applied, no step runs, and `salam migrate: migration 2 was started and did not finish; check the database by hand, then delete its row from schema_migrations_started` is printed (by `status` as well, with exit status 1). Repair the database, then delete the row. A step with more than one `CREATE`, `ALTER` or `DROP` prints `salam migrate: warning: ...` when it runs, because it cannot be undone as a whole. In your own program the same are `db.StartedVersion`, `db.ClearStarted` and `db.MigrationWarning` (see [db](/std/db/)).
 - The starter's `store/` keeps its data in memory, so it builds with no database. A store on a database runs the same files in `Start` with `std/db/migrate` (`db.AddMigration` for each pair, then `db.MigrateUp`).
 
 ## Moving an old backend: salam fix --structure {#fix}
@@ -585,7 +586,7 @@ Where each thing came from: the 422 texts from `types/user.salam` and `locales/`
 | new project     | `salam init --type=api [--rpc] [--lang=fa] NAME`                                                |
 | new file        | `salam new route\|rpc\|input\|output\|type\|model\|middleware\|service\|migration\|locale NAME` |
 | see every call  | `salam routes [dir]`, `--source` for the generated code                                         |
-| API document    | `[api] docs` at run time, `salam build --openapi=FILE`                                          |
+| API document    | `[api] docs` at runtime, `salam build --openapi=FILE`                                           |
 | protobuf schema | `salam build --proto=FILE`                                                                      |
 | clients         | `--client=salam:DIR`, `--client=ts:DIR`                                                         |
 | tests           | `tests/*_test.salam`, `api.Call`, `api.CallRpc`, `salam test`                                   |

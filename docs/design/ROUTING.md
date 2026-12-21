@@ -217,7 +217,7 @@ a changed chunk is a new address.
 page when it is static, every static route and every path of a `prerender` list. A page with a `canonical`
 is listed under that address, `alternate` values become `xhtml:link` alternates, and a page with
 `robots = "noindex"` is left out. Guarded routes and parameter routes without a list are not known at build
-time and are not listed. It also writes a `robots.txt` that allows everything and names the sitemap. A
+time and are not listed (see `sitemap_paths` below). It also writes a `robots.txt` that allows everything and names the sitemap. A
 `sitemap.xml` or `robots.txt` that is in `public/` (not written by salam) is never replaced. Hash routes
 have no pages and get no sitemap.
 
@@ -227,8 +227,18 @@ gives a warning and no `lastmod`.
 
 A route component can set its own date with `og updated time = "2026-11-05"` (the `og:updated_time`
 meta tag). It replaces the `sitemap_lastmod` value for that route, and for every prerendered path of it.
-The value must be known at build time; a value that is not a date gives a warning. Routes taken from a
-`server func` are not done: the build does not run server funcs.
+The value must be known at build time; a value that is not a date gives a warning.
+
+`sitemap_paths = "PostPaths"` in the same table names a `server func` that takes nothing and returns
+`Vector<str>`, the paths the build cannot know, such as `/post/hello` for `post/[slug]`. The build does not
+run it. A page server (`web = "ssr"`) calls it each time it answers `/sitemap.xml` and adds one entry per
+path after the entries the build wrote. A path starts with `/`, others are skipped, and a path already in
+the file is not repeated. Non ASCII letters, spaces and markup characters are encoded. An added entry gets
+the `sitemap_lastmod` value, but no `alternate` links and no check of the page's `robots`. The file has at
+most 50000 entries. A function that is missing, throws or has another result type gives status 503, and
+the server writes the reason to its error output. The name is the English one if the function has an
+`@en` name. Like every server func it can also be called by the browser, so it returns only public
+paths. A `sitemap.xml` in `public/` still wins, and a static build ignores the setting.
 
 ## Content-Security-Policy
 

@@ -205,6 +205,16 @@ X-Robots-Tag = "noindex"
 - Order: a block written by hand in `public/_headers` or a sub table of `[web.headers]` comes after `server_header`, `cors` and `long_cache` and wins over them, a name in `[web.headers]` wins over `security`, and a name that `public/_headers` already has wins over the table.
 - `csp = "strict"` writes each handler as a `data-salam-on-click` attribute that the script runs from one listener, so no inline handler is left in the HTML and a policy without `'unsafe-inline'` can allow `script-src 'self'`. The build needs the script as a file: `--inline` does not fit a strict policy.
 - `sitemap = "https://example.com"` writes `sitemap.xml` from the pages the build knows (the home page, every static route and every path of a `prerender` list; a page with `robots = "noindex"` is left out) and a `robots.txt` that allows everything and names the sitemap. A `sitemap.xml` or `robots.txt` in `public/` is never replaced. Hash routes have no pages and get no sitemap. `sitemap_lastmod = "build"` (the day of the build) or a date such as `"2026-12-01"` adds a `lastmod` to every entry. A route component with a date of its own writes `og updated time = "2026-11-05"`, which wins for that route.
+- `sitemap_paths = "PostPaths"` adds the paths the build cannot know, such as the posts behind `post/[slug]`. It names a server func that takes nothing and returns `Vector<str>`; the server calls it each time `/sitemap.xml` is asked for. A path starts with `/`. Like every server func it can be called from the browser, so return only public paths. A `sitemap.xml` in `public/` still wins.
+
+  ```salam
+  server func PostPaths(): Vector<str>:
+      mut paths := Vector {} as Vector<str>
+      paths.Push("/post/hello")
+      ret paths
+  end
+  ```
+
 - `static_pages = true` lets a `--ssr` build leave `index.js` and the hydration state out of a route that is plain markup: no state, handler, guard, hook, theme or PWA script on the page. The server answers it from its `index.html` and its links become normal navigations. Off by default, and any doubt keeps the script. Build with `--log-level=info` to see one line for every route, such as `static page /about: no script` or `static page /counter: ships script, the page has an event handler`.
 
 The full rules are in [docs/design/ROUTING.md](https://github.com/SalamLang/Salam/blob/main/docs/design/ROUTING.md).

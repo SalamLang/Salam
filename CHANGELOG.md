@@ -8,6 +8,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Android TV: the arrows of the remote move the focus in native pages, the
+  middle button presses, and `--tv` (or `tv = true`) adds the TV launcher
+  entry. (Part of #5699)
+
 - A page server can list parameter routes in `sitemap.xml`: `sitemap_paths = "PostPaths"` in the `[web]` table of `salam.toml` names a `server func` returning `Vector<str>`, which the server calls when it answers `/sitemap.xml`. Fixes #6249.
 - A `db.Pool` connection can bind parameters. `db.NewPoolOpenBound(limit, open)` takes an opener that returns a `dyn db.BoundConnection` (`sqlite.BoundConn`, `mysql.BoundConn` or `postgres.BoundConn`), `db.AddBound(pool, c)` adds one, and `db.ArgsConn(pool, lease)` gives the leased connection as a `dyn db.ArgsConnection`. A lease without binding gives one whose `Ok()` is false. `db.NewPoolOpen`, `db.Add` and `db.Conn` work as before. Checked on SQLite, PostgreSQL 16 and MariaDB 11.4. Fixes #5868.
 - A page server can stream a route: list it in `public/_stream` and the answer starts with preload links for the style sheet and the script before the render runs, so the browser fetches them while server functions work. The status is always 200 on such a route. See "Streamed routes" in docs/design/SERVER.md. Part of #6240.
@@ -168,6 +172,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - After a syntax error inside a function, the compiler no longer piles on the errors that error causes: unused variable and parameter (E059, E062), a missing final `ret` (E071), unreachable or no-effect statements (E070, E110), mixed array elements (E056) and unknown names (E001) are not reported for that function, and unused functions and imports (E066) are not reported while a syntax error is open. Other functions are still checked in full, so a real error elsewhere still shows.
 
 ### Fixed
+
+- Android apps passed the volume keys to the page, so the volume could not be
+  changed, and Ctrl and Alt of a hardware keyboard were read wrongly.
 
 - A page project with more than about 120 route files builds. The code the compiler writes for a page chains one `else` per route, and it was parsed with the nesting and arm limits for hand written code (128 and 256), so the build failed with `'salamWsAdd' expects 2 arguments` or a `E021` with no position. Generated code now has its own limit of 4096; the limits for your own code are unchanged. Fixes #6298.
 - A lambda that grows a captured `Vector` or `HashMap` (or a struct holding one) whose variable is still used afterwards is now error E377. Such code compiled and left the outer variable pointing at freed memory. Grow it outside the lambda, or keep it in a one-element Vector and grow `box.Ref(0)`. Fixes #6275.

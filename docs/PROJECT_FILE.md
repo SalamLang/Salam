@@ -198,7 +198,7 @@ signature next to each package.
 
 ## [android] and [ios]
 
-Take every `[app]` key. `[android]` adds `min_sdk`, `target_sdk`, `abi`, `keystore` and
+Take every `[app]` key. `[android]` adds `min_sdk`, `target_sdk`, `tv`, `abi`, `keystore` and
 `key_alias`; `[ios]` adds `min_ios`, `team`, `profile`, `sign_identity` and `ipa`.
 `[app.mobile]`, `[app.android]` and `[app.ios]` still work. See [MOBILE.md](MOBILE.md).
 

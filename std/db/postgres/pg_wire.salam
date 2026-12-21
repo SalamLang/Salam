@@ -48,6 +48,7 @@ if not SALAM_DB_MOCK:
         pub rpos: i64 = 0
         pub server_version: str = ""
         pub timeout_ms: int = 0
+        pub tx_status: int = 0
         pub stmt_limit: int = 0
         pub stmt_seq: int = 0
         pub stmt_sql: Vector<str> = Vector {} as Vector<str>
@@ -57,6 +58,7 @@ if not SALAM_DB_MOCK:
     struct _PgResult:
         pub status: int = 0
         pub err: str = ""
+        pub sqlstate: str = ""
         pub cmd_tuples: str = ""
         pub cmd_status: str = ""
         pub nfields: int = 0
@@ -291,6 +293,23 @@ if not SALAM_DB_MOCK:
         ret out
     end
 
+    func _pg_sqlstate(p: void*, at: i64, n: i64): str:
+        mut i := at
+        end_at := at + n
+        until i < end_at:
+            code := _rd_u8(p, i)
+            if code == 0:
+                break
+            end
+            l := _cstr_len(p, i + 1, end_at)
+            if code == 67:
+                ret _copy_str(p, i + 1, l)
+            end
+            i = i + l + 2
+        end
+        ret ""
+    end
+
     func _pq_free_strs(v &: Vector<str>):
         each s in v:
             mem.Free(s as void*)
@@ -315,6 +334,9 @@ if not SALAM_DB_MOCK:
         end
         if r[0].cmd_status.Len() > 0:
             mem.Free(r[0].cmd_status as void*)
+        end
+        if r[0].sqlstate.Len() > 0:
+            mem.Free(r[0].sqlstate as void*)
         end
         _pq_free_strs(r[0].names)
         _pq_free_strs(r[0].values)
@@ -938,6 +960,7 @@ if not SALAM_DB_MOCK:
             end
             p := c[0].rbuf
             if kind == 90:
+                c[0].tx_status = _rd_u8(p, body)
                 break
             end
             if failed != null:
@@ -994,6 +1017,7 @@ if not SALAM_DB_MOCK:
             else  kind == 69:
                 failed = _pq_result_new(_PG_FATAL_ERROR)
                 failed[0].err = _pg_error_text(p, body, blen)
+                failed[0].sqlstate = _pg_sqlstate(p, body, blen)
                 c[0].err = failed[0].err
             else  kind == 71:
                 mut fo := _out_new()
@@ -1081,10 +1105,7 @@ if not SALAM_DB_MOCK:
         if r[0].status != _PG_FATAL_ERROR:
             ret false
         end
-        if str.Contains(r[0].err, "prepared statement") and str.Contains(r[0].err, "does not exist"):
-            ret true
-        end
-        ret str.Contains(r[0].err, "cached plan must not change result type")
+        ret r[0].sqlstate == "26000" or r[0].sqlstate == "0A000"
     end
 
     func _pq_exec_cached(conn: void*, sql: str, values: Vector<str>, nulls: Vector<bool>): void*:
@@ -1094,9 +1115,12 @@ if not SALAM_DB_MOCK:
         end
         mut res := _pq_run_named(c, sql, values, nulls)
         if _pq_stale_stmt(res):
-            _pq_clear(res)
+            idle := c[0].tx_status == 73
             _pq_stmt_drop(c)
-            res = _pq_run_named(c, sql, values, nulls)
+            if idle:
+                _pq_clear(res)
+                res = _pq_run_named(c, sql, values, nulls)
+            end
         end
         ret res
     end

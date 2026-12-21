@@ -1,0 +1,92 @@
+import mem
+import net.webrtc.channel
+import net.webrtc.peer
+import time
+
+func drain(who &: peer.Peer, other &: peer.Peer, want: channel.EventKind): str throw:
+    ends := time.MonoMillis() + (30000 as i64)
+    until time.MonoMillis() < ends:
+        mut idle := try other.Step(5)
+        idle.Free()
+        mut event := try who.Step(5)
+        if event.kind == want:
+            text := event.AsText()
+            println who.Label(event.channel), event.channel
+            event.Free()
+            ret text
+        end
+        event.Free()
+    end
+    ret "timeout"
+end
+
+func open_both(a &: peer.Peer, b &: peer.Peer) throw:
+    ends := time.MonoMillis() + (30000 as i64)
+    mut mine := ""
+    mut theirs := ""
+    until time.MonoMillis() < ends and (mine == "" or theirs == ""):
+        mut one := try a.Step(5)
+        if one.kind == channel.EventKind.Opened:
+            mine = a.Label(one.channel)
+        end
+        one.Free()
+        mut two := try b.Step(5)
+        if two.kind == channel.EventKind.Opened:
+            theirs = b.Label(two.channel)
+        end
+        two.Free()
+    end
+    println "open", mine, theirs
+end
+
+func talk() throw:
+    mut a := try peer.NewPeer(peer.Config { host = "127.0.0.1" })
+    mut b := try peer.NewPeer(peer.Config { host = "127.0.0.1" })
+    chat := try a.CreateDataChannel("chat")
+    offer := try a.CreateOffer()
+    try b.SetRemoteDescription(offer)
+    answer := try b.CreateAnswer()
+    try a.SetRemoteDescription(answer)
+    println offer.Includes("a=setup:actpass"), answer.Includes("a=setup:active")
+    try open_both(a, b)
+    try a.SendText(chat, "hello")
+    heard := try drain(b, a, channel.EventKind.Text)
+    println heard
+    mem.Free(heard as void*)
+    try b.SendText(0, "salam")
+    replied := try drain(a, b, channel.EventKind.Text)
+    println replied
+    mem.Free(replied as void*)
+    try a.AddIceCandidate("candidate:1 1 udp 1 192.0.2.7 9 typ host")
+    mut data := Vector {} as Vector<u8>
+    data.Push(7 as u8)
+    try a.SendBytes(chat, data)
+    data.Free()
+    println try drain(b, a, channel.EventKind.Bytes) != "timeout"
+    println a.Status(), b.Status(), a.Port() > 0, a.Reason().Len()
+    a.CloseChannel(chat)
+    println try drain(b, a, channel.EventKind.Closed)
+    a.Close()
+    mut last := try b.Step(200)
+    last.Free()
+    println b.Status()
+    mem.Free(offer as void*)
+    mem.Free(answer as void*)
+    a.Free()
+    b.Free()
+end
+
+func main:
+    try:
+        try talk()
+    catch e:
+        println "failed", e.message
+    end
+    try:
+        mut c := try peer.NewPeer(peer.Config { host = "127.0.0.1" })
+        defer c.Free()
+        try c.SetRemoteDescription("v=0\r\n")
+    catch e:
+        println "refused", e.message
+    end
+end

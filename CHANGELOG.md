@@ -8,6 +8,34 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `ai.ocr` reads the text in pictures, Persian included, through an installed Tesseract. Part of #5689.
+- `device.telephony` opens the dialer and the message composer on every platform, and on Android reads the SIM cards and call state, sends SMS and runs USSD codes. Not tried on a phone. Part of #5700.
+- `net.escl` scans from network scanners over eSCL (AirScan): capabilities, flatbed and document feeder, and a multi page PDF of the scans. Part of #5695.
+- `encoding.ical` reads and writes iCalendar (`.ics`) files: events, tasks and reminders, with Persian text, folded lines and dates. Part of #5678.
+- `encoding.datamatrix` makes DataMatrix (ECC 200) codes from any text as SVG or an image, and `encoding.barcode` makes and reads UPC-E. Checked against an independent reader. Part of #5688.
+- New package `geocode`: addresses to coordinates and back with a Nominatim compatible server (`Search`, `Reverse`, and the URL and answer functions for web builds).
+- Native windows and pages can ignore a palm while a pen is in use: `window.SetPalmRejection(true, ms)` drops finger events while the pen touches or hovers and for `ms` milliseconds after it.
+- `device.sensor` reads the sensors of Linux laptops and boards (accelerometer, gyroscope, magnetometer, pressure and light from the kernel iio devices), and has `Update()` for terminal programs.
+- `device.system` works in web builds: mains or battery from the Battery Status API, the thermal state from the Compute Pressure API and the screen size, where the browser has them.
+- A new package `net.http.download` (Persian `شبکه.اچ تی تی پی.بارگیری`) saves a large file over HTTP in parts and goes on where it stopped after a lost connection or a restart, using range requests and a check that the file on the server is still the same. Part of #5691.
+- A new package `push` (Persian `اعلان گوشی`) sends notifications from a server to Android and iOS apps: Firebase Cloud Messaging (HTTP v1) with a service account, and Apple Push Notification service over HTTP/2 with a `.p8` key. Part of #5665.
+- `device.screen` (`دستگاه.حفاظت تصویر`): keep the app out of screenshots and
+  screen recordings on Android and Windows. (Part of #5671)
+
+- Android TV: the arrows of the remote move the focus in native pages, the
+  middle button presses, and `--tv` (or `tv = true`) adds the TV launcher
+  entry. (Part of #5699)
+
+- `device.printer` (`دستگاه.چاپگر`): list printers and print files through CUPS
+  on Linux, macOS and BSD, open the print window in a web page, and build
+  ESC/POS receipts for thermal printers. (Part of #5672)
+
+- `device.cast` (`دستگاه.پخش`): find DLNA/UPnP TVs and speakers on the local
+  network and play, pause, seek and set the volume. (Part of #5694)
+- Installable web apps (`pwa = true`) show push messages: the service worker displays them and opens the app on a click, `web.pwa` has `Subscribe` and `Unsubscribe`, and `webpush.SubscriptionFrom` reads the subscription on the server. `maskable_icon` in `[web]` adds a maskable icon to the manifest. Part of #5679.
+- `net.webrtc.peer` connects WebRTC data channels over UDP: create an offer or answer, pass it to the other side and send text and bytes. With Chromium on the same machine it works in both directions, as offerer and as answerer. No audio, video or TURN yet. Part of #5653.
+- `web.passkey` can suggest passkeys in the name field of a sign-in form: give the field `autocomplete = "username webauthn"` and call `SuggestSignIn`; `HasSuggestions` says whether the browser can. Checked in headless Chromium with a virtual authenticator. Part of #5683.
+- `gui.device` on Linux and Windows desktops can take links: `RegisterURLScheme` and `UnregisterURLScheme` make the program the handler of `myapp:` links for the current user, and `LaunchURL` and `OnOpenURL` now give the link the program was started with. `CanRegisterURLScheme` says whether it is possible. Windows was type checked and linked, not run. Part of #5664.
 - `video.webm` writes WebM files from VP8 frames and Opus packets, to a file as the recording runs (`webm.CreateFile`) or into memory (`webm.NewWriter`), with an index for seeking and the length written on `Close`. Persian `ویدیو.وب ام`. Part of #5652.
 - `device.camera` has a test pattern camera on every platform: `camera.UseTestPattern(true)` (Persian `دوربین.به کارگیری الگوی آزمایشی`) replaces the real cameras with two made up ones that deliver known colour bars, so camera code can be tested without a camera or a permission dialog; `camera.NextTestFrame()` makes the next frame and runs the hooks. Part of #5649.
 - `device.sound` has a Windows backend (`winmm`, loaded when first used): capture and playback on the default devices with the same calls as on Linux. It cross-builds for x86-64 and x86 Windows; it has not been run on Windows. Part of #5662.
@@ -175,6 +203,11 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - 32-bit Windows programs that use `device.midiport`, `device.gamepad` or `device.system` link again. `LoadLibraryA`, `GetMessageTime` and `VirtualFree` were missing from the list of stdcall functions, so the link failed with `undefined symbol: _LoadLibraryA`. Fixes #6318.
+- Android apps passed the volume keys to the page, so the volume could not be
+  changed, and Ctrl and Alt of a hardware keyboard were read wrongly.
+
+- Web and JavaScript builds: locking a `sync` mutex, `RWMutex` included, works instead of stopping with `ReferenceError: pthread__mutex__init is not defined`, and code that would have to wait, such as a thread pool, now says that it is not supported in the browser build. Part of #5681.
+- `os.dbus`: a signal that arrives while a large message is being sent no longer closes the connection. A handler of an exported method can return values the bus frees after sending (`ReturnOwned`), so it no longer leaks on every call, and `Describe` gives the argument types that `Introspect` lists. Part of #5686.
 - The chat service no longer leaks memory with each message that carries files: the decoded upload, its copies and the earlier prompt of the session are released, a finished turn no longer keeps its prompt and images in memory, and only the current turn of the engine message list is parsed. Part of #4898.
 - `device.camera` on Linux finds a webcam that is plugged in after the program first asked: `IsSupported` no longer remembers that there was none. Part of #5649.
 - `video.vp8`: the encoder no longer stops the program with an integer overflow after about a second of busy video. Fixes #6311.

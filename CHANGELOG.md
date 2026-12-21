@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `salam init --type=api` also writes a `Dockerfile`, a `compose.yaml` and a `.dockerignore`: a two stage image (build with `basemax/salam`, run the one static server file as a non-root user) that sets `HOST=0.0.0.0` and `PORT=8080`, so `docker compose up --build` serves the API. The image build needs a compiler that builds `salam.toml` API projects (after 0.7.6). Part of #1311.
 - The lesson on packages (English and Persian) has a section on the files that `salam` writes (`.salam-build/`, the program, `dist/`, `salam.lock`, the package folders) and how to move or remove them, with a link to `docs/GENERATED_FILES.md`.
 - The API lessons (English and Persian) say that `salam migrate` takes `mysql://` and `mariadb://` addresses, describe the started mark and the warning for MySQL and MariaDB (`StartedVersion`, `ClearStarted`, `MigrationWarning`), and explain upload spooling (`http.SetSpoolThreshold`, `SetRouteMaxBody`, `Upload.OnDisk`). The lesson on tools no longer says that `mysql://` is refused.
 - The server rendering lesson (English and Persian) now covers plain HTML forms that post to a server func (`ssr.FormError`), the `[web]` settings of a page server (`security`, `[web.headers]`, `server_header`, `cors`, `long_cache`, `csp`, `sitemap` with `robots.txt`, `static_pages`) and how `salam serve --render` copies changed `public/` files into the running build. `docs/PROJECT_FILE.md` lists the keys.

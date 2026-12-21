@@ -1329,11 +1329,17 @@ How it works:
   change its copy of the input in any way. A list that it grew is its own:
   `defer args.sizes.Free()` is right whether the list grew or not. It must not
   call `mem.Free` or `FreeAll` on the texts.
-- Not yet: a list that a handler makes and returns in its output stays in
-  memory, about 100 bytes for a short list on each call. The wrapper cannot
-  free it by itself, because `store/` may still hold the same list.
-- `tools/bash/test-api-rss.sh` builds the starter and
-  `tests/en/api/input_memory`, sends thousands of valid, refused and large
+- A list that a handler makes and returns, as `Vector<T>` or as the `items` of
+  `api.Page<T>`, is freed after the answer is sent when the compiler can show
+  that this call made it: it is made in the handler or in a function it calls
+  and is not stored anywhere else. A list that `store/` or a global also holds,
+  a list that comes from a std function and every shape the compiler cannot
+  follow keep today's behaviour: nothing is freed, so the list stays in memory
+  (about 100 bytes for a short list on each call) and nothing is freed twice.
+  Only the buffer of the list is freed, not what its items point to. An output
+  struct with list fields of its own is not covered yet.
+- `tools/bash/test-api-rss.sh` builds the starter,
+  `tests/en/api/input_memory` and `tests/en/api/output_lists`, sends thousands of valid, refused and large
   inputs and fails when the resident set grows. `ASAN=1` runs the same calls
   with the address sanitizer.
 
@@ -1342,6 +1348,10 @@ What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
 - The generated code is one virtual file, `.salam-api.salam` next to
   `main.salam`. `salam routes --source` prints it, and `SALAM_API_DUMP=1`
   prints it during a check or build. Diagnostics in it point at that file.
+- A wrapper whose result is an `api.Page<T>` or a `Vector<T>` has a local
+  `__api_own := false` and `if __api_own: r.items.Free() end` (or `r.Free()`)
+  after the answer is sent. The compiler sets the `false` to `true` when its
+  summary of the handler says that the list was made in the call.
 - `try req.Input() as T` becomes a call to a helper per input type,
   `__api_in_N(req)`, which builds `T {}` and calls
   `api.Read(req, v, "<required>")`. `req.Auth() as T` becomes
@@ -1837,9 +1847,10 @@ api.CallRpcWith(method: str, params: str, lang: str, headers: Vector<str>): api.
     default of that field in `config.salam`. `sqlite:FILE` (also
     `sqlite://FILE` or a path ending in `.db`, `.sqlite` or `.sqlite3`;
     a relative path is taken from the project folder) and
-    `postgres://user:pass@host/db` are understood.
+    `postgres://user:pass@host/db` and `mysql://user:pass@host/db` (also
+    `mariadb://`) are understood.
   - The compiler does not link a database driver: `salam migrate` writes a
-    small program that imports `db` and `db.sqlite` or `db.postgres`, holds
+    small program that imports `db` and `db.sqlite`, `db.postgres` or `db.mysql`, holds
     the SQL of each step, and calls `db.AddMigration`, `db.IsApplied`,
     `db.MigrateUp` and `db.Rollback`. It builds and runs that program once
     and prints its report in the language of the command line. The database
@@ -1848,6 +1859,16 @@ api.CallRpcWith(method: str, params: str, lang: str, headers: Vector<str>): api.
     needs `libsqlite3` where it is built, as any program using `db.sqlite`.
   - A step numbered below the last applied one is reported as skipped, as
     `db.MigrateUp` skips it. A down without its `.down.sql` file is refused.
+  - MySQL and MariaDB commit each `CREATE`, `ALTER` and `DROP` at once. Before
+    a step the program marks it in `schema_migrations_started` and removes the
+    mark when the step ends. When a later statement fails after an earlier one
+    was committed the mark stays, no step runs, and `salam migrate` (also
+    `status`) says `migration N was started and did not finish; check the
+    database by hand, then delete its row from schema_migrations_started`
+    and exits with 1. A step with more than one such statement prints
+    `salam migrate: warning: ...` when it runs. `db.StartedVersion`,
+    `db.ClearStarted` and `db.MigrationWarning` are the same for a program of
+    your own.
   - The starter's store keeps its data in memory, so it has no `Migrate`
     and the starter builds with no database or driver. A store on a
     database runs the same files in `Start` with `std/db/migrate`
@@ -2305,7 +2326,8 @@ three violations in its `BadRequest` details.
 
 Batches 1 to 9 are merged, except for these points:
 
-- batch 2: a list that a handler makes and returns is not freed (section 12);
+- batch 2: a list that a handler returns in an output struct with list fields
+  of its own is not freed (section 12);
 - batch 10: `ai/backend` and the change from warnings to errors wait for a
   release.
 

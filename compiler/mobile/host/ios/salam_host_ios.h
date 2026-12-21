@@ -34,12 +34,20 @@
 #define run_main_sync salam_ios_main_sync
 #define top_controller salam_ios_top_controller
 void run_main_sync(void (^fn)(void));
+/* feature_transfer.m: iOS woke the app for its background downloads; done must be called once. */
+void salam_host_transfer_events(NSString *identifier, void (^done)(void));
 UIViewController *top_controller(void);
 
 /* The state of a permission as salam_host_perm_state gives it, or -1 when the
  * app is built without the feature. ask shows the system dialog. */
 int salam_ios_contacts_perm(int ask);
 int salam_ios_bluetooth_perm(int ask);
+
+/* Whether a session of device.mediasession runs; 0 when the app is built without it. */
+int salam_ios_session_running(void);
+
+/* Posted on the main thread when a session starts or stops, so players can check whether they may go on. */
+#define SALAM_IOS_SESSION_CHANGED @"SalamSessionChanged"
 
 /* Keeps the link of a shortcut of the app icon. launch is 1 when the shortcut
  * started the app. NO when there is none or the app has no use for it. */

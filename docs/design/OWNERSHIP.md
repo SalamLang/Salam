@@ -558,6 +558,13 @@ statement and then freed by the rules above. That happens only when:
   in it may pass a variable by reference, build a lambda or hold a `match`
   (then only literals may come before it).
 
+In a function that throws, a plain `ret f(x + "a")` hands its value to the caller inside an `Ok` result.
+The hoisting looks through that wrapper, so `ret size("p" + i)` and `ret size(try fresh(i))` free their
+temporaries like they do in a function that does not throw. A `try` call whose result is a new `str`,
+used as one side of a join (`size(try fresh(i) + "x")`), is hoisted into a local the same way.
+A function value (a parameter or a field of type `func (..) str`) that is called in an argument position
+is still not freed: the callee is unknown, and a lambda may return a text it does not own.
+
 Results of `str.FromInt` and the other `numfmt` conversions are still not
 freed: `numfmt` allocates with libc `malloc` (it sits below `mem`), so its
 results are not `mem.Free` blocks.
@@ -749,6 +756,12 @@ compiler joins all but the last text itself (`e.Wrap("b: a").Wrap("c")`), so no
 middle context is built. A middle context is still dropped, and leaks, when the
 error already had a context before the chain or a text is not a literal.
 
+`e.Wrap(what)` where `what` is a local made as `what := "a" + b`, never reassigned, named nowhere
+else in the function and not inside a loop or a lambda, hands the text to the error as `Wrap` of a
+join does: the error owns it and `Release()` frees it. A local with any other use (read again,
+passed on, built by a call) keeps the old behaviour: the context borrows the text and nothing
+frees it.
+
 The messages that `encoding`, `encoding.value`, `encoding.url`, `conv`, `time`,
 `csv`, `toml`, `serde`, `msgpack`, `protobuf`, `xml`, `xpath` and `onnx` build at
 runtime are marked with `OwnMessage()`, so `e.Release()` frees them too. An
@@ -791,8 +804,9 @@ fresh, when the compiler can see after type checking that the thrown expression 
 
 A `throw` of this kind inside a `try:` block also lets the `catch` of that block release it. A
 function may also hold a `try:` block whose `catch` throws nothing, or a `try f() catch fallback`:
-their errors stop there and say nothing about what the function throws. The message of `throw Error.New(kind, "a" + b)` without
-`OwnMessage()` is not owned, so it leaks as before.
+their errors stop there and say nothing about what the function throws. The message of `throw Error.New(kind, "a" + b)` (also
+`Error.At`) is a join built at the `throw`, so it is handed to the error with `OwnMessage()` like `throw "a" + b`.
+A message that is a variable, or a join inside a longer chain such as `.WithCode(3)`, is not owned and stays as it was.
 
 An error that nobody sees is released too. `try f() catch fallback`, and a `try:` block whose
 `catch:` has no name, release the error where the failed call hands it over, when every call in the
@@ -801,8 +815,12 @@ tried code is proven to throw fresh errors by the rules above. One call that can
 
 In a named `catch e:` the release runs before each `ret`, `break` or `continue` that ends the body
 or a branch of an `if` in it, and at the end of the body when that is reached, also in a body that
-rethrows on its other paths. A `ret` that reads `e` itself (`ret e.message.Len()`) is left alone and
-still leaks on that path, and so is a body that declares another variable with the name of the error.
+rethrows on its other paths. A `ret` that reads `e` is handled when its value is a number or a bool that cannot refer to the
+error's texts: `ret e.message.Len()`, `ret e.message.StartsWith("x")`, `ret e.Is(kind)`, `ret e.kind`,
+`ret e.line`, or a comparison or `and`/`or` of such values. The compiler evaluates the value into a local,
+releases the error and returns the local. Any other `ret` that reads `e` (`ret e.message`, `ret e.ToStr()`)
+is left alone and still leaks on that path, and so is a body that declares another variable with the name of
+the error.
 
 Throwing any other stored `Error` (`throw held`) is never released and never cloned by the compiler: the
 texts belong to `held`, whoever caught a copy must not free them, and every context that is built
@@ -975,6 +993,16 @@ whole call graph:
   it, which may move that buffer;
 - **returns an alias** of parameter _i_: for example
   `At(a, id): Node* ... ret a.nodes.Ref(id)`.
+
+- **fresh lists in the result** (`sema_apiown.salam`): every `ret` hands back
+  a `Vector` or `HashMap` that the function made, or a struct whose list
+  fields are all made there: a literal whose lists are fresh, a call that has
+  the fact, or a local that is only read, grown and returned. A list held by
+  `store/` or a global, passed to a function that keeps it, assigned into a
+  field from something not fresh, captured by a lambda or copied into another
+  name has no fact. The only user is the wrapper of an API handler, which
+  frees `items` of an `api.Page<T>` or the `Vector<T>` it got after the
+  answer is sent, when the fact holds (`docs/design/API_SHAPE.md`, section 12).
 
 Sema records the resolved target of every call, so overloads, methods, package
 functions and generic instances all map to the right summary. Interface (`dyn`)

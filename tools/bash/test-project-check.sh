@@ -624,3 +624,156 @@ if run . check site/components/board.salam '-dSITE_LANG="upwards"'; then
 else
     echo "a constant given with -d wins: ok"
 fi
+
+if [ "$lang" = fa ]; then
+    cat >"$app/lib/shade.salam" <<'SRC'
+// زبان: فارسی
+بسته سایه
+
+همگانی تابع pаint(ن: صحیح): صحیح:
+    برگشت ن + ۱
+پایان
+SRC
+    for side in left right; do
+        cat >"$app/lib/$side.salam" <<SRC
+// زبان: فارسی
+بسته $side
+
+فراخوانی سایه "@/lib/shade"
+
+همگانی تابع برو(ن: صحیح): صحیح:
+    برگشت سایه.pаint(ن) * ۲
+پایان
+SRC
+    done
+    cat >"$app/components/pair.salam" <<'SRC'
+// زبان: فارسی
+فراخوانی left "@/lib/left"
+فراخوانی right "@/lib/right"
+
+همگانی بخش جفت:
+    ن := 0
+    دکمه:
+        کلیک = (): ن = left.برو(ن) + right.برو(ن) پایان
+        محتوا = "ن " + ن
+    پایان
+پایان
+SRC
+else
+    cat >"$app/lib/shade.salam" <<'SRC'
+package shade
+
+pub func pаint(n: int): int:
+    ret n + 1
+end
+SRC
+    for side in left right; do
+        cat >"$app/lib/$side.salam" <<SRC
+package $side
+
+include shade "@/lib/shade"
+
+pub func go(n: int): int:
+    ret shade.pаint(n) * 2
+end
+SRC
+    done
+    cat >"$app/components/pair.salam" <<'SRC'
+include left "@/lib/left"
+include right "@/lib/right"
+
+pub component Pair:
+    n := 0
+    button:
+        click = (): n = left.go(n) + right.go(n) end
+        content = "n " + n
+    end
+end
+SRC
+fi
+run . check app/components/pair.salam
+if [ "$(grep -c 'lib/shade.salam:[0-9]*:' "$work/out.log")" = 1 ]; then
+    echo "a lib warning shows once: ok"
+else
+    fail "a lib warning shows once"
+fi
+rm "$app/lib/shade.salam" "$app/lib/left.salam" "$app/lib/right.salam" "$app/components/pair.salam"
+
+if [ "$lang" = fa ]; then
+    cat >"$app/lib/shade.salam" <<'SRC'
+// زبان: فارسی
+بسته سایه
+
+واردسازی رابط گرافیکی.دستگاه
+
+همگانی تابع نزدیک(ن: صحیح): صحیح:
+    یافته := دستگاه.دستگاه های بلوتوث()
+    ک := یافته.طول()
+    یافته.آزاد()
+    برگشت ن + ک
+پایان
+SRC
+    for side in left right; do
+        cat >"$app/lib/$side.salam" <<SRC
+// زبان: فارسی
+بسته $side
+
+فراخوانی سایه "@/lib/shade"
+
+همگانی تابع برو(ن: صحیح): صحیح:
+    برگشت سایه.نزدیک(ن) * ۲
+پایان
+SRC
+    done
+    cat >"$app/components/pair.salam" <<'SRC'
+// زبان: فارسی
+فراخوانی left "@/lib/left"
+فراخوانی right "@/lib/right"
+
+همگانی بخش جفت:
+    ن := 0
+    دکمه:
+        کلیک = (): ن = left.برو(ن) + right.برو(ن) پایان
+        محتوا = "ن " + ن
+    پایان
+پایان
+SRC
+else
+    cat >"$app/lib/shade.salam" <<'SRC'
+package shade
+
+import gui.device
+
+pub func nearby(n: int): int:
+    found := device.BluetoothDevices()
+    k := found.Len()
+    found.Free()
+    ret n + k
+end
+SRC
+    for side in left right; do
+        cat >"$app/lib/$side.salam" <<SRC
+package $side
+
+include shade "@/lib/shade"
+
+pub func go(n: int): int:
+    ret shade.nearby(n) * 2
+end
+SRC
+    done
+    cat >"$app/components/pair.salam" <<'SRC'
+include left "@/lib/left"
+include right "@/lib/right"
+
+pub component Pair:
+    n := 0
+    button:
+        click = (): n = left.go(n) + right.go(n) end
+        content = "n " + n
+    end
+end
+SRC
+fi
+broken "lib call a browser cannot make, in a lib two libs include" . app/components/pair.salam "$nobrowser" 'lib/shade.salam:'
+rm "$app/lib/shade.salam" "$app/lib/left.salam" "$app/lib/right.salam" "$app/components/pair.salam"

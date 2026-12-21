@@ -114,6 +114,20 @@ response  {"ok": true,  "value": {...}}
 - Only functions marked `server func` are registered. The name list is
   generated at build time; nothing is looked up by string at run time.
 
+### Plain form posts
+
+A form without JavaScript posts to `POST /_salam/form/<Name>` with
+`Content-Type: application/x-www-form-urlencoded` (`multipart/form-data` answers
+415). The fields become the arguments of the server func of that name, so its
+parameters are `str` or `str?`. The answer is a page, as post/redirect/get: a
+returned `str` that is a path on the site becomes a 303 `Location`, no result
+goes back to the `Referer` page (or `/`), and `ssr.FormError(field, message)`
+makes the answer a 422 page that lists the problems. There is no token (a plain
+form cannot fetch one); the guard is stricter on origin instead: a
+`Sec-Fetch-Site` other than `same-origin`, or an `Origin` (else `Referer`) that
+does not match `Host`, answers 403. Requests with none of those headers are not
+browsers and pass. Values are not re-rendered into the page; Back keeps them.
+
 ## Server rendering
 
 1. Match the path with `nav.Match` against the route table (`ROUTING.md`).
@@ -195,6 +209,35 @@ when the resident set grows by more than 1 MB; it is not part of the default
 runner.
 
 Streaming and incremental regeneration are out of the first version.
+
+### Render cache
+
+A route can keep its rendered page for a while (`net/ssr` `SetCache`, `public/_cache`). The file uses the layout of
+`_headers`: a line that starts with `/` or `*` and has no colon opens a rule (`/shop/*`), and the indented lines
+under it are `ttl: seconds` (at most 3600) and `stale: seconds`. A route with no rule, or `ttl: 0`, is never cached;
+the cache is off when the file has no rule. `salam.toml` has no setting for it yet.
+
+What is stored: the body of a GET answer with status 200. The key is the path, the query string, `Host` and
+`Accept-Language`. Nothing is stored, and nothing is served from the cache, when the request has an `Authorization`
+header. Nothing is stored when the render called `ssr.Request()` (cookies, headers and the session are only
+reachable through it) or `ssr.NewToken()` (a form token must not be shared), when the answer set a cookie or a
+`Location`, or when it is not 200 (a 404 page, a redirect, a render that failed). A page that reads the request is
+therefore never given to another visitor, however the route is configured.
+
+A cached answer carries a weak `ETag` of its body, `Cache-Control: public, max-age=0, s-maxage=ttl,
+must-revalidate` and `X-Salam-Cache: miss|hit|stale`. `If-None-Match` gets a 304. After the render gate is taken the
+cache is looked at once more, so visitors that queued for the same page render it once. `stale: n` means the old
+page may be sent for `n` more seconds when the render gate stays busy for the whole budget (the answer would be a
+503 otherwise); there is no background refresh yet.
+
+The cache keeps at most 512 pages and 32 MiB of text (`SALAM_SSR_CACHE_MB`, `ssr.SetCacheLimit`); the page that
+expires first leaves when a new one does not fit. `ssr.CachePurge(prefix)` and `ssr.CacheClear()` drop pages, so a
+server function can do it after a price changed. `POST /_salam/cache/purge?prefix=/shop/` does the same from outside
+when `SALAM_SSR_PURGE_TOKEN` (16 characters or more) is set and `X-Salam-Purge` has the same text; without that
+variable the route answers 403. Each worker process (`SALAM_SSR_WORKERS`) has its own cache and a purge reaches only
+the process that gets the request. A render that reads state other than the request (a clock, a counter, a row that
+changes) is served as it was for `ttl` seconds: that is what the setting is for. Tags, background revalidation and
+streaming are not done.
 
 ## Generated server
 

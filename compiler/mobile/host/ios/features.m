@@ -4,6 +4,7 @@
 #include "feature_audio.m"
 #include "feature_location.m"
 #if !SALAM_HOST_SPLIT
+#include "feature_authsession.m"
 #include "feature_bluetooth.m"
 #include "feature_camera.m"
 #include "feature_contacts.m"
@@ -13,6 +14,9 @@
 #include "feature_keystore.m"
 #include "feature_launcher.m"
 #include "feature_media.m"
+#include "feature_midi.m"
 #include "feature_nfc.m"
 #include "feature_sensor.m"
+#include "feature_session.m"
+#include "feature_transfer.m"
 #endif

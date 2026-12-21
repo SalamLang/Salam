@@ -17,8 +17,11 @@ package session
 
 import net.http
 import crypto
+import encoding
 import time
 import sync
+import conv
+import db
 
 @en "DefaultCookieName"
 @fa "نام پیش فرض کوکی"
@@ -32,11 +35,13 @@ const _csrf_key := "_csrf_token"
 
 mut _sessions := HashMap {} as HashMap<str, Session>
 mut _mu := sync.Mutex {}
+mut _rmw := sync.Mutex {}
 mut _cookie_name := "salam_sid"
 mut _max_age := 86400
 mut _secure := false
 mut _same_site := "Lax"
 mut _gc_hits := 0
+mut _stores := Vector {} as Vector<dyn Store>
 
 @en "SessionData"
 @fa "داده نشست"
@@ -64,6 +69,157 @@ pub struct Session:
     @en "max_age"
     @fa "بیشترین عمر"
     pub max_age: int = 0
+end
+
+@en "Store"
+@fa "انبار"
+pub interface Store:
+    @en "Load"
+    @fa "بارگذاری"
+    func Load(id: str): Session
+    @en "Save"
+    @fa "ذخیره"
+    func Save(s: Session)
+    @en "Delete"
+    @fa "حذف"
+    func Delete(id: str)
+    @en "Touch"
+    @fa "لمس"
+    func Touch(id: str, now: i64)
+    @en "Cleanup"
+    @fa "پاکسازی"
+    func Cleanup(now: i64): int
+end
+
+@en "MemoryStore"
+@fa "انبار حافظه"
+pub struct MemoryStore:
+    @en "label"
+    @fa "برچسب"
+    pub label: str = "memory"
+
+    @en "Load"
+    @fa "بارگذاری"
+    pub func Load(id: str): Session: ret _mem_load(id) end
+    @en "Save"
+    @fa "ذخیره"
+    pub func Save(s: Session): _mem_put(s.id, s) end
+    @en "Delete"
+    @fa "حذف"
+    pub func Delete(id: str): _mem_delete(id) end
+    @en "Touch"
+    @fa "لمس"
+    pub func Touch(id: str, now: i64): _mem_touch(id, now) end
+    @en "Cleanup"
+    @fa "پاکسازی"
+    pub func Cleanup(now: i64): int: ret _mem_cleanup(now) end
+end
+
+@en "SqlStore"
+@fa "انبار اس کیو ال"
+pub struct SqlStore:
+    @en "conn"
+    @fa "اتصال"
+    pub conn: dyn db.Connection
+    @en "table"
+    @fa "جدول"
+    pub table: str = "salam_sessions"
+    @en "lock"
+    @fa "قفل"
+    pub lock: sync.Mutex = sync.Mutex {}
+
+    @en "CreateTable"
+    @fa "ساخت جدول"
+    pub func CreateTable(): bool:
+        sync.Lock(this.lock)
+        ok := this.conn.Exec(SqlStoreSchema(this.table)) == 0
+        sync.Unlock(this.lock)
+        ret ok
+    end
+
+    @en "Load"
+    @fa "بارگذاری"
+    pub func Load(id: str): Session:
+        mut s := Session {}
+        sync.Lock(this.lock)
+        r := this.conn.Query(
+            "SELECT id, data, created_at, last_seen, max_age FROM " + this.table + " WHERE id = " +
+                this.conn.Quote(id)
+        )
+        if r.Ok():
+            if r.Next():
+                s.id = r.Text(0)
+                s.data = SessionData { items = _decode_items(r.Text(1)) }
+                s.created_at = r.Int64(2)
+                s.last_seen = r.Int64(3)
+                s.max_age = r.Int(4)
+            end
+        end
+        db.FreeRows(r)
+        sync.Unlock(this.lock)
+        ret s
+    end
+
+    @en "Save"
+    @fa "ذخیره"
+    pub func Save(s: Session):
+        data := this.conn.Quote(_encode_items(s.data.items))
+        sync.Lock(this.lock)
+        rc := this.conn.Exec(
+            "UPDATE " + this.table + " SET data = " + data + ", created_at = " + conv.FormatInt(
+                s.created_at
+            ) + ", last_seen = " + conv.FormatInt(
+                s.last_seen
+            ) + ", max_age = " + conv.FormatInt(
+                s.max_age as i64
+            ) + " WHERE id = " + this.conn.Quote(s.id)
+        )
+        if rc != 0 or this.conn.Changes() == 0:
+            this.conn.Exec(
+                "INSERT INTO " + this.table +
+                    " (id, data, created_at, last_seen, max_age) VALUES (" + this.conn.Quote(
+                        s.id
+                ) + ", " + data + ", " + conv.FormatInt(
+                    s.created_at
+                ) + ", " + conv.FormatInt(s.last_seen) + ", " + conv.FormatInt(
+                    s.max_age as i64
+                ) + ")"
+            )
+        end
+        sync.Unlock(this.lock)
+    end
+
+    @en "Delete"
+    @fa "حذف"
+    pub func Delete(id: str):
+        sync.Lock(this.lock)
+        this.conn.Exec("DELETE FROM " + this.table + " WHERE id = " + this.conn.Quote(id))
+        sync.Unlock(this.lock)
+    end
+
+    @en "Touch"
+    @fa "لمس"
+    pub func Touch(id: str, now: i64):
+        sync.Lock(this.lock)
+        this.conn.Exec(
+            "UPDATE " + this.table + " SET last_seen = " + conv.FormatInt(now) + " WHERE id = " +
+                this.conn.Quote(id)
+        )
+        sync.Unlock(this.lock)
+    end
+
+    @en "Cleanup"
+    @fa "پاکسازی"
+    pub func Cleanup(now: i64): int:
+        sync.Lock(this.lock)
+        this.conn.Exec(
+            "DELETE FROM " + this.table + " WHERE max_age > 0 AND last_seen + max_age < " +
+                conv.FormatInt(now)
+        )
+        n := this.conn.Changes() as int
+        sync.Unlock(this.lock)
+        ret n
+    end
 end
 
 func _gen_id(): str:
@@ -101,11 +257,12 @@ end
 
 func _ensure_mu():
     if _mu.handle == null:
+        _rmw = sync.NewMutex()
         _mu = sync.NewMutex()
     end
 end
 
-func _store_put(id: str, s: Session):
+func _mem_put(id: str, s: Session):
     _ensure_mu()
     sync.Lock(_mu)
     c := _copy_session(s)
@@ -114,38 +271,36 @@ func _store_put(id: str, s: Session):
     sync.Unlock(_mu)
 end
 
-func _store_delete(id: str):
+func _mem_delete(id: str):
     _ensure_mu()
     sync.Lock(_mu)
     _drop_stored(id)
     sync.Unlock(_mu)
 end
 
-func _store_touch(id: str, ok &: bool): Session:
-    now := time.Now()
+func _mem_load(id: str): Session:
     _ensure_mu()
     sync.Lock(_mu)
-    mut found := _sessions.Has(id)
     mut s := Session {}
-    if found:
-        s = _sessions.Get(id)
-        if _is_expired(s, now):
-            _drop_stored(id)
-            found = false
-            s = Session {}
-        else:
-            s.last_seen = now
-            _sessions.Put(id, s)
-            s = _copy_session(s)
-        end
+    if _sessions.Has(id):
+        s = _copy_session(_sessions.Get(id))
     end
     sync.Unlock(_mu)
-    ok = found
     ret s
 end
 
-func _cleanup_expired(): int:
-    now := time.Now()
+func _mem_touch(id: str, now: i64):
+    _ensure_mu()
+    sync.Lock(_mu)
+    if _sessions.Has(id):
+        mut s := _sessions.Get(id)
+        s.last_seen = now
+        _sessions.Put(id, s)
+    end
+    sync.Unlock(_mu)
+end
+
+func _mem_cleanup(now: i64): int:
     mut dead := Vector {} as Vector<str>
     _ensure_mu()
     sync.Lock(_mu)
@@ -166,6 +321,37 @@ func _cleanup_expired(): int:
     ret n
 end
 
+func _active(): dyn Store:
+    if _stores.Len() == 0:
+        _stores.Push(MemoryStore {})
+    end
+    ret _stores.Get(0)
+end
+
+func _store_touch(id: str, ok &: bool): Session:
+    st := _active()
+    now := time.Now()
+    mut s := st.Load(id)
+    if s.id == "":
+        ok = false
+        ret s
+    end
+    if _is_expired(s, now):
+        st.Delete(id)
+        s.data.items.Free()
+        ok = false
+        ret Session {}
+    end
+    st.Touch(id, now)
+    s.last_seen = now
+    ok = true
+    ret s
+end
+
+func _cleanup_expired(): int:
+    ret _active().Cleanup(time.Now())
+end
+
 func _maybe_gc():
     _gc_hits++
     if _gc_hits < 100:
@@ -184,6 +370,39 @@ func _cookie_for(id: str): http.Cookie:
     ret c
 end
 
+func _encode_items(items: HashMap<str, str>): str:
+    mut out := ""
+    it := items.Iter()
+    until it.HasNext():
+        if out != "":
+            out += "&"
+        end
+        out += encoding.URLEncode(it.Key()) + "=" + encoding.URLEncode(it.Value())
+        it.Next()
+    end
+    ret out
+end
+
+func _decode_items(text: str): HashMap<str, str>:
+    mut out := HashMap {} as HashMap<str, str>
+    if text == "":
+        ret out
+    end
+    parts := text.Split("&")
+    repeat parts.Len() in i:
+        pair := parts.Get(i)
+        at := pair.indexOf("=")
+        if at > 0:
+            out.Put(
+                http.UrlDecode(pair.Substr(0, at)),
+                http.UrlDecode(pair.Substr(at + 1, pair.Len() - at - 1))
+            )
+        end
+    end
+    parts.FreeAll()
+    ret out
+end
+
 @en "Configure"
 @fa "پیکربندی"
 pub func Configure(cookie_name: str, max_age_seconds: int, secure: bool, same_site: str):
@@ -191,6 +410,20 @@ pub func Configure(cookie_name: str, max_age_seconds: int, secure: bool, same_si
     _max_age = max_age_seconds
     _secure = secure
     _same_site = same_site
+end
+
+@en "UseStore"
+@fa "استفاده از انبار"
+pub func UseStore(st: dyn Store):
+    _stores.Clear()
+    _stores.Push(st)
+end
+
+@en "UseMemoryStore"
+@fa "استفاده از انبار حافظه"
+pub func UseMemoryStore():
+    _stores.Clear()
+    _stores.Push(MemoryStore {})
 end
 
 @en "CleanupExpired"
@@ -208,7 +441,7 @@ pub func New(): Session:
         last_seen = now,
         max_age = _max_age
     }
-    _store_put(s.id, s)
+    _active().Save(s)
     ret s
 end
 
@@ -224,25 +457,28 @@ end
 
 @en "Save"
 @fa "ذخیره"
-pub func Save(s: Session): _store_put(s.id, s) end
+pub func Save(s: Session): _active().Save(s) end
 
 @en "Destroy"
 @fa "نابودسازی"
-pub func Destroy(id: str): _store_delete(id) end
+pub func Destroy(id: str): _active().Delete(id) end
 
 @en "StoreValue"
 @fa "ذخیره مقدار"
 pub func StoreValue(id: str, key: str, value: str): bool:
+    st := _active()
     _ensure_mu()
-    sync.Lock(_mu)
-    found := _sessions.Has(id)
-    if found:
-        mut s := _sessions.Get(id)
-        s.data.items.Put(key, value)
-        _sessions.Put(id, s)
+    sync.Lock(_rmw)
+    mut s := st.Load(id)
+    if s.id == "":
+        sync.Unlock(_rmw)
+        ret false
     end
-    sync.Unlock(_mu)
-    ret found
+    s.data.items.Put(key, value)
+    st.Save(s)
+    sync.Unlock(_rmw)
+    s.data.items.Free()
+    ret true
 end
 
 @en "Value"
@@ -273,6 +509,14 @@ end
 @en "ClearValues"
 @fa "پاک کردن مقادیر"
 pub func ClearValues(s &: Session):
+    s.data.items.Free()
+    s.data = SessionData {}
+end
+
+@en "Free"
+@fa "آزادکردن"
+pub func Free(s &: Session):
+    s.data.items.Free()
     s.data = SessionData {}
 end
 
@@ -330,4 +574,46 @@ pub func CSRFVerify(s: Session, token: str): bool:
     want := Value(s, _csrf_key)
     if want.Len() == 0: ret false end
     ret crypto.SecretEquals(want, token)
+end
+
+@en "SqlStoreSchema"
+@fa "طرح انبار اس کیو ال"
+pub func SqlStoreSchema(table: str): str:
+    ret "CREATE TABLE IF NOT EXISTS " + table +
+        " (id VARCHAR(64) PRIMARY KEY, data TEXT NOT NULL, created_at BIGINT NOT NULL, last_seen BIGINT NOT NULL, max_age INTEGER NOT NULL)"
+end
+
+@en "NewSqlStore"
+@fa "انبار اس کیو ال جدید"
+pub func NewSqlStore(conn: dyn db.Connection, table: str): SqlStore:
+    ret SqlStore { conn = conn, table = table, lock = sync.NewMutex() }
+end
+
+@en "StartLazy"
+@fa "شروع تنبل"
+pub func StartLazy(h: i64): Session:
+    sid := http.CookieValue(h, _cookie_name)
+    mut ok := false
+    mut s := Session {}
+    if sid.Len() > 0:
+        s = Get(sid, ok)
+    end
+    if ok:
+        http.SetCookie(h, _cookie_for(s.id))
+        ret s
+    end
+    now := time.Now()
+    ret Session {
+        id = _gen_id(),
+        created_at = now,
+        last_seen = now,
+        max_age = _max_age
+    }
+end
+
+@en "Commit"
+@fa "ثبت نشست"
+pub func Commit(h: i64, s: Session):
+    Save(s)
+    http.SetCookie(h, _cookie_for(s.id))
 end

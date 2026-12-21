@@ -14,13 +14,17 @@ single `page:` file next to a `salam.toml`.
 | [bluetooth](bluetooth/main.salam)     | Bluetooth state, scanning for Low Energy devices, paired devices                               | Bluetooth, and location on Android 11 and older |
 | [recorder](recorder/main.salam)       | microphone level meter, recording a wav file, playing it back, loopback with echo cancellation | microphone, audio settings                      |
 | [camera](camera/main.salam)           | live camera frames: back and front camera, frame size and rate, torch                          | camera                                          |
+| [midi](midi/main.salam)               | MIDI devices: list of ports, received messages, playing a note                                 | none                                            |
 | [player](player/main.salam)           | a video in the page: play, pause, jump to the start, sound on and off, time, error message     | none                                            |
+| [music](music/main.salam)             | audio that goes on with the screen locked, lock screen and headset buttons                     | foreground service, wake lock                   |
 | [gamepad](gamepad/main.salam)         | controllers: list, buttons, sticks, triggers and rumble                                        | vibrate                                         |
 | [scan](scan/main.salam)               | live camera picture, reads a QR code or a barcode in it and shows the text                     | camera                                          |
 | [documents](documents/main.salam)     | picking PDFs and pictures, editing a picture, saving to the gallery or as a file               | storage, only on Android 9 and older            |
 | [share](share/main.salam)             | receiving text, links and pictures from the share sheet, shortcuts of the app icon             | none                                            |
 | [nfc](nfc/main.salam)                 | reading the links and texts of an NFC tag and writing one                                      | NFC, given without a question                   |
 | [keystore](keystore/main.salam)       | a signing key in secure hardware: make, sign, delete, and where it is kept                     | biometric                                       |
+| [transfer](transfer/main.salam)       | a download or upload that goes on in the background and after the app is closed, with cancel   | none                                            |
+| [login](login/main.salam)             | a sign-in form that password managers can fill, and a code field for the code from an SMS      | none                                            |
 
 ## Run one
 
@@ -75,6 +79,8 @@ salam build --platform=web main.salam --output=index.html
 | documents   | Picks files and saves by download. Editing a picked picture and the gallery are only there on a phone.           |
 | nfc         | Works in Chrome on Android. Elsewhere it shows "This device has no NFC."                                         |
 | keystore    | Makes software keys, kept in the browser. "Make a key in hardware" says that there is no such hardware.          |
+| transfer    | Builds, and says that this system does not keep downloads or uploads going in the background.                    |
+| login       | Works as on a phone. The HTML `autocomplete` attribute is set, so the browser can fill the fields.               |
 | vault       | Does not build. A page has no keychain and no fingerprint prompt of its own.                                     |
 | contacts    | Does not build. A page cannot read the contact list.                                                             |
 | bluetooth   | Does not build. A page cannot scan for Bluetooth devices.                                                        |

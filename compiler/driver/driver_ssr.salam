@@ -30,11 +30,15 @@ include i18 "../i18n.salam"
 include lp "../langpack.salam"
 include co "../sal_core.salam"
 include sm "../semantic/semantic.salam"
+include pm "../pkgmgr/pkgmgr.salam"
 
 func ssr_self(): str:
     mut exe := ""
     if not sm.ExePath(exe):
         exe = "salam"
+    end
+    if str.IndexOf(exe, "/") >= 0:
+        ret abs_of(exe)
     end
     ret exe
 end
@@ -119,6 +123,121 @@ func ssr_scan_assets(dir: str, sig &: i64, depth: int):
             end
         end
     end
+end
+
+func ssr_pub_scan(dir: str, rel: str, rels &: Vector<str>, stats &: Vector<str>, depth: int):
+    if depth > 8 or not os.IsDir(dir):
+        ret
+    end
+    entries := os.ListDir(dir)
+    defer entries.Free()
+    each name in entries:
+        full := join_path2(dir, name)
+        at := str.Len(rel) == 0 ? str.Clone(name) : rel + "/" + name
+        if os.IsDir(full):
+            ssr_pub_scan(full, at, rels, stats, depth + 1)
+        else:
+            mut size := 0 as i64
+            mut mt := 0 as i64
+            if http.FileStat(full, size, mt):
+                rels.Push(at)
+                stats.Push(co.I64Toa(size) + ":" + co.I64Toa(mt))
+            end
+        end
+    end
+end
+
+func ssr_pub_derived(rel: str): bool:
+    ret str.Equals(rel, "_headers") or str.Equals(rel, k_ssr_shell) or str.Equals(rel, "sw.js") or
+        str.Equals(rel, "manifest.webmanifest") or str.Equals(rel, "sitemap.xml") or
+        str.Equals(rel, "robots.txt")
+end
+
+func ssr_pub_size(stat: str): str:
+    at := str.IndexOf(stat, ":")
+    if at < 0:
+        ret str.Clone(stat)
+    end
+    ret str.Substr(stat, 0, at)
+end
+
+func ssr_pub_index(rels: Vector<str>, stats: Vector<str>): HashMap<str, str>:
+    mut m := HashMap {} as HashMap<str, str>
+    repeat rels.Len() in i:
+        m.Put(rels.Get(i), stats.Get(i))
+    end
+    ret m
+end
+
+func ssr_pub_same_size(target: str, stat: str): bool:
+    if not os.Exists(target) or os.IsDir(target):
+        ret false
+    end
+    ret co.I64Toa(os.FileSize(target)) == ssr_pub_size(stat)
+end
+
+func ssr_pub_sync(
+    pub_dir: str,
+    assets: str,
+    old_rels: Vector<str>,
+    old_stats: Vector<str>,
+    new_rels: Vector<str>,
+    new_stats: Vector<str>
+): bool:
+    oldm := ssr_pub_index(old_rels, old_stats)
+    newm := ssr_pub_index(new_rels, new_stats)
+    repeat new_rels.Len() in i:
+        rel := new_rels.Get(i)
+        target := join_path2(pub_dir, rel)
+        if oldm.Has(rel):
+            if oldm.Get(rel) == new_stats.Get(i):
+                continue
+            end
+            if ssr_pub_derived(rel) or not ssr_pub_same_size(target, oldm.Get(rel)):
+                ret false
+            end
+        else:
+            if ssr_pub_derived(rel) or os.Exists(target):
+                ret false
+            end
+        end
+    end
+    repeat old_rels.Len() in j:
+        rel := old_rels.Get(j)
+        if newm.Has(rel):
+            continue
+        end
+        target := join_path2(pub_dir, rel)
+        if ssr_pub_derived(rel) or not ssr_pub_same_size(target, old_stats.Get(j)):
+            ret false
+        end
+    end
+    repeat new_rels.Len() in i:
+        rel := new_rels.Get(i)
+        if oldm.Has(rel) and oldm.Get(rel) == new_stats.Get(i):
+            continue
+        end
+        target := join_path2(pub_dir, rel)
+        if os.MkdirAll(dir_of(target)) != 0:
+            ret false
+        end
+        part := target + ".salam-part"
+        copied := os.Copy(join_path2(assets, rel), part) == 0 and fs.Rename(part, target) == 0
+        if not copied:
+            _rp := os.Remove(part)
+        end
+        mem.Free(part as void*)
+        if not copied:
+            ret false
+        end
+    end
+    repeat old_rels.Len() in j:
+        rel := old_rels.Get(j)
+        if not newm.Has(rel):
+            _rm := os.Remove(join_path2(pub_dir, rel))
+        end
+    end
+    ret true
 end
 
 func ssr_render_build(entry: str, out: str, lang: str, fwd: str): bool:
@@ -295,6 +414,26 @@ func ssr_swap(out: str, stage: str): bool:
     ret true
 end
 
+func ssr_project_headers(root: str, pub_dir: str):
+    file := join_path2(pub_dir, "_headers")
+    mut have := ""
+    if os.Exists(file) and not os.IsDir(file):
+        have = io.ReadFile(file)
+    end
+    mut lines := Vector {} as Vector<str>
+    if not pm.ReadWebHeaders(root, have, lines):
+        ret
+    end
+    mut text := have
+    if text.Len() > 0 and not str.EndsWith(text, "\n"):
+        text += "\n"
+    end
+    each line in lines:
+        text += line + "\n"
+    end
+    _w := os.WriteFile(file, text)
+end
+
 func ssr_build_stage(opt &: Dr, lgr: lg.Logger, entry: str, root: str, out: str): int:
     assets := join_path2(root, "public")
     pub_dir := join_path2(out, "public")
@@ -311,6 +450,7 @@ func ssr_build_stage(opt &: Dr, lgr: lg.Logger, entry: str, root: str, out: str)
     if os.IsDir(assets):
         _cp := os.CopyTree(assets, pub_dir)
     end
+    ssr_project_headers(root, pub_dir)
     cwd0 := os.Cwd()
     if os.Chdir(pub_dir) != 0:
         ret 2
@@ -477,9 +617,14 @@ pub func ServeRender(opt &: Dr): int:
     fwd := ssr_forward(opt)
     mut slot := 0
     mut out := join_path2(work, "a")
+    assets_dir := join_path2(root, "public")
     mut sig := 0 as i64
     dev_scan(root, sig, 0)
-    ssr_scan_assets(join_path2(root, "public"), sig, 0)
+    mut pub_rels := Vector {} as Vector<str>
+    mut pub_stats := Vector {} as Vector<str>
+    ssr_pub_scan(assets_dir, "", pub_rels, pub_stats, 0)
+    mut pub_sig := 0 as i64
+    ssr_scan_assets(assets_dir, pub_sig, 0)
     if not ssr_render_build(entry, out, lang, fwd):
         io.EPrintln("salam: the first build failed")
         _rm := os.RemoveAll(work)
@@ -516,11 +661,27 @@ pub func ServeRender(opt &: Dr): int:
         end
         mut now := 0 as i64
         dev_scan(root, now, 0)
-        ssr_scan_assets(join_path2(root, "public"), now, 0)
-        if now == sig:
+        mut now_rels := Vector {} as Vector<str>
+        mut now_stats := Vector {} as Vector<str>
+        ssr_pub_scan(assets_dir, "", now_rels, now_stats, 0)
+        mut now_pub := 0 as i64
+        ssr_scan_assets(assets_dir, now_pub, 0)
+        if now == sig and now_pub == pub_sig:
             continue
         end
+        if now == sig:
+            pub_sig = now_pub
+            if ssr_pub_sync(
+                join_path2(out, "public"), assets_dir, pub_rels, pub_stats, now_rels, now_stats
+            ):
+                pub_rels = now_rels
+                pub_stats = now_stats
+                io.EPrintln("salam: updated public/ files without a rebuild")
+                continue
+            end
+        end
         sig = now
+        pub_sig = now_pub
         next := join_path2(work, slot == 0 ? "b" : "a")
         if not ssr_render_build(entry, next, lang, fwd):
             _w1 := io.WriteFile(hmr_err, ssr_error_text(next))
@@ -535,6 +696,8 @@ pub func ServeRender(opt &: Dr): int:
         if ssr_wait_listening(fresh, host, port):
             child = fresh
             out = next
+            pub_rels = now_rels
+            pub_stats = now_stats
             slot = slot == 0 ? 1 : 0
             io.EPrintln("salam: rebuilt " + entry)
         else:

@@ -30,6 +30,40 @@ static int surf_h;
 static double surf_density = 1.0;
 static char cur_text[SALAM_HOST_TCAP];
 
+static void post_ev(const Ev *ev)
+{
+    double kind = ev->v[0];
+    double a = ev->v[1];
+    pthread_mutex_lock(&mu);
+    int n = (qt + 1) % QCAP;
+    if (n == qh) {
+        if (kind == SALAM_EV_DEVICE && a >= 0 && a < LATE_KINDS && !late[(int)a]) {
+            late[(int)a] = 1;
+            late_count++;
+        }
+        pthread_mutex_unlock(&mu);
+        return;
+    }
+    /* A newer move of the same pointer replaces one the app has not read yet.
+     * Pen samples (flags in v[6]) are kept apart, because each one carries
+     * its own pressure and tilt, unless the queue is three quarters full. */
+    int used = (qt - qh + QCAP) % QCAP;
+    int join = ev->v[6] == 0 || used >= QCAP * 3 / 4;
+    if (kind == SALAM_EV_POINTER && (a == 2 || a == 3) && qh != qt && join) {
+        Ev *last = &q[(qt + QCAP - 1) % QCAP];
+        if (last->v[0] == SALAM_EV_POINTER && last->v[1] == a && last->v[2] == ev->v[2] && last->v[6] == ev->v[6]) {
+            *last = *ev;
+            pthread_cond_signal(&cv);
+            pthread_mutex_unlock(&mu);
+            return;
+        }
+    }
+    q[qt] = *ev;
+    qt = n;
+    pthread_cond_signal(&cv);
+    pthread_mutex_unlock(&mu);
+}
+
 void salam_host_post(double kind, double a, double b, double c, double d, double e, const char *text)
 {
     Ev ev;
@@ -43,29 +77,28 @@ void salam_host_post(double kind, double a, double b, double c, double d, double
     if (text != NULL) {
         strncpy(ev.text, text, SALAM_HOST_TCAP - 1);
     }
-    pthread_mutex_lock(&mu);
-    int n = (qt + 1) % QCAP;
-    if (n == qh) {
-        if (kind == SALAM_EV_DEVICE && a >= 0 && a < LATE_KINDS && !late[(int)a]) {
-            late[(int)a] = 1;
-            late_count++;
-        }
-        pthread_mutex_unlock(&mu);
-        return;
-    }
-    if (kind == SALAM_EV_POINTER && a == 2 && qh != qt) {
-        Ev *last = &q[(qt + QCAP - 1) % QCAP];
-        if (last->v[0] == SALAM_EV_POINTER && last->v[1] == 2 && last->v[2] == b) {
-            *last = ev;
-            pthread_cond_signal(&cv);
-            pthread_mutex_unlock(&mu);
-            return;
-        }
-    }
-    q[qt] = ev;
-    qt = n;
-    pthread_cond_signal(&cv);
-    pthread_mutex_unlock(&mu);
+    post_ev(&ev);
+}
+
+/* A stylus sample. action: 0 down, 1 up, 2 move, 3 hover move, 4 out of
+ * range, 5 came into range. flags: 1 pen, 2 eraser end. pressure is 0 to 1,
+ * tilt_x and tilt_y are degrees from -90 to 90 and twist is degrees from 0
+ * to 359, as in web pointer events. */
+void salam_host_post_pen(double action, double id, double x, double y, double flags, double pressure, double tilt_x, double tilt_y, double twist)
+{
+    Ev ev;
+    memset(&ev, 0, sizeof ev);
+    ev.v[0] = SALAM_EV_POINTER;
+    ev.v[1] = action;
+    ev.v[2] = id;
+    ev.v[3] = x;
+    ev.v[4] = y;
+    ev.v[6] = flags;
+    ev.v[7] = pressure;
+    ev.v[8] = tilt_x;
+    ev.v[9] = tilt_y;
+    ev.v[10] = twist;
+    post_ev(&ev);
 }
 
 void salam_host_set_surface(int w, int h, double density)

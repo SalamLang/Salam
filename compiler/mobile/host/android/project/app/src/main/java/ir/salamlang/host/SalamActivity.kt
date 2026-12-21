@@ -227,7 +227,7 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        intent.data?.let { Host.nativeUrl(1, it.toString()) }
+        intent.data?.let { if (!AuthSession.link(it)) Host.nativeUrl(1, it.toString()) }
         Launcher.onIntent(this, intent)
     }
 
@@ -277,6 +277,7 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onPause() {
         Host.resumed = false
+        AuthSession.paused()
         super.onPause()
         if (Host.gamepads) Gamepads.release()
         Host.nativeLifecycle(0)
@@ -284,6 +285,7 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onResume() {
         Host.resumed = true
+        AuthSession.resumed()
         super.onResume()
         Host.nativeLifecycle(1)
     }

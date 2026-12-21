@@ -1,0 +1,235 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package semantic
+
+import str
+
+include at "../ast.salam"
+include tok "../token.salam"
+
+const AO_FLAG := "__api_own"
+
+func ao_container(a &: at.Ast, e: int): bool:
+    ret e != 0 and ow_is_container(at.At(a, e).type_str)
+end
+
+func ao_struct_ok(s &: Sema, a &: at.Ast, t: int): bool:
+    if t < 0:
+        ret false
+    end
+    u := type_undistinct(s, t)
+    if ty_at(s, u).kind != TY_STRUCT:
+        ret false
+    end
+    sym := ty_at(s, u).decl
+    if sym == 0 or sym_at(s, sym).members == 0:
+        ret false
+    end
+    mems := scope_at(s, sym_at(s, sym).members).symbols
+    mut lists := 0
+    repeat mems.Len() in i:
+        fv := sym_at(s, mems.Get(i))
+        if fv.kind != SYM_FIELD or not ow_is_container(type_to_string(s, fv.ty)):
+            continue
+        end
+        lists++
+        dflt := fv.decl == 0 ? 0 : at.At(a, fv.decl).a
+        if dflt != 0 and not sf_empty_lit(a, dflt):
+            ret false
+        end
+    end
+    ret lists > 0
+end
+
+func ao_cf_callee(s &: Sema, a &: at.Ast, call: int): bool:
+    if call == 0 or at.KindOf(a, call) != at.AST_CALL or sf_server_call(s, a, call):
+        ret false
+    end
+    fi := su_fn_idx(s, su_call_decl(s, call))
+    if fi < 0 or fi >= s.sum_cfresh.Len() or pkg_in_stdlib(s.own_file.Get(fi)):
+        ret false
+    end
+    ret s.sum_cfresh.Get(fi)
+end
+
+func ao_cf_lit(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int, depth: int
+): bool:
+    if not ao_struct_ok(s, a, at.At(a, e).sema_type):
+        ret false
+    end
+    repeat at.ChildCount(a, e) in i:
+        f := at.Child(a, e, i)
+        if f == 0 or at.KindOf(a, f) != at.AST_FIELD_INIT:
+            continue
+        end
+        v := at.At(a, f).a
+        if ao_container(a, v) and not su_fresh_expr(s, a, pm, body, v, depth + 1):
+            ret false
+        end
+    end
+    ret true
+end
+
+func ao_assign_ok(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, m: int, depth: int
+): bool:
+    p := su_parent(pm, m)
+    if p == 0 or at.KindOf(a, p) != at.AST_ASSIGN or at.At(a, p).a != m:
+        ret true
+    end
+    ret at.At(a, p).op == tok.TK_ASSIGN and su_fresh_expr(s, a, pm, body, at.At(a, p).b, depth + 1)
+end
+
+func ao_cf_local(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str, depth: int
+): bool:
+    if depth > 8 or str.Len(name) == 0:
+        ret false
+    end
+    init := su_local_init(a, body, name)
+    if init == 0 or not ao_cf_expr(s, a, pm, body, init, depth + 1):
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut ok := refs.Len() > 0
+    repeat refs.Len() in j:
+        r := refs.Get(j)
+        if su_in_lambda(a, pm, r):
+            ok = false
+            break
+        end
+        up := su_parent(pm, r)
+        if up != 0 and at.KindOf(a, up) == at.AST_ASSIGN and at.At(a, up).a == r:
+            ok = false
+            break
+        end
+        mut c := su_classify(s, a, pm, r)
+        if c == SU_KEEP and (su_payload_dir(a, pm, r) or su_ok_payload(a, pm, r)):
+            c = SU_RET
+        end
+        if c != SU_READ and c != SU_GROW and c != SU_RET:
+            ok = false
+            break
+        end
+        if up != 0 and at.KindOf(a, up) == at.AST_MEMBER and at.At(a, up).a == r and
+            ao_container(a, up):
+            mc := su_classify(s, a, pm, up)
+            if (mc != SU_READ and mc != SU_GROW) or not ao_assign_ok(s, a, pm, body, up, depth):
+                ok = false
+                break
+            end
+        end
+    end
+    refs.Free()
+    ret ok
+end
+
+func ao_cf_expr(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int, depth: int
+): bool:
+    if e == 0 or depth > 8:
+        ret false
+    end
+    if ao_container(a, e):
+        ret su_fresh_expr(s, a, pm, body, e, depth) or ao_cf_chain(s, a, body, e)
+    end
+    k := at.KindOf(a, e)
+    if k == at.AST_CAST:
+        ret ao_cf_expr(s, a, pm, body, at.At(a, e).a, depth + 1)
+    end
+    if k == at.AST_STRUCT_LIT:
+        ret ao_cf_lit(s, a, pm, body, e, depth)
+    end
+    if k == at.AST_CALL:
+        ret ao_cf_callee(s, a, e)
+    end
+    if k == at.AST_MATCH:
+        ret ao_cf_callee(s, a, su_unwrap_call(a, body, e))
+    end
+    if k == at.AST_IDENTIFIER:
+        ret ao_cf_local(s, a, pm, body, at.At(a, e).name, depth + 1)
+    end
+    ret false
+end
+
+func ao_cf_chain(s &: Sema, a &: at.Ast, body: int, e: int): bool:
+    if at.KindOf(a, e) == at.AST_MATCH:
+        ret ao_cf_callee(s, a, su_unwrap_call(a, body, e))
+    end
+    ret at.KindOf(a, e) == at.AST_CALL and ao_cf_callee(s, a, e)
+end
+
+func ao_cf_fn(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: int): bool:
+    if body == 0 or at.At(a, fnid).is_extern:
+        ret false
+    end
+    throws := at.At(a, fnid).is_throws
+    mut rets := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_RETURN, rets)
+    mut ok := false
+    mut bad := false
+    repeat rets.Len() in q:
+        r := rets.Get(q)
+        if at.At(a, r).is_throws:
+            continue
+        end
+        mut e := at.At(a, r).a
+        if throws:
+            v := su_ret_payload(a, e)
+            if v == 0 and su_in_value_match(a, pm, r):
+                continue
+            end
+            e = v
+        end
+        if e == 0 or not ao_cf_expr(s, a, pm, body, e, 0):
+            bad = true
+            break
+        end
+        ok = true
+    end
+    rets.Free()
+    ret ok and not bad
+end
+
+func ao_set_true(a &: at.Ast, lit: int):
+    mut v := at.Get(a, lit)
+    v.op = tok.TK_KW_TRUE
+    v.value_kind = tok.TV_BOOL
+    v.value_bool = true
+    v.value_int = 1 as u64
+    at.Put(a, lit, v)
+end
+
+func ao_flip(s &: Sema, a &: at.Ast, first: int):
+    repeat s.own_fns.Len() - first in k:
+        fnid := s.own_fns.Get(first + k)
+        if not str.StartsWith(at.At(a, fnid).name, "__api_w_"):
+            continue
+        end
+        body := at.At(a, fnid).a
+        flag := su_local_init(a, body, AO_FLAG)
+        init := su_local_init(a, body, "r")
+        if flag == 0 or init == 0 or at.KindOf(a, flag) != at.AST_LITERAL:
+            continue
+        end
+        mut call := init
+        if at.KindOf(a, init) == at.AST_MATCH:
+            call = su_unwrap_call(a, body, init)
+        end
+        if ao_cf_callee(s, a, call):
+            ao_set_true(a, flag)
+        end
+    end
+end

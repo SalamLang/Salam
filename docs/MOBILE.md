@@ -471,8 +471,12 @@ function appears under a neighbour. On iOS SIGTERM flushes the output and exits.
   correction, secure entry and content type. `inputmode = none` shows no
   keyboard. Enter in a single line input runs the hint: `next` and `previous`
   move the focus, `done` closes the keyboard, anything else submits the form.
-  A textarea keeps Enter for a new line. `autocomplete` values only change the
-  iOS content type; on Android a `password` one uses the password keyboard.
+  A textarea keeps Enter for a new line. `autocomplete` sets the iOS content
+  type. On Android 8 and newer it also gives the focused input an Autofill
+  hint (one input at a time); `password` and `new-password` are only offered
+  on a `type = "password"` input with no `inputmode`. `one-time-code` lets the keyboard offer a
+  code from an SMS where the phone supports it, with no permission. Android
+  shows no "save password" prompt yet.
 - The focused input scrolls into view above the keyboard, also when it sits
   near the bottom, in a textarea (the caret line follows while you type new
   lines) or inside nested scrollers. A tap on something that is not an input

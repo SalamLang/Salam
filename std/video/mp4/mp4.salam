@@ -1,0 +1,838 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+@en "mp4"
+@fa "ام‌پی‌فور"
+package mp4
+
+import compress
+import io
+import mem
+
+extern:
+    func fwrite(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
+    func fflush(stream: void*): int
+    func salam_open(path: str, mode: str): File*
+end
+
+const _MAX_DIMENSION := 16383
+const _MAX_SAMPLE := 0x4000000
+const _MAX_TIME := 4000000000 as i64
+const _VIDEO_SCALE := 90000
+const _GAP_MS := 60
+
+@en "Settings"
+@fa "تنظیمات‌ام‌پی‌فور"
+pub struct Settings:
+    @en "width"
+    @fa "پهنا"
+    pub width: int = 0
+    @en "height"
+    @fa "بلندی"
+    pub height: int = 0
+    @en "rotation"
+    @fa "چرخش"
+    pub rotation: int = 0
+    @en "audio_channels"
+    @fa "کانال صدا"
+    pub audio_channels: int = 0
+    @en "aac"
+    @fa "صدای ای‌ای‌سی"
+    pub aac: bool = false
+    @en "audio_rate"
+    @fa "نرخ صدا"
+    pub audio_rate: int = 48000
+    @en "audio_delay"
+    @fa "تأخیر صدا"
+    pub audio_delay: int = -1
+end
+
+struct _Track:
+    pub sizes: Vector<int> = Vector {}
+    pub times: Vector<i64> = Vector {}
+    pub syncs: Vector<int> = Vector {}
+    pub offsets: Vector<i64> = Vector {}
+    pub counts: Vector<int> = Vector {}
+    pub start_ms: i64 = -1
+    pub last_ms: i64 = -1
+    pub ticks: i64 = 0
+end
+
+struct _State:
+    pub out: compress.ByteBuf = compress.ByteBuf {}
+    pub sps: compress.ByteBuf = compress.ByteBuf {}
+    pub pps: compress.ByteBuf = compress.ByteBuf {}
+    pub sps_count: int = 0
+    pub pps_count: int = 0
+    pub settings: Settings = Settings {}
+    pub video: _Track = _Track {}
+    pub audio: _Track = _Track {}
+    pub file: File* = null
+    pub open: bool = false
+    pub failed: bool = false
+    pub last_track: int = 0
+    pub written: i64 = 0
+    pub mdat_at: i64 = 0
+end
+
+@en "Writer"
+@fa "نویسنده‌ام‌پی‌فور"
+pub struct Writer:
+    @en "state"
+    @fa "وضعیت"
+    pub state: _State = _State {}
+
+    @en "Ready"
+    @fa "آماده است"
+    pub func Ready(): bool:
+        ret this.state.open and not this.state.failed
+    end
+
+    @en "Video"
+    @fa "افزودن تصویر"
+    pub func Video(data: u8*, size: int, time_ms: i64, key: bool): bool:
+        ret _video(this.state, data, size, time_ms, key)
+    end
+
+    @en "Audio"
+    @fa "افزودن صدا"
+    pub func Audio(data: u8*, size: int, time_ms: i64): bool:
+        ret _audio(this.state, data, size, time_ms)
+    end
+
+    @en "Close"
+    @fa "بستن"
+    pub func Close(): bool:
+        ret _finish(this.state)
+    end
+
+    @en "Data"
+    @fa "داده"
+    pub func Data(): u8*:
+        ret this.state.out.data as u8*
+    end
+
+    @en "Size"
+    @fa "اندازه"
+    pub func Size(): int:
+        ret this.state.out.len
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        _done := _finish(this.state)
+        compress.BufFree(this.state.out)
+        compress.BufFree(this.state.sps)
+        compress.BufFree(this.state.pps)
+        _free_track(this.state.video)
+        _free_track(this.state.audio)
+    end
+end
+
+func _free_track(t &: _Track):
+    t.sizes.Free()
+    t.sizes = Vector {} as Vector<int>
+    t.times.Free()
+    t.times = Vector {} as Vector<i64>
+    t.syncs.Free()
+    t.syncs = Vector {} as Vector<int>
+    t.offsets.Free()
+    t.offsets = Vector {} as Vector<i64>
+    t.counts.Free()
+    t.counts = Vector {} as Vector<int>
+end
+
+func _be(b &: compress.ByteBuf, v: i64, count: int):
+    repeat count in i:
+        compress.BufPush(b, ((v >> ((count - 1 - i) * 8) as i64) & 255) as int)
+    end
+end
+
+func _zeros(b &: compress.ByteBuf, count: int):
+    repeat count:
+        compress.BufPush(b, 0)
+    end
+end
+
+func _tag(b &: compress.ByteBuf, s: str):
+    compress.BufPushBytes(b, s as void*, s.Len())
+end
+
+func _box(b &: compress.ByteBuf, kind: str): int:
+    at := b.len
+    _zeros(b, 4)
+    _tag(b, kind)
+    ret at
+end
+
+func _full(b &: compress.ByteBuf, kind: str, version: int, flags: int): int:
+    at := _box(b, kind)
+    compress.BufPush(b, version)
+    _be(b, flags as i64, 3)
+    ret at
+end
+
+func _end(b &: compress.ByteBuf, at: int):
+    p := b.data as u8*
+    n := b.len - at
+    repeat 4 in i:
+        p[at + i] = ((n >> ((3 - i) * 8)) & 255) as u8
+    end
+end
+
+func _at(s &: _State): i64:
+    ret s.written + s.out.len as i64
+end
+
+func _flush(s &: _State):
+    if s.file == null or s.out.len == 0:
+        ret
+    end
+    n := s.out.len as u64
+    if fwrite(s.out.data, 1 as u64, n, s.file as void*) != n:
+        s.failed = true
+    end
+    s.written += s.out.len as i64
+    compress.BufReset(s.out)
+end
+
+func _patch(s &: _State, at: i64, part: compress.ByteBuf):
+    if s.file == null:
+        mem.Copy(((s.out.data as u8*) as i64 + at) as void*, part.data, part.len as u64)
+        ret
+    end
+    if io.Seek(s.file, at, 0) != 0:
+        s.failed = true
+        ret
+    end
+    n := part.len as u64
+    if fwrite(part.data, 1 as u64, n, s.file as void*) != n:
+        s.failed = true
+    end
+end
+
+func _next_start(p: u8*, size: int, from: int): int:
+    mut i := from
+    until i + 2 < size:
+        if p[i + 2] as int > 1:
+            i += 3
+        else p[i] as int == 0 and p[i + 1] as int == 0 and p[i + 2] as int == 1:
+            ret i
+        else:
+            i++
+        end
+    end
+    ret size
+end
+
+func _nal_end(p: u8*, from: int, stop: int): int:
+    mut end_at := stop
+    until end_at > from and p[end_at - 1] as int == 0:
+        end_at--
+    end
+    ret end_at
+end
+
+func _known(sets: compress.ByteBuf, p: u8*, n: int): bool:
+    data := sets.data as u8*
+    mut at := 0
+    until at < sets.len:
+        len := (data[at] as int) * 256 + (data[at + 1] as int)
+        if len == n:
+            mut same := true
+            repeat n in i:
+                if data[at + 2 + i] != p[i]:
+                    same = false
+                    break
+                end
+            end
+            if same:
+                ret true
+            end
+        end
+        at += 2 + len
+    end
+    ret false
+end
+
+func _keep_set(sets &: compress.ByteBuf, count &: int, limit: int, p: u8*, n: int, fixed: bool): bool:
+    if n > 65535:
+        ret false
+    end
+    if _known(sets, p, n):
+        ret true
+    end
+    if fixed or count >= limit:
+        ret false
+    end
+    _be(sets, n as i64, 2)
+    compress.BufPushBytes(sets, p as void*, n)
+    count++
+    ret true
+end
+
+func _video(s &: _State, data: u8*, size: int, time_ms: i64, key: bool): bool:
+    if not s.open or s.failed or data == null or size <= 3 or size > _MAX_SAMPLE:
+        ret false
+    end
+    if s.settings.width == 0 or time_ms < 0 or time_ms > _MAX_TIME:
+        ret false
+    end
+    mut at := _next_start(data, size, 0)
+    if at > 1 or (at == 1 and data[0] as int != 0):
+        ret false
+    end
+    fixed := s.video.sizes.Len() > 0
+    mut sample := compress.NewByteBuf()
+    mut idr := false
+    mut fine := true
+    until at < size:
+        from := at + 3
+        next := _next_start(data, size, from)
+        n := _nal_end(data, from, next) - from
+        at = next
+        if n <= 0:
+            continue
+        end
+        nal := (data as i64 + from as i64) as u8*
+        kind := (nal[0] as int) & 31
+        if kind == 7:
+            fine = fine and n >= 4 and _keep_set(s.sps, s.sps_count, 31, nal, n, fixed)
+        else kind == 8:
+            fine = fine and _keep_set(s.pps, s.pps_count, 255, nal, n, fixed)
+        else kind < 9 or kind > 12:
+            if kind == 5:
+                idr = true
+            end
+            _be(sample, n as i64, 4)
+            compress.BufPushBytes(sample, nal as void*, n)
+        end
+    end
+    mut added := fine
+    if fine and sample.len > 0:
+        first := s.video.sizes.Len() == 0
+        sync := key or idr
+        if time_ms <= s.video.last_ms or (first and (not sync or s.sps_count == 0 or s.pps_count == 0)):
+            added = false
+        else:
+            if sync:
+                s.video.syncs.Push(s.video.sizes.Len() + 1)
+            end
+            _sample(s, s.video, 1, sample.data as u8*, sample.len, time_ms)
+            added = not s.failed
+        end
+    end
+    compress.BufFree(sample)
+    ret added
+end
+
+func _opus_samples(p: u8*, n: int): int:
+    toc := p[0] as int
+    config := toc >> 3
+    mut frame := 0
+    if config < 12:
+        frame = (config & 3) == 0 ? 480 : ((config & 3) == 1 ? 960 : ((config & 3) == 2 ? 1920 : 2880))
+    else config < 16:
+        frame = (config & 1) == 0 ? 480 : 960
+    else:
+        frame = 120 << (config & 3)
+    end
+    mut frames := 1
+    code := toc & 3
+    if code == 1 or code == 2:
+        frames = 2
+    else code == 3:
+        if n < 2:
+            ret 0
+        end
+        frames = (p[1] as int) & 63
+    end
+    total := frame * frames
+    ret total <= 5760 ? total : 0
+end
+
+func _audio(s &: _State, data: u8*, size: int, time_ms: i64): bool:
+    if not s.open or s.failed or data == null or size <= 0 or size > _MAX_SAMPLE:
+        ret false
+    end
+    if s.settings.audio_channels == 0 or time_ms < 0 or time_ms > _MAX_TIME or time_ms < s.audio.last_ms:
+        ret false
+    end
+    mut skip := 0
+    mut length := 1024
+    if s.settings.aac:
+        if size >= 7 and data[0] as int == 0xff and ((data[1] as int) & 0xf6) == 0xf0:
+            skip = ((data[1] as int) & 1) == 1 ? 7 : 9
+            if size <= skip:
+                ret false
+            end
+        end
+    else:
+        length = _opus_samples(data, size)
+        if length == 0:
+            ret false
+        end
+    end
+    rate := s.settings.audio_rate as i64
+    if s.audio.start_ms >= 0:
+        expected := s.audio.start_ms + s.audio.ticks * 1000 / rate
+        if time_ms - expected > _GAP_MS:
+            s.audio.ticks = (time_ms - s.audio.start_ms) * rate / 1000
+        end
+    end
+    tick := s.audio.ticks
+    _sample(s, s.audio, 2, (data as i64 + skip as i64) as u8*, size - skip, time_ms)
+    s.audio.times.Set(s.audio.times.Len() - 1, tick)
+    s.audio.ticks += length as i64
+    ret not s.failed
+end
+
+func _sample(s &: _State, t &: _Track, id: int, p: u8*, n: int, time_ms: i64):
+    if s.last_track != id:
+        t.offsets.Push(_at(s))
+        t.counts.Push(0)
+        s.last_track = id
+    end
+    last := t.counts.Len() - 1
+    t.counts.Set(last, t.counts.Get(last) + 1)
+    t.sizes.Push(n)
+    t.times.Push(time_ms)
+    if t.start_ms < 0:
+        t.start_ms = time_ms
+    end
+    t.last_ms = time_ms
+    compress.BufPushBytes(s.out, p as void*, n)
+    _flush(s)
+end
+
+func _duration(t: _Track, video: bool, i: int): i64:
+    n := t.sizes.Len()
+    if video:
+        if i + 1 < n:
+            ret (t.times.Get(i + 1) - t.times.Get(i)) * 90
+        end
+        ret n > 1 ? (t.times.Get(n - 1) - t.times.Get(n - 2)) * 90 : 3000 as i64
+    end
+    if i + 1 < n:
+        ret t.times.Get(i + 1) - t.times.Get(i)
+    end
+    ret t.ticks - t.times.Get(i)
+end
+
+func _total(t: _Track, video: bool): i64:
+    mut all := 0 as i64
+    repeat t.sizes.Len() in i:
+        all += _duration(t, video, i)
+    end
+    ret all
+end
+
+func _delay(settings: Settings): int:
+    if settings.audio_delay >= 0:
+        ret settings.audio_delay
+    end
+    ret settings.aac ? 1024 : 312
+end
+
+func _played_ms(s: _State, video: bool): i64:
+    if video:
+        ret _total(s.video, true) / 90
+    end
+    mut ticks := _total(s.audio, false) - _delay(s.settings) as i64
+    if ticks < 0:
+        ticks = 0
+    end
+    ret ticks * 1000 / s.settings.audio_rate as i64
+end
+
+func _matrix(b &: compress.ByteBuf, rotation: int):
+    one := 0x10000 as i64
+    mut a := one
+    mut c := 0 as i64
+    if rotation == 90:
+        a = 0
+        c = one
+    else rotation == 180:
+        a = 0 as i64 - one
+    else rotation == 270:
+        a = 0
+        c = 0 as i64 - one
+    end
+    _be(b, a, 4)
+    _be(b, c, 4)
+    _zeros(b, 4)
+    _be(b, 0 as i64 - c, 4)
+    _be(b, a, 4)
+    _zeros(b, 4)
+    _zeros(b, 8)
+    _be(b, 0x40000000, 4)
+end
+
+func _avc1(b &: compress.ByteBuf, s: _State):
+    entry := _box(b, "avc1")
+    _zeros(b, 6)
+    _be(b, 1, 2)
+    _zeros(b, 16)
+    _be(b, s.settings.width as i64, 2)
+    _be(b, s.settings.height as i64, 2)
+    _be(b, 0x480000, 4)
+    _be(b, 0x480000, 4)
+    _zeros(b, 4)
+    _be(b, 1, 2)
+    _zeros(b, 32)
+    _be(b, 24, 2)
+    _be(b, 0xffff, 2)
+    avcc := _box(b, "avcC")
+    sps := s.sps.data as u8*
+    compress.BufPush(b, 1)
+    compress.BufPush(b, sps[3] as int)
+    compress.BufPush(b, sps[4] as int)
+    compress.BufPush(b, sps[5] as int)
+    compress.BufPush(b, 0xff)
+    compress.BufPush(b, 0xe0 | s.sps_count)
+    compress.BufPushBytes(b, s.sps.data, s.sps.len)
+    compress.BufPush(b, s.pps_count)
+    compress.BufPushBytes(b, s.pps.data, s.pps.len)
+    if sps[3] as int == 100:
+        _be(b, 0xfdf8f800, 4)
+    end
+    _end(b, avcc)
+    _end(b, entry)
+end
+
+func _rate_index(rate: int): int:
+    switch rate:
+        96000: ret 0 end
+        88200: ret 1 end
+        64000: ret 2 end
+        48000: ret 3 end
+        44100: ret 4 end
+        32000: ret 5 end
+        24000: ret 6 end
+        22050: ret 7 end
+        16000: ret 8 end
+        12000: ret 9 end
+        11025: ret 10 end
+        8000: ret 11 end
+        7350: ret 12 end
+        else: ret -1 end
+    end
+    ret -1
+end
+
+func _audio_entry(b &: compress.ByteBuf, s: _State):
+    entry := _box(b, s.settings.aac ? "mp4a" : "Opus")
+    _zeros(b, 6)
+    _be(b, 1, 2)
+    _zeros(b, 8)
+    _be(b, s.settings.audio_channels as i64, 2)
+    _be(b, 16, 2)
+    _zeros(b, 4)
+    _be(b, (s.settings.audio_rate <= 65535 ? s.settings.audio_rate : 0) as i64, 2)
+    _zeros(b, 2)
+    if s.settings.aac:
+        esds := _full(b, "esds", 0, 0)
+        config := (2 << 11) | (_rate_index(s.settings.audio_rate) << 7) | (s.settings.audio_channels << 3)
+        compress.BufPush(b, 3)
+        compress.BufPush(b, 25)
+        _be(b, 2, 2)
+        compress.BufPush(b, 0)
+        compress.BufPush(b, 4)
+        compress.BufPush(b, 17)
+        compress.BufPush(b, 0x40)
+        compress.BufPush(b, 0x15)
+        _zeros(b, 11)
+        compress.BufPush(b, 5)
+        compress.BufPush(b, 2)
+        _be(b, config as i64, 2)
+        compress.BufPush(b, 6)
+        compress.BufPush(b, 1)
+        compress.BufPush(b, 2)
+        _end(b, esds)
+    else:
+        head := _box(b, "dOps")
+        compress.BufPush(b, 0)
+        compress.BufPush(b, s.settings.audio_channels)
+        _be(b, _delay(s.settings) as i64, 2)
+        _be(b, 48000, 4)
+        _zeros(b, 3)
+        _end(b, head)
+    end
+    _end(b, entry)
+end
+
+func _tables(b &: compress.ByteBuf, s: _State, t: _Track, video: bool):
+    stbl := _box(b, "stbl")
+    stsd := _full(b, "stsd", 0, 0)
+    _be(b, 1, 4)
+    if video:
+        _avc1(b, s)
+    else:
+        _audio_entry(b, s)
+    end
+    _end(b, stsd)
+
+    n := t.sizes.Len()
+    stts := _full(b, "stts", 0, 0)
+    entries_at := b.len
+    _zeros(b, 4)
+    mut entries := 0
+    mut run := 0
+    mut step := 0 as i64
+    repeat n in i:
+        d := _duration(t, video, i)
+        if run > 0 and d != step:
+            _be(b, run as i64, 4)
+            _be(b, step, 4)
+            entries++
+            run = 0
+        end
+        step = d
+        run++
+    end
+    _be(b, run as i64, 4)
+    _be(b, step, 4)
+    entries++
+    p := b.data as u8*
+    repeat 4 in i:
+        p[entries_at + i] = ((entries >> ((3 - i) * 8)) & 255) as u8
+    end
+    _end(b, stts)
+
+    if video:
+        stss := _full(b, "stss", 0, 0)
+        _be(b, t.syncs.Len() as i64, 4)
+        each sync in t.syncs:
+            _be(b, sync as i64, 4)
+        end
+        _end(b, stss)
+    end
+
+    stsc := _full(b, "stsc", 0, 0)
+    _be(b, t.counts.Len() as i64, 4)
+    each i, count in t.counts:
+        _be(b, i as i64 + 1, 4)
+        _be(b, count as i64, 4)
+        _be(b, 1, 4)
+    end
+    _end(b, stsc)
+
+    stsz := _full(b, "stsz", 0, 0)
+    _zeros(b, 4)
+    _be(b, n as i64, 4)
+    each size in t.sizes:
+        _be(b, size as i64, 4)
+    end
+    _end(b, stsz)
+
+    wide := t.offsets.Get(t.offsets.Len() - 1) > 0xffffffff as i64
+    stco := _full(b, wide ? "co64" : "stco", 0, 0)
+    _be(b, t.offsets.Len() as i64, 4)
+    each offset in t.offsets:
+        _be(b, offset, wide ? 8 : 4)
+    end
+    _end(b, stco)
+    _end(b, stbl)
+end
+
+func _track_box(b &: compress.ByteBuf, s: _State, t: _Track, id: int, video: bool, start: i64):
+    wait := t.start_ms - start
+    played := _played_ms(s, video)
+    scale := video ? _VIDEO_SCALE : s.settings.audio_rate
+
+    track := _box(b, "trak")
+    tkhd := _full(b, "tkhd", 1, 7)
+    _zeros(b, 16)
+    _be(b, id as i64, 4)
+    _zeros(b, 4)
+    _be(b, wait + played, 8)
+    _zeros(b, 12)
+    _be(b, (video ? 0 : 0x100) as i64, 2)
+    _zeros(b, 2)
+    _matrix(b, video ? s.settings.rotation : 0)
+    _be(b, (video ? s.settings.width : 0) as i64, 2)
+    _zeros(b, 2)
+    _be(b, (video ? s.settings.height : 0) as i64, 2)
+    _zeros(b, 2)
+    _end(b, tkhd)
+
+    edts := _box(b, "edts")
+    elst := _full(b, "elst", 1, 0)
+    _be(b, (wait > 0 ? 2 : 1) as i64, 4)
+    if wait > 0:
+        _be(b, wait, 8)
+        _be(b, -1 as i64, 8)
+        _be(b, 0x10000, 4)
+    end
+    _be(b, played, 8)
+    _be(b, (video ? 0 : _delay(s.settings)) as i64, 8)
+    _be(b, 0x10000, 4)
+    _end(b, elst)
+    _end(b, edts)
+
+    mdia := _box(b, "mdia")
+    mdhd := _full(b, "mdhd", 1, 0)
+    _zeros(b, 16)
+    _be(b, scale as i64, 4)
+    _be(b, _total(t, video), 8)
+    _be(b, 0x55c4, 2)
+    _zeros(b, 2)
+    _end(b, mdhd)
+    hdlr := _full(b, "hdlr", 0, 0)
+    _zeros(b, 4)
+    _tag(b, video ? "vide" : "soun")
+    _zeros(b, 12)
+    _tag(b, "Salam")
+    _zeros(b, 1)
+    _end(b, hdlr)
+
+    minf := _box(b, "minf")
+    if video:
+        vmhd := _full(b, "vmhd", 0, 1)
+        _zeros(b, 8)
+        _end(b, vmhd)
+    else:
+        smhd := _full(b, "smhd", 0, 0)
+        _zeros(b, 4)
+        _end(b, smhd)
+    end
+    dinf := _box(b, "dinf")
+    dref := _full(b, "dref", 0, 0)
+    _be(b, 1, 4)
+    url := _full(b, "url ", 0, 1)
+    _end(b, url)
+    _end(b, dref)
+    _end(b, dinf)
+    _tables(b, s, t, video)
+    _end(b, minf)
+    _end(b, mdia)
+    _end(b, track)
+end
+
+func _moov(b &: compress.ByteBuf, s: _State):
+    video := s.video.sizes.Len() > 0
+    audio := s.audio.sizes.Len() > 0
+    mut start := video ? s.video.start_ms : s.audio.start_ms
+    if audio and s.audio.start_ms < start:
+        start = s.audio.start_ms
+    end
+    mut length := 0 as i64
+    if video:
+        length = s.video.start_ms - start + _played_ms(s, true)
+    end
+    if audio:
+        heard := s.audio.start_ms - start + _played_ms(s, false)
+        if heard > length:
+            length = heard
+        end
+    end
+    moov := _box(b, "moov")
+    mvhd := _full(b, "mvhd", 1, 0)
+    _zeros(b, 16)
+    _be(b, 1000, 4)
+    _be(b, length, 8)
+    _be(b, 0x10000, 4)
+    _be(b, 0x100, 2)
+    _zeros(b, 10)
+    _matrix(b, 0)
+    _zeros(b, 24)
+    _be(b, 3, 4)
+    _end(b, mvhd)
+    if video:
+        _track_box(b, s, s.video, 1, true, start)
+    end
+    if audio:
+        _track_box(b, s, s.audio, 2, false, start)
+    end
+    _end(b, moov)
+end
+
+func _new(settings: Settings, file: File*): Writer:
+    mut w := Writer {}
+    video := settings.width != 0 or settings.height != 0
+    audio := settings.audio_channels != 0
+    turned := settings.rotation == 0 or settings.rotation == 90 or settings.rotation == 180 or settings.rotation == 270
+    fine := settings.width > 0 and settings.height > 0 and settings.width <= _MAX_DIMENSION and settings.height <= _MAX_DIMENSION and turned
+    mut heard := (settings.audio_channels == 1 or settings.audio_channels == 2) and settings.audio_delay <= 65535
+    if settings.aac:
+        heard = heard and _rate_index(settings.audio_rate) >= 0
+    else:
+        heard = heard and settings.audio_rate == 48000
+    end
+    if (video and not fine) or (audio and not heard) or not (video or audio):
+        ret w
+    end
+    w.state.settings = settings
+    w.state.file = file
+    w.state.open = true
+    ftyp := _box(w.state.out, "ftyp")
+    _tag(w.state.out, "isom")
+    _be(w.state.out, 0x200, 4)
+    _tag(w.state.out, "isomiso2avc1mp41")
+    _end(w.state.out, ftyp)
+    w.state.mdat_at = w.state.out.len as i64
+    _be(w.state.out, 1, 4)
+    _tag(w.state.out, "mdat")
+    _zeros(w.state.out, 8)
+    _flush(w.state)
+    ret w
+end
+
+func _finish(s &: _State): bool:
+    if not s.open:
+        ret false
+    end
+    s.open = false
+    mut size := compress.NewByteBuf()
+    _be(size, _at(s) - s.mdat_at, 8)
+    _patch(s, s.mdat_at + 8, size)
+    compress.BufFree(size)
+    empty := s.video.sizes.Len() == 0 and s.audio.sizes.Len() == 0
+    if s.file != null and io.Seek(s.file, 0, 2) != 0:
+        s.failed = true
+    end
+    if not empty:
+        _moov(s.out, s)
+        _flush(s)
+    end
+    if s.file != null:
+        if fflush(s.file as void*) != 0:
+            s.failed = true
+        end
+        io.Close(s.file)
+        s.file = null
+    end
+    ret not s.failed and not empty
+end
+
+@en "NewWriter"
+@fa "نویسنده تازه ام‌پی‌فور"
+pub func NewWriter(settings: Settings): Writer:
+    ret _new(settings, null)
+end
+
+@en "CreateFile"
+@fa "ساخت پرونده ام‌پی‌فور"
+pub func CreateFile(path: str, settings: Settings): Writer:
+    f := salam_open(path, "wb")
+    if f == null:
+        ret Writer {}
+    end
+    w := _new(settings, f)
+    if not w.state.open:
+        io.Close(f)
+    end
+    ret w
+end

@@ -222,9 +222,10 @@ Then
   `run` does not keep it, is E258 like growth of any other temporary that
   shares storage.
 
-A callback in a struct field is followed when the struct is a local without
-`mut`, built from a literal that gives the field a lambda, and is only used to
-read fields and to call them. Containers that such a lambda captures are not
+A callback in a struct field is followed when the struct is a local built from
+a literal that gives the field a lambda, and is only used to read fields, to
+call them and, for a `mut` struct, to assign other fields. Assigning the struct
+again or assigning the callback field ends this. Containers that such a lambda captures are not
 followed in either case.
 
 Growth is also followed when the lambda is known at the call but the function is
@@ -237,9 +238,16 @@ used. This only reports growth; it never turns a kept argument into a read. A
 temporary such as `grid.Get(0)` passed this way is E258 too, when every
 callback it reaches only reads and grows the row.
 
+The lambda of the handing call may also be a parameter of the calling function,
+as in `apply(f, row)` where `f` was passed in. That function must be private,
+not generic, not a method and not `throw`, only called directly, every call must
+pass a lambda or a name bound once to one for `f`, and `f` may only be called or
+passed by value to a declared function. The growth is reported when every one of
+those lambdas grows the row.
+
 Not covered: growth through any other function value (a parameter or a field
-outside these cases, a `mut` or reassigned variable, a lambda that reaches the
-call that hands it on as a parameter of the calling function) is not
+outside these cases, a `mut` or reassigned variable, a lambda handed on through
+two or more callers' parameters) is not
 summarized, because the callee is not known, so passing a row to one is treated
 as a read.
 
@@ -701,14 +709,16 @@ out = __io40
 The contract only holds when every call site follows it, so a function joins
 the class only when all of these are proven, and otherwise nothing changes:
 
-- it is a private function of user code, not a method, `throw`, server or
-  generic function, and its name appears nowhere except as the callee of calls
+- it is a private function of user code, not a method, server or generic
+  function (a `throw` function may be one: every exit leaves the variable with
+  a buffer the caller owns, the old one or the new one), and its name appears nowhere except as the callee of calls
   the compiler resolved (no `&name`, no function value, no generic body);
 - in the callee, the parameter is only read, assigned in a plain statement, or
   passed on to a function of the same class. Copying it to another name,
   storing or returning it, capturing it, or an `each`, `switch` or `match` over
   it turns the class off, and so does assigning another local to it;
-- each call is a statement of its own that names the argument once, outside
+- each call is a statement of its own (or the hidden statement that `try` makes
+  of a throwing call) that names the argument once, outside
   lambdas and `match` arms, and the argument is a managed `mut` local (see
   "Reassigned string locals") or the caller's own parameter of this class.
 

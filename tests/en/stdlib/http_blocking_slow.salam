@@ -1,0 +1,128 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import env
+import net.http
+import net.router
+import net.tcp
+import sync
+import tls
+
+mut port := 0
+mut plain_port := 0
+
+func size(h: i64):
+    http.Text(http.Ctx(h), "len=" + http.BodyLen(h))
+end
+
+func serve_tls():
+    mut r := router.NewRouter()
+    router.Post(r, "/size", size)
+    mut s := http.NewServer(port)
+    http.Use(s, r)
+    http.RunTLS(s, "tests/fixtures/ssl/server.crt", "tests/fixtures/ssl/server.key")
+end
+
+func dial(): tls.Conn:
+    mut cfg := tls.NewConfig("localhost")
+    cfg.insecure_skip_verify = true
+    ret tls.Dial("127.0.0.1", port, cfg)
+end
+
+func raw(c: tls.Conn): tcp.Conn:
+    ret tcp.ConnFromFd(tls.Fd(c))
+end
+
+func drain(t: tcp.Conn):
+    tcp.SetReadDeadline(t, 300)
+    mut part := tcp.Read(t, 4096)
+    until part.Len() > 0:
+        part = tcp.Read(t, 4096)
+    end
+    tcp.SetReadDeadline(t, 10)
+end
+
+func in_range(ms: i64, low: int, high: int): bool:
+    ret ms >= (low as i64) and ms < (high as i64)
+end
+
+func main:
+    env.Set("SALAM_HTTP_EVENTS", "0")
+    http.SetSpoolThreshold(64)
+    mut r := router.NewRouter()
+    router.Post(r, "/size", size)
+    mut s := http.NewServer(0)
+    http.Use(s, r)
+    plain_port = http.RunBackgroundPort(s)
+    port = tcp.FreePort()
+    _ := spawn(serve_tls)
+    println tcp.WaitListening("127.0.0.1", port, 5000)
+
+    head := tcp.Dial("127.0.0.1", plain_port)
+    tcp.Write(head, "GET / HTTP/1.1\r\nHost: x\r\nX-Slow: ")
+    tcp.SetReadDeadline(head, 10)
+
+    mut first := dial()
+    mut memory := dial()
+    mut spooled := dial()
+    tls.Write(memory, "POST /size HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\nabc")
+    tls.Write(spooled, "POST /size HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nabc")
+    sync.SleepMs(200)
+    drain(raw(first))
+    drain(raw(memory))
+    drain(raw(spooled))
+    tcp.Write(raw(first), "\x17\x03\x03\x3f\x01a")
+    tcp.Write(raw(memory), "\x17\x03\x03\x3f\x01a")
+    tcp.Write(raw(spooled), "\x17\x03\x03\x3f\x01a")
+
+    mut pad := ""
+    repeat 90:
+        pad += "0123456789"
+    end
+    t0 := sync.NowMs()
+    mut head_at := 0 as i64
+    mut first_at := 0 as i64
+    mut memory_at := 0 as i64
+    mut spooled_at := 0 as i64
+    repeat 32:
+        sync.SleepMs(1000)
+        spent := sync.NowMs() - t0
+        if head_at == (0 as i64):
+            if tcp.Read(head, 4096).Includes("408"): head_at = spent else: tcp.Write(head, pad) end
+        end
+        if first_at == (0 as i64):
+            tcp.Write(raw(first), "a")
+            if tcp.Read(raw(first), 4096).Len() > 0: first_at = spent end
+        end
+        if memory_at == (0 as i64):
+            tcp.Write(raw(memory), "a")
+            if tcp.Read(raw(memory), 4096).Len() > 0: memory_at = spent end
+        end
+        if spooled_at == (0 as i64):
+            tcp.Write(raw(spooled), "a")
+            if tcp.Read(raw(spooled), 4096).Len() > 0: spooled_at = spent end
+        end
+        if head_at > (0 as i64) and first_at > (0 as i64) and memory_at > (0 as i64) and spooled_at > (0 as i64):
+            break
+        end
+    end
+    println "slow plain head cut off:", in_range(head_at, 18000, 30000)
+    println "half record head cut off:", in_range(first_at, 18000, 30000)
+    println "half record body cut off:", in_range(memory_at, 8000, 17000)
+    println "half record spooled body cut off:", in_range(spooled_at, 8000, 17000)
+    tcp.Close(head)
+    tls.Close(first)
+    tls.Close(memory)
+    tls.Close(spooled)
+    ret 0
+end

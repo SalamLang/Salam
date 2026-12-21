@@ -58,6 +58,30 @@ pub struct Responder:
         try _send(rawsock.FromFd(this.fd), this.config.group, this.config.port, p)
     end
 
+    @en "AddHost"
+    @fa "افزودن میزبان"
+    pub mut func AddHost(host: str, address: str) throw:
+        if not IsLocalName(host) or rawsock.ResolveAddr4Raw(address) == 0:
+            throw Error.New(ErrorKind.InvalidArgument, "a host needs a name ending in .local and an IPv4 address").Wrap("mdns")
+        end
+        if this.services.Len() >= _MAX_SERVICES:
+            throw Error.New(ErrorKind.InvalidArgument, "too many services").Wrap("mdns")
+        end
+        mut p := Packet { response = true }
+        defer FreePacket(p)
+        one := Service {
+            name = str.Clone(""),
+            kind = str.Clone(""),
+            host = str.Clone(host),
+            address = str.Clone(address)
+        }
+        _host_record(one, 120, true, p)
+        mut bytes := try Encode(p)
+        compress.BufFree(bytes)
+        this.services.Push(one)
+        try _send(rawsock.FromFd(this.fd), this.config.group, this.config.port, p)
+    end
+
     @en "Step"
     @fa "گام"
     pub mut func Step(wait_ms: int): bool:
@@ -155,6 +179,10 @@ func _is_local(address: str): bool:
 end
 
 func _service_records(s: Service, ttl: int, flush: bool, out &: Packet):
+    if s.kind.Len() == 0:
+        _host_record(s, ttl, flush, out)
+        ret
+    end
     out.records.Push(Record {
         name = _local_name(s.kind),
         rtype = dns.TypePTR,
@@ -174,6 +202,10 @@ func _service_records(s: Service, ttl: int, flush: bool, out &: Packet):
         note.text.Push(v)
     end
     out.records.Push(note)
+    _host_record(s, ttl, flush, out)
+end
+
+func _host_record(s: Service, ttl: int, flush: bool, out &: Packet):
     if s.address.Len() > 0:
         out.records.Push(Record {
             name = str.Split(s.host, "."),
@@ -186,6 +218,12 @@ func _service_records(s: Service, ttl: int, flush: bool, out &: Packet):
 end
 
 func _asks_for(q: Question, s: Service): bool:
+    if s.kind.Len() == 0:
+        mut only := str.Split(s.host, ".")
+        yes := (q.rtype == TypeAny or q.rtype == dns.TypeA) and _same_name(q.name, only)
+        dnswire.FreeLabels(only)
+        ret yes
+    end
     mut kind := _local_name(s.kind)
     mut full := _service_name(s.name, s.kind)
     mut host := str.Split(s.host, ".")

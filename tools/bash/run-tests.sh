@@ -1494,8 +1494,8 @@ x11_available() {
 
 alsa_available() {
     [ "$HOST_OS" = linux ] || return 1
-    for dir in /sbin /usr/sbin ""; do
-        "${dir:+$dir/}ldconfig" -p 2>/dev/null | grep -q 'libasound\.so\.2' && return 0
+    for ldir in /sbin /usr/sbin ""; do
+        "${ldir:+$ldir/}ldconfig" -p 2>/dev/null | grep -q 'libasound\.so\.2' && return 0
     done
     return 1
 }

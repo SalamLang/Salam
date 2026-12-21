@@ -169,6 +169,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `api`: the lists of structs up to eight levels inside an output are freed after the reply, not three. A struct with lists deeper than that keeps all of them, as before. Part of #5873.
 - `db.postgres`: a program built with the database mock compiles again. The mock lacked the functions behind `CopyFrom` and `CopyTo`, which now report failure there.
 - `salam test --cover` also covers the files of a package directory and of a local package that a test reaches, writes function and branch records to the lcov file and the table, and has `--cover-min=PERCENT` to fail a run below a line coverage (#376).
 - web pages: `{name}` in a string of a component that uses itself now shows the value. Before, the braces stayed on the page as text (#6276).

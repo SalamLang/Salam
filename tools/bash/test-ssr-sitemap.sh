@@ -27,6 +27,7 @@ cd "$work" || exit 1
 toml() {
     printf '[package]\nname = "head"\nversion = "0.1.0"\n\n[project]\ntype = "dsl"\nplatforms = ["web"]\nweb = "ssr"\n'
     [ -z "$1" ] || printf '\n[web]\nsitemap = "%s"\n' "$1"
+    [ -z "${2:-}" ] || printf 'sitemap_lastmod = "%s"\n' "$2"
 }
 
 build() {
@@ -77,6 +78,29 @@ build none dist_none
 echo "== no setting"
 [ ! -e dist_none/public/sitemap.xml ] && echo "no sitemap.xml" || echo "sitemap.xml present"
 [ ! -e dist_none/public/robots.txt ] && echo "no robots.txt" || echo "robots.txt present"
+
+cp -R "$root/tests/$lang/ssr/head" dated
+toml "https://example.com" 2026-12-01 >dated/salam.toml
+build dated dist_dated
+echo "== lastmod date"
+grep -o '<loc>[^<]*</loc>\|<lastmod>[^<]*</lastmod>' dist_dated/public/sitemap.xml | head -4
+
+cp -R "$root/tests/$lang/ssr/head" built
+toml "https://example.com" build >built/salam.toml
+build built dist_built
+echo "== lastmod build"
+today=$(date +%Y-%m-%d)
+yesterday=$(date -d yesterday +%Y-%m-%d 2>/dev/null || echo none)
+total=$(grep -c '<loc>' dist_built/public/sitemap.xml)
+dated=$(grep -c "<lastmod>\($today\|$yesterday\)</lastmod>" dist_built/public/sitemap.xml)
+[ "$total" -gt 0 ] && [ "$total" = "$dated" ] && echo "every url has the lastmod of the build day"
+
+cp -R "$root/tests/$lang/ssr/head" bad
+toml "https://example.com" tomorrow >bad/salam.toml
+"$salam" build bad --platform=web --ssr="$work/dist_bad" --no-color --log-level=warn --lang="$lang" >bad.log 2>&1
+echo "== lastmod invalid"
+grep -o 'sitemap_lastmod must be[^;]*' bad.log
+grep -c '<lastmod>' dist_bad/public/sitemap.xml
 
 cp -R "$root/tests/$lang/ssr/lazy" lazy
 toml "https://example.com" >lazy/salam.toml

@@ -221,6 +221,11 @@ time and are not listed. It also writes a `robots.txt` that allows everything an
 `sitemap.xml` or `robots.txt` that is in `public/` (not written by salam) is never replaced. Hash routes
 have no pages and get no sitemap.
 
+`sitemap_lastmod` in the same table adds a `<lastmod>` to every entry: a date such as `"2026-12-01"` (a
+full date time starting with the date is fine too) or `"build"` for the day of the build. Another value
+gives a warning and no `lastmod`. A `lastmod` per route and routes taken from a `server func` are not
+done: the build does not run server funcs.
+
 ## Content-Security-Policy
 
 By default a handler (`click = ...`) is written as an inline attribute such as `onclick="__sl_ev_1()"`, which a

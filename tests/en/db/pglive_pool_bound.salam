@@ -1,0 +1,71 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import db
+import db.postgres
+import db.sql
+import os
+import str
+
+mut conninfo := ""
+mut opened := 0
+
+func open_one(): dyn db.BoundConnection:
+    opened++
+    ret postgres.BoundConn(postgres.Open(conninfo))
+end
+
+func stored(c: dyn db.ArgsConnection, text: str): int:
+    mut a := sql.NewArgs()
+    sql.AddText(a, text)
+    r := c.QueryArgs("SELECT count(*) FROM pgpool_bound WHERE name = $1", a)
+    mut n := -1
+    if r.Ok() and r.Next():
+        n = r.Int(0)
+    end
+    db.FreeRows(r)
+    ret n
+end
+
+func insert(c: dyn db.ArgsConnection, text: str): int:
+    mut a := sql.NewArgs()
+    sql.AddText(a, text)
+    ret c.ExecArgs("INSERT INTO pgpool_bound VALUES ($1)", a)
+end
+
+func main:
+    conninfo = os.Env("SALAM_TEST_PG")
+    admin := postgres.Open(conninfo)
+    postgres.Exec(admin, "DROP TABLE IF EXISTS pgpool_bound")
+    println postgres.Exec(admin, "CREATE TABLE pgpool_bound (name text)")
+    mut pool := db.NewPoolOpenBound(2, (): ret open_one() end)
+    db.SetIdleCheck(pool, 0)
+    db.SetRollbackOnRelease(pool, true)
+    hostile := "x'); DROP TABLE pgpool_bound; --"
+    a := db.Acquire(pool)
+    println insert(db.ArgsConn(pool, a), hostile), db.Conn(pool, a).Changes()
+    first := db.QueryInt(db.Conn(pool, a), "SELECT pg_backend_pid()")
+    db.Release(pool, a)
+    println postgres.QueryInt(admin, "SELECT count(*) FROM (SELECT pg_terminate_backend(" + str.FromInt(first as i64) + ")) t")
+    b := db.Acquire(pool)
+    second := db.QueryInt(db.Conn(pool, b), "SELECT pg_backend_pid()")
+    println b == a, second != first, opened
+    println stored(db.ArgsConn(pool, b), hostile), insert(db.ArgsConn(pool, b), "two")
+    println db.Conn(pool, b).Exec("BEGIN")
+    println insert(db.ArgsConn(pool, b), "left open")
+    db.Release(pool, b)
+    println postgres.QueryInt(admin, "SELECT count(*) FROM pgpool_bound")
+    println postgres.Exec(admin, "DROP TABLE pgpool_bound")
+    postgres.Close(admin)
+    db.Free(pool)
+end

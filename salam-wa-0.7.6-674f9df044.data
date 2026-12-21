@@ -454714,6 +454714,8 @@ import str
 import mem
 import sync
 const _MB_STRIDE := 14
+const _API_SPOOL_BYTES := 1048576
+const _API_DEFAULT_MAX_BODY := 67108864
 mut _timeout_ms := 30000 as i64
 mut _upload_limit := 10485760
 mut _enc_offer := ""
@@ -454726,6 +454728,11 @@ mut _m_vals := Vector {} as Vector<i64>
 func _edge_apply(s: Settings):
 _timeout_ms = _parse_ms(s.timeout)
 _upload_limit = _parse_size(s.upload_limit)
+http.SetSpoolThreshold(_API_SPOOL_BYTES)
+total := _body_limit as i64 + _upload_limit as i64
+if total > (_API_DEFAULT_MAX_BODY as i64) and total < (2147483647 as i64):
+http.SetMaxBodyBytes(total as int)
+end
 _enc_min = _parse_size(s.compression.min_size)
 mut b := str.NewBuilder()
 defer str.BufFree(b)
@@ -467885,6 +467892,7 @@ import filepath
 import fs
 import crypto
 import os
+import sync
 extern:
 func fopen(path: str, mode: str): void *
 func fread(ptr: void *, size: u64, nmemb: u64, stream: void *): u64
@@ -467898,6 +467906,8 @@ end
 @fa "نسخه سرور"
 pub const SERVER_VERSION := SALAM_VERSION
 const _RD_CHUNK := 65536
+const _SLOW_GRACE_MS := 10000
+const _SLOW_MIN_RATE := 256
 const _SRV_MAX := 64
 const _SRV_SHIFT := 32 as i64
 const _SRV_MASK := 4294967295 as i64
@@ -468837,6 +468847,11 @@ ret null
 end
 ret f
 end
+func _slow_reader(t0: i64, bytes: int): bool:
+spent := sync.NowMs() - t0
+if spent <= (_SLOW_GRACE_MS as i64): ret false end
+ret (bytes as i64) * (1000 as i64) < (_SLOW_MIN_RATE as i64) * spent
+end
 func _spool_read(
 fd: i64,
 scratch: void *,
@@ -468847,7 +468862,8 @@ cl: int,
 pending &: str,
 pending_len &: int,
 req_len &: int,
-spool &: str
+spool &: str,
+oversize &: int
 ): str:
 path := _spool_name()
 f := _spool_create(path)
@@ -468864,7 +468880,13 @@ if first > 0:
 ok = fwrite(((buf as void *) as i64 + head_len) as void *, 1 as u64, first as u64, f) == (first as u64)
 end
 mut written := first
+t0 := sync.NowMs()
 until written < cl and ok:
+if _slow_reader(t0, written - first):
+oversize = 408
+ok = false
+break
+end
 mut want := cl - written
 if want > _RD_CHUNK: want = _RD_CHUNK end
 got := _io_recv(fd, scratch, want)
@@ -468953,6 +468975,7 @@ mut blen := pending_len
 pending = ""
 pending_len = 0
 mut scan := 0
+t0 := sync.NowMs()
 mut head_end := str.IndexFrom(buf, "\r\n\r\n", scan)
 mut nul_from := 0
 until head_end < 0:
@@ -468971,6 +468994,11 @@ if nonblock and not _ev_readable(fd, scratch):
 pending = buf
 pending_len = blen
 parked = true
+ret ""
+end
+if _slow_reader(t0, blen):
+mem.Free(buf as void *)
+oversize = 408
 ret ""
 end
 got := _io_recv(fd, scratch, _RD_CHUNK)
@@ -469005,7 +469033,17 @@ if _spool_threshold > 0 and cl > (_spool_threshold as i64):
 owned = true
 if blen < head_len + (cl as int): _send_continue(fd, buf, head_len) end
 ret _spool_read(
-fd, scratch, buf, blen, head_len, cl as int, pending, pending_len, req_len, spool
+fd,
+scratch,
+buf,
+blen,
+head_len,
+cl as int,
+pending,
+pending_len,
+req_len,
+spool,
+oversize
 )
 end
 need = head_len + (cl as int)
@@ -469014,7 +469052,14 @@ _send_continue(fd, buf, head_len)
 full := mem.Allocate((need + 1) as u64)
 mem.Copy(full, buf as void *, blen as u64)
 mem.Free(buf as void *)
+body_from := blen
+tb := sync.NowMs()
 until blen < need:
+if _slow_reader(tb, blen - body_from):
+mem.Free(full)
+oversize = 408
+ret ""
+end
 mut want := need - blen
 if want > _RD_CHUNK: want = _RD_CHUNK end
 got := _io_recv(fd, (full as i64 + blen) as void *, want)
@@ -469484,6 +469529,10 @@ _net_send_all(
 fd,
 "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 )
+ret false
+end
+if oversize == 408:
+_net_send_all(fd, "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 ret false
 end
 if oversize == 400:

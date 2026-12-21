@@ -890,8 +890,10 @@ EOF_LNOTS
             pflags=$(file_flags "$f")
             pmin=--no-minify
             grep -qE '^// MINIFIED' "$f" && pmin=
+            prn=
+            grep -qE '^// NO-RENAME' "$f" && prn=1
             # shellcheck disable=SC2086
-            "$SALAM_ABS" build "$f" --platform=web --inline $pmin --output="$html" --no-color --log-level=error --lang="$lang" $pflags >"$buildlog" 2>&1
+            SALAM_NO_RENAME="$prn" "$SALAM_ABS" build "$f" --platform=web --inline $pmin --output="$html" --no-color --log-level=error --lang="$lang" $pflags >"$buildlog" 2>&1
             lmiss=""
             lbad=""
             lfirst=""
@@ -1320,6 +1322,8 @@ if want tools; then
     add_job script "tools/en/project-web" "tools/bash/test-project-web.sh" "en" "tests/en/tools/project_web.out"
     add_job script "tools/en/project-check" "tools/bash/test-project-check.sh" "en" "tests/en/tools/project_check.out"
     add_job script "tools/fa/project-check" "tools/bash/test-project-check.sh" "fa" "tests/fa/tools/project_check.out"
+    add_job script "tools/en/diag-hints" "tools/bash/test-diag-hints.sh" "en" "tests/en/tools/diag_hints.out"
+    add_job script "tools/fa/diag-hints" "tools/bash/test-diag-hints.sh" "fa" "tests/fa/tools/diag_hints.out"
     add_job script "tools/en/generator-error" "tools/bash/test-generator-error.sh" "en" "tests/en/tools/generator_error.out"
     add_job script "tools/en/generate-authors" "tools/bash/test-generate-authors.sh" "en" "tests/en/tools/generate_authors.out"
     add_job script "tools/en/js-std-lints" "tools/bash/test-js-std-lints.sh" "en" "tests/en/tools/js_std_lints.out"
@@ -1513,8 +1517,8 @@ x11_available() {
 
 alsa_available() {
     [ "$HOST_OS" = linux ] || return 1
-    for dir in /sbin /usr/sbin ""; do
-        "${dir:+$dir/}ldconfig" -p 2>/dev/null | grep -q 'libasound\.so\.2' && return 0
+    for ldir in /sbin /usr/sbin ""; do
+        "${ldir:+$ldir/}ldconfig" -p 2>/dev/null | grep -q 'libasound\.so\.2' && return 0
     done
     return 1
 }

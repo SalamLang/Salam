@@ -20,4 +20,4 @@ if ! "$salam" build "$root/tests/$lang/webauth/flow.salam" --platform=js --outpu
     cat "$work/build.log"
     exit 1
 fi
-node -r "$root/tests/$lang/webauth/stub.js" "$work/flow.js"
+node -r "$root/tests/$lang/webauth/stub.cjs" "$work/flow.js"

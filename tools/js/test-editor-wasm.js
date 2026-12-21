@@ -131,6 +131,23 @@ global.Module.onRuntimeInitialized = () => {
       "string",
       "string",
     ]);
+    const fmt = Module.cwrap("salam_web_format", "string", [
+      "string",
+      "string",
+    ]);
+    check(
+      "format indents an English program",
+      fmt("func main:\nprintln 1\nend\n", "en") ===
+        "func main:\n    println 1\nend\n",
+      fmt("func main:\nprintln 1\nend\n", "en"),
+    );
+    check(
+      "format indents a Persian program",
+      fmt("تابع نمایش:\nسرچاپ 1\nپایان\n", "fa") ===
+        "تابع نمایش:\n    سرچاپ 1\nپایان\n",
+      fmt("تابع نمایش:\nسرچاپ 1\nپایان\n", "fa"),
+    );
+    check("format rejects an unclosed string", fmt('x := "a', "en") === "");
     const times = [];
     for (const c of cases) {
       const t0 = Date.now();

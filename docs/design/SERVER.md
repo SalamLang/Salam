@@ -117,8 +117,12 @@ response  {"ok": true,  "value": {...}}
 ### Plain form posts
 
 A form without JavaScript posts to `POST /_salam/form/<Name>` with
-`Content-Type: application/x-www-form-urlencoded` (`multipart/form-data` answers
-415). The fields become the arguments of the server func of that name, so its
+`Content-Type: application/x-www-form-urlencoded` or `multipart/form-data` (text
+fields only; a part with a filename is skipped; any other type answers 415). A
+form may also post to a literal path: `POST /contact` reaches the server func
+`Contact` when no router route answers the POST (a page at that path keeps answering GET) (one path segment, the name matched
+exactly or, when that finds nothing, without regard to letter case and only if
+one func fits). The fields become the arguments of the server func of that name, so its
 parameters are `str` or `str?`. The answer is a page, as post/redirect/get: a
 returned `str` that is a path on the site becomes a 303 `Location`, no result
 goes back to the `Referer` page (or `/`), and `ssr.FormError(field, message)`
@@ -126,7 +130,7 @@ makes the answer a 422 page that lists the problems. There is no token (a plain
 form cannot fetch one); the guard is stricter on origin instead: a
 `Sec-Fetch-Site` other than `same-origin`, or an `Origin` (else `Referer`) that
 does not match `Host`, answers 403. Requests with none of those headers are not
-browsers and pass. Values are not re-rendered into the page; Back keeps them.
+browsers and pass. When the `Referer` names a page of the site that holds the form (its `action` is the path that was posted), the 422 answer is that page rendered again: each problem follows its field in `<span class="field-error" role="alert">`, a problem for no field of the form is listed before `</form>`, the posted values go back into text inputs, textareas, checkboxes and radios (never password or file), and a field with a problem gets `aria-invalid="true"`. Its scripts are left out: the client would route on the posted path and render over the errors. The page is rendered under the posted path with the path and query of the `Referer`. With no such page the answer is the small list page.
 
 ## Server rendering
 

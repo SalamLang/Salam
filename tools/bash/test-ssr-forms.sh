@@ -41,6 +41,8 @@ en)
     f_target=target
     f_n=n
     f_nj=n
+    lit=/contact
+    litp=/contact
     ;;
 fa)
     contact=%D8%AA%D9%85%D8%A7%D8%B3
@@ -52,6 +54,8 @@ fa)
     f_target=%D9%85%D9%82%D8%B5%D8%AF
     f_n=%D9%86
     f_nj=ن
+    lit=/%D8%AA%D9%85%D8%A7%D8%B3
+    litp=/تماس
     ;;
 esac
 
@@ -74,6 +78,11 @@ post() {
     path=$1
     shift
     curl -s -m 10 -o body.html -D head.txt -w '%{http_code}' -X POST "$@" "$base/_salam/form/$path"
+}
+postat() {
+    path=$1
+    shift
+    curl -s -m 10 -o body.html -D head.txt -w '%{http_code}' -X POST "$@" "$base$path"
 }
 loc() {
     tr -d '\r' <head.txt | sed -n 's/^[Ll]ocation: //p'
@@ -105,6 +114,34 @@ has "&lt;b&gt;" escaped-message
 hasnot "<b>" raw-markup
 grep -q 'no-store' head.txt && echo "  no-store"
 
+echo "== errors next to the fields and the typed values kept"
+if [ "$lang" = fa ]; then
+    f_note=%DB%8C%D8%A7%D8%AF%D8%AF%D8%A7%D8%B4%D8%AA
+    f_agree=%D9%85%D9%88%D8%A7%D9%81%D9%82%D9%85
+else
+    f_note=note
+    f_agree=agree
+fi
+echo "status $(post "$contact" -H "Referer: $base/" -d "$f_name=Ann&$f_mail=zz&$f_note=%3Cb%3Ehi&$f_agree=yes")"
+has 'class="field-error"' error-span
+has 'role="alert"' alert
+has 'value="Ann"' name-kept
+has 'value="zz"' email-kept
+has '&lt;b&gt;hi</textarea>' note-kept
+has 'checked' checkbox-kept
+has 'aria-invalid="true"' invalid-mark
+hasnot '<script src' bundle-script
+grep -q 'no-store' head.txt && echo "  no-store"
+echo "status $(post "$contact" -H "Referer: $base/" -d "$f_name=&$f_mail=a%40b.c")"
+has 'class="field-error"' error-span
+hasnot 'value="Ann"' other-value
+hasnot 'checked' checkbox-clear
+echo "status $(post "$subscribe" -H "Referer: $base/" -d "$f_mail=")"
+has "<ul>" error-list
+hasnot "field-error" no-spans
+echo "status $(post "$contact" -H "Referer: $base/missing" -d "$f_name=&$f_mail=a%40b.c")"
+has "<li>" error-list
+
 echo "== no result goes back to the referring page"
 echo "status $(post "$subscribe" -H "Referer: $base/news?x=1" -d "$f_mail=a%40b.c")"
 echo "  location: $(loc)"
@@ -135,6 +172,34 @@ has "bad arguments" non-text-field
 echo "status $(post "$contact" -H "Content-Type: application/json" -d '{}')"
 echo "status $(post nope -d 'x=1')"
 echo "status $(curl -s -m 10 -o /dev/null -w '%{http_code}' "$base/_salam/form/$contact")"
+
+echo "== literal action path"
+curl -s -m 10 "$base$lit" >page.html
+grep -qF "action=\"$litp\"" page.html && echo "  has literal action"
+echo "status $(postat "$lit" -d "$f_name=Ann&$f_mail=a%40b.c")"
+echo "  location: $(loc)"
+echo "status $(postat "$lit" -d "$f_name=&$f_mail=zz")"
+has "<li>" error-list
+echo "status $(postat "$lit/" -d "$f_name=Ann&$f_mail=a%40b.c")"
+echo "status $(postat "$lit" -H "Origin: http://evil.example" -d "$f_name=a&$f_mail=a@b")"
+echo "status $(postat "$lit" -H "Content-Type: application/json" -d '{}')"
+echo "status $(postat /nope -d 'x=1')"
+echo "status $(postat "$lit/more" -d 'x=1')"
+echo "status $(curl -s -m 10 -o /dev/null -w '%{http_code}' "$base$lit")"
+
+echo "== multipart form"
+echo "status $(postat "$lit" --form-string "$f_name=Ann" --form-string "$f_mail=a@b.c")"
+echo "  location: $(loc)"
+echo "status $(post "$contact" --form-string "$f_name=" --form-string "$f_mail=zz")"
+has "<li>" error-list
+printf 'data' >up.txt
+echo "status $(postat "$lit" --form-string "$f_name=Ann" --form-string "$f_mail=a@b.c" -F "file=@up.txt")"
+echo "  location: $(loc)"
+echo "status $(post "$contact" --form-string "$f_name=Ann")"
+has "missing argument" missing-field
+echo "status $(post "$contact" -F "$f_name=@up.txt" --form-string "$f_name=Ann" --form-string "$f_mail=a@b.c")"
+has "missing argument" file-does-not-fill-a-field
+echo "status $(post "$contact" -H "Origin: http://evil.example" --form-string "$f_name=Ann" --form-string "$f_mail=a@b.c")"
 
 echo "== a body of many distinct fields stays fast"
 awk -v n=80000 -v a="$f_name=Ann&$f_mail=a%40b.c&" 'BEGIN { printf "%s", a; for (i = 0; i < n; i++) printf "k%d=&", i; printf "x=1" }' >many.txt

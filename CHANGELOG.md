@@ -146,6 +146,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `i18n.PluralCategory` has the CLDR rules for Polish, Czech, Slovak, Hebrew, Romanian, Lithuanian, Latvian, Slovenian, Croatian and Serbian, gives `other` for Indonesian, Malay, Vietnamese, Burmese, Khmer, Lao and Javanese, and counts 0 as `one` in Brazilian Portuguese (`pt-PT` only 1). Before, all of these got the English rule. Checked against CLDR for 0 to 3000 and some millions in 44 language tags. Fixes #6137.
 - `encoding.toml` refuses a control character (other than a tab) or DEL inside a basic or literal string, and checks dates and times: a month above 12, a day the month does not have (`2023-02-29`), an hour above 23, a minute above 59, a second above 60 and a bad offset are errors (`toml.invalid_datetime`) and no longer read as text. Part of #6125.
 - `decimal.Parse` fails (`ok` is false) for an exponent that needs more than 100000 digits before the point, such as `1e100001` or `5e99999999`. Before, it built the whole number, which is quadratic: `1e300000` took 35 seconds and a seven digit exponent would stall a server for hours on one typed field. `0e99999999` is still zero. Fixes #6124.
 - `encoding.yaml` decodes the `\x`, `\u` and `\U` escapes of a double quoted string (a JSON style surrogate pair too), and `\a`, `\b`, `\e`, `\f`, `\v`, `\N`, `\_`, `\L`, `\P` and the escaped space. Before, the backslash was dropped and `"\u0633"` read as `u0633`, which broke JSON text with `\u` escapes read as YAML. Fixes #6122.

@@ -504641,6 +504641,7 @@ const _GZIP_MIN := 1024
 const _GZIP_CACHE_MAX := 16777216
 const _CACHE_MAX_BYTES := 33554432
 const _CACHE_MAX_ENTRIES := 512
+const _SM_LIMIT := 50000
 const _CACHE_MAX_TTL := 3600
 mut _px_prefix := Vector {} as Vector<str>
 mut _px_target := Vector {} as Vector<str>
@@ -504671,6 +504672,10 @@ mut _secret := ""
 mut _max_body := _DEFAULT_MAX_BODY
 mut _ttl := _DEFAULT_TTL
 mut _static_dir := ""
+mut _sm_mu := sync.NewMutex()
+mut _sm_h := 0 as i64
+mut _sm_value := ""
+mut _sm_got := false
 mut _hdr_names := Vector {} as Vector<str>
 mut _hdr_values := Vector {} as Vector<str>
 mut _hdr_paths := Vector {} as Vector<str>
@@ -505475,6 +505480,142 @@ sent := http.File(c, target, ct)
 _free(target)
 ret sent
 end
+func _sm_call(c: i64, fn: i64, out &: str): bool:
+sync.Lock(_sm_mu)
+_sm_h = c
+_sm_got = false
+_enter(c, "{}")
+callhandler(fn, c)
+_done := _leave()
+got := _sm_got
+if got: out = _sm_value end
+_sm_h = 0 as i64
+sync.Unlock(_sm_mu)
+ret got
+end
+func _sm_hex(sb &: str.StringBuilder, d: int):
+str.BufAppendChar(sb, d < 10 ? 48 + d : 55 + d)
+end
+func _sm_text(s: str): str:
+p := (s as void*) as i8*
+n := str.ByteLen(s)
+mut sb := str.NewBuilder()
+mut i := 0
+until i < n:
+b := (p[i] as int) & 255
+if b == 38:
+str.BufAppend(sb, "&amp;")
+else b > 127 or b <= 32 or b == 34 or b == 60 or b == 62:
+str.BufAppendChar(sb, 37)
+_sm_hex(sb, b / 16)
+_sm_hex(sb, b % 16)
+else:
+str.BufAppendChar(sb, b)
+end
+i++
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+func _sm_merge(xml: str, close: int, site: str, lastmod: str, list: str): str:
+mut room := _SM_LIMIT
+mut at := str.IndexOf(xml, "<url>")
+until at >= 0 and room > 0:
+room--
+at = str.IndexFrom(xml, "<url>", at + 5)
+end
+mut sb := str.NewBuilder()
+head := xml.Substr(0, close)
+str.BufAppend(sb, head)
+_free(head)
+mut items := json.Items(list)
+mut i := 0
+until i < items.Len() and room > 0:
+path := json.Unquote(items.Get(i))
+if str.StartsWith(path, "/"):
+esc := _sm_text(path)
+loc := _cat3("<loc>", site, esc)
+whole := _cat3(loc, "</loc>", "")
+if str.IndexOf(xml, whole) < 0:
+str.BufAppend(sb, "  <url>\n    ")
+str.BufAppend(sb, whole)
+str.BufAppend(sb, "\n")
+if lastmod.Len() > 0:
+str.BufAppend(sb, "    <lastmod>")
+str.BufAppend(sb, lastmod)
+str.BufAppend(sb, "</lastmod>\n")
+end
+str.BufAppend(sb, "  </url>\n")
+room--
+end
+_free(whole)
+_free(loc)
+_free(esc)
+end
+_free(path)
+i++
+end
+_free_all(items)
+str.BufAppend(sb, "</urlset>\n")
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+func _sm_serve(c: i64): bool:
+if _static_dir.Len() == 0: ret false end
+mark := filepath.Join(_static_dir, ".sitemap-paths")
+if not os.Exists(mark):
+_free(mark)
+ret false
+end
+text := io.ReadFile(mark)
+_free(mark)
+mut lines := text.Split("\n")
+_free(text)
+file := filepath.Join(_static_dir, "sitemap.xml")
+if lines.Len() < 3 or not os.Exists(file):
+_free(file)
+_free_all(lines)
+ret false
+end
+xml := io.ReadFile(file)
+_free(file)
+close := str.IndexOf(xml, "</urlset>")
+if close < 0:
+_free(xml)
+_free_all(lines)
+ret false
+end
+name := lines.Get(0)
+fn := _lookup(name)
+mut list := ""
+mut got := false
+if fn != (0 as i64): got = _sm_call(c, fn, list) end
+if got and str.StartsWith(list, "["):
+body := _sm_merge(xml, close, lines.Get(1), lines.Get(2), list)
+http.SetStatus(c, 200)
+http.SetHeader(c, "Cache-Control", "public, max-age=0, must-revalidate")
+_apply_headers(c, "/sitemap.xml")
+http.Bytes(c, "application/xml", (body as void*), str.ByteLen(body))
+if _gzip_on:
+http.VaryAcceptEncoding(c)
+_gz := http.GzipBody(c, _gzip_min)
+end
+_free(body)
+else:
+why := _cat3("ssr: sitemap_paths: server func ", name, fn == (0 as i64) ? " does not exist" : " gave no list of paths")
+io.EPrintln(why)
+_free(why)
+http.SetStatus(c, 503)
+http.SetHeader(c, "Cache-Control", "no-store")
+http.Text(c, "sitemap unavailable")
+end
+if got: _free(list) end
+_free(xml)
+_free_all(lines)
+ret true
+end
 func _px_find(path: str): int:
 mut best := -1
 mut best_len := 0
@@ -506078,6 +506219,7 @@ ret
 end
 if method == "POST" and _form_literal(c, path): ret end
 if method == "GET" or method == "HEAD":
+if path == "/sitemap.xml" and _sm_serve(c): ret end
 _apply_headers(c, path)
 if _serve_static(c): ret end
 if _render_fn != (0 as i64):
@@ -507759,6 +507901,12 @@ end
 @en "Ok"
 @fa "پاسخ موفق"
 pub func Ok(c: i64, value: str):
+if c == _sm_h:
+_sm_value = str.Clone(value)
+_sm_got = true
+_mark_done(c)
+ret
+end
 if _form_active(c):
 _form_ok(c, value)
 _mark_done(c)
@@ -507777,6 +507925,13 @@ end
 @en "Fail"
 @fa "پاسخ خطا"
 pub func Fail(c: i64, message: str):
+if c == _sm_h:
+why := _cat3("ssr: sitemap_paths: ", message, "")
+io.EPrintln(why)
+_free(why)
+_mark_done(c)
+ret
+end
 if _form_active(c):
 _form_page(c, 500, "The form could not be processed", "")
 _mark_done(c)

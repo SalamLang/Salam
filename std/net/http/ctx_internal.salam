@@ -144,6 +144,7 @@ struct _ReqCtx:
     pub hdr_end: int = 0
     pub bad_framing: bool = false
     pub bad_version: int = 0
+    pub streamed: bool = false
 end
 
 @en "Context"
@@ -412,6 +413,7 @@ func salam_ctx_reset(h: i64):
     c.hdr_end = 0
     c.bad_framing = false
     c.bad_version = 0
+    c.streamed = false
     c.method = ""
     c.path = ""
     c.query = ""
@@ -902,6 +904,33 @@ func _binary_body(ctx: i64, n &: int): void *:
         ret null
     end
     ret c.resp_body as void *
+end
+
+func _chunk_send(fd: i64, p: void *, n: int):
+    if n <= 0: ret end
+    mut b := str.NewBuilder()
+    mut shift := 28
+    until shift >= 0:
+        d := (n >> shift) & 15
+        if b.len > 0 or d != 0: str.BufAppendChar(b, d < 10 ? 48 + d : 87 + d) end
+        shift -= 4
+    end
+    str.BufAppend(b, "\r\n")
+    _io_send(fd, b.data, b.len as int)
+    str.BufFree(b)
+    _io_send(fd, p, n)
+    _net_send_all(fd, "\r\n")
+end
+
+func _stream_finish(fd: i64, ctx: i64):
+    mut n := 0
+    p := _binary_body(ctx, n)
+    if n > 0: _chunk_send(fd, p, n) end
+    if _rc(ctx).resp_len < 0 and salam_ctx_get(ctx, 0) != "HEAD":
+        body := salam_ctx_get(ctx, 5)
+        _chunk_send(fd, body as void *, body.Len())
+    end
+    _net_send_all(fd, "0\r\n\r\n")
 end
 
 func _build_response(ctx: i64, slot: int): str:
@@ -1920,7 +1949,9 @@ func _serve_request(
     if not routed:
         ret false
     end
-    if salam_ctx_is_sent(ctx) == 0:
+    if _rc(ctx).streamed:
+        _stream_finish(fd, ctx)
+    else salam_ctx_is_sent(ctx) == 0:
         mut b := str.NewBuilder()
         _fill_response(b, ctx, slot, keep)
         _io_send(fd, b.data, b.len as int)

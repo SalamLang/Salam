@@ -34,6 +34,10 @@ const PF_LINT := "max_elements:i max_depth:i max_handler:i max_props:i max_route
 
 const PF_TEST := "dirs:l exclude:l backend:s flags:l "
 
+const PF_PACKAGE_KEYS := "name version salam kind description authors author license repository homepage readme keywords export_pub publish "
+
+const PF_TABLES := "package project dependencies api app web windows macos linux android ios serve lint test native lib rpc middleware publisher design "
+
 const PF_SECRETS := " keystore_pass keystore_password key_pass key_password password storepass sign_pass sign_password pfx_password cert_password certificate_password notary_password apple_password app_password sign_token "
 
 mut g_pm_pin_mods := Vector {} as Vector<str>
@@ -177,6 +181,73 @@ func pf_type_ok(v: value.Value, t: str): bool:
     ret value.IsArray(v) or value.IsString(v)
 end
 
+func pf_spec_keys(spec: str): Vector<str>:
+    mut keys := Vector {} as Vector<str>
+    parts := str.Split(spec, " ")
+    defer parts.Free()
+    each part in parts:
+        colon := str.IndexOf(part, ":")
+        if colon > 0:
+            keys.Push(str.Substr(part, 0, colon))
+        end
+    end
+    ret keys
+end
+
+func pf_near_key(spec: str, key: str): str:
+    keys := pf_spec_keys(spec)
+    defer keys.Free()
+    ret co.NearestName(key, keys, key.Len() >= 6 ? 2 : 1)
+end
+
+func pf_words(text: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    parts := str.Split(text, " ")
+    defer parts.Free()
+    each part in parts:
+        if part.Len() > 0:
+            out.Push(part)
+        end
+    end
+    ret out
+end
+
+func pf_check_names(doc: value.Value, out &: Vector<str>):
+    tables := pf_words(PF_TABLES)
+    defer tables.Free()
+    top := value.ObjectKeys(doc)
+    defer top.Free()
+    each key in top:
+        if not value.IsObject(value.ObjectGet(doc, key)) or PF_TABLES.Find(" " + key + " ") >= 0 or
+            str.StartsWith(PF_TABLES, key + " "):
+            continue
+        end
+        near := co.NearestName(key, tables, key.Len() >= 6 ? 2 : 1)
+        if near.Len() > 0:
+            out.Push("table\t" + key + "\t" + key + "\t" + near)
+        end
+    end
+    mut ok := false
+    pkg := value.ObjectGetOk(doc, "package", ok)
+    if not ok or not value.IsObject(pkg):
+        ret
+    end
+    known := pf_words(PF_PACKAGE_KEYS)
+    defer known.Free()
+    pkeys := value.ObjectKeys(pkg)
+    defer pkeys.Free()
+    each pk in pkeys:
+        if value.IsObject(value.ObjectGet(pkg, pk)) or PF_PACKAGE_KEYS.Find(" " + pk + " ") >= 0 or
+            str.StartsWith(PF_PACKAGE_KEYS, pk + " "):
+            continue
+        end
+        near := co.NearestName(pk, known, pk.Len() >= 6 ? 2 : 1)
+        if near.Len() > 0:
+            out.Push("unknown\tpackage\t" + pk + "\t\t" + near)
+        end
+    end
+end
+
 func pf_check_table(name: str, tbl: value.Value, out &: Vector<str>):
     spec := pf_spec(name)
     if spec == "":
@@ -195,7 +266,8 @@ func pf_check_table(name: str, tbl: value.Value, out &: Vector<str>):
         end
         t := pf_type_of(spec, key)
         if t == "":
-            out.Push("unknown\t" + name + "\t" + key + "\t")
+            near := pf_near_key(spec, key)
+            out.Push("unknown\t" + name + "\t" + key + "\t" + (near.Len() > 0 ? "\t" + near : ""))
         else not pf_type_ok(item, t):
             out.Push("type\t" + name + "\t" + key + "\t" + t)
         end
@@ -409,6 +481,7 @@ pub func ProjectIssues(dir: str, out &: Vector<str>):
     catch:
         ret
     end
+    pf_check_names(doc, out)
     mut ok := false
     prj := value.ObjectGetOk(doc, "project", ok)
     if ok and value.IsObject(prj):

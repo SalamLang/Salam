@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.postgres` can load and export rows with COPY: `CopyFrom(db, sql, data)` runs `COPY ... FROM STDIN` and returns the number of rows, and `CopyTo(db, sql, ok)` returns the output of `COPY ... TO STDOUT`. Before, `COPY FROM STDIN` was refused and the output of `COPY TO STDOUT` was dropped. Part of #5868.
 - A page sets how it prints with `paper size = "A4 landscape"` and `paper margin = "1cm 15mm"` (Persian `اندازه کاغذ` and `حاشیه کاغذ`, where `افقی` and `عمودی` also work). They write the CSS `@page` rule; nothing is written when neither is set. A value with characters outside letters, digits, spaces, `.`, `-` and `%` is left out. Fixes #852.
 - The playground has a Format button (also Ctrl+S or Cmd+S) that runs the `salam format` formatter on the editor text, in English and Persian programs. Undo brings the old text back. Fixes #1252.
 - `db.postgres` can read a large result one row at a time: `StreamArgs(query, args)` on `Database`, `Txn` and as a package function returns a `db.Rows` that holds only the current row. Until the last row is read or the rows are closed the connection is busy and other calls on it fail; an error in the middle of the result sets `Failed()`. `Query` and `QueryArgs` are unchanged. Reading 500000 rows of about 100 bytes peaked at 80 MB with `QueryArgs` and under 1 MB with `StreamArgs` (PostgreSQL 16, Linux x64, native static build). Part of #5868.

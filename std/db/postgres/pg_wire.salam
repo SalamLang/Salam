@@ -55,6 +55,10 @@ if not SALAM_DB_MOCK:
         pub stmt_sql: Vector<str> = Vector {} as Vector<str>
         pub stmt_name: Vector<str> = Vector {} as Vector<str>
         pub stream: void* = null
+        pub copy_kind: int = 0
+        pub copy_seen: bool = false
+        pub copy_in: str = ""
+        pub copy_out: Vector<str> = Vector {} as Vector<str>
     end
 
     struct _PgResult:
@@ -909,6 +913,7 @@ if not SALAM_DB_MOCK:
         _pq_stmt_forget(c)
         c[0].stmt_sql.Free()
         c[0].stmt_name.Free()
+        c[0].copy_out.Free()
         mem.Free(c[0].rbuf)
         mem.Free(conn)
     end
@@ -974,6 +979,86 @@ if not SALAM_DB_MOCK:
             ret r as void*
         end
         ret _pq_collect(c)
+    end
+
+    func _pg_copy_refuse(c: _PgConn*, why: str):
+        mut o := _out_new()
+        at := _out_begin(o, 102)
+        _out_cstr(o, why)
+        _out_end(o, at)
+        _sent := _pg_send(c, o)
+        mem.Free(o.p)
+    end
+
+    func _pg_copy_send(c: _PgConn*):
+        total := c[0].copy_in.Len()
+        mut from := 0
+        until from < total:
+            n := total - from > 65536 ? 65536 : total - from
+            part := c[0].copy_in.Substr(from, n)
+            mut o := _out_new()
+            at := _out_begin(o, 100)
+            _out_str(o, part)
+            _out_end(o, at)
+            sent := _pg_send(c, o)
+            mem.Free(o.p)
+            mem.Free(part as void*)
+            if not sent:
+                ret
+            end
+            from += n
+        end
+        mut done := _out_new()
+        end_at := _out_begin(done, 99)
+        _out_end(done, end_at)
+        _sent := _pg_send(c, done)
+        mem.Free(done.p)
+    end
+
+    func _pq_copy_in(conn: void*, sql: str, data: str): void*:
+        c := conn as _PgConn*
+        if c[0].stream != null:
+            ret _pg_busy(c)
+        end
+        c[0].copy_kind = 1
+        c[0].copy_seen = false
+        c[0].copy_in = data
+        res := _pq_exec(conn, sql)
+        c[0].copy_kind = 0
+        c[0].copy_in = ""
+        ret res
+    end
+
+    func _pq_copy_out(conn: void*, sql: str): void*:
+        c := conn as _PgConn*
+        if c[0].stream != null:
+            ret _pg_busy(c)
+        end
+        c[0].copy_kind = 2
+        c[0].copy_seen = false
+        res := _pq_exec(conn, sql)
+        c[0].copy_kind = 0
+        ret res
+    end
+
+    func _pq_copy_take(conn: void*): str:
+        c := conn as _PgConn*
+        out := str.Join(c[0].copy_out, "")
+        each part in c[0].copy_out:
+            mem.Free(part as void*)
+        end
+        c[0].copy_out.Clear()
+        ret out
+    end
+
+    func _pq_copy_seen(conn: void*): bool:
+        c := conn as _PgConn*
+        ret c[0].copy_seen
+    end
+
+    func _pq_copy_missing(conn: void*):
+        c := conn as _PgConn*
+        c[0].err = "ERROR:  the statement did not start a COPY\n"
     end
 
     func _pg_read_description(c: _PgConn*, cur: _PgResult*, body: i64, blen: i64):
@@ -1062,12 +1147,18 @@ if not SALAM_DB_MOCK:
                 failed[0].sqlstate = _pg_sqlstate(p, body, blen)
                 c[0].err = failed[0].err
             else  kind == 71:
-                mut fo := _out_new()
-                fat := _out_begin(fo, 102)
-                _out_cstr(fo, "COPY FROM STDIN is not supported")
-                _out_end(fo, fat)
-                _pg_send(c, fo)
-                mem.Free(fo.p)
+                if c[0].copy_kind == 1:
+                    c[0].copy_seen = true
+                    _pg_copy_send(c)
+                else:
+                    _pg_copy_refuse(c, "COPY FROM STDIN needs CopyFrom")
+                end
+            else  kind == 72:
+                c[0].copy_seen = true
+            else  kind == 100:
+                if c[0].copy_kind == 2:
+                    c[0].copy_out.Push(_copy_str(p, body, blen))
+                end
             end
         end
         if failed != null:

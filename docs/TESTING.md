@@ -869,22 +869,34 @@ need it later. A property failure points at the line of the `Property*` call.
 
 ## Coverage: `--cover`
 
-`salam test --cover` rewrites the source files a unit test file pulls in with
-`include "file.salam"` (recursively) so that every statement that starts its own
-line counts how often it runs. Line numbers in failures and panics stay those of
-your files. The test files themselves, the standard library
-and `pure` or `server` functions are not instrumented. After the run it prints
-one line per file with the covered and total statement lines, the lines that
-never ran, and a total. `--cover-out=FILE` also writes the numbers as an lcov
-`.info` file for CI tools. With `--format=json`, `junit` or `teamcity` the table
-goes to standard error, so that standard output holds only the report.
+`salam test --cover` rewrites the source files a unit test file pulls in, so
+that it can count what runs: the files named by `include "file.salam"` or
+`import "example.com/me/lib"`, recursively, and, when such a file is the entry of
+a package directory (`shapes/shapes.salam`), the other files of that directory.
+Line numbers in failures and panics stay those of your files. The test files
+themselves, the standard library, downloaded packages and `pure` or `server`
+functions are not instrumented.
 
-Limits: it counts statement lines, not branches or conditions inside one line;
-a statement written after another one on the same line is not counted; counts
-reach the report only when the test program exits normally (a crashing test
-loses the counts of its run); files that a test only reaches through `import` of
-a package directory are not instrumented; interpreters (`--backend=vm`, `tree`)
-and `--bench` are refused.
+After the run it prints one line per file with the covered and total statement
+lines, the lines that never ran, the functions that were never called, the
+branches that were not all taken, and a total. A branch is an arm of an `if`
+statement (the `else`, written or not, is one too) or an arm of a `switch`.
+`--cover-out=FILE` also writes an lcov `.info` file with line (`DA`), function
+(`FN`) and branch (`BRDA`) records for CI tools. With `--format=json`, `junit`
+or `teamcity` the table goes to standard error, so that standard output holds
+only the report.
+
+`--cover-min=PERCENT` (a whole number from 0 to 100) turns coverage on and makes
+the run fail with exit code 1 when the total line coverage is below it, or when
+no source file could be instrumented.
+
+Limits: branches inside one expression (`and`, `or`, `?:`, `match`, an `if` used
+as a value) and the bodies of loops are not branches; an `if` or `switch` whose
+arm is empty gets no branch record; a function whose body is empty gets no
+function record; a statement written after another one on the same line is not
+counted as a line; counts reach the report only when the test program exits
+normally (a crashing test loses the counts of its run); interpreters
+(`--backend=vm`, `tree`) and `--bench` are refused.
 
 ## Exit codes
 

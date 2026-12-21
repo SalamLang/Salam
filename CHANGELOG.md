@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `device.printer` works on Windows: the printer list, printing a file with the program that owns it, and raw data (such as ESC/POS receipts) straight to the spooler. Paper, landscape and grayscale are refused for shell printing, because Windows takes them from that program. Built for x86-64 and x86 Windows, not run on Windows. Part of #5672.
 - `ai.ocr` reads the text in pictures, Persian included, through an installed Tesseract. Part of #5689.
 - `device.telephony` opens the dialer and the message composer on every platform, and on Android reads the SIM cards and call state, sends SMS and runs USSD codes. Not tried on a phone. Part of #5700.
 - `net.escl` scans from network scanners over eSCL (AirScan): capabilities, flatbed and document feeder, and a multi page PDF of the scans. Part of #5695.

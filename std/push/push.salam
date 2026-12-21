@@ -1,0 +1,512 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "push"
+@fa "اعلان گوشی"
+package push
+
+import compress
+import conv
+import crypto
+import encoding
+import encoding.json
+import google
+import mem
+import net.http
+import net.http2
+import net.tcp
+import str
+import tls
+import time
+
+const _APNS_HOST := "api.push.apple.com"
+const _APNS_SANDBOX_HOST := "api.sandbox.push.apple.com"
+const _APNS_TOKEN_SECONDS := 3000
+const _APNS_MAX_PAYLOAD := 4096
+const _FCM_ENDPOINT := "https://fcm.googleapis.com"
+const _TIMEOUT_MS := 20000
+
+@en "Message"
+@fa "پیام"
+pub struct Message:
+    @en "title"
+    @fa "عنوان"
+    pub title: str = ""
+    @en "body"
+    @fa "متن"
+    pub body: str = ""
+    @en "data"
+    @fa "داده‌ها"
+    pub data: HashMap<str, str> = HashMap {} as HashMap<str, str>
+    @en "badge"
+    @fa "نشان"
+    pub badge: int = -1
+    @en "sound"
+    @fa "صدا"
+    pub sound: str = ""
+    @en "ttl"
+    @fa "ماندگاری"
+    pub ttl: int = -1
+    @en "urgent"
+    @fa "فوری"
+    pub urgent: bool = true
+    @en "collapse_key"
+    @fa "کلید جایگزینی"
+    pub collapse_key: str = ""
+end
+
+@en "Result"
+@fa "نتیجه"
+pub struct Result:
+    @en "ok"
+    @fa "موفق"
+    pub ok: bool = false
+    @en "status"
+    @fa "وضعیت"
+    pub status: int = 0
+    @en "id"
+    @fa "شناسه"
+    pub id: str = ""
+    @en "gone"
+    @fa "منقضی"
+    pub gone: bool = false
+    @en "error"
+    @fa "خطا"
+    pub error: str = ""
+end
+
+@en "Fcm"
+@fa "اف سی ام"
+pub struct Fcm:
+    @en "account"
+    @fa "حساب"
+    pub account: google.ServiceAccount = google.ServiceAccount {}
+    @en "endpoint"
+    @fa "نشانی"
+    pub endpoint: str = "https://fcm.googleapis.com"
+    @en "ok"
+    @fa "معتبر"
+    pub ok: bool = false
+end
+
+@en "Apns"
+@fa "ای پی ان اس"
+pub struct Apns:
+    @en "private_key"
+    @fa "کلید خصوصی"
+    pub private_key: str = ""
+    @en "key_id"
+    @fa "شناسه کلید"
+    pub key_id: str = ""
+    @en "team_id"
+    @fa "شناسه تیم"
+    pub team_id: str = ""
+    @en "bundle_id"
+    @fa "شناسه برنامه"
+    pub bundle_id: str = ""
+    @en "host"
+    @fa "میزبان"
+    pub host: str = "api.push.apple.com"
+    @en "port"
+    @fa "درگاه"
+    pub port: int = 443
+    @en "plain"
+    @fa "بدون رمز"
+    pub plain: bool = false
+    @en "ok"
+    @fa "معتبر"
+    pub ok: bool = false
+    @en "token"
+    @fa "توکن"
+    pub token: str = ""
+    @en "token_at"
+    @fa "زمان توکن"
+    pub token_at: i64 = 0
+end
+
+func _b64url(standard: str): str:
+    mut out := str.Replace(str.Replace(standard, "+", "-"), "/", "_")
+    until out.EndsWith("="):
+        out = out.Substr(0, out.Len() - 1)
+    end
+    ret out
+end
+
+func _part(text: str): str:
+    ret _b64url(encoding.Base64Encode(text))
+end
+
+func _plain_text(s: str, most: int): bool:
+    n := s.Len()
+    if n < 1 or n > most:
+        ret false
+    end
+    repeat n in i:
+        c := (s[i] as u8) as int
+        if c <= 32 or c >= 127:
+            ret false
+        end
+    end
+    ret true
+end
+
+func _alnum(s: str, most: int): bool:
+    n := s.Len()
+    if n < 1 or n > most:
+        ret false
+    end
+    repeat n in i:
+        c := (s[i] as u8) as int
+        if not ((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)):
+            ret false
+        end
+    end
+    ret true
+end
+
+func _project_ok(s: str): bool:
+    ret _plain_text(s, 100) and s.Find("/") < 0 and s.Find("?") < 0 and s.Find("#") < 0 and
+        s.Find("%") < 0
+end
+
+func _quoted(s: str): str:
+    ret "\"" + json.Escape(s) + "\""
+end
+
+func _data_members(data: HashMap<str, str>): str:
+    mut out := ""
+    it := data.Iter()
+    until it.HasNext():
+        if out.Len() > 0:
+            out += ","
+        end
+        out += _quoted(it.Key()) + ":" + _quoted(it.Value())
+        it.Next()
+    end
+    ret out
+end
+
+func _silent(msg: Message): bool:
+    ret msg.title.Len() == 0 and msg.body.Len() == 0 and msg.badge < 0 and msg.sound.Len() == 0
+end
+
+func _fcm_result(status: int, body: str, failure: str): Result:
+    if status == 0:
+        ret Result { error = failure.Len() > 0 ? str.Clone(failure) : "no response" }
+    end
+    if status == 200:
+        ret Result { ok = true, status = status, id = json.Get(body, "name") }
+    end
+    mut code := json.GetPath(body, "error.details.0.errorCode")
+    if code.Len() == 0:
+        code = json.GetPath(body, "error.status")
+    end
+    if code.Len() == 0:
+        code = "HTTP " + conv.FormatInt(status as i64)
+    end
+    ret Result { status = status, gone = code == "UNREGISTERED", error = code }
+end
+
+func _es256(private_key: str, signing_input: str): str:
+    mut key := tls.ParsePrivateKeyPEM(private_key)
+    defer tls.FreePrivateKey(key)
+    if not key.ok or key.ec_scalar.len != 32:
+        ret ""
+    end
+    digest := mem.AllocateZeroed(32 as u64)
+    defer mem.Free(digest)
+    crypto.Sha256Bytes(signing_input as void*, signing_input.Len(), digest)
+    mut signed := false
+    signature := tls.P256Sign(
+        encoding.Base64EncodeBytes(key.ec_scalar.p, 32),
+        encoding.Base64EncodeBytes(digest, 32),
+        signed
+    )
+    if not signed:
+        ret ""
+    end
+    ret _b64url(signature)
+end
+
+func _apns_headers(apns: Apns, jwt: str, device_token: str, msg: Message, size: int): http2.HeaderList:
+    mut hl := http2.HeaderList {}
+    silent := _silent(msg)
+    http2.HeadersAdd(hl, ":method", "POST")
+    http2.HeadersAdd(hl, ":scheme", apns.plain ? "http" : "https")
+    http2.HeadersAdd(hl, ":authority", apns.host)
+    http2.HeadersAdd(hl, ":path", "/3/device/" + device_token)
+    http2.HeadersAddSensitive(hl, "authorization", "bearer " + jwt)
+    http2.HeadersAdd(hl, "apns-topic", apns.bundle_id)
+    http2.HeadersAdd(hl, "apns-push-type", silent ? "background" : "alert")
+    http2.HeadersAdd(hl, "apns-priority", msg.urgent and not silent ? "10" : "5")
+    if msg.ttl >= 0:
+        expires := msg.ttl == 0 ? 0 as i64 : time.Now() + (msg.ttl as i64)
+        http2.HeadersAdd(hl, "apns-expiration", conv.FormatInt(expires))
+    end
+    if msg.collapse_key.Len() > 0:
+        http2.HeadersAdd(hl, "apns-collapse-id", msg.collapse_key)
+    end
+    http2.HeadersAdd(hl, "content-type", "application/json")
+    http2.HeadersAdd(hl, "content-length", conv.FormatInt(size as i64))
+    ret hl
+end
+
+func _apns_one(
+    conn &: http2.Conn, apns &: Apns, device_token: str, msg: Message, payload: str
+): Result:
+    if not _alnum(device_token, 200):
+        ret Result { error = "the device token is not valid" }
+    end
+    jwt := ApnsToken(apns, time.Now())
+    if jwt.Len() == 0:
+        ret Result { error = "the token could not be signed" }
+    end
+    sid := http2.NextStreamId(conn)
+    hl := _apns_headers(apns, jwt, device_token, msg, payload.Len())
+    mut bytes := compress.BufFromStr(payload)
+    defer compress.BufFree(bytes)
+    if not http2.SendHeaders(conn, sid, hl, false) or not http2.SendData(conn, sid, bytes, true):
+        ret Result { error = "the request could not be written" }
+    end
+    if not http2.AwaitStreamEnd(conn, sid, 400):
+        ret Result { error = "no response" }
+    end
+    st := http2.StreamAt(conn, sid)
+    status := conv.AtoiOr(http2.HeadersGet(st.headers, ":status"), 0)
+    mut out := Result { ok = status == 200, status = status }
+    out.id = str.Clone(http2.HeadersGet(st.headers, "apns-id"))
+    if status != 200:
+        answer := compress.BufToStrUnsafe(st.data)
+        out.error = json.Get(answer, "reason")
+        if out.error.Len() == 0:
+            out.error = "HTTP " + conv.FormatInt(status as i64)
+        end
+        out.gone = status == 410
+    end
+    _released := http2.ReleaseStream(conn, sid)
+    ret out
+end
+
+func _apns_open(apns: Apns, problem &: str): http2.Conn:
+    mut transport := http2.Transport {}
+    if apns.plain:
+        sock := tcp.DialTimeout(apns.host, apns.port, _TIMEOUT_MS)
+        if not tcp.ConnOk(sock):
+            problem = "could not connect"
+            ret http2.Conn {}
+        end
+        tcp.SetReadDeadline(sock, _TIMEOUT_MS)
+        transport = http2.PlainTransport(sock.fd)
+    else:
+        mut config := tls.NewConfig(apns.host)
+        config.alpn = "h2"
+        mut secure := tls.Dial(apns.host, apns.port, config)
+        if not tls.ConnOk(secure):
+            tls.FreeError(secure)
+            tls.Close(secure)
+            problem = "could not connect securely"
+            ret http2.Conn {}
+        end
+        tcp.SetReadDeadline(tcp.ConnFromFd(tls.Fd(secure)), _TIMEOUT_MS)
+        transport = http2.TLSTransport(secure)
+    end
+    mut conn := http2.NewConn(transport, false)
+    if not http2.ClientHandshake(conn):
+        problem = "the HTTP/2 handshake failed"
+    end
+    ret conn
+end
+
+@en "NewFcm"
+@fa "اف سی ام جدید"
+pub func NewFcm(service_account: str): Fcm:
+    account := google.ParseServiceAccount(service_account)
+    ret Fcm { account = account, ok = account.ok and _project_ok(account.project_id) }
+end
+
+@en "FcmPayload"
+@fa "بدنه اف سی ام"
+pub func FcmPayload(device_token: str, msg: Message): str:
+    mut out := "{\"message\":{\"token\":" + _quoted(device_token)
+    if msg.title.Len() > 0 or msg.body.Len() > 0:
+        out += ",\"notification\":{\"title\":" + _quoted(msg.title) + ",\"body\":" +
+            _quoted(msg.body) + "}"
+    end
+    if msg.data.Size() > 0:
+        out += ",\"data\":{" + _data_members(msg.data) + "}"
+    end
+    out += ",\"android\":{\"priority\":" + (msg.urgent ? "\"HIGH\"" : "\"NORMAL\"")
+    if msg.ttl >= 0:
+        out += ",\"ttl\":\"" + conv.FormatInt(msg.ttl as i64) + "s\""
+    end
+    if msg.collapse_key.Len() > 0:
+        out += ",\"collapse_key\":" + _quoted(msg.collapse_key)
+    end
+    if msg.sound.Len() > 0:
+        out += ",\"notification\":{\"sound\":" + _quoted(msg.sound) + "}"
+    end
+    out += "}"
+    if msg.badge >= 0 or msg.sound.Len() > 0:
+        mut aps := ""
+        if msg.badge >= 0:
+            aps = "\"badge\":" + conv.FormatInt(msg.badge as i64)
+        end
+        if msg.sound.Len() > 0:
+            aps += (aps.Len() > 0 ? "," : "") + "\"sound\":" + _quoted(msg.sound)
+        end
+        out += ",\"apns\":{\"payload\":{\"aps\":{" + aps + "}}}"
+    end
+    ret out + "}}"
+end
+
+@en "SendFcm"
+@fa "ارسال با اف سی ام"
+pub func SendFcm(fcm: Fcm, device_token: str, msg: Message): Result:
+    if not fcm.ok:
+        ret Result { error = "the service account is not usable" }
+    end
+    if not _plain_text(device_token, 4096):
+        ret Result { error = "the device token is not valid" }
+    end
+    mut signed := false
+    access := google.AccessToken(fcm.account, google.SCOPE_FCM, signed)
+    if not signed:
+        ret Result { error = "no access token for the service account" }
+    end
+    mut headers := http.NewHeaders()
+    defer headers.Free()
+    headers.Put("Content-Type", "application/json; charset=utf-8")
+    headers.Put("Authorization", google.Authorization(access))
+    url := fcm.endpoint + "/v1/projects/" + fcm.account.project_id + "/messages:send"
+    response := http.PostWith(url, FcmPayload(device_token, msg), headers)
+    out := _fcm_result(response.status, http.Body(response), response.err)
+    if out.status == 401:
+        google.Forget(fcm.account)
+    end
+    ret out
+end
+
+@en "NewApns"
+@fa "ای پی ان اس جدید"
+pub func NewApns(
+    private_key: str, key_id: str, team_id: str, bundle_id: str, sandbox: bool = false
+): Apns:
+    mut key := tls.ParsePrivateKeyPEM(private_key)
+    usable := key.ok and key.ec_scalar.len == 32
+    tls.FreePrivateKey(key)
+    ret Apns {
+        private_key = str.Clone(private_key),
+        key_id = str.Clone(key_id),
+        team_id = str.Clone(team_id),
+        bundle_id = str.Clone(bundle_id),
+        host = sandbox ? _APNS_SANDBOX_HOST : _APNS_HOST,
+        ok = usable and _alnum(key_id, 20) and _alnum(team_id, 20) and _plain_text(bundle_id, 200)
+    }
+end
+
+@en "ApnsToken"
+@fa "توکن ای پی ان اس"
+pub func ApnsToken(apns &: Apns, now: i64): str:
+    if not apns.ok:
+        ret ""
+    end
+    if apns.token.Len() > 0 and now >= apns.token_at and
+        now - apns.token_at < (_APNS_TOKEN_SECONDS as i64):
+        ret str.Clone(apns.token)
+    end
+    signing_input := _part("{\"alg\":\"ES256\",\"kid\":\"" + apns.key_id + "\"}") + "." + _part(
+        "{\"iss\":\"" + apns.team_id + "\",\"iat\":" + conv.FormatInt(now) + "}"
+    )
+    signature := _es256(apns.private_key, signing_input)
+    if signature.Len() == 0:
+        ret ""
+    end
+    apns.token = signing_input + "." + signature
+    apns.token_at = now
+    ret str.Clone(apns.token)
+end
+
+@en "ApnsPayload"
+@fa "بدنه ای پی ان اس"
+pub func ApnsPayload(msg: Message): str:
+    mut aps := ""
+    if msg.title.Len() > 0 or msg.body.Len() > 0:
+        aps = "\"alert\":{\"title\":" + _quoted(msg.title) + ",\"body\":" + _quoted(msg.body) + "}"
+    end
+    if msg.badge >= 0:
+        aps += (aps.Len() > 0 ? "," : "") + "\"badge\":" + conv.FormatInt(msg.badge as i64)
+    end
+    if msg.sound.Len() > 0:
+        aps += (aps.Len() > 0 ? "," : "") + "\"sound\":" + _quoted(msg.sound)
+    end
+    if _silent(msg):
+        aps = "\"content-available\":1"
+    end
+    mut out := "{\"aps\":{" + aps + "}"
+    it := msg.data.Iter()
+    until it.HasNext():
+        if it.Key() != "aps":
+            out += "," + _quoted(it.Key()) + ":" + _quoted(it.Value())
+        end
+        it.Next()
+    end
+    ret out + "}"
+end
+
+@en "SendApnsAll"
+@fa "ارسال گروهی با ای پی ان اس"
+pub func SendApnsAll(apns &: Apns, device_tokens: Vector<str>, msg: Message): Vector<Result>:
+    mut out := Vector {} as Vector<Result>
+    payload := ApnsPayload(msg)
+    mut problem := ""
+    if not apns.ok:
+        problem = "the key, key id, team id or bundle id is not usable"
+    else payload.Len() > _APNS_MAX_PAYLOAD:
+        problem = "the message is larger than 4096 bytes"
+    else msg.collapse_key.Len() > 64:
+        problem = "the collapse key is longer than 64 bytes"
+    end
+    if problem.Len() > 0 or device_tokens.Len() == 0:
+        repeat device_tokens.Len():
+            out.Push(Result { error = str.Clone(problem) })
+        end
+        ret out
+    end
+    mut conn := _apns_open(apns, problem)
+    repeat device_tokens.Len() in i:
+        if problem.Len() > 0:
+            out.Push(Result { error = str.Clone(problem) })
+            continue
+        end
+        result := _apns_one(conn, apns, device_tokens.Get(i), msg, payload)
+        if result.status == 0 and not http2.ConnOk(conn):
+            problem = "the connection was closed"
+        end
+        out.Push(result)
+    end
+    if conn.enc.owns:
+        http2.CloseConn(conn)
+    end
+    ret out
+end
+
+@en "SendApns"
+@fa "ارسال با ای پی ان اس"
+pub func SendApns(apns &: Apns, device_token: str, msg: Message): Result:
+    mut tokens := Vector {} as Vector<str>
+    defer tokens.Free()
+    tokens.Push(device_token)
+    mut all := SendApnsAll(apns, tokens, msg)
+    defer all.Free()
+    ret all.Get(0)
+end

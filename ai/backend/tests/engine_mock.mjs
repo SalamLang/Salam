@@ -190,6 +190,11 @@ http.createServer((req, res) => {
       const frac = s.waiting ? 0 : Math.max(0, Math.min(1, (Date.now() - s.start - s.span + 1200) / 1200));
       const done = frac >= 1;
       const text = s.waiting || frac === 0 ? "" : full.slice(0, Math.max(1, Math.floor(full.length * frac)));
+      if (s.prompt.includes("with a long history")) {
+        const step = (text) => ({ info: { role: "assistant", finish: "stop", time: { created: s.start, completed: s.start + 10 }, cost: 0, tokens: { input: 5, output: 5, reasoning: 0, cache: { read: 0, write: 0 } } }, parts: [{ type: "text", text }] });
+        const ask = (text) => ({ info: { role: "user", agent: s.agent, time: { created: s.start } }, parts: [{ type: "text", text }] });
+        return send(200, [ask('old question ]}{["'), step('OLD ANSWER "role": "user" \\ ]}'), ask(s.prompt), step("first half"), ask("(automatic continuation) go on"), step("second half")]);
+      }
       return send(200, [
         { info: { role: "user", agent: s.agent, time: { created: s.start } }, parts: [{ type: "text", text: s.prompt }] },
         { info: { role: "assistant", finish: "tool-calls", time: { created: s.start, completed: s.start + 200 }, cost: 0.0004, tokens: { input: 60, output: 8, reasoning: 2, cache: { read: 200, write: 10 } } }, parts: [{ type: "reasoning", text: "Checking the code first.", time: { start: s.start } }, { type: "tool", tool: "salam_salam_check", state: { status: "completed", input: { source: 'func main:\n    println "trace"\nend' }, output: "OK: 0 errors", time: { start: s.start + 10, end: s.start + 150 } } }] },

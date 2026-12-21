@@ -324,7 +324,7 @@ func _parse_basic_multiline(s: str, n: int, i: int, endpos &: int, err &: Error)
             p++
             continue
         end
-        if c < 32 and c != 9:
+        if (c < 32 and c != 9) or c == 127:
             _fail(
                 err,
                 ErrorKind.Syntax,
@@ -418,6 +418,16 @@ func _parse_basic_string(s: str, n: int, i: int, endpos &: int, err &: Error): s
             ret str.BufStr(sb)
         end
         if c == 10 or c == 13: break end
+        if (c < 32 and c != 9) or c == 127:
+            _fail(
+                err,
+                ErrorKind.Syntax,
+                "a control character is not allowed in a string",
+                p,
+                "toml.invalid_string"
+            )
+            ret ""
+        end
         if c == 92:
             if p + 1 >= n:
                 p = n
@@ -469,6 +479,16 @@ func _parse_literal_string(s: str, n: int, i: int, endpos &: int, err &: Error):
             ret _tsub(s, start, p - start)
         end
         if c == 10 or c == 13: break end
+        if (c < 32 and c != 9) or c == 127:
+            _fail(
+                err,
+                ErrorKind.Syntax,
+                "a control character is not allowed in a string",
+                p,
+                "toml.invalid_string"
+            )
+            ret ""
+        end
         p++
     end
     _unterminated(err, n, i, p)
@@ -575,6 +595,70 @@ func _looks_datetime(tok: str): bool:
         end
     end
     ret true
+end
+
+func _two_digits(bp: i8*, n: int, i: int): int:
+    if i + 1 >= n: ret -1 end
+    a := _ub(bp, i)
+    b := _ub(bp, i + 1)
+    if not _is_digit(a) or not _is_digit(b): ret -1 end
+    ret (a - 48) * 10 + (b - 48)
+end
+
+func _days_in(year: int, month: int): int:
+    if month == 2:
+        if (year % 4 == 0 and year % 100 != 0) or year % 400 == 0: ret 29 end
+        ret 28
+    end
+    if month == 4 or month == 6 or month == 9 or month == 11: ret 30 end
+    ret 31
+end
+
+func _datetime_ok(t: str): bool:
+    n := t.Len()
+    bp := _bp(t)
+    mut i := 0
+    mut has_date := false
+    if n >= 10 and _ub(bp, 4) == 45:
+        hi := _two_digits(bp, n, 0)
+        lo := _two_digits(bp, n, 2)
+        month := _two_digits(bp, n, 5)
+        day := _two_digits(bp, n, 8)
+        if hi < 0 or lo < 0 or month < 1 or month > 12 or _ub(bp, 7) != 45: ret false end
+        if day < 1 or day > _days_in(hi * 100 + lo, month): ret false end
+        has_date = true
+        i = 10
+        if i == n: ret true end
+        sep := _ub(bp, i)
+        if sep != 84 and sep != 116 and sep != 32: ret false end
+        i++
+    end
+    hour := _two_digits(bp, n, i)
+    minute := _two_digits(bp, n, i + 3)
+    if hour < 0 or hour > 23 or minute < 0 or minute > 59 or i + 2 >= n or _ub(bp, i + 2) != 58:
+        ret false
+    end
+    i += 5
+    if i < n and _ub(bp, i) == 58:
+        sec := _two_digits(bp, n, i + 1)
+        if sec < 0 or sec > 60: ret false end
+        i += 3
+        if i < n and _ub(bp, i) == 46:
+            i++
+            start := i
+            until i < n and _is_digit(_ub(bp, i)): i++ end
+            if i == start: ret false end
+        end
+    end
+    if i == n: ret true end
+    if not has_date: ret false end
+    c := _ub(bp, i)
+    if (c == 90 or c == 122) and i + 1 == n: ret true end
+    if c != 43 and c != 45: ret false end
+    oh := _two_digits(bp, n, i + 1)
+    om := _two_digits(bp, n, i + 4)
+    if oh < 0 or oh > 23 or om < 0 or om > 59 or i + 3 >= n or _ub(bp, i + 3) != 58: ret false end
+    ret i + 6 == n
 end
 
 func _digits_ok(s: str, lo: int, hi: int, base: int): bool:
@@ -742,7 +826,23 @@ func _parse_value_d(s: str, n: int, i: int, endpos &: int, err &: Error, depth: 
             joined := tok + " " + clock
             mem.Free(tok as void*)
             mem.Free(clock as void*)
+            if not _datetime_ok(joined):
+                _fail_owned(
+                    err, ErrorKind.Syntax, "invalid date or time '" + joined + "'", p0,
+                    "toml.invalid_datetime"
+                )
+                mem.Free(joined as void*)
+                ret value.ValueNull()
+            end
             ret value.ValueString(joined)
+        end
+        if not _datetime_ok(tok):
+            _fail_owned(
+                err, ErrorKind.Syntax, "invalid date or time '" + tok + "'", p0,
+                "toml.invalid_datetime"
+            )
+            mem.Free(tok as void*)
+            ret value.ValueNull()
         end
         ret value.ValueString(tok)
     end

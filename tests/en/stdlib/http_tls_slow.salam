@@ -1,0 +1,154 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import net.http
+import net.router
+import net.tcp
+import sync
+import tls
+
+mut port := 0
+
+func hello(h: i64):
+    http.Text(http.Ctx(h), "hello")
+end
+
+func echo_len(h: i64):
+    ctx := http.Ctx(h)
+    http.Text(ctx, "body " + http.Body(ctx).Len())
+end
+
+func serve():
+    mut r := router.NewRouter()
+    router.Get(r, "/", hello)
+    router.Post(r, "/echo", echo_len)
+    http.SetKeepAliveIdle(30000)
+    mut s := http.NewServer(port)
+    http.Use(s, r)
+    http.RunTLS(s, "tests/fixtures/ssl/server.crt", "tests/fixtures/ssl/server.key")
+end
+
+func config(): tls.Config:
+    mut cfg := tls.NewConfig("localhost")
+    cfg.insecure_skip_verify = true
+    ret cfg
+end
+
+func dial(): tls.Conn:
+    ret tls.Dial("127.0.0.1", port, config())
+end
+
+func answer(c &: tls.Conn, want: str): bool:
+    tcp.SetReadDeadline(tcp.ConnFromFd(tls.Fd(c)), 5000)
+    mut got := ""
+    until got.Find(want) < 0:
+        part := tls.Read(c, 4096)
+        if part.Len() == 0: break end
+        got += part
+    end
+    ret got.Includes(want)
+end
+
+func probe(): bool:
+    mut c := dial()
+    tls.Write(c, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    ok := answer(c, "hello")
+    tls.Close(c)
+    ret ok
+end
+
+func raw_write(c: tls.Conn, data: str):
+    tcp.Write(tcp.ConnFromFd(tls.Fd(c)), data)
+end
+
+func fragmented():
+    mut cfg := config()
+    cfg.frag_tls = true
+    cfg.frag_tcp = true
+    cfg.frag_delay_ms = 5
+    cfg.frag_writes = 3
+    mut c := tls.Dial("127.0.0.1", port, cfg)
+    tls.Write(c, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    println "fragmented handshake:", answer(c, "hello")
+    tls.Close(c)
+end
+
+func main:
+    port = tcp.FreePort()
+    _ := spawn(serve)
+    println tcp.WaitListening("127.0.0.1", port, 5000)
+    fragmented()
+
+    mut hellos := Vector {} as Vector<tcp.Conn>
+    mut heads := Vector {} as Vector<tls.Conn>
+    mut records := Vector {} as Vector<tls.Conn>
+    mut bodies := Vector {} as Vector<tls.Conn>
+    defer hellos.Free()
+    defer heads.Free()
+    defer records.Free()
+    defer bodies.Free()
+    repeat 16:
+        h := tcp.Dial("127.0.0.1", port)
+        tcp.Write(h, "\x16\x03\x01\x02\x01\x01")
+        hellos.Push(h)
+        mut a := dial()
+        tls.Write(a, "GET / HTTP/1.1\r\nHost: x\r\nX-Slow: ")
+        heads.Push(a)
+        r := dial()
+        raw_write(r, "\x17\x03\x03\x3f\x01a")
+        records.Push(r)
+        mut b := dial()
+        tls.Write(b, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\nabc")
+        bodies.Push(b)
+    end
+    repeat 3 in round:
+        sync.SleepMs(300)
+        each h in hellos:
+            tcp.Write(h, "a")
+        end
+        each c in records:
+            raw_write(c, "a")
+        end
+        repeat heads.Len() in i:
+            mut c := heads.Get(i)
+            tls.Write(c, "a")
+            heads.Set(i, c)
+        end
+        println "round " + round + " with 64 slow TLS clients:", probe()
+    end
+    mut heads_done := 0
+    repeat heads.Len() in i:
+        mut c := heads.Get(i)
+        tls.Write(c, "a\r\nConnection: close\r\n\r\n")
+        if answer(c, "hello"): heads_done++ end
+        tls.Close(c)
+    end
+    mut bodies_done := 0
+    repeat bodies.Len() in i:
+        mut c := bodies.Get(i)
+        tls.Write(c, "def")
+        if answer(c, "body 6"): bodies_done++ end
+        tls.Close(c)
+    end
+    println "heads finished:", heads_done
+    println "bodies finished:", bodies_done
+    repeat records.Len() in i:
+        mut c := records.Get(i)
+        tls.Close(c)
+    end
+    each h in hellos:
+        tcp.Close(h)
+    end
+    println "after:", probe()
+    ret 0
+end

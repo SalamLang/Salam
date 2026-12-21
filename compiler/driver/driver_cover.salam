@@ -16,14 +16,36 @@ include lp "../langpack.salam"
 include lx "../lexer/lexer.salam"
 include ps "../parser/parser.salam"
 include pth "../sal_path.salam"
+include sm "../semantic/semantic.salam"
+include pm "../pkgmgr/pkgmgr.salam"
 
 const kCoverMaxFiles := 400
+const kCoverLine := 0
+const kCoverFunc := 1
+const kCoverHead := 2
+const kCoverArm := 3
 
 mut g_cov_paths := Vector {} as Vector<str>
-mut g_cov_lines := Vector {} as Vector<int>
+mut g_cov_marks := Vector {} as Vector<CoverMark>
+
+struct CoverMark:
+    pub kind: int = 0
+    pub line: int = 0
+    pub name: str = ""
+    pub block: int = 0
+    pub branch: int = 0
+end
+
+struct CoverProbe:
+    pub off: int = 0
+    pub mark: CoverMark = CoverMark {}
+end
+
 
 struct CoverScan:
-    pub offsets: Vector<int> = Vector {}
+    pub probes: Vector<CoverProbe> = Vector {}
+    pub blocks: int = 0
+    pub func_names: Vector<str> = Vector {}
     pub seen_lines: Vector<int> = Vector {}
     pub includes: Vector<str> = Vector {}
     pub has_testing: bool = false
@@ -32,10 +54,25 @@ struct CoverScan:
     pub else_word: str = ""
 end
 
+struct CoverFn:
+    pub name: str = ""
+    pub line: int = 0
+    pub hits: int = 0
+end
+
+struct CoverBranch:
+    pub line: int = 0
+    pub block: int = 0
+    pub branch: int = 0
+    pub taken: int = -1
+end
+
 struct CoverFile:
     pub path: str = ""
     pub lines: Vector<int> = Vector {}
     pub hits: Vector<int> = Vector {}
+    pub funcs: Vector<CoverFn> = Vector {}
+    pub branches: Vector<CoverBranch> = Vector {}
 end
 
 func cover_is_test_path(path: str): bool:
@@ -93,6 +130,10 @@ func cover_indent_of(text: str, ls: int): str:
     ret str.Substr(text, ls, k - ls)
 end
 
+func cover_glues(head: int): bool:
+    ret head == 40 or head == 91 or head == 45 or head == 42 or head == 38 or head == 43
+end
+
 func cover_stmt(a &: at.Ast, text: str, sc &: CoverScan, cid: int):
     c := at.Get(a, cid)
     if c.synthetic:
@@ -110,7 +151,7 @@ func cover_stmt(a &: at.Ast, text: str, sc &: CoverScan, cid: int):
     end
     ls := test_line_start(text, off)
     head := co.ByteAt(text, ls + str.Len(cover_indent_of(text, ls)))
-    if head == 40 or head == 91 or head == 45:
+    if cover_glues(head):
         ret
     end
     if not cover_starts_statement(text, ls, off, sc.else_word):
@@ -120,10 +161,141 @@ func cover_stmt(a &: at.Ast, text: str, sc &: CoverScan, cid: int):
         ret
     end
     sc.seen_lines.Push(ls)
-    sc.offsets.Push(ls)
+    sc.probes.Push(CoverProbe { off = ls + str.Len(cover_indent_of(text, ls)), mark = CoverMark {} })
 end
 
-func cover_walk(a &: at.Ast, text: str, sc &: CoverScan, nid: int, depth: int):
+func cover_probe_pos(text: str, sc &: CoverScan, off: int): int:
+    if off < 0 or off >= str.Len(text):
+        ret -1
+    end
+    ls := test_line_start(text, off)
+    at_line := cover_starts_statement(text, ls, off, sc.else_word)
+    start := at_line ? ls + str.Len(cover_indent_of(text, ls)) : off
+    head := co.ByteAt(text, start)
+    if cover_glues(head):
+        ret -1
+    end
+    if at_line:
+        ret start
+    end
+    mut k := off - 1
+    until k >= ls and (co.ByteAt(text, k) == 32 or co.ByteAt(text, k) == 9):
+        k--
+    end
+    if k >= ls and (co.ByteAt(text, k) == 58 or co.ByteAt(text, k) == 59):
+        ret off
+    end
+    ret -1
+end
+
+func cover_first_pos(a &: at.Ast, text: str, sc &: CoverScan, block: int): int:
+    if block <= 0:
+        ret -1
+    end
+    b := at.Get(a, block)
+    if b.kind != at.AST_BLOCK or b.synthetic or b.list.Len() == 0:
+        ret -1
+    end
+    c := at.Get(a, b.list.Get(0))
+    if c.synthetic:
+        ret -1
+    end
+    ret cover_probe_pos(text, sc, c.begin_index as int)
+end
+
+func cover_line_of(text: str, off: int): int:
+    ret 1 + cover_count_lines(text, 0, off)
+end
+
+func cover_add_branches(text: str, sc &: CoverScan, head: int, arms: Vector<int>, fall: bool):
+    if head < 0 or arms.Len() == 0:
+        ret
+    end
+    line := cover_line_of(text, head)
+    block := sc.blocks
+    sc.blocks++
+    sc.probes.Push(
+        CoverProbe {
+            off = head,
+            mark = CoverMark {
+                kind = kCoverHead,
+                line = line,
+                name = fall ? "fall" : "",
+                block = block,
+                branch = arms.Len()
+            }
+        }
+    )
+    repeat arms.Len() in i:
+        sc.probes.Push(
+            CoverProbe {
+                off = arms.Get(i),
+                mark = CoverMark { kind = kCoverArm, line = line, block = block, branch = i }
+            }
+        )
+    end
+end
+
+func cover_if_chain(a &: at.Ast, text: str, sc &: CoverScan, sid: int):
+    head := cover_probe_pos(text, sc, at.Get(a, sid).begin_index as int)
+    mut arms := Vector {} as Vector<int>
+    defer arms.Free()
+    mut cur := sid
+    mut more := true
+    until more:
+        more = false
+        n := at.Get(a, cur)
+        p := cover_first_pos(a, text, sc, n.b)
+        if p < 0:
+            ret
+        end
+        arms.Push(p)
+        if n.c > 0 and at.KindOf(a, n.c) == at.AST_IF:
+            cur = n.c
+            more = true
+        end
+    end
+    cover_add_branches(text, sc, head, arms, true)
+end
+
+func cover_switch(a &: at.Ast, text: str, sc &: CoverScan, sid: int):
+    head := cover_probe_pos(text, sc, at.Get(a, sid).begin_index as int)
+    mut arms := Vector {} as Vector<int>
+    defer arms.Free()
+    each cid in at.Get(a, sid).list:
+        n := at.Get(a, cid)
+        if n.kind != at.AST_CASE:
+            continue
+        end
+        p := cover_first_pos(a, text, sc, n.b)
+        if p >= 0:
+            arms.Push(p)
+        end
+    end
+    cover_add_branches(text, sc, head, arms, false)
+end
+
+func cover_function(a &: at.Ast, text: str, sc &: CoverScan, nid: int, owner: str):
+    n := at.Get(a, nid)
+    p := cover_first_pos(a, text, sc, n.a)
+    if p < 0 or n.synthetic or str.Len(n.name) == 0:
+        ret
+    end
+    mut name := str.Len(owner) > 0 ? owner + "." + n.name : co.Share(n.name)
+    line := cover_line_of(text, n.begin_index as int)
+    each other in sc.func_names:
+        if str.Equals(other, name):
+            name = name + "@" + conv.FormatInt(line as i64)
+            break
+        end
+    end
+    sc.func_names.Push(name)
+    sc.probes.Push(
+        CoverProbe { off = p, mark = CoverMark { kind = kCoverFunc, line = line, name = name } }
+    )
+end
+
+func cover_walk(a &: at.Ast, text: str, sc &: CoverScan, nid: int, owner: str, depth: int):
     if nid <= 0 or depth > 400:
         ret
     end
@@ -133,20 +305,36 @@ func cover_walk(a &: at.Ast, text: str, sc &: CoverScan, nid: int, depth: int):
         k == at.AST_LAYOUT_COMPONENT or k == at.AST_TYPE:
         ret
     end
-    if k == at.AST_FUNC_DEF and cover_skip_func(n):
-        ret
+    if k == at.AST_FUNC_DEF:
+        if cover_skip_func(n):
+            ret
+        end
+        cover_function(a, text, sc, nid, owner)
     end
     if k == at.AST_BLOCK and not n.synthetic:
         each cid in n.list:
             cover_stmt(a, text, sc, cid)
+            c := at.Get(a, cid)
+            if c.synthetic:
+                continue
+            end
+            if c.kind == at.AST_IF:
+                cover_if_chain(a, text, sc, cid)
+            else c.kind == at.AST_SWITCH:
+                cover_switch(a, text, sc, cid)
+            end
         end
     end
-    cover_walk(a, text, sc, n.a, depth + 1)
-    cover_walk(a, text, sc, n.b, depth + 1)
-    cover_walk(a, text, sc, n.c, depth + 1)
-    cover_walk(a, text, sc, n.d, depth + 1)
+    mut inner := owner
+    if k == at.AST_STRUCT_DEF or k == at.AST_IMPL_DEF:
+        inner = n.name
+    end
+    cover_walk(a, text, sc, n.a, inner, depth + 1)
+    cover_walk(a, text, sc, n.b, inner, depth + 1)
+    cover_walk(a, text, sc, n.c, inner, depth + 1)
+    cover_walk(a, text, sc, n.d, inner, depth + 1)
     each cid2 in n.list:
-        cover_walk(a, text, sc, cid2, depth + 1)
+        cover_walk(a, text, sc, cid2, inner, depth + 1)
     end
 end
 
@@ -167,6 +355,46 @@ func cover_count_lines(text: str, from: int, upto: int): int:
         k++
     end
     ret n
+end
+
+func cover_above_annotations(text: str, off: int): int:
+    mut ls := test_line_start(text, off)
+    until ls > 0:
+        prev := test_line_start(text, ls - 1)
+        if co.ByteAt(text, prev + str.Len(cover_indent_of(text, prev))) != 64:
+            break
+        end
+        ls = prev
+    end
+    ret ls
+end
+
+func cover_root_begin(path: str):
+    sm.SetProjectRootFrom(path)
+end
+
+func cover_root_end():
+    sm.UnpinProjectRoot()
+end
+
+func cover_add_import(a &: at.Ast, path: str, nid: int, includes &: Vector<str>):
+    n := at.Get(a, nid)
+    if n.kind != at.AST_IMPORT or n.value_kind != tok.TV_STRING:
+        ret
+    end
+    entry := sm.ResolveImportNode(a, pth.PathDir(path), nid, "")
+    if str.Len(entry) == 0 or not str.EndsWith(entry, ".salam") or not os.Exists(entry):
+        ret
+    end
+    cache := pth.PathNormalize(pm.PkgRoot()) + "/"
+    mut files := sm.PackageFiles(entry)
+    defer files.Free()
+    each f in files:
+        clean := pth.PathNormalize(f)
+        if not str.StartsWith(clean, cache):
+            includes.Push(clean)
+        end
+    end
 end
 
 func cover_instrument_file(path: str, base_id: int, count &: int, includes &: Vector<str>): bool:
@@ -202,17 +430,20 @@ func cover_instrument_file(path: str, base_id: int, count &: int, includes &: Ve
             if str.Equals(spec, "testing") or lp.IdentEqual(spec, "آزمایش"):
                 sc.has_testing = true
             end
-            if n.value_kind == tok.TV_STRING and str.EndsWith(n.value_str, ".salam"):
-                includes.Push(pth.PathNormalize(pth.PathFrom(pth.PathDir(path), n.value_str)))
-            end
+            cover_add_import(a, path, nid, includes)
         end
-        cover_walk(a, text, sc, nid, 0)
+        cover_walk(a, text, sc, nid, "", 0)
     end
     at.FreeAst(a)
-    if sc.offsets.Len() == 0:
+    if sc.probes.Len() == 0:
         ret true
     end
-    sort.Sort(sc.offsets)
+    mut order := Vector {} as Vector<i64>
+    defer order.Free()
+    repeat sc.probes.Len() in pi:
+        order.Push((sc.probes.Get(pi).off as i64) * 1000000 + (pi as i64))
+    end
+    sort.Sort(order)
     fa := sc.pack == lp.LP_FA
     call_open := (fa ? "آزمایش.ثبت پوشش(" : "testing.CoverHit(")
     mut import_off := -1
@@ -222,7 +453,7 @@ func cover_instrument_file(path: str, base_id: int, count &: int, includes &: Ve
             fa ? "آزمایش" : "testing"
         ) + " "
         if sc.first_node >= 0:
-            import_off = test_line_start(text, sc.first_node)
+            import_off = cover_above_annotations(text, sc.first_node)
         end
     end
     mut b := str.NewBuilder()
@@ -232,8 +463,9 @@ func cover_instrument_file(path: str, base_id: int, count &: int, includes &: Ve
     mut lpos := 0
     mut done_import := import_off < 0
     mut idx := 0
-    until idx < sc.offsets.Len():
-        o := sc.offsets.Get(idx)
+    until idx < order.Len():
+        probe := sc.probes.Get((order.Get(idx) % 1000000) as int)
+        o := probe.off
         if not done_import and import_off <= o:
             cover_emit_to(b, text, pos, import_off)
             str.BufAppend(b, import_text)
@@ -241,15 +473,19 @@ func cover_instrument_file(path: str, base_id: int, count &: int, includes &: Ve
         end
         line += cover_count_lines(text, lpos, o)
         lpos = o
-        cover_emit_to(b, text, pos, o + str.Len(cover_indent_of(text, o)))
+        cover_emit_to(b, text, pos, o)
         id := base_id + idx
         str.BufAppend(b, call_open + conv.FormatInt(id as i64) + ") ")
+        mut mark := probe.mark
+        if mark.kind == kCoverLine:
+            mark.line = line
+        end
         g_cov_paths.Push(path)
-        g_cov_lines.Push(line)
+        g_cov_marks.Push(mark)
         idx++
     end
     cover_emit_to(b, text, pos, str.Len(text))
-    count = sc.offsets.Len()
+    count = sc.probes.Len()
     src.SetOverlay(path, str.BufStr(b))
     ret true
 end
@@ -269,12 +505,7 @@ func cover_scan_includes(path: str, includes &: Vector<str>):
     tok.StreamFree(toks)
     if lexed and parsed:
         each nid in at.Get(a, prog).list:
-            n := at.Get(a, nid)
-            if n.kind == at.AST_IMPORT and n.value_kind == tok.TV_STRING and str.EndsWith(
-                n.value_str, ".salam"
-            ):
-                includes.Push(pth.PathNormalize(pth.PathFrom(pth.PathDir(path), n.value_str)))
-            end
+            cover_add_import(a, path, nid, includes)
         end
     end
     at.FreeAst(a)
@@ -282,7 +513,8 @@ end
 
 func cover_prepare(path: str): int:
     g_cov_paths = Vector {} as Vector<str>
-    g_cov_lines = Vector {} as Vector<int>
+    g_cov_marks = Vector {} as Vector<CoverMark>
+    cover_root_begin(path)
     mut todo := Vector {} as Vector<str>
     mut done := Vector {} as Vector<str>
     defer todo.Free()
@@ -315,6 +547,7 @@ func cover_prepare(path: str): int:
         end
         more.Free()
     end
+    cover_root_end()
     ret total
 end
 
@@ -351,13 +584,58 @@ func cover_flush(opt &: Dr, dump: str, total: int):
     if os.Exists(opt.test_cover_data):
         body = os.ReadFile(opt.test_cover_data)
     end
+    mut head := -1
+    mut armed := Vector {} as Vector<int>
+    defer armed.Free()
     repeat total in i:
-        body += g_cov_paths.Get(i) + "\t" + conv.FormatInt(
-            g_cov_lines.Get(i) as i64
-        ) + "\t" + conv.FormatInt(hits.Get(i) as i64) + "\n"
+        m := g_cov_marks.Get(i)
+        p := g_cov_paths.Get(i)
+        if m.kind == kCoverLine:
+            body += p + "\t" + cover_num(m.line) + "\t" + cover_num(hits.Get(i)) + "\n"
+        else m.kind == kCoverFunc:
+            body += "F\t" + p + "\t" + cover_num(m.line) + "\t" + m.name + "\t" + cover_num(
+                hits.Get(i)
+            ) + "\n"
+        end
+    end
+    repeat total in h:
+        hm := g_cov_marks.Get(h)
+        if hm.kind != kCoverHead:
+            continue
+        end
+        head = hits.Get(h)
+        mut left := head
+        hp := g_cov_paths.Get(h)
+        repeat total in j:
+            am := g_cov_marks.Get(j)
+            if am.kind != kCoverArm or am.block != hm.block or not str.Equals(
+                g_cov_paths.Get(j), hp
+            ):
+                continue
+            end
+            left -= hits.Get(j)
+            body += cover_branch_row(
+                hp, hm.line, hm.block, am.branch, head > 0 ? hits.Get(j) : -1
+            )
+        end
+        if str.Equals(hm.name, "fall"):
+            body += cover_branch_row(
+                hp, hm.line, hm.block, hm.branch, head > 0 ? (left > 0 ? left : 0) : -1
+            )
+        end
     end
     _w := io.WriteFile(opt.test_cover_data, body)
     _rm := os.Remove(dump)
+end
+
+func cover_num(n: int): str:
+    ret conv.FormatInt(n as i64)
+end
+
+func cover_branch_row(path: str, line: int, block: int, branch: int, taken: int): str:
+    ret "B\t" + path + "\t" + cover_num(line) + "\t" + cover_num(block) + "\t" + cover_num(
+        branch
+    ) + "\t" + cover_num(taken) + "\n"
 end
 
 func cover_file_index(files &: Vector<CoverFile>, path: str): int:
@@ -427,43 +705,202 @@ func cover_pad(s: str, width: int): str:
     ret out
 end
 
-func cover_report(opt &: Dr, dumps: Vector<str>):
+func cover_file_of(files &: Vector<CoverFile>, path: str): int:
+    fi := cover_file_index(files, path)
+    if fi >= 0:
+        ret fi
+    end
+    files.Push(CoverFile { path = path })
+    ret files.Len() - 1
+end
+
+func cover_add_line(cf &: CoverFile, ln: int, h: int):
+    repeat cf.lines.Len() in k:
+        if cf.lines.Get(k) == ln:
+            cf.hits.Set(k, cf.hits.Get(k) + h)
+            ret
+        end
+    end
+    cf.lines.Push(ln)
+    cf.hits.Push(h)
+end
+
+func cover_add_func(cf &: CoverFile, name: str, ln: int, h: int):
+    repeat cf.funcs.Len() in k:
+        mut f := cf.funcs.Get(k)
+        if str.Equals(f.name, name):
+            f.hits += h
+            cf.funcs.Set(k, f)
+            ret
+        end
+    end
+    cf.funcs.Push(CoverFn { name = name, line = ln, hits = h })
+end
+
+func cover_add_branch(cf &: CoverFile, br: CoverBranch):
+    repeat cf.branches.Len() in k:
+        mut b := cf.branches.Get(k)
+        if b.line == br.line and b.block == br.block and b.branch == br.branch:
+            if br.taken >= 0:
+                b.taken = (b.taken > 0 ? b.taken : 0) + br.taken
+                cf.branches.Set(k, b)
+            end
+            ret
+        end
+    end
+    cf.branches.Push(br)
+end
+
+func cover_read_rows(files &: Vector<CoverFile>, text: str):
+    lines := str.Split(text, "\n")
+    defer lines.Free()
+    each l in lines:
+        parts := str.Split(l, "\t")
+        if parts.Len() == 3:
+            fi := cover_file_of(files, parts.Get(0))
+            mut cf := files.Get(fi)
+            cover_add_line(
+                cf,
+                conv.ParseIntOr(parts.Get(1), 0) as int,
+                conv.ParseIntOr(parts.Get(2), 0) as int
+            )
+            files.Set(fi, cf)
+        else parts.Len() == 5 and str.Equals(parts.Get(0), "F"):
+            fi2 := cover_file_of(files, parts.Get(1))
+            mut cf2 := files.Get(fi2)
+            cover_add_func(
+                cf2,
+                parts.Get(3),
+                conv.ParseIntOr(parts.Get(2), 0) as int,
+                conv.ParseIntOr(parts.Get(4), 0) as int
+            )
+            files.Set(fi2, cf2)
+        else parts.Len() == 6 and str.Equals(parts.Get(0), "B"):
+            fi3 := cover_file_of(files, parts.Get(1))
+            mut cf3 := files.Get(fi3)
+            cover_add_branch(
+                cf3,
+                CoverBranch {
+                    line = conv.ParseIntOr(parts.Get(2), 0) as int,
+                    block = conv.ParseIntOr(parts.Get(3), 0) as int,
+                    branch = conv.ParseIntOr(parts.Get(4), 0) as int,
+                    taken = conv.ParseIntOr(parts.Get(5), -1) as int
+                }
+            )
+            files.Set(fi3, cf3)
+        end
+        parts.Free()
+    end
+end
+
+func cover_sorted_lines(cf: CoverFile): Vector<int>:
+    mut order := Vector {} as Vector<int>
+    repeat cf.lines.Len() in i:
+        order.Push(cf.lines.Get(i))
+    end
+    sort.Sort(order)
+    ret order
+end
+
+func cover_hits_of(cf: CoverFile, ln: int): int:
+    repeat cf.lines.Len() in k:
+        if cf.lines.Get(k) == ln:
+            ret cf.hits.Get(k)
+        end
+    end
+    ret 0
+end
+
+func cover_say_functions(opt &: Dr, cf: CoverFile):
+    mut never := ""
+    mut called := 0
+    each f in cf.funcs:
+        if f.hits > 0:
+            called++
+        else:
+            never += (str.Len(never) > 0 ? ", " : "") + f.name
+        end
+    end
+    if str.Len(never) > 0:
+        say_line(
+            opt.test_format,
+            "    " + i18.Tr("functions") + ": " + cover_num(called) + "/" + cover_num(
+                cf.funcs.Len()
+            ) + ", " + i18.Tr("never called") + ": " + never
+        )
+    end
+end
+
+func cover_say_branches(opt &: Dr, cf: CoverFile):
+    mut missed := Vector {} as Vector<int>
+    defer missed.Free()
+    mut taken := 0
+    each b in cf.branches:
+        if b.taken > 0:
+            taken++
+        else not cover_has_int(missed, b.line):
+            missed.Push(b.line)
+        end
+    end
+    if missed.Len() > 0:
+        sort.Sort(missed)
+        say_line(
+            opt.test_format,
+            "    " + i18.Tr("branches") + ": " + cover_num(taken) + "/" + cover_num(
+                cf.branches.Len()
+            ) + ", " + i18.Tr("not all taken at lines") + ": " + cover_ranges(missed)
+        )
+    end
+end
+
+func cover_lcov(files &: Vector<CoverFile>): str:
+    mut lc := "TN:\n"
+    repeat files.Len() in i:
+        cf := files.Get(i)
+        lc += "SF:" + cf.path + "\n"
+        mut fnh := 0
+        each f in cf.funcs:
+            lc += "FN:" + cover_num(f.line) + "," + f.name + "\n"
+        end
+        each g in cf.funcs:
+            lc += "FNDA:" + cover_num(g.hits) + "," + g.name + "\n"
+            if g.hits > 0:
+                fnh++
+            end
+        end
+        lc += "FNF:" + cover_num(cf.funcs.Len()) + "\nFNH:" + cover_num(fnh) + "\n"
+        mut brh := 0
+        each b in cf.branches:
+            lc += "BRDA:" + cover_num(b.line) + "," + cover_num(b.block) + "," + cover_num(
+                b.branch
+            ) + "," + (b.taken < 0 ? "-" : cover_num(b.taken)) + "\n"
+            if b.taken > 0:
+                brh++
+            end
+        end
+        lc += "BRF:" + cover_num(cf.branches.Len()) + "\nBRH:" + cover_num(brh) + "\n"
+        mut order := cover_sorted_lines(cf)
+        mut lh := 0
+        each ln in order:
+            h := cover_hits_of(cf, ln)
+            if h > 0:
+                lh++
+            end
+            lc += "DA:" + cover_num(ln) + "," + cover_num(h) + "\n"
+        end
+        lc += "LF:" + cover_num(order.Len()) + "\nLH:" + cover_num(lh) + "\nend_of_record\n"
+        order.Free()
+    end
+    ret lc
+end
+
+func cover_report(opt &: Dr, dumps: Vector<str>): bool:
     mut files := Vector {} as Vector<CoverFile>
     defer files.Free()
     each dp in dumps:
-        if not os.Exists(dp):
-            continue
+        if os.Exists(dp):
+            cover_read_rows(files, os.ReadFile(dp))
         end
-        lines := str.Split(os.ReadFile(dp), "\n")
-        each l in lines:
-            parts := str.Split(l, "\t")
-            if parts.Len() == 3:
-                p := parts.Get(0)
-                ln := conv.ParseIntOr(parts.Get(1), 0) as int
-                h := conv.ParseIntOr(parts.Get(2), 0) as int
-                mut fi := cover_file_index(files, p)
-                if fi < 0:
-                    files.Push(CoverFile { path = p })
-                    fi = files.Len() - 1
-                end
-                mut cf := files.Get(fi)
-                mut at_i := -1
-                repeat cf.lines.Len() in k:
-                    if cf.lines.Get(k) == ln:
-                        at_i = k
-                    end
-                end
-                if at_i < 0:
-                    cf.lines.Push(ln)
-                    cf.hits.Push(h)
-                else:
-                    cf.hits.Set(at_i, cf.hits.Get(at_i) + h)
-                end
-                files.Set(fi, cf)
-            end
-            parts.Free()
-        end
-        lines.Free()
     end
     if files.Len() == 0:
         say_line(
@@ -472,36 +909,26 @@ func cover_report(opt &: Dr, dumps: Vector<str>):
                 "coverage: no instrumented source files (a unit test file must include the code it tests)"
             )
         )
-        ret
+        ret opt.test_cover_min <= 0
     end
     mut all_lines := 0
     mut all_hit := 0
     say_line(opt.test_format, i18.Tr("coverage"))
-    repeat files.Len() in fi2:
-        cf := files.Get(fi2)
-        mut order := Vector {} as Vector<int>
-        repeat cf.lines.Len() in oi:
-            order.Push(cf.lines.Get(oi))
-        end
-        sort.Sort(order)
+    repeat files.Len() in fi:
+        cf := files.Get(fi)
+        mut order := cover_sorted_lines(cf)
         mut hit := 0
         mut missed := Vector {} as Vector<int>
-        each ln2 in order:
-            mut h2 := 0
-            repeat cf.lines.Len() in k2:
-                if cf.lines.Get(k2) == ln2:
-                    h2 = cf.hits.Get(k2)
-                end
-            end
-            if h2 > 0:
+        each ln in order:
+            if cover_hits_of(cf, ln) > 0:
                 hit++
             else:
-                missed.Push(ln2)
+                missed.Push(ln)
             end
         end
         all_lines += order.Len()
         all_hit += hit
-        counted := conv.FormatInt(hit as i64) + "/" + conv.FormatInt(order.Len() as i64)
+        counted := cover_num(hit) + "/" + cover_num(order.Len())
         say_line(
             opt.test_format,
             "  " + cover_pad(cf.path, 40) + " " + counted + " " + cover_percent(hit, order.Len()) + "%"
@@ -511,10 +938,12 @@ func cover_report(opt &: Dr, dumps: Vector<str>):
                 opt.test_format, "    " + i18.Tr("uncovered lines") + ": " + cover_ranges(missed)
             )
         end
+        cover_say_functions(opt, cf)
+        cover_say_branches(opt, cf)
         order.Free()
         missed.Free()
     end
-    summed := conv.FormatInt(all_hit as i64) + "/" + conv.FormatInt(all_lines as i64)
+    summed := cover_num(all_hit) + "/" + cover_num(all_lines)
     say_line(
         opt.test_format,
         "  " + cover_pad(i18.Tr("total"), 40) + " " + summed + " " + cover_percent(
@@ -522,33 +951,17 @@ func cover_report(opt &: Dr, dumps: Vector<str>):
         ) + "%"
     )
     if str.Len(opt.test_cover_out) > 0:
-        mut lc := "TN:\n"
-        repeat files.Len() in fi3:
-            cf3 := files.Get(fi3)
-            mut order3 := Vector {} as Vector<int>
-            repeat cf3.lines.Len() in oi3:
-                order3.Push(cf3.lines.Get(oi3))
-            end
-            sort.Sort(order3)
-            lc += "SF:" + cf3.path + "\n"
-            mut lh := 0
-            each ln3 in order3:
-                mut h3 := 0
-                repeat cf3.lines.Len() in k3:
-                    if cf3.lines.Get(k3) == ln3:
-                        h3 = cf3.hits.Get(k3)
-                    end
-                end
-                if h3 > 0:
-                    lh++
-                end
-                lc += "DA:" + conv.FormatInt(ln3 as i64) + "," + conv.FormatInt(h3 as i64) + "\n"
-            end
-            lc += "LF:" + conv.FormatInt(order3.Len() as i64) + "\nLH:" + conv.FormatInt(
-                lh as i64
-            ) + "\nend_of_record\n"
-            order3.Free()
-        end
-        save_report(opt.test_cover_out, lc)
+        save_report(opt.test_cover_out, cover_lcov(files))
     end
+    if (all_hit as i64) * 100 < (opt.test_cover_min as i64) * (all_lines as i64):
+        io.EPrintln(
+            co.Format2(
+                i18.Tr("salam test: line coverage %s%% is below --cover-min=%d"),
+                co.ArgStr(cover_percent(all_hit, all_lines)),
+                co.ArgInt(opt.test_cover_min as i64)
+            )
+        )
+        ret false
+    end
+    ret true
 end

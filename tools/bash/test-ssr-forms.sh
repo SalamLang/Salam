@@ -183,7 +183,11 @@ upload() {
 upload kept.txt
 echo "status $(post "$spool" -d '')"
 upload spooled.txt
-printf -- '--b\r\nContent-Disposition: form-data; name="%s"\r\n\r\nAnn\r\n--b\r\nContent-Disposition: form-data; name="out"\r\n\r\n%s\r\n--b\r\nContent-Disposition: form-data; name="%s"; filename=""\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--b--\r\n' "$m_name" "$work/none.txt" "$f_photo" >empty.txt
+{
+    printf -- '--b\r\nContent-Disposition: form-data; name="%s"\r\n\r\nAnn\r\n' "$m_name"
+    printf -- '--b\r\nContent-Disposition: form-data; name="out"\r\n\r\n%s\r\n' "$work/none.txt"
+    printf -- '--b\r\nContent-Disposition: form-data; name="%s"; filename=""\r\n\r\n\r\n--b--\r\n' "$f_photo"
+} >empty.txt
 echo "status $(post "$avatar" -H "Content-Type: multipart/form-data; boundary=b" --data-binary @empty.txt)"
 refused
 echo "status $(post "$avatar" -d "$m_name=Ann&out=$work/none.txt&$f_photo=pic.txt")"

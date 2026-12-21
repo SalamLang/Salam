@@ -20,6 +20,7 @@ import net.router
 import net.mime
 import net.devreload
 import net.metrics
+import log
 import net.internal.rendergate
 import io
 import encoding.json
@@ -192,6 +193,8 @@ mut _pc_bg_key := ""
 mut _pc_bg_rule := 0
 
 mut _mx_on := false
+
+mut _access_log := false
 
 mut _mx_req := metrics.NewCounter("ssr_requests_total", "Requests answered, by method, kind and status.")
 
@@ -2772,8 +2775,59 @@ func _mx_method(m: str): str:
     end
 end
 
+func _log_byte(s: str, i: int): int:
+    p := s as u8*
+    ret p[i] as int
+end
+
+func _log_path(path: str): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    repeat path.Len() in i:
+        ch := _log_byte(path, i)
+        if ch < 32 or ch == 127:
+            str.BufAppend(b, "?")
+        else:
+            str.BufAppendChar(b, ch)
+        end
+    end
+    ret str.BufStr(b)
+end
+
+func _log_request(c: i64, kind: str, ms: i64):
+    mut keys := Vector {} as Vector<str>
+    mut vals := Vector {} as Vector<str>
+    defer keys.Free()
+    defer vals.Free()
+    path := _log_path(http.Path(c))
+    status := conv.FormatInt(http.Status(c) as i64)
+    took := conv.FormatInt(ms)
+    trace := http.TraceIdOf(http.Header(c, "traceparent"))
+    keys.Push("method")
+    vals.Push(_mx_method(http.Method(c)))
+    keys.Push("path")
+    vals.Push(path)
+    keys.Push("kind")
+    vals.Push(kind)
+    keys.Push("status")
+    vals.Push(status)
+    keys.Push("ms")
+    vals.Push(took)
+    if trace.Len() > 0:
+        keys.Push("trace")
+        vals.Push(trace)
+    end
+    log.InfoKV("ssr", keys, vals)
+    _free(path)
+    _free(status)
+    _free(took)
+    if trace.Len() > 0: _free(trace) end
+end
+
 func _mx_done(c: i64, kind: str, began: i64):
     ms := sync.NowMs() - began
+    if _access_log: _log_request(c, kind, ms) end
+    if not _mx_on: ret end
     m := metrics.Label("method", _mx_method(http.Method(c)))
     k := metrics.Label("kind", kind)
     s := metrics.Label("status", conv.FormatInt(http.Status(c) as i64))
@@ -2787,7 +2841,7 @@ func _mx_done(c: i64, kind: str, began: i64):
 end
 
 func _mx_fallback(c: i64):
-    if not _mx_on:
+    if not _mx_on and not _access_log:
         _fallback(c)
         ret
     end
@@ -2797,7 +2851,7 @@ func _mx_fallback(c: i64):
 end
 
 func _mx_fn(c: i64):
-    if not _mx_on:
+    if not _mx_on and not _access_log:
         _fn_endpoint(c)
         ret
     end
@@ -2807,7 +2861,7 @@ func _mx_fn(c: i64):
 end
 
 func _mx_form(c: i64):
-    if not _mx_on:
+    if not _mx_on and not _access_log:
         _form_endpoint(c)
         ret
     end
@@ -2825,6 +2879,7 @@ func _mx_endpoint(c: i64):
             ret
         end
     end
+    metrics.UpdateProcess()
     metrics.Handler(c)
 end
 
@@ -3239,6 +3294,7 @@ end
 @fa "نصب"
 pub func Mount(r &: router.Router):
     SetGzipFromEnv()
+    _access_log = env.Get("SALAM_SSR_ACCESS_LOG") == "1"
     path := env.Get("SALAM_SSR_METRICS")
     if str.StartsWith(path, "/") and not str.StartsWith(path, "/_salam/"):
         _mx_on = true

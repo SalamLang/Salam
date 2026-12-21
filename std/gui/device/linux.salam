@@ -15,6 +15,7 @@ package device
 
 if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
     import conv
+    import filepath
     import io
     import mem
     import os
@@ -289,6 +290,122 @@ if not defined(SALAM_JS) and SALAM_OS_LINUX and not SALAM_OS_ANDROID:
         if st.status_text.Len() > 0:
             mem.Free(st.status_text as void*)
         end
+    end
+
+    func _lx_program(): str:
+        image := os.Env("APPIMAGE")
+        if image.Len() > 0:
+            ret image
+        end
+        ret os.RealPath("/proc/self/exe")
+    end
+
+    func _lx_exec_arg(path: str): str:
+        mut sb := str.NewBuilder()
+        str.BufAppendChar(sb, 34)
+        bytes := path as u8*
+        repeat path.Len() in i:
+            c := bytes[i] as int
+            if c == 92:
+                str.BufAppend(sb, "\\\\\\")
+            else c == 34 or c == 96 or c == 36:
+                str.BufAppend(sb, "\\\\")
+            else c == 37:
+                str.BufAppendChar(sb, 37)
+            end
+            str.BufAppendChar(sb, c)
+        end
+        str.BufAppendChar(sb, 34)
+        out := str.BufStr(sb)
+        str.BufFree(sb)
+        ret out
+    end
+
+    func _lx_applications(): str:
+        base := os.Env("XDG_DATA_HOME")
+        defer mem.Free(base as void*)
+        if base.Len() > 0:
+            ret filepath.Join(base, "applications")
+        end
+        home := os.Env("HOME")
+        defer mem.Free(home as void*)
+        if home.Len() == 0:
+            ret str.Clone("")
+        end
+        share := filepath.Join(home, ".local/share")
+        defer mem.Free(share as void*)
+        ret filepath.Join(share, "applications")
+    end
+
+    func _lx_url_entry(scheme: str): str:
+        front := str.Concat(_dk_app_id(), "-")
+        named := str.Concat(front, scheme)
+        out := str.Concat(named, "-url.desktop")
+        mem.Free(front as void*)
+        mem.Free(named as void*)
+        ret out
+    end
+
+    func _lx_url_text(program: str, mime: str): str:
+        quoted := _lx_exec_arg(program)
+        mut sb := str.NewBuilder()
+        str.BufAppend(sb, "[Desktop Entry]\nType=Application\nName=")
+        str.BufAppend(sb, _dk_app_id())
+        str.BufAppend(sb, "\nExec=")
+        str.BufAppend(sb, quoted)
+        str.BufAppend(sb, " %u\nTerminal=false\nNoDisplay=true\nMimeType=")
+        str.BufAppend(sb, mime)
+        str.BufAppend(sb, ";\n")
+        out := str.BufStr(sb)
+        str.BufFree(sb)
+        mem.Free(quoted as void*)
+        ret out
+    end
+
+    func _dk_can_register_scheme(): bool:
+        ret true
+    end
+
+    func _dk_register_scheme(scheme: str): bool:
+        dir := _lx_applications()
+        defer mem.Free(dir as void*)
+        program := _lx_program()
+        defer mem.Free(program as void*)
+        if dir.Len() == 0 or program.Len() == 0 or program.Includes("\n") or program.Includes("\r"):
+            ret false
+        end
+        _made := os.MkdirAll(dir)
+        entry := _lx_url_entry(scheme)
+        defer mem.Free(entry as void*)
+        path := filepath.Join(dir, entry)
+        defer mem.Free(path as void*)
+        mime := str.Concat("x-scheme-handler/", scheme)
+        defer mem.Free(mime as void*)
+        text := _lx_url_text(program, mime)
+        defer mem.Free(text as void*)
+        if io.WriteFile(path, text) < 0:
+            ret false
+        end
+        mut args := Vector {} as Vector<str>
+        args.Push("default")
+        args.Push(entry)
+        args.Push(mime)
+        code := _dk_run("xdg-mime", args)
+        args.Free()
+        ret code == 0
+    end
+
+    func _dk_unregister_scheme(scheme: str): bool:
+        dir := _lx_applications()
+        defer mem.Free(dir as void*)
+        if dir.Len() == 0:
+            ret false
+        end
+        entry := _lx_url_entry(scheme)
+        defer mem.Free(entry as void*)
+        path := filepath.Join(dir, entry)
+        defer mem.Free(path as void*)
+        ret os.Exists(path) and os.Remove(path) == 0
     end
 
     func _dk_platform(): str:

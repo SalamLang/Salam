@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A new package `net.http.download` (Persian `شبکه.اچ تی تی پی.بارگیری`) saves a large file over HTTP in parts and goes on where it stopped after a lost connection or a restart, using range requests and a check that the file on the server is still the same. Part of #5691.
 - `device.authsession` works in web pages: the sign-in page opens in a new window, the callback must be on the page's own origin, and the window is closed once it gets there. `Loopback` returns that origin plus the path. A provider that sends `Cross-Origin-Opener-Policy: same-origin` shows as cancelled. Tested with a stand-in window in node, not in a browser. Part of #5696.
 - A page server can list parameter routes in `sitemap.xml`: `sitemap_paths = "PostPaths"` in the `[web]` table of `salam.toml` names a `server func` returning `Vector<str>`, which the server calls when it answers `/sitemap.xml`. Fixes #6249.
 - A `db.Pool` connection can bind parameters. `db.NewPoolOpenBound(limit, open)` takes an opener that returns a `dyn db.BoundConnection` (`sqlite.BoundConn`, `mysql.BoundConn` or `postgres.BoundConn`), `db.AddBound(pool, c)` adds one, and `db.ArgsConn(pool, lease)` gives the leased connection as a `dyn db.ArgsConnection`. A lease without binding gives one whose `Ok()` is false. `db.NewPoolOpen`, `db.Add` and `db.Conn` work as before. Checked on SQLite, PostgreSQL 16 and MariaDB 11.4. Fixes #5868.

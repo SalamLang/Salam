@@ -158,6 +158,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The HTTP server on Linux (plain HTTP, event loop) no longer keeps a worker waiting for an in-memory request body: the connection is parked until more bytes arrive. A parked body that stops or arrives too slowly now gets 408 instead of reaching the handler cut short. Part of #6115.
 - `db.mysql`: `QueryArgs` returned every signed `INT` and `MEDIUMINT` value 4294967296 too large (1 read as 4294967297), so `Text`, `Int64` and `Float` were wrong while `Int` hid it by truncating. Checked against MariaDB 11.4 and MySQL 8.4. Fixes #6215.
 - `log` text lines: `log.Field` (and the `...KV` functions) escape line breaks, tabs, other control bytes and backslashes, so a value taken from a request can no longer start a forged log line.
 - An ended session stays ended: `session.Destroy` and `DestroyByValue` wait for a running `StoreValue`, which could save the session back, and `RedisStore.Touch` in another process no longer recreates a deleted key.

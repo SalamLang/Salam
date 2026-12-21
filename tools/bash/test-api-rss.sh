@@ -178,6 +178,8 @@ expect="39"
 kind "nested output with fresh lists" 200 GET /nested ""
 expect="39"
 kind "nested output with a list store keeps" 200 GET /nested_kept ""
+expect="39"
+kind "two nested outputs, one not proven" 200 GET /nested_mixed ""
 stop
 
 start inputs "$work/inputs"

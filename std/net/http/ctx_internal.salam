@@ -26,6 +26,7 @@ import filepath
 import fs
 import crypto
 import os
+import sync
 
 extern:
     func fopen(path: str, mode: str): void *
@@ -42,6 +43,10 @@ end
 pub const SERVER_VERSION := SALAM_VERSION
 
 const _RD_CHUNK := 65536
+
+const _SLOW_GRACE_MS := 10000
+
+const _SLOW_MIN_RATE := 256
 
 const _SRV_MAX := 64
 
@@ -1098,6 +1103,12 @@ end
 // Reads the head plus a body of cl bytes into a temporary file. buf holds
 // blen bytes already received (head and the start of the body). Returns the
 // head alone; path is the spool file, or empty when it could not be made.
+func _slow_reader(t0: i64, bytes: int): bool:
+    spent := sync.NowMs() - t0
+    if spent <= (_SLOW_GRACE_MS as i64): ret false end
+    ret (bytes as i64) * (1000 as i64) < (_SLOW_MIN_RATE as i64) * spent
+end
+
 func _spool_read(
     fd: i64,
     scratch: void *,
@@ -1108,7 +1119,8 @@ func _spool_read(
     pending &: str,
     pending_len &: int,
     req_len &: int,
-    spool &: str
+    spool &: str,
+    oversize &: int
 ): str:
     path := _spool_name()
     f := _spool_create(path)
@@ -1125,7 +1137,13 @@ func _spool_read(
         ok = fwrite(((buf as void *) as i64 + head_len) as void *, 1 as u64, first as u64, f) == (first as u64)
     end
     mut written := first
+    t0 := sync.NowMs()
     until written < cl and ok:
+        if _slow_reader(t0, written - first):
+            oversize = 408
+            ok = false
+            break
+        end
         mut want := cl - written
         if want > _RD_CHUNK: want = _RD_CHUNK end
         got := _io_recv(fd, scratch, want)
@@ -1217,6 +1235,7 @@ func _read_request(
     pending = ""
     pending_len = 0
     mut scan := 0
+    t0 := sync.NowMs()
     mut head_end := str.IndexFrom(buf, "\r\n\r\n", scan)
     mut nul_from := 0
     until head_end < 0:
@@ -1235,6 +1254,11 @@ func _read_request(
             pending = buf
             pending_len = blen
             parked = true
+            ret ""
+        end
+        if _slow_reader(t0, blen):
+            mem.Free(buf as void *)
+            oversize = 408
             ret ""
         end
         got := _io_recv(fd, scratch, _RD_CHUNK)
@@ -1269,7 +1293,8 @@ func _read_request(
             owned = true
             if blen < head_len + (cl as int): _send_continue(fd, buf, head_len) end
             ret _spool_read(
-                fd, scratch, buf, blen, head_len, cl as int, pending, pending_len, req_len, spool
+                fd, scratch, buf, blen, head_len, cl as int, pending, pending_len, req_len, spool,
+                oversize
             )
         end
         need = head_len + (cl as int)
@@ -1278,7 +1303,14 @@ func _read_request(
             full := mem.Allocate((need + 1) as u64)
             mem.Copy(full, buf as void *, blen as u64)
             mem.Free(buf as void *)
+            body_from := blen
+            tb := sync.NowMs()
             until blen < need:
+                if _slow_reader(tb, blen - body_from):
+                    mem.Free(full)
+                    oversize = 408
+                    ret ""
+                end
                 mut want := need - blen
                 if want > _RD_CHUNK: want = _RD_CHUNK end
                 got := _io_recv(fd, (full as i64 + blen) as void *, want)
@@ -1773,6 +1805,10 @@ func _conn_step(
             fd,
             "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         )
+        ret false
+    end
+    if oversize == 408:
+        _net_send_all(fd, "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         ret false
     end
     if oversize == 400:

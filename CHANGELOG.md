@@ -202,6 +202,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `net.escl` looped for ever on a truncated or broken scanner answer.
 - `device.cast` wrote `&after;` in place of `&gt;`, so the title sent to a TV or
   speaker was not valid XML. A large or hostile device description could also
   keep `Open` and `Find` busy for minutes.

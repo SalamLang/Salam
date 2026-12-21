@@ -121,6 +121,7 @@ has 'value="zz"' email-kept
 has '&lt;b&gt;hi</textarea>' note-kept
 has 'checked' checkbox-kept
 has 'aria-invalid="true"' invalid-mark
+hasnot '<script src' bundle-script
 grep -q 'no-store' head.txt && echo "  no-store"
 echo "status $(post "$contact" -H "Referer: $base/" -d "$f_name=&$f_mail=a%40b.c")"
 has 'class="field-error"' error-span

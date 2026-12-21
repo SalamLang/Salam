@@ -199,6 +199,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The compiler passes its own ownership check again: `salam check compiler/main.salam` failed with E347 in the code for `salam check --all-profiles`. Fixes #6339.
 - Android apps passed the volume keys to the page, so the volume could not be
   changed, and Ctrl and Alt of a hardware keyboard were read wrongly.
 

@@ -216,6 +216,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The compiler passes its own ownership check again: `salam check compiler/main.salam` failed with E347 in the code for `salam check --all-profiles`. Fixes #6339.
 - `tls` refuses a DER length that would overflow its reader and an ECDSA signature with bytes after it, and certificate times are compared and written in UTC instead of local time. Fixes #6360, fixes #6361.
 - Android: when an app moved to a display with another pixel density (Samsung DeX, an external screen, a foldable) the page kept the old scale. The new density now reaches the page. Not tried on a device. Part of #5699.
 - Android: when the user refuses the step counter permission, `device.sensor` no longer reports the step counter as running. `IsRunning` turns false once the answer arrives. Not tried on a phone. Part of #5654.

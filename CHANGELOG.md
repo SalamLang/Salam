@@ -148,6 +148,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- API projects keep uploads out of memory: `api.Configure` turns on `http.SetSpoolThreshold` at 1 MiB, so a multipart upload above that is written to disk while it arrives and `api.Upload.OnDisk()` is true, and it raises the server body limit to `body_limit` plus `upload_limit` when that is above 64 MiB (a 70 MB upload to an API with `upload_limit = "200mb"` was refused with 413 before and is accepted now). Call `http.SetSpoolThreshold` or `http.SetMaxBodyBytes` after `api.Configure` to choose other values. Part of #5872.
 - Docs: `SKILL.md` and the typed SQL blog post (English and Persian) show `ExecArgs` and `QueryArgs` first, with `SetTimeout`, and keep `Quote` for the rare case; they said PostgreSQL ignored placeholders and only SQLite could bind. Part of #5868.
 - `db.DropDead` no longer moves the lease numbers of connections that are in use: a dead idle connection is closed and its slot kept for the next `Add` or reopened connection, and `Size` and the limit count only live slots. Before, a lease held by another thread pointed at the wrong connection or past the end. Part of #5867. Fixes #6163.
 - The site build no longer stops on a repeated `ex.Args` key in the English `db` page, and the Persian site has the `crypto-signed-cookie` example the `crypto` page refers to.

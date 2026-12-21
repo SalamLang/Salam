@@ -547,6 +547,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- `matrix` keeps only matrix math. `PCA` (struct), `PCAFit`, `PCAFromSVD`, `PCATransform`, `ExplainedVariance`, `LinearRegression` and `RSquared` are removed, without a deprecation window, because they belong to machine learning. Use `ml.PCA` of `ai.ml` (`Fit`, the new `FitSVD`, `Transform`, `explained_ratio`), `ml.LinearReg` and `ml.R2Score`; for a plain least squares fit, `matrix.LeastSquares` on a design matrix with a column of ones.
 - web pages: `{name}` in a component string whose value is not a literal is now joined to the string like `"a " + name`, so a value that a page without state cannot know at build time, such as a function call, is error E129. Before, the build passed and the text was left out. Issue #6237.
 - `crypto.HashPassword` uses 600000 PBKDF2 rounds (`RecommendedPasswordRounds`) instead of 1000, so hashing a password and verifying such a hash each take about half a second of processor time. Stored hashes keep verifying, and `NeedsRehash` is true for the old 1000 round ones. Use `HashPasswordRounds(password, 1000)` where speed matters, for example in tests. The `vm` and `tree` interpreters run the PBKDF2 loop natively, because interpreted it would take minutes per hash. Fixes #5866.
 - Page server render cache: with `stale: n` in `public/_cache`, an expired page is now sent at once and rendered again in the background. Before, the old page was sent only when the render gate stayed busy. #6183.

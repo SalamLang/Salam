@@ -1375,6 +1375,9 @@ if want tools; then
         esac
     fi
     add_job script "ssr/en/workers" "tools/bash/test-ssr-workers.sh" "en" "tests/en/ssr/workers.out"
+    for lang in $LANGS; do
+        add_job script "ssr/$lang/browser-only" "tools/bash/test-ssr-browser-only.sh" "$lang" "tests/$lang/ssr/browser_only.out"
+    done
     if command -v python3 >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
         add_job script "tools/en/installer-mirror" "tools/bash/test-installer-mirror.sh" "en" "tests/en/tools/installer_mirror.out"
         if [ "$(uname -s 2>/dev/null)" = Linux ]; then

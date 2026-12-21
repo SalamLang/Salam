@@ -35,7 +35,7 @@ esac
     echo "$head"
     echo "$sw"
     awk -v n=10000 -v a="$arm" 'BEGIN {
-        pad = "//"; for (j = 0; j < 80; j++) pad = pad " padding"
+        pad = "//"; for (j = 0; j < 240; j++) pad = pad " padding"
         for (i = 0; i < n; i++) print "        " i a " " pad
     }'
     echo "    $tail"

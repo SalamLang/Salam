@@ -169,6 +169,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `api`: a handler that copies its output struct to a second name, or passes it to a function, no longer frees the lists of that struct after the reply, which could free a list another holder still used. Fixes #6271.
 - A temporary row such as `grid.Get(0)` passed with a callback that grows it, to a function that hands both on (or to a public, generic, `throw` or method function), is E258. Before it compiled and read freed memory. Part of #5391.
 - Passing a lambda or other Salam function value to a `func` parameter of an `extern` C function is now a compile error instead of a crash; declare the parameter `void*` and pass `&name` (#6260).
 - SSR: a form with a literal action under a nested path (`action = "/fa/contact"`) reaches the server func named by the last segment instead of answering 404. Router routes that answer POST keep priority (#6248).

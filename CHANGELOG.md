@@ -146,6 +146,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `decimal.Parse` fails (`ok` is false) for an exponent that needs more than 100000 digits before the point, such as `1e100001` or `5e99999999`. Before, it built the whole number, which is quadratic: `1e300000` took 35 seconds and a seven digit exponent would stall a server for hours on one typed field. `0e99999999` is still zero. Fixes #6124.
 - `encoding.yaml` decodes the `\x`, `\u` and `\U` escapes of a double quoted string (a JSON style surrogate pair too), and `\a`, `\b`, `\e`, `\f`, `\v`, `\N`, `\_`, `\L`, `\P` and the escaped space. Before, the backslash was dropped and `"\u0633"` read as `u0633`, which broke JSON text with `\u` escapes read as YAML. Fixes #6122.
 - `time.FormatDate`, `FormatISO`, `FormatISOUTC` and `FormatRFC3339` write the year with four digits (`0999-12-31`, not `999-12-31`), as ISO 8601 and RFC 3339 require, so the text sorts and reads back. Fixes #6123.
 - `csv.WriteAll` and `csv.WriteLine` write a row whose only field is empty as `""` and not as an empty line, so the row is still there when the text is read back (`ReadAll` skips empty lines). Fixes #6121.

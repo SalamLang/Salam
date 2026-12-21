@@ -1,0 +1,102 @@
+import net.escl
+import net.http
+import net.router
+import compress
+import image
+import str
+
+const _xml := "<?xml version=\"1.0\"?><scan:ScannerCapabilities><pwg:Version>2.63</pwg:Version><pwg:MakeAndModel>Test Scanner 9</pwg:MakeAndModel><scan:Platen><scan:PlatenInputCaps><scan:MaxWidth>2550</scan:MaxWidth><scan:MaxHeight>3508</scan:MaxHeight><scan:XResolution>150</scan:XResolution><scan:XResolution>300</scan:XResolution><pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat><pwg:DocumentFormat>application/pdf</pwg:DocumentFormat></scan:PlatenInputCaps></scan:Platen><scan:Adf><scan:AdfSimplexInputCaps><scan:XResolution>300</scan:XResolution></scan:AdfSimplexInputCaps></scan:Adf></scan:ScannerCapabilities>"
+
+mut served := 0
+mut page_bytes := compress.ByteBuf {}
+
+func capabilities(h: i64):
+    http.Bytes(
+        http.Ctx(h),
+        "text/xml",
+        _xml as void*,
+        _xml.Len()
+    )
+end
+
+
+func status(h: i64):
+    http.Text(http.Ctx(h), "<scan:ScannerStatus><pwg:State>Idle</pwg:State></scan:ScannerStatus>")
+end
+
+func cut(h: i64):
+    http.Text(http.Ctx(h), "<scan:MaxWidth>5<")
+end
+
+func create(h: i64):
+    ctx := http.Ctx(h)
+    body := http.Body(ctx)
+    println "job", body.Find("<scan:ColorMode>Grayscale8</scan:ColorMode>") > 0, body.Find("<pwg:InputSource>Feeder</pwg:InputSource>") > 0
+    served = 0
+    http.SetStatus(ctx, 201)
+    http.SetHeader(ctx, "Location", "http://elsewhere.invalid/eSCL/ScanJobs/7")
+end
+
+func next_page(h: i64):
+    ctx := http.Ctx(h)
+    served++
+    if served > 2:
+        http.SetStatus(ctx, 404)
+        http.Text(ctx, "done")
+    else:
+        http.Bytes(ctx, "image/jpeg", page_bytes.data, page_bytes.len)
+    end
+end
+
+func count(doc: compress.ByteBuf, needle: str): int:
+    mut n := 0
+    repeat doc.len - needle.Len() in i:
+        mut j := 0
+        until j < needle.Len() and compress.BufGet(doc, i + j) == (needle[j] as int):
+            j++
+        end
+        if j == needle.Len(): n++ end
+    end
+    ret n
+end
+
+func main:
+    img := image.NewFilled(300, 450, image.Color { r = 40 as u8, g = 90 as u8, b = 200 as u8 })
+    page_bytes = image.EncodeJPEG(img, 80)
+
+    mut r := router.NewRouter()
+    router.Get(r, "/eSCL/ScannerCapabilities", capabilities)
+    router.Get(r, "/eSCL/ScannerStatus", status)
+    router.Post(r, "/eSCL/ScanJobs", create)
+    router.Get(r, "/cut/ScannerCapabilities", cut)
+    router.Get(r, "/eSCL/ScanJobs/7/NextDocument", next_page)
+    mut s := http.NewServer(0)
+    http.Use(s, r)
+    port := http.RunBackgroundPort(s)
+    address := "http://127.0.0.1:" + str.FromInt(port) + "/eSCL/"
+    try:
+        mut info := try escl.Capabilities(address)
+        println info.model, info.version, info.platen, info.feeder, info.max_width, info.max_height
+        println info.resolutions.Len(), info.resolutions.Get(0), info.resolutions.Get(1)
+        println info.formats.Len(), info.formats.Get(1)
+        escl.FreeInfo(info)
+        println try escl.State(address)
+        mut pages := try escl.Scan(
+            address,
+            escl.Settings { source = escl.Source.Feeder, color = escl.ColorMode.Gray }
+        )
+        println pages.Len(), pages.Get(0).data.len == page_bytes.len
+        mut doc := try escl.PDF(pages)
+        println count(doc, "%PDF-1.4"), count(doc, "/Subtype /Image"), count(doc, "/Width 300"), count(doc, "/MediaBox [0 0 72.00 108.00]")
+        compress.BufFree(doc)
+        println escl.SettingsXML(escl.Settings {}).Find("<pwg:Width>2480</pwg:Width>") > 0
+        println pages.Get(0).Save("/tmp/salam_escl_page.jpg"), try escl.SavePDF(pages, "/tmp/salam_escl_scan.pdf")
+        escl.FreePages(pages)
+        mut short := try escl.Capabilities("http://127.0.0.1:" + str.FromInt(port) + "/cut")
+        println short.max_width
+        escl.FreeInfo(short)
+        _missing := try escl.Capabilities("http://127.0.0.1:" + str.FromInt(port) + "/none")
+    catch e:
+        println "error:", e.message
+    end
+end

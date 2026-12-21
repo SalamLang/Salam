@@ -1,0 +1,295 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import os.dbus
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import mem
+    import os
+    import str
+    import thread
+    import time
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func socket(domain: int, kind: int, protocol: int): int
+        func bind(fd: int, addr: void*, size: u32): int
+        func listen(fd: int, backlog: int): int
+        func accept(fd: int, addr: void*, size: void*): int
+        func shutdown(fd: int, side: int): int
+        func close(fd: int): int
+        func read(fd: int, buf: void*, n: u64): i64
+        func write(fd: int, buf: void*, n: u64): i64
+        func sigaction(sig: int, act: void*, old: void*): int
+        func kill(pid: int, sig: int): int
+        func getpid(): int
+        func sigemptyset(set: void*): int
+        func sigaddset(set: void*, sig: int): int
+        func pthread_sigmask(how: int, set: void*, old: void*): int
+    end
+
+    mut listener := -1
+    mut bus := dbus.Bus {}
+    mut signals := 0
+    mut sending := false
+    mut sent := false
+
+    func on_signal(_sig: int):
+        signals++
+    end
+
+    func interrupter():
+        until not sending:
+            time.Sleep(1)
+        end
+        until not sent:
+            time.Sleep(40)
+            if not sent:
+                _k := kill(getpid(), 10)
+            end
+        end
+    end
+
+    func read_exactly(fd: int, n: int, out &: Vector<u8>): bool:
+        buf := mem.MustAllocateZeroed(65536 as u64) as u8*
+        defer mem.Free(buf as void*)
+        mut left := n
+        until left > 0:
+            want := left > 65536 ? 65536 : left
+            got := read(fd, buf as void*, want as u64) as int
+            if got <= 0:
+                ret false
+            end
+            repeat got in i:
+                out.Push(buf[i])
+            end
+            left -= got
+        end
+        ret true
+    end
+
+    func read_line(fd: int): bool:
+        mut line := Vector {} as Vector<u8>
+        defer line.Free()
+        until read_exactly(fd, 1, line):
+            if line.Get(line.Len() - 1) == (10 as u8):
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func length_at(v: Vector<u8>, at: int): int:
+        mut out := 0
+        repeat 4 in i:
+            out += (v.Get(at + i) as int) << (8 * i)
+        end
+        ret out
+    end
+
+    func receive(fd: int): dbus.Message:
+        mut data := Vector {} as Vector<u8>
+        defer data.Free()
+        if not read_exactly(fd, 16, data):
+            ret dbus.Message {}
+        end
+        fields := length_at(data, 12)
+        if not read_exactly(fd, (fields + 7) / 8 * 8 + length_at(data, 4), data):
+            ret dbus.Message {}
+        end
+        try:
+            ret try dbus.DecodeMessage(data)
+        catch e:
+            println "FAIL decode", e.message
+        end
+        ret dbus.Message {}
+    end
+
+    func send(fd: int, m &: dbus.Message):
+        m.serial = 9 as u32
+        try:
+            data := try dbus.EncodeMessage(m)
+            defer data.Free()
+            n := data.Len()
+            buf := mem.MustAllocateZeroed(n as u64) as u8*
+            defer mem.Free(buf as void*)
+            repeat n in i:
+                buf[i] = data.Get(i)
+            end
+            _n := write(fd, buf as void*, n as u64)
+        catch e:
+            println "FAIL encode", e.message
+        end
+        dbus.FreeMessage(m)
+    end
+
+    func say(fd: int, serial: u32, text: str):
+        mut m := dbus.Message { kind = dbus.MessageKind.MethodReturn, reply_serial = serial }
+        m.body.Push(dbus.String(text))
+        send(fd, m)
+    end
+
+    func print_answer(m &: dbus.Message):
+        each v in m.body:
+            text := v.Text()
+            println text
+            mem.Free(text as void*)
+        end
+        dbus.FreeMessage(m)
+    end
+
+    func keep_signals_away():
+        set := mem.MustAllocateZeroed(128 as u64) as u8*
+        defer mem.Free(set as void*)
+        _e := sigemptyset(set as void*)
+        _a := sigaddset(set as void*, 10)
+        _m := pthread_sigmask(0, set as void*, null)
+    end
+
+    func serve():
+        keep_signals_away()
+        fd := accept(listener, null, null)
+        if fd < 0:
+            ret
+        end
+        defer close(fd)
+        if not read_line(fd):
+            ret
+        end
+        _n := write(fd, "OK 1234\r\n" as void*, 9 as u64)
+        if not read_line(fd):
+            ret
+        end
+        mut hello := receive(fd)
+        say(fd, hello.serial, ":1.7")
+        dbus.FreeMessage(hello)
+
+        mut poke := receive(fd)
+        each member in ["Fresh", "Fresh", "Silent", "Introspect"]:
+            iface := member == "Introspect" ? dbus.introspectable_interface : "a.b"
+            mut call := dbus.NewMethodCall("a.b", "/o", iface, member)
+            if member == "Silent":
+                call.flags = dbus.flag_no_reply_expected
+            end
+            send(fd, call)
+        end
+        repeat 3:
+            mut answer := receive(fd)
+            print_answer(answer)
+        end
+        say(fd, poke.serial, "poked")
+        dbus.FreeMessage(poke)
+
+        time.Sleep(500)
+        mut big := receive(fd)
+        length := big.body.Len() == 1 ? big.body.Get(0).s.Len() : 0
+        text := str.FromInt(length)
+        say(fd, big.serial, text)
+        mem.Free(text as void*)
+        dbus.FreeMessage(big)
+    end
+
+    func ask(member: str, args: Vector<dbus.Value>): str throw:
+        mut out := try bus.Call("a.b", "/a", "a.b", member, args)
+        defer dbus.FreeValues(out)
+        ret out.Len() == 1 ? str.Clone(out.Get(0).s) : str.Clone("")
+    end
+
+    func run_all(address: str) throw:
+        bus = try dbus.Open(address)
+        try bus.Export("/o", "a.b", "Fresh", (_m: dbus.Message):
+            ret dbus.ReturnOwned(dbus.Values([dbus.ArrayOf("s", [dbus.String("s"), dbus.String("as")])]))
+        end)
+        try bus.Export("/o", "a.b", "Silent", (_m: dbus.Message):
+            ret dbus.ReturnOwned(dbus.Values([dbus.String("never sent")]))
+        end)
+        println "described", bus.Describe("/o", "a.b", "Fresh", "su", "as")
+        println "again", bus.Describe("/o", "a.b", "Fresh", "s", "as")
+        println "no method", bus.Describe("/o", "a.b", "Nope", "", "")
+        println "bad signature", bus.Describe("/o", "a.b", "Fresh", "(", "")
+        none := Vector {} as Vector<dbus.Value>
+        poked := try ask("Poke", none)
+        println poked
+        mem.Free(poked as void*)
+
+        mut sb := str.NewBuilder()
+        repeat 4000000:
+            str.BufAppendChar(sb, 97)
+        end
+        text := str.BufStr(sb)
+        str.BufFree(sb)
+        args := dbus.Values([dbus.String(text)])
+        mem.Free(text as void*)
+        helper := thread.New(spawn(interrupter))
+        sending = true
+        try:
+            length := try ask("Big", args)
+            println "sent", length
+            mem.Free(length as void*)
+        catch e:
+            println "FAIL big", e.message
+        end
+        sent = true
+        thread.Join(helper)
+        dbus.FreeValues(args)
+        println "interrupted", signals > 0
+        bus.Close()
+    end
+
+    func start_bus(): str:
+        pid := str.FromInt(os.Pid())
+        name := "salam-owned-" + pid
+        mem.Free(pid as void*)
+        addr := mem.MustAllocateZeroed(110 as u64) as u8*
+        defer mem.Free(addr as void*)
+        addr[0] = 1 as u8
+        repeat name.Len() in i:
+            addr[3 + i] = name[i] as u8
+        end
+        listener = socket(1, 1, 0)
+        if bind(listener, addr as void*, (3 + name.Len()) as u32) != 0 or listen(listener, 1) != 0:
+            println "FAIL listen"
+        end
+        address := "unix:abstract=" + name
+        mem.Free(name as void*)
+        ret address
+    end
+
+    func watch_signal():
+        act := mem.MustAllocateZeroed(256 as u64) as u64*
+        defer mem.Free(act as void*)
+        act[0] = (on_signal as void*) as u64
+        _s := sigaction(10, act as void*, null)
+    end
+end
+
+func main:
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        watch_signal()
+        address := start_bus()
+        server := thread.New(spawn(serve))
+        try:
+            try run_all(address)
+        catch e:
+            println "FAIL", e.message
+        end
+        shutdown(listener, 2)
+        thread.Join(server)
+        close(listener)
+        mem.Free(address as void*)
+    end
+    println "done"
+end

@@ -158,7 +158,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
-- An ended session stays ended: `session.Destroy` and `DestroyByValue` wait for a running `StoreValue`, which could save the session back, and `RedisStore.Touch` in another process no longer recreates a deleted key.
+- Sessions: `session.Destroy` and `DestroyByValue` wait for a running `StoreValue`, which could save the ended session back, and `RedisStore.Touch` in another process no longer recreates a deleted key.
 - A global or constant initialized from another array or struct now gets its own copy in the `vm` and `tree` interpreters and with `--platform=js`, as in native and C builds. Before, writing to it also changed the source, even a constant. Fixes #6193.
 - The C backend no longer stops with `expected expression` when a program uses an array constant of another package, such as `x := util.Table`, `each v in util.Table` or `util.Table[1]`. Fixes #6192.
 - `sitemap_lastmod` in the `[web]` table of `salam.toml` (`"build"` or a date such as `"2026-12-01"`) adds a `lastmod` to every `sitemap.xml` entry; another value is a warning. Part of #5939.

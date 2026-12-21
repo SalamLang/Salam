@@ -22,6 +22,7 @@ import time
 import sync
 import conv
 import str
+import mem
 import db
 import db.redis
 
@@ -55,6 +56,7 @@ pub struct SessionData:
     @en "items"
     @fa "مقدارها"
     pub items: HashMap<str, str> = HashMap {} as HashMap<str, str>
+    pub _owned: Vector<i64> = Vector {}
 end
 
 @en "Session"
@@ -170,7 +172,7 @@ pub struct SqlStore:
         if r.Ok():
             if r.Next():
                 s.id = r.Text(0)
-                s.data = SessionData { items = _decode_items(r.Text(1)) }
+                s.data = _decode_data(r.Text(1))
                 s.created_at = r.Int64(2)
                 s.last_seen = r.Int64(3)
                 s.max_age = r.Int(4)
@@ -264,11 +266,11 @@ pub struct SqlStore:
         r := this.conn.Query("SELECT id, data FROM " + this.table)
         if r.Ok():
             until r.Next():
-                mut items := _decode_items(r.Text(1))
-                if items.Has(key) and items.Get(key) == value:
+                mut data := _decode_data(r.Text(1))
+                if data.items.Has(key) and data.items.Get(key) == value:
                     dead.Push(r.Text(0))
                 end
-                items.Free()
+                _release(data)
             end
         end
         db.FreeRows(r)
@@ -389,7 +391,7 @@ func _redis_delete_by_value(c: redis.Client, prefix: str, key: str, value: str):
                 redis.Del(c, name)
                 n++
             end
-            s.data.items.Free()
+            _release(s.data)
         end
         redis.FreeReply(reply)
         if cursor == "0":
@@ -411,7 +413,7 @@ func _redis_load(c: redis.Client, prefix: str, id: str): Session:
         s.created_at = conv.ParseIntOr(parts.Get(0), 0)
         s.last_seen = conv.ParseIntOr(parts.Get(1), 0)
         s.max_age = conv.ParseIntOr(parts.Get(2), 0) as int
-        s.data = SessionData { items = _decode_items(parts.Get(3)) }
+        s.data = _decode_data(parts.Get(3))
     end
     parts.FreeAll()
     ret s
@@ -475,35 +477,60 @@ func _is_expired(s: Session, now: i64): bool:
     ret (now - s.last_seen) > (s.max_age as i64)
 end
 
-func _copy_items(src: HashMap<str, str>): HashMap<str, str>:
-    mut out := HashMap {} as HashMap<str, str>
+func _clone_data(src: HashMap<str, str>): SessionData:
+    mut out := SessionData {}
     it := src.Iter()
     until it.HasNext():
-        out.Put(it.Key(), it.Value())
+        key := str.Clone(it.Key())
+        value := str.Clone(it.Value())
+        out.items.Put(key, value)
+        out._owned.Push((key as void*) as i64)
+        out._owned.Push((value as void*) as i64)
         it.Next()
     end
     ret out
 end
 
-func _copy_session(s: Session): Session:
+func _release(data &: SessionData):
+    repeat data._owned.Len() in i:
+        mem.Free(data._owned.Get(i) as void*)
+    end
+    data._owned.Free()
+    data.items.Free()
+    data = SessionData {}
+end
+
+func _free_with_request(h: i64, s &: Session):
+    repeat s.data._owned.Len() in i:
+        http._free_with_request(h, (s.data._owned.Get(i) as void*) as str)
+    end
+    s.data._owned.Free()
+    s.data._owned = Vector {} as Vector<i64>
+end
+
+func _stored_copy(s: Session): Session:
     mut c := s
-    c.data = SessionData { items = _copy_items(s.data.items) }
+    c.id = str.Clone(s.id)
+    c.data = _clone_data(s.data.items)
+    c.data._owned.Free()
+    c.data._owned = Vector {} as Vector<i64>
     ret c
 end
 
 func _drop_stored(id: str):
     if _sessions.Has(id):
-        old := _sessions.Get(id)
-        old.data.items.Free()
+        mut old := _sessions.Get(id)
         _sessions.Remove(id)
+        old.data.items.FreeAll()
+        mem.Free(old.id as void*)
     end
 end
 
 func _mem_put(id: str, s: Session):
     sync.Lock(_mu)
-    c := _copy_session(s)
+    c := _stored_copy(s)
     _drop_stored(id)
-    _sessions.Put(id, c)
+    _sessions.Put(c.id, c)
     sync.Unlock(_mu)
 end
 
@@ -511,9 +538,9 @@ func _mem_update(id: str, s: Session): bool:
     sync.Lock(_mu)
     found := _sessions.Has(id)
     if found:
-        c := _copy_session(s)
+        c := _stored_copy(s)
         _drop_stored(id)
-        _sessions.Put(id, c)
+        _sessions.Put(c.id, c)
     end
     sync.Unlock(_mu)
     ret found
@@ -529,7 +556,9 @@ func _mem_load(id: str): Session:
     sync.Lock(_mu)
     mut s := Session {}
     if _sessions.Has(id):
-        s = _copy_session(_sessions.Get(id))
+        s = _sessions.Get(id)
+        s.id = id
+        s.data = _clone_data(s.data.items)
     end
     sync.Unlock(_mu)
     ret s
@@ -605,7 +634,7 @@ func _store_touch(id: str, ok &: bool): Session:
     end
     if _is_expired(s, now):
         st.Delete(id)
-        s.data.items.Free()
+        _release(s.data)
         ok = false
         ret Session {}
     end
@@ -651,8 +680,8 @@ func _encode_items(items: HashMap<str, str>): str:
     ret out
 end
 
-func _decode_items(text: str): HashMap<str, str>:
-    mut out := HashMap {} as HashMap<str, str>
+func _decode_data(text: str): SessionData:
+    mut out := SessionData {}
     if text == "":
         ret out
     end
@@ -661,10 +690,15 @@ func _decode_items(text: str): HashMap<str, str>:
         pair := parts.Get(i)
         at := pair.indexOf("=")
         if at > 0:
-            out.Put(
-                http.UrlDecode(pair.Substr(0, at)),
-                http.UrlDecode(pair.Substr(at + 1, pair.Len() - at - 1))
-            )
+            raw_key := pair.Substr(0, at)
+            raw_value := pair.Substr(at + 1, pair.Len() - at - 1)
+            key := http.UrlDecode(raw_key)
+            value := http.UrlDecode(raw_value)
+            out.items.Put(key, value)
+            out._owned.Push((key as void*) as i64)
+            out._owned.Push((value as void*) as i64)
+            mem.Free(raw_key as void*)
+            mem.Free(raw_value as void*)
         end
     end
     parts.FreeAll()
@@ -776,7 +810,7 @@ pub func StoreValue(id: str, key: str, value: str): bool:
     s.data.items.Put(key, value)
     saved := st.Update(s)
     sync.Unlock(_rmw)
-    s.data.items.Free()
+    _release(s.data)
     ret saved
 end
 
@@ -809,14 +843,13 @@ end
 @fa "پاک کردن مقادیر"
 pub func ClearValues(s &: Session):
     s.data.items.Free()
-    s.data = SessionData {}
+    s.data.items = HashMap {} as HashMap<str, str>
 end
 
 @en "Free"
 @fa "آزادکردن"
 pub func Free(s &: Session):
-    s.data.items.Free()
-    s.data = SessionData {}
+    _release(s.data)
 end
 
 @en "Start"
@@ -831,6 +864,7 @@ pub func Start(h: i64): Session:
     if ok == false:
         s = New()
     end
+    _free_with_request(h, s)
     http.SetCookie(h, _cookie_for(s.id))
     ret s
 end
@@ -906,6 +940,7 @@ pub func StartLazy(h: i64): Session:
         s = Get(sid, ok)
     end
     if ok:
+        _free_with_request(h, s)
         http.SetCookie(h, _cookie_for(s.id))
         ret s
     end

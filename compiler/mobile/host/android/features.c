@@ -1,4 +1,5 @@
 /* One #include line per device feature (see docs/design/DEVICE_APIS.md). */
+#include "feature_access.c"
 #include "feature_audio.c"
 #include "feature_authsession.c"
 #include "feature_ble.c"
@@ -17,5 +18,6 @@
 #include "feature_sensor.c"
 #include "feature_session.c"
 #include "feature_speech.c"
+#include "feature_system.c"
 #include "feature_telephony.c"
 #include "feature_transfer.c"

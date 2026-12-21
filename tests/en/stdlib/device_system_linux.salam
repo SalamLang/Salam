@@ -32,6 +32,7 @@ end
 
 const UPOWER := "/org/freedesktop/UPower"
 const UDISKS := "/org/freedesktop/UDisks2"
+const SESSION := "/org/freedesktop/login1/session/_32"
 
 mut listener := -1
 mut client := -1
@@ -40,6 +41,9 @@ mut on_battery := false
 mut percent := 80.0
 mut profile := "balanced"
 mut mounted := false
+mut lid_closed := false
+mut locked := false
+mut active := true
 
 func read_bytes(n: int, out &: Vector<u8>): bool:
     buf := mem.MustAllocateZeroed(1 as u64) as u8*
@@ -140,6 +144,11 @@ func property(name: str): dbus.Value:
         "IsPresent": dbus.Bool(true) end
         "Percentage": dbus.Double(percent) end
         "State": dbus.Uint32((on_battery ? 2 : 1) as u32) end
+        "LidIsPresent": dbus.Bool(true) end
+        "LidIsClosed": dbus.Bool(lid_closed) end
+        "LockedHint": dbus.Bool(locked) end
+        "Active": dbus.Bool(active) end
+        "Id": dbus.String("2") end
         else: dbus.String(profile) end
     end
 end
@@ -150,6 +159,8 @@ func answer(m: dbus.Message):
         reply.body.Push(dbus.String(":1.7"))
     else m.member == "GetManagedObjects":
         reply.body.Push(objects())
+    else m.member == "GetSession":
+        reply.body.Push(dbus.ObjectPath(SESSION))
     else m.member == "Get" and m.body.Len() == 2:
         reply.body.Push(dbus.Variant(property(m.body.Get(1).s)))
     end
@@ -240,14 +251,21 @@ func show():
         println "  drive", d.id, d.name, d.path, d.size, d.removable
     end
     drives.Free()
+    println "  lid", system.LidClosed(), "locked", system.Locked(), "active", system.SessionActive(),
+        "memory", system.CurrentMemory() as int, "online", system.Online()
 end
 
 func reports():
     print "reports"
-    repeat 6 in i:
+    repeat 14 in i:
         print "", system.Reports(i as system.Topic)
     end
     println ""
+end
+
+func zero_route(flags: str, device: str): str:
+    zero := "00000000000000000000000000000000"
+    ret zero + " 00 " + zero + " 00 " + zero + " ffffffff 00000001 00000000 " + flags + "   " + device + "\n"
 end
 
 func prepare():
@@ -278,6 +296,17 @@ func prepare():
     file("/sys/class/power_supply/mouse/type", "Battery\n")
     file("/sys/class/power_supply/mouse/scope", "Device\n")
     file("/sys/class/power_supply/mouse/capacity", "5\n")
+    _h := os.MkdirAll(root + "/proc/pressure")
+    _i := os.MkdirAll(root + "/proc/net")
+    _j := os.MkdirAll(root + "/etc/default")
+    _k := os.MkdirAll(root + "/usr/share/zoneinfo")
+    file("/proc/pressure/memory", "some avg10=0.00 avg60=0.00\nfull avg10=0.00 avg60=0.00\n")
+    file("/proc/net/route", "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n")
+    loopback := zero_route("00200200", "lo")
+    defer mem.Free(loopback as void*)
+    file("/proc/net/ipv6_route", loopback)
+    file("/etc/default/locale", "LANG=en_US.UTF-8\n")
+    file("/etc/timezone", "Etc/UTC\n")
     _s := env.Set("SALAM_SYSTEM", root)
 end
 
@@ -290,6 +319,15 @@ func main:
     system.OnDisplays((): println "on displays" end)
     system.OnMount((d: system.Drive): println "on mount", d.name, d.path, d.size, d.removable end)
     system.OnUnmount((d: system.Drive): println "on unmount", d.path end)
+
+    system.OnLid((closed: bool): println "on lid", closed end)
+    system.OnLock((now: bool): println "on lock", now end)
+    system.OnSession((now: bool): println "on session", now end)
+    system.OnMemory((level: system.MemoryPressure): println "on memory", level as int end)
+    system.OnNetwork((up: bool): println "on network", up end)
+    system.OnLocale((): println "on locale" end)
+    system.OnTimeZone((): println "on time zone" end)
+    system.OnClock((): println "on clock" end)
 
     bus := start_bus()
     println "start", system.IsSupported(), system.Start(), system.Start(), system.IsRunning()
@@ -319,6 +357,39 @@ func main:
     file("/sys/class/drm/card0-HDMI-A-1/modes", "2560x1440\n")
     file("/sys/class/drm/card0-HDMI-A-1/status", "connected\n")
     settle("displays")
+    show()
+    lid_closed = true
+    signal(UPOWER, dbus.properties_interface, "PropertiesChanged")
+    settle("lid")
+    locked = true
+    signal(SESSION, dbus.properties_interface, "PropertiesChanged")
+    settle("lock")
+    active = false
+    signal(SESSION, dbus.properties_interface, "PropertiesChanged")
+    settle("session")
+    file("/proc/pressure/memory", "some avg10=34.10 avg60=1.00\nfull avg10=2.00 avg60=0.00\n")
+    settle("memory warning")
+    file("/proc/pressure/memory", "some avg10=60.00 avg60=1.00\nfull avg10=41.25 avg60=0.00\n")
+    settle("memory critical")
+    file("/proc/net/route", "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n" +
+        "eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\n")
+    settle("network up")
+    file("/proc/net/route", "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n" +
+        "eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\n")
+    settle("network down")
+    six := zero_route("00000003", "wlan0")
+    defer mem.Free(six as void*)
+    file("/proc/net/ipv6_route", six)
+    settle("network six")
+    file("/etc/default/locale", "LANG=fa_IR.UTF-8\n")
+    settle("locale")
+    file("/etc/timezone", "Asia/Tehran\n")
+    settle("time zone")
+    file("/proc/uptime", "100.00 1.00\n")
+    time.Sleep(2500)
+    _quiet := system.Update()
+    file("/proc/uptime", "3700.00 1.00\n")
+    settle("clock")
     show()
     _x := shutdown(client, 2)
     thread.Join(bus)

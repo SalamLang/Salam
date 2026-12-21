@@ -237,8 +237,20 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        applyDensity()
         applyBars(isDark(newConfig))
         Host.nativeScheme(if (isDark(newConfig)) 1 else 0)
+    }
+
+    private fun applyDensity() {
+        val now = resources.displayMetrics.density
+        if (now == density) return
+        density = now
+        val holder = view.holder
+        if (holder.surface.isValid) {
+            val frame = holder.surfaceFrame
+            Host.nativeSurface(holder.surface, frame.width(), frame.height(), density)
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean =
@@ -285,6 +297,7 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
         Host.permResult(requestCode)
         Files.permission(requestCode, grantResults)
         Speech.permission(requestCode, grantResults)
+        Sensors.permission(requestCode, grantResults)
     }
 
     override fun onPause() {

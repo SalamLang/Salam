@@ -120,6 +120,11 @@ programs share it only when they use the same part of the package; calls
 between modules are not inlined; macOS, Windows, other architectures,
 shared and static libraries, cross builds and debug builds build whole.
 
+The page server of `salam build --platform=web --ssr` is built whole. The
+server builds of `salam serve --render` use the package objects: the dev loop
+sets `SALAM_SSR_DEV=1` for its builds, because it rebuilds on every save and
+does not ship the result.
+
 ### Stage 4: output that does not depend on the program
 
 To name an object from the library's sources, and skip generating it, the

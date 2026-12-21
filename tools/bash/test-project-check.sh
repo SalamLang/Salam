@@ -342,6 +342,62 @@ else
 fi
 cp "$work/ping.salam" "$app/server/ping.salam"
 broken "server func body" . app/server/ping.salam "$lost"
+
+if [ "$lang" = fa ]; then
+    cat >"$app/lib/radio.salam" <<'SRC'
+// زبان: فارسی
+بسته رادیو
+
+واردسازی رابط گرافیکی.دستگاه
+
+همگانی تابع نزدیک(): صحیح:
+    یافته := دستگاه.دستگاه های بلوتوث()
+    ن := یافته.طول()
+    یافته.آزاد()
+    برگشت ن
+پایان
+SRC
+    cat >"$app/components/receiver.salam" <<'SRC'
+// زبان: فارسی
+فراخوانی رادیو "@/lib/radio"
+
+همگانی بخش گیرنده:
+    ن := 0
+    دکمه:
+        کلیک = (): ن = رادیو.نزدیک() پایان
+        محتوا = "نزدیک " + ن
+    پایان
+پایان
+SRC
+    nobrowser=خطا۳۵۰
+else
+    nobrowser=E350
+    cat >"$app/lib/radio.salam" <<'SRC'
+package radio
+
+import gui.device
+
+pub func nearby(): int:
+    found := device.BluetoothDevices()
+    n := found.Len()
+    found.Free()
+    ret n
+end
+SRC
+    cat >"$app/components/receiver.salam" <<'SRC'
+include radio "@/lib/radio"
+
+pub component Receiver:
+    n := 0
+    button:
+        click = (): n = radio.nearby() end
+        content = "near " + n
+    end
+end
+SRC
+fi
+broken "lib call a browser cannot make" . app/components/receiver.salam "$nobrowser" 'lib/radio.salam:'
+rm "$app/lib/radio.salam" "$app/components/receiver.salam"
 if (cd "$work" && "$salam" check app/server/ping.salam --log-level=off </dev/null) >"$work/out.log" 2>&1; then
     fail "server func body with logging off"
 else
@@ -518,3 +574,206 @@ clean "native project with that component" native main.salam
 sed "s/paragraph:/$element:/;s/پاراگراف:/$element:/" "$native/main.salam" >"$work/tile.salam"
 cp "$work/tile.salam" "$native/main.salam"
 broken "project error with its code and source line" native main.salam "$code" "$element:"
+
+site="$work/site"
+mkdir -p "$site/components"
+if [ "$lang" = fa ]; then
+    cat >"$site/main.salam" <<'SRC'
+// زبان: فارسی
+صفحه:
+    زبان = SITE_LANG
+    تابلو: پایان
+پایان
+SRC
+    cat >"$site/components/board.salam" <<'SRC'
+// زبان: فارسی
+همگانی بخش تابلو:
+    جعبه:
+        جهت = (SITE_DIR برابر "rtl") ? "راست به چپ" : "چپ به راست"
+        پاراگراف:
+            محتوا = "سلام"
+        پایان
+    پایان
+پایان
+SRC
+else
+    cat >"$site/main.salam" <<'SRC'
+page:
+    lang = SITE_LANG
+    Board: end
+end
+SRC
+    cat >"$site/components/board.salam" <<'SRC'
+pub component Board:
+    box:
+        direction = SITE_DIR == "rtl" ? "rtl" : "ltr"
+        paragraph:
+            content = "hi"
+        end
+    end
+end
+SRC
+fi
+broken "constants without salam.cfg" . site/components/board.salam SITE_LANG
+printf 'const SITE_LANG = "%s"\nconst SITE_DIR = "ltr"\n' "$lang" >"$site/salam.cfg"
+clean "component with constants of salam.cfg" . site/components/board.salam
+clean "component with constants from inside" site/components board.salam
+clean "main with constants of salam.cfg" site main.salam
+if run . check site/components/board.salam '-dSITE_LANG="upwards"'; then
+    fail "a constant given with -d wins"
+else
+    echo "a constant given with -d wins: ok"
+fi
+
+if [ "$lang" = fa ]; then
+    cat >"$app/lib/shade.salam" <<'SRC'
+// زبان: فارسی
+بسته سایه
+
+همگانی تابع pаint(ن: صحیح): صحیح:
+    برگشت ن + ۱
+پایان
+SRC
+    for side in left right; do
+        cat >"$app/lib/$side.salam" <<SRC
+// زبان: فارسی
+بسته $side
+
+فراخوانی سایه "@/lib/shade"
+
+همگانی تابع برو(ن: صحیح): صحیح:
+    برگشت سایه.pаint(ن) * ۲
+پایان
+SRC
+    done
+    cat >"$app/components/pair.salam" <<'SRC'
+// زبان: فارسی
+فراخوانی left "@/lib/left"
+فراخوانی right "@/lib/right"
+
+همگانی بخش جفت:
+    ن := 0
+    دکمه:
+        کلیک = (): ن = left.برو(ن) + right.برو(ن) پایان
+        محتوا = "ن " + ن
+    پایان
+پایان
+SRC
+else
+    cat >"$app/lib/shade.salam" <<'SRC'
+package shade
+
+pub func pаint(n: int): int:
+    ret n + 1
+end
+SRC
+    for side in left right; do
+        cat >"$app/lib/$side.salam" <<SRC
+package $side
+
+include shade "@/lib/shade"
+
+pub func go(n: int): int:
+    ret shade.pаint(n) * 2
+end
+SRC
+    done
+    cat >"$app/components/pair.salam" <<'SRC'
+include left "@/lib/left"
+include right "@/lib/right"
+
+pub component Pair:
+    n := 0
+    button:
+        click = (): n = left.go(n) + right.go(n) end
+        content = "n " + n
+    end
+end
+SRC
+fi
+run . check app/components/pair.salam
+if [ "$(grep -c 'lib/shade.salam:[0-9]*:' "$work/out.log")" = 1 ]; then
+    echo "a lib warning shows once: ok"
+else
+    fail "a lib warning shows once"
+fi
+rm "$app/lib/shade.salam" "$app/lib/left.salam" "$app/lib/right.salam" "$app/components/pair.salam"
+
+if [ "$lang" = fa ]; then
+    cat >"$app/lib/shade.salam" <<'SRC'
+// زبان: فارسی
+بسته سایه
+
+واردسازی رابط گرافیکی.دستگاه
+
+همگانی تابع نزدیک(ن: صحیح): صحیح:
+    یافته := دستگاه.دستگاه های بلوتوث()
+    ک := یافته.طول()
+    یافته.آزاد()
+    برگشت ن + ک
+پایان
+SRC
+    for side in left right; do
+        cat >"$app/lib/$side.salam" <<SRC
+// زبان: فارسی
+بسته $side
+
+فراخوانی سایه "@/lib/shade"
+
+همگانی تابع برو(ن: صحیح): صحیح:
+    برگشت سایه.نزدیک(ن) * ۲
+پایان
+SRC
+    done
+    cat >"$app/components/pair.salam" <<'SRC'
+// زبان: فارسی
+فراخوانی left "@/lib/left"
+فراخوانی right "@/lib/right"
+
+همگانی بخش جفت:
+    ن := 0
+    دکمه:
+        کلیک = (): ن = left.برو(ن) + right.برو(ن) پایان
+        محتوا = "ن " + ن
+    پایان
+پایان
+SRC
+else
+    cat >"$app/lib/shade.salam" <<'SRC'
+package shade
+
+import gui.device
+
+pub func nearby(n: int): int:
+    found := device.BluetoothDevices()
+    k := found.Len()
+    found.Free()
+    ret n + k
+end
+SRC
+    for side in left right; do
+        cat >"$app/lib/$side.salam" <<SRC
+package $side
+
+include shade "@/lib/shade"
+
+pub func go(n: int): int:
+    ret shade.nearby(n) * 2
+end
+SRC
+    done
+    cat >"$app/components/pair.salam" <<'SRC'
+include left "@/lib/left"
+include right "@/lib/right"
+
+pub component Pair:
+    n := 0
+    button:
+        click = (): n = left.go(n) + right.go(n) end
+        content = "n " + n
+    end
+end
+SRC
+fi
+broken "lib call a browser cannot make, in a lib two libs include" . app/components/pair.salam "$nobrowser" 'lib/shade.salam:'
+rm "$app/lib/shade.salam" "$app/lib/left.salam" "$app/lib/right.salam" "$app/components/pair.salam"

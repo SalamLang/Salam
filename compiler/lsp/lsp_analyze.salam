@@ -34,6 +34,7 @@ include lx "../lexer/lexer.salam"
 include lo "../sal_layout/sal_layout.salam"
 include pth "../sal_path.salam"
 include pm "../pkgmgr/pkgmgr.salam"
+include pcfg "../project_cfg.salam"
 
 const VIRTUAL_ENTRY := "__salam_lsp_entry__.salam"
 const VIRTUAL_PKG := "__salam_lsp_pkg__"
@@ -140,6 +141,7 @@ struct An:
     pub lis: HashMap<str, int> = HashMap {}
     pub li_list: Vector<LineIndex> = Vector {}
     pub is_virtual: bool = false
+    pub api_entry: bool = false
     pub entry_path: str = ""
     pub scope: int = 0
     pub messages: str = "en"
@@ -1889,7 +1891,7 @@ func emit_diags(an &: An, j &: Json):
         mut file := an.target
         if str.Len(r.file) > 0:
             file = filepath.Clean(r.file)
-        else an.is_virtual:
+        else an.is_virtual or an.api_entry:
             continue
         end
         if not str.Equals(file, an.target):
@@ -2205,6 +2207,7 @@ func target_an(base: An, lgr: lg.Logger, fallback: int, target: str, text: str):
     an.std_root = base.std_root
     an.entry_path = base.entry_path
     an.is_virtual = base.is_virtual
+    an.api_entry = base.api_entry
     an.scope = base.scope
     an.records = base.records
     an.fixes = base.fixes
@@ -2282,63 +2285,6 @@ func emit_one(an &: An, refn: Vector<int>, refs: Vector<int>, light: bool, with_
     ret jw_done(j)
 end
 
-func define_name(item: str): str:
-    sign := str.IndexOf(item, "=")
-    if sign < 0:
-        ret str.Trim(item)
-    end
-    ret str.Trim(str.Substr(item, 0, sign))
-end
-
-func cfg_add(item: str, out &: Vector<str>):
-    name := define_name(item)
-    if str.Len(name) == 0:
-        ret
-    end
-    each d in out:
-        if str.Equals(define_name(d), name):
-            ret
-        end
-    end
-    sign := str.IndexOf(item, "=")
-    if sign < 0:
-        out.Push(name)
-    else:
-        out.Push(name + "=" + str.Trim(str.Substr(item, sign + 1, str.Len(item) - sign - 1)))
-    end
-end
-
-func cfg_lines(path: str, defines &: Vector<str>, consts &: Vector<str>):
-    lines := str.Split(os.ReadFile(path), "\n")
-    defer lines.Free()
-    each raw in lines:
-        line := str.Trim(raw)
-        if str.StartsWith(line, "define "):
-            cfg_add(str.Trim(str.Substr(line, 7, str.Len(line) - 7)), defines)
-        else str.StartsWith(line, "const "):
-            cfg_add(str.Trim(str.Substr(line, 6, str.Len(line) - 6)), consts)
-        end
-    end
-end
-
-func project_defines(target: str, defines &: Vector<str>, consts &: Vector<str>):
-    mut dir := pth.PathDir(target)
-    mut hops := 0
-    until hops < 6 and str.Len(dir) > 0:
-        cfg := pth.PathJoin(dir, "salam.cfg")
-        if os.Exists(cfg) and not os.IsDir(cfg):
-            cfg_lines(cfg, defines, consts)
-            ret
-        end
-        parent := pth.PathDir(dir)
-        if str.Equals(parent, dir):
-            ret
-        end
-        dir = parent
-        hops++
-    end
-end
-
 func analyze(r: Req): str:
     i18.SetLang(str.Equals(r.messages, "fa") ? "fa" : "en")
     sm.SetStdlibRoot(r.stdlib)
@@ -2377,9 +2323,19 @@ func analyze(r: Req): str:
     if str.Len(root) > 0:
         dir := pth.PathDir(root)
         bname := pth.PathBase(dir)
+        mem.Free(entry as void*)
         entry = filepath.Clean(pth.PathJoin(pth.PathDir(dir), VIRTUAL_ENTRY))
         src.SetOverlay(entry, "include " + VIRTUAL_PKG + " \"" + bname + "/" + bname + ".salam\"\n")
         base.is_virtual = true
+    end
+    api_home := api_root_of(target)
+    if str.Len(api_home) > 0 and not base.is_virtual:
+        api_main := filepath.Clean(pth.PathJoin(api_home, "main.salam"))
+        if not str.Equals(api_main, target):
+            mem.Free(entry as void*)
+            entry = api_main
+            base.api_entry = true
+        end
     end
     base.entry_path = entry
     mut fallback := lp.Load(str.Len(r.lang) > 0 ? r.lang : "en")
@@ -2406,15 +2362,15 @@ func analyze(r: Req): str:
     end
     mut consts := Vector {} as Vector<str>
     defer consts.Free()
-    project_defines(target, defines, consts)
+    pcfg.Read(target, defines, consts)
     sm.SetConsts(consts)
     mut table := cc.TableBuild("", defines)
     cc.TableSetPack(table, modpack)
     _cc := cc.PruneProgram(a, lgr, entry, table, prog)
     mut member := false
     if not base.is_virtual:
-        lo.PrepareAnalysis(modpack, table, a, prog, pth.PathDir(target))
-        member = lower_routes_for(lgr, modpack, table, a, prog, target)
+        lo.PrepareAnalysis(modpack, table, a, prog, pth.PathDir(entry))
+        member = lower_routes_for(lgr, modpack, table, a, prog, base.api_entry ? entry : target)
     end
     if str.Len(project) > 0:
         sm.SetProjectRootFrom(pth.PathJoin(project, "main.salam"))

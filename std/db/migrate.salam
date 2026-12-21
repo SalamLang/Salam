@@ -21,6 +21,9 @@ import str
 @fa "جدول مهاجرت"
 pub const MIGRATION_TABLE := "schema_migrations"
 
+mut _migration_error := ""
+mut _migration_warning := ""
+
 @en "Migration"
 @fa "مهاجرت"
 pub struct Migration:
@@ -65,6 +68,120 @@ func _IsSpace(c: char): bool:
     ret c == ' ' or c == '\t' or c == '\n' or c == '\r'
 end
 
+func _IsIdent(c: char): bool:
+    ret (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
+end
+
+func _Lc(c: char): int:
+    if c >= 'A' and c <= 'Z':
+        ret (c as int) + 32
+    end
+    ret c as int
+end
+
+func _WordIs(sql: str, start: int, stop: int, w: str): bool:
+    if stop - start != len(w):
+        ret false
+    end
+    repeat len(w) in k:
+        if _Lc(sql[start + k]) != (w[k] as int):
+            ret false
+        end
+    end
+    ret true
+end
+
+func _WordEnd(sql: str, start: int): int:
+    mut j := start
+    until j < len(sql) and _IsIdent(sql[j]):
+        j++
+    end
+    ret j
+end
+
+func _PeekCloser(sql: str, from: int): bool:
+    mut j := from
+    until j < len(sql) and _IsSpace(sql[j]):
+        j++
+    end
+    e := _WordEnd(sql, j)
+    ret _WordIs(sql, j, e, "if") or _WordIs(sql, j, e, "loop") or _WordIs(sql, j, e, "while") or _WordIs(
+        sql, j, e, "repeat"
+    )
+end
+
+func _SkipQuoted(sql: str, start: int, q: char, backslash: bool): int:
+    n := len(sql)
+    mut j := start + 1
+    until j < n:
+        c := sql[j]
+        if backslash and c == '\\':
+            j += 2
+        else c == q:
+            if j + 1 < n and sql[j + 1] == q:
+                j += 2
+            else:
+                ret j + 1
+            end
+        else:
+            j++
+        end
+    end
+    ret n
+end
+
+func _SkipLine(sql: str, start: int): int:
+    mut j := start
+    until j < len(sql) and sql[j] != '\n':
+        j++
+    end
+    ret j
+end
+
+func _SkipBlock(sql: str, start: int): int:
+    n := len(sql)
+    mut j := start + 2
+    until j + 1 < n:
+        if sql[j] == '*' and sql[j + 1] == '/':
+            ret j + 2
+        end
+        j++
+    end
+    ret n
+end
+
+func _SkipDollar(sql: str, start: int): int:
+    n := len(sql)
+    mut k := start + 1
+    if k < n and sql[k] != '$':
+        c := sql[k]
+        if not ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'):
+            ret start + 1
+        end
+        k = _WordEnd(sql, k)
+    end
+    if k >= n or sql[k] != '$':
+        ret start + 1
+    end
+    taglen := k + 1 - start
+    mut p := k + 1
+    until p + taglen <= n:
+        if sql[p] == '$':
+            mut same := true
+            repeat taglen in t:
+                if sql[p + t] != sql[start + t]:
+                    same = false
+                end
+            end
+            if same:
+                ret p + taglen
+            end
+        end
+        p++
+    end
+    ret n
+end
+
 func _PushStatement(out &: Vector<str>, current &: str.StringBuilder):
     text := str.BufStr(current)
     trimmed := _TrimSpace(text)
@@ -84,26 +201,293 @@ func _FreeStatements(statements &: Vector<str>):
     statements.Free()
 end
 
+func _StartedTable(m: Migrator): str:
+    ret m.table + "_started"
+end
+
+func _FirstWordAt(sql: str): int:
+    n := len(sql)
+    mut i := 0
+    until i < n:
+        c := sql[i]
+        if _IsSpace(c):
+            i++
+        else c == '-' and i + 1 < n and sql[i + 1] == '-':
+            i = _SkipLine(sql, i)
+        else c == '#':
+            i = _SkipLine(sql, i)
+        else c == '/' and i + 1 < n and sql[i + 1] == '*':
+            i = _SkipBlock(sql, i)
+        else:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _IsSchemaStmt(sql: str): bool:
+    at := _FirstWordAt(sql)
+    if at < 0:
+        ret false
+    end
+    e := _WordEnd(sql, at)
+    ret _WordIs(sql, at, e, "create") or _WordIs(sql, at, e, "alter") or _WordIs(sql, at, e, "drop") or _WordIs(
+        sql, at, e, "rename"
+    ) or _WordIs(sql, at, e, "truncate")
+end
+
+func _SchemaCount(stmts: Vector<str>, upto: int): int:
+    mut n := 0
+    repeat upto in i:
+        if _IsSchemaStmt(stmts.Get(i)):
+            n++
+        end
+    end
+    ret n
+end
+
+func _Warn(text: str):
+    if _migration_warning != "":
+        _migration_warning += "\n"
+    end
+    _migration_warning += text
+end
+
+func _Blocked(m: Migrator, c: dyn Connection): bool:
+    if c.Kind() != MYSQL:
+        ret false
+    end
+    v := StartedVersion(m, c)
+    if v > 0:
+        _migration_error = "migration " + conv.FormatInt(v as i64) + " was started and did not finish; its first statements may be applied. Check the database by hand, then delete its row from " + _StartedTable(m) + " or call ClearStarted(" + conv.FormatInt(
+            v as i64
+        ) + ")"
+        ret true
+    end
+    ret false
+end
+
+func _RunGuarded(m: Migrator, c: dyn Connection, step: Migration, stmts: Vector<str>, steps: int): bool:
+    if c.Kind() != MYSQL:
+        mut failed := -1
+        ret _RunTxAt(c, stmts, failed)
+    end
+    if _Blocked(m, c):
+        ret false
+    end
+    schema := _SchemaCount(stmts, steps)
+    if schema > 1:
+        _Warn(
+            "migration " + conv.FormatInt(step.version as i64) + " " + step.name + " has " + conv.FormatInt(
+                schema as i64
+            ) + " CREATE, ALTER or DROP statements; MySQL and MariaDB cannot roll them back, so keep one per file"
+        )
+    end
+    st := _StartedTable(m)
+    marker := c.Exec(
+        "INSERT INTO " + st + " (version, name, started_at) VALUES (" + conv.FormatInt(step.version as i64) + ", " + c.Quote(
+            step.name
+        ) + ", CURRENT_TIMESTAMP)"
+    )
+    if marker != 0:
+        _migration_error = c.Error()
+        ret false
+    end
+    mut run := Vector {} as Vector<str>
+    defer run.Free()
+    repeat steps in i:
+        run.Push(stmts.Get(i))
+    end
+    run.Push("DELETE FROM " + st + " WHERE version = " + conv.FormatInt(step.version as i64))
+    run.Push(stmts.Get(steps))
+    mut failed := -1
+    ok := _RunTxAt(c, run, failed)
+    if ok:
+        ret true
+    end
+    msg := str.Clone(_migration_error)
+    defer mem.Free(msg as void*)
+    done := failed > 0 ? _SchemaCount(stmts, failed < steps ? failed : steps) : 0
+    if done > 0:
+        _migration_error = msg + "; " + conv.FormatInt(failed as i64) + " earlier statement(s) were already applied and cannot be rolled back, so migration " + conv.FormatInt(
+            step.version as i64
+        ) + " stays marked as started. Check the database by hand, then delete its row from " + _StartedTable(m) + " or call ClearStarted(" + conv.FormatInt(
+            step.version as i64
+        ) + ")"
+    else:
+        c.Exec("DELETE FROM " + st + " WHERE version = " + conv.FormatInt(step.version as i64))
+        _migration_error = msg
+    end
+    ret false
+end
+
 func _ApplyUp(m: Migrator, c: dyn Connection, step: Migration): bool:
-    mut stmts := SplitStatements(step.up)
+    mut stmts := SplitStatementsFor(c.Kind(), step.up)
     defer _FreeStatements(stmts)
+    n := stmts.Len()
     stmts.Push(
         "INSERT INTO " + m.table + " (version, name, applied_at) VALUES (" + conv.FormatInt(
             step.version as i64
         ) + ", " + c.Quote(step.name) + ", CURRENT_TIMESTAMP)"
     )
-    ret InTx(c, stmts)
+    ret _RunGuarded(m, c, step, stmts, n)
 end
 
 func _ApplyDown(m: Migrator, c: dyn Connection, step: Migration): bool:
     if step.down == "":
         ret false
     end
-    mut stmts := SplitStatements(step.down)
+    mut stmts := SplitStatementsFor(c.Kind(), step.down)
     defer _FreeStatements(stmts)
+    n := stmts.Len()
     stmts.Push("DELETE FROM " + m.table + " WHERE version = " + conv.FormatInt(step.version as i64))
-    ret InTx(c, stmts)
+    ret _RunGuarded(m, c, step, stmts, n)
 end
+
+func _RunTxAt(c: dyn Connection, stmts: Vector<str>, failed &: int): bool:
+    failed = -1
+    t := c.Begin()
+    if not t.Ok():
+        _migration_error = c.Error()
+        _release(t)
+        ret false
+    end
+    mut i := 0
+    until i < stmts.Len():
+        if t.Exec(stmts.Get(i)) != 0:
+            _migration_error = "statement " + conv.FormatInt((i + 1) as i64) + " failed: " + c.Error() + ": " + stmts.Get(
+                i
+            )
+            failed = i
+            t.Rollback()
+            _release(t)
+            ret false
+        end
+        i++
+    end
+    done := t.Commit() == 0
+    if not done:
+        _migration_error = c.Error()
+    end
+    _release(t)
+    ret done
+end
+
+func _Applied(m: Migrator, c: dyn Connection): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    r := c.Query("SELECT version FROM " + m.table + " ORDER BY version")
+    if r.Ok():
+        until r.Next():
+            out.Push(r.Int(0))
+        end
+        r.Close()
+    end
+    _release(r)
+    ret out
+end
+
+func _Has(v: Vector<int>, x: int): bool:
+    repeat v.Len() in i:
+        if v.Get(i) == x:
+            ret true
+        end
+    end
+    ret false
+end
+
+func _LockName(m: Migrator): str:
+    ret "salam_migrate_" + m.table
+end
+
+func _LockKey(m: Migrator): i64:
+    mut h := 7 as i64
+    repeat len(m.table) in i:
+        h = (h * 31 + (m.table[i] as i64)) % 2147483647
+    end
+    ret h
+end
+
+func _Lock(m: Migrator, c: dyn Connection): bool:
+    kind := c.Kind()
+    if kind == POSTGRES:
+        QueryInt(c, "SELECT pg_advisory_lock(" + conv.FormatInt(_LockKey(m)) + ")")
+    else kind == MYSQL:
+        if QueryInt(c, "SELECT GET_LOCK(" + c.Quote(_LockName(m)) + ", 60)") != 1:
+            _migration_error = "could not get the migration lock"
+            ret false
+        end
+    end
+    ret true
+end
+
+func _Unlock(m: Migrator, c: dyn Connection):
+    kind := c.Kind()
+    if kind == POSTGRES:
+        QueryInt(c, "SELECT pg_advisory_unlock(" + conv.FormatInt(_LockKey(m)) + ")")
+    else kind == MYSQL:
+        QueryInt(c, "SELECT RELEASE_LOCK(" + c.Quote(_LockName(m)) + ")")
+    end
+end
+
+func _UpLocked(m: Migrator, c: dyn Connection): int:
+    applied := _Applied(m, c)
+    defer applied.Free()
+    mut done := 0
+    mut i := 0
+    until i < m.items.Len():
+        step := m.items.Get(i)
+        if not _Has(applied, step.version):
+            if not _ApplyUp(m, c, step):
+                ret done
+            end
+            done++
+        end
+        i++
+    end
+    ret done
+end
+
+func _NextUp(m: Migrator, c: dyn Connection, target: int): int:
+    applied := _Applied(m, c)
+    mut found := -1
+    mut i := 0
+    until i < m.items.Len():
+        v := m.items.Get(i).version
+        if v <= target and not _Has(applied, v):
+            found = i
+            i = m.items.Len()
+        else:
+            i++
+        end
+    end
+    applied.Free()
+    ret found
+end
+
+func _ToLocked(m: Migrator, c: dyn Connection, target: int): int:
+    mut moved := 0
+    mut idx := _NextUp(m, c, target)
+    until idx >= 0:
+        if not _ApplyUp(m, c, m.items.Get(idx)):
+            ret moved
+        end
+        moved++
+        idx = _NextUp(m, c, target)
+    end
+    mut at := SchemaVersion(m, c)
+    until at > target:
+        if not Rollback(m, c):
+            ret moved
+        end
+        moved++
+        at = SchemaVersion(m, c)
+    end
+    ret moved
+end
+
+@en "MigrationError"
+@fa "خطای مهاجرت"
+pub func MigrationError(): str: ret str.Clone(_migration_error) end
 
 @en "NewMigrator"
 @fa "مهاجرت گر جدید"
@@ -150,35 +534,130 @@ pub func MigrationCount(m: Migrator): int: ret m.items.Len() end
 @en "SplitStatements"
 @fa "جداکردن دستورها"
 pub func SplitStatements(sql: str): Vector<str>:
+    ret SplitStatementsFor("", sql)
+end
+
+@en "SplitStatementsFor"
+@fa "جداکردن دستورها برای"
+pub func SplitStatementsFor(kind: str, sql: str): Vector<str>:
     mut out := Vector {} as Vector<str>
     mut cur := str.NewBuilder()
     defer str.BufFree(cur)
-    mut inquote := false
+    mysql := kind == MYSQL
+    n := len(sql)
+    mut meaningful := false
+    mut words := 0
+    mut is_create := false
+    mut routine := false
+    mut paren := false
+    mut depth := 0
     mut i := 0
-    until i < len(sql):
+    until i < n:
         ch := sql[i]
-        if ch == ';' and not inquote:
-            _PushStatement(out, cur)
-        else:
-            if ch == '\'':
-                inquote = not inquote
+        mut j := i + 1
+        if ch == ';' and depth == 0:
+            if meaningful:
+                _PushStatement(out, cur)
+            else:
+                str.BufReset(cur)
             end
-            str.BufAppendChar(cur, ch as int)
+            meaningful = false
+            words = 0
+            is_create = false
+            routine = false
+            paren = false
+            i++
+            continue
         end
-        i++
+        if ch == '\'' or ch == '"' or ch == '`':
+            j = _SkipQuoted(sql, i, ch, mysql and ch != '`')
+            meaningful = true
+        else ch == '-' and i + 1 < n and sql[i + 1] == '-' and (not mysql or (i + 2 < n and _IsSpace(sql[i + 2]))):
+            j = _SkipLine(sql, i)
+        else ch == '#' and mysql:
+            j = _SkipLine(sql, i)
+        else ch == '/' and i + 1 < n and sql[i + 1] == '*':
+            j = _SkipBlock(sql, i)
+        else ch == '$' and not mysql and (i == 0 or not _IsIdent(sql[i - 1])):
+            j = _SkipDollar(sql, i)
+            meaningful = true
+        else _IsIdent(ch):
+            j = _WordEnd(sql, i)
+            meaningful = true
+            words++
+            if words == 1:
+                is_create = _WordIs(sql, i, j, "create")
+            else is_create and not paren and not routine:
+                routine = _WordIs(sql, i, j, "trigger") or _WordIs(sql, i, j, "procedure") or _WordIs(
+                    sql, i, j, "function"
+                ) or _WordIs(sql, i, j, "event")
+            else routine:
+                if _WordIs(sql, i, j, "begin") or _WordIs(sql, i, j, "case"):
+                    depth++
+                else _WordIs(sql, i, j, "end"):
+                    if depth > 0 and not _PeekCloser(sql, j):
+                        depth--
+                    end
+                end
+            end
+        else:
+            if ch == '(':
+                paren = true
+            end
+            if not _IsSpace(ch):
+                meaningful = true
+            end
+        end
+        until i < j:
+            str.BufAppendChar(cur, sql[i] as int)
+            i++
+        end
     end
-    _PushStatement(out, cur)
+    if meaningful:
+        _PushStatement(out, cur)
+    end
     ret out
 end
 
 @en "EnsureTable"
 @fa "ساخت جدول"
 pub func EnsureTable(m: Migrator, c: dyn Connection): int:
-    ret c.Exec(
+    rc := c.Exec(
         "CREATE TABLE IF NOT EXISTS " + m.table +
             " (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)"
     )
+    if rc == 0 and c.Kind() == MYSQL:
+        ret c.Exec(
+            "CREATE TABLE IF NOT EXISTS " + _StartedTable(m) +
+                " (version INTEGER PRIMARY KEY, name VARCHAR(255) NOT NULL, started_at VARCHAR(40) NOT NULL)"
+        )
+    end
+    ret rc
 end
+
+@en "StartedVersion"
+@fa "نسخه شروع شده"
+pub func StartedVersion(m: Migrator, c: dyn Connection): int:
+    if c.Kind() != MYSQL:
+        ret 0
+    end
+    EnsureTable(m, c)
+    ret QueryInt(c, "SELECT COALESCE(MIN(version), 0) FROM " + _StartedTable(m))
+end
+
+@en "ClearStarted"
+@fa "پاک کردن شروع شده"
+pub func ClearStarted(m: Migrator, c: dyn Connection, version: int): bool:
+    if c.Kind() != MYSQL:
+        ret false
+    end
+    EnsureTable(m, c)
+    ret c.Exec("DELETE FROM " + _StartedTable(m) + " WHERE version = " + conv.FormatInt(version as i64)) == 0
+end
+
+@en "MigrationWarning"
+@fa "هشدار مهاجرت"
+pub func MigrationWarning(): str: ret str.Clone(_migration_warning) end
 
 @en "SchemaVersion"
 @fa "نسخه طرح‌واره"
@@ -199,11 +678,13 @@ end
 @en "PendingCount"
 @fa "تعداد در انتظار"
 pub func PendingCount(m: Migrator, c: dyn Connection): int:
-    at := SchemaVersion(m, c)
+    EnsureTable(m, c)
+    applied := _Applied(m, c)
+    defer applied.Free()
     mut n := 0
     mut i := 0
     until i < m.items.Len():
-        if m.items.Get(i).version > at:
+        if not _Has(applied, m.items.Get(i).version):
             n++
         end
         i++
@@ -214,19 +695,14 @@ end
 @en "MigrateUp"
 @fa "مهاجرت به بالا"
 pub func MigrateUp(m: Migrator, c: dyn Connection): int:
-    at := SchemaVersion(m, c)
-    mut done := 0
-    mut i := 0
-    until i < m.items.Len():
-        step := m.items.Get(i)
-        if step.version > at:
-            if not _ApplyUp(m, c, step):
-                ret done
-            end
-            done++
-        end
-        i++
+    _migration_error = ""
+    _migration_warning = ""
+    EnsureTable(m, c)
+    if not _Lock(m, c):
+        ret 0
     end
+    done := _UpLocked(m, c)
+    _Unlock(m, c)
     ret done
 end
 
@@ -251,35 +727,13 @@ end
 @en "MigrateTo"
 @fa "مهاجرت به"
 pub func MigrateTo(m: Migrator, c: dyn Connection, target: int): int:
-    mut moved := 0
-    mut at := SchemaVersion(m, c)
-    until at < target:
-        mut i := 0
-        mut ran := false
-        until i < m.items.Len():
-            step := m.items.Get(i)
-            if step.version > at and step.version <= target:
-                if not _ApplyUp(m, c, step):
-                    ret moved
-                end
-                moved++
-                ran = true
-                i = m.items.Len()
-            else:
-                i++
-            end
-        end
-        if not ran:
-            ret moved
-        end
-        at = SchemaVersion(m, c)
+    _migration_error = ""
+    _migration_warning = ""
+    EnsureTable(m, c)
+    if not _Lock(m, c):
+        ret 0
     end
-    until at > target:
-        if not Rollback(m, c):
-            ret moved
-        end
-        moved++
-        at = SchemaVersion(m, c)
-    end
+    moved := _ToLocked(m, c, target)
+    _Unlock(m, c)
     ret moved
 end

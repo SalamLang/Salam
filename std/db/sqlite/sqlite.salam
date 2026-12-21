@@ -39,12 +39,19 @@ extern:
     func sqlite3_bind_int64(stmt: void*, idx: int, val: i64): int
     func sqlite3_bind_double(stmt: void*, idx: int, val: f64): int
     func sqlite3_bind_null(stmt: void*, idx: int): int
+    func sqlite3_bind_parameter_count(stmt: void*): int
     func sqlite3_last_insert_rowid(db: void*): i64
     func sqlite3_changes(db: void*): int
     func sqlite3_total_changes(db: void*): int
     func sqlite3_errmsg(db: void*): str
+    func sqlite3_errcode(db: void*): int
+    func sqlite3_db_handle(stmt: void*): void*
+    func sqlite3_busy_timeout(db: void*, ms: int): int
     func sqlite3_libversion(): str
 end
+
+const _BUSY_MS := 5000
+mut _open_error := ""
 
 @en "Database"
 @fa "پایگاه داده"
@@ -63,7 +70,47 @@ pub struct Database:
 
     @en "Ping"
     @fa "پینگ"
-    pub func Ping(): bool: ret this.handle != null end
+    pub func Ping(): bool:
+        if this.handle == null:
+            ret false
+        end
+        ret sqlite3_exec(this.handle, "SELECT 1", null, null, null) == 0
+    end
+
+    @en "SetBusyTimeout"
+    @fa "تنظیم زمان انتظار"
+    pub func SetBusyTimeout(ms: int): int:
+        if this.handle == null:
+            ret -1
+        end
+        ret sqlite3_busy_timeout(this.handle, ms)
+    end
+
+    @en "SetWAL"
+    @fa "تنظیم لاگ پیشاپیش"
+    pub func SetWAL(enabled: bool): int:
+        if this.handle == null:
+            ret -1
+        end
+        mode := enabled ? "PRAGMA journal_mode = WAL" : "PRAGMA journal_mode = DELETE"
+        if sqlite3_exec(this.handle, mode, null, null, null) == 0:
+            ret 0
+        end
+        ret -1
+    end
+
+    @en "SetForeignKeys"
+    @fa "تنظیم کلید خارجی"
+    pub func SetForeignKeys(enabled: bool): int:
+        if this.handle == null:
+            ret -1
+        end
+        setting := enabled ? "PRAGMA foreign_keys = ON" : "PRAGMA foreign_keys = OFF"
+        if sqlite3_exec(this.handle, setting, null, null, null) == 0:
+            ret 0
+        end
+        ret -1
+    end
 
     @en "Exec"
     @fa "اجرا"
@@ -88,6 +135,18 @@ pub struct Database:
         ret db.FreshRows(Rows { handle = st })
     end
 
+    @en "ExecArgs"
+    @fa "اجرا با مقدارها"
+    pub func ExecArgs(query: str, args: db.Args): int:
+        ret _exec_args(this.handle, query, args)
+    end
+
+    @en "QueryArgs"
+    @fa "پرسمان با مقدارها"
+    pub func QueryArgs(query: str, args: db.Args): dyn db.Rows:
+        ret db.FreshRows(Rows { handle = _query_args(this.handle, query, args) })
+    end
+
     @en "Begin"
     @fa "شروع تراکنش"
     pub func Begin(): dyn db.Tx:
@@ -98,6 +157,18 @@ pub struct Database:
             ret db.FreshTx(Txn { handle = null })
         end
         ret db.FreshTx(Txn { handle = this.handle })
+    end
+
+    @en "BeginArgs"
+    @fa "شروع تراکنش مقداردار"
+    pub func BeginArgs(): dyn db.ArgsTx:
+        if this.handle == null:
+            ret db.FreshArgsTx(Txn { handle = null })
+        end
+        if sqlite3_exec(this.handle, "BEGIN", null, null, null) != 0:
+            ret db.FreshArgsTx(Txn { handle = null })
+        end
+        ret db.FreshArgsTx(Txn { handle = this.handle })
     end
 
     @en "LastInsertId"
@@ -122,7 +193,7 @@ pub struct Database:
     @fa "خطا"
     pub func Error(): str:
         if this.handle == null:
-            ret "no database"
+            ret _open_failure()
         end
         ret str.Clone(sqlite3_errmsg(this.handle))
     end
@@ -159,6 +230,16 @@ pub struct Rows:
             ret false
         end
         ret sqlite3_step(this.handle) == 100
+    end
+
+    @en "Failed"
+    @fa "ناموفق"
+    pub func Failed(): bool:
+        if this.handle == null:
+            ret false
+        end
+        rc := sqlite3_errcode(sqlite3_db_handle(this.handle))
+        ret rc != 0 and rc != 100 and rc != 101
     end
 
     @en "ColumnCount"
@@ -288,6 +369,18 @@ pub struct Txn:
         ret db.FreshRows(Rows { handle = st })
     end
 
+    @en "ExecArgs"
+    @fa "اجرا با مقدارها"
+    pub func ExecArgs(query: str, args: db.Args): int:
+        ret _exec_args(this.handle, query, args)
+    end
+
+    @en "QueryArgs"
+    @fa "پرسمان با مقدارها"
+    pub func QueryArgs(query: str, args: db.Args): dyn db.Rows:
+        ret db.FreshRows(Rows { handle = _query_args(this.handle, query, args) })
+    end
+
     @en "Commit"
     @fa "ثبت تراکنش"
     pub func Commit(): int:
@@ -313,9 +406,89 @@ pub struct Txn:
     end
 end
 
+func _bind_args(st: void*, args: db.Args): bool:
+    n := args.kinds.Len()
+    if sqlite3_bind_parameter_count(st) != n:
+        ret false
+    end
+    transient := -1 as void*
+    mut i := 0
+    until i < n:
+        kind := args.kinds.Get(i)
+        mut rc := 0
+        if kind == 1:
+            rc = sqlite3_bind_int64(st, i + 1, args.ints.Get(i))
+        else kind == 2:
+            rc = sqlite3_bind_double(st, i + 1, args.floats.Get(i))
+        else kind == 3:
+            rc = sqlite3_bind_text(st, i + 1, args.texts.Get(i), -1, transient)
+        else kind == 4:
+            mut v := 0 as i64
+            if args.bools.Get(i):
+                v = 1 as i64
+            end
+            rc = sqlite3_bind_int64(st, i + 1, v)
+        else:
+            rc = sqlite3_bind_null(st, i + 1)
+        end
+        if rc != 0:
+            ret false
+        end
+        i++
+    end
+    ret true
+end
+
+func _query_args(h: void*, query: str, args: db.Args): void*:
+    if h == null:
+        ret null
+    end
+    mut st := null as void*
+    if sqlite3_prepare_v2(h, query, -1, st, null) != 0:
+        ret null
+    end
+    if st == null:
+        ret null
+    end
+    if not _bind_args(st, args):
+        sqlite3_finalize(st)
+        ret null
+    end
+    ret st
+end
+
+func _exec_args(h: void*, query: str, args: db.Args): int:
+    st := _query_args(h, query, args)
+    if st == null:
+        ret -1
+    end
+    mut rc := sqlite3_step(st)
+    until rc == 100:
+        rc = sqlite3_step(st)
+    end
+    sqlite3_finalize(st)
+    if rc == 101:
+        ret 0
+    end
+    ret -1
+end
+
+func _open_failure(): str:
+    if _open_error == "":
+        ret "no database"
+    end
+    ret str.Clone(_open_error)
+end
+
 @en "Conn"
 @fa "اتصال"
 pub func Conn(d: Database): dyn db.Connection:
+    ret d
+end
+
+@en "ArgsConn"
+@fa "اتصال_مقداردار"
+pub func ArgsConn(d: Database): dyn db.ArgsConnection:
     ret d
 end
 
@@ -339,11 +512,37 @@ pub func Open(path: str): Database:
         p = ":memory:"
     end
     mut db := null as void*
-    sqlite3_open(p, db)
-    if db == null:
+    rc := sqlite3_open(p, db)
+    if rc != 0:
+        if db != null:
+            _open_error = str.Clone(sqlite3_errmsg(db))
+            sqlite3_close(db)
+        else:
+            _open_error = "out of memory"
+        end
         ret Database { handle = null }
     end
+    _open_error = ""
+    sqlite3_busy_timeout(db, _BUSY_MS)
     ret Database { handle = db }
+end
+
+@en "SetBusyTimeout"
+@fa "تنظیم زمان انتظار"
+pub func SetBusyTimeout(db: Database, ms: int): int:
+    ret db.SetBusyTimeout(ms)
+end
+
+@en "SetWAL"
+@fa "تنظیم لاگ پیشاپیش"
+pub func SetWAL(db: Database, enabled: bool): int:
+    ret db.SetWAL(enabled)
+end
+
+@en "SetForeignKeys"
+@fa "تنظیم کلید خارجی"
+pub func SetForeignKeys(db: Database, enabled: bool): int:
+    ret db.SetForeignKeys(enabled)
 end
 
 @en "Ok"
@@ -377,7 +576,7 @@ end
 @fa "خطا"
 pub func Error(db: Database): str:
     if db.handle == null:
-        ret "no database"
+        ret _open_failure()
     end
     ret str.Clone(sqlite3_errmsg(db.handle))
 end
@@ -460,6 +659,12 @@ pub func Next(rows: Rows): bool:
         ret false
     end
     ret sqlite3_step(rows.handle) == 100
+end
+
+@en "Failed"
+@fa "ناموفق"
+pub func Failed(rows: Rows): bool:
+    ret rows.Failed()
 end
 
 @en "Reset"

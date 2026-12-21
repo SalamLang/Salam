@@ -25,11 +25,25 @@ object Host {
 
     @JvmStatic external fun nativePointer(action: Int, id: Int, x: Float, y: Float)
 
+    @JvmStatic external fun nativePen(
+        action: Int,
+        id: Int,
+        x: Float,
+        y: Float,
+        flags: Int,
+        pressure: Float,
+        tiltX: Float,
+        tiltY: Float,
+        twist: Float
+    )
+
     @JvmStatic external fun nativeKey(down: Int, code: Int, meta: Int)
 
     @JvmStatic external fun nativeText(text: String)
 
     @JvmStatic external fun nativeCommit(text: String)
+
+    @JvmStatic external fun nativeReplace(text: String, config: Int)
 
     @JvmStatic external fun nativePreedit(text: String, cursor: Int)
 
@@ -886,6 +900,9 @@ object Host {
     @Volatile
     var imeCfg = 0
 
+    @Volatile
+    var imeShown = false
+
     @JvmStatic
     fun setImeConfig(config: Int) {
         val a = activity ?: return
@@ -899,12 +916,14 @@ object Host {
             if (imm.isActive(target)) {
                 imm.restartInput(target)
             }
+            if (imeShown) (target as? SalamView)?.autofillField(config)
         }
     }
 
     @JvmStatic
     fun showIme(show: Boolean) {
         val a = activity ?: return
+        imeShown = show
         a.runOnUiThread {
             val v = a.window.decorView.findViewById<android.view.View>(android.R.id.content) ?: return@runOnUiThread
             val target = (v as? android.view.ViewGroup)?.getChildAt(0) ?: v
@@ -915,6 +934,7 @@ object Host {
             } else {
                 imm.hideSoftInputFromWindow(target.windowToken, 0)
             }
+            (target as? SalamView)?.autofillField(if (show) imeCfg else 0)
         }
     }
 

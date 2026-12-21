@@ -42,7 +42,7 @@ pkg.intro <<
 <p>The prices are read as whole cents (<code>(price * 100)::int</code> in the SQL) rather than with <code>Float</code>, because a binary float cannot hold most decimal amounts exactly. <code>Text</code> gives the exact <code>numeric</code> value as the server wrote it, such as <code>8.25</code>, which is the other safe choice. <code>ColumnName</code> and <code>ColumnType</code> describe the columns: integers and booleans report <code>db.TYPE_INT</code>, <code>real</code>, <code>double precision</code> and <code>numeric</code> report <code>db.TYPE_FLOAT</code>, <code>bytea</code> reports <code>db.TYPE_BLOB</code>, and everything else, dates, arrays and <code>jsonb</code> included, is <code>db.TYPE_TEXT</code>. Always close a <code>Rows</code> when you are done; <code>defer r.Close()</code> right after the query is the easy way.</p>
 
 <h2 id="safe">6. Values from users, safely</h2>
-<p>This package sends SQL as text and has no placeholders, so every value that comes from a user must go through <code>Quote</code> before it is joined into a statement. A quoted value can contain anything, quotes and semicolons included, and it stays one string. Numbers do not need quoting, but they must really be numbers: convert the input to an integer and check it.</p>
+<p>Prefer <code>ExecArgs</code> and <code>QueryArgs</code>: they send the values apart from the SQL text, with <code>$1</code>, <code>$2</code> placeholders, so a value cannot change the statement. Plain <code>Exec</code> and <code>Query</code> send the SQL as text, so every value that comes from a user and is joined into one must go through <code>Quote</code> first. A quoted value can contain anything, quotes and semicolons included, and it stays one string. Numbers do not need quoting, but they must really be numbers: convert the input to an integer and check it.</p>
 {{example.db-postgres-safe}}
 <p>Both attacks only searched for odd titles, and the table is still there. Inside a <code>LIKE</code> or <code>ILIKE</code> pattern, <code>%</code> and <code>_</code> are wildcards, so the search escapes them with a backslash first; otherwise a search for <code>100%</code> would match every title that starts with <code>100</code>. When the text has a backslash, <code>Quote</code> writes it in PostgreSQL's <code>E'...'</code> form with a leading space, which is still a single literal.</p>
 <p>Never join raw input into a table or column name. If the user picks a sort column, compare their choice with a fixed list of names in your program and use your own copy of the name.</p>
@@ -125,8 +125,11 @@ doc.Database.handle = The connection handle; null when there is none.
 doc.Database.Kind = The name of the database engine.
 doc.Database.Ok = The connection is up.
 doc.Database.Ping = The connection is alive.
+doc.Database.SetTimeout = Sets how long a read from or write to the server may take, in milliseconds; 0 means no limit, which is the default. When the limit passes, the call that was waiting fails and the connection is closed, because the answer that is still coming cannot be matched to a later call; open a new connection after that. It applies to every call on this connection until you change it, and it has no effect in the C library build.
 doc.Database.Exec = Runs SQL that returns no rows, one or several statements separated by semicolons; 0 means success and -1 failure. The method form keeps the changed row count for <code>Changes</code>.
+doc.Database.ExecArgs = Runs one statement with values kept apart from the SQL text (<code>$1</code>, <code>$2</code>, ...), using the extended protocol; the values are never joined into the text. 0 means success and -1 failure. Build the values with <code>sql.NewArgs</code> and <code>sql.AddText</code>, <code>AddInt</code>, <code>AddFloat</code>, <code>AddBool</code> and <code>AddNull</code>.
 doc.Database.Query = Runs a query and returns the rows; <code>Ok</code> on the result is false when it failed or returned no rows set.
+doc.Database.QueryArgs = Runs a query with values kept apart from the SQL text and returns the rows; <code>Ok</code> on the result is false when it failed.
 doc.Database.Begin = Starts a transaction with <code>BEGIN</code>; the transaction is not <code>Ok</code> when that failed.
 doc.Database.LastInsertId = The last value a sequence or identity column produced in this session (<code>SELECT lastval()</code>); 0 when there is none.
 doc.Database.Changes = The number of rows the last <code>Exec</code> called on this value changed.
@@ -140,6 +143,7 @@ doc.Rows.count = The number of rows.
 doc.Database.affected = The number of rows changed by the last statement.
 doc.Rows.Ok = The query worked and returned rows.
 doc.Rows.Next = Moves to the next row; false when no row is left.
+doc.Rows.Failed = Reports whether the rows stopped because of an error and not because the last row was read. A result that could not be made is not <code>Ok</code>. Every row is already in memory, so this is always false.
 doc.Rows.ColumnCount = The number of columns.
 doc.Rows.ColumnName = The column name.
 doc.Rows.ColumnType = The type of the column value in the current row, one of the <code>TYPE_...</code> constants in <a href="/std/db/">db</a>: integers and booleans are <code>TYPE_INT</code>, <code>real</code>, <code>double precision</code> and <code>numeric</code> are <code>TYPE_FLOAT</code>, <code>bytea</code> is <code>TYPE_BLOB</code>, NULL is <code>TYPE_NULL</code> and the rest is <code>TYPE_TEXT</code>.
@@ -154,7 +158,9 @@ doc.Txn = One transaction.
 doc.Txn.handle = The connection pointer.
 doc.Txn.Ok = <code>BEGIN</code> worked.
 doc.Txn.Exec = Runs one statement; zero means success.
+doc.Txn.ExecArgs = Runs one statement with values kept apart from the SQL text (<code>$1</code>, <code>$2</code>, ...), using the extended protocol; the values are never joined into the text. 0 means success and -1 failure. Build the values with <code>sql.NewArgs</code> and <code>sql.AddText</code>, <code>AddInt</code>, <code>AddFloat</code>, <code>AddBool</code> and <code>AddNull</code>.
 doc.Txn.Query = Runs a query and returns the rows.
+doc.Txn.QueryArgs = Runs a query with values kept apart from the SQL text and returns the rows; <code>Ok</code> on the result is false when it failed.
 doc.Txn.Commit = Commits the transaction and returns 0 when the changes were saved. It returns -1 when the commit failed, or when PostgreSQL rolled back instead because a statement inside the transaction had failed.
 doc.Txn.Rollback = Rolls the transaction back.
 doc.Available = The Postgres client is available; since it is inside Salam itself, this is always true.
@@ -164,12 +170,15 @@ doc.Open = Connects with a connection string, such as <code>host=... port=... us
 doc.OpenFull = Connects with a host, port, user, password and database name. The values are not quoted, so use <code>Open</code> for a value with spaces.
 doc.Ok = The connection is up.
 doc.Ping = The connection is alive.
+doc.SetTimeout = Sets how long a read from or write to the server may take, in milliseconds; 0 means no limit, which is the default. When the limit passes, the call that was waiting fails and the connection is closed, because the answer that is still coming cannot be matched to a later call; open a new connection after that. It applies to every call on this connection until you change it, and it has no effect in the C library build.
 doc.Reset = Closes the connection and opens it again with the same settings, for example after the server dropped it.
 doc.Close = Closes it.
 doc.Error = The last error message.
 doc.Exec = Runs SQL that returns no rows; 0 means success and -1 failure.
+doc.ExecArgs = Runs one statement with values kept apart from the SQL text (<code>$1</code>, <code>$2</code>, ...), using the extended protocol; the values are never joined into the text. 0 means success and -1 failure. Build the values with <code>sql.NewArgs</code> and <code>sql.AddText</code>, <code>AddInt</code>, <code>AddFloat</code>, <code>AddBool</code> and <code>AddNull</code>.
 doc.ExecCount = Runs one statement and returns the number of rows it inserted, updated or deleted; -1 on failure.
 doc.Query = Runs a query and returns its rows; <code>Ok</code> on the result is false when it failed or returned no rows set.
+doc.QueryArgs = Runs a query with values kept apart from the SQL text and returns the rows; <code>Ok</code> on the result is false when it failed.
 doc.Quote = Returns the string as a quoted, escaped SQL literal, safe to join into a statement.
 doc.DatabaseName = The database name.
 doc.UserName = The user name.
@@ -178,14 +187,19 @@ doc.Port = The port, as text.
 doc.QueryInt = The first column of the first row as an integer; 0 when the query failed or returned nothing.
 doc.QueryText = The first column of the first row as text; empty when the query failed or returned nothing.
 doc.Conn = Returns the connection as a shared <code>Connection</code>.
+doc.ArgsConn = Returns the connection as an <code>ArgsConnection</code>, to run statements with values kept apart from the SQL text through the interface.
+doc.Database.BeginArgs = Starts a transaction and returns it as an <code>ArgsTx</code>, with <code>ExecArgs</code> and <code>QueryArgs</code> inside it. Release it with <code>db.FreeArgsTx</code>.
 
 ex.Database = db-postgres-Client
 ex.Database.handle = db-postgres-Client
 ex.Database.Kind = db-postgres-Client
 ex.Database.Ok = db-postgres-Client
 ex.Database.Ping = db-postgres-Client
+ex.Database.SetTimeout = db-postgres-Client
 ex.Database.Exec = db-postgres-Client
+ex.Database.ExecArgs = db-postgres-Client
 ex.Database.Query = db-postgres-Client
+ex.Database.QueryArgs = db-postgres-Client
 ex.Database.Begin = db-postgres-Client
 ex.Database.LastInsertId = db-postgres-Client
 ex.Database.Changes = db-postgres-Client
@@ -199,6 +213,7 @@ ex.Rows.count = db-postgres-Client
 ex.Database.affected = db-postgres-Client
 ex.Rows.Ok = db-postgres-Client
 ex.Rows.Next = db-postgres-Client
+ex.Rows.Failed = db-postgres-Client
 ex.Rows.ColumnCount = db-postgres-Client
 ex.Rows.ColumnName = db-postgres-Client
 ex.Rows.ColumnType = db-postgres-Client
@@ -213,7 +228,9 @@ ex.Txn = db-postgres-Client
 ex.Txn.handle = db-postgres-Client
 ex.Txn.Ok = db-postgres-Client
 ex.Txn.Exec = db-postgres-Client
+ex.Txn.ExecArgs = db-postgres-Client
 ex.Txn.Query = db-postgres-Client
+ex.Txn.QueryArgs = db-postgres-Client
 ex.Txn.Commit = db-postgres-Client
 ex.Txn.Rollback = db-postgres-Client
 ex.Available = db-postgres-Client
@@ -223,12 +240,15 @@ ex.Open = db-postgres-Client
 ex.OpenFull = db-postgres-Client
 ex.Ok = db-postgres-Client
 ex.Ping = db-postgres-Client
+ex.SetTimeout = db-postgres-Client
 ex.Reset = db-postgres-Client
 ex.Close = db-postgres-Client
 ex.Error = db-postgres-Client
 ex.Exec = db-postgres-Client
+ex.ExecArgs = db-postgres-Client
 ex.ExecCount = db-postgres-Client
 ex.Query = db-postgres-Client
+ex.QueryArgs = db-postgres-Client
 ex.Quote = db-postgres-Client
 ex.DatabaseName = db-postgres-Client
 ex.UserName = db-postgres-Client
@@ -237,3 +257,5 @@ ex.Port = db-postgres-Client
 ex.QueryInt = db-postgres-Client
 ex.QueryText = db-postgres-Client
 ex.Conn = db-postgres-Client
+ex.ArgsConn = db-ArgsConnection
+ex.Database.BeginArgs = db-ArgsConnection

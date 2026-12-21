@@ -1,0 +1,643 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+@en "hid"
+@fa "هید"
+package hid
+
+import gui.device
+
+const _MOST := 4096
+const _OPEN_MOST := 16
+const _HELD_MOST := 64
+
+mut _listening := false
+mut _session := 0
+mut _asked := false
+mut _inside := false
+mut _runs := 0
+mut _filters := Vector {} as Vector<int>
+mut _devices := Vector {} as Vector<Device>
+mut _shapes := Vector {} as Vector<Descriptor>
+mut _held := Vector {} as Vector<_Held>
+mut _feature := Report {}
+mut _feature_state := 0
+mut _feature_turn := 0
+mut _on_report := Vector {} as Vector<func (Report)>
+mut _on_devices := Vector {} as Vector<func ()>
+
+@en "AccessState"
+@fa "حالت‌دسترسی"
+pub enum AccessState:
+    @en "Idle"
+    @fa "بیکار"
+    Idle, @en "Waiting"
+    @fa "منتظر"
+    Waiting, @en "Ready"
+    @fa "آماده"
+    Ready, @en "Denied"
+    @fa "رد شده"
+    Denied, @en "Failed"
+    @fa "ناموفق"
+    Failed
+end
+
+@en "OpenState"
+@fa "حالت‌گشودن"
+pub enum OpenState:
+    @en "Closed"
+    @fa "نا گشوده"
+    Closed, @en "Opening"
+    @fa "در حال گشودن"
+    Opening, @en "Open"
+    @fa "گشوده"
+    Open, @en "Denied"
+    @fa "رد شده"
+    Denied, @en "Failed"
+    @fa "ناموفق"
+    Failed, @en "Gone"
+    @fa "جدا شده"
+    Gone
+end
+
+@en "ReportKind"
+@fa "نوع‌گزارش"
+pub enum ReportKind:
+    @en "Input"
+    @fa "ورودی"
+    Input, @en "Output"
+    @fa "خروجی"
+    Output, @en "Feature"
+    @fa "ویژگی"
+    Feature
+end
+
+@en "ReportInfo"
+@fa "آگاهی‌گزارش"
+pub struct ReportInfo:
+    @en "id"
+    @fa "شناسه"
+    pub id: int = 0
+    @en "kind"
+    @fa "نوع"
+    pub kind: ReportKind = ReportKind.Input
+    @en "size"
+    @fa "اندازه"
+    pub size: int = 0
+    @en "bits"
+    @fa "بیت ها"
+    pub bits: int = 0
+end
+
+@en "Descriptor"
+@fa "توصیفگر"
+pub struct Descriptor:
+    @en "valid"
+    @fa "معتبر"
+    pub valid: bool = false
+    @en "usage_page"
+    @fa "صفحه کاربرد"
+    pub usage_page: int = 0
+    @en "usage"
+    @fa "کاربرد"
+    pub usage: int = 0
+    @en "reports"
+    @fa "گزارش ها"
+    pub reports: Vector<ReportInfo> = Vector {}
+end
+
+@en "Device"
+@fa "دستگاه"
+pub struct Device:
+    @en "id"
+    @fa "شناسه"
+    pub id: str = ""
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "serial"
+    @fa "سریال"
+    pub serial: str = ""
+    @en "vendor"
+    @fa "سازنده"
+    pub vendor: int = 0
+    @en "product"
+    @fa "محصول"
+    pub product: int = 0
+    @en "usage_page"
+    @fa "صفحه کاربرد"
+    pub usage_page: int = 0
+    @en "usage"
+    @fa "کاربرد"
+    pub usage: int = 0
+end
+
+@en "Report"
+@fa "گزارش"
+pub struct Report:
+    @en "device"
+    @fa "دستگاه"
+    pub device: str = ""
+    @en "id"
+    @fa "شناسه"
+    pub id: int = 0
+    @en "data"
+    @fa "داده"
+    pub data: Vector<u8> = Vector {}
+    @en "time"
+    @fa "زمان"
+    pub time: f64 = 0.0
+end
+
+struct _Held:
+    pub id: str = ""
+    pub run: int = 0
+    pub state: int = 0
+    pub sent: int = 0
+    pub turn: int = 0
+    pub last: Report = Report {}
+end
+
+func _access(state: int): AccessState:
+    ret match state:
+        1: AccessState.Waiting end
+        2: AccessState.Ready end
+        3: AccessState.Denied end
+        4: AccessState.Failed end
+        else: AccessState.Idle end
+    end
+end
+
+func _allowed(vendor: int, product: int): bool:
+    repeat _filters.Len() / 2 in i:
+        v := _filters[i * 2]
+        p := _filters[i * 2 + 1]
+        if v == 0 or (v == vendor and (p == 0 or p == product)):
+            ret true
+        end
+    end
+    ret false
+end
+
+func _find_device(id: str): int:
+    repeat _devices.Len() in i:
+        if _devices[i].id == id:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _find_held(id: str): int:
+    repeat _held.Len() in i:
+        if _held[i].id == id:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _run_of(id: str): int:
+    i := _find_held(id)
+    ret i >= 0 and _held[i].state == 2 ? _held[i].run : 0
+end
+
+func _set_open(id: str, run: int, state: int):
+    i := _find_held(id)
+    if i >= 0 and _held[i].run == run:
+        mut h := _held.Get(i)
+        h.state = state
+        _held.Set(i, h)
+    end
+end
+
+func _opening(id: str, run: int): bool:
+    i := _find_held(id)
+    ret i >= 0 and _held[i].run == run and _held[i].state == 1
+end
+
+func _holds(id: str): bool:
+    i := _find_held(id)
+    ret i >= 0 and (_held[i].state == 1 or _held[i].state == 2)
+end
+
+func _set_sent(id: str, run: int, turn: int, state: int):
+    i := _find_held(id)
+    if i >= 0 and _held[i].run == run and _held[i].turn == turn:
+        mut h := _held.Get(i)
+        h.sent = state
+        _held.Set(i, h)
+    end
+end
+
+func _set_feature(good: bool, bytes: Vector<u8>):
+    _feature_state = good ? 2 : 4
+    _feature.data.Clear()
+    if good:
+        each x in bytes:
+            _feature.data.Push(x)
+        end
+    end
+end
+
+func _clear_shapes():
+    each d in _shapes:
+        d.reports.Free()
+    end
+    _shapes.Clear()
+end
+
+func _drop_held(i: int):
+    mut h := _held.Get(i)
+    h.last.data.Free()
+    _held.RemoveAt(i)
+end
+
+func _look():
+    _devices.Clear()
+    _clear_shapes()
+    _os_devices(_devices, _shapes)
+    mut i := _devices.Len() - 1
+    until i >= 0:
+        if not _allowed(_devices[i].vendor, _devices[i].product):
+            mut d := _shapes.Get(i)
+            d.reports.Free()
+            _devices.RemoveAt(i)
+            _shapes.RemoveAt(i)
+        end
+        i--
+    end
+    repeat _held.Len() in k:
+        if (_held[k].state == 1 or _held[k].state == 2) and _find_device(_held[k].id) < 0:
+            mut h := _held.Get(k)
+            h.state = 5
+            _held.Set(k, h)
+            if _feature_state == 1 and _feature.device == h.id:
+                _feature_state = 4
+            end
+        end
+    end
+end
+
+func _keep_last(r: Report):
+    i := _find_held(r.device)
+    if i >= 0:
+        mut h := _held.Get(i)
+        h.last.data.Free()
+        h.last = Report { device = h.id, id = r.id, data = r.data.Copy(), time = r.time }
+        _held.Set(i, h)
+    end
+end
+
+func _sync(): bool:
+    if not _asked or _inside:
+        ret false
+    end
+    flags := _os_poll()
+    if flags == 0:
+        ret false
+    end
+    mine := _session
+    _inside = true
+    if (flags & 2) != 0:
+        _look()
+    end
+    if (flags & 1) != 0:
+        mut got := _os_take()
+        defer got.Free()
+        mut runs := Vector {} as Vector<int>
+        defer runs.Free()
+        each r in got:
+            runs.Push(_run_of(r.device))
+        end
+        each k, r in got:
+            mut wanted := _session == mine and runs[k] > 0 and _run_of(r.device) == runs[k]
+            if wanted:
+                _keep_last(r)
+                wanted = _on_report.Len() > 0
+            end
+            if wanted:
+                hook := _on_report.Get(0)
+                hook(r)
+            else:
+                r.data.Free()
+            end
+        end
+    end
+    if (flags & 6) != 0 and _session == mine and _on_devices.Len() > 0:
+        hook := _on_devices.Get(0)
+        hook()
+    end
+    _inside = false
+    ret true
+end
+
+func _listen():
+    if not _listening:
+        _listening = true
+        device.Listen(():
+            _done := _sync()
+        end)
+    end
+end
+
+func _ready(id: str): int:
+    ret _run_of(id) > 0 ? _find_device(id) : -1
+end
+
+func _begin_send(h: int): int:
+    mut one := _held.Get(h)
+    one.turn++
+    one.sent = 1
+    turn := one.turn
+    _held.Set(h, one)
+    ret turn
+end
+
+func _send(id: str, kind: ReportKind, report: int, data: Vector<u8>): bool:
+    at := _ready(id)
+    if at < 0:
+        ret false
+    end
+    mut whole := Vector {} as Vector<u8>
+    defer whole.Free()
+    if not _fit(_shapes[at], kind, report, data, whole):
+        k := _find_held(id)
+        _set_sent(id, _held[k].run, _begin_send(k), 4)
+        ret false
+    end
+    h := _find_held(id)
+    run := _held[h].run
+    turn := _begin_send(h)
+    state := _os_send(id, run, turn, kind == ReportKind.Feature, report, whole)
+    if state != 1:
+        _set_sent(id, run, turn, state)
+    end
+    ret state != 4
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+    ret _os_supported()
+end
+
+@en "RequestAccess"
+@fa "درخواست دسترسی"
+pub func RequestAccess(vendor: int, product: int): bool:
+    if not _os_supported() or vendor < 0 or vendor > 0xffff or product < 0 or product > 0xffff or
+        (vendor == 0 and product != 0):
+        ret false
+    end
+    if _asked and _os_state() == 1:
+        ret false
+    end
+    _listen()
+    if not _asked:
+        _session++
+        _filters.Clear()
+    end
+    _asked = true
+    mut known := false
+    repeat _filters.Len() / 2 in i:
+        if _filters[i * 2] == vendor and _filters[i * 2 + 1] == product:
+            known = true
+        end
+    end
+    if not known:
+        _filters.Push(vendor)
+        _filters.Push(product)
+    end
+    if not _os_request(vendor, product):
+        if _filters.Len() <= 2:
+            _asked = false
+        end
+        ret false
+    end
+    _look()
+    ret true
+end
+
+@en "AccessStatus"
+@fa "وضعیت دسترسی"
+pub func AccessStatus(): AccessState:
+    ret _access(_os_state())
+end
+
+@en "EndAccess"
+@fa "رها کردن دسترسی"
+pub func EndAccess():
+    if _asked:
+        _asked = false
+        _session++
+        until _held.Len() > 0:
+            _drop_held(_held.Len() - 1)
+        end
+        _devices.Clear()
+        _clear_shapes()
+        _filters.Clear()
+        if _feature_state == 1:
+            _feature_state = 4
+        end
+        _os_end()
+    end
+end
+
+@en "Update"
+@fa "به روز کردن"
+pub func Update(): bool:
+    ret _sync()
+end
+
+@en "Devices"
+@fa "دستگاه ها"
+pub func Devices(): Vector<Device>:
+    mut out := Vector {} as Vector<Device>
+    each one in _devices:
+        out.Push(one)
+    end
+    ret out
+end
+
+@en "OnDevices"
+@fa "هنگام تغییر دستگاه ها"
+pub func OnDevices(hook: func ()):
+    _on_devices.Clear()
+    _on_devices.Push(hook)
+end
+
+@en "Open"
+@fa "گشودن"
+pub func Open(id: str): bool:
+    if not _asked or _find_device(id) < 0:
+        ret false
+    end
+    i := _find_held(id)
+    if i >= 0 and (_held[i].state == 1 or _held[i].state == 2):
+        ret true
+    end
+    mut busy := 0
+    mut idle := -1
+    repeat _held.Len() in k:
+        if _held[k].state == 1 or _held[k].state == 2:
+            busy++
+        else idle < 0:
+            idle = k
+        end
+    end
+    if i >= 0:
+        _drop_held(i)
+    else _held.Len() >= _HELD_MOST and idle >= 0:
+        _drop_held(idle)
+    end
+    _runs++
+    run := _runs
+    _held.Push(_Held { id = _devices[_find_device(id)].id, run = run, state = 1 })
+    state := busy < _OPEN_MOST ? _os_open(id, run) : 4
+    if state != 1:
+        _set_open(id, run, state)
+    end
+    ret state == 1 or state == 2
+end
+
+@en "Close"
+@fa "بستن"
+pub func Close(id: str):
+    i := _find_held(id)
+    if i >= 0:
+        state := _held[i].state
+        _drop_held(i)
+        if _feature_state == 1 and _feature.device == id:
+            _feature_state = 4
+        end
+        if state == 1 or state == 2:
+            _os_close(id)
+        end
+    end
+end
+
+@en "IsOpen"
+@fa "گشوده است"
+pub func IsOpen(id: str): bool:
+    ret _run_of(id) > 0
+end
+
+@en "OpenStatus"
+@fa "وضعیت گشودن"
+pub func OpenStatus(id: str): OpenState:
+    i := _find_held(id)
+    ret match i < 0 ? 0 : _held[i].state:
+        1: OpenState.Opening end
+        2: OpenState.Open end
+        3: OpenState.Denied end
+        4: OpenState.Failed end
+        5: OpenState.Gone end
+        else: OpenState.Closed end
+    end
+end
+
+@en "Describe"
+@fa "شرح دستگاه"
+pub func Describe(id: str): Descriptor:
+    i := _find_device(id)
+    if i < 0:
+        ret Descriptor {}
+    end
+    mut d := _shapes.Get(i)
+    d.reports = d.reports.Copy()
+    ret d
+end
+
+@en "ParseDescriptor"
+@fa "خواندن توصیفگر"
+pub func ParseDescriptor(bytes: Vector<u8>): Descriptor:
+    ret _parse(bytes)
+end
+
+@en "OnReport"
+@fa "هنگام گزارش"
+pub func OnReport(hook: func (Report)):
+    _on_report.Clear()
+    _on_report.Push(hook)
+end
+
+@en "LastReport"
+@fa "واپسین گزارش"
+pub func LastReport(id: str): Report:
+    i := _find_held(id)
+    if i < 0:
+        ret Report {}
+    end
+    mut r := _held[i].last
+    r.data = r.data.Copy()
+    ret r
+end
+
+@en "Dropped"
+@fa "گزارش های از دست رفته"
+pub func Dropped(id: str): int:
+    ret _run_of(id) > 0 ? _os_dropped(id) : 0
+end
+
+@en "Send"
+@fa "فرستادن"
+pub func Send(id: str, report: int, data: Vector<u8>): bool:
+    ret _send(id, ReportKind.Output, report, data)
+end
+
+@en "SendFeature"
+@fa "فرستادن ویژگی"
+pub func SendFeature(id: str, report: int, data: Vector<u8>): bool:
+    ret _send(id, ReportKind.Feature, report, data)
+end
+
+@en "SendStatus"
+@fa "وضعیت فرستادن"
+pub func SendStatus(id: str): AccessState:
+    i := _find_held(id)
+    ret _access(i < 0 ? 0 : _held[i].sent)
+end
+
+@en "RequestFeature"
+@fa "درخواست ویژگی"
+pub func RequestFeature(id: str, report: int): bool:
+    at := _ready(id)
+    if at < 0 or _feature_state == 1:
+        ret false
+    end
+    k := _find_report(_shapes[at], ReportKind.Feature, report)
+    if k < 0:
+        ret false
+    end
+    _feature_turn++
+    _feature.data.Free()
+    _feature = Report { device = _devices[at].id, id = report }
+    _feature_state = 1
+    _os_feature(id, _run_of(id), report, _shapes[at].reports[k].size)
+    ret _feature_state != 4
+end
+
+@en "FeatureStatus"
+@fa "وضعیت ویژگی"
+pub func FeatureStatus(): AccessState:
+    ret _access(_feature_state)
+end
+
+@en "Feature"
+@fa "ویژگی"
+pub func Feature(): Report:
+    mut r := _feature
+    r.data = r.data.Copy()
+    ret r
+end

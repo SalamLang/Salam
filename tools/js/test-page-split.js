@@ -17,7 +17,7 @@ if (!dir) {
     "usage: node test-page-split.js [--page=word] [--count=word] builddir [route ...]",
   );
   console.error(
-    "builddir holds index.html, index.js and index.rK.js from salam build --platform=web --minify of a many route app",
+    "builddir holds index.html, index.js and index.rK.<hash>.js from salam build --platform=web --minify of a many route app",
   );
   console.error(
     "each page shows a heading 'Page <name>' and a button '#add' that raises '.count'; the first route is the home page",
@@ -80,9 +80,24 @@ function check(name, ok, detail) {
 const name = (r) => (r === "/" ? "index" : r.slice(1));
 
 (async () => {
-  const chunks = fs.readdirSync(root).filter((f) => /\.r\d+\.js$/.test(f));
+  const chunks = fs
+    .readdirSync(root)
+    .filter((f) => /\.r\d+\.[0-9a-f]{8}\.js$/.test(f));
   check("chunk files were emitted", chunks.length >= 3, chunks.length);
   const source = (f) => fs.readFileSync(path.join(root, f), "utf8");
+  check(
+    "chunk names carry the hash their script registers, with a digit",
+    chunks.every((f) => {
+      const h = f.split(".")[2];
+      return (
+        /\d/.test(h) &&
+        source(f).startsWith(
+          "__salam_chunk(" + f.split(".")[1].slice(1) + ',"' + h + '",',
+        )
+      );
+    }) && !/\.js\?h=/.test(source("index.js")),
+    chunks.join(" "),
+  );
   const scripts = chunks.concat("index.js").map(source);
   check(
     "no script uses eval or the Function constructor",
@@ -114,7 +129,7 @@ const name = (r) => (r === "/" ? "index" : r.slice(1));
       if (m.type() === "error") errors.push(m.text());
     });
     page.on("request", (r) => {
-      if (/\.r\d+\.js/.test(r.url()))
+      if (/\.r\d+\.[0-9a-f]{8}\.js/.test(r.url()))
         loaded.push(r.url().replace(/.*\//, "").replace(/\?.*/, ""));
     });
     const heading = () =>
@@ -255,7 +270,7 @@ const name = (r) => (r === "/" ? "index" : r.slice(1));
       pg.on("request", (q) => {
         if (/index\.js/.test(q.url())) loads++;
       });
-      rewrite = (f, t) => (/\.r\d+\.js$/.test(f) ? change(t) : t);
+      rewrite = (f, t) => (/\.r\d+\.[0-9a-f]{8}\.js$/.test(f) ? change(t) : t);
       await pg.goto(base + bad);
       for (let k = 0; k < 50 && !reports.length; k++)
         await pg.waitForTimeout(100);
@@ -286,7 +301,7 @@ const name = (r) => (r === "/" ? "index" : r.slice(1));
       if (m.type() === "error" && /cannot load the code/.test(m.text()))
         errs2.push(m.text());
     });
-    await pg2.route(/\.r\d+\.js/, (route) => {
+    await pg2.route(/\.r\d+\.[0-9a-f]{8}\.js/, (route) => {
       hits++;
       route.abort();
     });

@@ -1,0 +1,438 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "launcher"
+@fa "راه انداز"
+package launcher
+
+import conv
+import device.files
+import gui.device
+import mem
+import str
+
+const _MAX_TITLE := 1000
+const _MAX_TEXT := 100000
+const _MAX_LINK := 4000
+const _MAX_FILES := 20
+const _MAX_SHORTCUTS := 4
+
+mut _share_hook := (): ret end
+mut _share_hook_set := false
+mut _shortcut_hook := (_link: str): ret end
+mut _shortcut_hook_set := false
+mut _listening := false
+mut _share_told := 0
+mut _shortcut_told := 0
+mut _own_count := 0
+mut _own_at := 0
+mut _own_share := ""
+
+@en "Share"
+@fa "هم‌رسانی"
+pub struct Share:
+    @en "title"
+    @fa "عنوان"
+    pub title: str = ""
+    @en "text"
+    @fa "متن"
+    pub text: str = ""
+    @en "link"
+    @fa "پیوند"
+    pub link: str = ""
+    @en "files"
+    @fa "پرونده ها"
+    pub files: Vector<files.PickedFile> = Vector {}
+    @en "skipped"
+    @fa "کنار گذاشته"
+    pub skipped: int = 0
+end
+
+@en "Shortcut"
+@fa "میانبر"
+pub struct Shortcut:
+    @en "link"
+    @fa "پیوند"
+    pub link: str = ""
+    @en "label"
+    @fa "برچسب"
+    pub label: str = ""
+end
+
+func _byte(s: str, i: int): int:
+    ret (s[i] as u8) as int
+end
+
+func _cut(s: str, most: int): int:
+    if s.Len() <= most:
+        ret s.Len()
+    end
+    mut at := most
+    until at > 0 and _byte(s, at) & 0xC0 == 0x80:
+        at--
+    end
+    ret at
+end
+
+func _clean(s: str, most: int, lines: bool): str:
+    mut b := str.NewBuilder()
+    n := _cut(s, most)
+    repeat n in i:
+        c := _byte(s, i)
+        if c >= 32 and c != 127:
+            str.BufAppendChar(b, c)
+        else c == 13 and i + 1 < n and _byte(s, i + 1) == 10:
+            continue
+        else c >= 9 and c <= 13:
+            str.BufAppendChar(b, not lines ? 32 : (c == 9 ? 9 : 10))
+        end
+    end
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret out
+end
+
+func _word(c: int): bool:
+    ret (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+end
+
+func _host_at(s: str, start: int): int:
+    n := s.Len()
+    mut at := start
+    each want in ["h", "t", "t", "p"]:
+        if at >= n or (_byte(s, at) | 32) != _byte(want, 0):
+            ret -1
+        end
+        at++
+    end
+    if at < n and (_byte(s, at) | 32) == 115:
+        at++
+    end
+    if at + 3 >= n or s[at] != ':' or s[at + 1] != '/' or s[at + 2] != '/':
+        ret -1
+    end
+    c := _byte(s, at + 3)
+    ret _word(c) or c >= 128 or c == 91 ? at + 3 : -1
+end
+
+func _link_stop(s: str, start: int): int:
+    mut last := s.Len()
+    if last > start + _MAX_LINK + 1:
+        last = start + _MAX_LINK + 1
+    end
+    mut at := start
+    until at < last:
+        c := _byte(s, at)
+        if c <= 32 or c == 127 or c == 34 or c == 60 or c == 62 or c == 92 or c == 96:
+            ret at
+        end
+        next := at + 1 < s.Len() ? _byte(s, at + 1) : 0
+        if c == 0xE2 and (next == 0x80 or next == 0x81):
+            ret at
+        end
+        if (c == 0xC2 and (next == 0xAB or next == 0xBB or next == 0xA0)) or (c == 0xD8 and (next == 0x8C or next == 0x9B or next == 0x9F)):
+            ret at
+        end
+        at++
+    end
+    ret at
+end
+
+func _link_trim(s: str, start: int, stop: int): int:
+    mut round := 0
+    mut square := 0
+    repeat stop - start in i:
+        c := _byte(s, start + i)
+        round += c == 40 ? 1 : (c == 41 ? -1 : 0)
+        square += c == 91 ? 1 : (c == 93 ? -1 : 0)
+    end
+    mut at := stop
+    until at > start:
+        c := _byte(s, at - 1)
+        if c == 41 and round < 0:
+            round++
+        else c == 93 and square < 0:
+            square++
+        else not (c == 46 or c == 44 or c == 58 or c == 59 or c == 33 or c == 63 or c == 39 or c == 125):
+            ret at
+        end
+        at--
+    end
+    ret at
+end
+
+func _link_of(url: str, text: str): str:
+    bare := str.Trim(url)
+    defer mem.Free(bare as void*)
+    if _host_at(bare, 0) >= 0 and bare.Len() <= _MAX_LINK and _link_stop(bare, 0) == bare.Len():
+        ret str.Clone(bare)
+    end
+    found := FindLink(bare)
+    if found.Len() > 0:
+        ret found
+    end
+    mem.Free(found as void*)
+    ret FindLink(text)
+end
+
+func _kind_of(mime: str): str:
+    bare := _clean(mime, 127, false)
+    kind := str.Lower(bare)
+    mem.Free(bare as void*)
+    if str.IndexOf(kind, "/") > 0 and str.IndexOf(kind, " ") < 0:
+        ret kind
+    end
+    mem.Free(kind as void*)
+    ret str.Clone("application/octet-stream")
+end
+
+func _file_of(record: str, out &: Share):
+    fields := record.Split("\x1f")
+    defer fields.FreeAll()
+    if fields.Len() != 4 or fields[0].Len() == 0:
+        ret
+    end
+    if out.files.Len() >= _MAX_FILES:
+        out.skipped++
+        ret
+    end
+    size := conv.ParseIntOr(fields[3], 0)
+    out.files.Push(files.PickedFile {
+        path = str.Clone(fields[0]),
+        name = files.SafeName(fields[1]),
+        mime = _kind_of(fields[2]),
+        size = size > 0 ? size : 0
+    })
+end
+
+func _share_of(record: str): Share:
+    mut out := Share {}
+    records := record.Split("\x1e")
+    defer records.FreeAll()
+    repeat records.Len() in i:
+        if i > 0:
+            _file_of(records[i], out)
+            continue
+        end
+        head := records[0].Split("\x1f")
+        if head.Len() == 4:
+            out.title = _clean(head[0], _MAX_TITLE, false)
+            out.text = _clean(head[1], _MAX_TEXT, true)
+            out.link = _link_of(head[2], head[1])
+            out.skipped = conv.ParseIntOr(head[3], 0) as int
+        end
+        head.FreeAll()
+    end
+    ret out
+end
+
+func _own(): bool:
+    ret _own_share.Len() > 0 and _own_at == _os_share_count()
+end
+
+func _record(): str:
+    ret _own() ? str.Clone(_own_share) : _os_share()
+end
+
+func _count(): int:
+    ret _own_count + _os_share_count()
+end
+
+func _tell():
+    n := _count()
+    if _share_hook_set and n != _share_told and HasShare():
+        _share_told = n
+        _share_hook()
+    end
+    m := _os_shortcut_count()
+    if _shortcut_hook_set and m != _shortcut_told:
+        _shortcut_told = m
+        _shortcut_hook(_os_shortcut())
+    end
+end
+
+func _listen():
+    if not _listening:
+        _listening = true
+        device.Listen((): _tell() end)
+        _heard := _os_listen()
+    end
+end
+
+func _plain(b &: str.StringBuilder, s: str, last: str):
+    repeat s.Len() in i:
+        c := _byte(s, i)
+        if c != 30 and c != 31:
+            str.BufAppendChar(b, c)
+        end
+    end
+    str.BufAppend(b, last)
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+    ret _os_receives() or _os_has_badge() or _os_has_shortcuts()
+end
+
+@en "CanReceive"
+@fa "می تواند دریافت کند"
+pub func CanReceive(): bool:
+    ret _os_receives()
+end
+
+@en "HasBadge"
+@fa "نشان دارد"
+pub func HasBadge(): bool:
+    ret _os_has_badge()
+end
+
+@en "HasShortcuts"
+@fa "میانبر دارد"
+pub func HasShortcuts(): bool:
+    ret _os_has_shortcuts()
+end
+
+@en "FindLink"
+@fa "یافتن پیوند"
+pub func FindLink(text: str): str:
+    mut i := 0
+    until i < text.Len():
+        c := _byte(text, i)
+        if (c == 104 or c == 72) and (i == 0 or not _word(_byte(text, i - 1))):
+            host := _host_at(text, i)
+            if host >= 0:
+                end_at := _link_stop(text, i)
+                stop := _link_trim(text, i, end_at)
+                if stop > host and stop - i <= _MAX_LINK:
+                    ret text.Substr(i, stop - i)
+                end
+                i = end_at
+            end
+        end
+        i++
+    end
+    ret str.Clone("")
+end
+
+@en "HasShare"
+@fa "هم رسانی دارد"
+pub func HasShare(): bool:
+    ret _own() or _os_has_share()
+end
+
+@en "Received"
+@fa "دریافت شده"
+pub func Received(): Share:
+    record := _record()
+    out := _share_of(record)
+    mem.Free(record as void*)
+    ret out
+end
+
+@en "OnShare"
+@fa "هنگام هم رسانی"
+pub func OnShare(hook: func ()):
+    _share_hook = hook
+    _share_hook_set = true
+    _share_told = 0
+    _listen()
+    _tell()
+end
+
+@en "ClearShare"
+@fa "پاک کردن هم رسانی"
+pub func ClearShare():
+    if _own_share.Len() > 0:
+        mem.Free(_own_share as void*)
+        _own_share = ""
+    end
+    _freed := _os_clear_share()
+end
+
+@en "Simulate"
+@fa "شبیه سازی هم رسانی"
+pub func Simulate(share: Share):
+    mut b := str.NewBuilder()
+    _plain(b, share.title, "\x1f")
+    _plain(b, share.text, "\x1f")
+    _plain(b, share.link, "\x1f")
+    str.BufAppendInt(b, share.skipped as i64)
+    each f in share.files:
+        str.BufAppend(b, "\x1e")
+        _plain(b, f.path, "\x1f")
+        _plain(b, f.name, "\x1f")
+        _plain(b, f.mime, "\x1f")
+        str.BufAppendInt(b, f.size)
+    end
+    ClearShare()
+    _own_share = str.BufStr(b)
+    str.BufFree(b)
+    _own_at = _os_share_count()
+    _own_count++
+    _tell()
+end
+
+@en "LastShortcut"
+@fa "آخرین میانبر"
+pub func LastShortcut(): str:
+    ret _os_shortcut()
+end
+
+@en "OnShortcut"
+@fa "هنگام میانبر"
+pub func OnShortcut(hook: func (str)):
+    _shortcut_hook = hook
+    _shortcut_hook_set = true
+    _listen()
+    _tell()
+end
+
+@en "SetShortcuts"
+@fa "گذاشتن میانبر ها"
+pub func SetShortcuts(list: Vector<Shortcut>): bool:
+    if list.Len() > _MAX_SHORTCUTS or not _os_has_shortcuts():
+        ret false
+    end
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    each i, one in list:
+        if one.link == "" or one.label == "":
+            ret false
+        end
+        if i > 0:
+            str.BufAppend(b, "\x1e")
+        end
+        _plain(b, one.link, "\x1f")
+        _plain(b, one.label, "")
+    end
+    record := str.BufStr(b)
+    done := _os_set_shortcuts(record)
+    mem.Free(record as void*)
+    ret done
+end
+
+@en "SetBadge"
+@fa "گذاشتن نشان"
+pub func SetBadge(count: int): bool:
+    if count < 0 or not _os_has_badge():
+        ret false
+    end
+    ret _os_badge(count)
+end
+
+@en "ClearBadge"
+@fa "پاک کردن نشان"
+pub func ClearBadge(): bool:
+    ret _os_has_badge() and _os_badge(0)
+end

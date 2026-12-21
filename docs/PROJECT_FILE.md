@@ -10,17 +10,17 @@ except `--sign`, which also reads the `salam.toml` next to that file.
 
 ## Package and project
 
-| table                        | keys                                                                                                        | read by                                                               |
-| ---------------------------- | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| `[package]`                  | `name`, `version`, `salam` (oldest compiler, such as `">=0.7.0"`), `kind` (`"lib"` builds a shared library) | the package manager and `salam build`; see [PACKAGES.md](PACKAGES.md) |
-| `[lib]`                      | `export_pub`                                                                                                | library builds                                                        |
-| `[project]`                  | `type` (`cli`, `http`, `dsl`), `platforms`, `web` (`static`, `spa`, `ssr`)                                  | `salam build`, `run` and `check`                                      |
-| `[web]`                      | `router` (`history`, `hash`), `base`, `server`, `storage`, `pwa` and its keys                               | page builds of a project folder                                       |
-| `[lint]`                     | `max_elements`, `max_depth`, `max_handler`, `max_props`                                                     | page builds of a project folder                                       |
-| `[design]`                   | `design`                                                                                                    | page builds                                                           |
-| `[format]`                   | `line-width`                                                                                                | `salam format` and editor formatting                                  |
-| `[test]`                     | `dirs`, `exclude`, `backend`, `flags`                                                                       | `salam test` with no path; see [TESTING.md](TESTING.md)               |
-| `[dependencies]`, `[native]` | see [PACKAGES.md](PACKAGES.md)                                                                              | the package manager                                                   |
+| table                        | keys                                                                                                                                                                                          | read by                                                               |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `[package]`                  | `name`, `version`, `salam` (oldest compiler, such as `">=0.7.0"`), `kind` (`"lib"` builds a shared library)                                                                                   | the package manager and `salam build`; see [PACKAGES.md](PACKAGES.md) |
+| `[lib]`                      | `export_pub`                                                                                                                                                                                  | library builds                                                        |
+| `[project]`                  | `type` (`cli`, `http`, `dsl`), `platforms`, `web` (`static`, `spa`, `ssr`)                                                                                                                    | `salam build`, `run` and `check`                                      |
+| `[web]`                      | `router` (`history`, `hash`), `base`, `server`, `storage`, `pwa` and its keys, `sitemap`, `robots`, `csp`, `static_pages`, `security`, `server_header`, `cors`, `long_cache`, `[web.headers]` | page builds of a project folder                                       |
+| `[lint]`                     | `max_elements`, `max_depth`, `max_handler`, `max_props`                                                                                                                                       | page builds of a project folder                                       |
+| `[design]`                   | `design`                                                                                                                                                                                      | page builds                                                           |
+| `[format]`                   | `line-width`                                                                                                                                                                                  | `salam format` and editor formatting                                  |
+| `[test]`                     | `dirs`, `exclude`, `backend`, `flags`                                                                                                                                                         | `salam test` with no path; see [TESTING.md](TESTING.md)               |
+| `[dependencies]`, `[native]` | see [PACKAGES.md](PACKAGES.md)                                                                                                                                                                | the package manager                                                   |
 
 ## [project] web and [web]
 
@@ -40,6 +40,22 @@ value; see [design/APP_SHAPE.md](design/APP_SHAPE.md).
 | `router` | `history` (clean paths, the default) or `hash` (`#/path`, any static host); `hash` with `ssr` is E310 |
 | `base`   | the path the app is served under, such as `/app`                                                      |
 | `server` | address of the server that answers server funcs when the build has none; a `server` in `page:` wins   |
+
+These keys shape what a page server (`web = "ssr"`) sends and what the build writes next to the pages. They are
+explained in [design/ROUTING.md](design/ROUTING.md) and in the lesson on
+[server rendering](https://www.salamlang.ir/learn/layout/server-rendering/#settings).
+
+| key             | meaning                                                                                                                        |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `sitemap`       | the site address, such as `"https://example.com"`; writes `sitemap.xml` and a `robots.txt` that names it                       |
+| `robots`        | `"noindex"` leaves a page out of the sitemap (set on the page); a `robots.txt` or `sitemap.xml` in `public/` is never replaced |
+| `csp`           | `"strict"` writes handlers as `data-salam-on-click` attributes, so a policy needs no `'unsafe-inline'`                         |
+| `static_pages`  | `true` leaves the script out of routes that are plain markup (`--ssr` builds)                                                  |
+| `security`      | `"strict"` adds `nosniff`, `X-Frame-Options: DENY`, a `Referrer-Policy` and `frame-ancestors 'none'`                           |
+| `server_header` | `false` removes `Server` and `X-Powered-By`                                                                                    |
+| `cors`          | an origin, `"*"` or `"none"` for `Access-Control-Allow-Origin` of `/assets/*` and fonts                                        |
+| `long_cache`    | folders whose files get a year of caching, such as `["fonts", "/img/"]`                                                        |
+| `[web.headers]` | one `Name = "value"` per header; a sub table such as `[web.headers."/admin/*"]` is for the paths it matches                    |
 
 `mode` and `base` in `page:` still work. When `page:` sets a `mode` that differs from
 `router`, the build stops with E264.
@@ -69,6 +85,7 @@ orientation and category come from `[app]`.
 | `display`          | `standalone` (the default), `fullscreen`, `minimal-ui` or `browser`           |
 | `shortcuts`        | a table of names and paths for the menu of the icon                           |
 | `share_target`     | the path that receives a shared `title`, `text` and `url` as query parameters |
+| `share_files`      | the file types to receive as well, such as `["image/*", ".pdf"]`              |
 | `precache`         | more files or folders of the output to save for offline use                   |
 | `offline`          | a path to show when a page that was not saved is opened offline               |
 
@@ -78,6 +95,12 @@ from a working server. Without one, or when the server takes over 5 seconds,
 the saved copy is shown. A new build is saved in the background and used once
 all tabs are closed, or at once through `web.pwa`. Server functions and other
 requests are never saved. The development server never installs a worker.
+
+A page that uses `device.launcher` reads shares and shortcuts through it, and it
+cleans the address afterwards. `share_files` needs that package: the service
+worker then takes the files and hands them to the page, and nothing of a share
+reaches the server. `shortcuts` and `share_target` must be paths of the app;
+the build leaves out anything else with a warning.
 
 To stop, write `pwa = false` and publish: `sw.js` then removes itself and the
 saved files from each browser that visits. Keep it published for some months.
@@ -115,21 +138,21 @@ the limit stays on one line.
 
 ## [app]: the identity every platform shares
 
-| key                                                                                                                  | meaning                                                                     |
-| -------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| `id`                                                                                                                 | reverse domain identifier, `com.example.notes`; `salam bundle` needs it     |
-| `name`                                                                                                               | name people see; the Windows product name                                   |
-| `version`                                                                                                            | `1.2.0`                                                                     |
-| `build`                                                                                                              | build number of a phone app                                                 |
-| `description`                                                                                                        | Windows file description, package description                               |
-| `author`, `publisher`                                                                                                | Windows company, maintainer of the `.deb`                                   |
-| `copyright`                                                                                                          | copyright line                                                              |
-| `icon`                                                                                                               | a `.png` or `.ico` file; Windows builds embed either, bundles convert a PNG |
-| `main`                                                                                                               | entry file for `salam bundle`, `main.salam` by default                      |
-| `assets`                                                                                                             | folder packed into a desktop bundle                                         |
-| `category`                                                                                                           | desktop menu category, or a phone store category                            |
-| `engine`, `runtime`                                                                                                  | web view engine of a desktop bundle, see [DESKTOP.md](DESKTOP.md)           |
-| `icon_bg`, `splash_color`, `splash_icon`, `orientation`, `permissions`, `permission`, `fonts`, `scheme`, `link_host` | phone apps, see [MOBILE.md](MOBILE.md)                                      |
+| key                                                                                                                                 | meaning                                                                     |
+| ----------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| `id`                                                                                                                                | reverse domain identifier, `com.example.notes`; `salam bundle` needs it     |
+| `name`                                                                                                                              | name people see; the Windows product name                                   |
+| `version`                                                                                                                           | `1.2.0`                                                                     |
+| `build`                                                                                                                             | build number of a phone app                                                 |
+| `description`                                                                                                                       | Windows file description, package description                               |
+| `author`, `publisher`                                                                                                               | Windows company, maintainer of the `.deb`                                   |
+| `copyright`                                                                                                                         | copyright line                                                              |
+| `icon`                                                                                                                              | a `.png` or `.ico` file; Windows builds embed either, bundles convert a PNG |
+| `main`                                                                                                                              | entry file for `salam bundle`, `main.salam` by default                      |
+| `assets`                                                                                                                            | folder packed into a desktop bundle                                         |
+| `category`                                                                                                                          | desktop menu category, or a phone store category                            |
+| `engine`, `runtime`                                                                                                                 | web view engine of a desktop bundle, see [DESKTOP.md](DESKTOP.md)           |
+| `icon_bg`, `splash_color`, `splash_icon`, `orientation`, `permissions`, `permission`, `fonts`, `scheme`, `link_host`, `share_types` | phone apps, see [MOBILE.md](MOBILE.md)                                      |
 
 ## [windows]
 

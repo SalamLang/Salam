@@ -1,0 +1,727 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package turn
+
+import mem
+import str
+import net.webrtc.stun
+
+func _own(text: str): str:
+    ret text.Len() > 0 ? str.Clone(text) : ""
+end
+
+func _drop(text: str):
+    if text.Len() > 0:
+        mem.Free(text as void*)
+    end
+end
+
+func _drop_address(a: stun.Address):
+    _drop(a.host)
+end
+
+func _get16(d: Vector<u8>, at: int): int:
+    ret ((d.Get(at) as int) << 8) | (d.Get(at + 1) as int)
+end
+
+func _part_of(d: Vector<u8>, at: int, n: int): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    out.Reserve(n)
+    repeat n in i:
+        out.Push(d.Get(at + i))
+    end
+    ret out
+end
+
+func _canon(a: stun.Address): stun.Address throw:
+    if a.port < 1 or a.port > 65535:
+        throw Error.New(ErrorKind.InvalidArgument, "a port is a number from 1 to 65535")
+    end
+    mut m := stun.Message {}
+    defer m.Free()
+    try m.AddAddress(stun.MAPPED_ADDRESS, a)
+    ret try m.GetAddress(stun.MAPPED_ADDRESS)
+end
+
+func _find_grant(c: Core, host: str): int:
+    repeat c.grants.Len() in i:
+        if c.grants.Get(i).host == host:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _find_bond(c: Core, host: str, port: int): int:
+    repeat c.bonds.Len() in i:
+        if c.bonds.Get(i).port == port and c.bonds.Get(i).host == host:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _want_grant(c &: Core, peer: stun.Address): int throw:
+    if c.step != _READY:
+        throw Error.New(ErrorKind.Unavailable, "the client has no relay address")
+    end
+    a := try _canon(peer)
+    at := _find_grant(c, a.host)
+    if at >= 0:
+        _drop_address(a)
+        ret at
+    end
+    if c.grants.Len() >= c.set.max_peers:
+        _drop_address(a)
+        throw Error.New(ErrorKind.Unavailable, "there are too many peers")
+    end
+    c.grants.Push(Grant { host = a.host })
+    ret c.grants.Len() - 1
+end
+
+func _queue(c &: Core, packet &: Vector<u8>, now: i64):
+    if packet.Len() == 0 or c.out.Len() - c.out_at >= _MAX_CONTROL:
+        packet.Free()
+        ret
+    end
+    if c.out_at > 64 and c.out_at * 2 > c.out.Len():
+        left := c.out.Len() - c.out_at
+        repeat left in i:
+            c.out.Set(i, c.out.Get(c.out_at + i))
+        end
+        repeat c.out_at:
+            c.out.Pop()
+        end
+        c.out_at = 0
+    end
+    c.out_bytes += packet.Len()
+    c.sent_at = now
+    c.out.Push(packet)
+end
+
+func _tell(c &: Core, kind: EventKind, host: str, port: int, code: int):
+    c.events.Push(
+        Event { kind = kind, peer = stun.Address { host = host, port = port }, code = code }
+    )
+end
+
+func _pack(c: Core, m &: stun.Message, method: int, at: int): Vector<u8> throw:
+    if method == _ALLOCATE:
+        m.AddNumber(_TRANSPORT, 0x11000000 as u32)
+        if c.set.ipv6:
+            m.AddNumber(_FAMILY, 0x02000000 as u32)
+        end
+    end
+    if method == _ALLOCATE or method == _REFRESH:
+        m.AddNumber(_LIFETIME, (c.step == _LEAVING ? 0 : c.set.lifetime) as u32)
+    end
+    if method == _PERMIT:
+        try m.AddAddress(_PEER_ADDRESS, stun.Address { host = c.grants.Get(at).host })
+    end
+    if method == _BIND:
+        b := c.bonds.Get(at)
+        m.AddNumber(_CHANNEL_NUMBER, (b.number as u32) << (16 as u32))
+        try m.AddAddress(_PEER_ADDRESS, stun.Address { host = b.host, port = b.port })
+    end
+    if c.key.Len() > 0:
+        m.AddText(stun.USERNAME, c.user)
+        m.AddText(stun.REALM, c.realm)
+        m.AddText(stun.NONCE, c.nonce)
+    end
+    ret try m.Encode(c.key, false)
+end
+
+func _ask(c &: Core, method: int, at: int, stale: int, now: i64):
+    mut m := stun.NewRequest(method)
+    mut packet := Vector {} as Vector<u8>
+    try:
+        packet = try _pack(c, m, method, at)
+    catch:
+        packet.Clear()
+    end
+    mut a := Ask {
+        method = method,
+        at = at,
+        stale = stale,
+        signed = c.key.Len() > 0
+    }
+    a.id = m.id.Copy()
+    a.packet = packet
+    m.Free()
+    _say(c, a, now)
+    c.asks.Push(a)
+end
+
+func _say(c &: Core, a &: Ask, now: i64):
+    mut copy := a.packet.Copy()
+    _queue(c, copy, now)
+    a.sends++
+    if c.set.stream:
+        a.sends = _SENDS
+        a.next_at = now + (_STREAM_WAIT as i64)
+        ret
+    end
+    a.next_at = now + ((a.sends >= _SENDS ? _LAST_WAIT : a.wait) as i64)
+    a.wait *= 2
+end
+
+func _drop_ask(a &: Ask):
+    a.id.Free()
+    a.packet.Free()
+end
+
+func _stop(c &: Core):
+    repeat c.asks.Len() in i:
+        mut a := c.asks.Get(i)
+        _drop_ask(a)
+    end
+    c.asks.Clear()
+    c.inbox.Clear()
+    c.renew_at = -1
+    c.dies_at = -1
+    c.step = _END
+end
+
+func _fail(c &: Core, code: int, why: str):
+    _stop(c)
+    c.status = State.Failed
+    c.code = code
+    c.reason = why
+    _tell(c, EventKind.Ended, "", 0, code)
+end
+
+func _end(c &: Core):
+    _stop(c)
+    c.status = State.Closed
+    _tell(c, EventKind.Ended, "", 0, 0)
+end
+
+func _close(c &: Core, now: i64):
+    if c.step == _NEW:
+        _end(c)
+        ret
+    end
+    if c.step != _ASKING and c.step != _READY:
+        ret
+    end
+    was := c.step
+    c.step = _LEAVING
+    c.status = State.Closing
+    if was == _READY:
+        repeat c.asks.Len() in i:
+            mut a := c.asks.Get(i)
+            _drop_ask(a)
+        end
+        c.asks.Clear()
+        _ask(c, _REFRESH, 0, 0, now)
+    end
+end
+
+func _refuse(c &: Core, method: int, at: int, code: int):
+    if method == _ALLOCATE or method == _REFRESH:
+        if c.step == _LEAVING:
+            _end(c)
+        else code == 0:
+            _fail(c, 0, "the server did not answer")
+        else code == 401:
+            _fail(c, code, "the server refused the user name or password")
+        else method == _REFRESH:
+            _fail(c, code, "the server ended the relay address")
+        else:
+            _fail(c, code, "the server refused a relay address")
+        end
+        ret
+    end
+    if method == _PERMIT:
+        mut g := c.grants.Get(at)
+        g.phase = _REFUSED
+        g.asking = false
+        g.renew_at = -1
+        c.grants.Set(at, g)
+        _tell(c, EventKind.Refused, g.host, 0, code)
+        ret
+    end
+    mut b := c.bonds.Get(at)
+    b.phase = _REFUSED
+    b.asking = false
+    b.renew_at = -1
+    c.bonds.Set(at, b)
+    where := _find_grant(c, b.host)
+    mut g := c.grants.Get(where)
+    if g.phase == _WAIT and not g.asking and not _is_binding(c, b.host):
+        g.phase = _REFUSED
+        c.grants.Set(where, g)
+    end
+    _tell(c, EventKind.Refused, b.host, b.port, code)
+end
+
+func _is_binding(c: Core, host: str): bool:
+    each b in c.bonds:
+        if b.asking and b.host == host:
+            ret true
+        end
+    end
+    ret false
+end
+
+func _number(m: stun.Message, kind: int): i64:
+    value := try m.Number(kind) catch 0 as u64
+    ret value > (86400 as u64) ? 86400 as i64 : value as i64
+end
+
+func _live(c &: Core, seconds: i64, now: i64):
+    life := (seconds < (10 as i64) ? 10 as i64 : seconds) * (1000 as i64)
+    early := life > (120000 as i64) ? 60000 as i64 : life / (2 as i64)
+    c.renew_at = now + life - early
+    c.dies_at = now + life
+end
+
+func _allocated(c &: Core, m: stun.Message, now: i64):
+    seconds := _number(m, _LIFETIME)
+    relayed := try m.GetAddress(_RELAYED_ADDRESS) catch stun.Address {}
+    if relayed.host.Len() == 0 or relayed.port == 0 or seconds == (0 as i64):
+        _drop_address(relayed)
+        if c.step == _LEAVING:
+            _end(c)
+        else:
+            _fail(c, 0, "the server gave no relay address")
+        end
+        ret
+    end
+    c.relayed = relayed
+    c.mapped = try m.GetAddress(stun.XOR_MAPPED_ADDRESS) catch stun.Address {}
+    if c.step == _LEAVING:
+        _ask(c, _REFRESH, 0, 0, now)
+        ret
+    end
+    c.step = _READY
+    c.status = State.Ready
+    _live(c, seconds, now)
+    _tell(c, EventKind.Ready, "", 0, 0)
+end
+
+func _done(c &: Core, method: int, at: int, m: stun.Message, now: i64):
+    if method == _ALLOCATE:
+        _allocated(c, m, now)
+        ret
+    end
+    if method == _REFRESH:
+        seconds := _number(m, _LIFETIME)
+        if c.step == _LEAVING:
+            _end(c)
+        else seconds == (0 as i64):
+            _fail(c, 0, "the server ended the relay address")
+        else:
+            _live(c, seconds, now)
+        end
+        ret
+    end
+    mut where := at
+    if method == _BIND:
+        mut b := c.bonds.Get(at)
+        if b.phase != _UP:
+            _tell(c, EventKind.Bound, b.host, b.port, 0)
+        end
+        b.phase = _UP
+        b.asking = false
+        b.renew_at = now + (_BIND_EVERY as i64)
+        c.bonds.Set(at, b)
+        where = _find_grant(c, b.host)
+    end
+    mut g := c.grants.Get(where)
+    if method == _PERMIT:
+        g.asking = false
+        if g.phase != _UP:
+            _tell(c, EventKind.Allowed, g.host, 0, 0)
+        end
+    end
+    g.phase = _UP
+    g.renew_at = now + (_PERMIT_EVERY as i64)
+    c.grants.Set(where, g)
+end
+
+func _is_plain(value: Vector<u8>): bool:
+    if value.Len() < 1 or value.Len() > _MAX_TEXT:
+        ret false
+    end
+    each b in value:
+        if b == (0 as u8):
+            ret false
+        end
+    end
+    ret true
+end
+
+func _log_in(c &: Core, m: stun.Message): bool:
+    if not _is_plain(m.Bytes(stun.NONCE)):
+        ret false
+    end
+    if c.key.Len() == 0 and _is_plain(m.Bytes(stun.REALM)):
+        _drop(c.realm)
+        c.realm = m.Text(stun.REALM)
+        c.key.Free()
+        c.key = stun.LongTermKey(c.user, c.realm, c.secret)
+    end
+    if c.key.Len() == 0:
+        ret false
+    end
+    _drop(c.nonce)
+    c.nonce = m.Text(stun.NONCE)
+    ret true
+end
+
+func _has_strange(m: stun.Message): bool:
+    mut list := m.UnknownRequired()
+    mut strange := false
+    each kind in list:
+        known := kind == _LIFETIME or kind == _PAYLOAD or kind == _RELAYED_ADDRESS or
+            kind == _CHANNEL_NUMBER or kind == _PEER_ADDRESS or kind == _FAMILY or
+            kind == _TRANSPORT or (kind >= 0x001C and kind <= 0x001E)
+        strange = strange or not known
+    end
+    list.Free()
+    ret strange
+end
+
+func _find_ask(c: Core, m: stun.Message): int:
+    repeat c.asks.Len() in i:
+        a := c.asks.Get(i)
+        mut same := a.method == m.method and a.id.Len() == m.id.Len()
+        if same:
+            repeat a.id.Len() in k:
+                same = same and a.id.Get(k) == m.id.Get(k)
+            end
+        end
+        if same:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _on_answer(c &: Core, m: stun.Message, now: i64):
+    i := _find_ask(c, m)
+    if i < 0:
+        ret
+    end
+    mut a := c.asks.Get(i)
+    code := m.ErrorCode()
+    failed := m.class == stun.Class.Failure
+    login := failed and (code == 401 or code == 438)
+    if a.signed and not login and not m.CheckIntegrity(c.key):
+        a.code = failed ? code : a.code
+        c.asks.Set(i, a)
+        ret
+    end
+    c.asks.RemoveAt(i)
+    _drop_ask(a)
+    if not failed:
+        if _has_strange(m):
+            _refuse(c, a.method, a.at, 420)
+        else:
+            _done(c, a.method, a.at, m, now)
+        end
+        ret
+    end
+    again := (code == 401 and not a.signed and c.user.Len() > 0) or
+        (code == 438 and a.signed and a.stale < _NONCE_TRIES)
+    if again and not (c.step == _LEAVING and a.method == _ALLOCATE) and _log_in(c, m):
+        _ask(c, a.method, a.at, code == 438 ? a.stale + 1 : a.stale, now)
+        ret
+    end
+    if code == 300 and c.other.host.Len() == 0:
+        c.other = try m.GetAddress(_OTHER_SERVER) catch stun.Address {}
+    end
+    _refuse(c, a.method, a.at, code == 0 ? 500 : code)
+end
+
+func _keep_data(c &: Core, host: str, port: int, data &: Vector<u8>):
+    full := c.events.Len() - c.events_at >= _MAX_EVENTS or c.held + data.Len() +
+        _COST > c.set.receive_buffer
+    if full:
+        data.Free()
+        ret
+    end
+    c.held += data.Len() + _COST
+    c.events.Push(
+        Event {
+            kind = EventKind.Data, peer = stun.Address { host = host, port = port }, data = data
+        }
+    )
+end
+
+func _hears(c: Core, host: str): bool:
+    at := c.step == _READY ? _find_grant(c, host) : -1
+    ret at >= 0 and c.grants.Get(at).phase != _REFUSED
+end
+
+func _on_relayed(c &: Core, m: stun.Message):
+    if not m.Has(_PAYLOAD) or _has_strange(m):
+        ret
+    end
+    from := try m.GetAddress(_PEER_ADDRESS) catch stun.Address {}
+    if _hears(c, from.host):
+        mut data := m.Bytes(_PAYLOAD).Copy()
+        _keep_data(c, c.grants.Get(_find_grant(c, from.host)).host, from.port, data)
+    end
+    _drop_address(from)
+end
+
+func _take_packet(c &: Core, d: Vector<u8>, now: i64):
+    if d.Len() < 4:
+        ret
+    end
+    if d.Get(0) >= (64 as u8):
+        at := _get16(d, 0) - _FIRST_CHANNEL
+        n := _get16(d, 2)
+        if at < c.bonds.Len() and n <= d.Len() - 4 and _hears(c, c.bonds.Get(at).host):
+            b := c.bonds.Get(at)
+            mut data := _part_of(d, 4, n)
+            _keep_data(c, b.host, b.port, data)
+        end
+        ret
+    end
+    mut m := try stun.Decode(d) catch stun.Message {}
+    if m.id.Len() > 0:
+        if m.class == stun.Class.Success or m.class == stun.Class.Failure:
+            _on_answer(c, m, now)
+        else m.class == stun.Class.Indication and m.method == _DATA:
+            _on_relayed(c, m)
+        end
+    end
+    m.Free()
+end
+
+func _has_cookie(d: Vector<u8>, at: int): bool:
+    ret at + 4 > d.Len() or (_get16(d, at) == 0x2112 and _get16(d, at + 2) == 0xA442)
+end
+
+func _take_stream(c &: Core, d: Vector<u8>, now: i64):
+    c.inbox.Reserve(c.inbox.Len() + d.Len())
+    each b in d:
+        c.inbox.Push(b)
+    end
+    mut pos := 0
+    until c.step != _END and pos + 4 <= c.inbox.Len():
+        first := c.inbox.Get(pos) as int
+        n := _get16(c.inbox, pos + 2)
+        if first >= 128 or (first < 64 and (n % 4 != 0 or not _has_cookie(c.inbox, pos + 4))):
+            if c.step == _LEAVING:
+                _end(c)
+            else:
+                _fail(c, 0, "the server sent something that is not TURN")
+            end
+            ret
+        end
+        whole := first < 64 ? n + 20 : (n + 7) / 4 * 4
+        if pos + whole > c.inbox.Len():
+            break
+        end
+        mut one := _part_of(c.inbox, pos, whole)
+        pos += whole
+        _take_packet(c, one, now)
+        one.Free()
+    end
+    if c.step == _END or pos == 0:
+        ret
+    end
+    left := c.inbox.Len() - pos
+    rest := _part_of(c.inbox, pos, left)
+    c.inbox.Free()
+    c.inbox = rest
+end
+
+func _send(c &: Core, peer: stun.Address, data: Vector<u8>, now: i64) throw:
+    if c.step != _READY:
+        throw Error.New(ErrorKind.Unavailable, "the client has no relay address")
+    end
+    if data.Len() > _MAX_DATA:
+        throw Error.New(ErrorKind.OutOfRange, "a packet holds at most 65000 bytes")
+    end
+    if c.out.Len() - c.out_at >= _MAX_OUT or c.out_bytes + data.Len() > c.set.send_buffer:
+        throw Error.New(ErrorKind.Unavailable, "too many packets wait to be sent")
+    end
+    a := try _canon(peer)
+    defer _drop_address(a)
+    g := _find_grant(c, a.host)
+    if g < 0 or c.grants.Get(g).phase != _UP:
+        throw Error.New(ErrorKind.Unavailable, "the server does not allow this peer yet")
+    end
+    k := _find_bond(c, a.host, a.port)
+    mut packet := Vector {} as Vector<u8>
+    if k >= 0 and c.bonds.Get(k).phase == _UP:
+        number := c.bonds.Get(k).number
+        packet.Reserve(data.Len() + 8)
+        packet.Push((number >> 8) as u8)
+        packet.Push((number & 255) as u8)
+        packet.Push((data.Len() >> 8) as u8)
+        packet.Push((data.Len() & 255) as u8)
+        each b in data:
+            packet.Push(b)
+        end
+        until c.set.stream and packet.Len() % 4 != 0:
+            packet.Push(0 as u8)
+        end
+    else:
+        mut m := stun.NewIndication(_SEND)
+        defer m.Free()
+        try m.AddAddress(_PEER_ADDRESS, a)
+        m.AddBytes(_PAYLOAD, data)
+        mut none := Vector {} as Vector<u8>
+        packet.Free()
+        packet = try m.Encode(none, false)
+        none.Free()
+    end
+    _queue(c, packet, now)
+end
+
+func _renewal(asking: bool, at: i64): i64:
+    ret asking ? -1 as i64 : at
+end
+
+func _due(at: i64, now: i64): bool:
+    ret at >= (0 as i64) and now >= at
+end
+
+func _repeat_asks(c &: Core, now: i64):
+    mut i := 0
+    until c.step != _END and i < c.asks.Len():
+        mut a := c.asks.Get(i)
+        if not _due(a.next_at, now):
+            i++
+        else a.sends < _SENDS:
+            _say(c, a, now)
+            c.asks.Set(i, a)
+            i++
+        else:
+            c.asks.RemoveAt(i)
+            _drop_ask(a)
+            _refuse(c, a.method, a.at, a.code)
+        end
+    end
+end
+
+func _renew(c &: Core, now: i64):
+    if _due(c.renew_at, now):
+        c.renew_at = -1
+        _ask(c, _REFRESH, 0, 0, now)
+    end
+    repeat c.grants.Len() in i:
+        mut g := c.grants.Get(i)
+        if _due(_renewal(g.asking, g.renew_at), now):
+            g.renew_at = -1
+            g.asking = true
+            c.grants.Set(i, g)
+            _ask(c, _PERMIT, i, 0, now)
+        end
+    end
+    repeat c.bonds.Len() in i:
+        mut b := c.bonds.Get(i)
+        if _due(_renewal(b.asking, b.renew_at), now):
+            b.renew_at = -1
+            b.asking = true
+            c.bonds.Set(i, b)
+            _ask(c, _BIND, i, 0, now)
+        end
+    end
+end
+
+func _tick(c &: Core, now: i64):
+    if c.step == _NEW or c.step == _END:
+        ret
+    end
+    if _due(c.dies_at, now):
+        if c.step == _LEAVING:
+            _end(c)
+        else:
+            _fail(c, 0, "the relay address ran out")
+        end
+        ret
+    end
+    _repeat_asks(c, now)
+    if c.step != _READY:
+        ret
+    end
+    _renew(c, now)
+    if not c.set.stream and now - c.sent_at >= (_QUIET as i64):
+        mut m := stun.NewIndication(stun.BINDING)
+        mut none := Vector {} as Vector<u8>
+        mut packet := try m.Encode(
+            none, false
+        ) catch Vector {} as Vector<u8>
+        _queue(
+            c, packet, now
+        )
+        c.sent_at = now
+        none.Free()
+        m.Free()
+    end
+end
+
+func _sooner(a: i64, b: i64): i64:
+    ret a < (0 as i64) or (b >= (0 as i64) and b < a) ? b : a
+end
+
+func _deadline(c: Core): i64:
+    if c.step == _NEW or c.step == _END:
+        ret -1
+    end
+    mut at := c.dies_at
+    each a in c.asks:
+        at = _sooner(at, a.next_at)
+    end
+    if c.step != _READY:
+        ret at
+    end
+    at = _sooner(at, c.renew_at)
+    each g in c.grants:
+        at = _sooner(at, _renewal(g.asking, g.renew_at))
+    end
+    each b in c.bonds:
+        at = _sooner(at, _renewal(b.asking, b.renew_at))
+    end
+    ret c.set.stream ? at : _sooner(at, c.sent_at + (_QUIET as i64))
+end
+
+func _free_core(c &: Core):
+    repeat c.asks.Len() in i:
+        mut a := c.asks.Get(i)
+        _drop_ask(a)
+    end
+    c.asks.Free()
+    repeat c.out.Len() - c.out_at in i:
+        mut one := c.out.Get(c.out_at + i)
+        one.Free()
+    end
+    c.out.Free()
+    repeat c.events.Len() - c.events_at in i:
+        mut one := c.events.Get(c.events_at + i)
+        one.Free()
+    end
+    c.events.Free()
+    each g in c.grants:
+        _drop(g.host)
+    end
+    c.grants.Free()
+    c.bonds.Free()
+    c.inbox.Free()
+    c.key.Free()
+    _drop(c.user)
+    _drop(c.secret)
+    _drop(c.realm)
+    _drop(c.nonce)
+    _drop_address(c.relayed)
+    _drop_address(c.mapped)
+    _drop_address(c.other)
+end

@@ -1,0 +1,352 @@
+lesson.part = API projects
+lesson.title = Errors and languages
+lesson.summary = How every failure of an API becomes one answer: the status of each error, api.Fail, FieldError and Invalid, the RFC 9457 format, OnError, and messages in the caller's language with locales, labels, plurals and build-time checks
+lesson.seo_title = API errors and languages in Salam: api.Fail, validation errors, RFC 9457 and locales | Lesson
+lesson.description = Errors and messages of an API project in the Salam programming language: the answer shape, the status and code of every error, api.Fail, api.FieldError, api.Invalid and With, [api.errors] settings, the problem format, OnError, [api.i18n] language detection, locales/*.toml with labels, placeholders and plurals, the built-in English, Persian and Arabic texts, and the checks E370, E371, W371 and W372.
+lesson.keywords = Salam API errors, api.Fail, validation error, RFC 9457, problem json, i18n, locales, Persian error messages, Accept-Language
+lesson.lead = An API fails in many ways, and a client should handle all of them the same way. This lesson shows the one shape every error answer has, the status and code of each kind of failure, how to throw your own errors, how to switch to the RFC 9457 format or add keys to every error, and how the same error is written in English, Persian or Arabic according to the user, with texts in locales files that the compiler checks at build time.
+lesson.body <<
+<h2 id="shape">One shape for every error</h2>
+<p>A client never has to guess how a failure looks. Whatever went wrong, the answer has the same shape, whichever <code dir="ltr">envelope</code> the successful answers use: a status, a short English <code dir="ltr">code</code> for programs, a <code dir="ltr">message</code> for people in the language of the call, and the id of the request, which is also in the server log. A field error adds <code dir="ltr">fields</code>.</p>
+<pre class="code" dir="ltr"><code>$ curl -i localhost:8080/products/99
+HTTP/1.1 404 Not Found
+Content-Language: en
+{"error":{"status":404,"code":"product_not_found","lang":"en","message":"No product has this id","request_id":"8ae25346-5"}}</code></pre>
+<p>No handler writes the text of an error. A handler names the failure with a code, and <code dir="ltr">locales/</code> holds the words in every language (<a href="#locales">below</a>). The value the client sent is never repeated in a message, and the 500 text never shows what went wrong inside. The project of this lesson is the <code dir="ltr">shelf</code> project of <a href="/learn/api-data/">the data lesson</a>, with a route <code dir="ltr">routes/trouble.salam</code> that throws whatever <code dir="ltr">?kind=</code> asks for, and with the middleware of <a href="#onerror">the OnError section</a> wired. That middleware adds a key <code dir="ltr">help</code> to every error it sees; the samples below leave it out so that the base shape stays visible.</p>
+
+<h2 id="status">The status of each error</h2>
+<p>The status is an HTTP status everywhere; gRPC and JSON-RPC map it to their own codes (<a href="/learn/api-protocols/">the protocols lesson</a>).</p>
+<div class="table-wrap"><table>
+<tr><th>case</th><th>status</th><th>code</th></tr>
+<tr><td>a body that does not decode</td><td>400</td><td><code dir="ltr">malformed_body</code></td></tr>
+<tr><td>a key sent in two places (path and query, for example)</td><td>400</td><td><code dir="ltr">duplicate_key</code></td></tr>
+<tr><td>a path parameter of the wrong type</td><td>400</td><td><code dir="ltr">invalid_param</code></td></tr>
+<tr><td>field errors: type, missing, unknown, settings, rules</td><td>422 (or 400, see <code dir="ltr">validation_status</code>)</td><td><code dir="ltr">validation_failed</code></td></tr>
+<tr><td>body larger than <code dir="ltr">body_limit</code></td><td>413</td><td><code dir="ltr">body_too_large</code></td></tr>
+<tr><td>a <code dir="ltr">Content-Type</code> the API does not take</td><td>415</td><td><code dir="ltr">unsupported_media_type</code></td></tr>
+<tr><td>an <code dir="ltr">Accept</code> the API cannot answer</td><td>406</td><td><code dir="ltr">not_acceptable</code></td></tr>
+<tr><td>no route</td><td>404</td><td><code dir="ltr">not_found</code></td></tr>
+<tr><td>method not defined for the route</td><td>405, with an <code dir="ltr">Allow</code> header</td><td><code dir="ltr">method_not_allowed</code></td></tr>
+<tr><td><code dir="ltr">rate_limit</code> refuses</td><td>429</td><td><code dir="ltr">too_many_requests</code></td></tr>
+<tr><td>the call ran past <code dir="ltr">timeout</code></td><td>504</td><td><code dir="ltr">timeout</code></td></tr>
+<tr><td>a <code dir="ltr">Guard</code> throws something other than <code dir="ltr">api.Fail</code></td><td>401, or 403 for <code dir="ltr">PermissionDenied</code></td><td><code dir="ltr">unauthorized</code>, <code dir="ltr">forbidden</code></td></tr>
+<tr><td><code dir="ltr">throw api.Fail(status, code)</code></td><td>that status</td><td>that code</td></tr>
+<tr><td>any other <code dir="ltr">throw</code> of an <code dir="ltr">Error</code></td><td>from its kind, below</td><td>the code of the error if it has one, else the code of its kind</td></tr>
+<tr><td>anything unexpected</td><td>500</td><td><code dir="ltr">internal</code></td></tr>
+</table></div>
+<p>A <code dir="ltr">throw</code> of a plain <code dir="ltr">Error</code> is turned into a status by its <code dir="ltr">ErrorKind</code>:</p>
+<div class="table-wrap"><table>
+<tr><th>kind</th><th>status</th><th>code in the answer</th></tr>
+<tr><td><code dir="ltr">NotFound</code></td><td>404</td><td><code dir="ltr">not_found</code></td></tr>
+<tr><td><code dir="ltr">AlreadyExists</code></td><td>409</td><td><code dir="ltr">already_exists</code></td></tr>
+<tr><td><code dir="ltr">PermissionDenied</code></td><td>403</td><td><code dir="ltr">forbidden</code></td></tr>
+<tr><td><code dir="ltr">InvalidArgument</code>, <code dir="ltr">MissingKey</code>, <code dir="ltr">TypeMismatch</code>, <code dir="ltr">Syntax</code>, <code dir="ltr">OutOfRange</code>, <code dir="ltr">UnexpectedEnd</code>, <code dir="ltr">InvalidUtf8</code></td><td>400</td><td><code dir="ltr">invalid_argument</code></td></tr>
+<tr><td><code dir="ltr">Timeout</code></td><td>504</td><td><code dir="ltr">timeout</code></td></tr>
+<tr><td><code dir="ltr">Unavailable</code></td><td>503</td><td><code dir="ltr">unavailable</code></td></tr>
+<tr><td><code dir="ltr">Unsupported</code></td><td>501</td><td><code dir="ltr">unsupported</code></td></tr>
+<tr><td><code dir="ltr">Other</code>, <code dir="ltr">Io</code>, <code dir="ltr">Canceled</code>, <code dir="ltr">Internal</code></td><td>500</td><td><code dir="ltr">internal</code></td></tr>
+</table></div>
+<pre class="code" dir="ltr"><code>$ curl -i 'localhost:8080/trouble?kind=missing'
+HTTP/1.1 404 Not Found
+{"error":{"status":404,"code":"not_found","lang":"en","message":"Not found","request_id":"8ae5d3a3-3"}}
+
+$ curl -i 'localhost:8080/trouble?kind=down'
+HTTP/1.1 503 Service Unavailable
+{"error":{"status":503,"code":"unavailable","lang":"en","message":"The service is not available right now","request_id":"8ae5d3a3-5"}}
+
+$ curl -i -X DELETE localhost:8080/products/1
+HTTP/1.1 405 Method Not Allowed
+Allow: GET, HEAD, OPTIONS
+{"error":{"status":405,"code":"method_not_allowed","lang":"en","message":"This method is not allowed here","request_id":"8ae5d3a3-a"}}</code></pre>
+<p>For a 500 the client gets only the generic text of <code dir="ltr">internal</code>. The real text goes to the server's standard error with the request id, so you can find it from the id a user reports:</p>
+<pre class="code" dir="ltr"><code>$ curl -i 'localhost:8080/trouble?kind=boom'
+HTTP/1.1 500 Internal Server Error
+{"error":{"status":500,"code":"internal","lang":"en","message":"Something went wrong on the server","request_id":"8af5c3dc-4"}}
+
+api: request 8af5c3dc-4 failed: password for db is hunter2</code></pre>
+
+<h2 id="throw">Throwing your own errors</h2>
+<p>Four calls cover what a handler or a service needs. The first three are in the file <code dir="ltr">routes/trouble.salam</code>:</p>
+<pre class="code" dir="ltr"><code>throw api.Fail(409, "email_taken")
+throw api.Fail(429, "too_many_tries").With("minutes", str.FromInt(args.minutes as i64))
+throw api.FieldError("email", "taken")
+throw api.Invalid("reserved")</code></pre>
+<div class="table-wrap"><table>
+<tr><th>call</th><th>answer</th><th>message key</th></tr>
+<tr><td><code dir="ltr">api.Fail(status, code)</code></td><td>that status and code</td><td><code dir="ltr">error.&lt;code&gt;</code></td></tr>
+<tr><td><code dir="ltr">api.FieldError(field, code)</code></td><td>422 <code dir="ltr">validation_failed</code> with one entry for the field</td><td><code dir="ltr">&lt;Input&gt;.&lt;field&gt;.&lt;code&gt;</code>, then <code dir="ltr">&lt;code&gt;</code></td></tr>
+<tr><td><code dir="ltr">api.Invalid(code)</code></td><td>in a type's <code dir="ltr">check</code>: a field error for the field that holds the value</td><td><code dir="ltr">&lt;Input&gt;.&lt;field&gt;.&lt;code&gt;</code>, then <code dir="ltr">&lt;code&gt;</code></td></tr>
+<tr><td><code dir="ltr">.With(name, value)</code></td><td>fills <code dir="ltr">{name}</code> in the message; <code dir="ltr">api.With(e, name, value)</code> is the same</td><td></td></tr>
+</table></div>
+<pre class="code" dir="ltr"><code>$ curl -i 'localhost:8080/trouble?kind=taken'
+HTTP/1.1 409 Conflict
+{"error":{"status":409,"code":"email_taken","lang":"en","message":"This email is already registered","request_id":"8ae5d3a3-1"}}
+
+$ curl -i 'localhost:8080/trouble?kind=slow&amp;minutes=12'
+HTTP/1.1 429 Too Many Requests
+{"error":{"status":429,"code":"too_many_tries","lang":"en","message":"Too many tries, try again in 12 minutes","request_id":"8ae5d3a3-8"}}
+
+$ curl -i 'localhost:8080/trouble?kind=field'
+HTTP/1.1 422 Unprocessable Entity
+{"error":{"status":422,"code":"validation_failed","lang":"en","message":"1 field is not valid","request_id":"8ae5d3a3-2",
+ "fields":[{"field":"email","code":"taken","message":"This email is already registered"}]}}</code></pre>
+<p><code dir="ltr">api.Fail</code> keeps its own status everywhere, also in a guard: a guard that throws <code dir="ltr">api.Fail(429, "too_many_tries")</code> answers 429. A field error from a service looks exactly like a failed setting, so a client handles every field error one way. Use <code dir="ltr">FieldError</code> for what only the database knows (an email is taken), and put what one value can know in its type.</p>
+
+<h2 id="fields">The entries of fields</h2>
+<p>Each entry of <code dir="ltr">fields</code> has the full <code dir="ltr">field</code> path (<code dir="ltr">address.city</code>, <code dir="ltr">items[2].qty</code>) with the keys as written to the client (so <code dir="ltr">keys = "camel"</code> applies), the <code dir="ltr">code</code>, the <code dir="ltr">message</code>, and the bounds of the setting that failed (<code dir="ltr">min</code>, <code dir="ltr">max</code>, <code dir="ltr">values</code>, <code dir="ltr">pattern</code>, <code dir="ltr">format</code>) next to them. The codes are:</p>
+<div class="table-wrap"><table>
+<tr><th>code</th><th>means</th></tr>
+<tr><td><code dir="ltr">required</code></td><td>a field with no default was not sent</td></tr>
+<tr><td><code dir="ltr">type</code></td><td>the value has the wrong JSON type (also <code dir="ltr">null</code> for a plain field)</td></tr>
+<tr><td><code dir="ltr">unknown</code></td><td>a key that the input does not have</td></tr>
+<tr><td><code dir="ltr">duplicate</code></td><td>a key sent twice in one body or query</td></tr>
+<tr><td><code dir="ltr">length</code>, <code dir="ltr">range</code>, <code dir="ltr">format</code>, <code dir="ltr">pattern</code>, <code dir="ltr">values</code></td><td>the setting of the type with that name failed</td></tr>
+<tr><td><code dir="ltr">needs</code>, <code dir="ltr">oneof</code>, <code dir="ltr">anyof</code>, <code dir="ltr">allornone</code>, <code dir="ltr">atmostone</code></td><td>a <code dir="ltr">rule</code> of the input failed</td></tr>
+<tr><td>your own</td><td>the code of <code dir="ltr">api.Invalid</code> or <code dir="ltr">api.FieldError</code></td></tr>
+</table></div>
+<p>Failures are found in two stages (the shape of the input first, then the values), as <a href="/learn/api-data/#checks">the data lesson</a> shows. In the stage that fails, every failure is in the answer.</p>
+
+<h2 id="settings">Settings of the error answer</h2>
+<pre class="code" dir="ltr"><code>[api.errors]
+format = "problem"
+validation_status = 400
+details = "dev"
+log = true</code></pre>
+<div class="table-wrap"><table>
+<tr><th>setting</th><th>values</th><th>effect</th></tr>
+<tr><td><code dir="ltr">format</code></td><td><code dir="ltr">"salam"</code> (default), <code dir="ltr">"problem"</code></td><td><code dir="ltr">"problem"</code> answers in the RFC 9457 format, <code dir="ltr">application/problem+json</code></td></tr>
+<tr><td><code dir="ltr">validation_status</code></td><td><code dir="ltr">422</code> (default), <code dir="ltr">400</code></td><td>the status of <code dir="ltr">validation_failed</code></td></tr>
+<tr><td><code dir="ltr">details</code></td><td><code dir="ltr">"never"</code> (default), <code dir="ltr">"dev"</code></td><td><code dir="ltr">"dev"</code> sends the real text of a 500 to the client; use it only on a developer's machine</td></tr>
+<tr><td><code dir="ltr">log</code></td><td><code dir="ltr">true</code> (default)</td><td>writes each 500 to standard error with the request id</td></tr>
+</table></div>
+<p>With <code dir="ltr">format = "problem"</code> the answer is <code dir="ltr">type</code>, <code dir="ltr">title</code>, <code dir="ltr">status</code>, <code dir="ltr">detail</code>, <code dir="ltr">instance</code>, <code dir="ltr">code</code>, <code dir="ltr">lang</code>, <code dir="ltr">request_id</code>, and <code dir="ltr">errors</code> in place of <code dir="ltr">fields</code>. <code dir="ltr">instance</code> is the route pattern, not the address:</p>
+<pre class="code" dir="ltr"><code>$ curl -i -X POST localhost:8080/products -H 'content-type: application/json' -d '{"sku":"abc","title":"","price":0}'
+HTTP/1.1 400 Bad Request
+Content-Type: application/problem+json
+{"type":"about:blank","title":"Bad Request","status":400,"detail":"1 field is not valid","instance":"/products","code":"validation_failed","lang":"en","request_id":"8ae4fb1b-1",
+ "errors":[{"field":"email","code":"anyof","message":"Send at least one of: email, phone","values":["email","phone"]}]}
+
+$ curl -i localhost:8080/products/99
+HTTP/1.1 404 Not Found
+Content-Type: application/problem+json
+{"type":"about:blank","title":"Not Found","status":404,"detail":"No product has this id","instance":"/products/:id","code":"product_not_found","lang":"ar","request_id":"8ae4fb1b-4"}</code></pre>
+<p>With <code dir="ltr">details = "dev"</code> the 500 of <code dir="ltr">?kind=boom</code> carries the real text:</p>
+<pre class="code" dir="ltr"><code>{"error":{"status":500,"code":"internal","lang":"en","message":"password for db is hunter2","request_id":"8ae67d58-1"}}</code></pre>
+
+<h2 id="onerror">Changing every answer: OnError</h2>
+<p>Customizing goes from small to full: the settings above, then the texts in <code dir="ltr">locales/</code>, then the codes your code throws, and last a middleware. An <code dir="ltr">OnError</code> function in a file of <code dir="ltr">middleware/</code> receives every error answer of the calls it is wired to, before it is sent, as a <code dir="ltr">Problem</code> with <code dir="ltr">status</code>, <code dir="ltr">code</code>, <code dir="ltr">message</code>, <code dir="ltr">lang</code>, <code dir="ltr">request_id</code> and <code dir="ltr">fields</code>. It may change any of them or add a key with <code dir="ltr">p.Set(name, value)</code>. File <code dir="ltr">middleware/errors.salam</code>:</p>
+<pre class="code" dir="ltr"><code>pub func OnError(_req: Request, p &amp;: Problem):
+    p.Set("help", "https://shelf.example.com/errors/" + p.code)
+end</code></pre>
+<p>Wiring it in <code dir="ltr">salam.toml</code> (<a href="/learn/api-middleware/">the middleware lesson</a> has the rest of the rules):</p>
+<pre class="code" dir="ltr"><code>[middleware]
+"*" = ["errors"]</code></pre>
+<pre class="code" dir="ltr"><code>$ curl -i 'localhost:8080/trouble?kind=taken'
+{"error":{"status":409,"code":"email_taken","lang":"en","message":"This email is already registered","request_id":"8ae5d3a3-1","help":"https://shelf.example.com/errors/email_taken"}}</code></pre>
+<p>An <code dir="ltr">OnError</code> sees the errors that handlers, guards and the input check throw. The answers of the router itself, the 404 for an unknown path and the 405 for a wrong method, are written before any middleware is chosen and do not pass through it. Wired to <code dir="ltr">"/admin"</code> only, an <code dir="ltr">OnError</code> makes <code dir="ltr">/admin</code> answer differently from the rest.</p>
+
+<h2 id="languages">Languages</h2>
+<p>Every message has a text per language, and each call gets the language of its user. One server answers a user of the Persian site in Persian and a user of the English site in English, with no code in the handlers.</p>
+<pre class="code" dir="ltr"><code>[api.i18n]
+default = "en"
+languages = ["en", "fa", "ar"]
+detect = ["user", "query:lang", "cookie:lang", "host", "header"]
+digits = "native"
+
+[api.i18n.hosts]
+"salamlang.ir" = "fa"
+"salamlang.com" = "en"</code></pre>
+<div class="table-wrap"><table>
+<tr><th>setting</th><th>meaning</th></tr>
+<tr><td><code dir="ltr">default</code></td><td>the language used when no source gives one of <code dir="ltr">languages</code> (<code dir="ltr">"en"</code> if not set)</td></tr>
+<tr><td><code dir="ltr">languages</code></td><td>the languages the API answers in; empty means only <code dir="ltr">default</code></td></tr>
+<tr><td><code dir="ltr">detect</code></td><td>the sources of the language, in order; empty means all five below, with <code dir="ltr">lang</code> as the name</td></tr>
+<tr><td><code dir="ltr">hosts</code></td><td>the language of each host name, for the <code dir="ltr">host</code> source</td></tr>
+<tr><td><code dir="ltr">digits</code></td><td><code dir="ltr">"native"</code> (default) writes the numbers of a message in the digits of the language, <code dir="ltr">"latin"</code> keeps 0 to 9</td></tr>
+</table></div>
+<p>The sources of <code dir="ltr">detect</code> are tried in the order written, and the first that gives a language of <code dir="ltr">languages</code> wins:</p>
+<div class="table-wrap"><table>
+<tr><th>source</th><th>means</th></tr>
+<tr><td><code dir="ltr">user</code></td><td>the language a <code dir="ltr">Guard</code> set with <code dir="ltr">req.SetLang(...)</code>, for a signed-in user</td></tr>
+<tr><td><code dir="ltr">query:lang</code></td><td><code dir="ltr">?lang=fa</code> in the address (the name after the colon is yours)</td></tr>
+<tr><td><code dir="ltr">cookie:lang</code></td><td>the cookie <code dir="ltr">lang=fa</code>, for a site with a language switch</td></tr>
+<tr><td><code dir="ltr">host</code></td><td>the host of the request, through <code dir="ltr">[api.i18n.hosts]</code></td></tr>
+<tr><td><code dir="ltr">header</code></td><td><code dir="ltr">Accept-Language</code> with its q values (for gRPC, the <code dir="ltr">accept-language</code> metadata)</td></tr>
+</table></div>
+<p>When none gives one the language is <code dir="ltr">default</code>. A guard runs after the other sources, so an error that the guard itself throws is in the language of the other sources. A front project built with Salam sends the language of its page as <code dir="ltr">Accept-Language</code> on every call, so a Persian page gets Persian errors with no setting. Each HTTP answer has <code dir="ltr">Content-Language</code>, and <code dir="ltr">Vary: Accept-Language</code> when the header decided. With the settings above and a guard that sets <code dir="ltr">fa</code> for a signed-in user:</p>
+<pre class="code" dir="ltr"><code>$ curl -i 'localhost:8080/trouble?kind=taken'
+HTTP/1.1 401 Unauthorized
+Content-Language: en
+{"error":{"status":401,"code":"unauthorized","lang":"en","message":"Sign in to continue", ...}}
+
+$ curl -i 'localhost:8080/trouble?kind=taken' -H 'X-User: 1' -H 'Accept-Language: ar'
+HTTP/1.1 409 Conflict
+Content-Language: fa
+{"error":{"status":409,"code":"email_taken","lang":"fa","message":"این ایمیل پیش‌تر ثبت شده است", ...}}
+
+$ curl -i 'localhost:8080/products/99?lang=fa' -H 'Accept-Language: ar'
+Content-Language: fa
+$ curl -i localhost:8080/products/99 -H 'Cookie: lang=fa' -H 'Accept-Language: ar'
+Content-Language: fa
+$ curl -i localhost:8080/products/99 -H 'Host: salamlang.ir' -H 'Accept-Language: ar'
+Content-Language: fa
+$ curl -i localhost:8080/products/99 -H 'Accept-Language: ar'
+Vary: Accept-Language, Accept-Encoding
+Content-Language: ar
+$ curl -i localhost:8080/products/99 -H 'Accept-Language: fr'
+Content-Language: en</code></pre>
+<p>The guard that set the language:</p>
+<pre class="code" dir="ltr"><code>pub func Guard(req: Request): Session throw:
+    who := req.Header("X-User")
+    if who == "":
+        throw api.Fail(401, "unauthorized")
+    end
+    req.SetLang("fa")
+    ret Session { user = 1, lang = "fa" }
+end</code></pre>
+
+<h2 id="builtin">Built-in messages</h2>
+<p>Salam ships the text of every built-in message, the field codes, the statuses and <code dir="ltr">validation_failed</code>, in English, Persian and Arabic. So the <code dir="ltr">[api.i18n]</code> lines alone already give Persian and Arabic validation errors, with no <code dir="ltr">locales/</code> file for them. Only the texts your own code introduces (your <code dir="ltr">api.Fail</code> codes, labels, custom rules) need a file.</p>
+<pre class="code" dir="ltr"><code>$ curl -X POST localhost:8080/products -H 'content-type: application/json' -H 'Accept-Language: fa' \
+    -d '{"sku":"abc","title":"","price":0,"color":"pink","email":"x"}'
+{"error":{"status":422,"code":"validation_failed","lang":"fa","message":"۵ فیلد معتبر نیست","request_id":"8ae25346-a",
+ "fields":[
+  {"field":"sku","code":"pattern","message":"کد کالا شکل درستی ندارد","pattern":"^[A-Z]{3}-[0-9]{3}$"},
+  {"field":"title","code":"length","message":"عنوان باید بین ۱ تا ۸۰ نویسه باشد","min":1,"max":80},
+  {"field":"price","code":"range","message":"Price باید بین ۱ و ۱۰۰۰۰۰۰ باشد","min":1,"max":1000000},
+  {"field":"color","code":"values","message":"Color باید یکی از این‌ها باشد: red، green، blue","values":["red","green","blue"]},
+  {"field":"email","code":"format","message":"Email معتبر نیست","format":"email"}]}}
+
+$ curl -X POST localhost:8080/products -H 'content-type: application/json' -H 'Accept-Language: ar' \
+    -d '{"sku":"abc","title":"","price":0,"email":"a@b.co"}'
+{"error":{"status":422,"code":"validation_failed","lang":"ar","message":"3 حقول غير صالحة", ...
+ "fields":[
+  {"field":"sku","code":"pattern","message":"SKU ليس بالشكل المطلوب","pattern":"^[A-Z]{3}-[0-9]{3}$"},
+  {"field":"title","code":"length","message":"يجب أن يكون طول Title بين 1 و80 حرفًا","min":1,"max":80},
+  {"field":"price","code":"range","message":"يجب أن تكون قيمة Price بين 1 و1000000","min":1,"max":1000000}]}</code></pre>
+<p>In the Persian answer only <code dir="ltr">sku</code> and <code dir="ltr">title</code> have labels in <code dir="ltr">locales/fa.toml</code>; for <code dir="ltr">price</code>, <code dir="ltr">color</code> and <code dir="ltr">email</code> the field name itself fills <code dir="ltr">{label}</code>, so give every field a label. The Arabic call was made on a project with <code dir="ltr">digits = "latin"</code>, which is why its numbers are not Arabic digits. A text for a language that has no file, such as the Arabic <code dir="ltr">No product has this id</code> above, falls back to the <code dir="ltr">default</code> language.</p>
+
+<h2 id="locales">locales/: your own texts</h2>
+<p>One TOML file per language, read at build time and built into the server. Section <code dir="ltr">[labels]</code> gives each field its name in the language, used as <code dir="ltr">{label}</code>; section <code dir="ltr">[messages]</code> gives texts by key. File <code dir="ltr">locales/fa.toml</code> of the project with changed keys:</p>
+<pre class="code" dir="ltr"><code>[labels]
+"NewProduct.price" = "قیمت"
+"NewProduct.sku" = "کد کالا"
+"NewProduct.title" = "عنوان"
+
+[messages]
+"error.product_not_found" = "کالایی با این شناسه نیست"
+"reserved" = "این شناسه رزرو شده است"
+"Register.password.same_as_handle" = "گذرواژه نباید با شناسه یکی باشد"
+"error.too_many_tries" = "تلاش‌ها زیاد بود، {minutes} دقیقه‌ی دیگر دوباره امتحان کنید"
+"range" = "{label} باید بین {min} تا {max} باشد"
+"validation_failed.one" = "یک فیلد را درست کنید"
+"validation_failed.other" = "{count} فیلد را درست کنید"</code></pre>
+<p>The text of a field error is the first match of these keys, in this order:</p>
+<ol>
+<li><code dir="ltr">&lt;Input&gt;.&lt;field&gt;.&lt;code&gt;</code>: one field of one input, such as <code dir="ltr">NewProduct.price.range</code>;</li>
+<li>the <code dir="ltr">message</code> setting of the type, but only for the <code dir="ltr">default</code> language;</li>
+<li><code dir="ltr">&lt;code&gt;</code>: the project's text for a code everywhere, such as <code dir="ltr">range</code> or <code dir="ltr">reserved</code>;</li>
+<li>the text Salam ships for the code;</li>
+<li>the same steps in the <code dir="ltr">default</code> language when the call's language has no text.</li>
+</ol>
+<p>A key of the form <code dir="ltr">&lt;Type&gt;.&lt;code&gt;</code> (for example <code dir="ltr">Price.range</code>) is not looked up: in a test it was ignored, and the bare code was used. Write the bare code, or the input-field form. The <code dir="ltr">error.&lt;code&gt;</code> keys are the messages of <code dir="ltr">api.Fail</code>. The <code dir="ltr">message</code> setting of a type is its text in the default language, so a Persian project can write Persian there and keep <code dir="ltr">fa.toml</code> short. With these keys, calls give:</p>
+<p>File <code dir="ltr">locales/en.toml</code> (changed keys):</p>
+<pre class="code" dir="ltr"><code>[messages]
+"NewProduct.price.range" = "Price must be between {min} and {max}"
+"validation_failed.one" = "Fix one field"
+"validation_failed.other" = "Fix {count} fields"</code></pre>
+<pre class="code" dir="ltr"><code>$ curl -X POST localhost:8080/products -H 'content-type: application/json' -H 'Accept-Language: fa' \
+    -d '{"sku":"abc","title":"","price":0,"email":"a@b.co"}'
+{"error":{"status":422,"code":"validation_failed","lang":"fa","message":"۳ فیلد را درست کنید", ...
+ {"field":"price","code":"range","message":"قیمت باید بین ۱ تا ۱۰۰۰۰۰۰ باشد","min":1,"max":1000000} ...
+
+$ curl -X POST localhost:8080/products -H 'content-type: application/json' \
+    -d '{"sku":"abc","title":"","price":0,"email":"a@b.co"}'
+"message":"Fix 3 fields" ...
+ {"field":"price","code":"range","message":"Price must be between 1 and 1000000","min":1,"max":1000000} ...
+
+$ curl -X POST localhost:8080/products -H 'content-type: application/json' \
+    -d '{"sku":"abc","title":"x","price":5,"email":"a@b.co"}'
+"message":"Fix one field" ...</code></pre>
+<ul>
+<li><strong>Placeholders</strong> are <code dir="ltr">{label}</code>, <code dir="ltr">{field}</code>, <code dir="ltr">{min}</code>, <code dir="ltr">{max}</code>, <code dir="ltr">{count}</code>, <code dir="ltr">{values}</code> and the names you give to <code dir="ltr">.With</code>. A placeholder a message cannot fill is the build error E370.</li>
+<li><strong>Plurals</strong> follow the language: <code dir="ltr">validation_failed.one</code> and <code dir="ltr">validation_failed.other</code> for English and Persian; Arabic also has <code dir="ltr">zero</code>, <code dir="ltr">two</code>, <code dir="ltr">few</code> and <code dir="ltr">many</code>. <code dir="ltr">{count}</code> is the number of failed fields.</li>
+<li><strong>Digits</strong>: with <code dir="ltr">digits = "native"</code> the numbers of a message are written in Persian digits (۱۸) or Arabic ones (١٨); <code dir="ltr">"latin"</code> keeps 18. The numbers in <code dir="ltr">min</code> and <code dir="ltr">max</code> of the entry stay JSON numbers either way.</li>
+<li><strong>Success texts</strong>: <code dir="ltr">req.T("key")</code> gives the text of a key in the language of the call, for answers that are not errors.</li>
+</ul>
+
+<h2 id="buildchecks">Checks at build time</h2>
+<p>The files are read when you build, so a missing or wrong text is a message from the compiler, not a surprise in production:</p>
+<div class="table-wrap"><table>
+<tr><th>code</th><th>kind</th><th>meaning</th></tr>
+<tr><td>E370</td><td>error</td><td>a placeholder the message cannot fill</td></tr>
+<tr><td>E371</td><td>error</td><td>a literal code of <code dir="ltr">api.Fail</code>, <code dir="ltr">api.FieldError</code> or <code dir="ltr">api.Invalid</code> with no message in the default language (built-in codes always have one)</td></tr>
+<tr><td>W371</td><td>warning</td><td>a key that the default language has and another language lacks; that language shows the default text</td></tr>
+<tr><td>W372</td><td>warning</td><td>a key that nothing uses</td></tr>
+</table></div>
+<pre class="code" dir="ltr"><code>E371: error code 'product_not_found' has no message in en (services/products.salam:3:15)
+  help: add "error.product_not_found" = "..." to [messages] of locales/en.toml
+
+E370: message 'error.too_many_tries' uses {mins}, which it cannot fill (./locales/en.toml:10:1)
+  help: a message can use {label}, {field}, {min}, {max}, {count}, {values} and the names given with With
+
+warning[W371]: 'NewProduct.price.range' has no fa text; the en text is shown
+ --&gt; ./locales/fa.toml:1:1
+  = help: add the key to locales/fa.toml
+
+warning[W372]: message 'never_used_key' is never used
+ --&gt; ./locales/en.toml:3:1</code></pre>
+<p><code dir="ltr">salam new locale ar</code> writes <code dir="ltr">locales/ar.toml</code> as a starting file with a placeholder entry in each section (<code dir="ltr">not_found</code> and <code dir="ltr">email</code>, both empty); fill it from your other files.</p>
+
+<h2 id="test">Testing the answers</h2>
+<p><code dir="ltr">api.Call(method, path, body, lang)</code> calls the API in process, with no socket, and gives a <code dir="ltr">CallResult</code>: <code dir="ltr">status</code>, <code dir="ltr">body</code>, <code dir="ltr">code</code>, <code dir="ltr">message</code>, <code dir="ltr">lang</code>, <code dir="ltr">fields</code>, <code dir="ltr">Header(name)</code> and <code dir="ltr">Field(name)</code>. File <code dir="ltr">tests/errors_test.salam</code>, run by <code dir="ltr">salam test</code> (<a href="/learn/api-tools/">the tools lesson</a>):</p>
+<pre class="code" dir="ltr"><code>import testing
+
+func test_field_errors():
+    res := api.Call("POST", "/products", `{"sku": "abc", "title": "", "price": 5, "email": "a@b.co"}`, "fa")
+    testing.AssertEqInt(res.status, 422)
+    testing.AssertEqStr(res.code, "validation_failed")
+    testing.AssertEqStr(res.lang, "fa")
+    testing.AssertEqInt(res.fields.Len(), 2)
+    f := res.Field("title")
+    testing.AssertEqStr(f.code, "length")
+end
+
+func test_fail():
+    res := api.Call("GET", "/products/99", "", "en")
+    testing.AssertEqInt(res.status, 404)
+    testing.AssertEqStr(res.code, "product_not_found")
+end</code></pre>
+<pre class="code" dir="ltr"><code>$ salam test
+shelf ready
+ok   tests/errors_test.salam: 2 tests passed (43.3ms)
+PASS: 2 tests in 1 files</code></pre>
+
+<h2 id="mistakes">Common mistakes</h2>
+<div class="table-wrap"><table>
+<tr><th>symptom</th><th>cause</th><th>fix</th></tr>
+<tr><td>E371 on build</td><td>a code thrown with <code dir="ltr">api.Fail</code>, <code dir="ltr">FieldError</code> or <code dir="ltr">Invalid</code> has no text in the default language</td><td>add <code dir="ltr">"error.code"</code> (for <code dir="ltr">Fail</code>) or <code dir="ltr">"code"</code> to <code dir="ltr">[messages]</code></td></tr>
+<tr><td>every code reports E371 at once</td><td>the TOML file does not parse, for example a key written twice</td><td>fix the file; keys must be unique per section</td></tr>
+<tr><td>your text for <code dir="ltr">Type.code</code> is ignored</td><td>that key form is not looked up</td><td>use <code dir="ltr">Input.field.code</code> or the bare <code dir="ltr">code</code></td></tr>
+<tr><td>Persian answer shows the English field name</td><td>no label for the field in that language</td><td>add <code dir="ltr">"Input.field"</code> to <code dir="ltr">[labels]</code></td></tr>
+<tr><td>a Persian client gets English</td><td>the language is not in <code dir="ltr">languages</code>, or an earlier source in <code dir="ltr">detect</code> decided</td><td>list it, and check the order of <code dir="ltr">detect</code></td></tr>
+<tr><td>the client sees the real 500 text</td><td><code dir="ltr">details = "dev"</code> is set</td><td>remove it before deploying</td></tr>
+<tr><td>404 and 405 have no <code dir="ltr">help</code> key from <code dir="ltr">OnError</code></td><td>router answers do not pass through middleware</td><td>nothing to fix: they keep the standard shape; add the key in the proxy or the client if you need it</td></tr>
+</table></div>
+
+<h2 id="summary">Summary</h2>
+<div class="table-wrap"><table>
+<tr><th>you want</th><th>write</th></tr>
+<tr><td>stop with your own status and code</td><td><code dir="ltr">throw api.Fail(409, "email_taken")</code>, text in <code dir="ltr">"error.email_taken"</code></td></tr>
+<tr><td>put a value in a message</td><td><code dir="ltr">.With("minutes", "12")</code> and <code dir="ltr">{minutes}</code> in the text</td></tr>
+<tr><td>mark one field from a service</td><td><code dir="ltr">throw api.FieldError("email", "taken")</code></td></tr>
+<tr><td>fail inside a type's check</td><td><code dir="ltr">throw api.Invalid("reserved")</code>, text under <code dir="ltr">"reserved"</code></td></tr>
+<tr><td>RFC 9457 answers, or 400 for field errors</td><td><code dir="ltr">[api.errors]</code> <code dir="ltr">format = "problem"</code>, <code dir="ltr">validation_status = 400</code></td></tr>
+<tr><td>see 500 text while developing</td><td><code dir="ltr">details = "dev"</code></td></tr>
+<tr><td>add or change keys of every error</td><td><code dir="ltr">pub func OnError(req: Request, p &amp;: Problem)</code> in <code dir="ltr">middleware/</code></td></tr>
+<tr><td>answer in the user's language</td><td><code dir="ltr">[api.i18n]</code> with <code dir="ltr">default</code>, <code dir="ltr">languages</code>, <code dir="ltr">detect</code>, <code dir="ltr">hosts</code>, <code dir="ltr">digits</code></td></tr>
+<tr><td>name fields and write texts</td><td><code dir="ltr">locales/xx.toml</code> with <code dir="ltr">[labels]</code> and <code dir="ltr">[messages]</code></td></tr>
+<tr><td>test an error answer</td><td><code dir="ltr">api.Call(method, path, body, lang)</code></td></tr>
+</table></div>
+<p>The inputs whose failures these are come from <a href="/learn/api-data/">the data lesson</a>. Guards that set the language or throw 401 are in <a href="/learn/api-middleware/">middleware</a>, and the gRPC and JSON-RPC forms of these errors are in <a href="/learn/api-protocols/">protocols and formats</a>.</p>
+>>

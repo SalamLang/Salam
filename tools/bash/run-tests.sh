@@ -1077,6 +1077,9 @@ fi
 export SALAM_C_STRICT
 : "${SALAM_EXEC_TIMEOUT_MS:=120000}"
 export SALAM_EXEC_TIMEOUT_MS
+# No test may reach the real system bus (Bluetooth, network, power) of this machine.
+DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent/salam-system-bus
+export DBUS_SYSTEM_BUS_ADDRESS
 
 case "$(uname -s 2>/dev/null)" in
 Linux) HOST_OS=linux ;;
@@ -1250,6 +1253,9 @@ if want api; then
         if command -v curl >/dev/null 2>&1 && [ -d /proc/self ]; then
             add_job script "api/$lang/memory" "tools/bash/test-api-rss.sh" "$lang" "tests/$lang/api/memory.out"
         fi
+        if [ "$(uname -s 2>/dev/null)" = Linux ] && [ -d std/net/api ]; then
+            add_job script "api/$lang/lists" "tools/bash/test-api-lists.sh" "$lang" "tests/$lang/api/lists.out"
+        fi
         [ -d std/net/api ] && add_job script "api/$lang/tools" "tools/bash/test-api-tools.sh" "$lang" "tests/$lang/api/tools.out"
         for f in tests/"$lang"/api/fix/*.out; do
             [ -e "$f" ] || continue
@@ -1297,6 +1303,7 @@ if want tools; then
     add_job script "tools/en/project-web" "tools/bash/test-project-web.sh" "en" "tests/en/tools/project_web.out"
     add_job script "tools/en/project-check" "tools/bash/test-project-check.sh" "en" "tests/en/tools/project_check.out"
     add_job script "tools/fa/project-check" "tools/bash/test-project-check.sh" "fa" "tests/fa/tools/project_check.out"
+    add_job script "tools/en/generator-error" "tools/bash/test-generator-error.sh" "en" "tests/en/tools/generator_error.out"
     add_job script "tools/en/generate-authors" "tools/bash/test-generate-authors.sh" "en" "tests/en/tools/generate_authors.out"
     add_job script "tools/en/js-std-lints" "tools/bash/test-js-std-lints.sh" "en" "tests/en/tools/js_std_lints.out"
     add_job script "tools/en/source-bytes" "tools/bash/test-source-bytes.sh" "en" "tests/en/tools/source_bytes.out"
@@ -1318,6 +1325,8 @@ if want tools; then
     [ "$(uname -s 2>/dev/null)" = Linux ] && add_job script "tools/en/no-toolchain" "tools/bash/test-no-toolchain.sh" "en" "tests/en/tools/no_toolchain.out"
     [ "$(uname -s 2>/dev/null)" = Linux ] && add_job script "tools/en/signing" "tools/bash/test-signing.sh" "en" "tests/en/tools/signing.out"
     add_job script "tools/en/build-dir" "tools/bash/test-build-dir.sh" "en" "tests/en/tools/build_dir.out"
+    [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/en/build-busy" "tools/bash/test-build-busy.sh" "en" "tests/en/tools/build_busy.out"
+    [ "$(uname -sm 2>/dev/null)" = "Linux x86_64" ] && add_job script "tools/fa/build-busy" "tools/bash/test-build-busy.sh" "fa" "tests/fa/tools/build_busy.out"
     add_job script "tools/en/time-report" "tools/bash/test-time-report.sh" "en" "tests/en/tools/time_report.out"
     add_job script "tools/en/bind" "tools/bash/test-bind.sh" "en" "tests/en/tools/bind.out"
     add_job script "tools/en/build-cache" "tools/bash/test-build-cache.sh" "en" "tests/en/tools/build_cache.out"
@@ -1361,8 +1370,23 @@ if want ssr && command -v curl >/dev/null 2>&1; then
     for lang in $LANGS; do
         add_job script "ssr/$lang/flow" "tools/bash/test-ssr.sh" "$lang" "tests/$lang/ssr/flow.out"
         add_job script "ssr/$lang/lazy" "tools/bash/test-ssr-lazy.sh" "$lang" "tests/$lang/ssr/lazy.out"
+        add_job script "ssr/$lang/static" "tools/bash/test-ssr-static.sh" "$lang" "tests/$lang/ssr/static.out"
         add_job script "ssr/$lang/head" "tools/bash/test-ssr-head.sh" "$lang" "tests/$lang/ssr/head.out"
+        add_job script "ssr/$lang/forms" "tools/bash/test-ssr-forms.sh" "$lang" "tests/$lang/ssr/forms.out"
+        add_job script "ssr/$lang/sitemap" "tools/bash/test-ssr-sitemap.sh" "$lang" "tests/$lang/ssr/sitemap.out"
+        add_job script "ssr/$lang/assets" "tools/bash/test-ssr-assets.sh" "$lang" "tests/$lang/ssr/assets.out"
+        add_job script "ssr/$lang/headers" "tools/bash/test-ssr-headers.sh" "$lang" "tests/$lang/ssr/headers.out"
+        add_job script "ssr/$lang/csp" "tools/bash/test-ssr-csp.sh" "$lang" "tests/$lang/ssr/csp.out"
+        add_job script "ssr/$lang/cache" "tools/bash/test-ssr-cache.sh" "$lang" "tests/$lang/ssr/cache.out"
+        if [ -n "${SALAM_PW:-}" ] && [ -x "${SALAM_CHROME:-}" ] && command -v node >/dev/null 2>&1; then
+            add_job script "ssr/$lang/csp-browser" "tools/bash/test-ssr-csp-browser.sh" "$lang" "tests/$lang/ssr/csp_browser.out"
+        fi
+        add_job script "ssr/$lang/split-names" "tools/bash/test-page-split-names.sh" "$lang" "tests/$lang/ssr/split_names.out"
         add_job script "ssr/$lang/spa-assets" "tools/bash/test-spa-assets.sh" "$lang" "tests/$lang/ssr/spa_assets.out"
+        if command -v python3 >/dev/null 2>&1; then
+            add_job script "ssr/$lang/serve-render-relative" "tools/bash/test-serve-render-relative.sh" "$lang" "tests/$lang/ssr/serve_render_relative.out"
+            add_job script "ssr/$lang/serve-render-public" "tools/bash/test-serve-render-public.sh" "$lang" "tests/$lang/ssr/serve_render_public.out"
+        fi
     done
     add_job script "ssr/en/gzip" "tools/bash/test-ssr-gzip.sh" "en" "tests/en/ssr/gzip.out"
     add_job script "ssr/en/range" "tools/bash/test-ssr-range.sh" "en" "tests/en/ssr/range.out"
@@ -1405,7 +1429,9 @@ fi
 if want ui && [ "$HOST_OS" = linux ]; then
     case "$HOST_ARCH:$LANGS" in
     x64:*en*)
+        add_job script "ui/en/web_diag_source" "tools/bash/test-web-diag-source.sh" "en" "tests/en/ui/web_diag_source.out"
         add_job script "ui/en/web_build_time" "tools/bash/test-web-build-time.sh" "en" "tests/en/ui/web_build_time.out"
+        add_job script "ui/en/web_output_dir" "tools/bash/test-web-output-dir.sh" "en" "tests/en/ui/web_output_dir.out"
         ;;
     esac
 fi
@@ -1699,7 +1725,10 @@ if want db; then
                     continue
                     ;;
                 esac
-                add_job build "db/$lang/$name" "$f" "$lang" "$exp" "--cc=$DBCC -DSALAM_DB_MOCK"
+                # a test that links the mock includes _linkmock, the others talk to a server of their own
+                dbflags="--cc=$DBCC"
+                grep -q '_linkmock' "$f" && dbflags="$dbflags -DSALAM_DB_MOCK"
+                add_job build "db/$lang/$name" "$f" "$lang" "$exp" "$dbflags"
             done
         else
             note_result "SKIP db/$lang/* (no C compiler/ar to build the mysql mock)" "db/$lang/all"

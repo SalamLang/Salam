@@ -1,29 +1,7 @@
-#import <UIKit/UIKit.h>
-#import <CoreGraphics/CoreGraphics.h>
-#import <AVFoundation/AVFoundation.h>
-#import <AudioToolbox/AudioToolbox.h>
-#import <CoreLocation/CoreLocation.h>
-#import <PhotosUI/PhotosUI.h>
-#import <UserNotifications/UserNotifications.h>
-#import <Security/Security.h>
-#import <Network/Network.h>
-#import <LocalAuthentication/LocalAuthentication.h>
-#if SALAM_HOST_CONTACTS
-#import <Contacts/Contacts.h>
-#endif
-#if SALAM_HOST_BLUETOOTH
-#import <CoreBluetooth/CoreBluetooth.h>
-#endif
-#include <sys/utsname.h>
-#include <execinfo.h>
-#include <fcntl.h>
-#include <pthread.h>
-#include <signal.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
+#include "salam_host_ios.h"
 
-#include "../common/salam_host_common.h"
+#include <math.h>
+#include <objc/message.h>
 
 #ifdef SALAM_NATIVE_PROGRAM
 extern int salam_app_main(int argc, char **argv) __asm__("_main");
@@ -173,6 +151,38 @@ static int touch_slot(UITouch *t, int create)
     return -1;
 }
 
+static int g_pen_hover;
+
+static void pen_tilt(double altitude, double azimuth, double *tilt_x, double *tilt_y)
+{
+    double lean = M_PI_2 - altitude;
+    if (lean < 0) {
+        lean = 0;
+    }
+    double r = sin(lean);
+    double z = cos(lean);
+    *tilt_x = atan2(cos(azimuth) * r, z) * 180.0 / M_PI;
+    *tilt_y = atan2(sin(azimuth) * r, z) * 180.0 / M_PI;
+}
+
+static double pen_number(id obj, NSString *name, double fallback)
+{
+    SEL sel = NSSelectorFromString(name);
+    if (![obj respondsToSelector:sel]) {
+        return fallback;
+    }
+    return ((CGFloat(*)(id, SEL))objc_msgSend)(obj, sel);
+}
+
+static double pen_azimuth(id obj, UIView *view)
+{
+    SEL sel = NSSelectorFromString(@"azimuthAngleInView:");
+    if (![obj respondsToSelector:sel]) {
+        return 0;
+    }
+    return ((CGFloat(*)(id, SEL, UIView *))objc_msgSend)(obj, sel, view);
+}
+
 static void run_script(id view, NSString *script, CGFloat scale);
 
 @interface SalamView : UIView <UITextInput>
@@ -192,8 +202,57 @@ static void run_script(id view, NSString *script, CGFloat scale);
         self.multipleTouchEnabled = YES;
         self.opaque = YES;
         self.contentScaleFactor = UIScreen.mainScreen.scale;
+        if (@available(iOS 13.0, *)) {
+            UIHoverGestureRecognizer *hover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(penHover:)];
+            hover.cancelsTouchesInView = NO;
+            [self addGestureRecognizer:hover];
+        }
     }
     return self;
+}
+
+- (void)penHover:(UIGestureRecognizer *)h
+{
+    int action;
+    switch (h.state) {
+    case UIGestureRecognizerStateBegan:
+        action = 5;
+        break;
+    case UIGestureRecognizerStateChanged:
+        action = 3;
+        break;
+    case UIGestureRecognizerStateEnded:
+    case UIGestureRecognizerStateCancelled:
+    case UIGestureRecognizerStateFailed:
+        action = 4;
+        break;
+    default:
+        return;
+    }
+    if (action == 4) {
+        if (!g_pen_hover) {
+            return;
+        }
+        g_pen_hover = 0;
+    } else {
+        if (pen_number(h, @"zOffset", 0) <= 0) {
+            if (g_pen_hover) {
+                g_pen_hover = 0;
+                action = 4;
+            } else {
+                return;
+            }
+        } else if (!g_pen_hover) {
+            g_pen_hover = 1;
+            action = 5;
+        }
+    }
+    CGFloat s = self.contentScaleFactor;
+    CGPoint p = [h locationInView:self];
+    double tx = 0;
+    double ty = 0;
+    pen_tilt(pen_number(h, @"altitudeAngle", M_PI_2), pen_azimuth(h, self), &tx, &ty);
+    salam_host_post_pen(action, 16, p.x * s, p.y * s, 1, 0, tx, ty, 0);
 }
 
 - (BOOL)canBecomeFirstResponder
@@ -594,7 +653,19 @@ static int hid_to_key(UIKeyboardHIDUsage u) API_AVAILABLE(ios(13.4))
             continue;
         }
         CGPoint p = [t locationInView:self];
-        salam_host_post(SALAM_EV_POINTER, action, slot, p.x * s, p.y * s, 0, NULL);
+        if (t.type == UITouchTypePencil) {
+            double tx = 0;
+            double ty = 0;
+            pen_tilt(t.altitudeAngle, [t azimuthAngleInView:self], &tx, &ty);
+            double force = t.maximumPossibleForce > 0 ? t.force / t.maximumPossibleForce : 0.5;
+            force = action == 1 ? 0 : (force < 0 ? 0 : (force > 1 ? 1 : force));
+            double roll = pen_number(t, @"rollAngle", 0) * 180.0 / M_PI;
+            double twist = fmod(fmod(roll, 360.0) + 360.0, 360.0);
+            g_pen_hover = 0;
+            salam_host_post_pen(action, slot, p.x * s, p.y * s, 1, force, tx, ty, twist);
+        } else {
+            salam_host_post(SALAM_EV_POINTER, action, slot, p.x * s, p.y * s, 0, NULL);
+        }
         if (action == 1) {
             g_touch_refs[slot] = nil;
         }
@@ -1140,6 +1211,13 @@ static void crash_show_last(NSString *docs)
     return YES;
 }
 
+- (void)application:(UIApplication *)application
+    handleEventsForBackgroundURLSession:(NSString *)identifier
+                      completionHandler:(void (^)(void))completionHandler
+{
+    salam_host_transfer_events(identifier, completionHandler);
+}
+
 - (BOOL)application:(UIApplication *)application openURL:(NSURL *)url options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options
 {
     url_store(url, 0);
@@ -1279,7 +1357,7 @@ static int g_loc_state;
 static double g_loc_val[3];
 static pthread_mutex_t g_dev_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static void run_main_sync(void (^fn)(void))
+void run_main_sync(void (^fn)(void))
 {
     if ([NSThread isMainThread]) {
         fn();
@@ -1288,7 +1366,7 @@ static void run_main_sync(void (^fn)(void))
     }
 }
 
-static UIViewController *top_controller(void)
+UIViewController *top_controller(void)
 {
     UIViewController *c = g_view.window.rootViewController;
     while (c.presentedViewController != nil) {
@@ -1456,271 +1534,6 @@ static void salam_device_init(void)
     UNUserNotificationCenter.currentNotificationCenter.delegate = g_dev;
 }
 
-#if SALAM_HOST_CONTACTS
-static int contacts_state(void)
-{
-    CNAuthorizationStatus s = [CNContactStore authorizationStatusForEntityType:CNEntityTypeContacts];
-    if (s == CNAuthorizationStatusNotDetermined) {
-        return 0;
-    }
-    return s == CNAuthorizationStatusAuthorized || (NSInteger)s == 4 ? 1 : 2;
-}
-
-static NSString *one_field(NSString *s)
-{
-    if (s == nil) {
-        return @"";
-    }
-    s = [s stringByReplacingOccurrencesOfString:@"\x1e" withString:@" "];
-    return [s stringByReplacingOccurrencesOfString:@"\x1f" withString:@" "];
-}
-#endif
-
-const char *salam_host_contacts(void)
-{
-    static char *copy;
-    free(copy);
-    copy = NULL;
-#if SALAM_HOST_CONTACTS
-    @autoreleasepool {
-        if (contacts_state() != 1) {
-            return "";
-        }
-        NSArray *keys = @[ [CNContactFormatter descriptorForRequiredKeysForStyle:CNContactFormatterStyleFullName], CNContactPhoneNumbersKey, CNContactEmailAddressesKey ];
-        CNContactFetchRequest *request = [[CNContactFetchRequest alloc] initWithKeysToFetch:keys];
-        request.sortOrder = CNContactSortOrderUserDefault;
-        NSMutableArray<NSString *> *records = [NSMutableArray new];
-        NSError *error = nil;
-        [[CNContactStore new] enumerateContactsWithFetchRequest:request
-                                                          error:&error
-                                                     usingBlock:^(CNContact *c, BOOL *stop) {
-                                                         NSString *name = [CNContactFormatter stringFromContact:c style:CNContactFormatterStyleFullName];
-                                                         NSString *phone = c.phoneNumbers.firstObject.value.stringValue;
-                                                         NSString *mail = (NSString *)c.emailAddresses.firstObject.value;
-                                                         [records addObject:[NSString stringWithFormat:@"%@\x1f%@\x1f%@", one_field(name), one_field(phone), one_field(mail)]];
-                                                         if (records.count >= 5000) {
-                                                             *stop = YES;
-                                                         }
-                                                     }];
-        const char *utf8 = [records componentsJoinedByString:@"\x1e"].UTF8String;
-        copy = utf8 != NULL ? strdup(utf8) : NULL;
-    }
-#endif
-    return copy != NULL ? copy : "";
-}
-
-#if SALAM_HOST_BLUETOOTH
-@interface SalamBluetooth : NSObject <CBCentralManagerDelegate>
-@end
-
-static CBCentralManager *g_central;
-static SalamBluetooth *g_bt;
-static NSMutableArray<NSString *> *g_bt_ids;
-static NSMutableDictionary<NSString *, NSString *> *g_bt_records;
-static int g_bt_scanning;
-static int g_bt_wanted;
-static int g_bt_round;
-static void ble_radio_changed(void);
-
-static void bt_end(void)
-{
-    if (g_bt_scanning && g_central.state == CBManagerStatePoweredOn) {
-        [g_central stopScan];
-    }
-    g_bt_scanning = 0;
-    g_bt_wanted = 0;
-    g_bt_round++;
-    salam_host_post(SALAM_EV_DEVICE, 7, 0, 0, 0, 0, NULL);
-}
-
-static void bt_begin(void)
-{
-    int round = ++g_bt_round;
-    g_bt_scanning = 1;
-    [g_central scanForPeripheralsWithServices:nil options:nil];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(g_bt_wanted * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (round == g_bt_round) {
-            bt_end();
-        }
-    });
-}
-
-static void bt_open(void)
-{
-    if (g_central == nil) {
-        g_bt = [SalamBluetooth new];
-        g_bt_ids = [NSMutableArray new];
-        g_bt_records = [NSMutableDictionary new];
-        g_central = [[CBCentralManager alloc] initWithDelegate:g_bt queue:dispatch_get_main_queue()];
-    }
-}
-
-@implementation SalamBluetooth
-
-- (void)centralManagerDidUpdateState:(CBCentralManager *)central
-{
-    if (central.state == CBManagerStatePoweredOn) {
-        if (g_bt_wanted > 0 && !g_bt_scanning) {
-            bt_begin();
-        }
-    } else if (central.state != CBManagerStateUnknown && central.state != CBManagerStateResetting && (g_bt_wanted > 0 || g_bt_scanning)) {
-        bt_end();
-    }
-    ble_radio_changed();
-    salam_host_post(SALAM_EV_DEVICE, 1, 0, 0, 0, 0, NULL);
-}
-
-- (void)centralManager:(CBCentralManager *)central didDiscoverPeripheral:(CBPeripheral *)peripheral advertisementData:(NSDictionary<NSString *, id> *)advertisement RSSI:(NSNumber *)rssi
-{
-    NSString *key = peripheral.identifier.UUIDString;
-    NSString *name = advertisement[CBAdvertisementDataLocalNameKey];
-    if (name == nil) {
-        name = peripheral.name != nil ? peripheral.name : @"";
-    }
-    name = [[name stringByReplacingOccurrencesOfString:@"\x1e" withString:@" "] stringByReplacingOccurrencesOfString:@"\x1f" withString:@" "];
-    if (g_bt_records[key] == nil) {
-        if (g_bt_ids.count >= 200) {
-            return;
-        }
-        [g_bt_ids addObject:key];
-    }
-    int signal = rssi.intValue == 127 ? 0 : rssi.intValue;
-    g_bt_records[key] = [NSString stringWithFormat:@"%@\x1f%@\x1f%d\x1f" "0", key, name, signal];
-    salam_host_post(SALAM_EV_DEVICE, 7, 0, 0, 0, 0, NULL);
-}
-
-@end
-
-static int bt_auth_state(void)
-{
-    if (@available(iOS 13.1, *)) {
-        switch (CBManager.authorization) {
-        case CBManagerAuthorizationNotDetermined:
-            return 0;
-        case CBManagerAuthorizationAllowedAlways:
-            return 1;
-        default:
-            return 2;
-        }
-    }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    switch (CBPeripheralManager.authorizationStatus) {
-    case CBPeripheralManagerAuthorizationStatusDenied:
-    case CBPeripheralManagerAuthorizationStatusRestricted:
-        return 2;
-    case CBPeripheralManagerAuthorizationStatusNotDetermined:
-        if (@available(iOS 13.0, *)) {
-            return 0;
-        }
-        return 1;
-    default:
-        return 1;
-    }
-#pragma clang diagnostic pop
-}
-#endif
-
-int salam_host_bt_state(void)
-{
-    __block int r = 0;
-#if SALAM_HOST_BLUETOOTH
-    run_main_sync(^{
-        if (bt_auth_state() != 1) {
-            return;
-        }
-        bt_open();
-        switch (g_central.state) {
-        case CBManagerStateUnsupported:
-            r = 1;
-            break;
-        case CBManagerStatePoweredOff:
-            r = 2;
-            break;
-        case CBManagerStatePoweredOn:
-            r = 3;
-            break;
-        default:
-            break;
-        }
-    });
-#endif
-    return r;
-}
-
-int salam_host_bt_scan(int seconds)
-{
-    __block int r = 0;
-#if SALAM_HOST_BLUETOOTH
-    run_main_sync(^{
-        if (bt_auth_state() == 2) {
-            return;
-        }
-        bt_open();
-        if (g_bt_scanning) {
-            bt_end();
-        }
-        [g_bt_ids removeAllObjects];
-        [g_bt_records removeAllObjects];
-        g_bt_wanted = seconds;
-        if (g_central.state == CBManagerStatePoweredOn) {
-            bt_begin();
-            r = 1;
-        } else if (g_central.state == CBManagerStateUnknown || g_central.state == CBManagerStateResetting) {
-            r = 1;
-        } else {
-            g_bt_wanted = 0;
-        }
-    });
-#else
-    (void)seconds;
-#endif
-    return r;
-}
-
-int salam_host_bt_stop(void)
-{
-    __block int r = 0;
-#if SALAM_HOST_BLUETOOTH
-    run_main_sync(^{
-        if (g_bt_scanning || g_bt_wanted > 0) {
-            bt_end();
-            r = 1;
-        }
-    });
-#endif
-    return r;
-}
-
-int salam_host_bt_scanning(void)
-{
-    __block int r = 0;
-#if SALAM_HOST_BLUETOOTH
-    run_main_sync(^{
-        r = g_bt_scanning || g_bt_wanted > 0 ? 1 : 0;
-    });
-#endif
-    return r;
-}
-
-const char *salam_host_bt_devices(void)
-{
-    static char *copy;
-    free(copy);
-    copy = NULL;
-#if SALAM_HOST_BLUETOOTH
-    run_main_sync(^{
-        NSMutableArray<NSString *> *records = [NSMutableArray new];
-        for (NSString *key in g_bt_ids) {
-            [records addObject:g_bt_records[key]];
-        }
-        const char *utf8 = [records componentsJoinedByString:@"\x1e"].UTF8String;
-        copy = utf8 != NULL ? strdup(utf8) : NULL;
-    });
-#endif
-    return copy != NULL ? copy : "";
-}
-
 static int av_state(AVMediaType t)
 {
     switch ([AVCaptureDevice authorizationStatusForMediaType:t]) {
@@ -1792,17 +1605,13 @@ int salam_host_perm_state(const char *name)
     if (strcmp(name, "notifications") == 0) {
         return notification_state();
     }
-#if SALAM_HOST_CONTACTS
+    int s = -1;
     if (strcmp(name, "contacts") == 0) {
-        return contacts_state();
+        s = salam_ios_contacts_perm(0);
+    } else if (strcmp(name, "bluetooth") == 0) {
+        s = salam_ios_bluetooth_perm(0);
     }
-#endif
-#if SALAM_HOST_BLUETOOTH
-    if (strcmp(name, "bluetooth") == 0) {
-        return bt_auth_state();
-    }
-#endif
-    return 2;
+    return s >= 0 ? s : 2;
 }
 
 int salam_host_perm_request(const char *name)
@@ -1811,12 +1620,9 @@ int salam_host_perm_request(const char *name)
         return 0;
     }
     int known = strcmp(name, "camera") == 0 || strcmp(name, "microphone") == 0 || strcmp(name, "location") == 0 || strcmp(name, "notifications") == 0;
-#if SALAM_HOST_CONTACTS
-    known = known || strcmp(name, "contacts") == 0;
-#endif
-#if SALAM_HOST_BLUETOOTH
-    known = known || strcmp(name, "bluetooth") == 0;
-#endif
+    int contacts = strcmp(name, "contacts") == 0;
+    int bluetooth = strcmp(name, "bluetooth") == 0;
+    known = known || (contacts && salam_ios_contacts_perm(0) >= 0) || (bluetooth && salam_ios_bluetooth_perm(0) >= 0);
     if (!known) {
         return 0;
     }
@@ -1824,23 +1630,14 @@ int salam_host_perm_request(const char *name)
         salam_host_post(SALAM_EV_DEVICE, 1, 0, 0, 0, 0, NULL);
         return 1;
     }
-#if SALAM_HOST_CONTACTS
-    if (strcmp(name, "contacts") == 0) {
-        [[CNContactStore new] requestAccessForEntityType:CNEntityTypeContacts
-                                       completionHandler:^(BOOL granted, NSError *err) {
-                                           salam_host_post(SALAM_EV_DEVICE, 1, 0, 0, 0, 0, NULL);
-                                       }];
+    if (contacts) {
+        salam_ios_contacts_perm(1);
         return 1;
     }
-#endif
-#if SALAM_HOST_BLUETOOTH
-    if (strcmp(name, "bluetooth") == 0) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            bt_open();
-        });
+    if (bluetooth) {
+        salam_ios_bluetooth_perm(1);
         return 1;
     }
-#endif
     if (strcmp(name, "camera") == 0 || strcmp(name, "microphone") == 0) {
         AVMediaType t = strcmp(name, "camera") == 0 ? AVMediaTypeVideo : AVMediaTypeAudio;
         [AVCaptureDevice requestAccessForMediaType:t completionHandler:^(BOOL granted) {

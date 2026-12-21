@@ -2,7 +2,7 @@
 title: Tables
 part: Web pages
 summary: Tables for data: caption, header, body and footer sections, heading cells with scope, spanning cells, column groups, and how to style and scroll a table
-seo_title: HTML tables in Salam: rows, headings, spans and column groups | Lesson 28
+seo_title: HTML tables in Salam: rows, headings, spans and column groups | Salam course
 description: Building data tables in Salam's page language: table, caption, header, main and footer sections, rows and cells, heading cells with scope and abbr, colspan, rowspan and the headers attribute, column groups, border collapse, zebra stripes, sticky headings and scrolling on small screens.
 keywords:
 lead: A table is the right element when your data has rows and columns: prices, timetables, scores. This lesson shows how to build one that screen readers can follow, how to join cells, how to style whole columns, and how to keep a wide table usable on a small screen.

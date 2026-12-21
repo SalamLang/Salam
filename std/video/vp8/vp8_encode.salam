@@ -1,0 +1,536 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package vp8
+
+import compress
+import math
+
+struct _Vp8Enc:
+    pub st: _Vp8State = _Vp8State {}
+    pub src: u8* = null
+    pub lv: int* = null
+    pub costs: int* = null
+    pub sub: u8* = null
+    pub color: u8* = null
+    pub bare: u8* = null
+    pub dry: _Vp8Bw = _Vp8Bw { dry = true }
+    pub stats: _Vp8Bw = _Vp8Bw { dry = true, stats = true }
+    pub head: _Vp8Bw = _Vp8Bw {}
+    pub body: _Vp8Bw = _Vp8Bw {}
+    pub out: compress.ByteBuf = compress.ByteBuf {}
+    pub q: int = 0
+    pub keep: int = 16
+    pub keep2: int = 16
+    pub quiet: int = 0
+    pub found: int = 0
+    pub found_mv: int = 0
+    pub any4: bool = false
+    pub changed: bool = false
+    pub p_skip: int = 128
+    pub p_intra: int = 128
+    pub want_key: bool = true
+    pub fixed: int = 0
+    pub bitrate: int = 0
+    pub rate: int = 30
+    pub cap: int = 0
+    pub debt: f64 = 0.0
+    pub usual: f64 = 0.0
+    pub key_weight: f64 = 0.0
+    pub step: f64 = 0.0
+    pub calm: int* = null
+    pub fine: int* = null
+    pub refresh: bool = false
+    pub sharp: bool = false
+    pub sharp_n: int = 0
+    pub sharp_q: int = 0
+    pub sharp_step: int = 0
+    pub sharp_level: int = 0
+    pub sharp_bits: int = 0
+    pub p_sharp: int = 128
+    pub spent: int = 0
+    pub busy: int = 0
+    pub gap: int = 0
+    pub proved: int = 0
+    pub turn: int = 0
+    pub next: int = 0
+    pub lean: int = 0
+end
+
+@en "EncoderSettings"
+@fa "تنظیمات‌کدگذار"
+pub struct EncoderSettings:
+    @en "width"
+    @fa "پهنا"
+    pub width: int = 0
+    @en "height"
+    @fa "بلندی"
+    pub height: int = 0
+    @en "frame_rate"
+    @fa "نرخ قاب"
+    pub frame_rate: int = 30
+    @en "bitrate"
+    @fa "نرخ بیت"
+    pub bitrate: int = 0
+    @en "quality"
+    @fa "کیفیت"
+    pub quality: int = 75
+    @en "max_frame"
+    @fa "بیشینه بایت قاب"
+    pub max_frame: int = 0
+end
+
+@en "Packet"
+@fa "بسته"
+pub struct Packet:
+    @en "data"
+    @fa "داده"
+    pub data: u8* = null
+    @en "size"
+    @fa "اندازه"
+    pub size: int = 0
+    @en "key"
+    @fa "کلیدی"
+    pub key: bool = false
+    @en "quantizer"
+    @fa "گام چندی"
+    pub quantizer: int = 0
+end
+
+@en "Encoder"
+@fa "کدگذار"
+pub struct Encoder:
+    @en "state"
+    @fa "وضعیت"
+    pub state: _Vp8Enc = _Vp8Enc {}
+    @en "Ready"
+    @fa "آماده است"
+    pub func Ready(): bool:
+        ret this.state.src != null
+    end
+    @en "Encode"
+    @fa "کدگذاری"
+    pub func Encode(pixels: u8*, stride: int, ok &: bool): Packet:
+        row := _vp8_even(this.state.st.width)
+        ok = this.state.src != null and pixels != null and stride >= row
+        ok = ok and _vp8e_frame(this.state, pixels, stride)
+        if not ok:
+            ret Packet {}
+        end
+        ret Packet {
+            data = this.state.out.data as u8*,
+            size = this.state.out.len,
+            key = this.state.st.key,
+            quantizer = this.state.q
+        }
+    end
+    @en "RequestKeyFrame"
+    @fa "درخواست قاب کلیدی"
+    pub func RequestKeyFrame():
+        this.state.want_key = true
+    end
+    @en "SetBitrate"
+    @fa "تنظیم نرخ بیت"
+    pub func SetBitrate(bitrate: int): bool:
+        if bitrate < 1 or this.state.bitrate == 0:
+            ret false
+        end
+        this.state.bitrate = bitrate
+        ret true
+    end
+    @en "SetFrameRate"
+    @fa "تنظیم نرخ قاب"
+    pub func SetFrameRate(frame_rate: int): bool:
+        if frame_rate < 1 or frame_rate > 240:
+            ret false
+        end
+        this.state.rate = frame_rate
+        ret true
+    end
+    @en "SetMaxFrame"
+    @fa "تنظیم بیشینه بایت قاب"
+    pub func SetMaxFrame(bytes: int): bool:
+        if bytes != 0 and bytes < this.MinMaxFrame():
+            ret false
+        end
+        this.state.cap = bytes
+        ret true
+    end
+    @en "MinMaxFrame"
+    @fa "کمترین بیشینه بایت قاب"
+    pub func MinMaxFrame(): int:
+        ret _vp8e_least(this.state)
+    end
+    @en "Reset"
+    @fa "بازنشانی"
+    pub func Reset():
+        this.state.st.started = false
+        this.state.want_key = true
+        this.state.debt = 0.0
+        this.state.usual = 0.0
+        this.state.step = 0.0
+        this.state.key_weight = 0.0
+    end
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        _vp8e_free(this.state)
+    end
+end
+
+func _vp8e_free(e &: _Vp8Enc):
+    _vp8_free(e.st)
+    _vp8_drop(e.src as void*)
+    _vp8_drop(e.lv as void*)
+    _vp8_drop(e.costs as void*)
+    _vp8_drop(e.sub as void*)
+    _vp8_drop(e.color as void*)
+    _vp8_drop(e.bare as void*)
+    _vp8_drop(e.calm as void*)
+    _vp8_drop(e.fine as void*)
+    e.src = null
+    e.lv = null
+    e.costs = null
+    e.sub = null
+    e.color = null
+    e.bare = null
+    e.calm = null
+    e.fine = null
+    compress.BufFree(e.head.buf)
+    compress.BufFree(e.body.buf)
+    compress.BufFree(e.out)
+    e.dry.probs.Free()
+    e.stats.ones.Free()
+    e.stats.seen.Free()
+    e.head.probs.Free()
+    e.body.probs.Free()
+end
+
+func _vp8e_setup(e &: _Vp8Enc, width: int, height: int): bool:
+    if not _vp8_state(e.st, false, width, height) or not _vp8_resize(e.st, width, height):
+        _vp8e_free(e)
+        ret false
+    end
+    blocks := e.st.mbw * e.st.mbh
+    e.src = _vp8_bytes(e.st.size)
+    e.lv = _vp8_ints(blocks * 400)
+    e.costs = _vp8_ints(4096)
+    e.sub = _vp8_bytes(blocks * 16)
+    e.color = _vp8_bytes(blocks)
+    e.bare = _vp8_bytes(blocks)
+    e.calm = _vp8_ints(blocks)
+    e.fine = _vp8_ints(blocks)
+    if e.src == null or e.lv == null or e.costs == null or e.sub == null or e.color == null or
+        e.bare == null or e.calm == null or e.fine == null:
+        _vp8e_free(e)
+        ret false
+    end
+    repeat _VP8E_PROBS in i:
+        e.dry.probs.Push(i < 1056 ? _VP8_PROBA0[i] : _VP8_MV_PROB[i - 1056])
+        e.stats.ones.Push(0)
+        e.stats.seen.Push(0)
+        e.head.probs.Push(0)
+        e.body.probs.Push(0)
+    end
+    e.head.buf = compress.NewByteBuf()
+    e.body.buf = compress.NewByteBuf()
+    e.out = compress.NewByteBuf()
+    e.st.six = true
+    ret true
+end
+
+func _vp8e_load(e &: _Vp8Enc, pixels: u8*, stride: int):
+    w := e.st.width
+    h := e.st.height
+    repeat e.st.mbh * 16 in y:
+        from := _vp8_at(pixels, _vp8_clamp(y, h - 1) * stride)
+        row := _vp8_at(e.src, e.st.yat + y * e.st.ys)
+        repeat w in x:
+            row[x] = from[x]
+        end
+        repeat e.st.mbw * 16 - w in x:
+            row[w + x] = row[w - 1]
+        end
+    end
+    cw := (w + 1) >> 1
+    ch := (h + 1) >> 1
+    repeat e.st.mbh * 8 in y:
+        from := _vp8_at(pixels, (h + _vp8_clamp(y, ch - 1)) * stride)
+        u := _vp8_at(e.src, e.st.uat + y * e.st.cs)
+        v := _vp8_at(e.src, e.st.vat + y * e.st.cs)
+        repeat e.st.mbw * 8 in x:
+            i := (x < cw ? x : cw - 1) * 2
+            u[x] = from[i]
+            v[x] = from[i + 1]
+        end
+    end
+end
+
+func _vp8e_least(e &: _Vp8Enc): int:
+    ret 200 + ((e.st.mbw * e.st.mbh + 1) >> 1)
+end
+
+func _vp8e_cap(e &: _Vp8Enc): int:
+    if e.cap > 0:
+        ret e.cap
+    end
+    if e.bitrate == 0:
+        ret _VP8_MOST_BYTES
+    end
+    share := ((e.bitrate as i64) * (3 as i64) / (80 as i64)) as int
+    ret _vp8_sclip(_vp8_imax(share, _vp8e_least(e)), 0, _VP8_MOST_BYTES)
+end
+
+func _vp8e_gentle(v: f64, low: f64, high: f64): f64:
+    ret v < low ? low : (v > high ? high : v)
+end
+
+func _vp8e_index(step: f64): int:
+    mut q := 4
+    until q < 127 and (_VP8_AC[q] as f64) < step:
+        q++
+    end
+    ret q
+end
+
+func _vp8e_budget(e &: _Vp8Enc): f64:
+    share := (e.bitrate as f64) / (e.rate as f64)
+    cap := (_vp8e_cap(e) as f64) * 8.0
+    mut want := cap * 0.8
+    if not e.st.key:
+        want = share * 0.95 - e.debt * 2.0 / (e.rate as f64)
+        want = want < share * 0.3 ? share * 0.3 : (want > share * 2.0 ? share * 2.0 : want)
+    end
+    ret want > cap * 0.8 ? cap * 0.8 : want
+end
+
+func _vp8e_pick(e &: _Vp8Enc): int:
+    if e.bitrate == 0:
+        ret e.fixed
+    end
+    if e.st.key:
+        ret e.key_weight > 0.0 ? _vp8e_index(e.key_weight / _vp8e_budget(e)) : 60
+    end
+    ret _vp8e_index(e.step)
+end
+
+func _vp8e_lean(e &: _Vp8Enc):
+    keeps := [16, 6, 2, 1, 1, 0]
+    seconds := [16, 16, 16, 6, 1, 0]
+    e.keep = keeps[e.lean]
+    e.keep2 = seconds[e.lean]
+end
+
+func _vp8e_plan(e &: _Vp8Enc):
+    step := _VP8_AC[e.q]
+    if e.turn == 0 or e.sharp_step == 0:
+        mut most := 0
+        repeat e.st.mbw * e.st.mbh in k:
+            if e.calm[k] > 0:
+                most = _vp8_imax(most, e.fine[k])
+            end
+        end
+        e.sharp_step = _vp8_imax(most / 4, 8)
+    end
+    e.sharp_q = _vp8e_index((e.sharp_step < step ? e.sharp_step : step) as f64)
+    share := (e.bitrate as f64) / (e.rate as f64)
+    mut room := share - e.usual - e.debt * 2.0 / (e.rate as f64)
+    room = _vp8e_gentle(room, share * 0.05, share * 1.5)
+    cap := (_vp8e_cap(e) as f64) * 4.0
+    e.sharp_bits = (room < cap ? room : cap) as int
+end
+
+func _vp8e_settle(e &: _Vp8Enc):
+    step := _VP8_AC[e.q]
+    repeat e.st.mbh in my:
+        repeat e.st.mbw in mx:
+            k := my * e.st.mbw + mx
+            at := (my + 1) * e.st.cols + mx + 1
+            if e.st.modes[at] as int != _VP8_ZERO:
+                e.fine[k] = step
+            else e.st.segs[at] as int == 1:
+                e.fine[k] = _VP8_AC[e.sharp_q]
+            else e.bare[k] as int == 0 and step < e.fine[k]:
+                e.fine[k] = step
+            end
+        end
+    end
+    if e.st.key:
+        e.turn = 0
+        e.sharp_step = 0
+    else e.refresh:
+        e.turn = e.sharp_n > 0 and e.spent >= e.sharp_bits ? e.next : 0
+    end
+end
+
+func _vp8e_run(e &: _Vp8Enc):
+    e.quiet = _VP8_AC[e.q] * 2
+    _vp8e_lean(e)
+    e.refresh = e.bitrate > 0 and not e.st.key and e.lean == 0
+    if e.refresh:
+        _vp8e_plan(e)
+    end
+    repeat 2 in s:
+        q := s == 0 ? e.q : e.sharp_q
+        ac := _VP8_AC[q]
+        dq := s * 6
+        e.st.dq[dq] = _VP8_DC[q]
+        e.st.dq[dq + 1] = ac
+        e.st.dq[dq + 2] = _VP8_DC[q] * 2
+        e.st.dq[dq + 3] = _vp8_imax((ac * 101581) >> 16, 8)
+        e.st.dq[dq + 4] = _VP8_DC[_vp8_clamp(q, 117)]
+        e.st.dq[dq + 5] = ac
+        level := _vp8_clamp(ac * 3 / 8, 63)
+        repeat 16 in i:
+            e.st.levels[s * 16 + i] = level
+        end
+        if s == 0:
+            e.st.level = level
+        else:
+            e.sharp_level = level
+        end
+    end
+    _vp8e_pass(e)
+    if not e.changed:
+        e.st.level = 0
+    end
+end
+
+func _vp8e_learn(e &: _Vp8Enc):
+    all := (e.out.len as f64) * 8.0
+    step := _VP8_AC[e.q] as f64
+    if e.st.key:
+        e.key_weight = all * step
+        e.step = step
+        e.usual = 0.0
+        ret
+    end
+    want := _vp8e_budget(e)
+    bits := _vp8e_gentle(all - (e.spent as f64), 0.0, all)
+    e.usual = e.usual <= 0.0 ? (bits + want) * 0.5 : e.usual * 0.7 + bits * 0.3
+    if e.busy * 50 < e.st.mbw * e.st.mbh and e.usual < want:
+        ret
+    end
+    ratio := e.usual / want
+    e.step = step * _vp8e_gentle(math.Sqrt(ratio), 0.93, 1.2)
+    e.step = _vp8e_gentle(e.step, 8.0, 284.0)
+end
+
+func _vp8e_limit(e &: _Vp8Enc): int:
+    cap := _vp8e_cap(e)
+    if e.bitrate == 0 or e.st.key or e.debt < (e.bitrate as f64) * 0.3:
+        ret cap
+    end
+    tight := _vp8_imax((_vp8e_budget(e) * 0.25) as int, _vp8e_least(e))
+    ret tight < cap ? tight : cap
+end
+
+func _vp8e_again(e &: _Vp8Enc, good: bool, turn: int): bool:
+    size := e.out.len
+    cap := _vp8e_limit(e)
+    bits := (size as f64) * 8.0
+    if not good or size > cap:
+        if e.q < 127:
+            mut q := _vp8e_index(
+                (_VP8_AC[e.q] as f64) * bits / ((cap as f64) * 6.4)
+            )
+            q = turn > 1 or not good ? 127 : _vp8_imax(q, e.q + 8)
+            e.q = _vp8_clamp(q, 127)
+        else:
+            e.lean += size > cap * 2 and e.lean < 4 ? 2 : 1
+        end
+        ret e.lean < 6
+    end
+    if e.bitrate == 0 or turn > 0:
+        ret false
+    end
+    want := _vp8e_budget(e)
+    over := bits > want * (e.st.key ? 1.5 : 2.5) and e.q < 127
+    under := e.st.key and bits < want * 0.5 and e.q > 4
+    if not over and not under:
+        ret false
+    end
+    q := _vp8e_index((_VP8_AC[e.q] as f64) * bits / want)
+    if q == e.q:
+        ret false
+    end
+    e.q = q
+    ret true
+end
+
+func _vp8e_frame(e &: _Vp8Enc, pixels: u8*, stride: int): bool:
+    _vp8e_load(e, pixels, stride)
+    e.st.key = e.want_key or not e.st.started
+    fresh := e.st.started ? _vp8_free_slot(e.st) : 0
+    e.st.frame = _vp8_buffer(e.st, fresh)
+    if not e.st.key:
+        _vp8e_mv_costs(e)
+    end
+    e.q = _vp8e_pick(e)
+    e.lean = e.q == 127 and e.lean > 0 ? e.lean - 1 : 0
+    mut turn := 0
+    until true:
+        _vp8e_run(e)
+        good := _vp8e_write(e)
+        if not _vp8e_again(e, good, turn):
+            break
+        end
+        turn++
+    end
+    if e.lean > 5:
+        ret false
+    end
+    if e.st.level > 0:
+        _vp8_filter_frame(e.st)
+    end
+    if e.st.key:
+        e.st.golden = fresh
+        e.st.alt = fresh
+    end
+    e.st.last = fresh
+    e.st.started = true
+    e.want_key = false
+    _vp8e_settle(e)
+    repeat _VP8E_PROBS in i:
+        e.dry.probs.Set(i, e.head.probs.Get(i))
+    end
+    if e.bitrate > 0:
+        _vp8e_learn(e)
+        share := (e.bitrate as f64) / (e.rate as f64)
+        e.debt += (e.out.len as f64) * 8.0 - share
+        most := e.bitrate as f64
+        e.debt = e.debt > most ? most : (e.debt < share * -4.0 ? share * -4.0 : e.debt)
+    end
+    ret true
+end
+
+@en "NewEncoder"
+@fa "کدگذار نو"
+pub func NewEncoder(settings: EncoderSettings): Encoder:
+    mut e := Encoder {}
+    if settings.width < 1 or settings.height < 1 or settings.width > MaxSize or
+        settings.height > MaxSize or settings.bitrate < 0 or settings.frame_rate < 1 or
+        settings.frame_rate > 240 or settings.max_frame < 0:
+        ret e
+    end
+    if not _vp8e_setup(e.state, settings.width, settings.height):
+        ret e
+    end
+    e.state.bitrate = settings.bitrate
+    e.state.rate = settings.frame_rate
+    e.state.fixed = _vp8_quality_q(settings.quality)
+    if not e.SetMaxFrame(settings.max_frame):
+        e.Free()
+    end
+    ret e
+end

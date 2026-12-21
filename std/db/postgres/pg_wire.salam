@@ -305,6 +305,12 @@ if not SALAM_DB_MOCK:
             ret
         end
         r := res as _PgResult*
+        if r[0].cmd_tuples.Len() > 0:
+            mem.Free(r[0].cmd_tuples as void*)
+        end
+        if r[0].cmd_status.Len() > 0:
+            mem.Free(r[0].cmd_status as void*)
+        end
         _pq_free_strs(r[0].names)
         _pq_free_strs(r[0].values)
         r[0].types.Free()
@@ -848,6 +854,13 @@ if not SALAM_DB_MOCK:
         mem.Free(conn)
     end
 
+    func _pq_set_timeout(conn: void*, ms: int):
+        c := conn as _PgConn*
+        if c[0].ok and c[0].fd >= 0:
+            rawsock.SetTimeout(rawsock.FromFd(c[0].fd), ms)
+        end
+    end
+
     func _pq_reset(conn: void*):
         c := conn as _PgConn*
         _pg_close_socket(c)
@@ -890,6 +903,10 @@ if not SALAM_DB_MOCK:
             r[0].err = c[0].err
             ret r as void*
         end
+        ret _pq_collect(c)
+    end
+
+    func _pq_collect(c: _PgConn*): void*:
         mut cur := null as _PgResult*
         mut failed := null as _PgResult*
         until true:
@@ -947,6 +964,12 @@ if not SALAM_DB_MOCK:
                     _pq_clear(cur as void*)
                     cur = _pq_result_new(PGRES_COMMAND_OK)
                 end
+                if cur[0].cmd_tuples.Len() > 0:
+                    mem.Free(cur[0].cmd_tuples as void*)
+                end
+                if cur[0].cmd_status.Len() > 0:
+                    mem.Free(cur[0].cmd_status as void*)
+                end
                 cur[0].cmd_tuples = _tag_count(tag)
                 cur[0].cmd_status = tag
             else  kind == 73:
@@ -973,6 +996,68 @@ if not SALAM_DB_MOCK:
             cur = _pq_result_new(PGRES_EMPTY_QUERY)
         end
         ret cur as void*
+    end
+
+    func _out_i16(o &: _PgOut, v: int):
+        _out_byte(o, (v / 256) % 256)
+        _out_byte(o, v % 256)
+    end
+
+    func _pq_exec_params(conn: void*, sql: str, values: Vector<str>, nulls: Vector<bool>): void*:
+        c := conn as _PgConn*
+        if not c[0].ok:
+            r := _pq_result_new(_PG_FATAL_ERROR)
+            r[0].err = c[0].err
+            ret r as void*
+        end
+        n := values.Len()
+        if n > 65535:
+            r := _pq_result_new(_PG_FATAL_ERROR)
+            r[0].err = "ERROR:  too many parameters\n"
+            ret r as void*
+        end
+        c[0].err = ""
+        mut o := _out_new()
+        defer mem.Free(o.p)
+        mut at := _out_begin(o, 80)
+        _out_cstr(o, "")
+        _out_cstr(o, sql)
+        _out_i16(o, 0)
+        _out_end(o, at)
+        at = _out_begin(o, 66)
+        _out_cstr(o, "")
+        _out_cstr(o, "")
+        _out_i16(o, 0)
+        _out_i16(o, n)
+        mut i := 0
+        until i < n:
+            if nulls.Get(i):
+                _out_i32(o, -1 as i64 + 4294967296)
+            else:
+                v := values.Get(i)
+                _out_i32(o, v.Len() as i64)
+                _out_str(o, v)
+            end
+            i++
+        end
+        _out_i16(o, 0)
+        _out_end(o, at)
+        at = _out_begin(o, 68)
+        _out_byte(o, 80)
+        _out_cstr(o, "")
+        _out_end(o, at)
+        at = _out_begin(o, 69)
+        _out_cstr(o, "")
+        _out_i32(o, 0)
+        _out_end(o, at)
+        at = _out_begin(o, 83)
+        _out_end(o, at)
+        if not _pg_send(c, o):
+            r := _pq_result_new(_PG_FATAL_ERROR)
+            r[0].err = c[0].err
+            ret r as void*
+        end
+        ret _pq_collect(c)
     end
 
     func _pq_result_status(res: void*): int:

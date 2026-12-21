@@ -23,6 +23,8 @@ import str
 import conv
 import encoding
 import filepath
+import fs
+import crypto
 import os
 
 extern:
@@ -31,6 +33,8 @@ extern:
     func fseek(stream: void *, off: int, whence: int): int
     func ftell(stream: void *): int
     func fclose(stream: void *): int
+    func fwrite(ptr: void *, size: u64, nmemb: u64, stream: void *): u64
+    func remove(path: str): int
 end
 
 @en "SERVER_VERSION"
@@ -56,6 +60,16 @@ mut _keepalive_max_reqs := 100000
 mut _max_header_bytes := 65536
 
 mut _max_body_bytes := 67108864
+
+mut _spool_threshold := 0
+
+mut _spool_dir := ""
+
+mut _spool_seq := 0
+
+mut _rl_prefix := Vector {} as Vector<str>
+
+mut _rl_max := Vector {} as Vector<int>
 
 mut _srv_routers := Vector {} as Vector<router.Router>
 
@@ -96,6 +110,8 @@ struct _ReqCtx:
     pub query: str = ""
     pub body: str = ""
     pub body_len: int = 0
+    pub body_file: str = ""
+    pub part_files: int = 0
     pub resp_ct: str = ""
     pub resp_body: str = ""
     pub resp_len: int = -1
@@ -106,6 +122,7 @@ struct _ReqCtx:
     pub path_params: Vector<_KV> = Vector {}
     pub resp_hdrs: Vector<_KV> = Vector {}
     pub keep_alive: bool = true
+    pub peer: str = ""
     pub owned: Vector<i64> = Vector {}
     pub raw: str = ""
     pub hdr_pos: int = 0
@@ -139,6 +156,9 @@ pub struct Server:
     @en "access_log"
     @fa "گزارش‌دسترسی"
     pub access_log: bool = false
+    @en "drop_tokens"
+    @fa "حذف‌توکن"
+    pub drop_tokens: bool = false
 end
 
 func _srv_init():
@@ -158,7 +178,7 @@ func _srv_init():
     end
 end
 
-func _srv_claim(r: router.Router, hide: bool, log: bool): int:
+func _srv_claim(r: router.Router, hide: bool, drop: bool, log: bool): int:
     sync.Lock(_srv_mu)
     _srv_init()
     mut slot := _srv_count
@@ -173,11 +193,18 @@ func _srv_claim(r: router.Router, hide: bool, log: bool): int:
     _srv_routers.Set(slot, r)
     _srv_hide.Set(slot, hide)
     _srv_log.Set(slot, log)
-    shdr := _server_header(hide)
-    _srv_shdr.Set(slot, shdr)
-    _srv_hka.Set(slot, "\r\nConnection: keep-alive\r\nServer: ".Concat(shdr))
-    _srv_hcl.Set(slot, "\r\nConnection: close\r\nServer: ".Concat(shdr))
-    _srv_hxp.Set(slot, "\r\nX-Powered-By: ".Concat(shdr).Concat("\r\n"))
+    if drop:
+        _srv_shdr.Set(slot, "")
+        _srv_hka.Set(slot, "\r\nConnection: keep-alive")
+        _srv_hcl.Set(slot, "\r\nConnection: close")
+        _srv_hxp.Set(slot, "\r\n")
+    else:
+        shdr := _server_header(hide)
+        _srv_shdr.Set(slot, shdr)
+        _srv_hka.Set(slot, "\r\nConnection: keep-alive\r\nServer: ".Concat(shdr))
+        _srv_hcl.Set(slot, "\r\nConnection: close\r\nServer: ".Concat(shdr))
+        _srv_hxp.Set(slot, "\r\nX-Powered-By: ".Concat(shdr).Concat("\r\n"))
+    end
     sync.Unlock(_srv_mu)
     ret slot
 end
@@ -373,6 +400,8 @@ func salam_ctx_reset(h: i64):
     c.query = ""
     c.body = ""
     c.body_len = 0
+    c.body_file = ""
+    c.part_files = 0
     c.resp_ct = ""
     c.resp_body = ""
     c.resp_len = -1
@@ -400,12 +429,43 @@ func salam_ctx_fd(h: i64): i64:
     ret _rc(h).fd
 end
 
+// Reads a spooled request body into memory when a handler asks for it.
+func _body_load(h: i64, c: _ReqCtx *):
+    f := fopen(c.body_file, "rb")
+    if f == null: ret end
+    defer fclose(f)
+    n := c.body_len
+    buf := mem.Allocate((n + 1) as u64)
+    got := fread(buf, 1 as u64, n as u64, f) as int
+    (buf as i8 *)[got] = 0 as i8
+    c.body = _ctx_own(h, buf as str)
+end
+
+// Removes the spooled body and any part files made from it.
+func _spool_cleanup(c: _ReqCtx *):
+    if c.body_file.Len() == 0: ret end
+    remove(c.body_file)
+    mut i := 1
+    until i <= c.part_files:
+        pn := str.FromInt(i as i64)
+        pf := c.body_file + ".part" + pn
+        remove(pf)
+        mem.Free(pn as void *)
+        mem.Free(pf as void *)
+        i++
+    end
+    mem.Free(c.body_file as void *)
+    c.body_file = ""
+end
+
 func salam_ctx_get(h: i64, idx: int): str:
     c := _rc(h)
     if idx == 0: ret c.method
     else idx == 1: ret c.path
     else idx == 2: ret c.query
-    else idx == 3: ret c.body
+    else idx == 3:
+        if c.body_file.Len() > 0 and c.body.Len() == 0: _body_load(h, c) end
+        ret c.body
     else idx == 4: ret c.resp_ct
     else idx == 5: ret c.resp_body
     else:
@@ -926,8 +986,122 @@ func _bytes_slice(s: str, off: int, n: int): str:
     ret _str_of(((s as void *) as i64 + off) as void *, n)
 end
 
-func _body_too_large(head_len: int, cl: i64): bool:
-    ret cl > (_max_body_bytes as i64) or (head_len as i64) + cl >= (2147483647 as i64)
+func _body_limit_for(head: str): int:
+    if _rl_max.Len() == 0: ret _max_body_bytes end
+    sp1 := head.Find(" ")
+    if sp1 < 0: ret _max_body_bytes end
+    mut best := -1
+    mut best_len := -1
+    repeat _rl_max.Len() in i:
+        pre := _rl_prefix.Get(i)
+        if pre.Len() > best_len and _eq_at(head, sp1 + 1, pre):
+            best = _rl_max.Get(i)
+            best_len = pre.Len()
+        end
+    end
+    if best_len < 0: ret _max_body_bytes end
+    ret best
+end
+
+func _body_too_large(head_len: int, cl: i64, limit: int): bool:
+    ret cl > (limit as i64) or (head_len as i64) + cl >= (2147483647 as i64)
+end
+
+func _spool_name(): str:
+    sync.Lock(_srv_mu)
+    _spool_seq++
+    seq := _spool_seq
+    sync.Unlock(_srv_mu)
+    mut dir := _spool_dir
+    mut own := false
+    if dir.Len() == 0:
+        dir = os.TempDir()
+        own = true
+    end
+    sn := str.FromInt(seq as i64)
+    pid := str.FromInt(os.Pid() as i64)
+    rnd := crypto.RandomHex(8)
+    r := filepath.Join(dir, "salam-spool-" + pid + "-" + sn + "-" + rnd)
+    mem.Free(rnd as void *)
+    mem.Free(sn as void *)
+    mem.Free(pid as void *)
+    if own: mem.Free(dir as void *) end
+    ret r
+end
+
+// Creates a spool file that did not exist before and that only this user can
+// read; the name is random, so a planted link or file makes this fail.
+func _spool_create(path: str): void *:
+    if SALAM_OS_WINDOWS:
+        ret fopen(path, "wb")
+    end
+    f := fopen(path, "wbx")
+    if f == null: ret null end
+    if fs.Chmod(path, 384) != 0:
+        fclose(f)
+        remove(path)
+        ret null
+    end
+    ret f
+end
+
+// Reads the head plus a body of cl bytes into a temporary file. buf holds
+// blen bytes already received (head and the start of the body). Returns the
+// head alone; path is the spool file, or empty when it could not be made.
+func _spool_read(
+    fd: i64,
+    scratch: void *,
+    buf: str,
+    blen: int,
+    head_len: int,
+    cl: int,
+    pending &: str,
+    pending_len &: int,
+    req_len &: int,
+    spool &: str
+): str:
+    path := _spool_name()
+    f := _spool_create(path)
+    if f == null:
+        mem.Free(path as void *)
+        mem.Free(buf as void *)
+        ret ""
+    end
+    have := blen - head_len
+    mut first := have
+    if first > cl: first = cl end
+    mut ok := true
+    if first > 0:
+        ok = fwrite(((buf as void *) as i64 + head_len) as void *, 1 as u64, first as u64, f) == (first as u64)
+    end
+    mut written := first
+    until written < cl and ok:
+        mut want := cl - written
+        if want > _RD_CHUNK: want = _RD_CHUNK end
+        got := _io_recv(fd, scratch, want)
+        if got <= 0:
+            ok = false
+        else:
+            ok = fwrite(scratch, 1 as u64, got as u64, f) == (got as u64)
+            written += got
+        end
+    end
+    closed := fclose(f)
+    if not ok or closed != 0:
+        remove(path)
+        mem.Free(path as void *)
+        mem.Free(buf as void *)
+        ret ""
+    end
+    if have > cl:
+        pending = _bytes_slice(buf, head_len + cl, have - cl)
+        pending_len = have - cl
+    end
+    head := _bytes_slice(buf, 0, head_len)
+    mem.Free(buf as void *)
+    req_len = head_len
+    spool = path
+    ret head
 end
 
 // Reads one request. Lengths are tracked explicitly (req_len, pending_len)
@@ -939,7 +1113,8 @@ func _read_request(
     pending_len &: int,
     req_len &: int,
     owned &: bool,
-    oversize &: int
+    oversize &: int,
+    spool &: str
 ): str:
     owned = false
     req_len = 0
@@ -960,17 +1135,20 @@ func _read_request(
             vend := one.Find(" ")
             if vend > 0:
                 cl := _content_length(one, head_len)
-                if _body_too_large(head_len, cl):
+                if _body_too_large(head_len, cl, _body_limit_for(one)):
                     oversize = 413
                     ret ""
                 end
                 need = head_len + (cl as int)
+                if _spool_threshold > 0 and cl > (_spool_threshold as i64):
+                    need = -1
+                end
             end
             if need == got:
                 req_len = got
                 ret one
             end
-            if need < got:
+            if need >= 0 and need < got:
                 pending = _bytes_slice(one, need, got - need)
                 pending_len = got - need
                 owned = true
@@ -1016,10 +1194,16 @@ func _read_request(
     vend := buf.Find(" ")
     if vend > 0:
         cl := _content_length(buf, head_len)
-        if _body_too_large(head_len, cl):
+        if _body_too_large(head_len, cl, _body_limit_for(buf)):
             mem.Free(buf as void *)
             oversize = 413
             ret ""
+        end
+        if _spool_threshold > 0 and cl > (_spool_threshold as i64):
+            owned = true
+            ret _spool_read(
+                fd, scratch, buf, blen, head_len, cl as int, pending, pending_len, req_len, spool
+            )
         end
         need = head_len + (cl as int)
         if blen < need:
@@ -1144,13 +1328,16 @@ func _send_file(fd: i64, path: str, ct: str, server_hdr: str, keep: bool): int:
     str.BufAppend(hb, "\r\nContent-Type: ")
     str.BufAppend(hb, ct)
     if keep:
-        str.BufAppend(hb, "\r\nConnection: keep-alive\r\nServer: ")
+        str.BufAppend(hb, "\r\nConnection: keep-alive")
     else:
-        str.BufAppend(hb, "\r\nConnection: close\r\nServer: ")
+        str.BufAppend(hb, "\r\nConnection: close")
     end
-    str.BufAppend(hb, server_hdr)
-    str.BufAppend(hb, "\r\nX-Powered-By: ")
-    str.BufAppend(hb, server_hdr)
+    if server_hdr.Len() > 0:
+        str.BufAppend(hb, "\r\nServer: ")
+        str.BufAppend(hb, server_hdr)
+        str.BufAppend(hb, "\r\nX-Powered-By: ")
+        str.BufAppend(hb, server_hdr)
+    end
     str.BufAppend(hb, "\r\n\r\n")
     hdr := str.BufStr(hb)
     str.BufFree(hb)
@@ -1357,13 +1544,20 @@ func _spa_wanted(method: str, path: str, accept: str): bool:
     ret str.IndexFrom(path, ".", slash + 1) < 0
 end
 
-func _route_request(slot: int, fd: i64, ctx: i64, req: str, req_len: int, keep &: bool): bool:
+func _route_request(
+    slot: int, fd: i64, ctx: i64, req: str, req_len: int, spool: str, keep &: bool
+): bool:
     if req_len == 0:
         keep = false
         ret false
     end
     salam_ctx_reset(ctx)
     _parse_http(ctx, req, req_len)
+    if spool.Len() > 0:
+        rc := _rc(ctx)
+        rc.body_file = spool
+        rc.body_len = _content_length(req, req_len) as int
+    end
     if _rc(ctx).bad_framing:
         if fd >= 0: _net_send_all(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") end
         keep = false
@@ -1452,8 +1646,12 @@ func _route_request(slot: int, fd: i64, ctx: i64, req: str, req_len: int, keep &
     ret true
 end
 
-func _serve_request(slot: int, fd: i64, ctx: i64, req: str, req_len: int, keep &: bool): bool:
-    if not _route_request(slot, fd, ctx, req, req_len, keep):
+func _serve_request(
+    slot: int, fd: i64, ctx: i64, req: str, req_len: int, spool: str, keep &: bool
+): bool:
+    routed := _route_request(slot, fd, ctx, req, req_len, spool, keep)
+    _spool_cleanup(_rc(ctx))
+    if not routed:
         ret false
     end
     if salam_ctx_is_sent(ctx) == 0:
@@ -1478,7 +1676,8 @@ func _conn_step(
     mut owned := false
     mut oversize := 0
     mut req_len := 0
-    req := _read_request(fd, scratch, pending, pending_len, req_len, owned, oversize)
+    mut spool := ""
+    req := _read_request(fd, scratch, pending, pending_len, req_len, owned, oversize, spool)
     if oversize == 431:
         _net_send_all(
             fd,
@@ -1495,8 +1694,9 @@ func _conn_step(
     if req_len == 0: ret false end
     mut keep := true
     _io_cork(fd)
-    ok := _serve_request(slot, fd, ctx, req, req_len, keep)
+    ok := _serve_request(slot, fd, ctx, req, req_len, spool, keep)
     _io_flush(fd)
+    _spool_cleanup(_rc(ctx))
     if owned: mem.Free(req as void *) end
     if ok == false: ret false end
     served++
@@ -1560,6 +1760,33 @@ end
 @fa "بیشینه بایت سرایند"
 pub func SetMaxHeaderBytes(n: int):
     if n > 0: _max_header_bytes = n end
+end
+
+@en "SetSpoolThreshold"
+@fa "آستانه ذخیره بدنه در پرونده"
+pub func SetSpoolThreshold(n: int):
+    if n >= 0: _spool_threshold = n end
+end
+
+@en "SetSpoolDir"
+@fa "پوشه ذخیره بدنه"
+pub func SetSpoolDir(dir: str):
+    if dir.Len() > 0: os.MkdirAll(dir) end
+    _spool_dir = str.Clone(dir)
+end
+
+@en "SetRouteMaxBody"
+@fa "بیشینه بدنه مسیر"
+pub func SetRouteMaxBody(prefix: str, n: int):
+    if n <= 0 or prefix.Len() == 0: ret end
+    repeat _rl_prefix.Len() in i:
+        if _rl_prefix.Get(i) == prefix:
+            _rl_max.Set(i, n)
+            ret
+        end
+    end
+    _rl_prefix.Push(str.Clone(prefix))
+    _rl_max.Push(n)
 end
 
 @en "SetMaxBodyBytes"

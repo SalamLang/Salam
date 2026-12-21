@@ -2,7 +2,7 @@
 title: Overlays and menus
 part: Design system
 summary: Tabs, accordion, collapsible, dialog, alert dialog, sheet, drawer, popover, tooltip, hover card, dropdown menu, context menu, menubar and navigation menu, each with live examples
-seo_title: Overlay components in Salam: dialog, sheet, popover, menus and tabs | Lesson 55
+seo_title: Overlay components in Salam: dialog, sheet, popover, menus and tabs | Salam course
 description: The overlay components of Salam's page design system: tabs, accordion, collapsible, dialog, alert dialog, sheet in every side, drawer, popover, tooltip, hover card, dropdown menu, context menu, menubar and navigation menu, with attributes, values and live examples.
 keywords:
 lead: Some parts of a page appear only when asked: a dialog, a menu, a hint. This lesson shows every such component of the design system, with its elements, attributes, values and a live example you can click.

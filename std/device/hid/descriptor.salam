@@ -1,0 +1,172 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package hid
+
+const _DEEP := 16
+
+func _find_report(d: Descriptor, kind: ReportKind, id: int): int:
+    repeat d.reports.Len() in i:
+        if d.reports[i].id == id and d.reports[i].kind == kind:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _numbered(d: Descriptor): bool:
+    each one in d.reports:
+        if one.id != 0:
+            ret true
+        end
+    end
+    ret false
+end
+
+func _grow(d &: Descriptor, kind: ReportKind, id: int, bits: int): bool:
+    i := _find_report(d, kind, id)
+    if i < 0:
+        d.reports.Push(ReportInfo { id = id, kind = kind, size = (bits + 7) / 8, bits = bits })
+        ret bits <= _MOST * 8
+    end
+    mut one := d.reports.Get(i)
+    if one.bits + bits > _MOST * 8:
+        ret false
+    end
+    one.bits += bits
+    one.size = (one.bits + 7) / 8
+    d.reports.Set(i, one)
+    ret true
+end
+
+func _parse(bytes: Vector<u8>): Descriptor:
+    mut d := Descriptor {}
+    mut kept := Vector {} as Vector<int>
+    mut page := 0
+    mut size := 0
+    mut count := 0
+    mut id := 0
+    mut usage := -1
+    mut usage_page := -1
+    mut depth := 0
+    mut whole := bytes.Len() > 0
+    mut top := false
+    mut at := 0
+    until whole and at < bytes.Len():
+        head := bytes[at] as int
+        if head == 0xfe:
+            if at + 2 >= bytes.Len():
+                whole = false
+            else:
+                at += 3 + (bytes[at + 1] as int)
+                whole = at <= bytes.Len()
+            end
+            continue
+        end
+        mut n := head & 3
+        if n == 3:
+            n = 4
+        end
+        if at + n >= bytes.Len():
+            whole = false
+            break
+        end
+        mut v := 0 as i64
+        repeat n in k:
+            v |= (bytes[at + 1 + k] as i64) << (k * 8)
+        end
+        at += 1 + n
+        what := head & 0xfc
+        if what == 0x04:
+            page = (v & 0xffff) as int
+        else what == 0x74:
+            whole = v <= 256
+            size = whole ? v as int : 0
+        else what == 0x94:
+            whole = v <= (_MOST * 8) as i64
+            count = whole ? v as int : 0
+        else what == 0x84:
+            whole = v > 0 and v < 256
+            id = whole ? v as int : 0
+        else what == 0xa4:
+            whole = kept.Len() < _DEEP * 4
+            each x in [page, size, count, id]:
+                kept.Push(x)
+            end
+        else what == 0xb4:
+            whole = kept.Len() >= 4
+            if whole:
+                base := kept.Len() - 4
+                page = kept[base]
+                size = kept[base + 1]
+                count = kept[base + 2]
+                id = kept[base + 3]
+                repeat 4:
+                    _gone := kept.Pop()
+                end
+            end
+        else what == 0x08:
+            if usage < 0:
+                usage = (v & 0xffff) as int
+                usage_page = n == 4 ? ((v >> 16) & 0xffff) as int : -1
+            end
+        else what == 0xa0:
+            if depth == 0 and not top:
+                top = true
+                d.usage = usage < 0 ? 0 : usage
+                d.usage_page = usage >= 0 and usage_page >= 0 ? usage_page : page
+            end
+            depth++
+            usage = -1
+        else what == 0xc0:
+            depth--
+            whole = depth >= 0
+            usage = -1
+        else what == 0x80 or what == 0x90 or what == 0xb0:
+            kind := what == 0x80 ? ReportKind.Input : (what == 0x90 ? ReportKind.Output : ReportKind.Feature)
+            if size > 0 and count > 0:
+                whole = (size as i64) * (count as i64) <= (_MOST * 8) as i64
+                if whole:
+                    whole = _grow(d, kind, id, size * count)
+                end
+            end
+            usage = -1
+        end
+    end
+    kept.Free()
+    if not whole or depth != 0 or not top:
+        d.reports.Free()
+        ret Descriptor {}
+    end
+    d.valid = true
+    ret d
+end
+
+func _fit(d: Descriptor, kind: ReportKind, report: int, data: Vector<u8>, out &: Vector<u8>): bool:
+    out.Clear()
+    i := _find_report(d, kind, report)
+    if i < 0:
+        ret false
+    end
+    if data.Len() > d.reports[i].size:
+        ret false
+    end
+    each x in data:
+        out.Push(x)
+    end
+    until out.Len() < d.reports[i].size:
+        out.Push(0 as u8)
+    end
+    ret true
+end

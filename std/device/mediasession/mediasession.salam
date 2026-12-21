@@ -1,0 +1,458 @@
+@en "mediasession"
+@fa "نشست رسانه"
+package mediasession
+
+import gui.device
+import math
+import mem
+import str
+import time
+
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+const _TEXT_LIMIT := 1024
+const _ART_LIMIT := 4096
+const _QUEUE_LIMIT := 64
+const _JUMP := 1.0
+const _TIME_LIMIT := 1.0e9
+
+mut _running := false
+mut _listening := false
+mut _delivering := false
+mut _info := Info {}
+mut _track := 0
+mut _state := Playback.Stopped
+mut _position := 0.0
+mut _marked := 0 as i64
+mut _rate := 1.0
+mut _accepted := (1 << (Command.Play as int)) | (1 << (Command.Pause as int))
+mut _skip := 10.0
+mut _queue := Vector {} as Vector<Request>
+mut _last := Request {}
+mut _hook := (_r: Request): ret end
+mut _hook_set := false
+
+@en "Command"
+@fa "فرمان"
+pub enum Command:
+    @en "None"
+    @fa "هیچ"
+    None, @en "Play"
+    @fa "پخش"
+    Play, @en "Pause"
+    @fa "مکث"
+    Pause, @en "Toggle"
+    @fa "تغییر پخش"
+    Toggle, @en "Stop"
+    @fa "ایست"
+    Stop, @en "Next"
+    @fa "بعدی"
+    Next, @en "Previous"
+    @fa "قبلی"
+    Previous, @en "SeekTo"
+    @fa "جابه‌جایی"
+    SeekTo, @en "SkipForward"
+    @fa "پرش جلو"
+    SkipForward, @en "SkipBack"
+    @fa "پرش عقب"
+    SkipBack
+end
+
+@en "Playback"
+@fa "وضعیت‌پخش"
+pub enum Playback:
+    @en "Stopped"
+    @fa "ایستاده"
+    Stopped, @en "Playing"
+    @fa "پخش‌شونده"
+    Playing, @en "Paused"
+    @fa "مکث کرده"
+    Paused
+end
+
+@en "Info"
+@fa "مشخصات"
+pub struct Info:
+    @en "title"
+    @fa "عنوان"
+    pub title: str = ""
+    @en "artist"
+    @fa "هنرمند"
+    pub artist: str = ""
+    @en "album"
+    @fa "آلبوم"
+    pub album: str = ""
+    @en "artwork"
+    @fa "تصویر"
+    pub artwork: str = ""
+    @en "duration"
+    @fa "مدت"
+    pub duration: f64 = 0.0
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        each text in [this.title, this.artist, this.album, this.artwork]:
+            if text.Len() > 0:
+                mem.Free(text as void*)
+            end
+        end
+    end
+end
+
+@en "Request"
+@fa "درخواست"
+pub struct Request:
+    @en "command"
+    @fa "فرمان"
+    pub command: Command = Command.None
+    @en "seconds"
+    @fa "ثانیه"
+    pub seconds: f64 = 0.0
+end
+
+func _byte(text: str, i: int): int:
+    ret i < text.Len() ? (text[i] as u8) as int : 0
+end
+
+func _rune_size(text: str, i: int): int:
+    c := _byte(text, i)
+    if c < 128:
+        ret 1
+    end
+    n := c >= 194 and c < 224 ? 2 : (c >= 224 and c < 240 ? 3 : (c >= 240 and c < 245 ? 4 : 0))
+    if n == 0 or i + n > text.Len():
+        ret 0
+    end
+    low := c == 224 ? 160 : (c == 240 ? 144 : 128)
+    high := c == 237 ? 159 : (c == 244 ? 143 : 191)
+    second := _byte(text, i + 1)
+    if second < low or second > high:
+        ret 0
+    end
+    mut k := 2
+    until k < n:
+        more := _byte(text, i + k)
+        if more < 128 or more > 191:
+            ret 0
+        end
+        k++
+    end
+    ret n
+end
+
+func _clean(text: str, limit: int): str:
+    mut b := str.NewBuilder()
+    mut i := 0
+    mut used := 0
+    until i < text.Len():
+        n := _rune_size(text, i)
+        if used + n > limit:
+            break
+        end
+        c := _byte(text, i)
+        if n == 1:
+            str.BufAppendChar(b, c < 32 or c == 127 ? 32 : c)
+        else:
+            repeat n in k:
+                str.BufAppendChar(b, _byte(text, i + k))
+            end
+        end
+        used += n
+        i += n == 0 ? 1 : n
+    end
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret out
+end
+
+func _forget(text: str):
+    if text.Len() > 0:
+        mem.Free(text as void*)
+    end
+end
+
+func _copy(text: str): str:
+    ret text.Len() > 0 ? str.Clone(text) : ""
+end
+
+func _drop_info():
+    _forget(_info.title)
+    _forget(_info.artist)
+    _forget(_info.album)
+    _forget(_info.artwork)
+    _info = Info {}
+end
+
+func _kept(text: str, limit: int): str:
+    out := _clean(text, limit)
+    if out.Len() == 0:
+        mem.Free(out as void*)
+        ret ""
+    end
+    ret out
+end
+
+func _clamp(v: f64, low: f64, high: f64, other: f64): f64:
+    if v >= low:
+        ret v > high ? high : v
+    end
+    ret v < low ? low : other
+end
+
+func _accepts(c: Command): bool:
+    ret c != Command.None and (_accepted & (1 << (c as int))) != 0
+end
+
+func _now_at(): f64:
+    mut at := _position
+    if _state == Playback.Playing:
+        at += ((time.MonoMillis() - _marked) as f64) / 1000.0 * _rate
+    end
+    ret _info.duration > 0.0 and at > _info.duration ? _info.duration : at
+end
+
+func _within(seconds: f64): f64:
+    ret _clamp(seconds, 0.0, _info.duration > 0.0 ? _info.duration : _TIME_LIMIT, 0.0)
+end
+
+func _meant(c: Command): Command:
+    playing := _state == Playback.Playing
+    if _accepts(c):
+        ret c
+    end
+    if c == Command.Toggle:
+        want := playing ? Command.Pause : Command.Play
+        ret _accepts(want) ? want : Command.None
+    end
+    if _accepts(Command.Toggle) and ((c == Command.Play and not playing) or (c == Command.Pause and playing)):
+        ret Command.Toggle
+    end
+    if (c == Command.SkipForward or c == Command.SkipBack) and _accepts(Command.SeekTo):
+        ret Command.SeekTo
+    end
+    ret Command.None
+end
+
+func _give(c: Command, seconds: f64): bool:
+    meant := _meant(c)
+    if meant == Command.None or _queue.Len() >= _QUEUE_LIMIT:
+        ret false
+    end
+    skips := c == Command.SkipForward or c == Command.SkipBack
+    mut amount := 0.0
+    if skips:
+        step := seconds > 0.0 ? _clamp(seconds, 0.0, _TIME_LIMIT, _skip) : _skip
+        amount = step
+        if meant == Command.SeekTo:
+            amount = _within(_now_at() + (c == Command.SkipForward ? step : -step))
+        end
+    else meant == Command.SeekTo:
+        amount = _within(seconds)
+    end
+    _queue.Push(Request { command = meant, seconds = amount })
+    ret true
+end
+
+func _deliver():
+    if _delivering:
+        ret
+    end
+    _delivering = true
+    mut left := _QUEUE_LIMIT
+    until _queue.Len() > 0 and left > 0:
+        left--
+        _last = _queue.Get(0)
+        _queue.RemoveAt(0)
+        if _hook_set:
+            _hook(_last)
+        end
+    end
+    _delivering = false
+end
+
+func _on_host():
+    if _running:
+        _t := _os_tick()
+        _deliver()
+    end
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می‌شود"
+pub func IsSupported(): bool:
+    ret _os_supported()
+end
+
+@en "Start"
+@fa "شروع"
+pub func Start(name: str): bool:
+    if IsRunning():
+        ret true
+    end
+    if _running:
+        _running = false
+        _s := _os_stop()
+    end
+    _queue.Clear()
+    if not _os_supported():
+        ret false
+    end
+    if not _listening:
+        _listening = true
+        device.Listen((): _on_host() end)
+    end
+    shown := _clean(name, _TEXT_LIMIT)
+    _running = _os_start(shown)
+    mem.Free(shown as void*)
+    ret _running
+end
+
+@en "Stop"
+@fa "توقف"
+pub func Stop():
+    if _running:
+        _running = false
+        _s := _os_stop()
+    end
+    _queue.Clear()
+    _drop_info()
+    _state = Playback.Stopped
+    _position = 0.0
+    _rate = 1.0
+    _last = Request {}
+end
+
+@en "IsRunning"
+@fa "فعال است"
+pub func IsRunning(): bool:
+    ret _running and _os_alive()
+end
+
+@en "SetInfo"
+@fa "گذاشتن مشخصات"
+pub func SetInfo(info: Info):
+    next := Info {
+        title = _kept(info.title, _TEXT_LIMIT),
+        artist = _kept(info.artist, _TEXT_LIMIT),
+        album = _kept(info.album, _TEXT_LIMIT),
+        artwork = info.artwork.Len() > _ART_LIMIT ? "" : _kept(info.artwork, _ART_LIMIT),
+        duration = _clamp(info.duration, 0.0, _TIME_LIMIT, 0.0)
+    }
+    if next.title != _info.title or next.artist != _info.artist or next.album != _info.album:
+        _track++
+        _position = 0.0
+        _marked = time.MonoMillis()
+    end
+    _drop_info()
+    _info = next
+    if _running:
+        _s := _os_info()
+    end
+end
+
+@en "CurrentInfo"
+@fa "مشخصات فعلی"
+pub func CurrentInfo(): Info:
+    ret Info {
+        title = _copy(_info.title),
+        artist = _copy(_info.artist),
+        album = _copy(_info.album),
+        artwork = _copy(_info.artwork),
+        duration = _info.duration
+    }
+end
+
+@en "SetPlayback"
+@fa "گذاشتن وضعیت پخش"
+pub func SetPlayback(state: Playback, position: f64, rate: f64 = 1.0):
+    at := _within(position)
+    jumped := math.Abs(at - _now_at()) > _JUMP
+    _state = state
+    _position = at
+    _marked = time.MonoMillis()
+    _rate = rate > 0.0 ? _clamp(rate, 0.01, 100.0, 1.0) : 1.0
+    if _running:
+        _s := _os_playback(jumped)
+    end
+end
+
+@en "CurrentPlayback"
+@fa "وضعیت پخش فعلی"
+pub func CurrentPlayback(): Playback:
+    ret _state
+end
+
+@en "Position"
+@fa "جایگاه"
+pub func Position(): f64:
+    ret _now_at()
+end
+
+@en "Rate"
+@fa "تندی"
+pub func Rate(): f64:
+    ret _rate
+end
+
+@en "SetCommands"
+@fa "گذاشتن فرمان ها"
+pub func SetCommands(commands: Command[]):
+    mut mask := 0
+    each c in commands:
+        if c != Command.None:
+            mask |= 1 << (c as int)
+        end
+    end
+    _accepted = mask
+    if _running:
+        _s := _os_commands()
+    end
+end
+
+@en "Accepts"
+@fa "می‌پذیرد"
+pub func Accepts(command: Command): bool:
+    ret _accepts(command)
+end
+
+@en "SetSkip"
+@fa "گذاشتن گام پرش"
+pub func SetSkip(seconds: f64):
+    _skip = seconds > 0.0 ? _clamp(seconds, 0.1, 3600.0, 10.0) : 10.0
+    if _running:
+        _s := _os_commands()
+    end
+end
+
+@en "OnCommand"
+@fa "هنگام فرمان"
+pub func OnCommand(hook: func (Request)):
+    _hook = hook
+    _hook_set = true
+end
+
+@en "Last"
+@fa "آخرین"
+pub func Last(): Request:
+    ret _last
+end
+
+@en "Feed"
+@fa "خوراندن"
+pub func Feed(command: Command, seconds: f64 = 0.0): bool:
+    ok := _give(command, seconds)
+    _deliver()
+    ret ok
+end

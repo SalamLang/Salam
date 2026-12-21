@@ -19,12 +19,17 @@ include ip "../interp/interp.salam"
 
 const K_LO_GEN_FIELDS := 6
 const K_LO_GEN_SLOTS := 16
+const K_LO_GEN_FILE := "<layout generators>"
 const K_LO_VIEW_PAGE_ATTRS := "data-design,data-theme,data-palette,data-tokens,lang,dir"
 
 mut g_lo_gen_reuse := false
 mut g_lo_gen_sources := Vector {} as Vector<str>
 mut g_lo_gen_outputs := Vector {} as Vector<str>
 mut g_lo_gen_next := 0
+mut g_lo_gen_shared := false
+mut g_lo_gen_loaded := false
+mut g_lo_gen_ast := at.Ast {}
+mut g_lo_gen_sema := sm.Sema {}
 
 func gen_std_quote(s: str): str:
     mut out := `"`
@@ -151,6 +156,92 @@ func gen_std_remember(source: str, output: str):
     g_lo_gen_next = (g_lo_gen_next + 1) % K_LO_GEN_SLOTS
 end
 
+func gen_std_parse(lgr: lg.Logger, source: str, a &: at.Ast, prog &: int): bool:
+    pack := lp.Load("en")
+    mut sf := src.New()
+    sf.path = K_LO_GEN_FILE
+    sf.text = source
+    sf.len = str.Len(source)
+    mut toks := tok.StreamNew(sf.path)
+    lok := lx.Run(lgr, pack, sf, toks)
+    pok := ps.Run(lgr, toks, a, prog)
+    tok.StreamFree(toks)
+    ret lok and pok
+end
+
+func gen_std_interpret(
+    lgr: lg.Logger,
+    a &: at.Ast,
+    s &: sm.Sema,
+    prog: int,
+    out &: str,
+    err &: str
+): bool:
+    mut opts := ip.NewOptions()
+    opts.capture = true
+    opts.lang = "en"
+    opts.timeout_ms = 20000
+    mut vm := ip.New(lgr, "main", opts)
+    _rc := ip.Run(vm, a, s, prog)
+    out = vm.out_text
+    fail := ip.FailText(vm)
+    ok := str.Len(fail) == 0
+    if not ok:
+        err = fail + vm.err_text
+    end
+    ip.Free(vm)
+    ret ok
+end
+
+func gen_std_open():
+    g_lo_gen_shared = not g_lo_gen_reuse
+end
+
+func gen_std_unload():
+    if not g_lo_gen_loaded:
+        ret
+    end
+    g_lo_gen_loaded = false
+    sm.DropDiagSources(g_lo_gen_sema)
+    sm.Free(g_lo_gen_sema)
+    at.FreeAst(g_lo_gen_ast)
+end
+
+func gen_std_close():
+    gen_std_unload()
+    g_lo_gen_shared = false
+end
+
+func gen_std_run_shared(source: str, out &: str, err &: str): int:
+    lgr := lg.New(lg.LOG_OFF, false)
+    if g_lo_gen_loaded:
+        mut seen := g_lo_gen_sema.diag
+        dg.Free(seen)
+        _g := sm.Rebind(g_lo_gen_sema, K_LO_GEN_FILE, "en")
+    else:
+        g_lo_gen_ast = at.NewAst()
+        g_lo_gen_sema = sm.New(lgr, K_LO_GEN_FILE, "en")
+        sm.SetCc(g_lo_gen_sema, cc.TableBuild("", cc.InterpDefines(Vector {} as Vector<str>)))
+        g_lo_gen_loaded = true
+    end
+    mut prog := 0
+    checked := gen_std_parse(lgr, source, g_lo_gen_ast, prog) and cc.PruneProgram(
+        g_lo_gen_ast, lgr, K_LO_GEN_FILE, g_lo_gen_sema.cctab, prog
+    ) and sm.Run(g_lo_gen_sema, g_lo_gen_ast, prog)
+    if not checked:
+        gen_std_unload()
+        ret 1
+    end
+    ip.ForgetSplitNames()
+    ran := gen_std_interpret(lgr, g_lo_gen_ast, g_lo_gen_sema, prog, out, err)
+    ip.RestoreSplitNames(g_lo_gen_ast)
+    if not ran:
+        gen_std_unload()
+        ret 2
+    end
+    ret 0
+end
+
 func gen_std_compile_run(lgr: lg.Logger, source: str, out &: str, err &: str): bool:
     if g_lo_gen_reuse:
         repeat g_lo_gen_sources.Len() in i:
@@ -160,24 +251,24 @@ func gen_std_compile_run(lgr: lg.Logger, source: str, out &: str, err &: str): b
             end
         end
     end
-    pack := lp.Load("en")
-    mut sf := src.New()
-    sf.path = "<layout generators>"
-    sf.text = source
-    sf.len = str.Len(source)
-    mut toks := tok.StreamNew(sf.path)
-    lok := lx.Run(lgr, pack, sf, toks)
+    if g_lo_gen_shared:
+        shared := gen_std_run_shared(source, out, err)
+        if shared != 1:
+            ret shared == 0
+        end
+    end
     mut a2 := at.NewAst()
     mut prog := 0
-    pok := ps.Run(lgr, toks, a2, prog)
-    tok.StreamFree(toks)
+    pok := gen_std_parse(lgr, source, a2, prog)
     table := cc.TableBuild("", cc.InterpDefines(Vector {} as Vector<str>))
-    _pr := cc.PruneProgram(a2, lgr, sf.path, table, prog)
-    mut s := sm.New(lgr, sf.path, "en")
+    _pr := cc.PruneProgram(a2, lgr, K_LO_GEN_FILE, table, prog)
+    mut s := sm.New(lgr, K_LO_GEN_FILE, "en")
     sm.SetCc(s, table)
     sok := sm.Run(s, a2, prog)
-    if not lok or not pok or not sok:
-        err = dg.RenderAll(s.diag, sf.text, sf.len, dg.DIAG_STYLE_RUST, dg.DIAG_FORMAT_HUMAN, false)
+    if not pok or not sok:
+        err = dg.RenderAll(
+            s.diag, source, str.Len(source), dg.DIAG_STYLE_RUST, dg.DIAG_FORMAT_HUMAN, false
+        )
         if str.Len(err) == 0:
             err = i18.Tr("the layout generator package did not compile")
         end
@@ -185,22 +276,10 @@ func gen_std_compile_run(lgr: lg.Logger, source: str, out &: str, err &: str): b
         at.FreeAst(a2)
         ret false
     end
-    mut opts := ip.NewOptions()
-    opts.capture = true
-    opts.lang = "en"
-    opts.timeout_ms = 20000
-    mut vm := ip.New(lgr, "main", opts)
-    _rc := ip.Run(vm, a2, s, prog)
-    out = vm.out_text
-    fail := ip.FailText(vm)
-    ok := str.Len(fail) == 0
-    if not ok:
-        err = fail + vm.err_text
-    end
+    ok := gen_std_interpret(lgr, a2, s, prog, out, err)
     if ok and g_lo_gen_reuse:
         gen_std_remember(source, out)
     end
-    ip.Free(vm)
     sm.DropDiagSources(s)
     sm.Free(s)
     at.FreeAst(a2)
@@ -269,6 +348,22 @@ func gen_std_page_node(cx: LoCtx): str:
     end
     b += "    layoutgen.Emit(layoutgen.design_page(np))\n"
     ret b
+end
+
+func gen_std_color_scheme(cx &: LoCtx):
+    if not str.Contains(cx.css, "light-dark(") or str.Contains(cx.css, "color-scheme:"):
+        ret
+    end
+    mut mode := "light dark"
+    if str.Contains(cx.body_attr, "data-theme=\"light\""):
+        mode = "light"
+    else str.Contains(cx.body_attr, "data-theme=\"dark\""):
+        mode = "dark"
+    end
+    cx.css += ":root{color-scheme:" + mode + "}"
+    if not cx.compact:
+        cx.css += "\n"
+    end
 end
 
 func gen_std_finish(cx &: LoCtx, diag &: dg.Engine, a &: at.Ast):
@@ -363,6 +458,7 @@ func gen_std_finish(cx &: LoCtx, diag &: dg.Engine, a &: at.Ast):
             gen_std_append_record(cx, extra, false)
             k++
         end
+        gen_std_color_scheme(cx)
     end
 end
 

@@ -1,0 +1,206 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package vp8
+
+const _VP8_MOST_BYTES := 8388608
+
+const _VP8_LATE := 100
+
+const _VP8_GAP := 3000
+
+@en "PayloadInfo"
+@fa "آگاهی‌بار"
+pub struct PayloadInfo:
+    @en "header"
+    @fa "سرآیند"
+    pub header: int = 0
+    @en "first"
+    @fa "آغازین"
+    pub first: bool = false
+    @en "partition"
+    @fa "بخش"
+    pub partition: int = 0
+    @en "droppable"
+    @fa "چشم پوشیدنی"
+    pub droppable: bool = false
+    @en "picture"
+    @fa "شماره تصویر"
+    pub picture: int = -1
+    @en "base_picture"
+    @fa "تصویر پایه"
+    pub base_picture: int = -1
+    @en "layer"
+    @fa "لایه"
+    pub layer: int = -1
+    @en "layer_sync"
+    @fa "همگامی لایه"
+    pub layer_sync: bool = false
+    @en "key_index"
+    @fa "شماره کلید"
+    pub key_index: int = -1
+end
+
+@en "Joiner"
+@fa "پیونددهنده"
+pub struct Joiner:
+    @en "data"
+    @fa "داده"
+    pub data: Vector<u8> = Vector {}
+    @en "timestamp"
+    @fa "زمان"
+    pub timestamp: u32 = 0 as u32
+    @en "lost"
+    @fa "گم شده"
+    pub lost: bool = false
+    @en "open"
+    @fa "باز"
+    pub open: bool = false
+    @en "expected"
+    @fa "شماره بعدی"
+    pub expected: int = -1
+    restart: int = -1
+    skipping: bool = false
+    @en "Push"
+    @fa "افزودن"
+    pub func Push(payload: Vector<u8>, sequence: int, timestamp: u32, marker: bool): bool:
+        mut info := PayloadInfo {}
+        good := _vp8_payload(payload.data, payload.Len(), info)
+        next := (sequence + 1) & 65535
+        ahead := this.expected < 0 ? 0 : (sequence - this.expected) & 65535
+        if ahead > 65535 - _VP8_LATE:
+            ret false
+        end
+        if ahead >= _VP8_GAP and (sequence & 65535) != this.restart:
+            this.restart = next
+            ret false
+        end
+        this.expected = next
+        this.restart = -1
+        empty := payload.Len() == 0
+        if ahead > 0 or not (good or empty):
+            this.lost = true
+            this.open = false
+            this.skipping = true
+        end
+        if not good:
+            ret false
+        end
+        if info.first:
+            if this.open:
+                this.lost = true
+            end
+            this.data.Clear()
+            this.timestamp = timestamp
+            this.open = true
+            this.skipping = false
+        else not this.open or timestamp != this.timestamp:
+            if this.open or not this.skipping:
+                this.lost = true
+            end
+            this.open = false
+            this.skipping = true
+            ret false
+        end
+        size := payload.Len() - info.header
+        if this.data.Len() + size > _VP8_MOST_BYTES:
+            this.lost = true
+            this.open = false
+            this.skipping = true
+            ret false
+        end
+        repeat size in i:
+            this.data.Push(payload.Get(info.header + i))
+        end
+        if marker:
+            this.open = false
+        end
+        ret marker
+    end
+    @en "TakeLost"
+    @fa "برداشتن گم شدن"
+    pub func TakeLost(): bool:
+        was := this.lost
+        this.lost = false
+        ret was
+    end
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        this.data.Free()
+        this.open = false
+        this.lost = false
+        this.skipping = false
+        this.expected = -1
+        this.restart = -1
+    end
+end
+
+func _vp8_payload(b: u8*, n: int, info &: PayloadInfo): bool:
+    if n < 2:
+        ret false
+    end
+    head := b[0] as int
+    info.droppable = (head & 32) != 0
+    info.partition = head & 7
+    info.first = (head & 16) != 0 and info.partition == 0
+    mut at := 1
+    if (head & 128) != 0:
+        more := b[1] as int
+        at = 2
+        if (more & 128) != 0:
+            if at >= n:
+                ret false
+            end
+            info.picture = b[at] as int
+            at++
+            if info.picture > 127:
+                if at >= n:
+                    ret false
+                end
+                info.picture = ((info.picture & 127) << 8) | (b[at] as int)
+                at++
+            end
+        end
+        if (more & 64) != 0:
+            if at >= n:
+                ret false
+            end
+            info.base_picture = b[at] as int
+            at++
+        end
+        if (more & 48) != 0:
+            if at >= n:
+                ret false
+            end
+            last := b[at] as int
+            at++
+            if (more & 32) != 0:
+                info.layer = last >> 6
+                info.layer_sync = (last & 32) != 0
+            end
+            if (more & 16) != 0:
+                info.key_index = last & 31
+            end
+        end
+    end
+    info.header = at
+    ret at < n
+end
+
+@en "ParsePayload"
+@fa "خواندن سرآیند بار"
+pub func ParsePayload(payload: Vector<u8>, info &: PayloadInfo): bool:
+    info = PayloadInfo {}
+    ret _vp8_payload(payload.data, payload.Len(), info)
+end

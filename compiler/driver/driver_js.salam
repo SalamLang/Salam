@@ -8,6 +8,7 @@ include pth "../sal_path.salam"
 include tok "../token.salam"
 include src "../source.salam"
 include lg "../logger.salam"
+include dg "../diag.salam"
 include at "../ast.salam"
 include i18 "../i18n.salam"
 include lp "../langpack.salam"
@@ -18,6 +19,9 @@ include sm "../semantic/semantic.salam"
 include co "../sal_core.salam"
 include jg "../jsgen/jsgen.salam"
 include mn "../minify.salam"
+
+mut g_dr_js_sema := sm.Sema {}
+mut g_dr_js_kept := false
 
 struct JsMods:
     pub globals: Vector<str> = Vector {}
@@ -475,6 +479,19 @@ func js_import_paths(a &: at.Ast, prog: int, idir: str, lang: str, work &: Vecto
     end
 end
 
+func js_check_skips(opt &: Dr, path: str): bool:
+    ret opt.check_only and sm.IsStdSource(path) and not check_std_bodies(opt)
+end
+
+func js_sema_done(opt &: Dr, s &: sm.Sema):
+    if opt.check_only:
+        g_dr_js_sema = s
+        g_dr_js_kept = true
+    else:
+        sm.Free(s)
+    end
+end
+
 func js_compile_work(
     lgr &: lg.Logger,
     opt &: Dr,
@@ -496,7 +513,7 @@ func js_compile_work(
                 dup = true
             end
         end
-        if dup or (wi >= nentries and jsc_use(path, work, mods)):
+        if dup or (wi >= nentries and (js_check_skips(opt, path) or jsc_use(path, work, mods))):
             wi++
             continue
         end
@@ -533,6 +550,7 @@ func js_compile_work(
             lg.LOG_INFO,
             co.Format1(i18.Tr("compiling %s -> js"), co.ArgStr(path))
         )
+        floor := at.Count(a)
         mut toks := tok.StreamNew(path)
         mut lok := lx.Run(lgr, modpack, sf, toks)
         mut prog := 0
@@ -583,7 +601,17 @@ func js_compile_work(
         end
 
         _vw := lo.PrepareViewsKeepMedia(lgr, modpack, table, a, prog, path)
-        mut s := sm.New(lgr, path, lp.Code(modpack))
+        share := opt.check_only and g_dr_js_kept
+        mut s := sm.Sema {}
+        if share:
+            g_dr_js_kept = false
+            s = g_dr_js_sema
+            mut seen := s.diag
+            dg.Free(seen)
+            _r := sm.Rebind(s, path, lp.Code(modpack))
+        else:
+            s = sm.New(lgr, path, lp.Code(modpack))
+        end
         if wi >= nentries:
             sm.SetEntry(s, work.Get(0))
         end
@@ -591,11 +619,12 @@ func js_compile_work(
         sm.SetServerMode(1)
         sm.SetSkipStdBodies(s, true)
         sm.SetStdLints(s, path)
+        sm.SetNodeFloor(s, floor)
         sok := sm.RunCached(s, a, prog)
         if not lok or not pok or not sok:
             all_ok = false
             mods.failed.Push(path)
-            sm.Free(s)
+            js_sema_done(opt, s)
             wi++
             continue
         end
@@ -655,8 +684,12 @@ func js_compile_work(
         end
         mods.count++
         jg.FreeOutput(out)
-        sm.Free(s)
+        js_sema_done(opt, s)
         wi++
+    end
+    if g_dr_js_kept:
+        g_dr_js_kept = false
+        sm.Free(g_dr_js_sema)
     end
     ret all_ok
 end
@@ -1010,6 +1043,9 @@ func js_expose_text(handlers: Vector<str>, minify_ws: bool): str:
         end
         str.BufAppend(text, line)
         str.BufAppendChar(text, minify_ws ? 32 : 10)
+    end
+    if lo.CspStrict():
+        str.BufAppend(text, lo.CspScript())
     end
     ret str.BufStr(text)
 end

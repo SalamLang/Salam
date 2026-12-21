@@ -1,0 +1,349 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import gui.device
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import env
+    import str
+    import mem
+    import os
+    import os.dbus
+    import thread
+    import time
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func socket(domain: int, kind: int, protocol: int): int
+        func bind(fd: int, addr: void*, size: u32): int
+        func listen(fd: int, backlog: int): int
+        func accept(fd: int, addr: void*, size: void*): int
+        func close(fd: int): int
+        func read(fd: int, buf: void*, n: u64): i64
+        func write(fd: int, buf: void*, n: u64): i64
+    end
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    const sensor := "/net/reactivated/Fprint/Device/0"
+    const owner := ":1.42"
+end
+
+mut passed := 0
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    mut listener := -1
+    mut enrolled := false
+    mut mode := "match"
+    mut claims := 0
+    mut verifies := 0
+    mut stops := 0
+    mut releases := 0
+    mut users_empty := true
+    mut finger := ""
+end
+
+func check(name: str, ok: bool):
+    if ok:
+        passed++
+    else:
+        println "FAIL", name
+    end
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    func read_bytes(fd: int, n: int, out &: Vector<u8>): bool:
+        buf := mem.MustAllocateZeroed(1 as u64) as u8*
+        defer mem.Free(buf as void*)
+        repeat n:
+            if read(fd, buf as void*, 1 as u64) != 1:
+                ret false
+            end
+            out.Push(buf[0])
+        end
+        ret true
+    end
+
+    func read_line(fd: int): bool:
+        mut line := Vector {} as Vector<u8>
+        defer line.Free()
+        until read_bytes(fd, 1, line):
+            if line.Get(line.Len() - 1) == (10 as u8):
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func send(fd: int, m &: dbus.Message):
+        m.serial = 9 as u32
+        try:
+            data := try dbus.EncodeMessage(m)
+            defer data.Free()
+            n := data.Len()
+            buf := mem.MustAllocateZeroed(n as u64) as u8*
+            defer mem.Free(buf as void*)
+            repeat n in i:
+                buf[i] = data.Get(i)
+            end
+            _n := write(fd, buf as void*, n as u64)
+        catch e:
+            println "FAIL encode", e.message
+        end
+        dbus.FreeMessage(m)
+    end
+
+    func word(v: Vector<u8>, at: int): int:
+        a := v.Get(at) as int
+        b := v.Get(at + 1) as int
+        ret a + b * 256
+    end
+
+    func status(fd: int, from: str, path: str, result: str, done: bool):
+        mut signal := dbus.NewSignal(path, "net.reactivated.Fprint.Device", "VerifyStatus")
+        signal.sender = str.Clone(from)
+        signal.body.Push(dbus.String(result))
+        signal.body.Push(dbus.Bool(done))
+        send(fd, signal)
+    end
+
+    func refuse(reply &: dbus.Message, name: str):
+        reply.kind = dbus.MessageKind.ErrorReply
+        reply.error_name = str.Clone(name)
+        reply.body.Push(dbus.String("refused"))
+    end
+
+    func user(m: dbus.Message):
+        try:
+            if (try (try m.Arg(0)).Str()) != "":
+                users_empty = false
+            end
+        catch e:
+            println "FAIL user", e.message
+        end
+    end
+
+    func answer(fd: int, m: dbus.Message): bool:
+        mut reply := dbus.Message { kind = dbus.MessageKind.MethodReturn, reply_serial = m.serial }
+        mut verifying := false
+        switch m.member:
+            "Hello":
+                reply.body.Push(dbus.String(":1.7"))
+                break
+            end
+            "GetNameOwner":
+                reply.body.Push(dbus.String(owner))
+                break
+            end
+            "GetDefaultDevice":
+                if mode == "nodevice":
+                    refuse(reply, "net.reactivated.Fprint.Error.NoSuchDevice")
+                else:
+                    reply.body.Push(dbus.ObjectPath(sensor))
+                end
+                break
+            end
+            "ListEnrolledFingers":
+                user(m)
+                if enrolled:
+                    mut names := Vector {} as Vector<str>
+                    names.Push("right-index-finger")
+                    reply.body.Push(dbus.StringArray(names))
+                    names.Free()
+                else:
+                    refuse(reply, "net.reactivated.Fprint.Error.NoEnrolledPrints")
+                end
+                break
+            end
+            "Claim":
+                claims++
+                user(m)
+                if mode == "busy":
+                    refuse(reply, "net.reactivated.Fprint.Error.AlreadyInUse")
+                end
+                break
+            end
+            "VerifyStart":
+                verifies++
+                try:
+                    chosen := str.Clone(try (try m.Arg(0)).Str())
+                    if finger != "":
+                        mem.Free(finger as void*)
+                    end
+                    finger = chosen
+                catch e:
+                    println "FAIL finger", e.message
+                end
+                if mode == "nostart":
+                    refuse(reply, "net.reactivated.Fprint.Error.Internal")
+                else:
+                    verifying = true
+                end
+                break
+            end
+            "VerifyStop":
+                stops++
+                break
+            end
+            "Release":
+                releases++
+                break
+            end
+        end
+        send(fd, reply)
+        if not verifying:
+            ret true
+        end
+        status(fd, ":1.99", sensor, "verify-match", true)
+        status(fd, owner, "/net/reactivated/Fprint/Device/1", "verify-match", true)
+        status(fd, owner, sensor, "verify-retry-scan", false)
+        if mode == "match":
+            status(fd, owner, sensor, "verify-match", true)
+        else mode == "nomatch":
+            status(fd, owner, sensor, "verify-no-match", true)
+        else mode == "unplugged":
+            status(fd, owner, sensor, "verify-disconnected", false)
+        else mode == "drop":
+            ret false
+        end
+        ret true
+    end
+
+    func talk(fd: int):
+        _n := write(fd, "OK 1234\r\n" as void*, 9 as u64)
+        mut going := read_line(fd)
+        until going:
+            mut data := Vector {} as Vector<u8>
+            going = read_bytes(fd, 16, data)
+            if going:
+                fields := word(data, 12)
+                going = read_bytes(fd, (fields + 7) / 8 * 8 + word(data, 4), data)
+            end
+            if going:
+                try:
+                    mut m := try dbus.DecodeMessage(data)
+                    going = answer(fd, m)
+                    dbus.FreeMessage(m)
+                catch e:
+                    println "FAIL decode", e.message
+                end
+            end
+            data.Free()
+        end
+        close(fd)
+    end
+
+    func serve():
+        mut open := true
+        until open:
+            fd := accept(listener, null, null)
+            if fd < 0:
+                open = false
+            else read_line(fd):
+                talk(fd)
+            else:
+                close(fd)
+            end
+        end
+    end
+
+    func start_bus(): thread.Thread:
+        name := "salam-fprint-" + os.Pid()
+        addr := mem.MustAllocateZeroed(110 as u64) as u8*
+        defer mem.Free(addr as void*)
+        addr[0] = 1 as u8
+        repeat name.Len() in i:
+            addr[3 + i] = name[i] as u8
+        end
+        listener = socket(1, 1, 0)
+        check("bind", bind(listener, addr as void*, (3 + name.Len()) as u32) == 0)
+        check("listen", listen(listener, 4) == 0)
+        _s := env.Set("DBUS_SYSTEM_BUS_ADDRESS", "unix:abstract=" + name)
+        ret thread.New(spawn(serve))
+    end
+
+    func settle():
+        mut turns := 0
+        until turns < 300 and device.AuthStatus() == device.AuthState.Pending:
+            time.Sleep(10)
+            if device.WatchReady():
+                device.Notify()
+            end
+            turns++
+        end
+    end
+
+    func attempt(kind: str): device.AuthState:
+        mode = kind
+        check(kind + " starts", device.Authenticate("unlock the notes"))
+        check(kind + " pending", device.AuthStatus() == device.AuthState.Pending)
+        settle()
+        ret device.AuthStatus()
+    end
+
+    func nobody():
+        _s := env.Set("DBUS_SYSTEM_BUS_ADDRESS", "unix:abstract=salam-fprint-none-" + os.Pid())
+        check("no bus", not device.CanAuthenticate())
+        check("no bus request", not device.Authenticate("unlock"))
+        check("no bus failed", device.AuthStatus() == device.AuthState.Failed)
+    end
+
+    func available():
+        check("nothing enrolled", not device.CanAuthenticate())
+        check("current user", users_empty)
+        enrolled = true
+        check("still cached", not device.CanAuthenticate())
+        time.Sleep(5100)
+        check("enrolled", device.CanAuthenticate())
+    end
+
+    func rounds():
+        check("match", attempt("match") == device.AuthState.Success)
+        check("any finger", finger == "any")
+        check("claimed for me", claims == 1 and users_empty)
+        check("stopped and released", stops == 1 and releases == 1)
+        check("forged ignored", attempt("nomatch") == device.AuthState.Failed)
+        check("released after no match", stops == 2 and releases == 2)
+        check("busy", attempt("busy") == device.AuthState.Failed)
+        check("busy not released", releases == 2 and stops == 2)
+        check("no start", attempt("nostart") == device.AuthState.Failed)
+        check("released after no start", releases == 3 and stops == 2)
+        check("unplugged", attempt("unplugged") == device.AuthState.Failed)
+        check("released after unplug", releases == 4 and stops == 3)
+        check("dropped", attempt("drop") == device.AuthState.Failed)
+        check("verifies", verifies == 5)
+        mode = "nodevice"
+        check("no device request", not device.Authenticate("unlock"))
+        check("no device failed", device.AuthStatus() == device.AuthState.Failed)
+        mode = "match"
+        check("back again", attempt("match") == device.AuthState.Success)
+        check("current user always", users_empty)
+    end
+end
+
+func main:
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        nobody()
+        _t := start_bus()
+        available()
+        rounds()
+        close(listener)
+        mem.Free(finger as void*)
+        check("failures", passed == 41)
+    end
+    check("other systems", device.AuthState.Idle != device.AuthState.Success)
+    println passed > 0 ? "fprint ok" : "nothing ran"
+end

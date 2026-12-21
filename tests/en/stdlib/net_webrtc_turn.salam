@@ -1,0 +1,1123 @@
+import mem
+import str
+import net.webrtc.stun
+import net.webrtc.turn
+
+const HOST_A := "198.51.100.9"
+const HOST_B := "2001:db8::5"
+
+const ALLOCATED := "010300442112a4420102030405060708090a0b0c001600080001e112e112a64d002000140002329a0113a9fa0102030405060708090a0b0b000d0004000002580008001411868022822479e3b7bf0d823f83447c8b47ff89"
+const PERMIT := "0008005c2112a4420102030405060708090a0b0c00120014000236620113a9fa0102030405060708090a0b090012000800013a4ae721c04b00060004757365720014000b6578616d706c652e6f726700001500026e310000000800148249ffeba621d97a7a6a64a10c78746119a13d91"
+const DATA := "001700182112a4420102030405060708090a0b0c0012000800013a4ae721c04b0013000568656c6c6f000000"
+
+struct Channel:
+    pub number: int = 0
+    pub peer: stun.Address = stun.Address {}
+    pub ends: i64 = 0
+end
+
+struct Relay:
+    pub key: Vector<u8> = Vector {}
+    pub stream: bool = false
+    pub open: bool = false
+    pub refuse: int = 0
+    pub refuse_code: int = 403
+    pub ignore: int = 0
+    pub nonce: int = 1
+    pub nonce_ms: i64 = 3600000
+    pub nonce_at: i64 = 0
+    pub lifetime: int = 600
+    pub ends: i64 = -1
+    pub released: int = 0
+    pub granted: int = 0
+    pub hosts: Vector<str> = Vector {}
+    pub until_at: Vector<i64> = Vector {}
+    pub channels: Vector<Channel> = Vector {}
+    pub out: Vector<Vector<u8>> = Vector {}
+    pub asked: Vector<int> = Vector {}
+    pub got: int = 0
+    pub framed: int = 0
+    pub quiet: int = 0
+end
+
+struct Wire:
+    pub drop: int = -1
+    pub twice: int = -1
+    pub count: int = 0
+    pub piece: int = 0
+end
+
+struct Tally:
+    pub allowed: int = 0
+    pub bound: int = 0
+    pub refused: int = 0
+    pub code: int = 0
+    pub data: int = 0
+    pub last: str = ""
+end
+
+func bytes(text: str): Vector<u8>:
+    mut v := Vector {} as Vector<u8>
+    repeat text.Len() in i:
+        v.Push(text[i] as u8)
+    end
+    ret v
+end
+
+func unhex(s: str): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    repeat s.Len() / 2 in i:
+        out.Push((nibble(s[i * 2] as int) * 16 + nibble(s[i * 2 + 1] as int)) as u8)
+    end
+    ret out
+end
+
+func hex(v: Vector<u8>): str:
+    digits := "0123456789abcdef"
+    mut out := ""
+    each b in v:
+        out += digits.Substr((b >> 4) as int, 1) + digits.Substr((b & 15) as int, 1)
+    end
+    ret out
+end
+
+func nibble(c: int): int:
+    ret c >= 97 ? c - 87 : c - 48
+end
+
+func peer_a(): stun.Address:
+    ret stun.Address { host = HOST_A, port = 7000 }
+end
+
+func peer_b(): stun.Address:
+    ret stun.Address { host = HOST_B, port = 6000 }
+end
+
+func new_relay(stream: bool): Relay:
+    mut r := Relay { stream = stream }
+    r.key = stun.LongTermKey("user", "example.org", "secret")
+    ret r
+end
+
+func free_relay(r &: Relay):
+    r.key.Free()
+    each h in r.hosts:
+        mem.Free(h as void*)
+    end
+    r.hosts.Free()
+    r.until_at.Free()
+    each c in r.channels:
+        mem.Free(c.peer.host as void*)
+    end
+    r.channels.Free()
+    repeat r.out.Len() in i:
+        mut one := r.out.Get(i)
+        one.Free()
+    end
+    r.out.Free()
+    r.asked.Free()
+end
+
+func permit(r &: Relay, host: str, now: i64):
+    ends := now + (300000 as i64)
+    repeat r.hosts.Len() in i:
+        if r.hosts.Get(i) == host:
+            r.until_at.Set(i, ends)
+            ret
+        end
+    end
+    r.hosts.Push(str.Clone(host))
+    r.until_at.Push(ends)
+end
+
+func permitted(r: Relay, host: str, now: i64): bool:
+    repeat r.hosts.Len() in i:
+        if r.hosts.Get(i) == host:
+            ret r.until_at.Get(i) > now
+        end
+    end
+    ret false
+end
+
+func nonce_of(r: Relay): str:
+    ret "nonce" + str.FromInt(r.nonce)
+end
+
+func key_for(r: Relay, plain: bool): Vector<u8>:
+    if plain or r.open:
+        ret Vector {}
+    end
+    ret r.key.Copy()
+end
+
+func fail_with(r &: Relay, m: stun.Message, code: int) throw:
+    mut back := stun.NewReply(m, false)
+    defer back.Free()
+    back.AddError(code, "no")
+    if code == 401 or code == 438:
+        back.AddText(stun.REALM, "example.org")
+        back.AddText(stun.NONCE, nonce_of(r))
+    end
+    key := key_for(r, code == 401 or code == 438)
+    defer key.Free()
+    r.out.Push(try back.Encode(key, false))
+end
+
+func echo(r &: Relay, peer: stun.Address, data: Vector<u8>, now: i64) throw:
+    r.got++
+    if not permitted(r, peer.host, now):
+        ret
+    end
+    each c in r.channels:
+        if c.peer.host == peer.host and c.peer.port == peer.port and c.ends > now:
+            mut v := Vector {} as Vector<u8>
+            v.Push((c.number >> 8) as u8)
+            v.Push((c.number & 255) as u8)
+            v.Push((data.Len() >> 8) as u8)
+            v.Push((data.Len() & 255) as u8)
+            each b in data:
+                v.Push(b)
+            end
+            until r.stream and v.Len() % 4 != 0:
+                v.Push(0 as u8)
+            end
+            r.out.Push(v)
+            ret
+        end
+    end
+    mut m := stun.NewIndication(7)
+    defer m.Free()
+    try m.AddAddress(0x0012, peer)
+    m.AddBytes(0x0013, data)
+    mut none := Vector {} as Vector<u8>
+    r.out.Push(try m.Encode(none, false))
+    none.Free()
+end
+
+func handle_request(r &: Relay, m: stun.Message, now: i64) throw:
+    r.asked.Push(m.method)
+    if r.ignore == m.method:
+        ret
+    end
+    if now - r.nonce_at >= r.nonce_ms:
+        r.nonce++
+        r.nonce_at = now
+    end
+    if not r.open:
+        if not m.CheckIntegrity(r.key):
+            try fail_with(r, m, 401)
+            ret
+        end
+        said := m.Text(stun.NONCE)
+        fresh := said == nonce_of(r)
+        mem.Free(said as void*)
+        if not fresh:
+            try fail_with(r, m, 438)
+            ret
+        end
+    end
+    if r.refuse == m.method:
+        try fail_with(r, m, r.refuse_code)
+        ret
+    end
+    if m.method != 3 and r.ends <= now:
+        try fail_with(r, m, 437)
+        ret
+    end
+    mut back := stun.NewReply(m, true)
+    defer back.Free()
+    life := (r.lifetime as i64) * (1000 as i64)
+    if m.method == 3:
+        r.granted++
+        r.ends = now + life
+        try back.AddAddress(0x0016, stun.Address { host = "192.0.2.15", port = 49152 })
+        try back.AddAddress(
+            stun.XOR_MAPPED_ADDRESS, stun.Address { host = "203.0.113.4", port = 1234 }
+        )
+        back.AddNumber(0x000D, r.lifetime as u32)
+    else m.method == 4:
+        leaving := (try m.Number(0x000D)) == (0 as u64)
+        r.ends = leaving ? -1 as i64 : now + life
+        r.released += leaving ? 1 : 0
+        back.AddNumber(0x000D, (leaving ? 0 : r.lifetime) as u32)
+    else:
+        peer := try m.GetAddress(0x0012)
+        permit(r, peer.host, now)
+        if m.method == 9:
+            connect(r, ((try m.Number(0x000C)) >> (16 as u64)) as int, peer, now)
+        end
+        mem.Free(peer.host as void*)
+    end
+    key := key_for(r, false)
+    defer key.Free()
+    r.out.Push(try back.Encode(key, false))
+end
+
+func connect(r &: Relay, number: int, peer: stun.Address, now: i64):
+    ends := now + (600000 as i64)
+    repeat r.channels.Len() in i:
+        mut c := r.channels.Get(i)
+        if c.number == number:
+            c.ends = ends
+            r.channels.Set(i, c)
+            ret
+        end
+    end
+    own := stun.Address { host = str.Clone(peer.host), port = peer.port }
+    r.channels.Push(Channel { number = number, peer = own, ends = ends })
+end
+
+func handle(r &: Relay, d: Vector<u8>, now: i64) throw:
+    if d.Get(0) >= (64 as u8):
+        number := ((d.Get(0) as int) << 8) | (d.Get(1) as int)
+        size := ((d.Get(2) as int) << 8) | (d.Get(3) as int)
+        r.framed++
+        mut body := Vector {} as Vector<u8>
+        repeat size in i:
+            body.Push(d.Get(4 + i))
+        end
+        mut peer := stun.Address {}
+        each c in r.channels:
+            if c.number == number and c.ends > now:
+                peer = c.peer
+            end
+        end
+        if peer.port > 0:
+            try echo(r, peer, body, now)
+        end
+        body.Free()
+        ret
+    end
+    mut m := try stun.Decode(d)
+    defer m.Free()
+    if m.class == stun.Class.Request:
+        try handle_request(r, m, now)
+    else m.method == 6:
+        peer := try m.GetAddress(0x0012)
+        mut body := m.Bytes(0x0013).Copy()
+        try echo(r, peer, body, now)
+        body.Free()
+        mem.Free(peer.host as void*)
+    else:
+        r.quiet++
+    end
+end
+
+func lost(w &: Wire): bool:
+    w.count++
+    ret w.count - 1 == w.drop
+end
+
+func pump(c &: turn.Client, r &: Relay, w &: Wire, now: i64) throw:
+    c.Tick(now)
+    mut busy := true
+    until busy:
+        busy = false
+        mut p := c.Poll()
+        if p.Len() > 0:
+            busy = true
+            if not lost(w):
+                try handle(r, p, now)
+                if w.count - 1 == w.twice:
+                    try handle(r, p, now)
+                end
+            end
+        end
+        p.Free()
+        until r.out.Len() > 0:
+            busy = true
+            mut back := r.out.Get(0)
+            r.out.RemoveAt(0)
+            if not lost(w):
+                feed(c, back, w.piece, now)
+                if w.count - 1 == w.twice:
+                    feed(c, back, w.piece, now)
+                end
+            end
+            back.Free()
+        end
+    end
+end
+
+func feed(c &: turn.Client, d: Vector<u8>, piece: int, now: i64):
+    if piece == 0:
+        c.Feed(d, now)
+        ret
+    end
+    mut part := Vector {} as Vector<u8>
+    each b in d:
+        part.Push(b)
+        if part.Len() == piece:
+            c.Feed(part, now)
+            part.Clear()
+        end
+    end
+    if part.Len() > 0:
+        c.Feed(part, now)
+    end
+    part.Free()
+end
+
+func collect(c &: turn.Client, t &: Tally):
+    mut e := c.Read()
+    until e.kind != turn.EventKind.Nothing:
+        if e.kind == turn.EventKind.Allowed:
+            t.allowed++
+        else e.kind == turn.EventKind.Bound:
+            t.bound++
+        else e.kind == turn.EventKind.Refused:
+            t.refused++
+            t.code = e.code
+        else e.kind == turn.EventKind.Data:
+            t.data++
+        end
+        e.Free()
+        e = c.Read()
+    end
+    e.Free()
+end
+
+func wait_for(c &: turn.Client, r &: Relay, w &: Wire, t &: Tally, now: i64, end_at: i64): i64 throw:
+    mut at := now
+    try pump(c, r, w, at)
+    collect(c, t)
+    until c.Deadline() >= (0 as i64) and c.Deadline() <= end_at:
+        at = c.Deadline()
+        try pump(c, r, w, at)
+        collect(c, t)
+    end
+    ret end_at
+end
+
+func login(stream: bool): turn.Settings:
+    ret turn.Settings { username = "user", password = "secret", stream = stream }
+end
+
+func whole(stream: bool, w &: Wire, rounds: int, idle: i64): bool throw:
+    mut r := new_relay(stream)
+    mut t := Tally {}
+    mut c := try turn.NewClient(login(stream))
+    mut now := 1000 as i64
+    try c.Start(now)
+    now = try wait_for(c, r, w, t, now, now + (20000 as i64))
+    mut good := c.Status() == turn.State.Ready and c.Relayed().port == 49152
+    try c.Allow(HOST_A, now)
+    try c.Bind(peer_b(), now)
+    now = try wait_for(c, r, w, t, now, now + (20000 as i64))
+    good = good and t.allowed == 1 and t.bound == 1
+    mut text := bytes("hello")
+    repeat rounds:
+        before := t.data
+        repeat 2:
+            if t.data < before + 2:
+                try c.Send(peer_a(), text, now)
+                try c.Send(peer_b(), text, now)
+                now = try wait_for(c, r, w, t, now, now + (1000 as i64))
+            end
+        end
+        good = good and t.data >= before + 2
+        now = try wait_for(c, r, w, t, now, now + idle)
+    end
+    text.Free()
+    c.Close(now)
+    now = try wait_for(c, r, w, t, now, now + (60000 as i64))
+    good = good and c.Status() == turn.State.Closed and r.released > 0 and r.ends < (0 as i64)
+    good = good and t.refused == 0 and r.framed > 0
+    if w.drop < 0 and w.twice < 0 and w.piece == 0:
+        println "packets",
+            w.count,
+            "requests",
+            r.asked.Len(),
+            "channel data",
+            r.framed,
+            "quiet",
+            r.quiet
+    end
+    c.Free()
+    free_relay(r)
+    ret good
+end
+
+func sweeps() throw:
+    hour := 3600000 as i64
+    half := 1800000 as i64
+    mut day := Wire {}
+    println "udp", try whole(false, day, 3, hour)
+    mut plain := Wire {}
+    println "two half hours", try whole(false, plain, 2, half)
+    total := plain.count
+    mut good := 0
+    repeat total in i:
+        mut w := Wire { drop = i }
+        fine := try whole(false, w, 2, half)
+        good += fine ? 1 : 0
+    end
+    println "each packet lost once", good == total
+    good = 0
+    repeat total in i:
+        mut w := Wire { twice = i }
+        fine := try whole(false, w, 2, half)
+        good += fine ? 1 : 0
+    end
+    println "each packet twice", good == total
+    mut tcp := Wire {}
+    println "stream", try whole(true, tcp, 3, hour)
+    mut small := Wire { piece = 1 }
+    println "stream in single bytes", try whole(true, small, 2, half)
+    mut odd := Wire { piece = 7 }
+    println "stream in pieces", try whole(true, odd, 2, half)
+end
+
+func decode(text: str): stun.Message throw:
+    mut raw := unhex(text)
+    defer raw.Free()
+    ret try stun.Decode(raw)
+end
+
+func address(m: stun.Message, kind: int) throw:
+    a := try m.GetAddress(kind)
+    println "  address", a.host, a.port
+    mem.Free(a.host as void*)
+end
+
+func vectors() throw:
+    mut key := stun.LongTermKey("user", "example.org", "secret")
+    defer key.Free()
+    mut m := try decode(ALLOCATED)
+    println m.class, m.method, m.CheckIntegrity(key), try m.Number(0x000D)
+    try address(m, 0x0016)
+    try address(m, stun.XOR_MAPPED_ADDRESS)
+    m.Free()
+    m = try decode(PERMIT)
+    println m.class, m.method, m.CheckIntegrity(key)
+    try address(m, 0x0012)
+    mut again := stun.NewRequest(8)
+    again.id.Free()
+    again.id = m.id.Copy()
+    try again.AddAddress(0x0012, peer_b())
+    try again.AddAddress(0x0012, peer_a())
+    again.AddText(stun.USERNAME, "user")
+    again.AddText(stun.REALM, "example.org")
+    again.AddText(stun.NONCE, "n1")
+    mut packet := try again.Encode(key, false)
+    written := hex(packet)
+    println "same bytes", written == PERMIT
+    mem.Free(written as void*)
+    packet.Free()
+    again.Free()
+    m.Free()
+    m = try decode(DATA)
+    said := hex(m.Bytes(0x0013))
+    println m.class, m.method, said
+    mem.Free(said as void*)
+    try address(m, 0x0012)
+    m.Free()
+end
+
+func refused(name: str, user: str, method: int, code: int, open: bool) throw:
+    mut r := new_relay(false)
+    r.refuse = method
+    r.refuse_code = code
+    r.open = open
+    mut w := Wire {}
+    mut t := Tally {}
+    mut c := try turn.NewClient(turn.Settings { username = user, password = "secret" })
+    try c.Start(0 as i64)
+    try pump(c, r, w, 0 as i64)
+    if c.Status() == turn.State.Ready:
+        try c.Allow(HOST_A, 0 as i64)
+        try c.Bind(peer_b(), 0 as i64)
+        try pump(c, r, w, 0 as i64)
+    end
+    collect(c, t)
+    println name,
+        c.Status(),
+        c.ErrorCode(),
+        c.Reason(),
+        r.asked.Len(),
+        t.allowed,
+        t.bound,
+        t.refused,
+        t.code
+    c.Free()
+    free_relay(r)
+end
+
+func stale() throw:
+    mut r := new_relay(false)
+    r.nonce_ms = 0
+    mut w := Wire {}
+    mut t := Tally {}
+    mut c := try turn.NewClient(login(false))
+    try c.Start(0 as i64)
+    mut now := try wait_for(c, r, w, t, 0 as i64, 100000 as i64)
+    println "endless stale nonce", c.Status(), c.ErrorCode(), r.asked.Len()
+    c.Free()
+    free_relay(r)
+    r = new_relay(false)
+    r.nonce_ms = 50000
+    c = try turn.NewClient(login(false))
+    try c.Start(0 as i64)
+    now = try wait_for(c, r, w, t, 0 as i64, 1000 as i64)
+    try c.Bind(peer_b(), now)
+    now = try wait_for(c, r, w, t, now, 7200000 as i64)
+    println "nonce changes", c.Status(), r.nonce > 10, r.granted, t.refused
+    c.Free()
+    free_relay(r)
+end
+
+func silent() throw:
+    each stream in [false, true]:
+        mut c := try turn.NewClient(login(stream))
+        try c.Start(0 as i64)
+        mut sent := 0
+        mut last := 0 as i64
+        until c.Deadline() >= (0 as i64):
+            mut p := c.Poll()
+            until p.Len() > 0:
+                sent++
+                p.Free()
+                p = c.Poll()
+            end
+            p.Free()
+            last = c.Deadline()
+            c.Tick(last)
+        end
+        println "no answer", sent, last, c.Status(), c.ErrorCode(), c.Reason()
+        c.Free()
+    end
+end
+
+func ready(stream: bool): turn.Client throw:
+    mut r := new_relay(stream)
+    mut w := Wire {}
+    mut t := Tally {}
+    mut c := try turn.NewClient(login(stream))
+    try c.Start(0 as i64)
+    try pump(c, r, w, 0 as i64)
+    try c.Allow(HOST_A, 0 as i64)
+    try c.Bind(peer_b(), 0 as i64)
+    try pump(c, r, w, 0 as i64)
+    collect(c, t)
+    free_relay(r)
+    ret c
+end
+
+func data_from(c &: turn.Client, text: str): int:
+    mut raw := unhex(text)
+    c.Feed(raw, 0 as i64)
+    raw.Free()
+    mut t := Tally {}
+    collect(c, t)
+    ret t.data
+end
+
+func give(c &: turn.Client, m &: stun.Message, key: Vector<u8>) throw:
+    mut packet := try m.Encode(key, false)
+    c.Feed(packet, 0 as i64)
+    packet.Free()
+    m.Free()
+end
+
+func first_request(c &: turn.Client): stun.Message throw:
+    mut packet := c.Poll()
+    defer packet.Free()
+    ret try stun.Decode(packet)
+end
+
+func kind_of(c &: turn.Client): turn.EventKind:
+    mut e := c.Read()
+    kind := e.kind
+    e.Free()
+    ret kind
+end
+
+func forged() throw:
+    mut c := try ready(false)
+    println "data", data_from(c, DATA)
+    println "channel data",
+        data_from(c, "4000000361626300"),
+        data_from(c, "40000000"),
+        data_from(c, "4000000361")
+    println "unknown channel",
+        data_from(c, "4001000161"),
+        data_from(c, "7fff000161"),
+        data_from(c, "ffff000161")
+    mut none := Vector {} as Vector<u8>
+    defer none.Free()
+    mut m := stun.NewIndication(7)
+    try m.AddAddress(0x0012, stun.Address { host = "203.0.113.77", port = 7000 })
+    m.AddText(0x0013, "evil")
+    try give(c, m, none)
+    println "stranger", kind_of(c)
+    m = stun.NewIndication(7)
+    try m.AddAddress(0x0012, peer_a())
+    try give(c, m, none)
+    println "no data", kind_of(c)
+    m = stun.NewIndication(7)
+    try m.AddAddress(0x0012, peer_a())
+    m.AddText(0x0013, "x")
+    m.AddText(0x0055, "x")
+    try give(c, m, none)
+    println "strange attribute", kind_of(c)
+    c.Free()
+
+    c = try turn.NewClient(login(false))
+    try c.Start(0 as i64)
+    mut r := new_relay(false)
+    mut first := c.Poll()
+    try handle(r, first, 0 as i64)
+    first.Free()
+    c.Feed(r.out.Get(0), 0 as i64)
+    mut signed := try first_request(c)
+    mut wrong := stun.LongTermKey("user", "example.org", "other")
+    each key in [wrong, none]:
+        mut reply := stun.NewReply(signed, true)
+        try reply.AddAddress(0x0016, peer_a())
+        reply.AddNumber(0x000D, 600 as u32)
+        try give(c, reply, key)
+        println "forged success", c.Status()
+        reply = stun.NewReply(signed, false)
+        reply.AddError(486, "full")
+        try give(c, reply, key)
+        println "forged failure", c.Status()
+    end
+    until c.Deadline() >= (0 as i64):
+        c.Tick(c.Deadline())
+    end
+    println "after the wait", c.Status() == turn.State.Failed, c.ErrorCode()
+    wrong.Free()
+    signed.Free()
+    c.Free()
+    free_relay(r)
+end
+
+func answers() throw:
+    mut none := Vector {} as Vector<u8>
+    defer none.Free()
+    each seconds in [0, 1, 600, 2000000000]:
+        mut c := try turn.NewClient(turn.Settings { stream = true })
+        try c.Start(0 as i64)
+        mut asked := try first_request(c)
+        mut reply := stun.NewReply(asked, true)
+        try reply.AddAddress(0x0016, peer_a())
+        reply.AddNumber(0x000D, seconds as u32)
+        try give(c, reply, none)
+        println "lifetime", seconds, c.Status(), c.Deadline(), c.Mapped().port
+        asked.Free()
+        c.Free()
+    end
+    mut c := try turn.NewClient(turn.Settings {})
+    try c.Start(0 as i64)
+    mut asked := try first_request(c)
+    mut reply := stun.NewReply(asked, false)
+    reply.AddError(300, "elsewhere")
+    try reply.AddAddress(0x8003, stun.Address { host = "192.0.2.99", port = 3478 })
+    try give(c, reply, none)
+    println "other server", c.Status(), c.ErrorCode(), c.Alternate().host, c.Alternate().port
+    asked.Free()
+    c.Free()
+end
+
+func lost_server() throw:
+    each case_of in [0, 1, 2]:
+        mut r := new_relay(false)
+        mut w := Wire {}
+        mut t := Tally {}
+        mut c := try turn.NewClient(login(false))
+        try c.Start(0 as i64)
+        mut now := try wait_for(c, r, w, t, 0 as i64, 1000 as i64)
+        try c.Allow(HOST_A, now)
+        try c.Bind(peer_b(), now)
+        now = try wait_for(c, r, w, t, now, 2000 as i64)
+        if case_of == 0:
+            r.ends = 0
+        else:
+            r.refuse = case_of == 1 ? 8 : 9
+        end
+        now = try wait_for(c, r, w, t, now, 590000 as i64)
+        mut text := bytes("hello")
+        mut sent := 0
+        each peer in [peer_a(), peer_b()]:
+            try:
+                try c.Send(peer, text, now)
+                sent++
+            catch:
+                sent += 10
+            end
+        end
+        text.Free()
+        println "later", case_of, c.Status(), c.ErrorCode(), c.Reason(), t.refused, t.code, sent
+        c.Free()
+        free_relay(r)
+    end
+end
+
+func bind_again() throw:
+    each answered in [true, false]:
+        mut r := new_relay(false)
+        mut w := Wire {}
+        mut t := Tally {}
+        mut c := try turn.NewClient(login(false))
+        try c.Start(0 as i64)
+        mut now := try wait_for(c, r, w, t, 0 as i64, 1000 as i64)
+        try c.Bind(peer_a(), now)
+        now = try wait_for(c, r, w, t, now, 2000 as i64)
+        r.refuse = answered ? 8 : 0
+        r.ignore = answered ? 0 : 8
+        now = try wait_for(c, r, w, t, now, 300000 as i64)
+        println "renewal answered", answered, "refused", t.refused, t.code
+        r.refuse = 0
+        r.ignore = 0
+        before := r.asked.Len()
+        try c.Bind(peer_a(), now)
+        try c.Bind(peer_a(), now)
+        now = try wait_for(c, r, w, t, now, now + (100 as i64))
+        mut text := bytes("hello")
+        try c.Send(peer_a(), text, now)
+        now = try wait_for(c, r, w, t, now, now + (100 as i64))
+        text.Free()
+        println "  bound again", r.asked.Len() - before, t.bound, r.framed, t.data
+        c.Free()
+        free_relay(r)
+    end
+end
+
+func not_heard() throw:
+    each method in [8, 9]:
+        mut r := new_relay(false)
+        mut w := Wire {}
+        mut t := Tally {}
+        mut c := try turn.NewClient(login(false))
+        try c.Start(0 as i64)
+        mut now := try wait_for(c, r, w, t, 0 as i64, 1000 as i64)
+        try c.Bind(peer_a(), now)
+        if method == 8:
+            now = try wait_for(c, r, w, t, now, 2000 as i64)
+            println "bound hears", data_from(c, DATA), data_from(c, "4000000161")
+        end
+        r.refuse = method
+        now = try wait_for(c, r, w, t, now, 250000 as i64)
+        println "refused", method, t.refused, data_from(c, DATA), data_from(c, "4000000161")
+        c.Free()
+        free_relay(r)
+    end
+    mut c := try ready(false)
+    c.Close(0 as i64)
+    println "closing", c.Status(), data_from(c, DATA), data_from(c, "4000000161")
+    c.Free()
+end
+
+func slow_caller() throw:
+    mut r := new_relay(false)
+    mut w := Wire {}
+    mut t := Tally {}
+    mut c := try turn.NewClient(login(false))
+    try c.Start(0 as i64)
+    mut now := try wait_for(c, r, w, t, 0 as i64, 1000 as i64)
+    r.ignore = 8
+    try c.Allow(HOST_A, now)
+    try c.Bind(peer_a(), now)
+    try pump(c, r, w, now)
+    mut late := 0
+    now = 250000
+    until now < (400000 as i64):
+        try pump(c, r, w, now)
+        late += c.Deadline() >= (0 as i64) and c.Deadline() <= now ? 1 : 0
+        now += 10 as i64
+    end
+    println "deadlines in the past", late, c.Status()
+    c.Free()
+    free_relay(r)
+end
+
+func same_realm() throw:
+    mut r := new_relay(false)
+    mut w := Wire {}
+    mut c := try turn.NewClient(login(false))
+    try c.Start(0 as i64)
+    try pump(c, r, w, 0 as i64)
+    try c.Allow(HOST_A, 0 as i64)
+    try c.Allow(HOST_B, 0 as i64)
+    mut first := try first_request(c)
+    mut second := try first_request(c)
+    mut none := Vector {} as Vector<u8>
+    mut reply := stun.NewReply(first, false)
+    reply.AddError(438, "stale")
+    reply.AddText(stun.REALM, "example.net")
+    reply.AddText(stun.NONCE, "fresh")
+    try give(c, reply, none)
+    first.Free()
+    first = try first_request(c)
+    realm := hex(first.Bytes(stun.REALM))
+    nonce := hex(first.Bytes(stun.NONCE))
+    println "realm and nonce", realm, nonce, first.CheckIntegrity(r.key)
+    mem.Free(realm as void*)
+    mem.Free(nonce as void*)
+    reply = stun.NewReply(second, true)
+    try give(c, reply, r.key)
+    mut t := Tally {}
+    collect(c, t)
+    println "second answer counts", t.allowed
+    none.Free()
+    first.Free()
+    second.Free()
+    c.Free()
+    free_relay(r)
+end
+
+func family() throw:
+    mut none := Vector {} as Vector<u8>
+    defer none.Free()
+    mut c := try turn.NewClient(turn.Settings { ipv6 = true })
+    println "new", c.Status() == turn.State.New
+    try c.Start(0 as i64)
+    println "connecting", c.Status() == turn.State.Connecting
+    mut asked := try first_request(c)
+    println "family", asked.Has(0x0017), try asked.Number(0x0017), try asked.Number(0x0019)
+    mut reply := stun.NewReply(asked, true)
+    try reply.AddAddress(0x0016, stun.Address { host = "2001:db8::77", port = 50000 })
+    reply.AddNumber(0x000D, 600 as u32)
+    try give(c, reply, none)
+    println c.Relayed().host, c.Relayed().port
+    asked.Free()
+    c.Close(0 as i64)
+    println "closing", c.Status() == turn.State.Closing
+    asked = try first_request(c)
+    reply = stun.NewReply(asked, false)
+    reply.AddError(437, "gone")
+    try give(c, reply, none)
+    asked.Free()
+    mut ended := 0
+    mut e := c.Read()
+    until e.kind != turn.EventKind.Nothing:
+        ended += e.kind == turn.EventKind.Ended ? 1 : 0
+        e.Free()
+        e = c.Read()
+    end
+    e.Free()
+    println "ended", ended, c.Status()
+    c.Free()
+end
+
+func backlog() throw:
+    mut c := try ready(false)
+    mut one := bytes("0")
+    mut sent := 0
+    mut seen := 0
+    mut right := 0
+    repeat 300 in i:
+        one.Set(0, (i % 250) as u8)
+        try c.Send(peer_a(), one, 0 as i64)
+        sent++
+        if i % 3 > 0:
+            mut p := c.Poll()
+            right += p.Len() == 40 and p.Get(36) == ((seen % 250) as u8) ? 1 : 0
+            seen++
+            p.Free()
+        end
+    end
+    mut p := c.Poll()
+    until p.Len() > 0:
+        right += p.Get(36) == ((seen % 250) as u8) ? 1 : 0
+        seen++
+        p.Free()
+        p = c.Poll()
+    end
+    p.Free()
+    println "packets waiting", sent, seen, right
+    one.Free()
+    mut raw := unhex("4000000100")
+    mut fed := 0
+    mut read := 0
+    right = 0
+    repeat 6:
+        repeat 500:
+            raw.Set(4, (fed % 250) as u8)
+            c.Feed(raw, 0 as i64)
+            fed++
+        end
+        repeat fed > 2500 ? 1000 : 400:
+            mut e := c.Read()
+            if e.kind == turn.EventKind.Data:
+                fine := e.peer.host == HOST_B and e.peer.port == 6000 and e.data.Len() == 1
+                right += fine and e.data.Get(0) == ((read % 250) as u8) ? 1 : 0
+                read++
+            end
+            e.Free()
+        end
+    end
+    println "events waiting", fed, read, right, kind_of(c)
+    repeat 1030:
+        c.Feed(raw, 0 as i64)
+    end
+    raw.Free()
+    mut t := Tally {}
+    collect(c, t)
+    println "at most", t.data
+    c.Free()
+end
+
+func broken() throw:
+    each text in [DATA, "40000005616263646500"]:
+        repeat 400 in i:
+            mut c := try ready(false)
+            mut raw := unhex(text)
+            at := i % raw.Len()
+            raw.Set(at, ((raw.Get(at) as int) * 7 + i + 1) as u8)
+            c.Feed(raw, 0 as i64)
+            until raw.Len() > i % 60:
+                raw.Pop()
+            end
+            c.Feed(raw, 0 as i64)
+            raw.Free()
+            c.Free()
+        end
+    end
+    println "broken packets done"
+    each text in ["80000000", "000100030000", "0001000012345678", "4000000100000000"]:
+        mut c := try ready(true)
+        mut raw := unhex(text)
+        c.Feed(raw, 0 as i64)
+        raw.Free()
+        println "stream", text, c.Status(), c.Reason()
+        c.Free()
+    end
+end
+
+func tried(name: str, work: func () throw):
+    try:
+        try work()
+        println name, "fine"
+    catch e:
+        println name, e.kind, e.message
+    end
+end
+
+func limits() throw:
+    long := "x".Repeat(509)
+    each s in [
+        turn.Settings { lifetime = 59 }, turn.Settings {
+            lifetime = 86401
+        }, turn.Settings { max_peers = 0 }, turn.Settings {
+            receive_buffer = 0
+        }, turn.Settings { send_buffer = 1 }, turn.Settings {
+            username = long
+        }
+    ]:
+        try:
+            mut made := try turn.NewClient(s)
+            made.Free()
+        catch e:
+            println e.kind, e.message
+        end
+    end
+    mem.Free(long as void*)
+    mut r := new_relay(false)
+    mut w := Wire {}
+    mut t := Tally {}
+    mut c := try turn.NewClient(turn.Settings {
+        username = "user",
+        password = "secret",
+        max_peers = 2,
+        receive_buffer = 1024,
+        send_buffer = 2000
+    })
+    none := Vector {} as Vector<u8>
+    tried("early", (): try c.Allow(HOST_A, 0 as i64) end)
+    println c.Status(), c.Deadline()
+    try c.Start(0 as i64)
+    tried("twice", (): try c.Start(0 as i64) end)
+    try pump(c, r, w, 0 as i64)
+    tried("name", (): try c.Allow("example.org", 0 as i64) end)
+    tried("port", (): try c.Bind(stun.Address { host = HOST_A }, 0 as i64) end)
+    tried("not allowed", (): try c.Send(peer_a(), none, 0 as i64) end)
+    try c.Bind(peer_a(), 0 as i64)
+    try c.Bind(stun.Address { host = HOST_A, port = 7001 }, 0 as i64)
+    tried("channels", (): try c.Bind(stun.Address { host = HOST_A, port = 7002 }, 0 as i64) end)
+    try c.Allow(HOST_B, 0 as i64)
+    tried("peers", (): try c.Allow("192.0.2.1", 0 as i64) end)
+    try pump(c, r, w, 0 as i64)
+    collect(c, t)
+    mut big := Vector {} as Vector<u8>
+    repeat 65001:
+        big.Push(7 as u8)
+    end
+    tried("big", (): try c.Send(peer_a(), big, 0 as i64) end)
+    until big.Len() > 900:
+        big.Pop()
+    end
+    try c.Send(peer_a(), big, 0 as i64)
+    try c.Send(peer_a(), big, 0 as i64)
+    tried("full", (): try c.Send(peer_a(), big, 0 as i64) end)
+    try pump(c, r, w, 0 as i64)
+    big.Free()
+    collect(c, t)
+    println "kept", t.data, r.got
+    c.Close(0 as i64)
+    tried("closing", (): try c.Send(peer_a(), none, 0 as i64) end)
+    println c.Status()
+    try pump(c, r, w, 0 as i64)
+    println c.Status(), kind_of(c), r.released
+    c.Close(0 as i64)
+    c.Free()
+    free_relay(r)
+end
+
+func closing() throw:
+    mut c := try turn.NewClient(login(false))
+    c.Close(0 as i64)
+    println "before the start", c.Status(), kind_of(c)
+    c.Free()
+    mut r := new_relay(false)
+    mut w := Wire {}
+    c = try turn.NewClient(login(false))
+    try c.Start(0 as i64)
+    mut p := c.Poll()
+    try handle(r, p, 0 as i64)
+    p.Free()
+    mut back := r.out.Get(0)
+    r.out.Clear()
+    c.Feed(back, 0 as i64)
+    back.Free()
+    c.Close(0 as i64)
+    try pump(c, r, w, 0 as i64)
+    println "while asking", c.Status(), r.granted, r.released
+    c.Free()
+    free_relay(r)
+    c = try ready(false)
+    c.Close(0 as i64)
+    mut last := 0 as i64
+    until c.Deadline() >= (0 as i64):
+        last = c.Deadline()
+        c.Tick(last)
+    end
+    println "server is gone", c.Status(), last
+    c.Free()
+end
+
+func main throw:
+    try vectors()
+    try sweeps()
+    try refused("fine", "user", 0, 0, false)
+    try refused("no login needed", "", 0, 0, true)
+    try refused("no name", "", 0, 0, false)
+    try refused("wrong name", "other", 0, 0, false)
+    try refused("quota", "user", 3, 486, false)
+    try refused("permission", "user", 8, 403, false)
+    try refused("channel", "user", 9, 403, false)
+    try stale()
+    try silent()
+    try forged()
+    try answers()
+    try lost_server()
+    try bind_again()
+    try not_heard()
+    try slow_caller()
+    try same_realm()
+    try family()
+    try backlog()
+    try broken()
+    try limits()
+    try closing()
+end

@@ -202,6 +202,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `device.cast` wrote `&after;` in place of `&gt;`, so the title sent to a TV or
+  speaker was not valid XML. A large or hostile device description could also
+  keep `Open` and `Find` busy for minutes.
 - Android apps passed the volume keys to the page, so the volume could not be
   changed, and Ctrl and Alt of a hardware keyboard were read wrongly.
 

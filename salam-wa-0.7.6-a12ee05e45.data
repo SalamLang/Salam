@@ -124374,6 +124374,7 @@ end
 package decimal
 import bigint
 import str
+const _MAX_EXPANDED_DIGITS := 100000
 func _emit_digits(b &: str.StringBuilder, digits: str, scale: int):
 n := str.Len(digits)
 if scale <= 0:
@@ -124534,8 +124535,17 @@ u.Free()
 ret Dec {}
 end
 if neg: bigint.NegateIn(u) end
+mut sc := frac - ex
+if sc < 0:
+if u.IsZero():
+sc = 0
+else sc < (-_MAX_EXPANDED_DIGITS):
+u.Free()
+ret Dec {}
+end
+end
 ok = true
-ret _adopt(u, frac - ex)
+ret _adopt(u, sc)
 end
 @en "ParseOr"
 @fa "تجزیه با پیش فرض"
@@ -161665,7 +161675,7 @@ str.BufAppendChar(sb, 10)
 p++
 continue
 end
-if c < 32 and c != 9:
+if (c < 32 and c != 9) or c == 127:
 _fail(
 err,
 ErrorKind.Syntax,
@@ -161757,6 +161767,16 @@ endpos = p + 1
 ret str.BufStr(sb)
 end
 if c == 10 or c == 13: break end
+if (c < 32 and c != 9) or c == 127:
+_fail(
+err,
+ErrorKind.Syntax,
+"a control character is not allowed in a string",
+p,
+"toml.invalid_string"
+)
+ret ""
+end
 if c == 92:
 if p + 1 >= n:
 p = n
@@ -161807,6 +161827,16 @@ endpos = p + 1
 ret _tsub(s, start, p - start)
 end
 if c == 10 or c == 13: break end
+if (c < 32 and c != 9) or c == 127:
+_fail(
+err,
+ErrorKind.Syntax,
+"a control character is not allowed in a string",
+p,
+"toml.invalid_string"
+)
+ret ""
+end
 p++
 end
 _unterminated(err, n, i, p)
@@ -161906,6 +161936,67 @@ ret false
 end
 end
 ret true
+end
+func _two_digits(bp: i8*, n: int, i: int): int:
+if i + 1 >= n: ret -1 end
+a := _ub(bp, i)
+b := _ub(bp, i + 1)
+if not _is_digit(a) or not _is_digit(b): ret -1 end
+ret (a - 48) * 10 + (b - 48)
+end
+func _days_in(year: int, month: int): int:
+if month == 2:
+if (year % 4 == 0 and year % 100 != 0) or year % 400 == 0: ret 29 end
+ret 28
+end
+if month == 4 or month == 6 or month == 9 or month == 11: ret 30 end
+ret 31
+end
+func _datetime_ok(t: str): bool:
+n := t.Len()
+bp := _bp(t)
+mut i := 0
+mut has_date := false
+if n >= 10 and _ub(bp, 4) == 45:
+hi := _two_digits(bp, n, 0)
+lo := _two_digits(bp, n, 2)
+month := _two_digits(bp, n, 5)
+day := _two_digits(bp, n, 8)
+if hi < 0 or lo < 0 or month < 1 or month > 12 or _ub(bp, 7) != 45: ret false end
+if day < 1 or day > _days_in(hi * 100 + lo, month): ret false end
+has_date = true
+i = 10
+if i == n: ret true end
+sep := _ub(bp, i)
+if sep != 84 and sep != 116 and sep != 32: ret false end
+i++
+end
+hour := _two_digits(bp, n, i)
+minute := _two_digits(bp, n, i + 3)
+if hour < 0 or hour > 23 or minute < 0 or minute > 59 or i + 2 >= n or _ub(bp, i + 2) != 58:
+ret false
+end
+i += 5
+if i < n and _ub(bp, i) == 58:
+sec := _two_digits(bp, n, i + 1)
+if sec < 0 or sec > 60: ret false end
+i += 3
+if i < n and _ub(bp, i) == 46:
+i++
+start := i
+until i < n and _is_digit(_ub(bp, i)): i++ end
+if i == start: ret false end
+end
+end
+if i == n: ret true end
+if not has_date: ret false end
+c := _ub(bp, i)
+if (c == 90 or c == 122) and i + 1 == n: ret true end
+if c != 43 and c != 45: ret false end
+oh := _two_digits(bp, n, i + 1)
+om := _two_digits(bp, n, i + 4)
+if oh < 0 or oh > 23 or om < 0 or om > 59 or i + 3 >= n or _ub(bp, i + 3) != 58: ret false end
+ret i + 6 == n
 end
 func _digits_ok(s: str, lo: int, hi: int, base: int): bool:
 if lo >= hi: ret false end
@@ -162067,7 +162158,29 @@ endpos = ep2
 joined := tok + " " + clock
 mem.Free(tok as void*)
 mem.Free(clock as void*)
+if not _datetime_ok(joined):
+_fail_owned(
+err,
+ErrorKind.Syntax,
+"invalid date or time '" + joined + "'",
+p0,
+"toml.invalid_datetime"
+)
+mem.Free(joined as void*)
+ret value.ValueNull()
+end
 ret value.ValueString(joined)
+end
+if not _datetime_ok(tok):
+_fail_owned(
+err,
+ErrorKind.Syntax,
+"invalid date or time '" + tok + "'",
+p0,
+"toml.invalid_datetime"
+)
+mem.Free(tok as void*)
+ret value.ValueNull()
 end
 ret value.ValueString(tok)
 end
@@ -171460,6 +171573,67 @@ if _skip_noise(lines, r.next) < lines.Len(): r.ok = false end
 _drop_all(lines)
 ret r
 end
+func _hexd(c: int): int:
+if c >= 48 and c <= 57: ret c - 48 end
+if c >= 97 and c <= 102: ret c - 87 end
+if c >= 65 and c <= 70: ret c - 55 end
+ret -1
+end
+func _hex_run(bp: i8*, n: int, at: int, count: int): int:
+if at + count > n: ret -1 end
+mut v := 0
+repeat count in k:
+d := _hexd(_ub(bp, at + k))
+if d < 0: ret -1 end
+v = v * 16 + d
+end
+ret v
+end
+func _put_escape(sb &: str.StringBuilder, bp: i8*, n: int, i: int): int:
+e := _ub(bp, i + 1)
+if e == 34: str.BufAppendChar(sb, 34)
+else e == 92: str.BufAppendChar(sb, 92)
+else e == 110: str.BufAppendChar(sb, 10)
+else e == 116: str.BufAppendChar(sb, 9)
+else e == 114: str.BufAppendChar(sb, 13)
+else e == 48: str.BufAppendChar(sb, 0)
+else e == 47: str.BufAppendChar(sb, 47)
+else e == 97: str.BufAppendChar(sb, 7)
+else e == 98: str.BufAppendChar(sb, 8)
+else e == 101: str.BufAppendChar(sb, 27)
+else e == 102: str.BufAppendChar(sb, 12)
+else e == 118: str.BufAppendChar(sb, 11)
+else e == 32: str.BufAppendChar(sb, 32)
+else e == 78: str.BufAppendCp(sb, 0x85)
+else e == 95: str.BufAppendCp(sb, 0xA0)
+else e == 76: str.BufAppendCp(sb, 0x2028)
+else e == 80: str.BufAppendCp(sb, 0x2029)
+else e == 120 or e == 117 or e == 85:
+mut width := 2
+if e == 117: width = 4 end
+if e == 85: width = 8 end
+mut cp := _hex_run(bp, n, i + 2, width)
+if cp < 0:
+str.BufAppendChar(sb, e)
+ret i + 2
+end
+mut used := i + 2 + width
+if cp >= 0xD800 and cp < 0xDC00 and used + 1 < n and _ub(bp, used) == 92 and _ub(bp, used + 1) == 117:
+low := _hex_run(bp, n, used + 2, 4)
+if low >= 0xDC00 and low < 0xE000:
+cp = 0x10000 + (cp - 0xD800) * 1024 + (low - 0xDC00)
+used += 6
+end
+end
+if cp >= 0xD800 and cp < 0xE000: cp = 0xFFFD end
+if cp > 0x10FFFF: cp = 0xFFFD end
+str.BufAppendCp(sb, cp)
+ret used
+else:
+str.BufAppendChar(sb, e)
+end
+ret i + 2
+end
 func _json_unescape(inner: str): str:
 n := inner.Len()
 bp := _bp(inner)
@@ -171469,16 +171643,7 @@ mut i := 0
 until i < n:
 c := _ub(bp, i)
 if c == 92 and i + 1 < n:
-e := _ub(bp, i + 1)
-if e == 34: str.BufAppendChar(sb, 34)
-else e == 92: str.BufAppendChar(sb, 92)
-else e == 110: str.BufAppendChar(sb, 10)
-else e == 116: str.BufAppendChar(sb, 9)
-else e == 114: str.BufAppendChar(sb, 13)
-else:
-str.BufAppendChar(sb, e)
-end
-i += 2
+i = _put_escape(sb, bp, n, i)
 else:
 str.BufAppendChar(sb, c)
 i++
@@ -171797,18 +171962,7 @@ closed = true
 break
 end
 if c == 92 and i + 1 < n:
-e := _ub(bp, i + 1)
-if e == 34: str.BufAppendChar(sb, 34)
-else e == 92: str.BufAppendChar(sb, 92)
-else e == 110: str.BufAppendChar(sb, 10)
-else e == 116: str.BufAppendChar(sb, 9)
-else e == 114: str.BufAppendChar(sb, 13)
-else e == 48: str.BufAppendChar(sb, 0)
-else e == 47: str.BufAppendChar(sb, 47)
-else:
-str.BufAppendChar(sb, e)
-end
-i += 2
+i = _put_escape(sb, bp, n, i)
 else:
 str.BufAppendChar(sb, c)
 i++
@@ -279239,6 +279393,15 @@ if _lb(lang, i) != _lb(want, i): ret false end
 end
 ret true
 end
+func _region_is(lang: str, want: str): bool:
+n := lang.Len()
+start := _base_len(lang) + 1
+if n - start != want.Len(): ret false end
+repeat want.Len() in i:
+if _lb(lang, start + i) != _lb(want, i): ret false end
+end
+ret true
+end
 func _span_fits(h: str, a: int, b: int, tag: str): bool:
 rn := b - a
 tn := tag.Len()
@@ -279406,12 +279569,58 @@ if m10 == 1 and m100 != 11: ret "one" end
 if m10 >= 2 and m10 <= 4 and (m100 < 12 or m100 > 14): ret "few" end
 ret "many"
 end
-if _base_is(lang, "es") or _base_is(lang, "it") or _base_is(lang, "pt"):
+if _base_is(lang, "pt"):
+if v == 1 or (v == 0 and not _region_is(lang, "pt")): ret "one" end
+if v != 0 and v % 1000000 == 0: ret "many" end
+ret "other"
+end
+if _base_is(lang, "es") or _base_is(lang, "it"):
 if v == 1: ret "one" end
 if v != 0 and v % 1000000 == 0: ret "many" end
 ret "other"
 end
-if _base_is(lang, "ja") or _base_is(lang, "zh") or _base_is(lang, "ko") or _base_is(lang, "th"):
+if _base_is(lang, "pl"):
+if v == 1: ret "one" end
+if m10 >= 2 and m10 <= 4 and (m100 < 12 or m100 > 14): ret "few" end
+ret "many"
+end
+if _base_is(lang, "cs") or _base_is(lang, "sk"):
+if v == 1: ret "one" end
+if v >= 2 and v <= 4: ret "few" end
+ret "other"
+end
+if _base_is(lang, "he") or _base_is(lang, "iw"):
+if v == 1: ret "one" end
+if v == 2: ret "two" end
+ret "other"
+end
+if _base_is(lang, "ro") or _base_is(lang, "mo"):
+if v == 1: ret "one" end
+if v == 0 or (m100 >= 1 and m100 <= 19): ret "few" end
+ret "other"
+end
+if _base_is(lang, "lt"):
+if m10 == 1 and (m100 < 11 or m100 > 19): ret "one" end
+if m10 >= 2 and m10 <= 9 and (m100 < 11 or m100 > 19): ret "few" end
+ret "other"
+end
+if _base_is(lang, "lv"):
+if m10 == 0 or (m100 >= 11 and m100 <= 19): ret "zero" end
+if m10 == 1 and m100 != 11: ret "one" end
+ret "other"
+end
+if _base_is(lang, "sl"):
+if m100 == 1: ret "one" end
+if m100 == 2: ret "two" end
+if m100 == 3 or m100 == 4: ret "few" end
+ret "other"
+end
+if _base_is(lang, "hr") or _base_is(lang, "sr") or _base_is(lang, "bs") or _base_is(lang, "sh"):
+if m10 == 1 and m100 != 11: ret "one" end
+if m10 >= 2 and m10 <= 4 and (m100 < 12 or m100 > 14): ret "few" end
+ret "other"
+end
+if _base_is(lang, "ja") or _base_is(lang, "zh") or _base_is(lang, "ko") or _base_is(lang, "th") or _base_is(lang, "id") or _base_is(lang, "ms") or _base_is(lang, "vi") or _base_is(lang, "my") or _base_is(lang, "km") or _base_is(lang, "lo") or _base_is(lang, "jv"):
 ret "other"
 end
 if v == 1: ret "one" end
@@ -347316,7 +347525,7 @@ const time__I64_MAX = 9223372036854775807n;
 time__I64_MIN47
 const time__I64_MIN = (-9223372036854775808n);
 3
-19715
+19815
 __salz_DateTime57
 function __salz_DateTime() {
     return { epoch: 0n };
@@ -347395,6 +347604,18 @@ function time_pad2(n) {
         return `0${String(BigInt(n))}`;
     }
     return String(BigInt(n));
+}
+10
+time_year4219
+function time_year4(y) {
+    if (y < 0) {
+        return `-${time_year4(__sal_o32(-y, 3))}`;
+    }
+    let text = String(BigInt(y));
+    while (__sal_len(text) < 4) {
+        text = `0${text}`;
+    }
+    return text;
 }
 10
 time__put2182
@@ -347571,12 +347792,12 @@ function time_YearDay(epoch) {
     return __sal_o32(time__tm_field(epoch, 7) + 1);
 }
 15
-time_FormatDate210
+time_FormatDate206
 function time_FormatDate(epoch) {
     let y = time_time_year(epoch);
     let mo = time_time_month(epoch);
     let d = time_time_day(epoch);
-    return `${String(BigInt(y))}-${time_pad2(mo)}-${time_pad2(d)}`;
+    return `${time_year4(y)}-${time_pad2(mo)}-${time_pad2(d)}`;
 }
 15
 time_FormatTime209
@@ -349720,12 +349941,12 @@ if ((__msubj76.tag === 0)) {
     return fallback;
 }
 17
-time_FormatISOUTC372
+time_FormatISOUTC368
 function time_FormatISOUTC(epoch) {
     let y = __sal_o32(time__gm_field(epoch, 5) + 1900);
     let mo = __sal_o32(time__gm_field(epoch, 4) + 1);
     let d = time__gm_field(epoch, 3);
-    return `${String(BigInt(y))}-${time_pad2(mo)}-${time_pad2(d)}T${time_pad2(time__gm_field(epoch, 2))}:${time_pad2(time__gm_field(epoch, 1))}:${time_pad2(time__gm_field(epoch, 0))}Z`;
+    return `${time_year4(y)}-${time_pad2(mo)}-${time_pad2(d)}T${time_pad2(time__gm_field(epoch, 2))}:${time_pad2(time__gm_field(epoch, 1))}:${time_pad2(time__gm_field(epoch, 0))}Z`;
 }
 18
 time_FormatRFC3339461
@@ -458202,6 +458423,13 @@ if m.from == _FROM_PATH and (_name_is(key, m.key) or _name_is(m.key, key)): ret 
 end
 ret false
 end
+func _taken_before(mems: Vector<_Mem>, n: int, key: str): bool:
+repeat n in i:
+m := mems.Get(i)
+if m.from == _FROM_PATH and (_name_is(key, m.key) or _name_is(m.key, key)): ret true end
+end
+ret false
+end
 func _is_lang_key(key: str): bool:
 repeat _detect_kind.Len() in i:
 if _detect_kind.Get(i) == _SRC_QUERY and _detect_arg.Get(i) == key: ret true end
@@ -458244,19 +458472,39 @@ func _is_raw(raws: Vector<bool>, i: int): bool:
 ret i < raws.Len() and raws.Get(i)
 end
 func _read_kv(c: _Call*, sc: _Schema*, d: _Def, keys: Vector<str>, vals: Vector<str>, raws: Vector<bool>, from: int, mems &: Vector<_Mem>): str:
-repeat keys.Len() in i:
+total := keys.Len()
+taken_n := mems.Len()
+mut head := HashMap {} as HashMap<str, int>
+defer head.Free()
+mut chain := Vector {} as Vector<int>
+defer chain.Free()
+mut tail := Vector {} as Vector<int>
+defer tail.Free()
+mut firsts := Vector {} as Vector<bool>
+defer firsts.Free()
+repeat total in i:
 key := keys.Get(i)
-mut first := true
-repeat i in j:
-if keys.Get(j) == key: first = false end
+chain.Push(-1)
+tail.Push(i)
+if head.Has(key):
+h := head.Get(key)
+chain.Set(tail.Get(h), i)
+tail.Set(h, i)
+firsts.Push(false)
+else:
+head.Put(key, i)
+firsts.Push(true)
 end
-if not first or (from == _FROM_QUERY and _is_lang_key(key)): continue end
-if _taken(mems, key): ret "duplicate_key" end
+end
+repeat total in i:
+key := keys.Get(i)
+if not firsts.Get(i) or (from == _FROM_QUERY and _is_lang_key(key)): continue end
+if _taken_before(mems, taken_n, key): ret "duplicate_key" end
 mut group := Vector {} as Vector<int>
 mut j := i
-until j < keys.Len():
-if keys.Get(j) == key: group.Push(j) end
-j++
+until j >= 0:
+group.Push(j)
+j = chain.Get(j)
 end
 ni := _node_for(c, sc, d, key)
 mut is_arr := false
@@ -467434,6 +467682,7 @@ pub raw: str = ""
 pub hdr_pos: int = 0
 pub hdr_end: int = 0
 pub bad_framing: bool = false
+pub bad_version: int = 0
 end
 @en "Context"
 @fa "زمینه"
@@ -467679,6 +467928,7 @@ c.raw = ""
 c.hdr_pos = 0
 c.hdr_end = 0
 c.bad_framing = false
+c.bad_version = 0
 c.method = ""
 c.path = ""
 c.query = ""
@@ -467928,6 +468178,15 @@ pos = amp + 1
 end
 ret str.Clone("")
 end
+func _version_status(req: str, from: int, stop: int): int:
+if stop - from != 8 or not _eq_at(req, from, "HTTP/"): ret 400 end
+p := req as i8 *
+major := p[from + 5] as int
+minor := p[from + 7] as int
+if major < 48 or major > 57 or (p[from + 6] as int) != 46 or minor < 48 or minor > 57: ret 400 end
+if major != 49: ret 505 end
+ret 0
+end
 func _parse_http(ctx: i64, req: str, req_len: int):
 c := _rc(ctx)
 n := req_len
@@ -467935,7 +468194,10 @@ sp1 := req.Find(" ")
 if sp1 < 0: ret end
 c.method = _ctx_own(ctx, req.Substr(0, sp1))
 sp2 := str.IndexFrom(req, " ", sp1 + 1)
-if sp2 < 0: ret end
+if sp2 < 0:
+c.bad_version = 400
+ret
+end
 pathquery := req.Substr(sp1 + 1, sp2 - sp1 - 1)
 qmark := pathquery.Find("?")
 if qmark >= 0:
@@ -467948,6 +468210,7 @@ c.query = ""
 end
 first_crlf := str.IndexFrom(req, "\r\n", sp2 + 1)
 if first_crlf < 0: ret end
+c.bad_version = _version_status(req, sp2 + 1, first_crlf)
 if first_crlf - sp2 - 1 >= 8 and _eq_at(req, sp2 + 1, "HTTP/1.0"):
 c.keep_alive = false
 end
@@ -468207,6 +468470,34 @@ pos = line_end + 2
 end
 ret 0
 end
+func _expects_continue(head: str, head_len: int): bool:
+first_end := _scan_crlf(head, 0, head_len)
+if first_end < 8 or not _eq_at(head, first_end - 8, "HTTP/1.1"): ret false end
+mut pos := first_end + 2
+until pos < head_len:
+line_end := _scan_crlf(head, pos, head_len)
+if line_end < 0 or line_end >= head_len: break end
+colon := _scan_byte(head, pos, line_end, 58)
+if colon >= 0 and colon - pos == 6 and _eq_at_fold(head, pos, "expect"):
+mut vs := colon + 1
+until vs < line_end and _ows_at(head, vs):
+vs++
+end
+mut ve := line_end
+until ve > vs and _ows_at(head, ve - 1):
+ve--
+end
+if ve - vs == 12 and _eq_at_fold(head, vs, "100-continue"): ret true end
+end
+pos = line_end + 2
+end
+ret false
+end
+func _send_continue(fd: i64, head: str, head_len: int):
+if _expects_continue(head, head_len):
+_net_send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n")
+end
+end
 func _bytes_join(a: str, alen: int, b: void *, blen: int): str:
 r := mem.Allocate((alen + blen + 1) as u64)
 if alen > 0: mem.Copy(r, a as void *, alen as u64) end
@@ -468334,10 +468625,13 @@ pending_len &: int,
 req_len &: int,
 owned &: bool,
 oversize &: int,
-spool &: str
+spool &: str,
+nonblock: bool,
+parked &: bool
 ): str:
 owned = false
 req_len = 0
+parked = false
 if pending_len == 0:
 got := _io_recv(fd, scratch, _RD_CHUNK)
 if got <= 0: ret "" end
@@ -468385,10 +468679,23 @@ pending = ""
 pending_len = 0
 mut scan := 0
 mut head_end := str.IndexFrom(buf, "\r\n\r\n", scan)
+mut nul_from := 0
 until head_end < 0:
+if _scan_byte(buf, nul_from, blen, 0) >= 0:
+mem.Free(buf as void *)
+oversize = 400
+ret ""
+end
+nul_from = blen
 if blen >= _max_header_bytes:
 mem.Free(buf as void *)
 oversize = 431
+ret ""
+end
+if nonblock and not _ev_readable(fd, scratch):
+pending = buf
+pending_len = blen
+parked = true
 ret ""
 end
 got := _io_recv(fd, scratch, _RD_CHUNK)
@@ -468421,12 +468728,14 @@ ret ""
 end
 if _spool_threshold > 0 and cl > (_spool_threshold as i64):
 owned = true
+if blen < head_len + (cl as int): _send_continue(fd, buf, head_len) end
 ret _spool_read(
 fd, scratch, buf, blen, head_len, cl as int, pending, pending_len, req_len, spool
 )
 end
 need = head_len + (cl as int)
 if blen < need:
+_send_continue(fd, buf, head_len)
 full := mem.Allocate((need + 1) as u64)
 mem.Copy(full, buf as void *, blen as u64)
 mem.Free(buf as void *)
@@ -468760,6 +469069,17 @@ if fd >= 0: _net_send_all(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n
 keep = false
 ret false
 end
+if _rc(ctx).bad_version != 0:
+if fd >= 0:
+if _rc(ctx).bad_version == 505:
+_net_send_all(fd, "HTTP/1.1 505 HTTP Version Not Supported\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+else:
+_net_send_all(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+end
+end
+keep = false
+ret false
+end
 keep = _rc(ctx).keep_alive
 r := _srv_routers.Get(slot)
 shdr := _srv_shdr.Get(slot)
@@ -468866,18 +469186,33 @@ end
 ret true
 end
 func _conn_step(
-slot: int, fd: i64, ctx: i64, scratch: void *, pending &: str, pending_len &: int, served &: int
+slot: int,
+fd: i64,
+ctx: i64,
+scratch: void *,
+pending &: str,
+pending_len &: int,
+served &: int,
+nonblock: bool,
+parked &: bool
 ): bool:
 mut owned := false
 mut oversize := 0
 mut req_len := 0
 mut spool := ""
-req := _read_request(fd, scratch, pending, pending_len, req_len, owned, oversize, spool)
+req := _read_request(
+fd, scratch, pending, pending_len, req_len, owned, oversize, spool, nonblock, parked
+)
+if parked: ret true end
 if oversize == 431:
 _net_send_all(
 fd,
 "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 )
+ret false
+end
+if oversize == 400:
+_net_send_all(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 ret false
 end
 if oversize != 0:
@@ -468913,7 +469248,8 @@ ctx := salam_ctx_new(fd)
 mut pending := ""
 mut pending_len := 0
 mut served := 0
-until _conn_step(slot, fd, ctx, scratch, pending, pending_len, served):
+mut parked := false
+until _conn_step(slot, fd, ctx, scratch, pending, pending_len, served, false, parked):
 continue
 end
 if pending_len > 0: mem.Free(pending as void *) end
@@ -469576,6 +469912,7 @@ const _EV_CLOSED := 3
 const _EV_FREE := 4
 const _EV_PENDING := 5
 const _EV_GRACE_MS := 1000
+const _EV_HEAD_MS := 20000
 const _EV_BATCH := 8
 mut _ev_ready := false
 mut _ev_mu := sync.NewMutex()
@@ -469586,6 +469923,7 @@ mut _ev_plen := 0 as i64
 mut _ev_served := 0 as i64
 mut _ev_state := 0 as i64
 mut _ev_last := 0 as i64
+mut _ev_hstart := 0 as i64
 mut _ev_owner := 0 as i64
 mut _ev_dead := 0 as i64
 mut _ev_free := 0 as i64
@@ -469677,6 +470015,7 @@ _ev_plen = _ev_table(_EV_MAX)
 _ev_served = _ev_table(_EV_MAX)
 _ev_state = _ev_table(_EV_MAX)
 _ev_last = _ev_table(_EV_MAX)
+_ev_hstart = _ev_table(_EV_MAX)
 _ev_owner = _ev_table(_EV_MAX)
 _ev_dead = _ev_table(_EV_MAX)
 _ev_free = _ev_table(_EV_MAX)
@@ -469754,14 +470093,27 @@ _evs(_ev_last, cid, sync.NowMs())
 if _ev_park(cid, fd, ctl): ret end
 end
 end
+tls_conn := _tls_conn(fd) != null
 until more:
-if not _conn_step(slot, fd, ctx, scratch, pending, pending_len, served):
+mut parked := false
+if not _conn_step(slot, fd, ctx, scratch, pending, pending_len, served, not tls_conn, parked):
 more = false
-else pending_len == 0 and not _io_buffered(fd):
+else parked:
+now := sync.NowMs()
+_evs(_ev_served, cid, served as i64)
+_evs(_ev_plen, cid, pending_len as i64)
+_evs(_ev_pend, cid, (pending as void *) as i64)
+_evs(_ev_last, cid, now)
+if _evg(_ev_hstart, cid) == (0 as i64): _evs(_ev_hstart, cid, now) end
+if _ev_park(cid, fd, ctl): ret end
+else:
+_evs(_ev_hstart, cid, 0 as i64)
+if pending_len == 0 and not _io_buffered(fd):
 _evs(_ev_served, cid, served as i64)
 _evs(_ev_plen, cid, 0 as i64)
 _evs(_ev_last, cid, sync.NowMs())
 if _ev_park(cid, fd, ctl): ret end
+end
 end
 end
 _evs(_ev_served, cid, served as i64)
@@ -469815,7 +470167,14 @@ hi := _ev_hi
 sync.Unlock(_ev_mu)
 repeat hi in cid:
 st := atomic_load(_evp(_ev_state, cid))
-if st == (_EV_IDLE as i64) and idle > (0 as i64) and now - _evg(
+if st == (_EV_IDLE as i64) and _evg(_ev_hstart, cid) != (0 as i64) and now - _evg(
+_ev_hstart, cid
+) > (_EV_HEAD_MS as i64):
+if atomic_cas(_evp(_ev_state, cid), _EV_IDLE as i64, _EV_BUSY as i64):
+_ev_drop(cid)
+atomic_store(_evp(_ev_state, cid), _EV_CLOSED as i64)
+end
+else st == (_EV_IDLE as i64) and idle > (0 as i64) and now - _evg(
 _ev_last, cid
 ) > idle and not _ev_readable(
 _evg(_ev_fd, cid), probe
@@ -469872,6 +470231,7 @@ _evs(_ev_plen, cid, 0 as i64)
 _evs(_ev_served, cid, 0 as i64)
 _evs(_ev_owner, cid, slot as i64)
 _evs(_ev_last, cid, sync.NowMs())
+_evs(_ev_hstart, cid, 0 as i64)
 atomic_store(_evp(_ev_state, cid), _EV_IDLE as i64)
 if _ep_ctl(_ev_epfd, 1, fd, cid, ctl) != 0:
 salam_ctx_free(_evg(_ev_ctx, cid))
@@ -580305,7 +580665,7 @@ pub func FormatISOUTC(epoch: i64): str:
 y := _gm_field(epoch, 5) + 1900
 mo := _gm_field(epoch, 4) + 1
 d := _gm_field(epoch, 3)
-ret conv.FormatInt(y as i64) + "-" + pad2(mo) + "-" + pad2(d) + "T" + pad2(
+ret year4(y) + "-" + pad2(mo) + "-" + pad2(d) + "T" + pad2(
 _gm_field(epoch, 2)
 ) + ":" + pad2(_gm_field(epoch, 1)) + ":" + pad2(_gm_field(epoch, 0)) + "Z"
 end
@@ -580479,6 +580839,14 @@ func time_second(epoch: i64): int: ret _tm_field(epoch, 0) end
 func pad2(n: int): str:
 if n >= 0 and n < 10: ret "0" + conv.FormatInt(n as i64) end
 ret conv.FormatInt(n as i64)
+end
+func year4(y: int): str:
+if y < 0: ret "-" + year4(-y) end
+mut text := conv.FormatInt(y as i64)
+until text.Len() < 4:
+text = "0" + text
+end
+ret text
 end
 func _put2(p: u8 *, at: int, n: int):
 p[at] = (48 + (n / 10) % 10) as u8
@@ -580712,7 +581080,7 @@ pub func FormatDate(epoch: i64): str:
 y := time_year(epoch)
 mo := time_month(epoch)
 d := time_day(epoch)
-ret conv.FormatInt(y as i64) + "-" + pad2(mo) + "-" + pad2(d)
+ret year4(y) + "-" + pad2(mo) + "-" + pad2(d)
 end
 @en "FormatTime"
 @fa "قالب ساعت"

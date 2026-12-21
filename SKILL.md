@@ -2173,6 +2173,7 @@ SubscribeReplier` with `NextMsg(nc, sub, ms)`, `Unsubscribe AutoUnsubscribe`,
   Free every `Clip` with `audio.Free` and every `ByteBuf` with `compress.BufFree`; `Blocks`, `Headers`, `Notes`, `Scale` and friends return vectors the caller frees.
 - Video: **`video.vp8`** decodes and encodes VP8, the video of WebRTC calls, in pure Salam: `NewDecoder(max_width, max_height)` then `Decode(p, n, ok): Frame Ready Reset Free`, one decoder for each stream, whole frames in order.
 - Video files: **`video.webm`** writes VP8 frames and Opus packets into a WebM file: `CreateFile(path, Settings { width, height, audio_channels }): Writer` or `NewWriter(settings)` in memory, then `Video(p, n, time_ms, key)`, `Audio(p, n, time_ms)`, `Close()`, `Free()`.
+- **`video.mp4`** writes H.264 frames (Annex B) and AAC or Opus into an MP4 file with the same calls: `Settings { width, height, rotation, audio_channels, aac, audio_rate, audio_delay }`. No H.264 encoder is included, and `Close()` is required for a playable file.
   A `Frame` is NV12 (`pixels width height stride key shown damaged`), belongs to the decoder until its next call, and its fields go straight into `ui.VideoFrame`; skip it when `shown` is false.
   `Joiner {}` joins RTP payloads: `Push(payload, sequence, timestamp, marker)` is true when `data` is a whole frame, and after `TakeLost()` ask the sender for a key frame. `ParseFrame` and `ParsePayload` read headers only.
   Sending: `NewEncoder(EncoderSettings { width, height, frame_rate, bitrate or quality, max_frame })` then `Encode(nv12, stride, ok): Packet` (`data size key quantizer`, valid until the next call) and `Ready RequestKeyFrame SetBitrate SetFrameRate SetMaxFrame MinMaxFrame Reset Free`. No frame is larger than `max_frame`, key frames included; after a lost or unsent frame call `RequestKeyFrame`. `Splitter { picture = 100 }` cuts a packet into RTP payloads: `Split(packet)` returns the count, `Payload(i)` a vector you free, marker on the last.
@@ -4013,7 +4014,7 @@ Common packages: `str` `رشته`, `math` `ریاضی`, `os` `سیستم عام�
 `audio/aiff` `ایف`,
 `audio/au` `ای‌یو`, `audio/tag` `برچسب صدا`, `audio/music` `موسیقی`,
 `audio/synth` `صداساز`, `audio/midi` `میدی` (each imported under `صدا.`),
-`video/vp8` `وی پی هشت` (imported as `ویدیو.وی پی هشت`), `video/webm` `وب ام` (`ویدیو.وب ام`).
+`video/vp8` `وی پی هشت` (imported as `ویدیو.وی پی هشت`), `video/webm` `وب ام` (`ویدیو.وب ام`), `video/mp4` `ام‌پی‌فور` (`ویدیو.ام‌پی‌فور`).
 
 A few function names, to show the style: `str.Len` `طول`, `str.Split`
 `تفکیک کردن`, `str.Join` `بپیوند`, `str.Trim` `پیرایش`, `str.Replace`

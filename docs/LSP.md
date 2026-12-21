@@ -118,6 +118,8 @@ Send them as `initializationOptions`, or later in
 | `stdlibPath` | the compiler's own lookup | same as `--stdlib-path` |
 | `messages` | from the client's `locale` | `en` or `fa` |
 | `defines` | `[]` | conditional compilation flags, as `-D` takes them |
+| `profile` | `""` | the `[profile.NAME]` of `salam.toml` to check the code with, as `--profile` takes it |
+| `features` | `[]` | features of `salam.toml` to turn on in addition, as `--features` takes them |
 | `formatFixOrder` | `false` | let formatting reorder top-level declarations, like `salam format` |
 | `index` | `true` | analyze every Salam file in the workspace in the background, for references, rename, call hierarchy and code lens |
 | `indexMaxFiles` | `400` | skip the background index when a workspace has more Salam files than this |
@@ -125,6 +127,8 @@ Send them as `initializationOptions`, or later in
 | `switchLintMin` | `4` | the shortest run `switchLint` reports (at least 2) |
 
 A project can also give the editor and `salam check` the values a build script passes, in its `salam.cfg` (found by walking up from the file). A line `const NAME = VALUE` is read like `-dNAME=VALUE` and a line `define NAME = VALUE` like `-DNAME=VALUE`, so names such as `SITE_LANG` in a site are known while editing and checking. A name the `defines` option, or `-d` and `-D` on the command line, already sets is kept. The build ignores these lines.
+
+In a project whose `salam.toml` has `[features]`, the editor turns on the `default` features, or those of `profile` and `features`, the way `salam build` does, so code under a top-level `if NAME:` is checked for that set. A profile or feature that the project does not have leaves it on the default set.
 
 The same can be set on the command line: `salam lsp --stdlib-path=DIR --messages=fa`.
 

@@ -39,7 +39,7 @@ build() {
     rm -rf "$1" "$2"
     cp -R "$root/tests/$lang/ssr/static" "$1"
     toml "$3" >"$1/salam.toml"
-    "$salam" build "$1" --platform=web --ssr="$work/$2" --no-color --log-level=error --lang="$lang" >"$2.log" 2>&1 || {
+    "$salam" build "$1" --platform=web --ssr="$work/$2" --no-color --log-level="$4" --lang="$lang" >"$2.log" 2>&1 || {
         cat "$2.log"
         exit 1
     }
@@ -75,11 +75,13 @@ answers() {
     done
 }
 
-build site on_site on
+build site on_site on info
 echo "== setting on: files"
 files on_site
 echo "== setting on: list"
 sort on_site/public/.noscript
+echo "== setting on: report"
+sed -n 's/^.*static page /static page /p' on_site.log | sort
 serve on_site
 echo "== setting on: server"
 answers
@@ -87,10 +89,12 @@ url_on=$url
 pid_on=$pid
 pid=""
 
-build site2 off_site off
+build site2 off_site off error
 echo "== setting off: files"
 files off_site
 [ ! -e off_site/public/.noscript ] && echo "no list"
+echo "== setting off: report"
+grep -c "static page" off_site.log
 serve off_site
 echo "== setting off: server"
 answers

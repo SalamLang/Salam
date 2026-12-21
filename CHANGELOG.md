@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A page server can list parameter routes in `sitemap.xml`: `sitemap_paths = "PostPaths"` in the `[web]` table of `salam.toml` names a `server func` returning `Vector<str>`, which the server calls when it answers `/sitemap.xml`. Fixes #6249.
 - A `db.Pool` connection can bind parameters. `db.NewPoolOpenBound(limit, open)` takes an opener that returns a `dyn db.BoundConnection` (`sqlite.BoundConn`, `mysql.BoundConn` or `postgres.BoundConn`), `db.AddBound(pool, c)` adds one, and `db.ArgsConn(pool, lease)` gives the leased connection as a `dyn db.ArgsConnection`. A lease without binding gives one whose `Ok()` is false. `db.NewPoolOpen`, `db.Add` and `db.Conn` work as before. Checked on SQLite, PostgreSQL 16 and MariaDB 11.4. Fixes #5868.
 - A page server can stream a route: list it in `public/_stream` and the answer starts with preload links for the style sheet and the script before the render runs, so the browser fetches them while server functions work. The status is always 200 on such a route. See "Streamed routes" in docs/design/SERVER.md. Part of #6240.
 - `db.postgres` can load and export rows with COPY: `CopyFrom(db, sql, data)` runs `COPY ... FROM STDIN` and returns the number of rows, and `CopyTo(db, sql, ok)` returns the output of `COPY ... TO STDOUT`. Before, `COPY FROM STDIN` was refused and the output of `COPY TO STDOUT` was dropped. Part of #5868.
@@ -169,6 +170,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - `salam serve --render` rebuilds faster after a source change on x86_64 Linux: the server build of the dev loop keeps each std package as an object in the package cache and compiles again only what changed. `salam build --platform=web --ssr` still builds the server whole. `SALAM_PKG_CACHE=0` turns it off. Part of #6020.
+- A temporary row such as `grid.Get(0)` passed with a callback that grows it, to a function that hands both on (or to a public, generic, `throw` or method function), is E258. Before it compiled and read freed memory. Part of #5391.
 - Passing a lambda or other Salam function value to a `func` parameter of an `extern` C function is now a compile error instead of a crash; declare the parameter `void*` and pass `&name` (#6260).
 - SSR: a form with a literal action under a nested path (`action = "/fa/contact"`) reaches the server func named by the last segment instead of answering 404. Router routes that answer POST keep priority (#6248).
 - C backend: an array built from other arrays (`[first, first]`) or chosen by an `if` expression now compiles, for globals, locals and assignments (#6207).

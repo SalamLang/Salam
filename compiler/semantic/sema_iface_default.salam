@@ -54,7 +54,7 @@ func idf_fill(a &: at.Ast, owner: int, iface: int, need_all: bool, skip: str):
     end
 end
 
-func idf_alias_method(a &: at.Ast, owner: int, iface_method: int): bool:
+func idf_alias_method(a &: at.Ast, owner: int, iface_method: int): int:
     m := at.Get(a, iface_method)
     al := at.Aliases(a, m.ext)
     want := m.list.Len()
@@ -67,12 +67,49 @@ func idf_alias_method(a &: at.Ast, owner: int, iface_method: int): bool:
         mut k := 1
         until k < al.Len():
             if su_ident_eq(al.Get(k), om.name):
-                ret true
+                ret o.list.Get(i)
             end
             k += 2
         end
     end
-    ret false
+    ret 0
+end
+
+func idf_forward(a &: at.Ast, owner: int, iface_method: int, target: int):
+    if at.Get(a, target).is_throws or at.Get(a, target).is_static:
+        embed_adopt_alias(a, owner, iface_method)
+        ret
+    end
+    sp := span_of(a, target)
+    fwd := at.Clone(a, target)
+    mut fv := at.Get(a, fwd)
+    fv.name = at.Get(a, iface_method).name
+    fv.ext = 0
+    fv.is_embedded = true
+    th := new_node_at(a, at.AST_THIS, sp)
+    cm := new_node_at(a, at.AST_MEMBER, sp)
+    at.SetName(a, cm, at.Get(a, target).name)
+    mut cmv := at.Get(a, cm)
+    cmv.a = th
+    at.Put(a, cm, cmv)
+    call := new_node_at(a, at.AST_CALL, sp)
+    mut cv := at.Get(a, call)
+    cv.a = cm
+    at.Put(a, call, cv)
+    repeat fv.list.Len() in i:
+        arg := new_node_at(a, at.AST_IDENTIFIER, sp)
+        at.SetName(a, arg, at.Get(a, fv.list.Get(i)).name)
+        at.AddChild(a, call, arg)
+    end
+    st := new_node_at(a, fv.ty != 0 ? at.AST_RETURN : at.AST_EXPR_STMT, sp)
+    mut stv := at.Get(a, st)
+    stv.a = call
+    at.Put(a, st, stv)
+    blk := new_node_at(a, at.AST_BLOCK, sp)
+    at.AddChild(a, blk, st)
+    fv.a = blk
+    at.Put(a, fwd, fv)
+    at.AddChild(a, owner, fwd)
 end
 
 func idf_adopt(a &: at.Ast, owner: int, iface: int, need_all: bool):
@@ -84,7 +121,7 @@ func idf_adopt(a &: at.Ast, owner: int, iface: int, need_all: bool):
         if m.kind != at.AST_FUNC_DEF or idf_has_method(a, owner, m.name):
             continue
         end
-        if idf_alias_method(a, owner, mid):
+        if idf_alias_method(a, owner, mid) != 0:
             aliased++
         else m.a == 0 and need_all:
             ret
@@ -96,9 +133,12 @@ func idf_adopt(a &: at.Ast, owner: int, iface: int, need_all: bool):
     repeat iv.list.Len() in j:
         mid2 := iv.list.Get(j)
         m2 := at.Get(a, mid2)
-        if m2.kind == at.AST_FUNC_DEF and not idf_has_method(a, owner, m2.name) and
-            idf_alias_method(a, owner, mid2):
-            embed_adopt_alias(a, owner, mid2)
+        if m2.kind != at.AST_FUNC_DEF or idf_has_method(a, owner, m2.name):
+            continue
+        end
+        target := idf_alias_method(a, owner, mid2)
+        if target != 0:
+            idf_forward(a, owner, mid2, target)
         end
     end
 end

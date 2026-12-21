@@ -134,6 +134,7 @@ function built() {
       manifest.scope === "./" &&
       manifest.display === "standalone" &&
       manifest.icons[0].sizes === "512x512" &&
+      manifest.icons[1].purpose === "maskable" &&
       manifest.shortcuts[0].url === "./about",
     JSON.stringify(manifest),
   );
@@ -222,6 +223,64 @@ async function installable(browser, site) {
   }
   check("Remove takes the offline copy away", left === "0 0 ", left);
   check("no page errors", errors.length === 0, errors.join(" | "));
+  await context.close();
+}
+
+async function push(browser, site) {
+  site.dir = "one";
+  const context = await browser.newContext();
+  await context.grantPermissions(["notifications"], { origin: site.base });
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  let registration = "";
+  cdp.on("ServiceWorker.workerRegistrationUpdated", (e) => {
+    for (const one of e.registrations)
+      if (!one.isDeleted) registration = one.registrationId;
+  });
+  await cdp.send("ServiceWorker.enable");
+  await page.goto(site.base + "/");
+  await until(page, "seen", "ready");
+  for (let i = 0; i < 50 && !registration; i++) await page.waitForTimeout(100);
+  const deliver = async (data) => {
+    await cdp.send("ServiceWorker.deliverPushMessage", {
+      origin: site.base,
+      registrationId: registration,
+      data,
+    });
+  };
+  const notices = () =>
+    page.evaluate(async () => {
+      const made = await (
+        await navigator.serviceWorker.ready
+      ).getNotifications();
+      return made
+        .map((n) => [n.title, n.body, n.tag, n.data.url].join(","))
+        .sort();
+    });
+  await deliver(
+    JSON.stringify({ title: "New", body: "Order", tag: "a", url: "./about" }),
+  );
+  await deliver("plain words");
+  let seen = [];
+  for (let i = 0; i < 50 && seen.length < 2; i++) {
+    seen = await notices();
+    await page.waitForTimeout(100);
+  }
+  const app = seen.find((n) => n.includes("plain words")) || "";
+  check(
+    "a push message is shown",
+    seen.includes("New,Order,a,./about"),
+    seen.join(" | "),
+  );
+  check(
+    "a push of plain text takes the app name",
+    app.endsWith(",plain words,,") && app.length > 14,
+    seen.join(" | "),
+  );
+  const gone = await page.evaluate(
+    () => new Promise((done) => window.__salam_pwa.unsubscribe(done)),
+  );
+  check("nothing to unsubscribe", gone === false, gone);
   await context.close();
 }
 
@@ -816,6 +875,7 @@ async function sharedHash(browser, site) {
     built();
     await offlineOnly(browser, site);
     await installable(browser, site);
+    await push(browser, site);
     await storage(browser, site);
     await split(browser, site);
     await shared(browser, site);

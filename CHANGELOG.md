@@ -159,6 +159,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - Page server render cache: a purge (by tag, prefix or all) that lands while a page is still rendering now keeps that render out of the cache, so the old data is no longer served until the TTL ends.
+- `api` metrics count a method outside the standard list as `other`, so clients that send made up methods can no longer add series without limit.
+- A bounded `db.Pool` no longer moves its storage while connections are added, so `db.Conn` on another thread cannot read freed memory.
 - A global or constant initialized from another array or struct now gets its own copy in the `vm` and `tree` interpreters and with `--platform=js`, as in native and C builds. Before, writing to it also changed the source, even a constant. Fixes #6193.
 - The C backend no longer stops with `expected expression` when a program uses an array constant of another package, such as `x := util.Table`, `each v in util.Table` or `util.Table[1]`. Fixes #6192.
 - `sitemap_lastmod` in the `[web]` table of `salam.toml` (`"build"` or a date such as `"2026-12-01"`) adds a `lastmod` to every `sitemap.xml` entry; another value is a warning. Part of #5939.

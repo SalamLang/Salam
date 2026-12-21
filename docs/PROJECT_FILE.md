@@ -20,6 +20,7 @@ except `--sign`, which also reads the `salam.toml` next to that file.
 | `[design]`                     | `design`                                                                                                                                                                                                                          | page builds                                                           |
 | `[format]`                     | `line-width`                                                                                                                                                                                                                      | `salam format` and editor formatting                                  |
 | `[test]`                       | `dirs`, `exclude`, `backend`, `flags`                                                                                                                                                                                             | `salam test` with no path; see [TESTING.md](TESTING.md)               |
+| `[feature_files]`              | feature name to the files and folders that exist only with it                                                                                                                                                                     | `salam build`, `run`, `check`, `test`, `routes`, `migrate`; see below |
 | `[features]`, `[profile.NAME]` | `default` and one list of required features per feature; `features`, `default_features`, `debug`, `optimize`, `backend`                                                                                                           | `salam build`, `run`, `check` and `test`; see below                   |
 | `[dependencies]`, `[native]`   | see [PACKAGES.md](PACKAGES.md)                                                                                                                                                                                                    | the package manager                                                   |
 
@@ -283,7 +284,16 @@ end
 
 `salam check --all-profiles` runs `check` once for each `[profile.NAME]` table, with the other options unchanged, and exits 1 when any of them fails. It cannot be used with `--profile`, and the project must have at least one profile.
 
-Optional dependencies and files that belong to a feature are not part of this yet (issue #5876).
+### [feature_files]: files that belong to a feature
+
+```toml
+[feature_files]
+commerce = ["routes/shop/", "migrations/002_orders.sql"]
+```
+
+A path is a file or a folder (ends in `/`) relative to the folder of `salam.toml`. A listed file is part of the project when at least one feature that lists it is on; otherwise the compiler does not read it, so it adds no route, type, function or page, and `salam migrate` does not see a listed migration. A file that no list names is always part of the project. A key that is not a feature, a path that does not exist and a path outside the project are errors. `salam routes` and `salam migrate` take `--profile` and `--features` like the build commands.
+
+Not done yet: an `include` of a file that is off is not reported, a migration that is added later than a higher numbered one is not treated as late, and `salam migrate down` does not know which migration was applied last. Optional dependencies are not part of this yet (issue #5876, RFC 0001).
 
 ## [serve]: the dev server
 

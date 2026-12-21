@@ -146,6 +146,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `encoding.yaml` decodes the `\x`, `\u` and `\U` escapes of a double quoted string (a JSON style surrogate pair too), and `\a`, `\b`, `\e`, `\f`, `\v`, `\N`, `\_`, `\L`, `\P` and the escaped space. Before, the backslash was dropped and `"\u0633"` read as `u0633`, which broke JSON text with `\u` escapes read as YAML. Fixes #6122.
 - `time.FormatDate`, `FormatISO`, `FormatISOUTC` and `FormatRFC3339` write the year with four digits (`0999-12-31`, not `999-12-31`), as ISO 8601 and RFC 3339 require, so the text sorts and reads back. Fixes #6123.
 - `csv.WriteAll` and `csv.WriteLine` write a row whose only field is empty as `""` and not as an empty line, so the row is still there when the text is read back (`ReadAll` skips empty lines). Fixes #6121.
 - `docker/install.sh` (the Docker image build) now compares the release ZIP with its published `.sha256` file and stops on a mismatch, and it refuses a `--version` that is not made of letters, digits, dots, dashes and underscores. A release without a checksum file installs with a warning. Fixes #6107.

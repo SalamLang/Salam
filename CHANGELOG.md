@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `salam init --type=api` also writes a `Dockerfile`, a `compose.yaml` and a `.dockerignore`: a two stage image (build with `basemax/salam`, run the one static server file as a non-root user) that sets `HOST=0.0.0.0` and `PORT=8080`, so `docker compose up --build` serves the API. The image build needs a compiler that builds `salam.toml` API projects (after 0.7.6). Part of #1311.
 - The lesson on packages (English and Persian) has a section on the files that `salam` writes (`.salam-build/`, the program, `dist/`, `salam.lock`, the package folders) and how to move or remove them, with a link to `docs/GENERATED_FILES.md`.
 - The API lessons (English and Persian) say that `salam migrate` takes `mysql://` and `mariadb://` addresses, describe the started mark and the warning for MySQL and MariaDB (`StartedVersion`, `ClearStarted`, `MigrationWarning`), and explain upload spooling (`http.SetSpoolThreshold`, `SetRouteMaxBody`, `Upload.OnDisk`). The lesson on tools no longer says that `mysql://` is refused.
 - The server rendering lesson (English and Persian) now covers plain HTML forms that post to a server func (`ssr.FormError`), the `[web]` settings of a page server (`security`, `[web.headers]`, `server_header`, `cors`, `long_cache`, `csp`, `sitemap` with `robots.txt`, `static_pages`) and how `salam serve --render` copies changed `public/` files into the running build. `docs/PROJECT_FILE.md` lists the keys.
@@ -141,6 +142,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The archived books list their contributors: the English intro book includes its existing contributors chapter, and the Persian intro book has a new one whose table of commit counts comes from `books/gen-contributors-fa.sh` (names and counts only, bots left out).
 - A page server matches the rules of `public/_headers` and `[web.headers]` against the request path with repeated slashes collapsed, so `//admin/x.txt` gets the same headers as `/admin/x.txt` (it serves the same file). A form post with many distinct fields no longer takes quadratic time: 80000 fields took 44 s, now well under a second.
 - Request bodies above `SetSpoolThreshold` are written to a spool file with a random name, created only if it does not exist yet and readable by the server's user only (mode 0600), and so are the multipart file parts cut from it. Before, the name was the process id plus a counter and the file was world readable.
 - API projects: a list that a handler returns, as `Vector<T>` or as the `items` of `api.Page<T>`, is freed when the answer has been sent, if the compiler can show that the call made it and nothing else holds it. 5000 calls of a list endpoint left 5020 allocations and 520 kB behind, and now leave 20 allocations and 533 bytes. A list that `store/` or a global keeps, a list from a std function and every shape the compiler cannot follow are left alone. Only the buffer is freed, not what the items point to. An output struct with list fields of its own is not covered yet. Part of #5873.

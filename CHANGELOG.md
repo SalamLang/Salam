@@ -169,6 +169,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `web.browser` frees the request headers it builds after a call on native platforms, and `salam check` of `net.ssr` and `web.browser` no longer reports those containers.
 - A struct method with a Persian name is no longer renamed to the English method of an imported interface. The struct keeps the method under its own name and gets the English one next to it, so direct calls and the program's own interfaces keep working. Fixes #6272.
 - `api`: a handler that copies its output struct to a second name, or passes it to a function, no longer frees the lists of that struct after the reply, which could free a list another holder still used. Fixes #6271.
 - `salam serve --render` rebuilds faster after a source change on x86_64 Linux: the server build of the dev loop keeps each std package as an object in the package cache and compiles again only what changed. `salam build --platform=web --ssr` still builds the server whole. `SALAM_PKG_CACHE=0` turns it off. Part of #6020.

@@ -1,0 +1,229 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package usb
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import env
+    import gui.device
+    import mem
+    import os
+    import sort
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func open(path: str, flags: int, ...): int
+        func close(fd: int): int
+        func read(fd: int, out: void*, count: usize): size
+    end
+
+    mut _raw_dir := ""
+    mut _raw_now := Vector {} as Vector<u8>
+    mut _raw_changed := false
+    mut _raw_watch := 0
+    mut _raw_buf := null as u8*
+
+    func _load(dir: str, name: str, file: str): int:
+        path := dir + "/" + name + "/" + file
+        fd := open(path, 0x80000)
+        mem.Free(path as void*)
+        if fd < 0:
+            ret 0
+        end
+        n := read(fd, _raw_buf as void*, 255 as usize) as int
+        close(fd)
+        mut end_at := n > 0 ? n : 0
+        until end_at > 0 and _raw_buf[end_at - 1] <= (32 as u8):
+            end_at--
+        end
+        repeat end_at in i:
+            if _raw_buf[i] < (32 as u8):
+                _raw_buf[i] = 32 as u8
+            end
+        end
+        ret end_at
+    end
+
+    func _value(dir: str, name: str, file: str, base: int): int:
+        n := _load(dir, name, file)
+        mut v := 0
+        repeat n in i:
+            c := _raw_buf[i] as int
+            mut d := base
+            if c >= 48 and c <= 57:
+                d = c - 48
+            else c >= 97 and c <= 102:
+                d = c - 87
+            else c >= 65 and c <= 70:
+                d = c - 55
+            end
+            if d >= base or v > 0xffffff:
+                break
+            end
+            v = v * base + d
+        end
+        ret v
+    end
+
+    func _digits(out &: Vector<u8>, value: int):
+        if value >= 10:
+            _digits(out, value / 10)
+        end
+        out.Push((48 + value % 10) as u8)
+    end
+
+    func _text(out &: Vector<u8>, dir: str, name: str, file: str):
+        n := _load(dir, name, file)
+        repeat n in i:
+            out.Push(_raw_buf[i])
+        end
+    end
+
+    func _field(out &: Vector<u8>, mark: int, value: int):
+        out.Push(mark as u8)
+        _digits(out, value)
+    end
+
+    func _interfaces(out &: Vector<u8>, port: str, names: Vector<str>):
+        mut first := true
+        each name in names:
+            if _belongs(name, port):
+                if not first:
+                    out.Push(44 as u8)
+                end
+                first = false
+                _digits(out, _value(_raw_dir, name, "bInterfaceNumber", 16))
+                _field(out, 46, _value(_raw_dir, name, "bInterfaceClass", 16))
+                _field(out, 46, _value(_raw_dir, name, "bInterfaceSubClass", 16))
+                _field(out, 46, _value(_raw_dir, name, "bInterfaceProtocol", 16))
+            end
+        end
+    end
+
+    func _belongs(name: str, port: str): bool:
+        n := port.Len()
+        if name.Len() <= n or not name.StartsWith(port):
+            ret false
+        end
+        ret (name as u8*)[n] == (58 as u8)
+    end
+
+    func _record(out &: Vector<u8>, port: str, address: int, names: Vector<str>):
+        repeat port.Len() in i:
+            out.Push((port as u8*)[i])
+        end
+        _field(out, 45, address)
+        _field(out, 31, _value(_raw_dir, port, "idVendor", 16))
+        _field(out, 31, _value(_raw_dir, port, "idProduct", 16))
+        _field(out, 31, _value(_raw_dir, port, "bDeviceClass", 16))
+        _field(out, 31, _value(_raw_dir, port, "busnum", 10))
+        _field(out, 31, address)
+        out.Push(31 as u8)
+        _text(out, _raw_dir, port, "manufacturer")
+        out.Push(31 as u8)
+        _text(out, _raw_dir, port, "product")
+        out.Push(31 as u8)
+        _text(out, _raw_dir, port, "serial")
+        out.Push(31 as u8)
+        _interfaces(out, port, names)
+    end
+
+    func _scan(out &: Vector<u8>):
+        names := os.ListDir(_raw_dir)
+        defer names.FreeAll()
+        sort.Sort(names)
+        each name in names:
+            if not name.StartsWith("usb") and not name.Includes(":"):
+                address := _value(_raw_dir, name, "devnum", 10)
+                if address > 0:
+                    if out.Len() > 0:
+                        out.Push(30 as u8)
+                    end
+                    _record(out, name, address, names)
+                end
+            end
+        end
+    end
+
+    func _differs(now: Vector<u8>): bool:
+        if now.Len() != _raw_now.Len():
+            ret true
+        end
+        repeat now.Len() in i:
+            if now[i] != _raw_now[i]:
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func _look():
+        mut now := Vector {} as Vector<u8>
+        _scan(now)
+        if _differs(now):
+            _raw_now.Clear()
+            each x in now:
+                _raw_now.Push(x)
+            end
+            _raw_changed = true
+        end
+        now.Free()
+    end
+
+    func _os_supported(): bool:
+        ret true
+    end
+
+    func _os_start(): bool:
+        if _raw_buf == null:
+            _raw_buf = mem.AllocateZeroed(256 as u64) as u8*
+        end
+        if _raw_dir.Len() == 0:
+            _raw_dir = env.Get("SALAM_USB") + "/sys/bus/usb/devices"
+        end
+        _raw_now.Clear()
+        _raw_changed = false
+        _raw_watch = device.Watch(500, ():
+            _look()
+            ret _raw_changed
+        end)
+        ret true
+    end
+
+    func _os_stop():
+        if _raw_watch != 0:
+            device.Unwatch(_raw_watch)
+            _raw_watch = 0
+        end
+        _raw_now.Clear()
+        _raw_changed = false
+    end
+
+    func _os_poll(): bool:
+        _look()
+        changed := _raw_changed
+        _raw_changed = false
+        ret changed
+    end
+
+    func _os_list(): str:
+        n := _raw_now.Len()
+        cell := mem.AllocateZeroed((n + 1) as u64) as u8*
+        repeat n in i:
+            cell[i] = _raw_now[i]
+        end
+        ret cell as str
+    end
+end

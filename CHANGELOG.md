@@ -9,6 +9,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Added
 
 - A new package `web.presentation` (Persian `وب.ارائه`) shows a page on a second screen with the Presentation API and sends a video to a TV with the Remote Playback API or AirPlay, for slides with notes and cast buttons in web builds. Part of #5694.
+- `device.usb` (Persian `دستگاه.یو اس بی`) lists the USB devices of a Linux computer with vendor and product numbers, names, serial and interfaces, and reports when one is plugged in or pulled out. It does not open a device or transfer data, and the other systems report no support. Tested with a fake device tree, not with real hardware. Part of #5659.
 - A new package `video.mp4` (Persian `ویدیو.ام‌پی‌فور`) writes MP4 files from H.264 frames and AAC or Opus sound, to a file or to memory, with rotation for portrait recordings. Part of #5652.
 - `tls.VerifySignature` checks RSA and ECDSA signatures with a public key or certificate, `tls.VerifyChainPEM` checks a certificate chain against roots you choose without a hostname, and `tls.CertExtensionPEM` reads a certificate extension, for attestation and signed challenges on a server. Part of #5690.
 - `device.system` on Linux also reports the lid, the screen lock and user switches, memory pressure, the network coming and going, and changes of the system language, time zone and clock. Part of #5693.
@@ -217,6 +218,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `device.midiport` on Linux closes an open port when its device is pulled out, also when an identical one is back before the next update. Before, the port list looked unchanged, so the old file stayed open and `IsOpen` stayed true. Tested with a fake device folder, not with real hardware. Fixes #6044.
 - 32-bit Windows programs that use `device.midiport`, `device.gamepad`, `device.system` or `device.screen` link again. `LoadLibraryA`, `GetMessageTime`, `VirtualFree` and four functions of `device.screen` were missing from the list of stdcall functions, so the link failed with `undefined symbol: _LoadLibraryA`. Fixes #6318.
 - The compiler passes its own ownership check again: `salam check compiler/main.salam` failed with E347 in the code for `salam check --all-profiles`. Fixes #6339.
 - `tls` refuses a DER length that would overflow its reader and an ECDSA signature with bytes after it, and certificate times are compared and written in UTC instead of local time. Fixes #6360, fixes #6361.

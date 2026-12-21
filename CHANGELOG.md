@@ -12,6 +12,19 @@ All notable changes to the Salam compiler and standard library. Salam is before 
   middle button presses, and `--tv` (or `tv = true`) adds the TV launcher
   entry. (Part of #5699)
 
+- `device.printer` (`دستگاه.چاپگر`): list printers and print files through CUPS
+  on Linux, macOS and BSD, open the print window in a web page, and build
+  ESC/POS receipts for thermal printers. (Part of #5672)
+
+- `device.cast` (`دستگاه.پخش`): find DLNA/UPnP TVs and speakers on the local
+  network and play, pause, seek and set the volume. (Part of #5694)
+
+- Installable web apps (`pwa = true`) show push messages: the service worker displays them and opens the app on a click, `web.pwa` has `Subscribe` and `Unsubscribe`, and `webpush.SubscriptionFrom` reads the subscription on the server. `maskable_icon` in `[web]` adds a maskable icon to the manifest. Part of #5679.
+- `net.webrtc.peer` connects WebRTC data channels over UDP: create an offer or answer, pass it to the other side and send text and bytes. With Chromium on the same machine it works in both directions, as offerer and as answerer. No audio, video or TURN yet. Part of #5653.
+- `web.passkey` can suggest passkeys in the name field of a sign-in form: give the field `autocomplete = "username webauthn"` and call `SuggestSignIn`; `HasSuggestions` says whether the browser can. Checked in headless Chromium with a virtual authenticator. Part of #5683.
+- `gui.device` on Linux and Windows desktops can take links: `RegisterURLScheme` and `UnregisterURLScheme` make the program the handler of `myapp:` links for the current user, and `LaunchURL` and `OnOpenURL` now give the link the program was started with. `CanRegisterURLScheme` says whether it is possible. Windows was type checked and linked, not run. Part of #5664.
+- `video.webm` writes WebM files from VP8 frames and Opus packets, to a file as the recording runs (`webm.CreateFile`) or into memory (`webm.NewWriter`), with an index for seeking and the length written on `Close`. Persian `ویدیو.وب ام`. Part of #5652.
+- `device.camera` has a test pattern camera on every platform: `camera.UseTestPattern(true)` (Persian `دوربین.به کارگیری الگوی آزمایشی`) replaces the real cameras with two made up ones that deliver known colour bars, so camera code can be tested without a camera or a permission dialog; `camera.NextTestFrame()` makes the next frame and runs the hooks. Part of #5649.
 - `device.sound` has a Windows backend (`winmm`, loaded when first used): capture and playback on the default devices with the same calls as on Linux. It cross-builds for x86-64 and x86 Windows; it has not been run on Windows. Part of #5662.
 - `device.sound` works in web pages: capture through `getUserMedia` and an `AudioWorklet` at any rate from 8000 to 48000 Hz, and playback through the Web Audio API, with the same calls as on phones and Linux. `examples/mobile/sound` records three seconds and plays them back, or sends the microphone to the speaker with echo cancellation. Checked in headless Chromium with its fake microphone, not in other browsers. Part of #5650.
 - `device.authsession` works in web pages: the sign-in page opens in a new window, the callback must be on the page's own origin, and the window is closed once it gets there. `Loopback` returns that origin plus the path. A provider that sends `Cross-Origin-Opener-Policy: same-origin` shows as cancelled. Tested with a stand-in window in node, not in a browser. Part of #5696.
@@ -179,6 +192,11 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - Android apps passed the volume keys to the page, so the volume could not be
   changed, and Ctrl and Alt of a hardware keyboard were read wrongly.
 
+- Web and JavaScript builds: locking a `sync` mutex, `RWMutex` included, works instead of stopping with `ReferenceError: pthread__mutex__init is not defined`, and code that would have to wait, such as a thread pool, now says that it is not supported in the browser build. Part of #5681.
+- `os.dbus`: a signal that arrives while a large message is being sent no longer closes the connection. A handler of an exported method can return values the bus frees after sending (`ReturnOwned`), so it no longer leaks on every call, and `Describe` gives the argument types that `Introspect` lists. Part of #5686.
+- The chat service no longer leaks memory with each message that carries files: the decoded upload, its copies and the earlier prompt of the session are released, a finished turn no longer keeps its prompt and images in memory, and only the current turn of the engine message list is parsed. Part of #4898.
+- `device.camera` on Linux finds a webcam that is plugged in after the program first asked: `IsSupported` no longer remembers that there was none. Part of #5649.
+- `video.vp8`: the encoder no longer stops the program with an integer overflow after about a second of busy video. Fixes #6311.
 - A page project with more than about 120 route files builds. The code the compiler writes for a page chains one `else` per route, and it was parsed with the nesting and arm limits for hand written code (128 and 256), so the build failed with `'salamWsAdd' expects 2 arguments` or a `E021` with no position. Generated code now has its own limit of 4096; the limits for your own code are unchanged. Fixes #6298.
 - A lambda that grows a captured `Vector` or `HashMap` (or a struct holding one) whose variable is still used afterwards is now error E377. Such code compiled and left the outer variable pointing at freed memory. Grow it outside the lambda, or keep it in a one-element Vector and grow `box.Ref(0)`. Fixes #6275.
 - `salam check` of a page project does less repeated work: the server pass collects the web state assignments once instead of walking the whole program for each struct value, layout value names and JavaScript taken names are looked up in a map, and running a layout generator no longer copies every syntax node. Diagnostics and output are unchanged. User CPU time of a component check: the Salam site 39.6 s to 34.6 s, a generated 100 route project 11.0 s to 9.4 s. Part of #5931.

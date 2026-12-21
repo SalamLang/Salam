@@ -168,6 +168,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- SSR: a form with a literal action under a nested path (`action = "/fa/contact"`) reaches the server func named by the last segment instead of answering 404. Router routes that answer POST keep priority (#6248).
 - C backend: an array built from other arrays (`[first, first]`) or chosen by an `if` expression now compiles, for globals, locals and assignments (#6207).
 - A string built from constants with `+` or `*` (`"a" + 1`) is new text when it goes into a `Vector` or `HashMap`, directly or through an immutable local, so `FreeAll()` no longer frees static memory (#6230).
 - `net.http` HTTPS servers on Linux no longer hold a worker for a slow TLS client. The handshake, a request head, a body and a half sent TLS record are now waited for in the event loop, as on plain HTTP, and the whole handshake has to finish within `handshake_timeout_ms` (10 s) instead of getting that long for every read. With 120 slow TLS clients, 2 of 30 slow heads and 3 of 30 slow bodies were finished before and all 60 now. `tls` gets `ServerStart`, `ServerStep`, `ReadReady` and `Unread` for servers of your own. Part of #6115.

@@ -1102,11 +1102,12 @@ func _open_table(
     ret true
 end
 
-func _path_key(path: Vector<str>): str:
+func _pkey(path: Vector<str>, count: int, tag: int): str:
     mut sb := str.NewBuilder()
     defer str.BufFree(sb)
+    str.BufAppendChar(sb, tag)
     mut i := 0
-    until i < path.Len():
+    until i < count:
         k := path.Get(i)
         size_text := conv.FormatInt(k.Len() as i64)
         str.BufAppend(sb, size_text)
@@ -1117,6 +1118,22 @@ func _path_key(path: Vector<str>): str:
         i++
     end
     ret str.BufStr(sb)
+end
+
+func _mark(marks &: HashMap<str, bool>, path: Vector<str>, count: int, tag: int):
+    key := _pkey(path, count, tag)
+    if marks.Has(key):
+        mem.Free(key as void*)
+        ret
+    end
+    marks.Put(key, true)
+end
+
+func _marked(marks: HashMap<str, bool>, path: Vector<str>, count: int, tag: int): bool:
+    key := _pkey(path, count, tag)
+    found := marks.Has(key)
+    mem.Free(key as void*)
+    ret found
 end
 
 func _forget_below(defined &: HashMap<str, bool>, prefix: str):
@@ -1165,13 +1182,48 @@ func _header_closed(
     ret _end_of_line(s, n, q, "the table header", err)
 end
 
+func _reopen_fail(path: Vector<str>, what: str, start: int, err &: Error):
+    name := _dotted(path, path.Len())
+    _fail_owned(
+        err,
+        ErrorKind.AlreadyExists,
+        "the table [" + name + "] cannot be defined again: it is " + what,
+        start,
+        "toml.duplicate_table"
+    )
+    mem.Free(name as void*)
+end
+
 func _define_table(
-    defined &: HashMap<str, bool>, path: Vector<str>, is_array: bool, start: int, err &: Error
+    defined &: HashMap<str, bool>,
+    marks &: HashMap<str, bool>,
+    path: Vector<str>,
+    is_array: bool,
+    start: int,
+    err &: Error
 ): bool:
-    key := _path_key(path)
+    mut j := 1
+    until j <= path.Len():
+        if _marked(marks, path, j, 102):
+            _reopen_fail(path, "inside an inline table or a static array", start, err)
+            ret false
+        end
+        j++
+    end
+    if _marked(marks, path, path.Len(), 115):
+        _reopen_fail(path, "already defined by dotted keys", start, err)
+        ret false
+    end
+    key := _pkey(path, path.Len(), 100)
     if is_array:
         _forget_below(defined, key)
         mem.Free(key as void*)
+        skey := _pkey(path, path.Len(), 115)
+        _forget_below(marks, skey)
+        mem.Free(skey as void*)
+        fkey := _pkey(path, path.Len(), 102)
+        _forget_below(marks, fkey)
+        mem.Free(fkey as void*)
         ret true
     end
     if defined.Has(key):
@@ -1198,6 +1250,7 @@ func _read_header(
     start: int,
     defined &: HashMap<str,
     bool>,
+    marks &: HashMap<str, bool>,
     cur_path &: Vector<str>,
     err &: Error
 ): int:
@@ -1214,7 +1267,7 @@ func _read_header(
     if err.message != "" or not _header_closed(
         s, n, start, hend, is_array, q, err
     ) or not _define_table(
-        defined, path, is_array, start, err
+        defined, marks, path, is_array, start, err
     ) or not _open_table(
         root, path, 0, is_array, start, err
     ):
@@ -1227,7 +1280,13 @@ func _read_header(
 end
 
 func _read_pair(
-    root &: value.Value, text: str, n: int, p &: int, cur_path: Vector<str>, err &: Error
+    root &: value.Value,
+    text: str,
+    n: int,
+    p &: int,
+    cur_path: Vector<str>,
+    marks &: HashMap<str, bool>,
+    err &: Error
 ): bool:
     bp := _bp(text)
     kstart := p
@@ -1262,10 +1321,17 @@ func _read_pair(
     each seg in keypath:
         full.Push(seg)
     end
+    container := value.IsObject(v) or value.IsArray(v)
     if not _end_of_line(text, n, vend, "the value", err) or not _put(root, full, 0, v, kstart, err):
         _drop_tree(v)
         ret false
     end
+    mut depth := cur_path.Len() + 1
+    until depth < full.Len():
+        _mark(marks, full, depth, 115)
+        depth++
+    end
+    if container: _mark(marks, full, full.Len(), 102) end
     p = _skip_loose(text, n, vend)
     ret true
 end
@@ -1279,20 +1345,25 @@ func _decode(text: str, err &: Error): value.Value:
     mut p := _skip_loose(text, n, start)
     mut cur_path := Vector {} as Vector<str>
     mut defined := HashMap {} as HashMap<str, bool>
+    mut marks := HashMap {} as HashMap<str, bool>
     until p < n:
         if _ub(bp, p) == 91:
-            q := _read_header(root, text, n, p, defined, cur_path, err)
+            q := _read_header(root, text, n, p, defined, marks, cur_path, err)
             if err.message != "": break end
             p = _skip_loose(text, n, q)
             continue
         end
-        if not _read_pair(root, text, n, p, cur_path, err): break end
+        if not _read_pair(root, text, n, p, cur_path, marks, err): break end
     end
     _drop_path(cur_path)
     each k, _ in defined:
         mem.Free(k as void*)
     end
     defined.Free()
+    each k, _ in marks:
+        mem.Free(k as void*)
+    end
+    marks.Free()
     if err.message != "":
         _drop_tree(root)
         ret value.ValueNull()

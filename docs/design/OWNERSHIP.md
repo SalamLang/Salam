@@ -227,10 +227,21 @@ A callback in a struct field is followed when the struct is a local without
 read fields and to call them. Containers that such a lambda captures are not
 followed in either case.
 
+Growth is also followed when the lambda is known at the call but the function is
+not one of those above, for a row bound to a name (`row := grid.Get(0)`, then
+`run(fill, row)`). The call passes a lambda or a name bound once to one, and
+the function, or a function it hands the callback and the row on to (four calls
+deep at most), passes the row to that callback. The function may be public,
+generic, `throw` or a method here, because only the lambda of this call is
+used. This only reports growth; it never turns a kept argument into a read.
+
 Not covered: growth through any other function value (a parameter or a field
-outside these two cases, a `mut` or reassigned variable, a callback that is
-handed on to another function) is not summarized, because the callee is not
-known, so passing a row to one is treated as a read.
+outside these cases, a `mut` or reassigned variable, a lambda that reaches the
+call that hands it on as a parameter of the calling function) is not
+summarized, because the callee is not known, so passing a row to one is treated
+as a read. So is a temporary such as `grid.Get(0)` passed to a function that
+only hands the callback on, or to a public, generic, `throw` or method
+function.
 
 E176 covers user code only (not `std/`). `input`, `trim`, `upper`, `lower`,
 `repeat`, `substr` and `concat` count as returning a new string, so

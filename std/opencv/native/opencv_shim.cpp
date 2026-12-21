@@ -1173,6 +1173,71 @@ int32_t scv_dnn_set_input(cv_net_t *net, cv_mat_t *mat, double scale, double mea
     }
 }
 
+static bool map_backend(int32_t b, cv::dnn::Backend &out)
+{
+    switch (b) {
+    case 0: out = cv::dnn::DNN_BACKEND_DEFAULT; return true;
+    case 1: out = cv::dnn::DNN_BACKEND_OPENCV; return true;
+    case 2: out = cv::dnn::DNN_BACKEND_INFERENCE_ENGINE; return true;
+    case 3: out = cv::dnn::DNN_BACKEND_CUDA; return true;
+    case 4: out = cv::dnn::DNN_BACKEND_VKCOM; return true;
+    }
+    return false;
+}
+
+static bool map_target(int32_t t, cv::dnn::Target &out)
+{
+    switch (t) {
+    case 0: out = cv::dnn::DNN_TARGET_CPU; return true;
+    case 1: out = cv::dnn::DNN_TARGET_OPENCL; return true;
+    case 2: out = cv::dnn::DNN_TARGET_OPENCL_FP16; return true;
+    case 3: out = cv::dnn::DNN_TARGET_CUDA; return true;
+    case 4: out = cv::dnn::DNN_TARGET_CUDA_FP16; return true;
+    case 5: out = cv::dnn::DNN_TARGET_VULKAN; return true;
+    case 6: out = cv::dnn::DNN_TARGET_NPU; return true;
+    }
+    return false;
+}
+
+int32_t scv_dnn_has_target(int32_t backend, int32_t target)
+{
+    cv::dnn::Backend b;
+    cv::dnn::Target t;
+    if (!map_backend(backend, b) || !map_target(target, t)) return 0;
+    try {
+        std::vector<cv::dnn::Target> all = cv::dnn::getAvailableTargets(b);
+        for (size_t i = 0; i < all.size(); i++) {
+            if (all[i] == t) return 1;
+        }
+    } catch (const std::exception &) {
+    }
+    return 0;
+}
+
+int32_t scv_dnn_set_backend(cv_net_t *net, int32_t backend, int32_t target)
+{
+    clear_error();
+    if (!net) return 0;
+    cv::dnn::Backend b;
+    cv::dnn::Target t;
+    if (!map_backend(backend, b) || !map_target(target, t)) {
+        set_error("unknown dnn backend or target");
+        return 0;
+    }
+    if (!scv_dnn_has_target(backend, target)) {
+        set_error("this dnn backend and target are not available here");
+        return 0;
+    }
+    try {
+        as_net(net)->setPreferableBackend(b);
+        as_net(net)->setPreferableTarget(t);
+        return 1;
+    } catch (const std::exception &e) {
+        set_error(e.what());
+        return 0;
+    }
+}
+
 cv_mat_t *scv_dnn_forward(cv_net_t *net)
 {
     clear_error();

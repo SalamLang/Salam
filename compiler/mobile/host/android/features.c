@@ -12,6 +12,7 @@
 #include "feature_media.c"
 #include "feature_midi.c"
 #include "feature_nfc.c"
+#include "feature_plugin.c"
 #include "feature_screen.c"
 #include "feature_sensor.c"
 #include "feature_session.c"

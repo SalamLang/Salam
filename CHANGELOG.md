@@ -141,6 +141,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `math` at the edges: `Cbrt` of a finite number above 1e300, `Hypot` of very large or very small arguments, `Log2` of exact powers of two, `Sinh` and `Tanh` of numbers near zero, `Sinh` and `Cosh` close to the overflow limit, and `Pow10` all give the correctly rounded result now, and `Min` and `Max` (and the `F32` forms) return NaN when either argument is NaN, in either order.
 - `time.Ticker.Advance()` on a ticker with no interval (`NewTicker(Seconds(0))`) does nothing instead of stopping with a division by zero.
 
 - A page server matches the rules of `public/_headers` and `[web.headers]` against the request path with repeated slashes collapsed, so `//admin/x.txt` gets the same headers as `/admin/x.txt` (it serves the same file). A form post with many distinct fields no longer takes quadratic time: 80000 fields took 44 s, now well under a second.

@@ -305,6 +305,22 @@ EOF_AMSGS
                 return
             fi
         done
+        case "$name" in
+        api | apirpc)
+            for need in Dockerfile compose.yaml .dockerignore; do
+                if [ ! -f "$proj/$need" ]; then
+                    echo "FAIL $label (init wrote no $need)"
+                    rm -rf "$jobdir"
+                    return
+                fi
+            done
+            if ! grep -q 'HOST=0.0.0.0' "$proj/Dockerfile" || ! grep -q 'docker compose up' "$proj/README.md"; then
+                echo "FAIL $label (Dockerfile does not bind 0.0.0.0 or README does not name docker compose)"
+                rm -rf "$jobdir"
+                return
+            fi
+            ;;
+        esac
         mkdir -p "$jobdir/kept/.git"
         : >"$jobdir/kept/readme.txt"
         : >"$jobdir/kept/LICENSE"

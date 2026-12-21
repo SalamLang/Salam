@@ -1,0 +1,149 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package escl
+
+import compress
+import archive
+import str
+
+struct _Jpeg:
+    pub width: int = 0
+    pub height: int = 0
+    pub parts: int = 0
+end
+
+func _jpeg(b: compress.ByteBuf): _Jpeg:
+    if b.len < 4 or compress.BufGet(b, 0) != 0xFF or compress.BufGet(b, 1) != 0xD8: ret _Jpeg {} end
+    mut i := 2
+    until i + 9 < b.len:
+        if compress.BufGet(b, i) != 0xFF: ret _Jpeg {} end
+        kind := compress.BufGet(b, i + 1)
+        if kind == 0xFF:
+            i++
+        else kind >= 0xD0 and kind <= 0xD9 or kind == 0x01:
+            i += 2
+        else:
+            size := compress.BufGet(b, i + 2) * 256 + compress.BufGet(b, i + 3)
+            if kind >= 0xC0 and kind <= 0xC2:
+                ret _Jpeg {
+                    height = compress.BufGet(b, i + 5) * 256 + compress.BufGet(b, i + 6),
+                    width = compress.BufGet(b, i + 7) * 256 + compress.BufGet(b, i + 8),
+                    parts = compress.BufGet(b, i + 9)
+                }
+            end
+            if size < 2: ret _Jpeg {} end
+            i += 2 + size
+        end
+    end
+    ret _Jpeg {}
+end
+
+func _add(out &: compress.ByteBuf, s: str):
+    compress.BufPushBytes(out, s as void*, s.Len())
+end
+
+func _object(out &: compress.ByteBuf, offsets &: Vector<int>):
+    offsets.Push(out.len)
+    text := str.FromInt(offsets.Len() as i64) + " 0 obj\n"
+    _add(out, text)
+end
+
+func _points(pixels: int, dpi: int): str:
+    hundredths := (pixels as i64) * (7200 as i64) / (dpi as i64)
+    mut rest := str.FromInt(hundredths % (100 as i64))
+    if rest.Len() < 2: rest = "0" + rest end
+    ret str.FromInt(hundredths / (100 as i64)) + "." + rest
+end
+
+@en "PDF"
+@fa "پی دی اف"
+pub func PDF(pages &: Vector<Page>): compress.ByteBuf throw:
+    count := pages.Len()
+    if count == 0: throw _fail("no pages") end
+    mut out := compress.NewByteBuf()
+    mut offsets := Vector {} as Vector<int>
+    defer offsets.Free()
+    _add(out, "%PDF-1.4\n")
+    _object(out, offsets)
+    _add(out, "<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    _object(out, offsets)
+    _add(out, "<< /Type /Pages /Kids [")
+    repeat count in i:
+        _add(out, str.FromInt((3 + i * 3) as i64) + " 0 R ")
+    end
+    _add(out, "] /Count " + str.FromInt(count as i64) + " >>\nendobj\n")
+    repeat count in i:
+        p := pages.Get(i)
+        j := _jpeg(p.data)
+        if j.width <= 0 or j.height <= 0 or (j.parts != 1 and j.parts != 3):
+            compress.BufFree(out)
+            throw _fail("a page is not a gray or color JPEG picture")
+        end
+        dpi := p.resolution > 0 ? p.resolution : 300
+        w := _points(j.width, dpi)
+        h := _points(j.height, dpi)
+        id := 3 + i * 3
+        _object(out, offsets)
+        _add(
+            out,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + w + " " + h +
+                "] /Resources << /XObject << /Im0 " + str.FromInt(
+                    (id + 2) as i64
+            ) + " 0 R >> >> /Contents " + str.FromInt((id + 1) as i64) + " 0 R >>\nendobj\n"
+        )
+        draw := "q " + w + " 0 0 " + h + " 0 0 cm /Im0 Do Q\n"
+        _object(out, offsets)
+        _add(
+            out,
+            "<< /Length " + str.FromInt(
+                draw.Len() as i64
+            ) + " >>\nstream\n" + draw + "endstream\nendobj\n"
+        )
+        _object(out, offsets)
+        _add(
+            out,
+            "<< /Type /XObject /Subtype /Image /Width " + str.FromInt(
+                j.width as i64
+            ) + " /Height " + str.FromInt(
+                j.height as i64
+            ) + " /ColorSpace " + (j.parts == 1 ? "/DeviceGray" : "/DeviceRGB") +
+                " /BitsPerComponent 8 /Filter /DCTDecode /Length " + str.FromInt(
+                    p.data.len as i64
+            ) + " >>\nstream\n"
+        )
+        compress.BufPushBytes(out, p.data.data, p.data.len)
+        _add(out, "\nendstream\nendobj\n")
+    end
+    table := out.len
+    total := str.FromInt((offsets.Len() + 1) as i64)
+    _add(out, "xref\n0 " + total + "\n0000000000 65535 f \n")
+    each at in offsets:
+        mut digits := str.FromInt(at as i64)
+        until digits.Len() >= 10:
+            digits = "0" + digits
+        end
+        _add(out, digits + " 00000 n \n")
+    end
+    _add(out, "trailer\n<< /Size " + total + " /Root 1 0 R >>\nstartxref\n")
+    _add(out, str.FromInt(table as i64) + "\n%%EOF\n")
+    ret out
+end
+
+@en "SavePDF"
+@fa "ذخیره پی دی اف"
+pub func SavePDF(pages &: Vector<Page>, path: str): bool throw:
+    mut doc := try PDF(pages)
+    defer compress.BufFree(doc)
+    ret archive.WriteBinaryFile(path, doc.data, doc.len)
+end

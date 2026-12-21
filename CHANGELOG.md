@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `device.system` on Linux also reports the lid, the screen lock and user switches, memory pressure, the network coming and going, and changes of the system language, time zone and clock. Part of #5693.
 - `ai.ocr` reads the text in pictures, Persian included, through an installed Tesseract. Part of #5689.
 - `device.telephony` opens the dialer and the message composer on every platform, and on Android reads the SIM cards and call state, sends SMS and runs USSD codes. Not tried on a phone. Part of #5700.
 - `net.escl` scans from network scanners over eSCL (AirScan): capabilities, flatbed and document feeder, and a multi page PDF of the scans. Part of #5695.

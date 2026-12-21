@@ -47,7 +47,7 @@ func ocb_named(a &: at.Ast, nid: int, name: str): bool:
     ret false
 end
 
-func ocb_local(a &: at.Ast, body: int, name: str): int:
+func ocb_local(a &: at.Ast, body: int, name: str, muts: bool): int:
     mut seen := Vector {} as Vector<str>
     mut dup := Vector {} as Vector<str>
     io_names(a, body, seen, dup)
@@ -66,7 +66,7 @@ func ocb_local(a &: at.Ast, body: int, name: str): int:
         end
     end
     decls.Free()
-    ret decl == 0 or at.At(a, decl).is_mut ? 0 : decl
+    ret decl == 0 or (at.At(a, decl).is_mut and not muts) ? 0 : decl
 end
 
 func ocb_field(s &: Sema, o &: Ow, a &: at.Ast, callee: int): int:
@@ -75,7 +75,7 @@ func ocb_field(s &: Sema, o &: Ow, a &: at.Ast, callee: int): int:
         ret 0
     end
     name := at.At(a, obj).name
-    decl := ocb_local(a, o.body, name)
+    decl := ocb_local(a, o.body, name, true)
     lit := decl == 0 ? 0 : ow_strip_cast(a, at.At(a, decl).a)
     if lit == 0 or at.KindOf(a, lit) != at.AST_STRUCT_LIT:
         ret 0
@@ -108,6 +108,13 @@ func ocb_field(s &: Sema, o &: Ow, a &: at.Ast, callee: int): int:
         end
         c := su_parent(o.pm, m)
         called := c != 0 and at.KindOf(a, c) == at.AST_CALL and at.At(a, c).a == m
+        if c != 0 and at.KindOf(a, c) == at.AST_ASSIGN and at.At(a, c).a == m:
+            if str.Equals(at.At(a, m).name, at.At(a, callee).name):
+                ok = false
+                break
+            end
+            continue
+        end
         if called ? su_call_decl(s, c) != 0 : su_classify(s, a, o.pm, r) != SU_READ:
             ok = false
             break
@@ -359,10 +366,11 @@ end
 
 func ocb_site_lambdas(
     s &: Sema, o &: Ow, a &: at.Ast, call: int, d: int, names &: Vector<str>,
-    lams &: Vector<int>
-):
+    lams &: Vector<int>, each_of &: Vector<int>
+): str:
+    mut multi := ""
     if at.At(a, d).a == 0 or at.ChildCount(a, call) != at.ChildCount(a, d):
-        ret
+        ret multi
     end
     repeat at.ChildCount(a, call) in i:
         arg := ow_strip_cast(a, at.Child(a, call, i))
@@ -371,7 +379,7 @@ func ocb_site_lambdas(
         end
         mut lam := at.KindOf(a, arg) == at.AST_LAMBDA ? arg : 0
         if at.KindOf(a, arg) == at.AST_IDENTIFIER and su_call_decl(s, arg) == 0:
-            decl := ocb_local(a, o.body, at.At(a, arg).name)
+            decl := ocb_local(a, o.body, at.At(a, arg).name, false)
             val := decl == 0 ? 0 : ow_strip_cast(a, at.At(a, decl).a)
             if val != 0 and at.KindOf(a, val) == at.AST_LAMBDA:
                 if not o.pm_ready:
@@ -382,11 +390,38 @@ func ocb_site_lambdas(
             end
         end
         pname := at.At(a, at.Child(a, d, i)).name
-        if lam != 0 and ocb_stable(a, at.At(a, d).a, pname):
+        if not ocb_stable(a, at.At(a, d).a, pname):
+            continue
+        end
+        if lam != 0:
             names.Push(pname)
             lams.Push(lam)
+        else at.KindOf(a, arg) == at.AST_IDENTIFIER and each_of.Len() == 0:
+            ocp_reaching(o.body, at.At(a, arg).name, each_of)
+            if each_of.Len() > 0:
+                multi = pname
+            end
         end
     end
+    ret multi
+end
+
+func ocb_every(
+    s &: Sema, o &: Ow, a &: at.Ast, d: int, names &: Vector<str>, lams &: Vector<int>,
+    pname: str, each_of: Vector<int>, slot: int
+): int:
+    names.Push(pname)
+    lams.Push(0)
+    mut all := OCB_READ
+    repeat each_of.Len() in k:
+        lams.Set(lams.Len() - 1, each_of.Get(k))
+        hit := ocb_reaches(s, o, a, d, names, lams, slot, OCB_HOPS)
+        if not ocb_grows(hit):
+            ret OCB_READ
+        end
+        all = k == 0 ? hit : ocp_join(all, hit)
+    end
+    ret all
 end
 
 func ocb_handed(s &: Sema, o &: Ow, a &: at.Ast, call: int, i: int): int:
@@ -403,11 +438,15 @@ func ocb_handed(s &: Sema, o &: Ow, a &: at.Ast, call: int, i: int): int:
     end
     mut names := Vector {} as Vector<str>
     mut lams := Vector {} as Vector<int>
-    ocb_site_lambdas(s, o, a, call, d, names, lams)
+    mut each_of := Vector {} as Vector<int>
+    pname := ocb_site_lambdas(s, o, a, call, d, names, lams, each_of)
     mut hit := OCB_READ
-    if names.Len() > 0:
+    if each_of.Len() > 0:
+        hit = ocb_every(s, o, a, d, names, lams, pname, each_of, i)
+    else names.Len() > 0:
         hit = ocb_reaches(s, o, a, d, names, lams, i, OCB_HOPS)
     end
+    each_of.Free()
     names.Free()
     lams.Free()
     o.cbe.Put(co.Share(key), hit)

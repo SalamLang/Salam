@@ -24,7 +24,11 @@ cd "$work" || exit 1
 pkg() {
     mkdir -p "$SALAM_STD/cachedemo"
     cat >"$SALAM_STD/cachedemo/cachedemo.salam" <<EOF
+@fa "انبارک"
+@en "cachedemo"
 package cachedemo
+
+const TABLE := [11, 22, 33, 44]
 
 mut calls := 0
 
@@ -119,6 +123,10 @@ end
 pub noinline func Calls(): int:
     ret calls
 end
+
+@fa "جدولی"
+@en "Table"
+pub noinline func Table(i: int): int: ret TABLE[i] end
 
 pub func Greeting(): str: ret "$1" end
 EOF
@@ -357,6 +365,42 @@ rm -f two/app
 native two
 [ "$stamp" -nt "$work/trim-ref" ] && echo "old stamp walks the cache again"
 run two | head -n 1
+tables() {
+    rm -rf "$work/kept"
+    mkdir -p "$work/kept" "$1"
+    cat >"$1/main.salam"
+    TMPDIR="$work/kept" native "$1" --keep-temp --force
+    echo "$1: table definitions $(cat "$work"/kept/salam-unit-*.ll | grep -Ec '^@g\.cachedemo\.TABLE = (internal )?constant \[4')"
+}
+
+echo "== unused library tables stay out of the generated units"
+tables unused <<'EOF'
+import cachedemo
+
+func main:
+    println cachedemo.Greeting()
+end
+EOF
+run unused
+tables used <<'EOF'
+import cachedemo
+
+func main:
+    println cachedemo.Table(1) + cachedemo.Table(3)
+end
+EOF
+same used
+run used
+tables used_fa <<'EOF'
+واردسازی انبارک
+
+تابع ریشه:
+    سرچاپ انبارک.جدولی(۲)
+پایان
+EOF
+same used_fa
+run used_fa
+
 echo "== unusable cache"
 echo file >"$work/not-a-dir"
 prog five

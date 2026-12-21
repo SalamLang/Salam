@@ -144,6 +144,7 @@ grep -rlE "^import net.tcp( |$|\.)" tests/en | wc -l
 | `types`       | experimental   | 2 test programs import it                                                    |
 | `unicode`     | stable         | 5 test programs, page, in the tree since 2026-08-18                          |
 | `web`         | stable         | 12 test programs, page, in the tree since 2026-06-26                         |
+| `webhook`     | experimental   | security-sensitive, not reviewed; added 2026-12-22                           |
 | `webpush`     | experimental   | security-sensitive, not reviewed; 2 test programs import it                  |
 
 ## Subpackages
@@ -254,6 +255,7 @@ interface.
 | `audio.tag`         | experimental | added 2026-10-19                                                              |
 | `audio.wav`         | experimental | added 2026-10-19                                                              |
 | `web.presentation`  | experimental | added 2026-12-21                                                              |
+| `video.h264`        | experimental | added 2026-12-21                                                              |
 | `video.mp4`         | experimental | added 2026-12-21                                                              |
 | `video.vp8`         | experimental | added 2026-12-18                                                              |
 | `video.webm`        | experimental | added 2026-12-21                                                              |

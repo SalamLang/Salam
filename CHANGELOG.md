@@ -169,6 +169,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `api`: the lists of structs up to eight levels inside an output are freed after the reply, not three. A struct with lists deeper than that keeps all of them, as before. Part of #5873.
 - The `http` event loop on Linux no longer keeps a connection, and its descriptor, when the client closes or half closes it in the middle of a request. Over TLS this leaked a descriptor for every such client (#6291).
 - `web.browser.PostJson` and `browser.Request` with a body no longer crash on native platforms: the headers they build are now copies, so freeing them after the request is sound (#6294).
 - The ownership check also follows a callback that the calling function got as a parameter and hands on with a row (`apply(f, row)`), when every caller passes a lambda that grows it, and a callback in a `mut` struct field whose other fields are assigned. Both are E258 now; before, they compiled and read freed memory. Part of #5391.

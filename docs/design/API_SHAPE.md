@@ -1343,7 +1343,7 @@ How it works:
   one local first; a local list that goes into such a local struct is followed
   when it is not used again after that line. A method call on the local struct
   keeps today's behaviour, because the method may store a list that somebody
-  else holds. The lists of structs up to three levels inside the output are
+  else holds. The lists of structs up to eight levels inside the output are
   freed when each of those structs is a literal, or a local that only that one
   place uses, and its lists are fresh in the same way.
 - `tools/bash/test-api-rss.sh` builds the starter,

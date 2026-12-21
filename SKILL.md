@@ -2136,7 +2136,7 @@ SubscribeReplier` with `NextMsg(nc, sub, ms)`, `Unsubscribe AutoUnsubscribe`,
   (`NewBot SendMessage SendPhoto Poll SetWebhook InlineKeyboardMarkup ...`;
   every call is a GET, so no local file upload, and `Poll` never returns),
   **`webpush`** (`GenerateKeys KeysFrom Send`; new keys break every
-  subscription), **`graphql`** server (`Parse Execute SetResolver HandleHttp`; subscriptions run once; resolvers run field by field, so batch
+  subscription), **`webhook`** (`VerifyHex VerifyBase64 CheckStripe CheckSlack`; check the raw body before parsing, `CheckStripe` takes `now` and a tolerance and returns a `Verdict`; it cannot spot a repeated event, keep the event id), **`graphql`** server (`Parse Execute SetResolver HandleHttp`; subscriptions run once; resolvers run field by field, so batch
   your loads), **`grpc`** (`Dial UnaryCall NewServer RegisterMethod Serve`;
   the server is h2c only, one call at a time), **`rpc`** (JSON-RPC 2.0 and
   MessagePack-RPC: `Register NewServer HandleText Call DialClient`).

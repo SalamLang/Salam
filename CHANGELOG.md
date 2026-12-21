@@ -168,6 +168,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- web pages: `{name}` in a string of a component that uses itself now shows the value. Before, the braces stayed on the page as text.
 - web pages: `{name}` in a string of a component now shows the value when the parameter or variable is not a fixed literal (a constant, page state, a component's own state, a call or an expression). Before it showed the name, an internal name such as `__salam_ws_0`, or nothing. State that is read only through `{name}` now redraws when a handler changes it.
 - The query functions written by `salam sql generate` (`db.sql` `Generate`) release their result with `db.FreeRows`, also when the query fails. Before, each `:one` or `:many` call kept a few bytes: 1.6 million SQLite calls peaked at 53 MB, now 12 MB like 80000 calls. Generate the files again to get the change. Part of #5887.
 - The language server checks a project with `[features]` the way `salam build` does: the `default` features are on, and the new `profile` and `features` settings choose others. Before, code under `if NAME:` of a feature was always read as off. Part of #5876.

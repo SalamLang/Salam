@@ -709,14 +709,16 @@ out = __io40
 The contract only holds when every call site follows it, so a function joins
 the class only when all of these are proven, and otherwise nothing changes:
 
-- it is a private function of user code, not a method, `throw`, server or
-  generic function, and its name appears nowhere except as the callee of calls
+- it is a private function of user code, not a method, server or generic
+  function (a `throw` function may be one: every exit leaves the variable with
+  a buffer the caller owns, the old one or the new one), and its name appears nowhere except as the callee of calls
   the compiler resolved (no `&name`, no function value, no generic body);
 - in the callee, the parameter is only read, assigned in a plain statement, or
   passed on to a function of the same class. Copying it to another name,
   storing or returning it, capturing it, or an `each`, `switch` or `match` over
   it turns the class off, and so does assigning another local to it;
-- each call is a statement of its own that names the argument once, outside
+- each call is a statement of its own (or the hidden statement that `try` makes
+  of a throwing call) that names the argument once, outside
   lambdas and `match` arms, and the argument is a managed `mut` local (see
   "Reassigned string locals") or the caller's own parameter of this class.
 

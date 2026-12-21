@@ -207,6 +207,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The C backend builds programs that use `gui.device` on Linux together with `net.http` again: `os.dbus` declared `connect` with another type than the sockets of std.
 - `net.webrtc.peer` kept the fingerprint of a `SetRemoteDescription` that failed, so
   a second call could never connect.
 - `net.escl` looped for ever on a truncated or broken scanner answer.

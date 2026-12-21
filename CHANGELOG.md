@@ -169,6 +169,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `net.http`: a server without the event loop (TLS, `SALAM_HTTP_EVENTS=0`, tcc, other systems) no longer lets a client hold a worker by sending a TLS record one byte at a time, and a request head must be complete within 20 seconds, as under the event loop (#6115).
 - `db.postgres`: a program built with the database mock compiles again. The mock lacked the functions behind `CopyFrom` and `CopyTo`, which now report failure there.
 - `salam test --cover` also covers the files of a package directory and of a local package that a test reaches, writes function and branch records to the lcov file and the table, and has `--cover-min=PERCENT` to fail a run below a line coverage (#376).
 - web pages: `{name}` in a string of a component that uses itself now shows the value. Before, the braces stayed on the page as text (#6276).

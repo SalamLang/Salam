@@ -255,6 +255,7 @@ interface.
 | `audio.tag`         | experimental | added 2026-10-19                                                              |
 | `audio.wav`         | experimental | added 2026-10-19                                                              |
 | `web.presentation`  | experimental | added 2026-12-21                                                              |
+| `video.h264`        | experimental | added 2026-12-21                                                              |
 | `video.mp4`         | experimental | added 2026-12-21                                                              |
 | `video.vp8`         | experimental | added 2026-12-18                                                              |
 | `video.webm`        | experimental | added 2026-12-21                                                              |

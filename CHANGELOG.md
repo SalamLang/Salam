@@ -174,6 +174,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `device.camera` on Linux finds a webcam that is plugged in after the program first asked: `IsSupported` no longer remembers that there was none. Part of #5649.
 - `video.vp8`: the encoder no longer stops the program with an integer overflow after about a second of busy video. Fixes #6311.
 - A page project with more than about 120 route files builds. The code the compiler writes for a page chains one `else` per route, and it was parsed with the nesting and arm limits for hand written code (128 and 256), so the build failed with `'salamWsAdd' expects 2 arguments` or a `E021` with no position. Generated code now has its own limit of 4096; the limits for your own code are unchanged. Fixes #6298.
 - A lambda that grows a captured `Vector` or `HashMap` (or a struct holding one) whose variable is still used afterwards is now error E377. Such code compiled and left the outer variable pointing at freed memory. Grow it outside the lambda, or keep it in a one-element Vector and grow `box.Ref(0)`. Fixes #6275.

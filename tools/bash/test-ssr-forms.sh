@@ -43,6 +43,15 @@ en)
     f_nj=n
     lit=/contact
     litp=/contact
+    m_name=name
+    m_mail=email
+    avatar=Avatar
+    spool=Spool
+    f_topic=topic
+    f_photo=photo
+    amp=q\&a
+    ampv='q&amp;a'
+    other='Other things'
     ;;
 fa)
     contact=%D8%AA%D9%85%D8%A7%D8%B3
@@ -56,6 +65,15 @@ fa)
     f_nj=ن
     lit=/%D8%AA%D9%85%D8%A7%D8%B3
     litp=/تماس
+    m_name=نام
+    m_mail=ایمیل
+    avatar=%D8%A2%D9%88%D8%A7%D8%AA%D8%A7%D8%B1
+    spool=%DA%A9%D9%85%20%D8%AD%D8%AC%D9%85
+    f_topic=موضوع
+    f_photo=عکس
+    amp='پرسش&پاسخ'
+    ampv='پرسش&amp;پاسخ'
+    other='چیزهای دیگر'
     ;;
 esac
 
@@ -142,6 +160,40 @@ hasnot "field-error" no-spans
 echo "status $(post "$contact" -H "Referer: $base/missing" -d "$f_name=&$f_mail=a%40b.c")"
 has "<li>" error-list
 
+echo "== the chosen option is kept"
+echo "status $(post "$contact" -H "Referer: $base/" --form-string "$m_name=Ann" --form-string "$m_mail=zz" --form-string "$f_topic=$amp")"
+has "value=\"$ampv\" selected" posted-option-selected
+hasnot 'value="help" selected' default-option
+echo "status $(post "$contact" -H "Referer: $base/" --form-string "$m_name=Ann" --form-string "$m_mail=zz" --form-string "$f_topic=$other")"
+has "<option selected>$other<" option-by-text
+hasnot 'value="help" selected' default-option
+echo "status $(post "$contact" -H "Referer: $base/" --form-string "$m_name=Ann" --form-string "$m_mail=zz" --form-string "$f_topic=unknown")"
+has 'value="help" selected' default-kept
+
+echo "== uploaded file"
+printf 'file text' >pic.txt
+refused() {
+    sed -n 's/.*<li>.*<\/strong>: \(.*\)<\/li>.*/\1/p' body.html | while IFS= read -r line || [ -n "$line" ]; do echo "  $line"; done
+}
+upload() {
+    echo "status $(post "$avatar" --form-string "$m_name=Ann" --form-string "out=$work/$1" -F "$f_photo=@pic.txt;type=text/plain;filename=../up/me.txt")"
+    refused
+    cmp -s pic.txt "$work/$1" && echo "  saved file matches" || echo "  saved file differs"
+}
+upload kept.txt
+echo "status $(post "$spool" -d '')"
+upload spooled.txt
+printf -- '--b\r\nContent-Disposition: form-data; name="%s"\r\n\r\nAnn\r\n--b\r\nContent-Disposition: form-data; name="out"\r\n\r\n%s\r\n--b\r\nContent-Disposition: form-data; name="%s"; filename=""\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--b--\r\n' "$m_name" "$work/none.txt" "$f_photo" >empty.txt
+echo "status $(post "$avatar" -H "Content-Type: multipart/form-data; boundary=b" --data-binary @empty.txt)"
+refused
+echo "status $(post "$avatar" -d "$m_name=Ann&out=$work/none.txt&$f_photo=pic.txt")"
+[ ! -e "$work/none.txt" ] && echo "  nothing saved without a file"
+
+echo "== a file above the body limit"
+head -c 1100000 /dev/zero >big.bin
+echo "status $(post "$avatar" --form-string "$m_name=Ann" --form-string "out=$work/big.out" -F "$f_photo=@big.bin")"
+[ ! -e "$work/big.out" ] && echo "  nothing saved"
+
 echo "== no result goes back to the referring page"
 echo "status $(post "$subscribe" -H "Referer: $base/news?x=1" -d "$f_mail=a%40b.c")"
 echo "  location: $(loc)"
@@ -188,18 +240,18 @@ echo "status $(postat "$lit/more" -d 'x=1')"
 echo "status $(curl -s -m 10 -o /dev/null -w '%{http_code}' "$base$lit")"
 
 echo "== multipart form"
-echo "status $(postat "$lit" --form-string "$f_name=Ann" --form-string "$f_mail=a@b.c")"
+echo "status $(postat "$lit" --form-string "$m_name=Ann" --form-string "$m_mail=a@b.c")"
 echo "  location: $(loc)"
-echo "status $(post "$contact" --form-string "$f_name=" --form-string "$f_mail=zz")"
+echo "status $(post "$contact" --form-string "$m_name=" --form-string "$m_mail=zz")"
 has "<li>" error-list
 printf 'data' >up.txt
-echo "status $(postat "$lit" --form-string "$f_name=Ann" --form-string "$f_mail=a@b.c" -F "file=@up.txt")"
+echo "status $(postat "$lit" --form-string "$m_name=Ann" --form-string "$m_mail=a@b.c" -F "file=@up.txt")"
 echo "  location: $(loc)"
-echo "status $(post "$contact" --form-string "$f_name=Ann")"
+echo "status $(post "$contact" --form-string "$m_name=Ann")"
 has "missing argument" missing-field
-echo "status $(post "$contact" -F "$f_name=@up.txt" --form-string "$f_name=Ann" --form-string "$f_mail=a@b.c")"
+echo "status $(post "$contact" -F "$m_name=@up.txt" --form-string "$m_name=Ann" --form-string "$m_mail=a@b.c")"
 has "missing argument" file-does-not-fill-a-field
-echo "status $(post "$contact" -H "Origin: http://evil.example" --form-string "$f_name=Ann" --form-string "$f_mail=a@b.c")"
+echo "status $(post "$contact" -H "Origin: http://evil.example" --form-string "$m_name=Ann" --form-string "$m_mail=a@b.c")"
 
 echo "== a body of many distinct fields stays fast"
 awk -v n=80000 -v a="$f_name=Ann&$f_mail=a%40b.c&" 'BEGIN { printf "%s", a; for (i = 0; i < n; i++) printf "k%d=&", i; printf "x=1" }' >many.txt

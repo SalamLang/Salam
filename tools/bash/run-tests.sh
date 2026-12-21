@@ -1317,6 +1317,8 @@ if want testcmd; then
 fi
 
 if want tools; then
+    add_job script "tools/en/authsession-web" "tools/bash/test-authsession-web.sh" "en" "tests/en/webauth/flow.out"
+    add_job script "tools/fa/authsession-web" "tools/bash/test-authsession-web.sh" "fa" "tests/fa/webauth/flow.out"
     add_job script "tools/en/migrate-style" "tools/bash/test-migrate-style.sh" "en" "tests/en/tools/migrate.out"
     add_job script "tools/en/include-package" "tools/bash/test-include-package.sh" "en" "tests/en/tools/include_package.out"
     add_job script "tools/en/project-web" "tools/bash/test-project-web.sh" "en" "tests/en/tools/project_web.out"

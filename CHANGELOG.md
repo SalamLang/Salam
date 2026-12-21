@@ -163,6 +163,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Sessions: `session.Save` and `Commit` no longer bring back a session that was destroyed after the request loaded it. The `Store` interface has a new method `Update(s): bool`, which changes a session only while it exists; `Save` creates one. A store you wrote yourself must add it, and `Session` has a `stored` field that says which of the two `session.Save` uses. (#6209)
 - `salam check` of a large file with many `switch` arms that run on into the next one no longer takes time that grows with arms times file size: the quick fix read the whole file again for every arm. Fixes #6211.
 - `salam check` and builds no longer slow down badly in a function with thousands of string locals or `defer` statements: the ownership checks walked the whole body again for every local. Fixes #6151.
 - `api`: the lists of an output struct that a handler returns are also freed when the field name has more than one word, and when the list is inside a struct one level down and the handler returns struct literals. Part of #5873.
@@ -414,6 +415,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - `crypto.HashPassword` uses 600000 PBKDF2 rounds (`RecommendedPasswordRounds`) instead of 1000, so hashing a password and verifying such a hash each take about half a second of processor time. Stored hashes keep verifying, and `NeedsRehash` is true for the old 1000 round ones. Use `HashPasswordRounds(password, 1000)` where speed matters, for example in tests. The `vm` and `tree` interpreters run the PBKDF2 loop natively, because interpreted it would take minutes per hash. Fixes #5866.
 - Page server render cache: with `stale: n` in `public/_cache`, an expired page is now sent at once and rendered again in the background. Before, the old page was sent only when the render gate stayed busy. #6183.
+- The `net.http.session` `Store` interface has a new method, `Update(s: Session): bool`. A store you wrote yourself must add it. (#6209)
 - The `net.http.session` `Store` interface has a new method, `DeleteByValue(key, value): int`. A store you wrote yourself must add it. (#6180)
 - A type that implements `db.Rows` needs a `Failed(): bool` method (return `false` when the rows cannot fail midway). Part of #5902.
 - Programs that built with 0.7.6 can stop with E345 now, when the pieces of a `str.Split` or other owned elements are never freed. A common case is a word count that puts the pieces of a split into a `HashMap`. The program still has the leak it had before, and there are three ways to build it again: free the elements when nothing uses them any more (`words.FreeAll()`), write `@leak "reason"` before a function that keeps them on purpose, or build with `--ownership=warn`, which reports W344 instead. The next two entries have the details.

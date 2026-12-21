@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A new package `push` (Persian `اعلان گوشی`) sends notifications from a server to Android and iOS apps: Firebase Cloud Messaging (HTTP v1) with a service account, and Apple Push Notification service over HTTP/2 with a `.p8` key. Part of #5665.
 - `device.screen` (`دستگاه.حفاظت تصویر`): keep the app out of screenshots and
   screen recordings on Android and Windows. (Part of #5671)
 

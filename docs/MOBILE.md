@@ -536,7 +536,9 @@ function appears under a neighbour. On iOS SIGTERM flushes the output and exits.
   `share_types = ["text/plain", "image/*"]` under `[app]` puts an Android app
   in the share sheet for these types (`text/plain` is also text and links), and
   `device.launcher` hands over what arrives. `launcher.SetShortcuts` sets the
-  shortcuts of the icon (Android 7.1 and newer).
+  shortcuts of the icon (Android 7.1 and newer, and iOS), and
+  `launcher.SetBadge` puts a number on it (iOS, with the notification
+  permission).
   `device.KeepAwake`, `device.LockOrientation`, `device.Immersive`,
   `device.SetBarStyle` and `device.SetBrightness` control the screen at run
   time (`--orientation` still sets the start).

@@ -109828,6 +109828,17 @@ i++
 end
 ret n
 end
+func _Idle(p &: Pool): int:
+mut n := 0
+mut i := 0
+until i < p.taken.Len():
+if p.taken.Get(i) == 0:
+n++
+end
+i++
+end
+ret n
+end
 func _RetiredSlot(p &: Pool): int:
 mut i := 0
 until i < p.conns.Len():
@@ -110006,19 +110017,24 @@ end
 pub func Leased(lease: int): bool: ret lease != NO_LEASE end
 @en "Conn"
 @fa "اتصال اجاره‌ای"
-pub func Conn(p: Pool, lease: int): dyn Connection:
-ret p.conns.Get(lease)
+pub func Conn(p &: Pool, lease: int): dyn Connection:
+sync.Lock(p.lock)
+c := p.conns.Get(lease)
+sync.Unlock(p.lock)
+ret c
 end
 @en "Release"
 @fa "رهاکردن"
 pub func Release(p &: Pool, lease: int):
+sync.Lock(p.lock)
 if lease < 0 or lease >= p.taken.Len():
+sync.Unlock(p.lock)
 ret
 end
-if p.rollback:
-sync.Lock(p.lock)
+check := p.rollback
 held := p.conns.Get(lease)
 sync.Unlock(p.lock)
+if check:
 kind := held.Kind()
 if kind == "mysql" or kind == "postgres" or kind == "sqlite":
 held.Exec("ROLLBACK")
@@ -110032,33 +110048,28 @@ sync.Unlock(p.lock)
 end
 @en "Size"
 @fa "اندازه"
-pub func Size(p: Pool): int:
-mut n := 0
-mut i := 0
-until i < p.conns.Len():
-if p.taken.Get(i) != _RETIRED:
-n++
-end
-i++
-end
+pub func Size(p &: Pool): int:
+sync.Lock(p.lock)
+n := _Live(p)
+sync.Unlock(p.lock)
 ret n
 end
 @en "Idle"
 @fa "بیکار"
-pub func Idle(p: Pool): int:
-mut n := 0
-mut i := 0
-until i < p.taken.Len():
-if p.taken.Get(i) == 0:
-n++
-end
-i++
-end
+pub func Idle(p &: Pool): int:
+sync.Lock(p.lock)
+n := _Idle(p)
+sync.Unlock(p.lock)
 ret n
 end
 @en "InUse"
 @fa "در استفاده"
-pub func InUse(p: Pool): int: ret Size(p) - Idle(p) end
+pub func InUse(p &: Pool): int:
+sync.Lock(p.lock)
+n := _Live(p) - _Idle(p)
+sync.Unlock(p.lock)
+ret n
+end
 @en "DropDead"
 @fa "حذف مرده ها"
 pub func DropDead(p &: Pool): int:
@@ -110329,9 +110340,14 @@ pub timeout_ms: int = 0
 pub tx_status: int = 0
 pub stmt_limit: int = 0
 pub stmt_seq: int = 0
+pub stmt_drop_due: bool = false
 pub stmt_sql: Vector<str> = Vector {} as Vector<str>
 pub stmt_name: Vector<str> = Vector {} as Vector<str>
 pub stream: void* = null
+pub copy_kind: int = 0
+pub copy_seen: bool = false
+pub copy_in: str = ""
+pub copy_out: Vector<str> = Vector {} as Vector<str>
 end
 struct _PgResult:
 pub status: int = 0
@@ -111133,6 +111149,7 @@ _pg_close_socket(c)
 _pq_stmt_forget(c)
 c[0].stmt_sql.Free()
 c[0].stmt_name.Free()
+c[0].copy_out.Free()
 mem.Free(c[0].rbuf)
 mem.Free(conn)
 end
@@ -111191,6 +111208,79 @@ r[0].err = c[0].err
 ret r as void*
 end
 ret _pq_collect(c)
+end
+func _pg_copy_refuse(c: _PgConn*, why: str):
+mut o := _out_new()
+at := _out_begin(o, 102)
+_out_cstr(o, why)
+_out_end(o, at)
+_sent := _pg_send(c, o)
+mem.Free(o.p)
+end
+func _pg_copy_send(c: _PgConn*):
+total := c[0].copy_in.Len()
+mut from := 0
+until from < total:
+n := total - from > 65536 ? 65536 : total - from
+part := c[0].copy_in.Substr(from, n)
+mut o := _out_new()
+at := _out_begin(o, 100)
+_out_str(o, part)
+_out_end(o, at)
+sent := _pg_send(c, o)
+mem.Free(o.p)
+mem.Free(part as void*)
+if not sent:
+ret
+end
+from += n
+end
+mut done := _out_new()
+end_at := _out_begin(done, 99)
+_out_end(done, end_at)
+_sent := _pg_send(c, done)
+mem.Free(done.p)
+end
+func _pq_copy_in(conn: void*, sql: str, data: str): void*:
+c := conn as _PgConn*
+if c[0].stream != null:
+ret _pg_busy(c)
+end
+c[0].copy_kind = 1
+c[0].copy_seen = false
+c[0].copy_in = data
+res := _pq_exec(conn, sql)
+c[0].copy_kind = 0
+c[0].copy_in = ""
+ret res
+end
+func _pq_copy_out(conn: void*, sql: str): void*:
+c := conn as _PgConn*
+if c[0].stream != null:
+ret _pg_busy(c)
+end
+c[0].copy_kind = 2
+c[0].copy_seen = false
+res := _pq_exec(conn, sql)
+c[0].copy_kind = 0
+ret res
+end
+func _pq_copy_take(conn: void*): str:
+c := conn as _PgConn*
+out := str.Join(c[0].copy_out, "")
+each part in c[0].copy_out:
+mem.Free(part as void*)
+end
+c[0].copy_out.Clear()
+ret out
+end
+func _pq_copy_seen(conn: void*): bool:
+c := conn as _PgConn*
+ret c[0].copy_seen
+end
+func _pq_copy_missing(conn: void*):
+c := conn as _PgConn*
+c[0].err = "ERROR:  the statement did not start a COPY\n"
 end
 func _pg_read_description(c: _PgConn*, cur: _PgResult*, body: i64, blen: i64):
 p := c[0].rbuf
@@ -111276,12 +111366,18 @@ failed[0].err = _pg_error_text(p, body, blen)
 failed[0].sqlstate = _pg_sqlstate(p, body, blen)
 c[0].err = failed[0].err
 else kind == 71:
-mut fo := _out_new()
-fat := _out_begin(fo, 102)
-_out_cstr(fo, "COPY FROM STDIN is not supported")
-_out_end(fo, fat)
-_pg_send(c, fo)
-mem.Free(fo.p)
+if c[0].copy_kind == 1:
+c[0].copy_seen = true
+_pg_copy_send(c)
+else:
+_pg_copy_refuse(c, "COPY FROM STDIN needs CopyFrom")
+end
+else kind == 72:
+c[0].copy_seen = true
+else kind == 100:
+if c[0].copy_kind == 2:
+c[0].copy_out.Push(_copy_str(p, body, blen))
+end
 end
 end
 if failed != null:
@@ -111306,8 +111402,13 @@ mem.Free(nm as void*)
 end
 c[0].stmt_sql.Clear()
 c[0].stmt_name.Clear()
+c[0].stmt_drop_due = false
 end
 func _pq_stmt_drop(c: _PgConn*):
+if c[0].ok and c[0].tx_status == 69:
+c[0].stmt_drop_due = true
+ret
+end
 if c[0].ok:
 each nm in c[0].stmt_name:
 res := _pq_exec(c as void*, "DEALLOCATE " + nm)
@@ -111360,6 +111461,9 @@ func _pq_exec_cached(conn: void*, sql: str, values: Vector<str>, nulls: Vector<b
 c := conn as _PgConn*
 if c[0].ok and c[0].stream != null:
 ret _pg_busy(c)
+end
+if c[0].stmt_drop_due:
+_pq_stmt_drop(c)
 end
 if c[0].stmt_limit <= 0 or not c[0].ok:
 ret _pq_exec_params(conn, sql, values, nulls)
@@ -112468,6 +112572,51 @@ pub func Error(d: Database): str: ret d.Error() end
 @en "Exec"
 @fa "اجرا"
 pub func Exec(d: Database, sql: str): int: ret d.Exec(sql) end
+@en "CopyFrom"
+@fa "کپی ورودی"
+pub func CopyFrom(d: Database, sql: str, data: str): i64:
+if d.handle == null:
+ret -1
+end
+res := _pq_copy_in(d.handle, sql, data)
+st := _pq_result_status(res)
+if st != PGRES_COMMAND_OK and st != PGRES_TUPLES_OK:
+_pq_clear(res)
+ret -1
+end
+if not _pq_copy_seen(d.handle):
+_pq_copy_missing(d.handle)
+_pq_clear(res)
+ret -1
+end
+n := str.Clone(_pq_cmd_tuples(res))
+defer mem.Free(n as void*)
+_pq_clear(res)
+ret conv.ParseIntOr(n, 0)
+end
+@en "CopyTo"
+@fa "کپی خروجی"
+pub func CopyTo(d: Database, sql: str, ok &: bool): str:
+ok = false
+if d.handle == null:
+ret ""
+end
+res := _pq_copy_out(d.handle, sql)
+st := _pq_result_status(res)
+_pq_clear(res)
+text := _pq_copy_take(d.handle)
+if st != PGRES_COMMAND_OK and st != PGRES_TUPLES_OK:
+mem.Free(text as void*)
+ret ""
+end
+if not _pq_copy_seen(d.handle):
+_pq_copy_missing(d.handle)
+mem.Free(text as void*)
+ret ""
+end
+ok = true
+ret text
+end
 @en "ExecCount"
 @fa "اجرا با شمارش"
 pub func ExecCount(d: Database, sql: str): i64:
@@ -409877,6 +410026,20 @@ destination = "meta"
 value_type = "color"
 elements = ["page"]
 }
+@en "paper_size" "paper size"
+@fa "اندازه کاغذ"
+pub const paper_size := LayoutAttribute {
+destination = "meta"
+value_type = "string"
+elements = ["page"]
+}
+@en "paper_margin" "paper margin"
+@fa "حاشیه کاغذ"
+pub const paper_margin := LayoutAttribute {
+destination = "meta"
+value_type = "string"
+elements = ["page"]
+}
 @en "robots"
 @fa "ربات‌ها"
 pub const robots := LayoutAttribute {
@@ -474891,6 +475054,7 @@ import encoding
 import time
 import sync
 import conv
+import str
 import db
 import db.redis
 @en "DefaultCookieName"
@@ -474900,6 +475064,7 @@ pub const DefaultCookieName := "salam_sid"
 @fa "حداکثر عمر پیش فرض"
 pub const DefaultMaxAge := 86400
 const _csrf_key := "_csrf_token"
+const _touch_script := "local v = redis.call('GET', KEYS[1]) if not v then return 0 end local a, _, c, d = string.match(v, '^([^|]*)|([^|]*)|([^|]*)|(.*)$') if not a then return 0 end local n = a .. '|' .. ARGV[1] .. '|' .. c .. '|' .. d if tonumber(c) > 0 then redis.call('SET', KEYS[1], n, 'EX', c) else redis.call('SET', KEYS[1], n) end return 1"
 mut _sessions := HashMap {} as HashMap<str, Session>
 mut _mu := sync.NewMutex()
 mut _rmw := sync.NewMutex()
@@ -474936,6 +475101,9 @@ pub last_seen: i64 = 0
 @en "max_age"
 @fa "بیشترین عمر"
 pub max_age: int = 0
+@en "stored"
+@fa "ذخیره شده"
+pub stored: bool = false
 end
 @en "Store"
 @fa "انبار"
@@ -474946,6 +475114,9 @@ func Load(id: str): Session
 @en "Save"
 @fa "ذخیره"
 func Save(s: Session)
+@en "Update"
+@fa "به روزرسانی"
+func Update(s: Session): bool
 @en "Delete"
 @fa "حذف"
 func Delete(id: str)
@@ -474971,6 +475142,9 @@ pub func Load(id: str): Session: ret _mem_load(id) end
 @en "Save"
 @fa "ذخیره"
 pub func Save(s: Session): _mem_put(s.id, s) end
+@en "Update"
+@fa "به روزرسانی"
+pub func Update(s: Session): bool: ret _mem_update(s.id, s) end
 @en "Delete"
 @fa "حذف"
 pub func Delete(id: str): _mem_delete(id) end
@@ -475028,6 +475202,19 @@ end
 @en "Save"
 @fa "ذخیره"
 pub func Save(s: Session):
+if this.Update(s): ret end
+data := this.conn.Quote(_encode_items(s.data.items))
+sync.Lock(this.lock)
+this.conn.Exec(
+"INSERT INTO " + this.table + " (id, data, created_at, last_seen, max_age) VALUES (" + this.conn.Quote(s.id) + ", " + data + ", " + conv.FormatInt(
+s.created_at
+) + ", " + conv.FormatInt(s.last_seen) + ", " + conv.FormatInt(s.max_age as i64) + ")"
+)
+sync.Unlock(this.lock)
+end
+@en "Update"
+@fa "به روزرسانی"
+pub func Update(s: Session): bool:
 data := this.conn.Quote(_encode_items(s.data.items))
 sync.Lock(this.lock)
 rc := this.conn.Exec(
@@ -475039,18 +475226,18 @@ s.last_seen
 s.max_age as i64
 ) + " WHERE id = " + this.conn.Quote(s.id)
 )
-if rc != 0 or this.conn.Changes() == 0:
-this.conn.Exec(
-"INSERT INTO " + this.table + " (id, data, created_at, last_seen, max_age) VALUES (" + this.conn.Quote(
-s.id
-) + ", " + data + ", " + conv.FormatInt(
-s.created_at
-) + ", " + conv.FormatInt(s.last_seen) + ", " + conv.FormatInt(
-s.max_age as i64
-) + ")"
+mut found := rc == 0 and this.conn.Changes() > 0
+if rc == 0 and not found:
+r := this.conn.Query(
+"SELECT id FROM " + this.table + " WHERE id = " + this.conn.Quote(s.id)
 )
+if r.Ok():
+found = r.Next()
+end
+db.FreeRows(r)
 end
 sync.Unlock(this.lock)
+ret found
 end
 @en "Delete"
 @fa "حذف"
@@ -475133,6 +475320,14 @@ sync.Lock(this.lock)
 _redis_save(this.client, this.prefix, s)
 sync.Unlock(this.lock)
 end
+@en "Update"
+@fa "به روزرسانی"
+pub func Update(s: Session): bool:
+sync.Lock(this.lock)
+ok := _redis_update(this.client, this.prefix, s)
+sync.Unlock(this.lock)
+ret ok
+end
 @en "Delete"
 @fa "حذف"
 pub func Delete(id: str):
@@ -475144,12 +475339,7 @@ end
 @fa "لمس"
 pub func Touch(id: str, now: i64):
 sync.Lock(this.lock)
-mut s := _redis_load(this.client, this.prefix, id)
-if s.id != "":
-s.last_seen = now
-_redis_refresh(this.client, this.prefix, s)
-end
-s.data.items.Free()
+_redis_touch(this.client, this.prefix + id, now)
 sync.Unlock(this.lock)
 end
 @en "Cleanup"
@@ -475166,19 +475356,46 @@ sync.Unlock(this.lock)
 ret n
 end
 end
+func _glob_escape(text: str): str:
+mut out := str.Replace(text, "\\", "\\\\")
+out = str.Replace(out, "*", "\\*")
+out = str.Replace(out, "?", "\\?")
+ret str.Replace(out, "[", "\\[")
+end
 func _redis_delete_by_value(c: redis.Client, prefix: str, key: str, value: str): int:
 mut n := 0
-keys := redis.Keys(c, prefix + "*")
-repeat keys.Len() in i:
-id := keys.Get(i).Substr(prefix.Len(), keys.Get(i).Len() - prefix.Len())
+mut cursor := str.Clone("0")
+until true:
+mut args := Vector {} as Vector<str>
+args.Push("SCAN")
+args.Push(cursor)
+args.Push("MATCH")
+args.Push(_glob_escape(prefix) + "*")
+args.Push("COUNT")
+args.Push("200")
+reply := redis.Command(c, args)
+args.Free()
+if redis.ReplyType(reply) != redis.REPLY_ARRAY or redis.ReplyArrayLen(reply) != 2:
+redis.FreeReply(reply)
+break
+end
+cursor = redis.ReplyStr(redis.ReplyArrayGet(reply, 0))
+keys := redis.ReplyArrayGet(reply, 1)
+repeat redis.ReplyArrayLen(keys) in i:
+name := redis.ReplyStr(redis.ReplyArrayGet(keys, i))
+id := name.Substr(prefix.Len(), name.Len() - prefix.Len())
 mut s := _redis_load(c, prefix, id)
 if s.id != "" and s.data.items.Has(key) and s.data.items.Get(key) == value:
-redis.Del(c, prefix + id)
+redis.Del(c, name)
 n++
 end
 s.data.items.Free()
 end
-keys.FreeAll()
+redis.FreeReply(reply)
+if cursor == "0":
+break
+end
+end
 ret n
 end
 func _redis_load(c: redis.Client, prefix: str, id: str): Session:
@@ -475203,7 +475420,7 @@ ret conv.FormatInt(s.created_at) + "|" + conv.FormatInt(s.last_seen) + "|" + con
 s.max_age as i64
 ) + "|" + _encode_items(s.data.items)
 end
-func _redis_refresh(c: redis.Client, prefix: str, s: Session):
+func _redis_update(c: redis.Client, prefix: str, s: Session): bool:
 mut args := Vector {} as Vector<str>
 args.Push("SET")
 args.Push(prefix + s.id)
@@ -475213,6 +475430,19 @@ args.Push("EX")
 args.Push(conv.FormatInt(s.max_age as i64))
 end
 args.Push("XX")
+reply := redis.Command(c, args)
+args.Free()
+ok := redis.ReplyType(reply) == redis.REPLY_STATUS
+redis.FreeReply(reply)
+ret ok
+end
+func _redis_touch(c: redis.Client, name: str, now: i64):
+mut args := Vector {} as Vector<str>
+args.Push("EVAL")
+args.Push(_touch_script)
+args.Push("1")
+args.Push(name)
+args.Push(conv.FormatInt(now))
 redis.FreeReply(redis.Command(c, args))
 args.Free()
 end
@@ -475263,6 +475493,17 @@ c := _copy_session(s)
 _drop_stored(id)
 _sessions.Put(id, c)
 sync.Unlock(_mu)
+end
+func _mem_update(id: str, s: Session): bool:
+sync.Lock(_mu)
+found := _sessions.Has(id)
+if found:
+c := _copy_session(s)
+_drop_stored(id)
+_sessions.Put(id, c)
+end
+sync.Unlock(_mu)
+ret found
 end
 func _mem_delete(id: str):
 sync.Lock(_mu)
@@ -475350,6 +475591,7 @@ ret Session {}
 end
 st.Touch(id, now)
 s.last_seen = now
+s.stored = true
 ok = true
 ret s
 end
@@ -475440,13 +475682,14 @@ pub func CleanupExpired(): int: ret _cleanup_expired() end
 pub func New(): Session:
 _maybe_gc()
 now := time.Now()
-s := Session {
+mut s := Session {
 id = _gen_id(),
 created_at = now,
 last_seen = now,
 max_age = _max_age
 }
 _active().Save(s)
+s.stored = true
 ret s
 end
 @en "Get"
@@ -475460,7 +475703,13 @@ ret s
 end
 @en "Save"
 @fa "ذخیره"
-pub func Save(s: Session): _active().Save(s) end
+pub func Save(s: Session):
+if s.stored:
+_saved := _active().Update(s)
+else:
+_active().Save(s)
+end
+end
 @en "Destroy"
 @fa "نابودسازی"
 pub func Destroy(id: str):
@@ -475489,10 +475738,10 @@ sync.Unlock(_rmw)
 ret false
 end
 s.data.items.Put(key, value)
-st.Save(s)
+saved := st.Update(s)
 sync.Unlock(_rmw)
 s.data.items.Free()
-ret true
+ret saved
 end
 @en "Value"
 @fa "مقدار"
@@ -475559,7 +475808,9 @@ now := time.Now()
 s.id = _gen_id()
 s.created_at = now
 s.last_seen = now
+s.stored = false
 Save(s)
+s.stored = true
 http.SetCookie(h, _cookie_for(s.id))
 end
 @en "CSRFToken"

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Page server render cache: pages can carry tags (`tags:` in `public/_cache`, or `ssr.CacheTag(name)` while rendering) and `ssr.CachePurgeTag(name)` or the purge route with `?tag=` drops them. With `stale: n`, an expired page is now sent at once and rendered again in the background. Part of #5874.
 - `api`: a call reads a valid W3C `traceparent` header (or, with `request_id` on, starts a new trace), logs the trace id as `trace` in the access log, and `Request.TraceParent()` gives the header to send on a call to another service (same trace, new span id); `Request.TraceId()` gives the id. Part of #5875.
 - `metrics.UpdateProcess()` sets `process_uptime_seconds`, `process_start_time_seconds`, `process_resident_memory_bytes` and `process_threads` (and heap bytes in a memory debug build). The `api.ops` metrics route now keeps its numbers in `net.metrics` (same names and labels as before) and prints the process gauges, so API projects and page servers share one registry and one text writer. Part of #5875.
 - `db.postgres` can keep statements prepared: `SetStatementCache(db, limit)` makes `ExecArgs` and `QueryArgs` reuse a named server statement for each SQL text, up to the limit (off by default; `StatementCacheSize` tells how many are kept). A statement the server lost, or whose result type changed, is prepared again; inside a transaction that call still fails, and the next one outside works. Checked against PostgreSQL 16. Part of #5868.
@@ -384,6 +385,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- Page server render cache: with `stale: n` in `public/_cache`, an expired page is now sent at once and rendered again in the background. Before, the old page was sent only when the render gate stayed busy. #6183.
 - The `net.http.session` `Store` interface has a new method, `DeleteByValue(key, value): int`. A store you wrote yourself must add it. (#6180)
 - A type that implements `db.Rows` needs a `Failed(): bool` method (return `false` when the rows cannot fail midway). Part of #5902.
 - Programs that built with 0.7.6 can stop with E345 now, when the pieces of a `str.Split` or other owned elements are never freed. A common case is a word count that puts the pieces of a split into a `HashMap`. The program still has the leak it had before, and there are three ways to build it again: free the elements when nothing uses them any more (`words.FreeAll()`), write `@leak "reason"` before a function that keeps them on purpose, or build with `--ownership=warn`, which reports W344 instead. The next two entries have the details.

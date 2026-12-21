@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- An example API project that uses `db.Pool` with PostgreSQL (`tests/en/api/pgpool`, Persian twin `tests/fa/api/pgpool`): the pool opens its own connections, a handler waits for a free one with a time limit and gives it back, idle connections are checked, and values are escaped with `sql.Fill` because a pooled connection is a plain `db.Connection`. Run by hand against PostgreSQL 16; the test suite checks that it compiles and its route table. Fixes #5867.
 - `http.Client.SetTraceParent(value)` sends a W3C `traceparent` header with the requests of a client, and `http.TraceIdOf(header)` gives the trace id of one. A page server writes one log line per request with `SALAM_SSR_ACCESS_LOG=1`, with the incoming trace id, and its metrics path now includes the process gauges. Part of #5875.
 - A program can read the feature names of its build: `SALAM_FEATURES` (the ones that are on) and `SALAM_KNOWN_FEATURES` (all of `[features]`). `salam check --all-profiles` checks the project once for every `[profile.NAME]`. Part of #5876.
 - Page server render cache: pages can carry tags (`tags:` in `public/_cache`, or `ssr.CacheTag(name)` while rendering) and `ssr.CachePurgeTag(name)` or the purge route with `?tag=` drops them. With `stale: n`, an expired page is now sent at once and rendered again in the background. Part of #5874.

@@ -175,3 +175,41 @@ echo "after refresh: $code $how"
 echo "== files"
 curl -s -o /dev/null -w "_cache: %{http_code}\n" "$url/_cache"
 curl -s -o /dev/null -w "home: %{http_code}\n" "$url/"
+
+echo "== workers"
+kill "$pid" 2>/dev/null
+wait "$pid" 2>/dev/null
+PORT=0 HOST=127.0.0.1 SALAM_SSR_WORKERS=4 SALAM_SSR_PURGE_TOKEN=$token dist/server >workers.log 2>&1 &
+pid=$!
+url=""
+tries=0
+while [ -z "$url" ] && [ "$tries" -lt 100 ]; do
+    sleep 0.1
+    url=$(sed -n 's/^listening on \(http[^ ]*\).*/\1/p' workers.log)
+    tries=$((tries + 1))
+done
+
+renders() {
+    i=0
+    jobs_list=""
+    while [ "$i" -lt 80 ]; do
+        curl -s -m 30 -o "$work/w$i" "$url/shop/1" &
+        jobs_list="$jobs_list $!"
+        i=$((i + 1))
+    done
+    for j in $jobs_list; do wait "$j"; done
+    i=0
+    while [ "$i" -lt 80 ]; do
+        grep -o '<p[^>]*>[^<]*' "$work/w$i" | head -1 | sed 's/<[^>]*>//'
+        i=$((i + 1))
+    done | sort -u
+}
+
+renders >before.txt
+renders >again.txt
+[ -s before.txt ] && [ "$(comm -12 before.txt again.txt | wc -l)" -gt 0 ] &&
+    echo "same page before the purge: yes" || echo "same page before the purge: no"
+curl -s -o /dev/null -X POST -H "X-Salam-Purge: $token" "$url/_salam/cache/purge?tag=catalog"
+renders >after.txt
+old=$(cat before.txt again.txt | sort -u | comm -12 - after.txt | wc -l)
+[ "$old" -eq 0 ] && echo "old page after the purge: no" || echo "old page after the purge: yes"

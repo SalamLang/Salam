@@ -21,6 +21,7 @@ import encoding
 import time
 import sync
 import conv
+import str
 import db
 import db.redis
 
@@ -33,6 +34,8 @@ pub const DefaultCookieName := "salam_sid"
 pub const DefaultMaxAge := 86400
 
 const _csrf_key := "_csrf_token"
+
+const _touch_script := "local v = redis.call('GET', KEYS[1]) if not v then return 0 end local a, _, c, d = string.match(v, '^([^|]*)|([^|]*)|([^|]*)|(.*)$') if not a then return 0 end local n = a .. '|' .. ARGV[1] .. '|' .. c .. '|' .. d if tonumber(c) > 0 then redis.call('SET', KEYS[1], n, 'EX', c) else redis.call('SET', KEYS[1], n) end return 1"
 
 mut _sessions := HashMap {} as HashMap<str, Session>
 mut _mu := sync.NewMutex()
@@ -72,6 +75,9 @@ pub struct Session:
     @en "max_age"
     @fa "بیشترین عمر"
     pub max_age: int = 0
+    @en "stored"
+    @fa "ذخیره شده"
+    pub stored: bool = false
 end
 
 @en "Store"
@@ -83,6 +89,9 @@ pub interface Store:
     @en "Save"
     @fa "ذخیره"
     func Save(s: Session)
+    @en "Update"
+    @fa "به روزرسانی"
+    func Update(s: Session): bool
     @en "Delete"
     @fa "حذف"
     func Delete(id: str)
@@ -110,6 +119,9 @@ pub struct MemoryStore:
     @en "Save"
     @fa "ذخیره"
     pub func Save(s: Session): _mem_put(s.id, s) end
+    @en "Update"
+    @fa "به روزرسانی"
+    pub func Update(s: Session): bool: ret _mem_update(s.id, s) end
     @en "Delete"
     @fa "حذف"
     pub func Delete(id: str): _mem_delete(id) end
@@ -172,6 +184,21 @@ pub struct SqlStore:
     @en "Save"
     @fa "ذخیره"
     pub func Save(s: Session):
+        if this.Update(s): ret end
+        data := this.conn.Quote(_encode_items(s.data.items))
+        sync.Lock(this.lock)
+        this.conn.Exec(
+            "INSERT INTO " + this.table + " (id, data, created_at, last_seen, max_age) VALUES (" +
+                this.conn.Quote(s.id) + ", " + data + ", " + conv.FormatInt(
+                    s.created_at
+            ) + ", " + conv.FormatInt(s.last_seen) + ", " + conv.FormatInt(s.max_age as i64) + ")"
+        )
+        sync.Unlock(this.lock)
+    end
+
+    @en "Update"
+    @fa "به روزرسانی"
+    pub func Update(s: Session): bool:
         data := this.conn.Quote(_encode_items(s.data.items))
         sync.Lock(this.lock)
         rc := this.conn.Exec(
@@ -183,19 +210,18 @@ pub struct SqlStore:
                 s.max_age as i64
             ) + " WHERE id = " + this.conn.Quote(s.id)
         )
-        if rc != 0 or this.conn.Changes() == 0:
-            this.conn.Exec(
-                "INSERT INTO " + this.table +
-                    " (id, data, created_at, last_seen, max_age) VALUES (" + this.conn.Quote(
-                        s.id
-                ) + ", " + data + ", " + conv.FormatInt(
-                    s.created_at
-                ) + ", " + conv.FormatInt(s.last_seen) + ", " + conv.FormatInt(
-                    s.max_age as i64
-                ) + ")"
+        mut found := rc == 0 and this.conn.Changes() > 0
+        if rc == 0 and not found:
+            r := this.conn.Query(
+                "SELECT id FROM " + this.table + " WHERE id = " + this.conn.Quote(s.id)
             )
+            if r.Ok():
+                found = r.Next()
+            end
+            db.FreeRows(r)
         end
         sync.Unlock(this.lock)
+        ret found
     end
 
     @en "Delete"
@@ -288,6 +314,15 @@ pub struct RedisStore:
         sync.Unlock(this.lock)
     end
 
+    @en "Update"
+    @fa "به روزرسانی"
+    pub func Update(s: Session): bool:
+        sync.Lock(this.lock)
+        ok := _redis_update(this.client, this.prefix, s)
+        sync.Unlock(this.lock)
+        ret ok
+    end
+
     @en "Delete"
     @fa "حذف"
     pub func Delete(id: str):
@@ -300,12 +335,7 @@ pub struct RedisStore:
     @fa "لمس"
     pub func Touch(id: str, now: i64):
         sync.Lock(this.lock)
-        mut s := _redis_load(this.client, this.prefix, id)
-        if s.id != "":
-            s.last_seen = now
-            _redis_refresh(this.client, this.prefix, s)
-        end
-        s.data.items.Free()
+        _redis_touch(this.client, this.prefix + id, now)
         sync.Unlock(this.lock)
     end
 
@@ -325,19 +355,47 @@ pub struct RedisStore:
     end
 end
 
+func _glob_escape(text: str): str:
+    mut out := str.Replace(text, "\\", "\\\\")
+    out = str.Replace(out, "*", "\\*")
+    out = str.Replace(out, "?", "\\?")
+    ret str.Replace(out, "[", "\\[")
+end
+
 func _redis_delete_by_value(c: redis.Client, prefix: str, key: str, value: str): int:
     mut n := 0
-    keys := redis.Keys(c, prefix + "*")
-    repeat keys.Len() in i:
-        id := keys.Get(i).Substr(prefix.Len(), keys.Get(i).Len() - prefix.Len())
-        mut s := _redis_load(c, prefix, id)
-        if s.id != "" and s.data.items.Has(key) and s.data.items.Get(key) == value:
-            redis.Del(c, prefix + id)
-            n++
+    mut cursor := str.Clone("0")
+    until true:
+        mut args := Vector {} as Vector<str>
+        args.Push("SCAN")
+        args.Push(cursor)
+        args.Push("MATCH")
+        args.Push(_glob_escape(prefix) + "*")
+        args.Push("COUNT")
+        args.Push("200")
+        reply := redis.Command(c, args)
+        args.Free()
+        if redis.ReplyType(reply) != redis.REPLY_ARRAY or redis.ReplyArrayLen(reply) != 2:
+            redis.FreeReply(reply)
+            break
         end
-        s.data.items.Free()
+        cursor = redis.ReplyStr(redis.ReplyArrayGet(reply, 0))
+        keys := redis.ReplyArrayGet(reply, 1)
+        repeat redis.ReplyArrayLen(keys) in i:
+            name := redis.ReplyStr(redis.ReplyArrayGet(keys, i))
+            id := name.Substr(prefix.Len(), name.Len() - prefix.Len())
+            mut s := _redis_load(c, prefix, id)
+            if s.id != "" and s.data.items.Has(key) and s.data.items.Get(key) == value:
+                redis.Del(c, name)
+                n++
+            end
+            s.data.items.Free()
+        end
+        redis.FreeReply(reply)
+        if cursor == "0":
+            break
+        end
     end
-    keys.FreeAll()
     ret n
 end
 
@@ -365,7 +423,7 @@ func _redis_raw(s: Session): str:
     ) + "|" + _encode_items(s.data.items)
 end
 
-func _redis_refresh(c: redis.Client, prefix: str, s: Session):
+func _redis_update(c: redis.Client, prefix: str, s: Session): bool:
     mut args := Vector {} as Vector<str>
     args.Push("SET")
     args.Push(prefix + s.id)
@@ -375,6 +433,20 @@ func _redis_refresh(c: redis.Client, prefix: str, s: Session):
         args.Push(conv.FormatInt(s.max_age as i64))
     end
     args.Push("XX")
+    reply := redis.Command(c, args)
+    args.Free()
+    ok := redis.ReplyType(reply) == redis.REPLY_STATUS
+    redis.FreeReply(reply)
+    ret ok
+end
+
+func _redis_touch(c: redis.Client, name: str, now: i64):
+    mut args := Vector {} as Vector<str>
+    args.Push("EVAL")
+    args.Push(_touch_script)
+    args.Push("1")
+    args.Push(name)
+    args.Push(conv.FormatInt(now))
     redis.FreeReply(redis.Command(c, args))
     args.Free()
 end
@@ -433,6 +505,18 @@ func _mem_put(id: str, s: Session):
     _drop_stored(id)
     _sessions.Put(id, c)
     sync.Unlock(_mu)
+end
+
+func _mem_update(id: str, s: Session): bool:
+    sync.Lock(_mu)
+    found := _sessions.Has(id)
+    if found:
+        c := _copy_session(s)
+        _drop_stored(id)
+        _sessions.Put(id, c)
+    end
+    sync.Unlock(_mu)
+    ret found
 end
 
 func _mem_delete(id: str):
@@ -527,6 +611,7 @@ func _store_touch(id: str, ok &: bool): Session:
     end
     st.Touch(id, now)
     s.last_seen = now
+    s.stored = true
     ok = true
     ret s
 end
@@ -628,13 +713,14 @@ pub func CleanupExpired(): int: ret _cleanup_expired() end
 pub func New(): Session:
     _maybe_gc()
     now := time.Now()
-    s := Session {
+    mut s := Session {
         id = _gen_id(),
         created_at = now,
         last_seen = now,
         max_age = _max_age
     }
     _active().Save(s)
+    s.stored = true
     ret s
 end
 
@@ -650,7 +736,13 @@ end
 
 @en "Save"
 @fa "ذخیره"
-pub func Save(s: Session): _active().Save(s) end
+pub func Save(s: Session):
+    if s.stored:
+        _saved := _active().Update(s)
+    else:
+        _active().Save(s)
+    end
+end
 
 @en "Destroy"
 @fa "نابودسازی"
@@ -682,10 +774,10 @@ pub func StoreValue(id: str, key: str, value: str): bool:
         ret false
     end
     s.data.items.Put(key, value)
-    st.Save(s)
+    saved := st.Update(s)
     sync.Unlock(_rmw)
     s.data.items.Free()
-    ret true
+    ret saved
 end
 
 @en "Value"
@@ -761,7 +853,9 @@ pub func Regenerate(h: i64, s &: Session):
     s.id = _gen_id()
     s.created_at = now
     s.last_seen = now
+    s.stored = false
     Save(s)
+    s.stored = true
     http.SetCookie(h, _cookie_for(s.id))
 end
 

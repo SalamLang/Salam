@@ -232,7 +232,7 @@ DynType     ::= "dyn" DottedName { Suffix }
 - Containers are generic library types: `Vector<T>`, `HashMap<K, V>` (Persian `وکتور`, `نگاشت`). An empty one is written with a struct literal and a cast: `Vector {} as Vector<int>`. A generic struct literal takes its type arguments from the field values (`Box { v = 3 }` is a `Box<i32>`), or they are written after the name (`Box<i64> { v = 3 }`, the same as `Box { v = 3 } as Box<i64>`).
 - Tuples are values: `(i32, str)`. Fields are `t.0`, `t.1`. `a, (b, c) := t` destructures nested tuples; `P { x, y } := p` takes named fields out of a struct.
 - A range `a to b` is a value of the generic struct `Range<T>` (fields `lo`, `hi`, method `Contains`); it includes both ends and counts down when `b < a`. `each i in r` walks it.
-- A function type is `func (int, int) bool`. Lambdas have such a type.
+- A function type is `func (int, int) bool`. Lambdas have such a type. Where a function type is expected (an argument, an assignment, a typed declaration, a `ret` or a struct field), the name of a function with one signature is a value of that type; a generic, variadic, throwing or `server` function, or one with a reference parameter, needs a lambda. Elsewhere the name of a function is its address.
 
 ## 6. Statements
 

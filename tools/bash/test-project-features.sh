@@ -185,7 +185,8 @@ printf '[package]\nname = "feat"\n\n[features]\ndefault = ["%s"]\n"%s" = []\n"%s
 dir=$(cygpath -m "$app" 2>/dev/null || echo "$app")
 std=$(cygpath -m "$SALAM_STD" 2>/dev/null || echo "$SALAM_STD")
 if [ "$lang" = fa ]; then
-    body="// زبان: فارسی\\nاگر $f1:\\n    تابع قفسه(): صحیح:\\n        برگشت 1\\n    پایان\\nپایان\\nاگر $f3:\\n    تابع زنگ(): صحیح:\\n        برگشت 2\\n    پایان\\nپایان\\nتابع ریشه:\\n    سرچاپ قفسه() + زنگ()\\nپایان\\n"
+    body="// زبان: فارسی\\nاگر $f1:\\n    تابع قفسه(): صحیح:\\n        برگشت 1\\n    پایان\\nپایان\\n"
+    body="$bodyاگر $f3:\\n    تابع زنگ(): صحیح:\\n        برگشت 2\\n    پایان\\nپایان\\nتابع ریشه:\\n    سرچاپ قفسه() + زنگ()\\nپایان\\n"
     missing='زنگ'
 else
     body="if $f1:\\n    func shelf(): int:\\n        ret 1\\n    end\\nend\\nif $f3:\\n    func ring(): int:\\n        ret 2\\n    end\\nend\\nfunc main:\\n    println shelf() + ring()\\nend\\n"

@@ -470523,12 +470523,12 @@ path := body.path
 mut written := body.done
 mut ok := true
 until written < cl and ok:
-if nonblock and not _ev_readable(fd, scratch):
+if nonblock and not _io_ready(fd, scratch):
 body.done = written
 parked = true
 ret ""
 end
-if _slow_reader(body.since, written - body.from):
+if _slow_reader(body.since, written - body.from + _io_unread(fd)):
 oversize = 408
 ok = false
 break
@@ -470579,14 +470579,14 @@ mut blen := pending_len
 pending = ""
 pending_len = 0
 until blen < need:
-if nonblock and not _ev_readable(fd, scratch) and _ev_room(body.cap):
+if nonblock and not _io_ready(fd, scratch) and _ev_room(body.cap):
 (full as i8 *)[blen] = 0 as i8
 pending = full as str
 pending_len = blen
 parked = true
 ret ""
 end
-if _slow_reader(body.since, blen - body.from):
+if _slow_reader(body.since, blen - body.from + _io_unread(fd)):
 mem.Free(full)
 body.need = 0
 oversize = 408
@@ -470642,6 +470642,10 @@ fd, scratch, pending, pending_len, req_len, owned, oversize, nonblock, parked, b
 )
 end
 if pending_len == 0:
+if nonblock and _tls_conn(fd) != null and not _io_ready(fd, scratch):
+parked = true
+ret ""
+end
 got := _io_recv(fd, scratch, _RD_CHUNK)
 if got <= 0: ret "" end
 sp0 := scratch as i8 *
@@ -470702,13 +470706,13 @@ mem.Free(buf as void *)
 oversize = 431
 ret ""
 end
-if nonblock and not _ev_readable(fd, scratch):
+if nonblock and not _io_ready(fd, scratch):
 pending = buf
 pending_len = blen
 parked = true
 ret ""
 end
-if _slow_reader(t0, blen):
+if _slow_reader(t0, blen + _io_unread(fd)):
 mem.Free(buf as void *)
 oversize = 408
 ret ""
@@ -470790,13 +470794,17 @@ ret null
 end
 ret _evg(_tls_tab, fd as int) as tls.Conn *
 end
-func _tls_begin(slot: int, fd: i64): bool:
+func _tls_open(slot: int, fd: i64, staged: bool): bool:
 if fd < (0 as i64) or fd >= (_TLS_TAB_MAX as i64):
 ret false
 end
 c := mem.AllocateZeroed(size(tls.Conn) as u64) as tls.Conn *
+if staged:
+c[0] = tls.ServerStart(fd, _srv_tls.Get(slot))
+else:
 c[0] = tls.WrapServer(fd, _srv_tls.Get(slot))
-if not tls.ConnOk(c[0]):
+end
+if (staged and tls.ConnError(c[0]).Len() > 0) or (not staged and not tls.ConnOk(c[0])):
 tls.FreeError(c[0])
 tls.Detach(c[0])
 mem.Free(c as void *)
@@ -470812,7 +470820,22 @@ ret
 end
 _evs(_tls_tab, fd as int, 0 as i64)
 tls.Detach(c[0])
+tls.FreeError(c[0])
 mem.Free(c as void *)
+end
+func _io_ready(fd: i64, scratch: void *): bool:
+c := _tls_conn(fd)
+if c != null:
+ret tls.ReadReady(c[0])
+end
+ret _ev_readable(fd, scratch)
+end
+func _io_unread(fd: i64): int:
+c := _tls_conn(fd)
+if c != null:
+ret tls.Unread(c[0])
+end
+ret 0
 end
 func _io_recv(fd: i64, buf: void *, n: int): int:
 c := _tls_conn(fd)
@@ -471278,7 +471301,7 @@ fd := _srv_fd_of(packed)
 sock := rawsock.FromFd(fd)
 rawsock.SetNoDelay(sock, true)
 rawsock.SetTimeout(sock, _keepalive_idle_ms)
-if _srv_is_tls.Get(slot) and not _tls_begin(slot, fd):
+if _srv_is_tls.Get(slot) and not _tls_open(slot, fd, false):
 _net_close(fd)
 ret
 end
@@ -471935,6 +471958,7 @@ import net.internal.rawsock
 import sync
 import mem
 import os
+import tls
 if SALAM_OS_LINUX:
 extern:
 func epoll_create1(flags: int): int
@@ -471972,6 +471996,7 @@ mut _ev_bsince := 0 as i64
 mut _ev_bfile := 0 as i64
 mut _ev_bpath := 0 as i64
 mut _ev_bdone := 0 as i64
+mut _ev_bextra := 0 as i64
 mut _ev_held := 0 as i64
 mut _ev_total := 0 as i64
 mut _ev_owner := 0 as i64
@@ -472082,6 +472107,7 @@ _ev_bsince = _ev_table(_EV_MAX)
 _ev_bfile = _ev_table(_EV_MAX)
 _ev_bpath = _ev_table(_EV_MAX)
 _ev_bdone = _ev_table(_EV_MAX)
+_ev_bextra = _ev_table(_EV_MAX)
 _ev_held = _ev_table(_EV_MAX)
 _ev_total = _ev_table(1)
 _ev_owner = _ev_table(_EV_MAX)
@@ -472132,6 +472158,7 @@ mut path := 0 as i64
 if body.file != null: path = (body.path as void *) as i64 end
 _evs(_ev_bpath, cid, path)
 _evs(_ev_bdone, cid, body.done as i64)
+_evs(_ev_bextra, cid, _io_unread(_evg(_ev_fd, cid)) as i64)
 mut held := 0
 if body.need > 0: held = body.cap end
 _ev_hold(cid, held)
@@ -472140,7 +472167,7 @@ func _ev_body_late(cid: int, now: i64, idle: i64): bool:
 if _evg(_ev_bneed, cid) == (0 as i64): ret false end
 mut arrived := _evg(_ev_plen, cid)
 if _evg(_ev_bfile, cid) != (0 as i64): arrived = _evg(_ev_bdone, cid) end
-got := arrived - _evg(_ev_bfrom, cid)
+got := arrived - _evg(_ev_bfrom, cid) + _evg(_ev_bextra, cid)
 if _slow_reader(_evg(_ev_bsince, cid), got as int): ret true end
 ret idle > (0 as i64) and now - _evg(_ev_last, cid) > idle
 end
@@ -472180,6 +472207,25 @@ atomic_store(cell, _EV_BUSY as i64)
 if _ev_readable(fd, buf): ret false end
 end
 end
+func _ev_handshake(cid: int, slot: int, fd: i64, ctl: void *, ok &: bool): bool:
+ok = false
+if _tls_conn(fd) == null and not _tls_open(slot, fd, true): ret true end
+c := _tls_conn(fd)
+mut waited := false
+until 1 == 1:
+step := tls.ServerStep(c[0], _srv_tls.Get(slot))
+if step < 0: ret true end
+if step > 0: break end
+waited = true
+now := sync.NowMs()
+_evs(_ev_last, cid, now)
+if _evg(_ev_hstart, cid) == (0 as i64): _evs(_ev_hstart, cid, now) end
+if _ev_park(cid, fd, ctl): ret false end
+end
+ok = true
+if waited: _evs(_ev_hstart, cid, 0 as i64) end
+ret true
+end
 func _ev_serve(cid: int, scratch: void *, ctl: void *):
 slot := _evg(_ev_owner, cid) as int
 fd := _evg(_ev_fd, cid)
@@ -472198,20 +472244,12 @@ done = _evg(_ev_bdone, cid) as int
 }
 if body.file != null: body.path = (_evg(_ev_bpath, cid) as void *) as str end
 mut more := true
-if _tls_tab != (0 as i64) and _srv_is_tls.Get(slot) and _tls_conn(fd) == null:
-if not _tls_begin(slot, fd):
-more = false
-else not _io_buffered(fd):
-_evs(_ev_last, cid, sync.NowMs())
-if _ev_park(cid, fd, ctl): ret end
+if _tls_tab != (0 as i64) and _srv_is_tls.Get(slot):
+if not _ev_handshake(cid, slot, fd, ctl, more): ret end
 end
-end
-tls_conn := _tls_conn(fd) != null
 until more:
 mut parked := false
-if not _conn_step(
-slot, fd, ctx, scratch, pending, pending_len, served, not tls_conn, parked, body
-):
+if not _conn_step(slot, fd, ctx, scratch, pending, pending_len, served, true, parked, body):
 more = false
 else parked:
 now := sync.NowMs()
@@ -472222,7 +472260,7 @@ _evs(_ev_last, cid, now)
 _ev_keep_body(cid, body)
 if body.need > 0:
 _evs(_ev_hstart, cid, 0 as i64)
-else _evg(_ev_hstart, cid) == (0 as i64):
+else _evg(_ev_hstart, cid) == (0 as i64) and pending_len + _io_unread(fd) > 0:
 _evs(_ev_hstart, cid, now)
 end
 if _ev_park(cid, fd, ctl): ret end
@@ -507263,8 +507301,10 @@ n := path.Len()
 if n < 2 or not str.StartsWith(path, "/"): ret false end
 mut stop := n
 if str.EndsWith(path, "/"): stop = n - 1 end
-raw := path.Substr(1, stop - 1)
-if raw.Len() == 0 or raw.Find("/") >= 0:
+mut start := stop
+until start > 1 and _log_byte(path, start - 1) != 47: start-- end
+raw := path.Substr(start, stop - start)
+if raw.Len() == 0:
 _free(raw)
 ret false
 end
@@ -589756,6 +589796,7 @@ ret true
 end
 package tls
 import mem
+import sync
 import net.internal.rawsock
 @en "Config"
 @fa "پیکربندی"
@@ -589908,10 +589949,7 @@ _tk_free(c.h.rec.txk)
 c.h.rec.txk = _tk_derive(c.h.c_ap_secret.p, c.h.c_ap_secret.len, c.h.cipher)
 ret c.h.rec.txk.live
 end
-func _fill_pending(c &: Conn): bool:
-mut guard := 0
-until c.pending.len == 0 and guard < 64:
-guard++
+func _take_record(c &: Conn): bool:
 mut typ := 0
 mut p := null as void*
 mut n := 0
@@ -589950,10 +589988,65 @@ ret false
 end
 end
 end
-continue
+end
+ret true
+end
+func _fill_pending(c &: Conn): bool:
+mut guard := 0
+until c.pending.len == 0 and guard < 64:
+guard++
+if not _take_record(c):
+ret false
 end
 end
 ret true
+end
+func _server_conn(fd: i64, cfg: ServerConfig): Conn:
+mut c := Conn {}
+if not cfg.ok:
+c.err = "server config did not load (bad certificate or key file)"
+ret c
+end
+c.h = Handshake {}
+c.h.rec = _rec_new(fd)
+c.h.priv = _newbuf(32)
+c.h.pub_key = _newbuf(32)
+c.h.shared = _newbuf(32)
+c.h.hs_secret = _newbuf(48)
+c.h.master = _newbuf(48)
+c.h.c_hs_secret = _newbuf(48)
+c.h.s_hs_secret = _newbuf(48)
+c.h.c_ap_secret = _newbuf(48)
+c.h.s_ap_secret = _newbuf(48)
+c.h.certs = _newbuf(8192)
+c.h.cert_off = _newbuf(128)
+c.h.crand = _newbuf(32)
+c.h.srand = _newbuf(32)
+c.h.ecpriv = _newbuf(32)
+c.h.ecpub = _newbuf(65)
+c.h.rec.read_deadline_ms = _hs_read_ms(cfg.handshake_timeout_ms)
+c.h.rec.read_until_ms = sync.NowMs() + (c.h.rec.read_deadline_ms as i64)
+ret c
+end
+func _server_first(c &: Conn, cfg: ServerConfig): bool:
+if not _server_flight(c, cfg):
+ret false
+end
+if not _rec_flush(c.h.rec):
+ret _conn_fail(c, "could not send the server flight")
+end
+c.h.flown = true
+ret true
+end
+func _server_end(c &: Conn):
+c.h.rec.read_deadline_ms = 0
+c.h.rec.read_until_ms = 0
+_rec_uncork(c.h.rec)
+if SALAM_OS_LINUX:
+if c.open:
+_rec_ack_now(c.h.rec)
+end
+end
 end
 func _pending_take(c &: Conn, n: int):
 c.pending.p = ((c.pending.p as i64) + (n as i64)) as void*
@@ -590058,38 +590151,89 @@ end
 @en "WrapServer"
 @fa "پوشش کارساز"
 pub func WrapServer(fd: i64, cfg: ServerConfig): Conn:
-mut c := Conn {}
+mut c := _server_conn(fd, cfg)
 if not cfg.ok:
-c.err = "server config did not load (bad certificate or key file)"
 ret c
 end
-c.h = Handshake {}
-c.h.rec = _rec_new(fd)
-c.h.priv = _newbuf(32)
-c.h.pub_key = _newbuf(32)
-c.h.shared = _newbuf(32)
-c.h.hs_secret = _newbuf(48)
-c.h.master = _newbuf(48)
-c.h.c_hs_secret = _newbuf(48)
-c.h.s_hs_secret = _newbuf(48)
-c.h.c_ap_secret = _newbuf(48)
-c.h.s_ap_secret = _newbuf(48)
-c.h.certs = _newbuf(8192)
-c.h.cert_off = _newbuf(128)
-c.h.crand = _newbuf(32)
-c.h.srand = _newbuf(32)
-c.h.ecpriv = _newbuf(32)
-c.h.ecpub = _newbuf(65)
-c.h.rec.read_deadline_ms = _hs_read_ms(cfg.handshake_timeout_ms)
-_do_server_handshake(c, cfg)
-c.h.rec.read_deadline_ms = 0
-_rec_uncork(c.h.rec)
-if SALAM_OS_LINUX:
-if c.open:
-_rec_ack_now(c.h.rec)
+if _server_first(c, cfg):
+_server_finish(c)
 end
-end
+_server_end(c)
 ret c
+end
+@en "ServerStart"
+@fa "آغاز کارساز"
+pub func ServerStart(fd: i64, cfg: ServerConfig): Conn:
+ret _server_conn(fd, cfg)
+end
+@en "ServerStep"
+@fa "گام کارساز"
+pub func ServerStep(c &: Conn, cfg: ServerConfig): int:
+if c.h.ok:
+ret 1
+end
+if c.err.Len() > 0:
+ret -1
+end
+until 1 == 1:
+mut ready := false
+until not ready:
+if c.h.flown:
+ready = _client_flight_in(c.h.rec, c.h.ver)
+else:
+ready = _client_hello_in(c.h.rec)
+end
+ready = ready or c.h.rec.eof or c.h.rec.rx.len - c.h.rec.rpos >= c.h.rec.rx.cap
+if not ready and not _rec_pull(c.h.rec):
+break
+end
+end
+if _rec_late(c.h.rec):
+_conn_fail(c, "timed out waiting for the peer")
+_server_end(c)
+ret -1
+end
+if not ready:
+ret 0
+end
+if c.h.flown:
+done := _server_finish(c)
+_server_end(c)
+if done:
+ret 1
+end
+ret -1
+end
+if not _server_first(c, cfg):
+_server_end(c)
+ret -1
+end
+end
+end
+@en "ReadReady"
+@fa "آماده خواندن"
+pub func ReadReady(c &: Conn): bool:
+mut records := 0
+until c.open and c.pending.len == 0:
+if _rec_whole_at(c.h.rec, c.h.rec.rpos) >= 0:
+records++
+if records > 64:
+_conn_fail(c, "too many records without data")
+else:
+_take_record(c)
+end
+else c.h.rec.eof or c.h.rec.failed:
+break
+else not _rec_pull(c.h.rec):
+ret false
+end
+end
+ret true
+end
+@en "Unread"
+@fa "داده خوانده نشده"
+pub func Unread(c: Conn): int:
+ret c.pending.len + c.h.rec.rx.len - c.h.rec.rpos
 end
 @en "FreeServerConfig"
 @fa "آزادسازی پیکربندی کارساز"
@@ -594301,6 +594445,7 @@ pub share_group: int = 0
 pub cookie: Buf = Buf {}
 pub sid: Buf = Buf {}
 pub ok: bool = false
+pub flown: bool = false
 pub err: str = ""
 end
 func _hs_free(h &: Handshake):
@@ -598561,6 +598706,7 @@ ret c
 end
 package tls
 import mem
+import sync
 import net.internal.rawsock
 const REC_CHANGE_CIPHER_SPEC := 20
 const REC_ALERT := 21
@@ -598610,6 +598756,7 @@ pub eof: bool = false
 pub failed: bool = false
 pub err: str = ""
 pub read_deadline_ms: int = 0
+pub read_until_ms: i64 = 0
 pub frag_tls: bool = false
 pub frag_tcp: bool = false
 pub frag_sni: bool = false
@@ -598683,17 +598830,35 @@ rawsock.SetOpt(rawsock.FromFd(r.fd), REC_IPPROTO_TCP, REC_TCP_QUICKACK, opt as v
 mem.Free(opt as void*)
 end
 end
+func _rec_late(r: RecordLayer): bool:
+ret r.read_until_ms > (0 as i64) and sync.NowMs() >= r.read_until_ms
+end
+func _rec_wait(r &: RecordLayer): bool:
+if r.read_deadline_ms <= 0:
+ret true
+end
+mut ms := r.read_deadline_ms
+if r.read_until_ms > (0 as i64):
+left := r.read_until_ms - sync.NowMs()
+if left < (ms as i64):
+ms = 0
+if left > (0 as i64): ms = left as int end
+end
+end
+if _rec_late(r) or not rawsock.WaitReadable(rawsock.FromFd(r.fd), ms):
+_rec_fail(r, "timed out waiting for the peer")
+r.eof = true
+ret false
+end
+ret true
+end
 func _rec_fill(r &: RecordLayer): bool:
 if r.corked and not _rec_flush(r):
 r.eof = true
 ret false
 end
-if r.read_deadline_ms > 0:
-if not rawsock.WaitReadable(rawsock.FromFd(r.fd), r.read_deadline_ms):
-_rec_fail(r, "timed out waiting for the peer")
-r.eof = true
+if not _rec_wait(r):
 ret false
-end
 end
 n := rawsock.RecvBytes(rawsock.FromFd(r.fd), _bufptr(r.rx, r.rx.len), r.rx.cap - r.rx.len)
 if n <= 0:
@@ -598703,10 +598868,7 @@ end
 r.rx.len += n
 ret true
 end
-func _rec_need(r &: RecordLayer, n: int): bool:
-if r.rx.len - r.rpos >= n:
-ret true
-end
+func _rec_compact(r &: RecordLayer):
 if r.rpos > 0:
 left := r.rx.len - r.rpos
 if left > 0:
@@ -598715,6 +598877,43 @@ end
 r.rx.len = left
 r.rpos = 0
 end
+end
+func _rec_pull(r &: RecordLayer): bool:
+if r.eof:
+ret false
+end
+if r.corked and not _rec_flush(r):
+r.eof = true
+ret true
+end
+if not rawsock.WaitReadable(rawsock.FromFd(r.fd), 0):
+ret false
+end
+_rec_compact(r)
+n := rawsock.RecvBytes(rawsock.FromFd(r.fd), _bufptr(r.rx, r.rx.len), r.rx.cap - r.rx.len)
+if n <= 0:
+r.eof = true
+else:
+r.rx.len += n
+end
+ret true
+end
+func _rec_whole_at(r: RecordLayer, pos: int): int:
+left := r.rx.len - pos
+if left < REC_HEADER:
+ret -1
+end
+length := (_bget(r.rx.p, pos + 3) << 8) | _bget(r.rx.p, pos + 4)
+if length <= REC_MAX_CIPHERTEXT and left < REC_HEADER + length:
+ret -1
+end
+ret length
+end
+func _rec_need(r &: RecordLayer, n: int): bool:
+if r.rx.len - r.rpos >= n:
+ret true
+end
+_rec_compact(r)
 until r.rx.len < n:
 if not _rec_fill(r):
 ret false
@@ -598736,12 +598935,8 @@ end
 if r.eof:
 ret 0
 end
-if r.read_deadline_ms > 0:
-if not rawsock.WaitReadable(rawsock.FromFd(r.fd), r.read_deadline_ms):
-_rec_fail(r, "timed out waiting for the peer")
-r.eof = true
+if not _rec_wait(r):
 ret 0
-end
 end
 n := rawsock.RecvBytes(rawsock.FromFd(r.fd), buf, max)
 if n <= 0:
@@ -602738,7 +602933,7 @@ pub ok: bool = false
 pub handshake_timeout_ms: int = 10000
 end
 func _do_server_handshake13(
-c &: Conn, h &: Handshake, cfg: ServerConfig, chi: ClientHelloInfo, suite: int, buf &: Buf
+c &: Conn, h &: Handshake, cfg: ServerConfig, chi: ClientHelloInfo, suite: int
 ): bool:
 scheme := _pick_sig_scheme(chi, cfg.key)
 if scheme == 0:
@@ -602819,6 +603014,14 @@ end
 if not _hs_derive(h, h.master, "s ap traffic", th_app, h.s_ap_secret):
 ret _conn_fail(c, "could not derive server application secret")
 end
+ret true
+end
+func _server_finish13(c &: Conn, h &: Handshake): bool:
+mut buf := _newbuf(REC_MAX_PLAINTEXT)
+defer _buf_free(buf)
+mut th_app := _newbuf(64)
+defer _buf_free(th_app)
+_hs_transcript(h, th_app)
 mut typ := 0
 mut cfinbody := _newbuf(64)
 defer _buf_free(cfinbody)
@@ -602842,10 +603045,8 @@ h.ok = true
 c.open = true
 ret true
 end
-func _do_server_handshake(c &: Conn, cfg: ServerConfig): bool:
+func _server_flight(c &: Conn, cfg: ServerConfig): bool:
 mut h := c.h
-mut buf := _newbuf(REC_MAX_PLAINTEXT)
-defer _buf_free(buf)
 mut rtyp := 0
 mut frag := _newbuf(REC_MAX_PLAINTEXT)
 defer _buf_free(frag)
@@ -602905,6 +603106,11 @@ c.h = h
 _chi_free(chi)
 ret _conn_fail(c, "could not parse ClientHello")
 end
+if frag.len > 4 + chlen:
+c.h = h
+_chi_free(chi)
+ret _conn_fail(c, "unexpected data after ClientHello")
+end
 _bufreset(h.crand)
 _putbuf(h.crand, chi.crand)
 mut suite13 := 0
@@ -602924,10 +603130,7 @@ h.hash = _cipher_hash(h.cipher)
 h.hlen = _hash_size(h.hash)
 h.tr = _hash_init(h.hash)
 _hash_update(h.tr, frag.p, 4 + chlen)
-if frag.len > 4 + chlen:
-_putraw(buf, _bufptr(frag, 4 + chlen), frag.len - (4 + chlen))
-end
-ok = _do_server_handshake13(c, h, cfg, chi, suite13, buf)
+ok = _do_server_handshake13(c, h, cfg, chi, suite13)
 else suite12 != 0:
 h.ver = TLS12
 h.suite = suite12
@@ -602936,10 +603139,7 @@ h.hash = _cipher_hash(h.cipher)
 h.hlen = _hash_size(h.hash)
 h.tr = _hash_init(h.hash)
 _hash_update(h.tr, frag.p, 4 + chlen)
-if frag.len > 4 + chlen:
-_putraw(buf, _bufptr(frag, 4 + chlen), frag.len - (4 + chlen))
-end
-ok = _do_server_handshake12(c, h, cfg, chi, buf)
+ok = _do_server_handshake12(c, h, cfg, chi)
 else:
 c.err = "no cipher suite overlap with this client for this server key type"
 ok = false
@@ -602948,9 +603148,67 @@ _chi_free(chi)
 c.h = h
 ret ok
 end
+func _server_finish(c &: Conn): bool:
+mut h := c.h
+mut ok := false
+if h.ver == TLS13:
+ok = _server_finish13(c, h)
+else:
+ok = _server_finish12(c, h)
+end
+c.h = h
+ret ok
+end
+func _client_hello_in(r: RecordLayer): bool:
+mut pos := r.rpos
+mut got := 0
+mut chlen := 0
+until 1 == 1:
+length := _rec_whole_at(r, pos)
+if length < 0:
+ret false
+end
+typ := _bget(r.rx.p, pos)
+if length > REC_MAX_CIPHERTEXT or (typ != REC_HANDSHAKE and typ != REC_CHANGE_CIPHER_SPEC):
+ret true
+end
+if typ == REC_HANDSHAKE:
+repeat length in i:
+if got + i >= 1 and got + i <= 3:
+chlen = (chlen << 8) | _bget(r.rx.p, pos + REC_HEADER + i)
+end
+end
+got += length
+if got >= 4 and got >= 4 + chlen:
+ret true
+end
+end
+pos += REC_HEADER + length
+end
+end
+func _client_flight_in(r: RecordLayer, ver: int): bool:
+mut pos := r.rpos
+mut switched := ver == TLS13
+until 1 == 1:
+length := _rec_whole_at(r, pos)
+if length < 0:
+ret false
+end
+typ := _bget(r.rx.p, pos)
+if length > REC_MAX_CIPHERTEXT or typ == REC_ALERT:
+ret true
+end
+if typ == REC_CHANGE_CIPHER_SPEC:
+switched = true
+else switched:
+ret true
+end
+pos += REC_HEADER + length
+end
+end
 package tls
 func _do_server_handshake12(
-c &: Conn, h &: Handshake, cfg: ServerConfig, chi: ClientHelloInfo, buf &: Buf
+c &: Conn, h &: Handshake, cfg: ServerConfig, chi: ClientHelloInfo
 ): bool:
 scheme := _pick_sig_scheme12(cfg.key)
 if not _hs_server_kx_gen(h, GROUP_X25519):
@@ -602994,6 +603252,11 @@ _hash_update(h.tr, shd.p, shd.len)
 if not _rec_write(h.rec, REC_HANDSHAKE, shd.p, shd.len):
 ret _conn_fail(c, "could not send ServerHelloDone")
 end
+ret true
+end
+func _server_finish12(c &: Conn, h &: Handshake): bool:
+mut buf := _newbuf(REC_MAX_PLAINTEXT)
+defer _buf_free(buf)
 mut typ := 0
 mut cke := _newbuf(256)
 defer _buf_free(cke)

@@ -72,6 +72,14 @@ pub struct PkgInfo:
     pub app_icon: str = ""
 end
 
+pub struct ProfileInfo:
+    pub features: Vector<str> = Vector {}
+    pub default_features: bool = true
+    pub optimize: str = ""
+    pub release: bool = false
+    pub backend: str = ""
+end
+
 pub struct SignInfo:
     pub description: str = ""
     pub sign_tool: str = ""
@@ -396,6 +404,86 @@ func sums_path(): str:
     ret pth.PathJoin(PkgRoot(), SUMS_FILE)
 end
 
+func feat_name_ok(name: str): bool:
+    n := str.Len(name)
+    if n == 0:
+        ret false
+    end
+    repeat n in i:
+        c := co.ByteAt(name, i)
+        letter := (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c >= 128
+        digit := c >= 48 and c <= 57
+        if not letter and not (digit and i > 0):
+            ret false
+        end
+    end
+    ret true
+end
+
+func feat_has(list: Vector<str>, name: str): bool:
+    each x in list:
+        if str.Equals(x, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func feat_list(known: Vector<str>): str:
+    mut out := ""
+    each k in known:
+        if str.Len(out) > 0:
+            out += ", "
+        end
+        out += k
+    end
+    ret str.Len(out) == 0 ? "none" : out
+end
+
+func feat_enable(
+    doc: value.Value, known: Vector<str>, name: str, src: str, enabled &: Vector<str>, why &: str
+): bool:
+    if feat_has(enabled, name):
+        ret true
+    end
+    if not feat_has(known, name):
+        if str.Len(src) == 0:
+            why = "unknown feature '" + name + "' (the features of this project: " +
+                feat_list(known) + ")"
+        else:
+            why = "salam.toml: " + src + " lists '" + name +
+                "', which is not a feature (the features of this project: " + feat_list(known) +
+                ")"
+        end
+        ret false
+    end
+    enabled.Push(name)
+    mut ok := false
+    arr := value.ObjectGetOk(doc, name, ok)
+    repeat value.ArrayLen(arr) in i:
+        item := value.ArrayGet(arr, i)
+        if not value.IsString(item):
+            why = "salam.toml: feature '" + name + "' must list feature names as strings"
+            ret false
+        end
+        if not feat_enable(doc, known, value.AsString(item), "feature '" + name + "'", enabled, why):
+            ret false
+        end
+    end
+    ret true
+end
+
+func prof_names(prof: value.Value): str:
+    keys := value.ObjectKeys(prof)
+    defer keys.Free()
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    each k in keys:
+        names.Push(k)
+    end
+    ret feat_list(names)
+end
+
 @en "ProjectIssues"
 @fa "مشکلات پروژه"
 pub func ProjectIssues(dir: str, out &: Vector<str>):
@@ -461,6 +549,186 @@ pub func ProjectIssues(dir: str, out &: Vector<str>):
             end
         end
     end
+end
+
+@en "ResolveFeatures"
+@fa "حل ویژگی ها"
+pub func ResolveFeatures(
+    dir: str, requested: Vector<str>, no_default: bool, out &: Vector<str>, why &: str
+): bool:
+    path := pth.PathJoin(dir, MANIFEST_FILE)
+    mut doc := value.NewValueObject()
+    mut have := false
+    if str.Len(dir) > 0 and os.Exists(path):
+        try:
+            doc = toml.Decode(os.ReadFile(path))
+        catch:
+            doc = value.NewValueObject()
+        end
+        have = true
+    end
+    mut ok := false
+    tbl := value.ObjectGetOk(doc, "features", ok)
+    if not have or not ok:
+        if requested.Len() > 0:
+            why = "unknown feature '" + requested.Get(0) + "': this project has no [features] table"
+            ret false
+        end
+        ret true
+    end
+    if not value.IsObject(tbl):
+        why = "salam.toml: [features] must be a table"
+        ret false
+    end
+    keys := value.ObjectKeys(tbl)
+    defer keys.Free()
+    mut known := Vector {} as Vector<str>
+    defer known.Free()
+    each key in keys:
+        item := value.ObjectGet(tbl, key)
+        if not value.IsArray(item):
+            why = "salam.toml: feature '" + key + "' must be a list of feature names"
+            ret false
+        end
+        if str.Equals(key, "default"):
+            continue
+        end
+        if not feat_name_ok(key):
+            why = "salam.toml: '" + key +
+                "' is not a usable feature name (use letters, digits and '_'; it becomes the name tested with 'if')"
+            ret false
+        end
+        known.Push(key)
+    end
+    each key in known:
+        reqs := value.ObjectGet(tbl, key)
+        repeat value.ArrayLen(reqs) in i:
+            item := value.ArrayGet(reqs, i)
+            if not value.IsString(item):
+                why = "salam.toml: feature '" + key + "' must list feature names as strings"
+                ret false
+            end
+            if not feat_has(known, value.AsString(item)):
+                why = "salam.toml: feature '" + key + "' needs '" + value.AsString(item) +
+                    "', which is not a feature (the features of this project: " + feat_list(known) +
+                    ")"
+                ret false
+            end
+        end
+    end
+    mut enabled := Vector {} as Vector<str>
+    defer enabled.Free()
+    if not no_default:
+        mut dok := false
+        darr := value.ObjectGetOk(tbl, "default", dok)
+        if dok:
+            repeat value.ArrayLen(darr) in i:
+                item := value.ArrayGet(darr, i)
+                if not value.IsString(item):
+                    why = "salam.toml: 'default' must list feature names as strings"
+                    ret false
+                end
+                if not feat_enable(tbl, known, value.AsString(item), "'default'", enabled, why):
+                    ret false
+                end
+            end
+        end
+    end
+    each name in requested:
+        if str.Equals(name, "default"):
+            why = "'default' is not a feature; it is enabled unless --no-default-features is given"
+            ret false
+        end
+        if not feat_enable(tbl, known, name, "", enabled, why):
+            ret false
+        end
+    end
+    each name in enabled:
+        out.Push(name)
+    end
+    ret true
+end
+
+@en "ReadProfile"
+@fa "خواندن پیکربندی ساخت"
+pub func ReadProfile(dir: str, name: str, out &: ProfileInfo, why &: str): bool:
+    path := pth.PathJoin(dir, MANIFEST_FILE)
+    mut doc := value.NewValueObject()
+    if str.Len(dir) > 0 and os.Exists(path):
+        try:
+            doc = toml.Decode(os.ReadFile(path))
+        catch:
+            doc = value.NewValueObject()
+        end
+    end
+    mut ok := false
+    profs := value.ObjectGetOk(doc, "profile", ok)
+    if not ok or not value.IsObject(profs):
+        why = "unknown profile '" + name + "': this project has no [profile] tables"
+        ret false
+    end
+    prof := value.ObjectGetOk(profs, name, ok)
+    if not ok or not value.IsObject(prof):
+        why = "unknown profile '" + name + "' (the profiles of this project: " + prof_names(profs) +
+            ")"
+        ret false
+    end
+    keys := value.ObjectKeys(prof)
+    defer keys.Free()
+    each key in keys:
+        item := value.ObjectGet(prof, key)
+        if str.Equals(key, "features"):
+            if not value.IsArray(item):
+                why = "salam.toml: [profile." + name + "] features must be a list of feature names"
+                ret false
+            end
+            repeat value.ArrayLen(item) in i:
+                f := value.ArrayGet(item, i)
+                if not value.IsString(f):
+                    why = "salam.toml: [profile." + name + "] features must be a list of feature names"
+                    ret false
+                end
+                out.features.Push(value.AsString(f))
+            end
+        else str.Equals(key, "default_features"):
+            if not value.IsBool(item):
+                why = "salam.toml: [profile." + name + "] default_features must be true or false"
+                ret false
+            end
+            out.default_features = value.AsBool(item)
+        else str.Equals(key, "debug"):
+            if not value.IsBool(item):
+                why = "salam.toml: [profile." + name + "] debug must be true or false"
+                ret false
+            end
+            out.release = not value.AsBool(item)
+        else str.Equals(key, "optimize"):
+            mut level := ""
+            if value.IsInt(item):
+                level = str.FromInt(value.AsInt(item) as int)
+            else value.IsString(item):
+                level = value.AsString(item)
+            end
+            if not (level == "0" or level == "1" or level == "2" or level == "3" or level == "s" or
+                level == "z"):
+                why = "salam.toml: [profile." + name + "] optimize must be 0, 1, 2, 3, \"s\" or \"z\""
+                ret false
+            end
+            out.optimize = level
+        else str.Equals(key, "backend"):
+            be := value.IsString(item) ? value.AsString(item) : ""
+            if not (be == "auto" or be == "c" or be == "llvm" or be == "native"):
+                why = "salam.toml: [profile." + name + "] backend must be auto, c, llvm or native"
+                ret false
+            end
+            out.backend = be
+        else:
+            why = "salam.toml: unknown key '" + key + "' in [profile." + name +
+                "] (features, default_features, debug, optimize, backend)"
+            ret false
+        end
+    end
+    ret true
 end
 
 @en "ReadTestSection"

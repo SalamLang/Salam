@@ -890,8 +890,10 @@ EOF_LNOTS
             pflags=$(file_flags "$f")
             pmin=--no-minify
             grep -qE '^// MINIFIED' "$f" && pmin=
+            prn=
+            grep -qE '^// NO-RENAME' "$f" && prn=1
             # shellcheck disable=SC2086
-            "$SALAM_ABS" build "$f" --platform=web --inline $pmin --output="$html" --no-color --log-level=error --lang="$lang" $pflags >"$buildlog" 2>&1
+            SALAM_NO_RENAME="$prn" "$SALAM_ABS" build "$f" --platform=web --inline $pmin --output="$html" --no-color --log-level=error --lang="$lang" $pflags >"$buildlog" 2>&1
             lmiss=""
             lbad=""
             lfirst=""
@@ -1273,6 +1275,7 @@ if want api; then
             add_job script "api/$lang/lists" "tools/bash/test-api-lists.sh" "$lang" "tests/$lang/api/lists.out"
         fi
         [ -d std/net/api ] && add_job script "api/$lang/tools" "tools/bash/test-api-tools.sh" "$lang" "tests/$lang/api/tools.out"
+        [ -d std/net/api ] && add_job script "api/$lang/fields" "tools/bash/test-api-fields.sh" "$lang" "tests/$lang/api/fields.out"
         for f in tests/"$lang"/api/fix/*.out; do
             [ -e "$f" ] || continue
             name=$(basename "$f" .out)

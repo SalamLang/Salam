@@ -148,6 +148,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The site build no longer stops on a repeated `ex.Args` key in the English `db` page, and the Persian site has the `crypto-signed-cookie` example the `crypto` page refers to.
 - A page that calls a browser only function (`dom.StoreGetStr` and the other browser only std functions) where the server of a `--ssr` build can run it, such as a global initializer or a function the server calls, is now a compile error at the call (`'dom.StoreGetStr' only works in the browser, ...`, with file, line and column) instead of `cannot link: undefined symbol 'salam_js_lsget_s'`. Calls only reachable from event handlers or `defined(SALAM_JS)` code still build. English and Persian message and tests (`tests/*/ssr/browser_only`). Fixes #6146.
 - On the js backend a package that declares its own `struct Error` no longer gets it as the thrown error: `throw "text"` and the error of a `try:` block in that package are built from the prelude `Error` (the struct literal is now bound by its checked type, as the C backend does). `tests/en/js/throws_error_shadow` and its Persian twin print `negative code` instead of `undefined: undefined at undefined`. Fixes #6140.
 - `encoding.toml` refuses a table header for a table that dotted keys already made (`a.b = 1` then `[a]`, or `b.c = 1` then `[a.b]` inside `[a]`), for an inline table or a static array (`a = {b = 1}` then `[a]` or `[a.c]`, `a = [1]` then `[[a]]`). Sub-tables of a table made by dotted keys are still allowed. Fixes #6125.

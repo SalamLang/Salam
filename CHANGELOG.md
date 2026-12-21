@@ -169,6 +169,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A web page with two `Outlet` elements (or two `content:` places) in the two arms of an `if` shows one instance of what goes there: its state is kept when the condition flips, and its code is written once. Before, each arm had its own copy that started again after every flip. Hooks still run on each move, and list rows with their own state still start again. Places that can show at the same time and places inside `each` work as before; a page with a path parameter still starts again. Part of #5034.
 - The default build does less work. The program unit no longer carries the constant tables
   of library packages that nothing uses (for example the Unicode tables behind `str`), and
   a few repeated lookups in semantic analysis are cached or skipped (#5160).

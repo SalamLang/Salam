@@ -190,6 +190,10 @@ expect="39"
 kind "deep output with a list store keeps" 200 GET /deep_kept ""
 expect="39"
 kind "output that stores a list in a method" 200 GET /taken ""
+expect="39"
+kind "output copied to a second name" 200 GET /copied ""
+expect="39"
+kind "output handed to a function that keeps its list" 200 GET /handed ""
 stop
 
 start inputs "$work/inputs"

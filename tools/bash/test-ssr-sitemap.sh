@@ -5,7 +5,8 @@
 # noindex route, no 404 and no guarded or parameter route without a list. Then
 # checks the answer of the server, that a file in public/ wins, that a
 # project without the setting gets neither file, and the lastmod of a route
-# that sets `og updated time`.
+# that sets `og updated time`, and the paths that the server func named by
+# `sitemap_paths` adds when the server answers.
 
 set -u
 
@@ -126,3 +127,88 @@ toml "https://example.com" >lazy/salam.toml
 build lazy dist_lazy
 echo "== non ASCII paths"
 grep -o '<loc>[^<]*</loc>' dist_lazy/public/sitemap.xml
+
+cp -R "$root/tests/$lang/ssr/head" listed
+case "$lang" in
+fa)
+    func='سرور تابع نشانی‌های نوشته(): وکتور<رشته>:
+    ناپایا مسیرها := بردار {} برگردان وکتور<رشته>
+    مسیرها.افزودن("/post/hello")
+    مسیرها.افزودن("/post/a b&<c>")
+    مسیرها.افزودن("/post/نوشته")
+    مسیرها.افزودن("/plain")
+    مسیرها.افزودن("no-slash")
+    برگشت مسیرها
+پایان
+'
+    page='صفحه:'
+    name='نشانی‌های نوشته'
+    ;;
+*)
+    func='server func PostPaths(): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    out.Push("/post/hello")
+    out.Push("/post/a b&<c>")
+    out.Push("/post/é")
+    out.Push("/plain")
+    out.Push("no-slash")
+    ret out
+end
+'
+    page='page:'
+    name='PostPaths'
+    ;;
+esac
+FUNC="$func" PAGE="$page" awk '$0 == ENVIRON["PAGE"] { print ENVIRON["FUNC"] } { print }' listed/main.salam >listed/main.new
+mv listed/main.new listed/main.salam
+{
+    toml "https://example.com" 2026-12-01
+    printf 'sitemap_paths = "%s"\n' "$name"
+} >listed/salam.toml
+build listed dist_listed
+serve() {
+    : >server.log
+    PORT=0 HOST=127.0.0.1 "$1/server" >server.log 2>&1 &
+    pid=$!
+    url=""
+    tries=0
+    while [ -z "$url" ] && [ "$tries" -lt 100 ]; do
+        sleep 0.1
+        url=$(sed -n 's/^listening on \(http[^ ]*\).*/\1/p' server.log)
+        tries=$((tries + 1))
+    done
+}
+stop() {
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    pid=""
+}
+serve dist_listed
+echo "== paths from a server func"
+curl -s -o served.out -w '%{http_code} %{content_type}\n' "$url/sitemap.xml"
+grep -o '<loc>[^<]*</loc>' served.out
+grep -c '<lastmod>2026-12-01</lastmod>' served.out
+tail -n 1 served.out
+curl -s -o again.out "$url/sitemap.xml"
+cmp -s served.out again.out && echo "same on the second request"
+curl -s -o /dev/null -w '%{http_code}\n' "$url/.sitemap-paths"
+stop
+
+sed 's/^sitemap_paths = .*/sitemap_paths = "Missing"/' listed/salam.toml >listed/salam.new
+mv listed/salam.new listed/salam.toml
+build listed dist_missing
+serve dist_missing
+echo "== unknown server func"
+curl -s -o /dev/null -w '%{http_code}\n' "$url/sitemap.xml"
+curl -s -w ' %{http_code}\n' "$url/sitemap.xml"
+curl -s -o /dev/null -w '%{http_code}\n' "$url/about"
+stop
+grep -c 'server func Missing does not exist' server.log
+
+mkdir -p listed/public
+printf 'my sitemap\n' >listed/public/sitemap.xml
+build listed dist_ownlisted
+serve dist_ownlisted
+echo "== own file with paths set"
+curl -s "$url/sitemap.xml"
+stop

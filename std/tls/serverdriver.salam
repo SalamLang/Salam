@@ -18,7 +18,7 @@ pub struct ServerConfig:
 end
 
 func _do_server_handshake13(
-    c &: Conn, h &: Handshake, cfg: ServerConfig, chi: ClientHelloInfo, suite: int, buf &: Buf
+    c &: Conn, h &: Handshake, cfg: ServerConfig, chi: ClientHelloInfo, suite: int
 ): bool:
     scheme := _pick_sig_scheme(chi, cfg.key)
     if scheme == 0:
@@ -108,6 +108,16 @@ func _do_server_handshake13(
         ret _conn_fail(c, "could not derive server application secret")
     end
 
+    ret true
+end
+
+func _server_finish13(c &: Conn, h &: Handshake): bool:
+    mut buf := _newbuf(REC_MAX_PLAINTEXT)
+    defer _buf_free(buf)
+    mut th_app := _newbuf(64)
+    defer _buf_free(th_app)
+    _hs_transcript(h, th_app)
+
     mut typ := 0
     mut cfinbody := _newbuf(64)
     defer _buf_free(cfinbody)
@@ -133,11 +143,8 @@ func _do_server_handshake13(
     ret true
 end
 
-func _do_server_handshake(c &: Conn, cfg: ServerConfig): bool:
+func _server_flight(c &: Conn, cfg: ServerConfig): bool:
     mut h := c.h
-    mut buf := _newbuf(REC_MAX_PLAINTEXT)
-    defer _buf_free(buf)
-
     mut rtyp := 0
     mut frag := _newbuf(REC_MAX_PLAINTEXT)
     defer _buf_free(frag)
@@ -197,6 +204,11 @@ func _do_server_handshake(c &: Conn, cfg: ServerConfig): bool:
         _chi_free(chi)
         ret _conn_fail(c, "could not parse ClientHello")
     end
+    if frag.len > 4 + chlen:
+        c.h = h
+        _chi_free(chi)
+        ret _conn_fail(c, "unexpected data after ClientHello")
+    end
     _bufreset(h.crand)
     _putbuf(h.crand, chi.crand)
 
@@ -218,10 +230,7 @@ func _do_server_handshake(c &: Conn, cfg: ServerConfig): bool:
         h.hlen = _hash_size(h.hash)
         h.tr = _hash_init(h.hash)
         _hash_update(h.tr, frag.p, 4 + chlen)
-        if frag.len > 4 + chlen:
-            _putraw(buf, _bufptr(frag, 4 + chlen), frag.len - (4 + chlen))
-        end
-        ok = _do_server_handshake13(c, h, cfg, chi, suite13, buf)
+        ok = _do_server_handshake13(c, h, cfg, chi, suite13)
     else  suite12 != 0:
         h.ver = TLS12
         h.suite = suite12
@@ -230,10 +239,7 @@ func _do_server_handshake(c &: Conn, cfg: ServerConfig): bool:
         h.hlen = _hash_size(h.hash)
         h.tr = _hash_init(h.hash)
         _hash_update(h.tr, frag.p, 4 + chlen)
-        if frag.len > 4 + chlen:
-            _putraw(buf, _bufptr(frag, 4 + chlen), frag.len - (4 + chlen))
-        end
-        ok = _do_server_handshake12(c, h, cfg, chi, buf)
+        ok = _do_server_handshake12(c, h, cfg, chi)
     else:
         c.err = "no cipher suite overlap with this client for this server key type"
         ok = false
@@ -241,4 +247,65 @@ func _do_server_handshake(c &: Conn, cfg: ServerConfig): bool:
     _chi_free(chi)
     c.h = h
     ret ok
+end
+
+func _server_finish(c &: Conn): bool:
+    mut h := c.h
+    mut ok := false
+    if h.ver == TLS13:
+        ok = _server_finish13(c, h)
+    else:
+        ok = _server_finish12(c, h)
+    end
+    c.h = h
+    ret ok
+end
+
+func _client_hello_in(r: RecordLayer): bool:
+    mut pos := r.rpos
+    mut got := 0
+    mut chlen := 0
+    until 1 == 1:
+        length := _rec_whole_at(r, pos)
+        if length < 0:
+            ret false
+        end
+        typ := _bget(r.rx.p, pos)
+        if length > REC_MAX_CIPHERTEXT or (typ != REC_HANDSHAKE and typ != REC_CHANGE_CIPHER_SPEC):
+            ret true
+        end
+        if typ == REC_HANDSHAKE:
+            repeat length in i:
+                if got + i >= 1 and got + i <= 3:
+                    chlen = (chlen << 8) | _bget(r.rx.p, pos + REC_HEADER + i)
+                end
+            end
+            got += length
+            if got >= 4 and got >= 4 + chlen:
+                ret true
+            end
+        end
+        pos += REC_HEADER + length
+    end
+end
+
+func _client_flight_in(r: RecordLayer, ver: int): bool:
+    mut pos := r.rpos
+    mut switched := ver == TLS13
+    until 1 == 1:
+        length := _rec_whole_at(r, pos)
+        if length < 0:
+            ret false
+        end
+        typ := _bget(r.rx.p, pos)
+        if length > REC_MAX_CIPHERTEXT or typ == REC_ALERT:
+            ret true
+        end
+        if typ == REC_CHANGE_CIPHER_SPEC:
+            switched = true
+        else switched:
+            ret true
+        end
+        pos += REC_HEADER + length
+    end
 end

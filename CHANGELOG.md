@@ -146,6 +146,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `decimal.Parse` fails (`ok` is false) for an exponent that needs more than 100000 digits before the point, such as `1e100001` or `5e99999999`. Before, it built the whole number, which is quadratic: `1e300000` took 35 seconds and a seven digit exponent would stall a server for hours on one typed field. `0e99999999` is still zero. Fixes #6124.
 - `docker/install.sh` (the Docker image build) now compares the release ZIP with its published `.sha256` file and stops on a mismatch, and it refuses a `--version` that is not made of letters, digits, dots, dashes and underscores. A release without a checksum file installs with a warning. Fixes #6107.
 - `prek.toml` uses single quoted strings everywhere except the one entry that holds single quotes itself. Fixes #1272.
 - `collections.Slice` no longer fails with a signed overflow when the count is very large (for example 2147483647), and `Vector.ResizeSet` sets the slots it adds between the old length and the index to zero instead of leaving stale memory. `Deque` takes half of the other end, not all of it, when one end runs dry, so alternating `PopFront` and `PopBack` on a big deque is no longer quadratic (20000 elements: 4.6 s before, 0.9 s after, compile included).

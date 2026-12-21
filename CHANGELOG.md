@@ -9,6 +9,52 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Added
 
 - `device.usb` (Persian `دستگاه.یو اس بی`) lists the USB devices of a Linux computer with vendor and product numbers, names, serial and interfaces, and reports when one is plugged in or pulled out. It does not open a device or transfer data, and the other systems report no support. Tested with a fake device tree, not with real hardware. Part of #5659.
+- A new package `video.mp4` (Persian `ویدیو.ام‌پی‌فور`) writes MP4 files from H.264 frames and AAC or Opus sound, to a file or to memory, with rotation for portrait recordings. Part of #5652.
+- `tls.VerifySignature` checks RSA and ECDSA signatures with a public key or certificate, `tls.VerifyChainPEM` checks a certificate chain against roots you choose without a hostname, and `tls.CertExtensionPEM` reads a certificate extension, for attestation and signed challenges on a server. Part of #5690.
+- `device.system` on Linux also reports the lid, the screen lock and user switches, memory pressure, the network coming and going, and changes of the system language, time zone and clock. Part of #5693.
+- `device.system` works in Android apps: power, heat, displays, screen lock, memory pressure, network, language, time zone and clock. Not tried on a phone. Part of #5693.
+- Native pages have an accessibility tree (roles, names, values, states and focus) that `ui.AccessDump()` prints, and Android apps give it to TalkBack with touch exploration, click, text entry and slider steps. Not tried with a screen reader on a phone yet. Part of #5668.
+- `web.worker` starts a Web Worker from a Salam script and passes text both ways, so long work does not freeze the page. `docs/design/WEB_WORKERS.md` describes what is left for threads. Part of #5681.
+- `device.files` works on Windows: picking one or many files and "Save as" through the system's Open and Save dialogs. Cross compiled and linked, not run on Windows. Part of #5666.
+- `web.kv` is a key and value store on IndexedDB, and `web.opfs` reads and writes text files in the private file system of the browser. Both answer through a callback and report failure on targets without a browser. Part of #5679.
+- `device.transfer` works on Linux, Windows and macOS: downloads and uploads run in the running program, are kept on disk and go on at the next launch, and downloads continue with HTTP ranges. Windows was built, not run; macOS was only type checked. Part of #5691.
+- `device.printer` works on Windows: the printer list, printing a file with the program that owns it, and raw data (such as ESC/POS receipts) straight to the spooler. Paper, landscape and grayscale are refused for shell printing, because Windows takes them from that program. Built for x86-64 and x86 Windows, not run on Windows. Part of #5672.
+- Packages can bring Android code: a `[plugin.android]` table adds Java and Kotlin sources, Gradle dependencies and manifest entries to the app build, and `gui.plugin` (Persian `رابط گرافیکی.افزونه`) calls it. Part of #5685.
+- New page element `qr code` (Persian `کد کیوآر`) with `value` and `error correction`. It works on the web, also with a value taken from page state, and in native windows. Part of #5688.
+- New page elements `map view` and `map marker` (Persian `نمای نقشه` and `نشانگر نقشه`): a centre, a zoom level and markers that can be tapped. No tile server is used by default: give `tile url` and `attribution` to draw tiles (web only, native windows show the markers on a plain background). `map:` still means the HTML image map. Part of #5677.
+- Autofill for payment and address inputs: `autocomplete` also takes `cc-number`, `cc-exp`, `cc-exp-month`, `cc-exp-year`, `cc-csc`, `postal-code` and `street-address`. Android 8 and newer gets the matching Autofill hint; iOS gets a content type for the card number, postal code and street address. Not tried on a device. Part of #5697.
+- `ai.ocr` reads the text in pictures, Persian included, through an installed Tesseract. Part of #5689.
+- `device.telephony` opens the dialer and the message composer on every platform, and on Android reads the SIM cards and call state, sends SMS and runs USSD codes. Not tried on a phone. Part of #5700.
+- `net.escl` scans from network scanners over eSCL (AirScan): capabilities, flatbed and document feeder, and a multi page PDF of the scans. Part of #5695.
+- `encoding.ical` reads and writes iCalendar (`.ics`) files: events, tasks and reminders, with Persian text, folded lines and dates. Part of #5678.
+- `encoding.datamatrix` makes DataMatrix (ECC 200) codes from any text as SVG or an image, and `encoding.barcode` makes and reads UPC-E. Checked against an independent reader. Part of #5688.
+- New package `geocode`: addresses to coordinates and back with a Nominatim compatible server (`Search`, `Reverse`, and the URL and answer functions for web builds).
+- Native windows and pages can ignore a palm while a pen is in use: `window.SetPalmRejection(true, ms)` drops finger events while the pen touches or hovers and for `ms` milliseconds after it.
+- `device.sensor` reads the sensors of Linux laptops and boards (accelerometer, gyroscope, magnetometer, pressure and light from the kernel iio devices), and has `Update()` for terminal programs.
+- `device.system` works in web builds: mains or battery from the Battery Status API, the thermal state from the Compute Pressure API and the screen size, where the browser has them.
+- A new package `net.http.download` (Persian `شبکه.اچ تی تی پی.بارگیری`) saves a large file over HTTP in parts and goes on where it stopped after a lost connection or a restart, using range requests and a check that the file on the server is still the same. Part of #5691.
+- A new package `push` (Persian `اعلان گوشی`) sends notifications from a server to Android and iOS apps: Firebase Cloud Messaging (HTTP v1) with a service account, and Apple Push Notification service over HTTP/2 with a `.p8` key. Part of #5665.
+- `device.screen` (`دستگاه.حفاظت تصویر`): keep the app out of screenshots and
+  screen recordings on Android and Windows. (Part of #5671)
+
+- Android TV: the arrows of the remote move the focus in native pages, the
+  middle button presses, and `--tv` (or `tv = true`) adds the TV launcher
+  entry. (Part of #5699)
+
+- `device.printer` (`دستگاه.چاپگر`): list printers and print files through CUPS
+  on Linux, macOS and BSD, open the print window in a web page, and build
+  ESC/POS receipts for thermal printers. (Part of #5672)
+
+- `device.cast` (`دستگاه.پخش`): find DLNA/UPnP TVs and speakers on the local
+  network and play, pause, seek and set the volume. (Part of #5694)
+- Installable web apps (`pwa = true`) show push messages: the service worker displays them and opens the app on a click, `web.pwa` has `Subscribe` and `Unsubscribe`, and `webpush.SubscriptionFrom` reads the subscription on the server. `maskable_icon` in `[web]` adds a maskable icon to the manifest. Part of #5679.
+- `net.webrtc.peer` connects WebRTC data channels over UDP: create an offer or answer, pass it to the other side and send text and bytes. With Chromium on the same machine it works in both directions, as offerer and as answerer. No audio, video or TURN yet. Part of #5653.
+- `web.passkey` can suggest passkeys in the name field of a sign-in form: give the field `autocomplete = "username webauthn"` and call `SuggestSignIn`; `HasSuggestions` says whether the browser can. Checked in headless Chromium with a virtual authenticator. Part of #5683.
+- `gui.device` on Linux and Windows desktops can take links: `RegisterURLScheme` and `UnregisterURLScheme` make the program the handler of `myapp:` links for the current user, and `LaunchURL` and `OnOpenURL` now give the link the program was started with. `CanRegisterURLScheme` says whether it is possible. Windows was type checked and linked, not run. Part of #5664.
+- `video.webm` writes WebM files from VP8 frames and Opus packets, to a file as the recording runs (`webm.CreateFile`) or into memory (`webm.NewWriter`), with an index for seeking and the length written on `Close`. Persian `ویدیو.وب ام`. Part of #5652.
+- `device.camera` has a test pattern camera on every platform: `camera.UseTestPattern(true)` (Persian `دوربین.به کارگیری الگوی آزمایشی`) replaces the real cameras with two made up ones that deliver known colour bars, so camera code can be tested without a camera or a permission dialog; `camera.NextTestFrame()` makes the next frame and runs the hooks. Part of #5649.
+- `device.sound` has a Windows backend (`winmm`, loaded when first used): capture and playback on the default devices with the same calls as on Linux. It cross-builds for x86-64 and x86 Windows; it has not been run on Windows. Part of #5662.
+- `device.sound` works in web pages: capture through `getUserMedia` and an `AudioWorklet` at any rate from 8000 to 48000 Hz, and playback through the Web Audio API, with the same calls as on phones and Linux. `examples/mobile/sound` records three seconds and plays them back, or sends the microphone to the speaker with echo cancellation. Checked in headless Chromium with its fake microphone, not in other browsers. Part of #5650.
 - `device.authsession` works in web pages: the sign-in page opens in a new window, the callback must be on the page's own origin, and the window is closed once it gets there. `Loopback` returns that origin plus the path. A provider that sends `Cross-Origin-Opener-Policy: same-origin` shows as cancelled. Tested with a stand-in window in node, not in a browser. Part of #5696.
 - A page server can list parameter routes in `sitemap.xml`: `sitemap_paths = "PostPaths"` in the `[web]` table of `salam.toml` names a `server func` returning `Vector<str>`, which the server calls when it answers `/sitemap.xml`. Fixes #6249.
 - A `db.Pool` connection can bind parameters. `db.NewPoolOpenBound(limit, open)` takes an opener that returns a `dyn db.BoundConnection` (`sqlite.BoundConn`, `mysql.BoundConn` or `postgres.BoundConn`), `db.AddBound(pool, c)` adds one, and `db.ArgsConn(pool, lease)` gives the leased connection as a `dyn db.ArgsConnection`. A lease without binding gives one whose `Ok()` is false. `db.NewPoolOpen`, `db.Add` and `db.Conn` work as before. Checked on SQLite, PostgreSQL 16 and MariaDB 11.4. Fixes #5868.
@@ -171,6 +217,27 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `device.midiport` on Linux closes an open port when its device is pulled out, also when an identical one is back before the next update. Before, the port list looked unchanged, so the old file stayed open and `IsOpen` stayed true. Tested with a fake device folder, not with real hardware. Fixes #6044.
+- 32-bit Windows programs that use `device.midiport`, `device.gamepad`, `device.system` or `device.screen` link again. `LoadLibraryA`, `GetMessageTime`, `VirtualFree` and four functions of `device.screen` were missing from the list of stdcall functions, so the link failed with `undefined symbol: _LoadLibraryA`. Fixes #6318.
+- The compiler passes its own ownership check again: `salam check compiler/main.salam` failed with E347 in the code for `salam check --all-profiles`. Fixes #6339.
+- `tls` refuses a DER length that would overflow its reader and an ECDSA signature with bytes after it, and certificate times are compared and written in UTC instead of local time. Fixes #6360, fixes #6361.
+- Android: when an app moved to a display with another pixel density (Samsung DeX, an external screen, a foldable) the page kept the old scale. The new density now reaches the page. Not tried on a device. Part of #5699.
+- Android: when the user refuses the step counter permission, `device.sensor` no longer reports the step counter as running. `IsRunning` turns false once the answer arrives. Not tried on a phone. Part of #5654.
+- The C backend builds programs that use `gui.device` on Linux together with `net.http` again: `os.dbus` declared `connect` with another type than the sockets of std.
+- `net.webrtc.peer` kept the fingerprint of a `SetRemoteDescription` that failed, so
+  a second call could never connect.
+- `net.escl` looped for ever on a truncated or broken scanner answer.
+- `device.cast` wrote `&after;` in place of `&gt;`, so the title sent to a TV or
+  speaker was not valid XML. A large or hostile device description could also
+  keep `Open` and `Find` busy for minutes.
+- Android apps passed the volume keys to the page, so the volume could not be
+  changed, and Ctrl and Alt of a hardware keyboard were read wrongly.
+
+- Web and JavaScript builds: locking a `sync` mutex, `RWMutex` included, works instead of stopping with `ReferenceError: pthread__mutex__init is not defined`, and code that would have to wait, such as a thread pool, now says that it is not supported in the browser build. Part of #5681.
+- `os.dbus`: a signal that arrives while a large message is being sent no longer closes the connection. A handler of an exported method can return values the bus frees after sending (`ReturnOwned`), so it no longer leaks on every call, and `Describe` gives the argument types that `Introspect` lists. Part of #5686.
+- The chat service no longer leaks memory with each message that carries files: the decoded upload, its copies and the earlier prompt of the session are released, a finished turn no longer keeps its prompt and images in memory, and only the current turn of the engine message list is parsed. Part of #4898.
+- `device.camera` on Linux finds a webcam that is plugged in after the program first asked: `IsSupported` no longer remembers that there was none. Part of #5649.
+- `video.vp8`: the encoder no longer stops the program with an integer overflow after about a second of busy video. Fixes #6311.
 - A page project with more than about 120 route files builds. The code the compiler writes for a page chains one `else` per route, and it was parsed with the nesting and arm limits for hand written code (128 and 256), so the build failed with `'salamWsAdd' expects 2 arguments` or a `E021` with no position. Generated code now has its own limit of 4096; the limits for your own code are unchanged. Fixes #6298.
 - A lambda that grows a captured `Vector` or `HashMap` (or a struct holding one) whose variable is still used afterwards is now error E377. Such code compiled and left the outer variable pointing at freed memory. Grow it outside the lambda, or keep it in a one-element Vector and grow `box.Ref(0)`. Fixes #6275.
 - `salam check` of a page project does less repeated work: the server pass collects the web state assignments once instead of walking the whole program for each struct value, layout value names and JavaScript taken names are looked up in a map, and running a layout generator no longer copies every syntax node. Diagnostics and output are unchanged. User CPU time of a component check: the Salam site 39.6 s to 34.6 s, a generated 100 route project 11.0 s to 9.4 s. Part of #5931.

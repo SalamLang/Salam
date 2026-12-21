@@ -91,6 +91,7 @@ orientation and category come from `[app]`.
 | `share_files`      | the file types to receive as well, such as `["image/*", ".pdf"]`              |
 | `precache`         | more files or folders of the output to save for offline use                   |
 | `offline`          | a path to show when a page that was not saved is opened offline               |
+| `maskable_icon`    | a second PNG icon, with a margin, that the system may crop to its own shape   |
 
 The worker saves the pages, scripts and styles of the build. With a connection
 every page still comes from the network, so a visitor never gets an old page
@@ -104,6 +105,12 @@ cleans the address afterwards. `share_files` needs that package: the service
 worker then takes the files and hands them to the page, and nothing of a share
 reaches the server. `shortcuts` and `share_target` must be paths of the app;
 the build leaves out anything else with a warning.
+
+The worker also shows push messages. A message is JSON with `title`, `body`,
+`url` and `tag`, all optional, or plain text that becomes the body. A click on
+the notice opens `url` when it is on the same site, and the app otherwise.
+`web.pwa` `Subscribe` gives the subscription that `webpush.SubscriptionFrom`
+reads on the server.
 
 To stop, write `pwa = false` and publish: `sw.js` then removes itself and the
 saved files from each browser that visits. Keep it published for some months.
@@ -198,7 +205,7 @@ signature next to each package.
 
 ## [android] and [ios]
 
-Take every `[app]` key. `[android]` adds `min_sdk`, `target_sdk`, `abi`, `keystore` and
+Take every `[app]` key. `[android]` adds `min_sdk`, `target_sdk`, `tv`, `abi`, `keystore` and
 `key_alias`; `[ios]` adds `min_ios`, `team`, `profile`, `sign_identity` and `ipa`.
 `[app.mobile]`, `[app.android]` and `[app.ios]` still work. See [MOBILE.md](MOBILE.md).
 

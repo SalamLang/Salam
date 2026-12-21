@@ -639,6 +639,12 @@ static int hid_to_key(UIKeyboardHIDUsage u) API_AVAILABLE(ios(13.4))
         return UITextContentTypeTelephoneNumber;
     case 7:
         return UITextContentTypeName;
+    case 8:
+        return UITextContentTypeCreditCardNumber;
+    case 13:
+        return UITextContentTypePostalCode;
+    case 14:
+        return UITextContentTypeFullStreetAddress;
     default:
         return nil;
     }

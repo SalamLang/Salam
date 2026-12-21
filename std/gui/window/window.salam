@@ -39,6 +39,10 @@ pub const mod_alt := 4
 @fa "تغییرسوپر"
 pub const mod_super := 8
 
+@en "mod_remote"
+@fa "کلید دورفرمان"
+pub const mod_remote := 16
+
 const _CLICK_MS := 500
 const _CLICK_SLOP := 4.0
 
@@ -64,6 +68,15 @@ mut _inset_bottom := 0.0
 mut _inset_left := 0.0
 mut _kbd_height := 0.0
 mut _touch_seen := false
+mut _palm := false
+mut _palm_wait := 0 as i64
+mut _palm_passing := false
+mut _palm_pen_down := false
+mut _palm_pen_hover := false
+mut _palm_pen_seen := false
+mut _palm_pen_at := 0 as i64
+mut _palm_held := Vector {} as Vector<i64>
+mut _palm_dropped := Vector {} as Vector<i64>
 mut _saved_state := ""
 mut _saved_owned := false
 mut _saved_loaded := false
@@ -1375,8 +1388,112 @@ func _pool_points(e: Event): int:
     ret n
 end
 
+func _pointer_kind_event(kind: EventKind): bool:
+    ret kind == EventKind.PointerDown or kind == EventKind.PointerMove or kind == EventKind.PointerUp or
+        kind == EventKind.PointerEnter or
+        kind == EventKind.PointerLeave
+end
+
+func _palm_find(list: Vector<i64>, key: i64): int:
+    repeat list.Len() in i:
+        if list.Get(i) == key:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _palm_forget(list &: Vector<i64>, key: i64): bool:
+    at := _palm_find(list, key)
+    if at < 0:
+        ret false
+    end
+    list.Set(at, list.Get(list.Len() - 1))
+    _dropped := list.Pop()
+    ret true
+end
+
+func _palm_near(): bool:
+    ret _palm_pen_down or _palm_pen_hover or
+        (_palm_pen_seen and _now() - _palm_pen_at < _palm_wait)
+end
+
+func _palm_lift():
+    until _palm_held.Len() > 0:
+        key := _palm_held.Pop()
+        _palm_dropped.Push(key)
+        _palm_passing = true
+        _push(Event {
+            kind = EventKind.PointerLeave,
+            window = (key >> 32) as int,
+            pointer = (key & (0xffffffff as i64)) as int,
+            pointer_kind = PointerKind.Touch
+        })
+        _palm_passing = false
+    end
+end
+
+func _palm_pen(e: Event):
+    _palm_pen_seen = true
+    _palm_pen_at = _now()
+    if e.kind == EventKind.PointerDown:
+        _palm_pen_down = true
+        _palm_pen_hover = false
+    else e.kind == EventKind.PointerUp:
+        _palm_pen_down = false
+    else e.kind == EventKind.PointerLeave:
+        _palm_pen_down = false
+        _palm_pen_hover = false
+        ret
+    else:
+        _palm_pen_hover = not _palm_pen_down
+    end
+    _palm_lift()
+end
+
+func _palm_rejects(e: Event): bool:
+    if not _palm or _palm_passing or not _pointer_kind_event(e.kind):
+        ret false
+    end
+    if e.pointer_kind == PointerKind.Pen:
+        _palm_pen(e)
+        ret false
+    end
+    if e.pointer_kind != PointerKind.Touch:
+        ret false
+    end
+    key := ((e.window as i64) << 32) | ((e.pointer as i64) & (0xffffffff as i64))
+    if e.kind == EventKind.PointerDown:
+        _old := _palm_forget(_palm_dropped, key)
+        _was := _palm_forget(_palm_held, key)
+        if _palm_near():
+            _palm_dropped.Push(key)
+            ret true
+        end
+        _palm_held.Push(key)
+        ret false
+    end
+    ended := e.kind == EventKind.PointerUp or e.kind == EventKind.PointerLeave
+    if _palm_find(_palm_dropped, key) >= 0:
+        if ended:
+            _done := _palm_forget(_palm_dropped, key)
+        end
+        ret true
+    end
+    if _palm_find(_palm_held, key) >= 0:
+        if ended:
+            _done := _palm_forget(_palm_held, key)
+        end
+        ret false
+    end
+    ret _palm_near()
+end
+
 func _push(src: Event):
     mut e := src
+    if _palm_rejects(e):
+        ret
+    end
     if not _enter_again(e):
         ret
     end
@@ -2060,6 +2177,18 @@ pub func InjectPoints(event: Event, earlier: Vector<PointerPoint>):
     end
     _push(event)
     _staged.Clear()
+end
+
+@en "SetPalmRejection"
+@fa "تنظیم رد کف دست"
+pub func SetPalmRejection(reject: bool, after_ms: int):
+    _palm = reject
+    _palm_wait = after_ms < 0 ? 0 as i64 : after_ms as i64
+    _palm_pen_down = false
+    _palm_pen_hover = false
+    _palm_pen_seen = false
+    _palm_held.Clear()
+    _palm_dropped.Clear()
 end
 
 @en "CoalescedCount"

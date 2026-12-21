@@ -1,0 +1,531 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "cast"
+@fa "پخش"
+package cast
+
+import conv
+import mem
+import str
+
+const _MOST_SERVICES := 64
+
+mut _last_error := ""
+
+@en "Receiver"
+@fa "گیرنده"
+pub struct Receiver:
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "location"
+    @fa "نشانی توصیف"
+    pub location: str = ""
+    @en "control_url"
+    @fa "نشانی کنترل"
+    pub control_url: str = ""
+    @en "volume_url"
+    @fa "نشانی صدا"
+    pub volume_url: str = ""
+
+    @en "Ok"
+    @fa "درست است"
+    pub func Ok(): bool:
+        ret this.control_url.Len() > 0
+    end
+end
+
+@en "CastState"
+@fa "وضعیت پخش"
+pub enum CastState:
+    @en "Unknown"
+    @fa "ناشناخته"
+    Unknown, @en "Empty"
+    @fa "خالی"
+    Empty, @en "Loading"
+    @fa "در حال بارگذاری"
+    Loading, @en "Playing"
+    @fa "در حال پخش"
+    Playing, @en "Paused"
+    @fa "مکث شده"
+    Paused, @en "Stopped"
+    @fa "متوقف"
+    Stopped
+end
+
+@en "Progress"
+@fa "پیشرفت"
+pub struct Progress:
+    @en "seconds"
+    @fa "ثانیه"
+    pub seconds: int = -1
+    @en "duration"
+    @fa "طول"
+    pub duration: int = -1
+end
+
+func _set_error(text: str):
+    _last_error = str.Clone(text)
+end
+
+func _lower_byte(c: int): int:
+    if c >= 65 and c <= 90:
+        ret c + 32
+    end
+    ret c
+end
+
+func _same_text(a: str, b: str): bool:
+    if a.Len() != b.Len():
+        ret false
+    end
+    repeat a.Len() in i:
+        if _lower_byte(a[i] as int) != _lower_byte(b[i] as int):
+            ret false
+        end
+    end
+    ret true
+end
+
+func _find_from(text: str, needle: str, from: int): int:
+    ret str.IndexFrom(text, needle, from)
+end
+
+func _escape(text: str): str:
+    mut b := str.NewBuilder()
+    repeat text.Len() in i:
+        c := text[i] as int
+        if c == 38:
+            str.BufAppend(b, "&amp;")
+        else c == 60:
+            str.BufAppend(b, "&lt;")
+        else c == 62:
+            str.BufAppend(b, "&gt;")
+        else c == 34:
+            str.BufAppend(b, "&quot;")
+        else c >= 32:
+            str.BufAppendChar(b, c)
+        end
+    end
+    out := str.BufStr(b)
+    str.BufFree(b)
+    ret out
+end
+
+func _unescape(text: str): str:
+    mut out := str.Replace(text, "&lt;", "<")
+    out = str.Replace(out, "&gt;", ">")
+    out = str.Replace(out, "&quot;", "\"")
+    out = str.Replace(out, "&apos;", "'")
+    ret str.Replace(out, "&amp;", "&")
+end
+
+func _name_at(xml: str, at: int, name: str): bool:
+    repeat name.Len() in i:
+        if xml[at + i] != name[i]:
+            ret false
+        end
+    end
+    ret true
+end
+
+func _tag_start(xml: str, name: str, from: int): int:
+    n := xml.Len()
+    mut open := from
+    until open < n:
+        if (xml[open] as int) != 60:
+            open++
+            continue
+        end
+        mut i := open + 1
+        mut local := i
+        until i < n and (xml[i] as int) != 62 and (xml[i] as int) != 47 and (xml[i] as int) > 32:
+            if (xml[i] as int) == 58:
+                local = i + 1
+            end
+            i++
+        end
+        if i > local and i - local == name.Len() and (xml[open + 1] as int) != 47 and _name_at(xml, local, name):
+            ret open
+        end
+        open++
+    end
+    ret -1
+end
+
+func _tag_text(xml: str, name: str): str:
+    open := _tag_start(xml, name, 0)
+    if open < 0:
+        ret ""
+    end
+    after := _find_from(xml, ">", open)
+    if after < 0 or (xml[after - 1] as int) == 47:
+        ret ""
+    end
+    close := _find_from(xml, "</", after)
+    if close < 0:
+        ret ""
+    end
+    ret _unescape(xml.Substr(after + 1, close - after - 1).Trim())
+end
+
+func _attr_val(xml: str, tag: str): str:
+    open := _tag_start(xml, tag, 0)
+    if open < 0:
+        ret ""
+    end
+    after := _find_from(xml, ">", open)
+    if after < 0:
+        ret ""
+    end
+    head := xml.Substr(open, after - open)
+    at := head.Find("val=\"")
+    if at < 0:
+        ret ""
+    end
+    rest := head.Substr(at + 5, head.Len() - at - 5)
+    end_at := rest.Find("\"")
+    if end_at < 0:
+        ret ""
+    end
+    ret rest.Substr(0, end_at)
+end
+
+func _origin(url: str): str:
+    if url.Len() < 8 or not _same_text(url.Substr(0, 7), "http://"):
+        ret ""
+    end
+    mut i := 7
+    until i < url.Len() and (url[i] as int) != 47 and (url[i] as int) != 63 and (url[i] as int) != 35:
+        c := url[i] as int
+        if c <= 32 or c == 64 or c == 92:
+            ret ""
+        end
+        i++
+    end
+    if i == 7:
+        ret ""
+    end
+    ret "http://" + url.Substr(7, i - 7)
+end
+
+func _origin_host(origin: str): str:
+    mut rest := origin.Substr(7, origin.Len() - 7)
+    colon := rest.Find(":")
+    if colon >= 0:
+        rest = rest.Substr(0, colon)
+    end
+    ret rest
+end
+
+func _join_url(base: str, ref: str): str:
+    origin := _origin(base)
+    if origin.Len() == 0 or ref.Len() == 0:
+        ret ""
+    end
+    repeat ref.Len() in i:
+        if (ref[i] as int) <= 32:
+            ret ""
+        end
+    end
+    mut url := ""
+    if ref.Len() >= 7 and _same_text(ref.Substr(0, 7), "http://"):
+        url = ref
+    else (ref[0] as int) == 47:
+        url = origin + ref
+    else:
+        mut dir := origin + "/"
+        repeat base.Len() in i:
+            if i >= origin.Len() and (base[i] as int) == 47:
+                dir = base.Substr(0, i + 1)
+            end
+        end
+        url = dir + ref
+    end
+    other := _origin(url)
+    if other.Len() == 0 or not _same_text(_origin_host(other), _origin_host(origin)):
+        ret ""
+    end
+    ret str.Clone(url)
+end
+
+func _two(n: int): str:
+    if n < 10:
+        ret "0" + conv.FormatInt(n)
+    end
+    ret conv.FormatInt(n)
+end
+
+func _call(url: str, service: str, action: str, args: str): str:
+    _set_error("")
+    if url.Len() == 0:
+        _set_error("this receiver has no such control")
+        ret ""
+    end
+    urn := "urn:schemas-upnp-org:service:" + service + ":1"
+    body := "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" " +
+        "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body>" +
+        "<u:" + action + " xmlns:u=\"" + urn + "\"><InstanceID>0</InstanceID>" + args +
+        "</u:" + action + "></s:Body></s:Envelope>"
+    ret _os_post(url, urn + "#" + action, body)
+end
+
+func _done(reply: str): bool:
+    ret reply.Len() > 0
+end
+
+@en "ParseDescription"
+@fa "خواندن توصیف"
+pub func ParseDescription(xml: str, location: str): Receiver:
+    mut r := Receiver {}
+    r.location = str.Clone(location)
+    r.name = _tag_text(xml, "friendlyName")
+    mut base := _tag_text(xml, "URLBase")
+    if _origin(base).Len() == 0 or not _same_text(_origin_host(_origin(base)), _origin_host(_origin(location))):
+        base = location
+    end
+    mut at := 0
+    mut services := 0
+    until services < _MOST_SERVICES:
+        services++
+        open := _tag_start(xml, "service", at)
+        if open < 0:
+            break
+        end
+        mut close := _find_from(xml, "</service>", open)
+        if close < 0:
+            close = xml.Len()
+        end
+        block := xml.Substr(open, close - open)
+        kind := _tag_text(block, "serviceType")
+        control := _tag_text(block, "controlURL")
+        if kind.Find(":service:AVTransport:") >= 0:
+            r.control_url = _join_url(base, control)
+        else kind.Find(":service:RenderingControl:") >= 0:
+            r.volume_url = _join_url(base, control)
+        end
+        at = close + 1
+    end
+    ret r
+end
+
+@en "LocationOf"
+@fa "نشانی در پاسخ"
+pub func LocationOf(reply: str, from_host: str): str:
+    if reply.Len() < 12 or not _same_text(reply.Substr(0, 12), "HTTP/1.1 200"):
+        ret ""
+    end
+    lines := reply.Split("\n")
+    mut found := ""
+    each line in lines:
+        if line.Len() > 9 and _same_text(line.Substr(0, 9), "location:"):
+            url := line.Substr(9, line.Len() - 9).Trim()
+            origin := _origin(url)
+            if origin.Len() > 0 and _origin_host(origin) == from_host:
+                found = str.Clone(url)
+            end
+        end
+    end
+    ret found
+end
+
+@en "FormatTime"
+@fa "قالب زمان"
+pub func FormatTime(seconds: int): str:
+    mut s := seconds
+    if s < 0:
+        s = 0
+    end
+    ret _two(s / 3600) + ":" + _two((s / 60) % 60) + ":" + _two(s % 60)
+end
+
+@en "ParseTime"
+@fa "خواندن زمان"
+pub func ParseTime(text: str): int:
+    mut total := 0
+    mut part := 0
+    mut parts := 0
+    mut digits := 0
+    repeat text.Len() in i:
+        c := text[i] as int
+        if c == 46:
+            break
+        end
+        if c == 58:
+            if digits == 0:
+                ret -1
+            end
+            total = (total + part) * 60
+            part = 0
+            digits = 0
+            parts++
+        else c >= 48 and c <= 57:
+            part = part * 10 + c - 48
+            digits++
+            if digits > 4:
+                ret -1
+            end
+        else:
+            ret -1
+        end
+    end
+    if parts != 2 or digits == 0:
+        ret -1
+    end
+    ret total + part
+end
+
+@en "StateFrom"
+@fa "وضعیت از متن"
+pub func StateFrom(name: str): CastState:
+    switch name:
+        "NO_MEDIA_PRESENT": ret CastState.Empty end
+        "TRANSITIONING": ret CastState.Loading end
+        "PLAYING": ret CastState.Playing end
+        "PAUSED_PLAYBACK": ret CastState.Paused end
+        "STOPPED": ret CastState.Stopped end
+        else: ret CastState.Unknown end
+    end
+    ret CastState.Unknown
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می‌شود"
+pub func IsSupported(): bool:
+    ret _os_has_network()
+end
+
+@en "LastError"
+@fa "آخرین خطا"
+pub func LastError(): str:
+    ret str.Clone(_last_error)
+end
+
+@en "Find"
+@fa "یافتن"
+pub func Find(wait_ms: int): Vector<Receiver>:
+    mut out := Vector {} as Vector<Receiver>
+    _set_error("")
+    found := _os_search(wait_ms)
+    each location in found:
+        r := Open(location)
+        if r.Ok():
+            out.Push(r)
+        end
+    end
+    ret out
+end
+
+@en "Open"
+@fa "باز کردن"
+pub func Open(location: str): Receiver:
+    _set_error("")
+    if _origin(location).Len() == 0:
+        _set_error("the description address must start with http://")
+        ret Receiver {}
+    end
+    body := _os_fetch(location)
+    if body.Len() == 0:
+        ret Receiver {}
+    end
+    r := ParseDescription(body, location)
+    if not r.Ok():
+        _set_error("this device does not play media")
+    end
+    ret r
+end
+
+@en "Play"
+@fa "پخش کن"
+pub func Play(r: Receiver, url: str, title: str): bool:
+    meta := "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" " +
+        "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" " +
+        "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">" +
+        "<item id=\"0\" parentID=\"-1\" restricted=\"1\"><dc:title>" + _escape(title) +
+        "</dc:title><upnp:class>object.item.videoItem</upnp:class></item></DIDL-Lite>"
+    args := "<CurrentURI>" + _escape(url) + "</CurrentURI><CurrentURIMetaData>" +
+        _escape(meta) + "</CurrentURIMetaData>"
+    if not _done(_call(r.control_url, "AVTransport", "SetAVTransportURI", args)):
+        ret false
+    end
+    ret Resume(r)
+end
+
+@en "Resume"
+@fa "ادامه"
+pub func Resume(r: Receiver): bool:
+    ret _done(_call(r.control_url, "AVTransport", "Play", "<Speed>1</Speed>"))
+end
+
+@en "Pause"
+@fa "مکث"
+pub func Pause(r: Receiver): bool:
+    ret _done(_call(r.control_url, "AVTransport", "Pause", ""))
+end
+
+@en "Stop"
+@fa "توقف"
+pub func Stop(r: Receiver): bool:
+    ret _done(_call(r.control_url, "AVTransport", "Stop", ""))
+end
+
+@en "Seek"
+@fa "پرش"
+pub func Seek(r: Receiver, seconds: int): bool:
+    args := "<Unit>REL_TIME</Unit><Target>" + FormatTime(seconds) + "</Target>"
+    ret _done(_call(r.control_url, "AVTransport", "Seek", args))
+end
+
+@en "State"
+@fa "وضعیت"
+pub func State(r: Receiver): CastState:
+    reply := _call(r.control_url, "AVTransport", "GetTransportInfo", "")
+    ret StateFrom(_tag_text(reply, "CurrentTransportState"))
+end
+
+@en "Position"
+@fa "جایگاه"
+pub func Position(r: Receiver): Progress:
+    reply := _call(r.control_url, "AVTransport", "GetPositionInfo", "")
+    ret Progress {
+        seconds = ParseTime(_tag_text(reply, "RelTime")),
+        duration = ParseTime(_tag_text(reply, "TrackDuration")),
+    }
+end
+
+@en "SetVolume"
+@fa "تنظیم صدا"
+pub func SetVolume(r: Receiver, percent: int): bool:
+    mut p := percent
+    if p < 0:
+        p = 0
+    end
+    if p > 100:
+        p = 100
+    end
+    args := "<Channel>Master</Channel><DesiredVolume>" + conv.FormatInt(p) + "</DesiredVolume>"
+    ret _done(_call(r.volume_url, "RenderingControl", "SetVolume", args))
+end
+
+@en "Volume"
+@fa "صدا"
+pub func Volume(r: Receiver): int:
+    reply := _call(r.volume_url, "RenderingControl", "GetVolume", "<Channel>Master</Channel>")
+    text := _tag_text(reply, "CurrentVolume")
+    if text.Len() == 0:
+        ret -1
+    end
+    ret conv.AtoiOr(text, -1)
+end

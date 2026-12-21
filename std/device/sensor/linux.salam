@@ -1,0 +1,310 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package sensor
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import conv
+    import env
+    import gui.device
+    import math
+    import io
+    import mem
+    import os
+    import str
+    import time
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    mut _lx_root := ""
+    mut _lx_on := Vector {} as Vector<bool>
+    mut _lx_dirs := Vector {} as Vector<str>
+    mut _lx_every := Vector {} as Vector<int>
+    mut _lx_vals := Vector {} as Vector<Reading>
+    mut _lx_counts := Vector {} as Vector<int>
+    mut _lx_fresh := Vector {} as Vector<bool>
+    mut _lx_base := 0.0
+    mut _lx_watch := 0
+    mut _lx_interval := 0
+
+    func _lx_init():
+        if _lx_on.Len() > 0:
+            ret
+        end
+        repeat 10:
+            _lx_on.Push(false)
+            _lx_dirs.Push("")
+            _lx_every.Push(0)
+            _lx_vals.Push(Reading {})
+            _lx_counts.Push(0)
+            _lx_fresh.Push(false)
+        end
+        root := env.Get("SALAM_SENSOR")
+        if root.Len() > 0:
+            _lx_root = root
+        end
+    end
+
+    func _lx_channel(kind: int): str:
+        ret match kind:
+            0: "in_accel" end
+            1: "in_anglvel" end
+            2: "in_magn" end
+            6: "in_pressure" end
+            7: "in_illuminance" end
+            else: "" end
+        end
+    end
+
+    func _lx_is_vector(kind: int): bool:
+        ret kind < 3
+    end
+
+    func _lx_has(dir: str, tail: str): bool:
+        path := dir + "/" + tail
+        ret os.Exists(path)
+    end
+
+    func _lx_number(dir: str, tail: str, ok &: bool): f64:
+        ok = false
+        if not _lx_has(dir, tail):
+            ret 0.0
+        end
+        path := dir + "/" + tail
+        raw := io.ReadFile(path)
+        text := str.Trim(raw)
+        mem.Free(raw as void*)
+        value := conv.ParseFloatOr(text, 1.0e300)
+        ok = value != 1.0e300
+        mem.Free(text as void*)
+        ret value
+    end
+
+    func _lx_setting(dir: str, channel: str, axis: str, name: str, fallback: f64): f64:
+        mut ok := false
+        if axis.Len() > 0:
+            own := channel + "_" + axis + "_" + name
+            v := _lx_number(dir, own, ok)
+            if ok:
+                ret v
+            end
+        end
+        shared := channel + "_" + name
+        v := _lx_number(dir, shared, ok)
+        ret ok ? v : fallback
+    end
+
+    func _lx_value(dir: str, channel: str, axis: str, ok &: bool): f64:
+        stem := axis.Len() > 0 ? channel + "_" + axis : channel
+        direct := stem + "_input"
+        v := _lx_number(dir, direct, ok)
+        if ok:
+            ret v
+        end
+        counts := stem + "_raw"
+        raw := _lx_number(dir, counts, ok)
+        if not ok:
+            ret 0.0
+        end
+        ret (raw + _lx_setting(dir, channel, axis, "offset", 0.0)) * _lx_setting(dir, channel, axis, "scale", 1.0)
+    end
+
+    func _lx_matches(dir: str, kind: int): bool:
+        channel := _lx_channel(kind)
+        if channel.Len() == 0:
+            ret false
+        end
+        stem := _lx_is_vector(kind) ? channel + "_x" : channel
+        raw := stem + "_raw"
+        direct := stem + "_input"
+        ret _lx_has(dir, raw) or _lx_has(dir, direct)
+    end
+
+    func _lx_find(kind: int): str:
+        _lx_init()
+        base := _lx_root + "/sys/bus/iio/devices/iio:device"
+        repeat 64 in n:
+            dir := base + str.FromInt(n)
+            if os.IsDir(dir) and _lx_matches(dir, kind):
+                ret str.Clone(dir)
+            end
+        end
+        ret str.Clone("")
+    end
+
+    func _lx_mount(dir: str, channel: str, r &: Reading):
+        mut path := dir + "/" + channel + "_mount_matrix"
+        if not os.Exists(path):
+            path = dir + "/in_mount_matrix"
+        end
+        if not os.Exists(path):
+            ret
+        end
+        raw := io.ReadFile(path)
+        rows := raw.Split(";")
+        mut m := Vector {} as Vector<f64>
+        each row in rows:
+            cells := row.Split(",")
+            each cell in cells:
+                text := str.Trim(cell)
+                m.Push(str.ToFloat(text))
+                mem.Free(text as void*)
+            end
+            cells.FreeAll()
+        end
+        rows.FreeAll()
+        mem.Free(raw as void*)
+        if m.Len() == 9:
+            x := r.x
+            y := r.y
+            z := r.z
+            r.x = m.Get(0) * x + m.Get(1) * y + m.Get(2) * z
+            r.y = m.Get(3) * x + m.Get(4) * y + m.Get(5) * z
+            r.z = m.Get(6) * x + m.Get(7) * y + m.Get(8) * z
+        end
+        m.Free()
+    end
+
+    func _lx_sample(kind: int, ok &: bool): Reading:
+        dir := _lx_dirs.Get(kind)
+        channel := _lx_channel(kind)
+        mut r := Reading { accuracy = 3, timestamp = (time.MonoMillis() as f64) / 1000.0 }
+        if _lx_is_vector(kind):
+            mut okx := false
+            mut oky := false
+            mut okz := false
+            r.x = _lx_value(dir, channel, "x", okx)
+            r.y = _lx_value(dir, channel, "y", oky)
+            r.z = _lx_value(dir, channel, "z", okz)
+            ok = okx and oky and okz
+            _lx_mount(dir, channel, r)
+            if kind == 2:
+                r.x *= 100.0
+                r.y *= 100.0
+                r.z *= 100.0
+            end
+            ret r
+        end
+        r.x = _lx_value(dir, channel, "", ok)
+        if kind == 6 and ok:
+            r.x *= 10.0
+            if _lx_base <= 0.0:
+                _lx_base = r.x
+            end
+            if r.x > 0.0:
+                r.y = 44330.0 * (1.0 - math.Pow(r.x / _lx_base, 1.0 / 5.255))
+            end
+        end
+        ret r
+    end
+
+    func _lx_read_all(): bool:
+        _lx_init()
+        mut any := false
+        repeat 10 in i:
+            if _lx_on.Get(i):
+                mut ok := false
+                r := _lx_sample(i, ok)
+                if ok:
+                    last := _lx_vals.Get(i)
+                    if _lx_fresh.Get(i) or r.x != last.x or r.y != last.y or r.z != last.z:
+                        _lx_fresh.Set(i, false)
+                        _lx_vals.Set(i, r)
+                        _lx_counts.Set(i, _lx_counts.Get(i) + 1)
+                        any = true
+                    end
+                end
+            end
+        end
+        ret any
+    end
+
+    func _lx_pace():
+        mut least := 0
+        repeat 10 in i:
+            if _lx_on.Get(i) and (least == 0 or _lx_every.Get(i) < least):
+                least = _lx_every.Get(i)
+            end
+        end
+        if least == _lx_interval:
+            ret
+        end
+        if _lx_watch != 0:
+            device.Unwatch(_lx_watch)
+            _lx_watch = 0
+        end
+        _lx_interval = least
+        if least > 0:
+            _lx_watch = device.Watch(least, (): ret _lx_read_all() end)
+        end
+    end
+
+    func _os_supported(): bool:
+        repeat 10 in i:
+            if _os_available(i):
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func _os_available(kind: int): bool:
+        dir := _lx_find(kind)
+        out := dir.Len() > 0
+        mem.Free(dir as void*)
+        ret out
+    end
+
+    func _os_start(kind: int, hz: int): bool:
+        dir := _lx_find(kind)
+        if dir.Len() == 0:
+            mem.Free(dir as void*)
+            ret false
+        end
+        old := _lx_dirs.Get(kind)
+        if old.Len() > 0:
+            mem.Free(old as void*)
+        end
+        _lx_dirs.Set(kind, dir)
+        if kind == 6 and not _lx_on.Get(kind):
+            _lx_base = 0.0
+        end
+        every := 1000 / hz
+        _lx_every.Set(kind, every < 10 ? 10 : every)
+        _lx_on.Set(kind, true)
+        _lx_fresh.Set(kind, true)
+        _lx_pace()
+        ret true
+    end
+
+    func _os_stop(kind: int): bool:
+        _lx_init()
+        _lx_on.Set(kind, false)
+        _lx_pace()
+        ret true
+    end
+
+    func _os_poll():
+        _any := _lx_read_all()
+    end
+
+    func _os_count(kind: int): int:
+        _lx_init()
+        ret _lx_counts.Get(kind)
+    end
+
+    func _os_read(kind: int): Reading:
+        _lx_init()
+        ret _lx_vals.Get(kind)
+    end
+end

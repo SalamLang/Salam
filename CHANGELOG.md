@@ -206,6 +206,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Android: when an app moved to a display with another pixel density (Samsung DeX, an external screen, a foldable) the page kept the old scale. The new density now reaches the page. Not tried on a device. Part of #5699.
 - `net.webrtc.peer` kept the fingerprint of a `SetRemoteDescription` that failed, so
   a second call could never connect.
 - `net.escl` looped for ever on a truncated or broken scanner answer.

@@ -163,6 +163,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A page server passes the trace of a request on: `ssr.OutboundGet` and `ssr.OutboundPost` send a `traceparent` header (the trace id of the request with a new span id, unless the call already has one), `ssr.TraceParent()` gives the same header for other clients, and with `SALAM_SSR_ACCESS_LOG=1` a request without the header gets a new trace, so the page server and the API log the same id. Fixes #5875.
 - `salam check` of a large file with many `switch` arms that run on into the next one no longer takes time that grows with arms times file size: the quick fix read the whole file again for every arm. Fixes #6211.
 - `salam check` and builds no longer slow down badly in a function with thousands of string locals or `defer` statements: the ownership checks walked the whole body again for every local. Fixes #6151.
 - `api`: the lists of an output struct that a handler returns are also freed when the field name has more than one word, and when the list is inside a struct one level down and the handler returns struct literals. Part of #5873.

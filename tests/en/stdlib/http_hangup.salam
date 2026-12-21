@@ -1,0 +1,100 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import net.http
+import net.router
+import net.tcp
+import net.internal.rawsock
+import sync
+import tls
+
+mut port := 0
+mut plain_port := 0
+
+func echo_len(h: i64):
+    ctx := http.Ctx(h)
+    http.Text(ctx, "body " + http.Body(ctx).Len())
+end
+
+func serve():
+    mut r := router.NewRouter()
+    router.Post(r, "/echo", echo_len)
+    http.SetKeepAliveIdle(30000)
+    mut s := http.NewServer(port)
+    http.Use(s, r)
+    http.RunTLS(s, "tests/fixtures/ssl/server.crt", "tests/fixtures/ssl/server.key")
+end
+
+func serve_plain():
+    mut r := router.NewRouter()
+    router.Post(r, "/echo", echo_len)
+    mut s := http.NewServer(plain_port)
+    http.Use(s, r)
+    http.Run(s)
+end
+
+func request(length: int, sent: str): str:
+    ret "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: " + length + "\r\n\r\n" + sent
+end
+
+func closed_after(length: int, sent: str): bool:
+    mut cfg := tls.NewConfig("localhost")
+    cfg.insecure_skip_verify = true
+    mut c := tls.Dial("127.0.0.1", port, cfg)
+    tls.Write(c, request(length, sent))
+    sync.SleepMs(200)
+    rawsock.ShutdownWrite(rawsock.FromFd(tls.Fd(c)))
+    tcp.SetReadDeadline(tcp.ConnFromFd(tls.Fd(c)), 8000)
+    t0 := sync.NowMs()
+    mut got := ""
+    mut more := true
+    until more:
+        part := tls.Read(c, 4096)
+        more = part.Len() > 0
+        got += part
+    end
+    quick := sync.NowMs() - t0 < (5000 as i64)
+    tls.Close(c)
+    ret quick and (length > sent.Len() or got.Includes("body 3"))
+end
+
+func plain_closed_after(length: int, sent: str): bool:
+    c := tcp.Dial("127.0.0.1", plain_port)
+    tcp.Write(c, request(length, sent))
+    sync.SleepMs(200)
+    rawsock.ShutdownWrite(rawsock.FromFd(c.fd))
+    tcp.SetReadDeadline(c, 8000)
+    t0 := sync.NowMs()
+    until tcp.Read(c, 4096).Len() > 0:
+        continue
+    end
+    quick := sync.NowMs() - t0 < (5000 as i64)
+    tcp.Close(c)
+    ret quick
+end
+
+func main:
+    port = tcp.FreePort()
+    _ := spawn(serve)
+    println tcp.WaitListening("127.0.0.1", port, 5000)
+    plain_port = tcp.FreePort()
+    _ := spawn(serve_plain)
+    println tcp.WaitListening("127.0.0.1", plain_port, 5000)
+    println "tls, no body:", closed_after(100000, "")
+    println "tls, part of the body:", closed_after(10, "abc")
+    println "tls, whole request:", closed_after(3, "abc")
+    println "plain, no body:", plain_closed_after(100000, "")
+    println "plain, part of the body:", plain_closed_after(10, "abc")
+    println "plain, whole request:", plain_closed_after(3, "abc")
+    ret 0
+end

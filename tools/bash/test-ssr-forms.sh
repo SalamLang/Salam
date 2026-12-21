@@ -280,5 +280,7 @@ tok=$(curl -s -m 10 "$base/_salam/session" | sed -n 's/.*"token":"\([^"]*\)".*/\
 echo "status $(curl -s -m 10 -o body.html -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H "X-Salam-Token: $tok" -d "{\"args\":{\"$f_nj\":7}}" "$base/_salam/fn/$count")"
 cat body.html
 echo
-echo "status $(curl -s -m 10 -o body.html -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H "X-Salam-Token: $tok" -d "{\"args\":{\"$m_name\":\"Ann\",\"$m_out\":\"$work/forged.txt\",\"$f_photo\":{\"path\":\"/etc/hostname\"}}}" "$base/_salam/fn/$avatar")"
+who="\"$m_name\":\"Ann\",\"$m_out\":\"$work/forged.txt\""
+forged="{\"args\":{$who,\"$f_photo\":{\"path\":\"/etc/hostname\"}}}"
+echo "status $(curl -s -m 10 -o body.html -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H "X-Salam-Token: $tok" -d "$forged" "$base/_salam/fn/$avatar")"
 [ ! -e "$work/forged.txt" ] && echo "  a json call reaches no file"

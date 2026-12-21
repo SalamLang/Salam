@@ -8,6 +8,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `ai.ocr` reads the text in pictures, Persian included, through an installed Tesseract. Part of #5689.
+- `device.telephony` opens the dialer and the message composer on every platform, and on Android reads the SIM cards and call state, sends SMS and runs USSD codes. Not tried on a phone. Part of #5700.
+- `net.escl` scans from network scanners over eSCL (AirScan): capabilities, flatbed and document feeder, and a multi page PDF of the scans. Part of #5695.
 - `encoding.ical` reads and writes iCalendar (`.ics`) files: events, tasks and reminders, with Persian text, folded lines and dates. Part of #5678.
 - `encoding.datamatrix` makes DataMatrix (ECC 200) codes from any text as SVG or an image, and `encoding.barcode` makes and reads UPC-E. Checked against an independent reader. Part of #5688.
 - New package `geocode`: addresses to coordinates and back with a Nominatim compatible server (`Search`, `Reverse`, and the URL and answer functions for web builds).

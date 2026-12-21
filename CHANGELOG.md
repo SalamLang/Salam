@@ -143,6 +143,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A page project reports `W374` for a route or layout setting that cannot be applied there (`favicon`, `refresh`, `charset`, `viewport`, `theme key`, `server`). It was accepted without a word and dropped from the page. Part of #5938.
 - `math` at the edges: `Cbrt` of a finite number above 1e300, `Hypot` of very large or very small arguments, `Log2` of exact powers of two, `Sinh` and `Tanh` of numbers near zero, `Sinh` and `Cosh` close to the overflow limit, and `Pow10` all give the correctly rounded result now, and `Min` and `Max` (and the `F32` forms) return NaN when either argument is NaN, in either order.
 - `time.Ticker.Advance()` on a ticker with no interval (`NewTicker(Seconds(0))`) does nothing instead of stopping with a division by zero.
 

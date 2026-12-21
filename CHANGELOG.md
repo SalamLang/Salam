@@ -158,6 +158,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `log` text lines: `log.Field` (and the `...KV` functions) escape line breaks, tabs, other control bytes and backslashes, so a value taken from a request can no longer start a forged log line.
 - A global or constant initialized from another array or struct now gets its own copy in the `vm` and `tree` interpreters and with `--platform=js`, as in native and C builds. Before, writing to it also changed the source, even a constant. Fixes #6193.
 - The C backend no longer stops with `expected expression` when a program uses an array constant of another package, such as `x := util.Table`, `each v in util.Table` or `util.Table[1]`. Fixes #6192.
 - `sitemap_lastmod` in the `[web]` table of `salam.toml` (`"build"` or a date such as `"2026-12-01"`) adds a `lastmod` to every `sitemap.xml` entry; another value is a warning. Part of #5939.

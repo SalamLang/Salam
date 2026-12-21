@@ -1242,12 +1242,12 @@ func _spool_rest(
     mut written := body.done
     mut ok := true
     until written < cl and ok:
-        if nonblock and not _ev_readable(fd, scratch):
+        if nonblock and not _io_ready(fd, scratch):
             body.done = written
             parked = true
             ret ""
         end
-        if _slow_reader(body.since, written - body.from):
+        if _slow_reader(body.since, written - body.from + _io_unread(fd)):
             oversize = 408
             ok = false
             break
@@ -1302,14 +1302,14 @@ func _read_body(
     pending = ""
     pending_len = 0
     until blen < need:
-        if nonblock and not _ev_readable(fd, scratch) and _ev_room(body.cap):
+        if nonblock and not _io_ready(fd, scratch) and _ev_room(body.cap):
             (full as i8 *)[blen] = 0 as i8
             pending = full as str
             pending_len = blen
             parked = true
             ret ""
         end
-        if _slow_reader(body.since, blen - body.from):
+        if _slow_reader(body.since, blen - body.from + _io_unread(fd)):
             mem.Free(full)
             body.need = 0
             oversize = 408
@@ -1368,6 +1368,10 @@ func _read_request(
         )
     end
     if pending_len == 0:
+        if nonblock and _tls_conn(fd) != null and not _io_ready(fd, scratch):
+            parked = true
+            ret ""
+        end
         got := _io_recv(fd, scratch, _RD_CHUNK)
         if got <= 0: ret "" end
         sp0 := scratch as i8 *
@@ -1428,13 +1432,13 @@ func _read_request(
             oversize = 431
             ret ""
         end
-        if nonblock and not _ev_readable(fd, scratch):
+        if nonblock and not _io_ready(fd, scratch):
             pending = buf
             pending_len = blen
             parked = true
             ret ""
         end
-        if _slow_reader(t0, blen):
+        if _slow_reader(t0, blen + _io_unread(fd)):
             mem.Free(buf as void *)
             oversize = 408
             ret ""
@@ -1518,13 +1522,17 @@ func _tls_conn(fd: i64): tls.Conn *:
     ret _evg(_tls_tab, fd as int) as tls.Conn *
 end
 
-func _tls_begin(slot: int, fd: i64): bool:
+func _tls_open(slot: int, fd: i64, staged: bool): bool:
     if fd < (0 as i64) or fd >= (_TLS_TAB_MAX as i64):
         ret false
     end
     c := mem.AllocateZeroed(size(tls.Conn) as u64) as tls.Conn *
-    c[0] = tls.WrapServer(fd, _srv_tls.Get(slot))
-    if not tls.ConnOk(c[0]):
+    if staged:
+        c[0] = tls.ServerStart(fd, _srv_tls.Get(slot))
+    else:
+        c[0] = tls.WrapServer(fd, _srv_tls.Get(slot))
+    end
+    if (staged and tls.ConnError(c[0]).Len() > 0) or (not staged and not tls.ConnOk(c[0])):
         tls.FreeError(c[0])
         tls.Detach(c[0])
         mem.Free(c as void *)
@@ -1541,7 +1549,24 @@ func _tls_end(fd: i64):
     end
     _evs(_tls_tab, fd as int, 0 as i64)
     tls.Detach(c[0])
+    tls.FreeError(c[0])
     mem.Free(c as void *)
+end
+
+func _io_ready(fd: i64, scratch: void *): bool:
+    c := _tls_conn(fd)
+    if c != null:
+        ret tls.ReadReady(c[0])
+    end
+    ret _ev_readable(fd, scratch)
+end
+
+func _io_unread(fd: i64): int:
+    c := _tls_conn(fd)
+    if c != null:
+        ret tls.Unread(c[0])
+    end
+    ret 0
 end
 
 func _io_recv(fd: i64, buf: void *, n: int): int:
@@ -2031,7 +2056,7 @@ func _web_conn_handler(packed: i64):
     sock := rawsock.FromFd(fd)
     rawsock.SetNoDelay(sock, true)
     rawsock.SetTimeout(sock, _keepalive_idle_ms)
-    if _srv_is_tls.Get(slot) and not _tls_begin(slot, fd):
+    if _srv_is_tls.Get(slot) and not _tls_open(slot, fd, false):
         _net_close(fd)
         ret
     end

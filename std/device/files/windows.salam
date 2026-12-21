@@ -1,0 +1,401 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package files
+
+if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
+    import filepath
+    import fs
+    import gui.device
+    import mem
+    import net.mime
+    import os
+    import str
+    import text
+
+    extern:
+        func LoadLibraryA(name: str): void*
+        func GetProcAddress(module: void*, name: str): void*
+    end
+
+    const _WIN_CHARS := 65536
+    const _WIN_OPEN := 0x8180C
+    const _WIN_MANY := 0x200
+    const _WIN_SAVE := 0x8080E
+    const _WIN_IMAGES := "*.jpg;*.jpeg;*.png;*.gif;*.bmp;*.webp;*.heic;*.heif;*.tif;*.tiff;*.svg;*.avif"
+    const _WIN_VIDEOS := "*.mp4;*.m4v;*.mov;*.avi;*.mkv;*.webm;*.wmv;*.3gp"
+    const _WIN_AUDIO := "*.mp3;*.wav;*.m4a;*.aac;*.ogg;*.opus;*.flac;*.wma"
+    const _WIN_TEXTS := "*.txt;*.md;*.csv;*.html;*.htm;*.css;*.xml;*.log"
+
+    mut _win_open_proc := null as void*
+    mut _win_save_proc := null as void*
+    mut _win_error_proc := null as void*
+    mut _win_owner_proc := null as void*
+    mut _win_loaded := false
+    mut _win_pick := 0
+    mut _win_store := 0
+    mut _win_records := ""
+    mut _win_token := 0
+    mut _win_asks := 0
+    mut _win_saves := 0
+    mut _win_poll := 0
+
+    func _win_drop(value: str):
+        if value != "":
+            mem.Free(value as void*)
+        end
+    end
+
+    func _win_ready(): bool:
+        if not _win_loaded:
+            _win_loaded = true
+            dialogs := LoadLibraryA("comdlg32.dll")
+            if dialogs != null:
+                _win_open_proc = GetProcAddress(dialogs, "GetOpenFileNameW")
+                _win_save_proc = GetProcAddress(dialogs, "GetSaveFileNameW")
+                _win_error_proc = GetProcAddress(dialogs, "CommDlgExtendedError")
+            end
+            user := LoadLibraryA("user32.dll")
+            if user != null:
+                _win_owner_proc = GetProcAddress(user, "GetActiveWindow")
+            end
+        end
+        ret _win_open_proc != null and _win_save_proc != null and _win_error_proc != null
+    end
+
+    func _win_put(block: void*, at: int, value: void*):
+        (((block as i64) + (at as i64)) as void**)[0] = value
+    end
+
+    func _win_word(block: void*, at: int, value: u32):
+        (((block as i64) + (at as i64)) as u32*)[0] = value
+    end
+
+    func _win_patterns(kind: str): str:
+        if kind == "image/*":
+            ret str.Clone(_WIN_IMAGES)
+        end
+        if kind == "video/*":
+            ret str.Clone(_WIN_VIDEOS)
+        end
+        if kind == "audio/*":
+            ret str.Clone(_WIN_AUDIO)
+        end
+        if kind == "text/*":
+            ret str.Clone(_WIN_TEXTS)
+        end
+        if kind == "*/*":
+            ret str.Clone("*.*")
+        end
+        mut found := ""
+        each list in [_WIN_IMAGES, _WIN_VIDEOS, _WIN_AUDIO, _WIN_TEXTS, "*.pdf;*.json;*.zip;*.wasm;*.yaml;*.yml"]:
+            parts := list.Split(";")
+            each part in parts:
+                full := mime.MimeType(part)
+                semi := str.IndexOf(full, ";")
+                bare := full.Substr(0, semi >= 0 ? semi : full.Len())
+                if bare == kind:
+                    next := found == "" ? str.Clone(part) : found + ";" + part
+                    _win_drop(found)
+                    found = next
+                end
+                mem.Free(bare as void*)
+            end
+            parts.FreeAll()
+        end
+        ret found == "" ? str.Clone("*.*") : found
+    end
+
+    func _win_filter_text(types: str): str:
+        kinds := types.Split(",")
+        defer kinds.FreeAll()
+        mut wanted := Vector {} as Vector<str>
+        defer wanted.FreeAll()
+        mut every := false
+        each kind in kinds:
+            patterns := _win_patterns(kind)
+            every = every or patterns == "*.*"
+            wanted.Push(patterns)
+        end
+        if every:
+            ret str.Clone("*.*|*.*|")
+        end
+        joined := str.Join(wanted, ";")
+        out := joined + "|" + joined + "|"
+        mem.Free(joined as void*)
+        ret out
+    end
+
+    func _win_wide(value: str, chars: int): void*:
+        wide := text.ToUtf16(value) as u16*
+        block := mem.AllocateZeroed((chars * 2) as u64) as u16*
+        mut i := 0
+        until i < chars - 2 and wide[i] != (0 as u16):
+            block[i] = wide[i]
+            i++
+        end
+        mem.Free(wide as void*)
+        ret block as void*
+    end
+
+    func _win_filter(types: str): void*:
+        value := _win_filter_text(types)
+        wide := _win_wide(value, value.Len() + 2) as u16*
+        mut i := 0
+        until wide[i] != (0 as u16):
+            if wide[i] == (124 as u16):
+                wide[i] = 0 as u16
+            end
+            i++
+        end
+        mem.Free(value as void*)
+        ret wide as void*
+    end
+
+    func _win_paths(file: void*): Vector<str>:
+        mut parts := Vector {} as Vector<str>
+        units := file as u16*
+        mut at := 0
+        until at < _WIN_CHARS and units[at] != (0 as u16):
+            parts.Push(text.FromUtf16(((file as i64) + ((at * 2) as i64)) as void*))
+            until at < _WIN_CHARS and units[at] != (0 as u16):
+                at++
+            end
+            at++
+        end
+        if parts.Len() < 2:
+            ret parts
+        end
+        mut out := Vector {} as Vector<str>
+        folder := parts[0]
+        gap := folder.EndsWith("\\") ? "" : "\\"
+        repeat parts.Len() - 1 in i:
+            out.Push(folder + gap + parts[i + 1])
+        end
+        parts.FreeAll()
+        ret out
+    end
+
+    func _win_block(file: void*, filter: void*, flags: int): void*:
+        wide := size(usize) as int == 8
+        block := mem.AllocateZeroed(160 as u64)
+        _win_word(block, 0, (wide ? 152 : 88) as u32)
+        if _win_owner_proc != null:
+            active := _win_owner_proc as extern stdcall func () void*
+            _win_put(block, wide ? 8 : 4, active())
+        end
+        _win_put(block, wide ? 24 : 12, filter)
+        _win_word(block, wide ? 44 : 24, 1 as u32)
+        _win_put(block, wide ? 48 : 28, file)
+        _win_word(block, wide ? 56 : 32, _WIN_CHARS as u32)
+        _win_word(block, wide ? 96 : 52, flags as u32)
+        ret block
+    end
+
+    func _win_cancelled(): bool:
+        last := _win_error_proc as extern stdcall func () u32
+        ret last() == (0 as u32)
+    end
+
+    func _win_due(): bool:
+        if _win_poll != 0:
+            device.Unwatch(_win_poll)
+            _win_poll = 0
+        end
+        ret true
+    end
+
+    func _win_tell():
+        if _win_poll == 0:
+            _win_poll = device.Watch(10, (): ret _win_due() end)
+        end
+    end
+
+    func _win_take(paths: Vector<str>): bool:
+        mut all := ""
+        repeat paths.Len() in i:
+            p := paths[i]
+            if not os.Exists(p) or os.IsDir(p):
+                _win_drop(all)
+                ret false
+            end
+            length := fs.Size(p)
+            record := p + "\x1f" + p + "\x1f\x1f" + length
+            next := i == 0 ? str.Clone(record) : all + "\x1e" + record
+            _win_drop(all)
+            mem.Free(record as void*)
+            all = next
+        end
+        _win_drop(_win_records)
+        _win_records = all
+        ret paths.Len() > 0
+    end
+
+    func _win_keep(source: str, target: str): bool:
+        old := os.Exists(target)
+        if old:
+            here := os.RealPath(source)
+            there := os.RealPath(target)
+            same := here != "" and here == there
+            _win_drop(here)
+            _win_drop(there)
+            if same:
+                ret true
+            end
+        end
+        _win_token++
+        part := target + ".salam-" + os.Pid() + "-" + _win_token + ".part"
+        defer mem.Free(part as void*)
+        if os.Exists(part) or fs.Copy(source, part) != 0:
+            ret false
+        end
+        move := GetProcAddress(LoadLibraryA("kernel32.dll"), "MoveFileExW")
+        mut ok := false
+        if move != null:
+            replace := move as extern stdcall func (void*, void*, u32) i32
+            from := text.ToUtf16(part)
+            dest := text.ToUtf16(target)
+            ok = replace(from, dest, 9 as u32) != 0
+            mem.Free(from)
+            mem.Free(dest)
+        end
+        if not ok:
+            _r := os.Remove(part)
+        end
+        ret ok
+    end
+
+    func _os_supported(): bool:
+        ret _win_ready()
+    end
+
+    func _os_gallery(): bool:
+        ret false
+    end
+
+    func _os_replaces(): bool:
+        ret false
+    end
+
+    func _os_readable(path: str): bool:
+        ret os.Exists(path) and not os.IsDir(path)
+    end
+
+    func _os_open(types: str, multiple: bool, _media: bool): bool:
+        _win_drop(_win_records)
+        _win_records = ""
+        _win_pick = 1
+        _win_asks++
+        asked := _win_asks
+        file := mem.AllocateZeroed((_WIN_CHARS * 2) as u64)
+        filter := _win_filter(types)
+        block := _win_block(file, filter, multiple ? _WIN_OPEN | _WIN_MANY : _WIN_OPEN)
+        show := _win_open_proc as extern stdcall func (void*) i32
+        ok := show(block) != 0
+        shown := ok or _win_cancelled()
+        if _win_pick == 1 and asked == _win_asks:
+            if ok:
+                paths := _win_paths(file)
+                _win_pick = _win_take(paths) ? 2 : 5
+                paths.FreeAll()
+            else:
+                _win_pick = shown ? 3 : 5
+            end
+            if shown:
+                _win_tell()
+            end
+        end
+        mem.Free(block)
+        mem.Free(filter)
+        mem.Free(file)
+        ret shown
+    end
+
+    func _os_pick_state(): int:
+        ret _win_pick
+    end
+
+    func _os_picked(): str:
+        ret str.Clone(_win_records)
+    end
+
+    func _os_save(path: str, name: str, kind: str): bool:
+        _win_store = 1
+        _win_saves++
+        saving := _win_saves
+        file := _win_wide(name, _WIN_CHARS)
+        filter := _win_filter(kind == "" ? "*/*" : kind)
+        block := _win_block(file, filter, _WIN_SAVE)
+        dotted := filepath.Ext(name)
+        mut ending := null as void*
+        if dotted.Len() > 1:
+            bare := dotted.Substr(1, dotted.Len() - 1)
+            ending = text.ToUtf16(bare)
+            mem.Free(bare as void*)
+            _win_put(block, size(usize) as int == 8 ? 104 : 60, ending)
+        end
+        mem.Free(dotted as void*)
+        source := str.Clone(path)
+        show := _win_save_proc as extern stdcall func (void*) i32
+        ok := show(block) != 0
+        shown := ok or _win_cancelled()
+        if _win_store == 1 and saving == _win_saves:
+            if ok:
+                target := text.FromUtf16(file)
+                _win_store = _win_keep(source, target) ? 2 : 5
+                _win_drop(target)
+            else:
+                _win_store = shown ? 3 : 5
+            end
+            if shown:
+                _win_tell()
+            end
+        end
+        mem.Free(source as void*)
+        if ending != null:
+            mem.Free(ending)
+        end
+        mem.Free(block)
+        mem.Free(filter)
+        mem.Free(file)
+        ret shown
+    end
+
+    func _os_store(_path: str, _name: str, _mime: str): bool:
+        ret false
+    end
+
+    func _os_save_state(): int:
+        ret _win_store
+    end
+
+    func _os_cancel(): bool:
+        if _win_pick == 1:
+            _win_pick = 0
+        end
+        if _win_store == 1:
+            _win_store = 0
+        end
+        ret true
+    end
+
+    func _os_clear(): bool:
+        if _win_pick == 1:
+            ret false
+        end
+        _win_pick = 0
+        _win_drop(_win_records)
+        _win_records = ""
+        ret true
+    end
+end

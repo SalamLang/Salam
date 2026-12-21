@@ -1,0 +1,492 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package iap
+
+import encoding
+import encoding.json
+import mem
+import net.http
+import str
+import tls
+
+const APPLE_API_PRODUCTION := "https://api.storekit.itunes.apple.com"
+const APPLE_API_SANDBOX := "https://api.storekit-sandbox.itunes.apple.com"
+const APPLE_LEAF_OID := "1.2.840.113635.100.6.11.1"
+const APPLE_INTERMEDIATE_OID := "1.2.840.113635.100.6.2.1"
+const APPLE_TOKEN_SECONDS := 1200
+const APPLE_ENVELOPE_MAX := 65536
+const APPLE_CHAIN_MAX := 4
+
+@en "AppleConfig"
+@fa "پیکربندی اپل"
+pub struct AppleConfig:
+    @en "bundle_id"
+    @fa "شناسه برنامه"
+    pub bundle_id: str = ""
+    @en "roots_pem"
+    @fa "ریشه های مورد اعتماد"
+    pub roots_pem: str = ""
+    @en "environment"
+    @fa "محیط"
+    pub environment: str = ""
+    @en "at"
+    @fa "زمان"
+    pub at: i64 = 0
+    @en "skip_oid_check"
+    @fa "رد کردن بررسی شناسه ها"
+    pub skip_oid_check: bool = false
+    @en "issuer_id"
+    @fa "شناسه صادرکننده"
+    pub issuer_id: str = ""
+    @en "key_id"
+    @fa "شناسه کلید"
+    pub key_id: str = ""
+    @en "private_key"
+    @fa "کلید خصوصی"
+    pub private_key: str = ""
+    @en "api_base"
+    @fa "نشانی رابط"
+    pub api_base: str = "https://api.storekit.itunes.apple.com"
+end
+
+@en "Notification"
+@fa "اعلان"
+pub struct Notification:
+    @en "type_name"
+    @fa "نوع اعلان"
+    pub type_name: str = ""
+    @en "subtype"
+    @fa "زیرنوع"
+    pub subtype: str = ""
+    @en "uuid"
+    @fa "شناسه یکتا"
+    pub uuid: str = ""
+    @en "environment"
+    @fa "محیط"
+    pub environment: str = ""
+    @en "bundle_id"
+    @fa "شناسه برنامه"
+    pub bundle_id: str = ""
+    @en "signed_ms"
+    @fa "زمان امضا"
+    pub signed_ms: i64 = 0
+    @en "purchase"
+    @fa "خرید"
+    pub purchase: Purchase = Purchase {}
+    @en "has_purchase"
+    @fa "خرید دارد"
+    pub has_purchase: bool = false
+end
+
+func _apple_decode(part: str, what: str): str throw:
+    mut text := ""
+    try:
+        text = encoding.Base64Decode(part)
+    catch:
+        throw _fail(ErrorKind.Syntax, "iap.malformed", "the " + what + " is not base64")
+    end
+    if text.Len() == 0 or text.Len() > APPLE_ENVELOPE_MAX:
+        throw _fail(ErrorKind.Syntax, "iap.malformed", "the " + what + " is empty or too large")
+    end
+    ret text
+end
+
+func _raw_to_der(raw: void*, out: void*): int:
+    q := out as u8*
+    p := raw as u8*
+    mut n := 2
+    repeat 2 in half:
+        mut first := half * 32
+        last := first + 32
+        until first < last - 1 and (p[first] as int) == 0:
+            first++
+        end
+        size := last - first
+        mut pad := 0
+        if (p[first] as int) >= 128: pad = 1 end
+        q[n] = 2 as u8
+        n++
+        q[n] = (size + pad) as u8
+        n++
+        if pad == 1:
+            q[n] = 0 as u8
+            n++
+        end
+        repeat size in i:
+            q[n] = p[first + i]
+            n++
+        end
+    end
+    q[0] = 48 as u8
+    q[1] = (n - 2) as u8
+    ret n
+end
+
+func _signature_der(sig_part: str): str throw:
+    raw := mem.AllocateZeroed(80 as u64)
+    defer mem.Free(raw)
+    mut got := 0
+    try:
+        got = encoding.Base64DecodeBytes(sig_part, raw, 72)
+    catch:
+        got = 0
+    end
+    if got != 64:
+        throw _fail(ErrorKind.Syntax, "iap.signature", "an ES256 signature is 64 bytes")
+    end
+    out := mem.AllocateZeroed(96 as u64)
+    defer mem.Free(out)
+    n := _raw_to_der(raw, out)
+    ret encoding.Base64EncodeBytes(out, n)
+end
+
+func _certificate_pem(body: str): str:
+    ret "-----BEGIN CERTIFICATE-----\n" + body + "\n-----END CERTIFICATE-----\n"
+end
+
+func _apple_chain(header: str, leaf &: str, chain &: str) throw:
+    raw := json.GetRaw(header, "x5c")
+    items := json.Items(raw)
+    mem.Free(raw as void*)
+    count := items.Len()
+    if count < 2 or count > APPLE_CHAIN_MAX:
+        throw _fail(ErrorKind.InvalidArgument, "iap.chain", "x5c must hold two to four certificates")
+    end
+    chain = ""
+    repeat count in i:
+        body := json.Unquote(items.Get(i))
+        if not _safe_base64(body):
+            throw _fail(ErrorKind.Syntax, "iap.chain", "x5c holds a certificate that is not base64")
+        end
+        pem := _certificate_pem(body)
+        if i == 0: leaf = pem.Copy() end
+        chain += pem
+    end
+end
+
+func _check_apple_oids(chain: str, cfg: AppleConfig) throw:
+    if cfg.skip_oid_check: ret end
+    marker := "-----END CERTIFICATE-----\n"
+    cut := chain.Find(marker) + marker.Len()
+    leaf := chain.Substr(0, cut)
+    second := chain.Substr(cut, chain.Len() - cut)
+    next := second.Find(marker) + marker.Len()
+    inter := second.Substr(0, next)
+    if tls.CertExtensionPEM(leaf, APPLE_LEAF_OID).Len() == 0:
+        throw _fail(ErrorKind.PermissionDenied, "iap.chain", "the leaf certificate is not an App Store receipt signing certificate")
+    end
+    if tls.CertExtensionPEM(inter, APPLE_INTERMEDIATE_OID).Len() == 0:
+        throw _fail(ErrorKind.PermissionDenied, "iap.chain", "the intermediate certificate is not an Apple worldwide developer certificate")
+    end
+end
+
+func _same_environment(want: str, got: str): bool:
+    if want.Len() == 0: ret true end
+    ret str.EqualFold(want, got)
+end
+
+func _apple_kind(type_name: str): str:
+    if type_name == "Consumable": ret "consumable" end
+    if type_name == "Non-Consumable": ret "non_consumable" end
+    if type_name == "Auto-Renewable Subscription" or type_name == "Non-Renewing Subscription":
+        ret "subscription"
+    end
+    ret ""
+end
+
+func _apple_purchase(payload: str, cfg: AppleConfig): Purchase throw:
+    bundle := json.Get(payload, "bundleId")
+    if bundle != cfg.bundle_id:
+        throw _fail(ErrorKind.PermissionDenied, "iap.bundle", "the transaction belongs to another app")
+    end
+    env := json.Get(payload, "environment")
+    if not _same_environment(cfg.environment, env):
+        throw _fail(ErrorKind.PermissionDenied, "iap.environment", "the transaction comes from the " + env + " environment")
+    end
+    now_ms := _clock(cfg.at) * (1000 as i64)
+    kind := _apple_kind(json.Get(payload, "type"))
+    if kind.Len() == 0:
+        throw _fail(ErrorKind.Syntax, "iap.malformed", "the transaction has no known type")
+    end
+    mut p := Purchase {
+        store = "apple",
+        kind = kind,
+        product_id = json.Get(payload, "productId"),
+        transaction_id = json.Get(payload, "transactionId"),
+        original_transaction_id = json.Get(payload, "originalTransactionId"),
+        account_id = json.Get(payload, "appAccountToken"),
+        environment = env.Lower(),
+        purchased_ms = _field_number(payload, "purchaseDate"),
+        expires_ms = _field_number(payload, "expiresDate"),
+        revoked_ms = _field_number(payload, "revocationDate"),
+        quantity = _field_number(payload, "quantity") as int,
+        acknowledged = true,
+        raw = payload
+    }
+    if p.product_id.Len() == 0 or p.transaction_id.Len() == 0:
+        throw _fail(ErrorKind.Syntax, "iap.malformed", "the transaction has no product or id")
+    end
+    if p.quantity <= 0: p.quantity = 1 end
+    if p.revoked_ms > 0 as i64:
+        p.state = State.Revoked
+    else kind == "subscription":
+        if p.expires_ms > now_ms:
+            p.state = State.Active
+            p.auto_renewing = true
+        else:
+            p.state = State.Expired
+        end
+    else:
+        p.state = State.Purchased
+    end
+    p.entitled = Entitled(p, cfg.at)
+    ret p
+end
+
+func _apple_jws(jws: str, cfg: AppleConfig): str throw:
+    if cfg.bundle_id.Len() == 0:
+        throw _fail(ErrorKind.InvalidArgument, "iap.config", "bundle_id is required")
+    end
+    if cfg.roots_pem.Len() == 0:
+        throw _fail(ErrorKind.InvalidArgument, "iap.config", "roots_pem is required")
+    end
+    parts := jws.Split(".")
+    if parts.Len() != 3:
+        throw _fail(ErrorKind.Syntax, "iap.malformed", "a signed transaction has three parts")
+    end
+    header := try _apple_decode(parts.Get(0), "header")
+    if json.Get(header, "alg") != "ES256":
+        throw _fail(ErrorKind.PermissionDenied, "iap.algorithm", "only ES256 is accepted")
+    end
+    mut leaf := ""
+    mut chain := ""
+    try _apple_chain(header, leaf, chain)
+    verdict := tls.VerifyChainPEM(chain, cfg.roots_pem, cfg.at)
+    if verdict != 0:
+        throw _fail(ErrorKind.PermissionDenied, "iap.chain", "the certificate chain is not trusted: " + tls.VerifyError(verdict))
+    end
+    try _check_apple_oids(chain, cfg)
+    sig := try _signature_der(parts.Get(2))
+    signing_input := parts.Get(0) + "." + parts.Get(1)
+    if not tls.VerifySignature(tls.SignatureScheme.EcdsaSha256, leaf, encoding.Base64Encode(signing_input), sig):
+        throw _fail(ErrorKind.PermissionDenied, "iap.signature", "the signature does not match")
+    end
+    ret try _apple_decode(parts.Get(1), "payload")
+end
+
+func _jwt_part(text: str): str:
+    mut out := encoding.Base64Encode(text)
+    out = str.Replace(str.Replace(out, "+", "-"), "/", "_")
+    until out.EndsWith("="):
+        out = out.Substr(0, out.Len() - 1)
+    end
+    ret out
+end
+
+func _api_token(cfg: AppleConfig): str throw:
+    if cfg.issuer_id.Len() == 0 or cfg.key_id.Len() == 0 or cfg.private_key.Len() == 0 or
+        cfg.bundle_id.Len() == 0:
+        throw _fail(ErrorKind.InvalidArgument, "iap.config", "issuer_id, key_id, private_key and bundle_id are required")
+    end
+    now := _clock(cfg.at)
+    header := _jwt_part(`{"alg":"ES256","kid":"` + json.Escape(cfg.key_id) + `","typ":"JWT"}`)
+    claims := _jwt_part(
+        `{"iss":"` + json.Escape(cfg.issuer_id) + `","iat":` + str.FromInt(now) + `,"exp":` +
+            str.FromInt(now + (APPLE_TOKEN_SECONDS as i64)) + `,"aud":"appstoreconnect-v1","bid":"` +
+            json.Escape(cfg.bundle_id) + `"}`
+    )
+    signing_input := header + "." + claims
+    mut key := tls.ParsePrivateKeyPEM(cfg.private_key)
+    defer tls.FreePrivateKey(key)
+    if not key.ok or key.ec_scalar.len != 32:
+        throw _fail(ErrorKind.InvalidArgument, "iap.config", "private_key is not a P-256 key")
+    end
+    mut digest := tls.HashDigest(false, signing_input)
+    defer tls.FreeBuf(digest)
+    mut r := tls.NewZeroBuf(32)
+    defer tls.FreeBuf(r)
+    mut s := tls.NewZeroBuf(32)
+    defer tls.FreeBuf(s)
+    if not tls.SignECDSA(key, digest, r, s):
+        throw _fail(ErrorKind.Other, "iap.sign", "the API token could not be signed")
+    end
+    raw := mem.AllocateZeroed(64 as u64)
+    defer mem.Free(raw)
+    mem.Copy(raw, r.p, 32 as u64)
+    mem.Copy(((raw as i64) + (32 as i64)) as void*, s.p, 32 as u64)
+    ret signing_input + "." + encoding.Base64UrlEncodeBytes(raw, 64)
+end
+
+func _api_get(cfg: AppleConfig, path: str): str throw:
+    token := try _api_token(cfg)
+    mut headers := http.NewHeaders()
+    defer headers.Free()
+    headers.Put("Authorization", "Bearer " + token)
+    headers.Put("Accept", "application/json")
+    response := http.GetWith(cfg.api_base + path, headers)
+    defer http.FreeResponse(response)
+    status := http.Status(response)
+    if status == 404:
+        throw _fail(ErrorKind.NotFound, "iap.not_found", "the App Store has no such transaction")
+    end
+    if status == 401 or status == 403:
+        throw _fail(ErrorKind.PermissionDenied, "iap.unauthorized", "the App Store refused the API key")
+    end
+    if not http.Ok(response):
+        throw _fail(ErrorKind.Unavailable, "iap.unavailable", "the App Store answered " + str.FromInt(status as i64))
+    end
+    ret str.Clone(http.Body(response))
+end
+
+@en "VerifyJWS"
+@fa "تایید جی دبلیو اس اپل"
+pub func VerifyJWS(jws: str, cfg: AppleConfig): str throw:
+    ret try _apple_jws(jws, cfg)
+end
+
+@en "VerifyTransaction"
+@fa "تایید تراکنش اپل"
+pub func VerifyTransaction(jws: str, cfg: AppleConfig): Purchase throw:
+    payload := try _apple_jws(jws, cfg)
+    ret try _apple_purchase(payload, cfg)
+end
+
+@en "VerifyRenewal"
+@fa "تایید تمدید اپل"
+pub func VerifyRenewal(jws: str, cfg: AppleConfig, p &: Purchase) throw:
+    payload := try _apple_jws(jws, cfg)
+    env := json.Get(payload, "environment")
+    if not _same_environment(cfg.environment, env):
+        throw _fail(ErrorKind.PermissionDenied, "iap.environment", "the renewal comes from the " + env + " environment")
+    end
+    if json.Get(payload, "originalTransactionId") != p.original_transaction_id:
+        throw _fail(ErrorKind.PermissionDenied, "iap.mismatch", "the renewal belongs to another subscription")
+    end
+    p.auto_renewing = _field_number(payload, "autoRenewStatus") == (1 as i64)
+    p.grace_until_ms = _field_number(payload, "gracePeriodExpiresDate")
+    retrying := _field_bool(payload, "isInBillingRetryPeriod")
+    now_ms := _clock(cfg.at) * (1000 as i64)
+    if p.state == State.Expired and retrying:
+        if p.grace_until_ms > now_ms:
+            p.state = State.GracePeriod
+        else:
+            p.state = State.OnHold
+        end
+    end
+    p.entitled = Entitled(p, cfg.at)
+end
+
+@en "VerifyNotification"
+@fa "تایید اعلان اپل"
+pub func VerifyNotification(jws: str, cfg: AppleConfig): Notification throw:
+    payload := try _apple_jws(jws, cfg)
+    data := json.GetRaw(payload, "data")
+    bundle := json.Get(data, "bundleId")
+    if bundle != cfg.bundle_id:
+        throw _fail(ErrorKind.PermissionDenied, "iap.bundle", "the notification belongs to another app")
+    end
+    env := json.Get(data, "environment")
+    if not _same_environment(cfg.environment, env):
+        throw _fail(ErrorKind.PermissionDenied, "iap.environment", "the notification comes from the " + env + " environment")
+    end
+    mut n := Notification {
+        type_name = json.Get(payload, "notificationType"),
+        subtype = json.Get(payload, "subtype"),
+        uuid = json.Get(payload, "notificationUUID"),
+        environment = env.Lower(),
+        bundle_id = bundle,
+        signed_ms = _field_number(payload, "signedDate")
+    }
+    if n.type_name.Len() == 0:
+        throw _fail(ErrorKind.Syntax, "iap.malformed", "the notification has no type")
+    end
+    signed := json.Get(data, "signedTransactionInfo")
+    if signed.Len() > 0:
+        n.purchase = try VerifyTransaction(signed, cfg)
+        n.has_purchase = true
+        renewal := json.Get(data, "signedRenewalInfo")
+        if renewal.Len() > 0:
+            try VerifyRenewal(renewal, cfg, n.purchase)
+        end
+    end
+    ret n
+end
+
+@en "Transaction"
+@fa "تراکنش اپل"
+pub func Transaction(cfg: AppleConfig, transaction_id: str): Purchase throw:
+    if transaction_id.Len() == 0:
+        throw _fail(ErrorKind.InvalidArgument, "iap.config", "transaction_id is required")
+    end
+    body := try _api_get(cfg, "/inApps/v1/transactions/" + _url_part(transaction_id))
+    signed := json.Get(body, "signedTransactionInfo")
+    if signed.Len() == 0:
+        throw _fail(ErrorKind.Syntax, "iap.malformed", "the response has no signedTransactionInfo")
+    end
+    ret try VerifyTransaction(signed, cfg)
+end
+
+@en "SubscriptionStatus"
+@fa "وضعیت اشتراک اپل"
+pub func SubscriptionStatus(cfg: AppleConfig, transaction_id: str): Vector<Purchase> throw:
+    if transaction_id.Len() == 0:
+        throw _fail(ErrorKind.InvalidArgument, "iap.config", "transaction_id is required")
+    end
+    body := try _api_get(cfg, "/inApps/v1/subscriptions/" + _url_part(transaction_id))
+    if json.Get(body, "bundleId") != cfg.bundle_id:
+        throw _fail(ErrorKind.PermissionDenied, "iap.bundle", "the subscription belongs to another app")
+    end
+    mut out := Vector {} as Vector<Purchase>
+    groups := json.Items(json.GetRaw(body, "data"))
+    each group in groups:
+        entries := json.Items(json.GetRaw(group, "lastTransactions"))
+        each entry in entries:
+            signed := json.Get(entry, "signedTransactionInfo")
+            if signed.Len() == 0: continue end
+            mut p := try VerifyTransaction(signed, cfg)
+            status := _field_number(entry, "status")
+            if status == (3 as i64):
+                p.state = State.OnHold
+            else status == (4 as i64):
+                p.state = State.GracePeriod
+            else status == (5 as i64):
+                p.state = State.Revoked
+            else status == (2 as i64):
+                p.state = State.Expired
+            end
+            renewal := json.Get(entry, "signedRenewalInfo")
+            if renewal.Len() > 0:
+                try VerifyRenewal(renewal, cfg, p)
+            end
+            p.entitled = Entitled(p, cfg.at)
+            out.Push(p)
+        end
+    end
+    ret out
+end
+
+@en "VerifyES256"
+@fa "تایید توکن بیضوی"
+pub func VerifyES256(token: str, public_key_pem: str): bool:
+    parts := token.Split(".")
+    if parts.Len() != 3: ret false end
+    mut sig := ""
+    try:
+        sig = _signature_der(parts.Get(2))
+    catch:
+        ret false
+    end
+    signing_input := parts.Get(0) + "." + parts.Get(1)
+    ret tls.VerifySignature(tls.SignatureScheme.EcdsaSha256, public_key_pem, encoding.Base64Encode(signing_input), sig)
+end

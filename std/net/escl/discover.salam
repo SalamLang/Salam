@@ -1,0 +1,148 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package escl
+
+import net.mdns
+import str
+import mem
+
+@en "Protocol"
+@fa "پروتکل"
+pub enum Protocol:
+    @en "ESCL"
+    @fa "ای اس سی ال"
+    ESCL, @en "SANE"
+    @fa "ساین"
+    SANE
+end
+
+@en "Scanner"
+@fa "اسکنر"
+pub struct Scanner:
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "model"
+    @fa "مدل"
+    pub model: str = ""
+    @en "protocol"
+    @fa "پروتکل"
+    pub protocol: Protocol = Protocol.ESCL
+    @en "secure"
+    @fa "امن"
+    pub secure: bool = false
+    @en "host"
+    @fa "میزبان"
+    pub host: str = ""
+    @en "address"
+    @fa "نشانی"
+    pub address: str = ""
+    @en "port"
+    @fa "درگاه"
+    pub port: int = 0
+    @en "url"
+    @fa "نشانی وب"
+    pub url: str = ""
+end
+
+func _kinds(): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    out.Push("_uscan._tcp")
+    out.Push("_uscans._tcp")
+    out.Push("_sane-port._tcp")
+    ret out
+end
+
+func _txt(s: mdns.Service, key: str): str:
+    mut has := false
+    value := mdns.GetText(s.text, key, has)
+    if has and value.Len() > 0:
+        ret value
+    end
+    mem.Free(value as void*)
+    ret ""
+end
+
+func _scanner(s: mdns.Service, kind: str): Scanner:
+    secure := kind == "_uscans._tcp"
+    sane := kind == "_sane-port._tcp"
+    mut found := Scanner {
+        name = str.Clone(s.name),
+        protocol = sane ? Protocol.SANE : Protocol.ESCL,
+        secure = secure,
+        host = str.Clone(s.host),
+        address = str.Clone(s.address),
+        port = s.port
+    }
+    model := _txt(s, "ty")
+    found.model = model.Len() > 0 ? model : str.Clone(s.name)
+    if sane:
+        ret found
+    end
+    mut path := _txt(s, "rs")
+    if path.Len() == 0:
+        path = str.Clone("eSCL")
+    end
+    mut at := 0
+    until at < path.Len() and (path[at] as int) == 47:
+        at++
+    end
+    rest := str.Substr(path, at, path.Len() - at)
+    where := found.address.Len() > 0 ? found.address : found.host
+    found.url = (secure ? "https://" : "http://") + where + ":" + str.FromInt(s.port) + "/" + rest
+    mem.Free(rest as void*)
+    mem.Free(path as void*)
+    ret found
+end
+
+@en "FreeScanners"
+@fa "آزادسازی اسکنرها"
+pub func FreeScanners(list &: Vector<Scanner>):
+    repeat list.Len() in i:
+        s := list.Get(i)
+        mem.Free(s.name as void*)
+        mem.Free(s.model as void*)
+        mem.Free(s.host as void*)
+        mem.Free(s.address as void*)
+        if s.url.Len() > 0:
+            mem.Free(s.url as void*)
+        end
+    end
+    list.Free()
+end
+
+@en "Discover"
+@fa "کشف"
+pub func Discover(wait_ms: int, config: mdns.Config): Vector<Scanner> throw:
+    if not mdns.IsSupported():
+        throw Error.New(ErrorKind.Unavailable, "discovery is not available here").Wrap("escl")
+    end
+    mut kinds := _kinds()
+    defer kinds.Free()
+    mut out := Vector {} as Vector<Scanner>
+    each kind in kinds:
+        mut found := Vector {} as Vector<mdns.Service>
+        try:
+            found = try mdns.Find(kind, wait_ms / 3, config)
+        catch e:
+            FreeScanners(out)
+            throw e
+        end
+        each s in found:
+            out.Push(_scanner(s, kind))
+        end
+        mdns.FreeServices(found)
+    end
+    ret out
+end

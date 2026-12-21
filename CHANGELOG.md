@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.mysql` can read a large result one row at a time: `StreamArgs(query, args)` on `Database`, `Txn` and as a package function returns a `db.Rows` that holds only the current row. Until the last row is read or the rows are closed the connection is busy and other calls on it fail with error 2014; an error in the middle of the result sets `Failed()`. `Query` and `QueryArgs` are unchanged. Checked against MariaDB 11.4 and MySQL 8.4. Part of #5900.
 - `http.Client.SetTraceParent(value)` sends a W3C `traceparent` header with the requests of a client, and `http.TraceIdOf(header)` gives the trace id of one. A page server writes one log line per request with `SALAM_SSR_ACCESS_LOG=1`, with the incoming trace id, and its metrics path now includes the process gauges. Part of #5875.
 - A program can read the feature names of its build: `SALAM_FEATURES` (the ones that are on) and `SALAM_KNOWN_FEATURES` (all of `[features]`). `salam check --all-profiles` checks the project once for every `[profile.NAME]`. Part of #5876.
 - Page server render cache: pages can carry tags (`tags:` in `public/_cache`, or `ssr.CacheTag(name)` while rendering) and `ssr.CachePurgeTag(name)` or the purge route with `?tag=` drops them. With `stale: n`, an expired page is now sent at once and rendered again in the background. Part of #5874.

@@ -1,0 +1,105 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package cast
+
+if not defined(SALAM_JS) and not SALAM_OS_WASM:
+    import conv
+    import net.http
+    import net.udp
+    import time
+
+    func _os_has_network(): bool:
+        ret true
+    end
+
+    func _os_search(wait_ms: int): Vector<str>:
+        mut out := Vector {} as Vector<str>
+        s := udp.OpenAny()
+        if not udp.Ok(s):
+            _set_error("cannot open a socket")
+            ret out
+        end
+        udp.SetTimeout(s, 100)
+        query := "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n" +
+            "MAN: \"ssdp:discover\"\r\nMX: 2\r\n" +
+            "ST: urn:schemas-upnp-org:service:AVTransport:1\r\n\r\n"
+        if udp.SendTo(s, "239.255.255.250", 1900, query) < 0:
+            _set_error("cannot search the network")
+            udp.Close(s)
+            ret out
+        end
+        until_at := time.MonoMillis() + wait_ms as i64
+        until time.MonoMillis() < until_at and out.Len() < 32:
+            p := udp.Receive(s, 2048)
+            location := LocationOf(p.data, p.from_host)
+            if location.Len() > 0:
+                mut seen := false
+                each other in out:
+                    if other == location:
+                        seen = true
+                    end
+                end
+                if not seen:
+                    out.Push(location)
+                end
+            end
+        end
+        udp.Close(s)
+        ret out
+    end
+
+    func _client(): http.Client:
+        c := http.NewClient()
+        c.SetTimeout(5000)
+        c.SetMaxBody(1048576)
+        ret c
+    end
+
+    func _os_fetch(url: str): str:
+        mut c := _client()
+        res := c.Get(url)
+        mut body := ""
+        if res.status == 200:
+            body = str.Clone(res.body)
+        else:
+            _set_error("cannot read the device description")
+        end
+        http.FreeResponse(res)
+        c.Free()
+        ret body
+    end
+
+    func _os_post(url: str, action: str, body: str): str:
+        mut c := _client()
+        c.SetHeader("Content-Type", "text/xml; charset=\"utf-8\"")
+        c.SetHeader("SOAPAction", "\"" + action + "\"")
+        res := c.Post(url, body)
+        mut reply := ""
+        if res.status == 200:
+            reply = str.Clone(res.body)
+        else:
+            code := _tag_text(res.body, "errorCode")
+            if code.Len() > 0:
+                _set_error("the receiver refused with UPnP error " + code)
+            else res.status > 0:
+                _set_error("the receiver answered " + conv.FormatInt(res.status))
+            else:
+                _set_error("cannot reach the receiver")
+            end
+        end
+        http.FreeResponse(res)
+        c.Free()
+        ret reply
+    end
+end

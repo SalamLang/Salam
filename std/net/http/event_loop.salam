@@ -17,6 +17,7 @@ import net.internal.rawsock
 import sync
 import mem
 import os
+import tls
 
 if SALAM_OS_LINUX:
     extern:
@@ -80,6 +81,7 @@ mut _ev_bsince := 0 as i64
 mut _ev_bfile := 0 as i64
 mut _ev_bpath := 0 as i64
 mut _ev_bdone := 0 as i64
+mut _ev_bextra := 0 as i64
 
 mut _ev_held := 0 as i64
 
@@ -223,6 +225,7 @@ func _ev_init():
         _ev_bfile = _ev_table(_EV_MAX)
         _ev_bpath = _ev_table(_EV_MAX)
         _ev_bdone = _ev_table(_EV_MAX)
+        _ev_bextra = _ev_table(_EV_MAX)
         _ev_held = _ev_table(_EV_MAX)
         _ev_total = _ev_table(1)
         _ev_owner = _ev_table(_EV_MAX)
@@ -280,6 +283,7 @@ func _ev_keep_body(cid: int, body &: _BodyRead):
     if body.file != null: path = (body.path as void *) as i64 end
     _evs(_ev_bpath, cid, path)
     _evs(_ev_bdone, cid, body.done as i64)
+    _evs(_ev_bextra, cid, _io_unread(_evg(_ev_fd, cid)) as i64)
     mut held := 0
     if body.need > 0: held = body.cap end
     _ev_hold(cid, held)
@@ -291,7 +295,7 @@ func _ev_body_late(cid: int, now: i64, idle: i64): bool:
     if _evg(_ev_bneed, cid) == (0 as i64): ret false end
     mut arrived := _evg(_ev_plen, cid)
     if _evg(_ev_bfile, cid) != (0 as i64): arrived = _evg(_ev_bdone, cid) end
-    got := arrived - _evg(_ev_bfrom, cid)
+    got := arrived - _evg(_ev_bfrom, cid) + _evg(_ev_bextra, cid)
     if _slow_reader(_evg(_ev_bsince, cid), got as int): ret true end
     ret idle > (0 as i64) and now - _evg(_ev_last, cid) > idle
 end
@@ -335,6 +339,26 @@ func _ev_park(cid: int, fd: i64, buf: void *): bool:
     end
 end
 
+func _ev_handshake(cid: int, slot: int, fd: i64, ctl: void *, ok &: bool): bool:
+    ok = false
+    if _tls_conn(fd) == null and not _tls_open(slot, fd, true): ret true end
+    c := _tls_conn(fd)
+    mut waited := false
+    until 1 == 1:
+        step := tls.ServerStep(c[0], _srv_tls.Get(slot))
+        if step < 0: ret true end
+        if step > 0: break end
+        waited = true
+        now := sync.NowMs()
+        _evs(_ev_last, cid, now)
+        if _evg(_ev_hstart, cid) == (0 as i64): _evs(_ev_hstart, cid, now) end
+        if _ev_park(cid, fd, ctl): ret false end
+    end
+    ok = true
+    if waited: _evs(_ev_hstart, cid, 0 as i64) end
+    ret true
+end
+
 func _ev_serve(cid: int, scratch: void *, ctl: void *):
     slot := _evg(_ev_owner, cid) as int
     fd := _evg(_ev_fd, cid)
@@ -353,20 +377,12 @@ func _ev_serve(cid: int, scratch: void *, ctl: void *):
     }
     if body.file != null: body.path = (_evg(_ev_bpath, cid) as void *) as str end
     mut more := true
-    if _tls_tab != (0 as i64) and _srv_is_tls.Get(slot) and _tls_conn(fd) == null:
-        if not _tls_begin(slot, fd):
-            more = false
-        else not _io_buffered(fd):
-            _evs(_ev_last, cid, sync.NowMs())
-            if _ev_park(cid, fd, ctl): ret end
-        end
+    if _tls_tab != (0 as i64) and _srv_is_tls.Get(slot):
+        if not _ev_handshake(cid, slot, fd, ctl, more): ret end
     end
-    tls_conn := _tls_conn(fd) != null
     until more:
         mut parked := false
-        if not _conn_step(
-            slot, fd, ctx, scratch, pending, pending_len, served, not tls_conn, parked, body
-        ):
+        if not _conn_step(slot, fd, ctx, scratch, pending, pending_len, served, true, parked, body):
             more = false
         else parked:
             now := sync.NowMs()
@@ -377,7 +393,7 @@ func _ev_serve(cid: int, scratch: void *, ctl: void *):
             _ev_keep_body(cid, body)
             if body.need > 0:
                 _evs(_ev_hstart, cid, 0 as i64)
-            else _evg(_ev_hstart, cid) == (0 as i64):
+            else _evg(_ev_hstart, cid) == (0 as i64) and pending_len + _io_unread(fd) > 0:
                 _evs(_ev_hstart, cid, now)
             end
             if _ev_park(cid, fd, ctl): ret end

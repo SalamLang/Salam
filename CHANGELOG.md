@@ -168,6 +168,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- web pages: `{name}` in a string of a component now shows the value when the parameter or variable is not a fixed literal (a constant, page state, a component's own state, a call or an expression). Before it showed the name, an internal name such as `__salam_ws_0`, or nothing. State that is read only through `{name}` now redraws when a handler changes it.
 - The query functions written by `salam sql generate` (`db.sql` `Generate`) release their result with `db.FreeRows`, also when the query fails. Before, each `:one` or `:many` call kept a few bytes: 1.6 million SQLite calls peaked at 53 MB, now 12 MB like 80000 calls. Generate the files again to get the change. Part of #5887.
 - The language server checks a project with `[features]` the way `salam build` does: the `default` features are on, and the new `profile` and `features` settings choose others. Before, code under `if NAME:` of a feature was always read as off. Part of #5876.
 - A page server passes the trace of a request on: `ssr.OutboundGet` and `ssr.OutboundPost` send a `traceparent` header (the trace id of the request with a new span id, unless the call already has one), `ssr.TraceParent()` gives the same header for other clients, and with `SALAM_SSR_ACCESS_LOG=1` a request without the header gets a new trace, so the page server and the API log the same id. Fixes #5875.
@@ -435,6 +436,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- web pages: `{name}` in a component string whose value is not a literal is now joined to the string like `"a " + name`, so a value that a page without state cannot know at build time, such as a function call, is error E129. Before, the build passed and the text was left out. Issue #6237.
 - `crypto.HashPassword` uses 600000 PBKDF2 rounds (`RecommendedPasswordRounds`) instead of 1000, so hashing a password and verifying such a hash each take about half a second of processor time. Stored hashes keep verifying, and `NeedsRehash` is true for the old 1000 round ones. Use `HashPasswordRounds(password, 1000)` where speed matters, for example in tests. The `vm` and `tree` interpreters run the PBKDF2 loop natively, because interpreted it would take minutes per hash. Fixes #5866.
 - Page server render cache: with `stale: n` in `public/_cache`, an expired page is now sent at once and rendered again in the background. Before, the old page was sent only when the render gate stayed busy. #6183.
 - The `net.http.session` `Store` interface has a new method, `Update(s: Session): bool`. A store you wrote yourself must add it. (#6209)

@@ -141,6 +141,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `time.Ticker.Advance()` on a ticker with no interval (`NewTicker(Seconds(0))`) does nothing instead of stopping with a division by zero.
+
 - A page server matches the rules of `public/_headers` and `[web.headers]` against the request path with repeated slashes collapsed, so `//admin/x.txt` gets the same headers as `/admin/x.txt` (it serves the same file). A form post with many distinct fields no longer takes quadratic time: 80000 fields took 44 s, now well under a second.
 - Request bodies above `SetSpoolThreshold` are written to a spool file with a random name, created only if it does not exist yet and readable by the server's user only (mode 0600), and so are the multipart file parts cut from it. Before, the name was the process id plus a counter and the file was world readable.
 - API projects: a list that a handler returns, as `Vector<T>` or as the `items` of `api.Page<T>`, is freed when the answer has been sent, if the compiler can show that the call made it and nothing else holds it. 5000 calls of a list endpoint left 5020 allocations and 520 kB behind, and now leave 20 allocations and 533 bytes. A list that `store/` or a global keeps, a list from a std function and every shape the compiler cannot follow are left alone. Only the buffer is freed, not what the items point to. An output struct with list fields of its own is not covered yet. Part of #5873.

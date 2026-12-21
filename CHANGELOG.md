@@ -174,6 +174,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The chat service no longer leaks memory with each message that carries files: the decoded upload, its copies and the earlier prompt of the session are released, a finished turn no longer keeps its prompt and images in memory, and only the current turn of the engine message list is parsed. Part of #4898.
 - `device.camera` on Linux finds a webcam that is plugged in after the program first asked: `IsSupported` no longer remembers that there was none. Part of #5649.
 - `video.vp8`: the encoder no longer stops the program with an integer overflow after about a second of busy video. Fixes #6311.
 - A page project with more than about 120 route files builds. The code the compiler writes for a page chains one `else` per route, and it was parsed with the nesting and arm limits for hand written code (128 and 256), so the build failed with `'salamWsAdd' expects 2 arguments` or a `E021` with no position. Generated code now has its own limit of 4096; the limits for your own code are unchanged. Fixes #6298.

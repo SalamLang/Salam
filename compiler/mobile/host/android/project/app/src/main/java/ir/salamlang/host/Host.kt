@@ -834,16 +834,15 @@ object Host {
             }
         }
 
-    @Volatile
-    private var pending = ""
+    private val pending = java.util.concurrent.ConcurrentHashMap<Int, String>()
 
     @JvmStatic
-    fun permResult() {
+    fun permResult(code: Int) {
         val a = activity
-        if (a != null && pending.isNotEmpty()) {
-            asked(a).edit().putBoolean(pending, true).apply()
+        val name = pending.remove(code)
+        if (a != null && name != null) {
+            asked(a).edit().putBoolean(name, true).apply()
         }
-        pending = ""
         nativeDevice(1)
     }
 
@@ -861,7 +860,9 @@ object Host {
     }
 
     @JvmStatic
-    fun permRequest(name: String): Boolean {
+    fun permRequest(name: String): Boolean = permRequest(name, 4242)
+
+    fun permRequest(name: String, code: Int): Boolean {
         val a = activity ?: return false
         val perms = androidPermissions(name)
         if (perms.isEmpty() || android.os.Build.VERSION.SDK_INT < 23) {
@@ -872,8 +873,8 @@ object Host {
             nativeDevice(1)
             return true
         }
-        pending = name
-        a.runOnUiThread { a.requestPermissions(perms.toTypedArray(), 4242) }
+        pending[code] = name
+        a.runOnUiThread { a.requestPermissions(perms.toTypedArray(), code) }
         return true
     }
 

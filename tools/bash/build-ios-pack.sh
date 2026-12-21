@@ -29,10 +29,10 @@ fi
 OUT=${1:?usage: build-ios-pack.sh [--refresh] OUT}
 MIN=14.0
 FEATURES="contacts:CONTACTS bluetooth:BLUETOOTH camera:CAMERA files:FILES gamepad:GAMEPAD haptic:HAPTICS keystore:KEYSTORE launcher:LAUNCHER media:MEDIA midi:MIDI
-nfc:NFC sensor:SENSOR session:SESSION transfer:TRANSFER authsession:AUTHSESSION"
+nfc:NFC sensor:SENSOR session:SESSION speech:SPEECH transfer:TRANSFER authsession:AUTHSESSION"
 FRAMEWORKS="UIKit Foundation CoreFoundation CoreGraphics QuartzCore AVFoundation AudioToolbox CoreLocation PhotosUI
 UserNotifications Security Network LocalAuthentication Contacts CoreBluetooth CoreMedia CoreVideo Photos
-UniformTypeIdentifiers GameController CoreHaptics CoreMotion CoreMIDI CoreNFC MediaPlayer AuthenticationServices"
+UniformTypeIdentifiers GameController CoreHaptics CoreMotion CoreMIDI CoreNFC MediaPlayer AuthenticationServices Speech"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 

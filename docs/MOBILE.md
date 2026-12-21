@@ -180,8 +180,15 @@ and `--size` one APK holds all three libraries and is 3,354,466 bytes; with
 | `--build 7` | `versionCode` | `CFBundleVersion` |
 | `--min-sdk 26` / `--min-ios 16.0` | `minSdk` (24 by default, 14 or more: Android 4.0 and later) | `MinimumOSVersion` and the compile target (15.0 by default, 12.0 or more) |
 | `--target-sdk 35` | `targetSdk` | |
+| `--tv` (`tv = true` under `[android]`) | Android TV launcher entry, no touchscreen needed, the icon as banner | |
 | `--orientation portrait\|landscape\|auto` | `screenOrientation` | supported orientations |
 | `--category productivity` | `appCategory` (game, social, productivity, music, video, photo, news, maps) | `LSApplicationCategoryType` (also utilities, education, finance, health, lifestyle, travel, weather, business, entertainment, sports, books, food, reference) |
+
+### TV remotes
+
+On Android TV the arrows of the remote move the focus between the controls of a page and the
+middle button presses the focused one. Left and right still move the cursor in a text field and
+the thumb of a slider. When nothing lies in that direction, up and down scroll the page.
 
 Options do not have to be repeated: a `salam.toml` next to the page (or `--config FILE`)
 can hold them, and `salam init` writes the `[app]` table for a dsl project. The `[app]` table

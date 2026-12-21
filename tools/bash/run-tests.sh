@@ -1628,7 +1628,7 @@ if want general; then
             fi
             add_job build "general/$lang/$name" "$f" "$lang" "$exp" "${def:--}"
             case "$HOST_OS:$name" in
-            linux:operand_order* | linux:zeroed_str*)
+            linux:operand_order* | linux:zeroed_str* | linux:pkg_array_const* | linux:pkg_name_shadow*)
                 if command -v clang >/dev/null 2>&1; then
                     add_job build "general/$lang/$name/clang" "$f" "$lang" "$exp" "${def:+$def }--backend=c --cc=clang"
                 fi

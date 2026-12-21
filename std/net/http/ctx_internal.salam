@@ -128,6 +128,7 @@ struct _ReqCtx:
     pub hdr_pos: int = 0
     pub hdr_end: int = 0
     pub bad_framing: bool = false
+    pub bad_version: int = 0
 end
 
 @en "Context"
@@ -395,6 +396,7 @@ func salam_ctx_reset(h: i64):
     c.hdr_pos = 0
     c.hdr_end = 0
     c.bad_framing = false
+    c.bad_version = 0
     c.method = ""
     c.path = ""
     c.query = ""
@@ -674,6 +676,18 @@ func _query_parse(req: str, key: str): str:
     ret str.Clone("")
 end
 
+// 0 for HTTP/1.0 and HTTP/1.1, 505 for another major version (HTTP/2.0,
+// HTTP/9.9), 400 when the text is not HTTP/digit.digit.
+func _version_status(req: str, from: int, stop: int): int:
+    if stop - from != 8 or not _eq_at(req, from, "HTTP/"): ret 400 end
+    p := req as i8 *
+    major := p[from + 5] as int
+    minor := p[from + 7] as int
+    if major < 48 or major > 57 or (p[from + 6] as int) != 46 or minor < 48 or minor > 57: ret 400 end
+    if major != 49: ret 505 end
+    ret 0
+end
+
 func _parse_http(ctx: i64, req: str, req_len: int):
     c := _rc(ctx)
     n := req_len
@@ -681,7 +695,10 @@ func _parse_http(ctx: i64, req: str, req_len: int):
     if sp1 < 0: ret end
     c.method = _ctx_own(ctx, req.Substr(0, sp1))
     sp2 := str.IndexFrom(req, " ", sp1 + 1)
-    if sp2 < 0: ret end
+    if sp2 < 0:
+        c.bad_version = 400
+        ret
+    end
     pathquery := req.Substr(sp1 + 1, sp2 - sp1 - 1)
     qmark := pathquery.Find("?")
     if qmark >= 0:
@@ -694,6 +711,7 @@ func _parse_http(ctx: i64, req: str, req_len: int):
     end
     first_crlf := str.IndexFrom(req, "\r\n", sp2 + 1)
     if first_crlf < 0: ret end
+    c.bad_version = _version_status(req, sp2 + 1, first_crlf)
     if first_crlf - sp2 - 1 >= 8 and _eq_at(req, sp2 + 1, "HTTP/1.0"):
         c.keep_alive = false
     end
@@ -1560,6 +1578,17 @@ func _route_request(
     end
     if _rc(ctx).bad_framing:
         if fd >= 0: _net_send_all(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") end
+        keep = false
+        ret false
+    end
+    if _rc(ctx).bad_version != 0:
+        if fd >= 0:
+            if _rc(ctx).bad_version == 505:
+                _net_send_all(fd, "HTTP/1.1 505 HTTP Version Not Supported\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            else:
+                _net_send_all(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            end
+        end
         keep = false
         ret false
     end

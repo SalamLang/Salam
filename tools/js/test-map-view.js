@@ -155,7 +155,8 @@ function listen(handler) {
     cx: e.clientWidth / 2,
     cy: e.clientHeight / 2,
   }));
-  const at = (dx, dy) => "M" + (box.cx + dx).toFixed(1) + " " + (box.cy + dy).toFixed(1);
+  const at = (dx, dy) =>
+    "M" + (box.cx + dx).toFixed(1) + " " + (box.cy + dy).toFixed(1);
   const before = await shapes();
   check("a line and a polygon are drawn", before.length === 2, before.length);
   check(
@@ -179,7 +180,10 @@ function listen(handler) {
     x: parseInt(e.style.left, 10),
     y: parseInt(e.style.top, 10),
   }));
-  check("the location dot is at the centre", dot.x === box.cx && dot.y === box.cy);
+  check(
+    "the location dot is at the centre",
+    dot.x === box.cx && dot.y === box.cy,
+  );
   check(
     "the accuracy circle is drawn",
     await page.$eval(
@@ -190,14 +194,18 @@ function listen(handler) {
   await context.setGeolocation({ latitude: 35.75, longitude: 51.45 });
   await page.waitForFunction(
     (x) =>
-      parseInt(document.querySelector('[data-slot="map-me"]').style.left, 10) !== x,
+      parseInt(
+        document.querySelector('[data-slot="map-me"]').style.left,
+        10,
+      ) !== x,
     box.cx,
   );
   check(
     "the dot follows the position",
     await page.$eval(
       '[data-slot="map-me"]',
-      (e, c) => parseInt(e.style.left, 10) > c.cx && parseInt(e.style.top, 10) < c.cy,
+      (e, c) =>
+        parseInt(e.style.left, 10) > c.cx && parseInt(e.style.top, 10) < c.cy,
       box,
     ),
   );

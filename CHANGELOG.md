@@ -164,6 +164,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - `salam check` of a large file with many `switch` arms that run on into the next one no longer takes time that grows with arms times file size: the quick fix read the whole file again for every arm. Fixes #6211.
+- `salam check` and builds no longer slow down badly in a function with thousands of string locals or `defer` statements: the ownership checks walked the whole body again for every local. Fixes #6151.
 - `api`: the lists of an output struct that a handler returns are also freed when the field name has more than one word, and when the list is inside a struct one level down and the handler returns struct literals. Part of #5873.
 - Container growth through a callback that is handed on to another function, or that goes to a public, generic, `throw` or method function, is reported (E258): `run(fill, row)` where `run` gives `fill` and `row` to a function that calls `fill(row)` compiled before and left the outer container on freed storage. Part of #5391.
 - `--ssr` no longer reports "only works in the browser" for a browser call in a method, lambda or generic function that the server never calls.

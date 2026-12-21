@@ -18,6 +18,7 @@ const SU_ALIAS := 5
 const SU_CODE_DONE := 1073741823
 const SU_CODE_KIND := 1073741824
 const SU_CODE_PM := 1073741822
+const SU_CODE_DECL := 536870912
 
 const SU_AL_NONE := -1
 const SU_AL_GLOBAL := -2
@@ -453,13 +454,8 @@ func su_tail_ok(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, m: int): bool:
     end
     body := su_root(pm, m)
     mut decls := Vector {} as Vector<int>
-    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
-    mut cnt := 0
-    repeat decls.Len() in di:
-        if str.Equals(at.At(a, decls.Get(di)).name, name):
-            cnt++
-        end
-    end
+    su_decls_named(a, body, name, decls)
+    cnt := decls.Len()
     decls.Free()
     if cnt != 1 or at.At(a, p).is_mut:
         ret false
@@ -556,15 +552,9 @@ func su_asg_alias(a &: at.Ast, pm &: HashMap<int, int>, asg: int): int:
     end
     name := at.At(a, n.a).name
     mut decls := Vector {} as Vector<int>
-    su_collect_kind(a, su_root(pm, asg), at.AST_VAR_DECL, decls)
-    mut found := 0
-    mut decl := 0
-    repeat decls.Len() in i:
-        if str.Equals(at.At(a, decls.Get(i)).name, name):
-            found++
-            decl = decls.Get(i)
-        end
-    end
+    su_decls_named(a, su_root(pm, asg), name, decls)
+    found := decls.Len()
+    decl := found > 0 ? decls.Get(found - 1) : 0
     decls.Free()
     ret found == 1 and su_in_scope(a, pm, decl, asg) ? decl : 0
 end
@@ -575,15 +565,9 @@ func su_scope_within(a &: at.Ast, pm &: HashMap<int, int>, outer: int, inner: in
     end
     name := at.At(a, outer).name
     mut decls := Vector {} as Vector<int>
-    su_collect_kind(a, su_root(pm, outer), at.AST_VAR_DECL, decls)
-    mut found := 0
-    mut decl := 0
-    repeat decls.Len() in i:
-        if str.Equals(at.At(a, decls.Get(i)).name, name):
-            found++
-            decl = decls.Get(i)
-        end
-    end
+    su_decls_named(a, su_root(pm, outer), name, decls)
+    found := decls.Len()
+    decl := found > 0 ? decls.Get(found - 1) : 0
     decls.Free()
     ret found == 1 and not at.At(a, decl).is_mut and su_in_scope(a, pm, decl, inner)
 end
@@ -940,13 +924,8 @@ func su_classify_d(
     end
     body := su_root(pm, id)
     mut decls := Vector {} as Vector<int>
-    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
-    mut cnt := 0
-    repeat decls.Len() in i:
-        if str.Equals(at.At(a, decls.Get(i)).name, name):
-            cnt++
-        end
-    end
+    su_decls_named(a, body, name, decls)
+    cnt := decls.Len()
     decls.Free()
     if cnt != 1:
         ret SU_KEEP
@@ -1075,6 +1054,13 @@ func su_index_refs(a &: at.Ast, nid: int):
     mut codes := Vector {} as Vector<int>
     mut ids := Vector {} as Vector<int>
     su_walk_ids(a, nid, codes, ids)
+    su_pool_group(nid, 0, codes, ids)
+    g_su_idx.Put(su_key(nid, SU_CODE_DONE), 0)
+    codes.Free()
+    ids.Free()
+end
+
+func su_pool_group(nid: int, base: int, codes &: Vector<int>, ids &: Vector<int>):
     mut count := HashMap {} as HashMap<int, int>
     mut order := Vector {} as Vector<int>
     repeat codes.Len() in i:
@@ -1090,7 +1076,7 @@ func su_index_refs(a &: at.Ast, nid: int):
     repeat order.Len() in j:
         c := order.Get(j)
         start := g_su_pool.Len()
-        g_su_idx.Put(su_key(nid, c), start)
+        g_su_idx.Put(su_key(nid, base + c), start)
         g_su_pool.Push(count.Get(c))
         fill.Put(c, start + 1)
         repeat count.Get(c):
@@ -1103,12 +1089,9 @@ func su_index_refs(a &: at.Ast, nid: int):
         g_su_pool.Set(pos, ids.Get(k))
         fill.Put(c, pos + 1)
     end
-    g_su_idx.Put(su_key(nid, SU_CODE_DONE), 0)
     count.Free()
     fill.Free()
     order.Free()
-    codes.Free()
-    ids.Free()
 end
 
 func su_collect_refs(a &: at.Ast, nid: int, name: str, out &: Vector<int>):
@@ -1183,6 +1166,43 @@ func su_collect_kind(a &: at.Ast, nid: int, kind: int, out &: Vector<int>):
         out.Push(ids.Get(i))
     end
     ids.Free()
+end
+
+func su_index_decls(a &: at.Ast, nid: int):
+    mut ids := Vector {} as Vector<int>
+    su_collect_kind(a, nid, at.AST_VAR_DECL, ids)
+    mut codes := Vector {} as Vector<int>
+    repeat ids.Len() in i:
+        codes.Push(su_name_code(at.At(a, ids.Get(i)).name))
+    end
+    su_pool_group(nid, SU_CODE_DECL, codes, ids)
+    g_su_idx.Put(su_key(nid, SU_CODE_DECL), 0)
+    codes.Free()
+    ids.Free()
+end
+
+func su_decls_named(a &: at.Ast, nid: int, name: str, out &: Vector<int>):
+    if not g_su_on or nid == 0:
+        mut all := Vector {} as Vector<int>
+        su_collect_kind_walk(a, nid, at.AST_VAR_DECL, all)
+        repeat all.Len() in i:
+            if str.Equals(at.At(a, all.Get(i)).name, name):
+                out.Push(all.Get(i))
+            end
+        end
+        all.Free()
+        ret
+    end
+    if not g_su_idx.Has(su_key(nid, SU_CODE_DECL)):
+        su_index_decls(a, nid)
+    end
+    if not g_su_names.Has(name):
+        ret
+    end
+    key := su_key(nid, SU_CODE_DECL + g_su_names.Get(name))
+    if g_su_idx.Has(key):
+        su_pool_emit(g_su_idx.Get(key), out)
+    end
 end
 
 func su_cache_begin():
@@ -1437,17 +1457,10 @@ func su_local_fresh(
         ret false
     end
     mut decls := Vector {} as Vector<int>
-    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
-    mut found := 0
-    mut decl := 0
-    mut init := 0
-    repeat decls.Len() in i:
-        if str.Equals(at.At(a, decls.Get(i)).name, name):
-            found++
-            decl = decls.Get(i)
-            init = at.At(a, decl).a
-        end
-    end
+    su_decls_named(a, body, name, decls)
+    found := decls.Len()
+    decl := found > 0 ? decls.Get(found - 1) : 0
+    init := found > 0 ? at.At(a, decl).a : 0
     decls.Free()
     if found != 1 or not su_fresh_expr(s, a, pm, body, init, depth + 1):
         ret false
@@ -1493,15 +1506,9 @@ end
 
 func su_local_init(a &: at.Ast, body: int, name: str): int:
     mut decls := Vector {} as Vector<int>
-    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
-    mut found := 0
-    mut init := 0
-    repeat decls.Len() in i:
-        if str.Equals(at.At(a, decls.Get(i)).name, name):
-            found++
-            init = at.At(a, decls.Get(i)).a
-        end
-    end
+    su_decls_named(a, body, name, decls)
+    found := decls.Len()
+    init := found > 0 ? at.At(a, decls.Get(found - 1)).a : 0
     decls.Free()
     ret found == 1 ? init : 0
 end
@@ -1664,13 +1671,8 @@ func su_out_param(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, sl
     end
     name := pn.name
     mut decls := Vector {} as Vector<int>
-    su_collect_kind(a, body, at.AST_VAR_DECL, decls)
-    mut shadowed := false
-    repeat decls.Len() in i:
-        if str.Equals(at.At(a, decls.Get(i)).name, name):
-            shadowed = true
-        end
-    end
+    su_decls_named(a, body, name, decls)
+    shadowed := decls.Len() > 0
     decls.Free()
     if shadowed or not su_sets_first(a, body, name):
         ret false

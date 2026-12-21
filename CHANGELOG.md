@@ -163,6 +163,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Container growth through a callback that is handed on to another function, or that goes to a public, generic, `throw` or method function, is reported (E258): `run(fill, row)` where `run` gives `fill` and `row` to a function that calls `fill(row)` compiled before and left the outer container on freed storage. Part of #5391.
 - `--ssr` no longer reports "only works in the browser" for a browser call in a method, lambda or generic function that the server never calls.
 - A refused form leaves a `multiple` select as the page wrote it, instead of choosing only the first posted value and so looking as if the rest were kept. Part of #5936.
 - The HTTP server no longer drops a parked request body while its next bytes are already waiting to be read, and never blocks while sending the 408 for one. Part of #6115.

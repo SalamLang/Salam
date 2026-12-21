@@ -303,7 +303,7 @@ pub struct RedisStore:
         mut s := _redis_load(this.client, this.prefix, id)
         if s.id != "":
             s.last_seen = now
-            _redis_save(this.client, this.prefix, s)
+            _redis_refresh(this.client, this.prefix, s)
         end
         s.data.items.Free()
         sync.Unlock(this.lock)
@@ -359,10 +359,28 @@ func _redis_load(c: redis.Client, prefix: str, id: str): Session:
     ret s
 end
 
-func _redis_save(c: redis.Client, prefix: str, s: Session):
-    raw := conv.FormatInt(s.created_at) + "|" + conv.FormatInt(s.last_seen) + "|" + conv.FormatInt(
+func _redis_raw(s: Session): str:
+    ret conv.FormatInt(s.created_at) + "|" + conv.FormatInt(s.last_seen) + "|" + conv.FormatInt(
         s.max_age as i64
     ) + "|" + _encode_items(s.data.items)
+end
+
+func _redis_refresh(c: redis.Client, prefix: str, s: Session):
+    mut args := Vector {} as Vector<str>
+    args.Push("SET")
+    args.Push(prefix + s.id)
+    args.Push(_redis_raw(s))
+    if s.max_age > 0:
+        args.Push("EX")
+        args.Push(conv.FormatInt(s.max_age as i64))
+    end
+    args.Push("XX")
+    redis.FreeReply(redis.Command(c, args))
+    args.Free()
+end
+
+func _redis_save(c: redis.Client, prefix: str, s: Session):
+    raw := _redis_raw(s)
     if s.max_age > 0:
         redis.SetEx(c, prefix + s.id, raw, s.max_age)
     else:
@@ -636,11 +654,22 @@ pub func Save(s: Session): _active().Save(s) end
 
 @en "Destroy"
 @fa "نابودسازی"
-pub func Destroy(id: str): _active().Delete(id) end
+pub func Destroy(id: str):
+    st := _active()
+    sync.Lock(_rmw)
+    st.Delete(id)
+    sync.Unlock(_rmw)
+end
 
 @en "DestroyByValue"
 @fa "نابودسازی با مقدار"
-pub func DestroyByValue(key: str, value: str): int: ret _active().DeleteByValue(key, value) end
+pub func DestroyByValue(key: str, value: str): int:
+    st := _active()
+    sync.Lock(_rmw)
+    n := st.DeleteByValue(key, value)
+    sync.Unlock(_rmw)
+    ret n
+end
 
 @en "StoreValue"
 @fa "ذخیره مقدار"

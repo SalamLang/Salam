@@ -54,6 +54,100 @@ func idf_fill(a &: at.Ast, owner: int, iface: int, need_all: bool, skip: str):
     end
 end
 
+func idf_alias_method(a &: at.Ast, owner: int, iface_method: int): bool:
+    m := at.Get(a, iface_method)
+    al := at.Aliases(a, m.ext)
+    want := m.list.Len()
+    o := at.Get(a, owner)
+    repeat o.list.Len() in i:
+        om := at.Get(a, o.list.Get(i))
+        if om.kind != at.AST_FUNC_DEF or om.is_embedded or om.list.Len() != want:
+            continue
+        end
+        mut k := 1
+        until k < al.Len():
+            if su_ident_eq(al.Get(k), om.name):
+                ret true
+            end
+            k += 2
+        end
+    end
+    ret false
+end
+
+func idf_adopt(a &: at.Ast, owner: int, iface: int, need_all: bool):
+    iv := at.Get(a, iface)
+    mut aliased := 0
+    repeat iv.list.Len() in i:
+        mid := iv.list.Get(i)
+        m := at.Get(a, mid)
+        if m.kind != at.AST_FUNC_DEF or idf_has_method(a, owner, m.name):
+            continue
+        end
+        if idf_alias_method(a, owner, mid):
+            aliased++
+        else m.a == 0 and need_all:
+            ret
+        end
+    end
+    if aliased == 0:
+        ret
+    end
+    repeat iv.list.Len() in j:
+        mid2 := iv.list.Get(j)
+        m2 := at.Get(a, mid2)
+        if m2.kind == at.AST_FUNC_DEF and not idf_has_method(a, owner, m2.name) and
+            idf_alias_method(a, owner, mid2):
+            embed_adopt_alias(a, owner, mid2)
+        end
+    end
+end
+
+func idf_imported(s &: Sema, ifaces &: Vector<int>):
+    top := scope_at(s, s.global)
+    repeat top.symbols.Len() in i:
+        pk := sym_at(s, top.symbols.Get(i))
+        if pk.kind != SYM_PACKAGE or pk.members == 0:
+            continue
+        end
+        inner := scope_at(s, pk.members)
+        repeat inner.symbols.Len() in j:
+            m := sym_at(s, inner.symbols.Get(j))
+            if m.kind == SYM_INTERFACE and m.is_pub and m.decl != 0:
+                ifaces.Push(m.decl)
+            end
+        end
+    end
+end
+
+func sema_iface_adopt(s &: Sema, a &: at.Ast, program: int):
+    mut ifaces := Vector {} as Vector<int>
+    defer ifaces.Free()
+    idf_imported(s, ifaces)
+    repeat at.ChildCount(a, program) in i:
+        did := at.Child(a, program, i)
+        d := at.Get(a, did)
+        if d.kind == at.AST_INTERFACE_DEF:
+            ifaces.Push(did)
+        end
+    end
+    repeat at.ChildCount(a, program) in k:
+        did2 := at.Child(a, program, k)
+        d2 := at.Get(a, did2)
+        if d2.kind == at.AST_STRUCT_DEF and not d2.synthetic:
+            repeat ifaces.Len() in f:
+                idf_adopt(a, did2, ifaces.Get(f), true)
+            end
+        else d2.kind == at.AST_IMPL_DEF:
+            repeat ifaces.Len() in f2:
+                if str.Equals(at.Get(a, ifaces.Get(f2)).name, d2.name):
+                    idf_adopt(a, did2, ifaces.Get(f2), false)
+                end
+            end
+        end
+    end
+end
+
 func sema_iface_defaults(s &: Sema, a &: at.Ast, program: int):
     mut ifaces := Vector {} as Vector<int>
     defer ifaces.Free()

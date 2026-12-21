@@ -150,6 +150,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The head test now checks `lang` and `dir` on `<html>` in a browser across client navigation: from the site language to a route in `nl` and to one in a second language (`fa` with `rtl`, and `en` with `ltr` in the Persian twin), back and forward in history, and on a direct visit. Fixes #5938.
 - A local named like an imported package (`math := math.Sqrt(root)`) no longer breaks the C backend: the call in its own initializer is resolved against the package, not the new local, so the build does not fail with an undefined `_Salam_g_S__3cnull_3e_...` symbol. The same holds for a `const` declaration.
 - The archived books list their contributors: the English intro book includes its existing contributors chapter, and the Persian intro book has a new one whose table of commit counts comes from `books/gen-contributors-fa.sh` (names and counts only, bots left out).
 - Growing a `Vector` row through a callback parameter is now reported when the row is passed as a temporary: `run(fill, grid.Get(0))`, where `run` only calls its callback and every lambda it can get only reads or grows the row, is E258 like `fill(grid.Get(0))` already was. Before, the program compiled and `--asan` reported a use after free when `grid` was read again. `tests/en/errors/own_default_grow_param_callback_temp` and its Persian twin. Part of #5391.

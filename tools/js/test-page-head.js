@@ -26,6 +26,10 @@ const words = {
     note: "note ",
     noteTitle: "Note ",
     missing: "missing words",
+    siteLang: "en",
+    siteDir: "ltr",
+    otherLang: "fa",
+    otherDir: "rtl",
   },
   fa: {
     site: "واژه‌های سایت",
@@ -39,6 +43,10 @@ const words = {
     note: "یادداشت ",
     noteTitle: "یادداشت ",
     missing: "واژه‌های گمشده",
+    siteLang: "fa",
+    siteDir: "rtl",
+    otherLang: "en",
+    otherDir: "ltr",
   },
 }[lang];
 
@@ -179,6 +187,47 @@ const lost = {
     }
   };
 
+  const dirs = async (name, lang, dir) => {
+    const want = lang + " " + dir;
+    const stop = Date.now() + 4000;
+    for (;;) {
+      const got = await page.evaluate(
+        () =>
+          document.documentElement.getAttribute("lang") +
+          " " +
+          document.documentElement.getAttribute("dir"),
+      );
+      if (got === want || Date.now() > stop) {
+        check(name, got === want, got);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  };
+
+  await page.goto(origin + "/");
+  await has("the home page has its settings", home);
+  await dirs("the home page has the site language", words.siteLang, words.siteDir);
+  await page.evaluate(() => {
+    window.__lang = 1;
+  });
+  await page.click("#to-dutch");
+  await dirs("navigation to a nl route sets lang and dir", "nl", "ltr");
+  await page.click("#to-other-lang");
+  await dirs("navigation to a second language sets lang and dir", words.otherLang, words.otherDir);
+  await page.goBack();
+  await dirs("back restores the nl lang and dir", "nl", "ltr");
+  await page.goBack();
+  await dirs("back restores the site lang and dir", words.siteLang, words.siteDir);
+  await page.click("#to-other-lang");
+  await page.click("#to-home");
+  await dirs("home gets the site lang and dir again", words.siteLang, words.siteDir);
+  check(
+    "language navigation never reloaded the document",
+    await page.evaluate(() => window.__lang === 1),
+  );
+  await page.goto(origin + "/" + (lang === "fa" ? "english" : "persian") + "/");
+  await dirs("a direct visit has its own lang and dir", words.otherLang, words.otherDir);
   await page.goto(origin + "/");
   await has("the home page has its settings", home);
   await page.evaluate(() => {

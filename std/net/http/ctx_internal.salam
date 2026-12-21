@@ -101,6 +101,13 @@ mut _srv_free := Vector {} as Vector<int>
 
 mut _srv_mu := sync.NewMutex()
 
+struct _BodyRead:
+    pub need: int = 0
+    pub cap: int = 0
+    pub from: int = 0
+    pub since: i64 = 0
+end
+
 struct _KV:
     pub k: str = ""
     pub v: str = ""
@@ -1134,7 +1141,9 @@ func _spool_read(
     if first > cl: first = cl end
     mut ok := true
     if first > 0:
-        ok = fwrite(((buf as void *) as i64 + head_len) as void *, 1 as u64, first as u64, f) == (first as u64)
+        ok = fwrite(
+            ((buf as void *) as i64 + head_len) as void *, 1 as u64, first as u64, f
+        ) == (first as u64)
     end
     mut written := first
     t0 := sync.NowMs()
@@ -1172,6 +1181,63 @@ func _spool_read(
     ret head
 end
 
+// Reads the rest of an in-memory body. pending holds pending_len bytes of the
+// request in a buffer of body.cap + 1 bytes. A nonblock caller gets it back
+// with parked set when there is nothing to read yet.
+func _read_body(
+    fd: i64,
+    scratch: void *,
+    pending &: str,
+    pending_len &: int,
+    req_len &: int,
+    owned &: bool,
+    oversize &: int,
+    nonblock: bool,
+    parked &: bool,
+    body &: _BodyRead
+): str:
+    need := body.need
+    mut full := pending as void *
+    mut blen := pending_len
+    pending = ""
+    pending_len = 0
+    until blen < need:
+        if nonblock and not _ev_readable(fd, scratch) and _ev_room(body.cap):
+            (full as i8 *)[blen] = 0 as i8
+            pending = full as str
+            pending_len = blen
+            parked = true
+            ret ""
+        end
+        if _slow_reader(body.since, blen - body.from):
+            mem.Free(full)
+            body.need = 0
+            oversize = 408
+            ret ""
+        end
+        if blen >= body.cap:
+            mut cap := need
+            if nonblock and blen < need / 2:
+                cap = blen * 2
+                if cap < _RD_CHUNK: cap = _RD_CHUNK end
+                if cap > need: cap = need end
+            end
+            full = mem.Reallocate(full, (cap + 1) as u64)
+            body.cap = cap
+        end
+        mut want := body.cap - blen
+        if want > _RD_CHUNK: want = _RD_CHUNK end
+        got := _io_recv(fd, (full as i64 + blen) as void *, want)
+        if got <= 0: break end
+        blen += got
+    end
+    (full as i8 *)[blen] = 0 as i8
+    body.need = 0
+    owned = true
+    req_len = blen
+    ret full as str
+end
+
 // Reads one request. Lengths are tracked explicitly (req_len, pending_len)
 // so bodies may carry NUL bytes; header scanning stops before the body.
 func _read_request(
@@ -1184,11 +1250,17 @@ func _read_request(
     oversize &: int,
     spool &: str,
     nonblock: bool,
-    parked &: bool
+    parked &: bool,
+    body &: _BodyRead
 ): str:
     owned = false
     req_len = 0
     parked = false
+    if body.need > 0:
+        ret _read_body(
+            fd, scratch, pending, pending_len, req_len, owned, oversize, nonblock, parked, body
+        )
+    end
     if pending_len == 0:
         got := _io_recv(fd, scratch, _RD_CHUNK)
         if got <= 0: ret "" end
@@ -1293,35 +1365,32 @@ func _read_request(
             owned = true
             if blen < head_len + (cl as int): _send_continue(fd, buf, head_len) end
             ret _spool_read(
-                fd, scratch, buf, blen, head_len, cl as int, pending, pending_len, req_len, spool,
+                fd,
+                scratch,
+                buf,
+                blen,
+                head_len,
+                cl as int,
+                pending,
+                pending_len,
+                req_len,
+                spool,
                 oversize
             )
         end
         need = head_len + (cl as int)
         if blen < need:
             _send_continue(fd, buf, head_len)
-            full := mem.Allocate((need + 1) as u64)
-            mem.Copy(full, buf as void *, blen as u64)
-            mem.Free(buf as void *)
-            body_from := blen
-            tb := sync.NowMs()
-            until blen < need:
-                if _slow_reader(tb, blen - body_from):
-                    mem.Free(full)
-                    oversize = 408
-                    ret ""
-                end
-                mut want := need - blen
-                if want > _RD_CHUNK: want = _RD_CHUNK end
-                got := _io_recv(fd, (full as i64 + blen) as void *, want)
-                if got <= 0: break end
-                blen += got
-            end
-            fp := full as i8 *
-            fp[blen] = 0 as i8
-            buf = full as str
+            body.need = need
+            body.cap = blen
+            body.from = blen
+            body.since = sync.NowMs()
+            pending = buf
+            pending_len = blen
+            ret _read_body(
+                fd, scratch, pending, pending_len, req_len, owned, oversize, nonblock, parked, body
+            )
         end
-        if blen < need: need = blen end
     end
     owned = true
     req_len = need
@@ -1666,9 +1735,15 @@ func _route_request(
     if _rc(ctx).bad_version != 0:
         if fd >= 0:
             if _rc(ctx).bad_version == 505:
-                _net_send_all(fd, "HTTP/1.1 505 HTTP Version Not Supported\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                _net_send_all(
+                    fd,
+                    "HTTP/1.1 505 HTTP Version Not Supported\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
             else:
-                _net_send_all(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                _net_send_all(
+                    fd,
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
             end
         end
         keep = false
@@ -1790,14 +1865,15 @@ func _conn_step(
     pending_len &: int,
     served &: int,
     nonblock: bool,
-    parked &: bool
+    parked &: bool,
+    body &: _BodyRead
 ): bool:
     mut owned := false
     mut oversize := 0
     mut req_len := 0
     mut spool := ""
     req := _read_request(
-        fd, scratch, pending, pending_len, req_len, owned, oversize, spool, nonblock, parked
+        fd, scratch, pending, pending_len, req_len, owned, oversize, spool, nonblock, parked, body
     )
     if parked: ret true end
     if oversize == 431:
@@ -1808,11 +1884,15 @@ func _conn_step(
         ret false
     end
     if oversize == 408:
-        _net_send_all(fd, "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        _net_send_all(
+            fd, "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
         ret false
     end
     if oversize == 400:
-        _net_send_all(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        _net_send_all(
+            fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
         ret false
     end
     if oversize != 0:
@@ -1850,7 +1930,8 @@ func _web_conn_handler(packed: i64):
     mut pending_len := 0
     mut served := 0
     mut parked := false
-    until _conn_step(slot, fd, ctx, scratch, pending, pending_len, served, false, parked):
+    mut body := _BodyRead {}
+    until _conn_step(slot, fd, ctx, scratch, pending, pending_len, served, false, parked, body):
         continue
     end
     if pending_len > 0: mem.Free(pending as void *) end

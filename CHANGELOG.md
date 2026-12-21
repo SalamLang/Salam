@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `tls.VerifySignature` checks RSA and ECDSA signatures with a public key or certificate, `tls.VerifyChainPEM` checks a certificate chain against roots you choose without a hostname, and `tls.CertExtensionPEM` reads a certificate extension, for attestation and signed challenges on a server. Part of #5690.
 - `device.system` on Linux also reports the lid, the screen lock and user switches, memory pressure, the network coming and going, and changes of the system language, time zone and clock. Part of #5693.
 - `device.system` works in Android apps: power, heat, displays, screen lock, memory pressure, network, language, time zone and clock. Not tried on a phone. Part of #5693.
 - Native pages have an accessibility tree (roles, names, values, states and focus) that `ui.AccessDump()` prints, and Android apps give it to TalkBack with touch exploration, click, text entry and slider steps. Not tried with a screen reader on a phone yet. Part of #5668.

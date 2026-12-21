@@ -1324,6 +1324,8 @@ if want tools; then
     add_job script "tools/fa/project-check" "tools/bash/test-project-check.sh" "fa" "tests/fa/tools/project_check.out"
     add_job script "tools/en/diag-hints" "tools/bash/test-diag-hints.sh" "en" "tests/en/tools/diag_hints.out"
     add_job script "tools/fa/diag-hints" "tools/bash/test-diag-hints.sh" "fa" "tests/fa/tools/diag_hints.out"
+    add_job script "tools/en/many-locals" "tools/bash/test-many-locals.sh" "en" "tests/en/tools/many_locals.out"
+    add_job script "tools/fa/many-locals" "tools/bash/test-many-locals.sh" "fa" "tests/fa/tools/many_locals.out"
     add_job script "tools/en/generator-error" "tools/bash/test-generator-error.sh" "en" "tests/en/tools/generator_error.out"
     add_job script "tools/en/generate-authors" "tools/bash/test-generate-authors.sh" "en" "tests/en/tools/generate_authors.out"
     add_job script "tools/en/js-std-lints" "tools/bash/test-js-std-lints.sh" "en" "tests/en/tools/js_std_lints.out"
@@ -1375,9 +1377,6 @@ if want tools; then
         esac
     fi
     add_job script "ssr/en/workers" "tools/bash/test-ssr-workers.sh" "en" "tests/en/ssr/workers.out"
-    for lang in $LANGS; do
-        add_job script "ssr/$lang/browser-only" "tools/bash/test-ssr-browser-only.sh" "$lang" "tests/$lang/ssr/browser_only.out"
-    done
     if command -v python3 >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
         add_job script "tools/en/installer-mirror" "tools/bash/test-installer-mirror.sh" "en" "tests/en/tools/installer_mirror.out"
         if [ "$(uname -s 2>/dev/null)" = Linux ]; then
@@ -1390,6 +1389,12 @@ if want crash && [ "$(uname -s 2>/dev/null)" = Linux ] && command -v python3 >/d
     case "$(uname -m 2>/dev/null)" in
     x86_64 | aarch64) add_job script "crash/en/flow" "tools/bash/test-crash-flush.sh" "en" "tests/en/crash/flow.out" ;;
     esac
+fi
+
+if want ssr; then
+    for lang in $LANGS; do
+        add_job script "ssr/$lang/browser-only" "tools/bash/test-ssr-browser-only.sh" "$lang" "tests/$lang/ssr/browser_only.out"
+    done
 fi
 
 if want ssr && command -v curl >/dev/null 2>&1; then

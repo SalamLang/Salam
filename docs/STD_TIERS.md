@@ -39,7 +39,7 @@ token handling, an authenticated or encrypted protocol, or request signing:
 `crypto`, `tls`, `ssl`, `ssh`, `sshd`, `sftpd`, `jwt`, `webpush`, `aws`,
 `os.secret`, and in `net` the packages `utls`, `reality`, `vless`, `vmess`,
 `trojan`, `shadowsocks`, `tunnel`, `transport`, `vpn`, `socks`, `tun`,
-`udprelay`, `doh`, `censor`, `webauthn`, `webrtc` and `httpproxy`. These stay experimental until a
+`udprelay`, `doh`, `censor`, `webauthn`, `iap`, `webrtc` and `httpproxy`. These stay experimental until a
 review is recorded, whatever their test count.
 
 The counts are of test programs, not of test cases, and only count programs
@@ -167,6 +167,7 @@ interface.
 | `net.http2`         | stable       | 6 test programs, page, in the tree since 2026-08-10                           |
 | `net.httpd`         | experimental | added 2026-10-29                                                              |
 | `net.httpproxy`     | experimental | security-sensitive, not reviewed; added 2026-11-09                            |
+| `net.iap`           | experimental | security-sensitive, not reviewed; added 2026-12-21                            |
 | `net.metrics`       | experimental | added 2026-12-21                                                              |
 | `net.mime`          | stable       | 5 test programs, page, in the tree since 2026-08-06                           |
 | `net.nats`          | experimental | added 2026-11-04                                                              |

@@ -165,6 +165,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `db.postgres` with a statement cache: a stale statement found inside a failed transaction is now released after the rollback. Before, the `DEALLOCATE` was refused and the statement stayed on the server until the connection closed. (#6252)
 - `db.Pool`: `db.Conn`, `db.Size`, `db.Idle` and `db.InUse` read the pool under its lock, so a thread can no longer read a freed list while another one adds a connection. They take the pool by reference. (#6198)
 - Sessions: `session.Save` and `Commit` no longer bring back a session that was destroyed after the request loaded it. The `Store` interface has a new method `Update(s): bool`, which changes a session only while it exists; `Save` creates one. A store you wrote yourself must add it, and `Session` has a `stored` field that says which of the two `session.Save` uses. (#6209)
 - `gui.webview` programs pass `salam check` for FreeBSD, OpenBSD, NetBSD and WASI targets instead of failing with a list of undefined functions. There is no window backend on these platforms: `webview.Create` reports that in `webview.LastError()` at run time. Part of #6119.

@@ -169,6 +169,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `web.browser` frees the request headers it builds after a call on native platforms, and `salam check` of `net.ssr` and `web.browser` no longer reports those containers.
 - A temporary row such as `grid.Get(0)` passed with a callback that grows it, to a function that hands both on (or to a public, generic, `throw` or method function), is E258. Before it compiled and read freed memory. Part of #5391.
 - Passing a lambda or other Salam function value to a `func` parameter of an `extern` C function is now a compile error instead of a crash; declare the parameter `void*` and pass `&name` (#6260).
 - SSR: a form with a literal action under a nested path (`action = "/fa/contact"`) reaches the server func named by the last segment instead of answering 404. Router routes that answer POST keep priority (#6248).

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- New package `geocode`: addresses to coordinates and back with a Nominatim compatible server (`Search`, `Reverse`, and the URL and answer functions for web builds).
 - Native windows and pages can ignore a palm while a pen is in use: `window.SetPalmRejection(true, ms)` drops finger events while the pen touches or hovers and for `ms` milliseconds after it.
 - `device.sensor` reads the sensors of Linux laptops and boards (accelerometer, gyroscope, magnetometer, pressure and light from the kernel iio devices), and has `Update()` for terminal programs.
 - `device.system` works in web builds: mains or battery from the Battery Status API, the thermal state from the Compute Pressure API and the screen size, where the browser has them.
@@ -26,7 +27,6 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - `device.cast` (`دستگاه.پخش`): find DLNA/UPnP TVs and speakers on the local
   network and play, pause, seek and set the volume. (Part of #5694)
-
 - Installable web apps (`pwa = true`) show push messages: the service worker displays them and opens the app on a click, `web.pwa` has `Subscribe` and `Unsubscribe`, and `webpush.SubscriptionFrom` reads the subscription on the server. `maskable_icon` in `[web]` adds a maskable icon to the manifest. Part of #5679.
 - `net.webrtc.peer` connects WebRTC data channels over UDP: create an offer or answer, pass it to the other side and send text and bytes. With Chromium on the same machine it works in both directions, as offerer and as answerer. No audio, video or TURN yet. Part of #5653.
 - `web.passkey` can suggest passkeys in the name field of a sign-in form: give the field `autocomplete = "username webauthn"` and call `SuggestSignIn`; `HasSuggestions` says whether the browser can. Checked in headless Chromium with a virtual authenticator. Part of #5683.

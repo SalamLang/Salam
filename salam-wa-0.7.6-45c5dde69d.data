@@ -487546,6 +487546,7 @@ import filepath
 import os
 import io
 import env
+import crypto
 import time
 import conv
 import net.router
@@ -488263,6 +488264,7 @@ if workers < 1: workers = 1 end
 if workers > 64: workers = 64 end
 end
 ssr.PrimeSecret()
+if workers > 1: _pg_share_purges() end
 port := http.RunBackgroundWorkers(s, workers)
 if port <= 0:
 io.EPrintln("salam server: cannot listen on " + host + ":" + str.FromInt(want as i64))
@@ -488275,6 +488277,19 @@ end
 until true:
 time.Sleep(60000)
 end
+end
+func _pg_share_purges():
+if env.Has("SALAM_SSR_PURGE_LOG"): ret end
+dir := os.TempDir()
+rnd := crypto.RandomHex(8)
+path := filepath.Join(dir, "salam-purge-" + rnd)
+fs.WriteText(path, "")
+if fs.Chmod(path, 384) == 0:
+_ := env.Set("SALAM_SSR_PURGE_LOG", path)
+end
+mem.Free(rnd as void*)
+mem.Free(path as void*)
+mem.Free(dir as void*)
 end
 func _pg_ns_load(dir: str):
 list := filepath.Join(dir, _NOSCRIPT_FILE)
@@ -504352,6 +504367,9 @@ mut _gz_data := Vector {} as Vector<i64>
 mut _gz_len := Vector {} as Vector<int>
 mut _gz_bytes := 0
 mut _pc_mu := sync.NewMutex()
+mut _pc_log := ""
+mut _pc_log_read := false
+mut _pc_log_seen := 0
 mut _pc_pat := Vector {} as Vector<str>
 mut _pc_ttl := Vector {} as Vector<int>
 mut _pc_stale := Vector {} as Vector<int>
@@ -505354,9 +505372,79 @@ http.SetStatus(c, status)
 http.Html(c, body)
 end
 end
+func _pc_drop_prefix(prefix: str): int:
+mut n := 0
+_pc_spoil(prefix)
+mut i := 0
+until i < _pc_key.Len():
+if str.StartsWith(_pc_key.Get(i), prefix):
+_pc_drop(i)
+n++
+else:
+i++
+end
+end
+ret n
+end
+func _pc_drop_tag(tag: str): int:
+mut n := 0
+_pc_spoil_tag(tag)
+mut i := 0
+until i < _pc_key.Len():
+if _pc_has_tag(_pc_tags.Get(i), tag):
+_pc_drop(i)
+n++
+else:
+i++
+end
+end
+ret n
+end
+func _pc_log_path(): str:
+if not _pc_log_read:
+_pc_log = env.Get("SALAM_SSR_PURGE_LOG")
+_pc_log_read = true
+end
+ret _pc_log
+end
+func _pc_catch_up():
+path := _pc_log_path()
+if path.Len() == 0 or fs.Size(path) <= (_pc_log_seen as i64): ret end
+text := fs.ReadText(path)
+mut start := _pc_log_seen
+mut i := start
+n := text.Len()
+until i < n:
+if text[i] == '\n':
+line := text.Substr(start, i - start)
+if str.StartsWith(line, "p ") or str.StartsWith(line, "t "):
+what := line.Substr(2, line.Len() - 2)
+if str.StartsWith(line, "p "):
+_ := _pc_drop_prefix(what)
+else:
+_ := _pc_drop_tag(what)
+end
+_free(what)
+end
+_free(line)
+start = i + 1
+end
+i++
+end
+_pc_log_seen = start
+_free(text)
+end
+func _pc_tell(kind: str, what: str):
+path := _pc_log_path()
+if path.Len() == 0 or what.Find("\n") >= 0: ret end
+line := _cat3(kind, what, "\n")
+_ := fs.Append(path, line)
+_free(line)
+end
 func _pc_serve(c: i64, key: str, stale_ok: bool, swr &: bool): bool:
 now := sync.NowMs()
 sync.Lock(_pc_mu)
+_pc_catch_up()
 i := _pc_find(key)
 if i < 0:
 sync.Unlock(_pc_mu)
@@ -505475,6 +505563,7 @@ end
 func _pc_store(c: i64, key: str, body: str, etag: str, ttl: int, stale: int, tags: str): bool:
 now := sync.NowMs()
 sync.Lock(_pc_mu)
+_pc_catch_up()
 mut purged := false
 mut k := 0
 until k < _pc_cap_h.Len():
@@ -507427,18 +507516,10 @@ end
 @en "CachePurge"
 @fa "پاکسازی حافظه نهان"
 pub func CachePurge(prefix: str): int:
-mut n := 0
 sync.Lock(_pc_mu)
-_pc_spoil(prefix)
-mut i := 0
-until i < _pc_key.Len():
-if str.StartsWith(_pc_key.Get(i), prefix):
-_pc_drop(i)
-n++
-else:
-i++
-end
-end
+_pc_catch_up()
+n := _pc_drop_prefix(prefix)
+_pc_tell("p ", prefix)
 sync.Unlock(_pc_mu)
 ret n
 end
@@ -507467,38 +507548,23 @@ end
 @en "CachePurgeTag"
 @fa "پاکسازی حافظه نهان با برچسب"
 pub func CachePurgeTag(tag: str): int:
-mut n := 0
 sync.Lock(_pc_mu)
-_pc_spoil_tag(tag)
-mut i := 0
-until i < _pc_key.Len():
-if _pc_has_tag(_pc_tags.Get(i), tag):
-_pc_drop(i)
-n++
-else:
-i++
-end
-end
+_pc_catch_up()
+n := _pc_drop_tag(tag)
+_pc_tell("t ", tag)
 sync.Unlock(_pc_mu)
 ret n
 end
 @en "CacheClear"
 @fa "پاکسازی کل حافظه نهان"
 pub func CacheClear(): int:
-mut n := 0
-sync.Lock(_pc_mu)
-_pc_spoil("")
-until _pc_key.Len() > 0:
-_pc_drop(_pc_key.Len() - 1)
-n++
-end
-sync.Unlock(_pc_mu)
-ret n
+ret CachePurge("")
 end
 @en "CacheCount"
 @fa "شمار حافظه نهان"
 pub func CacheCount(): int:
 sync.Lock(_pc_mu)
+_pc_catch_up()
 n := _pc_key.Len()
 sync.Unlock(_pc_mu)
 ret n

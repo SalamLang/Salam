@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A route component can give its own `sitemap.xml` date with `og updated time = "2026-11-05"` (Persian `زمان به روزرسانی اوپن گراف`). It writes the `og:updated_time` meta tag and wins over `sitemap_lastmod`; a value that is not a date gives a warning. Part of #5939.
 - A program can read the feature names of its build: `SALAM_FEATURES` (the ones that are on) and `SALAM_KNOWN_FEATURES` (all of `[features]`). `salam check --all-profiles` checks the project once for every `[profile.NAME]`. Part of #5876.
 - Page server render cache: pages can carry tags (`tags:` in `public/_cache`, or `ssr.CacheTag(name)` while rendering) and `ssr.CachePurgeTag(name)` or the purge route with `?tag=` drops them. With `stale: n`, an expired page is now sent at once and rendered again in the background. Part of #5874.
 - `api`: a call reads a valid W3C `traceparent` header (or, with `request_id` on, starts a new trace), logs the trace id as `trace` in the access log, and `Request.TraceParent()` gives the header to send on a call to another service (same trace, new span id); `Request.TraceId()` gives the id. Part of #5875.

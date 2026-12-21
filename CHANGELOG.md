@@ -239,6 +239,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The playground Share button now puts the link in the address bar as well as on the clipboard, and drops it again when you edit the code. Longer programs are shared compressed (`#z=`, a small LZ coding of the text, about 60% shorter for repetitive code); older `#code=` links still open. Part of #1257.
 - In `salam cli`, the Up key brings back the whole block that was typed at that step (a `func` with its body and `end`), not only its first line. Enter runs the recalled block again; Backspace and typing edit its end.
 - An API handler that puts one local list into two fields of the output struct (`Report { rows = rows, again = rows }`) now has that list freed once after the answer, where it stayed in memory before. The wrapper frees a list field only when no later list field holds the same buffer. A local named in two different structs, a method called on the output local and a nested struct local used more than once keep today's behaviour. Part of #5873.
 - `websocket.Register` kept the room name it was given as the key of the hub, so a name taken from the request (`http.Query`, `http.Param`) was freed memory once the request ended and the room could not be found again. The hub now keeps its own copy of the name. Fixes #6378.

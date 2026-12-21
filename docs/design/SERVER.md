@@ -257,8 +257,18 @@ for `/_salam/fn/<Name>` and `form` for `/_salam/form/<Name>`; a method outside t
 as `other`, so a client cannot grow the label set. Server code can register its own counters, gauges and
 histograms with `net.metrics` and they appear in the same answer. `SALAM_SSR_METRICS_TOKEN` makes the path
 need `Authorization: Bearer <token>`; without it the path is open, so keep it off a public listener (block it
-in the reverse proxy). Metrics are off unless the variable is set. Trace context (`traceparent`) is not
-read or sent yet.
+in the reverse proxy). Metrics are off unless the variable is set. The same answer carries the process numbers
+of `metrics.UpdateProcess()` (uptime, start time, resident memory, threads).
+
+### Access log and trace context
+
+`SALAM_SSR_ACCESS_LOG=1` makes the generated server write one `log` line per request it counts: method, path
+(control bytes replaced), kind, status and time in milliseconds. When the request carries a valid W3C
+`traceparent` header the line also has its trace id as `trace`. An outgoing call does not send the header by
+itself. A server function passes it on explicitly:
+`client.SetTraceParent(ssr.Header(ssr.Request(), "traceparent"))`. `SetTraceParent` copies the value, returns
+false for a value that is not a `traceparent` (the header is then left out) and removes the header for `""`.
+The header stays on the client until it is changed, so use one client per request, not a shared one.
 
 ## Generated server
 

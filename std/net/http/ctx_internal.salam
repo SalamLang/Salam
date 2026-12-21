@@ -106,6 +106,9 @@ struct _BodyRead:
     pub cap: int = 0
     pub from: int = 0
     pub since: i64 = 0
+    pub file: void * = null
+    pub path: str = ""
+    pub done: int = 0
 end
 
 struct _KV:
@@ -1127,7 +1130,10 @@ func _spool_read(
     pending_len &: int,
     req_len &: int,
     spool &: str,
-    oversize &: int
+    oversize &: int,
+    nonblock: bool,
+    parked &: bool,
+    body &: _BodyRead
 ): str:
     path := _spool_name()
     f := _spool_create(path)
@@ -1139,16 +1145,80 @@ func _spool_read(
     have := blen - head_len
     mut first := have
     if first > cl: first = cl end
-    mut ok := true
     if first > 0:
-        ok = fwrite(
+        if fwrite(
             ((buf as void *) as i64 + head_len) as void *, 1 as u64, first as u64, f
-        ) == (first as u64)
+        ) != (first as u64):
+            _spool_drop(f, path)
+            mem.Free(buf as void *)
+            ret ""
+        end
     end
-    mut written := first
-    t0 := sync.NowMs()
+    head := _bytes_slice(buf, 0, head_len)
+    if have >= cl:
+        if have > cl:
+            pending = _bytes_slice(buf, head_len + cl, have - cl)
+            pending_len = have - cl
+        end
+        mem.Free(buf as void *)
+        if fclose(f) != 0:
+            remove(path)
+            mem.Free(path as void *)
+            mem.Free(head as void *)
+            ret ""
+        end
+        req_len = head_len
+        spool = path
+        ret head
+    end
+    mem.Free(buf as void *)
+    body.need = cl
+    body.cap = 0
+    body.file = f
+    body.path = path
+    body.done = first
+    body.from = first
+    body.since = sync.NowMs()
+    pending = head
+    pending_len = head_len
+    ret _spool_rest(
+        fd, scratch, pending, pending_len, req_len, spool, oversize, nonblock, parked, body
+    )
+end
+
+func _spool_drop(f: void *, path: str):
+    _closed := fclose(f)
+    remove(path)
+    mem.Free(path as void *)
+end
+
+// Writes the rest of a spooled body to its file; pending holds the head. A
+// nonblock caller keeps it there, with parked set, when there is nothing to
+// read yet.
+func _spool_rest(
+    fd: i64,
+    scratch: void *,
+    pending &: str,
+    pending_len &: int,
+    req_len &: int,
+    spool &: str,
+    oversize &: int,
+    nonblock: bool,
+    parked &: bool,
+    body &: _BodyRead
+): str:
+    cl := body.need
+    f := body.file
+    path := body.path
+    mut written := body.done
+    mut ok := true
     until written < cl and ok:
-        if _slow_reader(t0, written - first):
+        if nonblock and not _ev_readable(fd, scratch):
+            body.done = written
+            parked = true
+            ret ""
+        end
+        if _slow_reader(body.since, written - body.from):
             oversize = 408
             ok = false
             break
@@ -1163,22 +1233,23 @@ func _spool_read(
             written += got
         end
     end
+    head := pending as void *
+    head_len := pending_len
+    pending = ""
+    pending_len = 0
+    body.need = 0
+    body.file = null
+    body.path = ""
     closed := fclose(f)
     if not ok or closed != 0:
         remove(path)
         mem.Free(path as void *)
-        mem.Free(buf as void *)
+        mem.Free(head)
         ret ""
     end
-    if have > cl:
-        pending = _bytes_slice(buf, head_len + cl, have - cl)
-        pending_len = have - cl
-    end
-    head := _bytes_slice(buf, 0, head_len)
-    mem.Free(buf as void *)
     req_len = head_len
     spool = path
-    ret head
+    ret head as str
 end
 
 // Reads the rest of an in-memory body. pending holds pending_len bytes of the
@@ -1256,6 +1327,12 @@ func _read_request(
     owned = false
     req_len = 0
     parked = false
+    if body.file != null:
+        owned = true
+        ret _spool_rest(
+            fd, scratch, pending, pending_len, req_len, spool, oversize, nonblock, parked, body
+        )
+    end
     if body.need > 0:
         ret _read_body(
             fd, scratch, pending, pending_len, req_len, owned, oversize, nonblock, parked, body
@@ -1375,7 +1452,10 @@ func _read_request(
                 pending_len,
                 req_len,
                 spool,
-                oversize
+                oversize,
+                nonblock,
+                parked,
+                body
             )
         end
         need = head_len + (cl as int)

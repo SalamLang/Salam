@@ -84,4 +84,23 @@ done
     failed=1
 }
 [ "$failed" = 0 ] && echo "app-tool-check: ok"
+plug=$WORK/plug
+mkdir -p "$plug/app" "$plug/dep/android/java/ir/test/dep"
+cp "$WORK/app/main.salam" "$plug/app/main.salam"
+printf '[dependencies]\n"example.com/t/dep" = { path = "../dep" }\n' >"$plug/app/salam.toml"
+printf '[package]\nname = "my-dep"\n[plugin.android]\ndependencies = ["com.google.code.gson:gson:2.11.0"]\n' >"$plug/dep/salam.toml"
+echo 'package ir.test.dep; public class Empty {}' >"$plug/dep/android/java/ir/test/dep/Empty.java"
+sh "$ROOT/tools/bash/build-android-app.sh" "$plug/app/main.salam" --out "$plug/out" --abi x86_64 --no-apk >"$WORK/plug.txt" 2>&1 || {
+    cat "$WORK/plug.txt" >&2
+    exit 1
+}
+expect "$plug/out/project/settings.gradle.kts" 'include(":salam_my_dep_0")'
+expect "$plug/out/project/app/build.gradle.kts" 'implementation(project(":salam_my_dep_0"))'
+expect "$plug/out/project/salam_my_dep_0/build.gradle.kts" 'implementation("com.google.code.gson:gson:2.11.0")'
+expect "$plug/out/project/salam_my_dep_0/src/main/java/ir/test/dep/Empty.java" 'class Empty'
+printf '[plugin.android]\ndependencies = ["a:b:1\\")"]\n' >"$plug/dep/salam.toml"
+refuse "group:artifact:version" "$plug/app/main.salam" --out "$plug/out" --no-apk
+printf '[plugin.android]\ndir = "../app"\n' >"$plug/dep/salam.toml"
+refuse "inside the package" "$plug/app/main.salam" --out "$plug/out" --no-apk
+
 exit "$failed"

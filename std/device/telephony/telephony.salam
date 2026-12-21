@@ -1,0 +1,340 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "telephony"
+@fa "تلفن"
+package telephony
+
+import mem
+import str
+import gui.device
+
+mut _hooks := Vector {} as Vector<func (CallState)>
+
+mut _last := 0
+
+mut _listening := false
+
+@en "CallState"
+@fa "وضعیت تماس"
+pub enum CallState:
+    @en "Unknown"
+    @fa "نامشخص"
+    Unknown, @en "Idle"
+    @fa "آزاد"
+    Idle, @en "Ringing"
+    @fa "زنگ خوردن"
+    Ringing, @en "Offhook"
+    @fa "در تماس"
+    Offhook
+end
+
+@en "State"
+@fa "وضعیت کار"
+pub enum State:
+    @en "Idle"
+    @fa "بیکار"
+    Idle, @en "Waiting"
+    @fa "در انتظار"
+    Waiting, @en "Ready"
+    @fa "آماده"
+    Ready, @en "Denied"
+    @fa "رد شده"
+    Denied, @en "Failed"
+    @fa "ناموفق"
+    Failed
+end
+
+@en "Sim"
+@fa "سیم‌کارت"
+pub struct Sim:
+    @en "slot"
+    @fa "شیار"
+    pub slot: int = 0
+    @en "id"
+    @fa "شناسه"
+    pub id: int = -1
+    @en "carrier"
+    @fa "اپراتور"
+    pub carrier: str = ""
+    @en "country"
+    @fa "کشور"
+    pub country: str = ""
+    @en "network"
+    @fa "شبکه"
+    pub network: str = ""
+    @en "roaming"
+    @fa "رومینگ"
+    pub roaming: bool = false
+end
+
+func _byte(s: str, i: int): int:
+    ret (s[i] as int) & 255
+end
+
+func _clean_number(number: str): str:
+    mut sb := str.NewBuilder()
+    repeat number.Len() in i:
+        c := _byte(number, i)
+        if (c >= 48 and c <= 57) or c == 42 or c == 35 or c == 43:
+            str.BufAppendChar(sb, c)
+        end
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _escape(b &: str.StringBuilder, s: str):
+    repeat s.Len() in i:
+        c := _byte(s, i)
+        if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or
+            c == 46 or c == 95 or c == 126 or c == 43 or c == 42:
+            str.BufAppendChar(b, c)
+        else:
+            str.BufAppendChar(b, 37)
+            hex := "0123456789ABCDEF"
+            str.BufAppendChar(b, hex[c >> 4] as int)
+            str.BufAppendChar(b, hex[c & 15] as int)
+        end
+    end
+end
+
+func _drop_all(list &: Vector<str>):
+    each item in list:
+        mem.Free(item as void*)
+    end
+    list.Free()
+end
+
+func _state(v: int): State:
+    if v == 1: ret State.Waiting end
+    if v == 2: ret State.Ready end
+    if v == 3: ret State.Denied end
+    if v == 4: ret State.Failed end
+    ret State.Idle
+end
+
+func _call_state(v: int): CallState:
+    if v == 1: ret CallState.Idle end
+    if v == 2: ret CallState.Ringing end
+    if v == 3: ret CallState.Offhook end
+    ret CallState.Unknown
+end
+
+func _tell():
+    now := _os_call_state()
+    if now != _last:
+        _last = now
+        each hook in _hooks:
+            hook(_call_state(now))
+        end
+    end
+    _os_poll()
+end
+
+func _listen():
+    if not _listening:
+        _listening = true
+        device.Listen((): _tell() end)
+    end
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می‌شود"
+pub func IsSupported(): bool:
+    ret _os_supported()
+end
+
+@en "CallURL"
+@fa "نشانی تماس"
+pub func CallURL(number: str): str:
+    clean := _clean_number(number)
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, "tel:")
+    repeat clean.Len() in i:
+        c := _byte(clean, i)
+        if c == 35:
+            str.BufAppend(sb, "%23")
+        else:
+            str.BufAppendChar(sb, c)
+        end
+    end
+    mem.Free(clean as void*)
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+@en "MessageURL"
+@fa "نشانی پیامک"
+pub func MessageURL(number: str, text: str): str:
+    clean := _clean_number(number)
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, "sms:")
+    _escape(sb, clean)
+    mem.Free(clean as void*)
+    if text.Len() > 0:
+        str.BufAppend(sb, _os_body_mark())
+        _escape(sb, text)
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+@en "Dial"
+@fa "شماره گرفتن"
+pub func Dial(number: str): bool:
+    url := CallURL(number)
+    defer mem.Free(url as void*)
+    if url.Len() <= 4: ret false end
+    ret _os_open(url)
+end
+
+@en "ComposeMessage"
+@fa "نوشتن پیامک"
+pub func ComposeMessage(number: str, text: str): bool:
+    url := MessageURL(number, text)
+    defer mem.Free(url as void*)
+    if url.Len() <= 4: ret false end
+    ret _os_open(url)
+end
+
+@en "SendSms"
+@fa "ارسال پیامک"
+pub func SendSms(number: str, text: str, sim: int): bool:
+    clean := _clean_number(number)
+    defer mem.Free(clean as void*)
+    if clean.Len() == 0 or text.Len() == 0: ret false end
+    _listen()
+    ret _os_send_sms(clean, text, sim)
+end
+
+@en "SmsState"
+@fa "وضعیت پیامک"
+pub func SmsState(): State:
+    ret _state(_os_sms_state())
+end
+
+@en "RequestSims"
+@fa "درخواست سیم‌کارت‌ها"
+pub func RequestSims(): bool:
+    _listen()
+    ret _os_request_sims()
+end
+
+@en "SimsState"
+@fa "وضعیت سیم‌کارت‌ها"
+pub func SimsState(): State:
+    ret _state(_os_sims_state())
+end
+
+@en "ParseSims"
+@fa "تجزیه سیم‌کارت‌ها"
+pub func ParseSims(records: str): Vector<Sim>:
+    mut out := Vector {} as Vector<Sim>
+    mut lines := str.Split(records, "\x1e")
+    each line in lines:
+        mut parts := str.Split(line, "\x1f")
+        if parts.Len() >= 6:
+            out.Push(
+                Sim {
+                    slot = str.ToInt(parts.Get(0)),
+                    id = str.ToInt(parts.Get(1)),
+                    carrier = str.Clone(parts.Get(2)),
+                    country = str.Clone(parts.Get(3)),
+                    network = str.Clone(parts.Get(4)),
+                    roaming = parts.Get(5) == "1"
+                }
+            )
+        end
+        _drop_all(parts)
+    end
+    _drop_all(lines)
+    ret out
+end
+
+@en "FreeSims"
+@fa "آزادسازی سیم‌کارت‌ها"
+pub func FreeSims(sims &: Vector<Sim>):
+    each s in sims:
+        mem.Free(s.carrier as void*)
+        mem.Free(s.country as void*)
+        mem.Free(s.network as void*)
+    end
+    sims.Free()
+end
+
+@en "Sims"
+@fa "سیم‌کارت‌ها"
+pub func Sims(): Vector<Sim>:
+    records := _os_sims()
+    defer mem.Free(records as void*)
+    ret ParseSims(records)
+end
+
+@en "Start"
+@fa "شروع"
+pub func Start(): bool:
+    _listen()
+    ret _os_start_calls()
+end
+
+@en "Stop"
+@fa "توقف"
+pub func Stop():
+    _os_stop_calls()
+    _last = 0
+end
+
+@en "IsRunning"
+@fa "در حال اجرا"
+pub func IsRunning(): bool:
+    ret _os_calls_running()
+end
+
+@en "Last"
+@fa "آخرین"
+pub func Last(): CallState:
+    ret _call_state(_os_call_state())
+end
+
+@en "OnCallState"
+@fa "هنگام تغییر تماس"
+pub func OnCallState(hook: func (CallState)):
+    _hooks.Push(hook)
+    _listen()
+end
+
+@en "RequestUssd"
+@fa "درخواست کد دستوری"
+pub func RequestUssd(code: str, sim: int): bool:
+    clean := _clean_number(code)
+    defer mem.Free(clean as void*)
+    if clean.Len() == 0 or _byte(clean, clean.Len() - 1) != 35: ret false end
+    _listen()
+    ret _os_request_ussd(clean, sim)
+end
+
+@en "UssdState"
+@fa "وضعیت کد دستوری"
+pub func UssdState(): State:
+    ret _state(_os_ussd_state())
+end
+
+@en "UssdReply"
+@fa "پاسخ کد دستوری"
+pub func UssdReply(): str:
+    ret _os_ussd_reply()
+end

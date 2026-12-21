@@ -1,0 +1,227 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package app
+
+import encoding.toml
+import encoding.value
+import filepath
+import os
+import os.user
+import str
+
+struct Plugin:
+    pub owner: str = ""
+    pub dir: str = ""
+    pub deps: Vector<str> = Vector {}
+end
+
+func toml_file(path: str): value.Value:
+    try:
+        ret toml.Decode(os.ReadFile(path))
+    catch e:
+        Stop(2, path + ": " + e.message)
+    end
+    ret value.NewValueObject()
+end
+
+func field(table: value.Value, key: str): value.Value:
+    if not value.IsObject(table):
+        ret value.ValueNull()
+    end
+    mut ok := false
+    found := value.ObjectGetOk(table, key, ok)
+    ret ok ? found : value.ValueNull()
+end
+
+func text_of(v: value.Value): str:
+    ret value.IsString(v) ? value.AsString(v) : ""
+end
+
+func in_package(path: str): bool:
+    ret path.Len() > 0 and not filepath.IsAbs(path) and not str.Contains(path, "..")
+end
+
+func maven_ok(text: str): bool:
+    bytes := text as void* as u8*
+    mut colons := 0
+    repeat text.Len() in i:
+        c := bytes[i] as int
+        plain := (c | 32) >= 97 and (c | 32) <= 122 or c >= 48 and c <= 57
+        if c == 58:
+            colons++
+        else not plain and c != 43 and c != 45 and c != 46 and c != 95:
+            ret false
+        end
+    end
+    ret colons == 2 and not str.StartsWith(text, ":") and not str.EndsWith(text, ":") and not str.Contains(text, "::")
+end
+
+func add_plugin(found &: Vector<Plugin>, root: str, doc: value.Value):
+    table := field(field(doc, "plugin"), "android")
+    if not value.IsObject(table):
+        ret
+    end
+    mut owner := text_of(field(field(doc, "package"), "name"))
+    if owner.Len() == 0:
+        owner = filepath.Base(root)
+    end
+    mut sub := text_of(field(table, "dir"))
+    if sub.Len() == 0:
+        sub = "android"
+    end
+    where := root + "/salam.toml: [plugin.android]"
+    if not in_package(sub):
+        Stop(2, where + " dir must be a folder inside the package, not '" + sub + "'")
+    end
+    if not os.IsDir(root + "/" + sub):
+        Stop(2, where + " names " + sub + ", which is not a folder")
+    end
+    mut p := Plugin { owner = owner, dir = root + "/" + sub, deps = Vector {} as Vector<str> }
+    list := field(table, "dependencies")
+    if value.IsArray(list):
+        repeat value.ArrayLen(list) in i:
+            dep := text_of(value.ArrayGet(list, i))
+            if not maven_ok(dep):
+                Stop(2, where + " dependencies are \"group:artifact:version\", not '" + dep + "'")
+            end
+            p.deps.Push(dep)
+        end
+    end
+    found.Push(p)
+end
+
+func package_cache(): str:
+    given := Local(os.Env("SALAM_PKG"))
+    if given.Len() > 0:
+        ret given
+    end
+    ret Local(user.HomeDir()) + "/.salam/pkg"
+end
+
+func locked_dirs(root: str, queue &: Vector<str>):
+    if not IsFile(root + "/salam.lock"):
+        ret
+    end
+    list := field(toml_file(root + "/salam.lock"), "package")
+    if not value.IsArray(list):
+        ret
+    end
+    repeat value.ArrayLen(list) in i:
+        entry := value.ArrayGet(list, i)
+        mod := text_of(field(entry, "path"))
+        version := text_of(field(entry, "version"))
+        if not in_package(mod) or not in_package(version):
+            continue
+        end
+        dir := package_cache() + "/" + mod + "@" + version
+        if not os.IsDir(dir):
+            Stop(2, mod + " " + version + " is not downloaded; run salam deps in " + root)
+        end
+        queue.Push(dir)
+    end
+end
+
+func project_root(app: str): str:
+    mut dir := filepath.Dir(Full(app))
+    until not IsFile(dir + "/salam.toml") and not str.Equals(filepath.Dir(dir), dir):
+        dir = filepath.Dir(dir)
+    end
+    ret IsFile(dir + "/salam.toml") ? dir : ""
+end
+
+func FindPlugins(app: str): Vector<Plugin>:
+    mut found := Vector {} as Vector<Plugin>
+    root := project_root(app)
+    if root.Len() == 0:
+        ret found
+    end
+    mut queue := Vector {} as Vector<str>
+    queue.Push(root)
+    locked_dirs(root, queue)
+    mut seen := HashMap {} as HashMap<str, int>
+    mut i := 0
+    until i < queue.Len():
+        dir := Full(queue.Get(i))
+        i++
+        if seen.Has(dir) or not IsFile(dir + "/salam.toml"):
+            continue
+        end
+        seen.Put(dir, 1)
+        doc := toml_file(dir + "/salam.toml")
+        add_plugin(found, dir, doc)
+        deps := field(doc, "dependencies")
+        if not value.IsObject(deps):
+            continue
+        end
+        each name in value.ObjectKeys(deps):
+            path := text_of(field(value.ObjectGet(deps, name), "path"))
+            if path.Len() > 0:
+                queue.Push(filepath.IsAbs(path) ? path : dir + "/" + path)
+            end
+        end
+    end
+    ret found
+end
+
+func module_name(owner: str, index: int): str:
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    str.BufAppend(sb, "salam_")
+    bytes := owner as void* as u8*
+    repeat owner.Len() in i:
+        c := bytes[i] as int
+        plain := (c | 32) >= 97 and (c | 32) <= 122 or c >= 48 and c <= 57
+        str.BufAppendChar(sb, plain ? c : 95)
+    end
+    str.BufAppend(sb, "_" + str.FromInt(index as i64))
+    ret str.Clone(str.BufStr(sb))
+end
+
+func module_gradle(p: Plugin, name: str, min_sdk: int): str:
+    mut out := "plugins {\n    alias(libs.plugins.android.library)\n}\n\nandroid {\n" +
+        "    namespace = \"salam.plugin." + name + "\"\n    compileSdk = 36\n" +
+        "    defaultConfig {\n        minSdk = " + str.FromInt(min_sdk as i64) + "\n    }\n" +
+        "    compileOptions {\n        sourceCompatibility = JavaVersion.VERSION_17\n" +
+        "        targetCompatibility = JavaVersion.VERSION_17\n    }\n}\n\ndependencies {\n"
+    each dep in p.deps:
+        out += "    implementation(\"" + dep + "\")\n"
+    end
+    ret out + "}\n"
+end
+
+func AddPlugins(plugins: Vector<Plugin>, project: str, min_sdk: int):
+    repeat plugins.Len() in i:
+        p := plugins.Get(i)
+        name := module_name(p.owner, i)
+        module := project + "/" + name
+        main := module + "/src/main"
+        MakeDir(main)
+        each sub in ["java", "kotlin", "res", "assets"]:
+            if os.IsDir(p.dir + "/" + sub):
+                CopyDir(p.dir + "/" + sub, main + "/" + sub)
+            end
+        end
+        if IsFile(p.dir + "/AndroidManifest.xml"):
+            CopyFile(p.dir + "/AndroidManifest.xml", main + "/AndroidManifest.xml")
+        else:
+            Write(main + "/AndroidManifest.xml", XML_HEAD + "<manifest " + ANDROID_NS + " />\n")
+        end
+        Write(module + "/build.gradle.kts", module_gradle(p, name, min_sdk))
+        settings := project + "/settings.gradle.kts"
+        Write(settings, os.ReadFile(settings) + "include(\":" + name + "\")\n")
+        app_gradle := project + "/app/build.gradle.kts"
+        Write(app_gradle, os.ReadFile(app_gradle) + "\ndependencies {\n    implementation(project(\":" + name + "\"))\n}\n")
+        Say("adding the Android code of " + p.owner)
+    end
+end

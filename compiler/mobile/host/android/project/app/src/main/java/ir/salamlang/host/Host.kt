@@ -652,6 +652,9 @@ object Host {
     private fun androidPermissions(name: String): List<String> =
         when (name) {
             "contacts" -> listOf("android.permission.READ_CONTACTS")
+            "phone" -> listOf("android.permission.READ_PHONE_STATE")
+            "sms" -> listOf("android.permission.SEND_SMS")
+            "ussd" -> listOf("android.permission.CALL_PHONE")
             "bluetooth" -> if (android.os.Build.VERSION.SDK_INT >= 31) {
                 listOf("android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT")
             } else {

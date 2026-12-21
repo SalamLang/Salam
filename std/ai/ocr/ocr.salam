@@ -1,0 +1,142 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "ocr"
+@fa "نویسه‌خوان"
+package ocr
+
+import os
+import os.process
+import fs
+import image
+import rand
+import str
+import mem
+
+const _WAIT_MS := 120000
+
+mut _serial := 0
+
+func _fail(msg: str): Error:
+    ret Error.New(ErrorKind.Io, msg).Wrap("ocr")
+end
+
+func _program(): str:
+    set := os.Env("SALAM_TESSERACT")
+    if set.Len() > 0: ret set end
+    mem.Free(set as void*)
+    ret str.Clone("tesseract")
+end
+
+func _languages_ok(s: str): bool:
+    repeat s.Len() in i:
+        c := s[i] as int
+        if not ((c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 or c == 43): ret false end
+    end
+    ret true
+end
+
+func _trimmed(s: str): str:
+    right := str.TrimRight(s)
+    out := str.TrimLeft(right)
+    mem.Free(right as void*)
+    ret out
+end
+
+func _run(args: Vector<str>): process.RunResult:
+    program := _program()
+    defer mem.Free(program as void*)
+    ret process.RunTimeout(program, args, "", _WAIT_MS)
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می‌شود"
+pub func IsSupported(): bool:
+    mut args := Vector {} as Vector<str>
+    args.Push("--version")
+    mut r := _run(args)
+    ok := r.started and r.status.Success()
+    r.Free()
+    args.Free()
+    ret ok
+end
+
+@en "Languages"
+@fa "زبان‌ها"
+pub func Languages(): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    mut args := Vector {} as Vector<str>
+    args.Push("--list-langs")
+    mut r := _run(args)
+    args.Free()
+    if r.started and r.status.Success():
+        mut lines := str.Split(r.stdout, "\n")
+        each line in lines:
+            name := _trimmed(line)
+            if name.Len() > 0 and _languages_ok(name) and name != "osd":
+                out.Push(name)
+            else:
+                mem.Free(name as void*)
+            end
+        end
+        each line in lines:
+            mem.Free(line as void*)
+        end
+        lines.Free()
+    end
+    r.Free()
+    ret out
+end
+
+@en "ReadFile"
+@fa "خواندن پرونده"
+pub func ReadFile(path: str, languages: str): str throw:
+    if not _languages_ok(languages): throw _fail("languages look like eng or fas+eng") end
+    if not os.Exists(path): throw _fail("no such file: " + path).OwnMessage() end
+    mut args := Vector {} as Vector<str>
+    mut safe := ""
+    if str.StartsWith(path, "-"):
+        safe = "./" + path
+    else:
+        safe = str.Clone(path)
+    end
+    args.Push(safe)
+    args.Push("stdout")
+    if languages.Len() > 0:
+        args.Push("-l")
+        args.Push(languages)
+    end
+    mut r := _run(args)
+    defer r.Free()
+    args.Free()
+    mem.Free(safe as void*)
+    if not r.started: throw _fail("Tesseract is not installed") end
+    if r.timed_out: throw _fail("Tesseract took too long") end
+    if not r.status.Success():
+        throw _fail("Tesseract failed: " + r.stderr).OwnMessage()
+    end
+    ret _trimmed(r.stdout)
+end
+
+@en "ReadImage"
+@fa "خواندن تصویر"
+pub func ReadImage(img: image.Image, languages: str): str throw:
+    if image.IsEmpty(img): throw _fail("the image is empty") end
+    dir := os.TempDir()
+    _serial++
+    path := dir + "/salam-ocr-" + str.FromInt(rand.IntRange(0 as i64, 1000000000 as i64)) + "-" + str.FromInt(_serial as i64) + ".png"
+    defer mem.Free(path as void*)
+    if not image.SavePNG(img, path): throw _fail("cannot write a temporary picture") end
+    defer os.Remove(path)
+    ret try ReadFile(path, languages)
+end

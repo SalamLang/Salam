@@ -123,6 +123,39 @@ async function file(event, key) {
     }
 }
 
+const APP = @APP@;
+self.addEventListener("push", function (event) {
+    let data = null;
+    const raw = event.data ? event.data.text() : "";
+    try {
+        data = JSON.parse(raw);
+    } catch (e) {}
+    if (!data || typeof data !== "object") data = { body: raw };
+    const text = function (value) {
+        return typeof value === "string" ? value : "";
+    };
+    const options = { body: text(data.body), data: { url: text(data.url) } };
+    if (text(data.tag)) options.tag = data.tag;
+    if (APP.icon) options.icon = new URL(APP.icon, scope).href;
+    event.waitUntil(self.registration.showNotification(text(data.title) || APP.name, options));
+});
+self.addEventListener("notificationclick", function (event) {
+    event.notification.close();
+    const home = new URL(scope);
+    const note = event.notification.data;
+    let target = home;
+    try {
+        const wanted = new URL((note && note.url) || "", home);
+        if (wanted.origin === home.origin) target = wanted;
+    } catch (e) {}
+    event.waitUntil((async function () {
+        for (const one of await self.clients.matchAll({ type: "window", includeUncontrolled: true })) {
+            if (one.url === target.href) return one.focus();
+        }
+        return self.clients.openWindow(target.href);
+    })());
+});
+
 @SHARE@self.addEventListener("install", function (event) {
     event.waitUntil(install());
 });
@@ -211,6 +244,24 @@ const k_pwa_start := `(function () {
         }, function () {
             app.answer = 4;
             tell();
+        });
+    };
+    app.subscribe = function (key, done) {
+        if (!reg || !reg.pushManager) return done("");
+        worker.ready.then(function (ready) {
+            return ready.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+        }).then(function (made) {
+            done(JSON.stringify(made));
+        }, function () {
+            done("");
+        });
+    };
+    app.unsubscribe = function (done) {
+        if (!reg || !reg.pushManager) return done(false);
+        reg.pushManager.getSubscription().then(function (made) {
+            return made ? made.unsubscribe() : false;
+        }).then(done, function () {
+            done(false);
         });
     };
     app.remove = function () {
@@ -498,6 +549,29 @@ func pwa_icon_name(): str:
     ret ""
 end
 
+func pwa_maskable_name(): str:
+    ret str.EndsWith(str.Lower(g_pwa.maskable_icon), ".png") ? "app-icon-maskable.png" : ""
+end
+
+func pwa_maskable_member(root: str): str:
+    name := pwa_maskable_name()
+    if str.Len(name) == 0 or not os.Exists(join_path2(root, name)):
+        ret ""
+    end
+    size := co.I64Toa(pwa_icon_size(join_path2(root, name)) as i64)
+    ret ",{" + json.Member("src", name) + "," + json.Member("sizes", size + "x" + size) + "," +
+        json.Member("type", "image/png") + "," + json.Member("purpose", "maskable") + "}"
+end
+
+func pwa_copy_icon(lgr &: lg.Logger, source: str, root: str, name: str): bool:
+    from := pth.PathIsAbs(source) ? source : join_path2(g_pwa_dir, source)
+    if os.Copy(from, join_path2(root, name)) != 0:
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("cannot read '%s'"), co.ArgStr(from)))
+        ret false
+    end
+    ret true
+end
+
 func pwa_attr(text: str): str:
     ret str.Replace(str.Replace(str.Replace(text, "&", "&amp;"), "<", "&lt;"), "\"", "&quot;")
 end
@@ -709,7 +783,8 @@ func pwa_manifest(lgr &: lg.Logger, r: lo.Result, root: str): str:
                 "icons",
                 "[{" + json.Member("src", icon) + "," + json.Member(
                     "sizes", svg ? "any" : size + "x" + size
-                ) + "," + json.Member("type", svg ? "image/svg+xml" : "image/png") + "}]"
+                ) + "," + json.Member("type", svg ? "image/svg+xml" : "image/png") + "}" +
+                    pwa_maskable_member(root) + "]"
             )
         )
     end
@@ -897,6 +972,12 @@ func pwa_worker(
     end
     mut text := str.Replace(k_pwa_worker, "@FILES@", "[" + list + (str.Len(list) > 0 ? "\n" : "") + "]")
     text = str.Replace(text, "@FALLBACK@", back)
+    mut app_name := g_pwa.name
+    if str.Len(app_name) == 0:
+        app_name = r.title
+    end
+    app := "{ name: " + json.Str(app_name) + ", icon: " + json.Str(pwa_icon_name()) + " }"
+    text = str.Replace(text, "@APP@", app)
     rules := `{ action: "./salam-share", page: ` + json.Str(pwa_under(pwa_target())) + ", accept: " +
         pwa_accept() + " }"
     text = str.Replace(
@@ -930,14 +1011,15 @@ func pwa_write(
     end
     pwa_check_links(lgr)
     icon := pwa_icon_name()
-    if str.Len(icon) > 0:
-        from := pth.PathIsAbs(g_pwa.icon) ? g_pwa.icon : join_path2(g_pwa_dir, g_pwa.icon)
-        if os.Copy(from, join_path2(root, icon)) != 0:
-            lg.Log(
-                lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("cannot read '%s'"), co.ArgStr(from))
-            )
-            ret false
-        end
+    if str.Len(icon) > 0 and not pwa_copy_icon(lgr, g_pwa.icon, root, icon):
+        ret false
+    end
+    maskable := pwa_maskable_name()
+    if str.Len(maskable) > 0 and not pwa_copy_icon(lgr, g_pwa.maskable_icon, root, maskable):
+        ret false
+    end
+    if str.Len(g_pwa.maskable_icon) > 0 and str.Len(maskable) == 0:
+        pwa_warn(lgr, i18.Tr("salam.toml: maskable_icon has to be a PNG"))
     end
     if not str.EndsWith(icon, ".svg") and (str.Len(icon) == 0 or pwa_icon_size(join_path2(root, icon)) < PWA_ICON_MIN):
         pwa_warn(

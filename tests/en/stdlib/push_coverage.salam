@@ -1,0 +1,234 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package main
+
+import compress
+import conv
+import io
+import mem
+import net.http2
+import net.tcp
+import push
+import str
+import sync
+
+mut web_port := 0
+mut apns_port := 0
+mut web_ready := sync.NewWaitGroup()
+mut apns_ready := sync.NewWaitGroup()
+mut web_done := sync.NewWaitGroup()
+mut apns_done := sync.NewWaitGroup()
+
+func check(label: str, ok: bool):
+    println label, ": ", ok ? "ok" : "FAIL"
+end
+
+func request_of(c: tcp.Conn): str:
+    mut all := ""
+    until true:
+        piece := tcp.Read(c, 4096)
+        if piece.Len() == 0:
+            ret all
+        end
+        all += piece
+        head := all.Find("\r\n\r\n")
+        if head < 0:
+            continue
+        end
+        mark := all.Find("Content-Length: ")
+        stop := str.IndexFrom(all, "\r\n", mark)
+        length := conv.AtoiOr(all.Substr(mark + 16, stop - mark - 16), 0)
+        if all.Len() - head - 4 >= length:
+            ret all
+        end
+    end
+end
+
+func answer(c: tcp.Conn, status: str, body: str):
+    _n := tcp.Write(
+        c,
+        "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " +
+            body.Len() + "\r\nConnection: close\r\n\r\n" + body
+    )
+    tcp.Close(c)
+end
+
+func web_server():
+    l := tcp.Bind(0)
+    web_port = tcp.Port(l)
+    sync.Done(web_ready)
+    token := tcp.Accept(l)
+    asked := request_of(token)
+    check(
+        "the token is asked with a signed assertion",
+        asked.Find("grant_type=") >= 0 and asked.Find("&assertion=ey") >= 0
+    )
+    answer(token, "200 OK", `{"access_token":"abc123","expires_in":3600}`)
+    first := tcp.Accept(l)
+    sent := request_of(first)
+    check("sends to the project", sent.Find("POST /v1/projects/demo-project/messages:send ") == 0)
+    check("carries the access token", sent.Find("Authorization: Bearer abc123") >= 0)
+    check("carries the device token", sent.Find(`"token":"device-1"`) >= 0)
+    answer(first, "200 OK", `{"name":"projects/demo-project/messages/7"}`)
+    second := tcp.Accept(l)
+    _again := request_of(second)
+    answer(
+        second,
+        "404 Not Found",
+        `{"error":{"code":404,"status":"NOT_FOUND","details":[{"errorCode":"UNREGISTERED"}]}}`
+    )
+    tcp.CloseServer(l)
+    sync.Done(web_done)
+end
+
+func apns_stream(c &: http2.Conn, id: int, dead: bool):
+    st := http2.StreamAt(c, id)
+    path := http2.HeadersGet(st.headers, ":path")
+    println "apns got ",
+        path,
+        " ",
+        http2.HeadersGet(st.headers, "apns-topic"),
+        " ",
+        http2.HeadersGet(
+            st.headers, "apns-push-type"
+        ),
+        " ",
+        http2.HeadersGet(st.headers, "apns-priority")
+    check("a bearer token", http2.HeadersGet(st.headers, "authorization").StartsWith("bearer ey"))
+    mut reply := http2.HeaderList {}
+    http2.HeadersAdd(reply, ":status", dead ? "410" : "200")
+    http2.HeadersAdd(reply, "apns-id", "id-" + id)
+    mut body := compress.BufFromStr(dead ? `{"reason":"Unregistered"}` : "")
+    _h := http2.SendHeaders(c, id, reply, false)
+    _d := http2.SendData(c, id, body, true)
+    compress.BufFree(body)
+end
+
+func apns_server():
+    l := tcp.Bind(0)
+    apns_port = tcp.Port(l)
+    sync.Done(apns_ready)
+    conn := tcp.Accept(l)
+    mut c := http2.NewConn(http2.PlainTransport(conn.fd), true)
+    if http2.ServerHandshake(c):
+        mut id := 1
+        until id <= 3:
+            until not http2.StreamAt(c, id).end_stream:
+                if http2.Poll(c) == http2.H2_POLL_ERROR:
+                    ret
+                end
+            end
+            apns_stream(c, id, id == 3)
+            id += 2
+        end
+        until http2.Poll(c) != http2.H2_POLL_ERROR:
+            continue
+        end
+    end
+    http2.CloseConn(c)
+    tcp.CloseServer(l)
+    sync.Done(apns_done)
+end
+
+func payloads():
+    mut m := push.Message {
+        title = "New \"order\"",
+        body = "line\none",
+        badge = 2,
+        ttl = 60,
+        collapse_key = "orders"
+    }
+    m.data.Put("id", "42")
+    println push.FcmPayload("device-1", m)
+    println push.ApnsPayload(m)
+    println push.FcmPayload("device-1", push.Message { urgent = false })
+    println push.ApnsPayload(push.Message {})
+end
+
+func token_checks():
+    mut a := push.NewApns(
+        io.ReadFile("tests/fixtures/ssl/apns.key"), "KEY1234567", "TEAM123456", "com.example.app"
+    )
+    check("a usable key", a.ok)
+    check(
+        "the sandbox host",
+        push.NewApns(
+            io.ReadFile("tests/fixtures/ssl/apns.key"), "K", "T", "b", true
+        ).host == "api.sandbox.push.apple.com"
+    )
+    first := push.ApnsToken(a, 1000000 as i64)
+    check("has three parts", first.Split(".").Len() == 3)
+    check("is reused for a while", push.ApnsToken(a, 1002000 as i64) == first)
+    check("is renewed later", push.ApnsToken(a, 1004000 as i64) != first)
+    mut bad := push.NewApns("not a key", "K", "T", "com.example.app")
+    check("a bad key is refused", not bad.ok and push.ApnsToken(bad, 1 as i64) == "")
+    check("says why", push.SendApns(bad, "aa", push.Message {}).error.Len() > 0)
+    check(
+        "a bad team id is refused",
+        not push.NewApns(
+            io.ReadFile("tests/fixtures/ssl/apns.key"), "K", "T\"", "com.example.app"
+        ).ok
+    )
+    huge := push.Message { body = str.Repeat("x", 5000) }
+    check("too large for Apple", push.SendApns(a, "aa", huge).error.Find("4096") >= 0)
+    check("no account, no send", push.SendFcm(push.NewFcm("{}"), "d", push.Message {}).status == 0)
+end
+
+func fcm_round():
+    key := str.Replace(io.ReadFile("tests/fixtures/ssl/server.key"), "\n", "\\n")
+    base := "http://127.0.0.1:" + web_port
+    document := `{"type":"service_account","project_id":"demo-project","client_email":"robot@demo-project.iam.gserviceaccount.com","token_uri":"` +
+        base + `/token","private_key":"` + key + `"}`
+    mut fcm := push.NewFcm(document)
+    check("a usable service account", fcm.ok)
+    fcm.endpoint = base
+    good := push.SendFcm(fcm, "device-1", push.Message { title = "hello" })
+    println "fcm ", good.ok, " ", good.status, " ", good.id
+    gone := push.SendFcm(fcm, "device-2", push.Message { title = "hello" })
+    println "fcm ", gone.ok, " ", gone.status, " ", gone.gone, " ", gone.error
+    check("a token with a space is refused", push.SendFcm(fcm, "a b", push.Message {}).status == 0)
+end
+
+func apns_round():
+    mut a := push.NewApns(
+        io.ReadFile("tests/fixtures/ssl/apns.key"), "KEY1234567", "TEAM123456", "com.example.app"
+    )
+    a.host = "127.0.0.1"
+    a.port = apns_port
+    a.plain = true
+    mut tokens := Vector {} as Vector<str>
+    tokens.Push("00ff")
+    tokens.Push("../3/device/00ff")
+    tokens.Push("11ee")
+    results := push.SendApnsAll(a, tokens, push.Message { title = "hello" })
+    each r in results:
+        println "apns ", r.ok, " ", r.status, " ", r.id, " ", r.gone, " ", r.error
+    end
+end
+
+func main:
+    payloads()
+    token_checks()
+    sync.Add(web_ready, 1 as i64)
+    sync.Add(web_done, 1 as i64)
+    _web := spawn(web_server)
+    sync.Wait(web_ready)
+    fcm_round()
+    sync.Wait(web_done)
+    sync.Add(apns_ready, 1 as i64)
+    sync.Add(apns_done, 1 as i64)
+    _apns := spawn(apns_server)
+    sync.Wait(apns_ready)
+    apns_round()
+    sync.Wait(apns_done)
+end

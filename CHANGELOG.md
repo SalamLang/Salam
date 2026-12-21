@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A new package `net.iap` (Persian `شبکه.خرید درون‌برنامه`) checks in-app purchases on the server: App Store signed transactions, renewal info and server notifications (ES256 signature, certificate chain against roots you pass, Apple marks on the leaf and intermediate, bundle id and environment), the App Store Server API (`Transaction`, `SubscriptionStatus`) with a token signed by your API key, and Google Play purchases, subscriptions (API v2), acknowledge and consume with a service account. It is tested against local fake servers and generated keys, not against the real stores or their sandboxes. Part of #5676.
 - A new package `web.presentation` (Persian `وب.ارائه`) shows a page on a second screen with the Presentation API and sends a video to a TV with the Remote Playback API or AirPlay, for slides with notes and cast buttons in web builds. Part of #5694.
 - `device.usb` (Persian `دستگاه.یو اس بی`) lists the USB devices of a Linux computer with vendor and product numbers, names, serial and interfaces, and reports when one is plugged in or pulled out. It does not open a device or transfer data, and the other systems report no support. Tested with a fake device tree, not with real hardware. Part of #5659.
 - A new package `video.mp4` (Persian `ویدیو.ام‌پی‌فور`) writes MP4 files from H.264 frames and AAC or Opus sound, to a file or to memory, with rotation for portrait recordings. Part of #5652.

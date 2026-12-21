@@ -1,0 +1,319 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package tls
+
+import encoding
+import mem
+import str
+
+const PEM_KEY_BEGIN := "-----BEGIN PUBLIC KEY-----"
+const PEM_KEY_END := "-----END PUBLIC KEY-----"
+
+@en "SignatureScheme"
+@fa "طرح امضا"
+pub enum SignatureScheme:
+    @en "RsaSha256"
+    @fa "آر اس ای شا۲۵۶"
+    RsaSha256, @en "RsaSha384"
+    @fa "آر اس ای شا۳۸۴"
+    RsaSha384, @en "RsaSha512"
+    @fa "آر اس ای شا۵۱۲"
+    RsaSha512, @en "RsaPssSha256"
+    @fa "آر اس ای پی اس اس شا۲۵۶"
+    RsaPssSha256, @en "RsaPssSha384"
+    @fa "آر اس ای پی اس اس شا۳۸۴"
+    RsaPssSha384, @en "RsaPssSha512"
+    @fa "آر اس ای پی اس اس شا۵۱۲"
+    RsaPssSha512, @en "EcdsaSha256"
+    @fa "بیضوی شا۲۵۶"
+    EcdsaSha256, @en "EcdsaSha384"
+    @fa "بیضوی شا۳۸۴"
+    EcdsaSha384
+end
+
+func _scheme_hash(scheme: SignatureScheme): int:
+    switch scheme:
+        SignatureScheme.RsaSha384, SignatureScheme.RsaPssSha384, SignatureScheme.EcdsaSha384: ret HASH_SHA384 end
+        SignatureScheme.RsaSha512, SignatureScheme.RsaPssSha512: ret HASH_SHA512 end
+        else: ret HASH_SHA256 end
+    end
+    ret HASH_SHA256
+end
+
+func _pem_block(pem: str, begintag: str, endtag: str, pos &: int): Buf:
+    mut none := _newbuf(1)
+    none.bad = true
+    b := str.IndexFrom(pem, begintag, pos)
+    if b < 0:
+        pos = -1
+        ret none
+    end
+    body := b + begintag.Len()
+    e := str.IndexFrom(pem, endtag, body)
+    if e < 0:
+        pos = pem.Len()
+        ret none
+    end
+    pos = e + endtag.Len()
+    room := (e - body) / 4 * 3 + 8
+    mut der := _newbuf(room)
+    text := pem.Substr(body, e - body)
+    mut got := 0
+    try:
+        got = encoding.Base64DecodeBytes(text, der.p, room)
+    catch:
+        got = 0
+    end
+    mem.Free(text as void*)
+    if got <= 0:
+        der.bad = true
+        ret der
+    end
+    der.len = got
+    ret der
+end
+
+func _public_key(der: Buf, certificate: bool, key &: Cert): bool:
+    if der.bad:
+        ret false
+    end
+    if certificate:
+        key = _cert_parse(der.p, der.len)
+        ret key.ok
+    end
+    mut r := _readerof(der)
+    spki := _der_tag(r, ASN1_SEQUENCE)
+    ret spki.ok and _rdleft(r) == 0 and _parse_spki(spki.full, key)
+end
+
+func _verify_with_key(scheme: SignatureScheme, key: Cert, data: Buf, sig: Buf): bool:
+    kind := _scheme_hash(scheme)
+    hlen := _hash_size(kind)
+    mut digest := _newbuf(hlen)
+    defer _buf_free(digest)
+    _putzeros(digest, hlen)
+    _hash_oneshot(kind, data.p, data.len, digest.p)
+    if scheme == SignatureScheme.EcdsaSha256 or scheme == SignatureScheme.EcdsaSha384:
+        if key.pk_alg != PK_EC_P256 and key.pk_alg != PK_EC_P384:
+            ret false
+        end
+        width := key.pk_alg == PK_EC_P384 ? 48 : 32
+        mut r := _newbuf(width)
+        defer _buf_free(r)
+        mut s := _newbuf(width)
+        defer _buf_free(s)
+        if not _ecdsa_split(_readerof(sig), r, s, width):
+            ret false
+        end
+        if width == 48:
+            ret _ecdsa_p384_verify(digest.p, hlen, r.p, s.p, key.ec_point.p, key.ec_point.len)
+        end
+        ret _ecdsa_p256_verify(digest.p, hlen, r.p, s.p, key.ec_point.p, key.ec_point.len)
+    end
+    if key.pk_alg != PK_RSA:
+        ret false
+    end
+    mut n := _newbuf(key.rsa_n.len)
+    defer _buf_free(n)
+    repeat key.rsa_n.len in i:
+        _put8(n, _rdat(key.rsa_n, i))
+    end
+    mut e := _newbuf(key.rsa_e.len)
+    defer _buf_free(e)
+    repeat key.rsa_e.len in i:
+        _put8(e, _rdat(key.rsa_e, i))
+    end
+    if scheme == SignatureScheme.RsaPssSha256 or scheme == SignatureScheme.RsaPssSha384 or
+        scheme == SignatureScheme.RsaPssSha512:
+        ret _rsa_verify_pss(kind, digest.p, n.p, n.len, e.p, e.len, sig.p, sig.len, hlen)
+    end
+    ret _rsa_verify_pkcs1(kind, digest.p, n.p, n.len, e.p, e.len, sig.p, sig.len)
+end
+
+func _stamp_of(epoch: i64): i64:
+    mut v := time.YearUTC(epoch) as i64
+    v = v * 100 + (time.MonthUTC(epoch) as i64)
+    v = v * 100 + (time.DayUTC(epoch) as i64)
+    v = v * 100 + (time.HourUTC(epoch) as i64)
+    v = v * 100 + (time.MinuteUTC(epoch) as i64)
+    v = v * 100 + (time.SecondUTC(epoch) as i64)
+    ret v
+end
+
+func _oid_bytes(dotted: str): Buf:
+    mut out := _newbuf(dotted.Len() + 8)
+    mut arcs := Vector {} as Vector<i64>
+    defer arcs.Free()
+    mut v := 0 as i64
+    mut digits := 0
+    repeat dotted.Len() + 1 in i:
+        c := i < dotted.Len() ? dotted[i] as int : 46
+        if c == 46:
+            if digits == 0:
+                out.bad = true
+                ret out
+            end
+            arcs.Push(v)
+            v = 0
+            digits = 0
+        else c >= 48 and c <= 57 and digits < 15:
+            v = v * 10 + (c - 48) as i64
+            digits++
+        else:
+            out.bad = true
+            ret out
+        end
+    end
+    if arcs.Len() < 2 or arcs.Get(0) > 2 or (arcs.Get(0) < 2 and arcs.Get(1) > 39):
+        out.bad = true
+        ret out
+    end
+    repeat arcs.Len() - 1 in i:
+        arc := i == 0 ? arcs.Get(0) * 40 + arcs.Get(1) : arcs.Get(i + 1)
+        mut groups := 1
+        until (arc >> (7 * groups) as i64) != 0:
+            groups++
+        end
+        repeat groups in g:
+            part := ((arc >> (7 * (groups - 1 - g)) as i64) & 127) as int
+            _put8(out, g + 1 < groups ? part | 128 : part)
+        end
+    end
+    ret out
+end
+
+func _cert_extension(cert: Cert, oid: Buf, value &: Reader): bool:
+    mut r := cert.tbs
+    mut tbs := _der_seq(r)
+    until _rdleft(tbs) > 0 and not tbs.bad:
+        field := _der(tbs)
+        if not field.ok:
+            ret false
+        end
+        if field.tag == ASN1_CTX3:
+            mut body := field.body
+            mut list := _der_seq(body)
+            until _rdleft(list) > 0 and not list.bad:
+                mut ext := _der_seq(list)
+                found := _der_oid(ext)
+                if list.bad or ext.bad:
+                    ret false
+                end
+                if _der_is(ext, ASN1_BOOLEAN):
+                    _der_skip(ext)
+                end
+                wrapped := _der_tag(ext, ASN1_OCTETSTRING)
+                if not wrapped.ok:
+                    ret false
+                end
+                if _cteqrd(found, _readerof(oid)):
+                    value = wrapped.body
+                    ret true
+                end
+            end
+            ret false
+        end
+    end
+    ret false
+end
+
+@en "VerifySignature"
+@fa "تایید امضا با کلید عمومی"
+pub func VerifySignature(scheme: SignatureScheme, key_pem: str, data_b64: str, sig_b64: str): bool:
+    certificate := key_pem.Find(PEM_BEGIN) >= 0
+    mut pos := 0
+    mut der := certificate ? _pem_block(key_pem, PEM_BEGIN, PEM_END, pos) : _pem_block(key_pem, PEM_KEY_BEGIN, PEM_KEY_END, pos)
+    defer _buf_free(der)
+    mut key := Cert {}
+    if not _public_key(der, certificate, key):
+        ret false
+    end
+    mut data := _decode_any(data_b64)
+    defer _buf_free(data)
+    mut sig := _decode_any(sig_b64)
+    defer _buf_free(sig)
+    if data.bad or sig.bad:
+        ret false
+    end
+    ret _verify_with_key(scheme, key, data, sig)
+end
+
+@en "VerifyChainPEM"
+@fa "تایید زنجیره گواهی"
+pub func VerifyChainPEM(chain_pem: str, roots_pem: str, unix_seconds: i64): int:
+    mut ders: Buf[8]
+    mut chain: Reader[8]
+    repeat 8 in i:
+        ders[i] = Buf {}
+        chain[i] = _newreader(null, 0)
+    end
+    mut count := 0
+    mut pos := 0
+    mut verdict := VERR_NONE
+    until verdict == VERR_NONE:
+        mut der := _pem_block(chain_pem, PEM_BEGIN, PEM_END, pos)
+        if pos < 0:
+            _buf_free(der)
+            break
+        end
+        if der.bad:
+            verdict = VERR_PARSE
+        else count == MAX_CHAIN_DEPTH:
+            verdict = VERR_DEPTH
+        end
+        if verdict != VERR_NONE:
+            _buf_free(der)
+        else:
+            ders[count] = der
+            chain[count] = _readerof(der)
+            count++
+        end
+    end
+    mut roots := _roots_new()
+    if verdict == VERR_NONE:
+        _added := _roots_add_pem(roots, roots_pem)
+        stamp := unix_seconds > 0 ? _stamp_of(unix_seconds) : _now_stamp()
+        verdict = _verify_chain_host(chain, count, roots, "", stamp, false, false)
+    end
+    _roots_free(roots)
+    repeat count in i:
+        _buf_free(ders[i])
+    end
+    ret verdict
+end
+
+@en "CertExtensionPEM"
+@fa "افزونه گواهی"
+pub func CertExtensionPEM(cert_pem: str, oid: str): str:
+    mut pos := 0
+    mut der := _pem_block(cert_pem, PEM_BEGIN, PEM_END, pos)
+    defer _buf_free(der)
+    mut want := _oid_bytes(oid)
+    defer _buf_free(want)
+    if der.bad or want.bad:
+        ret ""
+    end
+    c := _cert_parse(der.p, der.len)
+    mut value := Reader {}
+    if not c.ok or not _cert_extension(c, want, value):
+        ret ""
+    end
+    mut copy := _newbuf(value.len + 1)
+    defer _buf_free(copy)
+    repeat value.len in i:
+        _put8(copy, _rdat(value, i))
+    end
+    ret encoding.Base64EncodeBytes(copy.p, value.len)
+end

@@ -8,6 +8,16 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A new package `web.presentation` (Persian `وب.ارائه`) shows a page on a second screen with the Presentation API and sends a video to a TV with the Remote Playback API or AirPlay, for slides with notes and cast buttons in web builds. Part of #5694.
+- `device.usb` (Persian `دستگاه.یو اس بی`) lists the USB devices of a Linux computer with vendor and product numbers, names, serial and interfaces, and reports when one is plugged in or pulled out. It does not open a device or transfer data, and the other systems report no support. Tested with a fake device tree, not with real hardware. Part of #5659.
+- A new package `video.mp4` (Persian `ویدیو.ام‌پی‌فور`) writes MP4 files from H.264 frames and AAC or Opus sound, to a file or to memory, with rotation for portrait recordings. Part of #5652.
+- `tls.VerifySignature` checks RSA and ECDSA signatures with a public key or certificate, `tls.VerifyChainPEM` checks a certificate chain against roots you choose without a hostname, and `tls.CertExtensionPEM` reads a certificate extension, for attestation and signed challenges on a server. Part of #5690.
+- `device.system` on Linux also reports the lid, the screen lock and user switches, memory pressure, the network coming and going, and changes of the system language, time zone and clock. Part of #5693.
+- `device.system` works in Android apps: power, heat, displays, screen lock, memory pressure, network, language, time zone and clock. Not tried on a phone. Part of #5693.
+- Native pages have an accessibility tree (roles, names, values, states and focus) that `ui.AccessDump()` prints, and Android apps give it to TalkBack with touch exploration, click, text entry and slider steps. Not tried with a screen reader on a phone yet. Part of #5668.
+- `web.worker` starts a Web Worker from a Salam script and passes text both ways, so long work does not freeze the page. `docs/design/WEB_WORKERS.md` describes what is left for threads. Part of #5681.
+- `device.files` works on Windows: picking one or many files and "Save as" through the system's Open and Save dialogs. Cross compiled and linked, not run on Windows. Part of #5666.
+- `web.kv` is a key and value store on IndexedDB, and `web.opfs` reads and writes text files in the private file system of the browser. Both answer through a callback and report failure on targets without a browser. Part of #5679.
 - `device.transfer` works on Linux, Windows and macOS: downloads and uploads run in the running program, are kept on disk and go on at the next launch, and downloads continue with HTTP ranges. Windows was built, not run; macOS was only type checked. Part of #5691.
 - `device.printer` works on Windows: the printer list, printing a file with the program that owns it, and raw data (such as ESC/POS receipts) straight to the spooler. Paper, landscape and grayscale are refused for shell printing, because Windows takes them from that program. Built for x86-64 and x86 Windows, not run on Windows. Part of #5672.
 - Packages can bring Android code: a `[plugin.android]` table adds Java and Kotlin sources, Gradle dependencies and manifest entries to the app build, and `gui.plugin` (Persian `رابط گرافیکی.افزونه`) calls it. Part of #5685.
@@ -209,6 +219,12 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - `net.http.session` kept the strings it was given, so a value taken from the request (`http.Query`, `http.Form`) was freed memory on the next request. The memory store now keeps its own copies and frees them when a session is replaced, destroyed or expires, and `Load`, `Get` and `Start` hand out copies: `Start` and `StartLazy` free them when the request ends, `session.Free` frees them for sessions from `Get`. A string read with `session.Value` is therefore valid until the request ends (or `session.Free`); keep it longer with `str.Clone`. The SQL and Redis stores no longer leak the decoded values. Fixes #6354.
+- `device.midiport` on Linux closes an open port when its device is pulled out, also when an identical one is back before the next update. Before, the port list looked unchanged, so the old file stayed open and `IsOpen` stayed true. Tested with a fake device folder, not with real hardware. Fixes #6044.
+- 32-bit Windows programs that use `device.midiport`, `device.gamepad`, `device.system` or `device.screen` link again. `LoadLibraryA`, `GetMessageTime`, `VirtualFree` and four functions of `device.screen` were missing from the list of stdcall functions, so the link failed with `undefined symbol: _LoadLibraryA`. Fixes #6318.
+- The compiler passes its own ownership check again: `salam check compiler/main.salam` failed with E347 in the code for `salam check --all-profiles`. Fixes #6339.
+- `tls` refuses a DER length that would overflow its reader and an ECDSA signature with bytes after it, and certificate times are compared and written in UTC instead of local time. Fixes #6360, fixes #6361.
+- Android: when an app moved to a display with another pixel density (Samsung DeX, an external screen, a foldable) the page kept the old scale. The new density now reaches the page. Not tried on a device. Part of #5699.
+- Android: when the user refuses the step counter permission, `device.sensor` no longer reports the step counter as running. `IsRunning` turns false once the answer arrives. Not tried on a phone. Part of #5654.
 - The C backend builds programs that use `gui.device` on Linux together with `net.http` again: `os.dbus` declared `connect` with another type than the sockets of std.
 - `net.webrtc.peer` kept the fingerprint of a `SetRemoteDescription` that failed, so
   a second call could never connect.

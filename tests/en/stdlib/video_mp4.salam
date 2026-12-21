@@ -1,0 +1,177 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import fs
+import mem
+import os
+import str
+import video.mp4
+
+func number(p: u8*, at: int, count: int): int:
+    mut v := 0
+    repeat count in i:
+        v = (v << 8) | (p[at + i] as int)
+    end
+    ret v
+end
+
+func name(p: u8*, at: int): str:
+    mut b := str.NewBuilder()
+    repeat 4 in i:
+        str.BufAppendChar(b, p[at + i] as int)
+    end
+    out := str.Clone(str.BufStr(b))
+    str.BufFree(b)
+    ret out
+end
+
+func dump(p: u8*, at: int, count: int): str:
+    mut b := str.NewBuilder()
+    repeat count in i:
+        c := p[at + i] as int
+        str.BufAppendChar(b, "0123456789abcdef"[c >> 4] as int)
+        str.BufAppendChar(b, "0123456789abcdef"[c & 15] as int)
+    end
+    out := str.Clone(str.BufStr(b))
+    str.BufFree(b)
+    ret out
+end
+
+func holds(kind: str): bool:
+    ret kind == "moov" or kind == "trak" or kind == "edts" or kind == "mdia" or kind == "minf" or kind == "stbl" or kind == "dinf"
+end
+
+func walk(p: u8*, from: int, stop: int, depth: int):
+    mut at := from
+    until at < stop:
+        mut size := number(p, at, 4)
+        kind := name(p, at + 4)
+        mut head := 8
+        if size == 1:
+            size = number(p, at + 12, 4)
+            head = 16
+        end
+        print depth, kind, size
+        if holds(kind):
+            println ""
+            walk(p, at + head, at + size, depth + 1)
+        else kind != "mdat" and size - head <= 96:
+            println " " + dump(p, at + head, size - head)
+        else:
+            println ""
+        end
+        at += size
+    end
+end
+
+func digit(c: int): int:
+    ret c <= 57 ? c - 48 : c - 87
+end
+
+func bytes(hex: str): u8*:
+    p := mem.AllocateZeroed((hex.Len() / 2 + 1) as u64) as u8*
+    repeat hex.Len() / 2 in i:
+        p[i] = (digit(hex[i * 2] as int) * 16 + digit(hex[i * 2 + 1] as int)) as u8
+    end
+    ret p
+end
+
+func show(w &: mp4.Writer, label: str, hex: str, time: i64, key: bool):
+    p := bytes(hex)
+    println label, w.Video(p, hex.Len() / 2, time, key)
+    mem.Free(p as void*)
+end
+
+func hear(w &: mp4.Writer, label: str, hex: str, time: i64):
+    p := bytes(hex)
+    println label, w.Audio(p, hex.Len() / 2, time)
+    mem.Free(p as void*)
+end
+
+func record(w &: mp4.Writer):
+    config := "000000016742c00ada0000000168ce3880"
+    idr := "00000001091000000165888421"
+    delta := "00000001419a02"
+    sound := "f8fffe"
+    show(w, "picture before the parameter sets", idr, 0, true)
+    show(w, "parameter sets only", config, 0, false)
+    show(w, "delta first", delta, 0, false)
+    show(w, "no start code", "65888421", 0, true)
+    show(w, "key", idr, 1000, false)
+    hear(w, "sound", sound, 1100)
+    show(w, "delta", delta, 1040, false)
+    show(w, "same time", delta, 1040, false)
+    show(w, "new parameter sets", "000000016764000ada", 1050, false)
+    show(w, "same parameter sets", config, 1050, false)
+    hear(w, "sound", sound, 1120)
+    hear(w, "sound after a pause", sound, 1500)
+    hear(w, "sound backwards", sound, 1200)
+    hear(w, "packet too long", "fb3f", 1520)
+    show(w, "next key", idr, 1100, true)
+end
+
+func refused(label: str, settings: mp4.Settings):
+    mut w := mp4.NewWriter(settings)
+    println label, w.Ready()
+    w.Free()
+end
+
+func main:
+    refused("nothing to write", mp4.Settings {})
+    refused("too wide", mp4.Settings { width = 20000, height = 10 })
+    refused("odd turn", mp4.Settings { width = 16, height = 16, rotation = 45 })
+    refused("too many channels", mp4.Settings { audio_channels = 3 })
+    refused("opus rate", mp4.Settings { audio_channels = 1, audio_rate = 44100 })
+    refused("aac rate", mp4.Settings { audio_channels = 1, aac = true, audio_rate = 44000 })
+
+    settings := mp4.Settings { width = 16, height = 16, rotation = 90, audio_channels = 1 }
+    mut w := mp4.NewWriter(settings)
+    println "ready", w.Ready()
+    record(w)
+    println "close", w.Close()
+    println "close again", w.Close()
+    walk(w.Data(), 0, w.Size(), 0)
+
+    path := os.TempDir() + "/salam_video_mp4_test.mp4"
+    mut f := mp4.CreateFile(path, settings)
+    println "file ready", f.Ready()
+    record(f)
+    println "file close", f.Close()
+    saved := fs.ReadAllBytes(path)
+    mut same := saved.Len() == w.Size()
+    if same:
+        written := w.Data()
+        each i, b in saved:
+            same = same and b == written[i]
+        end
+    end
+    println "file matches memory", same
+    saved.Free()
+    f.Free()
+    w.Free()
+    _removed := os.Remove(path)
+
+    mut aac := mp4.NewWriter(mp4.Settings { audio_channels = 2, aac = true, audio_rate = 44100 })
+    hear(aac, "raw frame", "211004", 0)
+    hear(aac, "frame with a header", "fff15080017ffc2110", 23)
+    hear(aac, "header only", "fff15080017ffc", 46)
+    println "close", aac.Close()
+    walk(aac.Data(), 0, aac.Size(), 0)
+    aac.Free()
+
+    mut quiet := mp4.NewWriter(settings)
+    println "no frames", quiet.Close(), quiet.Size()
+    quiet.Free()
+    bad := mp4.CreateFile("/nonexistent/folder/a.mp4", settings)
+    println "bad path", bad.Ready()
+end

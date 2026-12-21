@@ -8,6 +8,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `device.screen` (`دستگاه.حفاظت تصویر`): keep the app out of screenshots and
+  screen recordings on Android and Windows. (Part of #5671)
+
 - Android TV: the arrows of the remote move the focus in native pages, the
   middle button presses, and `--tv` (or `tv = true`) adds the TV launcher
   entry. (Part of #5699)

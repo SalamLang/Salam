@@ -9,6 +9,15 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Added
 
 - `ai.ocr` reads the text in pictures, Persian included, through an installed Tesseract. Part of #5689.
+- `device.telephony` opens the dialer and the message composer on every platform, and on Android reads the SIM cards and call state, sends SMS and runs USSD codes. Not tried on a phone. Part of #5700.
+- `net.escl` scans from network scanners over eSCL (AirScan): capabilities, flatbed and document feeder, and a multi page PDF of the scans. Part of #5695.
+- `encoding.ical` reads and writes iCalendar (`.ics`) files: events, tasks and reminders, with Persian text, folded lines and dates. Part of #5678.
+- `encoding.datamatrix` makes DataMatrix (ECC 200) codes from any text as SVG or an image, and `encoding.barcode` makes and reads UPC-E. Checked against an independent reader. Part of #5688.
+- New package `geocode`: addresses to coordinates and back with a Nominatim compatible server (`Search`, `Reverse`, and the URL and answer functions for web builds).
+- Native windows and pages can ignore a palm while a pen is in use: `window.SetPalmRejection(true, ms)` drops finger events while the pen touches or hovers and for `ms` milliseconds after it.
+- `device.sensor` reads the sensors of Linux laptops and boards (accelerometer, gyroscope, magnetometer, pressure and light from the kernel iio devices), and has `Update()` for terminal programs.
+- `device.system` works in web builds: mains or battery from the Battery Status API, the thermal state from the Compute Pressure API and the screen size, where the browser has them.
+- A new package `net.http.download` (Persian `شبکه.اچ تی تی پی.بارگیری`) saves a large file over HTTP in parts and goes on where it stopped after a lost connection or a restart, using range requests and a check that the file on the server is still the same. Part of #5691.
 - A new package `push` (Persian `اعلان گوشی`) sends notifications from a server to Android and iOS apps: Firebase Cloud Messaging (HTTP v1) with a service account, and Apple Push Notification service over HTTP/2 with a `.p8` key. Part of #5665.
 - `device.screen` (`دستگاه.حفاظت تصویر`): keep the app out of screenshots and
   screen recordings on Android and Windows. (Part of #5671)
@@ -23,7 +32,6 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - `device.cast` (`دستگاه.پخش`): find DLNA/UPnP TVs and speakers on the local
   network and play, pause, seek and set the volume. (Part of #5694)
-
 - Installable web apps (`pwa = true`) show push messages: the service worker displays them and opens the app on a click, `web.pwa` has `Subscribe` and `Unsubscribe`, and `webpush.SubscriptionFrom` reads the subscription on the server. `maskable_icon` in `[web]` adds a maskable icon to the manifest. Part of #5679.
 - `net.webrtc.peer` connects WebRTC data channels over UDP: create an offer or answer, pass it to the other side and send text and bytes. With Chromium on the same machine it works in both directions, as offerer and as answerer. No audio, video or TURN yet. Part of #5653.
 - `web.passkey` can suggest passkeys in the name field of a sign-in form: give the field `autocomplete = "username webauthn"` and call `SuggestSignIn`; `HasSuggestions` says whether the browser can. Checked in headless Chromium with a virtual authenticator. Part of #5683.

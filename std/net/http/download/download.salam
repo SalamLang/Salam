@@ -1,0 +1,435 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "net/http/download"
+@fa "بارگیری"
+package download
+
+import compress
+import conv
+import fs
+import mem
+import net.http
+import os
+import str
+import time
+
+if not defined(SALAM_JS):
+    extern:
+        func fwrite(ptr: void*, size: u64, nmemb: u64, stream: void*): u64
+        func fclose(stream: void*): int
+    end
+end
+
+@en "Options"
+@fa "گزینه‌ها"
+pub struct Options:
+    @en "headers"
+    @fa "سرآیندها"
+    pub headers: str = ""
+    @en "chunk_bytes"
+    @fa "اندازه تکه"
+    pub chunk_bytes: int = 4194304
+    @en "retries"
+    @fa "دفعه‌های دوباره"
+    pub retries: int = 5
+    @en "retry_ms"
+    @fa "مکث میان دفعه‌ها"
+    pub retry_ms: int = 1000
+    @en "timeout_ms"
+    @fa "مهلت"
+    pub timeout_ms: int = 120000
+    @en "max_redirects"
+    @fa "بیشترین تغییرمسیر"
+    pub max_redirects: int = 5
+    @en "max_whole_bytes"
+    @fa "بیشینه یکجا"
+    pub max_whole_bytes: int = 268435456
+end
+
+@en "Result"
+@fa "نتیجه"
+pub struct Result:
+    @en "ok"
+    @fa "موفق"
+    pub ok: bool = false
+    @en "status"
+    @fa "وضعیت"
+    pub status: int = 0
+    @en "bytes"
+    @fa "بایت‌ها"
+    pub bytes: i64 = 0
+    @en "total"
+    @fa "کل"
+    pub total: i64 = -1
+    @en "resumed"
+    @fa "ازسرگرفته"
+    pub resumed: bool = false
+    @en "stopped"
+    @fa "متوقف"
+    pub stopped: bool = false
+    @en "error"
+    @fa "خطا"
+    pub error: str = ""
+end
+
+struct _State:
+    pub have: i64 = 0
+    pub total: i64 = -1
+    pub validator: str = ""
+    pub whole: bool = false
+end
+
+struct _Range:
+    pub ok: bool = false
+    pub from: i64 = -1
+    pub to_at: i64 = -1
+    pub total: i64 = -1
+end
+
+func _part_of(path: str): str:
+    ret path + ".part"
+end
+
+func _info_of(path: str): str:
+    ret path + ".part.info"
+end
+
+func _drop(path: str):
+    part := _part_of(path)
+    info := _info_of(path)
+    if os.Exists(part):
+        _r := os.Remove(part)
+    end
+    if os.Exists(info):
+        _i := os.Remove(info)
+    end
+end
+
+func _size_of(path: str): i64:
+    if not os.Exists(path):
+        ret 0
+    end
+    size := os.FileSize(path)
+    ret size < 0 ? 0 as i64 : size
+end
+
+func _load(url: str, path: str): _State:
+    mut state := _State {}
+    info := _info_of(path)
+    if not os.Exists(info):
+        ret state
+    end
+    text := fs.ReadText(info)
+    lines := text.Split("\n")
+    if lines.Len() >= 3 and lines[0] == url and lines[1].Len() > 0:
+        state.validator = str.Clone(lines[1])
+        state.total = conv.ParseIntOr(lines[2], -1)
+        state.have = _size_of(_part_of(path))
+    end
+    ret state
+end
+
+func _save(url: str, path: str, state: _State): bool:
+    text := url + "\n" + state.validator + "\n" + conv.FormatInt(state.total) + "\n"
+    ret fs.WriteText(_info_of(path), text) == text.Len()
+end
+
+func _write(path: str, data: void*, n: int, append: bool): bool:
+    if defined(SALAM_JS):
+        ret false
+    else:
+        f := fs.Open(path, append ? "ab" : "wb")
+        if f == null:
+            ret false
+        end
+        mut good := true
+        if n > 0:
+            good = fwrite(data, 1 as u64, n as u64, f as void*) == (n as u64)
+        end
+        if fclose(f as void*) != 0:
+            good = false
+        end
+        ret good
+    end
+end
+
+func _header_block(headers: str, bad &: str): str:
+    mut out := ""
+    if headers.Len() == 0:
+        ret out
+    end
+    lines := headers.Split("\n")
+    each line in lines:
+        clean := str.Trim(line)
+        if clean.Len() == 0:
+            continue
+        end
+        if str.StartsWithFold(clean, "range:") or str.StartsWithFold(clean, "if-range:"):
+            bad = "the Range and If-Range headers are set by the download itself"
+        end
+        out += clean + "\r\n"
+    end
+    ret out
+end
+
+func _content_range(value: str): _Range:
+    mut r := _Range {}
+    text := str.Trim(value)
+    if not str.StartsWithFold(text, "bytes "):
+        ret r
+    end
+    rest := str.Trim(text.Substr(6, text.Len() - 6))
+    slash := rest.Find("/")
+    if slash < 0:
+        ret r
+    end
+    size := rest.Substr(slash + 1, rest.Len() - slash - 1)
+    if size != "*":
+        r.total = conv.ParseIntOr(size, -1)
+        if r.total < 0:
+            ret r
+        end
+    end
+    span := rest.Substr(0, slash)
+    if span == "*":
+        r.ok = true
+        ret r
+    end
+    dash := span.Find("-")
+    if dash <= 0:
+        ret r
+    end
+    r.from = conv.ParseIntOr(span.Substr(0, dash), -1)
+    r.to_at = conv.ParseIntOr(span.Substr(dash + 1, span.Len() - dash - 1), -1)
+    r.ok = r.from >= 0 and r.to_at >= r.from and (r.total < 0 or r.to_at < r.total)
+    ret r
+end
+
+func _validator(head: str): str:
+    tag := http.HeaderValue(head, "ETag")
+    if tag.Len() > 0 and not tag.StartsWith("W/"):
+        ret str.Clone(tag)
+    end
+    ret str.Clone(http.HeaderValue(head, "Last-Modified"))
+end
+
+func _passing(status: int): bool:
+    ret status == 0 or status == 408 or status == 429 or status >= 500
+end
+
+func _finish(path: str, size: i64): str:
+    part := _part_of(path)
+    if _size_of(part) != size or not os.Exists(part):
+        ret "the finished file has the wrong size"
+    end
+    if os.Exists(path):
+        _r := os.Remove(path)
+    end
+    if os.Move(part, path) != 0:
+        ret "the finished file could not be renamed"
+    end
+    info := _info_of(path)
+    if os.Exists(info):
+        _i := os.Remove(info)
+    end
+    ret ""
+end
+
+func _failed(out: Result, why: str): Result:
+    mut r := out
+    r.error = why
+    ret r
+end
+
+func _done(out: Result, path: str, size: i64): Result:
+    mut r := out
+    why := _finish(path, size)
+    r.ok = why.Len() == 0
+    r.error = why
+    r.bytes = size
+    r.total = size
+    ret r
+end
+
+func _run(
+    client &: http.Client, url: str, path: str, options: Options, progress: func (i64, i64) bool
+): Result:
+    mut out := Result {}
+    mut bad := ""
+    user := _header_block(options.headers, bad)
+    if bad.Len() > 0:
+        ret _failed(out, bad)
+    end
+    chunk := options.chunk_bytes < 1 ? 4194304 : options.chunk_bytes
+    mut state := _load(url, path)
+    if state.have == 0:
+        _drop(path)
+        state = _State {}
+    end
+    out.resumed = state.have > 0
+    mut failures := 0
+    mut restarts := 0
+    until true:
+        mut block := user
+        if not state.whole:
+            block += "Range: bytes=" + conv.FormatInt(state.have) + "-" + conv.FormatInt(
+                state.have + (chunk as i64) - 1
+            ) + "\r\n"
+            if state.have > 0:
+                block += "If-Range: " + state.validator + "\r\n"
+            end
+        end
+        mut r := client.RequestBytes("GET", url, block, "")
+        status := r.status
+        out.status = status
+        mut why := r.err.Len() > 0 ? str.Clone(r.err) : ""
+        head := r.head
+        got := r.body.len
+        data := r.body.data
+        mut again := false
+        mut restart := false
+        mut finished := false
+        mut size := 0 as i64
+        if why.Len() > 0 and status == 206 and not state.whole:
+            state.whole = true
+            restart = true
+        else why.Len() > 0 or _passing(status):
+            if why.Len() == 0:
+                why = "HTTP " + conv.FormatInt(status as i64)
+            end
+            again = true
+        else status == 200:
+            if not _write(_part_of(path), data, got, false):
+                why = "the file could not be written"
+            else:
+                out.resumed = false
+                finished = true
+                size = got as i64
+            end
+        else status == 206:
+            span := _content_range(http.HeaderValue(head, "Content-Range"))
+            tag := _validator(head)
+            if state.whole:
+                why = "the server sent a part that was not asked for"
+            else not span.ok or span.from != state.have or (got as i64) != span.to_at - span.from +
+                1:
+                state.whole = true
+                restart = true
+            else state.have > 0 and
+                (tag != state.validator or (state.total >= 0 and span.total != state.total)):
+                restart = true
+            else state.have == 0 and tag.Len() == 0 and span.total != (got as i64):
+                state.whole = true
+                restart = true
+            else:
+                if state.have == 0:
+                    state.validator = tag
+                    state.total = span.total
+                    if not _save(url, path, state):
+                        why = "the state file could not be written"
+                    end
+                end
+                if why.Len() == 0 and not _write(_part_of(path), data, got, state.have > 0):
+                    why = "the file could not be written"
+                end
+                if why.Len() == 0:
+                    state.have += got as i64
+                    failures = 0
+                    size = state.have
+                    finished = state.total >= 0 ? state.have >= state.total : got < chunk
+                    out.bytes = state.have
+                    out.total = state.total
+                    if not progress(state.have, state.total) and not finished:
+                        out.stopped = true
+                        why = "stopped"
+                    end
+                end
+            end
+        else status == 416 and state.have > 0:
+            span := _content_range(http.HeaderValue(head, "Content-Range"))
+            if span.ok and span.total == state.have:
+                finished = true
+                size = state.have
+            else:
+                restart = true
+            end
+        else:
+            why = "HTTP " + conv.FormatInt(status as i64)
+        end
+        http.FreeResponseText(r)
+        compress.BufFree(r.body)
+        if head.Len() > 0:
+            mem.Free(head as void*)
+        end
+        if restart:
+            restarts++
+            if restarts > 3:
+                ret _failed(out, "the file on the server keeps changing or its ranges are broken")
+            end
+            _drop(path)
+            whole := state.whole
+            state = _State { whole = whole }
+            out.resumed = false
+            out.bytes = 0
+            continue
+        end
+        if again:
+            failures++
+            if failures > options.retries:
+                ret _failed(out, why)
+            end
+            time.Sleep(options.retry_ms * failures)
+            continue
+        end
+        if why.Len() > 0:
+            ret _failed(out, why)
+        end
+        if finished:
+            ret _done(out, path, size)
+        end
+    end
+end
+
+@en "Partial"
+@fa "بایت‌های ناتمام"
+pub func Partial(path: str): i64:
+    ret _size_of(_part_of(path))
+end
+
+@en "Discard"
+@fa "دورریختن"
+pub func Discard(path: str):
+    _drop(path)
+end
+
+@en "FetchWith"
+@fa "بارگیری با پیشرفت"
+pub func FetchWith(url: str, path: str, options: Options, progress: func (i64, i64) bool): Result:
+    if path.Len() == 0:
+        ret Result { error = "no path to save to" }
+    end
+    mut client := http.NewClient()
+    defer client.Free()
+    client.SetMaxRedirects(options.max_redirects)
+    client.SetTimeout(options.timeout_ms)
+    most := options.max_whole_bytes > options.chunk_bytes ? options.max_whole_bytes : options.chunk_bytes
+    client.SetMaxBody(most)
+    ret _run(client, url, path, options, progress)
+end
+
+@en "Fetch"
+@fa "بارگیری پرونده"
+pub func Fetch(url: str, path: str, options: Options = Options {}): Result:
+    ret FetchWith(url, path, options, (_have: i64, _all: i64): ret true end)
+end

@@ -102,6 +102,12 @@ mut ac_sel := -1
 mut ac_on := false
 mut ac_start := 0
 mut g_pending_translate := ""
+mut g_cache_ms := -1
+mut g_job_t0 := 0.0
+mut g_err_pos := -1
+mut g_err_end := -1
+mut g_err_line := 0
+mut el_errbar := 0 as i64
 mut g_cache := Outputs {}
 mut g_cache_base := ""
 mut g_cache_ready := false
@@ -179,6 +185,26 @@ func T(key: str): str:
         "compiler_crashed":
             if g_lang == "fa": ret "کامپایلر روی این برنامه از کار افتاد" end
             ret "the compiler crashed on this program"
+        end
+        "err_line":
+            if g_lang == "fa": ret "خط " end
+            ret "Line "
+        end
+        "err_col":
+            if g_lang == "fa": ret "، ستون " end
+            ret ", column "
+        end
+        "err_fix":
+            if g_lang == "fa": ret "راه‌حل: " end
+            ret "Fix: "
+        end
+        "err_jump":
+            if g_lang == "fa": ret "رفتن به خط خطا" end
+            ret "Go to the error"
+        end
+        "ms":
+            if g_lang == "fa": ret " میلی‌ثانیه" end
+            ret " ms"
         end
         "custom":
             if g_lang == "fa": ret "سفارشی" end
@@ -1146,6 +1172,120 @@ func store_outputs(base: str, outputs: Outputs):
     g_cache_ready = true
 end
 
+func ms_since(t0: f64): int:
+    d := dom.Now() - t0
+    if d < 0.0: ret 0 end
+    ret d as int
+end
+
+func is_word_byte(c: int): bool:
+    ret is_alpha(c) or (c >= 48 and c <= 57)
+end
+
+func digits_at(s: str, from: int): int:
+    mut j := from
+    until j < s.Len() and cc(s, j) >= 48 and cc(s, j) <= 57:
+        j++
+    end
+    ret j
+end
+
+func clear_error_marks():
+    rows := dom.QueryAll(".ln-row.err")
+    n := dom.CountOf(rows)
+    mut i := 0
+    until i < n:
+        dom.RemoveClass(dom.ItemAt(rows, i), "err")
+        i++
+    end
+end
+
+func show_error_bar(show: bool, out: str, src: str):
+    clear_error_marks()
+    g_err_pos = -1
+    g_err_end = -1
+    g_err_line = 0
+    mut arrow := -1
+    if show: arrow = out.Find(" --> ") end
+    if arrow < 0:
+        dom.SetBool(el_errbar, "hidden", true)
+        ret
+    end
+    mut colon := find_from(out, ":", arrow + 5)
+    until colon >= 0 and digits_at(out, colon + 1) == colon + 1:
+        colon = find_from(out, ":", colon + 1)
+        if colon < 0: break end
+    end
+    if colon < 0:
+        dom.SetBool(el_errbar, "hidden", true)
+        ret
+    end
+    le := digits_at(out, colon + 1)
+    line_no := out.Substr(colon + 1, le - colon - 1).ToInt()
+    mut col_no := 1
+    if le < out.Len() and cc(out, le) == 58:
+        ce := digits_at(out, le + 1)
+        if ce > le + 1: col_no = out.Substr(le + 1, ce - le - 1).ToInt() end
+    end
+    hs := line_start_of(out, arrow)
+    he := line_end_of(out, hs)
+    mut head := out.Substr(hs, he - hs)
+    colon2 := head.Find(": ")
+    if colon2 >= 0: head = head.Substr(colon2 + 2, head.Len() - colon2 - 2) end
+    nx := find_from(out, "\nerror", he)
+    nx2 := find_from(out, "\nwarning", he)
+    mut stop := out.Len()
+    if nx >= 0 and nx < stop: stop = nx end
+    if nx2 >= 0 and nx2 < stop: stop = nx2 end
+    block := out.Substr(he, stop - he)
+    mut fix := ""
+    mut eqp := block.Find("\n  = ")
+    until eqp >= 0:
+        fe := line_end_of(block, eqp + 1)
+        entry := block.Substr(eqp + 5, fe - eqp - 5)
+        colon3 := entry.Find(": ")
+        if colon3 >= 0: fix = entry.Substr(colon3 + 2, entry.Len() - colon3 - 2) end
+        eqp = find_from(block, "\n  = ", fe)
+    end
+    if line_no < 1 or line_no > line_count(src):
+        dom.SetBool(el_errbar, "hidden", true)
+        ret
+    end
+    mut ls := 0
+    mut k := 1
+    until k < line_no:
+        ls = line_end_of(src, ls) + 1
+        k++
+    end
+    le_pos := line_end_of(src, ls)
+    mut at := ls + col_no - 1
+    if at >= le_pos: at = ls end
+    mut stop_tok := at
+    until stop_tok < le_pos and is_word_byte(cc(src, stop_tok)):
+        stop_tok++
+    end
+    if stop_tok == at and at < le_pos: stop_tok = at + 1 end
+    g_err_pos = at
+    g_err_end = stop_tok
+    g_err_line = line_no
+    mut label := T("err_line") + line_no + T("err_col") + col_no + ": " + head
+    if str.Len(fix) > 0: label = label + " · " + T("err_fix") + fix end
+    dom.SetText(el_errbar, label)
+    dom.SetAttr(el_errbar, "title", T("err_jump"))
+    dom.SetBool(el_errbar, "hidden", false)
+    rows := dom.QueryAll(".ln-row")
+    if dom.CountOf(rows) >= line_no:
+        dom.AddClass(dom.ItemAt(rows, line_no - 1), "err")
+    end
+end
+
+func jump_to_error():
+    if g_err_pos < 0: ret end
+    _f := dom.Call0(el_code, "focus")
+    set_sel(g_err_pos, g_err_end)
+    caret_into_view()
+end
+
 func show_result(view: str, src: str, force: bool):
     key := view + "|" + cache_base(src)
     out := cache_out(view)
@@ -1176,6 +1316,10 @@ func show_result(view: str, src: str, force: bool):
         end
     end
     set_status(failed ? "error" : "done", failed ? "err" : "ok")
+    if g_cache_ms >= 0:
+        dom.SetText(el_status, T(failed ? "error" : "done") + " · " + g_cache_ms + T("ms"))
+    end
+    show_error_bar(view == "run" and g_mode == "app" and failed, out, src)
 end
 
 func show_fresh(src: str, force: bool):
@@ -1192,6 +1336,7 @@ func post_job(src: str, base: str, force: bool):
     g_job_force = force
     obj_ctor := salam_js_global("Object")
     msg := obj_ctor()
+    g_job_t0 = dom.Now()
     dom.SetNum(msg, "id", g_job_id as f64)
     dom.SetStr(msg, "src", src)
     dom.SetStr(msg, "lang", g_lang)
@@ -1220,7 +1365,10 @@ func run_now():
         post_job(src, base, force)
         ret
     end
-    store_outputs(base, call_compiler(src, g_lang, g_mode))
+    t0 := dom.Now()
+    outs := call_compiler(src, g_lang, g_mode)
+    g_cache_ms = ms_since(t0)
+    store_outputs(base, outs)
     show_fresh(src, force)
 end
 
@@ -1233,6 +1381,7 @@ end
 func finish_job(outputs: Outputs):
     dom.ClearTimeout(job_timer)
     g_job_busy = false
+    g_cache_ms = ms_since(g_job_t0)
     store_outputs(g_job_base, outputs)
     if g_job_again:
         run_waiting()
@@ -2399,6 +2548,8 @@ func Init():
     el_output = by_id("output")
     el_preview = by_id("preview")
     el_status = by_id("status")
+    el_errbar = by_id("errbar")
+    dom.OnEvent(el_errbar, "click", (): ret jump_to_error() end)
     el_run_btn = by_id("run")
     el_autorun_btn = by_id("autorun")
     el_theme_btn = by_id("theme")

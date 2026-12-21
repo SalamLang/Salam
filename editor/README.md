@@ -103,6 +103,15 @@ fps, remembered in `localStorage`), a loop toggle, and **Raw**, which drops
 back to the whole unanimated text. Copy always copies the whole output, not
 just the frame on screen.
 
+## Errors and timing
+
+When a console program fails to compile, a line above the output gives the line
+and column of the first error, the compiler's message and its fix text. Click
+it to select the failing name in the editor; the line number in the gutter is
+marked red until the next run. The status line ends with the time of the last
+run in milliseconds, measured around the whole call into the compiler (it
+includes the worker round trip, and compile and run are not told apart).
+
 ## ↩️ Undo and redo
 
 A textarea keeps an undo stack of its own, but the browser throws it away the

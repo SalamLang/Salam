@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `gui.device` on Linux and Windows desktops can take links: `RegisterURLScheme` and `UnregisterURLScheme` make the program the handler of `myapp:` links for the current user, and `LaunchURL` and `OnOpenURL` now give the link the program was started with. `CanRegisterURLScheme` says whether it is possible. Windows was type checked and linked, not run. Part of #5664.
 - `video.webm` writes WebM files from VP8 frames and Opus packets, to a file as the recording runs (`webm.CreateFile`) or into memory (`webm.NewWriter`), with an index for seeking and the length written on `Close`. Persian `ویدیو.وب ام`. Part of #5652.
 - `device.camera` has a test pattern camera on every platform: `camera.UseTestPattern(true)` (Persian `دوربین.به کارگیری الگوی آزمایشی`) replaces the real cameras with two made up ones that deliver known colour bars, so camera code can be tested without a camera or a permission dialog; `camera.NextTestFrame()` makes the next frame and runs the hooks. Part of #5649.
 - `device.sound` has a Windows backend (`winmm`, loaded when first used): capture and playback on the default devices with the same calls as on Linux. It cross-builds for x86-64 and x86 Windows; it has not been run on Windows. Part of #5662.

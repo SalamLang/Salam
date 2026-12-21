@@ -154152,6 +154152,12 @@ pub status: str = ""
 @en "rrule"
 @fa "قاعده دوره‌ای"
 pub rrule: str = ""
+@en "exdates"
+@fa "استثناها"
+pub exdates: Vector<Time> = Vector {}
+@en "rdates"
+@fa "افزوده‌ها"
+pub rdates: Vector<Time> = Vector {}
 @en "start"
 @fa "آغاز"
 pub start: Time = Time {}
@@ -154265,6 +154271,10 @@ each s in cal.owned:
 _release(s)
 end
 cal.owned.Free()
+each e in cal.events:
+e.exdates.Free()
+e.rdates.Free()
+end
 cal.events.Free()
 cal.todos.Free()
 cal.name = ""
@@ -154454,6 +154464,38 @@ i++
 end
 ret total * sign
 end
+func _dates(l: _Line, out &: Vector<Time>, owned &: Vector<str>) throw:
+n := l.value.Len()
+mut from_pos := 0
+mut i := 0
+until i <= n:
+if i == n or (l.value[i] as int) == 44:
+mut cut := i
+mut k := from_pos
+until k < i and (l.value[k] as int) != 47:
+k++
+end
+if k < i: cut = k end
+item := _Line {
+name = l.name,
+value = str.Substr(l.value, from_pos, cut - from_pos),
+zone = l.zone,
+date_only = l.date_only
+}
+if item.value != "":
+try:
+out.Push(try _time(item, owned))
+catch err:
+_release(item.value)
+throw err
+end
+end
+_release(item.value)
+from_pos = i + 1
+end
+i++
+end
+end
 func _after(t: Time, seconds: int): Time:
 mut r := FromUnix(ToUnix(t) + (seconds as i64))
 r.utc = t.utc
@@ -154472,6 +154514,8 @@ if l.name == "RRULE": e.rrule = _keep(l.value, owned) end
 if l.name == "DTSTART": e.start = try _time(l, owned) end
 if l.name == "DTEND": e.finish = try _time(l, owned) end
 if l.name == "DTSTAMP": e.stamp = try _time(l, owned) end
+if l.name == "EXDATE": try _dates(l, e.exdates, owned) end
+if l.name == "RDATE": try _dates(l, e.rdates, owned) end
 if l.name == "DURATION": length = _duration(l.value) end
 end
 func _todo_line(t &: Todo, l: _Line, owned &: Vector<str>) throw:
@@ -154550,6 +154594,594 @@ Free(cal)
 throw e
 end
 ret cal
+end
+package ical
+import str
+import calendar
+const _SECONDLY := 1
+const _MINUTELY := 2
+const _HOURLY := 3
+const _DAILY := 4
+const _WEEKLY := 5
+const _MONTHLY := 6
+const _YEARLY := 7
+const _MAX_PERIODS := 3000000
+struct _Rule:
+pub freq: int = 0
+pub interval: int = 1
+pub count: int = -1
+pub has_until: bool = false
+pub end_at: Time = Time {}
+pub wkst: int = 1
+pub bymonth: Vector<int> = Vector {}
+pub bymonthday: Vector<int> = Vector {}
+pub byday_n: Vector<int> = Vector {}
+pub byday_d: Vector<int> = Vector {}
+pub bysetpos: Vector<int> = Vector {}
+pub byhour: Vector<int> = Vector {}
+pub byminute: Vector<int> = Vector {}
+pub bysecond: Vector<int> = Vector {}
+end
+struct _Ctx:
+pub zone: calendar.Zone = calendar.Zone {}
+pub use_zone: bool = false
+pub from_i: i64 = 0
+pub until_i: i64 = 0
+pub limit: int = 0
+pub start: Time = Time {}
+pub ex_inst: Vector<i64> = Vector {}
+pub ex_days: Vector<i64> = Vector {}
+pub times: Vector<Time> = Vector {}
+pub insts: Vector<i64> = Vector {}
+end
+func _rule_free(r &: _Rule):
+r.bymonth.Free()
+r.bymonthday.Free()
+r.byday_n.Free()
+r.byday_d.Free()
+r.bysetpos.Free()
+r.byhour.Free()
+r.byminute.Free()
+r.bysecond.Free()
+end
+func _pieces(text: str, sep: int): Vector<str>:
+mut out := Vector {} as Vector<str>
+n := text.Len()
+mut from_pos := 0
+mut i := 0
+until i <= n:
+mut cut := i == n
+if i < n and (text[i] as int) == sep: cut = true end
+if cut:
+out.Push(str.Substr(text, from_pos, i - from_pos))
+from_pos = i + 1
+end
+i++
+end
+ret out
+end
+func _atoi(s: str, ok &: bool): int:
+n := s.Len()
+mut i := 0
+mut sign := 1
+if i < n and ((s[i] as int) == 43 or (s[i] as int) == 45):
+if (s[i] as int) == 45: sign = -1 end
+i++
+end
+if i >= n or n - i > 9:
+ok = false
+ret 0
+end
+mut v := 0
+until i < n:
+c := s[i] as int
+if c < 48 or c > 57:
+ok = false
+ret 0
+end
+v = v * 10 + c - 48
+i++
+end
+ret v * sign
+end
+func _ints(value: str, out &: Vector<int>, low: int, high: int, name: str) throw:
+mut items := _pieces(value, 44)
+defer _release_all(items)
+each item in items:
+mut ok := true
+v := _atoi(item, ok)
+if not ok or v == 0 and low > 0 or v < low or v > high:
+throw _fail("bad " + name + " in RRULE").OwnMessage()
+end
+out.Push(v)
+end
+end
+func _weekday(code: str): int:
+if code == "SU": ret 0 end
+if code == "MO": ret 1 end
+if code == "TU": ret 2 end
+if code == "WE": ret 3 end
+if code == "TH": ret 4 end
+if code == "FR": ret 5 end
+if code == "SA": ret 6 end
+ret -1
+end
+func _days(value: str, r &: _Rule) throw:
+mut items := _pieces(value, 44)
+defer _release_all(items)
+each item in items:
+n := item.Len()
+if n < 2: throw _fail("bad BYDAY in RRULE") end
+code := str.Substr(item, n - 2, 2)
+dw := _weekday(str.Upper(code))
+_release(code)
+mut ord := 0
+if n > 2:
+head := str.Substr(item, 0, n - 2)
+mut ok := true
+ord = _atoi(head, ok)
+_release(head)
+if not ok or ord == 0 or ord > 53 or ord < -53: throw _fail("bad BYDAY in RRULE") end
+end
+if dw < 0: throw _fail("bad BYDAY in RRULE") end
+r.byday_n.Push(ord)
+r.byday_d.Push(dw)
+end
+end
+func _freq(value: str): int:
+if value == "SECONDLY": ret _SECONDLY end
+if value == "MINUTELY": ret _MINUTELY end
+if value == "HOURLY": ret _HOURLY end
+if value == "DAILY": ret _DAILY end
+if value == "WEEKLY": ret _WEEKLY end
+if value == "MONTHLY": ret _MONTHLY end
+if value == "YEARLY": ret _YEARLY end
+ret 0
+end
+func _part(key: str, value: str, r &: _Rule) throw:
+mut ok := true
+if key == "FREQ":
+r.freq = _freq(str.Upper(value))
+if r.freq == 0: throw _fail("bad FREQ in RRULE") end
+else key == "INTERVAL":
+r.interval = _atoi(value, ok)
+if not ok or r.interval < 1: throw _fail("bad INTERVAL in RRULE") end
+else key == "COUNT":
+r.count = _atoi(value, ok)
+if not ok or r.count < 1: throw _fail("bad COUNT in RRULE") end
+else key == "UNTIL":
+mut owned := Vector {} as Vector<str>
+r.end_at = try _time(_Line { name = "UNTIL", value = value, date_only = value.Len() == 8 }, owned)
+owned.Free()
+r.has_until = true
+else key == "WKST":
+r.wkst = _weekday(str.Upper(value))
+if r.wkst < 0: throw _fail("bad WKST in RRULE") end
+else key == "BYMONTH":
+try _ints(value, r.bymonth, 1, 12, "BYMONTH")
+else key == "BYMONTHDAY":
+try _ints(value, r.bymonthday, -31, 31, "BYMONTHDAY")
+else key == "BYSETPOS":
+try _ints(value, r.bysetpos, -366, 366, "BYSETPOS")
+else key == "BYHOUR":
+try _ints(value, r.byhour, 0, 23, "BYHOUR")
+else key == "BYMINUTE":
+try _ints(value, r.byminute, 0, 59, "BYMINUTE")
+else key == "BYSECOND":
+try _ints(value, r.bysecond, 0, 59, "BYSECOND")
+else key == "BYDAY":
+try _days(value, r)
+else key == "BYYEARDAY" or key == "BYWEEKNO" or key == "RSCALE" or key == "SKIP":
+throw _fail("unsupported RRULE part " + key).OwnMessage()
+end
+end
+func _parse_rule(text: str, r &: _Rule) throw:
+mut parts := _pieces(text, 59)
+defer _release_all(parts)
+each part in parts:
+sign_at := str.Find(part, "=")
+if part != "" and sign_at > 0:
+key := str.Upper(str.Substr(part, 0, sign_at))
+value := str.Substr(part, sign_at + 1, part.Len() - sign_at - 1)
+try:
+try _part(key, value, r)
+catch err:
+_release(key)
+_release(value)
+throw err
+end
+_release(key)
+_release(value)
+end
+end
+if r.freq == 0: throw _fail("RRULE has no FREQ") end
+if r.freq < _DAILY and (r.byhour.Len() > 0 or r.byminute.Len() > 0 or r.bysecond.Len() > 0):
+throw _fail("BYHOUR, BYMINUTE and BYSECOND need FREQ=DAILY or longer")
+end
+end
+func _jdn(y: int, m: int, d: int): i64:
+ret calendar.GregorianToJDN(calendar.GregorianDate { year = y, month = m, day = d })
+end
+func _pseudo(jdn: i64, tod: int): i64:
+ret (jdn - (_EPOCH_DAY as i64)) * (86400 as i64) + (tod as i64)
+end
+func _day_of(p: i64): i64:
+mut d := p / (86400 as i64)
+if p % (86400 as i64) < (0 as i64): d-- end
+ret d + (_EPOCH_DAY as i64)
+end
+func _inst(p: i64, z: calendar.Zone, use: bool): i64:
+if not use: ret p end
+day := 86400 as i64
+before := calendar.ZoneOffsetSeconds(z, p - day) as i64
+after := calendar.ZoneOffsetSeconds(z, p + day) as i64
+first := p - before
+if before == after: ret first end
+second := p - after
+first_ok := (calendar.ZoneOffsetSeconds(z, first) as i64) == before
+second_ok := (calendar.ZoneOffsetSeconds(z, second) as i64) == after
+if first_ok and second_ok: ret first < second ? first : second end
+if second_ok: ret second end
+ret first
+end
+func _has(v &: Vector<int>, x: int): bool:
+each y in v:
+if y == x: ret true end
+end
+ret false
+end
+func _has64(v &: Vector<i64>, x: i64): bool:
+each y in v:
+if y == x: ret true end
+end
+ret false
+end
+func _sort64(v &: Vector<i64>):
+mut out := Vector {} as Vector<i64>
+each x in v:
+mut at := out.Len()
+mut seen := false
+until at > 0 and not seen and out.Get(at - 1) >= x:
+if out.Get(at - 1) == x: seen = true end
+at--
+end
+if not seen: out.Insert(at, x) end
+end
+v.Clear()
+each x in out:
+v.Push(x)
+end
+out.Free()
+end
+func _ordinal_ok(r &: _Rule, d: i64, g: calendar.GregorianDate, n: int, dim: int): bool:
+if n == 0: ret true end
+mut first := d
+mut last := d
+if r.freq == _MONTHLY or (r.freq == _YEARLY and r.bymonth.Len() > 0):
+first = d - ((g.day - 1) as i64)
+last = first + ((dim - 1) as i64)
+else r.freq == _YEARLY:
+first = _jdn(g.year, 1, 1)
+last = _jdn(g.year, 12, 31)
+else:
+ret true
+end
+if n > 0: ret (((d - first) / (7 as i64)) as int) + 1 == n end
+ret -(((last - d) / (7 as i64)) as int) - 1 == n
+end
+func _day_ok(r &: _Rule, d: i64, start_day: calendar.GregorianDate, start_wd: int, defaults: bool): bool:
+g := calendar.JDNToGregorian(d)
+dim := calendar.DaysInGregorianMonth(g.year, g.month)
+wd := calendar.Weekday(d)
+if r.bymonth.Len() > 0 and not _has(r.bymonth, g.month): ret false end
+if r.bymonthday.Len() > 0:
+mut hit := false
+each v in r.bymonthday:
+if (v > 0 and g.day == v) or (v < 0 and g.day == dim + 1 + v): hit = true end
+end
+if not hit: ret false end
+end
+if r.byday_d.Len() > 0:
+mut hit := false
+each i, dw in r.byday_d:
+if dw == wd and _ordinal_ok(r, d, g, r.byday_n.Get(i), dim): hit = true end
+end
+if not hit: ret false end
+end
+if defaults and r.bymonthday.Len() == 0 and r.byday_d.Len() == 0:
+if r.freq == _WEEKLY: ret wd == start_wd end
+if r.freq == _MONTHLY: ret g.day == start_day.day end
+if r.freq == _YEARLY:
+ret g.day == start_day.day and (r.bymonth.Len() > 0 or g.month == start_day.month)
+end
+end
+ret true
+end
+func _period(r &: _Rule, k: int, sd: calendar.GregorianDate, start_jdn: i64, start_wd: int, days &: Vector<i64>): bool:
+days.Clear()
+step := (k as i64) * (r.interval as i64)
+if r.freq == _DAILY:
+days.Push(start_jdn + step)
+else r.freq == _WEEKLY:
+week := start_jdn - (((start_wd - r.wkst + 7) % 7) as i64)
+base := week + step * (7 as i64)
+repeat 7 in i:
+days.Push(base + (i as i64))
+end
+else r.freq == _MONTHLY:
+total := (sd.year as i64) * (12 as i64) + ((sd.month - 1) as i64) + step
+y := (total / (12 as i64)) as int
+if y > 9999: ret false end
+m := ((total % (12 as i64)) as int) + 1
+first := _jdn(y, m, 1)
+repeat calendar.DaysInGregorianMonth(y, m) in i:
+days.Push(first + (i as i64))
+end
+else:
+y64 := (sd.year as i64) + step
+if y64 > (9999 as i64): ret false end
+y := y64 as int
+first := _jdn(y, 1, 1)
+repeat calendar.DaysInGregorianYear(y) in i:
+days.Push(first + (i as i64))
+end
+end
+ret true
+end
+func _tods(r &: _Rule, start_tod: int, out &: Vector<i64>):
+mut hs := Vector {} as Vector<int>
+mut ms := Vector {} as Vector<int>
+mut ss := Vector {} as Vector<int>
+if r.byhour.Len() == 0: hs.Push(start_tod / 3600) else:
+each v in r.byhour: hs.Push(v) end
+end
+if r.byminute.Len() == 0: ms.Push((start_tod / 60) % 60) else:
+each v in r.byminute: ms.Push(v) end
+end
+if r.bysecond.Len() == 0: ss.Push(start_tod % 60) else:
+each v in r.bysecond: ss.Push(v) end
+end
+each h in hs:
+each m in ms:
+each s in ss:
+out.Push(((h * 3600 + m * 60 + s) as i64))
+end
+end
+end
+hs.Free()
+ms.Free()
+ss.Free()
+_sort64(out)
+end
+func _stamp(c &: _Ctx, p: i64): Time:
+mut t := FromUnix(p)
+t.utc = c.start.utc
+t.date_only = c.start.date_only
+t.zone = c.start.zone
+ret t
+end
+func _add(c &: _Ctx, t: Time, inst: i64):
+mut at := c.insts.Len()
+until at > 0 and c.insts.Get(at - 1) >= inst:
+if c.insts.Get(at - 1) == inst: ret end
+at--
+end
+c.insts.Insert(at, inst)
+c.times.Insert(at, t)
+end
+func _excluded(c &: _Ctx, inst: i64, p: i64): bool:
+ret _has64(c.ex_inst, inst) or _has64(c.ex_days, _day_of(p))
+end
+func _consider(c &: _Ctx, p: i64): bool:
+if c.limit > 0 and c.times.Len() >= c.limit: ret true end
+inst := _inst(p, c.zone, c.use_zone)
+if inst >= c.until_i: ret true end
+if inst < c.from_i or _excluded(c, inst, p): ret false end
+_add(c, _stamp(c, p), inst)
+ret false
+end
+func _past_until(r &: _Rule, c &: _Ctx, p: i64): bool:
+if not r.has_until: ret false end
+u := r.end_at
+if u.date_only: ret _day_of(p) > _jdn(u.year, u.month, u.day) end
+up := ToUnix(u)
+if u.utc: ret _inst(p, c.zone, c.use_zone) > up end
+ret p > up
+end
+func _expand(r &: _Rule, c &: _Ctx) throw:
+s := c.start
+sd := calendar.GregorianDate { year = s.year, month = s.month, day = s.day }
+start_jdn := _jdn(s.year, s.month, s.day)
+start_tod := s.hour * 3600 + s.minute * 60 + s.second
+start_p := _pseudo(start_jdn, start_tod)
+start_wd := calendar.Weekday(start_jdn)
+mut produced := 0
+mut stop := false
+mut k := 0
+if r.freq < _DAILY:
+mut unit := 1
+if r.freq == _MINUTELY: unit = 60 end
+if r.freq == _HOURLY: unit = 3600 end
+step := (unit as i64) * (r.interval as i64)
+until k < _MAX_PERIODS and not stop:
+p := start_p + (k as i64) * step
+if _day_ok(r, _day_of(p), sd, start_wd, false):
+produced++
+if r.count >= 0 and produced > r.count: stop = true end
+if not stop and _past_until(r, c, p): stop = true end
+if not stop: stop = _consider(c, p) end
+end
+if not stop and _inst(p, c.zone, c.use_zone) >= c.until_i: stop = true end
+k++
+end
+ret
+end
+mut days := Vector {} as Vector<i64>
+mut tods := Vector {} as Vector<i64>
+mut cands := Vector {} as Vector<i64>
+mut picked := Vector {} as Vector<i64>
+_tods(r, start_tod, tods)
+until k < _MAX_PERIODS and not stop:
+if not _period(r, k, sd, start_jdn, start_wd, days):
+stop = true
+else _pseudo(days.Get(0), 0) > c.until_i + (172800 as i64):
+stop = true
+else:
+cands.Clear()
+each d in days:
+if _day_ok(r, d, sd, start_wd, true):
+each t in tods:
+cands.Push(_pseudo(d, 0) + t)
+end
+end
+end
+if r.bysetpos.Len() > 0:
+picked.Clear()
+each v in r.bysetpos:
+at := v > 0 ? v - 1 : cands.Len() + v
+if at >= 0 and at < cands.Len(): picked.Push(cands.Get(at)) end
+end
+_sort64(picked)
+cands.Clear()
+each p in picked:
+cands.Push(p)
+end
+end
+each p in cands:
+if not stop and p >= start_p:
+produced++
+if r.count >= 0 and produced > r.count: stop = true end
+if not stop and _past_until(r, c, p): stop = true end
+if not stop: stop = _consider(c, p) end
+end
+end
+end
+k++
+end
+days.Free()
+tods.Free()
+cands.Free()
+picked.Free()
+end
+func _free_zone(z &: calendar.Zone):
+each a in z.type_abbrev:
+_release(a)
+end
+calendar.FreeZone(z)
+end
+func _ctx_free(c &: _Ctx):
+_free_zone(c.zone)
+c.ex_inst.Free()
+c.ex_days.Free()
+c.times.Free()
+c.insts.Free()
+end
+func _zone_of(t: Time): calendar.Zone throw:
+mut z := calendar.LoadZone(t.zone)
+if not z.ok:
+_free_zone(z)
+throw _fail("unknown time zone " + t.zone).OwnMessage()
+end
+ret z
+end
+func _zoned(t: Time): bool:
+ret not t.utc and not t.date_only and t.zone != ""
+end
+func _setup(e: Event, from: Time, end_at: Time, limit: int, c &: _Ctx) throw:
+if not e.start.IsSet(): throw _fail("the event has no start") end
+if not end_at.IsSet(): throw _fail("Occurrences needs the end of the range") end
+c.start = e.start
+c.limit = limit
+c.until_i = try Instant(end_at)
+c.from_i = (0 as i64) - (1000000000000 as i64)
+if from.IsSet(): c.from_i = try Instant(from) end
+c.use_zone = _zoned(e.start)
+if c.use_zone: c.zone = try _zone_of(e.start) end
+each x in e.exdates:
+if x.date_only:
+c.ex_days.Push(_jdn(x.year, x.month, x.day))
+else:
+c.ex_inst.Push(try Instant(x))
+end
+end
+end
+func _run(e: Event, from: Time, end_at: Time, limit: int, c &: _Ctx) throw:
+try _setup(e, from, end_at, limit, c)
+s := e.start
+start_p := ToUnix(s)
+if e.rrule == "":
+_stop := _consider(c, start_p)
+else:
+mut r := _Rule {}
+try:
+try _parse_rule(e.rrule, r)
+try _expand(r, c)
+catch err:
+_rule_free(r)
+throw err
+end
+_rule_free(r)
+end
+each x in e.rdates:
+inst := try Instant(x)
+if inst >= c.from_i and inst < c.until_i and not _excluded(c, inst, ToUnix(x)):
+_add(c, x, inst)
+end
+end
+until c.limit > 0 and c.times.Len() > c.limit:
+_dropped := c.times.Pop()
+_gone := c.insts.Pop()
+end
+end
+@en "Instant"
+@fa "لحظه"
+pub func Instant(t: Time): i64 throw:
+p := ToUnix(t)
+if not _zoned(t): ret p end
+mut c := _Ctx {}
+c.zone = try _zone_of(t)
+r := _inst(p, c.zone, true)
+_free_zone(c.zone)
+ret r
+end
+@en "ToZone"
+@fa "به منطقه زمانی"
+pub func ToZone(t: Time, zone: str): Time throw:
+at := try Instant(t)
+mut out := FromUnix(at)
+if zone == "" or zone == "UTC" or zone == "Z": ret out end
+mut z := calendar.LoadZone(zone)
+if not z.ok:
+_free_zone(z)
+throw _fail("unknown time zone " + zone).OwnMessage()
+end
+out = FromUnix(at + (calendar.ZoneOffsetSeconds(z, at) as i64))
+_free_zone(z)
+out.utc = false
+out.zone = zone
+ret out
+end
+@en "ToUtc"
+@fa "به زمان جهانی"
+pub func ToUtc(t: Time): Time throw:
+ret FromUnix(try Instant(t))
+end
+@en "Occurrences"
+@fa "تکرارها"
+pub func Occurrences(e: Event, from: Time, end_at: Time, limit: int): Vector<Time> throw:
+mut c := _Ctx {}
+try:
+try _run(e, from, end_at, limit, c)
+catch err:
+_ctx_free(c)
+throw err
+end
+mut out := Vector {} as Vector<Time>
+each t in c.times:
+out.Push(t)
+end
+_ctx_free(c)
+ret out
 end
 package ical
 import str
@@ -154690,6 +155322,12 @@ _escaped(sb, "LOCATION", e.location)
 _raw(sb, "URL", e.url)
 _raw(sb, "STATUS", e.status)
 _raw(sb, "RRULE", e.rrule)
+each x in e.exdates:
+_when(sb, "EXDATE", x)
+end
+each x in e.rdates:
+_when(sb, "RDATE", x)
+end
 _alarm(sb, e.alarm_minutes, e.summary)
 str.BufAppend(sb, "END:VEVENT\r\n")
 end
@@ -499965,6 +500603,829 @@ sync.SleepMs(1000)
 end
 ret true
 end
+package iap
+import encoding
+import encoding.json
+import mem
+import net.http
+import str
+import tls
+const APPLE_API_PRODUCTION := "https://api.storekit.itunes.apple.com"
+const APPLE_API_SANDBOX := "https://api.storekit-sandbox.itunes.apple.com"
+const APPLE_LEAF_OID := "1.2.840.113635.100.6.11.1"
+const APPLE_INTERMEDIATE_OID := "1.2.840.113635.100.6.2.1"
+const APPLE_TOKEN_SECONDS := 1200
+const APPLE_ENVELOPE_MAX := 65536
+const APPLE_CHAIN_MAX := 4
+@en "AppleConfig"
+@fa "پیکربندی اپل"
+pub struct AppleConfig:
+@en "bundle_id"
+@fa "شناسه برنامه"
+pub bundle_id: str = ""
+@en "roots_pem"
+@fa "ریشه های مورد اعتماد"
+pub roots_pem: str = ""
+@en "environment"
+@fa "محیط"
+pub environment: str = ""
+@en "at"
+@fa "زمان"
+pub at: i64 = 0
+@en "skip_oid_check"
+@fa "رد کردن بررسی شناسه ها"
+pub skip_oid_check: bool = false
+@en "issuer_id"
+@fa "شناسه صادرکننده"
+pub issuer_id: str = ""
+@en "key_id"
+@fa "شناسه کلید"
+pub key_id: str = ""
+@en "private_key"
+@fa "کلید خصوصی"
+pub private_key: str = ""
+@en "api_base"
+@fa "نشانی رابط"
+pub api_base: str = "https://api.storekit.itunes.apple.com"
+end
+@en "Notification"
+@fa "اعلان"
+pub struct Notification:
+@en "type_name"
+@fa "نوع اعلان"
+pub type_name: str = ""
+@en "subtype"
+@fa "زیرنوع"
+pub subtype: str = ""
+@en "uuid"
+@fa "شناسه یکتا"
+pub uuid: str = ""
+@en "environment"
+@fa "محیط"
+pub environment: str = ""
+@en "bundle_id"
+@fa "شناسه برنامه"
+pub bundle_id: str = ""
+@en "signed_ms"
+@fa "زمان امضا"
+pub signed_ms: i64 = 0
+@en "purchase"
+@fa "خرید"
+pub purchase: Purchase = Purchase {}
+@en "has_purchase"
+@fa "خرید دارد"
+pub has_purchase: bool = false
+end
+func _apple_decode(part: str, what: str): str throw:
+mut text := ""
+try:
+text = encoding.Base64Decode(part)
+catch:
+throw _fail(ErrorKind.Syntax, "iap.malformed", "the " + what + " is not base64")
+end
+if text.Len() == 0 or text.Len() > APPLE_ENVELOPE_MAX:
+throw _fail(ErrorKind.Syntax, "iap.malformed", "the " + what + " is empty or too large")
+end
+ret text
+end
+func _raw_to_der(raw: void*, out: void*): int:
+q := out as u8*
+p := raw as u8*
+mut n := 2
+repeat 2 in half:
+mut first := half * 32
+last := first + 32
+until first < last - 1 and (p[first] as int) == 0:
+first++
+end
+size := last - first
+mut pad := 0
+if (p[first] as int) >= 128: pad = 1 end
+q[n] = 2 as u8
+n++
+q[n] = (size + pad) as u8
+n++
+if pad == 1:
+q[n] = 0 as u8
+n++
+end
+repeat size in i:
+q[n] = p[first + i]
+n++
+end
+end
+q[0] = 48 as u8
+q[1] = (n - 2) as u8
+ret n
+end
+func _signature_der(sig_part: str): str throw:
+raw := mem.AllocateZeroed(80 as u64)
+defer mem.Free(raw)
+mut got := 0
+try:
+got = encoding.Base64DecodeBytes(sig_part, raw, 72)
+catch:
+got = 0
+end
+if got != 64:
+throw _fail(ErrorKind.Syntax, "iap.signature", "an ES256 signature is 64 bytes")
+end
+out := mem.AllocateZeroed(96 as u64)
+defer mem.Free(out)
+n := _raw_to_der(raw, out)
+ret encoding.Base64EncodeBytes(out, n)
+end
+func _certificate_pem(body: str): str:
+ret "-----BEGIN CERTIFICATE-----\n" + body + "\n-----END CERTIFICATE-----\n"
+end
+func _apple_chain(header: str, leaf &: str, chain &: str) throw:
+raw := json.GetRaw(header, "x5c")
+items := json.Items(raw)
+mem.Free(raw as void*)
+count := items.Len()
+if count < 2 or count > APPLE_CHAIN_MAX:
+throw _fail(ErrorKind.InvalidArgument, "iap.chain", "x5c must hold two to four certificates")
+end
+chain = ""
+repeat count in i:
+body := json.Unquote(items.Get(i))
+if not _safe_base64(body):
+throw _fail(ErrorKind.Syntax, "iap.chain", "x5c holds a certificate that is not base64")
+end
+pem := _certificate_pem(body)
+if i == 0: leaf = pem.Copy() end
+chain += pem
+end
+end
+func _check_apple_oids(chain: str, cfg: AppleConfig) throw:
+if cfg.skip_oid_check: ret end
+marker := "-----END CERTIFICATE-----\n"
+cut := chain.Find(marker) + marker.Len()
+leaf := chain.Substr(0, cut)
+second := chain.Substr(cut, chain.Len() - cut)
+next := second.Find(marker) + marker.Len()
+inter := second.Substr(0, next)
+if tls.CertExtensionPEM(leaf, APPLE_LEAF_OID).Len() == 0:
+throw _fail(ErrorKind.PermissionDenied, "iap.chain", "the leaf certificate is not an App Store receipt signing certificate")
+end
+if tls.CertExtensionPEM(inter, APPLE_INTERMEDIATE_OID).Len() == 0:
+throw _fail(ErrorKind.PermissionDenied, "iap.chain", "the intermediate certificate is not an Apple worldwide developer certificate")
+end
+end
+func _same_environment(want: str, got: str): bool:
+if want.Len() == 0: ret true end
+ret str.EqualFold(want, got)
+end
+func _apple_kind(type_name: str): str:
+if type_name == "Consumable": ret "consumable" end
+if type_name == "Non-Consumable": ret "non_consumable" end
+if type_name == "Auto-Renewable Subscription" or type_name == "Non-Renewing Subscription":
+ret "subscription"
+end
+ret ""
+end
+func _apple_purchase(payload: str, cfg: AppleConfig): Purchase throw:
+bundle := json.Get(payload, "bundleId")
+if bundle != cfg.bundle_id:
+throw _fail(ErrorKind.PermissionDenied, "iap.bundle", "the transaction belongs to another app")
+end
+env := json.Get(payload, "environment")
+if not _same_environment(cfg.environment, env):
+throw _fail(ErrorKind.PermissionDenied, "iap.environment", "the transaction comes from the " + env + " environment")
+end
+now_ms := _clock(cfg.at) * (1000 as i64)
+kind := _apple_kind(json.Get(payload, "type"))
+if kind.Len() == 0:
+throw _fail(ErrorKind.Syntax, "iap.malformed", "the transaction has no known type")
+end
+mut p := Purchase {
+store = "apple",
+kind = kind,
+product_id = json.Get(payload, "productId"),
+transaction_id = json.Get(payload, "transactionId"),
+original_transaction_id = json.Get(payload, "originalTransactionId"),
+account_id = json.Get(payload, "appAccountToken"),
+environment = env.Lower(),
+purchased_ms = _field_number(payload, "purchaseDate"),
+expires_ms = _field_number(payload, "expiresDate"),
+revoked_ms = _field_number(payload, "revocationDate"),
+quantity = _field_number(payload, "quantity") as int,
+acknowledged = true,
+raw = payload
+}
+if p.product_id.Len() == 0 or p.transaction_id.Len() == 0:
+throw _fail(ErrorKind.Syntax, "iap.malformed", "the transaction has no product or id")
+end
+if p.quantity <= 0: p.quantity = 1 end
+if p.revoked_ms > 0 as i64:
+p.state = State.Revoked
+else kind == "subscription":
+if p.expires_ms > now_ms:
+p.state = State.Active
+p.auto_renewing = true
+else:
+p.state = State.Expired
+end
+else:
+p.state = State.Purchased
+end
+p.entitled = Entitled(p, cfg.at)
+ret p
+end
+func _apple_jws(jws: str, cfg: AppleConfig): str throw:
+if cfg.bundle_id.Len() == 0:
+throw _fail(ErrorKind.InvalidArgument, "iap.config", "bundle_id is required")
+end
+if cfg.roots_pem.Len() == 0:
+throw _fail(ErrorKind.InvalidArgument, "iap.config", "roots_pem is required")
+end
+parts := jws.Split(".")
+if parts.Len() != 3:
+throw _fail(ErrorKind.Syntax, "iap.malformed", "a signed transaction has three parts")
+end
+header := try _apple_decode(parts.Get(0), "header")
+if json.Get(header, "alg") != "ES256":
+throw _fail(ErrorKind.PermissionDenied, "iap.algorithm", "only ES256 is accepted")
+end
+mut leaf := ""
+mut chain := ""
+try _apple_chain(header, leaf, chain)
+verdict := tls.VerifyChainPEM(chain, cfg.roots_pem, cfg.at)
+if verdict != 0:
+throw _fail(ErrorKind.PermissionDenied, "iap.chain", "the certificate chain is not trusted: " + tls.VerifyError(verdict))
+end
+try _check_apple_oids(chain, cfg)
+sig := try _signature_der(parts.Get(2))
+signing_input := parts.Get(0) + "." + parts.Get(1)
+if not tls.VerifySignature(tls.SignatureScheme.EcdsaSha256, leaf, encoding.Base64Encode(signing_input), sig):
+throw _fail(ErrorKind.PermissionDenied, "iap.signature", "the signature does not match")
+end
+ret try _apple_decode(parts.Get(1), "payload")
+end
+func _jwt_part(text: str): str:
+mut out := encoding.Base64Encode(text)
+out = str.Replace(str.Replace(out, "+", "-"), "/", "_")
+until out.EndsWith("="):
+out = out.Substr(0, out.Len() - 1)
+end
+ret out
+end
+func _api_token(cfg: AppleConfig): str throw:
+if cfg.issuer_id.Len() == 0 or cfg.key_id.Len() == 0 or cfg.private_key.Len() == 0 or cfg.bundle_id.Len() == 0:
+throw _fail(ErrorKind.InvalidArgument, "iap.config", "issuer_id, key_id, private_key and bundle_id are required")
+end
+now := _clock(cfg.at)
+header := _jwt_part(`{"alg":"ES256","kid":"` + json.Escape(cfg.key_id) + `","typ":"JWT"}`)
+claims := _jwt_part(
+`{"iss":"` + json.Escape(cfg.issuer_id) + `","iat":` + str.FromInt(now) + `,"exp":` + str.FromInt(now + (APPLE_TOKEN_SECONDS as i64)) + `,"aud":"appstoreconnect-v1","bid":"` + json.Escape(cfg.bundle_id) + `"}`
+)
+signing_input := header + "." + claims
+mut key := tls.ParsePrivateKeyPEM(cfg.private_key)
+defer tls.FreePrivateKey(key)
+if not key.ok or key.ec_scalar.len != 32:
+throw _fail(ErrorKind.InvalidArgument, "iap.config", "private_key is not a P-256 key")
+end
+mut digest := tls.HashDigest(false, signing_input)
+defer tls.FreeBuf(digest)
+mut r := tls.NewZeroBuf(32)
+defer tls.FreeBuf(r)
+mut s := tls.NewZeroBuf(32)
+defer tls.FreeBuf(s)
+if not tls.SignECDSA(key, digest, r, s):
+throw _fail(ErrorKind.Other, "iap.sign", "the API token could not be signed")
+end
+raw := mem.AllocateZeroed(64 as u64)
+defer mem.Free(raw)
+mem.Copy(raw, r.p, 32 as u64)
+mem.Copy(((raw as i64) + (32 as i64)) as void*, s.p, 32 as u64)
+ret signing_input + "." + encoding.Base64UrlEncodeBytes(raw, 64)
+end
+func _api_get(cfg: AppleConfig, path: str): str throw:
+token := try _api_token(cfg)
+mut headers := http.NewHeaders()
+defer headers.Free()
+headers.Put("Authorization", "Bearer " + token)
+headers.Put("Accept", "application/json")
+response := http.GetWith(cfg.api_base + path, headers)
+defer http.FreeResponse(response)
+status := http.Status(response)
+if status == 404:
+throw _fail(ErrorKind.NotFound, "iap.not_found", "the App Store has no such transaction")
+end
+if status == 401 or status == 403:
+throw _fail(ErrorKind.PermissionDenied, "iap.unauthorized", "the App Store refused the API key")
+end
+if not http.Ok(response):
+throw _fail(ErrorKind.Unavailable, "iap.unavailable", "the App Store answered " + str.FromInt(status as i64))
+end
+ret str.Clone(http.Body(response))
+end
+@en "VerifyJWS"
+@fa "تایید جی دبلیو اس اپل"
+pub func VerifyJWS(jws: str, cfg: AppleConfig): str throw:
+ret try _apple_jws(jws, cfg)
+end
+@en "VerifyTransaction"
+@fa "تایید تراکنش اپل"
+pub func VerifyTransaction(jws: str, cfg: AppleConfig): Purchase throw:
+payload := try _apple_jws(jws, cfg)
+ret try _apple_purchase(payload, cfg)
+end
+@en "VerifyRenewal"
+@fa "تایید تمدید اپل"
+pub func VerifyRenewal(jws: str, cfg: AppleConfig, p &: Purchase) throw:
+payload := try _apple_jws(jws, cfg)
+env := json.Get(payload, "environment")
+if not _same_environment(cfg.environment, env):
+throw _fail(ErrorKind.PermissionDenied, "iap.environment", "the renewal comes from the " + env + " environment")
+end
+if json.Get(payload, "originalTransactionId") != p.original_transaction_id:
+throw _fail(ErrorKind.PermissionDenied, "iap.mismatch", "the renewal belongs to another subscription")
+end
+p.auto_renewing = _field_number(payload, "autoRenewStatus") == (1 as i64)
+p.grace_until_ms = _field_number(payload, "gracePeriodExpiresDate")
+retrying := _field_bool(payload, "isInBillingRetryPeriod")
+now_ms := _clock(cfg.at) * (1000 as i64)
+if p.state == State.Expired and retrying:
+if p.grace_until_ms > now_ms:
+p.state = State.GracePeriod
+else:
+p.state = State.OnHold
+end
+end
+p.entitled = Entitled(p, cfg.at)
+end
+@en "VerifyNotification"
+@fa "تایید اعلان اپل"
+pub func VerifyNotification(jws: str, cfg: AppleConfig): Notification throw:
+payload := try _apple_jws(jws, cfg)
+data := json.GetRaw(payload, "data")
+bundle := json.Get(data, "bundleId")
+if bundle != cfg.bundle_id:
+throw _fail(ErrorKind.PermissionDenied, "iap.bundle", "the notification belongs to another app")
+end
+env := json.Get(data, "environment")
+if not _same_environment(cfg.environment, env):
+throw _fail(ErrorKind.PermissionDenied, "iap.environment", "the notification comes from the " + env + " environment")
+end
+mut n := Notification {
+type_name = json.Get(payload, "notificationType"),
+subtype = json.Get(payload, "subtype"),
+uuid = json.Get(payload, "notificationUUID"),
+environment = env.Lower(),
+bundle_id = bundle,
+signed_ms = _field_number(payload, "signedDate")
+}
+if n.type_name.Len() == 0:
+throw _fail(ErrorKind.Syntax, "iap.malformed", "the notification has no type")
+end
+signed := json.Get(data, "signedTransactionInfo")
+if signed.Len() > 0:
+n.purchase = try VerifyTransaction(signed, cfg)
+n.has_purchase = true
+renewal := json.Get(data, "signedRenewalInfo")
+if renewal.Len() > 0:
+try VerifyRenewal(renewal, cfg, n.purchase)
+end
+end
+ret n
+end
+@en "Transaction"
+@fa "تراکنش اپل"
+pub func Transaction(cfg: AppleConfig, transaction_id: str): Purchase throw:
+if transaction_id.Len() == 0:
+throw _fail(ErrorKind.InvalidArgument, "iap.config", "transaction_id is required")
+end
+body := try _api_get(cfg, "/inApps/v1/transactions/" + _url_part(transaction_id))
+signed := json.Get(body, "signedTransactionInfo")
+if signed.Len() == 0:
+throw _fail(ErrorKind.Syntax, "iap.malformed", "the response has no signedTransactionInfo")
+end
+ret try VerifyTransaction(signed, cfg)
+end
+@en "SubscriptionStatus"
+@fa "وضعیت اشتراک اپل"
+pub func SubscriptionStatus(cfg: AppleConfig, transaction_id: str): Vector<Purchase> throw:
+if transaction_id.Len() == 0:
+throw _fail(ErrorKind.InvalidArgument, "iap.config", "transaction_id is required")
+end
+body := try _api_get(cfg, "/inApps/v1/subscriptions/" + _url_part(transaction_id))
+if json.Get(body, "bundleId") != cfg.bundle_id:
+throw _fail(ErrorKind.PermissionDenied, "iap.bundle", "the subscription belongs to another app")
+end
+mut out := Vector {} as Vector<Purchase>
+groups := json.Items(json.GetRaw(body, "data"))
+each group in groups:
+entries := json.Items(json.GetRaw(group, "lastTransactions"))
+each entry in entries:
+signed := json.Get(entry, "signedTransactionInfo")
+if signed.Len() == 0: continue end
+mut p := try VerifyTransaction(signed, cfg)
+status := _field_number(entry, "status")
+if status == (3 as i64):
+p.state = State.OnHold
+else status == (4 as i64):
+p.state = State.GracePeriod
+else status == (5 as i64):
+p.state = State.Revoked
+else status == (2 as i64):
+p.state = State.Expired
+end
+renewal := json.Get(entry, "signedRenewalInfo")
+if renewal.Len() > 0:
+try VerifyRenewal(renewal, cfg, p)
+end
+p.entitled = Entitled(p, cfg.at)
+out.Push(p)
+end
+end
+ret out
+end
+@en "VerifyES256"
+@fa "تایید توکن بیضوی"
+pub func VerifyES256(token: str, public_key_pem: str): bool:
+parts := token.Split(".")
+if parts.Len() != 3: ret false end
+mut sig := ""
+try:
+sig = _signature_der(parts.Get(2))
+catch:
+ret false
+end
+signing_input := parts.Get(0) + "." + parts.Get(1)
+ret tls.VerifySignature(tls.SignatureScheme.EcdsaSha256, public_key_pem, encoding.Base64Encode(signing_input), sig)
+end
+@en "net/iap"
+@fa "خرید درون‌برنامه"
+package iap
+import encoding
+import encoding.json
+import mem
+import str
+import time
+@en "State"
+@fa "وضعیت خرید"
+pub enum State:
+@en "Unknown"
+@fa "نامعلوم"
+Unknown
+@en "Purchased"
+@fa "خریداری شده"
+Purchased
+@en "Pending"
+@fa "منتظر"
+Pending
+@en "Active"
+@fa "فعال"
+Active
+@en "GracePeriod"
+@fa "مهلت پرداخت"
+GracePeriod
+@en "OnHold"
+@fa "معلق"
+OnHold
+@en "Paused"
+@fa "متوقف"
+Paused
+@en "Canceled"
+@fa "لغو شده"
+Canceled
+@en "Expired"
+@fa "منقضی شده"
+Expired
+@en "Revoked"
+@fa "ابطال شده"
+Revoked
+end
+@en "Purchase"
+@fa "خرید"
+pub struct Purchase:
+@en "store"
+@fa "فروشگاه"
+pub store: str = ""
+@en "kind"
+@fa "نوع"
+pub kind: str = ""
+@en "product_id"
+@fa "شناسه محصول"
+pub product_id: str = ""
+@en "transaction_id"
+@fa "شناسه تراکنش"
+pub transaction_id: str = ""
+@en "original_transaction_id"
+@fa "شناسه تراکنش اصلی"
+pub original_transaction_id: str = ""
+@en "order_id"
+@fa "شناسه سفارش"
+pub order_id: str = ""
+@en "token"
+@fa "توکن خرید"
+pub token: str = ""
+@en "account_id"
+@fa "شناسه حساب"
+pub account_id: str = ""
+@en "environment"
+@fa "محیط"
+pub environment: str = ""
+@en "state"
+@fa "وضعیت"
+pub state: State = State.Unknown
+@en "entitled"
+@fa "مجاز"
+pub entitled: bool = false
+@en "acknowledged"
+@fa "تایید شده"
+pub acknowledged: bool = false
+@en "auto_renewing"
+@fa "تمدید خودکار"
+pub auto_renewing: bool = false
+@en "quantity"
+@fa "تعداد"
+pub quantity: int = 1
+@en "purchased_ms"
+@fa "زمان خرید"
+pub purchased_ms: i64 = 0
+@en "expires_ms"
+@fa "زمان انقضا"
+pub expires_ms: i64 = 0
+@en "grace_until_ms"
+@fa "زمان مهلت"
+pub grace_until_ms: i64 = 0
+@en "revoked_ms"
+@fa "زمان بازپس گیری"
+pub revoked_ms: i64 = 0
+@en "raw"
+@fa "متن خام"
+pub raw: str = ""
+end
+func _fail(kind: ErrorKind, code: str, message: str): Error:
+ret Error.New(kind, message).WithCode(code).OwnMessage()
+end
+func _clock(at: i64): i64:
+if at > 0 as i64: ret at end
+ret time.Now()
+end
+func _number(text: str): i64:
+mut ok := false
+n := str.ToInt64(text, ok)
+if not ok: ret 0 end
+ret n
+end
+func _field_number(doc: str, key: str): i64:
+raw := json.Get(doc, key)
+n := _number(raw)
+mem.Free(raw as void*)
+ret n
+end
+func _field_bool(doc: str, key: str): bool:
+raw := json.Get(doc, key)
+yes := raw == "true" or raw == "1"
+mem.Free(raw as void*)
+ret yes
+end
+func _field_text(doc: str, key: str): str:
+ret json.Get(doc, key)
+end
+func _url_part(text: str): str:
+ret encoding.URLEncode(text)
+end
+func _safe_base64(text: str): bool:
+if text.Len() == 0: ret false end
+repeat text.Len() in i:
+c := text[i] as int
+ok := (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 43 or c == 47 or c == 61 or c == 45 or c == 95
+if not ok: ret false end
+end
+ret true
+end
+@en "Entitled"
+@fa "مجاز است"
+pub func Entitled(p: Purchase, at: i64): bool:
+now_ms := _clock(at) * (1000 as i64)
+switch p.state:
+State.Purchased, State.Active, State.GracePeriod: ret p.revoked_ms == 0 as i64 end
+State.Canceled: ret p.expires_ms > now_ms end
+else: ret false end
+end
+ret false
+end
+@en "StateName"
+@fa "نام وضعیت"
+pub func StateName(s: State): str:
+switch s:
+State.Purchased: ret "purchased" end
+State.Pending: ret "pending" end
+State.Active: ret "active" end
+State.GracePeriod: ret "grace_period" end
+State.OnHold: ret "on_hold" end
+State.Paused: ret "paused" end
+State.Canceled: ret "canceled" end
+State.Expired: ret "expired" end
+State.Revoked: ret "revoked" end
+else: ret "unknown" end
+end
+ret "unknown"
+end
+package iap
+import encoding.json
+import google
+import mem
+import net.http
+import str
+import time
+const PLAY_API := "https://androidpublisher.googleapis.com"
+const PLAY_SCOPE := "https://www.googleapis.com/auth/androidpublisher"
+const PLAY_REPLY_MAX := 1048576
+@en "PlayConfig"
+@fa "پیکربندی گوگل پلی"
+pub struct PlayConfig:
+@en "package_name"
+@fa "نام برنامه"
+pub package_name: str = ""
+@en "account"
+@fa "حساب سرویس"
+pub account: google.ServiceAccount = google.ServiceAccount {}
+@en "api_base"
+@fa "نشانی رابط"
+pub api_base: str = "https://androidpublisher.googleapis.com"
+@en "at"
+@fa "زمان"
+pub at: i64 = 0
+end
+func _play_path(cfg: PlayConfig, tail: str): str:
+ret cfg.api_base + "/androidpublisher/v3/applications/" + _url_part(cfg.package_name) + "/" + tail
+end
+func _play_check(cfg: PlayConfig, token: str) throw:
+if cfg.package_name.Len() == 0 or not cfg.account.ok:
+throw _fail(ErrorKind.InvalidArgument, "iap.config", "package_name and a service account are required")
+end
+if token.Len() == 0:
+throw _fail(ErrorKind.InvalidArgument, "iap.config", "the purchase token is required")
+end
+end
+func _play_call(cfg: PlayConfig, method: str, url: str, body: str): str throw:
+mut attempt := 0
+until attempt < 2:
+mut ok := false
+access := google.AccessToken(cfg.account, PLAY_SCOPE, ok)
+if not ok:
+throw _fail(ErrorKind.Unavailable, "iap.unauthorized", "no access token could be minted for the service account")
+end
+mut headers := http.NewHeaders()
+defer headers.Free()
+headers.Put("Authorization", google.Authorization(access))
+headers.Put("Accept", "application/json")
+if body.Len() > 0: headers.Put("Content-Type", "application/json") end
+response := http.Do(method, url, headers, body, http.RequestOptions { timeout_ms = 30000, max_body = PLAY_REPLY_MAX })
+status := http.Status(response)
+text := str.Clone(http.Body(response))
+http.FreeResponse(response)
+if status == 401 and attempt == 0:
+google.Forget(cfg.account)
+attempt++
+continue
+end
+if status == 404 or status == 410:
+throw _fail(ErrorKind.NotFound, "iap.not_found", "Google Play has no such purchase")
+end
+if status == 401 or status == 403:
+throw _fail(ErrorKind.PermissionDenied, "iap.unauthorized", "Google Play refused the service account")
+end
+if status < 200 or status >= 300:
+throw _fail(ErrorKind.Unavailable, "iap.unavailable", "Google Play answered " + str.FromInt(status as i64))
+end
+ret text
+end
+throw _fail(ErrorKind.Unavailable, "iap.unauthorized", "Google Play refused the service account")
+end
+func _play_millis(doc: str, key: str): i64:
+ret _field_number(doc, key)
+end
+func _play_time(doc: str, key: str): i64:
+text := json.Get(doc, key)
+if text.Len() == 0: ret 0 end
+ret time.ParseISOOr(text, 0 as i64) * (1000 as i64)
+end
+func _play_product(doc: str, product_id: str, token: str, cfg: PlayConfig): Purchase:
+mut p := Purchase {
+store = "google",
+kind = "product",
+product_id = product_id,
+token = token,
+order_id = json.Get(doc, "orderId"),
+account_id = json.Get(doc, "obfuscatedExternalAccountId"),
+environment = json.Has(doc, "purchaseType") ? "test" : "production",
+purchased_ms = _play_millis(doc, "purchaseTimeMillis"),
+quantity = json.GetInt(doc, "quantity"),
+acknowledged = json.GetInt(doc, "acknowledgementState") == 1,
+raw = doc
+}
+if p.quantity <= 0: p.quantity = 1 end
+p.transaction_id = p.order_id
+state := json.Get(doc, "purchaseState")
+if state == "0":
+p.state = State.Purchased
+else state == "1":
+p.state = State.Revoked
+p.revoked_ms = p.purchased_ms
+else state == "2":
+p.state = State.Pending
+end
+p.entitled = Entitled(p, cfg.at)
+ret p
+end
+func _play_state(name: str): State:
+switch name:
+"SUBSCRIPTION_STATE_ACTIVE": ret State.Active end
+"SUBSCRIPTION_STATE_IN_GRACE_PERIOD": ret State.GracePeriod end
+"SUBSCRIPTION_STATE_ON_HOLD": ret State.OnHold end
+"SUBSCRIPTION_STATE_PAUSED": ret State.Paused end
+"SUBSCRIPTION_STATE_CANCELED": ret State.Canceled end
+"SUBSCRIPTION_STATE_EXPIRED": ret State.Expired end
+"SUBSCRIPTION_STATE_PENDING", "SUBSCRIPTION_STATE_PENDING_PURCHASE_CANCELED":
+ret State.Pending
+end
+else: ret State.Unknown end
+end
+ret State.Unknown
+end
+func _play_subscription(doc: str, token: str, cfg: PlayConfig): Purchase throw:
+lines := json.Items(json.GetRaw(doc, "lineItems"))
+if lines.Len() == 0:
+throw _fail(ErrorKind.Syntax, "iap.malformed", "the subscription has no line items")
+end
+mut line := lines.Get(0)
+mut expires := 0 as i64
+each item in lines:
+until_ms := _play_time(item, "expiryTime")
+if until_ms > expires:
+expires = until_ms
+line = item
+end
+end
+ids := json.Get(doc, "externalAccountIdentifiers")
+mut p := Purchase {
+store = "google",
+kind = "subscription",
+product_id = json.Get(line, "productId"),
+token = token,
+order_id = json.Get(doc, "latestOrderId"),
+account_id = json.Get(ids, "obfuscatedExternalAccountId"),
+environment = json.Has(doc, "testPurchase") ? "test" : "production",
+purchased_ms = _play_time(doc, "startTime"),
+expires_ms = expires,
+acknowledged = json.Get(doc, "acknowledgementState") == "ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED",
+auto_renewing = json.Get(json.Get(line, "autoRenewingPlan"), "autoRenewEnabled") == "true",
+state = _play_state(json.Get(doc, "subscriptionState")),
+raw = doc
+}
+p.transaction_id = p.order_id
+if p.state == State.Unknown or p.product_id.Len() == 0:
+throw _fail(ErrorKind.Syntax, "iap.malformed", "the subscription has no known state or product")
+end
+p.entitled = Entitled(p, cfg.at)
+ret p
+end
+@en "VerifyProduct"
+@fa "تایید محصول گوگل"
+pub func VerifyProduct(cfg: PlayConfig, product_id: str, token: str): Purchase throw:
+try _play_check(cfg, token)
+if product_id.Len() == 0:
+throw _fail(ErrorKind.InvalidArgument, "iap.config", "product_id is required")
+end
+url := _play_path(cfg, "purchases/products/" + _url_part(product_id) + "/tokens/" + _url_part(token))
+doc := try _play_call(cfg, "GET", url, "")
+ret _play_product(doc, product_id, token, cfg)
+end
+@en "VerifySubscription"
+@fa "تایید اشتراک گوگل"
+pub func VerifySubscription(cfg: PlayConfig, token: str): Purchase throw:
+try _play_check(cfg, token)
+url := _play_path(cfg, "purchases/subscriptionsv2/tokens/" + _url_part(token))
+doc := try _play_call(cfg, "GET", url, "")
+ret try _play_subscription(doc, token, cfg)
+end
+@en "AcknowledgeProduct"
+@fa "تایید دریافت محصول گوگل"
+pub func AcknowledgeProduct(cfg: PlayConfig, product_id: str, token: str) throw:
+try _play_check(cfg, token)
+url := _play_path(cfg, "purchases/products/" + _url_part(product_id) + "/tokens/" + _url_part(token) + ":acknowledge")
+_reply := try _play_call(cfg, "POST", url, "{}")
+end
+@en "AcknowledgeSubscription"
+@fa "تایید دریافت اشتراک گوگل"
+pub func AcknowledgeSubscription(cfg: PlayConfig, subscription_id: str, token: str) throw:
+try _play_check(cfg, token)
+url := _play_path(cfg, "purchases/subscriptions/" + _url_part(subscription_id) + "/tokens/" + _url_part(token) + ":acknowledge")
+_reply := try _play_call(cfg, "POST", url, "{}")
+end
+@en "ConsumeProduct"
+@fa "مصرف محصول گوگل"
+pub func ConsumeProduct(cfg: PlayConfig, product_id: str, token: str) throw:
+try _play_check(cfg, token)
+url := _play_path(cfg, "purchases/products/" + _url_part(product_id) + "/tokens/" + _url_part(token) + ":consume")
+_reply := try _play_call(cfg, "POST", url, "{}")
+end
 @en "net/internal/dnswire"
 @fa "سیم‌دی‌ان‌اس"
 package dnswire
@@ -636691,6 +638152,1130 @@ end
 pub pure func ScriptName(cp: int): str:
 ret _SCRIPT_NAMES[Script(cp)]
 end
+@en "h264"
+@fa "اچ دویست شصت چهار"
+package h264
+@en "MaxSize"
+@fa "بیشینه‌اندازه"
+pub const MaxSize := 4096
+@en "MinQuantizer"
+@fa "کمینه گام چندی"
+pub const MinQuantizer := 10
+@en "MaxQuantizer"
+@fa "بیشینه گام چندی"
+pub const MaxQuantizer := 51
+@en "EncoderSettings"
+@fa "تنظیمات‌کدگذار"
+pub struct EncoderSettings:
+@en "width"
+@fa "پهنا"
+pub width: int = 0
+@en "height"
+@fa "بلندی"
+pub height: int = 0
+@en "frame_rate"
+@fa "نرخ قاب"
+pub frame_rate: int = 30
+@en "bitrate"
+@fa "نرخ بیت"
+pub bitrate: int = 0
+@en "quantizer"
+@fa "گام چندی"
+pub quantizer: int = 28
+@en "deblock"
+@fa "صاف‌سازی لبه"
+pub deblock: bool = true
+end
+@en "Packet"
+@fa "بسته"
+pub struct Packet:
+@en "data"
+@fa "داده"
+pub data: u8* = null
+@en "size"
+@fa "اندازه"
+pub size: int = 0
+@en "key"
+@fa "کلیدی"
+pub key: bool = false
+@en "quantizer"
+@fa "گام چندی"
+pub quantizer: int = 0
+end
+@en "Encoder"
+@fa "کدگذار"
+pub struct Encoder:
+@en "state"
+@fa "وضعیت"
+pub state: _H264State = _H264State {}
+@en "Ready"
+@fa "آماده است"
+pub func Ready(): bool:
+ret this.state.ready
+end
+@en "Encode"
+@fa "کدگذاری"
+pub func Encode(pixels: u8*, stride: int, ok &: bool): Packet:
+ok = this.state.ready and pixels != null and stride >= this.state.width
+if not ok:
+ret Packet {}
+end
+_h_load(this.state, pixels, stride)
+_h_frame(this.state)
+ret Packet {
+data = this.state.out.data as u8*,
+size = this.state.out.len,
+key = true,
+quantizer = this.state.qp
+}
+end
+@en "SetBitrate"
+@fa "تنظیم نرخ بیت"
+pub func SetBitrate(bitrate: int, frame_rate: int): bool:
+if bitrate < 0 or frame_rate < 1 or frame_rate > 240:
+ret false
+end
+this.state.target = bitrate / 8 / frame_rate
+ret true
+end
+@en "SetQuantizer"
+@fa "تنظیم گام چندی"
+pub func SetQuantizer(quantizer: int): bool:
+if quantizer < MinQuantizer or quantizer > MaxQuantizer:
+ret false
+end
+this.state.qp = quantizer
+ret true
+end
+@en "Recon"
+@fa "بازسازی"
+pub func Recon(pixels: u8*, stride: int): bool:
+if not this.state.ready or pixels == null or stride < this.state.width:
+ret false
+end
+_h_recon(this.state, pixels, stride)
+ret true
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free():
+_h_free(this.state)
+this.state.ready = false
+end
+end
+@en "NewEncoder"
+@fa "کدگذار نو"
+pub func NewEncoder(settings: EncoderSettings): Encoder:
+mut e := Encoder {}
+if settings.width < 2 or settings.height < 2 or settings.width > MaxSize or settings.height > MaxSize or (settings.width & 1) != 0 or (settings.height & 1) != 0 or settings.bitrate < 0 or settings.frame_rate < 1 or settings.frame_rate > 240 or settings.quantizer < MinQuantizer or settings.quantizer > MaxQuantizer:
+ret e
+end
+if not _h_setup(e.state, settings.width, settings.height):
+ret e
+end
+e.state.qp = settings.quantizer
+e.state.deblock = settings.deblock
+e.state.target = settings.bitrate / 8 / settings.frame_rate
+e.state.ready = true
+ret e
+end
+package h264
+import compress
+func _h_abs(v: int): int:
+ret v < 0 ? -v : v
+end
+func _h_clip(v: int): int:
+if v < 0:
+ret 0
+end
+ret v > 255 ? 255 : v
+end
+func _h_put(s &: _H264State, v: int, n: int):
+if n <= 0:
+ret
+end
+s.acc = (s.acc << n) | (v & ((1 << n) - 1))
+s.nbits += n
+until s.nbits >= 8:
+s.nbits -= 8
+compress.BufPush(s.rbsp, (s.acc >> s.nbits) & 255)
+end
+s.acc &= (1 << s.nbits) - 1
+end
+func _h_golomb(s &: _H264State, v: int):
+x := v + 1
+mut n := 0
+mut t := x
+until t > 1:
+t >>= 1
+n++
+end
+_h_put(s, 0, n)
+_h_put(s, x, n + 1)
+end
+func _h_sgolomb(s &: _H264State, v: int):
+_h_golomb(s, v > 0 ? 2 * v - 1 : -2 * v)
+end
+func _h_trail(s &: _H264State):
+_h_put(s, 1, 1)
+if s.nbits > 0:
+_h_put(s, 0, 8 - s.nbits)
+end
+end
+func _h_nal(s &: _H264State, ref_idc: int, kind: int):
+compress.BufPush(s.out, 0)
+compress.BufPush(s.out, 0)
+compress.BufPush(s.out, 0)
+compress.BufPush(s.out, 1)
+compress.BufPush(s.out, (ref_idc << 5) | kind)
+data := s.rbsp.data as u8*
+mut zeros := 0
+repeat s.rbsp.len in i:
+b := data[i] as int
+if zeros >= 2 and b <= 3:
+compress.BufPush(s.out, 3)
+zeros = 0
+end
+compress.BufPush(s.out, b)
+zeros = b == 0 ? zeros + 1 : 0
+end
+s.rbsp.len = 0
+end
+func _h_level(mbs: int): int:
+if mbs <= 396:
+ret 20
+else mbs <= 792:
+ret 21
+else mbs <= 1620:
+ret 30
+else mbs <= 3600:
+ret 31
+else mbs <= 8192:
+ret 40
+else mbs <= 22080:
+ret 50
+end
+ret 51
+end
+func _h_headers(s &: _H264State):
+_h_put(s, 66, 8)
+_h_put(s, 192, 8)
+_h_put(s, _h_level(s.mbw * s.mbh), 8)
+_h_golomb(s, 0)
+_h_golomb(s, 0)
+_h_golomb(s, 2)
+_h_golomb(s, 1)
+_h_put(s, 0, 1)
+_h_golomb(s, s.mbw - 1)
+_h_golomb(s, s.mbh - 1)
+_h_put(s, 1, 1)
+_h_put(s, 1, 1)
+right := (s.ys - s.width) >> 1
+bottom := (s.mbh * 16 - s.height) >> 1
+if right > 0 or bottom > 0:
+_h_put(s, 1, 1)
+_h_golomb(s, 0)
+_h_golomb(s, right)
+_h_golomb(s, 0)
+_h_golomb(s, bottom)
+else:
+_h_put(s, 0, 1)
+end
+_h_put(s, 0, 1)
+_h_trail(s)
+_h_nal(s, 3, 7)
+_h_golomb(s, 0)
+_h_golomb(s, 0)
+_h_put(s, 0, 1)
+_h_put(s, 0, 1)
+_h_golomb(s, 0)
+_h_golomb(s, 0)
+_h_golomb(s, 0)
+_h_put(s, 0, 1)
+_h_put(s, 0, 2)
+_h_sgolomb(s, 0)
+_h_sgolomb(s, 0)
+_h_sgolomb(s, 0)
+_h_put(s, 1, 1)
+_h_put(s, 0, 1)
+_h_put(s, 0, 1)
+_h_trail(s)
+_h_nal(s, 3, 8)
+end
+func _h_slice_head(s &: _H264State):
+_h_golomb(s, 0)
+_h_golomb(s, 7)
+_h_golomb(s, 0)
+_h_put(s, 0, 4)
+_h_golomb(s, s.idr_id)
+_h_put(s, 0, 1)
+_h_put(s, 0, 1)
+_h_sgolomb(s, s.qp - 26)
+if s.deblock:
+_h_golomb(s, 0)
+_h_sgolomb(s, 0)
+_h_sgolomb(s, 0)
+else:
+_h_golomb(s, 1)
+end
+end
+func _h_block(s &: _H264State, c: int*, count: int, nc: int): int:
+t := s.tmp
+mut total := 0
+mut top := -1
+repeat count in q:
+if c[q] != 0:
+total++
+top = q
+end
+end
+mut n := 0
+mut i := count - 1
+until i >= 0:
+if c[i] != 0:
+t[n] = c[i]
+mut j := i - 1
+until j >= 0 and c[j] == 0:
+j--
+end
+t[32 + n] = i - 1 - j
+n++
+end
+i--
+end
+mut ones := 0
+until ones < total and ones < 3 and _h_abs(t[ones]) == 1:
+ones++
+end
+idx := total * 4 + ones
+if nc < 0:
+_h_put(s, _H_DC_BITS[idx], _H_DC_LEN[idx])
+else:
+table := nc < 2 ? 0 : (nc < 4 ? 1 : (nc < 8 ? 2 : 3))
+_h_put(s, _H_TOKEN_BITS[table * 68 + idx], _H_TOKEN_LEN[table * 68 + idx])
+end
+if total == 0:
+ret 0
+end
+repeat ones in k:
+_h_put(s, t[k] < 0 ? 1 : 0, 1)
+end
+mut suffix := (total > 10 and ones < 3) ? 1 : 0
+mut k := ones
+until k < total:
+level := t[k]
+mut code := level > 0 ? 2 * level - 2 : -2 * level - 1
+if k == ones and ones < 3:
+code -= 2
+end
+if suffix == 0:
+if code < 14:
+_h_put(s, 1, code + 1)
+else code < 30:
+_h_put(s, 1, 15)
+_h_put(s, code - 14, 4)
+else:
+_h_put(s, 1, 16)
+_h_put(s, code - 30, 12)
+end
+else:
+if code < (15 << suffix):
+_h_put(s, 1, (code >> suffix) + 1)
+_h_put(s, code & ((1 << suffix) - 1), suffix)
+else:
+_h_put(s, 1, 16)
+_h_put(s, code - (15 << suffix), 12)
+end
+end
+if suffix == 0:
+suffix = 1
+end
+if _h_abs(level) > (3 << (suffix - 1)) and suffix < 6:
+suffix++
+end
+k++
+end
+mut left := top + 1 - total
+if total < count:
+if count == 4:
+at := (total - 1) * 4 + left
+_h_put(s, _H_DCZ_BITS[at], _H_DCZ_LEN[at])
+else:
+at := (total - 1) * 16 + left
+_h_put(s, _H_ZERO_BITS[at], _H_ZERO_LEN[at])
+end
+end
+mut r := 0
+until r < total - 1 and left > 0:
+run := t[32 + r]
+row := (left > 7 ? 7 : left) - 1
+_h_put(s, _H_RUN_BITS[row * 16 + run], _H_RUN_LEN[row * 16 + run])
+left -= run
+r++
+end
+ret total
+end
+func _h_fwd(c: int*, at: int):
+repeat 4 in i:
+o := at + i * 4
+a := c[o] + c[o + 3]
+b := c[o + 1] + c[o + 2]
+m := c[o + 1] - c[o + 2]
+d := c[o] - c[o + 3]
+c[o] = a + b
+c[o + 1] = 2 * d + m
+c[o + 2] = a - b
+c[o + 3] = d - 2 * m
+end
+repeat 4 in j:
+o := at + j
+a := c[o] + c[o + 12]
+b := c[o + 4] + c[o + 8]
+m := c[o + 4] - c[o + 8]
+d := c[o] - c[o + 12]
+c[o] = a + b
+c[o + 4] = 2 * d + m
+c[o + 8] = a - b
+c[o + 12] = d - 2 * m
+end
+end
+func _h_inv(c: int*, at: int):
+repeat 4 in i:
+o := at + i * 4
+e0 := c[o] + c[o + 2]
+e1 := c[o] - c[o + 2]
+e2 := (c[o + 1] >> 1) - c[o + 3]
+e3 := c[o + 1] + (c[o + 3] >> 1)
+c[o] = e0 + e3
+c[o + 1] = e1 + e2
+c[o + 2] = e1 - e2
+c[o + 3] = e0 - e3
+end
+repeat 4 in j:
+o := at + j
+e0 := c[o] + c[o + 8]
+e1 := c[o] - c[o + 8]
+e2 := (c[o + 4] >> 1) - c[o + 12]
+e3 := c[o + 4] + (c[o + 12] >> 1)
+c[o] = (e0 + e3 + 32) >> 6
+c[o + 4] = (e1 + e2 + 32) >> 6
+c[o + 8] = (e1 - e2 + 32) >> 6
+c[o + 12] = (e0 - e3 + 32) >> 6
+end
+end
+func _h_had4(c: int*):
+repeat 4 in i:
+o := i * 4
+a := c[o]
+b := c[o + 1]
+m := c[o + 2]
+d := c[o + 3]
+c[o] = a + b + m + d
+c[o + 1] = a + b - m - d
+c[o + 2] = a - b - m + d
+c[o + 3] = a - b + m - d
+end
+repeat 4 in j:
+a := c[j]
+b := c[j + 4]
+m := c[j + 8]
+d := c[j + 12]
+c[j] = a + b + m + d
+c[j + 4] = a + b - m - d
+c[j + 8] = a - b - m + d
+c[j + 12] = a - b + m - d
+end
+end
+func _h_had2(c: int*, at: int):
+a := c[at]
+b := c[at + 1]
+m := c[at + 2]
+d := c[at + 3]
+c[at] = a + b + m + d
+c[at + 1] = a - b + m - d
+c[at + 2] = a + b - m - d
+c[at + 3] = a - b - m + d
+end
+func _h_level_of(v: int, mf: int, round: int, shift: int): int:
+n := (_h_abs(v) * mf + round) >> shift
+m := n > _H_MAX_LEVEL ? _H_MAX_LEVEL : n
+ret v < 0 ? -m : m
+end
+func _h_quant_ac(c: int*, at: int, qp: int): int:
+qb := 15 + qp / 6
+f := (1 << qb) / 3
+qm := _h_abs(qp) % 6
+mut count := 0
+c[at] = 0
+repeat 15 in n:
+k := n + 1
+c[at + k] = _h_level_of(c[at + k], _H_QUANT[qm * 3 + _H_CLASS[k]], f, qb)
+if c[at + k] != 0:
+count++
+end
+end
+ret count
+end
+func _h_q0(qm: int): int:
+if qm < 0:
+ret 0
+end
+ret _H_QUANT[(qm % 6) * 3]
+end
+func _h_v0(qm: int): int:
+if qm < 0:
+ret 0
+end
+ret _H_SCALE[(qm % 6) * 3]
+end
+func _h_px(p: u8*, stride: int, x: int, y: int): int:
+ret p[y * stride + x] as int
+end
+func _h_luma_pred(s &: _H264State, mbx: int, mby: int, mode: int): bool:
+x0 := mbx * 16
+y0 := mby * 16
+st := s.ys
+top := mby > 0
+left := mbx > 0
+p := s.pred
+if mode == 0:
+if not top:
+ret false
+end
+repeat 16 in y:
+repeat 16 in x:
+p[y * 16 + x] = _h_px(s.ry, st, x0 + x, y0 - 1)
+end
+end
+else mode == 1:
+if not left:
+ret false
+end
+repeat 16 in y:
+v := _h_px(s.ry, st, x0 - 1, y0 + y)
+repeat 16 in x:
+p[y * 16 + x] = v
+end
+end
+else mode == 2:
+mut sum := 0
+if top:
+repeat 16 in x:
+sum += _h_px(s.ry, st, x0 + x, y0 - 1)
+end
+end
+if left:
+repeat 16 in y:
+sum += _h_px(s.ry, st, x0 - 1, y0 + y)
+end
+end
+mut v := 128
+if top and left:
+v = (sum + 16) >> 5
+else top or left:
+v = (sum + 8) >> 4
+end
+repeat 256 in i:
+p[i] = v
+end
+else:
+if not (top and left):
+ret false
+end
+mut hh := 0
+mut vv := 0
+repeat 8 in k:
+hh += (k + 1) * (_h_px(s.ry, st, x0 + 8 + k, y0 - 1) - _h_px(s.ry, st, x0 + 6 - k, y0 - 1))
+vv += (k + 1) * (_h_px(s.ry, st, x0 - 1, y0 + 8 + k) - _h_px(s.ry, st, x0 - 1, y0 + 6 - k))
+end
+a := 16 * (_h_px(s.ry, st, x0 - 1, y0 + 15) + _h_px(s.ry, st, x0 + 15, y0 - 1))
+b := (5 * hh + 32) >> 6
+c := (5 * vv + 32) >> 6
+repeat 16 in y:
+repeat 16 in x:
+p[y * 16 + x] = _h_clip((a + b * (x - 7) + c * (y - 7) + 16) >> 5)
+end
+end
+end
+ret true
+end
+func _h_chroma_pred(s &: _H264State, plane: u8*, comp: int, mbx: int, mby: int, mode: int): bool:
+x0 := mbx * 8
+y0 := mby * 8
+st := s.cs
+top := mby > 0
+left := mbx > 0
+p := s.pc
+base := comp * 64
+if mode == 2:
+if not top:
+ret false
+end
+repeat 8 in y:
+repeat 8 in x:
+p[base + y * 8 + x] = _h_px(plane, st, x0 + x, y0 - 1)
+end
+end
+else mode == 1:
+if not left:
+ret false
+end
+repeat 8 in y:
+v := _h_px(plane, st, x0 - 1, y0 + y)
+repeat 8 in x:
+p[base + y * 8 + x] = v
+end
+end
+else mode == 0:
+repeat 4 in b:
+bx := (b & 1) * 4
+yb := (b >> 1) * 4
+mut ts := 0
+mut ls := 0
+if top:
+repeat 4 in x:
+ts += _h_px(plane, st, x0 + bx + x, y0 - 1)
+end
+end
+if left:
+repeat 4 in y:
+ls += _h_px(plane, st, x0 - 1, y0 + yb + y)
+end
+end
+mut v := 128
+if b == 0 or b == 3:
+if top and left:
+v = (ts + ls + 4) >> 3
+else top:
+v = (ts + 2) >> 2
+else left:
+v = (ls + 2) >> 2
+end
+else b == 1:
+if top:
+v = (ts + 2) >> 2
+else left:
+v = (ls + 2) >> 2
+end
+else:
+if left:
+v = (ls + 2) >> 2
+else top:
+v = (ts + 2) >> 2
+end
+end
+repeat 4 in y:
+repeat 4 in x:
+p[base + (yb + y) * 8 + bx + x] = v
+end
+end
+end
+else:
+if not (top and left):
+ret false
+end
+mut hh := 0
+mut vv := 0
+repeat 4 in k:
+hh += (k + 1) * (_h_px(plane, st, x0 + 4 + k, y0 - 1) - _h_px(plane, st, x0 + 2 - k, y0 - 1))
+vv += (k + 1) * (_h_px(plane, st, x0 - 1, y0 + 4 + k) - _h_px(plane, st, x0 - 1, y0 + 2 - k))
+end
+a := 16 * (_h_px(plane, st, x0 - 1, y0 + 7) + _h_px(plane, st, x0 + 7, y0 - 1))
+b := (34 * hh + 32) >> 6
+c := (34 * vv + 32) >> 6
+repeat 8 in y:
+repeat 8 in x:
+p[base + y * 8 + x] = _h_clip((a + b * (x - 3) + c * (y - 3) + 16) >> 5)
+end
+end
+end
+ret true
+end
+func _h_sad_luma(s &: _H264State, mbx: int, mby: int): int:
+mut sum := 0
+repeat 16 in y:
+repeat 16 in x:
+sum += _h_abs(_h_px(s.sy, s.ys, mbx * 16 + x, mby * 16 + y) - s.pred[y * 16 + x])
+end
+end
+ret sum
+end
+func _h_sad_chroma(s &: _H264State, mbx: int, mby: int): int:
+mut sum := 0
+repeat 8 in y:
+repeat 8 in x:
+sum += _h_abs(_h_px(s.su, s.cs, mbx * 8 + x, mby * 8 + y) - s.pc[y * 8 + x])
+sum += _h_abs(_h_px(s.sv, s.cs, mbx * 8 + x, mby * 8 + y) - s.pc[64 + y * 8 + x])
+end
+end
+ret sum
+end
+func _h_nc(nz: int*, base: int, w: int, gx: int, gy: int): int:
+a := gx > 0
+b := gy > 0
+na := a ? nz[base + gy * w + gx - 1] : 0
+nb := b ? nz[base + (gy - 1) * w + gx] : 0
+if a and b:
+ret (na + nb + 1) >> 1
+else a:
+ret na
+else b:
+ret nb
+end
+ret 0
+end
+func _h_qpc(qp: int): int:
+ret qp < 30 ? qp : _H_QPC[qp - 30]
+end
+func _h_chroma_mb(s &: _H264State, mbx: int, mby: int): int:
+qpc := _h_qpc(s.qp)
+qb := 15 + qpc / 6
+f := (1 << qb) / 3
+qm := _h_abs(qpc) % 6
+mut any_dc := false
+mut any_ac := false
+repeat 2 in comp:
+src := comp == 0 ? s.su : s.sv
+repeat 4 in b:
+at := comp * 64 + b * 16
+bx := (b & 1) * 4
+yb := (b >> 1) * 4
+repeat 16 in k:
+s.cc[at + k] = _h_px(src, s.cs, mbx * 8 + bx + (k & 3), mby * 8 + yb + (k >> 2)) - s.pc[comp * 64 + (yb + (k >> 2)) * 8 + bx + (k & 3)]
+end
+_h_fwd(s.cc, at)
+s.cdc[comp * 4 + b] = s.cc[at]
+if _h_quant_ac(s.cc, at, qpc) > 0:
+any_ac = true
+end
+end
+_h_had2(s.cdc, comp * 4)
+repeat 4 in i:
+s.cdc[comp * 4 + i] = _h_level_of(s.cdc[comp * 4 + i], _h_q0(qm), 2 * f, qb + 1)
+if s.cdc[comp * 4 + i] != 0:
+any_dc = true
+end
+end
+end
+if any_ac:
+ret 2
+end
+ret any_dc ? 1 : 0
+end
+func _h_chroma_recon(s &: _H264State, mbx: int, mby: int, cbp: int):
+qpc := _h_qpc(s.qp)
+q6 := qpc / 6
+qm := _h_abs(qpc) % 6
+repeat 2 in comp:
+plane := comp == 0 ? s.ru : s.rv
+repeat 4 in i:
+s.sc[i] = cbp > 0 ? s.cdc[comp * 4 + i] : 0
+end
+_h_had2(s.sc, 0)
+repeat 4 in b:
+at := comp * 64 + b * 16
+repeat 16 in k:
+if k == 0:
+s.tmp[k] = ((s.sc[b] * _h_v0(qm)) << q6) >> 1
+else:
+s.tmp[k] = cbp == 2 ? ((s.cc[at + k] * _H_SCALE[qm * 3 + _H_CLASS[k]]) << q6) : 0
+end
+end
+_h_inv(s.tmp, 0)
+bx := (b & 1) * 4
+yb := (b >> 1) * 4
+repeat 16 in k:
+x := mbx * 8 + bx + (k & 3)
+y := mby * 8 + yb + (k >> 2)
+plane[y * s.cs + x] = _h_clip(s.pc[comp * 64 + (yb + (k >> 2)) * 8 + bx + (k & 3)] + s.tmp[k]) as u8
+end
+end
+end
+end
+func _h_luma_recon(s &: _H264State, mbx: int, mby: int, with_ac: bool):
+q6 := s.qp / 6
+qm := _h_abs(s.qp) % 6
+repeat 16 in i:
+s.sc[i] = s.dc[i]
+end
+_h_had4(s.sc)
+repeat 16 in br:
+bx := br & 3
+yb := br >> 2
+repeat 16 in k:
+if k == 0:
+s.tmp[k] = (((s.sc[br] * _h_v0(qm)) << q6) + 2) >> 2
+else:
+s.tmp[k] = with_ac ? ((s.co[br * 16 + k] * _H_SCALE[qm * 3 + _H_CLASS[k]]) << q6) : 0
+end
+end
+_h_inv(s.tmp, 0)
+repeat 16 in k:
+x := (k & 3) + bx * 4
+y := (k >> 2) + yb * 4
+s.ry[(mby * 16 + y) * s.ys + mbx * 16 + x] = _h_clip(s.pred[y * 16 + x] + s.tmp[k]) as u8
+end
+end
+end
+func _h_macroblock(s &: _H264State, mbx: int, mby: int):
+mut lmode := 2
+mut best := 1000000000
+repeat 4 in m:
+if _h_luma_pred(s, mbx, mby, m):
+cost := _h_sad_luma(s, mbx, mby)
+if cost < best:
+best = cost
+lmode = m
+end
+end
+end
+_h_luma_pred(s, mbx, mby, lmode)
+mut cmode := 0
+best = 1000000000
+repeat 4 in m:
+ok := _h_chroma_pred(s, s.ru, 0, mbx, mby, m) and _h_chroma_pred(s, s.rv, 1, mbx, mby, m)
+if ok:
+cost := _h_sad_chroma(s, mbx, mby)
+if cost < best:
+best = cost
+cmode = m
+end
+end
+end
+_h_chroma_pred(s, s.ru, 0, mbx, mby, cmode)
+_h_chroma_pred(s, s.rv, 1, mbx, mby, cmode)
+qb := 15 + s.qp / 6
+f := (1 << qb) / 3
+qm := _h_abs(s.qp) % 6
+mut ac := 0
+repeat 16 in br:
+bx := br & 3
+yb := br >> 2
+repeat 16 in k:
+s.co[br * 16 + k] = _h_px(s.sy, s.ys, mbx * 16 + bx * 4 + (k & 3), mby * 16 + yb * 4 + (k >> 2)) - s.pred[(yb * 4 + (k >> 2)) * 16 + bx * 4 + (k & 3)]
+end
+_h_fwd(s.co, br * 16)
+s.dc[br] = s.co[br * 16]
+ac += _h_quant_ac(s.co, br * 16, s.qp)
+end
+_h_had4(s.dc)
+repeat 16 in i:
+s.dc[i] = _h_level_of(s.dc[i], _h_q0(qm), 4 * f, qb + 2)
+end
+cbpl := ac > 0
+cbpc := _h_chroma_mb(s, mbx, mby)
+_h_luma_recon(s, mbx, mby, cbpl)
+_h_chroma_recon(s, mbx, mby, cbpc)
+_h_golomb(s, 1 + lmode + 4 * cbpc + (cbpl ? 12 : 0))
+_h_golomb(s, cmode)
+_h_sgolomb(s, 0)
+repeat 16 in k:
+s.sc[k] = s.dc[_H_ZIGZAG[k]]
+end
+w4 := s.mbw * 4
+_h_block(s, s.sc, 16, _h_nc(s.nzy, 0, w4, mbx * 4, mby * 4))
+if cbpl:
+repeat 16 in k:
+gx := mbx * 4 + (k & 1) + ((k >> 2) & 1) * 2
+gy := mby * 4 + ((k >> 1) & 1) + ((k >> 3) & 1) * 2
+br := (gy - mby * 4) * 4 + gx - mbx * 4
+repeat 15 in j:
+s.sc[j] = s.co[br * 16 + _H_ZIGZAG[j + 1]]
+end
+s.nzy[gy * w4 + gx] = _h_block(s, s.sc, 15, _h_nc(s.nzy, 0, w4, gx, gy))
+end
+end
+if cbpc > 0:
+repeat 2 in comp:
+repeat 4 in i:
+s.sc[i] = s.cdc[comp * 4 + i]
+end
+_h_block(s, s.sc, 4, -1)
+end
+end
+if cbpc == 2:
+w2 := s.mbw * 2
+size := w2 * s.mbh * 2
+repeat 2 in comp:
+repeat 4 in b:
+gx := mbx * 2 + (b & 1)
+gy := mby * 2 + (b >> 1)
+repeat 15 in j:
+s.sc[j] = s.cc[comp * 64 + b * 16 + _H_ZIGZAG[j + 1]]
+end
+s.nzc[comp * size + gy * w2 + gx] = _h_block(s, s.sc, 15, _h_nc(s.nzc, comp * size, w2, gx, gy))
+end
+end
+end
+end
+func _h_load(s &: _H264State, pixels: u8*, stride: int):
+w := s.width
+h := s.height
+repeat s.mbh * 16 in y:
+sy := y < h ? y : h - 1
+repeat s.ys in x:
+s.sy[y * s.ys + x] = pixels[sy * stride + (x < w ? x : w - 1)]
+end
+end
+cw := (w + 1) >> 1
+ch := (h + 1) >> 1
+repeat s.mbh * 8 in y:
+sy := h + (y < ch ? y : ch - 1)
+repeat s.cs in x:
+i := (x < cw ? x : cw - 1) * 2
+s.su[y * s.cs + x] = pixels[sy * stride + i]
+s.sv[y * s.cs + x] = pixels[sy * stride + i + 1]
+end
+end
+end
+func _h_encode_at(s &: _H264State, qp: int):
+s.qp = qp
+s.out.len = 0
+s.rbsp.len = 0
+s.acc = 0
+s.nbits = 0
+repeat s.mbw * s.mbh * 16 in i:
+s.nzy[i] = 0
+end
+repeat s.mbw * s.mbh * 8 in i:
+s.nzc[i] = 0
+end
+_h_headers(s)
+_h_slice_head(s)
+repeat s.mbh in mby:
+repeat s.mbw in mbx:
+_h_macroblock(s, mbx, mby)
+end
+end
+_h_trail(s)
+_h_nal(s, 3, 5)
+s.idr_id = (s.idr_id + 1) & 1
+end
+func _h_frame(s &: _H264State):
+mut qp := s.qp
+_h_encode_at(s, qp)
+if s.target <= 0:
+ret
+end
+mut tries := 0
+until tries < 4:
+ratio := (s.out.len as i64) * (100 as i64) / (s.target as i64)
+mut next := qp
+if ratio > 100:
+step := ratio > 400 ? 12 : (ratio > 200 ? 6 : (ratio > 130 ? 3 : 1))
+next = qp + step
+else ratio < 70:
+step := ratio < 25 ? 8 : (ratio < 40 ? 4 : (ratio < 55 ? 2 : 1))
+next = qp - step
+end
+next = next < 10 ? 10 : (next > 51 ? 51 : next)
+if next == qp:
+break
+end
+qp = next
+_h_encode_at(s, qp)
+tries++
+end
+end
+func _h_recon(s &: _H264State, pixels: u8*, stride: int):
+repeat s.height in y:
+repeat s.width in x:
+pixels[y * stride + x] = s.ry[y * s.ys + x]
+end
+end
+cw := (s.width + 1) >> 1
+repeat (s.height + 1) >> 1 in y:
+repeat cw in x:
+pixels[(s.height + y) * stride + x * 2] = s.ru[y * s.cs + x]
+pixels[(s.height + y) * stride + x * 2 + 1] = s.rv[y * s.cs + x]
+end
+end
+end
+package h264
+import compress
+import mem
+const _H_CLASS := [0, 2, 0, 2, 2, 1, 2, 1, 0, 2, 0, 2, 2, 1, 2, 1]
+const _H_MAX_LEVEL := 2000
+struct _H264State:
+pub width: int = 0
+pub height: int = 0
+pub mbw: int = 0
+pub mbh: int = 0
+pub ys: int = 0
+pub cs: int = 0
+pub qp: int = 28
+pub deblock: bool = true
+pub target: int = 0
+pub ready: bool = false
+pub idr_id: int = 0
+pub sy: u8* = null
+pub su: u8* = null
+pub sv: u8* = null
+pub ry: u8* = null
+pub ru: u8* = null
+pub rv: u8* = null
+pub nzy: int* = null
+pub nzc: int* = null
+pub pred: int* = null
+pub pc: int* = null
+pub co: int* = null
+pub cc: int* = null
+pub dc: int* = null
+pub cdc: int* = null
+pub tmp: int* = null
+pub sc: int* = null
+pub acc: int = 0
+pub nbits: int = 0
+pub rbsp: compress.ByteBuf = compress.ByteBuf {}
+pub out: compress.ByteBuf = compress.ByteBuf {}
+end
+func _h_bytes(n: int): u8*:
+ret mem.AllocateZeroed(n as u64) as u8*
+end
+func _h_ints(n: int): int*:
+ret mem.AllocateZeroed((n as u64) * (4 as u64)) as int*
+end
+func _h_drop(p: void*):
+if p != null:
+mem.Free(p)
+end
+end
+func _h_free(s &: _H264State):
+_h_drop(s.sy as void*)
+_h_drop(s.su as void*)
+_h_drop(s.sv as void*)
+_h_drop(s.ry as void*)
+_h_drop(s.ru as void*)
+_h_drop(s.rv as void*)
+_h_drop(s.nzy as void*)
+_h_drop(s.nzc as void*)
+_h_drop(s.pred as void*)
+_h_drop(s.pc as void*)
+_h_drop(s.co as void*)
+_h_drop(s.cc as void*)
+_h_drop(s.dc as void*)
+_h_drop(s.cdc as void*)
+_h_drop(s.tmp as void*)
+_h_drop(s.sc as void*)
+s.sy = null
+s.su = null
+s.sv = null
+s.ry = null
+s.ru = null
+s.rv = null
+s.nzy = null
+s.nzc = null
+s.pred = null
+s.pc = null
+s.co = null
+s.cc = null
+s.dc = null
+s.cdc = null
+s.tmp = null
+s.sc = null
+compress.BufFree(s.rbsp)
+compress.BufFree(s.out)
+s.width = 0
+s.height = 0
+end
+func _h_setup(s &: _H264State, width: int, height: int): bool:
+s.width = width
+s.height = height
+s.mbw = (width + 15) >> 4
+s.mbh = (height + 15) >> 4
+s.ys = s.mbw * 16
+s.cs = s.mbw * 8
+ysize := s.ys * s.mbh * 16
+csize := s.cs * s.mbh * 8
+s.sy = _h_bytes(ysize)
+s.su = _h_bytes(csize)
+s.sv = _h_bytes(csize)
+s.ry = _h_bytes(ysize)
+s.ru = _h_bytes(csize)
+s.rv = _h_bytes(csize)
+s.nzy = _h_ints(s.mbw * s.mbh * 16)
+s.nzc = _h_ints(s.mbw * s.mbh * 8)
+s.pred = _h_ints(256)
+s.pc = _h_ints(128)
+s.co = _h_ints(256)
+s.cc = _h_ints(128)
+s.dc = _h_ints(16)
+s.cdc = _h_ints(8)
+s.tmp = _h_ints(64)
+s.sc = _h_ints(32)
+s.rbsp = compress.NewByteBufCap(4096)
+s.out = compress.NewByteBufCap(4096)
+ok := s.sy != null and s.su != null and s.sv != null and s.ry != null and s.ru != null and s.rv != null and s.nzy != null and s.nzc != null and s.pred != null and s.pc != null and s.co != null and s.cc != null and s.dc != null and s.cdc != null and s.tmp != null and s.sc != null
+if not ok:
+_h_free(s)
+end
+ret ok
+end
+package h264
+const _H_TOKEN_LEN := [
+1, 0, 0, 0, 6, 2, 0, 0, 8, 6, 3, 0, 9, 8, 7, 5, 10, 9, 8, 6, 11, 10, 9, 7, 13, 11, 10, 8, 13, 13,
+11, 9, 13, 13, 13, 10, 14, 14, 13, 11, 14, 14, 14, 13, 15, 15, 14, 14, 15, 15, 15, 14, 16, 15, 15,
+15, 16, 16, 16, 15, 16, 16, 16, 16, 16, 16, 16, 16, 2, 0, 0, 0, 6, 2, 0, 0, 6, 5, 3, 0, 7, 6, 6, 4,
+8, 6, 6, 4, 8, 7, 7, 5, 9, 8, 8, 6, 11, 9, 9, 6, 11, 11, 11, 7, 12, 11, 11, 9, 12, 12, 12, 11, 12,
+12, 12, 11, 13, 13, 13, 12, 13, 13, 13, 13, 13, 14, 13, 13, 14, 14, 14, 13, 14, 14, 14, 14, 4, 0, 0,
+0, 6, 4, 0, 0, 6, 5, 4, 0, 6, 5, 5, 4, 7, 5, 5, 4, 7, 5, 5, 4, 7, 6, 6, 4, 7, 6, 6, 4, 8, 7, 7, 5,
+8, 8, 7, 6, 9, 8, 8, 7, 9, 9, 8, 8, 9, 9, 9, 8, 10, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+10, 10, 6, 0, 0, 0, 6, 6, 0, 0, 6, 6, 6, 0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+6, 6, 6, 6
+]
+const _H_TOKEN_BITS := [
+1, 0, 0, 0, 5, 1, 0, 0, 7, 4, 1, 0, 7, 6, 5, 3, 7, 6, 5, 3, 7, 6, 5, 4, 15, 6, 5, 4, 11, 14, 5, 4,
+8, 10, 13, 4, 15, 14, 9, 4, 11, 10, 13, 12, 15, 14, 9, 12, 11, 10, 13, 8, 15, 1, 9, 12, 11, 14, 13,
+8, 7, 10, 9, 12, 4, 6, 5, 8, 3, 0, 0, 0, 11, 2, 0, 0, 7, 7, 3, 0, 7, 10, 9, 5, 7, 6, 5, 4, 4, 6, 5,
+6, 7, 6, 5, 8, 15, 6, 5, 4, 11, 14, 13, 4, 15, 10, 9, 4, 11, 14, 13, 12, 8, 10, 9, 8, 15, 14, 13,
+12, 11, 10, 9, 12, 7, 11, 6, 8, 9, 8, 10, 1, 7, 6, 5, 4, 15, 0, 0, 0, 15, 14, 0, 0, 11, 15, 13, 0,
+8, 12, 14, 12, 15, 10, 11, 11, 11, 8, 9, 10, 9, 14, 13, 9, 8, 10, 9, 8, 15, 14, 13, 13, 11, 14, 10,
+12, 15, 10, 13, 12, 11, 14, 9, 12, 8, 10, 13, 8, 13, 7, 9, 12, 9, 12, 11, 10, 5, 8, 7, 6, 1, 4, 3,
+2, 3, 0, 0, 0, 0, 1, 0, 0, 4, 5, 6, 0, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48,
+49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
+]
+const _H_DC_LEN := [2, 0, 0, 0, 6, 1, 0, 0, 6, 6, 3, 0, 6, 7, 7, 6, 6, 8, 8, 7]
+const _H_DC_BITS := [1, 0, 0, 0, 7, 1, 0, 0, 4, 6, 1, 0, 3, 3, 2, 5, 2, 3, 2, 0]
+const _H_ZERO_LEN := [
+1, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 9, 3, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 6, 6, 6, 6, 0, 4,
+3, 3, 3, 4, 4, 3, 3, 4, 5, 5, 6, 5, 6, 0, 0, 5, 3, 4, 4, 3, 3, 3, 4, 3, 4, 5, 5, 5, 0, 0, 0, 4, 4,
+4, 3, 3, 3, 3, 3, 4, 5, 4, 5, 0, 0, 0, 0, 6, 5, 3, 3, 3, 3, 3, 3, 4, 3, 6, 0, 0, 0, 0, 0, 6, 5, 3,
+3, 3, 2, 3, 4, 3, 6, 0, 0, 0, 0, 0, 0, 6, 4, 5, 3, 2, 2, 3, 3, 6, 0, 0, 0, 0, 0, 0, 0, 6, 6, 4, 2,
+2, 3, 2, 5, 0, 0, 0, 0, 0, 0, 0, 0, 5, 5, 3, 2, 2, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 3, 3, 1,
+3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 2, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 1, 2, 0, 0,
+0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0,
+0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+const _H_ZERO_BITS := [
+1, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 1, 7, 6, 5, 4, 3, 5, 4, 3, 2, 3, 2, 3, 2, 1, 0, 0, 5,
+7, 6, 5, 4, 3, 4, 3, 2, 3, 2, 1, 1, 0, 0, 0, 3, 7, 5, 4, 6, 5, 4, 3, 3, 2, 2, 1, 0, 0, 0, 0, 5, 4,
+3, 7, 6, 5, 4, 3, 2, 1, 1, 0, 0, 0, 0, 0, 1, 1, 7, 6, 5, 4, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 5,
+4, 3, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 3, 3, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 3,
+2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 1,
+3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0,
+0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0,
+0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+const _H_DCZ_LEN := [1, 2, 3, 3, 1, 2, 2, 0, 1, 1, 0, 0]
+const _H_DCZ_BITS := [1, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0]
+const _H_RUN_LEN := [
+1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2,
+3, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 3,
+3, 3, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0
+]
+const _H_RUN_BITS := [
+1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 2,
+3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 1, 3, 2, 5, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 6, 5,
+4, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0
+]
+const _H_ZIGZAG := [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+const _H_QUANT := [13107, 5243, 8066, 11916, 4660, 7490, 10082, 4194, 6554, 9362, 3647, 5825, 8192, 3355, 5243, 7282, 2893, 4559]
+const _H_SCALE := [10, 16, 13, 11, 18, 14, 13, 20, 16, 14, 23, 18, 16, 25, 20, 18, 29, 23]
+const _H_QPC := [29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39]
 @en "mp4"
 @fa "ام‌پی‌فور"
 package mp4
@@ -646737,6 +649322,170 @@ end
 @fa "پاسخ دادن"
 pub func Reply(text: str): bool:
 ret _os_reply(text)
+end
+@en "webhook"
+@fa "وب‌هوک"
+package webhook
+import conv
+import crypto
+import encoding
+import mem
+import str
+const _DEFAULT_TOLERANCE := 300
+@en "Verdict"
+@fa "نتیجه‌وب‌هوک"
+pub struct Verdict:
+@en "ok"
+@fa "درست"
+pub ok: bool = false
+@en "reason"
+@fa "دلیل"
+pub reason: str = ""
+@en "timestamp"
+@fa "زمان"
+pub timestamp: i64 = 0
+end
+func _no(reason: str): Verdict:
+ret Verdict { ok = false, reason = reason }
+end
+func _field_count(header: str, key: str): int:
+mut n := 0
+mut pos := 0
+until pos <= header.Len():
+cut := str.SubstrIn(header, pos, header.Len() - pos).Find(",")
+mut end_at := header.Len()
+if cut >= 0:
+end_at = pos + cut
+end
+part := str.Trim(str.SubstrIn(header, pos, end_at - pos))
+at := part.Find("=")
+if at > 0 and str.SubstrIn(part, 0, at) == key:
+n++
+end
+pos = end_at + 1
+end
+ret n
+end
+func _field(header: str, key: str, index: int): str:
+mut n := 0
+mut pos := 0
+until pos <= header.Len():
+cut := str.SubstrIn(header, pos, header.Len() - pos).Find(",")
+mut end_at := header.Len()
+if cut >= 0:
+end_at = pos + cut
+end
+part := str.Trim(str.SubstrIn(header, pos, end_at - pos))
+at := part.Find("=")
+if at > 0 and str.SubstrIn(part, 0, at) == key:
+if n == index:
+ret str.SubstrIn(part, at + 1, part.Len() - at - 1)
+end
+n++
+end
+pos = end_at + 1
+end
+ret ""
+end
+func _hex_of(signature: str): str:
+s := str.Trim(signature)
+ret str.Lower(str.TrimPrefix(s, "sha256="))
+end
+func _hmac_base64(secret: str, body: str): str:
+raw := mem.AllocateZeroed(32 as u64)
+crypto.HmacSha256Bytes(secret, body, raw)
+out := encoding.Base64EncodeBytes(raw, 32)
+mem.Free(raw)
+ret out
+end
+func _hex_matches(secret: str, body: str, hex: str): bool:
+if secret.Len() == 0 or hex.Len() != 64:
+ret false
+end
+want := crypto.HmacSha256Hex(secret, body)
+ret crypto.SecretEquals(want, hex)
+end
+@en "VerifyHex"
+@fa "بررسی شانزدهی"
+pub func VerifyHex(secret: str, body: str, signature: str): bool:
+ret _hex_matches(secret, body, _hex_of(signature))
+end
+@en "VerifyBase64"
+@fa "بررسی بیس۶۴"
+pub func VerifyBase64(secret: str, body: str, signature: str): bool:
+if secret.Len() == 0:
+ret false
+end
+got := str.Trim(signature)
+if got.Len() != 44:
+ret false
+end
+want := _hmac_base64(secret, body)
+ret crypto.SecretEquals(want, got)
+end
+@en "StripeHeader"
+@fa "سرآیند استرایپ"
+pub func StripeHeader(secret: str, body: str, timestamp: i64): str:
+t := str.FromInt(timestamp)
+sig := crypto.HmacSha256Hex(secret, t + "." + body)
+ret "t=" + t + ",v1=" + sig
+end
+@en "CheckStripe"
+@fa "وارسی استرایپ"
+pub func CheckStripe(secret: str, body: str, header: str, now: i64, tolerance: int): Verdict:
+if secret.Len() == 0:
+ret _no("empty secret")
+end
+if str.Trim(header).Len() == 0:
+ret _no("missing header")
+end
+stamp := conv.ParseIntOr(_field(header, "t", 0), -1)
+count := _field_count(header, "v1")
+if stamp < 0 or count == 0:
+ret _no("bad header")
+end
+limit := if tolerance > 0: tolerance as i64 else: _DEFAULT_TOLERANCE as i64 end
+age := now - stamp
+if age > limit or age < -limit:
+ret _no("stale timestamp")
+end
+want := crypto.HmacSha256Hex(secret, str.FromInt(stamp) + "." + body)
+mut matched := false
+repeat count in n:
+if crypto.SecretEquals(want, str.Lower(_field(header, "v1", n))):
+matched = true
+end
+end
+if not matched:
+ret _no("no matching signature")
+end
+ret Verdict { ok = true, timestamp = stamp }
+end
+@en "SlackSignature"
+@fa "امضای اسلک"
+pub func SlackSignature(secret: str, timestamp: str, body: str): str:
+ret "v0=" + crypto.HmacSha256Hex(secret, "v0:" + timestamp + ":" + body)
+end
+@en "CheckSlack"
+@fa "وارسی اسلک"
+pub func CheckSlack(secret: str, body: str, timestamp: str, signature: str, now: i64, tolerance: int): Verdict:
+if secret.Len() == 0:
+ret _no("empty secret")
+end
+stamp := conv.ParseIntOr(str.Trim(timestamp), -1)
+if stamp < 0 or str.Trim(signature).Len() == 0:
+ret _no("bad header")
+end
+limit := if tolerance > 0: tolerance as i64 else: _DEFAULT_TOLERANCE as i64 end
+age := now - stamp
+if age > limit or age < -limit:
+ret _no("stale timestamp")
+end
+want := SlackSignature(secret, str.FromInt(stamp), body)
+if not crypto.SecretEquals(want, str.Trim(signature).Lower()):
+ret _no("no matching signature")
+end
+ret Verdict { ok = true, timestamp = stamp }
 end
 @en "webpush"
 @fa "اعلان وب"

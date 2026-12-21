@@ -163,6 +163,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `api`: an `upload_limit` of 2 GB or more (or one whose sum with `body_limit` passes it) works. A body above 64 MB was refused with 413, and the first multipart request stopped the server with `signed integer overflow`. With the fix a 1 GB upload to an API project peaks at about 2.3 MB of memory. Fixes #5872.
 - `crypto`: PBKDF2, `HashPassword`, `VerifyPassword` and the secure random functions work in `--platform=js` builds. PBKDF2 stopped with `Cannot convert 0,0,0,... to a BigInt`, and `RandomHex` with `not supported in the browser build: fopen`; JavaScript builds now take random bytes from `crypto.getRandomValues`. Fixes #6197.
 - Intro programming books: the Persian book has space between paragraphs and chapter groups in the contents, keeps headings with their text, shows program output like the code above it, puts formulas on their own line, writes numbers in code with Persian digits, and has two diagrams. Both books have contributor pages without placeholder text. Fixes #1314, #1315, #1317, #1319, #1323, #1324, #1325, #1326 and #1327. Part of #1322 and #1372.
 - `--backend=llvm` cross-compiles to triples written without a vendor, such as `x86_64-windows-gnu`, `i686-windows-gnu`, `x86_64-w64-mingw32` or `aarch64-macos`. The built-in LLVM wrote an object in the host format for them, so linking failed. A Windows link with the built-in linker also no longer fails on a package that asks for the `m` library. Fixes #6246.

@@ -434,6 +434,22 @@ func ssr_project_headers(root: str, pub_dir: str):
     _w := os.WriteFile(file, text)
 end
 
+func ssr_stop_server(server &: process.Child):
+    pid := server.pid
+    _k := server.Kill()
+    _w := server.Wait(-1)
+    server.Close()
+    tmp := os.TempDir()
+    prefix := "salam-unit-" + str.FromInt(pid as i64) + "-"
+    mut names := os.ListDir(tmp)
+    each name in names:
+        if str.StartsWith(name, prefix):
+            _rm := os.Remove(join_path2(tmp, name))
+        end
+    end
+    pkg_free_names(names)
+end
+
 func ssr_build_stage(opt &: Dr, lgr: lg.Logger, entry: str, root: str, out: str): int:
     assets := join_path2(root, "public")
     pub_dir := join_path2(out, "public")
@@ -451,8 +467,36 @@ func ssr_build_stage(opt &: Dr, lgr: lg.Logger, entry: str, root: str, out: str)
         _cp := os.CopyTree(assets, pub_dir)
     end
     ssr_project_headers(root, pub_dir)
+    exe_file := join_path2(out, SALAM_OS_WINDOWS ? "server.exe" : "server")
+    _old := os.Remove(exe_file)
+    scratch := join_path2(
+        os.TempDir(), "salam-ssr-" + co.I64Toa(os.Pid() as i64) + "-" + co.I64Toa(time.NowNanos())
+    )
+    if os.MkdirAll(scratch) != 0:
+        ret 2
+    end
+    log_file := join_path2(scratch, "build.log")
+    mode := opt.spa_dist ? "env SALAM_SPA_SERVER=1 " : ""
+    cmd := "cd " + dev_quote(scratch) + " && exec " + mode + dev_quote(ssr_self()) + " build " +
+        dev_quote(entry) + " --ssr-server --output=" + dev_quote(exe_file) +
+        " --no-color --log-level=error" + ssr_lang_flag(opt) + ssr_forward(opt) + " > " +
+        dev_quote(log_file) + " 2>&1"
+    mut server := process.Child {}
+    mut started := false
+    if str.Len(os.Env("SALAM_SSR_SERIAL")) == 0:
+        mut sh := process.NewCommand("/bin/sh")
+        sh.Arg("-c")
+        sh.Arg(cmd)
+        server = process.Launch(sh)
+        sh.Free()
+        started = server.ok and server.pid > 0
+    end
     cwd0 := os.Cwd()
     if os.Chdir(pub_dir) != 0:
+        if started:
+            ssr_stop_server(server)
+        end
+        _rs0 := os.RemoveAll(scratch)
         ret 2
     end
     mut copt := opt
@@ -467,34 +511,34 @@ func ssr_build_stage(opt &: Dr, lgr: lg.Logger, entry: str, root: str, out: str)
     copt.output = ""
     rc := LayoutBuild(copt)
     _back := os.Chdir(cwd0)
+    shell := opt.spa_dist ? "index.html" : k_ssr_shell
+    page_ok := rc == 0 and os.Exists(join_path2(pub_dir, shell))
+    if not page_ok and started:
+        ssr_stop_server(server)
+        started = false
+    end
     if rc != 0:
+        _rs0 := os.RemoveAll(scratch)
         ret rc
     end
-    shell := opt.spa_dist ? "index.html" : k_ssr_shell
-    if not os.Exists(join_path2(pub_dir, shell)):
+    if not page_ok:
         lg.Log(
             lgr,
             lg.PH_DRIVER,
             lg.LOG_ERROR,
             i18.Tr("build --platform=web --ssr needs a page: block in the entry file")
         )
+        _rs1 := os.RemoveAll(scratch)
         ret 1
     end
-    exe_file := join_path2(out, SALAM_OS_WINDOWS ? "server.exe" : "server")
-    _old := os.Remove(exe_file)
-    scratch := join_path2(
-        os.TempDir(), "salam-ssr-" + co.I64Toa(os.Pid() as i64) + "-" + co.I64Toa(time.NowNanos())
-    )
-    if os.MkdirAll(scratch) != 0:
-        ret 2
+    mut src := -1
+    if started:
+        st := server.Wait(-1)
+        server.Close()
+        src = st.ReturnCode()
+    else:
+        src = os.Run(cmd)
     end
-    log_file := join_path2(scratch, "build.log")
-    mode := opt.spa_dist ? "SALAM_SPA_SERVER=1 " : ""
-    cmd := "cd " + dev_quote(scratch) + " && " + mode + dev_quote(ssr_self()) + " build " +
-        dev_quote(entry) + " --ssr-server --output=" + dev_quote(exe_file) +
-        " --no-color --log-level=error" + ssr_lang_flag(opt) + ssr_forward(opt) + " > " +
-        dev_quote(log_file) + " 2>&1"
-    src := os.Run(cmd)
     if src != 0 or not os.Exists(exe_file):
         io.EPrint(io.ReadFile(log_file))
         lg.Log(

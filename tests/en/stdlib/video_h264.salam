@@ -1,0 +1,149 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import mem
+import str
+import testing
+import video.h264
+import video.mp4
+
+const WIDTH := 50
+const HEIGHT := 34
+
+func scene(pixels: u8*, step: int):
+    repeat HEIGHT in y:
+        repeat WIDTH in x:
+            dx := x - 20 - step * 4
+            dy := y - 16
+            inside := dx * dx + dy * dy < 90
+            pixels[y * WIDTH + x] = (inside ? 220 - y : (x * 3 + y * 2 + ((x * y) >> 4)) & 255) as u8
+        end
+    end
+    repeat (HEIGHT + 1) / 2 in y:
+        repeat (WIDTH + 1) / 2 in x:
+            pixels[(HEIGHT + y) * WIDTH + x * 2] = (96 + x * 3 + step) as u8
+            pixels[(HEIGHT + y) * WIDTH + x * 2 + 1] = (160 - y * 4) as u8
+        end
+    end
+end
+
+func hash(p: u8*, n: int): i64:
+    mut h := 2166136261 as i64
+    repeat n in i:
+        h = ((h ^ (p[i] as i64)) * (16777619 as i64)) & (4294967295 as i64)
+    end
+    ret h
+end
+
+func structure(p: u8*, n: int): str:
+    mut kinds := ""
+    mut escaped := true
+    mut at := 0
+    until at + 4 < n:
+        if p[at] as int == 0 and p[at + 1] as int == 0 and p[at + 2] as int == 0 and p[at + 3] as int == 1:
+            kinds = kinds + str.FromInt((p[at + 4] as int) & 31) + " "
+            at += 5
+        else:
+            if p[at] as int == 0 and p[at + 1] as int == 0 and (p[at + 2] as int) <= 2:
+                escaped = false
+            end
+            at++
+        end
+    end
+    ret kinds + "escaped " + (escaped ? "true" : "false")
+end
+
+func sum_error(a: u8*, b: u8*): i64:
+    mut total := 0 as i64
+    repeat WIDTH * (HEIGHT + (HEIGHT + 1) / 2) in i:
+        d := (a[i] as i64) - (b[i] as i64)
+        total += d * d
+    end
+    ret total
+end
+
+func refused(label: str, settings: h264.EncoderSettings):
+    mut e := h264.NewEncoder(settings)
+    println label, e.Ready()
+    e.Free()
+end
+
+func main:
+    refused("nothing", h264.EncoderSettings {})
+    refused("odd width", h264.EncoderSettings { width = 17, height = 16 })
+    refused("odd height", h264.EncoderSettings { width = 16, height = 15 })
+    refused("too wide", h264.EncoderSettings { width = 4098, height = 16 })
+    refused("quantizer", h264.EncoderSettings { width = 16, height = 16, quantizer = 5 })
+    refused("bitrate", h264.EncoderSettings { width = 16, height = 16, bitrate = -1 })
+    refused("frame rate", h264.EncoderSettings { width = 16, height = 16, frame_rate = 0 })
+
+    size := WIDTH * (HEIGHT + (HEIGHT + 1) / 2)
+    pixels := mem.AllocateZeroed(size as u64) as u8*
+    back := mem.AllocateZeroed(size as u64) as u8*
+    mut writer := mp4.NewWriter(mp4.Settings { width = WIDTH, height = HEIGHT })
+    println "writer", writer.Ready()
+    repeat 3 in quantizer:
+        q := 14 + quantizer * 14
+        mut e := h264.NewEncoder(h264.EncoderSettings {
+            width = WIDTH,
+            height = HEIGHT,
+            quantizer = q,
+            deblock = false
+        })
+        testing.AssertTrue(e.Ready())
+        mut total := 0
+        repeat 2 in step:
+            scene(pixels, step)
+            mut ok := false
+            p := e.Encode(pixels, WIDTH, ok)
+            testing.AssertTrue(ok)
+            testing.AssertTrue(e.Recon(back, WIDTH))
+            println "q", q, "frame", step, "key", p.key, "quantizer", p.quantizer, "bytes", p.size
+            println "  nal", structure(p.data, p.size)
+            println "  hash", hash(p.data, p.size), "error", sum_error(pixels, back)
+            if quantizer == 1:
+                println "  muxed", writer.Video(p.data, p.size, (step * 40) as i64, p.key)
+            end
+            total += p.size
+        end
+        println "q", q, "total", total
+        e.Free()
+        e.Free()
+        testing.AssertFalse(e.Ready())
+    end
+    println "closed", writer.Close(), "size", writer.Size()
+    head := writer.Data()
+    println "ftyp", (head[4] as int) == 102, (head[5] as int) == 116, (head[6] as int) == 121, (head[7] as int) == 112
+    writer.Free()
+
+    scene(pixels, 0)
+    mut rate := h264.NewEncoder(h264.EncoderSettings {
+        width = WIDTH,
+        height = HEIGHT,
+        bitrate = 96000,
+        frame_rate = 10,
+        quantizer = 20
+    })
+    mut ok := false
+    p := rate.Encode(pixels, WIDTH, ok)
+    wanted := 96000 / 8 / 10
+    println "rate", ok, p.size <= wanted * 13 / 10, p.size * 3 >= wanted, p.quantizer >= 10
+    println "bad stride", rate.Encode(pixels, WIDTH - 2, ok).size, ok
+    println "set quantizer", rate.SetQuantizer(60), rate.SetQuantizer(30), rate.SetBitrate(-5, 10)
+    rate.Free()
+    mem.Free(pixels as void*)
+    mem.Free(back as void*)
+    ret 0
+end

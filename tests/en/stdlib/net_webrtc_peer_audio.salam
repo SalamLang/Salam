@@ -1,0 +1,218 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import math
+import mem
+import net.webrtc.channel
+import net.webrtc.peer
+import time
+
+func tone(hz: f64, frame: int): Vector<i16>:
+    mut out := Vector {} as Vector<i16>
+    repeat 960 in i:
+        t := (frame * 960 + i) as f64 / 48000.0
+        out.Push((math.Sin(2.0 * math.PI * hz * t) * 8000.0) as i16)
+    end
+    ret out
+end
+
+func power(pcm: Vector<i16>, hz: f64): f64:
+    mut s1 := 0.0
+    mut s2 := 0.0
+    w := 2.0 * math.Cos(2.0 * math.PI * hz / 48000.0)
+    each v in pcm:
+        s0 := (v as f64) + w * s1 - s2
+        s2 = s1
+        s1 = s0
+    end
+    ret (s1 * s1 + s2 * s2 - w * s1 * s2) / (pcm.Len() as f64)
+end
+
+func collect(into &: Vector<i16>, who &: peer.Peer) throw:
+    mut frame := try who.ReadAudio()
+    until frame.Len() > 0:
+        each v in frame:
+            into.Push(v)
+        end
+        frame.Free()
+        frame = try who.ReadAudio()
+    end
+    frame.Free()
+end
+
+func pick(pcm: Vector<i16>): str:
+    low := power(pcm, 440.0)
+    high := power(pcm, 1000.0)
+    other := power(pcm, 2500.0)
+    if pcm.Len() < 20000:
+        ret "short"
+    end
+    if low > high * 100.0 and low > other * 100.0:
+        ret "440"
+    end
+    if high > low * 100.0 and high > other * 100.0:
+        ret "1000"
+    end
+    ret "unclear"
+end
+
+func run(a &: peer.Peer, b &: peer.Peer, frames: int, hz_a: f64, hz_b: f64, heard_a &: Vector<i16>, heard_b &: Vector<i16>) throw:
+    ends := time.MonoMillis() + (60000 as i64)
+    mut sent := 0
+    mut next := time.MonoMillis()
+    mut done := 0 as i64
+    until time.MonoMillis() < ends and (sent < frames or done == (0 as i64) or time.MonoMillis() < done):
+        mut one := try a.Step(2)
+        one.Free()
+        mut two := try b.Step(2)
+        two.Free()
+        if a.Status() == peer.PeerState.Connected and b.Status() == peer.PeerState.Connected and
+            sent < frames and time.MonoMillis() >= next:
+            mut x := tone(hz_a, sent)
+            try a.SendAudio(x)
+            x.Free()
+            if hz_b > 0.0:
+                mut y := tone(hz_b, sent)
+                try b.SendAudio(y)
+                y.Free()
+            end
+            sent++
+            next += (20 as i64)
+            if sent == frames:
+                done = time.MonoMillis() + (500 as i64)
+            end
+        end
+        try collect(heard_b, b)
+        try collect(heard_a, a)
+    end
+end
+
+func both() throw:
+    mut a := try peer.NewPeer(peer.Config { host = "127.0.0.1", audio = true })
+    mut b := try peer.NewPeer(peer.Config { host = "127.0.0.1", audio = true })
+    chat := try a.CreateDataChannel("chat")
+    offer := try a.CreateOffer()
+    try b.SetRemoteDescription(offer)
+    answer := try b.CreateAnswer()
+    try a.SetRemoteDescription(answer)
+    println offer.Includes("m=audio"), offer.Includes("opus/48000/2"), offer.Includes("a=group:BUNDLE 0 1")
+    println answer.Includes("m=audio"), answer.Includes("a=rtcp-mux"), answer.Includes("a=sendrecv")
+    mut early := tone(440.0, 0)
+    try:
+        try a.SendAudio(early)
+    catch e:
+        println "early", e.kind
+    end
+    early.Free()
+    mut heard_a := Vector {} as Vector<i16>
+    mut heard_b := Vector {} as Vector<i16>
+    try run(a, b, 100, 440.0, 1000.0, heard_a, heard_b)
+    println a.Status(), b.Status()
+    println "b heard", pick(heard_b), "a heard", pick(heard_a)
+    sa := a.AudioStats()
+    sb := b.AudioStats()
+    println "sent", sa.sent, sb.sent, "received", sb.received == sa.sent, sa.received == sb.sent
+    println "clean", sa.rejected, sb.rejected, sa.late, sb.late, sa.duplicates, sb.duplicates
+    println "played", sb.played == sa.sent, sa.played == sb.sent
+    try a.SendText(chat, "still here")
+    mut seen := ""
+    ends := time.MonoMillis() + (10000 as i64)
+    until time.MonoMillis() < ends and seen == "":
+        mut one := try a.Step(2)
+        one.Free()
+        mut two := try b.Step(5)
+        if two.kind == channel.EventKind.Text:
+            seen = two.AsText()
+        end
+        two.Free()
+    end
+    println "data", seen
+    mem.Free(seen as void*)
+    mem.Free(offer as void*)
+    mem.Free(answer as void*)
+    heard_a.Free()
+    heard_b.Free()
+    a.Free()
+    b.Free()
+end
+
+func only() throw:
+    mut a := try peer.NewPeer(peer.Config { host = "127.0.0.1", audio = true })
+    mut b := try peer.NewPeer(peer.Config { host = "127.0.0.1", audio = true })
+    offer := try a.CreateOffer()
+    try b.SetRemoteDescription(offer)
+    answer := try b.CreateAnswer()
+    try a.SetRemoteDescription(answer)
+    println offer.Includes("m=application"), answer.Includes("m=application")
+    mut heard_a := Vector {} as Vector<i16>
+    mut heard_b := Vector {} as Vector<i16>
+    try run(a, b, 60, 1000.0, 0.0, heard_a, heard_b)
+    println a.Status(), b.Status(), "b heard", pick(heard_b), heard_a.Len()
+    mut bad := Vector {} as Vector<i16>
+    bad.Push(1 as i16)
+    try:
+        try a.SendAudio(bad)
+    catch e:
+        println "partial frame", e.kind
+    end
+    bad.Free()
+    mem.Free(offer as void*)
+    mem.Free(answer as void*)
+    heard_a.Free()
+    heard_b.Free()
+    a.Free()
+    b.Free()
+end
+
+func plain() throw:
+    mut a := try peer.NewPeer(peer.Config { host = "127.0.0.1", audio = true })
+    mut b := try peer.NewPeer(peer.Config { host = "127.0.0.1" })
+    _chat := try a.CreateDataChannel("chat")
+    offer := try a.CreateOffer()
+    try b.SetRemoteDescription(offer)
+    answer := try b.CreateAnswer()
+    println "audio refused", answer.Includes("m=audio 0 ")
+    try a.SetRemoteDescription(answer)
+    ends := time.MonoMillis() + (30000 as i64)
+    until time.MonoMillis() < ends and
+        (a.Status() != peer.PeerState.Connected or b.Status() != peer.PeerState.Connected):
+        mut one := try a.Step(5)
+        one.Free()
+        mut two := try b.Step(5)
+        two.Free()
+    end
+    println a.Status(), b.Status()
+    mut x := tone(440.0, 0)
+    try:
+        try a.SendAudio(x)
+    catch e:
+        println "no audio", e.kind
+    end
+    x.Free()
+    mem.Free(offer as void*)
+    mem.Free(answer as void*)
+    a.Free()
+    b.Free()
+end
+
+func main:
+    try:
+        try both()
+        try only()
+        try plain()
+    catch e:
+        println "failed", e.message
+    end
+end

@@ -1,0 +1,61 @@
+import os.dbus
+
+extern:
+    func pipe(fds: void*): int
+    func read(fd: int, buf: void*, n: u64): i64
+    func write(fd: int, buf: void*, n: u64): i64
+    func close(fd: int): int
+end
+
+import mem
+
+mut worker := dbus.Bus {}
+
+func on_take(m: dbus.Message): dbus.Reply:
+    mut call := m
+    fd := call.TakeFd(0)
+    text := "hello over a descriptor"
+    _n := write(fd, text as void*, text.Len() as u64)
+    _c := close(fd)
+    ret dbus.Return(dbus.Values([dbus.String("done")]))
+end
+
+func run(address: str) throw:
+    mut caller := try dbus.OpenFds(address)
+    worker = try dbus.OpenFds(address)
+    _r := try worker.RequestName("org.example.Fd", 0)
+    try worker.Export("/fd", "org.example.Fd", "Take", on_take)
+    ends := mem.MustAllocateZeroed(8 as u64) as int*
+    defer mem.Free(ends as void*)
+    if pipe(ends as void*) != 0:
+        ret
+    end
+    mut call := dbus.NewMethodCall("org.example.Fd", "/fd", "org.example.Fd", "Take")
+    call.body.Push(try call.AddFd(ends[1]))
+    call.flags = dbus.flag_no_reply_expected
+    _s := try caller.Send(call)
+    dbus.FreeMessage(call)
+    _c := close(ends[1])
+    _d := try worker.Dispatch(2000)
+    buf := mem.MustAllocateZeroed(64 as u64) as u8*
+    defer mem.Free(buf as void*)
+    got := read(ends[0], buf as void*, 63 as u64)
+    println got, "bytes:", buf as str
+    _e := close(ends[0])
+    caller.Close()
+    worker.Close()
+end
+
+func main:
+    if not dbus.IsSupported():
+        println "no D-Bus on this system"
+        ret 0
+    end
+    try:
+        try run(dbus.SessionAddress())
+    catch e:
+        println "failed:", e.message
+        ret 1
+    end
+    ret 0
+end

@@ -14,6 +14,7 @@
 static pthread_mutex_t sensor_mu = PTHREAD_MUTEX_INITIALIZER;
 static double sensor_values[SENSOR_KINDS][6];
 static int sensor_seq[SENSOR_KINDS];
+static int sensor_stopped[SENSOR_KINDS];
 static int sensor_posted;
 static jclass sensor_cls;
 static jmethodID sensor_available_mid;
@@ -79,6 +80,11 @@ int salam_host_sensor_available(int kind)
 
 int salam_host_sensor_start(int kind, int hz)
 {
+    if (kind >= 0 && kind < SENSOR_KINDS) {
+        pthread_mutex_lock(&sensor_mu);
+        sensor_stopped[kind] = 0;
+        pthread_mutex_unlock(&sensor_mu);
+    }
     return sensor_call(1, kind, hz);
 }
 
@@ -94,7 +100,7 @@ int salam_host_sensor_read(int kind, double *out)
     }
     pthread_mutex_lock(&sensor_mu);
     sensor_posted = 0;
-    int n = sensor_seq[kind];
+    int n = sensor_stopped[kind] ? -1 - sensor_seq[kind] : sensor_seq[kind];
     if (out != NULL) {
         for (int i = 0; i < 6; i++) {
             out[i] = sensor_values[kind][i];
@@ -121,6 +127,19 @@ JNIEXPORT void JNICALL Java_ir_salamlang_host_Sensors_nativeReading(JNIEnv *env,
     v[4] = accuracy;
     v[5] = time;
     sensor_seq[kind]++;
+    pthread_mutex_unlock(&sensor_mu);
+}
+
+JNIEXPORT void JNICALL Java_ir_salamlang_host_Sensors_nativeStopped(JNIEnv *env, jclass cls, jint kind)
+{
+    (void)env;
+    (void)cls;
+    if (kind < 0 || kind >= SENSOR_KINDS) {
+        return;
+    }
+    pthread_mutex_lock(&sensor_mu);
+    sensor_stopped[kind] = 1;
+    sensor_posted = 0;
     pthread_mutex_unlock(&sensor_mu);
 }
 

@@ -202,6 +202,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Android: when the user refuses the step counter permission, `device.sensor` no longer reports the step counter as running. `IsRunning` turns false once the answer arrives. Not tried on a phone. Part of #5654.
 - Android apps passed the volume keys to the page, so the volume could not be
   changed, and Ctrl and Alt of a hardware keyboard were read wrongly.
 

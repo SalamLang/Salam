@@ -880,7 +880,8 @@ functions are not instrumented.
 After the run it prints one line per file with the covered and total statement
 lines, the lines that never ran, the functions that were never called, the
 branches that were not all taken, and a total. A branch is an arm of an `if`
-statement (the `else`, written or not, is one too) or an arm of a `switch`.
+statement (the `else`, written or not, is one too) or an arm of a `switch`; an
+arm reached through `fallthrough` counts as taken.
 `--cover-out=FILE` also writes an lcov `.info` file with line (`DA`), function
 (`FN`) and branch (`BRDA`) records for CI tools. With `--format=json`, `junit`
 or `teamcity` the table goes to standard error, so that standard output holds
@@ -906,7 +907,7 @@ normally (a crashing test loses the counts of its run); interpreters
   found none and also ends with `0`. So does `salam test` without a path or a
   filter when every test is in a platform `if` that is not active here.
 - `1`: at least one test failed, a file named by `--report` or `--cover-out`
-  could not be written, or there was nothing to run: a named file or directory
+  could not be written, the line coverage is below `--cover-min`, or there was nothing to run: a named file or directory
   holds no test, `--run` (`--run=parent/sub` included), `--fuzz`, `--bench` or
   `--rerun-failed` matches nothing, or `--skip` or the `[test]` table leaves
   nothing

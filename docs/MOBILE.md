@@ -258,6 +258,28 @@ and then the file `files/salam-script` in the app directory
 (`adb shell run-as PKG sh -c 'cat > files/salam-script'`). The script runs once
 per process. The parser is in `compiler/mobile/host/common/salam_host_common.c`.
 
+## Packages with Android code
+
+A package of the project (or the project itself) can bring Java or Kotlin code:
+
+```toml
+[plugin.android]
+dir = "android"
+dependencies = ["com.google.code.gson:gson:2.11.0"]
+```
+
+The folder is laid out like an Android library without its build file:
+`AndroidManifest.xml` (optional), `java/`, `kotlin/`, `res/`, `assets/`.
+`import gui.plugin` calls a `public static String method(Activity, String)` of it:
+
+```salam fragment
+reply := try plugin.Call("ir.example.battery.Level", "read")
+```
+
+The build then goes through Gradle (a JDK 21 and the Android SDK) and merges the
+manifests. There is no iOS half yet.
+[design/NATIVE_PLUGINS.md](design/NATIVE_PLUGINS.md) has the details.
+
 ## iOS
 
 ```

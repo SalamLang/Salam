@@ -207,27 +207,47 @@ const lost = {
 
   await page.goto(origin + "/");
   await has("the home page has its settings", home);
-  await dirs("the home page has the site language", words.siteLang, words.siteDir);
+  await dirs(
+    "the home page has the site language",
+    words.siteLang,
+    words.siteDir,
+  );
   await page.evaluate(() => {
     window.__lang = 1;
   });
   await page.click("#to-dutch");
   await dirs("navigation to a nl route sets lang and dir", "nl", "ltr");
   await page.click("#to-other-lang");
-  await dirs("navigation to a second language sets lang and dir", words.otherLang, words.otherDir);
+  await dirs(
+    "navigation to a second language sets lang and dir",
+    words.otherLang,
+    words.otherDir,
+  );
   await page.goBack();
   await dirs("back restores the nl lang and dir", "nl", "ltr");
   await page.goBack();
-  await dirs("back restores the site lang and dir", words.siteLang, words.siteDir);
+  await dirs(
+    "back restores the site lang and dir",
+    words.siteLang,
+    words.siteDir,
+  );
   await page.click("#to-other-lang");
   await page.click("#to-home");
-  await dirs("home gets the site lang and dir again", words.siteLang, words.siteDir);
+  await dirs(
+    "home gets the site lang and dir again",
+    words.siteLang,
+    words.siteDir,
+  );
   check(
     "language navigation never reloaded the document",
     await page.evaluate(() => window.__lang === 1),
   );
   await page.goto(origin + "/" + (lang === "fa" ? "english" : "persian") + "/");
-  await dirs("a direct visit has its own lang and dir", words.otherLang, words.otherDir);
+  await dirs(
+    "a direct visit has its own lang and dir",
+    words.otherLang,
+    words.otherDir,
+  );
   await page.goto(origin + "/");
   await has("the home page has its settings", home);
   await page.evaluate(() => {

@@ -41,6 +41,8 @@ en)
     f_target=target
     f_n=n
     f_nj=n
+    f_note=note
+    f_agree=agree
     ;;
 fa)
     contact=%D8%AA%D9%85%D8%A7%D8%B3
@@ -52,6 +54,8 @@ fa)
     f_target=%D9%85%D9%82%D8%B5%D8%AF
     f_n=%D9%86
     f_nj=ن
+    f_note=%DB%8C%D8%A7%D8%AF%D8%AF%D8%A7%D8%B4%D8%AA
+    f_agree=%D9%85%D9%88%D8%A7%D9%81%D9%82%D9%85
     ;;
 esac
 
@@ -104,6 +108,26 @@ has "<li>" error-list
 has "&lt;b&gt;" escaped-message
 hasnot "<b>" raw-markup
 grep -q 'no-store' head.txt && echo "  no-store"
+
+echo "== errors next to the fields and the typed values kept"
+echo "status $(post "$contact" -H "Referer: $base/" -d "$f_name=Ann&$f_mail=zz&$f_note=%3Cb%3Ehi&$f_agree=yes")"
+has 'class="field-error"' error-span
+has 'role="alert"' alert
+has 'value="Ann"' name-kept
+has 'value="zz"' email-kept
+has '&lt;b&gt;hi</textarea>' note-kept
+has 'checked' checkbox-kept
+has 'aria-invalid="true"' invalid-mark
+grep -q 'no-store' head.txt && echo "  no-store"
+echo "status $(post "$contact" -H "Referer: $base/" -d "$f_name=&$f_mail=a%40b.c")"
+has 'class="field-error"' error-span
+hasnot 'value="Ann"' other-value
+hasnot 'checked' checkbox-clear
+echo "status $(post "$subscribe" -H "Referer: $base/" -d "$f_mail=")"
+has "<ul>" error-list
+hasnot "field-error" no-spans
+echo "status $(post "$contact" -H "Referer: $base/missing" -d "$f_name=&$f_mail=a%40b.c")"
+has "<li>" error-list
 
 echo "== no result goes back to the referring page"
 echo "status $(post "$subscribe" -H "Referer: $base/news?x=1" -d "$f_mail=a%40b.c")"

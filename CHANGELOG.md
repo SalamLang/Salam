@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `device.system` works in web builds: mains or battery from the Battery Status API, the thermal state from the Compute Pressure API and the screen size, where the browser has them.
 - A new package `net.http.download` (Persian `شبکه.اچ تی تی پی.بارگیری`) saves a large file over HTTP in parts and goes on where it stopped after a lost connection or a restart, using range requests and a check that the file on the server is still the same. Part of #5691.
 - A new package `push` (Persian `اعلان گوشی`) sends notifications from a server to Android and iOS apps: Firebase Cloud Messaging (HTTP v1) with a service account, and Apple Push Notification service over HTTP/2 with a `.p8` key. Part of #5665.
 - `device.screen` (`دستگاه.حفاظت تصویر`): keep the app out of screenshots and

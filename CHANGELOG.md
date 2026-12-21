@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A new package `encoding.pdf417` (Persian `کدگذاری.پی‌دی‌اف۴۱۷`) makes PDF417 barcodes from any text with numeric and byte compaction, 0 to 8 error correction levels and SVG and image output. Checked against zxing-cpp on 33 symbols.
 - `encoding.datamatrix.Decode` (Persian `خواندن`) reads square DataMatrix symbols from their modules, in every encodation mode (ASCII, C40, Text, X12, EDIFACT, base 256), and repairs damaged modules. Checked against zxing-cpp on 50 symbols from 10 to 132 modules.
 - `encoding.qrcode.EncodeMicro` (Persian `کدگذاری میکرو`) makes Micro QR codes (M1 to M4, levels L, M and Q) and `DecodeCode` reads them. Checked against zxing-cpp both ways.
 - `encoding.qrcode` writes Japanese text that fits the JIS X 0208 set in kanji mode (13 bits a character instead of 24) and reads kanji mode back as Unicode. Checked against zxing-cpp both ways.

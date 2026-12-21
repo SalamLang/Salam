@@ -1,0 +1,235 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package rtp
+
+const _MAX_JITTER := 200
+const _MAX_CONCEAL := 10
+const _MAX_GAP := 50
+const _MAX_LAG := 10
+
+@en "SlotKind"
+@fa "گونه شکاف"
+pub enum SlotKind:
+    @en "Waiting"
+    @fa "منتظر"
+    Waiting
+    @en "Frame"
+    @fa "قاب"
+    Frame
+    @en "Lost"
+    @fa "گم‌شده"
+    Lost
+end
+
+@en "Slot"
+@fa "شکاف"
+pub struct Slot:
+    @en "kind"
+    @fa "گونه"
+    pub kind: SlotKind = SlotKind.Waiting
+    @en "sequence"
+    @fa "شماره ترتیب"
+    pub sequence: int = 0
+    @en "timestamp"
+    @fa "برچسب زمان"
+    pub timestamp: u32 = 0 as u32
+    @en "payload"
+    @fa "بار"
+    pub payload: Vector<u8> = Vector {}
+    pub _ext: i64 = 0
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        this.payload.Free()
+        this.payload = Vector {} as Vector<u8>
+    end
+end
+
+@en "JitterStats"
+@fa "آمار لرزش"
+pub struct JitterStats:
+    @en "received"
+    @fa "دریافتی"
+    pub received: int = 0
+    @en "played"
+    @fa "پخش‌شده"
+    pub played: int = 0
+    @en "lost"
+    @fa "گم‌شده"
+    pub lost: int = 0
+    @en "late"
+    @fa "دیررس"
+    pub late: int = 0
+    @en "duplicates"
+    @fa "تکراری"
+    pub duplicates: int = 0
+    @en "dropped"
+    @fa "دورریخته"
+    pub dropped: int = 0
+    @en "resyncs"
+    @fa "همگام‌سازی دوباره"
+    pub resyncs: int = 0
+end
+
+@en "JitterBuffer"
+@fa "میان‌گیر لرزش"
+pub struct JitterBuffer:
+    pub _frame_ms: int = 20
+    pub _depth: int = 3
+    pub _kept: Vector<Slot> = Vector {}
+    pub _high: i64 = -1
+    pub _next: i64 = 0
+    pub _due: i64 = 0
+    pub _playing: bool = false
+    pub _begun: bool = false
+    pub _misses: int = 0
+    pub _stats: JitterStats = JitterStats {}
+
+    @en "Put"
+    @fa "گذاشتن"
+    pub func Put(sequence: int, timestamp: u32, payload: Vector<u8>, now: i64):
+        this._stats.received++
+        at := this._extend(sequence & 65535)
+        if this._begun and at < this._next:
+            this._stats.late++
+            ret
+        end
+        mut place := this._kept.Len()
+        until place > 0 and this._kept.Get(place - 1)._ext > at:
+            place--
+        end
+        if place > 0 and this._kept.Get(place - 1)._ext == at:
+            this._stats.duplicates++
+            ret
+        end
+        if this._kept.Len() >= _MAX_JITTER:
+            this._stats.dropped++
+            ret
+        end
+        mut copy := Vector {} as Vector<u8>
+        each b in payload:
+            copy.Push(b)
+        end
+        if not this._playing:
+            this._next = at
+            this._due = now + ((this._depth * this._frame_ms) as i64)
+            this._playing = true
+            this._misses = 0
+        else not this._begun and at < this._next:
+            this._next = at
+        end
+        this._kept.Insert(place, Slot { kind = SlotKind.Frame, _ext = at, sequence = (at & (65535 as i64)) as int, timestamp = timestamp, payload = copy })
+    end
+
+    @en "Next"
+    @fa "بعدی"
+    pub func Next(now: i64): Slot:
+        if not this._playing or now < this._due:
+            ret Slot {}
+        end
+        if now - this._due > ((_MAX_LAG * this._frame_ms) as i64):
+            this._due = now
+        end
+        this._due += this._frame_ms as i64
+        if this._kept.Len() > 0:
+            first := this._kept.Get(0)
+            if first._ext - this._next > (_MAX_GAP as i64):
+                this._next = first._ext
+                this._stats.resyncs++
+            end
+            if this._kept.Get(0)._ext == this._next:
+                out := this._kept.RemoveAt(0)
+                this._next++
+                this._begun = true
+                this._misses = 0
+                this._stats.played++
+                ret out
+            end
+            this._misses = 0
+        else:
+            this._misses++
+            if this._misses > _MAX_CONCEAL:
+                this._playing = false
+                this._begun = false
+                ret Slot {}
+            end
+        end
+        at := this._next
+        this._next++
+        this._begun = true
+        this._stats.lost++
+        ret Slot { kind = SlotKind.Lost, sequence = (at & (65535 as i64)) as int }
+    end
+
+    @en "Len"
+    @fa "تعداد"
+    pub func Len(): int:
+        ret this._kept.Len()
+    end
+
+    @en "Stats"
+    @fa "آمار"
+    pub func Stats(): JitterStats:
+        ret this._stats
+    end
+
+    @en "Reset"
+    @fa "بازنشانی"
+    pub func Reset():
+        this._free_kept()
+        this._kept = Vector {} as Vector<Slot>
+        this._playing = false
+        this._begun = false
+        this._high = -1
+        this._misses = 0
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        this._free_kept()
+        this._kept = Vector {} as Vector<Slot>
+    end
+
+    func _free_kept():
+        repeat this._kept.Len() in i:
+            this._kept.Ref(i).Free()
+        end
+        this._kept.Free()
+    end
+
+    func _extend(sequence: int): i64:
+        if this._high < 0:
+            this._high = sequence as i64
+            ret this._high
+        end
+        low := (this._high & (65535 as i64)) as int
+        delta := ((sequence - low + 32768) & 65535) - 32768
+        at := this._high + (delta as i64)
+        if at > this._high:
+            this._high = at
+        end
+        ret at
+    end
+end
+
+@en "NewJitterBuffer"
+@fa "میان‌گیر لرزش تازه"
+pub func NewJitterBuffer(frame_ms: int, depth: int): JitterBuffer:
+    ret JitterBuffer {
+        _frame_ms = frame_ms < 1 ? 20 : frame_ms,
+        _depth = depth < 0 ? 0 : (depth > 50 ? 50 : depth)
+    }
+end

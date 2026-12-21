@@ -147,6 +147,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The `net.http` server answers `HTTP/1.1 100 Continue` to a request with `Expect: 100-continue` when the body has not arrived yet. Before, cURL and other clients waited a second (their own timeout) before they sent a body; a request that is refused for its size (413) is still answered at once. Fixes #6112.
 - A typed API route no longer needs seconds of CPU to read a query string or form body with many fields: finding the repeated keys compared every field with all the others. A query of 30000 fields (60 KB) took 15 s and now takes under half a second; the cost grows in step with the number of fields. Fixes #6111.
 - `i18n.PluralCategory` has the CLDR rules for Polish, Czech, Slovak, Hebrew, Romanian, Lithuanian, Latvian, Slovenian, Croatian and Serbian, gives `other` for Indonesian, Malay, Vietnamese, Burmese, Khmer, Lao and Javanese, and counts 0 as `one` in Brazilian Portuguese (`pt-PT` only 1). Before, all of these got the English rule. Checked against CLDR for 0 to 3000 and some millions in 44 language tags. Fixes #6137.
 - `encoding.toml` refuses a control character (other than a tab) or DEL inside a basic or literal string, and checks dates and times: a month above 12, a day the month does not have (`2023-02-29`), an hour above 23, a minute above 59, a second above 60 and a bad offset are errors (`toml.invalid_datetime`) and no longer read as text. Part of #6125.

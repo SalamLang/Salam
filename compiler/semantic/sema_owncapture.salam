@@ -1,0 +1,241 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package semantic
+
+import str
+
+include co "../sal_core.salam"
+include at "../ast.salam"
+include i18 "../i18n.salam"
+include tok "../token.salam"
+
+pub const CAPTURE_GROW_CODE := 377
+
+func ocg_held(ts: str): bool:
+    ret str.Len(ts) > 0 and not str.EndsWith(ts, "*") and not str.StartsWith(ts, "func") and
+        not str.Equals(ts, "str")
+end
+
+func ocg_collect(a &: at.Ast, nid: int, kind: int, out &: Vector<int>):
+    if nid == 0:
+        ret
+    end
+    n := at.At(a, nid)
+    if n.kind == kind:
+        out.Push(nid)
+    end
+    ocg_collect(a, n.a, kind, out)
+    ocg_collect(a, n.b, kind, out)
+    ocg_collect(a, n.c, kind, out)
+    ocg_collect(a, n.d, kind, out)
+    repeat at.ChildCount(a, nid) in i:
+        ocg_collect(a, at.Child(a, nid, i), kind, out)
+    end
+end
+
+func ocg_within(pm &: HashMap<int, int>, nid: int, top: int): bool:
+    mut cur := nid
+    until cur != 0:
+        if cur == top:
+            ret true
+        end
+        cur = su_parent(pm, cur)
+    end
+    ret false
+end
+
+func ocg_param(a &: at.Ast, owner: int, name: str): int:
+    repeat at.ChildCount(a, owner) in i:
+        c := at.Child(a, owner, i)
+        if c != 0 and at.KindOf(a, c) == at.AST_PARAM and str.Equals(at.At(a, c).name, name):
+            ret c
+        end
+    end
+    ret 0
+end
+
+func ocg_decl(
+    a &: at.Ast, pm &: HashMap<int, int>, fnid: int, lam: int, name: str, decls: Vector<int>
+): int:
+    mut found := 0
+    each d in decls:
+        if str.Equals(at.At(a, d).name, name) and su_in_scope(a, pm, d, lam):
+            found = d
+        end
+    end
+    if found != 0:
+        ret found
+    end
+    mut cur := su_parent(pm, lam)
+    until cur != 0:
+        if at.KindOf(a, cur) == at.AST_LAMBDA:
+            p := ocg_param(a, cur, name)
+            if p != 0:
+                ret p
+            end
+        end
+        cur = su_parent(pm, cur)
+    end
+    ret ocg_param(a, fnid, name)
+end
+
+func ocg_repeats(a &: at.Ast, pm &: HashMap<int, int>, decl: int, lam: int, r: int): bool:
+    mut cur := su_parent(pm, lam)
+    until cur != 0:
+        k := at.KindOf(a, cur)
+        if (k == at.AST_FOR or k == at.AST_REPEAT or k == at.AST_UNTIL) and ocg_within(pm, r, cur) and
+            not ocg_within(pm, decl, cur):
+            ret true
+        end
+        cur = su_parent(pm, cur)
+    end
+    ret false
+end
+
+func ocg_used_after(
+    a &: at.Ast, pm &: HashMap<int, int>, decl: int, lam: int, refs: Vector<int>
+): bool:
+    is_var := at.KindOf(a, decl) == at.AST_VAR_DECL
+    start := at.At(a, lam)
+    line := start.begin_line
+    col := start.begin_col
+    each r in refs:
+        if ocg_within(pm, r, lam) or (is_var and not su_in_scope(a, pm, decl, r)):
+            continue
+        end
+        p := su_parent(pm, r)
+        if p != 0 and at.KindOf(a, p) == at.AST_ASSIGN and at.At(a, p).op == tok.TK_ASSIGN and
+            at.At(a, p).a == r:
+            continue
+        end
+        n := at.At(a, r)
+        if n.begin_line > line or (n.begin_line == line and n.begin_col > col) or
+            su_in_lambda(a, pm, r) or ocg_repeats(a, pm, decl, lam, r):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ocg_site(s &: Sema, a &: at.Ast, lam: int, name: str): int:
+    body := at.At(a, lam).a
+    if body == 0:
+        ret 0
+    end
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut site := 0
+    each r in refs:
+        if not su_in_lambda(a, pm, r) and su_classify(s, a, pm, r) == SU_GROW and
+            su_ref_adds(s, a, pm, r):
+            site = r
+            break
+        end
+    end
+    refs.Free()
+    pm.Free()
+    ret site
+end
+
+func ocg_report(s &: Sema, a &: at.Ast, site: int, name: str, by_ref: bool):
+    saved_file := sema_use_decl_file(s, a, site)
+    msg := by_ref ? co.Format2(
+        i18.Tr(
+            "this closure grows '%s', a reference parameter that it captured by value: the caller's '%s' may be left pointing at freed memory"
+        ),
+        co.ArgStr(name),
+        co.ArgStr(name)
+    ) : co.Format2(
+        i18.Tr(
+            "this closure grows its own copy of '%s', which can free the storage that '%s' outside still uses"
+        ),
+        co.ArgStr(name),
+        co.ArgStr(name)
+    )
+    serr_help(
+        s,
+        CAPTURE_GROW_CODE,
+        span_of(a, site),
+        msg,
+        i18.Tr(
+            "a closure captures variables by value: grow it outside the closure and return the new items from it, or keep it in a one-element Vector and grow 'box.Ref(0)'"
+        )
+    )
+    s.file = saved_file
+end
+
+func ocg_lambda(
+    s &: Sema, o &: Ow, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, lam: int,
+    decls: Vector<int>
+):
+    if at.At(a, lam).synthetic:
+        ret
+    end
+    each cap in at.Captures(a, at.At(a, lam).ext):
+        if not ocg_held(at.At(a, cap).type_str):
+            continue
+        end
+        name := at.At(a, cap).name
+        decl := ocg_decl(a, pm, fnid, lam, name, decls)
+        if decl == 0 or not ocb_grows(ocb_effect(s, o, a, lam, name)):
+            continue
+        end
+        site := ocg_site(s, a, lam, name)
+        if site != 0:
+            if at.KindOf(a, decl) == at.AST_PARAM and at.At(a, decl).is_ref:
+                ocg_report(s, a, site, name, true)
+            else:
+                mut refs := Vector {} as Vector<int>
+                su_collect_refs(a, o.body, name, refs)
+                if ocg_used_after(a, pm, decl, lam, refs):
+                    ocg_report(s, a, site, name, false)
+                end
+                refs.Free()
+            end
+        end
+    end
+end
+
+pub func SemaCheckCaptureGrow(s &: Sema, a &: at.Ast, fnid: int):
+    if g_sm_ownership == 0 or not s.lints or fnid == 0 or s.requal or s.in_derive:
+        ret
+    end
+    body := at.At(a, fnid).a
+    if body == 0:
+        ret
+    end
+    su_cache_begin()
+    mut lams := Vector {} as Vector<int>
+    ocg_collect(a, body, at.AST_LAMBDA, lams)
+    if lams.Len() > 0:
+        mut o := Ow {}
+        o.mode = g_sm_ownership
+        o.body = body
+        mut pm := HashMap {} as HashMap<int, int>
+        su_par_build(a, body, 0, pm)
+        mut decls := Vector {} as Vector<int>
+        ocg_collect(a, body, at.AST_VAR_DECL, decls)
+        each lam in lams:
+            ocg_lambda(s, o, a, pm, fnid, lam, decls)
+        end
+        decls.Free()
+        pm.Free()
+        ow_free_ctx(o)
+    end
+    lams.Free()
+    su_cache_end()
+end

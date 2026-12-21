@@ -1,8 +1,12 @@
 /* speech: text to speech and dictation (see docs/design/DEVICE_APIS.md).
  * Events 210 to 213. Strings returned here are heap memory the Salam side frees.
- * The app calls from its own thread, so every call that touches the objects goes through on_main. */
+ * The app calls from its own thread, so every call that touches the objects goes through run_main_sync. */
+
+#include "salam_host_ios.h"
+
 #if SALAM_HOST_SPEECH
 #import <Speech/Speech.h>
+#include <math.h>
 
 static _Atomic int speech_say_state, speech_spoken, speech_broken, speech_ear_state, speech_ear, speech_begun;
 
@@ -106,19 +110,13 @@ static NSString *speech_ns(const char *s)
     return t != nil ? t : @"";
 }
 
-#if SALAM_HOST_MEDIA
-#define SPEECH_SHARED 1
-#else
-#define SPEECH_SHARED 0
-#endif
-
 /* Gives the audio session back to the audio feature, or lets other apps play again. An app with media
  * elements keeps the session, because switching it off would stop its players. */
 static void speech_release(void)
 {
-    if (audio_cap_on || audio_play_on) {
-        audio_session_setup();
-    } else if (!SPEECH_SHARED && speech_say_state != 1 && speech_say_state != 2) {
+    if (salam_ios_audio_running()) {
+        salam_ios_audio_session();
+    } else if (!salam_ios_media_built() && speech_say_state != 1 && speech_say_state != 2) {
         [[AVAudioSession sharedInstance] setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
     } else {
         [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeDefault options:0 error:nil];
@@ -187,7 +185,7 @@ static int speech_say(const char *text, const char *language, const char *voice,
 int salam_host_speech_speak(const char *text, const char *language, const char *voice, double rate, double pitch, double volume)
 {
     __block int r = 0;
-    on_main(^{
+    run_main_sync(^{
         r = speech_say(text, language, voice, rate, pitch, volume);
     });
     return r;
@@ -257,7 +255,7 @@ int salam_host_speech_listen(const char *language)
 {
     NSString *lang = speech_ns(language);
     __block int mine = 0;
-    on_main(^{
+    run_main_sync(^{
         mine = ++speech_ear;
         speech_close(YES);
         [speech_get().texts setString:@""];
@@ -345,7 +343,7 @@ static int speech_control(int op)
 int salam_host_speech_control(int op)
 {
     __block int r = 0;
-    on_main(^{
+    run_main_sync(^{
         r = speech_control(op);
     });
     return r;
@@ -355,7 +353,7 @@ char *salam_host_speech_text(int what)
 {
     NSMutableString *out = [NSMutableString string];
     if (what == 1) {
-        on_main(^{
+        run_main_sync(^{
             NSMutableString *texts = speech_get().texts;
             [out appendString:texts];
             [texts setString:@""];

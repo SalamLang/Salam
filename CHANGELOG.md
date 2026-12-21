@@ -167,6 +167,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - A `catch` that ends with a `ret` computing a number from the error, such as `ret e.message.Len() + 1`, releases the error text now instead of leaking it. Part of #4452.
+- `api`: a handler whose output struct is kept in a local and then gets a list through one of its own methods no longer has that list freed by the wrapper, which left `store/` reading freed memory. Fixes #6245.
+- `api`: the lists of an output struct are also freed when local lists go into a struct kept in a local before it is returned, and when the list is up to three structs inside the output. Part of #5873.
 - A page server with several worker processes (`SALAM_SSR_WORKERS`) drops purged pages in all of them: `ssr.CachePurge`, `ssr.CachePurgeTag`, `ssr.CacheClear` and the purge route reached only the process that handled the call
 - The name of a function can be passed where a `func (...)` value is expected (`apply(double, 3)`, `f = double`, `ret double`, a `func` field). It failed with E012 about `i64`, also inside page click handlers
 - A Persian struct can satisfy an interface of a std package, such as `session.Store` or `tui.Widget`, by giving its methods the Persian names the interface declares. Before, `check` reported every method as missing. (#6234)

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A program can read the feature names of its build: `SALAM_FEATURES` (the ones that are on) and `SALAM_KNOWN_FEATURES` (all of `[features]`). `salam check --all-profiles` checks the project once for every `[profile.NAME]`. Part of #5876.
 - `net.http.session` has `RedisStore` (`NewRedisStore(client, prefix)`): one key per session on `db.redis`, the idle lifetime as its time to live, so sessions survive a restart and are shared by every process on that Redis. `SetAbsoluteMaxAge(seconds)` ends a session after a total age even while it is in use (memory, SQL and Redis stores). The docs say which store fits which deployment. Part of #5869.
 - `net.metrics`: counters, gauges and histograms in the Prometheus text format (`NewCounter`, `NewGauge`, `NewHistogram`, `Label`, `Render`, `Handler`), safe to use from many threads. A page server serves them, with its own `ssr_requests_total` and `ssr_request_duration_seconds`, at the path in `SALAM_SSR_METRICS` (optional `SALAM_SSR_METRICS_TOKEN`). Part of #5875.
 - `salam init --type=api` also writes a `Dockerfile`, a `compose.yaml` and a `.dockerignore`: a two stage image (build with `basemax/salam`, run the one static server file as a non-root user) that sets `HOST=0.0.0.0` and `PORT=8080`, so `docker compose up --build` serves the API. The image build needs a compiler that builds `salam.toml` API projects (after 0.7.6). Part of #1311.

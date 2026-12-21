@@ -260,7 +260,21 @@ backend = "c"
 
 An option on the command line wins over the profile (`--release`, `-O2`, `--backend=...`; `--features` adds to the profile's list). An unknown profile name or key, or a value of the wrong type, is an error.
 
-Optional dependencies, files that belong to a feature, listing features at runtime and checking every profile are not part of this yet (issue #5876).
+### Feature names in the program
+
+`SALAM_FEATURES` (Persian `سلام ویژگی‌ها`) is the text of the features that are on, after the required ones are added, joined with commas. `SALAM_KNOWN_FEATURES` (`سلام همه ویژگی‌ها`) lists every feature of `[features]` the same way. Both are empty without a `[features]` table. They are fixed when the program is built.
+
+```salam
+func main:
+    println "features: " + SALAM_FEATURES
+end
+```
+
+### Checking every profile
+
+`salam check --all-profiles` runs `check` once for each `[profile.NAME]` table, with the other options unchanged, and exits 1 when any of them fails. It cannot be used with `--profile`, and the project must have at least one profile.
+
+Optional dependencies and files that belong to a feature are not part of this yet (issue #5876).
 
 ## [serve]: the dev server
 

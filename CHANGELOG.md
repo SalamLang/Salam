@@ -169,6 +169,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam check` of a page project does less repeated work: the server pass collects the web state assignments once instead of walking the whole program for each struct value, layout value names and JavaScript taken names are looked up in a map, and running a layout generator no longer copies every syntax node. Diagnostics and output are unchanged. User CPU time of a component check: website 39.6 s to 34.6 s, a generated 100 route project 11.0 s to 9.4 s. Part of #5931.
+
 - `db.postgres`: a program built with the database mock compiles again. The mock lacked the functions behind `CopyFrom` and `CopyTo`, which now report failure there.
 - `salam test --cover` also covers the files of a package directory and of a local package that a test reaches, writes function and branch records to the lcov file and the table, and has `--cover-min=PERCENT` to fail a run below a line coverage (#376).
 - web pages: `{name}` in a string of a component that uses itself now shows the value. Before, the braces stayed on the page as text (#6276).

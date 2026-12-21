@@ -1,0 +1,192 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package system
+
+if SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import conv
+    import gui.device
+    import mem
+    import str
+    import time
+end
+
+if SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func salam_host_system_read(): str
+    end
+
+    mut _droid_text := ""
+    mut _droid_flags := 0
+    mut _droid_watch := 0
+    mut _droid_next := 0 as i64
+    mut _droid_skew := 0 as i64
+    mut _droid_timed := false
+
+    func _droid_field(key: str): str:
+        lines := _droid_text.Split("\n")
+        mut out := ""
+        mut found := false
+        each line in lines:
+            if not found and line.StartsWith(key):
+                found = true
+                out = line.Substr(2, line.Len() - 2)
+            end
+        end
+        lines.FreeAll()
+        ret found ? out : str.Clone("")
+    end
+
+    func _droid_number(key: str, fallback: int): int:
+        text := _droid_field(key)
+        out := conv.AtoiOr(text, fallback)
+        mem.Free(text as void*)
+        ret out
+    end
+
+    func _droid_read():
+        fresh := str.Clone(salam_host_system_read())
+        _done := _swap(_droid_text, fresh)
+        boot := _droid_field("c=")
+        skew := conv.ParseIntOr(boot, -1)
+        mem.Free(boot as void*)
+        if skew < (0 as i64):
+            ret
+        end
+        if _droid_timed and (skew - _droid_skew > 5000 or _droid_skew - skew > 5000):
+            _droid_flags |= _CLOCK
+        end
+        _droid_skew = skew
+        _droid_timed = true
+    end
+
+    func _droid_pump():
+        now := time.MonoMillis()
+        if now < _droid_next:
+            ret
+        end
+        _droid_next = now + (2000 as i64)
+        _droid_read()
+        _droid_flags |= _POWER | _THERMAL | _DISPLAYS | _LOCK | _MEMORY | _NETWORK | _LOCALE | _ZONE
+    end
+
+    func _os_supported(): bool:
+        ret true
+    end
+
+    func _os_reports(topic: Topic): bool:
+        ret match topic:
+            Topic.Power: _os_power().source != PowerSource.Unknown end
+            Topic.Thermal: _os_thermal() != ThermalState.Unknown end
+            Topic.Displays: true end
+            Topic.Lock: _os_lock() >= 0 end
+            Topic.Memory: _os_memory() != MemoryPressure.Unknown end
+            Topic.Network: _os_network() >= 0 end
+            Topic.Locale: true end
+            Topic.TimeZone: true end
+            Topic.Clock: _droid_timed end
+            else: false end
+        end
+    end
+
+    func _os_start(): bool:
+        _droid_flags = 0
+        _droid_timed = false
+        _droid_next = time.MonoMillis() + (2000 as i64)
+        _droid_read()
+        _droid_watch = device.Watch(2000, ():
+            _droid_pump()
+            ret _droid_flags != 0
+        end)
+        ret true
+    end
+
+    func _os_stop():
+        device.Unwatch(_droid_watch)
+        _droid_watch = 0
+    end
+
+    func _os_poll(): int:
+        _droid_pump()
+        flags := _droid_flags
+        _droid_flags = 0
+        ret flags
+    end
+
+    func _os_power(): Power:
+        mut p := Power {}
+        text := _droid_field("p=")
+        f := text.Split(",")
+        if f.Len() == 4:
+            source := conv.AtoiOr(f[0], 0)
+            if source == 1:
+                p.source = PowerSource.Mains
+            else source == 2:
+                p.source = PowerSource.Battery
+            end
+            p.percent = conv.AtoiOr(f[1], -1)
+            p.charging = f[2] == "1"
+            p.saver = f[3] == "1"
+        end
+        f.FreeAll()
+        mem.Free(text as void*)
+        ret p
+    end
+
+    func _os_thermal(): ThermalState:
+        level := _droid_number("t=", -1)
+        ret match level:
+            0: ThermalState.Nominal end
+            1, 2: ThermalState.Fair end
+            3: ThermalState.Serious end
+            else: level > 3 ? ThermalState.Critical : ThermalState.Unknown end
+        end
+    end
+
+    func _os_displays(): str:
+        ret _droid_field("d=")
+    end
+
+    func _os_drives(): str:
+        ret str.Clone("")
+    end
+
+    func _os_lid(): int:
+        ret -1
+    end
+
+    func _os_lock(): int:
+        ret _droid_number("k=", -1)
+    end
+
+    func _os_seat(): int:
+        ret -1
+    end
+
+    func _os_memory(): MemoryPressure:
+        level := _droid_number("m=", 0)
+        ret level >= 1 and level <= 3 ? level as MemoryPressure : MemoryPressure.Unknown
+    end
+
+    func _os_network(): int:
+        ret _droid_number("n=", -1)
+    end
+
+    func _os_locale(): str:
+        ret _droid_field("l=")
+    end
+
+    func _os_zone(): str:
+        ret _droid_field("z=")
+    end
+end

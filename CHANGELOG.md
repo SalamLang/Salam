@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Pages on the site, in English and Persian, for `fs.meta` and `fs.watcher`, with examples that run
 - `os.dbus` passes Unix file descriptors: `OpenFds`, `SessionBusFds`, `SystemBusFds` and `Bus.DialFds` ask the bus for descriptor passing, `Message.AddFd` puts a descriptor (a pipe, a socket, a memfd) in a message, and a received message gives them back with `Message.fds` and `TakeFd`; `FreeMessage` closes the ones left. Checked through a real `dbus-daemon` on a private socket: a pipe end sent by one connection was written to by the other. Not tried on a 32 bit target, and exported handlers cannot return descriptors yet. Part of #5686.
 - `device.screen` (Persian `دستگاه.حفاظت تصویر`) takes screenshots on Linux with an X11 display: `CanCapture`, `Capture` (an `image.Image` of the whole screen) and `SaveScreenshot` (a PNG file). Checked pixel for pixel against ImageMagick on a virtual X server. Other platforms report false; screen sharing, window capture and recording detection are not done. Part of #5671.
 - A new package `web.pip` (Persian `وب.شناور`) moves the video of a web page into a floating picture-in-picture window (`Enter`, `Exit`, `IsActive`, `OnChange`, `CanPip`) with the standard API and the Safari one. Checked in Chromium on this machine: enter from a click, the change events, leave. Not tried in Safari or Firefox, and no hang-up button in the window yet. Part of #5675.

@@ -292,26 +292,33 @@ func ocb_pass(
     end
 end
 
+func ocb_more(sofar: int, eff: int): int:
+    if not ocb_grows(eff):
+        ret sofar
+    end
+    ret sofar == OCB_READ ? eff : ocp_join(sofar, eff)
+end
+
 func ocb_reaches(
     s &: Sema, o &: Ow, a &: at.Ast, d: int, names: Vector<str>, lams: Vector<int>,
     slot: int, hops: int
-): bool:
+): int:
     fn := at.At(a, d)
     if hops <= 0 or fn.kind != at.AST_FUNC_DEF or fn.a == 0 or slot >= at.ChildCount(a, d):
-        ret false
+        ret OCB_READ
     end
     name := at.At(a, at.Child(a, d, slot)).name
     if not ocb_stable(a, fn.a, name):
-        ret false
+        ret OCB_READ
     end
     mut pm := HashMap {} as HashMap<int, int>
     su_par_build(a, fn.a, 0, pm)
     mut refs := Vector {} as Vector<int>
     su_collect_refs(a, fn.a, name, refs)
-    mut hit := false
+    mut hit := OCB_READ
     each r in refs:
         p := su_parent(pm, r)
-        if hit or p == 0 or at.KindOf(a, p) != at.AST_CALL or su_in_lambda(a, pm, r):
+        if p == 0 or at.KindOf(a, p) != at.AST_CALL or su_in_lambda(a, pm, r):
             continue
         end
         mut j := -1
@@ -328,7 +335,9 @@ func ocb_reaches(
             mut inames := Vector {} as Vector<str>
             mut ol := Vector {} as Vector<int>
             ocb_pass(a, p, next, names, lams, inames, ol)
-            hit = inames.Len() > 0 and ocb_reaches(s, o, a, next, inames, ol, j, hops - 1)
+            if inames.Len() > 0:
+                hit = ocb_more(hit, ocb_reaches(s, o, a, next, inames, ol, j, hops - 1))
+            end
             inames.Free()
             ol.Free()
             continue
@@ -338,9 +347,8 @@ func ocb_reaches(
             continue
         end
         repeat names.Len() in k:
-            if str.Equals(names.Get(k), at.At(a, callee).name) and
-                ocb_grows(ocp_param(s, o, a, lams.Get(k), j)):
-                hit = true
+            if str.Equals(names.Get(k), at.At(a, callee).name):
+                hit = ocb_more(hit, ocp_param(s, o, a, lams.Get(k), j))
             end
         end
     end
@@ -381,25 +389,28 @@ func ocb_site_lambdas(
     end
 end
 
-func ocb_handed(s &: Sema, o &: Ow, a &: at.Ast, call: int, i: int): bool:
+func ocb_handed(s &: Sema, o &: Ow, a &: at.Ast, call: int, i: int): int:
     d := s.sum_ready ? su_call_decl(s, call) : 0
     if d == 0:
-        ret false
+        ret OCB_READ
     end
     if ow_effect(s, call, i + 1) != SU_READ:
-        ret false
+        ret OCB_READ
     end
     key := "h" + call + ":" + i
     if o.cbe.Has(key):
-        ret o.cbe.Get(key) != 0
+        ret o.cbe.Get(key)
     end
     mut names := Vector {} as Vector<str>
     mut lams := Vector {} as Vector<int>
     ocb_site_lambdas(s, o, a, call, d, names, lams)
-    hit := names.Len() > 0 and ocb_reaches(s, o, a, d, names, lams, i, OCB_HOPS)
+    mut hit := OCB_READ
+    if names.Len() > 0:
+        hit = ocb_reaches(s, o, a, d, names, lams, i, OCB_HOPS)
+    end
     names.Free()
     lams.Free()
-    o.cbe.Put(co.Share(key), hit ? 1 : 0)
+    o.cbe.Put(co.Share(key), hit)
     ret hit
 end
 
@@ -408,10 +419,15 @@ func ocb_arg(s &: Sema, o &: Ow, a &: at.Ast, call: int, i: int): int:
         ret OCB_UNKNOWN
     end
     eff := ocb_arg_local(s, o, a, call, i)
-    if eff == OCB_UNKNOWN and ocb_handed(s, o, a, call, i):
+    if eff == OCB_UNKNOWN and ocb_grows(ocb_handed(s, o, a, call, i)):
         ret OCB_GROW_KEEP
     end
     ret eff
+end
+
+func ocb_handed_grow(s &: Sema, o &: Ow, a &: at.Ast, call: int, i: int): bool:
+    ret ocb_held(a, at.Child(a, call, i)) and ocb_arg_local(s, o, a, call, i) == OCB_UNKNOWN and
+        ocb_handed(s, o, a, call, i) == OCB_GROW
 end
 
 func ocb_arg_local(s &: Sema, o &: Ow, a &: at.Ast, call: int, i: int): int:

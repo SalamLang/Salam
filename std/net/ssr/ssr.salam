@@ -61,6 +61,8 @@ const _CACHE_MAX_BYTES := 33554432
 
 const _CACHE_MAX_ENTRIES := 512
 
+const _SM_LIMIT := 50000
+
 const _CACHE_MAX_TTL := 3600
 
 mut _px_prefix := Vector {} as Vector<str>
@@ -117,6 +119,14 @@ mut _max_body := _DEFAULT_MAX_BODY
 mut _ttl := _DEFAULT_TTL
 
 mut _static_dir := ""
+
+mut _sm_mu := sync.NewMutex()
+
+mut _sm_h := 0 as i64
+
+mut _sm_value := ""
+
+mut _sm_got := false
 mut _hdr_names := Vector {} as Vector<str>
 mut _hdr_values := Vector {} as Vector<str>
 mut _hdr_paths := Vector {} as Vector<str>
@@ -205,6 +215,10 @@ mut _pc_bg_lang := ""
 mut _pc_bg_key := ""
 
 mut _pc_bg_rule := 0
+
+mut _st_pat := Vector {} as Vector<str>
+
+mut _st_head := ""
 
 mut _mx_on := false
 
@@ -607,7 +621,7 @@ func _hidden_or_bad(rel: str): bool:
     mut k := 0
     until k < segs.Len():
         s := segs.Get(k)
-        if s == ".." or s == "_headers" or s == "_cache": bad = true end
+        if s == ".." or s == "_headers" or s == "_cache" or s == "_stream": bad = true end
         if s.Len() > 0 and str.StartsWith(s, "."): bad = true end
         k++
     end
@@ -1013,6 +1027,147 @@ func _serve_static(c: i64): bool:
     sent := http.File(c, target, ct)
     _free(target)
     ret sent
+end
+
+func _sm_call(c: i64, fn: i64, out &: str): bool:
+    sync.Lock(_sm_mu)
+    _sm_h = c
+    _sm_got = false
+    _enter(c, "{}")
+    callhandler(fn, c)
+    _done := _leave()
+    got := _sm_got
+    if got: out = _sm_value end
+    _sm_h = 0 as i64
+    sync.Unlock(_sm_mu)
+    ret got
+end
+
+func _sm_hex(sb &: str.StringBuilder, d: int):
+    str.BufAppendChar(sb, d < 10 ? 48 + d : 55 + d)
+end
+
+func _sm_text(s: str): str:
+    p := (s as void*) as i8*
+    n := str.ByteLen(s)
+    mut sb := str.NewBuilder()
+    mut i := 0
+    until i < n:
+        b := (p[i] as int) & 255
+        if b == 38:
+            str.BufAppend(sb, "&amp;")
+        else b > 127 or b <= 32 or b == 34 or b == 60 or b == 62:
+            str.BufAppendChar(sb, 37)
+            _sm_hex(sb, b / 16)
+            _sm_hex(sb, b % 16)
+        else:
+            str.BufAppendChar(sb, b)
+        end
+        i++
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _sm_merge(xml: str, close: int, site: str, lastmod: str, list: str): str:
+    mut room := _SM_LIMIT
+    mut at := str.IndexOf(xml, "<url>")
+    until at >= 0 and room > 0:
+        room--
+        at = str.IndexFrom(xml, "<url>", at + 5)
+    end
+    mut sb := str.NewBuilder()
+    head := xml.Substr(0, close)
+    str.BufAppend(sb, head)
+    _free(head)
+    mut items := json.Items(list)
+    mut i := 0
+    until i < items.Len() and room > 0:
+        path := json.Unquote(items.Get(i))
+        if str.StartsWith(path, "/"):
+            esc := _sm_text(path)
+            loc := _cat3("<loc>", site, esc)
+            whole := _cat3(loc, "</loc>", "")
+            if str.IndexOf(xml, whole) < 0:
+                str.BufAppend(sb, "  <url>\n    ")
+                str.BufAppend(sb, whole)
+                str.BufAppend(sb, "\n")
+                if lastmod.Len() > 0:
+                    str.BufAppend(sb, "    <lastmod>")
+                    str.BufAppend(sb, lastmod)
+                    str.BufAppend(sb, "</lastmod>\n")
+                end
+                str.BufAppend(sb, "  </url>\n")
+                room--
+            end
+            _free(whole)
+            _free(loc)
+            _free(esc)
+        end
+        _free(path)
+        i++
+    end
+    _free_all(items)
+    str.BufAppend(sb, "</urlset>\n")
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _sm_serve(c: i64): bool:
+    if _static_dir.Len() == 0: ret false end
+    mark := filepath.Join(_static_dir, ".sitemap-paths")
+    if not os.Exists(mark):
+        _free(mark)
+        ret false
+    end
+    text := io.ReadFile(mark)
+    _free(mark)
+    mut lines := text.Split("\n")
+    _free(text)
+    file := filepath.Join(_static_dir, "sitemap.xml")
+    if lines.Len() < 3 or not os.Exists(file):
+        _free(file)
+        _free_all(lines)
+        ret false
+    end
+    xml := io.ReadFile(file)
+    _free(file)
+    close := str.IndexOf(xml, "</urlset>")
+    if close < 0:
+        _free(xml)
+        _free_all(lines)
+        ret false
+    end
+    name := lines.Get(0)
+    fn := _lookup(name)
+    mut list := ""
+    mut got := false
+    if fn != (0 as i64): got = _sm_call(c, fn, list) end
+    if got and str.StartsWith(list, "["):
+        body := _sm_merge(xml, close, lines.Get(1), lines.Get(2), list)
+        http.SetStatus(c, 200)
+        http.SetHeader(c, "Cache-Control", "public, max-age=0, must-revalidate")
+        _apply_headers(c, "/sitemap.xml")
+        http.Bytes(c, "application/xml", (body as void*), str.ByteLen(body))
+        if _gzip_on:
+            http.VaryAcceptEncoding(c)
+            _gz := http.GzipBody(c, _gzip_min)
+        end
+        _free(body)
+    else:
+        why := _cat3("ssr: sitemap_paths: server func ", name, fn == (0 as i64) ? " does not exist" : " gave no list of paths")
+        io.EPrintln(why)
+        _free(why)
+        http.SetStatus(c, 503)
+        http.SetHeader(c, "Cache-Control", "no-store")
+        http.Text(c, "sitemap unavailable")
+    end
+    if got: _free(list) end
+    _free(xml)
+    _free_all(lines)
+    ret true
 end
 
 func _px_find(path: str): int:
@@ -1614,6 +1769,39 @@ func _cache_endpoint(c: i64):
     _reply(c, 200, body)
 end
 
+func _st_start(c: i64, path: str):
+    if _st_pat.Len() == 0 or _st_head.Len() == 0 or devreload.Enabled(): ret end
+    mut i := 0
+    until i < _st_pat.Len() and not _hdr_match(_st_pat.Get(i), path):
+        i++
+    end
+    if i >= _st_pat.Len() or http.Method(c) != "GET": ret end
+    http.SetHeader(c, "Content-Type", "text/html; charset=utf-8")
+    http.SetHeader(c, "Cache-Control", "no-cache")
+    http.SetHeader(c, "X-Accel-Buffering", "no")
+    _sent := http._StreamHead(c, _st_head)
+end
+
+func _st_rest(c: i64, status: int, html: str, redirect: str):
+    mut sb := str.NewBuilder()
+    if redirect.Len() > 0:
+        safe := _html_text(redirect)
+        str.BufAppend(sb, "<meta http-equiv=\"refresh\" content=\"0;url=")
+        str.BufAppend(sb, safe)
+        str.BufAppend(sb, "\">")
+        _free(safe)
+    else:
+        if status != 200: str.BufAppend(sb, "<meta name=\"robots\" content=\"noindex\">") end
+        skip := str.StartsWith(html, "<!doctype html>") ? 15 : 0
+        rest := html.Substr(skip, html.Len() - skip)
+        str.BufAppend(sb, rest)
+        _free(rest)
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    http.Html(c, http.Own(c, out))
+end
+
 func _fallback(c: i64):
     method := http.Method(c)
     path := http.Path(c)
@@ -1629,6 +1817,7 @@ func _fallback(c: i64):
     end
     if method == "POST" and _form_literal(c, path): ret end
     if method == "GET" or method == "HEAD":
+        if path == "/sitemap.xml" and _sm_serve(c): ret end
         _apply_headers(c, path)
         if _serve_static(c): ret end
         if _render_fn != (0 as i64):
@@ -1672,7 +1861,7 @@ func _fallback(c: i64):
                 end
                 ret
             end
-            if crule >= 0: _pc_begin(c, ckey) end
+            if crule >= 0: _pc_begin(c, ckey) else: _st_start(c, path) end
             _enter(c, "{}")
             callhandler(_render_fn, c)
             done := _leave()
@@ -1685,7 +1874,7 @@ func _fallback(c: i64):
                 http.SetStatus(c, 500)
                 http.Text(c, "internal error")
             end
-            if _gzip_on:
+            if _gzip_on and not http._Streamed(c):
                 _gz_ok := http.GzipBody(c, _gzip_min)
             end
             ret
@@ -2901,8 +3090,10 @@ func _form_literal(c: i64, path: str): bool:
     if n < 2 or not str.StartsWith(path, "/"): ret false end
     mut stop := n
     if str.EndsWith(path, "/"): stop = n - 1 end
-    raw := path.Substr(1, stop - 1)
-    if raw.Len() == 0 or raw.Find("/") >= 0:
+    mut start := stop
+    until start > 1 and _log_byte(path, start - 1) != 47: start-- end
+    raw := path.Substr(start, stop - start)
+    if raw.Len() == 0:
         _free(raw)
         ret false
     end
@@ -3399,6 +3590,12 @@ end
 @en "Ok"
 @fa "پاسخ موفق"
 pub func Ok(c: i64, value: str):
+    if c == _sm_h:
+        _sm_value = str.Clone(value)
+        _sm_got = true
+        _mark_done(c)
+        ret
+    end
     if _form_active(c):
         _form_ok(c, value)
         _mark_done(c)
@@ -3418,6 +3615,13 @@ end
 @en "Fail"
 @fa "پاسخ خطا"
 pub func Fail(c: i64, message: str):
+    if c == _sm_h:
+        why := _cat3("ssr: sitemap_paths: ", message, "")
+        io.EPrintln(why)
+        _free(why)
+        _mark_done(c)
+        ret
+    end
     if _form_active(c):
         _form_page(c, 500, "The form could not be processed", "")
         _mark_done(c)
@@ -3451,7 +3655,10 @@ pub func Respond(c: i64, status: int, html: str, redirect: str):
         _mark_done(c)
         ret
     end
-    if redirect.Len() > 0:
+    if http._Streamed(c):
+        http.SetStatus(c, status)
+        _st_rest(c, status, html, redirect)
+    else redirect.Len() > 0:
         http.Redirect(c, http.Own(c, str.Clone(redirect)))
         if status >= 300 and status < 400: http.SetStatus(c, status) end
     else:
@@ -3564,6 +3771,32 @@ pub func Mount(r &: router.Router):
     router.Get(r, "/_salam/session", _session_endpoint)
     router.Post(r, "/_salam/cache/purge", _cache_endpoint)
     router.SetFallback(r, _mx_fallback)
+end
+
+@en "_LoadStream"
+@fa "_بارگذاری جریان"
+pub func _LoadStream(path: str): bool:
+    if not os.Exists(path) or os.IsDir(path): ret false end
+    text := io.ReadFile(path)
+    mut lines := text.Split("\n")
+    mut i := 0
+    until i < lines.Len():
+        line := str.Trim(lines.Get(i))
+        if str.StartsWith(line, "/") or str.StartsWith(line, "*"):
+            _st_pat.Push(str.Clone(line))
+        end
+        _free(line)
+        i++
+    end
+    _free_all(lines)
+    _free(text)
+    ret true
+end
+
+@en "_SetStreamHead"
+@fa "_تنظیم سر جریان"
+pub func _SetStreamHead(html: str):
+    _st_head = str.Clone(html)
 end
 
 @en "SetCache"

@@ -1,0 +1,82 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import db
+import db.mysql
+import db.sql
+import os
+import str
+import conv
+
+mut host := ""
+mut port := 0
+mut user := ""
+mut pass := ""
+mut name := ""
+mut opened := 0
+
+func open_one(): dyn db.BoundConnection:
+    opened++
+    ret mysql.BoundConn(mysql.Open(host, user, pass, name, port))
+end
+
+func stored(c: dyn db.ArgsConnection, text: str): int:
+    mut a := sql.NewArgs()
+    sql.AddText(a, text)
+    r := c.QueryArgs("SELECT count(*) FROM mypool_bound WHERE name = ?", a)
+    mut n := -1
+    if r.Ok() and r.Next():
+        n = r.Int(0)
+    end
+    db.FreeRows(r)
+    ret n
+end
+
+func insert(c: dyn db.ArgsConnection, text: str): int:
+    mut a := sql.NewArgs()
+    sql.AddText(a, text)
+    ret c.ExecArgs("INSERT INTO mypool_bound VALUES (?)", a)
+end
+
+func main throw:
+    p := os.Env("SALAM_TEST_MYSQL").Split(" ")
+    defer p.FreeAll()
+    host = p.Get(0)
+    port = try conv.Atoi(p.Get(1))
+    user = p.Get(2)
+    pass = p.Get(3)
+    name = p.Get(4)
+    admin := mysql.Open(host, user, pass, name, port)
+    mysql.Exec(admin, "DROP TABLE IF EXISTS mypool_bound")
+    println mysql.Exec(admin, "CREATE TABLE mypool_bound (name TEXT) ENGINE=InnoDB")
+    mut pool := db.NewPoolOpenBound(2, (): ret open_one() end)
+    db.SetIdleCheck(pool, 0)
+    db.SetRollbackOnRelease(pool, true)
+    hostile := "x'); DROP TABLE mypool_bound; --"
+    a := db.Acquire(pool)
+    println insert(db.ArgsConn(pool, a), hostile), db.Conn(pool, a).Changes()
+    first := db.QueryInt(db.Conn(pool, a), "SELECT CONNECTION_ID()")
+    db.Release(pool, a)
+    println mysql.Exec(admin, "KILL " + str.FromInt(first as i64))
+    b := db.Acquire(pool)
+    second := db.QueryInt(db.Conn(pool, b), "SELECT CONNECTION_ID()")
+    println b == a, second != first, opened
+    println stored(db.ArgsConn(pool, b), hostile), insert(db.ArgsConn(pool, b), "two")
+    println db.Conn(pool, b).Exec("START TRANSACTION")
+    println insert(db.ArgsConn(pool, b), "left open")
+    db.Release(pool, b)
+    println mysql.QueryInt(admin, "SELECT count(*) FROM mypool_bound")
+    println mysql.Exec(admin, "DROP TABLE mypool_bound")
+    mysql.Close(admin)
+    db.Free(pool)
+end

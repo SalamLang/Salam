@@ -77,6 +77,8 @@ pub struct Bus:
     serial: u32 = 0
     rbuf: Vector<u8> = Vector {}
     rpos: int = 0
+    fdok: bool = false
+    rfds: Vector<int> = Vector {}
     queue: Vector<Message> = Vector {}
     exports: Vector<_Export> = Vector {}
     subs: Vector<_Sub> = Vector {}
@@ -124,7 +126,7 @@ pub struct Bus:
             this.rbuf = rest
             this.rpos = 0
         end
-        got := _os_read(this.fd, this.rbuf, timeout_ms)
+        got := _os_read(this.fd, this.rbuf, this.rfds, timeout_ms)
         if got < 0:
             throw this._closed()
         end
@@ -142,11 +144,34 @@ pub struct Bus:
         end
         at := this.rpos
         this.rpos += size
-        ret try _decode_at(this.rbuf, at, size)
+        mut m := try _decode_at(this.rbuf, at, size)
+        if m.unix_fds > 0:
+            if this.rfds.Len() < m.unix_fds:
+                FreeMessage(m)
+                _bad := this._closed()
+                throw _data_error("the bus announced descriptors it did not send")
+            end
+            repeat m.unix_fds in i:
+                m.fds.Push(this.rfds.Get(i))
+            end
+            mut rest := Vector {} as Vector<int>
+            repeat this.rfds.Len() - m.unix_fds in i:
+                rest.Push(this.rfds.Get(m.unix_fds + i))
+            end
+            this.rfds.Free()
+            this.rfds = rest
+        end
+        ret m
     end
 
     mut func _write(data: Vector<u8>) throw:
         if this.fd < 0 or not _os_write(this.fd, data):
+            throw this._closed()
+        end
+    end
+
+    mut func _write_fds(data: Vector<u8>, fds: Vector<int>) throw:
+        if this.fd < 0 or not _os_write_fds(this.fd, data, fds):
             throw this._closed()
         end
     end
@@ -177,7 +202,7 @@ pub struct Bus:
         ret ""
     end
 
-    mut func _auth() throw:
+    mut func _auth(fds: bool) throw:
         uid := str.FromInt(_os_uid() as i64)
         defer mem.Free(uid as void*)
         mut out := Vector {} as Vector<u8>
@@ -201,6 +226,19 @@ pub struct Bus:
         end
         this.guid = answer.Substr(3, answer.Len() - 3)
         out.Clear()
+        if fds:
+            _push_text(out, "NEGOTIATE_UNIX_FD\r\n")
+            try this._write(out)
+            out.Clear()
+            agreed := try this._line(this.timeout_ms)
+            defer mem.Free(agreed as void*)
+            if agreed != "AGREE_UNIX_FD":
+                throw Error.New(
+                    ErrorKind.Unsupported, "the bus does not pass file descriptors"
+                ).Wrap("dbus")
+            end
+            this.fdok = true
+        end
         _push_text(out, "BEGIN\r\n")
         try this._write(out)
     end
@@ -565,6 +603,12 @@ pub struct Bus:
     @en "Dial"
     @fa "اتصال"
     pub static func Dial(address: Address): Bus throw:
+        ret try Bus.DialFds(address, false)
+    end
+
+    @en "DialFds"
+    @fa "اتصال با توصیفگر"
+    pub static func DialFds(address: Address, fds: bool): Bus throw:
         if not _os_supported():
             throw Error.New(
                 ErrorKind.Unsupported, "D-Bus is only available on Linux desktops"
@@ -586,7 +630,7 @@ pub struct Bus:
         end
         mut bus := Bus { fd = fd }
         try:
-            try bus._auth()
+            try bus._auth(fds)
             out := try bus.Call(bus_name, bus_path, bus_name, "Hello", Vector {} as Vector<Value>)
             if out.Len() == 1 and out.Get(0).sig == "s":
                 bus.unique_name = str.Clone(out.Get(0).s)
@@ -618,6 +662,12 @@ pub struct Bus:
         this.rbuf.Free()
         this.rbuf = Vector {} as Vector<u8>
         this.rpos = 0
+        repeat this.rfds.Len() in i:
+            _closed := _os_close(this.rfds.Get(i))
+        end
+        this.rfds.Free()
+        this.rfds = Vector {} as Vector<int>
+        this.fdok = false
         if this.unique_name != "":
             mem.Free(this.unique_name as void*)
             this.unique_name = ""
@@ -646,9 +696,15 @@ pub struct Bus:
     pub mut func Send(m: Message): u32 throw:
         mut out := m
         out.serial = this._next_serial()
+        out.unix_fds = m.fds.Len()
+        if out.unix_fds > 0 and not this.fdok:
+            throw Error.New(
+                ErrorKind.Unsupported, "open the bus with OpenFds to send file descriptors"
+            ).Wrap("dbus")
+        end
         data := try EncodeMessage(out)
         defer data.Free()
-        try this._write(data)
+        try this._write_fds(data, m.fds)
         ret out.serial
     end
 
@@ -1078,7 +1134,7 @@ func _hex_value(c: int): int:
     ret -1
 end
 
-func _open(addresses: Vector<Address>, what: str): Bus throw:
+func _open(addresses: Vector<Address>, what: str, fds: bool): Bus throw:
     if not _os_supported():
         throw Error.New(
             ErrorKind.Unsupported, "D-Bus is only available on Linux desktops"
@@ -1090,7 +1146,7 @@ func _open(addresses: Vector<Address>, what: str): Bus throw:
     head := "cannot open the " + what + " bus: "
     repeat addresses.Len() in i:
         try:
-            ret try Bus.Dial(addresses.Get(i))
+            ret try Bus.DialFds(addresses.Get(i), fds)
         catch e:
             if i == addresses.Len() - 1:
                 text := head + e.message
@@ -1112,17 +1168,17 @@ func _parsed(text: str): Vector<Address> throw:
     ret ParseAddress(text)
 end
 
-func _open_parsed(addresses: Vector<Address>, what: str): Bus throw:
+func _open_parsed(addresses: Vector<Address>, what: str, fds: bool): Bus throw:
     defer _free_addresses(addresses)
-    ret try _open(addresses, what)
+    ret try _open(addresses, what, fds)
 end
 
-func _open_known(text: str, what: str): Bus throw:
+func _open_known(text: str, what: str, fds: bool): Bus throw:
     addresses := try _parsed(text)
     if text != "":
         mem.Free(text as void*)
     end
-    ret try _open_parsed(addresses, what)
+    ret try _open_parsed(addresses, what, fds)
 end
 
 func _release(reply: Reply):
@@ -1232,19 +1288,37 @@ end
 @en "Open"
 @fa "باز کردن"
 pub func Open(address: str): Bus throw:
-    ret try _open_parsed(try _parsed(address), "requested")
+    ret try _open_parsed(try _parsed(address), "requested", false)
+end
+
+@en "OpenFds"
+@fa "باز کردن با توصیفگر"
+pub func OpenFds(address: str): Bus throw:
+    ret try _open_parsed(try _parsed(address), "requested", true)
 end
 
 @en "SessionBus"
 @fa "گذرگاه نشست"
 pub func SessionBus(): Bus throw:
-    ret try _open_known(SessionAddress(), "session")
+    ret try _open_known(SessionAddress(), "session", false)
+end
+
+@en "SessionBusFds"
+@fa "گذرگاه نشست با توصیفگر"
+pub func SessionBusFds(): Bus throw:
+    ret try _open_known(SessionAddress(), "session", true)
 end
 
 @en "SystemBus"
 @fa "گذرگاه سیستم"
 pub func SystemBus(): Bus throw:
-    ret try _open_known(SystemAddress(), "system")
+    ret try _open_known(SystemAddress(), "system", false)
+end
+
+@en "SystemBusFds"
+@fa "گذرگاه سیستم با توصیفگر"
+pub func SystemBusFds(): Bus throw:
+    ret try _open_known(SystemAddress(), "system", true)
 end
 
 @en "SignalRule"

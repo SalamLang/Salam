@@ -169,6 +169,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A struct method with a Persian name is no longer renamed to the English method of an imported interface. The struct keeps the method under its own name and gets the English one next to it, so direct calls and the program's own interfaces keep working. Fixes #6272.
 - A temporary row such as `grid.Get(0)` passed with a callback that grows it, to a function that hands both on (or to a public, generic, `throw` or method function), is E258. Before it compiled and read freed memory. Part of #5391.
 - Passing a lambda or other Salam function value to a `func` parameter of an `extern` C function is now a compile error instead of a crash; declare the parameter `void*` and pass `&name` (#6260).
 - SSR: a form with a literal action under a nested path (`action = "/fa/contact"`) reaches the server func named by the last segment instead of answering 404. Router routes that answer POST keep priority (#6248).

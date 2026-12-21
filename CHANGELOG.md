@@ -146,6 +146,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `encoding.yaml` decodes the `\x`, `\u` and `\U` escapes of a double quoted string (a JSON style surrogate pair too), and `\a`, `\b`, `\e`, `\f`, `\v`, `\N`, `\_`, `\L`, `\P` and the escaped space. Before, the backslash was dropped and `"\u0633"` read as `u0633`, which broke JSON text with `\u` escapes read as YAML. Fixes #6122.
 - `prek.toml` uses single quoted strings everywhere except the one entry that holds single quotes itself. Fixes #1272.
 - `collections.Slice` no longer fails with a signed overflow when the count is very large (for example 2147483647), and `Vector.ResizeSet` sets the slots it adds between the old length and the index to zero instead of leaving stale memory. `Deque` takes half of the other end, not all of it, when one end runs dry, so alternating `PopFront` and `PopBack` on a big deque is no longer quadratic (20000 elements: 4.6 s before, 0.9 s after, compile included).
 - A page project reports `W374` for a route or layout setting that cannot be applied there (`favicon`, `refresh`, `charset`, `viewport`, `theme key`, `server`). It was accepted without a word and dropped from the page. Part of #5938.

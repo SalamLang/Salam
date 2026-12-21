@@ -157,6 +157,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The head test now checks `lang` and `dir` on `<html>` in a browser across client navigation: from the site language to a route in `nl` and to one in a second language (`fa` with `rtl`, and `en` with `ltr` in the Persian twin), back and forward in history, and on a direct visit. Fixes #5938.
 - A refused plain form post now shows the page it was posted from again (status 422) with each `ssr.FormError` next to its field and the typed values put back (text, textarea, checkbox and radio; never password or file), instead of only a list of problems; without a `Referer` for a page that holds the form the list page is still sent. Part of #5936.
 - A plain HTML form can now post to a literal path in a page project with `web = "ssr"`: `action = "/contact"` reaches the server func `Contact` instead of a bare 404 (one path segment, exact name first, then a single case-insensitive match; a router route for the POST still wins, and a page at that path keeps answering GET). Forms may also be sent as `multipart/form-data` (text fields; a part with a filename is skipped) instead of answering 415. Part of #5936.
 - Two more places where a local named like an imported package broke its own initializer: on the C backend an array copied from the package (`util := util.table`), and in JavaScript the counter of `repeat util.One() in util`. Follow-up to #6176.

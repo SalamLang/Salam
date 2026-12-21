@@ -169,7 +169,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
-- `salam check` of a page project does less repeated work: the server pass collects the web state assignments once instead of walking the whole program for each struct value, layout value names and JavaScript taken names are looked up in a map, and running a layout generator no longer copies every syntax node. Diagnostics and output are unchanged. User CPU time of a component check: website 39.6 s to 34.6 s, a generated 100 route project 11.0 s to 9.4 s. Part of #5931.
+- `salam check` of a page project does less repeated work: the server pass collects the web state assignments once instead of walking the whole program for each struct value, layout value names and JavaScript taken names are looked up in a map, and running a layout generator no longer copies every syntax node. Diagnostics and output are unchanged. User CPU time of a component check: the Salam site 39.6 s to 34.6 s, a generated 100 route project 11.0 s to 9.4 s. Part of #5931.
 - The default build does less work. The program unit no longer carries the constant tables
   of library packages that nothing uses (for example the Unicode tables behind `str`), and
   a few repeated lookups in semantic analysis are cached or skipped (#5160).

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A page server can stream a route: list it in `public/_stream` and the answer starts with preload links for the style sheet and the script before the render runs, so the browser fetches them while server functions work. The status is always 200 on such a route. See "Streamed routes" in docs/design/SERVER.md. Part of #6240.
 - `db.postgres` can load and export rows with COPY: `CopyFrom(db, sql, data)` runs `COPY ... FROM STDIN` and returns the number of rows, and `CopyTo(db, sql, ok)` returns the output of `COPY ... TO STDOUT`. Before, `COPY FROM STDIN` was refused and the output of `COPY TO STDOUT` was dropped. Part of #5868.
 - A page sets how it prints with `paper size = "A4 landscape"` and `paper margin = "1cm 15mm"` (Persian `اندازه کاغذ` and `حاشیه کاغذ`, where `افقی` and `عمودی` also work). They write the CSS `@page` rule; nothing is written when neither is set. A value with characters outside letters, digits, spaces, `.`, `-` and `%` is left out. Fixes #852.
 - The playground has a Format button (also Ctrl+S or Cmd+S) that runs the `salam format` formatter on the editor text, in English and Persian programs. Undo brings the old text back. Fixes #1252.

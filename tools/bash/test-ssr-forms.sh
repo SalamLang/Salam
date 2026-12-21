@@ -45,6 +45,10 @@ en)
     litp=/contact
     m_name=name
     m_mail=email
+    m_out=out
+    f_tags=tags
+    f_terms=terms
+    termsv=a\&b
     avatar=Avatar
     spool=Spool
     f_topic=topic
@@ -67,6 +71,10 @@ fa)
     litp=/تماس
     m_name=نام
     m_mail=ایمیل
+    m_out=خروجی
+    f_tags=برچسب
+    f_terms=شرایط
+    termsv='الف&ب'
     avatar=%D8%A2%D9%88%D8%A7%D8%AA%D8%A7%D8%B1
     spool=%DA%A9%D9%85%20%D8%AD%D8%AC%D9%85
     f_topic=موضوع
@@ -170,13 +178,18 @@ hasnot 'value="help" selected' default-option
 echo "status $(post "$contact" -H "Referer: $base/" --form-string "$m_name=Ann" --form-string "$m_mail=zz" --form-string "$f_topic=unknown")"
 has 'value="help" selected' default-kept
 
+echo "== a multiple select is left alone, a checkbox value with & stays checked"
+echo "status $(post "$contact" -H "Referer: $base/" --form-string "$m_name=Ann" --form-string "$m_mail=zz" --form-string "$f_tags=blue" --form-string "$f_terms=$termsv")"
+hasnot 'value="blue" selected' multiple-untouched
+grep -q 'value="[^"]*&amp;[^"]*"[^>]* checked\|checked[^>]*value="[^"]*&amp;' body.html && echo "  has checkbox-with-amp" || echo "  MISSING checkbox-with-amp"
+
 echo "== uploaded file"
 printf 'file text' >pic.txt
 refused() {
     sed -n 's/.*<li>.*<\/strong>: \(.*\)<\/li>.*/\1/p' body.html | while IFS= read -r line || [ -n "$line" ]; do echo "  $line"; done
 }
 upload() {
-    echo "status $(post "$avatar" --form-string "$m_name=Ann" --form-string "out=$work/$1" -F "$f_photo=@pic.txt;type=text/plain;filename=../up/me.txt")"
+    echo "status $(post "$avatar" --form-string "$m_name=Ann" --form-string "$m_out=$work/$1" -F "$f_photo=@pic.txt;type=text/plain;filename=../up/me.txt")"
     refused
     cmp -s pic.txt "$work/$1" && echo "  saved file matches" || echo "  saved file differs"
 }
@@ -185,17 +198,17 @@ echo "status $(post "$spool" -d '')"
 upload spooled.txt
 {
     printf -- '--b\r\nContent-Disposition: form-data; name="%s"\r\n\r\nAnn\r\n' "$m_name"
-    printf -- '--b\r\nContent-Disposition: form-data; name="out"\r\n\r\n%s\r\n' "$work/none.txt"
+    printf -- '--b\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n' "$m_out" "$work/none.txt"
     printf -- '--b\r\nContent-Disposition: form-data; name="%s"; filename=""\r\n\r\n\r\n--b--\r\n' "$f_photo"
 } >empty.txt
 echo "status $(post "$avatar" -H "Content-Type: multipart/form-data; boundary=b" --data-binary @empty.txt)"
 refused
-echo "status $(post "$avatar" -d "$m_name=Ann&out=$work/none.txt&$f_photo=pic.txt")"
+echo "status $(post "$avatar" -d "$m_name=Ann&$m_out=$work/none.txt&$f_photo=pic.txt")"
 [ ! -e "$work/none.txt" ] && echo "  nothing saved without a file"
 
 echo "== a file above the body limit"
 head -c 1100000 /dev/zero >big.bin
-echo "status $(post "$avatar" --form-string "$m_name=Ann" --form-string "out=$work/big.out" -F "$f_photo=@big.bin")"
+echo "status $(post "$avatar" --form-string "$m_name=Ann" --form-string "$m_out=$work/big.out" -F "$f_photo=@big.bin")"
 [ ! -e "$work/big.out" ] && echo "  nothing saved"
 
 echo "== no result goes back to the referring page"
@@ -267,3 +280,5 @@ tok=$(curl -s -m 10 "$base/_salam/session" | sed -n 's/.*"token":"\([^"]*\)".*/\
 echo "status $(curl -s -m 10 -o body.html -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H "X-Salam-Token: $tok" -d "{\"args\":{\"$f_nj\":7}}" "$base/_salam/fn/$count")"
 cat body.html
 echo
+echo "status $(curl -s -m 10 -o body.html -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H "X-Salam-Token: $tok" -d "{\"args\":{\"$m_name\":\"Ann\",\"$m_out\":\"$work/forged.txt\",\"$f_photo\":{\"path\":\"/etc/hostname\"}}}" "$base/_salam/fn/$avatar")"
+[ ! -e "$work/forged.txt" ] && echo "  a json call reaches no file"

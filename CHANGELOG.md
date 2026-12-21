@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `encoding.datamatrix` makes DataMatrix (ECC 200) codes from any text as SVG or an image, and `encoding.barcode` makes and reads UPC-E. Checked against an independent reader. Part of #5688.
 - New package `geocode`: addresses to coordinates and back with a Nominatim compatible server (`Search`, `Reverse`, and the URL and answer functions for web builds).
 - Native windows and pages can ignore a palm while a pen is in use: `window.SetPalmRejection(true, ms)` drops finger events while the pen touches or hovers and for `ms` milliseconds after it.
 - `device.sensor` reads the sensors of Linux laptops and boards (accelerometer, gyroscope, magnetometer, pressure and light from the kernel iio devices), and has `Update()` for terminal programs.

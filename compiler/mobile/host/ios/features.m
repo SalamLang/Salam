@@ -12,6 +12,7 @@
 #include "feature_gamepad.m"
 #include "feature_haptic.m"
 #include "feature_keystore.m"
+#include "feature_launcher.m"
 #include "feature_media.m"
 #include "feature_midi.m"
 #include "feature_nfc.m"

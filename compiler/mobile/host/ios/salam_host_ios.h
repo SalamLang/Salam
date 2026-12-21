@@ -56,4 +56,8 @@ int salam_ios_session_running(void);
 /* Posted on the main thread when a session starts or stops, so players can check whether they may go on. */
 #define SALAM_IOS_SESSION_CHANGED @"SalamSessionChanged"
 
+/* Keeps the link of a shortcut of the app icon. launch is 1 when the shortcut
+ * started the app. NO when there is none or the app has no use for it. */
+BOOL salam_ios_shortcut(UIApplicationShortcutItem *item, int launch);
+
 #endif

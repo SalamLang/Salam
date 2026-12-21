@@ -208,6 +208,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `net.http.session` kept the strings it was given, so a value taken from the request (`http.Query`, `http.Form`) was freed memory on the next request. The memory store now keeps its own copies and frees them when a session is replaced, destroyed or expires, and `Load`, `Get` and `Start` hand out copies: `Start` and `StartLazy` free them when the request ends, `session.Free` frees them for sessions from `Get`. A string read with `session.Value` is therefore valid until the request ends (or `session.Free`); keep it longer with `str.Clone`. The SQL and Redis stores no longer leak the decoded values. Fixes #6354.
 - The C backend builds programs that use `gui.device` on Linux together with `net.http` again: `os.dbus` declared `connect` with another type than the sockets of std.
 - `net.webrtc.peer` kept the fingerprint of a `SetRemoteDescription` that failed, so
   a second call could never connect.

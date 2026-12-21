@@ -161,7 +161,7 @@ intercept, slope = X \ score
 println(intercept, " ", slope)
 ```
 
-Salam's `matrix.LinearRegression` adds the intercept column and solves the least-squares problem:
+In Salam you add the column of ones for the intercept yourself and call `matrix.LeastSquares`:
 
 ```salam
 import matrix
@@ -177,10 +177,12 @@ end
 func main:
     mut hours := column([1.0, 2.0, 3.0, 4.0, 5.0])
     mut score := column([52.0, 57.0, 66.0, 70.0, 77.0])
-    mut fit := matrix.LinearRegression(hours, score)
+    mut design := matrix.HStack(matrix.Full(5, 1, 1.0), hours)
+    mut fit := matrix.LeastSquares(design, score)
     println "score =", matrix.ToStringPrec(matrix.Full(1, 1, fit.at(0, 0)), 2), "+", matrix.ToStringPrec(matrix.Full(1, 1, fit.at(1, 0)), 2), "* hours"
     hours.Free()
     score.Free()
+    design.Free()
     fit.Free()
 end
 ```

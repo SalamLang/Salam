@@ -15,7 +15,9 @@
 @fa "همتا"
 package peer
 
+import encoding.uuid
 import mem
+import net.mdns
 import net.udp
 import net.webrtc.channel
 import net.webrtc.ice
@@ -41,6 +43,8 @@ const _FRAME_MS := 20
 const _OPUS := 111
 
 const _OPUS_PARAMS := "minptime=10;useinbandfec=1"
+
+const _MAX_NAMES := 8
 
 @en "PeerState"
 @fa "حالت همتا"
@@ -109,6 +113,15 @@ pub struct Config:
     @en "stun_port"
     @fa "درگاه استان"
     pub stun_port: int = 3478
+    @en "resolve_ms"
+    @fa "مهلت تعیین نام"
+    pub resolve_ms: int = 1000
+    @en "hide_address"
+    @fa "پنهان کردن نشانی"
+    pub hide_address: bool = false
+    @en "names"
+    @fa "نام‌ها"
+    pub names: mdns.Config = mdns.Config {}
 end
 
 @en "Peer"
@@ -157,6 +170,13 @@ pub struct Peer:
     pub _labels: Vector<str> = Vector {}
     pub _ids: Vector<int> = Vector {}
     pub _dropped: int = 0
+    pub _names: mdns.Config = mdns.Config {}
+    pub _resolve_ms: int = 0
+    pub _responder: mdns.Responder = mdns.Responder {}
+    pub _has_responder: bool = false
+    pub _alias: str = ""
+    pub _known_names: Vector<str> = Vector {}
+    pub _known_addresses: Vector<str> = Vector {}
 
     @en "CreateDataChannel"
     @fa "ساخت کانال داده"
@@ -278,7 +298,7 @@ pub struct Peer:
             mut candidates := try session.media.Get(section).Candidates()
             repeat candidates.Len() in i:
                 try:
-                    _known := try this._agent.AddRemote(candidates.Get(i))
+                    _known := try this._admit(candidates.Get(i))
                 catch _e:
                     this._dropped++
                 end
@@ -300,7 +320,13 @@ pub struct Peer:
         end
         mut candidate := try sdp.ParseCandidate(text)
         defer candidate.Free()
-        _known := try this._agent.AddRemote(candidate)
+        _known := try this._admit(candidate)
+    end
+
+    @en "Alias"
+    @fa "نام مستعار"
+    pub func Alias(): str:
+        ret this._alias
     end
 
     @en "Step"
@@ -426,6 +452,22 @@ pub struct Peer:
             this._jitter.Free()
             this._has_codec = false
         end
+        if this._has_responder:
+            this._responder.Close()
+            this._has_responder = false
+        end
+        if this._alias.Len() > 0:
+            mem.Free(this._alias as void*)
+            this._alias = ""
+        end
+        each name in this._known_names:
+            mem.Free(name as void*)
+        end
+        each address in this._known_addresses:
+            mem.Free(address as void*)
+        end
+        this._known_names.Free()
+        this._known_addresses.Free()
         this._id.Free()
         udp.Close(this._sock)
         each label in this._labels:
@@ -627,6 +669,34 @@ pub struct Peer:
         this._directions.Clear()
     end
 
+    func _admit(candidate: sdp.Candidate): bool throw:
+        if this._resolve_ms <= 0 or not mdns.IsLocalName(candidate.host):
+            ret try this._agent.AddRemote(candidate)
+        end
+        mut at := -1
+        repeat this._known_names.Len() in i:
+            if at < 0 and this._known_names.Get(i) == candidate.host:
+                at = i
+            end
+        end
+        if at < 0:
+            if this._known_names.Len() >= _MAX_NAMES:
+                throw Error.New(ErrorKind.OutOfRange, "too many .local names in one session")
+            end
+            address := try mdns.Resolve(candidate.host, this._resolve_ms, this._names)
+            this._known_names.Push(str.Clone(candidate.host))
+            this._known_addresses.Push(address)
+            at = this._known_names.Len() - 1
+        end
+        address := this._known_addresses.Get(at)
+        if address.Len() == 0:
+            throw Error.New(ErrorKind.Unavailable, "the .local name has no address")
+        end
+        mut named := candidate
+        named.host = address
+        ret try this._agent.AddRemote(named)
+    end
+
     func _describe(setup: str): str throw:
         mut session := sdp.NewSession()
         defer session.Free()
@@ -707,6 +777,9 @@ pub struct Peer:
                 first = false
                 repeat this._agent.LocalCount() in k:
                     mut candidate := try this._agent.Local(k)
+                    if this._alias.Len() > 0 and candidate.kind == "host":
+                        candidate.host = this._alias
+                    end
                     media.AddCandidate(candidate)
                     candidate.Free()
                 end
@@ -793,6 +866,9 @@ pub struct Peer:
             udp.SetTimeout(this._sock, wait)
             mut host := ""
             mut port := 0
+            if this._has_responder:
+                _asked := this._responder.Step(0)
+            end
             n := udp.ReceiveBytes(this._sock, buffer.data as void*, _DATAGRAM, host, port)
             if n <= 0:
                 break
@@ -1000,12 +1076,27 @@ pub func NewPeer(config: Config): Peer throw:
     if not udp.Ok(sock):
         throw Error.New(ErrorKind.Unavailable, "the UDP socket could not be bound")
     end
-    ret Peer {
+    mut names := config.names
+    if names.interface.Len() == 0 and not host.StartsWith("127."):
+        names.interface = host
+    end
+    mut out := Peer {
         _audio = config.audio,
+        _names = names,
+        _resolve_ms = mdns.IsSupported() ? config.resolve_ms : 0,
         _sock = sock,
         _host = host,
         _stun_host = str.Clone(config.stun_host),
         _stun_port = config.stun_port,
         _id = try tls.SelfSigned("salam", 30)
     }
+    if config.hide_address:
+        out._responder = try mdns.NewResponder(names)
+        out._has_responder = true
+        token := uuid.NewString()
+        out._alias = token + ".local"
+        mem.Free(token as void*)
+        try out._responder.AddHost(out._alias, host)
+    end
+    ret out
 end

@@ -122,14 +122,12 @@ char *salam_host_speech_text(int what)
         s = NULL;
     }
     if (s != NULL) {
-        out = salam_jni_utf8(env, s);
+        if ((*env)->GetStringLength(env, s) > 0) {
+            out = salam_jni_utf8(env, s);
+        }
         (*env)->DeleteLocalRef(env, s);
     }
     salam_jni_done(attached);
-    if (out != NULL && out[0] == 0) {
-        free(out);
-        out = NULL;
-    }
     return out;
 }
 

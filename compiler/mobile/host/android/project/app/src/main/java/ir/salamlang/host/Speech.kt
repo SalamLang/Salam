@@ -108,7 +108,12 @@ object Speech {
                         tts?.setOnUtteranceProgressListener(progress)
                     } else {
                         ttsDead = true
-                        ended("$no:$from", false)
+                        if (job != null && (sayState == 1 || sayState == 2 || sayState == 5)) {
+                            job = null
+                            broken++
+                            sayState = 4
+                            nativeChanged(210)
+                        }
                     }
                     nativeChanged(211)
                 }
@@ -179,7 +184,7 @@ object Speech {
         } else {
             false
         }
-        2 -> if (sayState == 5 && job != null) {
+        2 -> if (sayState == 5 && job != null && !ttsDead) {
             sayState = 1
             main.post { say() }
             true
@@ -288,7 +293,16 @@ object Speech {
         if (Build.VERSION.SDK_INT >= 23 && activity.checkSelfPermission("android.permission.RECORD_AUDIO") != PackageManager.PERMISSION_GRANTED) {
             earState = 1
             waiting = ear to language
-            return Host.permRequest("microphone", ASK)
+            if (!Host.permRequest("microphone", ASK)) {
+                waiting = null
+                earState = 0
+                return false
+            }
+            if (waiting != null && activity.checkSelfPermission("android.permission.RECORD_AUDIO") == PackageManager.PERMISSION_GRANTED) {
+                waiting = null
+                hear(ear, language)
+            }
+            return true
         }
         hear(ear, language)
         return true

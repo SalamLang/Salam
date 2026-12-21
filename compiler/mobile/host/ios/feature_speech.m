@@ -368,4 +368,14 @@ char *salam_host_speech_text(int what)
     const char *raw = out.UTF8String;
     return raw != NULL && raw[0] != 0 ? strdup(raw) : NULL;
 }
+
+int salam_ios_speech_running(void)
+{
+    return speech_ear_state == 1 || speech_ear_state == 2;
+}
+#else
+int salam_ios_speech_running(void)
+{
+    return 0;
+}
 #endif

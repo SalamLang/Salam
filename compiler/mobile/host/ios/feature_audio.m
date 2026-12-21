@@ -125,6 +125,9 @@ static BOOL audio_rebuild(void)
 {
     audio_teardown();
     if (!audio_cap_on && !audio_play_on) {
+        if (salam_ios_speech_running()) {
+            return YES;
+        }
         [[AVAudioSession sharedInstance] setActive:NO
                                        withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
                                              error:nil];

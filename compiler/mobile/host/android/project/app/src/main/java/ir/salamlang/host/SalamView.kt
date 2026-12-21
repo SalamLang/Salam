@@ -9,6 +9,7 @@ import android.view.SurfaceView
 import android.view.View
 import android.view.ViewStructure
 import android.view.autofill.AutofillManager
+import android.view.accessibility.AccessibilityNodeProvider
 import android.view.autofill.AutofillValue
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
@@ -18,11 +19,27 @@ class SalamView(context: Context) : SurfaceView(context) {
     /* The IME config of the focused field while it takes part in Autofill, 0 otherwise. */
     private var fillCfg = 0
 
+    private val access = SalamAccess(this)
+
     init {
         isFocusable = true
         isFocusableInTouchMode = true
         if (Build.VERSION.SDK_INT >= 26) importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
     }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        access.attach()
+    }
+
+    override fun onDetachedFromWindow() {
+        access.detach()
+        super.onDetachedFromWindow()
+    }
+
+    override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider = access
+
+    override fun dispatchHoverEvent(event: MotionEvent): Boolean = access.hover(event) || super.dispatchHoverEvent(event)
 
     /* Hints for the field with this IME config. A password hint is only given to a type=password field, which the page masks. */
     private fun hints(cfg: Int): Array<String> {

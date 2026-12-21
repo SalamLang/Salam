@@ -83,6 +83,13 @@ default = []
 - Turning a feature off does not run a down step. The applied version stays in
   the table, and `status` shows it as belonging to a feature that is off instead
   of reporting a missing file.
+- `down` undoes the migration that was applied last, not the one with the
+  highest number. Today it takes the highest number, which is wrong once a late
+  migration exists, so the migration table has to record the order of
+  application.
+- When the migration to undo belongs to a feature that is off, `down` stops and
+  names the feature. Run `down` with that feature on, for example
+  `salam migrate down --features commerce`.
 
 `salam migrate` takes `--profile` and `--features` like the build commands.
 
@@ -105,14 +112,16 @@ commerce = ["dep:github.com/me/pay"]
   features that are on. `salam deps --all-features` downloads all of them.
 - Importing an optional dependency that is off is an error that names the
   feature to turn on.
-- `salam audit` checks every entry of `salam.lock` that is downloaded.
+- `salam deps audit` checks every entry of `salam.lock` that is downloaded.
 
 ## Effect on existing code
 
 Nothing changes for a project without `[feature_files]`, `optional` or `dep:`.
 A compiler that is older than this change ignores `[feature_files]` and would
-build every file, so a project that uses it should set `salam` in `[package]`
-to the release that adds it.
+build every file. A project that uses it should set `salam` in `[package]` to
+the release that adds it, but older compilers check that only while they resolve
+dependencies, not on every build, so the pin alone does not protect a project.
+Build scripts and CI should use a release that has the feature.
 
 ## Backends
 
@@ -138,3 +147,5 @@ program. The interpreters need nothing of their own.
 - Should `salam routes` list the routes of features that are off, marked as
   such, so an admin panel can show them as locked?
 - Should a late migration need an explicit `--allow-late` the first time?
+- How should the migration table record the order of application: a new column,
+  or `applied_at` with a tie break?

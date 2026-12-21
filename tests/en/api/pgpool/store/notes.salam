@@ -1,0 +1,106 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import db
+import db.postgres
+import db.sql
+
+mut g_pool := db.NewPool(1)
+
+func open_connection(): dyn db.Connection:
+    ret postgres.Conn(postgres.Open(config.database_url))
+end
+
+func lease(): int:
+    ret db.AcquireTimeout(g_pool, config.wait_ms)
+end
+
+func fill(query: str, args: sql.Args): str:
+    mut report := sql.Report {}
+    out := sql.Fill(query, args, sql.DialectOf(sql.POSTGRES), report)
+    sql.FreeReport(report)
+    ret out
+end
+
+func insert(l: int, title: str): int:
+    mut args := sql.NewArgs()
+    defer sql.FreeArgs(args)
+    sql.AddText(args, title)
+    query := fill("INSERT INTO notes (title) VALUES ($1) RETURNING id", args)
+    c := db.Conn(g_pool, l)
+    ret db.QueryInt(c, query)
+end
+
+pub func Open():
+    g_pool = db.NewPoolOpen(config.pool_size, (): ret open_connection() end)
+    db.SetIdleCheck(g_pool, 30000)
+    l := lease()
+    if not db.Leased(l):
+        println "cannot connect to the database"
+        ret
+    end
+    defer db.Release(g_pool, l)
+    c := db.Conn(g_pool, l)
+    if c.Exec("CREATE TABLE IF NOT EXISTS notes (id serial PRIMARY KEY, title text NOT NULL)") != 0:
+        println c.Error()
+    end
+end
+
+pub func Close():
+    db.Free(g_pool)
+end
+
+pub func Add(title: str, id &: int): bool:
+    l := lease()
+    if not db.Leased(l):
+        ret false
+    end
+    defer db.Release(g_pool, l)
+    id = insert(l, title)
+    ret id > 0
+end
+
+pub func All(out &: Vector<NoteView>): bool:
+    l := lease()
+    if not db.Leased(l):
+        ret false
+    end
+    defer db.Release(g_pool, l)
+    c := db.Conn(g_pool, l)
+    rows := c.Query("SELECT id, title FROM notes ORDER BY id LIMIT 100")
+    defer db.FreeRows(rows)
+    until rows.Next():
+        out.Push(NoteView { id = rows.Int(0), title = rows.Text(1) })
+    end
+    ret rows.Ok() and not rows.Failed()
+end
+
+pub func Find(id: int, out &: Note): bool:
+    l := lease()
+    if not db.Leased(l):
+        ret false
+    end
+    defer db.Release(g_pool, l)
+    mut args := sql.NewArgs()
+    defer sql.FreeArgs(args)
+    sql.AddInt(args, id as i64)
+    query := fill("SELECT id, title FROM notes WHERE id = $1", args)
+    c := db.Conn(g_pool, l)
+    rows := c.Query(query)
+    defer db.FreeRows(rows)
+    if not rows.Next():
+        ret false
+    end
+    out = Note { id = rows.Int(0), title = rows.Text(1) }
+    ret true
+end

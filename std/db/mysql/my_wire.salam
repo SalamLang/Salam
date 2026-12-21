@@ -37,6 +37,7 @@ if not SALAM_DB_MOCK:
     const _MY_READ_CHUNK := 16384
     const _MY_CR_CONN_HOST_ERROR := 2003
     const _MY_CR_SERVER_LOST := 2013
+    const _MY_CR_OUT_OF_SYNC := 2014
     const _MY_CR_AUTH_PLUGIN := 2059
     const _MY_CONNECT_TIMEOUT_MS := 30000
 
@@ -64,6 +65,16 @@ if not SALAM_DB_MOCK:
         pub status: int = 0
         pub pending: void* = null
         pub timeout_ms: int = 0
+        pub stream: void* = null
+    end
+
+    struct _MyStream:
+        pub conn: void* = null
+        pub res: void* = null
+        pub decs: void* = null
+        pub stmt: i64 = 0
+        pub done: bool = false
+        pub failed: bool = false
     end
 
     struct _MyRes:
@@ -827,9 +838,9 @@ if not SALAM_DB_MOCK:
             mut v := _rd_le(q, at, w)
             at += w as i64
             if not unsigned and t != 13:
-                half := 1 << (w * 8 - 1)
-                if v >= (half as i64):
-                    v -= (half as i64) * 2
+                half := (1 as i64) << (w * 8 - 1)
+                if v >= half:
+                    v -= half * (2 as i64)
                 end
             end
             ret str.FromInt(v) as void*
@@ -889,6 +900,65 @@ if not SALAM_DB_MOCK:
         end
     end
 
+    func _my_read_columns(c: _MyConn*, pkt &: _MyOut, nf: int, decs: i64*): _MyRes*:
+        r := _my_res_new(nf)
+        names := r[0].names as i64*
+        types := r[0].types as i64*
+        repeat nf in i:
+            if not _my_read(c, pkt):
+                _my_free_result(r as void*)
+                ret null
+            end
+            mut at := 0 as i64
+            repeat 4:
+                l := _rd_lenenc(pkt.p, at)
+                at += l
+            end
+            nl := _rd_lenenc(pkt.p, at)
+            names[i] = _copy_bytes(pkt.p, at, nl) as i64
+            // org_name, the 0x0c length marker, charset (2) and column length (4), then type and flags
+            at += nl
+            ol := _rd_lenenc(pkt.p, at)
+            at += ol
+            _rd_lenenc(pkt.p, at)
+            at += 6
+            if at + 3 <= pkt.len:
+                types[i] = (_rd(pkt.p, at) as i64) | (_rd_le(pkt.p, at + 1, 2) << 8)
+                if at + 3 < pkt.len:
+                    decs[i] = _rd(pkt.p, at + 3) as i64
+                end
+            else:
+                types[i] = 253
+            end
+        end
+        if not _my_read(c, pkt):
+            _my_free_result(r as void*)
+            ret null
+        end
+        ret r
+    end
+
+    func _my_add_row(r: _MyRes*, q: void*, n: i64, types: i64*, decs: i64*, binary: bool):
+        nf := r[0].nfields
+        cells := mem.AllocateZeroed((nf * 8 + 8) as u64) as i64*
+        if binary:
+            _my_binary_row(q, n, nf, types, decs, cells)
+        else:
+            mut at := 0 as i64
+            repeat nf in j:
+                if _rd(q, at) == 251:
+                    at++
+                else:
+                    l := _rd_lenenc(q, at)
+                    cells[j] = _copy_bytes(q, at, l) as i64
+                    at += l
+                end
+            end
+        end
+        r[0].rows.Push(cells as i64)
+        r[0].nrows++
+    end
+
     func _my_read_result(c: _MyConn*, keep: bool, binary: bool): int:
         mut pkt := _out_new()
         defer mem.Free(pkt.p)
@@ -923,42 +993,13 @@ if not SALAM_DB_MOCK:
         end
         mut at0 := 0 as i64
         nf := _rd_lenenc(p, at0) as int
-        r := _my_res_new(nf)
-        names := r[0].names as i64*
-        types := r[0].types as i64*
         decs := mem.AllocateZeroed((nf * 8 + 8) as u64) as i64*
         defer mem.Free(decs as void*)
-        repeat nf in i:
-            if not _my_read(c, pkt):
-                _my_free_result(r as void*)
-                ret -1
-            end
-            mut at := 0 as i64
-            repeat 4:
-                l := _rd_lenenc(pkt.p, at)
-                at += l
-            end
-            nl := _rd_lenenc(pkt.p, at)
-            names[i] = _copy_bytes(pkt.p, at, nl) as i64
-            // org_name, the 0x0c length marker, charset (2) and column length (4), then type and flags
-            at += nl
-            ol := _rd_lenenc(pkt.p, at)
-            at += ol
-            _rd_lenenc(pkt.p, at)
-            at += 6
-            if at + 3 <= pkt.len:
-                types[i] = (_rd(pkt.p, at) as i64) | (_rd_le(pkt.p, at + 1, 2) << 8)
-                if at + 3 < pkt.len:
-                    decs[i] = _rd(pkt.p, at + 3) as i64
-                end
-            else:
-                types[i] = 253
-            end
-        end
-        if not _my_read(c, pkt):
-            _my_free_result(r as void*)
+        r := _my_read_columns(c, pkt, nf, decs)
+        if r == null:
             ret -1
         end
+        types := r[0].types as i64*
         mut status := 0
         until true:
             if not _my_read(c, pkt):
@@ -978,25 +1019,7 @@ if not SALAM_DB_MOCK:
                 _my_free_result(r as void*)
                 ret -1
             end
-            cells := mem.AllocateZeroed((nf * 8 + 8) as u64) as i64*
-            mut at := 0 as i64
-            if binary:
-                _my_binary_row(q, pkt.len, nf, types, decs, cells)
-                r[0].rows.Push(cells as i64)
-                r[0].nrows++
-                continue
-            end
-            repeat nf in j:
-                if _rd(q, at) == 251:
-                    at++
-                else:
-                    l := _rd_lenenc(q, at)
-                    cells[j] = _copy_bytes(q, at, l) as i64
-                    at += l
-                end
-            end
-            r[0].rows.Push(cells as i64)
-            r[0].nrows++
+            _my_add_row(r, q, pkt.len, types, decs, binary)
         end
         if keep:
             c[0].field_count = nf
@@ -1008,6 +1031,13 @@ if not SALAM_DB_MOCK:
         ret status
     end
 
+    func _my_busy(c: _MyConn*):
+        _my_fail(
+            c, _MY_CR_OUT_OF_SYNC,
+            "Commands out of sync: read or close the streaming rows first"
+        )
+    end
+
     func _my_command(c: _MyConn*, cmd: int, arg: str): int:
         _my_free_result(c[0].pending)
         c[0].pending = null
@@ -1016,6 +1046,10 @@ if not SALAM_DB_MOCK:
         c[0].field_count = 0
         if not c[0].ok:
             _my_fail(c, _MY_CR_SERVER_LOST, "MySQL server has gone away")
+            ret 1
+        end
+        if c[0].stream != null:
+            _my_busy(c)
             ret 1
         end
         c[0].seq = 0
@@ -1076,7 +1110,7 @@ if not SALAM_DB_MOCK:
         mem.Free(o.p)
     end
 
-    func _my_exec_body(c: _MyConn*, id: i64, a: sql.Args): int:
+    func _my_send_exec(c: _MyConn*, id: i64, a: sql.Args): bool:
         n := a.kinds.Len()
         c[0].seq = 0
         mut o := _out_new()
@@ -1139,7 +1173,11 @@ if not SALAM_DB_MOCK:
                 end
             end
         end
-        if not _my_send(c, o):
+        ret _my_send(c, o)
+    end
+
+    func _my_exec_body(c: _MyConn*, id: i64, a: sql.Args): int:
+        if not _my_send_exec(c, id, a):
             ret 1
         end
         mut status := _my_read_result(c, true, true)
@@ -1155,6 +1193,39 @@ if not SALAM_DB_MOCK:
         ret 0
     end
 
+    func _my_prepare(c: _MyConn*, query: str, a: sql.Args, id &: i64): bool:
+        c[0].seq = 0
+        mut o := _out_new()
+        _out_byte(o, 22)
+        _out_str(o, query)
+        sent := _my_send(c, o)
+        mem.Free(o.p)
+        if not sent:
+            ret false
+        end
+        mut pkt := _out_new()
+        defer mem.Free(pkt.p)
+        if not _my_read(c, pkt):
+            ret false
+        end
+        if _rd(pkt.p, 0) == 255:
+            _my_err_packet(c, pkt.p, pkt.len)
+            ret false
+        end
+        id = _rd_le(pkt.p, 1, 4)
+        ncols := _rd_le(pkt.p, 5, 2) as int
+        nparams := _rd_le(pkt.p, 7, 2) as int
+        if not _my_stmt_skip(c, nparams, pkt) or not _my_stmt_skip(c, ncols, pkt):
+            ret false
+        end
+        if nparams != a.kinds.Len():
+            _my_fail(c, 2034, "Invalid parameter number")
+            _my_stmt_close(c, id)
+            ret false
+        end
+        ret true
+    end
+
     func _my_query_args(conn: void*, query: str, a: sql.Args): int:
         c := conn as _MyConn*
         _my_free_result(c[0].pending)
@@ -1166,33 +1237,12 @@ if not SALAM_DB_MOCK:
             _my_fail(c, _MY_CR_SERVER_LOST, "MySQL server has gone away")
             ret 1
         end
-        c[0].seq = 0
-        mut o := _out_new()
-        _out_byte(o, 22)
-        _out_str(o, query)
-        sent := _my_send(c, o)
-        mem.Free(o.p)
-        if not sent:
+        if c[0].stream != null:
+            _my_busy(c)
             ret 1
         end
-        mut pkt := _out_new()
-        defer mem.Free(pkt.p)
-        if not _my_read(c, pkt):
-            ret 1
-        end
-        if _rd(pkt.p, 0) == 255:
-            _my_err_packet(c, pkt.p, pkt.len)
-            ret 1
-        end
-        id := _rd_le(pkt.p, 1, 4)
-        ncols := _rd_le(pkt.p, 5, 2) as int
-        nparams := _rd_le(pkt.p, 7, 2) as int
-        if not _my_stmt_skip(c, nparams, pkt) or not _my_stmt_skip(c, ncols, pkt):
-            ret 1
-        end
-        if nparams != a.kinds.Len():
-            _my_fail(c, 2034, "Invalid parameter number")
-            _my_stmt_close(c, id)
+        mut id := 0 as i64
+        if not _my_prepare(c, query, a, id):
             ret 1
         end
         rc := _my_exec_body(c, id, a)
@@ -1200,6 +1250,186 @@ if not SALAM_DB_MOCK:
             _my_stmt_close(c, id)
         end
         ret rc
+    end
+
+    func _my_stream_open(conn: void*, query: str, a: sql.Args): void*:
+        c := conn as _MyConn*
+        if c[0].stream != null:
+            _my_busy(c)
+            ret null
+        end
+        _my_free_result(c[0].pending)
+        c[0].pending = null
+        c[0].errno = 0
+        c[0].err = ""
+        c[0].field_count = 0
+        if not c[0].ok:
+            _my_fail(c, _MY_CR_SERVER_LOST, "MySQL server has gone away")
+            ret null
+        end
+        mut id := 0 as i64
+        if not _my_prepare(c, query, a, id):
+            ret null
+        end
+        if not _my_send_exec(c, id, a):
+            ret null
+        end
+        mut pkt := _out_new()
+        defer mem.Free(pkt.p)
+        if not _my_read(c, pkt):
+            ret null
+        end
+        head := _rd(pkt.p, 0)
+        if head == 255:
+            _my_err_packet(c, pkt.p, pkt.len)
+            _my_stmt_close(c, id)
+            ret null
+        end
+        if head == 0:
+            mut at := 1 as i64
+            c[0].affected = _rd_lenenc(pkt.p, at)
+            c[0].insert_id = _rd_lenenc(pkt.p, at)
+            mut status := _rd_le(pkt.p, at, 2) as int
+            c[0].status = status
+            until (status & _MY_MORE_RESULTS) != 0:
+                status = _my_read_result(c, false, true)
+                if status < 0:
+                    ret null
+                end
+            end
+            _my_stmt_close(c, id)
+            ret null
+        end
+        mut at0 := 0 as i64
+        nf := _rd_lenenc(pkt.p, at0) as int
+        decs := mem.AllocateZeroed((nf * 8 + 8) as u64) as i64*
+        r := _my_read_columns(c, pkt, nf, decs)
+        if r == null:
+            mem.Free(decs as void*)
+            ret null
+        end
+        s := mem.AllocateZeroed(size(_MyStream) as u64) as _MyStream*
+        s[0] = _MyStream {}
+        s[0].conn = conn
+        s[0].res = r as void*
+        s[0].decs = decs as void*
+        s[0].stmt = id
+        c[0].stream = s as void*
+        ret s as void*
+    end
+
+    func _my_stream_drop_row(r: _MyRes*):
+        each row in r[0].rows:
+            cells := row as i64*
+            repeat r[0].nfields in j:
+                if cells[j] != 0:
+                    mem.Free(cells[j] as void*)
+                end
+            end
+            mem.Free(row as void*)
+        end
+        r[0].rows.Clear()
+        r[0].nrows = 0
+    end
+
+    func _my_stream_end(s: _MyStream*):
+        s[0].done = true
+        if s[0].conn == null:
+            ret
+        end
+        c := s[0].conn as _MyConn*
+        c[0].stream = null
+        if c[0].ok:
+            _my_stmt_close(c, s[0].stmt)
+        end
+    end
+
+    func _my_stream_step(s: _MyStream*, keep: bool): bool:
+        if s[0].done or s[0].conn == null:
+            ret false
+        end
+        c := s[0].conn as _MyConn*
+        r := s[0].res as _MyRes*
+        _my_stream_drop_row(r)
+        mut pkt := _out_new()
+        defer mem.Free(pkt.p)
+        if not _my_read(c, pkt):
+            s[0].failed = true
+            _my_stream_end(s)
+            ret false
+        end
+        q := pkt.p
+        if _rd(q, 0) == 254 and pkt.len < 9:
+            mut status := 0
+            if pkt.len >= 5:
+                status = _rd_le(q, 3, 2) as int
+                c[0].status = status
+            end
+            until (status & _MY_MORE_RESULTS) != 0:
+                status = _my_read_result(c, false, true)
+                if status < 0:
+                    s[0].failed = true
+                    status = 0
+                end
+            end
+            _my_stream_end(s)
+            ret false
+        end
+        if _rd(q, 0) == 255:
+            _my_err_packet(c, q, pkt.len)
+            s[0].failed = true
+            _my_stream_end(s)
+            ret false
+        end
+        if keep:
+            _my_add_row(r, q, pkt.len, r[0].types as i64*, s[0].decs as i64*, true)
+        end
+        ret true
+    end
+
+    func _my_stream_next(stream: void*): bool:
+        ret _my_stream_step(stream as _MyStream*, true)
+    end
+
+    func _my_stream_failed(stream: void*): bool:
+        s := stream as _MyStream*
+        ret s[0].failed
+    end
+
+    func _my_stream_result(stream: void*): void*:
+        s := stream as _MyStream*
+        ret s[0].res
+    end
+
+    func _my_stream_row(stream: void*): void*:
+        s := stream as _MyStream*
+        r := s[0].res as _MyRes*
+        if r[0].nrows == 0:
+            ret null
+        end
+        ret r[0].rows.Get(0) as void*
+    end
+
+    func _my_stream_close(stream: void*):
+        s := stream as _MyStream*
+        mut more := true
+        until more:
+            more = _my_stream_step(s, false)
+        end
+        _my_free_result(s[0].res)
+        mem.Free(s[0].decs)
+        mem.Free(stream)
+    end
+
+    func _my_stream_detach(c: _MyConn*):
+        if c[0].stream == null:
+            ret
+        end
+        s := c[0].stream as _MyStream*
+        s[0].conn = null
+        s[0].done = true
+        s[0].failed = true
+        c[0].stream = null
     end
 
     func _my_init(_conn: void*): void*:
@@ -1246,6 +1476,7 @@ if not SALAM_DB_MOCK:
             _my_send(c, o)
             mem.Free(o.p)
         end
+        _my_stream_detach(c)
         _my_close_socket(c)
         _my_free_result(c[0].pending)
         mem.Free(c[0].rbuf)

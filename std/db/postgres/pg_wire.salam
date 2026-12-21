@@ -53,6 +53,7 @@ if not SALAM_DB_MOCK:
         pub stmt_seq: int = 0
         pub stmt_sql: Vector<str> = Vector {} as Vector<str>
         pub stmt_name: Vector<str> = Vector {} as Vector<str>
+        pub stream: void* = null
     end
 
     struct _PgResult:
@@ -67,6 +68,13 @@ if not SALAM_DB_MOCK:
         pub types: Vector<int> = Vector {} as Vector<int>
         pub values: Vector<str> = Vector {} as Vector<str>
         pub nulls: Vector<bool> = Vector {} as Vector<bool>
+    end
+
+    struct _PgStream:
+        pub conn: void* = null
+        pub cur: void* = null
+        pub done: bool = false
+        pub failed: bool = false
     end
 
     struct _PgOut:
@@ -868,6 +876,24 @@ if not SALAM_DB_MOCK:
         ret 1
     end
 
+    func _pg_detach(c: _PgConn*):
+        if c[0].stream == null:
+            ret
+        end
+        s := c[0].stream as _PgStream*
+        s[0].conn = null
+        s[0].done = true
+        s[0].failed = true
+        c[0].stream = null
+    end
+
+    func _pg_busy(c: _PgConn*): void*:
+        c[0].err = "ERROR:  another command is already in progress: read or close the streaming rows first\n"
+        r := _pq_result_new(_PG_FATAL_ERROR)
+        r[0].err = c[0].err
+        ret r as void*
+    end
+
     func _pq_finish(conn: void*):
         c := conn as _PgConn*
         if c[0].ok:
@@ -877,6 +903,7 @@ if not SALAM_DB_MOCK:
             _pg_send(c, o)
             mem.Free(o.p)
         end
+        _pg_detach(c)
         _pg_close_socket(c)
         _pq_stmt_forget(c)
         c[0].stmt_sql.Free()
@@ -900,6 +927,7 @@ if not SALAM_DB_MOCK:
 
     func _pq_reset(conn: void*):
         c := conn as _PgConn*
+        _pg_detach(c)
         _pg_close_socket(c)
         _pq_stmt_forget(c)
         _pg_open(c)
@@ -930,6 +958,9 @@ if not SALAM_DB_MOCK:
             r[0].err = c[0].err
             ret r as void*
         end
+        if c[0].stream != null:
+            ret _pg_busy(c)
+        end
         c[0].err = ""
         mut o := _out_new()
         defer mem.Free(o.p)
@@ -942,6 +973,39 @@ if not SALAM_DB_MOCK:
             ret r as void*
         end
         ret _pq_collect(c)
+    end
+
+    func _pg_read_description(c: _PgConn*, cur: _PgResult*, body: i64, blen: i64):
+        p := c[0].rbuf
+        n := _rd_i16(p, body)
+        cur[0].nfields = n
+        mut i := body + 2
+        repeat n:
+            l := _cstr_len(p, i, body + blen)
+            cur[0].names.Push(_copy_str(p, i, l))
+            i = i + l + 1
+            cur[0].types.Push(_rd_i32(p, i + 6) as int)
+            i += 18
+        end
+    end
+
+    func _pg_read_row(c: _PgConn*, cur: _PgResult*, body: i64):
+        p := c[0].rbuf
+        n := _rd_i16(p, body)
+        mut i := body + 2
+        repeat n:
+            l := _rd_i32(p, i)
+            i += 4
+            if l < 0:
+                cur[0].values.Push(_copy_str(p, i, 0))
+                cur[0].nulls.Push(true)
+            else:
+                cur[0].values.Push(_copy_str(p, i, l))
+                cur[0].nulls.Push(false)
+                i += l
+            end
+        end
+        cur[0].nrows++
     end
 
     func _pq_collect(c: _PgConn*): void*:
@@ -969,33 +1033,10 @@ if not SALAM_DB_MOCK:
             if kind == 84:
                 _pq_clear(cur as void*)
                 cur = _pq_result_new(PGRES_TUPLES_OK)
-                n := _rd_i16(p, body)
-                cur[0].nfields = n
-                mut i := body + 2
-                repeat n:
-                    l := _cstr_len(p, i, body + blen)
-                    cur[0].names.Push(_copy_str(p, i, l))
-                    i = i + l + 1
-                    cur[0].types.Push(_rd_i32(p, i + 6) as int)
-                    i += 18
-                end
+                _pg_read_description(c, cur, body, blen)
             else  kind == 68:
                 if cur != null:
-                    n := _rd_i16(p, body)
-                    mut i := body + 2
-                    repeat n:
-                        l := _rd_i32(p, i)
-                        i += 4
-                        if l < 0:
-                            cur[0].values.Push(_copy_str(p, i, 0))
-                            cur[0].nulls.Push(true)
-                        else:
-                            cur[0].values.Push(_copy_str(p, i, l))
-                            cur[0].nulls.Push(false)
-                            i += l
-                        end
-                    end
-                    cur[0].nrows++
+                    _pg_read_row(c, cur, body)
                 end
             else  kind == 67:
                 tag := _copy_str(p, body, _cstr_len(p, body, body + blen))
@@ -1071,7 +1112,7 @@ if not SALAM_DB_MOCK:
         else:
             c[0].stmt_limit = limit
         end
-        if c[0].stmt_limit == 0:
+        if c[0].stmt_limit == 0 and c[0].stream == null:
             _pq_stmt_drop(c)
         end
     end
@@ -1110,6 +1151,9 @@ if not SALAM_DB_MOCK:
 
     func _pq_exec_cached(conn: void*, sql: str, values: Vector<str>, nulls: Vector<bool>): void*:
         c := conn as _PgConn*
+        if c[0].ok and c[0].stream != null:
+            ret _pg_busy(c)
+        end
         if c[0].stmt_limit <= 0 or not c[0].ok:
             ret _pq_exec_params(conn, sql, values, nulls)
         end
@@ -1198,22 +1242,8 @@ if not SALAM_DB_MOCK:
         ret _pq_collect(c)
     end
 
-    func _pq_exec_params(conn: void*, sql: str, values: Vector<str>, nulls: Vector<bool>): void*:
-        c := conn as _PgConn*
-        if not c[0].ok:
-            r := _pq_result_new(_PG_FATAL_ERROR)
-            r[0].err = c[0].err
-            ret r as void*
-        end
+    func _pg_unnamed_packet(o &: _PgOut, sql: str, values: Vector<str>, nulls: Vector<bool>):
         n := values.Len()
-        if n > 65535:
-            r := _pq_result_new(_PG_FATAL_ERROR)
-            r[0].err = "ERROR:  too many parameters\n"
-            ret r as void*
-        end
-        c[0].err = ""
-        mut o := _out_new()
-        defer mem.Free(o.p)
         mut at := _out_begin(o, 80)
         _out_cstr(o, "")
         _out_cstr(o, sql)
@@ -1247,12 +1277,169 @@ if not SALAM_DB_MOCK:
         _out_end(o, at)
         at = _out_begin(o, 83)
         _out_end(o, at)
+    end
+
+    func _pq_exec_params(conn: void*, sql: str, values: Vector<str>, nulls: Vector<bool>): void*:
+        c := conn as _PgConn*
+        if not c[0].ok:
+            r := _pq_result_new(_PG_FATAL_ERROR)
+            r[0].err = c[0].err
+            ret r as void*
+        end
+        n := values.Len()
+        if n > 65535:
+            r := _pq_result_new(_PG_FATAL_ERROR)
+            r[0].err = "ERROR:  too many parameters\n"
+            ret r as void*
+        end
+        if c[0].stream != null:
+            ret _pg_busy(c)
+        end
+        c[0].err = ""
+        mut o := _out_new()
+        defer mem.Free(o.p)
+        _pg_unnamed_packet(o, sql, values, nulls)
         if not _pg_send(c, o):
             r := _pq_result_new(_PG_FATAL_ERROR)
             r[0].err = c[0].err
             ret r as void*
         end
         ret _pq_collect(c)
+    end
+
+    func _pq_stream_open(conn: void*, sql: str, values: Vector<str>, nulls: Vector<bool>): void*:
+        c := conn as _PgConn*
+        if not c[0].ok:
+            ret null
+        end
+        if c[0].stream != null:
+            _pq_clear(_pg_busy(c))
+            ret null
+        end
+        if values.Len() > 65535:
+            c[0].err = "ERROR:  too many parameters\n"
+            ret null
+        end
+        c[0].err = ""
+        mut o := _out_new()
+        defer mem.Free(o.p)
+        _pg_unnamed_packet(o, sql, values, nulls)
+        if not _pg_send(c, o):
+            ret null
+        end
+        until true:
+            mut kind := 0
+            mut body := 0 as i64
+            mut blen := 0 as i64
+            if not _pg_next(c, kind, body, blen):
+                ret null
+            end
+            if kind == 84:
+                cur := _pq_result_new(PGRES_TUPLES_OK)
+                _pg_read_description(c, cur, body, blen)
+                s := mem.AllocateZeroed(size(_PgStream) as u64) as _PgStream*
+                s[0] = _PgStream {}
+                s[0].conn = conn
+                s[0].cur = cur as void*
+                c[0].stream = s as void*
+                ret s as void*
+            end
+            if kind == 69:
+                c[0].err = _pg_error_text(c[0].rbuf, body, blen)
+                _pq_clear(_pq_collect(c))
+                ret null
+            end
+            if kind == 110:
+                _pq_clear(_pq_collect(c))
+                ret null
+            end
+            if kind == 90:
+                c[0].tx_status = _rd_u8(c[0].rbuf, body)
+                ret null
+            end
+        end
+    end
+
+    func _pg_stream_drop_row(cur: _PgResult*):
+        each v in cur[0].values:
+            mem.Free(v as void*)
+        end
+        cur[0].values.Clear()
+        cur[0].nulls.Clear()
+        cur[0].nrows = 0
+    end
+
+    func _pg_stream_end(s: _PgStream*):
+        s[0].done = true
+        if s[0].conn == null:
+            ret
+        end
+        c := s[0].conn as _PgConn*
+        c[0].stream = null
+    end
+
+    func _pg_stream_step(s: _PgStream*, keep: bool): bool:
+        if s[0].done or s[0].conn == null:
+            ret false
+        end
+        c := s[0].conn as _PgConn*
+        cur := s[0].cur as _PgResult*
+        _pg_stream_drop_row(cur)
+        until true:
+            mut kind := 0
+            mut body := 0 as i64
+            mut blen := 0 as i64
+            if not _pg_next(c, kind, body, blen):
+                s[0].failed = true
+                _pg_stream_end(s)
+                ret false
+            end
+            if kind == 68:
+                if keep:
+                    _pg_read_row(c, cur, body)
+                end
+                ret true
+            end
+            if kind == 69:
+                s[0].failed = true
+                c[0].err = _pg_error_text(c[0].rbuf, body, blen)
+            end
+            if kind == 90:
+                c[0].tx_status = _rd_u8(c[0].rbuf, body)
+                _pg_stream_end(s)
+                ret false
+            end
+        end
+    end
+
+    func _pq_stream_next(stream: void*): bool:
+        ret _pg_stream_step(stream as _PgStream*, true)
+    end
+
+    func _pq_stream_failed(stream: void*): bool:
+        s := stream as _PgStream*
+        ret s[0].failed
+    end
+
+    func _pq_stream_result(stream: void*): void*:
+        s := stream as _PgStream*
+        ret s[0].cur
+    end
+
+    func _pq_stream_row(stream: void*): int:
+        s := stream as _PgStream*
+        cur := s[0].cur as _PgResult*
+        ret cur[0].nrows > 0 ? 0 : -1
+    end
+
+    func _pq_stream_close(stream: void*):
+        s := stream as _PgStream*
+        mut more := true
+        until more:
+            more = _pg_stream_step(s, false)
+        end
+        _pq_clear(s[0].cur)
+        mem.Free(stream)
     end
 
     func _pq_result_status(res: void*): int:

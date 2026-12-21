@@ -202,7 +202,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
-- 32-bit Windows programs that use `device.midiport`, `device.gamepad` or `device.system` link again. `LoadLibraryA`, `GetMessageTime` and `VirtualFree` were missing from the list of stdcall functions, so the link failed with `undefined symbol: _LoadLibraryA`. Fixes #6318.
+- 32-bit Windows programs that use `device.midiport`, `device.gamepad`, `device.system` or `device.screen` link again. `LoadLibraryA`, `GetMessageTime`, `VirtualFree` and four functions of `device.screen` were missing from the list of stdcall functions, so the link failed with `undefined symbol: _LoadLibraryA`. Fixes #6318.
 - Android apps passed the volume keys to the page, so the volume could not be
   changed, and Ctrl and Alt of a hardware keyboard were read wrongly.
 

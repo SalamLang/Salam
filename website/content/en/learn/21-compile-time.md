@@ -72,7 +72,7 @@ A flag decides which code is compiled. When all you want is a value, such as a p
 
 ## Features in salam.toml {#features}
 
-Typing `-D` flags for every build gets old when one code base serves several sites. A project can write its choices down in the `[features]` table of `salam.toml`:
+Typing `-D` flags for every build gets old when one codebase serves several sites. A project can write its choices down in the `[features]` table of `salam.toml`:
 
 ```
 [features]

@@ -34,10 +34,16 @@ i=0
 while [ "$i" -lt 300 ]; do
     case "$lang" in
     fa)
-        printf 'همگانی بخش برگه%s:\n    شمار := 0\n    پاراگراف:\n        محتوا = "متن %s - " + شمار\n    پایان\n    دکمه:\n        کلیک = (): شمار++ پایان\n        محتوا = "افزودن"\n    پایان\nپایان\n' "$i" "$i" >"site/pages/p$i.salam"
+        {
+            printf 'همگانی بخش برگه%s:\n    شمار := 0\n    پاراگراف:\n        محتوا = "متن %s - " + شمار\n    پایان\n    دکمه:\n' "$i" "$i"
+            printf '        کلیک = (): شمار++ پایان\n        محتوا = "افزودن"\n    پایان\nپایان\n'
+        } >"site/pages/p$i.salam"
         ;;
     *)
-        printf 'pub component P%s:\n    clicks := 0\n    paragraph:\n        content = "text %s - " + clicks\n    end\n    button:\n        click = (): clicks++ end\n        content = "Add"\n    end\nend\n' "$i" "$i" >"site/pages/p$i.salam"
+        {
+            printf 'pub component P%s:\n    clicks := 0\n    paragraph:\n        content = "text %s - " + clicks\n    end\n    button:\n' "$i" "$i"
+            printf '        click = (): clicks++ end\n        content = "Add"\n    end\nend\n'
+        } >"site/pages/p$i.salam"
         ;;
     esac
     i=$((i + 1))

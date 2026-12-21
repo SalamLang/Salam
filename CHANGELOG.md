@@ -163,6 +163,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `--backend=llvm` cross-compiles to triples written without a vendor, such as `x86_64-windows-gnu`, `i686-windows-gnu`, `x86_64-w64-mingw32` or `aarch64-macos`. The built-in LLVM wrote an object in the host format for them, so linking failed. A Windows link with the built-in linker also no longer fails on a package that asks for the `m` library. Fixes #6246.
 - `salam check` of a large file with many `switch` arms that run on into the next one no longer takes time that grows with arms times file size: the quick fix read the whole file again for every arm. Fixes #6211.
 - `salam check` and builds no longer slow down badly in a function with thousands of string locals or `defer` statements: the ownership checks walked the whole body again for every local. Fixes #6151.
 - `api`: the lists of an output struct that a handler returns are also freed when the field name has more than one word, and when the list is inside a struct one level down and the handler returns struct literals. Part of #5873.

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Native windows and pages can ignore a palm while a pen is in use: `window.SetPalmRejection(true, ms)` drops finger events while the pen touches or hovers and for `ms` milliseconds after it.
 - `device.sensor` reads the sensors of Linux laptops and boards (accelerometer, gyroscope, magnetometer, pressure and light from the kernel iio devices), and has `Update()` for terminal programs.
 - `device.system` works in web builds: mains or battery from the Battery Status API, the thermal state from the Compute Pressure API and the screen size, where the browser has them.
 - A new package `net.http.download` (Persian `شبکه.اچ تی تی پی.بارگیری`) saves a large file over HTTP in parts and goes on where it stopped after a lost connection or a restart, using range requests and a check that the file on the server is still the same. Part of #5691.

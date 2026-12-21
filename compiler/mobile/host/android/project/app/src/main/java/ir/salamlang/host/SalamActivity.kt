@@ -271,7 +271,7 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        Host.permResult()
+        Host.permResult(requestCode)
         Files.permission(requestCode, grantResults)
         Speech.permission(requestCode, grantResults)
     }

@@ -117,7 +117,9 @@ static void speech_release(void)
     if (salam_ios_audio_running()) {
         salam_ios_audio_session();
     } else if (!salam_ios_media_built() && speech_say_state != 1 && speech_say_state != 2) {
-        [[AVAudioSession sharedInstance] setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+        AVAudioSession *s = [AVAudioSession sharedInstance];
+        [s setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeDefault options:0 error:nil];
+        [s setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
     } else {
         [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeDefault options:0 error:nil];
     }
@@ -364,6 +366,6 @@ char *salam_host_speech_text(int what)
         }
     }
     const char *raw = out.UTF8String;
-    return strdup(raw != NULL ? raw : "");
+    return raw != NULL && raw[0] != 0 ? strdup(raw) : NULL;
 }
 #endif

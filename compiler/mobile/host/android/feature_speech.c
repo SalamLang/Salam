@@ -113,7 +113,7 @@ char *salam_host_speech_text(int what)
     char *out = NULL;
     JNIEnv *env = salam_jni_env(&attached);
     if (env == NULL) {
-        return strdup("");
+        return NULL;
     }
     jmethodID mid = speech_method(env, "text", "(I)Ljava/lang/String;");
     jstring s = mid != NULL ? (jstring)(*env)->CallStaticObjectMethod(env, speech_cls, mid, (jint)what) : NULL;
@@ -126,7 +126,11 @@ char *salam_host_speech_text(int what)
         (*env)->DeleteLocalRef(env, s);
     }
     salam_jni_done(attached);
-    return out != NULL ? out : strdup("");
+    if (out != NULL && out[0] == 0) {
+        free(out);
+        out = NULL;
+    }
+    return out;
 }
 
 JNIEXPORT void JNICALL Java_ir_salamlang_host_Speech_nativeChanged(JNIEnv *env, jobject self, jint kind)

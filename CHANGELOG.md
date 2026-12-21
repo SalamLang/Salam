@@ -218,6 +218,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- In `salam cli`, the Up key brings back the whole block that was typed at that step (a `func` with its body and `end`), not only its first line. Enter runs the recalled block again; Backspace and typing edit its end.
 - `websocket.Register` kept the room name it was given as the key of the hub, so a name taken from the request (`http.Query`, `http.Param`) was freed memory once the request ended and the room could not be found again. The hub now keeps its own copy of the name. Fixes #6378.
 - `net.http.session` kept the strings it was given, so a value taken from the request (`http.Query`, `http.Form`) was freed memory on the next request. The memory store now keeps its own copies and frees them when a session is replaced, destroyed or expires, and `Load`, `Get` and `Start` hand out copies: `Start` and `StartLazy` free them when the request ends, `session.Free` frees them for sessions from `Get`. A string read with `session.Value` is therefore valid until the request ends (or `session.Free`); keep it longer with `str.Clone`. The SQL and Redis stores no longer leak the decoded values. Fixes #6354.
 - `device.midiport` on Linux closes an open port when its device is pulled out, also when an identical one is back before the next update. Before, the port list looked unchanged, so the old file stayed open and `IsOpen` stayed true. Tested with a fake device folder, not with real hardware. Fixes #6044.

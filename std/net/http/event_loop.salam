@@ -44,6 +44,8 @@ const _EV_PENDING := 5
 
 const _EV_GRACE_MS := 1000
 
+const _EV_HEAD_MS := 20000
+
 const _EV_BATCH := 8
 
 mut _ev_ready := false
@@ -63,6 +65,8 @@ mut _ev_served := 0 as i64
 mut _ev_state := 0 as i64
 
 mut _ev_last := 0 as i64
+
+mut _ev_hstart := 0 as i64
 
 mut _ev_owner := 0 as i64
 
@@ -183,6 +187,7 @@ func _ev_init():
         _ev_served = _ev_table(_EV_MAX)
         _ev_state = _ev_table(_EV_MAX)
         _ev_last = _ev_table(_EV_MAX)
+        _ev_hstart = _ev_table(_EV_MAX)
         _ev_owner = _ev_table(_EV_MAX)
         _ev_dead = _ev_table(_EV_MAX)
         _ev_free = _ev_table(_EV_MAX)
@@ -266,14 +271,27 @@ func _ev_serve(cid: int, scratch: void *, ctl: void *):
             if _ev_park(cid, fd, ctl): ret end
         end
     end
+    tls_conn := _tls_conn(fd) != null
     until more:
-        if not _conn_step(slot, fd, ctx, scratch, pending, pending_len, served):
+        mut parked := false
+        if not _conn_step(slot, fd, ctx, scratch, pending, pending_len, served, not tls_conn, parked):
             more = false
-        else pending_len == 0 and not _io_buffered(fd):
+        else parked:
+            now := sync.NowMs()
             _evs(_ev_served, cid, served as i64)
-            _evs(_ev_plen, cid, 0 as i64)
-            _evs(_ev_last, cid, sync.NowMs())
+            _evs(_ev_plen, cid, pending_len as i64)
+            _evs(_ev_pend, cid, (pending as void *) as i64)
+            _evs(_ev_last, cid, now)
+            if _evg(_ev_hstart, cid) == (0 as i64): _evs(_ev_hstart, cid, now) end
             if _ev_park(cid, fd, ctl): ret end
+        else:
+            _evs(_ev_hstart, cid, 0 as i64)
+            if pending_len == 0 and not _io_buffered(fd):
+                _evs(_ev_served, cid, served as i64)
+                _evs(_ev_plen, cid, 0 as i64)
+                _evs(_ev_last, cid, sync.NowMs())
+                if _ev_park(cid, fd, ctl): ret end
+            end
         end
     end
     _evs(_ev_served, cid, served as i64)
@@ -329,7 +347,14 @@ func _ev_sweeper(_unused: i64):
         sync.Unlock(_ev_mu)
         repeat hi in cid:
             st := atomic_load(_evp(_ev_state, cid))
-            if st == (_EV_IDLE as i64) and idle > (0 as i64) and now - _evg(
+            if st == (_EV_IDLE as i64) and _evg(_ev_hstart, cid) != (0 as i64) and now - _evg(
+                _ev_hstart, cid
+            ) > (_EV_HEAD_MS as i64):
+                if atomic_cas(_evp(_ev_state, cid), _EV_IDLE as i64, _EV_BUSY as i64):
+                    _ev_drop(cid)
+                    atomic_store(_evp(_ev_state, cid), _EV_CLOSED as i64)
+                end
+            else st == (_EV_IDLE as i64) and idle > (0 as i64) and now - _evg(
                 _ev_last, cid
             ) > idle and not _ev_readable(
                 _evg(_ev_fd, cid), probe
@@ -389,6 +414,7 @@ func _ev_adopt(slot: int, fd: i64, ctl: void *): bool:
     _evs(_ev_served, cid, 0 as i64)
     _evs(_ev_owner, cid, slot as i64)
     _evs(_ev_last, cid, sync.NowMs())
+    _evs(_ev_hstart, cid, 0 as i64)
     atomic_store(_evp(_ev_state, cid), _EV_IDLE as i64)
     if _ep_ctl(_ev_epfd, 1, fd, cid, ctl) != 0:
         salam_ctx_free(_evg(_ev_ctx, cid))

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `api`: a call reads a valid W3C `traceparent` header (or, with `request_id` on, starts a new trace), logs the trace id as `trace` in the access log, and `Request.TraceParent()` gives the header to send on a call to another service (same trace, new span id); `Request.TraceId()` gives the id. Part of #5875.
 - `metrics.UpdateProcess()` sets `process_uptime_seconds`, `process_start_time_seconds`, `process_resident_memory_bytes` and `process_threads` (and heap bytes in a memory debug build). The `api.ops` metrics route now keeps its numbers in `net.metrics` (same names and labels as before) and prints the process gauges, so API projects and page servers share one registry and one text writer. Part of #5875.
 - `db.postgres` can keep statements prepared: `SetStatementCache(db, limit)` makes `ExecArgs` and `QueryArgs` reuse a named server statement for each SQL text, up to the limit (off by default; `StatementCacheSize` tells how many are kept). A statement the server lost, or whose result type changed, is prepared again; inside a transaction that call still fails, and the next one outside works. Checked against PostgreSQL 16. Part of #5868.
 - `db.mysql` and `db.postgres` have `ExecArgsTimeout(db, query, args, ms)` and `QueryArgsTimeout`: a time limit for one call, after which the connection's own `SetTimeout` value is back. Checked against PostgreSQL 16 and MariaDB 11.4. Part of #5868 and #5900.

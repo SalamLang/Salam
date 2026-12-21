@@ -203,6 +203,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `tls` refuses a DER length that would overflow its reader and an ECDSA signature with bytes after it, and certificate times are compared and written in UTC instead of local time. Fixes #6360, fixes #6361.
 - `net.webrtc.peer` kept the fingerprint of a `SetRemoteDescription` that failed, so
   a second call could never connect.
 - `net.escl` looped for ever on a truncated or broken scanner answer.

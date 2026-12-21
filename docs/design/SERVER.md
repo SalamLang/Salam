@@ -117,8 +117,12 @@ response  {"ok": true,  "value": {...}}
 ### Plain form posts
 
 A form without JavaScript posts to `POST /_salam/form/<Name>` with
-`Content-Type: application/x-www-form-urlencoded` (`multipart/form-data` answers
-415). The fields become the arguments of the server func of that name, so its
+`Content-Type: application/x-www-form-urlencoded` or `multipart/form-data` (text
+fields only; a part with a filename is skipped; any other type answers 415). A
+form may also post to a literal path: `POST /contact` reaches the server func
+`Contact` when no router route answers the POST (a page at that path keeps answering GET) (one path segment, the name matched
+exactly or, when that finds nothing, without regard to letter case and only if
+one func fits). The fields become the arguments of the server func of that name, so its
 parameters are `str` or `str?`. The answer is a page, as post/redirect/get: a
 returned `str` that is a path on the site becomes a 303 `Location`, no result
 goes back to the `Referer` page (or `/`), and `ssr.FormError(field, message)`
@@ -126,7 +130,7 @@ makes the answer a 422 page that lists the problems. There is no token (a plain
 form cannot fetch one); the guard is stricter on origin instead: a
 `Sec-Fetch-Site` other than `same-origin`, or an `Origin` (else `Referer`) that
 does not match `Host`, answers 403. Requests with none of those headers are not
-browsers and pass. Values are not re-rendered into the page; Back keeps them.
+browsers and pass. When the `Referer` names a page of the site that holds the form (its `action` is the path that was posted), the 422 answer is that page rendered again: each problem follows its field in `<span class="field-error" role="alert">`, a problem for no field of the form is listed before `</form>`, the posted values go back into text inputs, textareas, checkboxes and radios (never password or file), and a field with a problem gets `aria-invalid="true"`. Its scripts are left out: the client would route on the posted path and render over the errors. The page is rendered under the posted path with the path and query of the `Referer`. With no such page the answer is the small list page.
 
 ## Server rendering
 
@@ -214,7 +218,7 @@ Streaming and incremental regeneration are out of the first version.
 
 A route can keep its rendered page for a while (`net/ssr` `SetCache`, `public/_cache`). The file uses the layout of
 `_headers`: a line that starts with `/` or `*` and has no colon opens a rule (`/shop/*`), and the indented lines
-under it are `ttl: seconds` (at most 3600) and `stale: seconds`. A route with no rule, or `ttl: 0`, is never cached;
+under it are `ttl: seconds` (at most 3600), `stale: seconds` and `tags: a, b`. A route with no rule, or `ttl: 0`, is never cached;
 the cache is off when the file has no rule. `salam.toml` has no setting for it yet.
 
 What is stored: the body of a GET answer with status 200. The key is the path, the query string, `Host` and
@@ -227,17 +231,21 @@ therefore never given to another visitor, however the route is configured.
 A cached answer carries a weak `ETag` of its body, `Cache-Control: public, max-age=0, s-maxage=ttl,
 must-revalidate` and `X-Salam-Cache: miss|hit|stale`. `If-None-Match` gets a 304. After the render gate is taken the
 cache is looked at once more, so visitors that queued for the same page render it once. `stale: n` means the old
-page may be sent for `n` more seconds when the render gate stays busy for the whole budget (the answer would be a
-503 otherwise); there is no background refresh yet.
+page is sent at once for `n` more seconds after the ttl (`X-Salam-Cache: stale`) while one background thread renders
+it again (stale while revalidate). One refresh runs at a time, it renders with only `Host` and `Accept-Language` (no
+cookie, no session), and when the new render cannot be stored (not 200, or it read the request) the old page is
+dropped.
 
 The cache keeps at most 512 pages and 32 MiB of text (`SALAM_SSR_CACHE_MB`, `ssr.SetCacheLimit`); the page that
-expires first leaves when a new one does not fit. `ssr.CachePurge(prefix)` and `ssr.CacheClear()` drop pages, so a
+expires first leaves when a new one does not fit. A page gets tags from
+its rule (`tags:`) and from `ssr.CacheTag(name)` called while it renders (at most 64 bytes, no space or comma);
+`ssr.CachePurgeTag(name)` and `POST /_salam/cache/purge?tag=name` drop every page with that tag.
+`ssr.CachePurge(prefix)` and `ssr.CacheClear()` drop pages, so a
 server function can do it after a price changed. `POST /_salam/cache/purge?prefix=/shop/` does the same from outside
 when `SALAM_SSR_PURGE_TOKEN` (16 characters or more) is set and `X-Salam-Purge` has the same text; without that
 variable the route answers 403. Each worker process (`SALAM_SSR_WORKERS`) has its own cache and a purge reaches only
 the process that gets the request. A render that reads state other than the request (a clock, a counter, a row that
-changes) is served as it was for `ttl` seconds: that is what the setting is for. Tags, background revalidation and
-streaming are not done.
+changes) is served as it was for `ttl` seconds: that is what the setting is for. Streaming is not done.
 
 ### Metrics
 

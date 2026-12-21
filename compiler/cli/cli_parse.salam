@@ -2,6 +2,7 @@ package cli
 
 import os
 import io
+import mem
 import str
 
 include pth "../sal_path.salam"
@@ -752,6 +753,49 @@ func features_dir(out: dr.Dr): str:
     ret pm.FindProjectRoot(start)
 end
 
+func check_all_profiles(args: Vector<str>, out: dr.Dr): int:
+    root := features_dir(out)
+    mut names := Vector {} as Vector<str>
+    defer names.Free()
+    pm.ProfileNames(root, names)
+    if names.Len() == 0:
+        io.EPrintln(i18.Tr("salam: --all-profiles: no salam.toml with [profile] tables here"))
+        ret 2
+    end
+    mut failed := 0
+    each name in names:
+        flag := str.Concat("--profile=", name)
+        defer mem.Free(flag as void*)
+        mut b := str.NewBuilder()
+        if SALAM_OS_WINDOWS:
+            str.BufAppend(b, "\"")
+        end
+        repeat args.Len() in i:
+            swap := str.Equals(args.Get(i), "--all-profiles")
+            if i > 0:
+                str.BufAppend(b, " ")
+            end
+            quoted := if swap: co.ShellArg(flag) else: co.ShellArg(args.Get(i)) end
+            str.BufAppend(b, quoted)
+            mem.Free(quoted as void*)
+        end
+        if SALAM_OS_WINDOWS:
+            str.BufAppend(b, "\"")
+        end
+        cmd := str.BufStr(b)
+        defer mem.Free(cmd as void*)
+        str.BufFree(b)
+        io.EPrintln(co.Format1(i18.Tr("salam: checking profile '%s'"), co.ArgStr(name)))
+        if os.Run(cmd) != 0:
+            failed++
+        end
+    end
+    if failed > 0:
+        ret 1
+    end
+    ret 0
+end
+
 func profile_opt_level(level: str): int:
     if str.Equals(level, "s"):
         ret 4
@@ -762,7 +806,29 @@ func profile_opt_level(level: str): int:
     ret co.ByteAt(level, 0) - 48
 end
 
+func add_list_const(out &: dr.Dr, name: str, items: Vector<str>):
+    if items.Len() == 0:
+        ret
+    end
+    mut b := str.NewBuilder()
+    str.BufAppend(b, name)
+    str.BufAppend(b, "=\"")
+    repeat items.Len() in i:
+        if i > 0:
+            str.BufAppend(b, ",")
+        end
+        str.BufAppend(b, items.Get(i))
+    end
+    str.BufAppend(b, "\"")
+    out.consts.Push(str.BufStr(b))
+    str.BufFree(b)
+end
+
 func apply_features(out &: dr.Dr): bool:
+    if out.all_profiles and str.Len(out.profile) > 0:
+        io.EPrintln(i18.Tr("salam: --all-profiles and --profile cannot be used together"))
+        ret false
+    end
     if not features_command(out):
         if out.features_given:
             io.EPrintln(
@@ -833,6 +899,11 @@ func apply_features(out &: dr.Dr): bool:
     each d in defs:
         out.defines.Push(d)
     end
+    mut known := Vector {} as Vector<str>
+    defer known.Free()
+    pm.FeatureNames(root, known)
+    add_list_const(out, "SALAM_FEATURES", defs)
+    add_list_const(out, "SALAM_KNOWN_FEATURES", known)
     ret true
 end
 
@@ -972,6 +1043,8 @@ func parse_option_tail(arg: str, out &: dr.Dr): bool:
     else opt_value(arg, "--profile", val) and out.command != dr.CMD_PROFILE:
         out.features_given = true
         out.profile = val
+    else str.Equals(arg, "--all-profiles") and out.check_only:
+        out.all_profiles = true
     else str.Equals(arg, "--no-default-features"):
         out.features_given = true
         out.no_default_features = true

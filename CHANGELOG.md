@@ -9,6 +9,17 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Added
 
 - A new package `push` (Persian `اعلان گوشی`) sends notifications from a server to Android and iOS apps: Firebase Cloud Messaging (HTTP v1) with a service account, and Apple Push Notification service over HTTP/2 with a `.p8` key. Part of #5665.
+- `device.screen` (`دستگاه.حفاظت تصویر`): keep the app out of screenshots and
+  screen recordings on Android and Windows. (Part of #5671)
+
+- Android TV: the arrows of the remote move the focus in native pages, the
+  middle button presses, and `--tv` (or `tv = true`) adds the TV launcher
+  entry. (Part of #5699)
+
+- `device.printer` (`دستگاه.چاپگر`): list printers and print files through CUPS
+  on Linux, macOS and BSD, open the print window in a web page, and build
+  ESC/POS receipts for thermal printers. (Part of #5672)
+
 - `device.cast` (`دستگاه.پخش`): find DLNA/UPnP TVs and speakers on the local
   network and play, pause, seek and set the volume. (Part of #5694)
 
@@ -181,6 +192,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - After a syntax error inside a function, the compiler no longer piles on the errors that error causes: unused variable and parameter (E059, E062), a missing final `ret` (E071), unreachable or no-effect statements (E070, E110), mixed array elements (E056) and unknown names (E001) are not reported for that function, and unused functions and imports (E066) are not reported while a syntax error is open. Other functions are still checked in full, so a real error elsewhere still shows.
 
 ### Fixed
+
+- Android apps passed the volume keys to the page, so the volume could not be
+  changed, and Ctrl and Alt of a hardware keyboard were read wrongly.
 
 - Web and JavaScript builds: locking a `sync` mutex, `RWMutex` included, works instead of stopping with `ReferenceError: pthread__mutex__init is not defined`, and code that would have to wait, such as a thread pool, now says that it is not supported in the browser build. Part of #5681.
 - `os.dbus`: a signal that arrives while a large message is being sent no longer closes the connection. A handler of an exported method can return values the bus frees after sending (`ReturnOwned`), so it no longer leaks on every call, and `Describe` gives the argument types that `Introspect` lists. Part of #5686.

@@ -239,6 +239,19 @@ the process that gets the request. A render that reads state other than the requ
 changes) is served as it was for `ttl` seconds: that is what the setting is for. Tags, background revalidation and
 streaming are not done.
 
+### Metrics
+
+`SALAM_SSR_METRICS=/metrics` in the environment of the generated server makes it answer that path with the
+numbers of `net.metrics` in the Prometheus text format (`GET`; a path under `/_salam/` is ignored). The server
+counts every request in `ssr_requests_total` (labels `method`, `kind` and `status`) and times it in
+`ssr_request_duration_seconds` (label `kind`). `kind` is `page` for pages, files and 404 answers, `function`
+for `/_salam/fn/<Name>` and `form` for `/_salam/form/<Name>`; a method outside the standard list is written
+as `other`, so a client cannot grow the label set. Server code can register its own counters, gauges and
+histograms with `net.metrics` and they appear in the same answer. `SALAM_SSR_METRICS_TOKEN` makes the path
+need `Authorization: Bearer <token>`; without it the path is open, so keep it off a public listener (block it
+in the reverse proxy). Metrics are off unless the variable is set. Trace context (`traceparent`) is not
+read or sent yet.
+
 ## Generated server
 
 `salam build --platform=web --ssr` compiles the project twice. The first run is the web

@@ -70,6 +70,28 @@ Two details matter. At the top level a flag nobody defined counts as `false`, bu
 
 A flag decides which code is compiled. When all you want is a value, such as a port number or a build label, use `-d` instead: `salam build app.salam -dPORT=9090 -dLABEL=beta` gives the program the constants `PORT` and `LABEL`, as if the file said `const PORT := 9090`. The value is read as a number, or as `true` or `false`, when it looks like one, and as text otherwise; a bare `-dDEBUG` means `true`. The name must be written in capitals, and a constant the file declares itself wins over one given with `-d`.
 
+## Features in salam.toml {#features}
+
+Typing `-D` flags for every build gets old when one code base serves several sites. A project can write its choices down in the `[features]` table of `salam.toml`:
+
+```
+[features]
+default = ["catalog"]
+catalog = []
+commerce = ["catalog"]
+sms = []
+order_sms = ["commerce", "sms"]
+```
+
+A feature is a name with the list of features it needs. `default` is the set that is on when you ask for nothing. `salam build`, `salam run`, `salam check` and `salam test` turn each feature that is on into the flag of the same name, exactly as if you had typed `-Dcatalog`, so the code tests it with a top-level `if catalog:`. Switch the set with options:
+
+- `--features=sms,commerce` adds features to the default set. A feature brings in the ones it needs, so `commerce` also turns `catalog` on.
+- `--no-default-features` starts from nothing instead of `default`.
+
+A name that is not in the table is an error that lists the names the project has, and a feature that needs a name that does not exist is an error too. Feature names are written like any other name, so use `_` and not `-`. The text and the functions in the branch of a feature that is off are not in the program.
+
+A `[profile.NAME]` table keeps a whole set of choices under one name: `features`, `default_features`, `debug`, `optimize` and `backend`. `salam build --profile=NAME` uses it, and an option on the command line still wins.
+
 ## Debug-only checks {#safe}
 
 `SALAM_SAFE` is `true` in every build made without `--release`. That makes it the place for checks you want while developing and do not want to pay for in the program you ship:

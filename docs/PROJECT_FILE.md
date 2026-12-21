@@ -10,17 +10,18 @@ except `--sign`, which also reads the `salam.toml` next to that file.
 
 ## Package and project
 
-| table                        | keys                                                                                                        | read by                                                               |
-| ---------------------------- | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| `[package]`                  | `name`, `version`, `salam` (oldest compiler, such as `">=0.7.0"`), `kind` (`"lib"` builds a shared library) | the package manager and `salam build`; see [PACKAGES.md](PACKAGES.md) |
-| `[lib]`                      | `export_pub`                                                                                                | library builds                                                        |
-| `[project]`                  | `type` (`cli`, `http`, `dsl`), `platforms`, `web` (`static`, `spa`, `ssr`)                                  | `salam build`, `run` and `check`                                      |
-| `[web]`                      | `router` (`history`, `hash`), `base`, `server`, `storage`, `pwa` and its keys                               | page builds of a project folder                                       |
-| `[lint]`                     | `max_elements`, `max_depth`, `max_handler`, `max_props`                                                     | page builds of a project folder                                       |
-| `[design]`                   | `design`                                                                                                    | page builds                                                           |
-| `[format]`                   | `line-width`                                                                                                | `salam format` and editor formatting                                  |
-| `[test]`                     | `dirs`, `exclude`, `backend`, `flags`                                                                       | `salam test` with no path; see [TESTING.md](TESTING.md)               |
-| `[dependencies]`, `[native]` | see [PACKAGES.md](PACKAGES.md)                                                                              | the package manager                                                   |
+| table                          | keys                                                                                                                    | read by                                                               |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `[package]`                    | `name`, `version`, `salam` (oldest compiler, such as `">=0.7.0"`), `kind` (`"lib"` builds a shared library)             | the package manager and `salam build`; see [PACKAGES.md](PACKAGES.md) |
+| `[lib]`                        | `export_pub`                                                                                                            | library builds                                                        |
+| `[project]`                    | `type` (`cli`, `http`, `dsl`), `platforms`, `web` (`static`, `spa`, `ssr`)                                              | `salam build`, `run` and `check`                                      |
+| `[web]`                        | `router` (`history`, `hash`), `base`, `server`, `storage`, `pwa` and its keys                                           | page builds of a project folder                                       |
+| `[lint]`                       | `max_elements`, `max_depth`, `max_handler`, `max_props`                                                                 | page builds of a project folder                                       |
+| `[design]`                     | `design`                                                                                                                | page builds                                                           |
+| `[format]`                     | `line-width`                                                                                                            | `salam format` and editor formatting                                  |
+| `[test]`                       | `dirs`, `exclude`, `backend`, `flags`                                                                                   | `salam test` with no path; see [TESTING.md](TESTING.md)               |
+| `[features]`, `[profile.NAME]` | `default` and one list of required features per feature; `features`, `default_features`, `debug`, `optimize`, `backend` | `salam build`, `run`, `check` and `test`; see below                   |
+| `[dependencies]`, `[native]`   | see [PACKAGES.md](PACKAGES.md)                                                                                          | the package manager                                                   |
 
 ## [project] web and [web]
 
@@ -182,6 +183,68 @@ signature next to each package.
 Take every `[app]` key. `[android]` adds `min_sdk`, `target_sdk`, `abi`, `keystore` and
 `key_alias`; `[ios]` adds `min_ios`, `team`, `profile`, `sign_identity` and `ipa`.
 `[app.mobile]`, `[app.android]` and `[app.ios]` still work. See [MOBILE.md](MOBILE.md).
+
+## [features]: build features
+
+A feature is a name that the code tests with a top-level `if NAME:`. Each feature that is on is passed to the compiler as `-DNAME`, so `-D` keeps working and a feature is nothing more than a written down set of those flags.
+
+```toml
+[features]
+default = ["catalog"]
+catalog = []
+commerce = ["catalog"]
+sms = []
+order_sms = ["commerce", "sms"]
+```
+
+| key       | meaning                                                              |
+| --------- | -------------------------------------------------------------------- |
+| `default` | the features that are on when no option says otherwise               |
+| any other | a feature; its value is the list of features it needs, `[]` for none |
+
+Options of `salam build`, `salam run`, `salam check` and `salam test` (and `serve`, `obj`, `llvm`, `js`, `web`):
+
+| option                  | meaning                                                                         |
+| ----------------------- | ------------------------------------------------------------------------------- |
+| `--features=a,b`        | turn `a` and `b` on in addition to `default`; the features they need come along |
+| `--no-default-features` | start from no feature instead of `default`                                      |
+
+The project file is the `salam.toml` of the folder given on the command line, or of the folder of the file, or the nearest one above it. The rules:
+
+- A feature that needs another one turns it on. A cycle is fine.
+- An unknown name in `--features`, or in a list, is an error that lists the names the project has. So is a value that is not a list of names.
+- `default` is not a feature: `--features=default` is an error.
+- A feature name is spelled like any other name: letters (Persian too), digits and `_`, not starting with a digit. `-` is refused.
+- `--features` with no `[features]` table is an error. A project without the table builds as before.
+- The text and the functions in the branch of an `if` for a feature that is off are not in the program.
+- Other commands refuse `--features` and `--no-default-features`.
+
+### [profile.NAME]: a named set of options
+
+```toml
+[profile.shop-a]
+features = ["commerce", "order_sms"]
+default_features = false
+
+[profile.release-small]
+debug = false
+optimize = "s"
+backend = "c"
+```
+
+`salam build --profile=shop-a` (also `run`, `check`, `test`) reads the table of that name.
+
+| key                | meaning                                                                            |
+| ------------------ | ---------------------------------------------------------------------------------- |
+| `features`         | features to turn on, added to `--features`                                         |
+| `default_features` | `false` starts from no feature instead of `default`, like `--no-default-features`  |
+| `debug`            | `false` builds like `--release` (no `SALAM_SAFE`); `true` changes nothing          |
+| `optimize`         | `0`, `1`, `2`, `3`, `"s"` or `"z"`, the `-O` level of the LLVM and native backends |
+| `backend`          | `auto`, `c`, `llvm` or `native`                                                    |
+
+An option on the command line wins over the profile (`--release`, `-O2`, `--backend=...`; `--features` adds to the profile's list). An unknown profile name or key, or a value of the wrong type, is an error.
+
+Optional dependencies, files that belong to a feature, listing features at runtime and checking every profile are not part of this yet (issue #5876).
 
 ## [serve]: the dev server
 

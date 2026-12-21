@@ -1,0 +1,177 @@
+#!/bin/sh
+# [features] of salam.toml: the default set, --features, --no-default-features,
+# a feature that needs another one, unknown names, and that the text and the
+# functions of a feature that is off are not in the program.
+
+set -u
+
+salam=${1:-}
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+[ -n "$salam" ] || salam="$root/salam"
+case "$salam" in /* | [A-Za-z]:*) ;; *) salam="$root/$salam" ;; esac
+lang=${SALAM_TEST_LANG:-en}
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT INT TERM
+export SALAM_STD="$root/std"
+
+app="$work/app"
+mkdir -p "$app"
+cd "$app" || exit 1
+
+if [ "$lang" = fa ]; then
+    f1='فهرست'
+    f2='فروش'
+    f3='پیامک'
+    f4='سفارش_پیامکی'
+    p1='فروشگاه'
+    p2='سبک'
+    cat >salam.toml <<EOF
+[package]
+name = "feat"
+version = "0.1.0"
+
+[features]
+default = ["$f1"]
+"$f1" = []
+"$f2" = ["$f1"]
+"$f3" = []
+"$f4" = ["$f2", "$f3"]
+
+[profile."$p1"]
+features = ["$f2", "$f3"]
+default_features = false
+
+[profile."$p2"]
+features = ["$f3"]
+debug = false
+optimize = "s"
+backend = "c"
+
+[profile.broken]
+colour = 1
+EOF
+    {
+        echo '// زبان: فارسی'
+        for f in "$f1" "$f2" "$f3" "$f4"; do
+            printf 'اگر %s:\n    تابع یادداشت_%s(): رشته:\n        برگشت "%s روشن"\n    پایان\nوگرنه:\n    تابع یادداشت_%s(): رشته:\n        برگشت "%s خاموش"\n    پایان\nپایان\n\n' "$f" "$f" "$f" "$f" "$f"
+        done
+        printf 'اگر سلام ایمن:\n    تابع حالت(): رشته:\n        برگشت "اشکال‌زدایی"\n    پایان\n'
+        printf 'وگرنه:\n    تابع حالت(): رشته:\n        برگشت "انتشار"\n    پایان\nپایان\n\n'
+        echo 'تابع ریشه:'
+        for f in "$f1" "$f2" "$f3" "$f4"; do
+            printf '    سرچاپ یادداشت_%s()\n' "$f"
+        done
+        echo '    سرچاپ حالت()'
+        echo 'پایان'
+    } >main.salam
+else
+    f1=catalog
+    f2=commerce
+    f3=sms
+    f4=order_sms
+    p1=shop
+    p2=lean
+    cat >salam.toml <<EOF
+[package]
+name = "feat"
+version = "0.1.0"
+
+[features]
+default = ["$f1"]
+$f1 = []
+$f2 = ["$f1"]
+$f3 = []
+$f4 = ["$f2", "$f3"]
+
+[profile.$p1]
+features = ["$f2", "$f3"]
+default_features = false
+
+[profile.$p2]
+features = ["$f3"]
+debug = false
+optimize = "s"
+backend = "c"
+
+[profile.broken]
+colour = 1
+EOF
+    {
+        for f in "$f1" "$f2" "$f3" "$f4"; do
+            printf 'if %s:\n    func note_%s(): str:\n        ret "%s on"\n    end\nelse:\n    func note_%s(): str:\n        ret "%s off"\n    end\nend\n\n' "$f" "$f" "$f" "$f" "$f"
+        done
+        printf 'if SALAM_SAFE:\n    func mode(): str:\n        ret "debug"\n    end\nelse:\n    func mode(): str:\n        ret "release"\n    end\nend\n\n'
+        echo 'func main:'
+        for f in "$f1" "$f2" "$f3" "$f4"; do
+            printf '    println note_%s()\n' "$f"
+        done
+        echo '    println mode()'
+        echo 'end'
+    } >main.salam
+fi
+
+run() {
+    "$salam" "$@" --lang="$lang" --no-color --log-level=error 2>&1 | tr -d '\r'
+}
+
+echo "== default features"
+run run
+echo "== no default features"
+run run --no-default-features
+echo "== one feature on top of the default"
+run run --features="$f3"
+echo "== a feature turns on what it needs"
+run run --no-default-features --features="$f4"
+echo "== several features"
+run run --features="$f2,$f3"
+echo "== check takes the same flags"
+run check main.salam --features="$f4"
+echo "== unknown feature"
+run run --features=bogus
+echo "== default is not a feature"
+run run --features=default
+echo "== flags of other commands"
+run format --features="$f3" main.salam
+
+echo "== a profile is a named set of options"
+run run --profile="$p1"
+run run --profile="$p2"
+run run --profile="$p2" --release
+run run --profile="$p1" --features="$f1"
+echo "== unknown profile and unknown profile key"
+run run --profile=nothere
+run run --profile=broken
+echo "== profile of other commands"
+run format --profile="$p1" main.salam
+
+echo "== text and functions of a feature that is off are not in the program"
+run build --features="$f3" -o on.out >/dev/null
+run build --no-default-features -o off.out >/dev/null
+if LC_ALL=C grep -aqw "$f3 روشن\|$f3 on" on.out && ! LC_ALL=C grep -aqw "$f3 خاموش\|$f3 off" on.out; then
+    echo "on build: ok"
+else
+    echo "on build: wrong"
+fi
+if LC_ALL=C grep -aqw "$f3 خاموش\|$f3 off" off.out && ! LC_ALL=C grep -aqw "$f3 روشن\|$f3 on" off.out; then
+    echo "off build: ok"
+else
+    echo "off build: wrong"
+fi
+
+echo "== a feature that lists an unknown one"
+cat >salam.toml <<EOF
+[features]
+"$f1" = ["nothere"]
+EOF
+run run
+echo "== a name that cannot be tested with if"
+cat >salam.toml <<EOF
+[features]
+"a-b" = []
+EOF
+run run
+echo "== no [features] table"
+printf '[package]\nname = "feat"\n' >salam.toml
+run run --features="$f1"
+run run

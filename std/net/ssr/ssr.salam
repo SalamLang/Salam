@@ -1224,6 +1224,7 @@ func _fallback(c: i64):
         http.Text(c, "not found")
         ret
     end
+    if method == "POST" and _form_literal(c, path): ret end
     if method == "GET" or method == "HEAD":
         _apply_headers(c, path)
         if _serve_static(c): ret end
@@ -1540,17 +1541,108 @@ func _form_args(body: str): str:
     ret out
 end
 
-func _form_content(c: i64): bool:
+func _form_kind(c: i64): int:
     header := http.Header(c, "Content-Type")
     semi := header.Find(";")
     mut n := header.Len()
     if semi >= 0: n = semi end
     part := header.Substr(0, n)
     kind := str.Trim(part)
-    ok := str.EqualFold(kind, "application/x-www-form-urlencoded")
+    mut out := 0
+    if str.EqualFold(kind, "application/x-www-form-urlencoded"):
+        out = 1
+    else str.EqualFold(kind, "multipart/form-data"):
+        out = 2
+    end
     _free(part)
     _free(kind)
-    ret ok
+    ret out
+end
+
+func _form_args_parts(c: i64): str:
+    mut parts := http.Multipart(c)
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, "{")
+    mut seen := HashMap {} as HashMap<str, bool>
+    mut first := true
+    n := parts.items.Len()
+    mut i := 0
+    until i < n:
+        part := parts.items.Get(i)
+        if part.filename.Len() == 0 and part.name.Len() > 0 and not seen.Has(part.name) and mime.PartIndex(parts, part.name) == i:
+            val := mime.PartValue(parts, part.name)
+            if not first: str.BufAppend(sb, ",") end
+            first = false
+            qk := json.Str(part.name)
+            qv := json.Str(val)
+            str.BufAppend(sb, qk)
+            str.BufAppend(sb, ":")
+            str.BufAppend(sb, qv)
+            _free(qk)
+            _free(qv)
+            _free(val)
+            seen.Put(str.Clone(part.name), true)
+        end
+        i++
+    end
+    str.BufAppend(sb, "}")
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    it := seen.Iter()
+    until it.HasNext():
+        _free(it.Key())
+        it.Next()
+    end
+    seen.Free()
+    mime.FreeMultipart(parts)
+    ret out
+end
+
+func _lookup_fold(name: str): i64:
+    exact := _lookup(name)
+    if exact != (0 as i64): ret exact end
+    mut found := 0 as i64
+    mut count := 0
+    sync.Lock(_mu)
+    n := _names.Len()
+    mut i := 0
+    until i < n:
+        if str.EqualFold(_names.Get(i), name):
+            found = _fns.Get(i)
+            count++
+        end
+        i++
+    end
+    sync.Unlock(_mu)
+    if count != 1: ret 0 end
+    ret found
+end
+
+func _form_run(c: i64, fn: i64):
+    kind := _form_kind(c)
+    if kind == 0:
+        _form_page(c, 415, "Unsupported form encoding", "")
+        ret
+    end
+    if http.BodyLen(c) > _max_body:
+        _form_page(c, 413, "The form is too large", "")
+        ret
+    end
+    mut args := ""
+    if kind == 2:
+        args = _form_args_parts(c)
+    else:
+        args = _form_args(http.Body(c))
+    end
+    _form_begin(c)
+    _enter(c, args)
+    callhandler(fn, c)
+    done := _leave()
+    _form_end(c)
+    _free(args)
+    if not done:
+        _form_page(c, 500, "Internal error", "")
+    end
 end
 
 func _form_endpoint(c: i64):
@@ -1566,24 +1658,31 @@ func _form_endpoint(c: i64):
         _form_page(c, 404, "Not found", "")
         ret
     end
-    if not _form_content(c):
-        _form_page(c, 415, "Unsupported form encoding", "")
-        ret
+    _form_run(c, fn)
+end
+
+func _form_literal(c: i64, path: str): bool:
+    n := path.Len()
+    if n < 2 or not str.StartsWith(path, "/"): ret false end
+    mut stop := n
+    if str.EndsWith(path, "/"): stop = n - 1 end
+    raw := path.Substr(1, stop - 1)
+    if raw.Len() == 0 or raw.Find("/") >= 0:
+        _free(raw)
+        ret false
     end
-    if http.BodyLen(c) > _max_body:
-        _form_page(c, 413, "The form is too large", "")
-        ret
+    name := _decode_segment(raw)
+    _free(raw)
+    mut fn := 0 as i64
+    if name.Len() > 0: fn = _lookup_fold(name) end
+    _free(name)
+    if fn == (0 as i64): ret false end
+    if not _form_origin(c):
+        _form_page(c, 403, "Forbidden", "")
+        ret true
     end
-    args := _form_args(http.Body(c))
-    _form_begin(c)
-    _enter(c, args)
-    callhandler(fn, c)
-    done := _leave()
-    _form_end(c)
-    _free(args)
-    if not done:
-        _form_page(c, 500, "Internal error", "")
-    end
+    _form_run(c, fn)
+    ret true
 end
 
 func _mx_method(m: str): str:

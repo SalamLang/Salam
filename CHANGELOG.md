@@ -153,6 +153,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A plain HTML form can now post to a literal path in a page project with `web = "ssr"`: `action = "/contact"` reaches the server func `Contact` instead of a bare 404 (one path segment, exact name first, then a single case-insensitive match; a router route for the POST still wins, and a page at that path keeps answering GET). Forms may also be sent as `multipart/form-data` (text fields; a part with a filename is skipped) instead of answering 415. Part of #5936.
 - Two more places where a local named like an imported package broke its own initializer: on the C backend an array copied from the package (`util := util.table`), and in JavaScript the counter of `repeat util.One() in util`. Follow-up to #6176.
 - A local named like an imported package (`math := math.Sqrt(root)`) no longer breaks the C backend: the call in its own initializer is resolved against the package, not the new local, so the build does not fail with an undefined `_Salam_g_S__3cnull_3e_...` symbol. The same holds for a `const` declaration.
 - The archived books list their contributors: the English intro book includes its existing contributors chapter, and the Persian intro book has a new one whose table of commit counts comes from `books/gen-contributors-fa.sh` (names and counts only, bots left out).

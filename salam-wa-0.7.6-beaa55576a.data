@@ -103359,9 +103359,9 @@ end
 mut v := _rd_le(q, at, w)
 at += w as i64
 if not unsigned and t != 13:
-half := 1 << (w * 8 - 1)
-if v >= (half as i64):
-v -= (half as i64) * 2
+half := (1 as i64) << (w * 8 - 1)
+if v >= half:
+v -= half * (2 as i64)
 end
 end
 ret str.FromInt(v) as void*
@@ -109400,6 +109400,7 @@ package db
 import sync
 const _OPEN_NEW := -2
 const _RETIRED := 2
+const _RESERVE_MAX := 4096
 @en "NO_LEASE"
 @fa "بدون اجاره"
 pub const NO_LEASE := -1
@@ -109553,11 +109554,18 @@ end
 @en "NewPool"
 @fa "استخر جدید"
 pub func NewPool(limit: int): Pool:
-ret Pool {
+mut p := Pool {
 conns = Vector {} as Vector<dyn Connection> taken = Vector {} as Vector<int> last = Vector {} as Vector<i64> openers = Vector {} as Vector<func () dyn Connection> limit = limit
 lock = sync.NewMutex()
 ready = sync.NewCondVar()
 }
+if limit > 0:
+most := limit < _RESERVE_MAX ? limit : _RESERVE_MAX
+p.conns.Reserve(most)
+p.taken.Reserve(most)
+p.last.Reserve(most)
+end
+ret p
 end
 @en "Add"
 @fa "افزودن"
@@ -409106,6 +409114,13 @@ destination = "meta"
 value_type = "string"
 elements = ["page"]
 }
+@en "og_updated_time" "og updated time"
+@fa "زمان به روزرسانی اوپن گراف"
+pub const og_updated_time := LayoutAttribute {
+destination = "meta"
+value_type = "string"
+elements = ["page"]
+}
 @en "og_locale" "og locale"
 @fa "زبان اوپن گراف"
 pub const og_locale := LayoutAttribute {
@@ -444955,6 +444970,51 @@ end
 _file = salam_open(_file_path, "ab")
 _bytes_since_rotate = 0 as i64
 end
+func _byte(s: str, i: int): int:
+p := (s as void*) as i8*
+ret (p[i] as int) & 255
+end
+func _has_control(s: str): bool:
+repeat s.Len() in i:
+ch := _byte(s, i)
+if ch < 32 or ch == 127: ret true end
+end
+ret false
+end
+func _escape(s: str, quoted: bool): str:
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+repeat s.Len() in i:
+ch := _byte(s, i)
+if quoted and (ch == 34 or ch == 92):
+str.BufAppendChar(b, 92)
+str.BufAppendChar(b, ch)
+else ch == 10:
+str.BufAppend(b, `\n`)
+else ch == 13:
+str.BufAppend(b, `\r`)
+else ch == 9:
+str.BufAppend(b, `\t`)
+else ch < 32 or ch == 127:
+str.BufAppend(b, `\x`)
+str.BufAppendChar(b, _hex_digit(ch / 16))
+str.BufAppendChar(b, _hex_digit(ch % 16))
+else:
+str.BufAppendChar(b, ch)
+end
+end
+ret str.BufStr(b)
+end
+func _hex_digit(v: int): int:
+if v < 10: ret 48 + v end
+ret 87 + v
+end
+func _one_line(s: str): str:
+if not _has_control(s): ret s end
+out := _escape(s, false)
+mem.Free(s as void*)
+ret out
+end
 func _text_line(l: int, msg: str, keys: Vector<str>, vals: Vector<str>): str:
 mut b := str.NewBuilder()
 defer str.BufFree(b)
@@ -445301,11 +445361,13 @@ end
 @en "Field"
 @fa "فیلد"
 pub func Field(key: str, val: str): str:
-if str.Contains(val, " ") or str.Contains(val, `"`):
-escaped := str.Replace(val, `"`, `\"`)
-ret key + `="` + escaped + `"`
+if str.Contains(val, " ") or str.Contains(val, `"`) or _has_control(val):
+escaped := _escape(val, true)
+out := key + `="` + escaped + `"`
+mem.Free(escaped as void*)
+ret _one_line(out)
 end
-ret key + "=" + val
+ret _one_line(key + "=" + val)
 end
 @en "FieldInt"
 @fa "فیلد عدد"
@@ -455191,9 +455253,21 @@ _mx_err = metrics.NewCounter("api_errors_total", "Calls answered with a status o
 _mx_dur = metrics.NewHistogram("api_request_duration_seconds", "Time from the start of a call to its answer.")
 _mx_ready = true
 end
+func _metric_method(m: str): str:
+ret match m:
+"GET": "GET" end
+"HEAD": "HEAD" end
+"POST": "POST" end
+"PUT": "PUT" end
+"DELETE": "DELETE" end
+"PATCH": "PATCH" end
+"OPTIONS": "OPTIONS" end
+else: "other" end
+end
+end
 func _metric_add(method: str, pattern: str, status: int, ms: i64):
 _metrics_init()
-m := metrics.Label("method", method)
+m := metrics.Label("method", _metric_method(method))
 defer mem.Free(m as void*)
 mut route := "unmatched"
 if pattern.Len() > 0: route = pattern end
@@ -468183,6 +468257,12 @@ mut _worker := false
 mut _srv_count := 0
 mut _srv_free := Vector {} as Vector<int>
 mut _srv_mu := sync.NewMutex()
+struct _BodyRead:
+pub need: int = 0
+pub cap: int = 0
+pub from: int = 0
+pub since: i64 = 0
+end
 struct _KV:
 pub k: str = ""
 pub v: str = ""
@@ -469124,7 +469204,9 @@ mut first := have
 if first > cl: first = cl end
 mut ok := true
 if first > 0:
-ok = fwrite(((buf as void *) as i64 + head_len) as void *, 1 as u64, first as u64, f) == (first as u64)
+ok = fwrite(
+((buf as void *) as i64 + head_len) as void *, 1 as u64, first as u64, f
+) == (first as u64)
 end
 mut written := first
 t0 := sync.NowMs()
@@ -469161,6 +469243,59 @@ req_len = head_len
 spool = path
 ret head
 end
+func _read_body(
+fd: i64,
+scratch: void *,
+pending &: str,
+pending_len &: int,
+req_len &: int,
+owned &: bool,
+oversize &: int,
+nonblock: bool,
+parked &: bool,
+body &: _BodyRead
+): str:
+need := body.need
+mut full := pending as void *
+mut blen := pending_len
+pending = ""
+pending_len = 0
+until blen < need:
+if nonblock and not _ev_readable(fd, scratch) and _ev_room(body.cap):
+(full as i8 *)[blen] = 0 as i8
+pending = full as str
+pending_len = blen
+parked = true
+ret ""
+end
+if _slow_reader(body.since, blen - body.from):
+mem.Free(full)
+body.need = 0
+oversize = 408
+ret ""
+end
+if blen >= body.cap:
+mut cap := need
+if nonblock and blen < need / 2:
+cap = blen * 2
+if cap < _RD_CHUNK: cap = _RD_CHUNK end
+if cap > need: cap = need end
+end
+full = mem.Reallocate(full, (cap + 1) as u64)
+body.cap = cap
+end
+mut want := body.cap - blen
+if want > _RD_CHUNK: want = _RD_CHUNK end
+got := _io_recv(fd, (full as i64 + blen) as void *, want)
+if got <= 0: break end
+blen += got
+end
+(full as i8 *)[blen] = 0 as i8
+body.need = 0
+owned = true
+req_len = blen
+ret full as str
+end
 func _read_request(
 fd: i64,
 scratch: void *,
@@ -469171,11 +469306,17 @@ owned &: bool,
 oversize &: int,
 spool &: str,
 nonblock: bool,
-parked &: bool
+parked &: bool,
+body &: _BodyRead
 ): str:
 owned = false
 req_len = 0
 parked = false
+if body.need > 0:
+ret _read_body(
+fd, scratch, pending, pending_len, req_len, owned, oversize, nonblock, parked, body
+)
+end
 if pending_len == 0:
 got := _io_recv(fd, scratch, _RD_CHUNK)
 if got <= 0: ret "" end
@@ -469296,28 +469437,16 @@ end
 need = head_len + (cl as int)
 if blen < need:
 _send_continue(fd, buf, head_len)
-full := mem.Allocate((need + 1) as u64)
-mem.Copy(full, buf as void *, blen as u64)
-mem.Free(buf as void *)
-body_from := blen
-tb := sync.NowMs()
-until blen < need:
-if _slow_reader(tb, blen - body_from):
-mem.Free(full)
-oversize = 408
-ret ""
+body.need = need
+body.cap = blen
+body.from = blen
+body.since = sync.NowMs()
+pending = buf
+pending_len = blen
+ret _read_body(
+fd, scratch, pending, pending_len, req_len, owned, oversize, nonblock, parked, body
+)
 end
-mut want := need - blen
-if want > _RD_CHUNK: want = _RD_CHUNK end
-got := _io_recv(fd, (full as i64 + blen) as void *, want)
-if got <= 0: break end
-blen += got
-end
-fp := full as i8 *
-fp[blen] = 0 as i8
-buf = full as str
-end
-if blen < need: need = blen end
 end
 owned = true
 req_len = need
@@ -469639,9 +469768,14 @@ end
 if _rc(ctx).bad_version != 0:
 if fd >= 0:
 if _rc(ctx).bad_version == 505:
-_net_send_all(fd, "HTTP/1.1 505 HTTP Version Not Supported\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+_net_send_all(
+fd,
+"HTTP/1.1 505 HTTP Version Not Supported\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+)
 else:
-_net_send_all(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+_net_send_all(
+fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+)
 end
 end
 keep = false
@@ -469761,14 +469895,15 @@ pending &: str,
 pending_len &: int,
 served &: int,
 nonblock: bool,
-parked &: bool
+parked &: bool,
+body &: _BodyRead
 ): bool:
 mut owned := false
 mut oversize := 0
 mut req_len := 0
 mut spool := ""
 req := _read_request(
-fd, scratch, pending, pending_len, req_len, owned, oversize, spool, nonblock, parked
+fd, scratch, pending, pending_len, req_len, owned, oversize, spool, nonblock, parked, body
 )
 if parked: ret true end
 if oversize == 431:
@@ -469779,11 +469914,15 @@ fd,
 ret false
 end
 if oversize == 408:
-_net_send_all(fd, "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+_net_send_all(
+fd, "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+)
 ret false
 end
 if oversize == 400:
-_net_send_all(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+_net_send_all(
+fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+)
 ret false
 end
 if oversize != 0:
@@ -469820,7 +469959,8 @@ mut pending := ""
 mut pending_len := 0
 mut served := 0
 mut parked := false
-until _conn_step(slot, fd, ctx, scratch, pending, pending_len, served, false, parked):
+mut body := _BodyRead {}
+until _conn_step(slot, fd, ctx, scratch, pending, pending_len, served, false, parked, body):
 continue
 end
 if pending_len > 0: mem.Free(pending as void *) end
@@ -470485,6 +470625,7 @@ const _EV_PENDING := 5
 const _EV_GRACE_MS := 1000
 const _EV_HEAD_MS := 20000
 const _EV_BATCH := 8
+const _EV_PARK_BYTES := 268435456 as i64
 mut _ev_ready := false
 mut _ev_mu := sync.NewMutex()
 mut _ev_fd := 0 as i64
@@ -470495,6 +470636,12 @@ mut _ev_served := 0 as i64
 mut _ev_state := 0 as i64
 mut _ev_last := 0 as i64
 mut _ev_hstart := 0 as i64
+mut _ev_bneed := 0 as i64
+mut _ev_bcap := 0 as i64
+mut _ev_bfrom := 0 as i64
+mut _ev_bsince := 0 as i64
+mut _ev_held := 0 as i64
+mut _ev_total := 0 as i64
 mut _ev_owner := 0 as i64
 mut _ev_dead := 0 as i64
 mut _ev_free := 0 as i64
@@ -470534,6 +470681,12 @@ pf[0] = fd as i32
 pf[1] = 1 as i32
 ret poll(buf, 1 as usize, 0) > 0
 end
+func _ev_writable(fd: i64, buf: void *): bool:
+pf := buf as i32 *
+pf[0] = fd as i32
+pf[1] = 4 as i32
+ret poll(buf, 1 as usize, 0) > 0
+end
 func _ev_cpus(): int:
 mut n := 0
 if SALAM_OS_ANDROID:
@@ -470559,6 +470712,9 @@ if epfd < 0 or buf == null or max < 0: ret timeout end
 ret -1
 end
 func _ev_readable(fd: i64, buf: void *): bool:
+ret fd >= (0 as i64) and buf != null
+end
+func _ev_writable(fd: i64, buf: void *): bool:
 ret fd >= (0 as i64) and buf != null
 end
 func _ev_cpus(): int: ret 2 end
@@ -470587,6 +470743,12 @@ _ev_served = _ev_table(_EV_MAX)
 _ev_state = _ev_table(_EV_MAX)
 _ev_last = _ev_table(_EV_MAX)
 _ev_hstart = _ev_table(_EV_MAX)
+_ev_bneed = _ev_table(_EV_MAX)
+_ev_bcap = _ev_table(_EV_MAX)
+_ev_bfrom = _ev_table(_EV_MAX)
+_ev_bsince = _ev_table(_EV_MAX)
+_ev_held = _ev_table(_EV_MAX)
+_ev_total = _ev_table(1)
 _ev_owner = _ev_table(_EV_MAX)
 _ev_dead = _ev_table(_EV_MAX)
 _ev_free = _ev_table(_EV_MAX)
@@ -470618,7 +470780,31 @@ _ev_ftop++
 end
 sync.Unlock(_ev_mu)
 end
+func _ev_room(n: int): bool:
+ret atomic_load(_evp(_ev_total, 0)) + (n as i64) <= _EV_PARK_BYTES
+end
+func _ev_hold(cid: int, n: int):
+_t := atomic_add(_evp(_ev_total, 0), (n as i64) - _evg(_ev_held, cid))
+_evs(_ev_held, cid, n as i64)
+end
+func _ev_keep_body(cid: int, body &: _BodyRead):
+_evs(_ev_bneed, cid, body.need as i64)
+_evs(_ev_bcap, cid, body.cap as i64)
+_evs(_ev_bfrom, cid, body.from as i64)
+_evs(_ev_bsince, cid, body.since)
+mut held := 0
+if body.need > 0: held = body.cap end
+_ev_hold(cid, held)
+end
+func _ev_body_late(cid: int, now: i64, idle: i64): bool:
+if _evg(_ev_bneed, cid) == (0 as i64): ret false end
+got := _evg(_ev_plen, cid) - _evg(_ev_bfrom, cid)
+if _slow_reader(_evg(_ev_bsince, cid), got as int): ret true end
+ret idle > (0 as i64) and now - _evg(_ev_last, cid) > idle
+end
 func _ev_drop(cid: int):
+_ev_hold(cid, 0)
+_evs(_ev_bneed, cid, 0 as i64)
 plen := _evg(_ev_plen, cid)
 if plen > (0 as i64): mem.Free(_evg(_ev_pend, cid) as void *) end
 _evs(_ev_plen, cid, 0 as i64)
@@ -470655,6 +470841,12 @@ mut pending_len := _evg(_ev_plen, cid) as int
 mut pending := ""
 if pending_len > 0: pending = (_evg(_ev_pend, cid) as void *) as str end
 mut served := _evg(_ev_served, cid) as int
+mut body := _BodyRead {
+need = _evg(_ev_bneed, cid) as int,
+cap = _evg(_ev_bcap, cid) as int,
+from = _evg(_ev_bfrom, cid) as int,
+since = _evg(_ev_bsince, cid)
+}
 mut more := true
 if _tls_tab != (0 as i64) and _srv_is_tls.Get(slot) and _tls_conn(fd) == null:
 if not _tls_begin(slot, fd):
@@ -470667,7 +470859,9 @@ end
 tls_conn := _tls_conn(fd) != null
 until more:
 mut parked := false
-if not _conn_step(slot, fd, ctx, scratch, pending, pending_len, served, not tls_conn, parked):
+if not _conn_step(
+slot, fd, ctx, scratch, pending, pending_len, served, not tls_conn, parked, body
+):
 more = false
 else parked:
 now := sync.NowMs()
@@ -470675,13 +470869,19 @@ _evs(_ev_served, cid, served as i64)
 _evs(_ev_plen, cid, pending_len as i64)
 _evs(_ev_pend, cid, (pending as void *) as i64)
 _evs(_ev_last, cid, now)
-if _evg(_ev_hstart, cid) == (0 as i64): _evs(_ev_hstart, cid, now) end
+_ev_keep_body(cid, body)
+if body.need > 0:
+_evs(_ev_hstart, cid, 0 as i64)
+else _evg(_ev_hstart, cid) == (0 as i64):
+_evs(_ev_hstart, cid, now)
+end
 if _ev_park(cid, fd, ctl): ret end
 else:
 _evs(_ev_hstart, cid, 0 as i64)
 if pending_len == 0 and not _io_buffered(fd):
 _evs(_ev_served, cid, served as i64)
 _evs(_ev_plen, cid, 0 as i64)
+_ev_keep_body(cid, body)
 _evs(_ev_last, cid, sync.NowMs())
 if _ev_park(cid, fd, ctl): ret end
 end
@@ -470745,6 +470945,19 @@ if atomic_cas(_evp(_ev_state, cid), _EV_IDLE as i64, _EV_BUSY as i64):
 _ev_drop(cid)
 atomic_store(_evp(_ev_state, cid), _EV_CLOSED as i64)
 end
+else st == (_EV_IDLE as i64) and _ev_body_late(cid, now, idle) and not _ev_readable(
+_evg(_ev_fd, cid), probe
+):
+if atomic_cas(_evp(_ev_state, cid), _EV_IDLE as i64, _EV_BUSY as i64):
+if _ev_writable(_evg(_ev_fd, cid), probe):
+_net_send_all(
+_evg(_ev_fd, cid),
+"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+)
+end
+_ev_drop(cid)
+atomic_store(_evp(_ev_state, cid), _EV_CLOSED as i64)
+end
 else st == (_EV_IDLE as i64) and idle > (0 as i64) and now - _evg(
 _ev_last, cid
 ) > idle and not _ev_readable(
@@ -470803,6 +471016,7 @@ _evs(_ev_served, cid, 0 as i64)
 _evs(_ev_owner, cid, slot as i64)
 _evs(_ev_last, cid, sync.NowMs())
 _evs(_ev_hstart, cid, 0 as i64)
+_evs(_ev_bneed, cid, 0 as i64)
 atomic_store(_evp(_ev_state, cid), _EV_IDLE as i64)
 if _ep_ctl(_ev_epfd, 1, fd, cid, ctl) != 0:
 salam_ctx_free(_evg(_ev_ctx, cid))
@@ -473996,7 +474210,7 @@ sync.Lock(this.lock)
 mut s := _redis_load(this.client, this.prefix, id)
 if s.id != "":
 s.last_seen = now
-_redis_save(this.client, this.prefix, s)
+_redis_refresh(this.client, this.prefix, s)
 end
 s.data.items.Free()
 sync.Unlock(this.lock)
@@ -474047,10 +474261,26 @@ end
 parts.FreeAll()
 ret s
 end
-func _redis_save(c: redis.Client, prefix: str, s: Session):
-raw := conv.FormatInt(s.created_at) + "|" + conv.FormatInt(s.last_seen) + "|" + conv.FormatInt(
+func _redis_raw(s: Session): str:
+ret conv.FormatInt(s.created_at) + "|" + conv.FormatInt(s.last_seen) + "|" + conv.FormatInt(
 s.max_age as i64
 ) + "|" + _encode_items(s.data.items)
+end
+func _redis_refresh(c: redis.Client, prefix: str, s: Session):
+mut args := Vector {} as Vector<str>
+args.Push("SET")
+args.Push(prefix + s.id)
+args.Push(_redis_raw(s))
+if s.max_age > 0:
+args.Push("EX")
+args.Push(conv.FormatInt(s.max_age as i64))
+end
+args.Push("XX")
+redis.FreeReply(redis.Command(c, args))
+args.Free()
+end
+func _redis_save(c: redis.Client, prefix: str, s: Session):
+raw := _redis_raw(s)
 if s.max_age > 0:
 redis.SetEx(c, prefix + s.id, raw, s.max_age)
 else:
@@ -474296,10 +474526,21 @@ end
 pub func Save(s: Session): _active().Save(s) end
 @en "Destroy"
 @fa "نابودسازی"
-pub func Destroy(id: str): _active().Delete(id) end
+pub func Destroy(id: str):
+st := _active()
+sync.Lock(_rmw)
+st.Delete(id)
+sync.Unlock(_rmw)
+end
 @en "DestroyByValue"
 @fa "نابودسازی با مقدار"
-pub func DestroyByValue(key: str, value: str): int: ret _active().DeleteByValue(key, value) end
+pub func DestroyByValue(key: str, value: str): int:
+st := _active()
+sync.Lock(_rmw)
+n := st.DeleteByValue(key, value)
+sync.Unlock(_rmw)
+ret n
+end
 @en "StoreValue"
 @fa "ذخیره مقدار"
 pub func StoreValue(id: str, key: str, value: str): bool:
@@ -502891,6 +503132,7 @@ mut _form_err := Vector {} as Vector<str>
 mut _form_st := Vector {} as Vector<int>
 mut _form_fe := Vector {} as Vector<str>
 mut _form_vals := Vector {} as Vector<str>
+mut _form_parts := Vector {} as Vector<i64>
 mut _vw_h := Vector {} as Vector<i64>
 mut _vw_path := Vector {} as Vector<str>
 mut _vw_query := Vector {} as Vector<str>
@@ -502939,6 +503181,8 @@ mut _pc_cap_h := Vector {} as Vector<i64>
 mut _pc_cap_body := Vector {} as Vector<str>
 mut _pc_cap_bad := Vector {} as Vector<bool>
 mut _pc_cap_tags := Vector {} as Vector<str>
+mut _pc_cap_key := Vector {} as Vector<str>
+mut _pc_cap_gone := Vector {} as Vector<str>
 mut _pc_bg_busy := false
 mut _pc_bg_thread := thread.Thread {}
 mut _pc_bg_path := ""
@@ -502951,6 +503195,57 @@ mut _mx_on := false
 mut _access_log := false
 mut _mx_req := metrics.NewCounter("ssr_requests_total", "Requests answered, by method, kind and status.")
 mut _mx_time := metrics.NewHistogram("ssr_request_duration_seconds", "Time from the start of a request to its answer.")
+@en "FormUpload"
+@fa "بارگذاری فرم"
+pub struct FormUpload:
+@en "field"
+@fa "نام ورودی"
+pub field: str = ""
+@en "filename"
+@fa "نام پرونده"
+pub filename: str = ""
+@en "content_type"
+@fa "نوع محتوا"
+pub content_type: str = ""
+@en "size"
+@fa "اندازه"
+pub size: int = 0
+@en "Found"
+@fa "رسیده است"
+pub func Found(): bool: ret this.filename.Len() > 0 end
+@en "Text"
+@fa "متن"
+pub func Text(): str:
+parts := _form_held()
+at := _part_at(parts, this.field)
+if at < 0: ret str.Clone("") end
+box := (parts as void*) as mime.MultipartParts*
+part := box[0].items.Get(at)
+if part.path.Len() > 0: ret os.ReadFile(part.path) end
+n := part.body.len
+out := mem.Allocate((n + 1) as u64)
+if n > 0: mem.Copy(out, part.body.data, n as u64) end
+(out as u8*)[n] = 0 as u8
+ret out as str
+end
+@en "Save"
+@fa "ذخیره"
+pub func Save(path: str): bool:
+parts := _form_held()
+at := _part_at(parts, this.field)
+if at < 0: ret false end
+box := (parts as void*) as mime.MultipartParts*
+part := box[0].items.Get(at)
+if part.path.Len() > 0: ret os.Copy(part.path, path) == 0 end
+mut sink := compress.SinkOpen(path, part.body.len as i64)
+mut ok := not sink.failed
+if ok and part.body.len > 0:
+ok = compress.SinkWrite(sink, part.body.data, part.body.len)
+end
+closed := compress.SinkClose(sink)
+ret ok and closed
+end
+end
 @en "RequestInfo"
 @fa "اطلاعات‌درخواست"
 pub struct RequestInfo:
@@ -503899,12 +504194,14 @@ _free(body)
 _free(etag)
 ret true
 end
-func _pc_begin(c: i64):
+func _pc_begin(c: i64, key: str):
 sync.Lock(_pc_mu)
 _pc_cap_h.Push(c)
 _pc_cap_body.Push("")
 _pc_cap_bad.Push(false)
 _pc_cap_tags.Push("")
+_pc_cap_key.Push(str.Clone(key))
+_pc_cap_gone.Push(str.Clone(","))
 sync.Unlock(_pc_mu)
 end
 func _pc_taint():
@@ -503936,9 +504233,70 @@ i++
 end
 sync.Unlock(_pc_mu)
 end
-func _pc_store(key: str, body: str, etag: str, ttl: int, stale: int, tags: str):
+func _pc_spoil(prefix: str):
+mut i := 0
+until i < _pc_cap_h.Len():
+if str.StartsWith(_pc_cap_key.Get(i), prefix): _pc_cap_bad.Set(i, true) end
+i++
+end
+end
+func _pc_spoil_tag(tag: str):
+if not _pc_tag_ok(tag): ret end
+mut i := 0
+until i < _pc_cap_h.Len():
+old := _pc_cap_gone.Get(i)
+if not _pc_has_tag(old, tag):
+_pc_cap_gone.Set(i, _cat3(old, tag, ","))
+_free(old)
+end
+i++
+end
+end
+func _pc_any_tag(tags: str, gone: str): bool:
+mut parts := gone.Split(",")
+mut found := false
+mut i := 0
+until i < parts.Len():
+one := parts.Get(i)
+if one.Len() > 0 and _pc_has_tag(tags, one): found = true end
+i++
+end
+_free_all(parts)
+ret found
+end
+func _pc_end(c: i64): bool:
+mut stale := false
+mut i := 0
+until i < _pc_cap_h.Len():
+if _pc_cap_h.Get(i) == c:
+if _pc_cap_bad.Get(i): stale = true end
+_free(_pc_cap_key.Get(i))
+_free(_pc_cap_gone.Get(i))
+_r1 := _pc_cap_h.RemoveAt(i)
+_r2 := _pc_cap_body.RemoveAt(i)
+_r3 := _pc_cap_bad.RemoveAt(i)
+_r4 := _pc_cap_tags.RemoveAt(i)
+_r5 := _pc_cap_key.RemoveAt(i)
+_r6 := _pc_cap_gone.RemoveAt(i)
+else:
+i++
+end
+end
+ret stale
+end
+func _pc_store(c: i64, key: str, body: str, etag: str, ttl: int, stale: int, tags: str): bool:
 now := sync.NowMs()
 sync.Lock(_pc_mu)
+mut purged := false
+mut k := 0
+until k < _pc_cap_h.Len():
+if _pc_cap_h.Get(k) == c and _pc_any_tag(tags, _pc_cap_gone.Get(k)): purged = true end
+k++
+end
+if _pc_end(c) or purged:
+sync.Unlock(_pc_mu)
+ret false
+end
 i := _pc_find(key)
 if i >= 0: _pc_drop(i) end
 until _pc_key.Len() > 0 and (_pc_key.Len() >= _CACHE_MAX_ENTRIES or _pc_bytes + body.Len() > _pc_limit):
@@ -503955,6 +504313,7 @@ _pc_ttls.Push(ttl)
 _pc_bytes += body.Len()
 end
 sync.Unlock(_pc_mu)
+ret true
 end
 func _pc_finish(c: i64, key: str, rule: int, done: bool):
 sync.Lock(_pc_mu)
@@ -503967,22 +504326,16 @@ if _pc_cap_h.Get(i) == c:
 body = _pc_cap_body.Get(i)
 bad = _pc_cap_bad.Get(i)
 ctags = _pc_cap_tags.Get(i)
-_r1 := _pc_cap_h.RemoveAt(i)
-_r2 := _pc_cap_body.RemoveAt(i)
-_r3 := _pc_cap_bad.RemoveAt(i)
-_r4 := _pc_cap_tags.RemoveAt(i)
-else:
-i++
 end
+i++
 end
 sync.Unlock(_pc_mu)
 ok := done and not bad and body.Len() > 0 and http.Status(c) == 200 and http.ResponseHeader(c, "Set-Cookie").Len() == 0 and http.ResponseHeader(c, "Location").Len() == 0
-if body.Len() > 0 and not ok:
-_free(body)
-if ctags.Len() > 0: _free(ctags) end
-ret
-end
 if not ok:
+sync.Lock(_pc_mu)
+_gone := _pc_end(c)
+sync.Unlock(_pc_mu)
+if body.Len() > 0: _free(body) end
 if ctags.Len() > 0: _free(ctags) end
 ret
 end
@@ -503991,8 +504344,9 @@ if ttl > _CACHE_MAX_TTL: ttl = _CACHE_MAX_TTL end
 sum := crypto.HmacSha256Hex("salam-page-cache", body)
 etag := _cat3("W/\"", sum.Substr(0, 32), "\"")
 tags := _pc_join_tags(_pc_rtags.Get(rule), ctags)
-_pc_store(key, body, etag, ttl, _pc_stale.Get(rule), tags)
+if _pc_store(c, key, body, etag, ttl, _pc_stale.Get(rule), tags):
 _pc_send(c, 200, body, etag, ttl, "miss")
+end
 _free(tags)
 if ctags.Len() > 0: _free(ctags) end
 _free(sum)
@@ -504021,7 +504375,7 @@ h := http.NewLocal("GET", target, "")
 if _pc_bg_query.Len() > 0: _free(target) end
 http.LocalHeader(h, "Host", _pc_bg_host)
 http.LocalHeader(h, "Accept-Language", _pc_bg_lang)
-_pc_begin(h)
+_pc_begin(h, _pc_bg_key)
 _enter(h, "{}")
 callhandler(_render_fn, h)
 done := _leave()
@@ -504134,7 +504488,7 @@ _gz_hit2 := http.GzipBody(c, _gzip_min)
 end
 ret
 end
-if crule >= 0: _pc_begin(c) end
+if crule >= 0: _pc_begin(c, ckey) end
 _enter(c, "{}")
 callhandler(_render_fn, c)
 done := _leave()
@@ -504198,8 +504552,9 @@ live := i >= 0 and _form_st.Get(i) == 0
 sync.Unlock(_mu)
 ret live
 end
-func _form_begin(h: i64):
+func _form_begin(h: i64, parts: i64):
 sync.Lock(_mu)
+_form_parts.Push(parts)
 _form_h.Push(h)
 _form_err.Push(str.Clone(""))
 _form_st.Push(0)
@@ -504221,6 +504576,8 @@ _form_err.Set(i, _form_err.Get(last))
 _form_st.Set(i, _form_st.Get(last))
 _form_fe.Set(i, _form_fe.Get(last))
 _form_vals.Set(i, _form_vals.Get(last))
+_form_parts.Set(i, _form_parts.Get(last))
+_form_parts.Pop()
 _form_h.Pop()
 _form_err.Pop()
 _form_st.Pop()
@@ -504231,6 +504588,45 @@ _free(olde)
 _free(oldv)
 end
 sync.Unlock(_mu)
+end
+func _form_held(): i64:
+h := _current()
+mut held := 0 as i64
+sync.Lock(_mu)
+i := _form_find(h)
+if i >= 0: held = _form_parts.Get(i) end
+sync.Unlock(_mu)
+ret held
+end
+func _base_name(name: str): str:
+mut start := 0
+n := str.ByteLen(name)
+p := (name as void*) as i8*
+mut i := 0
+until i < n:
+ch := (p[i] as int) & 255
+if ch == 47 or ch == 92: start = i + 1 end
+i++
+end
+out := name.Substr(start, n - start)
+if out == "." or out == "..":
+_free(out)
+ret str.Clone("")
+end
+ret out
+end
+func _part_at(held: i64, field: str): int:
+if held == (0 as i64): ret -1 end
+box := (held as void*) as mime.MultipartParts*
+parts := box[0]
+n := parts.items.Len()
+mut i := 0
+until i < n:
+part := parts.items.Get(i)
+if part.name == field and part.filename.Len() > 0: ret i end
+i++
+end
+ret -1
 end
 func _form_errors(h: i64): str:
 mut out := str.Clone("")
@@ -504610,11 +505006,13 @@ _free(mine)
 mine = str.Clone("on")
 end
 mut extra := ""
-if mine == value: extra = "checked" end
+plain := _unescape(mine)
+if plain == value: extra = "checked" end
 next := _tag_set(out, "checked", extra)
 _free(out)
 out = next
 _free(mine)
+_free(plain)
 else:
 e := _html_text(value)
 attr := _cat3("value=\"", e, "\"")
@@ -504625,6 +505023,98 @@ _free(e)
 _free(attr)
 end
 _free(value)
+ret out
+end
+func _unescape(s: str): str:
+n := str.ByteLen(s)
+p := (s as void*) as i8*
+mut sb := str.NewBuilder()
+mut i := 0
+until i < n:
+mut code := (p[i] as int) & 255
+mut step := 1
+if code == 38:
+if _ci_at(p, n, i, "&amp;"): step = 5
+else _ci_at(p, n, i, "&lt;"):
+code = 60
+step = 4
+else _ci_at(p, n, i, "&gt;"):
+code = 62
+step = 4
+else _ci_at(p, n, i, "&quot;"):
+code = 34
+step = 6
+else _ci_at(p, n, i, "&#x27;"):
+code = 39
+step = 6
+else _ci_at(p, n, i, "&#39;"):
+code = 39
+step = 5
+end
+end
+str.BufAppendChar(sb, code)
+i += step
+end
+out := str.BufStr(sb)
+str.BufFree(sb)
+ret out
+end
+func _option_is(html: str, tag: str, from: int, stop: int, value: str): bool:
+p := (html as void*) as i8*
+mut sp := Vector {} as Vector<int>
+mut raw := str.Clone("")
+if _attr_at(tag, "value", sp):
+_free(raw)
+raw = tag.Substr(sp.Get(2), sp.Get(3) - sp.Get(2))
+else:
+mut close := _ci_find(p, stop, from, "<")
+if close < 0: close = stop end
+text := html.Substr(from, close - from)
+_free(raw)
+raw = str.Trim(text)
+_free(text)
+end
+sp.Free()
+got := _unescape(raw)
+same := got == value
+_free(raw)
+_free(got)
+ret same
+end
+func _options_pick(html: str, from: int, stop: int, value: str): str:
+p := (html as void*) as i8*
+mut sb := str.NewBuilder()
+mut copied := from
+mut picked := false
+mut i := _ci_find(p, stop, from, "<option")
+until i >= 0:
+mut after := 0
+if i + 7 < stop: after = (p[i + 7] as int) & 255 end
+e := _tag_end(p, stop, i)
+if e < 0: break end
+if _is_ws(after) or after == 62 or after == 47:
+tag := html.Substr(i, e - i + 1)
+mut extra := ""
+if not picked and _option_is(html, tag, e + 1, stop, value):
+extra = "selected"
+picked = true
+end
+next := _tag_set(tag, "selected", extra)
+_app(sb, html, copied, i)
+str.BufAppend(sb, next)
+copied = e + 1
+_free(next)
+_free(tag)
+end
+i = _ci_find(p, stop, e + 1, "<option")
+end
+_app(sb, html, copied, stop)
+mut out := str.BufStr(sb)
+str.BufFree(sb)
+if not picked:
+_free(out)
+out = html.Substr(from, stop - from)
+end
 ret out
 end
 func _drop_scripts(html: str): str:
@@ -504770,7 +505260,16 @@ close := _ci_find(p, n, e + 1, "</select")
 if close >= 0:
 mut ce := _tag_end(p, n, close)
 if ce < 0: ce = close end
+if name.Len() > 0 and json.Has(vals, name):
+v := json.Get(vals, name)
+options := _options_pick(html, e + 1, close, v)
+str.BufAppend(sb, options)
+_free(v)
+_free(options)
+_app(sb, html, close, ce + 1)
+else:
 _app(sb, html, e + 1, ce + 1)
+end
 after = ce + 1
 end
 _err_after(sb, name, fields, messages, placed)
@@ -505048,8 +505547,20 @@ _free(part)
 _free(kind)
 ret out
 end
-func _form_args_parts(c: i64): str:
-mut parts := http.Multipart(c)
+func _parts_read(c: i64): i64:
+box := mem.AllocateZeroed(size(mime.MultipartParts)) as mime.MultipartParts*
+box[0] = http.Multipart(c)
+ret (box as void*) as i64
+end
+func _parts_drop(held: i64):
+if held == (0 as i64): ret end
+box := (held as void*) as mime.MultipartParts*
+mime.FreeMultipart(box[0])
+mem.Free(box as void*)
+end
+func _form_args_parts(held: i64): str:
+box := (held as void*) as mime.MultipartParts*
+parts := box[0]
 mut sb := str.NewBuilder()
 str.BufAppend(sb, "{")
 mut seen := HashMap {} as HashMap<str, bool>
@@ -505083,7 +505594,6 @@ _free(it.Key())
 it.Next()
 end
 seen.Free()
-mime.FreeMultipart(parts)
 ret out
 end
 func _lookup_fold(name: str): i64:
@@ -505115,17 +505625,20 @@ if http.BodyLen(c) > _max_body:
 _form_page(c, 413, "The form is too large", "")
 ret
 end
+mut held := 0 as i64
 mut args := ""
 if kind == 2:
-args = _form_args_parts(c)
+held = _parts_read(c)
+args = _form_args_parts(held)
 else:
 args = _form_args(http.Body(c))
 end
-_form_begin(c)
+_form_begin(c, held)
 _enter(c, args)
 callhandler(fn, c)
 done := _leave()
 _form_end(c)
+_parts_drop(held)
 _free(args)
 if not done:
 _form_page(c, 500, "Internal error", "")
@@ -505618,6 +506131,22 @@ sync.Unlock(_mu)
 _free(rec)
 _free(item)
 end
+@en "FormFile"
+@fa "پرونده فرم"
+pub func FormFile(field: str): FormUpload:
+mut out := FormUpload {}
+parts := _form_held()
+at := _part_at(parts, field)
+if at < 0: ret out end
+box := (parts as void*) as mime.MultipartParts*
+part := box[0].items.Get(at)
+c := _current()
+out.field = http.Own(c, str.Clone(field))
+out.filename = http.Own(c, _base_name(part.filename))
+out.content_type = http.Own(c, str.Clone(part.content_type))
+out.size = part.path.Len() > 0 ? part.size : part.body.len
+ret out
+end
 @en "PagePath"
 @fa "مسیر صفحه"
 pub func PagePath(c: i64): str:
@@ -505707,6 +506236,7 @@ end
 pub func CachePurge(prefix: str): int:
 mut n := 0
 sync.Lock(_pc_mu)
+_pc_spoil(prefix)
 mut i := 0
 until i < _pc_key.Len():
 if str.StartsWith(_pc_key.Get(i), prefix):
@@ -505746,6 +506276,7 @@ end
 pub func CachePurgeTag(tag: str): int:
 mut n := 0
 sync.Lock(_pc_mu)
+_pc_spoil_tag(tag)
 mut i := 0
 until i < _pc_key.Len():
 if _pc_has_tag(_pc_tags.Get(i), tag):
@@ -505763,6 +506294,7 @@ end
 pub func CacheClear(): int:
 mut n := 0
 sync.Lock(_pc_mu)
+_pc_spoil("")
 until _pc_key.Len() > 0:
 _pc_drop(_pc_key.Len() - 1)
 n++

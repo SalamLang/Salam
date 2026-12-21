@@ -202,6 +202,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `net.webrtc.peer` kept the fingerprint of a `SetRemoteDescription` that failed, so
+  a second call could never connect.
 - Android apps passed the volume keys to the page, so the volume could not be
   changed, and Ctrl and Alt of a hardware keyboard were read wrongly.
 

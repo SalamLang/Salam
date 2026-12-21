@@ -18,6 +18,7 @@ package metrics
 import str
 import sync
 import mem
+import io
 import net.http
 
 const _STRIDE := 14
@@ -41,6 +42,22 @@ mut _line_labels := Vector {} as Vector<str>
 mut _index := HashMap {} as HashMap<str, int>
 
 mut _vals := Vector {} as Vector<i64>
+
+mut _proc_ready := false
+
+mut _proc_start := sync.NowMs()
+
+mut _proc_uptime := Gauge {}
+
+mut _proc_started := Gauge {}
+
+mut _proc_rss := Gauge {}
+
+mut _proc_threads := Gauge {}
+
+mut _proc_live := Gauge {}
+
+mut _proc_peak := Gauge {}
 
 @en "Counter"
 @fa "شمارنده"
@@ -228,6 +245,43 @@ func _line(b &: str.StringBuilder, name: str, suffix: str, labels: str, extra: s
     str.BufAppendChar(b, 32)
 end
 
+func _status_kb(text: str, key: str): i64:
+    n := text.Len()
+    k := key.Len()
+    mut i := 0
+    until i < n:
+        if i == 0 or _byte(text, i - 1) == 10:
+            mut same := i + k <= n
+            if same:
+                repeat k in j:
+                    if _byte(text, i + j) != _byte(key, j):
+                        same = false
+                        break
+                    end
+                end
+            end
+            if same:
+                mut at := i + k
+                mut v := 0 as i64
+                mut seen := false
+                until at < n:
+                    ch := _byte(text, at)
+                    if ch >= 48 and ch <= 57:
+                        v = v * 10 + (ch - 48) as i64
+                        seen = true
+                    else seen:
+                        break
+                    end
+                    at++
+                end
+                ret v
+            end
+        end
+        i++
+    end
+    ret -1
+end
+
 @en "NewCounter"
 @fa "شمارنده جدید"
 pub func NewCounter(name: str, help: str): Counter:
@@ -401,6 +455,37 @@ pub func Render(): str:
     end
     sync.Unlock(_mu)
     ret str.BufStr(b)
+end
+
+@en "UpdateProcess"
+@fa "به‌روزرسانی سنجه‌های فرایند"
+pub func UpdateProcess():
+    now := sync.NowMs()
+    if not _proc_ready:
+        _proc_ready = true
+        _proc_uptime = NewGauge("process_uptime_seconds", "Seconds since the process started.")
+        _proc_started = NewGauge("process_start_time_seconds", "Start time of the process as seconds since the Unix epoch.")
+        _proc_rss = NewGauge("process_resident_memory_bytes", "Resident memory in bytes (Linux).")
+        _proc_threads = NewGauge("process_threads", "Number of threads (Linux).")
+        if mem.IsMemDebug():
+            _proc_live = NewGauge("process_heap_live_bytes", "Live heap bytes (memory debug build).")
+            _proc_peak = NewGauge("process_heap_peak_bytes", "Peak heap bytes (memory debug build).")
+        end
+        GaugeSet(_proc_started, _proc_start / 1000)
+    end
+    GaugeSet(_proc_uptime, (now - _proc_start) / 1000)
+    text := io.ReadFile("/proc/self/status")
+    defer mem.Free(text as void*)
+    if text.Len() > 0:
+        rss := _status_kb(text, "VmRSS:")
+        if rss >= 0: GaugeSet(_proc_rss, rss * 1024) end
+        th := _status_kb(text, "Threads:")
+        if th >= 0: GaugeSet(_proc_threads, th) end
+    end
+    if mem.IsMemDebug():
+        GaugeSet(_proc_live, mem.LiveBytes())
+        GaugeSet(_proc_peak, mem.PeakBytes())
+    end
 end
 
 @en "Handler"

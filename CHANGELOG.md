@@ -9,6 +9,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Added
 
 - A server func can read a file sent with a plain form: `ssr.FormFile(field)` (Persian `پرونده فرم`) gives its name, content type, size, `Text()` and `Save(path)` while the func runs. A file still never fills a parameter. Part of #5936.
+- An example API project that uses `db.Pool` with PostgreSQL (`tests/en/api/pgpool`, Persian twin `tests/fa/api/pgpool`): the pool opens its own connections, a handler waits for a free one with a time limit and gives it back, idle connections are checked, and values are escaped with `sql.Fill` because a pooled connection is a plain `db.Connection`. Run by hand against PostgreSQL 16; the test suite checks that it compiles and its route table. Fixes #5867.
 - `http.Client.SetTraceParent(value)` sends a W3C `traceparent` header with the requests of a client, and `http.TraceIdOf(header)` gives the trace id of one. A page server writes one log line per request with `SALAM_SSR_ACCESS_LOG=1`, with the incoming trace id, and its metrics path now includes the process gauges. Part of #5875.
 - A program can read the feature names of its build: `SALAM_FEATURES` (the ones that are on) and `SALAM_KNOWN_FEATURES` (all of `[features]`). `salam check --all-profiles` checks the project once for every `[profile.NAME]`. Part of #5876.
 - Page server render cache: pages can carry tags (`tags:` in `public/_cache`, or `ssr.CacheTag(name)` while rendering) and `ssr.CachePurgeTag(name)` or the purge route with `?tag=` drops them. With `stale: n`, an expired page is now sent at once and rendered again in the background. Part of #5874.
@@ -160,6 +161,14 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - A refused form that is shown again keeps the chosen option of a `select`, and a checkbox or radio whose value holds `&`, `<`, `>` or a quote stays checked. Part of #5936.
+- The HTTP server on Linux (plain HTTP, event loop) no longer keeps a worker waiting for an in-memory request body: the connection is parked until more bytes arrive. A parked body that stops or arrives too slowly now gets 408 instead of reaching the handler cut short. Part of #6115.
+- `db.mysql`: `QueryArgs` returned every signed `INT` and `MEDIUMINT` value 4294967296 too large (1 read as 4294967297), so `Text`, `Int64` and `Float` were wrong while `Int` hid it by truncating. Checked against MariaDB 11.4 and MySQL 8.4. Fixes #6215.
+- `log` text lines: `log.Field` (and the `...KV` functions) escape line breaks, tabs, other control bytes and backslashes, so a value taken from a request can no longer start a forged log line.
+- An ended session stays ended: `session.Destroy` and `DestroyByValue` wait for a running `StoreValue`, which could save the session back, and `RedisStore.Touch` in another process no longer recreates a deleted key.
+- Page server render cache: a purge (by tag, prefix or all) that lands while a page is still rendering now keeps that render out of the cache, so the old data is no longer served until the TTL ends.
+- `api` metrics count a method outside the standard list as `other`, so clients that send made up methods can no longer add series without limit.
+- A bounded `db.Pool` no longer moves its storage while connections are added, so `db.Conn` on another thread cannot read freed memory.
+- A global or constant initialized from another array or struct now gets its own copy in the `vm` and `tree` interpreters and with `--platform=js`, as in native and C builds. Before, writing to it also changed the source, even a constant. Fixes #6193.
 - The C backend no longer stops with `expected expression` when a program uses an array constant of another package, such as `x := util.Table`, `each v in util.Table` or `util.Table[1]`. Fixes #6192.
 - `sitemap_lastmod` in the `[web]` table of `salam.toml` (`"build"` or a date such as `"2026-12-01"`) adds a `lastmod` to every `sitemap.xml` entry; another value is a warning. Part of #5939.
 - With `static_pages = true` the build says why a route still ships script: the build prints one line per route at the `info` log level (`static page /counter: ships script, the page has an event handler`), also for routes drawn at runtime and for a whole-build reason such as a layout script or a PWA. Part of #5937.

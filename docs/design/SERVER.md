@@ -246,6 +246,7 @@ The cache keeps at most 512 pages and 32 MiB of text (`SALAM_SSR_CACHE_MB`, `ssr
 expires first leaves when a new one does not fit. A page gets tags from
 its rule (`tags:`) and from `ssr.CacheTag(name)` called while it renders (at most 64 bytes, no space or comma);
 `ssr.CachePurgeTag(name)` and `POST /_salam/cache/purge?tag=name` drop every page with that tag.
+A page that is still rendering when one of these purges it is sent to its visitor but not stored.
 `ssr.CachePurge(prefix)` and `ssr.CacheClear()` drop pages, so a
 server function can do it after a price changed. `POST /_salam/cache/purge?prefix=/shop/` does the same from outside
 when `SALAM_SSR_PURGE_TOKEN` (16 characters or more) is set and `X-Salam-Purge` has the same text; without that

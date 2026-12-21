@@ -454558,6 +454558,12 @@ pub func Client(): str: ret http.ClientAddr(this.h) end
 @en "Id"
 @fa "شناسه"
 pub func Id(): str: ret (this.st as _Call*)[0].id end
+@en "TraceId"
+@fa "شناسه ردیابی"
+pub func TraceId(): str: ret (this.st as _Call*)[0].trace end
+@en "TraceParent"
+@fa "سرصفحه ردیابی"
+pub func TraceParent(): str: ret _traceparent_out(this.st as _Call*) end
 @en "Lang"
 @fa "زبان"
 pub func Lang(): str: ret (this.st as _Call*)[0].lang end
@@ -455015,10 +455021,10 @@ package api
 import ctx
 import log
 import net.http
+import net.metrics
 import str
 import mem
 import sync
-const _MB_STRIDE := 14
 const _API_SPOOL_BYTES := 1048576
 const _API_DEFAULT_MAX_BODY := 67108864
 mut _timeout_ms := 30000 as i64
@@ -455026,10 +455032,10 @@ mut _upload_limit := 10485760
 mut _enc_offer := ""
 mut _enc_min := 1024
 mut _metrics_on := false
-mut _m_mu := sync.NewMutex()
-mut _m_index := HashMap {} as HashMap<str, int>
-mut _m_labels := Vector {} as Vector<str>
-mut _m_vals := Vector {} as Vector<i64>
+mut _mx_ready := false
+mut _mx_req := metrics.Counter {}
+mut _mx_err := metrics.Counter {}
+mut _mx_dur := metrics.Histogram {}
 func _edge_apply(s: Settings):
 _timeout_ms = _parse_ms(s.timeout)
 _upload_limit = _parse_size(s.upload_limit)
@@ -455178,149 +455184,37 @@ end
 http.Bytes(h, ct, p, n)
 _compress(c)
 end
-func _label_esc(b &: str.StringBuilder, s: str):
-repeat s.Len() in i:
-ch := _byte(s, i)
-if ch == 34 or ch == 92:
-str.BufAppendChar(b, 92)
-str.BufAppendChar(b, ch)
-else ch == 10:
-str.BufAppend(b, "\\n")
-else:
-str.BufAppendChar(b, ch)
-end
-end
-end
-func _bucket_ms(i: int): i64:
-ret match i:
-0: 5 end
-1: 10 end
-2: 25 end
-3: 50 end
-4: 100 end
-5: 250 end
-6: 500 end
-7: 1000 end
-8: 2500 end
-9: 5000 end
-else: 10000 end
-end
-end
-func _bucket_le(i: int): str:
-ret match i:
-0: "0.005" end
-1: "0.01" end
-2: "0.025" end
-3: "0.05" end
-4: "0.1" end
-5: "0.25" end
-6: "0.5" end
-7: "1" end
-8: "2.5" end
-9: "5" end
-10: "10" end
-else: "+Inf" end
-end
+func _metrics_init():
+if _mx_ready: ret end
+_mx_req = metrics.NewCounter("api_requests_total", "Calls answered, by method, route and status.")
+_mx_err = metrics.NewCounter("api_errors_total", "Calls answered with a status of 500 or more.")
+_mx_dur = metrics.NewHistogram("api_request_duration_seconds", "Time from the start of a call to its answer.")
+_mx_ready = true
 end
 func _metric_add(method: str, pattern: str, status: int, ms: i64):
-mut b := str.NewBuilder()
-str.BufAppend(b, "method=\"")
-_label_esc(b, method)
-str.BufAppend(b, "\",route=\"")
-if pattern.Len() == 0:
-str.BufAppend(b, "unmatched")
-else:
-_label_esc(b, pattern)
+_metrics_init()
+m := metrics.Label("method", method)
+defer mem.Free(m as void*)
+mut route := "unmatched"
+if pattern.Len() > 0: route = pattern end
+r := metrics.Label("route", route)
+defer mem.Free(r as void*)
+st := str.FromInt(status as i64)
+defer mem.Free(st as void*)
+s := metrics.Label("status", st)
+defer mem.Free(s as void*)
+labels := m + "," + r + "," + s
+defer mem.Free(labels as void*)
+metrics.IncLabels(_mx_req, labels)
+if status >= 500:
+metrics.IncLabels(_mx_err, labels)
 end
-str.BufAppend(b, "\",status=\"")
-str.BufAppendInt(b, status as i64)
-str.BufAppend(b, "\"")
-key := str.BufStr(b)
-str.BufFree(b)
-sync.Lock(_m_mu)
-mut row := -1
-if _m_index.Has(key):
-row = _m_index.Get(key)
-mem.Free(key as void*)
-else:
-row = _m_labels.Len()
-_m_labels.Push(key)
-_m_index.Put(key, row)
-repeat _MB_STRIDE:
-_m_vals.Push(0 as i64)
-end
-end
-base := row * _MB_STRIDE
-_m_vals.Set(base, _m_vals.Get(base) + 1)
-_m_vals.Set(base + 1, _m_vals.Get(base + 1) + ms)
-repeat 12 in i:
-if i == 11 or ms <= _bucket_ms(i):
-_m_vals.Set(base + 2 + i, _m_vals.Get(base + 2 + i) + 1)
-end
-end
-sync.Unlock(_m_mu)
-end
-func _secs(b &: str.StringBuilder, ms: i64):
-str.BufAppendInt(b, ms / 1000)
-rest := ms % 1000
-if rest == 0: ret end
-str.BufAppendChar(b, 46)
-if rest < 100: str.BufAppendChar(b, 48) end
-if rest < 10: str.BufAppendChar(b, 48) end
-str.BufAppendInt(b, rest)
+metrics.ObserveLabels(_mx_dur, labels, ms)
 end
 func _metrics_text(): str:
-mut b := str.NewBuilder()
-defer str.BufFree(b)
-sync.Lock(_m_mu)
-str.BufAppend(b, "# HELP api_requests_total Calls answered, by method, route and status.\n")
-str.BufAppend(b, "# TYPE api_requests_total counter\n")
-repeat _m_labels.Len() in r:
-str.BufAppend(b, "api_requests_total{")
-str.BufAppend(b, _m_labels.Get(r))
-str.BufAppend(b, "} ")
-str.BufAppendInt(b, _m_vals.Get(r * _MB_STRIDE))
-str.BufAppendChar(b, 10)
-end
-str.BufAppend(b, "# HELP api_errors_total Calls answered with a status of 500 or more.\n")
-str.BufAppend(b, "# TYPE api_errors_total counter\n")
-repeat _m_labels.Len() in r:
-l := _m_labels.Get(r)
-if str.Contains(l, "status=\"5"):
-str.BufAppend(b, "api_errors_total{")
-str.BufAppend(b, l)
-str.BufAppend(b, "} ")
-str.BufAppendInt(b, _m_vals.Get(r * _MB_STRIDE))
-str.BufAppendChar(b, 10)
-end
-end
-str.BufAppend(b, "# HELP api_request_duration_seconds Time from the start of a call to its answer.\n")
-str.BufAppend(b, "# TYPE api_request_duration_seconds histogram\n")
-repeat _m_labels.Len() in r:
-l := _m_labels.Get(r)
-base := r * _MB_STRIDE
-repeat 12 in i:
-str.BufAppend(b, "api_request_duration_seconds_bucket{")
-str.BufAppend(b, l)
-str.BufAppend(b, ",le=\"")
-str.BufAppend(b, _bucket_le(i))
-str.BufAppend(b, "\"} ")
-str.BufAppendInt(b, _m_vals.Get(base + 2 + i))
-str.BufAppendChar(b, 10)
-end
-str.BufAppend(b, "api_request_duration_seconds_sum{")
-str.BufAppend(b, l)
-str.BufAppend(b, "} ")
-_secs(b, _m_vals.Get(base + 1))
-str.BufAppendChar(b, 10)
-str.BufAppend(b, "api_request_duration_seconds_count{")
-str.BufAppend(b, l)
-str.BufAppend(b, "} ")
-str.BufAppendInt(b, _m_vals.Get(base))
-str.BufAppendChar(b, 10)
-end
-sync.Unlock(_m_mu)
-ret str.BufStr(b)
+_metrics_init()
+metrics.UpdateProcess()
+ret metrics.Render()
 end
 func _access_log(c: _Call*, status: int, ms: i64):
 mut keys := Vector {} as Vector<str>
@@ -455353,6 +455247,10 @@ vals.Push(du)
 if c.id.Len() > 0:
 keys.Push("id")
 vals.Push(c.id)
+end
+if c.trace.Len() > 0:
+keys.Push("trace")
+vals.Push(c.trace)
 end
 keys.Push("lang")
 vals.Push(c.lang)
@@ -461909,6 +461807,7 @@ import str
 import mem
 import sync
 import atomic
+import crypto
 const _L_FAIL := -73601
 const _L_FIELD := -73602
 const _L_INVALID := -73603
@@ -461948,6 +461847,9 @@ pub lang_rank: int = 1000
 pub lang_header: bool = false
 pub raw: bool = false
 pub id: str = ""
+pub trace: str = ""
+pub span: str = ""
+pub flags: str = ""
 pub input: str = ""
 pub embeds: Vector<str> = Vector {}
 pub faults: Vector<_Fault> = Vector {}
@@ -462224,6 +462126,45 @@ c.auth_boxes.Free()
 c.auth_keys.Free()
 mem.Free(c as void*)
 end
+func _hex_lower(s: str, from: int, n: int): bool:
+mut zero := true
+repeat n in i:
+ch := _byte(s, from + i)
+ok := (ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 102)
+if not ok: ret false end
+if ch != 48: zero = false end
+end
+ret not zero
+end
+func _traceparent_ok(s: str): bool:
+if s.Len() != 55: ret false end
+if _byte(s, 2) != 45 or _byte(s, 35) != 45 or _byte(s, 52) != 45: ret false end
+if _byte(s, 0) != 48 or _byte(s, 1) != 48: ret false end
+if not _hex_lower(s, 3, 32): ret false end
+if not _hex_lower(s, 36, 16): ret false end
+repeat 2 in i:
+ch := _byte(s, 53 + i)
+if not ((ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 102)): ret false end
+end
+ret true
+end
+func _traceparent_out(c: _Call*): str:
+if c.trace.Len() == 0: ret "" end
+ret _own(c, "00-" + c.trace + "-" + c.span + "-" + c.flags)
+end
+func _trace_begin(c: _Call*, ctx: i64):
+given := http.Header(ctx, "traceparent")
+if _traceparent_ok(given):
+c.trace = _own(c, given.Substr(3, 32))
+c.flags = _own(c, given.Substr(53, 2))
+else _cfg.request_id:
+c.trace = _own(c, crypto.RandomHex(16))
+c.flags = _own(c, str.Clone("01"))
+else:
+ret
+end
+c.span = _own(c, crypto.RandomHex(8))
+end
 @en "Configure"
 @fa "پیکربندی"
 pub func Configure(s: Settings):
@@ -462260,6 +462201,7 @@ mem.Free(n as void*)
 end
 http.SetHeader(ctx, "X-Request-Id", c.id)
 end
+_trace_begin(c, ctx)
 origin := http.Header(ctx, "Origin")
 if _origin_ok(origin):
 http.SetHeader(ctx, "Access-Control-Allow-Origin", origin)
@@ -488558,6 +488500,7 @@ package metrics
 import str
 import sync
 import mem
+import io
 import net.http
 const _STRIDE := 14
 const _KIND_COUNTER := 0
@@ -488572,6 +488515,14 @@ mut _line_fam := Vector {} as Vector<int>
 mut _line_labels := Vector {} as Vector<str>
 mut _index := HashMap {} as HashMap<str, int>
 mut _vals := Vector {} as Vector<i64>
+mut _proc_ready := false
+mut _proc_start := sync.NowMs()
+mut _proc_uptime := Gauge {}
+mut _proc_started := Gauge {}
+mut _proc_rss := Gauge {}
+mut _proc_threads := Gauge {}
+mut _proc_live := Gauge {}
+mut _proc_peak := Gauge {}
 @en "Counter"
 @fa "شمارنده"
 pub struct Counter:
@@ -488744,6 +488695,42 @@ str.BufAppendChar(b, 125)
 end
 str.BufAppendChar(b, 32)
 end
+func _status_kb(text: str, key: str): i64:
+n := text.Len()
+k := key.Len()
+mut i := 0
+until i < n:
+if i == 0 or _byte(text, i - 1) == 10:
+mut same := i + k <= n
+if same:
+repeat k in j:
+if _byte(text, i + j) != _byte(key, j):
+same = false
+break
+end
+end
+end
+if same:
+mut at := i + k
+mut v := 0 as i64
+mut seen := false
+until at < n:
+ch := _byte(text, at)
+if ch >= 48 and ch <= 57:
+v = v * 10 + (ch - 48) as i64
+seen = true
+else seen:
+break
+end
+at++
+end
+ret v
+end
+end
+i++
+end
+ret -1
+end
 @en "NewCounter"
 @fa "شمارنده جدید"
 pub func NewCounter(name: str, help: str): Counter:
@@ -488901,6 +488888,36 @@ end
 end
 sync.Unlock(_mu)
 ret str.BufStr(b)
+end
+@en "UpdateProcess"
+@fa "به‌روزرسانی سنجه‌های فرایند"
+pub func UpdateProcess():
+now := sync.NowMs()
+if not _proc_ready:
+_proc_ready = true
+_proc_uptime = NewGauge("process_uptime_seconds", "Seconds since the process started.")
+_proc_started = NewGauge("process_start_time_seconds", "Start time of the process as seconds since the Unix epoch.")
+_proc_rss = NewGauge("process_resident_memory_bytes", "Resident memory in bytes (Linux).")
+_proc_threads = NewGauge("process_threads", "Number of threads (Linux).")
+if mem.IsMemDebug():
+_proc_live = NewGauge("process_heap_live_bytes", "Live heap bytes (memory debug build).")
+_proc_peak = NewGauge("process_heap_peak_bytes", "Peak heap bytes (memory debug build).")
+end
+GaugeSet(_proc_started, _proc_start / 1000)
+end
+GaugeSet(_proc_uptime, (now - _proc_start) / 1000)
+text := io.ReadFile("/proc/self/status")
+defer mem.Free(text as void*)
+if text.Len() > 0:
+rss := _status_kb(text, "VmRSS:")
+if rss >= 0: GaugeSet(_proc_rss, rss * 1024) end
+th := _status_kb(text, "Threads:")
+if th >= 0: GaugeSet(_proc_threads, th) end
+end
+if mem.IsMemDebug():
+GaugeSet(_proc_live, mem.LiveBytes())
+GaugeSet(_proc_peak, mem.PeakBytes())
+end
 end
 @en "Handler"
 @fa "کنترل کننده"
@@ -502787,6 +502804,7 @@ import io
 import encoding.json
 import crypto
 import sync
+import thread
 import time
 import conv
 import str
@@ -502859,6 +502877,8 @@ mut _pc_mu := sync.NewMutex()
 mut _pc_pat := Vector {} as Vector<str>
 mut _pc_ttl := Vector {} as Vector<int>
 mut _pc_stale := Vector {} as Vector<int>
+mut _pc_rtags := Vector {} as Vector<str>
+mut _pc_tags := Vector {} as Vector<str>
 mut _pc_key := Vector {} as Vector<str>
 mut _pc_body := Vector {} as Vector<str>
 mut _pc_etag := Vector {} as Vector<str>
@@ -502870,6 +502890,15 @@ mut _pc_limit := _CACHE_MAX_BYTES
 mut _pc_cap_h := Vector {} as Vector<i64>
 mut _pc_cap_body := Vector {} as Vector<str>
 mut _pc_cap_bad := Vector {} as Vector<bool>
+mut _pc_cap_tags := Vector {} as Vector<str>
+mut _pc_bg_busy := false
+mut _pc_bg_thread := thread.Thread {}
+mut _pc_bg_path := ""
+mut _pc_bg_query := ""
+mut _pc_bg_host := ""
+mut _pc_bg_lang := ""
+mut _pc_bg_key := ""
+mut _pc_bg_rule := 0
 mut _mx_on := false
 mut _mx_req := metrics.NewCounter("ssr_requests_total", "Requests answered, by method, kind and status.")
 mut _mx_time := metrics.NewHistogram("ssr_request_duration_seconds", "Time from the start of a request to its answer.")
@@ -503696,9 +503725,11 @@ _pc_bytes -= _pc_body.Get(i).Len()
 _free(_pc_key.Get(i))
 _free(_pc_body.Get(i))
 _free(_pc_etag.Get(i))
+_free(_pc_tags.Get(i))
 _pc_key.RemoveAt(i)
 _pc_body.RemoveAt(i)
 _pc_etag.RemoveAt(i)
+_pc_tags.RemoveAt(i)
 _pc_fresh.RemoveAt(i)
 _pc_keep.RemoveAt(i)
 _pc_ttls.RemoveAt(i)
@@ -503711,6 +503742,65 @@ if _pc_fresh.Get(i) < _pc_fresh.Get(best): best = i end
 i++
 end
 ret best
+end
+func _pc_has_tag(list: str, tag: str): bool:
+needle := _cat3(",", tag, ",")
+ok := list.Includes(needle)
+_free(needle)
+ret ok
+end
+func _pc_tag_ok(tag: str): bool:
+n := tag.Len()
+if n == 0 or n > 64: ret false end
+p := (tag as void*) as i8*
+mut i := 0
+until i < n:
+ch := (p[i] as int) & 255
+if ch <= 32 or ch == 44 or ch >= 127: ret false end
+i++
+end
+ret true
+end
+func _pc_add_tags(out: str, list: str): str:
+if list.Len() == 0: ret out end
+mut parts := list.Split(",")
+mut cur := out
+mut i := 0
+until i < parts.Len():
+one := parts.Get(i)
+if one.Len() > 0 and not _pc_has_tag(cur, one):
+next := _cat3(cur, one, ",")
+_free(cur)
+cur = next
+end
+i++
+end
+_free_all(parts)
+ret cur
+end
+func _pc_join_tags(a: str, b: str): str:
+first := _pc_add_tags(str.Clone(","), a)
+ret _pc_add_tags(first, b)
+end
+func _pc_set_rule_tags(rule: int, text: str):
+mut parts := text.Split(",")
+mut out := str.Clone("")
+mut i := 0
+until i < parts.Len():
+one := str.Trim(parts.Get(i))
+wrapped := _cat3(",", out, "")
+if _pc_tag_ok(one) and not _pc_has_tag(wrapped, one):
+next := _cat3(out, one, ",")
+_free(out)
+out = next
+end
+_free(wrapped)
+_free(one)
+i++
+end
+_free_all(parts)
+_free(_pc_rtags.Get(rule))
+_pc_rtags.Set(rule, out)
 end
 func _pc_cache_control(ttl: int): str:
 t := conv.FormatInt(ttl as i64)
@@ -503732,7 +503822,7 @@ http.SetStatus(c, status)
 http.Html(c, body)
 end
 end
-func _pc_serve(c: i64, key: str, stale_ok: bool): bool:
+func _pc_serve(c: i64, key: str, stale_ok: bool, swr &: bool): bool:
 now := sync.NowMs()
 sync.Lock(_pc_mu)
 i := _pc_find(key)
@@ -503751,7 +503841,10 @@ etag := str.Clone(_pc_etag.Get(i))
 ttl := _pc_ttls.Get(i)
 sync.Unlock(_pc_mu)
 mut how := "hit"
-if not fresh: how = "stale" end
+if not fresh:
+how = "stale"
+swr = true
+end
 _pc_send(c, 200, body, etag, ttl, how)
 _free(body)
 _free(etag)
@@ -503762,6 +503855,7 @@ sync.Lock(_pc_mu)
 _pc_cap_h.Push(c)
 _pc_cap_body.Push("")
 _pc_cap_bad.Push(false)
+_pc_cap_tags.Push("")
 sync.Unlock(_pc_mu)
 end
 func _pc_taint():
@@ -503793,7 +503887,7 @@ i++
 end
 sync.Unlock(_pc_mu)
 end
-func _pc_store(key: str, body: str, etag: str, ttl: int, stale: int):
+func _pc_store(key: str, body: str, etag: str, ttl: int, stale: int, tags: str):
 now := sync.NowMs()
 sync.Lock(_pc_mu)
 i := _pc_find(key)
@@ -503805,6 +503899,7 @@ if body.Len() <= _pc_limit:
 _pc_key.Push(str.Clone(key))
 _pc_body.Push(str.Clone(body))
 _pc_etag.Push(str.Clone(etag))
+_pc_tags.Push(str.Clone(tags))
 _pc_fresh.Push(now + (ttl as i64) * (1000 as i64))
 _pc_keep.Push(now + ((ttl + stale) as i64) * (1000 as i64))
 _pc_ttls.Push(ttl)
@@ -503816,14 +503911,17 @@ func _pc_finish(c: i64, key: str, rule: int, done: bool):
 sync.Lock(_pc_mu)
 mut body := ""
 mut bad := true
+mut ctags := ""
 mut i := 0
 until i < _pc_cap_h.Len():
 if _pc_cap_h.Get(i) == c:
 body = _pc_cap_body.Get(i)
 bad = _pc_cap_bad.Get(i)
+ctags = _pc_cap_tags.Get(i)
 _r1 := _pc_cap_h.RemoveAt(i)
 _r2 := _pc_cap_body.RemoveAt(i)
 _r3 := _pc_cap_bad.RemoveAt(i)
+_r4 := _pc_cap_tags.RemoveAt(i)
 else:
 i++
 end
@@ -503832,18 +503930,82 @@ sync.Unlock(_pc_mu)
 ok := done and not bad and body.Len() > 0 and http.Status(c) == 200 and http.ResponseHeader(c, "Set-Cookie").Len() == 0 and http.ResponseHeader(c, "Location").Len() == 0
 if body.Len() > 0 and not ok:
 _free(body)
+if ctags.Len() > 0: _free(ctags) end
 ret
 end
-if not ok: ret end
+if not ok:
+if ctags.Len() > 0: _free(ctags) end
+ret
+end
 mut ttl := _pc_ttl.Get(rule)
 if ttl > _CACHE_MAX_TTL: ttl = _CACHE_MAX_TTL end
 sum := crypto.HmacSha256Hex("salam-page-cache", body)
 etag := _cat3("W/\"", sum.Substr(0, 32), "\"")
-_pc_store(key, body, etag, ttl, _pc_stale.Get(rule))
+tags := _pc_join_tags(_pc_rtags.Get(rule), ctags)
+_pc_store(key, body, etag, ttl, _pc_stale.Get(rule), tags)
 _pc_send(c, 200, body, etag, ttl, "miss")
+_free(tags)
+if ctags.Len() > 0: _free(ctags) end
 _free(sum)
 _free(etag)
 _free(body)
+end
+func _pc_bg_free():
+_free(_pc_bg_path)
+_free(_pc_bg_query)
+_free(_pc_bg_host)
+_free(_pc_bg_lang)
+_free(_pc_bg_key)
+end
+func _pc_drop_expired(key: str):
+sync.Lock(_pc_mu)
+i := _pc_find(key)
+if i >= 0 and sync.NowMs() >= _pc_fresh.Get(i): _pc_drop(i) end
+sync.Unlock(_pc_mu)
+end
+func _pc_bg_main(_arg: void*):
+budget := rendergate.Budget()
+if rendergate.Enter(budget):
+mut target := _pc_bg_path
+if _pc_bg_query.Len() > 0: target = _cat3(_pc_bg_path, "?", _pc_bg_query) end
+h := http.NewLocal("GET", target, "")
+if _pc_bg_query.Len() > 0: _free(target) end
+http.LocalHeader(h, "Host", _pc_bg_host)
+http.LocalHeader(h, "Accept-Language", _pc_bg_lang)
+_pc_begin(h)
+_enter(h, "{}")
+callhandler(_render_fn, h)
+done := _leave()
+rendergate.Leave()
+_pc_finish(h, _pc_bg_key, _pc_bg_rule, done)
+http.FreeLocal(h)
+_pc_drop_expired(_pc_bg_key)
+end
+_pc_bg_free()
+sync.Lock(_pc_mu)
+_pc_bg_busy = false
+sync.Unlock(_pc_mu)
+end
+func _pc_refresh(c: i64, path: str, key: str, rule: int):
+sync.Lock(_pc_mu)
+if _pc_bg_busy:
+sync.Unlock(_pc_mu)
+ret
+end
+if thread.Valid(_pc_bg_thread): thread.Join(_pc_bg_thread) end
+_pc_bg_busy = true
+_pc_bg_path = str.Clone(path)
+_pc_bg_query = str.Clone(http.RawQuery(c))
+_pc_bg_host = str.Clone(http.Header(c, "Host"))
+_pc_bg_lang = str.Clone(http.Header(c, "Accept-Language"))
+_pc_bg_key = str.Clone(key)
+_pc_bg_rule = rule
+_pc_bg_thread = thread.SpawnStack(_pc_bg_main, null, 0 as u64)
+if not thread.Valid(_pc_bg_thread):
+_pc_bg_free()
+_pc_bg_busy = false
+end
+sync.Unlock(_pc_mu)
 end
 func _cache_endpoint(c: i64):
 want := env.Get("SALAM_SSR_PURGE_TOKEN")
@@ -503852,8 +504014,11 @@ _reject(c, 403, "forbidden")
 ret
 end
 prefix := http.Query(c, "prefix")
+tag := http.Query(c, "tag")
 mut n := 0
-if prefix.Len() == 0:
+if tag.Len() > 0:
+n = CachePurgeTag(tag)
+else prefix.Len() == 0:
 n = CacheClear()
 else:
 n = CachePurge(prefix)
@@ -503888,7 +504053,9 @@ crule = _pc_rule(path)
 end
 if crule >= 0:
 ckey = _pc_key_of(c, path)
-if _pc_serve(c, ckey, false):
+mut swr := false
+if _pc_serve(c, ckey, _pc_stale.Get(crule) > 0, swr):
+if swr: _pc_refresh(c, path, ckey, crule) end
 _free(ckey)
 if _gzip_on:
 _gz_hit := http.GzipBody(c, _gzip_min)
@@ -503898,7 +504065,8 @@ end
 end
 budget := rendergate.Budget()
 if not rendergate.Enter(budget):
-if crule >= 0 and _pc_serve(c, ckey, true):
+mut swr2 := false
+if crule >= 0 and _pc_serve(c, ckey, true, swr2):
 _free(ckey)
 ret
 end
@@ -503908,7 +504076,8 @@ http.SetStatus(c, 503)
 http.Text(c, "busy")
 ret
 end
-if crule >= 0 and _pc_serve(c, ckey, false):
+mut swr3 := false
+if crule >= 0 and _pc_serve(c, ckey, false, swr3):
 rendergate.Leave()
 _free(ckey)
 if _gzip_on:
@@ -505400,6 +505569,7 @@ if (str.StartsWith(line, "/") or str.StartsWith(line, "*")) and at < 0:
 _pc_pat.Push(str.Clone(line))
 _pc_ttl.Push(0)
 _pc_stale.Push(0)
+_pc_rtags.Push(str.Clone(""))
 else at > 0 and _pc_pat.Len() > 0:
 name := str.Lower(line.Substr(0, at).Trim())
 mut value := conv.ParseIntOr(line.Substr(at + 1, line.Len() - at - 1).Trim(), 0) as int
@@ -505407,6 +505577,11 @@ last := _pc_pat.Len() - 1
 if value < 0: value = 0 end
 if name == "ttl": _pc_ttl.Set(last, value) end
 if name == "stale": _pc_stale.Set(last, value) end
+if name == "tags":
+rest := line.Substr(at + 1, line.Len() - at - 1)
+_pc_set_rule_tags(last, rest)
+_free(rest)
+end
 end
 end
 _free(line)
@@ -505436,6 +505611,45 @@ sync.Lock(_pc_mu)
 mut i := 0
 until i < _pc_key.Len():
 if str.StartsWith(_pc_key.Get(i), prefix):
+_pc_drop(i)
+n++
+else:
+i++
+end
+end
+sync.Unlock(_pc_mu)
+ret n
+end
+@en "CacheTag"
+@fa "برچسب حافظه نهان"
+pub func CacheTag(tag: str):
+h := _current()
+if h == (0 as i64) or not _pc_tag_ok(tag): ret end
+sync.Lock(_pc_mu)
+mut i := 0
+until i < _pc_cap_h.Len():
+if _pc_cap_h.Get(i) == h:
+old := _pc_cap_tags.Get(i)
+wrapped := _cat3(",", old, "")
+if not _pc_has_tag(wrapped, tag):
+next := _cat3(old, tag, ",")
+if old.Len() > 0: _free(old) end
+_pc_cap_tags.Set(i, next)
+end
+_free(wrapped)
+end
+i++
+end
+sync.Unlock(_pc_mu)
+end
+@en "CachePurgeTag"
+@fa "پاکسازی حافظه نهان با برچسب"
+pub func CachePurgeTag(tag: str): int:
+mut n := 0
+sync.Lock(_pc_mu)
+mut i := 0
+until i < _pc_key.Len():
+if _pc_has_tag(_pc_tags.Get(i), tag):
 _pc_drop(i)
 n++
 else:

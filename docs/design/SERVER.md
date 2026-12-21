@@ -280,6 +280,40 @@ Measured on one machine over loopback with a server function that sleeps one sec
 first byte 0.5 to 10 ms streamed, 1001 to 1008 ms not streamed; total time about 1.00 s for both; 880 bytes against
 743.
 
+#### Flushing the head and layout (design, not built)
+
+Only the preload links leave early today. Sending the head and the layout as well needs an answer to three questions,
+and one condition that the server cannot check at run time.
+
+The condition: after the render, `_pg_head_apply` rewrites `<title>`, the `<meta>` and `<link>` entries, `lang` and the
+alternate links of the shell from the `data-salam-meta` markers that the page body produced, and those values often come
+from server functions (`title = "slow " + n`). A head sent before the render is therefore right only when the route, its
+layout chain and every component they call contain no head statement that can run. Guessing at run time (for example
+from the previous render of the route) is not sound, because bytes that left cannot be taken back and the next request
+may take another branch. Only the compiler can prove it, from the call graph of the route.
+
+The design that stays sound:
+
+- The compiler writes the list of routes it proved head-static next to `public/_stream`. A route with any head
+  statement in its closure, or a call it cannot follow, is not on the list.
+- `public/_stream` gets an opt-in word per pattern (`/about/* head`). The head is flushed only for a route that matches
+  the pattern and is on the proven list. Every other route keeps today's behaviour (preload links only).
+- As a guard, the server compares the head of the finished render with the flushed one. A difference is a compiler bug,
+  so it is logged and counted in the metrics, and the test run fails on it.
+
+The three questions:
+
+- Status and headers: the same limits as for a streamed route. The status is `200` and no later header or cookie
+  reaches the client, so a route that can fail, redirect or set a cookie stays off the list of streamed routes. A
+  static head does not change that.
+- Hydration: nothing changes. The head and the layout are plain HTML that the page already has, and the client takes
+  over after the whole page is there. A region that arrives late (per `load` streaming) needs the language to have
+  `load(...)`, which it has not, so that part waits for the language.
+- A browser without JavaScript: it sees the same HTML in the same order, only earlier; nothing in it depends on a
+  script. A late region must carry its content in the HTML, not in a script that inserts it.
+
+Not built: the compiler analysis, the list file and the `head` word.
+
 ### Metrics
 
 `SALAM_SSR_METRICS=/metrics` in the environment of the generated server makes it answer that path with the

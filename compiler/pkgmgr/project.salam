@@ -9,6 +9,7 @@ import encoding.value
 
 include pth "../sal_path.salam"
 include co "../sal_core.salam"
+include fo "../sal_featoff.salam"
 
 const INSTALLED_FILE := "installed.txt"
 
@@ -577,6 +578,75 @@ func feat_const(name: str, items: Vector<str>, consts &: Vector<str>):
     str.BufFree(b)
 end
 
+func feat_files(dir: str, known: Vector<str>, enabled: Vector<str>, why &: str): bool:
+    mut none := Vector {} as Vector<str>
+    defer none.Free()
+    fo.FeatureFilesSet(none, none)
+    path := pth.PathJoin(dir, MANIFEST_FILE)
+    if str.Len(dir) == 0 or not os.Exists(path):
+        ret true
+    end
+    mut doc := value.NewValueObject()
+    try:
+        doc = toml.Decode(os.ReadFile(path))
+    catch:
+        ret true
+    end
+    mut ok := false
+    tbl := value.ObjectGetOk(doc, "feature_files", ok)
+    if not ok:
+        ret true
+    end
+    if not value.IsObject(tbl):
+        why = "salam.toml: [feature_files] must be a table"
+        ret false
+    end
+    mut kept := Vector {} as Vector<str>
+    defer kept.Free()
+    mut off := Vector {} as Vector<str>
+    defer off.Free()
+    keys := value.ObjectKeys(tbl)
+    defer keys.Free()
+    each key in keys:
+        if not feat_has(known, key):
+            why = "salam.toml: [feature_files] names '" + key + "', which is not a feature (the features of this project: " +
+                feat_list(known) + ")"
+            ret false
+        end
+        list := value.ObjectGet(tbl, key)
+        if not value.IsArray(list):
+            why = "salam.toml: [feature_files] '" + key + "' must be a list of paths"
+            ret false
+        end
+        is_kept := feat_has(enabled, key)
+        repeat value.ArrayLen(list) in i:
+            item := value.ArrayGet(list, i)
+            if not value.IsString(item):
+                why = "salam.toml: [feature_files] '" + key + "' must list paths as strings"
+                ret false
+            end
+            entry := value.AsString(item)
+            if str.Len(entry) == 0 or str.StartsWith(entry, "/") or str.Contains(entry, "..") or
+                str.Contains(entry, "\\"):
+                why = "salam.toml: [feature_files] '" + key + "': '" + entry +
+                    "' is not a path inside the project"
+                ret false
+            end
+            if not os.Exists(pth.PathJoin(dir, entry)):
+                why = "salam.toml: [feature_files] '" + key + "': '" + entry + "' does not exist"
+                ret false
+            end
+            if is_kept:
+                kept.Push(entry)
+            else:
+                off.Push(entry)
+            end
+        end
+    end
+    fo.FeatureFilesSet(kept, off)
+    ret true
+end
+
 @en "ProfileNames"
 @fa "نام نمایه ها"
 pub func ProfileNames(dir: str, out &: Vector<str>):
@@ -814,7 +884,7 @@ pub func ApplyFeatures(
     FeatureNames(dir, known)
     feat_const("SALAM_FEATURES", enabled, consts)
     feat_const("SALAM_KNOWN_FEATURES", known, consts)
-    ret true
+    ret feat_files(dir, known, enabled, why)
 end
 
 @en "ReadProfile"

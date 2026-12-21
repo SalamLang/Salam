@@ -163,7 +163,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
-- Intro programming books: the Persian book has space between paragraphs and chapter groups in the contents, keeps headings with their text, shows program output like the code above it, puts formulas on their own line, writes numbers in code with Persian digits, and has two diagrams. Both books have contributor pages without placeholder text. Fixes #1314, #1315, #1317, #1323, #1324, #1325, #1326 and #1327. Part of #1322 and #1372.
+- Intro programming books: the Persian book has space between paragraphs and chapter groups in the contents, keeps headings with their text, shows program output like the code above it, puts formulas on their own line, writes numbers in code with Persian digits, and has two diagrams. Both books have contributor pages without placeholder text. Fixes #1314, #1315, #1317, #1319, #1323, #1324, #1325, #1326 and #1327. Part of #1322 and #1372.
 - `salam check` of a large file with many `switch` arms that run on into the next one no longer takes time that grows with arms times file size: the quick fix read the whole file again for every arm. Fixes #6211.
 - `salam check` and builds no longer slow down badly in a function with thousands of string locals or `defer` statements: the ownership checks walked the whole body again for every local. Fixes #6151.
 - `api`: the lists of an output struct that a handler returns are also freed when the field name has more than one word, and when the list is inside a struct one level down and the handler returns struct literals. Part of #5873.

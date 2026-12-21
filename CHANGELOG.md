@@ -169,7 +169,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
-- A web page with two `Outlet` elements (or two `content:` places) in the two arms of an `if` shows one instance of what goes there: its state is kept when the condition flips, and its code is written once. Before, each arm had its own copy that started again after every flip. Hooks still run on each move, and list rows with their own state still start again. Places that can show at the same time, places inside `each`, and `--ssr` builds work as before; a page with a path parameter still starts again. Part of #5034.
+- A web page with two `Outlet` elements (or two `content:` places) in the two arms of an `if` shows one instance of what goes there: its state is kept when the condition flips, and its code is written once. Before, each arm had its own copy that started again after every flip. Hooks still run on each move, and list rows with their own state still start again. Places that can show at the same time and places inside `each` work as before; a page with a path parameter still starts again. Part of #5034.
 - `db.postgres`: a program built with the database mock compiles again. The mock lacked the functions behind `CopyFrom` and `CopyTo`, which now report failure there.
 - `salam test --cover` also covers the files of a package directory and of a local package that a test reaches, writes function and branch records to the lcov file and the table, and has `--cover-min=PERCENT` to fail a run below a line coverage (#376).
 - web pages: `{name}` in a string of a component that uses itself now shows the value. Before, the braces stayed on the page as text (#6276).

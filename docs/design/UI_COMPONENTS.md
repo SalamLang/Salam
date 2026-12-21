@@ -83,8 +83,7 @@ use site with an element `content:` (Persian `محتوا`), once per element,
 anywhere in its body (so also in two boxes or in both branches of an `if`;
 content that keeps state gets its own copy in each place, except that
 places in different arms of an `if` share one in a web build, so it keeps its
-state when the condition flips; `--ssr` builds and places inside `each` do not
-share); `Card` is `box: radius = theme.radius.md ... content: end end`.
+state when the condition flips; places inside `each` do not share); `Card` is `box: radius = theme.radius.md ... content: end end`.
 A named slot is `slot: name = "actions" end` (Persian
 `جایگاه: نام = "کنش" پایان`) and the use site fills it with
 `slot = "actions"` (`جایگاه = "کنش"`) on an element. It is expanded at compile

@@ -988,6 +988,28 @@ console.log("voice input");
   }
 }
 
+console.log("memory");
+const keepSession = await account("keeps@test.ir", "Keeps");
+await api("POST", "/admin/subscriptions", session, { email: "keeps@test.ir", plan: "unlimited", note: "memory test" });
+const rssNow = async () => (await api("GET", "/admin/summary", session)).json.memory.rss_mb;
+const picture = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(1000000, 7)]).toString("base64");
+async function sendPicture() {
+  const own = (await api("POST", "/chats", keepSession, {})).json.chat.id;
+  const sent = await api("POST", `/chats/${own}/messages`, keepSession, { text: "look", files: [{ name: "big.png", data: picture }] });
+  for (let i = 0; i < 60; i += 1) {
+    const r = await api("GET", `/chats/${own}/messages/${sent.json.assistant.id}`, keepSession);
+    if (r.json.status !== "pending") return r.json.status;
+    await new Promise((ok) => setTimeout(ok, 500));
+  }
+  return "pending";
+}
+for (let i = 0; i < 3; i += 1) await sendPicture();
+const before = await rssNow();
+const statuses = [];
+for (let i = 0; i < 10; i += 1) statuses.push(await sendPicture());
+const after = await rssNow();
+check("answered chats with pictures do not pile up in memory", statuses.every((v) => v === "done") && after - before < 12, { before, after, statuses });
+
 console.log("limits and revocation");
 let limited = 0;
 const tries = Number(process.env.HOURLY ?? 8) + 1;

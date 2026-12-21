@@ -1,0 +1,77 @@
+package main
+
+import net.api
+import net.http
+import net.router
+import net.mime
+import net.tcp
+import os
+
+mut spool_dir := ""
+
+struct Doc:
+    pub title: str = ""
+    pub file: api.Upload = api.Upload {}
+end
+
+func upload(req: api.Request): str throw:
+    mut args := Doc {}
+    try api.Read(req, args, "")
+    inside := os.ListDir(spool_dir).Len()
+    ret "on disk " + args.file.OnDisk() + ", size " + args.file.size + ", files while handling " + inside
+end
+
+func w_upload(h: i64):
+    req := api.Begin(h, "POST", "/doc")
+    try:
+        r := upload(req)
+        api.Send(req, r)
+    catch e:
+        api.WriteProblem(req, api.ProblemOf(req, e, false))
+    end
+    api.End(req)
+end
+
+func send_file(port: int, size: int):
+    mut text := ""
+    repeat size / 1000:
+        text += "0123456789".Repeat(100)
+    end
+    mut w := mime.NewMultipartWriter()
+    mime.WriteField(w, "title", "t")
+    mime.WriteFileStr(w, "file", "a.bin", "application/octet-stream", text)
+    buf := mime.CloseWriter(w)
+    c := tcp.Dial("127.0.0.1", port)
+    head := "POST /doc HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: " + mime.ContentTypeHeader(w) + "\r\nContent-Length: " + buf.len + "\r\n\r\n"
+    _w1 := tcp.Write(c, head)
+    _w2 := tcp.WriteBytes(c, buf.data, buf.len)
+    mut got := ""
+    mut part := tcp.Read(c, 4096)
+    until part.Len() > 0:
+        got += part
+        part = tcp.Read(c, 4096)
+    end
+    tcp.Close(c)
+    at := got.Find("\r\n\r\n")
+    println size, "bytes:", got.Substr(9, 3), got.Substr(at + 4, got.Len() - at - 4)
+end
+
+func main:
+    spool_dir = os.TempDir() + "/salam_api_spool_en"
+    os.RemoveAll(spool_dir)
+    os.MkdirAll(spool_dir)
+    http.SetSpoolDir(spool_dir)
+    mut s := api.Settings { request_id = false, access_log = false }
+    s.formats.Push("form")
+    s.upload_limit = "8mb"
+    api.Configure(s)
+    mut r := router.NewRouter()
+    router.Post(r, "/doc", w_upload)
+    mut srv := http.NewServer(0)
+    http.Use(srv, r)
+    port := http.RunBackgroundPort(srv)
+    send_file(port, 2000)
+    send_file(port, 3000000)
+    println "files left:", os.ListDir(spool_dir).Len()
+    os.RemoveAll(spool_dir)
+end

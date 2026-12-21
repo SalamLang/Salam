@@ -22,6 +22,7 @@ import time
 import sync
 import conv
 import db
+import db.redis
 
 @en "DefaultCookieName"
 @fa "نام پیش فرض کوکی"
@@ -34,12 +35,14 @@ pub const DefaultMaxAge := 86400
 const _csrf_key := "_csrf_token"
 
 mut _sessions := HashMap {} as HashMap<str, Session>
-mut _mu := sync.Mutex {}
-mut _rmw := sync.Mutex {}
+mut _mu := sync.NewMutex()
+mut _rmw := sync.NewMutex()
+mut _store_mu := sync.NewMutex()
 mut _cookie_name := "salam_sid"
 mut _max_age := 86400
 mut _secure := false
 mut _same_site := "Lax"
+mut _absolute_age := 0
 mut _gc_hits := 0
 mut _stores := Vector {} as Vector<dyn Store>
 
@@ -213,8 +216,8 @@ pub struct SqlStore:
     pub func Cleanup(now: i64): int:
         sync.Lock(this.lock)
         this.conn.Exec(
-            "DELETE FROM " + this.table + " WHERE max_age > 0 AND last_seen + max_age < " +
-                conv.FormatInt(now)
+            "DELETE FROM " + this.table + " WHERE (max_age > 0 AND last_seen + max_age < " +
+                conv.FormatInt(now) + ")" + _absolute_clause(now)
         )
         n := this.conn.Changes() as int
         sync.Unlock(this.lock)
@@ -222,11 +225,104 @@ pub struct SqlStore:
     end
 end
 
+@en "RedisStore"
+@fa "انبار ردیس"
+pub struct RedisStore:
+    @en "client"
+    @fa "مشتری"
+    pub client: redis.Client
+    @en "prefix"
+    @fa "پیشوند"
+    pub prefix: str = "salam:session:"
+    @en "lock"
+    @fa "قفل"
+    pub lock: sync.Mutex = sync.Mutex {}
+
+    @en "Load"
+    @fa "بارگذاری"
+    pub func Load(id: str): Session:
+        sync.Lock(this.lock)
+        s := _redis_load(this.client, this.prefix, id)
+        sync.Unlock(this.lock)
+        ret s
+    end
+
+    @en "Save"
+    @fa "ذخیره"
+    pub func Save(s: Session):
+        sync.Lock(this.lock)
+        _redis_save(this.client, this.prefix, s)
+        sync.Unlock(this.lock)
+    end
+
+    @en "Delete"
+    @fa "حذف"
+    pub func Delete(id: str):
+        sync.Lock(this.lock)
+        redis.Del(this.client, this.prefix + id)
+        sync.Unlock(this.lock)
+    end
+
+    @en "Touch"
+    @fa "لمس"
+    pub func Touch(id: str, now: i64):
+        sync.Lock(this.lock)
+        mut s := _redis_load(this.client, this.prefix, id)
+        if s.id != "":
+            s.last_seen = now
+            _redis_save(this.client, this.prefix, s)
+        end
+        s.data.items.Free()
+        sync.Unlock(this.lock)
+    end
+
+    @en "Cleanup"
+    @fa "پاکسازی"
+    pub func Cleanup(_now: i64): int:
+        ret 0
+    end
+end
+
+func _redis_load(c: redis.Client, prefix: str, id: str): Session:
+    mut s := Session {}
+    raw := redis.Get(c, prefix + id)
+    if raw == "":
+        ret s
+    end
+    parts := raw.Split("|")
+    if parts.Len() == 4:
+        s.id = id
+        s.created_at = conv.ParseIntOr(parts.Get(0), 0)
+        s.last_seen = conv.ParseIntOr(parts.Get(1), 0)
+        s.max_age = conv.ParseIntOr(parts.Get(2), 0) as int
+        s.data = SessionData { items = _decode_items(parts.Get(3)) }
+    end
+    parts.FreeAll()
+    ret s
+end
+
+func _redis_save(c: redis.Client, prefix: str, s: Session):
+    raw := conv.FormatInt(s.created_at) + "|" + conv.FormatInt(s.last_seen) + "|" + conv.FormatInt(
+        s.max_age as i64
+    ) + "|" + _encode_items(s.data.items)
+    if s.max_age > 0:
+        redis.SetEx(c, prefix + s.id, raw, s.max_age)
+    else:
+        redis.Set(c, prefix + s.id, raw)
+    end
+end
+
+func _absolute_clause(now: i64): str:
+    if _absolute_age <= 0: ret "" end
+    ret " OR created_at + " + conv.FormatInt(_absolute_age as i64) + " < " + conv.FormatInt(now)
+end
+
 func _gen_id(): str:
     ret crypto.RandomToken(32)
 end
 
 func _is_expired(s: Session, now: i64): bool:
+    if _absolute_age > 0 and (now - s.created_at) > (_absolute_age as i64): ret true end
     if s.max_age <= 0: ret false end
     ret (now - s.last_seen) > (s.max_age as i64)
 end
@@ -255,15 +351,7 @@ func _drop_stored(id: str):
     end
 end
 
-func _ensure_mu():
-    if _mu.handle == null:
-        _rmw = sync.NewMutex()
-        _mu = sync.NewMutex()
-    end
-end
-
 func _mem_put(id: str, s: Session):
-    _ensure_mu()
     sync.Lock(_mu)
     c := _copy_session(s)
     _drop_stored(id)
@@ -272,14 +360,12 @@ func _mem_put(id: str, s: Session):
 end
 
 func _mem_delete(id: str):
-    _ensure_mu()
     sync.Lock(_mu)
     _drop_stored(id)
     sync.Unlock(_mu)
 end
 
 func _mem_load(id: str): Session:
-    _ensure_mu()
     sync.Lock(_mu)
     mut s := Session {}
     if _sessions.Has(id):
@@ -290,7 +376,6 @@ func _mem_load(id: str): Session:
 end
 
 func _mem_touch(id: str, now: i64):
-    _ensure_mu()
     sync.Lock(_mu)
     if _sessions.Has(id):
         mut s := _sessions.Get(id)
@@ -302,7 +387,6 @@ end
 
 func _mem_cleanup(now: i64): int:
     mut dead := Vector {} as Vector<str>
-    _ensure_mu()
     sync.Lock(_mu)
     it := _sessions.Iter()
     until it.HasNext():
@@ -322,10 +406,13 @@ func _mem_cleanup(now: i64): int:
 end
 
 func _active(): dyn Store:
+    sync.Lock(_store_mu)
     if _stores.Len() == 0:
         _stores.Push(MemoryStore {})
     end
-    ret _stores.Get(0)
+    st := _stores.Get(0)
+    sync.Unlock(_store_mu)
+    ret st
 end
 
 func _store_touch(id: str, ok &: bool): Session:
@@ -412,18 +499,28 @@ pub func Configure(cookie_name: str, max_age_seconds: int, secure: bool, same_si
     _same_site = same_site
 end
 
+@en "SetAbsoluteMaxAge"
+@fa "تنظیم حداکثر عمر کل"
+pub func SetAbsoluteMaxAge(seconds: int):
+    _absolute_age = seconds
+end
+
 @en "UseStore"
 @fa "استفاده از انبار"
 pub func UseStore(st: dyn Store):
+    sync.Lock(_store_mu)
     _stores.Clear()
     _stores.Push(st)
+    sync.Unlock(_store_mu)
 end
 
 @en "UseMemoryStore"
 @fa "استفاده از انبار حافظه"
 pub func UseMemoryStore():
+    sync.Lock(_store_mu)
     _stores.Clear()
     _stores.Push(MemoryStore {})
+    sync.Unlock(_store_mu)
 end
 
 @en "CleanupExpired"
@@ -467,7 +564,6 @@ pub func Destroy(id: str): _active().Delete(id) end
 @fa "ذخیره مقدار"
 pub func StoreValue(id: str, key: str, value: str): bool:
     st := _active()
-    _ensure_mu()
     sync.Lock(_rmw)
     mut s := st.Load(id)
     if s.id == "":
@@ -587,6 +683,12 @@ end
 @fa "انبار اس کیو ال جدید"
 pub func NewSqlStore(conn: dyn db.Connection, table: str): SqlStore:
     ret SqlStore { conn = conn, table = table, lock = sync.NewMutex() }
+end
+
+@en "NewRedisStore"
+@fa "انبار ردیس جدید"
+pub func NewRedisStore(client: redis.Client, prefix: str): RedisStore:
+    ret RedisStore { client = client, prefix = prefix, lock = sync.NewMutex() }
 end
 
 @en "StartLazy"

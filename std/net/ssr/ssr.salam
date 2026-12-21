@@ -19,6 +19,7 @@ import net.http
 import net.router
 import net.mime
 import net.devreload
+import net.metrics
 import net.internal.rendergate
 import io
 import encoding.json
@@ -144,6 +145,12 @@ mut _pc_cap_h := Vector {} as Vector<i64>
 mut _pc_cap_body := Vector {} as Vector<str>
 
 mut _pc_cap_bad := Vector {} as Vector<bool>
+
+mut _mx_on := false
+
+mut _mx_req := metrics.NewCounter("ssr_requests_total", "Requests answered, by method, kind and status.")
+
+mut _mx_time := metrics.NewHistogram("ssr_request_duration_seconds", "Time from the start of a request to its answer.")
 
 @en "RequestInfo"
 @fa "اطلاعات‌درخواست"
@@ -1579,6 +1586,75 @@ func _form_endpoint(c: i64):
     end
 end
 
+func _mx_method(m: str): str:
+    ret match m:
+        "GET": "GET" end
+        "HEAD": "HEAD" end
+        "POST": "POST" end
+        "PUT": "PUT" end
+        "DELETE": "DELETE" end
+        "PATCH": "PATCH" end
+        "OPTIONS": "OPTIONS" end
+        else: "other" end
+    end
+end
+
+func _mx_done(c: i64, kind: str, began: i64):
+    ms := sync.NowMs() - began
+    m := metrics.Label("method", _mx_method(http.Method(c)))
+    k := metrics.Label("kind", kind)
+    s := metrics.Label("status", conv.FormatInt(http.Status(c) as i64))
+    labels := m + "," + k + "," + s
+    metrics.IncLabels(_mx_req, labels)
+    metrics.ObserveLabels(_mx_time, k, ms)
+    _free(m)
+    _free(k)
+    _free(s)
+    _free(labels)
+end
+
+func _mx_fallback(c: i64):
+    if not _mx_on:
+        _fallback(c)
+        ret
+    end
+    began := sync.NowMs()
+    _fallback(c)
+    _mx_done(c, "page", began)
+end
+
+func _mx_fn(c: i64):
+    if not _mx_on:
+        _fn_endpoint(c)
+        ret
+    end
+    began := sync.NowMs()
+    _fn_endpoint(c)
+    _mx_done(c, "function", began)
+end
+
+func _mx_form(c: i64):
+    if not _mx_on:
+        _form_endpoint(c)
+        ret
+    end
+    began := sync.NowMs()
+    _form_endpoint(c)
+    _mx_done(c, "form", began)
+end
+
+func _mx_endpoint(c: i64):
+    want := env.Get("SALAM_SSR_METRICS_TOKEN")
+    if want.Len() > 0:
+        given := http.Header(c, "Authorization")
+        if not str.StartsWith(given, "Bearer ") or not _same(want, given.Substr(7, given.Len() - 7)):
+            _reject(c, 403, "forbidden")
+            ret
+        end
+    end
+    metrics.Handler(c)
+end
+
 @en "SetDevProxy"
 @fa "تنظیم پروکسی توسعه"
 pub func SetDevProxy(rules: str, strip: bool):
@@ -1935,11 +2011,16 @@ end
 @fa "نصب"
 pub func Mount(r &: router.Router):
     SetGzipFromEnv()
-    router.Post(r, "/_salam/fn/:name", _fn_endpoint)
-    router.Post(r, "/_salam/form/:name", _form_endpoint)
+    path := env.Get("SALAM_SSR_METRICS")
+    if str.StartsWith(path, "/") and not str.StartsWith(path, "/_salam/"):
+        _mx_on = true
+        router.Get(r, path, _mx_endpoint)
+    end
+    router.Post(r, "/_salam/fn/:name", _mx_fn)
+    router.Post(r, "/_salam/form/:name", _mx_form)
     router.Get(r, "/_salam/session", _session_endpoint)
     router.Post(r, "/_salam/cache/purge", _cache_endpoint)
-    router.SetFallback(r, _fallback)
+    router.SetFallback(r, _mx_fallback)
 end
 
 @en "SetCache"

@@ -147,6 +147,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A NUL byte in the head of a request to the `net.http` server (in the path or in a header) is answered with `400 Bad Request` at once. Before, the head search stopped at the byte, the server waited for the rest of the head, and the connection was closed after the idle time with nothing written. A NUL byte in a body is still passed to the handler. Fixes #6114.
 - The `net.http` server checks the version in the request line: `HTTP/2.0` or `HTTP/9.9` gets `505 HTTP Version Not Supported`, and a version that is not `HTTP/digit.digit` (`HTXP/1.1`, `HTTP/1.11`) or a request line with no version gets `400 Bad Request`, both closing the connection. Before, all of them were answered as HTTP/1.1. Fixes #6113.
 - The `net.http` server answers `HTTP/1.1 100 Continue` to a request with `Expect: 100-continue` when the body has not arrived yet. Before, cURL and other clients waited a second (their own timeout) before they sent a body; a request that is refused for its size (413) is still answered at once. Fixes #6112.
 - A typed API route no longer needs seconds of CPU to read a query string or form body with many fields: finding the repeated keys compared every field with all the others. A query of 30000 fields (60 KB) took 15 s and now takes under half a second; the cost grows in step with the number of fields. Fixes #6111.

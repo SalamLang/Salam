@@ -120,7 +120,7 @@ A form without JavaScript posts to `POST /_salam/form/<Name>` with
 `Content-Type: application/x-www-form-urlencoded` or `multipart/form-data` (text
 fields; a file never fills a parameter; any other type answers 415). A
 form may also post to a literal path: `POST /contact` reaches the server func
-`Contact` when no router route answers the POST (a page at that path keeps answering GET) (one path segment, the name matched
+`Contact` when no router route answers the POST (a page at that path keeps answering GET) (the name is the last segment of the path, so `POST /en/contact` works too, matched
 exactly or, when that finds nothing, without regard to letter case and only if
 one func fits). The fields become the arguments of the server func of that name, so its
 parameters are `str` or `str?`. The answer is a page, as post/redirect/get: a

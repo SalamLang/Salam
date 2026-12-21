@@ -166,6 +166,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- SSR: a form with a literal action under a nested path (`action = "/fa/contact"`) reaches the server func named by the last segment instead of answering 404. Router routes that answer POST keep priority (#6248).
 - A page server with several worker processes (`SALAM_SSR_WORKERS`) drops purged pages in all of them: `ssr.CachePurge`, `ssr.CachePurgeTag`, `ssr.CacheClear` and the purge route reached only the process that handled the call
 - The name of a function can be passed where a `func (...)` value is expected (`apply(double, 3)`, `f = double`, `ret double`, a `func` field). It failed with E012 about `i64`, also inside page click handlers
 - A Persian struct can satisfy an interface of a std package, such as `session.Store` or `tui.Widget`, by giving its methods the Persian names the interface declares. Before, `check` reported every method as missing. (#6234)

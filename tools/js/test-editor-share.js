@@ -8,6 +8,24 @@ if (!file) {
   );
   process.exit(2);
 }
+function unpack(z) {
+  const bytes = Buffer.from(z.replace(/-/g, "+").replace(/_/g, "/"), "base64");
+  const out = [];
+  let i = 0;
+  while (i < bytes.length) {
+    const t = bytes[i++];
+    if (t < 128) {
+      for (let k = 0; k <= t; k++) out.push(bytes[i++]);
+    } else {
+      const len = t - 128 + 3;
+      const d = bytes[i] * 256 + bytes[i + 1];
+      i += 2;
+      for (let k = 0; k < len; k++) out.push(out[out.length - d]);
+    }
+  }
+  return Buffer.from(out).toString("utf8");
+}
+
 (async () => {
   const srv = http
     .createServer((q, r) => {
@@ -60,6 +78,20 @@ if (!file) {
     (await p.textContent("#share-code .icon-btn-lbl")) == "Share",
     "label restored",
   );
+  ok(
+    (await p.evaluate(() => location.href)) === link,
+    "address bar shows the link",
+  );
+  await p.evaluate(() => {
+    const t = document.getElementById("code");
+    t.value += "\n";
+    t.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await p.waitForTimeout(300);
+  ok(
+    (await p.evaluate(() => location.hash)) === "",
+    "editing drops the stale link from the address bar",
+  );
   const q = await open(link);
   ok((await q.inputValue("#code")) === code, "hydrated code");
   ok((await q.evaluate(() => location.hash)) === "", "hash cleared");
@@ -77,14 +109,15 @@ if (!file) {
   });
   await hc.waitForTimeout(400);
   ok((await hc.inputValue("#code")) === "a", "hashchange hydrates");
-  await hc.evaluate(() => {
-    document.getElementById("code").value = "x".repeat(40000);
-  });
+  const noise = require("crypto").randomBytes(30000).toString("base64");
+  await hc.evaluate((t) => {
+    document.getElementById("code").value = t;
+  }, noise);
   await hc.click("#share-code");
   await hc.waitForTimeout(100);
   ok(
     (await hc.textContent("#share-code .icon-btn-lbl")) == "Too long to share",
-    "too long message",
+    "too long message " + (await hc.textContent("#share-code .icon-btn-lbl")),
   );
   await p.click("#lang-seg [data-value=fa]");
   await p.waitForTimeout(200);
@@ -92,6 +125,34 @@ if (!file) {
     (await p.textContent("#share-code .icon-btn-lbl")).replace("\u200c", "") ==
       "اشتراکگذاری",
     "fa label",
+  );
+  const long = Array.from(
+    { length: 120 },
+    (_, i) => '    println "line ' + (i % 7) + '"\n',
+  ).join("");
+  const longCode = "func main:\n" + long + "    ret 0\nend\n";
+  const lp = await open(base);
+  await lp.evaluate((c) => {
+    document.getElementById("code").value = c;
+  }, longCode);
+  await lp.click("#share-code");
+  await lp.waitForTimeout(200);
+  const zlink = await lp.evaluate(() => location.href);
+  ok(zlink.includes("#z="), "long program is shared compressed");
+  ok(
+    zlink.length < longCode.length,
+    "compressed link is shorter than the code",
+  );
+  ok(
+    unpack(zlink.split("#z=")[1].split("&")[0]) === longCode,
+    "independent decoder reads the link",
+  );
+  const zq = await open(zlink);
+  ok((await zq.inputValue("#code")) === longCode, "compressed link hydrates");
+  const bomb = await open(base + "#z=" + "gH__".repeat(2000));
+  ok(
+    (await bomb.inputValue("#code")).length < 5000,
+    "bad compressed data ignored",
   );
   await b.close();
   srv.close();

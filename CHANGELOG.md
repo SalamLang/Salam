@@ -169,6 +169,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A lambda that grows a captured `Vector` or `HashMap` (or a struct holding one) whose variable is still used afterwards is now error E377. Such code compiled and left the outer variable pointing at freed memory. Grow it outside the lambda, or keep it in a one-element Vector and grow `box.Ref(0)`. Fixes #6275.
 - `salam check` of a page project does less repeated work: the server pass collects the web state assignments once instead of walking the whole program for each struct value, layout value names and JavaScript taken names are looked up in a map, and running a layout generator no longer copies every syntax node. Diagnostics and output are unchanged. User CPU time of a component check: the Salam site 39.6 s to 34.6 s, a generated 100 route project 11.0 s to 9.4 s. Part of #5931.
 - A web page with two `Outlet` elements (or two `content:` places) in the two arms of an `if` shows one instance of what goes there: its state is kept when the condition flips, and its code is written once. Before, each arm had its own copy that started again after every flip. Hooks still run on each move, and list rows with their own state still start again. Places that can show at the same time and places inside `each` work as before; a page with a path parameter still starts again. Part of #5034.
 - The default build does less work. The program unit no longer carries the constant tables

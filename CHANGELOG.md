@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A `db.Pool` connection can bind parameters. `db.NewPoolOpenBound(limit, open)` takes an opener that returns a `dyn db.BoundConnection` (`sqlite.BoundConn`, `mysql.BoundConn` or `postgres.BoundConn`), `db.AddBound(pool, c)` adds one, and `db.ArgsConn(pool, lease)` gives the leased connection as a `dyn db.ArgsConnection`. A lease without binding gives one whose `Ok()` is false. `db.NewPoolOpen`, `db.Add` and `db.Conn` work as before. Checked on SQLite, PostgreSQL 16 and MariaDB 11.4. Fixes #5868.
+- A page server can stream a route: list it in `public/_stream` and the answer starts with preload links for the style sheet and the script before the render runs, so the browser fetches them while server functions work. The status is always 200 on such a route. See "Streamed routes" in docs/design/SERVER.md. Part of #6240.
 - `db.postgres` can load and export rows with COPY: `CopyFrom(db, sql, data)` runs `COPY ... FROM STDIN` and returns the number of rows, and `CopyTo(db, sql, ok)` returns the output of `COPY ... TO STDOUT`. Before, `COPY FROM STDIN` was refused and the output of `COPY TO STDOUT` was dropped. Part of #5868.
 - A page sets how it prints with `paper size = "A4 landscape"` and `paper margin = "1cm 15mm"` (Persian `اندازه کاغذ` and `حاشیه کاغذ`, where `افقی` and `عمودی` also work). They write the CSS `@page` rule; nothing is written when neither is set. A value with characters outside letters, digits, spaces, `.`, `-` and `%` is left out. Fixes #852.
 - The playground has a Format button (also Ctrl+S or Cmd+S) that runs the `salam format` formatter on the editor text, in English and Persian programs. Undo brings the old text back. Fixes #1252.
@@ -167,6 +169,13 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - Passing a lambda or other Salam function value to a `func` parameter of an `extern` C function is now a compile error instead of a crash; declare the parameter `void*` and pass `&name` (#6260).
+- web pages: `{name}` in a string of a component now shows the value when the parameter or variable is not a fixed literal (a constant, page state, a component's own state, a call or an expression). Before it showed the name, an internal name such as `__salam_ws_0`, or nothing. State that is read only through `{name}` now redraws when a handler changes it.
+- The query functions written by `salam sql generate` (`db.sql` `Generate`) release their result with `db.FreeRows`, also when the query fails. Before, each `:one` or `:many` call kept a few bytes: 1.6 million SQLite calls peaked at 53 MB, now 12 MB like 80000 calls. Generate the files again to get the change. Part of #5887.
+- The language server checks a project with `[features]` the way `salam build` does: the `default` features are on, and the new `profile` and `features` settings choose others. Before, code under `if NAME:` of a feature was always read as off. Part of #5876.
+- A page server passes the trace of a request on: `ssr.OutboundGet` and `ssr.OutboundPost` send a `traceparent` header (the trace id of the request with a new span id, unless the call already has one), `ssr.TraceParent()` gives the same header for other clients, and with `SALAM_SSR_ACCESS_LOG=1` a request without the header gets a new trace, so the page server and the API log the same id. Fixes #5875.
+- A `catch` that ends with a `ret` computing a number from the error, such as `ret e.message.Len() + 1`, releases the error text now instead of leaking it. Part of #4452.
+- `api`: a handler whose output struct is kept in a local and then gets a list through one of its own methods no longer has that list freed by the wrapper, which left `store/` reading freed memory. Fixes #6245.
+- `api`: the lists of an output struct are also freed when local lists go into a struct kept in a local before it is returned, and when the list is up to three structs inside the output. Part of #5873.
 - A page server with several worker processes (`SALAM_SSR_WORKERS`) drops purged pages in all of them: `ssr.CachePurge`, `ssr.CachePurgeTag`, `ssr.CacheClear` and the purge route reached only the process that handled the call
 - The name of a function can be passed where a `func (...)` value is expected (`apply(double, 3)`, `f = double`, `ret double`, a `func` field). It failed with E012 about `i64`, also inside page click handlers
 - A Persian struct can satisfy an interface of a std package, such as `session.Store` or `tui.Widget`, by giving its methods the Persian names the interface declares. Before, `check` reported every method as missing. (#6234)
@@ -428,6 +437,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- web pages: `{name}` in a component string whose value is not a literal is now joined to the string like `"a " + name`, so a value that a page without state cannot know at build time, such as a function call, is error E129. Before, the build passed and the text was left out. Issue #6237.
 - `crypto.HashPassword` uses 600000 PBKDF2 rounds (`RecommendedPasswordRounds`) instead of 1000, so hashing a password and verifying such a hash each take about half a second of processor time. Stored hashes keep verifying, and `NeedsRehash` is true for the old 1000 round ones. Use `HashPasswordRounds(password, 1000)` where speed matters, for example in tests. The `vm` and `tree` interpreters run the PBKDF2 loop natively, because interpreted it would take minutes per hash. Fixes #5866.
 - Page server render cache: with `stale: n` in `public/_cache`, an expired page is now sent at once and rendered again in the background. Before, the old page was sent only when the render gate stayed busy. #6183.
 - The `net.http.session` `Store` interface has a new method, `Update(s: Session): bool`. A store you wrote yourself must add it. (#6209)

@@ -150,7 +150,13 @@ func ws_touch_stmt(a &: at.Ast, inst: int, from: int): int:
     ret st
 end
 
-func ws_mark_index(nid: int): int:
+func ws_mark_index(nid0: int): int:
+    mut nid := nid0
+    repeat g_lo_ws_alias.Len() in k:
+        if g_lo_ws_alias.Get(k) == nid0:
+            nid = g_lo_ws_alias_of.Get(k)
+        end
+    end
     repeat g_lo_wi_mark.Len() in i:
         if g_lo_wi_mark.Get(i) == nid:
             ret i
@@ -680,6 +686,53 @@ func ws_follow_js(): str:
         i += 2
     end
     ret s
+end
+
+func ws_moves(a &: at.Ast, nid: int, inside: bool):
+    if nid == 0:
+        ret
+    end
+    within := inside or lo_is_shared(nid)
+    if within and ln_rx_is_comp(a, nid):
+        idx := ws_mark_index(nid)
+        each id in g_lo_rt_regions:
+            if id == idx:
+                ret
+            end
+        end
+        if idx >= 0 and ws_kind(idx) != WS_MULTI:
+            ln_rx_add(g_lo_ws_moves, idx)
+        end
+    end
+    n := at.Get(a, nid)
+    ws_moves(a, n.b, within)
+    ws_moves(a, n.c, within)
+    repeat n.list.Len() in i:
+        ws_moves(a, n.list.Get(i), within)
+    end
+end
+
+func ws_moves_runtime(runtime: str): str:
+    mut ids := ""
+    each id in g_lo_ws_moves:
+        ids += (ids.Len() > 0 ? ", " : "") + co.U64Toa(id as u64) + ": 1"
+    end
+    mut s := "var __salam_moves = {" + ids + "};\nvar __salam_gone = {};\n" + runtime
+    s = str.Replace(
+        s,
+        "function __salam_release(j) {\n",
+        "function __salam_release(j) {\n    __salam_gone[j] = 1;\n"
+    )
+    s = str.Replace(
+        s,
+        "    var fresh = [], guard = 0;\n",
+        "    var fresh = [], guard = 0;\n    __salam_gone = {};\n"
+    )
+    ret str.Replace(
+        s,
+        "        delete __salam_ready[j];\n        __salam_render(j, fresh);\n",
+        "        var moved = __salam_gone[j] && __salam_moves[j];\n        __salam_gone[j] = 0;\n        if (!moved) {\n            delete __salam_ready[j];\n        }\n        __salam_render(j, fresh);\n        if (moved && __salam_hk_n) {\n            __salam_hk_new(j, 0);\n        }\n"
+    )
 end
 
 func ws_order_in(wc &: WsCtx, a &: at.Ast, nid: int, order &: Vector<int>):
@@ -2386,6 +2439,9 @@ pub func PrepareWebState(log: lg.Logger, pack: lp.Langpack, a &: at.Ast, prog: i
         ws_regions(r, a, lb)
     end
     ws_split_children(a, lb, -1)
+    if g_lo_ws_shared.Len() > 0:
+        ws_moves(a, lb, false)
+    end
     count := g_lo_wi_mark.Len()
     if count == 0:
         ret 0
@@ -2464,6 +2520,13 @@ pub func PrepareWebState(log: lg.Logger, pack: lp.Langpack, a &: at.Ast, prog: i
         mut mn := at.Get(a, m)
         mn.a = mk_str(a, ws_placeholder(i), m)
         at.Put(a, m, mn)
+        repeat g_lo_ws_alias.Len() in k:
+            if g_lo_ws_alias_of.Get(k) == m:
+                mut an := at.Get(a, g_lo_ws_alias.Get(k))
+                an.a = mk_str(a, ws_placeholder(i), m)
+                at.Put(a, g_lo_ws_alias.Get(k), an)
+            end
+        end
     end
     gen_std_close()
     dg.Free(quiet)
@@ -4611,5 +4674,8 @@ if (typeof __salam_static === "undefined" || !__salam_static) {
 }
 __salam_call_seen = {};
 `
+    if g_lo_ws_moves.Len() > 0:
+        ret ws_moves_runtime(s)
+    end
     ret s
 end

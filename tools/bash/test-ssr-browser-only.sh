@@ -47,6 +47,15 @@ else
     echo "no linker message"
 fi
 
+cp -R "$root/tests/$lang/ssr/browser_server_func" served
+if "$salam" build served --platform=web --ssr="$work/dist3" --no-color --log-level=error --lang="$lang" >served.log 2>&1; then
+    echo "the server func build did not fail"
+elif grep -q "$want" served.log; then
+    echo "a browser call in a server func is reported"
+else
+    cat served.log
+fi
+
 cp -R "$root/tests/$lang/ssr/browser_unreached" unreached
 if "$salam" build unreached --platform=web --ssr="$work/dist2" --no-color --log-level=error --lang="$lang" >unreached.log 2>&1; then
     echo "browser calls the server never runs are allowed"

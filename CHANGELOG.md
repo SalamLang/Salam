@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.postgres` can load and export rows with COPY: `CopyFrom(db, sql, data)` runs `COPY ... FROM STDIN` and returns the number of rows, and `CopyTo(db, sql, ok)` returns the output of `COPY ... TO STDOUT`. Before, `COPY FROM STDIN` was refused and the output of `COPY TO STDOUT` was dropped. Part of #5868.
 - A page sets how it prints with `paper size = "A4 landscape"` and `paper margin = "1cm 15mm"` (Persian `اندازه کاغذ` and `حاشیه کاغذ`, where `افقی` and `عمودی` also work). They write the CSS `@page` rule; nothing is written when neither is set. A value with characters outside letters, digits, spaces, `.`, `-` and `%` is left out. Fixes #852.
 - The playground has a Format button (also Ctrl+S or Cmd+S) that runs the `salam format` formatter on the editor text, in English and Persian programs. Undo brings the old text back. Fixes #1252.
 - `db.postgres` can read a large result one row at a time: `StreamArgs(query, args)` on `Database`, `Txn` and as a package function returns a `db.Rows` that holds only the current row. Until the last row is read or the rows are closed the connection is busy and other calls on it fail; an error in the middle of the result sets `Failed()`. `Query` and `QueryArgs` are unchanged. Reading 500000 rows of about 100 bytes peaked at 80 MB with `QueryArgs` and under 1 MB with `StreamArgs` (PostgreSQL 16, Linux x64, native static build). Part of #5868.
@@ -166,6 +167,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - A page server with several worker processes (`SALAM_SSR_WORKERS`) drops purged pages in all of them: `ssr.CachePurge`, `ssr.CachePurgeTag`, `ssr.CacheClear` and the purge route reached only the process that handled the call
+- A Persian struct can satisfy an interface of a std package, such as `session.Store` or `tui.Widget`, by giving its methods the Persian names the interface declares. Before, `check` reported every method as missing. (#6234)
+- `db.postgres` with a statement cache: a stale statement found inside a failed transaction is now released after the rollback. Before, the `DEALLOCATE` was refused and the statement stayed on the server until the connection closed. (#6252)
 - `db.Pool`: `db.Conn`, `db.Size`, `db.Idle` and `db.InUse` read the pool under its lock, so a thread can no longer read a freed list while another one adds a connection. They take the pool by reference. (#6198)
 - Sessions: `session.Save` and `Commit` no longer bring back a session that was destroyed after the request loaded it. The `Store` interface has a new method `Update(s): bool`, which changes a session only while it exists; `Save` creates one. A store you wrote yourself must add it, and `Session` has a `stored` field that says which of the two `session.Save` uses. (#6209)
 - `gui.webview` programs pass `salam check` for FreeBSD, OpenBSD, NetBSD and WASI targets instead of failing with a list of undefined functions. There is no window backend on these platforms: `webview.Create` reports that in `webview.LastError()` at run time. Part of #6119.

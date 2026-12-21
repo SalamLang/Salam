@@ -9,6 +9,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Added
 
 - Native pages have an accessibility tree (roles, names, values, states and focus) that `ui.AccessDump()` prints, and Android apps give it to TalkBack with touch exploration, click, text entry and slider steps. Not tried with a screen reader on a phone yet. Part of #5668.
+- `web.worker` starts a Web Worker from a Salam script and passes text both ways, so long work does not freeze the page. `docs/design/WEB_WORKERS.md` describes what is left for threads. Part of #5681.
+- `device.files` works on Windows: picking one or many files and "Save as" through the system's Open and Save dialogs. Cross compiled and linked, not run on Windows. Part of #5666.
 - `web.kv` is a key and value store on IndexedDB, and `web.opfs` reads and writes text files in the private file system of the browser. Both answer through a callback and report failure on targets without a browser. Part of #5679.
 - `device.transfer` works on Linux, Windows and macOS: downloads and uploads run in the running program, are kept on disk and go on at the next launch, and downloads continue with HTTP ranges. Windows was built, not run; macOS was only type checked. Part of #5691.
 - `device.printer` works on Windows: the printer list, printing a file with the program that owns it, and raw data (such as ESC/POS receipts) straight to the spooler. Paper, landscape and grayscale are refused for shell printing, because Windows takes them from that program. Built for x86-64 and x86 Windows, not run on Windows. Part of #5672.

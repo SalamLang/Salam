@@ -158,6 +158,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `api` metrics count a method outside the standard list as `other`, so clients that send made up methods can no longer add series without limit.
 - A bounded `db.Pool` no longer moves its storage while connections are added, so `db.Conn` on another thread cannot read freed memory.
 - A global or constant initialized from another array or struct now gets its own copy in the `vm` and `tree` interpreters and with `--platform=js`, as in native and C builds. Before, writing to it also changed the source, even a constant. Fixes #6193.
 - The C backend no longer stops with `expected expression` when a program uses an array constant of another package, such as `x := util.Table`, `each v in util.Table` or `util.Table[1]`. Fixes #6192.

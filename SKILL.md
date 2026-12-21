@@ -1951,10 +1951,11 @@ end
   buffer) / `HmacSha256Raw/HmacSha384Raw/HmacSha512Raw` (pointer+length, for
   binary keys), `HashPassword VerifyPassword Pbkdf2HmacSha256Hex`,
   `RandomHex RandomToken RandomBytes SecretEquals`. **`HashPassword` uses
-  only 1000 PBKDF2 rounds**; for new systems build the
-  `pbkdf2-sha256$<rounds>$<salt>$<hex>` string yourself with
-  `Pbkdf2HmacSha256Hex` and 600000 rounds (`VerifyPassword` reads the rounds
-  from the string). Compare secrets with `SecretEquals`, never `==`.
+  600000 PBKDF2 rounds** (about half a second); `NeedsRehash` finds older,
+  weaker hashes and `HashPasswordRounds(pw, 1000)` keeps tests fast
+  (`VerifyPassword` reads the rounds from the string). Password hashing does
+  not work in a `--platform=js` build.
+  Compare secrets with `SecretEquals`, never `==`.
   `Sha256Hex` of a `str` hashes only up to the first NUL. `HashStr HashBytes HashInt` are hash-table hashes, not cryptographic.
 
 ### Time, memory, testing

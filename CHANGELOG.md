@@ -148,6 +148,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `nav.Normalize` and the other path routines took time quadratic in the number of segments (a rescan of the whole string per segment, and a growing string join), so one request for a path of 30000 `/a` segments cost the ssr server 5.3 s of CPU before it answered 404. Segments are now split in one pass and joined with a builder: the same request takes 0.03 s. Fixes #6144.
 - On the vm and tree backends a generic function whose instance lives in another package no longer fails with `call to undefined function 'Swap_<pkg>_<Type>_collections'`: sorting a `Vector` of a struct declared in a user package, from inside that package (`sort.SortBy`), now works. Instances kept in a package's own program are found by name, as the ones of the main program already were (`stdlib/flamegraph_parse` and `stdlib/ml_hist_demo` passed on c and native only).
 - The expected output of `stdlib/sql/asserts` follows the `throw` that `salam sql generate` writes since #5988, and the one of `stdlib/video_vp8` (en and fa) counts the 186 checks the program runs. Fixes #6147.
 - `tools/bash/run-tests.sh` no longer drops every example after the first `.alsa` test on a host that has libasound: `alsa_available` reused the loop variable `dir`, so the rest of the section was looked up under `/sbin` and never run, while the run still ended with 0 failed. `run-tests.sh stdlib` ran 317 jobs before and runs 1878 now. Fixes #6105.

@@ -1339,11 +1339,13 @@ How it works:
   Only the buffer of the list is freed, not what its items point to. An output
   struct of the project (not a generic one) frees each of its public `Vector`
   fields the same way, when every field the handler sets is fresh and no local
-  list is named in two fields. The lists of a struct one level inside it are
-  freed when the handler returns struct literals written at the `ret`, the
-  inner struct is a literal inside that literal, and its lists are fresh in the
-  same way; a deeper struct, or a struct kept in a local first, is not
-  followed.
+  list is named in two fields. The struct may be written at the `ret` or kept in
+  one local first; a local list that goes into such a local struct is followed
+  when it is not used again after that line. A method call on the local struct
+  keeps today's behaviour, because the method may store a list that somebody
+  else holds. The lists of structs up to three levels inside the output are
+  freed when each of those structs is a literal, or a local that only that one
+  place uses, and its lists are fresh in the same way.
 - `tools/bash/test-api-rss.sh` builds the starter,
   `tests/en/api/input_memory` and `tests/en/api/output_lists`, sends thousands of valid, refused and large
   inputs and fails when the resident set grows. `ASAN=1` runs the same calls

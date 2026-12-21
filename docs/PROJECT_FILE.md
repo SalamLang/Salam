@@ -10,18 +10,18 @@ except `--sign`, which also reads the `salam.toml` next to that file.
 
 ## Package and project
 
-| table                          | keys                                                                                                                                                                                          | read by                                                               |
-| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| `[package]`                    | `name`, `version`, `salam` (oldest compiler, such as `">=0.7.0"`), `kind` (`"lib"` builds a shared library)                                                                                   | the package manager and `salam build`; see [PACKAGES.md](PACKAGES.md) |
-| `[lib]`                        | `export_pub`                                                                                                                                                                                  | library builds                                                        |
-| `[project]`                    | `type` (`cli`, `http`, `dsl`), `platforms`, `web` (`static`, `spa`, `ssr`)                                                                                                                    | `salam build`, `run` and `check`                                      |
-| `[web]`                        | `router` (`history`, `hash`), `base`, `server`, `storage`, `pwa` and its keys, `sitemap`, `robots`, `csp`, `static_pages`, `security`, `server_header`, `cors`, `long_cache`, `[web.headers]` | page builds of a project folder                                       |
-| `[lint]`                       | `max_elements`, `max_depth`, `max_handler`, `max_props`                                                                                                                                       | page builds of a project folder                                       |
-| `[design]`                     | `design`                                                                                                                                                                                      | page builds                                                           |
-| `[format]`                     | `line-width`                                                                                                                                                                                  | `salam format` and editor formatting                                  |
-| `[test]`                       | `dirs`, `exclude`, `backend`, `flags`                                                                                                                                                         | `salam test` with no path; see [TESTING.md](TESTING.md)               |
-| `[features]`, `[profile.NAME]` | `default` and one list of required features per feature; `features`, `default_features`, `debug`, `optimize`, `backend`                                                                       | `salam build`, `run`, `check` and `test`; see below                   |
-| `[dependencies]`, `[native]`   | see [PACKAGES.md](PACKAGES.md)                                                                                                                                                                | the package manager                                                   |
+| table                          | keys                                                                                                                                                                                                             | read by                                                               |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `[package]`                    | `name`, `version`, `salam` (oldest compiler, such as `">=0.7.0"`), `kind` (`"lib"` builds a shared library)                                                                                                      | the package manager and `salam build`; see [PACKAGES.md](PACKAGES.md) |
+| `[lib]`                        | `export_pub`                                                                                                                                                                                                     | library builds                                                        |
+| `[project]`                    | `type` (`cli`, `http`, `dsl`), `platforms`, `web` (`static`, `spa`, `ssr`)                                                                                                                                       | `salam build`, `run` and `check`                                      |
+| `[web]`                        | `router` (`history`, `hash`), `base`, `server`, `storage`, `pwa` and its keys, `sitemap`, `sitemap_lastmod`, `robots`, `csp`, `static_pages`, `security`, `server_header`, `cors`, `long_cache`, `[web.headers]` | page builds of a project folder                                       |
+| `[lint]`                       | `max_elements`, `max_depth`, `max_handler`, `max_props`                                                                                                                                                          | page builds of a project folder                                       |
+| `[design]`                     | `design`                                                                                                                                                                                                         | page builds                                                           |
+| `[format]`                     | `line-width`                                                                                                                                                                                                     | `salam format` and editor formatting                                  |
+| `[test]`                       | `dirs`, `exclude`, `backend`, `flags`                                                                                                                                                                            | `salam test` with no path; see [TESTING.md](TESTING.md)               |
+| `[features]`, `[profile.NAME]` | `default` and one list of required features per feature; `features`, `default_features`, `debug`, `optimize`, `backend`                                                                                          | `salam build`, `run`, `check` and `test`; see below                   |
+| `[dependencies]`, `[native]`   | see [PACKAGES.md](PACKAGES.md)                                                                                                                                                                                   | the package manager                                                   |
 
 ## [project] web and [web]
 
@@ -46,17 +46,18 @@ These keys shape what a page server (`web = "ssr"`) sends and what the build wri
 explained in [design/ROUTING.md](design/ROUTING.md) and in the lesson on
 [server rendering](https://www.salamlang.ir/learn/layout/server-rendering/#settings).
 
-| key             | meaning                                                                                                                        |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `sitemap`       | the site address, such as `"https://example.com"`; writes `sitemap.xml` and a `robots.txt` that names it                       |
-| `robots`        | `"noindex"` leaves a page out of the sitemap (set on the page); a `robots.txt` or `sitemap.xml` in `public/` is never replaced |
-| `csp`           | `"strict"` writes handlers as `data-salam-on-click` attributes, so a policy needs no `'unsafe-inline'`                         |
-| `static_pages`  | `true` leaves the script out of routes that are plain markup (`--ssr` builds)                                                  |
-| `security`      | `"strict"` adds `nosniff`, `X-Frame-Options: DENY`, a `Referrer-Policy` and `frame-ancestors 'none'`                           |
-| `server_header` | `false` removes `Server` and `X-Powered-By`                                                                                    |
-| `cors`          | an origin, `"*"` or `"none"` for `Access-Control-Allow-Origin` of `/assets/*` and fonts                                        |
-| `long_cache`    | folders whose files get a year of caching, such as `["fonts", "/img/"]`                                                        |
-| `[web.headers]` | one `Name = "value"` per header; a sub table such as `[web.headers."/admin/*"]` is for the paths it matches                    |
+| key               | meaning                                                                                                                        |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `sitemap`         | the site address, such as `"https://example.com"`; writes `sitemap.xml` and a `robots.txt` that names it                       |
+| `sitemap_lastmod` | `"build"` or a date such as `"2026-12-01"`; adds a `lastmod` to every `sitemap.xml` entry                                      |
+| `robots`          | `"noindex"` leaves a page out of the sitemap (set on the page); a `robots.txt` or `sitemap.xml` in `public/` is never replaced |
+| `csp`             | `"strict"` writes handlers as `data-salam-on-click` attributes, so a policy needs no `'unsafe-inline'`                         |
+| `static_pages`    | `true` leaves the script out of routes that are plain markup (`--ssr` builds)                                                  |
+| `security`        | `"strict"` adds `nosniff`, `X-Frame-Options: DENY`, a `Referrer-Policy` and `frame-ancestors 'none'`                           |
+| `server_header`   | `false` removes `Server` and `X-Powered-By`                                                                                    |
+| `cors`            | an origin, `"*"` or `"none"` for `Access-Control-Allow-Origin` of `/assets/*` and fonts                                        |
+| `long_cache`      | folders whose files get a year of caching, such as `["fonts", "/img/"]`                                                        |
+| `[web.headers]`   | one `Name = "value"` per header; a sub table such as `[web.headers."/admin/*"]` is for the paths it matches                    |
 
 `mode` and `base` in `page:` still work. When `page:` sets a `mode` that differs from
 `router`, the build stops with E264.

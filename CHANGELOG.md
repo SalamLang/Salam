@@ -157,6 +157,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `sitemap_lastmod` in the `[web]` table of `salam.toml` (`"build"` or a date such as `"2026-12-01"`) adds a `lastmod` to every `sitemap.xml` entry; another value is a warning. Part of #5939.
 - With `static_pages = true` the build says why a route still ships script: the build prints one line per route at the `info` log level (`static page /counter: ships script, the page has an event handler`), also for routes drawn at runtime and for a whole-build reason such as a layout script or a PWA. Part of #5937.
 - The head test now checks `lang` and `dir` on `<html>` in a browser across client navigation: from the site language to a route in `nl` and to one in a second language (`fa` with `rtl`, and `en` with `ltr` in the Persian twin), back and forward in history, and on a direct visit. Fixes #5938.
 - A refused plain form post now shows the page it was posted from again (status 422) with each `ssr.FormError` next to its field and the typed values put back (text, textarea, checkbox and radio; never password or file), instead of only a list of problems; without a `Referer` for a page that holds the form the list page is still sent. Part of #5936.

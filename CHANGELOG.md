@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- The playground has a Format button (also Ctrl+S or Cmd+S) that runs the `salam format` formatter on the editor text, in English and Persian programs. Undo brings the old text back. Fixes #1252.
 - `db.postgres` can read a large result one row at a time: `StreamArgs(query, args)` on `Database`, `Txn` and as a package function returns a `db.Rows` that holds only the current row. Until the last row is read or the rows are closed the connection is busy and other calls on it fail; an error in the middle of the result sets `Failed()`. `Query` and `QueryArgs` are unchanged. Reading 500000 rows of about 100 bytes peaked at 80 MB with `QueryArgs` and under 1 MB with `StreamArgs` (PostgreSQL 16, Linux x64, native static build). Part of #5868.
 - `db.mysql` can read a large result one row at a time: `StreamArgs(query, args)` on `Database`, `Txn` and as a package function returns a `db.Rows` that holds only the current row. Until the last row is read or the rows are closed the connection is busy and other calls on it fail with error 2014; an error in the middle of the result sets `Failed()`. `Query` and `QueryArgs` are unchanged. Checked against MariaDB 11.4 and MySQL 8.4. Part of #5900.
 - A route component can give its own `sitemap.xml` date with `og updated time = "2026-11-05"` (Persian `زمان به روزرسانی اوپن گراف`). It writes the `og:updated_time` meta tag and wins over `sitemap_lastmod`; a value that is not a date gives a warning. Part of #5939.

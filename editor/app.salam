@@ -94,6 +94,23 @@ mut fn_build_layout := (_a: str, _b: str): ret "" end
 mut fn_syntax_ok := (_a: str, _b: str): ret "" end
 mut fn_translate := (_a: str, _b: str): ret "" end
 mut fn_format := (_a: str, _b: str): ret "" end
+mut fn_fixes := (_a: str, _b: str): ret "" end
+mut fn_set_stdin := (_a: str, _b: str): ret "" end
+mut el_errfix := 0 as i64
+mut el_tabs := 0 as i64
+mut el_newfile := 0 as i64
+mut g_names := Vector {} as Vector<str>
+mut g_texts := Vector {} as Vector<str>
+mut g_active := -1
+mut g_main_text := ""
+mut g_err_file := -1
+mut g_fs_written := Vector {} as Vector<str>
+mut el_stdin := 0 as i64
+mut el_stdinbox := 0 as i64
+mut g_stdin := ""
+mut g_fix_from := Vector {} as Vector<int>
+mut g_fix_to := Vector {} as Vector<int>
+mut g_fix_text := Vector {} as Vector<str>
 mut run_timer := 0 as i64
 mut dd_open := false
 mut dd_sel := -1
@@ -202,6 +219,26 @@ func T(key: str): str:
         "err_fix":
             if g_lang == "fa": ret "راه‌حل: " end
             ret "Fix: "
+        end
+        "err_apply":
+            if g_lang == "fa": ret "اعمال راه‌حل: " end
+            ret "Apply fix: "
+        end
+        "stdin":
+            if g_lang == "fa": ret "ورودی برنامه" end
+            ret "Program input"
+        end
+        "stdin_hint":
+            if g_lang == "fa": ret "هر خط برای یک بار input" end
+            ret "One line for each input call"
+        end
+        "file_add":
+            if g_lang == "fa": ret "فایل تازه" end
+            ret "New file"
+        end
+        "file_delete":
+            if g_lang == "fa": ret "پاک کردن فایل" end
+            ret "Delete file"
         end
         "err_jump":
             if g_lang == "fa": ret "رفتن به خط خطا" end
@@ -1079,6 +1116,12 @@ func on_wasm_ready():
     fn_format = salam_js_call(
         g_module, "cwrap", "salam_web_format", "string", ["string", "string"]
     )
+    fn_fixes = salam_js_call(
+        g_module, "cwrap", "salam_web_fixes", "string", ["string", "string"]
+    )
+    fn_set_stdin = salam_js_call(
+        g_module, "cwrap", "salam_web_set_stdin", "string", ["string", "string"]
+    )
     g_wasm_ready = true
     g_wasm_error = ""
     dom.SetBool(el_run_btn, "disabled", false)
@@ -1141,8 +1184,218 @@ func load_preview(doc: str):
     el_preview = fresh
 end
 
+func files_key(): str:
+    mut k := ""
+    mut i := 0
+    until i < g_names.Len():
+        k += g_names.Get(i) + ":" + g_extra_text(i).Len() + ":" + g_extra_text(i) + ";"
+        i++
+    end
+    ret k
+end
+
+func g_extra_text(i: int): str:
+    if i == g_active: ret dom.GetValue(el_code) end
+    ret g_texts.Get(i)
+end
+
+func main_src(): str:
+    if g_active == -1: ret dom.GetValue(el_code) end
+    ret g_main_text
+end
+
+func workspace_flat(): Vector<str>:
+    mut flat := Vector {} as Vector<str>
+    flat.Push("main.salam")
+    flat.Push(main_src())
+    mut i := 0
+    until i < g_names.Len():
+        flat.Push(g_names.Get(i))
+        flat.Push(g_extra_text(i))
+        i++
+    end
+    ret flat
+end
+
+func sync_active():
+    if g_active == -1:
+        g_main_text = dom.GetValue(el_code)
+    else:
+        g_texts.Set(g_active, dom.GetValue(el_code))
+    end
+end
+
+func save_files():
+    mut flat := Vector {} as Vector<str>
+    mut i := 0
+    until i < g_names.Len():
+        flat.Push(g_names.Get(i))
+        flat.Push(g_extra_text(i))
+        i++
+    end
+    dom.StoreSetStr("salam_files", snippet.Serialize(flat))
+end
+
+func render_tabs():
+    dom.SetBool(el_tabs, "hidden", g_mode != "app")
+    mut html := "<button type=\"button\" class=\"tab" + (g_active == -1 ? " on" : "") +
+        "\" data-tab=\"-1\">main.salam</button>"
+    mut i := 0
+    until i < g_names.Len():
+        html += "<span class=\"tab-wrap" + (g_active == i ? " on" : "") + "\"><button type=\"button\" class=\"tab" +
+            (g_active == i ? " on" : "") + "\" data-tab=\"" + i + "\">" + esc_html(g_names.Get(i)) +
+            "</button><button type=\"button\" class=\"tab-x\" data-del=\"" + i + "\" aria-label=\"" +
+            esc_html(T("file_delete")) + "\">x</button></span>"
+        i++
+    end
+    if g_names.Len() < snippet.MaxFiles() - 1:
+        html += "<button type=\"button\" class=\"tab-add\" id=\"tab-add\" aria-label=\"" + esc_html(T("file_add")) + "\">+</button>"
+    end
+    dom.SetHtml(el_tabs, html)
+    tabs := dom.QueryAll("#tabs .tab")
+    mut k := 0
+    until k < dom.CountOf(tabs):
+        tb := dom.ItemAt(tabs, k)
+        which := dom.GetAttr(tb, "data-tab").ToInt()
+        dom.OnEvent(tb, "click", (): ret switch_tab(which) end)
+        k++
+    end
+    xs := dom.QueryAll("#tabs .tab-x")
+    k = 0
+    until k < dom.CountOf(xs):
+        which := dom.GetAttr(dom.ItemAt(xs, k), "data-del").ToInt()
+        dom.OnEvent(dom.ItemAt(xs, k), "click", (): ret delete_file(which) end)
+        k++
+    end
+    add := dom.QueryAll("#tabs .tab-add")
+    if dom.CountOf(add) > 0:
+        dom.OnEvent(dom.ItemAt(add, 0), "click", (): ret show_new_file() end)
+    end
+end
+
+func switch_tab(which: int):
+    if which == g_active: ret end
+    sync_active()
+    g_active = which
+    text := which == -1 ? g_main_text : g_texts.Get(which)
+    dom.SetValue(el_code, text)
+    history.Reset(text, 0, 0)
+    set_caret(0)
+    render_highlight()
+    render_tabs()
+end
+
+func show_new_file():
+    dom.SetBool(el_newfile, "hidden", false)
+    dom.SetValue(el_newfile, "")
+    dom.Call0(el_newfile, "focus")
+end
+
+func hide_new_file():
+    dom.SetBool(el_newfile, "hidden", true)
+end
+
+func file_exists(name: str): bool:
+    if name == "main.salam": ret true end
+    mut i := 0
+    until i < g_names.Len():
+        if g_names.Get(i) == name: ret true end
+        i++
+    end
+    ret false
+end
+
+func add_file(typed: str):
+    mut name := str.Trim(typed)
+    if name.Len() > 0 and name.Find(".") < 0: name += ".salam" end
+    if snippet.ValidName(name) == false or file_exists(name) or g_names.Len() >= snippet.MaxFiles() - 1:
+        dom.AddClass(el_newfile, "bad")
+        ret
+    end
+    dom.RemoveClass(el_newfile, "bad")
+    hide_new_file()
+    sync_active()
+    g_names.Push(name)
+    g_texts.Push("")
+    if g_example_id != "custom":
+        g_example_id = "custom"
+        rebuild_dropdown()
+    end
+    g_active = -1
+    switch_tab(g_names.Len() - 1)
+    save_files()
+    schedule_run()
+end
+
+func delete_file(which: int):
+    if which < 0 or which >= g_names.Len(): ret end
+    sync_active()
+    if g_active == which: g_active = -1 end
+    if g_active > which: g_active-- end
+    g_names.RemoveAt(which)
+    g_texts.RemoveAt(which)
+    text := g_active == -1 ? g_main_text : g_texts.Get(g_active)
+    dom.SetValue(el_code, text)
+    history.Reset(text, 0, 0)
+    render_highlight()
+    render_tabs()
+    save_files()
+    schedule_run()
+end
+
+func reset_files():
+    g_names.Clear()
+    g_texts.Clear()
+    g_active = -1
+    g_main_text = ""
+    dom.StoreSetStr("salam_files", "")
+    render_tabs()
+end
+
+func on_newfile_key(ev: i64):
+    key := dom.GetStr(ev, "key")
+    if key == "Enter":
+        dom.PreventDefault(ev)
+        add_file(dom.GetValue(el_newfile))
+    else key == "Escape":
+        dom.PreventDefault(ev)
+        hide_new_file()
+    end
+end
+
+func files_object(): i64:
+    obj_ctor := salam_js_global("Object")
+    files := obj_ctor()
+    mut i := 0
+    until i < g_names.Len():
+        dom.SetStr(files, g_names.Get(i), g_extra_text(i))
+        i++
+    end
+    ret files
+end
+
+func write_files_inline():
+    fs := dom.GetProp(g_module, "FS")
+    mut i := 0
+    until i < g_fs_written.Len():
+        _u := dom.CallS1(fs, "unlink", "/" + g_fs_written.Get(i))
+        i++
+    end
+    g_fs_written.Clear()
+    i = 0
+    until i < g_names.Len():
+        _w := dom.CallS2(fs, "writeFile", "/" + g_names.Get(i), g_extra_text(i))
+        g_fs_written.Push(g_names.Get(i))
+        i++
+    end
+end
+
 func cache_base(src: str): str:
-    ret g_mode + "|" + g_lang + "|" + src
+    mut head := g_mode + "|" + g_lang + "|"
+    if g_mode == "app" and g_stdin.Len() > 0:
+        head += g_stdin.Len() + ":" + g_stdin + "|"
+    end
+    ret head + files_key() + "|" + src
 end
 
 func cache_has(base: str): bool:
@@ -1185,6 +1438,8 @@ func call_compiler(src: str, lang: str, mode: str): Outputs:
     if mode == "layout":
         out = fn_build_layout(src, lang)
     else:
+        _s := fn_set_stdin(g_stdin, "\n")
+        write_files_inline()
         out = fn_run_app(src, lang)
     end
     ret outputs_of(out, last_failed(), mode)
@@ -1224,7 +1479,137 @@ func clear_error_marks():
     end
 end
 
+func unescape_fix(t: str): str:
+    mut b := ""
+    mut i := 0
+    until i < t.Len():
+        c := cc(t, i)
+        if c == 92 and i + 1 < t.Len():
+            n := cc(t, i + 1)
+            if n == 110:
+                b += "\n"
+            else n == 116:
+                b += "\t"
+            else n == 114:
+                b += "\r"
+            else:
+                b += t.Substr(i + 1, 1)
+            end
+            i += 2
+        else:
+            b += t.Substr(i, 1)
+            i++
+        end
+    end
+    ret b
+end
+
+func hide_fix():
+    g_fix_from.Clear()
+    g_fix_to.Clear()
+    g_fix_text.Clear()
+    dom.SetBool(el_errfix, "hidden", true)
+end
+
+func load_fix(src: str, line_no: int, col_no: int):
+    hide_fix()
+    if g_wasm_ready == false: ret end
+    rows := str.Split(fn_fixes(src, g_lang), "\n")
+    mut title := ""
+    mut found := false
+    mut i := 0
+    until i < rows.Len():
+        f := str.Split(rows.Get(i), "\t")
+        if f.Len() >= 7 and f.Get(0).ToInt() == line_no and f.Get(1).ToInt() == col_no:
+            if found == false or (f.Get(4) == "1" and g_fix_from.Len() == 0):
+                title = str.Clone(f.Get(5))
+                found = true
+                if f.Get(4) == "1": break end
+            end
+        end
+        i++
+    end
+    if found == false: ret end
+    i = 0
+    until i < rows.Len():
+        f := str.Split(rows.Get(i), "\t")
+        if f.Len() >= 7 and f.Get(0).ToInt() == line_no and f.Get(1).ToInt() == col_no and f.Get(5) == title:
+            g_fix_from.Push(f.Get(2).ToInt())
+            g_fix_to.Push(f.Get(3).ToInt())
+            g_fix_text.Push(unescape_fix(f.Get(6)))
+        end
+        i++
+    end
+    dom.SetText(el_errfix, T("err_apply") + unescape_fix(title))
+    dom.SetBool(el_errfix, "hidden", false)
+end
+
+func load_workspace(ws: Vector<str>):
+    g_names.Clear()
+    g_texts.Clear()
+    g_active = -1
+    mut i := 2
+    until i + 1 < ws.Len():
+        g_names.Push(ws.Get(i))
+        g_texts.Push(ws.Get(i + 1))
+        i += 2
+    end
+    g_main_text = ws.Len() >= 2 ? ws.Get(1) : ""
+    render_tabs()
+end
+
+func on_stdin_input():
+    g_stdin = dom.GetValue(el_stdin)
+    dom.StoreSetStr("salam_stdin", g_stdin)
+    schedule_run()
+end
+
+func apply_fix():
+    if g_fix_from.Len() == 0: ret end
+    if g_active != -1: switch_tab(-1) end
+    mut val := dom.GetValue(el_code)
+    mut done := Vector {} as Vector<bool>
+    mut i := 0
+    until i < g_fix_from.Len():
+        done.Push(false)
+        i++
+    end
+    mut first_at := -1
+    mut first_len := 0
+    mut left := g_fix_from.Len()
+    until left > 0:
+        mut best := -1
+        i = 0
+        until i < g_fix_from.Len():
+            if done.Get(i) == false and (best < 0 or g_fix_from.Get(i) > g_fix_from.Get(best)):
+                best = i
+            end
+            i++
+        end
+        f := g_fix_from.Get(best)
+        t := g_fix_to.Get(best)
+        if t > val.Len() or f > t:
+            hide_fix()
+            ret
+        end
+        val = val.Substr(0, f) + g_fix_text.Get(best) + val.Substr(t, val.Len() - t)
+        first_at = f
+        first_len = g_fix_text.Get(best).Len()
+        done.Set(best, true)
+        left--
+    end
+    hide_fix()
+    old := dom.GetValue(el_code)
+    history.Mark(0, old.Len())
+    dom.SetValue(el_code, val)
+    set_caret(first_at + first_len)
+    _f := dom.Call0(el_code, "focus")
+    commit_edit("fix")
+    if g_wasm_ready: run_force() end
+end
+
 func show_error_bar(show: bool, out: str, src: str):
+    hide_fix()
     clear_error_marks()
     g_err_pos = -1
     g_err_end = -1
@@ -1243,6 +1628,25 @@ func show_error_bar(show: bool, out: str, src: str):
     if colon < 0:
         dom.SetBool(el_errbar, "hidden", true)
         ret
+    end
+    fname := out.Substr(arrow + 5, colon - arrow - 5)
+    mut etext := src
+    g_err_file = -1
+    mut foreign := false
+    if fname != "main.salam":
+        mut fi := 0
+        until fi < g_names.Len():
+            if g_names.Get(fi) == fname:
+                g_err_file = fi
+                etext = g_extra_text(fi)
+                foreign = true
+            end
+            fi++
+        end
+        if foreign == false:
+            dom.SetBool(el_errbar, "hidden", true)
+            ret
+        end
     end
     le := digits_at(out, colon + 1)
     line_no := out.Substr(colon + 1, le - colon - 1).ToInt()
@@ -1271,40 +1675,42 @@ func show_error_bar(show: bool, out: str, src: str):
         if colon3 >= 0: fix = entry.Substr(colon3 + 2, entry.Len() - colon3 - 2) end
         eqp = find_from(block, "\n  = ", fe)
     end
-    if line_no < 1 or line_no > line_count(src):
+    if line_no < 1 or line_no > line_count(etext):
         dom.SetBool(el_errbar, "hidden", true)
         ret
     end
     mut ls := 0
     mut k := 1
     until k < line_no:
-        ls = line_end_of(src, ls) + 1
+        ls = line_end_of(etext, ls) + 1
         k++
     end
-    le_pos := line_end_of(src, ls)
+    le_pos := line_end_of(etext, ls)
     mut at := ls + col_no - 1
     if at >= le_pos: at = ls end
     mut stop_tok := at
-    until stop_tok < le_pos and is_word_byte(cc(src, stop_tok)):
+    until stop_tok < le_pos and is_word_byte(cc(etext, stop_tok)):
         stop_tok++
     end
     if stop_tok == at and at < le_pos: stop_tok = at + 1 end
     g_err_pos = at
     g_err_end = stop_tok
     g_err_line = line_no
-    mut label := T("err_line") + line_no + T("err_col") + col_no + ": " + head
+    mut label := (foreign ? fname + " " : "") + T("err_line") + line_no + T("err_col") + col_no + ": " + head
     if str.Len(fix) > 0: label = label + " · " + T("err_fix") + fix end
     dom.SetText(el_errbar, label)
     dom.SetAttr(el_errbar, "title", T("err_jump"))
     dom.SetBool(el_errbar, "hidden", false)
+    if foreign == false: load_fix(src, line_no, col_no) end
     rows := dom.QueryAll(".ln-row")
-    if dom.CountOf(rows) >= line_no:
+    if g_err_file == g_active and dom.CountOf(rows) >= line_no:
         dom.AddClass(dom.ItemAt(rows, line_no - 1), "err")
     end
 end
 
 func jump_to_error():
     if g_err_pos < 0: ret end
+    if g_err_file != g_active: switch_tab(g_err_file) end
     _f := dom.Call0(el_code, "focus")
     set_sel(g_err_pos, g_err_end)
     caret_into_view()
@@ -1365,6 +1771,8 @@ func post_job(src: str, base: str, force: bool):
     dom.SetStr(msg, "src", src)
     dom.SetStr(msg, "lang", g_lang)
     dom.SetStr(msg, "mode", g_mode)
+    dom.SetStr(msg, "stdin", g_stdin)
+    dom.SetProp(msg, "files", files_object())
     _p := salam_js_call(g_worker, "postMessage", msg)
     job_timer = dom.SetTimeout((): ret fail_worker("compiler_slow") end, JOB_LIMIT_MS)
 end
@@ -1372,7 +1780,7 @@ end
 func run_now():
     g_run_pending = false
     if g_wasm_ready == false: ret end
-    src := dom.GetValue(el_code)
+    src := main_src()
     base := cache_base(src)
     if g_run_force == false and cache_has(base):
         if g_job_busy: g_job_again = true end
@@ -1468,7 +1876,7 @@ end
 func request_run(force: bool):
     if g_wasm_ready == false: ret end
     if force: g_run_force = true end
-    src := dom.GetValue(el_code)
+    src := main_src()
     if g_run_force == false and cache_has(cache_base(src)):
         run_now()
         ret
@@ -1501,8 +1909,9 @@ end
 func save_code_state():
     dom.StoreSetStr("salam_example", g_example_id)
     if g_example_id == "custom":
-        dom.StoreSetStr("salam_code", dom.GetValue(el_code))
+        dom.StoreSetStr("salam_code", main_src())
     end
+    save_files()
 end
 
 func after_edit():
@@ -1589,6 +1998,7 @@ func apply_view():
     end
     dom.SetBool(el_preview, "hidden", show_preview == false)
     dom.SetBool(el_output, "hidden", show_preview)
+    dom.SetBool(el_stdinbox, "hidden", g_view != "run" or g_mode != "app")
 end
 
 func apply_view_change(next: str):
@@ -1602,11 +2012,15 @@ end
 func apply_mode(next: str):
     g_mode = next
     set_active_by_data("#mode-seg .seg-btn", "data-value", g_mode)
+    render_tabs()
     apply_view()
     dom.StoreSetStr("salam_mode", g_mode)
 end
 
 func localize_ui():
+    dom.SetText(query("#stdin-label"), T("stdin"))
+    dom.SetAttr(el_stdin, "placeholder", T("stdin_hint"))
+    dom.SetAttr(el_stdin, "aria-label", T("stdin"))
     dom.SetText(query(".brand-name"), T("title"))
     dom.SetAttr(el_menu_toggle, "aria-label", T("ui_menu"))
     dom.SetAttr(el_code, "aria-label", T("ui_code"))
@@ -1682,6 +2096,7 @@ func select_example(id: str):
     idx := find_example(id)
     if idx < 0: ret end
     g_example_id = id
+    reset_files()
     if examples_data.EXAMPLES[idx].mode != g_mode: apply_mode(examples_data.EXAMPLES[idx].mode) end
     dom.SetValue(el_code, ex_code(idx))
     set_caret(0)
@@ -2162,7 +2577,8 @@ end
 func on_share_click():
     loc := dom.GetProp(dom.Window(), "location")
     base := dom.GetStr(loc, "origin") + dom.GetStr(loc, "pathname")
-    link := snippet.Link(base, dom.GetValue(el_code), g_lang, g_mode)
+    mut link := snippet.Link(base, main_src(), g_lang, g_mode)
+    if g_names.Len() > 0: link = snippet.WorkspaceLink(base, workspace_flat(), g_lang, g_mode) end
     lbl := query("#share-code .icon-btn-lbl")
     if link.Len() > snippet.MaxLink():
         dom.SetText(lbl, T("share_long"))
@@ -2610,6 +3026,8 @@ func on_hash_change():
     if h == g_share_hash: ret end
     code := snippet.Code(h)
     if str.Len(code) == 0: ret end
+    ws := snippet.Workspace(h)
+    load_workspace(ws)
     l := snippet.Param(h, "lang")
     if snippet.ValidLang(l) and l != g_lang: apply_lang(l) end
     g_example_id = "custom"
@@ -2642,6 +3060,14 @@ func Init():
     el_status = by_id("status")
     el_errbar = by_id("errbar")
     dom.OnEvent(el_errbar, "click", (): ret jump_to_error() end)
+    el_tabs = by_id("tabs")
+    el_newfile = by_id("newfile")
+    dom.OnEventE(el_newfile, "keydown", (ev: i64): ret on_newfile_key(ev) end)
+    el_stdin = by_id("stdin")
+    el_stdinbox = by_id("stdinbox")
+    dom.OnEvent(el_stdin, "input", (): ret on_stdin_input() end)
+    el_errfix = by_id("errfix")
+    dom.OnEvent(el_errfix, "click", (): ret apply_fix() end)
     el_run_btn = by_id("run")
     el_autorun_btn = by_id("autorun")
     el_theme_btn = by_id("theme")
@@ -2673,6 +3099,7 @@ func Init():
     if saved_mode != "": g_mode = saved_mode end
     saved_view := dom.StoreGetStr("salam_view")
     if saved_view != "": g_view = saved_view end
+    g_stdin = dom.StoreGetStr("salam_stdin")
     saved_example := dom.StoreGetStr("salam_example")
     if saved_example != "": g_example_id = saved_example end
     mut saved_code := dom.StoreGetStr("salam_code")
@@ -2688,7 +3115,19 @@ func Init():
         shared_mode := snippet.Param(frag, "mode")
         if snippet.ValidMode(shared_mode): g_mode = shared_mode end
         clear_hash()
+        ws := snippet.Workspace(frag)
+        if ws.Len() >= 4: load_workspace(ws) end
+    else g_example_id == "custom":
+        stored := snippet.Parse(dom.StoreGetStr("salam_files"))
+        mut si := 0
+        until si + 1 < stored.Len():
+            g_names.Push(stored.Get(si))
+            g_texts.Push(stored.Get(si + 1))
+            si += 2
+        end
     end
+    g_main_text = saved_code
+    render_tabs()
 
     anim.Init()
     anim.SetLang(g_lang)
@@ -2708,6 +3147,7 @@ func Init():
         g_example_id = "custom"
         dom.SetValue(el_code, saved_code != "" ? saved_code : ex_code(0))
     end
+    dom.SetValue(el_stdin, g_stdin)
     history.Reset(dom.GetValue(el_code), 0, 0)
     if g_force_run: save_code_state() end
     apply_mode(g_mode)

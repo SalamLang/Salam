@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `db.postgres` can read a large result one row at a time: `StreamArgs(query, args)` on `Database`, `Txn` and as a package function returns a `db.Rows` that holds only the current row. Until the last row is read or the rows are closed the connection is busy and other calls on it fail; an error in the middle of the result sets `Failed()`. `Query` and `QueryArgs` are unchanged. Reading 500000 rows of about 100 bytes peaked at 80 MB with `QueryArgs` and under 1 MB with `StreamArgs` (PostgreSQL 16, Linux x64, native static build). Part of #5868.
 - A program can read the feature names of its build: `SALAM_FEATURES` (the ones that are on) and `SALAM_KNOWN_FEATURES` (all of `[features]`). `salam check --all-profiles` checks the project once for every `[profile.NAME]`. Part of #5876.
 - Page server render cache: pages can carry tags (`tags:` in `public/_cache`, or `ssr.CacheTag(name)` while rendering) and `ssr.CachePurgeTag(name)` or the purge route with `?tag=` drops them. With `stale: n`, an expired page is now sent at once and rendered again in the background. Part of #5874.
 - `api`: a call reads a valid W3C `traceparent` header (or, with `request_id` on, starts a new trace), logs the trace id as `trace` in the access log, and `Request.TraceParent()` gives the header to send on a call to another service (same trace, new span id); `Request.TraceId()` gives the id. Part of #5875.

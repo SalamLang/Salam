@@ -1,0 +1,962 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ui
+
+import str
+import mem
+import math
+import gui.window
+
+struct _AxNode:
+    pub id: int = 0
+    pub parent: int = -1
+    pub role: str = ""
+    pub name: str = ""
+    pub value: str = ""
+    pub hint: str = ""
+    pub level: int = 0
+    pub checked: int = -1
+    pub expanded: int = -1
+    pub focusable: bool = false
+    pub focused: bool = false
+    pub disabled: bool = false
+    pub selected: bool = false
+    pub required: bool = false
+    pub invalid: bool = false
+    pub password: bool = false
+    pub editable: bool = false
+    pub multiline: bool = false
+    pub clickable: bool = false
+    pub live: int = 0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+end
+
+func _ax_space(b &: str.StringBuilder):
+    if b.len > 0:
+        str.BufAppendChar(b, 32)
+    end
+end
+
+func _ax_clean(s: str): str:
+    p := (s as void*) as u8*
+    mut b := str.NewBuilder()
+    mut gap := false
+    repeat s.Len() in i:
+        c := _hb(p, i)
+        if _is_ws(c):
+            gap = true
+        else:
+            if gap:
+                _ax_space(b)
+            end
+            gap = false
+            str.BufAppendChar(b, c)
+        end
+    end
+    if b.len == 0:
+        str.BufFree(b)
+        ret ""
+    end
+    r := str.BufStr(b)
+    str.BufFree(b)
+    ret r
+end
+
+func _ax_take(b &: str.StringBuilder): str:
+    raw := str.BufStr(b)
+    r := _ax_clean(raw)
+    _sfree(raw)
+    ret r
+end
+
+func _ax_hidden(node: int): bool:
+    if _attr(_e.dom, node, "aria-hidden") == "true" or _has_attr(_e.dom, node, "hidden"):
+        ret true
+    end
+    if _e.dom.nodes[node].k == _K_TEXT:
+        ret false
+    end
+    ret node >= _e.boxes.Len() or node >= _e.cs.Len() or not _e.boxes[node].shown or
+        not _e.cs[node].visible
+end
+
+func _ax_gather(node: int, b &: str.StringBuilder, controls: bool):
+    nd := _e.dom.nodes[node]
+    if nd.k == _K_TEXT:
+        str.BufAppend(b, nd.text)
+        ret
+    end
+    if nd.k == _K_BR:
+        str.BufAppendChar(b, 32)
+        ret
+    end
+    if _ax_hidden(node) or (controls and _is_control(node)):
+        ret
+    end
+    label := _attr(_e.dom, node, "aria-label")
+    if label.Len() > 0:
+        _ax_space(b)
+        str.BufAppend(b, label)
+        str.BufAppendChar(b, 32)
+        ret
+    end
+    if nd.k == _K_IMAGE:
+        _ax_space(b)
+        str.BufAppend(b, _attr(_e.dom, node, "alt"))
+        str.BufAppendChar(b, 32)
+        ret
+    end
+    each k in nd.kids:
+        if _e.dom.nodes[k].k != _K_TEXT and not _e.dom.nodes[k].inl:
+            _ax_space(b)
+            _ax_gather(k, b, controls)
+            str.BufAppendChar(b, 32)
+        else:
+            _ax_gather(k, b, controls)
+        end
+    end
+end
+
+func _ax_content(node: int, controls: bool): str:
+    mut b := str.NewBuilder()
+    each k in _e.dom.nodes[node].kids:
+        if _e.dom.nodes[k].k != _K_TEXT and not _e.dom.nodes[k].inl:
+            _ax_space(b)
+        end
+        _ax_gather(k, b, controls)
+    end
+    r := _ax_take(b)
+    str.BufFree(b)
+    ret r
+end
+
+func _ax_refs(node: int, attr: str): str:
+    ids := _attr(_e.dom, node, attr)
+    if ids.Len() == 0:
+        ret ""
+    end
+    mut parts := str.Split(ids, " ")
+    defer parts.Free()
+    mut b := str.NewBuilder()
+    each part in parts:
+        n := _find_id(part)
+        if n >= 0:
+            _ax_space(b)
+            label := _attr(_e.dom, n, "aria-label")
+            if label.Len() > 0:
+                str.BufAppend(b, label)
+            else:
+                t := _text_of(_e.dom, n)
+                str.BufAppend(b, t)
+                _sfree(t)
+            end
+        end
+        _sfree(part)
+    end
+    r := _ax_take(b)
+    str.BufFree(b)
+    ret r
+end
+
+func _ax_labelable(node: int): bool:
+    k := _e.dom.nodes[node].k
+    ret k == _K_INPUT or k == _K_TEXTAREA or k == _K_SELECT or k == _K_PROGRESS or k == _K_METER
+end
+
+func _ax_label_for(node: int): int:
+    id := _attr(_e.dom, node, "id")
+    if id.Len() > 0:
+        repeat _e.dom.nodes.Len() in n:
+            if _e.dom.nodes[n].k == _K_LABEL and _attr(_e.dom, n, "for") == id and _live(n):
+                ret n
+            end
+        end
+    end
+    ret _ancestor_k(_e.dom.nodes[node].parent, _K_LABEL)
+end
+
+func _ax_label_target(label: int): int:
+    id := _attr(_e.dom, label, "for")
+    mut t := id.Len() > 0 ? _find_id(id) : -1
+    if t < 0:
+        t = _first_control(label)
+    end
+    if t >= 0 and _ax_labelable(t) and not _ax_hidden(t):
+        ret t
+    end
+    ret -1
+end
+
+func _ax_named(node: int): bool:
+    ret _attr(_e.dom, node, "aria-label").Len() > 0 or
+        _attr(_e.dom, node, "aria-labelledby").Len() > 0
+end
+
+func _ax_input_role(node: int): str:
+    switch _input_type(node):
+        "checkbox": ret "checkbox" end
+        "radio": ret "radio" end
+        "range": ret "slider" end
+        "submit", "reset", "button", "image", "file", "color": ret "button" end
+        "hidden": ret "" end
+        else: break end
+    end
+    ret "textbox"
+end
+
+func _ax_kind_role(node: int): str:
+    nd := _e.dom.nodes[node]
+    switch nd.k:
+        _K_BUTTON, _K_SUMMARY: ret "button" end
+        _K_INPUT: ret _ax_input_role(node) end
+        _K_TEXTAREA: ret "textbox" end
+        _K_SELECT: ret "combobox" end
+        _K_OPTION: ret "option" end
+        _K_LINK: ret _has_attr(_e.dom, node, "href") ? "link" : "" end
+        _K_IMAGE:
+            alt := _has_attr(_e.dom, node, "alt") and _attr(_e.dom, node, "alt").Len() == 0
+            ret alt and not _ax_named(node) ? "" : "image"
+        end
+        _K_DIALOG: ret "dialog" end
+        _K_FORM: ret "form" end
+        _K_ITEM: ret "listitem" end
+        _K_LIST, _K_OLIST: ret "list" end
+        _K_PROGRESS: ret "progressbar" end
+        _K_METER: ret "meter" end
+        _K_FIELDSET: ret "group" end
+        _K_TABLE_ROW: ret "row" end
+        else: break end
+    end
+    switch nd.kind:
+        "heading": ret "heading" end
+        "table": ret "table" end
+        "column": ret "cell" end
+        "header column", "heading column": ret "columnheader" end
+        "nav": ret "navigation" end
+        "main": ret "main" end
+        "header": ret "banner" end
+        "footer": ret "contentinfo" end
+        "aside": ret "complementary" end
+        "article": ret "article" end
+        "search": ret "search" end
+        "figure": ret "figure" end
+        "section": ret _ax_named(node) ? "region" : "" end
+        "video": ret "video" end
+        "audio": ret "audio" end
+        "canvas", "svg": ret _ax_named(node) ? "image" : "" end
+        else: break end
+    end
+    ret ""
+end
+
+func _ax_role(node: int): str:
+    explicit := _attr(_e.dom, node, "role")
+    if explicit == "presentation" or explicit == "none":
+        ret ""
+    end
+    if explicit.Len() > 0:
+        ret explicit
+    end
+    ret _ax_kind_role(node)
+end
+
+func _ax_from_content(role: str): bool:
+    switch role:
+        "button", "link", "heading", "option", "cell", "columnheader", "rowheader", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "switch", "checkbox", "radio", "treeitem", "tooltip", "status", "alert":
+            ret true
+        end
+        else:
+            ret false
+        end
+    end
+    ret false
+end
+
+func _ax_special(node: int): bool:
+    nd := _e.dom.nodes[node]
+    if nd.k == _K_TEXT or nd.k == _K_BR:
+        ret false
+    end
+    if _ax_role(node).Len() > 0 or _ax_named(node) or _focusable(node) or
+        _has_handler(node, "click") or nd.k == _K_LABEL or _attr(_e.dom, node, "aria-live").Len() > 0:
+        ret true
+    end
+    each k in nd.kids:
+        if _ax_special(k):
+            ret true
+        end
+    end
+    ret false
+end
+
+func _ax_name(node: int, role: str): str:
+    mut r := _ax_refs(node, "aria-labelledby")
+    if r.Len() > 0:
+        ret r
+    end
+    r = _ax_clean(_attr(_e.dom, node, "aria-label"))
+    if r.Len() > 0:
+        ret r
+    end
+    if _ax_labelable(node):
+        l := _ax_label_for(node)
+        if l >= 0:
+            r = _ax_content(l, true)
+            if r.Len() > 0:
+                ret r
+            end
+        end
+    end
+    nd := _e.dom.nodes[node]
+    if nd.k == _K_INPUT and role == "button":
+        t := _input_type(node)
+        if t == "image":
+            r = _ax_clean(_attr(_e.dom, node, "alt"))
+        else:
+            r = _ax_clean(_attr(_e.dom, node, "value"))
+        end
+        if r.Len() == 0 and (t == "submit" or t == "reset"):
+            r = str.Clone(t == "submit" ? "Submit" : "Reset")
+        end
+    else nd.k == _K_IMAGE:
+        r = _ax_clean(_attr(_e.dom, node, "alt"))
+    else _ax_from_content(role) and not _is_control(node):
+        r = _ax_content(node, false)
+    end
+    if r.Len() > 0:
+        ret r
+    end
+    r = _ax_clean(_attr(_e.dom, node, "title"))
+    if r.Len() == 0 and nd.k != _K_SELECT:
+        r = _ax_clean(_attr(_e.dom, node, "placeholder"))
+    end
+    ret r
+end
+
+func _ax_tristate(node: int, attr: str): int:
+    v := _attr(_e.dom, node, attr)
+    if v == "true":
+        ret 1
+    end
+    if v == "false":
+        ret 0
+    end
+    if v == "mixed":
+        ret 2
+    end
+    ret -1
+end
+
+func _ax_bounds(a &: _AxNode, node: int):
+    b := _e.boxes[node]
+    x0 := math.Max(b.x, math.Max(b.clip_x0, 0.0))
+    y0 := math.Max(b.y, math.Max(b.clip_y0, 0.0))
+    x1 := math.Min(b.x + b.w, math.Min(b.clip_x1, _e.width))
+    y1 := math.Min(b.y + b.h, math.Min(b.clip_y1, _e.height))
+    if x1 > x0 and y1 > y0:
+        a.x = x0
+        a.y = y0
+        a.width = x1 - x0
+        a.height = y1 - y0
+    else:
+        a.x = b.x
+        a.y = b.y
+        a.width = b.w
+        a.height = b.h
+    end
+end
+
+func _ax_state(a &: _AxNode, node: int, role: str):
+    a.focusable = _focusable(node)
+    a.focused = _e.focus == node
+    a.disabled = _is_disabled(node) or _attr(_e.dom, node, "aria-disabled") == "true"
+    a.required = _has_attr(_e.dom, node, "required") or
+        _attr(_e.dom, node, "aria-required") == "true"
+    a.invalid = _attr(_e.dom, node, "aria-invalid") == "true"
+    a.clickable = not a.disabled and
+        (role == "button" or role == "link" or role == "option" or role == "checkbox" or
+        role == "radio" or role == "switch" or role == "combobox" or role == "tab" or
+        role == "menuitem" or _has_handler(node, "click"))
+    a.checked = _ax_tristate(node, "aria-checked")
+    if a.checked < 0:
+        a.checked = _ax_tristate(node, "aria-pressed")
+    end
+    kind := _input_type(node)
+    if kind == "checkbox" or kind == "radio":
+        if a.checked != 2:
+            a.checked = _is_checked(node) ? 1 : 0
+        end
+    end
+    a.selected = _attr(_e.dom, node, "aria-selected") == "true" or
+        (_e.dom.nodes[node].k == _K_OPTION and _is_checked(node))
+    a.expanded = _ax_tristate(node, "aria-expanded")
+    if _e.dom.nodes[node].k == _K_SUMMARY:
+        d := _ancestor_k(node, _K_DETAILS)
+        if d >= 0:
+            a.expanded = _is_open(d) ? 1 : 0
+        end
+    else _e.dom.nodes[node].k == _K_SELECT:
+        a.expanded = _e.popup == node ? 1 : 0
+    end
+    live := _attr(_e.dom, node, "aria-live")
+    if live == "assertive" or (live.Len() == 0 and role == "alert"):
+        a.live = 2
+    else live == "polite" or (live.Len() == 0 and role == "status"):
+        a.live = 1
+    end
+end
+
+func _ax_value(a &: _AxNode, node: int, role: str):
+    if role == "textbox" and _is_control(node):
+        a.editable = not _has_attr(_e.dom, node, "readonly") and not a.disabled
+        a.multiline = _e.dom.nodes[node].k == _K_TEXTAREA
+        a.password = _input_type(node) == "password"
+        v := _control_value(node)
+        if v.Len() == 0:
+            ret
+        end
+        if a.password:
+            p := (v as void*) as u8*
+            mut b := str.NewBuilder()
+            repeat v.Len() in i:
+                c := _hb(p, i)
+                if c < 128 or c >= 192:
+                    str.BufAppend(b, "•")
+                end
+            end
+            a.value = str.BufStr(b)
+            str.BufFree(b)
+        else:
+            a.value = str.Clone(v)
+        end
+        ret
+    end
+    if _e.dom.nodes[node].k == _K_SELECT:
+        mut opts := Vector {} as Vector<int>
+        defer opts.Free()
+        _option_nodes(node, opts)
+        i := _select_index(node)
+        if i >= 0 and i < opts.Len():
+            a.value = _ax_content(opts[i], false)
+        end
+        ret
+    end
+    if role == "slider" and _is_control(node):
+        a.value = _ax_clean(_control_value(node))
+        ret
+    end
+    text := _attr(_e.dom, node, "aria-valuetext")
+    if text.Len() > 0:
+        a.value = _ax_clean(text)
+        ret
+    end
+    mut v := _attr(_e.dom, node, "aria-valuenow")
+    if v.Len() == 0 and (role == "progressbar" or role == "meter"):
+        v = _attr(_e.dom, node, "value")
+    end
+    a.value = _ax_clean(v)
+end
+
+func _ax_add(node: int, parent: int, role: str, name: str): _AxNode:
+    mut a := _AxNode { id = _e.ctl[node].uid, parent = parent, role = str.Clone(role) }
+    a.name = name
+    _ax_state(a, node, role)
+    _ax_value(a, node, role)
+    if role == "heading":
+        level := _attr(_e.dom, node, "level")
+        a.level = level.Len() > 0 ? level.ToInt() : 1
+    end
+    mut hint := _ax_refs(node, "aria-describedby")
+    if hint.Len() == 0:
+        hint = _ax_clean(_attr(_e.dom, node, "title"))
+        if hint.Len() > 0 and hint == a.name:
+            _sfree(hint)
+            hint = ""
+        end
+    end
+    a.hint = hint
+    _ax_bounds(a, node)
+    ret a
+end
+
+func _ax_flush(out &: Vector<_AxNode>, b &: str.StringBuilder, first: int, owner: int, parent: int):
+    if b.len == 0:
+        ret
+    end
+    name := _ax_take(b)
+    b.len = 0
+    if name.Len() == 0 or first < 0:
+        ret
+    end
+    mut a := _AxNode {
+        id = _e.ctl[first].uid,
+        parent = parent,
+        role = str.Clone("text"),
+        name = name
+    }
+    _ax_bounds(a, owner)
+    out.Push(a)
+end
+
+func _ax_options(out &: Vector<_AxNode>, node: int, parent: int):
+    mut opts := Vector {} as Vector<int>
+    defer opts.Free()
+    _option_nodes(node, opts)
+    selected := _select_index(node)
+    repeat opts.Len() in i:
+        mut a := _AxNode {
+            id = _e.ctl[opts[i]].uid,
+            parent = parent,
+            role = str.Clone("option"),
+            name = _ax_content(opts[i], false)
+        }
+        a.disabled = _is_disabled(opts[i])
+        a.clickable = not a.disabled
+        a.selected = i == selected
+        _ax_bounds(a, node)
+        out.Push(a)
+    end
+end
+
+func _ax_kids(out &: Vector<_AxNode>, node: int, parent: int):
+    mut b := str.NewBuilder()
+    mut first := -1
+    each k in _e.dom.nodes[node].kids:
+        nd := _e.dom.nodes[k]
+        plain := nd.k == _K_TEXT or nd.k == _K_BR or (nd.inl and not _ax_special(k))
+        if plain:
+            if nd.k != _K_BR and first < 0:
+                first = k
+            end
+            _ax_gather(k, b, false)
+        else:
+            _ax_flush(out, b, first, node, parent)
+            first = -1
+            _ax_visit(out, k, parent)
+        end
+    end
+    _ax_flush(out, b, first, node, parent)
+    str.BufFree(b)
+end
+
+func _ax_visit(out &: Vector<_AxNode>, node: int, parent: int):
+    if _ax_hidden(node):
+        ret
+    end
+    if _e.dom.nodes[node].k == _K_LABEL and _ax_label_target(node) >= 0:
+        each k in _e.dom.nodes[node].kids:
+            if _e.dom.nodes[k].k != _K_TEXT and _ax_special(k):
+                _ax_visit(out, k, parent)
+            end
+        end
+        ret
+    end
+    mut role := _ax_role(node)
+    if role.Len() == 0:
+        if _has_handler(node, "click") or _focusable(node):
+            role = _has_handler(node, "click") ? "button" : "group"
+        else _ax_named(node) or _attr(_e.dom, node, "aria-live").Len() > 0:
+            role = "group"
+        end
+    end
+    if role.Len() == 0:
+        _ax_kids(out, node, parent)
+        ret
+    end
+    mut inner := false
+    each k in _e.dom.nodes[node].kids:
+        if _ax_special(k):
+            inner = true
+        end
+    end
+    leaf := _is_control(node) or _e.dom.nodes[node].k == _K_IMAGE or role == "slider" or
+        ((_ax_from_content(role) or role == "progressbar" or role == "meter") and not inner)
+    mut name := ""
+    if _ax_from_content(role) and inner:
+        name = _ax_refs(node, "aria-labelledby")
+        if name.Len() == 0:
+            name = _ax_clean(_attr(_e.dom, node, "aria-label"))
+        end
+    else:
+        name = _ax_name(node, role)
+    end
+    a := _ax_add(node, parent, role, name)
+    out.Push(a)
+    if _e.dom.nodes[node].k == _K_SELECT:
+        if _e.popup == node:
+            _ax_options(out, node, a.id)
+        end
+        ret
+    end
+    if leaf:
+        ret
+    end
+    _ax_kids(out, node, a.id)
+end
+
+func _ax_build(): Vector<_AxNode>:
+    mut out := Vector {} as Vector<_AxNode>
+    if not _e.ready or _e.dom.nodes.Len() == 0 or _e.boxes.Len() == 0:
+        ret out
+    end
+    title := _e.dom.title.Len() > 0 ? str.Clone(_e.dom.title) : ""
+    root := _AxNode {
+        id = _e.ctl[0].uid,
+        role = str.Clone("window"),
+        name = title,
+        width = _e.width,
+        height = _e.height
+    }
+    out.Push(root)
+    top := _top_dialog()
+    if top >= 0:
+        _ax_visit(out, top, root.id)
+    else:
+        _ax_kids(out, 0, root.id)
+    end
+    ret out
+end
+
+func _ax_quote(b &: str.StringBuilder, s: str):
+    p := (s as void*) as u8*
+    str.BufAppendChar(b, 34)
+    repeat s.Len() in i:
+        c := _hb(p, i)
+        if c == 10:
+            str.BufAppend(b, "\\n")
+        else c == 13:
+            str.BufAppend(b, "\\r")
+        else c == 9:
+            str.BufAppend(b, "\\t")
+        else:
+            if c == 34 or c == 92:
+                str.BufAppendChar(b, 92)
+            end
+            str.BufAppendChar(b, c)
+        end
+    end
+    str.BufAppendChar(b, 34)
+end
+
+func _ax_flags(n: _AxNode): int:
+    mut f := 0
+    if n.focusable:
+        f |= 1
+    end
+    if n.focused:
+        f |= 2
+    end
+    if n.disabled:
+        f |= 4
+    end
+    if n.selected:
+        f |= 8
+    end
+    if n.required:
+        f |= 16
+    end
+    if n.invalid:
+        f |= 32
+    end
+    if n.password:
+        f |= 64
+    end
+    if n.editable:
+        f |= 128
+    end
+    if n.multiline:
+        f |= 256
+    end
+    if n.clickable:
+        f |= 512
+    end
+    ret f
+end
+
+func _ax_field(b &: str.StringBuilder, s: str):
+    p := (s as void*) as u8*
+    str.BufAppendChar(b, 9)
+    repeat s.Len() in i:
+        c := _hb(p, i)
+        if c == 10:
+            str.BufAppend(b, "\\n")
+        else c == 9:
+            str.BufAppend(b, "\\t")
+        else c == 92:
+            str.BufAppend(b, "\\\\")
+        else c != 13:
+            str.BufAppendChar(b, c)
+        end
+    end
+end
+
+func _ax_int(b &: str.StringBuilder, v: int):
+    str.BufAppendChar(b, 9)
+    s := str.FromInt(v as i64)
+    str.BufAppend(b, s)
+    _sfree(s)
+end
+
+func _ax_px(v: f64): int:
+    ret math.Round(v * _e.scale) as int
+end
+
+func _ax_wire(): str:
+    mut t := _ax_build()
+    mut b := str.NewBuilder()
+    each n in t:
+        id := str.FromInt(n.id as i64)
+        str.BufAppend(b, id)
+        _sfree(id)
+        _ax_int(b, n.parent)
+        _ax_field(b, n.role)
+        _ax_int(b, n.level)
+        _ax_int(b, n.checked)
+        _ax_int(b, n.expanded)
+        _ax_int(b, _ax_flags(n))
+        _ax_int(b, n.live)
+        _ax_int(b, _ax_px(n.x))
+        _ax_int(b, _ax_px(n.y))
+        _ax_int(b, _ax_px(n.width))
+        _ax_int(b, _ax_px(n.height))
+        _ax_field(b, n.name)
+        _ax_field(b, n.value)
+        _ax_field(b, n.hint)
+        str.BufAppendChar(b, 10)
+    end
+    r := str.BufStr(b)
+    str.BufFree(b)
+    _ax_free(t)
+    ret r
+end
+
+func _ax_find(id: int): int:
+    mut t := _ax_build()
+    mut listed := false
+    each n in t:
+        if n.id == id and n.parent >= 0:
+            listed = true
+        end
+    end
+    _ax_free(t)
+    if not listed:
+        ret -1
+    end
+    repeat _e.ctl.Len() in n:
+        if _e.ctl[n].uid == id and _live(n):
+            ret n
+        end
+    end
+    ret -1
+end
+
+func _ax_option(node: int): bool:
+    sel := _ancestor_k(node, _K_SELECT)
+    if sel < 0 or _e.popup != sel:
+        ret false
+    end
+    mut opts := Vector {} as Vector<int>
+    defer opts.Free()
+    _option_nodes(sel, opts)
+    repeat opts.Len() in i:
+        if opts[i] == node:
+            _choose_option(sel, i)
+            _close_popup()
+            ret true
+        end
+    end
+    ret false
+end
+
+func _ax_set_text(node: int, text: str): bool:
+    if not _is_text_input(node) or _has_attr(_e.dom, node, "readonly"):
+        ret false
+    end
+    _set_focus(node, false)
+    mut c := _e.ctl.Ref(node)
+    c.anchor = 0
+    c.caret = _control_value(node).Len()
+    if text.Len() > 0:
+        _text_input(text)
+    else:
+        _type_into(node, text)
+    end
+    ret true
+end
+
+func _ax_act(node: int, action: str, text: str): bool:
+    switch action:
+        "reveal":
+            _reveal(node)
+            ret true
+        end
+        "focus":
+            if not _focusable(node):
+                ret false
+            end
+            _set_focus(node, true)
+            _reveal(node)
+            ret true
+        end
+        "click":
+            if _is_disabled(node):
+                ret false
+            end
+            if _e.dom.nodes[node].k == _K_OPTION:
+                ret _ax_option(node)
+            end
+            _reveal(node)
+            if _focusable(node):
+                _set_focus(node, false)
+            end
+            if _e.dom.nodes[node].k == _K_SELECT:
+                if _e.popup == node:
+                    _close_popup()
+                else:
+                    _open_popup(node)
+                    _damage_popup()
+                end
+                ret true
+            end
+            _click(node, 0, 1)
+            ret true
+        end
+        "set":
+            if _is_disabled(node):
+                ret false
+            end
+            ret _ax_set_text(node, text)
+        end
+        "increase", "decrease":
+            if _input_type(node) != "range" or _is_disabled(node):
+                ret false
+            end
+            _set_focus(node, false)
+            _key_down(action == "increase" ? window.Key.Up : window.Key.Down, 0, "")
+            ret true
+        end
+        else:
+            ret false
+        end
+    end
+    ret false
+end
+
+func _ax_free(nodes &: Vector<_AxNode>):
+    each n in nodes:
+        _sfree(n.role)
+        _sfree(n.name)
+        _sfree(n.value)
+        _sfree(n.hint)
+    end
+    nodes.Free()
+end
+
+func _ax_action(id: int, action: str, text: str): bool:
+    if not _e.ready:
+        ret false
+    end
+    node := _ax_find(id)
+    if node < 0:
+        ret false
+    end
+    done := _ax_act(node, action, text)
+    if done:
+        _e.states_dirty = true
+        _e.dirty_dom = true
+    end
+    ret done
+end
+
+@en "AccessDump"
+@fa "گزارش دسترس پذیری"
+pub func AccessDump(): str:
+    if _web_native_only("AccessDump"):
+        ret str.Clone("")
+    end
+    mut t := _ax_build()
+    mut b := str.NewBuilder()
+    mut ids := Vector {} as Vector<int>
+    mut depths := Vector {} as Vector<int>
+    defer ids.Free()
+    defer depths.Free()
+    each n in t:
+        mut depth := 0
+        repeat ids.Len() in i:
+            if ids[i] == n.parent:
+                depth = depths[i] + 1
+            end
+        end
+        ids.Push(n.id)
+        depths.Push(depth)
+        repeat depth:
+            str.BufAppend(b, "  ")
+        end
+        str.BufAppend(b, n.role)
+        if n.level > 0:
+            str.BufAppend(b, " " + n.level)
+        end
+        str.BufAppendChar(b, 32)
+        _ax_quote(b, n.name)
+        if n.value.Len() > 0:
+            str.BufAppend(b, " value=")
+            _ax_quote(b, n.value)
+        end
+        if n.hint.Len() > 0:
+            str.BufAppend(b, " hint=")
+            _ax_quote(b, n.hint)
+        end
+        if n.checked >= 0:
+            str.BufAppend(b, n.checked == 2 ? " mixed" : (n.checked == 1 ? " checked" : " unchecked"))
+        end
+        if n.expanded >= 0:
+            str.BufAppend(b, n.expanded == 1 ? " expanded" : " collapsed")
+        end
+        if n.selected:
+            str.BufAppend(b, " selected")
+        end
+        if n.focused:
+            str.BufAppend(b, " focused")
+        end
+        if n.disabled:
+            str.BufAppend(b, " disabled")
+        end
+        if n.required:
+            str.BufAppend(b, " required")
+        end
+        if n.invalid:
+            str.BufAppend(b, " invalid")
+        end
+        if n.editable:
+            str.BufAppend(b, n.multiline ? " editable multiline" : " editable")
+        end
+        if n.password:
+            str.BufAppend(b, " password")
+        end
+        if n.clickable:
+            str.BufAppend(b, " clickable")
+        end
+        if n.live > 0:
+            str.BufAppend(b, n.live == 2 ? " assertive" : " polite")
+        end
+        str.BufAppendChar(b, 10)
+    end
+    r := str.BufStr(b)
+    str.BufFree(b)
+    _ax_free(t)
+    ret r
+end

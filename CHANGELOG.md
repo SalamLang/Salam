@@ -147,6 +147,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The `net.http` server checks the version in the request line: `HTTP/2.0` or `HTTP/9.9` gets `505 HTTP Version Not Supported`, and a version that is not `HTTP/digit.digit` (`HTXP/1.1`, `HTTP/1.11`) or a request line with no version gets `400 Bad Request`, both closing the connection. Before, all of them were answered as HTTP/1.1. Fixes #6113.
 - The `net.http` server answers `HTTP/1.1 100 Continue` to a request with `Expect: 100-continue` when the body has not arrived yet. Before, cURL and other clients waited a second (their own timeout) before they sent a body; a request that is refused for its size (413) is still answered at once. Fixes #6112.
 - A typed API route no longer needs seconds of CPU to read a query string or form body with many fields: finding the repeated keys compared every field with all the others. A query of 30000 fields (60 KB) took 15 s and now takes under half a second; the cost grows in step with the number of fields. Fixes #6111.
 - `i18n.PluralCategory` has the CLDR rules for Polish, Czech, Slovak, Hebrew, Romanian, Lithuanian, Latvian, Slovenian, Croatian and Serbian, gives `other` for Indonesian, Malay, Vietnamese, Burmese, Khmer, Lao and Javanese, and counts 0 as `one` in Brazilian Portuguese (`pt-PT` only 1). Before, all of these got the English rule. Checked against CLDR for 0 to 3000 and some millions in 44 language tags. Fixes #6137.

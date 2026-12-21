@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A new package `net.sane` (Persian `شبکه.اسکنر ساین`) is a client for the saned network protocol: it lists scanners, reads and sets options, and scans gray, color and lineart images (also three-pass color and 16 bit) into a frame that converts to a PNM file or a std image. Checked against a real saned with its test backend and against a fake saned in the tests. `net.escl` gets `Discover` (Persian `کشف`), which finds eSCL and SANE scanners with mDNS. Part of #5695.
 - A new package `web.presentation` (Persian `وب.ارائه`) shows a page on a second screen with the Presentation API and sends a video to a TV with the Remote Playback API or AirPlay, for slides with notes and cast buttons in web builds. Part of #5694.
 - `device.usb` (Persian `دستگاه.یو اس بی`) lists the USB devices of a Linux computer with vendor and product numbers, names, serial and interfaces, and reports when one is plugged in or pulled out. It does not open a device or transfer data, and the other systems report no support. Tested with a fake device tree, not with real hardware. Part of #5659.
 - A new package `video.mp4` (Persian `ویدیو.ام‌پی‌فور`) writes MP4 files from H.264 frames and AAC or Opus sound, to a file or to memory, with rotation for portrait recordings. Part of #5652.

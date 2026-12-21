@@ -1358,6 +1358,8 @@ if want tools; then
     fi
     add_job script "tools/en/platform-entry" "tools/bash/test-platform-entry.sh" "en" "tests/en/tools/platform_entry.out"
     add_job script "tools/en/project-file" "tools/bash/test-project-file.sh" "en" "tests/en/tools/project_file.out"
+    add_job script "tools/en/project-features" "tools/bash/test-project-features.sh" "en" "tests/en/tools/project_features.out"
+    add_job script "tools/fa/project-features" "tools/bash/test-project-features.sh" "fa" "tests/fa/tools/project_features.out"
     add_job script "tools/en/check-page" "tools/bash/test-check-page.sh" "en" "tests/en/tools/check_page.out"
     case "$(uname -s 2>/dev/null)" in
     Linux | Darwin) add_job script "tools/en/std-layout-warnings" "tools/bash/test-std-layout-warnings.sh" "en" "tests/en/tools/std_layout_warnings.out" ;;
@@ -1393,6 +1395,7 @@ if want ssr && command -v curl >/dev/null 2>&1; then
         add_job script "ssr/$lang/assets" "tools/bash/test-ssr-assets.sh" "$lang" "tests/$lang/ssr/assets.out"
         add_job script "ssr/$lang/headers" "tools/bash/test-ssr-headers.sh" "$lang" "tests/$lang/ssr/headers.out"
         add_job script "ssr/$lang/csp" "tools/bash/test-ssr-csp.sh" "$lang" "tests/$lang/ssr/csp.out"
+        add_job script "ssr/$lang/cache" "tools/bash/test-ssr-cache.sh" "$lang" "tests/$lang/ssr/cache.out"
         if [ -n "${SALAM_PW:-}" ] && [ -x "${SALAM_CHROME:-}" ] && command -v node >/dev/null 2>&1; then
             add_job script "ssr/$lang/csp-browser" "tools/bash/test-ssr-csp-browser.sh" "$lang" "tests/$lang/ssr/csp_browser.out"
         fi

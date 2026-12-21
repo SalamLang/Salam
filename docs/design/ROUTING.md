@@ -377,6 +377,8 @@ lists links to the same page in other languages, each item a language code, a
 space and an address. A value, like `title`, may use the path parameters,
 the values of the component and what a server func returned.
 
+Settings of the `page:` block that belong to the whole page (`favicon`, `refresh`, `charset`, `viewport`, `theme key` and `server`) have no effect in a route. The build reports each one it finds there as `W374` and says to set it in `main.salam`.
+
 ```salam
 pub component Article(slug: str):
     post := LoadPost(slug) as Post

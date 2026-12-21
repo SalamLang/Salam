@@ -1,0 +1,157 @@
+package main
+
+import net.http
+import net.router
+import net.tcp
+import sync
+
+func size(ctx: i64):
+    body := http.Body(ctx)
+    p := body as u8 *
+    mut ones := 0
+    repeat body.Len() in i:
+        if p[i] as int == 49: ones++ end
+    end
+    http.Text(ctx, "len=" + http.BodyLen(ctx) + " ones=" + ones)
+end
+
+func first_line(text: str): str:
+    cut := text.Find("\r\n")
+    if cut < 0: ret "(" + text.Len() + " bytes, no line)" end
+    ret text.Substr(0, cut)
+end
+
+func last_line(text: str): str:
+    mut from := 0
+    repeat text.Len() in i:
+        if text.Substr(i, 1) == "\n": from = i + 1 end
+    end
+    ret text.Substr(from, text.Len() - from)
+end
+
+func read_all(c: tcp.Conn): str:
+    mut all := ""
+    repeat 20:
+        part := tcp.Read(c, 4096)
+        if part.Len() == 0: break end
+        all += part
+    end
+    ret all
+end
+
+func count(text: str, what: str): int:
+    mut n := 0
+    mut from := 0
+    until from + what.Len() <= text.Len():
+        if text.Substr(from, what.Len()) == what: n++ end
+        from++
+    end
+    ret n
+end
+
+func probe(port: int): str:
+    c := tcp.Dial("127.0.0.1", port)
+    tcp.SetReadDeadline(c, 3000)
+    tcp.Write(
+        c, "POST /size HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nConnection: close\r\n\r\n11"
+    )
+    line := first_line(tcp.Read(c, 4096))
+    tcp.Close(c)
+    ret line
+end
+
+func slow_bodies(port: int):
+    mut slow := Vector {} as Vector<tcp.Conn>
+    defer slow.Free()
+    repeat 100:
+        slow.Push(tcp.Dial("127.0.0.1", port))
+    end
+    each c in slow:
+        tcp.Write(
+            c, "POST /size HTTP/1.1\r\nHost: x\r\nContent-Length: 8\r\nConnection: close\r\n\r\n1"
+        )
+    end
+    repeat 3 in round:
+        sync.SleepMs(500)
+        each c in slow:
+            tcp.Write(c, "1")
+        end
+        println "round " + round + " with 100 slow bodies:", probe(port)
+    end
+    each c in slow:
+        tcp.Write(c, "0000")
+    end
+    mut done := 0
+    each c in slow:
+        tcp.SetReadDeadline(c, 3000)
+        if last_line(read_all(c)) == "len=8 ones=4": done++ end
+        tcp.Close(c)
+    end
+    println "finished after the rest arrived:", done
+end
+
+func large_in_pieces(port: int):
+    mut block := ""
+    repeat 1000:
+        block += "0123456789"
+    end
+    c := tcp.Dial("127.0.0.1", port)
+    tcp.SetReadDeadline(c, 3000)
+    tcp.Write(c, "POST /size HTTP/1.1\r\nHost: x\r\nContent-Length: 300000\r\n\r\n")
+    repeat 30 in i:
+        tcp.Write(c, block)
+        if i % 5 == 0: sync.SleepMs(50) end
+    end
+    println "large body:", last_line(tcp.Read(c, 4096))
+    tcp.Write(c, "POST /size HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\n1")
+    sync.SleepMs(200)
+    tcp.Write(
+        c, "11POST /size HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nConnection: close\r\n\r\n1"
+    )
+    sync.SleepMs(200)
+    tcp.Write(c, "0")
+    rest := read_all(c)
+    println "same connection:", count(rest, "len=3 ones=3"), count(rest, "len=2 ones=1")
+    tcp.Close(c)
+end
+
+func expect_continue(port: int):
+    c := tcp.Dial("127.0.0.1", port)
+    tcp.SetReadDeadline(c, 3000)
+    tcp.Write(
+        c,
+        "POST /size HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+    )
+    mut all := tcp.Read(c, 4096)
+    repeat 4:
+        sync.SleepMs(200)
+        tcp.Write(c, "1")
+    end
+    all += read_all(c)
+    println "continue lines:", count(all, "100 Continue"), last_line(all)
+    tcp.Close(c)
+end
+
+func stalled(port: int):
+    c := tcp.Dial("127.0.0.1", port)
+    tcp.SetReadDeadline(c, 9000)
+    tcp.Write(c, "POST /size HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n1")
+    line := first_line(tcp.Read(c, 4096))
+    println "stalled body is ended:",
+        line == "HTTP/1.1 408 Request Timeout" or line == "HTTP/1.1 200 OK"
+    tcp.Close(c)
+end
+
+func main:
+    mut r := router.NewRouter()
+    router.Post(r, "/size", size)
+    mut s := http.NewServer(0)
+    http.Use(s, r)
+    port := http.RunBackgroundPort(s)
+    http.SetKeepAliveIdle(2000)
+    println "before:", probe(port)
+    slow_bodies(port)
+    large_in_pieces(port)
+    expect_continue(port)
+    stalled(port)
+end

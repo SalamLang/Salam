@@ -116,6 +116,7 @@ struct LoApiProj:
     pub st_ftypes: Vector<Vector<str>> = Vector {}
     pub st_embeds: Vector<Vector<str>> = Vector {}
     pub st_lists: Vector<Vector<str>> = Vector {}
+    pub st_pubs: Vector<Vector<str>> = Vector {}
     pub st_required: Vector<str> = Vector {}
     pub st_keys: Vector<Vector<str>> = Vector {}
     pub pl_enum: Vector<str> = Vector {}
@@ -359,7 +360,46 @@ func api_own_free(p &: LoApiProj, output: str): str:
     end
     mut text := ""
     each name in p.st_lists.Get(st):
-        text += (text.Len() > 0 ? "\n" : "") + "r." + name + ".Free()"
+        text += (text.Len() > 0 ? "\n" : "") + "r." + api_field_ref(p, name) + ".Free()"
+    end
+    ret text
+end
+
+func api_listed(names: Vector<str>, name: str): bool:
+    each n in names:
+        if str.Equals(n, name):
+            ret true
+        end
+    end
+    ret false
+end
+
+func api_field_ref(p &: LoApiProj, name: str): str:
+    if str.Contains(name, "\u200c") or str.Contains(name, " "):
+        ret api_u(p, api_fa_name(name))
+    end
+    ret name
+end
+
+func api_own_nested(p &: LoApiProj, output: str): str:
+    st := api_struct_index(p, output)
+    if st < 0 or str.Contains(output, "<"):
+        ret ""
+    end
+    mut text := ""
+    repeat p.st_fields.Get(st).Len() in i:
+        fty := p.st_ftypes.Get(st).Get(i)
+        if not api_listed(p.st_pubs.Get(st), p.st_fields.Get(st).Get(i)):
+            continue
+        end
+        inner := api_struct_index(p, fty)
+        if inner < 0 or str.Contains(fty, "<"):
+            continue
+        end
+        field := api_field_ref(p, p.st_fields.Get(st).Get(i))
+        each name in p.st_lists.Get(inner):
+            text += (text.Len() > 0 ? "\n" : "") + "r." + field + "." + api_field_ref(p, name) + ".Free()"
+        end
     end
     ret text
 end
@@ -644,6 +684,7 @@ func api_data_file(p &: LoApiProj, a &: at.Ast, root: int, rel: str, folder: str
             mut ftypes := Vector {} as Vector<str>
             mut embeds := Vector {} as Vector<str>
             mut lists := Vector {} as Vector<str>
+            mut pubs := Vector {} as Vector<str>
             mut keys := Vector {} as Vector<str>
             mut required := ""
             each fid in d.list:
@@ -658,8 +699,10 @@ func api_data_file(p &: LoApiProj, a &: at.Ast, root: int, rel: str, folder: str
                     fields.Push(f.name)
                     fty := api_ty(a, f.ty)
                     ftypes.Push(fty)
-                    if f.is_pub and api_is_vector(fty) and not str.Contains(f.name, "\u200c") and
-                        not str.Contains(f.name, " "):
+                    if f.is_pub:
+                        pubs.Push(f.name)
+                    end
+                    if f.is_pub and api_is_vector(fty):
                         lists.Push(f.name)
                     end
                     mut optional := str.EndsWith(fty, "?")
@@ -677,6 +720,7 @@ func api_data_file(p &: LoApiProj, a &: at.Ast, root: int, rel: str, folder: str
             p.st_ftypes.Push(ftypes)
             p.st_embeds.Push(embeds)
             p.st_lists.Push(lists)
+            p.st_pubs.Push(pubs)
         end
     end
     names := api_func_names(a, fprog, false)
@@ -1878,6 +1922,14 @@ func api_method_rank(m: str): int:
     ret str.IndexOf(K_API_METHODS, m)
 end
 
+func api_own_block(pad: str, flag: str, body: str): str:
+    if body.Len() == 0:
+        ret ""
+    end
+    head := pad + flag + " := false\n" + pad + "if " + flag + ":\n" + pad + "    "
+    ret head + str.Replace(body, "\n", "\n" + pad + "    ") + "\n" + pad + "end\n"
+end
+
 func api_wrapper(p &: LoApiProj, c: LoApiCall, i: int): str:
     n := str.FromInt(i as i64)
     mut guards := Vector {} as Vector<int>
@@ -1973,11 +2025,8 @@ func api_wrapper(p &: LoApiProj, c: LoApiCall, i: int): str:
         sender := api_is_file(c.output) ? "api.SendFile" : "api.Send"
         text += inner + "r := " + fname + "(req)\n"
         text += inner + "if not api.IsRaw(req):\n" + inner + "    " + sender + "(req, r)\n" + inner + "end\n"
-        own := api_own_free(p, c.output)
-        if own.Len() > 0:
-            text += inner + "__api_own := false\n"
-            text += inner + "if __api_own:\n" + inner + "    " + str.Replace(own, "\n", "\n" + inner + "    ") + "\n" + inner + "end\n"
-        end
+        text += api_own_block(inner, "__api_own", api_own_free(p, c.output))
+        text += api_own_block(inner, "__api_own_in", api_own_nested(p, c.output))
     else:
         text += inner + fname + "(req)\n"
         text += inner + "if not api.IsRaw(req):\n" + inner + "    api.SendNone(req)\n" + inner + "end\n"

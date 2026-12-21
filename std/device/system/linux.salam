@@ -36,6 +36,7 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     const _UDISKS := "org.freedesktop.UDisks2"
     const _UDISKS_PATH := "/org/freedesktop/UDisks2"
     const _OBJECTS := "org.freedesktop.DBus.ObjectManager"
+    const _SEAT_FACE := "org.freedesktop.login1.Session"
 
     mut _lx_root := ""
     mut _lx_bus := dbus.Bus {}
@@ -43,6 +44,10 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
     mut _lx_sleep := false
     mut _lx_upower := false
     mut _lx_disks := false
+    mut _lx_seated := false
+    mut _lx_seat := ""
+    mut _lx_skew := 0 as i64
+    mut _lx_timed := false
     mut _lx_flags := 0
     mut _lx_watch := 0
     mut _lx_next := 0 as i64
@@ -96,6 +101,10 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         ret dbus.Value {}
     end
 
+    func _lx_has(tail: str): bool:
+        ret os.Exists(_lx_root + tail)
+    end
+
     func _lx_int(service: str, path: str, iface: str, name: str, fallback: int): int:
         mut found := false
         mut v := _lx_property(service, path, iface, name, found)
@@ -125,10 +134,12 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             if m.body.Len() == 1 and m.body.Get(0).sig == "b":
                 _lx_flags |= m.body.Get(0).n != 0 ? _SLEEP : _WAKE
             end
+        else _lx_seated and m.path == _lx_seat:
+            _lx_flags |= _LOCK | _SEAT
         else m.path.StartsWith(_UDISKS_PATH):
             _lx_flags |= _DRIVES
         else m.path.StartsWith(_UPOWER_PATH):
-            _lx_flags |= _POWER
+            _lx_flags |= _POWER | _LID
         end
     end
 
@@ -138,6 +149,38 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         _lx_sleep = false
         _lx_upower = false
         _lx_disks = false
+        _lx_seated = false
+    end
+
+    func _lx_uptime(): i64:
+        text := _lx_text("/proc/uptime")
+        parts := text.Split(" ")
+        mut out := -1 as i64
+        if parts.Len() > 0 and text.Len() > 0:
+            number := parts[0].Split(".")
+            out = conv.ParseIntOr(number[0], -1) * 1000
+            if out >= 0 and number.Len() > 1 and number[1].Len() == 2:
+                out += conv.ParseIntOr(number[1], 0) * 10
+            end
+            number.FreeAll()
+        end
+        parts.FreeAll()
+        mem.Free(text as void*)
+        ret out
+    end
+
+    func _lx_clock():
+        up := _lx_uptime()
+        if up < 0:
+            _lx_timed = false
+            ret
+        end
+        skew := time.NowMillis() - up
+        if _lx_timed and (skew - _lx_skew > 5000 or _lx_skew - skew > 5000):
+            _lx_flags |= _CLOCK
+        end
+        _lx_skew = skew
+        _lx_timed = true
     end
 
     func _lx_pump():
@@ -160,7 +203,8 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         now := time.MonoMillis()
         if now >= _lx_next:
             _lx_next = now + (2000 as i64)
-            _lx_flags |= _THERMAL | _DISPLAYS
+            _lx_flags |= _THERMAL | _DISPLAYS | _MEMORY | _NETWORK | _LOCALE | _ZONE
+            _lx_clock()
             if not _lx_upower:
                 _lx_flags |= _POWER
             end
@@ -182,6 +226,9 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         if _lx_upower:
             _more := _lx_follow(_PROFILES, _PROFILES_PATH, dbus.properties_interface, "PropertiesChanged")
         end
+        _lx_seat = _lx_find_seat()
+        _lx_seated = _lx_seat.Len() > 0 and
+            _lx_follow(_LOGIND, _lx_seat, dbus.properties_interface, "PropertiesChanged")
         _lx_disks = _lx_follow(_UDISKS, _UDISKS_PATH, _OBJECTS, "") and
             _lx_follow(_UDISKS, "", dbus.properties_interface, "PropertiesChanged")
         if _lx_disks:
@@ -189,6 +236,28 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             _lx_disks = tree.IsDict()
             dbus.FreeValue(tree)
         end
+    end
+
+    func _lx_find_seat(): str:
+        mut found := false
+        mut id := _lx_property(_LOGIND, "/org/freedesktop/login1/session/auto", _SEAT_FACE, "Id", found)
+        mut path := ""
+        if found and id.sig == "s":
+            mut args := Vector {} as Vector<dbus.Value>
+            args.Push(dbus.String(id.s))
+            try:
+                out := try _lx_bus.Call(_LOGIND, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "GetSession", args)
+                if out.Len() == 1 and out.Get(0).sig == "o":
+                    path = _keep(out.Get(0).s)
+                end
+                dbus.FreeValues(out)
+            catch e:
+                e.Release()
+            end
+            dbus.FreeValues(args)
+        end
+        dbus.FreeValue(id)
+        ret path
     end
 
     func _lx_objects(): dbus.Value:
@@ -317,7 +386,15 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             Topic.Power: _os_power().source != PowerSource.Unknown end
             Topic.Thermal: _os_thermal() != ThermalState.Unknown end
             Topic.Displays: os.IsDir(_lx_root + "/sys/class/drm") end
-            else: _lx_disks end
+            Topic.Drives: _lx_disks end
+            Topic.Lid: _os_lid() >= 0 end
+            Topic.Lock: _os_lock() >= 0 end
+            Topic.Session: _os_seat() >= 0 end
+            Topic.Memory: _os_memory() != MemoryPressure.Unknown end
+            Topic.Network: _os_network() >= 0 end
+            Topic.Locale: _lx_has("/etc/locale.conf") or _lx_has("/etc/default/locale") end
+            Topic.TimeZone: _lx_has("/etc/localtime") or _lx_has("/etc/timezone") end
+            else: _lx_uptime() >= (0 as i64) end
         end
     end
 
@@ -330,6 +407,8 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
         end
         _lx_flags = 0
         _lx_next = time.MonoMillis() + (2000 as i64)
+        _lx_timed = false
+        _lx_clock()
         _lx_connect()
         _lx_watch = device.Watch(250, ():
             _lx_pump()
@@ -426,5 +505,113 @@ if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
             dbus.FreeValue(tree)
         end
         ret _built(list)
+    end
+
+    func _os_lid(): int:
+        if not _lx_upower or _lx_int(_UPOWER, _UPOWER_PATH, _UPOWER, "LidIsPresent", 0) != 1:
+            ret -1
+        end
+        ret _lx_int(_UPOWER, _UPOWER_PATH, _UPOWER, "LidIsClosed", -1)
+    end
+
+    func _os_lock(): int:
+        ret _lx_seated ? _lx_int(_LOGIND, _lx_seat, _SEAT_FACE, "LockedHint", -1) : -1
+    end
+
+    func _os_seat(): int:
+        ret _lx_seated ? _lx_int(_LOGIND, _lx_seat, _SEAT_FACE, "Active", -1) : -1
+    end
+
+    func _lx_stall(text: str, kind: str): int:
+        lines := text.Split("\n")
+        mut out := -1
+        each line in lines:
+            at := str.IndexOf(line, "avg10=")
+            if line.StartsWith(kind) and at >= 0:
+                tail := line.Substr(at + 6, line.Len() - at - 6)
+                parts := tail.Split(".")
+                out = conv.AtoiOr(parts[0], -1)
+                parts.FreeAll()
+                mem.Free(tail as void*)
+            end
+        end
+        lines.FreeAll()
+        ret out
+    end
+
+    func _os_memory(): MemoryPressure:
+        text := _lx_text("/proc/pressure/memory")
+        some := _lx_stall(text, "some ")
+        full := _lx_stall(text, "full ")
+        mem.Free(text as void*)
+        if some < 0:
+            ret MemoryPressure.Unknown
+        end
+        if full >= 5:
+            ret MemoryPressure.Critical
+        end
+        ret some >= 10 ? MemoryPressure.Warning : MemoryPressure.Normal
+    end
+
+    func _lx_fields(line: str, gap: str): Vector<str>:
+        parts := line.Split(gap)
+        mut out := Vector {} as Vector<str>
+        each part in parts:
+            trimmed := str.Trim(part)
+            if trimmed.Len() > 0:
+                out.Push(trimmed)
+            else:
+                mem.Free(trimmed as void*)
+            end
+        end
+        parts.FreeAll()
+        ret out
+    end
+
+    func _lx_default_route(tail: str, six: bool): bool:
+        text := _lx_text(tail)
+        lines := text.Split("\n")
+        mut found := false
+        each line in lines:
+            f := _lx_fields(line, six ? " " : "\t")
+            if six:
+                if f.Len() == 10 and f[0] == "00000000000000000000000000000000" and f[1] == "00" and f[9] != "lo":
+                    flags := conv.ParseHexOr(f[8], 0)
+                    found = found or (flags & (0x201 as i64)) == (1 as i64)
+                end
+            else f.Len() >= 8 and f[1] == "00000000" and f[7] == "00000000":
+                found = found or (conv.ParseHexOr(f[3], 0) & (1 as i64)) != (0 as i64)
+            end
+            f.FreeAll()
+        end
+        lines.FreeAll()
+        mem.Free(text as void*)
+        ret found
+    end
+
+    func _os_network(): int:
+        if not _lx_has("/proc/net/route") and not _lx_has("/proc/net/ipv6_route"):
+            ret -1
+        end
+        ret _lx_default_route("/proc/net/route", false) or _lx_default_route("/proc/net/ipv6_route", true) ? 1 : 0
+    end
+
+    func _lx_joined(first: str, second: str): str:
+        mut b := str.NewBuilder()
+        str.BufAppend(b, first)
+        str.BufAppendChar(b, 31)
+        str.BufAppend(b, second)
+        mem.Free(first as void*)
+        mem.Free(second as void*)
+        ret _built(b)
+    end
+
+    func _os_locale(): str:
+        ret _lx_joined(_lx_text("/etc/locale.conf"), _lx_text("/etc/default/locale"))
+    end
+
+    func _os_zone(): str:
+        path := _lx_root + "/etc/localtime"
+        ret _lx_joined(os.RealPath(path), _lx_text("/etc/timezone"))
     end
 end

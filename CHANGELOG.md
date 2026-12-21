@@ -158,6 +158,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- An ended session stays ended: `session.Destroy` and `DestroyByValue` wait for a running `StoreValue`, which could save the session back, and `RedisStore.Touch` in another process no longer recreates a deleted key.
 - Page server render cache: a purge (by tag, prefix or all) that lands while a page is still rendering now keeps that render out of the cache, so the old data is no longer served until the TTL ends.
 - `api` metrics count a method outside the standard list as `other`, so clients that send made up methods can no longer add series without limit.
 - A bounded `db.Pool` no longer moves its storage while connections are added, so `db.Conn` on another thread cannot read freed memory.

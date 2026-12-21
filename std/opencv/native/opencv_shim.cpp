@@ -1176,11 +1176,21 @@ int32_t scv_dnn_set_input(cv_net_t *net, cv_mat_t *mat, double scale, double mea
 static bool map_backend(int32_t b, cv::dnn::Backend &out)
 {
     switch (b) {
-    case 0: out = cv::dnn::DNN_BACKEND_DEFAULT; return true;
-    case 1: out = cv::dnn::DNN_BACKEND_OPENCV; return true;
-    case 2: out = cv::dnn::DNN_BACKEND_INFERENCE_ENGINE; return true;
-    case 3: out = cv::dnn::DNN_BACKEND_CUDA; return true;
-    case 4: out = cv::dnn::DNN_BACKEND_VKCOM; return true;
+    case 0:
+        out = cv::dnn::DNN_BACKEND_DEFAULT;
+        return true;
+    case 1:
+        out = cv::dnn::DNN_BACKEND_OPENCV;
+        return true;
+    case 2:
+        out = cv::dnn::DNN_BACKEND_INFERENCE_ENGINE;
+        return true;
+    case 3:
+        out = cv::dnn::DNN_BACKEND_CUDA;
+        return true;
+    case 4:
+        out = cv::dnn::DNN_BACKEND_VKCOM;
+        return true;
     }
     return false;
 }
@@ -1188,13 +1198,27 @@ static bool map_backend(int32_t b, cv::dnn::Backend &out)
 static bool map_target(int32_t t, cv::dnn::Target &out)
 {
     switch (t) {
-    case 0: out = cv::dnn::DNN_TARGET_CPU; return true;
-    case 1: out = cv::dnn::DNN_TARGET_OPENCL; return true;
-    case 2: out = cv::dnn::DNN_TARGET_OPENCL_FP16; return true;
-    case 3: out = cv::dnn::DNN_TARGET_CUDA; return true;
-    case 4: out = cv::dnn::DNN_TARGET_CUDA_FP16; return true;
-    case 5: out = cv::dnn::DNN_TARGET_VULKAN; return true;
-    case 6: out = cv::dnn::DNN_TARGET_NPU; return true;
+    case 0:
+        out = cv::dnn::DNN_TARGET_CPU;
+        return true;
+    case 1:
+        out = cv::dnn::DNN_TARGET_OPENCL;
+        return true;
+    case 2:
+        out = cv::dnn::DNN_TARGET_OPENCL_FP16;
+        return true;
+    case 3:
+        out = cv::dnn::DNN_TARGET_CUDA;
+        return true;
+    case 4:
+        out = cv::dnn::DNN_TARGET_CUDA_FP16;
+        return true;
+    case 5:
+        out = cv::dnn::DNN_TARGET_VULKAN;
+        return true;
+    case 6:
+        out = cv::dnn::DNN_TARGET_NPU;
+        return true;
     }
     return false;
 }

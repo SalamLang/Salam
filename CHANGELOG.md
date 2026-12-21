@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `encoding.datamatrix.Decode` (Persian `خواندن`) reads square DataMatrix symbols from their modules, in every encodation mode (ASCII, C40, Text, X12, EDIFACT, base 256), and repairs damaged modules. Checked against zxing-cpp on 50 symbols from 10 to 132 modules.
 - `encoding.qrcode.EncodeMicro` (Persian `کدگذاری میکرو`) makes Micro QR codes (M1 to M4, levels L, M and Q) and `DecodeCode` reads them. Checked against zxing-cpp both ways.
 - `encoding.qrcode` writes Japanese text that fits the JIS X 0208 set in kanji mode (13 bits a character instead of 24) and reads kanji mode back as Unicode. Checked against zxing-cpp both ways.
 - A new package `net.iap` (Persian `شبکه.خرید درون‌برنامه`) checks in-app purchases on the server: App Store signed transactions, renewal info and server notifications (ES256 signature, certificate chain against roots you pass, Apple marks on the leaf and intermediate, bundle id and environment), the App Store Server API (`Transaction`, `SubscriptionStatus`) with a token signed by your API key, and Google Play purchases, subscriptions (API v2), acknowledge and consume with a service account. It is tested against local fake servers and generated keys, not against the real stores or their sandboxes. Part of #5676.

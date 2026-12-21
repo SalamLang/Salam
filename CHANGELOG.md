@@ -172,6 +172,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Web and JavaScript builds: locking a `sync` mutex, `RWMutex` included, works instead of stopping with `ReferenceError: pthread__mutex__init is not defined`, and code that would have to wait, such as a thread pool, now says that it is not supported in the browser build. Part of #5681.
 - `video.vp8`: the encoder no longer stops the program with an integer overflow after about a second of busy video. Fixes #6311.
 - A page project with more than about 120 route files builds. The code the compiler writes for a page chains one `else` per route, and it was parsed with the nesting and arm limits for hand written code (128 and 256), so the build failed with `'salamWsAdd' expects 2 arguments` or a `E021` with no position. Generated code now has its own limit of 4096; the limits for your own code are unchanged. Fixes #6298.
 - A lambda that grows a captured `Vector` or `HashMap` (or a struct holding one) whose variable is still used afterwards is now error E377. Such code compiled and left the outer variable pointing at freed memory. Grow it outside the lambda, or keep it in a one-element Vector and grow `box.Ref(0)`. Fixes #6275.

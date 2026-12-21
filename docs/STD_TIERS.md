@@ -166,6 +166,7 @@ interface.
 | `net.http2`         | stable       | 6 test programs, page, in the tree since 2026-08-10                           |
 | `net.httpd`         | experimental | added 2026-10-29                                                              |
 | `net.httpproxy`     | experimental | security-sensitive, not reviewed; added 2026-11-09                            |
+| `net.metrics`       | experimental | added 2026-12-21                                                              |
 | `net.mime`          | stable       | 5 test programs, page, in the tree since 2026-08-06                           |
 | `net.nats`          | experimental | added 2026-11-04                                                              |
 | `net.oauth.pkce`    | experimental | security-sensitive, not reviewed; added 2026-12-13                            |

@@ -165,3 +165,28 @@ build of the compiler fills and ships it (`std/js.cache`), and nothing there
 checks that an entry matches the sources, because both come from one build.
 A user wide cache needs the key of stage 4, and release builds must keep tree
 shaking over the assembled functions.
+
+A native web build (`--platform=web`, `--ssr`) now has a user wide
+cache of its own for this: after a std module is compiled to JavaScript, its
+functions, globals, imports and the minified names it created are written to
+`<cache>/salam/pkgcache/js` (so `salam deps clean-build` and
+`SALAM_PKG_CACHE_MAX_MB` cover it), and a later build splices them in. The key
+of a module is the digest of the compiler build (version, commit, executable
+path, size and time), of every `.salam`, `.toml` and `.json` file under the std
+folder (so any std edit drops every entry), of the language, the ui target, the
+name and whitespace minify switches, the safe switch and the defines, of the
+module's path and whether it is the analysis entry, and of the name table the
+minifier holds when the module starts. The last part keeps minified names
+identical to a build without the cache: the generated names depend on the order
+in which names were first used, so a module is reused only from the same
+starting table, and it puts the names it created back. A page build does not
+minify names, so its table is always empty and std modules are reused whatever
+the program is; a script bundle with minified names reuses a module only while
+the program before it creates the same names. Each module and setting has four
+slots, picked by the digest of the starting table, so a program that changes
+every run replaces entries instead of piling them up. An entry is a file with
+its own key and a digest of its body; one that does not read back whole is
+ignored and rebuilt. `SALAM_NO_JS_CACHE=1` turns it off. The editor build keeps
+its shipped `std/js.cache`. Release builds still shake the assembled functions,
+because only per module output is cached. Hashing the std folder costs about
+0.1 s of CPU per script bundle. The test is `tools/bash/test-js-cache.sh`.

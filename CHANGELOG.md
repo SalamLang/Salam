@@ -166,6 +166,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam serve --render` rebuilds faster after a source change on x86_64 Linux: the server build of the dev loop keeps each std package as an object in the package cache and compiles again only what changed. `salam build --platform=web --ssr` still builds the server whole. `SALAM_PKG_CACHE=0` turns it off. Part of #6020.
 - The language server checks a project with `[features]` the way `salam build` does: the `default` features are on, and the new `profile` and `features` settings choose others. Before, code under `if NAME:` of a feature was always read as off. Part of #5876.
 - A page server passes the trace of a request on: `ssr.OutboundGet` and `ssr.OutboundPost` send a `traceparent` header (the trace id of the request with a new span id, unless the call already has one), `ssr.TraceParent()` gives the same header for other clients, and with `SALAM_SSR_ACCESS_LOG=1` a request without the header gets a new trace, so the page server and the API log the same id. Fixes #5875.
 - A `catch` that ends with a `ret` computing a number from the error, such as `ret e.message.Len() + 1`, releases the error text now instead of leaking it. Part of #4452.

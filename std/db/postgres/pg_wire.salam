@@ -47,6 +47,11 @@ if not SALAM_DB_MOCK:
         pub rcap: i64 = 0
         pub rpos: i64 = 0
         pub server_version: str = ""
+        pub timeout_ms: int = 0
+        pub stmt_limit: int = 0
+        pub stmt_seq: int = 0
+        pub stmt_sql: Vector<str> = Vector {} as Vector<str>
+        pub stmt_name: Vector<str> = Vector {} as Vector<str>
     end
 
     struct _PgResult:
@@ -634,6 +639,7 @@ if not SALAM_DB_MOCK:
             ret
         end
         rawsock.SetTimeout(sock, 0)
+        c[0].timeout_ms = 0
         c[0].ok = true
     end
 
@@ -850,6 +856,9 @@ if not SALAM_DB_MOCK:
             mem.Free(o.p)
         end
         _pg_close_socket(c)
+        _pq_stmt_forget(c)
+        c[0].stmt_sql.Free()
+        c[0].stmt_name.Free()
         mem.Free(c[0].rbuf)
         mem.Free(conn)
     end
@@ -858,12 +867,19 @@ if not SALAM_DB_MOCK:
         c := conn as _PgConn*
         if c[0].ok and c[0].fd >= 0:
             rawsock.SetTimeout(rawsock.FromFd(c[0].fd), ms)
+            c[0].timeout_ms = ms
         end
+    end
+
+    func _pq_get_timeout(conn: void*): int:
+        c := conn as _PgConn*
+        ret c[0].timeout_ms
     end
 
     func _pq_reset(conn: void*):
         c := conn as _PgConn*
         _pg_close_socket(c)
+        _pq_stmt_forget(c)
         _pg_open(c)
     end
 
@@ -1001,6 +1017,161 @@ if not SALAM_DB_MOCK:
     func _out_i16(o &: _PgOut, v: int):
         _out_byte(o, (v / 256) % 256)
         _out_byte(o, v % 256)
+    end
+
+    func _pq_stmt_forget(c: _PgConn*):
+        each q in c[0].stmt_sql:
+            mem.Free(q as void*)
+        end
+        each nm in c[0].stmt_name:
+            mem.Free(nm as void*)
+        end
+        c[0].stmt_sql.Clear()
+        c[0].stmt_name.Clear()
+    end
+
+    func _pq_stmt_drop(c: _PgConn*):
+        if c[0].ok:
+            each nm in c[0].stmt_name:
+                res := _pq_exec(c as void*, "DEALLOCATE " + nm)
+                _pq_clear(res)
+            end
+        end
+        _pq_stmt_forget(c)
+    end
+
+    func _pq_set_stmt_cache(conn: void*, limit: int):
+        c := conn as _PgConn*
+        if limit < 0:
+            c[0].stmt_limit = 0
+        else:
+            c[0].stmt_limit = limit
+        end
+        if c[0].stmt_limit == 0:
+            _pq_stmt_drop(c)
+        end
+    end
+
+    func _pq_stmt_cache_size(conn: void*): int:
+        c := conn as _PgConn*
+        ret c[0].stmt_sql.Len()
+    end
+
+    func _pq_prepare(c: _PgConn*, sql: str, name: str): void*:
+        c[0].err = ""
+        mut o := _out_new()
+        defer mem.Free(o.p)
+        mut at := _out_begin(o, 80)
+        _out_cstr(o, name)
+        _out_cstr(o, sql)
+        _out_i16(o, 0)
+        _out_end(o, at)
+        at = _out_begin(o, 83)
+        _out_end(o, at)
+        if not _pg_send(c, o):
+            r := _pq_result_new(_PG_FATAL_ERROR)
+            r[0].err = c[0].err
+            ret r as void*
+        end
+        ret _pq_collect(c)
+    end
+
+    func _pq_stale_stmt(res: void*): bool:
+        r := res as _PgResult*
+        if r[0].status != _PG_FATAL_ERROR:
+            ret false
+        end
+        if str.Contains(r[0].err, "prepared statement") and str.Contains(r[0].err, "does not exist"):
+            ret true
+        end
+        ret str.Contains(r[0].err, "cached plan must not change result type")
+    end
+
+    func _pq_exec_cached(conn: void*, sql: str, values: Vector<str>, nulls: Vector<bool>): void*:
+        c := conn as _PgConn*
+        if c[0].stmt_limit <= 0 or not c[0].ok:
+            ret _pq_exec_params(conn, sql, values, nulls)
+        end
+        mut res := _pq_run_named(c, sql, values, nulls)
+        if _pq_stale_stmt(res):
+            _pq_clear(res)
+            _pq_stmt_drop(c)
+            res = _pq_run_named(c, sql, values, nulls)
+        end
+        ret res
+    end
+
+    func _pq_run_named(c: _PgConn*, sql: str, values: Vector<str>, nulls: Vector<bool>): void*:
+        mut found := -1
+        repeat c[0].stmt_sql.Len() in k:
+            if c[0].stmt_sql.Get(k) == sql:
+                found = k
+                break
+            end
+        end
+        if found < 0:
+            if c[0].stmt_sql.Len() >= c[0].stmt_limit:
+                ret _pq_exec_params(c as void*, sql, values, nulls)
+            end
+            c[0].stmt_seq++
+            name := "salam_s" + conv.FormatInt(c[0].stmt_seq as i64)
+            prep := _pq_prepare(c, sql, name)
+            if _pq_result_status(prep) == _PG_FATAL_ERROR:
+                mem.Free(name as void*)
+                ret prep
+            end
+            _pq_clear(prep)
+            c[0].stmt_sql.Push(str.Clone(sql))
+            c[0].stmt_name.Push(name)
+            found = c[0].stmt_sql.Len() - 1
+        end
+        ret _pq_exec_named(c, c[0].stmt_name.Get(found), values, nulls)
+    end
+
+    func _pq_exec_named(c: _PgConn*, name: str, values: Vector<str>, nulls: Vector<bool>): void*:
+        n := values.Len()
+        if n > 65535:
+            r := _pq_result_new(_PG_FATAL_ERROR)
+            r[0].err = "ERROR:  too many parameters\n"
+            ret r as void*
+        end
+        c[0].err = ""
+        mut o := _out_new()
+        defer mem.Free(o.p)
+        mut at := _out_begin(o, 66)
+        _out_cstr(o, "")
+        _out_cstr(o, name)
+        _out_i16(o, 0)
+        _out_i16(o, n)
+        mut i := 0
+        until i < n:
+            if nulls.Get(i):
+                _out_i32(o, -1 as i64 + 4294967296)
+            else:
+                v := values.Get(i)
+                _out_i32(o, v.Len() as i64)
+                _out_str(o, v)
+            end
+            i++
+        end
+        _out_i16(o, 0)
+        _out_end(o, at)
+        at = _out_begin(o, 68)
+        _out_byte(o, 80)
+        _out_cstr(o, "")
+        _out_end(o, at)
+        at = _out_begin(o, 69)
+        _out_cstr(o, "")
+        _out_i32(o, 0)
+        _out_end(o, at)
+        at = _out_begin(o, 83)
+        _out_end(o, at)
+        if not _pg_send(c, o):
+            r := _pq_result_new(_PG_FATAL_ERROR)
+            r[0].err = c[0].err
+            ret r as void*
+        end
+        ret _pq_collect(c)
     end
 
     func _pq_exec_params(conn: void*, sql: str, values: Vector<str>, nulls: Vector<bool>): void*:

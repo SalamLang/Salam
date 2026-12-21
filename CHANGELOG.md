@@ -168,6 +168,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Passing a lambda or other Salam function value to a `func` parameter of an `extern` C function is now a compile error instead of a crash; declare the parameter `void*` and pass `&name` (#6260).
 - SSR: a form with a literal action under a nested path (`action = "/fa/contact"`) reaches the server func named by the last segment instead of answering 404. Router routes that answer POST keep priority (#6248).
 - C backend: an array built from other arrays (`[first, first]`) or chosen by an `if` expression now compiles, for globals, locals and assignments (#6207).
 - A string built from constants with `+` or `*` (`"a" + 1`) is new text when it goes into a `Vector` or `HashMap`, directly or through an immutable local, so `FreeAll()` no longer frees static memory (#6230).

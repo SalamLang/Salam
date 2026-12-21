@@ -2478,6 +2478,11 @@ types must match the C struct. The same holds for `extern func (...)` pointers, 
 function in an extern block may be `pub`, carry `@en`/`@fa`, and then be called as
 `pkg.Name`; the C symbol is always the declared name.
 
+A `func (...)` value (a lambda, or a variable that holds one) is not a C code
+address, so passing it to a `func (...)` parameter of a C function is a compile
+error. For a C callback declare the parameter `void*` and pass `&name` of a
+function. Externs of the JavaScript and Wasm runtimes take function values.
+
 **Exporting Salam functions to C (`export:`):** `extern:` only _declares_
 symbols defined elsewhere (no bodies). A Salam function that C code, a C
 library callback, or the compiler-generated runtime must reach by a fixed name

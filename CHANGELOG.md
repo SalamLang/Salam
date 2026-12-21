@@ -145,6 +145,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A typed API route no longer needs seconds of CPU to read a query string or form body with many fields: finding the repeated keys compared every field with all the others. A query of 30000 fields (60 KB) took 15 s and now takes under half a second; the cost grows in step with the number of fields. Fixes #6111.
 - `prek.toml` uses single quoted strings everywhere except the one entry that holds single quotes itself. Fixes #1272.
 - `collections.Slice` no longer fails with a signed overflow when the count is very large (for example 2147483647), and `Vector.ResizeSet` sets the slots it adds between the old length and the index to zero instead of leaving stale memory. `Deque` takes half of the other end, not all of it, when one end runs dry, so alternating `PopFront` and `PopBack` on a big deque is no longer quadratic (20000 elements: 4.6 s before, 0.9 s after, compile included).
 - A page project reports `W374` for a route or layout setting that cannot be applied there (`favicon`, `refresh`, `charset`, `viewport`, `theme key`, `server`). It was accepted without a word and dropped from the page. Part of #5938.

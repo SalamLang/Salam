@@ -1257,6 +1257,7 @@ if want api; then
             add_job script "api/$lang/lists" "tools/bash/test-api-lists.sh" "$lang" "tests/$lang/api/lists.out"
         fi
         [ -d std/net/api ] && add_job script "api/$lang/tools" "tools/bash/test-api-tools.sh" "$lang" "tests/$lang/api/tools.out"
+        [ -d std/net/api ] && add_job script "api/$lang/fields" "tools/bash/test-api-fields.sh" "$lang" "tests/$lang/api/fields.out"
         for f in tests/"$lang"/api/fix/*.out; do
             [ -e "$f" ] || continue
             name=$(basename "$f" .out)

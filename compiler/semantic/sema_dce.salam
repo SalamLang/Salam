@@ -29,6 +29,9 @@ func dce_mark_root(pkg: str, fn: str):
         ret
     end
     k := dce_key(pkg, fn)
+    if not g_sm_dce_weak_now:
+        g_sm_dce_strong.Put(k, true)
+    end
     if not g_sm_dce_root_set.Has(k):
         g_sm_dce_root_set.Put(k, true)
         g_sm_dce_roots.Push(k)
@@ -64,6 +67,10 @@ func dce_site_in_std(file: str): bool:
     ret str.Len(root) > 0 and str.StartsWith(file, root + "/std/")
 end
 
+func dce_weak_caller(s &: Sema, a &: at.Ast): bool:
+    ret s.lam.Len() > 0 or (s.cur_func != 0 and dce_caller_rooted(s, a))
+end
+
 func dce_site(s &: Sema, a &: at.Ast, callee_pkg: str, callee_fn: str, node: int):
     if not g_sm_dce_site_on or str.Equals(callee_pkg, s.pkg) or node == 0:
         ret
@@ -73,7 +80,7 @@ func dce_site(s &: Sema, a &: at.Ast, callee_pkg: str, callee_fn: str, node: int
     if str.Len(file) == 0:
         file = s.file
     end
-    if dce_site_in_std(file):
+    if dce_site_in_std(file) or dce_weak_caller(s, a):
         ret
     end
     mut caller := ""
@@ -92,7 +99,9 @@ func dce_note(s &: Sema, a &: at.Ast, callee_pkg: str, callee_fn: str, node: int
         ret
     end
     if dce_caller_rooted(s, a):
+        g_sm_dce_weak_now = dce_weak_caller(s, a)
         dce_mark_root(callee_pkg, callee_fn)
+        g_sm_dce_weak_now = false
         ret
     end
     dce_note_call(
@@ -121,19 +130,41 @@ func dce_browser_only_set(): HashMap<str, bool>:
     ret b
 end
 
+func dce_server_reach(): HashMap<str, bool>:
+    mut r := HashMap {} as HashMap<str, bool>
+    each root in g_sm_dce_roots:
+        if g_sm_dce_strong.Has(root):
+            r.Put(root, true)
+        end
+    end
+    mut changed := true
+    until changed:
+        changed = false
+        repeat g_sm_dce_edge_from.Len() in e:
+            dst := g_sm_dce_edge_to.Get(e)
+            if r.Has(g_sm_dce_edge_from.Get(e)) and not r.Has(dst):
+                r.Put(dst, true)
+                changed = true
+            end
+        end
+    end
+    ret r
+end
+
 pub func DceBrowserOnlyErrors(): Vector<str>:
     mut out := Vector {} as Vector<str>
     if not g_sm_dce_site_on:
         ret out
     end
     mut b := dce_browser_only_set()
+    mut reach := dce_server_reach()
     mut seen := HashMap {} as HashMap<str, bool>
     repeat g_sm_dce_site_callee.Len() in i:
         if not b.Has(g_sm_dce_site_callee.Get(i)):
             continue
         end
         caller := g_sm_dce_site_caller.Get(i)
-        if str.Len(caller) > 0 and not g_sm_dce_reach_set.Has(caller):
+        if str.Len(caller) > 0 and not reach.Has(caller):
             continue
         end
         loc := g_sm_dce_site_where.Get(i)
@@ -152,6 +183,7 @@ pub func DceBrowserOnlyErrors(): Vector<str>:
     end
     seen.Free()
     b.Free()
+    reach.Free()
     ret out
 end
 

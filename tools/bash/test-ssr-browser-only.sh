@@ -2,6 +2,8 @@
 # Builds tests/$SALAM_TEST_LANG/ssr/browser_only (en by default) with --ssr.
 # The page reads browser storage in a global that the server runs, so the
 # build must stop with an error at that call, not with a linker message.
+# ssr/browser_unreached has browser calls in a method, a lambda and a generic
+# that the server never runs, and must build.
 #   usage: test-ssr-browser-only.sh [salam]
 
 set -u
@@ -43,4 +45,11 @@ if grep -q "undefined symbol\|cannot link" build.log; then
     echo "linker message shown"
 else
     echo "no linker message"
+fi
+
+cp -R "$root/tests/$lang/ssr/browser_unreached" unreached
+if "$salam" build unreached --platform=web --ssr="$work/dist2" --no-color --log-level=error --lang="$lang" >unreached.log 2>&1; then
+    echo "browser calls the server never runs are allowed"
+else
+    cat unreached.log
 fi

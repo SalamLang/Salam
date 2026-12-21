@@ -157,6 +157,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `--ssr` no longer reports "only works in the browser" for a browser call in a method, lambda or generic function that the server never calls.
 - The C backend no longer stops with `expected expression` when a program uses an array constant of another package, such as `x := util.Table`, `each v in util.Table` or `util.Table[1]`. Fixes #6192.
 - `sitemap_lastmod` in the `[web]` table of `salam.toml` (`"build"` or a date such as `"2026-12-01"`) adds a `lastmod` to every `sitemap.xml` entry; another value is a warning. Part of #5939.
 - With `static_pages = true` the build says why a route still ships script: the build prints one line per route at the `info` log level (`static page /counter: ships script, the page has an event handler`), also for routes drawn at runtime and for a whole-build reason such as a layout script or a PWA. Part of #5937.

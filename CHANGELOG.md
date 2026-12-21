@@ -165,10 +165,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - The HTTP server on Linux (plain HTTP, event loop) no longer keeps a worker waiting for an in-memory request body: the connection is parked until more bytes arrive. A parked body that stops or arrives too slowly now gets 408 instead of reaching the handler cut short. Part of #6115.
 - `db.mysql`: `QueryArgs` returned every signed `INT` and `MEDIUMINT` value 4294967296 too large (1 read as 4294967297), so `Text`, `Int64` and `Float` were wrong while `Int` hid it by truncating. Checked against MariaDB 11.4 and MySQL 8.4. Fixes #6215.
 - `log` text lines: `log.Field` (and the `...KV` functions) escape line breaks, tabs, other control bytes and backslashes, so a value taken from a request can no longer start a forged log line.
-- An ended session stays ended: `session.Destroy` and `DestroyByValue` wait for a running `StoreValue`, which could save the session back, and `RedisStore.Touch` in another process no longer recreates a deleted key.
+- Sessions: `session.Destroy` and `DestroyByValue` wait for a running `StoreValue`, which could save the ended session back, and `RedisStore.Touch` in another process no longer recreates a deleted key.
 - Page server render cache: a purge (by tag, prefix or all) that lands while a page is still rendering now keeps that render out of the cache, so the old data is no longer served until the TTL ends.
 - `api` metrics count a method outside the standard list as `other`, so clients that send made up methods can no longer add series without limit.
-- A bounded `db.Pool` no longer moves its storage while connections are added, so `db.Conn` on another thread cannot read freed memory.
+- A `db.Pool` with a limit of 4096 or less no longer moves its storage while connections are added, so `db.Conn` on another thread cannot read freed memory.
 - A global or constant initialized from another array or struct now gets its own copy in the `vm` and `tree` interpreters and with `--platform=js`, as in native and C builds. Before, writing to it also changed the source, even a constant. Fixes #6193.
 - The C backend no longer stops with `expected expression` when a program uses an array constant of another package, such as `x := util.Table`, `each v in util.Table` or `util.Table[1]`. Fixes #6192.
 - `sitemap_lastmod` in the `[web]` table of `salam.toml` (`"build"` or a date such as `"2026-12-01"`) adds a `lastmod` to every `sitemap.xml` entry; another value is a warning. Part of #5939.

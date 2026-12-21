@@ -254,6 +254,10 @@ echo "status $(postat "$lit" -H "Origin: http://evil.example" -d "$f_name=a&$f_m
 echo "status $(postat "$lit" -H "Content-Type: application/json" -d '{}')"
 echo "status $(postat /nope -d 'x=1')"
 echo "status $(postat "$lit/more" -d 'x=1')"
+echo "status $(postat /shop/nope -d 'x=1')"
+echo "status $(postat "/shop/deep$lit" -d "$f_name=Ann&$f_mail=a%40b.c")"
+echo "  location: $(loc)"
+echo "status $(postat "/shop$lit" -H "Origin: http://evil.example" -d "$f_name=a&$f_mail=a@b")"
 echo "status $(curl -s -m 10 -o /dev/null -w '%{http_code}' "$base$lit")"
 
 echo "== multipart form"

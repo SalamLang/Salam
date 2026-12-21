@@ -206,6 +206,10 @@ mut _pc_bg_key := ""
 
 mut _pc_bg_rule := 0
 
+mut _st_pat := Vector {} as Vector<str>
+
+mut _st_head := ""
+
 mut _mx_on := false
 
 mut _access_log := false
@@ -607,7 +611,7 @@ func _hidden_or_bad(rel: str): bool:
     mut k := 0
     until k < segs.Len():
         s := segs.Get(k)
-        if s == ".." or s == "_headers" or s == "_cache": bad = true end
+        if s == ".." or s == "_headers" or s == "_cache" or s == "_stream": bad = true end
         if s.Len() > 0 and str.StartsWith(s, "."): bad = true end
         k++
     end
@@ -1614,6 +1618,39 @@ func _cache_endpoint(c: i64):
     _reply(c, 200, body)
 end
 
+func _st_start(c: i64, path: str):
+    if _st_pat.Len() == 0 or _st_head.Len() == 0 or devreload.Enabled(): ret end
+    mut i := 0
+    until i < _st_pat.Len() and not _hdr_match(_st_pat.Get(i), path):
+        i++
+    end
+    if i >= _st_pat.Len() or http.Method(c) != "GET": ret end
+    http.SetHeader(c, "Content-Type", "text/html; charset=utf-8")
+    http.SetHeader(c, "Cache-Control", "no-cache")
+    http.SetHeader(c, "X-Accel-Buffering", "no")
+    _sent := http._StreamHead(c, _st_head)
+end
+
+func _st_rest(c: i64, status: int, html: str, redirect: str):
+    mut sb := str.NewBuilder()
+    if redirect.Len() > 0:
+        safe := _html_text(redirect)
+        str.BufAppend(sb, "<meta http-equiv=\"refresh\" content=\"0;url=")
+        str.BufAppend(sb, safe)
+        str.BufAppend(sb, "\">")
+        _free(safe)
+    else:
+        if status != 200: str.BufAppend(sb, "<meta name=\"robots\" content=\"noindex\">") end
+        skip := str.StartsWith(html, "<!doctype html>") ? 15 : 0
+        rest := html.Substr(skip, html.Len() - skip)
+        str.BufAppend(sb, rest)
+        _free(rest)
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    http.Html(c, http.Own(c, out))
+end
+
 func _fallback(c: i64):
     method := http.Method(c)
     path := http.Path(c)
@@ -1672,7 +1709,7 @@ func _fallback(c: i64):
                 end
                 ret
             end
-            if crule >= 0: _pc_begin(c, ckey) end
+            if crule >= 0: _pc_begin(c, ckey) else: _st_start(c, path) end
             _enter(c, "{}")
             callhandler(_render_fn, c)
             done := _leave()
@@ -1685,7 +1722,7 @@ func _fallback(c: i64):
                 http.SetStatus(c, 500)
                 http.Text(c, "internal error")
             end
-            if _gzip_on:
+            if _gzip_on and not http._Streamed(c):
                 _gz_ok := http.GzipBody(c, _gzip_min)
             end
             ret
@@ -3451,7 +3488,10 @@ pub func Respond(c: i64, status: int, html: str, redirect: str):
         _mark_done(c)
         ret
     end
-    if redirect.Len() > 0:
+    if http._Streamed(c):
+        http.SetStatus(c, status)
+        _st_rest(c, status, html, redirect)
+    else redirect.Len() > 0:
         http.Redirect(c, http.Own(c, str.Clone(redirect)))
         if status >= 300 and status < 400: http.SetStatus(c, status) end
     else:
@@ -3564,6 +3604,32 @@ pub func Mount(r &: router.Router):
     router.Get(r, "/_salam/session", _session_endpoint)
     router.Post(r, "/_salam/cache/purge", _cache_endpoint)
     router.SetFallback(r, _mx_fallback)
+end
+
+@en "_LoadStream"
+@fa "_بارگذاری جریان"
+pub func _LoadStream(path: str): bool:
+    if not os.Exists(path) or os.IsDir(path): ret false end
+    text := io.ReadFile(path)
+    mut lines := text.Split("\n")
+    mut i := 0
+    until i < lines.Len():
+        line := str.Trim(lines.Get(i))
+        if str.StartsWith(line, "/") or str.StartsWith(line, "*"):
+            _st_pat.Push(str.Clone(line))
+        end
+        _free(line)
+        i++
+    end
+    _free_all(lines)
+    _free(text)
+    ret true
+end
+
+@en "_SetStreamHead"
+@fa "_تنظیم سر جریان"
+pub func _SetStreamHead(html: str):
+    _st_head = str.Clone(html)
 end
 
 @en "SetCache"

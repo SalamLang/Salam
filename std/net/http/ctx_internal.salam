@@ -1164,10 +1164,13 @@ func _read_request(
     req_len &: int,
     owned &: bool,
     oversize &: int,
-    spool &: str
+    spool &: str,
+    nonblock: bool,
+    parked &: bool
 ): str:
     owned = false
     req_len = 0
+    parked = false
     if pending_len == 0:
         got := _io_recv(fd, scratch, _RD_CHUNK)
         if got <= 0: ret "" end
@@ -1226,6 +1229,12 @@ func _read_request(
         if blen >= _max_header_bytes:
             mem.Free(buf as void *)
             oversize = 431
+            ret ""
+        end
+        if nonblock and not _ev_readable(fd, scratch):
+            pending = buf
+            pending_len = blen
+            parked = true
             ret ""
         end
         got := _io_recv(fd, scratch, _RD_CHUNK)
@@ -1741,13 +1750,24 @@ func _serve_request(
 end
 
 func _conn_step(
-    slot: int, fd: i64, ctx: i64, scratch: void *, pending &: str, pending_len &: int, served &: int
+    slot: int,
+    fd: i64,
+    ctx: i64,
+    scratch: void *,
+    pending &: str,
+    pending_len &: int,
+    served &: int,
+    nonblock: bool,
+    parked &: bool
 ): bool:
     mut owned := false
     mut oversize := 0
     mut req_len := 0
     mut spool := ""
-    req := _read_request(fd, scratch, pending, pending_len, req_len, owned, oversize, spool)
+    req := _read_request(
+        fd, scratch, pending, pending_len, req_len, owned, oversize, spool, nonblock, parked
+    )
+    if parked: ret true end
     if oversize == 431:
         _net_send_all(
             fd,
@@ -1793,7 +1813,8 @@ func _web_conn_handler(packed: i64):
     mut pending := ""
     mut pending_len := 0
     mut served := 0
-    until _conn_step(slot, fd, ctx, scratch, pending, pending_len, served):
+    mut parked := false
+    until _conn_step(slot, fd, ctx, scratch, pending, pending_len, served, false, parked):
         continue
     end
     if pending_len > 0: mem.Free(pending as void *) end

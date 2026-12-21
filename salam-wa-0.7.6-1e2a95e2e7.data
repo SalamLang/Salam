@@ -467073,6 +467073,8 @@ import str
 import conv
 import encoding
 import filepath
+import fs
+import crypto
 import os
 extern:
 func fopen(path: str, mode: str): void *
@@ -467962,11 +467964,26 @@ own = true
 end
 sn := str.FromInt(seq as i64)
 pid := str.FromInt(os.Pid() as i64)
-r := filepath.Join(dir, "salam-spool-" + pid + "-" + sn)
+rnd := crypto.RandomHex(8)
+r := filepath.Join(dir, "salam-spool-" + pid + "-" + sn + "-" + rnd)
+mem.Free(rnd as void *)
 mem.Free(sn as void *)
 mem.Free(pid as void *)
 if own: mem.Free(dir as void *) end
 ret r
+end
+func _spool_create(path: str): void *:
+if SALAM_OS_WINDOWS:
+ret fopen(path, "wb")
+end
+f := fopen(path, "wbx")
+if f == null: ret null end
+if fs.Chmod(path, 384) != 0:
+fclose(f)
+remove(path)
+ret null
+end
+ret f
 end
 func _spool_read(
 fd: i64,
@@ -467981,7 +467998,7 @@ req_len &: int,
 spool &: str
 ): str:
 path := _spool_name()
-f := fopen(path, "wb")
+f := _spool_create(path)
 if f == null:
 mem.Free(path as void *)
 mem.Free(buf as void *)
@@ -487095,9 +487112,12 @@ import mem
 import str
 import filepath
 import crypto
+import fs
 import compress
 extern:
 func remove(path: str): int
+func fopen(path: str, mode: str): void*
+func fclose(fp: void*): int
 end
 const _MP_CAP := 131072
 const _MP_FIELD_LIMIT := 1048576
@@ -487289,6 +487309,28 @@ if content_type.Len() > 0:
 _wbytes(w.buf, "Content-Type: " + content_type + "\r\n")
 end
 _wbytes(w.buf, "\r\n")
+end
+func _mp_private(path: str): bool:
+if SALAM_OS_WINDOWS:
+ret true
+end
+remove(path)
+f := fopen(path, "wbx")
+if f == null:
+ret false
+end
+fclose(f)
+if fs.Chmod(path, 384) != 0:
+remove(path)
+ret false
+end
+ret true
+end
+func _mp_open_sink(path: str): compress.FileSink:
+if not _mp_private(path):
+ret compress.FileSink { failed = true }
+end
+ret compress.SinkOpen(path, 0 as i64)
 end
 func _mp_spool_name(prefix: str, seq: int): str:
 n := str.FromInt(seq as i64)
@@ -487653,7 +487695,7 @@ if to_disk:
 seq++
 part.path = _mp_spool_name(prefix, seq)
 out.owned.Push((part.path as void*) as i64)
-sink = compress.SinkOpen(part.path, 0 as i64)
+sink = _mp_open_sink(part.path)
 if sink.failed: done = true end
 end
 state = 3
@@ -487672,7 +487714,7 @@ to_disk = true
 seq++
 part.path = _mp_spool_name(prefix, seq)
 out.owned.Push((part.path as void*) as i64)
-sink = compress.SinkOpen(part.path, 0 as i64)
+sink = _mp_open_sink(part.path)
 if sink.failed: done = true
 else:
 if part.body.len > 0:

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `video.webm` writes WebM files from VP8 frames and Opus packets, to a file as the recording runs (`webm.CreateFile`) or into memory (`webm.NewWriter`), with an index for seeking and the length written on `Close`. Persian `ویدیو.وب ام`. Part of #5652.
 - `device.camera` has a test pattern camera on every platform: `camera.UseTestPattern(true)` (Persian `دوربین.به کارگیری الگوی آزمایشی`) replaces the real cameras with two made up ones that deliver known colour bars, so camera code can be tested without a camera or a permission dialog; `camera.NextTestFrame()` makes the next frame and runs the hooks. Part of #5649.
 - `device.sound` has a Windows backend (`winmm`, loaded when first used): capture and playback on the default devices with the same calls as on Linux. It cross-builds for x86-64 and x86 Windows; it has not been run on Windows. Part of #5662.
 - `device.sound` works in web pages: capture through `getUserMedia` and an `AudioWorklet` at any rate from 8000 to 48000 Hz, and playback through the Web Audio API, with the same calls as on phones and Linux. `examples/mobile/sound` records three seconds and plays them back, or sends the microphone to the speaker with echo cancellation. Checked in headless Chromium with its fake microphone, not in other browsers. Part of #5650.

@@ -420,7 +420,7 @@ async function split(browser, site) {
   site.dir = "split";
   const parts = fs
     .readdirSync(path.join(root, "split"))
-    .filter((f) => /^index\.r\d+\.js$/.test(f));
+    .filter((f) => /^index\.r\d+\.[0-9a-f]{8}\.js$/.test(f));
   const worker = fs.readFileSync(path.join(root, "split", "sw.js"), "utf8");
   check("the page has route scripts", parts.length >= 3, parts.length);
   check(
@@ -452,7 +452,7 @@ async function split(browser, site) {
   const from = await page.evaluate(() =>
     Array.from(document.querySelectorAll("script"), (s) =>
       s.getAttribute("src"),
-    ).filter((src) => /index\.r\d+\.js/.test(src || "")),
+    ).filter((src) => /index\.r\d+\.[0-9a-f]{8}\.js/.test(src || "")),
   );
   check(
     "route scripts load from the folder of the main script",

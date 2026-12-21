@@ -1,0 +1,315 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ical
+
+import str
+import mem
+
+struct _Line:
+    pub name: str = ""
+    pub value: str = ""
+    pub zone: str = ""
+    pub date_only: bool = false
+end
+
+func _release(s: str):
+    mem.Free(s as void*)
+end
+
+func _release_all(list &: Vector<str>):
+    each s in list:
+        _release(s)
+    end
+    list.Free()
+end
+
+func _fail(msg: str): Error:
+    ret Error.New(ErrorKind.InvalidArgument, msg).Wrap("ical")
+end
+
+func _unfold(text: str): Vector<str>:
+    mut lines := Vector {} as Vector<str>
+    mut sb := str.NewBuilder()
+    n := text.Len()
+    mut i := 0
+    mut pending := false
+    until i < n:
+        c := text[i] as int
+        if c == 13 or c == 10:
+            i++
+            if c == 13 and i < n and (text[i] as int) == 10: i++ end
+            if i < n and ((text[i] as int) == 32 or (text[i] as int) == 9):
+                i++
+            else:
+                if pending: lines.Push(str.BufStr(sb)) end
+                str.BufFree(sb)
+                sb = str.NewBuilder()
+                pending = false
+            end
+        else:
+            str.BufAppendChar(sb, c)
+            pending = true
+            i++
+        end
+    end
+    if pending: lines.Push(str.BufStr(sb)) end
+    str.BufFree(sb)
+    ret lines
+end
+
+func _split(line: str): _Line:
+    n := line.Len()
+    mut i := 0
+    until i < n and (line[i] as int) != 59 and (line[i] as int) != 58:
+        i++
+    end
+    name := str.Substr(line, 0, i)
+    mut out := _Line { name = str.Upper(name) }
+    _release(name)
+    mut zone := str.Clone("")
+    until i < n and (line[i] as int) == 59:
+        i++
+        start := i
+        mut quoted := false
+        until i < n and (quoted or ((line[i] as int) != 59 and (line[i] as int) != 58)):
+            if (line[i] as int) == 34: quoted = not quoted end
+            i++
+        end
+        param := str.Substr(line, start, i - start)
+        upper := str.Upper(param)
+        if str.StartsWith(upper, "TZID="):
+            _release(zone)
+            mut from_pos := 5
+            mut size := param.Len() - 5
+            if size >= 2 and (param[from_pos] as int) == 34:
+                from_pos++
+                size -= 2
+            end
+            zone = str.Substr(param, from_pos, size)
+        else upper == "VALUE=DATE":
+            out.date_only = true
+        end
+        _release(upper)
+        _release(param)
+    end
+    out.zone = zone
+    out.value = i < n ? str.Substr(line, i + 1, n - i - 1) : str.Clone("")
+    ret out
+end
+
+func _text(value: str, owned &: Vector<str>): str:
+    mut sb := str.NewBuilder()
+    n := value.Len()
+    mut i := 0
+    until i < n:
+        mut c := value[i] as int
+        if c == 92 and i + 1 < n:
+            i++
+            c = value[i] as int
+            if c == 110 or c == 78: c = 10 end
+        end
+        str.BufAppendChar(sb, c)
+        i++
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    owned.Push(out)
+    ret out
+end
+
+func _keep(value: str, owned &: Vector<str>): str:
+    out := str.Clone(value)
+    owned.Push(out)
+    ret out
+end
+
+func _bad_date(name: str): Error:
+    ret _fail("bad date in " + name).OwnMessage()
+end
+
+func _number(s: str, from_pos: int, count: int): int:
+    mut v := 0
+    repeat count in i:
+        c := s[from_pos + i] as int
+        if c < 48 or c > 57: ret -1 end
+        v = v * 10 + c - 48
+    end
+    ret v
+end
+
+func _time(l: _Line, owned &: Vector<str>): Time throw:
+    s := l.value
+    n := s.Len()
+    date_only := l.date_only or n == 8
+    mut utc := false
+    if date_only:
+        if n != 8: throw _bad_date(l.name) end
+    else:
+        utc = n == 16 and (s[15] as int) == 90
+        if (n != 15 and not utc) or (s[8] as int) != 84: throw _bad_date(l.name) end
+    end
+    mut t := Time {
+        year = _number(s, 0, 4),
+        month = _number(s, 4, 2),
+        day = _number(s, 6, 2),
+        utc = utc,
+        date_only = date_only
+    }
+    if not date_only:
+        t.hour = _number(s, 9, 2)
+        t.minute = _number(s, 11, 2)
+        t.second = _number(s, 13, 2)
+    end
+    if t.year < 1 or t.month < 1 or t.month > 12 or t.day < 1 or
+        t.day > calendar.DaysInGregorianMonth(t.year, t.month) or t.hour < 0 or t.hour > 23 or
+            t.minute < 0 or t.minute > 59 or t.second < 0 or t.second > 60:
+        throw _bad_date(l.name)
+    end
+    if l.zone != "" and not utc: t.zone = _keep(l.zone, owned) end
+    ret t
+end
+
+func _duration(s: str): int:
+    n := s.Len()
+    mut sign := 1
+    mut i := 0
+    if i < n and ((s[i] as int) == 45 or (s[i] as int) == 43):
+        if (s[i] as int) == 45: sign = -1 end
+        i++
+    end
+    if i < n and (s[i] as int) == 80: i++ end
+    mut total := 0
+    mut v := 0
+    until i < n:
+        c := s[i] as int
+        if c >= 48 and c <= 57:
+            if v < 1000000: v = v * 10 + c - 48 end
+        else c != 84:
+            mut unit := 0
+            if c == 87: unit = 604800 end
+            if c == 68: unit = 86400 end
+            if c == 72: unit = 3600 end
+            if c == 77: unit = 60 end
+            if c == 83: unit = 1 end
+            if unit > 0 and v <= 2000000000 / unit and total <= 2000000000 - v * unit:
+                total += v * unit
+            end
+            v = 0
+        end
+        i++
+    end
+    ret total * sign
+end
+
+func _after(t: Time, seconds: int): Time:
+    mut r := FromUnix(ToUnix(t) + (seconds as i64))
+    r.utc = t.utc
+    r.date_only = t.date_only
+    r.zone = t.zone
+    ret r
+end
+
+func _event_line(e &: Event, l: _Line, owned &: Vector<str>, length &: int) throw:
+    if l.name == "UID": e.uid = _text(l.value, owned) end
+    if l.name == "SUMMARY": e.summary = _text(l.value, owned) end
+    if l.name == "DESCRIPTION": e.description = _text(l.value, owned) end
+    if l.name == "LOCATION": e.location = _text(l.value, owned) end
+    if l.name == "URL": e.url = _keep(l.value, owned) end
+    if l.name == "STATUS": e.status = _keep(l.value, owned) end
+    if l.name == "RRULE": e.rrule = _keep(l.value, owned) end
+    if l.name == "DTSTART": e.start = try _time(l, owned) end
+    if l.name == "DTEND": e.finish = try _time(l, owned) end
+    if l.name == "DTSTAMP": e.stamp = try _time(l, owned) end
+    if l.name == "DURATION": length = _duration(l.value) end
+end
+
+func _todo_line(t &: Todo, l: _Line, owned &: Vector<str>) throw:
+    if l.name == "UID": t.uid = _text(l.value, owned) end
+    if l.name == "SUMMARY": t.summary = _text(l.value, owned) end
+    if l.name == "DESCRIPTION": t.description = _text(l.value, owned) end
+    if l.name == "DUE": t.due = try _time(l, owned) end
+    if l.name == "DTSTAMP": t.stamp = try _time(l, owned) end
+    if l.name == "STATUS" and l.value == "COMPLETED": t.done = true end
+    if l.name == "PRIORITY": t.priority = str.ToInt(l.value) end
+end
+
+func _read(lines &: Vector<str>, cal &: Calendar) throw:
+    mut open := Vector {} as Vector<str>
+    mut event := Event {}
+    mut todo := Todo {}
+    mut length := 0
+    mut seen := false
+    each line in lines:
+        l := _split(line)
+        defer _release(l.name)
+        defer _release(l.value)
+        defer _release(l.zone)
+        depth := open.Len()
+        inside := depth > 0 ? open.Get(depth - 1) : ""
+        if l.name == "BEGIN":
+            kind := _keep(str.Upper(l.value), cal.owned)
+            if depth == 0 and kind != "VCALENDAR":
+                throw _fail("not an iCalendar file")
+            end
+            if kind == "VCALENDAR": seen = true end
+            if kind == "VEVENT":
+                event = Event {}
+                length = 0
+            end
+            if kind == "VTODO": todo = Todo {} end
+            open.Push(kind)
+        else l.name == "END":
+            upper := str.Upper(l.value)
+            good := depth > 0 and upper == inside
+            _release(upper)
+            if not good: throw _fail("BEGIN and END do not match") end
+            if inside == "VEVENT":
+                if not event.finish.IsSet() and length > 0 and event.start.IsSet():
+                    event.finish = _after(event.start, length)
+                end
+                cal.events.Push(event)
+            end
+            if inside == "VTODO": cal.todos.Push(todo) end
+            _dropped := open.Pop()
+        else inside == "VEVENT":
+            try _event_line(event, l, cal.owned, length)
+        else inside == "VTODO":
+            try _todo_line(todo, l, cal.owned)
+        else inside == "VCALENDAR" and l.name == "X-WR-CALNAME":
+            cal.name = _text(l.value, cal.owned)
+        else inside == "VALARM" and l.name == "TRIGGER" and depth > 1:
+            before := -_duration(l.value) / 60
+            if before >= 0 and open.Get(depth - 2) == "VEVENT": event.alarm_minutes = before end
+            if before >= 0 and open.Get(depth - 2) == "VTODO": todo.alarm_minutes = before end
+        end
+    end
+    if not seen: throw _fail("not an iCalendar file") end
+    if open.Len() != 0: throw _fail("the file ends inside a component") end
+    open.Free()
+end
+
+@en "Parse"
+@fa "تجزیه"
+pub func Parse(text: str): Calendar throw:
+    mut lines := _unfold(text)
+    mut cal := Calendar {}
+    defer _release_all(lines)
+    try:
+        try _read(lines, cal)
+    catch e:
+        Free(cal)
+        throw e
+    end
+    ret cal
+end

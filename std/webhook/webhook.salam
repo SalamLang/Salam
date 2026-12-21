@@ -1,0 +1,194 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "webhook"
+@fa "وب‌هوک"
+package webhook
+
+import conv
+import crypto
+import encoding
+import mem
+import str
+
+const _DEFAULT_TOLERANCE := 300
+
+@en "Verdict"
+@fa "نتیجه‌وب‌هوک"
+pub struct Verdict:
+    @en "ok"
+    @fa "درست"
+    pub ok: bool = false
+
+    @en "reason"
+    @fa "دلیل"
+    pub reason: str = ""
+
+    @en "timestamp"
+    @fa "زمان"
+    pub timestamp: i64 = 0
+end
+
+func _no(reason: str): Verdict:
+    ret Verdict { ok = false, reason = reason }
+end
+
+func _field_count(header: str, key: str): int:
+    mut n := 0
+    mut pos := 0
+    until pos <= header.Len():
+        cut := str.SubstrIn(header, pos, header.Len() - pos).Find(",")
+        mut end_at := header.Len()
+        if cut >= 0:
+            end_at = pos + cut
+        end
+        part := str.Trim(str.SubstrIn(header, pos, end_at - pos))
+        at := part.Find("=")
+        if at > 0 and str.SubstrIn(part, 0, at) == key:
+            n++
+        end
+        pos = end_at + 1
+    end
+    ret n
+end
+
+func _field(header: str, key: str, index: int): str:
+    mut n := 0
+    mut pos := 0
+    until pos <= header.Len():
+        cut := str.SubstrIn(header, pos, header.Len() - pos).Find(",")
+        mut end_at := header.Len()
+        if cut >= 0:
+            end_at = pos + cut
+        end
+        part := str.Trim(str.SubstrIn(header, pos, end_at - pos))
+        at := part.Find("=")
+        if at > 0 and str.SubstrIn(part, 0, at) == key:
+            if n == index:
+                ret str.SubstrIn(part, at + 1, part.Len() - at - 1)
+            end
+            n++
+        end
+        pos = end_at + 1
+    end
+    ret ""
+end
+
+func _hex_of(signature: str): str:
+    s := str.Trim(signature)
+    ret str.Lower(str.TrimPrefix(s, "sha256="))
+end
+
+func _hmac_base64(secret: str, body: str): str:
+    raw := mem.AllocateZeroed(32 as u64)
+    crypto.HmacSha256Bytes(secret, body, raw)
+    out := encoding.Base64EncodeBytes(raw, 32)
+    mem.Free(raw)
+    ret out
+end
+
+func _hex_matches(secret: str, body: str, hex: str): bool:
+    if secret.Len() == 0 or hex.Len() != 64:
+        ret false
+    end
+    want := crypto.HmacSha256Hex(secret, body)
+    ret crypto.SecretEquals(want, hex)
+end
+
+@en "VerifyHex"
+@fa "بررسی شانزدهی"
+pub func VerifyHex(secret: str, body: str, signature: str): bool:
+    ret _hex_matches(secret, body, _hex_of(signature))
+end
+
+@en "VerifyBase64"
+@fa "بررسی بیس۶۴"
+pub func VerifyBase64(secret: str, body: str, signature: str): bool:
+    if secret.Len() == 0:
+        ret false
+    end
+    got := str.Trim(signature)
+    if got.Len() != 44:
+        ret false
+    end
+    want := _hmac_base64(secret, body)
+    ret crypto.SecretEquals(want, got)
+end
+
+@en "StripeHeader"
+@fa "سرآیند استرایپ"
+pub func StripeHeader(secret: str, body: str, timestamp: i64): str:
+    t := str.FromInt(timestamp)
+    sig := crypto.HmacSha256Hex(secret, t + "." + body)
+    ret "t=" + t + ",v1=" + sig
+end
+
+@en "CheckStripe"
+@fa "وارسی استرایپ"
+pub func CheckStripe(secret: str, body: str, header: str, now: i64, tolerance: int): Verdict:
+    if secret.Len() == 0:
+        ret _no("empty secret")
+    end
+    if str.Trim(header).Len() == 0:
+        ret _no("missing header")
+    end
+    stamp := conv.ParseIntOr(_field(header, "t", 0), -1)
+    count := _field_count(header, "v1")
+    if stamp < 0 or count == 0:
+        ret _no("bad header")
+    end
+    limit := if tolerance > 0: tolerance as i64 else: _DEFAULT_TOLERANCE as i64 end
+    age := now - stamp
+    if age > limit or age < -limit:
+        ret _no("stale timestamp")
+    end
+    want := crypto.HmacSha256Hex(secret, str.FromInt(stamp) + "." + body)
+    mut matched := false
+    repeat count in n:
+        if crypto.SecretEquals(want, str.Lower(_field(header, "v1", n))):
+            matched = true
+        end
+    end
+    if not matched:
+        ret _no("no matching signature")
+    end
+    ret Verdict { ok = true, timestamp = stamp }
+end
+
+@en "SlackSignature"
+@fa "امضای اسلک"
+pub func SlackSignature(secret: str, timestamp: str, body: str): str:
+    ret "v0=" + crypto.HmacSha256Hex(secret, "v0:" + timestamp + ":" + body)
+end
+
+@en "CheckSlack"
+@fa "وارسی اسلک"
+pub func CheckSlack(secret: str, body: str, timestamp: str, signature: str, now: i64, tolerance: int): Verdict:
+    if secret.Len() == 0:
+        ret _no("empty secret")
+    end
+    stamp := conv.ParseIntOr(str.Trim(timestamp), -1)
+    if stamp < 0 or str.Trim(signature).Len() == 0:
+        ret _no("bad header")
+    end
+    limit := if tolerance > 0: tolerance as i64 else: _DEFAULT_TOLERANCE as i64 end
+    age := now - stamp
+    if age > limit or age < -limit:
+        ret _no("stale timestamp")
+    end
+    want := SlackSignature(secret, str.FromInt(stamp), body)
+    if not crypto.SecretEquals(want, str.Trim(signature).Lower()):
+        ret _no("no matching signature")
+    end
+    ret Verdict { ok = true, timestamp = stamp }
+end

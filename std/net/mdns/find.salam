@@ -124,6 +124,16 @@ func _send(sock: rawsock.Socket, host: str, port: int, p: Packet) throw:
     end
 end
 
+func _open_query(config: Config): rawsock.Socket:
+    multicast := _is_group(config.group)
+    sock := rawsock.BindShared(multicast ? "" : config.interface, multicast ? config.port : 0)
+    if not rawsock.Ok(sock) or not _prepare(sock, config, multicast):
+        rawsock.Close(sock)
+        ret rawsock.Socket {}
+    end
+    ret sock
+end
+
 func _ask(sock: rawsock.Socket, config: Config, name: Vector<str>, rtype: int) throw:
     mut p := Packet {}
     defer FreePacket(p)
@@ -238,9 +248,8 @@ end
 pub func Find(kind: str, wait_ms: int, config: Config): Vector<Service> throw:
     mut wanted := _local_name(kind)
     defer dnswire.FreeLabels(wanted)
-    sock := rawsock.BindShared(config.interface, 0)
-    if not rawsock.Ok(sock) or not _prepare(sock, config, false):
-        rawsock.Close(sock)
+    sock := _open_query(config)
+    if not rawsock.Ok(sock):
         throw Error.New(ErrorKind.Unavailable, "no socket for the local network").Wrap("mdns")
     end
     defer rawsock.Close(sock)
@@ -286,4 +295,88 @@ pub func Find(kind: str, wait_ms: int, config: Config): Vector<Service> throw:
     end
     held.Free()
     ret out
+end
+
+@en "IsLocalName"
+@fa "نام محلی است"
+pub func IsLocalName(name: str): bool:
+    n := name.Len()
+    if n < 7 or n > 253 or name[n - 6] as int != 46:
+        ret false
+    end
+    suffix := "local"
+    repeat 5 in i:
+        if _lower(name[n - 5 + i] as int) != (suffix[i] as int):
+            ret false
+        end
+    end
+    repeat n - 6 in i:
+        c := name[i] as int
+        if c <= 32 or c == 127:
+            ret false
+        end
+        if c == 46 and (i == 0 or name[i - 1] as int == 46):
+            ret false
+        end
+    end
+    ret name[n - 7] as int != 46
+end
+
+@en "Resolve"
+@fa "تعیین نشانی"
+pub func Resolve(host: str, wait_ms: int, config: Config): str throw:
+    if not IsLocalName(host):
+        throw Error.New(ErrorKind.InvalidArgument, "only names ending in .local can be resolved").Wrap("mdns")
+    end
+    mut wanted := str.Split(host, ".")
+    defer dnswire.FreeLabels(wanted)
+    sock := _open_query(config)
+    if not rawsock.Ok(sock):
+        throw Error.New(ErrorKind.Unavailable, "no socket for the local network").Wrap("mdns")
+    end
+    defer rawsock.Close(sock)
+    try _ask(sock, config, wanted, dns.TypeA)
+    mut held := Vector {} as Vector<Record>
+    buf := mem.Allocate(_MAX_PACKET as u64)
+    defer mem.Free(buf)
+    start := time.MonoMillis()
+    mut left := wait_ms
+    mut out := ""
+    until out.Len() == 0 and left > 0:
+        slice := left < 250 ? left : 250
+        if rawsock.WaitReadable(sock, slice):
+            mut from := ""
+            mut port := 0
+            n := rawsock.RecvFromBytes(sock, buf, _MAX_PACKET, from, port)
+            _free_host(from)
+            if n > 0 and port == config.port:
+                try:
+                    mut p := try Decode(buf, n)
+                    if p.response:
+                        _take(held, p)
+                    end
+                    FreePacket(p)
+                catch e:
+                    e.Release()
+                end
+                at := _find_record(held, wanted, dns.TypeA)
+                if at >= 0:
+                    out = str.Clone(held.Get(at).address)
+                end
+            end
+        else:
+            try:
+                try _ask(sock, config, wanted, dns.TypeA)
+            catch e:
+                e.Release()
+            end
+        end
+        left = wait_ms - ((time.MonoMillis() - start) as int)
+    end
+    repeat held.Len() in i:
+        mut h := held.Get(i)
+        _free_record(h)
+    end
+    held.Free()
+    ret out.Len() > 0 ? out : str.Clone("")
 end

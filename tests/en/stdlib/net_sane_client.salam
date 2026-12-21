@@ -1,0 +1,424 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import net.sane
+import net.tcp
+import compress
+import image
+import mem
+import str
+
+mut port := 0
+mut conn := tcp.Conn {}
+mut listener := tcp.Server {}
+mut mode := "Color"
+mut mode_owned := false
+mut resolution := 75
+mut edge_value := 0
+mut flag_value := 0
+
+func at(p: void*, off: int): void*:
+    ret ((p as i64) + (off as i64)) as void*
+end
+
+func get(c: tcp.Conn, n: int): compress.ByteBuf:
+    mut b := compress.NewByteBuf()
+    p := mem.Allocate(n as u64)
+    defer mem.Free(p)
+    mut got := 0
+    until got < n:
+        k := tcp.ReadBytes(c, at(p, got), n - got)
+        if k <= 0: break end
+        got += k
+    end
+    compress.BufPushBytes(b, p, got)
+    ret b
+end
+
+func word(c: tcp.Conn): int:
+    mut b := get(c, 4)
+    defer compress.BufFree(b)
+    if b.len < 4: ret -7 end
+    ret (compress.BufGet(b, 0) << 24) | (compress.BufGet(b, 1) << 16) | (compress.BufGet(b, 2) << 8) | compress.BufGet(b, 3)
+end
+
+func text(c: tcp.Conn): str:
+    n := word(c)
+    mut b := get(c, n)
+    defer compress.BufFree(b)
+    mut out := ""
+    mut sb := str.NewBuilder()
+    repeat b.len in i:
+        if compress.BufGet(b, i) != 0: str.BufAppendChar(sb, compress.BufGet(b, i)) end
+    end
+    out = str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func put(b &: compress.ByteBuf, v: int):
+    compress.BufPushU32(b, v)
+end
+
+func puts(b &: compress.ByteBuf, s: str):
+    compress.BufPushU32(b, s.Len() + 1)
+    repeat s.Len() in i:
+        compress.BufPush(b, s[i] as int)
+    end
+    compress.BufPush(b, 0)
+end
+
+func send(c: tcp.Conn, b: compress.ByteBuf):
+    mut sent := 0
+    until sent < b.len:
+        k := tcp.WriteBytes(c, at(b.data, sent), b.len - sent)
+        if k <= 0: break end
+        sent += k
+    end
+end
+
+func option(b &: compress.ByteBuf, name: str, title: str, kind: int, size: int, constraint: int):
+    put(b, 0)
+    puts(b, name)
+    puts(b, title)
+    puts(b, "")
+    put(b, kind)
+    put(b, 0)
+    put(b, size)
+    put(b, 5)
+    put(b, constraint)
+end
+
+func descriptors(): compress.ByteBuf:
+    mut b := compress.NewByteBuf()
+    put(b, 5)
+    option(b, "", "Number of options", 1, 4, 0)
+    option(b, "mode", "Scan mode", 3, 12, 3)
+    put(b, 6)
+    puts(b, "Color")
+    puts(b, "Gray16")
+    puts(b, "Lineart")
+    puts(b, "Empty")
+    puts(b, "Cut")
+    put(b, 0)
+    option(b, "resolution", "Resolution", 1, 4, 2)
+    put(b, 4)
+    put(b, 3)
+    put(b, 75)
+    put(b, 150)
+    put(b, 300)
+    option(b, "br-x", "Right edge", 2, 4, 1)
+    put(b, 0)
+    put(b, 0)
+    put(b, 215 * 65536)
+    put(b, 0)
+    option(b, "preview", "Preview", 0, 4, 0)
+    ret b
+end
+
+func samples(): compress.ByteBuf:
+    mut b := compress.NewByteBuf()
+    if mode == "Color":
+        repeat 12 in i:
+            compress.BufPush(b, i * 20)
+            compress.BufPush(b, 255 - i * 20)
+            compress.BufPush(b, i)
+        end
+    else mode == "Gray16":
+        repeat 2 in y:
+            repeat 5 in x:
+                compress.BufPush(b, x + 1)
+                compress.BufPush(b, y + 16)
+            end
+            compress.BufPush(b, 0)
+            compress.BufPush(b, 0)
+        end
+    else:
+        compress.BufPush(b, 170)
+        compress.BufPush(b, 128)
+        compress.BufPush(b, 85)
+        compress.BufPush(b, 64)
+    end
+    ret b
+end
+
+func stream(status: int, cut: bool):
+    srv := tcp.Bind(0)
+    mut r := compress.NewByteBuf()
+    put(r, status)
+    put(r, tcp.Port(srv))
+    put(r, 4660)
+    puts(r, "")
+    send(conn, r)
+    compress.BufFree(r)
+    if status != 0:
+        tcp.CloseServer(srv)
+        ret
+    end
+    data := tcp.Accept(srv)
+    mut body := samples()
+    mut at_byte := 0
+    until at_byte < body.len:
+        n := if body.len - at_byte > 7: 7 else: body.len - at_byte end
+        if cut and at_byte >= 14: break end
+        mut rec := compress.NewByteBuf()
+        put(rec, n)
+        compress.BufPushBytes(rec, at(body.data, at_byte), n)
+        send(data, rec)
+        compress.BufFree(rec)
+        at_byte += n
+    end
+    mut tail := compress.NewByteBuf()
+    put(tail, -1)
+    compress.BufPush(tail, if cut: 9 else: 5 end)
+    send(data, tail)
+    compress.BufFree(tail)
+    compress.BufFree(body)
+    tcp.Close(data)
+    tcp.CloseServer(srv)
+end
+
+func control(handle: int):
+    option_at := word(conn)
+    action := word(conn)
+    kind := word(conn)
+    size := word(conn)
+    n := word(conn)
+    mut reply := compress.NewByteBuf()
+    put(reply, 0)
+    if kind == 3:
+        mut raw := get(conn, n)
+        mut sb := str.NewBuilder()
+        repeat raw.len in i:
+            if compress.BufGet(raw, i) != 0: str.BufAppendChar(sb, compress.BufGet(raw, i)) end
+        end
+        value := str.BufStr(sb)
+        str.BufFree(sb)
+        compress.BufFree(raw)
+        if action == 1:
+            if mode_owned: mem.Free(mode as void*) end
+            mode = value
+            mode_owned = true
+        else:
+            mem.Free(value as void*)
+        end
+        put(reply, if action == 1: 6 else: 0 end)
+        put(reply, 3)
+        put(reply, size)
+        put(reply, size)
+        repeat size in i:
+            compress.BufPush(reply, if i < mode.Len(): mode[i] as int else: 0 end)
+        end
+    else:
+        mut v := 0
+        repeat n:
+            v = word(conn)
+        end
+        if action == 1 and option_at == 2: resolution = v end
+        if action == 1 and option_at == 3: edge_value = v end
+        if action == 1 and option_at == 4: flag_value = v end
+        if option_at == 2: v = resolution end
+        if option_at == 3: v = edge_value end
+        if option_at == 4: v = flag_value end
+        put(reply, 0)
+        put(reply, kind)
+        put(reply, size)
+        put(reply, 1)
+        put(reply, v)
+    end
+    puts(reply, "")
+    send(conn, reply)
+    compress.BufFree(reply)
+    if handle != 7:
+        println "bad handle"
+    end
+end
+
+func parameters():
+    mut r := compress.NewByteBuf()
+    put(r, 0)
+    if mode == "Color":
+        put(r, 1)
+        put(r, 1)
+        put(r, 12)
+        put(r, 4)
+        put(r, 3)
+        put(r, 8)
+    else mode == "Gray16":
+        put(r, 0)
+        put(r, 1)
+        put(r, 12)
+        put(r, 5)
+        put(r, 2)
+        put(r, 16)
+    else:
+        put(r, 0)
+        put(r, 1)
+        put(r, 2)
+        put(r, 10)
+        put(r, 2)
+        put(r, 1)
+    end
+    send(conn, r)
+    compress.BufFree(r)
+end
+
+func serve():
+    conn = tcp.Accept(listener)
+    mut running := true
+    until running:
+        call := word(conn)
+        mut r := compress.NewByteBuf()
+        if call == 0:
+            _version := word(conn)
+            user := text(conn)
+            mem.Free(user as void*)
+            put(r, 0)
+            put(r, 16777219)
+            send(conn, r)
+        else call == 1:
+            put(r, 0)
+            put(r, 2)
+            put(r, 0)
+            puts(r, "fake:0")
+            puts(r, "Salam")
+            puts(r, "Test Scanner")
+            puts(r, "flatbed scanner")
+            put(r, 1)
+            send(conn, r)
+        else call == 2:
+            name := text(conn)
+            defer mem.Free(name as void*)
+            known := name == "fake:0"
+            put(r, if known: 0 else: 3 end)
+            put(r, 7)
+            puts(r, "")
+            send(conn, r)
+        else call == 4:
+            _h := word(conn)
+            mut d := descriptors()
+            send(conn, d)
+            compress.BufFree(d)
+        else call == 5:
+            control(word(conn))
+        else call == 6:
+            _h := word(conn)
+            parameters()
+        else call == 7:
+            _h := word(conn)
+            stream(if mode == "Empty": 7 else: 0 end, mode == "Cut")
+        else call == 3 or call == 8:
+            _h := word(conn)
+            put(r, 0)
+            send(conn, r)
+        else:
+            running = false
+        end
+        compress.BufFree(r)
+    end
+    tcp.Close(conn)
+    tcp.CloseServer(listener)
+end
+
+func show(f: sane.Frame):
+    mut sb := str.NewBuilder()
+    repeat f.data.len in i:
+        if i > 0: str.BufAppend(sb, " ") end
+        str.BufAppend(sb, str.FromInt(compress.BufGet(f.data, i)))
+    end
+    line := str.BufStr(sb)
+    println f.width, f.height, f.depth, f.channels, line
+    mem.Free(line as void*)
+    str.BufFree(sb)
+end
+
+func main:
+    listener = tcp.Bind(0)
+    port = tcp.Port(listener)
+    server := spawn(serve)
+    try:
+        mut s := try sane.Connect("127.0.0.1", port, "tester")
+        println "version", s.version
+        mut found := try sane.Devices(s)
+        println found.Len(), found.Get(0).name, found.Get(0).vendor, found.Get(0).model, found.Get(0).kind
+        sane.FreeDevices(found)
+        h := try sane.Open(s, "fake:0")
+        mut opts := try sane.Options(s, h)
+        println "options", opts.Len()
+        each o in opts:
+            println o.index, o.name, o.kind, o.size, o.constraint, o.numbers.Len(), o.choices.Len(), o.Settable()
+        end
+        res := opts.Get(sane.FindOption(opts, "resolution"))
+        println res.numbers.Get(0), res.numbers.Get(1), res.numbers.Get(2)
+        edge := opts.Get(sane.FindOption(opts, "br-x"))
+        println edge.numbers.Get(1) / 65536
+        println "fixed", try sane.SetFixed(s, h, edge, 120.5), try sane.GetFixed(s, h, edge)
+        flag := opts.Get(sane.FindOption(opts, "preview"))
+        println "bool", try sane.SetBool(s, h, flag, true), try sane.GetInt(s, h, flag)
+        println "set", try sane.SetInt(s, h, res, 150), try sane.GetInt(s, h, res)
+        m := opts.Get(sane.FindOption(opts, "mode"))
+        current := try sane.GetString(s, h, m)
+        println "mode", current
+        mem.Free(current as void*)
+        mut names := Vector {} as Vector<str>
+        names.Push("Color")
+        names.Push("Gray16")
+        names.Push("Lineart")
+        each name in names:
+            println "set", try sane.SetString(s, h, m, name)
+            p := try sane.GetParameters(s, h)
+            println p.format, p.last_frame, p.bytes_per_line, p.pixels_per_line, p.lines, p.depth
+            mut f := try sane.Scan(s, h)
+            show(f)
+            mut pnm := sane.ToPNM(f)
+            println pnm.len
+            compress.BufFree(pnm)
+            mut img := sane.ToImage(f)
+            px := image.GetPixel(img, 1, 0)
+            println px.r, px.g, px.b
+            image.Free(img)
+            sane.FreeFrame(f)
+        end
+        println "set", try sane.SetString(s, h, m, "Empty")
+        try:
+            mut f := try sane.Scan(s, h)
+            sane.FreeFrame(f)
+        catch e:
+            println e.kind, e.message
+        end
+        println "set", try sane.SetString(s, h, m, "Cut")
+        try:
+            mut f := try sane.Scan(s, h)
+            sane.FreeFrame(f)
+        catch e:
+            println e.kind, e.message
+        end
+        try:
+            _bad := try sane.Open(s, "nothing:9")
+        catch e:
+            println e.kind, e.message
+        end
+        sane.FreeOptions(opts)
+        names.Free()
+        try sane.Release(s, h)
+        sane.Close(s)
+    catch e:
+        println "failed", e.kind, e.message
+    end
+    join(server)
+    try:
+        _s := try sane.Connect("127.0.0.1", 1, "tester")
+    catch e:
+        println e.kind
+    end
+end

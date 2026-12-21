@@ -1,0 +1,247 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+@en "usb"
+@fa "یو اس بی"
+package usb
+
+import conv
+import gui.device
+import mem
+import str
+
+mut _running := false
+mut _listening := false
+mut _session := 0
+mut _seen := ""
+mut _on_connect := Vector {} as Vector<func (Device)>
+mut _on_disconnect := Vector {} as Vector<func (Device)>
+
+@en "Interface"
+@fa "رابط"
+pub struct Interface:
+    @en "number"
+    @fa "شماره"
+    pub number: int = 0
+    @en "class_code"
+    @fa "کد رده"
+    pub class_code: int = 0
+    @en "subclass"
+    @fa "زیررده"
+    pub subclass: int = 0
+    @en "protocol"
+    @fa "پروتکل"
+    pub protocol: int = 0
+end
+
+@en "Device"
+@fa "دستگاه"
+pub struct Device:
+    @en "id"
+    @fa "شناسه"
+    pub id: str = ""
+    @en "vendor"
+    @fa "سازنده"
+    pub vendor: int = 0
+    @en "product"
+    @fa "محصول"
+    pub product: int = 0
+    @en "class_code"
+    @fa "کد رده"
+    pub class_code: int = 0
+    @en "bus"
+    @fa "گذرگاه"
+    pub bus: int = 0
+    @en "address"
+    @fa "نشانی"
+    pub address: int = 0
+    @en "manufacturer"
+    @fa "نام سازنده"
+    pub manufacturer: str = ""
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "serial"
+    @fa "سریال"
+    pub serial: str = ""
+    @en "interfaces"
+    @fa "رابط ها"
+    pub interfaces: Vector<Interface> = Vector {}
+end
+
+func _number(text: str): int:
+    ret conv.AtoiOr(text, 0)
+end
+
+func _device(record: str): Device:
+    mut d := Device {}
+    f := record.Split("\x1f")
+    if f.Len() == 10:
+        d.id = str.Clone(f[0])
+        d.vendor = _number(f[1])
+        d.product = _number(f[2])
+        d.class_code = _number(f[3])
+        d.bus = _number(f[4])
+        d.address = _number(f[5])
+        d.manufacturer = str.Clone(f[6])
+        d.name = str.Clone(f[7])
+        d.serial = str.Clone(f[8])
+        list := f[9].Split(",")
+        each one in list:
+            p := one.Split(".")
+            if p.Len() == 4:
+                d.interfaces.Push(
+                    Interface {
+                        number = _number(p[0]),
+                        class_code = _number(p[1]),
+                        subclass = _number(p[2]),
+                        protocol = _number(p[3])
+                    }
+                )
+            end
+            p.FreeAll()
+        end
+        list.FreeAll()
+    end
+    f.FreeAll()
+    ret d
+end
+
+func _has(records: Vector<str>, record: str): bool:
+    end_of_id := record.Find("\x1f")
+    if end_of_id < 0:
+        ret false
+    end
+    id := record.Substr(0, end_of_id + 1)
+    each one in records:
+        if one.StartsWith(id):
+            ret true
+        end
+    end
+    ret false
+end
+
+func _tell(hooks: Vector<func (Device)>, record: str):
+    if hooks.Len() > 0:
+        hook := hooks.Get(0)
+        hook(_device(record))
+    end
+end
+
+func _sync(): bool:
+    if not _running or not _os_poll():
+        ret false
+    end
+    mine := _session
+    before := _seen.Split("\x1e")
+    defer before.FreeAll()
+    _seen = _os_list()
+    after := _seen.Split("\x1e")
+    defer after.FreeAll()
+    each old in before:
+        if _session == mine and old.Len() > 0 and not _has(after, old):
+            _tell(_on_disconnect, old)
+        end
+    end
+    each new_one in after:
+        if _session == mine and new_one.Len() > 0 and not _has(before, new_one):
+            _tell(_on_connect, new_one)
+        end
+    end
+    ret true
+end
+
+func _listen():
+    if not _listening:
+        _listening = true
+        device.Listen(():
+            _done := _sync()
+        end)
+    end
+end
+
+@en "IsSupported"
+@fa "پشتیبانی می شود"
+pub func IsSupported(): bool:
+    ret _os_supported()
+end
+
+@en "Start"
+@fa "شروع"
+pub func Start(): bool:
+    if _running:
+        ret true
+    end
+    _listen()
+    if not _os_start():
+        ret false
+    end
+    _running = true
+    _session++
+    _seen = ""
+    _first := _sync()
+    ret true
+end
+
+@en "Stop"
+@fa "توقف"
+pub func Stop():
+    if not _running:
+        ret
+    end
+    _running = false
+    _session++
+    _os_stop()
+    _seen = ""
+end
+
+@en "IsRunning"
+@fa "فعال است"
+pub func IsRunning(): bool:
+    ret _running
+end
+
+@en "Update"
+@fa "به روز کردن"
+pub func Update(): bool:
+    ret _sync()
+end
+
+@en "Devices"
+@fa "دستگاه ها"
+pub func Devices(): Vector<Device>:
+    mut out := Vector {} as Vector<Device>
+    records := _seen.Split("\x1e")
+    defer records.FreeAll()
+    each record in records:
+        if record.Len() > 0:
+            out.Push(_device(record))
+        end
+    end
+    ret out
+end
+
+@en "OnConnect"
+@fa "هنگام وصل شدن"
+pub func OnConnect(hook: func (Device)):
+    _on_connect.Clear()
+    _on_connect.Push(hook)
+end
+
+@en "OnDisconnect"
+@fa "هنگام جدا شدن"
+pub func OnDisconnect(hook: func (Device)):
+    _on_disconnect.Clear()
+    _on_disconnect.Push(hook)
+end

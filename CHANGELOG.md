@@ -163,6 +163,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- web pages: `{name}` in a string of a component now shows the value when the parameter or variable is not a fixed literal (a constant, page state, a component's own state, a call or an expression). Before it showed the name, an internal name such as `__salam_ws_0`, or nothing.
 - `salam check` of a large file with many `switch` arms that run on into the next one no longer takes time that grows with arms times file size: the quick fix read the whole file again for every arm. Fixes #6211.
 - `salam check` and builds no longer slow down badly in a function with thousands of string locals or `defer` statements: the ownership checks walked the whole body again for every local. Fixes #6151.
 - `api`: the lists of an output struct that a handler returns are also freed when the field name has more than one word, and when the list is inside a struct one level down and the handler returns struct literals. Part of #5873.

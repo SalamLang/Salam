@@ -11,6 +11,8 @@ object Sensors : SensorEventListener {
 
     @JvmStatic external fun nativeFlush()
 
+    @JvmStatic external fun nativeStopped(kind: Int)
+
     private val types = intArrayOf(
         Sensor.TYPE_ACCELEROMETER,
         Sensor.TYPE_GYROSCOPE,
@@ -25,6 +27,7 @@ object Sensors : SensorEventListener {
     )
     private const val STEPS = 9
     private const val STEP_PERMISSION = "android.permission.ACTIVITY_RECOGNITION"
+    private const val STEP_REQUEST = 7311
 
     private val rates = IntArray(types.size)
     private val registered = BooleanArray(types.size)
@@ -33,6 +36,7 @@ object Sensors : SensorEventListener {
     private var paused = false
     private var watching = false
     private var flushing = false
+    private var asking = false
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
 
     private fun manager(a: Activity): SensorManager? = a.getSystemService(android.content.Context.SENSOR_SERVICE) as? SensorManager
@@ -112,6 +116,7 @@ object Sensors : SensorEventListener {
             }
 
             override fun onActivityDestroyed(activity: Activity) {
+                asking = false
             }
         })
         paused = !Host.resumed
@@ -135,7 +140,10 @@ object Sensors : SensorEventListener {
         if (kind == STEPS) stepBase = -1.0
         if (kind == 6) altitudeBase = Double.NaN
         if (kind == STEPS && android.os.Build.VERSION.SDK_INT >= 29 && !stepsAllowed(a)) {
-            a.runOnUiThread { a.requestPermissions(arrayOf(STEP_PERMISSION), 4243) }
+            if (!asking) {
+                asking = true
+                a.runOnUiThread { a.requestPermissions(arrayOf(STEP_PERMISSION), STEP_REQUEST) }
+            }
             return true
         }
         if (paused) return true
@@ -154,6 +162,21 @@ object Sensors : SensorEventListener {
         rates[kind] = 0
         unregister(a, kind)
         return true
+    }
+
+    @Synchronized
+    fun permission(code: Int, grantResults: IntArray) {
+        if (code != STEP_REQUEST) return
+        asking = false
+        if (rates[STEPS] == 0) return
+        if (grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            val a = Host.activity ?: return
+            if (!paused) register(a, STEPS)
+            return
+        }
+        rates[STEPS] = 0
+        nativeStopped(STEPS)
+        nativeFlush()
     }
 
     override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) {

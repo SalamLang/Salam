@@ -41,8 +41,6 @@ en)
     f_target=target
     f_n=n
     f_nj=n
-    f_note=note
-    f_agree=agree
     ;;
 fa)
     contact=%D8%AA%D9%85%D8%A7%D8%B3
@@ -54,8 +52,6 @@ fa)
     f_target=%D9%85%D9%82%D8%B5%D8%AF
     f_n=%D9%86
     f_nj=ن
-    f_note=%DB%8C%D8%A7%D8%AF%D8%AF%D8%A7%D8%B4%D8%AA
-    f_agree=%D9%85%D9%88%D8%A7%D9%81%D9%82%D9%85
     ;;
 esac
 
@@ -110,6 +106,13 @@ hasnot "<b>" raw-markup
 grep -q 'no-store' head.txt && echo "  no-store"
 
 echo "== errors next to the fields and the typed values kept"
+if [ "$lang" = fa ]; then
+    f_note=%DB%8C%D8%A7%D8%AF%D8%AF%D8%A7%D8%B4%D8%AA
+    f_agree=%D9%85%D9%88%D8%A7%D9%81%D9%82%D9%85
+else
+    f_note=note
+    f_agree=agree
+fi
 echo "status $(post "$contact" -H "Referer: $base/" -d "$f_name=Ann&$f_mail=zz&$f_note=%3Cb%3Ehi&$f_agree=yes")"
 has 'class="field-error"' error-span
 has 'role="alert"' alert

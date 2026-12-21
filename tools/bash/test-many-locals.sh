@@ -30,7 +30,7 @@ esac
 
 {
     echo "$head"
-    awk -v n=80000 -v l="$line" 'BEGIN { for (i = 0; i < n; i++) print l }'
+    awk -v n=120000 -v l="$line" 'BEGIN { for (i = 0; i < n; i++) print l }'
     echo "$tail"
 } >"$work/many.salam"
 
@@ -69,7 +69,7 @@ esac
 {
     echo "$use"
     echo "$head"
-    awk -v n=8000 -v make="$make" -v show="$show" -v v="$name" 'BEGIN {
+    awk -v n=12000 -v make="$make" -v show="$show" -v v="$name" 'BEGIN {
         for (i = 0; i < n; i++) {
             print "    " v i " := " make "(" i ")"
             print "    " show " " v i
@@ -78,7 +78,7 @@ esac
     echo "$tail"
 } >"$work/strings.salam"
 
-limit=40
+limit=30
 if command -v timeout >/dev/null 2>&1; then
     timeout "$limit" "$salam" check "$work/strings.salam" --lang="$lang" --no-color >"$work/out.log" 2>&1
     rc=$?
@@ -88,9 +88,9 @@ else
 fi
 
 if [ "$rc" -eq 124 ]; then
-    echo "8000 string locals: too slow"
+    echo "12000 string locals: too slow"
 elif [ "$rc" -eq 0 ]; then
-    echo "8000 string locals: checked in time"
+    echo "12000 string locals: checked in time"
 else
-    echo "8000 string locals: unexpected exit $rc"
+    echo "12000 string locals: unexpected exit $rc"
 fi

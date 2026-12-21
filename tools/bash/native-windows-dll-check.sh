@@ -163,5 +163,37 @@ EOF
     fi
 fi
 
+if command -v i686-w64-mingw32-gcc >/dev/null 2>&1; then
+    mkdir -p "$work/x86"
+    cat >"$work/x86/en.salam" <<'EOF'
+import device.gamepad
+import device.midiport
+import device.screen
+
+func main:
+    println midiport.IsSupported(), gamepad.IsSupported(), screen.Protect(true)
+end
+EOF
+    cat >"$work/x86/fa.salam" <<'EOF'
+// زبان: فارسی
+واردسازی دستگاه.دسته بازی
+واردسازی دستگاه.درگاه میدی
+واردسازی دستگاه.حفاظت تصویر
+
+تابع ریشه:
+    سرچاپ درگاه میدی.پشتیبانی می شود()، دسته بازی.پشتیبانی می شود()، حفاظت تصویر.محافظت(درست)
+پایان
+EOF
+    for lang in en fa; do
+        if (cd "$work/x86" && "$SALAM" build "$lang.salam" --backend=native --linker=builtin \
+            --target=i686-w64-windows-gnu --output="$work/x86/$lang.exe" --log-level=error >"$lang.log" 2>&1); then
+            ok "32-bit $lang program with stdcall imports links"
+        else
+            bad "32-bit $lang program with stdcall imports"
+            head -5 "$work/x86/$lang.log"
+        fi
+    done
+fi
+
 echo "dll check ($TRIPLE): $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

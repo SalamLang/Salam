@@ -56,6 +56,77 @@ pub struct Pool:
     @en "rollback"
     @fa "بازگردانی"
     pub rollback: bool = false
+    @en "bound"
+    @fa "پارامتردارها"
+    pub bound: Vector<dyn ArgsConnection> = Vector {}
+    @en "bound_openers"
+    @fa "بازکننده‌های پارامتردار"
+    pub bound_openers: Vector<func () dyn BoundConnection> = Vector {}
+    @en "unbound"
+    @fa "بی‌پارامتر"
+    pub unbound: Vector<dyn ArgsConnection> = Vector {}
+end
+
+struct _NoRows:
+    pub func Ok(): bool: ret false end
+    pub func Next(): bool: ret false end
+    pub func Failed(): bool: ret true end
+    pub func ColumnCount(): int: ret 0 end
+    pub func ColumnName(_col: int): str: ret "" end
+    pub func ColumnType(_col: int): int: ret TYPE_NULL end
+    pub func IsNull(_col: int): bool: ret true end
+    pub func Text(_col: int): str: ret "" end
+    pub func Int(_col: int): int: ret 0 end
+    pub func Int64(_col: int): i64: ret 0 end
+    pub func Float(_col: int): f64: ret 0.0 end
+    pub func Close(): int: ret -1 end
+end
+
+struct _NoTx:
+    pub func Ok(): bool: ret false end
+    pub func Exec(_sql: str): int: ret -1 end
+    pub func Query(_sql: str): dyn Rows: ret FreshRows(_NoRows {}) end
+    pub func ExecArgs(_query: str, _args: Args): int: ret -1 end
+    pub func QueryArgs(_query: str, _args: Args): dyn Rows: ret FreshRows(_NoRows {}) end
+    pub func Commit(): int: ret -1 end
+    pub func Rollback(): int: ret -1 end
+end
+
+struct _NoArgs:
+    pub func Ok(): bool: ret false end
+    pub func ExecArgs(_query: str, _args: Args): int: ret -1 end
+    pub func QueryArgs(_query: str, _args: Args): dyn Rows: ret FreshRows(_NoRows {}) end
+    pub func BeginArgs(): dyn ArgsTx: ret FreshArgsTx(_NoTx {}) end
+end
+
+struct _Plain:
+    inner: dyn BoundConnection
+
+    pub func Kind(): str: ret this.inner.Kind() end
+    pub func Ok(): bool: ret this.inner.Ok() end
+    pub func Ping(): bool: ret this.inner.Ping() end
+    pub func Exec(sql: str): int: ret this.inner.Exec(sql) end
+    pub func Query(sql: str): dyn Rows: ret this.inner.Query(sql) end
+    pub func Begin(): dyn Tx: ret this.inner.Begin() end
+    pub func LastInsertId(): i64: ret this.inner.LastInsertId() end
+    pub func Changes(): i64: ret this.inner.Changes() end
+    pub func Error(): str: ret this.inner.Error() end
+    pub func Quote(s: str): str: ret this.inner.Quote(s) end
+    pub func Close(): int: ret this.inner.Close() end
+end
+
+struct _Bound:
+    inner: dyn BoundConnection
+
+    pub func Ok(): bool: ret this.inner.Ok() end
+    pub func ExecArgs(query: str, args: Args): int: ret this.inner.ExecArgs(query, args) end
+    pub func QueryArgs(query: str, args: Args): dyn Rows: ret this.inner.QueryArgs(query, args) end
+    pub func BeginArgs(): dyn ArgsTx: ret this.inner.BeginArgs() end
+end
+
+struct _Opened:
+    pub conn: dyn Connection
+    pub args: dyn ArgsConnection
 end
 
 func _Live(p &: Pool): int:
@@ -93,15 +164,17 @@ func _RetiredSlot(p &: Pool): int:
     ret -1
 end
 
-func _Place(p &: Pool, c: dyn Connection, state: int): int:
+func _Place(p &: Pool, c: dyn Connection, args: dyn ArgsConnection, state: int): int:
     slot := _RetiredSlot(p)
     if slot >= 0:
         p.conns.Set(slot, c)
+        p.bound.Set(slot, args)
         p.taken.Set(slot, state)
         p.last.Set(slot, sync.NowMs())
         ret slot
     end
     p.conns.Push(c)
+    p.bound.Push(args)
     p.taken.Push(state)
     p.last.Push(sync.NowMs())
     ret p.conns.Len() - 1
@@ -119,12 +192,27 @@ func _TakeFree(p &: Pool): int:
     ret NO_LEASE
 end
 
+func _CanOpen(p &: Pool): bool: ret p.openers.Len() > 0 or p.bound_openers.Len() > 0 end
+
+func _Pair(c: dyn BoundConnection): _Opened:
+    ret _Opened { conn = _Plain { inner = c }, args = _Bound { inner = c } }
+end
+
+func _Dial(p &: Pool): _Opened:
+    if p.bound_openers.Len() > 0:
+        open_bound := p.bound_openers.Get(0)
+        ret _Pair(open_bound())
+    end
+    open := p.openers.Get(0)
+    ret _Opened { conn = open(), args = p.unbound.Get(0) }
+end
+
 func _TakeOrReserve(p &: Pool): int:
     i := _TakeFree(p)
     if i != NO_LEASE:
         ret i
     end
-    if p.openers.Len() > 0 and (p.limit <= 0 or _Live(p) + p.opening < p.limit):
+    if _CanOpen(p) and (p.limit <= 0 or _Live(p) + p.opening < p.limit):
         p.opening++
         ret _OPEN_NEW
     end
@@ -132,8 +220,8 @@ func _TakeOrReserve(p &: Pool): int:
 end
 
 func _OpenNew(p &: Pool): int:
-    open := p.openers.Get(0)
-    c := open()
+    opened := _Dial(p)
+    c := opened.conn
     sync.Lock(p.lock)
     p.opening--
     if not c.Ok():
@@ -142,7 +230,7 @@ func _OpenNew(p &: Pool): int:
         sync.Unlock(p.lock)
         ret NO_LEASE
     end
-    lease := _Place(p, c, 1)
+    lease := _Place(p, c, opened.args, 1)
     sync.Unlock(p.lock)
     ret lease
 end
@@ -161,11 +249,11 @@ func _Vet(p &: Pool, lease: int): int:
     if current.Ping():
         ret lease
     end
-    if p.openers.Len() == 0:
+    if not _CanOpen(p):
         ret lease
     end
-    open := p.openers.Get(0)
-    fresh := open()
+    opened := _Dial(p)
+    fresh := opened.conn
     sync.Lock(p.lock)
     if not fresh.Ok():
         fresh.Close()
@@ -176,6 +264,7 @@ func _Vet(p &: Pool, lease: int): int:
     end
     old := p.conns.Get(lease)
     p.conns.Set(lease, fresh)
+    p.bound.Set(lease, opened.args)
     sync.Unlock(p.lock)
     old.Close()
     ret lease
@@ -208,7 +297,9 @@ pub func NewPool(limit: int): Pool:
         p.conns.Reserve(most)
         p.taken.Reserve(most)
         p.last.Reserve(most)
+        p.bound.Reserve(most)
     end
+    p.unbound.Push(_NoArgs {})
     ret p
 end
 
@@ -220,7 +311,7 @@ pub func Add(p &: Pool, c: dyn Connection): bool:
         sync.Unlock(p.lock)
         ret false
     end
-    _slot := _Place(p, c, 0)
+    _slot := _Place(p, c, p.unbound.Get(0), 0)
     sync.Signal(p.ready)
     sync.Unlock(p.lock)
     ret true
@@ -231,6 +322,29 @@ end
 pub func NewPoolOpen(limit: int, open: func () dyn Connection): Pool:
     mut p := NewPool(limit)
     p.openers.Push(open)
+    ret p
+end
+
+@en "AddBound"
+@fa "افزودن پارامتردار"
+pub func AddBound(p &: Pool, c: dyn BoundConnection): bool:
+    pair := _Pair(c)
+    sync.Lock(p.lock)
+    if p.limit > 0 and _Live(p) + p.opening >= p.limit:
+        sync.Unlock(p.lock)
+        ret false
+    end
+    _slot := _Place(p, pair.conn, pair.args, 0)
+    sync.Signal(p.ready)
+    sync.Unlock(p.lock)
+    ret true
+end
+
+@en "NewPoolOpenBound"
+@fa "استخر پارامتردار باز کننده"
+pub func NewPoolOpenBound(limit: int, open: func () dyn BoundConnection): Pool:
+    mut p := NewPool(limit)
+    p.bound_openers.Push(open)
     ret p
 end
 
@@ -284,6 +398,18 @@ pub func Conn(p &: Pool, lease: int): dyn Connection:
     c := p.conns.Get(lease)
     sync.Unlock(p.lock)
     ret c
+end
+
+@en "ArgsConn"
+@fa "اتصال مقداردار"
+pub func ArgsConn(p &: Pool, lease: int): dyn ArgsConnection:
+    sync.Lock(p.lock)
+    mut out := p.unbound.Get(0)
+    if lease >= 0 and lease < p.bound.Len():
+        out = p.bound.Get(lease)
+    end
+    sync.Unlock(p.lock)
+    ret out
 end
 
 @en "Release"
@@ -370,6 +496,7 @@ pub func CloseAll(p &: Pool):
         i++
     end
     p.conns.Clear()
+    p.bound.Clear()
     p.taken.Clear()
     p.last.Clear()
     sync.Unlock(p.lock)
@@ -383,6 +510,9 @@ pub func Free(p &: Pool):
     p.taken.Free()
     p.last.Free()
     p.openers.Free()
+    p.bound.Free()
+    p.bound_openers.Free()
+    p.unbound.Free()
     sync.Destroy(p.lock)
     sync.DestroyCondVar(p.ready)
 end

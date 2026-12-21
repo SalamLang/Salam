@@ -1,0 +1,240 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+package main
+
+import compress
+import conv
+import fs
+import net.http.download
+import net.tcp
+import os
+import os.temp
+import str
+import sync
+
+const SIZE := 4500
+
+mut port := 0
+mut ready := sync.NewWaitGroup()
+mut done := sync.NewWaitGroup()
+mut flaky := 0
+mut folder := ""
+
+func check(label: str, ok: bool):
+    println label, ": ", ok ? "ok" : "FAIL"
+end
+
+func body_of(seed: int, from: int, count: int): compress.ByteBuf:
+    mut b := compress.NewByteBuf()
+    repeat count in i:
+        compress.BufPush(b, ((from + i) * 31 + seed) % 256)
+    end
+    ret b
+end
+
+func header_of(request: str, name: str): str:
+    at := request.Find("\r\n" + name + ": ")
+    if at < 0:
+        ret ""
+    end
+    start := at + name.Len() + 4
+    stop := str.IndexFrom(request, "\r\n", start)
+    ret request.Substr(start, stop - start)
+end
+
+func reply(c: tcp.Conn, status: str, extra: str, body: compress.ByteBuf):
+    head := "HTTP/1.1 " + status + "\r\n" + extra + "Content-Length: " + body.len +
+        "\r\nConnection: close\r\n\r\n"
+    _h := tcp.Write(c, head)
+    if body.len > 0:
+        _b := tcp.WriteBytes(c, body.data, body.len)
+    end
+end
+
+func ranged(c: tcp.Conn, request: str, seed: int, tag: str):
+    wanted := header_of(request, "Range")
+    condition := header_of(request, "If-Range")
+    println "  server: ",
+        wanted.Len() > 0 ? wanted : "no range",
+        condition.Len() > 0 ? " if " + condition : ""
+    etag := tag.Len() > 0 ? "ETag: " + tag + "\r\n" : ""
+    if wanted.Len() == 0 or (condition.Len() > 0 and condition != tag):
+        mut all := body_of(seed, 0, SIZE)
+        reply(c, "200 OK", etag, all)
+        compress.BufFree(all)
+        ret
+    end
+    span := wanted.Substr(6, wanted.Len() - 6).Split("-")
+    from := conv.AtoiOr(span[0], 0)
+    mut to_at := conv.AtoiOr(span[1], 0)
+    if to_at >= SIZE:
+        to_at = SIZE - 1
+    end
+    mut part := body_of(seed, from, to_at - from + 1)
+    reply(
+        c,
+        "206 Partial Content",
+        etag + "Content-Range: bytes " + from + "-" + to_at + "/" + SIZE + "\r\n",
+        part
+    )
+    compress.BufFree(part)
+end
+
+func serve():
+    l := tcp.Bind(0)
+    port = tcp.Port(l)
+    sync.Done(ready)
+    empty := compress.NewByteBuf()
+    until true:
+        c := tcp.Accept(l)
+        request := tcp.Read(c, 4096)
+        if request.Find("GET /quit ") == 0:
+            tcp.Close(c)
+            break
+        else request.Find("GET /ranged ") == 0:
+            ranged(c, request, 1, "\"v1\"")
+        else request.Find("GET /changed ") == 0:
+            ranged(c, request, 2, "\"v2\"")
+        else request.Find("GET /untagged ") == 0:
+            ranged(c, request, 1, "")
+        else request.Find("GET /whole ") == 0:
+            mut all := body_of(3, 0, SIZE)
+            reply(c, "200 OK", "", all)
+            compress.BufFree(all)
+        else request.Find("GET /flaky ") == 0:
+            flaky++
+            if flaky == 2:
+                reply(c, "503 Service Unavailable", "", empty)
+            else:
+                ranged(c, request, 1, "\"v1\"")
+            end
+        else:
+            reply(c, "404 Not Found", "", empty)
+        end
+        tcp.Close(c)
+    end
+    tcp.CloseServer(l)
+    sync.Done(done)
+end
+
+func url(name: str): str:
+    ret "http://127.0.0.1:" + port + "/" + name
+end
+
+func expected(seed: int): str:
+    path := folder + "/expected"
+    mut all := body_of(seed, 0, SIZE)
+    mut bytes := Vector {} as Vector<u8>
+    repeat all.len in i:
+        bytes.Push(compress.BufGet(all, i) as u8)
+    end
+    _n := fs.WriteAllBytes(path, bytes)
+    bytes.Free()
+    compress.BufFree(all)
+    digest := fs.Sha256Hex(path)
+    _r := os.Remove(path)
+    ret digest
+end
+
+func options(): download.Options:
+    ret download.Options { chunk_bytes = 2000, retry_ms = 1 }
+end
+
+func show(label: str, r: download.Result):
+    println label,
+        " ok=",
+        r.ok,
+        " status=",
+        r.status,
+        " bytes=",
+        r.bytes,
+        " resumed=",
+        r.resumed,
+        " stopped=",
+        r.stopped,
+        " error=",
+        r.error
+end
+
+func stop_first(url_text: str, path: str): download.Result:
+    ret download.FetchWith(url_text, path, options(), (have: i64, all: i64): ret have >= all end)
+end
+
+func case_parts():
+    path := folder + "/a"
+    show("in parts", download.Fetch(url("ranged"), path, options()))
+    check("the file is whole", fs.Sha256Hex(path) == expected(1))
+    check(
+        "nothing partial is left",
+        download.Partial(path) == (0 as i64) and not os.Exists(path + ".part.info")
+    )
+end
+
+func case_resume():
+    path := folder + "/b"
+    show("stopped", stop_first(url("ranged"), path))
+    check("keeps what it has", download.Partial(path) == (2000 as i64) and not os.Exists(path))
+    show("again", download.Fetch(url("ranged"), path, options()))
+    check("resumed to the whole file", fs.Sha256Hex(path) == expected(1))
+end
+
+func case_changed():
+    path := folder + "/c"
+    _stopped := stop_first(url("ranged"), path)
+    info := fs.ReadText(path + ".part.info")
+    _n := fs.WriteText(path + ".part.info", str.Replace(info, url("ranged"), url("changed")))
+    show("changed on the server", download.Fetch(url("changed"), path, options()))
+    check("takes the new file, not a mix", fs.Sha256Hex(path) == expected(2))
+end
+
+func case_other_url():
+    path := folder + "/d"
+    _stopped := stop_first(url("ranged"), path)
+    show("another address", download.Fetch(url("changed"), path, options()))
+    check("starts over", fs.Sha256Hex(path) == expected(2))
+end
+
+func case_others():
+    show("no ranges", download.Fetch(url("whole"), folder + "/e", options()))
+    check("whole answer saved", fs.Sha256Hex(folder + "/e") == expected(3))
+    show("no validator", download.Fetch(url("untagged"), folder + "/f", options()))
+    check("asked again in one piece", fs.Sha256Hex(folder + "/f") == expected(1))
+    show("one busy answer", download.Fetch(url("flaky"), folder + "/g", options()))
+    check("tried again", fs.Sha256Hex(folder + "/g") == expected(1))
+    show("missing", download.Fetch(url("missing"), folder + "/h", options()))
+    check("leaves no file", not os.Exists(folder + "/h"))
+    mut own := options()
+    own.headers = "Range: bytes=0-1"
+    show("own range header", download.Fetch(url("ranged"), folder + "/i", own))
+    stop_first(url("ranged"), folder + "/j")
+    download.Discard(folder + "/j")
+    check("discard forgets", download.Partial(folder + "/j") == (0 as i64))
+end
+
+func main:
+    folder = temp.Directory()
+    sync.Add(ready, 1 as i64)
+    sync.Add(done, 1 as i64)
+    _server := spawn(serve)
+    sync.Wait(ready)
+    case_parts()
+    case_resume()
+    case_changed()
+    case_other_url()
+    case_others()
+    q := tcp.Dial("127.0.0.1", port)
+    _n := tcp.Write(q, "GET /quit HTTP/1.1\r\n\r\n")
+    sync.Wait(done)
+    tcp.Close(q)
+    _d := os.RemoveAll(folder)
+end

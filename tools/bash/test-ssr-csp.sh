@@ -23,7 +23,7 @@ export SALAM_STD="$root/std"
 cd "$work" || exit 1
 
 cp -R "$root/tests/$lang/ssr/csp" site
-"$salam" build site --platform=web --ssr="$work/dist" --no-color --log-level=error --lang="$lang" >build.log 2>&1 || {
+"$salam" build site --platform=web --ssr="$work/dist" --no-minify --no-color --log-level=error --lang="$lang" >build.log 2>&1 || {
     cat build.log
     exit 1
 }
@@ -52,5 +52,5 @@ grep -oE '<script>' page.html | wc -l | tr -d ' '
 src=$(sed -n 's/.*<script src="\([^"]*\)".*/\1/p' page.html | head -n 1)
 curl -s "$url/$src" >page.js
 echo "== script"
-grep -c '__salam_csp_h' page.js | tr -d ' '
+grep -o 'var __salam_csp_h = ' page.js | wc -l | tr -d ' '
 grep -c 'addEventListener' page.js | sed 's/^[1-9][0-9]*$/yes/'

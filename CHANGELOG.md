@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `web.kv` is a key and value store on IndexedDB, and `web.opfs` reads and writes text files in the private file system of the browser. Both answer through a callback and report failure on targets without a browser. Part of #5679.
 - `device.transfer` works on Linux, Windows and macOS: downloads and uploads run in the running program, are kept on disk and go on at the next launch, and downloads continue with HTTP ranges. Windows was built, not run; macOS was only type checked. Part of #5691.
 - `device.printer` works on Windows: the printer list, printing a file with the program that owns it, and raw data (such as ESC/POS receipts) straight to the spooler. Paper, landscape and grayscale are refused for shell printing, because Windows takes them from that program. Built for x86-64 and x86 Windows, not run on Windows. Part of #5672.
 - Packages can bring Android code: a `[plugin.android]` table adds Java and Kotlin sources, Gradle dependencies and manifest entries to the app build, and `gui.plugin` (Persian `رابط گرافیکی.افزونه`) calls it. Part of #5685.

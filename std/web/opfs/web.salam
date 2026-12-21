@@ -1,0 +1,247 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package opfs
+
+if defined(SALAM_JS):
+    import dom
+    import str
+
+    extern:
+        func salam_js_new(ctor: i64, ...): i64
+        func salam_js_call(obj: i64, method: str, ...): i64
+        func salam_js_invoke(fn: i64, ...): i64
+        func salam_js_is_nullish(v: i64): bool
+        func salam_js_to_str(v: i64): str
+    end
+
+    func _manager(): i64:
+        nav := dom.Global("navigator")
+        if salam_js_is_nullish(nav):
+            ret 0
+        end
+        box := dom.GetProp(nav, "storage")
+        if salam_js_is_nullish(box) or salam_js_is_nullish(dom.GetProp(box, "getDirectory")):
+            ret 0
+        end
+        ret box
+    end
+
+    func _os_supported(): bool:
+        ret _manager() != 0
+    end
+
+    func _bound(hook: func (i64)): i64:
+        binder := dom.Global("__salam_bind")
+        if salam_js_is_nullish(binder):
+            ret salam_js_invoke(dom.Global("Object"), hook)
+        end
+        ret salam_js_invoke(binder, hook)
+    end
+
+    func _then(promise: i64, good: func (i64), bad: func (i64)):
+        _p := salam_js_call(promise, "then", _bound(good), _bound(bad))
+    end
+
+    func _missing(e: i64): bool:
+        ret str.Equals(dom.GetStr(e, "name"), "NotFoundError")
+    end
+
+    func _parts(path: str): Vector<str>:
+        mut out := Vector {} as Vector<str>
+        each part in path.Split("/"):
+            if part == "." or part == "..":
+                ret Vector {}
+            end
+            if part.Len() > 0:
+                out.Push(part)
+            end
+        end
+        ret out
+    end
+
+    func _options(create: bool): i64:
+        out := salam_js_new(dom.Global("Object"))
+        dom.SetBool(out, "create", create)
+        ret out
+    end
+
+    func _walk(
+        folder: i64,
+        parts: Vector<str>,
+        at: int,
+        count: int,
+        create: bool,
+        found: func (i64),
+        failed: func (i64)
+    ):
+        if at >= count:
+            found(folder)
+            ret
+        end
+        _then(
+            salam_js_call(folder, "getDirectoryHandle", parts.Get(at), _options(create)),
+            (next: i64): _walk(next, parts, at + 1, count, create, found, failed) end,
+            failed
+        )
+    end
+
+    func _folder(
+        parts: Vector<str>,
+        count: int,
+        create: bool,
+        found: func (i64),
+        failed: func (i64)
+    ):
+        _then(
+            dom.Call0(_manager(), "getDirectory"),
+            (root: i64): _walk(root, parts, 0, count, create, found, failed) end,
+            failed
+        )
+    end
+
+    func _file(parts: Vector<str>, create: bool, found: func (i64), failed: func (i64)):
+        _folder(
+            parts,
+            parts.Len() - 1,
+            create,
+            (folder: i64):
+            _then(
+                salam_js_call(folder, "getFileHandle", parts.Get(parts.Len() - 1), _options(create)),
+                found,
+                failed
+            )
+            end,
+            failed
+        )
+    end
+
+    func _os_write(path: str, text: str, done: func (bool)):
+        parts := _parts(path)
+        if not _os_supported() or parts.Len() == 0:
+            done(false)
+            ret
+        end
+        failed := (_e: i64): done(false) end
+        _file(
+            parts,
+            true,
+            (file: i64):
+            if salam_js_is_nullish(dom.GetProp(file, "createWritable")):
+                done(false)
+                ret
+            end
+            _then(
+                dom.Call0(file, "createWritable"),
+                (out: i64):
+                _then(
+                    dom.CallS1(out, "write", text),
+                    (_w: i64): _then(dom.Call0(out, "close"), (_c: i64): done(true) end, failed) end,
+                    (e: i64):
+                    _dropped := dom.Call0(out, "abort")
+                    failed(e)
+                    end
+                )
+                end,
+                failed
+            )
+            end,
+            failed
+        )
+    end
+
+    func _os_read(path: str, done: func (Answer)):
+        parts := _parts(path)
+        if not _os_supported() or parts.Len() == 0:
+            done(Answer {})
+            ret
+        end
+        failed := (e: i64): done(Answer { ok = _missing(e) }) end
+        _file(
+            parts,
+            false,
+            (file: i64):
+            _then(
+                dom.Call0(file, "getFile"),
+                (blob: i64):
+                _then(
+                    dom.Call0(blob, "text"),
+                    (text: i64):
+                    done(Answer { ok = true, found = true, text = salam_js_to_str(text) })
+                    end,
+                    failed
+                )
+                end,
+                failed
+            )
+            end,
+            failed
+        )
+    end
+
+    func _os_remove(path: str, done: func (bool)):
+        parts := _parts(path)
+        if not _os_supported() or parts.Len() == 0:
+            done(false)
+            ret
+        end
+        failed := (e: i64): done(_missing(e)) end
+        _folder(
+            parts,
+            parts.Len() - 1,
+            false,
+            (folder: i64):
+            _then(
+                dom.CallS1(folder, "removeEntry", parts.Get(parts.Len() - 1)),
+                (_r: i64): done(true) end,
+                failed
+            )
+            end,
+            failed
+        )
+    end
+
+    func _collect(names: i64, found: Vector<str>, done: func (bool, Vector<str>)):
+        _then(
+            dom.Call0(names, "next"),
+            (step: i64):
+            if dom.GetBool(step, "done"):
+                done(true, found)
+                ret
+            end
+            mut more := found
+            more.Push(dom.GetStr(step, "value"))
+            _collect(names, more, done)
+            end,
+            (_e: i64): done(false, Vector {} as Vector<str>) end
+        )
+    end
+
+    func _os_list(folder: str, done: func (bool, Vector<str>)):
+        parts := _parts(folder)
+        if not _os_supported() or (parts.Len() == 0 and folder.Len() > 0 and folder != "/"):
+            done(false, Vector {} as Vector<str>)
+            ret
+        end
+        _folder(
+            parts,
+            parts.Len(),
+            false,
+            (handle: i64):
+            _collect(dom.Call0(handle, "keys"), Vector {} as Vector<str>, done)
+            end,
+            (_e: i64): done(false, Vector {} as Vector<str>) end
+        )
+    end
+end

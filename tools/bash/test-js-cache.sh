@@ -34,7 +34,9 @@ counts() {
 }
 
 state() {
-    set -- $(counts "$1")
+    found=$(counts "$1")
+    # shellcheck disable=SC2086
+    set -- $found
     if [ $# -eq 0 ]; then
         echo "no cache"
     elif [ "$1" -eq 0 ] && [ "$2" -gt 0 ]; then
@@ -94,14 +96,14 @@ echo "again: $(state edit2.js.log)"
 same edit.js edit2.js "edited, cold and warm"
 
 echo "== damaged entries"
-for f in $(find "$work/cache" -name '*.o'); do
+find "$work/cache" -name '*.o' | while read -r f; do
     head -c 200 "$f" >"$f.cut"
     mv "$f.cut" "$f"
 done
 build cut.js "$fix/program.salam" --platform=js
 echo "after damage: $(state cut.js.log)"
 same cut.js edit_off.js "damaged cache and disabled"
-for f in $(find "$work/cache" -name '*.o'); do
+find "$work/cache" -name '*.o' | while read -r f; do
     printf 'x' >>"$f"
 done
 build cut2.js "$fix/program.salam" --platform=js

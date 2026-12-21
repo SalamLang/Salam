@@ -8,6 +8,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- The playground shows a "Fix" button under a compile error when the compiler offers a repair, and applies it to the code in one click (`salam_web_fixes` in the Wasm bundle returns the compiler's own edits). Part of #1255.
+- The playground has an input box under the output: its lines answer the program's `input` calls, so programs that read from the keyboard can run in the browser (`salam_web_set_stdin`). The text is sent before the run, it is not a live stream. Part of #1253.
+- The playground has file tabs: add `util.salam` next to `main.salam` and `include "util.salam"` it. The files are kept in the browser, travel in Share links (`#w=`) and errors inside a second file open that tab. Part of #1256.
 - A new package `web.presentation` (Persian `وب.ارائه`) shows a page on a second screen with the Presentation API and sends a video to a TV with the Remote Playback API or AirPlay, for slides with notes and cast buttons in web builds. Part of #5694.
 - `device.usb` (Persian `دستگاه.یو اس بی`) lists the USB devices of a Linux computer with vendor and product numbers, names, serial and interfaces, and reports when one is plugged in or pulled out. It does not open a device or transfer data, and the other systems report no support. Tested with a fake device tree, not with real hardware. Part of #5659.
 - A new package `video.mp4` (Persian `ویدیو.ام‌پی‌فور`) writes MP4 files from H.264 frames and AAC or Opus sound, to a file or to memory, with rotation for portrait recordings. Part of #5652.

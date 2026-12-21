@@ -113,7 +113,7 @@ BUNDLE="$OUT_DIR/salam-wa-$BUILD_ID"
 
 EXPORTS="'_main','_salam_web_run_app','_salam_web_build_layout','_salam_web_emit'"
 EXPORTS="$EXPORTS,'_salam_web_syntax_ok','_salam_web_translate','_salam_web_last_failed'"
-EXPORTS="$EXPORTS,'_salam_web_std_cache','_salam_web_format','_salam_web_version','_sbrk','_malloc','_free'"
+EXPORTS="$EXPORTS,'_salam_web_std_cache','_salam_web_fixes','_salam_web_set_stdin','_salam_web_format','_salam_web_version','_sbrk','_malloc','_free'"
 link_bundle() {
     # shellcheck disable=SC2086
     "$EMCC" -O2 -I.salam-build $SRCS \

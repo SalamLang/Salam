@@ -1,0 +1,135 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import net.http
+import net.router
+import net.http.session
+import net.internal.rawsock
+import str
+import time
+
+mut web_port := 0
+
+func put_h(h: i64):
+    mut s := session.Start(h)
+    session.SetValue(s, "user", http.Query(h, "name"))
+    session.Save(s)
+    http.Text(h, "saved")
+end
+
+func get_h(h: i64):
+    s := session.Start(h)
+    http.Text(h, "user=" + session.Value(s, "user") + ";")
+end
+
+func start_web(): int:
+    mut r := router.NewRouter()
+    router.Get(r, "/put", put_h)
+    router.Get(r, "/get", get_h)
+    mut s := http.NewServer(0)
+    http.Use(s, r)
+    ret http.RunBackgroundPort(s)
+end
+
+func get(path: str, cookie: str): str:
+    mut sock := rawsock.Connect("127.0.0.1", web_port)
+    mut tries := 0
+    until not rawsock.Ok(sock) and tries < 200:
+        time.Sleep(10)
+        sock = rawsock.Connect("127.0.0.1", web_port)
+        tries++
+    end
+    if not rawsock.Ok(sock):
+        ret ""
+    end
+    mut head := "GET " + path + " HTTP/1.0\r\nHost: localhost\r\n"
+    if cookie != "":
+        head += "Cookie: " + cookie + "\r\n"
+    end
+    rawsock.Send(sock, head + "\r\n")
+    resp := rawsock.Recv(sock, 8192)
+    rawsock.Close(sock)
+    ret resp
+end
+
+func cookie_of(resp: str): str:
+    needle := "Set-Cookie: "
+    start := resp.Find(needle) + needle.Len()
+    rest := resp.Substr(start, resp.Len() - start)
+    ret rest.Substr(0, rest.Find(";"))
+end
+
+func overwritten_source():
+    name := str.Clone("alice")
+    mut s := session.New()
+    session.SetValue(s, "user", name)
+    session.Save(s)
+    bytes := (name as void*) as i8*
+    bytes[0] = 88 as i8
+    mut ok := false
+    mut back := session.Get(s.id, ok)
+    println ok, session.Value(back, "user")
+
+    held := session.Value(back, "user")
+    println session.StoreValue(s.id, "user", "bob"), held
+    mut again := session.Get(s.id, ok)
+    println session.Value(again, "user"), session.Value(back, "user")
+    session.ClearValues(again)
+    println session.HasValue(again, "user"), held
+    session.Destroy(s.id)
+    println session.Value(back, "user")
+    session.Free(again)
+    session.Free(back)
+end
+
+func dropped_entries():
+    mut s := session.New()
+    session.SetValue(s, "user", "carol")
+    session.Save(s)
+    println session.DestroyByValue("user", "carol")
+    mut old := session.New()
+    session.SetValue(old, "user", "dave")
+    old.last_seen = 1
+    session.Save(old)
+    println session.CleanupExpired()
+    mut late := session.New()
+    session.SetValue(late, "user", "erin")
+    late.last_seen = 1
+    session.Save(late)
+    mut ok := false
+    _gone := session.Get(late.id, ok)
+    println ok
+    session.Free(late)
+    session.Free(old)
+    session.Free(s)
+end
+
+func over_requests():
+    session.Configure("sid", 60, false, "Lax")
+    web_port = start_web()
+    first := get("/put?name=alice", "")
+    cookie := cookie_of(first)
+    println str.Contains(first, "saved"), str.Contains(get("/get", cookie), "user=alice;")
+    repeat 4:
+        _other := get("/put?name=mallory_mallory", "")
+    end
+    println str.Contains(get("/get", cookie), "user=alice;")
+    _swap := get("/put?name=zed", cookie)
+    println str.Contains(get("/get", cookie), "user=zed;")
+end
+
+func main:
+    overwritten_source()
+    dropped_entries()
+    over_requests()
+end

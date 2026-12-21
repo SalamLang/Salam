@@ -218,6 +218,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `net.http.session` kept the strings it was given, so a value taken from the request (`http.Query`, `http.Form`) was freed memory on the next request. The memory store now keeps its own copies and frees them when a session is replaced, destroyed or expires, and `Load`, `Get` and `Start` hand out copies: `Start` and `StartLazy` free them when the request ends, `session.Free` frees them for sessions from `Get`. A string read with `session.Value` is therefore valid until the request ends (or `session.Free`); keep it longer with `str.Clone`. The SQL and Redis stores no longer leak the decoded values. Fixes #6354.
 - `device.midiport` on Linux closes an open port when its device is pulled out, also when an identical one is back before the next update. Before, the port list looked unchanged, so the old file stayed open and `IsOpen` stayed true. Tested with a fake device folder, not with real hardware. Fixes #6044.
 - 32-bit Windows programs that use `device.midiport`, `device.gamepad`, `device.system` or `device.screen` link again. `LoadLibraryA`, `GetMessageTime`, `VirtualFree` and four functions of `device.screen` were missing from the list of stdcall functions, so the link failed with `undefined symbol: _LoadLibraryA`. Fixes #6318.
 - The compiler passes its own ownership check again: `salam check compiler/main.salam` failed with E347 in the code for `salam check --all-profiles`. Fixes #6339.

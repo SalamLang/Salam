@@ -34,7 +34,7 @@ write_test() {
 
 تابع آزمون فهرست‌ها():
     هر مسیر در ["/fresh", "/direct", "/vec", "/kept", "/kept_vec", "/stored", "/assigned", "/report", "/report_kept", "/nested", "/nested_kept", "/nested_mixed",
-        "/bound", "/bound_nested", "/deep", "/deep_kept", "/taken", "/copied", "/handed"]:
+        "/bound", "/bound_nested", "/deep", "/deep_kept", "/tall", "/tall_kept", "/taken", "/copied", "/handed"]:
         تکرار $1:
             ن := رابط‌برنامه.تماس("GET"، مسیر، ""، "fa")
             آزمایش.ادعای برابری عدد(ن.وضعیت، 200)
@@ -50,7 +50,7 @@ import testing
 
 func test_lists():
     each path in ["/fresh", "/direct", "/vec", "/kept", "/kept_vec", "/stored", "/assigned", "/report", "/report_kept", "/nested", "/nested_kept", "/nested_mixed",
-        "/bound", "/bound_nested", "/deep", "/deep_kept", "/taken", "/copied", "/handed"]:
+        "/bound", "/bound_nested", "/deep", "/deep_kept", "/tall", "/tall_kept", "/taken", "/copied", "/handed"]:
         repeat $1:
             res := api.Call("GET", path, "", "en")
             testing.AssertEqInt(res.status, 200)

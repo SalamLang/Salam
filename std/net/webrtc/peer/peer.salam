@@ -1,0 +1,602 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "net/webrtc/peer"
+@fa "همتا"
+package peer
+
+import mem
+import net.udp
+import net.webrtc.channel
+import net.webrtc.ice
+import net.webrtc.sdp
+import str
+import time
+import tls
+
+const _DATAGRAM := 2048
+
+const _GATHER_MILLIS := 3000
+
+@en "PeerState"
+@fa "حالت همتا"
+pub enum PeerState:
+    @en "New"
+    @fa "تازه"
+    New
+    @en "Connecting"
+    @fa "در حال وصل"
+    Connecting
+    @en "Connected"
+    @fa "وصل"
+    Connected
+    @en "Closed"
+    @fa "بسته"
+    Closed
+    @en "Failed"
+    @fa "ناموفق"
+    Failed
+end
+
+@en "Config"
+@fa "پیکربندی"
+pub struct Config:
+    @en "host"
+    @fa "میزبان"
+    pub host: str = ""
+    @en "port"
+    @fa "درگاه"
+    pub port: int = 0
+    @en "stun_host"
+    @fa "میزبان استان"
+    pub stun_host: str = ""
+    @en "stun_port"
+    @fa "درگاه استان"
+    pub stun_port: int = 3478
+end
+
+@en "Peer"
+@fa "اتصال همتا"
+pub struct Peer:
+    pub _sock: udp.Socket = udp.Socket {}
+    pub _host: str = ""
+    pub _stun_host: str = ""
+    pub _stun_port: int = 0
+    pub _id: tls.Identity = tls.Identity {}
+    pub _agent: ice.Agent = ice.Agent {}
+    pub _secure: tls.Dtls = tls.Dtls {}
+    pub _link: channel.Channels = channel.Channels {}
+    pub _state: PeerState = PeerState.New
+    pub _reason: str = ""
+    pub _has_agent: bool = false
+    pub _has_secure: bool = false
+    pub _has_link: bool = false
+    pub _offered: bool = false
+    pub _remote: bool = false
+    pub _dtls_client: bool = false
+    pub _fingerprint: Vector<u8> = Vector {}
+    pub _peer_max: int = 65536
+    pub _labels: Vector<str> = Vector {}
+    pub _ids: Vector<int> = Vector {}
+    pub _dropped: int = 0
+
+    @en "CreateDataChannel"
+    @fa "ساخت کانال داده"
+    pub func CreateDataChannel(label: str): int throw:
+        if this._state == PeerState.Closed or this._state == PeerState.Failed:
+            throw Error.New(ErrorKind.Unavailable, "the peer is closed")
+        end
+        this._labels.Push(str.Clone(label))
+        this._ids.Push(-1)
+        if this._has_link:
+            try this._open_waiting()
+            try this._flush_link()
+        end
+        ret this._labels.Len() - 1
+    end
+
+    @en "CreateOffer"
+    @fa "ساخت پیشنهاد"
+    pub func CreateOffer(): str throw:
+        if this._remote:
+            throw Error.New(ErrorKind.Unavailable, "a remote offer is set, create an answer")
+        end
+        this._offered = true
+        try this._start_agent(true)
+        ret try this._describe("actpass")
+    end
+
+    @en "CreateAnswer"
+    @fa "ساخت پاسخ"
+    pub func CreateAnswer(): str throw:
+        if not this._remote or this._offered:
+            throw Error.New(ErrorKind.Unavailable, "set the remote offer first")
+        end
+        ret try this._describe(this._dtls_client ? "active" : "passive")
+    end
+
+    @en "SetRemoteDescription"
+    @fa "تنظیم توصیف همتا"
+    pub func SetRemoteDescription(text: str) throw:
+        if this._remote:
+            throw Error.New(ErrorKind.Unavailable, "the remote description is already set")
+        end
+        mut session := try sdp.Parse(text)
+        defer session.Free()
+        mut at := -1
+        repeat session.media.Len() in i:
+            if at < 0 and session.media.Get(i).kind == "application":
+                at = i
+            end
+        end
+        if at < 0:
+            throw Error.New(
+                ErrorKind.InvalidArgument, "the description has no data channel section"
+            )
+        end
+        mut transport := try session.GetTransport(at)
+        defer transport.Free()
+        this._fingerprint.Clear()
+        mut found := false
+        repeat transport.fingerprints.Len() in i:
+            f := transport.fingerprints.Get(i)
+            if not found and f.hash == "sha-256":
+                found = true
+                each b in f.value:
+                    this._fingerprint.Push(b)
+                end
+            end
+        end
+        if not found:
+            throw Error.New(ErrorKind.InvalidArgument, "the description has no sha-256 fingerprint")
+        end
+        this._dtls_client = this._offered ? transport.setup == "passive" : transport.setup != "active"
+        try this._start_agent(this._offered)
+        try this._agent.SetPeer(transport.ufrag, transport.password)
+        limit := session.media.Get(at).attributes.Value("max-message-size")
+        if limit.Len() > 0:
+            this._peer_max = _number(limit)
+        end
+        this._remote = true
+        mut candidates := try session.media.Get(at).Candidates()
+        repeat candidates.Len() in i:
+            try:
+                _known := try this._agent.AddRemote(candidates.Get(i))
+            catch _e:
+                this._dropped++
+            end
+        end
+        repeat candidates.Len() in i:
+            candidates.Ref(i).Free()
+        end
+        candidates.Free()
+        try this._start_channels()
+        this._state = PeerState.Connecting
+    end
+
+    @en "AddIceCandidate"
+    @fa "افزودن نامزد همتا"
+    pub func AddIceCandidate(text: str) throw:
+        if not this._has_agent:
+            throw Error.New(ErrorKind.Unavailable, "set a description before adding candidates")
+        end
+        mut candidate := try sdp.ParseCandidate(text)
+        defer candidate.Free()
+        _known := try this._agent.AddRemote(candidate)
+    end
+
+    @en "Step"
+    @fa "گام"
+    pub func Step(wait_ms: int): channel.Event throw:
+        if this._state == PeerState.Closed or this._state == PeerState.Failed:
+            ret channel.Event {}
+        end
+        if this._has_link:
+            ready := this._next_event()
+            if ready.kind != channel.EventKind.Nothing:
+                ret ready
+            end
+        end
+        try:
+            try this._pump(wait_ms)
+        catch e:
+            this._fail(e.message)
+            throw e
+        end
+        if this._has_link:
+            ret this._next_event()
+        end
+        ret channel.Event {}
+    end
+
+    @en "SendText"
+    @fa "فرستادن متن"
+    pub func SendText(handle: int, text: str) throw:
+        id := try this._open_id(handle)
+        try this._link.SendText(id, text, time.MonoMillis())
+        try this._flush_link()
+        this._flush_agent()
+    end
+
+    @en "SendBytes"
+    @fa "فرستادن بایت"
+    pub func SendBytes(handle: int, data: Vector<u8>) throw:
+        id := try this._open_id(handle)
+        try this._link.SendBytes(id, data, time.MonoMillis())
+        try this._flush_link()
+        this._flush_agent()
+    end
+
+    @en "CloseChannel"
+    @fa "بستن کانال"
+    pub func CloseChannel(handle: int):
+        if this._has_link and handle >= 0 and handle < this._ids.Len() and
+            this._ids.Get(handle) >= 0:
+            this._link.Close(this._ids.Get(handle), time.MonoMillis())
+        end
+    end
+
+    @en "Label"
+    @fa "برچسب"
+    pub func Label(handle: int): str:
+        if handle < 0 or handle >= this._labels.Len():
+            ret ""
+        end
+        ret this._labels.Get(handle)
+    end
+
+    @en "Status"
+    @fa "وضعیت"
+    pub func Status(): PeerState:
+        ret this._state
+    end
+
+    @en "Reason"
+    @fa "علت خطا"
+    pub func Reason(): str:
+        ret this._reason
+    end
+
+    @en "Port"
+    @fa "درگاه محلی"
+    pub func Port(): int:
+        ret udp.Port(this._sock)
+    end
+
+    @en "Close"
+    @fa "بستن"
+    pub func Close():
+        if this._state == PeerState.Closed:
+            ret
+        end
+        if this._has_secure and this._secure.Ready():
+            this._secure.Close()
+            this._flush_secure()
+            this._flush_agent()
+        end
+        this._state = PeerState.Closed
+    end
+
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        this.Close()
+        if this._has_link:
+            this._link.Free()
+        end
+        if this._has_secure:
+            this._secure.Free()
+        end
+        if this._has_agent:
+            this._agent.Free()
+        end
+        this._has_link = false
+        this._has_secure = false
+        this._has_agent = false
+        this._id.Free()
+        udp.Close(this._sock)
+        each label in this._labels:
+            mem.Free(label as void*)
+        end
+        this._labels.Free()
+        this._ids.Free()
+        this._fingerprint.Free()
+        if this._reason.Len() > 0:
+            mem.Free(this._reason as void*)
+            this._reason = ""
+        end
+        mem.Free(this._host as void*)
+        mem.Free(this._stun_host as void*)
+        this._host = ""
+        this._stun_host = ""
+    end
+
+    func _start_agent(controlling: bool) throw:
+        if this._has_agent:
+            ret
+        end
+        this._agent = ice.NewAgent(controlling)
+        this._has_agent = true
+        _socket := try this._agent.AddSocket(this._host, udp.Port(this._sock))
+        if this._stun_host.Len() == 0:
+            ret
+        end
+        try this._agent.Gather(0, this._stun_host, this._stun_port, time.MonoMillis())
+        ends := time.MonoMillis() + (_GATHER_MILLIS as i64)
+        until this._agent.Gathering() and time.MonoMillis() < ends:
+            try this._pump(50)
+        end
+    end
+
+    func _describe(setup: str): str throw:
+        mut session := sdp.NewSession()
+        defer session.Free()
+        mut media := sdp.NewMedia("application", "0")
+        digest := sdp.Fingerprint { value = this._id.Fingerprint() }
+        mut transport := sdp.Transport {
+            ufrag = this._agent.Ufrag(),
+            password = this._agent.Password(),
+            setup = setup,
+            rtcp_mux = false
+        }
+        transport.fingerprints.Push(digest)
+        media.SetTransport(transport)
+        transport.Free()
+        media.attributes.Add("sctp-port", "5000")
+        media.attributes.Add("max-message-size", "262144")
+        repeat this._agent.LocalCount() in i:
+            mut candidate := try this._agent.Local(i)
+            media.AddCandidate(candidate)
+            candidate.Free()
+        end
+        media.attributes.Add("end-of-candidates", "")
+        session.media.Push(media)
+        mut bundle := Vector {} as Vector<int>
+        defer bundle.Free()
+        bundle.Push(0)
+        session.SetBundle(bundle)
+        ret try session.Text()
+    end
+
+    func _start_channels() throw:
+        if not this._dtls_client:
+            mut profiles := _profiles()
+            defer profiles.Free()
+            this._secure = try tls.NewDtlsServer(this._id, this._fingerprint, profiles)
+            this._has_secure = true
+        end
+        this._link = try channel.NewChannels(
+            channel.Settings { client = this._dtls_client, peer_max_message = this._peer_max }
+        )
+        this._has_link = true
+        try this._open_waiting()
+    end
+
+    func _open_waiting() throw:
+        repeat this._ids.Len() in i:
+            if this._ids.Get(i) < 0:
+                id := try this._link.Open(
+                    channel.Channel { label = this._labels.Get(i) }, time.MonoMillis()
+                )
+                this._ids.Set(i, id)
+            end
+        end
+    end
+
+    func _open_id(handle: int): int throw:
+        if not this._has_link or handle < 0 or handle >= this._ids.Len() or
+            this._ids.Get(handle) < 0:
+            throw Error.New(ErrorKind.OutOfRange, "there is no open channel with that number")
+        end
+        ret this._ids.Get(handle)
+    end
+
+    func _handle_of(id: int): int:
+        repeat this._ids.Len() in i:
+            if this._ids.Get(i) == id:
+                ret i
+            end
+        end
+        try:
+            info := try this._link.Info(id)
+            this._labels.Push(str.Clone(info.label))
+        catch _e:
+            this._labels.Push(str.Clone(""))
+        end
+        this._ids.Push(id)
+        ret this._ids.Len() - 1
+    end
+
+    func _next_event(): channel.Event:
+        mut one := this._link.Read(time.MonoMillis())
+        if one.kind != channel.EventKind.Nothing:
+            id := one.channel
+            one.channel = this._handle_of(id)
+            if one.kind == channel.EventKind.Closed:
+                this._ids.Set(one.channel, -2)
+            end
+        end
+        ret one
+    end
+
+    func _pump(wait_ms: int) throw:
+        mut buffer := Vector {} as Vector<u8>
+        defer buffer.Free()
+        buffer.Zeros(_DATAGRAM)
+        mut wait := wait_ms > 0 ? wait_ms : 1
+        mut reads := 0
+        until reads < 64:
+            udp.SetTimeout(this._sock, wait)
+            mut host := ""
+            mut port := 0
+            n := udp.ReceiveBytes(this._sock, buffer.data as void*, _DATAGRAM, host, port)
+            if n <= 0:
+                break
+            end
+            mut datagram := Vector {} as Vector<u8>
+            repeat n in i:
+                datagram.Push(buffer.Get(i))
+            end
+            if this._has_agent:
+                this._agent.Feed(0, host, port, datagram, time.MonoMillis())
+            end
+            datagram.Free()
+            mem.Free(host as void*)
+            wait = 1
+            reads++
+            try this._drive_secure()
+        end
+        try this._drive_secure()
+    end
+
+    func _drive_secure() throw:
+        if not this._has_agent:
+            ret
+        end
+        now := time.MonoMillis()
+        this._agent.Tick(now)
+        if this._agent.Status() == ice.State.Failed:
+            this._fail(this._agent.Reason())
+            ret
+        end
+        if this._remote and this._dtls_client and not this._has_secure and
+            this._agent.Status() == ice.State.Connected:
+            mut profiles := _profiles()
+            defer profiles.Free()
+            this._secure = try tls.NewDtlsClient(this._id, this._fingerprint, profiles, now)
+            this._has_secure = true
+        end
+        mut wire := this._agent.Read()
+        until wire.Len() > 0:
+            if this._has_secure:
+                try this._secure.Feed(wire, now)
+            end
+            wire.Free()
+            wire = this._agent.Read()
+        end
+        wire.Free()
+        if this._has_secure:
+            try this._secure.Tick(now)
+            if this._secure.Ready() and this._state == PeerState.Connecting:
+                try this._link.Connect(now)
+                this._state = PeerState.Connected
+            end
+            if this._state == PeerState.Connected:
+                mut plain := this._secure.Read()
+                until plain.Len() > 0:
+                    this._link.Feed(plain, now)
+                    plain.Free()
+                    plain = this._secure.Read()
+                end
+                plain.Free()
+                this._link.Tick(now)
+                try this._flush_link()
+                if this._secure.Closed():
+                    this._state = PeerState.Closed
+                end
+            end
+            this._flush_secure()
+        end
+        this._flush_agent()
+    end
+
+    func _flush_link() throw:
+        if this._state != PeerState.Connected:
+            ret
+        end
+        mut one := this._link.Poll()
+        until one.Len() > 0:
+            try this._secure.Send(one)
+            one.Free()
+            one = this._link.Poll()
+        end
+        one.Free()
+        this._flush_secure()
+        this._flush_agent()
+    end
+
+    func _flush_secure():
+        mut one := this._secure.Poll()
+        until one.Len() > 0:
+            try:
+                try this._agent.Send(one)
+            catch _e:
+                this._dropped++
+            end
+            one.Free()
+            one = this._secure.Poll()
+        end
+        one.Free()
+    end
+
+    func _flush_agent():
+        mut one := this._agent.Poll()
+        until one.data.Len() > 0:
+            udp.SendBytes(this._sock, one.host, one.port, one.data.data as void*, one.data.Len())
+            one.Free()
+            one = this._agent.Poll()
+        end
+        one.Free()
+    end
+
+    func _fail(reason: str):
+        this._state = PeerState.Failed
+        this._reason = str.Clone(reason)
+    end
+end
+
+func _profiles(): Vector<int>:
+    mut out := Vector {} as Vector<int>
+    out.Push(tls.SRTP_AEAD_AES_128_GCM)
+    out.Push(tls.SRTP_AES128_CM_SHA1_80)
+    ret out
+end
+
+func _number(text: str): int:
+    mut out := 0
+    repeat text.Len() in i:
+        digit := text[i] as int - 48
+        if digit < 0 or digit > 9 or out > 100000000:
+            break
+        end
+        out = out * 10 + digit
+    end
+    ret out
+end
+
+func _outbound_host(): str:
+    probe := udp.Dial("192.0.2.1", 9)
+    defer udp.Close(probe)
+    host := udp.LocalAddr(probe)
+    if host.Len() == 0 or host == "0.0.0.0":
+        ret str.Clone("127.0.0.1")
+    end
+    ret host
+end
+
+@en "NewPeer"
+@fa "همتای تازه"
+pub func NewPeer(config: Config): Peer throw:
+    host := config.host.Len() > 0 ? str.Clone(config.host) : _outbound_host()
+    sock := udp.BindOn(host, config.port)
+    if not udp.Ok(sock):
+        throw Error.New(ErrorKind.Unavailable, "the UDP socket could not be bound")
+    end
+    ret Peer {
+        _sock = sock,
+        _host = host,
+        _stun_host = str.Clone(config.stun_host),
+        _stun_port = config.stun_port,
+        _id = try tls.SelfSigned("salam", 30)
+    }
+end

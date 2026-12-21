@@ -1,0 +1,183 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ical
+
+import str
+
+func _line(sb &: str.StringBuilder, line: str):
+    n := line.Len()
+    mut used := 0
+    mut i := 0
+    until i < n:
+        mut size := 1
+        until i + size < n and ((line[i + size] as int) & 0xC0) == 0x80:
+            size++
+        end
+        if used + size > _FOLD:
+            str.BufAppend(sb, "\r\n ")
+            used = 1
+        end
+        repeat size in k:
+            str.BufAppendChar(sb, line[i + k] as int)
+        end
+        used += size
+        i += size
+    end
+    str.BufAppend(sb, "\r\n")
+end
+
+func _raw(sb &: str.StringBuilder, name: str, value: str):
+    if value == "": ret end
+    mut b := str.NewBuilder()
+    str.BufAppend(b, name)
+    str.BufAppendChar(b, 58)
+    repeat value.Len() in i:
+        c := value[i] as int
+        if c != 13 and c != 10: str.BufAppendChar(b, c) end
+    end
+    line := str.BufStr(b)
+    str.BufFree(b)
+    _line(sb, line)
+    _release(line)
+end
+
+func _escaped(sb &: str.StringBuilder, name: str, value: str):
+    if value == "": ret end
+    mut b := str.NewBuilder()
+    str.BufAppend(b, name)
+    str.BufAppendChar(b, 58)
+    repeat value.Len() in i:
+        c := value[i] as int
+        if c == 92 or c == 59 or c == 44:
+            str.BufAppendChar(b, 92)
+            str.BufAppendChar(b, c)
+        else c == 10:
+            str.BufAppend(b, "\\n")
+        else c != 13:
+            str.BufAppendChar(b, c)
+        end
+    end
+    line := str.BufStr(b)
+    str.BufFree(b)
+    _line(sb, line)
+    _release(line)
+end
+
+func _digits(b &: str.StringBuilder, v: int, width: int):
+    mut div := 1
+    repeat width - 1:
+        div *= 10
+    end
+    until div > 0:
+        str.BufAppendChar(b, 48 + (v / div) % 10)
+        div /= 10
+    end
+end
+
+func _when(sb &: str.StringBuilder, name: str, t: Time):
+    if not t.IsSet(): ret end
+    mut b := str.NewBuilder()
+    str.BufAppend(b, name)
+    if t.date_only:
+        str.BufAppend(b, ";VALUE=DATE")
+    else not t.utc and t.zone != "":
+        str.BufAppend(b, ";TZID=")
+        repeat t.zone.Len() in i:
+            c := t.zone[i] as int
+            if c >= 32 and c != 34 and c != 58 and c != 59: str.BufAppendChar(b, c) end
+        end
+    end
+    str.BufAppendChar(b, 58)
+    _digits(b, t.year, 4)
+    _digits(b, t.month, 2)
+    _digits(b, t.day, 2)
+    if not t.date_only:
+        str.BufAppendChar(b, 84)
+        _digits(b, t.hour, 2)
+        _digits(b, t.minute, 2)
+        _digits(b, t.second, 2)
+        if t.utc: str.BufAppendChar(b, 90) end
+    end
+    line := str.BufStr(b)
+    str.BufFree(b)
+    _line(sb, line)
+    _release(line)
+end
+
+func _head(sb &: str.StringBuilder, kind: str, uid: str, index: int, stamp: Time):
+    str.BufAppend(sb, "BEGIN:")
+    str.BufAppend(sb, kind)
+    str.BufAppend(sb, "\r\n")
+    if uid == "":
+        str.BufAppend(sb, "UID:")
+        str.BufAppend(sb, kind)
+        str.BufAppendChar(sb, 45)
+        str.BufAppendInt(sb, index as i64)
+        str.BufAppend(sb, "@salam\r\n")
+    else:
+        _escaped(sb, "UID", uid)
+    end
+    mut at := stamp.IsSet() ? stamp : FromUnix(0 as i64)
+    at.utc = true
+    at.date_only = false
+    _when(sb, "DTSTAMP", at)
+end
+
+func _alarm(sb &: str.StringBuilder, minutes: int, what: str):
+    if minutes < 0: ret end
+    str.BufAppend(sb, "BEGIN:VALARM\r\nACTION:DISPLAY\r\n")
+    _escaped(sb, "DESCRIPTION", what == "" ? "Reminder" : what)
+    str.BufAppend(sb, "TRIGGER:-PT")
+    str.BufAppendInt(sb, minutes as i64)
+    str.BufAppend(sb, "M\r\nEND:VALARM\r\n")
+end
+
+@en "Format"
+@fa "نوشتن"
+pub func Format(cal &: Calendar): str:
+    mut sb := str.NewBuilder()
+    str.BufAppend(sb, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Salam//encoding.ical//EN\r\n")
+    _escaped(sb, "X-WR-CALNAME", cal.name)
+    each i, e in cal.events:
+        _head(sb, "VEVENT", e.uid, i + 1, e.stamp)
+        _when(sb, "DTSTART", e.start)
+        _when(sb, "DTEND", e.finish)
+        _escaped(sb, "SUMMARY", e.summary)
+        _escaped(sb, "DESCRIPTION", e.description)
+        _escaped(sb, "LOCATION", e.location)
+        _raw(sb, "URL", e.url)
+        _raw(sb, "STATUS", e.status)
+        _raw(sb, "RRULE", e.rrule)
+        _alarm(sb, e.alarm_minutes, e.summary)
+        str.BufAppend(sb, "END:VEVENT\r\n")
+    end
+    each i, t in cal.todos:
+        _head(sb, "VTODO", t.uid, i + 1, t.stamp)
+        _when(sb, "DUE", t.due)
+        _escaped(sb, "SUMMARY", t.summary)
+        _escaped(sb, "DESCRIPTION", t.description)
+        if t.done: str.BufAppend(sb, "STATUS:COMPLETED\r\n") end
+        if t.priority > 0:
+            str.BufAppend(sb, "PRIORITY:")
+            str.BufAppendInt(sb, t.priority as i64)
+            str.BufAppend(sb, "\r\n")
+        end
+        _alarm(sb, t.alarm_minutes, t.summary)
+        str.BufAppend(sb, "END:VTODO\r\n")
+    end
+    str.BufAppend(sb, "END:VCALENDAR\r\n")
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end

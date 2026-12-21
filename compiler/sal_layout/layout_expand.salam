@@ -268,6 +268,9 @@ func frame_free(f &: LoFrame):
     f.copy_group.Free()
     f.copy_nodes.Free()
     f.stateful.Free()
+    f.shared.Free()
+    f.shared_group.Free()
+    f.shared_nodes.Free()
     f.placed.Free()
 end
 
@@ -304,6 +307,41 @@ func lo_state_marks(): int:
     ret g_lo_wi_mark.Len() + g_lo_ws_decl.Len() + g_lo_state_placed
 end
 
+func lo_live_places(a &: at.Ast, nid: int, group: str): int:
+    if nid == 0:
+        ret 0
+    end
+    n := at.Get(a, nid)
+    if n.kind == at.AST_IF:
+        then_n := lo_live_places(a, n.b, group)
+        else_n := lo_live_places(a, n.c, group)
+        ret then_n > else_n ? then_n : else_n
+    end
+    if n.kind == at.AST_EACH:
+        ret lo_placeholder_count(a, nid, group) * 2
+    end
+    mut count := 0
+    if n.kind == at.AST_LAYOUT_ELEMENT and is_slot_placeholder_name(n.name):
+        sname := slot_attr_name(a, nid)
+        if str.Equals(is_default_slot_name(sname) ? "" : sname, group):
+            count++
+        end
+    end
+    if n.kind == at.AST_LAYOUT_ELEMENT or n.kind == at.AST_BLOCK:
+        repeat at.ChildCount(a, nid) in i:
+            count += lo_live_places(a, at.Child(a, nid, i), group)
+        end
+    end
+    ret count
+end
+
+func lo_can_share(a &: at.Ast, body: int, group: str): bool:
+    ret g_lo_web_state and not g_lo_native_scopes and g_lo_each_depth == 0 and
+        lo_live_places(
+            a, body, group
+        ) == 1
+end
+
 func lo_expand_copies(
     ex &: LoExpand,
     a &: at.Ast,
@@ -324,6 +362,10 @@ func lo_expand_copies(
         places := lo_placeholder_count(a, body, group)
         fr.stateful.Push(group)
         if places < 2:
+            continue
+        end
+        if lo_can_share(a, body, group):
+            fr.shared.Push(group)
             continue
         end
         repeat places - 1:
@@ -353,6 +395,59 @@ func lo_str_in(v: Vector<str>, s: str): bool:
     ret false
 end
 
+func lo_is_shared(nid: int): bool:
+    each id in g_lo_ws_shared:
+        if id == nid:
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_push_shared(a &: at.Ast, out &: Vector<int>, nid: int):
+    if not lo_is_shared(nid):
+        out.Push(at.Clone(a, nid))
+        ret
+    end
+    mark := at.NewNode(a, at.AST_IF)
+    copy_span(a, mark, nid)
+    blk := at.NewNode(a, at.AST_BLOCK)
+    copy_span(a, blk, nid)
+    mut mn := at.Get(a, mark)
+    mn.name = "__salam_component"
+    mn.synthetic = true
+    mn.a = mk_str(a, "", nid)
+    mn.b = blk
+    at.Put(a, mark, mn)
+    g_lo_ws_alias.Push(mark)
+    g_lo_ws_alias_of.Push(nid)
+    out.Push(mark)
+end
+
+func lo_share_placed(
+    a &: at.Ast, out &: Vector<int>, made: Vector<int>, fr &: LoFrame, group: str
+):
+    mut region := 0
+    each id in made:
+        kind := at.KindOf(a, id)
+        if kind != at.AST_LAYOUT_ELEMENT and kind != at.AST_IF and kind != at.AST_EACH:
+            out.Push(id)
+            fr.shared_group.Push(group)
+            fr.shared_nodes.Push(id)
+        else region == 0:
+            region = ws_region(a, id)
+        else:
+            at.AddChild(a, at.Get(a, region).b, id)
+        end
+    end
+    if region != 0:
+        g_lo_ws_shared.Push(region)
+        out.Push(region)
+        fr.shared_group.Push(group)
+        fr.shared_nodes.Push(region)
+    end
+end
+
 func lo_place_again(
     ex &: LoExpand, a &: at.Ast, out &: Vector<int>, at_node: int, fr &: LoFrame, group: str
 ): bool:
@@ -369,6 +464,14 @@ func lo_place_again(
     g_lo_state_placed++
     if nth == 0:
         ret false
+    end
+    if lo_str_in(fr.shared, group):
+        repeat fr.shared_group.Len() in i:
+            if str.Equals(fr.shared_group.Get(i), group):
+                lo_push_shared(a, out, fr.shared_nodes.Get(i))
+            end
+        end
+        ret true
     end
     mut left := nth - 1
     repeat fr.copy_group.Len() in i:
@@ -2218,6 +2321,19 @@ func lo_adopt_state(a &: at.Ast, old: int, made: int):
     if old == 0 or made == 0:
         ret
     end
+    repeat g_lo_ws_shared.Len() in s:
+        if g_lo_ws_shared.Get(s) == old:
+            g_lo_ws_shared.Set(s, made)
+        end
+    end
+    repeat g_lo_ws_alias.Len() in s:
+        if g_lo_ws_alias.Get(s) == old:
+            g_lo_ws_alias.Set(s, made)
+        end
+        if g_lo_ws_alias_of.Get(s) == old:
+            g_lo_ws_alias_of.Set(s, made)
+        end
+    end
     repeat g_lo_wi_mark.Len() in i:
         if g_lo_wi_mark.Get(i) == old:
             g_lo_wi_mark.Set(i, made)
@@ -2779,6 +2895,61 @@ func lo_state_index(ex &: LoExpand, a &: at.Ast, ci: int, j: int, sid: int, kind
     ret g_lo_st_comp.Len() - 1
 end
 
+func lo_place_content(
+    ex &: LoExpand, a &: at.Ast, out &: Vector<int>, iid: int, fr &: LoFrame, dir: str, depth: int
+):
+    sname := slot_attr_name(a, iid)
+    if is_default_slot_name(sname):
+        // Default slot precedence: explicit default slot provider/content first,
+        // otherwise fallback to unnamed/default-routed children collected in content.
+        mut tmpd := Vector {} as Vector<int>
+        if frame_slot_items(
+            fr, "", tmpd
+        ) or frame_slot_items(
+            fr, "default", tmpd
+        ) or frame_slot_items(fr, "content", tmpd) or frame_slot_items(
+            fr, "children", tmpd
+        ) or frame_slot_items(fr, "محتوا", tmpd):
+            repeat tmpd.Len() in ti:
+                out.Push(lo_slot_copy(a, tmpd.Get(ti)))
+            end
+            tmpd.Free()
+            ret
+        end
+        tmpd.Free()
+        if fr.content.Len() > 0:
+            repeat fr.content.Len() in i:
+                out.Push(lo_slot_copy(a, fr.content.Get(i)))
+            end
+            ret
+        end
+    else:
+        mut named := Vector {} as Vector<int>
+        if frame_slot_items(fr, sname, named):
+            repeat named.Len() in ni:
+                out.Push(lo_slot_copy(a, named.Get(ni)))
+            end
+            named.Free()
+            ret
+        end
+        named.Free()
+        // Named slot not provided: render fallback content of the placeholder, if any.
+    end
+    // Fallback/default placeholder content: expand children but do not emit routing attrs.
+    // Slot/scoped-slot contract (source-level): named/default routing and fallback content are expanded structurally, but scoped slot
+    // parameter bindings exposed via extra attrs on slot placeholders/providers are metadata-only today (warned in semantics, not forwarded).
+    // TODO(toolchain/runtime): define and implement scoped slot parameter binding/forwarding, payload typing, and target/runtime invocation semantics
+    //   (web/native parity), including fallback precedence when bindings are present.
+    mut fb := Vector {} as Vector<int>
+    expand_items(ex, a, fb, iid, fr, dir, depth)
+    repeat fb.Len() in fi:
+        if not lo_is_placeholder_meta(a, fb.Get(fi)):
+            out.Push(fb.Get(fi))
+        end
+    end
+    fb.Free()
+end
+
 func expand_item(
     ex &: LoExpand, a &: at.Ast, out &: Vector<int>, iid: int, fr &: LoFrame, dir: str, depth: int
 ):
@@ -2876,58 +3047,18 @@ func expand_item(
 
         if fr.present and not fr.page and is_slot_placeholder_name(item.name):
             sname := slot_attr_name(a, iid)
-            if lo_place_again(ex, a, out, iid, fr, is_default_slot_name(sname) ? "" : sname):
+            group := is_default_slot_name(sname) ? "" : sname
+            if lo_place_again(ex, a, out, iid, fr, group):
                 ret
             end
-            if is_default_slot_name(sname):
-                // Default slot precedence: explicit default slot provider/content first,
-                // otherwise fallback to unnamed/default-routed children collected in content.
-                mut tmpd := Vector {} as Vector<int>
-                if frame_slot_items(
-                    fr, "", tmpd
-                ) or frame_slot_items(
-                    fr, "default", tmpd
-                ) or frame_slot_items(fr, "content", tmpd) or frame_slot_items(
-                    fr, "children", tmpd
-                ) or frame_slot_items(fr, "محتوا", tmpd):
-                    repeat tmpd.Len() in ti:
-                        out.Push(lo_slot_copy(a, tmpd.Get(ti)))
-                    end
-                    tmpd.Free()
-                    ret
-                end
-                tmpd.Free()
-                if fr.content.Len() > 0:
-                    repeat fr.content.Len() in i:
-                        out.Push(lo_slot_copy(a, fr.content.Get(i)))
-                    end
-                    ret
-                end
-            else:
-                mut named := Vector {} as Vector<int>
-                if frame_slot_items(fr, sname, named):
-                    repeat named.Len() in ni:
-                        out.Push(lo_slot_copy(a, named.Get(ni)))
-                    end
-                    named.Free()
-                    ret
-                end
-                named.Free()
-                // Named slot not provided: render fallback content of the placeholder, if any.
+            if lo_str_in(fr.shared, group):
+                mut made := Vector {} as Vector<int>
+                defer made.Free()
+                lo_place_content(ex, a, made, iid, fr, dir, depth)
+                lo_share_placed(a, out, made, fr, group)
+                ret
             end
-            // Fallback/default placeholder content: expand children but do not emit routing attrs.
-            // Slot/scoped-slot contract (source-level): named/default routing and fallback content are expanded structurally, but scoped slot
-            // parameter bindings exposed via extra attrs on slot placeholders/providers are metadata-only today (warned in semantics, not forwarded).
-            // TODO(toolchain/runtime): define and implement scoped slot parameter binding/forwarding, payload typing, and target/runtime invocation semantics
-            //   (web/native parity), including fallback precedence when bindings are present.
-            mut fb := Vector {} as Vector<int>
-            expand_items(ex, a, fb, iid, fr, dir, depth)
-            repeat fb.Len() in fi:
-                if not lo_is_placeholder_meta(a, fb.Get(fi)):
-                    out.Push(fb.Get(fi))
-                end
-            end
-            fb.Free()
+            lo_place_content(ex, a, out, iid, fr, dir, depth)
             ret
         end
 

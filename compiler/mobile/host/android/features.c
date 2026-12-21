@@ -16,4 +16,5 @@
 #include "feature_sensor.c"
 #include "feature_session.c"
 #include "feature_speech.c"
+#include "feature_telephony.c"
 #include "feature_transfer.c"

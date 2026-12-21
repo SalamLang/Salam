@@ -109352,6 +109352,7 @@ end
 package db
 import sync
 const _OPEN_NEW := -2
+const _RETIRED := 2
 @en "NO_LEASE"
 @fa "بدون اجاره"
 pub const NO_LEASE := -1
@@ -109389,6 +109390,40 @@ pub check: i64 = -1
 @fa "بازگردانی"
 pub rollback: bool = false
 end
+func _Live(p &: Pool): int:
+mut n := 0
+mut i := 0
+until i < p.conns.Len():
+if p.taken.Get(i) != _RETIRED:
+n++
+end
+i++
+end
+ret n
+end
+func _RetiredSlot(p &: Pool): int:
+mut i := 0
+until i < p.conns.Len():
+if p.taken.Get(i) == _RETIRED:
+ret i
+end
+i++
+end
+ret -1
+end
+func _Place(p &: Pool, c: dyn Connection, state: int): int:
+slot := _RetiredSlot(p)
+if slot >= 0:
+p.conns.Set(slot, c)
+p.taken.Set(slot, state)
+p.last.Set(slot, sync.NowMs())
+ret slot
+end
+p.conns.Push(c)
+p.taken.Push(state)
+p.last.Push(sync.NowMs())
+ret p.conns.Len() - 1
+end
 func _TakeFree(p &: Pool): int:
 mut i := 0
 until i < p.conns.Len():
@@ -109405,7 +109440,7 @@ i := _TakeFree(p)
 if i != NO_LEASE:
 ret i
 end
-if p.openers.Len() > 0 and (p.limit <= 0 or p.conns.Len() + p.opening < p.limit):
+if p.openers.Len() > 0 and (p.limit <= 0 or _Live(p) + p.opening < p.limit):
 p.opening++
 ret _OPEN_NEW
 end
@@ -109422,10 +109457,7 @@ sync.Signal(p.ready)
 sync.Unlock(p.lock)
 ret NO_LEASE
 end
-p.conns.Push(c)
-p.taken.Push(1)
-p.last.Push(sync.NowMs())
-lease := p.conns.Len() - 1
+lease := _Place(p, c, 1)
 sync.Unlock(p.lock)
 ret lease
 end
@@ -109484,13 +109516,11 @@ end
 @fa "افزودن"
 pub func Add(p &: Pool, c: dyn Connection): bool:
 sync.Lock(p.lock)
-if p.limit > 0 and p.conns.Len() + p.opening >= p.limit:
+if p.limit > 0 and _Live(p) + p.opening >= p.limit:
 sync.Unlock(p.lock)
 ret false
 end
-p.conns.Push(c)
-p.taken.Push(0)
-p.last.Push(sync.NowMs())
+_slot := _Place(p, c, 0)
 sync.Signal(p.ready)
 sync.Unlock(p.lock)
 ret true
@@ -109568,7 +109598,17 @@ sync.Unlock(p.lock)
 end
 @en "Size"
 @fa "اندازه"
-pub func Size(p: Pool): int: ret p.conns.Len() end
+pub func Size(p: Pool): int:
+mut n := 0
+mut i := 0
+until i < p.conns.Len():
+if p.taken.Get(i) != _RETIRED:
+n++
+end
+i++
+end
+ret n
+end
 @en "Idle"
 @fa "بیکار"
 pub func Idle(p: Pool): int:
@@ -109594,13 +109634,13 @@ mut i := 0
 until i < p.conns.Len():
 if p.taken.Get(i) == 0 and not p.conns.Get(i).Ping():
 p.conns.Get(i).Close()
-_dropped := p.conns.RemoveAt(i)
-_flag := p.taken.RemoveAt(i)
-_stamp := p.last.RemoveAt(i)
+p.taken.Set(i, _RETIRED)
 removed++
-else:
+end
 i++
 end
+if removed > 0:
+sync.Signal(p.ready)
 end
 sync.Unlock(p.lock)
 ret removed
@@ -109611,7 +109651,9 @@ pub func CloseAll(p &: Pool):
 sync.Lock(p.lock)
 mut i := 0
 until i < p.conns.Len():
+if p.taken.Get(i) != _RETIRED:
 p.conns.Get(i).Close()
+end
 i++
 end
 p.conns.Clear()

@@ -8,6 +8,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `device.printer` (`دستگاه.چاپگر`): list printers and print files through CUPS
+  on Linux, macOS and BSD, open the print window in a web page, and build
+  ESC/POS receipts for thermal printers. (Part of #5672)
+
 - `device.cast` (`دستگاه.پخش`): find DLNA/UPnP TVs and speakers on the local
   network and play, pause, seek and set the volume. (Part of #5694)
 

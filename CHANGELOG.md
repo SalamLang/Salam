@@ -161,6 +161,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- A refused form leaves a `multiple` select as the page wrote it, instead of choosing only the first posted value and so looking as if the rest were kept. Part of #5936.
 - The HTTP server no longer drops a parked request body while its next bytes are already waiting to be read, and never blocks while sending the 408 for one. Part of #6115.
 - A refused form that is shown again keeps the chosen option of a `select`, and a checkbox or radio whose value holds `&`, `<`, `>` or a quote stays checked. Part of #5936.
 - The HTTP server on Linux (plain HTTP, event loop) no longer keeps a worker waiting for an in-memory request body: the connection is parked until more bytes arrive. A parked body that stops or arrives too slowly now gets 408 instead of reaching the handler cut short. Part of #6115.

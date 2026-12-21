@@ -181,6 +181,8 @@ link replaces the program in the same way. The site puts a "Try it" button
 on every code block that is a whole program or page; The decoder is `snippet.salam`, and `tests/*/features/editor_snippet_hash.salam`
 and `tools/js/test-editor-page.js` cover it.
 
+The **Share** button above the editor makes such a link from the current program, language and mode, and copies it (`snippet.Encode`, `snippet.Link`). A program whose link would be longer than 32768 characters is not shared and the button says so; a fragment longer than 200000 characters in an opened link is ignored. `tools/js/test-editor-share.js` runs the button and the link in a browser.
+
 ## Caching the compiler
 
 The compiler bundle is about 5.7 MB (`salam-wa-<version>.wasm` and `.data`, plus

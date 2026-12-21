@@ -8,7 +8,11 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
-- `web.passkey` can suggest passkeys in the name field of a sign-in form: give the field `autocomplete = "username webauthn"` and call `SuggestSignIn`; `HasSuggestions` says whether the browser can. Checked in headless Chromium with a virtual authenticator. Part of #5683.
+<<<<<<< HEAD
+
+- # `web.passkey` can suggest passkeys in the name field of a sign-in form: give the field `autocomplete = "username webauthn"` and call `SuggestSignIn`; `HasSuggestions` says whether the browser can. Checked in headless Chromium with a virtual authenticator. Part of #5683.
+- `device.authsession` works in web pages: the sign-in page opens in a new window, the callback must be on the page's own origin, and the window is closed once it gets there. `Loopback` returns that origin plus the path. A provider that sends `Cross-Origin-Opener-Policy: same-origin` shows as cancelled. Tested with a stand-in window in node, not in a browser. Part of #5696.
+  > > > > > > > origin/main
 - A page server can list parameter routes in `sitemap.xml`: `sitemap_paths = "PostPaths"` in the `[web]` table of `salam.toml` names a `server func` returning `Vector<str>`, which the server calls when it answers `/sitemap.xml`. Fixes #6249.
 - A `db.Pool` connection can bind parameters. `db.NewPoolOpenBound(limit, open)` takes an opener that returns a `dyn db.BoundConnection` (`sqlite.BoundConn`, `mysql.BoundConn` or `postgres.BoundConn`), `db.AddBound(pool, c)` adds one, and `db.ArgsConn(pool, lease)` gives the leased connection as a `dyn db.ArgsConnection`. A lease without binding gives one whose `Ok()` is false. `db.NewPoolOpen`, `db.Add` and `db.Conn` work as before. Checked on SQLite, PostgreSQL 16 and MariaDB 11.4. Fixes #5868.
 - A page server can stream a route: list it in `public/_stream` and the answer starts with preload links for the style sheet and the script before the render runs, so the browser fetches them while server functions work. The status is always 200 on such a route. See "Streamed routes" in docs/design/SERVER.md. Part of #6240.

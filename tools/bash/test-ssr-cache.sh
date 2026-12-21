@@ -57,7 +57,7 @@ a=$render
 state "$url/shop/1"
 echo "second: $code $how"
 [ "$render" = "$a" ] && echo "same render: yes" || echo "same render: no"
-cc=$(tr -d '\r' <"$work/h" | sed -n 's/^[Cc]ache-[Cc]ontrol: //p')
+cc=$(tr -d '\r' <"$work/h" | grep -i '^cache-control:' | sed 's/^[^:]*: *//')
 echo "cache-control: $cc"
 etag=$tag
 state "$url/shop/2"

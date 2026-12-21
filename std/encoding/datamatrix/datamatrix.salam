@@ -1,0 +1,374 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "datamatrix"
+@fa "دیتاماتریکس"
+package datamatrix
+
+import str
+
+const _SYMBOLS := 23
+
+const _SIZE := [
+    10, 12, 14, 16, 18, 20, 22, 24, 26, 32, 36, 40, 44, 48, 52, 64, 72, 80, 88, 96, 104, 120, 132
+]
+
+const _DATA := [
+    3, 5, 8, 12, 18, 22, 30, 36, 44, 62, 86, 114, 144, 174, 204, 280, 368, 456, 576, 696, 816
+    1050, 1304
+]
+
+const _ECC := [
+    5, 7, 10, 12, 14, 18, 20, 24, 28, 36, 42, 48, 56, 68, 84, 112, 144, 192, 224, 272, 336, 408
+    496
+]
+
+const _BLOCKS := [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 4, 4, 4, 4, 6, 6, 8]
+
+const _REGIONS := [1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 6, 6]
+
+@en "Code"
+@fa "کد"
+pub struct Code:
+    @en "size"
+    @fa "اندازه"
+    pub size: int = 0
+    @en "modules"
+    @fa "ماژول‌ها"
+    pub modules: Vector<u8> = Vector {}
+
+    @en "Get"
+    @fa "تیره است"
+    pub func Get(x: int, y: int): bool:
+        if x < 0 or y < 0 or x >= this.size or y >= this.size: ret false end
+        ret this.modules.Get(y * this.size + x) != (0 as u8)
+    end
+end
+
+struct _Map:
+    pub rows: int = 0
+    pub cols: int = 0
+    pub bits: Vector<int> = Vector {}
+end
+
+func _fail(msg: str): Error:
+    ret Error.New(ErrorKind.InvalidArgument, msg).Wrap("datamatrix")
+end
+
+func _byte(s: str, i: int): int:
+    ret (s[i] as int) & 255
+end
+
+func _is_digit(c: int): bool:
+    ret c >= 48 and c <= 57
+end
+
+func _scramble(value: int, at: int): int:
+    t := value + (149 * at) % 255 + 1
+    ret t <= 255 ? t : t - 256
+end
+
+func _words(text: str, out &: Vector<int>):
+    n := text.Len()
+    mut high := false
+    repeat n in i:
+        if _byte(text, i) >= 128: high = true end
+    end
+    if high:
+        out.Push(241)
+        out.Push(27)
+        out.Push(231)
+        if n > 249: out.Push(_scramble(n / 250 + 249, out.Len() + 1)) end
+        out.Push(_scramble(n > 249 ? n % 250 : n, out.Len() + 1))
+        repeat n in i:
+            out.Push(_scramble(_byte(text, i), out.Len() + 1))
+        end
+        ret
+    end
+    mut i := 0
+    until i < n:
+        c := _byte(text, i)
+        if _is_digit(c) and i + 1 < n and _is_digit(_byte(text, i + 1)):
+            out.Push(130 + (c - 48) * 10 + _byte(text, i + 1) - 48)
+            i += 2
+        else:
+            out.Push(c + 1)
+            i++
+        end
+    end
+end
+
+func _pad(out &: Vector<int>, size: int):
+    if out.Len() < size: out.Push(129) end
+    until out.Len() < size:
+        t := 129 + (149 * (out.Len() + 1)) % 253 + 1
+        out.Push(t <= 254 ? t : t - 254)
+    end
+end
+
+func _ecc(data &: Vector<int>, blocks: int, ecc: int, out &: Vector<int>):
+    mut exp := Vector {} as Vector<int>
+    mut log := Vector {} as Vector<int>
+    defer exp.Free()
+    defer log.Free()
+    repeat 256:
+        log.Push(0)
+    end
+    mut x := 1
+    repeat 255 in k:
+        exp.Push(x)
+        log.Set(x, k)
+        x <<= 1
+        if x >= 256: x ^= 0x12D end
+    end
+    per := ecc / blocks
+    mut gen := Vector {} as Vector<int>
+    defer gen.Free()
+    repeat per:
+        gen.Push(0)
+    end
+    gen.Set(per - 1, 1)
+    repeat per in r:
+        root := exp.Get((r + 1) % 255)
+        repeat per in j:
+            v := gen.Get(j)
+            mut m := v == 0 ? 0 : exp.Get((log.Get(v) + log.Get(root)) % 255)
+            if j + 1 < per: m ^= gen.Get(j + 1) end
+            gen.Set(j, m)
+        end
+    end
+    base := out.Len()
+    repeat ecc:
+        out.Push(0)
+    end
+    mut rem := Vector {} as Vector<int>
+    defer rem.Free()
+    repeat blocks in b:
+        rem.Clear()
+        repeat per:
+            rem.Push(0)
+        end
+        mut k := b
+        until k < data.Len():
+            factor := data.Get(k) ^ rem.Get(0)
+            repeat per - 1 in i:
+                rem.Set(i, rem.Get(i + 1))
+            end
+            rem.Set(per - 1, 0)
+            if factor != 0:
+                repeat per in i:
+                    g := gen.Get(i)
+                    if g != 0:
+                        rem.Set(i, rem.Get(i) ^ exp.Get((log.Get(g) + log.Get(factor)) % 255))
+                    end
+                end
+            end
+            k += blocks
+        end
+        repeat per in i:
+            out.Set(base + i * blocks + b, rem.Get(i))
+        end
+    end
+end
+
+func _module(m &: _Map, row: int, col: int, word: int, bit: int):
+    mut r := row
+    mut c := col
+    if r < 0:
+        r += m.rows
+        c += 4 - (m.rows + 4) % 8
+    end
+    if c < 0:
+        c += m.cols
+        r += 4 - (m.cols + 4) % 8
+    end
+    m.bits.Set(r * m.cols + c, (word >> (8 - bit)) & 1)
+end
+
+func _utah(m &: _Map, row: int, col: int, word: int):
+    _module(m, row - 2, col - 2, word, 1)
+    _module(m, row - 2, col - 1, word, 2)
+    _module(m, row - 1, col - 2, word, 3)
+    _module(m, row - 1, col - 1, word, 4)
+    _module(m, row - 1, col, word, 5)
+    _module(m, row, col - 2, word, 6)
+    _module(m, row, col - 1, word, 7)
+    _module(m, row, col, word, 8)
+end
+
+func _corner(m &: _Map, kind: int, word: int):
+    r := m.rows
+    c := m.cols
+    if kind == 1:
+        _module(m, r - 1, 0, word, 1)
+        _module(m, r - 1, 1, word, 2)
+        _module(m, r - 1, 2, word, 3)
+        _module(m, 0, c - 2, word, 4)
+        _module(m, 0, c - 1, word, 5)
+        _module(m, 1, c - 1, word, 6)
+        _module(m, 2, c - 1, word, 7)
+        _module(m, 3, c - 1, word, 8)
+    else kind == 2:
+        _module(m, r - 3, 0, word, 1)
+        _module(m, r - 2, 0, word, 2)
+        _module(m, r - 1, 0, word, 3)
+        _module(m, 0, c - 4, word, 4)
+        _module(m, 0, c - 3, word, 5)
+        _module(m, 0, c - 2, word, 6)
+        _module(m, 0, c - 1, word, 7)
+        _module(m, 1, c - 1, word, 8)
+    else kind == 3:
+        _module(m, r - 3, 0, word, 1)
+        _module(m, r - 2, 0, word, 2)
+        _module(m, r - 1, 0, word, 3)
+        _module(m, 0, c - 2, word, 4)
+        _module(m, 0, c - 1, word, 5)
+        _module(m, 1, c - 1, word, 6)
+        _module(m, 2, c - 1, word, 7)
+        _module(m, 3, c - 1, word, 8)
+    else:
+        _module(m, r - 1, 0, word, 1)
+        _module(m, r - 1, c - 1, word, 2)
+        _module(m, 0, c - 3, word, 3)
+        _module(m, 0, c - 2, word, 4)
+        _module(m, 0, c - 1, word, 5)
+        _module(m, 1, c - 3, word, 6)
+        _module(m, 1, c - 2, word, 7)
+        _module(m, 1, c - 1, word, 8)
+    end
+end
+
+func _free_cell(m &: _Map, row: int, col: int): bool:
+    ret m.bits.Get(row * m.cols + col) < 0
+end
+
+func _place(m &: _Map, words &: Vector<int>):
+    mut row := 4
+    mut col := 0
+    mut k := 0
+    until row < m.rows or col < m.cols:
+        if row == m.rows and col == 0:
+            _corner(m, 1, words.Get(k))
+            k++
+        end
+        if row == m.rows - 2 and col == 0 and m.cols % 4 != 0:
+            _corner(m, 2, words.Get(k))
+            k++
+        end
+        if row == m.rows - 2 and col == 0 and m.cols % 8 == 4:
+            _corner(m, 3, words.Get(k))
+            k++
+        end
+        if row == m.rows + 4 and col == 2 and m.cols % 8 == 0:
+            _corner(m, 4, words.Get(k))
+            k++
+        end
+        until row >= 0 and col < m.cols:
+            if row < m.rows and col >= 0 and _free_cell(m, row, col):
+                _utah(m, row, col, words.Get(k))
+                k++
+            end
+            row -= 2
+            col += 2
+        end
+        row++
+        col += 3
+        until row < m.rows and col >= 0:
+            if row >= 0 and col < m.cols and _free_cell(m, row, col):
+                _utah(m, row, col, words.Get(k))
+                k++
+            end
+            row += 2
+            col -= 2
+        end
+        row += 3
+        col++
+    end
+    if _free_cell(m, m.rows - 1, m.cols - 1):
+        m.bits.Set(m.rows * m.cols - 1, 1)
+        m.bits.Set((m.rows - 1) * m.cols - 2, 1)
+        m.bits.Set(m.rows * m.cols - 2, 0)
+        m.bits.Set((m.rows - 1) * m.cols - 1, 0)
+    end
+end
+
+func _draw(m &: _Map, size: int, regions: int, code &: Code):
+    inner := size / regions - 2
+    repeat size * size:
+        code.modules.Push(0 as u8)
+    end
+    repeat size in y:
+        repeat size in x:
+            rx := x % (inner + 2)
+            ry := y % (inner + 2)
+            mut dark := false
+            if rx == 0 or ry == inner + 1:
+                dark = true
+            else ry == 0:
+                dark = rx % 2 == 0
+            else rx == inner + 1:
+                dark = ry % 2 == 1
+            else:
+                r := y / (inner + 2) * inner + ry - 1
+                c := x / (inner + 2) * inner + rx - 1
+                dark = m.bits.Get(r * m.cols + c) == 1
+            end
+            if dark: code.modules.Set(y * size + x, 1 as u8) end
+        end
+    end
+end
+
+@en "Encode"
+@fa "کدگذاری"
+pub func Encode(text: str): Code throw:
+    if text.Len() == 0:
+        throw _fail("no text")
+    end
+    mut words := Vector {} as Vector<int>
+    defer words.Free()
+    if text.Len() <= _DATA[_SYMBOLS - 1] * 2:
+        _words(text, words)
+    end
+    mut at := 0
+    until at < _SYMBOLS and (words.Len() == 0 or words.Len() > _DATA[at]):
+        at++
+    end
+    if at == _SYMBOLS:
+        throw _fail("text is too long for a DataMatrix code")
+    end
+    _pad(words, _DATA[at])
+    mut data := Vector {} as Vector<int>
+    defer data.Free()
+    each w in words:
+        data.Push(w)
+    end
+    _ecc(data, _BLOCKS[at], _ECC[at], words)
+    size := _SIZE[at]
+    side := size - _REGIONS[at] * 2
+    mut m := _Map { rows = side, cols = side }
+    defer m.bits.Free()
+    repeat side * side:
+        m.bits.Push(-1)
+    end
+    _place(m, words)
+    mut code := Code { size = size }
+    _draw(m, size, _REGIONS[at], code)
+    ret code
+end
+
+@en "Free"
+@fa "آزادسازی"
+pub func Free(code &: Code):
+    code.modules.Free()
+    code.size = 0
+end

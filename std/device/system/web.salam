@@ -1,0 +1,228 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package system
+
+if defined(SALAM_JS):
+    import dom
+    import str
+end
+
+if defined(SALAM_JS):
+    extern:
+        func salam_js_is_nullish(value: i64): bool
+        func salam_js_typeof(value: i64): str
+        func salam_js_call(obj: i64, method: str, ...): i64
+        func salam_js_array0(): i64
+    end
+
+    mut _web_flags := 0
+    mut _web_listening := false
+    mut _web_battery := 0 as i64
+    mut _web_battery_asked := false
+    mut _web_battery_failed := false
+    mut _web_heat := ThermalState.Unknown
+    mut _web_heat_failed := false
+    mut _web_observer := 0 as i64
+
+    func _web_is(value: i64, kind: str): bool:
+        ret not salam_js_is_nullish(value) and salam_js_typeof(value) == kind
+    end
+
+    func _web_can_power(): bool:
+        nav := dom.Global("navigator")
+        ret not salam_js_is_nullish(nav) and _web_is(dom.GetProp(nav, "getBattery"), "function")
+    end
+
+    func _web_can_heat(): bool:
+        ret _web_is(dom.Global("PressureObserver"), "function")
+    end
+
+    func _web_screen(): i64:
+        ret dom.Global("screen")
+    end
+
+    func _web_post(flag: int):
+        if not _running:
+            ret
+        end
+        _web_flags |= flag
+        if _sync():
+            win := dom.Window()
+            if not salam_js_is_nullish(dom.GetProp(win, "__salam_invalidate")):
+                _r := dom.Call0(win, "__salam_invalidate")
+            end
+        end
+    end
+
+    func _web_got_battery(battery: i64):
+        _web_battery = battery
+        dom.OnEvent(battery, "chargingchange", (): _web_post(_POWER) end)
+        dom.OnEvent(battery, "levelchange", (): _web_post(_POWER) end)
+        _web_post(_POWER)
+    end
+
+    func _web_ask_battery():
+        if _web_battery_asked or not _web_can_power():
+            ret
+        end
+        _web_battery_asked = true
+        wait := dom.Call0(dom.Global("navigator"), "getBattery")
+        _q := salam_js_call(wait, "then", (v: i64): _web_got_battery(v) end, (_e: i64):
+            _web_battery_failed = true
+        end)
+    end
+
+    func _web_heat_of(records: i64):
+        n := dom.GetNum(records, "length") as int
+        if n < 1:
+            ret
+        end
+        last := dom.Call1(records, "at", -1)
+        state := dom.GetStr(last, "state")
+        _web_heat = match state:
+            "nominal": ThermalState.Nominal end
+            "fair": ThermalState.Fair end
+            "serious": ThermalState.Serious end
+            "critical": ThermalState.Critical end
+            else: ThermalState.Unknown end
+        end
+        _web_post(_THERMAL)
+    end
+
+    func _web_watch_heat():
+        if not _web_can_heat() or _web_heat_failed:
+            ret
+        end
+        args := salam_js_array0()
+        _n := salam_js_call(args, "push", (records: i64, _o: i64): _web_heat_of(records) end)
+        _web_observer = salam_js_call(dom.Global("Reflect"), "construct", dom.Global("PressureObserver"), args)
+        wait := salam_js_call(_web_observer, "observe", "cpu")
+        if not salam_js_is_nullish(wait):
+            _q := salam_js_call(wait, "catch", (_e: i64):
+                _web_heat_failed = true
+            end)
+        end
+    end
+
+    func _web_listen():
+        if _web_listening:
+            ret
+        end
+        _web_listening = true
+        dom.OnWindow("resize", (): _web_post(_DISPLAYS) end)
+        screen := _web_screen()
+        if not salam_js_is_nullish(screen):
+            turned := dom.GetProp(screen, "orientation")
+            if not salam_js_is_nullish(turned):
+                dom.OnEvent(turned, "change", (): _web_post(_DISPLAYS) end)
+            end
+        end
+    end
+
+    func _os_supported(): bool:
+        ret _web_can_power() or _web_can_heat() or not salam_js_is_nullish(_web_screen())
+    end
+
+    func _os_reports(topic: Topic): bool:
+        ret match topic:
+            Topic.Power: _web_can_power() and not _web_battery_failed end
+            Topic.Thermal: _web_can_heat() and not _web_heat_failed end
+            Topic.Displays: not salam_js_is_nullish(_web_screen()) end
+            else: false end
+        end
+    end
+
+    func _os_start(): bool:
+        if not _os_supported():
+            ret false
+        end
+        _web_flags = 0
+        _web_heat = ThermalState.Unknown
+        _web_listen()
+        _web_ask_battery()
+        _web_watch_heat()
+        ret true
+    end
+
+    func _os_stop():
+        if _web_observer != 0 as i64:
+            _r := dom.Call0(_web_observer, "disconnect")
+            _web_observer = 0 as i64
+        end
+    end
+
+    func _os_poll(): int:
+        flags := _web_flags
+        _web_flags = 0
+        ret flags
+    end
+
+    func _os_power(): Power:
+        if _web_battery == 0 as i64:
+            ret Power {}
+        end
+        charging := dom.GetBool(_web_battery, "charging")
+        ret Power {
+            source = charging ? PowerSource.Mains : PowerSource.Battery,
+            percent = (dom.GetNum(_web_battery, "level") * 100.0 + 0.5) as int,
+            charging = charging and dom.GetNum(_web_battery, "level") < 1.0
+        }
+    end
+
+    func _os_thermal(): ThermalState:
+        ret _web_heat
+    end
+
+    func _os_displays(): str:
+        screen := _web_screen()
+        if salam_js_is_nullish(screen):
+            ret str.Clone("")
+        end
+        width := str.FromInt(dom.GetNum(screen, "width") as int)
+        height := str.FromInt(dom.GetNum(screen, "height") as int)
+        ret str.Clone("screen\x1f\x1f" + width + "\x1f" + height + "\x1f1")
+    end
+
+    func _os_drives(): str:
+        ret str.Clone("")
+    end
+
+    func _os_lid(): int:
+        ret -1
+    end
+
+    func _os_lock(): int:
+        ret -1
+    end
+
+    func _os_seat(): int:
+        ret -1
+    end
+
+    func _os_memory(): MemoryPressure:
+        ret MemoryPressure.Unknown
+    end
+
+    func _os_network(): int:
+        ret -1
+    end
+
+    func _os_locale(): str:
+        ret str.Clone("")
+    end
+
+    func _os_zone(): str:
+        ret str.Clone("")
+    end
+end

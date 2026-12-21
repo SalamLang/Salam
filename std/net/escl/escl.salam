@@ -1,0 +1,470 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "escl"
+@fa "اسکنر شبکه"
+package escl
+
+import net.http
+import compress
+import archive
+import time
+import str
+import mem
+
+const _MOST_PAGES := 500
+
+const _BUSY_TRIES := 60
+
+@en "ColorMode"
+@fa "حالت رنگ"
+pub enum ColorMode:
+    @en "Color"
+    @fa "رنگی"
+    Color, @en "Gray"
+    @fa "خاکستری"
+    Gray, @en "Black"
+    @fa "تک‌رنگ"
+    Black
+end
+
+@en "Source"
+@fa "منبع"
+pub enum Source:
+    @en "Platen"
+    @fa "شیشه"
+    Platen, @en "Feeder"
+    @fa "تغذیه کاغذ"
+    Feeder
+end
+
+@en "Settings"
+@fa "تنظیمات"
+pub struct Settings:
+    @en "resolution"
+    @fa "وضوح"
+    pub resolution: int = 300
+    @en "color"
+    @fa "رنگ"
+    pub color: ColorMode = ColorMode.Color
+    @en "source"
+    @fa "منبع"
+    pub source: Source = Source.Platen
+    @en "format"
+    @fa "قالب"
+    pub format: str = "image/jpeg"
+    @en "width"
+    @fa "عرض"
+    pub width: int = 2480
+    @en "height"
+    @fa "ارتفاع"
+    pub height: int = 3508
+end
+
+@en "Info"
+@fa "مشخصات"
+pub struct Info:
+    @en "model"
+    @fa "مدل"
+    pub model: str = ""
+    @en "version"
+    @fa "نسخه"
+    pub version: str = ""
+    @en "platen"
+    @fa "دارای شیشه"
+    pub platen: bool = false
+    @en "feeder"
+    @fa "دارای تغذیه"
+    pub feeder: bool = false
+    @en "max_width"
+    @fa "بیشینه عرض"
+    pub max_width: int = 0
+    @en "max_height"
+    @fa "بیشینه ارتفاع"
+    pub max_height: int = 0
+    @en "resolutions"
+    @fa "وضوح‌ها"
+    pub resolutions: Vector<int> = Vector {}
+    @en "formats"
+    @fa "قالب‌ها"
+    pub formats: Vector<str> = Vector {}
+end
+
+@en "Page"
+@fa "صفحه اسکن"
+pub struct Page:
+    @en "data"
+    @fa "داده"
+    pub data: compress.ByteBuf = compress.ByteBuf {}
+    @en "resolution"
+    @fa "وضوح"
+    pub resolution: int = 300
+
+    @en "Save"
+    @fa "ذخیره"
+    pub func Save(path: str): bool:
+        ret archive.WriteBinaryFile(path, this.data.data, this.data.len)
+    end
+end
+
+func _fail(msg: str): Error:
+    ret Error.New(ErrorKind.Io, msg).Wrap("escl")
+end
+
+func _find(s: str, needle: str, from_pos: int): int:
+    n := s.Len()
+    m := needle.Len()
+    mut i := from_pos
+    until i + m <= n:
+        mut j := 0
+        until j < m and s[i + j] == needle[j]:
+            j++
+        end
+        if j == m: ret i end
+        i++
+    end
+    ret -1
+end
+
+func _value(xml: str, tag: str, at &: int): str:
+    open := _find(xml, tag + ">", at)
+    if open < 0:
+        at = -1
+        ret str.Clone("")
+    end
+    start := open + tag.Len() + 1
+    close := _find(xml, "<", start)
+    if close < 0:
+        at = -1
+        ret str.Clone("")
+    end
+    at = _find(xml, ">", close + 1)
+    if at >= 0:
+        at++
+    end
+    ret str.Substr(xml, start, close - start)
+end
+
+func _first(xml: str, tag: str): str:
+    mut at := 0
+    ret _value(xml, tag, at)
+end
+
+func _largest(xml: str, tag: str): int:
+    mut at := 0
+    mut best := 0
+    until at >= 0:
+        v := _value(xml, tag, at)
+        n := str.ToInt(v)
+        mem.Free(v as void*)
+        if n > best: best = n end
+    end
+    ret best
+end
+
+func _has_int(list &: Vector<int>, value: int): bool:
+    each v in list:
+        if v == value: ret true end
+    end
+    ret false
+end
+
+func _has_str(list &: Vector<str>, value: str): bool:
+    each v in list:
+        if v == value: ret true end
+    end
+    ret false
+end
+
+func _options(): http.RequestOptions:
+    ret http.RequestOptions { idle_ms = 180000, timeout_ms = 300000 }
+end
+
+func _call(method: str, url: str, headers: str, body: str): http.BytesResponse:
+    mut c := http.Client { options = _options() }
+    defer c.Free()
+    ret c.RequestBytes(method, url, headers, body)
+end
+
+func _drop(r &: http.BytesResponse):
+    compress.BufFree(r.body)
+    if r.head.Len() > 0: mem.Free(r.head as void*) end
+    r.head = ""
+    http.FreeResponseText(r)
+end
+
+func _text(b: compress.ByteBuf): str:
+    mut sb := str.NewBuilder()
+    repeat b.len in i:
+        c := compress.BufGet(b, i)
+        if c != 0: str.BufAppendChar(sb, c) end
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _get_xml(url: str): str throw:
+    mut r := _call("GET", url, "", "")
+    defer _drop(r)
+    if r.err != "": throw _fail(r.err + " (" + url + ")").OwnMessage() end
+    if r.status != 200:
+        throw _fail("the scanner answered " + str.FromInt(r.status)).OwnMessage()
+    end
+    ret _text(r.body)
+end
+
+func _base(address: str): str:
+    mut n := address.Len()
+    until n > 0 and (address[n - 1] as int) == 47:
+        n--
+    end
+    ret str.Substr(address, 0, n)
+end
+
+func _color_name(c: ColorMode): str:
+    ret match c:
+        ColorMode.Color: "RGB24" end
+        ColorMode.Gray: "Grayscale8" end
+        ColorMode.Black: "BlackAndWhite1" end
+    end
+end
+
+func _lower(c: int): int:
+    ret c >= 65 and c <= 90 ? c + 32 : c
+end
+
+func _header(head: str, name: str): str:
+    n := head.Len()
+    m := name.Len()
+    mut i := 0
+    until i + m < n:
+        if i == 0 or (head[i - 1] as int) == 10:
+            mut j := 0
+            until j < m and _lower(head[i + j] as int) == _lower(name[j] as int):
+                j++
+            end
+            if j == m and (head[i + m] as int) == 58:
+                mut a := i + m + 1
+                until a < n and (head[a] as int) == 32:
+                    a++
+                end
+                mut e := a
+                until e < n and (head[e] as int) != 13 and (head[e] as int) != 10:
+                    e++
+                end
+                ret str.Substr(head, a, e - a)
+            end
+        end
+        i++
+    end
+    ret str.Clone("")
+end
+
+func _job_url(base: str, location: str): str:
+    mut path_at := 0
+    scheme := _find(location, "://", 0)
+    if scheme >= 0:
+        path_at = _find(location, "/", scheme + 3)
+        if path_at < 0: ret str.Clone("") end
+    end
+    if path_at >= location.Len() or (location[path_at] as int) != 47: ret str.Clone("") end
+    host_at := _find(base, "://", 0)
+    mut end_at := _find(base, "/", host_at < 0 ? 0 : host_at + 3)
+    if end_at < 0: end_at = base.Len() end
+    origin := str.Substr(base, 0, end_at)
+    tail := str.Substr(location, path_at, location.Len() - path_at)
+    out := origin + tail
+    mem.Free(origin as void*)
+    mem.Free(tail as void*)
+    ret out
+end
+
+func _start(base: str, settings: Settings): str throw:
+    url := base + "/ScanJobs"
+    defer mem.Free(url as void*)
+    body := SettingsXML(settings)
+    defer mem.Free(body as void*)
+    mut r := _call("POST", url, "Content-Type: text/xml\r\n", body)
+    defer _drop(r)
+    if r.err != "": throw _fail(r.err + " (" + url + ")").OwnMessage() end
+    if r.status != 201:
+        throw _fail("the scanner refused the job with " + str.FromInt(r.status)).OwnMessage()
+    end
+    location := _header(r.head, "Location")
+    defer mem.Free(location as void*)
+    job := _job_url(base, location)
+    if job.Len() == 0:
+        mem.Free(job as void*)
+        throw _fail("the scanner gave no job address")
+    end
+    ret job
+end
+
+func _cancel(job: str):
+    mut r := _call("DELETE", job, "", "")
+    _drop(r)
+end
+
+@en "Capabilities"
+@fa "توانایی‌ها"
+pub func Capabilities(address: str): Info throw:
+    base := _base(address)
+    defer mem.Free(base as void*)
+    url := base + "/ScannerCapabilities"
+    defer mem.Free(url as void*)
+    xml := try _get_xml(url)
+    defer mem.Free(xml as void*)
+    mut info := Info {
+        model = _first(xml, "MakeAndModel"),
+        version = _first(xml, "Version"),
+        platen = _find(xml, "PlatenInputCaps", 0) >= 0,
+        feeder = _find(xml, "AdfSimplexInputCaps", 0) >= 0,
+        max_width = _largest(xml, "MaxWidth"),
+        max_height = _largest(xml, "MaxHeight")
+    }
+    mut at := 0
+    until at >= 0:
+        v := _value(xml, "XResolution", at)
+        n := str.ToInt(v)
+        mem.Free(v as void*)
+        if n > 0 and not _has_int(info.resolutions, n): info.resolutions.Push(n) end
+    end
+    at = 0
+    until at >= 0:
+        v := _value(xml, "DocumentFormat", at)
+        if v.Len() > 0 and not _has_str(info.formats, v):
+            info.formats.Push(v)
+        else:
+            mem.Free(v as void*)
+        end
+    end
+    ret info
+end
+
+@en "State"
+@fa "وضعیت"
+pub func State(address: str): str throw:
+    base := _base(address)
+    defer mem.Free(base as void*)
+    url := base + "/ScannerStatus"
+    defer mem.Free(url as void*)
+    xml := try _get_xml(url)
+    defer mem.Free(xml as void*)
+    ret _first(xml, "State")
+end
+
+@en "SettingsXML"
+@fa "تنظیمات به ایکس ام ال"
+pub func SettingsXML(s: Settings): str:
+    mut sb := str.NewBuilder()
+    str.BufAppend(
+        sb,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><scan:ScanSettings xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\" xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\"><pwg:Version>2.0</pwg:Version><pwg:ScanRegions><pwg:ScanRegion><pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits><pwg:Width>"
+    )
+    str.BufAppendInt(sb, s.width as i64)
+    str.BufAppend(sb, "</pwg:Width><pwg:Height>")
+    str.BufAppendInt(sb, s.height as i64)
+    str.BufAppend(
+        sb,
+        "</pwg:Height><pwg:XOffset>0</pwg:XOffset><pwg:YOffset>0</pwg:YOffset></pwg:ScanRegion></pwg:ScanRegions><pwg:InputSource>"
+    )
+    str.BufAppend(sb, s.source == Source.Feeder ? "Feeder" : "Platen")
+    str.BufAppend(sb, "</pwg:InputSource><scan:ColorMode>")
+    str.BufAppend(sb, _color_name(s.color))
+    str.BufAppend(sb, "</scan:ColorMode><pwg:DocumentFormat>")
+    repeat s.format.Len() in i:
+        c := s.format[i] as int
+        if c != 60 and c != 62 and c != 38: str.BufAppendChar(sb, c) end
+    end
+    str.BufAppend(sb, "</pwg:DocumentFormat><scan:XResolution>")
+    str.BufAppendInt(sb, s.resolution as i64)
+    str.BufAppend(sb, "</scan:XResolution><scan:YResolution>")
+    str.BufAppendInt(sb, s.resolution as i64)
+    str.BufAppend(sb, "</scan:YResolution></scan:ScanSettings>")
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+@en "Scan"
+@fa "اسکن"
+pub func Scan(address: str, settings: Settings): Vector<Page> throw:
+    base := _base(address)
+    defer mem.Free(base as void*)
+    job := try _start(base, settings)
+    defer mem.Free(job as void*)
+    next := job + "/NextDocument"
+    defer mem.Free(next as void*)
+    mut pages := Vector {} as Vector<Page>
+    mut busy := 0
+    mut problem := ""
+    until pages.Len() < _MOST_PAGES:
+        mut r := _call("GET", next, "", "")
+        status := r.status
+        failed := r.err != ""
+        if failed:
+            problem = str.Clone(r.err)
+            _drop(r)
+            break
+        end
+        if status == 200:
+            mut page := Page { resolution = settings.resolution }
+            page.data = r.body
+            r.body = compress.ByteBuf {}
+            pages.Push(page)
+            _drop(r)
+            if settings.source == Source.Platen: break end
+            busy = 0
+        else status == 503 and busy < _BUSY_TRIES:
+            _drop(r)
+            busy++
+            time.Sleep(500)
+        else:
+            if status != 404: problem = "the scanner answered " + str.FromInt(status) end
+            _drop(r)
+            break
+        end
+    end
+    if problem == "" and pages.Len() == 0: problem = str.Clone("the scanner returned no page") end
+    if problem != "":
+        _cancel(job)
+        FreePages(pages)
+        throw _fail(problem).OwnMessage()
+    end
+    ret pages
+end
+
+@en "FreePages"
+@fa "آزادسازی صفحه‌ها"
+pub func FreePages(pages &: Vector<Page>):
+    repeat pages.Len() in i:
+        mut p := pages.Get(i)
+        compress.BufFree(p.data)
+    end
+    pages.Free()
+end
+
+@en "FreeInfo"
+@fa "آزادسازی مشخصات"
+pub func FreeInfo(info &: Info):
+    each f in info.formats:
+        mem.Free(f as void*)
+    end
+    info.formats.Free()
+    info.resolutions.Free()
+    if info.model.Len() > 0: mem.Free(info.model as void*) end
+    if info.version.Len() > 0: mem.Free(info.version as void*) end
+    info.model = ""
+    info.version = ""
+end

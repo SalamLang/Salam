@@ -180,8 +180,15 @@ and `--size` one APK holds all three libraries and is 3,354,466 bytes; with
 | `--build 7` | `versionCode` | `CFBundleVersion` |
 | `--min-sdk 26` / `--min-ios 16.0` | `minSdk` (24 by default, 14 or more: Android 4.0 and later) | `MinimumOSVersion` and the compile target (15.0 by default, 12.0 or more) |
 | `--target-sdk 35` | `targetSdk` | |
+| `--tv` (`tv = true` under `[android]`) | Android TV launcher entry, no touchscreen needed, the icon as banner | |
 | `--orientation portrait\|landscape\|auto` | `screenOrientation` | supported orientations |
 | `--category productivity` | `appCategory` (game, social, productivity, music, video, photo, news, maps) | `LSApplicationCategoryType` (also utilities, education, finance, health, lifestyle, travel, weather, business, entertainment, sports, books, food, reference) |
+
+### TV remotes
+
+On Android TV the arrows of the remote move the focus between the controls of a page and the
+middle button presses the focused one. Left and right still move the cursor in a text field and
+the thumb of a slider. When nothing lies in that direction, up and down scroll the page.
 
 Options do not have to be repeated: a `salam.toml` next to the page (or `--config FILE`)
 can hold them, and `salam init` writes the `[app]` table for a dsl project. The `[app]` table
@@ -250,6 +257,44 @@ Without the extra the host reads the system property `debug.salam.script`
 and then the file `files/salam-script` in the app directory
 (`adb shell run-as PKG sh -c 'cat > files/salam-script'`). The script runs once
 per process. The parser is in `compiler/mobile/host/common/salam_host_common.c`.
+
+## Screen readers
+
+A native page builds one accessibility tree from its elements: a role and a name for every button, link, field, heading, image and list, their states (checked, expanded, disabled, focused), and only the open dialog while one is open. `ui.AccessDump()` returns that tree as text, so a test can check what a screen reader is told:
+
+```text
+window "Sign up"
+  heading 1 "Create an account"
+  textbox "Your name" required editable
+  checkbox "I agree" unchecked clickable
+  button "Send" disabled
+```
+
+Names come from `aria label`, `aria labelledby`, a `label`, `alt`, the content, `title` or `placeholder`. A password field only gives one dot per character.
+
+On Android the app hands this tree to TalkBack, with touch exploration, click, text entry and slider steps. It is compiled and tested without a screen reader, so it has not been tried with TalkBack on a phone yet. There is no provider for iOS, Windows, macOS or Linux desktops yet.
+
+## Packages with Android code
+
+A package of the project (or the project itself) can bring Java or Kotlin code:
+
+```toml
+[plugin.android]
+dir = "android"
+dependencies = ["com.google.code.gson:gson:2.11.0"]
+```
+
+The folder is laid out like an Android library without its build file:
+`AndroidManifest.xml` (optional), `java/`, `kotlin/`, `res/`, `assets/`.
+`import gui.plugin` calls a `public static String method(Activity, String)` of it:
+
+```salam fragment
+reply := try plugin.Call("ir.example.battery.Level", "read")
+```
+
+The build then goes through Gradle (a JDK 21 and the Android SDK) and merges the
+manifests. There is no iOS half yet.
+[design/NATIVE_PLUGINS.md](design/NATIVE_PLUGINS.md) has the details.
 
 ## iOS
 
@@ -466,13 +511,14 @@ function appears under a neighbour. On iOS SIGTERM flushes the output and exits.
   `email`, `url`, `search`, `none`), `enterkeyhint` (`enter`, `done`, `go`,
   `next`, `previous`, `search`, `send`), `autocapitalize`, `autocorrect`,
   `spellcheck` and `autocomplete` (`username`, `password`, `new-password`,
-  `one-time-code`, `email`, `tel`, `name`) pick the Android `inputType` and
+  `one-time-code`, `email`, `tel`, `name`, `cc-number`, `cc-exp`,
+  `cc-exp-month`, `cc-exp-year`, `cc-csc`, `postal-code`, `street-address`) pick the Android `inputType` and
   `imeOptions` and the iOS keyboard type, return key, capitalization,
   correction, secure entry and content type. `inputmode = none` shows no
   keyboard. Enter in a single line input runs the hint: `next` and `previous`
   move the focus, `done` closes the keyboard, anything else submits the form.
   A textarea keeps Enter for a new line. `autocomplete` sets the iOS content
-  type. On Android 8 and newer it also gives the focused input an Autofill
+  type (iOS gets none for the card expiry and security code values). On Android 8 and newer it also gives the focused input an Autofill
   hint (one input at a time); `password` and `new-password` are only offered
   on a `type = "password"` input with no `inputmode`. `one-time-code` lets the keyboard offer a
   code from an SMS where the phone supports it, with no permission. Android

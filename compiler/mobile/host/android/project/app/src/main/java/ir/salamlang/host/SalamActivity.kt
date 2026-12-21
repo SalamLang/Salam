@@ -237,8 +237,20 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        applyDensity()
         applyBars(isDark(newConfig))
         Host.nativeScheme(if (isDark(newConfig)) 1 else 0)
+    }
+
+    private fun applyDensity() {
+        val now = resources.displayMetrics.density
+        if (now == density) return
+        density = now
+        val holder = view.holder
+        if (holder.surface.isValid) {
+            val frame = holder.surfaceFrame
+            Host.nativeSurface(holder.surface, frame.width(), frame.height(), density)
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean =
@@ -247,8 +259,18 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
         (Host.gamepads && Gamepads.onMotion(event)) || super.dispatchGenericMotionEvent(event)
 
+    private fun systemKey(code: Int): Boolean =
+        code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN ||
+            code == KeyEvent.KEYCODE_VOLUME_MUTE
+
+    private fun keyMeta(event: KeyEvent): Int {
+        val mode = resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
+        return if (mode == Configuration.UI_MODE_TYPE_TELEVISION) event.metaState or 0x40000000 else event.metaState
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        Host.nativeKey(1, keyCode, event.metaState)
+        if (systemKey(keyCode)) return super.onKeyDown(keyCode, event)
+        Host.nativeKey(1, keyCode, keyMeta(event))
         val ch = event.unicodeChar
         if (ch > 0 && !event.isCtrlPressed) {
             Host.nativeText(String(Character.toChars(ch)))
@@ -257,7 +279,8 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
-        Host.nativeKey(0, keyCode, event.metaState)
+        if (systemKey(keyCode)) return super.onKeyUp(keyCode, event)
+        Host.nativeKey(0, keyCode, keyMeta(event))
         return true
     }
 
@@ -274,6 +297,7 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
         Host.permResult(requestCode)
         Files.permission(requestCode, grantResults)
         Speech.permission(requestCode, grantResults)
+        Sensors.permission(requestCode, grantResults)
     }
 
     override fun onPause() {

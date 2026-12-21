@@ -24,6 +24,9 @@ mut g_ocp_lam := HashMap {} as HashMap<i64, int>
 mut g_ocp_cand := Vector {} as Vector<int>
 mut g_ocp_fill := Vector {} as Vector<int>
 mut g_ocp_slot := Vector {} as Vector<int>
+mut g_ocp_rbody := Vector {} as Vector<int>
+mut g_ocp_rname := Vector {} as Vector<str>
+mut g_ocp_rlam := Vector {} as Vector<int>
 
 func ocp_join(x: int, y: int): int:
     if ocb_grows(x) and ocb_grows(y):
@@ -162,7 +165,7 @@ func ocp_value(s &: Sema, a &: at.Ast, c: IoCand, t: IoSite): int:
             ret 0
         end
     end
-    decl := ocb_local(a, body, name)
+    decl := ocb_local(a, body, name, false)
     lam := decl == 0 ? 0 : ow_strip_cast(a, at.At(a, decl).a)
     if lam == 0 or at.KindOf(a, lam) != at.AST_LAMBDA:
         ret 0
@@ -172,6 +175,61 @@ func ocp_value(s &: Sema, a &: at.Ast, c: IoCand, t: IoSite): int:
     seen := su_in_scope(a, pm, decl, arg)
     pm.Free()
     ret seen ? lam : 0
+end
+
+func ocp_keeps_value(s &: Sema, a &: at.Ast, body: int, name: str): bool:
+    if ocb_named(a, body, name):
+        ret false
+    end
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, name, refs)
+    mut ok := true
+    each r in refs:
+        p := su_parent(pm, r)
+        if p == 0 or at.KindOf(a, p) != at.AST_CALL:
+            ok = false
+            break
+        end
+        if at.At(a, p).a == r:
+            continue
+        end
+        d := su_call_decl(s, p)
+        if d == 0 or at.ChildCount(a, p) != at.ChildCount(a, d):
+            ok = false
+            break
+        end
+        repeat at.ChildCount(a, p) in i:
+            if at.Child(a, p, i) == r and at.At(a, at.Child(a, d, i)).is_ref:
+                ok = false
+            end
+        end
+    end
+    refs.Free()
+    pm.Free()
+    ret ok
+end
+
+func ocp_note(s &: Sema, a &: at.Ast, c: IoCand, lams: Vector<int>):
+    body := at.At(a, c.fnid).a
+    name := at.At(a, at.Child(a, c.fnid, c.slot - 1)).name
+    if lams.Len() == 0 or not ocp_keeps_value(s, a, body, name):
+        ret
+    end
+    each lam in lams:
+        g_ocp_rbody.Push(body)
+        g_ocp_rname.Push(name)
+        g_ocp_rlam.Push(lam)
+    end
+end
+
+func ocp_reaching(body: int, name: str, out &: Vector<int>):
+    repeat g_ocp_rbody.Len() in k:
+        if g_ocp_rbody.Get(k) == body and str.Equals(g_ocp_rname.Get(k), name):
+            out.Push(g_ocp_rlam.Get(k))
+        end
+    end
 end
 
 func ocp_cands(s &: Sema, a &: at.Ast, start: int, total: int, cands &: Vector<IoCand>):
@@ -198,6 +256,9 @@ func ocp_reset:
     g_ocp_cand.Clear()
     g_ocp_fill.Clear()
     g_ocp_slot.Clear()
+    g_ocp_rbody.Clear()
+    g_ocp_rname.Clear()
+    g_ocp_rlam.Clear()
     if g_ocp_inner.Size() == 0:
         ret
     end
@@ -237,18 +298,22 @@ func ocp_run(s &: Sema, a &: at.Ast, start: int, total: int):
     repeat cands.Len() in ci:
         c := cands.Get(ci)
         mut calls := Vector {} as Vector<int>
-        mut ok := c.ok and c.sites > 0 and ocp_called_only(s, a, c, calls)
+        mut known_sites := c.ok and c.sites > 0
+        called := known_sites and ocp_called_only(s, a, c, calls)
         mut lams := Vector {} as Vector<int>
         mut at_call := Vector {} as Vector<int>
         each t in sites:
-            if ok and t.cand == ci:
+            if known_sites and t.cand == ci:
                 lam := ocp_value(s, a, c, t)
-                ok = lam != 0
+                known_sites = lam != 0
                 lams.Push(lam)
                 at_call.Push(t.call)
             end
         end
-        if ok:
+        if known_sites and not called:
+            ocp_note(s, a, c, lams)
+        end
+        if known_sites and called:
             each inner in calls:
                 g_ocp_inner.Put(inner, ci)
             end

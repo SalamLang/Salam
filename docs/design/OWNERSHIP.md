@@ -222,9 +222,10 @@ Then
   `run` does not keep it, is E258 like growth of any other temporary that
   shares storage.
 
-A callback in a struct field is followed when the struct is a local without
-`mut`, built from a literal that gives the field a lambda, and is only used to
-read fields and to call them. Containers that such a lambda captures are not
+A callback in a struct field is followed when the struct is a local built from
+a literal that gives the field a lambda, and is only used to read fields, to
+call them and, for a `mut` struct, to assign other fields. Assigning the struct
+again or assigning the callback field ends this. Containers that such a lambda captures are not
 followed in either case.
 
 Growth is also followed when the lambda is known at the call but the function is
@@ -233,15 +234,22 @@ not one of those above, for a row bound to a name (`row := grid.Get(0)`, then
 the function, or a function it hands the callback and the row on to (four calls
 deep at most), passes the row to that callback. The function may be public,
 generic, `throw` or a method here, because only the lambda of this call is
-used. This only reports growth; it never turns a kept argument into a read.
+used. This only reports growth; it never turns a kept argument into a read. A
+temporary such as `grid.Get(0)` passed this way is E258 too, when every
+callback it reaches only reads and grows the row.
+
+The lambda of the handing call may also be a parameter of the calling function,
+as in `apply(f, row)` where `f` was passed in. That function must be private,
+not generic, not a method and not `throw`, only called directly, every call must
+pass a lambda or a name bound once to one for `f`, and `f` may only be called or
+passed by value to a declared function. The growth is reported when every one of
+those lambdas grows the row.
 
 Not covered: growth through any other function value (a parameter or a field
-outside these cases, a `mut` or reassigned variable, a lambda that reaches the
-call that hands it on as a parameter of the calling function) is not
+outside these cases, a `mut` or reassigned variable, a lambda handed on through
+two or more callers' parameters) is not
 summarized, because the callee is not known, so passing a row to one is treated
-as a read. So is a temporary such as `grid.Get(0)` passed to a function that
-only hands the callback on, or to a public, generic, `throw` or method
-function.
+as a read.
 
 E176 covers user code only (not `std/`). `input`, `trim`, `upper`, `lower`,
 `repeat`, `substr` and `concat` count as returning a new string, so

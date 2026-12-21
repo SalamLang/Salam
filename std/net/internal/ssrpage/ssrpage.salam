@@ -25,6 +25,7 @@ import filepath
 import os
 import io
 import env
+import crypto
 import time
 import conv
 import net.router
@@ -781,6 +782,36 @@ func _pg_functions_dir(): str:
     ret "dist/public"
 end
 
+func _pg_preload(sb &: str.StringBuilder, lead: str, kind: str):
+    from := _pg_shell.Find(lead)
+    if from < 0: ret end
+    start := from + lead.Len()
+    stop := str.IndexFrom(_pg_shell, "\"", start)
+    if stop <= start: ret end
+    url := _pg_shell.Substr(start, stop - start)
+    str.BufAppend(sb, "<link rel=\"preload\" href=\"")
+    str.BufAppend(sb, url)
+    str.BufAppend(sb, "\" as=\"")
+    str.BufAppend(sb, kind)
+    str.BufAppend(sb, "\">")
+    mem.Free(url as void*)
+end
+
+func _pg_stream_setup():
+    file := filepath.Join(_pg_public_dir(), "_stream")
+    if ssr._LoadStream(file):
+        mut sb := str.NewBuilder()
+        str.BufAppend(sb, "<!doctype html><meta charset=\"utf-8\">")
+        _pg_preload(sb, "<link rel=\"stylesheet\" href=\"", "style")
+        _pg_preload(sb, "<script src=\"", "script")
+        head := str.BufStr(sb)
+        str.BufFree(sb)
+        ssr._SetStreamHead(head)
+        mem.Free(head as void*)
+    end
+    mem.Free(file as void*)
+end
+
 func _pg_run(render: i64):
     ssr.SetRender(render)
     mut r := router.NewRouter()
@@ -795,6 +826,7 @@ func _pg_run(render: i64):
     cache_file := filepath.Join(_pg_public_dir(), "_cache")
     ssr.LoadCache(cache_file)
     mem.Free(cache_file as void*)
+    _pg_stream_setup()
     mut host := env.Get("HOST")
     if host.Len() == 0: host = "127.0.0.1" end
     port_text := env.Get("PORT")
@@ -813,6 +845,7 @@ func _pg_run(render: i64):
         if workers > 64: workers = 64 end
     end
     ssr.PrimeSecret()
+    if workers > 1: _pg_share_purges() end
     port := http.RunBackgroundWorkers(s, workers)
     if port <= 0:
         io.EPrintln("salam server: cannot listen on " + host + ":" + str.FromInt(want as i64))
@@ -825,6 +858,20 @@ func _pg_run(render: i64):
     until true:
         time.Sleep(60000)
     end
+end
+
+func _pg_share_purges():
+    if env.Has("SALAM_SSR_PURGE_LOG"): ret end
+    dir := os.TempDir()
+    rnd := crypto.RandomHex(8)
+    path := filepath.Join(dir, "salam-purge-" + rnd)
+    fs.WriteText(path, "")
+    if fs.Chmod(path, 384) == 0:
+        _ := env.Set("SALAM_SSR_PURGE_LOG", path)
+    end
+    mem.Free(rnd as void*)
+    mem.Free(path as void*)
+    mem.Free(dir as void*)
 end
 
 func _pg_ns_load(dir: str):

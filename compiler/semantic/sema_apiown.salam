@@ -24,34 +24,6 @@ func ao_container(a &: at.Ast, e: int): bool:
     ret e != 0 and ow_is_container(at.At(a, e).type_str)
 end
 
-func ao_struct_ok(s &: Sema, a &: at.Ast, t: int): bool:
-    if t < 0:
-        ret false
-    end
-    u := type_undistinct(s, t)
-    if ty_at(s, u).kind != TY_STRUCT:
-        ret false
-    end
-    sym := ty_at(s, u).decl
-    if sym == 0 or sym_at(s, sym).members == 0:
-        ret false
-    end
-    mems := scope_at(s, sym_at(s, sym).members).symbols
-    mut lists := 0
-    repeat mems.Len() in i:
-        fv := sym_at(s, mems.Get(i))
-        if fv.kind != SYM_FIELD or not ow_is_container(type_to_string(s, fv.ty)):
-            continue
-        end
-        lists++
-        dflt := fv.decl == 0 ? 0 : at.At(a, fv.decl).a
-        if dflt != 0 and not sf_empty_lit(a, dflt):
-            ret false
-        end
-    end
-    ret lists > 0
-end
-
 func ao_has_lists(s &: Sema, t: int): bool:
     if ty_at(s, t).kind != TY_STRUCT:
         ret false
@@ -68,6 +40,33 @@ func ao_has_lists(s &: Sema, t: int): bool:
         end
     end
     ret false
+end
+
+func ao_defaults_ok(s &: Sema, a &: at.Ast, t: int): bool:
+    sym := ty_at(s, t).decl
+    if sym == 0 or sym_at(s, sym).members == 0:
+        ret false
+    end
+    mems := scope_at(s, sym_at(s, sym).members).symbols
+    repeat mems.Len() in i:
+        fv := sym_at(s, mems.Get(i))
+        if fv.kind != SYM_FIELD or not ow_is_container(type_to_string(s, fv.ty)):
+            continue
+        end
+        dflt := fv.decl == 0 ? 0 : at.At(a, fv.decl).a
+        if dflt != 0 and not sf_empty_lit(a, dflt):
+            ret false
+        end
+    end
+    ret true
+end
+
+func ao_struct_ok(s &: Sema, a &: at.Ast, t: int): bool:
+    if t < 0:
+        ret false
+    end
+    u := type_undistinct(s, t)
+    ret ao_has_lists(s, u) and ao_defaults_ok(s, a, u)
 end
 
 func ao_cf_callee(s &: Sema, a &: at.Ast, call: int): bool:
@@ -95,10 +94,52 @@ func ao_in_ret(a &: at.Ast, pm &: HashMap<int, int>, e: int): bool:
     ret false
 end
 
+func ao_stmt_index(a &: at.Ast, body: int, stmt: int): int:
+    repeat at.ChildCount(a, body) in i:
+        if at.Child(a, body, i) == stmt:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func ao_bound_at(a &: at.Ast, pm &: HashMap<int, int>, body: int, lit: int): int:
+    mut cur := lit
+    until cur != 0 and at.KindOf(a, su_parent(pm, cur)) == at.AST_CAST:
+        cur = su_parent(pm, cur)
+    end
+    d := su_parent(pm, cur)
+    if d == 0 or at.KindOf(a, d) != at.AST_VAR_DECL or at.At(a, d).a != cur or
+        su_parent(pm, d) != body:
+        ret -1
+    end
+    ret ao_stmt_index(a, body, d)
+end
+
+func ao_runs_before(a &: at.Ast, pm &: HashMap<int, int>, body: int, r: int, limit: int): bool:
+    mut cur := r
+    until cur != 0 and su_parent(pm, cur) != body:
+        if at.KindOf(a, cur) == at.AST_DEFER:
+            ret false
+        end
+        cur = su_parent(pm, cur)
+    end
+    if cur == 0 or at.KindOf(a, cur) == at.AST_DEFER:
+        ret false
+    end
+    i := ao_stmt_index(a, body, cur)
+    ret i >= 0 and i < limit
+end
+
 func ao_lit_local(
     s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str, lit: int, depth: int
 ): bool:
-    if depth > 8 or str.Len(name) == 0 or not ao_in_ret(a, pm, lit):
+    if depth > 8 or str.Len(name) == 0:
+        ret false
+    end
+    returned := ao_in_ret(a, pm, lit)
+    bound := returned ? -1 : ao_bound_at(a, pm, body, lit)
+    if not returned and bound < 0:
         ret false
     end
     mut decls := Vector {} as Vector<int>
@@ -124,6 +165,10 @@ func ao_lit_local(
             su_parent(pm, up) == lit:
             handed++
             continue
+        end
+        if not returned and not ao_runs_before(a, pm, body, r, bound):
+            ok = false
+            break
         end
         mut c := su_classify(s, a, pm, r)
         if c == SU_GROW and sf_cont_kind(at.At(a, r).type_str) != 0:
@@ -190,6 +235,30 @@ func ao_assign_ok(
     ret at.At(a, p).op == tok.TK_ASSIGN and su_fresh_expr(s, a, pm, body, at.At(a, p).b, depth + 1)
 end
 
+func ao_method_on(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    m := su_parent(pm, r)
+    if m == 0 or at.KindOf(a, m) != at.AST_MEMBER or at.At(a, m).a != r:
+        ret false
+    end
+    call := su_parent(pm, m)
+    ret call != 0 and at.KindOf(a, call) == at.AST_CALL and at.At(a, call).a == m
+end
+
+func ao_field_or_ret(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
+    mut cur := r
+    until cur != 0 and at.KindOf(a, su_parent(pm, cur)) == at.AST_CAST:
+        cur = su_parent(pm, cur)
+    end
+    up := su_parent(pm, cur)
+    if up != 0 and at.KindOf(a, up) == at.AST_MEMBER and at.At(a, up).a == cur:
+        ret true
+    end
+    if up != 0 and at.KindOf(a, up) == at.AST_RETURN:
+        ret true
+    end
+    ret su_payload_dir(a, pm, r) or su_ok_payload(a, pm, r)
+end
+
 func ao_cf_local(
     s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str, depth: int
 ): bool:
@@ -214,11 +283,19 @@ func ao_cf_local(
             ok = false
             break
         end
+        if ao_method_on(a, pm, r):
+            ok = false
+            break
+        end
         mut c := su_classify(s, a, pm, r)
         if c == SU_KEEP and (su_payload_dir(a, pm, r) or su_ok_payload(a, pm, r)):
             c = SU_RET
         end
         if c != SU_READ and c != SU_GROW and c != SU_RET:
+            ok = false
+            break
+        end
+        if not ao_field_or_ret(a, pm, r):
             ok = false
             break
         end
@@ -339,11 +416,71 @@ func ao_owned_lists(
     ret true
 end
 
-func ao_nested_lit(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int): bool:
-    lit := e == 0 ? 0 : ow_strip_cast(a, e)
-    if lit == 0 or at.KindOf(a, lit) != at.AST_STRUCT_LIT:
+func ao_deep_lists(s &: Sema, t: int, depth: int): bool:
+    if ao_has_lists(s, t):
+        ret true
+    end
+    if depth > 3 or ty_at(s, t).kind != TY_STRUCT:
         ret false
     end
+    sym := ty_at(s, t).decl
+    if sym == 0 or sym_at(s, sym).members == 0:
+        ret false
+    end
+    mems := scope_at(s, sym_at(s, sym).members).symbols
+    repeat mems.Len() in i:
+        fv := sym_at(s, mems.Get(i))
+        if fv.kind != SYM_FIELD:
+            continue
+        end
+        ft := type_undistinct(s, fv.ty)
+        if ft >= 0 and ao_deep_lists(s, ft, depth + 1):
+            ret true
+        end
+    end
+    ret false
+end
+
+func ao_sole_lit(a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int): int:
+    if e == 0:
+        ret 0
+    end
+    v := ow_strip_cast(a, e)
+    if at.KindOf(a, v) == at.AST_STRUCT_LIT:
+        ret v
+    end
+    if at.KindOf(a, v) != at.AST_IDENTIFIER:
+        ret 0
+    end
+    mut decls := Vector {} as Vector<int>
+    su_decls_named(a, body, at.At(a, v).name, decls)
+    found := decls.Len()
+    decl := found > 0 ? decls.Get(found - 1) : 0
+    decls.Free()
+    if found != 1 or su_parent(pm, decl) != body or not su_in_scope(a, pm, decl, v):
+        ret 0
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, at.At(a, v).name, refs)
+    used := refs.Len()
+    refs.Free()
+    if used != 1 or su_in_lambda(a, pm, v) or at.At(a, decl).a == 0:
+        ret 0
+    end
+    lit := ow_strip_cast(a, at.At(a, decl).a)
+    ret at.KindOf(a, lit) == at.AST_STRUCT_LIT ? lit : 0
+end
+
+func ao_deep_lit(
+    s &: Sema,
+    a &: at.Ast,
+    pm &: HashMap<int, int>,
+    body: int,
+    lit: int,
+    taken &: Vector<str>,
+    inner &: Vector<int>,
+    depth: int
+): bool:
     u := type_undistinct(s, at.At(a, lit).sema_type)
     if u < 0 or ty_at(s, u).kind != TY_STRUCT:
         ret false
@@ -352,30 +489,43 @@ func ao_nested_lit(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e
     if sym == 0 or sym_at(s, sym).members == 0:
         ret false
     end
+    if not ao_owned_lists(s, a, pm, body, lit, taken):
+        ret false
+    end
     mems := scope_at(s, sym_at(s, sym).members).symbols
-    mut taken := Vector {} as Vector<str>
-    mut ok := ao_owned_lists(s, a, pm, body, lit, taken)
-    mut nested := 0
     repeat mems.Len() in i:
         fv := sym_at(s, mems.Get(i))
         if fv.kind != SYM_FIELD:
             continue
         end
         t := type_undistinct(s, fv.ty)
-        if t < 0 or not ao_has_lists(s, t):
+        if t < 0 or not ao_deep_lists(s, t, depth + 1):
             continue
         end
-        v := ao_field(a, lit, fv.name)
-        inner := v == 0 ? 0 : ow_strip_cast(a, v)
-        if inner == 0 or at.KindOf(a, inner) != at.AST_STRUCT_LIT or not ao_struct_ok(s, a, t):
-            ok = false
-            break
+        child := ao_sole_lit(a, pm, body, ao_field(a, lit, fv.name))
+        if depth >= 3 or child == 0 or not ao_defaults_ok(s, a, t):
+            ret false
         end
-        nested++
-        ok = ok and ao_owned_lists(s, a, pm, body, inner, taken)
+        inner.Push(child)
+        if not ao_deep_lit(s, a, pm, body, child, taken, inner, depth + 1):
+            ret false
+        end
     end
+    ret true
+end
+
+func ao_nested_lit(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int): bool:
+    lit := ao_sole_lit(a, pm, body, e)
+    if lit == 0:
+        ret false
+    end
+    mut taken := Vector {} as Vector<str>
+    mut inner := Vector {} as Vector<int>
+    mut ok := ao_deep_lit(s, a, pm, body, lit, taken, inner, 0)
+    ok = ok and inner.Len() > 0
+    inner.Free()
     taken.Free()
-    ret ok and nested > 0
+    ret ok
 end
 
 func ao_nested_fn(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: int): bool:

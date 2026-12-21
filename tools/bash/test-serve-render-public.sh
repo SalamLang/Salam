@@ -1,6 +1,7 @@
 #!/bin/sh
 # Starts 'salam serve --render', changes files in public/ and checks that they are
-# copied into the running build without a rebuild, and that a source change still rebuilds.
+# copied into the running build without a rebuild, that a source change still rebuilds and
+# that the server build of the dev loop keeps the std objects in the package cache.
 
 set -u
 
@@ -18,6 +19,8 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 export SALAM_STD="$root/std"
+export SALAM_CACHE="$work/cache"
+unset SALAM_PKG_CACHE
 
 cp -R "$root/tests/$lang/ssr/site" "$work/site"
 mkdir "$work/site/public"
@@ -74,3 +77,8 @@ until grep -q "rebuilt" "$work/serve.log"; do
 done
 if grep -q "rebuilt" "$work/serve.log"; then echo "source change: rebuilt"; else echo "source change: not rebuilt"; fi
 waitfor fresh more/new.txt && echo "after rebuild: fresh" || echo "after rebuild: failed"
+if [ "$(uname -sm)" != "Linux x86_64" ] || ls "$work"/cache/salam/pkgcache/??/*.o >/dev/null 2>&1; then
+    echo "library objects: cached"
+else
+    echo "library objects: not cached"
+fi

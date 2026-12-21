@@ -1,0 +1,281 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package attest
+
+import crypto
+import tls
+
+const _KEY_OID := "1.3.6.1.4.1.11129.2.1.17"
+const _TAG_ROOT_OF_TRUST := 704
+const _TAG_ORIGIN := 702
+const _TAG_PATCH_LEVEL := 706
+const _TAG_APPLICATION_ID := 709
+const _TAG_ALGORITHM := 2
+const _TAG_KEY_SIZE := 3
+
+@en "AndroidPolicy"
+@fa "سیاست اندروید"
+pub struct AndroidPolicy:
+    @en "challenge"
+    @fa "چالش"
+    pub challenge: str = ""
+    @en "min_level"
+    @fa "کمترین سطح"
+    pub min_level: int = 1
+    @en "package_name"
+    @fa "نام پکیج"
+    pub package_name: str = ""
+    @en "signing_digests"
+    @fa "چکیده‌های امضا"
+    pub signing_digests: Vector<str> = Vector {}
+    @en "public_key_sha256"
+    @fa "چکیده کلید عمومی"
+    pub public_key_sha256: str = ""
+    @en "require_verified_boot"
+    @fa "الزام راه اندازی تایید شده"
+    pub require_verified_boot: bool = false
+    @en "unix_seconds"
+    @fa "ثانیه یونیکس"
+    pub unix_seconds: i64 = 0
+end
+
+@en "AndroidKey"
+@fa "کلید اندروید"
+pub struct AndroidKey:
+    @en "attestation_version"
+    @fa "نسخه گواهی"
+    pub attestation_version: int = 0
+    @en "attestation_level"
+    @fa "سطح گواهی"
+    pub attestation_level: int = 0
+    @en "key_level"
+    @fa "سطح کلید"
+    pub key_level: int = 0
+    @en "boot_state"
+    @fa "وضعیت راه اندازی"
+    pub boot_state: int = -1
+    @en "device_locked"
+    @fa "دستگاه قفل است"
+    pub device_locked: bool = false
+    @en "origin"
+    @fa "خاستگاه"
+    pub origin: int = -1
+    @en "os_patch_level"
+    @fa "سطح وصله"
+    pub os_patch_level: int = 0
+    @en "package_names"
+    @fa "نام پکیج ها"
+    pub package_names: Vector<str> = Vector {}
+    @en "signing_digests"
+    @fa "چکیده‌های امضا"
+    pub signing_digests: Vector<str> = Vector {}
+    @en "public_key_sha256"
+    @fa "چکیده کلید عمومی"
+    pub public_key_sha256: str = ""
+end
+
+struct Description:
+    pub version: int = 0
+    pub level: int = 0
+    pub key_version: int = 0
+    pub key_level: int = 0
+    pub challenge: Tlv = Tlv {}
+    pub software: Tlv = Tlv {}
+    pub hardware: Tlv = Tlv {}
+end
+
+func _description(d: Vector<u8>): Description throw:
+    top := _tlv(d, 0, d.Len())
+    if not _is_seq(top) or top.next != d.Len():
+        throw _malformed("the key attestation extension")
+    end
+    mut out := Description {}
+    f1 := _inside(d, top)
+    f2 := _after(d, top, f1)
+    f3 := _after(d, top, f2)
+    f4 := _after(d, top, f3)
+    f5 := _after(d, top, f4)
+    f6 := _after(d, top, f5)
+    f7 := _after(d, top, f6)
+    f8 := _after(d, top, f7)
+    shape := _is(f1, 0, 2) and _is(f2, 0, 10) and _is(f3, 0, 2) and _is(f4, 0, 10)
+    if not shape or not _is(f5, 0, 4) or not _is(f6, 0, 4) or not _is_seq(f7) or not _is_seq(f8):
+        throw _malformed("the key attestation extension")
+    end
+    out.version = _int_of(d, f1) as int
+    out.level = _int_of(d, f2) as int
+    out.key_version = _int_of(d, f3) as int
+    out.key_level = _int_of(d, f4) as int
+    out.challenge = f5
+    out.software = f7
+    out.hardware = f8
+    if out.version < 0 or out.level < 0 or out.level > 2 or out.key_level < 0 or out.key_level > 2:
+        throw _malformed("the key attestation extension")
+    end
+    ret out
+end
+
+func _application_id(d: Vector<u8>, desc: Description, out &: AndroidKey): bool:
+    mut id := _tagged(d, desc.software, _TAG_APPLICATION_ID)
+    if not id.ok:
+        id = _tagged(d, desc.hardware, _TAG_APPLICATION_ID)
+    end
+    if not id.ok:
+        ret false
+    end
+    if not _is(id, 0, 4):
+        ret false
+    end
+    top := _inside(d, id)
+    packages := _inside(d, top)
+    digests := _after(d, top, packages)
+    if not _is_seq(top) or not _is(packages, 0, 17) or not _is(digests, 0, 17):
+        ret false
+    end
+    mut info := _inside(d, packages)
+    until info.ok:
+        name := _inside(d, info)
+        if not _is_seq(info) or not _is(name, 0, 4):
+            ret false
+        end
+        out.package_names.Push(_text(d, name))
+        info = _after(d, packages, info)
+    end
+    mut digest := _inside(d, digests)
+    until digest.ok:
+        if not _is(digest, 0, 4) or digest.n != 32:
+            ret false
+        end
+        out.signing_digests.Push(_hex(d, digest.at, 32))
+        digest = _after(d, digests, digest)
+    end
+    ret true
+end
+
+func _listed(items: Vector<str>, text: str): bool:
+    each one in items:
+        if _same_text(one, text):
+            ret true
+        end
+    end
+    ret false
+end
+
+func _root_of_trust(d: Vector<u8>, desc: Description, out &: AndroidKey): bool:
+    root := _tagged(d, desc.hardware, _TAG_ROOT_OF_TRUST)
+    if not _is_seq(root):
+        ret false
+    end
+    key := _inside(d, root)
+    locked := _after(d, root, key)
+    state := _after(d, root, locked)
+    if not _is(key, 0, 4) or not _is(locked, 0, 1) or locked.n != 1 or not _is(state, 0, 10):
+        ret false
+    end
+    out.device_locked = d.Get(locked.at) != (0 as u8)
+    out.boot_state = _int_of(d, state) as int
+    ret out.boot_state >= 0 and out.boot_state <= 3
+end
+
+func _check_android(
+    d: Vector<u8>, desc: Description, want: Vector<u8>, policy: AndroidPolicy, spki_hash: str
+): AndroidKey throw:
+    if desc.challenge.n != want.Len() or not _same_bytes(d, desc.challenge.at, want, 0, want.Len()):
+        throw _refuse("challenge", "the attestation was made for another challenge")
+    end
+    if desc.level < policy.min_level or desc.key_level < policy.min_level:
+        throw _refuse("level", "the key is not protected at the level this server asks for")
+    end
+    mut out := AndroidKey {
+        attestation_version = desc.version,
+        attestation_level = desc.level,
+        key_level = desc.key_level,
+        public_key_sha256 = spki_hash
+    }
+    if policy.public_key_sha256 != "" and not _same_text(policy.public_key_sha256, spki_hash):
+        throw _refuse("key", "the attested key is not the key this server expects")
+    end
+    has_root := _root_of_trust(d, desc, out)
+    if policy.require_verified_boot and
+        (not has_root or out.boot_state != 0 or not out.device_locked):
+        throw _refuse("boot", "the device did not start a locked, verified system")
+    end
+    origin := _tagged(d, desc.hardware, _TAG_ORIGIN)
+    if origin.ok:
+        out.origin = _int_of(d, origin) as int
+        if out.origin != 0:
+            throw _refuse("origin", "the key was not generated inside the secure hardware")
+        end
+    end
+    patch := _tagged(d, desc.hardware, _TAG_PATCH_LEVEL)
+    if patch.ok:
+        out.os_patch_level = _int_of(d, patch) as int
+    end
+    known := _application_id(d, desc, out)
+    if policy.package_name != "" and (not known or not _listed(
+        out.package_names, policy.package_name
+    )):
+        throw _refuse("package", "the key belongs to another app")
+    end
+    if policy.signing_digests.Len() > 0:
+        if not known or out.signing_digests.Len() == 0:
+            throw _refuse("signer", "the attestation does not say who signed the app")
+        end
+        each digest in out.signing_digests:
+            if not _listed(policy.signing_digests, digest):
+                throw _refuse(
+                    "signer", "the app is signed by a certificate this server does not know"
+                )
+            end
+        end
+    end
+    ret out
+end
+
+@en "VerifyAndroidKey"
+@fa "تایید کلید اندروید"
+pub func VerifyAndroidKey(chain_pem: str, roots_pem: str, policy: AndroidPolicy): AndroidKey throw:
+    if policy.challenge == "":
+        throw _misused("AndroidPolicy needs the challenge this server sent")
+    end
+    if policy.min_level < 0 or policy.min_level > 2:
+        throw _misused("min_level is 0 (software), 1 (trusted environment) or 2 (StrongBox)")
+    end
+    mut want := try _decode(policy.challenge, "the challenge")
+    defer want.Free()
+    leaf := _first_cert(chain_pem)
+    if leaf == "":
+        throw _malformed("the certificate chain")
+    end
+    verdict := tls.VerifyChainPEM(chain_pem, roots_pem, policy.unix_seconds)
+    if verdict != 0:
+        throw _refuse("chain", "the certificate chain is not trusted: " + tls.VerifyError(verdict))
+    end
+    mut cert := try _cert_der(leaf)
+    defer cert.Free()
+    spki := _spki(cert)
+    if not spki.ok:
+        throw _malformed("the leaf certificate")
+    end
+    mut key_hash := _sha256(cert, spki.from, spki.next - spki.from)
+    defer key_hash.Free()
+    extension := tls.CertExtensionPEM(leaf, _KEY_OID)
+    if extension == "":
+        throw _refuse("extension", "the leaf certificate has no key attestation record")
+    end
+    mut d := try _decode(extension, "the key attestation record")
+    defer d.Free()
+    desc := try _description(d)
+    ret try _check_android(d, desc, want, policy, _hex(key_hash, 0, 32))
+end

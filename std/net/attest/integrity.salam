@@ -1,0 +1,382 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package attest
+
+import conv
+import crypto
+import encoding
+import encoding.json
+import encoding.value
+import str
+import time
+import tls
+
+const _WRAP_BLOCKS := 4
+const _TOKEN_MAX := 65536
+
+@en "IntegrityPolicy"
+@fa "سیاست جامعیت"
+pub struct IntegrityPolicy:
+    @en "package_name"
+    @fa "نام پکیج"
+    pub package_name: str = ""
+    @en "nonce"
+    @fa "نانس"
+    pub nonce: str = ""
+    @en "request_hash"
+    @fa "چکیده درخواست"
+    pub request_hash: str = ""
+    @en "max_age_seconds"
+    @fa "بیشینه عمر ثانیه"
+    pub max_age_seconds: int = 300
+    @en "certificate_digests"
+    @fa "چکیده‌های گواهی"
+    pub certificate_digests: Vector<str> = Vector {}
+    @en "device_verdict"
+    @fa "رای دستگاه"
+    pub device_verdict: str = "MEETS_DEVICE_INTEGRITY"
+    @en "require_recognized_app"
+    @fa "الزام برنامه شناخته شده"
+    pub require_recognized_app: bool = true
+    @en "require_licensed"
+    @fa "الزام مجوز"
+    pub require_licensed: bool = false
+    @en "unix_seconds"
+    @fa "ثانیه یونیکس"
+    pub unix_seconds: i64 = 0
+end
+
+@en "IntegrityVerdict"
+@fa "رای جامعیت"
+pub struct IntegrityVerdict:
+    @en "package_name"
+    @fa "نام پکیج"
+    pub package_name: str = ""
+    @en "timestamp_ms"
+    @fa "زمان هزارم ثانیه"
+    pub timestamp_ms: i64 = 0
+    @en "app_verdict"
+    @fa "رای برنامه"
+    pub app_verdict: str = ""
+    @en "device_verdicts"
+    @fa "رای های دستگاه"
+    pub device_verdicts: Vector<str> = Vector {}
+    @en "certificate_digests"
+    @fa "چکیده‌های گواهی"
+    pub certificate_digests: Vector<str> = Vector {}
+    @en "licensing_verdict"
+    @fa "رای مجوز"
+    pub licensing_verdict: str = ""
+end
+
+func _unwrap(kek: Vector<u8>, wrapped: Vector<u8>): Vector<u8> throw:
+    if wrapped.Len() != (_WRAP_BLOCKS + 1) * 8 or kek.Len() != 32:
+        throw _malformed("the wrapped key")
+    end
+    mut a := _room(8)
+    defer a.Free()
+    mut r := _room(_WRAP_BLOCKS * 8)
+    defer r.Free()
+    repeat 8 in i:
+        a.Set(i, wrapped.Get(i))
+    end
+    repeat _WRAP_BLOCKS * 8 in i:
+        r.Set(i, wrapped.Get(8 + i))
+    end
+    mut block := _room(16)
+    defer block.Free()
+    mut plain := _room(16)
+    defer plain.Free()
+    mut j := 5
+    until j >= 0:
+        mut i := _WRAP_BLOCKS
+        until i >= 1:
+            t := _WRAP_BLOCKS * j + i
+            repeat 8 in k:
+                mask := k >= 4 ? (t >> (8 * (7 - k))) & 255 : 0
+                block.Set(k, ((a.Get(k) as int) ^ mask) as u8)
+            end
+            repeat 8 in k:
+                block.Set(8 + k, r.Get((i - 1) * 8 + k))
+            end
+            if not tls.AesEcbBlock(
+                kek.data as void*, 32, block.data as void*, plain.data as void*, true
+            ):
+                throw _malformed("the key")
+            end
+            repeat 8 in k:
+                a.Set(k, plain.Get(k))
+                r.Set((i - 1) * 8 + k, plain.Get(8 + k))
+            end
+            i--
+        end
+        j--
+    end
+    mut different := 0
+    repeat 8 in k:
+        different |= (a.Get(k) as int) ^ 166
+    end
+    if different != 0:
+        throw _refuse("key", "the decryption key does not open this token")
+    end
+    mut out := _room(_WRAP_BLOCKS * 8)
+    repeat _WRAP_BLOCKS * 8 in i:
+        out.Set(i, r.Get(i))
+    end
+    ret out
+end
+
+func _dots(token: str): Vector<int>:
+    mut at := Vector {} as Vector<int>
+    mut from := 0
+    until from >= 0:
+        found := str.IndexFrom(token, ".", from)
+        if found < 0:
+            break
+        end
+        at.Push(found)
+        from = found + 1
+    end
+    ret at
+end
+
+func _field(doc: value.Value, key: str): str:
+    if not value.IsObject(doc):
+        ret ""
+    end
+    mut ok := false
+    item := value.ObjectGetOk(doc, key, ok)
+    if ok and value.IsString(item):
+        ret value.AsString(item)
+    end
+    ret ""
+end
+
+func _header_is(part: str, alg: str, enc: str): bool:
+    mut raw := try _decode(part, "the header") catch _room(0)
+    if raw.Len() == 0:
+        ret false
+    end
+    text := _text_of(raw, 0, raw.Len())
+    raw.Free()
+    doc := try json.Decode(text) catch value.ValueNull()
+    ret _field(doc, "alg") == alg and _field(doc, "enc") == enc
+end
+
+func _piece(token: str, dots: Vector<int>, index: int): str:
+    from := index == 0 ? 0 : dots.Get(index - 1) + 1
+    stop := index == dots.Len() ? token.Len() : dots.Get(index)
+    ret token.Substr(from, stop - from)
+end
+
+func _open(token: str, key: Vector<u8>): str throw:
+    dots := _dots(token)
+    defer dots.Free()
+    if dots.Len() != 4 or not _header_is(_piece(token, dots, 0), "A256KW", "A256GCM"):
+        throw _malformed("the token")
+    end
+    mut wrapped := try _decode(_piece(token, dots, 1), "the token")
+    defer wrapped.Free()
+    mut iv := try _decode(_piece(token, dots, 2), "the token")
+    defer iv.Free()
+    mut body := try _decode(_piece(token, dots, 3), "the token")
+    defer body.Free()
+    mut tag := try _decode(_piece(token, dots, 4), "the token")
+    defer tag.Free()
+    if iv.Len() != 12 or tag.Len() != 16:
+        throw _malformed("the token")
+    end
+    mut cek := try _unwrap(key, wrapped)
+    defer cek.Free()
+    mut sealed := _room(body.Len() + 16)
+    defer sealed.Free()
+    repeat body.Len() in i:
+        sealed.Set(i, body.Get(i))
+    end
+    repeat 16 in i:
+        sealed.Set(body.Len() + i, tag.Get(i))
+    end
+    mut plain := _room(body.Len() + 1)
+    defer plain.Free()
+    header := _piece(token, dots, 0)
+    if not tls.AesGcmOpenRaw(
+        cek.data as void*,
+        32,
+        iv.data as void*,
+        header as void*,
+        header.Len(),
+        sealed.data as void*,
+        sealed.Len(),
+        plain.data as void*
+    ):
+        throw _refuse("token", "the token was not made for this key, or it was changed")
+    end
+    ret _text_of(plain, 0, body.Len())
+end
+
+func _signed_payload(jws: str, verification_key: str): str throw:
+    dots := _dots(jws)
+    defer dots.Free()
+    if dots.Len() != 2 or not _header_is(_piece(jws, dots, 0), "ES256", ""):
+        throw _malformed("the signed token")
+    end
+    mut key := try _decode(verification_key, "the verification key")
+    defer key.Free()
+    top := _tlv(key, 0, key.Len())
+    point := _is_seq(top) and top.next == key.Len() ? _p256_point(key, top) : -1
+    if point < 0:
+        throw _malformed("the verification key")
+    end
+    mut sig := try _decode(_piece(jws, dots, 2), "the signature")
+    defer sig.Free()
+    if sig.Len() != 64:
+        throw _malformed("the signature")
+    end
+    signed := jws.Substr(0, dots.Get(1))
+    mut digest := _room(32)
+    defer digest.Free()
+    crypto.Sha256Bytes(signed as void*, signed.Len(), digest.data as void*)
+    ok := tls.P256Verify(
+        encoding.Base64EncodeBytes(_place(key, point), 65),
+        encoding.Base64EncodeBytes(digest.data as void*, 32),
+        encoding.Base64EncodeBytes(sig.data as void*, 64)
+    )
+    if not ok:
+        throw _refuse("signature", "the verdict is not signed by the verification key")
+    end
+    mut payload := try _decode(_piece(jws, dots, 1), "the verdict")
+    defer payload.Free()
+    ret _text_of(payload, 0, payload.Len())
+end
+
+func _object(doc: value.Value, key: str): value.Value:
+    if not value.IsObject(doc):
+        ret value.ValueNull()
+    end
+    mut ok := false
+    item := value.ObjectGetOk(doc, key, ok)
+    ret ok ? item : value.ValueNull()
+end
+
+func _strings(doc: value.Value, key: str): Vector<str>:
+    mut out := Vector {} as Vector<str>
+    list := _object(doc, key)
+    if not value.IsArray(list):
+        ret out
+    end
+    repeat value.ArrayLen(list) in i:
+        item := value.ArrayGet(list, i)
+        if value.IsString(item):
+            out.Push(value.AsString(item))
+        end
+    end
+    ret out
+end
+
+func _number(doc: value.Value, key: str): i64:
+    item := _object(doc, key)
+    if value.IsInt(item):
+        ret value.AsInt(item)
+    end
+    if value.IsString(item):
+        ret conv.ParseIntOr(value.AsString(item), -1 as i64)
+    end
+    ret -1
+end
+
+func _has(items: Vector<str>, text: str): bool:
+    each one in items:
+        if _same_text(one, text):
+            ret true
+        end
+    end
+    ret false
+end
+
+@en "DecodeIntegrityToken"
+@fa "گشودن توکن جامعیت"
+pub func DecodeIntegrityToken(token: str, decryption_key: str, verification_key: str): str throw:
+    if token.Len() == 0 or token.Len() > _TOKEN_MAX:
+        throw _malformed("the token")
+    end
+    mut key := try _decode(decryption_key, "the decryption key")
+    defer key.Free()
+    jws := try _open(token, key)
+    ret try _signed_payload(jws, verification_key)
+end
+
+@en "VerifyIntegrityVerdict"
+@fa "تایید رای جامعیت"
+pub func VerifyIntegrityVerdict(payload: str, policy: IntegrityPolicy): IntegrityVerdict throw:
+    if policy.package_name == "" or (policy.nonce == "") == (policy.request_hash == ""):
+        throw _misused(
+            "IntegrityPolicy needs package_name and exactly one of nonce and request_hash"
+        )
+    end
+    if payload.Len() == 0 or payload.Len() > _TOKEN_MAX:
+        throw _malformed("the verdict")
+    end
+    doc := try json.Decode(payload) catch value.ValueNull()
+    request := _object(doc, "requestDetails")
+    if not value.IsObject(request):
+        throw _malformed("the verdict")
+    end
+    mut out := IntegrityVerdict { package_name = _field(request, "requestPackageName") }
+    if not _same_text(out.package_name, policy.package_name):
+        throw _refuse("package", "the verdict was made for another app")
+    end
+    sent := policy.nonce != "" ? _field(request, "nonce") : _field(request, "requestHash")
+    wanted := policy.nonce != "" ? policy.nonce : policy.request_hash
+    if sent == "" or not _same_text(sent, wanted):
+        throw _refuse("nonce", "the verdict was made for another request")
+    end
+    out.timestamp_ms = _number(request, "timestampMillis")
+    now := policy.unix_seconds > 0 ? policy.unix_seconds : time.Now()
+    age := now * (1000 as i64) - out.timestamp_ms
+    limit := (policy.max_age_seconds as i64) * (1000 as i64)
+    if out.timestamp_ms < 0 or age > limit or age < -limit:
+        throw _refuse("age", "the verdict is too old, or its time is wrong")
+    end
+    app := _object(doc, "appIntegrity")
+    out.app_verdict = _field(app, "appRecognitionVerdict")
+    out.certificate_digests = _strings(app, "certificateSha256Digest")
+    if policy.require_recognized_app and out.app_verdict != "PLAY_RECOGNIZED":
+        throw _refuse("app", "Google Play does not recognize this build of the app")
+    end
+    named := _field(app, "packageName")
+    if named != "" and not _same_text(named, policy.package_name):
+        throw _refuse("package", "the app is another package")
+    end
+    if policy.certificate_digests.Len() > 0:
+        if out.certificate_digests.Len() == 0:
+            throw _refuse("signer", "the verdict does not say who signed the app")
+        end
+        each digest in out.certificate_digests:
+            if not _has(policy.certificate_digests, digest):
+                throw _refuse(
+                    "signer", "the app is signed by a certificate this server does not know"
+                )
+            end
+        end
+    end
+    out.device_verdicts = _strings(_object(doc, "deviceIntegrity"), "deviceRecognitionVerdict")
+    if policy.device_verdict != "" and not _has(out.device_verdicts, policy.device_verdict):
+        throw _refuse("device", "the device does not meet the integrity level this server asks for")
+    end
+    out.licensing_verdict = _field(_object(doc, "accountDetails"), "appLicensingVerdict")
+    if policy.require_licensed and out.licensing_verdict != "LICENSED":
+        throw _refuse("license", "the user did not get the app from Google Play")
+    end
+    ret out
+end

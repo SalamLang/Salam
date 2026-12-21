@@ -1,0 +1,446 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package qrcode
+
+import str
+
+const _MQ_VER := [1, 2, 2, 3, 3, 4, 4, 4]
+
+const _MQ_LVL := [0, 0, 1, 0, 1, 0, 1, 2]
+
+const _MQ_BITS := [20, 40, 32, 84, 68, 128, 112, 80]
+
+const _MQ_ECC := [2, 5, 6, 6, 8, 8, 10, 14]
+
+func _mq_cc_bits(mode: int, ver: int): int:
+    if mode == 0: ret 2 + ver end
+    if mode == 1:
+        if ver < 2: ret 0 end
+        ret 1 + ver
+    end
+    if ver < 3: ret 0 end
+    if mode == 2: ret ver + 1 end
+    ret ver
+end
+
+func _mq_mode_of(mode: int): int:
+    if mode == 1: ret 0 end
+    if mode == 2: ret 1 end
+    if mode == 4: ret 2 end
+    ret 3
+end
+
+func _mq_data_bits(mode: int, n: int): int:
+    if mode == 0:
+        mut b := (n / 3) * 10
+        if n % 3 == 1: b += 4 end
+        if n % 3 == 2: b += 7 end
+        ret b
+    end
+    if mode == 1: ret (n / 2) * 11 + (n % 2) * 6 end
+    if mode == 2: ret n * 8 end
+    ret n * 13
+end
+
+func _mq_format_bits(sym: int, mask: int): int:
+    data := (sym << 2) | mask
+    mut rem := data
+    repeat 10:
+        rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+    end
+    ret ((data << 10) | rem) ^ 0x4445
+end
+
+func _mq_mask_hit(mask: int, x: int, y: int): bool:
+    if mask == 0: ret y % 2 == 0 end
+    if mask == 1: ret (y / 2 + x / 3) % 2 == 0 end
+    if mask == 2: ret (x * y % 2 + x * y % 3) % 2 == 0 end
+    ret ((x + y) % 2 + x * y % 3) % 2 == 0
+end
+
+func _mq_apply_mask(g &: _Grid, mask: int):
+    s := g.size
+    repeat s in y:
+        repeat s in x:
+            idx := y * s + x
+            if g.fn.Get(idx) == (0 as u8) and _mq_mask_hit(mask, x, y):
+                g.mods.Set(idx, g.mods.Get(idx) ^ (1 as u8))
+            end
+        end
+    end
+end
+
+func _mq_function_patterns(g &: _Grid):
+    s := g.size
+    _draw_finder(g, 3, 3)
+    repeat 8 to s - 1 in i:
+        _set_fn(g, i, 0, i % 2 == 0)
+        _set_fn(g, 0, i, i % 2 == 0)
+    end
+    repeat 1 to 8 in i:
+        _set_fn(g, i, 8, false)
+        _set_fn(g, 8, i, false)
+    end
+end
+
+func _mq_draw_format(g &: _Grid, sym: int, mask: int):
+    bits := _mq_format_bits(sym, mask)
+    repeat 8 in i:
+        _set_fn(g, 1 + i, 8, ((bits >> (14 - i)) & 1) != 0)
+    end
+    repeat 7 in i:
+        _set_fn(g, 8, 7 - i, ((bits >> (6 - i)) & 1) != 0)
+    end
+end
+
+func _mq_sites(g &: _Grid, out &: Vector<int>):
+    s := g.size
+    out.Clear()
+    mut right := s - 1
+    mut upward := true
+    until right >= 1:
+        repeat s in vert:
+            y := if upward: s - 1 - vert else: vert end
+            repeat 2 in j:
+                idx := y * s + right - j
+                if g.fn.Get(idx) == (0 as u8): out.Push(idx) end
+            end
+        end
+        upward = not upward
+        right -= 2
+    end
+end
+
+func _mq_score(g &: _Grid): int:
+    s := g.size
+    mut right := 0
+    mut bottom := 0
+    repeat 1 to s - 1 in i:
+        if g.mods.Get(i * s + s - 1) != (0 as u8): right++ end
+        if g.mods.Get((s - 1) * s + i) != (0 as u8): bottom++ end
+    end
+    if right <= bottom: ret right * 16 + bottom end
+    ret bottom * 16 + right
+end
+
+func _mq_data_bytes(text: str, kv: Vector<int>, mode: int, idx: int, out &: Vector<int>):
+    ver := _MQ_VER[idx]
+    cap := _MQ_BITS[idx]
+    mut n := text.Len()
+    if mode == 8: n = kv.Len() end
+    mut bits := Vector {} as Vector<u8>
+    m := _mq_mode_of(mode)
+    _put(bits, m, ver - 1)
+    _put(bits, n, _mq_cc_bits(m, ver))
+    if mode == 1:
+        mut i := 0
+        until i < n:
+            mut k := n - i
+            if k > 3: k = 3 end
+            mut v := 0
+            repeat k in j:
+                v = v * 10 + _byte(text, i + j) - 48
+            end
+            _put(bits, v, k * 3 + 1)
+            i += k
+        end
+    else mode == 2:
+        mut i := 0
+        until i + 1 < n:
+            _put(bits, _alnum_value(_byte(text, i)) * 45 + _alnum_value(_byte(text, i + 1)), 11)
+            i += 2
+        end
+        if i < n: _put(bits, _alnum_value(_byte(text, i)), 6) end
+    else mode == 8:
+        repeat n in i:
+            _put(bits, kv.Get(i), 13)
+        end
+    else:
+        repeat n in i:
+            _put(bits, _byte(text, i), 8)
+        end
+    end
+    mut term := cap - bits.Len()
+    if term > 2 * ver + 1: term = 2 * ver + 1 end
+    _put(bits, 0, term)
+    until bits.Len() % 8 != 0 and bits.Len() < cap:
+        bits.Push(0 as u8)
+    end
+    mut pad := 0xEC
+    until bits.Len() < cap:
+        if cap - bits.Len() == 4:
+            _put(bits, 0, 4)
+        else:
+            _put(bits, pad, 8)
+            pad ^= 0xEC ^ 0x11
+        end
+    end
+    out.Clear()
+    mut i := 0
+    until i < bits.Len():
+        mut v := 0
+        repeat 8 in j:
+            v <<= 1
+            if i + j < bits.Len(): v |= bits.Get(i + j) as int end
+        end
+        out.Push(v)
+        i += 8
+    end
+    bits.Free()
+end
+
+func _mq_read_format(g &: _Grid): int:
+    mut raw := 0
+    repeat 8 in i:
+        raw = (raw << 1) | ((g.mods.Get(8 * g.size + 1 + i) as int) & 1)
+    end
+    repeat 7 in i:
+        raw = (raw << 1) | ((g.mods.Get((7 - i) * g.size + 8) as int) & 1)
+    end
+    mut best := -1
+    mut best_d := 4
+    repeat 32 in c:
+        d := _hamming(raw, _mq_format_bits(c / 4, c % 4))
+        if d < best_d:
+            best_d = d
+            best = c
+        end
+    end
+    ret best
+end
+
+func _mq_parse(data &: Vector<int>, idx: int, text &: str): bool:
+    ver := _MQ_VER[idx]
+    cap := _MQ_BITS[idx]
+    mut r := _Bits {}
+    r.data = data.Copy()
+    mut sb := str.NewBuilder()
+    mut bytes := Vector {} as Vector<u8>
+    mut ok := true
+    mut done := false
+    until not done:
+        if cap - r.pos < ver - 1 + 3:
+            done = true
+            break
+        end
+        m := _bits_read(r, ver - 1)
+        if m > 3 or _mq_cc_bits(m, ver) == 0:
+            done = true
+            break
+        end
+        mut n := _bits_read(r, _mq_cc_bits(m, ver))
+        if n == 0:
+            done = true
+            break
+        end
+        if r.pos + _mq_data_bits(m, n) > cap:
+            ok = false
+            done = true
+            break
+        end
+        if m == 0:
+            until n >= 3:
+                v := _bits_read(r, 10)
+                if v >= 1000: ok = false end
+                bytes.Push((48 + v / 100) as u8)
+                bytes.Push((48 + v / 10 % 10) as u8)
+                bytes.Push((48 + v % 10) as u8)
+                n -= 3
+            end
+            if n == 2:
+                v := _bits_read(r, 7)
+                if v >= 100: ok = false end
+                bytes.Push((48 + v / 10) as u8)
+                bytes.Push((48 + v % 10) as u8)
+            else n == 1:
+                v := _bits_read(r, 4)
+                if v >= 10: ok = false end
+                bytes.Push((48 + v) as u8)
+            end
+        else m == 1:
+            until n >= 2:
+                v := _bits_read(r, 11)
+                if v >= 2025: ok = false end
+                bytes.Push(_ALNUM[(v / 45) % 45] as u8)
+                bytes.Push(_ALNUM[v % 45] as u8)
+                n -= 2
+            end
+            if n == 1:
+                v := _bits_read(r, 6)
+                if v >= 45: ok = false end
+                bytes.Push(_ALNUM[v % 45] as u8)
+            end
+        else m == 2:
+            repeat n:
+                bytes.Push(_bits_read(r, 8) as u8)
+            end
+        else:
+            ok = _flush_bytes(sb, bytes, _ANY) and ok
+            repeat n:
+                cp := _kanji_cp(_bits_read(r, 13))
+                if cp == 0: ok = false end
+                str.BufAppendCp(sb, if cp == 0: 0xFFFD else: cp end)
+            end
+        end
+        if not ok: done = true end
+    end
+    if ok: ok = _flush_bytes(sb, bytes, _ANY) end
+    bytes.Free()
+    r.data.Free()
+    if ok: text = str.BufStr(sb) end
+    str.BufFree(sb)
+    ret ok
+end
+
+func _mq_decode(g &: _Grid, out &: Decoded): bool:
+    s := g.size
+    fmt := _mq_read_format(g)
+    if fmt < 0: ret false end
+    idx := fmt / 4
+    mask := fmt % 4
+    if _MQ_VER[idx] * 2 + 9 != s: ret false end
+    mut fnmap := _grid_new(s)
+    _mq_function_patterns(fnmap)
+    g.fn.Free()
+    g.fn = fnmap.fn
+    fnmap.mods.Free()
+    _mq_apply_mask(g, mask)
+    mut sites := Vector {} as Vector<int>
+    _mq_sites(g, sites)
+    cap := _MQ_BITS[idx]
+    ecl := _MQ_ECC[idx]
+    mut blk := Vector {} as Vector<int>
+    repeat (cap + 7) / 8:
+        blk.Push(0)
+    end
+    repeat cap in i:
+        if g.mods.Get(sites.Get(i)) != (0 as u8):
+            blk.Set(i >> 3, blk.Get(i >> 3) | (0x80 >> (i & 7)))
+        end
+    end
+    repeat ecl in i:
+        mut v := 0
+        repeat 8 in j:
+            v = (v << 1) | ((g.mods.Get(sites.Get(cap + i * 8 + j)) as int) & 1)
+        end
+        blk.Push(v)
+    end
+    _mq_apply_mask(g, mask)
+    sites.Free()
+    mut gf := _gf_new()
+    mut work := Vector {} as Vector<int>
+    fixed := _rs_correct(gf, blk, ecl, work)
+    work.Free()
+    _gf_free(gf)
+    mut ok := fixed >= 0
+    if ok:
+        mut data := Vector {} as Vector<int>
+        repeat (cap + 7) / 8 in i:
+            data.Push(blk.Get(i))
+        end
+        mut text := ""
+        ok = _mq_parse(data, idx, text)
+        if ok:
+            out.found = true
+            out.text = text
+            out.version = _MQ_VER[idx]
+            out.level = _level_of(_MQ_LVL[idx])
+            out.mask = mask
+            out.corrected = fixed
+        end
+        data.Free()
+    end
+    blk.Free()
+    ret ok
+end
+
+@en "EncodeMicro"
+@fa "کدگذاری میکرو"
+pub func EncodeMicro(text: str, level: Level): Code throw:
+    lvl := _lvl(level)
+    if lvl == 3: throw _fail("Micro QR supports the levels L, M and Q") end
+    if text.Len() == 0: throw _fail("Micro QR needs some text") end
+    mut kv := Vector {} as Vector<int>
+    mut mode := _pick_mode(text)
+    if mode == 4 and _kanji_values(text, kv): mode = 8 end
+    mut n := text.Len()
+    if mode == 8: n = kv.Len() end
+    m := _mq_mode_of(mode)
+    mut idx := -1
+    repeat 8 in k:
+        if idx < 0 and _MQ_LVL[k] == lvl and (k != 0 or lvl == 0):
+            ver := _MQ_VER[k]
+            cc := _mq_cc_bits(m, ver)
+            if cc > 0 and n < (1 << cc) and ver - 1 + cc + _mq_data_bits(m, n) <= _MQ_BITS[k]:
+                idx = k
+            end
+        end
+    end
+    if idx < 0:
+        kv.Free()
+        throw _fail("text does not fit a Micro QR code")
+    end
+    mut data := Vector {} as Vector<int>
+    _mq_data_bytes(text, kv, mode, idx, data)
+    kv.Free()
+    ecl := _MQ_ECC[idx]
+    mut gf := _gf_new()
+    mut div := Vector {} as Vector<int>
+    _rs_divisor(gf, ecl, div)
+    mut rem := Vector {} as Vector<int>
+    _rs_remainder(gf, data, 0, data.Len(), div, rem)
+    cap := _MQ_BITS[idx]
+    mut stream := Vector {} as Vector<u8>
+    repeat cap in i:
+        stream.Push(((data.Get(i >> 3) >> (7 - (i & 7))) & 1) as u8)
+    end
+    repeat ecl in i:
+        _put(stream, rem.Get(i), 8)
+    end
+    data.Free()
+    div.Free()
+    rem.Free()
+    _gf_free(gf)
+    mut g := _grid_new(_MQ_VER[idx] * 2 + 9)
+    _mq_function_patterns(g)
+    mut sites := Vector {} as Vector<int>
+    _mq_sites(g, sites)
+    repeat sites.Len() in i:
+        if i < stream.Len(): g.mods.Set(sites.Get(i), stream.Get(i)) end
+    end
+    sites.Free()
+    stream.Free()
+    mut best := 0
+    mut best_score := -1
+    repeat 4 in mk:
+        _mq_apply_mask(g, mk)
+        sc := _mq_score(g)
+        if sc > best_score:
+            best_score = sc
+            best = mk
+        end
+        _mq_apply_mask(g, mk)
+    end
+    _mq_apply_mask(g, best)
+    _mq_draw_format(g, idx, best)
+    g.fn.Free()
+    mut code := Code {
+        size = g.size,
+        version = _MQ_VER[idx],
+        level = _level_of(lvl),
+        mask = best
+    }
+    code.modules = g.mods
+    ret code
+end

@@ -3,8 +3,9 @@
 # the [web] table of salam.toml and prints the generated sitemap.xml and
 # robots.txt: static and prerendered routes, canonical and alternate links, no
 # noindex route, no 404 and no guarded or parameter route without a list. Then
-# checks the answer of the server, that a file in public/ wins, and that a
-# project without the setting gets neither file.
+# checks the answer of the server, that a file in public/ wins, that a
+# project without the setting gets neither file, and the lastmod of a route
+# that sets `og updated time`.
 
 set -u
 
@@ -101,6 +102,24 @@ toml "https://example.com" tomorrow >bad/salam.toml
 echo "== lastmod invalid"
 grep -o 'sitemap_lastmod must be[^;]*' bad.log
 grep -c '<lastmod>' dist_bad/public/sitemap.xml
+
+cp -R "$root/tests/$lang/ssr/head" route
+toml "https://example.com" 2026-12-01 >route/salam.toml
+case "$lang" in
+fa)
+    printf 'همگانی بخش تازه:\n    زمان به روزرسانی اوپن گراف = "2026-11-05"\n    سرتیتر: اندازه = ۱ محتوا = "تازه" پایان\nپایان\n' >route/pages/news.salam
+    printf 'همگانی بخش کهنه:\n    زمان به روزرسانی اوپن گراف = "دیروز"\n    سرتیتر: اندازه = ۱ محتوا = "کهنه" پایان\nپایان\n' >route/pages/old.salam
+    ;;
+*)
+    printf 'pub component News:\n    og updated time = "2026-11-05"\n    heading: size = 1 content = "news" end\nend\n' >route/pages/news.salam
+    printf 'pub component Old:\n    og updated time = "yesterday"\n    heading: size = 1 content = "old" end\nend\n' >route/pages/old.salam
+    ;;
+esac
+"$salam" build route --platform=web --ssr="$work/dist_route" --no-color --log-level=warn --lang="$lang" >route.log 2>&1
+echo "== lastmod of a route"
+awk '/<loc>/ { loc = $0 } /<lastmod>/ { if (loc ~ /news|old|plain/) print loc $0 }' dist_route/public/sitemap.xml | sed 's/  */ /g'
+grep -c 'og updated time of /old is not a date' route.log
+grep -c 'property="og:updated_time" content="2026-11-05"' dist_route/public/news/index.html
 
 cp -R "$root/tests/$lang/ssr/lazy" lazy
 toml "https://example.com" >lazy/salam.toml

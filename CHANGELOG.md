@@ -166,6 +166,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- The name of a function can be passed where a `func (...)` value is expected (`apply(double, 3)`, `f = double`, `ret double`, a `func` field). It failed with E012 about `i64`, also inside page click handlers
 - A Persian struct can satisfy an interface of a std package, such as `session.Store` or `tui.Widget`, by giving its methods the Persian names the interface declares. Before, `check` reported every method as missing. (#6234)
 - `db.postgres` with a statement cache: a stale statement found inside a failed transaction is now released after the rollback. Before, the `DEALLOCATE` was refused and the statement stayed on the server until the connection closed. (#6252)
 - `db.Pool`: `db.Conn`, `db.Size`, `db.Idle` and `db.InUse` read the pool under its lock, so a thread can no longer read a freed list while another one adds a connection. They take the pool by reference. (#6198)

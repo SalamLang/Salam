@@ -377,6 +377,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- Page server render cache: with `stale: n` in `public/_cache`, an expired page is now sent at once and rendered again in the background. Before, the old page was sent only when the render gate stayed busy. #6183.
 - A type that implements `db.Rows` needs a `Failed(): bool` method (return `false` when the rows cannot fail midway). Part of #5902.
 - Programs that built with 0.7.6 can stop with E345 now, when the pieces of a `str.Split` or other owned elements are never freed. A common case is a word count that puts the pieces of a split into a `HashMap`. The program still has the leak it had before, and there are three ways to build it again: free the elements when nothing uses them any more (`words.FreeAll()`), write `@leak "reason"` before a function that keeps them on purpose, or build with `--ownership=warn`, which reports W344 instead. The next two entries have the details.
 - `hw.gpio`, `hw.uart`, `hw.i2c`, `hw.spi` and the new `hw.pwm` drive the real pins and buses on ARM and RISC-V Linux boards; before, every Linux program used the simulator. On a board with a GPIO chip a missing bus is an error that says how to turn it on. `SALAM_HW_SIM=1` or `board.UseSimulator()` brings the simulator back, and x86 machines still start with it (#5717, #5728, #5735).

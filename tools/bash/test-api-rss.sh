@@ -174,6 +174,10 @@ expect="39"
 kind "output with fresh lists" 200 GET /report ""
 expect="39"
 kind "output with a list store keeps" 200 GET /report_kept ""
+expect="39"
+kind "nested output with fresh lists" 200 GET /nested ""
+expect="39"
+kind "nested output with a list store keeps" 200 GET /nested_kept ""
 stop
 
 start inputs "$work/inputs"

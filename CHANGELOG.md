@@ -163,6 +163,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `api`: the lists of an output struct that a handler returns are also freed when the field name has more than one word, and when the list is inside a struct one level down and the handler returns struct literals. Part of #5873.
 - A refused form leaves a `multiple` select as the page wrote it, instead of choosing only the first posted value and so looking as if the rest were kept. Part of #5936.
 - The HTTP server no longer drops a parked request body while its next bytes are already waiting to be read, and never blocks while sending the 408 for one. Part of #6115.
 - A refused form that is shown again keeps the chosen option of a `select`, and a checkbox or radio whose value holds `&`, `<`, `>` or a quote stays checked. Part of #5936.

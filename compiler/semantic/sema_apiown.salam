@@ -18,6 +18,7 @@ include at "../ast.salam"
 include tok "../token.salam"
 
 const AO_FLAG := "__api_own"
+const AO_NESTED := "__api_own_in"
 
 func ao_container(a &: at.Ast, e: int): bool:
     ret e != 0 and ow_is_container(at.At(a, e).type_str)
@@ -289,6 +290,140 @@ func ao_cf_fn(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: 
     ret ok and not bad
 end
 
+func ao_field(a &: at.Ast, lit: int, name: str): int:
+    repeat at.ChildCount(a, lit) in i:
+        f := at.Child(a, lit, i)
+        if f != 0 and at.KindOf(a, f) == at.AST_FIELD_INIT and str.Equals(at.At(a, f).name, name):
+            ret at.At(a, f).a
+        end
+    end
+    ret 0
+end
+
+func ao_owned_lists(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, lit: int, taken &: Vector<str>
+): bool:
+    repeat at.ChildCount(a, lit) in i:
+        f := at.Child(a, lit, i)
+        if f == 0 or at.KindOf(a, f) != at.AST_FIELD_INIT:
+            continue
+        end
+        v := at.At(a, f).a
+        if not ao_container(a, v):
+            continue
+        end
+        local := at.KindOf(a, v) == at.AST_IDENTIFIER
+        if not su_fresh_expr(s, a, pm, body, v, 1) and
+            not (local and ao_lit_local(s, a, pm, body, at.At(a, v).name, lit, 0)):
+            ret false
+        end
+        if local:
+            if ow_str_in(taken, at.At(a, v).name):
+                ret false
+            end
+            taken.Push(at.At(a, v).name)
+        end
+    end
+    ret true
+end
+
+func ao_nested_lit(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int): bool:
+    lit := e == 0 ? 0 : ow_strip_cast(a, e)
+    if lit == 0 or at.KindOf(a, lit) != at.AST_STRUCT_LIT:
+        ret false
+    end
+    u := type_undistinct(s, at.At(a, lit).sema_type)
+    if u < 0 or ty_at(s, u).kind != TY_STRUCT:
+        ret false
+    end
+    sym := ty_at(s, u).decl
+    if sym == 0 or sym_at(s, sym).members == 0:
+        ret false
+    end
+    mems := scope_at(s, sym_at(s, sym).members).symbols
+    mut taken := Vector {} as Vector<str>
+    mut ok := ao_owned_lists(s, a, pm, body, lit, taken)
+    mut nested := 0
+    repeat mems.Len() in i:
+        fv := sym_at(s, mems.Get(i))
+        if fv.kind != SYM_FIELD:
+            continue
+        end
+        t := type_undistinct(s, fv.ty)
+        if t < 0 or not ao_struct_ok(s, a, t):
+            continue
+        end
+        v := ao_field(a, lit, fv.name)
+        if v == 0:
+            ok = ok and (fv.decl == 0 or at.At(a, fv.decl).a == 0)
+            continue
+        end
+        inner := ow_strip_cast(a, v)
+        nested++
+        ok = ok and at.KindOf(a, inner) == at.AST_STRUCT_LIT and
+            ao_struct_ok(s, a, at.At(a, inner).sema_type) and
+            ao_owned_lists(s, a, pm, body, inner, taken)
+    end
+    taken.Free()
+    ret ok and nested > 0
+end
+
+func ao_nested_fn(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: int): bool:
+    if body == 0 or at.At(a, fnid).is_extern:
+        ret false
+    end
+    fn_throws := at.At(a, fnid).is_throws
+    mut rets := Vector {} as Vector<int>
+    su_collect_kind(a, body, at.AST_RETURN, rets)
+    mut ok := false
+    mut bad := false
+    repeat rets.Len() in q:
+        r := rets.Get(q)
+        if at.At(a, r).is_throws:
+            continue
+        end
+        mut e := at.At(a, r).a
+        if fn_throws:
+            v := su_ret_payload(a, e)
+            if v == 0 and su_in_value_match(a, pm, r):
+                continue
+            end
+            e = v
+        end
+        if not ao_nested_lit(s, a, pm, body, e):
+            bad = true
+            break
+        end
+        ok = true
+    end
+    rets.Free()
+    ret ok and not bad
+end
+
+func ao_nested_callee(s &: Sema, a &: at.Ast, call: int): bool:
+    if call == 0 or at.KindOf(a, call) != at.AST_CALL or sf_server_call(s, a, call):
+        ret false
+    end
+    fi := su_fn_idx(s, su_call_decl(s, call))
+    if fi < 0 or pkg_in_stdlib(s.own_file.Get(fi)):
+        ret false
+    end
+    fnid := s.own_fns.Get(fi)
+    body := at.At(a, fnid).a
+    mut pm := HashMap {} as HashMap<int, int>
+    su_par_build(a, body, 0, pm)
+    saved_file := s.file
+    saved_global := s.global
+    saved_derive := s.in_derive
+    io_place(s, fi)
+    ok := ao_nested_fn(s, a, pm, fnid, body)
+    s.file = saved_file
+    s.global = saved_global
+    s.in_derive = saved_derive
+    pm.Free()
+    ret ok
+end
+
 func ao_set_true(a &: at.Ast, lit: int):
     mut v := at.Get(a, lit)
     v.op = tok.TK_KW_TRUE
@@ -306,16 +441,20 @@ func ao_flip(s &: Sema, a &: at.Ast, first: int):
         end
         body := at.At(a, fnid).a
         flag := su_local_init(a, body, AO_FLAG)
+        nested := su_local_init(a, body, AO_NESTED)
         init := su_local_init(a, body, "r")
-        if flag == 0 or init == 0 or at.KindOf(a, flag) != at.AST_LITERAL:
+        if init == 0:
             continue
         end
         mut call := init
         if at.KindOf(a, init) == at.AST_MATCH:
             call = su_unwrap_call(a, body, init)
         end
-        if ao_cf_callee(s, a, call):
+        if flag != 0 and at.KindOf(a, flag) == at.AST_LITERAL and ao_cf_callee(s, a, call):
             ao_set_true(a, flag)
+        end
+        if nested != 0 and at.KindOf(a, nested) == at.AST_LITERAL and ao_nested_callee(s, a, call):
+            ao_set_true(a, nested)
         end
     end
 end

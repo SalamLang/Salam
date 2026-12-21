@@ -29,7 +29,7 @@ write_test() {
 واردسازی آزمایش
 
 تابع آزمون فهرست‌ها():
-    هر مسیر در ["/fresh", "/direct", "/vec", "/kept", "/kept_vec", "/stored", "/assigned", "/report", "/report_kept"]:
+    هر مسیر در ["/fresh", "/direct", "/vec", "/kept", "/kept_vec", "/stored", "/assigned", "/report", "/report_kept", "/nested", "/nested_kept"]:
         تکرار $1:
             ن := رابط‌برنامه.تماس("GET"، مسیر، ""، "fa")
             آزمایش.ادعای برابری عدد(ن.وضعیت، 200)
@@ -44,7 +44,7 @@ TEST
 import testing
 
 func test_lists():
-    each path in ["/fresh", "/direct", "/vec", "/kept", "/kept_vec", "/stored", "/assigned", "/report", "/report_kept"]:
+    each path in ["/fresh", "/direct", "/vec", "/kept", "/kept_vec", "/stored", "/assigned", "/report", "/report_kept", "/nested", "/nested_kept"]:
         repeat $1:
             res := api.Call("GET", path, "", "en")
             testing.AssertEqInt(res.status, 200)
@@ -65,8 +65,18 @@ run() {
         head -30 "$work/$2.log"
         exit 1
     fi
-    sed -n 's/.*leaked \([0-9]*\) byte(s) in \([0-9]*\) allocation(s).*/\2/p' "$work/$2.log" | head -1 >"$work/$2.n"
-    [ -s "$work/$2.n" ] || echo 0 >"$work/$2.n"
+    sed -n \
+        -e 's/.*leaked \([0-9]*\) byte(s) in \([0-9]*\) allocation(s).*/\2/p' \
+        -e 's/.*: [0-9]* بایت در \([0-9]*\) تخصیص نشت کرد.*/\1/p' \
+        "$work/$2.log" | head -1 >"$work/$2.n"
+    if [ ! -s "$work/$2.n" ]; then
+        if grep -q "FAIL" "$work/$2.log"; then
+            echo "FAIL $lang, $1 calls per route:"
+            head -30 "$work/$2.log"
+            exit 1
+        fi
+        echo 0 >"$work/$2.n"
+    fi
 }
 
 cp -R "$root/tests/$lang/api/output_lists" "$work/lists"

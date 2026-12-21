@@ -38,6 +38,8 @@ salam serve --render shop --port=3000 --host=0.0.0.0
 
 This builds into a scratch folder, runs the server, and when you save a file builds again and swaps the server for the new one. The browser is not reloaded for you: refresh it. Without `--render`, `salam serve page.salam` is the static development server described in [the serve lesson](/learn/serve/#dev).
 
+- A file that you change, add or remove in `public/` is copied into the running build and the server keeps running, so a static asset shows up at once without a page build and a restart. A file that the build itself writes or rewrites (`_headers`, `sw.js`, `manifest.webmanifest`, `sitemap.xml`, `robots.txt`, the page shell) still goes through a full rebuild.
+
 ## Hydration: the browser takes over {#hydration}
 
 The HTML the server sends is already complete, so the first paint needs no script. When the script has loaded it starts the page itself, a step called hydration. It does not throw the server HTML away and draw again:
@@ -131,6 +133,80 @@ end
 ```
 
 A plain static build (`salam build --platform=web` without `--ssr`) has no server to answer the calls, so a page that can reach a server function is error E289, unless the page sets `server` to a front server that does. The package that answers, with its tokens and the checks it makes, is [net.ssr](/std/net/ssr/).
+
+## Forms without JavaScript {#forms}
+
+A plain HTML form can post to a server func, so it works before the script has loaded and with scripting turned off. Point `action` at `/_salam/form/Name` and set `method = "post"`; the func takes the fields as `str` parameters and may report problems with `ssr.FormError`.
+
+```
+import net.ssr
+
+server func Contact(name: str, email: str, note: str?): str:
+    if name.Len() == 0:
+        ssr.FormError("name", "Name is required")
+    end
+    if not email.Includes("@"):
+        ssr.FormError("email", "Email is not valid")
+    end
+    ret "/thanks"
+end
+
+pub component Home:
+    form:
+        action = "/_salam/form/Contact"
+        method = "post"
+        input:
+            name = "name"
+            type = "text"
+        end
+        input:
+            name = "email"
+            type = "email"
+        end
+        button:
+            type = "submit"
+            content = "Send"
+        end
+    end
+end
+```
+
+- Each field becomes the argument of the same name. The type is `str`, or `str?` for a field that may be left out; any other type answers 400, so convert the text inside the func.
+- The answer follows post, redirect, get. A returned `str` that is a path on the site becomes a 303 redirect to it, so Reload never posts twice. A func with no result sends the visitor back to the page that held the form.
+- `ssr.FormError(field, message)` records one problem. When the func ends with at least one, the server answers with a 422 page that lists them (field and message, both escaped) and ignores the result. Outside a form post the call does nothing.
+- There is no token, because a plain form cannot fetch one. A request from another site is refused with 403: the server compares `Sec-Fetch-Site`, `Origin` or `Referer` with `Host`. A `multipart/form-data` form answers 415.
+
+## Headers, caching and search engines {#settings}
+
+A page server sends the headers that `public/_headers` and the `[web]` table of `salam.toml` describe. The build writes the table into the `_headers` of the output, and the server reads it when it starts. One project can set all of it:
+
+```
+[web]
+sitemap = "https://example.com"
+security = "strict"
+server_header = false
+cors = "https://example.com"
+long_cache = ["fonts", "/img/"]
+csp = "strict"
+
+[web.headers]
+Content-Security-Policy = "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'"
+
+[web.headers."/admin/*"]
+X-Robots-Tag = "noindex"
+```
+
+- `security = "strict"` adds `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin` and `Content-Security-Policy: frame-ancestors 'none'`.
+- `[web.headers]` holds one `Name = "value"` per header, sent with every page, file and 404 answer. A sub table such as `[web.headers."/admin/*"]` is sent only for the paths it matches: `/prefix/*` (a prefix), `*.woff2` (an ending), `/*` (every path) or one exact path. The value `none` keeps a header off.
+- `server_header = false` leaves `Server` and `X-Powered-By` out of every answer.
+- `cors = "https://example.com"` (or `"*"`, or `"none"`) sets `Access-Control-Allow-Origin` for `/assets/*` and font files.
+- `long_cache = ["fonts", "/img/"]` gives the files of each folder a year of caching (`Cache-Control: public, max-age=31536000, immutable`). Use it for folders whose files never change under one name; `/assets/` and names with a hash already get it.
+- Order: a block written by hand in `public/_headers` or a sub table of `[web.headers]` comes after `server_header`, `cors` and `long_cache` and wins over them, a name in `[web.headers]` wins over `security`, and a name that `public/_headers` already has wins over the table.
+- `csp = "strict"` writes each handler as a `data-salam-on-click` attribute that the script runs from one listener, so no inline handler is left in the HTML and a policy without `'unsafe-inline'` can allow `script-src 'self'`. The build needs the script as a file: `--inline` does not fit a strict policy.
+- `sitemap = "https://example.com"` writes `sitemap.xml` from the pages the build knows (the home page, every static route and every path of a `prerender` list; a page with `robots = "noindex"` is left out) and a `robots.txt` that allows everything and names the sitemap. A `sitemap.xml` or `robots.txt` in `public/` is never replaced. Hash routes have no pages and get no sitemap.
+- `static_pages = true` lets a `--ssr` build leave `index.js` and the hydration state out of a route that is plain markup: no state, handler, guard, hook, theme or PWA script on the page. The server answers it from its `index.html` and its links become normal navigations. Off by default, and any doubt keeps the script.
+
+The full rules are in [docs/design/ROUTING.md](https://github.com/SalamLang/Salam/blob/main/docs/design/ROUTING.md).
 
 ## What is not there yet {#limits}
 

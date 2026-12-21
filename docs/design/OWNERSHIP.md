@@ -217,7 +217,10 @@ Then
   the arguments that `run` hands to its callback. Another call that passes a
   lambda which only reads is not affected;
 - inside the function, where the lambda depends on the caller, `f(v, n)` counts
-  as growth or as a read only when all the lambdas agree.
+  as growth or as a read only when all the lambdas agree;
+- `run(fill, grid.Get(0))`, where the lambda only reads or grows the row and
+  `run` does not keep it, is E258 like growth of any other temporary that
+  shares storage.
 
 A callback in a struct field is followed when the struct is a local without
 `mut`, built from a literal that gives the field a lambda, and is only used to

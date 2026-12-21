@@ -27,6 +27,10 @@ PORT=8080 dist/server</code></pre>
 salam serve --render shop --port=3000 --host=0.0.0.0</code></pre>
 <p>This builds into a scratch folder, runs the server, and when you save a file builds again and swaps the server for the new one. The browser is not reloaded for you: refresh it. Without <code dir="ltr">--render</code>, <code dir="ltr">salam serve page.salam</code> is the static development server described in <a href="/learn/serve/#dev">the serve lesson</a>.</p>
 
+<ul>
+<li>A file that you change, add or remove in <code dir="ltr">public/</code> is copied into the running build and the server keeps running, so a static asset shows up at once without a page build and a restart. A file that the build itself writes or rewrites (<code dir="ltr">_headers</code>, <code dir="ltr">sw.js</code>, <code dir="ltr">manifest.webmanifest</code>, <code dir="ltr">sitemap.xml</code>, <code dir="ltr">robots.txt</code>, the page shell) still goes through a full rebuild.</li>
+</ul>
+
 <h2 id="hydration">Hydration: the browser takes over</h2>
 <p>The HTML the server sends is already complete, so the first paint needs no script. When the script has loaded it starts the page itself, a step called hydration. It does not throw the server HTML away and draw again:</p>
 <ul>
@@ -106,6 +110,72 @@ end</code></pre>
     ProductPage: id = 3 end
 end</code></pre>
 <p>A plain static build (<code dir="ltr">salam build --platform=web</code> without <code dir="ltr">--ssr</code>) has no server to answer the calls, so a page that can reach a server function is error E289, unless the page sets <code dir="ltr">server</code> to a front server that does. The package that answers, with its tokens and the checks it makes, is <a href="/std/net/ssr/">net.ssr</a>.</p>
+
+<h2 id="forms">Forms without JavaScript</h2>
+<p>A plain HTML form can post to a server func, so it works before the script has loaded and with scripting turned off. Point <code dir="ltr">action</code> at <code dir="ltr">/_salam/form/Name</code> and set <code dir="ltr">method = "post"</code>; the func takes the fields as <code dir="ltr">str</code> parameters and may report problems with <code dir="ltr">ssr.FormError</code>.</p>
+<pre class="code" dir="ltr"><code>import net.ssr
+
+server func Contact(name: str, email: str, note: str?): str:
+    if name.Len() == 0:
+        ssr.FormError("name", "Name is required")
+    end
+    if not email.Includes("@"):
+        ssr.FormError("email", "Email is not valid")
+    end
+    ret "/thanks"
+end
+
+pub component Home:
+    form:
+        action = "/_salam/form/Contact"
+        method = "post"
+        input:
+            name = "name"
+            type = "text"
+        end
+        input:
+            name = "email"
+            type = "email"
+        end
+        button:
+            type = "submit"
+            content = "Send"
+        end
+    end
+end</code></pre>
+<ul>
+<li>Each field becomes the argument of the same name. The type is <code dir="ltr">str</code>, or <code dir="ltr">str?</code> for a field that may be left out; any other type answers 400, so convert the text inside the func.</li>
+<li>The answer follows post, redirect, get. A returned <code dir="ltr">str</code> that is a path on the site becomes a 303 redirect to it, so Reload never posts twice. A func with no result sends the visitor back to the page that held the form.</li>
+<li><code dir="ltr">ssr.FormError(field, message)</code> records one problem. When the func ends with at least one, the server answers with a 422 page that lists them (field and message, both escaped) and ignores the result. Outside a form post the call does nothing.</li>
+<li>There is no token, because a plain form cannot fetch one. A request from another site is refused with 403: the server compares <code dir="ltr">Sec-Fetch-Site</code>, <code dir="ltr">Origin</code> or <code dir="ltr">Referer</code> with <code dir="ltr">Host</code>. A <code dir="ltr">multipart/form-data</code> form answers 415.</li>
+</ul>
+<h2 id="settings">Headers, caching and search engines</h2>
+<p>A page server sends the headers that <code dir="ltr">public/_headers</code> and the <code dir="ltr">[web]</code> table of <code dir="ltr">salam.toml</code> describe. The build writes the table into the <code dir="ltr">_headers</code> of the output, and the server reads it when it starts. One project can set all of it:</p>
+<pre class="code" dir="ltr"><code>[web]
+sitemap = "https://example.com"
+security = "strict"
+server_header = false
+cors = "https://example.com"
+long_cache = ["fonts", "/img/"]
+csp = "strict"
+
+[web.headers]
+Content-Security-Policy = "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'"
+
+[web.headers."/admin/*"]
+X-Robots-Tag = "noindex"</code></pre>
+<ul>
+<li><code dir="ltr">security = "strict"</code> adds <code dir="ltr">X-Content-Type-Options: nosniff</code>, <code dir="ltr">X-Frame-Options: DENY</code>, <code dir="ltr">Referrer-Policy: strict-origin-when-cross-origin</code> and <code dir="ltr">Content-Security-Policy: frame-ancestors 'none'</code>.</li>
+<li><code dir="ltr">[web.headers]</code> holds one <code dir="ltr">Name = "value"</code> per header, sent with every page, file and 404 answer. A sub table such as <code dir="ltr">[web.headers."/admin/*"]</code> is sent only for the paths it matches: <code dir="ltr">/prefix/*</code> (a prefix), <code dir="ltr">*.woff2</code> (an ending), <code dir="ltr">/*</code> (every path) or one exact path. The value <code dir="ltr">none</code> keeps a header off.</li>
+<li><code dir="ltr">server_header = false</code> leaves <code dir="ltr">Server</code> and <code dir="ltr">X-Powered-By</code> out of every answer.</li>
+<li><code dir="ltr">cors = "https://example.com"</code> (or <code dir="ltr">"*"</code>, or <code dir="ltr">"none"</code>) sets <code dir="ltr">Access-Control-Allow-Origin</code> for <code dir="ltr">/assets/*</code> and font files.</li>
+<li><code dir="ltr">long_cache = ["fonts", "/img/"]</code> gives the files of each folder a year of caching (<code dir="ltr">Cache-Control: public, max-age=31536000, immutable</code>). Use it for folders whose files never change under one name; <code dir="ltr">/assets/</code> and names with a hash already get it.</li>
+<li>Order: a block written by hand in <code dir="ltr">public/_headers</code> or a sub table of <code dir="ltr">[web.headers]</code> comes after <code dir="ltr">server_header</code>, <code dir="ltr">cors</code> and <code dir="ltr">long_cache</code> and wins over them, a name in <code dir="ltr">[web.headers]</code> wins over <code dir="ltr">security</code>, and a name that <code dir="ltr">public/_headers</code> already has wins over the table.</li>
+<li><code dir="ltr">csp = "strict"</code> writes each handler as a <code dir="ltr">data-salam-on-click</code> attribute that the script runs from one listener, so no inline handler is left in the HTML and a policy without <code dir="ltr">'unsafe-inline'</code> can allow <code dir="ltr">script-src 'self'</code>. The build needs the script as a file: <code dir="ltr">--inline</code> does not fit a strict policy.</li>
+<li><code dir="ltr">sitemap = "https://example.com"</code> writes <code dir="ltr">sitemap.xml</code> from the pages the build knows (the home page, every static route and every path of a <code dir="ltr">prerender</code> list; a page with <code dir="ltr">robots = "noindex"</code> is left out) and a <code dir="ltr">robots.txt</code> that allows everything and names the sitemap. A <code dir="ltr">sitemap.xml</code> or <code dir="ltr">robots.txt</code> in <code dir="ltr">public/</code> is never replaced. Hash routes have no pages and get no sitemap.</li>
+<li><code dir="ltr">static_pages = true</code> lets a <code dir="ltr">--ssr</code> build leave <code dir="ltr">index.js</code> and the hydration state out of a route that is plain markup: no state, handler, guard, hook, theme or PWA script on the page. The server answers it from its <code dir="ltr">index.html</code> and its links become normal navigations. Off by default, and any doubt keeps the script.</li>
+</ul>
+<p>The full rules are in <a href="https://github.com/SalamLang/Salam/blob/main/docs/design/ROUTING.md">docs/design/ROUTING.md</a>.</p>
 
 <h2 id="limits">What is not there yet</h2>
 <ul>

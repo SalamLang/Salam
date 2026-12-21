@@ -1847,9 +1847,10 @@ api.CallRpcWith(method: str, params: str, lang: str, headers: Vector<str>): api.
     default of that field in `config.salam`. `sqlite:FILE` (also
     `sqlite://FILE` or a path ending in `.db`, `.sqlite` or `.sqlite3`;
     a relative path is taken from the project folder) and
-    `postgres://user:pass@host/db` are understood.
+    `postgres://user:pass@host/db` and `mysql://user:pass@host/db` (also
+    `mariadb://`) are understood.
   - The compiler does not link a database driver: `salam migrate` writes a
-    small program that imports `db` and `db.sqlite` or `db.postgres`, holds
+    small program that imports `db` and `db.sqlite`, `db.postgres` or `db.mysql`, holds
     the SQL of each step, and calls `db.AddMigration`, `db.IsApplied`,
     `db.MigrateUp` and `db.Rollback`. It builds and runs that program once
     and prints its report in the language of the command line. The database
@@ -1858,6 +1859,16 @@ api.CallRpcWith(method: str, params: str, lang: str, headers: Vector<str>): api.
     needs `libsqlite3` where it is built, as any program using `db.sqlite`.
   - A step numbered below the last applied one is reported as skipped, as
     `db.MigrateUp` skips it. A down without its `.down.sql` file is refused.
+  - MySQL and MariaDB commit each `CREATE`, `ALTER` and `DROP` at once. Before
+    a step the program marks it in `schema_migrations_started` and removes the
+    mark when the step ends. When a later statement fails after an earlier one
+    was committed the mark stays, no step runs, and `salam migrate` (also
+    `status`) says `migration N was started and did not finish; check the
+    database by hand, then delete its row from schema_migrations_started`
+    and exits with 1. A step with more than one such statement prints
+    `salam migrate: warning: ...` when it runs. `db.StartedVersion`,
+    `db.ClearStarted` and `db.MigrationWarning` are the same for a program of
+    your own.
   - The starter's store keeps its data in memory, so it has no `Migrate`
     and the starter builds with no database or driver. A store on a
     database runs the same files in `Start` with `std/db/migrate`

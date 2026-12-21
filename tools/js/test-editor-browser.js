@@ -506,6 +506,112 @@ server.listen(0, "127.0.0.1", async () => {
     );
   }
 
+  if (wantWasm) {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.click('#mode-seg [data-value="app"]');
+    await page.click('#view-seg [data-value="run"]');
+    await setCode(page, "func main:\n    x := 1\n    println y\nend\n");
+    await page.click("#run");
+    await page
+      .waitForFunction(
+        () => /error/.test(document.querySelector("#status").textContent),
+        null,
+        { timeout: 30000 },
+      )
+      .catch(() => {});
+    const bar = () =>
+      page.evaluate(() => {
+        const b = document.querySelector("#errbar");
+        const c = document.querySelector("#code");
+        const rows = document.querySelectorAll(".ln-row");
+        return {
+          hidden: b.hidden,
+          text: b.textContent,
+          row3: rows[2] ? rows[2].className : "",
+          row2: rows[1] ? rows[1].className : "",
+          sel: c.value.slice(c.selectionStart, c.selectionEnd),
+          status: document.querySelector("#status").textContent,
+        };
+      });
+    let b = await bar();
+    check(
+      "an error shows the error bar",
+      b.hidden === false,
+      JSON.stringify(b),
+    );
+    check(
+      "the error bar names the line and column",
+      b.text.indexOf("Line 3, column 13") === 0,
+      b.text,
+    );
+    check(
+      "the error bar carries the compiler's fix text",
+      b.text.indexOf("Fix: Change to 'x'") > 0,
+      b.text,
+    );
+    check(
+      "the error line is marked in the gutter",
+      /err/.test(b.row3) && !/err/.test(b.row2),
+      b.row3,
+    );
+    check(
+      "the status line shows the run time",
+      /error · \d+ ms$/.test(b.status),
+      b.status,
+    );
+    await page.click("#errbar");
+    b = await bar();
+    check(
+      "clicking the error bar selects the failing name",
+      b.sel === "y",
+      b.sel,
+    );
+    await page.click('#lang-seg [data-value="fa"]');
+    await page.click("#run");
+    await page
+      .waitForFunction(
+        () =>
+          /ms$|میلی‌ثانیه$/.test(document.querySelector("#status").textContent),
+        null,
+        { timeout: 30000 },
+      )
+      .catch(() => {});
+    await page.waitForTimeout(400);
+    b = await bar();
+    check(
+      "the error bar is in Persian when the editor is",
+      b.hidden === false && b.text.indexOf("خط ") === 0,
+      b.text,
+    );
+    check(
+      "the Persian status line shows the run time",
+      /میلی‌ثانیه$/.test(b.status),
+      b.status,
+    );
+    await page.click('#lang-seg [data-value="en"]');
+    await setCode(page, 'func main:\n    println "ok"\nend\n');
+    await page.click("#run");
+    await page
+      .waitForFunction(
+        () => /done/.test(document.querySelector("#status").textContent),
+        null,
+        { timeout: 30000 },
+      )
+      .catch(() => {});
+    b = await bar();
+    check("a program that runs hides the error bar", b.hidden === true, b.text);
+    check(
+      "a program that runs clears the gutter mark",
+      !/err/.test(b.row3),
+      b.row3,
+    );
+    check(
+      "a program that runs shows the run time",
+      /done · \d+ ms$/.test(b.status),
+      b.status,
+    );
+  }
+
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(200);
   await setCode(

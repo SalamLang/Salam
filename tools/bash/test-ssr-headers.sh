@@ -50,8 +50,8 @@ for path in / /note.txt /nowhere /_headers; do
 done
 
 names="^(x-robots-tag|cache-control|access-control-allow-origin|server|x-powered-by):"
-for path in /admin/panel /fonts/x.txt /f.woff2 /note.txt; do
+for path in /admin/panel /admin/note.txt //admin/note.txt /admin//note.txt /fonts/x.txt /f.woff2 /note.txt; do
     echo "== $path"
-    curl -s -D - -o /dev/null "$url$path" | tr -d '\r' | sed -n '1p' | sed 's/HTTP\/[0-9.]* //'
-    curl -s -D - -o /dev/null "$url$path" | tr -d '\r' | grep -iE "$names" | tr '[:upper:]' '[:lower:]' | sort
+    curl -s --path-as-is -D - -o /dev/null "$url$path" | tr -d '\r' | sed -n '1p' | sed 's/HTTP\/[0-9.]* //'
+    curl -s --path-as-is -D - -o /dev/null "$url$path" | tr -d '\r' | grep -iE "$names" | tr '[:upper:]' '[:lower:]' | sort
 done

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `net.webrtc.peer` connects WebRTC data channels over UDP: create an offer or answer, pass it to the other side and send text and bytes. With Chromium on the same machine it works in both directions, as offerer and as answerer. No audio, video or TURN yet. Part of #5653.
 - A page server can list parameter routes in `sitemap.xml`: `sitemap_paths = "PostPaths"` in the `[web]` table of `salam.toml` names a `server func` returning `Vector<str>`, which the server calls when it answers `/sitemap.xml`. Fixes #6249.
 - A `db.Pool` connection can bind parameters. `db.NewPoolOpenBound(limit, open)` takes an opener that returns a `dyn db.BoundConnection` (`sqlite.BoundConn`, `mysql.BoundConn` or `postgres.BoundConn`), `db.AddBound(pool, c)` adds one, and `db.ArgsConn(pool, lease)` gives the leased connection as a `dyn db.ArgsConnection`. A lease without binding gives one whose `Ok()` is false. `db.NewPoolOpen`, `db.Add` and `db.Conn` work as before. Checked on SQLite, PostgreSQL 16 and MariaDB 11.4. Fixes #5868.
 - A page server can stream a route: list it in `public/_stream` and the answer starts with preload links for the style sheet and the script before the render runs, so the browser fetches them while server functions work. The status is always 200 on such a route. See "Streamed routes" in docs/design/SERVER.md. Part of #6240.

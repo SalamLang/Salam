@@ -128,6 +128,7 @@ struct _ReqCtx:
     pub hdr_pos: int = 0
     pub hdr_end: int = 0
     pub bad_framing: bool = false
+    pub bad_version: int = 0
 end
 
 @en "Context"
@@ -395,6 +396,7 @@ func salam_ctx_reset(h: i64):
     c.hdr_pos = 0
     c.hdr_end = 0
     c.bad_framing = false
+    c.bad_version = 0
     c.method = ""
     c.path = ""
     c.query = ""
@@ -674,6 +676,18 @@ func _query_parse(req: str, key: str): str:
     ret str.Clone("")
 end
 
+// 0 for HTTP/1.0 and HTTP/1.1, 505 for another major version (HTTP/2.0,
+// HTTP/9.9), 400 when the text is not HTTP/digit.digit.
+func _version_status(req: str, from: int, stop: int): int:
+    if stop - from != 8 or not _eq_at(req, from, "HTTP/"): ret 400 end
+    p := req as i8 *
+    major := p[from + 5] as int
+    minor := p[from + 7] as int
+    if major < 48 or major > 57 or (p[from + 6] as int) != 46 or minor < 48 or minor > 57: ret 400 end
+    if major != 49: ret 505 end
+    ret 0
+end
+
 func _parse_http(ctx: i64, req: str, req_len: int):
     c := _rc(ctx)
     n := req_len
@@ -681,7 +695,10 @@ func _parse_http(ctx: i64, req: str, req_len: int):
     if sp1 < 0: ret end
     c.method = _ctx_own(ctx, req.Substr(0, sp1))
     sp2 := str.IndexFrom(req, " ", sp1 + 1)
-    if sp2 < 0: ret end
+    if sp2 < 0:
+        c.bad_version = 400
+        ret
+    end
     pathquery := req.Substr(sp1 + 1, sp2 - sp1 - 1)
     qmark := pathquery.Find("?")
     if qmark >= 0:
@@ -694,6 +711,7 @@ func _parse_http(ctx: i64, req: str, req_len: int):
     end
     first_crlf := str.IndexFrom(req, "\r\n", sp2 + 1)
     if first_crlf < 0: ret end
+    c.bad_version = _version_status(req, sp2 + 1, first_crlf)
     if first_crlf - sp2 - 1 >= 8 and _eq_at(req, sp2 + 1, "HTTP/1.0"):
         c.keep_alive = false
     end
@@ -1146,10 +1164,13 @@ func _read_request(
     req_len &: int,
     owned &: bool,
     oversize &: int,
-    spool &: str
+    spool &: str,
+    nonblock: bool,
+    parked &: bool
 ): str:
     owned = false
     req_len = 0
+    parked = false
     if pending_len == 0:
         got := _io_recv(fd, scratch, _RD_CHUNK)
         if got <= 0: ret "" end
@@ -1197,10 +1218,23 @@ func _read_request(
     pending_len = 0
     mut scan := 0
     mut head_end := str.IndexFrom(buf, "\r\n\r\n", scan)
+    mut nul_from := 0
     until head_end < 0:
+        if _scan_byte(buf, nul_from, blen, 0) >= 0:
+            mem.Free(buf as void *)
+            oversize = 400
+            ret ""
+        end
+        nul_from = blen
         if blen >= _max_header_bytes:
             mem.Free(buf as void *)
             oversize = 431
+            ret ""
+        end
+        if nonblock and not _ev_readable(fd, scratch):
+            pending = buf
+            pending_len = blen
+            parked = true
             ret ""
         end
         got := _io_recv(fd, scratch, _RD_CHUNK)
@@ -1597,6 +1631,17 @@ func _route_request(
         keep = false
         ret false
     end
+    if _rc(ctx).bad_version != 0:
+        if fd >= 0:
+            if _rc(ctx).bad_version == 505:
+                _net_send_all(fd, "HTTP/1.1 505 HTTP Version Not Supported\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            else:
+                _net_send_all(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            end
+        end
+        keep = false
+        ret false
+    end
     keep = _rc(ctx).keep_alive
     r := _srv_routers.Get(slot)
     shdr := _srv_shdr.Get(slot)
@@ -1705,18 +1750,33 @@ func _serve_request(
 end
 
 func _conn_step(
-    slot: int, fd: i64, ctx: i64, scratch: void *, pending &: str, pending_len &: int, served &: int
+    slot: int,
+    fd: i64,
+    ctx: i64,
+    scratch: void *,
+    pending &: str,
+    pending_len &: int,
+    served &: int,
+    nonblock: bool,
+    parked &: bool
 ): bool:
     mut owned := false
     mut oversize := 0
     mut req_len := 0
     mut spool := ""
-    req := _read_request(fd, scratch, pending, pending_len, req_len, owned, oversize, spool)
+    req := _read_request(
+        fd, scratch, pending, pending_len, req_len, owned, oversize, spool, nonblock, parked
+    )
+    if parked: ret true end
     if oversize == 431:
         _net_send_all(
             fd,
             "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         )
+        ret false
+    end
+    if oversize == 400:
+        _net_send_all(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         ret false
     end
     if oversize != 0:
@@ -1753,7 +1813,8 @@ func _web_conn_handler(packed: i64):
     mut pending := ""
     mut pending_len := 0
     mut served := 0
-    until _conn_step(slot, fd, ctx, scratch, pending, pending_len, served):
+    mut parked := false
+    until _conn_step(slot, fd, ctx, scratch, pending, pending_len, served, false, parked):
         continue
     end
     if pending_len > 0: mem.Free(pending as void *) end

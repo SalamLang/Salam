@@ -473447,6 +473447,7 @@ import time
 import sync
 import conv
 import db
+import db.redis
 @en "DefaultCookieName"
 @fa "نام پیش فرض کوکی"
 pub const DefaultCookieName := "salam_sid"
@@ -473455,12 +473456,14 @@ pub const DefaultCookieName := "salam_sid"
 pub const DefaultMaxAge := 86400
 const _csrf_key := "_csrf_token"
 mut _sessions := HashMap {} as HashMap<str, Session>
-mut _mu := sync.Mutex {}
-mut _rmw := sync.Mutex {}
+mut _mu := sync.NewMutex()
+mut _rmw := sync.NewMutex()
+mut _store_mu := sync.NewMutex()
 mut _cookie_name := "salam_sid"
 mut _max_age := 86400
 mut _secure := false
 mut _same_site := "Lax"
+mut _absolute_age := 0
 mut _gc_hits := 0
 mut _stores := Vector {} as Vector<dyn Store>
 @en "SessionData"
@@ -473619,17 +473622,101 @@ end
 pub func Cleanup(now: i64): int:
 sync.Lock(this.lock)
 this.conn.Exec(
-"DELETE FROM " + this.table + " WHERE max_age > 0 AND last_seen + max_age < " + conv.FormatInt(now)
+"DELETE FROM " + this.table + " WHERE (max_age > 0 AND last_seen + max_age < " + conv.FormatInt(now) + ")" + _absolute_clause(now)
 )
 n := this.conn.Changes() as int
 sync.Unlock(this.lock)
 ret n
 end
 end
+@en "RedisStore"
+@fa "انبار ردیس"
+pub struct RedisStore:
+@en "client"
+@fa "مشتری"
+pub client: redis.Client
+@en "prefix"
+@fa "پیشوند"
+pub prefix: str = "salam:session:"
+@en "lock"
+@fa "قفل"
+pub lock: sync.Mutex = sync.Mutex {}
+@en "Load"
+@fa "بارگذاری"
+pub func Load(id: str): Session:
+sync.Lock(this.lock)
+s := _redis_load(this.client, this.prefix, id)
+sync.Unlock(this.lock)
+ret s
+end
+@en "Save"
+@fa "ذخیره"
+pub func Save(s: Session):
+sync.Lock(this.lock)
+_redis_save(this.client, this.prefix, s)
+sync.Unlock(this.lock)
+end
+@en "Delete"
+@fa "حذف"
+pub func Delete(id: str):
+sync.Lock(this.lock)
+redis.Del(this.client, this.prefix + id)
+sync.Unlock(this.lock)
+end
+@en "Touch"
+@fa "لمس"
+pub func Touch(id: str, now: i64):
+sync.Lock(this.lock)
+mut s := _redis_load(this.client, this.prefix, id)
+if s.id != "":
+s.last_seen = now
+_redis_save(this.client, this.prefix, s)
+end
+s.data.items.Free()
+sync.Unlock(this.lock)
+end
+@en "Cleanup"
+@fa "پاکسازی"
+pub func Cleanup(_now: i64): int:
+ret 0
+end
+end
+func _redis_load(c: redis.Client, prefix: str, id: str): Session:
+mut s := Session {}
+raw := redis.Get(c, prefix + id)
+if raw == "":
+ret s
+end
+parts := raw.Split("|")
+if parts.Len() == 4:
+s.id = id
+s.created_at = conv.ParseIntOr(parts.Get(0), 0)
+s.last_seen = conv.ParseIntOr(parts.Get(1), 0)
+s.max_age = conv.ParseIntOr(parts.Get(2), 0) as int
+s.data = SessionData { items = _decode_items(parts.Get(3)) }
+end
+parts.FreeAll()
+ret s
+end
+func _redis_save(c: redis.Client, prefix: str, s: Session):
+raw := conv.FormatInt(s.created_at) + "|" + conv.FormatInt(s.last_seen) + "|" + conv.FormatInt(
+s.max_age as i64
+) + "|" + _encode_items(s.data.items)
+if s.max_age > 0:
+redis.SetEx(c, prefix + s.id, raw, s.max_age)
+else:
+redis.Set(c, prefix + s.id, raw)
+end
+end
+func _absolute_clause(now: i64): str:
+if _absolute_age <= 0: ret "" end
+ret " OR created_at + " + conv.FormatInt(_absolute_age as i64) + " < " + conv.FormatInt(now)
+end
 func _gen_id(): str:
 ret crypto.RandomToken(32)
 end
 func _is_expired(s: Session, now: i64): bool:
+if _absolute_age > 0 and (now - s.created_at) > (_absolute_age as i64): ret true end
 if s.max_age <= 0: ret false end
 ret (now - s.last_seen) > (s.max_age as i64)
 end
@@ -473654,14 +473741,7 @@ old.data.items.Free()
 _sessions.Remove(id)
 end
 end
-func _ensure_mu():
-if _mu.handle == null:
-_rmw = sync.NewMutex()
-_mu = sync.NewMutex()
-end
-end
 func _mem_put(id: str, s: Session):
-_ensure_mu()
 sync.Lock(_mu)
 c := _copy_session(s)
 _drop_stored(id)
@@ -473669,13 +473749,11 @@ _sessions.Put(id, c)
 sync.Unlock(_mu)
 end
 func _mem_delete(id: str):
-_ensure_mu()
 sync.Lock(_mu)
 _drop_stored(id)
 sync.Unlock(_mu)
 end
 func _mem_load(id: str): Session:
-_ensure_mu()
 sync.Lock(_mu)
 mut s := Session {}
 if _sessions.Has(id):
@@ -473685,7 +473763,6 @@ sync.Unlock(_mu)
 ret s
 end
 func _mem_touch(id: str, now: i64):
-_ensure_mu()
 sync.Lock(_mu)
 if _sessions.Has(id):
 mut s := _sessions.Get(id)
@@ -473696,7 +473773,6 @@ sync.Unlock(_mu)
 end
 func _mem_cleanup(now: i64): int:
 mut dead := Vector {} as Vector<str>
-_ensure_mu()
 sync.Lock(_mu)
 it := _sessions.Iter()
 until it.HasNext():
@@ -473715,10 +473791,13 @@ defer dead.Free()
 ret n
 end
 func _active(): dyn Store:
+sync.Lock(_store_mu)
 if _stores.Len() == 0:
 _stores.Push(MemoryStore {})
 end
-ret _stores.Get(0)
+st := _stores.Get(0)
+sync.Unlock(_store_mu)
+ret st
 end
 func _store_touch(id: str, ok &: bool): Session:
 st := _active()
@@ -473797,17 +473876,26 @@ _max_age = max_age_seconds
 _secure = secure
 _same_site = same_site
 end
+@en "SetAbsoluteMaxAge"
+@fa "تنظیم حداکثر عمر کل"
+pub func SetAbsoluteMaxAge(seconds: int):
+_absolute_age = seconds
+end
 @en "UseStore"
 @fa "استفاده از انبار"
 pub func UseStore(st: dyn Store):
+sync.Lock(_store_mu)
 _stores.Clear()
 _stores.Push(st)
+sync.Unlock(_store_mu)
 end
 @en "UseMemoryStore"
 @fa "استفاده از انبار حافظه"
 pub func UseMemoryStore():
+sync.Lock(_store_mu)
 _stores.Clear()
 _stores.Push(MemoryStore {})
+sync.Unlock(_store_mu)
 end
 @en "CleanupExpired"
 @fa "پاکسازی منقضی شده ها"
@@ -473845,7 +473933,6 @@ pub func Destroy(id: str): _active().Delete(id) end
 @fa "ذخیره مقدار"
 pub func StoreValue(id: str, key: str, value: str): bool:
 st := _active()
-_ensure_mu()
 sync.Lock(_rmw)
 mut s := st.Load(id)
 if s.id == "":
@@ -473951,6 +474038,11 @@ end
 @fa "انبار اس کیو ال جدید"
 pub func NewSqlStore(conn: dyn db.Connection, table: str): SqlStore:
 ret SqlStore { conn = conn, table = table, lock = sync.NewMutex() }
+end
+@en "NewRedisStore"
+@fa "انبار ردیس جدید"
+pub func NewRedisStore(client: redis.Client, prefix: str): RedisStore:
+ret RedisStore { client = client, prefix = prefix, lock = sync.NewMutex() }
 end
 @en "StartLazy"
 @fa "شروع تنبل"
@@ -488078,6 +488170,364 @@ out := str.BufStr(sb)
 str.BufFree(sb)
 ret out
 end
+@en "net/metrics"
+@fa "سنجه‌ها"
+package metrics
+import str
+import sync
+import mem
+import net.http
+const _STRIDE := 14
+const _KIND_COUNTER := 0
+const _KIND_GAUGE := 1
+const _KIND_HISTOGRAM := 2
+const _BUCKETS := 12
+mut _mu := sync.NewMutex()
+mut _fam_name := Vector {} as Vector<str>
+mut _fam_help := Vector {} as Vector<str>
+mut _fam_kind := Vector {} as Vector<int>
+mut _line_fam := Vector {} as Vector<int>
+mut _line_labels := Vector {} as Vector<str>
+mut _index := HashMap {} as HashMap<str, int>
+mut _vals := Vector {} as Vector<i64>
+@en "Counter"
+@fa "شمارنده"
+pub struct Counter:
+@en "id"
+@fa "شناسه"
+pub id: int = -1
+end
+@en "Gauge"
+@fa "اندازه‌سنج"
+pub struct Gauge:
+@en "id"
+@fa "شناسه"
+pub id: int = -1
+end
+@en "Histogram"
+@fa "هیستوگرام"
+pub struct Histogram:
+@en "id"
+@fa "شناسه"
+pub id: int = -1
+end
+func _byte(s: str, i: int): int:
+p := (s as void*) as i8*
+ret (p[i] as int) & 255
+end
+func _name_ok(name: str): bool:
+n := name.Len()
+if n == 0: ret false end
+repeat n in i:
+ch := _byte(name, i)
+letter := (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or ch == 95 or ch == 58
+digit := ch >= 48 and ch <= 57
+if not letter and not (digit and i > 0):
+ret false
+end
+end
+ret true
+end
+func _register(name: str, help: str, kind: int): int:
+if not _name_ok(name): ret -1 end
+sync.Lock(_mu)
+mut found := -1
+repeat _fam_name.Len() in i:
+if _fam_name.Get(i) == name:
+found = i
+break
+end
+end
+if found >= 0:
+if _fam_kind.Get(found) != kind: found = -1 end
+sync.Unlock(_mu)
+ret found
+end
+row := _fam_name.Len()
+_fam_name.Push(str.Clone(name))
+_fam_help.Push(str.Clone(help))
+_fam_kind.Push(kind)
+sync.Unlock(_mu)
+ret row
+end
+func _row(fam: int, labels: str): int:
+mut b := str.NewBuilder()
+str.BufAppendInt(b, fam as i64)
+str.BufAppendChar(b, 124)
+str.BufAppend(b, labels)
+key := str.BufStr(b)
+str.BufFree(b)
+if _index.Has(key):
+row := _index.Get(key)
+mem.Free(key as void*)
+ret row
+end
+row := _line_fam.Len()
+_line_fam.Push(fam)
+_line_labels.Push(str.Clone(labels))
+_index.Put(key, row)
+repeat _STRIDE:
+_vals.Push(0 as i64)
+end
+ret row
+end
+func _bucket_ms(i: int): i64:
+ret match i:
+0: 5 end
+1: 10 end
+2: 25 end
+3: 50 end
+4: 100 end
+5: 250 end
+6: 500 end
+7: 1000 end
+8: 2500 end
+9: 5000 end
+else: 10000 end
+end
+end
+func _bucket_le(i: int): str:
+ret match i:
+0: "0.005" end
+1: "0.01" end
+2: "0.025" end
+3: "0.05" end
+4: "0.1" end
+5: "0.25" end
+6: "0.5" end
+7: "1" end
+8: "2.5" end
+9: "5" end
+10: "10" end
+else: "+Inf" end
+end
+end
+func _add(id: int, kind: int, labels: str, n: i64, set: bool):
+if id < 0: ret end
+sync.Lock(_mu)
+if id >= _fam_kind.Len() or _fam_kind.Get(id) != kind:
+sync.Unlock(_mu)
+ret
+end
+at := _row(id, labels) * _STRIDE
+if set:
+_vals.Set(at, n)
+else:
+_vals.Set(at, _vals.Get(at) + n)
+end
+sync.Unlock(_mu)
+end
+func _read(id: int, kind: int): i64:
+if id < 0: ret 0 end
+sync.Lock(_mu)
+mut v := 0 as i64
+if id < _fam_kind.Len() and _fam_kind.Get(id) == kind:
+at := _row(id, "") * _STRIDE
+v = _vals.Get(at)
+end
+sync.Unlock(_mu)
+ret v
+end
+func _escape(b &: str.StringBuilder, s: str, quotes: bool):
+repeat s.Len() in i:
+ch := _byte(s, i)
+if ch == 92 or (quotes and ch == 34):
+str.BufAppendChar(b, 92)
+str.BufAppendChar(b, ch)
+else ch == 10:
+str.BufAppend(b, "\\n")
+else:
+str.BufAppendChar(b, ch)
+end
+end
+end
+func _secs(b &: str.StringBuilder, ms: i64):
+str.BufAppendInt(b, ms / 1000)
+rest := ms % 1000
+if rest == 0: ret end
+str.BufAppendChar(b, 46)
+if rest < 100: str.BufAppendChar(b, 48) end
+if rest < 10: str.BufAppendChar(b, 48) end
+str.BufAppendInt(b, rest)
+end
+func _line(b &: str.StringBuilder, name: str, suffix: str, labels: str, extra: str):
+str.BufAppend(b, name)
+str.BufAppend(b, suffix)
+if labels.Len() > 0 or extra.Len() > 0:
+str.BufAppendChar(b, 123)
+str.BufAppend(b, labels)
+if labels.Len() > 0 and extra.Len() > 0: str.BufAppendChar(b, 44) end
+str.BufAppend(b, extra)
+str.BufAppendChar(b, 125)
+end
+str.BufAppendChar(b, 32)
+end
+@en "NewCounter"
+@fa "شمارنده جدید"
+pub func NewCounter(name: str, help: str): Counter:
+ret Counter { id = _register(name, help, _KIND_COUNTER) }
+end
+@en "NewGauge"
+@fa "اندازه‌سنج جدید"
+pub func NewGauge(name: str, help: str): Gauge:
+ret Gauge { id = _register(name, help, _KIND_GAUGE) }
+end
+@en "NewHistogram"
+@fa "هیستوگرام جدید"
+pub func NewHistogram(name: str, help: str): Histogram:
+ret Histogram { id = _register(name, help, _KIND_HISTOGRAM) }
+end
+@en "Label"
+@fa "برچسب"
+pub func Label(name: str, value: str): str:
+mut b := str.NewBuilder()
+str.BufAppend(b, name)
+str.BufAppend(b, "=\"")
+_escape(b, value, true)
+str.BufAppendChar(b, 34)
+out := str.BufStr(b)
+str.BufFree(b)
+ret out
+end
+@en "Inc"
+@fa "افزایش یک"
+pub func Inc(c: Counter):
+_add(c.id, _KIND_COUNTER, "", 1 as i64, false)
+end
+@en "Add"
+@fa "افزودن"
+pub func Add(c: Counter, n: i64):
+if n < 0: ret end
+_add(c.id, _KIND_COUNTER, "", n, false)
+end
+@en "IncLabels"
+@fa "افزایش یک با برچسب"
+pub func IncLabels(c: Counter, labels: str):
+_add(c.id, _KIND_COUNTER, labels, 1 as i64, false)
+end
+@en "AddLabels"
+@fa "افزودن با برچسب"
+pub func AddLabels(c: Counter, labels: str, n: i64):
+if n < 0: ret end
+_add(c.id, _KIND_COUNTER, labels, n, false)
+end
+@en "CounterValue"
+@fa "مقدار شمارنده"
+pub func CounterValue(c: Counter): i64:
+ret _read(c.id, _KIND_COUNTER)
+end
+@en "GaugeSet"
+@fa "تنظیم اندازه‌سنج"
+pub func GaugeSet(g: Gauge, n: i64):
+_add(g.id, _KIND_GAUGE, "", n, true)
+end
+@en "GaugeAdd"
+@fa "افزودن به اندازه‌سنج"
+pub func GaugeAdd(g: Gauge, n: i64):
+_add(g.id, _KIND_GAUGE, "", n, false)
+end
+@en "GaugeSetLabels"
+@fa "تنظیم اندازه‌سنج با برچسب"
+pub func GaugeSetLabels(g: Gauge, labels: str, n: i64):
+_add(g.id, _KIND_GAUGE, labels, n, true)
+end
+@en "GaugeValue"
+@fa "مقدار اندازه‌سنج"
+pub func GaugeValue(g: Gauge): i64:
+ret _read(g.id, _KIND_GAUGE)
+end
+@en "ObserveLabels"
+@fa "ثبت مشاهده با برچسب"
+pub func ObserveLabels(h: Histogram, labels: str, ms: i64):
+if h.id < 0: ret end
+sync.Lock(_mu)
+if h.id >= _fam_kind.Len() or _fam_kind.Get(h.id) != _KIND_HISTOGRAM:
+sync.Unlock(_mu)
+ret
+end
+mut v := ms
+if v < 0: v = 0 as i64 end
+at := _row(h.id, labels) * _STRIDE
+_vals.Set(at, _vals.Get(at) + 1)
+_vals.Set(at + 1, _vals.Get(at + 1) + v)
+repeat _BUCKETS in i:
+if i == _BUCKETS - 1 or v <= _bucket_ms(i):
+_vals.Set(at + 2 + i, _vals.Get(at + 2 + i) + 1)
+end
+end
+sync.Unlock(_mu)
+end
+@en "Observe"
+@fa "ثبت مشاهده"
+pub func Observe(h: Histogram, ms: i64):
+ObserveLabels(h, "", ms)
+end
+@en "HistogramCount"
+@fa "تعداد هیستوگرام"
+pub func HistogramCount(h: Histogram): i64:
+ret _read(h.id, _KIND_HISTOGRAM)
+end
+@en "Render"
+@fa "متن خروجی"
+pub func Render(): str:
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+sync.Lock(_mu)
+repeat _fam_name.Len() in f:
+name := _fam_name.Get(f)
+kind := _fam_kind.Get(f)
+str.BufAppend(b, "# HELP ")
+str.BufAppend(b, name)
+str.BufAppendChar(b, 32)
+_escape(b, _fam_help.Get(f), false)
+str.BufAppendChar(b, 10)
+str.BufAppend(b, "# TYPE ")
+str.BufAppend(b, name)
+str.BufAppendChar(b, 32)
+if kind == _KIND_COUNTER:
+str.BufAppend(b, "counter")
+else kind == _KIND_GAUGE:
+str.BufAppend(b, "gauge")
+else:
+str.BufAppend(b, "histogram")
+end
+str.BufAppendChar(b, 10)
+repeat _line_fam.Len() in k:
+if _line_fam.Get(k) != f: continue end
+labels := _line_labels.Get(k)
+at := k * _STRIDE
+if kind == _KIND_HISTOGRAM:
+repeat _BUCKETS in i:
+le := "le=\"" + _bucket_le(i) + "\""
+_line(b, name, "_bucket", labels, le)
+str.BufAppendInt(b, _vals.Get(at + 2 + i))
+str.BufAppendChar(b, 10)
+mem.Free(le as void*)
+end
+_line(b, name, "_sum", labels, "")
+_secs(b, _vals.Get(at + 1))
+str.BufAppendChar(b, 10)
+_line(b, name, "_count", labels, "")
+str.BufAppendInt(b, _vals.Get(at))
+str.BufAppendChar(b, 10)
+else:
+_line(b, name, "", labels, "")
+str.BufAppendInt(b, _vals.Get(at))
+str.BufAppendChar(b, 10)
+end
+end
+end
+sync.Unlock(_mu)
+ret str.BufStr(b)
+end
+@en "Handler"
+@fa "کنترل کننده"
+pub func Handler(h: i64):
+text := Render()
+http.SetHeader(h, "Cache-Control", "no-store")
+http.Bytes(h, "text/plain; version=0.0.4; charset=utf-8", text as void*, text.Len())
+mem.Free(text as void*)
+end
 @en "net/mime"
 @fa "مایم"
 package mime
@@ -501949,6 +502399,7 @@ import net.http
 import net.router
 import net.mime
 import net.devreload
+import net.metrics
 import net.internal.rendergate
 import io
 import encoding.json
@@ -502027,6 +502478,9 @@ mut _pc_limit := _CACHE_MAX_BYTES
 mut _pc_cap_h := Vector {} as Vector<i64>
 mut _pc_cap_body := Vector {} as Vector<str>
 mut _pc_cap_bad := Vector {} as Vector<bool>
+mut _mx_on := false
+mut _mx_req := metrics.NewCounter("ssr_requests_total", "Requests answered, by method, kind and status.")
+mut _mx_time := metrics.NewHistogram("ssr_request_duration_seconds", "Time from the start of a request to its answer.")
 @en "RequestInfo"
 @fa "اطلاعات‌درخواست"
 pub struct RequestInfo:
@@ -503375,6 +503829,69 @@ if not done:
 _form_page(c, 500, "Internal error", "")
 end
 end
+func _mx_method(m: str): str:
+ret match m:
+"GET": "GET" end
+"HEAD": "HEAD" end
+"POST": "POST" end
+"PUT": "PUT" end
+"DELETE": "DELETE" end
+"PATCH": "PATCH" end
+"OPTIONS": "OPTIONS" end
+else: "other" end
+end
+end
+func _mx_done(c: i64, kind: str, began: i64):
+ms := sync.NowMs() - began
+m := metrics.Label("method", _mx_method(http.Method(c)))
+k := metrics.Label("kind", kind)
+s := metrics.Label("status", conv.FormatInt(http.Status(c) as i64))
+labels := m + "," + k + "," + s
+metrics.IncLabels(_mx_req, labels)
+metrics.ObserveLabels(_mx_time, k, ms)
+_free(m)
+_free(k)
+_free(s)
+_free(labels)
+end
+func _mx_fallback(c: i64):
+if not _mx_on:
+_fallback(c)
+ret
+end
+began := sync.NowMs()
+_fallback(c)
+_mx_done(c, "page", began)
+end
+func _mx_fn(c: i64):
+if not _mx_on:
+_fn_endpoint(c)
+ret
+end
+began := sync.NowMs()
+_fn_endpoint(c)
+_mx_done(c, "function", began)
+end
+func _mx_form(c: i64):
+if not _mx_on:
+_form_endpoint(c)
+ret
+end
+began := sync.NowMs()
+_form_endpoint(c)
+_mx_done(c, "form", began)
+end
+func _mx_endpoint(c: i64):
+want := env.Get("SALAM_SSR_METRICS_TOKEN")
+if want.Len() > 0:
+given := http.Header(c, "Authorization")
+if not str.StartsWith(given, "Bearer ") or not _same(want, given.Substr(7, given.Len() - 7)):
+_reject(c, 403, "forbidden")
+ret
+end
+end
+metrics.Handler(c)
+end
 @en "SetDevProxy"
 @fa "تنظیم پروکسی توسعه"
 pub func SetDevProxy(rules: str, strip: bool):
@@ -503701,11 +504218,16 @@ end
 @fa "نصب"
 pub func Mount(r &: router.Router):
 SetGzipFromEnv()
-router.Post(r, "/_salam/fn/:name", _fn_endpoint)
-router.Post(r, "/_salam/form/:name", _form_endpoint)
+path := env.Get("SALAM_SSR_METRICS")
+if str.StartsWith(path, "/") and not str.StartsWith(path, "/_salam/"):
+_mx_on = true
+router.Get(r, path, _mx_endpoint)
+end
+router.Post(r, "/_salam/fn/:name", _mx_fn)
+router.Post(r, "/_salam/form/:name", _mx_form)
 router.Get(r, "/_salam/session", _session_endpoint)
 router.Post(r, "/_salam/cache/purge", _cache_endpoint)
-router.SetFallback(r, _fallback)
+router.SetFallback(r, _mx_fallback)
 end
 @en "SetCache"
 @fa "تنظیم حافظه نهان"
@@ -572306,7 +572828,9 @@ end
 @en "BufAppendChar"
 @fa "افزودن نویسه به بافر"
 pub func BufAppendChar(b &: StringBuilder, code: int):
+if b.len + 2 > b.cap:
 _buf_ensure(b, b.len + 1)
+end
 p := b.data as i8*
 p[b.len as int] = code as i8
 b.len++

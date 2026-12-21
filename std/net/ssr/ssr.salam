@@ -82,6 +82,8 @@ mut _form_fe := Vector {} as Vector<str>
 
 mut _form_vals := Vector {} as Vector<str>
 
+mut _form_parts := Vector {} as Vector<i64>
+
 mut _vw_h := Vector {} as Vector<i64>
 
 mut _vw_path := Vector {} as Vector<str>
@@ -201,6 +203,61 @@ mut _access_log := false
 mut _mx_req := metrics.NewCounter("ssr_requests_total", "Requests answered, by method, kind and status.")
 
 mut _mx_time := metrics.NewHistogram("ssr_request_duration_seconds", "Time from the start of a request to its answer.")
+
+@en "FormUpload"
+@fa "بارگذاری فرم"
+pub struct FormUpload:
+    @en "field"
+    @fa "نام ورودی"
+    pub field: str = ""
+    @en "filename"
+    @fa "نام پرونده"
+    pub filename: str = ""
+    @en "content_type"
+    @fa "نوع محتوا"
+    pub content_type: str = ""
+    @en "size"
+    @fa "اندازه"
+    pub size: int = 0
+
+    @en "Found"
+    @fa "رسیده است"
+    pub func Found(): bool: ret this.filename.Len() > 0 end
+
+    @en "Text"
+    @fa "متن"
+    pub func Text(): str:
+        parts := _form_held()
+        at := _part_at(parts, this.field)
+        if at < 0: ret str.Clone("") end
+        box := (parts as void*) as mime.MultipartParts*
+        part := box[0].items.Get(at)
+        if part.path.Len() > 0: ret os.ReadFile(part.path) end
+        n := part.body.len
+        out := mem.Allocate((n + 1) as u64)
+        if n > 0: mem.Copy(out, part.body.data, n as u64) end
+        (out as u8*)[n] = 0 as u8
+        ret out as str
+    end
+
+    @en "Save"
+    @fa "ذخیره"
+    pub func Save(path: str): bool:
+        parts := _form_held()
+        at := _part_at(parts, this.field)
+        if at < 0: ret false end
+        box := (parts as void*) as mime.MultipartParts*
+        part := box[0].items.Get(at)
+        if part.path.Len() > 0: ret os.Copy(part.path, path) == 0 end
+        mut sink := compress.SinkOpen(path, part.body.len as i64)
+        mut ok := not sink.failed
+        if ok and part.body.len > 0:
+            ok = compress.SinkWrite(sink, part.body.data, part.body.len)
+        end
+        closed := compress.SinkClose(sink)
+        ret ok and closed
+    end
+end
 
 @en "RequestInfo"
 @fa "اطلاعات‌درخواست"
@@ -1595,8 +1652,9 @@ func _form_active(h: i64): bool:
     ret live
 end
 
-func _form_begin(h: i64):
+func _form_begin(h: i64, parts: i64):
     sync.Lock(_mu)
+    _form_parts.Push(parts)
     _form_h.Push(h)
     _form_err.Push(str.Clone(""))
     _form_st.Push(0)
@@ -1619,6 +1677,8 @@ func _form_end(h: i64):
         _form_st.Set(i, _form_st.Get(last))
         _form_fe.Set(i, _form_fe.Get(last))
         _form_vals.Set(i, _form_vals.Get(last))
+        _form_parts.Set(i, _form_parts.Get(last))
+        _form_parts.Pop()
         _form_h.Pop()
         _form_err.Pop()
         _form_st.Pop()
@@ -1629,6 +1689,48 @@ func _form_end(h: i64):
         _free(oldv)
     end
     sync.Unlock(_mu)
+end
+
+func _form_held(): i64:
+    h := _current()
+    mut held := 0 as i64
+    sync.Lock(_mu)
+    i := _form_find(h)
+    if i >= 0: held = _form_parts.Get(i) end
+    sync.Unlock(_mu)
+    ret held
+end
+
+func _base_name(name: str): str:
+    mut start := 0
+    n := str.ByteLen(name)
+    p := (name as void*) as i8*
+    mut i := 0
+    until i < n:
+        ch := (p[i] as int) & 255
+        if ch == 47 or ch == 92: start = i + 1 end
+        i++
+    end
+    out := name.Substr(start, n - start)
+    if out == "." or out == "..":
+        _free(out)
+        ret str.Clone("")
+    end
+    ret out
+end
+
+func _part_at(held: i64, field: str): int:
+    if held == (0 as i64): ret -1 end
+    box := (held as void*) as mime.MultipartParts*
+    parts := box[0]
+    n := parts.items.Len()
+    mut i := 0
+    until i < n:
+        part := parts.items.Get(i)
+        if part.name == field and part.filename.Len() > 0: ret i end
+        i++
+    end
+    ret -1
 end
 
 func _form_errors(h: i64): str:
@@ -2028,11 +2130,13 @@ func _field_tag(tag: str, name: str, kind: str, vals: str, fields: Vector<str>):
             mine = str.Clone("on")
         end
         mut extra := ""
-        if mine == value: extra = "checked" end
+        plain := _unescape(mine)
+        if plain == value: extra = "checked" end
         next := _tag_set(out, "checked", extra)
         _free(out)
         out = next
         _free(mine)
+        _free(plain)
     else:
         e := _html_text(value)
         attr := _cat3("value=\"", e, "\"")
@@ -2043,6 +2147,101 @@ func _field_tag(tag: str, name: str, kind: str, vals: str, fields: Vector<str>):
         _free(attr)
     end
     _free(value)
+    ret out
+end
+
+func _unescape(s: str): str:
+    n := str.ByteLen(s)
+    p := (s as void*) as i8*
+    mut sb := str.NewBuilder()
+    mut i := 0
+    until i < n:
+        mut code := (p[i] as int) & 255
+        mut step := 1
+        if code == 38:
+            if _ci_at(p, n, i, "&amp;"): step = 5
+            else _ci_at(p, n, i, "&lt;"):
+                code = 60
+                step = 4
+            else _ci_at(p, n, i, "&gt;"):
+                code = 62
+                step = 4
+            else _ci_at(p, n, i, "&quot;"):
+                code = 34
+                step = 6
+            else _ci_at(p, n, i, "&#x27;"):
+                code = 39
+                step = 6
+            else _ci_at(p, n, i, "&#39;"):
+                code = 39
+                step = 5
+            end
+        end
+        str.BufAppendChar(sb, code)
+        i += step
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _option_is(html: str, tag: str, from: int, stop: int, value: str): bool:
+    p := (html as void*) as i8*
+    mut sp := Vector {} as Vector<int>
+    mut raw := str.Clone("")
+    if _attr_at(tag, "value", sp):
+        _free(raw)
+        raw = tag.Substr(sp.Get(2), sp.Get(3) - sp.Get(2))
+    else:
+        mut close := _ci_find(p, stop, from, "<")
+        if close < 0: close = stop end
+        text := html.Substr(from, close - from)
+        _free(raw)
+        raw = str.Trim(text)
+        _free(text)
+    end
+    sp.Free()
+    got := _unescape(raw)
+    same := got == value
+    _free(raw)
+    _free(got)
+    ret same
+end
+
+func _options_pick(html: str, from: int, stop: int, value: str): str:
+    p := (html as void*) as i8*
+    mut sb := str.NewBuilder()
+    mut copied := from
+    mut picked := false
+    mut i := _ci_find(p, stop, from, "<option")
+    until i >= 0:
+        mut after := 0
+        if i + 7 < stop: after = (p[i + 7] as int) & 255 end
+        e := _tag_end(p, stop, i)
+        if e < 0: break end
+        if _is_ws(after) or after == 62 or after == 47:
+            tag := html.Substr(i, e - i + 1)
+            mut extra := ""
+            if not picked and _option_is(html, tag, e + 1, stop, value):
+                extra = "selected"
+                picked = true
+            end
+            next := _tag_set(tag, "selected", extra)
+            _app(sb, html, copied, i)
+            str.BufAppend(sb, next)
+            copied = e + 1
+            _free(next)
+            _free(tag)
+        end
+        i = _ci_find(p, stop, e + 1, "<option")
+    end
+    _app(sb, html, copied, stop)
+    mut out := str.BufStr(sb)
+    str.BufFree(sb)
+    if not picked:
+        _free(out)
+        out = html.Substr(from, stop - from)
+    end
     ret out
 end
 
@@ -2190,7 +2389,16 @@ func _form_decorate(source: str, act: str, fe: str, vals: str): str:
                 if close >= 0:
                     mut ce := _tag_end(p, n, close)
                     if ce < 0: ce = close end
-                    _app(sb, html, e + 1, ce + 1)
+                    if name.Len() > 0 and json.Has(vals, name):
+                        v := json.Get(vals, name)
+                        options := _options_pick(html, e + 1, close, v)
+                        str.BufAppend(sb, options)
+                        _free(v)
+                        _free(options)
+                        _app(sb, html, close, ce + 1)
+                    else:
+                        _app(sb, html, e + 1, ce + 1)
+                    end
                     after = ce + 1
                 end
                 _err_after(sb, name, fields, messages, placed)
@@ -2479,8 +2687,22 @@ func _form_kind(c: i64): int:
     ret out
 end
 
-func _form_args_parts(c: i64): str:
-    mut parts := http.Multipart(c)
+func _parts_read(c: i64): i64:
+    box := mem.AllocateZeroed(size(mime.MultipartParts)) as mime.MultipartParts*
+    box[0] = http.Multipart(c)
+    ret (box as void*) as i64
+end
+
+func _parts_drop(held: i64):
+    if held == (0 as i64): ret end
+    box := (held as void*) as mime.MultipartParts*
+    mime.FreeMultipart(box[0])
+    mem.Free(box as void*)
+end
+
+func _form_args_parts(held: i64): str:
+    box := (held as void*) as mime.MultipartParts*
+    parts := box[0]
     mut sb := str.NewBuilder()
     str.BufAppend(sb, "{")
     mut seen := HashMap {} as HashMap<str, bool>
@@ -2514,7 +2736,6 @@ func _form_args_parts(c: i64): str:
         it.Next()
     end
     seen.Free()
-    mime.FreeMultipart(parts)
     ret out
 end
 
@@ -2548,17 +2769,20 @@ func _form_run(c: i64, fn: i64):
         _form_page(c, 413, "The form is too large", "")
         ret
     end
+    mut held := 0 as i64
     mut args := ""
     if kind == 2:
-        args = _form_args_parts(c)
+        held = _parts_read(c)
+        args = _form_args_parts(held)
     else:
         args = _form_args(http.Body(c))
     end
-    _form_begin(c)
+    _form_begin(c, held)
     _enter(c, args)
     callhandler(fn, c)
     done := _leave()
     _form_end(c)
+    _parts_drop(held)
     _free(args)
     if not done:
         _form_page(c, 500, "Internal error", "")
@@ -3090,6 +3314,23 @@ pub func FormError(field: str, message: str):
     sync.Unlock(_mu)
     _free(rec)
     _free(item)
+end
+
+@en "FormFile"
+@fa "پرونده فرم"
+pub func FormFile(field: str): FormUpload:
+    mut out := FormUpload {}
+    parts := _form_held()
+    at := _part_at(parts, field)
+    if at < 0: ret out end
+    box := (parts as void*) as mime.MultipartParts*
+    part := box[0].items.Get(at)
+    c := _current()
+    out.field = http.Own(c, str.Clone(field))
+    out.filename = http.Own(c, _base_name(part.filename))
+    out.content_type = http.Own(c, str.Clone(part.content_type))
+    out.size = part.path.Len() > 0 ? part.size : part.body.len
+    ret out
 end
 
 @en "PagePath"

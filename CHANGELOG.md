@@ -169,14 +169,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
-<<<<<<< HEAD
-
 - The `http` event loop on Linux no longer keeps a connection, and its descriptor, when the client closes or half closes it in the middle of a request. Over TLS this leaked a descriptor for every such client (#6291).
-
-=======
-
 - The ownership check also follows a callback that the calling function got as a parameter and hands on with a row (`apply(f, row)`), when every caller passes a lambda that grows it, and a callback in a `mut` struct field whose other fields are assigned. Both are E258 now; before, they compiled and read freed memory. Part of #5391.
-  > > > > > > > origin/main
 - `net.http`: a server without the event loop (TLS, `SALAM_HTTP_EVENTS=0`, tcc, other systems) no longer lets a client hold a worker by sending a TLS record one byte at a time, and a request head must be complete within 20 seconds, as under the event loop (#6115).
 - `db.postgres`: a program built with the database mock compiles again. The mock lacked the functions behind `CopyFrom` and `CopyTo`, which now report failure there.
 - `salam test --cover` also covers the files of a package directory and of a local package that a test reaches, writes function and branch records to the lcov file and the table, and has `--cover-min=PERCENT` to fail a run below a line coverage (#376).

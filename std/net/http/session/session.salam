@@ -92,6 +92,9 @@ pub interface Store:
     @en "Cleanup"
     @fa "پاکسازی"
     func Cleanup(now: i64): int
+    @en "DeleteByValue"
+    @fa "حذف با مقدار"
+    func DeleteByValue(key: str, value: str): int
 end
 
 @en "MemoryStore"
@@ -116,6 +119,9 @@ pub struct MemoryStore:
     @en "Cleanup"
     @fa "پاکسازی"
     pub func Cleanup(now: i64): int: ret _mem_cleanup(now) end
+    @en "DeleteByValue"
+    @fa "حذف با مقدار"
+    pub func DeleteByValue(key: str, value: str): int: ret _mem_delete_by_value(key, value) end
 end
 
 @en "SqlStore"
@@ -223,6 +229,33 @@ pub struct SqlStore:
         sync.Unlock(this.lock)
         ret n
     end
+
+    @en "DeleteByValue"
+    @fa "حذف با مقدار"
+    pub func DeleteByValue(key: str, value: str): int:
+        mut dead := Vector {} as Vector<str>
+        sync.Lock(this.lock)
+        r := this.conn.Query("SELECT id, data FROM " + this.table)
+        if r.Ok():
+            until r.Next():
+                mut items := _decode_items(r.Text(1))
+                if items.Has(key) and items.Get(key) == value:
+                    dead.Push(r.Text(0))
+                end
+                items.Free()
+            end
+        end
+        db.FreeRows(r)
+        repeat dead.Len() in i:
+            this.conn.Exec(
+                "DELETE FROM " + this.table + " WHERE id = " + this.conn.Quote(dead.Get(i))
+            )
+        end
+        sync.Unlock(this.lock)
+        n := dead.Len()
+        defer dead.Free()
+        ret n
+    end
 end
 
 @en "RedisStore"
@@ -281,6 +314,31 @@ pub struct RedisStore:
     pub func Cleanup(_now: i64): int:
         ret 0
     end
+
+    @en "DeleteByValue"
+    @fa "حذف با مقدار"
+    pub func DeleteByValue(key: str, value: str): int:
+        sync.Lock(this.lock)
+        n := _redis_delete_by_value(this.client, this.prefix, key, value)
+        sync.Unlock(this.lock)
+        ret n
+    end
+end
+
+func _redis_delete_by_value(c: redis.Client, prefix: str, key: str, value: str): int:
+    mut n := 0
+    keys := redis.Keys(c, prefix + "*")
+    repeat keys.Len() in i:
+        id := keys.Get(i).Substr(prefix.Len(), keys.Get(i).Len() - prefix.Len())
+        mut s := _redis_load(c, prefix, id)
+        if s.id != "" and s.data.items.Has(key) and s.data.items.Get(key) == value:
+            redis.Del(c, prefix + id)
+            n++
+        end
+        s.data.items.Free()
+    end
+    keys.FreeAll()
+    ret n
 end
 
 func _redis_load(c: redis.Client, prefix: str, id: str): Session:
@@ -392,6 +450,26 @@ func _mem_cleanup(now: i64): int:
     until it.HasNext():
         s := it.Value()
         if _is_expired(s, now):
+            dead.Push(it.Key())
+        end
+        it.Next()
+    end
+    repeat dead.Len() in i:
+        _drop_stored(dead.Get(i))
+    end
+    sync.Unlock(_mu)
+    n := dead.Len()
+    defer dead.Free()
+    ret n
+end
+
+func _mem_delete_by_value(key: str, value: str): int:
+    mut dead := Vector {} as Vector<str>
+    sync.Lock(_mu)
+    it := _sessions.Iter()
+    until it.HasNext():
+        s := it.Value()
+        if s.data.items.Has(key) and s.data.items.Get(key) == value:
             dead.Push(it.Key())
         end
         it.Next()
@@ -559,6 +637,10 @@ pub func Save(s: Session): _active().Save(s) end
 @en "Destroy"
 @fa "نابودسازی"
 pub func Destroy(id: str): _active().Delete(id) end
+
+@en "DestroyByValue"
+@fa "نابودسازی با مقدار"
+pub func DestroyByValue(key: str, value: str): int: ret _active().DeleteByValue(key, value) end
 
 @en "StoreValue"
 @fa "ذخیره مقدار"

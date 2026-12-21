@@ -167,6 +167,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ### Fixed
 
 - The language server checks a project with `[features]` the way `salam build` does: the `default` features are on, and the new `profile` and `features` settings choose others. Before, code under `if NAME:` of a feature was always read as off. Part of #5876.
+- A page server passes the trace of a request on: `ssr.OutboundGet` and `ssr.OutboundPost` send a `traceparent` header (the trace id of the request with a new span id, unless the call already has one), `ssr.TraceParent()` gives the same header for other clients, and with `SALAM_SSR_ACCESS_LOG=1` a request without the header gets a new trace, so the page server and the API log the same id. Fixes #5875.
 - A `catch` that ends with a `ret` computing a number from the error, such as `ret e.message.Len() + 1`, releases the error text now instead of leaking it. Part of #4452.
 - `api`: a handler whose output struct is kept in a local and then gets a list through one of its own methods no longer has that list freed by the wrapper, which left `store/` reading freed memory. Fixes #6245.
 - `api`: the lists of an output struct are also freed when local lists go into a struct kept in a local before it is returned, and when the list is up to three structs inside the output. Part of #5873.

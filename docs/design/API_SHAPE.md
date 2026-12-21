@@ -1338,8 +1338,10 @@ How it works:
   (about 100 bytes for a short list on each call) and nothing is freed twice.
   Only the buffer of the list is freed, not what its items point to. An output
   struct of the project (not a generic one) frees each of its public `Vector`
-  fields the same way, when every field the handler sets is fresh and no local
-  list is named in two fields. The struct may be written at the `ret` or kept in
+  fields the same way, when every field the handler sets is fresh. One local
+  `Vector` named in two fields of the same struct is freed once (the wrapper
+  skips a field whose buffer is the same as that of a later field); a local
+  list named in two different structs is not freed. The struct may be written at the `ret` or kept in
   one local first; a local list that goes into such a local struct is followed
   when it is not used again after that line. A method call on the local struct
   keeps today's behaviour, because the method may store a list that somebody

@@ -164,6 +164,8 @@ SCV_API void scv_dnn_free(cv_net_t *net);
 SCV_API int32_t scv_dnn_set_input(cv_net_t *net, cv_mat_t *mat, double scale,
                                   double mean_r, double mean_g, double mean_b,
                                   int32_t swap_rb, int32_t width, int32_t height);
+SCV_API int32_t scv_dnn_has_target(int32_t backend, int32_t target);
+SCV_API int32_t scv_dnn_set_backend(cv_net_t *net, int32_t backend, int32_t target);
 SCV_API cv_mat_t *scv_dnn_forward(cv_net_t *net);
 SCV_API cv_mat_t *scv_dnn_forward_named(cv_net_t *net, const char *layer_name);
 

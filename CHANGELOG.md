@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A new package `net.attest` (Persian `شبکه.گواهی دستگاه`) checks on a Salam server what a phone proves about a key and an app: `VerifyAndroidKey` reads an Android key attestation chain and its record (challenge, protection level, verified boot, package, signers, key), `VerifyAppAttest` and `VerifyAppAssertion` check Apple App Attest objects and assertions (CBOR, chain, nonce, key id, counter), and `DecodeIntegrityToken` and `VerifyIntegrityVerdict` open and check Play Integrity verdicts. It holds no root certificates and does not read revocation lists. Tested with the sample chains Google publishes, two real iOS 14 attestations from an open source project and generated chains; not tried with a Google made token or on a phone. Part of #5690.
 - A new package `encoding.pdf417` (Persian `کدگذاری.پی‌دی‌اف۴۱۷`) makes PDF417 barcodes from any text with numeric and byte compaction, 0 to 8 error correction levels and SVG and image output. Checked against zxing-cpp on 33 symbols.
 - `encoding.datamatrix.Decode` (Persian `خواندن`) reads square DataMatrix symbols from their modules, in every encodation mode (ASCII, C40, Text, X12, EDIFACT, base 256), and repairs damaged modules. Checked against zxing-cpp on 50 symbols from 10 to 132 modules.
 - `encoding.qrcode.EncodeMicro` (Persian `کدگذاری میکرو`) makes Micro QR codes (M1 to M4, levels L, M and Q) and `DecodeCode` reads them. Checked against zxing-cpp both ways.

@@ -1,0 +1,275 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package attest
+
+import crypto
+import encoding
+import str
+
+const _PEM_BEGIN := "-----BEGIN CERTIFICATE-----"
+const _PEM_END := "-----END CERTIFICATE-----"
+
+struct Tlv:
+    pub cls: int = 0
+    pub cons: bool = false
+    pub num: int = 0
+    pub from: int = 0
+    pub at: int = 0
+    pub n: int = 0
+    pub next: int = 0
+    pub ok: bool = false
+end
+
+func _tlv(data: Vector<u8>, at: int, stop: int): Tlv:
+    mut t := Tlv {}
+    if at < 0 or stop > data.Len() or at + 2 > stop:
+        ret t
+    end
+    first := data.Get(at) as int
+    t.cls = first >> 6
+    t.cons = (first & 32) != 0
+    t.num = first & 31
+    mut p := at + 1
+    if t.num == 31:
+        t.num = 0
+        mut groups := 0
+        mut more := true
+        until more:
+            if p >= stop or groups == 3:
+                ret t
+            end
+            b := data.Get(p) as int
+            if groups == 0 and b == 128:
+                ret t
+            end
+            p++
+            groups++
+            t.num = t.num * 128 + (b & 127)
+            more = (b & 128) != 0
+        end
+        if t.num < 31:
+            ret t
+        end
+    end
+    if p >= stop:
+        ret t
+    end
+    size := data.Get(p) as int
+    p++
+    mut n := size
+    if size >= 128:
+        k := size & 127
+        if k == 0 or k > 3 or p + k > stop:
+            ret t
+        end
+        n = 0
+        repeat k in i:
+            n = n * 256 + (data.Get(p + i) as int)
+        end
+        p += k
+        if n < 128:
+            ret t
+        end
+    end
+    if n > stop - p:
+        ret t
+    end
+    t.from = at
+    t.at = p
+    t.n = n
+    t.next = p + n
+    t.ok = true
+    ret t
+end
+
+func _is(t: Tlv, cls: int, num: int): bool:
+    ret t.ok and t.cls == cls and t.num == num
+end
+
+func _is_seq(t: Tlv): bool:
+    ret _is(t, 0, 16) and t.cons
+end
+
+func _inside(data: Vector<u8>, t: Tlv): Tlv:
+    ret _tlv(data, t.at, t.at + t.n)
+end
+
+func _after(data: Vector<u8>, parent: Tlv, t: Tlv): Tlv:
+    ret _tlv(data, t.next, parent.at + parent.n)
+end
+
+func _int_of(data: Vector<u8>, t: Tlv): i64:
+    if not t.ok or t.cons or t.n < 1 or t.n > 8:
+        ret -1
+    end
+    if (data.Get(t.at) as int) >= 128:
+        ret -1
+    end
+    mut v := 0 as i64
+    repeat t.n in i:
+        v = v * (256 as i64) + (data.Get(t.at + i) as i64)
+    end
+    ret v
+end
+
+func _tagged(data: Vector<u8>, list: Tlv, num: int): Tlv:
+    mut item := _inside(data, list)
+    until item.ok:
+        if item.cls == 2 and item.num == num and item.cons:
+            ret _inside(data, item)
+        end
+        item = _after(data, list, item)
+    end
+    ret Tlv {}
+end
+
+func _place(data: Vector<u8>, at: int): void*:
+    ret ((data.data as i64) + (at as i64)) as void*
+end
+
+func _room(n: int): Vector<u8>:
+    mut out := Vector {} as Vector<u8>
+    out.Alloc(n)
+    ret out
+end
+
+func _sha256(data: Vector<u8>, at: int, n: int): Vector<u8>:
+    out := _room(32)
+    crypto.Sha256Bytes(_place(data, at), n, out.data as void*)
+    ret out
+end
+
+func _hex(data: Vector<u8>, at: int, n: int): str:
+    digits := ("0123456789abcdef" as void*) as u8*
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    repeat n in i:
+        b := data.Get(at + i) as int
+        str.BufAppendChar(out, digits[b >> 4] as int)
+        str.BufAppendChar(out, digits[b & 15] as int)
+    end
+    ret str.BufStr(out)
+end
+
+func _text_of(data: Vector<u8>, at: int, n: int): str:
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    repeat n in i:
+        str.BufAppendChar(out, data.Get(at + i) as int)
+    end
+    ret str.BufStr(out)
+end
+
+func _text(data: Vector<u8>, t: Tlv): str:
+    ret _text_of(data, t.at, t.n)
+end
+
+func _same_bytes(a: Vector<u8>, a_at: int, b: Vector<u8>, b_at: int, n: int): bool:
+    mut different := 0
+    repeat n in i:
+        different |= (a.Get(a_at + i) as int) ^ (b.Get(b_at + i) as int)
+    end
+    ret different == 0
+end
+
+func _same_text(a: str, b: str): bool:
+    if a.Len() != b.Len():
+        ret false
+    end
+    x := (a as void*) as u8*
+    y := (b as void*) as u8*
+    mut different := 0
+    repeat a.Len() in i:
+        different |= (x[i] as int) ^ (y[i] as int)
+    end
+    ret different == 0
+end
+
+func _first_cert(chain_pem: str): str:
+    b := chain_pem.Find(_PEM_BEGIN)
+    if b < 0:
+        ret ""
+    end
+    e := str.IndexFrom(chain_pem, _PEM_END, b)
+    if e < 0:
+        ret ""
+    end
+    ret chain_pem.Substr(b, e + _PEM_END.Len() - b) + "\n"
+end
+
+func _cert_der(pem: str): Vector<u8> throw:
+    b := pem.Find(_PEM_BEGIN)
+    e := pem.Find(_PEM_END)
+    if b < 0 or e < b:
+        throw _malformed("the certificate")
+    end
+    start := b + _PEM_BEGIN.Len()
+    ret try _decode(pem.Substr(start, e - start), "the certificate")
+end
+
+func _pem_of(data: Vector<u8>, at: int, n: int): str:
+    ret _PEM_BEGIN + "\n" + encoding.Base64EncodeBytes(_place(data, at), n) + "\n" + _PEM_END + "\n"
+end
+
+func _spki(data: Vector<u8>): Tlv:
+    cert := _tlv(data, 0, data.Len())
+    if not _is_seq(cert) or cert.next != data.Len():
+        ret Tlv {}
+    end
+    tbs := _inside(data, cert)
+    if not _is_seq(tbs):
+        ret Tlv {}
+    end
+    mut field := _inside(data, tbs)
+    if _is(field, 2, 0):
+        field = _after(data, tbs, field)
+    end
+    repeat 5:
+        field = _after(data, tbs, field)
+    end
+    if not _is_seq(field):
+        ret Tlv {}
+    end
+    ret field
+end
+
+func _p256_point(data: Vector<u8>, spki: Tlv): int:
+    algorithm := _inside(data, spki)
+    if not _is_seq(algorithm):
+        ret -1
+    end
+    ids := _inside(data, algorithm)
+    curve := _after(data, algorithm, ids)
+    ec := ids.ok and ids.cls == 0 and ids.num == 6 and ids.n == 7
+    prime := curve.ok and curve.cls == 0 and curve.num == 6 and curve.n == 8
+    if not ec or not prime:
+        ret -1
+    end
+    mut oid := Vector {} as Vector<u8>
+    defer oid.Free()
+    each b in [42, 134, 72, 206, 61, 2, 1, 42, 134, 72, 206, 61, 3, 1, 7]:
+        oid.Push(b as u8)
+    end
+    if not _same_bytes(data, ids.at, oid, 0, 7) or not _same_bytes(data, curve.at, oid, 7, 8):
+        ret -1
+    end
+    bits := _after(data, spki, algorithm)
+    if not _is(bits, 0, 3) or bits.n != 66 or data.Get(bits.at) != (0 as u8):
+        ret -1
+    end
+    if data.Get(bits.at + 1) != (4 as u8) or bits.next != spki.next:
+        ret -1
+    end
+    ret bits.at + 1
+end

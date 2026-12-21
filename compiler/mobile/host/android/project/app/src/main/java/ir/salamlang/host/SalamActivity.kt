@@ -285,6 +285,7 @@ class SalamActivity : Activity(), SurfaceHolder.Callback {
         Host.permResult(requestCode)
         Files.permission(requestCode, grantResults)
         Speech.permission(requestCode, grantResults)
+        Sensors.permission(requestCode, grantResults)
     }
 
     override fun onPause() {

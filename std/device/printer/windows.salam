@@ -1,0 +1,282 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package printer
+
+if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
+    import fs
+    import mem
+
+    extern:
+        func LoadLibraryW(name: void*): void*
+        func GetProcAddress(module: void*, name: str): void*
+        func MultiByteToWideChar(
+            code_page: u32, flags: u32, mb_str: str, mb_len: i32, wide_buf: void*, wide_len: i32
+        ): i32
+        func WideCharToMultiByte(
+            code_page: u32,
+            flags: u32,
+            wide: void*,
+            wide_len: i32,
+            out: void*,
+            out_len: i32,
+            def: void*,
+            used: void*
+        ): i32
+    end
+
+    const _local_and_connected := 6
+
+    func _w_from(text: str): void*:
+        n := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, null, 0 as i32)
+        buf := mem.AllocateZeroed(((n + 1) * 2) as u64)
+        _w := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, buf, n + 1)
+        ret buf
+    end
+
+    func _w_text(wide: void*): str:
+        if wide == null:
+            ret str.Clone("")
+        end
+        n := WideCharToMultiByte(65001 as u32, 0 as u32, wide, -1 as i32, null, 0 as i32, null, null)
+        if n <= 1:
+            ret str.Clone("")
+        end
+        buf := mem.AllocateZeroed((n + 1) as u64)
+        _w := WideCharToMultiByte(65001 as u32, 0 as u32, wide, -1 as i32, buf, n, null, null)
+        ret buf as str
+    end
+
+    func _w_proc(library: str, name: str): void*:
+        wide := _w_from(library)
+        module := LoadLibraryW(wide)
+        mem.Free(wide)
+        if module == null:
+            ret null
+        end
+        ret GetProcAddress(module, name)
+    end
+
+    func _w_spool(name: str): void*:
+        ret _w_proc("winspool.drv", name)
+    end
+
+    func _os_can_print(): bool:
+        ret _w_spool("EnumPrintersW") != null
+    end
+
+    func _os_has_dialog(): bool:
+        ret false
+    end
+
+    func _os_dialog(): bool:
+        _set_error("there is no print window here")
+        ret false
+    end
+
+    func _w_default(): str:
+        p := _w_spool("GetDefaultPrinterW")
+        if p == null:
+            ret str.Clone("")
+        end
+        ask := p as extern stdcall func (void*, void*) i32
+        count := mem.AllocateZeroed(8 as u64) as u32*
+        _a := ask(null, count as void*)
+        room := count[0] as int
+        mut name := str.Clone("")
+        if room > 0 and room < 32768:
+            buf := mem.AllocateZeroed((room * 2 + 2) as u64)
+            if ask(buf, count as void*) != 0:
+                mem.Free(name as void*)
+                name = _w_text(buf)
+            end
+            mem.Free(buf)
+        end
+        mem.Free(count as void*)
+        ret name
+    end
+
+    func _os_printers(): Vector<Printer>:
+        mut out := Vector {} as Vector<Printer>
+        p := _w_spool("EnumPrintersW")
+        if p == null:
+            _set_error("the print spooler is not available")
+            ret out
+        end
+        list := p as extern stdcall func (u32, void*, u32, void*, u32, void*, void*) i32
+        need := mem.AllocateZeroed(8 as u64) as u32*
+        count := mem.AllocateZeroed(8 as u64) as u32*
+        flags := _local_and_connected as u32
+        _a := list(flags, null, 4 as u32, null, 0 as u32, need as void*, count as void*)
+        bytes := need[0]
+        if bytes > (0 as u32):
+            block := mem.AllocateZeroed(bytes as u64)
+            if list(flags, null, 4 as u32, block, bytes, need as void*, count as void*) != 0:
+                chosen := _w_default()
+                stride := (size(usize) as int) == 8 ? 24 : 12
+                n := count[0] as int
+                repeat n in i:
+                    cell := ((block as u64) + ((i * stride) as u64)) as void**
+                    name := _w_text(cell[0])
+                    out.Push(Printer { name = name, is_default = name == chosen })
+                end
+                mem.Free(chosen as void*)
+            else:
+                _set_error("cannot list the printers")
+            end
+            mem.Free(block)
+        end
+        mem.Free(need as void*)
+        mem.Free(count as void*)
+        ret out
+    end
+
+    func _w_send_raw(printer_name: str, title: str, data: void*, n: int, copies: int): bool:
+        open_at := _w_spool("OpenPrinterW")
+        start_at := _w_spool("StartDocPrinterW")
+        page_at := _w_spool("StartPagePrinter")
+        write_at := _w_spool("WritePrinter")
+        page_end_at := _w_spool("EndPagePrinter")
+        end_at := _w_spool("EndDocPrinter")
+        close_at := _w_spool("ClosePrinter")
+        if open_at == null or start_at == null or page_at == null or write_at == null or page_end_at == null or
+            end_at == null or close_at == null:
+            _set_error("the print spooler is not available")
+            ret false
+        end
+        open_printer := open_at as extern stdcall func (void*, void*, void*) i32
+        start_doc := start_at as extern stdcall func (void*, u32, void*) u32
+        start_page := page_at as extern stdcall func (void*) i32
+        write_printer := write_at as extern stdcall func (void*, void*, u32, void*) i32
+        end_page := page_end_at as extern stdcall func (void*) i32
+        end_doc := end_at as extern stdcall func (void*) i32
+        close_printer := close_at as extern stdcall func (void*) i32
+        wide_name := _w_from(printer_name)
+        handle := mem.AllocateZeroed(16 as u64) as void**
+        opened := open_printer(wide_name, handle as void*, null) != 0
+        mem.Free(wide_name)
+        if not opened:
+            mem.Free(handle as void*)
+            _set_error("there is no printer " + printer_name)
+            ret false
+        end
+        doc_name := _w_from(title.Len() > 0 ? title : "Salam")
+        kind := _w_from("RAW")
+        info := mem.AllocateZeroed(32 as u64) as void**
+        info[0] = doc_name
+        info[2] = kind
+        written := mem.AllocateZeroed(8 as u64) as u32*
+        mut good := true
+        repeat copies:
+            if start_doc(handle[0], 1 as u32, info as void*) == (0 as u32):
+                good = false
+                break
+            end
+            if start_page(handle[0]) == 0:
+                good = false
+            end
+            if good and (write_printer(handle[0], data, n as u32, written as void*) == 0 or (written[0] as int) != n):
+                good = false
+            end
+            _p := end_page(handle[0])
+            _d := end_doc(handle[0])
+            if not good:
+                break
+            end
+        end
+        _c := close_printer(handle[0])
+        mem.Free(written as void*)
+        mem.Free(info as void*)
+        mem.Free(kind)
+        mem.Free(doc_name)
+        mem.Free(handle as void*)
+        if not good:
+            _set_error("the printer did not take the data")
+        end
+        ret good
+    end
+
+    func _w_raw_file(path: str, job: Job, copies: int): bool:
+        data := fs.ReadAllBytes(path)
+        n := data.Len()
+        if n == 0:
+            data.Free()
+            _set_error("there is nothing to print in " + path)
+            ret false
+        end
+        buf := mem.Allocate(n as u64)
+        bytes := buf as u8*
+        repeat n in i:
+            bytes[i] = data.Get(i)
+        end
+        data.Free()
+        chosen := job.printer.Len() > 0 ? str.Clone(job.printer) : _w_default()
+        mut ok := false
+        if chosen.Len() == 0:
+            _set_error("there is no default printer")
+        else:
+            ok = _w_send_raw(chosen, job.title, buf, n, copies)
+        end
+        mem.Free(chosen as void*)
+        mem.Free(buf)
+        ret ok
+    end
+
+    func _w_shell_print(path: str, job: Job, copies: int): bool:
+        if job.landscape or job.grayscale or job.paper.Len() > 0:
+            _set_error("Windows prints a file with the settings of its program; send no paper, landscape or grayscale")
+            ret false
+        end
+        if job.printer.Find("\"") >= 0:
+            _set_error("a printer name cannot hold a quote")
+            ret false
+        end
+        p := _w_proc("shell32.dll", "ShellExecuteW")
+        if p == null:
+            _set_error("cannot reach the Windows shell")
+            ret false
+        end
+        run := p as extern stdcall func (void*, void*, void*, void*, void*, i32) void*
+        named := job.printer.Len() > 0
+        verb := _w_from(named ? "printto" : "print")
+        file := _w_from(path)
+        quoted := named ? "\"" + job.printer + "\"" : str.Clone("")
+        params := _w_from(quoted)
+        mut ok := true
+        repeat copies:
+            code := run(null, verb, file, named ? params : null, null, 0 as i32)
+            if (code as u64) <= (32 as u64):
+                _set_error("no program on this computer can print " + path)
+                ok = false
+                break
+            end
+        end
+        mem.Free(params)
+        mem.Free(quoted as void*)
+        mem.Free(file)
+        mem.Free(verb)
+        ret ok
+    end
+
+    func _os_print(path: str, job: Job): bool:
+        if not fs.Exists(path):
+            _set_error("there is no file " + path)
+            ret false
+        end
+        copies := job.copies < 1 ? 1 : (job.copies > 99 ? 99 : job.copies)
+        if job.raw:
+            ret _w_raw_file(path, job, copies)
+        end
+        ret _w_shell_print(path, job, copies)
+    end
+end

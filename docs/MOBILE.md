@@ -258,6 +258,44 @@ and then the file `files/salam-script` in the app directory
 (`adb shell run-as PKG sh -c 'cat > files/salam-script'`). The script runs once
 per process. The parser is in `compiler/mobile/host/common/salam_host_common.c`.
 
+## Screen readers
+
+A native page builds one accessibility tree from its elements: a role and a name for every button, link, field, heading, image and list, their states (checked, expanded, disabled, focused), and only the open dialog while one is open. `ui.AccessDump()` returns that tree as text, so a test can check what a screen reader is told:
+
+```text
+window "Sign up"
+  heading 1 "Create an account"
+  textbox "Your name" required editable
+  checkbox "I agree" unchecked clickable
+  button "Send" disabled
+```
+
+Names come from `aria label`, `aria labelledby`, a `label`, `alt`, the content, `title` or `placeholder`. A password field only gives one dot per character.
+
+On Android the app hands this tree to TalkBack, with touch exploration, click, text entry and slider steps. It is compiled and tested without a screen reader, so it has not been tried with TalkBack on a phone yet. There is no provider for iOS, Windows, macOS or Linux desktops yet.
+
+## Packages with Android code
+
+A package of the project (or the project itself) can bring Java or Kotlin code:
+
+```toml
+[plugin.android]
+dir = "android"
+dependencies = ["com.google.code.gson:gson:2.11.0"]
+```
+
+The folder is laid out like an Android library without its build file:
+`AndroidManifest.xml` (optional), `java/`, `kotlin/`, `res/`, `assets/`.
+`import gui.plugin` calls a `public static String method(Activity, String)` of it:
+
+```salam fragment
+reply := try plugin.Call("ir.example.battery.Level", "read")
+```
+
+The build then goes through Gradle (a JDK 21 and the Android SDK) and merges the
+manifests. There is no iOS half yet.
+[design/NATIVE_PLUGINS.md](design/NATIVE_PLUGINS.md) has the details.
+
 ## iOS
 
 ```

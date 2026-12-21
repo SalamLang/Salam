@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- A new package `video.mp4` (Persian `ویدیو.ام‌پی‌فور`) writes MP4 files from H.264 frames and AAC or Opus sound, to a file or to memory, with rotation for portrait recordings. Part of #5652.
 - `tls.VerifySignature` checks RSA and ECDSA signatures with a public key or certificate, `tls.VerifyChainPEM` checks a certificate chain against roots you choose without a hostname, and `tls.CertExtensionPEM` reads a certificate extension, for attestation and signed challenges on a server. Part of #5690.
 - `device.system` on Linux also reports the lid, the screen lock and user switches, memory pressure, the network coming and going, and changes of the system language, time zone and clock. Part of #5693.
 - `device.system` works in Android apps: power, heat, displays, screen lock, memory pressure, network, language, time zone and clock. Not tried on a phone. Part of #5693.

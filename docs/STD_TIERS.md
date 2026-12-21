@@ -252,6 +252,7 @@ interface.
 | `audio.synth`       | experimental | added 2026-10-19                                                              |
 | `audio.tag`         | experimental | added 2026-10-19                                                              |
 | `audio.wav`         | experimental | added 2026-10-19                                                              |
+| `video.mp4`         | experimental | added 2026-12-21                                                              |
 | `video.vp8`         | experimental | added 2026-12-18                                                              |
 | `video.webm`        | experimental | added 2026-12-21                                                              |
 | `encoding.binary`   | stable       | 16 test programs, page, in the tree since 2026-08-06                          |

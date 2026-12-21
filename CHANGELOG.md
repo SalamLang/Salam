@@ -169,6 +169,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- web pages: `{name}` in a string of a component that uses itself now shows the value. Before, the braces stayed on the page as text (#6276).
 - `web.browser` frees the request headers it builds after a call on native platforms, and `salam check` of `net.ssr` and `web.browser` no longer reports those containers.
 - A struct method with a Persian name is no longer renamed to the English method of an imported interface. The struct keeps the method under its own name and gets the English one next to it, so direct calls and the program's own interfaces keep working. Fixes #6272.
 - `api`: a handler that copies its output struct to a second name, or passes it to a function, no longer frees the lists of that struct after the reply, which could free a list another holder still used. Fixes #6271.

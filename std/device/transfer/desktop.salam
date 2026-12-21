@@ -1,0 +1,550 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package transfer
+
+if not defined(SALAM_JS) and ((SALAM_OS_LINUX and not SALAM_OS_ANDROID) or SALAM_OS_WINDOWS or
+    (SALAM_OS_MAC and not defined(SALAM_OS_IOS))):
+    import compress
+    import filepath
+    import fs
+    import net.http
+    import net.http.download
+    import os
+    import sort
+    import sync
+    import thread
+    import time
+
+    if SALAM_OS_WINDOWS:
+        extern:
+            func CreateFileW(
+                path: void*,
+                access: u32,
+                share: u32,
+                security: void*,
+                disposition: u32,
+                flags: u32,
+                template: void*
+            ): void*
+            func CloseHandle(h: void*): int
+            func MoveFileExW(old: void*, new_path: void*, flags: u32): int
+            func MultiByteToWideChar(
+                code_page: u32, flags: u32, mb_str: str, mb_len: i32, wide_buf: void*, wide_len: i32
+            ): i32
+        end
+    else:
+        extern:
+            func open(path: str, flags: int, ...): int
+            func flock(fd: int, operation: int): int
+            func close(fd: int): int
+        end
+    end
+
+    const _upload_limit := 67108864
+    const _download_chunk := 1048576
+
+    mut _mu := sync.NewMutex()
+    mut _worker := thread.Thread {}
+    mut _busy := false
+    mut _current := ""
+    mut _revision := 0
+    mut _seen := 0
+    mut _watch := 0
+    mut _made := 0
+    mut _owner := -1
+    mut _owner_handle := null as void*
+
+    struct _Job:
+        pub id: str = ""
+        pub url: str = ""
+        pub path: str = ""
+        pub state: int = 0
+        pub done: i64 = 0
+        pub total: i64 = -1
+        pub error: str = ""
+        pub upload: bool = false
+        pub method: str = ""
+        pub headers: str = ""
+    end
+
+    func _os_supported(): bool:
+        ret true
+    end
+
+    func _os_can_pause(): bool:
+        ret true
+    end
+
+    func _folder(): str:
+        ret device.DataDir() + "/transfers"
+    end
+
+    func _record(id: str): str:
+        ret _folder() + "/" + id + ".job"
+    end
+
+    func _clean(text: str): str:
+        once := str.Replace(text, "\x1e", " ")
+        ret str.Replace(once, "\x1f", " ")
+    end
+
+    func _wire(job: _Job): str:
+        ret job.id + "\x1f" + job.url + "\x1f" + job.path + "\x1f" + str.FromInt(job.state) + "\x1f" +
+            conv.FormatInt(job.done) + "\x1f" + conv.FormatInt(job.total) + "\x1f" + _clean(job.error) + "\x1f" + (
+            job.upload ? "1" : "0"
+        )
+    end
+
+    func _replace(from: str, to_path: str): bool:
+        if SALAM_OS_WINDOWS:
+            a := _wide(from)
+            b := _wide(to_path)
+            ok := MoveFileExW(a, b, 1 as u32) != 0
+            mem.Free(a)
+            mem.Free(b)
+            ret ok
+        else:
+            ret os.Move(from, to_path) == 0
+        end
+    end
+
+    if SALAM_OS_WINDOWS:
+        func _wide(text: str): void*:
+            n := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, null, 0 as i32)
+            buf := mem.AllocateZeroed(((n + 1) * 2) as u64)
+            _w := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, buf, n + 1)
+            ret buf
+        end
+    end
+
+    func _save(job: _Job): bool:
+        path := _record(job.id)
+        temp := path + ".new"
+        text := _wire(job) + "\x1f" + job.method + "\x1f" + job.headers
+        if fs.WriteText(temp, text) != text.Len():
+            ret false
+        end
+        _private := fs.Chmod(temp, 384)
+        _revision++
+        ret _replace(temp, path)
+    end
+
+    func _load(id: str): _Job:
+        mut job := _Job {}
+        path := _record(id)
+        if not os.Exists(path):
+            ret job
+        end
+        fields := fs.ReadText(path).Split("\x1f")
+        if fields.Len() != 10 or fields[0] != id or not _url_ok(fields[1]) or not _path_ok(fields[2]):
+            ret job
+        end
+        job.id = str.Clone(id)
+        job.url = str.Clone(fields[1])
+        job.path = str.Clone(fields[2])
+        job.state = conv.AtoiOr(fields[3], 0)
+        job.done = conv.ParseIntOr(fields[4], 0)
+        job.total = conv.ParseIntOr(fields[5], -1)
+        job.error = str.Clone(fields[6])
+        job.upload = fields[7] == "1"
+        job.method = str.Clone(fields[8])
+        job.headers = str.Clone(fields[9])
+        ret job
+    end
+
+    func _ids(): Vector<str>:
+        mut out := Vector {} as Vector<str>
+        folder := _folder()
+        if not os.Exists(folder):
+            ret out
+        end
+        names := os.ListDir(folder)
+        each name in names:
+            if name.EndsWith(".job"):
+                id := name.Substr(0, name.Len() - 4)
+                if _id_ok(id):
+                    out.Push(str.Clone(id))
+                end
+            end
+        end
+        sort.Sort(out)
+        ret out
+    end
+
+    func _next(): _Job:
+        each id in _ids():
+            job := _load(id)
+            if job.state == 1 or job.state == 2:
+                ret job
+            end
+        end
+        ret _Job {}
+    end
+
+    func _path_shared(job: _Job): bool:
+        each id in _ids():
+            other := _load(id)
+            if other.id != job.id and other.path == job.path and other.state >= 1 and other.state <= 4:
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func _drop_partial(job: _Job):
+        if not job.upload and not _path_shared(job):
+            download.Discard(device.DataDir() + "/" + job.path)
+        end
+    end
+
+    func _own(): bool:
+        lock_path := _folder() + "/lock"
+        if SALAM_OS_WINDOWS:
+            wide := _wide(lock_path)
+            handle := CreateFileW(wide, 0x40000000 as u32, 0 as u32, null, 4 as u32, 128 as u32, null)
+            mem.Free(wide)
+            if (handle as i64) == (-1 as i64):
+                ret false
+            end
+            _owner_handle = handle
+            ret true
+        else:
+            flags := SALAM_OS_MAC ? (2 | 0x200 | 0x1000000) : (2 | 64 | 0x80000)
+            fd := open(lock_path, flags, 384)
+            if fd < 0:
+                ret false
+            end
+            if flock(fd, 2 | 4) != 0:
+                _c := close(fd)
+                ret false
+            end
+            _owner = fd
+            ret true
+        end
+    end
+
+    func _disown():
+        if SALAM_OS_WINDOWS:
+            _c := CloseHandle(_owner_handle)
+            _owner_handle = null
+        else:
+            _c := close(_owner)
+            _owner = -1
+        end
+    end
+
+    func _step(id: str, have: i64, all: i64): bool:
+        sync.Lock(_mu)
+        mut job := _load(id)
+        go := job.id.Len() > 0 and job.state == 2
+        if go:
+            job.done = have
+            job.total = all
+            _s := _save(job)
+        end
+        sync.Unlock(_mu)
+        ret go
+    end
+
+    func _fetch(job: _Job):
+        dest := device.DataDir() + "/" + job.path
+        _made_dir := os.MkdirAll(filepath.Dir(dest))
+        options := download.Options { headers = job.headers, chunk_bytes = _download_chunk }
+        id := str.Clone(job.id)
+        r := download.FetchWith(job.url, dest, options, (have: i64, all: i64): ret _step(id, have, all) end)
+        sync.Lock(_mu)
+        mut now := _load(job.id)
+        if now.id.Len() == 0 or now.state == 7:
+            _drop_partial(job)
+            if r.ok:
+                _r := os.Remove(dest)
+            end
+        else r.ok:
+            now.state = 5
+            now.done = r.bytes
+            now.total = r.bytes
+            now.error = ""
+            _s := _save(now)
+        else now.state == 2:
+            now.state = r.stopped ? 1 : 6
+            now.error = str.Clone(r.error)
+            _s := _save(now)
+        end
+        _current = ""
+        _revision++
+        sync.Unlock(_mu)
+    end
+
+    func _passing_status(status: int): bool:
+        ret status == 0 or status == 408 or status == 429 or status >= 500
+    end
+
+    func _body_of(path: str, size &: int, why &: str): void*:
+        if not os.Exists(path) or os.IsDir(path):
+            why = "there is no file to send"
+            ret null
+        end
+        if os.FileSize(path) > (_upload_limit as i64):
+            why = "a desktop upload can send at most 64 MiB"
+            ret null
+        end
+        data := fs.ReadAllBytes(path)
+        size = data.Len()
+        buf := mem.AllocateZeroed((size + 1) as u64)
+        bytes := buf as u8*
+        repeat size in i:
+            bytes[i] = data.Get(i)
+        end
+        data.Free()
+        ret buf
+    end
+
+    func _wanted(id: str): bool:
+        sync.Lock(_mu)
+        job := _load(id)
+        sync.Unlock(_mu)
+        ret job.state == 2
+    end
+
+    func _send(job: _Job):
+        mut size := 0
+        mut why := ""
+        buf := _body_of(device.DataDir() + "/" + job.path, size, why)
+        mut sent := false
+        if buf != null:
+            mut block := ""
+            if job.headers.Len() > 0:
+                block = str.Replace(job.headers, "\n", "\r\n") + "\r\n"
+            end
+            tries := job.method == "PUT" ? 5 : 1
+            repeat tries in attempt:
+                if attempt > 0:
+                    time.Sleep(1000 * attempt)
+                end
+                if not _wanted(job.id):
+                    break
+                end
+                mut client := http.NewClient()
+                client.options.body_len = size
+                client.SetTimeout(600000)
+                mut r := client.RequestBytes(job.method, job.url, block, buf as str)
+                status := r.status
+                why = r.err.Len() > 0 ? str.Clone(r.err) : "HTTP " + conv.FormatInt(status as i64)
+                sent = r.err.Len() == 0 and status >= 200 and status < 300
+                if r.head.Len() > 0:
+                    mem.Free(r.head as void*)
+                end
+                http.FreeResponseText(r)
+                compress.BufFree(r.body)
+                client.Free()
+                if sent or not _passing_status(status):
+                    break
+                end
+            end
+            mem.Free(buf)
+        end
+        sync.Lock(_mu)
+        mut now := _load(job.id)
+        if now.id.Len() > 0:
+            if sent:
+                now.state = 5
+                now.done = size as i64
+                now.total = size as i64
+                now.error = ""
+                _s := _save(now)
+            else now.state == 2:
+                now.state = 6
+                now.error = str.Clone(why)
+                _s := _save(now)
+            end
+        end
+        _current = ""
+        _revision++
+        sync.Unlock(_mu)
+    end
+
+    func _work(_arg: void*):
+        until true:
+            sync.Lock(_mu)
+            mut job := _next()
+            if job.id.Len() > 0:
+                job.state = 2
+                job.error = ""
+            end
+            if job.id.Len() == 0 or not _save(job):
+                _disown()
+                _busy = false
+                sync.Unlock(_mu)
+                break
+            end
+            _current = str.Clone(job.id)
+            sync.Unlock(_mu)
+            if job.upload:
+                _send(job)
+            else:
+                _fetch(job)
+            end
+        end
+    end
+
+    func _moved(): bool:
+        sync.Lock(_mu)
+        changed := _revision != _seen
+        _seen = _revision
+        idle := not _busy
+        sync.Unlock(_mu)
+        if not changed and idle and _watch != 0:
+            device.Unwatch(_watch)
+            _watch = 0
+        end
+        ret changed
+    end
+
+    func _kick():
+        mut started := false
+        sync.Lock(_mu)
+        if not _busy and _next().id.Len() > 0 and _own():
+            if thread.Valid(_worker):
+                thread.Join(_worker)
+            end
+            _busy = true
+            _worker = thread.SpawnStack(_work, null, 0 as u64)
+            if thread.Valid(_worker):
+                started = true
+            else:
+                _busy = false
+                _disown()
+            end
+        end
+        sync.Unlock(_mu)
+        if started and _watch == 0:
+            _watch = device.Watch(500, (): ret _moved() end)
+        end
+    end
+
+    func _add(path: str, url: str, headers: str, method: str, upload: bool): str:
+        folder := _folder()
+        _made_dir := os.MkdirAll(folder)
+        sync.Lock(_mu)
+        _made++
+        job := _Job {
+            id = conv.FormatInt(time.Now()) + "-" + str.FromInt(os.Pid()) + "-" + str.FromInt(_made),
+            url = url,
+            path = path,
+            state = 1,
+            upload = upload,
+            method = method,
+            headers = headers
+        }
+        saved := _save(job)
+        sync.Unlock(_mu)
+        if not saved:
+            ret str.Clone("")
+        end
+        _kick()
+        ret str.Clone(job.id)
+    end
+
+    func _os_download(url: str, path: str, headers: str, _title: str, _wifi: bool, _charging: bool): str:
+        ret _add(path, url, headers, "GET", false)
+    end
+
+    func _os_upload(path: str, url: str, headers: str, _title: str, method: str, _wifi: bool, _charging: bool): str:
+        source := device.DataDir() + "/" + path
+        if not os.Exists(source) or os.IsDir(source) or os.FileSize(source) > (_upload_limit as i64):
+            ret str.Clone("")
+        end
+        ret _add(path, url, headers, method, true)
+    end
+
+    func _os_pause(id: str): bool:
+        sync.Lock(_mu)
+        mut job := _load(id)
+        ok := job.state >= 1 and job.state <= 2 and not (job.upload and job.state == 2)
+        if ok:
+            job.state = 3
+            _s := _save(job)
+        end
+        sync.Unlock(_mu)
+        ret ok
+    end
+
+    func _os_resume(id: str): bool:
+        sync.Lock(_mu)
+        mut job := _load(id)
+        ok := job.state == 3 or (job.state == 6 and not _path_shared(job))
+        if ok:
+            job.state = 1
+            job.error = ""
+            _s := _save(job)
+        end
+        sync.Unlock(_mu)
+        if ok:
+            _kick()
+        end
+        ret ok
+    end
+
+    func _os_cancel(id: str): bool:
+        sync.Lock(_mu)
+        mut job := _load(id)
+        ok := job.state >= 1 and job.state <= 4
+        if ok:
+            job.state = 7
+            _s := _save(job)
+            if job.id != _current:
+                _drop_partial(job)
+            end
+        end
+        sync.Unlock(_mu)
+        ret ok
+    end
+
+    func _os_forget(id: str): bool:
+        sync.Lock(_mu)
+        job := _load(id)
+        ok := job.id.Len() > 0
+        if ok:
+            if job.state != 5 and job.id != _current:
+                _drop_partial(job)
+            end
+            _r := os.Remove(_record(id))
+            _revision++
+        end
+        sync.Unlock(_mu)
+        ret ok
+    end
+
+    func _os_get(id: str): str:
+        _kick()
+        sync.Lock(_mu)
+        job := _load(id)
+        sync.Unlock(_mu)
+        ret job.id.Len() > 0 ? _wire(job) : str.Clone("")
+    end
+
+    func _os_list(): str:
+        _kick()
+        mut all := str.Clone("")
+        sync.Lock(_mu)
+        each id in _ids():
+            job := _load(id)
+            if job.id.Len() > 0:
+                all = all + _wire(job) + "\x1e"
+            end
+        end
+        sync.Unlock(_mu)
+        ret all
+    end
+end

@@ -180,6 +180,39 @@ sed -e '/broken/,$d' full.toml >salam.toml
 run check main.salam --all-profiles
 echo "status when every profile passes: $("$salam" check main.salam --all-profiles --lang="$lang" >/dev/null 2>&1; echo $?)"
 
+echo "== the language server uses the chosen profile"
+printf '[package]\nname = "feat"\n\n[features]\ndefault = ["%s"]\n"%s" = []\n"%s" = []\n\n[profile.lsp]\nfeatures = ["%s"]\n' "$f1" "$f1" "$f3" "$f3" >salam.toml
+dir=$(cygpath -m "$app" 2>/dev/null || echo "$app")
+std=$(cygpath -m "$SALAM_STD" 2>/dev/null || echo "$SALAM_STD")
+if [ "$lang" = fa ]; then
+    body="// زبان: فارسی\\nاگر $f1:\\n    تابع قفسه(): صحیح:\\n        برگشت 1\\n    پایان\\nپایان\\n"
+    body="$bodyاگر $f3:\\n    تابع زنگ(): صحیح:\\n        برگشت 2\\n    پایان\\nپایان\\nتابع ریشه:\\n    سرچاپ قفسه() + زنگ()\\nپایان\\n"
+    missing='زنگ'
+else
+    body="if $f1:\\n    func shelf(): int:\\n        ret 1\\n    end\\nend\\nif $f3:\\n    func ring(): int:\\n        ret 2\\n    end\\nend\\nfunc main:\\n    println shelf() + ring()\\nend\\n"
+    missing=ring
+fi
+analyze() {
+    printf '{"path":"%s/edit.salam","text":"%s","lang":"%s","stdlib":"%s","out":"%s/out.json",%s}' \
+        "$dir" "$body" "$lang" "$std" "$dir" "$1" >req.json
+    printf '%b' "$body" >edit.salam
+    rm -f out.json
+    "$salam" lsp --analyze "$dir/req.json" >/dev/null 2>&1
+    if [ ! -f out.json ]; then
+        echo "$2: no answer"
+    elif grep -q "$missing" out.json && grep -q '"severity":1' out.json; then
+        echo "$2: the function of the feature is unknown"
+    elif grep -q '"severity":1' out.json; then
+        echo "$2: another error"
+    else
+        echo "$2: no errors"
+    fi
+}
+analyze '"profile":""' "default features"
+analyze '"profile":"lsp"' "profile"
+analyze '"features":["'"$f3"'"]' "feature option"
+analyze '"profile":"nothere"' "unknown profile"
+
 echo "== a feature that lists an unknown one"
 cat >salam.toml <<EOF
 [features]

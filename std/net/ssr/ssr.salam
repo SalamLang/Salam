@@ -106,6 +106,10 @@ mut _cur_done := Vector {} as Vector<bool>
 
 mut _cur_args := Vector {} as Vector<str>
 
+mut _tr_tid := Vector {} as Vector<i64>
+
+mut _tr_head := Vector {} as Vector<str>
+
 mut _secret := ""
 
 mut _max_body := _DEFAULT_MAX_BODY
@@ -201,6 +205,10 @@ mut _pc_bg_lang := ""
 mut _pc_bg_key := ""
 
 mut _pc_bg_rule := 0
+
+mut _st_pat := Vector {} as Vector<str>
+
+mut _st_head := ""
 
 mut _mx_on := false
 
@@ -603,7 +611,7 @@ func _hidden_or_bad(rel: str): bool:
     mut k := 0
     until k < segs.Len():
         s := segs.Get(k)
-        if s == ".." or s == "_headers" or s == "_cache": bad = true end
+        if s == ".." or s == "_headers" or s == "_cache" or s == "_stream": bad = true end
         if s.Len() > 0 and str.StartsWith(s, "."): bad = true end
         k++
     end
@@ -1610,6 +1618,39 @@ func _cache_endpoint(c: i64):
     _reply(c, 200, body)
 end
 
+func _st_start(c: i64, path: str):
+    if _st_pat.Len() == 0 or _st_head.Len() == 0 or devreload.Enabled(): ret end
+    mut i := 0
+    until i < _st_pat.Len() and not _hdr_match(_st_pat.Get(i), path):
+        i++
+    end
+    if i >= _st_pat.Len() or http.Method(c) != "GET": ret end
+    http.SetHeader(c, "Content-Type", "text/html; charset=utf-8")
+    http.SetHeader(c, "Cache-Control", "no-cache")
+    http.SetHeader(c, "X-Accel-Buffering", "no")
+    _sent := http._StreamHead(c, _st_head)
+end
+
+func _st_rest(c: i64, status: int, html: str, redirect: str):
+    mut sb := str.NewBuilder()
+    if redirect.Len() > 0:
+        safe := _html_text(redirect)
+        str.BufAppend(sb, "<meta http-equiv=\"refresh\" content=\"0;url=")
+        str.BufAppend(sb, safe)
+        str.BufAppend(sb, "\">")
+        _free(safe)
+    else:
+        if status != 200: str.BufAppend(sb, "<meta name=\"robots\" content=\"noindex\">") end
+        skip := str.StartsWith(html, "<!doctype html>") ? 15 : 0
+        rest := html.Substr(skip, html.Len() - skip)
+        str.BufAppend(sb, rest)
+        _free(rest)
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    http.Html(c, http.Own(c, out))
+end
+
 func _fallback(c: i64):
     method := http.Method(c)
     path := http.Path(c)
@@ -1668,7 +1709,7 @@ func _fallback(c: i64):
                 end
                 ret
             end
-            if crule >= 0: _pc_begin(c, ckey) end
+            if crule >= 0: _pc_begin(c, ckey) else: _st_start(c, path) end
             _enter(c, "{}")
             callhandler(_render_fn, c)
             done := _leave()
@@ -1681,7 +1722,7 @@ func _fallback(c: i64):
                 http.SetStatus(c, 500)
                 http.Text(c, "internal error")
             end
-            if _gzip_on:
+            if _gzip_on and not http._Streamed(c):
                 _gz_ok := http.GzipBody(c, _gzip_min)
             end
             ret
@@ -2948,6 +2989,101 @@ func _log_path(path: str): str:
     ret str.BufStr(b)
 end
 
+func _trace_find(tid: i64): int:
+    n := _tr_tid.Len()
+    mut i := 0
+    until i < n:
+        if _tr_tid.Get(i) == tid: ret i end
+        i++
+    end
+    ret -1
+end
+
+func _is_trace(header: str): bool:
+    id := http.TraceIdOf(header)
+    good := id.Len() > 0
+    if good: _free(id) end
+    ret good
+end
+
+func _trace_make(trace: str, flags: str): str:
+    span := crypto.RandomHex(8)
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, "00-")
+    str.BufAppend(b, trace)
+    str.BufAppend(b, "-")
+    str.BufAppend(b, span)
+    str.BufAppend(b, "-")
+    str.BufAppend(b, flags)
+    _free(span)
+    ret str.BufStr(b)
+end
+
+func _trace_begin(c: i64):
+    if not _access_log or _is_trace(http.Header(c, "traceparent")): ret end
+    trace := crypto.RandomHex(16)
+    head := _trace_make(trace, "01")
+    _free(trace)
+    tid := _tid()
+    sync.Lock(_mu)
+    _tr_tid.Push(tid)
+    _tr_head.Push(head)
+    sync.Unlock(_mu)
+end
+
+func _trace_end():
+    tid := _tid()
+    sync.Lock(_mu)
+    i := _trace_find(tid)
+    if i >= 0:
+        _free(_tr_head.Get(i))
+        last := _tr_tid.Len() - 1
+        _tr_tid.Set(i, _tr_tid.Get(last))
+        _tr_head.Set(i, _tr_head.Get(last))
+        _tr_tid.Pop()
+        _tr_head.Pop()
+    end
+    sync.Unlock(_mu)
+end
+
+func _trace_of(c: i64): str:
+    tid := _tid()
+    mut head := ""
+    sync.Lock(_mu)
+    i := _trace_find(tid)
+    if i >= 0: head = _tr_head.Get(i) end
+    sync.Unlock(_mu)
+    if head.Len() > 0 or c == (0 as i64): ret head end
+    ret http.Header(c, "traceparent")
+end
+
+func _outbound_headers(headers: HashMap<str, str>, trace: str): HashMap<str, str>:
+    out := HashMap {} as HashMap<str, str>
+    mut given := false
+    it := headers.Iter()
+    until it.HasNext():
+        key := it.Key()
+        low := key.Lower()
+        if low == "traceparent": given = true end
+        _free(low)
+        out.Put(key, it.Value())
+        it.Next()
+    end
+    if not given: out.Put("traceparent", trace) end
+    ret out
+end
+
+func _outbound(method: str, url: str, body: str, headers: HashMap<str, str>): http.Response:
+    trace := TraceParent()
+    if trace.Len() == 0: ret http.Do(method, url, headers, body, OutboundOptions()) end
+    mut sent := _outbound_headers(headers, trace)
+    r := http.Do(method, url, sent, body, OutboundOptions())
+    sent.Free()
+    _free(trace)
+    ret r
+end
+
 func _log_request(c: i64, kind: str, ms: i64):
     mut keys := Vector {} as Vector<str>
     mut vals := Vector {} as Vector<str>
@@ -2956,7 +3092,7 @@ func _log_request(c: i64, kind: str, ms: i64):
     path := _log_path(http.Path(c))
     status := conv.FormatInt(http.Status(c) as i64)
     took := conv.FormatInt(ms)
-    trace := http.TraceIdOf(http.Header(c, "traceparent"))
+    trace := http.TraceIdOf(_trace_of(c))
     keys.Push("method")
     vals.Push(_mx_method(http.Method(c)))
     keys.Push("path")
@@ -2980,7 +3116,10 @@ end
 
 func _mx_done(c: i64, kind: str, began: i64):
     ms := sync.NowMs() - began
-    if _access_log: _log_request(c, kind, ms) end
+    if _access_log:
+        _log_request(c, kind, ms)
+        _trace_end()
+    end
     if not _mx_on: ret end
     m := metrics.Label("method", _mx_method(http.Method(c)))
     k := metrics.Label("kind", kind)
@@ -3000,6 +3139,7 @@ func _mx_fallback(c: i64):
         ret
     end
     began := sync.NowMs()
+    _trace_begin(c)
     _fallback(c)
     _mx_done(c, "page", began)
 end
@@ -3010,6 +3150,7 @@ func _mx_fn(c: i64):
         ret
     end
     began := sync.NowMs()
+    _trace_begin(c)
     _fn_endpoint(c)
     _mx_done(c, "function", began)
 end
@@ -3020,6 +3161,7 @@ func _mx_form(c: i64):
         ret
     end
     began := sync.NowMs()
+    _trace_begin(c)
     _form_endpoint(c)
     _mx_done(c, "form", began)
 end
@@ -3346,7 +3488,10 @@ pub func Respond(c: i64, status: int, html: str, redirect: str):
         _mark_done(c)
         ret
     end
-    if redirect.Len() > 0:
+    if http._Streamed(c):
+        http.SetStatus(c, status)
+        _st_rest(c, status, html, redirect)
+    else redirect.Len() > 0:
         http.Redirect(c, http.Own(c, str.Clone(redirect)))
         if status >= 300 and status < 400: http.SetStatus(c, status) end
     else:
@@ -3459,6 +3604,32 @@ pub func Mount(r &: router.Router):
     router.Get(r, "/_salam/session", _session_endpoint)
     router.Post(r, "/_salam/cache/purge", _cache_endpoint)
     router.SetFallback(r, _mx_fallback)
+end
+
+@en "_LoadStream"
+@fa "_بارگذاری جریان"
+pub func _LoadStream(path: str): bool:
+    if not os.Exists(path) or os.IsDir(path): ret false end
+    text := io.ReadFile(path)
+    mut lines := text.Split("\n")
+    mut i := 0
+    until i < lines.Len():
+        line := str.Trim(lines.Get(i))
+        if str.StartsWith(line, "/") or str.StartsWith(line, "*"):
+            _st_pat.Push(str.Clone(line))
+        end
+        _free(line)
+        i++
+    end
+    _free_all(lines)
+    _free(text)
+    ret true
+end
+
+@en "_SetStreamHead"
+@fa "_تنظیم سر جریان"
+pub func _SetStreamHead(html: str):
+    _st_head = str.Clone(html)
 end
 
 @en "SetCache"
@@ -3594,6 +3765,19 @@ pub func SetGzipFromEnv():
     end
 end
 
+@en "TraceParent"
+@fa "سرصفحه ردیابی"
+pub func TraceParent(): str:
+    head := _trace_of(_current())
+    id := http.TraceIdOf(head)
+    if id.Len() == 0: ret "" end
+    flags := head.Substr(53, 2)
+    out := _trace_make(id, flags)
+    _free(id)
+    _free(flags)
+    ret out
+end
+
 @en "OutboundOptions"
 @fa "گزینه های بیرونی"
 pub func OutboundOptions(): http.RequestOptions:
@@ -3603,11 +3787,11 @@ end
 @en "OutboundGet"
 @fa "دریافت بیرونی"
 pub func OutboundGet(url: str, headers: HashMap<str, str>): http.Response:
-    ret http.Do("GET", url, headers, "", OutboundOptions())
+    ret _outbound("GET", url, "", headers)
 end
 
 @en "OutboundPost"
 @fa "ارسال بیرونی"
 pub func OutboundPost(url: str, body: str, headers: HashMap<str, str>): http.Response:
-    ret http.Do("POST", url, headers, body, OutboundOptions())
+    ret _outbound("POST", url, body, headers)
 end

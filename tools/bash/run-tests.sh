@@ -1326,6 +1326,8 @@ if want tools; then
     add_job script "tools/fa/diag-hints" "tools/bash/test-diag-hints.sh" "fa" "tests/fa/tools/diag_hints.out"
     add_job script "tools/en/many-locals" "tools/bash/test-many-locals.sh" "en" "tests/en/tools/many_locals.out"
     add_job script "tools/fa/many-locals" "tools/bash/test-many-locals.sh" "fa" "tests/fa/tools/many_locals.out"
+    add_job script "tools/en/many-arms" "tools/bash/test-many-arms.sh" "en" "tests/en/tools/many_arms.out"
+    add_job script "tools/fa/many-arms" "tools/bash/test-many-arms.sh" "fa" "tests/fa/tools/many_arms.out"
     add_job script "tools/en/generator-error" "tools/bash/test-generator-error.sh" "en" "tests/en/tools/generator_error.out"
     add_job script "tools/en/generate-authors" "tools/bash/test-generate-authors.sh" "en" "tests/en/tools/generate_authors.out"
     add_job script "tools/en/js-std-lints" "tools/bash/test-js-std-lints.sh" "en" "tests/en/tools/js_std_lints.out"

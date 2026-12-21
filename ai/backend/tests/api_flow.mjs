@@ -258,6 +258,9 @@ const both = await api("POST", `/chats/${filesChat}/messages`, filesSession, { t
 check("a text file and an image are accepted", both.res.status === 201 && both.json.user.files?.length === 2, both.json);
 const bothAnswer = await answerOf(both);
 check("the image reaches the engine as a file part and the text inline", bothAnswer.body.includes("dot.png image/png") && bothAnswer.body.includes("config.json"), bothAnswer.body);
+const older = await api("POST", `/chats/${filesChat}/messages`, filesSession, { text: "answer with a long history" });
+const olderAnswer = await answerOf(older);
+check("only the current turn of a long session is answered", olderAnswer.body.includes("first half") && olderAnswer.body.includes("second half") && !olderAnswer.body.includes("OLD ANSWER"), olderAnswer.body);
 const reread = await api("GET", `/chats/${filesChat}`, filesSession);
 const savedFiles = reread.json.messages.find((m) => m.role === "user")?.files ?? [];
 check("the chat lists the attached files", savedFiles.map((f) => `${f.name}:${f.kind}`).join(",") === "config.json:text,dot.png:image", savedFiles);
@@ -984,6 +987,28 @@ console.log("voice input");
     check("voice input stores no audio", leftovers.length === 0, leftovers);
   }
 }
+
+console.log("memory");
+const keepSession = await account("keeps@test.ir", "Keeps");
+await api("POST", "/admin/subscriptions", session, { email: "keeps@test.ir", plan: "unlimited", note: "memory test" });
+const rssNow = async () => (await api("GET", "/admin/summary", session)).json.memory.rss_mb;
+const picture = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(1000000, 7)]).toString("base64");
+async function sendPicture() {
+  const own = (await api("POST", "/chats", keepSession, {})).json.chat.id;
+  const sent = await api("POST", `/chats/${own}/messages`, keepSession, { text: "look", files: [{ name: "big.png", data: picture }] });
+  for (let i = 0; i < 60; i += 1) {
+    const r = await api("GET", `/chats/${own}/messages/${sent.json.assistant.id}`, keepSession);
+    if (r.json.status !== "pending") return r.json.status;
+    await new Promise((ok) => setTimeout(ok, 500));
+  }
+  return "pending";
+}
+for (let i = 0; i < 3; i += 1) await sendPicture();
+const before = await rssNow();
+const statuses = [];
+for (let i = 0; i < 10; i += 1) statuses.push(await sendPicture());
+const after = await rssNow();
+check("answered chats with pictures do not pile up in memory", statuses.every((v) => v === "done") && after - before < 12, { before, after, statuses });
 
 console.log("limits and revocation");
 let limited = 0;

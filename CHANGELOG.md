@@ -39,7 +39,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
   - `device.files` (file and photo pickers, save as, the gallery) on Android, iOS, Linux and the web.
   - `device.gamepad` on every platform, `device.speech` (text to speech, and dictation where the browser has it) on the web, Linux, Windows and macOS.
   - `device.mediasession` (media keys and "now playing") on the web, Linux, Android and iOS, `device.system` (sleep, power source, heat, displays, drives) on Linux, Windows and macOS.
-  - `device.launcher` on the web and on Android: an installed page takes what other apps share (text, links and files, set with `share_target` and `share_files` in `salam.toml`), learns which icon shortcut opened it, and sets the number on its icon.
+  - `device.launcher` on the web, Android and iOS: an installed page or app takes what other apps share (text, links and files; on the web with `share_target` and `share_files`, on Android with `share_types` in `salam.toml`; not yet on iOS), learns which icon shortcut opened it, sets the shortcuts of the icon (Android and iOS) and the number on it (web and iOS).
   - `device.midiport` (MIDI devices: list ports, open, read, send) on every platform, and `device.hid` (HID devices) on Linux and the web.
   - `device.keystore` (signing keys that stay in the phone's secure hardware, with an honest answer about whether they are) on Android, iOS and, in software only, the web.
   - `device.transfer` (downloads and uploads that go on while the app is closed) on Android and iOS.

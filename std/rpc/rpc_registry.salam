@@ -13,10 +13,25 @@
 
 package rpc
 
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+    import sync
+end
 import encoding.value
 
 mut _methods := MethodTable {}
 mut _slots := SlotTable {}
+
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+    mut _slot_mu := sync.NewMutex()
+
+    func _slot_lock(): sync.Lock(_slot_mu) end
+
+    func _slot_unlock(): sync.Unlock(_slot_mu) end
+else:
+    func _slot_lock(): ret end
+
+    func _slot_unlock(): ret end
+end
 
 func _find_method(name: str): int:
     n := _methods.items.Len()
@@ -29,40 +44,50 @@ func _find_method(name: str): int:
 end
 
 func _alloc_slot(): int:
+    mut s := CallSlot {}
+    s.busy = true
+    _slot_lock()
+    mut slot := -1
     n := _slots.items.Len()
     mut i := 0
     until i < n:
         if not _slots.items.Get(i).busy:
-            mut s := CallSlot {}
-            s.busy = true
             _slots.items.Set(i, s)
-            ret i
+            slot = i
+            break
         end
         i++
     end
-    mut s := CallSlot {}
-    s.busy = true
-    _slots.items.Push(s)
-    ret n
+    if slot < 0:
+        _slots.items.Push(s)
+        slot = n
+    end
+    _slot_unlock()
+    ret slot
 end
 
 func _release_slot(id: int):
-    if id < 0 or id >= _slots.items.Len(): ret end
     mut s := CallSlot {}
     s.busy = false
-    _slots.items.Set(id, s)
+    _slot_lock()
+    if id >= 0 and id < _slots.items.Len(): _slots.items.Set(id, s) end
+    _slot_unlock()
 end
 
 func _slot_at(id: i64): CallSlot:
     i := id as int
-    if i < 0 or i >= _slots.items.Len(): ret CallSlot {} end
-    ret _slots.items.Get(i)
+    mut s := CallSlot {}
+    _slot_lock()
+    if i >= 0 and i < _slots.items.Len(): s = _slots.items.Get(i) end
+    _slot_unlock()
+    ret s
 end
 
 func _slot_store(id: i64, s: CallSlot):
     i := id as int
-    if i < 0 or i >= _slots.items.Len(): ret end
-    _slots.items.Set(i, s)
+    _slot_lock()
+    if i >= 0 and i < _slots.items.Len(): _slots.items.Set(i, s) end
+    _slot_unlock()
 end
 
 @en "Register"
@@ -305,11 +330,11 @@ pub func Invoke(req: Request): Response:
         ret resp
     end
     slot := _alloc_slot()
-    mut s := _slots.items.Get(slot)
+    mut s := _slot_at(slot as i64)
     s.req = req
-    _slots.items.Set(slot, s)
+    _slot_store(slot as i64, s)
     callhandler(fn, slot as i64)
-    out := _slots.items.Get(slot)
+    out := _slot_at(slot as i64)
     _release_slot(slot)
     if not out.replied:
         resp.is_error = true

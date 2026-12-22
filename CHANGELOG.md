@@ -296,6 +296,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- GraphQL queries and `rpc` calls can run on several threads at once, for example in an HTTP server. The call slots that resolvers and method handlers work on were a shared table without a lock, so a handler could read the arguments of another request, write its result into it, or crash.
 - A named function now works as a callback argument of an overloaded function, method or package function; before, the call failed with E012. Fixes #6512.
 
 - The ownership check no longer reports E258 on an iterator or element reference that is made after a loop or branch that may have grown its `Vector` or `HashMap`, such as `it := m.Iter()` declared inside an outer loop.

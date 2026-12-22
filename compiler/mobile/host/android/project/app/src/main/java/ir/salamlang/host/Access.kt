@@ -1,5 +1,6 @@
 package ir.salamlang.host
 
+import android.content.Context
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
@@ -118,7 +119,7 @@ class SalamAccess(val view: View) : AccessibilityNodeProvider() {
     private var rootId = 0
     private var accessFocus = View.NO_ID
     private var hovered = View.NO_ID
-    private val manager = view.context.getSystemService(AccessibilityManager::class.java)
+    private val manager = view.context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
     private val listener = AccessibilityManager.AccessibilityStateChangeListener { on -> Access.nativeOn(on) }
 
     fun attach() {

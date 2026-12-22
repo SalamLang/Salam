@@ -42,22 +42,15 @@ function pasteStamp(): string {
   return `${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}`;
 }
 
+// files and items list the same clipboard entries, and every getAsFile() may
+// return a new File with its own lastModified, so read only one of the two.
 function clipboardFiles(data: DataTransfer): File[] {
-  const out: File[] = [];
-  const seen = new Set<string>();
-  const push = (file: File | null) => {
-    if (!file) return;
-    const key = `${file.name}|${file.size}|${file.type}|${file.lastModified}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.push(file);
-  };
-  for (const file of Array.from(data.files ?? [])) push(file);
-  for (const item of Array.from(data.items ?? [])) {
-    if (item.kind !== "file") continue;
-    push(item.getAsFile());
-  }
-  return out;
+  const files = Array.from(data.files ?? []);
+  if (files.length > 0) return files;
+  return Array.from(data.items ?? [])
+    .filter((item) => item.kind === "file")
+    .map((item) => item.getAsFile())
+    .filter((file): file is File => file !== null);
 }
 
 function namedClipboardFile(file: File, i: number): File {

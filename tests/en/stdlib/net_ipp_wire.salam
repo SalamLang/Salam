@@ -1,0 +1,338 @@
+package main
+
+import compress
+import mem
+import net.ipp
+import str
+
+func bytes(b &: compress.ByteBuf, values: int[]):
+    each v in values:
+        compress.BufPush(b, v)
+    end
+end
+
+func text(b &: compress.ByteBuf, s: str):
+    compress.BufPush(b, 0)
+    compress.BufPush(b, s.Len())
+    compress.BufPushBytes(b, s as void*, s.Len())
+end
+
+func value(b &: compress.ByteBuf, tag: int, name: str, s: str):
+    compress.BufPush(b, tag)
+    text(b, name)
+    text(b, s)
+end
+
+func number(b &: compress.ByteBuf, tag: int, name: str, raw: int[]):
+    compress.BufPush(b, tag)
+    text(b, name)
+    bytes(b, [0, raw.Len()])
+    bytes(b, raw)
+end
+
+func mark(b &: compress.ByteBuf, tag: int, name: str):
+    compress.BufPush(b, tag)
+    text(b, name)
+    bytes(b, [0, 0])
+end
+
+func member(b &: compress.ByteBuf, name: str):
+    value(b, 74, "", name)
+end
+
+func fixture(): compress.ByteBuf:
+    mut b := compress.NewByteBuf()
+    bytes(b, [1, 1, 0, 2, 0, 0, 1, 2, 1])
+    value(b, 71, "attributes-charset", "utf-8")
+    value(b, 72, "attributes-natural-language", "en")
+    value(b, 69, "printer-uri", "ipp://host/ipp/print")
+    bytes(b, [2])
+    number(b, 33, "copies", [255, 255, 255, 254])
+    value(b, 68, "media", "a")
+    value(b, 66, "", "custom")
+    mark(b, 52, "media-col")
+    member(b, "media-size")
+    mark(b, 52, "")
+    member(b, "x-dimension")
+    number(b, 33, "", [0, 0, 39, 176])
+    member(b, "y-dimension")
+    number(b, 51, "", [0, 0, 0, 1, 0, 0, 59, 136])
+    mark(b, 55, "")
+    member(b, "media-type")
+    value(b, 68, "", "labels")
+    value(b, 68, "", "stationery")
+    mark(b, 55, "")
+    mark(b, 52, "")
+    member(b, "media-source")
+    value(b, 68, "", "main")
+    mark(b, 55, "")
+    number(b, 50, "resolution", [0, 0, 0, 203, 0, 0, 0, 203, 3])
+    number(b, 49, "date", [7, 234, 12, 22, 19, 5, 30, 4, 45, 3, 30])
+    number(b, 54, "job-name", [0, 2, 102, 97, 0, 3, 98, 111, 120])
+    mark(b, 19, "nothing")
+    number(b, 96, "vendor", [1, 0, 2])
+    bytes(b, [3, 37, 80, 68, 70, 0, 255])
+    ret b
+end
+
+func dump(v: ipp.Value, pad: str):
+    println pad + "tag", v.tag, v.number, v.upper, v.units, v.text, v.language, v.data.Len()
+    each m in v.members:
+        each inner in m.values:
+            println pad + " member", m.name
+            dump(inner, pad + "  ")
+        end
+    end
+end
+
+func read() throw:
+    mut b := fixture()
+    mut m := try ipp.Decode(b.data, b.len)
+    println m.major, m.minor, m.code, m.request_id, m.groups.Len(), b.len - m.data_start
+    println m.Is(ipp.Operation.PrintJob), m.Succeeded(), m.Is(ipp.Operation.GetJobs)
+    each g in m.groups:
+        println "group", g.tag, g.Is(ipp.GroupTag.Job), g.attributes.Len()
+        each a in g.attributes:
+            println " " + a.name, a.values.Len()
+            each v in a.values:
+                dump(v, "  ")
+            end
+        end
+    end
+    job := m.GroupOf(ipp.GroupTag.Job)
+    println job.Int("copies"), job.Str("media"), job.Int("media", 9), job.Int("absent", 4)
+    mut found := ipp.Attribute {}
+    println job.Find("media-col", found), job.Find("absent", found)
+    col := found.values.Get(0)
+    println col.Is(ipp.ValueTag.Collection),
+        col.Get("media-size").Get("x-dimension").number,
+        col.Get("absent").tag
+    println job.Find("date", found)
+    d := ipp.ParseDate(found.values.Get(0))
+    println d.year, d.month, d.day, d.hour, d.minute, d.second, d.decisecond, d.utc_minutes
+    println ipp.ParseDate(col).year, m.GroupOf(ipp.GroupTag.Printer).tag
+    mut again := try ipp.Encode(m)
+    sent := hex(again, again.len)
+    original := hex(b, m.data_start)
+    println "same bytes", again.len == m.data_start, str.Compare(sent, original) == 0
+    mem.Free(sent as void*)
+    mem.Free(original as void*)
+    compress.BufFree(again)
+    ipp.Free(m)
+    mut accepted := 0
+    repeat b.len - 5 in n:
+        try:
+            mut part := try ipp.Decode(b.data, n)
+            accepted++
+            println "prefix accepted", n
+            ipp.Free(part)
+        catch e:
+            if e.kind != ErrorKind.UnexpectedEnd:
+                println "prefix", n, e.message
+            end
+        end
+    end
+    println "prefixes accepted", accepted
+    mut ok := 0
+    mut refused := 0
+    p := b.data as u8*
+    repeat b.len in i:
+        keep := p[i]
+        each change in [0, 1, 3, 52, 55, 74, 128, 255]:
+            p[i] = change as u8
+            try:
+                mut twisted := try ipp.Decode(b.data, b.len)
+                ok++
+                ipp.Free(twisted)
+            catch e:
+                refused += e.message.Len() > 0 ? 1 : 0
+            end
+        end
+        p[i] = keep
+    end
+    println "flips", ok + refused == b.len * 8, ok > 0, refused > 0
+    compress.BufFree(b)
+end
+
+func hex(b: compress.ByteBuf, n: int): str:
+    mut out := str.NewBuilder()
+    repeat n in i:
+        str.BufAppendInt(out, compress.BufGet(b, i) as i64)
+        str.BufAppend(out, " ")
+    end
+    joined := str.BufStr(out)
+    str.BufFree(out)
+    ret joined
+end
+
+func refuse(label: str, tail: int[]):
+    mut b := compress.NewByteBuf()
+    bytes(b, [1, 1, 0, 2, 0, 0, 0, 1])
+    bytes(b, tail)
+    try:
+        mut m := try ipp.Decode(b.data, b.len)
+        println label, "accepted"
+        ipp.Free(m)
+    catch e:
+        println label, e.kind, e.message
+    end
+    compress.BufFree(b)
+end
+
+func nested(levels: int): ipp.Value:
+    mut v := ipp.Collection()
+    if levels > 1:
+        v.Member("m", nested(levels - 1))
+    else:
+        v.Member("m", ipp.Integer(1))
+    end
+    ret v
+end
+
+func depth(levels: int):
+    mut m := ipp.Request(ipp.Operation.PrintJob)
+    m.Add("deep", nested(levels))
+    try:
+        mut b := try ipp.Encode(m)
+        mut back := try ipp.Decode(b.data, b.len)
+        println "depth", levels, "ok"
+        ipp.Free(back)
+        compress.BufFree(b)
+    catch e:
+        println "depth", levels, e.message
+    end
+    ipp.Free(m)
+end
+
+func deep_wire():
+    mut b := compress.NewByteBuf()
+    bytes(b, [1, 1, 0, 2, 0, 0, 0, 1, 1])
+    mark(b, 52, "deep")
+    repeat 40:
+        member(b, "m")
+        mark(b, 52, "")
+    end
+    try:
+        mut m := try ipp.Decode(b.data, b.len)
+        ipp.Free(m)
+    catch e:
+        println "deep wire", e.kind, e.message
+    end
+    compress.BufFree(b)
+end
+
+func build() throw:
+    mut request := ipp.Request(ipp.Operation.GetJobs, 5)
+    request.Add("which-jobs", ipp.Keyword("completed"))
+    mut reply := ipp.Response(request, ipp.Status.NotFound)
+    reply.AddGroup(ipp.GroupTag.Printer)
+    reply.Add("flag", ipp.Boolean(true))
+    reply.Add("state", ipp.Enum(ipp.PrinterState.Idle as int))
+    reply.Add("name", ipp.Name("label"))
+    reply.Add("info", ipp.Text("a printer"))
+    reply.Add("uri", ipp.Uri("ipp://h/p"))
+    reply.Add("scheme", ipp.UriScheme("ipp"))
+    reply.Add("set", ipp.Charset("utf-8"))
+    reply.Add("language", ipp.Language("fa"))
+    reply.Add("format", ipp.MimeType("image/png"))
+    reply.Add("localized", ipp.TextWithLanguage("fr", "bonjour"))
+    reply.Add("owner", ipp.NameWithLanguage("fr", "Ali"))
+    data := "ab"
+    reply.Add("raw", ipp.Octets(data as void*, 2))
+    reply.Add("dpi", ipp.Resolution(300, 600))
+    reply.Add("dpc", ipp.Resolution(80, 80, ipp.Units.PerCentimeter))
+    reply.Add("copies", ipp.Range(1, 99))
+    reply.Add("when", ipp.DateTime(ipp.Date {
+        year = 2026,
+        month = 12,
+        day = 22,
+        hour = 8,
+        utc_minutes = 210
+    }))
+    reply.Add("gone", ipp.OutOfBand(ipp.ValueTag.NoValue))
+    temporary := str.Concat("tem", "porary")
+    reply.Add(temporary, ipp.Keyword(temporary))
+    mem.Free(temporary as void*)
+    printer := reply.GroupOf(ipp.GroupTag.Printer)
+    mut copies := ipp.Attribute {}
+    if printer.Find("copies", copies):
+        reply.AddGroup(ipp.GroupTag.Unsupported)
+        reply.AddCopy(copies)
+    end
+    mut b := try ipp.Encode(reply)
+    ipp.Free(reply)
+    mut back := try ipp.Decode(b.data, b.len)
+    println ipp.StatusText(back.code), back.Succeeded(), back.request_id, back.groups.Len()
+    each g in back.groups:
+        println "group", g.tag
+        each a in g.attributes:
+            println " " + a.name
+            each v in a.values:
+                dump(v, "  ")
+            end
+        end
+    end
+    ipp.Free(back)
+    ipp.Free(request)
+    compress.BufFree(b)
+end
+
+func bad_encode(label: str, m &: ipp.Message):
+    try:
+        mut b := try ipp.Encode(m)
+        println label, "encoded"
+        compress.BufFree(b)
+    catch e:
+        println label, e.kind, e.message
+    end
+    ipp.Free(m)
+end
+
+func main:
+    try:
+        try read()
+        try build()
+    catch e:
+        println e.ToStr()
+    end
+    refuse("short", [1])
+    refuse("reserved", [0, 3])
+    refuse("no group", [68, 0, 1, 97, 0, 0, 3])
+    refuse("no attribute", [1, 68, 0, 0, 0, 0, 3])
+    refuse("long name", [1, 68, 255, 255, 3])
+    refuse("long value", [1, 68, 0, 1, 97, 127, 255, 3])
+    refuse("small integer", [1, 33, 0, 1, 97, 0, 1, 7, 3])
+    refuse("bad boolean", [1, 34, 0, 1, 97, 0, 1, 7, 3])
+    refuse("nul", [1, 68, 0, 1, 97, 0, 2, 97, 0, 3])
+    refuse("stray end", [1, 55, 0, 0, 0, 0, 3])
+    refuse("open collection", [1, 52, 0, 1, 97, 0, 0, 3])
+    refuse(
+        "nameless member", [1, 52, 0, 1, 97, 0, 0, 33, 0, 0, 0, 4, 0, 0, 0, 1, 55, 0, 0, 0, 0, 3]
+    )
+    refuse("empty member", [1, 52, 0, 1, 97, 0, 0, 74, 0, 0, 0, 1, 109, 55, 0, 0, 0, 0, 3])
+    refuse("bad language", [1, 54, 0, 1, 97, 0, 3, 0, 9, 97, 3])
+    refuse("unknown group", [15, 68, 0, 1, 97, 0, 0, 3])
+    depth(16)
+    depth(17)
+    deep_wire()
+    mut long := ipp.Request(ipp.Operation.PrintJob)
+    big := str.Repeat("x", 32768)
+    long.Add("big", ipp.Text(big))
+    mem.Free(big as void*)
+    bad_encode("long", long)
+    mut empty := ipp.Request(ipp.Operation.PrintJob)
+    empty.Add("", ipp.Integer(1))
+    bad_encode("unnamed", empty)
+    mut wrong := ipp.Request(ipp.Operation.PrintJob)
+    wrong.Add("x", ipp.Value {})
+    bad_encode("untagged", wrong)
+    println ipp.StatusText(0), ipp.StatusText(0x507), ipp.StatusText(0x999)
+    println ipp.Operation.IdentifyPrinter as int, ipp.JobState.Completed as int
+    mut none := ipp.Message {}
+    try:
+        none = try ipp.Decode(null, 10)
+    catch e:
+        println "null", e.kind
+    end
+    ipp.Free(none)
+end

@@ -1,0 +1,340 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package gamepad
+
+import conv
+import str
+
+const _NOTHING := 0
+const _FROM_BUTTON := 1
+const _FROM_AXIS := 2
+const _FROM_HAT := 3
+const _AX_MIN := -32768
+const _AX_MAX := 32767
+
+@en "Binding"
+@fa "پیوند"
+pub struct Binding:
+    @en "slot"
+    @fa "جایگاه"
+    pub slot: int = -1
+    @en "source"
+    @fa "منبع"
+    pub source: int = 0
+    @en "index"
+    @fa "شماره"
+    pub index: int = 0
+    @en "mask"
+    @fa "نقاب"
+    pub mask: int = 0
+    @en "first"
+    @fa "آغاز"
+    pub first: int = 0
+    @en "last"
+    @fa "پایان"
+    pub last: int = 0
+    @en "half"
+    @fa "نیمه"
+    pub half: int = 0
+end
+
+@en "Mapping"
+@fa "نگاشت"
+pub struct Mapping:
+    @en "valid"
+    @fa "معتبر"
+    pub valid: bool = false
+    @en "guid"
+    @fa "شناسه جهانی"
+    pub guid: str = ""
+    @en "name"
+    @fa "نام"
+    pub name: str = ""
+    @en "platform"
+    @fa "سکو"
+    pub platform: str = ""
+    @en "bindings"
+    @fa "پیوندها"
+    pub bindings: Vector<Binding> = Vector {}
+end
+
+@en "Standard"
+@fa "استاندارد"
+pub struct Standard:
+    @en "buttons"
+    @fa "دکمه ها"
+    pub buttons: Vector<f64> = Vector {}
+    @en "axes"
+    @fa "محورها"
+    pub axes: Vector<f64> = Vector {}
+end
+
+func _names(): Vector<str>:
+    mut v := Vector {} as Vector<str>
+    each one in [
+        "a", "b", "x", "y", "leftshoulder", "rightshoulder", "lefttrigger", "righttrigger", "back",
+        "start", "leftstick", "rightstick", "dpup", "dpdown", "dpleft", "dpright", "guide", "leftx",
+        "lefty", "rightx", "righty"
+    ]:
+        v.Push(one)
+    end
+    ret v
+end
+
+func _num(raw: u8*, from: int, stop: int): int:
+    if stop <= from:
+        ret -1
+    end
+    mut v := 0
+    repeat from to stop - 1 in i:
+        c := raw[i] as int
+        if c < 48 or c > 57 or v > 100000:
+            ret -1
+        end
+        v = v * 10 + c - 48
+    end
+    ret v
+end
+
+func _is(raw: u8*, from: int, stop: int, word: str): bool:
+    if stop -from != word.Len():
+        ret false
+    end
+    w := word as u8*
+    repeat word.Len() in i:
+        if raw[from + i] != w[i]:
+            ret false
+        end
+    end
+    ret true
+end
+
+func _find_name(raw: u8*, from: int, stop: int, names: Vector<str>): int:
+    each i, one in names:
+        if _is(raw, from, stop, one):
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _parse_source(raw: u8*, from: int, stop: int, out &: Binding): bool:
+    mut a := from
+    mut z := stop
+    if z - a < 2:
+        ret false
+    end
+    mut invert := false
+    if (raw[z - 1] as int) == 126:
+        invert = true
+        z--
+    end
+    mut half := 0
+    if (raw[a] as int) == 43:
+        half = 1
+        a++
+    else (raw[a] as int) == 45:
+        half = -1
+        a++
+    end
+    kind := raw[a] as int
+    if kind == 98:
+        n := _num(raw, a + 1, z)
+        out.source = _FROM_BUTTON
+        out.index = n
+        ret n >= 0
+    else kind == 97:
+        n := _num(raw, a + 1, z)
+        out.source = _FROM_AXIS
+        out.index = n
+        out.first = half == 0 ? _AX_MIN : 0
+        out.last = half < 0 ? _AX_MIN : _AX_MAX
+        if invert:
+            was := out.first
+            out.first = out.last
+            out.last = was
+        end
+        ret n >= 0
+    else kind == 104:
+        mut dot := a + 1
+        until dot < z and (raw[dot] as int) != 46:
+            dot++
+        end
+        if dot >= z:
+            ret false
+        end
+        n := _num(raw, a + 1, dot)
+        m := _num(raw, dot + 1, z)
+        out.source = _FROM_HAT
+        out.index = n
+        out.mask = m
+        ret n >= 0 and m > 0
+    end
+    ret false
+end
+
+func _cut(v: f64): int:
+    if v > 32767.0:
+        ret _AX_MAX
+    end
+    if v < -32768.0:
+        ret _AX_MIN
+    end
+    ret v as int
+end
+
+func _round(v: f64): int:
+    ret v < 0.0 ? _cut(v * 32768.0 - 0.5) : _cut(v * 32767.0 + 0.5)
+end
+
+func _hat_at(hats: Vector<int>, i: int): int:
+    ret i < hats.Len() ? hats[i] : 0
+end
+
+func _pressed(b: Binding, buttons: Vector<f64>, axes: Vector<int>, hats: Vector<int>): bool:
+    if b.source == _FROM_BUTTON:
+        ret b.index < buttons.Len() and buttons[b.index] >= 0.5
+    else b.source == _FROM_AXIS:
+        if b.index >= axes.Len():
+            ret false
+        end
+        threshold := b.first + (b.last - b.first) / 2
+        v := axes[b.index]
+        if b.first < b.last ? v < b.first or v > b.last : v < b.last or v > b.first:
+            ret false
+        end
+        ret b.last < b.first ? v <= threshold : v >= threshold
+    else b.source == _FROM_HAT:
+        ret (_hat_at(hats, b.index) & b.mask) != 0
+    end
+    ret false
+end
+
+func _axis_out(
+    b: Binding, low: int, high: int, buttons: Vector<f64>, axes: Vector<int>, hats: Vector<int>
+): int:
+    if b.source == _FROM_AXIS:
+        if b.index >= axes.Len():
+            ret 0
+        end
+        v := axes[b.index]
+        inside := b.first < b.last ? v >= b.first and v <= b.last : v >= b.last and v <= b.first
+        if not inside:
+            ret 0
+        end
+        if b.first != low or b.last != high:
+            span := ((v - b.first) as i64) * ((high - low) as i64)
+            ret low + (span / ((b.last - b.first) as i64)) as int
+        end
+        ret v
+    end
+    ret _pressed(b, buttons, axes, hats) ? high : 0
+end
+
+@en "ParseMapping"
+@fa "خواندن نگاشت"
+pub func ParseMapping(line: str): Mapping:
+    mut m := Mapping {}
+    raw := line as u8*
+    n := line.Len()
+    names := _names()
+    mut fields := 0
+    mut from := 0
+    until from <= n:
+        mut stop := from
+        until stop < n and (raw[stop] as int) != 44:
+            stop ++
+        end
+        if fields == 0:
+            m.guid = str.Trim(line.Substr(from, stop -from))
+        else fields == 1:
+            m.name = str.Trim(line.Substr(from, stop -from))
+        else:
+            mut colon := from
+            until colon < stop and (raw[colon] as int) != 58:
+                colon++
+            end
+            if colon > from and colon < stop:
+                if _is(raw, from, colon, "platform"):
+                    m.platform = line.Substr(colon + 1, stop -colon - 1)
+                else:
+                    mut a := from
+                    mut half := 0
+                    if (raw[a] as int) == 43 or (raw[a] as int) == 45:
+                        half = (raw[a] as int) == 43 ? 1 : -1
+                        a++
+                    end
+                    slot := _find_name(raw, a, colon, names)
+                    mut b := Binding { slot = slot, half = half }
+                    if slot >= 0 and _parse_source(raw, colon + 1, stop, b):
+                        m.bindings.Push(b)
+                    end
+                end
+            end
+        end
+        fields++
+        from = stop + 1
+    end
+    names.Free()
+    m.valid = fields >= 3 and m.guid.Len() > 0
+    if not m.valid:
+        m.bindings.Clear()
+    end
+    ret m
+end
+
+@en "Remap"
+@fa "بازنگاشت"
+pub func Remap(m: Mapping, buttons: Vector<f64>, axes: Vector<f64>, hats: Vector<int>): Standard:
+    mut out := Standard {}
+    repeat 17:
+        out.buttons.Push(0.0)
+    end
+    repeat 4:
+        out.axes.Push(0.0)
+    end
+    mut raw := Vector {} as Vector<int>
+    each v in axes:
+        raw.Push(_round(v))
+    end
+    each b in m.bindings:
+        mut low := _AX_MIN
+        mut high := _AX_MAX
+        if b.half != 0:
+            high = b.half > 0 ? _AX_MAX : _AX_MIN
+            low = 0
+        end
+        if b.slot >= 17:
+            a := b.slot - 17
+            v := _axis_out(b, low, high, buttons, raw, hats)
+            if v != 0 and out.axes[a] == 0.0:
+                out.axes[a] = v < 0 ? (v as f64) / 32768.0 : (v as f64) / 32767.0
+            end
+        else b.slot == 6 or b.slot == 7:
+            if b.half == 0:
+                low = 0
+            end
+            v := _axis_out(b, low, high, buttons, raw, hats)
+            if v > 0 and out.buttons[b.slot] == 0.0:
+                out.buttons[b.slot] = (v as f64) / 32767.0
+            end
+        else:
+            if _pressed(b, buttons, raw, hats):
+                out.buttons[b.slot] = 1.0
+            end
+        end
+    end
+    raw.Free()
+    ret out
+end

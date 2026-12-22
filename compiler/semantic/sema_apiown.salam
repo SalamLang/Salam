@@ -19,6 +19,7 @@ include tok "../token.salam"
 
 const AO_FLAG := "__api_own"
 const AO_NESTED := "__api_own_in"
+const AO_ALL := "__api_own_all"
 const AO_MAX_DEPTH := 16
 const AO_SEARCH_DEPTH := 32
 
@@ -82,6 +83,11 @@ func ao_cf_callee(s &: Sema, a &: at.Ast, call: int): bool:
     ret s.sum_cfresh.Get(fi)
 end
 
+func ao_elems_callee(s &: Sema, call: int): bool:
+    fi := su_fn_idx(s, su_call_decl(s, call))
+    ret fi >= 0 and fi < s.sum_elemf.Len() and s.sum_elemf.Get(fi)
+end
+
 func ao_in_ret(a &: at.Ast, pm &: HashMap<int, int>, e: int): bool:
     mut cur := su_parent(pm, e)
     until cur != 0 and at.KindOf(a, cur) != at.AST_BLOCK:
@@ -131,7 +137,15 @@ func ao_runs_before(a &: at.Ast, pm &: HashMap<int, int>, body: int, r: int, lim
 end
 
 func ao_lit_local(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str, lit: int, depth: int
+    s &: Sema,
+    a &: at.Ast,
+    pm &: HashMap<int, int>,
+    body: int,
+    name: str,
+    lit: int,
+    depth: int,
+    others &: Vector<int>,
+    relax: bool
 ): bool:
     if depth > 8 or str.Len(name) == 0:
         ret false
@@ -163,6 +177,12 @@ func ao_lit_local(
         if up != 0 and at.KindOf(a, up) == at.AST_FIELD_INIT and at.At(a, up).a == r and
             su_parent(pm, up) == lit:
             handed++
+            continue
+        end
+        if relax and up != 0 and at.KindOf(a, up) == at.AST_FIELD_INIT and at.At(a, up).a == r and
+            at.KindOf(a, su_parent(pm, up)) == at.AST_STRUCT_LIT and
+            ow_is_vec(at.At(a, r).type_str):
+            others.Push(su_parent(pm, up))
             continue
         end
         if not returned and not ao_runs_before(a, pm, body, r, bound):
@@ -200,6 +220,7 @@ func ao_cf_lit(
         ret false
     end
     mut taken := Vector {} as Vector<str>
+    mut no_others := Vector {} as Vector<int>
     repeat at.ChildCount(a, e) in i:
         f := at.Child(a, e, i)
         if f == 0 or at.KindOf(a, f) != at.AST_FIELD_INIT:
@@ -211,9 +232,10 @@ func ao_cf_lit(
         end
         if not su_fresh_expr(s, a, pm, body, v, depth + 1) and not (
             at.KindOf(a, v) == at.AST_IDENTIFIER and
-            ao_lit_local(s, a, pm, body, at.At(a, v).name, e, depth)
+            ao_lit_local(s, a, pm, body, at.At(a, v).name, e, depth, no_others, false)
         ):
             taken.Free()
+            no_others.Free()
             ret false
         end
         if at.KindOf(a, v) == at.AST_IDENTIFIER:
@@ -222,12 +244,14 @@ func ao_cf_lit(
                     continue
                 end
                 taken.Free()
+                no_others.Free()
                 ret false
             end
             taken.Push(at.At(a, v).name)
         end
     end
     taken.Free()
+    no_others.Free()
     ret true
 end
 
@@ -442,7 +466,13 @@ func ao_field(a &: at.Ast, lit: int, name: str): int:
 end
 
 func ao_owned_lists(
-    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, lit: int, taken &: Vector<str>
+    s &: Sema,
+    a &: at.Ast,
+    pm &: HashMap<int, int>,
+    body: int,
+    lit: int,
+    taken &: Vector<str>,
+    others &: Vector<int>
 ): bool:
     mut mine := Vector {} as Vector<str>
     repeat at.ChildCount(a, lit) in i:
@@ -456,12 +486,15 @@ func ao_owned_lists(
         end
         local := at.KindOf(a, v) == at.AST_IDENTIFIER
         if not su_fresh_expr(s, a, pm, body, v, 1) and
-            not (local and ao_lit_local(s, a, pm, body, at.At(a, v).name, lit, 0)):
+            not (local and ao_lit_local(s, a, pm, body, at.At(a, v).name, lit, 0, others, true)):
             mine.Free()
             ret false
         end
         if local:
             if ow_str_in(mine, at.At(a, v).name) and ow_is_vec(at.At(a, v).type_str):
+                continue
+            end
+            if ow_str_in(taken, at.At(a, v).name) and ow_is_vec(at.At(a, v).type_str):
                 continue
             end
             if ow_str_in(taken, at.At(a, v).name) or ow_str_in(mine, at.At(a, v).name):
@@ -563,6 +596,7 @@ func ao_deep_lit(
     lit: int,
     taken &: Vector<str>,
     inner &: Vector<int>,
+    others &: Vector<int>,
     depth: int
 ): bool:
     u := type_undistinct(s, at.At(a, lit).sema_type)
@@ -573,7 +607,7 @@ func ao_deep_lit(
     if sym == 0 or sym_at(s, sym).members == 0:
         ret false
     end
-    if not ao_owned_lists(s, a, pm, body, lit, taken):
+    if not ao_owned_lists(s, a, pm, body, lit, taken, others):
         ret false
     end
     mems := scope_at(s, sym_at(s, sym).members).symbols
@@ -591,11 +625,20 @@ func ao_deep_lit(
             ret false
         end
         inner.Push(child)
-        if not ao_deep_lit(s, a, pm, body, child, taken, inner, depth + 1):
+        if not ao_deep_lit(s, a, pm, body, child, taken, inner, others, depth + 1):
             ret false
         end
     end
     ret true
+end
+
+func ao_has_int(v &: Vector<int>, x: int): bool:
+    each n in v:
+        if n == x:
+            ret true
+        end
+    end
+    ret false
 end
 
 func ao_nested_lit(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int): bool:
@@ -605,8 +648,15 @@ func ao_nested_lit(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e
     end
     mut taken := Vector {} as Vector<str>
     mut inner := Vector {} as Vector<int>
-    mut ok := ao_deep_lit(s, a, pm, body, lit, taken, inner, 0)
+    mut others := Vector {} as Vector<int>
+    mut ok := ao_deep_lit(s, a, pm, body, lit, taken, inner, others, 0)
     ok = ok and inner.Len() > 0
+    each o in others:
+        if o != lit and not ao_has_int(inner, o):
+            ok = false
+        end
+    end
+    others.Free()
     inner.Free()
     taken.Free()
     ret ok
@@ -686,6 +736,7 @@ func ao_flip(s &: Sema, a &: at.Ast, first: int):
         body := at.At(a, fnid).a
         flag := su_local_init(a, body, AO_FLAG)
         nested := su_local_init(a, body, AO_NESTED)
+        whole := su_local_init(a, body, AO_ALL)
         init := su_local_init(a, body, "r")
         if init == 0:
             continue
@@ -696,6 +747,10 @@ func ao_flip(s &: Sema, a &: at.Ast, first: int):
         end
         if flag != 0 and at.KindOf(a, flag) == at.AST_LITERAL and ao_cf_callee(s, a, call):
             ao_set_true(a, flag)
+        end
+        if whole != 0 and at.KindOf(a, whole) == at.AST_LITERAL and ao_cf_callee(s, a, call) and
+            ao_elems_callee(s, call):
+            ao_set_true(a, whole)
         end
         if nested != 0 and at.KindOf(a, nested) == at.AST_LITERAL and ao_nested_callee(s, a, call):
             ao_set_true(a, nested)

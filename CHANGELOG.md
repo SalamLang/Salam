@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- API handlers: a handler that returns a fresh `Vector<str>` without throwing no longer fails to build with E345: the wrapper frees the list and its texts with `FreeAll`. A local list that is named in two different structs of the output is now freed once instead of kept. Part of #5873.
+
 - `os.dbus`: the bus now frees the values of every reply that `Return` makes. `Return` copies the values it gets, so a handler can return parts of the message, and it frees its own values itself. `CloneValue` and `CloneValues` are new. Fixes #5842.
 
 - API handlers: the wrapper now also frees the lists of an output local that has a method called on it (when the method only reads or grows its own lists), of a nested struct local that is read more than once, and of structs up to sixteen levels inside the output. Part of #5873.

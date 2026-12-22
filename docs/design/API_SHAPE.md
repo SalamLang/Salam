@@ -1333,15 +1333,23 @@ How it works:
   `api.Page<T>`, is freed after the answer is sent when the compiler can show
   that this call made it: it is made in the handler or in a function it calls
   and is not stored anywhere else. A list that `store/` or a global also holds,
-  a list that comes from a std function and every shape the compiler cannot
-  follow keep today's behaviour: nothing is freed, so the list stays in memory
-  (about 100 bytes for a short list on each call) and nothing is freed twice.
-  Only the buffer of the list is freed, not what its items point to. An output
+  and every shape the compiler cannot follow keep today's behaviour: nothing
+  is freed, so the list stays in memory (about 100 bytes for a short list on
+  each call) and nothing is freed twice. A list a std function returns, such as
+  `str.CodePoints`, is fresh and is freed like any other, also inside a struct.
+  Only the buffer of the list is freed, not what its items point to, with one
+  exception: the result of a handler that does not throw and returns a
+  `Vector<str>` is freed with `FreeAll` when the summary shows that every text
+  in it is owned (pushed fresh, or a literal the return clones); a handler that
+  throws, or a `Vector<str>` field of an output struct, frees the buffer only,
+  so its texts stay in memory. An output
   struct of the project (not a generic one) frees each of its public `Vector`
   fields the same way, when every field the handler sets is fresh. One local
   `Vector` named in two fields of the same struct is freed once (the wrapper
-  skips a field whose buffer is the same as that of a later field); a local
-  list named in two different structs is not freed. The struct may be written at the `ret` or kept in
+  skips a field whose buffer is the same as that of a later field). The same
+  holds for a local list named in two different structs of the output, when
+  every struct that names it is part of the output (the wrapper compares the
+  buffers of all nested lists and frees each buffer once). The struct may be written at the `ret` or kept in
   one local first; a local list that goes into such a local struct is followed
   when it is not used again after that line. A method call on the local struct
   is fine when the method only reads or grows the lists of `this` and never
@@ -1364,7 +1372,9 @@ What batch 1 generates today (`compiler/sal_layout/layout_apiproj.salam`):
 - A wrapper whose result is an `api.Page<T>` or a `Vector<T>` has a local
   `__api_own := false` and `if __api_own: r.items.Free() end` (or `r.Free()`)
   after the answer is sent. The compiler sets the `false` to `true` when its
-  summary of the handler says that the list was made in the call.
+  summary of the handler says that the list was made in the call. For a `Vector<str>` result of a handler that does not throw the local is
+  `__api_own_all` and the call is `r.FreeAll()`; the compiler also needs the
+  summary to say that the texts are owned.
 - `try req.Input() as T` becomes a call to a helper per input type,
   `__api_in_N(req)`, which builds `T {}` and calls
   `api.Read(req, v, "<required>")`. `req.Auth() as T` becomes

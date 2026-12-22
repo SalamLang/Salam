@@ -13,6 +13,7 @@
 
 package tensor
 
+import mem
 import pool
 
 const _EW_CHUNK := 65536
@@ -20,6 +21,7 @@ const _EW_MIN := 262144
 const _GM_MIN_FLOPS := 32000000.0
 
 mut _tsr_threads := 0
+mut _par_busy := mem.MustAllocateZeroed(8 as u64) as i64*
 
 mut _ew_pa := null as f32*
 mut _ew_pb := null as f32*
@@ -76,8 +78,16 @@ func _bm_worker(t: i64):
     )
 end
 
+func _par_claim(): bool:
+    ret atomic_swap(_par_busy, 1 as i64) == (0 as i64)
+end
+
+func _par_release():
+    atomic_store(_par_busy, 0 as i64)
+end
+
 func _par_zip(pa: f32*, pb: f32*, pr: f32*, n: int, op: int):
-    if n < _EW_MIN or Threads() <= 1:
+    if n < _EW_MIN or Threads() <= 1 or not _par_claim():
         _k_same(pa, pb, pr, n, op)
         ret
     end
@@ -88,10 +98,11 @@ func _par_zip(pa: f32*, pb: f32*, pr: f32*, n: int, op: int):
     _ew_op = op
     chunks := (n + _EW_CHUNK - 1) / _EW_CHUNK
     pool.ParallelFor(chunks as i64, Threads() as i64, (i: i64): _ew_zip_worker(i) end)
+    _par_release()
 end
 
 func _par_map(pa: f32*, pr: f32*, n: int, op: int):
-    if n < _EW_MIN or Threads() <= 1:
+    if n < _EW_MIN or Threads() <= 1 or not _par_claim():
         _u_range(pa, pr, n, op)
         ret
     end
@@ -101,12 +112,13 @@ func _par_map(pa: f32*, pr: f32*, n: int, op: int):
     _ew_op = op
     chunks := (n + _EW_CHUNK - 1) / _EW_CHUNK
     pool.ParallelFor(chunks as i64, Threads() as i64, (i: i64): _ew_map_worker(i) end)
+    _par_release()
 end
 
 func _par_gemm(px: f32*, py: f32*, pr: f32*, n: int, kn: int, m: int):
     t := Threads()
     flops := 2.0 * (n as f64) * (kn as f64) * (m as f64)
-    if t <= 1 or flops < _GM_MIN_FLOPS or n < 2 * _MR:
+    if t <= 1 or flops < _GM_MIN_FLOPS or n < 2 * _MR or not _par_claim():
         _gemm_acc(px, py, pr, n, kn, m)
         ret
     end
@@ -121,6 +133,7 @@ func _par_gemm(px: f32*, py: f32*, pr: f32*, n: int, kn: int, m: int):
     _gm_m = m
     _gm_band = band
     pool.ParallelFor(bands as i64, t as i64, (i: i64): _gm_worker(i) end)
+    _par_release()
 end
 
 func _par_batch_gemm(px: f32*, py: f32*, pr: f32*, b: int, n: int, kn: int, m: int):
@@ -131,7 +144,7 @@ func _par_batch_gemm(px: f32*, py: f32*, pr: f32*, b: int, n: int, kn: int, m: i
         end
         ret
     end
-    if b < t:
+    if b < t or not _par_claim():
         repeat b in i:
             _par_gemm(_p32(px, i * n * kn), _p32(py, i * kn * m), _p32(pr, i * n * m), n, kn, m)
         end
@@ -144,6 +157,7 @@ func _par_batch_gemm(px: f32*, py: f32*, pr: f32*, b: int, n: int, kn: int, m: i
     _bm_k = kn
     _bm_m = m
     pool.ParallelFor(b as i64, t as i64, (i: i64): _bm_worker(i) end)
+    _par_release()
 end
 
 @en "SetThreads"

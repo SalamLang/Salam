@@ -89937,6 +89937,7 @@ ret fallback
 end
 end
 package numfmt
+import mem
 const BN_CAP := 264
 const BN_BYTES := 1064
 const DEC_CHUNK := 1000000000
@@ -89954,8 +89955,6 @@ const OFF_PUN := 8648
 const SCRATCH_BYTES := 8704
 const TWO52 := 0x10000000000000
 const TWO53 := 0x20000000000000
-mut _scratch := 0 as u64
-mut _ready := false
 func _bn_len(b: u32*): int:
 ret b[0] as int
 end
@@ -89968,28 +89967,30 @@ end
 func _bn_put(b: u32*, i: int, v: u32):
 b[1 + i] = v
 end
-func _reg(i: int): u32*:
-r := (_scratch + ((i * BN_BYTES) as u64)) as u32*
+func _scratch_new(): u64:
+ret mem.MustAllocate(SCRATCH_BYTES as u64) as u64
+end
+func _scratch_free(sc: u64):
+mem.Free(sc as void*)
+end
+func _reg(sc: u64, i: int): u32*:
+r := (sc + ((i * BN_BYTES) as u64)) as u32*
 r[0] = 0 as u32
 ret r
 end
-func _digit_buf(): u8*:
-ret (_scratch + (OFF_DIGITS as u64)) as u8*
+func _digit_buf(sc: u64): u8*:
+ret (sc + (OFF_DIGITS as u64)) as u8*
 end
-func _pun_bits(v: f64): u64:
-fp := (_scratch + (OFF_PUN as u64)) as f64*
+func _pun_bits(sc: u64, v: f64): u64:
+fp := (sc + (OFF_PUN as u64)) as f64*
 fp[0] = v
-up := (_scratch + (OFF_PUN as u64)) as u64*
+up := (sc + (OFF_PUN as u64)) as u64*
 ret up[0]
 end
-func _flag_inexact(v: bool):
-up := (_scratch + ((OFF_PUN + 8) as u64)) as u64*
-up[0] = v ? (1 as u64) : (0 as u64)
-end
-func _pun_f64(bits: u64): f64:
-up := (_scratch + (OFF_PUN as u64)) as u64*
+func _pun_f64(sc: u64, bits: u64): f64:
+up := (sc + (OFF_PUN as u64)) as u64*
 up[0] = bits
-fp := (_scratch + (OFF_PUN as u64)) as f64*
+fp := (sc + (OFF_PUN as u64)) as f64*
 ret fp[0]
 end
 func _bn_zero(b: u32*):
@@ -90587,7 +90588,8 @@ p: u32*,
 q: u32*,
 t: u32*,
 p0: u32*,
-q0: u32*
+q0: u32*,
+inexact: u64*
 ): u64:
 if _bn_is_zero(d):
 ret _encode(neg, 0 as u64, 0)
@@ -90645,7 +90647,7 @@ ret _encode(neg, 0 as u64, 0)
 end
 quo = _bn_div(p, q, t)
 sticky = trunc or not _bn_is_zero(p)
-_flag_inexact(sticky or (quo & (1 as u64)) != (0 as u64))
+inexact[0] = (sticky or (quo & (1 as u64)) != (0 as u64)) ? (1 as u64) : (0 as u64)
 m = _round_quotient(quo, 1, sticky)
 fe = SUBNORMAL_EXP
 if m >= (TWO52 as u64):
@@ -90678,7 +90680,7 @@ end
 inline func _byte(s: i8*, i: int): int:
 ret _ub(s, i)
 end
-func _strtod_core(sp: i8*, out: i64*): u64:
+func _strtod_core(sc: u64, sp: i8*, out: i64*, inexact: u64*): u64:
 mut i := 0
 mut c := _byte(sp, i)
 until c == 32 or (c >= 9 and c <= 13):
@@ -90719,7 +90721,7 @@ end
 ret b
 end
 end
-d := _reg(0)
+d := _reg(sc, 0)
 _bn_zero(d)
 mut nd := 0
 mut dexp := 0
@@ -90806,15 +90808,24 @@ out[0] = endpos as i64
 if not ok:
 ret _encode(neg, 0 as u64, 0)
 end
-bits := _decimal_to_bits(neg, d, nd, dexp, trunc, _reg(1), _reg(2), _reg(3), _reg(4), _reg(5))
+bits := _decimal_to_bits(
+neg,
+d,
+nd,
+dexp,
+trunc,
+_reg(sc, 1),
+_reg(sc, 2),
+_reg(sc, 3),
+_reg(sc, 4),
+_reg(sc, 5),
+inexact
+)
 ret bits
 end
-func _dtoa_into(bits: u64, prec: int, kind: int, out: u8*, cap: int): int:
-if not _dtoa_ready():
-ret -1
-end
-outv := (_scratch + (OFF_PUN as u64)) as i64*
-n := _format(bits, prec, kind, out, cap, _digit_buf(), outv, _reg(6))
+func _format_in(sc: u64, bits: u64, prec: int, kind: int, out: u8*, cap: int): int:
+outv := (sc + (OFF_PUN as u64)) as i64*
+n := _format(bits, prec, kind, out, cap, _digit_buf(sc), outv, _reg(sc, 6))
 if cap > 0 and n >= 0:
 if n < cap:
 out[n] = 0 as u8
@@ -90824,79 +90835,80 @@ end
 end
 ret n
 end
-func _dtoa_ready(): bool:
-if _scratch == (0 as u64):
-b := malloc(SCRATCH_BYTES as u64)
-if b == null:
-ret false
-end
-_scratch = b as u64
-end
-ret true
-end
-func _dtoa_shortest(v: f64, out: void*, cap: int): int:
-if not _dtoa_ready():
-ret -1
-end
-bits := _pun_bits(v)
-mut prec := ((bits >> (52 as u64)) & (0x7FF as u64)) == (0 as u64) ? 1 : 15
-until prec < 17:
-n := _dtoa_into(bits, prec, 103, out as u8*, cap)
-if n > 0 and n < cap:
-if _pun_bits(_dtoa_parse(out as str, null)) == bits:
-ret n
-end
-end
-prec++
-end
-ret _dtoa_into(bits, 17, 103, out as u8*, cap)
-end
-func _dtoa_shortest32(v: f32, out: void*, cap: int): int:
-if not _dtoa_ready():
-ret -1
-end
-wide := v as f64
-bits := _pun_bits(wide)
-mut prec := 1
-until prec < 9:
-n := _dtoa_into(bits, prec, 103, out as u8*, cap)
-if n > 0 and n < cap:
-back := _dtoa_parse(out as str, null) as f32
-if back == v:
-ret n
-end
-end
-prec++
-end
-ret _dtoa_into(bits, 9, 103, out as u8*, cap)
-end
-func _dtoa_parse(s: str, endp: void*): f64:
-if not _dtoa_ready() or (s as void*) as u64 == (0 as u64):
+func _parse_in(sc: u64, s: str, endp: void*, inexact: u64*): f64:
+inexact[0] = 1 as u64
+if (s as void*) as u64 == (0 as u64):
 ret 0.0
 end
-outv := (_scratch + (OFF_PUN as u64)) as i64*
+outv := (sc + (OFF_PUN as u64)) as i64*
 outv[0] = 0 as i64
-_flag_inexact(true)
-bits := _strtod_core(_bp(s), outv)
+bits := _strtod_core(sc, _bp(s), outv, inexact)
 if (endp as u64) != (0 as u64):
 e := (endp as u64) as u64*
 e[0] = ((s as void*) as u64) + (outv[0] as u64)
 end
-ret _pun_f64(bits)
+ret _pun_f64(sc, bits)
+end
+func _dtoa_shortest(v: f64, out: void*, cap: int): int:
+sc := _scratch_new()
+flag := (sc + ((OFF_PUN + 8) as u64)) as u64*
+bits := _pun_bits(sc, v)
+mut prec := ((bits >> (52 as u64)) & (0x7FF as u64)) == (0 as u64) ? 1 : 15
+mut n := -1
+mut done := false
+until not done and prec < 17:
+n = _format_in(sc, bits, prec, 103, out as u8*, cap)
+if n > 0 and n < cap:
+back := _parse_in(sc, out as str, null, flag)
+done = _pun_bits(sc, back) == bits
+end
+prec++
+end
+if not done:
+n = _format_in(sc, bits, 17, 103, out as u8*, cap)
+end
+_scratch_free(sc)
+ret n
+end
+func _dtoa_shortest32(v: f32, out: void*, cap: int): int:
+sc := _scratch_new()
+flag := (sc + ((OFF_PUN + 8) as u64)) as u64*
+bits := _pun_bits(sc, v as f64)
+mut prec := 1
+mut n := -1
+mut done := false
+until not done and prec < 9:
+n = _format_in(sc, bits, prec, 103, out as u8*, cap)
+if n > 0 and n < cap:
+back := _parse_in(sc, out as str, null, flag) as f32
+done = back == v
+end
+prec++
+end
+if not done:
+n = _format_in(sc, bits, 9, 103, out as u8*, cap)
+end
+_scratch_free(sc)
+ret n
+end
+func _dtoa_parse(s: str, endp: void*): f64:
+sc := _scratch_new()
+v := _parse_in(sc, s, endp, (sc + ((OFF_PUN + 8) as u64)) as u64*)
+_scratch_free(sc)
+ret v
 end
 export:
-func salam_strtod(s: str, endp: void*): f64:
-ret _dtoa_parse(s, endp)
-end
-func salam_strtod_inexact(): int:
-if _scratch == (0 as u64):
-ret 1
-end
-up := (_scratch + ((OFF_PUN + 8) as u64)) as u64*
-ret up[0] as int
+func salam_strtod(s: str, endp: void*, inexact: void*): f64:
+sc := _scratch_new()
+v := _parse_in(sc, s, endp, (inexact as u64) as u64*)
+_scratch_free(sc)
+ret v
 end
 func salam_dtoa_fmt(bits: u64, prec: int, kind: int, out: u8*, cap: int): int:
-ret _dtoa_into(bits, prec, kind, out, cap)
+sc := _scratch_new()
+n := _format_in(sc, bits, prec, kind, out, cap)
+_scratch_free(sc)
+ret n
 end
 end
 @en "numfmt"
@@ -283474,7 +283486,7 @@ func gtk_status_icon_set_visible(icon: void*, visible: int)
 func socket(domain: int, kind: int, protocol: int): int
 func bind(fd: int, addr: void*, size: int): int
 func listen(fd: int, backlog: int): int
-func accept(fd: int, addr: void*, size: void*): int
+func accept4(fd: int, addr: void*, size: void*, flags: int): int
 func connect(fd: int, addr: void*, size: int): int
 func close(fd: int): int
 func unlink(path: str): int
@@ -283553,7 +283565,7 @@ end
 func _lx_instance_thread(arg: void*):
 fd := (arg as i64) as int
 until true:
-client := accept(fd, null, null)
+client := accept4(fd, null, null, 0o2000000)
 if client < 0:
 break
 end
@@ -283814,7 +283826,7 @@ addr := _lx_sockaddr(sock_path)
 defer mem.Free(addr)
 if flock(fd, 2 | 4) != 0:
 close(fd)
-client := socket(1, 1, 0)
+client := socket(1, 1 | 0o2000000, 0)
 if client >= 0 and connect(client, addr, 110) == 0:
 mut size := 0
 data := _join_args(size)
@@ -283826,7 +283838,7 @@ ret false
 end
 _lx_instance_fd = fd
 _gone := unlink(sock_path)
-server := socket(1, 1, 0)
+server := socket(1, 1 | 0o2000000, 0)
 if server >= 0 and bind(server, addr, 110) == 0 and listen(server, 8) == 0:
 _t := spawn(_lx_instance_thread, (server as i64) as void*)
 end
@@ -283950,6 +283962,7 @@ func socket(domain: int, kind: int, protocol: int): int
 func bind(fd: int, addr: void*, size: int): int
 func listen(fd: int, backlog: int): int
 func accept(fd: int, addr: void*, size: void*): int
+func fcntl(fd: int, cmd: int, ...): int
 func connect(fd: int, addr: void*, size: int): int
 func read(fd: int, buf: void*, size: u64): i64
 func write(fd: int, buf: void*, size: u64): i64
@@ -284041,6 +284054,7 @@ client := accept(fd, null, null)
 if client < 0:
 break
 end
+_kept := fcntl(client, 2, 1)
 buf := mem.AllocateZeroed(65537 as u64)
 mut total := 0 as i64
 until total < (65536 as i64):
@@ -284220,7 +284234,7 @@ defer mem.Free(addr)
 if flock(fd, 2 | 4) != 0:
 close(fd)
 client := socket(1, 1, 0)
-if client >= 0 and connect(client, addr, 106) == 0:
+if client >= 0 and fcntl(client, 2, 1) == 0 and connect(client, addr, 106) == 0:
 mut size := 0
 data := _join_args(size)
 _sent := write(client, data, size as u64)
@@ -284232,7 +284246,7 @@ end
 _mac_instance_fd = fd
 _gone := unlink(sock_path)
 server := socket(1, 1, 0)
-if server >= 0 and bind(server, addr, 106) == 0 and listen(server, 8) == 0:
+if server >= 0 and fcntl(server, 2, 1) == 0 and bind(server, addr, 106) == 0 and listen(server, 8) == 0:
 _t := spawn(_mac_instance_thread, (server as i64) as void*)
 end
 ret true
@@ -418063,7 +418077,7 @@ std/conv/numfmt/numfmt.salam0
 1
 117
 std/mem/mem.salam2
-1913
+1713
 numfmt_BN_CAP27
 const numfmt_BN_CAP = 264;
 15
@@ -418114,12 +418128,6 @@ const numfmt_TWO52 = 4503599627370496n;
 12
 numfmt_TWO5340
 const numfmt_TWO53 = 9007199254740992n;
-15
-numfmt__scratch26
-let numfmt__scratch = 0n;
-13
-numfmt__ready27
-let numfmt__ready = false;
 2
 5810
 numfmt__bp54
@@ -418296,38 +418304,42 @@ numfmt__bn_put66
 function numfmt__bn_put(b, i, v) {
     b[__sal_o32(1 + i)] = v;
 }
+19
+numfmt__scratch_new81
+function numfmt__scratch_new() {
+    return __sal_hb(mem_MustAllocate(8704n));
+}
+20
+numfmt__scratch_free56
+function numfmt__scratch_free(sc) {
+    mem_Free(sc);
+}
 11
-numfmt__reg169
-function numfmt__reg(i) {
-    let r = BigInt.asUintN(64, numfmt__scratch + BigInt.asUintN(64, BigInt(__sal_o32(i * numfmt_BN_BYTES, 2))));
+numfmt__reg160
+function numfmt__reg(sc, i) {
+    let r = BigInt.asUintN(64, sc + BigInt.asUintN(64, BigInt(__sal_o32(i * numfmt_BN_BYTES, 2))));
     r[0] = 0;
     return r;
 }
 17
-numfmt__digit_buf89
-function numfmt__digit_buf() {
-    return BigInt.asUintN(64, numfmt__scratch + 7448n);
+numfmt__digit_buf78
+function numfmt__digit_buf(sc) {
+    return BigInt.asUintN(64, sc + 7448n);
 }
 16
-numfmt__pun_bits182
-function numfmt__pun_bits(v) {
-    let fp = BigInt.asUintN(64, numfmt__scratch + 8648n);
+numfmt__pun_bits160
+function numfmt__pun_bits(sc, v) {
+    let fp = BigInt.asUintN(64, sc + 8648n);
     fp[0] = v;
-    let up = BigInt.asUintN(64, numfmt__scratch + 8648n);
+    let up = BigInt.asUintN(64, sc + 8648n);
     return up[0];
 }
-20
-numfmt__flag_inexact120
-function numfmt__flag_inexact(v) {
-    let up = BigInt.asUintN(64, numfmt__scratch + 8656n);
-    up[0] = v ? 1n : 0n;
-}
 15
-numfmt__pun_f64187
-function numfmt__pun_f64(bits) {
-    let up = BigInt.asUintN(64, numfmt__scratch + 8648n);
+numfmt__pun_f64165
+function numfmt__pun_f64(sc, bits) {
+    let up = BigInt.asUintN(64, sc + 8648n);
     up[0] = bits;
-    let fp = BigInt.asUintN(64, numfmt__scratch + 8648n);
+    let fp = BigInt.asUintN(64, sc + 8648n);
     return fp[0];
 }
 15
@@ -418964,8 +418976,8 @@ function numfmt__encode(neg, m, e2) {
     return bits;
 }
 23
-numfmt__decimal_to_bits2473
-function numfmt__decimal_to_bits(neg, d, nd, dexp, trunc_, p, q, t, p0, q0) {
+numfmt__decimal_to_bits2483
+function numfmt__decimal_to_bits(neg, d, nd, dexp, trunc_, p, q, t, p0, q0, inexact) {
     if (numfmt__bn_is_zero(d)) {
         return numfmt__encode(neg, 0n, 0);
     }
@@ -419020,7 +419032,7 @@ function numfmt__decimal_to_bits(neg, d, nd, dexp, trunc_, p, q, t, p0, q0) {
         }
         quo = numfmt__bn_div(p, q, t);
         sticky = trunc_ || !numfmt__bn_is_zero(p);
-        numfmt__flag_inexact(sticky || ((quo & 1n) !== 0n));
+        inexact[0] = sticky || ((quo & 1n) !== 0n) ? 1n : 0n;
         m = numfmt__round_quotient(quo, 1, sticky);
         fe = numfmt_SUBNORMAL_EXP;
         if ((m >= 4503599627370496n)) {
@@ -419060,8 +419072,8 @@ function numfmt__byte(s, i) {
     return numfmt__ub(s, i);
 }
 19
-numfmt__strtod_core4380
-function numfmt__strtod_core(sp, out) {
+numfmt__strtod_core4426
+function numfmt__strtod_core(sc, sp, out, inexact) {
     let i = 0;
     let c = numfmt__byte(sp, i);
     while (c === 32 || c >= 9 && c <= 13) {
@@ -419098,7 +419110,7 @@ function numfmt__strtod_core(sp, out) {
             return b;
         }
     }
-    let d = numfmt__reg(0);
+    let d = numfmt__reg(sc, 0);
     numfmt__bn_zero(d);
     let nd = 0;
     let dexp = 0;
@@ -419181,17 +419193,14 @@ function numfmt__strtod_core(sp, out) {
     if (!ok) {
         return numfmt__encode(neg, 0n, 0);
     }
-    let bits = numfmt__decimal_to_bits(neg, d, nd, dexp, trunc_, numfmt__reg(1), numfmt__reg(2), numfmt__reg(3), numfmt__reg(4), numfmt__reg(5));
+    let bits = numfmt__decimal_to_bits(neg, d, nd, dexp, trunc_, numfmt__reg(sc, 1), numfmt__reg(sc, 2), numfmt__reg(sc, 3), numfmt__reg(sc, 4), numfmt__reg(sc, 5), inexact);
     return bits;
 }
 17
-numfmt__dtoa_into445
-function numfmt__dtoa_into(bits, prec, kind, out, cap) {
-    if (!numfmt__dtoa_ready()) {
-        return (-1);
-    }
-    let outv = BigInt.asUintN(64, numfmt__scratch + 8648n);
-    let n = numfmt__format(bits, prec, kind, out, cap, numfmt__digit_buf(), outv, numfmt__reg(6));
+numfmt__format_in382
+function numfmt__format_in(sc, bits, prec, kind, out, cap) {
+    let outv = BigInt.asUintN(64, sc + 8648n);
+    let n = numfmt__format(bits, prec, kind, out, cap, numfmt__digit_buf(sc), outv, numfmt__reg(sc, 6));
     if (cap > 0 && n >= 0) {
         if (n < cap) {
             out[n] = 0;
@@ -419201,92 +419210,91 @@ function numfmt__dtoa_into(bits, prec, kind, out, cap) {
     }
     return n;
 }
-18
-numfmt__dtoa_ready243
-function numfmt__dtoa_ready() {
-    if ((numfmt__scratch === 0n)) {
-        let b = new Uint8Array(__sal_hn(8704n));
-        if (b === null) {
-            return false;
-        }
-        numfmt__scratch = __sal_hb(b);
-    }
-    return true;
-}
-21
-numfmt__dtoa_shortest569
-function numfmt__dtoa_shortest(v, out, cap) {
-    if (!numfmt__dtoa_ready()) {
-        return (-1);
-    }
-    let bits = numfmt__pun_bits(v);
-    let prec = (((bits >> __sal_wsh(52, 6)) & 2047n) === 0n) ? 1 : 15;
-    while (prec < 17) {
-        let n = numfmt__dtoa_into(bits, prec, 103, out, cap);
-        if (n > 0 && n < cap) {
-            if ((numfmt__pun_bits(numfmt__dtoa_parse(__sal_str(out), null)) === bits)) {
-                return n;
-            }
-        }
-        prec = __sal_o32(prec + 1);
-    }
-    return numfmt__dtoa_into(bits, 17, 103, out, cap);
-}
-23
-numfmt__dtoa_shortest32564
-function numfmt__dtoa_shortest32(v, out, cap) {
-    if (!numfmt__dtoa_ready()) {
-        return (-1);
-    }
-    let wide = Number(v);
-    let bits = numfmt__pun_bits(wide);
-    let prec = 1;
-    while (prec < 9) {
-        let n = numfmt__dtoa_into(bits, prec, 103, out, cap);
-        if (n > 0 && n < cap) {
-            let back = Math.fround(numfmt__dtoa_parse(__sal_str(out), null));
-            if (back === v) {
-                return n;
-            }
-        }
-        prec = __sal_o32(prec + 1);
-    }
-    return numfmt__dtoa_into(bits, 9, 103, out, cap);
-}
-18
-numfmt__dtoa_parse500
-function numfmt__dtoa_parse(s, endp) {
-    if (!numfmt__dtoa_ready() || (__sal_hb(__sal_bytes(s)) === 0n)) {
+16
+numfmt__parse_in479
+function numfmt__parse_in(sc, s, endp, inexact) {
+    inexact[0] = 1n;
+    if ((__sal_hb(__sal_bytes(s)) === 0n)) {
         return 0;
     }
-    let outv = BigInt.asUintN(64, numfmt__scratch + 8648n);
+    let outv = BigInt.asUintN(64, sc + 8648n);
     outv[0] = 0n;
-    numfmt__flag_inexact(true);
-    let bits = numfmt__strtod_core(numfmt__bp(s), outv);
+    let bits = numfmt__strtod_core(sc, numfmt__bp(s), outv, inexact);
     if ((__sal_hb(endp) !== 0n)) {
         let e = __sal_hb(endp);
         e[0] = BigInt.asUintN(64, __sal_hb(__sal_bytes(s)) + BigInt.asUintN(64, outv[0]));
     }
-    return numfmt__pun_f64(bits);
+    return numfmt__pun_f64(sc, bits);
+}
+21
+numfmt__dtoa_shortest719
+function numfmt__dtoa_shortest(v, out, cap) {
+    let sc = numfmt__scratch_new();
+    let flag = BigInt.asUintN(64, sc + 8656n);
+    let bits = numfmt__pun_bits(sc, v);
+    let prec = (((bits >> __sal_wsh(52, 6)) & 2047n) === 0n) ? 1 : 15;
+    let n = (-1);
+    let done = false;
+    while (!done && prec < 17) {
+        n = numfmt__format_in(sc, bits, prec, 103, out, cap);
+        if (n > 0 && n < cap) {
+            let back = numfmt__parse_in(sc, __sal_str(out), null, flag);
+            done = (numfmt__pun_bits(sc, back) === bits);
+        }
+        prec = __sal_o32(prec + 1);
+    }
+    if (!done) {
+        n = numfmt__format_in(sc, bits, 17, 103, out, cap);
+    }
+    numfmt__scratch_free(sc);
+    return n;
+}
+23
+numfmt__dtoa_shortest32660
+function numfmt__dtoa_shortest32(v, out, cap) {
+    let sc = numfmt__scratch_new();
+    let flag = BigInt.asUintN(64, sc + 8656n);
+    let bits = numfmt__pun_bits(sc, Number(v));
+    let prec = 1;
+    let n = (-1);
+    let done = false;
+    while (!done && prec < 9) {
+        n = numfmt__format_in(sc, bits, prec, 103, out, cap);
+        if (n > 0 && n < cap) {
+            let back = Math.fround(numfmt__parse_in(sc, __sal_str(out), null, flag));
+            done = back === v;
+        }
+        prec = __sal_o32(prec + 1);
+    }
+    if (!done) {
+        n = numfmt__format_in(sc, bits, 9, 103, out, cap);
+    }
+    numfmt__scratch_free(sc);
+    return n;
+}
+18
+numfmt__dtoa_parse196
+function numfmt__dtoa_parse(s, endp) {
+    let sc = numfmt__scratch_new();
+    let v = numfmt__parse_in(sc, s, endp, BigInt.asUintN(64, sc + 8656n));
+    numfmt__scratch_free(sc);
+    return v;
 }
 13
-salam__strtod76
-function salam__strtod(s, endp) {
-    return numfmt__dtoa_parse(s, endp);
-}
-22
-salam__strtod__inexact201
-function salam__strtod__inexact() {
-    if ((numfmt__scratch === 0n)) {
-        return 1;
-    }
-    let up = BigInt.asUintN(64, numfmt__scratch + 8656n);
-    return Number(BigInt.asIntN(32, up[0]));
+salam__strtod187
+function salam__strtod(s, endp, inexact) {
+    let sc = numfmt__scratch_new();
+    let v = numfmt__parse_in(sc, s, endp, __sal_hb(inexact));
+    numfmt__scratch_free(sc);
+    return v;
 }
 16
-salam__dtoa__fmt116
+salam__dtoa__fmt201
 function salam__dtoa__fmt(bits, prec, kind, out, cap) {
-    return numfmt__dtoa_into(bits, prec, kind, out, cap);
+    let sc = numfmt__scratch_new();
+    let n = numfmt__format_in(sc, bits, prec, kind, out, cap);
+    numfmt__scratch_free(sc);
+    return n;
 }
 23
 std/video/vp8/vp8.salam19
@@ -465092,8 +465100,7 @@ end
 end
 package libc
 extern:
-func salam_strtod(s: u8*, endp: void*): f64
-func salam_strtod_inexact(): int
+func salam_strtod(s: u8*, endp: void*, inexact: void*): f64
 func salam_dtoa_fmt(bits: u64, prec: int, kind: int, out: u8*, cap: int): int
 end
 const PF_MINUS := 1
@@ -465328,9 +465335,11 @@ mut cut := _dec_end(s, j)
 if cut == j or s[cut] != 95:
 cut = -1
 end
+flag := [1 as u64]
+inexact := flag as u64*
 mut r := 0.0
 if cut < 0:
-r = salam_strtod(s, sp as void*)
+r = salam_strtod(s, sp as void*, inexact as void*)
 else:
 buf := malloc((cut + 1) as u64) as u8*
 if buf == null:
@@ -465342,7 +465351,7 @@ buf[q] = s[q]
 end
 buf[cut] = 0 as u8
 sp[0] = buf as u64
-r = salam_strtod(buf, sp as void*)
+r = salam_strtod(buf, sp as void*, inexact as void*)
 sp[0] = (s as u64) + (sp[0] - (buf as u64))
 free(buf as void*)
 end
@@ -465371,7 +465380,7 @@ if mag == (0x7FF0000000000000 as u64):
 _errno(ERANGE)
 else mag == (0 as u64) and _nonzero_digits(s, j, stop):
 _errno(ERANGE)
-else mag != (0 as u64) and mag < (0x0010000000000000 as u64) and salam_strtod_inexact() != 0:
+else mag != (0 as u64) and mag < (0x0010000000000000 as u64) and inexact[0] != (0 as u64):
 _errno(ERANGE)
 end
 end
@@ -471590,7 +471599,6 @@ link static "pthread"
 else SALAM_OS_MAC:
 link dynamic "pthread"
 link dynamic "dl"
-link dynamic "m"
 link dynamic "z"
 link dynamic "zstd"
 link dynamic "c++"
@@ -497605,6 +497613,409 @@ r.len = 0
 end
 end
 package http
+import mem
+import str
+import sync
+const _CK_SIZE := 0
+const _CK_DIGITS := 1
+const _CK_EXT := 2
+const _CK_SIZE_LF := 3
+const _CK_DATA := 4
+const _CK_DATA_CR := 5
+const _CK_DATA_LF := 6
+const _CK_TRAILER := 7
+const _CK_TRAILER_NAME := 8
+const _CK_TRAILER_VALUE := 9
+const _CK_TRAILER_LF := 10
+const _CK_END_LF := 11
+const _CK_DONE := 12
+const _CK_MAX_DIGITS := 15
+const _CK_MAX_LINE := 4096
+const _CK_MAX_TRAILERS := 8192
+const _CK_FREE_EXT := 65536
+const _CK_SPARE := 64
+const _CK_MAX_BUF := 2147483000
+const _CK_MAX_WIRE := 1000000000
+struct _Chunked:
+pub state: int = 0
+pub left: i64 = 0
+pub digits: int = 0
+pub line: int = 0
+pub ext: i64 = 0
+pub trailers: int = 0
+pub limit: int = 0
+pub buf: u8 * = null
+pub cap: int = 0
+pub head: int = 0
+pub len: int = 0
+pub total: int = 0
+pub file: void * = null
+pub path: str = ""
+pub status: int = 0
+end
+func _tchar(b: int): bool:
+if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122): ret true end
+if b == 33 or (b >= 35 and b <= 39) or b == 42 or b == 43: ret true end
+ret b == 45 or b == 46 or (b >= 94 and b <= 96) or b == 124 or b == 126
+end
+func _ctl_byte(b: int): bool:
+ret (b < 32 and b != 9) or b == 127
+end
+func _hex_value(b: int): int:
+if b >= 48 and b <= 57: ret b - 48 end
+if b >= 65 and b <= 70: ret b - 55 end
+if b >= 97 and b <= 102: ret b - 87 end
+ret -1
+end
+func _bare_break(head: str, head_len: int): bool:
+p := head as u8 *
+mut i := 0
+until i < head_len:
+b := p[i] as int
+if b == 0: ret true end
+if b == 10 and (i == 0 or p[i - 1] as int != 13): ret true end
+if b == 13 and (i + 1 >= head_len or p[i + 1] as int != 10): ret true end
+i++
+end
+ret false
+end
+func _value_is_chunked(head: str, colon: int, line_end: int): bool:
+mut vs := colon + 1
+until vs < line_end and _ows_at(head, vs):
+vs++
+end
+mut ve := line_end
+until ve > vs and _ows_at(head, ve - 1):
+ve--
+end
+ret ve - vs == 7 and _eq_at_fold(head, vs, "chunked")
+end
+func _request_coding(head: str, head_len: int): int:
+first_end := _scan_crlf(head, 0, head_len)
+if first_end < 0: ret 0 end
+mut pos := first_end + 2
+mut codings := 0
+mut chunked := false
+mut bad := false
+until pos < head_len:
+line_end := _scan_crlf(head, pos, head_len)
+if line_end < 0 or line_end >= head_len or line_end == pos: break end
+colon := _scan_byte(head, pos, line_end, 58)
+if colon <= pos or _bad_field_name(head, pos, colon):
+bad = true
+else colon - pos == 17 and _eq_at_fold(head, pos, "transfer-encoding"):
+codings++
+chunked = _value_is_chunked(head, colon, line_end)
+else colon - pos == 14 and _eq_at_fold(head, pos, "content-length"):
+bad = true
+end
+pos = line_end + 2
+end
+if codings == 0: ret 0 end
+if bad or codings != 1 or not chunked: ret 400 end
+if first_end < 8 or not _eq_at(head, first_end - 8, "HTTP/1.1"): ret 400 end
+if _bare_break(head, head_len): ret 400 end
+ret 1
+end
+func _chunked_new(head: str, head_len: int): _Chunked *:
+c := mem.Allocate(size(_Chunked) as u64) as _Chunked *
+cap := head_len + _CK_SPARE
+c[0] = _Chunked { buf = mem.Allocate((cap + 1) as u64) as u8 *, cap = cap }
+c.limit = _body_limit_for(head)
+mut pos := 0
+until pos < head_len:
+line_end := _scan_crlf(head, pos, head_len)
+if line_end < 0 or line_end == pos: break end
+colon := _scan_byte(head, pos, line_end, 58)
+if not (colon - pos == 17 and _eq_at_fold(head, pos, "transfer-encoding")):
+n := line_end + 2 - pos
+mem.Copy(
+(c.buf as i64 + c.head) as void *,
+((head as void *) as i64 + pos) as void *,
+n as u64
+)
+c.head += n
+end
+pos = line_end + 2
+end
+ret c
+end
+func _chunked_reserve(c: _Chunked *, more: int):
+need := c.head as i64 + c.len as i64 + more as i64 + _CK_SPARE as i64
+if need <= c.cap as i64: ret end
+mut cap := (c.cap as i64) * 2
+if cap < need: cap = need end
+if cap > _CK_MAX_BUF as i64: cap = _CK_MAX_BUF as i64 end
+c.buf = mem.Reallocate(c.buf as void *, (cap + 1) as u64) as u8 *
+c.cap = cap as int
+end
+func _chunked_to_file(c: _Chunked *):
+path := _spool_name()
+f := _spool_create(path)
+if f == null:
+mem.Free(path as void *)
+c.status = -1
+ret
+end
+c.file = f
+c.path = path
+if c.len > 0 and fwrite(
+(c.buf as i64 + c.head) as void *, 1 as u64, c.len as u64, f
+) != (c.len as u64):
+c.status = -1
+end
+c.len = 0
+c.cap = c.head + _CK_SPARE
+c.buf = mem.Reallocate(c.buf as void *, (c.cap + 1) as u64) as u8 *
+end
+func _chunked_store(c: _Chunked *, data: void *, n: int):
+if c.file == null and _spool_threshold > 0 and c.total + n > _spool_threshold:
+_chunked_to_file(c)
+if c.status != 0: ret end
+end
+if c.file != null:
+if fwrite(data, 1 as u64, n as u64, c.file) != (n as u64): c.status = -1 end
+else:
+_chunked_reserve(c, n)
+mem.Copy((c.buf as i64 + c.head + c.len) as void *, data, n as u64)
+c.len += n
+end
+c.total += n
+end
+func _chunked_size_end(c: _Chunked *):
+if c.left == 0 as i64:
+c.state = _CK_TRAILER
+ret
+end
+all := c.left + c.total as i64
+if all > c.limit as i64 or all + c.head as i64 + _CK_SPARE as i64 >= _CK_MAX_BUF as i64:
+c.status = 413
+ret
+end
+c.state = _CK_DATA
+end
+func _chunked_size_byte(c: _Chunked *, b: int):
+c.line++
+if c.line > _CK_MAX_LINE:
+c.status = 400
+ret
+end
+if c.state == _CK_EXT:
+c.ext++
+if b == 13:
+c.state = _CK_SIZE_LF
+else _ctl_byte(b) or c.ext > (_CK_FREE_EXT + c.total) as i64:
+c.status = 400
+end
+ret
+end
+digit := _hex_value(b)
+if digit >= 0:
+c.digits++
+if c.digits > _CK_MAX_DIGITS:
+c.status = 400
+ret
+end
+c.left = c.left * (16 as i64) + digit as i64
+c.state = _CK_DIGITS
+else c.state == _CK_DIGITS and b == 13:
+c.state = _CK_SIZE_LF
+else c.state == _CK_DIGITS and b == 59:
+c.state = _CK_EXT
+else:
+c.status = 400
+end
+end
+func _chunked_trailer_byte(c: _Chunked *, b: int):
+c.trailers++
+if c.trailers > _CK_MAX_TRAILERS:
+c.status = 400
+else c.state == _CK_TRAILER and b == 13:
+c.state = _CK_END_LF
+else c.state == _CK_TRAILER and _tchar(b):
+c.state = _CK_TRAILER_NAME
+else c.state == _CK_TRAILER_NAME and b == 58:
+c.state = _CK_TRAILER_VALUE
+else c.state == _CK_TRAILER_NAME and _tchar(b):
+c.state = _CK_TRAILER_NAME
+else c.state == _CK_TRAILER_VALUE and b == 13:
+c.state = _CK_TRAILER_LF
+else c.state == _CK_TRAILER_VALUE and not _ctl_byte(b):
+c.state = _CK_TRAILER_VALUE
+else c.state == _CK_TRAILER_LF and b == 10:
+c.state = _CK_TRAILER
+else c.state == _CK_END_LF and b == 10:
+c.state = _CK_DONE
+else:
+c.status = 400
+end
+end
+func _chunked_byte(c: _Chunked *, b: int):
+if c.state == _CK_SIZE or c.state == _CK_DIGITS or c.state == _CK_EXT:
+_chunked_size_byte(c, b)
+else c.state == _CK_SIZE_LF:
+if b == 10: _chunked_size_end(c)
+else:
+c.status = 400
+end
+else c.state == _CK_DATA_CR:
+if b == 13: c.state = _CK_DATA_LF
+else:
+c.status = 400
+end
+else c.state == _CK_DATA_LF:
+if b == 10:
+c.state = _CK_SIZE
+c.digits = 0
+c.line = 0
+else:
+c.status = 400
+end
+else:
+_chunked_trailer_byte(c, b)
+end
+end
+func _chunked_feed(c: _Chunked *, data: void *, n: int): int:
+p := data as u8 *
+mut i := 0
+until i < n and c.status == 0 and c.state != _CK_DONE:
+if c.state == _CK_DATA:
+mut k := n - i
+if k as i64 > c.left: k = c.left as int end
+_chunked_store(c, (data as i64 + i) as void *, k)
+c.left -= k as i64
+i += k
+if c.left == 0 as i64: c.state = _CK_DATA_CR end
+else:
+_chunked_byte(c, p[i] as int)
+i++
+end
+end
+ret i
+end
+func _chunked_free(c: _Chunked *):
+if c.file != null: _spool_drop(c.file, c.path) end
+if c.buf != null: mem.Free(c.buf as void *) end
+mem.Free(c as void *)
+end
+func _chunked_finish(c: _Chunked *, req_len &: int, spool &: str): str:
+name := "Content-Length: "
+end_mark := "\r\n\r\n"
+num := str.FromInt(c.total as i64)
+extra := name.Len() + num.Len() + end_mark.Len()
+_chunked_reserve(c, extra)
+at := c.buf as i64 + c.head
+if c.len > 0: mem.MemMove((at + extra) as void *, at as void *, c.len as u64) end
+mem.Copy(at as void *, name as void *, name.Len() as u64)
+mem.Copy((at + name.Len()) as void *, num as void *, num.Len() as u64)
+mem.Copy((at + name.Len() + num.Len()) as void *, end_mark as void *, end_mark.Len() as u64)
+mem.Free(num as void *)
+n := c.head + extra + c.len
+c.buf[n] = 0 as u8
+if c.file != null:
+closed := fclose(c.file)
+c.file = null
+if closed != 0:
+remove(c.path)
+mem.Free(c.path as void *)
+ret ""
+end
+spool = c.path
+end
+req_len = n
+out := c.buf as str
+c.buf = null
+ret out
+end
+func _read_chunked(
+fd: i64,
+scratch: void *,
+pending &: str,
+pending_len &: int,
+req_len &: int,
+owned &: bool,
+oversize &: int,
+spool &: str,
+nonblock: bool,
+parked &: bool,
+body &: _BodyRead
+): str:
+c := body.chunk
+until c.status == 0 and c.state != _CK_DONE:
+if nonblock and not _io_ready(fd, scratch) and _ev_room(c.cap):
+body.cap = c.cap
+parked = true
+ret ""
+end
+if _slow_reader(body.since, body.done - body.from + _io_unread(fd)):
+oversize = 408
+break
+end
+mut unused := 0 as i64
+state := _tls_await(fd, false, unused, body.since, body.done - body.from)
+if state < 0: oversize = 408 end
+if state <= 0: break end
+got := _io_recv(fd, scratch, _RD_CHUNK)
+if got <= 0: break end
+if body.done < _CK_MAX_WIRE: body.done += got end
+used := _chunked_feed(c, scratch, got)
+if c.state == _CK_DONE and used < got:
+pending = _str_of((scratch as i64 + used) as void *, got - used)
+pending_len = got - used
+end
+end
+body.chunk = null
+body.need = 0
+body.cap = 0
+mut out := ""
+if c.status > 0:
+oversize = c.status
+else c.status == 0 and c.state == _CK_DONE:
+out = _chunked_finish(c, req_len, spool)
+owned = req_len > 0
+end
+_chunked_free(c)
+ret out
+end
+func _start_chunked(
+fd: i64,
+scratch: void *,
+buf: str,
+blen: int,
+head_len: int,
+pending &: str,
+pending_len &: int,
+req_len &: int,
+owned &: bool,
+oversize &: int,
+spool &: str,
+nonblock: bool,
+parked &: bool,
+body &: _BodyRead
+): str:
+c := _chunked_new(buf, head_len)
+have := blen - head_len
+used := _chunked_feed(c, ((buf as void *) as i64 + head_len) as void *, have)
+if c.status == 0:
+if c.state != _CK_DONE:
+_send_continue(fd, buf, head_len)
+else used < have:
+pending = _bytes_slice(buf, head_len + used, have - used)
+pending_len = have - used
+end
+end
+mem.Free(buf as void *)
+body.chunk = c
+body.need = 1
+body.cap = c.cap
+body.from = blen
+body.done = blen
+body.since = sync.NowMs()
+ret _read_chunked(
+fd, scratch, pending, pending_len, req_len, owned, oversize, spool, nonblock, parked, body
+)
+end
+package http
 @en "Ctx"
 @fa "زمینه جدید"
 pub func Ctx(h: i64): Context:
@@ -498163,6 +498574,7 @@ pub since: i64 = 0
 pub file: void * = null
 pub path: str = ""
 pub done: int = 0
+pub chunk: _Chunked * = null
 end
 struct _KV:
 pub k: str = ""
@@ -499357,6 +499769,21 @@ body &: _BodyRead
 owned = false
 req_len = 0
 parked = false
+if body.chunk != null:
+ret _read_chunked(
+fd,
+scratch,
+pending,
+pending_len,
+req_len,
+owned,
+oversize,
+spool,
+nonblock,
+parked,
+body
+)
+end
 if body.file != null:
 owned = true
 ret _spool_rest(
@@ -499390,8 +499817,15 @@ oversize = 431
 ret ""
 end
 mut need := head_len
+coding := _request_coding(one, head_len)
+if coding == 400:
+oversize = 400
+ret ""
+end
 vend := one.Find(" ")
-if vend > 0:
+if coding == 1:
+need = -1
+else vend > 0:
 cl := _content_length(one, head_len)
 if _body_too_large(head_len, cl, _body_limit_for(one)):
 oversize = 413
@@ -499471,6 +499905,30 @@ oversize = 431
 ret ""
 end
 mut need := head_len
+coding := _request_coding(buf, head_len)
+if coding == 400:
+mem.Free(buf as void *)
+oversize = 400
+ret ""
+end
+if coding == 1:
+ret _start_chunked(
+fd,
+scratch,
+buf,
+blen,
+head_len,
+pending,
+pending_len,
+req_len,
+owned,
+oversize,
+spool,
+nonblock,
+parked,
+body
+)
+end
 vend := buf.Find(" ")
 if vend > 0:
 cl := _content_length(buf, head_len)
@@ -501140,6 +501598,7 @@ mut _ev_bfile := 0 as i64
 mut _ev_bpath := 0 as i64
 mut _ev_bdone := 0 as i64
 mut _ev_bextra := 0 as i64
+mut _ev_bchunk := 0 as i64
 mut _ev_held := 0 as i64
 mut _ev_total := 0 as i64
 mut _ev_owner := 0 as i64
@@ -501164,7 +501623,7 @@ else:
 func _ev_size(): int: ret 16 end
 func _ev_off(): int: ret 8 end
 end
-func _ep_create(): int: ret epoll_create1(0) end
+func _ep_create(): int: ret epoll_create1(524288) end
 func _ep_ctl(epfd: int, op: int, fd: i64, cid: int, buf: void *): int:
 ep := buf as u32 *
 ep[0] = ((1 as i64) | (8192 as i64) | ((1 as i64) << (31 as i64))) as u32
@@ -501305,6 +501764,7 @@ _ev_bfile = _ev_table(_EV_MAX)
 _ev_bpath = _ev_table(_EV_MAX)
 _ev_bdone = _ev_table(_EV_MAX)
 _ev_bextra = _ev_table(_EV_MAX)
+_ev_bchunk = _ev_table(_EV_MAX)
 _ev_held = _ev_table(_EV_MAX)
 _ev_total = _ev_table(1)
 _ev_owner = _ev_table(_EV_MAX)
@@ -501355,6 +501815,7 @@ mut path := 0 as i64
 if body.file != null: path = (body.path as void *) as i64 end
 _evs(_ev_bpath, cid, path)
 _evs(_ev_bdone, cid, body.done as i64)
+_evs(_ev_bchunk, cid, (body.chunk as void *) as i64)
 _evs(_ev_bextra, cid, _io_unread(_evg(_ev_fd, cid)) as i64)
 mut held := 0
 if body.need > 0: held = body.cap end
@@ -501363,7 +501824,9 @@ end
 func _ev_body_late(cid: int, now: i64, idle: i64): bool:
 if _evg(_ev_bneed, cid) == (0 as i64): ret false end
 mut arrived := _evg(_ev_plen, cid)
-if _evg(_ev_bfile, cid) != (0 as i64): arrived = _evg(_ev_bdone, cid) end
+if _evg(_ev_bfile, cid) != (0 as i64) or _evg(_ev_bchunk, cid) != (0 as i64):
+arrived = _evg(_ev_bdone, cid)
+end
 got := arrived - _evg(_ev_bfrom, cid) + _evg(_ev_bextra, cid)
 if _slow_reader(_evg(_ev_bsince, cid), got as int): ret true end
 ret idle > (0 as i64) and now - _evg(_ev_last, cid) > idle
@@ -501375,6 +501838,11 @@ file := _evg(_ev_bfile, cid)
 if file != (0 as i64):
 _spool_drop(file as void *, (_evg(_ev_bpath, cid) as void *) as str)
 _evs(_ev_bfile, cid, 0 as i64)
+end
+chunk := _evg(_ev_bchunk, cid)
+if chunk != (0 as i64):
+_chunked_free((chunk as void *) as _Chunked *)
+_evs(_ev_bchunk, cid, 0 as i64)
 end
 plen := _evg(_ev_plen, cid)
 if plen > (0 as i64): mem.Free(_evg(_ev_pend, cid) as void *) end
@@ -501438,7 +501906,8 @@ cap = _evg(_ev_bcap, cid) as int,
 from = _evg(_ev_bfrom, cid) as int,
 since = _evg(_ev_bsince, cid),
 file = _evg(_ev_bfile, cid) as void *,
-done = _evg(_ev_bdone, cid) as int
+done = _evg(_ev_bdone, cid) as int,
+chunk = (_evg(_ev_bchunk, cid) as void *) as _Chunked *
 }
 if body.file != null: body.path = (_evg(_ev_bpath, cid) as void *) as str end
 mut more := true
@@ -515817,7 +516286,7 @@ end
 @fa "پایشگر جدید"
 pub func New(): Poller:
 if SALAM_OS_LINUX:
-kfd := epoll_create1(0) as i64
+kfd := epoll_create1(524288) as i64
 ret Poller { backend = BackendEpoll, kfd = kfd, regs = RegisteredFds {} }
 else SALAM_OS_MAC:
 kfd := kqueue() as i64
@@ -515937,6 +516406,7 @@ func getaddrinfo(node: str, service: str, hints: void*, res: void*): int
 func freeaddrinfo(res: void*)
 func gethostbyname(name: str): void*
 func WSAPoll(fds: void*, nfds: u32, timeout: int): int
+func SetHandleInformation(h: void*, mask: u32, flags: u32): int
 end
 else:
 extern:
@@ -515959,6 +516429,11 @@ func getaddrinfo(node: str, service: str, hints: void*, res: void*): int
 func freeaddrinfo(res: void*)
 func gethostbyname(name: str): void*
 func poll(fds: void*, nfds: usize, timeout: int): int
+end
+end
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
+extern:
+func accept4(s: int, addr: void*, addrlen: void*, flags: int): int
 end
 end
 if SALAM_OS_WINDOWS:
@@ -516044,6 +516519,40 @@ func _fd_of(s: usize): i64:
 if s == (-1) as usize: ret -1 end
 ret s as i64
 end
+if SALAM_OS_WINDOWS:
+func _socket(fam: int, socktype: int, proto: int): usize:
+s := socket(fam, socktype, proto)
+_done := SetHandleInformation(s as void*, 1 as u32, 0 as u32)
+ret s
+end
+func _accept(server: usize): usize:
+s := accept(server, null, null)
+_done := SetHandleInformation(s as void*, 1 as u32, 0 as u32)
+ret s
+end
+else SALAM_OS_LINUX and not SALAM_OS_ANDROID:
+func _socket(fam: int, socktype: int, proto: int): int:
+ret socket(fam, socktype | 524288, proto)
+end
+func _accept(server: int): int:
+ret accept4(server, null, null, 524288)
+end
+else:
+func _socket(fam: int, socktype: int, proto: int): int:
+s := socket(fam, socktype, proto)
+if s != -1:
+_done := fcntl(s, 2, 1)
+end
+ret s
+end
+func _accept(server: int): int:
+s := accept(server, null, null)
+if s != -1:
+_done := fcntl(s, 2, 1)
+end
+ret s
+end
+end
 func _hostent_addr4(he: void*): int:
 pw := size(void*) as i64
 mut lo := 2 * pw + 8
@@ -516086,7 +516595,7 @@ end
 func _ai_next(ai: void*): void*: ret _ai_ptr(ai, 3) end
 func _try_connect(sa: void*, alen: int, fam: int, socktype: int): Socket:
 if SALAM_OS_WINDOWS:
-s := _fd_of(socket(fam, socktype, 0))
+s := _fd_of(_socket(fam, socktype, 0))
 if s == (-1 as i64):
 ret Socket { fd = -1, family = fam }
 end
@@ -516096,7 +516605,7 @@ ret Socket { fd = -1, family = fam }
 end
 ret Socket { fd = s, family = fam }
 else:
-s := socket(fam, socktype, 0)
+s := _socket(fam, socktype, 0)
 if s == -1:
 ret Socket { fd = -1, family = fam }
 end
@@ -516561,9 +517070,9 @@ end
 end
 func _s_open(fam: int, socktype: int): i64:
 if SALAM_OS_WINDOWS:
-ret _fd_of(socket(fam, socktype, 0))
+ret _fd_of(_socket(fam, socktype, 0))
 else:
-ret socket(fam, socktype, 0)
+ret _socket(fam, socktype, 0)
 end
 end
 func _s_close(fd: i64):
@@ -516772,7 +517281,7 @@ else next < n and (pend.Len() == 0 or now >= next_at):
 k := order.Get(next)
 next++
 next_at = now + 250
-fd := socket(fams.Get(k), SOCK_STREAM, 0)
+fd := _socket(fams.Get(k), SOCK_STREAM, 0)
 if fd >= 0:
 SetNonBlocking(Socket { fd = fd as i64, family = fams.Get(k) }, true)
 if connect(fd, addrs.Get(k) as void*, lens.Get(k)) == 0:
@@ -516847,10 +517356,10 @@ if SALAM_OS_WINDOWS:
 _net_init()
 end
 if SALAM_OS_WINDOWS:
-s := _fd_of(socket(family, socktype, 0))
+s := _fd_of(_socket(family, socktype, 0))
 ret Socket { fd = s, family = family }
 else:
-s := socket(family, socktype, 0)
+s := _socket(family, socktype, 0)
 _no_sigpipe(s as i64)
 ret Socket { fd = s as i64, family = family }
 end
@@ -517030,11 +517539,11 @@ end
 @fa "پذیرش"
 pub func Accept(server: Socket): Socket:
 if SALAM_OS_WINDOWS:
-c := _fd_of(accept(_sk(server.fd), null, null))
+c := _fd_of(_accept(_sk(server.fd)))
 if c == (-1 as i64): ret Socket { fd = -1, family = server.family } end
 ret Socket { fd = c, family = server.family }
 else:
-c := accept(server.fd as int, null, null)
+c := _accept(server.fd as int)
 if c == -1: ret Socket { fd = -1, family = server.family } end
 _no_sigpipe(c as i64)
 ret Socket { fd = c as i64, family = server.family }
@@ -546248,6 +546757,7 @@ end
 if SALAM_OS_MAC:
 extern:
 func socket(domain: int, kind: int, protocol: int): int
+func fcntl(fd: int, cmd: int, ...): int
 func ioctl(fd: int, req: usize, ...): int
 func read(fd: int, buf: void*, size: u64): i64
 func write(fd: int, buf: void*, size: u64): i64
@@ -546292,6 +546802,7 @@ fd := socket(32, 2, 2)
 if fd < 0:
 ret Device { error = "cannot open a PF_SYSTEM control socket" }
 end
+_kept := fcntl(fd, 2, 1)
 info := mem.AllocateZeroed(100 as u64) as u8*
 ctl := "com.apple.net.utun_control"
 q := ctl as u8*

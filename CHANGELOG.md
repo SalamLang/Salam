@@ -7,6 +7,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ## Unreleased (after 0.7.4)
 
 ### Added
+
+- `os.dbus`: the bus now frees the values of every reply that `Return` makes. `Return` copies the values it gets, so a handler can return parts of the message, and it frees its own values itself. `CloneValue` and `CloneValues` are new. Fixes #5842.
+
 - An `include` of a file that a `[feature_files]` entry hides (its feature is off) is now an error that names the features to turn on, in English and Persian. Part of #5876.
 
 - `video.h264` makes P frames: `EncoderSettings.key_interval` (`فاصله کلیدی`) above 1 gives a key frame every that many frames and, between them, P frames with skipped macroblocks, 16 by 16 blocks with a whole-pixel motion vector, or intra macroblocks. `Encoder.ForceKey` and `SetKeyInterval` change the cadence, and `Packet.key` is false for P frames. Output matches ffmpeg's decode byte for byte; the loop filter is off in the stream in this mode. Part of #5652.
@@ -613,6 +616,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Behaviour changes
 
+- `data.MakeBlobs`, `MakeMoons`, `MakeCircles`, `MakeRegression` and `MakeClassification` moved to `ai.ml` with the same names and arguments. The `data` functions stay and forward to `ai.ml`, and are deprecated: remove them in the next minor release and call `ml.MakeBlobs` and the others. Part of #6386.
 - `matrix` keeps only matrix math. `PCA` (struct), `PCAFit`, `PCAFromSVD`, `PCATransform`, `ExplainedVariance`, `LinearRegression` and `RSquared` are removed, without a deprecation window, because they belong to machine learning. Use `ml.PCA` of `ai.ml` (`Fit`, the new `FitSVD`, `Transform`, `explained_ratio`), `ml.LinearReg` and `ml.R2Score`; for a plain least squares fit, `matrix.LeastSquares` on a design matrix with a column of ones.
 - web pages: `{name}` in a component string whose value is not a literal is now joined to the string like `"a " + name`, so a value that a page without state cannot know at build time, such as a function call, is error E129. Before, the build passed and the text was left out. Issue #6237.
 - `crypto.HashPassword` uses 600000 PBKDF2 rounds (`RecommendedPasswordRounds`) instead of 1000, so hashing a password and verifying such a hash each take about half a second of processor time. Stored hashes keep verifying, and `NeedsRehash` is true for the old 1000 round ones. Use `HashPasswordRounds(password, 1000)` where speed matters, for example in tests. The `vm` and `tree` interpreters run the PBKDF2 loop natively, because interpreted it would take minutes per hash. Fixes #5866.

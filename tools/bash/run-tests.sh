@@ -1427,6 +1427,7 @@ if want ssr && command -v curl >/dev/null 2>&1; then
         add_job script "ssr/$lang/js-cache" "tools/bash/test-js-cache.sh" "$lang" "tests/$lang/ssr/js_cache.out"
         add_job script "ssr/$lang/relative-compiler" "tools/bash/test-ssr-relative-compiler.sh" "$lang" "tests/$lang/ssr/relative_compiler.out"
         add_job script "ssr/$lang/build-overlap" "tools/bash/test-ssr-build-overlap.sh" "$lang" "tests/$lang/ssr/build_overlap.out"
+        add_job script "ssr/$lang/layout-value-memory" "tools/bash/test-layout-value-memory.sh" "$lang" "tests/$lang/ssr/layout_value_memory.out"
         if command -v python3 >/dev/null 2>&1; then
             add_job script "ssr/$lang/serve-render-relative" "tools/bash/test-serve-render-relative.sh" "$lang" "tests/$lang/ssr/serve_render_relative.out"
             add_job script "ssr/$lang/serve-render-public" "tools/bash/test-serve-render-public.sh" "$lang" "tests/$lang/ssr/serve_render_public.out"

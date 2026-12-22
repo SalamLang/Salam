@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `net.ipp`: a new package for IPP, the internet printing protocol (RFC 8010 and 8011): binary safe encoding and decoding of requests and responses with collections, and a client for `ipp://` and `ipps://` printers. Fixes #6502.
+
 - ssr: a streamed route (`public/_stream`) whose head cannot change during the render now sends the head and the layout before the render, not only the preload links. Part of #6240.
 
 - API handlers: a handler that returns a fresh `Vector<str>` without throwing no longer fails to build with E345: the wrapper frees the list and its texts with `FreeAll`. A local list that is named in two different structs of the output is now freed once instead of kept. Part of #5873.
@@ -298,6 +300,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - The ownership check no longer reports E258 on an iterator or element reference that is made after a loop or branch that may have grown its `Vector` or `HashMap`, such as `it := m.Iter()` declared inside an outer loop.
 
+- `net.http` answered 400 to every request with a chunked body. The server now decodes `Transfer-Encoding: chunked` on the event loop, blocking and TLS paths: the handler reads the body as if it had come with `Content-Length` (the header is set to the decoded size, `Transfer-Encoding` is removed and trailers are discarded), large bodies are spooled, the body limit applies to the decoded size and `Expect: 100-continue` works. A request that has both headers, a coding other than exactly `chunked`, chunked over HTTP/1.0 or malformed chunk framing is still refused with 400. Fixes #6500.
+- Converting between `str` and `f64` is safe from several threads: each conversion has its own scratch buffer, where one shared buffer gave wrong values and crashes. Fixes #6508.
+- Sockets and poll descriptors are no longer inherited by child processes. Fixes #6505.
+- Android apps no longer crash at start on Android 4.0 to 5.1; the screen reader tree needs Android 4.1.
 - Programs that import `os.dbus` together with `os.process` (or other packages that use `fcntl`) failed to build with `--backend=c` with `conflicting types for fcntl`. `os.dbus` now declares `fcntl` the same variadic way as the other packages.
 - The `pdf` font subsetter kept no component of a composite glyph (letters such as accented ones and many Arabic letters were missing in the embedded font), padded tables the wrong way round and wrote a wrong sfnt search range, because three `until` conditions were inverted (#5672).
 - A page with many different texts in its attributes (titles, links, alt texts) no longer uses all the memory of the build: reading a text that is not a listed layout value (#6428) made a copy of every listed spelling for each text. The website server build was killed on the CI runner at about 35 seconds because of it. A page of 3000 different titles built in 0.9 GB before #6428, ran out of 12 GB after it, and builds again in the same memory as before.

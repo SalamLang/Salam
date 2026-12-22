@@ -921,6 +921,9 @@ function __stCss(prop, text) {
     }
     return "font-family:" + out.join(",");
   }
+  if (d.k === "x") {
+    return null;
+  }
   if (d.k === "st") {
     out = [];
     for (i = 0; i < parts.length; i++) {

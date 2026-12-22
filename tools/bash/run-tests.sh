@@ -307,7 +307,7 @@ EOF_AMSGS
         done
         case "$name" in
         api | apirpc)
-            for need in Dockerfile compose.yaml .dockerignore; do
+            for need in Dockerfile compose.yaml .dockerignore fly.toml deploy/api.service; do
                 if [ ! -f "$proj/$need" ]; then
                     echo "FAIL $label (init wrote no $need)"
                     rm -rf "$jobdir"

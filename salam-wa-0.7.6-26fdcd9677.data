@@ -460151,6 +460151,7 @@ const SYS_NANOSLEEP := 101
 const SYS_SCHED_YIELD := 124
 const SYS_SCHED_GETAFFINITY := 123
 const SYS_MPROTECT := 226
+const SYS_MADVISE := 233
 const SYS_WAIT4 := 260
 const SYS_EXECVE := 221
 const SYS_SETSID := 157
@@ -460244,6 +460245,7 @@ const SYS_NANOSLEEP := 35
 const SYS_SCHED_YIELD := 24
 const SYS_SCHED_GETAFFINITY := 204
 const SYS_MPROTECT := 10
+const SYS_MADVISE := 28
 const SYS_WAIT4 := 61
 const SYS_EXECVE := 59
 const SYS_SETSID := 112
@@ -462560,6 +462562,29 @@ bin := _st + ST_BINS + c * 8
 _poke(p, _peek(bin))
 _poke(bin, p)
 end
+func _trim_u(): i64:
+mut freed := 0 as i64
+mut c := 0
+until c < BIG_CLASS:
+size := _class_size(c)
+if size >= (PAGE * 2) as i64:
+mut p := _peek(_st + ST_BINS + c * 8)
+until p != 0:
+lo := (p + 8 + PAGE - 1) & -(PAGE as i64)
+hi := (p + size) & -(PAGE as i64)
+if hi > lo:
+r := _sys(SYS_MADVISE, lo, hi - lo, 4)
+if not _fail(r):
+freed += hi - lo
+end
+end
+p = _peek(p)
+end
+end
+c++
+end
+ret freed
+end
 if SALAM_ARCH_X64:
 func _bulk_copy(d: i64, s: i64, n: i64): i64:
 if n < COPY_BULK:
@@ -462769,6 +462794,15 @@ ret p as void*
 end
 func free(p: void*):
 _release(p as i64)
+end
+func malloc_trim(_pad: u64): int:
+if _get(ST_THREADED) == 0:
+ret _trim_u() > 0 ? 1 : 0
+end
+_mlock(_st + ST_HEAP_LOCK)
+freed := _trim_u()
+_munlock(_st + ST_HEAP_LOCK)
+ret freed > 0 ? 1 : 0
 end
 func malloc_usable_size(p: void*): u64:
 if p == null:
@@ -498040,6 +498074,15 @@ _io_flush(c.fd)
 c.streamed = true
 ret true
 end
+@en "_StreamChunk"
+@fa "_تکه جریان"
+pub func _StreamChunk(h: i64, part: str): bool:
+c := _rc(h)
+if c.fd < 0 or not c.streamed: ret false end
+_chunk_send(c.fd, part as void *, part.Len())
+_io_flush(c.fd)
+ret true
+end
 @en "_Streamed"
 @fa "_جریانی"
 pub func _Streamed(h: i64): bool: ret _rc(h).streamed end
@@ -517879,6 +517922,7 @@ mut _pg_ns_doc := Vector {} as Vector<str>
 mut _pg_base := ""
 mut _pg_title := ""
 mut _pg_title_heap := false
+mut _pg_early := ""
 mut _pg_write := ""
 mut _pg_write_heap := false
 mut _pg_skip := false
@@ -517917,6 +517961,8 @@ _pg_title = ""
 _pg_write = ""
 _pg_title_heap = false
 _pg_write_heap = false
+if _pg_early.Len() > 0: mem.Free(_pg_early as void*) end
+_pg_early = ""
 end
 func _pg_free_temps():
 each t in _pg_temps:
@@ -519135,6 +519181,35 @@ digits := n.Len()
 mem.Free(n as void*)
 ret at + 27 + digits * 2 + inner.Len()
 end
+@en "PageEarly"
+@fa "ارسال زودهنگام"
+pub func PageEarly(c: i64, pattern: str):
+if not http._Streamed(c) or pattern == "" or pattern == "*" or _pg_ns_find(pattern) >= 0: ret end
+mark := _pg_shell.Find("<!--salam:")
+if mark < 0: ret end
+mut lead := _pg_shell.Substr(0, mark)
+if lead.Find("<script src=") >= 0 or lead.Find("<body") < 0:
+mem.Free(lead as void*)
+ret
+end
+if str.StartsWith(lead, "<!doctype html>"):
+rest := lead.Substr(15, lead.Len() - 15)
+mem.Free(lead as void*)
+lead = rest
+end
+mut part := lead
+if _pg_title.Len() > 0 and lead.Find("</title>") > 0:
+ht := PageHtml(_pg_title)
+part = _pg_head_title(lead, ht)
+mem.Free(ht as void*)
+mem.Free(lead as void*)
+end
+if http._StreamChunk(c, part):
+_pg_early = part
+else:
+mem.Free(part as void*)
+end
+end
 @en "PageRespond"
 @fa "پاسخ صفحه کامل"
 pub func PageRespond(c: i64, path: str, pattern: str, doc: str, calls: str):
@@ -519225,6 +519300,16 @@ if devreload.Enabled():
 shown := devreload.Inject(out)
 ssr.Respond(c, status, shown, "")
 mem.Free(shown as void*)
+else _pg_early.Len() > 0:
+skip := str.StartsWith(out, "<!doctype html>") ? 15 : 0
+if str.IndexFrom(out, _pg_early, skip) == skip:
+tail := out.Substr(skip + _pg_early.Len(), out.Len() - skip - _pg_early.Len())
+ssr.Respond(c, status, tail, "")
+mem.Free(tail as void*)
+else:
+io.EPrintln("salam: early head differs from the final page")
+ssr.Respond(c, status, out, "")
+end
 else:
 ssr.Respond(c, status, out, "")
 end

@@ -92,6 +92,47 @@ What this says about the cheap caches:
 Saving more than about 10% needs the analysis and IR text of an unchanged
 package to be reused, which is the key and interface work of stages 4 and 5.
 
+### What a first slice of stage 4 would have to key on
+
+Looked at after the measurements above, to see whether a small sound slice
+exists (skip the IR text of a library package that has not changed, keep the
+analysis). Programs `a` (prints and calls `fs.Exists`) and `b` (the same plus
+`pool.Go`, so output locking and threads are on) were built with the native
+backend and `--keep-temp`, and the 800 functions both emit were compared:
+
+- the text of a package module is the same in both programs when the same
+  functions are reached (the `fs` module is byte identical), because each module
+  is cut out with its own literals;
+- only 3 of the 800 shared functions differ: `main`, `salam_out_lock` and
+  `salam_out_unlock`, the whole-program choices of stage 4 step 2;
+- program `b` reaches 34 more functions (834 against 800), so the reached set is
+  part of the key.
+
+So the text of a package is a function of its sources, its reached functions,
+its generic instances and the build settings, as the design says. A key built
+from those cannot be computed before the analysis: the reached set comes from
+analysing the program, the ownership and string release summaries that decide
+which frees the IR contains come from analysing the bodies of every package a
+function calls, and a callee's signature and layout are part of a caller's text.
+Skipping the IR text alone is also circular today, because the key of a package
+object is the hash of that text. What a slice could save is the IR text of the
+unchanged packages (14%) and its hash (4.5%), and only behind a key that covers
+all of the above; nothing before the IR text gets cheaper without stage 5. The
+experiment that skips analysis (`wip/lazy-std-analysis`) adds only the part of
+`semantic` that stage 5 has to replace: code generation asks for functions the
+analysis never resolved.
+
+Current profile, same server build as above on a compiler built from main
+(18.52 billion instructions): analysis `Run` 64%, of which ownership and string
+release 22% (`ow_solve` 7%, automatic frees 6.8%, summaries 3.7%) and body
+checking 22%; layout and server page preparation 13.6%; lexing and parsing
+about 18%; unit text and hashing 13.8% of which SHA-256 4.6%. Each remaining
+function is below 6%. The ownership passes rebuild a parent map per function
+(`su_par_build`, about 2% of a hello world build); sharing one map between them
+was not done because the string release pass (`sf_run`, `sf_hoist`,
+`sf_obj_hoist`) rewrites function bodies between them, and a stale map gives a
+wrong free; it was not proven that no rewrite comes between two users of one map.
+
 ### Skipping unused std bodies
 
 `check`, the JavaScript backend and page sources already analyse a std function

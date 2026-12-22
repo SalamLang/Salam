@@ -1,0 +1,418 @@
+package numfmt
+
+import mem
+
+const POW5_MIN := -342
+const POW5_MAX := 324
+const LOW32 := 0xFFFFFFFF
+const FRAC_MASK := 0xFFFFFFFFFFFFF
+const HIDDEN_BIT := 0x10000000000000
+
+pure func _mulhi(a: u64, b: u64): u64:
+    al := a & (LOW32 as u64)
+    ah := a >> (32 as u64)
+    bl := b & (LOW32 as u64)
+    bh := b >> (32 as u64)
+    t := (ah * bl) + ((al * bl) >> (32 as u64))
+    u := (al * bh) + (t & (LOW32 as u64))
+    ret (ah * bh) + (t >> (32 as u64)) + (u >> (32 as u64))
+end
+
+pure func _pow5_hi(e: int): u64:
+    ret _POW5[(e - POW5_MIN) * 2]
+end
+
+pure func _pow5_lo(e: int): u64:
+    ret _POW5[((e - POW5_MIN) * 2) + 1]
+end
+
+func _round_odd(ghi: u64, glo: u64, cp: u64): u64:
+    xhi := _mulhi(glo, cp)
+    ylo := ghi * cp
+    y0 := ylo + xhi
+    mut y1 := _mulhi(ghi, cp)
+    if y0 < ylo:
+        y1++
+    end
+    ret y0 > (1 as u64) ? y1 | (1 as u64) : y1
+end
+
+func _shortest(c: u64, q: int, closer: bool, k10 &: int): u64:
+    even := (c & (1 as u64)) == (0 as u64)
+    cb := c << (2 as u64)
+    cbl := cb - (closer ? (1 as u64) : (2 as u64))
+    cbr := cb + (2 as u64)
+    k := closer ? ((q * 1262611) - 524031) >> 22 : (q * 1262611) >> 22
+    e := -k
+    h := (q + ((e * 1741647) >> 19) + 1) as u64
+    mut glo := _pow5_lo(e)
+    mut ghi := _pow5_hi(e)
+    if e < 0 or e > 55:
+        glo++
+        if glo == (0 as u64):
+            ghi++
+        end
+    end
+    vbl := _round_odd(ghi, glo, cbl << h)
+    vb := _round_odd(ghi, glo, cb << h)
+    vbr := _round_odd(ghi, glo, cbr << h)
+    lower := even ? vbl : vbl + (1 as u64)
+    upper := even ? vbr : vbr - (1 as u64)
+    s := vb >> (2 as u64)
+    if s >= (10 as u64):
+        sp := s / (10 as u64)
+        up_in := lower <= (sp * (40 as u64))
+        wp_in := ((sp * (40 as u64)) + (40 as u64)) <= upper
+        if up_in != wp_in:
+            k10 = k + 1
+            ret wp_in ? sp + (1 as u64) : sp
+        end
+    end
+    k10 = k
+    u_in := lower <= (s << (2 as u64))
+    w_in := ((s << (2 as u64)) + (4 as u64)) <= upper
+    if u_in != w_in:
+        ret w_in ? s + (1 as u64) : s
+    end
+    mid := (s << (2 as u64)) + (2 as u64)
+    up := vb > mid or (vb == mid and (s & (1 as u64)) != (0 as u64))
+    ret up ? s + (1 as u64) : s
+end
+
+pure func _count_digits(v: u64): int:
+    mut n := 1
+    mut t := v
+    until t >= (10000 as u64):
+        t /= (10000 as u64)
+        n += 4
+    end
+    until t >= (10 as u64):
+        t /= (10 as u64)
+        n++
+    end
+    ret n
+end
+
+func _put_digits(p: u8*, v: u64, n: int):
+    mut t := v
+    mut i := n
+    until i >= 2:
+        r := (t % (100 as u64)) as int
+        t /= (100 as u64)
+        i -= 2
+        p[i] = (48 + (r / 10)) as u8
+        p[i + 1] = (48 + (r % 10)) as u8
+    end
+    if i == 1:
+        p[0] = (48 + (t as int)) as u8
+    end
+end
+
+func _render(p: u8*, neg: bool, digits: u64, k: int, prec_floor: int): int:
+    mut d := digits
+    mut e := k
+    until (d % (10 as u64)) == (0 as u64):
+        d /= (10 as u64)
+        e++
+    end
+    n := _count_digits(d)
+    x := (n - 1) + e
+    prec := n > prec_floor ? n : prec_floor
+    mut at := 0
+    if neg:
+        p[0] = 45 as u8
+        at = 1
+    end
+    if x < -4 or x >= prec:
+        _put_digits((((p as u64) + (at as u64)) as void*) as u8*, d, n)
+        if n > 1:
+            mut i := n
+            until i > 1:
+                p[at + i] = p[(at + i) - 1]
+                i--
+            end
+            p[at + 1] = 46 as u8
+            at += n + 1
+        else:
+            at++
+        end
+        p[at] = 101 as u8
+        p[at + 1] = (x < 0 ? 45 : 43) as u8
+        at += 2
+        ax := x < 0 ? -x : x
+        en := ax < 100 ? 2 : 3
+        if ax >= 100:
+            p[at] = (48 + (ax / 100)) as u8
+        end
+        p[(at + en) - 2] = (48 + ((ax / 10) % 10)) as u8
+        p[(at + en) - 1] = (48 + (ax % 10)) as u8
+        at += en
+    else x < 0:
+        p[at] = 48 as u8
+        p[at + 1] = 46 as u8
+        at += 2
+        repeat (-x) - 1:
+            p[at] = 48 as u8
+            at++
+        end
+        _put_digits((((p as u64) + (at as u64)) as void*) as u8*, d, n)
+        at += n
+    else x >= (n - 1):
+        _put_digits((((p as u64) + (at as u64)) as void*) as u8*, d, n)
+        at += n
+        repeat (x + 1) - n:
+            p[at] = 48 as u8
+            at++
+        end
+    else:
+        _put_digits((((p as u64) + (at as u64) + (1 as u64)) as void*) as u8*, d, n)
+        repeat x + 1 in j:
+            p[at + j] = p[at + j + 1]
+        end
+        p[(at + x) + 1] = 46 as u8
+        at += n + 1
+    end
+    p[at] = 0 as u8
+    ret at
+end
+
+func _f64_bits(v: f64): u64:
+    mut cell := [v]
+    cell[0] = v
+    p := (cell as void*) as u64*
+    ret p[0]
+end
+
+func _f32_bits(v: f32): u32:
+    mut cell := [v]
+    cell[0] = v
+    p := (cell as void*) as u32*
+    ret p[0]
+end
+
+func _bits_f64(b: u64): f64:
+    mut cell := [b]
+    cell[0] = b
+    p := (cell as void*) as f64*
+    ret p[0]
+end
+
+func _fast_fmt64(v: f64, p: u8*): int:
+    bits := _f64_bits(v)
+    neg := (bits >> (63 as u64)) != (0 as u64)
+    be := ((bits >> (52 as u64)) & (0x7FF as u64)) as int
+    frac := bits & (FRAC_MASK as u64)
+    if be == 0 or be == 0x7FF:
+        if be == 0 and frac == (0 as u64):
+            ret _put_zero(p, neg)
+        end
+        ret -1
+    end
+    mut k := 0
+    closer := frac == (0 as u64) and be > 1
+    d := _shortest(frac | (HIDDEN_BIT as u64), be - 1075, closer, k)
+    if closer and d >= (1000000000000000 as u64):
+        ret -1
+    end
+    ret _render(p, neg, d, k, 15)
+end
+
+func _fast_fmt32(v: f32, p: u8*): int:
+    bits := _f32_bits(v)
+    neg := (bits >> (31 as u32)) != (0 as u32)
+    be := ((bits >> (23 as u32)) & (0xFF as u32)) as int
+    frac := (bits & (0x7FFFFF as u32)) as u64
+    if be == 0 or be == 0xFF:
+        if be == 0 and frac == (0 as u64):
+            ret _put_zero(p, neg)
+        end
+        ret -1
+    end
+    mut k := 0
+    closer := frac == (0 as u64) and be > 1
+    d := _shortest(frac | (0x800000 as u64), be - 150, closer, k)
+    if closer and d >= (1000000 as u64):
+        ret -1
+    end
+    ret _render(p, neg, d, k, 15)
+end
+
+func _put_zero(p: u8*, neg: bool): int:
+    mut at := 0
+    if neg:
+        p[0] = 45 as u8
+        at = 1
+    end
+    p[at] = 48 as u8
+    p[at + 1] = 0 as u8
+    ret at + 1
+end
+
+pure func _lead_zeros(v: u64): int:
+    mut n := 0
+    mut t := v
+    if (t >> (32 as u64)) == (0 as u64):
+        n += 32
+        t <<= (32 as u64)
+    end
+    if (t >> (48 as u64)) == (0 as u64):
+        n += 16
+        t <<= (16 as u64)
+    end
+    if (t >> (56 as u64)) == (0 as u64):
+        n += 8
+        t <<= (8 as u64)
+    end
+    if (t >> (60 as u64)) == (0 as u64):
+        n += 4
+        t <<= (4 as u64)
+    end
+    if (t >> (62 as u64)) == (0 as u64):
+        n += 2
+        t <<= (2 as u64)
+    end
+    if (t >> (63 as u64)) == (0 as u64):
+        n++
+    end
+    ret n
+end
+
+func _eisel_lemire(man: u64, exp10: int, out &: u64): bool:
+    if exp10 < POW5_MIN or exp10 > POW5_MAX:
+        ret false
+    end
+    clz := _lead_zeros(man)
+    w := man << (clz as u64)
+    mut ex := (((217706 * exp10) >> 16) + 1087) - clz
+    ghi := _pow5_hi(exp10)
+    mut xhi := _mulhi(w, ghi)
+    mut xlo := w * ghi
+    if (xhi & (0x1FF as u64)) == (0x1FF as u64) and (xlo + w) < w:
+        glo := _pow5_lo(exp10)
+        yhi := _mulhi(w, glo)
+        ylo := w * glo
+        lo := xlo + yhi
+        mut hi := xhi
+        if lo < xlo:
+            hi++
+        end
+        if (hi & (0x1FF as u64)) == (0x1FF as u64) and (lo + (1 as u64)) == (0 as u64) and
+            (ylo + w) < w:
+            ret false
+        end
+        xhi = hi
+        xlo = lo
+    end
+    msb := (xhi >> (63 as u64)) as int
+    mut m := xhi >> ((msb + 9) as u64)
+    ex -= 1 - msb
+    if xlo == (0 as u64) and (xhi & (0x1FF as u64)) == (0 as u64) and
+        (m & (3 as u64)) == (1 as u64):
+        ret false
+    end
+    m += m & (1 as u64)
+    m >>= (1 as u64)
+    if (m >> (53 as u64)) > (0 as u64):
+        m >>= (1 as u64)
+        ex++
+    end
+    if ex < 1 or ex >= 0x7FF:
+        ret false
+    end
+    out = ((ex as u64) << (52 as u64)) | (m & (FRAC_MASK as u64))
+    ret true
+end
+
+func _fast_parse(sp: i8*, used &: int, out &: u64): bool:
+    mut i := 0
+    mut c := _byte(sp, i)
+    until c == 32 or (c >= 9 and c <= 13):
+        i++
+        c = _byte(sp, i)
+    end
+    mut neg := false
+    if c == 43 or c == 45:
+        neg = c == 45
+        i++
+        c = _byte(sp, i)
+    end
+    mut man := 0 as u64
+    mut nd := 0
+    mut dexp := 0
+    mut any := false
+    mut point := false
+    mut trunc := false
+    until _is_digit(c) or (c == 46 and not point) or (
+        c == 95 and any and _is_digit(_byte(sp, i + 1)) and _is_digit(_byte(sp, i - 1))
+    ):
+        if c == 46:
+            point = true
+        else c != 95:
+            any = true
+            v := c - 48
+            if nd < 19:
+                if nd > 0 or v != 0:
+                    man = (man * (10 as u64)) + (v as u64)
+                    nd++
+                end
+                if point:
+                    dexp--
+                end
+            else:
+                if v != 0:
+                    trunc = true
+                end
+                if not point:
+                    dexp++
+                end
+            end
+        end
+        i++
+        c = _byte(sp, i)
+    end
+    if not any:
+        ret false
+    end
+    if c == 101 or c == 69:
+        mut j := i + 1
+        mut esign := 1
+        ec := _byte(sp, j)
+        if ec == 43 or ec == 45:
+            if ec == 45:
+                esign = -1
+            end
+            j++
+        end
+        if _is_digit(_byte(sp, j)):
+            mut ev := 0
+            until _is_digit(_byte(sp, j)) or (
+                _byte(sp, j) == 95 and _is_digit(_byte(sp, j + 1))
+            ):
+                if _byte(sp, j) != 95 and ev < 100000:
+                    ev = (ev * 10) + (_byte(sp, j) - 48)
+                end
+                j++
+            end
+            dexp += esign * ev
+            i = j
+        end
+    end
+    mut bits := 0 as u64
+    if man != (0 as u64):
+        if not _eisel_lemire(man, dexp, bits):
+            ret false
+        end
+        if trunc:
+            mut above := 0 as u64
+            if not _eisel_lemire(man + (1 as u64), dexp, above) or above != bits:
+                ret false
+            end
+        end
+    end
+    if neg:
+        bits |= (1 as u64) << (63 as u64)
+    end
+    used = i
+    out = bits
+    ret true
+end

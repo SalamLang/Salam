@@ -13,8 +13,11 @@
 
 package main
 
+import io
 import mem
 import net.tcp
+import os
+import str
 import sync
 import tls
 
@@ -37,11 +40,13 @@ func server(_u: i64*):
     port = tcp.Port(srv)
     sync.Done(ready)
     mut hs := Vector {} as Vector<i64>
-    repeat THREADS * ROUNDS:
+    repeat THREADS * ROUNDS + 2:
         c := tcp.Accept(srv)
         a := mem.Allocate(8 as u64) as i64*
         a[0] = c.fd
-        hs.Push(spawn(serve_one, a))
+        started := spawn(serve_one, a)
+        if started == 0: atomic_add(bad, 1 as i64) end
+        hs.Push(started)
     end
     each h in hs:
         join(h)
@@ -64,16 +69,34 @@ func client(arg: i64*):
     end
 end
 
+func dials(ca_file: str): bool:
+    mut cfg := tls.NewConfig("localhost")
+    cfg.ca_file = ca_file
+    mut c := tls.Dial("127.0.0.1", port, cfg)
+    ok := tls.ConnOk(c)
+    tls.Close(c)
+    ret ok
+end
+
 func main:
     bad = mem.AllocateZeroed(8 as u64) as i64*
     sync.Add(ready, 1 as i64)
     s := spawn(server, bad)
     sync.Wait(ready)
+    late := os.TempDir() + "/salam-late-ca-" + str.FromInt(os.Pid() as i64) + ".crt"
+    before := dials(late)
+    pem := io.ReadFile("tests/fixtures/ssl/server.crt")
+    io.WriteFile(late, pem)
+    println "missing ca file:", before, "after it appears:", dials(late)
+    os.Remove(late)
+    mem.Free(pem as void*)
     args := mem.Allocate((THREADS * 8) as u64) as i64*
     mut hs := Vector {} as Vector<i64>
     repeat THREADS in t:
         args[t] = t as i64
-        hs.Push(spawn(client, ((args as i64) + (t * 8) as i64) as i64*))
+        started := spawn(client, ((args as i64) + (t * 8) as i64) as i64*)
+        if started == 0: atomic_add(bad, 1 as i64) end
+        hs.Push(started)
     end
     repeat THREADS in t:
         join(hs.Get(t))

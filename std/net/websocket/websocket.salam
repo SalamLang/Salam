@@ -61,6 +61,8 @@ mut _tls_slots := Vector {} as Vector<i64>
 
 mut _tls_free := Vector {} as Vector<int>
 
+mut _tls_writes := Vector {} as Vector<sync.Mutex>
+
 mut _tls_mu := sync.NewMutex()
 
 mut _wss_cfg := tls.ServerConfig {}
@@ -184,6 +186,7 @@ func _tls_store(tc: tls.Conn): int:
     box := mem.AllocateZeroed(size(tls.Conn)) as tls.Conn*
     box[0] = tc
     _tls_slots.Push(box as i64)
+    _tls_writes.Push(sync.NewMutex())
     ret _tls_slots.Len() - 1
 end
 
@@ -200,6 +203,13 @@ func _tls_at(idx: int): tls.Conn*:
     box := _tls_slots.Get(idx) as tls.Conn*
     sync.Unlock(_tls_mu)
     ret box
+end
+
+func _tls_write_mu(idx: int): sync.Mutex:
+    sync.Lock(_tls_mu)
+    wmu := _tls_writes.Get(idx)
+    sync.Unlock(_tls_mu)
+    ret wmu
 end
 
 func _pow2(n: int): i64:
@@ -468,10 +478,14 @@ end
 func _shutdown(c &: Conn):
     if c.secure and c.tls_idx >= 0:
         _unblock(c)
-        box := _tls_at(c.tls_idx)
+        idx := c.tls_idx
+        box := _tls_at(idx)
+        wmu := _tls_write_mu(idx)
+        sync.Lock(wmu)
         tls.Close(box[0])
-        _tls_release(c.tls_idx)
         c.tls_idx = -1
+        sync.Unlock(wmu)
+        _tls_release(idx)
     else c.secure:
         c.open = false
     else:
@@ -684,11 +698,17 @@ func _send_frame_raw(c &: Conn, opcode: int, payload: void*, plen: int): int:
         _copy_raw(buf, hlen, payload, plen)
     end
     mut sent := 0
-    if c.secure and c.tls_idx < 0:
+    idx := c.tls_idx
+    if c.secure and idx < 0:
         ret -1
     else c.secure:
-        box := _tls_at(c.tls_idx)
-        sent = tls.WriteBytes(box[0], buf, total)
+        box := _tls_at(idx)
+        wmu := _tls_write_mu(idx)
+        sync.Lock(wmu)
+        if c.tls_idx == idx and (c.open or opcode == 8):
+            sent = tls.WriteBytes(box[0], buf, total)
+        end
+        sync.Unlock(wmu)
     else:
         sent = rawsock.SendBytes(rawsock.FromFd(c.fd), buf, total)
     end
@@ -1197,7 +1217,11 @@ pub func Stop(c &: Conn):
     if c.secure and c.tls_idx >= 0:
         _unblock(c)
         box := _tls_at(c.tls_idx)
+        wmu := _tls_write_mu(c.tls_idx)
+        sync.Lock(wmu)
         tls.Close(box[0])
+        c.open = false
+        sync.Unlock(wmu)
     else c.secure:
         c.open = false
     else:

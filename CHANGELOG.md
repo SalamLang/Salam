@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Linux programs that use Salam's own libc (the default) search text much faster: `strstr`, which `str.Find` and `str.Includes` call, now jumps to the next possible match eight bytes at a time, and `strlen` finds the end without a byte loop. Searching a 2.6 KB line 200,000 times drops from 476 ms to 122 ms.
+
 - `salam serve --render`: a change under `public/` now reloads the open browser pages, without a rebuild (before, the new file was served but the page was not told). A changed `_headers`, `_cache` or `_stream` restarts the server without a rebuild, and a changed `robots.txt`, `sitemap.xml`, `sw.js` or `manifest.webmanifest` of your own is copied instead of rebuilding. Part of #6020.
 
 - `encoding.bson`: a new package for BSON, the data format of MongoDB: documents and arrays that keep field order, every BSON type including ObjectId, Decimal128 and dates, validation of raw bytes, and canonical and relaxed Extended JSON.

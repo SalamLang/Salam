@@ -8,7 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
-- `salam serve --render`: a change under `public/` now reloads the open browser pages, without a rebuild (before, the new file was served but the page was not told). A changed `_headers` restarts the server without a rebuild, and a changed `robots.txt`, `sitemap.xml`, `sw.js` or `manifest.webmanifest` of your own is copied instead of rebuilding. Part of #6020.
+- `salam serve --render`: a change under `public/` now reloads the open browser pages, without a rebuild (before, the new file was served but the page was not told). A changed `_headers`, `_cache` or `_stream` restarts the server without a rebuild, and a changed `robots.txt`, `sitemap.xml`, `sw.js` or `manifest.webmanifest` of your own is copied instead of rebuilding. Part of #6020.
 
 - `net.ipp`: a new package for IPP, the internet printing protocol (RFC 8010 and 8011): binary safe encoding and decoding of requests and responses with collections, and a client for `ipp://` and `ipps://` printers. Fixes #6502.
 

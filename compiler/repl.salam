@@ -103,6 +103,8 @@ const RS_DEF := 5
 const RS_STMT := 6
 
 mut g_hist := Vector {} as Vector<str>
+mut g_blocks := Vector {} as Vector<str>
+mut g_pending := Vector {} as Vector<str>
 
 mut g_last_out := ""
 mut g_has_last := false
@@ -161,6 +163,37 @@ func hist_push(line: str):
         _p := g_hist.Pop()
     end
     g_hist.Push(line)
+end
+
+func block_push(text: str):
+    if str.Len(text) == 0:
+        ret
+    end
+    n := g_blocks.Len()
+    if n > 0 and str.Equals(g_blocks.Get(n - 1), text):
+        ret
+    end
+    if n == HIST_MAX:
+        mut i := 0
+        until i < HIST_MAX - 1:
+            g_blocks.Set(i, g_blocks.Get(i + 1))
+            i++
+        end
+        _p := g_blocks.Pop()
+    end
+    g_blocks.Push(text)
+end
+
+func count_nl(s: str): int:
+    mut n := 0
+    mut i := 0
+    until i < str.Len(s):
+        if byte_at(s, i) == 10:
+            n++
+        end
+        i++
+    end
+    ret n
 end
 
 func fallback_readline(prompt: str, ok &: bool): str:
@@ -295,6 +328,17 @@ if SALAM_OS_WINDOWS:
         ret line
     end
 else:
+    func redraw_block(prompt: str, old_line: str, new_line: str):
+        up := count_nl(old_line)
+        mut t := ""
+        if up > 0:
+            t += char_from_code(27) + "[" + str.FromInt(up as i64) + "A"
+        end
+        t += "\r" + char_from_code(27) + "[J" + prompt
+        t += str.Replace(new_line, "\n", "\r\n  ... ")
+        print t
+    end
+
     func tty_cflag_off(): int:
         if SALAM_OS_MAC: ret 16
         else:
@@ -377,7 +421,7 @@ else:
         print prompt
         mut line := ""
         mut pos := 0
-        mut hi := g_hist.Len()
+        mut hi := g_blocks.Len()
         mut saved := ""
         ok = true
         mut done := false
@@ -390,6 +434,7 @@ else:
             end
             mem.Free(cb)
             len := str.Len(line)
+            multi := count_nl(line) > 0
             if nr <= (0 as i64):
                 if len == 0:
                     ok = false
@@ -398,18 +443,27 @@ else:
             else c == 13 or c == 10:
                 print "\r\n"
                 done = true
+            else (c == 127 or c == 8) and multi:
+                old := line
+                line = line.Substr(0, len - 1)
+                pos = len - 1
+                redraw_block(prompt, old, line)
             else c == 127 or c == 8:
                 if pos > 0:
                     line = line.Substr(0, pos - 1) + line.Substr(pos, len - pos)
                     pos--
                     print "\b" + line.Substr(pos, len - 1 - pos) + " " + "\b".Repeat(len - pos)
                 end
-            else c == 1:
+            else c == 1 and not multi:
                 print "\b".Repeat(pos)
                 pos = 0
-            else c == 5:
+            else c == 5 and not multi:
                 print line.Substr(pos, len - pos)
                 pos = len
+            else c == 21 and multi:
+                redraw_block(prompt, line, "")
+                line = ""
+                pos = 0
             else c == 21:
                 print "\b".Repeat(pos) + " ".Repeat(len) + "\b".Repeat(len)
                 line = ""
@@ -429,34 +483,42 @@ else:
                     s2 := n2 > (0 as i64) ? ((s2b as u8*)[0] as int) : 0
                     mem.Free(s2b)
                     if n2 > (0 as i64) and s2 == 65:
-                        if hi == g_hist.Len():
+                        if hi == g_blocks.Len():
                             saved = line
                         end
                         if hi > 0:
                             hi--
-                            hline := g_hist.Get(hi)
-                            print "\b".Repeat(pos) + " ".Repeat(len) + "\b".Repeat(len) + hline
+                            hline := g_blocks.Get(hi)
+                            if multi or count_nl(hline) > 0:
+                                redraw_block(prompt, line, hline)
+                            else:
+                                print "\b".Repeat(pos) + " ".Repeat(len) + "\b".Repeat(len) + hline
+                            end
                             line = hline
                             pos = str.Len(line)
                         end
                     else s2 == 66:
-                        if hi < g_hist.Len():
+                        if hi < g_blocks.Len():
                             hi++
                             mut hline := saved
-                            if hi < g_hist.Len():
-                                hline = g_hist.Get(hi)
+                            if hi < g_blocks.Len():
+                                hline = g_blocks.Get(hi)
                             end
-                            print "\b".Repeat(pos) + " ".Repeat(len) + "\b".Repeat(len) + hline
+                            if multi or count_nl(hline) > 0:
+                                redraw_block(prompt, line, hline)
+                            else:
+                                print "\b".Repeat(pos) + " ".Repeat(len) + "\b".Repeat(len) + hline
+                            end
                             line = hline
                             pos = str.Len(line)
                         end
-                    else s2 == 67 and pos < len:
+                    else s2 == 67 and pos < len and not multi:
                         print line.Substr(pos, 1)
                         pos++
-                    else s2 == 68 and pos > 0:
+                    else s2 == 68 and pos > 0 and not multi:
                         print "\b"
                         pos--
-                    else s2 == 51:
+                    else s2 == 51 and not multi:
                         tb := mem.Allocate(1 as u64)
                         nt := _read_bytes(0, tb, 1)
                         tch := nt > (0 as i64) ? ((tb as u8*)[0] as int) : 0
@@ -480,10 +542,27 @@ else:
 end
 
 func readline(prompt: str, ok &: bool): str:
+    if g_pending.Len() > 0:
+        next := g_pending.Pop()
+        ok = true
+        ret next
+    end
     if SALAM_OS_WINDOWS:
         ret win_readline(prompt, ok)
     else:
-        ret posix_readline(prompt, ok)
+        line := posix_readline(prompt, ok)
+        at := str.IndexOf(line, "\n")
+        if ok and at >= 0:
+            rest := str.Split(str.Substr(line, at + 1, str.Len(line) - at - 1), "\n")
+            g_pending = Vector {} as Vector<str>
+            mut k := rest.Len()
+            until k > 0:
+                k--
+                g_pending.Push(rest.Get(k))
+            end
+            ret str.Substr(line, 0, at)
+        end
+        ret line
     end
 end
 
@@ -1365,12 +1444,14 @@ pub func Run(opt &: dr.Dr): int:
         else str.Equals(line, ":help"):
             help(is_layout)
             hist_push(line)
+            block_push(line)
         else str.Equals(line, ":clear"):
             ses = Session {}
             g_last_out = ""
             g_has_last = false
             println "session cleared."
             hist_push(line)
+            block_push(line)
         else str.Equals(line, ":defs"):
             if ses.defs.Len() == 0 and ses.stmts.Len() == 0:
                 println "(empty)"
@@ -1378,20 +1459,25 @@ pub func Run(opt &: dr.Dr): int:
                 print render(ses, pack, no_cand(), false)
             end
             hist_push(line)
+            block_push(line)
         else str.Equals(line, ":undo"):
             println session_undo(ses) ? "dropped the last statement." : "no statement to drop."
             hist_push(line)
+            block_push(line)
         else is_save_cmd(line):
             save_session(ses, pack, str.Substr(line, 5, str.Len(line) - 5))
             hist_push(line)
+            block_push(line)
         else is_load_cmd(line):
             load_session(
                 opt, ses, pack, is_layout, str.Substr(line, 5, str.Len(line) - 5)
             )
             hist_push(line)
+            block_push(line)
         else str.Equals(line, ":run") or wants_run(pack, line):
             cmd_run(opt, ses, pack, is_layout)
             hist_push(line)
+            block_push(line)
         else byte_at(line, 0) == 58:
             if str.Equals(line, ":abort"):
                 println "nothing to abandon - :abort answers the '  ... ' prompt."
@@ -1401,6 +1487,7 @@ pub func Run(opt &: dr.Dr): int:
                 )
             end
             hist_push(line)
+            block_push(line)
         else:
             mut name := ""
             first_kind := classify(pack, line, name)
@@ -1422,9 +1509,16 @@ pub func Run(opt &: dr.Dr): int:
                 end
             end
             hist_push(line)
+            if blk_ok:
+                block_push(str.Substr(block, 0, str.Len(block) - 1))
+            else:
+                block_push(line)
+            end
         end
     end
     println "bye."
     g_hist = Vector {} as Vector<str>
+    g_blocks = Vector {} as Vector<str>
+    g_pending = Vector {} as Vector<str>
     ret 0
 end

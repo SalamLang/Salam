@@ -54,13 +54,13 @@ grep -rlE "^import net.tcp( |$|\.)" tests/en | wc -l
 
 | Package       | Tier           | Evidence                                                                     |
 | ------------- | -------------- | ---------------------------------------------------------------------------- |
-| `ai`          | experimental   | no page on the site; added 2026-11-09                                        |
+| `ai`          | experimental   | added 2026-11-09                                                             |
 | `arabic`      | experimental   | 1 test program import it                                                     |
 | `archive`     | stable         | 77 test programs, page, in the tree since 2026-08-06                         |
 | `atomic`      | experimental   | 1 test program import it                                                     |
 | `audio`       | per subpackage | see the subpackage table below                                               |
 | `aws`         | experimental   | security-sensitive, not reviewed                                             |
-| `baremetal`   | experimental   | 0 test programs import it; no page on the site; added 2026-11-06             |
+| `baremetal`   | experimental   | 0 test programs import it; added 2026-11-06                                  |
 | `bidi`        | experimental   | 1 test program import it                                                     |
 | `bigint`      | stable         | 3 test programs, page, in the tree since 2026-08-18                          |
 | `calendar`    | stable         | 10 test programs, page, in the tree since 2026-08-18                         |
@@ -195,27 +195,27 @@ interface.
 | `net.webrtc`        | experimental | security-sensitive, not reviewed; added 2026-12-18                            |
 | `net.websocket`     | stable       | 25 test programs, page, in the tree since 2026-08-06                          |
 | `net.wifi`          | experimental | 1 test program import it; added 2026-11-21                                    |
-| `os.applog`         | experimental | 0 test programs import it; no page on the site; added 2026-11-13              |
-| `os.autostart`      | experimental | 0 test programs import it; no page on the site; added 2026-11-13              |
+| `os.applog`         | experimental | 1 test program import it; added 2026-11-13                                    |
+| `os.autostart`      | experimental | 1 test program import it; added 2026-11-13                                    |
 | `os.desktop`        | experimental | 0 test programs import it; no page on the site; added 2026-11-13              |
-| `os.diagnostics`    | experimental | 0 test programs import it; no page on the site; added 2026-11-13              |
+| `os.diagnostics`    | experimental | 1 test program import it; added 2026-11-13                                    |
 | `os.dl`             | experimental | added 2026-11-05                                                              |
 | `os.error`          | stable       | 5 test programs, page, in the tree since 2026-08-06                           |
-| `os.lockfile`       | experimental | 0 test programs import it; no page on the site; added 2026-11-13              |
+| `os.lockfile`       | experimental | 1 test program import it; added 2026-11-13                                    |
 | `os.mmap`           | experimental | 2 test programs import it; added 2026-11-05                                   |
 | `os.platform`       | experimental | 2 test programs import it                                                     |
-| `os.power`          | experimental | 0 test programs import it; no page on the site; added 2026-11-13              |
+| `os.power`          | experimental | 1 test program import it; added 2026-11-13                                    |
 | `os.process`        | stable       | 12 test programs, page, in the tree since 2026-08-06                          |
 | `os.pty`            | experimental | 1 test program import it; added 2026-11-05                                    |
 | `os.secret`         | experimental | security-sensitive, not reviewed; 1 test program import it; added 2026-11-26  |
-| `os.service`        | experimental | 0 test programs import it; no page on the site; added 2026-11-13              |
-| `os.settings`       | experimental | 0 test programs import it; no page on the site; added 2026-11-13              |
+| `os.service`        | experimental | 1 test program import it; added 2026-11-13                                    |
+| `os.settings`       | experimental | 1 test program import it; added 2026-11-13                                    |
 | `os.shell`          | experimental | 2 test programs import it                                                     |
 | `os.signal`         | experimental | added 2026-11-12                                                              |
 | `os.temp`           | stable       | 6 test programs, page, in the tree since 2026-08-06                           |
-| `os.updater`        | experimental | 0 test programs import it; no page on the site; added 2026-11-13              |
+| `os.updater`        | experimental | 1 test program import it; added 2026-11-13                                    |
 | `os.user`           | stable       | 4 test programs, page, in the tree since 2026-08-06                           |
-| `os.winreg`         | experimental | 0 test programs import it; no page on the site; added 2026-11-13              |
+| `os.winreg`         | experimental | 1 test program import it; added 2026-11-13                                    |
 | `db.clickhouse`     | experimental | added 2026-11-04                                                              |
 | `db.elasticsearch`  | experimental | added 2026-10-17                                                              |
 | `db.meilisearch`    | experimental | added 2026-10-16                                                              |
@@ -226,17 +226,17 @@ interface.
 | `db.sql`            | experimental | added 2026-10-19                                                              |
 | `db.sqlite`         | stable       | 23 test programs, page, in the tree since 2026-06-26                          |
 | `db.typesense`      | experimental | added 2026-10-17                                                              |
-| `gui.clipboard`     | experimental | 0 test programs import it; no page on the site; added 2026-11-13              |
+| `gui.clipboard`     | experimental | 1 test program import it; added 2026-11-13                                    |
 | `gui.color`         | experimental | added 2026-11-12                                                              |
 | `gui.device`        | experimental | 1 test program import it; added 2026-11-23                                    |
-| `gui.drag`          | experimental | 0 test programs import it; no page on the site; added 2026-11-13              |
-| `gui.drop`          | experimental | 0 test programs import it; no page on the site; added 2026-11-13              |
+| `gui.drag`          | experimental | 2 test programs import it; added 2026-11-13                                   |
+| `gui.drop`          | experimental | 1 test program import it; added 2026-11-13                                    |
 | `gui.flow`          | experimental | added 2026-11-12                                                              |
-| `gui.notify`        | experimental | 0 test programs import it; no page on the site; added 2026-11-13              |
+| `gui.notify`        | experimental | 1 test program import it; added 2026-11-13                                    |
 | `gui.paint`         | experimental | no page on the site; added 2026-11-10                                         |
 | `gui.raylib`        | experimental | added 2026-11-02                                                              |
 | `gui.reactive`      | experimental | no page on the site; added 2026-11-09                                         |
-| `gui.shortcut`      | experimental | 0 test programs import it; no page on the site; added 2026-11-13              |
+| `gui.shortcut`      | experimental | 1 test program import it; added 2026-11-13                                    |
 | `gui.style`         | experimental | added 2026-11-12                                                              |
 | `gui.tray`          | experimental | 1 test program import it; added 2026-11-21                                    |
 | `gui.typeset`       | experimental | no page on the site; added 2026-11-10                                         |
@@ -257,6 +257,7 @@ interface.
 | `audio.wav`         | experimental | added 2026-10-19                                                              |
 | `web.presentation`  | experimental | added 2026-12-21                                                              |
 | `video.h264`        | experimental | added 2026-12-21                                                              |
+| `web.pip`           | experimental | added 2026-12-21                                                              |
 | `video.mp4`         | experimental | added 2026-12-21                                                              |
 | `video.vp8`         | experimental | added 2026-12-18                                                              |
 | `video.webm`        | experimental | added 2026-12-21                                                              |
@@ -280,6 +281,6 @@ interface.
 | `encoding.yaml`     | stable       | 3 test programs, page, in the tree since 2026-08-06                           |
 | `fs.dir`            | stable       | 16 test programs, page, in the tree since 2026-08-06                          |
 | `fs.file`           | experimental | 1 test program import it                                                      |
-| `fs.meta`           | experimental | 0 test programs import it; no page on the site; added 2026-11-16              |
+| `fs.meta`           | experimental | 1 test program import it; added 2026-11-16                                    |
 | `fs.path`           | stable       | 18 test programs, page, in the tree since 2026-08-06                          |
-| `fs.watcher`        | experimental | no page on the site; added 2026-11-16                                         |
+| `fs.watcher`        | experimental | added 2026-11-16                                                              |

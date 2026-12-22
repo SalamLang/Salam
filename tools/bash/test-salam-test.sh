@@ -402,6 +402,9 @@ step test cover --cover --cover-out=cover.lcov
 echo "== lcov"
 cat cover.lcov
 step test cover --cover --backend=vm
+step test cover --cover --backend=tree --cover-out=cover_tree.lcov
+echo "== lcov tree"
+cat cover_tree.lcov
 step test cover --cover --bench
 mkdir coverlines
 cat >coverlines/checks.salam <<'EOT'
@@ -598,6 +601,7 @@ cat >cover/calc_test.salam <<'EOT'
 پایان
 EOT
 step test cover --cover --error-lang=fa
+step test cover --cover --backend=vm --error-lang=fa
 mkdir -p coverpkg/شکل
 cat >coverpkg/شکل/شکل.salam <<'EOT'
 // زبان: فارسی

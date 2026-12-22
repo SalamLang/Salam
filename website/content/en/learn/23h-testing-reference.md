@@ -245,7 +245,7 @@ With `--format=json` each line is one object, and `event` is one of these:
 ## Limits {#limits}
 
 - `--leaks` works on Linux only, with gcc or clang, and can miss a leak in the last test of a file.
-- `--cover`, `--benchmem` and `--leaks` need a compiled backend, so not `vm` or `tree`.
+- `--benchmem` and `--leaks` need a compiled backend, so not `vm` or `tree`.
 - Tests cannot run on the `js` backend.
 - Coverage does not count the standard library or downloaded packages.
 - `setup` and `teardown` run once for a file. There is no version for every test; call a helper and `Cleanup` instead.

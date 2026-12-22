@@ -896,8 +896,9 @@ as a value) and the bodies of loops are not branches; an `if` or `switch` whose
 arm is empty gets no branch record; a function whose body is empty gets no
 function record; a statement written after another one on the same line is not
 counted as a line; counts reach the report only when the test program exits
-normally (a crashing test loses the counts of its run); interpreters
-(`--backend=vm`, `tree`) and `--bench` are refused.
+normally (a crashing test loses the counts of its run); `--bench` is refused.
+The counts are the same under `--backend=vm` and `tree`: the probes are plain
+calls in the instrumented source, so every backend runs them.
 
 ## Exit codes
 

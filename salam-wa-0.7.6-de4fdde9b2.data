@@ -122021,6 +122021,7 @@ end
 @en "sqlite"
 @fa "اس کیو لایت"
 package sqlite
+import compress
 import str
 import db
 link dynamic "sqlite3"
@@ -122034,6 +122035,8 @@ func sqlite3_finalize(stmt: void*): int
 func sqlite3_reset(stmt: void*): int
 func sqlite3_column_count(stmt: void*): int
 func sqlite3_column_text(stmt: void*, col: int): void*
+func sqlite3_column_blob(stmt: void*, col: int): void*
+func sqlite3_column_bytes(stmt: void*, col: int): int
 func sqlite3_column_name(stmt: void*, col: int): str
 func sqlite3_column_int(stmt: void*, col: int): int
 func sqlite3_column_int64(stmt: void*, col: int): i64
@@ -122681,6 +122684,20 @@ if p == null:
 ret ""
 end
 ret str.Clone(p as str)
+end
+@en "Blob"
+@fa "داده خام"
+pub func Blob(rows: Rows, col: int): compress.ByteBuf:
+mut out := compress.NewByteBuf()
+if rows.handle == null:
+ret out
+end
+p := sqlite3_column_blob(rows.handle, col)
+n := sqlite3_column_bytes(rows.handle, col)
+if p != null and n > 0:
+compress.BufPushBytes(out, p, n)
+end
+ret out
 end
 @en "ColumnName"
 @fa "نام ستون"
@@ -195187,6 +195204,9 @@ pub language: str = ""
 @en "timeout_ms"
 @fa "مهلت"
 pub timeout_ms: int = 10000
+@en "interval_ms"
+@fa "فاصله"
+pub interval_ms: int = -1
 end
 @en "Place"
 @fa "جا"
@@ -195224,6 +195244,24 @@ pub country_code: str = ""
 @en "postcode"
 @fa "کد پستی"
 pub postcode: str = ""
+end
+func _public(server: Server): bool:
+ret server.url.Includes("//nominatim.openstreetmap.org")
+end
+func _gap(server: Server): int:
+if server.interval_ms >= 0:
+ret server.interval_ms
+end
+if _public(server):
+ret 1000
+end
+ret 0
+end
+func _prepare(server: Server) throw:
+if _public(server) and server.agent.Len() == 0:
+throw "geocode: the public server needs an agent, set Server.agent to the name of your program"
+end
+_pace(_gap(server))
 end
 func _address(json_text: str, key: str, other: str, last: str): str:
 mut out := json.Get(json_text, key)
@@ -195327,6 +195365,7 @@ end
 pub func Search(server: Server, query: str, limit: int): Vector<Place> throw:
 url := SearchURL(server, query, limit)
 defer mem.Free(url as void*)
+try _prepare(server)
 body := try _fetch(server, url)
 defer mem.Free(body as void*)
 ret try ParseSearch(body)
@@ -195336,6 +195375,7 @@ end
 pub func Reverse(server: Server, latitude: f64, longitude: f64): Place throw:
 url := ReverseURL(server, latitude, longitude)
 defer mem.Free(url as void*)
+try _prepare(server)
 body := try _fetch(server, url)
 defer mem.Free(body as void*)
 ret try ParseReverse(body)
@@ -195344,8 +195384,19 @@ package geocode
 if not defined(SALAM_JS):
 import net.http
 import str
+import time
 end
+mut _last_ms := 0 as i64
 if not defined(SALAM_JS):
+func _pace(gap: int):
+if gap > 0 and _last_ms > 0:
+wait := _last_ms + (gap as i64) - time.NowMillis()
+if wait > 0:
+time.Sleep(wait as int)
+end
+end
+_last_ms = time.NowMillis()
+end
 func _fetch(server: Server, url: str): str throw:
 mut headers := http.NewHeaders()
 if server.agent.Len() > 0:
@@ -195371,6 +195422,9 @@ end
 end
 package geocode
 if defined(SALAM_JS):
+func _pace(_wait: int):
+_last_ms = 0 as i64
+end
 func _fetch(_server: Server, _url: str): str throw:
 throw "geocode: in a web build fetch SearchURL with web.browser and call ParseSearch"
 end
@@ -470956,6 +471010,323 @@ pub func Logspace(start: f64, stop: f64, num: int, base: f64): Matrix:
 mut m := Linspace(start, stop, num)
 repeat m.count() in k: m.a.Set(k, math.Pow(base, m.a.Get(k))) end
 ret m
+end
+@en "mbtiles"
+@fa "کاشی نقشه"
+package mbtiles
+import archive
+import compress
+import conv
+import db.sqlite
+import fs
+import mem
+import net.http
+import os
+import str
+const _MAX_ZOOM := 30
+@en "Tiles"
+@fa "کاشی ها"
+pub struct Tiles:
+@en "path"
+@fa "مسیر"
+pub path: str = ""
+@en "database"
+@fa "پایگاه داده"
+pub database: sqlite.Database = sqlite.Database {}
+end
+@en "Bounds"
+@fa "کرانه"
+pub struct Bounds:
+@en "west"
+@fa "باختر"
+pub west: f64 = -180.0
+@en "south"
+@fa "جنوب"
+pub south: f64 = -85.0511
+@en "east"
+@fa "خاور"
+pub east: f64 = 180.0
+@en "north"
+@fa "شمال"
+pub north: f64 = 85.0511
+end
+@en "Center"
+@fa "مرکز"
+pub struct Center:
+@en "longitude"
+@fa "طول جغرافیایی"
+pub longitude: f64 = 0.0
+@en "latitude"
+@fa "عرض جغرافیایی"
+pub latitude: f64 = 0.0
+@en "zoom"
+@fa "بزرگنمایی"
+pub zoom: int = 0
+end
+func _gzip(data: compress.ByteBuf): bool:
+ret data.len > 2 and compress.BufGet(data, 0) == 31 and compress.BufGet(data, 1) == 139
+end
+func _valid(z: int, x: int, y: int): bool:
+if z < 0 or z > _MAX_ZOOM:
+ret false
+end
+side := 1 << z
+ret x >= 0 and x < side and y >= 0 and y < side
+end
+func _int_of(text: str, fallback: int): int:
+ret conv.ParseIntOr(text, fallback as i64) as int
+end
+func _sniff(data: compress.ByteBuf): str:
+if _gzip(data):
+ret "pbf"
+end
+if data.len >= 8 and compress.BufGet(data, 0) == 137 and compress.BufGet(data, 1) == 80:
+ret "png"
+end
+if data.len >= 3 and compress.BufGet(data, 0) == 255 and compress.BufGet(data, 1) == 216:
+ret "jpg"
+end
+if data.len >= 12 and compress.BufGet(data, 0) == 82 and compress.BufGet(data, 8) == 87:
+ret "webp"
+end
+ret "pbf"
+end
+@en "Open"
+@fa "بازکردن"
+pub func Open(path: str): Tiles throw:
+if not fs.Exists(path):
+throw "mbtiles: there is no file " + path
+end
+database := sqlite.Open(path)
+if not sqlite.Ok(database):
+throw "mbtiles: cannot open " + path
+end
+found := sqlite.QueryInt(database, "SELECT count(*) FROM sqlite_master WHERE name IN ('tiles', 'metadata') AND type IN ('table', 'view')")
+if found < 2:
+sqlite.Close(database)
+throw "mbtiles: " + path + " is not an MBTiles file"
+end
+ret Tiles { path = path, database = database }
+end
+@en "Close"
+@fa "بستن"
+pub func Close(t: Tiles):
+sqlite.Close(t.database)
+end
+@en "Metadata"
+@fa "فراداده"
+pub func Metadata(t: Tiles, name: str): str:
+rows := sqlite.Prepare(t.database, "SELECT value FROM metadata WHERE name = ?1")
+sqlite.BindText(rows, 1, name)
+mut out := ""
+if sqlite.Next(rows):
+out = sqlite.Text(rows, 0)
+end
+sqlite.Finish(rows)
+ret out
+end
+@en "Name"
+@fa "نام"
+pub func Name(t: Tiles): str:
+ret Metadata(t, "name")
+end
+@en "Attribution"
+@fa "نسبت دهی"
+pub func Attribution(t: Tiles): str:
+ret Metadata(t, "attribution")
+end
+@en "TileCount"
+@fa "شمار کاشی ها"
+pub func TileCount(t: Tiles): int:
+ret sqlite.QueryInt(t.database, "SELECT count(*) FROM tiles")
+end
+@en "MinZoom"
+@fa "کمترین بزرگنمایی"
+pub func MinZoom(t: Tiles): int:
+text := Metadata(t, "minzoom")
+if text.Len() > 0:
+ret _int_of(text, 0)
+end
+ret sqlite.QueryInt(t.database, "SELECT coalesce(min(zoom_level), 0) FROM tiles")
+end
+@en "MaxZoom"
+@fa "بیشترین بزرگنمایی"
+pub func MaxZoom(t: Tiles): int:
+text := Metadata(t, "maxzoom")
+if text.Len() > 0:
+ret _int_of(text, 0)
+end
+ret sqlite.QueryInt(t.database, "SELECT coalesce(max(zoom_level), 0) FROM tiles")
+end
+@en "GetBounds"
+@fa "دریافت کرانه"
+pub func GetBounds(t: Tiles): Bounds:
+mut out := Bounds {}
+parts := Metadata(t, "bounds").Split(",")
+if parts.Len() == 4:
+out.west = conv.ParseFloatOr(str.Trim(parts.Get(0)), out.west)
+out.south = conv.ParseFloatOr(str.Trim(parts.Get(1)), out.south)
+out.east = conv.ParseFloatOr(str.Trim(parts.Get(2)), out.east)
+out.north = conv.ParseFloatOr(str.Trim(parts.Get(3)), out.north)
+end
+ret out
+end
+@en "GetCenter"
+@fa "دریافت مرکز"
+pub func GetCenter(t: Tiles): Center:
+b := GetBounds(t)
+mut out := Center {
+longitude = (b.west + b.east) / 2.0, latitude = (b.south + b.north) / 2.0, zoom = MinZoom(t)
+}
+parts := Metadata(t, "center").Split(",")
+if parts.Len() == 3:
+out.longitude = conv.ParseFloatOr(str.Trim(parts.Get(0)), out.longitude)
+out.latitude = conv.ParseFloatOr(str.Trim(parts.Get(1)), out.latitude)
+out.zoom = _int_of(str.Trim(parts.Get(2)), out.zoom)
+end
+ret out
+end
+@en "IsGzip"
+@fa "فشرده گزیپ است"
+pub func IsGzip(data: compress.ByteBuf): bool:
+ret data.len > 2 and compress.BufGet(data, 0) == 31 and compress.BufGet(data, 1) == 139
+end
+@en "Tile"
+@fa "کاشی"
+pub func Tile(t: Tiles, z: int, x: int, y: int): compress.ByteBuf:
+mut out := compress.NewByteBuf()
+if not _valid(z, x, y):
+ret out
+end
+rows := sqlite.Prepare(t.database, "SELECT tile_data FROM tiles WHERE zoom_level = ?1 AND tile_column = ?2 AND tile_row = ?3")
+sqlite.BindInt(rows, 1, z as i64)
+sqlite.BindInt(rows, 2, x as i64)
+sqlite.BindInt(rows, 3, (((1 << z) - 1) - y) as i64)
+if sqlite.Next(rows):
+out = sqlite.Blob(rows, 0)
+end
+sqlite.Finish(rows)
+ret out
+end
+@en "Has"
+@fa "دارد"
+pub func Has(t: Tiles, z: int, x: int, y: int): bool:
+if not _valid(z, x, y):
+ret false
+end
+rows := sqlite.Prepare(t.database, "SELECT 1 FROM tiles WHERE zoom_level = ?1 AND tile_column = ?2 AND tile_row = ?3")
+sqlite.BindInt(rows, 1, z as i64)
+sqlite.BindInt(rows, 2, x as i64)
+sqlite.BindInt(rows, 3, (((1 << z) - 1) - y) as i64)
+found := sqlite.Next(rows)
+sqlite.Finish(rows)
+ret found
+end
+@en "Format"
+@fa "قالب"
+pub func Format(t: Tiles): str:
+named := Metadata(t, "format")
+if named.Len() > 0:
+if named == "jpeg":
+ret "jpg"
+end
+ret named
+end
+rows := sqlite.Prepare(t.database, "SELECT tile_data FROM tiles LIMIT 1")
+mut out := "png"
+if sqlite.Next(rows):
+mut data := sqlite.Blob(rows, 0)
+out = _sniff(data)
+compress.BufFree(data)
+end
+sqlite.Finish(rows)
+ret out
+end
+@en "ContentType"
+@fa "نوع محتوا"
+pub func ContentType(format: str): str:
+if format == "png":
+ret "image/png"
+else format == "jpg" or format == "jpeg":
+ret "image/jpeg"
+else format == "webp":
+ret "image/webp"
+else format == "pbf" or format == "mvt":
+ret "application/x-protobuf"
+end
+ret "application/octet-stream"
+end
+@en "URLTemplate"
+@fa "الگوی نشانی"
+pub func URLTemplate(t: Tiles, prefix: str): str:
+mut base := prefix
+if base.EndsWith("/"):
+base = base.Substr(0, base.Len() - 1)
+end
+ret base + "/{z}/{x}/{y}." + Format(t)
+end
+@en "Serve"
+@fa "پاسخ کاشی"
+pub func Serve(t: Tiles, ctx: http.Context):
+zt := http.Param(ctx, "z")
+xt := http.Param(ctx, "x")
+mut yt := http.Param(ctx, "y")
+dot := yt.Find(".")
+if dot > 0:
+yt = yt.Substr(0, dot)
+end
+z := _int_of(zt, -1)
+x := _int_of(xt, -1)
+y := _int_of(yt, -1)
+mut data := Tile(t, z, x, y)
+if data.len == 0:
+compress.BufFree(data)
+http.SetStatus(ctx, 404)
+http.Text(ctx, "no tile")
+ret
+end
+http.SetHeader(ctx, "Cache-Control", "public, max-age=3600")
+if IsGzip(data):
+http.SetHeader(ctx, "Content-Encoding", "gzip")
+http.Bytes(ctx, ContentType("pbf"), data.data, data.len)
+else:
+http.Bytes(ctx, ContentType(Format(t)), data.data, data.len)
+end
+compress.BufFree(data)
+end
+@en "Export"
+@fa "برونبری"
+pub func Export(t: Tiles, dir: str): int throw:
+ext := Format(t)
+rows := sqlite.Prepare(t.database, "SELECT zoom_level, tile_column, tile_row, tile_data FROM tiles")
+mut count := 0
+until sqlite.Next(rows):
+z := sqlite.Int(rows, 0)
+x := sqlite.Int(rows, 1)
+row := sqlite.Int(rows, 2)
+if z < 0 or z > _MAX_ZOOM:
+continue
+end
+y := ((1 << z) - 1) - row
+if not _valid(z, x, y):
+continue
+end
+folder := dir + "/" + str.FromInt(z) + "/" + str.FromInt(x)
+if os.MkdirAll(folder) != 0:
+sqlite.Finish(rows)
+throw "mbtiles: cannot create " + folder
+end
+mut data := sqlite.Blob(rows, 3)
+ok := archive.WriteBinaryFile(folder + "/" + str.FromInt(y) + "." + ext, data.data, data.len)
+compress.BufFree(data)
+if not ok:
+sqlite.Finish(rows)
+throw "mbtiles: cannot write a tile under " + folder
+end
+count++
+end
+sqlite.Finish(rows)
+ret count
 end
 package mem
 @en "Arena"

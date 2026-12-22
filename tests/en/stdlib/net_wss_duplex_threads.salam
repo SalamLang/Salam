@@ -1,0 +1,99 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import mem
+import str
+import sync
+import net.websocket
+
+const ROUNDS := 400
+
+mut server := websocket.Server {}
+mut server_conn := websocket.Conn {}
+mut client_conn := websocket.Conn {}
+mut accepted := sync.NewWaitGroup()
+mut wrong := null as i64*
+
+func body(head: str, i: int): str:
+    ret head + str.FromInt(i as i64) + str.Repeat("x", 1 + (i * 37) % 3000)
+end
+
+func accept():
+    server_conn = websocket.AcceptWSS(server)
+    sync.Done(accepted)
+end
+
+func expect(c &: websocket.Conn, head: str, i: int): bool:
+    mut m := websocket.Poll(c, 10000)
+    until websocket.IsPong(m):
+        mem.Free(m.text as void*)
+        m = websocket.Poll(c, 10000)
+    end
+    want := body(head, i)
+    same := m.kind == websocket.TEXT and m.text == want
+    mem.Free(want as void*)
+    mem.Free(m.text as void*)
+    if not same: atomic_add(wrong, 1 as i64) end
+    ret same
+end
+
+func server_reads():
+    repeat ROUNDS in i:
+        if not expect(server_conn, "c", i): break end
+    end
+end
+
+func server_writes():
+    repeat ROUNDS in i:
+        msg := body("s", i)
+        if websocket.SendText(server_conn, msg) < 0: atomic_add(wrong, 1 as i64) end
+        mem.Free(msg as void*)
+    end
+end
+
+func client_writes():
+    repeat ROUNDS in i:
+        msg := body("c", i)
+        if websocket.Ping(client_conn, "p") < 0: atomic_add(wrong, 1 as i64) end
+        if websocket.SendText(client_conn, msg) < 0: atomic_add(wrong, 1 as i64) end
+        mem.Free(msg as void*)
+    end
+end
+
+func main:
+    wrong = mem.AllocateZeroed(8 as u64) as i64*
+    websocket.LoadWSSConfig("tests/fixtures/ssl/server.crt", "tests/fixtures/ssl/server.key")
+    server = websocket.Listen(0)
+    sync.Add(accepted, 1 as i64)
+    a := spawn(accept)
+    client_conn = websocket.DialWSSUnverified("127.0.0.1", websocket.Port(server), "/", "", 10000)
+    sync.Wait(accepted)
+    join(a)
+    println "open:", server_conn.open, client_conn.open
+    r := spawn(server_reads)
+    w := spawn(server_writes)
+    c := spawn(client_writes)
+    repeat ROUNDS in i:
+        if not expect(client_conn, "s", i): break end
+    end
+    join(c)
+    join(w)
+    join(r)
+    println "messages:", ROUNDS, "wrong results:", atomic_load(wrong)
+    websocket.Close(client_conn)
+    websocket.Close(server_conn)
+    websocket.CloseServer(server)
+    mem.Free(wrong as void*)
+end

@@ -220,6 +220,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `os.dpapi` (Persian `سیستم عامل.دی پی ای پی آی`): the Windows Data Protection API. `Protect` and `Unprotect` encrypt bytes for the current user or the machine (`Scope.User`, `Scope.Machine`) with an optional extra secret, `ProtectText` and `UnprotectText` do the same for text as base64, and `FreeBlob` wipes and frees the result. It calls `CryptProtectData` and `CryptUnprotectData` through `crypt32.dll` loaded at runtime, so nothing is linked. On other systems `Available` is false and `Protect`, `Unprotect`, `ProtectText` and `UnprotectText` throw an `Unsupported` error before they look at their arguments; `FreeBlob` does nothing harmful.
 - `Vector.FreeAll()` and `HashMap.FreeAll()` (Persian `آزادسازی همه`): free every element and then the container, for containers whose elements are heap pointers the container owns (`str` pieces from `Split`, `Substr`, `Trim`, `Clone` and the like, or `T*` values). `Free()` still releases only the backing arrays (#5507).
 - Site pages, in English and Persian, for `os.desktop.paths`, `os.desktop.recent`, `os.desktop.associations` and `os.desktop.launch`, with examples that run without a desktop.
+- Site pages, in English and Persian, for `os.desktop.accessibility`, `os.desktop.appearance`, `os.desktop.display` and `os.desktop.sysinfo`, with examples that run without a desktop.
 
 ### Changed
 

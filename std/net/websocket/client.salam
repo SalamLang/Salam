@@ -11,17 +11,47 @@
  *
  */
 
-
 package websocket
 
 mut _clients := Vector {} as Vector<ClientSlot>
 
+func _ws_get(id: int): ClientSlot:
+    _ws_lock()
+    s := _clients.Get(id)
+    _ws_unlock()
+    ret s
+end
+
+func _ws_set(id: int, s: ClientSlot):
+    _ws_lock()
+    if _clients.Get(id).round == s.round: _clients.Set(id, s) end
+    _ws_unlock()
+end
+
+func _ws_fetch(c: Client, s &: ClientSlot): bool:
+    _ws_lock()
+    mut ok := c.id >= 0 and c.id < _clients.Len()
+    if ok:
+        s = _clients.Get(c.id)
+        ok = s.round == c.round
+    end
+    _ws_unlock()
+    ret ok
+end
+
+func _ws_count(): int:
+    _ws_lock()
+    n := _clients.Len()
+    _ws_unlock()
+    ret n
+end
+
 func _slot_ok(c: Client): bool:
-    ret c.id >= 0 and c.id < _clients.Len() and _clients.Get(c.id).round == c.round
+    ret c.id >= 0 and c.id < _ws_count() and _ws_get(c.id).round == c.round
 end
 
 func _ws_same(id: int, round: int): bool:
-    ret _clients.Get(id).round == round
+    ret _ws_get(id).round == round
 end
 
 func _free_slot(): int:
@@ -89,32 +119,32 @@ func _ws_split(url: str, host &: str, port &: int, path &: str, secure &: bool):
 end
 
 func _ws_opened(id: int):
-    mut s := _clients.Get(id)
+    mut s := _ws_get(id)
     s.state = 1
     s.waiting = false
     s.code = 0
-    _clients.Set(id, s)
+    _ws_set(id, s)
     s.on_open()
 end
 
 func _ws_message(id: int, m: Message):
-    s := _clients.Get(id)
+    s := _ws_get(id)
     s.on_message(m)
 end
 
 func _ws_failed(id: int, why: str):
-    s := _clients.Get(id)
+    s := _ws_get(id)
     s.on_error(why)
 end
 
 func _ws_closed(id: int, code: int, reason: str):
-    mut s := _clients.Get(id)
+    mut s := _ws_get(id)
     again := s.retry_ms > 0 and not s.by_user
     s.state = again ? 0 : 3
     s.waiting = again
-    _clients.Set(id, s)
+    _ws_set(id, s)
     s.on_close(code, reason)
-    now := _clients.Get(id)
+    now := _ws_get(id)
     if again and now.round == s.round and now.state == 0 and not now.by_user:
         _os_ws_retry(id, now.retry_ms)
     end
@@ -136,6 +166,7 @@ pub func Connect(url: str): Client:
     if not _ws_split(url, host, port, path, secure) or not _os_ws_supported():
         ret Client {}
     end
+    _ws_lock()
     mut id := _free_slot()
     if id < 0:
         id = _clients.Len()
@@ -155,6 +186,7 @@ pub func Connect(url: str): Client:
         secure = secure,
         state = 0
     })
+    _ws_unlock()
     _os_ws_open(id)
     ret Client { id = id, round = round }
 end
@@ -162,10 +194,11 @@ end
 @en "State"
 @fa "وضعیت"
 pub func State(c: Client): ClientState:
-    if not _slot_ok(c):
+    mut s := ClientSlot {}
+    if not _ws_fetch(c, s):
         ret ClientState.Closed
     end
-    ret match _clients.Get(c.id).state:
+    ret match s.state:
         0: ClientState.Connecting end
         1: ClientState.Open end
         2: ClientState.Closing end
@@ -176,47 +209,48 @@ end
 @en "OnOpen"
 @fa "هنگام باز شدن"
 pub func OnOpen(c: Client, hook: func ()):
-    if _slot_ok(c):
-        mut s := _clients.Get(c.id)
+    mut s := ClientSlot {}
+    if _ws_fetch(c, s):
         s.on_open = hook
-        _clients.Set(c.id, s)
+        _ws_set(c.id, s)
     end
 end
 
 @en "OnMessage"
 @fa "هنگام پیام"
 pub func OnMessage(c: Client, hook: func (Message)):
-    if _slot_ok(c):
-        mut s := _clients.Get(c.id)
+    mut s := ClientSlot {}
+    if _ws_fetch(c, s):
         s.on_message = hook
-        _clients.Set(c.id, s)
+        _ws_set(c.id, s)
     end
 end
 
 @en "OnClose"
 @fa "هنگام قطع"
 pub func OnClose(c: Client, hook: func (int, str)):
-    if _slot_ok(c):
-        mut s := _clients.Get(c.id)
+    mut s := ClientSlot {}
+    if _ws_fetch(c, s):
         s.on_close = hook
-        _clients.Set(c.id, s)
+        _ws_set(c.id, s)
     end
 end
 
 @en "OnError"
 @fa "هنگام خطا"
 pub func OnError(c: Client, hook: func (str)):
-    if _slot_ok(c):
-        mut s := _clients.Get(c.id)
+    mut s := ClientSlot {}
+    if _ws_fetch(c, s):
         s.on_error = hook
-        _clients.Set(c.id, s)
+        _ws_set(c.id, s)
     end
 end
 
 @en "Send"
 @fa "فرستادن"
 pub func Send(c: Client, text: str): bool:
-    if not _slot_ok(c) or _clients.Get(c.id).state != 1:
+    mut s := ClientSlot {}
+    if not _ws_fetch(c, s) or s.state != 1:
         ret false
     end
     ret _os_ws_send(c.id, text)
@@ -225,7 +259,8 @@ end
 @en "SendBytes"
 @fa "فرستادن بایت ها"
 pub func SendBytes(c: Client, data: void*, n: int): bool:
-    if not _slot_ok(c) or _clients.Get(c.id).state != 1 or n < 0:
+    mut s := ClientSlot {}
+    if not _ws_fetch(c, s) or s.state != 1 or n < 0:
         ret false
     end
     ret _os_ws_send_bytes(c.id, data, n)
@@ -234,10 +269,10 @@ end
 @en "Disconnect"
 @fa "قطع اتصال"
 pub func Disconnect(c: Client, code: int, reason: str):
-    if not _slot_ok(c):
+    mut s := ClientSlot {}
+    if not _ws_fetch(c, s):
         ret
     end
-    mut s := _clients.Get(c.id)
     if s.by_user or s.state == 3:
         ret
     end
@@ -245,22 +280,22 @@ pub func Disconnect(c: Client, code: int, reason: str):
     if s.waiting:
         s.waiting = false
         s.state = 3
-        _clients.Set(c.id, s)
+        _ws_set(c.id, s)
         ret
     end
     s.code = (code == 1000 or (code >= 3000 and code <= 4999)) ? code : 1000
     s.reason = reason.Len() <= 120 ? reason : reason.Substr(0, 120)
-    _clients.Set(c.id, s)
+    _ws_set(c.id, s)
     _os_ws_close(c.id)
 end
 
 @en "Reconnect"
 @fa "اتصال دوباره"
 pub func Reconnect(c: Client, delay_ms: int):
-    if _slot_ok(c):
-        mut s := _clients.Get(c.id)
+    mut s := ClientSlot {}
+    if _ws_fetch(c, s):
         s.retry_ms = delay_ms > 0 ? delay_ms : 0
-        _clients.Set(c.id, s)
+        _ws_set(c.id, s)
     end
 end
 

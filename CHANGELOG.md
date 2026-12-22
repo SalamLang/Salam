@@ -253,6 +253,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `salam test --leaks` no longer aborts with `free(): double free detected in tcache 2` when the test run printed a leak report: the trimmed text of each report line is now made once and released once per line. A new step in `tools/bash/test-salam-test.sh` runs `salam test --leaks` on a one test file in English and in Persian. Fixes #6408.
 - A Persian layout value written with a zero width non joiner instead of a space, such as `نوع = «ناحیه‌متن»` which `salam translate fa` writes, is read as the listed spelling `ناحیه متن`, so a textarea input is multiline again. Fixes #6373.
 - `net.http`: macOS has an event loop on kqueue, the same one Linux has on epoll, so a client that sends a head or body slowly no longer holds a worker there. It is off unless `SALAM_HTTP_EVENTS=1` is set, because it has only been cross compiled so far, not run on a Mac. Windows still serves one thread per connection (#6115).
 - The playground Share button now puts the link in the address bar as well as on the clipboard, and drops it again when you edit the code. Longer programs are shared compressed (`#z=`, a small LZ coding of the text, about 60% shorter for repetitive code); older `#code=` links still open. Part of #1257.

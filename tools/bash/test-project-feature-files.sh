@@ -74,3 +74,16 @@ run routes
 echo "== a path outside the project"
 printf '[features]\n"%s" = []\n[feature_files]\n"%s" = ["../x"]\n' "$feat" "$feat" >salam.toml
 run routes
+
+echo "== an include of a file that is off"
+printf '[features]\n"%s" = []\n[feature_files]\n"%s" = ["util.salam"]\n' "$feat" "$feat" >salam.toml
+if [ "$lang" = fa ]; then
+    printf '%s\nهمگانی تابع کمک(): رشته:\n    برگشت "ک"\nپایان\n' "$hdr" >util.salam
+    printf '%s\nفراخوانی ابزار "util.salam"\nتابع ریشه:\n    سرچاپ ابزار.کمک()\nپایان\n' "$hdr" >main.salam
+else
+    printf 'pub func Help(): str:\n    ret "h"\nend\n' >util.salam
+    printf 'include util "util.salam"\nfunc main:\n    println util.Help()\nend\n' >main.salam
+fi
+run check main.salam | grep -E "^(error|خطا)\\[.*(E008|۰۰۸)"
+echo "== the same include with the feature on"
+run check main.salam --features="$feat"

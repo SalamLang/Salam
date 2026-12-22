@@ -348,9 +348,12 @@ func api_is_page(t: str): bool:
     ret lp.IdentEqual(api_short(api_head(t)), "Page") or lp.IdentEqual(api_short(api_head(t)), "برگه")
 end
 
-func api_own_free(p &: LoApiProj, output: str): str:
+func api_own_free(p &: LoApiProj, output: str, raises: bool): str:
     if api_is_page(output) and str.IndexOf(api_head(output), ".") > 0:
         ret "r.items.Free()"
+    end
+    if api_is_vector(output) and not raises and api_owned_elems(api_arg(output)):
+        ret "r.FreeAll()"
     end
     if api_is_vector(output):
         ret "r.Free()"
@@ -362,13 +365,27 @@ func api_own_free(p &: LoApiProj, output: str): str:
     ret api_free_lists(p, "r.", p.st_lists.Get(st))
 end
 
+func api_owned_elems(t: str): bool:
+    ret str.Equals(t, "str") or str.Equals(t, "رشته")
+end
+
 func api_free_lists(p &: LoApiProj, path: str, names: Vector<str>): str:
-    mut text := ""
+    mut refs := Vector {} as Vector<str>
     repeat names.Len() in i:
-        ref := path + api_field_ref(p, names.Get(i))
+        refs.Push(path + api_field_ref(p, names.Get(i)))
+    end
+    text := api_free_refs(refs)
+    refs.Free()
+    ret text
+end
+
+func api_free_refs(refs: Vector<str>): str:
+    mut text := ""
+    repeat refs.Len() in i:
+        ref := refs.Get(i)
         mut same := ""
-        repeat names.Len() - i - 1 in k:
-            other := path + api_field_ref(p, names.Get(i + 1 + k))
+        repeat refs.Len() - i - 1 in k:
+            other := refs.Get(i + 1 + k)
             if same.Len() > 0:
                 same += " or "
             end
@@ -407,11 +424,14 @@ func api_own_nested(p &: LoApiProj, output: str): str:
     if st < 0 or str.Contains(output, "<"):
         ret ""
     end
-    ret api_own_inner(p, st, "r.", 1)
+    mut refs := Vector {} as Vector<str>
+    api_own_inner(p, st, "r.", 1, refs)
+    text := api_free_refs(refs)
+    refs.Free()
+    ret text
 end
 
-func api_own_inner(p &: LoApiProj, st: int, path: str, depth: int): str:
-    mut text := ""
+func api_own_inner(p &: LoApiProj, st: int, path: str, depth: int, refs &: Vector<str>):
     repeat p.st_fields.Get(st).Len() in i:
         fty := p.st_ftypes.Get(st).Get(i)
         if not api_listed(p.st_pubs.Get(st), p.st_fields.Get(st).Get(i)):
@@ -422,18 +442,13 @@ func api_own_inner(p &: LoApiProj, st: int, path: str, depth: int): str:
             continue
         end
         sub := path + api_field_ref(p, p.st_fields.Get(st).Get(i)) + "."
-        freed := api_free_lists(p, sub, p.st_lists.Get(inner))
-        if freed.Len() > 0:
-            text += (text.Len() > 0 ? "\n" : "") + freed
+        each name in p.st_lists.Get(inner):
+            refs.Push(sub + api_field_ref(p, name))
         end
         if depth < API_OWN_DEPTH:
-            deeper := api_own_inner(p, inner, sub, depth + 1)
-            if deeper.Len() > 0:
-                text += (text.Len() > 0 ? "\n" : "") + deeper
-            end
+            api_own_inner(p, inner, sub, depth + 1, refs)
         end
     end
-    ret text
 end
 
 func api_q(s: str): str:
@@ -2057,7 +2072,11 @@ func api_wrapper(p &: LoApiProj, c: LoApiCall, i: int): str:
         sender := api_is_file(c.output) ? "api.SendFile" : "api.Send"
         text += inner + "r := " + fname + "(req)\n"
         text += inner + "if not api.IsRaw(req):\n" + inner + "    " + sender + "(req, r)\n" + inner + "end\n"
-        text += api_own_block(inner, "__api_own", api_own_free(p, c.output))
+        mut own_flag := "__api_own"
+        if api_is_vector(c.output) and not c.throws and api_owned_elems(api_arg(c.output)):
+            own_flag = "__api_own_all"
+        end
+        text += api_own_block(inner, own_flag, api_own_free(p, c.output, c.throws))
         text += api_own_block(inner, "__api_own_in", api_own_nested(p, c.output))
     else:
         text += inner + fname + "(req)\n"

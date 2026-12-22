@@ -307,7 +307,7 @@ EOF_AMSGS
         done
         case "$name" in
         api | apirpc)
-            for need in Dockerfile compose.yaml .dockerignore; do
+            for need in Dockerfile compose.yaml .dockerignore fly.toml deploy/api.service; do
                 if [ ! -f "$proj/$need" ]; then
                     echo "FAIL $label (init wrote no $need)"
                     rm -rf "$jobdir"
@@ -1425,6 +1425,7 @@ if want ssr && command -v curl >/dev/null 2>&1; then
         add_job script "ssr/$lang/split-names" "tools/bash/test-page-split-names.sh" "$lang" "tests/$lang/ssr/split_names.out"
         add_job script "ssr/$lang/spa-assets" "tools/bash/test-spa-assets.sh" "$lang" "tests/$lang/ssr/spa_assets.out"
         add_job script "ssr/$lang/js-cache" "tools/bash/test-js-cache.sh" "$lang" "tests/$lang/ssr/js_cache.out"
+        add_job script "ssr/$lang/relative-compiler" "tools/bash/test-ssr-relative-compiler.sh" "$lang" "tests/$lang/ssr/relative_compiler.out"
         add_job script "ssr/$lang/build-overlap" "tools/bash/test-ssr-build-overlap.sh" "$lang" "tests/$lang/ssr/build_overlap.out"
         if command -v python3 >/dev/null 2>&1; then
             add_job script "ssr/$lang/serve-render-relative" "tools/bash/test-serve-render-relative.sh" "$lang" "tests/$lang/ssr/serve_render_relative.out"

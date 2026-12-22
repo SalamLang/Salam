@@ -49,6 +49,49 @@ function bodies, the ownership summaries and LLVM IR text generation. A cache
 has to skip those to matter. A hello world build is about 1.1 billion
 instructions of almost nothing but library code, and #4460 did not change it.
 
+### Server rebuild under `salam serve --render`
+
+Measured on `tests/en/ssr/site` with callgrind (21.9 billion instructions), the
+server build (`build --ssr-server`, development, unit cache warm: 41 of 42
+modules cached) of a rebuild after a page edit. Wall time was 4.8, 6.1 and 4.8 s
+and user CPU 3.9, 4.6 and 4.2 s on a machine with a load average of 10. The
+compiler's own time report puts 2.3 s in semantic analysis, 1.0 s in code
+generation and 0.7 s elsewhere.
+
+| Part                                                  | Share of instructions |
+| ----------------------------------------------------- | --------------------- |
+| lexing and parsing about 60 std packages              | 18%                   |
+| semantic analysis of function bodies                  | 18%                   |
+| ownership summaries, rewrites and automatic frees     | 10%                   |
+| LLVM IR text for every reached function (12.8 MB)     | 14%                   |
+| SHA-256 of that IR to name the package objects        | 4.5%                  |
+| native code generation of the one module that changed | 5.5%                  |
+| layout expansion and server page preparation          | 11%                   |
+| the rest, spread over string and hash lookups         | about 20%             |
+
+What this says about the cheap caches:
+
+- Skipping the ownership and range diagnostics for std is already done:
+  `s.lints` is false for std sources (`IsStdSource`), so those passes only run
+  on the program. The remaining range and ownership checks measured here are
+  the program's own code.
+- Package objects are already reused (stages 2 and 3). A page edit changes the
+  program's module (the page text is compiled into the server), so one module is
+  rebuilt and the other 41 are not; what is left is the work that produces the
+  text those objects are keyed on.
+- A parse cache could save at most the 18% for lexing and parsing, minus the
+  cost of rebuilding the tree. The syntax tree is one arena shared by all
+  packages with global node ids, so a stored package needs its ids relocated
+  and its side tables (aliases, rules, extensions) stored too. That is a large
+  format for a gain below 0.5 s of a 4 s build.
+- No function is expensive on its own: the largest single one is `strcmp` at
+  4.5% (about 43 million string compares). Every remaining step feeds code
+  generation, so a sound skip needs stage 4 or stage 5, not a cache in front
+  of them.
+
+Saving more than about 10% needs the analysis and IR text of an unchanged
+package to be reused, which is the key and interface work of stages 4 and 5.
+
 ### Skipping unused std bodies
 
 `check`, the JavaScript backend and page sources already analyse a std function

@@ -1,0 +1,172 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package pdf
+
+import str
+import mem
+import fs
+import compress
+import image
+
+func _jpeg_info(p: u8*, n: int, w &: int, h &: int, comps &: int): bool:
+    if n < 4 or p[0] != 0xFF or p[1] != 0xD8:
+        ret false
+    end
+    mut i := 2
+    until i + 9 < n:
+        if p[i] != 0xFF:
+            i++
+            continue
+        end
+        m := p[i + 1] as int
+        if m == 0xFF:
+            i++
+            continue
+        end
+        if m == 0xD8 or m == 0x01 or (m >= 0xD0 and m <= 0xD7):
+            i += 2
+            continue
+        end
+        seglen := ((p[i + 2] as int) << 8) | (p[i + 3] as int)
+        if m >= 0xC0 and m <= 0xCF and m != 0xC4 and m != 0xC8 and m != 0xCC:
+            if m != 0xC0 and m != 0xC1 and m != 0xC2:
+                ret false
+            end
+            if (p[i + 4] as int) != 8:
+                ret false
+            end
+            h = ((p[i + 5] as int) << 8) | (p[i + 6] as int)
+            w = ((p[i + 7] as int) << 8) | (p[i + 8] as int)
+            comps = p[i + 9] as int
+            ret w > 0 and h > 0 and (comps == 1 or comps == 3)
+        end
+        i += 2 + seglen
+    end
+    ret false
+end
+
+func _write_image(out &: compress.ByteBuf, offsets &: Vector<int>, im: ImageRes, id: int):
+    mut cs := "/DeviceRGB"
+    if im.comps == 1:
+        cs = "/DeviceGray"
+    end
+    mut dict := "/Type /XObject /Subtype /Image /Width " + str.FromInt(
+        im.width as i64
+    ) + " /Height " + str.FromInt(
+        im.height as i64
+    ) + " /ColorSpace " + cs + " /BitsPerComponent 8"
+    if im.jpeg:
+        dict += " /Filter /DCTDecode"
+    else:
+        dict += " /Filter /FlateDecode"
+    end
+    if im.has_mask:
+        dict += " /SMask " + str.FromInt((id + 1) as i64) + " 0 R"
+    end
+    _stream_obj(out, offsets, id, dict, im.data, false)
+    if im.has_mask:
+        mdict := "/Type /XObject /Subtype /Image /Width " + str.FromInt(
+            im.width as i64
+        ) + " /Height " + str.FromInt(
+            im.height as i64
+        ) + " /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode"
+        _stream_obj(out, offsets, id + 1, mdict, im.mask, false)
+    end
+end
+
+@en "AddImageBytes"
+@fa "افزودن تصویر بایتی"
+pub func AddImageBytes(doc &: Document, p: void*, n: int): int:
+    mut jw := 0
+    mut jh := 0
+    mut jc := 0
+    if _jpeg_info(p as u8*, n, jw, jh, jc):
+        mut r := ImageRes {}
+        r.width = jw
+        r.height = jh
+        r.jpeg = true
+        r.comps = jc
+        r.data = compress.NewByteBuf()
+        compress.BufPushBytes(r.data, p, n)
+        doc.images.Push(r)
+        ret doc.images.Len() - 1
+    end
+    mut ok := false
+    mut img := image.Decode(p, n, ok)
+    if not ok:
+        doc.error = "cannot read the image"
+        ret -1
+    end
+    id := AddImage(doc, img)
+    image.Free(img)
+    ret id
+end
+
+@en "AddImage"
+@fa "افزودن تصویر"
+pub func AddImage(doc &: Document, img: image.Image): int:
+    if img.pixels == null or img.width <= 0 or img.height <= 0:
+        doc.error = "empty image"
+        ret -1
+    end
+    count := img.width * img.height
+    px := img.pixels as u8*
+    mut rgb := compress.NewByteBufCap(count * 3)
+    mut alpha := compress.NewByteBufCap(count)
+    mut has_alpha := false
+    repeat count in i:
+        compress.BufPush(rgb, px[i * 4] as int)
+        compress.BufPush(rgb, px[i * 4 + 1] as int)
+        compress.BufPush(rgb, px[i * 4 + 2] as int)
+        a := px[i * 4 + 3] as int
+        compress.BufPush(alpha, a)
+        if a != 255:
+            has_alpha = true
+        end
+    end
+    mut r := ImageRes {}
+    r.width = img.width
+    r.height = img.height
+    r.comps = 3
+    r.data = _zlib(rgb.data, rgb.len)
+    compress.BufFree(rgb)
+    if has_alpha:
+        r.has_mask = true
+        r.mask = _zlib(alpha.data, alpha.len)
+    end
+    compress.BufFree(alpha)
+    doc.images.Push(r)
+    ret doc.images.Len() - 1
+end
+
+@en "AddImageFile"
+@fa "افزودن پرونده تصویر"
+pub func AddImageFile(doc &: Document, path: str): int:
+    data := fs.ReadAllBytes(path)
+    n := data.Len()
+    if n < 8:
+        doc.error = "cannot read the image " + path
+        data.Free()
+        ret -1
+    end
+    buf := mem.Allocate(n as u64)
+    bp := buf as u8*
+    repeat n in i:
+        bp[i] = data.Get(i)
+    end
+    data.Free()
+    id := AddImageBytes(doc, buf, n)
+    mem.Free(buf)
+    ret id
+end

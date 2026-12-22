@@ -1,0 +1,178 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package speech
+
+if not defined(SALAM_JS) and not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS):
+    import mem
+    import os
+    import os.process
+    import str
+
+    func _program(name: str): str:
+        sep := SALAM_OS_WINDOWS ? ";" : ":"
+        tail := SALAM_OS_WINDOWS ? ".exe" : ""
+        each folder in os.Env("PATH").Split(sep):
+            path := folder + "/" + name + tail
+            if folder.Len() > 0 and os.Exists(path):
+                ret path
+            end
+        end
+        ret ""
+    end
+
+    func _engine_path(): str:
+        mut found := _program("espeak-ng")
+        if found.Len() == 0:
+            found = _program("espeak")
+        end
+        if found.Len() == 0:
+            found = _program("piper")
+        end
+        ret found
+    end
+
+    func _is_piper(path: str): bool:
+        ret path.EndsWith("piper") or path.EndsWith("piper.exe")
+    end
+
+    func _tag_stem(language: str): str:
+        tag := _tag(language)
+        n := _stem(tag)
+        out := tag.Substr(0, n)
+        mem.Free(tag as void*)
+        ret out
+    end
+
+    func _os_synth_engine(): str:
+        path := _engine_path()
+        if path.Len() == 0:
+            ret ""
+        end
+        if _is_piper(path):
+            ret "piper"
+        end
+        ret path.EndsWith("espeak") or path.EndsWith("espeak.exe") ? "espeak" : "espeak-ng"
+    end
+
+    func _models(): Vector<Voice>:
+        mut out := Vector {} as Vector<Voice>
+        folder := os.Env("PIPER_VOICES")
+        if folder.Len() == 0:
+            ret out
+        end
+        each name in os.ListDir(folder):
+            if name.EndsWith(".onnx"):
+                id := name.Substr(0, name.Len() - 5)
+                at := id.Find("-")
+                lang := at > 0 ? id.Substr(0, at) : id.Copy()
+                out.Push(Voice { id = folder + "/" + name, name = id, language = str.Replace(lang, "_", "-") })
+            end
+        end
+        ret out
+    end
+
+    func _os_synth_voices(): Vector<Voice>:
+        mut out := Vector {} as Vector<Voice>
+        path := _engine_path()
+        if path.Len() == 0:
+            ret out
+        end
+        if _is_piper(path):
+            ret _models()
+        end
+        mut args := Vector {} as Vector<str>
+        args.Push("--voices")
+        r := process.RunTimeout(path, args, "", 8000)
+        args.Free()
+        if r.started and r.status.Success():
+            mut first := true
+            each line in r.stdout.Split("\n"):
+                f := str.Fields(line)
+                if first:
+                    first = false
+                else f.Len() >= 5:
+                    out.Push(Voice { id = f.Get(4), name = f.Get(3), language = f.Get(1) })
+                end
+            end
+        end
+        r.Free()
+        ret out
+    end
+
+    func _os_synth(text: str, o: Options, path: str): bool:
+        engine := _engine_path()
+        if engine.Len() == 0:
+            ret false
+        end
+        _gone := os.Remove(path)
+        mut args := Vector {} as Vector<str>
+        mut feed := ""
+        if _is_piper(engine):
+            mut model := o.voice.Len() > 0 ? o.voice : os.Env("PIPER_MODEL")
+            if model.Len() == 0:
+                each m in _models():
+                    if model.Len() == 0 and MatchesLanguage(m.language, o.language):
+                        model = m.id
+                    end
+                end
+            end
+            if model.Len() == 0:
+                args.Free()
+                ret false
+            end
+            args.Push("--model")
+            args.Push(model)
+            args.Push("--output_file")
+            args.Push(path)
+            args.Push("--length_scale")
+            args.Push(str.FromFloat(1.0 / o.rate))
+            feed = text
+        else:
+            voice := o.voice.Len() > 0 ? o.voice : _tag_stem(o.language)
+            if voice.Len() > 0:
+                args.Push("-v")
+                args.Push(voice)
+            end
+            args.Push("-s")
+            args.Push(str.FromInt((175.0 * o.rate) as int))
+            args.Push("-p")
+            args.Push(str.FromInt((50.0 * o.pitch) as int))
+            args.Push("-a")
+            args.Push(str.FromInt((100.0 * o.volume) as int))
+            args.Push("-w")
+            args.Push(path)
+            args.Push("--")
+            args.Push(text)
+        end
+        r := process.RunTimeout(engine, args, feed, 120000)
+        args.Free()
+        ok := r.started and r.status.Success() and os.Exists(path)
+        r.Free()
+        ret ok
+    end
+end
+
+if defined(SALAM_JS) or SALAM_OS_ANDROID or defined(SALAM_OS_IOS):
+    func _os_synth_engine(): str:
+        ret ""
+    end
+
+    func _os_synth_voices(): Vector<Voice>:
+        ret Vector {} as Vector<Voice>
+    end
+
+    func _os_synth(_text: str, _o: Options, _path: str): bool:
+        ret false
+    end
+end

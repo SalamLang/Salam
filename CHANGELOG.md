@@ -296,6 +296,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- With the C backend (also used by `--asan`), changing a field reached through a pointer returned by a call, such as `list.Ref(i).values.Push(1)`, `.Put`, `.Pop`, `.Clear` or a mutating method, changed a temporary copy and was silently lost (#6521).
 - Opening SQLite or MySQL databases from several threads no longer mixes up their error messages: the reason an open failed is now kept in the returned `Database`, not in one shared variable. The `db` list of result kinds that are freed on release has a lock.
 - Threads that used `web` colors and styles, `net.api`, `net.metrics`, `net.http2` header decoding or `net.tunnel` geo lookups for the first time together could crash or read a half built table. The `web` color table was marked ready before it was filled, and the generated style list and the geo cache had no lock.
 - GraphQL queries and `rpc` calls can run on several threads at once, for example in an HTTP server. The call slots that resolvers and method handlers work on were a shared table without a lock, so a handler could read the arguments of another request, write its result into it, or crash.

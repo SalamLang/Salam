@@ -519552,6 +519552,1408 @@ end
 pub func ErrorText(): str:
 ret _error
 end
+package ipp
+import mem
+import str
+import compress
+import net.http
+@en "Client"
+@fa "کارخواه"
+pub struct Client:
+@en "uri"
+@fa "نشانی"
+pub uri: str = ""
+@en "user"
+@fa "کاربر"
+pub user: str = ""
+@en "headers"
+@fa "سرصفحه ها"
+pub headers: str = ""
+@en "idle_ms"
+@fa "مهلت بیکاری"
+pub idle_ms: int = 60000
+@en "timeout_ms"
+@fa "مهلت کل"
+pub timeout_ms: int = 0
+sent: int = 0
+func _finish(message &: Message, data: void*, length: int): Message throw:
+defer Free(message)
+ret try this.Send(message, data, length)
+end
+@en "Prepare"
+@fa "آماده سازی"
+pub func Prepare(op: Operation, job_id: int = 0): Message:
+this.sent++
+mut m := Request(op, this.sent)
+m.Add("printer-uri", Uri(this.uri))
+if job_id > 0:
+m.Add("job-id", Integer(job_id))
+end
+if this.user.Len() > 0:
+m.Add("requesting-user-name", Name(this.user))
+end
+ret m
+end
+@en "Send"
+@fa "فرستادن"
+pub func Send(message: Message, data: void* = null, length: int = 0): Message throw:
+target := try _http_url(this.uri)
+defer mem.Free(target as void*)
+mut body := try Encode(message)
+defer compress.BufFree(body)
+if length > 0:
+compress.BufPushBytes(body, data, length)
+end
+mut web := http.NewClient()
+defer web.Free()
+web.options.body_len = body.len
+web.options.idle_ms = this.idle_ms
+web.options.timeout_ms = this.timeout_ms
+block := "Content-Type: application/ipp\r\n" + this.headers
+defer mem.Free(block as void*)
+mut res := web.RequestBytes("POST", target, block, body.data as str)
+defer _drop_response(res)
+if res.err.Len() > 0:
+throw _fail(ErrorKind.Io, str.Clone(res.err)).OwnMessage()
+end
+if res.status == 401 or res.status == 403:
+throw _fail(ErrorKind.PermissionDenied, "the printer refused access")
+end
+if res.status != 200:
+throw _fail(ErrorKind.Io, "HTTP status " + res.status).OwnMessage()
+end
+ret try Decode(res.body.data, res.body.len)
+end
+@en "Attributes"
+@fa "ویژگی های چاپگر"
+pub func Attributes(requested: str = ""): Message throw:
+mut m := this.Prepare(Operation.GetPrinterAttributes)
+_add_keywords(m, "requested-attributes", requested)
+ret try this._finish(m, null, 0)
+end
+@en "Validate"
+@fa "بررسی"
+pub func Validate(format: str = "", name: str = ""): Message throw:
+mut m := this.Prepare(Operation.ValidateJob)
+_add_document(m, format, name)
+ret try this._finish(m, null, 0)
+end
+@en "Print"
+@fa "چاپیدن"
+pub func Print(
+data: void*, length: int, format: str = "application/octet-stream", name: str = ""
+): Message throw:
+mut m := this.Prepare(Operation.PrintJob)
+_add_document(m, format, name)
+ret try this._finish(m, data, length)
+end
+@en "Jobs"
+@fa "کارها"
+pub func Jobs(
+which: str = "not-completed",
+requested: str = "job-id,job-name,job-state,job-originating-user-name"
+): Message throw:
+mut m := this.Prepare(Operation.GetJobs)
+if which.Len() > 0:
+m.Add("which-jobs", Keyword(which))
+end
+_add_keywords(m, "requested-attributes", requested)
+ret try this._finish(m, null, 0)
+end
+@en "Job"
+@fa "کار"
+pub func Job(id: int, requested: str = ""): Message throw:
+mut m := this.Prepare(Operation.GetJobAttributes, id)
+_add_keywords(m, "requested-attributes", requested)
+ret try this._finish(m, null, 0)
+end
+@en "Cancel"
+@fa "لغو"
+pub func Cancel(id: int): Message throw:
+mut m := this.Prepare(Operation.CancelJob, id)
+ret try this._finish(m, null, 0)
+end
+end
+func _fail(kind: ErrorKind, why: str): Error:
+ret Error.New(kind, why).Wrap("ipp")
+end
+func _http_url(uri: str): str throw:
+mut scheme := "http://"
+mut at := 0
+mut add_port := false
+if str.StartsWith(uri, "ipp://"):
+at = 6
+add_port = true
+else str.StartsWith(uri, "ipps://"):
+scheme = "https://"
+at = 7
+add_port = true
+else str.StartsWith(uri, "http://"):
+at = 7
+else str.StartsWith(uri, "https://"):
+scheme = "https://"
+at = 8
+else:
+throw _fail(ErrorKind.InvalidArgument, "the address must start with ipp:// or ipps://")
+end
+mut stop := str.IndexFrom(uri, "/", at)
+if stop < 0:
+stop = uri.Len()
+end
+if stop == at:
+throw _fail(ErrorKind.InvalidArgument, "the address has no host")
+end
+mut colon := false
+mut i := stop - 1
+until i >= at:
+c := uri[i]
+if c == ':':
+colon = true
+break
+end
+if c == ']' or c == '@':
+break
+end
+i--
+end
+mut b := str.NewBuilder()
+defer str.BufFree(b)
+str.BufAppend(b, scheme)
+authority := uri.Substr(at, stop - at)
+str.BufAppend(b, authority)
+mem.Free(authority as void*)
+if add_port and not colon:
+str.BufAppend(b, ":631")
+end
+if stop == uri.Len():
+str.BufAppend(b, "/")
+else:
+path := uri.Substr(stop, uri.Len() - stop)
+str.BufAppend(b, path)
+mem.Free(path as void*)
+end
+ret str.BufStr(b)
+end
+func _add_keywords(message &: Message, name: str, list: str):
+if list.Len() == 0:
+ret
+end
+parts := str.Split(list, ",")
+each part in parts:
+message.Add(name, Keyword(part))
+end
+each part in parts:
+mem.Free(part as void*)
+end
+parts.Free()
+end
+func _add_document(message &: Message, format: str, name: str):
+if name.Len() > 0:
+message.Add("job-name", Name(name))
+end
+if format.Len() > 0:
+message.Add("document-format", MimeType(format))
+end
+end
+func _drop_response(res &: http.BytesResponse):
+if res.head.Len() > 0:
+mem.Free(res.head as void*)
+end
+compress.BufFree(res.body)
+http.FreeResponseText(res)
+end
+@en "ipp"
+@fa "آی‌پی‌پی"
+package ipp
+import mem
+import str
+import compress
+@en "GroupTag"
+@fa "برچسب گروه"
+pub enum GroupTag:
+@en "Operation"
+@fa "عملیات"
+Operation = 0x0001, @en "Job"
+@fa "کار"
+Job = 0x0002, @en "Printer"
+@fa "چاپگر"
+Printer = 0x0004, @en "Unsupported"
+@fa "پشتیبانی نشده"
+Unsupported = 0x0005, @en "Subscription"
+@fa "اشتراک"
+Subscription = 0x0006, @en "EventNotification"
+@fa "اعلان رویداد"
+EventNotification = 0x0007, @en "Document"
+@fa "سند"
+Document = 0x0009
+end
+@en "ValueTag"
+@fa "برچسب مقدار"
+pub enum ValueTag:
+@en "Unsupported"
+@fa "پشتیبانی نشده"
+Unsupported = 0x0010, @en "Unknown"
+@fa "ناشناخته"
+Unknown = 0x0012, @en "NoValue"
+@fa "بی مقدار"
+NoValue = 0x0013, @en "Integer"
+@fa "صحیح"
+Integer = 0x0021, @en "Boolean"
+@fa "منطقی"
+Boolean = 0x0022, @en "Enum"
+@fa "شمارشی"
+Enum = 0x0023, @en "OctetString"
+@fa "رشته بایتی"
+OctetString = 0x0030, @en "DateTime"
+@fa "تاریخ زمان"
+DateTime = 0x0031, @en "Resolution"
+@fa "وضوح"
+Resolution = 0x0032, @en "Range"
+@fa "بازه"
+Range = 0x0033, @en "Collection"
+@fa "مجموعه"
+Collection = 0x0034, @en "TextWithLanguage"
+@fa "متن زبان دار"
+TextWithLanguage = 0x0035, @en "NameWithLanguage"
+@fa "نام زبان دار"
+NameWithLanguage = 0x0036, @en "Text"
+@fa "متن"
+Text = 0x0041, @en "Name"
+@fa "نام"
+Name = 0x0042, @en "Keyword"
+@fa "کلیدواژه"
+Keyword = 0x0044, @en "Uri"
+@fa "نشانی"
+Uri = 0x0045, @en "UriScheme"
+@fa "طرح نشانی"
+UriScheme = 0x0046, @en "Charset"
+@fa "مجموعه نویسه"
+Charset = 0x0047, @en "Language"
+@fa "زبان"
+Language = 0x0048, @en "MimeType"
+@fa "نوع رسانه"
+MimeType = 0x0049, @en "Extension"
+@fa "افزونه"
+Extension = 0x007F
+end
+@en "Operation"
+@fa "کنش"
+pub enum Operation:
+@en "PrintJob"
+@fa "کار چاپی"
+PrintJob = 0x0002, @en "PrintUri"
+@fa "نشانی چاپی"
+PrintUri = 0x0003, @en "ValidateJob"
+@fa "بررسی کار"
+ValidateJob = 0x0004, @en "CreateJob"
+@fa "ساخت کار"
+CreateJob = 0x0005, @en "SendDocument"
+@fa "فرستادن سند"
+SendDocument = 0x0006, @en "SendUri"
+@fa "فرستادن نشانی"
+SendUri = 0x0007, @en "CancelJob"
+@fa "لغو کار"
+CancelJob = 0x0008, @en "GetJobAttributes"
+@fa "دریافت ویژگی های کار"
+GetJobAttributes = 0x0009, @en "GetJobs"
+@fa "دریافت کارها"
+GetJobs = 0x000A, @en "GetPrinterAttributes"
+@fa "دریافت ویژگی های چاپگر"
+GetPrinterAttributes = 0x000B, @en "HoldJob"
+@fa "نگه داشتن کار"
+HoldJob = 0x000C, @en "ReleaseJob"
+@fa "رها کردن کار"
+ReleaseJob = 0x000D, @en "RestartJob"
+@fa "ازسرگیری کار"
+RestartJob = 0x000E, @en "PausePrinter"
+@fa "مکث چاپگر"
+PausePrinter = 0x0010, @en "ResumePrinter"
+@fa "ادامه چاپگر"
+ResumePrinter = 0x0011, @en "PurgeJobs"
+@fa "پاک کردن کارها"
+PurgeJobs = 0x0012, @en "CancelJobs"
+@fa "لغو کارها"
+CancelJobs = 0x0038, @en "CancelMyJobs"
+@fa "لغو کارهای من"
+CancelMyJobs = 0x0039, @en "CloseJob"
+@fa "بستن کار"
+CloseJob = 0x003B, @en "IdentifyPrinter"
+@fa "شناسایی چاپگر"
+IdentifyPrinter = 0x003C, @en "CupsGetDefault"
+@fa "پیش فرض کاپس"
+CupsGetDefault = 0x4001, @en "CupsGetPrinters"
+@fa "چاپگرهای کاپس"
+CupsGetPrinters = 0x4002
+end
+@en "Status"
+@fa "وضعیت"
+pub enum Status:
+@en "Ok"
+@fa "موفق"
+Ok = 0x0000, @en "OkSubstituted"
+@fa "موفق با جایگزینی"
+OkSubstituted = 0x0001, @en "OkConflicting"
+@fa "موفق با ناسازگاری"
+OkConflicting = 0x0002, @en "BadRequest"
+@fa "درخواست بد"
+BadRequest = 0x0400, @en "Forbidden"
+@fa "ممنوع"
+Forbidden = 0x0401, @en "NotAuthenticated"
+@fa "بدون احراز هویت"
+NotAuthenticated = 0x0402, @en "NotAuthorized"
+@fa "بدون مجوز"
+NotAuthorized = 0x0403, @en "NotPossible"
+@fa "ناممکن"
+NotPossible = 0x0404, @en "Timeout"
+@fa "اتمام زمان"
+Timeout = 0x0405, @en "NotFound"
+@fa "یافت نشد"
+NotFound = 0x0406, @en "Gone"
+@fa "دیگر نیست"
+Gone = 0x0407, @en "TooLarge"
+@fa "بیش از حد بزرگ"
+TooLarge = 0x0408, @en "ValueTooLong"
+@fa "مقدار بیش از حد بلند"
+ValueTooLong = 0x0409, @en "FormatNotSupported"
+@fa "قالب پشتیبانی نشده"
+FormatNotSupported = 0x040A, @en "AttributesNotSupported"
+@fa "ویژگی پشتیبانی نشده"
+AttributesNotSupported = 0x040B, @en "UriSchemeNotSupported"
+@fa "طرح نشانی پشتیبانی نشده"
+UriSchemeNotSupported = 0x040C, @en "CharsetNotSupported"
+@fa "مجموعه نویسه پشتیبانی نشده"
+CharsetNotSupported = 0x040D, @en "ConflictingAttributes"
+@fa "ویژگی های ناسازگار"
+ConflictingAttributes = 0x040E, @en "CompressionNotSupported"
+@fa "فشرده سازی پشتیبانی نشده"
+CompressionNotSupported = 0x040F, @en "CompressionError"
+@fa "خطای فشرده سازی"
+CompressionError = 0x0410, @en "FormatError"
+@fa "خطای قالب سند"
+FormatError = 0x0411, @en "AccessError"
+@fa "خطای دسترسی سند"
+AccessError = 0x0412, @en "InternalError"
+@fa "خطای داخلی"
+InternalError = 0x0500, @en "OperationNotSupported"
+@fa "کنش پشتیبانی نشده"
+OperationNotSupported = 0x0501, @en "ServiceUnavailable"
+@fa "خدمت ناموجود"
+ServiceUnavailable = 0x0502, @en "VersionNotSupported"
+@fa "نسخه پشتیبانی نشده"
+VersionNotSupported = 0x0503, @en "DeviceError"
+@fa "خطای دستگاه"
+DeviceError = 0x0504, @en "TemporaryError"
+@fa "خطای گذرا"
+TemporaryError = 0x0505, @en "NotAcceptingJobs"
+@fa "کار نمی پذیرد"
+NotAcceptingJobs = 0x0506, @en "Busy"
+@fa "مشغول"
+Busy = 0x0507, @en "JobCanceled"
+@fa "کار لغو شد"
+JobCanceled = 0x0508, @en "MultipleDocumentsNotSupported"
+@fa "چند سند پشتیبانی نشده"
+MultipleDocumentsNotSupported = 0x0509
+end
+@en "JobState"
+@fa "وضعیت کار"
+pub enum JobState:
+@en "Pending"
+@fa "منتظر"
+Pending = 0x0003, @en "Held"
+@fa "نگه داشته"
+Held = 0x0004, @en "Processing"
+@fa "درحال انجام"
+Processing = 0x0005, @en "Stopped"
+@fa "متوقف"
+Stopped = 0x0006, @en "Canceled"
+@fa "لغو شده"
+Canceled = 0x0007, @en "Aborted"
+@fa "ناتمام"
+Aborted = 0x0008, @en "Completed"
+@fa "انجام شده"
+Completed = 0x0009
+end
+@en "PrinterState"
+@fa "وضعیت چاپگر"
+pub enum PrinterState:
+@en "Idle"
+@fa "بیکار"
+Idle = 0x0003, @en "Processing"
+@fa "درحال کار"
+Processing = 0x0004, @en "Stopped"
+@fa "متوقف"
+Stopped = 0x0005
+end
+@en "Units"
+@fa "واحد وضوح"
+pub enum Units:
+@en "PerInch"
+@fa "نقطه اینچی"
+PerInch = 0x0003, @en "PerCentimeter"
+@fa "نقطه سانتی متری"
+PerCentimeter = 0x0004
+end
+@en "Date"
+@fa "تاریخ"
+pub struct Date:
+@en "year"
+@fa "سال"
+pub year: int = 0
+@en "month"
+@fa "ماه"
+pub month: int = 1
+@en "day"
+@fa "روز"
+pub day: int = 1
+@en "hour"
+@fa "ساعت"
+pub hour: int = 0
+@en "minute"
+@fa "دقیقه"
+pub minute: int = 0
+@en "second"
+@fa "ثانیه"
+pub second: int = 0
+@en "decisecond"
+@fa "دهم ثانیه"
+pub decisecond: int = 0
+@en "utc_minutes"
+@fa "اختلاف دقیقه با جهانی"
+pub utc_minutes: int = 0
+end
+@en "Value"
+@fa "مقدار"
+pub struct Value:
+@en "tag"
+@fa "برچسب"
+pub tag: int = 0
+@en "number"
+@fa "عدد"
+pub number: int = 0
+@en "upper"
+@fa "کران بالا"
+pub upper: int = 0
+@en "units"
+@fa "واحد"
+pub units: int = 0
+@en "text"
+@fa "متن"
+pub text: str = ""
+@en "language"
+@fa "زبان"
+pub language: str = ""
+@en "data"
+@fa "داده"
+pub data: Vector<u8> = Vector {}
+@en "members"
+@fa "اعضا"
+pub members: Vector<Attribute> = Vector {}
+@en "Is"
+@fa "است"
+pub func Is(tag: ValueTag): bool:
+ret this.tag == tag as int
+end
+@en "Member"
+@fa "افزودن عضو"
+pub func Member(name: str, value: Value):
+_append(this.members, name, value)
+end
+@en "Get"
+@fa "عضو"
+pub func Get(name: str): Value:
+at := _index_of(this.members, name)
+if at < 0:
+ret Value {}
+end
+ret this.members.Get(at).values.Get(0)
+end
+end
+@en "Attribute"
+@fa "ویژگی"
+pub struct Attribute:
+@en "name"
+@fa "نام"
+pub name: str = ""
+@en "values"
+@fa "مقدارها"
+pub values: Vector<Value> = Vector {}
+end
+@en "Group"
+@fa "گروه"
+pub struct Group:
+@en "tag"
+@fa "برچسب"
+pub tag: int = 0
+@en "attributes"
+@fa "ویژگی ها"
+pub attributes: Vector<Attribute> = Vector {}
+@en "Is"
+@fa "است"
+pub func Is(tag: GroupTag): bool:
+ret this.tag == tag as int
+end
+@en "Find"
+@fa "یافتن"
+pub func Find(name: str, out &: Attribute): bool:
+at := _index_of(this.attributes, name)
+if at < 0:
+ret false
+end
+out = this.attributes.Get(at)
+ret true
+end
+@en "Str"
+@fa "رشته"
+pub func Str(name: str): str:
+at := _index_of(this.attributes, name)
+if at < 0:
+ret ""
+end
+ret this.attributes.Get(at).values.Get(0).text
+end
+@en "Int"
+@fa "عدد صحیح"
+pub func Int(name: str, fallback: int = 0): int:
+at := _index_of(this.attributes, name)
+if at < 0:
+ret fallback
+end
+v := this.attributes.Get(at).values.Get(0)
+if v.tag != ValueTag.Integer as int and v.tag != ValueTag.Enum as int and v.tag != ValueTag.Boolean as int:
+ret fallback
+end
+ret v.number
+end
+end
+@en "Message"
+@fa "پیام"
+pub struct Message:
+@en "major"
+@fa "نسخه اصلی"
+pub major: int = 1
+@en "minor"
+@fa "نسخه فرعی"
+pub minor: int = 1
+@en "code"
+@fa "کد"
+pub code: int = 0
+@en "request_id"
+@fa "شناسه درخواست"
+pub request_id: int = 1
+@en "groups"
+@fa "گروه ها"
+pub groups: Vector<Group> = Vector {}
+@en "data_start"
+@fa "آغاز داده"
+pub data_start: int = 0
+pub _owned: Vector<str> = Vector {}
+func _keep(s: str): str:
+if s.Len() == 0:
+ret ""
+end
+copy := str.Clone(s)
+this._owned.Push(copy)
+ret copy
+end
+func _keep_value(v &: Value):
+v.text = this._keep(v.text)
+v.language = this._keep(v.language)
+repeat v.members.Len() in i:
+this._keep_attribute(v.members.Ref(i)[0])
+end
+end
+func _keep_attribute(a &: Attribute):
+a.name = this._keep(a.name)
+repeat a.values.Len() in i:
+this._keep_value(a.values.Ref(i)[0])
+end
+end
+@en "Is"
+@fa "است"
+pub func Is(op: Operation): bool:
+ret this.code == op as int
+end
+@en "Succeeded"
+@fa "موفق است"
+pub func Succeeded(): bool:
+ret this.code >= 0 and this.code < 0x100
+end
+@en "AddGroup"
+@fa "افزودن گروه"
+pub func AddGroup(tag: GroupTag):
+this.groups.Push(Group { tag = tag as int })
+end
+@en "Add"
+@fa "افزودن"
+pub func Add(name: str, value: Value):
+if this.groups.Len() == 0:
+this.AddGroup(GroupTag.Operation)
+end
+mut kept := value
+this._keep_value(kept)
+g := this.groups.Ref(this.groups.Len() - 1)
+if _continues(g.attributes, name):
+_append(g.attributes, name, kept)
+else:
+_append(g.attributes, this._keep(name), kept)
+end
+end
+@en "AddCopy"
+@fa "افزودن رونوشت"
+pub func AddCopy(attribute: Attribute):
+each v in attribute.values:
+this.Add(attribute.name, _clone(v))
+end
+end
+@en "GroupOf"
+@fa "گروه از نوع"
+pub func GroupOf(tag: GroupTag): Group:
+each g in this.groups:
+if g.tag == tag as int:
+ret g
+end
+end
+ret Group {}
+end
+end
+func _index_of(list: Vector<Attribute>, name: str): int:
+repeat list.Len() in i:
+if list.Get(i).name == name:
+ret i
+end
+end
+ret -1
+end
+func _continues(list: Vector<Attribute>, name: str): bool:
+ret list.Len() > 0 and list.Get(list.Len() - 1).name == name
+end
+func _append(list &: Vector<Attribute>, name: str, value: Value):
+if not _continues(list, name):
+list.Push(Attribute { name = name })
+end
+list.Ref(list.Len() - 1)[0].values.Push(value)
+end
+func _bytes(p: void*, n: int): Vector<u8>:
+mut out := Vector {} as Vector<u8>
+src := p as u8*
+repeat n in i:
+out.Push(src[i])
+end
+ret out
+end
+func _clone(v: Value): Value:
+mut out := Value {
+tag = v.tag,
+number = v.number,
+upper = v.upper,
+units = v.units,
+text = v.text,
+language = v.language
+}
+each b in v.data:
+out.data.Push(b)
+end
+each a in v.members:
+each m in a.values:
+_append(out.members, a.name, _clone(m))
+end
+end
+ret out
+end
+func _free_value(v &: Value):
+v.data.Free()
+_free_attributes(v.members)
+end
+func _free_attributes(list &: Vector<Attribute>):
+repeat list.Len() in i:
+a := list.Ref(i)
+repeat a.values.Len() in j:
+_free_value(a.values.Ref(j)[0])
+end
+a.values.Free()
+end
+list.Free()
+end
+func _text(tag: ValueTag, text: str): Value:
+ret Value { tag = tag as int, text = text }
+end
+@en "Free"
+@fa "آزادسازی"
+pub func Free(message &: Message):
+repeat message.groups.Len() in i:
+_free_attributes(message.groups.Ref(i)[0].attributes)
+end
+message.groups.Free()
+each s in message._owned:
+mem.Free(s as void*)
+end
+message._owned.Free()
+end
+@en "Request"
+@fa "درخواست"
+pub func Request(op: Operation, request_id: int = 1): Message:
+mut m := Message { code = op as int, request_id = request_id }
+m.AddGroup(GroupTag.Operation)
+m.Add("attributes-charset", Charset("utf-8"))
+m.Add("attributes-natural-language", Language("en"))
+ret m
+end
+@en "Response"
+@fa "پاسخ"
+pub func Response(request: Message, status: Status): Message:
+mut m := Message {
+major = request.major,
+minor = request.minor,
+code = status as int,
+request_id = request.request_id
+}
+m.AddGroup(GroupTag.Operation)
+m.Add("attributes-charset", Charset("utf-8"))
+m.Add("attributes-natural-language", Language("en"))
+ret m
+end
+@en "Integer"
+@fa "مقدار صحیح"
+pub func Integer(number: int): Value:
+ret Value { tag = ValueTag.Integer as int, number = number }
+end
+@en "Boolean"
+@fa "مقدار منطقی"
+pub func Boolean(flag: bool): Value:
+ret Value { tag = ValueTag.Boolean as int, number = flag ? 1 : 0 }
+end
+@en "Enum"
+@fa "مقدار شمارشی"
+pub func Enum(number: int): Value:
+ret Value { tag = ValueTag.Enum as int, number = number }
+end
+@en "Keyword"
+@fa "کلیدواژه"
+pub func Keyword(text: str): Value:
+ret _text(ValueTag.Keyword, text)
+end
+@en "Name"
+@fa "نام"
+pub func Name(text: str): Value:
+ret _text(ValueTag.Name, text)
+end
+@en "Text"
+@fa "متن"
+pub func Text(text: str): Value:
+ret _text(ValueTag.Text, text)
+end
+@en "Uri"
+@fa "نشانی"
+pub func Uri(text: str): Value:
+ret _text(ValueTag.Uri, text)
+end
+@en "UriScheme"
+@fa "طرح نشانی"
+pub func UriScheme(text: str): Value:
+ret _text(ValueTag.UriScheme, text)
+end
+@en "Charset"
+@fa "مجموعه نویسه"
+pub func Charset(text: str): Value:
+ret _text(ValueTag.Charset, text)
+end
+@en "Language"
+@fa "زبان متن"
+pub func Language(text: str): Value:
+ret _text(ValueTag.Language, text)
+end
+@en "MimeType"
+@fa "نوع رسانه"
+pub func MimeType(text: str): Value:
+ret _text(ValueTag.MimeType, text)
+end
+@en "TextWithLanguage"
+@fa "متن زبان دار"
+pub func TextWithLanguage(language: str, text: str): Value:
+ret Value { tag = ValueTag.TextWithLanguage as int, text = text, language = language }
+end
+@en "NameWithLanguage"
+@fa "نام زبان دار"
+pub func NameWithLanguage(language: str, text: str): Value:
+ret Value { tag = ValueTag.NameWithLanguage as int, text = text, language = language }
+end
+@en "Octets"
+@fa "بایت ها"
+pub func Octets(data: void*, length: int): Value:
+ret Value { tag = ValueTag.OctetString as int, data = _bytes(data, length) }
+end
+@en "Resolution"
+@fa "وضوح"
+pub func Resolution(across: int, feed: int, units: Units = Units.PerInch): Value:
+ret Value {
+tag = ValueTag.Resolution as int,
+number = across,
+upper = feed,
+units = units as int
+}
+end
+@en "Range"
+@fa "بازه"
+pub func Range(lower: int, upper: int): Value:
+ret Value { tag = ValueTag.Range as int, number = lower, upper = upper }
+end
+@en "DateTime"
+@fa "تاریخ زمان"
+pub func DateTime(date: Date): Value:
+mut v := Value { tag = ValueTag.DateTime as int }
+v.data.Push(((date.year >> 8) & 255) as u8)
+v.data.Push((date.year & 255) as u8)
+v.data.Push(date.month as u8)
+v.data.Push(date.day as u8)
+v.data.Push(date.hour as u8)
+v.data.Push(date.minute as u8)
+v.data.Push(date.second as u8)
+v.data.Push(date.decisecond as u8)
+west := date.utc_minutes < 0
+off := west ? -date.utc_minutes : date.utc_minutes
+v.data.Push((west ? 45 : 43) as u8)
+v.data.Push((off / 60) as u8)
+v.data.Push((off % 60) as u8)
+ret v
+end
+@en "ParseDate"
+@fa "خواندن تاریخ"
+pub func ParseDate(value: Value): Date:
+if value.tag != ValueTag.DateTime as int or value.data.Len() != 11:
+ret Date {}
+end
+off := (value.data.Get(9) as int) * 60 + (value.data.Get(10) as int)
+ret Date {
+year = (value.data.Get(0) as int) * 256 + (value.data.Get(1) as int),
+month = value.data.Get(2) as int,
+day = value.data.Get(3) as int,
+hour = value.data.Get(4) as int,
+minute = value.data.Get(5) as int,
+second = value.data.Get(6) as int,
+decisecond = value.data.Get(7) as int,
+utc_minutes = (value.data.Get(8) as int) == 45 ? -off : off
+}
+end
+@en "Collection"
+@fa "مجموعه"
+pub func Collection(): Value:
+ret Value { tag = ValueTag.Collection as int }
+end
+@en "OutOfBand"
+@fa "بیرون از باند"
+pub func OutOfBand(tag: ValueTag): Value:
+ret Value { tag = tag as int }
+end
+@en "StatusText"
+@fa "متن وضعیت"
+pub func StatusText(code: int): str:
+switch code:
+0x0000:
+ret "successful-ok"
+end
+0x0001:
+ret "successful-ok-ignored-or-substituted-attributes"
+end
+0x0002:
+ret "successful-ok-conflicting-attributes"
+end
+0x0400:
+ret "client-error-bad-request"
+end
+0x0401:
+ret "client-error-forbidden"
+end
+0x0402:
+ret "client-error-not-authenticated"
+end
+0x0403:
+ret "client-error-not-authorized"
+end
+0x0404:
+ret "client-error-not-possible"
+end
+0x0405:
+ret "client-error-timeout"
+end
+0x0406:
+ret "client-error-not-found"
+end
+0x0407:
+ret "client-error-gone"
+end
+0x0408:
+ret "client-error-request-entity-too-large"
+end
+0x0409:
+ret "client-error-request-value-too-long"
+end
+0x040A:
+ret "client-error-document-format-not-supported"
+end
+0x040B:
+ret "client-error-attributes-or-values-not-supported"
+end
+0x040C:
+ret "client-error-uri-scheme-not-supported"
+end
+0x040D:
+ret "client-error-charset-not-supported"
+end
+0x040E:
+ret "client-error-conflicting-attributes"
+end
+0x040F:
+ret "client-error-compression-not-supported"
+end
+0x0410:
+ret "client-error-compression-error"
+end
+0x0411:
+ret "client-error-document-format-error"
+end
+0x0412:
+ret "client-error-document-access-error"
+end
+0x0500:
+ret "server-error-internal-error"
+end
+0x0501:
+ret "server-error-operation-not-supported"
+end
+0x0502:
+ret "server-error-service-unavailable"
+end
+0x0503:
+ret "server-error-version-not-supported"
+end
+0x0504:
+ret "server-error-device-error"
+end
+0x0505:
+ret "server-error-temporary-error"
+end
+0x0506:
+ret "server-error-not-accepting-jobs"
+end
+0x0507:
+ret "server-error-busy"
+end
+0x0508:
+ret "server-error-job-canceled"
+end
+0x0509:
+ret "server-error-multiple-document-jobs-not-supported"
+end
+else:
+ret "unknown-status"
+end
+end
+end
+package ipp
+import mem
+import compress
+const _MAX_DEPTH := 16
+const _MAX_ITEMS := 100000
+const _MAX_FIELD := 32767
+struct _Reader:
+pub data: u8* = null
+pub n: int = 0
+pub pos: int = 0
+pub items: int = 0
+pub at: int = 0
+pub size: int = 0
+end
+func _short(): Error:
+ret Error.New(ErrorKind.UnexpectedEnd, "the message is cut short").Wrap("ipp")
+end
+func _wrong(why: str): Error:
+ret Error.New(ErrorKind.Syntax, why).Wrap("ipp")
+end
+func _limit(why: str): Error:
+ret Error.New(ErrorKind.OutOfRange, why).Wrap("ipp")
+end
+func _field(r &: _Reader) throw:
+if r.pos + 2 > r.n:
+throw _short()
+end
+size := (r.data[r.pos] as int) * 256 + (r.data[r.pos + 1] as int)
+r.pos += 2
+if size > _MAX_FIELD:
+throw _wrong("a length is negative")
+end
+if size > r.n - r.pos:
+throw _short()
+end
+r.at = r.pos
+r.size = size
+r.pos += size
+end
+func _count(r &: _Reader) throw:
+r.items++
+if r.items > _MAX_ITEMS:
+throw _limit("the message holds too many values")
+end
+end
+func _string(r &: _Reader, message &: Message, at: int, size: int): str throw:
+if size == 0:
+ret ""
+end
+repeat size in i:
+if r.data[at + i] == 0:
+throw _wrong("a string holds a NUL byte")
+end
+end
+out := mem.Allocate((size + 1) as u64) as u8*
+repeat size in i:
+out[i] = r.data[at + i]
+end
+out[size] = 0 as u8
+message._owned.Push(out as str)
+ret out as str
+end
+func _number(r &: _Reader, at: int): int:
+mut v := 0 as u32
+repeat 4 in i:
+v = (v << 8) | (r.data[at + i] as u32)
+end
+ret v as i32
+end
+func _sized(r &: _Reader, size: int) throw:
+if r.size != size:
+throw _wrong("a value has the wrong size")
+end
+end
+func _raw(r &: _Reader): Vector<u8>:
+ret _bytes((r.data as usize + r.at as usize) as void*, r.size)
+end
+func _with_language(r &: _Reader, message &: Message, v &: Value) throw:
+stop := r.at + r.size
+mut p := r.at
+repeat 2 in part:
+if p + 2 > stop:
+throw _wrong("a value with a language is malformed")
+end
+size := (r.data[p] as int) * 256 + (r.data[p + 1] as int)
+p += 2
+if size > stop - p:
+throw _wrong("a value with a language is malformed")
+end
+text := try _string(r, message, p, size)
+if part == 0:
+v.language = text
+else:
+v.text = text
+end
+p += size
+end
+if p != stop:
+throw _wrong("a value with a language is malformed")
+end
+end
+func _scalar(r &: _Reader, message &: Message, tag: int): Value throw:
+mut v := Value { tag = tag }
+switch tag:
+0x21, 0x23:
+try _sized(r, 4)
+v.number = _number(r, r.at)
+break
+end
+0x22:
+try _sized(r, 1)
+v.number = r.data[r.at] as int
+if v.number > 1:
+throw _wrong("a boolean is neither 0 nor 1")
+end
+break
+end
+0x31:
+try _sized(r, 11)
+v.data = _raw(r)
+break
+end
+0x32:
+try _sized(r, 9)
+v.number = _number(r, r.at)
+v.upper = _number(r, r.at + 4)
+v.units = r.data[r.at + 8] as int
+break
+end
+0x33:
+try _sized(r, 8)
+v.number = _number(r, r.at)
+v.upper = _number(r, r.at + 4)
+break
+end
+0x35, 0x36:
+try _with_language(r, message, v)
+break
+end
+0x41, 0x42, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49:
+v.text = try _string(r, message, r.at, r.size)
+break
+end
+else:
+if tag >= 0x20:
+v.data = _raw(r)
+end
+end
+end
+ret v
+end
+func _members(r &: _Reader, message &: Message, out &: Value, depth: int) throw:
+if depth > _MAX_DEPTH:
+throw _limit("collections are nested too deeply")
+end
+mut name := ""
+mut filled := true
+until true:
+if r.pos >= r.n:
+throw _short()
+end
+tag := r.data[r.pos] as int
+r.pos++
+if tag < 0x10:
+throw _wrong("a collection is not closed")
+end
+try _field(r)
+if r.size != 0:
+throw _wrong("an attribute name inside a collection")
+end
+try _field(r)
+if (tag == 0x37 or tag == 0x4A) and not filled:
+throw _wrong("a collection member has no value")
+end
+if tag == 0x37:
+break
+end
+try _count(r)
+if tag == 0x4A:
+name = try _string(r, message, r.at, r.size)
+if name.Len() == 0:
+throw _wrong("a collection member has no name")
+end
+filled = false
+continue
+end
+if name.Len() == 0:
+throw _wrong("a collection value has no member name")
+end
+if tag == 0x34:
+mut inner := Value { tag = tag }
+try:
+try _members(r, message, inner, depth + 1)
+catch e:
+_free_value(inner)
+throw e
+end
+_append(out.members, name, inner)
+else:
+v := try _scalar(r, message, tag)
+_append(out.members, name, v)
+end
+filled = true
+end
+end
+func _read(r &: _Reader, message &: Message) throw:
+if r.n < 8:
+throw _short()
+end
+message.major = r.data[0] as int
+message.minor = r.data[1] as int
+message.code = (r.data[2] as int) * 256 + (r.data[3] as int)
+message.request_id = _number(r, 4)
+r.pos = 8
+until true:
+if r.pos >= r.n:
+throw _short()
+end
+tag := r.data[r.pos] as int
+r.pos++
+if tag == 0x03:
+break
+end
+try _count(r)
+if tag < 0x10:
+if tag == 0:
+throw _wrong("a reserved delimiter")
+end
+message.groups.Push(Group { tag = tag })
+continue
+end
+if message.groups.Len() == 0:
+throw _wrong("a value outside of a group")
+end
+if tag == 0x37 or tag == 0x4A:
+throw _wrong("a collection part outside of a collection")
+end
+try _field(r)
+mut name := ""
+if r.size > 0:
+name = try _string(r, message, r.at, r.size)
+end
+last := message.groups.Len() - 1
+if name.Len() == 0 and message.groups.Get(last).attributes.Len() == 0:
+throw _wrong("a value without an attribute")
+end
+try _field(r)
+mut v := Value { tag = tag }
+if tag == 0x34:
+try:
+try _members(r, message, v, 1)
+catch e:
+_free_value(v)
+throw e
+end
+else:
+v = try _scalar(r, message, tag)
+end
+g := message.groups.Ref(last)
+if name.Len() > 0:
+g.attributes.Push(Attribute { name = name })
+end
+g.attributes.Ref(g.attributes.Len() - 1)[0].values.Push(v)
+end
+message.data_start = r.pos
+end
+func _put16(b &: compress.ByteBuf, v: int):
+compress.BufPush(b, (v >> 8) & 255)
+compress.BufPush(b, v & 255)
+end
+func _put32(b &: compress.ByteBuf, v: int):
+_put16(b, (v >> 16) & 65535)
+_put16(b, v & 65535)
+end
+func _put_length(b &: compress.ByteBuf, n: int) throw:
+if n > _MAX_FIELD:
+throw _limit("a name or value is longer than 32767 bytes")
+end
+_put16(b, n)
+end
+func _put_string(b &: compress.ByteBuf, s: str) throw:
+try _put_length(b, s.Len())
+compress.BufPushBytes(b, s as void*, s.Len())
+end
+func _put_data(b &: compress.ByteBuf, data: Vector<u8>) throw:
+try _put_length(b, data.Len())
+each v in data:
+compress.BufPush(b, v as int)
+end
+end
+func _put_value(b &: compress.ByteBuf, name: str, v: Value, depth: int) throw:
+if v.tag < 0x10 or v.tag > 0xFF or v.tag == 0x37 or v.tag == 0x4A:
+throw _wrong("a value has a tag that cannot be sent")
+end
+compress.BufPush(b, v.tag)
+try _put_string(b, name)
+switch v.tag:
+0x21, 0x23:
+_put16(b, 4)
+_put32(b, v.number)
+break
+end
+0x22:
+_put16(b, 1)
+compress.BufPush(b, v.number != 0 ? 1 : 0)
+break
+end
+0x32:
+_put16(b, 9)
+_put32(b, v.number)
+_put32(b, v.upper)
+compress.BufPush(b, v.units & 255)
+break
+end
+0x33:
+_put16(b, 8)
+_put32(b, v.number)
+_put32(b, v.upper)
+break
+end
+0x34:
+if depth > _MAX_DEPTH:
+throw _limit("collections are nested too deeply")
+end
+_put16(b, 0)
+each member in v.members:
+if member.name.Len() == 0 or member.values.Len() == 0:
+throw _wrong("a collection member needs a name and a value")
+end
+compress.BufPush(b, 0x4A)
+_put16(b, 0)
+try _put_string(b, member.name)
+each inner in member.values:
+try _put_value(b, "", inner, depth + 1)
+end
+end
+compress.BufPush(b, 0x37)
+_put16(b, 0)
+_put16(b, 0)
+break
+end
+0x35, 0x36:
+try _put_length(b, v.language.Len() + v.text.Len() + 4)
+try _put_string(b, v.language)
+try _put_string(b, v.text)
+break
+end
+0x41, 0x42, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49:
+try _put_string(b, v.text)
+break
+end
+else:
+try _put_data(b, v.data)
+end
+end
+end
+func _write(b &: compress.ByteBuf, message: Message) throw:
+if message.code < 0 or message.code > 0xFFFF:
+throw _limit("the code does not fit in two bytes")
+end
+compress.BufPush(b, message.major & 255)
+compress.BufPush(b, message.minor & 255)
+_put16(b, message.code)
+_put32(b, message.request_id)
+each group in message.groups:
+if group.tag < 1 or group.tag > 0x0F or group.tag == 0x03:
+throw _wrong("a group has a tag that cannot be sent")
+end
+compress.BufPush(b, group.tag)
+each a in group.attributes:
+if a.name.Len() == 0 or a.values.Len() == 0:
+throw _wrong("an attribute needs a name and a value")
+end
+repeat a.values.Len() in i:
+try _put_value(b, i == 0 ? a.name : "", a.values.Get(i), 1)
+end
+end
+end
+compress.BufPush(b, 0x03)
+end
+@en "Decode"
+@fa "رمزگشایی"
+pub func Decode(data: void*, length: int): Message throw:
+mut message := Message {}
+mut r := _Reader { data = data as u8*, n = data == null ? 0 : length }
+try:
+try _read(r, message)
+catch e:
+Free(message)
+throw e
+end
+ret message
+end
+@en "Encode"
+@fa "رمزگذاری"
+pub func Encode(message: Message): compress.ByteBuf throw:
+mut b := compress.NewByteBuf()
+try:
+try _write(b, message)
+catch e:
+compress.BufFree(b)
+throw e
+end
+ret b
+end
 package mdns
 import net.internal.rawsock
 import time

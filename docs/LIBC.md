@@ -237,7 +237,7 @@ sequence number: a waiter reads it, unlocks, and sleeps only while it is
 unchanged, so a signal between the two is never lost. Timed waits pass the
 absolute deadline to `FUTEX_WAIT_BITSET`.
 
-The allocator, the stream list and each `FILE` take their locks only once a
+The `atexit` list has a lock of its own. The allocator, the stream list and each `FILE` take their locks only once a
 second thread has been started, so single-threaded programs pay a load and
 a branch. `fork` holds the allocator lock across the `clone` and clears
 every lock in the child.

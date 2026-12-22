@@ -304,6 +304,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `time` date fields and `os.pty` are safe from several threads: with a system C library, threads could read each other's local time or open the wrong pseudo terminal.
 
 - `net.http` answered 400 to every request with a chunked body. The server now decodes `Transfer-Encoding: chunked` on the event loop, blocking and TLS paths: the handler reads the body as if it had come with `Content-Length` (the header is set to the decoded size, `Transfer-Encoding` is removed and trailers are discarded), large bodies are spooled, the body limit applies to the decoded size and `Expect: 100-continue` works. A request that has both headers, a coding other than exactly `chunked`, chunked over HTTP/1.0 or malformed chunk framing is still refused with 400. Fixes #6500.
+- The Salam libc guards its `atexit` list: threads registering handlers at the same time crashed the program.
 - Converting between `str` and `f64` is safe from several threads: each conversion has its own scratch buffer, where one shared buffer gave wrong values and crashes. Fixes #6508.
 - Sockets and poll descriptors are no longer inherited by child processes. Fixes #6505.
 - `ai.ort` sessions can run on several threads: the binding shared one scratch block between all calls, which crashed or returned errors.

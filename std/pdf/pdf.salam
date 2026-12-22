@@ -75,6 +75,9 @@ pub struct FontRes:
     @en "lang"
     @fa "زبان قلم"
     pub lang: str = ""
+    @en "shared"
+    @fa "مشترک"
+    pub shared: bool = false
 end
 
 @en "ImageRes"
@@ -154,6 +157,24 @@ pub struct Document:
     @en "compress"
     @fa "فشرده"
     pub compress: bool = true
+    @en "alphas"
+    @fa "شفافیت‌ها"
+    pub alphas: Vector<int> = Vector {}
+    @en "annot_page"
+    @fa "صفحه پیوندها"
+    pub annot_page: Vector<int> = Vector {}
+    @en "annot_rect"
+    @fa "کادر پیوندها"
+    pub annot_rect: Vector<f64> = Vector {}
+    @en "annot_url"
+    @fa "نشانی پیوندها"
+    pub annot_url: Vector<str> = Vector {}
+    @en "annot_dest"
+    @fa "مقصد پیوندها"
+    pub annot_dest: Vector<int> = Vector {}
+    @en "annot_top"
+    @fa "بالای مقصد پیوندها"
+    pub annot_top: Vector<f64> = Vector {}
     @en "error"
     @fa "خطا"
     pub error: str = ""
@@ -321,6 +342,49 @@ func _stream_obj(
     end
 end
 
+func _uri_text(url: str): str:
+    mut sb := str.NewBuilder()
+    p := url as u8*
+    repeat url.Len() in i:
+        c := p[i] as int
+        if c <= 32 or c >= 127 or c == 40 or c == 41 or c == 92 or c == 37:
+            digits := "0123456789ABCDEF"
+            str.BufAppend(sb, "%")
+            str.BufAppend(sb, digits.Substr((c >> 4) & 15, 1))
+            str.BufAppend(sb, digits.Substr(c & 15, 1))
+        else:
+            str.BufAppendChar(sb, c)
+        end
+    end
+    out := str.BufStr(sb)
+    str.BufFree(sb)
+    ret out
+end
+
+func _write_annot(
+    doc: Document, out &: compress.ByteBuf, offsets &: Vector<int>, a: int, id: int, first_page: int
+):
+    p := doc.annot_page.Get(a)
+    ph := doc.page_h.Get(p)
+    x := doc.annot_rect.Get(a * 4)
+    y := doc.annot_rect.Get(a * 4 + 1)
+    w := doc.annot_rect.Get(a * 4 + 2)
+    h := doc.annot_rect.Get(a * 4 + 3)
+    _begin(out, offsets, id)
+    mut d := "<< /Type /Annot /Subtype /Link /Border [0 0 0] /Rect [" + _num(x) + " " + _num(
+        ph - y - h
+    ) + " " + _num(x + w) + " " + _num(ph - y) + "]"
+    dest := doc.annot_dest.Get(a)
+    if dest >= 0 and dest < doc.page_h.Len():
+        d += " /Dest [" + str.FromInt((first_page + dest * 2) as i64) + " 0 R /XYZ 0 " + _num(
+            doc.page_h.Get(dest) - doc.annot_top.Get(a)
+        ) + " null]"
+    else dest < 0:
+        d += " /A << /S /URI /URI (" + _uri_text(doc.annot_url.Get(a)) + ") >>"
+    end
+    _put(out, d + " >>\nendobj\n")
+end
+
 @en "NewDocument"
 @fa "سند تازه"
 pub func NewDocument(): Document:
@@ -339,8 +403,10 @@ pub func Free(doc &: Document):
         compress.BufFree(c)
     end
     each f in doc.fonts:
-        mut t := f.tt
-        typeset.FreeFont(t)
+        if not f.shared:
+            mut t := f.tt
+            typeset.FreeFont(t)
+        end
     end
     each im in doc.images:
         mut a := im.data
@@ -543,7 +609,8 @@ pub func Build(doc &: Document): compress.ByteBuf:
     end
     pages := doc.page_data.Len()
     first_page := next
-    total := first_page + pages * 2
+    annot_first := first_page + pages * 2
+    total := annot_first + doc.annot_page.Len()
     repeat total:
         offsets.Push(0)
     end
@@ -581,6 +648,16 @@ pub func Build(doc &: Document): compress.ByteBuf:
         end
         res += " >>"
     end
+    if doc.alphas.Len() > 0:
+        res += " /ExtGState <<"
+        repeat doc.alphas.Len() in k:
+            key := doc.alphas.Get(k)
+            res += " /GS" + str.FromInt(k as i64) + " << /ca " + _num(
+                ((key >> 8) as f64) / 255.0
+            ) + " /CA " + _num(((key & 255) as f64) / 255.0) + " >>"
+        end
+        res += " >>"
+    end
     res += " >>"
 
     mut kids := ""
@@ -589,16 +666,29 @@ pub func Build(doc &: Document): compress.ByteBuf:
         cid := pid + 1
         kids += str.FromInt(pid as i64) + " 0 R "
         _begin(out, offsets, pid)
+        mut annots := ""
+        repeat doc.annot_page.Len() in a:
+            if doc.annot_page.Get(a) == p:
+                annots += str.FromInt((annot_first + a) as i64) + " 0 R "
+            end
+        end
+        mut annot_ref := ""
+        if annots.Len() > 0:
+            annot_ref = " /Annots [" + annots + "]"
+        end
         _put(
             out,
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + _num(
                 doc.page_w.Get(p)
             ) + " " + _num(
                 doc.page_h.Get(p)
-            ) + "] /Resources " + res + " /Contents " + str.FromInt(cid as i64) +
+            ) + "] /Resources " + res + annot_ref + " /Contents " + str.FromInt(cid as i64) +
                 " 0 R >>\nendobj\n",
         )
         _stream_obj(out, offsets, cid, "", doc.page_data.Get(p), doc.compress)
+    end
+    repeat doc.annot_page.Len() in a:
+        _write_annot(doc, out, offsets, a, annot_first + a, first_page)
     end
     _begin(out, offsets, 2)
     _put(

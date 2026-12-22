@@ -1602,6 +1602,7 @@ for dir in $EXAMPLE_DIRS; do
 done
 
 if want general; then
+    add_job script "general/en/serial-codegen" "tools/bash/test-serial-codegen.sh" "en" "tests/en/general/lambda_default_modules.out"
     for lang in $LANGS; do
         for f in tests/"$lang"/general/*.salam; do
             [ -e "$f" ] || continue

@@ -1,0 +1,423 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import db.mongodb
+import encoding.bson
+import net.tcp
+import mem
+import str
+import sync
+
+mut PORT := 0
+mut wg := sync.NewWaitGroup()
+mut inserts := 0
+mut inserted := 0
+mut api := ""
+mut received := 0
+mut empties := 0
+mut flaky := 0
+mut concern := ""
+
+func read_exact(c: tcp.Conn, buf: u8*, n: int): bool:
+    mut got := 0
+    until got < n:
+        r := tcp.ReadBytes(c, (buf as i64 + got) as void*, n - got)
+        if r <= 0: ret false end
+        got += r
+    end
+    ret true
+end
+
+func get32(p: u8*, at: int): int:
+    ret (p[at] as int) + (p[at + 1] as int) * 256 + (p[at + 2] as int) * 65536 +
+        (p[at + 3] as int) * 16777216
+end
+
+func set32(p: u8*, at: int, v: int):
+    p[at] = (v % 256) as u8
+    p[at + 1] = ((v / 256) % 256) as u8
+    p[at + 2] = ((v / 65536) % 256) as u8
+    p[at + 3] = ((v / 16777216) % 256) as u8
+end
+
+func send(c: tcp.Conn, request: int, reply: bson.Doc):
+    total := 21 + reply.Size()
+    buf := mem.AllocateZeroed(total as u64) as u8*
+    set32(buf, 0, total)
+    set32(buf, 8, request)
+    set32(buf, 12, 2013)
+    mem.Copy((buf as i64 + 21) as void*, reply.Data(), reply.Size() as u64)
+    tcp.WriteBytes(c, buf as void*, total)
+    mem.Free(buf as void*)
+    reply.Free()
+end
+
+func page_reply(field: str, id: int, cursor: int): bson.Doc:
+    reply := bson.New()
+    reply.Open("cursor").OpenArray(field)
+    if id > 0: reply.OpenItem().Add("_id", id).Close() end
+    reply.Close().Add("id", cursor as i64).Add("ns", "shop.sparse").Close()
+    reply.Add("ok", 1.0)
+    ret reply
+end
+
+func send_garbage(c: tcp.Conn, request: int):
+    total := 29
+    buf := mem.AllocateZeroed(total as u64) as u8*
+    set32(buf, 0, total)
+    set32(buf, 8, request)
+    set32(buf, 12, 2013)
+    set32(buf, 21, 8)
+    buf[25] = 99 as u8
+    tcp.WriteBytes(c, buf as void*, total)
+    mem.Free(buf as void*)
+end
+
+func count_documents(p: u8*, at: int, stop: int): int:
+    mut i := at + 5
+    until p[i] != (0 as u8):
+        i++
+    end
+    i++
+    mut n := 0
+    until i < stop:
+        i += get32(p, i)
+        n++
+    end
+    ret n
+end
+
+func answer(command: str): bson.Doc:
+    reply := bson.New()
+    switch command:
+        "isMaster":
+            reply.Add(
+                "isWritablePrimary", true
+            ).Add("maxWireVersion", 25).Add("maxWriteBatchSize", 3)
+            break
+        end
+        "find":
+            reply.Open("cursor").OpenArray("firstBatch").OpenItem().Add("_id", 1).Close().Close()
+            reply.Add("id", 42 as i64).Add("ns", "shop.books").Close()
+            break
+        end
+        "getMore":
+            reply.Open("cursor").OpenArray("nextBatch").OpenItem().Add("_id", 2).Close().Close()
+            reply.Add("id", 0 as i64).Add("ns", "shop.books").Close()
+            break
+        end
+        "boom":
+            reply.Add(
+                "errmsg", "no such command: boom"
+            ).Add("code", 59).Add("codeName", "CommandNotFound")
+            reply.OpenArray("errorLabels").Push("Demo").Close()
+            reply.Add("ok", 0.0)
+            ret reply
+        end
+        else:
+            reply.Add("n", 1).Add("nModified", 1)
+            reply.OpenArray("databases").OpenItem().Add("name", "shop").Close().Close()
+            reply.OpenArray("values").Push("a").Close()
+            reply.Open("cursor").OpenArray("firstBatch").Close().Add("id", 0 as i64).Close()
+        end
+    end
+    reply.Add("ok", 1.0)
+    ret reply
+end
+
+func serve_one(c: tcp.Conn): bool:
+    header := mem.Allocate(16 as u64) as u8*
+    defer mem.Free(header as void*)
+    until true:
+        if not read_exact(c, header, 16): break end
+        rest := get32(header, 0) - 16
+        body := mem.Allocate(rest as u64) as u8*
+        defer mem.Free(body as void*)
+        if not read_exact(c, body, rest): break end
+        size := get32(body, 5)
+        request := bson.FromBytes((body as i64 + 5) as void*, size)
+        defer request.Free()
+        command := request.KeyAt(0)
+        if command == "shutdown": ret false end
+        if command == "hangup": break end
+        if command == "insert":
+            inserts++
+            inserted += count_documents(body, 5 + size, rest)
+        end
+        received++
+        if command == "garble":
+            send_garbage(c, get32(header, 4))
+            continue
+        end
+        if command == "insert" and request.Get("insert").AsString() == "flaky":
+            flaky++
+            if flaky == 2: break end
+        end
+        if request.Has("writeConcern"): concern = request.Get("writeConcern").AsDoc().ToJson() end
+        if request.Has("readConcern"): concern = request.Get("readConcern").AsDoc().ToJson() end
+        if command == "find" and request.Get("find").AsString() == "sparse":
+            send(c, get32(header, 4), page_reply("firstBatch", 0, 7))
+            continue
+        end
+        if command == "getMore" and request.Get("getMore").AsLong() == 7:
+            empties++
+            late := empties < 3 ? page_reply("nextBatch", 0, 7) : page_reply("nextBatch", 9, 0)
+            send(c, get32(header, 4), late)
+            continue
+        end
+        if command == "ping": api = request.Get("apiVersion").AsString() end
+        reply := answer(command)
+        if command == "insert":
+            reply.Remove("n")
+            reply.Add("n", count_documents(body, 5 + size, rest))
+        end
+        send(c, get32(header, 4), reply)
+    end
+    ret true
+end
+
+func serve():
+    srv := tcp.Bind(0)
+    PORT = tcp.Port(srv)
+    sync.Done(wg)
+    if not tcp.Ok(srv): ret end
+    mut running := true
+    until running:
+        c := tcp.Accept(srv)
+        if not tcp.ConnOk(c): break end
+        running = serve_one(c)
+        tcp.Close(c)
+    end
+    tcp.CloseServer(srv)
+end
+
+func refused(uri: str):
+    c := mongodb.Connect(uri)
+    defer c.Close()
+    println c.Ok(), c.Error()
+end
+
+func errors(c: mongodb.Client):
+    reply := c.RunCommand("admin", bson.New().Add("boom", 1))
+    defer reply.Free()
+    println c.Ok(), c.ErrorCode(), c.ErrorName(), c.Error()
+    println c.HasErrorLabel("Demo"), c.HasErrorLabel("Dem"), reply.Get("code").AsInt()
+
+    lost := c.RunCommand("admin", bson.New().Add("hangup", 1))
+    defer lost.Free()
+    println c.Ok(), c.Error()
+    println c.Ping(), c.Ok()
+end
+
+func writes(books: mongodb.Collection):
+    mut docs := Vector {} as Vector<bson.Doc>
+    defer docs.Free()
+    repeat 7 in i:
+        docs.Push(bson.New().Add("n", i))
+    end
+    many := books.InsertMany(docs)
+    println many.ok, many.inserted, inserts, inserted
+    each d in docs:
+        d.Free()
+    end
+    empty := bson.New()
+    defer empty.Free()
+    println books.InsertOne(empty).ok, books.InsertOne(empty, empty).inserted
+    change := bson.Parse(`{"$set":{"n":1}}`)
+    defer change.Free()
+    println books.UpdateOne(empty, change).matched, books.UpdateOne(empty, change, empty).modified
+    println books.UpdateMany(empty, change).matched, books.UpdateMany(empty, change, empty).modified
+    println books.ReplaceOne(empty, empty).matched, books.ReplaceOne(empty, empty, empty).modified
+    println books.DeleteOne(empty).deleted, books.DeleteOne(empty, empty).deleted
+    println books.DeleteMany(empty).deleted, books.DeleteMany(empty, empty).deleted
+
+    batch := books.Batch()
+    defer batch.Free()
+    batch.Insert(empty).UpdateOne(empty, change).UpdateOne(empty, change, empty)
+    batch.UpdateMany(empty, change).UpdateMany(empty, change, empty)
+    batch.ReplaceOne(empty, empty).ReplaceOne(empty, empty, empty)
+    batch.DeleteOne(empty).DeleteMany(empty).Unordered()
+    done := batch.Execute()
+    println done.ok, done.inserted, done.matched, done.modified, done.deleted, done.upserted
+    println batch.Execute().ok
+end
+
+func reads(books: mongodb.Collection):
+    empty := bson.New()
+    defer empty.Free()
+    cur := books.Find(empty)
+    until cur.Next():
+        println cur.Current().Get("_id").AsInt()
+    end
+    println cur.Ok(), cur.Error().Len()
+    cur.Close()
+    println cur.Next(), cur.Ok()
+
+    partly := books.Find(empty, empty)
+    println partly.Next()
+    partly.Close()
+
+    changes := bson.Parse(`{"$set":{"n":1}}`)
+    defer changes.Free()
+    docs := [
+        books.FindOne(empty), books.FindOne(
+            empty, empty
+        ), books.FindOneAndUpdate(empty, changes), books.FindOneAndUpdate(empty, changes, empty), books.FindOneAndReplace(empty, empty), books.FindOneAndReplace(
+            empty, empty, empty
+        ), books.FindOneAndDelete(empty), books.FindOneAndDelete(
+            empty, empty
+        ), books.Distinct("n", empty)
+    ]
+    repeat 9 in i:
+        print docs[i].Len(), ""
+        docs[i].Free()
+    end
+    println ""
+    println books.CountDocuments(empty), books.EstimatedCount()
+    first := books.Aggregate(empty)
+    println first.Next()
+    first.Close()
+    second := books.Aggregate(empty, empty)
+    println second.Next()
+    second.Close()
+end
+
+func catalog(c: mongodb.Client, books: mongodb.Collection):
+    keys := bson.New().Add("a", 1).Add("b", "text")
+    defer keys.Free()
+    println books.CreateIndex(keys),
+        books.CreateIndex(keys, bson.Doc {}),
+        books.DropIndex("a_1_b_text")
+    indexes := books.ListIndexes()
+    println indexes.Next()
+    indexes.Close()
+    println books.Name(), books.Drop(), books.Rename("novels")
+
+    shop := c.DefaultDB()
+    println shop.Name()
+    names := shop.ListCollectionNames()
+    println names.Len()
+    println shop.CreateCollection("a"), shop.CreateCollection("b", bson.Doc {}), shop.Drop()
+    databases := c.ListDatabaseNames()
+    println databases.Len(), databases.Get(0)
+    other := shop.RunCommand(keys)
+    defer other.Free()
+    last := c.LastReply()
+    defer last.Free()
+    println other.Equals(last)
+end
+
+func failures(c: mongodb.Client, books: mongodb.Collection):
+    bad := bson.Parse("{bad")
+    defer bad.Free()
+    empty := bson.New()
+    defer empty.Free()
+    plain := bson.New().Add("stock", 5)
+    defer plain.Free()
+    operator := bson.Parse(`{"$set":{"stock":5}}`)
+    defer operator.Free()
+    before := received
+    println books.DeleteMany(bad).ok, books.InsertOne(bad).ok, books.UpdateOne(empty, bad).ok
+    println books.UpdateOne(empty, plain).ok
+    println c.Error()
+    println books.ReplaceOne(empty, operator).ok
+    println c.Error()
+    println books.CreateIndex(plain, bad), books.CountDocuments(bad), books.InsertOne(bson.Doc {}).ok
+    cur := books.Find(bad)
+    println cur.Next(), cur.Ok()
+    cur.Close()
+    batch := books.Batch()
+    defer batch.Free()
+    println batch.Insert(empty).DeleteMany(bad).Execute().ok
+    one := books.FindOneAndUpdate(empty, plain)
+    defer one.Free()
+    denied := c.RunCommand("admin", bad)
+    defer denied.Free()
+    println one.Len(), denied.Len(), c.Ok(), received - before
+
+    garble := bson.New().Add("garble", 1)
+    defer garble.Free()
+    nothing := c.RunCommand("admin", garble)
+    defer nothing.Free()
+    println c.Ok(), c.Error()
+    println c.Ping(), c.Ok()
+
+    sparse := c.DB("shop").Coll("sparse").Find(empty)
+    until sparse.Next():
+        println "late", sparse.Current().Get("_id").AsInt()
+    end
+    println sparse.Ok(), empties
+    sparse.Close()
+
+    mut docs := Vector {} as Vector<bson.Doc>
+    defer docs.Free()
+    repeat 10 in i:
+        docs.Push(bson.New().Add("n", i))
+    end
+    unordered := bson.New().Add("ordered", false)
+    defer unordered.Free()
+    lost := c.DB("shop").Coll("flaky").InsertMany(docs, unordered)
+    println lost.ok, lost.inserted, c.Error()
+    println c.Ping()
+    each d in docs:
+        d.Free()
+    end
+end
+
+func concerns(port: str):
+    c := mongodb.Connect("mongodb://127.0.0.1:" + port + "/?w=majority&journal=true&wtimeoutMS=50&readConcernLevel=local")
+    defer c.Close()
+    books := c.DB("shop").Coll("books")
+    empty := bson.New()
+    defer empty.Free()
+    println books.InsertOne(empty).ok, concern
+    found := books.FindOne(empty)
+    defer found.Free()
+    println concern
+end
+
+func main:
+    refused("postgres://localhost")
+    refused("mongodb+srv://cluster.example")
+    refused("mongodb://localhost:99999")
+    refused("mongodb://localhost/?tls=maybe")
+    refused("mongodb://a,b/?directConnection=true")
+    refused("mongodb://localhost/?authMechanism=PLAIN")
+    refused("mongodb://127.0.0.1:1/?connectTimeoutMS=300")
+
+    sync.Add(wg, 1 as i64)
+    t := spawn(serve)
+    sync.Wait(wg)
+    c := mongodb.Connect(
+        "mongodb://127.0.0.1:" + str.FromInt(PORT as i64) +
+            "/shop?appName=loop&connectTimeoutMS=2000"
+    )
+    println c.Ok(), c.Ping(), api.Len()
+    c.UseServerApi("1")
+    println c.Ping(), api
+    errors(c)
+    books := c.DB("shop").Coll("books")
+    writes(books)
+    reads(books)
+    catalog(c, books)
+    failures(c, books)
+    c.Close()
+    concerns(str.FromInt(PORT as i64))
+    last := mongodb.Connect("mongodb://127.0.0.1:" + str.FromInt(PORT as i64) + "/")
+    down := bson.New().Add("shutdown", 1)
+    defer down.Free()
+    stop := last.RunCommand("admin", down)
+    stop.Free()
+    last.Close()
+    join(t)
+end

@@ -1271,6 +1271,20 @@ int32_t scv_dnn_set_input(void *net, void *mat, double scale, double mean_r,
     (void)height;
     return 0;
 }
+int32_t scv_dnn_has_target(int32_t backend, int32_t target)
+{
+    (void)backend;
+    (void)target;
+    return 0;
+}
+int32_t scv_dnn_set_backend(void *net, int32_t backend, int32_t target)
+{
+    (void)net;
+    (void)backend;
+    (void)target;
+    unsupported("scv_dnn_set_backend");
+    return 0;
+}
 void *scv_dnn_forward(void *net)
 {
     (void)net;

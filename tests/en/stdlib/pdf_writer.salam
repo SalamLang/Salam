@@ -1,0 +1,204 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import pdf
+import image
+import compress
+import device.printer
+import env
+import fs.dir
+import fs
+import io
+import str
+import mem
+
+const OUT := "pdf_writer_out"
+
+func find(b: compress.ByteBuf, needle: str, from: int): int:
+    n := needle.Len()
+    nb := needle as u8*
+    mut i := from
+    until i + n <= b.len:
+        mut k := 0
+        until k < n and compress.BufGet(b, i + k) == (nb[k] as int):
+            k++
+        end
+        if k == n:
+            ret i
+        end
+        i++
+    end
+    ret -1
+end
+
+func count(b: compress.ByteBuf, needle: str): int:
+    mut c := 0
+    mut at := find(b, needle, 0)
+    until at >= 0:
+        c++
+        at = find(b, needle, at + 1)
+    end
+    ret c
+end
+
+func number_at(b: compress.ByteBuf, at: int): int:
+    mut v := 0
+    mut i := at
+    until compress.BufGet(b, i) >= 48 and compress.BufGet(b, i) <= 57:
+        v = v * 10 + compress.BufGet(b, i) - 48
+        i++
+    end
+    ret v
+end
+
+func check_xref(b: compress.ByteBuf): bool:
+    start := find(b, "startxref\n", 0)
+    xref := number_at(b, start + 10)
+    println "xref table", find(b, "xref\n0 ", xref) == xref
+    total := number_at(b, xref + 7)
+    mut good := 0
+    mut id := 1
+    until id < total:
+        row := xref + 7 + str.FromInt(total as i64).Len() + 1 + 20 + (id - 1) * 20
+        off := number_at(b, row)
+        want := str.FromInt(id as i64) + " 0 obj\n"
+        if find(b, want, off) == off:
+            good++
+        end
+        id++
+    end
+    println "objects", total - 1, "offsets ok", good
+    ret good == total - 1
+end
+
+func main:
+    _ := dir.MkdirAll(OUT)
+    mut d := pdf.NewDocument()
+    pdf.SetTitle(d, "Invoice")
+    pdf.SetAuthor(d, "Salam")
+    pdf.SetSubject(d, "Sales")
+    pdf.SetKeywords(d, "invoice, pdf")
+    pdf.SetCreator(d, "pdf_writer test")
+    pdf.SetCreationDate(d, "D:20261222120000Z")
+    pdf.SetCompress(d, false)
+    println "pages", pdf.AddPageA4(d), pdf.PageWidth(d), pdf.PageHeight(d)
+    helv := pdf.AddStandardFont(d, "Helvetica")
+    zar := pdf.AddFont(d, "books/fonts/XB Zar.ttf")
+    println "fonts", helv, zar, pdf.AddStandardFont(d, "Nope"), pdf.LastError(d)
+    println "missing font", pdf.AddFont(d, "books/fonts/missing.ttf")
+
+    pdf.SetFont(d, helv, 10.0)
+    println "width", pdf.TextWidth(d, "Hello")
+    pdf.SetFont(d, zar, 20.0)
+    println "persian wider", pdf.TextWidth(d, "سلام دنیا") > 50.0
+
+    pdf.SetFont(d, helv, 12.0)
+    pdf.DrawText(d, 50.0, 80.0, "Total (USD) 12.5", pdf.AlignLeft)
+    pdf.SetFont(d, zar, 16.0)
+    pdf.DrawText(d, 545.0, 120.0, "سلام دنیا", pdf.AlignRight)
+    pdf.SetStrokeColor(d, 255, 0, 0)
+    pdf.SetLineWidth(d, 1.5)
+    pdf.SetDash(d, 4.0, 2.0)
+    pdf.Line(d, 50.0, 140.0, 545.0, 140.0)
+    pdf.SetDash(d, 0.0, 0.0)
+    pdf.SetFillColor(d, 0, 128, 255)
+    pdf.Rect(d, 50.0, 150.0, 100.0, 40.0, pdf.FillStroke)
+    pdf.Ellipse(d, 300.0, 170.0, 40.0, 20.0, pdf.Stroke)
+    mut img := image.NewFilled(4, 2, image.RGBA(255, 0, 0, 128))
+    image.DrawRectFilled(img, 0, 0, 2, 1, image.RGBA(0, 0, 255, 100))
+    pic := pdf.AddImage(d, img)
+    println "image", pic, pdf.AddImage(d, image.Image {})
+    pdf.DrawImage(d, pic, 50.0, 220.0, 40.0, 20.0)
+    lines := pdf.WrapText(d, "one two three four five six seven eight", 70.0)
+    println "wrapped", lines.Len() > 1
+    println "paragraph end",
+        pdf.DrawParagraph(
+            d, 50.0, 260.0, 120.0, 14.0, "alpha beta gamma delta", pdf.AlignLeft
+        ) > 260.0
+    pdf.AddPage(d, pdf.PageWidthLetter, pdf.PageHeightLetter)
+    pdf.DrawText(d, 306.0, 100.0, "Page two", pdf.AlignCenter)
+    println "page count", pdf.PageCount(d)
+
+    mut jpeg := image.EncodeJPEG(img, 80)
+    println "jpeg",
+        pdf.AddImageBytes(d, jpeg.data, jpeg.len),
+        pdf.AddImageBytes(d, "not a picture" as void*, 13),
+        pdf.LastError(d)
+    compress.BufFree(jpeg)
+    println "png",
+        image.SavePNG(img, OUT + "/pic.png"),
+        pdf.AddImageFile(d, OUT + "/pic.png"),
+        pdf.AddImageFile(d, OUT + "/none.png")
+    mut raw := fs.ReadAllBytes("books/fonts/DejaVuSansMono.ttf")
+    buf := mem.Allocate(raw.Len() as u64)
+    bp := buf as u8*
+    repeat raw.Len() in i:
+        bp[i] = raw.Get(i)
+    end
+    println "font bytes",
+        pdf.AddFontBytes(d, buf, raw.Len()),
+        pdf.AddFontBytes(d, "short" as void*, 5),
+        pdf.LastError(d)
+    mem.Free(buf)
+    raw.Free()
+
+    mut out := pdf.Build(d)
+    println "header", find(out, "%PDF-1.5", 0) == 0, find(out, "%%EOF", 0) > 0
+    println "page objects", count(out, "/Type /Page /Parent"), count(out, "/Count 2")
+    println "letter", find(out, "[0 0 612 792]", 0) > 0
+    println "info",
+        find(out, "/CreationDate (D:20261222120000Z)", 0) > 0,
+        find(out, "/Title <FEFF0049006E0076006F006900630065>", 0) > 0
+    println "fonts used",
+        find(out, "/Subtype /Type0", 0) > 0,
+        find(out, "/BaseFont /Helvetica", 0) > 0,
+        find(out, "/FontFile2", 0) > 0
+    println "tounicode", find(out, "beginbfchar", 0) > 0
+    println "subset small", out.len < 60000
+    println "image streams", count(out, "/Subtype /Image"), find(out, "/SMask", 0) > 0
+    println "ops",
+        find(out, "1 0 0 rg", 0) < 0,
+        find(out, "0 0.502 1 rg", 0) > 0,
+        find(out, " re B\n", 0) > 0,
+        find(out, " m 545 701.89 l S\n", 0) > 0
+    println "xref ok", check_xref(out)
+    println "save", pdf.Save(d, OUT + "/doc.pdf"), fs.Size(OUT + "/doc.pdf") == out.len as i64
+    compress.BufFree(out)
+
+    mut plain := pdf.NewDocument()
+    pdf.AddPage(plain, 100.0, 50.0)
+    pdf.SetFillColor(plain, 10, 20, 30)
+    pdf.Rect(plain, 1.25, 2.5, 3.0, 4.0, pdf.Fill)
+    println "plain page", plain.cur.len > 0, pdf.PageCount(plain)
+    mut packed := pdf.Build(plain)
+    println "packed page", find(packed, "/Filter /FlateDecode", 0) > 0
+    compress.BufFree(packed)
+
+    _ := dir.MkdirAll(OUT + "/bin")
+    _ := io.WriteFile(OUT + "/bin/lpstat", "#!/bin/sh\ncase $1 in\n-r) exit 0;;\nesac\n")
+    _ := io.WriteFile(
+        OUT + "/bin/lp",
+        "#!/bin/sh\nfor a in \"$@\"; do last=$a; done\ncp \"$last\" pdf_writer_out/printed.pdf\necho \"$@\" > pdf_writer_out/lp.log\n"
+    )
+    _ := fs.Chmod(OUT + "/bin/lpstat", 493)
+    _ := fs.Chmod(OUT + "/bin/lp", 493)
+    _ := env.Set("PATH", OUT + "/bin:" + env.Get("PATH"))
+    printed := pdf.Print(d, printer.Job { printer = "Till", copies = 2 })
+    println "print", printed, pdf.LastError(d)
+    println "printed pdf", io.ReadFile(OUT + "/printed.pdf").Substr(0, 8)
+    println "job", io.ReadFile(OUT + "/lp.log").Split(" -- ").Get(0)
+    image.Free(img)
+    pdf.Free(d)
+    pdf.Free(plain)
+    _ := dir.RemoveAll(OUT)
+end

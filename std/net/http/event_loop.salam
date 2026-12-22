@@ -96,6 +96,7 @@ mut _ev_bfile := 0 as i64
 mut _ev_bpath := 0 as i64
 mut _ev_bdone := 0 as i64
 mut _ev_bextra := 0 as i64
+mut _ev_bchunk := 0 as i64
 
 mut _ev_held := 0 as i64
 
@@ -305,6 +306,7 @@ func _ev_init():
         _ev_bpath = _ev_table(_EV_MAX)
         _ev_bdone = _ev_table(_EV_MAX)
         _ev_bextra = _ev_table(_EV_MAX)
+        _ev_bchunk = _ev_table(_EV_MAX)
         _ev_held = _ev_table(_EV_MAX)
         _ev_total = _ev_table(1)
         _ev_owner = _ev_table(_EV_MAX)
@@ -362,6 +364,7 @@ func _ev_keep_body(cid: int, body &: _BodyRead):
     if body.file != null: path = (body.path as void *) as i64 end
     _evs(_ev_bpath, cid, path)
     _evs(_ev_bdone, cid, body.done as i64)
+    _evs(_ev_bchunk, cid, (body.chunk as void *) as i64)
     _evs(_ev_bextra, cid, _io_unread(_evg(_ev_fd, cid)) as i64)
     mut held := 0
     if body.need > 0: held = body.cap end
@@ -373,7 +376,9 @@ end
 func _ev_body_late(cid: int, now: i64, idle: i64): bool:
     if _evg(_ev_bneed, cid) == (0 as i64): ret false end
     mut arrived := _evg(_ev_plen, cid)
-    if _evg(_ev_bfile, cid) != (0 as i64): arrived = _evg(_ev_bdone, cid) end
+    if _evg(_ev_bfile, cid) != (0 as i64) or _evg(_ev_bchunk, cid) != (0 as i64):
+        arrived = _evg(_ev_bdone, cid)
+    end
     got := arrived - _evg(_ev_bfrom, cid) + _evg(_ev_bextra, cid)
     if _slow_reader(_evg(_ev_bsince, cid), got as int): ret true end
     ret idle > (0 as i64) and now - _evg(_ev_last, cid) > idle
@@ -386,6 +391,11 @@ func _ev_drop(cid: int):
     if file != (0 as i64):
         _spool_drop(file as void *, (_evg(_ev_bpath, cid) as void *) as str)
         _evs(_ev_bfile, cid, 0 as i64)
+    end
+    chunk := _evg(_ev_bchunk, cid)
+    if chunk != (0 as i64):
+        _chunked_free((chunk as void *) as _Chunked *)
+        _evs(_ev_bchunk, cid, 0 as i64)
     end
     plen := _evg(_ev_plen, cid)
     if plen > (0 as i64): mem.Free(_evg(_ev_pend, cid) as void *) end
@@ -453,7 +463,8 @@ func _ev_serve(cid: int, scratch: void *, ctl: void *):
         from = _evg(_ev_bfrom, cid) as int,
         since = _evg(_ev_bsince, cid),
         file = _evg(_ev_bfile, cid) as void *,
-        done = _evg(_ev_bdone, cid) as int
+        done = _evg(_ev_bdone, cid) as int,
+        chunk = (_evg(_ev_bchunk, cid) as void *) as _Chunked *
     }
     if body.file != null: body.path = (_evg(_ev_bpath, cid) as void *) as str end
     mut more := true

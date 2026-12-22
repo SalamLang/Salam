@@ -1,0 +1,457 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package http
+
+import mem
+import str
+import sync
+
+const _CK_SIZE := 0
+
+const _CK_DIGITS := 1
+
+const _CK_EXT := 2
+
+const _CK_SIZE_LF := 3
+
+const _CK_DATA := 4
+
+const _CK_DATA_CR := 5
+
+const _CK_DATA_LF := 6
+
+const _CK_TRAILER := 7
+
+const _CK_TRAILER_NAME := 8
+
+const _CK_TRAILER_VALUE := 9
+
+const _CK_TRAILER_LF := 10
+
+const _CK_END_LF := 11
+
+const _CK_DONE := 12
+
+const _CK_MAX_DIGITS := 15
+
+const _CK_MAX_LINE := 4096
+
+const _CK_MAX_TRAILERS := 8192
+
+const _CK_FREE_EXT := 65536
+
+const _CK_SPARE := 64
+
+const _CK_MAX_BUF := 2147483000
+
+const _CK_MAX_WIRE := 1000000000
+
+struct _Chunked:
+    pub state: int = 0
+    pub left: i64 = 0
+    pub digits: int = 0
+    pub line: int = 0
+    pub ext: i64 = 0
+    pub trailers: int = 0
+    pub limit: int = 0
+    pub buf: u8 * = null
+    pub cap: int = 0
+    pub head: int = 0
+    pub len: int = 0
+    pub total: int = 0
+    pub file: void * = null
+    pub path: str = ""
+    pub status: int = 0
+end
+
+func _tchar(b: int): bool:
+    if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122): ret true end
+    if b == 33 or (b >= 35 and b <= 39) or b == 42 or b == 43: ret true end
+    ret b == 45 or b == 46 or (b >= 94 and b <= 96) or b == 124 or b == 126
+end
+
+func _ctl_byte(b: int): bool:
+    ret (b < 32 and b != 9) or b == 127
+end
+
+func _hex_value(b: int): int:
+    if b >= 48 and b <= 57: ret b - 48 end
+    if b >= 65 and b <= 70: ret b - 55 end
+    if b >= 97 and b <= 102: ret b - 87 end
+    ret -1
+end
+
+func _bare_break(head: str, head_len: int): bool:
+    p := head as u8 *
+    mut i := 0
+    until i < head_len:
+        b := p[i] as int
+        if b == 0: ret true end
+        if b == 10 and (i == 0 or p[i - 1] as int != 13): ret true end
+        if b == 13 and (i + 1 >= head_len or p[i + 1] as int != 10): ret true end
+        i++
+    end
+    ret false
+end
+
+func _value_is_chunked(head: str, colon: int, line_end: int): bool:
+    mut vs := colon + 1
+    until vs < line_end and _ows_at(head, vs):
+        vs++
+    end
+    mut ve := line_end
+    until ve > vs and _ows_at(head, ve - 1):
+        ve--
+    end
+    ret ve - vs == 7 and _eq_at_fold(head, vs, "chunked")
+end
+
+func _request_coding(head: str, head_len: int): int:
+    first_end := _scan_crlf(head, 0, head_len)
+    if first_end < 0: ret 0 end
+    mut pos := first_end + 2
+    mut codings := 0
+    mut chunked := false
+    mut bad := false
+    until pos < head_len:
+        line_end := _scan_crlf(head, pos, head_len)
+        if line_end < 0 or line_end >= head_len or line_end == pos: break end
+        colon := _scan_byte(head, pos, line_end, 58)
+        if colon <= pos or _bad_field_name(head, pos, colon):
+            bad = true
+        else colon - pos == 17 and _eq_at_fold(head, pos, "transfer-encoding"):
+            codings++
+            chunked = _value_is_chunked(head, colon, line_end)
+        else colon - pos == 14 and _eq_at_fold(head, pos, "content-length"):
+            bad = true
+        end
+        pos = line_end + 2
+    end
+    if codings == 0: ret 0 end
+    if bad or codings != 1 or not chunked: ret 400 end
+    if first_end < 8 or not _eq_at(head, first_end - 8, "HTTP/1.1"): ret 400 end
+    if _bare_break(head, head_len): ret 400 end
+    ret 1
+end
+
+func _chunked_new(head: str, head_len: int): _Chunked *:
+    c := mem.Allocate(size(_Chunked) as u64) as _Chunked *
+    cap := head_len + _CK_SPARE
+    c[0] = _Chunked { buf = mem.Allocate((cap + 1) as u64) as u8 *, cap = cap }
+    c.limit = _body_limit_for(head)
+    mut pos := 0
+    until pos < head_len:
+        line_end := _scan_crlf(head, pos, head_len)
+        if line_end < 0 or line_end == pos: break end
+        colon := _scan_byte(head, pos, line_end, 58)
+        if not (colon - pos == 17 and _eq_at_fold(head, pos, "transfer-encoding")):
+            n := line_end + 2 - pos
+            mem.Copy(
+                (c.buf as i64 + c.head) as void *,
+                ((head as void *) as i64 + pos) as void *,
+                n as u64
+            )
+            c.head += n
+        end
+        pos = line_end + 2
+    end
+    ret c
+end
+
+func _chunked_reserve(c: _Chunked *, more: int):
+    need := c.head as i64 + c.len as i64 + more as i64 + _CK_SPARE as i64
+    if need <= c.cap as i64: ret end
+    mut cap := (c.cap as i64) * 2
+    if cap < need: cap = need end
+    if cap > _CK_MAX_BUF as i64: cap = _CK_MAX_BUF as i64 end
+    c.buf = mem.Reallocate(c.buf as void *, (cap + 1) as u64) as u8 *
+    c.cap = cap as int
+end
+
+func _chunked_to_file(c: _Chunked *):
+    path := _spool_name()
+    f := _spool_create(path)
+    if f == null:
+        mem.Free(path as void *)
+        c.status = -1
+        ret
+    end
+    c.file = f
+    c.path = path
+    if c.len > 0 and fwrite(
+        (c.buf as i64 + c.head) as void *, 1 as u64, c.len as u64, f
+    ) != (c.len as u64):
+        c.status = -1
+    end
+    c.len = 0
+    c.cap = c.head + _CK_SPARE
+    c.buf = mem.Reallocate(c.buf as void *, (c.cap + 1) as u64) as u8 *
+end
+
+func _chunked_store(c: _Chunked *, data: void *, n: int):
+    if c.file == null and _spool_threshold > 0 and c.total + n > _spool_threshold:
+        _chunked_to_file(c)
+        if c.status != 0: ret end
+    end
+    if c.file != null:
+        if fwrite(data, 1 as u64, n as u64, c.file) != (n as u64): c.status = -1 end
+    else:
+        _chunked_reserve(c, n)
+        mem.Copy((c.buf as i64 + c.head + c.len) as void *, data, n as u64)
+        c.len += n
+    end
+    c.total += n
+end
+
+func _chunked_size_end(c: _Chunked *):
+    if c.left == 0 as i64:
+        c.state = _CK_TRAILER
+        ret
+    end
+    all := c.left + c.total as i64
+    if all > c.limit as i64 or all + c.head as i64 + _CK_SPARE as i64 >= _CK_MAX_BUF as i64:
+        c.status = 413
+        ret
+    end
+    c.state = _CK_DATA
+end
+
+func _chunked_size_byte(c: _Chunked *, b: int):
+    c.line++
+    if c.line > _CK_MAX_LINE:
+        c.status = 400
+        ret
+    end
+    if c.state == _CK_EXT:
+        c.ext++
+        if b == 13:
+            c.state = _CK_SIZE_LF
+        else _ctl_byte(b) or c.ext > (_CK_FREE_EXT + c.total) as i64:
+            c.status = 400
+        end
+        ret
+    end
+    digit := _hex_value(b)
+    if digit >= 0:
+        c.digits++
+        if c.digits > _CK_MAX_DIGITS:
+            c.status = 400
+            ret
+        end
+        c.left = c.left * (16 as i64) + digit as i64
+        c.state = _CK_DIGITS
+    else c.state == _CK_DIGITS and b == 13:
+        c.state = _CK_SIZE_LF
+    else c.state == _CK_DIGITS and b == 59:
+        c.state = _CK_EXT
+    else:
+        c.status = 400
+    end
+end
+
+func _chunked_trailer_byte(c: _Chunked *, b: int):
+    c.trailers++
+    if c.trailers > _CK_MAX_TRAILERS:
+        c.status = 400
+    else c.state == _CK_TRAILER and b == 13:
+        c.state = _CK_END_LF
+    else c.state == _CK_TRAILER and _tchar(b):
+        c.state = _CK_TRAILER_NAME
+    else c.state == _CK_TRAILER_NAME and b == 58:
+        c.state = _CK_TRAILER_VALUE
+    else c.state == _CK_TRAILER_NAME and _tchar(b):
+        c.state = _CK_TRAILER_NAME
+    else c.state == _CK_TRAILER_VALUE and b == 13:
+        c.state = _CK_TRAILER_LF
+    else c.state == _CK_TRAILER_VALUE and not _ctl_byte(b):
+        c.state = _CK_TRAILER_VALUE
+    else c.state == _CK_TRAILER_LF and b == 10:
+        c.state = _CK_TRAILER
+    else c.state == _CK_END_LF and b == 10:
+        c.state = _CK_DONE
+    else:
+        c.status = 400
+    end
+end
+
+func _chunked_byte(c: _Chunked *, b: int):
+    if c.state == _CK_SIZE or c.state == _CK_DIGITS or c.state == _CK_EXT:
+        _chunked_size_byte(c, b)
+    else c.state == _CK_SIZE_LF:
+        if b == 10: _chunked_size_end(c)
+        else:
+            c.status = 400
+        end
+    else c.state == _CK_DATA_CR:
+        if b == 13: c.state = _CK_DATA_LF
+        else:
+            c.status = 400
+        end
+    else c.state == _CK_DATA_LF:
+        if b == 10:
+            c.state = _CK_SIZE
+            c.digits = 0
+            c.line = 0
+        else:
+            c.status = 400
+        end
+    else:
+        _chunked_trailer_byte(c, b)
+    end
+end
+
+func _chunked_feed(c: _Chunked *, data: void *, n: int): int:
+    p := data as u8 *
+    mut i := 0
+    until i < n and c.status == 0 and c.state != _CK_DONE:
+        if c.state == _CK_DATA:
+            mut k := n - i
+            if k as i64 > c.left: k = c.left as int end
+            _chunked_store(c, (data as i64 + i) as void *, k)
+            c.left -= k as i64
+            i += k
+            if c.left == 0 as i64: c.state = _CK_DATA_CR end
+        else:
+            _chunked_byte(c, p[i] as int)
+            i++
+        end
+    end
+    ret i
+end
+
+func _chunked_free(c: _Chunked *):
+    if c.file != null: _spool_drop(c.file, c.path) end
+    if c.buf != null: mem.Free(c.buf as void *) end
+    mem.Free(c as void *)
+end
+
+func _chunked_finish(c: _Chunked *, req_len &: int, spool &: str): str:
+    name := "Content-Length: "
+    end_mark := "\r\n\r\n"
+    num := str.FromInt(c.total as i64)
+    extra := name.Len() + num.Len() + end_mark.Len()
+    _chunked_reserve(c, extra)
+    at := c.buf as i64 + c.head
+    if c.len > 0: mem.MemMove((at + extra) as void *, at as void *, c.len as u64) end
+    mem.Copy(at as void *, name as void *, name.Len() as u64)
+    mem.Copy((at + name.Len()) as void *, num as void *, num.Len() as u64)
+    mem.Copy((at + name.Len() + num.Len()) as void *, end_mark as void *, end_mark.Len() as u64)
+    mem.Free(num as void *)
+    n := c.head + extra + c.len
+    c.buf[n] = 0 as u8
+    if c.file != null:
+        closed := fclose(c.file)
+        c.file = null
+        if closed != 0:
+            remove(c.path)
+            mem.Free(c.path as void *)
+            ret ""
+        end
+        spool = c.path
+    end
+    req_len = n
+    out := c.buf as str
+    c.buf = null
+    ret out
+end
+
+func _read_chunked(
+    fd: i64,
+    scratch: void *,
+    pending &: str,
+    pending_len &: int,
+    req_len &: int,
+    owned &: bool,
+    oversize &: int,
+    spool &: str,
+    nonblock: bool,
+    parked &: bool,
+    body &: _BodyRead
+): str:
+    c := body.chunk
+    until c.status == 0 and c.state != _CK_DONE:
+        if nonblock and not _io_ready(fd, scratch) and _ev_room(c.cap):
+            body.cap = c.cap
+            parked = true
+            ret ""
+        end
+        if _slow_reader(body.since, body.done - body.from + _io_unread(fd)):
+            oversize = 408
+            break
+        end
+        mut unused := 0 as i64
+        state := _tls_await(fd, false, unused, body.since, body.done - body.from)
+        if state < 0: oversize = 408 end
+        if state <= 0: break end
+        got := _io_recv(fd, scratch, _RD_CHUNK)
+        if got <= 0: break end
+        if body.done < _CK_MAX_WIRE: body.done += got end
+        used := _chunked_feed(c, scratch, got)
+        if c.state == _CK_DONE and used < got:
+            pending = _str_of((scratch as i64 + used) as void *, got - used)
+            pending_len = got - used
+        end
+    end
+    body.chunk = null
+    body.need = 0
+    body.cap = 0
+    mut out := ""
+    if c.status > 0:
+        oversize = c.status
+    else c.status == 0 and c.state == _CK_DONE:
+        out = _chunked_finish(c, req_len, spool)
+        owned = req_len > 0
+    end
+    _chunked_free(c)
+    ret out
+end
+
+func _start_chunked(
+    fd: i64,
+    scratch: void *,
+    buf: str,
+    blen: int,
+    head_len: int,
+    pending &: str,
+    pending_len &: int,
+    req_len &: int,
+    owned &: bool,
+    oversize &: int,
+    spool &: str,
+    nonblock: bool,
+    parked &: bool,
+    body &: _BodyRead
+): str:
+    c := _chunked_new(buf, head_len)
+    have := blen - head_len
+    used := _chunked_feed(c, ((buf as void *) as i64 + head_len) as void *, have)
+    if c.status == 0:
+        if c.state != _CK_DONE:
+            _send_continue(fd, buf, head_len)
+        else used < have:
+            pending = _bytes_slice(buf, head_len + used, have - used)
+            pending_len = have - used
+        end
+    end
+    mem.Free(buf as void *)
+    body.chunk = c
+    body.need = 1
+    body.cap = c.cap
+    body.from = blen
+    body.done = blen
+    body.since = sync.NowMs()
+    ret _read_chunked(
+        fd, scratch, pending, pending_len, req_len, owned, oversize, spool, nonblock, parked, body
+    )
+end

@@ -16,6 +16,7 @@ package driver
 import crypto
 import encoding.json
 import fs
+import image
 import io
 import mem
 import os
@@ -488,6 +489,10 @@ const k_pwa_launch := `(function () {
 mut g_pwa := pm.PwaInfo {}
 mut g_pwa_dir := ""
 mut g_pwa_launch := false
+mut g_pwa_any := Vector {} as Vector<str>
+mut g_pwa_any_sizes := Vector {} as Vector<int>
+mut g_pwa_mask := Vector {} as Vector<str>
+mut g_pwa_mask_sizes := Vector {} as Vector<int>
 
 struct PwaFile:
     pub path: str = ""
@@ -553,14 +558,25 @@ func pwa_maskable_name(): str:
     ret str.EndsWith(str.Lower(g_pwa.maskable_icon), ".png") ? "app-icon-maskable.png" : ""
 end
 
-func pwa_maskable_member(root: str): str:
-    name := pwa_maskable_name()
-    if str.Len(name) == 0 or not os.Exists(join_path2(root, name)):
-        ret ""
+func pwa_icon_member(name: str, size: int, purpose: str): str:
+    text := co.I64Toa(size as i64)
+    mut out := "{" + json.Member("src", name) + "," + json.Member("sizes", text + "x" + text) + "," +
+        json.Member("type", "image/png")
+    if str.Len(purpose) > 0:
+        out += "," + json.Member("purpose", purpose)
     end
-    size := co.I64Toa(pwa_icon_size(join_path2(root, name)) as i64)
-    ret ",{" + json.Member("src", name) + "," + json.Member("sizes", size + "x" + size) + "," +
-        json.Member("type", "image/png") + "," + json.Member("purpose", "maskable") + "}"
+    ret out + "}"
+end
+
+func pwa_icon_members(): str:
+    mut out := ""
+    repeat g_pwa_any.Len() in i:
+        out += "," + pwa_icon_member(g_pwa_any.Get(i), g_pwa_any_sizes.Get(i), "")
+    end
+    repeat g_pwa_mask.Len() in i:
+        out += "," + pwa_icon_member(g_pwa_mask.Get(i), g_pwa_mask_sizes.Get(i), "maskable")
+    end
+    ret out
 end
 
 func pwa_copy_icon(lgr &: lg.Logger, source: str, root: str, name: str): bool:
@@ -570,6 +586,139 @@ func pwa_copy_icon(lgr &: lg.Logger, source: str, root: str, name: str): bool:
         ret false
     end
     ret true
+end
+
+func pwa_note(names &: Vector<str>, sizes &: Vector<int>, name: str, size: int):
+    repeat names.Len() in i:
+        if str.Equals(names.Get(i), name):
+            ret
+        end
+    end
+    names.Push(name)
+    sizes.Push(size)
+end
+
+func pwa_resized(lgr &: lg.Logger, picture: image.Image, size: int, root: str, name: str): bool:
+    mut small := image.ResizeArea(picture, size, size)
+    done := not image.IsEmpty(small) and image.SavePNG(small, join_path2(root, name))
+    image.Free(small)
+    if not done:
+        lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("cannot write '%s'"), co.ArgStr(name)))
+    end
+    ret done
+end
+
+func pwa_icon_sizes(
+    lgr &: lg.Logger,
+    source: str,
+    root: str,
+    plain: str,
+    stem: str,
+    wanted: Vector<int>,
+    names &: Vector<str>,
+    sizes &: Vector<int>
+): bool:
+    if not pwa_copy_icon(lgr, source, root, plain):
+        ret false
+    end
+    own := pwa_icon_size(join_path2(root, plain))
+    mut ok := false
+    from := pth.PathIsAbs(source) ? source : join_path2(g_pwa_dir, source)
+    mut picture := image.OpenPNG(from, ok)
+    defer image.Free(picture)
+    if not ok or picture.width != picture.height or own < wanted.Get(0):
+        if own > 0:
+            pwa_note(names, sizes, plain, own)
+        end
+        ret true
+    end
+    mut listed_own := false
+    each size in wanted:
+        if size == own:
+            pwa_note(names, sizes, plain, own)
+            listed_own = true
+        else size < own:
+            name := stem + "-" + co.I64Toa(size as i64) + ".png"
+            if not pwa_resized(lgr, picture, size, root, name):
+                ret false
+            end
+            pwa_note(names, sizes, name, size)
+        end
+    end
+    if not listed_own and own <= wanted.Get(wanted.Len() - 1):
+        pwa_note(names, sizes, plain, own)
+    end
+    ret true
+end
+
+func pwa_given_icons(lgr &: lg.Logger, root: str): bool:
+    each source in g_pwa.icons:
+        from := pth.PathIsAbs(source) ? source : join_path2(g_pwa_dir, source)
+        if not str.EndsWith(str.Lower(source), ".png") or not os.Exists(from) or pwa_icon_size(from) == 0:
+            lg.Log(lgr, lg.PH_DRIVER, lg.LOG_ERROR, co.Format1(i18.Tr("salam.toml: icons: '%s' is not a PNG file"), co.ArgStr(from)))
+            ret false
+        end
+        size := pwa_icon_size(from)
+        name := "app-icon-" + co.I64Toa(size as i64) + ".png"
+        if not pwa_copy_icon(lgr, source, root, name):
+            ret false
+        end
+        pwa_note(g_pwa_any, g_pwa_any_sizes, name, size)
+    end
+    ret true
+end
+
+func pwa_make_icons(lgr &: lg.Logger, root: str): bool:
+    g_pwa_any = Vector {} as Vector<str>
+    g_pwa_any_sizes = Vector {} as Vector<int>
+    g_pwa_mask = Vector {} as Vector<str>
+    g_pwa_mask_sizes = Vector {} as Vector<int>
+    icon := pwa_icon_name()
+    if str.Len(icon) > 0:
+        mut done := false
+        if g_pwa.icons.Len() > 0 or str.EndsWith(icon, ".svg"):
+            done = pwa_copy_icon(lgr, g_pwa.icon, root, icon)
+        else:
+            mut wanted := Vector {} as Vector<int>
+            wanted.Push(48)
+            wanted.Push(72)
+            wanted.Push(96)
+            wanted.Push(128)
+            wanted.Push(144)
+            wanted.Push(152)
+            wanted.Push(192)
+            wanted.Push(256)
+            wanted.Push(384)
+            wanted.Push(512)
+            done = pwa_icon_sizes(lgr, g_pwa.icon, root, icon, "app-icon", wanted, g_pwa_any, g_pwa_any_sizes)
+        end
+        if not done:
+            ret false
+        end
+    end
+    if not pwa_given_icons(lgr, root):
+        ret false
+    end
+    maskable := pwa_maskable_name()
+    if str.Len(maskable) > 0:
+        mut wanted := Vector {} as Vector<int>
+        wanted.Push(192)
+        wanted.Push(512)
+        if not pwa_icon_sizes(
+            lgr, g_pwa.maskable_icon, root, maskable, "app-icon-maskable", wanted, g_pwa_mask, g_pwa_mask_sizes
+        ):
+            ret false
+        end
+    end
+    ret true
+end
+
+func pwa_icon_largest(): int:
+    mut best := 0
+    each size in g_pwa_any_sizes:
+        best = size > best ? size : best
+    end
+    ret best
 end
 
 func pwa_attr(text: str): str:
@@ -745,7 +894,7 @@ func pwa_page(r &: lo.Result, minify_ws: bool):
     end
 end
 
-func pwa_manifest(lgr &: lg.Logger, r: lo.Result, root: str): str:
+func pwa_manifest(lgr &: lg.Logger, r: lo.Result): str:
     mut name := g_pwa.name
     if str.Len(name) == 0:
         name = r.title
@@ -775,18 +924,13 @@ func pwa_manifest(lgr &: lg.Logger, r: lo.Result, root: str): str:
         parts.Push(json.MemberRaw("categories", "[" + json.Str(g_pwa.category) + "]"))
     end
     icon := pwa_icon_name()
-    if str.Len(icon) > 0:
-        size := co.I64Toa(pwa_icon_size(join_path2(root, icon)) as i64)
-        svg := str.EndsWith(icon, ".svg")
-        parts.Push(
-            json.MemberRaw(
-                "icons",
-                "[{" + json.Member("src", icon) + "," + json.Member(
-                    "sizes", svg ? "any" : size + "x" + size
-                ) + "," + json.Member("type", svg ? "image/svg+xml" : "image/png") + "}" +
-                    pwa_maskable_member(root) + "]"
-            )
-        )
+    mut listed := pwa_icon_members()
+    if str.EndsWith(icon, ".svg"):
+        listed = "," + "{" + json.Member("src", icon) + "," + json.Member("sizes", "any") + "," +
+            json.Member("type", "image/svg+xml") + "}" + listed
+    end
+    if str.Len(listed) > 0:
+        parts.Push(json.MemberRaw("icons", "[" + str.Substr(listed, 1, str.Len(listed) - 1) + "]"))
     end
     if g_pwa.shortcut_names.Len() > 0:
         mut items := Vector {} as Vector<str>
@@ -949,6 +1093,12 @@ func pwa_worker(
     each one in built:
         pwa_add(files, one, base_name(one), false)
     end
+    each name in g_pwa_any:
+        pwa_add(files, join_path2(root, name), name, false)
+    end
+    each name in g_pwa_mask:
+        pwa_add(files, join_path2(root, name), name, false)
+    end
     pwa_add_asked(lgr, files, root)
     mut list := ""
     each f in files:
@@ -1011,24 +1161,21 @@ func pwa_write(
     end
     pwa_check_links(lgr)
     icon := pwa_icon_name()
-    if str.Len(icon) > 0 and not pwa_copy_icon(lgr, g_pwa.icon, root, icon):
-        ret false
-    end
     maskable := pwa_maskable_name()
-    if str.Len(maskable) > 0 and not pwa_copy_icon(lgr, g_pwa.maskable_icon, root, maskable):
+    if not pwa_make_icons(lgr, root):
         ret false
     end
     if str.Len(g_pwa.maskable_icon) > 0 and str.Len(maskable) == 0:
         pwa_warn(lgr, i18.Tr("salam.toml: maskable_icon has to be a PNG"))
     end
-    if not str.EndsWith(icon, ".svg") and (str.Len(icon) == 0 or pwa_icon_size(join_path2(root, icon)) < PWA_ICON_MIN):
+    if not str.EndsWith(icon, ".svg") and pwa_icon_largest() < PWA_ICON_MIN:
         pwa_warn(
             lgr,
             i18.Tr("salam.toml: browsers install an app only with an icon in [app]: a PNG of 512 by 512 pixels")
         )
     end
     ret write_file(
-        lgr, join_path2(root, "manifest.webmanifest"), pwa_manifest(lgr, r, root)
+        lgr, join_path2(root, "manifest.webmanifest"), pwa_manifest(lgr, r)
     ) and write_file(lgr, target, pwa_worker(lgr, opt, r, html_path, root, built))
 end
 

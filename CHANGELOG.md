@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Site pages and examples (English and Persian) for `os.shell.open` and `os.winreg`. The examples that open windows or touch the registry are only compiled by the checker.
 - Site pages and examples (English and Persian) for `os.autostart`, `os.lockfile`, `os.power` and `os.service`. The members of `autostart.Scope` and `service.Kind` got Persian names (`کاربر`, `سیستم`, `عامل‌کاربر`, `سرویس‌سیستمی`); the English spellings still work.
 - Site pages in English and Persian for `gui.notify` and `gui.shortcut`, with examples and guides, and tests for both. The Persian name of `shortcut.Registration` is now `نتیجه‌ثبت`, because `ثبت` was also the name of `Register`. Showing real notifications and Windows hotkeys were not tried here; the tests cover the builders, the permission path and the tracked ids.
 - Site pages, examples and tests (English and Persian) for `os.applog`, `os.diagnostics`, `os.settings` and `os.updater`. Fixes found on the way: `os.settings` freed the text of a number or a section key it had just stored, so `SetInt`, `SetIntSection` and `SetBoolSection` wrote garbage into the file; and the Persian names of the diagnostic bundle (`گزینه‌های‌گزارش`, `نتیجه‌گزارش`, `ایجاد گزارش`) no longer contain the keyword `بسته`, which made them unusable in Persian code.

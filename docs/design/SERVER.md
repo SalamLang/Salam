@@ -262,8 +262,15 @@ A route listed in `public/_stream` (one pattern per line, `/slow/*`, same matchi
 its answer before the render. The file is off by default and is not served. The first chunk is `<!doctype html>`,
 the charset and a `rel="preload"` link for the style sheet and the script of the page, so the browser fetches both
 while the server functions of the page run. The second chunk is the page as it would be sent without streaming,
-minus its doctype. The layout and the head are not flushed on their own yet: title, meta and `lang` can change until
-the render ends, so only the preload links are sent early.
+minus its doctype.
+
+When nothing in the program can change the head during the render, the head and the layout up to the first server
+region are sent as a chunk of their own before the render. That holds when no page sets its title, meta or status from
+a server call or a local value (no head markers) and no standard style is rendered on the server (the style block
+is added to the head after the render). The route title of a literal or of a route parameter is already known at that
+point. A route with a prerendered no-state page, and the 404 page, are not flushed early. If the final head ever differs from
+what was sent, the page is sent whole after it and the server logs `early head differs from the final page`. Load
+regions are not streamed one by one: `load(...)` has no streaming yet.
 
 The status line and the headers leave before the render, so a streamed route has these limits:
 

@@ -281,6 +281,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - A top-level `if` (conditional compilation) and a statement `if` share one parser, so a missing `end` gives the same "missing 'end'" message and `elif` gets the same "write 'else'" hint in both.
 - The soft words `go`, `spawn`, `use`, `operator`, `Self` and `throws`, and the link kinds, are read in the file's own language: `go` in an English file and `برو` in a Persian one. A foreign spelling used to be accepted by the parser in either file; it is now an ordinary name there, so it ends in the usual "words next to each other are read as one name" error.
 - After a syntax error inside a function, the compiler no longer piles on the errors that error causes: unused variable and parameter (E059, E062), a missing final `ret` (E071), unreachable or no-effect statements (E070, E110), mixed array elements (E056) and unknown names (E001) are not reported for that function, and unused functions and imports (E066) are not reported while a syntax error is open. Other functions are still checked in full, so a real error elsewhere still shows.
+- The package cache keys of split library units use a word at a time hash instead of SHA-256. On the same 2.3 MB of text the hash costs 36 M instructions instead of 313 M (callgrind), which is about 5% of the instructions of a hello world build with the Salam libc (part of #5160). Old cache entries are not reused once.
 
 ### Fixed
 

@@ -15,7 +15,6 @@ package driver
 import os
 import str
 import time
-import crypto
 import io
 
 include lg "../logger.salam"
@@ -26,7 +25,7 @@ include lv "../llvmgen/llvmgen.salam"
 include lb "../llvm_bridge.salam"
 include ng "../nativegen/nativegen.salam"
 
-const UNIT_CACHE_FORMAT := "salam-unitcache-1"
+const UNIT_CACHE_FORMAT := "salam-unitcache-2"
 const SSR_DEV_ENV := "SALAM_SSR_DEV"
 
 if SALAM_ARCH_X64:
@@ -144,11 +143,65 @@ func unit_cache_seed(
     ) + (o.fp_contract ? "|contract" : "") + "|" + o.libc + "|" + o.cpu + "|" + o.sysroot + "\n" + tool + "\n"
 end
 
+func unit_word(bp: u8*, at: int): u64:
+    ret (bp[at] as u64) | ((bp[at + 1] as u64) << 8) | ((bp[at + 2] as u64) << 16) |
+        ((bp[at + 3] as u64) << 24) | ((bp[at + 4] as u64) << 32) | ((bp[at + 5] as u64) << 40) |
+        ((bp[at + 6] as u64) << 48) | ((bp[at + 7] as u64) << 56)
+end
+
+func unit_mix(a &: u64, b &: u64, w: u64):
+    mut x := (a ^ w) * (11400714819323198485 as u64)
+    x ^= (x >> 29)
+    mut y := (b + w) * (14029467366897019727 as u64)
+    y = ((y << 31) | (y >> 33)) ^ x
+    a = x
+    b = y
+end
+
+func unit_fold(a: u64, b: u64): u64:
+    mut x := a ^ (b * (11400714819323198485 as u64))
+    x = (x ^ (x >> 33)) * (14029467366897019727 as u64)
+    x = (x ^ (x >> 29)) * (11400714819323198485 as u64)
+    ret x ^ (x >> 32)
+end
+
+func unit_feed(text: str, a &: u64, b &: u64):
+    n := str.ByteLen(text)
+    bp := (text as void*) as u8*
+    mut i := 0
+    until i + 8 <= n:
+        unit_mix(a, b, unit_word(bp, i))
+        i += 8
+    end
+    mut tail := (n as u64) << 56
+    mut shift := 0 as u64
+    until i < n:
+        tail |= ((bp[i] as u64) << shift)
+        shift += 8 as u64
+        i++
+    end
+    unit_mix(a, b, tail)
+end
+
+func unit_hex16(sb &: str.StringBuilder, v: u64):
+    digits := "0123456789abcdef"
+    dp := (digits as void*) as u8*
+    repeat 16 in i:
+        nib := ((v >> ((60 - i * 4) as u64)) & (15 as u64)) as int
+        str.BufAppendChar(sb, dp[nib] as int)
+    end
+end
+
 func unit_key(seed: str, text: str): str:
-    mut h := crypto.Sha256New()
-    pkg_feed(h, seed, 0, str.ByteLen(seed))
-    pkg_feed(h, text, 0, str.ByteLen(text))
-    ret pkg_hex(h)
+    mut a := 7640891576956012809 as u64
+    mut b := 5871781006564002453 as u64
+    unit_feed(seed, a, b)
+    unit_feed(text, a, b)
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    unit_hex16(sb, unit_fold(a, b))
+    unit_hex16(sb, unit_fold(b ^ (a >> 7), a))
+    ret str.BufStr(sb)
 end
 
 func pkg_drop(pc: PkgCache, key: str):

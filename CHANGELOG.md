@@ -8,6 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- ssr: a streamed route (`public/_stream`) whose head cannot change during the render now sends the head and the layout before the render, not only the preload links. Part of #6240.
+
 - API handlers: a handler that returns a fresh `Vector<str>` without throwing no longer fails to build with E345: the wrapper frees the list and its texts with `FreeAll`. A local list that is named in two different structs of the output is now freed once instead of kept. Part of #5873.
 
 - `os.dbus`: the bus now frees the values of every reply that `Return` makes. `Return` copies the values it gets, so a handler can return parts of the message, and it frees its own values itself. `CloneValue` and `CloneValues` are new. Fixes #5842.

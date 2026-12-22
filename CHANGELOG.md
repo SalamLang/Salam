@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Site pages in English and Persian for `gui.typeset`: fonts, collections, shaping, paragraph layout, glyph masks and caret editing. Only the bidirectional example runs without a font file; the others are checked to compile and the package tests run them.
 - `salam init --type=api` also writes a `fly.toml` (deploy with `fly deploy`, builds the same Dockerfile, keeps `/data` on a volume) and `deploy/api.service`, a hardened systemd unit for the built server. Part of #1311.
 - `pdf` (`پی دی اف`): write PDF files in pure Salam. Pages of any size, text with the standard fonts or an embedded TrueType font that is cut down to the glyphs used, Persian and Arabic shaping with right to left and mixed order lines and copyable text, paragraphs that wrap, lines, rectangles, ellipses, dashes, JPEG (stored as is) and transparent pictures, document information, `Save`, `Build` and `Print` through `device.printer`. Files were opened with `mutool`, Ghostscript and `pdftotext`; text extraction gave the Persian back in order. A `page:` page is not turned into a PDF (use the browser print window). Part of #5672.
 - Site pages in English and Persian for `gui.window`, with examples that run on headless windows, and Persian twins of the window tests plus a diagnostics test. Native windows were not opened on every system for this.

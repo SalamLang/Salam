@@ -1,0 +1,234 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package bson
+
+import mem
+import str
+
+const _DEC_BIAS := 6176
+const _DEC_MAX_EXP := 6111
+const _DEC_MIN_EXP := -6176
+const _DEC_DIGITS := 34
+
+@en "Decimal128"
+@fa "اعشاری۱۲۸"
+pub struct Decimal128:
+    @en "hi"
+    @fa "بالا"
+    pub hi: i64 = 0
+
+    @en "lo"
+    @fa "پایین"
+    pub lo: i64 = 0
+
+    @en "ToStr"
+    @fa "به رشته"
+    pub func ToStr(): str:
+        ret _dec_to_str(this.hi, this.lo)
+    end
+end
+
+func _limb_mul_add(limbs: i64*, mul: i64, add: i64):
+    mut carry := add
+    repeat 4 in i:
+        v := limbs[i] * mul + carry
+        limbs[i] = v & 4294967295
+        carry = v >> 32
+    end
+end
+
+func _limb_div10(limbs: i64*): int:
+    mut rem := 0 as i64
+    repeat 3 to 0 in i:
+        v := rem * 4294967296 + limbs[i]
+        limbs[i] = v / 10
+        rem = v % 10
+    end
+    ret rem as int
+end
+
+func _limbs_zero(limbs: i64*): bool:
+    ret limbs[0] == 0 and limbs[1] == 0 and limbs[2] == 0 and limbs[3] == 0
+end
+
+func _dec_coefficient(limbs: i64*, digits: u8*): int:
+    mut n := 0
+    until true:
+        digits[n] = (_limb_div10(limbs) + ('0' as int)) as u8
+        n++
+        if _limbs_zero(limbs) or n >= 40: break end
+    end
+    ret n
+end
+
+func _dec_to_str(hi: i64, lo: i64): str:
+    negative := ((hi >> 63) & 1) == 1
+    combination := (hi >> 58) & 31
+    if combination == 31: ret str.Clone("NaN") end
+    if combination == 30: ret str.Clone(negative ? "-Infinity" : "Infinity") end
+    limbs := mem.AllocateZeroed(32 as u64) as i64*
+    defer mem.Free(limbs as void*)
+    mut exponent := 0
+    if ((hi >> 61) & 3) == 3:
+        exponent = ((hi >> 47) & 16383) as int - _DEC_BIAS
+    else:
+        exponent = ((hi >> 49) & 16383) as int - _DEC_BIAS
+        limbs[0] = lo & 4294967295
+        limbs[1] = (lo >> 32) & 4294967295
+        limbs[2] = hi & 4294967295
+        limbs[3] = (hi >> 32) & 131071
+        if limbs[3] > 126541 or (limbs[3] == 126541 and limbs[2] > 3013363949):
+            limbs[0] = 0
+            limbs[1] = 0
+            limbs[2] = 0
+            limbs[3] = 0
+        end
+    end
+    digits := mem.Allocate(48 as u64) as u8*
+    defer mem.Free(digits as void*)
+    n := _dec_coefficient(limbs, digits)
+    adjusted := exponent + n - 1
+    mut out := str.NewBuilder()
+    defer str.BufFree(out)
+    if negative: str.BufAppend(out, "-") end
+    if exponent <= 0 and adjusted >= -6:
+        point := n + exponent
+        if point <= 0:
+            str.BufAppend(out, "0.")
+            repeat -point:
+                str.BufAppend(out, "0")
+            end
+        end
+        repeat n to 1 in i:
+            str.BufAppendChar(out, digits[i - 1] as int)
+            if point > 0 and i - 1 == n - point and i > 1: str.BufAppend(out, ".") end
+        end
+    else:
+        str.BufAppendChar(out, digits[n - 1] as int)
+        if n > 1:
+            str.BufAppend(out, ".")
+            repeat n - 1 to 1 in i:
+                str.BufAppendChar(out, digits[i - 1] as int)
+            end
+        end
+        str.BufAppend(out, adjusted >= 0 ? "E+" : "E")
+        str.BufAppendInt(out, adjusted as i64)
+    end
+    ret str.Clone(str.BufStr(out))
+end
+
+func _dec_special(text: str, ok &: bool): Decimal128:
+    lower := str.Lower(text)
+    defer mem.Free(lower as void*)
+    ok = true
+    if lower == "nan": ret Decimal128 { hi = 31 as i64 << 58 } end
+    if lower == "inf" or lower == "+inf" or lower == "infinity" or lower == "+infinity":
+        ret Decimal128 { hi = 30 as i64 << 58 }
+    end
+    if lower == "-inf" or lower == "-infinity":
+        ret Decimal128 { hi = (30 as i64 << 58) | (1 as i64 << 63) }
+    end
+    ok = false
+    ret Decimal128 {}
+end
+
+@en "ParseDecimal128"
+@fa "تجزیه اعشاری۱۲۸"
+pub func ParseDecimal128(text: str, ok &: bool): Decimal128:
+    mut special := false
+    out := _dec_special(text, special)
+    if special:
+        ok = true
+        ret out
+    end
+    ok = false
+    p := text as void* as u8*
+    total := text.Len()
+    mut at := 0
+    mut negative := false
+    if at < total and (p[at] == ('-' as u8) or p[at] == ('+' as u8)):
+        negative = p[at] == ('-' as u8)
+        at++
+    end
+    digits := mem.Allocate((total + 1) as u64) as u8*
+    defer mem.Free(digits as void*)
+    mut n := 0
+    mut seen := false
+    mut point := false
+    mut exponent := 0
+    until at < total:
+        c := p[at] as int
+        if c >= '0' as int and c <= '9' as int:
+            seen = true
+            if point: exponent-- end
+            if n > 0 or c != '0' as int:
+                digits[n] = c as u8
+                n++
+            end
+        else c == '.' as int and not point:
+            point = true
+        else:
+            break
+        end
+        at++
+    end
+    if not seen: ret Decimal128 {} end
+    if at < total:
+        if p[at] != ('e' as u8) and p[at] != ('E' as u8): ret Decimal128 {} end
+        at++
+        mut sign := 1
+        if at < total and (p[at] == ('-' as u8) or p[at] == ('+' as u8)):
+            if p[at] == ('-' as u8): sign = -1 end
+            at++
+        end
+        if at >= total: ret Decimal128 {} end
+        mut e := 0
+        until at < total:
+            c := p[at] as int
+            if c < '0' as int or c > '9' as int: ret Decimal128 {} end
+            if e < 1000000: e = e * 10 + c - ('0' as int) end
+            at++
+        end
+        exponent += sign * e
+    end
+    until n > _DEC_DIGITS or (n > 0 and exponent < _DEC_MIN_EXP):
+        if digits[n - 1] != ('0' as u8): ret Decimal128 {} end
+        n--
+        exponent++
+    end
+    if n == 0:
+        if exponent > _DEC_MAX_EXP: exponent = _DEC_MAX_EXP end
+        if exponent < _DEC_MIN_EXP: exponent = _DEC_MIN_EXP end
+    end
+    mut padding := 0
+    until exponent > _DEC_MAX_EXP:
+        if n + padding >= _DEC_DIGITS: ret Decimal128 {} end
+        padding++
+        exponent--
+    end
+    if exponent < _DEC_MIN_EXP: ret Decimal128 {} end
+    limbs := mem.AllocateZeroed(32 as u64) as i64*
+    defer mem.Free(limbs as void*)
+    repeat n in i:
+        _limb_mul_add(limbs, 10, (digits[i] as int - ('0' as int)) as i64)
+    end
+    repeat padding:
+        _limb_mul_add(limbs, 10, 0)
+    end
+    mut hi := ((exponent + _DEC_BIAS) as i64) << 49
+    hi |= (limbs[3] << 32) | limbs[2]
+    if negative: hi |= 1 as i64 << 63 end
+    ok = true
+    ret Decimal128 { hi = hi, lo = (limbs[1] << 32) | limbs[0] }
+end

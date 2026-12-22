@@ -17,6 +17,7 @@ package ftp
 
 import net.tcp
 import tls
+import sync
 import conv
 import mem
 import str
@@ -34,6 +35,7 @@ const _GREETING_MS := 30000
 const _CLOSE_WAIT_MS := 30000
 
 mut _tls_slots := Vector {} as Vector<tls.Conn>
+mut _tls_mu := sync.NewMutex()
 
 struct DataConn:
     pub conn: tcp.Conn = tcp.Conn {}
@@ -107,6 +109,27 @@ pub struct Client:
     @en "tls_cfg"
     @fa "پیکربندی تی‌ال‌اس"
     pub tls_cfg: tls.Config = tls.Config {}
+end
+
+func _tls_store(tc: tls.Conn): int:
+    sync.Lock(_tls_mu)
+    _tls_slots.Push(tc)
+    idx := _tls_slots.Len() - 1
+    sync.Unlock(_tls_mu)
+    ret idx
+end
+
+func _tls_get(idx: int): tls.Conn:
+    sync.Lock(_tls_mu)
+    tc := _tls_slots.Get(idx)
+    sync.Unlock(_tls_mu)
+    ret tc
+end
+
+func _tls_put(idx: int, tc: tls.Conn):
+    sync.Lock(_tls_mu)
+    _tls_slots.Set(idx, tc)
+    sync.Unlock(_tls_mu)
 end
 
 func _bytes_new(cap: int): Bytes:
@@ -201,9 +224,9 @@ end
 func _fill(c &: Client): bool:
     mut chunk := ""
     if c.secure:
-        mut tc := _tls_slots.Get(c.tls_idx)
+        mut tc := _tls_get(c.tls_idx)
         chunk = tls.Read(tc, 4096)
-        _tls_slots.Set(c.tls_idx, tc)
+        _tls_put(c.tls_idx, tc)
     else:
         chunk = tcp.Read(c.conn, 4096)
     end
@@ -279,9 +302,9 @@ func _send(c &: Client, line: str): int:
     data := line + "\r\n"
     mut n := 0
     if c.secure:
-        mut tc := _tls_slots.Get(c.tls_idx)
+        mut tc := _tls_get(c.tls_idx)
         n = tls.Write(tc, data)
-        _tls_slots.Set(c.tls_idx, tc)
+        _tls_put(c.tls_idx, tc)
     else:
         n = tcp.Write(c.conn, data)
     end
@@ -690,8 +713,7 @@ pub func AuthTLSWith(c &: Client, cfg: tls.Config): bool:
         tls.Detach(dead)
         ret false
     end
-    _tls_slots.Push(tc)
-    c.tls_idx = _tls_slots.Len() - 1
+    c.tls_idx = _tls_store(tc)
     c.secure = true
     _free_text(c.rxbuf)
     c.rxbuf = ""
@@ -752,9 +774,9 @@ pub func Quit(c &: Client):
     if tcp.ConnOk(c.conn):
         _bye := _cmd(c, "QUIT")
         if c.secure:
-            mut tc := _tls_slots.Get(c.tls_idx)
+            mut tc := _tls_get(c.tls_idx)
             tls.Close(tc)
-            _tls_slots.Set(c.tls_idx, tc)
+            _tls_put(c.tls_idx, tc)
             c.secure = false
         else:
             tcp.Close(c.conn)

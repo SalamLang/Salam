@@ -17,6 +17,7 @@ import compress
 import mem
 import net.internal.rawsock
 import tls
+import sync
 
 @en "H2_TRANSPORT_PLAIN"
 @fa "انتقال ساده"
@@ -26,6 +27,7 @@ pub const H2_TRANSPORT_PLAIN := 0
 pub const H2_TRANSPORT_TLS := 1
 
 mut _tls_conns := TlsBox {}
+mut _tls_mu := sync.NewMutex()
 
 @en "Transport"
 @fa "ترابری"
@@ -44,11 +46,39 @@ pub struct Transport:
     pub ok: bool = false
 end
 
+func _tls_add(c: tls.Conn): int:
+    sync.Lock(_tls_mu)
+    _tls_conns.items.Push(c)
+    id := _tls_conns.items.Len() - 1
+    sync.Unlock(_tls_mu)
+    ret id
+end
+
+func _tls_count(): int:
+    sync.Lock(_tls_mu)
+    n := _tls_conns.items.Len()
+    sync.Unlock(_tls_mu)
+    ret n
+end
+
+func _tls_conn(id: int): tls.Conn:
+    sync.Lock(_tls_mu)
+    c := _tls_conns.items.Get(id)
+    sync.Unlock(_tls_mu)
+    ret c
+end
+
+func _tls_keep(id: int, c: tls.Conn):
+    sync.Lock(_tls_mu)
+    _tls_conns.items.Set(id, c)
+    sync.Unlock(_tls_mu)
+end
+
 func _tx_send(t &: Transport, p: void*, n: int): int:
     if t.kind == H2_TRANSPORT_TLS:
-        mut c := _tls_conns.items.Get(t.sec_id)
+        mut c := _tls_conn(t.sec_id)
         r := tls.WriteBytes(c, p, n)
-        _tls_conns.items.Set(t.sec_id, c)
+        _tls_keep(t.sec_id, c)
         ret r
     end
     ret rawsock.SendBytes(rawsock.FromFd(t.fd), p, n)
@@ -56,9 +86,9 @@ end
 
 func _tx_recv(t &: Transport, p: void*, n: int): int:
     if t.kind == H2_TRANSPORT_TLS:
-        mut c := _tls_conns.items.Get(t.sec_id)
+        mut c := _tls_conn(t.sec_id)
         r := tls.ReadBytes(c, p, n)
-        _tls_conns.items.Set(t.sec_id, c)
+        _tls_keep(t.sec_id, c)
         ret r
     end
     ret rawsock.RecvBytes(rawsock.FromFd(t.fd), p, n)
@@ -129,8 +159,7 @@ end
 pub func TLSTransport(c: tls.Conn): Transport:
     mut t := Transport {}
     t.kind = H2_TRANSPORT_TLS
-    _tls_conns.items.Push(c)
-    t.sec_id = _tls_conns.items.Len() - 1
+    t.sec_id = _tls_add(c)
     t.ok = tls.ConnOk(c)
     ret t
 end
@@ -139,10 +168,10 @@ end
 @fa "بستن ترابری"
 pub func CloseTransport(t &: Transport):
     if t.kind == H2_TRANSPORT_TLS:
-        if t.sec_id >= 0 and t.sec_id < _tls_conns.items.Len():
-            mut c := _tls_conns.items.Get(t.sec_id)
+        if t.sec_id >= 0 and t.sec_id < _tls_count():
+            mut c := _tls_conn(t.sec_id)
             tls.Close(c)
-            _tls_conns.items.Set(t.sec_id, c)
+            _tls_keep(t.sec_id, c)
         end
     else:
         if t.fd >= 0: rawsock.Close(rawsock.FromFd(t.fd)) end

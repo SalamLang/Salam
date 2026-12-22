@@ -1,0 +1,245 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package aac
+
+import math
+
+const _RATES := [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+const _MAX_Q := 8192
+
+struct _Bits:
+    pub p: u8* = null
+    pub size: int = 0
+    pub pos: int = 0
+    pub over: bool = false
+end
+
+struct _Chan:
+    pub seq: int = 0
+    pub shape: int = 0
+    pub max_sfb: int = 0
+    pub ngroups: int = 1
+    pub gain: int = 0
+    pub glen: int* = null
+    pub cb: int* = null
+    pub sfv: int* = null
+    pub q: int* = null
+    pub spec: f64* = null
+    pub pulse_n: int = 0
+    pub pulse_start: int = 0
+    pub pulse_off: int* = null
+    pub pulse_amp: int* = null
+    pub tns_on: bool = false
+    pub tns_n: int* = null
+    pub tns_len: int* = null
+    pub tns_ord: int* = null
+    pub tns_dir: int* = null
+    pub tns_coef: f64* = null
+end
+
+struct _AacState:
+    pub ready: bool = false
+    pub rate: int = 0
+    pub rate_index: int = 0
+    pub channels: int = 0
+    pub config: int = 0
+    pub err: bool = false
+    pub noise: i64 = 0
+    pub common: bool = false
+    pub ms_mode: int = 0
+    pub tree: int* = null
+    pub roots: int* = null
+    pub pow43: f64* = null
+    pub ms: int* = null
+    pub overlap: f64* = null
+    pub prev_shape: int* = null
+    pub buf: f64* = null
+    pub tmp: f64* = null
+    pub wl: f64* = null
+    pub ws: f64* = null
+    pub kl: f64* = null
+    pub ks: f64* = null
+    pub dl: _Dct = _Dct {}
+    pub ds: _Dct = _Dct {}
+    pub c0: _Chan = _Chan {}
+    pub c1: _Chan = _Chan {}
+end
+
+func _new_chan(): _Chan:
+    mut c := _Chan {}
+    c.glen = _ints(8)
+    c.cb = _ints(512)
+    c.sfv = _ints(512)
+    c.q = _ints(1024)
+    c.spec = _f64s(1024)
+    c.pulse_off = _ints(4)
+    c.pulse_amp = _ints(4)
+    c.tns_n = _ints(8)
+    c.tns_len = _ints(24)
+    c.tns_ord = _ints(24)
+    c.tns_dir = _ints(24)
+    c.tns_coef = _f64s(24 * 24)
+    ret c
+end
+
+func _free_chan(c &: _Chan):
+    _drop(c.glen as void*)
+    _drop(c.cb as void*)
+    _drop(c.sfv as void*)
+    _drop(c.q as void*)
+    _drop(c.spec as void*)
+    _drop(c.pulse_off as void*)
+    _drop(c.pulse_amp as void*)
+    _drop(c.tns_n as void*)
+    _drop(c.tns_len as void*)
+    _drop(c.tns_ord as void*)
+    _drop(c.tns_dir as void*)
+    _drop(c.tns_coef as void*)
+    c.glen = null
+    c.cb = null
+    c.sfv = null
+    c.q = null
+    c.spec = null
+    c.pulse_off = null
+    c.pulse_amp = null
+    c.tns_n = null
+    c.tns_len = null
+    c.tns_ord = null
+    c.tns_dir = null
+    c.tns_coef = null
+end
+
+func _tree_insert(s &: _AacState, book: int, sym: int, code: int, len: int, count &: int):
+    mut node := s.roots[book]
+    repeat len in i:
+        bit := (code >> (len - 1 - i)) & 1
+        at := 2 * node + bit
+        if i == len - 1:
+            s.tree[at] = -(sym + 1)
+        else:
+            mut nxt := s.tree[at]
+            if nxt <= 0:
+                count++
+                nxt = count
+                s.tree[at] = nxt
+            end
+            node = nxt
+        end
+    end
+end
+
+func _build_trees(s &: _AacState):
+    mut total := 0
+    repeat 1362 in i:
+        total += _HC_BITS[i]
+    end
+    s.tree = _ints(2 * (total + 16))
+    s.roots = _ints(12)
+    mut count := 0
+    repeat 12 in book:
+        count++
+        s.roots[book] = count
+        first := _HC_AT[book]
+        last := _HC_AT[book + 1]
+        mut sym := 0
+        mut i := first
+        until i < last:
+            _tree_insert(s, book, sym, _HC_CODE[i], _HC_BITS[i], count)
+            sym++
+            i++
+        end
+    end
+end
+
+func _rate_index(rate: int): int:
+    repeat 13 in i:
+        if _RATES[i] == rate:
+            ret i
+        end
+    end
+    ret -1
+end
+
+func _state_free(s &: _AacState):
+    _drop(s.tree as void*)
+    _drop(s.roots as void*)
+    _drop(s.pow43 as void*)
+    _drop(s.ms as void*)
+    _drop(s.overlap as void*)
+    _drop(s.prev_shape as void*)
+    _drop(s.buf as void*)
+    _drop(s.tmp as void*)
+    _drop(s.wl as void*)
+    _drop(s.ws as void*)
+    _drop(s.kl as void*)
+    _drop(s.ks as void*)
+    s.tree = null
+    s.roots = null
+    s.pow43 = null
+    s.ms = null
+    s.overlap = null
+    s.prev_shape = null
+    s.buf = null
+    s.tmp = null
+    s.wl = null
+    s.ws = null
+    s.kl = null
+    s.ks = null
+    if s.dl.m != 0:
+        _free_dct(s.dl)
+        _free_dct(s.ds)
+    end
+    if s.c0.q != null:
+        _free_chan(s.c0)
+        _free_chan(s.c1)
+    end
+    s.ready = false
+end
+
+func _state_new(rate: int, channels: int, config: int): _AacState:
+    mut s := _AacState {}
+    index := _rate_index(rate)
+    if index < 0 or channels < 1 or channels > 8:
+        ret s
+    end
+    s.rate = rate
+    s.rate_index = index
+    s.channels = channels
+    s.config = config
+    s.noise = 0x1f2e3d4c
+    _build_trees(s)
+    s.pow43 = _f64s(_MAX_Q)
+    repeat _MAX_Q in i:
+        s.pow43[i] = math.Pow(i as f64, 4.0 / 3.0)
+    end
+    s.ms = _ints(512)
+    s.overlap = _f64s(channels * 1024)
+    s.prev_shape = _ints(channels)
+    s.buf = _f64s(2048)
+    s.tmp = _f64s(2048)
+    s.wl = _f64s(1024)
+    s.ws = _f64s(128)
+    s.kl = _f64s(1024)
+    s.ks = _f64s(128)
+    _sine_window(s.wl, 1024)
+    _sine_window(s.ws, 128)
+    _kbd_window(s.kl, 1024, 4.0)
+    _kbd_window(s.ks, 128, 6.0)
+    s.dl = _new_dct(1024)
+    s.ds = _new_dct(128)
+    s.c0 = _new_chan()
+    s.c1 = _new_chan()
+    s.ready = true
+    ret s
+end

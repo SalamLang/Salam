@@ -1,0 +1,284 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+@en "aac"
+@fa "ای ای سی"
+package aac
+
+import archive
+import audio
+import compress
+import math
+
+@en "FrameSamples"
+@fa "نمونه های فریم"
+pub const FrameSamples := 1024
+
+@en "MaxChannels"
+@fa "بیشینه کانال"
+pub const MaxChannels := 8
+
+@en "ObjectLC"
+@fa "شیء ال سی"
+pub const ObjectLC := 2
+
+@en "Decoder"
+@fa "کدگشا"
+pub struct Decoder:
+    @en "state"
+    @fa "وضعیت"
+    pub state: _AacState = _AacState {}
+    @en "Ready"
+    @fa "آماده است"
+    pub func Ready(): bool:
+        ret this.state.ready
+    end
+    @en "Rate"
+    @fa "نرخ"
+    pub func Rate(): int:
+        ret this.state.rate
+    end
+    @en "Channels"
+    @fa "کانال ها"
+    pub func Channels(): int:
+        ret this.state.channels
+    end
+    @en "Decode"
+    @fa "کدگشایی"
+    pub func Decode(data: u8*, size: int, ok &: bool): audio.Clip:
+        ok = false
+        if not this.state.ready or data == null or size <= 0:
+            ret audio.Clip {}
+        end
+        mut out := audio.New(this.state.rate, this.state.channels, FrameSamples)
+        if audio.Data(out) == null:
+            audio.Free(out)
+            ret audio.Clip {}
+        end
+        out.bits = 16
+        ok = _block(this.state, data, 0, size, audio.Data(out), 0, this.state.channels)
+        if not ok:
+            audio.Free(out)
+            ret audio.Clip {}
+        end
+        ret out
+    end
+    @en "Reset"
+    @fa "بازنشانی"
+    pub func Reset():
+        if this.state.ready:
+            repeat this.state.channels * 1024 in i:
+                this.state.overlap[i] = 0.0
+            end
+            repeat this.state.channels in i:
+                this.state.prev_shape[i] = 0
+            end
+            this.state.noise = 0x1f2e3d4c
+        end
+    end
+    @en "Free"
+    @fa "آزادسازی"
+    pub func Free():
+        _state_free(this.state)
+    end
+end
+
+func _be(p: u8*, at: int, n: int): int:
+    mut v := 0
+    repeat n in i:
+        v = (v << 8) | (p[at + i] as int)
+    end
+    ret v
+end
+
+func _adts_header(p: u8*, at: int, n: int, len &: int, head &: int, rate &: int, cfg &: int): bool:
+    if at + 7 > n or p[at] != (255 as u8) or (((p[at + 1] as int) & 0xf6) != 0xf0):
+        ret false
+    end
+    protect := (p[at + 1] as int) & 1
+    profile := ((p[at + 2] as int) >> 6) & 3
+    index := ((p[at + 2] as int) >> 2) & 15
+    cfg = (((p[at + 2] as int) & 1) << 2) | (((p[at + 3] as int) >> 6) & 3)
+    len = (((p[at + 3] as int) & 3) << 11) | ((p[at +
+        4] as int) << 3) | (((p[at + 5] as int) >> 5) & 7)
+    blocks := (p[at + 6] as int) & 3
+    head = 7
+    if protect == 0:
+        head = 9
+    end
+    if profile != 1 or index >= 13 or cfg < 1 or cfg > 6 or blocks != 0 or len < head or at +
+        len > n:
+        ret false
+    end
+    rate = _RATES[index]
+    ret true
+end
+
+@en "NewDecoder"
+@fa "کدگشای نو"
+pub func NewDecoder(rate: int, channels: int): Decoder:
+    mut d := Decoder {}
+    d.state = _state_new(rate, channels, channels)
+    ret d
+end
+
+@en "NewDecoderFromConfig"
+@fa "کدگشای نو از پیکربندی"
+pub func NewDecoderFromConfig(config: u8*, size: int, ok &: bool): Decoder:
+    mut d := Decoder {}
+    ok = false
+    if config == null or size < 2:
+        ret d
+    end
+    mut b := _Bits { p = config, size = size * 8 }
+    mut object := _bits(b, 5)
+    if object == 31:
+        object = 32 + _bits(b, 6)
+    end
+    index := _bits(b, 4)
+    mut rate := 0
+    if index == 15:
+        rate = _bits(b, 24)
+    else index < 13:
+        rate = _RATES[index]
+    end
+    cfg := _bits(b, 4)
+    if b.over or object != ObjectLC or rate == 0 or cfg < 1 or cfg > 6:
+        ret d
+    end
+    if _bits(b, 1) != 0:
+        ret d
+    end
+    mut channels := cfg
+    if cfg == 6:
+        channels = 6
+    end
+    d.state = _state_new(rate, channels, cfg)
+    ok = d.state.ready
+    ret d
+end
+
+@en "IsADTS"
+@fa "ای دی تی اس است"
+pub func IsADTS(p: void*, n: int): bool:
+    mut len := 0
+    mut head := 0
+    mut rate := 0
+    mut cfg := 0
+    ret p != null and _adts_header(p as u8*, 0, n, len, head, rate, cfg)
+end
+
+@en "ProbeADTS"
+@fa "بررسی ای دی تی اس"
+pub func ProbeADTS(p: void*, n: int, ok &: bool): audio.Info:
+    mut info := audio.Info {}
+    ok = false
+    if p == null:
+        ret info
+    end
+    bytes := p as u8*
+    mut at := 0
+    mut frames := 0
+    mut rate := 0
+    mut cfg := 0
+    mut len := 0
+    mut head := 0
+    mut r := 0
+    mut c := 0
+    until _adts_header(bytes, at, n, len, head, r, c):
+        if frames == 0:
+            rate = r
+            cfg = c
+        else r != rate or c != cfg:
+            break
+        end
+        frames++
+        at += len
+    end
+    if frames == 0:
+        ret info
+    end
+    info.rate = rate
+    info.channels = cfg
+    info.bits = 16
+    info.frames = frames * FrameSamples
+    info.vbr = true
+    info.duration = (info.frames as f64) / (rate as f64)
+    info.bitrate = ((at as f64) * 8.0 / info.duration) as int
+    ok = true
+    ret info
+end
+
+@en "DecodeADTS"
+@fa "کدگشایی ای دی تی اس"
+pub func DecodeADTS(p: void*, n: int, ok &: bool): audio.Clip:
+    info := ProbeADTS(p, n, ok)
+    if not ok:
+        ret audio.Clip {}
+    end
+    ok = false
+    bytes := p as u8*
+    mut d := NewDecoder(info.rate, info.channels)
+    if not d.Ready():
+        ret audio.Clip {}
+    end
+    mut out := audio.New(info.rate, info.channels, info.frames)
+    if audio.Data(out) == null:
+        d.Free()
+        audio.Free(out)
+        ret audio.Clip {}
+    end
+    out.bits = 16
+    dst := audio.Data(out)
+    mut at := 0
+    mut frame := 0
+    mut len := 0
+    mut head := 0
+    mut r := 0
+    mut c := 0
+    mut fine := true
+    until fine and frame * FrameSamples < info.frames:
+        if not _adts_header(bytes, at, n, len, head, r, c):
+            fine = false
+        else:
+            fine = _block(
+                d.state, bytes, at + head, len - head, dst, frame * FrameSamples, info.channels
+            )
+        end
+        if fine:
+            at += len
+            frame++
+        end
+    end
+    d.Free()
+    if not fine:
+        audio.Free(out)
+        ret audio.Clip {}
+    end
+    ok = true
+    ret out
+end
+
+@en "OpenADTS"
+@fa "بازکردن ای دی تی اس"
+pub func OpenADTS(path: str, ok &: bool): audio.Clip:
+    mut read_ok := false
+    mut buf := archive.ReadBinaryFile(path, read_ok)
+    ok = false
+    if not read_ok:
+        ret audio.Clip {}
+    end
+    out := DecodeADTS(buf.data, buf.len, ok)
+    compress.BufFree(buf)
+    ret out
+end

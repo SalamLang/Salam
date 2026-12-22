@@ -1,0 +1,264 @@
+import ai.ort
+import os
+import mem
+
+func model(path: str, text: str):
+    _w := os.WriteFile(path, text)
+end
+
+func tensor(dtype: int, shape: Vector<i64>, values: Vector<i64>): ort.Tensor throw:
+    mut t := try ort.NewTensor(dtype, shape)
+    mut i := 0
+    until i < values.Len():
+        t.SetInt(i as i64, values.Get(i))
+        i++
+    end
+    ret t
+end
+
+func shape2(a: int, b: int): Vector<i64>:
+    mut s := Vector {} as Vector<i64>
+    s.Push(a as i64)
+    s.Push(b as i64)
+    ret s
+end
+
+func show_providers():
+    mut list := ort.Providers()
+    each p in list:
+        println "provider", p
+        mem.Free(p as void*)
+    end
+    list.Free()
+end
+
+func main:
+    ort.UseMock(true)
+    println ort.IsSupported(), ort.Version()
+    show_providers()
+    println ort.HasProvider("CPU"), ort.HasProvider("cuda"), ort.HasProvider("nothing")
+    println ort.Float32, ort.Uint8, ort.Int32, ort.Int64, ort.Float64
+
+    dir := "/tmp/salam_ort_en"
+    _d := os.MkdirAll(dir)
+    add := dir + "/add.mock"
+    model(add, "mock-ort 1\ninput a f32 2 2\ninput b f32 2 2\noutput y\nop add a b y\n")
+    mm := dir + "/mm.mock"
+    model(mm, "mock-ort 1\ninput a i64 2 3\ninput b i64 3 2\noutput c\nop matmul a b c\n")
+    chain := dir + "/chain.mock"
+    model(chain, "mock-ort 1\ninput x u8 -1 2\noutput z\nop mul x x y\nop relu y z\n")
+
+    try:
+        mut s := try ort.Load(add)
+        println s.inputs.Len(),
+            s.outputs.Len(),
+            s.inputs.Get(0).name,
+            s.inputs.Get(0).dtype,
+            s.outputs.Get(0).name
+        println s.providers.Get(0), s.providers.Len(), s.mock
+        mut va := Vector {} as Vector<f64>
+        va.Push(1.5)
+        va.Push(-2.0)
+        va.Push(3.0)
+        va.Push(0.25)
+        mut a := try ort.FromFloat32(shape2(2, 2), va)
+        mut b := try ort.FromFloat32(shape2(2, 2), va)
+        a.Set(1, -2.0)
+        println a.Rank(), a.count, a.ByteSize(), a.dtype, a.Get(1)
+        mut ins := Vector {} as Vector<ort.Tensor>
+        ins.Push(a)
+        ins.Push(b)
+        mut outs := try s.Run(ins)
+        mut vals := outs.Get(0).Values()
+        println outs.Len(), vals.Len(), outs.Get(0).Get(0), outs.Get(0).Get(1), outs.Get(0).Get(3)
+        vals.Free()
+        mut names := Vector {} as Vector<str>
+        names.Push("b")
+        names.Push("a")
+        mut outs2 := try s.RunNamed(names, ins)
+        println outs2.Get(0).Get(2)
+        names.Free()
+        each o in outs:
+            o.Free()
+        end
+        each o in outs2:
+            o.Free()
+        end
+        outs.Free()
+        outs2.Free()
+        ins.Pop()
+        try:
+            mut bad := try s.Run(ins)
+            bad.Free()
+        catch e:
+            println "error:", e.message
+            e.Release()
+        end
+        a.Free()
+        b.Free()
+        ins.Free()
+        s.Free()
+    catch e:
+        println "error:", e.message
+        e.Release()
+    end
+
+    try:
+        mut s := try ort.Load(mm)
+        mut av := Vector {} as Vector<i64>
+        mut bv := Vector {} as Vector<i64>
+        repeat 6 in i:
+            av.Push((i + 1) as i64)
+            bv.Push((i * 2) as i64)
+        end
+        mut a := try tensor(ort.Int64, shape2(2, 3), av)
+        mut b := try tensor(ort.Int64, shape2(3, 2), bv)
+        mut ins := Vector {} as Vector<ort.Tensor>
+        ins.Push(a)
+        ins.Push(b)
+        mut outs := try s.Run(ins)
+        println outs.Get(0).GetInt(0),
+            outs.Get(0).GetInt(1),
+            outs.Get(0).GetInt(2),
+            outs.Get(0).GetInt(3)
+        each o in outs:
+            o.Free()
+        end
+        outs.Free()
+        ins.Pop()
+        mut wrong := try tensor(ort.Float32, shape2(3, 2), bv)
+        ins.Push(wrong)
+        try:
+            mut bad := try s.Run(ins)
+            bad.Free()
+        catch e:
+            println "error:", e.message
+            e.Release()
+        end
+        wrong.Free()
+        a.Free()
+        b.Free()
+        ins.Free()
+        av.Free()
+        bv.Free()
+        s.Free()
+    catch e:
+        println "error:", e.message
+        e.Release()
+    end
+
+    try:
+        mut s := try ort.Load(chain)
+        mut sh := shape2(3, 2)
+        mut xv := Vector {} as Vector<i64>
+        xv.Push(2 as i64)
+        xv.Push(5 as i64)
+        xv.Push(0 as i64)
+        xv.Push(10 as i64)
+        xv.Push(15 as i64)
+        xv.Push(1 as i64)
+        mut x := try ort.FromUint8(sh, xv)
+        mut ins := Vector {} as Vector<ort.Tensor>
+        ins.Push(x)
+        mut outs := try s.Run(ins)
+        println outs.Get(0).dtype, outs.Get(0).Get(1), outs.Get(0).Get(3), outs.Get(0).Get(4)
+        println outs.Get(0).shape.Get(0), outs.Get(0).shape.Get(1)
+        each o in outs:
+            o.Free()
+        end
+        outs.Free()
+        x.Free()
+        ins.Free()
+        sh.Free()
+        xv.Free()
+        s.Free()
+    catch e:
+        println "error:", e.message
+        e.Release()
+    end
+
+    mut lens := Vector {} as Vector<i64>
+    lens.Push(2 as i64)
+    lens.Push(2 as i64)
+    mut iv := Vector {} as Vector<i64>
+    iv.Push(7 as i64)
+    try:
+        mut bad := try ort.FromInt64(lens, iv)
+        bad.Free()
+    catch e:
+        println "error:", e.message
+        e.Release()
+    end
+    mut neg := Vector {} as Vector<i64>
+    neg.Push(-1 as i64)
+    try:
+        mut bad := try ort.NewTensor(ort.Float32, neg)
+        bad.Free()
+    catch e:
+        println "error:", e.message
+        e.Release()
+    end
+    try:
+        mut bad := try ort.NewTensor(99, lens)
+        bad.Free()
+    catch e:
+        println "error:", e.message
+        e.Release()
+    end
+    mut o := ort.Options {}
+    o.providers.Push("cuda")
+    o.providers.Push("cpu")
+    try:
+        mut s := try ort.LoadWith(add, o)
+        s.Free()
+    catch e:
+        println "error:", e.message
+        e.Release()
+    end
+    mut list := Vector {} as Vector<str>
+    list.Push("cpu")
+    list.Push("CUDA")
+    list.Push("dml")
+    ort.MockProviders(list)
+    list.Free()
+    show_providers()
+    try:
+        mut s := try ort.LoadWith(add, o)
+        println s.providers.Len(), s.providers.Get(0), s.providers.Get(1)
+        s.Free()
+    catch e:
+        println "error:", e.message
+        e.Release()
+    end
+    mut o2 := ort.Options {}
+    o2.providers.Push("tpu")
+    try:
+        mut s := try ort.LoadWith(add, o2)
+        s.Free()
+    catch e:
+        println "error:", e.message
+        e.Release()
+    end
+    try:
+        mut s := try ort.Load(dir + "/missing.mock")
+        s.Free()
+    catch e:
+        println "error:", e.message
+        e.Release()
+    end
+    model(dir + "/bad.mock", "not a model")
+    try:
+        mut s := try ort.Load(dir + "/bad.mock")
+        s.Free()
+    catch e:
+        println "error:", e.message
+        e.Release()
+    end
+    o.Free()
+    o2.Free()
+    lens.Free()
+    iv.Free()
+    neg.Free()
+    ort.UseMock(false)
+    _r := os.RemoveAll(dir)
+end

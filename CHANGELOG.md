@@ -7,6 +7,9 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 ## Unreleased (after 0.7.4)
 
 ### Added
+
+- `os.dbus`: the bus now frees the values of every reply that `Return` makes. `Return` copies the values it gets, so a handler can return parts of the message, and it frees its own values itself. `CloneValue` and `CloneValues` are new. Fixes #5842.
+
 - An `include` of a file that a `[feature_files]` entry hides (its feature is off) is now an error that names the features to turn on, in English and Persian. Part of #5876.
 
 - `video.h264` makes P frames: `EncoderSettings.key_interval` (`فاصله کلیدی`) above 1 gives a key frame every that many frames and, between them, P frames with skipped macroblocks, 16 by 16 blocks with a whole-pixel motion vector, or intra macroblocks. `Encoder.ForceKey` and `SetKeyInterval` change the cadence, and `Packet.key` is false for P frames. Output matches ffmpeg's decode byte for byte; the loop filter is off in the stream in this mode. Part of #5652.

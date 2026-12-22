@@ -15,7 +15,7 @@ package qrcode
 
 import math
 
-const _MQ_TRIES := 12
+const _MQ_TRIES := 6
 
 struct _MqFit:
     pub x0: f64 = 0.0
@@ -83,9 +83,19 @@ func _mq_size(s &: _Scan, c: _Center, a: f64): f64:
 end
 
 func _mq_cells(dim: int, out &: Vector<int>):
+    out.Clear()
+    if dim < 9:
+        repeat dim * dim in i:
+            dx := (i % dim) - 3
+            dy := (i / dim) - 3
+            mut d := _abs(dx)
+            if _abs(dy) > d: d = _abs(dy) end
+            out.Push(i * 4 + (if d != 2: 1 else: 0 end))
+        end
+        ret
+    end
     mut g := _grid_new(dim)
     _mq_function_patterns(g)
-    out.Clear()
     repeat dim * dim in i:
         x := i % dim
         y := i / dim
@@ -288,25 +298,71 @@ func _mq_direct(s &: _Scan, c: _Center, base: f64, out &: Decoded): bool:
     ret done
 end
 
-func _mq_center(s &: _Scan, c0: _Center, out &: Decoded): bool:
+func _mq_extend(f: _MqFit, n: int): _MqFit:
+    t := _mq_xf(f)
+    k := (n as f64) / (f.dim as f64)
+    p1 := _map_point(t, k, 0.0)
+    p2 := _map_point(t, k, k)
+    p3 := _map_point(t, 0.0, k)
+    ret _MqFit {
+        x0 = f.x0,
+        y0 = f.y0,
+        x1 = p1.x,
+        y1 = p1.y,
+        x2 = p2.x,
+        y2 = p2.y,
+        x3 = p3.x,
+        y3 = p3.y,
+        dim = n
+    }
+end
+
+func _mq_chain(s &: _Scan, c: _Center, a: f64, out &: Decoded): bool:
+    mut cells := Vector {} as Vector<int>
+    mut f := _mq_start(c, a, 7)
+    _mq_cells(7, cells)
+    _mq_refine(s, f, cells, c.size)
+    mut done := false
+    mut n := 9
+    until n <= 17 and not done:
+        f = _mq_extend(f, n)
+        _mq_cells(n, cells)
+        _mq_refine(s, f, cells, c.size)
+        if n >= 11:
+            f.score = _mq_score(s, f, cells)
+            done = _mq_try(s, f, out)
+        end
+        n += 2
+    end
+    cells.Free()
+    ret done
+end
+
+func _mq_center(s &: _Scan, c0: _Center, chain: bool, out &: Decoded): bool:
     base := _mq_angle(s, c0)
     mut c := c0
     c.size = _mq_size(s, c0, base)
-    ret _mq_direct(s, c, base, out)
+    mut done := _mq_direct(s, c, base, out)
+    repeat 4 in r:
+        if not done and chain: done = _mq_chain(s, c, base + (r as f64) * 1.5707963267948966, out) end
+    end
+    ret done
 end
 
 func _detect_micro(s &: _Scan, out &: Decoded): bool:
     n := s.centers.Len()
     mut found := false
+    mut tried := 0
     repeat _MQ_TRIES:
         mut bi := -1
         repeat n in i:
             c := s.centers.Get(i)
-            if c.count > 0 and (bi < 0 or c.count > s.centers.Get(bi).count): bi = i end
+            if c.count > 1 and (bi < 0 or c.count > s.centers.Get(bi).count): bi = i end
         end
         if bi < 0 or found: break end
         c := s.centers.Get(bi)
-        found = _mq_center(s, c, out)
+        found = _mq_center(s, c, tried < 3 and c.count >= 4, out)
+        tried++
         mut mark := c
         mark.count = -1
         s.centers.Set(bi, mark)

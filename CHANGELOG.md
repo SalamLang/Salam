@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `qrcode.Decode`, `DecodeLuma` and `DecodeRGBA` now find Micro QR codes (M1 to M4) in a picture, turned, tilted or blurred, and fall back to a single brightness threshold when the local one fails on a pale, low contrast picture. New `datamatrix.Decode(image)`, `datamatrix.DecodeLuma` and `datamatrix.DecodeRGBA` find and read square DataMatrix symbols in a picture; rectangular symbols are not read. Part of #5688.
 - `salam test --cover` works under `--backend=vm` and `tree` too, with the same line, function and branch counts as the compiled backends. The runner starts the interpreter child with `--cover` and the file the counts go to; before, the instrumented source never reached the child and every count was 0. Part of #376.
 - Page styles have `clip path` (Persian `مسیر برش`), `font palette` (`پالت قلم`) and `list style` (`سبک فهرست`). `clip path` takes a shape in quotes (`"circle(40%)"`, `inset`, `polygon`, `ellipse`, `rect`, `xywh`, `path`, `url(#id)`, with an optional box) and checks it at compile time, also with Persian shape names. The native window ignores all three. Part of #690.
 - New page elements `font palette` (`پالت قلم`), `counter style` (`سبک شمارنده`) and `namespace` (`فضای نام`) write `@font-palette-values`, `@counter-style` and `@namespace` rules from typed attributes, checked at compile time; `@namespace` is placed before every other rule. Part of #728, #708 and #817.

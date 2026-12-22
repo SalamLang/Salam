@@ -144968,15 +144968,218 @@ ret _web_write
 end
 end
 package printer
-if not defined(SALAM_JS) and not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and (SALAM_OS_LINUX or SALAM_OS_MAC or SALAM_OS_BSD):
+if not defined(SALAM_JS) and not SALAM_OS_ANDROID and not defined(
+SALAM_OS_IOS
+) and (SALAM_OS_LINUX or SALAM_OS_MAC or SALAM_OS_BSD):
 import fs
+import mem
 import os.shell
+import str
+func _cups(words: str[]): shell.CmdResult:
+mut args := Vector {} as Vector<str>
+args.Push("LC_ALL=C")
+args.Push("LANG=C")
+args.Push("SOFTWARE=")
+each word in words:
+args.Push(word)
+end
+res := shell.Run("env", args)
+args.Free()
+ret res
+end
+func _release(res: shell.CmdResult):
+mem.Free(res.out as void*)
+mem.Free(res.err as void*)
+end
+func _fail(res: shell.CmdResult, fallback: str):
+why := str.Trim(res.err)
+_set_error(why.Len() > 0 ? why : fallback)
+mem.Free(why as void*)
+end
+func _drop_lines(lines: Vector<str>):
+each line in lines:
+mem.Free(line as void*)
+end
+lines.Free()
+end
+func _starts_job(line: str, id: str): bool:
+ret line.Len() > id.Len() and str.StartsWith(line, id) and (line[id.Len()] as int == 32 or line[id.Len()] as int == 9)
+end
+func _queued(listing: str, id: str): bool:
+lines := listing.Split("\n")
+mut found := false
+each line in lines:
+if _starts_job(line, id):
+found = true
+end
+end
+_drop_lines(lines)
+ret found
+end
+func _finished_state(listing: str, id: str): JobState:
+lines := listing.Split("\n")
+mut state := JobState.Unknown
+mut inside := false
+each line in lines:
+if line.Len() == 0:
+continue
+end
+first := line[0] as int
+if first != 32 and first != 9:
+inside = _starts_job(line, id)
+if inside:
+state = JobState.Done
+end
+else inside and line.Find("Alerts:") >= 0:
+if line.Find("cancel") >= 0:
+state = JobState.Canceled
+else line.Find("abort") >= 0 or line.Find("error") >= 0:
+state = JobState.Failed
+end
+end
+end
+_drop_lines(lines)
+ret state
+end
+func _request_id(output: str): str:
+marker := "request id is "
+at := output.Find(marker)
+if at < 0:
+ret str.Clone("")
+end
+start := at + marker.Len()
+mut end_at := start
+until end_at < output.Len() and output[end_at] as int > 32:
+end_at++
+end
+ret output.Substr(start, end_at - start)
+end
+func _default_printer(): str:
+res := _cups(["lpstat", "-d"])
+line := str.Trim(res.out)
+out := _last_word(line)
+mem.Free(line as void*)
+_release(res)
+ret out
+end
+func _os_job_state(id: str): JobState:
+queue := _cups(["lpstat", "-W", "not-completed", "-o"])
+if queue.code != 0:
+_fail(queue, "cannot run lpstat")
+_release(queue)
+ret JobState.Unknown
+end
+waiting := _queued(queue.out, id)
+_release(queue)
+if waiting:
+name := id.Substr(0, _job_dash(id))
+status := _cups(["lpstat", "-p", name])
+if status.code != 0:
+_fail(status, "cannot run lpstat")
+_release(status)
+mem.Free(name as void*)
+ret JobState.Unknown
+end
+head := "now printing ".Concat(id)
+marker := head.Concat(".")
+printing := status.out.Find(marker) >= 0
+mem.Free(head as void*)
+mem.Free(marker as void*)
+_release(status)
+mem.Free(name as void*)
+ret printing ? JobState.Printing : JobState.Waiting
+end
+history := _cups(["lpstat", "-l", "-W", "completed", "-o"])
+if history.code != 0:
+_fail(history, "cannot run lpstat")
+_release(history)
+ret JobState.Unknown
+end
+state := _finished_state(history.out, id)
+_release(history)
+if state == JobState.Unknown:
+_set_error("there is no print job " + id)
+end
+ret state
+end
+func _os_cancel(id: str): bool:
+res := _cups(["cancel", id])
+ok := res.code == 0
+if not ok:
+_fail(res, "cannot run cancel")
+end
+_release(res)
+ret ok
+end
+func _os_stop_reason(name: str): str:
+chosen := name.Len() > 0 ? str.Clone(name) : _default_printer()
+if chosen.Len() == 0:
+_set_error("there is no default printer")
+mem.Free(chosen as void*)
+ret str.Clone("")
+end
+res := _cups(["lpstat", "-l", "-p", chosen])
+mem.Free(chosen as void*)
+if res.code != 0:
+_fail(res, "cannot run lpstat")
+_release(res)
+ret str.Clone("")
+end
+lines := res.out.Split("\n")
+mut reason := str.Clone("")
+repeat lines.Len() in i:
+line := lines.Get(i)
+if str.StartsWith(line, "printer ") and line.Find(" disabled since ") >= 0:
+mem.Free(reason as void*)
+reason = i + 1 < lines.Len() ? str.Trim(lines.Get(i + 1)) : str.Clone("")
+if reason.Len() == 0 or str.StartsWith(reason, "Form mounted:"):
+mem.Free(reason as void*)
+reason = str.Clone("reason unknown")
+end
+end
+end
+_drop_lines(lines)
+_release(res)
+ret reason
+end
+func _os_submit(path: str, job: Job): str:
+if not fs.Exists(path):
+_set_error("there is no file " + path)
+ret str.Clone("")
+end
+mut args := PrintArguments(path, job)
+mut words := Vector {} as Vector<str>
+words.Push("LC_ALL=C")
+words.Push("LANG=C")
+words.Push("SOFTWARE=")
+words.Push("lp")
+each a in args:
+words.Push(a)
+end
+res := shell.Run("env", words)
+words.Free()
+args.Free()
+mut id := str.Clone("")
+if res.code != 0:
+_fail(res, "cannot run lp")
+else:
+mem.Free(id as void*)
+id = _request_id(res.out)
+if id.Len() == 0:
+_set_error("lp gave no job id")
+end
+end
+_release(res)
+ret id
+end
 func _os_can_print(): bool:
 mut args := Vector {} as Vector<str>
 args.Push("-r")
 res := shell.Run("lpstat", args)
 args.Free()
-ret res.code == 0
+ok := res.code == 0
+_release(res)
+ret ok
 end
 func _os_has_dialog(): bool:
 ret false
@@ -145017,7 +145220,10 @@ ret true
 end
 end
 package printer
-if not defined(SALAM_JS) and (SALAM_OS_ANDROID or defined(SALAM_OS_IOS) or not (SALAM_OS_LINUX or SALAM_OS_MAC or SALAM_OS_BSD or SALAM_OS_WINDOWS)):
+import str
+if not defined(SALAM_JS) and (SALAM_OS_ANDROID or defined(
+SALAM_OS_IOS
+) or not (SALAM_OS_LINUX or SALAM_OS_MAC or SALAM_OS_BSD or SALAM_OS_WINDOWS)):
 func _os_can_print(): bool:
 ret false
 end
@@ -145035,12 +145241,31 @@ func _os_print(_path: str, _job: Job): bool:
 _set_error("printing is not supported here")
 ret false
 end
+func _os_submit(_path: str, _job: Job): str:
+_set_error("printing is not supported here")
+ret str.Clone("")
+end
+func _os_job_state(_id: str): JobState:
+_set_error("printing is not supported here")
+ret JobState.Unknown
+end
+func _os_cancel(_id: str): bool:
+_set_error("printing is not supported here")
+ret false
+end
+func _os_stop_reason(_name: str): str:
+_set_error("printing is not supported here")
+ret str.Clone("")
+end
 end
 @en "printer"
 @fa "چاپگر"
 package printer
+import mem
 import str
+import sync
 mut _last_error := ""
+mut _state_lock := sync.NewMutex()
 @en "Printer"
 @fa "مشخصات چاپگر"
 pub struct Printer:
@@ -145076,15 +145301,74 @@ pub grayscale: bool = false
 @fa "خام"
 pub raw: bool = false
 end
+@en "JobState"
+@fa "وضعیت سفارش"
+pub enum JobState:
+@en "Unknown"
+@fa "نامشخص"
+Unknown, @en "Waiting"
+@fa "منتظر"
+Waiting, @en "Printing"
+@fa "مشغول"
+Printing, @en "Done"
+@fa "انجام شده"
+Done, @en "Canceled"
+@fa "لغو شده"
+Canceled, @en "Failed"
+@fa "ناموفق"
+Failed
+end
 func _set_error(text: str):
-_last_error = str.Clone(text)
+mut next := ""
+if text.Len() > 0:
+next = str.Clone(text)
+end
+sync.Lock(_state_lock)
+old := _last_error
+_last_error = next
+sync.Unlock(_state_lock)
+if old.Len() > 0:
+mem.Free(old as void*)
+end
 end
 func _last_word(line: str): str:
 at := line.Find(": ")
 if at < 0:
-ret ""
+ret str.Clone("")
 end
 ret line.Substr(at + 2, line.Len() - at - 2).Trim()
+end
+func _job_dash(id: str): int:
+if id.Len() == 0 or (not SALAM_OS_WINDOWS and str.StartsWith(id, "-")):
+ret -1
+end
+mut dash := -1
+repeat id.Len() in i:
+c := id[i] as int
+if not SALAM_OS_WINDOWS and (c == 32 or c == 44):
+ret -1
+end
+if c == 45:
+dash = i
+end
+end
+if dash <= 0 or dash == id.Len() - 1:
+ret -1
+end
+repeat dash + 1 to id.Len() - 1 in i:
+c := id[i] as int
+if c < 48 or c > 57:
+ret -1
+end
+end
+ret dash
+end
+func _is_job_id(id: str): bool:
+if _job_dash(id) >= 0:
+ret true
+end
+_set_error("not a print job id: " + id)
+ret false
 end
 @en "ParsePrinters"
 @fa "خواندن فهرست چاپگرها"
@@ -145149,7 +145433,10 @@ end
 @en "LastError"
 @fa "آخرین خطا"
 pub func LastError(): str:
-ret str.Clone(_last_error)
+sync.Lock(_state_lock)
+out := str.Clone(_last_error)
+sync.Unlock(_state_lock)
+ret out
 end
 @en "Printers"
 @fa "چاپگرها"
@@ -145166,6 +145453,44 @@ _set_error("no file to print")
 ret false
 end
 ret _os_print(path, job)
+end
+@en "Submit"
+@fa "ثبت سفارش"
+pub func Submit(path: str, job: Job): str:
+_set_error("")
+if path.Len() == 0:
+_set_error("no file to print")
+ret str.Clone("")
+end
+ret _os_submit(path, job)
+end
+@en "JobStatus"
+@fa "خواندن وضعیت سفارش"
+pub func JobStatus(id: str): JobState:
+_set_error("")
+if not _is_job_id(id):
+ret JobState.Unknown
+end
+ret _os_job_state(id)
+end
+@en "CancelJob"
+@fa "لغو سفارش"
+pub func CancelJob(id: str): bool:
+_set_error("")
+if not _is_job_id(id):
+ret false
+end
+ret _os_cancel(id)
+end
+@en "StopReason"
+@fa "دلیل توقف"
+pub func StopReason(name: str): str:
+_set_error("")
+if not SALAM_OS_WINDOWS and (str.StartsWith(name, "-") or name.Find(",") >= 0):
+_set_error("not a printer name: " + name)
+ret str.Clone("")
+end
+ret _os_stop_reason(name)
 end
 @en "ShowDialog"
 @fa "نمایش پنجره"
@@ -145357,6 +145682,7 @@ end
 package printer
 if defined(SALAM_JS):
 import dom
+import str
 extern:
 func salam_js_is_nullish(value: i64): bool
 end
@@ -145377,11 +145703,29 @@ func _os_print(_path: str, _job: Job): bool:
 _set_error("a browser can only print the page")
 ret false
 end
+func _os_submit(_path: str, _job: Job): str:
+_set_error("a browser can only print the page")
+ret str.Clone("")
+end
+func _os_job_state(_id: str): JobState:
+_set_error("a browser has no print jobs")
+ret JobState.Unknown
+end
+func _os_cancel(_id: str): bool:
+_set_error("a browser has no print jobs")
+ret false
+end
+func _os_stop_reason(_name: str): str:
+_set_error("a browser has no print jobs")
+ret str.Clone("")
+end
 end
 package printer
 if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
 import fs
 import mem
+import str
+import sync
 extern:
 func LoadLibraryW(name: void*): void*
 func GetProcAddress(module: void*, name: str): void*
@@ -145400,6 +145744,7 @@ used: void*
 ): i32
 end
 const _local_and_connected := 6
+mut _canceled := Vector {} as Vector<str>
 func _w_from(text: str): void*:
 n := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, null, 0 as i32)
 buf := mem.AllocateZeroed(((n + 1) * 2) as u64)
@@ -145410,7 +145755,9 @@ func _w_text(wide: void*): str:
 if wide == null:
 ret str.Clone("")
 end
-n := WideCharToMultiByte(65001 as u32, 0 as u32, wide, -1 as i32, null, 0 as i32, null, null)
+n := WideCharToMultiByte(
+65001 as u32, 0 as u32, wide, -1 as i32, null, 0 as i32, null, null
+)
 if n <= 1:
 ret str.Clone("")
 end
@@ -145495,7 +145842,15 @@ mem.Free(need as void*)
 mem.Free(count as void*)
 ret out
 end
-func _w_send_raw(printer_name: str, title: str, data: void*, n: int, copies: int): bool:
+func _w_send_raw(
+printer_name: str,
+title: str,
+data: void*,
+n: int,
+documents: int,
+repeats: int,
+number &: int
+): bool:
 open_at := _w_spool("OpenPrinterW")
 start_at := _w_spool("StartDocPrinterW")
 page_at := _w_spool("StartPagePrinter")
@@ -145530,19 +145885,29 @@ info[0] = doc_name
 info[2] = kind
 written := mem.AllocateZeroed(8 as u64) as u32*
 mut good := true
-repeat copies:
-if start_doc(handle[0], 1 as u32, info as void*) == (0 as u32):
+repeat documents:
+started := start_doc(handle[0], 1 as u32, info as void*)
+if started == (0 as u32):
 good = false
 break
 end
+number = started as int
 if start_page(handle[0]) == 0:
 good = false
 end
-if good and (write_printer(handle[0], data, n as u32, written as void*) == 0 or (written[0] as int) != n):
+repeat repeats:
+if good and (write_printer(
+handle[0], data, n as u32, written as void*
+) == 0 or (written[0] as int) != n):
 good = false
 end
-_p := end_page(handle[0])
-_d := end_doc(handle[0])
+end
+if end_page(handle[0]) == 0:
+good = false
+end
+if end_doc(handle[0]) == 0:
+good = false
+end
 if not good:
 break
 end
@@ -145558,7 +145923,9 @@ _set_error("the printer did not take the data")
 end
 ret good
 end
-func _w_raw_file(path: str, job: Job, copies: int): bool:
+func _w_raw_file(
+path: str, job: Job, documents: int, repeats: int, number &: int, target &: str
+): bool:
 data := fs.ReadAllBytes(path)
 n := data.Len()
 if n == 0:
@@ -145577,7 +145944,10 @@ mut ok := false
 if chosen.Len() == 0:
 _set_error("there is no default printer")
 else:
-ok = _w_send_raw(chosen, job.title, buf, n, copies)
+ok = _w_send_raw(chosen, job.title, buf, n, documents, repeats, number)
+end
+if ok:
+target = str.Clone(chosen)
 end
 mem.Free(chosen as void*)
 mem.Free(buf)
@@ -145585,7 +145955,9 @@ ret ok
 end
 func _w_shell_print(path: str, job: Job, copies: int): bool:
 if job.landscape or job.grayscale or job.paper.Len() > 0:
-_set_error("Windows prints a file with the settings of its program; send no paper, landscape or grayscale")
+_set_error(
+"Windows prints a file with the settings of its program; send no paper, landscape or grayscale"
+)
 ret false
 end
 if job.printer.Find("\"") >= 0:
@@ -145624,9 +145996,201 @@ ret false
 end
 copies := job.copies < 1 ? 1 : (job.copies > 99 ? 99 : job.copies)
 if job.raw:
-ret _w_raw_file(path, job, copies)
+mut number := 0
+mut target := ""
+ok := _w_raw_file(path, job, copies, 1, number, target)
+if ok:
+mem.Free(target as void*)
+end
+ret ok
 end
 ret _w_shell_print(path, job, copies)
+end
+func _os_submit(path: str, job: Job): str:
+if not fs.Exists(path):
+_set_error("there is no file " + path)
+ret str.Clone("")
+end
+if not job.raw:
+_set_error("Windows gives no job id for a file printed by its program; set raw")
+ret str.Clone("")
+end
+copies := job.copies < 1 ? 1 : (job.copies > 99 ? 99 : job.copies)
+mut number := 0
+mut target := ""
+if not _w_raw_file(path, job, 1, copies, number, target):
+ret str.Clone("")
+end
+digits := str.FromInt(number)
+id := target.Concat("-").Concat(digits)
+mem.Free(digits as void*)
+mem.Free(target as void*)
+ret id
+end
+func _w_open(name: str): void*:
+open_at := _w_spool("OpenPrinterW")
+if open_at == null:
+_set_error("the print spooler is not available")
+ret null
+end
+open_printer := open_at as extern stdcall func (void*, void*, void*) i32
+wide := _w_from(name)
+handle := mem.AllocateZeroed(16 as u64) as void**
+opened := open_printer(wide, handle as void*, null) != 0
+mem.Free(wide)
+out := opened ? handle[0] : null
+mem.Free(handle as void*)
+if out == null:
+_set_error("there is no printer " + name)
+end
+ret out
+end
+func _w_close(handle: void*):
+close_printer := _w_spool("ClosePrinter") as extern stdcall func (void*) i32
+_c := close_printer(handle)
+end
+func _w_job_number(id: str): int:
+dash := _job_dash(id)
+digits := id.Substr(dash + 1, id.Len() - dash - 1)
+number := digits.ToInt()
+mem.Free(digits as void*)
+ret number
+end
+func _w_was_canceled(id: str): bool:
+sync.Lock(_state_lock)
+mut found := false
+each old in _canceled:
+if old == id:
+found = true
+end
+end
+sync.Unlock(_state_lock)
+ret found
+end
+func _w_state_of(status: int): JobState:
+if status & 0x1080 != 0:
+ret JobState.Done
+end
+if status & 0x104 != 0:
+ret JobState.Canceled
+end
+if status & 0x202 != 0:
+ret JobState.Failed
+end
+if status & 0x10 != 0:
+ret JobState.Printing
+end
+ret JobState.Waiting
+end
+func _os_job_state(id: str): JobState:
+get_at := _w_spool("GetJobW")
+last_at := _w_proc("kernel32.dll", "GetLastError")
+name := id.Substr(0, _job_dash(id))
+handle := _w_open(name)
+mem.Free(name as void*)
+if handle == null or get_at == null or last_at == null:
+if handle != null:
+_w_close(handle)
+end
+ret JobState.Unknown
+end
+get_job := get_at as extern stdcall func (void*, u32, u32, void*, u32, void*) i32
+last_error := last_at as extern stdcall func () u32
+number := _w_job_number(id)
+need := mem.AllocateZeroed(8 as u64) as u32*
+_a := get_job(handle, number as u32, 1 as u32, null, 0 as u32, need as void*)
+mut code := last_error() as int
+mut state := JobState.Unknown
+bytes := need[0]
+if bytes > (0 as u32):
+block := mem.AllocateZeroed(bytes as u64)
+if get_job(handle, number as u32, 1 as u32, block, bytes, need as void*) != 0:
+at := (size(usize) as int) * 7
+flags := ((block as u64) + at as u64) as u32*
+state = _w_state_of(flags[0] as int)
+code = 0
+else:
+code = last_error() as int
+end
+mem.Free(block)
+end
+mem.Free(need as void*)
+_w_close(handle)
+if state == JobState.Unknown:
+if code == 87:
+ret _w_was_canceled(id) ? JobState.Canceled : JobState.Done
+end
+_set_error("cannot read the print job " + id)
+end
+ret state
+end
+func _os_cancel(id: str): bool:
+set_at := _w_spool("SetJobW")
+name := id.Substr(0, _job_dash(id))
+handle := _w_open(name)
+mem.Free(name as void*)
+if handle == null or set_at == null:
+if handle != null:
+_w_close(handle)
+end
+ret false
+end
+set_job := set_at as extern stdcall func (void*, u32, u32, void*, u32) i32
+ok := set_job(handle, _w_job_number(id) as u32, 0 as u32, null, 5 as u32) != 0
+_w_close(handle)
+if ok:
+sync.Lock(_state_lock)
+_canceled.Push(str.Clone(id))
+sync.Unlock(_state_lock)
+else:
+_set_error("cannot cancel the print job " + id)
+end
+ret ok
+end
+func _w_reason(status: int): str:
+flags := [0x1, 0x8, 0x10, 0x40, 0x80, 0x800, 0x1000, 0x40000, 0x100000, 0x400000, 0x2]
+words := [
+"paused", "paper jam", "out of paper", "paper problem", "offline", "output bin full",
+"not available", "no toner", "needs attention", "door open", "printer error"
+]
+repeat 11 in i:
+if status & flags[i] != 0:
+ret str.Clone(words[i])
+end
+end
+ret str.Clone("")
+end
+func _os_stop_reason(name: str): str:
+get_at := _w_spool("GetPrinterW")
+chosen := name.Len() > 0 ? str.Clone(name) : _w_default()
+if chosen.Len() == 0:
+_set_error("there is no default printer")
+mem.Free(chosen as void*)
+ret str.Clone("")
+end
+handle := _w_open(chosen)
+mem.Free(chosen as void*)
+if handle == null or get_at == null:
+if handle != null:
+_w_close(handle)
+end
+ret str.Clone("")
+end
+get_printer := get_at as extern stdcall func (void*, u32, void*, u32, void*) i32
+block := mem.AllocateZeroed(8 as u64)
+need := mem.AllocateZeroed(8 as u64) as u32*
+mut reason := str.Clone("")
+if get_printer(handle, 6 as u32, block, 8 as u32, need as void*) != 0:
+status := block as u32*
+mem.Free(reason as void*)
+reason = _w_reason(status[0] as int)
+else:
+_set_error("cannot read the state of the printer")
+end
+mem.Free(need as void*)
+mem.Free(block)
+_w_close(handle)
+ret reason
 end
 end
 @en "scanner"
@@ -426590,11 +427154,12 @@ function __salc_process_2eSpawnOptions_2065848307(o) {
 24
 std/os/shell/shell.salam19
 std/core/core.salam1
-217
-std/str/str.salam28
+317
+std/str/str.salam17
+std/mem/mem.salam28
 std/os/process/process.salam1
 01
-616
+716
 __salz_CmdResult74
 function __salz_CmdResult() {
     return { code: 0, out: "", err: "" };
@@ -426624,7 +427189,7 @@ function shell_ExecShell(command) {
     return __retv1;
 }
 10
-shell_Exec597
+shell_Exec727
 function shell_Exec(command) {
     let parts = command.split(" ");
     let n = __sal_len(parts);
@@ -426633,7 +427198,6 @@ function shell_Exec(command) {
         parts, undefined;
         return __retv2;
     }
-    let exe = __sal_vget(parts, 0);
     let args = [];
     let i = 1;
     while (i < n) {
@@ -426643,7 +427207,11 @@ function shell_Exec(command) {
         }
         i = __sal_o32(i + 1);
     }
-    const __retv3 = shell_Run(exe, args);
+    let res = __salc_shell_2eCmdResult_2006569884(shell_Run(__sal_vget(parts, 0), args));
+    for (let j = 0; j < n; j++) {
+        mem_Free(__sal_bytes(__sal_vget(parts, j)));
+    }
+    const __retv3 = res;
     args, undefined;
     parts, undefined;
     return __retv3;
@@ -426665,6 +427233,11 @@ function shell_System(command) {
 __salc_process_2eProcess_1719973655203
 function __salc_process_2eProcess_1719973655(o) {
     return { pid: o.pid, handle: o.handle, running: o.running, exit__code: o.exit__code, stdout__path: o.stdout__path, stderr__path: o.stderr__path };
+}
+35
+__salc_shell_2eCmdResult_2006569884105
+function __salc_shell_2eCmdResult_2006569884(o) {
+    return { code: o.code, out: o.out, err: o.err };
 }
 17
 std/map/map.salam0
@@ -430860,34 +431433,44 @@ function __salc_error_2eOSError_1425010701(o) {
 22
 std/os/temp/temp.salam19
 std/core/core.salam1
-615
+817
+std/str/str.salam15
 std/os/os.salam15
-std/fs/fs.salam22
+std/fs/fs.salam17
+std/mem/mem.salam22
 std/fs/path/path.salam15
 std/io/io.salam23
 std/crypto/crypto.salam24
 std/os/error/error.salam1
 01
-49
-temp_File221
+516
+temp__fresh_path285
+function temp__fresh_path(suffix) {
+    let random = crypto_RandomHex(8);
+    let i = ("salam-" + random);
+    let name = (i + suffix);
+    mem_Free(__sal_bytes(random));
+    let dir = os_TempDir();
+    let out = path_Join(dir, name);
+    mem_Free(__sal_bytes(dir));
+    return out;
+}
+9
+temp_File126
 function temp_File() {
-    let i = ("salam-" + crypto_RandomHex(8));
-    let name = (i + ".tmp");
-    let j = os_TempDir();
-    let p = path_Join(j, name);
+    let p = temp__fresh_path(".tmp");
     salam_fs_write(p, "");
     fs_Chmod(p, 384);
     return p;
 }
 14
-temp_Directory309
+temp_Directory281
 function temp_Directory() {
-    let name = ("salam-" + crypto_RandomHex(8));
-    let i = os_TempDir();
-    let p = path_Join(i, name);
+    let p = temp__fresh_path("");
     if (os_Mkdir(p) !== 0) {
         error_Set(error_IOError, "failed to create temp dir", "Directory", p, 0);
-        return "";
+        mem_Free(__sal_bytes(p));
+        return str_Clone("");
     }
     fs_Chmod(p, 448);
     return p;
@@ -595123,6 +595706,7 @@ end
 @fa "پوسته"
 package shell
 import str
+import mem
 import os.process
 @en "CmdResult"
 @fa "نتیجه فرمان"
@@ -595175,7 +595759,6 @@ parts := command.Split(" ")
 defer parts.Free()
 n := parts.Len()
 if n == 0: ret CmdResult { code = -1, out = str.Clone(""), err = str.Clone("") } end
-exe := parts.Get(0)
 mut args := Vector {} as Vector<str>
 defer args.Free()
 mut i := 1
@@ -595184,7 +595767,11 @@ seg := parts.Get(i)
 if seg.Len() > 0: args.Push(seg) end
 i++
 end
-ret Run(exe, args)
+res := Run(parts.Get(0), args)
+repeat n in j:
+mem.Free(parts.Get(j) as void*)
+end
+ret res
 end
 @en "System"
 @fa "اجرای پوسته"
@@ -595947,17 +596534,27 @@ end
 @en "temp"
 @fa "موقت"
 package temp
+import str
 import os
 import fs
+import mem
 import fs.path
 import io
 import crypto
 import os.error
+func _fresh_path(suffix: str): str:
+random := crypto.RandomHex(8)
+name := "salam-".Concat(random).Concat(suffix)
+mem.Free(random as void*)
+dir := os.TempDir()
+out := path.Join(dir, name)
+mem.Free(dir as void*)
+ret out
+end
 @en "File"
 @fa "پرونده موقت"
 pub func File(): str:
-name := "salam-".Concat(crypto.RandomHex(8)).Concat(".tmp")
-p := path.Join(os.TempDir(), name)
+p := _fresh_path(".tmp")
 io.WriteFile(p, "")
 fs.Chmod(p, 384)
 ret p
@@ -595965,11 +596562,11 @@ end
 @en "Directory"
 @fa "پوشه موقت"
 pub func Directory(): str:
-name := "salam-".Concat(crypto.RandomHex(8))
-p := path.Join(os.TempDir(), name)
+p := _fresh_path("")
 if os.Mkdir(p) != 0:
 error.Set(error.IOError, "failed to create temp dir", "Directory", p, 0)
-ret ""
+mem.Free(p as void*)
+ret str.Clone("")
 end
 fs.Chmod(p, 448)
 ret p

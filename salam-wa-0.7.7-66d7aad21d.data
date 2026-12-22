@@ -601763,6 +601763,12 @@ i++
 end
 ret m
 end
+func _re_match(pat: str, text: str, tl: int, from: int): MatchResult:
+_re_lock()
+m := _re_result(pat, text, _re_exec_n(pat, text, tl, from))
+_re_unlock()
+ret m
+end
 func _re_put(sb &: str.StringBuilder, text: str, a: int, b: int):
 tp := _bp(text)
 mut k := a
@@ -601841,7 +601847,7 @@ end
 @en "FindMatch"
 @fa "یافتن تطبیق"
 pub func FindMatch(re: Regex, text: str): MatchResult:
-ret _re_result(re.pattern, text, _re_exec(re.pattern, text, 0))
+ret _re_match(re.pattern, text, text.Len(), 0)
 end
 @en "FindMatchStr"
 @fa "یافتن تطبیق رشته"
@@ -601851,7 +601857,7 @@ end
 @en "FindMatchFrom"
 @fa "یافتن تطبیق از"
 pub func FindMatchFrom(re: Regex, text: str, from: int): MatchResult:
-ret _re_result(re.pattern, text, _re_exec(re.pattern, text, from))
+ret _re_match(re.pattern, text, text.Len(), from)
 end
 @en "GroupCount"
 @fa "تعداد گروه"
@@ -601921,7 +601927,7 @@ until going:
 if limit >= 0 and out.Len() >= limit: going = false
 else from > tl: going = false
 else:
-m := _re_result(re.pattern, text, _re_exec_n(re.pattern, text, tl, from))
+m := _re_match(re.pattern, text, tl, from)
 if not m.ok:
 going = false
 else:
@@ -601943,7 +601949,7 @@ until going:
 if limit >= 0 and out.Len() >= limit: going = false
 else from > tl: going = false
 else:
-m := _re_result(re.pattern, text, _re_exec_n(re.pattern, text, tl, from))
+m := _re_match(re.pattern, text, tl, from)
 if not m.ok:
 going = false
 else:
@@ -601977,7 +601983,7 @@ until going:
 if limit >= 0 and out.Len() + 1 >= limit: going = false
 else from > tl: going = false
 else:
-m := _re_result(re.pattern, text, _re_exec_n(re.pattern, text, tl, from))
+m := _re_match(re.pattern, text, tl, from)
 if not m.ok:
 going = false
 else m.stop == m.start and m.start >= tl:
@@ -602082,7 +602088,7 @@ mut going := true
 until going:
 if from > tl: going = false
 else:
-m := _re_result(re.pattern, text, _re_exec_n(re.pattern, text, tl, from))
+m := _re_match(re.pattern, text, tl, from)
 if not m.ok:
 going = false
 else:
@@ -602115,6 +602121,11 @@ pub func ReplaceAllExpandStr(pattern: str, text: str, template: str): str throw:
 ret ReplaceAllExpand(try Compile(pattern), text, template)
 end
 package regex
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+import sync
+end
+import mem
+import str
 const _RE_MAX_NODE := 512
 const _RE_MAX_PROG := 1024
 const _RE_MAX_GROUP := 16
@@ -602181,6 +602192,15 @@ mut _re_oy: int[_RE_MAX_PROG]
 mut _re_oz: int[_RE_MAX_PROG]
 mut _re_mark: int[_RE_MAX_MARK]
 mut _re_save: int[_RE_MAX_SLOT]
+if not SALAM_ARCH_WASM and not defined(SALAM_JS) and not SALAM_FREESTANDING:
+mut _re_mu := sync.NewMutex()
+func _re_lock(): sync.Lock(_re_mu) end
+func _re_unlock(): sync.Unlock(_re_mu) end
+else:
+mut _re_held := 0
+func _re_lock(): _re_held++ end
+func _re_unlock(): _re_held-- end
+end
 inline pure func _bp(s: str): i8*: ret (s as void*) as i8* end
 inline pure func _ub(bp: i8*, i: int): int:
 mut v := bp[i] as int
@@ -602687,8 +602707,9 @@ if _re_pi < pat.Len(): _re_fail("unmatched ')'") end
 _re_gen(root)
 _re_emit(_OP_SAVE, 1, 0)
 _re_emit(_OP_MATCH, 0, 0)
+if _re_cached: mem.Free(_re_cached_pat as void*) end
 _re_cached = true
-_re_cached_pat = pat
+_re_cached_pat = str.Clone(pat)
 _re_cached_ok = not _re_err
 ret _re_cached_ok
 end
@@ -602828,9 +602849,21 @@ end
 func _re_exec(pat: str, text: str, from: int): bool:
 ret _re_exec_n(pat, text, text.Len(), from)
 end
+func _re_span(pat: str, text: str, start &: int, stop &: int): bool:
+_re_lock()
+ok := _re_exec(pat, text, 0)
+if ok:
+start = _re_save[0]
+stop = _re_last_end
+end
+_re_unlock()
+ret ok
+end
 func _re_search(pat: str, text: str): int:
-if not _re_exec(pat, text, 0): ret -1 end
-ret _re_save[0]
+mut start := -1
+mut stop := -1
+if not _re_span(pat, text, start, stop): ret -1 end
+ret start
 end
 @en "regex"
 @fa "عبارت باقاعده"
@@ -602843,14 +602876,25 @@ pub struct Regex:
 @fa "الگو"
 pub pattern: str = ""
 end
+func _re_check(pat: str, msg &: str, at &: int): bool:
+_re_lock()
+ok := _re_compile(pat)
+if not ok:
+msg = _re_err_msg
+at = _re_err_at
+end
+_re_unlock()
+ret ok
+end
 @en "Compile"
 @fa "کامپایل"
 pub func Compile(pattern: str): Regex throw:
-if not _re_compile(pattern):
-mut msg := _re_err_msg
+mut msg := ""
+mut at := -1
+if not _re_check(pattern, msg, at):
 if msg == "": msg = "invalid pattern" end
 throw Error.At(
-ErrorKind.Syntax, msg, _re_err_at
+ErrorKind.Syntax, msg, at
 ).Locate(pattern).WithCode("regex.invalid").Wrap("regex")
 end
 ret Regex { pattern = pattern }
@@ -602858,7 +602902,9 @@ end
 @en "IsValid"
 @fa "معتبر است"
 pub func IsValid(pattern: str): bool:
-ret _re_compile(pattern)
+mut msg := ""
+mut at := -1
+ret _re_check(pattern, msg, at)
 end
 @en "Match"
 @fa "تطبیق"
@@ -602873,9 +602919,9 @@ end
 @en "Replace"
 @fa "جایگزینی"
 pub func Replace(re: Regex, text: str, replacement: str): str:
-idx := _re_search(re.pattern, text)
-if idx < 0: ret str.Clone(text) end
-stop := _re_last_end
+mut idx := -1
+mut stop := -1
+if not _re_span(re.pattern, text, idx, stop): ret str.Clone(text) end
 mut sb := str.NewBuilder()
 defer str.BufFree(sb)
 _re_put(sb, text, 0, idx)
@@ -602892,6 +602938,7 @@ defer str.BufFree(sb)
 mut cut := 0
 mut from := 0
 mut going := true
+_re_lock()
 until going:
 if from > tl or not _re_exec_n(re.pattern, text, tl, from):
 going = false
@@ -602911,6 +602958,7 @@ end
 end
 end
 end
+_re_unlock()
 _re_put(sb, text, cut, tl)
 ret str.BufStr(sb)
 end

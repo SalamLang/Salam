@@ -1,0 +1,734 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package datamatrix
+
+import image
+import math
+import mem
+
+const _MOST_BYTES := 2147483647
+
+const _MOST_SIDE := 65535
+
+const _MOST_TRIES := 24
+
+struct _Pic:
+    pub w: int = 0
+    pub h: int = 0
+    pub gray: u8* = null
+    pub stride: int = 0
+    pub inv: bool = false
+    pub norm: f64 = 1.0
+    pub sw: int = 0
+    pub cut: Vector<int> = Vector {}
+    pub bits: u8* = null
+end
+
+struct _Xform:
+    pub a11: f64 = 0.0
+    pub a21: f64 = 0.0
+    pub a31: f64 = 0.0
+    pub a12: f64 = 0.0
+    pub a22: f64 = 0.0
+    pub a32: f64 = 0.0
+    pub a13: f64 = 0.0
+    pub a23: f64 = 0.0
+    pub a33: f64 = 1.0
+end
+
+struct _Quad:
+    pub x0: f64 = 0.0
+    pub y0: f64 = 0.0
+    pub x1: f64 = 0.0
+    pub y1: f64 = 0.0
+    pub x2: f64 = 0.0
+    pub y2: f64 = 0.0
+    pub x3: f64 = 0.0
+    pub y3: f64 = 0.0
+    pub n: int = 0
+    pub score: f64 = 9999.0
+end
+
+func _dm_clamp(v: int, lo: int, hi: int): int:
+    if v < lo: ret lo end
+    if v > hi: ret hi end
+    ret v
+end
+
+func _dm_thresholds(s &: _Pic):
+    w := s.w
+    h := s.h
+    sw := (w + 7) / 8
+    sh := (h + 7) / 8
+    s.sw = sw
+    s.cut.Clear()
+    s.cut.Reserve(sw * sh)
+    if sw < 5 or sh < 5:
+        mut lo := 255
+        mut hi := 0
+        repeat h in y:
+            repeat w in x:
+                p := s.gray[y * s.stride + x] as int
+                if p < lo: lo = p end
+                if p > hi: hi = p end
+            end
+        end
+        repeat sw * sh:
+            s.cut.Push((lo + hi) / 2)
+        end
+        ret
+    end
+    mut avg := Vector {} as Vector<int>
+    avg.Reserve(sw * sh)
+    repeat sh in row:
+        y0 := _dm_clamp(row * 8, 0, h - 8)
+        repeat sw in col:
+            x0 := _dm_clamp(col * 8, 0, w - 8)
+            mut sum := 0
+            mut lo := 255
+            mut hi := 0
+            repeat 8 in yy:
+                base := (y0 + yy) * s.stride + x0
+                repeat 8 in xx:
+                    p := s.gray[base + xx] as int
+                    sum += p
+                    if p < lo: lo = p end
+                    if p > hi: hi = p end
+                end
+            end
+            mut a := sum / 64
+            if hi - lo <= 24:
+                a = lo / 2
+                if row > 0 and col > 0:
+                    up := avg.Get((row - 1) * sw + col)
+                    left := avg.Get(row * sw + col - 1)
+                    diag := avg.Get((row - 1) * sw + col - 1)
+                    n := (up + 2 * left + diag) / 4
+                    if lo < n: a = n end
+                end
+            end
+            avg.Push(a)
+        end
+    end
+    repeat sh in row:
+        top := _dm_clamp(row, 2, sh - 3)
+        repeat sw in col:
+            left := _dm_clamp(col, 2, sw - 3)
+            mut sum := 0
+            mut dy := -2
+            until dy <= 2:
+                at := (top + dy) * sw + left
+                sum += avg.Get(at - 2) + avg.Get(at - 1) + avg.Get(at)
+                sum += avg.Get(at + 1) + avg.Get(at + 2)
+                dy++
+            end
+            s.cut.Push(sum / 25)
+        end
+    end
+    avg.Free()
+end
+
+func _dm_contrast(s &: _Pic):
+    mut hist := Vector {} as Vector<int>
+    repeat 256:
+        hist.Push(0)
+    end
+    mut step := s.h / 400
+    if step < 1: step = 1 end
+    mut total := 0
+    mut y := 0
+    until y < s.h:
+        repeat s.w in x:
+            v := s.gray[y * s.stride + x] as int
+            hist.Set(v, hist.Get(v) + 1)
+            total++
+        end
+        y += step
+    end
+    mut lo := 0
+    mut hi := 255
+    mut acc := 0
+    until acc * 100 < total and lo < 255:
+        acc += hist.Get(lo)
+        lo++
+    end
+    acc = 0
+    until acc * 100 < total and hi > 0:
+        acc += hist.Get(hi)
+        hi--
+    end
+    hist.Free()
+    mut spread := (hi - lo) as f64
+    if spread < 40.0: spread = 40.0 end
+    s.norm = 255.0 / spread
+    if s.norm < 1.0: s.norm = 1.0 end
+end
+
+func _dm_global_cut(s &: _Pic):
+    mut hist := Vector {} as Vector<int>
+    repeat 256:
+        hist.Push(0)
+    end
+    mut step := s.h / 400
+    if step < 1: step = 1 end
+    mut total := 0
+    mut y := 0
+    until y < s.h:
+        repeat s.w in x:
+            v := s.gray[y * s.stride + x] as int
+            hist.Set(v, hist.Get(v) + 1)
+            total++
+        end
+        y += step
+    end
+    mut sum := 0.0
+    repeat 256 in i:
+        sum += (i as f64) * (hist.Get(i) as f64)
+    end
+    mut below := 0
+    mut below_sum := 0.0
+    mut best := 0.0
+    mut cut := 128
+    repeat 256 in i:
+        below += hist.Get(i)
+        below_sum += (i as f64) * (hist.Get(i) as f64)
+        above := total - below
+        if below > 0 and above > 0:
+            m1 := below_sum / (below as f64)
+            m2 := (sum - below_sum) / (above as f64)
+            spread := (below as f64) * (above as f64) * (m1 - m2) * (m1 - m2)
+            if spread > best:
+                best = spread
+                cut = i
+            end
+        end
+    end
+    hist.Free()
+    s.cut.Clear()
+    repeat s.sw * ((s.h + 7) / 8):
+        s.cut.Push(cut)
+    end
+end
+
+func _dm_binarize(s &: _Pic):
+    w := s.w
+    repeat s.h in y:
+        trow := (y / 8) * s.sw
+        src := y * s.stride
+        dst := y * w
+        repeat s.sw in col:
+            t := s.cut.Get(trow + col)
+            x0 := col * 8
+            mut x1 := x0 + 8
+            if x1 > w: x1 = w end
+            mut x := x0
+            until x < x1:
+                dark := ((s.gray[src + x] as int) <= t) != s.inv
+                s.bits[dst + x] = if dark: 1 as u8 else: 0 as u8 end
+                x++
+            end
+        end
+    end
+end
+
+func _dm_margin(s &: _Pic, px: f64, py: f64): f64:
+    if px < 0.0 or py < 0.0 or px >= (s.w as f64) or py >= (s.h as f64): ret -1.0 end
+    fx := px - 0.5
+    fy := py - 0.5
+    mut x0 := fx as int
+    mut y0 := fy as int
+    if fx < 0.0: x0 = 0 end
+    if fy < 0.0: y0 = 0 end
+    mut x1 := x0 + 1
+    mut y1 := y0 + 1
+    if x1 >= s.w: x1 = s.w - 1 end
+    if y1 >= s.h: y1 = s.h - 1 end
+    mut ax := fx - (x0 as f64)
+    mut ay := fy - (y0 as f64)
+    if ax < 0.0: ax = 0.0 end
+    if ay < 0.0: ay = 0.0 end
+    r0 := y0 * s.stride
+    r1 := y1 * s.stride
+    v0 := (s.gray[r0 + x0] as f64) * (1.0 - ax) + (s.gray[r0 + x1] as f64) * ax
+    v1 := (s.gray[r1 + x0] as f64) * (1.0 - ax) + (s.gray[r1 + x1] as f64) * ax
+    v := v0 * (1.0 - ay) + v1 * ay
+    t := s.cut.Get((py as int) / 8 * s.sw + (px as int) / 8)
+    m := (t as f64) + 0.5 - v
+    ret if s.inv: -m else: m end
+end
+
+func _dm_fabs(v: f64): f64:
+    if v < 0.0: ret -v end
+    ret v
+end
+
+func _dm_xform_square(x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64): _Xform:
+    dx3 := x0 - x1 + x2 - x3
+    dy3 := y0 - y1 + y2 - y3
+    if dx3 == 0.0 and dy3 == 0.0:
+        ret _Xform {
+            a11 = x1 - x0,
+            a21 = x2 - x1,
+            a31 = x0,
+            a12 = y1 - y0,
+            a22 = y2 - y1,
+            a32 = y0,
+            a13 = 0.0,
+            a23 = 0.0,
+            a33 = 1.0
+        }
+    end
+    dx1 := x1 - x2
+    dx2 := x3 - x2
+    dy1 := y1 - y2
+    dy2 := y3 - y2
+    den := dx1 * dy2 - dx2 * dy1
+    a13 := (dx3 * dy2 - dx2 * dy3) / den
+    a23 := (dx1 * dy3 - dx3 * dy1) / den
+    ret _Xform {
+        a11 = x1 - x0 + a13 * x1,
+        a21 = x3 - x0 + a23 * x3,
+        a31 = x0,
+        a12 = y1 - y0 + a13 * y1,
+        a22 = y3 - y0 + a23 * y3,
+        a32 = y0,
+        a13 = a13,
+        a23 = a23,
+        a33 = 1.0
+    }
+end
+
+func _dm_xf(q: _Quad): _Xform:
+    ret _dm_xform_square(q.x0, q.y0, q.x1, q.y1, q.x2, q.y2, q.x3, q.y3)
+end
+
+func _dm_cells(n: int, budget: int, out &: Vector<int>):
+    out.Clear()
+    mut regions := 1
+    repeat _SYMBOLS in k:
+        if _SIZE[k] == n: regions = _REGIONS[k] end
+    end
+    r := n / regions
+    every := (n * n) / budget + 1
+    mut q := 0
+    repeat n * n in i:
+        rx := (i % n) % r
+        ry := (i / n) % r
+        if rx == 0 or ry == r - 1:
+            out.Push(i * 4 + 1)
+        else ry == 0:
+            out.Push(i * 4 + (if rx % 2 == 0: 1 else: 0 end))
+        else rx == r - 1:
+            out.Push(i * 4 + (if (r - 1 - ry) % 2 == 0: 1 else: 0 end))
+        else:
+            q++
+            if q % every == 0: out.Push(i * 4 + 2) end
+        end
+    end
+end
+
+func _dm_at(s &: _Pic, t: _Xform, fx: f64, fy: f64): f64:
+    den := t.a13 * fx + t.a23 * fy + t.a33
+    px := (t.a11 * fx + t.a21 * fy + t.a31) / den
+    py := (t.a12 * fx + t.a22 * fy + t.a32) / den
+    ret _dm_margin(s, px, py)
+end
+
+func _dm_soft(s &: _Pic, t: _Xform, fx: f64, fy: f64, e: f64): f64:
+    ret (_dm_at(s, t, fx, fy) * 2.0 + _dm_at(s, t, fx + e, fy) + _dm_at(s, t, fx - e, fy) +
+        _dm_at(s, t, fx, fy + e) + _dm_at(s, t, fx, fy - e)) / 6.0
+end
+
+func _dm_score(s &: _Pic, q: _Quad, cells &: Vector<int>, soft: bool): f64:
+    t := _dm_xf(q)
+    d := q.n as f64
+    e := 0.3 / d
+    mut bad := 0
+    mut known := 0
+    mut sum := 0.0
+    n := cells.Len()
+    repeat n in i:
+        c := cells.Get(i)
+        kind := c & 3
+        idx := c >> 2
+        fx := (((idx % q.n) as f64) + 0.5) / d
+        fy := (((idx / q.n) as f64) + 0.5) / d
+        m := if soft: _dm_soft(s, t, fx, fy, e) else: _dm_at(s, t, fx, fy) end
+        if kind == 2:
+            sum += _dm_fabs(m) * s.norm
+        else:
+            known++
+            v := if kind == 1: m else: -m end
+            if v < 0.0: bad++ end
+            sum += v * s.norm
+        end
+    end
+    if known == 0: ret 9999.0 end
+    ret (bad as f64) * 1000.0 / (known as f64) - sum * 0.6 / (n as f64)
+end
+
+func _dm_move(q &: _Quad, k: int, dx: f64, dy: f64):
+    if k == 0:
+        q.x0 += dx
+        q.y0 += dy
+    else k == 1:
+        q.x1 += dx
+        q.y1 += dy
+    else k == 2:
+        q.x2 += dx
+        q.y2 += dy
+    else:
+        q.x3 += dx
+        q.y3 += dy
+    end
+end
+
+func _dm_descend(s &: _Pic, q &: _Quad, cells &: Vector<int>, k: int, step: f64): bool:
+    mut best := q
+    mut dy := -1
+    until dy <= 1:
+        mut dx := -1
+        until dx <= 1:
+            if dx != 0 or dy != 0:
+                mut c := q
+                _dm_move(c, k, (dx as f64) * step, (dy as f64) * step)
+                c.score = _dm_score(s, c, cells, true)
+                if c.score < best.score - 0.001: best = c end
+            end
+            dx++
+        end
+        dy++
+    end
+    better := best.score < q.score
+    q = best
+    ret better
+end
+
+func _dm_refine(s &: _Pic, q &: _Quad, cells &: Vector<int>, ms: f64):
+    mut step := ms * 0.5
+    until step >= ms * 0.08:
+        mut moved := false
+        repeat 4 in k:
+            if _dm_descend(s, q, cells, k, step): moved = true end
+        end
+        if not moved: step /= 2.0 end
+    end
+end
+
+func _dm_sample(s &: _Pic, q: _Quad): Code:
+    t := _dm_xf(q)
+    d := q.n as f64
+    mut code := Code { size = q.n }
+    repeat q.n in y:
+        fy := ((y as f64) + 0.5) / d
+        repeat q.n in x:
+            fx := ((x as f64) + 0.5) / d
+            den := t.a13 * fx + t.a23 * fy + t.a33
+            px := (t.a11 * fx + t.a21 * fy + t.a31) / den
+            py := (t.a12 * fx + t.a22 * fy + t.a32) / den
+            code.modules.Push(if _dm_margin(s, px, py) >= 0.0: 1 as u8 else: 0 as u8 end)
+        end
+    end
+    ret code
+end
+
+func _dm_extent(pix &: Vector<int>, w: int, step: int, ang: f64, ext &: Vector<f64>):
+    c := math.Cos(ang)
+    sn := math.Sin(ang)
+    mut umin := 1.0e300
+    mut umax := -1.0e300
+    mut vmin := 1.0e300
+    mut vmax := -1.0e300
+    mut i := 0
+    until i < pix.Len():
+        p := pix.Get(i)
+        x := (p % w) as f64
+        y := (p / w) as f64
+        u := x * c + y * sn
+        v := y * c - x * sn
+        if u < umin: umin = u end
+        if u > umax: umax = u end
+        if v < vmin: vmin = v end
+        if v > vmax: vmax = v end
+        i += step
+    end
+    ext.Set(0, umin)
+    ext.Set(1, umax)
+    ext.Set(2, vmin)
+    ext.Set(3, vmax)
+end
+
+func _dm_angle(pix &: Vector<int>, w: int, ext &: Vector<f64>): f64:
+    step := pix.Len() / 3000 + 1
+    mut best := 0.0
+    mut area := 1.0e300
+    mut a := 0.0
+    until a < 1.5707963267948966:
+        _dm_extent(pix, w, step, a, ext)
+        v := (ext.Get(1) - ext.Get(0)) * (ext.Get(3) - ext.Get(2))
+        if v < area:
+            area = v
+            best = a
+        end
+        a += 0.05
+    end
+    mut fine := best - 0.05
+    until fine <= best + 0.05:
+        _dm_extent(pix, w, step, fine, ext)
+        v := (ext.Get(1) - ext.Get(0)) * (ext.Get(3) - ext.Get(2))
+        if v < area:
+            area = v
+            best = fine
+        end
+        fine += 0.008
+    end
+    _dm_extent(pix, w, step, best, ext)
+    ret best
+end
+
+func _dm_corner(ang: f64, u: f64, v: f64, xs: bool): f64:
+    if xs: ret u * math.Cos(ang) - v * math.Sin(ang) end
+    ret u * math.Sin(ang) + v * math.Cos(ang)
+end
+
+func _dm_corners(ang: f64, ext: Vector<f64>, r: int, n: int): _Quad:
+    mut xs := Vector {} as Vector<f64>
+    mut ys := Vector {} as Vector<f64>
+    repeat 4 in k:
+        u := if k == 0 or k == 3: ext.Get(0) else: ext.Get(1) end
+        v := if k < 2: ext.Get(2) else: ext.Get(3) end
+        xs.Push(_dm_corner(ang, u, v, true))
+        ys.Push(_dm_corner(ang, u, v, false))
+    end
+    q := _Quad {
+        x0 = xs.Get(r % 4),
+        y0 = ys.Get(r % 4),
+        x1 = xs.Get((r + 1) % 4),
+        y1 = ys.Get((r + 1) % 4),
+        x2 = xs.Get((r + 2) % 4),
+        y2 = ys.Get((r + 2) % 4),
+        x3 = xs.Get((r + 3) % 4),
+        y3 = ys.Get((r + 3) % 4),
+        n = n
+    }
+    xs.Free()
+    ys.Free()
+    ret q
+end
+
+func _dm_try_quad(s &: _Pic, q0: _Quad, ms: f64, out &: Decoded): bool:
+    mut q := q0
+    mut cells := Vector {} as Vector<int>
+    _dm_cells(q.n, 1500, cells)
+    _dm_refine(s, q, cells, ms)
+    cells.Free()
+    if q.score > 40.0: ret false end
+    code := _dm_sample(s, q)
+    d := Decode(code)
+    code.modules.Free()
+    mut room := 0
+    repeat _SYMBOLS in k:
+        if _SIZE[k] == q.n: room = _ECC[k] / 4 end
+    end
+    if d.found and d.corrected <= room:
+        out = d
+        ret true
+    end
+    ret false
+end
+
+func _dm_try(s &: _Pic, pix &: Vector<int>, out &: Decoded): bool:
+    mut ext := Vector {} as Vector<f64>
+    repeat 4:
+        ext.Push(0.0)
+    end
+    ang := _dm_angle(pix, s.w, ext)
+    du := ext.Get(1) - ext.Get(0)
+    dv := ext.Get(3) - ext.Get(2)
+    mut found := false
+    if du > 0.0 and dv > 0.0 and du < dv * 1.4 and dv < du * 1.4:
+        side := (du + dv) / 2.0
+        mut rank := Vector {} as Vector<f64>
+        mut cells := Vector {} as Vector<int>
+        repeat _SYMBOLS in k:
+            n := _SIZE[k]
+            _dm_cells(n, 250, cells)
+            repeat 4 in r:
+                q := _dm_corners(ang, ext, r, n)
+                if side / (n as f64) < 2.0:
+                    rank.Push(9999.0)
+                else:
+                    rank.Push(_dm_score(s, q, cells, true))
+                end
+            end
+        end
+        cells.Free()
+        repeat 4:
+            mut bi := -1
+            repeat rank.Len() in i:
+                if rank.Get(i) < 300.0 and (bi < 0 or rank.Get(i) < rank.Get(bi)): bi = i end
+            end
+            if bi >= 0 and not found:
+                rank.Set(bi, 9999.0)
+                n := _SIZE[bi / 4]
+                found = _dm_try_quad(s, _dm_corners(ang, ext, bi % 4, n), side / (n as f64), out)
+            end
+        end
+        rank.Free()
+    end
+    ext.Free()
+    ret found
+end
+
+func _dm_find(s &: _Pic, out &: Decoded): bool:
+    w := s.w
+    h := s.h
+    seen := mem.AllocateZeroed((w * h) as u64) as u8*
+    if seen == null: ret false end
+    mut stack := Vector {} as Vector<int>
+    mut pix := Vector {} as Vector<int>
+    mut found := false
+    mut tried := 0
+    mut y := 0
+    until y < h and not found and tried < _MOST_TRIES:
+        repeat w in x:
+            i := y * w + x
+            if not found and s.bits[i] != (0 as u8) and seen[i] == (0 as u8):
+                stack.Clear()
+                pix.Clear()
+                stack.Push(i)
+                seen[i] = 1 as u8
+                mut minx := x
+                mut maxx := x
+                mut miny := y
+                mut maxy := y
+                until stack.Len() > 0:
+                    cur := stack.Pop()
+                    pix.Push(cur)
+                    cx := cur % w
+                    cy := cur / w
+                    if cx < minx: minx = cx end
+                    if cx > maxx: maxx = cx end
+                    if cy < miny: miny = cy end
+                    if cy > maxy: maxy = cy end
+                    mut dy := -1
+                    until dy <= 1:
+                        mut dx := -1
+                        until dx <= 1:
+                            nx := cx + dx
+                            ny := cy + dy
+                            if nx >= 0 and ny >= 0 and nx < w and ny < h:
+                                j := ny * w + nx
+                                if s.bits[j] != (0 as u8) and seen[j] == (0 as u8):
+                                    seen[j] = 1 as u8
+                                    stack.Push(j)
+                                end
+                            end
+                            dx++
+                        end
+                        dy++
+                    end
+                end
+                bw := maxx - minx + 1
+                bh := maxy - miny + 1
+                fill := pix.Len() * 100 / (bw * bh)
+                big := bw * 50 >= w * 49 or bh * 50 >= h * 49
+                if tried < _MOST_TRIES and bw >= 14 and bh >= 14 and pix.Len() >= 60 and not big and fill >= 10 and fill <= 96 and bw * 2 >= bh and bh * 2 >= bw:
+                    tried++
+                    found = _dm_try(s, pix, out)
+                end
+            end
+        end
+        y++
+    end
+    stack.Free()
+    pix.Free()
+    mem.Free(seen as void*)
+    ret found
+end
+
+func _dm_decode_luma(gray: u8*, width: int, height: int, stride: int): Decoded:
+    mut out := Decoded {}
+    mut s := _Pic {
+        w = width,
+        h = height,
+        gray = gray,
+        stride = stride
+    }
+    s.bits = mem.Allocate((width * height) as u64) as u8*
+    if s.bits == null: ret out end
+    _dm_thresholds(s)
+    _dm_contrast(s)
+    _dm_binarize(s)
+    mut pass := 0
+    until pass < 4 and not out.found:
+        if pass == 1 or pass == 3: s.inv = not s.inv end
+        if pass == 2:
+            _dm_global_cut(s)
+            s.inv = false
+        end
+        if pass > 0: _dm_binarize(s) end
+        _dm_find(s, out)
+        pass++
+    end
+    mem.Free(s.bits as void*)
+    s.cut.Free()
+    ret out
+end
+
+func _dm_side(n: int): bool:
+    ret n >= 10 and n <= _MOST_SIDE
+end
+
+@en "DecodeLuma"
+@fa "خواندن روشنایی"
+pub func DecodeLuma(pixels: u8*, width: int, height: int, stride: int): Decoded:
+    if pixels == null or not _dm_side(width) or not _dm_side(height) or stride < width: ret Decoded {} end
+    if stride > _MOST_BYTES / height: ret Decoded {} end
+    ret _dm_decode_luma(pixels, width, height, stride)
+end
+
+@en "DecodeRGBA"
+@fa "خواندن آر جی بی ای"
+pub func DecodeRGBA(pixels: u8*, width: int, height: int, stride: int): Decoded:
+    if pixels == null or not _dm_side(width) or not _dm_side(height): ret Decoded {} end
+    if stride < width * 4: ret Decoded {} end
+    if stride > _MOST_BYTES / height: ret Decoded {} end
+    buf := mem.Allocate((width * height) as u64)
+    if buf == null: ret Decoded {} end
+    gray := buf as u8*
+    repeat height in y:
+        row := y * stride
+        repeat width in x:
+            off := row + x * 4
+            r := pixels[off] as int
+            g := pixels[off + 1] as int
+            b := pixels[off + 2] as int
+            a := pixels[off + 3] as int
+            mut v := (r * 77 + g * 150 + b * 29) >> 8
+            if a < 255: v = (v * a + 255 * (255 - a)) / 255 end
+            gray[y * width + x] = v as u8
+        end
+    end
+    out := _dm_decode_luma(gray, width, height, width)
+    mem.Free(buf)
+    ret out
+end
+
+@en "Decode"
+@fa "خواندن"
+pub func Decode(img: image.Image): Decoded:
+    if image.IsEmpty(img) or not _dm_side(img.width): ret Decoded {} end
+    ret DecodeRGBA(img.pixels as u8*, img.width, img.height, img.width * 4)
+end

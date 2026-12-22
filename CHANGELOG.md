@@ -10,6 +10,10 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 - `db.sql`: the schema catalog now records primary keys, unique constraints, indices (`CREATE INDEX`, MySQL `KEY`), foreign keys with their `ON DELETE` action and the text of column defaults (`IndexCount`, `IndexAt`, `ForeignKeyCount`, `ForeignKeyAt`, `Column.default_text`). It also follows PostgreSQL `ALTER COLUMN`, `DROP CONSTRAINT`, `DROP INDEX`, `DROP PRIMARY KEY` and `DROP FOREIGN KEY`, which were ignored or misread before, and `salam sql check` no longer reports a missing table for `DROP INDEX`. First step of the built-in ORM.
 
+- `salam serve --render`: a change under `public/` now reloads the open browser pages, without a rebuild (before, the new file was served but the page was not told). A changed `_headers` restarts the server without a rebuild, and a changed `robots.txt`, `sitemap.xml`, `sw.js` or `manifest.webmanifest` of your own is copied instead of rebuilding. Part of #6020.
+
+- `encoding.bson`: a new package for BSON, the data format of MongoDB: documents and arrays that keep field order, every BSON type including ObjectId, Decimal128 and dates, validation of raw bytes, and canonical and relaxed Extended JSON.
+
 - `net.ipp`: a new package for IPP, the internet printing protocol (RFC 8010 and 8011): binary safe encoding and decoding of requests and responses with collections, and a client for `ipp://` and `ipps://` printers. Fixes #6502.
 
 - ssr: a streamed route (`public/_stream`) whose head cannot change during the render now sends the head and the layout before the render, not only the preload links. Part of #6240.
@@ -298,6 +302,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- With the C backend (also used by `--asan`), changing a field reached through a pointer returned by a call, such as `list.Ref(i).values.Push(1)`, `.Put`, `.Pop`, `.Clear` or a mutating method, changed a temporary copy and was silently lost (#6521).
+- `net.http`: keep-alive requests with the event loop are now close to a thread per connection instead of well behind it. A connection is armed only while it is parked, so a request no longer wakes a second worker, and the worker that answered a fast client waits up to 1 ms for its next request before it parks the connection. On Linux (8 threads, loopback, load average about 20 from other work, median of 5 runs) 20000 sequential GETs went from 18000 to 28000 requests per second (27000 with threads) and 8 parallel clients from 46000 to 55000 (54000 with threads); 64 clients are still behind threads (98000 against 136000). The macOS loop uses the same code, is still opt-in and has not been measured again. Part of #6115.
 - Opening SQLite or MySQL databases from several threads no longer mixes up their error messages: the reason an open failed is now kept in the returned `Database`, not in one shared variable. The `db` list of result kinds that are freed on release has a lock.
 - Threads that used `web` colors and styles, `net.api`, `net.metrics`, `net.http2` header decoding or `net.tunnel` geo lookups for the first time together could crash or read a half built table. The `web` color table was marked ready before it was filled, and the generated style list and the geo cache had no lock.
 - GraphQL queries and `rpc` calls can run on several threads at once, for example in an HTTP server. The call slots that resolvers and method handlers work on were a shared table without a lock, so a handler could read the arguments of another request, write its result into it, or crash.

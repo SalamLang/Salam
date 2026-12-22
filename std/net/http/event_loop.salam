@@ -63,6 +63,8 @@ const _EV_HEAD_MS := 20000
 
 const _EV_BATCH := 8
 
+const _EV_LINGER_MS := 1
+
 const _EV_PARK_BYTES := 268435456 as i64
 
 mut _ev_ready := false
@@ -119,6 +121,12 @@ mut _ev_workers := 0 as i64
 
 mut _ev_busy := 0 as i64
 
+mut _ev_lingering := 0 as i64
+
+mut _ev_spin_max := 0 as i64
+
+mut _ev_eager := 0 as i64
+
 if SALAM_OS_LINUX:
     if defined(SALAM_CC_TCC):
         func _ev_supported(): bool: ret false end
@@ -138,11 +146,13 @@ if SALAM_OS_LINUX:
 
     func _ep_create(): int: ret epoll_create1(524288) end
 
-    func _ep_ctl(epfd: int, op: int, fd: i64, cid: int, buf: void *): int:
+    func _ep_arm(epfd: int, first: bool, fd: i64, cid: int, buf: void *): int:
         ep := buf as u32 *
-        ep[0] = ((1 as i64) | (8192 as i64) | ((1 as i64) << (31 as i64))) as u32
+        ep[0] = ((1 as i64) | (8192 as i64) | ((1 as i64) << (30 as i64))) as u32
         dp := ((buf as i64) + (_ev_off() as i64)) as i64 *
         dp[0] = cid as i64
+        mut op := 3
+        if first: op = 1 end
         ret epoll_ctl(epfd, op, fd as int, buf)
     end
 
@@ -164,11 +174,11 @@ if SALAM_OS_LINUX:
         ret poll(buf, 1 as usize, 0) > 0
     end
 
-    func _ev_hung_up(fd: i64, buf: void *): bool:
+    func _ev_arrives(fd: i64, buf: void *, ms: int): bool:
         pf := buf as i32 *
         pf[0] = fd as i32
-        pf[1] = 8192 as i32
-        ret poll(buf, 1 as usize, 0) > 0
+        pf[1] = 1 as i32
+        ret poll(buf, 1 as usize, ms) > 0
     end
 
     func _ev_cpus(): int:
@@ -193,11 +203,10 @@ else SALAM_OS_MAC:
 
     func _ep_create(): int: ret kqueue() end
 
-    func _ep_ctl(epfd: int, op: int, fd: i64, cid: int, buf: void *): int:
-        if op != 1: ret -1 end
+    func _ep_arm(epfd: int, _first: bool, fd: i64, cid: int, buf: void *): int:
         kp := buf as i64 *
         kp[0] = fd
-        kp[1] = (65535 | (33 << 16)) as i64
+        kp[1] = (65535 | (17 << 16)) as i64
         kp[2] = 0 as i64
         kp[3] = cid as i64
         if kevent(epfd, buf, 1, null, 0, null) != 0: ret -1 end
@@ -228,7 +237,12 @@ else SALAM_OS_MAC:
         ret poll(buf, 1 as usize, 0) > 0
     end
 
-    func _ev_hung_up(_fd: i64, _buf: void *): bool: ret false end
+    func _ev_arrives(fd: i64, buf: void *, ms: int): bool:
+        pf := buf as i32 *
+        pf[0] = fd as i32
+        pf[1] = 1 as i32
+        ret poll(buf, 1 as usize, ms) > 0
+    end
 
     func _ev_cpus(): int:
         n := sysconf(58) as int
@@ -245,8 +259,8 @@ else:
 
     func _ep_create(): int: ret -1 end
 
-    func _ep_ctl(epfd: int, op: int, fd: i64, cid: int, buf: void *): int:
-        if epfd < 0 or fd < (0 as i64) or cid < 0 or buf == null: ret -1 end
+    func _ep_arm(epfd: int, first: bool, fd: i64, cid: int, buf: void *): int:
+        if first and (epfd < 0 or fd < (0 as i64) or cid < 0 or buf == null): ret -1 end
         ret -1
     end
 
@@ -263,8 +277,8 @@ else:
         ret fd >= (0 as i64) and buf != null
     end
 
-    func _ev_hung_up(fd: i64, buf: void *): bool:
-        ret fd < (0 as i64) and buf != null
+    func _ev_arrives(fd: i64, buf: void *, ms: int): bool:
+        ret fd >= (0 as i64) and buf != null and ms < 0
     end
 
     func _ev_cpus(): int: ret 2 end
@@ -314,6 +328,8 @@ func _ev_init():
         _ev_free = _ev_table(_EV_MAX)
         _ev_workers = _ev_table(1)
         _ev_busy = _ev_table(1)
+        _ev_lingering = _ev_table(1)
+        _ev_eager = _ev_table(_EV_MAX)
         _ev_ready = true
     end
     sync.Unlock(_ev_mu)
@@ -420,13 +436,27 @@ func _ev_claim(cid: int): bool:
 end
 
 func _ev_park(cid: int, fd: i64, buf: void *): bool:
-    if _ev_hung_up(fd, buf): ret false end
     cell := _evp(_ev_state, cid)
     until 1 == 1:
+        if _ep_arm(_ev_epfd, false, fd, cid, buf) != 0: ret false end
         if atomic_cas(cell, _EV_BUSY as i64, _EV_IDLE as i64): ret true end
         atomic_store(cell, _EV_BUSY as i64)
         if _ev_readable(fd, buf): ret false end
     end
+end
+
+func _ev_linger(cid: int, fd: i64, buf: void *): bool:
+    if _evg(_ev_eager, cid) == (0 as i64): ret false end
+    spare := atomic_load(_evp(_ev_workers, 0)) - atomic_load(_evp(_ev_busy, 0))
+    if spare < (1 as i64): ret false end
+    count := _evp(_ev_lingering, 0)
+    mut arrived := false
+    if atomic_add(count, 1 as i64) <= _ev_spin_max:
+        arrived = _ev_arrives(fd, buf, _EV_LINGER_MS)
+        if not arrived: _evs(_ev_eager, cid, 0 as i64) end
+    end
+    _left := atomic_add(count, -(1 as i64))
+    ret arrived
 end
 
 func _ev_handshake(cid: int, slot: int, fd: i64, ctl: void *, ok &: bool): bool:
@@ -449,7 +479,7 @@ func _ev_handshake(cid: int, slot: int, fd: i64, ctl: void *, ok &: bool): bool:
     ret true
 end
 
-func _ev_serve(cid: int, scratch: void *, ctl: void *):
+func _ev_serve(cid: int, scratch: void *, ctl: void *, last: bool):
     slot := _evg(_ev_owner, cid) as int
     fd := _evg(_ev_fd, cid)
     ctx := _evg(_ev_ctx, cid)
@@ -468,6 +498,11 @@ func _ev_serve(cid: int, scratch: void *, ctl: void *):
     }
     if body.file != null: body.path = (_evg(_ev_bpath, cid) as void *) as str end
     mut more := true
+    if _evg(_ev_eager, cid) == (0 as i64) and sync.NowMs() - _evg(_ev_last, cid) <= (
+        _EV_LINGER_MS as i64
+    ):
+        _evs(_ev_eager, cid, 1 as i64)
+    end
     if _tls_tab != (0 as i64) and _srv_is_tls.Get(slot):
         if not _ev_handshake(cid, slot, fd, ctl, more): ret end
     end
@@ -494,8 +529,10 @@ func _ev_serve(cid: int, scratch: void *, ctl: void *):
                 _evs(_ev_served, cid, served as i64)
                 _evs(_ev_plen, cid, 0 as i64)
                 _ev_keep_body(cid, body)
-                _evs(_ev_last, cid, sync.NowMs())
-                if _ev_park(cid, fd, ctl): ret end
+                if not (last and _ev_linger(cid, fd, ctl)):
+                    _evs(_ev_last, cid, sync.NowMs())
+                    if _ev_park(cid, fd, ctl): ret end
+                end
             end
         end
     end
@@ -535,7 +572,7 @@ func _ev_worker(_unused: i64):
                         end
                     end
                 end
-                _ev_serve(cid, scratch, ctl)
+                _ev_serve(cid, scratch, ctl, i == n)
                 _d := atomic_add(busy, -(1 as i64))
             end
         end
@@ -592,6 +629,7 @@ end
 func _ev_spawn_threads(): bool:
     if not salam_spawn_fn_i64(_ev_sweeper, 0 as i64): ret false end
     n := _ev_cpus()
+    _ev_spin_max = (n * 8) as i64
     workers := _evp(_ev_workers, 0)
     atomic_store(workers, n as i64)
     mut started := 0
@@ -635,8 +673,9 @@ func _ev_adopt(slot: int, fd: i64, ctl: void *): bool:
     _evs(_ev_last, cid, sync.NowMs())
     _evs(_ev_hstart, cid, 0 as i64)
     _evs(_ev_bneed, cid, 0 as i64)
+    _evs(_ev_eager, cid, 1 as i64)
     atomic_store(_evp(_ev_state, cid), _EV_IDLE as i64)
-    if _ep_ctl(_ev_epfd, 1, fd, cid, ctl) != 0:
+    if _ep_arm(_ev_epfd, true, fd, cid, ctl) != 0:
         salam_ctx_free(_evg(_ev_ctx, cid))
         _evs(_ev_dead, cid, 0 as i64)
         atomic_store(_evp(_ev_state, cid), _EV_CLOSED as i64)

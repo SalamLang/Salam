@@ -420,8 +420,8 @@ function of `store/`. A model is still never the result of a handler.
 Redis and the search engines have no common query language, and this design
 does not invent one. Later, each gets a typed adapter for get, put, delete and,
 where it applies, search, over the same structs and the JSON derive: Redis,
-Meilisearch, Elasticsearch, OpenSearch, Typesense. `std` has no MongoDB driver
-today.
+Meilisearch, Elasticsearch, OpenSearch, Typesense. `std` has `encoding.bson`
+but no MongoDB driver today.
 
 ## 12. Risks
 

@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Site pages in English and Persian for `gui.window`, with examples that run on headless windows, and Persian twins of the window tests plus a diagnostics test. Native windows were not opened on every system for this.
 - Site pages in English and Persian for `gui.notify` and `gui.shortcut`, with examples and guides, and tests for both. The Persian name of `shortcut.Registration` is now `نتیجه‌ثبت`, because `ثبت` was also the name of `Register`. Showing real notifications and Windows hotkeys were not tried here; the tests cover the builders, the permission path and the tracked ids.
 - Site pages, examples and tests (English and Persian) for `os.applog`, `os.diagnostics`, `os.settings` and `os.updater`. Fixes found on the way: `os.settings` freed the text of a number or a section key it had just stored, so `SetInt`, `SetIntSection` and `SetBoolSection` wrote garbage into the file; and the Persian names of the diagnostic bundle (`گزینه‌های‌گزارش`, `نتیجه‌گزارش`, `ایجاد گزارش`) no longer contain the keyword `بسته`, which made them unusable in Persian code.
 - Site pages in English and Persian for `gui.clipboard`, `gui.drag` and `gui.drop`, with examples and guides, and a test for `gui.drop`. The drop handlers are checked without a window by sending events by hand; real drags, the clipboard helpers and drag helpers were not tried on a desktop here.

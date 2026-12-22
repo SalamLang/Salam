@@ -346,6 +346,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
   of library packages that nothing uses (for example the Unicode tables behind `str`), and
   a few repeated lookups in semantic analysis are cached or skipped (#5160).
 - A `str` variable passed by reference to a private `throw` function no longer loses its old text. The function frees it when it assigns a new one, also when it then fails, the same as a function that does not throw. Part of #4453.
+- `--protect` builds with the C backend no longer lose a string literal when the thread that first used it ends.
 - `api`: the lists of structs up to eight levels inside an output are freed after the reply, not three. A struct with lists deeper than that keeps all of them, as before. Part of #5873.
 - The `http` event loop on Linux no longer keeps a connection, and its descriptor, when the client closes or half closes it in the middle of a request. Over TLS this leaked a descriptor for every such client (#6291).
 - `web.browser.PostJson` and `browser.Request` with a body no longer crash on native platforms: the headers they build are now copies, so freeing them after the request is sound (#6294).

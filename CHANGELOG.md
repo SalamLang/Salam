@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- Site pages in English and Persian for `gui.clipboard`, `gui.drag` and `gui.drop`, with examples and guides, and a test for `gui.drop`. The drop handlers are checked without a window by sending events by hand; real drags, the clipboard helpers and drag helpers were not tried on a desktop here.
 - The playground shows a "Fix" button under a compile error when the compiler offers a repair, and applies it to the code in one click (`salam_web_fixes` in the Wasm bundle returns the compiler's own edits). Part of #1255.
 - The playground has an input box under the output: its lines answer the program's `input` calls, so programs that read from the keyboard can run in the browser (`salam_web_set_stdin`). The text is sent before the run, it is not a live stream. Part of #1253.
 - The playground has file tabs: add `util.salam` next to `main.salam` and `include "util.salam"` it. The files are kept in the browser, travel in Share links (`#w=`) and errors inside a second file open that tab. Part of #1256.

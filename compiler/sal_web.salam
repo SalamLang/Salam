@@ -39,6 +39,7 @@ include fm "sal_fmt.salam"
 
 mut g_wb_schema_ready := false
 mut g_wb_failed := false
+mut g_wb_stdin := ""
 mut g_wb_reply := ""
 mut g_wb_replied := false
 
@@ -151,6 +152,14 @@ export:
         ret reply(Translate(source, target_lang))
     end
 
+    func salam_web_fixes(source: str, lang: str): str:
+        ret reply(Fixes(source, lang))
+    end
+
+    func salam_web_set_stdin(text: str, suffix: str): str:
+        ret reply(SetStdin(text, suffix))
+    end
+
     func salam_web_format(source: str, lang: str): str:
         ret reply(Format(source, lang))
     end
@@ -255,6 +264,26 @@ func emit_page_part(source: str, lang: str, phase: str): str:
     ret lo.Document(res, false, css_href, js_href, false)
 end
 
+func fix_field(text: str): str:
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    repeat str.Len(text) in i:
+        c := text[i] as int
+        if c == 92:
+            str.BufAppend(b, "\\\\")
+        else c == 10:
+            str.BufAppend(b, "\\n")
+        else c == 9:
+            str.BufAppend(b, "\\t")
+        else c == 13:
+            str.BufAppend(b, "\\r")
+        else:
+            str.BufAppendChar(b, c)
+        end
+    end
+    ret str.Clone(str.BufStr(b))
+end
+
 pub func Translate(source: str, target_lang: str): str:
     if str.Len(target_lang) == 0:
         ret str.Clone(source)
@@ -326,6 +355,8 @@ pub func RunApp(source: str, lang: str): str:
     opts.capture = true
     opts.lang = lang
     opts.timeout_ms = 3000
+    opts.has_input = true
+    opts.input_data = g_wb_stdin
     mut vm := ip.New(lgr, fe.entry, opts)
     _rc := ip.Run(vm, fe.a, fe.s, fe.program)
 
@@ -519,6 +550,48 @@ pub func Emit(source: str, lang: str, phase: str): str:
     sm.Free(s)
     at.FreeAst(a)
     ret r
+end
+
+pub func Fixes(source: str, lang: str): str:
+    src.ForgetLoaded()
+    mut lgr := lg.New(lg.LOG_WARN, false)
+    defer lg.Free(lgr)
+    lg.SetRecord(true)
+    mut fe := front_end(lgr, lang, source)
+    lg.SetCapture(false)
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    repeat lg.FixCount() in i:
+        f := lg.FixAt(i)
+        if f.rec < 0 or f.rec >= lg.RecordCount():
+            continue
+        end
+        r := lg.RecordAt(f.rec)
+        mut from := 0
+        mut upto := 0
+        mut new_text := ""
+        if not lg.ResolveFix(source, f, from, upto, new_text):
+            continue
+        end
+        str.BufAppend(
+            b,
+            str.FromInt(r.line as i64) + "\t" + str.FromInt(r.col as i64) + "\t" +
+                str.FromInt(from as i64) + "\t" + str.FromInt(upto as i64) + "\t" +
+                (f.preferred ? "1" : "0") + "\t" + fix_field(f.title) + "\t" + fix_field(new_text) + "\n"
+        )
+    end
+    lg.SetRecord(false)
+    if fe.ok or str.Len(fe.entry) > 0:
+        sm.DropDiagSources(fe.s)
+        sm.Free(fe.s)
+        at.FreeAst(fe.a)
+    end
+    ret str.Clone(str.BufStr(b))
+end
+
+pub func SetStdin(text: str, suffix: str): str:
+    g_wb_stdin = str.Clone(text + suffix)
+    ret str.Clone("")
 end
 
 pub func LastFailed(): bool:

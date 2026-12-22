@@ -1,0 +1,431 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed byy Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package h264
+
+func _d_add4(plane: u8*, stride: int, x: int, y: int, c: int*, at: int):
+    mut any := false
+    repeat 16 in k:
+        if c[at + k] != 0:
+            any = true
+        end
+    end
+    if not any:
+        ret
+    end
+    _h_inv(c, at)
+    repeat 4 in j:
+        repeat 4 in i:
+            p := (y + j) * stride + x + i
+            plane[p] = _h_clip((plane[p] as int) + c[at + j * 4 + i]) as u8
+        end
+    end
+end
+
+func _d_pix(plane: u8*, stride: int, x: int, y: int): int:
+    ret plane[y * stride + x] as int
+end
+
+func _d_luma_dc(d &: _D264):
+    qp := d.qp
+    q6 := qp / 6
+    v0 := _H_SCALE[(qp % 6) * 3]
+    repeat 16 in i:
+        d.sc[i] = d.ldc[i]
+    end
+    _h_had4(d.sc)
+    repeat 16 in b:
+        d.lc[b * 16] = (((d.sc[b] * v0) << q6) + 2) >> 2
+    end
+end
+
+func _d_chroma_dc(d &: _D264, qpc: int):
+    q6 := qpc / 6
+    v0 := _H_SCALE[(qpc % 6) * 3]
+    repeat 2 in comp:
+        repeat 4 in i:
+            d.sc[i] = d.cdc[comp * 4 + i]
+        end
+        _h_had2(d.sc, 0)
+        repeat 4 in b:
+            d.cc[comp * 64 + b * 16] = ((d.sc[b] * v0) << q6) >> 1
+        end
+    end
+end
+
+func _d_chroma_resid(d &: _D264):
+    repeat 2 in comp:
+        plane := comp == 0 ? d.pu : d.pv
+        repeat 4 in b:
+            x := d.mbx * 8 + (b & 1) * 4
+            y := d.mby * 8 + (b >> 1) * 4
+            _d_add4(plane, d.cs, x, y, d.cc, comp * 64 + b * 16)
+        end
+    end
+end
+
+func _d_luma_resid(d &: _D264):
+    repeat 16 in b:
+        x := d.mbx * 16 + (b & 3) * 4
+        y := d.mby * 16 + (b >> 2) * 4
+        _d_add4(d.py, d.ys, x, y, d.lc, b * 16)
+    end
+end
+
+func _d_pred16(d &: _D264, mode: int): bool:
+    x0 := d.mbx * 16
+    y0 := d.mby * 16
+    st := d.ys
+    p := d.py
+    if mode == 0:
+        if not d.iT:
+            ret false
+        end
+        repeat 16 in y:
+            repeat 16 in x:
+                p[(y0 + y) * st + x0 + x] = p[(y0 - 1) * st + x0 + x]
+            end
+        end
+    else mode == 1:
+        if not d.iL:
+            ret false
+        end
+        repeat 16 in y:
+            v := p[(y0 + y) * st + x0 - 1]
+            repeat 16 in x:
+                p[(y0 + y) * st + x0 + x] = v
+            end
+        end
+    else mode == 2:
+        mut sum := 0
+        if d.iT:
+            repeat 16 in x:
+                sum += _d_pix(p, st, x0 + x, y0 - 1)
+            end
+        end
+        if d.iL:
+            repeat 16 in y:
+                sum += _d_pix(p, st, x0 - 1, y0 + y)
+            end
+        end
+        mut v := 128
+        if d.iT and d.iL:
+            v = (sum + 16) >> 5
+        else d.iT or d.iL:
+            v = (sum + 8) >> 4
+        end
+        repeat 16 in y:
+            repeat 16 in x:
+                p[(y0 + y) * st + x0 + x] = v as u8
+            end
+        end
+    else mode == 3:
+        if not (d.iT and d.iL and d.iTL):
+            ret false
+        end
+        mut hh := 0
+        mut vv := 0
+        repeat 8 in k:
+            hh += (k + 1) * (_d_pix(p, st, x0 + 8 + k, y0 - 1) - _d_pix(p, st, x0 + 6 - k, y0 - 1))
+            vv += (k + 1) * (_d_pix(p, st, x0 - 1, y0 + 8 + k) - _d_pix(p, st, x0 - 1, y0 + 6 - k))
+        end
+        a := 16 * (_d_pix(p, st, x0 - 1, y0 + 15) + _d_pix(p, st, x0 + 15, y0 - 1))
+        b := (5 * hh + 32) >> 6
+        c := (5 * vv + 32) >> 6
+        repeat 16 in y:
+            repeat 16 in x:
+                p[(y0 + y) * st + x0 + x] = _h_clip((a + b * (x - 7) + c * (y - 7) + 16) >> 5) as u8
+            end
+        end
+    else:
+        ret false
+    end
+    ret true
+end
+
+func _d_pred_chroma(d &: _D264, plane: u8*, mode: int): bool:
+    x0 := d.mbx * 8
+    y0 := d.mby * 8
+    st := d.cs
+    if mode == 0:
+        repeat 4 in b:
+            bx := (b & 1) * 4
+            yb := (b >> 1) * 4
+            mut ts := 0
+            mut ls := 0
+            if d.iT:
+                repeat 4 in x:
+                    ts += _d_pix(plane, st, x0 + bx + x, y0 - 1)
+                end
+            end
+            if d.iL:
+                repeat 4 in y:
+                    ls += _d_pix(plane, st, x0 - 1, y0 + yb + y)
+                end
+            end
+            mut v := 128
+            if b == 0 or b == 3:
+                if d.iT and d.iL:
+                    v = (ts + ls + 4) >> 3
+                else d.iT:
+                    v = (ts + 2) >> 2
+                else d.iL:
+                    v = (ls + 2) >> 2
+                end
+            else b == 1:
+                if d.iT:
+                    v = (ts + 2) >> 2
+                else d.iL:
+                    v = (ls + 2) >> 2
+                end
+            else:
+                if d.iL:
+                    v = (ls + 2) >> 2
+                else d.iT:
+                    v = (ts + 2) >> 2
+                end
+            end
+            repeat 4 in y:
+                repeat 4 in x:
+                    plane[(y0 + yb + y) * st + x0 + bx + x] = v as u8
+                end
+            end
+        end
+    else mode == 1:
+        if not d.iL:
+            ret false
+        end
+        repeat 8 in y:
+            v := plane[(y0 + y) * st + x0 - 1]
+            repeat 8 in x:
+                plane[(y0 + y) * st + x0 + x] = v
+            end
+        end
+    else mode == 2:
+        if not d.iT:
+            ret false
+        end
+        repeat 8 in y:
+            repeat 8 in x:
+                plane[(y0 + y) * st + x0 + x] = plane[(y0 - 1) * st + x0 + x]
+            end
+        end
+    else mode == 3:
+        if not (d.iT and d.iL and d.iTL):
+            ret false
+        end
+        mut hh := 0
+        mut vv := 0
+        repeat 4 in k:
+            hh += (k + 1) * (_d_pix(plane, st, x0 + 4 + k, y0 - 1) - _d_pix(plane, st, x0 + 2 - k, y0 - 1))
+            vv += (k + 1) * (_d_pix(plane, st, x0 - 1, y0 + 4 + k) - _d_pix(plane, st, x0 - 1, y0 + 2 - k))
+        end
+        a := 16 * (_d_pix(plane, st, x0 - 1, y0 + 7) + _d_pix(plane, st, x0 + 7, y0 - 1))
+        b := (34 * hh + 32) >> 6
+        c := (34 * vv + 32) >> 6
+        repeat 8 in y:
+            repeat 8 in x:
+                plane[(y0 + y) * st + x0 + x] = _h_clip((a + b * (x - 3) + c * (y - 3) + 16) >> 5) as u8
+            end
+        end
+    else:
+        ret false
+    end
+    ret true
+end
+
+func _d_edge(e: int*, x: int, y: int): int:
+    if y < 0:
+        ret e[5 + x]
+    end
+    ret e[3 - y]
+end
+
+func _d_i4pix(e: int*, mode: int, x: int, y: int): int:
+    if mode == 0:
+        ret _d_edge(e, x, -1)
+    else mode == 1:
+        ret _d_edge(e, -1, y)
+    else mode == 3:
+        if x == 3 and y == 3:
+            ret (_d_edge(e, 6, -1) + 3 * _d_edge(e, 7, -1) + 2) >> 2
+        end
+        ret (_d_edge(e, x + y, -1) + 2 * _d_edge(e, x + y + 1, -1) + _d_edge(e, x + y + 2, -1) + 2) >> 2
+    else mode == 4:
+        if x > y:
+            ret (_d_edge(e, x - y - 2, -1) + 2 * _d_edge(e, x - y - 1, -1) + _d_edge(e, x - y, -1) + 2) >> 2
+        else x < y:
+            ret (_d_edge(e, -1, y - x - 2) + 2 * _d_edge(e, -1, y - x - 1) + _d_edge(e, -1, y - x) + 2) >> 2
+        end
+        ret (_d_edge(e, 0, -1) + 2 * _d_edge(e, -1, -1) + _d_edge(e, -1, 0) + 2) >> 2
+    else mode == 5:
+        z := 2 * x - y
+        if z >= 0 and (z & 1) == 0:
+            ret (_d_edge(e, x - (y >> 1) - 1, -1) + _d_edge(e, x - (y >> 1), -1) + 1) >> 1
+        else z >= 0:
+            ret (_d_edge(e, x - (y >> 1) - 2, -1) + 2 * _d_edge(e, x - (y >> 1) - 1, -1) + _d_edge(e, x - (y >> 1), -1) + 2) >> 2
+        else z == -1:
+            ret (_d_edge(e, -1, 0) + 2 * _d_edge(e, -1, -1) + _d_edge(e, 0, -1) + 2) >> 2
+        end
+        ret (_d_edge(e, -1, y - 1) + 2 * _d_edge(e, -1, y - 2) + _d_edge(e, -1, y - 3) + 2) >> 2
+    else mode == 6:
+        z := 2 * y - x
+        if z >= 0 and (z & 1) == 0:
+            ret (_d_edge(e, -1, y - (x >> 1) - 1) + _d_edge(e, -1, y - (x >> 1)) + 1) >> 1
+        else z >= 0:
+            ret (_d_edge(e, -1, y - (x >> 1) - 2) + 2 * _d_edge(e, -1, y - (x >> 1) - 1) + _d_edge(e, -1, y - (x >> 1)) + 2) >> 2
+        else z == -1:
+            ret (_d_edge(e, -1, 0) + 2 * _d_edge(e, -1, -1) + _d_edge(e, 0, -1) + 2) >> 2
+        end
+        ret (_d_edge(e, x - 1, -1) + 2 * _d_edge(e, x - 2, -1) + _d_edge(e, x - 3, -1) + 2) >> 2
+    else mode == 7:
+        if (y & 1) == 0:
+            ret (_d_edge(e, x + (y >> 1), -1) + _d_edge(e, x + (y >> 1) + 1, -1) + 1) >> 1
+        end
+        ret (_d_edge(e, x + (y >> 1), -1) + 2 * _d_edge(e, x + (y >> 1) + 1, -1) + _d_edge(e, x + (y >> 1) + 2, -1) + 2) >> 2
+    end
+    z := x + 2 * y
+    if z > 5:
+        ret _d_edge(e, -1, 3)
+    else z == 5:
+        ret (_d_edge(e, -1, 2) + 3 * _d_edge(e, -1, 3) + 2) >> 2
+    else (z & 1) == 0:
+        ret (_d_edge(e, -1, y + (x >> 1)) + _d_edge(e, -1, y + (x >> 1) + 1) + 1) >> 1
+    end
+    ret (_d_edge(e, -1, y + (x >> 1)) + 2 * _d_edge(e, -1, y + (x >> 1) + 1) + _d_edge(e, -1, y + (x >> 1) + 2) + 2) >> 2
+end
+
+func _d_tr_ready(bx: int, byy: int): bool:
+    if bx == 3:
+        ret false
+    end
+    mine := ((byy >> 1) * 2 + (bx >> 1)) * 4 + (byy & 1) * 2 + (bx & 1)
+    nbx := bx + 1
+    nby := byy - 1
+    other := ((nby >> 1) * 2 + (nbx >> 1)) * 4 + (nby & 1) * 2 + (nbx & 1)
+    ret other < mine
+end
+
+func _d_pred4(d &: _D264, bx: int, byy: int, mode: int): bool:
+    x := d.mbx * 16 + bx * 4
+    y := d.mby * 16 + byy * 4
+    st := d.ys
+    p := d.py
+    mut left := d.iL
+    mut top := d.iT
+    mut tl := d.iTL
+    mut tr := d.iTR
+    if bx > 0:
+        left = true
+    end
+    if byy > 0:
+        top = true
+    end
+    if bx > 0 and byy > 0:
+        tl = true
+    else bx > 0:
+        tl = d.iT
+    else byy > 0:
+        tl = d.iL
+    end
+    if byy > 0:
+        tr = _d_tr_ready(bx, byy)
+    else bx < 3:
+        tr = d.iT
+    end
+    e := d.tmp
+    repeat 13 in i:
+        e[i] = 128
+    end
+    if left:
+        repeat 4 in i:
+            e[3 - i] = _d_pix(p, st, x - 1, y + i)
+        end
+    end
+    if top:
+        repeat 4 in i:
+            e[5 + i] = _d_pix(p, st, x + i, y - 1)
+        end
+        if tr:
+            repeat 4 in i:
+                e[9 + i] = _d_pix(p, st, x + 4 + i, y - 1)
+            end
+        else:
+            repeat 4 in i:
+                e[9 + i] = e[8]
+            end
+        end
+    end
+    if tl:
+        e[4] = _d_pix(p, st, x - 1, y - 1)
+    end
+    if mode == 0 and not top:
+        ret false
+    end
+    if mode == 1 and not left:
+        ret false
+    end
+    if mode == 3 or mode == 7:
+        if not top:
+            ret false
+        end
+    end
+    if mode >= 4 and mode <= 6:
+        if not (top and left and tl):
+            ret false
+        end
+    end
+    if mode == 8 and not left:
+        ret false
+    end
+    if mode > 8 or mode < 0:
+        ret false
+    end
+    if mode == 2:
+        mut sum := 0
+        if top:
+            repeat 4 in i:
+                sum += e[5 + i]
+            end
+        end
+        if left:
+            repeat 4 in i:
+                sum += e[i]
+            end
+        end
+        mut v := 128
+        if top and left:
+            v = (sum + 4) >> 3
+        else top or left:
+            v = (sum + 2) >> 2
+        end
+        repeat 4 in j:
+            repeat 4 in i:
+                p[(y + j) * st + x + i] = v as u8
+            end
+        end
+        ret true
+    end
+    repeat 4 in j:
+        repeat 4 in i:
+            d.sc[j * 4 + i] = _d_i4pix(e, mode, i, j)
+        end
+    end
+    repeat 4 in j:
+        repeat 4 in i:
+            p[(y + j) * st + x + i] = d.sc[j * 4 + i] as u8
+        end
+    end
+    ret true
+end

@@ -844,19 +844,39 @@ func gen_native(
         tag = "h" + co.U64Toa(sz as u64)
         ret false
     end
-    if str.Equals(gen, "media"):
+    if lo_is_wrap_gen(gen):
         psel := parent_has_class ? lo_class_sel(parent_class) : "body"
-        mut cond := "all"
-        _hc := lo_attr_get(la, "condition", cond)
-        inner := css_rule(cx.compact, psel, la.css)
-        if cx.compact:
-            emit_rule(cx, "@media " + cond + "{" + inner + "}")
+        mut head := ""
+        mut isel := psel
+        if str.Equals(gen, "media"):
+            mut cond := "all"
+            _hc := lo_attr_get(la, "condition", cond)
+            head = "@media " + cond
+        else str.Equals(gen, "supports"):
+            head = lo_supports_head(la)
+        else str.Equals(gen, "cascade_layer"):
+            head = "@layer " + lo_font_value(la, "name", "")
+            cx.layers_used = true
         else:
-            emit_rule(cx, "@media " + cond + " { " + inner + " }")
+            head = "@scope (" + psel + ")" + lo_scope_limit(la)
+            isel = lo_scope_target(la)
+        end
+        if str.Len(head) == 0 or str.Len(isel) == 0:
+            ret true
+        end
+        inner := css_rule(cx.compact, isel, la.css)
+        if cx.compact:
+            emit_rule(cx, head + "{" + inner + "}")
+        else:
+            emit_rule(cx, head + " { " + inner + " }")
         end
         if str.Len(la.media) > 0:
-            emit_rule(cx, "@media " + cond + "{" + lo_em_apply(la.media, psel) + "}")
+            emit_rule(cx, head + "{" + lo_em_apply(la.media, isel) + "}")
         end
+        ret true
+    end
+    if str.Equals(gen, "custom_property"):
+        gen_custom_property(cx, la)
         ret true
     end
     if str.Equals(gen, "style"):
@@ -900,7 +920,7 @@ func gen_native(
         gen_font_face(cx, la)
         ret true
     end
-    if gen_at_rule(cx, gen, la):
+    if gen_typed_rule(cx, gen, la):
         ret true
     end
     if not is_native_generator(gen):
@@ -935,10 +955,103 @@ func lo_atoi(v: str): int:
     ret x
 end
 
+func lo_is_wrap_gen(g: str): bool:
+    ret str.Equals(g, "media") or str.Equals(g, "supports") or str.Equals(
+        g, "cascade_layer"
+    ) or str.Equals(g, "scope_style")
+end
+
+func lo_has_wrap_child(a &: at.Ast, el: int): bool:
+    repeat at.ChildCount(a, el) in i:
+        cid := at.Child(a, el, i)
+        if at.KindOf(a, cid) != at.AST_LAYOUT_ELEMENT:
+            continue
+        end
+        cei := sm.LayoutElemOf(a, cid)
+        if cei < 0:
+            continue
+        end
+        g := sm.LayoutElemGenerator(cei)
+        if lo_is_wrap_gen(g) and not str.Equals(g, "media"):
+            ret true
+        end
+    end
+    ret false
+end
+
+func lo_supports_head(la: LoAttrs): str:
+    cond := lo_font_value(la, "feature", "supports_feature")
+    if str.Len(cond) == 0:
+        ret ""
+    end
+    mut neg := ""
+    if lo_attr_get(la, "negate", neg) and str.Equals(str.Lower(neg), "true"):
+        ret "@supports not (" + cond + ")"
+    end
+    ret "@supports (" + cond + ")"
+end
+
+func lo_scope_tag(la: LoAttrs, key: str): str:
+    mut v := ""
+    if not lo_attr_get(la, key, v) or is_dyn(v):
+        ret ""
+    end
+    ei := sm.LayoutElemLookup(v)
+    if ei < 0:
+        ret ""
+    end
+    t := sm.LayoutElemTag(ei)
+    ret css_is_ident(t) ? t : ""
+end
+
+func lo_scope_target(la: LoAttrs): str:
+    ret lo_scope_tag(la, "target")
+end
+
+func lo_scope_limit(la: LoAttrs): str:
+    t := lo_scope_tag(la, "limit")
+    ret str.Len(t) > 0 ? " to (" + t + ")" : ""
+end
+
+func lo_prop_value_ok(v: str): bool:
+    if str.Len(str.Trim(v)) == 0:
+        ret false
+    end
+    repeat str.Len(v) in i:
+        b := byte_at(v, i)
+        if b < 32 or b == 127 or b == 34 or b == 39 or b == 92 or b == 59 or b == 60 or b == 62 or
+            b == 123 or b == 125:
+            ret false
+        end
+    end
+    ret true
+end
+
+func gen_custom_property(cx &: LoCtx, la: LoAttrs):
+    mut name := lo_font_value(la, "name", "")
+    if str.StartsWith(name, "--"):
+        name = str.Substr(name, 2, str.Len(name) - 2)
+    end
+    syntax := lo_font_value(la, "syntax", "property_syntax")
+    init := str.Trim(lo_font_value(la, "initial value", ""))
+    if not css_is_ident(name) or str.Len(syntax) == 0 or not lo_prop_value_ok(init):
+        ret
+    end
+    mut inherited := "false"
+    mut iv := ""
+    if lo_attr_get(la, "inherits", iv) and str.Equals(str.Lower(iv), "true"):
+        inherited = "true"
+    end
+    mut body := css_decl(cx.compact, "syntax", "\"" + syntax + "\"")
+    body += css_decl(cx.compact, "inherits", inherited)
+    body += css_decl(cx.compact, "initial-value", init)
+    emit_rule(cx, css_rule(cx.compact, "@property --" + name, body))
+end
+
 func is_native_generator(g: str): bool:
     ret str.Equals(
         g, "heading"
-    ) or str.Equals(g, "media") or str.Equals(g, "style") or str.Equals(g, "global") or
+    ) or lo_is_wrap_gen(g) or str.Equals(g, "custom_property") or str.Equals(g, "style") or str.Equals(g, "global") or
         str.Equals(g, "script") or str.Equals(
             g, "font_face"
         ) or sm.LayoutAtRuleGenerator(g)
@@ -980,6 +1093,10 @@ func gen_element_scoped(
     end
     mut klass := ""
     mut has_klass := lo_class_for(cx, la, klass)
+    if not has_klass and not lo_is_wrap_gen(gen) and lo_has_wrap_child(a, el):
+        klass = lo_new_marker(cx)
+        has_klass = true
+    end
     if str.Len(la.rel_err) > 0:
         dg.Report(diag, dg.SEV_ERROR, 18, cx.file, span_of(a, el), la.rel_err)
     end
@@ -989,7 +1106,7 @@ func gen_element_scoped(
         lg.LOG_TRACE,
         co.Format2("layout <%s> -> <%s>", co.ArgStr(name), co.ArgStr(tag))
     )
-    if has_klass and not str.Equals(gen, "media") and not str.Equals(gen, "global"):
+    if has_klass and not lo_is_wrap_gen(gen) and not str.Equals(gen, "global"):
         lo_emit_rules(cx, la, klass)
     end
     if la.own_group or la.own_peer:

@@ -1,0 +1,296 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package diskcache
+
+import os
+import str
+import mem
+import time
+
+const K_DK_FORMAT := "salam-diskcache-1"
+
+mut g_dk_dir := ""
+mut g_dk_seed := ""
+mut g_dk_root := ""
+mut g_dk_seq := 0
+mut g_dk_hits := 0
+mut g_dk_misses := 0
+mut g_dk_stored := false
+
+pub struct Hash:
+    pub a: u64 = 7640891576956012809 as u64
+    pub b: u64 = 5871781006564002453 as u64
+end
+
+pub struct Reader:
+    pub text: str = ""
+    pub len: int = 0
+    pub pos: int = 0
+    pub bad: bool = false
+end
+
+func dk_word(bp: u8*, at: int): u64:
+    lo := (bp[at] as u64) | ((bp[at + 1] as u64) << 8) | ((bp[at + 2] as u64) << 16) | ((bp[at + 3] as u64) << 24)
+    hi := (bp[at + 4] as u64) | ((bp[at + 5] as u64) << 8) | ((bp[at + 6] as u64) << 16) | ((bp[at + 7] as u64) << 24)
+    ret lo | (hi << 32)
+end
+
+func dk_fold(a: u64, b: u64): u64:
+    mut x := a ^ (b * (11400714819323198485 as u64))
+    x = (x ^ (x >> 33)) * (14029467366897019727 as u64)
+    x = (x ^ (x >> 29)) * (11400714819323198485 as u64)
+    ret x ^ (x >> 32)
+end
+
+func dk_hex16(sb &: str.StringBuilder, v: u64):
+    digits := "0123456789abcdef"
+    dp := (digits as void*) as u8*
+    repeat 16 in i:
+        nib := ((v >> ((60 - i * 4) as u64)) & (15 as u64)) as int
+        str.BufAppendChar(sb, dp[nib] as int)
+    end
+end
+
+func dk_file(kind: str, key: str): str:
+    mut h := Hash {}
+    Feed(h, K_DK_FORMAT)
+    Feed(h, g_dk_seed)
+    Feed(h, kind)
+    Feed(h, key)
+    ret g_dk_dir + "/" + kind + "-" + Hex(h) + ".o"
+end
+
+func dk_sum(body: str): str:
+    mut h := Hash {}
+    Feed(h, body)
+    ret Hex(h)
+end
+
+pub func Feed(h &: Hash, text: str):
+    n := str.ByteLen(text)
+    bp := (text as void*) as u8*
+    aligned := ((text as void*) as i64) % 8 == 0
+    wp := (text as void*) as u64*
+    mut a := h.a
+    mut b := h.b
+    words := n / 8
+    repeat words in i:
+        w := aligned ? wp[i] : dk_word(bp, i * 8)
+        mut x := (a ^ w) * (11400714819323198485 as u64)
+        x ^= (x >> 29)
+        mut y := (b + w) * (14029467366897019727 as u64)
+        y = ((y << 31) | (y >> 33)) ^ x
+        a = x
+        b = y
+    end
+    mut tail := (n as u64) << 56
+    mut shift := 0 as u64
+    mut at := words * 8
+    until at < n:
+        tail |= ((bp[at] as u64) << shift)
+        shift += 8 as u64
+        at++
+    end
+    mut x := (a ^ tail) * (11400714819323198485 as u64)
+    x ^= (x >> 29)
+    mut y := (b + tail) * (14029467366897019727 as u64)
+    y = ((y << 31) | (y >> 33)) ^ x
+    h.a = x
+    h.b = y
+end
+
+pub func Hex(h: Hash): str:
+    mut sb := str.NewBuilder()
+    defer str.BufFree(sb)
+    dk_hex16(sb, dk_fold(h.a, h.b))
+    dk_hex16(sb, dk_fold(h.b ^ (h.a >> 7), h.a))
+    ret str.BufStr(sb)
+end
+
+pub func PutField(b &: str.StringBuilder, field: str):
+    str.BufAppend(b, str.FromInt(str.Len(field) as i64))
+    str.BufAppendChar(b, 10)
+    str.BufAppend(b, field)
+end
+
+pub func PutInt(b &: str.StringBuilder, n: int):
+    PutField(b, str.FromInt(n as i64))
+end
+
+pub func PutBool(b &: str.StringBuilder, yes: bool):
+    PutField(b, yes ? "1" : "0")
+end
+
+pub func PutList(b &: str.StringBuilder, list: Vector<str>):
+    PutInt(b, list.Len())
+    each item in list:
+        PutField(b, item)
+    end
+end
+
+pub func NewReader(text: str): Reader:
+    ret Reader { text = text, len = str.Len(text) }
+end
+
+pub func TakeField(r &: Reader): str:
+    bp := (r.text as void*) as u8*
+    mut n := 0
+    mut digits := 0
+    until r.pos < r.len:
+        c := bp[r.pos] as int
+        if c < 48 or c > 57 or digits > 8:
+            break
+        end
+        n = n * 10 + (c - 48)
+        digits++
+        r.pos++
+    end
+    if digits == 0 or r.pos >= r.len or bp[r.pos] as int != 10 or n > r.len - r.pos - 1:
+        r.bad = true
+        r.pos = r.len
+        ret ""
+    end
+    r.pos++
+    out := mem.MustAllocateZeroed((n + 1) as u64)
+    from := (r.text as void*) as i64 + r.pos as i64
+    mem.Copy(out, from as void*, n as u64)
+    r.pos += n
+    ret out as str
+end
+
+pub func TakeInt(r &: Reader): int:
+    field := TakeField(r)
+    bp := (field as void*) as u8*
+    digits := str.Len(field)
+    mut n := 0
+    mut ok := digits > 0 and digits < 10
+    mut i := 0
+    until ok and i < digits:
+        d := bp[i] as int - 48
+        if d < 0 or d > 9:
+            ok = false
+        else:
+            n = n * 10 + d
+        end
+        i++
+    end
+    if not ok:
+        r.bad = true
+        r.pos = r.len
+        ret 0
+    end
+    ret n
+end
+
+pub func TakeCount(r &: Reader): int:
+    n := TakeInt(r)
+    if n > (r.len - r.pos) / 2:
+        r.bad = true
+        r.pos = r.len
+        ret 0
+    end
+    ret n
+end
+
+pub func TakeBool(r &: Reader): bool:
+    ret TakeInt(r) == 1
+end
+
+pub func TakeList(r &: Reader, out &: Vector<str>):
+    repeat TakeCount(r):
+        out.Push(TakeField(r))
+    end
+end
+
+pub func Open(dir: str, seed: str, root: str):
+    g_dk_dir = str.Clone(dir)
+    g_dk_seed = str.Clone(seed)
+    g_dk_root = str.Clone(root)
+    g_dk_hits = 0
+    g_dk_misses = 0
+    g_dk_stored = false
+end
+
+pub func Close():
+    g_dk_dir = ""
+    g_dk_seed = ""
+    g_dk_root = ""
+end
+
+pub func Active(): bool:
+    ret str.Len(g_dk_dir) > 0 and str.Len(g_dk_seed) > 0
+end
+
+pub func Root(): str:
+    ret g_dk_root
+end
+
+pub func Hits(): int:
+    ret g_dk_hits
+end
+
+pub func Misses(): int:
+    ret g_dk_misses
+end
+
+pub func Stored(): bool:
+    ret g_dk_stored
+end
+
+pub func Load(kind: str, key: str, body &: str): bool:
+    if not Active():
+        ret false
+    end
+    file := dk_file(kind, key)
+    if os.Exists(file):
+        text := os.ReadFile(file)
+        mut r := NewReader(text)
+        good := str.Equals(TakeField(r), K_DK_FORMAT) and str.Equals(TakeField(r), g_dk_seed) and
+            str.Equals(TakeField(r), key)
+        if good:
+            sum := TakeField(r)
+            data := TakeField(r)
+            if not r.bad and r.pos == r.len and str.Equals(sum, dk_sum(data)):
+                body = data
+                g_dk_hits++
+                ret true
+            end
+        end
+    end
+    g_dk_misses++
+    ret false
+end
+
+pub func Store(kind: str, key: str, body: str):
+    if not Active() or os.MkdirAll(g_dk_dir) != 0:
+        ret
+    end
+    mut b := str.NewBuilder()
+    PutField(b, K_DK_FORMAT)
+    PutField(b, g_dk_seed)
+    PutField(b, key)
+    PutField(b, dk_sum(body))
+    PutField(b, body)
+    text := str.BufStr(b)
+    str.BufFree(b)
+    file := dk_file(kind, key)
+    g_dk_seq++
+    tmp := file + ".tmp-" + str.FromInt(os.Pid() as i64) + "-" + str.FromInt(time.NowNanos()) +
+        "-" + str.FromInt(g_dk_seq as i64)
+    if os.WriteFile(tmp, text) < 0 or os.Move(tmp, file) != 0:
+        _rm := os.Remove(tmp)
+        ret
+    end
+    g_dk_stored = true
+end

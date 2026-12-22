@@ -2,6 +2,7 @@ package layout
 
 import str
 import mem
+import os
 
 include co "../sal_core.salam"
 include tok "../token.salam"
@@ -16,6 +17,7 @@ include ps "../parser/parser.salam"
 include cc "../condcomp.salam"
 include sm "../semantic/semantic.salam"
 include ip "../interp/interp.salam"
+include dk "../diskcache.salam"
 
 const K_LO_GEN_FIELDS := 6
 const K_LO_GEN_SLOTS := 16
@@ -242,7 +244,61 @@ func gen_std_run_shared(source: str, out &: str, err &: str): int:
     ret 0
 end
 
-func gen_std_compile_run(lgr: lg.Logger, source: str, out &: str, err &: str): bool:
+func gen_std_feed_file(h &: dk.Hash, path: str):
+    there := os.Exists(path)
+    dk.Feed(h, there ? "+" : "-")
+    if there:
+        dk.Feed(h, os.ReadFile(path))
+    end
+end
+
+func gen_std_feed_config(h &: dk.Hash, start: str):
+    mut dir := start
+    mut depth := 0
+    until depth < 32 and str.Len(dir) > 0:
+        gen_std_feed_file(h, dir + "/design.toml")
+        gen_std_feed_file(h, dir + "/salam.toml")
+        mut cut := str.Len(dir) - 1
+        until cut > 0 and byte_at(dir, cut) != 47 and byte_at(dir, cut) != 92:
+            cut--
+        end
+        dir = cut > 0 ? str.Substr(dir, 0, cut) : ""
+        depth++
+    end
+end
+
+func gen_std_disk_key(source: str, file: str): str:
+    mut h := dk.Hash {}
+    forced := os.Env("SALAM_DESIGN")
+    dk.Feed(h, forced)
+    if str.Len(forced) > 0:
+        gen_std_feed_file(h, forced)
+    end
+    cwd := os.Cwd()
+    gen_std_feed_config(h, cwd)
+    gen_std_feed_config(h, file)
+    gen_std_feed_config(h, cwd + "/" + file)
+    ret dk.Hex(h) + source
+end
+
+func gen_std_compile_run(
+    lgr: lg.Logger, source: str, file: str, out &: str, err &: str
+): bool:
+    if not dk.Active() or g_lo_gen_reuse:
+        ret gen_std_compile_fresh(lgr, source, out, err)
+    end
+    key := gen_std_disk_key(source, file)
+    if dk.Load("gen", key, out):
+        ret true
+    end
+    if not gen_std_compile_fresh(lgr, source, out, err):
+        ret false
+    end
+    dk.Store("gen", key, out)
+    ret true
+end
+
+func gen_std_compile_fresh(lgr: lg.Logger, source: str, out &: str, err &: str): bool:
     if g_lo_gen_reuse:
         repeat g_lo_gen_sources.Len() in i:
             if str.Equals(source, g_lo_gen_sources.Get(i)):
@@ -393,7 +449,7 @@ func gen_std_finish(cx &: LoCtx, diag &: dg.Engine, a &: at.Ast):
     quiet := lg.New(lg.LOG_OFF, false)
     mut out := ""
     mut err := ""
-    if not gen_std_compile_run(quiet, program, out, err):
+    if not gen_std_compile_run(quiet, program, cx.file, out, err):
         dg.Report(
             diag,
             dg.SEV_ERROR,

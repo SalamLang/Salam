@@ -16,6 +16,8 @@ package printer
 if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
     import fs
     import mem
+    import str
+    import sync
 
     extern:
         func LoadLibraryW(name: void*): void*
@@ -37,6 +39,8 @@ if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
 
     const _local_and_connected := 6
 
+    mut _canceled := Vector {} as Vector<str>
+
     func _w_from(text: str): void*:
         n := MultiByteToWideChar(65001 as u32, 0 as u32, text, -1 as i32, null, 0 as i32)
         buf := mem.AllocateZeroed(((n + 1) * 2) as u64)
@@ -48,7 +52,9 @@ if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
         if wide == null:
             ret str.Clone("")
         end
-        n := WideCharToMultiByte(65001 as u32, 0 as u32, wide, -1 as i32, null, 0 as i32, null, null)
+        n := WideCharToMultiByte(
+            65001 as u32, 0 as u32, wide, -1 as i32, null, 0 as i32, null, null
+        )
         if n <= 1:
             ret str.Clone("")
         end
@@ -141,7 +147,15 @@ if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
         ret out
     end
 
-    func _w_send_raw(printer_name: str, title: str, data: void*, n: int, copies: int): bool:
+    func _w_send_raw(
+        printer_name: str,
+        title: str,
+        data: void*,
+        n: int,
+        documents: int,
+        repeats: int,
+        number &: int
+    ): bool:
         open_at := _w_spool("OpenPrinterW")
         start_at := _w_spool("StartDocPrinterW")
         page_at := _w_spool("StartPagePrinter")
@@ -149,8 +163,8 @@ if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
         page_end_at := _w_spool("EndPagePrinter")
         end_at := _w_spool("EndDocPrinter")
         close_at := _w_spool("ClosePrinter")
-        if open_at == null or start_at == null or page_at == null or write_at == null or page_end_at == null or
-            end_at == null or close_at == null:
+        if open_at == null or start_at == null or page_at == null or write_at == null or
+            page_end_at == null or end_at == null or close_at == null:
             _set_error("the print spooler is not available")
             ret false
         end
@@ -177,16 +191,22 @@ if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
         info[2] = kind
         written := mem.AllocateZeroed(8 as u64) as u32*
         mut good := true
-        repeat copies:
-            if start_doc(handle[0], 1 as u32, info as void*) == (0 as u32):
+        repeat documents:
+            started := start_doc(handle[0], 1 as u32, info as void*)
+            if started == (0 as u32):
                 good = false
                 break
             end
+            number = started as int
             if start_page(handle[0]) == 0:
                 good = false
             end
-            if good and (write_printer(handle[0], data, n as u32, written as void*) == 0 or (written[0] as int) != n):
-                good = false
+            repeat repeats:
+                if good and (write_printer(
+                    handle[0], data, n as u32, written as void*
+                ) == 0 or (written[0] as int) != n):
+                    good = false
+                end
             end
             _p := end_page(handle[0])
             _d := end_doc(handle[0])
@@ -206,7 +226,9 @@ if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
         ret good
     end
 
-    func _w_raw_file(path: str, job: Job, copies: int): bool:
+    func _w_raw_file(
+        path: str, job: Job, documents: int, repeats: int, number &: int, target &: str
+    ): bool:
         data := fs.ReadAllBytes(path)
         n := data.Len()
         if n == 0:
@@ -225,7 +247,10 @@ if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
         if chosen.Len() == 0:
             _set_error("there is no default printer")
         else:
-            ok = _w_send_raw(chosen, job.title, buf, n, copies)
+            ok = _w_send_raw(chosen, job.title, buf, n, documents, repeats, number)
+        end
+        if ok:
+            target = str.Clone(chosen)
         end
         mem.Free(chosen as void*)
         mem.Free(buf)
@@ -234,7 +259,9 @@ if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
 
     func _w_shell_print(path: str, job: Job, copies: int): bool:
         if job.landscape or job.grayscale or job.paper.Len() > 0:
-            _set_error("Windows prints a file with the settings of its program; send no paper, landscape or grayscale")
+            _set_error(
+                "Windows prints a file with the settings of its program; send no paper, landscape or grayscale"
+            )
             ret false
         end
         if job.printer.Find("\"") >= 0:
@@ -246,8 +273,7 @@ if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
             _set_error("cannot reach the Windows shell")
             ret false
         end
-        run := p as extern stdcall func (void*, void*, void*, void*, void*, i32) void*
-        named := job.printer.Len() > 0
+        run := p as extern stdcall func (void*, void*, void*, void*, void*, i32) void* named := job.printer.Len() > 0
         verb := _w_from(named ? "printto" : "print")
         file := _w_from(path)
         quoted := named ? "\"" + job.printer + "\"" : str.Clone("")
@@ -275,8 +301,206 @@ if not defined(SALAM_JS) and SALAM_OS_WINDOWS:
         end
         copies := job.copies < 1 ? 1 : (job.copies > 99 ? 99 : job.copies)
         if job.raw:
-            ret _w_raw_file(path, job, copies)
+            mut number := 0
+            mut target := ""
+            ret _w_raw_file(path, job, copies, 1, number, target)
         end
         ret _w_shell_print(path, job, copies)
+    end
+
+    func _os_submit(path: str, job: Job): str:
+        if not fs.Exists(path):
+            _set_error("there is no file " + path)
+            ret str.Clone("")
+        end
+        if not job.raw:
+            _set_error("Windows gives no job id for a file printed by its program; set raw")
+            ret str.Clone("")
+        end
+        copies := job.copies < 1 ? 1 : (job.copies > 99 ? 99 : job.copies)
+        mut number := 0
+        mut target := ""
+        if not _w_raw_file(path, job, 1, copies, number, target):
+            ret str.Clone("")
+        end
+        digits := str.FromInt(number)
+        id := target.Concat("-").Concat(digits)
+        mem.Free(digits as void*)
+        mem.Free(target as void*)
+        ret id
+    end
+
+    func _w_open(name: str): void*:
+        open_at := _w_spool("OpenPrinterW")
+        if open_at == null:
+            _set_error("the print spooler is not available")
+            ret null
+        end
+        open_printer := open_at as extern stdcall func (void*, void*, void*) i32
+        wide := _w_from(name)
+        handle := mem.AllocateZeroed(16 as u64) as void**
+        opened := open_printer(wide, handle as void*, null) != 0
+        mem.Free(wide)
+        out := opened ? handle[0] : null
+        mem.Free(handle as void*)
+        if out == null:
+            _set_error("there is no printer " + name)
+        end
+        ret out
+    end
+
+    func _w_close(handle: void*):
+        close_printer := _w_spool("ClosePrinter") as extern stdcall func (void*) i32
+        _c := close_printer(handle)
+    end
+
+    func _w_job_number(id: str): int:
+        dash := _job_dash(id)
+        digits := id.Substr(dash + 1, id.Len() - dash - 1)
+        number := digits.ToInt()
+        mem.Free(digits as void*)
+        ret number
+    end
+
+    func _w_was_canceled(id: str): bool:
+        sync.Lock(_state_lock)
+        mut found := false
+        each old in _canceled:
+            if old == id:
+                found = true
+            end
+        end
+        sync.Unlock(_state_lock)
+        ret found
+    end
+
+    func _w_state_of(status: int): JobState:
+        if status & 0x1080 != 0:
+            ret JobState.Done
+        end
+        if status & 0x104 != 0:
+            ret JobState.Canceled
+        end
+        if status & 0x202 != 0:
+            ret JobState.Failed
+        end
+        if status & 0x10 != 0:
+            ret JobState.Printing
+        end
+        ret JobState.Waiting
+    end
+
+    func _os_job_state(id: str): JobState:
+        get_at := _w_spool("GetJobW")
+        last_at := _w_proc("kernel32.dll", "GetLastError")
+        name := id.Substr(0, _job_dash(id))
+        handle := _w_open(name)
+        mem.Free(name as void*)
+        if handle == null or get_at == null or last_at == null:
+            if handle != null:
+                _w_close(handle)
+            end
+            ret JobState.Unknown
+        end
+        get_job := get_at as extern stdcall func (void*, u32, u32, void*, u32, void*) i32
+        last_error := last_at as extern stdcall func () u32
+        number := _w_job_number(id)
+        need := mem.AllocateZeroed(8 as u64) as u32*
+        _a := get_job(handle, number as u32, 1 as u32, null, 0 as u32, need as void*)
+        mut code := last_error() as int
+        mut state := JobState.Unknown
+        bytes := need[0]
+        if bytes > (0 as u32):
+            block := mem.AllocateZeroed(bytes as u64)
+            if get_job(handle, number as u32, 1 as u32, block, bytes, need as void*) != 0:
+                at := (size(usize) as int) * 7
+                flags := ((block as u64) + at as u64) as u32*
+                state = _w_state_of(flags[0] as int)
+                code = 0
+            else:
+                code = last_error() as int
+            end
+            mem.Free(block)
+        end
+        mem.Free(need as void*)
+        _w_close(handle)
+        if state == JobState.Unknown:
+            if code == 87:
+                ret _w_was_canceled(id) ? JobState.Canceled : JobState.Done
+            end
+            _set_error("cannot read the print job " + id)
+        end
+        ret state
+    end
+
+    func _os_cancel(id: str): bool:
+        set_at := _w_spool("SetJobW")
+        name := id.Substr(0, _job_dash(id))
+        handle := _w_open(name)
+        mem.Free(name as void*)
+        if handle == null or set_at == null:
+            if handle != null:
+                _w_close(handle)
+            end
+            ret false
+        end
+        set_job := set_at as extern stdcall func (void*, u32, u32, void*, u32) i32
+        ok := set_job(handle, _w_job_number(id) as u32, 0 as u32, null, 5 as u32) != 0
+        _w_close(handle)
+        if ok:
+            sync.Lock(_state_lock)
+            _canceled.Push(str.Clone(id))
+            sync.Unlock(_state_lock)
+        else:
+            _set_error("cannot cancel the print job " + id)
+        end
+        ret ok
+    end
+
+    func _w_reason(status: int): str:
+        flags := [0x1, 0x8, 0x10, 0x40, 0x80, 0x800, 0x1000, 0x40000, 0x100000, 0x400000, 0x2]
+        words := [
+            "paused", "paper jam", "out of paper", "paper problem", "offline", "output bin full",
+            "not available", "no toner", "needs attention", "door open", "printer error"
+        ]
+        repeat 11 in i:
+            if status & flags[i] != 0:
+                ret str.Clone(words[i])
+            end
+        end
+        ret str.Clone("")
+    end
+
+    func _os_stop_reason(name: str): str:
+        get_at := _w_spool("GetPrinterW")
+        chosen := name.Len() > 0 ? str.Clone(name) : _w_default()
+        if chosen.Len() == 0:
+            _set_error("there is no default printer")
+            mem.Free(chosen as void*)
+            ret str.Clone("")
+        end
+        handle := _w_open(chosen)
+        mem.Free(chosen as void*)
+        if handle == null or get_at == null:
+            if handle != null:
+                _w_close(handle)
+            end
+            ret str.Clone("")
+        end
+        get_printer := get_at as extern stdcall func (void*, u32, void*, u32, void*) i32
+        block := mem.AllocateZeroed(8 as u64)
+        need := mem.AllocateZeroed(8 as u64) as u32*
+        mut reason := str.Clone("")
+        if get_printer(handle, 6 as u32, block, 8 as u32, need as void*) != 0:
+            status := block as u32*
+            mem.Free(reason as void*)
+            reason = _w_reason(status[0] as int)
+        else:
+            _set_error("cannot read the state of the printer")
+        end
+        mem.Free(need as void*)
+        mem.Free(block)
+        _w_close(handle)
+        ret reason
     end
 end

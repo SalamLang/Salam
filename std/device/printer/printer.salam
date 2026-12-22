@@ -15,9 +15,12 @@
 @fa "چاپگر"
 package printer
 
+import mem
 import str
+import sync
 
 mut _last_error := ""
+mut _state_lock := sync.NewMutex()
 
 @en "Printer"
 @fa "مشخصات چاپگر"
@@ -56,16 +59,78 @@ pub struct Job:
     pub raw: bool = false
 end
 
+@en "JobState"
+@fa "وضعیت سفارش"
+pub enum JobState:
+    @en "Unknown"
+    @fa "نامشخص"
+    Unknown, @en "Waiting"
+    @fa "منتظر"
+    Waiting, @en "Printing"
+    @fa "مشغول"
+    Printing, @en "Done"
+    @fa "انجام شده"
+    Done, @en "Canceled"
+    @fa "لغو شده"
+    Canceled, @en "Failed"
+    @fa "ناموفق"
+    Failed
+end
+
 func _set_error(text: str):
-    _last_error = str.Clone(text)
+    mut next := ""
+    if text.Len() > 0:
+        next = str.Clone(text)
+    end
+    sync.Lock(_state_lock)
+    old := _last_error
+    _last_error = next
+    sync.Unlock(_state_lock)
+    if old.Len() > 0:
+        mem.Free(old as void*)
+    end
 end
 
 func _last_word(line: str): str:
     at := line.Find(": ")
     if at < 0:
-        ret ""
+        ret str.Clone("")
     end
     ret line.Substr(at + 2, line.Len() - at - 2).Trim()
+end
+
+func _job_dash(id: str): int:
+    if id.Len() == 0 or str.StartsWith(id, "-"):
+        ret -1
+    end
+    mut dash := -1
+    repeat id.Len() in i:
+        c := id[i] as int
+        if not SALAM_OS_WINDOWS and (c == 32 or c == 44):
+            ret -1
+        end
+        if c == 45:
+            dash = i
+        end
+    end
+    if dash <= 0 or dash == id.Len() - 1:
+        ret -1
+    end
+    repeat dash + 1 to id.Len() - 1 in i:
+        c := id[i] as int
+        if c < 48 or c > 57:
+            ret -1
+        end
+    end
+    ret dash
+end
+
+func _is_job_id(id: str): bool:
+    if _job_dash(id) >= 0:
+        ret true
+    end
+    _set_error("not a print job id: " + id)
+    ret false
 end
 
 @en "ParsePrinters"
@@ -135,7 +200,10 @@ end
 @en "LastError"
 @fa "آخرین خطا"
 pub func LastError(): str:
-    ret str.Clone(_last_error)
+    sync.Lock(_state_lock)
+    out := str.Clone(_last_error)
+    sync.Unlock(_state_lock)
+    ret out
 end
 
 @en "Printers"
@@ -154,6 +222,48 @@ pub func PrintFile(path: str, job: Job): bool:
         ret false
     end
     ret _os_print(path, job)
+end
+
+@en "Submit"
+@fa "ثبت سفارش"
+pub func Submit(path: str, job: Job): str:
+    _set_error("")
+    if path.Len() == 0:
+        _set_error("no file to print")
+        ret str.Clone("")
+    end
+    ret _os_submit(path, job)
+end
+
+@en "JobStatus"
+@fa "خواندن وضعیت سفارش"
+pub func JobStatus(id: str): JobState:
+    _set_error("")
+    if not _is_job_id(id):
+        ret JobState.Unknown
+    end
+    ret _os_job_state(id)
+end
+
+@en "CancelJob"
+@fa "لغو سفارش"
+pub func CancelJob(id: str): bool:
+    _set_error("")
+    if not _is_job_id(id):
+        ret false
+    end
+    ret _os_cancel(id)
+end
+
+@en "StopReason"
+@fa "دلیل توقف"
+pub func StopReason(name: str): str:
+    _set_error("")
+    if str.StartsWith(name, "-") or name.Find(",") >= 0:
+        _set_error("not a printer name: " + name)
+        ret str.Clone("")
+    end
+    ret _os_stop_reason(name)
 end
 
 @en "ShowDialog"

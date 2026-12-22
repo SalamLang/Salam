@@ -13,17 +13,227 @@
 
 package printer
 
-if not defined(SALAM_JS) and not SALAM_OS_ANDROID and not defined(SALAM_OS_IOS) and
-    (SALAM_OS_LINUX or SALAM_OS_MAC or SALAM_OS_BSD):
+if not defined(SALAM_JS) and not SALAM_OS_ANDROID and not defined(
+    SALAM_OS_IOS
+) and (SALAM_OS_LINUX or SALAM_OS_MAC or SALAM_OS_BSD):
     import fs
+    import mem
     import os.shell
+    import str
+
+    func _cups(words: str[]): shell.CmdResult:
+        mut args := Vector {} as Vector<str>
+        args.Push("LC_ALL=C")
+        args.Push("LANG=C")
+        args.Push("SOFTWARE=")
+        each word in words:
+            args.Push(word)
+        end
+        res := shell.Run("env", args)
+        args.Free()
+        ret res
+    end
+
+    func _release(res: shell.CmdResult):
+        mem.Free(res.out as void*)
+        mem.Free(res.err as void*)
+    end
+
+    func _fail(res: shell.CmdResult, fallback: str):
+        why := str.Trim(res.err)
+        _set_error(why.Len() > 0 ? why : fallback)
+        mem.Free(why as void*)
+    end
+
+    func _drop_lines(lines: Vector<str>):
+        each line in lines:
+            mem.Free(line as void*)
+        end
+        lines.Free()
+    end
+
+    func _starts_job(line: str, id: str): bool:
+        ret line.Len() > id.Len() and str.StartsWith(line, id) and
+            (line[id.Len()] as int == 32 or line[id.Len()] as int == 9)
+    end
+
+    func _queued(listing: str, id: str): bool:
+        lines := listing.Split("\n")
+        mut found := false
+        each line in lines:
+            if _starts_job(line, id):
+                found = true
+            end
+        end
+        _drop_lines(lines)
+        ret found
+    end
+
+    func _finished_state(listing: str, id: str): JobState:
+        lines := listing.Split("\n")
+        mut state := JobState.Unknown
+        mut inside := false
+        each line in lines:
+            if line.Len() == 0:
+                continue
+            end
+            first := line[0] as int
+            if first != 32 and first != 9:
+                inside = _starts_job(line, id)
+                if inside:
+                    state = JobState.Done
+                end
+            else inside and line.Find("Alerts:") >= 0:
+                if line.Find("cancel") >= 0:
+                    state = JobState.Canceled
+                else line.Find("abort") >= 0 or line.Find("error") >= 0:
+                    state = JobState.Failed
+                end
+            end
+        end
+        _drop_lines(lines)
+        ret state
+    end
+
+    func _request_id(output: str): str:
+        marker := "request id is "
+        at := output.Find(marker)
+        if at < 0:
+            ret str.Clone("")
+        end
+        start := at + marker.Len()
+        mut end_at := start
+        until end_at < output.Len() and output[end_at] as int > 32:
+            end_at++
+        end
+        ret output.Substr(start, end_at - start)
+    end
+
+    func _default_printer(): str:
+        res := _cups(["lpstat", "-d"])
+        line := str.Trim(res.out)
+        out := _last_word(line)
+        mem.Free(line as void*)
+        _release(res)
+        ret out
+    end
+
+    func _os_job_state(id: str): JobState:
+        queue := _cups(["lpstat", "-W", "not-completed", "-o"])
+        if queue.code != 0:
+            _fail(queue, "cannot run lpstat")
+            _release(queue)
+            ret JobState.Unknown
+        end
+        waiting := _queued(queue.out, id)
+        _release(queue)
+        if waiting:
+            name := id.Substr(0, _job_dash(id))
+            status := _cups(["lpstat", "-p", name])
+            head := "now printing ".Concat(id)
+            marker := head.Concat(".")
+            printing := status.out.Find(marker) >= 0
+            mem.Free(head as void*)
+            mem.Free(marker as void*)
+            _release(status)
+            mem.Free(name as void*)
+            ret printing ? JobState.Printing : JobState.Waiting
+        end
+        history := _cups(["lpstat", "-l", "-W", "completed", "-o"])
+        if history.code != 0:
+            _fail(history, "cannot run lpstat")
+            _release(history)
+            ret JobState.Unknown
+        end
+        state := _finished_state(history.out, id)
+        _release(history)
+        if state == JobState.Unknown:
+            _set_error("there is no print job " + id)
+        end
+        ret state
+    end
+
+    func _os_cancel(id: str): bool:
+        res := _cups(["cancel", id])
+        ok := res.code == 0
+        if not ok:
+            _fail(res, "cannot run cancel")
+        end
+        _release(res)
+        ret ok
+    end
+
+    func _os_stop_reason(name: str): str:
+        chosen := name.Len() > 0 ? str.Clone(name) : _default_printer()
+        if chosen.Len() == 0:
+            _set_error("there is no default printer")
+            mem.Free(chosen as void*)
+            ret str.Clone("")
+        end
+        res := _cups(["lpstat", "-l", "-p", chosen])
+        mem.Free(chosen as void*)
+        if res.code != 0:
+            _fail(res, "cannot run lpstat")
+            _release(res)
+            ret str.Clone("")
+        end
+        lines := res.out.Split("\n")
+        mut reason := str.Clone("")
+        repeat lines.Len() in i:
+            line := lines.Get(i)
+            if str.StartsWith(line, "printer ") and line.Find(" disabled since ") >= 0:
+                mem.Free(reason as void*)
+                reason = i + 1 < lines.Len() ? str.Trim(lines.Get(i + 1)) : str.Clone("")
+                if reason.Len() == 0 or str.StartsWith(reason, "Form mounted:"):
+                    mem.Free(reason as void*)
+                    reason = str.Clone("reason unknown")
+                end
+            end
+        end
+        _drop_lines(lines)
+        _release(res)
+        ret reason
+    end
+
+    func _os_submit(path: str, job: Job): str:
+        if not fs.Exists(path):
+            _set_error("there is no file " + path)
+            ret str.Clone("")
+        end
+        mut args := PrintArguments(path, job)
+        mut words := Vector {} as Vector<str>
+        words.Push("LC_ALL=C")
+        words.Push("LANG=C")
+        words.Push("SOFTWARE=")
+        words.Push("lp")
+        each a in args:
+            words.Push(a)
+        end
+        res := shell.Run("env", words)
+        words.Free()
+        args.Free()
+        mut id := str.Clone("")
+        if res.code != 0:
+            _fail(res, "cannot run lp")
+        else:
+            mem.Free(id as void*)
+            id = _request_id(res.out)
+            if id.Len() == 0:
+                _set_error("lp gave no job id")
+            end
+        end
+        _release(res)
+        ret id
+    end
 
     func _os_can_print(): bool:
         mut args := Vector {} as Vector<str>
         args.Push("-r")
         res := shell.Run("lpstat", args)
         args.Free()
-        ret res.code == 0
+        ok := res.code == 0
+        _release(res)
+        ret ok
     end
 
     func _os_has_dialog(): bool:

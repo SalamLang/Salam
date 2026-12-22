@@ -37,6 +37,8 @@ const STALL_MS := 60000
 const JOB_LIMIT_MS := 20000
 const DEBOUNCE_WORKER_MS := 200
 const DEBOUNCE_INLINE_MS := 500
+const RUN_KEEP := 20
+const RUN_SHOWN := 5
 const WORKER_NONE := 0
 const WORKER_STARTING := 1
 const WORKER_READY := 2
@@ -129,6 +131,13 @@ mut g_job_t0 := 0.0
 mut g_err_pos := -1
 mut g_err_end := -1
 mut g_err_line := 0
+mut g_mark_from := -1
+mut g_mark_to := -1
+mut g_runs_ms := Vector {} as Vector<int>
+mut g_runs_bad := Vector {} as Vector<bool>
+mut el_runsbox := 0 as i64
+mut el_runs_bars := 0 as i64
+mut el_runs_text := 0 as i64
 mut el_errbar := 0 as i64
 mut g_cache := Outputs {}
 mut g_cache_base := ""
@@ -243,6 +252,26 @@ func T(key: str): str:
         "err_jump":
             if g_lang == "fa": ret "رفتن به خط خطا" end
             ret "Go to the error"
+        end
+        "runs":
+            if g_lang == "fa": ret "اجراهای اخیر" end
+            ret "Recent runs"
+        end
+        "runs_clear":
+            if g_lang == "fa": ret "پاک کردن" end
+            ret "Clear"
+        end
+        "runs_min":
+            if g_lang == "fa": ret "کمینه" end
+            ret "min"
+        end
+        "runs_avg":
+            if g_lang == "fa": ret "میانگین" end
+            ret "avg"
+        end
+        "runs_max":
+            if g_lang == "fa": ret "بیشینه" end
+            ret "max"
         end
         "ms":
             if g_lang == "fa": ret " میلی‌ثانیه" end
@@ -1052,10 +1081,118 @@ func render_line_numbers(src: str):
     dom.SetHtml(el_ln_inner, html)
 end
 
+func highlight_marked(src: str): str:
+    if g_mark_from < 0 or g_err_file != g_active or g_mark_to <= g_mark_from or g_mark_to > src.Len():
+        ret highlight_salam(src)
+    end
+    head := highlight_salam(src.Substr(0, g_mark_from))
+    mid := highlight_salam(src.Substr(g_mark_from, g_mark_to - g_mark_from))
+    tail := src.Substr(g_mark_to, src.Len() - g_mark_to)
+    ret head.Substr(0, head.Len() - 1) + "<span class=\"m\">" + mid.Substr(0, mid.Len() - 1) + "</span>" + highlight_salam(tail)
+end
+
 func render_highlight():
     src := dom.GetValue(el_code)
-    dom.SetHtml(el_hl, highlight_salam(src))
+    dom.SetHtml(el_hl, highlight_marked(src))
     render_line_numbers(src)
+end
+
+func set_error_mark(a: int, b: int):
+    if g_mark_from == a and g_mark_to == b: ret end
+    g_mark_from = a
+    g_mark_to = b
+    dom.SetHtml(el_hl, highlight_marked(dom.GetValue(el_code)))
+end
+
+func load_runs():
+    g_runs_ms.Clear()
+    g_runs_bad.Clear()
+    saved := dom.StoreGetStr("salam_runs")
+    if saved == "": ret end
+    parts := str.Split(saved, ",")
+    mut i := 0
+    until i < parts.Len():
+        p := parts.Get(i)
+        if p.Len() > 0:
+            bad := p.Substr(p.Len() - 1, 1) == "x"
+            digits := bad ? p.Substr(0, p.Len() - 1) : p
+            g_runs_ms.Push(digits.ToInt())
+            g_runs_bad.Push(bad)
+        end
+        i++
+    end
+end
+
+func save_runs():
+    mut b := ""
+    mut i := 0
+    until i < g_runs_ms.Len():
+        if i > 0: b += "," end
+        b += "" + g_runs_ms.Get(i) + (g_runs_bad.Get(i) ? "x" : "")
+        i++
+    end
+    dom.StoreSetStr("salam_runs", b)
+end
+
+func render_runs():
+    n := g_runs_ms.Len()
+    dom.SetBool(el_runsbox, "hidden", n == 0 or g_view != "run")
+    if n == 0: ret end
+    mut top := 1
+    mut lo := g_runs_ms.Get(0)
+    mut sum := 0
+    mut i := 0
+    until i < n:
+        v := g_runs_ms.Get(i)
+        if v > top: top = v end
+        if v < lo: lo = v end
+        sum += v
+        i++
+    end
+    mut html := ""
+    i = 0
+    until i < n:
+        v := g_runs_ms.Get(i)
+        h := 2 + (v * 20) / top
+        html += "<span class=\"rbar" + (g_runs_bad.Get(i) ? " bad" : "") + "\" style=\"height:" + h + "px\" title=\"" + v + T("ms") + "\"></span>"
+        i++
+    end
+    dom.SetHtml(el_runs_bars, html)
+    mut shown := ""
+    i = n - 1
+    until i >= 0 and i >= n - RUN_SHOWN:
+        if shown != "": shown += ", " end
+        shown += "" + g_runs_ms.Get(i)
+        i--
+    end
+    dom.SetText(el_runs_text, shown + T("ms") + " · " + T("runs_min") + " " + lo + " · " + T("runs_avg") + " " + (sum / n) + " · " + T("runs_max") + " " + top)
+    dom.SetText(query("#runs-label"), T("runs"))
+    dom.SetText(query("#runs-clear"), T("runs_clear"))
+end
+
+func record_run(ms: int, failed: bool):
+    if ms < 0: ret end
+    mut ms_keep := Vector {} as Vector<int>
+    mut bad_keep := Vector {} as Vector<bool>
+    mut i := g_runs_ms.Len() >= RUN_KEEP ? g_runs_ms.Len() - RUN_KEEP + 1 : 0
+    until i < g_runs_ms.Len():
+        ms_keep.Push(g_runs_ms.Get(i))
+        bad_keep.Push(g_runs_bad.Get(i))
+        i++
+    end
+    ms_keep.Push(ms)
+    bad_keep.Push(failed)
+    g_runs_ms = ms_keep
+    g_runs_bad = bad_keep
+    save_runs()
+    render_runs()
+end
+
+func clear_runs():
+    g_runs_ms.Clear()
+    g_runs_bad.Clear()
+    save_runs()
+    render_runs()
 end
 
 func set_output_dir(follow_text: bool):
@@ -1611,6 +1748,7 @@ end
 func show_error_bar(show: bool, out: str, src: str):
     hide_fix()
     clear_error_marks()
+    set_error_mark(-1, -1)
     g_err_pos = -1
     g_err_end = -1
     g_err_line = 0
@@ -1696,6 +1834,7 @@ func show_error_bar(show: bool, out: str, src: str):
     g_err_pos = at
     g_err_end = stop_tok
     g_err_line = line_no
+    if foreign == false and g_err_file == g_active: set_error_mark(at, stop_tok) end
     mut label := (foreign ? fname + " " : "") + T("err_line") + line_no + T("err_col") + col_no + ": " + head
     if str.Len(fix) > 0: label = label + " · " + T("err_fix") + fix end
     dom.SetText(el_errbar, label)
@@ -1801,6 +1940,7 @@ func run_now():
     outs := call_compiler(src, g_lang, g_mode)
     g_cache_ms = ms_since(t0)
     store_outputs(base, outs)
+    record_run(g_cache_ms, outs.failed)
     show_fresh(src, force)
 end
 
@@ -1815,6 +1955,7 @@ func finish_job(outputs: Outputs):
     g_job_busy = false
     g_cache_ms = ms_since(g_job_t0)
     store_outputs(g_job_base, outputs)
+    record_run(g_cache_ms, outputs.failed)
     if g_job_again:
         run_waiting()
     else g_job_mode == g_mode:
@@ -1915,6 +2056,8 @@ func save_code_state():
 end
 
 func after_edit():
+    g_mark_from = -1
+    g_mark_to = -1
     render_highlight()
     idx := find_example(g_example_id)
     if g_example_id != "custom":
@@ -1999,6 +2142,7 @@ func apply_view():
     dom.SetBool(el_preview, "hidden", show_preview == false)
     dom.SetBool(el_output, "hidden", show_preview)
     dom.SetBool(el_stdinbox, "hidden", g_view != "run" or g_mode != "app")
+    render_runs()
 end
 
 func apply_view_change(next: str):
@@ -2042,6 +2186,7 @@ func localize_ui():
     dom.SetText(query("#view-seg .seg-btn[data-value=\"html\"]"), T("view_html"))
     dom.SetText(query("#view-seg .seg-btn[data-value=\"css\"]"), T("view_css"))
     dom.SetText(query("#view-seg .seg-btn[data-value=\"js\"]"), T("view_js"))
+    render_runs()
 end
 
 func apply_lang(next: str):
@@ -3066,6 +3211,11 @@ func Init():
     el_stdin = by_id("stdin")
     el_stdinbox = by_id("stdinbox")
     dom.OnEvent(el_stdin, "input", (): ret on_stdin_input() end)
+    el_runsbox = by_id("runsbox")
+    el_runs_bars = by_id("runs-bars")
+    el_runs_text = by_id("runs-text")
+    dom.OnEvent(by_id("runs-clear"), "click", (): ret clear_runs() end)
+    load_runs()
     el_errfix = by_id("errfix")
     dom.OnEvent(el_errfix, "click", (): ret apply_fix() end)
     el_run_btn = by_id("run")

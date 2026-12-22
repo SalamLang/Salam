@@ -19,7 +19,7 @@ include tok "../token.salam"
 
 const AO_FLAG := "__api_own"
 const AO_NESTED := "__api_own_in"
-const AO_MAX_DEPTH := 8
+const AO_MAX_DEPTH := 16
 const AO_SEARCH_DEPTH := 32
 
 func ao_container(a &: at.Ast, e: int): bool:
@@ -265,6 +265,49 @@ func ao_field_or_ret(a &: at.Ast, pm &: HashMap<int, int>, r: int): bool:
     ret su_payload_dir(a, pm, r) or su_ok_payload(a, pm, r)
 end
 
+func ao_member_safe(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, m: int, depth: int
+): bool:
+    if ao_container(a, m):
+        mc := su_classify(s, a, pm, m)
+        ret (mc == SU_READ or mc == SU_GROW) and ao_assign_ok(s, a, pm, body, m, depth)
+    end
+    t := type_undistinct(s, at.At(a, m).sema_type)
+    ret t < 0 or not ao_deep_lists(s, t, 0)
+end
+
+func ao_this_fn(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, fnid: int, body: int): bool:
+    if body == 0 or at.At(a, fnid).is_extern:
+        ret false
+    end
+    mut refs := Vector {} as Vector<int>
+    su_collect_refs(a, body, "this", refs)
+    mut ok := true
+    repeat refs.Len() in j:
+        r := refs.Get(j)
+        up := su_parent(pm, r)
+        if su_in_lambda(a, pm, r) or up == 0 or at.KindOf(a, up) != at.AST_MEMBER or
+            at.At(a, up).a != r or ao_method_on(a, pm, r) or not ao_member_safe(s, a, pm, body, up, 0):
+            ok = false
+            break
+        end
+    end
+    refs.Free()
+    ret ok
+end
+
+func ao_clean_method(s &: Sema, pm &: HashMap<int, int>, r: int): bool:
+    call := su_parent(pm, su_parent(pm, r))
+    if su_dyn_first(s, call) >= 0:
+        ret false
+    end
+    fi := su_fn_idx(s, su_call_decl(s, call))
+    if fi < 0 or fi >= s.sum_thisown.Len() or pkg_in_stdlib(s.own_file.Get(fi)):
+        ret false
+    end
+    ret s.sum_thisown.Get(fi)
+end
+
 func ao_cf_local(
     s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, name: str, depth: int
 ): bool:
@@ -290,8 +333,11 @@ func ao_cf_local(
             break
         end
         if ao_method_on(a, pm, r):
-            ok = false
-            break
+            if not ao_clean_method(s, pm, r):
+                ok = false
+                break
+            end
+            continue
         end
         mut c := su_classify(s, a, pm, r)
         if c == SU_KEEP and (su_payload_dir(a, pm, r) or su_ok_payload(a, pm, r)):
@@ -460,7 +506,9 @@ func ao_deep_lists(s &: Sema, t: int, depth: int): bool:
     ret false
 end
 
-func ao_sole_lit(a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int): int:
+func ao_sole_lit(
+    s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int
+): int:
     if e == 0:
         ret 0
     end
@@ -476,14 +524,31 @@ func ao_sole_lit(a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int): int:
     found := decls.Len()
     decl := found > 0 ? decls.Get(found - 1) : 0
     decls.Free()
-    if found != 1 or su_parent(pm, decl) != body or not su_in_scope(a, pm, decl, v):
+    if found != 1 or su_parent(pm, decl) != body or not su_in_scope(a, pm, decl, v) or
+        at.At(a, decl).a == 0:
         ret 0
     end
     mut refs := Vector {} as Vector<int>
     su_collect_refs(a, body, at.At(a, v).name, refs)
-    used := refs.Len()
+    mut ok := true
+    repeat refs.Len() in k:
+        r := refs.Get(k)
+        if su_in_lambda(a, pm, r) or not su_in_scope(a, pm, decl, r):
+            ok = false
+            break
+        end
+        if r == v:
+            continue
+        end
+        up := su_parent(pm, r)
+        if up == 0 or at.KindOf(a, up) != at.AST_MEMBER or at.At(a, up).a != r or
+            ao_method_on(a, pm, r) or not ao_member_safe(s, a, pm, body, up, 0):
+            ok = false
+            break
+        end
+    end
     refs.Free()
-    if used != 1 or su_in_lambda(a, pm, v) or at.At(a, decl).a == 0:
+    if not ok:
         ret 0
     end
     lit := ow_strip_cast(a, at.At(a, decl).a)
@@ -521,7 +586,7 @@ func ao_deep_lit(
         if t < 0 or not ao_deep_lists(s, t, depth + 1):
             continue
         end
-        child := ao_sole_lit(a, pm, body, ao_field(a, lit, fv.name))
+        child := ao_sole_lit(s, a, pm, body, ao_field(a, lit, fv.name))
         if depth >= AO_MAX_DEPTH or child == 0 or not ao_defaults_ok(s, a, t):
             ret false
         end
@@ -534,7 +599,7 @@ func ao_deep_lit(
 end
 
 func ao_nested_lit(s &: Sema, a &: at.Ast, pm &: HashMap<int, int>, body: int, e: int): bool:
-    lit := ao_sole_lit(a, pm, body, e)
+    lit := ao_sole_lit(s, a, pm, body, e)
     if lit == 0:
         ret false
     end

@@ -1344,10 +1344,13 @@ How it works:
   list named in two different structs is not freed. The struct may be written at the `ret` or kept in
   one local first; a local list that goes into such a local struct is followed
   when it is not used again after that line. A method call on the local struct
-  keeps today's behaviour, because the method may store a list that somebody
-  else holds. The lists of structs up to eight levels inside the output are
-  freed when each of those structs is a literal, or a local that only that one
-  place uses, and its lists are fresh in the same way.
+  is fine when the method only reads or grows the lists of `this` and never
+  assigns a list that is not fresh, passes `this` on or calls another method on
+  it; any other method keeps today's behaviour, because it may store a list that
+  somebody else holds. The lists of structs up to sixteen levels inside the
+  output are freed when each of those structs is a literal, or a local that is
+  handed to the output once and otherwise only read, and its lists are fresh in
+  the same way.
 - `tools/bash/test-api-rss.sh` builds the starter,
   `tests/en/api/input_memory` and `tests/en/api/output_lists`, sends thousands of valid, refused and large
   inputs and fails when the resident set grows. `ASAN=1` runs the same calls

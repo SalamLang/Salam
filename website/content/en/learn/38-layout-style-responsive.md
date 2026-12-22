@@ -61,12 +61,15 @@ Because `page` names the window, it cannot be a variable, parameter or loop name
 
 ## Other CSS at-rules {#at-rules}
 
-Some at-rules have a typed form in the page language: `@media` is the `if page...` conditions above, `@keyframes` is `animation`, `@font-face` is `font`, `@page` is the `paper size` and `paper margin` settings of the page, and `@import` is a `head link` with `rel = "stylesheet"`. Four more are written as elements:
+Some at-rules have a typed form in the page language: `@media` is the `if page...` conditions above, `@keyframes` is `animation`, `@font-face` is `font`, `@page` is the `paper size` and `paper margin` settings of the page, and `@import` is a `head link` with `rel = "stylesheet"`. Seven more are written as elements:
 
 - `supports` (`@supports`) holds style attributes for its parent that apply only when the browser knows a feature. `feature` is one of `grid`, `subgrid`, `container queries`, `has selector`, `backdrop filter`, `aspect ratio`, `sticky`, `color mix`, `oklch`, `scroll snap`, `anchor positioning`, `text wrap balance`, `dynamic viewport` and `view transitions`, and an unknown word is an error at build time. `negate = true` applies the attributes when the feature is missing.
 - `cascade layer` (`@layer`) puts the style attributes of its parent in a named layer, and the page setting `layer order = "base, theme"` writes the order of the layers first in the style sheet. A later layer wins over an earlier one, and style attributes written on an element itself are in no layer, so they win over all layers. The built-in reset of the page is put in the first layer, `salam-base`, so any layer can override it.
 - `scope style` (`@scope`) styles the elements inside its parent: `target` names the element to style and `limit` the element where the scope stops, both by their element name, such as `image` or `link`.
 - `custom property` (`@property`), a child of `page`, registers a CSS custom property with `name`, `syntax` (`length`, `number`, `color`, `percentage` and others, or `any`), `inherits` and `initial value`.
+- `font palette` (`@font-palette-values`), a child of `page`, names a colour palette of a colour font with `name`, `family`, `base palette` (`light`, `dark` or a number) and `override colors` (`"0 red, 1 #0000ff"`). Use it with the style property `font palette = "name"`.
+- `counter style` (`@counter-style`), a child of `page`, defines a list marker with `name`, `system`, `symbols`, `additive symbols`, `first`, `extends`, `negative`, `prefix`, `suffix`, `range`, `pad`, `fallback` and `speak as`. Use it with the style property `list style = "name"`. The compiler checks that the symbols fit the system.
+- `namespace` (`@namespace`), a child of `page`, declares an XML namespace with `prefix` and `uri`. The compiler writes it before every other rule, where CSS wants it.
 
 ```salam
 page:
@@ -95,7 +98,7 @@ page:
 end
 ```
 
-The others, `@counter-style`, `@container` and `@font-palette-values`, have no typed form yet. Write them in a `style` element: the compiler adds its text to the page style sheet as it is, and the release build minifies it with the rest.
+The other one, `@container`, has no typed form yet. Write them in a `style` element: the compiler adds its text to the page style sheet as it is, and the release build minifies it with the rest.
 
 ```salam
 page:

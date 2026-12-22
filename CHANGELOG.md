@@ -296,6 +296,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- TLS clients and the connection tables behind them are now safe to use from several threads. Clients with different CA files could free the trusted roots while another thread was still checking a certificate with them; loaded roots are now cached per file and never freed. The `net.email`, `ftp`, `net.websocket` (client and `wss` server) and `net.http2` connection tables are behind a lock, so threads with their own connections no longer crash.
 - `net.http` answered 400 to every request with a chunked body. The server now decodes `Transfer-Encoding: chunked` on the event loop, blocking and TLS paths: the handler reads the body as if it had come with `Content-Length` (the header is set to the decoded size, `Transfer-Encoding` is removed and trailers are discarded), large bodies are spooled, the body limit applies to the decoded size and `Expect: 100-continue` works. A request that has both headers, a coding other than exactly `chunked`, chunked over HTTP/1.0 or malformed chunk framing is still refused with 400. Fixes #6500.
 - Converting between `str` and `f64` is safe from several threads: each conversion has its own scratch buffer, where one shared buffer gave wrong values and crashes. Fixes #6508.
 - Sockets and poll descriptors are no longer inherited by child processes. Fixes #6505.

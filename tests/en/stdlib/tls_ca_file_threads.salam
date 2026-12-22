@@ -1,0 +1,85 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import mem
+import net.tcp
+import sync
+import tls
+
+const THREADS := 4
+const ROUNDS := 12
+
+mut port := 0
+mut ready := sync.NewWaitGroup()
+mut bad := null as i64*
+
+func serve_one(a: i64*):
+    cfg := tls.NewServerConfig("tests/fixtures/ssl/server.crt", "tests/fixtures/ssl/server.key")
+    mut conn := tls.WrapServer(a[0], cfg)
+    tls.Close(conn)
+    mem.Free(a as void*)
+end
+
+func server(_u: i64*):
+    srv := tcp.Bind(0)
+    port = tcp.Port(srv)
+    sync.Done(ready)
+    mut hs := Vector {} as Vector<i64>
+    repeat THREADS * ROUNDS:
+        c := tcp.Accept(srv)
+        a := mem.Allocate(8 as u64) as i64*
+        a[0] = c.fd
+        hs.Push(spawn(serve_one, a))
+    end
+    each h in hs:
+        join(h)
+    end
+    tcp.CloseServer(srv)
+end
+
+func client(arg: i64*):
+    t := arg[0] as int
+    repeat ROUNDS in i:
+        mut cfg := tls.NewConfig("localhost")
+        cfg.ca_file = (t +
+            i) % 2 == 0 ? "tests/fixtures/ssl/server.crt" : "./tests/fixtures/ssl/server.crt"
+        mut c := tls.Dial("127.0.0.1", port, cfg)
+        if not tls.ConnOk(c):
+            println "fail: " + tls.ConnError(c)
+            atomic_add(bad, 1 as i64)
+        end
+        tls.Close(c)
+    end
+end
+
+func main:
+    bad = mem.AllocateZeroed(8 as u64) as i64*
+    sync.Add(ready, 1 as i64)
+    s := spawn(server, bad)
+    sync.Wait(ready)
+    args := mem.Allocate((THREADS * 8) as u64) as i64*
+    mut hs := Vector {} as Vector<i64>
+    repeat THREADS in t:
+        args[t] = t as i64
+        hs.Push(spawn(client, ((args as i64) + (t * 8) as i64) as i64*))
+    end
+    repeat THREADS in t:
+        join(hs.Get(t))
+    end
+    join(s)
+    println "threads:", THREADS, "failed handshakes:", atomic_load(bad)
+    mem.Free(bad as void*)
+    mem.Free(args as void*)
+end

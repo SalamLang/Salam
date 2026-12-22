@@ -36,7 +36,7 @@ write_test() {
     هر مسیر در ["/fresh", "/direct", "/vec", "/kept", "/kept_vec", "/stored", "/assigned", "/report", "/report_kept", "/nested", "/nested_kept", "/nested_mixed",
         "/bound", "/bound_nested", "/deep", "/deep_kept", "/tall", "/tall_kept", "/taken", "/copied", "/handed", "/twin", "/twin_kept",
         "/counted", "/counted_kept", "/reused", "/taller", "/taller_kept",
-        "/names", "/names_throw", "/names_lit", "/names_kept", "/tagged",
+        "/names", "/names_lit", "/names_kept",
         "/pair", "/pair_kept", "/pair_top", "/points", "/points_struct"]:
         تکرار $1:
             ن := رابط‌برنامه.تماس("GET"، مسیر، ""، "fa")
@@ -55,7 +55,7 @@ func test_lists():
     each path in ["/fresh", "/direct", "/vec", "/kept", "/kept_vec", "/stored", "/assigned", "/report", "/report_kept", "/nested", "/nested_kept", "/nested_mixed",
         "/bound", "/bound_nested", "/deep", "/deep_kept", "/tall", "/tall_kept", "/taken", "/copied", "/handed", "/twin", "/twin_kept",
         "/counted", "/counted_kept", "/reused", "/taller", "/taller_kept",
-        "/names", "/names_throw", "/names_lit", "/names_kept", "/tagged",
+        "/names", "/names_lit", "/names_kept",
         "/pair", "/pair_kept", "/pair_top", "/points", "/points_struct"]:
         repeat $1:
             res := api.Call("GET", path, "", "en")

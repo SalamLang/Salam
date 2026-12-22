@@ -15,6 +15,7 @@
 package h264
 
 import compress
+import mem
 
 func _h_abs(v: int): int:
     ret v < 0 ? -v : v
@@ -147,6 +148,18 @@ func _h_headers(s &: _H264State):
 end
 
 func _h_slice_head(s &: _H264State):
+    if s.ptype:
+        _h_golomb(s, 0)
+        _h_golomb(s, 5)
+        _h_golomb(s, 0)
+        _h_put(s, s.frame_num, 4)
+        _h_put(s, 0, 1)
+        _h_put(s, 0, 1)
+        _h_put(s, 0, 1)
+        _h_sgolomb(s, s.qp - 26)
+        _h_golomb(s, 1)
+        ret
+    end
     _h_golomb(s, 0)
     _h_golomb(s, 7)
     _h_golomb(s, 0)
@@ -155,7 +168,7 @@ func _h_slice_head(s &: _H264State):
     _h_put(s, 0, 1)
     _h_put(s, 0, 1)
     _h_sgolomb(s, s.qp - 26)
-    if s.deblock:
+    if s.deblock and s.gop <= 1:
         _h_golomb(s, 0)
         _h_sgolomb(s, 0)
         _h_sgolomb(s, 0)
@@ -352,9 +365,9 @@ func _h_level_of(v: int, mf: int, round: int, shift: int): int:
     ret v < 0 ? -m : m
 end
 
-func _h_quant_ac(c: int*, at: int, qp: int): int:
+func _h_quant_ac(c: int*, at: int, qp: int, div: int): int:
     qb := 15 + qp / 6
-    f := (1 << qb) / 3
+    f := (1 << qb) / div
     qm := _h_abs(qp) % 6
     mut count := 0
     c[at] = 0
@@ -591,7 +604,7 @@ end
 func _h_chroma_mb(s &: _H264State, mbx: int, mby: int): int:
     qpc := _h_qpc(s.qp)
     qb := 15 + qpc / 6
-    f := (1 << qb) / 3
+    f := (1 << qb) / s.fdiv
     qm := _h_abs(qpc) % 6
     mut any_dc := false
     mut any_ac := false
@@ -607,7 +620,7 @@ func _h_chroma_mb(s &: _H264State, mbx: int, mby: int): int:
             end
             _h_fwd(s.cc, at)
             s.cdc[comp * 4 + b] = s.cc[at]
-            if _h_quant_ac(s.cc, at, qpc) > 0:
+            if _h_quant_ac(s.cc, at, qpc, s.fdiv) > 0:
                 any_ac = true
             end
         end
@@ -682,7 +695,36 @@ func _h_luma_recon(s &: _H264State, mbx: int, mby: int, with_ac: bool):
     end
 end
 
+func _h_chroma_write(s &: _H264State, mbx: int, mby: int, cbpc: int):
+    if cbpc > 0:
+        repeat 2 in comp:
+            repeat 4 in i:
+                s.sc[i] = s.cdc[comp * 4 + i]
+            end
+            _h_block(s, s.sc, 4, -1)
+        end
+    end
+    if cbpc == 2:
+        w2 := s.mbw * 2
+        size := w2 * s.mbh * 2
+        repeat 2 in comp:
+            repeat 4 in b:
+                gx := mbx * 2 + (b & 1)
+                gy := mby * 2 + (b >> 1)
+                repeat 15 in j:
+                    s.sc[j] = s.cc[comp * 64 + b * 16 + _H_ZIGZAG[j + 1]]
+                end
+                s.nzc[comp * size + gy * w2 + gx] = _h_block(s, s.sc, 15, _h_nc(s.nzc, comp * size, w2, gx, gy))
+            end
+        end
+    end
+end
+
 func _h_macroblock(s &: _H264State, mbx: int, mby: int):
+    s.fdiv = 3
+    s.mbi[mby * s.mbw + mbx] = 1
+    s.mvx[mby * s.mbw + mbx] = 0
+    s.mvy[mby * s.mbw + mbx] = 0
     mut lmode := 2
     mut best := 1000000000
     repeat 4 in m:
@@ -722,7 +764,7 @@ func _h_macroblock(s &: _H264State, mbx: int, mby: int):
         end
         _h_fwd(s.co, br * 16)
         s.dc[br] = s.co[br * 16]
-        ac += _h_quant_ac(s.co, br * 16, s.qp)
+        ac += _h_quant_ac(s.co, br * 16, s.qp, 3)
     end
     _h_had4(s.dc)
     repeat 16 in i:
@@ -732,7 +774,8 @@ func _h_macroblock(s &: _H264State, mbx: int, mby: int):
     cbpc := _h_chroma_mb(s, mbx, mby)
     _h_luma_recon(s, mbx, mby, cbpl)
     _h_chroma_recon(s, mbx, mby, cbpc)
-    _h_golomb(s, 1 + lmode + 4 * cbpc + (cbpl ? 12 : 0))
+    _h_flush_run(s)
+    _h_golomb(s, s.mbbase + 1 + lmode + 4 * cbpc + (cbpl ? 12 : 0))
     _h_golomb(s, cmode)
     _h_sgolomb(s, 0)
     repeat 16 in k:
@@ -751,28 +794,7 @@ func _h_macroblock(s &: _H264State, mbx: int, mby: int):
             s.nzy[gy * w4 + gx] = _h_block(s, s.sc, 15, _h_nc(s.nzy, 0, w4, gx, gy))
         end
     end
-    if cbpc > 0:
-        repeat 2 in comp:
-            repeat 4 in i:
-                s.sc[i] = s.cdc[comp * 4 + i]
-            end
-            _h_block(s, s.sc, 4, -1)
-        end
-    end
-    if cbpc == 2:
-        w2 := s.mbw * 2
-        size := w2 * s.mbh * 2
-        repeat 2 in comp:
-            repeat 4 in b:
-                gx := mbx * 2 + (b & 1)
-                gy := mby * 2 + (b >> 1)
-                repeat 15 in j:
-                    s.sc[j] = s.cc[comp * 64 + b * 16 + _H_ZIGZAG[j + 1]]
-                end
-                s.nzc[comp * size + gy * w2 + gx] = _h_block(s, s.sc, 15, _h_nc(s.nzc, comp * size, w2, gx, gy))
-            end
-        end
-    end
+    _h_chroma_write(s, mbx, mby, cbpc)
 end
 
 func _h_load(s &: _H264State, pixels: u8*, stride: int):
@@ -808,16 +830,54 @@ func _h_encode_at(s &: _H264State, qp: int):
     repeat s.mbw * s.mbh * 8 in i:
         s.nzc[i] = 0
     end
-    _h_headers(s)
+    s.run = 0
+    s.mbbase = s.ptype ? 5 : 0
+    s.lam = 1 + (qp * qp) / 100
+    if not s.ptype:
+        _h_headers(s)
+    end
     _h_slice_head(s)
     repeat s.mbh in mby:
         repeat s.mbw in mbx:
-            _h_macroblock(s, mbx, mby)
+            if s.ptype:
+                _h_pmb(s, mbx, mby)
+            else:
+                _h_macroblock(s, mbx, mby)
+            end
         end
     end
+    _h_flush_run(s)
     _h_trail(s)
-    _h_nal(s, 3, 5)
-    s.idr_id = (s.idr_id + 1) & 1
+    if s.ptype:
+        _h_nal(s, 2, 1)
+    else:
+        _h_nal(s, 3, 5)
+        s.idr_id = (s.idr_id + 1) & 1
+    end
+end
+
+func _h_flush_run(s &: _H264State):
+    if s.ptype:
+        _h_golomb(s, s.run)
+        s.run = 0
+    end
+end
+
+func _h_finish(s &: _H264State):
+    if s.gop > 1:
+        mem.Copy(s.rfy as void*, s.ry as void*, (s.ys * s.mbh * 16) as u64)
+        mem.Copy(s.rfu as void*, s.ru as void*, (s.cs * s.mbh * 8) as u64)
+        mem.Copy(s.rfv as void*, s.rv as void*, (s.cs * s.mbh * 8) as u64)
+        s.have_ref = true
+        if s.ptype:
+            s.frame_no++
+            s.frame_num = (s.frame_num + 1) & 15
+        else:
+            s.frame_no = 1
+            s.frame_num = 1
+        end
+    end
+    s.force = false
 end
 
 func _h_frame(s &: _H264State):

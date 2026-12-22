@@ -204,10 +204,8 @@ programs share it only when they use the same part of the package; calls
 between modules are not inlined; macOS, Windows, other architectures,
 shared and static libraries, cross builds and debug builds build whole.
 
-The page server of `salam build --platform=web --ssr` is built whole. The
-server builds of `salam serve --render` use the package objects: the dev loop
-sets `SALAM_SSR_DEV=1` for its builds, because it rebuilds on every save and
-does not ship the result.
+The page server of `salam build --platform=web --ssr` and `salam serve
+--render` uses the package objects too. With `--release` it is built whole.
 
 ### Stage 4: output that does not depend on the program
 
@@ -279,3 +277,32 @@ ignored and rebuilt. `SALAM_NO_JS_CACHE=1` turns it off. The editor build keeps
 its shipped `std/js.cache`. Release builds still shake the assembled functions,
 because only per module output is cached. Hashing the std folder costs about
 0.1 s of CPU per script bundle. The test is `tools/bash/test-js-cache.sh`.
+
+### The page cache
+
+A page build also did work whose result depends only on the std folder and a
+few inputs. `diskcache.salam` keeps those results in
+`<cache>/salam/pkgcache/page`:
+
+| Entry    | Content                                                          | Key besides the seed |
+| -------- | ---------------------------------------------------------------- | -------------------- |
+| `schema` | the element, attribute, value and function tables of std/layout  | none                 |
+| `names`  | the English and Persian names of the std packages                | none                 |
+| `gen`    | the text a layout generator program printed                      | the program, `SALAM_DESIGN`, and every `design.toml` and `salam.toml` from the page's folder and the current folder up |
+
+The seed is the compiler build (version, commit, executable path, size and
+time) and a 128 bit digest of every `.salam`, `.toml` and `.json` file under
+the std folder. The digest is not cryptographic: it names files in a local
+cache, and it is shared with the script cache and the unit cache keys. An entry
+stores its seed, its key and a digest of its body, and one that does not match
+is made again. Failed generator runs and a schema with errors are not stored.
+`--no-pkg-cache` and `SALAM_PKG_CACHE=0` turn it off.
+
+The generators may read files only through `std/layoutgen/design_config.salam`.
+Another file they read must be added to `gen_std_disk_key`. The test
+`tools/bash/test-page-cache.sh` checks this and the rest of the rules above.
+
+Page builds and page server builds also skip the report-only range and
+ownership checks in std function bodies, and a page that needs no script skips
+the std function bodies. `SALAM_LEAK_STD=1`, `SALAM_CHECK_STD=1` and a page
+inside the std or compiler folder keep them.

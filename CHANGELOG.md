@@ -8,7 +8,8 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
-- Site pages, in English and Persian, for `os.desktop` and `os.desktop.capabilities`, with examples that run without a desktop.
+- Site pages in English and Persian for `gui.window`, with examples that run on headless windows, and Persian twins of the window tests plus a diagnostics test. Native windows were not opened on every system for this.
+- `device.speech` can write speech to a wav file: `Synthesize(text, options, path)` runs `espeak-ng`, `espeak` or `piper` when one is on the PATH, `SynthEngine`, `CanSynthesize`, `SynthVoices` and `SynthVoicesFor("fa")` list the voices (piper voices are the `.onnx` files in `PIPER_VOICES`, picked by language). Checked here with piper and its Persian and Arabic voices (valid 22050 Hz wav, `rate = 2.0` shortens it) and with stand-in engine scripts in the tests; `espeak-ng` itself was not installed on the machine.
 - Pages on the site, in English and Persian, for `libc` (the C library of `--libc=salam`) and `baremetal` (with a kernel example that is checked for `i686-unknown-none`)
 - Pages on the site, in English and Persian, for the umbrella packages `device`, `video` and `ai`: what the family shares and a table of its packages
 - Pages on the site, in English and Persian, for `fs.meta` and `fs.watcher`, with examples that run
@@ -217,6 +218,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 - `jwt.eddsa` (Persian `جی دبلیو تی.ای دی دی اس ای`): JWT signed with an Ed25519 key, `alg` `EdDSA` as in RFC 8037. `GenerateSeed`, `PublicKey`, `Sign`, `SignWithKid`, `SignJSON` and `SignInput` use 43 character base64url keys (the `d` and `x` of a JWK), `Verify`, `IsValid` and `VerifyInput` check a token with the public key alone. The algorithm is pinned: a header `alg` other than exactly `EdDSA` (`none`, `HS256` made with the public key as the secret, `eddsa`) is `jwt.alg_mismatch` before the key is touched, the signature must be 64 bytes in 86 canonical base64url characters, a seed or key of any other shape is `jwt.bad_key`, and the times, claims, `typ` and `crit` are checked as in `jwt`. A separate package, so `jwt` stays HMAC only. Checked against RFC 8037 appendix A.4 and A.5, tokens made and read by PyJWT, and a fuzz run over truncated, mutated and random tokens. `jwt` gains `CheckHeader`, `CheckClaims`, `HeaderJSON` and `B64UrlDecodeBytes` for packages like it.
 - `os.dpapi` (Persian `سیستم عامل.دی پی ای پی آی`): the Windows Data Protection API. `Protect` and `Unprotect` encrypt bytes for the current user or the machine (`Scope.User`, `Scope.Machine`) with an optional extra secret, `ProtectText` and `UnprotectText` do the same for text as base64, and `FreeBlob` wipes and frees the result. It calls `CryptProtectData` and `CryptUnprotectData` through `crypt32.dll` loaded at runtime, so nothing is linked. On other systems `Available` is false and `Protect`, `Unprotect`, `ProtectText` and `UnprotectText` throw an `Unsupported` error before they look at their arguments; `FreeBlob` does nothing harmful.
 - `Vector.FreeAll()` and `HashMap.FreeAll()` (Persian `آزادسازی همه`): free every element and then the container, for containers whose elements are heap pointers the container owns (`str` pieces from `Split`, `Substr`, `Trim`, `Clone` and the like, or `T*` values). `Free()` still releases only the backing arrays (#5507).
+- Site pages, in English and Persian, for `os.desktop` and `os.desktop.capabilities`, with examples that run without a desktop.
 
 ### Changed
 
@@ -250,6 +252,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `net.http`: macOS has an event loop on kqueue, the same one Linux has on epoll, so a client that sends a head or body slowly no longer holds a worker there. It is off unless `SALAM_HTTP_EVENTS=1` is set, because it has only been cross compiled so far, not run on a Mac. Windows still serves one thread per connection (#6115).
 - The playground Share button now puts the link in the address bar as well as on the clipboard, and drops it again when you edit the code. Longer programs are shared compressed (`#z=`, a small LZ coding of the text, about 60% shorter for repetitive code); older `#code=` links still open. Part of #1257.
 - In `salam cli`, the Up key brings back the whole block that was typed at that step (a `func` with its body and `end`), not only its first line. Enter runs the recalled block again; Backspace and typing edit its end.
 - An API handler that puts one local list into two fields of the output struct (`Report { rows = rows, again = rows }`) now has that list freed once after the answer, where it stayed in memory before. The wrapper frees a list field only when no later list field holds the same buffer. A local named in two different structs, a method called on the output local and a nested struct local used more than once keep today's behaviour. Part of #5873.

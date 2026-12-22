@@ -8,6 +8,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Added
 
+- `net.wifi` can scan and join networks on Linux through NetworkManager over `os.dbus`: `CanControl`, `Scan`, `AccessPoints` (with `AccessPoint`), `Connect` (saved profile, open network, WPA and WPA2 key, WPA3 SAE, WEP), `Disconnect`, `LastError`, `FreeAccessPoint` and `FreeAccessPoints`. Checked against a fake NetworkManager in tests and against python-dbusmock on a private bus; no real adapter or access point was used. Part of #5682.
 - `salam test --cover` works under `--backend=vm` and `tree` too, with the same line, function and branch counts as the compiled backends. The runner starts the interpreter child with `--cover` and the file the counts go to; before, the instrumented source never reached the child and every count was 0. Part of #376.
 - Page styles have `clip path` (Persian `مسیر برش`), `font palette` (`پالت قلم`) and `list style` (`سبک فهرست`). `clip path` takes a shape in quotes (`"circle(40%)"`, `inset`, `polygon`, `ellipse`, `rect`, `xywh`, `path`, `url(#id)`, with an optional box) and checks it at compile time, also with Persian shape names. The native window ignores all three. Part of #690.
 - New page elements `font palette` (`پالت قلم`), `counter style` (`سبک شمارنده`) and `namespace` (`فضای نام`) write `@font-palette-values`, `@counter-style` and `@namespace` rules from typed attributes, checked at compile time; `@namespace` is placed before every other rule. Part of #728, #708 and #817.

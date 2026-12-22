@@ -294,6 +294,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- `regex` can be used from several threads at once, for example in an HTTP server: its compile and match state is now behind a lock, so threads no longer crash or get wrong results. The threads take turns, so matching does not run in parallel. The cache of the last pattern also keeps its own copy of the text now: before, a new pattern made in the memory of a freed one could run the old program.
 - Programs that import `os.dbus` together with `os.process` (or other packages that use `fcntl`) failed to build with `--backend=c` with `conflicting types for fcntl`. `os.dbus` now declares `fcntl` the same variadic way as the other packages.
 - The `pdf` font subsetter kept no component of a composite glyph (letters such as accented ones and many Arabic letters were missing in the embedded font), padded tables the wrong way round and wrote a wrong sfnt search range, because three `until` conditions were inverted (#5672).
 - A page with many different texts in its attributes (titles, links, alt texts) no longer uses all the memory of the build: reading a text that is not a listed layout value (#6428) made a copy of every listed spelling for each text. The website server build was killed on the CI runner at about 35 seconds because of it. A page of 3000 different titles built in 0.9 GB before #6428, ran out of 12 GB after it, and builds again in the same memory as before.

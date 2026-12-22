@@ -64,6 +64,19 @@ run migrate down
 run migrate down
 run migrate down
 
+mkdir "$work/held"
+mv migrations/002_* migrations/003_* "$work/held"
+printf 'CREATE TABLE tail_t (id INTEGER);\n' >migrations/004_tail.sql
+printf 'DROP TABLE tail_t;\n' >migrations/004_tail.down.sql
+run migrate up --database=sqlite:late.db
+mv "$work/held"/* migrations
+run migrate status --database=sqlite:late.db
+run migrate up --database=sqlite:late.db
+run migrate down --database=sqlite:late.db
+run migrate down --database=sqlite:late.db
+run migrate down --database=sqlite:late.db
+run migrate status --database=sqlite:late.db
+
 cp -R "$root/tests/$lang/api/_tools" "$work/bare"
 cd "$work/bare" || exit 1
 find . -name '*.salam' | while read -r f; do

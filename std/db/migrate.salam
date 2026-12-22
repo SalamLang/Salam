@@ -326,9 +326,9 @@ func _ApplyUp(m: Migrator, c: dyn Connection, step: Migration): bool:
     defer _FreeStatements(stmts)
     n := stmts.Len()
     stmts.Push(
-        "INSERT INTO " + m.table + " (version, name, applied_at) VALUES (" + conv.FormatInt(
+        "INSERT INTO " + m.table + " (version, name, applied_at, seq) SELECT " + conv.FormatInt(
             step.version as i64
-        ) + ", " + c.Quote(step.name) + ", CURRENT_TIMESTAMP)"
+        ) + ", " + c.Quote(step.name) + ", CURRENT_TIMESTAMP, COALESCE(MAX(seq), 0) + 1 FROM " + m.table
     )
     ret _RunGuarded(m, c, step, stmts, n)
 end
@@ -386,6 +386,13 @@ func _Applied(m: Migrator, c: dyn Connection): Vector<int>:
     ret out
 end
 
+func _LastApplied(m: Migrator, c: dyn Connection, above: int): int:
+    ret QueryInt(
+        c,
+        "SELECT version FROM " + m.table + " WHERE version > " + conv.FormatInt(above as i64) + " ORDER BY seq DESC, version DESC LIMIT 1"
+    )
+end
+
 func _Has(v: Vector<int>, x: int): bool:
     repeat v.Len() in i:
         if v.Get(i) == x:
@@ -393,6 +400,28 @@ func _Has(v: Vector<int>, x: int): bool:
         end
     end
     ret false
+end
+
+func _RollbackVersion(m: Migrator, c: dyn Connection, at: int): bool:
+    mut i := m.items.Len() - 1
+    until i >= 0:
+        step := m.items.Get(i)
+        if step.version == at:
+            ret _ApplyDown(m, c, step)
+        end
+        i--
+    end
+    ret false
+end
+
+func _HasSeq(m: Migrator, c: dyn Connection): bool:
+    r := c.Query("SELECT seq FROM " + m.table + " WHERE 1 = 0")
+    ok := r.Ok()
+    if ok:
+        r.Close()
+    end
+    _release(r)
+    ret ok
 end
 
 func _LockName(m: Migrator): str:
@@ -474,13 +503,13 @@ func _ToLocked(m: Migrator, c: dyn Connection, target: int): int:
         moved++
         idx = _NextUp(m, c, target)
     end
-    mut at := SchemaVersion(m, c)
+    mut at := _LastApplied(m, c, target)
     until at > target:
-        if not Rollback(m, c):
+        if not _RollbackVersion(m, c, at):
             ret moved
         end
         moved++
-        at = SchemaVersion(m, c)
+        at = _LastApplied(m, c, target)
     end
     ret moved
 end
@@ -622,10 +651,16 @@ end
 @en "EnsureTable"
 @fa "ساخت جدول"
 pub func EnsureTable(m: Migrator, c: dyn Connection): int:
-    rc := c.Exec(
+    mut rc := c.Exec(
         "CREATE TABLE IF NOT EXISTS " + m.table +
-            " (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)"
+            " (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL, seq INTEGER)"
     )
+    if rc == 0 and not _HasSeq(m, c):
+        rc = c.Exec("ALTER TABLE " + m.table + " ADD COLUMN seq INTEGER")
+        if rc == 0:
+            rc = c.Exec("UPDATE " + m.table + " SET seq = version WHERE seq IS NULL")
+        end
+    end
     if rc == 0 and c.Kind() == MYSQL:
         ret c.Exec(
             "CREATE TABLE IF NOT EXISTS " + _StartedTable(m) +
@@ -664,6 +699,13 @@ pub func MigrationWarning(): str: ret str.Clone(_migration_warning) end
 pub func SchemaVersion(m: Migrator, c: dyn Connection): int:
     EnsureTable(m, c)
     ret QueryInt(c, "SELECT COALESCE(MAX(version), 0) FROM " + m.table)
+end
+
+@en "LastApplied"
+@fa "آخرین اعمال شده"
+pub func LastApplied(m: Migrator, c: dyn Connection): int:
+    EnsureTable(m, c)
+    ret _LastApplied(m, c, 0)
 end
 
 @en "IsApplied"
@@ -709,19 +751,11 @@ end
 @en "Rollback"
 @fa "بازگردانی"
 pub func Rollback(m: Migrator, c: dyn Connection): bool:
-    at := SchemaVersion(m, c)
+    at := LastApplied(m, c)
     if at == 0:
         ret false
     end
-    mut i := m.items.Len() - 1
-    until i >= 0:
-        step := m.items.Get(i)
-        if step.version == at:
-            ret _ApplyDown(m, c, step)
-        end
-        i--
-    end
-    ret false
+    ret _RollbackVersion(m, c, at)
 end
 
 @en "MigrateTo"

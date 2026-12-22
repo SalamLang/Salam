@@ -58,13 +58,31 @@ done
 
 waitfor one note.txt && echo "served: one" || echo "served: failed"
 sleep 1.2
+event=$(curl -s -m 5 "$url/__salam_hmr" | sed -n 's/^id: //p' | head -n 1)
 printf 'second' >"$work/site/public/note.txt"
 waitfor second note.txt && echo "changed: second" || echo "changed: failed"
+if curl -s -m 30 -H "Last-Event-ID: $event" "$url/__salam_hmr" | grep -q '"kind":"reload"'; then
+    echo "browser: reload"
+else
+    echo "browser: no reload"
+fi
 mkdir "$work/site/public/more"
 printf 'fresh' >"$work/site/public/more/new.txt"
 waitfor fresh more/new.txt && echo "added: fresh" || echo "added: failed"
 rm "$work/site/public/note.txt"
 waitfor 404 note.txt && echo "removed: 404" || echo "removed: failed"
+printf 'robots one' >"$work/site/public/robots.txt"
+waitfor 'robots one' robots.txt
+printf 'robots three' >"$work/site/public/robots.txt"
+waitfor 'robots three' robots.txt && echo "robots: changed" || echo "robots: failed"
+printf '/*\n  X-Dev-Check: yes\n' >"$work/site/public/_headers"
+i=0
+until curl -s -D - -o /dev/null "$url/" 2>/dev/null | grep -qi '^x-dev-check: yes'; do
+    i=$((i + 1))
+    [ "$i" -lt 60 ] || break
+    sleep 0.5
+done
+[ "$i" -lt 60 ] && echo "headers: applied" || echo "headers: failed"
 if grep -q "rebuilt" "$work/serve.log"; then echo "rebuilds: yes"; else echo "rebuilds: none"; fi
 if grep -q "without a rebuild" "$work/serve.log"; then echo "fast path: used"; else echo "fast path: not used"; fi
 

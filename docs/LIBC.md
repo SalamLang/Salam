@@ -354,6 +354,9 @@ through `posix_spawn`, closes the other `popen` streams in the child, and
 reads the same array `getenv`, `setenv`, `putenv`, `unsetenv` and
 `clearenv` use. `setenv` copies the array the first time it grows it and
 notices when the program points `environ` somewhere else.
+`setenv`, `putenv`, `unsetenv` and `clearenv` take one lock, so several threads
+may call them. `getenv` does not: an array or value it can still be reading is
+never freed.
 
 `tcgetattr` and `tcsetattr` convert between glibc's `struct termios` and the
 kernel's. Speeds are the `B` codes (`B9600` is 13) as in musl and glibc

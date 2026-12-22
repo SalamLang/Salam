@@ -296,6 +296,7 @@ All notable changes to the Salam compiler and standard library. Salam is before 
 
 ### Fixed
 
+- Threads that used `web` colors and styles, `net.api`, `net.metrics`, `net.http2` header decoding or `net.tunnel` geo lookups for the first time together could crash or read a half built table. The `web` color table was marked ready before it was filled, and the generated style list and the geo cache had no lock.
 - GraphQL queries and `rpc` calls can run on several threads at once, for example in an HTTP server. The call slots that resolvers and method handlers work on were a shared table without a lock, so a handler could read the arguments of another request, write its result into it, or crash.
 - TLS clients and the connection tables behind them are now safe to use from several threads. Clients with different CA files could free the trusted roots while another thread was still checking a certificate with them; loaded roots are now cached per file and never freed. The `net.email`, `ftp`, `net.websocket` (client and `wss` server) and `net.http2` connection tables are behind a lock, so threads with their own connections no longer crash. A `wss` connection can also be written from one thread while another reads it, which crashed before.
 - Sessions created on several threads at once no longer race on the counter that starts the cleanup of expired sessions, a `SqlStore` quotes values under its lock, and two TLS servers started together create their connection table once.

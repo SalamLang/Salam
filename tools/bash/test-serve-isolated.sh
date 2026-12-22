@@ -36,7 +36,7 @@ pids="$pids $!"
 "$salam" serve "$work/off" --port="$p2" >"$work/off.log" 2>&1 &
 pids="$pids $!"
 i=0
-while [ $i -lt 50 ]; do
+while [ $i -lt 100 ]; do
     curl -s -o /dev/null "http://127.0.0.1:$p1/" && curl -s -o /dev/null "http://127.0.0.1:$p2/" && break
     sleep 0.3
     i=$((i + 1))

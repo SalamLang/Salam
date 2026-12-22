@@ -237,7 +237,7 @@ sequence number: a waiter reads it, unlocks, and sleeps only while it is
 unchanged, so a signal between the two is never lost. Timed waits pass the
 absolute deadline to `FUTEX_WAIT_BITSET`.
 
-The allocator, the stream list and each `FILE` take their locks only once a
+The `atexit` list has a lock of its own. The allocator, the stream list and each `FILE` take their locks only once a
 second thread has been started, so single-threaded programs pay a load and
 a branch. `fork` holds the allocator lock across the `clone` and clears
 every lock in the child.
@@ -354,6 +354,10 @@ through `posix_spawn`, closes the other `popen` streams in the child, and
 reads the same array `getenv`, `setenv`, `putenv`, `unsetenv` and
 `clearenv` use. `setenv` copies the array the first time it grows it and
 notices when the program points `environ` somewhere else.
+`setenv`, `putenv`, `unsetenv` and `clearenv` take one lock, so several threads
+may call them. `getenv` takes it only when a name is not found in a threaded
+program, to look again: `unsetenv` moves entries while it may be walking. An
+array or value it can still be reading is never freed.
 
 `tcgetattr` and `tcsetattr` convert between glibc's `struct termios` and the
 kernel's. Speeds are the `B` codes (`B9600` is 13) as in musl and glibc

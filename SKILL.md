@@ -1633,11 +1633,11 @@ process.Child` runs a program on a pseudo terminal (POSIX only; type
   `\r` for Enter), `Resize GetSize Supported`.
   **`os.signal`** (POSIX signals; Windows has safe stubs): block, then
   wait. `NewSet AddSignal DelSignal IsSignal FillSet Block Unblock SetMask
-  CurrentMask` (sets are `void*`, `mem.Free` them), `WaitSignal(set)`
+CurrentMask` (sets are `void*`, `mem.Free` them), `WaitSignal(set)`
   returns the number, `Wait`/`WaitTimeout(set, out, ms)` return
   `WaitArrived WaitTimedOut WaitInvalid WaitFailed WaitBusy`, `Raise`,
   `Install(sig, handler)`/`Restore(sig, snapshot)`, and `SigInt SigTerm
-  SigHup SigUsr1 SigWinch` etc. (USR1/USR2/CHLD/CONT/STOP/TSTP differ by OS).
+SigHup SigUsr1 SigWinch` etc. (USR1/USR2/CHLD/CONT/STOP/TSTP differ by OS).
   Block in `main` **before** spawning threads, which inherit the mask; one
   waiter per process; `WaitTimeout` needs an `Install` first. SIGWINCH:
   `InstallWinchHandler NewWinchSet WaitWinch WakeWinch WinchSupported`.
@@ -2118,7 +2118,7 @@ SubscribeReplier` with `NextMsg(nc, sub, ms)`, `Unsubscribe AutoUnsubscribe`,
   headers (`NewHeader HeaderAdd HeaderGet HeaderValues`), and JetStream basics
   (`AddStream StreamInfo JSPublish AddConsumer Fetch Ack Nak`), push consumers
   (`AddPushConsumer NextPush`) and key value buckets (`KVCreate KVPut KVGet
-  KVDelete`). Reconnecting is opt in: set `opts.max_reconnects` (negative =
+KVDelete`). Reconnecting is opt in: set `opts.max_reconnects` (negative =
   never give up) with `opts.servers`, `reconnect_wait_ms`, `reconnect_buffer`;
   subscriptions are re-sent and publishes are held while the link is down.
   Nothing runs in the background: messages are read, and reconnects happen,

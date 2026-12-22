@@ -1,0 +1,132 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed byy Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package h264
+
+func _d_peek(d &: _D264, n: int): int:
+    p := d.bpos >> 3
+    sh := d.bpos & 7
+    if p + 4 >= d.rbcap:
+        ret 0
+    end
+    w := (((d.rb[p] as i64) << 32) | ((d.rb[p + 1] as i64) << 24) | ((d.rb[p + 2] as i64) << 16) |
+        ((d.rb[p + 3] as i64) << 8) | (d.rb[p + 4] as i64))
+    ret ((w >> (40 - sh - n)) & (((1 as i64) << n) - (1 as i64))) as int
+end
+
+func _d_skip(d &: _D264, n: int):
+    d.bpos += n
+    if d.bpos > d.bend:
+        d.over = true
+        d.bpos = d.bend
+    end
+end
+
+func _d_u(d &: _D264, n: int): int:
+    if n <= 0:
+        ret 0
+    end
+    if n > 24:
+        hi := _d_u(d, n - 16)
+        lo := _d_u(d, 16)
+        ret (hi << 16) | lo
+    end
+    v := _d_peek(d, n)
+    _d_skip(d, n)
+    ret v
+end
+
+func _d_bit(d &: _D264): int:
+    ret _d_u(d, 1)
+end
+
+func _d_uvlc(d &: _D264): int:
+    mut zeros := 0
+    until _d_peek(d, 1) == 0:
+        zeros++
+        _d_skip(d, 1)
+        if zeros > 31 or d.over:
+            d.over = true
+            ret 0
+        end
+    end
+    _d_skip(d, 1)
+    if zeros == 0:
+        ret 0
+    end
+    rest := _d_u(d, zeros)
+    if zeros == 31:
+        ret 2147483647
+    end
+    ret (1 << zeros) - 1 + rest
+end
+
+func _d_svlc(d &: _D264): int:
+    k := _d_uvlc(d)
+    if (k & 1) == 1:
+        ret (k + 1) >> 1
+    end
+    ret -(k >> 1)
+end
+
+func _d_more(d &: _D264): bool:
+    ret not d.over and d.bpos < d.stop
+end
+
+func _d_load(d &: _D264, data: u8*, start: int, fin: int): bool:
+    need := fin - start + 16
+    if need > d.rbcap:
+        _h_drop(d.rb as void*)
+        d.rb = _h_bytes(need)
+        if d.rb == null:
+            d.rbcap = 0
+            ret false
+        end
+        d.rbcap = need
+    end
+    mut n := 0
+    mut zeros := 0
+    mut i := start
+    until i < fin:
+        b := data[i] as int
+        if zeros >= 2 and b == 3:
+            zeros = 0
+        else:
+            d.rb[n] = b as u8
+            n++
+            zeros = b == 0 ? zeros + 1 : 0
+        end
+        i++
+    end
+    repeat 16 in k:
+        d.rb[n + k] = 0 as u8
+    end
+    d.bpos = 0
+    d.bend = n * 8
+    d.over = false
+    mut last := n - 1
+    until last >= 0 and (d.rb[last] as int) == 0:
+        last--
+    end
+    if last < 0:
+        d.stop = 0
+        ret true
+    end
+    mut low := 0
+    until (((d.rb[last] as int) >> low) & 1) == 0:
+        low++
+    end
+    d.stop = last * 8 + 7 - low
+    ret true
+end

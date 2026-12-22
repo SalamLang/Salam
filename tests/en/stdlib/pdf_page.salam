@@ -1,0 +1,316 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+import pdf
+import pdf.render
+import gui.ui
+import gui.style
+import gui.typeset
+import compress
+import fs
+import mem
+import fs.dir
+import str
+
+const OUT := "pdf_page_out"
+
+func find(b: compress.ByteBuf, needle: str, from: int): int:
+    n := needle.Len()
+    nb := needle as u8*
+    mut i := from
+    until i + n <= b.len:
+        mut k := 0
+        until k < n and compress.BufGet(b, i + k) == (nb[k] as int):
+            k++
+        end
+        if k == n:
+            ret i
+        end
+        i++
+    end
+    ret -1
+end
+
+func count(b: compress.ByteBuf, needle: str): int:
+    mut c := 0
+    mut at := find(b, needle, 0)
+    until at >= 0:
+        c++
+        at = find(b, needle, at + 1)
+    end
+    ret c
+end
+
+func number_at(b: compress.ByteBuf, at: int): int:
+    mut v := 0
+    mut i := at
+    until compress.BufGet(b, i) >= 48 and compress.BufGet(b, i) <= 57:
+        v = v * 10 + compress.BufGet(b, i) - 48
+        i++
+    end
+    ret v
+end
+
+func check_xref(b: compress.ByteBuf): bool:
+    start := find(b, "startxref\n", 0)
+    xref := number_at(b, start + 10)
+    total := number_at(b, xref + 7)
+    mut good := 0
+    mut id := 1
+    until id < total:
+        row := xref + 7 + str.FromInt(total as i64).Len() + 1 + 20 + (id - 1) * 20
+        off := number_at(b, row)
+        want := str.FromInt(id as i64) + " 0 obj\n"
+        if find(b, want, off) == off:
+            good++
+        end
+        id++
+    end
+    ret good == total - 1
+end
+
+func u16(b: compress.ByteBuf, at: int): int:
+    ret compress.BufGet(b, at) * 256 + compress.BufGet(b, at + 1)
+end
+
+func u32(b: compress.ByteBuf, at: int): int:
+    ret u16(b, at) * 65536 + u16(b, at + 2)
+end
+
+func filled_glyphs(b: compress.ByteBuf): int:
+    ff := find(b, "/FontFile2 ", 0)
+    if ff < 0:
+        ret -1
+    end
+    obj := number_at(b, ff + 11)
+    at := find(b, str.FromInt(obj as i64) + " 0 obj\n", 0)
+    s := find(b, "stream\n", at) + 7
+    tables := u16(b, s + 4)
+    mut loca := -1
+    mut loca_len := 0
+    repeat tables in t:
+        rec := s + 12 + t * 16
+        if compress.BufGet(b, rec) == 108 and compress.BufGet(b, rec + 1) == 111 and
+            compress.BufGet(b, rec + 2) == 99 and compress.BufGet(b, rec + 3) == 97:
+            loca = s + u32(b, rec + 8)
+            loca_len = u32(b, rec + 12)
+        end
+    end
+    mut filled := 0
+    repeat loca_len / 4 - 1 in g:
+        if u32(b, loca + g * 4 + 4) > u32(b, loca + g * 4):
+            filled++
+        end
+    end
+    ret filled
+end
+
+func glyph_doc(text: str): compress.ByteBuf:
+    mut d := pdf.NewDocument()
+    pdf.SetCompress(d, false)
+    _ := pdf.AddPageA4(d)
+    f := pdf.AddFont(d, "books/fonts/DejaVuSansMono.ttf")
+    pdf.SetFont(d, f, 12.0)
+    pdf.DrawText(d, 10.0, 20.0, text, pdf.AlignLeft)
+    out := pdf.Build(d)
+    pdf.Free(d)
+    ret out
+end
+
+func setv(b: ui.Builder, prop: int, text: str):
+    b.SetText(ui.STATE_BASE, prop, text)
+end
+
+func para(b: ui.Builder, id: str, text: str):
+    b.Open("paragraph")
+    if id.Len() > 0:
+        b.Id(id)
+    end
+    b.Text(text)
+    b.Close()
+end
+
+func view(b: ui.Builder):
+    b.Title("Report")
+    b.Open("heading")
+    b.Text("Quarterly report")
+    b.Close()
+    para(b, "", "English text that wraps over a few lines of the page so the line breaker has work to do.")
+    b.Open("paragraph")
+    setv(b, style.P_DIRECTION, "rtl")
+    b.Text("این یک بند فارسی است که از راست به چپ نوشته می‌شود.")
+    b.Close()
+    b.Open("box")
+    setv(b, style.P_BACKGROUND, "#e8f0fe")
+    setv(b, style.P_BORDER, "2, solid, #1a56db")
+    setv(b, style.P_RADIUS, "10")
+    setv(b, style.P_PADDING, "10")
+    setv(b, style.P_SHADOW, "2, 3, 6, 0, #00000055")
+    para(b, "", "A box with a border, a radius and a shadow.")
+    b.Open("link")
+    b.Attr("href", "https://example.com/a b")
+    b.Text("outside link")
+    b.Close()
+    b.Open("link")
+    b.Attr("href", "#last")
+    b.Text("jump to the end")
+    b.Close()
+    b.Close()
+    b.Open("box")
+    setv(b, style.P_HEIGHT, "40")
+    setv(b, style.P_WIDTH, "fill")
+    setv(b, style.P_BACKGROUND, "linear(to right, #ff0000, #0000ff)")
+    b.Close()
+    b.Open("box")
+    setv(b, style.P_HEIGHT, "20")
+    setv(b, style.P_WIDTH, "fill")
+    setv(b, style.P_BACKGROUND, "#00aa00")
+    setv(b, style.P_OPACITY, "0.4")
+    b.Close()
+    b.Open("image")
+    b.Attr("src", "tests/en/ui/wide.png")
+    b.Close()
+    repeat 70 in i:
+        para(b, "", "Row " + str.FromInt((i + 1) as i64) + " of the long list that fills the second and third pages.")
+    end
+    para(b, "last", "The end of the report.")
+end
+
+func none(): Vector<ui.Patch>:
+    ret ui.NoPatches()
+end
+
+func main:
+    _ := dir.MkdirAll(OUT)
+    println "fonts", ui.AddFontFile("books/fonts/XB Zar.ttf")
+    opts := render.Options { title = "Report", author = "Salam" }
+    mut d := render.FromPage((): ret none() end, (b: ui.Builder): view(b) end, opts)
+    println "error", pdf.LastError(d).Len()
+    pdf.SetCompress(d, false)
+    println "save page", render.SavePage(OUT + "/saved.pdf", (): ret none() end, (b: ui.Builder): view(b) end, opts)
+    mut out := pdf.Build(d)
+    println "pages", pdf.PageCount(d) >= 3, count(out, "/Type /Page /Parent")
+    println "a4", find(out, "[0 0 595.28 841.89]", 0) > 0
+    println "links",
+        count(out, "/Subtype /Link"),
+        find(out, "/URI (https://example.com/a%20b)", 0) > 0,
+        find(out, "/Dest [", 0) > 0
+    println "image", count(out, "/Subtype /Image")
+    println "alpha", find(out, "/ExtGState", 0) > 0, find(out, "/ca 0.4", 0) > 0
+    println "font", count(out, "/FontFile2"), find(out, "beginbfchar", 0) > 0
+    println "title", find(out, "/Title <FEFF005200650070006F00720074>", 0) > 0
+    println "xref", check_xref(out)
+    println "save", pdf.Save(d, OUT + "/report.pdf")
+    compress.BufFree(out)
+    pdf.Free(d)
+
+    small := render.Options { page_width = 300.0, page_height = 400.0, margin = 20.0 }
+    mut s := render.FromPage((): ret none() end, (b: ui.Builder): view(b) end, small)
+    println "small pages", pdf.PageCount(s) > 3, pdf.PageWidth(s)
+    pdf.Free(s)
+
+    rec := ui.RecordPage((): ret none() end, (b: ui.Builder): view(b) end, 700, 900)
+    mut kinds := Vector {} as Vector<int>
+    repeat 18:
+        kinds.Push(0)
+    end
+    each op in rec.ops:
+        kinds.Set(op.kind, kinds.Get(op.kind) + 1)
+    end
+    println "record", rec.ok, rec.width, rec.height > 900.0
+    println "ops fill", kinds.Get(ui.OpFill) > 3, "border", kinds.Get(ui.OpBorder),
+        "gradient", kinds.Get(ui.OpGradient), "shadow", kinds.Get(ui.OpShadow)
+    println "ops glyphs", kinds.Get(ui.OpGlyphs) > 70, "keep", kinds.Get(ui.OpKeep) > 70,
+        "links", kinds.Get(ui.OpLink), "anchor", kinds.Get(ui.OpAnchor), "image",
+        kinds.Get(ui.OpImage), "layer", kinds.Get(ui.OpLayer), kinds.Get(ui.OpLayerEnd)
+    mut again := render.FromRecord(rec, opts)
+    println "from record", pdf.PageCount(again) >= 3
+    pdf.Free(again)
+    mut empty := render.FromRecord(ui.PageRecord {}, opts)
+    println "empty", pdf.PageCount(empty), pdf.LastError(empty)
+    pdf.Free(empty)
+
+    mut v := pdf.NewDocument()
+    pdf.SetCompress(v, false)
+    _ := pdf.AddPage(v, 200.0, 100.0)
+    pdf.PushState(v)
+    pdf.Concat(v, 2.0, 0.0, 0.0, 2.0, 10.0, 5.0)
+    pdf.SetAlpha(v, 0.5, 1.0)
+    pdf.MoveTo(v, 0.0, 0.0)
+    pdf.LineTo(v, 10.0, 0.0)
+    pdf.CurveTo(v, 12.0, 2.0, 12.0, 8.0, 10.0, 10.0)
+    pdf.ClosePath(v)
+    pdf.ClipPath(v)
+    pdf.PaintPath(v, pdf.Fill)
+    pdf.PopState(v)
+    pdf.AddLink(v, 10.0, 10.0, 50.0, 20.0, "mailto:a@b.c")
+    _ := pdf.AddPage(v, 200.0, 100.0)
+    pdf.AddPageLink(v, 1.0, 2.0, 30.0, 10.0, 0, 15.0)
+    mut vb := pdf.Build(v)
+    println "vector",
+        find(vb, "q\n2 0 0 2 10 -105 cm\n", 0) > 0,
+        find(vb, "/GS0 gs\n", 0) > 0,
+        find(vb, "0 100 m\n10 100 l\n12 98 12 92 10 90 c\nh\nW n\nf\nQ\n", 0) > 0
+    println "annots",
+        find(vb, "/Rect [10 70 60 90]", 0) > 0,
+        find(vb, "/URI (mailto:a@b.c)", 0) > 0,
+        find(vb, "/XYZ 0 85 null", 0) > 0
+    println "vector xref", check_xref(vb)
+    compress.BufFree(vb)
+    pdf.Free(v)
+
+    mut raw := fs.ReadAllBytes("books/fonts/DejaVuSansMono.ttf")
+    buf := mem.Allocate(raw.Len() as u64)
+    bp := buf as u8*
+    repeat raw.Len() in i:
+        bp[i] = raw.Get(i)
+    end
+    mut ok := false
+    face := typeset.ParseFont(buf, raw.Len(), ok)
+    mut g := pdf.NewDocument()
+    pdf.SetCompress(g, false)
+    _ := pdf.AddPage(g, 200.0, 100.0)
+    f1 := pdf.AddFontFace(g, face)
+    f2 := pdf.AddFontFace(g, face)
+    println "face", ok, f1, f2, pdf.AddFontFace(g, typeset.Font {}), pdf.LastError(g)
+    mut ids := Vector {} as Vector<int>
+    mut xs := Vector {} as Vector<f64>
+    mut ys := Vector {} as Vector<f64>
+    mut texts := Vector {} as Vector<str>
+    ids.Push(36)
+    ids.Push(37)
+    xs.Push(10.0)
+    xs.Push(20.0)
+    ys.Push(30.0)
+    ys.Push(30.0)
+    texts.Push("A")
+    texts.Push("B")
+    pdf.DrawGlyphs(g, f1, 12.0, ids, xs, ys, texts)
+    pdf.DrawGlyphs(g, 7, 12.0, ids, xs, ys, texts)
+    mut gb := pdf.Build(g)
+    println "glyphs",
+        find(gb, "/F0 12 Tf\n1 0 0 1 10 70 Tm [<0024>", 0) > 0,
+        find(gb, "] TJ\nET", 0) > 0,
+        count(gb, "/FontFile2"),
+        find(gb, "<0025> <0042>", 0) > 0
+    compress.BufFree(gb)
+    pdf.Free(g)
+    mem.Free(buf)
+    raw.Free()
+
+    mut one := glyph_doc("\u00e9")
+    mut two := glyph_doc("e\u00b4")
+    println "composite subset", filled_glyphs(one), filled_glyphs(two)
+    compress.BufFree(one)
+    compress.BufFree(two)
+end

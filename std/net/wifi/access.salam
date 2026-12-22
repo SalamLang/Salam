@@ -1,0 +1,610 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package wifi
+
+import mem
+import str
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import os.dbus
+    import time
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    const _nm := "org.freedesktop.NetworkManager"
+    const _nm_path := "/org/freedesktop/NetworkManager"
+    const _nm_dev := "org.freedesktop.NetworkManager.Device"
+    const _nm_wifi := "org.freedesktop.NetworkManager.Device.Wireless"
+    const _nm_ap := "org.freedesktop.NetworkManager.AccessPoint"
+    const _nm_active := "org.freedesktop.NetworkManager.Connection.Active"
+    const _nm_settings := "org.freedesktop.NetworkManager.Settings"
+    const _nm_setting := "org.freedesktop.NetworkManager.Settings.Connection"
+    const _nm_call_ms := 10000
+    const _nm_scan_ms := 8000
+    const _nm_max_devices := 16
+    const _nm_max_aps := 512
+    const _nm_max_profiles := 512
+end
+
+mut _access_error := ""
+mut _access_owned := false
+
+@en "AccessPoint"
+@fa "نقطه دسترسی"
+pub struct AccessPoint:
+    @en "ssid"
+    @fa "نام شبکه"
+    pub ssid: str = ""
+    @en "bssid"
+    @fa "نشانی نقطه دسترسی"
+    pub bssid: str = ""
+    @en "interface"
+    @fa "رابط"
+    pub interface: str = ""
+    @en "signal"
+    @fa "قدرت سیگنال"
+    pub signal: int = 0
+    @en "frequency"
+    @fa "بسامد"
+    pub frequency: int = 0
+    @en "security"
+    @fa "امنیت"
+    pub security: Security = Security.Unknown
+    @en "active"
+    @fa "وصل است"
+    pub active: bool = false
+end
+
+func _access_clear():
+    if _access_owned:
+        mem.Free(_access_error as void*)
+        _access_owned = false
+    end
+    _access_error = ""
+end
+
+func _access_fail(text: str):
+    if _access_owned:
+        mem.Free(_access_error as void*)
+    end
+    _access_error = str.Clone(text)
+    _access_owned = true
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    func _nm_open(): dbus.Bus throw:
+        mut bus := try dbus.SystemBus()
+        bus.timeout_ms = _nm_call_ms
+        ret bus
+    end
+
+    func _nm_int(bus &: dbus.Bus, path: str, iface: str, name: str): i64 throw:
+        mut v := try bus.GetProperty(_nm, path, iface, name)
+        defer dbus.FreeValue(v)
+        ret try v.Int()
+    end
+
+    func _nm_path_of(bus &: dbus.Bus, path: str, iface: str, name: str): str throw:
+        mut v := try bus.GetProperty(_nm, path, iface, name)
+        defer dbus.FreeValue(v)
+        ret str.Clone(try v.Str())
+    end
+
+    func _nm_ssid(v: dbus.Value): str:
+        mut b := str.NewBuilder()
+        each item in v.items:
+            if item.n != 0:
+                str.BufAppendChar(b, item.n as int)
+            end
+        end
+        out := str.BufStr(b)
+        str.BufFree(b)
+        ret out
+    end
+
+    func _nm_wifi_devices(bus &: dbus.Bus): Vector<str> throw:
+        mut out := Vector {} as Vector<str>
+        reply := try bus.Call(_nm, _nm_path, _nm, "GetDevices", Vector {} as Vector<dbus.Value>)
+        defer dbus.FreeValues(reply)
+        if reply.Len() != 1:
+            ret out
+        end
+        strs := reply.Get(0).Strings()
+        defer strs.Free()
+        each p in strs:
+            if out.Len() >= _nm_max_devices:
+                break
+            end
+            kind := try _nm_int(bus, p, _nm_dev, "DeviceType")
+            if kind == 2:
+                out.Push(str.Clone(p))
+            end
+        end
+        ret out
+    end
+
+    func _nm_free_paths(list: Vector<str>):
+        each p in list:
+            mem.Free(p as void*)
+        end
+        mut owned := list
+        owned.Free()
+    end
+
+    func _nm_last_scan(bus &: dbus.Bus, dev: str): i64:
+        try:
+            ret try _nm_int(bus, dev, _nm_wifi, "LastScan")
+        catch e:
+            e.Release()
+            ret -1
+        end
+    end
+
+    func _nm_scan(timeout_ms: int): bool throw:
+        mut bus := try _nm_open()
+        defer bus.Close()
+        devs := try _nm_wifi_devices(bus)
+        defer _nm_free_paths(devs)
+        if devs.Len() == 0:
+            _access_fail("no wireless interface")
+            ret false
+        end
+        mut before := Vector {} as Vector<i64>
+        defer before.Free()
+        mut asked := 0
+        each d in devs:
+            before.Push(_nm_last_scan(bus, d))
+            mut args := Vector {} as Vector<dbus.Value>
+            args.Push(dbus.Dict("s", "v"))
+            try:
+                reply := try bus.Call(_nm, d, _nm_wifi, "RequestScan", args)
+                dbus.FreeValues(reply)
+                asked++
+            catch e:
+                _access_fail(e.message)
+                e.Release()
+            end
+            dbus.FreeValues(args)
+        end
+        if asked == 0:
+            ret false
+        end
+        mut limit := timeout_ms
+        if limit <= 0:
+            limit = _nm_scan_ms
+        end
+        deadline := time.MonoMillis() + (limit as i64)
+        until time.MonoMillis() < deadline:
+            mut done := true
+            repeat devs.Len() in i:
+                if before.Get(i) >= 0 and _nm_last_scan(bus, devs.Get(i)) <= before.Get(i):
+                    done = false
+                end
+            end
+            if done:
+                ret true
+            end
+            _n := try bus.Dispatch(100)
+        end
+        _access_fail("the scan did not finish in time")
+        ret false
+    end
+
+    func _nm_read_ap(bus &: dbus.Bus, dev_name: str, path: str, active: str): AccessPoint throw:
+        mut all := try bus.GetAllProperties(_nm, path, _nm_ap)
+        defer dbus.FreeValue(all)
+        ssid_bytes := try all.Get("Ssid")
+        flags := (try (try all.Get("Flags")).Int()) as int
+        wpa := (try (try all.Get("WpaFlags")).Int()) as int
+        rsn := (try (try all.Get("RsnFlags")).Int()) as int
+        ret AccessPoint {
+            ssid = _nm_ssid(ssid_bytes),
+            bssid = str.Clone(try (try all.Get("HwAddress")).Str()),
+            interface = str.Clone(dev_name),
+            signal = (try (try all.Get("Strength")).Int()) as int,
+            frequency = (try (try all.Get("Frequency")).Int()) as int,
+            security = SecurityFromNm(flags, wpa, rsn),
+            active = path == active
+        }
+    end
+
+    func _nm_collect(bus &: dbus.Bus): Vector<AccessPoint> throw:
+        mut out := Vector {} as Vector<AccessPoint>
+        devs := try _nm_wifi_devices(bus)
+        defer _nm_free_paths(devs)
+        each d in devs:
+            iface := try _nm_text_prop(bus, d, _nm_dev, "Interface")
+            active := try _nm_path_of(bus, d, _nm_wifi, "ActiveAccessPoint")
+            reply := try bus.Call(_nm, d, _nm_wifi, "GetAccessPoints", Vector {} as Vector<dbus.Value>)
+            if reply.Len() == 1:
+                strs := reply.Get(0).Strings()
+                each p in strs:
+                    if out.Len() >= _nm_max_aps:
+                        break
+                    end
+                    try:
+                        out.Push(try _nm_read_ap(bus, iface, p, active))
+                    catch e:
+                        e.Release()
+                    end
+                end
+                strs.Free()
+            end
+            dbus.FreeValues(reply)
+            mem.Free(iface as void*)
+            mem.Free(active as void*)
+        end
+        ret out
+    end
+
+    func _nm_text_prop(bus &: dbus.Bus, path: str, iface: str, name: str): str throw:
+        ret try _nm_path_of(bus, path, iface, name)
+    end
+
+    func _nm_sort(list: Vector<AccessPoint>):
+        repeat list.Len() in i:
+            mut j := i
+            until j > 0 and list.Get(j - 1).signal < list.Get(j).signal:
+                a := list.Get(j - 1)
+                list.Set(j - 1, list.Get(j))
+                list.Set(j, a)
+                j--
+            end
+        end
+    end
+
+    func _nm_profile(bus &: dbus.Bus, ssid: str): str throw:
+        reply := try bus.Call(_nm, "/org/freedesktop/NetworkManager/Settings", _nm_settings, "ListConnections", Vector {} as Vector<dbus.Value>)
+        defer dbus.FreeValues(reply)
+        if reply.Len() != 1:
+            ret str.Clone("")
+        end
+        mut seen := 0
+        strs := reply.Get(0).Strings()
+        defer strs.Free()
+        each p in strs:
+            seen++
+            if seen > _nm_max_profiles:
+                break
+            end
+            try:
+                got := try bus.Call(_nm, p, _nm_setting, "GetSettings", Vector {} as Vector<dbus.Value>)
+                defer dbus.FreeValues(got)
+                if got.Len() == 1 and got.Get(0).Has("802-11-wireless"):
+                    wl := try got.Get(0).Get("802-11-wireless")
+                    if wl.Has("ssid"):
+                        name := _nm_ssid(try wl.Get("ssid"))
+                        same := name == ssid
+                        mem.Free(name as void*)
+                        if same:
+                            ret str.Clone(p)
+                        end
+                    end
+                end
+            catch e:
+                e.Release()
+            end
+        end
+        ret str.Clone("")
+    end
+
+    func _nm_settings_for(ssid: str, password: str, security: Security): dbus.Value throw:
+        mut conn := dbus.Dict("s", "v")
+        conn.Put(dbus.String("type"), dbus.Variant(dbus.String("802-11-wireless")))
+        conn.Put(dbus.String("id"), dbus.Variant(dbus.String(ssid)))
+        mut bytes := Vector {} as Vector<dbus.Value>
+        repeat ssid.Len() in i:
+            bytes.Push(dbus.Byte(_byte_at(ssid, i) as u8))
+        end
+        mut wl := dbus.Dict("s", "v")
+        wl.Put(dbus.String("ssid"), dbus.Variant(dbus.Array("y", bytes)))
+        wl.Put(dbus.String("mode"), dbus.Variant(dbus.String("infrastructure")))
+        mut all := dbus.Dict("s", "a{sv}")
+        all.Put(dbus.String("connection"), conn)
+        all.Put(dbus.String("802-11-wireless"), wl)
+        if security != Security.Open and security != Security.Owe:
+            mut sec := dbus.Dict("s", "v")
+            if security == Security.Wep:
+                sec.Put(dbus.String("key-mgmt"), dbus.Variant(dbus.String("none")))
+                sec.Put(dbus.String("wep-key0"), dbus.Variant(dbus.String(password)))
+            else security == Security.Wpa3:
+                sec.Put(dbus.String("key-mgmt"), dbus.Variant(dbus.String("sae")))
+                sec.Put(dbus.String("psk"), dbus.Variant(dbus.String(password)))
+            else:
+                sec.Put(dbus.String("key-mgmt"), dbus.Variant(dbus.String("wpa-psk")))
+                sec.Put(dbus.String("psk"), dbus.Variant(dbus.String(password)))
+            end
+            all.Put(dbus.String("802-11-wireless-security"), sec)
+        else security == Security.Owe:
+            mut sec := dbus.Dict("s", "v")
+            sec.Put(dbus.String("key-mgmt"), dbus.Variant(dbus.String("owe")))
+            all.Put(dbus.String("802-11-wireless-security"), sec)
+        end
+        ret all
+    end
+
+    func _nm_wait_active(bus &: dbus.Bus, active: str, timeout_ms: int): bool:
+        deadline := time.MonoMillis() + (timeout_ms as i64)
+        until time.MonoMillis() < deadline:
+            try:
+                state := try _nm_int(bus, active, _nm_active, "State")
+                if state == 2:
+                    ret true
+                end
+                if state >= 3:
+                    _access_fail("the connection failed")
+                    ret false
+                end
+                _n := try bus.Dispatch(100)
+            catch e:
+                _access_fail(e.message)
+                e.Release()
+                ret false
+            end
+        end
+        _access_fail("the connection did not finish in time")
+        ret false
+    end
+
+    func _nm_connect(ssid: str, password: str, timeout_ms: int): bool throw:
+        mut bus := try _nm_open()
+        defer bus.Close()
+        aps := try _nm_collect(bus)
+        defer FreeAccessPoints(aps)
+        mut pick := -1
+        repeat aps.Len() in i:
+            if aps.Get(i).ssid == ssid and (pick < 0 or aps.Get(i).signal > aps.Get(pick).signal):
+                pick = i
+            end
+        end
+        if pick < 0:
+            _access_fail("the network is not in range")
+            ret false
+        end
+        chosen := aps.Get(pick)
+        dev := try _nm_device_of(bus, chosen.interface)
+        defer mem.Free(dev as void*)
+        ap_path := try _nm_ap_path(bus, dev, chosen.bssid)
+        defer mem.Free(ap_path as void*)
+        if ap_path == "" or dev == "":
+            _access_fail("the access point went away")
+            ret false
+        end
+        mut saved := str.Clone("")
+        if password == "":
+            mem.Free(saved as void*)
+            saved = try _nm_profile(bus, ssid)
+        end
+        defer mem.Free(saved as void*)
+        mut args := Vector {} as Vector<dbus.Value>
+        mut method := "ActivateConnection"
+        if saved != "":
+            args.Push(dbus.ObjectPath(saved))
+        else:
+            secured := chosen.security != Security.Open and chosen.security != Security.Owe
+            if secured and password == "":
+                dbus.FreeValues(args)
+                _access_fail("the network needs a password")
+                ret false
+            end
+            if chosen.security == Security.Enterprise or chosen.security == Security.Unknown:
+                dbus.FreeValues(args)
+                _access_fail("this kind of network security is not supported")
+                ret false
+            end
+            method = "AddAndActivateConnection"
+            args.Push(try _nm_settings_for(ssid, password, chosen.security))
+        end
+        args.Push(dbus.ObjectPath(dev))
+        args.Push(dbus.ObjectPath(ap_path))
+        reply := try bus.Call(_nm, _nm_path, _nm, method, args)
+        dbus.FreeValues(args)
+        defer dbus.FreeValues(reply)
+        if reply.Len() == 0:
+            _access_fail("NetworkManager gave no connection")
+            ret false
+        end
+        mut active := ""
+        if method == "ActivateConnection":
+            active = reply.Get(0).s
+        else reply.Len() > 1:
+            active = reply.Get(1).s
+        end
+        ret _nm_wait_active(bus, active, timeout_ms)
+    end
+
+    func _nm_device_of(bus &: dbus.Bus, iface: str): str throw:
+        devs := try _nm_wifi_devices(bus)
+        defer _nm_free_paths(devs)
+        each d in devs:
+            name := try _nm_text_prop(bus, d, _nm_dev, "Interface")
+            same := name == iface
+            mem.Free(name as void*)
+            if same:
+                ret str.Clone(d)
+            end
+        end
+        ret str.Clone("")
+    end
+
+    func _nm_ap_path(bus &: dbus.Bus, dev: str, bssid: str): str throw:
+        reply := try bus.Call(_nm, dev, _nm_wifi, "GetAccessPoints", Vector {} as Vector<dbus.Value>)
+        defer dbus.FreeValues(reply)
+        if reply.Len() == 1:
+            strs := reply.Get(0).Strings()
+            defer strs.Free()
+            each p in strs:
+                mac := try _nm_text_prop(bus, p, _nm_ap, "HwAddress")
+                same := str.EqualFold(mac, bssid)
+                mem.Free(mac as void*)
+                if same:
+                    ret str.Clone(p)
+                end
+            end
+        end
+        ret str.Clone("")
+    end
+
+    func _nm_disconnect(): bool throw:
+        mut bus := try _nm_open()
+        defer bus.Close()
+        devs := try _nm_wifi_devices(bus)
+        defer _nm_free_paths(devs)
+        if devs.Len() == 0:
+            _access_fail("no wireless interface")
+            ret false
+        end
+        each d in devs:
+            state := try _nm_int(bus, d, _nm_dev, "State")
+            if state >= 40 and state <= 100:
+                reply := try bus.Call(_nm, d, _nm_dev, "Disconnect", Vector {} as Vector<dbus.Value>)
+                dbus.FreeValues(reply)
+            end
+        end
+        ret true
+    end
+
+    func _nm_can(): bool:
+        try:
+            mut bus := try _nm_open()
+            defer bus.Close()
+            mut v := try bus.GetProperty(_nm, _nm_path, _nm, "State")
+            dbus.FreeValue(v)
+            ret true
+        catch e:
+            _access_fail(e.message)
+            e.Release()
+            ret false
+        end
+    end
+end
+
+@en "CanControl"
+@fa "امکان کنترل"
+pub func CanControl(): bool:
+    _access_clear()
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        ret _nm_can()
+    else:
+        _access_fail("scanning and joining networks is not available on this platform")
+        ret false
+    end
+end
+
+@en "LastError"
+@fa "آخرین خطا"
+pub func LastError(): str:
+    ret _access_error
+end
+
+@en "Scan"
+@fa "جستجوی شبکه"
+pub func Scan(timeout_ms: int): bool:
+    _access_clear()
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        try:
+            ret try _nm_scan(timeout_ms)
+        catch e:
+            _access_fail(e.message)
+            e.Release()
+            ret false
+        end
+    else:
+        _access_fail("scanning and joining networks is not available on this platform")
+        ret false
+    end
+end
+
+@en "AccessPoints"
+@fa "نقاط دسترسی"
+pub func AccessPoints(): Vector<AccessPoint>:
+    _access_clear()
+    mut out := Vector {} as Vector<AccessPoint>
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        try:
+            mut bus := try _nm_open()
+            defer bus.Close()
+            out = try _nm_collect(bus)
+            _nm_sort(out)
+        catch e:
+            _access_fail(e.message)
+            e.Release()
+        end
+    else:
+        _access_fail("scanning and joining networks is not available on this platform")
+    end
+    ret out
+end
+
+@en "Connect"
+@fa "اتصال به شبکه"
+pub func Connect(ssid: str, password: str, timeout_ms: int): bool:
+    _access_clear()
+    if ssid.Len() == 0 or ssid.Len() > 32:
+        _access_fail("a network name has 1 to 32 bytes")
+        ret false
+    end
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        mut limit := timeout_ms
+        if limit <= 0:
+            limit = 45000
+        end
+        try:
+            ret try _nm_connect(ssid, password, limit)
+        catch e:
+            _access_fail(e.message)
+            e.Release()
+            ret false
+        end
+    else:
+        _access_fail("scanning and joining networks is not available on this platform")
+        ret false
+    end
+end
+
+@en "Disconnect"
+@fa "قطع اتصال"
+pub func Disconnect(): bool:
+    _access_clear()
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        try:
+            ret try _nm_disconnect()
+        catch e:
+            _access_fail(e.message)
+            e.Release()
+            ret false
+        end
+    else:
+        _access_fail("scanning and joining networks is not available on this platform")
+        ret false
+    end
+end
+
+@en "FreeAccessPoint"
+@fa "آزادسازی نقطه دسترسی"
+pub func FreeAccessPoint(a: AccessPoint):
+    mem.Free(a.ssid as void*)
+    mem.Free(a.bssid as void*)
+    mem.Free(a.interface as void*)
+end
+
+@en "FreeAccessPoints"
+@fa "آزادسازی نقاط دسترسی"
+pub func FreeAccessPoints(list: Vector<AccessPoint>):
+    each a in list:
+        FreeAccessPoint(a)
+    end
+    mut owned := list
+    owned.Free()
+end

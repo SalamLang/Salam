@@ -1,0 +1,568 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package main
+
+import net.wifi
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    import env
+    import mem
+    import os
+    import os.dbus
+    import str
+    import thread
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    extern:
+        func socket(domain: int, kind: int, protocol: int): int
+        func bind(fd: int, addr: void*, size: u32): int
+        func listen(fd: int, backlog: int): int
+        func accept(fd: int, addr: void*, size: void*): int
+        func shutdown(fd: int, side: int): int
+        func close(fd: int): int
+        func read(fd: int, buf: void*, n: u64): i64
+        func write(fd: int, buf: void*, n: u64): i64
+    end
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    const nm := "org.freedesktop.NetworkManager"
+    const nm_root := "/org/freedesktop/NetworkManager"
+    const card := "/org/freedesktop/NetworkManager/Devices/1"
+    const cable := "/org/freedesktop/NetworkManager/Devices/2"
+    const aps_root := "/org/freedesktop/NetworkManager/AccessPoint/"
+    const links_root := "/org/freedesktop/NetworkManager/ActiveConnection/"
+    const saved_path := "/org/freedesktop/NetworkManager/Settings/7"
+end
+
+mut passed := 0
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    mut listener := -1
+    mut scans := 0
+    mut stamp := 1000
+    mut dropped := 0
+    mut activated := 0
+    mut added_calls := 0
+    mut card_state := 100
+    mut last_ap := ""
+    mut seen_mgmt := ""
+    mut seen_secret := ""
+    mut seen_ssid := ""
+    mut seen_id := ""
+    mut link_state := 2
+    mut busy_scan := false
+end
+
+func check(name: str, ok: bool):
+    if ok:
+        passed++
+    else:
+        println "FAIL", name
+    end
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+    func read_bytes(fd: int, n: int, out &: Vector<u8>): bool:
+        buf := mem.MustAllocateZeroed(1 as u64) as u8*
+        defer mem.Free(buf as void*)
+        repeat n:
+            if read(fd, buf as void*, 1 as u64) != 1:
+                ret false
+            end
+            out.Push(buf[0])
+        end
+        ret true
+    end
+
+    func read_line(fd: int): bool:
+        mut line := Vector {} as Vector<u8>
+        defer line.Free()
+        until read_bytes(fd, 1, line):
+            if line.Get(line.Len() - 1) == (10 as u8):
+                ret true
+            end
+        end
+        ret false
+    end
+
+    func word(v: Vector<u8>, at: int): int:
+        a := v.Get(at) as int
+        b := v.Get(at + 1) as int
+        ret a + b * 256
+    end
+
+    func send(fd: int, m &: dbus.Message):
+        m.serial = 9 as u32
+        try:
+            data := try dbus.EncodeMessage(m)
+            defer data.Free()
+            n := data.Len()
+            buf := mem.MustAllocateZeroed(n as u64) as u8*
+            defer mem.Free(buf as void*)
+            repeat n in i:
+                buf[i] = data.Get(i)
+            end
+            _n := write(fd, buf as void*, n as u64)
+        catch e:
+            println "FAIL encode", e.message
+        end
+        dbus.FreeMessage(m)
+    end
+
+    func reply(fd: int, call: dbus.Message, body: Vector<dbus.Value>):
+        mut m := dbus.Message { kind = dbus.MessageKind.MethodReturn, reply_serial = call.serial, body = body }
+        m.sender = str.Clone(":1.5")
+        send(fd, m)
+    end
+
+    func refuse(fd: int, call: dbus.Message, name: str):
+        mut m := dbus.Message { kind = dbus.MessageKind.ErrorReply, reply_serial = call.serial }
+        m.error_name = str.Clone(name)
+        m.sender = str.Clone(":1.5")
+        send(fd, m)
+    end
+
+    func none(): Vector<dbus.Value>:
+        ret Vector {}
+    end
+
+    func one(v: dbus.Value): Vector<dbus.Value>:
+        mut out := none()
+        out.Push(v)
+        ret out
+    end
+
+    func paths(items: Vector<str>): dbus.Value:
+        mut out := none()
+        each p in items:
+            out.Push(dbus.ObjectPath(p))
+        end
+        ret dbus.Array("o", out)
+    end
+
+    func name_bytes(text: str): dbus.Value:
+        mut items := none()
+        repeat text.Len() in i:
+            items.Push(dbus.Byte(text[i] as u8))
+        end
+        ret dbus.Array("y", items)
+    end
+
+    func put(d &: dbus.Value, name: str, v: dbus.Value):
+        d.Put(dbus.String(name), dbus.Variant(v))
+    end
+
+    func ap_name(path: str): str:
+        ret path.Substr(aps_root.Len(), path.Len() - aps_root.Len())
+    end
+
+    func ap_ssid(key: str): str:
+        switch key:
+            "home": ret "HomeNet" end
+            "work": ret "WorkNet" end
+            "cafe": ret "CafeOpen" end
+            "old": ret "OldNet" end
+            "corp": ret "CorpNet" end
+            "slow": ret "SlowNet" end
+            "wrong": ret "WrongKey" end
+            else: ret "" end
+        end
+    end
+
+    func ap_mac(key: str): str:
+        each i, k in ["home", "work", "cafe", "old", "corp", "slow", "wrong"]:
+            if k == key:
+                ret "AA:BB:CC:00:00:0" + str.FromInt((i + 1) as i64)
+            end
+        end
+        ret "AA:BB:CC:00:00:08"
+    end
+
+    func ap_props(key: str): dbus.Value:
+        mut d := dbus.Dict("s", "v")
+        mut flags := 1
+        mut rsn := 0x108
+        mut strength := 10
+        mut freq := 2412
+        switch key:
+            "home":
+                strength = 82
+                freq = 2437
+                break
+            end
+            "work":
+                rsn = 0x400
+                strength = 60
+                break
+            end
+            "cafe":
+                flags = 0
+                rsn = 0
+                strength = 45
+                freq = 5180
+                break
+            end
+            "old":
+                rsn = 0
+                strength = 30
+                break
+            end
+            "corp":
+                rsn = 0x200
+                strength = 20
+                break
+            end
+            "slow":
+                strength = 12
+                break
+            end
+            "wrong":
+                strength = 11
+                break
+            end
+            else:
+                flags = 0
+                rsn = 0
+                strength = 5
+                break
+            end
+        end
+        put(d, "Ssid", name_bytes(ap_ssid(key)))
+        put(d, "HwAddress", dbus.String(ap_mac(key)))
+        put(d, "Flags", dbus.Uint32(flags as u32))
+        put(d, "WpaFlags", dbus.Uint32(0 as u32))
+        put(d, "RsnFlags", dbus.Uint32(rsn as u32))
+        put(d, "Strength", dbus.Byte(strength as u8))
+        put(d, "Frequency", dbus.Uint32(freq as u32))
+        ret d
+    end
+
+    func all_aps(): Vector<str>:
+        mut out := Vector {} as Vector<str>
+        each k in ["old", "cafe", "home", "hidden", "work", "corp", "slow", "wrong"]:
+            out.Push(aps_root + k)
+        end
+        ret out
+    end
+
+    func property(m: dbus.Message): dbus.Value:
+        iface := m.body.Get(0).s
+        name := m.body.Get(1).s
+        path := m.path
+        if iface == "org.freedesktop.NetworkManager":
+            if name == "State":
+                ret dbus.Uint32(70 as u32)
+            end
+        else iface == "org.freedesktop.NetworkManager.Device":
+            if name == "DeviceType":
+                ret dbus.Uint32((path == card ? 2 : 1) as u32)
+            else name == "Interface":
+                ret dbus.String(path == card ? "wlan0" : "eth0")
+            else name == "State":
+                ret dbus.Uint32(card_state as u32)
+            end
+        else iface == "org.freedesktop.NetworkManager.Device.Wireless":
+            if name == "LastScan":
+                ret dbus.Int64(stamp as i64)
+            else name == "ActiveAccessPoint":
+                ret dbus.ObjectPath(card_state == 100 ? aps_root + "home" : "/")
+            end
+        else iface == "org.freedesktop.NetworkManager.AccessPoint":
+            if name == "HwAddress":
+                ret dbus.String(ap_mac(ap_name(path)))
+            end
+        else iface == "org.freedesktop.NetworkManager.Connection.Active":
+            if name == "State":
+                ret dbus.Uint32(link_state as u32)
+            end
+        end
+        ret dbus.String("")
+    end
+
+    func saved_settings(): dbus.Value:
+        mut wl := dbus.Dict("s", "v")
+        put(wl, "ssid", name_bytes("WorkNet"))
+        mut all := dbus.Dict("s", "a{sv}")
+        all.Put(dbus.String("802-11-wireless"), wl)
+        ret all
+    end
+
+    func record(m: dbus.Message):
+        added_calls++
+        settings := m.body.Get(0)
+        mut mgmt := ""
+        mut secret := ""
+        if settings.Has("802-11-wireless-security"):
+            try:
+                sec := try settings.Get("802-11-wireless-security")
+                mgmt = try (try sec.Get("key-mgmt")).Str()
+                if sec.Has("psk"):
+                    secret = try (try sec.Get("psk")).Str()
+                else sec.Has("wep-key0"):
+                    secret = try (try sec.Get("wep-key0")).Str()
+                end
+            catch e:
+                println "FAIL settings", e.message
+            end
+        end
+        seen_mgmt = str.Clone(mgmt)
+        seen_secret = str.Clone(secret)
+        mut text := str.NewBuilder()
+        try:
+            wl := try settings.Get("802-11-wireless")
+            raw := try wl.Get("ssid")
+            each b in raw.items:
+                str.BufAppendChar(text, b.n as int)
+            end
+            seen_id = str.Clone(try (try (try settings.Get("connection")).Get("id")).Str())
+        catch e:
+            println "FAIL ssid", e.message
+        end
+        seen_ssid = str.Clone(str.BufStr(text))
+        str.BufFree(text)
+    end
+
+    func finish(ap: str):
+        last_ap = str.Clone(ap)
+        link_state = 2
+        if ap.EndsWith("slow"):
+            link_state = 1
+        else ap.EndsWith("wrong"):
+            link_state = 4
+        end
+    end
+
+    func answer(fd: int, m: dbus.Message): bool:
+        switch m.member:
+            "Hello": reply(fd, m, one(dbus.String(":1.7"))) break end
+            "Get": reply(fd, m, one(dbus.Variant(property(m)))) break end
+            "GetDevices":
+                mut list := Vector {} as Vector<str>
+                list.Push(cable)
+                list.Push(card)
+                reply(fd, m, one(paths(list)))
+                list.Free()
+                break
+            end
+            "RequestScan":
+                if busy_scan:
+                    dropped++
+                    refuse(fd, m, "org.freedesktop.NetworkManager.Device.NotAllowed")
+                else:
+                    scans++
+                    stamp += 5000
+                    reply(fd, m, none())
+                end
+                break
+            end
+            "GetAccessPoints":
+                list := all_aps()
+                reply(fd, m, one(paths(list)))
+                list.Free()
+                break
+            end
+            "GetAll":
+                reply(fd, m, one(ap_props(ap_name(m.path))))
+                break
+            end
+            "ListConnections":
+                mut list := Vector {} as Vector<str>
+                list.Push(saved_path)
+                reply(fd, m, one(paths(list)))
+                list.Free()
+                break
+            end
+            "GetSettings": reply(fd, m, one(saved_settings())) break end
+            "ActivateConnection":
+                activated++
+                finish(m.body.Get(2).s)
+                reply(fd, m, one(dbus.ObjectPath(links_root + "1")))
+                break
+            end
+            "AddAndActivateConnection":
+                record(m)
+                finish(m.body.Get(2).s)
+                mut out := one(dbus.ObjectPath("/org/freedesktop/NetworkManager/Settings/8"))
+                out.Push(dbus.ObjectPath(links_root + "2"))
+                reply(fd, m, out)
+                break
+            end
+            "Disconnect":
+                card_state = 30
+                reply(fd, m, none())
+                break
+            end
+            else: refuse(fd, m, "org.freedesktop.DBus.Error.UnknownMethod") end
+        end
+        ret true
+    end
+
+    func talk(fd: int):
+        mut going := read_line(fd)
+        if going:
+            _n := write(fd, "OK 1234\r\n" as void*, 9 as u64)
+            going = read_line(fd)
+        end
+        until going:
+            mut data := Vector {} as Vector<u8>
+            going = read_bytes(fd, 16, data)
+            if going:
+                going = read_bytes(fd, (word(data, 12) + 7) / 8 * 8 + word(data, 4), data)
+            end
+            if going:
+                try:
+                    mut m := try dbus.DecodeMessage(data)
+                    going = answer(fd, m)
+                    dbus.FreeMessage(m)
+                catch e:
+                    println "FAIL decode", e.message
+                end
+            end
+            data.Free()
+        end
+        close(fd)
+    end
+
+    func serve():
+        until true:
+            fd := accept(listener, null, null)
+            if fd < 0:
+                ret
+            end
+            talk(fd)
+        end
+    end
+
+    func start_bus(): str:
+        pid := str.FromInt(os.Pid())
+        name := "salam-wifi-" + pid
+        mem.Free(pid as void*)
+        addr := mem.MustAllocateZeroed(110 as u64) as u8*
+        defer mem.Free(addr as void*)
+        addr[0] = 1 as u8
+        repeat name.Len() in i:
+            addr[3 + i] = name[i] as u8
+        end
+        listener = socket(1, 1, 0)
+        check("bind", bind(listener, addr as void*, (3 + name.Len()) as u32) == 0)
+        check("listen", listen(listener, 4) == 0)
+        address := "unix:abstract=" + name
+        mem.Free(name as void*)
+        ret address
+    end
+
+    func find(list: Vector<wifi.AccessPoint>, ssid: str): int:
+        each i, a in list:
+            if a.ssid == ssid:
+                ret i
+            end
+        end
+        ret -1
+    end
+
+    func listing():
+        before := scans
+        check("can control", wifi.CanControl() and wifi.LastError() == "")
+        check("scan", wifi.Scan(2000) and scans == before + 1 and wifi.LastError() == "")
+        aps := wifi.AccessPoints()
+        check("eight networks", aps.Len() == 8)
+        check("strongest first", aps.Get(0).ssid == "HomeNet" and aps.Get(1).ssid == "WorkNet")
+        check("weakest last", aps.Get(7).ssid == "")
+        mut sorted := true
+        repeat aps.Len() in i:
+            if i > 0 and aps.Get(i - 1).signal < aps.Get(i).signal:
+                sorted = false
+            end
+        end
+        check("sorted", sorted)
+        h := aps.Get(find(aps, "HomeNet"))
+        check("home", h.signal == 82 and h.frequency == 2437 and h.security == wifi.Security.Wpa2)
+        check("home active", h.active and h.interface == "wlan0" and h.bssid == "AA:BB:CC:00:00:01")
+        w := aps.Get(find(aps, "WorkNet"))
+        check("work", w.security == wifi.Security.Wpa3 and not w.active)
+        check("cafe", aps.Get(find(aps, "CafeOpen")).security == wifi.Security.Open)
+        check("old", aps.Get(find(aps, "OldNet")).security == wifi.Security.Wep)
+        check("corp", aps.Get(find(aps, "CorpNet")).security == wifi.Security.Enterprise)
+        wifi.FreeAccessPoints(aps)
+        busy_scan = true
+        check("scan refused", not wifi.Scan(300) and dropped == 1 and wifi.LastError() != "")
+        busy_scan = false
+        check("error cleared", wifi.Scan(2000) and wifi.LastError() == "")
+    end
+
+    func joining():
+        check("open network", wifi.Connect("CafeOpen", "", 3000) and added_calls == 1)
+        check("open settings", seen_mgmt == "" and seen_ssid == "CafeOpen" and seen_id == "CafeOpen")
+        check("saved profile", wifi.Connect("WorkNet", "", 3000) and activated == 1 and added_calls == 1)
+        check("active link", last_ap == aps_root + "work")
+        check("password needed", not wifi.Connect("HomeNet", "", 3000) and wifi.LastError() == "the network needs a password")
+        check("nothing was sent", added_calls == 1)
+        check("wpa2", wifi.Connect("HomeNet", "correct horse", 3000) and added_calls == 2)
+        check("wpa2 settings", seen_mgmt == "wpa-psk" and seen_secret == "correct horse" and seen_ssid == "HomeNet")
+        check("wpa3 with a password", wifi.Connect("WorkNet", "another one", 3000) and seen_mgmt == "sae" and seen_secret == "another one")
+        check("wep", wifi.Connect("OldNet", "12345", 3000) and seen_mgmt == "none" and seen_secret == "12345")
+        check("enterprise refused", not wifi.Connect("CorpNet", "x", 3000) and wifi.LastError() == "this kind of network security is not supported")
+        check("out of range", not wifi.Connect("Nowhere", "x", 3000) and wifi.LastError() == "the network is not in range")
+        check("wrong key", not wifi.Connect("WrongKey", "bad", 3000) and wifi.LastError() == "the connection failed")
+        check("never finishes", not wifi.Connect("SlowNet", "slow", 400) and wifi.LastError() == "the connection did not finish in time")
+        check("bad names", not wifi.Connect("", "x", 100) and not wifi.Connect("0123456789012345678901234567890123", "x", 100))
+        check("name error", wifi.LastError() == "a network name has 1 to 32 bytes")
+        check("utf8 name", not wifi.Connect("شبکه", "x", 100) and wifi.LastError() == "the network is not in range")
+    end
+
+    func leaving():
+        check("disconnect", wifi.Disconnect() and card_state == 30)
+        check("disconnect again", wifi.Disconnect() and card_state == 30)
+        aps := wifi.AccessPoints()
+        check("none active", not aps.Get(find(aps, "HomeNet")).active)
+        each a in aps:
+            wifi.FreeAccessPoint(a)
+        end
+        aps.Free()
+    end
+
+    func gone():
+        check("no bus", not wifi.CanControl() and wifi.LastError() != "")
+        check("no scan", not wifi.Scan(300) and wifi.LastError() != "")
+        aps := wifi.AccessPoints()
+        check("no list", aps.Len() == 0)
+        wifi.FreeAccessPoints(aps)
+        check("no join", not wifi.Connect("HomeNet", "x", 300) and wifi.LastError() != "")
+        check("no leave", not wifi.Disconnect() and wifi.LastError() != "")
+    end
+end
+
+func main:
+    if SALAM_OS_LINUX and not SALAM_OS_ANDROID and not defined(SALAM_JS):
+        address := start_bus()
+        _set := env.Set("DBUS_SYSTEM_BUS_ADDRESS", address)
+        server := thread.New(spawn(serve))
+        listing()
+        joining()
+        leaving()
+        shutdown(listener, 2)
+        thread.Join(server)
+        close(listener)
+        gone()
+        mem.Free(address as void*)
+        check("count", passed == 41)
+    else:
+        check("unsupported", not wifi.CanControl() and wifi.LastError() != "")
+        check("no scan", not wifi.Scan(100) and wifi.AccessPoints().Len() == 0)
+        check("no join", not wifi.Connect("a", "b", 100) and not wifi.Disconnect())
+    end
+    println passed > 0 ? "wifi access ok" : "nothing ran"
+end

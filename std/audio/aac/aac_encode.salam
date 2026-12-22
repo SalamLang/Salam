@@ -1,0 +1,463 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package aac
+
+import compress
+import math
+import mem
+
+const _BOOK_MAX := [0, 1, 1, 2, 2, 4, 4, 7, 7, 12, 12, 8191]
+const _FRAME_LIMIT := 6000
+
+struct _BitW:
+    pub buf: compress.ByteBuf = compress.ByteBuf {}
+    pub acc: int = 0
+    pub n: int = 0
+end
+
+struct _EncState:
+    pub ready: bool = false
+    pub rate: int = 0
+    pub rate_index: int = 0
+    pub channels: int = 0
+    pub bitrate: int = 0
+    pub adts: bool = true
+    pub bank: int = 0
+    pub nb: int = 0
+    pub sf: int = 0
+    pub dct: _Dct = _Dct {}
+    pub win: f64* = null
+    pub prev: f64* = null
+    pub work: f64* = null
+    pub fold: f64* = null
+    pub spec: f64* = null
+    pub q: int* = null
+    pub cb: int* = null
+    pub maxsfb: int* = null
+    pub w: _BitW = _BitW {}
+    pub out: compress.ByteBuf = compress.ByteBuf {}
+end
+
+func _put(w &: _BitW, v: int, bits: int):
+    w.acc = (w.acc << bits) | (v & ((1 << bits) - 1))
+    w.n += bits
+    until w.n >= 8:
+        w.n -= 8
+        compress.BufPush(w.buf, (w.acc >> w.n) & 255)
+    end
+    w.acc &= (1 << w.n) - 1
+end
+
+func _flush_bits(w &: _BitW):
+    if w.n > 0:
+        _put(w, 0, 8 - w.n)
+    end
+end
+
+func _code(book: int, sym: int): int:
+    ret _HC_CODE[_HC_AT[book] + sym]
+end
+
+func _hbits(book: int, sym: int): int:
+    ret _HC_BITS[_HC_AT[book] + sym]
+end
+
+func _absi(v: int): int:
+    if v < 0:
+        ret -v
+    end
+    ret v
+end
+
+func _esc_bits(v: int): int:
+    if v < 16:
+        ret 0
+    end
+    mut n := 4
+    until (v >> (n + 1)) > 0:
+        n++
+    end
+    ret (n - 4) + 1 + n
+end
+
+func _sym1(cb: int, q: int*, at: int): int:
+    if cb <= 2:
+        ret (((q[at] + 1) * 3 + (q[at + 1] + 1)) * 3 + (q[at + 2] + 1)) * 3 + (q[at + 3] + 1)
+    else cb <= 4:
+        ret ((_absi(q[at]) * 3 + _absi(q[at + 1])) * 3 + _absi(q[at + 2])) * 3 + _absi(q[at + 3])
+    else cb <= 6:
+        ret (q[at] + 4) * 9 + (q[at + 1] + 4)
+    else cb <= 8:
+        ret _absi(q[at]) * 8 + _absi(q[at + 1])
+    else cb <= 10:
+        ret _absi(q[at]) * 13 + _absi(q[at + 1])
+    end
+    a := math.MinI(_absi(q[at]), 16)
+    b := math.MinI(_absi(q[at + 1]), 16)
+    ret a * 17 + b
+end
+
+func _tuple_bits(cb: int, q: int*, at: int): int:
+    mut bits := _hbits(cb - 1, _sym1(cb, q, at))
+    if cb >= 3:
+        dim := cb <= 4 ? 4 : 2
+        repeat dim in i:
+            if q[at + i] != 0:
+                bits++
+            end
+        end
+        if cb == 11:
+            bits += _esc_bits(_absi(q[at])) + _esc_bits(_absi(q[at + 1]))
+        end
+    end
+    ret bits
+end
+
+func _band_max(q: int*, lo: int, hi: int): int:
+    mut m := 0
+    mut i := lo
+    until i < hi:
+        v := _absi(q[i])
+        if v > m:
+            m = v
+        end
+        i++
+    end
+    ret m
+end
+
+func _band_cost(q: int*, lo: int, hi: int, cb: int): int:
+    dim := cb <= 4 ? 4 : 2
+    mut bits := 0
+    mut i := lo
+    until i < hi:
+        bits += _tuple_bits(cb, q, i)
+        i += dim
+    end
+    ret bits
+end
+
+func _off_long(ri: int, i: int): int:
+    ret _SWB_LONG[_SWB_LONG_AT[ri] + i]
+end
+
+func _plan(e &: _EncState, ch: int): int:
+    ri := e.rate_index
+    nb := e.nb
+    q := e.q
+    base := ch * 1024
+    mut total := 0
+    mut last := 0
+    repeat nb in b:
+        lo := base + _off_long(ri, b)
+        hi := base + _off_long(ri, b + 1)
+        m := _band_max(q, lo, hi)
+        mut best := 0
+        mut cost := 0
+        if m > 0:
+            best = 11
+            cost = 1000000000
+            repeat 11 in k:
+                book := k + 1
+                if m <= _BOOK_MAX[book]:
+                    c := _band_cost(q, lo, hi, book)
+                    if c < cost:
+                        cost = c
+                        best = book
+                    end
+                end
+            end
+            last = b + 1
+        end
+        e.cb[ch * 64 + b] = best
+        total += cost
+    end
+    e.maxsfb[ch] = last
+    mut sections := 0
+    mut b := 0
+    until b < last:
+        mut r := b
+        until r < last and e.cb[ch * 64 + r] == e.cb[ch * 64 + b]:
+            r++
+        end
+        sections += 4 + 5 * ((r - b) / 31 + 1)
+        total += _hbits(11, 60) * (e.cb[ch * 64 + b] == 0 ? 0 : r - b)
+        b = r
+    end
+    ret total + sections
+end
+
+func _quantize(e &: _EncState, ch: int, sf: int):
+    inv := math.Pow(2.0, -((sf - 100) as f64) / 4.0)
+    base := ch * 1024
+    repeat 1024 in i:
+        x := e.spec[base + i]
+        mut a := x
+        if a < 0.0:
+            a = -a
+        end
+        v := a * inv
+        s := math.Sqrt(v)
+        mut m := (s * math.Sqrt(s) + 0.4054) as int
+        if m > 8191:
+            m = 8191
+        end
+        e.q[base + i] = x < 0.0 ? -m : m
+    end
+end
+
+func _frame_bits(e &: _EncState, sf: int): int:
+    mut bits := 0
+    mut top := 0
+    repeat e.channels in ch:
+        _quantize(e, ch, sf)
+        bits += _plan(e, ch)
+        top = math.MaxI(top, e.maxsfb[ch])
+    end
+    ret bits + 40 * e.channels + 24
+end
+
+func _write_info(e &: _EncState, top: int):
+    _put(e.w, 0, 1)
+    _put(e.w, 0, 2)
+    _put(e.w, 0, 1)
+    _put(e.w, top, 6)
+    _put(e.w, 0, 1)
+end
+
+func _write_tuple(w &: _BitW, cb: int, q: int*, at: int):
+    sym := _sym1(cb, q, at)
+    _put(w, _code(cb - 1, sym), _hbits(cb - 1, sym))
+    if cb >= 3:
+        dim := cb <= 4 ? 4 : 2
+        repeat dim in i:
+            if q[at + i] != 0:
+                _put(w, q[at + i] < 0 ? 1 : 0, 1)
+            end
+        end
+        if cb == 11:
+            repeat 2 in k:
+                v := _absi(q[at + k])
+                if v >= 16:
+                    mut n := 4
+                    until (v >> (n + 1)) > 0:
+                        n++
+                    end
+                    repeat n - 4:
+                        _put(w, 1, 1)
+                    end
+                    _put(w, 0, 1)
+                    _put(w, v - (1 << n), n)
+                end
+            end
+        end
+    end
+end
+
+func _write_ics(e &: _EncState, ch: int, sf: int, top: int, info: bool):
+    base := ch * 1024
+    ri := e.rate_index
+    _put(e.w, sf, 8)
+    if info:
+        _write_info(e, top)
+    end
+    mut b := 0
+    until b < top:
+        cbv := e.cb[ch * 64 + b]
+        mut r := b
+        until r < top and e.cb[ch * 64 + r] == cbv:
+            r++
+        end
+        _put(e.w, cbv, 4)
+        mut len := r - b
+        until len >= 31:
+            _put(e.w, 31, 5)
+            len -= 31
+        end
+        _put(e.w, len, 5)
+        b = r
+    end
+    repeat top in k:
+        if e.cb[ch * 64 + k] != 0:
+            _put(e.w, _code(11, 60), _hbits(11, 60))
+        end
+    end
+    _put(e.w, 0, 3)
+    repeat top in k:
+        cbv := e.cb[ch * 64 + k]
+        if cbv != 0:
+            dim := cbv <= 4 ? 4 : 2
+            mut i := base + _off_long(ri, k)
+            hi := base + _off_long(ri, k + 1)
+            until i < hi:
+                _write_tuple(e.w, cbv, e.q, i)
+                i += dim
+            end
+        end
+    end
+end
+
+func _write_frame(e &: _EncState, sf: int):
+    compress.BufReset(e.w.buf)
+    e.w.acc = 0
+    e.w.n = 0
+    mut top := 0
+    repeat e.channels in ch:
+        top = math.MaxI(top, e.maxsfb[ch])
+    end
+    if e.channels == 1:
+        _put(e.w, 0, 3)
+        _put(e.w, 0, 4)
+        _write_ics(e, 0, sf, top, true)
+    else:
+        _put(e.w, 1, 3)
+        _put(e.w, 0, 4)
+        _put(e.w, 1, 1)
+        _write_info(e, top)
+        _put(e.w, 0, 2)
+        _write_ics(e, 0, sf, top, false)
+        _write_ics(e, 1, sf, top, false)
+    end
+    _put(e.w, 7, 3)
+    _flush_bits(e.w)
+end
+
+func _transform(e &: _EncState, ch: int, pcm: f32*, off: int, count: int):
+    base := ch * 1024
+    repeat 1024 in i:
+        mut v := 0.0
+        if i < count:
+            v = (pcm[(off + i) * e.channels + ch] as f64) * 32768.0
+            if v != v:
+                v = 0.0
+            end
+            v = math.Max(-524288.0, math.Min(524288.0, v))
+        end
+        e.work[i] = e.prev[base + i] * e.win[i]
+        e.work[1024 + i] = v * e.win[1023 - i]
+        e.prev[base + i] = v
+    end
+    repeat 512 in j:
+        e.fold[j] = -e.work[1535 - j] - e.work[1536 + j]
+        e.fold[512 + j] = e.work[j] - e.work[1023 - j]
+    end
+    _dct4(e.dct, e.fold, 0, e.work)
+    repeat 1024 in k:
+        e.spec[base + k] = 2.0 * e.work[k]
+    end
+end
+
+func _enc_free(e &: _EncState):
+    _drop(e.win as void*)
+    _drop(e.prev as void*)
+    _drop(e.work as void*)
+    _drop(e.fold as void*)
+    _drop(e.spec as void*)
+    _drop(e.q as void*)
+    _drop(e.cb as void*)
+    _drop(e.maxsfb as void*)
+    e.win = null
+    e.prev = null
+    e.work = null
+    e.fold = null
+    e.spec = null
+    e.q = null
+    e.cb = null
+    e.maxsfb = null
+    if e.dct.m != 0:
+        _free_dct(e.dct)
+    end
+    compress.BufFree(e.w.buf)
+    compress.BufFree(e.out)
+    e.ready = false
+end
+
+func _enc_new(rate: int, channels: int, bitrate: int, adts: bool): _EncState:
+    mut e := _EncState {}
+    index := _rate_index(rate)
+    if index < 0 or index > 12 or channels < 1 or channels > 2 or bitrate < 0:
+        ret e
+    end
+    e.rate = rate
+    e.rate_index = index
+    e.channels = channels
+    e.bitrate = bitrate
+    e.adts = adts
+    e.nb = _SWB_LONG_AT[index + 1] - _SWB_LONG_AT[index] - 1
+    e.win = _f64s(1024)
+    _sine_window(e.win, 1024)
+    e.prev = _f64s(2 * 1024)
+    e.work = _f64s(2048)
+    e.fold = _f64s(1024)
+    e.spec = _f64s(2 * 1024)
+    e.q = _ints(2 * 1024)
+    e.cb = _ints(2 * 64)
+    e.maxsfb = _ints(2)
+    e.dct = _new_dct(1024)
+    e.w.buf = compress.NewByteBuf()
+    e.out = compress.NewByteBuf()
+    e.ready = true
+    ret e
+end
+
+func _enc_frame(e &: _EncState, pcm: f32*, off: int, count: int): bool:
+    repeat e.channels in ch:
+        _transform(e, ch, pcm, off, count)
+    end
+    mut avg := 0
+    if e.bitrate > 0:
+        avg = ((e.bitrate as i64) * (1024 as i64) / (e.rate as i64)) as int
+    else:
+        avg = 6000 * e.channels
+    end
+    limit := math.MinI(_FRAME_LIMIT * e.channels - 64, avg + e.bank / 2)
+    mut peak := 0.0
+    repeat e.channels * 1024 in i:
+        peak = math.Max(peak, math.Abs(e.spec[i]))
+    end
+    mut lo := 0
+    if peak > 1.0:
+        lo = math.MaxI(0, (100.0 + 4.0 * math.Log2(peak / 164000.0)) as int + 1)
+    end
+    mut hi := 255
+    lo = math.MinI(lo, hi)
+    until lo < hi:
+        mid := (lo + hi) / 2
+        if _frame_bits(e, mid) <= limit:
+            hi = mid
+        else:
+            lo = mid + 1
+        end
+    end
+    _frame_bits(e, lo)
+    _write_frame(e, lo)
+    e.sf = lo
+    used := e.w.buf.len * 8
+    e.bank += avg - used
+    e.bank = math.MinI(e.bank, 3000 * e.channels)
+    e.bank = math.MaxI(e.bank, -avg)
+    compress.BufReset(e.out)
+    if e.adts:
+        size := e.w.buf.len + 7
+        compress.BufPush(e.out, 255)
+        compress.BufPush(e.out, 241)
+        compress.BufPush(e.out, 64 | (e.rate_index << 2) | (e.channels >> 2))
+        compress.BufPush(e.out, ((e.channels & 3) << 6) | (size >> 11))
+        compress.BufPush(e.out, (size >> 3) & 255)
+        compress.BufPush(e.out, ((size & 7) << 5) | 31)
+        compress.BufPush(e.out, 252)
+    end
+    compress.BufPushBytes(e.out, e.w.buf.data, e.w.buf.len)
+    ret true
+end

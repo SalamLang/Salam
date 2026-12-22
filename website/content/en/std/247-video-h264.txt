@@ -1,23 +1,34 @@
 pkg.en = video/h264
 pkg.name = video.h264
 pkg.group = Graphics and games
-pkg.summary = Encoding H.264 (Constrained Baseline) video, written in Salam.
-pkg.title = The video.h264 package in Salam | H.264 video encoder
-pkg.description = The video.h264 package in Salam: turn NV12 camera pictures into H.264 Constrained Baseline frames that players and the video.mp4 writer accept, with a fixed quantizer or a bitrate.
+pkg.summary = Encoding and decoding H.264 (Constrained Baseline) video, written in Salam.
+pkg.title = The video.h264 package in Salam | H.264 video encoder and decoder
+pkg.description = The video.h264 package in Salam: turn NV12 camera pictures into H.264 Constrained Baseline frames that players and the video.mp4 writer accept, with a fixed quantizer or a bitrate, and turn H.264 streams with I and P frames back into NV12 or I420 pictures.
 pkg.import = video.h264
 pkg.intro <<
-<p><code>video.h264</code> compresses pictures into H.264 (Constrained Baseline profile, CAVLC), written in Salam with no native library. It takes the same NV12 pictures as <a href="/std/video/vp8/">video.vp8</a> (a plane of brightness, then one plane of interleaved U and V, both with the same row stride), so one camera frame can feed either encoder. Every frame it makes is an IDR key frame (intra only, 16 by 16 prediction with DC, vertical, horizontal and plane modes). That makes every frame decodable alone, but the files are larger than with an encoder that predicts from earlier frames.</p>
+<p><code>video.h264</code> compresses pictures into H.264 (Constrained Baseline profile, CAVLC), written in Salam with no native library. It takes the same NV12 pictures as <a href="/std/video/vp8/">video.vp8</a> (a plane of brightness, then one plane of interleaved U and V, both with the same row stride), so one camera frame can feed either encoder. By default every frame is an IDR key frame (intra only, 16 by 16 prediction with DC, vertical, horizontal and plane modes), so each frame decodes alone. With <code>key_interval</code> above 1 the encoder makes a key frame, then P frames that predict from the frame before: each macroblock is skipped, coded as one 16 by 16 block with a whole-pixel motion vector found by a small search (up to 32 pixels), or coded as intra when that is cheaper. That is much smaller for video where little changes (about three times smaller on a moving test scene), and <code>ForceKey</code> starts a new key frame when a decoder must be able to join.</p>
 <p>A packet is Annex B: start codes, then the SPS and PPS parameter sets and one slice, so it can go straight to <a href="/std/video/mp4/">video.mp4</a> or into an RTP packetizer. The width and height must be even; sizes that are not a multiple of 16 are cropped in the stream, not stretched. Give a <code>bitrate</code> to let the encoder pick the quantizer for each frame, or leave it 0 for the fixed <code>quantizer</code> (10 is best, 51 is smallest).</p>
-<p>The loop filter is on by default, and a decoder applies it. Intra prediction does not use filtered pixels, so <code>Recon</code> returns the picture before filtering. With <code>deblock = false</code> a decoder's output is the same as <code>Recon</code>, byte for byte, which is how the encoder was checked against ffmpeg. Not done: P frames, Intra 4x4, CABAC and rate control across frames.</p>
+<p>The loop filter is on by default, and a decoder applies it. Intra prediction does not use filtered pixels, so <code>Recon</code> returns the picture before filtering. With <code>deblock = false</code> a decoder's output is the same as <code>Recon</code>, byte for byte, which is how the encoder was checked against ffmpeg, for key frames and for P frames. P frames need the encoder to know exactly what the decoder shows, and it has no loop filter of its own, so with <code>key_interval</code> above 1 the filter is always off in the stream and <code>deblock</code> is ignored. Not done: B frames, motion below one pixel, partitions smaller than 16 by 16, an in-encoder loop filter for P frames, Intra 4x4, CABAC and rate control across frames.</p>
+
+<p>The decoder reads Annex B streams (Constrained Baseline: I and P slices, CAVLC, any number of slices and reference pictures, long-term references and reordering) and gives the pictures in decoding order, as NV12 or as I420, cropped as the stream says. It was checked against ffmpeg: streams from x264 at several sizes, slice counts, reference counts, loop filter settings and quantizers, and streams made to use I_PCM and every reference marking command, all gave the same pixels as ffmpeg, frame by frame. Not done: B slices, CABAC, interlaced video, slice groups (FMO), weighted prediction, the 8 by 8 transform and anything above 8 bit 4:2:0. A stream that uses them is refused with a reason from <code>LastError</code>.</p>
 
 <h2 id="guide-encode">Encode a picture</h2>
 <p>One gradient picture, 32 by 32, at quantizer 26.</p>
 {{example.video-h264-Encode}}
+<h2 id="guide-keyinterval">Key frames and P frames</h2>
+<p>Ten frames with a key frame every four, and one more forced at the seventh.</p>
+{{example.video-h264-KeyInterval}}
 <h2 id="guide-file">Record frames into an MP4 file</h2>
 <p>Three frames at a target bitrate, written with <code>video.mp4</code>. <code>Recon</code> gives back the picture as a decoder sees it, to measure the error.</p>
 {{example.video-h264-File}}
+<h2 id="guide-decode">Decode a stream</h2>
+<p>Three pictures are encoded and put one after the other, then read back. <code>Decode</code> stops after each finished picture and moves <code>offset</code> past the bytes it used; call it again to go on. <code>Frame</code> copies the picture out. It stays valid until the next <code>Decode</code>.</p>
+{{example.video-h264-Decode}}
+<h2 id="guide-errors">Bad input</h2>
+<p>Bytes without a start code are skipped. A broken or unsupported stream makes <code>Decode</code> return false and sets <code>LastError</code>; the decoder keeps going with the next picture it can read.</p>
+{{example.video-h264-Errors}}
 >>
-doc.MaxSize = The largest width and height the encoder accepts.
+doc.MaxSize = The largest width and height the encoder accepts and the decoder reads.
 ex.MaxSize = -
 doc.MinQuantizer = The lowest quantizer, the best quality.
 ex.MinQuantizer = -
@@ -37,14 +48,16 @@ doc.EncoderSettings.quantizer = The quantizer, 10 to 51 (the starting one when <
 ex.EncoderSettings.quantizer = video-h264-Encode
 doc.EncoderSettings.deblock = False to switch the loop filter off, so that a decoder gives exactly <code>Recon</code>.
 ex.EncoderSettings.deblock = -
+doc.EncoderSettings.key_interval = 0 or 1 makes every frame a key frame. A larger number makes a key frame every that many frames and P frames between them, up to 65535. With P frames the loop filter is off whatever <code>deblock</code> says.
+ex.EncoderSettings.key_interval = video-h264-KeyInterval
 doc.Packet = One encoded frame.
 ex.Packet = video-h264-Encode
 doc.Packet.data = The bytes of the frame in Annex B form. They stay valid until the next <code>Encode</code> or <code>Free</code>.
 ex.Packet.data = video-h264-Encode
 doc.Packet.size = The number of bytes at <code>data</code>.
 ex.Packet.size = video-h264-Encode
-doc.Packet.key = Always true: every frame is an IDR key frame.
-ex.Packet.key = video-h264-Encode
+doc.Packet.key = True for an IDR key frame, false for a P frame.
+ex.Packet.key = video-h264-KeyInterval
 doc.Packet.quantizer = The quantizer the frame was written with.
 ex.Packet.quantizer = -
 doc.Encoder = An H.264 encoder for one size of picture.
@@ -57,6 +70,10 @@ doc.Encoder.Encode = Encodes one NV12 picture whose rows are <code>stride</code>
 ex.Encoder.Encode = video-h264-Encode
 doc.Encoder.SetBitrate = Changes the target bitrate while encoding, with the frame rate used to share it out. 0 goes back to the fixed quantizer. False for a negative bitrate or a frame rate outside 1 to 240.
 ex.Encoder.SetBitrate = -
+doc.Encoder.ForceKey = Makes the next frame a key frame, and the key interval counts again from it.
+ex.Encoder.ForceKey = video-h264-KeyInterval
+doc.Encoder.SetKeyInterval = Changes the key interval while encoding (see <code>key_interval</code>). False when it is below 0 or above 65535.
+ex.Encoder.SetKeyInterval = video-h264-KeyInterval
 doc.Encoder.SetQuantizer = Sets the quantizer for the next frames, 10 to 51. False when it is outside that range.
 ex.Encoder.SetQuantizer = -
 doc.Encoder.Recon = Copies the last picture as the encoder rebuilt it, before the loop filter, into <code>pixels</code> in the same NV12 layout. False when there is nothing to copy.
@@ -65,3 +82,29 @@ doc.Encoder.Free = Frees the memory of the encoder. Calling it again does nothin
 ex.Encoder.Free = video-h264-Encode
 doc.NewEncoder = Makes an encoder. It is not ready when the width or height is odd, zero or too large, or the quantizer, bitrate or frame rate is out of range.
 ex.NewEncoder = video-h264-Encode
+doc.nv12 = The picture layout of the encoder: a brightness plane, then one plane of interleaved U and V. Pass it to <code>Frame</code>.
+ex.nv12 = video-h264-Decode
+doc.i420 = The picture layout most tools use: a brightness plane, then a U plane and a V plane, each with half the stride. Pass it to <code>Frame</code>.
+ex.i420 = -
+doc.Decoder = An H.264 decoder. It keeps the reference pictures between calls.
+ex.Decoder = video-h264-Decode
+doc.Decoder.state = The internal state of the decoder.
+ex.Decoder.state = -
+doc.Decoder.Ready = False when the decoder could not get its memory or after <code>Free</code>.
+ex.Decoder.Ready = video-h264-Errors
+doc.Decoder.Decode = Reads Annex B bytes from <code>offset</code> in the <code>size</code> bytes at <code>data</code> until one picture is finished. True when a picture was made, with <code>offset</code> moved past the last byte used; false when the bytes ran out, with <code>offset</code> at the end. Parameter sets and other units on the way are read too. A picture cut short is dropped.
+ex.Decoder.Decode = video-h264-Decode
+doc.Decoder.Frame = Copies the last decoded picture, cropped, into <code>pixels</code>: <code>stride</code> is the distance between rows (at least the width) and <code>format</code> is <code>NV12</code> or <code>I420</code>. False when the last <code>Decode</code> made no picture, the stride is too small or the format is unknown.
+ex.Decoder.Frame = video-h264-Decode
+doc.Decoder.Width = The width in pixels of the last picture, or 0 when the last <code>Decode</code> made none.
+ex.Decoder.Width = video-h264-Decode
+doc.Decoder.Height = The height in pixels of the last picture, or 0 when the last <code>Decode</code> made none.
+ex.Decoder.Height = video-h264-Decode
+doc.Decoder.Key = True when the last picture was an IDR key frame.
+ex.Decoder.Key = video-h264-Decode
+doc.Decoder.LastError = Why the last <code>Decode</code> dropped something, or an empty string when it did not.
+ex.Decoder.LastError = video-h264-Errors
+doc.Decoder.Free = Frees the memory of the decoder. Calling it again does nothing.
+ex.Decoder.Free = video-h264-Decode
+doc.NewDecoder = Makes a decoder. Sizes come from the stream, up to <code>MaxSize</code> in each direction.
+ex.NewDecoder = video-h264-Decode

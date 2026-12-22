@@ -53,6 +53,7 @@ if SALAM_OS_WINDOWS:
         func freeaddrinfo(res: void*)
         func gethostbyname(name: str): void*
         func WSAPoll(fds: void*, nfds: u32, timeout: int): int
+        func SetHandleInformation(h: void*, mask: u32, flags: u32): int
     end
 else:
     extern:
@@ -75,6 +76,12 @@ else:
         func freeaddrinfo(res: void*)
         func gethostbyname(name: str): void*
         func poll(fds: void*, nfds: usize, timeout: int): int
+    end
+end
+
+if SALAM_OS_LINUX and not SALAM_OS_ANDROID:
+    extern:
+        func accept4(s: int, addr: void*, addrlen: void*, flags: int): int
     end
 end
 
@@ -173,6 +180,44 @@ func _fd_of(s: usize): i64:
     ret s as i64
 end
 
+if SALAM_OS_WINDOWS:
+    func _socket(fam: int, socktype: int, proto: int): usize:
+        s := socket(fam, socktype, proto)
+        _done := SetHandleInformation(s as void*, 1 as u32, 0 as u32)
+        ret s
+    end
+
+    func _accept(server: usize): usize:
+        s := accept(server, null, null)
+        _done := SetHandleInformation(s as void*, 1 as u32, 0 as u32)
+        ret s
+    end
+else SALAM_OS_LINUX and not SALAM_OS_ANDROID:
+    func _socket(fam: int, socktype: int, proto: int): int:
+        ret socket(fam, socktype | 524288, proto)
+    end
+
+    func _accept(server: int): int:
+        ret accept4(server, null, null, 524288)
+    end
+else:
+    func _socket(fam: int, socktype: int, proto: int): int:
+        s := socket(fam, socktype, proto)
+        if s != -1:
+            _done := fcntl(s, 2, 1)
+        end
+        ret s
+    end
+
+    func _accept(server: int): int:
+        s := accept(server, null, null)
+        if s != -1:
+            _done := fcntl(s, 2, 1)
+        end
+        ret s
+    end
+end
+
 func _hostent_addr4(he: void*): int:
     pw := size(void*) as i64
     mut lo := 2 * pw + 8
@@ -218,7 +263,7 @@ func _ai_next(ai: void*): void*: ret _ai_ptr(ai, 3) end
 
 func _try_connect(sa: void*, alen: int, fam: int, socktype: int): Socket:
     if SALAM_OS_WINDOWS:
-        s := _fd_of(socket(fam, socktype, 0))
+        s := _fd_of(_socket(fam, socktype, 0))
         if s == (-1 as i64):
             ret Socket { fd = -1, family = fam }
         end
@@ -228,7 +273,7 @@ func _try_connect(sa: void*, alen: int, fam: int, socktype: int): Socket:
         end
         ret Socket { fd = s, family = fam }
     else:
-        s := socket(fam, socktype, 0)
+        s := _socket(fam, socktype, 0)
         if s == -1:
             ret Socket { fd = -1, family = fam }
         end
@@ -714,9 +759,9 @@ end
 
 func _s_open(fam: int, socktype: int): i64:
     if SALAM_OS_WINDOWS:
-        ret _fd_of(socket(fam, socktype, 0))
+        ret _fd_of(_socket(fam, socktype, 0))
     else:
-        ret socket(fam, socktype, 0)
+        ret _socket(fam, socktype, 0)
     end
 end
 
@@ -938,7 +983,7 @@ if SALAM_OS_LINUX:
                 k := order.Get(next)
                 next++
                 next_at = now + 250
-                fd := socket(fams.Get(k), SOCK_STREAM, 0)
+                fd := _socket(fams.Get(k), SOCK_STREAM, 0)
                 if fd >= 0:
                     SetNonBlocking(Socket { fd = fd as i64, family = fams.Get(k) }, true)
                     if connect(fd, addrs.Get(k) as void*, lens.Get(k)) == 0:
@@ -1015,10 +1060,10 @@ pub func Open(family: int, socktype: int): Socket:
         _net_init()
     end
     if SALAM_OS_WINDOWS:
-        s := _fd_of(socket(family, socktype, 0))
+        s := _fd_of(_socket(family, socktype, 0))
         ret Socket { fd = s, family = family }
     else:
-        s := socket(family, socktype, 0)
+        s := _socket(family, socktype, 0)
         _no_sigpipe(s as i64)
         ret Socket { fd = s as i64, family = family }
     end
@@ -1209,11 +1254,11 @@ end
 @fa "پذیرش"
 pub func Accept(server: Socket): Socket:
     if SALAM_OS_WINDOWS:
-        c := _fd_of(accept(_sk(server.fd), null, null))
+        c := _fd_of(_accept(_sk(server.fd)))
         if c == (-1 as i64): ret Socket { fd = -1, family = server.family } end
         ret Socket { fd = c, family = server.family }
     else:
-        c := accept(server.fd as int, null, null)
+        c := _accept(server.fd as int)
         if c == -1: ret Socket { fd = -1, family = server.family } end
         _no_sigpipe(c as i64)
         ret Socket { fd = c as i64, family = server.family }

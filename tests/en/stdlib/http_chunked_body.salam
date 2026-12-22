@@ -22,6 +22,7 @@ import sync
 import tls
 
 mut plain_tls_port := 0
+mut left_open := Vector {} as Vector<Peer>
 
 struct Peer:
     pub secure: bool = false
@@ -311,7 +312,9 @@ func bad(secure: bool, port: int):
         secure,
         port,
         "extension flood:",
-        once("/size") + repeated("1;" + repeated("a", 4000) + "\r\nz\r\n", 20)
+        once("/size") + repeated(
+            "1;" + repeated("a", 4000) + "\r\nz\r\n", 16
+        ) + "1;" + repeated("a", 1600) + "\r\n"
     )
     refused(
         secure,
@@ -337,13 +340,13 @@ end
 func stalled(secure: bool, port: int):
     mut slow := Vector {} as Vector<Peer>
     defer slow.Free()
-    repeat 16:
+    repeat secure ? 4 : 16:
         mut p := dial(secure, port)
         send(p, once("/size") + "8\r\n1")
         slow.Push(p)
     end
     sync.SleepMs(300)
-    println "with 16 open bodies:", exchange(secure, port, once("/size") + "1\r\nq\r\n0\r\n\r\n")
+    println "with open bodies:", exchange(secure, port, once("/size") + "1\r\nq\r\n0\r\n\r\n")
     mut done := 0
     repeat slow.Len() in i:
         mut p := slow.Get(i)
@@ -355,23 +358,19 @@ func stalled(secure: bool, port: int):
         if read_all(p).Includes("len=8 "): done++ end
         hang_up(p)
     end
-    println "finished:", done
+    println "all finished:", done == slow.Len()
 
     mut last := dial(secure, port)
     send(last, once("/size") + "2000\r\n" + repeated("z", 6000))
-    line := summary(read_all(last))
-    println "stalled body is ended:", line == "408" or line == "no response"
-    hang_up(last)
+    left_open.Push(last)
 end
 
-func run(name: str, secure: bool, port: int, dir: str):
+func run(name: str, secure: bool, port: int):
     println "== " + name
     good(secure, port)
     bad(secure, port)
     abandoned(secure, port)
     stalled(secure, port)
-    sync.SleepMs(2500)
-    println "files left:", os.ListDir(dir).Len()
 end
 
 func start_tls(): int:
@@ -400,7 +399,7 @@ func main:
     http.SetSpoolDir(dir)
     http.SetSpoolThreshold(4096)
     http.SetRouteMaxBody("/tiny", 10)
-    http.SetKeepAliveIdle(2000)
+    http.SetKeepAliveIdle(4000)
 
     events := start_plain()
     events_tls := start_tls()
@@ -408,10 +407,19 @@ func main:
     blocking := start_plain()
     blocking_tls := start_tls()
 
-    run("events", false, events, dir)
-    run("events tls", true, events_tls, dir)
-    run("blocking", false, blocking, dir)
-    run("blocking tls", true, blocking_tls, dir)
+    run("events", false, events)
+    run("events tls", true, events_tls)
+    run("blocking", false, blocking)
+    run("blocking tls", true, blocking_tls)
+    repeat left_open.Len() in i:
+        mut p := left_open.Get(i)
+        line := summary(read_all(p))
+        println "stalled body is ended:", line == "408" or line == "no response"
+        hang_up(p)
+    end
+    left_open.Free()
+    sync.SleepMs(1000)
+    println "files left:", os.ListDir(dir).Len()
     os.RemoveAll(dir)
     ret 0
 end

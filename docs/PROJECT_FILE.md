@@ -303,7 +303,7 @@ A path is a file or a folder (ends in `/`) relative to the folder of `salam.toml
 
 An `include` of a file that is off is an error that names the features to turn on.
 
-Not done yet: a migration that is added later than a higher numbered one is not treated as late, and `salam migrate down` does not know which migration was applied last (issue #5876, RFC 0001).
+A migration added later than a higher numbered one is still applied, and `salam migrate down` undoes migrations in the order they were applied, which the `seq` column of the migration table records (issue #6471, RFC 0001).
 
 ### Optional dependencies
 

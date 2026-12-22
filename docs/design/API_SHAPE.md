@@ -1880,8 +1880,9 @@ api.CallRpcWith(method: str, params: str, lang: str, headers: Vector<str>): api.
     address is passed to it in the environment (`SALAM_MIGRATE_TARGET`), never
     written into the program, and a password in it is shown as `***`. sqlite
     needs `libsqlite3` where it is built, as any program using `db.sqlite`.
-  - A step numbered below the last applied one is reported as skipped, as
-    `db.MigrateUp` skips it. A down without its `.down.sql` file is refused.
+  - A step numbered below the last applied one is applied like any other.
+    A down undoes the step applied last (`db.LastApplied`), not the highest
+    number. A down without its `.down.sql` file is refused.
   - MySQL and MariaDB commit each `CREATE`, `ALTER` and `DROP` at once. Before
     a step the program marks it in `schema_migrations_started` and removes the
     mark when the step ends. When a later statement fails after an earlier one

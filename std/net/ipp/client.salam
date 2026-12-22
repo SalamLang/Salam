@@ -1,0 +1,239 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed by Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+package ipp
+
+import mem
+import str
+import compress
+import net.http
+
+@en "Client"
+@fa "کارخواه"
+pub struct Client:
+    @en "uri"
+    @fa "نشانی"
+    pub uri: str = ""
+    @en "user"
+    @fa "کاربر"
+    pub user: str = ""
+    @en "headers"
+    @fa "سرصفحه ها"
+    pub headers: str = ""
+    @en "idle_ms"
+    @fa "مهلت بیکاری"
+    pub idle_ms: int = 60000
+    @en "timeout_ms"
+    @fa "مهلت کل"
+    pub timeout_ms: int = 0
+    sent: int = 0
+
+    func _finish(message &: Message, data: void*, length: int): Message throw:
+        defer Free(message)
+        ret try this.Send(message, data, length)
+    end
+
+    @en "Prepare"
+    @fa "آماده سازی"
+    pub func Prepare(op: Operation, job_id: int = 0): Message:
+        this.sent++
+        mut m := Request(op, this.sent)
+        m.Add("printer-uri", Uri(this.uri))
+        if job_id > 0:
+            m.Add("job-id", Integer(job_id))
+        end
+        if this.user.Len() > 0:
+            m.Add("requesting-user-name", Name(this.user))
+        end
+        ret m
+    end
+
+    @en "Send"
+    @fa "فرستادن"
+    pub func Send(message: Message, data: void* = null, length: int = 0): Message throw:
+        target := try _http_url(this.uri)
+        defer mem.Free(target as void*)
+        mut body := try Encode(message)
+        defer compress.BufFree(body)
+        if length > 0:
+            compress.BufPushBytes(body, data, length)
+        end
+        mut web := http.NewClient()
+        defer web.Free()
+        web.options.body_len = body.len
+        web.options.idle_ms = this.idle_ms
+        web.options.timeout_ms = this.timeout_ms
+        block := "Content-Type: application/ipp\r\n" + this.headers
+        defer mem.Free(block as void*)
+        mut res := web.RequestBytes("POST", target, block, body.data as str)
+        defer _drop_response(res)
+        if res.err.Len() > 0:
+            throw _fail(ErrorKind.Io, str.Clone(res.err)).OwnMessage()
+        end
+        if res.status == 401 or res.status == 403:
+            throw _fail(ErrorKind.PermissionDenied, "the printer refused access")
+        end
+        if res.status != 200:
+            throw _fail(ErrorKind.Io, "HTTP status " + res.status).OwnMessage()
+        end
+        ret try Decode(res.body.data, res.body.len)
+    end
+
+    @en "Attributes"
+    @fa "ویژگی های چاپگر"
+    pub func Attributes(requested: str = ""): Message throw:
+        mut m := this.Prepare(Operation.GetPrinterAttributes)
+        _add_keywords(m, "requested-attributes", requested)
+        ret try this._finish(m, null, 0)
+    end
+
+    @en "Validate"
+    @fa "بررسی"
+    pub func Validate(format: str = "", name: str = ""): Message throw:
+        mut m := this.Prepare(Operation.ValidateJob)
+        _add_document(m, format, name)
+        ret try this._finish(m, null, 0)
+    end
+
+    @en "Print"
+    @fa "چاپیدن"
+    pub func Print(
+        data: void*, length: int, format: str = "application/octet-stream", name: str = ""
+    ): Message throw:
+        mut m := this.Prepare(Operation.PrintJob)
+        _add_document(m, format, name)
+        ret try this._finish(m, data, length)
+    end
+
+    @en "Jobs"
+    @fa "کارها"
+    pub func Jobs(
+        which: str = "not-completed",
+        requested: str = "job-id,job-name,job-state,job-originating-user-name"
+    ): Message throw:
+        mut m := this.Prepare(Operation.GetJobs)
+        if which.Len() > 0:
+            m.Add("which-jobs", Keyword(which))
+        end
+        _add_keywords(m, "requested-attributes", requested)
+        ret try this._finish(m, null, 0)
+    end
+
+    @en "Job"
+    @fa "کار"
+    pub func Job(id: int, requested: str = ""): Message throw:
+        mut m := this.Prepare(Operation.GetJobAttributes, id)
+        _add_keywords(m, "requested-attributes", requested)
+        ret try this._finish(m, null, 0)
+    end
+
+    @en "Cancel"
+    @fa "لغو"
+    pub func Cancel(id: int): Message throw:
+        mut m := this.Prepare(Operation.CancelJob, id)
+        ret try this._finish(m, null, 0)
+    end
+end
+
+func _fail(kind: ErrorKind, why: str): Error:
+    ret Error.New(kind, why).Wrap("ipp")
+end
+
+func _http_url(uri: str): str throw:
+    mut scheme := "http://"
+    mut at := 0
+    mut add_port := false
+    if str.StartsWith(uri, "ipp://"):
+        at = 6
+        add_port = true
+    else str.StartsWith(uri, "ipps://"):
+        scheme = "https://"
+        at = 7
+        add_port = true
+    else str.StartsWith(uri, "http://"):
+        at = 7
+    else str.StartsWith(uri, "https://"):
+        scheme = "https://"
+        at = 8
+    else:
+        throw _fail(ErrorKind.InvalidArgument, "the address must start with ipp:// or ipps://")
+    end
+    mut stop := str.IndexFrom(uri, "/", at)
+    if stop < 0:
+        stop = uri.Len()
+    end
+    if stop == at:
+        throw _fail(ErrorKind.InvalidArgument, "the address has no host")
+    end
+    mut colon := false
+    mut i := stop - 1
+    until i >= at:
+        c := uri[i]
+        if c == ':':
+            colon = true
+            break
+        end
+        if c == ']' or c == '@':
+            break
+        end
+        i--
+    end
+    mut b := str.NewBuilder()
+    defer str.BufFree(b)
+    str.BufAppend(b, scheme)
+    authority := uri.Substr(at, stop - at)
+    str.BufAppend(b, authority)
+    mem.Free(authority as void*)
+    if add_port and not colon:
+        str.BufAppend(b, ":631")
+    end
+    if stop == uri.Len():
+        str.BufAppend(b, "/")
+    else:
+        path := uri.Substr(stop, uri.Len() - stop)
+        str.BufAppend(b, path)
+        mem.Free(path as void*)
+    end
+    ret str.BufStr(b)
+end
+
+func _add_keywords(message &: Message, name: str, list: str):
+    if list.Len() == 0:
+        ret
+    end
+    parts := str.Split(list, ",")
+    each part in parts:
+        message.Add(name, Keyword(part))
+    end
+    each part in parts:
+        mem.Free(part as void*)
+    end
+    parts.Free()
+end
+
+func _add_document(message &: Message, format: str, name: str):
+    if name.Len() > 0:
+        message.Add("job-name", Name(name))
+    end
+    if format.Len() > 0:
+        message.Add("document-format", MimeType(format))
+    end
+end
+
+func _drop_response(res &: http.BytesResponse):
+    if res.head.Len() > 0:
+        mem.Free(res.head as void*)
+    end
+    compress.BufFree(res.body)
+    http.FreeResponseText(res)
+end

@@ -1,5 +1,7 @@
 package numfmt
 
+import mem
+
 const BN_CAP := 264
 const BN_BYTES := 1064
 
@@ -25,9 +27,6 @@ const SCRATCH_BYTES := 8704
 const TWO52 := 0x10000000000000
 const TWO53 := 0x20000000000000
 
-mut _scratch := 0 as u64
-mut _ready := false
-
 func _bn_len(b: u32*): int:
     ret b[0] as int
 end
@@ -44,32 +43,35 @@ func _bn_put(b: u32*, i: int, v: u32):
     b[1 + i] = v
 end
 
-func _reg(i: int): u32*:
-    r := (_scratch + ((i * BN_BYTES) as u64)) as u32*
+func _scratch_new(): u64:
+    ret mem.MustAllocate(SCRATCH_BYTES as u64) as u64
+end
+
+func _scratch_free(sc: u64):
+    mem.Free(sc as void*)
+end
+
+func _reg(sc: u64, i: int): u32*:
+    r := (sc + ((i * BN_BYTES) as u64)) as u32*
     r[0] = 0 as u32
     ret r
 end
 
-func _digit_buf(): u8*:
-    ret (_scratch + (OFF_DIGITS as u64)) as u8*
+func _digit_buf(sc: u64): u8*:
+    ret (sc + (OFF_DIGITS as u64)) as u8*
 end
 
-func _pun_bits(v: f64): u64:
-    fp := (_scratch + (OFF_PUN as u64)) as f64*
+func _pun_bits(sc: u64, v: f64): u64:
+    fp := (sc + (OFF_PUN as u64)) as f64*
     fp[0] = v
-    up := (_scratch + (OFF_PUN as u64)) as u64*
+    up := (sc + (OFF_PUN as u64)) as u64*
     ret up[0]
 end
 
-func _flag_inexact(v: bool):
-    up := (_scratch + ((OFF_PUN + 8) as u64)) as u64*
-    up[0] = v ? (1 as u64) : (0 as u64)
-end
-
-func _pun_f64(bits: u64): f64:
-    up := (_scratch + (OFF_PUN as u64)) as u64*
+func _pun_f64(sc: u64, bits: u64): f64:
+    up := (sc + (OFF_PUN as u64)) as u64*
     up[0] = bits
-    fp := (_scratch + (OFF_PUN as u64)) as f64*
+    fp := (sc + (OFF_PUN as u64)) as f64*
     ret fp[0]
 end
 
@@ -709,7 +711,8 @@ func _decimal_to_bits(
     q: u32*,
     t: u32*,
     p0: u32*,
-    q0: u32*
+    q0: u32*,
+    inexact: u64*
 ): u64:
     if _bn_is_zero(d):
         ret _encode(neg, 0 as u64, 0)
@@ -771,7 +774,7 @@ func _decimal_to_bits(
         end
         quo = _bn_div(p, q, t)
         sticky = trunc or not _bn_is_zero(p)
-        _flag_inexact(sticky or (quo & (1 as u64)) != (0 as u64))
+        inexact[0] = (sticky or (quo & (1 as u64)) != (0 as u64)) ? (1 as u64) : (0 as u64)
         m = _round_quotient(quo, 1, sticky)
         fe = SUBNORMAL_EXP
         if m >= (TWO52 as u64):
@@ -809,7 +812,7 @@ inline func _byte(s: i8*, i: int): int:
     ret _ub(s, i)
 end
 
-func _strtod_core(sp: i8*, out: i64*): u64:
+func _strtod_core(sc: u64, sp: i8*, out: i64*, inexact: u64*): u64:
     mut i := 0
     mut c := _byte(sp, i)
     until c == 32 or (c >= 9 and c <= 13):
@@ -853,7 +856,7 @@ func _strtod_core(sp: i8*, out: i64*): u64:
         end
     end
 
-    d := _reg(0)
+    d := _reg(sc, 0)
     _bn_zero(d)
 
     mut nd := 0
@@ -946,16 +949,25 @@ func _strtod_core(sp: i8*, out: i64*): u64:
         ret _encode(neg, 0 as u64, 0)
     end
 
-    bits := _decimal_to_bits(neg, d, nd, dexp, trunc, _reg(1), _reg(2), _reg(3), _reg(4), _reg(5))
+    bits := _decimal_to_bits(
+        neg,
+        d,
+        nd,
+        dexp,
+        trunc,
+        _reg(sc, 1),
+        _reg(sc, 2),
+        _reg(sc, 3),
+        _reg(sc, 4),
+        _reg(sc, 5),
+        inexact
+    )
     ret bits
 end
 
-func _dtoa_into(bits: u64, prec: int, kind: int, out: u8*, cap: int): int:
-    if not _dtoa_ready():
-        ret -1
-    end
-    outv := (_scratch + (OFF_PUN as u64)) as i64*
-    n := _format(bits, prec, kind, out, cap, _digit_buf(), outv, _reg(6))
+func _format_in(sc: u64, bits: u64, prec: int, kind: int, out: u8*, cap: int): int:
+    outv := (sc + (OFF_PUN as u64)) as i64*
+    n := _format(bits, prec, kind, out, cap, _digit_buf(sc), outv, _reg(sc, 6))
     if cap > 0 and n >= 0:
         if n < cap:
             out[n] = 0 as u8
@@ -966,84 +978,84 @@ func _dtoa_into(bits: u64, prec: int, kind: int, out: u8*, cap: int): int:
     ret n
 end
 
-func _dtoa_ready(): bool:
-    if _scratch == (0 as u64):
-        b := malloc(SCRATCH_BYTES as u64)
-        if b == null:
-            ret false
-        end
-        _scratch = b as u64
-    end
-    ret true
-end
-
-func _dtoa_shortest(v: f64, out: void*, cap: int): int:
-    if not _dtoa_ready():
-        ret -1
-    end
-    bits := _pun_bits(v)
-    mut prec := ((bits >> (52 as u64)) & (0x7FF as u64)) == (0 as u64) ? 1 : 15
-    until prec < 17:
-        n := _dtoa_into(bits, prec, 103, out as u8*, cap)
-        if n > 0 and n < cap:
-            if _pun_bits(_dtoa_parse(out as str, null)) == bits:
-                ret n
-            end
-        end
-        prec++
-    end
-    ret _dtoa_into(bits, 17, 103, out as u8*, cap)
-end
-
-func _dtoa_shortest32(v: f32, out: void*, cap: int): int:
-    if not _dtoa_ready():
-        ret -1
-    end
-    wide := v as f64
-    bits := _pun_bits(wide)
-    mut prec := 1
-    until prec < 9:
-        n := _dtoa_into(bits, prec, 103, out as u8*, cap)
-        if n > 0 and n < cap:
-            back := _dtoa_parse(out as str, null) as f32
-            if back == v:
-                ret n
-            end
-        end
-        prec++
-    end
-    ret _dtoa_into(bits, 9, 103, out as u8*, cap)
-end
-
-func _dtoa_parse(s: str, endp: void*): f64:
-    if not _dtoa_ready() or (s as void*) as u64 == (0 as u64):
+func _parse_in(sc: u64, s: str, endp: void*, inexact: u64*): f64:
+    inexact[0] = 1 as u64
+    if (s as void*) as u64 == (0 as u64):
         ret 0.0
     end
-    outv := (_scratch + (OFF_PUN as u64)) as i64*
+    outv := (sc + (OFF_PUN as u64)) as i64*
     outv[0] = 0 as i64
-    _flag_inexact(true)
-    bits := _strtod_core(_bp(s), outv)
+    bits := _strtod_core(sc, _bp(s), outv, inexact)
     if (endp as u64) != (0 as u64):
         e := (endp as u64) as u64*
         e[0] = ((s as void*) as u64) + (outv[0] as u64)
     end
-    ret _pun_f64(bits)
+    ret _pun_f64(sc, bits)
+end
+
+func _dtoa_shortest(v: f64, out: void*, cap: int): int:
+    sc := _scratch_new()
+    flag := (sc + ((OFF_PUN + 8) as u64)) as u64*
+    bits := _pun_bits(sc, v)
+    mut prec := ((bits >> (52 as u64)) & (0x7FF as u64)) == (0 as u64) ? 1 : 15
+    mut n := -1
+    mut done := false
+    until not done and prec < 17:
+        n = _format_in(sc, bits, prec, 103, out as u8*, cap)
+        if n > 0 and n < cap:
+            back := _parse_in(sc, out as str, null, flag)
+            done = _pun_bits(sc, back) == bits
+        end
+        prec++
+    end
+    if not done:
+        n = _format_in(sc, bits, 17, 103, out as u8*, cap)
+    end
+    _scratch_free(sc)
+    ret n
+end
+
+func _dtoa_shortest32(v: f32, out: void*, cap: int): int:
+    sc := _scratch_new()
+    flag := (sc + ((OFF_PUN + 8) as u64)) as u64*
+    bits := _pun_bits(sc, v as f64)
+    mut prec := 1
+    mut n := -1
+    mut done := false
+    until not done and prec < 9:
+        n = _format_in(sc, bits, prec, 103, out as u8*, cap)
+        if n > 0 and n < cap:
+            back := _parse_in(sc, out as str, null, flag) as f32
+            done = back == v
+        end
+        prec++
+    end
+    if not done:
+        n = _format_in(sc, bits, 9, 103, out as u8*, cap)
+    end
+    _scratch_free(sc)
+    ret n
+end
+
+func _dtoa_parse(s: str, endp: void*): f64:
+    sc := _scratch_new()
+    v := _parse_in(sc, s, endp, (sc + ((OFF_PUN + 8) as u64)) as u64*)
+    _scratch_free(sc)
+    ret v
 end
 
 export:
-    func salam_strtod(s: str, endp: void*): f64:
-        ret _dtoa_parse(s, endp)
-    end
-
-    func salam_strtod_inexact(): int:
-        if _scratch == (0 as u64):
-            ret 1
-        end
-        up := (_scratch + ((OFF_PUN + 8) as u64)) as u64*
-        ret up[0] as int
+    func salam_strtod(s: str, endp: void*, inexact: void*): f64:
+        sc := _scratch_new()
+        v := _parse_in(sc, s, endp, (inexact as u64) as u64*)
+        _scratch_free(sc)
+        ret v
     end
 
     func salam_dtoa_fmt(bits: u64, prec: int, kind: int, out: u8*, cap: int): int:
-        ret _dtoa_into(bits, prec, kind, out, cap)
+        sc := _scratch_new()
+        n := _format_in(sc, bits, prec, kind, out, cap)
+        _scratch_free(sc)
+        ret n
     end
 end

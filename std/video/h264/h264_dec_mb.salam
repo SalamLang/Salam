@@ -1,0 +1,350 @@
+/*
+ * Salam Programming Language (2018-2026)
+ *
+ *   +-------------------+
+ *   |     S A L A M     |
+ *   +-------------------+
+ *
+ * Designed byy Seyyed Ali Mohammadiyeh and the Salam Team
+ *
+ * Repository: https://github.com/SalamLang/Salam
+ *
+ */
+
+
+package h264
+
+const _D_CBP_INTRA := [
+    47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26,
+    28, 35, 37, 42, 44, 1, 2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41
+]
+
+const _D_CBP_INTER := [
+    0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44,
+    33, 34, 36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41
+]
+
+func _d_mb_begin(d &: _D264, addr: int):
+    d.addr = addr
+    d.mbx = addr % d.mbw
+    d.mby = addr / d.mbw
+    d.mbs[addr] = d.sid
+    w4 := d.mbw * 4
+    gx0 := d.mbx * 4
+    gy0 := d.mby * 4
+    repeat 4 in j:
+        repeat 4 in i:
+            d.nz[(gy0 + j) * w4 + gx0 + i] = 0
+            d.ipm[(gy0 + j) * w4 + gx0 + i] = 2
+        end
+    end
+    w2 := d.mbw * 2
+    size := w2 * d.mbh * 2
+    repeat 2 in comp:
+        repeat 2 in j:
+            repeat 2 in i:
+                d.nzc[comp * size + (d.mby * 2 + j) * w2 + d.mbx * 2 + i] = 0
+            end
+        end
+    end
+    d.aL = d.mbx > 0 and d.mbs[addr - 1] == d.sid
+    d.aT = d.mby > 0 and d.mbs[addr - d.mbw] == d.sid
+    d.aTL = d.mbx > 0 and d.mby > 0 and d.mbs[addr - d.mbw - 1] == d.sid
+    d.aTR = d.mby > 0 and d.mbx < d.mbw - 1 and d.mbs[addr - d.mbw + 1] == d.sid
+    d.iL = d.aL and (not d.constr or d.mbi[addr - 1] == 1)
+    d.iT = d.aT and (not d.constr or d.mbi[addr - d.mbw] == 1)
+    d.iTL = d.aTL and (not d.constr or d.mbi[addr - d.mbw - 1] == 1)
+    d.iTR = d.aTR and (not d.constr or d.mbi[addr - d.mbw + 1] == 1)
+end
+
+func _d_mb_end(d &: _D264, intra: bool, qpd: int):
+    a := d.addr
+    d.mbi[a] = intra ? 1 : 0
+    d.mbq[a] = qpd
+    d.mbd[a] = d.dbidc
+    d.mba[a] = d.dba
+    d.mbb[a] = d.dbb
+    if intra:
+        _d_setblk_intra(d)
+    end
+    d.pic_mbs++
+end
+
+func _d_setblk_intra(d &: _D264):
+    w4 := d.mbw * 4
+    repeat 4 in j:
+        repeat 4 in i:
+            g := (d.mby * 4 + j) * w4 + d.mbx * 4 + i
+            d.rf[g] = -1
+            d.rp[g] = -1
+            d.mv[g * 2] = 0
+            d.mv[g * 2 + 1] = 0
+        end
+    end
+end
+
+func _d_set_qp(d &: _D264): bool:
+    delta := _d_svlc(d)
+    if delta < -26 or delta > 25 or d.over:
+        ret _d_fail(d, "bad quantizer change")
+    end
+    d.qp = (d.qp + delta + 52) % 52
+    ret true
+end
+
+func _d_chroma_all(d &: _D264, cmode: int): bool:
+    if not _d_pred_chroma(d, d.pu, cmode) or not _d_pred_chroma(d, d.pv, cmode):
+        ret _d_fail(d, "bad chroma prediction")
+    end
+    ret true
+end
+
+func _d_ipm_nb(d &: _D264, gx: int, gy: int): int:
+    if gx < 0 or gy < 0:
+        ret -1
+    end
+    m := (gy >> 2) * d.mbw + (gx >> 2)
+    if m != d.addr:
+        if d.mbs[m] != d.sid:
+            ret -1
+        end
+        if d.mbi[m] == 0 and d.constr:
+            ret -1
+        end
+    end
+    ret d.ipm[gy * d.mbw * 4 + gx]
+end
+
+func _d_mb_pcm(d &: _D264): bool:
+    d.bpos = (d.bpos + 7) & -8
+    if d.bpos + 3072 > d.bend:
+        ret _d_fail(d, "truncated picture data")
+    end
+    mut at := d.bpos >> 3
+    repeat 16 in y:
+        repeat 16 in x:
+            d.py[(d.mby * 16 + y) * d.ys + d.mbx * 16 + x] = d.rb[at]
+            at++
+        end
+    end
+    repeat 2 in comp:
+        plane := comp == 0 ? d.pu : d.pv
+        repeat 8 in y:
+            repeat 8 in x:
+                plane[(d.mby * 8 + y) * d.cs + d.mbx * 8 + x] = d.rb[at]
+                at++
+            end
+        end
+    end
+    d.bpos = at * 8
+    w4 := d.mbw * 4
+    repeat 4 in j:
+        repeat 4 in i:
+            d.nz[(d.mby * 4 + j) * w4 + d.mbx * 4 + i] = 16
+        end
+    end
+    w2 := d.mbw * 2
+    size := w2 * d.mbh * 2
+    repeat 2 in comp:
+        repeat 2 in j:
+            repeat 2 in i:
+                d.nzc[comp * size + (d.mby * 2 + j) * w2 + d.mbx * 2 + i] = 16
+            end
+        end
+    end
+    ret true
+end
+
+func _d_mb_intra(d &: _D264, it: int): bool:
+    if it == 25:
+        if not _d_mb_pcm(d):
+            ret false
+        end
+        _d_mb_end(d, true, 0)
+        ret true
+    end
+    if it == 0:
+        repeat 16 in blk:
+            bx := (blk & 1) + ((blk >> 2) & 1) * 2
+            byy := ((blk >> 1) & 1) + ((blk >> 3) & 1) * 2
+            gx := d.mbx * 4 + bx
+            gy := d.mby * 4 + byy
+            a := _d_ipm_nb(d, gx - 1, gy)
+            b := _d_ipm_nb(d, gx, gy - 1)
+            mut pred := 2
+            if a >= 0 and b >= 0:
+                pred = a < b ? a : b
+            end
+            mut mode := pred
+            if _d_bit(d) == 0:
+                rem := _d_u(d, 3)
+                mode = rem < pred ? rem : rem + 1
+            end
+            d.ipm[gy * d.mbw * 4 + gx] = mode
+        end
+    end
+    mut pmode := 0
+    mut cbp := 0
+    if it > 0:
+        t := it - 1
+        pmode = t & 3
+        cbp = ((t >> 2) % 3) << 4
+        if t >= 12:
+            cbp |= 15
+        end
+    end
+    cmode := _d_uvlc(d)
+    if cmode > 3 or d.over:
+        ret _d_fail(d, "bad chroma prediction mode")
+    end
+    if it == 0:
+        code := _d_uvlc(d)
+        if code > 47 or d.over:
+            ret _d_fail(d, "bad coded block pattern")
+        end
+        cbp = _D_CBP_INTRA[code]
+    end
+    if cbp > 0 or it > 0:
+        if not _d_set_qp(d):
+            ret false
+        end
+    end
+    if not _d_residual(d, it > 0, cbp):
+        ret _d_fail(d, "bad residual data")
+    end
+    if it == 0:
+        repeat 16 in blk:
+            bx := (blk & 1) + ((blk >> 2) & 1) * 2
+            byy := ((blk >> 1) & 1) + ((blk >> 3) & 1) * 2
+            gx := d.mbx * 4 + bx
+            gy := d.mby * 4 + byy
+            if not _d_pred4(d, bx, byy, d.ipm[gy * d.mbw * 4 + gx]):
+                ret _d_fail(d, "bad intra prediction")
+            end
+            _d_add4(d.py, d.ys, d.mbx * 16 + bx * 4, d.mby * 16 + byy * 4, d.lc, (byy * 4 + bx) * 16)
+        end
+    else:
+        if not _d_pred16(d, pmode):
+            ret _d_fail(d, "bad intra prediction")
+        end
+        _d_luma_dc(d)
+        _d_luma_resid(d)
+    end
+    if not _d_chroma_all(d, cmode):
+        ret false
+    end
+    _d_chroma_dc(d, _d_qpc(d, d.qp))
+    _d_chroma_resid(d)
+    _d_mb_end(d, true, d.qp)
+    ret true
+end
+
+func _d_ref_idx(d &: _D264): int:
+    if d.nref <= 1:
+        ret 0
+    end
+    mut r := 0
+    if d.nref == 2:
+        r = 1 - _d_bit(d)
+    else:
+        r = _d_uvlc(d)
+    end
+    ret r
+end
+
+func _d_sub(d &: _D264, gx: int, gy: int, sub: int, ref: int): bool:
+    if sub == 0:
+        ret _d_part(d, gx, gy, 2, 2, ref, 0)
+    else sub == 1:
+        ret _d_part(d, gx, gy, 2, 1, ref, 0) and _d_part(d, gx, gy + 1, 2, 1, ref, 0)
+    else sub == 2:
+        ret _d_part(d, gx, gy, 1, 2, ref, 0) and _d_part(d, gx + 1, gy, 1, 2, ref, 0)
+    end
+    ret _d_part(d, gx, gy, 1, 1, ref, 0) and _d_part(d, gx + 1, gy, 1, 1, ref, 0) and
+        _d_part(d, gx, gy + 1, 1, 1, ref, 0) and _d_part(d, gx + 1, gy + 1, 1, 1, ref, 0)
+end
+
+func _d_mb_inter(d &: _D264, mt: int): bool:
+    gx := d.mbx * 4
+    gy := d.mby * 4
+    if mt == 0:
+        r := _d_ref_idx(d)
+        if not _d_part(d, gx, gy, 4, 4, r, 0):
+            ret false
+        end
+    else mt == 1:
+        r0 := _d_ref_idx(d)
+        r1 := _d_ref_idx(d)
+        if not (_d_part(d, gx, gy, 4, 2, r0, 1) and _d_part(d, gx, gy + 2, 4, 2, r1, 2)):
+            ret false
+        end
+    else mt == 2:
+        r0 := _d_ref_idx(d)
+        r1 := _d_ref_idx(d)
+        if not (_d_part(d, gx, gy, 2, 4, r0, 3) and _d_part(d, gx + 2, gy, 2, 4, r1, 4)):
+            ret false
+        end
+    else:
+        s0 := _d_uvlc(d)
+        s1 := _d_uvlc(d)
+        s2 := _d_uvlc(d)
+        s3 := _d_uvlc(d)
+        if s0 > 3 or s1 > 3 or s2 > 3 or s3 > 3:
+            ret _d_fail(d, "bad sub macroblock type")
+        end
+        r0 := mt == 4 ? 0 : _d_ref_idx(d)
+        r1 := mt == 4 ? 0 : _d_ref_idx(d)
+        r2 := mt == 4 ? 0 : _d_ref_idx(d)
+        r3 := mt == 4 ? 0 : _d_ref_idx(d)
+        ok := _d_sub(d, gx, gy, s0, r0) and _d_sub(d, gx + 2, gy, s1, r1) and
+            _d_sub(d, gx, gy + 2, s2, r2) and _d_sub(d, gx + 2, gy + 2, s3, r3)
+        if not ok:
+            ret false
+        end
+    end
+    code := _d_uvlc(d)
+    if code > 47 or d.over:
+        ret _d_fail(d, "bad coded block pattern")
+    end
+    cbp := _D_CBP_INTER[code]
+    if cbp > 0:
+        if not _d_set_qp(d):
+            ret false
+        end
+    end
+    if not _d_residual(d, false, cbp):
+        ret _d_fail(d, "bad residual data")
+    end
+    _d_luma_resid(d)
+    _d_chroma_dc(d, _d_qpc(d, d.qp))
+    _d_chroma_resid(d)
+    _d_mb_end(d, false, d.qp)
+    ret true
+end
+
+func _d_mb(d &: _D264, addr: int): bool:
+    _d_mb_begin(d, addr)
+    mut mt := _d_uvlc(d)
+    if d.over:
+        ret _d_fail(d, "truncated picture data")
+    end
+    if d.st == 0:
+        if mt < 5:
+            ret _d_mb_inter(d, mt)
+        end
+        mt -= 5
+    end
+    if mt > 25:
+        ret _d_fail(d, "bad macroblock type")
+    end
+    ret _d_mb_intra(d, mt)
+end
+
+func _d_skip_mb(d &: _D264, addr: int): bool:
+    _d_mb_begin(d, addr)
+    if not _d_pskip(d):
+        ret false
+    end
+    _d_mb_end(d, false, d.qp)
+    ret true
+end
